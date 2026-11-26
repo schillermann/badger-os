@@ -32,7 +32,7 @@ Bring up hardware memory protection, interrupts, and frame ownership tracking.
 ## Phase 2: Capabilities, User Space & Unified IPC
 Run isolated unprivileged (`EL0`) processes communicating strictly through capabilities.
 
-- [ ] Implement per-process unforgeable `CapTable` (`PageCap`, `ChannelCap`, `MmioCap`, `IrqCap`, `DmaCap`, `TimerCap`)
+- [x] Implement per-process unforgeable `CapTable` (`PageCap`, `ChannelCap`, `MmioCap`, `IrqCap`, `DmaCap`, `TimerCap`)
 - [ ] Add preemptive scheduler, `EL0` context switching & per-process CPU/RAM quotas
 - [ ] Implement the single unified IPC syscall (`6 registers` + optional `CapTable` slot `move` / `freeze`)
 - [ ] Create the `badger-abi` user-space crate (safe syscall wrappers & reusable 4 KiB envelope pages)

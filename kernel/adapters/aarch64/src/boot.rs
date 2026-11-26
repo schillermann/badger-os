@@ -3,13 +3,15 @@
 use core::panic::PanicInfo;
 
 use badger_core::{
-    AccessAttempt, ActiveMicrokernel, AliasGuardedMmu, AsidCompensatedPlatform, BoundedPageSpace,
-    CapSlot, CapTransfer, ClampedTickReaction, Console, CoreReaction, DomainId, EventSource,
+    AccessAttempt, ActiveMicrokernel, AliasGuardedMmu, ArrayCapTable, AsidCompensatedPlatform,
+    BoundedPageSpace, CapExchange, CapFault, CapSlot, CapTable, CapTransfer, Capability,
+    ClampedTickReaction, Console, CoreReaction, DomainCapMmu, DomainId, DomainRealm, EventSource,
     FaultKind, FkPlatform, FrameDisposition, HardwareSubstrate, IrqChip, IrqLine, Kernel,
-    KernelEvent, LoggedKernel, Microkernel, Mmu, OwnedMmu, OwnershipTransition, PageAccess,
-    PageFaultRecord, PageMapping, PageSpace, PeriodicTimerPlatform, PlatformFault, Reaction,
-    Scribe, SealedKernelMmu, StormGuardedIrqChip, SyscallPayload, TaggedConsole, TimeSource, Timer,
-    TimerFault, TimerIrqEventSource, TimerQuantum, VirtualPage,
+    KernelEvent, LoggedKernel, Microkernel, Mmu, OwnedMmu, PageAccess, PageFaultRecord,
+    PeriodicTimerPlatform, PlatformFault, Reaction, RevokeDisposition, SafeCapTable,
+    SandboxProfile, Scribe, SealedKernelMmu, StormGuardedIrqChip, SyscallPayload, TaggedConsole,
+    TimeSource, Timer, TimerCap, TimerFault, TimerIrqEventSource, TimerQuantum, TimerRights,
+    TransferOutcome, VirtualPage,
 };
 
 use crate::cpu::{Aarch64Cpu, El1IrqWindow};
@@ -129,6 +131,23 @@ impl<'a> UserDomainProbe<'a> {
         let space = BoundedPageSpace::<1, 16>::new(FreeRamWindow::new(16).span(), 8);
         let dom1 = DomainId::new(1);
         let dom2 = DomainId::new(2);
+        let mut caps1 =
+            SafeCapTable::new(SandboxProfile::APPLICATION, 8, 8, ArrayCapTable::<8>::new());
+        let mut caps2 = SafeCapTable::new(
+            SandboxProfile::PURE_COMPUTATION,
+            8,
+            8,
+            ArrayCapTable::<8>::new(),
+        );
+        assert_eq!(
+            caps2.grant(Capability::Timer(TimerCap::new(
+                TimerRights::ReadClock,
+                PROBE_TICK_QUANTUM,
+            ))),
+            Err(CapFault::KindForbidden),
+            "PURE_COMPUTATION sandbox must reject TimerCap"
+        );
+
         let user_page =
             VirtualPage::from_aligned(PROBE_USER_VPAGE).expect("4 KiB-aligned probe VA");
         let kernel_page =
@@ -149,18 +168,15 @@ impl<'a> UserDomainProbe<'a> {
             Err(PlatformFault::KernelSealed)
         );
 
-        let frame = stack
-            .allocate_exclusive(dom1)
-            .expect("failed to allocate exclusive frame for TTBR0 probe");
+        let allocated = CapExchange::new(&mut stack)
+            .allocate_page(DomainRealm::new(dom1, &mut caps1))
+            .expect("failed to allocate exclusive PageCap for TTBR0 probe");
+        let frame = allocated.frame();
+        let dom1_slot = allocated.slot();
 
-        stack
-            .map(PageMapping::new(
-                dom1,
-                user_page,
-                frame,
-                PageAccess::ReadWrite,
-            ))
-            .expect("failed to install 4-level TTBR0 ReadWrite page");
+        DomainCapMmu::new(dom1, &caps1, &mut stack)
+            .map_page_slot(dom1_slot, user_page, PageAccess::ReadWrite)
+            .expect("failed to install capability-gated 4-level TTBR0 ReadWrite page");
         stack.activate(dom1).expect("failed to activate Domain 1");
         assert_eq!(probe.el0_read(), Some(frame));
         assert_eq!(probe.el0_write(), Some(frame));
@@ -174,35 +190,35 @@ impl<'a> UserDomainProbe<'a> {
             "Domain 2 must not see Domain 1's unshared TTBR0 page"
         );
 
-        // Freeze frame and share read-only across Domain 1 & Domain 2 (Break-Before-Make):
-        stack
-            .transition(frame, OwnershipTransition::Freeze { owner: dom1 })
-            .expect("failed to freeze probe frame");
-        stack
-            .transition(frame, OwnershipTransition::ShareFrozen)
-            .expect("failed to add second frozen reader");
+        // Freeze PageCap in Domain 1 and share Frozen PageCap into Domain 2 via CapExchange:
+        let TransferOutcome::Delivered {
+            receiver_slot: dom2_slot,
+        } = CapExchange::new(&mut stack)
+            .transfer(
+                DomainRealm::new(dom1, &mut caps1),
+                DomainRealm::new(dom2, &mut caps2),
+                CapTransfer::Freeze(dom1_slot),
+            )
+            .expect("failed to freeze and share PageCap into Domain 2")
+        else {
+            panic!("expected Delivered Frozen slot");
+        };
 
-        // OwnedMmu automatically rejects ReadWrite on a Frozen frame without touching PTEs:
+        // DomainCapMmu rejects ReadWrite on Domain 2's Frozen PageCap before touching PTEs:
         assert_eq!(
-            stack.map(PageMapping::new(
-                dom2,
+            DomainCapMmu::new(dom2, &caps2, &mut stack).map_page_slot(
+                dom2_slot,
                 user_page,
-                frame,
                 PageAccess::ReadWrite,
-            )),
-            Err(PlatformFault::FrameAliasForbidden)
+            ),
+            Err(CapFault::InsufficientRights)
         );
 
         stack
             .activate(dom1)
             .expect("failed to re-activate Domain 1");
-        stack
-            .map(PageMapping::new(
-                dom1,
-                user_page,
-                frame,
-                PageAccess::ReadOnly,
-            ))
+        DomainCapMmu::new(dom1, &caps1, &mut stack)
+            .map_page_slot(dom1_slot, user_page, PageAccess::ReadOnly)
             .expect("BBM ReadWrite -> ReadOnly remap failed");
         assert_eq!(slot.load(), PROBE_MAGIC_WORD);
         assert_eq!(probe.el0_read(), Some(frame));
@@ -211,23 +227,22 @@ impl<'a> UserDomainProbe<'a> {
             "Frozen ReadOnly page must fault on write in both EL0 and EL1"
         );
 
-        stack
-            .map(PageMapping::new(
-                dom2,
-                user_page,
-                frame,
-                PageAccess::ReadOnly,
-            ))
-            .expect("failed to map shared Frozen page into Domain 2");
+        DomainCapMmu::new(dom2, &caps2, &mut stack)
+            .map_page_slot(dom2_slot, user_page, PageAccess::ReadOnly)
+            .expect("failed to map shared Frozen PageCap into Domain 2");
         stack
             .activate(dom2)
             .expect("failed to switch to Domain 2 for Frozen read");
         assert_eq!(slot.load(), PROBE_MAGIC_WORD);
         assert!(probe.el0_write().is_none());
 
-        // Cleanly unmap both domains, reclaim the frame, and re-gate EPD0 in Domain::KERNEL:
-        stack.unmap(dom2, user_page).expect("failed to unmap Dom 2");
-        stack.unmap(dom1, user_page).expect("failed to unmap Dom 1");
+        // Cleanly unmap both domains, restore Domain::KERNEL, and revoke both Frozen PageCaps:
+        DomainCapMmu::new(dom2, &caps2, &mut stack)
+            .unmap_page(user_page)
+            .expect("failed to unmap Dom 2");
+        DomainCapMmu::new(dom1, &caps1, &mut stack)
+            .unmap_page(user_page)
+            .expect("failed to unmap Dom 1");
         stack
             .activate(DomainId::KERNEL)
             .expect("failed to restore KERNEL domain");
@@ -237,12 +252,20 @@ impl<'a> UserDomainProbe<'a> {
             "unmapped TTBR0 page must leave zero stale TLB translations"
         );
         assert!(matches!(
-            stack.release_frame(frame, dom2),
-            Ok(FrameDisposition::Retained { .. })
+            CapExchange::new(&mut stack)
+                .revoke_and_release(DomainRealm::new(dom2, &mut caps2), dom2_slot),
+            Ok(RevokeDisposition::PageReleased {
+                disposition: FrameDisposition::Retained { .. },
+                ..
+            })
         ));
         assert_eq!(
-            stack.release_frame(frame, dom1),
-            Ok(FrameDisposition::ReclaimedFrozen)
+            CapExchange::new(&mut stack)
+                .revoke_and_release(DomainRealm::new(dom1, &mut caps1), dom1_slot),
+            Ok(RevokeDisposition::PageReleased {
+                frame,
+                disposition: FrameDisposition::ReclaimedFrozen,
+            })
         );
     }
 }

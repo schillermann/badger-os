@@ -4,10 +4,12 @@
 //! `badger-core` — Hardware-blind microkernel core of Badger OS.
 //!
 //! Designed in strict *Elegant Objects* style:
-//! - Hardware-inversion contracts [`Platform`], [`Mmu`], [`IrqChip`], [`Timer`], and
-//!   [`EventSource`] (pure domain nouns without `-er` suffixes) with normalized [`KernelEvent`]
-//!   inputs, [`HardwareCapabilities`] security-policy derivation, [`HardwareSubstrate`], and
-//!   [`KernelIntent`] commands
+//! - Hardware-inversion contracts [`Platform`], [`Mmu`], [`IrqChip`], [`Timer`], [`CapTable`],
+//!   and [`EventSource`] (pure domain nouns without `-er` suffixes) with normalized
+//!   [`KernelEvent`] inputs, [`HardwareCapabilities`] security-policy derivation,
+//!   [`HardwareSubstrate`], [`CapExchange`], [`DomainCapMmu`], and [`KernelIntent`] commands
+//! - Unforgeable per-process capabilities ([`Capability`], [`PageCap`], [`ChannelCap`],
+//!   [`MmioCap`], [`IrqCap`], [`DmaCap`], [`TimerCap`], [`CapRequirement`], [`SandboxProfile`])
 //! - Physical frame management ([`FramePool`], [`ContiguousFramePool`], [`FrameSpan`]) and
 //!   `1 Writer XOR N Readers` page-ownership state machine ([`PageState`], [`PageSpace`],
 //!   [`OwnedPageSpace`]) with compile-time [`core::num::NonZeroU16`] reader guarantees
@@ -23,6 +25,9 @@
 //!   [`DisciplinedIrqChip`], [`StormGuardedIrqChip`], [`TracedIrqChip`],
 //!   [`BoundedQuantumTimer`], [`DisciplinedTimer`], [`ElidedArmTimer`], [`ClampedDeltaTimer`],
 //!   [`CountedTimer`], [`TracedTimer`], [`TimerIrqEventSource`],
+//!   [`SlotBoundedCapTable`], [`QuotaCapTable`], [`KindFilteredCapTable`],
+//!   [`FrozenOnlyCapTable`], [`RevocableCapTable`], [`SealedCapTable`],
+//!   [`CountedCapTable`], [`TracedCapTable`],
 //!   [`PrioritizedEventSource`], [`CappedEventSource`], [`TracedEventSource`],
 //!   [`QuotaFramePool`], [`ReservedFramePool`], [`QuarantinedFramePool`],
 //!   [`TracedFramePool`], [`DomainQuotaPageSpace`], [`TracedPageSpace`],
@@ -31,11 +36,13 @@
 //!   [`CountedReaction`], [`CrLfConsole`], [`SanitizedConsole`], [`TaggedConsole`],
 //!   [`CappedConsole`], [`MirroredConsole`], [`BannerKernel`], [`LoggedKernel`],
 //!   [`CountedKernel`], [`CountedLiveKernel`]) and **Envelopes** ([`SafeSerialConsole`],
-//!   [`CoreReaction`], [`BoundedPageSpace`], [`SafeMmu`], [`SafeIrqChip`], [`SafeTimer`])
+//!   [`CoreReaction`], [`BoundedPageSpace`], [`SafeMmu`], [`SafeIrqChip`], [`SafeTimer`],
+//!   [`SafeCapTable`])
 //! - First-class fail-fast fakes ([`FkPlatform`], [`FkMmu`], [`FkIrqChip`], [`FkTimer`],
-//!   [`FkFramePool`], [`FkConsole`]).
+//!   [`FkCapTable`], [`FkFramePool`], [`FkConsole`]).
 
 pub mod capabilities;
+pub mod captable;
 pub mod console;
 pub mod domain;
 pub mod event;
@@ -51,6 +58,14 @@ pub mod timer;
 pub use capabilities::{
     AsidSupport, DriverAdmissionPolicy, HardwareCapabilities, IommuSupport, PacSupport,
     TlbDiscipline,
+};
+pub use captable::{
+    AllocatedPageCap, ArrayCapTable, CapExchange, CapFault, CapKind, CapRequirement, CapTable,
+    Capability, ChannelCap, ChannelRights, CountedCapTable, DmaCap, DmaStreamId, DomainCapMmu,
+    DomainCapPortal, DomainRealm, EndpointId, EpochLookup, EpochRegistry, FkCapTable,
+    FrozenOnlyCapTable, IrqCap, KindFilteredCapTable, MmioCap, PageCap, PageRights, QuotaCapTable,
+    RevocableCapTable, RevocationEpoch, RevokeDisposition, SafeCapTable, SandboxProfile,
+    SealedCapTable, SlotBoundedCapTable, TimerCap, TimerRights, TracedCapTable, TransferOutcome,
 };
 pub use console::{
     CappedConsole, Console, CrLfConsole, FkConsole, MirroredConsole, SafeSerialConsole,
