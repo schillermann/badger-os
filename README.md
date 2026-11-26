@@ -2,7 +2,7 @@
 
 A modern, high-security, **architecture-independent** operating system featuring a **pure-Rust microkernel core**, thin **hardware adapters**, **capability-based isolation**, and **zero-trust user-space drivers & applications**.
 
-> 📖 For an in-depth look at the design principles, memory ownership rules, IPC, and driver isolation model, see [**docs/ARCHITECTURE.md**](docs/ARCHITECTURE.md).
+> 📖 For an in-depth look at the design principles, memory ownership rules, IPC, and driver isolation model, see [**docs/ARCHITECTURE.md**](docs/ARCHITECTURE.md). Track project milestones in [**docs/ROADMAP.md**](docs/ROADMAP.md).
 
 ## 🚀 Core Architecture
 

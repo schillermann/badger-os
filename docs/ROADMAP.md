@@ -1,0 +1,69 @@
+# Badger OS – Project Roadmap
+
+High-level milestone checklist tracking the evolution of **Badger OS** from its initial bare-metal boot stub to an architecture-independent, capability-secured microkernel OS.
+
+> See [**ARCHITECTURE.md**](ARCHITECTURE.md) for the technical design behind each milestone.
+
+---
+
+## Phase 0: Bootstrap & Foundation
+Establish the build setup, early boot flow, architectural direction, and core/adapter separation.
+
+- [x] Initial Cargo workspace & bare-metal `aarch64-unknown-none` target configuration
+- [x] Minimal AArch64 `_start` boot stub (core parking, stack, `.bss` init) & QEMU `virt` linker script
+- [x] Early PL011 UART serial output & panic handler
+- [x] Define core architecture (`Adapter` pattern, `CapTable`, `1 Writer XOR N Readers`, single-primitive IPC, safe DMA)
+- [ ] Restructure `kernel/` into hardware-blind `badger-core` library + `adapter-aarch64` binary (with `cargo xtask` runner)
+- [ ] Add `adapter-linux-sim` skeleton to run and test `badger-core` directly as a host Linux process
+
+---
+
+## Phase 1: Adapter Contract, Traps & Memory Isolation
+Bring up hardware memory protection, interrupts, and frame ownership tracking.
+
+- [ ] Define the `Adapter` trait interface (`KernelEvent`, `HardwareCapabilities`, protection-domain intents)
+- [ ] Implement physical frame allocator & page ownership state machine (`Exclusive` vs. `Frozen`) in `badger-core`
+- [ ] Set up AArch64 exception vector tables (`EL1` / `EL0` sync traps, faults, IRQs) & GIC interrupt controller
+- [ ] Implement AArch64 4-level MMU page tables (`TTBR0_EL1` / `TTBR1_EL1`) with strict `W^X` enforcement
+- [ ] Wire up hardware timer ticks (ARM Generic Timer) to drive kernel timekeeping
+
+---
+
+## Phase 2: Capabilities, User Space & Unified IPC
+Run isolated unprivileged (`EL0`) processes communicating strictly through capabilities.
+
+- [ ] Implement per-process unforgeable `CapTable` (`PageCap`, `ChannelCap`, `MmioCap`, `IrqCap`, `DmaCap`)
+- [ ] Add preemptive scheduler, `EL0` context switching & per-process CPU/RAM quotas
+- [ ] Implement the single unified IPC syscall (`6 registers` + optional `CapTable` slot `move` / `freeze`)
+- [ ] Create the `badger-abi` user-space crate (safe syscall wrappers & reusable 4 KiB envelope pages)
+- [ ] **Milestone:** Run two isolated `EL0` Rust processes exchanging register calls and zero-copy `move` pages
+
+---
+
+## Phase 3: Zero-Trust User-Space Drivers & Safe DMA
+Move all device drivers out of the kernel and confine third-party hardware access.
+
+- [ ] Support user-space MMIO mapping & IRQ delivery via `MmioCap` and `IrqCap` (migrate PL011 UART driver to `drivers/`)
+- [ ] Parse Flattened DeviceTree (FDT) at boot to discover board memory and peripherals dynamically
+- [ ] Build cache-line/page-aligned `badger-dma` crate with compile-time typestate (`DmaBuf` ↔ `InFlightDma`)
+- [ ] Implement kernel **DMA Quarantine** on process crash/termination (`panic = "abort"` zombie-DMA protection)
+- [ ] Implement controlled DMA handling (`DmaCap` validation for SoC DMA + IOMMU/SMMU page tables where available)
+
+---
+
+## Phase 4: Core System Services & First Applications
+Build a usable user-space environment on top of the microkernel.
+
+- [ ] Implement `init` / Root Capability Manager (spawns drivers and apps with least-privilege `CapTable` grants)
+- [ ] Add VirtIO block & network user-space drivers for QEMU `virt`
+- [ ] Build capability-based storage/filesystem service & dynamic ELF application loader
+- [ ] Create interactive shell & demo applications in `apps/`
+
+---
+
+## Phase 5: Real Hardware & Multi-Architecture Proof
+Prove both real-world board readiness and true ISA independence.
+
+- [ ] Bring up Raspberry Pi support (Pi 3 / 4 / 5: GPIO, Mailbox, SD/DMA controller)
+- [ ] Implement a second architecture adapter (`adapter-riscv64` on QEMU `virt`) running unmodified `badger-core`, `drivers/`, and `apps/`
+- [ ] Add build/loader verification policies (e.g., enforcing `#![forbid(unsafe_code)]` for bus-master drivers on IOMMU-less boards)
