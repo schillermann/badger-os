@@ -72,6 +72,7 @@ impl BootTranscript {
         if text.contains("[PANIC]") {
             BootVerdict::Panicked
         } else if text.contains("[CPU ] Architecture aarch64 active in EL1\r\n")
+            && text.contains("[CAPS] ASID: 16-bit hardware")
             && text.contains("[OK  ] Kernel up and running (idle loop).\r\n")
         {
             BootVerdict::Ready
@@ -254,9 +255,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn transcript_detects_ready_milestone_only_when_el1_and_ok_are_present() {
+    fn transcript_detects_ready_milestone_only_when_el1_caps_and_ok_are_present() {
         let mut transcript = BootTranscript::new();
         transcript.append(b"[CPU ] Architecture aarch64 active in EL1\r\n");
+        transcript.append(b"[CAPS] ASID: 16-bit hardware | IOMMU: absent\r\n");
         assert_eq!(transcript.verdict(), BootVerdict::Incomplete);
 
         transcript.append(b"[OK  ] Kernel up and running (idle loop).\r\n");

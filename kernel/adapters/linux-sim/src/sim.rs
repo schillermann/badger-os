@@ -1,9 +1,9 @@
 use badger_core::{
-    BannerKernel, BoundedSystem, Console, CountedKernel, Kernel, LoggedKernel, Microkernel, Scribe,
-    TaggedConsole,
+    AsidCompensatedAdapter, BannerKernel, BoundedSystem, Console, CountedKernel, Kernel,
+    LoggedKernel, Microkernel, Scribe, TaggedConsole,
 };
 
-use crate::cpu::LinuxHostCpu;
+use crate::adapter::LinuxSimAdapter;
 
 /// Decorator reporting Linux simulation bootstrap parameters prior to `origin.boot(...)`.
 pub struct SimBootKernel<K> {
@@ -57,7 +57,9 @@ impl<C: Console> HostedSimulation<C> {
                     self.cycles,
                     CountedKernel::new(
                         &mut completed_steps,
-                        LoggedKernel::new(Microkernel::new(LinuxHostCpu::new())),
+                        LoggedKernel::new(Microkernel::new(AsidCompensatedAdapter::new(
+                            LinuxSimAdapter::new(),
+                        ))),
                     ),
                 ),
             ),
@@ -88,6 +90,7 @@ mod tests {
         assert!(text.contains("[SIM ] Hosted Linux simulator attached (budget: 5 cycles)\n"));
         assert!(text.contains("[CORE] Hardware-blind badger-core initialized\n"));
         assert!(text.contains("(linux-sim) active in host user-space\n"));
+        assert!(text.contains("[CAPS] ASID: absent (software flush) | IOMMU: absent (DMA policy: forbid(unsafe_code)) | PAC: absent\n"));
         assert!(text.contains("[OK  ] Kernel up and running (idle loop).\n"));
         assert!(text.contains("[SIM ] Completed 5 simulated idle cycles; exiting cleanly.\n"));
     }

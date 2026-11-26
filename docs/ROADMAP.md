@@ -21,7 +21,7 @@ Establish the build setup, early boot flow, architectural direction, and core/ad
 ## Phase 1: Adapter Contract, Traps & Memory Isolation
 Bring up hardware memory protection, interrupts, and frame ownership tracking.
 
-- [ ] Define the `Adapter` trait interface (`KernelEvent`, `HardwareCapabilities`, protection-domain intents)
+- [x] Define the `Adapter` trait interface (`KernelEvent`, `HardwareCapabilities`, protection-domain intents)
 - [ ] Implement physical frame allocator & page ownership state machine (`Exclusive` vs. `Frozen`) in `badger-core`
 - [ ] Set up AArch64 exception vector tables (`EL1` / `EL0` sync traps, faults, IRQs) & GIC interrupt controller
 - [ ] Implement AArch64 4-level MMU page tables (`TTBR0_EL1` / `TTBR1_EL1`) with strict `W^X` enforcement

@@ -1,6 +1,7 @@
 #![no_std]
 #![no_main]
 
+mod adapter;
 mod boot;
 mod cpu;
 mod mmio;
@@ -9,8 +10,9 @@ mod pl011;
 use core::arch::global_asm;
 use core::panic::PanicInfo;
 
-use badger_core::{BannerKernel, EternalSystem, LoggedKernel, Microkernel};
+use badger_core::{AsidCompensatedAdapter, BannerKernel, EternalSystem, LoggedKernel, Microkernel};
 
+use crate::adapter::Aarch64Adapter;
 use crate::boot::{Aarch64BootKernel, PanicHalt};
 use crate::cpu::Aarch64Cpu;
 use crate::mmio::MmioRegion;
@@ -98,7 +100,9 @@ pub extern "C" fn kernel_main() -> ! {
             "Badger OS - AArch64 Microkernel",
             Aarch64BootKernel::new(
                 UART0_REGION,
-                LoggedKernel::new(Microkernel::new(Aarch64Cpu::new())),
+                LoggedKernel::new(Microkernel::new(AsidCompensatedAdapter::new(
+                    Aarch64Adapter::new(Aarch64Cpu::new()),
+                ))),
             ),
         ),
         VirtConsole::new(UART0_REGION),

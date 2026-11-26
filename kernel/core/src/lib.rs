@@ -4,24 +4,38 @@
 //! `badger-core` — Hardware-blind microkernel core of Badger OS.
 //!
 //! Designed in strict *Elegant Objects* style:
-//! - Small, cohesive traits ([`Console`], [`Machine`], [`Kernel`], [`LiveKernel`])
-//! - Compile-time lifecycle transition (`Kernel::boot(self, ...) -> Self::Live`) with zero temporal flags
-//! - Single-purpose appliances ([`EternalSystem`] for bare metal, [`BoundedSystem`] for simulation/tests)
-//! - *Tell, Don't Ask* (`Machine::announce`) and fail-fast first-class fakes ([`FkConsole`], [`FkMachine`])
-//! - Composable **Decorators** ([`CrLfConsole`], [`SanitizedConsole`], [`TaggedConsole`],
-//!   [`CappedConsole`], [`BannerKernel`], [`LoggedKernel`], [`CountedKernel`], [`CountedLiveKernel`])
-//!   and **Envelopes** ([`SafeSerialConsole`]).
+//! - Hardware-inversion contract [`Adapter`] with normalized [`KernelEvent`] inputs,
+//!   [`HardwareCapabilities`] security-policy derivation, and [`KernelIntent`] commands
+//! - Compile-time `W^X` [`PageAccess`] and 4 KiB-aligned [`FrameAddress`] / [`VirtualPage`] domain objects
+//! - Composable **Decorators** ([`AsidCompensatedAdapter`], [`TracedAdapter`], [`CrLfConsole`],
+//!   [`SanitizedConsole`], [`TaggedConsole`], [`CappedConsole`], [`BannerKernel`],
+//!   [`LoggedKernel`], [`CountedKernel`], [`CountedLiveKernel`]) and **Envelopes** ([`SafeSerialConsole`])
+//! - First-class fail-fast fakes ([`FkAdapter`], [`FkConsole`]).
 
+pub mod adapter;
+pub mod capabilities;
 pub mod console;
+pub mod domain;
+pub mod event;
 pub mod kernel;
-pub mod machine;
 
+pub use adapter::{
+    Adapter, AdapterFault, AsidCompensatedAdapter, FkAdapter, KernelIntent, TracedAdapter,
+};
+pub use capabilities::{
+    AsidSupport, DriverAdmissionPolicy, HardwareCapabilities, IommuSupport, PacSupport,
+    TlbDiscipline,
+};
 pub use console::{
     CappedConsole, Console, CrLfConsole, FkConsole, SafeSerialConsole, SanitizedConsole, Scribe,
     TaggedConsole,
 };
+pub use domain::{
+    CapSlot, CapTransfer, DomainId, FrameAddress, IrqLine, PageAccess, SyscallPayload, VirtualPage,
+    PAGE_SIZE,
+};
+pub use event::{AccessAttempt, FaultKind, KernelEvent};
 pub use kernel::{
     ActiveMicrokernel, BannerKernel, BoundedSystem, CountedKernel, CountedLiveKernel,
     EternalSystem, Kernel, LiveKernel, LoggedKernel, Microkernel,
 };
-pub use machine::{FkMachine, Machine};

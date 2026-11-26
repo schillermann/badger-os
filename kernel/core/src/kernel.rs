@@ -1,12 +1,14 @@
+use crate::adapter::{Adapter, KernelIntent};
 use crate::console::{Console, Scribe, TaggedConsole};
-use crate::machine::Machine;
+use crate::domain::DomainId;
+use crate::event::KernelEvent;
 
-/// Active, already-booted kernel capable of advancing execution cycles.
+/// Active, already-booted kernel capable of advancing event/dispatch cycles.
 ///
-/// Separating [`LiveKernel`] from [`Kernel`] eliminates temporal coupling and
-/// mutable `online: bool` flags: an unbooted kernel cannot be stepped at compile time.
+/// Separating [`LiveKernel`] from [`Kernel`] eliminates temporal coupling:
+/// an unbooted kernel cannot be stepped at compile time.
 pub trait LiveKernel {
-    /// Advances the booted kernel by one execution or idle cycle.
+    /// Polls and processes one normalized [`KernelEvent`] cycle.
     fn step(&mut self);
 }
 
@@ -26,36 +28,65 @@ pub trait Kernel {
 }
 
 /// Booted runtime state of [`Microkernel`].
-pub struct ActiveMicrokernel<M> {
-    machine: M,
+pub struct ActiveMicrokernel<A> {
+    adapter: A,
+    uptime_ns: u64,
 }
 
-impl<M: Machine> LiveKernel for ActiveMicrokernel<M> {
+impl<A> ActiveMicrokernel<A> {
+    /// Monotonic kernel uptime accumulated from [`KernelEvent::TimerTick`] events.
+    pub const fn uptime_ns(&self) -> u64 {
+        self.uptime_ns
+    }
+}
+
+impl<A: Adapter> LiveKernel for ActiveMicrokernel<A> {
     fn step(&mut self) {
-        self.machine.relax();
+        match self.adapter.next_event() {
+            KernelEvent::TimerTick { delta_ns } => {
+                self.uptime_ns = self.uptime_ns.saturating_add(delta_ns);
+            }
+            KernelEvent::Interrupt(irq) => {
+                self.adapter
+                    .apply(KernelIntent::AcknowledgeIrq(irq))
+                    .expect("failed to acknowledge hardware IRQ");
+            }
+            KernelEvent::Syscall(_) | KernelEvent::PageFault { .. } | KernelEvent::IdleWake => {}
+        }
     }
 }
 
-/// Pure, hardware-blind microkernel blueprint bound to an abstract [`Machine`].
-pub struct Microkernel<M> {
-    machine: M,
+/// Pure, hardware-blind microkernel blueprint bound to an abstract [`Adapter`].
+pub struct Microkernel<A> {
+    adapter: A,
 }
 
-impl<M> Microkernel<M> {
-    /// Constructs an unbooted microkernel bound to `machine`.
-    pub const fn new(machine: M) -> Self {
-        Self { machine }
+impl<A> Microkernel<A> {
+    /// Constructs an unbooted microkernel bound to `adapter`.
+    pub const fn new(adapter: A) -> Self {
+        Self { adapter }
     }
 }
 
-impl<M: Machine> Kernel for Microkernel<M> {
-    type Live = ActiveMicrokernel<M>;
+impl<A: Adapter> Kernel for Microkernel<A> {
+    type Live = ActiveMicrokernel<A>;
 
-    fn boot(self, console: &mut dyn Console) -> Self::Live {
-        let mut cpu_console = TaggedConsole::new(console, "[CPU ] ");
-        self.machine.announce(&mut cpu_console);
+    fn boot(mut self, console: &mut dyn Console) -> Self::Live {
+        {
+            let mut cpu_console = TaggedConsole::new(&mut *console, "[CPU ] ");
+            self.adapter.announce(&mut cpu_console);
+        }
+        {
+            let mut caps_console = TaggedConsole::new(&mut *console, "[CAPS] ");
+            self.adapter.capabilities().announce(&mut caps_console);
+        }
+        self.adapter
+            .apply(KernelIntent::ActivateDomain(DomainId::KERNEL))
+            .expect("bootstrap DomainId::KERNEL activation failed");
+
         ActiveMicrokernel {
-            machine: self.machine,
+            adapter: self.adapter,
+            uptime_ns: 0,
         }
     }
 }
@@ -207,34 +238,71 @@ impl<K: Kernel, C: Console> BoundedSystem<K, C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::adapter::{AsidCompensatedAdapter, FkAdapter};
+    use crate::capabilities::{AsidSupport, HardwareCapabilities, IommuSupport, PacSupport};
     use crate::console::{FkConsole, SafeSerialConsole};
-    use crate::machine::FkMachine;
+    use crate::domain::IrqLine;
 
     #[test]
-    fn bounded_system_and_counted_live_decorator_execute_exact_cycles() {
+    fn microkernel_negotiates_capabilities_activates_domain_and_handles_events() {
         let mut output = FkConsole::<512>::new();
-        let mut machine = FkMachine::new("fake64", "RING0");
+        let caps = HardwareCapabilities::new(
+            AsidSupport::Hardware { bits: 16 },
+            IommuSupport::Absent,
+            PacSupport::Absent,
+        );
+        let mut adapter = FkAdapter::<4, 8>::new("fake64", "EL1", caps);
+        adapter.push_event(KernelEvent::TimerTick {
+            delta_ns: 1_000_000,
+        });
+        adapter.push_event(KernelEvent::Interrupt(IrqLine::new(30)));
+
         let mut observed_steps = 0;
 
         BoundedSystem::new(
             BannerKernel::new(
-                "Badger OS - Test Suite",
+                "Badger OS - Phase 1 Test",
                 CountedKernel::new(
                     &mut observed_steps,
-                    LoggedKernel::new(Microkernel::new(&mut machine)),
+                    LoggedKernel::new(Microkernel::new(AsidCompensatedAdapter::new(&mut adapter))),
                 ),
             ),
             SafeSerialConsole::new(&mut output),
-            4,
+            3,
         )
         .run();
 
-        assert_eq!(observed_steps, 4);
-        assert_eq!(machine.relaxed_cycles(), 4);
+        assert_eq!(observed_steps, 3);
+        assert_eq!(adapter.poll_count(), 3);
+        assert_eq!(
+            adapter.recorded_intents(),
+            &[KernelIntent::AcknowledgeIrq(IrqLine::new(30))]
+        );
+
         let rendered = output.text().unwrap();
-        assert!(rendered.contains("Badger OS - Test Suite\r\n"));
-        assert!(rendered.contains("[CORE] Hardware-blind badger-core initialized\r\n"));
-        assert!(rendered.contains("[CPU ] Architecture fake64 active in RING0\r\n"));
+        assert!(rendered.contains("Badger OS - Phase 1 Test\r\n"));
+        assert!(rendered.contains("[CPU ] Architecture fake64 active in EL1\r\n"));
+        assert!(rendered.contains(
+            "[CAPS] ASID: 16-bit hardware | IOMMU: absent (DMA policy: forbid(unsafe_code)) | PAC: absent\r\n"
+        ));
         assert!(rendered.contains("[OK  ] Kernel up and running (idle loop).\r\n"));
+    }
+
+    #[test]
+    fn active_microkernel_accumulates_monotonic_uptime_from_timer_ticks() {
+        let caps = HardwareCapabilities::new(
+            AsidSupport::Absent,
+            IommuSupport::Absent,
+            PacSupport::Absent,
+        );
+        let mut adapter = FkAdapter::<4, 4>::new("sim64", "RING0", caps);
+        adapter.push_event(KernelEvent::TimerTick { delta_ns: 250_000 });
+        adapter.push_event(KernelEvent::TimerTick { delta_ns: 750_000 });
+
+        let mut sink = FkConsole::<256>::new();
+        let mut live = Microkernel::new(&mut adapter).boot(&mut sink);
+        live.step();
+        live.step();
+        assert_eq!(live.uptime_ns(), 1_000_000);
     }
 }
