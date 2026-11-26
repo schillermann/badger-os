@@ -24,7 +24,7 @@ Bring up hardware memory protection, interrupts, and frame ownership tracking.
 - [x] Define the `Platform` hardware-inversion trait (`KernelEvent`, `HardwareCapabilities`, protection-domain intents)
 - [x] Implement physical frame allocator & page ownership state machine (`Exclusive` vs. `Frozen`) in `badger-core`
 - [x] Set up AArch64 exception vector tables (`EL1` / `EL0` sync traps, faults, IRQs) & GIC interrupt controller
-- [ ] Implement AArch64 4-level MMU page tables (`TTBR0_EL1` / `TTBR1_EL1`) with strict `W^X` enforcement
+- [x] Implement AArch64 4-level MMU page tables (`TTBR0_EL1` / `TTBR1_EL1`) with strict `W^X` enforcement
 - [ ] Wire up hardware timer ticks (ARM Generic Timer) to drive kernel timekeeping
 
 ---

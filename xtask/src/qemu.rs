@@ -72,6 +72,10 @@ impl BootTranscript {
         if text.contains("[PANIC]") {
             BootVerdict::Panicked
         } else if text.contains("[TRAP ] VBAR_EL1 installed at ")
+            && text.contains("[MMU  ] 4-level VMSAv8-64 active ")
+            && text.contains(
+                "[MMU  ] Self-test ok: TTBR1 W^X + guard page & TTBR0 ASID isolation verified\r\n",
+            )
             && text.contains("[GIC  ] GICv2 active ")
             && text
                 .contains("[TRAP ] Self-test ok: SVC sync trap & GICv2 SGI 0 -> EOI verified\r\n")
@@ -281,8 +285,13 @@ mod tests {
     #[test]
     fn transcript_detects_ready_milestone_only_when_el1_caps_and_ok_are_present() {
         let mut transcript = BootTranscript::new();
-        transcript.append(b"[TRAP ] VBAR_EL1 installed at 0x40080800\r\n");
-        transcript.append(b"[GIC  ] GICv2 active (dist=0x08000000..0x08010000)\r\n");
+        transcript.append(b"[TRAP ] VBAR_EL1 installed at 0xffff000040083800\r\n");
+        transcript.append(b"[MMU  ] 4-level VMSAv8-64 active (TTBR1=0x400a9000)\r\n");
+        transcript.append(
+            b"[MMU  ] Self-test ok: TTBR1 W^X + guard page & TTBR0 ASID isolation verified\r\n",
+        );
+        transcript
+            .append(b"[GIC  ] GICv2 active (dist=0xffff000008000000..0xffff000008010000)\r\n");
         transcript.append(b"[TRAP ] Self-test ok: SVC sync trap & GICv2 SGI 0 -> EOI verified\r\n");
         transcript.append(b"[CPU ] Architecture aarch64 active in EL1\r\n");
         transcript.append(b"[CAPS] ASID: 16-bit hardware | IOMMU: absent\r\n");

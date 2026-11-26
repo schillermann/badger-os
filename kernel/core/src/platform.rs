@@ -4,6 +4,8 @@ use crate::capabilities::{HardwareCapabilities, TlbDiscipline};
 use crate::console::{Console, Scribe, TaggedConsole};
 use crate::domain::{DomainId, FrameAddress, IrqLine, PageAccess, VirtualPage};
 use crate::event::KernelEvent;
+use crate::irq::IrqChip;
+use crate::mmu::{Mmu, PageMapping};
 use crate::ownership::{FrameDisposition, MemoryFault, OwnershipTransition, PageSpace};
 
 /// High-level architectural intent issued by `badger-core` to the active [`Platform`].
@@ -57,6 +59,31 @@ impl fmt::Display for KernelIntent {
     }
 }
 
+impl KernelIntent {
+    /// Dispatches this intent directly to `mmu` or `irq_chip` (*Tell, Don't Ask*),
+    /// eliminating duplicated `match intent` blocks across [`Platform`] implementations.
+    pub fn execute<M: Mmu, I: IrqChip>(
+        self,
+        mmu: &mut M,
+        irq_chip: &mut I,
+    ) -> Result<(), PlatformFault> {
+        match self {
+            Self::ActivateDomain(domain) => mmu.activate(domain),
+            Self::MapPage {
+                domain,
+                page,
+                frame,
+                access,
+            } => mmu.map(PageMapping::new(domain, page, frame, access)),
+            Self::UnmapPage { domain, page } => mmu.unmap(domain, page),
+            Self::FlushTlb => mmu.flush_tlb(),
+            Self::AcknowledgeIrq(irq) => irq_chip
+                .complete(irq)
+                .map_err(|_| PlatformFault::InvalidIrq),
+        }
+    }
+}
+
 /// Failure reason returned when a [`Platform`] cannot fulfill a [`KernelIntent`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlatformFault {
@@ -72,6 +99,12 @@ pub enum PlatformFault {
     UnownedFrame,
     /// Mapping violates Badger OS's `1 Writer XOR N Readers` physical frame ownership law.
     FrameAliasForbidden,
+    /// Requested [`DomainId`] exceeds the MMU's supported protection-domain table capacity.
+    InvalidDomain,
+    /// Requested [`VirtualPage`] violates canonical or kernel/user realm partitioning.
+    InvalidVirtualAddress,
+    /// Post-boot mutation (`map` / `unmap`) targeted the sealed kernel protection domain.
+    KernelSealed,
     /// Unknown or unroutable hardware interrupt line.
     InvalidIrq,
 }

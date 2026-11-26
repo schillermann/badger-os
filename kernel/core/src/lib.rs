@@ -4,18 +4,20 @@
 //! `badger-core` — Hardware-blind microkernel core of Badger OS.
 //!
 //! Designed in strict *Elegant Objects* style:
-//! - Hardware-inversion contracts [`Platform`], [`IrqChip`], and [`EventSource`] (pure domain
-//!   nouns without `-er` suffixes) with normalized [`KernelEvent`] inputs,
+//! - Hardware-inversion contracts [`Platform`], [`Mmu`], [`IrqChip`], and [`EventSource`] (pure
+//!   domain nouns without `-er` suffixes) with normalized [`KernelEvent`] inputs,
 //!   [`HardwareCapabilities`] security-policy derivation, and [`KernelIntent`] commands
 //! - Physical frame management ([`FramePool`], [`ContiguousFramePool`], [`FrameSpan`]) and
 //!   `1 Writer XOR N Readers` page-ownership state machine ([`PageState`], [`PageSpace`],
 //!   [`OwnedPageSpace`]) with compile-time [`core::num::NonZeroU16`] reader guarantees
-//! - Compile-time `W^X` [`PageAccess`], [`MonotonicClock`], [`EventQueue`], and 4 KiB-aligned
-//!   [`FrameAddress`] / [`VirtualPage`] domain objects
+//! - Compile-time `W^X` [`PageAccess`], [`PageMapping`], [`MonotonicClock`], [`EventQueue`], and
+//!   4 KiB-aligned [`FrameAddress`] / [`VirtualPage`] domain objects
 //! - Single-point *Tell, Don't Ask* event delivery ([`KernelEvent::deliver`] / [`EventTarget`])
 //!   delegating `LiveKernel::step` into composable [`Reaction`] objects
 //! - Zero-cost composable **Decorators** ([`AsidCompensatedPlatform`], [`CheckedMmuPlatform`],
-//!   [`OwnershipGuardedPlatform`], [`TracedPlatform`], [`BoundedIrqChip`],
+//!   [`OwnershipGuardedPlatform`], [`TracedPlatform`], [`BoundedDomainMmu`], [`SplitRealmMmu`],
+//!   [`AsidElidedMmu`], [`SealedKernelMmu`], [`AliasGuardedMmu`], [`OwnedMmu`], [`TracedMmu`],
+//!   [`BoundedIrqChip`],
 //!   [`DisciplinedIrqChip`], [`StormGuardedIrqChip`], [`TracedIrqChip`],
 //!   [`PrioritizedEventSource`], [`CappedEventSource`], [`TracedEventSource`],
 //!   [`QuotaFramePool`], [`ReservedFramePool`], [`QuarantinedFramePool`],
@@ -25,8 +27,9 @@
 //!   [`CountedReaction`], [`CrLfConsole`], [`SanitizedConsole`], [`TaggedConsole`],
 //!   [`CappedConsole`], [`MirroredConsole`], [`BannerKernel`], [`LoggedKernel`],
 //!   [`CountedKernel`], [`CountedLiveKernel`]) and **Envelopes** ([`SafeSerialConsole`],
-//!   [`CoreReaction`], [`BoundedPageSpace`], [`SafeIrqChip`])
-//! - First-class fail-fast fakes ([`FkPlatform`], [`FkIrqChip`], [`FkFramePool`], [`FkConsole`]).
+//!   [`CoreReaction`], [`BoundedPageSpace`], [`SafeMmu`], [`SafeIrqChip`])
+//! - First-class fail-fast fakes ([`FkPlatform`], [`FkMmu`], [`FkIrqChip`], [`FkFramePool`],
+//!   [`FkConsole`]).
 
 pub mod capabilities;
 pub mod console;
@@ -35,6 +38,7 @@ pub mod event;
 pub mod frame;
 pub mod irq;
 pub mod kernel;
+pub mod mmu;
 pub mod ownership;
 pub mod platform;
 pub mod reaction;
@@ -66,6 +70,10 @@ pub use irq::{
 pub use kernel::{
     ActiveMicrokernel, BannerKernel, BoundedSystem, CountedKernel, CountedLiveKernel,
     EternalSystem, Kernel, LiveKernel, LoggedKernel, Microkernel,
+};
+pub use mmu::{
+    AliasGuardedMmu, AsidElidedMmu, BoundedDomainMmu, FkMmu, Mmu, OwnedMmu, PageMapping, SafeMmu,
+    SealedKernelMmu, SplitRealmMmu, TracedMmu,
 };
 pub use ownership::{
     BoundedPageSpace, DomainQuotaPageSpace, FrameDisposition, MemoryFault, OwnedPageSpace,

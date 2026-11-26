@@ -2,11 +2,46 @@ use std::collections::{BTreeMap, VecDeque};
 use std::thread;
 
 use badger_core::{
-    AsidSupport, Console, DomainId, FrameAddress, HardwareCapabilities, IommuSupport, KernelEvent,
-    KernelIntent, PacSupport, PageAccess, Platform, PlatformFault, Scribe, VirtualPage,
+    AsidSupport, Console, DomainId, FrameAddress, HardwareCapabilities, IommuSupport, IrqChip,
+    IrqFault, IrqLine, KernelEvent, KernelIntent, Mmu, PacSupport, PageAccess, PageMapping,
+    Platform, PlatformFault, Scribe, VirtualPage,
 };
 
-/// Software protection-domain translation table used by [`LinuxSimPlatform`].
+/// Software interrupt completion sink used by [`LinuxSimPlatform`].
+struct SimulatedIrqSink {
+    completed: usize,
+}
+
+impl SimulatedIrqSink {
+    const fn from_count(completed: usize) -> Self {
+        Self { completed }
+    }
+
+    const fn new() -> Self {
+        Self::from_count(0)
+    }
+}
+
+impl IrqChip for SimulatedIrqSink {
+    fn unmask(&mut self, _irq: IrqLine) -> Result<(), IrqFault> {
+        Ok(())
+    }
+
+    fn mask(&mut self, _irq: IrqLine) -> Result<(), IrqFault> {
+        Ok(())
+    }
+
+    fn claim_pending(&mut self) -> Option<IrqLine> {
+        None
+    }
+
+    fn complete(&mut self, _irq: IrqLine) -> Result<(), IrqFault> {
+        self.completed = self.completed.saturating_add(1);
+        Ok(())
+    }
+}
+
+/// Software protection-domain translation table implementing [`Mmu`] inside [`LinuxSimPlatform`].
 struct SimulatedMmu {
     active_domain: DomainId,
     mappings: BTreeMap<(DomainId, VirtualPage), (FrameAddress, PageAccess)>,
@@ -21,33 +56,32 @@ impl SimulatedMmu {
             tlb_flushes: 0,
         }
     }
+}
 
-    fn apply(&mut self, intent: KernelIntent) -> Result<(), PlatformFault> {
-        match intent {
-            KernelIntent::ActivateDomain(domain) => {
-                self.active_domain = domain;
-                Ok(())
-            }
-            KernelIntent::MapPage {
-                domain,
-                page,
-                frame,
-                access,
-            } => {
-                self.mappings.insert((domain, page), (frame, access));
-                Ok(())
-            }
-            KernelIntent::UnmapPage { domain, page } => self
-                .mappings
-                .remove(&(domain, page))
-                .map(|_| ())
-                .ok_or(PlatformFault::NotMapped),
-            KernelIntent::FlushTlb => {
-                self.tlb_flushes = self.tlb_flushes.saturating_add(1);
-                Ok(())
-            }
-            KernelIntent::AcknowledgeIrq(_) => Ok(()),
-        }
+impl Mmu for SimulatedMmu {
+    fn activate(&mut self, domain: DomainId) -> Result<(), PlatformFault> {
+        self.active_domain = domain;
+        Ok(())
+    }
+
+    fn map(&mut self, mapping: PageMapping) -> Result<(), PlatformFault> {
+        self.mappings.insert(
+            (mapping.domain(), mapping.page()),
+            (mapping.frame(), mapping.access()),
+        );
+        Ok(())
+    }
+
+    fn unmap(&mut self, domain: DomainId, page: VirtualPage) -> Result<(), PlatformFault> {
+        self.mappings
+            .remove(&(domain, page))
+            .map(|_| ())
+            .ok_or(PlatformFault::NotMapped)
+    }
+
+    fn flush_tlb(&mut self) -> Result<(), PlatformFault> {
+        self.tlb_flushes = self.tlb_flushes.saturating_add(1);
+        Ok(())
     }
 }
 
@@ -55,6 +89,7 @@ impl SimulatedMmu {
 pub struct LinuxSimPlatform {
     capabilities: HardwareCapabilities,
     mmu: SimulatedMmu,
+    irq_sink: SimulatedIrqSink,
     events: VecDeque<KernelEvent>,
 }
 
@@ -64,6 +99,7 @@ impl LinuxSimPlatform {
         Self {
             capabilities,
             mmu: SimulatedMmu::new(),
+            irq_sink: SimulatedIrqSink::new(),
             events: VecDeque::new(),
         }
     }
@@ -128,7 +164,7 @@ impl Platform for LinuxSimPlatform {
     }
 
     fn apply(&mut self, intent: KernelIntent) -> Result<(), PlatformFault> {
-        self.mmu.apply(intent)
+        intent.execute(&mut self.mmu, &mut self.irq_sink)
     }
 }
 

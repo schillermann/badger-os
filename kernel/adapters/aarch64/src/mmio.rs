@@ -1,5 +1,9 @@
 use core::fmt;
 
+use badger_core::{
+    DomainId, FrameAddress, Mmu, PageAccess, PageMapping, PlatformFault, VirtualPage,
+};
+
 /// Bounded MMIO peripheral aperture encapsulating aligned volatile 32-bit register access.
 ///
 /// Enforces alignment and aperture bounds (`offset + 4 <= size`) on every access,
@@ -49,6 +53,39 @@ impl MmioRegion {
         // SAFETY: `validate_u32_offset` guarantees 4-byte alignment and `[base, base + size)`
         // bounds; the caller upholds that this aperture maps valid device MMIO registers.
         unsafe { core::ptr::write_volatile(reg, value) }
+    }
+
+    /// Maps every 4 KiB page of this aperture into [`DomainId::KERNEL`] as [`PageAccess::DeviceMmio`].
+    pub fn map_into_kernel<M: Mmu>(
+        self,
+        mmu: &mut M,
+        virt_offset: u64,
+    ) -> Result<(), PlatformFault> {
+        assert!(
+            self.size > 0 && self.size.is_multiple_of(4096),
+            "MMIO aperture size must be a non-zero multiple of 4 KiB"
+        );
+        let base_vaddr = self.base as u64;
+        assert!(
+            base_vaddr >= virt_offset,
+            "kernel MMIO aperture must reside in higher-half virtual space"
+        );
+        let pages = self.size / 4096;
+        for step in 0..pages {
+            let vaddr = base_vaddr + (step as u64) * 4096;
+            let paddr = vaddr - virt_offset;
+            let page =
+                VirtualPage::from_aligned(vaddr).ok_or(PlatformFault::InvalidVirtualAddress)?;
+            let frame =
+                FrameAddress::from_aligned(paddr).ok_or(PlatformFault::InvalidVirtualAddress)?;
+            mmu.map(PageMapping::new(
+                DomainId::KERNEL,
+                page,
+                frame,
+                PageAccess::DeviceMmio,
+            ))?;
+        }
+        Ok(())
     }
 }
 

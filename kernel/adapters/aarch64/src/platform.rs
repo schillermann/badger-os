@@ -1,39 +1,41 @@
 #![forbid(unsafe_code)]
 
 use badger_core::{
-    Console, DomainId, EventSource, HardwareCapabilities, IrqChip, IrqEventSource, KernelEvent,
-    KernelIntent, Platform, PlatformFault, PrioritizedEventSource,
+    Console, EventSource, HardwareCapabilities, IrqChip, IrqEventSource, KernelEvent, KernelIntent,
+    Mmu, Platform, PlatformFault, PrioritizedEventSource,
 };
 
 use crate::cpu::{Aarch64Cpu, El1IrqWindow};
 
 /// Bare-metal ARMv8-A (`AArch64`) hardware [`Platform`] composed over an injected
-/// synchronous trap [`EventSource`] and a decorated [`IrqChip`].
-pub struct Aarch64Platform<S, I> {
+/// synchronous trap [`EventSource`], a decorated [`IrqChip`], and a 4-level [`Mmu`].
+pub struct Aarch64Platform<S, I, M> {
     cpu: Aarch64Cpu,
     traps: S,
     irq_chip: I,
+    mmu: M,
 }
 
-impl<S, I> Aarch64Platform<S, I> {
-    /// Code-free constructor binding `cpu`, synchronous `traps`, and `irq_chip`.
-    pub const fn new(cpu: Aarch64Cpu, traps: S, irq_chip: I) -> Self {
+impl<S, I, M> Aarch64Platform<S, I, M> {
+    /// Code-free primary constructor binding `cpu`, synchronous `traps`, `irq_chip`, and `mmu`.
+    pub const fn new(cpu: Aarch64Cpu, traps: S, irq_chip: I, mmu: M) -> Self {
         Self {
             cpu,
             traps,
             irq_chip,
+            mmu,
         }
     }
 }
 
-impl<S: EventSource, I: IrqChip> Aarch64Platform<S, I> {
+impl<S: EventSource, I: IrqChip, M> Aarch64Platform<S, I, M> {
     fn poll_pending(&mut self) -> Option<KernelEvent> {
         PrioritizedEventSource::new(&mut self.traps, IrqEventSource::new(&mut self.irq_chip))
             .poll_event()
     }
 }
 
-impl<S: EventSource, I: IrqChip> Platform for Aarch64Platform<S, I> {
+impl<S: EventSource, I: IrqChip, M: Mmu> Platform for Aarch64Platform<S, I, M> {
     fn announce(&self, console: &mut dyn Console) {
         self.cpu.announce(console);
     }
@@ -56,19 +58,6 @@ impl<S: EventSource, I: IrqChip> Platform for Aarch64Platform<S, I> {
     }
 
     fn apply(&mut self, intent: KernelIntent) -> Result<(), PlatformFault> {
-        match intent {
-            KernelIntent::ActivateDomain(id) if id == DomainId::KERNEL => Ok(()),
-            KernelIntent::FlushTlb => {
-                self.cpu.flush_tlb_el1();
-                Ok(())
-            }
-            KernelIntent::AcknowledgeIrq(irq) => self
-                .irq_chip
-                .complete(irq)
-                .map_err(|_| PlatformFault::InvalidIrq),
-            KernelIntent::ActivateDomain(_)
-            | KernelIntent::MapPage { .. }
-            | KernelIntent::UnmapPage { .. } => Err(PlatformFault::MmuNotReady),
-        }
+        intent.execute(&mut self.mmu, &mut self.irq_chip)
     }
 }

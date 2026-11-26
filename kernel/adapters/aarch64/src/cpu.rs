@@ -92,20 +92,6 @@ impl Aarch64Cpu {
         HardwareCapabilities::new(asid, IommuSupport::Absent, pac)
     }
 
-    /// Invalidates all EL1 stage-1 TLB entries (`tlbi vmalle1`) with synchronization barriers.
-    pub fn flush_tlb_el1(self) {
-        // SAFETY: `tlbi vmalle1` + `dsb ish` + `isb` is the architectural `EL1` TLB shootdown
-        // sequence; it does not touch the stack or processor condition flags.
-        unsafe {
-            core::arch::asm!(
-                "tlbi vmalle1",
-                "dsb ish",
-                "isb",
-                options(nostack, preserves_flags),
-            );
-        }
-    }
-
     /// Relaxes the processor until the next event (`wfe`).
     pub fn relax(self) {
         // SAFETY: `wfe` is an architectural hint instruction valid in `EL1` with no side effects.
