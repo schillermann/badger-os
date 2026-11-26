@@ -32,9 +32,10 @@ Badger OS is built on a strict **Defense-in-Depth** model that brings Rust's com
 
 ```text
 ├── docs/           # Architectural specifications & design documents
-├── kernel/         # Current bootstrap kernel (transitioning into core/ + adapters/)
-│   ├── core/       # Planned: Pure, hardware-independent microkernel library
-│   └── adapters/   # Planned: Architecture & platform adapters (aarch64, riscv64, sim)
+├── kernel/         # Microkernel workspace crates
+│   ├── core/       # Pure, hardware-independent microkernel library (`badger-core`)
+│   └── adapters/   # Architecture & platform adapters (`adapter-aarch64`, `adapter-linux-sim`, planned `riscv64`)
+├── xtask/          # Build, test, and QEMU emulation automation (`cargo xtask`)
 ├── abi/            # Planned: Thin syscall & capability wrapper crate for user space
 ├── drivers/        # Isolated user-space device drivers (first- & third-party)
 ├── apps/           # Isolated native Rust applications (`no_std`)
@@ -73,16 +74,28 @@ cargo install cargo-binutils
 Emulates a generic ARMv8-A virtual board (`Cortex-A72`, GIC, PL011 UART, MMU):
 
 ```bash
-cargo build
+# Run fmt, clippy, host unit tests, bare-metal build, and QEMU EL1/EL2 smoke tests
+cargo xtask test
+
+# Run badger-core directly on the Linux host via adapter-linux-sim
+cargo xtask sim
+
+# Build and boot adapter-aarch64 in QEMU (press Ctrl+A then X to exit)
+cargo xtask run
+```
+
+Or invoke QEMU manually after `cargo xtask build`:
+
+```bash
 qemu-system-aarch64 \
   -M virt \
   -cpu cortex-a72 \
   -smp 4 \
   -m 512M \
+  -net none \
   -nographic \
-  -kernel target/aarch64-unknown-none/debug/badger-kernel
+  -kernel target/aarch64-unknown-none/debug/adapter-aarch64
 ```
-*(Or simply run `cargo run`. Press `Ctrl+A` then `X` to exit QEMU).*
 
 #### Raspberry Pi Emulation (`raspi3b` / `raspi4b`)
 To test Raspberry Pi-specific peripherals (GPIO, Mini-UART / PL011, Mailbox):
@@ -100,5 +113,5 @@ qemu-system-aarch64 \
 Append `-S -s` to your QEMU command to pause execution at startup and open a GDB server on port `1234`, then connect from a second terminal:
 
 ```bash
-gdb-multiarch target/aarch64-unknown-none/debug/badger-kernel -ex "target remote :1234"
+gdb-multiarch target/aarch64-unknown-none/debug/adapter-aarch64 -ex "target remote :1234"
 ```

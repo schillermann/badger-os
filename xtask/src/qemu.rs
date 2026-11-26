@@ -1,0 +1,272 @@
+use std::ffi::OsString;
+use std::io::Read;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::cargo::ArtifactProfile;
+use crate::task::{AnnouncedTask, DynamicProcess, Sequence, Task};
+
+/// Launches the compiled `adapter-aarch64` ELF interactively inside `qemu-system-aarch64`.
+pub struct QemuMachine<'a, P> {
+    workspace: &'a Path,
+    profile: P,
+}
+
+impl<'a, P> QemuMachine<'a, P> {
+    pub const fn new(workspace: &'a Path, profile: P) -> Self {
+        Self { workspace, profile }
+    }
+}
+
+impl<P: ArtifactProfile> Task for QemuMachine<'_, P> {
+    fn perform(&self) -> Result<(), String> {
+        let image =
+            self.profile
+                .binary_path(self.workspace, "aarch64-unknown-none", "adapter-aarch64");
+        let args = vec![
+            OsString::from("-M"),
+            OsString::from("virt"),
+            OsString::from("-cpu"),
+            OsString::from("cortex-a72"),
+            OsString::from("-smp"),
+            OsString::from("4"),
+            OsString::from("-m"),
+            OsString::from("512M"),
+            OsString::from("-net"),
+            OsString::from("none"),
+            OsString::from("-nographic"),
+            OsString::from("-kernel"),
+            image.into_os_string(),
+        ];
+        DynamicProcess::new(self.workspace, "qemu-system-aarch64", args).perform()
+    }
+}
+
+/// Evaluation verdict of a captured bare-metal serial boot stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BootVerdict {
+    Incomplete,
+    Ready,
+    Panicked,
+}
+
+/// Captured serial boot transcript classifying bring-up completion vs kernel panic.
+struct BootTranscript {
+    bytes: Vec<u8>,
+}
+
+impl BootTranscript {
+    const fn new() -> Self {
+        Self { bytes: Vec::new() }
+    }
+
+    fn append(&mut self, chunk: &[u8]) {
+        self.bytes.extend_from_slice(chunk);
+    }
+
+    fn verdict(&self) -> BootVerdict {
+        let text = String::from_utf8_lossy(&self.bytes);
+        if text.contains("[PANIC]") {
+            BootVerdict::Panicked
+        } else if text.contains("[CPU ] Architecture aarch64 active in EL1\r\n")
+            && text.contains("[OK  ] Kernel up and running (idle loop).\r\n")
+        {
+            BootVerdict::Ready
+        } else {
+            BootVerdict::Incomplete
+        }
+    }
+
+    fn render(&self) -> String {
+        String::from_utf8_lossy(&self.bytes).into_owned()
+    }
+}
+
+/// Headless QEMU process guard that automatically kills and reaps the emulator on `Drop`.
+struct PipedQemu {
+    child: Child,
+    serial_rx: Receiver<Result<Vec<u8>, String>>,
+}
+
+impl PipedQemu {
+    fn spawn(workspace: &Path, board: &str, image: &Path) -> Result<Self, String> {
+        let mut child = Command::new("qemu-system-aarch64")
+            .current_dir(workspace)
+            .args([
+                "-M",
+                board,
+                "-cpu",
+                "cortex-a72",
+                "-smp",
+                "4",
+                "-m",
+                "128M",
+                "-net",
+                "none",
+                "-display",
+                "none",
+                "-serial",
+                "stdio",
+                "-kernel",
+            ])
+            .arg(image)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|err| format!("unable to spawn qemu-system-aarch64 ({board}): {err}"))?;
+
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| String::from("missing piped stdout from QEMU"))?;
+
+        let (tx, serial_rx) = mpsc::channel();
+        thread::spawn(move || Self::pump_serial(&mut stdout, &tx));
+
+        Ok(Self { child, serial_rx })
+    }
+
+    fn pump_serial(stdout: &mut dyn Read, tx: &mpsc::Sender<Result<Vec<u8>, String>>) {
+        let mut chunk = [0_u8; 256];
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(count) if tx.send(Ok(chunk[..count].to_vec())).is_err() => break,
+                Ok(_) => {}
+                Err(err) => {
+                    let _ = tx.send(Err(err.to_string()));
+                    break;
+                }
+            }
+        }
+    }
+
+    fn await_ready(&self, board: &str, timeout: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        let mut transcript = BootTranscript::new();
+
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(format!(
+                    "QEMU boot probe on `{board}` timed out; output:\n{}",
+                    transcript.render()
+                ));
+            }
+            let chunk = self
+                .serial_rx
+                .recv_timeout(remaining)
+                .map_err(|_| {
+                    format!(
+                        "QEMU boot probe on `{board}` ended prematurely; output:\n{}",
+                        transcript.render()
+                    )
+                })?
+                .map_err(|err| format!("QEMU serial pipe read error: {err}"))?;
+
+            transcript.append(&chunk);
+            match transcript.verdict() {
+                BootVerdict::Ready => return Ok(()),
+                BootVerdict::Panicked => {
+                    return Err(format!(
+                        "kernel panicked on `{board}`:\n{}",
+                        transcript.render()
+                    ));
+                }
+                BootVerdict::Incomplete => {}
+            }
+        }
+    }
+}
+
+impl Drop for PipedQemu {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Automated headless QEMU boot probe verifying `adapter-aarch64` bring-up on `board`.
+pub struct QemuBootProbe<'a, P> {
+    workspace: &'a Path,
+    board: &'a str,
+    profile: P,
+}
+
+impl<'a, P> QemuBootProbe<'a, P> {
+    pub const fn new(workspace: &'a Path, board: &'a str, profile: P) -> Self {
+        Self {
+            workspace,
+            board,
+            profile,
+        }
+    }
+}
+
+impl<P: ArtifactProfile> Task for QemuBootProbe<'_, P> {
+    fn perform(&self) -> Result<(), String> {
+        let image =
+            self.profile
+                .binary_path(self.workspace, "aarch64-unknown-none", "adapter-aarch64");
+        let qemu = PipedQemu::spawn(self.workspace, self.board, &image)?;
+        qemu.await_ready(self.board, Duration::from_secs(5))
+    }
+}
+
+/// Envelope executing headless QEMU boot smoke tests across both `EL1` (`virt`)
+/// and `EL2 -> EL1` (`virt,virtualization=on`) entry paths.
+pub struct QemuSmokeTest<'a, P> {
+    inner: Sequence<
+        AnnouncedTask<'static, QemuBootProbe<'a, P>>,
+        AnnouncedTask<'static, QemuBootProbe<'a, P>>,
+    >,
+}
+
+impl<'a, P: Copy> QemuSmokeTest<'a, P> {
+    pub const fn new(workspace: &'a Path, profile: P) -> Self {
+        Self {
+            inner: Sequence::new(
+                AnnouncedTask::new(
+                    "Probing QEMU boot in direct EL1 mode (-M virt)",
+                    QemuBootProbe::new(workspace, "virt", profile),
+                ),
+                AnnouncedTask::new(
+                    "Probing QEMU boot via EL2 -> EL1 transition (-M virt,virtualization=on)",
+                    QemuBootProbe::new(workspace, "virt,virtualization=on", profile),
+                ),
+            ),
+        }
+    }
+}
+
+impl<P: ArtifactProfile> Task for QemuSmokeTest<'_, P> {
+    fn perform(&self) -> Result<(), String> {
+        self.inner.perform()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transcript_detects_ready_milestone_only_when_el1_and_ok_are_present() {
+        let mut transcript = BootTranscript::new();
+        transcript.append(b"[CPU ] Architecture aarch64 active in EL1\r\n");
+        assert_eq!(transcript.verdict(), BootVerdict::Incomplete);
+
+        transcript.append(b"[OK  ] Kernel up and running (idle loop).\r\n");
+        assert_eq!(transcript.verdict(), BootVerdict::Ready);
+    }
+
+    #[test]
+    fn transcript_flags_kernel_panic_immediately() {
+        let mut transcript = BootTranscript::new();
+        transcript.append(b"[PANIC] assertion failed\r\n");
+        assert_eq!(transcript.verdict(), BootVerdict::Panicked);
+    }
+}

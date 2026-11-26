@@ -1,0 +1,9 @@
+[package]
+name = "adapter-linux-sim"
+version = "0.1.0"
+edition = "2021"
+description = "Hosted Linux user-space simulation adapter for Badger OS"
+license = "MIT"
+
+[dependencies]
+badger-core = { path = "../../core" }

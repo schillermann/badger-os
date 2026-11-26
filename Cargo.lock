@@ -3,5 +3,23 @@
 version = 4
 
 [[package]]
-name = "badger-kernel"
+name = "adapter-aarch64"
+version = "0.1.0"
+dependencies = [
+ "badger-core",
+]
+
+[[package]]
+name = "adapter-linux-sim"
+version = "0.1.0"
+dependencies = [
+ "badger-core",
+]
+
+[[package]]
+name = "badger-core"
+version = "0.1.0"
+
+[[package]]
+name = "xtask"
 version = "0.1.0"

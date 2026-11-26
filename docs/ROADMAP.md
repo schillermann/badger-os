@@ -13,8 +13,8 @@ Establish the build setup, early boot flow, architectural direction, and core/ad
 - [x] Minimal AArch64 `_start` boot stub (core parking, stack, `.bss` init) & QEMU `virt` linker script
 - [x] Early PL011 UART serial output & panic handler
 - [x] Define core architecture (`Adapter` pattern, `CapTable`, `1 Writer XOR N Readers`, single-primitive IPC, safe DMA)
-- [ ] Restructure `kernel/` into hardware-blind `badger-core` library + `adapter-aarch64` binary (with `cargo xtask` runner)
-- [ ] Add `adapter-linux-sim` skeleton to run and test `badger-core` directly as a host Linux process
+- [x] Restructure `kernel/` into hardware-blind `badger-core` library + `adapter-aarch64` binary (with `cargo xtask` runner)
+- [x] Add `adapter-linux-sim` skeleton to run and test `badger-core` directly as a host Linux process
 
 ---
 

@@ -1,0 +1,15 @@
+[package]
+name = "adapter-aarch64"
+version = "0.1.0"
+edition = "2021"
+description = "AArch64 bare-metal hardware adapter for Badger OS"
+license = "MIT"
+
+[dependencies]
+badger-core = { path = "../../core" }
+
+[[bin]]
+name = "adapter-aarch64"
+path = "src/main.rs"
+test = false
+bench = false

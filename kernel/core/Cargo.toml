@@ -1,0 +1,9 @@
+[package]
+name = "badger-core"
+version = "0.1.0"
+edition = "2021"
+description = "Hardware-blind pure-Rust microkernel core for Badger OS"
+license = "MIT"
+
+[lib]
+path = "src/lib.rs"

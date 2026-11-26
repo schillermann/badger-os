@@ -1,11 +1,16 @@
 [workspace]
 members = [
-    "kernel",
+    "kernel/core",
+    "kernel/adapters/aarch64",
+    "kernel/adapters/linux-sim",
+    "xtask",
+]
+default-members = [
+    "kernel/core",
+    "kernel/adapters/linux-sim",
+    "xtask",
 ]
 resolver = "2"
-
-[profile.dev]
-panic = "abort"
 
 [profile.release]
 panic = "abort"
