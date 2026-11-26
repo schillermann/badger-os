@@ -2,6 +2,7 @@ use crate::console::{Console, Scribe, TaggedConsole};
 use crate::domain::{IrqLine, MonotonicClock, SyscallPayload};
 use crate::event::{EventTarget, KernelEvent, PageFaultRecord};
 use crate::platform::{KernelIntent, Platform};
+use crate::timer::TimerQuantum;
 
 /// Cohesive domain reaction to a single normalized [`KernelEvent`].
 ///
@@ -304,6 +305,107 @@ impl<R: TimeSource> TimeSource for CountedReaction<'_, R> {
     }
 }
 
+struct ClampedTickEvent {
+    ceiling: TimerQuantum,
+    normalized: KernelEvent,
+}
+
+impl<P: Platform> EventTarget<P> for ClampedTickEvent {
+    fn on_timer_tick(&mut self, delta_ns: u64, _platform: &mut P) {
+        self.normalized = KernelEvent::TimerTick {
+            delta_ns: delta_ns.min(self.ceiling.nanos().get()),
+        };
+    }
+}
+
+/// [`Reaction`] decorator bounding single-event [`KernelEvent::TimerTick`] increments to `ceiling`.
+///
+/// Uses [`KernelEvent::deliver`] (*Tell, Don't Ask*) without external `match` branching.
+pub struct ClampedTickReaction<R> {
+    ceiling: TimerQuantum,
+    origin: R,
+}
+
+impl<R> ClampedTickReaction<R> {
+    /// Code-free constructor capping `TimerTick` deltas forwarded into `origin` at `ceiling`.
+    pub const fn new(ceiling: TimerQuantum, origin: R) -> Self {
+        Self { ceiling, origin }
+    }
+}
+
+impl<R: Reaction> Reaction for ClampedTickReaction<R> {
+    fn react<P: Platform>(&mut self, event: KernelEvent, platform: &mut P) {
+        let mut filter = ClampedTickEvent {
+            ceiling: self.ceiling,
+            normalized: event,
+        };
+        event.deliver(platform, &mut filter);
+        self.origin.react(filter.normalized, platform);
+    }
+}
+
+impl<R: TimeSource> TimeSource for ClampedTickReaction<R> {
+    fn uptime(&self) -> MonotonicClock {
+        self.origin.uptime()
+    }
+}
+
+/// [`Reaction`] decorator inscribing periodic `[TIME ]` heartbeat milestones onto `console`
+/// whenever the inner [`TimeSource`] crosses multiples of `interval`.
+pub struct HeartbeatReaction<C, R> {
+    interval: TimerQuantum,
+    next_milestone: MonotonicClock,
+    console: C,
+    origin: R,
+}
+
+impl<C, R> HeartbeatReaction<C, R> {
+    const fn with_milestone(
+        interval: TimerQuantum,
+        next_milestone: MonotonicClock,
+        console: C,
+        origin: R,
+    ) -> Self {
+        Self {
+            interval,
+            next_milestone,
+            console,
+            origin,
+        }
+    }
+
+    /// Secondary code-free constructor scheduling the first `[TIME ]` milestone at `interval`.
+    pub const fn new(interval: TimerQuantum, console: C, origin: R) -> Self {
+        Self::with_milestone(
+            interval,
+            MonotonicClock::from_nanos(interval.nanos().get()),
+            console,
+            origin,
+        )
+    }
+}
+
+impl<C: Console, R: Reaction + TimeSource> Reaction for HeartbeatReaction<C, R> {
+    fn react<P: Platform>(&mut self, event: KernelEvent, platform: &mut P) {
+        self.origin.react(event, platform);
+        let now = self.origin.uptime();
+        if now.has_reached(self.next_milestone) {
+            Scribe::new(TaggedConsole::new(&mut self.console, "[TIME ] "))
+                .inscribe_line(format_args!("Heartbeat: uptime={now}"));
+            let step = self.interval.nanos().get();
+            let passed = now.elapsed_since(self.next_milestone);
+            let jumps = (passed / step).saturating_add(1);
+            self.next_milestone.advance(jumps.saturating_mul(step));
+        }
+    }
+}
+
+impl<C, R: TimeSource> TimeSource for HeartbeatReaction<C, R> {
+    fn uptime(&self) -> MonotonicClock {
+        self.origin.uptime()
+    }
+}
+
 /// Envelope encapsulating the standard `badger-core` event pipeline
 /// (`AcknowledgedIrqReaction` + `ClockedReaction` + `IdleReaction`).
 pub struct CoreReaction {
@@ -399,5 +501,58 @@ mod tests {
         assert!(traced.contains("[EVENT] TimerTick(500000ns)\n"));
         assert!(traced.contains("[EVENT] Interrupt(33)\n"));
         assert!(traced.contains("[EVENT] PageFault(addr=0x00000000dead0000"));
+    }
+
+    #[test]
+    fn clamped_tick_and_heartbeat_reactions_bound_spikes_and_report_milestones() {
+        let caps = HardwareCapabilities::new(
+            AsidSupport::Absent,
+            IommuSupport::Absent,
+            PacSupport::Absent,
+        );
+        let mut platform = FkPlatform::<4, 4>::new("fake64", "EL1", caps);
+        let mut beat_log = FkConsole::<256>::new();
+
+        let cap = TimerQuantum::from_millis(20).unwrap();
+        let interval = TimerQuantum::from_millis(25).unwrap();
+
+        {
+            let mut reaction = ClampedTickReaction::new(
+                cap,
+                HeartbeatReaction::new(interval, &mut beat_log, CoreReaction::new()),
+            );
+
+            // 10 ms -> below 25 ms threshold, no heartbeat yet:
+            reaction.react(
+                KernelEvent::TimerTick {
+                    delta_ns: 10_000_000,
+                },
+                &mut platform,
+            );
+            assert_eq!(reaction.uptime().nanos(), 10_000_000);
+
+            // 100 ms spike -> clamped to 20 ms -> uptime = 30 ms -> crosses 25 ms milestone!
+            reaction.react(
+                KernelEvent::TimerTick {
+                    delta_ns: 100_000_000,
+                },
+                &mut platform,
+            );
+            assert_eq!(reaction.uptime().nanos(), 30_000_000);
+
+            // Next 15 ms -> uptime = 45 ms (< 50 ms next milestone):
+            reaction.react(
+                KernelEvent::TimerTick {
+                    delta_ns: 15_000_000,
+                },
+                &mut platform,
+            );
+            assert_eq!(reaction.uptime().nanos(), 45_000_000);
+        }
+
+        assert_eq!(
+            beat_log.text().unwrap(),
+            "[TIME ] Heartbeat: uptime=30000000ns\n"
+        );
     }
 }

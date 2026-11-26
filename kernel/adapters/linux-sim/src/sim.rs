@@ -1,9 +1,15 @@
 use badger_core::{
     AsidCompensatedPlatform, BannerKernel, BoundedSystem, CheckedMmuPlatform, Console,
-    CountedKernel, Kernel, LoggedKernel, Microkernel, Scribe, TaggedConsole,
+    CountedKernel, Kernel, LoggedKernel, Microkernel, PeriodicTimerPlatform, Scribe, TaggedConsole,
+    TimerQuantum,
 };
 
 use crate::platform::LinuxSimPlatform;
+
+const SIM_TICK_QUANTUM: TimerQuantum = match TimerQuantum::from_millis(10) {
+    Some(q) => q,
+    None => unreachable!(),
+};
 
 /// Decorator reporting Linux simulation bootstrap parameters prior to `origin.boot(...)`.
 pub struct SimBootKernel<K> {
@@ -57,8 +63,11 @@ impl<C: Console> HostedSimulation<C> {
                     self.cycles,
                     CountedKernel::new(
                         &mut completed_steps,
-                        LoggedKernel::new(Microkernel::new(CheckedMmuPlatform::<_, 64>::new(
-                            AsidCompensatedPlatform::new(LinuxSimPlatform::new()),
+                        LoggedKernel::new(Microkernel::new(PeriodicTimerPlatform::new(
+                            SIM_TICK_QUANTUM,
+                            CheckedMmuPlatform::<_, 64>::new(AsidCompensatedPlatform::new(
+                                LinuxSimPlatform::new(),
+                            )),
                         ))),
                     ),
                 ),

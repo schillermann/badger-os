@@ -12,25 +12,34 @@ mod pl011;
 mod platform;
 mod pte;
 mod syndrome;
+mod timer;
 mod vectors;
 
 use core::arch::global_asm;
 use core::panic::PanicInfo;
 
-use badger_core::{BannerKernel, EternalSystem};
+use badger_core::{BannerKernel, EternalSystem, TimerQuantum};
 
 use crate::boot::{
-    Aarch64BootKernel, Aarch64HardwareKernel, PanicHalt, VerifiedGic, VerifiedMmu, VerifiedVectors,
+    Aarch64BootKernel, Aarch64HardwareKernel, InterruptStage, PanicHalt, VerifiedGic, VerifiedMmu,
+    VerifiedTimer, VerifiedVectors,
 };
 use crate::cpu::Aarch64Cpu;
 use crate::gic::UnarmedGicV2;
 use crate::mmio::MmioRegion;
 use crate::mmu::UnarmedMmu;
 use crate::pl011::VirtConsole;
+use crate::timer::UnarmedGenericTimer;
 use crate::vectors::UnarmedVectors;
 
 /// Higher-half `TTBR1_EL1` offset (`0xFFFF_0000_0000_0000`) applied to `EL1` MMIO & kernel sections.
 const KERNEL_MMIO_OFFSET: usize = 0xffff_0000_0000_0000;
+
+/// Steady-state 100 Hz (`10 ms`) hardware timer tick quantum driving kernel timekeeping.
+const KERNEL_TICK_QUANTUM: TimerQuantum = match TimerQuantum::from_millis(10) {
+    Some(q) => q,
+    None => unreachable!(),
+};
 
 /// 4 KiB PL011 UART MMIO aperture in higher-half `TTBR1_EL1` space (`0xFFFF_0000_0900_0000`).
 const UART0_REGION: MmioRegion = MmioRegion::new(KERNEL_MMIO_OFFSET + 0x0900_0000, 0x1000);
@@ -188,7 +197,11 @@ pub extern "C" fn kernel_main() -> ! {
                 Aarch64HardwareKernel::new(
                     VerifiedVectors::new(UnarmedVectors::new()),
                     VerifiedMmu::new(UnarmedMmu::new(UART0_REGION, GICD_REGION, GICC_REGION)),
-                    VerifiedGic::new(UnarmedGicV2::new(GICD_REGION, GICC_REGION)),
+                    InterruptStage::new(
+                        VerifiedGic::new(UnarmedGicV2::new(GICD_REGION, GICC_REGION)),
+                        VerifiedTimer::new(UnarmedGenericTimer::new()),
+                        KERNEL_TICK_QUANTUM,
+                    ),
                     Aarch64Cpu::new(),
                 ),
             ),

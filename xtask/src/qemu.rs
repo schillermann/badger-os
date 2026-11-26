@@ -79,6 +79,10 @@ impl BootTranscript {
             && text.contains("[GIC  ] GICv2 active ")
             && text
                 .contains("[TRAP ] Self-test ok: SVC sync trap & GICv2 SGI 0 -> EOI verified\r\n")
+            && text.contains("[TIME ] ARM Generic Timer active ")
+            && text.contains(
+                "[TIME ] Self-test ok: CNTP PPI 30 -> VBAR_EL1 -> TimerTick & MonotonicClock verified\r\n",
+            )
             && text.contains("[CPU ] Architecture aarch64 active in EL1\r\n")
             && text.contains("[CAPS] ASID: 16-bit hardware")
             && text.contains("[OK  ] Kernel up and running (idle loop).\r\n")
@@ -293,6 +297,12 @@ mod tests {
         transcript
             .append(b"[GIC  ] GICv2 active (dist=0xffff000008000000..0xffff000008010000)\r\n");
         transcript.append(b"[TRAP ] Self-test ok: SVC sync trap & GICv2 SGI 0 -> EOI verified\r\n");
+        transcript.append(
+            b"[TIME ] ARM Generic Timer active (PPI 30, freq=62500000 Hz, quantum=10000000ns, EL0 gated)\r\n",
+        );
+        transcript.append(
+            b"[TIME ] Self-test ok: CNTP PPI 30 -> VBAR_EL1 -> TimerTick & MonotonicClock verified\r\n",
+        );
         transcript.append(b"[CPU ] Architecture aarch64 active in EL1\r\n");
         transcript.append(b"[CAPS] ASID: 16-bit hardware | IOMMU: absent\r\n");
         assert_eq!(transcript.verdict(), BootVerdict::Incomplete);

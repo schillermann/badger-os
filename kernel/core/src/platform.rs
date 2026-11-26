@@ -3,10 +3,11 @@ use core::fmt;
 use crate::capabilities::{HardwareCapabilities, TlbDiscipline};
 use crate::console::{Console, Scribe, TaggedConsole};
 use crate::domain::{DomainId, FrameAddress, IrqLine, PageAccess, VirtualPage};
-use crate::event::KernelEvent;
+use crate::event::{EventSource, KernelEvent};
 use crate::irq::IrqChip;
 use crate::mmu::{Mmu, PageMapping};
 use crate::ownership::{FrameDisposition, MemoryFault, OwnershipTransition, PageSpace};
+use crate::timer::{Timer, TimerIrqEventSource, TimerQuantum};
 
 /// High-level architectural intent issued by `badger-core` to the active [`Platform`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,6 +27,10 @@ pub enum KernelIntent {
     FlushTlb,
     /// Signals end-of-interrupt (EOI) completion for `IrqLine` on the interrupt controller.
     AcknowledgeIrq(IrqLine),
+    /// Arms periodic hardware timer tick delivery at `TimerQuantum` intervals.
+    ArmTimer(TimerQuantum),
+    /// Masks and disarms hardware timer tick delivery.
+    DisarmTimer,
 }
 
 impl fmt::Display for KernelIntent {
@@ -55,17 +60,20 @@ impl fmt::Display for KernelIntent {
             }
             Self::FlushTlb => f.write_str("FlushTlb"),
             Self::AcknowledgeIrq(irq) => write!(f, "AcknowledgeIrq({})", irq.raw()),
+            Self::ArmTimer(quantum) => write!(f, "ArmTimer({quantum})"),
+            Self::DisarmTimer => f.write_str("DisarmTimer"),
         }
     }
 }
 
 impl KernelIntent {
-    /// Dispatches this intent directly to `mmu` or `irq_chip` (*Tell, Don't Ask*),
+    /// Dispatches this intent directly to `mmu`, `irq_chip`, or `timer` (*Tell, Don't Ask*),
     /// eliminating duplicated `match intent` blocks across [`Platform`] implementations.
-    pub fn execute<M: Mmu, I: IrqChip>(
+    pub fn execute<M: Mmu, I: IrqChip, T: Timer>(
         self,
         mmu: &mut M,
         irq_chip: &mut I,
+        timer: &mut T,
     ) -> Result<(), PlatformFault> {
         match self {
             Self::ActivateDomain(domain) => mmu.activate(domain),
@@ -80,7 +88,57 @@ impl KernelIntent {
             Self::AcknowledgeIrq(irq) => irq_chip
                 .complete(irq)
                 .map_err(|_| PlatformFault::InvalidIrq),
+            Self::ArmTimer(quantum) => {
+                timer
+                    .arm(quantum)
+                    .map_err(|_| PlatformFault::InvalidTimerQuantum)?;
+                irq_chip
+                    .unmask(timer.irq_line())
+                    .map_err(|_| PlatformFault::InvalidIrq)
+            }
+            Self::DisarmTimer => {
+                irq_chip
+                    .mask(timer.irq_line())
+                    .map_err(|_| PlatformFault::InvalidIrq)?;
+                timer
+                    .disarm()
+                    .map_err(|_| PlatformFault::InvalidTimerQuantum)
+            }
         }
+    }
+}
+
+/// Cohesive 3-component silicon device plane ([`Mmu`] + [`IrqChip`] + [`Timer`]).
+///
+/// Unifies [`KernelIntent`] execution and [`TimerIrqEventSource`] interrupt/tick polling
+/// without leaking internal device references via getters.
+pub struct HardwareSubstrate<M, I, T> {
+    mmu: M,
+    irq_chip: I,
+    timer: T,
+}
+
+impl<M, I, T> HardwareSubstrate<M, I, T> {
+    /// Code-free primary constructor binding `mmu`, `irq_chip`, and `timer`.
+    pub const fn new(mmu: M, irq_chip: I, timer: T) -> Self {
+        Self {
+            mmu,
+            irq_chip,
+            timer,
+        }
+    }
+}
+
+impl<M: Mmu, I: IrqChip, T: Timer> HardwareSubstrate<M, I, T> {
+    /// Executes `intent` against the encapsulated `mmu`, `irq_chip`, and `timer`.
+    pub fn apply(&mut self, intent: KernelIntent) -> Result<(), PlatformFault> {
+        intent.execute(&mut self.mmu, &mut self.irq_chip, &mut self.timer)
+    }
+}
+
+impl<M, I: IrqChip, T: Timer> EventSource for HardwareSubstrate<M, I, T> {
+    fn poll_event(&mut self) -> Option<KernelEvent> {
+        TimerIrqEventSource::new(&mut self.irq_chip, &mut self.timer).poll_event()
     }
 }
 
@@ -107,6 +165,8 @@ pub enum PlatformFault {
     KernelSealed,
     /// Unknown or unroutable hardware interrupt line.
     InvalidIrq,
+    /// Requested [`TimerQuantum`] or timer state transition was rejected by the [`Timer`].
+    InvalidTimerQuantum,
 }
 
 /// Hardware-inversion contract separating `badger-core` from CPU/MMU/IRQ silicon details.
@@ -489,6 +549,106 @@ impl<P, S: PageSpace> PageSpace for OwnershipGuardedPlatform<P, S> {
     }
 }
 
+/// Structural bootstrap timer-arming state inside [`PeriodicTimerPlatform`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BootTimerState {
+    Unarmed(TimerQuantum),
+    Armed,
+}
+
+/// [`Platform`] decorator arming periodic hardware timer ticks at `quantum` upon
+/// bootstrap [`DomainId::KERNEL`] activation.
+///
+/// Keeps `Microkernel::boot` policy-free while allowing bare-metal and simulated systems
+/// to opt into periodic hardware timer ticks declaratively via Decorator composition.
+pub struct PeriodicTimerPlatform<P> {
+    state: BootTimerState,
+    origin: P,
+}
+
+impl<P> PeriodicTimerPlatform<P> {
+    const fn with_state(state: BootTimerState, origin: P) -> Self {
+        Self { state, origin }
+    }
+
+    /// Secondary code-free constructor scheduling `quantum` upon bootstrap domain activation.
+    pub const fn new(quantum: TimerQuantum, origin: P) -> Self {
+        Self::with_state(BootTimerState::Unarmed(quantum), origin)
+    }
+}
+
+impl<P: Platform> PeriodicTimerPlatform<P> {
+    fn ensure_armed(&mut self) -> Result<(), PlatformFault> {
+        if let BootTimerState::Unarmed(quantum) = self.state {
+            self.origin.apply(KernelIntent::ArmTimer(quantum))?;
+            self.state = BootTimerState::Armed;
+        }
+        Ok(())
+    }
+}
+
+impl<P: Platform> Platform for PeriodicTimerPlatform<P> {
+    fn announce(&self, console: &mut dyn Console) {
+        self.origin.announce(console);
+    }
+
+    fn capabilities(&self) -> HardwareCapabilities {
+        self.origin.capabilities()
+    }
+
+    fn next_event(&mut self) -> KernelEvent {
+        self.ensure_armed()
+            .expect("PeriodicTimerPlatform failed to arm bootstrap timer");
+        self.origin.next_event()
+    }
+
+    fn apply(&mut self, intent: KernelIntent) -> Result<(), PlatformFault> {
+        match (self.state, intent) {
+            (BootTimerState::Unarmed(_), KernelIntent::ActivateDomain(DomainId::KERNEL)) => {
+                self.origin.apply(intent)?;
+                self.ensure_armed()
+            }
+            (BootTimerState::Unarmed(_), KernelIntent::ArmTimer(_) | KernelIntent::DisarmTimer) => {
+                self.origin.apply(intent)?;
+                self.state = BootTimerState::Armed;
+                Ok(())
+            }
+            _ => self.origin.apply(intent),
+        }
+    }
+}
+
+impl<P: PageSpace> PageSpace for PeriodicTimerPlatform<P> {
+    fn allocate_exclusive(&mut self, owner: DomainId) -> Result<FrameAddress, MemoryFault> {
+        self.origin.allocate_exclusive(owner)
+    }
+
+    fn transition(
+        &mut self,
+        frame: FrameAddress,
+        change: OwnershipTransition,
+    ) -> Result<(), MemoryFault> {
+        self.origin.transition(frame, change)
+    }
+
+    fn release_frame(
+        &mut self,
+        frame: FrameAddress,
+        caller: DomainId,
+    ) -> Result<FrameDisposition, MemoryFault> {
+        self.origin.release_frame(frame, caller)
+    }
+
+    fn authorize_mapping(
+        &self,
+        frame: FrameAddress,
+        domain: DomainId,
+        access: PageAccess,
+    ) -> Result<(), MemoryFault> {
+        self.origin.authorize_mapping(frame, domain, access)
+    }
+}
+
 /// Scripted `no_std` queue of [`KernelEvent`]s replayed by [`FkPlatform`].
 struct EventScript<const N: usize> {
     events: [KernelEvent; N],
@@ -866,6 +1026,92 @@ mod tests {
                 access: PageAccess::ReadWrite,
             }),
             Err(PlatformFault::FrameAliasForbidden)
+        );
+    }
+
+    #[test]
+    fn hardware_substrate_executes_timer_intents_and_demuxes_timer_ticks() {
+        use crate::irq::{FkIrqChip, SafeIrqChip};
+        use crate::mmu::FkMmu;
+        use crate::timer::{FkTimer, SafeTimer};
+
+        let ppi = IrqLine::new(30);
+        let min_q = TimerQuantum::from_micros(100).unwrap();
+        let max_q = TimerQuantum::from_millis(1_000).unwrap();
+        let ten_ms = TimerQuantum::from_millis(10).unwrap();
+
+        let mmu = FkMmu::<8>::new();
+        let mut raw_irq = FkIrqChip::<64, 8>::new();
+        raw_irq.raise(ppi);
+
+        let mut raw_timer = FkTimer::<4>::new(ppi);
+        raw_timer.queue_tick(10_000_000);
+
+        let mut substrate = HardwareSubstrate::new(
+            mmu,
+            SafeIrqChip::<_, 4>::new(64, &mut raw_irq),
+            SafeTimer::new(min_q, max_q, &mut raw_timer),
+        );
+
+        // Out-of-bounds quantum fails before unmasking IRQ line:
+        let one_us = TimerQuantum::from_micros(1).unwrap();
+        assert_eq!(
+            substrate.apply(KernelIntent::ArmTimer(one_us)),
+            Err(PlatformFault::InvalidTimerQuantum)
+        );
+        assert_eq!(substrate.poll_event(), None);
+
+        // Valid ArmTimer arms comparator and unmasks PPI 30 -> yields TimerTick + EOI:
+        substrate.apply(KernelIntent::ArmTimer(ten_ms)).unwrap();
+        assert_eq!(
+            substrate.poll_event(),
+            Some(KernelEvent::TimerTick {
+                delta_ns: 10_000_000
+            })
+        );
+
+        substrate.apply(KernelIntent::DisarmTimer).unwrap();
+        assert_eq!(raw_irq.completed_count(), 1);
+        assert_eq!(raw_timer.disarm_count(), 1);
+    }
+
+    #[test]
+    fn periodic_timer_platform_arms_timer_once_on_bootstrap_kernel_activation() {
+        let caps = HardwareCapabilities::new(
+            AsidSupport::Hardware { bits: 16 },
+            IommuSupport::Absent,
+            PacSupport::Absent,
+        );
+        let mut raw = FkPlatform::<2, 8>::new("aarch64", "EL1", caps);
+        let ten_ms = TimerQuantum::from_millis(10).unwrap();
+
+        {
+            let mut periodic =
+                PeriodicTimerPlatform::new(ten_ms, AsidCompensatedPlatform::new(&mut raw));
+            periodic
+                .apply(KernelIntent::ActivateDomain(DomainId::KERNEL))
+                .unwrap();
+            periodic
+                .apply(KernelIntent::ActivateDomain(DomainId::KERNEL))
+                .unwrap();
+        }
+
+        assert_eq!(raw.recorded_intents(), &[KernelIntent::ArmTimer(ten_ms)]);
+
+        // Also commutes when wrapped inside AsidCompensatedPlatform:
+        let mut inner_raw = FkPlatform::<2, 8>::new("aarch64", "EL1", caps);
+        {
+            let mut reversed =
+                AsidCompensatedPlatform::new(PeriodicTimerPlatform::new(ten_ms, &mut inner_raw));
+            reversed
+                .apply(KernelIntent::ActivateDomain(DomainId::KERNEL))
+                .unwrap();
+            assert_eq!(reversed.next_event(), KernelEvent::IdleWake);
+            assert_eq!(reversed.next_event(), KernelEvent::IdleWake);
+        }
+        assert_eq!(
+            inner_raw.recorded_intents(),
+            &[KernelIntent::ArmTimer(ten_ms)]
         );
     }
 }

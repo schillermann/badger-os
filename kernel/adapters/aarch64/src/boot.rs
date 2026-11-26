@@ -4,10 +4,12 @@ use core::panic::PanicInfo;
 
 use badger_core::{
     AccessAttempt, ActiveMicrokernel, AliasGuardedMmu, AsidCompensatedPlatform, BoundedPageSpace,
-    CapSlot, CapTransfer, Console, DomainId, EventSource, FaultKind, FrameDisposition, IrqChip,
-    IrqLine, Kernel, KernelEvent, LoggedKernel, Microkernel, Mmu, OwnedMmu, OwnershipTransition,
-    PageAccess, PageFaultRecord, PageMapping, PageSpace, PlatformFault, Scribe, SealedKernelMmu,
-    StormGuardedIrqChip, SyscallPayload, TaggedConsole, VirtualPage,
+    CapSlot, CapTransfer, ClampedTickReaction, Console, CoreReaction, DomainId, EventSource,
+    FaultKind, FkPlatform, FrameDisposition, HardwareSubstrate, IrqChip, IrqLine, Kernel,
+    KernelEvent, LoggedKernel, Microkernel, Mmu, OwnedMmu, OwnershipTransition, PageAccess,
+    PageFaultRecord, PageMapping, PageSpace, PeriodicTimerPlatform, PlatformFault, Reaction,
+    Scribe, SealedKernelMmu, StormGuardedIrqChip, SyscallPayload, TaggedConsole, TimeSource, Timer,
+    TimerFault, TimerIrqEventSource, TimerQuantum, VirtualPage,
 };
 
 use crate::cpu::{Aarch64Cpu, El1IrqWindow};
@@ -19,6 +21,7 @@ use crate::mmu::{
 };
 use crate::platform::Aarch64Platform;
 use crate::syndrome::TrapSyndrome;
+use crate::timer::{LiveGenericTimer, SafeGenericTimer, TimerBlueprint};
 use crate::vectors::{LiveTrapChannel, SvcProbe, VectorBlueprint};
 
 /// Maximum consecutive back-to-back claims of one IRQ line before [`StormGuardedIrqChip`] masks it.
@@ -27,6 +30,18 @@ const BOOTSTRAP_IDENTITY_BASE: u64 = 0x4008_0000;
 const KERNEL_SEAL_PROBE_VA: u64 = 0xffff_0000_0900_0000;
 const PROBE_USER_VPAGE: u64 = 0x0000_0000_0040_0000;
 const PROBE_MAGIC_WORD: u64 = 0xbad6_e405_4d4d_5534;
+const SUB_FLOOR_QUANTUM: TimerQuantum = match TimerQuantum::from_micros(10) {
+    Some(q) => q,
+    None => unreachable!(),
+};
+const PROBE_TICK_QUANTUM: TimerQuantum = match TimerQuantum::from_micros(100) {
+    Some(q) => q,
+    None => unreachable!(),
+};
+const REACTION_TICK_CEILING: TimerQuantum = match TimerQuantum::from_millis(250) {
+    Some(q) => q,
+    None => unreachable!(),
+};
 
 /// Decorator reporting early AArch64 `_start` and PL011 hardware bring-up before `origin.boot(...)`.
 pub struct Aarch64BootKernel<K> {
@@ -303,55 +318,246 @@ impl<G: GicBlueprint> GicBlueprint for VerifiedGic<G> {
     }
 }
 
-/// Concrete [`badger_core::LiveKernel`] type produced by [`Aarch64HardwareKernel`].
-pub type LiveAarch64Microkernel = ActiveMicrokernel<
+/// Live ARM Generic Timer (`CNTP_*_EL0` -> `PPI 30` -> `VBAR_EL1` -> `TimerIrqEventSource` ->
+/// `CoreReaction`) hardware verification probe.
+struct GenericTimerProbe<'a> {
+    timer: &'a mut LiveGenericTimer,
+    gic: &'a mut LiveGicV2,
+    traps: &'a LiveTrapChannel,
+}
+
+impl<'a> GenericTimerProbe<'a> {
+    fn new(
+        timer: &'a mut LiveGenericTimer,
+        gic: &'a mut LiveGicV2,
+        traps: &'a LiveTrapChannel,
+    ) -> Self {
+        Self { timer, gic, traps }
+    }
+
+    fn verify(self) {
+        let cpu = Aarch64Cpu::new();
+        let ppi = self.timer.irq_line();
+        let mut sink = FkPlatform::<1, 4>::new("aarch64", "EL1", cpu.capabilities());
+        let mut reaction = CoreReaction::new();
+        let pre_queued_sgi: Option<IrqLine>;
+
+        {
+            let mut safe_gic = SafeGicV2::<_, 4>::new(&mut *self.gic);
+            let mut safe_timer = SafeGenericTimer::new(&mut *self.timer);
+
+            pre_queued_sgi = safe_gic.claim_pending();
+            if let Some(irq) = pre_queued_sgi {
+                safe_gic
+                    .complete(irq)
+                    .expect("failed to complete pre-queued SGI before timer probe");
+            }
+
+            assert_eq!(
+                safe_timer.arm(SUB_FLOOR_QUANTUM),
+                Err(TimerFault::QuantumOutOfRange),
+                "SafeGenericTimer failed to reject sub-50us quantum"
+            );
+
+            safe_gic
+                .unmask(ppi)
+                .expect("failed to unmask ARM Generic Timer PPI 30");
+            safe_timer
+                .arm(PROBE_TICK_QUANTUM)
+                .expect("failed to arm 100us ARM Generic Timer probe");
+
+            let traps_before = self.traps.irq_trap_count();
+            for _ in 0..8 {
+                cpu.wait_for_interrupt();
+                El1IrqWindow::new().pulse();
+                if let Some(event) =
+                    TimerIrqEventSource::new(&mut safe_gic, &mut safe_timer).poll_event()
+                {
+                    reaction.react(event, &mut sink);
+                    if reaction.uptime().nanos() > 0 {
+                        break;
+                    }
+                }
+            }
+
+            assert!(
+                self.traps.irq_trap_count() > traps_before,
+                "ARM Generic Timer PPI 30 did not vector through VBAR_EL1"
+            );
+            assert!(
+                reaction.uptime().nanos() >= PROBE_TICK_QUANTUM.nanos().get(),
+                "MonotonicClock did not advance by at least the 100us probe quantum"
+            );
+
+            safe_gic
+                .mask(ppi)
+                .expect("failed to mask ARM Generic Timer PPI 30 after probe");
+            safe_timer
+                .disarm()
+                .expect("failed to disarm ARM Generic Timer after probe");
+            assert!(
+                safe_gic.claim_pending().is_none(),
+                "disarmed ARM Generic Timer left stale level-triggered PPI pending"
+            );
+        }
+
+        if let Some(sgi) = pre_queued_sgi {
+            self.gic.send_sgi_self(sgi.raw() as u8);
+        }
+    }
+}
+
+/// Decorator around [`TimerBlueprint`] verifying `EL0` counter gating (`TimerCap` hardware
+/// enforcement) and live `CNTP -> GICv2 PPI 30 -> VBAR_EL1 -> MonotonicClock` tick delivery.
+pub struct VerifiedTimer<T> {
+    origin: T,
+}
+
+impl<T> VerifiedTimer<T> {
+    /// Code-free constructor wrapping `origin` with live ARM Generic Timer hardware verification.
+    pub const fn new(origin: T) -> Self {
+        Self { origin }
+    }
+}
+
+impl<T: TimerBlueprint> TimerBlueprint for VerifiedTimer<T> {
+    fn initialize(
+        self,
+        console: &mut dyn Console,
+        gic: &mut LiveGicV2,
+        traps: &LiveTrapChannel,
+        quantum: TimerQuantum,
+    ) -> LiveGenericTimer {
+        let mut live = self.origin.initialize(console, gic, traps, quantum);
+        live.verify_el0_isolation();
+        GenericTimerProbe::new(&mut live, gic, traps).verify();
+        Scribe::new(TaggedConsole::new(console, "[TIME ] ")).println(
+            "Self-test ok: CNTP PPI 30 -> VBAR_EL1 -> TimerTick & MonotonicClock verified",
+        );
+        live
+    }
+}
+
+/// Decorated runtime AArch64 [`badger_core::Platform`] stack assembled by [`LiveInterrupts`].
+type GuardedAarch64Platform<S = LiveTrapChannel> = PeriodicTimerPlatform<
     AsidCompensatedPlatform<
         Aarch64Platform<
-            LiveTrapChannel,
-            StormGuardedIrqChip<SafeGicV2<LiveGicV2, 16>>,
+            S,
             SealedKernelMmu<AliasGuardedMmu<SafeAarch64Mmu<LiveAarch64Mmu>, 64>>,
+            StormGuardedIrqChip<SafeGicV2<LiveGicV2, 16>>,
+            SafeGenericTimer<LiveGenericTimer>,
         >,
     >,
 >;
 
-/// AArch64 hardware [`Kernel`] transitioning unarmed vector, MMU, and GIC blueprints into
-/// a decorated `badger-core` [`Microkernel`] without temporal coupling.
-pub struct Aarch64HardwareKernel<V, M, G> {
+/// Initialized interrupt-and-timer hardware pair encapsulating [`LiveGicV2`],
+/// [`LiveGenericTimer`], and the steady-state [`TimerQuantum`] without anonymous tuples.
+struct LiveInterrupts {
+    gic: LiveGicV2,
+    timer: LiveGenericTimer,
+    quantum: TimerQuantum,
+}
+
+impl LiveInterrupts {
+    fn into_periodic_platform<S>(
+        self,
+        cpu: Aarch64Cpu,
+        traps: S,
+        live_mmu: LiveAarch64Mmu,
+    ) -> GuardedAarch64Platform<S> {
+        let guarded_mmu = SealedKernelMmu::new(AliasGuardedMmu::new(SafeAarch64Mmu::new(live_mmu)));
+        let guarded_gic =
+            StormGuardedIrqChip::new(IRQ_STORM_STREAK_LIMIT, SafeGicV2::<_, 16>::new(self.gic));
+        let guarded_timer = SafeGenericTimer::new(self.timer);
+
+        PeriodicTimerPlatform::new(
+            self.quantum,
+            AsidCompensatedPlatform::new(Aarch64Platform::new(
+                cpu,
+                traps,
+                HardwareSubstrate::new(guarded_mmu, guarded_gic, guarded_timer),
+            )),
+        )
+    }
+}
+
+/// Cohesive interrupt-and-timer bootstrap stage pairing [`GicBlueprint`], [`TimerBlueprint`],
+/// and the steady-state kernel [`TimerQuantum`].
+pub struct InterruptStage<G, T> {
+    gic: G,
+    timer: T,
+    quantum: TimerQuantum,
+}
+
+impl<G, T> InterruptStage<G, T> {
+    /// Code-free constructor binding `gic`, `timer`, and steady-state `quantum`.
+    pub const fn new(gic: G, timer: T, quantum: TimerQuantum) -> Self {
+        Self {
+            gic,
+            timer,
+            quantum,
+        }
+    }
+}
+
+impl<G: GicBlueprint, T: TimerBlueprint> InterruptStage<G, T> {
+    fn initialize(self, console: &mut dyn Console, traps: &LiveTrapChannel) -> LiveInterrupts {
+        let mut gic = self.gic.initialize(console, traps);
+        let timer = self
+            .timer
+            .initialize(console, &mut gic, traps, self.quantum);
+        LiveInterrupts {
+            gic,
+            timer,
+            quantum: self.quantum,
+        }
+    }
+}
+
+/// Concrete [`badger_core::LiveKernel`] type produced by [`Aarch64HardwareKernel`].
+pub type LiveAarch64Microkernel =
+    ActiveMicrokernel<GuardedAarch64Platform, ClampedTickReaction<CoreReaction>>;
+
+/// AArch64 hardware [`Kernel`] transitioning unarmed vector, MMU, GIC, and Generic Timer
+/// blueprints into a decorated `badger-core` [`Microkernel`] without temporal coupling.
+pub struct Aarch64HardwareKernel<V, M, G, T> {
     vectors: V,
     mmu: M,
-    gic: G,
+    interrupts: InterruptStage<G, T>,
     cpu: Aarch64Cpu,
 }
 
-impl<V, M, G> Aarch64HardwareKernel<V, M, G> {
-    /// Code-free constructor binding `vectors`, `mmu`, `gic`, and `cpu`.
-    pub const fn new(vectors: V, mmu: M, gic: G, cpu: Aarch64Cpu) -> Self {
+impl<V, M, G, T> Aarch64HardwareKernel<V, M, G, T> {
+    /// Code-free constructor binding `vectors`, `mmu`, `interrupts`, and `cpu`.
+    pub const fn new(
+        vectors: V,
+        mmu: M,
+        interrupts: InterruptStage<G, T>,
+        cpu: Aarch64Cpu,
+    ) -> Self {
         Self {
             vectors,
             mmu,
-            gic,
+            interrupts,
             cpu,
         }
     }
 }
 
-impl<V: VectorBlueprint, M: MmuBlueprint, G: GicBlueprint> Kernel
-    for Aarch64HardwareKernel<V, M, G>
+impl<V: VectorBlueprint, M: MmuBlueprint, G: GicBlueprint, T: TimerBlueprint> Kernel
+    for Aarch64HardwareKernel<V, M, G, T>
 {
     type Live = LiveAarch64Microkernel;
 
     fn boot(self, console: &mut dyn Console) -> Self::Live {
         let traps = self.vectors.install(console);
         let live_mmu = self.mmu.initialize(console);
-        let live_gic = self.gic.initialize(console, &traps);
+        let live_interrupts = self.interrupts.initialize(console, &traps);
 
-        let guarded_gic =
-            StormGuardedIrqChip::new(IRQ_STORM_STREAK_LIMIT, SafeGicV2::<_, 16>::new(live_gic));
-        let guarded_mmu = SealedKernelMmu::new(AliasGuardedMmu::new(SafeAarch64Mmu::new(live_mmu)));
-
-        LoggedKernel::new(Microkernel::new(AsidCompensatedPlatform::new(
-            Aarch64Platform::new(self.cpu, traps, guarded_gic, guarded_mmu),
-        )))
+        LoggedKernel::new(Microkernel::with_reaction(
+            live_interrupts.into_periodic_platform(self.cpu, traps, live_mmu),
+            ClampedTickReaction::new(REACTION_TICK_CEILING, CoreReaction::new()),
+        ))
         .boot(console)
     }
 }

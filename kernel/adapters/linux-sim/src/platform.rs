@@ -2,42 +2,48 @@ use std::collections::{BTreeMap, VecDeque};
 use std::thread;
 
 use badger_core::{
-    AsidSupport, Console, DomainId, FrameAddress, HardwareCapabilities, IommuSupport, IrqChip,
-    IrqFault, IrqLine, KernelEvent, KernelIntent, Mmu, PacSupport, PageAccess, PageMapping,
-    Platform, PlatformFault, Scribe, VirtualPage,
+    AsidSupport, Console, DomainId, EventSource, FkIrqChip, FkTimer, FrameAddress,
+    HardwareCapabilities, IommuSupport, IrqLine, KernelEvent, KernelIntent, Mmu, PacSupport,
+    PageAccess, PageMapping, Platform, PlatformFault, SafeTimer, Scribe, Timer,
+    TimerIrqEventSource, TimerQuantum, VirtualPage,
 };
 
-/// Software interrupt completion sink used by [`LinuxSimPlatform`].
-struct SimulatedIrqSink {
-    completed: usize,
+const SIM_TIMER_IRQ: IrqLine = IrqLine::new(30);
+const SIM_MIN_QUANTUM: TimerQuantum = match TimerQuantum::from_micros(50) {
+    Some(q) => q,
+    None => unreachable!(),
+};
+const SIM_MAX_QUANTUM: TimerQuantum = match TimerQuantum::from_millis(1_000) {
+    Some(q) => q,
+    None => unreachable!(),
+};
+
+/// Cohesive simulated interrupt-and-timer plane inside [`LinuxSimPlatform`].
+struct SimulatedInterrupts {
+    irq_chip: FkIrqChip<64, 16>,
+    timer: SafeTimer<FkTimer<16>>,
 }
 
-impl SimulatedIrqSink {
-    const fn from_count(completed: usize) -> Self {
-        Self { completed }
-    }
-
+impl SimulatedInterrupts {
     const fn new() -> Self {
-        Self::from_count(0)
-    }
-}
-
-impl IrqChip for SimulatedIrqSink {
-    fn unmask(&mut self, _irq: IrqLine) -> Result<(), IrqFault> {
-        Ok(())
-    }
-
-    fn mask(&mut self, _irq: IrqLine) -> Result<(), IrqFault> {
-        Ok(())
+        Self {
+            irq_chip: FkIrqChip::new(),
+            timer: SafeTimer::new(
+                SIM_MIN_QUANTUM,
+                SIM_MAX_QUANTUM,
+                FkTimer::new(SIM_TIMER_IRQ),
+            ),
+        }
     }
 
-    fn claim_pending(&mut self) -> Option<IrqLine> {
-        None
-    }
-
-    fn complete(&mut self, _irq: IrqLine) -> Result<(), IrqFault> {
-        self.completed = self.completed.saturating_add(1);
-        Ok(())
+    fn poll_event(&mut self) -> Option<KernelEvent> {
+        if let Some(pending) =
+            TimerIrqEventSource::new(&mut self.irq_chip, &mut self.timer).poll_event()
+        {
+            return Some(pending);
+        }
+        self.irq_chip.raise_if_unmasked(self.timer.irq_line());
+        TimerIrqEventSource::new(&mut self.irq_chip, &mut self.timer).poll_event()
     }
 }
 
@@ -85,11 +91,11 @@ impl Mmu for SimulatedMmu {
     }
 }
 
-/// Hosted Linux user-space [`Platform`] emulating protection domains, TLB shootdowns, and events.
+/// Hosted Linux user-space [`Platform`] emulating protection domains, TLB shootdowns, and timer ticks.
 pub struct LinuxSimPlatform {
     capabilities: HardwareCapabilities,
     mmu: SimulatedMmu,
-    irq_sink: SimulatedIrqSink,
+    interrupts: SimulatedInterrupts,
     events: VecDeque<KernelEvent>,
 }
 
@@ -99,7 +105,7 @@ impl LinuxSimPlatform {
         Self {
             capabilities,
             mmu: SimulatedMmu::new(),
-            irq_sink: SimulatedIrqSink::new(),
+            interrupts: SimulatedInterrupts::new(),
             events: VecDeque::new(),
         }
     }
@@ -160,11 +166,18 @@ impl Platform for LinuxSimPlatform {
 
     fn next_event(&mut self) -> KernelEvent {
         thread::yield_now();
-        self.events.pop_front().unwrap_or(KernelEvent::IdleWake)
+        self.events
+            .pop_front()
+            .or_else(|| self.interrupts.poll_event())
+            .unwrap_or(KernelEvent::IdleWake)
     }
 
     fn apply(&mut self, intent: KernelIntent) -> Result<(), PlatformFault> {
-        intent.execute(&mut self.mmu, &mut self.irq_sink)
+        intent.execute(
+            &mut self.mmu,
+            &mut self.interrupts.irq_chip,
+            &mut self.interrupts.timer,
+        )
     }
 }
 
@@ -316,5 +329,28 @@ mod tests {
             stack.release_frame(frame, dom2),
             Ok(FrameDisposition::ReclaimedFrozen)
         );
+    }
+
+    #[test]
+    fn linux_sim_periodic_timer_drives_kernel_monotonic_clock() {
+        use badger_core::{FkConsole, Kernel, LiveKernel, Microkernel, PeriodicTimerPlatform};
+
+        let ten_ms = TimerQuantum::from_millis(10).unwrap();
+        let mut sim = LinuxSimPlatform::new();
+
+        // Disarmed by default -> IdleWake:
+        assert_eq!(sim.next_event(), KernelEvent::IdleWake);
+
+        let mut boot_log = FkConsole::<512>::new();
+        let mut live = Microkernel::new(PeriodicTimerPlatform::new(
+            ten_ms,
+            AsidCompensatedPlatform::new(&mut sim),
+        ))
+        .boot(&mut boot_log);
+
+        for _ in 0..4 {
+            live.step();
+        }
+        assert_eq!(live.uptime_ns(), 40_000_000);
     }
 }

@@ -1,41 +1,38 @@
 #![forbid(unsafe_code)]
 
 use badger_core::{
-    Console, EventSource, HardwareCapabilities, IrqChip, IrqEventSource, KernelEvent, KernelIntent,
-    Mmu, Platform, PlatformFault, PrioritizedEventSource,
+    Console, EventSource, HardwareCapabilities, HardwareSubstrate, IrqChip, KernelEvent,
+    KernelIntent, Mmu, Platform, PlatformFault, PrioritizedEventSource, Timer,
 };
 
 use crate::cpu::{Aarch64Cpu, El1IrqWindow};
 
 /// Bare-metal ARMv8-A (`AArch64`) hardware [`Platform`] composed over an injected
-/// synchronous trap [`EventSource`], a decorated [`IrqChip`], and a 4-level [`Mmu`].
-pub struct Aarch64Platform<S, I, M> {
+/// synchronous trap [`EventSource`] and a 3-plane [`HardwareSubstrate`] (`Mmu` + `IrqChip` + `Timer`).
+pub struct Aarch64Platform<S, M, I, T> {
     cpu: Aarch64Cpu,
     traps: S,
-    irq_chip: I,
-    mmu: M,
+    substrate: HardwareSubstrate<M, I, T>,
 }
 
-impl<S, I, M> Aarch64Platform<S, I, M> {
-    /// Code-free primary constructor binding `cpu`, synchronous `traps`, `irq_chip`, and `mmu`.
-    pub const fn new(cpu: Aarch64Cpu, traps: S, irq_chip: I, mmu: M) -> Self {
+impl<S, M, I, T> Aarch64Platform<S, M, I, T> {
+    /// Code-free primary constructor binding `cpu`, synchronous `traps`, and `substrate`.
+    pub const fn new(cpu: Aarch64Cpu, traps: S, substrate: HardwareSubstrate<M, I, T>) -> Self {
         Self {
             cpu,
             traps,
-            irq_chip,
-            mmu,
+            substrate,
         }
     }
 }
 
-impl<S: EventSource, I: IrqChip, M> Aarch64Platform<S, I, M> {
+impl<S: EventSource, M, I: IrqChip, T: Timer> Aarch64Platform<S, M, I, T> {
     fn poll_pending(&mut self) -> Option<KernelEvent> {
-        PrioritizedEventSource::new(&mut self.traps, IrqEventSource::new(&mut self.irq_chip))
-            .poll_event()
+        PrioritizedEventSource::new(&mut self.traps, &mut self.substrate).poll_event()
     }
 }
 
-impl<S: EventSource, I: IrqChip, M: Mmu> Platform for Aarch64Platform<S, I, M> {
+impl<S: EventSource, M: Mmu, I: IrqChip, T: Timer> Platform for Aarch64Platform<S, M, I, T> {
     fn announce(&self, console: &mut dyn Console) {
         self.cpu.announce(console);
     }
@@ -45,19 +42,18 @@ impl<S: EventSource, I: IrqChip, M: Mmu> Platform for Aarch64Platform<S, I, M> {
     }
 
     fn next_event(&mut self) -> KernelEvent {
+        El1IrqWindow::new().pulse();
         if let Some(event) = self.poll_pending() {
             return event;
         }
 
+        self.cpu.wait_for_interrupt();
         El1IrqWindow::new().pulse();
 
-        self.poll_pending().unwrap_or_else(|| {
-            self.cpu.relax();
-            KernelEvent::IdleWake
-        })
+        self.poll_pending().unwrap_or(KernelEvent::IdleWake)
     }
 
     fn apply(&mut self, intent: KernelIntent) -> Result<(), PlatformFault> {
-        intent.execute(&mut self.mmu, &mut self.irq_chip)
+        self.substrate.apply(intent)
     }
 }

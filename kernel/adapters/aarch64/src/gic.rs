@@ -210,6 +210,7 @@ impl GicBlueprint for UnarmedGicV2 {
                     .write_u32(GICD_ITARGETSR0 + word * 4, CPU0_TARGET_BYTES);
             }
 
+            self.dist.write_u32(GICD_ICENABLER0, 0xffff_0000);
             self.dist.write_u32(GICD_IGROUPR0, 0);
             self.dist.write_u32(GICD_ICPENDR0, u32::MAX);
 

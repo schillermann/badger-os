@@ -156,9 +156,28 @@ impl MonotonicClock {
         self.nanos = self.nanos.saturating_add(delta_ns);
     }
 
+    /// Returns saturating nanoseconds elapsed between `earlier` and `self`.
+    #[must_use]
+    pub const fn elapsed_since(self, earlier: Self) -> u64 {
+        self.nanos.saturating_sub(earlier.nanos)
+    }
+
+    /// Returns `true` once `self` has reached or passed `deadline`.
+    #[must_use]
+    pub const fn has_reached(self, deadline: Self) -> bool {
+        self.nanos >= deadline.nanos
+    }
+
     /// Returns elapsed nanoseconds since boot.
+    #[must_use]
     pub const fn nanos(self) -> u64 {
         self.nanos
+    }
+}
+
+impl fmt::Display for MonotonicClock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}ns", self.nanos)
     }
 }
 
@@ -274,12 +293,16 @@ mod tests {
     }
 
     #[test]
-    fn monotonic_clock_advances_and_saturates_cleanly() {
+    fn monotonic_clock_advances_compares_deadlines_and_saturates_cleanly() {
         let mut clock = MonotonicClock::new();
         assert_eq!(clock, MonotonicClock::ZERO);
         clock.advance(400);
+        let checkpoint = clock;
         clock.advance(600);
         assert_eq!(clock.nanos(), 1_000);
+        assert_eq!(clock.elapsed_since(checkpoint), 600);
+        assert!(clock.has_reached(MonotonicClock::from_nanos(1_000)));
+        assert!(!clock.has_reached(MonotonicClock::from_nanos(1_001)));
 
         let mut near_max = MonotonicClock::from_nanos(u64::MAX - 5);
         near_max.advance(20);

@@ -389,6 +389,18 @@ impl<const MAX_LINES: usize, const MAX_PENDING: usize> FkIrqChip<MAX_LINES, MAX_
         self.pending.push(irq);
     }
 
+    /// Asserts `irq` only when that line is currently unmasked (*Tell, Don't Ask*).
+    pub fn raise_if_unmasked(&mut self, irq: IrqLine) {
+        if self
+            .enabled
+            .get(irq.raw() as usize)
+            .copied()
+            .unwrap_or(false)
+        {
+            self.pending.push(irq);
+        }
+    }
+
     /// Returns the total count of completed EOI signals observed.
     pub const fn completed_count(&self) -> usize {
         self.completed

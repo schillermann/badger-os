@@ -4,32 +4,36 @@
 //! `badger-core` — Hardware-blind microkernel core of Badger OS.
 //!
 //! Designed in strict *Elegant Objects* style:
-//! - Hardware-inversion contracts [`Platform`], [`Mmu`], [`IrqChip`], and [`EventSource`] (pure
-//!   domain nouns without `-er` suffixes) with normalized [`KernelEvent`] inputs,
-//!   [`HardwareCapabilities`] security-policy derivation, and [`KernelIntent`] commands
+//! - Hardware-inversion contracts [`Platform`], [`Mmu`], [`IrqChip`], [`Timer`], and
+//!   [`EventSource`] (pure domain nouns without `-er` suffixes) with normalized [`KernelEvent`]
+//!   inputs, [`HardwareCapabilities`] security-policy derivation, [`HardwareSubstrate`], and
+//!   [`KernelIntent`] commands
 //! - Physical frame management ([`FramePool`], [`ContiguousFramePool`], [`FrameSpan`]) and
 //!   `1 Writer XOR N Readers` page-ownership state machine ([`PageState`], [`PageSpace`],
 //!   [`OwnedPageSpace`]) with compile-time [`core::num::NonZeroU16`] reader guarantees
-//! - Compile-time `W^X` [`PageAccess`], [`PageMapping`], [`MonotonicClock`], [`EventQueue`], and
-//!   4 KiB-aligned [`FrameAddress`] / [`VirtualPage`] domain objects
+//! - Compile-time `W^X` [`PageAccess`], [`PageMapping`], [`MonotonicClock`], [`CounterFrequency`],
+//!   [`TimerQuantum`], [`CounterClock`], [`EventQueue`], and 4 KiB-aligned [`FrameAddress`] /
+//!   [`VirtualPage`] domain objects
 //! - Single-point *Tell, Don't Ask* event delivery ([`KernelEvent::deliver`] / [`EventTarget`])
 //!   delegating `LiveKernel::step` into composable [`Reaction`] objects
 //! - Zero-cost composable **Decorators** ([`AsidCompensatedPlatform`], [`CheckedMmuPlatform`],
-//!   [`OwnershipGuardedPlatform`], [`TracedPlatform`], [`BoundedDomainMmu`], [`SplitRealmMmu`],
-//!   [`AsidElidedMmu`], [`SealedKernelMmu`], [`AliasGuardedMmu`], [`OwnedMmu`], [`TracedMmu`],
-//!   [`BoundedIrqChip`],
+//!   [`OwnershipGuardedPlatform`], [`PeriodicTimerPlatform`], [`TracedPlatform`],
+//!   [`BoundedDomainMmu`], [`SplitRealmMmu`], [`AsidElidedMmu`], [`SealedKernelMmu`],
+//!   [`AliasGuardedMmu`], [`OwnedMmu`], [`TracedMmu`], [`BoundedIrqChip`],
 //!   [`DisciplinedIrqChip`], [`StormGuardedIrqChip`], [`TracedIrqChip`],
+//!   [`BoundedQuantumTimer`], [`DisciplinedTimer`], [`ElidedArmTimer`], [`ClampedDeltaTimer`],
+//!   [`CountedTimer`], [`TracedTimer`], [`TimerIrqEventSource`],
 //!   [`PrioritizedEventSource`], [`CappedEventSource`], [`TracedEventSource`],
 //!   [`QuotaFramePool`], [`ReservedFramePool`], [`QuarantinedFramePool`],
 //!   [`TracedFramePool`], [`DomainQuotaPageSpace`], [`TracedPageSpace`],
-//!   [`ClockedReaction`],
+//!   [`ClockedReaction`], [`ClampedTickReaction`], [`HeartbeatReaction`],
 //!   [`AcknowledgedIrqReaction`], [`LoggedFaultReaction`], [`TracedReaction`],
 //!   [`CountedReaction`], [`CrLfConsole`], [`SanitizedConsole`], [`TaggedConsole`],
 //!   [`CappedConsole`], [`MirroredConsole`], [`BannerKernel`], [`LoggedKernel`],
 //!   [`CountedKernel`], [`CountedLiveKernel`]) and **Envelopes** ([`SafeSerialConsole`],
-//!   [`CoreReaction`], [`BoundedPageSpace`], [`SafeMmu`], [`SafeIrqChip`])
-//! - First-class fail-fast fakes ([`FkPlatform`], [`FkMmu`], [`FkIrqChip`], [`FkFramePool`],
-//!   [`FkConsole`]).
+//!   [`CoreReaction`], [`BoundedPageSpace`], [`SafeMmu`], [`SafeIrqChip`], [`SafeTimer`])
+//! - First-class fail-fast fakes ([`FkPlatform`], [`FkMmu`], [`FkIrqChip`], [`FkTimer`],
+//!   [`FkFramePool`], [`FkConsole`]).
 
 pub mod capabilities;
 pub mod console;
@@ -42,6 +46,7 @@ pub mod mmu;
 pub mod ownership;
 pub mod platform;
 pub mod reaction;
+pub mod timer;
 
 pub use capabilities::{
     AsidSupport, DriverAdmissionPolicy, HardwareCapabilities, IommuSupport, PacSupport,
@@ -80,10 +85,15 @@ pub use ownership::{
     OwnershipFault, OwnershipTransition, PageSpace, PageState, TracedPageSpace,
 };
 pub use platform::{
-    AsidCompensatedPlatform, CheckedMmuPlatform, FkPlatform, KernelIntent,
-    OwnershipGuardedPlatform, Platform, PlatformFault, TracedPlatform,
+    AsidCompensatedPlatform, CheckedMmuPlatform, FkPlatform, HardwareSubstrate, KernelIntent,
+    OwnershipGuardedPlatform, PeriodicTimerPlatform, Platform, PlatformFault, TracedPlatform,
 };
 pub use reaction::{
-    AcknowledgedIrqReaction, ClockedReaction, CoreReaction, CountedReaction, IdleReaction,
-    LoggedFaultReaction, Reaction, TimeSource, TracedReaction,
+    AcknowledgedIrqReaction, ClampedTickReaction, ClockedReaction, CoreReaction, CountedReaction,
+    HeartbeatReaction, IdleReaction, LoggedFaultReaction, Reaction, TimeSource, TracedReaction,
+};
+pub use timer::{
+    ArmState, BoundedQuantumTimer, ClampedDeltaTimer, ComparatorSchedule, CountedTimer,
+    CounterClock, CounterFrequency, DisciplinedTimer, ElidedArmTimer, FkTimer, SafeTimer, Timer,
+    TimerFault, TimerIrqEventSource, TimerQuantum, TracedTimer,
 };

@@ -99,6 +99,19 @@ impl Aarch64Cpu {
             core::arch::asm!("wfe", options(nomem, nostack, preserves_flags));
         }
     }
+
+    /// Suspends execution in low-power standby until a physical interrupt asserts (`dsb sy; wfi`).
+    ///
+    /// On ARMv8-A, `wfi` wakes as soon as an enabled GIC interrupt (such as the Generic Timer PPI)
+    /// becomes pending at the CPU interface even while `PSTATE.I == 1`, avoiding lost-wakeup races.
+    pub fn wait_for_interrupt(self) {
+        let _ = self.core_id;
+        // SAFETY: `dsb sy` drains prior MMIO/system-register writes before `wfi` enters standby;
+        // neither instruction mutates memory or processor flags.
+        unsafe {
+            core::arch::asm!("dsb sy", "wfi", options(nomem, nostack, preserves_flags));
+        }
+    }
 }
 
 /// Controlled `EL1` interrupt-unmask gate allowing pending GIC interrupts to vector
