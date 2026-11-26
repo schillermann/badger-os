@@ -11,13 +11,15 @@ Badger OS is built on a strict **Defense-in-Depth** model that brings Rust's com
 * **Hardware-Independent Kernel via Adapters (Dependency Inversion):**
   The kernel logic (`badger-core`) is designed as a pure, hardware-blind Rust library with zero inline assembly. Thin architecture-specific **Adapters** (starting with **AArch64**, extensible to `riscv64`, `x86_64`, and a hosted Linux simulator) handle CPU boot, traps, MMU/IOMMU tables, and hardware capability reporting. Where non-enforcement hardware features are absent, upper software or toolchain layers compensate transparently.
 * **Unforgeable Per-Process Capability Tables (`CapTable`):**
-  Every process (both apps and third-party drivers) operates with zero ambient authority. Resources are referenced strictly via local, unforgeable `CapTable` handles (`PageCap`, `ChannelCap`, `MmioCap`, `IrqCap`, `DmaCap`) managed inside the kernel.
+  Every process (both apps and third-party drivers) operates with zero ambient authority. Resources—including time—are referenced strictly via local, unforgeable `CapTable` handles (`PageCap`, `ChannelCap`, `MmioCap`, `IrqCap`, `DmaCap`, `TimerCap`) managed inside the kernel.
 * **Kernel-Enforced Memory Ownership (`1 Writer XOR N Readers`):**
   Aliased mutable shared memory does not exist in Badger OS—eliminating entire classes of data races and TOCTOU / double-fetch exploits. Every physical memory page is either **`Exclusive`** (read/write by strictly **one** process) or **`Frozen`** (read-only across **N** processes). Large payloads transfer ownership in zero-copy fashion via capability `move`.
 * **Single Minimal IPC Primitive:**
   Inter-Process Communication uses one unified, verifiable mechanism: a **fixed register payload (6 words / 48 bytes) + optional `CapTable` slot transfer (`move` or `freeze`)**—avoiding complex, error-prone cross-address-space kernel `memcpy` paths.
 * **Zero-Trust User-Space Drivers & Safe DMA:**
   Kernel and Adapters form the minimal trusted core; both **applications** and **third-party device drivers** run isolated in unprivileged user space. DMA safety combines cache-line/page-aligned buffers, **DMA quarantine** on driver crashes, `DmaCap` verification for SoC DMA channels, and IOMMU hardware isolation (or a verified `#![forbid(unsafe_code)]` Rust policy on boards without an IOMMU).
+* **Zero-Residue App Sandboxes, `sudo`-Free Multi-User & Brokered Privacy:**
+  Apps have no global filesystem path access; each app is strictly confined to an immutable `bundle/` (`Frozen` `PageCap`s) and a private `data/` `ChannelCap`, guaranteeing 100% residue-free uninstallation while selective A/B slots protect critical system state against power loss. Multi-user realms eliminate `sudo`/`root` (device ownership operates solely via a hardware-intercepted Trusted Path), networking uses coarse 3-tier `NetCap` scopes (`Offline` / `LAN-Only` / `Internet-Only`), clipboard sharing requires a hardware user gesture, and sensitive peripherals (microphone, camera) use network-blind drivers plus revocable session capabilities.
 * **Monolanguage Rust Ecosystem & Native Performance:**
   Kernel, adapters, system services, drivers, and applications are written in `no_std` Rust—delivering type-safe IPC and native machine-code execution without heavy runtime interpreters.
 

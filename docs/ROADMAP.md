@@ -32,7 +32,7 @@ Bring up hardware memory protection, interrupts, and frame ownership tracking.
 ## Phase 2: Capabilities, User Space & Unified IPC
 Run isolated unprivileged (`EL0`) processes communicating strictly through capabilities.
 
-- [ ] Implement per-process unforgeable `CapTable` (`PageCap`, `ChannelCap`, `MmioCap`, `IrqCap`, `DmaCap`)
+- [ ] Implement per-process unforgeable `CapTable` (`PageCap`, `ChannelCap`, `MmioCap`, `IrqCap`, `DmaCap`, `TimerCap`)
 - [ ] Add preemptive scheduler, `EL0` context switching & per-process CPU/RAM quotas
 - [ ] Implement the single unified IPC syscall (`6 registers` + optional `CapTable` slot `move` / `freeze`)
 - [ ] Create the `badger-abi` user-space crate (safe syscall wrappers & reusable 4 KiB envelope pages)
@@ -51,13 +51,14 @@ Move all device drivers out of the kernel and confine third-party hardware acces
 
 ---
 
-## Phase 4: Core System Services & First Applications
-Build a usable user-space environment on top of the microkernel.
+## Phase 4: Core System Services, App Sandbox & Privacy Brokers
+Build a usable, privacy-preserving user-space environment on top of the microkernel.
 
-- [ ] Implement `init` / Root Capability Manager (spawns drivers and apps with least-privilege `CapTable` grants)
-- [ ] Add VirtIO block & network user-space drivers for QEMU `virt`
-- [ ] Build capability-based storage/filesystem service & dynamic ELF application loader
-- [ ] Create interactive shell & demo applications in `apps/`
+- [ ] Implement `init` / Root Capability Manager (spawns drivers and apps from declarative manifests with least-privilege `CapTable` grants)
+- [ ] Add VirtIO block & network user-space drivers for QEMU `virt` (with coarse 3-tier `Offline` / `LAN-Only` / `Internet-Only` `NetCap` enforcement)
+- [ ] Build capability-based storage & package service (`bundle/` + `data/` app confinement, selective A/B slots for critical system state, per-user encrypted realms & single-file portal grants)
+- [ ] Implement `sudo`-free Multi-User Login / Operator Console via Trusted Path, protected System Settings Service, gesture-only Compositor clipboard & Media/Sensor Broker (revocable Mic/Camera session `ChannelCap`s)
+- [ ] Create dynamic ELF application loader, interactive shell & demo applications in `apps/`
 
 ---
 

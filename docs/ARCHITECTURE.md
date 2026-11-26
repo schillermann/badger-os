@@ -62,12 +62,13 @@ cap_table: [Option<Capability>; MAX_CAPS]
 
 User-space code only sees local slot indices (`Handle(0)`, `Handle(1)`, …). Guessing or forging an index cannot escalate privileges because any lookup resolves strictly against the caller's own `cap_table`.
 
-### The Five Core Capabilities
+### Core Capabilities
 1. **`PageCap`:** Ownership of a physical memory page (`Exclusive` read/write or `Frozen` read-only).
 2. **`ChannelCap`:** Permission to send or receive on a specific IPC endpoint.
 3. **`MmioCap`:** Permission to map the exact MMIO register frame(s) of a single hardware peripheral.
 4. **`IrqCap`:** Permission to wait for and acknowledge a single hardware interrupt line.
 5. **`DmaCap`:** Permission to perform controlled DMA transfers within owned DMA pages.
+6. **`TimerCap`:** Permission to read clocks or arm timers. Pure computation/decoder processes omit `TimerCap`, neutralizing timing side-channels and enabling deterministic execution.
 
 ---
 
@@ -111,3 +112,55 @@ Because third-party drivers are untrusted external code, Badger OS confines hard
 ### Mandatory DMA Safety Invariants
 * **DMA Quarantine on Driver Crash:** Because processes abort immediately on panic (`panic = "abort"`), a crashing driver may leave hardware actively writing via DMA. Physical pages marked as DMA-active are placed in **kernel quarantine** upon process termination and are never recycled to other processes until the Adapter resets/disables the hardware device (or hands them back to the restarted instance of the same driver).
 * **Cache-Line Isolation:** All `DmaBuf` allocations enforce hardware cache-line alignment (e.g., `>= 64 bytes` / full 4 KiB pages) so non-coherent ARM DMA cache invalidations never corrupt adjacent Rust variables via false sharing.
+
+---
+
+## 7. Application Sandbox, Multi-User Sovereignty & Privacy Model
+
+Badger OS extends zero ambient authority into user-space application lifecycles, storage, networking, multi-user management, and sensitive peripherals—favoring minimal, high-leverage mechanisms over complex abstractions.
+
+### 7.1 Confined App Containers & Selective A/B Power Safety
+There is **no global filesystem tree** (`/` or `C:\`) and no path-based `open("/arbitrary/path")` syscall. Apps start cleanly from their immutable binary rather than persisting full RAM snapshots, avoiding heap bloat and SD/SSD wear.
+
+```text
+App Container (managed exclusively by System Storage Service)
+├── bundle/   (Immutable: ELF binary, read-only assets, capability manifest)
+└── data/     (Mutable: App-private state in open/standard formats)
+```
+
+* **Immutable `bundle/` & Scoped `data/`:** `bundle/` maps read-only via `Frozen` `PageCap`s; `data/` is accessed via a single container-scoped `ChannelCap` (no `..` upward traversal). Uninstalling atomically removes `bundle/` + `data/` with **zero residue**.
+* **Portal File Access & Sandboxed Previews:** External files are granted individually via a trusted File Picker Portal (`PageCap` / single-file `ChannelCap`). Untrusted document/media previews render out-of-process into `Frozen` pixel pages composited safely into the host window.
+* **Selective A/B Slots & At-Rest Encryption:** Checksummed **A/B ping-pong slots** protect **only small, critical system files** (boot/OS updates, user table, system settings) so sudden power loss never bricks a board, without wasting double space on large media. Per-user realms use symmetric encryption (`ChaCha20-Poly1305` / `AES-256-GCM` bound to passphrase or hardware TPM/key) against physical media theft.
+
+### 7.2 Multi-User Realms & Device Ownership Without `sudo`
+Badger OS eliminates `root` and `sudo`—**no running process can ever escalate its own privileges**:
+* **Isolated User Realms & Local Sharing:** Each logged-in user receives capabilities strictly for their own encrypted realm. Users cannot see or steal each other's data, and can selectively share specific containers locally by granting a read-only or read-write `ChannelCap`.
+* **Device Owner via Trusted Path:** Even the device owner's everyday session runs unprivileged. User creation/deletion (`UserAdminCap`), storage quotas, and OS updates live exclusively in the **System Operator Console**, reachable only via a hardware-intercepted **Secure Attention Key (Trusted Path)** + Owner authentication. The Owner can delete a user's encrypted container as a whole to reclaim disk space, but cannot decrypt another user's private data.
+
+### 7.3 Protected System Settings & Gesture-Only Clipboard
+* **Tamper-Proof Settings:** Apps hold zero write authority to the System Settings Service; benign preferences (theme, locale) are read-only `Frozen` snapshots, and proposed changes require explicit user confirmation via a System Broker.
+* **No Global Clipboard:** Ambient background clipboard access does not exist. Copy/paste and drag-and-drop transfer a `Frozen` `PageCap` from source to target **strictly upon a genuine hardware user gesture** in the trusted Compositor.
+
+### 7.4 Three-Tier Network Isolation (`NetCap`)
+Rather than high-maintenance per-domain firewall lists or transparent distributed IPC (`CapTP`), the user-space network service enforces three coarse, zero-maintenance `NetCap` scopes (while cross-device sharing uses explicit user-space network apps):
+1. **`Offline` (Default):** No `NetCap` granted—zero network reachability for local tools, editors, and decoders.
+2. **`LAN-Only`:** Restricted strictly to private local IP ranges (e.g., printers, NAS, local smart-home); cannot phone home to the internet.
+3. **`Internet-Only`:** Permits public internet traffic while blocking private/loopback IP ranges, neutralizing DNS-rebinding attacks against local routers and LAN devices.
+
+### 7.5 Brokered Sensor & Media Access (Microphone, Camera, Peripherals)
+Sensitive capture devices follow a **defense-in-depth split** between hardware drivers, the System Media Broker, and applications:
+
+```text
+[ Mic / Camera HW ]
+        |  MmioCap + IrqCap + DmaCap (Zero network/storage caps!)
+        v
+[ Isolated Driver ]  --(Exclusive/Frozen PageCap)-->  [ System Media Broker ]
+                                                              |  Session ChannelCap
+                                                              |  (User consent + indicator)
+                                                              v
+                                                      [ Authorized App ]
+```
+
+1. **Network-Blind Drivers:** Only the dedicated user-space audio/camera driver holds hardware capabilities (`MmioCap`, `IrqCap`, `DmaCap`) and **zero** network or storage `ChannelCap`s, preventing driver-level exfiltration.
+2. **Ephemeral Session Capabilities & Instant Cut-Off:** Apps receive a revocable, session-scoped `ChannelCap` only after user consent via the System Media Broker, which enforces non-spoofable active-capture indicators and immediately severs access (and powers down DMA) upon mute, revocation, or window close.
+3. **Zero-Copy Media Streaming:** Frames and audio buffers flow via `PageCap` ownership transfer (`move` or `freeze`) at hardware speed without writable shared memory.
