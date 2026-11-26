@@ -2,19 +2,23 @@ use core::fmt;
 
 use badger_core::{AsidSupport, Console, HardwareCapabilities, IommuSupport, PacSupport, Scribe};
 
-/// ARMv8-A hardware exception level decoded from `CurrentEL`.
+/// Live representation of an [`Aarch64Cpu`] core's active `CurrentEL` register.
 #[derive(Clone, Copy)]
-enum ExceptionLevel {
-    El0,
-    El1,
-    El2,
-    El3,
-    Unrecognized(u64),
+struct CurrentExceptionLevel {
+    cpu: Aarch64Cpu,
 }
 
-impl ExceptionLevel {
-    fn current() -> Self {
+impl CurrentExceptionLevel {
+    const fn new(cpu: Aarch64Cpu) -> Self {
+        Self { cpu }
+    }
+}
+
+impl fmt::Display for CurrentExceptionLevel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let _ = self.cpu.core_id;
         let raw_el: u64;
+        // SAFETY: `CurrentEL` is always readable at `EL1`+, with no memory or stack side effects.
         unsafe {
             core::arch::asm!(
                 "mrs {}, CurrentEL",
@@ -23,23 +27,11 @@ impl ExceptionLevel {
             );
         }
         match (raw_el >> 2) & 0x3 {
-            0 => Self::El0,
-            1 => Self::El1,
-            2 => Self::El2,
-            3 => Self::El3,
-            other => Self::Unrecognized(other),
-        }
-    }
-}
-
-impl fmt::Display for ExceptionLevel {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::El0 => f.write_str("EL0"),
-            Self::El1 => f.write_str("EL1"),
-            Self::El2 => f.write_str("EL2"),
-            Self::El3 => f.write_str("EL3"),
-            Self::Unrecognized(bits) => write!(f, "EL?({bits})"),
+            0 => f.write_str("EL0"),
+            1 => f.write_str("EL1"),
+            2 => f.write_str("EL2"),
+            3 => f.write_str("EL3"),
+            bits => write!(f, "EL?({bits})"),
         }
     }
 }
@@ -47,20 +39,25 @@ impl fmt::Display for ExceptionLevel {
 /// ARMv8-A (`AArch64`) processor substrate encapsulating `EL1` system-register operations.
 #[derive(Clone, Copy)]
 pub struct Aarch64Cpu {
-    _private: (),
+    core_id: u8,
 }
 
 impl Aarch64Cpu {
-    /// Constructs a handle representing the active AArch64 CPU core.
+    /// Primary code-free constructor binding logical `core_id`.
+    pub const fn with_core_id(core_id: u8) -> Self {
+        Self { core_id }
+    }
+
+    /// Secondary constructor representing primary boot core `0` (`MPIDR` `0.0.0.0`).
     pub const fn new() -> Self {
-        Self { _private: () }
+        Self::with_core_id(0)
     }
 
     /// Reports the active architecture and exception level onto `console`.
     pub fn announce(self, console: &mut dyn Console) {
         Scribe::new(console).inscribe_line(format_args!(
             "Architecture aarch64 active in {}",
-            ExceptionLevel::current()
+            CurrentExceptionLevel::new(self)
         ));
     }
 
@@ -68,6 +65,8 @@ impl Aarch64Cpu {
     pub fn capabilities(self) -> HardwareCapabilities {
         let mmfr0: u64;
         let isar1: u64;
+        // SAFETY: Architectural feature ID registers `ID_AA64MMFR0_EL1` and `ID_AA64ISAR1_EL1`
+        // are read-only `EL1` system registers with zero memory or flag side effects.
         unsafe {
             core::arch::asm!(
                 "mrs {0}, id_aa64mmfr0_el1",
@@ -84,19 +83,19 @@ impl Aarch64Cpu {
             _ => AsidSupport::Absent,
         };
 
-        // APA (bits [7:4]) or API (bits [11:8]) non-zero indicates ARMv8.3+ Pointer Auth.
         let pac = if (isar1 >> 4) & 0xff != 0 {
             PacSupport::Hardware
         } else {
             PacSupport::Absent
         };
 
-        // System SMMU discovery arrives with FDT parsing; conservatively report Absent until bound.
         HardwareCapabilities::new(asid, IommuSupport::Absent, pac)
     }
 
     /// Invalidates all EL1 stage-1 TLB entries (`tlbi vmalle1`) with synchronization barriers.
     pub fn flush_tlb_el1(self) {
+        // SAFETY: `tlbi vmalle1` + `dsb ish` + `isb` is the architectural `EL1` TLB shootdown
+        // sequence; it does not touch the stack or processor condition flags.
         unsafe {
             core::arch::asm!(
                 "tlbi vmalle1",
@@ -109,8 +108,43 @@ impl Aarch64Cpu {
 
     /// Relaxes the processor until the next event (`wfe`).
     pub fn relax(self) {
+        // SAFETY: `wfe` is an architectural hint instruction valid in `EL1` with no side effects.
         unsafe {
             core::arch::asm!("wfe", options(nomem, nostack, preserves_flags));
+        }
+    }
+}
+
+/// Controlled `EL1` interrupt-unmask gate allowing pending GIC interrupts to vector
+/// deterministically through `VBAR_EL1 + 0x280` before re-masking `PSTATE.I`.
+#[derive(Clone, Copy)]
+pub struct El1IrqWindow {
+    cpu: Aarch64Cpu,
+}
+
+impl El1IrqWindow {
+    /// Primary code-free constructor binding `cpu`.
+    pub const fn for_cpu(cpu: Aarch64Cpu) -> Self {
+        Self { cpu }
+    }
+
+    /// Secondary constructor targeting primary boot core `0`.
+    pub const fn new() -> Self {
+        Self::for_cpu(Aarch64Cpu::new())
+    }
+
+    /// Briefly opens `DAIF.I` across an instruction barrier, then re-masks `DAIF.I`.
+    pub fn pulse(self) {
+        let _ = self.cpu;
+        // SAFETY: `VBAR_EL1` is installed before `El1IrqWindow::pulse` is ever invoked, and
+        // the `VBAR_EL1` trampoline preserves all GPR + NEON/SIMD registers and re-masks `I`.
+        unsafe {
+            core::arch::asm!(
+                "msr daifclr, #2",
+                "isb",
+                "msr daifset, #2",
+                options(nostack, preserves_flags),
+            );
         }
     }
 }

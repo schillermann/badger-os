@@ -15,6 +15,8 @@ SECTIONS
 
     .text : {
         KEEP(*(.text._start))
+        . = ALIGN(2048);
+        KEEP(*(.text.vectors))
         *(.text .text.*)
     } :text
 

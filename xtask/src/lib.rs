@@ -13,4 +13,7 @@ pub use cargo::{
 };
 pub use cli::{CliTask, ExitStatus, UsageManual};
 pub use qemu::{QemuBootProbe, QemuMachine, QemuSmokeTest};
-pub use task::{AnnouncedTask, DynamicProcess, FkTask, Sequence, StaticProcess, Task, TimedTask};
+pub use task::{
+    AnnouncedTask, DynamicProcess, FkTask, RetriedTask, Sequence, StaticProcess, Task, TaskOutcome,
+    TimedTask,
+};

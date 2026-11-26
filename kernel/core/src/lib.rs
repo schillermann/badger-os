@@ -4,38 +4,78 @@
 //! `badger-core` — Hardware-blind microkernel core of Badger OS.
 //!
 //! Designed in strict *Elegant Objects* style:
-//! - Hardware-inversion contract [`Adapter`] with normalized [`KernelEvent`] inputs,
+//! - Hardware-inversion contracts [`Platform`], [`IrqChip`], and [`EventSource`] (pure domain
+//!   nouns without `-er` suffixes) with normalized [`KernelEvent`] inputs,
 //!   [`HardwareCapabilities`] security-policy derivation, and [`KernelIntent`] commands
-//! - Compile-time `W^X` [`PageAccess`] and 4 KiB-aligned [`FrameAddress`] / [`VirtualPage`] domain objects
-//! - Composable **Decorators** ([`AsidCompensatedAdapter`], [`TracedAdapter`], [`CrLfConsole`],
-//!   [`SanitizedConsole`], [`TaggedConsole`], [`CappedConsole`], [`BannerKernel`],
-//!   [`LoggedKernel`], [`CountedKernel`], [`CountedLiveKernel`]) and **Envelopes** ([`SafeSerialConsole`])
-//! - First-class fail-fast fakes ([`FkAdapter`], [`FkConsole`]).
+//! - Physical frame management ([`FramePool`], [`ContiguousFramePool`], [`FrameSpan`]) and
+//!   `1 Writer XOR N Readers` page-ownership state machine ([`PageState`], [`PageSpace`],
+//!   [`OwnedPageSpace`]) with compile-time [`core::num::NonZeroU16`] reader guarantees
+//! - Compile-time `W^X` [`PageAccess`], [`MonotonicClock`], [`EventQueue`], and 4 KiB-aligned
+//!   [`FrameAddress`] / [`VirtualPage`] domain objects
+//! - Single-point *Tell, Don't Ask* event delivery ([`KernelEvent::deliver`] / [`EventTarget`])
+//!   delegating `LiveKernel::step` into composable [`Reaction`] objects
+//! - Zero-cost composable **Decorators** ([`AsidCompensatedPlatform`], [`CheckedMmuPlatform`],
+//!   [`OwnershipGuardedPlatform`], [`TracedPlatform`], [`BoundedIrqChip`],
+//!   [`DisciplinedIrqChip`], [`StormGuardedIrqChip`], [`TracedIrqChip`],
+//!   [`PrioritizedEventSource`], [`CappedEventSource`], [`TracedEventSource`],
+//!   [`QuotaFramePool`], [`ReservedFramePool`], [`QuarantinedFramePool`],
+//!   [`TracedFramePool`], [`DomainQuotaPageSpace`], [`TracedPageSpace`],
+//!   [`ClockedReaction`],
+//!   [`AcknowledgedIrqReaction`], [`LoggedFaultReaction`], [`TracedReaction`],
+//!   [`CountedReaction`], [`CrLfConsole`], [`SanitizedConsole`], [`TaggedConsole`],
+//!   [`CappedConsole`], [`MirroredConsole`], [`BannerKernel`], [`LoggedKernel`],
+//!   [`CountedKernel`], [`CountedLiveKernel`]) and **Envelopes** ([`SafeSerialConsole`],
+//!   [`CoreReaction`], [`BoundedPageSpace`], [`SafeIrqChip`])
+//! - First-class fail-fast fakes ([`FkPlatform`], [`FkIrqChip`], [`FkFramePool`], [`FkConsole`]).
 
-pub mod adapter;
 pub mod capabilities;
 pub mod console;
 pub mod domain;
 pub mod event;
+pub mod frame;
+pub mod irq;
 pub mod kernel;
+pub mod ownership;
+pub mod platform;
+pub mod reaction;
 
-pub use adapter::{
-    Adapter, AdapterFault, AsidCompensatedAdapter, FkAdapter, KernelIntent, TracedAdapter,
-};
 pub use capabilities::{
     AsidSupport, DriverAdmissionPolicy, HardwareCapabilities, IommuSupport, PacSupport,
     TlbDiscipline,
 };
 pub use console::{
-    CappedConsole, Console, CrLfConsole, FkConsole, SafeSerialConsole, SanitizedConsole, Scribe,
-    TaggedConsole,
+    CappedConsole, Console, CrLfConsole, FkConsole, MirroredConsole, SafeSerialConsole,
+    SanitizedConsole, Scribe, TaggedConsole,
 };
 pub use domain::{
-    CapSlot, CapTransfer, DomainId, FrameAddress, IrqLine, PageAccess, SyscallPayload, VirtualPage,
-    PAGE_SIZE,
+    CapSlot, CapTransfer, DomainId, FrameAddress, IrqLine, MonotonicClock, PageAccess,
+    SyscallPayload, VirtualPage,
 };
-pub use event::{AccessAttempt, FaultKind, KernelEvent};
+pub use event::{
+    AccessAttempt, CappedEventSource, EventQueue, EventSource, EventTarget, FaultKind,
+    IrqEventSource, KernelEvent, PageFaultRecord, PrioritizedEventSource, TracedEventSource,
+};
+pub use frame::{
+    ContiguousFramePool, FkFramePool, FrameFault, FramePool, FrameSpan, QuarantinedFramePool,
+    QuotaFramePool, ReservedFramePool, TracedFramePool,
+};
+pub use irq::{
+    BoundedIrqChip, DisciplinedIrqChip, FkIrqChip, IrqChip, IrqFault, SafeIrqChip,
+    StormGuardedIrqChip, TracedIrqChip,
+};
 pub use kernel::{
     ActiveMicrokernel, BannerKernel, BoundedSystem, CountedKernel, CountedLiveKernel,
     EternalSystem, Kernel, LiveKernel, LoggedKernel, Microkernel,
+};
+pub use ownership::{
+    BoundedPageSpace, DomainQuotaPageSpace, FrameDisposition, MemoryFault, OwnedPageSpace,
+    OwnershipFault, OwnershipTransition, PageSpace, PageState, TracedPageSpace,
+};
+pub use platform::{
+    AsidCompensatedPlatform, CheckedMmuPlatform, FkPlatform, KernelIntent,
+    OwnershipGuardedPlatform, Platform, PlatformFault, TracedPlatform,
+};
+pub use reaction::{
+    AcknowledgedIrqReaction, ClockedReaction, CoreReaction, CountedReaction, IdleReaction,
+    LoggedFaultReaction, Reaction, TimeSource, TracedReaction,
 };

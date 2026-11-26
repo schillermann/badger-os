@@ -1,5 +1,7 @@
+use core::fmt;
+
 /// 4 KiB architectural base page size (`4096` bytes) shared across supported ISAs.
-pub const PAGE_SIZE: u64 = 4096;
+pub(crate) const PAGE_SIZE: u64 = 4096;
 const PAGE_OFFSET_MASK: u64 = PAGE_SIZE - 1;
 
 /// Unforgeable protection-domain identifier (kernel domain `0` or isolated user process).
@@ -34,6 +36,7 @@ impl FrameAddress {
     }
 
     /// Constructs a `FrameAddress` if and only if `raw_paddr` is 4 KiB-aligned.
+    #[must_use]
     pub const fn from_aligned(raw_paddr: u64) -> Option<Self> {
         if raw_paddr & PAGE_OFFSET_MASK == 0 {
             Some(Self(raw_paddr))
@@ -53,18 +56,28 @@ impl FrameAddress {
 pub struct VirtualPage(u64);
 
 impl VirtualPage {
+    /// Null guard virtual page (`0x0000_0000`) forbidden from user or kernel mapping.
+    pub const NULL: Self = Self(0);
+
     /// Constructs a `VirtualPage` from a 4 KiB virtual page number (`vpn * 4096`).
     pub const fn from_page_number(vpn: u64) -> Self {
         Self(vpn << 12)
     }
 
     /// Constructs a `VirtualPage` if and only if `raw_vaddr` is 4 KiB-aligned.
+    #[must_use]
     pub const fn from_aligned(raw_vaddr: u64) -> Option<Self> {
         if raw_vaddr & PAGE_OFFSET_MASK == 0 {
             Some(Self(raw_vaddr))
         } else {
             None
         }
+    }
+
+    /// Returns `true` when this page points at the unmappable `0x0` guard page.
+    #[must_use]
+    pub const fn is_null(self) -> bool {
+        self.0 == 0
     }
 
     /// Returns the guaranteed 4 KiB-aligned virtual base address.
@@ -87,6 +100,66 @@ pub enum PageAccess {
     ReadExecute,
     /// Non-cacheable peripheral register aperture (`RW-`, non-executable), gated by `MmioCap`.
     DeviceMmio,
+}
+
+impl PageAccess {
+    /// Returns `true` if two simultaneous mappings of the same physical frame with `self`
+    /// and `other` satisfy Badger OS's `1 Writer XOR N Readers` memory-ownership law.
+    ///
+    /// Only immutable [`Self::ReadOnly`] and [`Self::ReadExecute`] mappings may coexist;
+    /// [`Self::ReadWrite`] and [`Self::DeviceMmio`] require strict exclusivity.
+    #[must_use]
+    pub const fn coexists_with(self, other: Self) -> bool {
+        matches!(
+            (self, other),
+            (
+                Self::ReadOnly | Self::ReadExecute,
+                Self::ReadOnly | Self::ReadExecute
+            )
+        )
+    }
+}
+
+impl fmt::Display for PageAccess {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ReadOnly => f.write_str("R--"),
+            Self::ReadWrite => f.write_str("RW-"),
+            Self::ReadExecute => f.write_str("R-X"),
+            Self::DeviceMmio => f.write_str("MMIO"),
+        }
+    }
+}
+
+/// Monotonic kernel uptime clock accumulated strictly from hardware timer ticks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MonotonicClock {
+    nanos: u64,
+}
+
+impl MonotonicClock {
+    /// Zeroed initial clock reading (`0` ns).
+    pub const ZERO: Self = Self { nanos: 0 };
+
+    /// Primary code-free constructor wrapping an elapsed nanosecond reading.
+    pub const fn from_nanos(nanos: u64) -> Self {
+        Self { nanos }
+    }
+
+    /// Secondary constructor starting at `0` nanoseconds.
+    pub const fn new() -> Self {
+        Self::from_nanos(0)
+    }
+
+    /// Advances the clock monotonically by `delta_ns`, saturating at `u64::MAX`.
+    pub fn advance(&mut self, delta_ns: u64) {
+        self.nanos = self.nanos.saturating_add(delta_ns);
+    }
+
+    /// Returns elapsed nanoseconds since boot.
+    pub const fn nanos(self) -> u64 {
+        self.nanos
+    }
 }
 
 /// Hardware interrupt line identifier (for example an ARM GIC INTID).
@@ -132,6 +205,16 @@ pub enum CapTransfer {
     Freeze(CapSlot),
 }
 
+impl fmt::Display for CapTransfer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => f.write_str("none"),
+            Self::Move(slot) => write!(f, "move(slot={})", slot.index()),
+            Self::Freeze(slot) => write!(f, "freeze(slot={})", slot.index()),
+        }
+    }
+}
+
 /// Unified Badger OS IPC syscall payload: 6 register words (48 bytes) + [`CapTransfer`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SyscallPayload {
@@ -173,5 +256,33 @@ mod tests {
             0x0001_0000
         );
         assert!(VirtualPage::from_aligned(0x0001_0fff).is_none());
+        assert!(VirtualPage::NULL.is_null());
+        assert!(!VirtualPage::from_page_number(1).is_null());
+    }
+
+    #[test]
+    fn page_access_coexistence_enforces_one_writer_xor_n_readers() {
+        assert!(PageAccess::ReadOnly.coexists_with(PageAccess::ReadOnly));
+        assert!(PageAccess::ReadOnly.coexists_with(PageAccess::ReadExecute));
+        assert!(PageAccess::ReadExecute.coexists_with(PageAccess::ReadExecute));
+
+        assert!(!PageAccess::ReadWrite.coexists_with(PageAccess::ReadWrite));
+        assert!(!PageAccess::ReadWrite.coexists_with(PageAccess::ReadOnly));
+        assert!(!PageAccess::ReadOnly.coexists_with(PageAccess::ReadWrite));
+        assert!(!PageAccess::DeviceMmio.coexists_with(PageAccess::ReadOnly));
+        assert!(!PageAccess::DeviceMmio.coexists_with(PageAccess::DeviceMmio));
+    }
+
+    #[test]
+    fn monotonic_clock_advances_and_saturates_cleanly() {
+        let mut clock = MonotonicClock::new();
+        assert_eq!(clock, MonotonicClock::ZERO);
+        clock.advance(400);
+        clock.advance(600);
+        assert_eq!(clock.nanos(), 1_000);
+
+        let mut near_max = MonotonicClock::from_nanos(u64::MAX - 5);
+        near_max.advance(20);
+        assert_eq!(near_max.nanos(), u64::MAX);
     }
 }

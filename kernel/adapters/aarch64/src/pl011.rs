@@ -18,7 +18,7 @@ pub struct Pl011 {
 }
 
 impl Pl011 {
-    /// Constructs a `Pl011` peripheral bound to the MMIO `region`.
+    /// Code-free constructor binding `Pl011` to `region`.
     pub const fn new(region: MmioRegion) -> Self {
         Self { region }
     }
@@ -26,6 +26,8 @@ impl Pl011 {
 
 impl Console for Pl011 {
     fn put(&mut self, byte: u8) {
+        // SAFETY: `self.region` points to the board's PL011 MMIO frame (`0x0900_0000..0x0900_1000`
+        // on QEMU `virt`), and `UART_FR`/`UART_DR` are aligned 32-bit PL011 registers.
         unsafe {
             while self.region.read_u32(UART_FR) & UART_FR_TXFF != 0 {
                 core::hint::spin_loop();
@@ -41,11 +43,13 @@ pub struct VirtConsole {
 }
 
 impl VirtConsole {
-    /// Constructs the sanitized, `CRLF`-translating QEMU `virt` serial console over `region`.
+    const fn from_inner(inner: SafeSerialConsole<Pl011>) -> Self {
+        Self { inner }
+    }
+
+    /// Secondary constructor creating the sanitized `CRLF` QEMU `virt` serial console.
     pub const fn new(region: MmioRegion) -> Self {
-        Self {
-            inner: SafeSerialConsole::new(Pl011::new(region)),
-        }
+        Self::from_inner(SafeSerialConsole::new(Pl011::new(region)))
     }
 }
 

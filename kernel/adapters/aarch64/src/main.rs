@@ -1,25 +1,37 @@
 #![no_std]
 #![no_main]
+#![deny(unsafe_op_in_unsafe_fn)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
-mod adapter;
 mod boot;
 mod cpu;
+mod gic;
 mod mmio;
 mod pl011;
+mod platform;
+mod syndrome;
+mod vectors;
 
 use core::arch::global_asm;
 use core::panic::PanicInfo;
 
-use badger_core::{AsidCompensatedAdapter, BannerKernel, EternalSystem, LoggedKernel, Microkernel};
+use badger_core::{BannerKernel, EternalSystem};
 
-use crate::adapter::Aarch64Adapter;
-use crate::boot::{Aarch64BootKernel, PanicHalt};
+use crate::boot::{
+    Aarch64BootKernel, Aarch64HardwareKernel, PanicHalt, VerifiedGic, VerifiedVectors,
+};
 use crate::cpu::Aarch64Cpu;
+use crate::gic::UnarmedGicV2;
 use crate::mmio::MmioRegion;
 use crate::pl011::VirtConsole;
+use crate::vectors::UnarmedVectors;
 
 /// 4 KiB PL011 UART MMIO aperture on the QEMU `virt` machine (`0x0900_0000..0x0900_1000`).
 const UART0_REGION: MmioRegion = MmioRegion::new(0x0900_0000, 0x1000);
+/// 64 KiB GICv2 Distributor (`GICD`) MMIO aperture on QEMU `virt` (`0x0800_0000..0x0801_0000`).
+const GICD_REGION: MmioRegion = MmioRegion::new(0x0800_0000, 0x10000);
+/// 64 KiB GICv2 CPU Interface (`GICC`) MMIO aperture on QEMU `virt` (`0x0801_0000..0x0802_0000`).
+const GICC_REGION: MmioRegion = MmioRegion::new(0x0801_0000, 0x10000);
 
 // Minimal AArch64 boot stub:
 // 1. Park all secondary CPU cores across Aff3:Aff2:Aff1:Aff0 (only 0.0.0.0 proceeds).
@@ -66,6 +78,9 @@ _start:
     eret
 
 .Lat_el1:
+    // Mask DAIF in direct-EL1 entry so IRQ delivery stays gated until VBAR_EL1 & GIC are ready
+    msr     daifset, #0xf
+
     // Enable FP/SIMD in EL1 & EL0 (CPACR_EL1.FPEN = 0b11, bits [21:20])
     mov     x0, #(3 << 20)
     msr     cpacr_el1, x0
@@ -100,9 +115,11 @@ pub extern "C" fn kernel_main() -> ! {
             "Badger OS - AArch64 Microkernel",
             Aarch64BootKernel::new(
                 UART0_REGION,
-                LoggedKernel::new(Microkernel::new(AsidCompensatedAdapter::new(
-                    Aarch64Adapter::new(Aarch64Cpu::new()),
-                ))),
+                Aarch64HardwareKernel::new(
+                    VerifiedVectors::new(UnarmedVectors::new()),
+                    VerifiedGic::new(UnarmedGicV2::new(GICD_REGION, GICC_REGION)),
+                    Aarch64Cpu::new(),
+                ),
             ),
         ),
         VirtConsole::new(UART0_REGION),

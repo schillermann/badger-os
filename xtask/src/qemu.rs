@@ -71,7 +71,11 @@ impl BootTranscript {
         let text = String::from_utf8_lossy(&self.bytes);
         if text.contains("[PANIC]") {
             BootVerdict::Panicked
-        } else if text.contains("[CPU ] Architecture aarch64 active in EL1\r\n")
+        } else if text.contains("[TRAP ] VBAR_EL1 installed at ")
+            && text.contains("[GIC  ] GICv2 active ")
+            && text
+                .contains("[TRAP ] Self-test ok: SVC sync trap & GICv2 SGI 0 -> EOI verified\r\n")
+            && text.contains("[CPU ] Architecture aarch64 active in EL1\r\n")
             && text.contains("[CAPS] ASID: 16-bit hardware")
             && text.contains("[OK  ] Kernel up and running (idle loop).\r\n")
         {
@@ -83,6 +87,33 @@ impl BootTranscript {
 
     fn render(&self) -> String {
         String::from_utf8_lossy(&self.bytes).into_owned()
+    }
+}
+
+/// Background stream relay forwarding QEMU serial chunks into an `mpsc` channel.
+struct SerialPump<R> {
+    stdout: R,
+    tx: mpsc::Sender<Result<Vec<u8>, String>>,
+}
+
+impl<R: Read> SerialPump<R> {
+    const fn new(stdout: R, tx: mpsc::Sender<Result<Vec<u8>, String>>) -> Self {
+        Self { stdout, tx }
+    }
+
+    fn run(mut self) {
+        let mut chunk = [0_u8; 256];
+        loop {
+            match self.stdout.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(count) if self.tx.send(Ok(chunk[..count].to_vec())).is_err() => break,
+                Ok(_) => {}
+                Err(err) => {
+                    let _ = self.tx.send(Err(err.to_string()));
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -120,30 +151,15 @@ impl PipedQemu {
             .spawn()
             .map_err(|err| format!("unable to spawn qemu-system-aarch64 ({board}): {err}"))?;
 
-        let mut stdout = child
+        let stdout = child
             .stdout
             .take()
             .ok_or_else(|| String::from("missing piped stdout from QEMU"))?;
 
         let (tx, serial_rx) = mpsc::channel();
-        thread::spawn(move || Self::pump_serial(&mut stdout, &tx));
+        thread::spawn(move || SerialPump::new(stdout, tx).run());
 
         Ok(Self { child, serial_rx })
-    }
-
-    fn pump_serial(stdout: &mut dyn Read, tx: &mpsc::Sender<Result<Vec<u8>, String>>) {
-        let mut chunk = [0_u8; 256];
-        loop {
-            match stdout.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(count) if tx.send(Ok(chunk[..count].to_vec())).is_err() => break,
-                Ok(_) => {}
-                Err(err) => {
-                    let _ = tx.send(Err(err.to_string()));
-                    break;
-                }
-            }
-        }
     }
 
     fn await_ready(&self, board: &str, timeout: Duration) -> Result<(), String> {
@@ -228,19 +244,27 @@ pub struct QemuSmokeTest<'a, P> {
 }
 
 impl<'a, P: Copy> QemuSmokeTest<'a, P> {
+    const fn from_inner(
+        inner: Sequence<
+            AnnouncedTask<'static, QemuBootProbe<'a, P>>,
+            AnnouncedTask<'static, QemuBootProbe<'a, P>>,
+        >,
+    ) -> Self {
+        Self { inner }
+    }
+
+    /// Secondary constructor probing both direct `EL1` and `EL2 -> EL1` QEMU boot paths.
     pub const fn new(workspace: &'a Path, profile: P) -> Self {
-        Self {
-            inner: Sequence::new(
-                AnnouncedTask::new(
-                    "Probing QEMU boot in direct EL1 mode (-M virt)",
-                    QemuBootProbe::new(workspace, "virt", profile),
-                ),
-                AnnouncedTask::new(
-                    "Probing QEMU boot via EL2 -> EL1 transition (-M virt,virtualization=on)",
-                    QemuBootProbe::new(workspace, "virt,virtualization=on", profile),
-                ),
+        Self::from_inner(Sequence::new(
+            AnnouncedTask::new(
+                "Probing QEMU boot in direct EL1 mode (-M virt)",
+                QemuBootProbe::new(workspace, "virt", profile),
             ),
-        }
+            AnnouncedTask::new(
+                "Probing QEMU boot via EL2 -> EL1 transition (-M virt,virtualization=on)",
+                QemuBootProbe::new(workspace, "virt,virtualization=on", profile),
+            ),
+        ))
     }
 }
 
@@ -257,6 +281,9 @@ mod tests {
     #[test]
     fn transcript_detects_ready_milestone_only_when_el1_caps_and_ok_are_present() {
         let mut transcript = BootTranscript::new();
+        transcript.append(b"[TRAP ] VBAR_EL1 installed at 0x40080800\r\n");
+        transcript.append(b"[GIC  ] GICv2 active (dist=0x08000000..0x08010000)\r\n");
+        transcript.append(b"[TRAP ] Self-test ok: SVC sync trap & GICv2 SGI 0 -> EOI verified\r\n");
         transcript.append(b"[CPU ] Architecture aarch64 active in EL1\r\n");
         transcript.append(b"[CAPS] ASID: 16-bit hardware | IOMMU: absent\r\n");
         assert_eq!(transcript.verdict(), BootVerdict::Incomplete);

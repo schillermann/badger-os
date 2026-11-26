@@ -52,7 +52,7 @@ impl fmt::Display for PacSupport {
 pub enum TlbDiscipline {
     /// Hardware ASIDs isolate TLB entries across protection-domain switches.
     HardwareTagged,
-    /// Adapter decorator must emit `FlushTlb` whenever switching protection domains.
+    /// [`crate::Platform`] decorator must emit `FlushTlb` whenever switching protection domains.
     FlushOnDomainSwitch,
 }
 
@@ -95,6 +95,7 @@ impl HardwareCapabilities {
     }
 
     /// Derives the required TLB shootdown discipline for protection-domain switches.
+    #[must_use]
     pub const fn tlb_discipline(&self) -> TlbDiscipline {
         match self.asid {
             AsidSupport::Hardware { .. } => TlbDiscipline::HardwareTagged,
@@ -103,6 +104,7 @@ impl HardwareCapabilities {
     }
 
     /// Derives the mandatory admission policy for third-party bus-master DMA drivers.
+    #[must_use]
     pub const fn bus_master_policy(&self) -> DriverAdmissionPolicy {
         match self.iommu {
             IommuSupport::HardwareIsolated => {

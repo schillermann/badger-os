@@ -5,16 +5,16 @@ use crate::task::{AnnouncedTask, DynamicProcess, Sequence, StaticProcess, Task, 
 
 /// Polymorphic Cargo artifact profile contract replacing boolean/enum flag branching.
 pub trait ArtifactProfile {
-    /// Appends profile-specific CLI flags (such as `--release`) onto `args`.
-    fn append_cargo_flags(&self, args: &mut Vec<OsString>);
+    /// Returns immutable Cargo CLI flags associated with this profile (e.g. `&["--release"]`).
+    fn cargo_flags(&self) -> &'static [&'static str];
 
     /// Resolves the output binary path under `workspace/target/<triple>/...`.
     fn binary_path(&self, workspace: &Path, triple: &str, binary: &str) -> PathBuf;
 }
 
 impl<P: ArtifactProfile + ?Sized> ArtifactProfile for &P {
-    fn append_cargo_flags(&self, args: &mut Vec<OsString>) {
-        (**self).append_cargo_flags(args);
+    fn cargo_flags(&self) -> &'static [&'static str] {
+        (**self).cargo_flags()
     }
 
     fn binary_path(&self, workspace: &Path, triple: &str, binary: &str) -> PathBuf {
@@ -22,49 +22,98 @@ impl<P: ArtifactProfile + ?Sized> ArtifactProfile for &P {
     }
 }
 
-/// Unoptimized `dev` Cargo artifact profile.
-#[derive(Clone, Copy, Default)]
-pub struct DebugProfile;
+/// Concrete Cargo target-directory and CLI-flag descriptor shared by profile envelopes.
+#[derive(Clone, Copy)]
+struct CargoProfile {
+    subdir: &'static str,
+    flags: &'static [&'static str],
+}
+
+impl CargoProfile {
+    const fn new(subdir: &'static str, flags: &'static [&'static str]) -> Self {
+        Self { subdir, flags }
+    }
+}
+
+impl ArtifactProfile for CargoProfile {
+    fn cargo_flags(&self) -> &'static [&'static str] {
+        self.flags
+    }
+
+    fn binary_path(&self, workspace: &Path, triple: &str, binary: &str) -> PathBuf {
+        workspace
+            .join("target")
+            .join(triple)
+            .join(self.subdir)
+            .join(binary)
+    }
+}
+
+/// Unoptimized `dev` Cargo artifact profile envelope.
+#[derive(Clone, Copy)]
+pub struct DebugProfile {
+    inner: CargoProfile,
+}
 
 impl DebugProfile {
+    const fn from_inner(inner: CargoProfile) -> Self {
+        Self { inner }
+    }
+
+    /// Secondary constructor creating the `debug` artifact profile.
+    #[must_use]
     pub const fn new() -> Self {
-        Self
+        Self::from_inner(CargoProfile::new("debug", &[]))
+    }
+}
+
+impl Default for DebugProfile {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
 impl ArtifactProfile for DebugProfile {
-    fn append_cargo_flags(&self, _args: &mut Vec<OsString>) {}
+    fn cargo_flags(&self) -> &'static [&'static str] {
+        self.inner.cargo_flags()
+    }
 
     fn binary_path(&self, workspace: &Path, triple: &str, binary: &str) -> PathBuf {
-        workspace
-            .join("target")
-            .join(triple)
-            .join("debug")
-            .join(binary)
+        self.inner.binary_path(workspace, triple, binary)
     }
 }
 
-/// Optimized `release` Cargo artifact profile.
-#[derive(Clone, Copy, Default)]
-pub struct ReleaseProfile;
+/// Optimized `release` Cargo artifact profile envelope.
+#[derive(Clone, Copy)]
+pub struct ReleaseProfile {
+    inner: CargoProfile,
+}
 
 impl ReleaseProfile {
+    const fn from_inner(inner: CargoProfile) -> Self {
+        Self { inner }
+    }
+
+    /// Secondary constructor creating the `--release` artifact profile.
+    #[must_use]
     pub const fn new() -> Self {
-        Self
+        Self::from_inner(CargoProfile::new("release", &["--release"]))
+    }
+}
+
+impl Default for ReleaseProfile {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
 impl ArtifactProfile for ReleaseProfile {
-    fn append_cargo_flags(&self, args: &mut Vec<OsString>) {
-        args.push(OsString::from("--release"));
+    fn cargo_flags(&self) -> &'static [&'static str] {
+        self.inner.cargo_flags()
     }
 
     fn binary_path(&self, workspace: &Path, triple: &str, binary: &str) -> PathBuf {
-        workspace
-            .join("target")
-            .join(triple)
-            .join("release")
-            .join(binary)
+        self.inner.binary_path(workspace, triple, binary)
     }
 }
 
@@ -74,10 +123,17 @@ pub struct FormatAudit<'a> {
 }
 
 impl<'a> FormatAudit<'a> {
+    const fn from_inner(inner: StaticProcess<'a>) -> Self {
+        Self { inner }
+    }
+
+    /// Secondary constructor binding `cargo fmt --all -- --check` in `workspace`.
     pub const fn new(workspace: &'a Path) -> Self {
-        Self {
-            inner: StaticProcess::new(workspace, "cargo", &["fmt", "--all", "--", "--check"]),
-        }
+        Self::from_inner(StaticProcess::new(
+            workspace,
+            "cargo",
+            &["fmt", "--all", "--", "--check"],
+        ))
     }
 }
 
@@ -93,39 +149,42 @@ pub struct ClippyAudit<'a> {
 }
 
 impl<'a> ClippyAudit<'a> {
+    const fn from_inner(inner: Sequence<StaticProcess<'a>, StaticProcess<'a>>) -> Self {
+        Self { inner }
+    }
+
+    /// Secondary constructor auditing both host workspace crates and bare-metal `adapter-aarch64`.
     pub const fn new(workspace: &'a Path) -> Self {
-        Self {
-            inner: Sequence::new(
-                StaticProcess::new(
-                    workspace,
-                    "cargo",
-                    &[
-                        "clippy",
-                        "--workspace",
-                        "--exclude",
-                        "adapter-aarch64",
-                        "--all-targets",
-                        "--",
-                        "-D",
-                        "warnings",
-                    ],
-                ),
-                StaticProcess::new(
-                    workspace,
-                    "cargo",
-                    &[
-                        "clippy",
-                        "--package",
-                        "adapter-aarch64",
-                        "--target",
-                        "aarch64-unknown-none",
-                        "--",
-                        "-D",
-                        "warnings",
-                    ],
-                ),
+        Self::from_inner(Sequence::new(
+            StaticProcess::new(
+                workspace,
+                "cargo",
+                &[
+                    "clippy",
+                    "--workspace",
+                    "--exclude",
+                    "adapter-aarch64",
+                    "--all-targets",
+                    "--",
+                    "-D",
+                    "warnings",
+                ],
             ),
-        }
+            StaticProcess::new(
+                workspace,
+                "cargo",
+                &[
+                    "clippy",
+                    "--package",
+                    "adapter-aarch64",
+                    "--target",
+                    "aarch64-unknown-none",
+                    "--",
+                    "-D",
+                    "warnings",
+                ],
+            ),
+        ))
     }
 }
 
@@ -142,19 +201,27 @@ pub struct QualityGate<'a> {
 }
 
 impl<'a> QualityGate<'a> {
+    const fn from_inner(
+        inner: Sequence<
+            AnnouncedTask<'static, FormatAudit<'a>>,
+            AnnouncedTask<'static, ClippyAudit<'a>>,
+        >,
+    ) -> Self {
+        Self { inner }
+    }
+
+    /// Secondary constructor combining formatting and Clippy lint verification.
     pub const fn new(workspace: &'a Path) -> Self {
-        Self {
-            inner: Sequence::new(
-                AnnouncedTask::new(
-                    "Checking formatting (cargo fmt --check)",
-                    FormatAudit::new(workspace),
-                ),
-                AnnouncedTask::new(
-                    "Auditing lints (cargo clippy -D warnings)",
-                    ClippyAudit::new(workspace),
-                ),
+        Self::from_inner(Sequence::new(
+            AnnouncedTask::new(
+                "Checking formatting (cargo fmt --check)",
+                FormatAudit::new(workspace),
             ),
-        }
+            AnnouncedTask::new(
+                "Auditing lints (cargo clippy -D warnings)",
+                ClippyAudit::new(workspace),
+            ),
+        ))
     }
 }
 
@@ -178,14 +245,17 @@ impl<'a, P> KernelCompilation<'a, P> {
 
 impl<P: ArtifactProfile> Task for KernelCompilation<'_, P> {
     fn perform(&self) -> Result<(), String> {
-        let mut args = vec![
-            OsString::from("build"),
-            OsString::from("--package"),
-            OsString::from("adapter-aarch64"),
-            OsString::from("--target"),
-            OsString::from("aarch64-unknown-none"),
-        ];
-        self.profile.append_cargo_flags(&mut args);
+        let args = [
+            "build",
+            "--package",
+            "adapter-aarch64",
+            "--target",
+            "aarch64-unknown-none",
+        ]
+        .iter()
+        .chain(self.profile.cargo_flags())
+        .map(OsString::from)
+        .collect();
         DynamicProcess::new(self.workspace, "cargo", args).perform()
     }
 }
@@ -196,16 +266,21 @@ pub struct WatchedBuild<'a, P> {
 }
 
 impl<'a, P> WatchedBuild<'a, P> {
+    const fn from_inner(
+        inner: TimedTask<'static, AnnouncedTask<'static, KernelCompilation<'a, P>>>,
+    ) -> Self {
+        Self { inner }
+    }
+
+    /// Secondary constructor wrapping `KernelCompilation` in timing and announcements.
     pub const fn new(workspace: &'a Path, profile: P) -> Self {
-        Self {
-            inner: TimedTask::new(
-                "adapter-aarch64 build",
-                AnnouncedTask::new(
-                    "Compiling adapter-aarch64 (aarch64-unknown-none)",
-                    KernelCompilation::new(workspace, profile),
-                ),
+        Self::from_inner(TimedTask::new(
+            "adapter-aarch64 build",
+            AnnouncedTask::new(
+                "Compiling adapter-aarch64 (aarch64-unknown-none)",
+                KernelCompilation::new(workspace, profile),
             ),
-        }
+        ))
     }
 }
 
@@ -221,27 +296,30 @@ pub struct WorkspaceCheck<'a> {
 }
 
 impl<'a> WorkspaceCheck<'a> {
+    const fn from_inner(inner: Sequence<StaticProcess<'a>, StaticProcess<'a>>) -> Self {
+        Self { inner }
+    }
+
+    /// Secondary constructor checking all host crates plus `adapter-aarch64`.
     pub const fn new(workspace: &'a Path) -> Self {
-        Self {
-            inner: Sequence::new(
-                StaticProcess::new(
-                    workspace,
-                    "cargo",
-                    &["check", "--workspace", "--exclude", "adapter-aarch64"],
-                ),
-                StaticProcess::new(
-                    workspace,
-                    "cargo",
-                    &[
-                        "check",
-                        "--package",
-                        "adapter-aarch64",
-                        "--target",
-                        "aarch64-unknown-none",
-                    ],
-                ),
+        Self::from_inner(Sequence::new(
+            StaticProcess::new(
+                workspace,
+                "cargo",
+                &["check", "--workspace", "--exclude", "adapter-aarch64"],
             ),
-        }
+            StaticProcess::new(
+                workspace,
+                "cargo",
+                &[
+                    "check",
+                    "--package",
+                    "adapter-aarch64",
+                    "--target",
+                    "aarch64-unknown-none",
+                ],
+            ),
+        ))
     }
 }
 
@@ -257,14 +335,17 @@ pub struct HostSuite<'a> {
 }
 
 impl<'a> HostSuite<'a> {
+    const fn from_inner(inner: StaticProcess<'a>) -> Self {
+        Self { inner }
+    }
+
+    /// Secondary constructor running host unit tests across workspace crates.
     pub const fn new(workspace: &'a Path) -> Self {
-        Self {
-            inner: StaticProcess::new(
-                workspace,
-                "cargo",
-                &["test", "--workspace", "--exclude", "adapter-aarch64"],
-            ),
-        }
+        Self::from_inner(StaticProcess::new(
+            workspace,
+            "cargo",
+            &["test", "--workspace", "--exclude", "adapter-aarch64"],
+        ))
     }
 }
 
@@ -288,12 +369,11 @@ impl<'a, P> LinuxSimulation<'a, P> {
 
 impl<P: ArtifactProfile> Task for LinuxSimulation<'_, P> {
     fn perform(&self) -> Result<(), String> {
-        let mut args = vec![
-            OsString::from("run"),
-            OsString::from("--package"),
-            OsString::from("adapter-linux-sim"),
-        ];
-        self.profile.append_cargo_flags(&mut args);
+        let args = ["run", "--package", "adapter-linux-sim"]
+            .iter()
+            .chain(self.profile.cargo_flags())
+            .map(OsString::from)
+            .collect();
         DynamicProcess::new(self.workspace, "cargo", args).perform()
     }
 }

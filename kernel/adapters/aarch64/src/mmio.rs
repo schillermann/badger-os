@@ -34,6 +34,8 @@ impl MmioRegion {
     pub unsafe fn read_u32(self, byte_offset: usize) -> u32 {
         self.validate_u32_offset(byte_offset);
         let reg = (self.base + byte_offset) as *const u32;
+        // SAFETY: `validate_u32_offset` guarantees 4-byte alignment and `[base, base + size)`
+        // bounds; the caller upholds that this aperture maps valid device MMIO registers.
         unsafe { core::ptr::read_volatile(reg) }
     }
 
@@ -44,6 +46,8 @@ impl MmioRegion {
     pub unsafe fn write_u32(self, byte_offset: usize, value: u32) {
         self.validate_u32_offset(byte_offset);
         let reg = (self.base + byte_offset) as *mut u32;
+        // SAFETY: `validate_u32_offset` guarantees 4-byte alignment and `[base, base + size)`
+        // bounds; the caller upholds that this aperture maps valid device MMIO registers.
         unsafe { core::ptr::write_volatile(reg, value) }
     }
 }

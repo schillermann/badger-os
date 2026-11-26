@@ -67,34 +67,44 @@ impl<C: Console> Console for SanitizedConsole<C> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LinePosition {
+    AtLineStart,
+    InLine,
+}
+
 /// Decorator prepending a fixed tag (for example `"[BOOT] "`) at the start of each non-empty line.
 pub struct TaggedConsole<'a, C> {
     origin: C,
     tag: &'a [u8],
-    line_pending: bool,
+    position: LinePosition,
 }
 
 impl<'a, C> TaggedConsole<'a, C> {
-    /// Wraps `origin` so every non-empty line starts with `tag`.
-    pub const fn new(origin: C, tag: &'a str) -> Self {
+    const fn from_parts(origin: C, tag: &'a [u8], position: LinePosition) -> Self {
         Self {
             origin,
-            tag: tag.as_bytes(),
-            line_pending: true,
+            tag,
+            position,
         }
+    }
+
+    /// Secondary constructor wrapping `origin` so every non-empty line starts with `tag`.
+    pub const fn new(origin: C, tag: &'a str) -> Self {
+        Self::from_parts(origin, tag.as_bytes(), LinePosition::AtLineStart)
     }
 }
 
 impl<C: Console> Console for TaggedConsole<'_, C> {
     fn put(&mut self, byte: u8) {
-        if self.line_pending && byte != b'\n' && byte != b'\r' {
+        if self.position == LinePosition::AtLineStart && byte != b'\n' && byte != b'\r' {
             for &prefix_byte in self.tag {
                 self.origin.put(prefix_byte);
             }
-            self.line_pending = false;
+            self.position = LinePosition::InLine;
         }
         if byte == b'\n' {
-            self.line_pending = true;
+            self.position = LinePosition::AtLineStart;
         }
         self.origin.put(byte);
     }
@@ -125,6 +135,28 @@ impl<C: Console> Console for CappedConsole<C> {
     }
 }
 
+/// Decorator broadcasting every emitted byte simultaneously to `primary` and `secondary` sinks.
+///
+/// Enables flight-recorder diagnostics (e.g. mirroring live UART output into an [`FkConsole`]).
+pub struct MirroredConsole<A, B> {
+    primary: A,
+    secondary: B,
+}
+
+impl<A, B> MirroredConsole<A, B> {
+    /// Binds two [`Console`] destinations into a single mirrored output medium.
+    pub const fn new(primary: A, secondary: B) -> Self {
+        Self { primary, secondary }
+    }
+}
+
+impl<A: Console, B: Console> Console for MirroredConsole<A, B> {
+    fn put(&mut self, byte: u8) {
+        self.primary.put(byte);
+        self.secondary.put(byte);
+    }
+}
+
 /// Envelope encapsulating the standard terminal decorator stack (`CrLfConsole` + `SanitizedConsole`).
 ///
 /// Eliminates repeated multi-decorator nesting without resorting to procedural factory functions.
@@ -133,11 +165,13 @@ pub struct SafeSerialConsole<C> {
 }
 
 impl<C> SafeSerialConsole<C> {
-    /// Wraps a raw byte medium `raw` with terminal sanitization and `CRLF` line endings.
+    const fn from_inner(inner: CrLfConsole<SanitizedConsole<C>>) -> Self {
+        Self { inner }
+    }
+
+    /// Secondary constructor wrapping a raw byte medium `raw` with sanitization and `CRLF`.
     pub const fn new(raw: C) -> Self {
-        Self {
-            inner: CrLfConsole::new(SanitizedConsole::new(raw)),
-        }
+        Self::from_inner(CrLfConsole::new(SanitizedConsole::new(raw)))
     }
 }
 
@@ -289,6 +323,15 @@ mod tests {
         let mut mem = FkConsole::<16>::new();
         Scribe::new(CappedConsole::new(&mut mem, 5)).print("hello world");
         assert_eq!(mem.text().unwrap(), "hello");
+    }
+
+    #[test]
+    fn mirrored_decorator_broadcasts_output_to_both_sinks() {
+        let mut left = FkConsole::<32>::new();
+        let mut right = FkConsole::<32>::new();
+        Scribe::new(MirroredConsole::new(&mut left, &mut right)).println("echo");
+        assert_eq!(left.text().unwrap(), "echo\n");
+        assert_eq!(right.text().unwrap(), "echo\n");
     }
 
     #[test]

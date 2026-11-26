@@ -1,14 +1,14 @@
-use crate::adapter::{Adapter, KernelIntent};
 use crate::console::{Console, Scribe, TaggedConsole};
-use crate::domain::DomainId;
-use crate::event::KernelEvent;
+use crate::domain::{DomainId, MonotonicClock};
+use crate::platform::{KernelIntent, Platform};
+use crate::reaction::{CoreReaction, Reaction, TimeSource};
 
 /// Active, already-booted kernel capable of advancing event/dispatch cycles.
 ///
 /// Separating [`LiveKernel`] from [`Kernel`] eliminates temporal coupling:
 /// an unbooted kernel cannot be stepped at compile time.
 pub trait LiveKernel {
-    /// Polls and processes one normalized [`KernelEvent`] cycle.
+    /// Polls and processes one normalized [`crate::KernelEvent`] cycle.
     fn step(&mut self);
 }
 
@@ -28,99 +28,106 @@ pub trait Kernel {
 }
 
 /// Booted runtime state of [`Microkernel`].
-pub struct ActiveMicrokernel<A> {
-    adapter: A,
-    uptime_ns: u64,
+///
+/// Contains zero branching or event-variant `match` logic: each [`LiveKernel::step`]
+/// pulls the next event from `platform` and delegates reaction strictly to `reaction`.
+pub struct ActiveMicrokernel<P, R = CoreReaction> {
+    platform: P,
+    reaction: R,
 }
 
-impl<A> ActiveMicrokernel<A> {
-    /// Monotonic kernel uptime accumulated from [`KernelEvent::TimerTick`] events.
-    pub const fn uptime_ns(&self) -> u64 {
-        self.uptime_ns
+impl<P, R: TimeSource> ActiveMicrokernel<P, R> {
+    /// Monotonic kernel uptime clock accumulated from [`crate::KernelEvent::TimerTick`] events.
+    pub fn uptime(&self) -> MonotonicClock {
+        self.reaction.uptime()
+    }
+
+    /// Monotonic kernel uptime in nanoseconds.
+    pub fn uptime_ns(&self) -> u64 {
+        self.uptime().nanos()
     }
 }
 
-impl<A: Adapter> LiveKernel for ActiveMicrokernel<A> {
+impl<P: Platform, R: Reaction> LiveKernel for ActiveMicrokernel<P, R> {
     fn step(&mut self) {
-        match self.adapter.next_event() {
-            KernelEvent::TimerTick { delta_ns } => {
-                self.uptime_ns = self.uptime_ns.saturating_add(delta_ns);
-            }
-            KernelEvent::Interrupt(irq) => {
-                self.adapter
-                    .apply(KernelIntent::AcknowledgeIrq(irq))
-                    .expect("failed to acknowledge hardware IRQ");
-            }
-            KernelEvent::Syscall(_) | KernelEvent::PageFault { .. } | KernelEvent::IdleWake => {}
-        }
+        let event = self.platform.next_event();
+        self.reaction.react(event, &mut self.platform);
     }
 }
 
-/// Pure, hardware-blind microkernel blueprint bound to an abstract [`Adapter`].
-pub struct Microkernel<A> {
-    adapter: A,
+/// Pure, hardware-blind microkernel blueprint bound to a [`Platform`] and [`Reaction`].
+pub struct Microkernel<P, R = CoreReaction> {
+    platform: P,
+    reaction: R,
 }
 
-impl<A> Microkernel<A> {
-    /// Constructs an unbooted microkernel bound to `adapter`.
-    pub const fn new(adapter: A) -> Self {
-        Self { adapter }
+impl<P, R> Microkernel<P, R> {
+    /// Primary code-free constructor binding `platform` and a custom or decorated `reaction`.
+    pub const fn with_reaction(platform: P, reaction: R) -> Self {
+        Self { platform, reaction }
     }
 }
 
-impl<A: Adapter> Kernel for Microkernel<A> {
-    type Live = ActiveMicrokernel<A>;
+impl<P> Microkernel<P, CoreReaction> {
+    /// Secondary constructor binding `platform` with the standard [`CoreReaction`] envelope.
+    pub const fn new(platform: P) -> Self {
+        Self::with_reaction(platform, CoreReaction::new())
+    }
+}
+
+impl<P: Platform, R: Reaction> Kernel for Microkernel<P, R> {
+    type Live = ActiveMicrokernel<P, R>;
 
     fn boot(mut self, console: &mut dyn Console) -> Self::Live {
         {
             let mut cpu_console = TaggedConsole::new(&mut *console, "[CPU ] ");
-            self.adapter.announce(&mut cpu_console);
+            self.platform.announce(&mut cpu_console);
         }
         {
             let mut caps_console = TaggedConsole::new(&mut *console, "[CAPS] ");
-            self.adapter.capabilities().announce(&mut caps_console);
+            self.platform.capabilities().announce(&mut caps_console);
         }
-        self.adapter
+        self.platform
             .apply(KernelIntent::ActivateDomain(DomainId::KERNEL))
             .expect("bootstrap DomainId::KERNEL activation failed");
 
         ActiveMicrokernel {
-            adapter: self.adapter,
-            uptime_ns: 0,
+            platform: self.platform,
+            reaction: self.reaction,
         }
     }
 }
 
-/// Runtime decorator counting executed [`LiveKernel::step`] cycles into an external counter.
+/// Runtime decorator tallying executed [`LiveKernel::step`] cycles into an external `tally`.
 pub struct CountedLiveKernel<'a, L> {
-    counter: &'a mut usize,
+    tally: &'a mut usize,
     origin: L,
 }
 
 impl<'a, L> CountedLiveKernel<'a, L> {
-    /// Wraps `origin` so each [`LiveKernel::step`] increments `counter`.
-    pub const fn new(counter: &'a mut usize, origin: L) -> Self {
-        Self { counter, origin }
+    /// Wraps `origin` so each [`LiveKernel::step`] increments `tally`.
+    pub const fn new(tally: &'a mut usize, origin: L) -> Self {
+        Self { tally, origin }
     }
 }
 
 impl<L: LiveKernel> LiveKernel for CountedLiveKernel<'_, L> {
     fn step(&mut self) {
-        *self.counter = self.counter.saturating_add(1);
+        *self.tally = self.tally.saturating_add(1);
         self.origin.step();
     }
 }
 
 /// Boot-to-runtime decorator wrapping the resulting [`Kernel::Live`] inside [`CountedLiveKernel`].
 pub struct CountedKernel<'a, K> {
-    counter: &'a mut usize,
+    tally: &'a mut usize,
     origin: K,
 }
 
 impl<'a, K> CountedKernel<'a, K> {
-    /// Wraps `origin` so all runtime cycles after boot are tallied in `counter`.
-    pub const fn new(counter: &'a mut usize, origin: K) -> Self {
-        Self { counter, origin }
+    /// Wraps `origin` so all runtime cycles after boot are tallied in `tally`.
+    pub const fn new(tally: &'a mut usize, origin: K) -> Self {
+        Self { tally, origin }
     }
 }
 
@@ -128,7 +135,7 @@ impl<'a, K: Kernel> Kernel for CountedKernel<'a, K> {
     type Live = CountedLiveKernel<'a, K::Live>;
 
     fn boot(self, console: &mut dyn Console) -> Self::Live {
-        CountedLiveKernel::new(self.counter, self.origin.boot(console))
+        CountedLiveKernel::new(self.tally, self.origin.boot(console))
     }
 }
 
@@ -238,10 +245,12 @@ impl<K: Kernel, C: Console> BoundedSystem<K, C> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::adapter::{AsidCompensatedAdapter, FkAdapter};
     use crate::capabilities::{AsidSupport, HardwareCapabilities, IommuSupport, PacSupport};
     use crate::console::{FkConsole, SafeSerialConsole};
     use crate::domain::IrqLine;
+    use crate::event::{AccessAttempt, FaultKind, KernelEvent, PageFaultRecord};
+    use crate::platform::{AsidCompensatedPlatform, FkPlatform};
+    use crate::reaction::LoggedFaultReaction;
 
     #[test]
     fn microkernel_negotiates_capabilities_activates_domain_and_handles_events() {
@@ -251,11 +260,11 @@ mod tests {
             IommuSupport::Absent,
             PacSupport::Absent,
         );
-        let mut adapter = FkAdapter::<4, 8>::new("fake64", "EL1", caps);
-        adapter.push_event(KernelEvent::TimerTick {
+        let mut platform = FkPlatform::<4, 8>::new("fake64", "EL1", caps);
+        platform.push_event(KernelEvent::TimerTick {
             delta_ns: 1_000_000,
         });
-        adapter.push_event(KernelEvent::Interrupt(IrqLine::new(30)));
+        platform.push_event(KernelEvent::Interrupt(IrqLine::new(30)));
 
         let mut observed_steps = 0;
 
@@ -264,7 +273,9 @@ mod tests {
                 "Badger OS - Phase 1 Test",
                 CountedKernel::new(
                     &mut observed_steps,
-                    LoggedKernel::new(Microkernel::new(AsidCompensatedAdapter::new(&mut adapter))),
+                    LoggedKernel::new(Microkernel::new(AsidCompensatedPlatform::new(
+                        &mut platform,
+                    ))),
                 ),
             ),
             SafeSerialConsole::new(&mut output),
@@ -273,9 +284,9 @@ mod tests {
         .run();
 
         assert_eq!(observed_steps, 3);
-        assert_eq!(adapter.poll_count(), 3);
+        assert_eq!(platform.poll_count(), 3);
         assert_eq!(
-            adapter.recorded_intents(),
+            platform.recorded_intents(),
             &[KernelIntent::AcknowledgeIrq(IrqLine::new(30))]
         );
 
@@ -289,20 +300,38 @@ mod tests {
     }
 
     #[test]
-    fn active_microkernel_accumulates_monotonic_uptime_from_timer_ticks() {
+    fn active_microkernel_delegates_step_to_decorated_reaction_and_tracks_uptime() {
         let caps = HardwareCapabilities::new(
             AsidSupport::Absent,
             IommuSupport::Absent,
             PacSupport::Absent,
         );
-        let mut adapter = FkAdapter::<4, 4>::new("sim64", "RING0", caps);
-        adapter.push_event(KernelEvent::TimerTick { delta_ns: 250_000 });
-        adapter.push_event(KernelEvent::TimerTick { delta_ns: 750_000 });
+        let mut platform = FkPlatform::<4, 4>::new("sim64", "RING0", caps);
+        platform.push_event(KernelEvent::TimerTick { delta_ns: 250_000 });
+        platform.push_event(KernelEvent::PageFault(PageFaultRecord::new(
+            0x0,
+            AccessAttempt::Read,
+            FaultKind::Unmapped,
+        )));
+        platform.push_event(KernelEvent::TimerTick { delta_ns: 750_000 });
 
-        let mut sink = FkConsole::<256>::new();
-        let mut live = Microkernel::new(&mut adapter).boot(&mut sink);
-        live.step();
-        live.step();
-        assert_eq!(live.uptime_ns(), 1_000_000);
+        let mut boot_sink = FkConsole::<256>::new();
+        let mut fault_sink = FkConsole::<128>::new();
+        {
+            let mut live = Microkernel::with_reaction(
+                &mut platform,
+                LoggedFaultReaction::new(&mut fault_sink, CoreReaction::new()),
+            )
+            .boot(&mut boot_sink);
+            live.step();
+            live.step();
+            live.step();
+            assert_eq!(live.uptime_ns(), 1_000_000);
+        }
+
+        assert_eq!(
+            fault_sink.text().unwrap(),
+            "[FAULT] addr=0x0000000000000000 attempt=read kind=unmapped\n"
+        );
     }
 }

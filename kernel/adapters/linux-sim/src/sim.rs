@@ -1,9 +1,9 @@
 use badger_core::{
-    AsidCompensatedAdapter, BannerKernel, BoundedSystem, Console, CountedKernel, Kernel,
-    LoggedKernel, Microkernel, Scribe, TaggedConsole,
+    AsidCompensatedPlatform, BannerKernel, BoundedSystem, CheckedMmuPlatform, Console,
+    CountedKernel, Kernel, LoggedKernel, Microkernel, Scribe, TaggedConsole,
 };
 
-use crate::adapter::LinuxSimAdapter;
+use crate::platform::LinuxSimPlatform;
 
 /// Decorator reporting Linux simulation bootstrap parameters prior to `origin.boot(...)`.
 pub struct SimBootKernel<K> {
@@ -57,8 +57,8 @@ impl<C: Console> HostedSimulation<C> {
                     self.cycles,
                     CountedKernel::new(
                         &mut completed_steps,
-                        LoggedKernel::new(Microkernel::new(AsidCompensatedAdapter::new(
-                            LinuxSimAdapter::new(),
+                        LoggedKernel::new(Microkernel::new(CheckedMmuPlatform::<_, 64>::new(
+                            AsidCompensatedPlatform::new(LinuxSimPlatform::new()),
                         ))),
                     ),
                 ),

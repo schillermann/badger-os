@@ -32,7 +32,7 @@ Instead of scattering `#[cfg(target_arch = "...")]` conditionals throughout kern
 2. **Feature Negotiation & Fallbacks:** At boot, the Adapter reports a `HardwareCapabilities` profile (e.g., ASID support, IOMMU presence, hardware crypto/atomics, pointer authentication).
    * **Functional/Performance features** missing in silicon (such as missing ASIDs, software TLB refills, or missing crypto instructions) are emulated or compensated transparently by the Adapter or upper software layers.
    * **Security enforcement features** missing on a target (such as missing IOMMU or hardware pointer authentication) trigger stricter compile-time/loader policies in the upper layer rather than silent downgrade.
-3. **Host Simulation (`adapter-linux-sim`):** Because `badger-core` only talks to an Adapter trait interface, the entire microkernel can run as a standard user-space process on Linux for deterministic unit testing, fuzzing, and fast debugging.
+3. **Host Simulation (`adapter-linux-sim`):** Because `badger-core` only talks to a `Platform` trait interface, the entire microkernel can run as a standard user-space process on Linux for deterministic unit testing, fuzzing, and fast debugging.
 
 ---
 
@@ -42,10 +42,10 @@ Badger OS separates code into two strict trust domains:
 
 | Component | Origin | Trust Level | Primary Defense Focus |
 | :--- | :--- | :--- | :--- |
-| **`badger-core` & `Adapter`** | Built-in (OS Author) | **Trusted (TCB)** | Minimal code size, type safety, strict input validation & resource quotas at the syscall boundary. |
+| **`badger-core` & `Platform` Adapters** | Built-in (OS Author) | **Trusted (TCB)** | Minimal code size, type safety, strict input validation & resource quotas at the syscall boundary. |
 | **System Services, 3rd-Party Drivers & Apps** | External / User Space | **Untrusted** | Hardware MMU isolation, unforgeable `CapTable`, `1 Writer XOR N Readers` memory, DMA confinement, CPU/RAM quotas. |
 
-* **Inside the Trusted Core:** No redundant internal runtime barriers are added between `badger-core` and its `Adapter`; Rust's type system prevents internal state bugs.
+* **Inside the Trusted Core:** No redundant internal runtime barriers are added between `badger-core` and its `Platform` implementation; Rust's type system prevents internal state bugs.
 * **At the Syscall Boundary & Outside:** Everything arriving from user space—including third-party drivers and external network/USB data—is treated as potentially hostile.
 
 ---

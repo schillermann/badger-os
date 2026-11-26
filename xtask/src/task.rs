@@ -10,29 +10,50 @@ pub trait Task {
     fn perform(&self) -> Result<(), String>;
 }
 
+/// Scripted execution result for [`FkTask`], avoiding naked boolean constructor flags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskOutcome {
+    /// Task completes with `Ok(())`.
+    Success,
+    /// Task fails with the given diagnostic message.
+    Failure(&'static str),
+}
+
 /// First-class fake [`Task`] (`FkTask`) shipped alongside the [`Task`] contract.
 pub struct FkTask<'a> {
     invocations: &'a Cell<usize>,
-    succeed: bool,
+    outcome: TaskOutcome,
 }
 
 impl<'a> FkTask<'a> {
-    /// Constructs a fake task recording invocation count into `invocations`.
-    pub const fn new(invocations: &'a Cell<usize>, succeed: bool) -> Self {
+    /// Primary code-free constructor binding `invocations` and scripted `outcome`.
+    pub const fn with_outcome(invocations: &'a Cell<usize>, outcome: TaskOutcome) -> Self {
         Self {
             invocations,
-            succeed,
+            outcome,
         }
+    }
+
+    /// Secondary constructor creating a fake task that succeeds on each invocation.
+    pub const fn succeeding(invocations: &'a Cell<usize>) -> Self {
+        Self::with_outcome(invocations, TaskOutcome::Success)
+    }
+
+    /// Secondary constructor creating a fake task that fails on each invocation.
+    pub const fn failing(invocations: &'a Cell<usize>) -> Self {
+        Self::with_outcome(
+            invocations,
+            TaskOutcome::Failure("simulated FkTask failure"),
+        )
     }
 }
 
 impl Task for FkTask<'_> {
     fn perform(&self) -> Result<(), String> {
         self.invocations.set(self.invocations.get() + 1);
-        if self.succeed {
-            Ok(())
-        } else {
-            Err(String::from("simulated FkTask failure"))
+        match self.outcome {
+            TaskOutcome::Success => Ok(()),
+            TaskOutcome::Failure(reason) => Err(String::from(reason)),
         }
     }
 }
@@ -103,6 +124,30 @@ impl<A: Task, B: Task> Task for Sequence<A, B> {
     fn perform(&self) -> Result<(), String> {
         self.first.perform()?;
         self.second.perform()
+    }
+}
+
+/// Decorator retrying a transient [`Task`] up to `retries` additional times after failure.
+pub struct RetriedTask<T> {
+    retries: usize,
+    origin: T,
+}
+
+impl<T> RetriedTask<T> {
+    /// Code-free constructor wrapping `origin` with `retries` additional attempts (`0` = run once).
+    pub const fn new(retries: usize, origin: T) -> Self {
+        Self { retries, origin }
+    }
+}
+
+impl<T: Task> Task for RetriedTask<T> {
+    fn perform(&self) -> Result<(), String> {
+        for _ in 0..self.retries {
+            if self.origin.perform().is_ok() {
+                return Ok(());
+            }
+        }
+        self.origin.perform()
     }
 }
 
@@ -184,8 +229,8 @@ mod tests {
         let pipeline = TimedTask::new(
             "full pipeline",
             Sequence::new(
-                AnnouncedTask::new("step 1", FkTask::new(&first_calls, true)),
-                AnnouncedTask::new("step 2", FkTask::new(&second_calls, true)),
+                AnnouncedTask::new("step 1", FkTask::succeeding(&first_calls)),
+                AnnouncedTask::new("step 2", FkTask::succeeding(&second_calls)),
             ),
         );
 
@@ -202,13 +247,21 @@ mod tests {
         let pipeline = TimedTask::new(
             "failing pipeline",
             Sequence::new(
-                AnnouncedTask::new("step 1", FkTask::new(&first_calls, false)),
-                AnnouncedTask::new("step 2", FkTask::new(&second_calls, true)),
+                AnnouncedTask::new("step 1", FkTask::failing(&first_calls)),
+                AnnouncedTask::new("step 2", FkTask::succeeding(&second_calls)),
             ),
         );
 
         assert!(pipeline.perform().is_err());
         assert_eq!(first_calls.get(), 1);
         assert_eq!(second_calls.get(), 0);
+    }
+
+    #[test]
+    fn retried_task_decorator_exhausts_retry_budget_before_returning_error() {
+        let calls = Cell::new(0);
+        let retried = RetriedTask::new(2, FkTask::failing(&calls));
+        assert!(retried.perform().is_err());
+        assert_eq!(calls.get(), 3);
     }
 }

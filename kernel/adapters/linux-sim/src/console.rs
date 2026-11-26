@@ -28,11 +28,16 @@ pub struct HostTerminal {
 }
 
 impl HostTerminal {
-    /// Constructs a sanitized console writing to standard output.
-    pub fn new() -> Self {
+    /// Primary code-free constructor wrapping `stdout` in sanitization and stream output.
+    pub const fn from_stdout(stdout: io::Stdout) -> Self {
         Self {
-            inner: SanitizedConsole::new(StreamConsole::new(io::stdout())),
+            inner: SanitizedConsole::new(StreamConsole::new(stdout)),
         }
+    }
+
+    /// Secondary constructor binding standard output.
+    pub fn new() -> Self {
+        Self::from_stdout(io::stdout())
     }
 }
 

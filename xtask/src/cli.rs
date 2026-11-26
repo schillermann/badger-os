@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -8,20 +10,7 @@ use crate::cargo::{
 use crate::qemu::{QemuMachine, QemuSmokeTest};
 use crate::task::{AnnouncedTask, Sequence, Task, TimedTask};
 
-/// Prints the `cargo xtask` command reference.
-#[derive(Default)]
-pub struct UsageManual;
-
-impl UsageManual {
-    pub const fn new() -> Self {
-        Self
-    }
-}
-
-impl Task for UsageManual {
-    fn perform(&self) -> Result<(), String> {
-        println!(
-            "\
+const MANUAL_TEXT: &str = "\
 Badger OS xtask automation
 
 USAGE:
@@ -34,48 +23,92 @@ SUBCOMMANDS:
     test    Run fmt, clippy, host tests, Linux sim, bare-metal build & QEMU EL1/EL2 smoke tests
     lint    Run formatting (`cargo fmt --check`) and Clippy (`-D warnings`) audits
     check   Type-check all host crates and bare-metal `adapter-aarch64`
-    help    Display this manual"
-        );
-        Ok(())
+    help    Display this manual
+";
+
+/// Writes the `cargo xtask` command reference into an encapsulated [`Write`] destination.
+pub struct UsageManual<W> {
+    sink: RefCell<W>,
+}
+
+impl<W> UsageManual<W> {
+    const fn from_cell(sink: RefCell<W>) -> Self {
+        Self { sink }
+    }
+
+    /// Secondary constructor wrapping `sink` as the manual output target.
+    pub const fn new(sink: W) -> Self {
+        Self::from_cell(RefCell::new(sink))
     }
 }
 
-/// Immutable CLI fold state representing parsed command tokens without `mut` variables.
-#[derive(Clone, Copy)]
+impl UsageManual<io::Stdout> {
+    /// Secondary constructor targeting process standard output.
+    #[must_use]
+    pub fn stdout() -> Self {
+        Self::new(io::stdout())
+    }
+}
+
+impl<W: Write> Task for UsageManual<W> {
+    fn perform(&self) -> Result<(), String> {
+        self.sink
+            .borrow_mut()
+            .write_all(MANUAL_TEXT.as_bytes())
+            .map_err(|err| format!("failed to write xtask manual: {err}"))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SubcommandChoice<'a> {
+    DefaultHelp,
+    Explicit(&'a str),
+}
+
+impl<'a> SubcommandChoice<'a> {
+    const fn name(self) -> &'a str {
+        match self {
+            Self::DefaultHelp => "help",
+            Self::Explicit(cmd) => cmd,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProfileChoice {
+    Debug,
+    Release,
+}
+
+/// Immutable CLI fold state representing parsed command tokens without `bool` flags or `mut` state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CliSelection<'a> {
-    subcommand: &'a str,
-    chosen: bool,
-    release: bool,
+    subcommand: SubcommandChoice<'a>,
+    profile: ProfileChoice,
 }
 
 impl<'a> CliSelection<'a> {
-    const fn default_help() -> Self {
+    const fn new(subcommand: SubcommandChoice<'a>, profile: ProfileChoice) -> Self {
         Self {
-            subcommand: "help",
-            chosen: false,
-            release: false,
+            subcommand,
+            profile,
         }
+    }
+
+    const fn help() -> Self {
+        Self::new(SubcommandChoice::DefaultHelp, ProfileChoice::Debug)
     }
 
     fn absorb(self, token: &'a str) -> Result<Self, String> {
         match token {
-            "--release" | "-r" => Ok(Self {
-                release: true,
-                ..self
-            }),
-            "--help" | "-h" => Ok(Self {
-                subcommand: "help",
-                chosen: true,
-                ..self
-            }),
+            "--release" | "-r" => Ok(Self::new(self.subcommand, ProfileChoice::Release)),
+            "--help" | "-h" => Ok(Self::new(SubcommandChoice::Explicit("help"), self.profile)),
             flag if flag.starts_with('-') => Err(format!(
                 "unrecognized flag `{flag}` (try `cargo xtask help`)"
             )),
-            cmd if !self.chosen => Ok(Self {
-                subcommand: cmd,
-                chosen: true,
-                ..self
-            }),
+            cmd if self.subcommand == SubcommandChoice::DefaultHelp => {
+                Ok(Self::new(SubcommandChoice::Explicit(cmd), self.profile))
+            }
             extra => Err(format!(
                 "unexpected argument `{extra}` (try `cargo xtask help`)"
             )),
@@ -153,7 +186,7 @@ impl<'a> CliTask<'a> {
                 ),
             )
             .perform(),
-            "help" => UsageManual::new().perform(),
+            "help" => UsageManual::stdout().perform(),
             unknown => Err(format!(
                 "unknown subcommand `{unknown}` (try `cargo xtask help`)"
             )),
@@ -166,14 +199,15 @@ impl Task for CliTask<'_> {
         let selection = self
             .args
             .iter()
-            .try_fold(CliSelection::default_help(), |state, arg| {
+            .try_fold(CliSelection::help(), |state, arg| {
                 state.absorb(arg.as_str())
             })?;
 
-        if selection.release {
-            self.dispatch(selection.subcommand, ReleaseProfile::new())
-        } else {
-            self.dispatch(selection.subcommand, DebugProfile::new())
+        match selection.profile {
+            ProfileChoice::Release => {
+                self.dispatch(selection.subcommand.name(), ReleaseProfile::new())
+            }
+            ProfileChoice::Debug => self.dispatch(selection.subcommand.name(), DebugProfile::new()),
         }
     }
 }
@@ -208,9 +242,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cli_task_defaults_to_help_when_arguments_are_empty() {
-        let cli = CliTask::new(Path::new("/workspace"), Vec::new());
-        assert!(cli.perform().is_ok());
+    fn usage_manual_inscribes_command_reference_without_polluting_stdout() {
+        let mut captured = Vec::new();
+        UsageManual::new(&mut captured).perform().unwrap();
+        let text = String::from_utf8(captured).unwrap();
+        assert!(text.contains("cargo xtask <SUBCOMMAND> [--release]"));
+    }
+
+    #[test]
+    fn cli_selection_defaults_to_help_and_absorbs_release_flag() {
+        let help = CliSelection::help();
+        assert_eq!(help.subcommand.name(), "help");
+
+        let parsed = help.absorb("--release").unwrap().absorb("sim").unwrap();
+        assert_eq!(parsed.subcommand.name(), "sim");
+        assert_eq!(parsed.profile, ProfileChoice::Release);
     }
 
     #[test]
