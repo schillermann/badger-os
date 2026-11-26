@@ -1,37 +1,51 @@
 # Badger OS
 
-A modern, high-security, experimental operating system built for the **AArch64 (ARMv8-A)** architecture, featuring a **Rust-based microkernel** and **native Rust applications**.
+A modern, high-security, **architecture-independent** operating system featuring a **pure-Rust microkernel core**, thin **hardware adapters**, **capability-based isolation**, and **zero-trust user-space drivers & applications**.
+
+> 📖 For an in-depth look at the design principles, memory ownership rules, IPC, and driver isolation model, see [**docs/ARCHITECTURE.md**](docs/ARCHITECTURE.md).
 
 ## 🚀 Core Architecture
 
-Badger OS is built on a strict "Defense-in-Depth" security model, combining software-level safety with hardware-enforced isolation:
+Badger OS is built on a strict **Defense-in-Depth** model that brings Rust's compile-time ownership philosophy into the operating system architecture itself:
 
-* **Microkernel in Rust:** The privileged core (EL1) is kept minimal—handling only basic scheduling, Inter-Process Communication (IPC), and MMU management to maximize stability and fault tolerance.
-* **Hardware Isolation (MMU):** The Memory Management Unit completely isolates user-space processes (EL0). Even if an application misbehaves or contains faulty `unsafe` code, it cannot compromise the kernel or other apps.
-* **Monolanguage Ecosystem:** Both the kernel, system services/drivers, and user-space applications are written entirely in **Rust**, allowing for elegant, type-safe IPC and shared data structures without legacy C-ABI overhead.
-* **Native Performance:** No interpreters or heavy runtimes—applications are compiled directly into native AArch64 machine code (`no_std`).
+* **Hardware-Independent Kernel via Adapters (Dependency Inversion):**
+  The kernel logic (`badger-core`) is designed as a pure, hardware-blind Rust library with zero inline assembly. Thin architecture-specific **Adapters** (starting with **AArch64**, extensible to `riscv64`, `x86_64`, and a hosted Linux simulator) handle CPU boot, traps, MMU/IOMMU tables, and hardware capability reporting. Where non-enforcement hardware features are absent, upper software or toolchain layers compensate transparently.
+* **Unforgeable Per-Process Capability Tables (`CapTable`):**
+  Every process (both apps and third-party drivers) operates with zero ambient authority. Resources are referenced strictly via local, unforgeable `CapTable` handles (`PageCap`, `ChannelCap`, `MmioCap`, `IrqCap`, `DmaCap`) managed inside the kernel.
+* **Kernel-Enforced Memory Ownership (`1 Writer XOR N Readers`):**
+  Aliased mutable shared memory does not exist in Badger OS—eliminating entire classes of data races and TOCTOU / double-fetch exploits. Every physical memory page is either **`Exclusive`** (read/write by strictly **one** process) or **`Frozen`** (read-only across **N** processes). Large payloads transfer ownership in zero-copy fashion via capability `move`.
+* **Single Minimal IPC Primitive:**
+  Inter-Process Communication uses one unified, verifiable mechanism: a **fixed register payload (6 words / 48 bytes) + optional `CapTable` slot transfer (`move` or `freeze`)**—avoiding complex, error-prone cross-address-space kernel `memcpy` paths.
+* **Zero-Trust User-Space Drivers & Safe DMA:**
+  Kernel and Adapters form the minimal trusted core; both **applications** and **third-party device drivers** run isolated in unprivileged user space. DMA safety combines cache-line/page-aligned buffers, **DMA quarantine** on driver crashes, `DmaCap` verification for SoC DMA channels, and IOMMU hardware isolation (or a verified `#![forbid(unsafe_code)]` Rust policy on boards without an IOMMU).
+* **Monolanguage Rust Ecosystem & Native Performance:**
+  Kernel, adapters, system services, drivers, and applications are written in `no_std` Rust—delivering type-safe IPC and native machine-code execution without heavy runtime interpreters.
 
 ## 🛠️ Tech Stack
 
-* **Language:** Rust (`no_std` with `aarch64-unknown-none`)
-* **Target Architecture:** `AArch64` (ARMv8-A 64-bit)
-* **Supported Platforms / Boards:** Raspberry Pi (3 / 4 / 5, Zero 2 W) & QEMU (`virt` / `raspi3b` / `raspi4b`)
-* **Privilege Separation:** ARM Exception Levels (EL1 Kernel / EL0 User Space)
+* **Language:** Rust (`no_std`)
+* **Target Model:** Architecture-agnostic core + per-ISA Adapters
+* **Reference Hardware Adapter:** `AArch64` (`aarch64-unknown-none`, ARMv8-A, EL1 Kernel / EL0 User Space)
+* **Planned / Supported Platforms:** QEMU (`virt`, `raspi3b`, `raspi4b`), Raspberry Pi (3 / 4 / 5, Zero 2 W), future `riscv64` & hosted Linux simulation adapter
 
-## 📂 Project Structure (Monorepo)
+## 📂 Project Structure (Target Monorepo Layout)
 
 ```text
-├── kernel/         # The core microkernel (MMU, Scheduler, IPC, Board BSPs)
-├── drivers/        # User-space device drivers
-├── apps/           # Native Rust applications (`no_std`)
-└── targets/        # Custom build targets, linker scripts & configurations
+├── docs/           # Architectural specifications & design documents
+├── kernel/         # Current bootstrap kernel (transitioning into core/ + adapters/)
+│   ├── core/       # Planned: Pure, hardware-independent microkernel library
+│   └── adapters/   # Planned: Architecture & platform adapters (aarch64, riscv64, sim)
+├── abi/            # Planned: Thin syscall & capability wrapper crate for user space
+├── drivers/        # Isolated user-space device drivers (first- & third-party)
+├── apps/           # Isolated native Rust applications (`no_std`)
+└── targets/        # Linker scripts & target configurations
 ```
 
-## 🚀 Getting Started
+## 🚀 Getting Started (AArch64 Reference Target)
 
 ### 1. Prerequisites (Ubuntu / Debian)
 
-To build and emulate Badger OS (`AArch64 / ARMv8-A`) on an Ubuntu host, install the QEMU system emulator and multi-architecture GDB debugger:
+To build and emulate Badger OS on the `AArch64` reference target, install the QEMU system emulator and multi-architecture GDB debugger:
 
 ```bash
 sudo apt update
@@ -59,6 +73,7 @@ cargo install cargo-binutils
 Emulates a generic ARMv8-A virtual board (`Cortex-A72`, GIC, PL011 UART, MMU):
 
 ```bash
+cargo build
 qemu-system-aarch64 \
   -M virt \
   -cpu cortex-a72 \
@@ -67,7 +82,7 @@ qemu-system-aarch64 \
   -nographic \
   -kernel target/aarch64-unknown-none/debug/badger-kernel
 ```
-*(Press `Ctrl+A` then `X` to exit QEMU).*
+*(Or simply run `cargo run`. Press `Ctrl+A` then `X` to exit QEMU).*
 
 #### Raspberry Pi Emulation (`raspi3b` / `raspi4b`)
 To test Raspberry Pi-specific peripherals (GPIO, Mini-UART / PL011, Mailbox):
