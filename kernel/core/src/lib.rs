@@ -5,9 +5,13 @@
 //!
 //! Designed in strict *Elegant Objects* style:
 //! - Hardware-inversion contracts [`Platform`], [`Mmu`], [`IrqChip`], [`Timer`], [`CapTable`],
-//!   and [`EventSource`] (pure domain nouns without `-er` suffixes) with normalized
-//!   [`KernelEvent`] inputs, [`HardwareCapabilities`] security-policy derivation,
-//!   [`HardwareSubstrate`], [`CapExchange`], [`DomainCapMmu`], and [`KernelIntent`] commands
+//!   [`ContextBank`], [`Schedule`], [`ProcessSpace`], and [`EventSource`] (pure domain nouns
+//!   without `-er` suffixes) with normalized [`KernelEvent`] inputs, [`HardwareCapabilities`]
+//!   security-policy derivation, [`HardwareSubstrate`], [`CapExchange`], [`DomainCapMmu`],
+//!   [`ProcessTable`], and [`KernelIntent`] commands
+//! - Preemptive task scheduling ([`RoundRobinSchedule`], [`ProcessSpec`], [`TaskBootstrap`],
+//!   [`ScheduleDecision`], [`FaultOutcome`]) and per-process CPU/RAM resource quotas
+//!   ([`ProcessQuota`], [`CpuQuota`], [`RamQuota`], [`CpuAccount`], [`ProcessQuotaPageSpace`])
 //! - Unforgeable per-process capabilities ([`Capability`], [`PageCap`], [`ChannelCap`],
 //!   [`MmioCap`], [`IrqCap`], [`DmaCap`], [`TimerCap`], [`CapRequirement`], [`SandboxProfile`])
 //! - Physical frame management ([`FramePool`], [`ContiguousFramePool`], [`FrameSpan`]) and
@@ -25,25 +29,33 @@
 //!   [`DisciplinedIrqChip`], [`StormGuardedIrqChip`], [`TracedIrqChip`],
 //!   [`BoundedQuantumTimer`], [`DisciplinedTimer`], [`ElidedArmTimer`], [`ClampedDeltaTimer`],
 //!   [`CountedTimer`], [`TracedTimer`], [`TimerIrqEventSource`],
+//!   [`BoundedContextBank`], [`DisciplinedContextBank`], [`ElidedSelectContextBank`],
+//!   [`SealedContextBank`], [`CountedContextBank`], [`TracedContextBank`],
+//!   [`BoundedSchedule`], [`MinBudgetSchedule`], [`CappedTaskSchedule`], [`ClampedTickSchedule`],
+//!   [`SealedSchedule`], [`CountedSchedule`], [`TracedSchedule`], [`ScheduledReaction`],
+//!   [`BoundedProcessSpace`], [`CappedProcessSpace`], [`SealedProcessSpace`],
+//!   [`CountedProcessSpace`], [`TracedProcessSpace`],
 //!   [`SlotBoundedCapTable`], [`QuotaCapTable`], [`KindFilteredCapTable`],
 //!   [`FrozenOnlyCapTable`], [`RevocableCapTable`], [`SealedCapTable`],
 //!   [`CountedCapTable`], [`TracedCapTable`],
 //!   [`PrioritizedEventSource`], [`CappedEventSource`], [`TracedEventSource`],
 //!   [`QuotaFramePool`], [`ReservedFramePool`], [`QuarantinedFramePool`],
-//!   [`TracedFramePool`], [`DomainQuotaPageSpace`], [`TracedPageSpace`],
+//!   [`TracedFramePool`], [`DomainQuotaPageSpace`], [`ProcessQuotaPageSpace`], [`TracedPageSpace`],
 //!   [`ClockedReaction`], [`ClampedTickReaction`], [`HeartbeatReaction`],
 //!   [`AcknowledgedIrqReaction`], [`LoggedFaultReaction`], [`TracedReaction`],
 //!   [`CountedReaction`], [`CrLfConsole`], [`SanitizedConsole`], [`TaggedConsole`],
 //!   [`CappedConsole`], [`MirroredConsole`], [`BannerKernel`], [`LoggedKernel`],
 //!   [`CountedKernel`], [`CountedLiveKernel`]) and **Envelopes** ([`SafeSerialConsole`],
 //!   [`CoreReaction`], [`BoundedPageSpace`], [`SafeMmu`], [`SafeIrqChip`], [`SafeTimer`],
-//!   [`SafeCapTable`])
+//!   [`SafeCapTable`], [`SafeContextBank`], [`SafeSchedule`], [`SafeProcessSpace`])
 //! - First-class fail-fast fakes ([`FkPlatform`], [`FkMmu`], [`FkIrqChip`], [`FkTimer`],
-//!   [`FkCapTable`], [`FkFramePool`], [`FkConsole`]).
+//!   [`FkCapTable`], [`FkContextBank`], [`FkSchedule`], [`FkProcessSpace`], [`FkFramePool`],
+//!   [`FkConsole`]).
 
 pub mod capabilities;
 pub mod captable;
 pub mod console;
+pub mod context;
 pub mod domain;
 pub mod event;
 pub mod frame;
@@ -52,7 +64,10 @@ pub mod kernel;
 pub mod mmu;
 pub mod ownership;
 pub mod platform;
+pub mod process;
+pub mod quota;
 pub mod reaction;
+pub mod schedule;
 pub mod timer;
 
 pub use capabilities::{
@@ -70,6 +85,11 @@ pub use captable::{
 pub use console::{
     CappedConsole, Console, CrLfConsole, FkConsole, MirroredConsole, SafeSerialConsole,
     SanitizedConsole, Scribe, TaggedConsole,
+};
+pub use context::{
+    BoundedContextBank, ContextBank, ContextFault, CountedContextBank, DisciplinedContextBank,
+    ElidedSelectContextBank, FkContextBank, SafeContextBank, SealedContextBank, TaskBootstrap,
+    TracedContextBank,
 };
 pub use domain::{
     CapSlot, CapTransfer, DomainId, FrameAddress, IrqLine, MonotonicClock, PageAccess,
@@ -103,9 +123,24 @@ pub use platform::{
     AsidCompensatedPlatform, CheckedMmuPlatform, FkPlatform, HardwareSubstrate, KernelIntent,
     OwnershipGuardedPlatform, PeriodicTimerPlatform, Platform, PlatformFault, TracedPlatform,
 };
+pub use process::{
+    AdvanceOutcome, BoundedProcessSpace, CappedProcessSpace, CountedProcessSpace, FkProcessSpace,
+    ProcessBlueprint, ProcessCapOp, ProcessCapOutcome, ProcessFault, ProcessMemoryOp,
+    ProcessMemoryOutcome, ProcessSpace, ProcessStep, ProcessTable, SafeProcessSpace,
+    SealedProcessSpace, TracedProcessSpace,
+};
+pub use quota::{
+    CpuAccount, CpuQuota, ProcessQuota, ProcessQuotaPageSpace, QuotaFault, RamQuota, SliceVerdict,
+};
 pub use reaction::{
     AcknowledgedIrqReaction, ClampedTickReaction, ClockedReaction, CoreReaction, CountedReaction,
     HeartbeatReaction, IdleReaction, LoggedFaultReaction, Reaction, TimeSource, TracedReaction,
+};
+pub use schedule::{
+    BlockReason, BoundedSchedule, CappedTaskSchedule, ClampedTickSchedule, CountedSchedule,
+    ExitReason, FaultOutcome, FkSchedule, MinBudgetSchedule, ProcessSpec, QuantumWindow,
+    RoundRobinSchedule, SafeSchedule, Schedule, ScheduleDecision, ScheduleFault, ScheduledReaction,
+    SealedSchedule, TaskState, TaskTransition, TracedSchedule,
 };
 pub use timer::{
     ArmState, BoundedQuantumTimer, ClampedDeltaTimer, ComparatorSchedule, CountedTimer,

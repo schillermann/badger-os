@@ -1,0 +1,1372 @@
+use core::fmt;
+
+use crate::captable::{
+    AllocatedPageCap, ArrayCapTable, CapExchange, CapFault, CapTable, Capability, DomainCapPortal,
+    DomainRealm, PageRights, SafeCapTable, SandboxProfile, TransferOutcome,
+};
+use crate::console::{Console, Scribe, TaggedConsole};
+use crate::domain::{
+    CapSlot, CapTransfer, DomainId, FrameAddress, PageAccess, SyscallPayload, VirtualPage,
+};
+use crate::event::PageFaultRecord;
+use crate::frame::{FkFramePool, FrameSpan};
+use crate::ownership::{MemoryFault, OwnedPageSpace, OwnershipTransition, PageSpace};
+use crate::platform::{KernelIntent, Platform, PlatformFault};
+use crate::quota::{ProcessQuota, ProcessQuotaPageSpace, QuotaFault};
+use crate::schedule::{
+    ExitReason, ProcessSpec, RoundRobinSchedule, Schedule, ScheduleDecision, ScheduleFault,
+    TaskTransition,
+};
+
+/// Cohesive spawn blueprint pairing a [`SandboxProfile`], capability slot ceiling, and [`ProcessSpec`].
+///
+/// Replaces multi-argument procedural `spawn(...)` signatures with a single immutable value object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcessBlueprint {
+    profile: SandboxProfile,
+    cap_quota: u16,
+    spec: ProcessSpec,
+}
+
+impl ProcessBlueprint {
+    /// Primary code-free constructor binding `profile`, `cap_quota`, and `spec`.
+    #[must_use]
+    pub const fn new(profile: SandboxProfile, cap_quota: u16, spec: ProcessSpec) -> Self {
+        Self {
+            profile,
+            cap_quota,
+            spec,
+        }
+    }
+
+    /// Returns the least-privilege [`SandboxProfile`].
+    #[must_use]
+    pub const fn profile(self) -> SandboxProfile {
+        self.profile
+    }
+
+    /// Returns the maximum simultaneous capability slots permitted for this process.
+    #[must_use]
+    pub const fn cap_quota(self) -> u16 {
+        self.cap_quota
+    }
+
+    /// Returns the scheduling and CPU/RAM quota [`ProcessSpec`].
+    #[must_use]
+    pub const fn spec(self) -> ProcessSpec {
+        self.spec
+    }
+
+    /// Returns the target user [`DomainId`].
+    #[must_use]
+    pub const fn domain(self) -> DomainId {
+        self.spec.domain()
+    }
+}
+
+impl fmt::Display for ProcessBlueprint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} caps={}", self.spec, self.cap_quota)
+    }
+}
+
+/// Virtual-memory and `PageCap` operation applied to an admitted process via [`ProcessSpace::apply_memory`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessMemoryOp {
+    /// Allocates a fresh `Exclusive` physical frame against the process's [`crate::RamQuota`],
+    /// grants its [`crate::PageCap`], and maps it at `vpage` with `access`.
+    AllocateAndMap {
+        vpage: VirtualPage,
+        access: PageAccess,
+    },
+    /// Freezes `slot` (`Exclusive -> Frozen`) and remaps `vpage` with immutable `access`
+    /// (`ReadExecute` for `EL0` `W^X` code or `ReadOnly` for read-only data).
+    FreezeAndRemap {
+        slot: CapSlot,
+        vpage: VirtualPage,
+        access: PageAccess,
+    },
+}
+
+impl fmt::Display for ProcessMemoryOp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AllocateAndMap { vpage, access } => {
+                write!(f, "alloc_map(vpage={:#x}, {access})", vpage.raw())
+            }
+            Self::FreezeAndRemap {
+                slot,
+                vpage,
+                access,
+            } => write!(
+                f,
+                "freeze_remap(slot={}, vpage={:#x}, {access})",
+                slot.index(),
+                vpage.raw()
+            ),
+        }
+    }
+}
+
+/// Typed outcome returned by [`ProcessSpace::apply_memory`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessMemoryOutcome {
+    /// Fresh `Exclusive` page allocated, granted into `slot`, and mapped into `TTBR0`.
+    Allocated(AllocatedPageCap),
+    /// Existing `PageCap` frozen into immutable `Frozen` state at physical `FrameAddress`.
+    Frozen(FrameAddress),
+}
+
+/// Capability-table operation executed across [`ProcessSpace::apply_capability`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessCapOp {
+    /// Grants a non-page [`Capability`] into `domain`'s [`SafeCapTable`].
+    Grant { domain: DomainId, cap: Capability },
+    /// Atomically transfers (`Move` or `Freeze`) a capability from `from` to `to`.
+    Transfer {
+        from: DomainId,
+        to: DomainId,
+        directive: CapTransfer,
+    },
+}
+
+impl fmt::Display for ProcessCapOp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Grant { domain, cap } => write!(f, "grant(dom={}, {cap})", domain.raw()),
+            Self::Transfer {
+                from,
+                to,
+                directive,
+            } => write!(f, "transfer({} -> {}, {directive})", from.raw(), to.raw()),
+        }
+    }
+}
+
+/// Typed outcome returned by [`ProcessSpace::apply_capability`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessCapOutcome {
+    /// Capability admitted at local [`CapSlot`].
+    Granted(CapSlot),
+    /// Cross-process capability transfer completed with [`TransferOutcome`].
+    Transferred(TransferOutcome),
+}
+
+/// Runtime execution or lifecycle step applied to [`ProcessSpace::advance`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessStep {
+    /// Advances preemptive timekeeping by `delta_ns` and enacts any resulting context switch.
+    Tick { delta_ns: u64 },
+    /// Applies `action` (`Yield`, `Block`, `Wake`, or `Terminate` with full resource reclamation) to `domain`.
+    Transition {
+        domain: DomainId,
+        action: TaskTransition,
+    },
+    /// Writes a 6-word + [`CapTransfer`] ABI reply payload into `domain`'s saved `EL0` context.
+    ImbueReply {
+        domain: DomainId,
+        payload: SyscallPayload,
+    },
+    /// Contains a synchronous user-space fault by terminating strictly the active culprit process,
+    /// unmapping its pages, revoking its capabilities, and reclaiming all owned frames.
+    ContainFault(PageFaultRecord),
+}
+
+impl fmt::Display for ProcessStep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Tick { delta_ns } => write!(f, "tick({delta_ns}ns)"),
+            Self::Transition { domain, action } => {
+                write!(f, "transition(dom={}, {action})", domain.raw())
+            }
+            Self::ImbueReply { domain, payload } => write!(
+                f,
+                "imbue_reply(dom={}, w0={:#x})",
+                domain.raw(),
+                payload.words()[0]
+            ),
+            Self::ContainFault(fault) => write!(f, "contain_fault({fault})"),
+        }
+    }
+}
+
+/// Typed outcome returned by [`ProcessSpace::advance`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdvanceOutcome {
+    /// Scheduling tick or task transition enacted [`ScheduleDecision`].
+    Scheduled(ScheduleDecision),
+    /// ABI reply registers imbued into target process frame.
+    Imbued,
+    /// Synchronous fault contained (`culprit = None` when [`DomainId::KERNEL`] was idle).
+    FaultContained {
+        culprit: Option<DomainId>,
+        decision: ScheduleDecision,
+    },
+}
+
+/// Combined failure across process admission, capability tables, quotas, MMU intents, and scheduling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessFault {
+    /// Scheduling invariant or table limit rejected the operation.
+    Schedule(ScheduleFault),
+    /// Per-process [`CapTable`] rejected the operation.
+    Capability(CapFault),
+    /// Per-process [`crate::RamQuota`] registration failed.
+    Quota(QuotaFault),
+    /// [`PageSpace`] frame allocation or ownership transition failed.
+    Memory(MemoryFault),
+    /// [`Platform`] rejected an architectural MMU or context intent.
+    Platform(PlatformFault),
+    /// Process space has been locked against post-bootstrap `spawn` calls by [`SealedProcessSpace`].
+    SpaceSealed,
+    /// Process's fixed-capacity mapped virtual-page tracking table is full.
+    MappingLimitReached,
+}
+
+/// Getter-free 4-method multi-process isolation contract (`< 5` methods per *Elegant Objects* §3.1).
+///
+/// Unites preemptive scheduling, per-process CPU/RAM quotas, and per-process `CapTable`s behind
+/// four cohesive command methods so [`ProcessTable`] composes cleanly with [`BoundedProcessSpace`],
+/// [`CappedProcessSpace`], [`SealedProcessSpace`], [`CountedProcessSpace`], [`TracedProcessSpace`],
+/// and the [`SafeProcessSpace`] envelope.
+pub trait ProcessSpace {
+    /// Admits and spawns a new isolated user process from `blueprint` onto `platform`.
+    fn spawn<H: Platform>(
+        &mut self,
+        blueprint: ProcessBlueprint,
+        platform: &mut H,
+    ) -> Result<ScheduleDecision, ProcessFault>;
+
+    /// Executes `op` (`AllocateAndMap` or `FreezeAndRemap`) for `domain` on `platform`.
+    fn apply_memory<H: Platform>(
+        &mut self,
+        domain: DomainId,
+        op: ProcessMemoryOp,
+        platform: &mut H,
+    ) -> Result<ProcessMemoryOutcome, ProcessFault>;
+
+    /// Executes `op` (`Grant` or cross-domain `Transfer`) across managed [`SafeCapTable`]s.
+    fn apply_capability(&mut self, op: ProcessCapOp) -> Result<ProcessCapOutcome, ProcessFault>;
+
+    /// Advances preemptive execution, transitions, ABI replies, or fault containment on `platform`.
+    fn advance<H: Platform>(
+        &mut self,
+        step: ProcessStep,
+        platform: &mut H,
+    ) -> Result<AdvanceOutcome, ProcessFault>;
+}
+
+impl<R: ProcessSpace + ?Sized> ProcessSpace for &mut R {
+    fn spawn<H: Platform>(
+        &mut self,
+        blueprint: ProcessBlueprint,
+        platform: &mut H,
+    ) -> Result<ScheduleDecision, ProcessFault> {
+        (**self).spawn(blueprint, platform)
+    }
+
+    fn apply_memory<H: Platform>(
+        &mut self,
+        domain: DomainId,
+        op: ProcessMemoryOp,
+        platform: &mut H,
+    ) -> Result<ProcessMemoryOutcome, ProcessFault> {
+        (**self).apply_memory(domain, op, platform)
+    }
+
+    fn apply_capability(&mut self, op: ProcessCapOp) -> Result<ProcessCapOutcome, ProcessFault> {
+        (**self).apply_capability(op)
+    }
+
+    fn advance<H: Platform>(
+        &mut self,
+        step: ProcessStep,
+        platform: &mut H,
+    ) -> Result<AdvanceOutcome, ProcessFault> {
+        (**self).advance(step, platform)
+    }
+}
+
+struct MappedPageSet<const MAX_PAGES: usize> {
+    pages: [VirtualPage; MAX_PAGES],
+    len: usize,
+}
+
+impl<const MAX_PAGES: usize> MappedPageSet<MAX_PAGES> {
+    const fn new() -> Self {
+        Self {
+            pages: [VirtualPage::NULL; MAX_PAGES],
+            len: 0,
+        }
+    }
+
+    fn contains(&self, page: VirtualPage) -> bool {
+        self.pages[..self.len].contains(&page)
+    }
+
+    fn record(&mut self, page: VirtualPage) -> Result<(), ProcessFault> {
+        if self.contains(page) {
+            return Ok(());
+        }
+        if self.len >= MAX_PAGES {
+            return Err(ProcessFault::MappingLimitReached);
+        }
+        self.pages[self.len] = page;
+        self.len += 1;
+        Ok(())
+    }
+
+    fn pop_last(&mut self) -> Option<VirtualPage> {
+        if self.len == 0 {
+            None
+        } else {
+            self.len -= 1;
+            Some(self.pages[self.len])
+        }
+    }
+}
+
+struct ProcessRecord<const MAX_CAPS: usize, const MAX_PAGES: usize> {
+    domain: DomainId,
+    caps: SafeCapTable<ArrayCapTable<MAX_CAPS>>,
+    mapped: MappedPageSet<MAX_PAGES>,
+    quota: ProcessQuota,
+}
+
+struct ProcessSlotBank<const MAX_PROCS: usize, const MAX_CAPS: usize, const MAX_PAGES: usize> {
+    entries: [Option<ProcessRecord<MAX_CAPS, MAX_PAGES>>; MAX_PROCS],
+    count: usize,
+}
+
+impl<const MAX_PROCS: usize, const MAX_CAPS: usize, const MAX_PAGES: usize>
+    ProcessSlotBank<MAX_PROCS, MAX_CAPS, MAX_PAGES>
+{
+    const fn new() -> Self {
+        Self {
+            entries: [const { None }; MAX_PROCS],
+            count: 0,
+        }
+    }
+
+    fn slot_of(&self, domain: DomainId) -> Option<usize> {
+        self.entries
+            .iter()
+            .position(|slot| matches!(slot, Some(rec) if rec.domain == domain))
+    }
+
+    fn insert(&mut self, record: ProcessRecord<MAX_CAPS, MAX_PAGES>) -> Result<(), ProcessFault> {
+        if self.slot_of(record.domain).is_some() {
+            return Err(ProcessFault::Schedule(ScheduleFault::DuplicateDomain));
+        }
+        let free_idx = self
+            .entries
+            .iter()
+            .position(Option::is_none)
+            .ok_or(ProcessFault::Schedule(ScheduleFault::TaskTableFull))?;
+        self.entries[free_idx] = Some(record);
+        self.count += 1;
+        Ok(())
+    }
+
+    fn get_mut(&mut self, domain: DomainId) -> Option<&mut ProcessRecord<MAX_CAPS, MAX_PAGES>> {
+        let idx = self.slot_of(domain)?;
+        self.entries[idx].as_mut()
+    }
+
+    fn pair_mut(
+        &mut self,
+        first: DomainId,
+        second: DomainId,
+    ) -> Result<
+        (
+            &mut ProcessRecord<MAX_CAPS, MAX_PAGES>,
+            &mut ProcessRecord<MAX_CAPS, MAX_PAGES>,
+        ),
+        ProcessFault,
+    > {
+        let i = self
+            .slot_of(first)
+            .ok_or(ProcessFault::Schedule(ScheduleFault::UnknownDomain))?;
+        let j = self
+            .slot_of(second)
+            .ok_or(ProcessFault::Schedule(ScheduleFault::UnknownDomain))?;
+        if i == j {
+            return Err(ProcessFault::Capability(CapFault::SelfTransferForbidden));
+        }
+        let (low, high) = if i < j {
+            let (left, right) = self.entries.split_at_mut(j);
+            (
+                left[i].as_mut().expect("verified slot i"),
+                right[0].as_mut().expect("verified slot j"),
+            )
+        } else {
+            let (left, right) = self.entries.split_at_mut(i);
+            (
+                right[0].as_mut().expect("verified slot i"),
+                left[j].as_mut().expect("verified slot j"),
+            )
+        };
+        Ok((low, high))
+    }
+
+    fn remove(
+        &mut self,
+        domain: DomainId,
+    ) -> Result<ProcessRecord<MAX_CAPS, MAX_PAGES>, ProcessFault> {
+        let idx = self
+            .slot_of(domain)
+            .ok_or(ProcessFault::Schedule(ScheduleFault::UnknownDomain))?;
+        let removed = self.entries[idx].take().expect("verified process slot");
+        self.count -= 1;
+        Ok(removed)
+    }
+}
+
+/// Concrete `no_std` [`ProcessSpace`] uniting a preemptive [`Schedule`], per-process
+/// [`ProcessQuotaPageSpace`] (`RamQuota`), and per-process [`SafeCapTable`]s with automatic
+/// zero-leak MMU unmapping, capability revocation, and physical frame reclamation on exit/crash.
+pub struct ProcessTable<
+    S,
+    P,
+    const MAX_PROCS: usize,
+    const MAX_CAPS: usize,
+    const MAX_PAGES: usize = MAX_CAPS,
+> {
+    schedule: S,
+    space: ProcessQuotaPageSpace<P, MAX_PROCS>,
+    procs: ProcessSlotBank<MAX_PROCS, MAX_CAPS, MAX_PAGES>,
+}
+
+impl<S, P, const MAX_PROCS: usize, const MAX_CAPS: usize, const MAX_PAGES: usize>
+    ProcessTable<S, P, MAX_PROCS, MAX_CAPS, MAX_PAGES>
+{
+    /// Code-free constructor binding `schedule` and underlying [`PageSpace`] `raw_space`.
+    #[must_use]
+    pub const fn new(schedule: S, raw_space: P) -> Self {
+        Self {
+            schedule,
+            space: ProcessQuotaPageSpace::new(raw_space),
+            procs: ProcessSlotBank::new(),
+        }
+    }
+}
+
+impl<
+        S: Schedule,
+        P: PageSpace,
+        const MAX_PROCS: usize,
+        const MAX_CAPS: usize,
+        const MAX_PAGES: usize,
+    > ProcessTable<S, P, MAX_PROCS, MAX_CAPS, MAX_PAGES>
+{
+    fn reclaim_process_resources<H: Platform>(&mut self, domain: DomainId, platform: &mut H) {
+        if let Ok(mut removed) = self.procs.remove(domain) {
+            let _ = removed.quota;
+            while let Some(vpage) = removed.mapped.pop_last() {
+                let _ = platform.apply(KernelIntent::UnmapPage {
+                    domain,
+                    page: vpage,
+                });
+            }
+            for raw_slot in 0..(MAX_CAPS.min(u16::MAX as usize) as u16) {
+                let slot = CapSlot::new(raw_slot);
+                if removed.caps.resolve(slot).is_ok() {
+                    let _ = CapExchange::new(&mut self.space)
+                        .revoke_and_release(DomainRealm::new(domain, &mut removed.caps), slot);
+                }
+            }
+        }
+        let _ = platform.apply(KernelIntent::RetireTask(domain));
+        let _ = self.space.remove_quota(domain);
+    }
+
+    fn terminate_and_switch<H: Platform>(
+        &mut self,
+        domain: DomainId,
+        reason: ExitReason,
+        platform: &mut H,
+    ) -> Result<ScheduleDecision, ProcessFault> {
+        if self.procs.slot_of(domain).is_none() {
+            return Err(ProcessFault::Schedule(ScheduleFault::UnknownDomain));
+        }
+        self.reclaim_process_resources(domain, platform);
+        let decision = self
+            .schedule
+            .transition_task(domain, TaskTransition::Terminate(reason))
+            .map_err(ProcessFault::Schedule)?;
+        decision.enact(platform).map_err(ProcessFault::Platform)?;
+        Ok(decision)
+    }
+}
+
+impl<
+        S: Schedule,
+        P: PageSpace,
+        const MAX_PROCS: usize,
+        const MAX_CAPS: usize,
+        const MAX_PAGES: usize,
+    > ProcessSpace for ProcessTable<S, P, MAX_PROCS, MAX_CAPS, MAX_PAGES>
+{
+    fn spawn<H: Platform>(
+        &mut self,
+        blueprint: ProcessBlueprint,
+        platform: &mut H,
+    ) -> Result<ScheduleDecision, ProcessFault> {
+        let spec = blueprint.spec();
+        let domain = spec.domain();
+        if domain == DomainId::KERNEL {
+            return Err(ProcessFault::Schedule(ScheduleFault::KernelDomainForbidden));
+        }
+        if self.procs.slot_of(domain).is_some() {
+            return Err(ProcessFault::Schedule(ScheduleFault::DuplicateDomain));
+        }
+        if self.procs.count >= MAX_PROCS {
+            return Err(ProcessFault::Schedule(ScheduleFault::TaskTableFull));
+        }
+
+        let slot_ceiling = MAX_CAPS.min(u16::MAX as usize) as u16;
+        let record = ProcessRecord {
+            domain,
+            caps: SafeCapTable::new(
+                blueprint.profile(),
+                blueprint.cap_quota(),
+                slot_ceiling,
+                ArrayCapTable::new(),
+            ),
+            mapped: MappedPageSet::new(),
+            quota: spec.quota(),
+        };
+
+        self.space
+            .assign_quota(domain, spec.quota().ram())
+            .map_err(ProcessFault::Quota)?;
+
+        if let Err(plat_err) = platform.apply(KernelIntent::SpawnTask(spec.bootstrap())) {
+            let _ = self.space.remove_quota(domain);
+            return Err(ProcessFault::Platform(plat_err));
+        }
+
+        let decision = match self.schedule.admit(spec) {
+            Ok(d) => d,
+            Err(sched_err) => {
+                let _ = platform.apply(KernelIntent::RetireTask(domain));
+                let _ = self.space.remove_quota(domain);
+                return Err(ProcessFault::Schedule(sched_err));
+            }
+        };
+
+        self.procs
+            .insert(record)
+            .expect("pre-checked ProcessSlotBank capacity");
+        decision.enact(platform).map_err(ProcessFault::Platform)?;
+        Ok(decision)
+    }
+
+    fn apply_memory<H: Platform>(
+        &mut self,
+        domain: DomainId,
+        op: ProcessMemoryOp,
+        platform: &mut H,
+    ) -> Result<ProcessMemoryOutcome, ProcessFault> {
+        let proc_rec = self
+            .procs
+            .get_mut(domain)
+            .ok_or(ProcessFault::Schedule(ScheduleFault::UnknownDomain))?;
+
+        match op {
+            ProcessMemoryOp::AllocateAndMap { vpage, access } => {
+                if !proc_rec.mapped.contains(vpage) && proc_rec.mapped.len >= MAX_PAGES {
+                    return Err(ProcessFault::MappingLimitReached);
+                }
+                let allocated = CapExchange::new(&mut self.space)
+                    .allocate_page(DomainRealm::new(domain, &mut proc_rec.caps))
+                    .map_err(ProcessFault::Capability)?;
+
+                if let Err(cap_err) = DomainCapPortal::new(domain, &proc_rec.caps, platform)
+                    .map_page_slot(allocated.slot(), vpage, access)
+                {
+                    let _ = CapExchange::new(&mut self.space).revoke_and_release(
+                        DomainRealm::new(domain, &mut proc_rec.caps),
+                        allocated.slot(),
+                    );
+                    return Err(ProcessFault::Capability(cap_err));
+                }
+                proc_rec
+                    .mapped
+                    .record(vpage)
+                    .expect("pre-checked mapping capacity");
+                Ok(ProcessMemoryOutcome::Allocated(allocated))
+            }
+            ProcessMemoryOp::FreezeAndRemap {
+                slot,
+                vpage,
+                access,
+            } => {
+                if !proc_rec.mapped.contains(vpage) && proc_rec.mapped.len >= MAX_PAGES {
+                    return Err(ProcessFault::MappingLimitReached);
+                }
+                let Capability::Page(page_cap) = proc_rec
+                    .caps
+                    .resolve(slot)
+                    .map_err(ProcessFault::Capability)?
+                else {
+                    return Err(ProcessFault::Capability(CapFault::WrongCapabilityKind));
+                };
+
+                if page_cap.rights() == PageRights::Exclusive {
+                    self.space
+                        .transition(
+                            page_cap.frame(),
+                            OwnershipTransition::Freeze { owner: domain },
+                        )
+                        .map_err(ProcessFault::Memory)?;
+                    proc_rec
+                        .caps
+                        .freeze_slot(slot)
+                        .map_err(ProcessFault::Capability)?;
+                }
+
+                DomainCapPortal::new(domain, &proc_rec.caps, platform)
+                    .map_page_slot(slot, vpage, access)
+                    .map_err(ProcessFault::Capability)?;
+                proc_rec.mapped.record(vpage)?;
+                Ok(ProcessMemoryOutcome::Frozen(page_cap.frame()))
+            }
+        }
+    }
+
+    fn apply_capability(&mut self, op: ProcessCapOp) -> Result<ProcessCapOutcome, ProcessFault> {
+        match op {
+            ProcessCapOp::Grant { domain, cap } => {
+                if matches!(cap, Capability::Page(_)) {
+                    return Err(ProcessFault::Capability(CapFault::WrongCapabilityKind));
+                }
+                let proc_rec = self
+                    .procs
+                    .get_mut(domain)
+                    .ok_or(ProcessFault::Schedule(ScheduleFault::UnknownDomain))?;
+                let slot = proc_rec.caps.grant(cap).map_err(ProcessFault::Capability)?;
+                Ok(ProcessCapOutcome::Granted(slot))
+            }
+            ProcessCapOp::Transfer {
+                from,
+                to,
+                directive,
+            } => {
+                let (src, dst) = self.procs.pair_mut(from, to)?;
+                let outcome = CapExchange::new(&mut self.space)
+                    .transfer(
+                        DomainRealm::new(from, &mut src.caps),
+                        DomainRealm::new(to, &mut dst.caps),
+                        directive,
+                    )
+                    .map_err(ProcessFault::Capability)?;
+                Ok(ProcessCapOutcome::Transferred(outcome))
+            }
+        }
+    }
+
+    fn advance<H: Platform>(
+        &mut self,
+        step: ProcessStep,
+        platform: &mut H,
+    ) -> Result<AdvanceOutcome, ProcessFault> {
+        match step {
+            ProcessStep::Tick { delta_ns } => {
+                let decision = self.schedule.on_tick(delta_ns);
+                decision.enact(platform).map_err(ProcessFault::Platform)?;
+                Ok(AdvanceOutcome::Scheduled(decision))
+            }
+            ProcessStep::Transition {
+                domain,
+                action: TaskTransition::Terminate(reason),
+            } => {
+                let decision = self.terminate_and_switch(domain, reason, platform)?;
+                Ok(AdvanceOutcome::Scheduled(decision))
+            }
+            ProcessStep::Transition { domain, action } => {
+                let decision = self
+                    .schedule
+                    .transition_task(domain, action)
+                    .map_err(ProcessFault::Schedule)?;
+                decision.enact(platform).map_err(ProcessFault::Platform)?;
+                Ok(AdvanceOutcome::Scheduled(decision))
+            }
+            ProcessStep::ImbueReply { domain, payload } => {
+                if self.procs.slot_of(domain).is_none() {
+                    return Err(ProcessFault::Schedule(ScheduleFault::UnknownDomain));
+                }
+                platform
+                    .apply(KernelIntent::ImbueRegisters { domain, payload })
+                    .map_err(ProcessFault::Platform)?;
+                Ok(AdvanceOutcome::Imbued)
+            }
+            ProcessStep::ContainFault(fault) => {
+                let Some(outcome) = self.schedule.fault_active(fault.kind()) else {
+                    return Ok(AdvanceOutcome::FaultContained {
+                        culprit: None,
+                        decision: ScheduleDecision::Unchanged(DomainId::KERNEL),
+                    });
+                };
+                let culprit = outcome.culprit();
+                let decision = outcome.decision();
+                self.reclaim_process_resources(culprit, platform);
+                decision.enact(platform).map_err(ProcessFault::Platform)?;
+                Ok(AdvanceOutcome::FaultContained {
+                    culprit: Some(culprit),
+                    decision,
+                })
+            }
+        }
+    }
+}
+
+/// [`ProcessSpace`] decorator enforcing `[1, max_domains)` user-domain bounds across all operations.
+pub struct BoundedProcessSpace<R> {
+    max_domains: u16,
+    origin: R,
+}
+
+impl<R> BoundedProcessSpace<R> {
+    /// Code-free constructor capping valid user domain identifiers strictly below `max_domains`.
+    #[must_use]
+    pub const fn new(max_domains: u16, origin: R) -> Self {
+        Self {
+            max_domains,
+            origin,
+        }
+    }
+
+    const fn verify_user_domain(&self, domain: DomainId) -> Result<(), ProcessFault> {
+        if domain.raw() == DomainId::KERNEL.raw() {
+            Err(ProcessFault::Schedule(ScheduleFault::KernelDomainForbidden))
+        } else if domain.raw() >= self.max_domains {
+            Err(ProcessFault::Schedule(ScheduleFault::InvalidDomain))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl<R: ProcessSpace> ProcessSpace for BoundedProcessSpace<R> {
+    fn spawn<H: Platform>(
+        &mut self,
+        blueprint: ProcessBlueprint,
+        platform: &mut H,
+    ) -> Result<ScheduleDecision, ProcessFault> {
+        self.verify_user_domain(blueprint.domain())?;
+        self.origin.spawn(blueprint, platform)
+    }
+
+    fn apply_memory<H: Platform>(
+        &mut self,
+        domain: DomainId,
+        op: ProcessMemoryOp,
+        platform: &mut H,
+    ) -> Result<ProcessMemoryOutcome, ProcessFault> {
+        self.verify_user_domain(domain)?;
+        self.origin.apply_memory(domain, op, platform)
+    }
+
+    fn apply_capability(&mut self, op: ProcessCapOp) -> Result<ProcessCapOutcome, ProcessFault> {
+        match op {
+            ProcessCapOp::Grant { domain, .. } => self.verify_user_domain(domain)?,
+            ProcessCapOp::Transfer { from, to, .. } => {
+                self.verify_user_domain(from)?;
+                self.verify_user_domain(to)?;
+            }
+        }
+        self.origin.apply_capability(op)
+    }
+
+    fn advance<H: Platform>(
+        &mut self,
+        step: ProcessStep,
+        platform: &mut H,
+    ) -> Result<AdvanceOutcome, ProcessFault> {
+        match step {
+            ProcessStep::Transition { domain, .. } | ProcessStep::ImbueReply { domain, .. } => {
+                self.verify_user_domain(domain)?;
+            }
+            ProcessStep::Tick { .. } | ProcessStep::ContainFault(_) => {}
+        }
+        self.origin.advance(step, platform)
+    }
+}
+
+/// [`ProcessSpace`] decorator enforcing a dynamic concurrency ceiling `max_procs` on live processes.
+pub struct CappedProcessSpace<R> {
+    max_procs: u16,
+    live_procs: u16,
+    origin: R,
+}
+
+impl<R> CappedProcessSpace<R> {
+    const fn with_live(max_procs: u16, live_procs: u16, origin: R) -> Self {
+        Self {
+            max_procs,
+            live_procs,
+            origin,
+        }
+    }
+
+    /// Secondary code-free constructor capping concurrent processes in `origin` to `max_procs`.
+    #[must_use]
+    pub const fn new(max_procs: u16, origin: R) -> Self {
+        Self::with_live(max_procs, 0, origin)
+    }
+}
+
+impl<R: ProcessSpace> ProcessSpace for CappedProcessSpace<R> {
+    fn spawn<H: Platform>(
+        &mut self,
+        blueprint: ProcessBlueprint,
+        platform: &mut H,
+    ) -> Result<ScheduleDecision, ProcessFault> {
+        if self.live_procs >= self.max_procs {
+            return Err(ProcessFault::Schedule(ScheduleFault::TaskTableFull));
+        }
+        let decision = self.origin.spawn(blueprint, platform)?;
+        self.live_procs += 1;
+        Ok(decision)
+    }
+
+    fn apply_memory<H: Platform>(
+        &mut self,
+        domain: DomainId,
+        op: ProcessMemoryOp,
+        platform: &mut H,
+    ) -> Result<ProcessMemoryOutcome, ProcessFault> {
+        self.origin.apply_memory(domain, op, platform)
+    }
+
+    fn apply_capability(&mut self, op: ProcessCapOp) -> Result<ProcessCapOutcome, ProcessFault> {
+        self.origin.apply_capability(op)
+    }
+
+    fn advance<H: Platform>(
+        &mut self,
+        step: ProcessStep,
+        platform: &mut H,
+    ) -> Result<AdvanceOutcome, ProcessFault> {
+        let is_terminate = matches!(
+            step,
+            ProcessStep::Transition {
+                action: TaskTransition::Terminate(_),
+                ..
+            }
+        );
+        let outcome = self.origin.advance(step, platform)?;
+        if is_terminate
+            || matches!(
+                outcome,
+                AdvanceOutcome::FaultContained {
+                    culprit: Some(_),
+                    ..
+                }
+            )
+        {
+            self.live_procs = self.live_procs.saturating_sub(1);
+        }
+        Ok(outcome)
+    }
+}
+
+/// Structural [`ProcessSpace`] decorator locking down post-boot [`ProcessSpace::spawn`] calls
+/// (`Err(ProcessFault::SpaceSealed)`) once static services and drivers have been launched.
+pub struct SealedProcessSpace<R> {
+    origin: R,
+}
+
+impl<R> SealedProcessSpace<R> {
+    /// Code-free constructor sealing `origin` against new process spawns.
+    #[must_use]
+    pub const fn new(origin: R) -> Self {
+        Self { origin }
+    }
+}
+
+impl<R: ProcessSpace> ProcessSpace for SealedProcessSpace<R> {
+    fn spawn<H: Platform>(
+        &mut self,
+        _blueprint: ProcessBlueprint,
+        _platform: &mut H,
+    ) -> Result<ScheduleDecision, ProcessFault> {
+        Err(ProcessFault::SpaceSealed)
+    }
+
+    fn apply_memory<H: Platform>(
+        &mut self,
+        domain: DomainId,
+        op: ProcessMemoryOp,
+        platform: &mut H,
+    ) -> Result<ProcessMemoryOutcome, ProcessFault> {
+        self.origin.apply_memory(domain, op, platform)
+    }
+
+    fn apply_capability(&mut self, op: ProcessCapOp) -> Result<ProcessCapOutcome, ProcessFault> {
+        self.origin.apply_capability(op)
+    }
+
+    fn advance<H: Platform>(
+        &mut self,
+        step: ProcessStep,
+        platform: &mut H,
+    ) -> Result<AdvanceOutcome, ProcessFault> {
+        self.origin.advance(step, platform)
+    }
+}
+
+/// [`ProcessSpace`] decorator tallying successful [`ProcessSpace::spawn`] admissions into `spawns`.
+pub struct CountedProcessSpace<'a, R> {
+    spawns: &'a mut usize,
+    origin: R,
+}
+
+impl<'a, R> CountedProcessSpace<'a, R> {
+    /// Code-free constructor incrementing `spawns` on each successful process admission.
+    #[must_use]
+    pub const fn new(spawns: &'a mut usize, origin: R) -> Self {
+        Self { spawns, origin }
+    }
+}
+
+impl<R: ProcessSpace> ProcessSpace for CountedProcessSpace<'_, R> {
+    fn spawn<H: Platform>(
+        &mut self,
+        blueprint: ProcessBlueprint,
+        platform: &mut H,
+    ) -> Result<ScheduleDecision, ProcessFault> {
+        let decision = self.origin.spawn(blueprint, platform)?;
+        *self.spawns = self.spawns.saturating_add(1);
+        Ok(decision)
+    }
+
+    fn apply_memory<H: Platform>(
+        &mut self,
+        domain: DomainId,
+        op: ProcessMemoryOp,
+        platform: &mut H,
+    ) -> Result<ProcessMemoryOutcome, ProcessFault> {
+        self.origin.apply_memory(domain, op, platform)
+    }
+
+    fn apply_capability(&mut self, op: ProcessCapOp) -> Result<ProcessCapOutcome, ProcessFault> {
+        self.origin.apply_capability(op)
+    }
+
+    fn advance<H: Platform>(
+        &mut self,
+        step: ProcessStep,
+        platform: &mut H,
+    ) -> Result<AdvanceOutcome, ProcessFault> {
+        self.origin.advance(step, platform)
+    }
+}
+
+/// Diagnostic [`ProcessSpace`] decorator logging process lifecycle, memory, and capability events onto `console`.
+pub struct TracedProcessSpace<R, C> {
+    origin: R,
+    console: C,
+}
+
+impl<R, C> TracedProcessSpace<R, C> {
+    /// Code-free constructor wrapping `origin` with `[PROC ]` diagnostics onto `console`.
+    #[must_use]
+    pub const fn new(origin: R, console: C) -> Self {
+        Self { origin, console }
+    }
+}
+
+impl<R: ProcessSpace, C: Console> ProcessSpace for TracedProcessSpace<R, C> {
+    fn spawn<H: Platform>(
+        &mut self,
+        blueprint: ProcessBlueprint,
+        platform: &mut H,
+    ) -> Result<ScheduleDecision, ProcessFault> {
+        let outcome = self.origin.spawn(blueprint, platform);
+        Scribe::new(TaggedConsole::new(&mut self.console, "[PROC ] "))
+            .inscribe_line(format_args!("spawn({blueprint}) -> {outcome:?}"));
+        outcome
+    }
+
+    fn apply_memory<H: Platform>(
+        &mut self,
+        domain: DomainId,
+        op: ProcessMemoryOp,
+        platform: &mut H,
+    ) -> Result<ProcessMemoryOutcome, ProcessFault> {
+        let outcome = self.origin.apply_memory(domain, op, platform);
+        Scribe::new(TaggedConsole::new(&mut self.console, "[PROC ] ")).inscribe_line(format_args!(
+            "memory(dom={}, {op}) -> {outcome:?}",
+            domain.raw()
+        ));
+        outcome
+    }
+
+    fn apply_capability(&mut self, op: ProcessCapOp) -> Result<ProcessCapOutcome, ProcessFault> {
+        let outcome = self.origin.apply_capability(op);
+        Scribe::new(TaggedConsole::new(&mut self.console, "[PROC ] "))
+            .inscribe_line(format_args!("cap({op}) -> {outcome:?}"));
+        outcome
+    }
+
+    fn advance<H: Platform>(
+        &mut self,
+        step: ProcessStep,
+        platform: &mut H,
+    ) -> Result<AdvanceOutcome, ProcessFault> {
+        let outcome = self.origin.advance(step, platform);
+        Scribe::new(TaggedConsole::new(&mut self.console, "[PROC ] "))
+            .inscribe_line(format_args!("advance({step}) -> {outcome:?}"));
+        outcome
+    }
+}
+
+/// Envelope composing [`BoundedProcessSpace`] and [`CappedProcessSpace`] around any [`ProcessSpace`].
+pub struct SafeProcessSpace<R> {
+    inner: BoundedProcessSpace<CappedProcessSpace<R>>,
+}
+
+impl<R> SafeProcessSpace<R> {
+    const fn from_inner(inner: BoundedProcessSpace<CappedProcessSpace<R>>) -> Self {
+        Self { inner }
+    }
+
+    /// Secondary code-free constructor guarding `raw` with `max_domains` and `max_procs` ceilings.
+    #[must_use]
+    pub const fn new(max_domains: u16, max_procs: u16, raw: R) -> Self {
+        Self::from_inner(BoundedProcessSpace::new(
+            max_domains,
+            CappedProcessSpace::new(max_procs, raw),
+        ))
+    }
+}
+
+impl<R: ProcessSpace> ProcessSpace for SafeProcessSpace<R> {
+    fn spawn<H: Platform>(
+        &mut self,
+        blueprint: ProcessBlueprint,
+        platform: &mut H,
+    ) -> Result<ScheduleDecision, ProcessFault> {
+        self.inner.spawn(blueprint, platform)
+    }
+
+    fn apply_memory<H: Platform>(
+        &mut self,
+        domain: DomainId,
+        op: ProcessMemoryOp,
+        platform: &mut H,
+    ) -> Result<ProcessMemoryOutcome, ProcessFault> {
+        self.inner.apply_memory(domain, op, platform)
+    }
+
+    fn apply_capability(&mut self, op: ProcessCapOp) -> Result<ProcessCapOutcome, ProcessFault> {
+        self.inner.apply_capability(op)
+    }
+
+    fn advance<H: Platform>(
+        &mut self,
+        step: ProcessStep,
+        platform: &mut H,
+    ) -> Result<AdvanceOutcome, ProcessFault> {
+        self.inner.advance(step, platform)
+    }
+}
+
+/// First-class deterministic `no_std` fake [`ProcessSpace`] (`FkProcessSpace`) with built-in
+/// [`FkFramePool`] and [`RoundRobinSchedule`] for isolated unit testing.
+pub struct FkProcessSpace<
+    const MAX_PROCS: usize,
+    const MAX_CAPS: usize,
+    const MAX_FRAMES: usize = 16,
+> {
+    inner: ProcessTable<
+        RoundRobinSchedule<MAX_PROCS>,
+        OwnedPageSpace<FkFramePool<MAX_FRAMES>, MAX_FRAMES>,
+        MAX_PROCS,
+        MAX_CAPS,
+    >,
+}
+
+impl<const MAX_PROCS: usize, const MAX_CAPS: usize, const MAX_FRAMES: usize>
+    FkProcessSpace<MAX_PROCS, MAX_CAPS, MAX_FRAMES>
+{
+    /// Constructs a self-contained fake process space seeded with all frames in `span`.
+    #[must_use]
+    pub fn with_ram(span: FrameSpan) -> Self {
+        let mut pool = FkFramePool::<MAX_FRAMES>::new();
+        pool.seed_span(span);
+        Self {
+            inner: ProcessTable::new(RoundRobinSchedule::new(), OwnedPageSpace::new(pool)),
+        }
+    }
+}
+
+impl<const MAX_PROCS: usize, const MAX_CAPS: usize, const MAX_FRAMES: usize> ProcessSpace
+    for FkProcessSpace<MAX_PROCS, MAX_CAPS, MAX_FRAMES>
+{
+    fn spawn<H: Platform>(
+        &mut self,
+        blueprint: ProcessBlueprint,
+        platform: &mut H,
+    ) -> Result<ScheduleDecision, ProcessFault> {
+        self.inner.spawn(blueprint, platform)
+    }
+
+    fn apply_memory<H: Platform>(
+        &mut self,
+        domain: DomainId,
+        op: ProcessMemoryOp,
+        platform: &mut H,
+    ) -> Result<ProcessMemoryOutcome, ProcessFault> {
+        self.inner.apply_memory(domain, op, platform)
+    }
+
+    fn apply_capability(&mut self, op: ProcessCapOp) -> Result<ProcessCapOutcome, ProcessFault> {
+        self.inner.apply_capability(op)
+    }
+
+    fn advance<H: Platform>(
+        &mut self,
+        step: ProcessStep,
+        platform: &mut H,
+    ) -> Result<AdvanceOutcome, ProcessFault> {
+        self.inner.advance(step, platform)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capabilities::{AsidSupport, HardwareCapabilities, IommuSupport, PacSupport};
+    use crate::captable::{TimerCap, TimerRights};
+    use crate::console::FkConsole;
+    use crate::context::TaskBootstrap;
+    use crate::event::{AccessAttempt, FaultKind};
+    use crate::frame::FrameFault;
+    use crate::platform::FkPlatform;
+    use crate::quota::{CpuQuota, RamQuota};
+    use crate::timer::TimerQuantum;
+
+    fn sample_blueprint(domain: u16, profile: SandboxProfile, ram_pages: u16) -> ProcessBlueprint {
+        let dom = DomainId::new(domain);
+        let boot = TaskBootstrap::new(dom, 0x0040_0000, 0x0040_2000, u64::from(domain)).unwrap();
+        let slice = TimerQuantum::from_millis(10).unwrap();
+        let period = TimerQuantum::from_millis(40).unwrap();
+        let quota = ProcessQuota::new(
+            slice,
+            CpuQuota::unbounded(period),
+            RamQuota::from_pages(ram_pages).unwrap(),
+        )
+        .unwrap();
+        ProcessBlueprint::new(profile, 8, ProcessSpec::new(boot, quota))
+    }
+
+    #[test]
+    fn safe_sealed_counted_and_traced_process_space_decorators_enforce_quotas_and_reclaim_frames() {
+        let caps = HardwareCapabilities::new(
+            AsidSupport::Hardware { bits: 16 },
+            IommuSupport::Absent,
+            PacSupport::Absent,
+        );
+        let mut platform = FkPlatform::<4, 32>::new("aarch64", "EL1", caps);
+        let span = FrameSpan::new(FrameAddress::from_aligned(0x4000_0000).unwrap(), 6);
+        let mut pool = FkFramePool::<6>::new();
+        pool.seed_span(span);
+
+        let mut log = FkConsole::<2048>::new();
+        let mut spawns = 0;
+
+        let dom1 = DomainId::new(1);
+        let dom2 = DomainId::new(2);
+
+        {
+            let mut space = SafeProcessSpace::new(
+                8,
+                2,
+                CountedProcessSpace::new(
+                    &mut spawns,
+                    TracedProcessSpace::new(
+                        ProcessTable::<_, _, 4, 8>::new(
+                            RoundRobinSchedule::<4>::new(),
+                            OwnedPageSpace::<_, 6>::new(&mut pool),
+                        ),
+                        &mut log,
+                    ),
+                ),
+            );
+
+            // Out-of-bounds domain (8 >= 8) rejected by BoundedProcessSpace:
+            assert_eq!(
+                space.spawn(
+                    sample_blueprint(8, SandboxProfile::APPLICATION, 2),
+                    &mut platform
+                ),
+                Err(ProcessFault::Schedule(ScheduleFault::InvalidDomain))
+            );
+
+            space
+                .spawn(
+                    sample_blueprint(1, SandboxProfile::PURE_COMPUTATION, 2),
+                    &mut platform,
+                )
+                .unwrap();
+
+            // PURE_COMPUTATION forbids TimerCap:
+            let ten_ms = TimerQuantum::from_millis(10).unwrap();
+            assert_eq!(
+                space.apply_capability(ProcessCapOp::Grant {
+                    domain: dom1,
+                    cap: Capability::Timer(TimerCap::new(TimerRights::ReadClock, ten_ms)),
+                }),
+                Err(ProcessFault::Capability(CapFault::KindForbidden))
+            );
+
+            let code_vpage = VirtualPage::from_aligned(0x0040_0000).unwrap();
+            let stack_vpage = VirtualPage::from_aligned(0x0040_1000).unwrap();
+            let extra_vpage = VirtualPage::from_aligned(0x0040_2000).unwrap();
+
+            let ProcessMemoryOutcome::Allocated(code_alloc) = space
+                .apply_memory(
+                    dom1,
+                    ProcessMemoryOp::AllocateAndMap {
+                        vpage: code_vpage,
+                        access: PageAccess::ReadWrite,
+                    },
+                    &mut platform,
+                )
+                .unwrap()
+            else {
+                panic!("expected Allocated outcome");
+            };
+            space
+                .apply_memory(
+                    dom1,
+                    ProcessMemoryOp::AllocateAndMap {
+                        vpage: stack_vpage,
+                        access: PageAccess::ReadWrite,
+                    },
+                    &mut platform,
+                )
+                .unwrap();
+
+            // 3rd Exclusive page exceeds dom1's 2-page RamQuota:
+            assert_eq!(
+                space.apply_memory(
+                    dom1,
+                    ProcessMemoryOp::AllocateAndMap {
+                        vpage: extra_vpage,
+                        access: PageAccess::ReadWrite,
+                    },
+                    &mut platform,
+                ),
+                Err(ProcessFault::Capability(CapFault::Memory(
+                    MemoryFault::Pool(FrameFault::QuotaExceeded)
+                )))
+            );
+
+            // Freeze code page into ReadExecute (credits 1 Exclusive page back to dom1):
+            assert!(matches!(
+                space.apply_memory(
+                    dom1,
+                    ProcessMemoryOp::FreezeAndRemap {
+                        slot: code_alloc.slot(),
+                        vpage: code_vpage,
+                        access: PageAccess::ReadExecute,
+                    },
+                    &mut platform,
+                ),
+                Ok(ProcessMemoryOutcome::Frozen(_))
+            ));
+
+            // Spawn dom2 (reaches CappedProcessSpace limit of 2):
+            space
+                .spawn(
+                    sample_blueprint(2, SandboxProfile::APPLICATION, 2),
+                    &mut platform,
+                )
+                .unwrap();
+            assert_eq!(
+                space.spawn(
+                    sample_blueprint(3, SandboxProfile::APPLICATION, 2),
+                    &mut platform
+                ),
+                Err(ProcessFault::Schedule(ScheduleFault::TaskTableFull))
+            );
+
+            // Share dom1's Frozen code page into dom2:
+            assert!(matches!(
+                space.apply_capability(ProcessCapOp::Transfer {
+                    from: dom1,
+                    to: dom2,
+                    directive: CapTransfer::Freeze(code_alloc.slot()),
+                }),
+                Ok(ProcessCapOutcome::Transferred(
+                    TransferOutcome::Delivered { .. }
+                ))
+            ));
+
+            // Faulting active dom1 reclaims dom1's stack page, retains shared Frozen code page,
+            // decrements CappedProcessSpace live count, and switches to dom2:
+            let fault = PageFaultRecord::new(
+                0x0040_0008,
+                AccessAttempt::InstructionFetch,
+                FaultKind::PrivilegeViolation,
+            );
+            assert_eq!(
+                space.advance(ProcessStep::ContainFault(fault), &mut platform),
+                Ok(AdvanceOutcome::FaultContained {
+                    culprit: Some(dom1),
+                    decision: ScheduleDecision::SwitchTo(dom2),
+                })
+            );
+
+            // SealedProcessSpace blocks new spawns while allowing dom2 to terminate cleanly:
+            let mut sealed = SealedProcessSpace::new(&mut space);
+            assert_eq!(
+                sealed.spawn(
+                    sample_blueprint(3, SandboxProfile::APPLICATION, 2),
+                    &mut platform
+                ),
+                Err(ProcessFault::SpaceSealed)
+            );
+            assert_eq!(
+                sealed.advance(
+                    ProcessStep::Transition {
+                        domain: dom2,
+                        action: TaskTransition::Terminate(ExitReason::Normal(0)),
+                    },
+                    &mut platform,
+                ),
+                Ok(AdvanceOutcome::Scheduled(ScheduleDecision::SwitchTo(
+                    DomainId::KERNEL
+                )))
+            );
+        }
+
+        assert_eq!(spawns, 2);
+        assert_eq!(pool.available(), 6);
+        assert!(log.text().unwrap().contains("[PROC ] spawn("));
+    }
+
+    #[test]
+    fn fk_process_space_drives_deterministic_lifecycle() {
+        let caps = HardwareCapabilities::new(
+            AsidSupport::Absent,
+            IommuSupport::Absent,
+            PacSupport::Absent,
+        );
+        let mut platform = FkPlatform::<2, 16>::new("sim64", "EL1", caps);
+        let span = FrameSpan::new(FrameAddress::from_aligned(0x5000_0000).unwrap(), 4);
+        let mut fk = FkProcessSpace::<4, 4, 4>::with_ram(span);
+
+        assert_eq!(
+            fk.spawn(
+                sample_blueprint(1, SandboxProfile::APPLICATION, 2),
+                &mut platform
+            ),
+            Ok(ScheduleDecision::SwitchTo(DomainId::new(1)))
+        );
+    }
+}

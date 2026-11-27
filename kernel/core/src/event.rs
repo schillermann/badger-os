@@ -5,15 +5,19 @@ use crate::domain::{IrqLine, SyscallPayload};
 use crate::irq::IrqChip;
 use crate::platform::Platform;
 
-/// Classification of a memory protection fault reported by the hardware MMU.
+/// Classification of a synchronous protection or instruction fault trapped from execution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FaultKind {
     /// Virtual address has no valid translation entry.
     Unmapped,
     /// Translation exists, but `PageAccess` forbids the attempted operation (e.g. write to `Frozen` or `W^X` violation).
     PermissionDenied,
-    /// Unaligned memory access faulted by hardware.
+    /// Unaligned memory or instruction pointer access faulted by hardware.
     Alignment,
+    /// Undefined, malformed, or breakpoint instruction executed in user space.
+    IllegalInstruction,
+    /// Unprivileged domain attempted a privileged or capability-gated system operation (e.g. direct `CNTPCT_EL0` read without `TimerCap`).
+    PrivilegeViolation,
 }
 
 impl fmt::Display for FaultKind {
@@ -22,6 +26,8 @@ impl fmt::Display for FaultKind {
             Self::Unmapped => f.write_str("unmapped"),
             Self::PermissionDenied => f.write_str("permission-denied"),
             Self::Alignment => f.write_str("alignment"),
+            Self::IllegalInstruction => f.write_str("illegal-instruction"),
+            Self::PrivilegeViolation => f.write_str("privilege-violation"),
         }
     }
 }

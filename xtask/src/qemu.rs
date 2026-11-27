@@ -83,6 +83,10 @@ impl BootTranscript {
             && text.contains(
                 "[TIME ] Self-test ok: CNTP PPI 30 -> VBAR_EL1 -> TimerTick & MonotonicClock verified\r\n",
             )
+            && text.contains("[SCHED] EL0 context bank active ")
+            && text.contains(
+                "[SCHED] Self-test ok: EL0 preemption, ASID context switch, CPU/RAM quotas & TimerCap trap verified\r\n",
+            )
             && text.contains("[CPU ] Architecture aarch64 active in EL1\r\n")
             && text.contains("[CAPS] ASID: 16-bit hardware")
             && text.contains("[OK  ] Kernel up and running (idle loop).\r\n")
@@ -302,6 +306,12 @@ mod tests {
         );
         transcript.append(
             b"[TIME ] Self-test ok: CNTP PPI 30 -> VBAR_EL1 -> TimerTick & MonotonicClock verified\r\n",
+        );
+        transcript.append(
+            b"[SCHED] EL0 context bank active (64 domains, 832B GPR+SIMD frames, IRQs unmasked in EL0t)\r\n",
+        );
+        transcript.append(
+            b"[SCHED] Self-test ok: EL0 preemption, ASID context switch, CPU/RAM quotas & TimerCap trap verified\r\n",
         );
         transcript.append(b"[CPU ] Architecture aarch64 active in EL1\r\n");
         transcript.append(b"[CAPS] ASID: 16-bit hardware | IOMMU: absent\r\n");

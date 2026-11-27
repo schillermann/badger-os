@@ -4,6 +4,7 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 mod boot;
+mod context;
 mod cpu;
 mod gic;
 mod mmio;
@@ -21,9 +22,10 @@ use core::panic::PanicInfo;
 use badger_core::{BannerKernel, EternalSystem, TimerQuantum};
 
 use crate::boot::{
-    Aarch64BootKernel, Aarch64HardwareKernel, InterruptStage, PanicHalt, VerifiedGic, VerifiedMmu,
-    VerifiedTimer, VerifiedVectors,
+    Aarch64BootKernel, Aarch64HardwareKernel, ExecutionStage, InterruptStage, PanicHalt,
+    VerifiedEl0, VerifiedGic, VerifiedMmu, VerifiedTimer, VerifiedVectors,
 };
+use crate::context::UnarmedEl0Bank;
 use crate::cpu::Aarch64Cpu;
 use crate::gic::UnarmedGicV2;
 use crate::mmio::MmioRegion;
@@ -202,7 +204,7 @@ pub extern "C" fn kernel_main() -> ! {
                         VerifiedTimer::new(UnarmedGenericTimer::new()),
                         KERNEL_TICK_QUANTUM,
                     ),
-                    Aarch64Cpu::new(),
+                    ExecutionStage::new(Aarch64Cpu::new(), VerifiedEl0::new(UnarmedEl0Bank::new())),
                 ),
             ),
         ),

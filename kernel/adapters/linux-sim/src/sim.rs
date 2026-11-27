@@ -1,13 +1,29 @@
 use badger_core::{
-    AsidCompensatedPlatform, BannerKernel, BoundedSystem, CheckedMmuPlatform, Console,
-    CountedKernel, Kernel, LoggedKernel, Microkernel, PeriodicTimerPlatform, Scribe, TaggedConsole,
-    TimerQuantum,
+    AsidCompensatedPlatform, BannerKernel, BoundedSystem, CheckedMmuPlatform, ClampedTickReaction,
+    Console, CoreReaction, CountedKernel, Kernel, LoggedKernel, Microkernel, MinBudgetSchedule,
+    PeriodicTimerPlatform, QuantumWindow, RoundRobinSchedule, SafeSchedule, ScheduledReaction,
+    Scribe, TaggedConsole, TimerQuantum,
 };
 
 use crate::platform::LinuxSimPlatform;
 
+const MAX_SIM_DOMAINS: u16 = 64;
+const MAX_SIM_TASKS: u16 = 32;
+
+const MIN_SIM_SLICE: TimerQuantum = match TimerQuantum::from_micros(50) {
+    Some(q) => q,
+    None => unreachable!(),
+};
 const SIM_TICK_QUANTUM: TimerQuantum = match TimerQuantum::from_millis(10) {
     Some(q) => q,
+    None => unreachable!(),
+};
+const MAX_SIM_SLICE: TimerQuantum = match TimerQuantum::from_millis(250) {
+    Some(q) => q,
+    None => unreachable!(),
+};
+const SIM_SLICE_WINDOW: QuantumWindow = match QuantumWindow::new(MIN_SIM_SLICE, MAX_SIM_SLICE) {
+    Some(w) => w,
     None => unreachable!(),
 };
 
@@ -56,6 +72,21 @@ impl<C: Console> HostedSimulation<C> {
     /// Boots the decorated microkernel, executes `cycles` steps, and logs completion.
     pub fn run(self) {
         let mut completed_steps = 0;
+        let schedule = MinBudgetSchedule::new(
+            MIN_SIM_SLICE,
+            SafeSchedule::new(
+                MAX_SIM_DOMAINS,
+                MAX_SIM_TASKS,
+                SIM_SLICE_WINDOW,
+                MAX_SIM_SLICE,
+                RoundRobinSchedule::<32>::new(),
+            ),
+        );
+        let reaction = ClampedTickReaction::new(
+            MAX_SIM_SLICE,
+            ScheduledReaction::new(schedule, CoreReaction::new()),
+        );
+
         let mut console = BoundedSystem::new(
             BannerKernel::new(
                 "Badger OS - Linux Host Simulator",
@@ -63,12 +94,15 @@ impl<C: Console> HostedSimulation<C> {
                     self.cycles,
                     CountedKernel::new(
                         &mut completed_steps,
-                        LoggedKernel::new(Microkernel::new(PeriodicTimerPlatform::new(
-                            SIM_TICK_QUANTUM,
-                            CheckedMmuPlatform::<_, 64>::new(AsidCompensatedPlatform::new(
-                                LinuxSimPlatform::new(),
-                            )),
-                        ))),
+                        LoggedKernel::new(Microkernel::with_reaction(
+                            PeriodicTimerPlatform::new(
+                                SIM_TICK_QUANTUM,
+                                CheckedMmuPlatform::<_, 64>::new(AsidCompensatedPlatform::new(
+                                    LinuxSimPlatform::new(),
+                                )),
+                            ),
+                            reaction,
+                        )),
                     ),
                 ),
             ),

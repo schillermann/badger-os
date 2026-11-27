@@ -10,7 +10,7 @@ use badger_core::{
 
 use crate::syndrome::{ExceptionClass, TrapSyndrome};
 
-/// `SPSR_EL1.I` (`bit 7`) masking physical IRQs upon exception return.
+/// `SPSR_EL1.I` (`bit 7`) masking physical IRQs upon `EL1h` exception return.
 const SPSR_IRQ_MASK_BIT: u64 = 1 << 7;
 
 /// Encapsulated exception-return state (`ELR_EL1` + `SPSR_EL1`) at `TrapFrame` offset `0x100`.
@@ -21,7 +21,7 @@ struct ExceptionReturn {
     spsr: u64,
 }
 
-/// Encapsulated ARMv8-A general-purpose and system register trap frame (`288` bytes).
+/// Encapsulated ARMv8-A `EL1` general-purpose and system register trap frame (`288` bytes).
 ///
 /// Contains strictly 4 private fields with compile-time layout verification (`offset_of!`),
 /// exposing cohesive behavior (*Tell, Don't Ask*) rather than naked `pub` struct attributes.
@@ -67,7 +67,7 @@ impl fmt::Display for TrapFrame {
 
 /// Architectural slot within the 16-entry ARMv8-A `VBAR_EL1` vector table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum VectorSlot {
+pub(crate) enum VectorSlot {
     El1tSync,
     El1tIrq,
     El1tFiq,
@@ -87,7 +87,7 @@ enum VectorSlot {
 }
 
 impl VectorSlot {
-    const fn from_raw(slot: u64) -> Self {
+    pub(crate) const fn from_raw(slot: u64) -> Self {
         match slot {
             0 => Self::El1tSync,
             1 => Self::El1tIrq,
@@ -157,12 +157,18 @@ impl TrapMailbox {
 
 static MAILBOX: TrapMailbox = TrapMailbox::new();
 
-// 16-entry ARMv8-A exception vector table (2048 bytes, 0x80 bytes per slot) + full
-// GPR (`x0..x30`, `sp_el0`, `elr_el1`, `spsr_el1`, `esr_el1`, `far_el1`) and
-// NEON/SIMD (`fpcr`, `fpsr`, `q0..q31`) save/restore trampoline.
+pub(crate) fn record_el0_irq_trap() {
+    MAILBOX.record_irq_trap();
+}
+
+// 16-entry ARMv8-A exception vector table (2048 bytes, 0x80 bytes per slot):
+// - Slots 0..7 (`EL1t` / `EL1h`): save transient `EL1` `TrapFrame` -> `aarch64_trap_dispatch` -> `eret`.
+// - Slots 8..15 (`EL0` AArch64 / AArch32): save full `EL0` architectural state (`x0..x30`, `sp_el0`,
+//   `tpidr_el0`, `elr_el1`, `spsr_el1`, `esr_el1`, `far_el1`, `fpcr`, `fpsr`, `q0..q31`) directly into
+//   the active domain's `El0ArchState` (`0x340` bytes) and return the vector slot ID to `__enter_el0`.
 global_asm!(
     r#"
-    .macro VECTOR_SLOT id
+    .macro EL1_VECTOR_SLOT id
         .balign 0x80
         sub     sp, sp, #0x120
         stp     x0, x1, [sp, #0x00]
@@ -170,29 +176,36 @@ global_asm!(
         b       __trap_common
     .endm
 
+    .macro EL0_VECTOR_SLOT id
+        .balign 0x80
+        stp     x0, x1, [sp, #-16]!
+        mov     x1, #\id
+        b       __el0_trap_exit
+    .endm
+
     .section .text.vectors, "ax"
     .balign 2048
     .global __exception_vectors
 __exception_vectors:
-    VECTOR_SLOT 0   // +0x000: EL1t Synchronous
-    VECTOR_SLOT 1   // +0x080: EL1t IRQ
-    VECTOR_SLOT 2   // +0x100: EL1t FIQ
-    VECTOR_SLOT 3   // +0x180: EL1t SError
+    EL1_VECTOR_SLOT 0   // +0x000: EL1t Synchronous
+    EL1_VECTOR_SLOT 1   // +0x080: EL1t IRQ
+    EL1_VECTOR_SLOT 2   // +0x100: EL1t FIQ
+    EL1_VECTOR_SLOT 3   // +0x180: EL1t SError
 
-    VECTOR_SLOT 4   // +0x200: EL1h Synchronous
-    VECTOR_SLOT 5   // +0x280: EL1h IRQ
-    VECTOR_SLOT 6   // +0x300: EL1h FIQ
-    VECTOR_SLOT 7   // +0x380: EL1h SError
+    EL1_VECTOR_SLOT 4   // +0x200: EL1h Synchronous
+    EL1_VECTOR_SLOT 5   // +0x280: EL1h IRQ
+    EL1_VECTOR_SLOT 6   // +0x300: EL1h FIQ
+    EL1_VECTOR_SLOT 7   // +0x380: EL1h SError
 
-    VECTOR_SLOT 8   // +0x400: EL0 (AArch64) Synchronous
-    VECTOR_SLOT 9   // +0x480: EL0 (AArch64) IRQ
-    VECTOR_SLOT 10  // +0x500: EL0 (AArch64) FIQ
-    VECTOR_SLOT 11  // +0x580: EL0 (AArch64) SError
+    EL0_VECTOR_SLOT 8   // +0x400: EL0 (AArch64) Synchronous
+    EL0_VECTOR_SLOT 9   // +0x480: EL0 (AArch64) IRQ
+    EL0_VECTOR_SLOT 10  // +0x500: EL0 (AArch64) FIQ
+    EL0_VECTOR_SLOT 11  // +0x580: EL0 (AArch64) SError
 
-    VECTOR_SLOT 12  // +0x600: EL0 (AArch32) Synchronous
-    VECTOR_SLOT 13  // +0x680: EL0 (AArch32) IRQ
-    VECTOR_SLOT 14  // +0x700: EL0 (AArch32) FIQ
-    VECTOR_SLOT 15  // +0x780: EL0 (AArch32) SError
+    EL0_VECTOR_SLOT 12  // +0x600: EL0 (AArch32) Synchronous
+    EL0_VECTOR_SLOT 13  // +0x680: EL0 (AArch32) IRQ
+    EL0_VECTOR_SLOT 14  // +0x700: EL0 (AArch32) FIQ
+    EL0_VECTOR_SLOT 15  // +0x780: EL0 (AArch32) SError
 
     .balign 0x80
     .global __exception_vectors_end
@@ -296,6 +309,161 @@ __trap_common:
     ldp     x0,  x1,  [sp, #0x00]
     add     sp, sp, #0x120
     eret
+
+    .global __enter_el0
+    .type __enter_el0, @function
+__enter_el0:
+    msr     daifset, #0xf
+
+    // Push 176-byte (0xb0) EL1 kernel resume frame onto SP_EL1:
+    //   [sp, #0x00]: ctx_ptr (*mut El0ArchState), x18
+    //   [sp, #0x10..#0x70]: callee-saved x19..x30
+    //   [sp, #0x70..#0xb0]: callee-saved d8..d15
+    sub     sp, sp, #0xb0
+    stp     x0,  x18, [sp, #0x00]
+    stp     x19, x20, [sp, #0x10]
+    stp     x21, x22, [sp, #0x20]
+    stp     x23, x24, [sp, #0x30]
+    stp     x25, x26, [sp, #0x40]
+    stp     x27, x28, [sp, #0x50]
+    stp     x29, x30, [sp, #0x60]
+    stp     d8,  d9,  [sp, #0x70]
+    stp     d10, d11, [sp, #0x80]
+    stp     d12, d13, [sp, #0x90]
+    stp     d14, d15, [sp, #0xa0]
+
+    // Restore EL0 SIMD state (fpcr @ 0x130, fpsr @ 0x138, q0..q31 @ 0x140..0x340)
+    ldp     x2,  x3,  [x0, #0x130]
+    msr     fpcr, x2
+    msr     fpsr, x3
+    ldp     q0,  q1,  [x0, #0x140]
+    ldp     q2,  q3,  [x0, #0x160]
+    ldp     q4,  q5,  [x0, #0x180]
+    ldp     q6,  q7,  [x0, #0x1a0]
+    ldp     q8,  q9,  [x0, #0x1c0]
+    ldp     q10, q11, [x0, #0x1e0]
+    ldp     q12, q13, [x0, #0x200]
+    ldp     q14, q15, [x0, #0x220]
+    ldp     q16, q17, [x0, #0x240]
+    ldp     q18, q19, [x0, #0x260]
+    ldp     q20, q21, [x0, #0x280]
+    ldp     q22, q23, [x0, #0x2a0]
+    ldp     q24, q25, [x0, #0x2c0]
+    ldp     q26, q27, [x0, #0x2e0]
+    ldp     q28, q29, [x0, #0x300]
+    ldp     q30, q31, [x0, #0x320]
+
+    // Restore EL0 control registers (elr @ 0x100, spsr @ 0x108, tpidr_el0 @ 0x110)
+    ldp     x2,  x3,  [x0, #0x100]
+    ldr     x4,       [x0, #0x110]
+    msr     elr_el1, x2
+    msr     spsr_el1, x3
+    msr     tpidr_el0, x4
+
+    // Restore EL0 x30 (@ 0x0f0) and sp_el0 (@ 0x0f8)
+    ldp     x30, x2,  [x0, #0x0f0]
+    msr     sp_el0, x2
+
+    // Restore EL0 general-purpose registers x2..x29, then x0..x1 last
+    ldp     x28, x29, [x0, #0x0e0]
+    ldp     x26, x27, [x0, #0x0d0]
+    ldp     x24, x25, [x0, #0x0c0]
+    ldp     x22, x23, [x0, #0x0b0]
+    ldp     x20, x21, [x0, #0x0a0]
+    ldp     x18, x19, [x0, #0x090]
+    ldp     x16, x17, [x0, #0x080]
+    ldp     x14, x15, [x0, #0x070]
+    ldp     x12, x13, [x0, #0x060]
+    ldp     x10, x11, [x0, #0x050]
+    ldp     x8,  x9,  [x0, #0x040]
+    ldp     x6,  x7,  [x0, #0x030]
+    ldp     x4,  x5,  [x0, #0x020]
+    ldp     x2,  x3,  [x0, #0x010]
+    ldp     x0,  x1,  [x0, #0x000]
+    eret
+
+__el0_trap_exit:
+    // Load ctx_ptr (*mut El0ArchState) from the kernel resume frame at [sp, #0x10]
+    ldr     x0, [sp, #0x10]
+
+    // Save EL0 x2..x29 directly into El0ArchState
+    stp     x2,  x3,  [x0, #0x010]
+    stp     x4,  x5,  [x0, #0x020]
+    stp     x6,  x7,  [x0, #0x030]
+    stp     x8,  x9,  [x0, #0x040]
+    stp     x10, x11, [x0, #0x050]
+    stp     x12, x13, [x0, #0x060]
+    stp     x14, x15, [x0, #0x070]
+    stp     x16, x17, [x0, #0x080]
+    stp     x18, x19, [x0, #0x090]
+    stp     x20, x21, [x0, #0x0a0]
+    stp     x22, x23, [x0, #0x0b0]
+    stp     x24, x25, [x0, #0x0c0]
+    stp     x26, x27, [x0, #0x0d0]
+    stp     x28, x29, [x0, #0x0e0]
+
+    // Pop EL0's original (x0, x1) off SP_EL1 and store into [x0, #0x000]
+    ldp     x2,  x3,  [sp], #16
+    stp     x2,  x3,  [x0, #0x000]
+
+    // Save EL0 x30 and sp_el0
+    mrs     x2, sp_el0
+    stp     x30, x2,  [x0, #0x0f0]
+
+    // Save elr_el1, spsr_el1, and tpidr_el0
+    mrs     x2, elr_el1
+    mrs     x3, spsr_el1
+    mrs     x4, tpidr_el0
+    stp     x2,  x3,  [x0, #0x100]
+    stp     x4,  xzr, [x0, #0x110]
+
+    // Save TrapSyndrome (esr_el1 @ 0x120, far_el1 @ 0x128)
+    mrs     x2, esr_el1
+    mrs     x3, far_el1
+    stp     x2,  x3,  [x0, #0x120]
+
+    // Save EL0 SIMD state (fpcr @ 0x130, fpsr @ 0x138, q0..q31 @ 0x140..0x340)
+    mrs     x2, fpcr
+    mrs     x3, fpsr
+    stp     x2,  x3,  [x0, #0x130]
+    stp     q0,  q1,  [x0, #0x140]
+    stp     q2,  q3,  [x0, #0x160]
+    stp     q4,  q5,  [x0, #0x180]
+    stp     q6,  q7,  [x0, #0x1a0]
+    stp     q8,  q9,  [x0, #0x1c0]
+    stp     q10, q11, [x0, #0x1e0]
+    stp     q12, q13, [x0, #0x200]
+    stp     q14, q15, [x0, #0x220]
+    stp     q16, q17, [x0, #0x240]
+    stp     q18, q19, [x0, #0x260]
+    stp     q20, q21, [x0, #0x280]
+    stp     q22, q23, [x0, #0x2a0]
+    stp     q24, q25, [x0, #0x2c0]
+    stp     q26, q27, [x0, #0x2e0]
+    stp     q28, q29, [x0, #0x300]
+    stp     q30, q31, [x0, #0x320]
+
+    // Scrub EL1 FPCR/FPSR so untrusted EL0 rounding/exception flags never affect EL1 SIMD
+    msr     fpcr, xzr
+    msr     fpsr, xzr
+
+    // Return raw_slot (in x1) as x0 return value of __enter_el0
+    mov     x0, x1
+
+    // Restore EL1 callee-saved registers from the 176-byte kernel resume frame on SP_EL1
+    ldr     x18,      [sp, #0x08]
+    ldp     x19, x20, [sp, #0x10]
+    ldp     x21, x22, [sp, #0x20]
+    ldp     x23, x24, [sp, #0x30]
+    ldp     x25, x26, [sp, #0x40]
+    ldp     x27, x28, [sp, #0x50]
+    ldp     x29, x30, [sp, #0x60]
+    ldp     d8,  d9,  [sp, #0x70]
+    ldp     d10, d11, [sp, #0x80]
+    ldp     d12, d13, [sp, #0x90]
+    ldp     d14, d15, [sp, #0xa0]
+    add     sp, sp, #0xb0
+    ret
 "#
 );
 
@@ -307,10 +475,6 @@ extern "C" {
 #[no_mangle]
 extern "C" fn aarch64_trap_dispatch(frame: &mut TrapFrame, raw_slot: u64) {
     match VectorSlot::from_raw(raw_slot) {
-        VectorSlot::El0A64Sync => match frame.to_kernel_event() {
-            Some(event) => MAILBOX.push_in_trap(event),
-            None => panic!("unhandled EL0 synchronous exception: {frame}"),
-        },
         VectorSlot::El1hSync => match frame.syndrome().class() {
             ExceptionClass::Svc64 => {
                 let event = frame
@@ -320,11 +484,11 @@ extern "C" fn aarch64_trap_dispatch(frame: &mut TrapFrame, raw_slot: u64) {
             }
             _ => panic!("fatal EL1 kernel synchronous fault: {frame}"),
         },
-        VectorSlot::El1hIrq | VectorSlot::El0A64Irq => {
+        VectorSlot::El1hIrq => {
             MAILBOX.record_irq_trap();
             frame.mask_irq_on_return();
         }
-        other => panic!("unexpected AArch64 vector {other:?}: {frame}"),
+        other => panic!("unexpected AArch64 EL1 vector {other:?}: {frame}"),
     }
 }
 

@@ -2,12 +2,13 @@ use std::collections::{BTreeMap, VecDeque};
 use std::thread;
 
 use badger_core::{
-    AsidSupport, Console, DomainId, EventSource, FkIrqChip, FkTimer, FrameAddress,
-    HardwareCapabilities, IommuSupport, IrqLine, KernelEvent, KernelIntent, Mmu, PacSupport,
-    PageAccess, PageMapping, Platform, PlatformFault, SafeTimer, Scribe, Timer,
-    TimerIrqEventSource, TimerQuantum, VirtualPage,
+    AsidSupport, CapTransfer, Console, ContextBank, ContextFault, DomainId, EventSource, FkIrqChip,
+    FkTimer, FrameAddress, HardwareCapabilities, IommuSupport, IrqLine, KernelEvent, KernelIntent,
+    Mmu, PacSupport, PageAccess, PageMapping, Platform, PlatformFault, SafeContextBank, SafeTimer,
+    Scribe, SyscallPayload, TaskBootstrap, Timer, TimerIrqEventSource, TimerQuantum, VirtualPage,
 };
 
+const MAX_SIM_DOMAINS: u16 = 64;
 const SIM_TIMER_IRQ: IrqLine = IrqLine::new(30);
 const SIM_MIN_QUANTUM: TimerQuantum = match TimerQuantum::from_micros(50) {
     Some(q) => q,
@@ -91,12 +92,133 @@ impl Mmu for SimulatedMmu {
     }
 }
 
-/// Hosted Linux user-space [`Platform`] emulating protection domains, TLB shootdowns, and timer ticks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SimulatedTaskFrame {
+    bootstrap: TaskBootstrap,
+    registers: SyscallPayload,
+}
+
+/// Hosted user-context bank storing simulated `EL0` register frames per [`DomainId`].
+struct SimulatedContexts {
+    selected: DomainId,
+    tasks: BTreeMap<DomainId, SimulatedTaskFrame>,
+}
+
+impl SimulatedContexts {
+    const fn new() -> Self {
+        Self {
+            selected: DomainId::KERNEL,
+            tasks: BTreeMap::new(),
+        }
+    }
+}
+
+impl ContextBank for SimulatedContexts {
+    fn spawn(&mut self, bootstrap: TaskBootstrap) -> Result<(), ContextFault> {
+        let initial_regs =
+            SyscallPayload::new([bootstrap.arg0(), 0, 0, 0, 0, 0], CapTransfer::None);
+        self.tasks.insert(
+            bootstrap.domain(),
+            SimulatedTaskFrame {
+                bootstrap,
+                registers: initial_regs,
+            },
+        );
+        Ok(())
+    }
+
+    fn select(&mut self, domain: DomainId) -> Result<(), ContextFault> {
+        self.selected = domain;
+        Ok(())
+    }
+
+    fn imbue_registers(
+        &mut self,
+        domain: DomainId,
+        payload: SyscallPayload,
+    ) -> Result<(), ContextFault> {
+        let slot = self
+            .tasks
+            .get_mut(&domain)
+            .ok_or(ContextFault::NotSpawned)?;
+        slot.registers = payload;
+        Ok(())
+    }
+
+    fn retire(&mut self, domain: DomainId) -> Result<(), ContextFault> {
+        self.tasks.remove(&domain).ok_or(ContextFault::NotSpawned)?;
+        if self.selected == domain {
+            self.selected = DomainId::KERNEL;
+        }
+        Ok(())
+    }
+}
+
+/// Cohesive protection-domain and user-context plane inside [`LinuxSimPlatform`].
+struct SimulatedExecution {
+    mmu: SimulatedMmu,
+    contexts: SafeContextBank<SimulatedContexts, 1>,
+}
+
+impl SimulatedExecution {
+    const fn new() -> Self {
+        Self {
+            mmu: SimulatedMmu::new(),
+            contexts: SafeContextBank::new(MAX_SIM_DOMAINS, SimulatedContexts::new()),
+        }
+    }
+}
+
+/// Synthetic global and domain-scoped trap queue driving deterministic host scenarios.
+struct SimulatedEventBus {
+    global: VecDeque<KernelEvent>,
+    domain_traps: BTreeMap<DomainId, VecDeque<KernelEvent>>,
+}
+
+impl SimulatedEventBus {
+    const fn new() -> Self {
+        Self {
+            global: VecDeque::new(),
+            domain_traps: BTreeMap::new(),
+        }
+    }
+
+    fn push_global(&mut self, event: KernelEvent) {
+        self.global.push_back(event);
+    }
+
+    fn push_domain_trap(&mut self, domain: DomainId, event: KernelEvent) {
+        self.domain_traps
+            .entry(domain)
+            .or_default()
+            .push_back(event);
+    }
+
+    fn pop_next(&mut self, active_domain: DomainId) -> Option<KernelEvent> {
+        if let Some(ev) = self.global.pop_front() {
+            return Some(ev);
+        }
+        if active_domain != DomainId::KERNEL {
+            if let Some(queue) = self.domain_traps.get_mut(&active_domain) {
+                if let Some(trap) = queue.pop_front() {
+                    return Some(trap);
+                }
+            }
+        }
+        None
+    }
+
+    fn purge_domain(&mut self, domain: DomainId) {
+        self.domain_traps.remove(&domain);
+    }
+}
+
+/// Hosted Linux user-space [`Platform`] emulating protection domains, `EL0` contexts, TLB shootdowns, and timer ticks.
 pub struct LinuxSimPlatform {
     capabilities: HardwareCapabilities,
-    mmu: SimulatedMmu,
+    execution: SimulatedExecution,
     interrupts: SimulatedInterrupts,
-    events: VecDeque<KernelEvent>,
+    events: SimulatedEventBus,
 }
 
 impl LinuxSimPlatform {
@@ -104,9 +226,9 @@ impl LinuxSimPlatform {
     pub const fn with_capabilities(capabilities: HardwareCapabilities) -> Self {
         Self {
             capabilities,
-            mmu: SimulatedMmu::new(),
+            execution: SimulatedExecution::new(),
             interrupts: SimulatedInterrupts::new(),
-            events: VecDeque::new(),
+            events: SimulatedEventBus::new(),
         }
     }
 
@@ -122,12 +244,18 @@ impl LinuxSimPlatform {
 
     /// Queues a synthetic [`KernelEvent`] for deterministic simulation scenarios.
     pub fn enqueue_event(&mut self, event: KernelEvent) {
-        self.events.push_back(event);
+        self.events.push_global(event);
+    }
+
+    /// Queues a synthetic `EL0` synchronous trap (`Syscall` or `PageFault`) delivered strictly
+    /// when `domain` is the currently active protection domain.
+    pub fn enqueue_domain_trap(&mut self, domain: DomainId, event: KernelEvent) {
+        self.events.push_domain_trap(domain, event);
     }
 
     /// Returns the currently active simulated [`DomainId`].
     pub const fn active_domain(&self) -> DomainId {
-        self.mmu.active_domain
+        self.execution.mmu.active_domain
     }
 
     /// Returns the simulated `(FrameAddress, PageAccess)` mapped at `(domain, page)`.
@@ -137,12 +265,12 @@ impl LinuxSimPlatform {
         domain: DomainId,
         page: VirtualPage,
     ) -> Option<(FrameAddress, PageAccess)> {
-        self.mmu.mappings.get(&(domain, page)).copied()
+        self.execution.mmu.mappings.get(&(domain, page)).copied()
     }
 
     /// Returns the number of simulated `FlushTlb` intents executed.
     pub const fn tlb_flushes(&self) -> usize {
-        self.mmu.tlb_flushes
+        self.execution.mmu.tlb_flushes
     }
 }
 
@@ -166,17 +294,22 @@ impl Platform for LinuxSimPlatform {
 
     fn next_event(&mut self) -> KernelEvent {
         thread::yield_now();
+        let active = self.execution.mmu.active_domain;
         self.events
-            .pop_front()
+            .pop_next(active)
             .or_else(|| self.interrupts.poll_event())
             .unwrap_or(KernelEvent::IdleWake)
     }
 
     fn apply(&mut self, intent: KernelIntent) -> Result<(), PlatformFault> {
+        if let KernelIntent::RetireTask(retired) = intent {
+            self.events.purge_domain(retired);
+        }
         intent.execute(
-            &mut self.mmu,
+            &mut self.execution.mmu,
             &mut self.interrupts.irq_chip,
             &mut self.interrupts.timer,
+            &mut self.execution.contexts,
         )
     }
 }
@@ -185,8 +318,12 @@ impl Platform for LinuxSimPlatform {
 mod tests {
     use super::*;
     use badger_core::{
-        AsidCompensatedPlatform, BoundedPageSpace, CheckedMmuPlatform, FrameDisposition, FrameSpan,
-        OwnershipGuardedPlatform, OwnershipTransition, PageSpace,
+        AccessAttempt, AsidCompensatedPlatform, BoundedPageSpace, CheckedMmuPlatform, CoreReaction,
+        CpuQuota, ExitReason, FaultKind, FkConsole, FrameDisposition, FrameSpan, Kernel,
+        LiveKernel, Microkernel, OwnershipGuardedPlatform, OwnershipTransition, PageFaultRecord,
+        PageSpace, PeriodicTimerPlatform, ProcessBlueprint, ProcessFault, ProcessMemoryOp,
+        ProcessQuota, ProcessSpace, ProcessSpec, ProcessStep, ProcessTable, RamQuota,
+        RoundRobinSchedule, SafeProcessSpace, SandboxProfile, ScheduledReaction, TaskTransition,
     };
 
     #[test]
@@ -333,8 +470,6 @@ mod tests {
 
     #[test]
     fn linux_sim_periodic_timer_drives_kernel_monotonic_clock() {
-        use badger_core::{FkConsole, Kernel, LiveKernel, Microkernel, PeriodicTimerPlatform};
-
         let ten_ms = TimerQuantum::from_millis(10).unwrap();
         let mut sim = LinuxSimPlatform::new();
 
@@ -352,5 +487,114 @@ mod tests {
             live.step();
         }
         assert_eq!(live.uptime_ns(), 40_000_000);
+    }
+
+    #[test]
+    fn linux_sim_preemptive_schedule_switches_domains_compensates_tlb_and_contains_faults() {
+        let ten_ms = TimerQuantum::from_millis(10).unwrap();
+        let fifty_ms = TimerQuantum::from_millis(50).unwrap();
+        let mut sim = LinuxSimPlatform::new();
+
+        let dom1 = DomainId::new(1);
+        let dom2 = DomainId::new(2);
+        sim.enqueue_domain_trap(
+            dom2,
+            KernelEvent::PageFault(PageFaultRecord::new(
+                0x0,
+                AccessAttempt::Write,
+                FaultKind::Unmapped,
+            )),
+        );
+
+        let mut reaction =
+            ScheduledReaction::new(RoundRobinSchedule::<4>::new(), CoreReaction::new());
+        let spec1 = ProcessSpec::new(
+            TaskBootstrap::new(dom1, 0x40_0000, 0x40_2000, 1).unwrap(),
+            ProcessQuota::new(
+                ten_ms,
+                CpuQuota::new(ten_ms, fifty_ms).unwrap(),
+                RamQuota::from_pages(4).unwrap(),
+            )
+            .unwrap(),
+        );
+        let spec2 = ProcessSpec::new(
+            TaskBootstrap::new(dom2, 0x40_0000, 0x40_2000, 2).unwrap(),
+            ProcessQuota::new(
+                ten_ms,
+                CpuQuota::unbounded(fifty_ms),
+                RamQuota::from_pages(4).unwrap(),
+            )
+            .unwrap(),
+        );
+
+        let mut boot_log = FkConsole::<512>::new();
+        {
+            let mut platform =
+                PeriodicTimerPlatform::new(ten_ms, AsidCompensatedPlatform::new(&mut sim));
+            reaction.spawn_on(spec1, &mut platform).unwrap();
+            reaction.spawn_on(spec2, &mut platform).unwrap();
+
+            let mut live = Microkernel::with_reaction(platform, reaction).boot(&mut boot_log);
+            // Note: Microkernel::boot activated DomainId::KERNEL, then first 10ms tick throttles dom1 -> switches to dom2:
+            live.step();
+            // Next step runs dom2's queued PageFault -> retires dom2 -> drops to KERNEL (since dom1 is still throttled!):
+            live.step();
+        }
+
+        assert_eq!(sim.active_domain(), DomainId::KERNEL);
+        assert!(sim.tlb_flushes() >= 2);
+
+        // Attempting to re-spawn still-alive dom1 on the same ContextBank is blocked by SafeContextBank:
+        let ram_span = FrameSpan::new(FrameAddress::from_aligned(0x5000_0000).unwrap(), 4);
+        let space = BoundedPageSpace::<1, 4>::new(ram_span, 4);
+        let mut proc_space = SafeProcessSpace::new(
+            64,
+            4,
+            ProcessTable::<_, _, 4, 4>::new(RoundRobinSchedule::<4>::new(), space),
+        );
+        assert_eq!(
+            proc_space.spawn(
+                ProcessBlueprint::new(SandboxProfile::APPLICATION, 4, spec1),
+                &mut sim
+            ),
+            Err(ProcessFault::Platform(PlatformFault::Context(
+                ContextFault::AlreadySpawned
+            )))
+        );
+
+        // Spawning fresh dom3 allocates, maps, and cleanly tears down on termination:
+        let dom3 = DomainId::new(3);
+        let spec3 = ProcessSpec::new(
+            TaskBootstrap::new(dom3, 0x40_0000, 0x40_2000, 3).unwrap(),
+            spec1.quota(),
+        );
+        let vpage = VirtualPage::from_aligned(0x0080_0000).unwrap();
+        proc_space
+            .spawn(
+                ProcessBlueprint::new(SandboxProfile::APPLICATION, 4, spec3),
+                &mut sim,
+            )
+            .unwrap();
+        proc_space
+            .apply_memory(
+                dom3,
+                ProcessMemoryOp::AllocateAndMap {
+                    vpage,
+                    access: PageAccess::ReadWrite,
+                },
+                &mut sim,
+            )
+            .unwrap();
+        assert!(sim.mapping_at(dom3, vpage).is_some());
+        proc_space
+            .advance(
+                ProcessStep::Transition {
+                    domain: dom3,
+                    action: TaskTransition::Terminate(ExitReason::Normal(0)),
+                },
+                &mut sim,
+            )
+            .unwrap();
+        assert!(sim.mapping_at(dom3, vpage).is_none());
     }
 }

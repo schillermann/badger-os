@@ -11,6 +11,9 @@ use badger_core::{
 pub enum ExceptionClass {
     /// `0x15` — `SVC` instruction executed in AArch64 state.
     Svc64,
+    /// `0x18` — Trapped `MSR`, `MRS`, or System instruction execution in AArch64 state
+    /// (for example unprivileged `EL0` attempting `mrs x0, cntpct_el0` without `TimerCap`).
+    SystemRegisterTrap,
     /// `0x20` — Instruction Abort from a lower Exception Level (`EL0`).
     InstructionAbortLowerEl,
     /// `0x21` — Instruction Abort taken without a change in Exception Level (`EL1`).
@@ -23,7 +26,7 @@ pub enum ExceptionClass {
     DataAbortSameEl,
     /// `0x26` — SP alignment fault.
     SpAlignment,
-    /// Any other architectural `EC` value.
+    /// Any other architectural `EC` value (`UDF`, `BRK`, illegal execution state, etc.).
     Other(u8),
 }
 
@@ -49,14 +52,14 @@ impl FaultStatusCode {
 
 /// Badger OS AArch64 unified IPC register ABI view over `x0..x7`.
 #[derive(Clone, Copy)]
-struct SyscallRegisters<'a>(&'a [u64; 31]);
+pub(crate) struct SyscallRegisters<'a>(&'a [u64; 31]);
 
 impl<'a> SyscallRegisters<'a> {
-    const fn new(regs: &'a [u64; 31]) -> Self {
+    pub(crate) const fn new(regs: &'a [u64; 31]) -> Self {
         Self(regs)
     }
 
-    const fn to_payload(self) -> SyscallPayload {
+    pub(crate) const fn to_payload(self) -> SyscallPayload {
         let r = self.0;
         let words = [r[0], r[1], r[2], r[3], r[4], r[5]];
         let slot = CapSlot::new(r[7] as u16);
@@ -67,12 +70,30 @@ impl<'a> SyscallRegisters<'a> {
         };
         SyscallPayload::new(words, transfer)
     }
+
+    /// Encodes `payload` into `regs[0..8]` (`x0..x7`) using Badger OS's AArch64 IPC register ABI.
+    pub(crate) fn write_into(payload: SyscallPayload, regs: &mut [u64; 31]) {
+        let words = payload.words();
+        regs[0] = words[0];
+        regs[1] = words[1];
+        regs[2] = words[2];
+        regs[3] = words[3];
+        regs[4] = words[4];
+        regs[5] = words[5];
+        let (kind, slot): (u64, u64) = match payload.transfer() {
+            CapTransfer::None => (0, 0),
+            CapTransfer::Move(cap) => (1, u64::from(cap.index())),
+            CapTransfer::Freeze(cap) => (2, u64::from(cap.index())),
+        };
+        regs[6] = kind;
+        regs[7] = slot;
+    }
 }
 
 /// Encapsulated ARMv8-A synchronous trap syndrome (`ESR_EL1` + `FAR_EL1`).
 ///
-/// `#[repr(C)]` layout (`esr` followed by `far`) embeds directly inside `TrapFrame`
-/// at offset `0x110` with zero `pub` fields.
+/// `#[repr(C)]` layout (`esr` followed by `far`) embeds directly inside `TrapFrame` and
+/// `El0ArchState` with zero `pub` fields.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TrapSyndrome {
@@ -90,6 +111,7 @@ impl TrapSyndrome {
     pub const fn class(self) -> ExceptionClass {
         match ((self.esr >> 26) & 0x3f) as u8 {
             0x15 => ExceptionClass::Svc64,
+            0x18 => ExceptionClass::SystemRegisterTrap,
             0x20 => ExceptionClass::InstructionAbortLowerEl,
             0x21 => ExceptionClass::InstructionAbortSameEl,
             0x22 => ExceptionClass::PcAlignment,
@@ -140,8 +162,26 @@ impl TrapSyndrome {
                 AccessAttempt::Write,
                 FaultKind::Alignment,
             ))),
-            ExceptionClass::Other(_) => None,
+            ExceptionClass::SystemRegisterTrap | ExceptionClass::Other(_) => None,
         }
+    }
+
+    /// Infallibly normalizes any unprivileged `EL0` synchronous exception into a [`KernelEvent`],
+    /// ensuring untrusted user instructions (`UDF`, `BRK`, or trapped `MRS CNTPCT_EL0`) never
+    /// panic the `EL1` kernel.
+    pub const fn to_el0_event(self, regs: &[u64; 31], elr: u64) -> KernelEvent {
+        if let Some(event) = self.to_kernel_event(regs) {
+            return event;
+        }
+        let kind = match self.class() {
+            ExceptionClass::SystemRegisterTrap => FaultKind::PrivilegeViolation,
+            _ => FaultKind::IllegalInstruction,
+        };
+        KernelEvent::PageFault(PageFaultRecord::new(
+            elr,
+            AccessAttempt::InstructionFetch,
+            kind,
+        ))
     }
 }
 

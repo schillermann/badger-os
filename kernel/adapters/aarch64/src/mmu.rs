@@ -526,28 +526,43 @@ impl AddressProbe {
     }
 }
 
-/// Bounds-checked 64-bit word slot at the base of a hardware-verified [`VirtualPage`].
+/// Bounds-checked 64-bit word slot inside a hardware-verified [`VirtualPage`].
 #[derive(Clone, Copy)]
 pub struct MappedWordSlot {
     page: VirtualPage,
+    word_index: usize,
 }
 
 impl MappedWordSlot {
-    /// Code-free constructor targeting word offset `0` of `page`.
+    /// Primary code-free constructor targeting `word_index` (`0..512`) inside `page`.
+    pub const fn at_offset(page: VirtualPage, word_index: usize) -> Self {
+        Self { page, word_index }
+    }
+
+    /// Secondary code-free constructor targeting word offset `0` of `page`.
     pub const fn new(page: VirtualPage) -> Self {
-        Self { page }
+        Self::at_offset(page, 0)
+    }
+
+    fn resolved_addr(self) -> u64 {
+        assert!(!self.page.is_null(), "refusing to access null page");
+        assert!(
+            self.word_index < ENTRIES_PER_TABLE,
+            "64-bit word offset exceeds 4 KiB VirtualPage bounds"
+        );
+        self.page.raw() + (self.word_index as u64) * (core::mem::size_of::<u64>() as u64)
     }
 
     /// Writes `word` after confirming live hardware `EL1` write permission via [`AddressProbe`].
     pub fn store(self, word: u64) {
-        assert!(!self.page.is_null(), "refusing to store to null page");
+        let addr = self.resolved_addr();
         assert!(
-            AddressProbe::new(self.page.raw()).el1_write().is_some(),
+            AddressProbe::new(addr).el1_write().is_some(),
             "refusing to store to unmapped or read-only virtual page"
         );
-        let ptr = self.page.raw() as *mut u64;
-        // SAFETY: `VirtualPage` guarantees 4 KiB alignment (`>= 8`-byte `u64` alignment),
-        // non-nullness is verified, and `AddressProbe::el1_write` confirmed a live writable page.
+        let ptr = addr as *mut u64;
+        // SAFETY: `resolved_addr` guarantees 8-byte alignment inside a non-null 4 KiB page,
+        // and `AddressProbe::el1_write` confirmed a live writable page in hardware.
         unsafe {
             core::ptr::write_volatile(ptr, word);
         }
@@ -556,14 +571,14 @@ impl MappedWordSlot {
     /// Reads the `u64` word after confirming live hardware `EL1` read permission via [`AddressProbe`].
     #[must_use]
     pub fn load(self) -> u64 {
-        assert!(!self.page.is_null(), "refusing to load from null page");
+        let addr = self.resolved_addr();
         assert!(
-            AddressProbe::new(self.page.raw()).el1_read().is_some(),
+            AddressProbe::new(addr).el1_read().is_some(),
             "refusing to load from unmapped virtual page"
         );
-        let ptr = self.page.raw() as *const u64;
-        // SAFETY: `VirtualPage` guarantees 4 KiB alignment, non-nullness is verified, and
-        // `AddressProbe::el1_read` confirmed a live readable page in the active translation tables.
+        let ptr = addr as *const u64;
+        // SAFETY: `resolved_addr` guarantees 8-byte alignment inside a non-null 4 KiB page,
+        // and `AddressProbe::el1_read` confirmed a live readable page in the active translation tables.
         unsafe { core::ptr::read_volatile(ptr) }
     }
 }

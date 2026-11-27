@@ -3,17 +3,23 @@
 use core::panic::PanicInfo;
 
 use badger_core::{
-    AccessAttempt, ActiveMicrokernel, AliasGuardedMmu, ArrayCapTable, AsidCompensatedPlatform,
-    BoundedPageSpace, CapExchange, CapFault, CapSlot, CapTable, CapTransfer, Capability,
-    ClampedTickReaction, Console, CoreReaction, DomainCapMmu, DomainId, DomainRealm, EventSource,
-    FaultKind, FkPlatform, FrameDisposition, HardwareSubstrate, IrqChip, IrqLine, Kernel,
-    KernelEvent, LoggedKernel, Microkernel, Mmu, OwnedMmu, PageAccess, PageFaultRecord,
-    PeriodicTimerPlatform, PlatformFault, Reaction, RevokeDisposition, SafeCapTable,
-    SandboxProfile, Scribe, SealedKernelMmu, StormGuardedIrqChip, SyscallPayload, TaggedConsole,
-    TimeSource, Timer, TimerCap, TimerFault, TimerIrqEventSource, TimerQuantum, TimerRights,
-    TransferOutcome, VirtualPage,
+    AccessAttempt, ActiveMicrokernel, AdvanceOutcome, AliasGuardedMmu, ArrayCapTable,
+    AsidCompensatedPlatform, BoundedPageSpace, CapExchange, CapFault, CapSlot, CapTable,
+    CapTransfer, Capability, ClampedTickReaction, Console, ContiguousFramePool, CoreReaction,
+    CpuQuota, DomainCapMmu, DomainId, DomainRealm, EventSource, EventTarget, ExitReason, FaultKind,
+    FkPlatform, FrameDisposition, FrameFault, HardwareSubstrate, IrqChip, IrqLine, Kernel,
+    KernelEvent, KernelIntent, LoggedKernel, MemoryFault, Microkernel, MinBudgetSchedule, Mmu,
+    OwnedMmu, OwnedPageSpace, PageAccess, PageFaultRecord, PeriodicTimerPlatform, Platform,
+    PlatformFault, ProcessBlueprint, ProcessFault, ProcessMemoryOp, ProcessMemoryOutcome,
+    ProcessQuota, ProcessSpace, ProcessSpec, ProcessStep, ProcessTable, QuantumWindow, RamQuota,
+    Reaction, RevokeDisposition, RoundRobinSchedule, SafeCapTable, SafeProcessSpace, SafeSchedule,
+    SandboxProfile, ScheduleDecision, ScheduledReaction, Scribe, SealedKernelMmu,
+    StormGuardedIrqChip, SyscallPayload, TaggedConsole, TaskBootstrap, TaskTransition, TimeSource,
+    Timer, TimerCap, TimerFault, TimerIrqEventSource, TimerQuantum, TimerRights, TransferOutcome,
+    VirtualPage,
 };
 
+use crate::context::{El0Blueprint, El0Program, LiveEl0Bank, SafeAarch64ContextBank};
 use crate::cpu::{Aarch64Cpu, El1IrqWindow};
 use crate::gic::{GicBlueprint, LiveGicV2, SafeGicV2};
 use crate::mmio::MmioRegion;
@@ -28,11 +34,28 @@ use crate::vectors::{LiveTrapChannel, SvcProbe, VectorBlueprint};
 
 /// Maximum consecutive back-to-back claims of one IRQ line before [`StormGuardedIrqChip`] masks it.
 const IRQ_STORM_STREAK_LIMIT: u32 = 64;
+const MAX_KERNEL_DOMAINS: u16 = 64;
+const MAX_SCHEDULED_TASKS: u16 = 32;
 const BOOTSTRAP_IDENTITY_BASE: u64 = 0x4008_0000;
 const KERNEL_SEAL_PROBE_VA: u64 = 0xffff_0000_0900_0000;
 const PROBE_USER_VPAGE: u64 = 0x0000_0000_0040_0000;
+const PROBE_DATA_VPAGE: u64 = 0x0000_0000_0040_1000;
+const PROBE_OVER_QUOTA_VPAGE: u64 = 0x0000_0000_0040_2000;
+const PROBE_USER_STACK_TOP: u64 = 0x0000_0000_0040_2000;
 const PROBE_MAGIC_WORD: u64 = 0xbad6_e405_4d4d_5534;
+
+const EL0_INTACT_SENTINEL: u64 = 0xcafe_0001;
+const EL0_PEER_MARKER: u64 = 0xbad6_0002;
+const EL0_SYSCALL_STAGE1: u64 = 0xee10_0001;
+const EL0_SYSCALL_STAGE2: u64 = 0xee10_0002;
+const EL0_STACK_CANARY_XOR: u64 = 0x9999 ^ 0x8888;
+const EL0_IMBUED_REPLY_WORD: u64 = 0xacdc_2026;
+
 const SUB_FLOOR_QUANTUM: TimerQuantum = match TimerQuantum::from_micros(10) {
+    Some(q) => q,
+    None => unreachable!(),
+};
+const MIN_SCHED_SLICE: TimerQuantum = match TimerQuantum::from_micros(50) {
     Some(q) => q,
     None => unreachable!(),
 };
@@ -40,10 +63,35 @@ const PROBE_TICK_QUANTUM: TimerQuantum = match TimerQuantum::from_micros(100) {
     Some(q) => q,
     None => unreachable!(),
 };
+const PROBE_EL0_SLICE: TimerQuantum = match TimerQuantum::from_millis(1) {
+    Some(q) => q,
+    None => unreachable!(),
+};
+const PROBE_TICK_CLAMP: TimerQuantum = match TimerQuantum::from_micros(1_500) {
+    Some(q) => q,
+    None => unreachable!(),
+};
+const PROBE_CPU_BUDGET: TimerQuantum = match TimerQuantum::from_millis(3) {
+    Some(q) => q,
+    None => unreachable!(),
+};
+const PROBE_CPU_PERIOD: TimerQuantum = match TimerQuantum::from_millis(4) {
+    Some(q) => q,
+    None => unreachable!(),
+};
+const MAX_SCHED_SLICE: TimerQuantum = match TimerQuantum::from_millis(250) {
+    Some(q) => q,
+    None => unreachable!(),
+};
 const REACTION_TICK_CEILING: TimerQuantum = match TimerQuantum::from_millis(250) {
     Some(q) => q,
     None => unreachable!(),
 };
+const RUNTIME_SLICE_WINDOW: QuantumWindow =
+    match QuantumWindow::new(MIN_SCHED_SLICE, MAX_SCHED_SLICE) {
+        Some(w) => w,
+        None => unreachable!(),
+    };
 
 /// Decorator reporting early AArch64 `_start` and PL011 hardware bring-up before `origin.boot(...)`.
 pub struct Aarch64BootKernel<K> {
@@ -469,13 +517,14 @@ type GuardedAarch64Platform<S = LiveTrapChannel> = PeriodicTimerPlatform<
             SealedKernelMmu<AliasGuardedMmu<SafeAarch64Mmu<LiveAarch64Mmu>, 64>>,
             StormGuardedIrqChip<SafeGicV2<LiveGicV2, 16>>,
             SafeGenericTimer<LiveGenericTimer>,
+            SafeAarch64ContextBank<LiveEl0Bank>,
         >,
     >,
 >;
 
 /// Initialized interrupt-and-timer hardware pair encapsulating [`LiveGicV2`],
 /// [`LiveGenericTimer`], and the steady-state [`TimerQuantum`] without anonymous tuples.
-struct LiveInterrupts {
+pub struct LiveInterrupts {
     gic: LiveGicV2,
     timer: LiveGenericTimer,
     quantum: TimerQuantum,
@@ -487,18 +536,25 @@ impl LiveInterrupts {
         cpu: Aarch64Cpu,
         traps: S,
         live_mmu: LiveAarch64Mmu,
+        live_el0: LiveEl0Bank,
     ) -> GuardedAarch64Platform<S> {
         let guarded_mmu = SealedKernelMmu::new(AliasGuardedMmu::new(SafeAarch64Mmu::new(live_mmu)));
         let guarded_gic =
             StormGuardedIrqChip::new(IRQ_STORM_STREAK_LIMIT, SafeGicV2::<_, 16>::new(self.gic));
         let guarded_timer = SafeGenericTimer::new(self.timer);
+        let guarded_el0 = SafeAarch64ContextBank::new(live_el0);
 
         PeriodicTimerPlatform::new(
             self.quantum,
             AsidCompensatedPlatform::new(Aarch64Platform::new(
                 cpu,
                 traps,
-                HardwareSubstrate::new(guarded_mmu, guarded_gic, guarded_timer),
+                HardwareSubstrate::with_contexts(
+                    guarded_mmu,
+                    guarded_gic,
+                    guarded_timer,
+                    guarded_el0,
+                ),
             )),
         )
     }
@@ -537,49 +593,680 @@ impl<G: GicBlueprint, T: TimerBlueprint> InterruptStage<G, T> {
     }
 }
 
-/// Concrete [`badger_core::LiveKernel`] type produced by [`Aarch64HardwareKernel`].
-pub type LiveAarch64Microkernel =
-    ActiveMicrokernel<GuardedAarch64Platform, ClampedTickReaction<CoreReaction>>;
+/// Cohesive `EL0` process image installer allocating, populating, and `W^X`-freezing a process's
+/// `code_vpage` (`ReadExecute`) and `data_vpage` (`ReadWrite`) across any [`ProcessSpace`].
+#[derive(Clone, Copy)]
+struct El0ProcessSeed {
+    blueprint: ProcessBlueprint,
+    program: El0Program,
+    code_vpage: VirtualPage,
+    data_vpage: VirtualPage,
+}
 
-/// AArch64 hardware [`Kernel`] transitioning unarmed vector, MMU, GIC, and Generic Timer
+impl El0ProcessSeed {
+    const fn new(
+        blueprint: ProcessBlueprint,
+        program: El0Program,
+        code_vpage: VirtualPage,
+        data_vpage: VirtualPage,
+    ) -> Self {
+        Self {
+            blueprint,
+            program,
+            code_vpage,
+            data_vpage,
+        }
+    }
+
+    fn spawn_and_load<R: ProcessSpace, P: Platform>(
+        self,
+        space: &mut R,
+        platform: &mut P,
+    ) -> ScheduleDecision {
+        let domain = self.blueprint.domain();
+        let decision = space
+            .spawn(self.blueprint, platform)
+            .expect("failed to spawn EL0 probe process");
+
+        let ProcessMemoryOutcome::Allocated(code_alloc) = space
+            .apply_memory(
+                domain,
+                ProcessMemoryOp::AllocateAndMap {
+                    vpage: self.code_vpage,
+                    access: PageAccess::ReadWrite,
+                },
+                platform,
+            )
+            .expect("failed to allocate EL0 code page")
+        else {
+            unreachable!("AllocateAndMap yields Allocated");
+        };
+        space
+            .apply_memory(
+                domain,
+                ProcessMemoryOp::AllocateAndMap {
+                    vpage: self.data_vpage,
+                    access: PageAccess::ReadWrite,
+                },
+                platform,
+            )
+            .expect("failed to allocate EL0 data/stack page");
+
+        platform
+            .apply(KernelIntent::ActivateDomain(domain))
+            .expect("failed to activate EL0 domain for image seeding");
+        MappedWordSlot::at_offset(self.data_vpage, 0).store(0);
+        MappedWordSlot::at_offset(self.data_vpage, 1).store(0);
+        self.program.install_into(self.code_vpage);
+
+        space
+            .apply_memory(
+                domain,
+                ProcessMemoryOp::FreezeAndRemap {
+                    slot: code_alloc.slot(),
+                    vpage: self.code_vpage,
+                    access: PageAccess::ReadExecute,
+                },
+                platform,
+            )
+            .expect("failed to freeze EL0 code page into W^X ReadExecute");
+
+        decision
+    }
+}
+
+/// Cohesive state-machine progression of the two-process `EL0` preemption & `CpuQuota` trial,
+/// replacing loose boolean flags and temporal coupling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreemptionMilestone {
+    /// Both `Domain 1` and `Domain 2` are active in rotation awaiting `Domain 2`'s syscalls.
+    RunningPair,
+    /// `Domain 2` exited cleanly; awaiting `Domain 1`'s `CpuQuota` exhaustion into `KERNEL` idle.
+    AwaitingThrottleIdle,
+    /// `Domain 1` is `Throttled` while CPU idles in `KERNEL`; awaiting window replenishment.
+    AwaitingReplenish,
+    /// `Domain 1` replenished its `CpuQuota` window and switched back from `KERNEL` idle.
+    Verified,
+}
+
+/// [`EventTarget`] driving `EL0` timer preemption, `ASID` switches, and `ImbueRegisters` replies
+/// via `KernelEvent::deliver` without external `match event` branching.
+struct PreemptionProbeTarget<'a, R> {
+    space: &'a mut R,
+    data_vpage: VirtualPage,
+    milestone: PreemptionMilestone,
+}
+
+impl<'a, R> PreemptionProbeTarget<'a, R> {
+    const fn new(space: &'a mut R, data_vpage: VirtualPage) -> Self {
+        Self {
+            space,
+            data_vpage,
+            milestone: PreemptionMilestone::RunningPair,
+        }
+    }
+}
+
+impl<P: Platform, R: ProcessSpace> EventTarget<P> for PreemptionProbeTarget<'_, R> {
+    fn on_syscall(&mut self, payload: SyscallPayload, platform: &mut P) {
+        let dom2 = DomainId::new(2);
+        match payload.words()[0] {
+            EL0_SYSCALL_STAGE1 => {
+                assert_eq!(
+                    payload.words()[1],
+                    EL0_STACK_CANARY_XOR,
+                    "EL0 SP_EL0 stack push/pop canary mismatch"
+                );
+                self.space
+                    .advance(
+                        ProcessStep::ImbueReply {
+                            domain: dom2,
+                            payload: SyscallPayload::new(
+                                [EL0_IMBUED_REPLY_WORD, 0, 0, 0, 0, 0],
+                                CapTransfer::None,
+                            ),
+                        },
+                        platform,
+                    )
+                    .expect("failed to imbue reply into dom2");
+                self.space
+                    .advance(
+                        ProcessStep::Transition {
+                            domain: dom2,
+                            action: TaskTransition::Yield,
+                        },
+                        platform,
+                    )
+                    .expect("failed to yield dom2 back to dom1");
+            }
+            EL0_SYSCALL_STAGE2 => {
+                assert_eq!(
+                    MappedWordSlot::at_offset(self.data_vpage, 0).load(),
+                    EL0_PEER_MARKER,
+                    "Domain 2 private data page marker missing"
+                );
+                assert_eq!(
+                    MappedWordSlot::at_offset(self.data_vpage, 1).load(),
+                    EL0_IMBUED_REPLY_WORD,
+                    "Domain 2 did not observe imbued x0 reply in EL0"
+                );
+                let AdvanceOutcome::Scheduled(after_exit) = self
+                    .space
+                    .advance(
+                        ProcessStep::Transition {
+                            domain: dom2,
+                            action: TaskTransition::Terminate(ExitReason::Normal(0)),
+                        },
+                        platform,
+                    )
+                    .expect("failed to terminate dom2")
+                else {
+                    unreachable!("Terminate yields Scheduled");
+                };
+                self.milestone = if after_exit.resulting_domain() == DomainId::KERNEL {
+                    PreemptionMilestone::AwaitingReplenish
+                } else {
+                    PreemptionMilestone::AwaitingThrottleIdle
+                };
+            }
+            other => panic!("unexpected EL0 syscall tag {other:#x}"),
+        }
+    }
+
+    fn on_page_fault(&mut self, fault: PageFaultRecord, _platform: &mut P) {
+        panic!("unexpected EL0 fault during preemption test: {fault}");
+    }
+
+    fn on_interrupt(&mut self, irq: IrqLine, platform: &mut P) {
+        platform
+            .apply(KernelIntent::AcknowledgeIrq(irq))
+            .expect("failed to acknowledge peripheral IRQ");
+    }
+
+    fn on_timer_tick(&mut self, delta_ns: u64, platform: &mut P) {
+        let AdvanceOutcome::Scheduled(decision) = self
+            .space
+            .advance(ProcessStep::Tick { delta_ns }, platform)
+            .expect("preemptive tick dispatch failed")
+        else {
+            unreachable!("Tick yields Scheduled");
+        };
+
+        let dom1 = DomainId::new(1);
+        match (self.milestone, decision) {
+            (PreemptionMilestone::AwaitingThrottleIdle, _)
+                if decision.resulting_domain() == DomainId::KERNEL =>
+            {
+                self.milestone = PreemptionMilestone::AwaitingReplenish;
+            }
+            (PreemptionMilestone::AwaitingReplenish, ScheduleDecision::SwitchTo(target))
+                if target == dom1 =>
+            {
+                self.milestone = PreemptionMilestone::Verified;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// [`EventTarget`] verifying and containing an unauthorized `EL0` `CNTPCT_EL0` hardware trap.
+struct TimerLockdownTarget<'a, R> {
+    space: &'a mut R,
+    expected_pc: u64,
+    contained: Option<DomainId>,
+}
+
+impl<'a, R> TimerLockdownTarget<'a, R> {
+    const fn new(space: &'a mut R, expected_pc: u64) -> Self {
+        Self {
+            space,
+            expected_pc,
+            contained: None,
+        }
+    }
+}
+
+impl<P: Platform, R: ProcessSpace> EventTarget<P> for TimerLockdownTarget<'_, R> {
+    fn on_page_fault(&mut self, fault: PageFaultRecord, platform: &mut P) {
+        assert_eq!(fault.address(), self.expected_pc);
+        assert_eq!(fault.kind(), FaultKind::PrivilegeViolation);
+        let AdvanceOutcome::FaultContained { culprit, .. } = self
+            .space
+            .advance(ProcessStep::ContainFault(fault), platform)
+            .expect("failed to contain EL0 TimerCap privilege violation")
+        else {
+            unreachable!("ContainFault yields FaultContained");
+        };
+        self.contained = culprit;
+    }
+
+    fn on_interrupt(&mut self, irq: IrqLine, platform: &mut P) {
+        platform
+            .apply(KernelIntent::AcknowledgeIrq(irq))
+            .expect("EOI failed");
+    }
+
+    fn on_timer_tick(&mut self, delta_ns: u64, platform: &mut P) {
+        let _ = self
+            .space
+            .advance(ProcessStep::Tick { delta_ns }, platform)
+            .expect("tick before TimerCap trap failed");
+    }
+}
+
+/// Live bare-metal `EL0` preemption, `ASID` context-switch, CPU/RAM quota, and `TimerCap`
+/// hardware trap verification probe.
+struct El0PreemptionProbe<'a> {
+    mmu: &'a mut LiveAarch64Mmu,
+    interrupts: &'a mut LiveInterrupts,
+    el0: &'a mut LiveEl0Bank,
+    traps: &'a mut LiveTrapChannel,
+}
+
+impl<'a> El0PreemptionProbe<'a> {
+    fn new(
+        mmu: &'a mut LiveAarch64Mmu,
+        interrupts: &'a mut LiveInterrupts,
+        el0: &'a mut LiveEl0Bank,
+        traps: &'a mut LiveTrapChannel,
+    ) -> Self {
+        Self {
+            mmu,
+            interrupts,
+            el0,
+            traps,
+        }
+    }
+
+    fn verify(self, cpu: Aarch64Cpu) {
+        let pre_queued_sgi: Option<IrqLine>;
+        {
+            let mut drain_gic = SafeGicV2::<_, 4>::new(&mut self.interrupts.gic);
+            pre_queued_sgi = drain_gic.claim_pending();
+            if let Some(irq) = pre_queued_sgi {
+                drain_gic
+                    .complete(irq)
+                    .expect("failed to complete pre-queued SGI before EL0 probe");
+            }
+        }
+
+        let code_vpage = VirtualPage::from_aligned(PROBE_USER_VPAGE).expect("aligned code VA");
+        let data_vpage = VirtualPage::from_aligned(PROBE_DATA_VPAGE).expect("aligned data VA");
+        let over_vpage =
+            VirtualPage::from_aligned(PROBE_OVER_QUOTA_VPAGE).expect("aligned extra VA");
+        let mut pool = ContiguousFramePool::<1>::new(FreeRamWindow::new(16).span());
+
+        {
+            let mut platform = AsidCompensatedPlatform::new(Aarch64Platform::new(
+                cpu,
+                &mut *self.traps,
+                HardwareSubstrate::with_contexts(
+                    SealedKernelMmu::new(AliasGuardedMmu::<_, 32>::new(SafeAarch64Mmu::new(
+                        &mut *self.mmu,
+                    ))),
+                    StormGuardedIrqChip::new(
+                        IRQ_STORM_STREAK_LIMIT,
+                        SafeGicV2::<_, 16>::new(&mut self.interrupts.gic),
+                    ),
+                    SafeGenericTimer::new(&mut self.interrupts.timer),
+                    SafeAarch64ContextBank::new(&mut *self.el0),
+                ),
+            ));
+
+            let schedule = MinBudgetSchedule::new(
+                MIN_SCHED_SLICE,
+                SafeSchedule::new(
+                    MAX_KERNEL_DOMAINS,
+                    8,
+                    RUNTIME_SLICE_WINDOW,
+                    PROBE_TICK_CLAMP,
+                    RoundRobinSchedule::<8>::new(),
+                ),
+            );
+            let mut space = SafeProcessSpace::new(
+                MAX_KERNEL_DOMAINS,
+                8,
+                ProcessTable::<_, _, 8, 8>::new(schedule, OwnedPageSpace::<_, 16>::new(&mut pool)),
+            );
+
+            let dom1 = DomainId::new(1);
+            let dom2 = DomainId::new(2);
+            let dom3 = DomainId::new(3);
+            let two_pages = RamQuota::from_pages(2).expect("2-page RamQuota");
+
+            // 1. Spawn Process 1 (RamQuota = 1 Exclusive page after code freeze -> 2-page cap tested):
+            let bp1 = ProcessBlueprint::new(
+                SandboxProfile::APPLICATION,
+                8,
+                ProcessSpec::new(
+                    TaskBootstrap::new(
+                        dom1,
+                        code_vpage.raw(),
+                        PROBE_USER_STACK_TOP,
+                        data_vpage.raw(),
+                    )
+                    .expect("valid dom1 TaskBootstrap"),
+                    ProcessQuota::new(
+                        PROBE_EL0_SLICE,
+                        CpuQuota::new(PROBE_CPU_BUDGET, PROBE_CPU_PERIOD)
+                            .expect("valid dom1 CpuQuota"),
+                        RamQuota::from_pages(1).expect("1-page Exclusive RamQuota"),
+                    )
+                    .expect("valid dom1 ProcessQuota"),
+                ),
+            );
+            assert_eq!(
+                space.spawn(bp1, &mut platform),
+                Ok(ScheduleDecision::SwitchTo(dom1))
+            );
+            let ProcessMemoryOutcome::Allocated(code1) = space
+                .apply_memory(
+                    dom1,
+                    ProcessMemoryOp::AllocateAndMap {
+                        vpage: code_vpage,
+                        access: PageAccess::ReadWrite,
+                    },
+                    &mut platform,
+                )
+                .expect("failed to allocate dom1 code page")
+            else {
+                unreachable!("AllocateAndMap yields Allocated");
+            };
+            // 2nd Exclusive allocation before freezing code1 exceeds 1-page RamQuota:
+            assert_eq!(
+                space.apply_memory(
+                    dom1,
+                    ProcessMemoryOp::AllocateAndMap {
+                        vpage: over_vpage,
+                        access: PageAccess::ReadWrite,
+                    },
+                    &mut platform,
+                ),
+                Err(ProcessFault::Capability(CapFault::Memory(
+                    MemoryFault::Pool(FrameFault::QuotaExceeded)
+                ))),
+                "SafeProcessSpace failed to enforce 1-page Exclusive RamQuota on Domain 1"
+            );
+            El0Program::ComputeLoop.install_into(code_vpage);
+            space
+                .apply_memory(
+                    dom1,
+                    ProcessMemoryOp::FreezeAndRemap {
+                        slot: code1.slot(),
+                        vpage: code_vpage,
+                        access: PageAccess::ReadExecute,
+                    },
+                    &mut platform,
+                )
+                .expect("failed to freeze dom1 code page");
+            // Freezing code1 credited Domain 1's Exclusive quota back to 0/1 -> data_vpage now succeeds:
+            space
+                .apply_memory(
+                    dom1,
+                    ProcessMemoryOp::AllocateAndMap {
+                        vpage: data_vpage,
+                        access: PageAccess::ReadWrite,
+                    },
+                    &mut platform,
+                )
+                .expect("failed to allocate dom1 data/stack page after code freeze");
+            MappedWordSlot::at_offset(data_vpage, 0).store(0);
+            MappedWordSlot::at_offset(data_vpage, 1).store(0);
+
+            // 2. Spawn Process 2 via El0ProcessSeed at identical VAs in ASID 2:
+            let bp2 = ProcessBlueprint::new(
+                SandboxProfile::APPLICATION,
+                8,
+                ProcessSpec::new(
+                    TaskBootstrap::new(
+                        dom2,
+                        code_vpage.raw(),
+                        PROBE_USER_STACK_TOP,
+                        data_vpage.raw(),
+                    )
+                    .expect("valid dom2 TaskBootstrap"),
+                    ProcessQuota::new(
+                        PROBE_EL0_SLICE,
+                        CpuQuota::unbounded(PROBE_CPU_PERIOD),
+                        two_pages,
+                    )
+                    .expect("valid dom2 ProcessQuota"),
+                ),
+            );
+            assert_eq!(
+                El0ProcessSeed::new(bp2, El0Program::SyscallTask, code_vpage, data_vpage)
+                    .spawn_and_load(&mut space, &mut platform),
+                ScheduleDecision::Unchanged(dom1)
+            );
+            platform
+                .apply(KernelIntent::ActivateDomain(dom1))
+                .expect("failed to restore dom1 before entering EL0");
+            platform
+                .apply(KernelIntent::ArmTimer(PROBE_EL0_SLICE))
+                .expect("failed to arm 1ms preemption timer for EL0 probe");
+
+            // 3. Drive real hardware EL0 preemption, ASID switches, and CpuQuota throttling via EventTarget:
+            let mut trial = PreemptionProbeTarget::new(&mut space, data_vpage);
+            for _ in 0..64 {
+                platform.next_event().deliver(&mut platform, &mut trial);
+                if trial.milestone == PreemptionMilestone::Verified {
+                    break;
+                }
+            }
+            assert_eq!(
+                trial.milestone,
+                PreemptionMilestone::Verified,
+                "EL0 preemption + CpuQuota throttle/replenish cycle did not complete"
+            );
+
+            // Confirm resumed Domain 1 advances its counter with intact GPR/SIMD/TPIDR_EL0 state:
+            for _ in 0..8 {
+                let _ = platform.next_event();
+                platform
+                    .apply(KernelIntent::ActivateDomain(dom1))
+                    .expect("failed to inspect dom1 memory");
+                if MappedWordSlot::at_offset(data_vpage, 0).load() > 0 {
+                    break;
+                }
+            }
+            assert!(
+                MappedWordSlot::at_offset(data_vpage, 0).load() > 0,
+                "Domain 1 EL0 compute loop never advanced its iteration counter"
+            );
+            assert_eq!(
+                MappedWordSlot::at_offset(data_vpage, 1).load(),
+                EL0_INTACT_SENTINEL,
+                "Domain 1 GPR/SIMD/TPIDR_EL0 registers were corrupted across EL0 context switches"
+            );
+            space
+                .advance(
+                    ProcessStep::Transition {
+                        domain: dom1,
+                        action: TaskTransition::Terminate(ExitReason::Normal(0)),
+                    },
+                    &mut platform,
+                )
+                .expect("failed to terminate dom1");
+
+            // 4. Spawn Domain 3 (PURE_COMPUTATION) attempting direct `mrs x0, cntpct_el0`:
+            let bp3 = ProcessBlueprint::new(
+                SandboxProfile::PURE_COMPUTATION,
+                4,
+                ProcessSpec::new(
+                    TaskBootstrap::new(dom3, code_vpage.raw(), PROBE_USER_STACK_TOP, 0)
+                        .expect("valid dom3 TaskBootstrap"),
+                    ProcessQuota::new(
+                        PROBE_EL0_SLICE,
+                        CpuQuota::unbounded(PROBE_CPU_PERIOD),
+                        two_pages,
+                    )
+                    .expect("valid dom3 ProcessQuota"),
+                ),
+            );
+            El0ProcessSeed::new(bp3, El0Program::TimerTrapProbe, code_vpage, data_vpage)
+                .spawn_and_load(&mut space, &mut platform);
+
+            let mut lockdown = TimerLockdownTarget::new(&mut space, code_vpage.raw());
+            for _ in 0..8 {
+                platform.next_event().deliver(&mut platform, &mut lockdown);
+                if lockdown.contained.is_some() {
+                    break;
+                }
+            }
+            assert_eq!(
+                lockdown.contained,
+                Some(dom3),
+                "CNTKCTL_EL1 failed to trap unauthorized EL0 CNTPCT_EL0 read"
+            );
+
+            platform
+                .apply(KernelIntent::DisarmTimer)
+                .expect("failed to disarm timer after EL0 self-test");
+            platform
+                .apply(KernelIntent::ActivateDomain(DomainId::KERNEL))
+                .expect("failed to restore KERNEL domain after EL0 self-test");
+        }
+
+        assert_eq!(
+            pool.available(),
+            16,
+            "SafeProcessSpace termination leaked physical RAM frames"
+        );
+        if let Some(sgi) = pre_queued_sgi {
+            self.interrupts.gic.send_sgi_self(sgi.raw() as u8);
+        }
+    }
+}
+
+/// Decorator around [`El0Blueprint`] executing live bare-metal `EL0` preemption, `ASID`
+/// context-switch, CPU/RAM quota, and `TimerCap` trap verification upon initialization.
+pub struct VerifiedEl0<E> {
+    origin: E,
+}
+
+impl<E> VerifiedEl0<E> {
+    /// Code-free constructor wrapping `origin` with live `EL0` hardware verification.
+    pub const fn new(origin: E) -> Self {
+        Self { origin }
+    }
+}
+
+impl<E: El0Blueprint> El0Blueprint for VerifiedEl0<E> {
+    fn initialize(
+        self,
+        console: &mut dyn Console,
+        cpu: Aarch64Cpu,
+        mmu: &mut LiveAarch64Mmu,
+        interrupts: &mut LiveInterrupts,
+        traps: &mut LiveTrapChannel,
+    ) -> LiveEl0Bank {
+        let mut live_el0 = self.origin.initialize(console, cpu, mmu, interrupts, traps);
+        El0PreemptionProbe::new(mmu, interrupts, &mut live_el0, traps).verify(cpu);
+        Scribe::new(TaggedConsole::new(console, "[SCHED] ")).println(
+            "Self-test ok: EL0 preemption, ASID context switch, CPU/RAM quotas & TimerCap trap verified",
+        );
+        live_el0
+    }
+}
+
+/// Initialized processor-and-`EL0` execution pair avoiding anonymous tuples.
+struct LiveExecution {
+    cpu: Aarch64Cpu,
+    el0: LiveEl0Bank,
+}
+
+/// Cohesive processor-and-`EL0` execution bootstrap stage pairing [`Aarch64Cpu`] and [`El0Blueprint`].
+pub struct ExecutionStage<E> {
+    cpu: Aarch64Cpu,
+    el0: E,
+}
+
+impl<E> ExecutionStage<E> {
+    /// Code-free constructor binding `cpu` and `el0` blueprint.
+    pub const fn new(cpu: Aarch64Cpu, el0: E) -> Self {
+        Self { cpu, el0 }
+    }
+}
+
+impl<E: El0Blueprint> ExecutionStage<E> {
+    fn initialize(
+        self,
+        console: &mut dyn Console,
+        mmu: &mut LiveAarch64Mmu,
+        interrupts: &mut LiveInterrupts,
+        traps: &mut LiveTrapChannel,
+    ) -> LiveExecution {
+        let el0 = self
+            .el0
+            .initialize(console, self.cpu, mmu, interrupts, traps);
+        LiveExecution { cpu: self.cpu, el0 }
+    }
+}
+
+/// Decorated runtime `badger-core` reaction pipeline driving preemptive scheduling and timekeeping.
+type RuntimeReaction = ClampedTickReaction<
+    ScheduledReaction<MinBudgetSchedule<SafeSchedule<RoundRobinSchedule<32>>>, CoreReaction>,
+>;
+
+/// Concrete [`badger_core::LiveKernel`] type produced by [`Aarch64HardwareKernel`].
+pub type LiveAarch64Microkernel = ActiveMicrokernel<GuardedAarch64Platform, RuntimeReaction>;
+
+/// AArch64 hardware [`Kernel`] transitioning unarmed vector, MMU, GIC/Timer, and `EL0` context
 /// blueprints into a decorated `badger-core` [`Microkernel`] without temporal coupling.
-pub struct Aarch64HardwareKernel<V, M, G, T> {
+pub struct Aarch64HardwareKernel<V, M, G, T, E> {
     vectors: V,
     mmu: M,
     interrupts: InterruptStage<G, T>,
-    cpu: Aarch64Cpu,
+    execution: ExecutionStage<E>,
 }
 
-impl<V, M, G, T> Aarch64HardwareKernel<V, M, G, T> {
-    /// Code-free constructor binding `vectors`, `mmu`, `interrupts`, and `cpu`.
+impl<V, M, G, T, E> Aarch64HardwareKernel<V, M, G, T, E> {
+    /// Code-free constructor binding `vectors`, `mmu`, `interrupts`, and `execution`.
     pub const fn new(
         vectors: V,
         mmu: M,
         interrupts: InterruptStage<G, T>,
-        cpu: Aarch64Cpu,
+        execution: ExecutionStage<E>,
     ) -> Self {
         Self {
             vectors,
             mmu,
             interrupts,
-            cpu,
+            execution,
         }
     }
 }
 
-impl<V: VectorBlueprint, M: MmuBlueprint, G: GicBlueprint, T: TimerBlueprint> Kernel
-    for Aarch64HardwareKernel<V, M, G, T>
+impl<V: VectorBlueprint, M: MmuBlueprint, G: GicBlueprint, T: TimerBlueprint, E: El0Blueprint>
+    Kernel for Aarch64HardwareKernel<V, M, G, T, E>
 {
     type Live = LiveAarch64Microkernel;
 
     fn boot(self, console: &mut dyn Console) -> Self::Live {
-        let traps = self.vectors.install(console);
-        let live_mmu = self.mmu.initialize(console);
-        let live_interrupts = self.interrupts.initialize(console, &traps);
+        let mut traps = self.vectors.install(console);
+        let mut live_mmu = self.mmu.initialize(console);
+        let mut live_interrupts = self.interrupts.initialize(console, &traps);
+        let live_exec =
+            self.execution
+                .initialize(console, &mut live_mmu, &mut live_interrupts, &mut traps);
+
+        let runtime_schedule = MinBudgetSchedule::new(
+            MIN_SCHED_SLICE,
+            SafeSchedule::new(
+                MAX_KERNEL_DOMAINS,
+                MAX_SCHEDULED_TASKS,
+                RUNTIME_SLICE_WINDOW,
+                REACTION_TICK_CEILING,
+                RoundRobinSchedule::new(),
+            ),
+        );
 
         LoggedKernel::new(Microkernel::with_reaction(
-            live_interrupts.into_periodic_platform(self.cpu, traps, live_mmu),
-            ClampedTickReaction::new(REACTION_TICK_CEILING, CoreReaction::new()),
+            live_interrupts.into_periodic_platform(live_exec.cpu, traps, live_mmu, live_exec.el0),
+            ClampedTickReaction::new(
+                REACTION_TICK_CEILING,
+                ScheduledReaction::new(runtime_schedule, CoreReaction::new()),
+            ),
         ))
         .boot(console)
     }

@@ -2,7 +2,8 @@ use core::fmt;
 
 use crate::capabilities::{HardwareCapabilities, TlbDiscipline};
 use crate::console::{Console, Scribe, TaggedConsole};
-use crate::domain::{DomainId, FrameAddress, IrqLine, PageAccess, VirtualPage};
+use crate::context::{ContextBank, ContextFault, FkContextBank, TaskBootstrap};
+use crate::domain::{DomainId, FrameAddress, IrqLine, PageAccess, SyscallPayload, VirtualPage};
 use crate::event::{EventSource, KernelEvent};
 use crate::irq::IrqChip;
 use crate::mmu::{Mmu, PageMapping};
@@ -12,8 +13,17 @@ use crate::timer::{Timer, TimerIrqEventSource, TimerQuantum};
 /// High-level architectural intent issued by `badger-core` to the active [`Platform`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KernelIntent {
-    /// Switches the active MMU protection domain (`TTBR0` / `satp` / `CR3`).
+    /// Switches the active MMU protection domain (`TTBR0` / `satp` / `CR3`) and CPU task selection.
     ActivateDomain(DomainId),
+    /// Initializes a clean, zero-scrubbed unprivileged (`EL0`) execution context from `TaskBootstrap`.
+    SpawnTask(TaskBootstrap),
+    /// Writes a 6-word + [`crate::CapTransfer`] ABI register payload into `domain`'s saved user context.
+    ImbueRegisters {
+        domain: DomainId,
+        payload: SyscallPayload,
+    },
+    /// Destroys and scrubs `domain`'s unprivileged (`EL0`) execution context.
+    RetireTask(DomainId),
     /// Installs or updates a 4 KiB page translation inside `domain` with strict `W^X` `access`.
     MapPage {
         domain: DomainId,
@@ -37,6 +47,15 @@ impl fmt::Display for KernelIntent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ActivateDomain(id) => write!(f, "ActivateDomain({})", id.raw()),
+            Self::SpawnTask(bootstrap) => write!(f, "SpawnTask({bootstrap})"),
+            Self::ImbueRegisters { domain, payload } => write!(
+                f,
+                "ImbueRegisters(dom={}, w0={:#x}, cap={})",
+                domain.raw(),
+                payload.words()[0],
+                payload.transfer()
+            ),
+            Self::RetireTask(id) => write!(f, "RetireTask({})", id.raw()),
             Self::MapPage {
                 domain,
                 page,
@@ -67,16 +86,25 @@ impl fmt::Display for KernelIntent {
 }
 
 impl KernelIntent {
-    /// Dispatches this intent directly to `mmu`, `irq_chip`, or `timer` (*Tell, Don't Ask*),
-    /// eliminating duplicated `match intent` blocks across [`Platform`] implementations.
-    pub fn execute<M: Mmu, I: IrqChip, T: Timer>(
+    /// Dispatches this intent directly to `mmu`, `irq_chip`, `timer`, or `contexts`
+    /// (*Tell, Don't Ask*), eliminating duplicated `match intent` blocks across [`Platform`]s.
+    pub fn execute<M: Mmu, I: IrqChip, T: Timer, C: ContextBank>(
         self,
         mmu: &mut M,
         irq_chip: &mut I,
         timer: &mut T,
+        contexts: &mut C,
     ) -> Result<(), PlatformFault> {
         match self {
-            Self::ActivateDomain(domain) => mmu.activate(domain),
+            Self::ActivateDomain(domain) => {
+                mmu.activate(domain)?;
+                contexts.select(domain).map_err(PlatformFault::Context)
+            }
+            Self::SpawnTask(bootstrap) => contexts.spawn(bootstrap).map_err(PlatformFault::Context),
+            Self::ImbueRegisters { domain, payload } => contexts
+                .imbue_registers(domain, payload)
+                .map_err(PlatformFault::Context),
+            Self::RetireTask(domain) => contexts.retire(domain).map_err(PlatformFault::Context),
             Self::MapPage {
                 domain,
                 page,
@@ -108,36 +136,58 @@ impl KernelIntent {
     }
 }
 
-/// Cohesive 3-component silicon device plane ([`Mmu`] + [`IrqChip`] + [`Timer`]).
+/// Cohesive 4-plane silicon substrate ([`Mmu`] + [`IrqChip`] + [`Timer`] + [`ContextBank`]).
 ///
-/// Unifies [`KernelIntent`] execution and [`TimerIrqEventSource`] interrupt/tick polling
-/// without leaking internal device references via getters.
-pub struct HardwareSubstrate<M, I, T> {
+/// Unifies [`KernelIntent`] execution, active `EL0` user-context dispatch, and
+/// [`TimerIrqEventSource`] interrupt/tick polling without leaking internal getters.
+pub struct HardwareSubstrate<M, I, T, C = FkContextBank<16>> {
     mmu: M,
     irq_chip: I,
     timer: T,
+    contexts: C,
 }
 
-impl<M, I, T> HardwareSubstrate<M, I, T> {
-    /// Code-free primary constructor binding `mmu`, `irq_chip`, and `timer`.
-    pub const fn new(mmu: M, irq_chip: I, timer: T) -> Self {
+impl<M, I, T, C> HardwareSubstrate<M, I, T, C> {
+    /// Primary code-free constructor binding `mmu`, `irq_chip`, `timer`, and `contexts`.
+    pub const fn with_contexts(mmu: M, irq_chip: I, timer: T, contexts: C) -> Self {
         Self {
             mmu,
             irq_chip,
             timer,
+            contexts,
         }
     }
 }
 
-impl<M: Mmu, I: IrqChip, T: Timer> HardwareSubstrate<M, I, T> {
-    /// Executes `intent` against the encapsulated `mmu`, `irq_chip`, and `timer`.
-    pub fn apply(&mut self, intent: KernelIntent) -> Result<(), PlatformFault> {
-        intent.execute(&mut self.mmu, &mut self.irq_chip, &mut self.timer)
+impl<M, I, T> HardwareSubstrate<M, I, T, FkContextBank<16>> {
+    /// Secondary code-free constructor binding `mmu`, `irq_chip`, and `timer` with an idle [`FkContextBank`].
+    pub const fn new(mmu: M, irq_chip: I, timer: T) -> Self {
+        Self::with_contexts(mmu, irq_chip, timer, FkContextBank::new())
     }
 }
 
-impl<M, I: IrqChip, T: Timer> EventSource for HardwareSubstrate<M, I, T> {
+impl<M: Mmu, I: IrqChip, T: Timer, C: ContextBank> HardwareSubstrate<M, I, T, C> {
+    /// Executes `intent` against the encapsulated `mmu`, `irq_chip`, `timer`, and `contexts`.
+    pub fn apply(&mut self, intent: KernelIntent) -> Result<(), PlatformFault> {
+        intent.execute(
+            &mut self.mmu,
+            &mut self.irq_chip,
+            &mut self.timer,
+            &mut self.contexts,
+        )
+    }
+}
+
+impl<M, I: IrqChip, T: Timer, C: EventSource> EventSource for HardwareSubstrate<M, I, T, C> {
     fn poll_event(&mut self) -> Option<KernelEvent> {
+        if let Some(pending_irq) =
+            TimerIrqEventSource::new(&mut self.irq_chip, &mut self.timer).poll_event()
+        {
+            return Some(pending_irq);
+        }
+        if let Some(user_trap) = self.contexts.poll_event() {
+            return Some(user_trap);
+        }
         TimerIrqEventSource::new(&mut self.irq_chip, &mut self.timer).poll_event()
     }
 }
@@ -167,6 +217,8 @@ pub enum PlatformFault {
     InvalidIrq,
     /// Requested [`TimerQuantum`] or timer state transition was rejected by the [`Timer`].
     InvalidTimerQuantum,
+    /// Unprivileged execution-context lifecycle fault reported by [`ContextBank`].
+    Context(ContextFault),
 }
 
 /// Hardware-inversion contract separating `badger-core` from CPU/MMU/IRQ silicon details.
@@ -252,6 +304,22 @@ impl<P: Platform> Platform for AsidCompensatedPlatform<P> {
             KernelIntent::ActivateDomain(target) => {
                 self.origin.apply(KernelIntent::ActivateDomain(target))?;
                 self.active_domain = target;
+                if self.origin.capabilities().tlb_discipline() == TlbDiscipline::FlushOnDomainSwitch
+                {
+                    self.origin.apply(KernelIntent::FlushTlb)?;
+                }
+                Ok(())
+            }
+            KernelIntent::SpawnTask(bootstrap) if bootstrap.domain() == self.active_domain => {
+                self.origin.apply(intent)?;
+                self.origin
+                    .apply(KernelIntent::ActivateDomain(self.active_domain))
+            }
+            KernelIntent::RetireTask(retired) if retired == self.active_domain => {
+                self.origin.apply(intent)?;
+                self.origin
+                    .apply(KernelIntent::ActivateDomain(DomainId::KERNEL))?;
+                self.active_domain = DomainId::KERNEL;
                 if self.origin.capabilities().tlb_discipline() == TlbDiscipline::FlushOnDomainSwitch
                 {
                     self.origin.apply(KernelIntent::FlushTlb)?;
