@@ -253,6 +253,15 @@ impl ChannelCap {
         }
     }
 
+    /// Verifies that this capability possesses at least `required` [`ChannelRights`] (*Tell, Don't Ask*).
+    pub const fn verify_rights(self, required: ChannelRights) -> Result<(), CapFault> {
+        if self.rights.can_attenuate_to(required) {
+            Ok(())
+        } else {
+            Err(CapFault::InsufficientRights)
+        }
+    }
+
     /// Returns the target [`EndpointId`].
     #[must_use]
     pub const fn endpoint(self) -> EndpointId {

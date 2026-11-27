@@ -5,18 +5,20 @@ use core::panic::PanicInfo;
 use badger_core::{
     AccessAttempt, ActiveMicrokernel, AdvanceOutcome, AliasGuardedMmu, ArrayCapTable,
     AsidCompensatedPlatform, BoundedPageSpace, CapExchange, CapFault, CapSlot, CapTable,
-    CapTransfer, Capability, ClampedTickReaction, Console, ContiguousFramePool, CoreReaction,
-    CpuQuota, DomainCapMmu, DomainId, DomainRealm, EventSource, EventTarget, ExitReason, FaultKind,
-    FkPlatform, FrameDisposition, FrameFault, HardwareSubstrate, IrqChip, IrqLine, Kernel,
-    KernelEvent, KernelIntent, LoggedKernel, MemoryFault, Microkernel, MinBudgetSchedule, Mmu,
-    OwnedMmu, OwnedPageSpace, PageAccess, PageFaultRecord, PeriodicTimerPlatform, Platform,
-    PlatformFault, ProcessBlueprint, ProcessFault, ProcessMemoryOp, ProcessMemoryOutcome,
-    ProcessQuota, ProcessSpace, ProcessSpec, ProcessStep, ProcessTable, QuantumWindow, RamQuota,
-    Reaction, RevokeDisposition, RoundRobinSchedule, SafeCapTable, SafeProcessSpace, SafeSchedule,
-    SandboxProfile, ScheduleDecision, ScheduledReaction, Scribe, SealedKernelMmu,
-    StormGuardedIrqChip, SyscallPayload, TaggedConsole, TaskBootstrap, TaskTransition, TimeSource,
-    Timer, TimerCap, TimerFault, TimerIrqEventSource, TimerQuantum, TimerRights, TransferOutcome,
-    VirtualPage,
+    CapTransfer, Capability, ChannelCap, ChannelRights, ClampedTickReaction, Console,
+    ContiguousFramePool, CoreReaction, CpuQuota, DomainCapMmu, DomainId, DomainRealm, EndpointBank,
+    EndpointId, EventSource, EventTarget, ExitReason, FaultKind, FkPlatform, FrameAddress,
+    FrameDisposition, FrameFault, HardwareSubstrate, IpcReaction, IpcStatus, IpcVerb, IrqChip,
+    IrqLine, Kernel, KernelEvent, KernelIntent, LoggedKernel, MemoryFault, Microkernel,
+    MinBudgetSchedule, Mmu, OwnedMmu, OwnedPageSpace, PageAccess, PageFaultRecord,
+    PeriodicTimerPlatform, Platform, PlatformFault, ProcessBlueprint, ProcessCapOp,
+    ProcessCapOutcome, ProcessFault, ProcessMemoryOp, ProcessMemoryOutcome, ProcessQuota,
+    ProcessSpace, ProcessSpec, ProcessStep, ProcessTable, QuantumWindow, RamQuota, Reaction,
+    RendezvousEndpointBank, RevokeDisposition, RoundRobinSchedule, SafeCapTable, SafeEndpointBank,
+    SafeProcessSpace, SafeSchedule, SandboxProfile, ScheduleDecision, ScheduledReaction, Scribe,
+    SealedKernelMmu, StormGuardedIrqChip, SyscallPayload, TaggedConsole, TaskBootstrap,
+    TaskTransition, TimeSource, Timer, TimerCap, TimerFault, TimerIrqEventSource, TimerQuantum,
+    TimerRights, TransferOutcome, VirtualPage,
 };
 
 use crate::context::{El0Blueprint, El0Program, LiveEl0Bank, SafeAarch64ContextBank};
@@ -50,6 +52,10 @@ const EL0_SYSCALL_STAGE1: u64 = 0xee10_0001;
 const EL0_SYSCALL_STAGE2: u64 = 0xee10_0002;
 const EL0_STACK_CANARY_XOR: u64 = 0x9999 ^ 0x8888;
 const EL0_IMBUED_REPLY_WORD: u64 = 0xacdc_2026;
+const EL0_IPC_CLIENT_DONE: u64 = 0x7777;
+const EL0_IPC_SERVER_DONE: u64 = 0x8888;
+const EL0_IPC_EXPECTED_SUM: u64 = 0x10 + 0x20 + 0x30 + 0x40 + 0x50 + 0x60;
+const EL0_IPC_MUTATED_ENVELOPE: u64 = 0x0000_bad6_cafe_0001 + 0x99;
 
 const SUB_FLOOR_QUANTUM: TimerQuantum = match TimerQuantum::from_micros(10) {
     Some(q) => q,
@@ -1164,6 +1170,425 @@ impl<E: El0Blueprint> El0Blueprint for VerifiedEl0<E> {
         El0PreemptionProbe::new(mmu, interrupts, &mut live_el0, traps).verify(cpu);
         Scribe::new(TaggedConsole::new(console, "[SCHED] ")).println(
             "Self-test ok: EL0 preemption, ASID context switch, CPU/RAM quotas & TimerCap trap verified",
+        );
+        live_el0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IpcProbeStage {
+    AwaitingServerReceive,
+    AwaitingClientFinish,
+    AwaitingRevokedServer,
+    Verified,
+}
+
+#[derive(Clone, Copy)]
+struct IpcProbeLayout {
+    data_vpage: VirtualPage,
+    envelope_vpage: VirtualPage,
+    envelope_frame: FrameAddress,
+}
+
+struct IpcProbeTarget<'a, R, B, Next> {
+    reaction: &'a mut IpcReaction<R, B, Next>,
+    layout: IpcProbeLayout,
+    endpoint: EndpointId,
+    stage: IpcProbeStage,
+}
+
+impl<'a, R, B, Next> IpcProbeTarget<'a, R, B, Next> {
+    const fn new(
+        reaction: &'a mut IpcReaction<R, B, Next>,
+        layout: IpcProbeLayout,
+        endpoint: EndpointId,
+    ) -> Self {
+        Self {
+            reaction,
+            layout,
+            endpoint,
+            stage: IpcProbeStage::AwaitingServerReceive,
+        }
+    }
+}
+
+impl<P: Platform, R: ProcessSpace, B: EndpointBank, Next: Reaction> EventTarget<P>
+    for IpcProbeTarget<'_, R, B, Next>
+{
+    fn on_syscall(&mut self, payload: SyscallPayload, platform: &mut P) {
+        let dom1 = DomainId::new(1);
+        let dom2 = DomainId::new(2);
+        let probe = AddressProbe::new(self.layout.envelope_vpage.raw());
+
+        if payload.control().verb() == IpcVerb::Raw && payload.words()[0] == EL0_IPC_CLIENT_DONE {
+            assert_eq!(self.stage, IpcProbeStage::AwaitingClientFinish);
+            platform
+                .apply(KernelIntent::ActivateDomain(dom1))
+                .expect("failed to activate dom1 for IPC verification");
+            assert_eq!(
+                MappedWordSlot::at_offset(self.layout.data_vpage, 0).load(),
+                EL0_IPC_EXPECTED_SUM,
+                "EL0 client did not receive expected 6-word RPC sum"
+            );
+            assert_eq!(
+                MappedWordSlot::at_offset(self.layout.data_vpage, 1).load(),
+                EL0_IPC_MUTATED_ENVELOPE,
+                "EL0 client did not receive mutated zero-copy envelope word"
+            );
+            assert_eq!(
+                MappedWordSlot::at_offset(self.layout.data_vpage, 2).load(),
+                2,
+                "EL0 client x6 did not report Delivered + Freeze(2)"
+            );
+            let returned_slot =
+                CapSlot::new(MappedWordSlot::at_offset(self.layout.data_vpage, 3).load() as u16);
+            assert_eq!(returned_slot, CapSlot::new(3));
+
+            // Verify Server's ReadWrite mapping at envelope_vpage was automatically downgraded
+            // to ReadOnly on Reply+Freeze so Client can simultaneously map it ReadOnly:
+            platform
+                .apply(KernelIntent::ActivateDomain(dom2))
+                .expect("failed to inspect dom2 downgraded PTE");
+            assert_eq!(probe.el0_read(), Some(self.layout.envelope_frame));
+            assert!(
+                probe.el0_write().is_none(),
+                "Freeze failed to downgrade sender ReadWrite PTE to ReadOnly"
+            );
+
+            self.reaction
+                .apply_memory(
+                    dom1,
+                    ProcessMemoryOp::MapSlot {
+                        slot: returned_slot,
+                        vpage: self.layout.envelope_vpage,
+                        access: PageAccess::ReadOnly,
+                    },
+                    platform,
+                )
+                .expect("failed to map returned Frozen envelope page into dom1");
+            platform
+                .apply(KernelIntent::ActivateDomain(dom1))
+                .expect("failed to activate dom1 to read shared Frozen page");
+            assert_eq!(probe.el0_read(), Some(self.layout.envelope_frame));
+            assert!(probe.el0_write().is_none());
+            assert_eq!(
+                MappedWordSlot::at_offset(self.layout.envelope_vpage, 0).load(),
+                EL0_IPC_MUTATED_ENVELOPE
+            );
+
+            self.reaction
+                .terminate(dom1, ExitReason::Normal(0), platform)
+                .expect("failed to terminate IPC client dom1");
+            self.reaction
+                .revoke_endpoint(self.endpoint, platform)
+                .expect("failed to revoke IPC session endpoint");
+            self.stage = IpcProbeStage::AwaitingRevokedServer;
+            return;
+        }
+
+        if payload.control().verb() == IpcVerb::Raw && payload.words()[0] == EL0_IPC_SERVER_DONE {
+            assert_eq!(self.stage, IpcProbeStage::AwaitingRevokedServer);
+            platform
+                .apply(KernelIntent::ActivateDomain(dom2))
+                .expect("failed to activate dom2 for revocation check");
+            assert_eq!(
+                MappedWordSlot::at_offset(self.layout.data_vpage, 0).load(),
+                EL0_IPC_EXPECTED_SUM
+            );
+            let status_byte =
+                ((MappedWordSlot::at_offset(self.layout.data_vpage, 2).load() >> 16) & 0xff) as u8;
+            assert_eq!(
+                IpcStatus::from_abi_byte(status_byte),
+                IpcStatus::EndpointClosed,
+                "Blocked EL0 server was not woken with EndpointClosed on session revocation"
+            );
+            self.reaction
+                .terminate(dom2, ExitReason::Normal(0), platform)
+                .expect("failed to terminate IPC server dom2");
+            self.stage = IpcProbeStage::Verified;
+            return;
+        }
+
+        let is_first_recv = self.stage == IpcProbeStage::AwaitingServerReceive
+            && payload.control().verb() == IpcVerb::Receive;
+        self.reaction.react(KernelEvent::Syscall(payload), platform);
+
+        if is_first_recv {
+            // Confirm Domain 1's TTBR0 mapping at envelope_vpage was automatically unmapped on Move:
+            platform
+                .apply(KernelIntent::ActivateDomain(dom1))
+                .expect("failed to inspect dom1 TTBR0 after Move");
+            assert!(
+                probe.el0_read().is_none(),
+                "Zero-copy CapTransfer::Move failed to unmap sender TTBR0 page"
+            );
+
+            // Map the newly delivered Exclusive PageCap (slot 3) into Server Domain 2 and resume dom2:
+            assert_eq!(
+                self.reaction.apply_memory(
+                    dom2,
+                    ProcessMemoryOp::MapSlot {
+                        slot: CapSlot::new(3),
+                        vpage: self.layout.envelope_vpage,
+                        access: PageAccess::ReadWrite,
+                    },
+                    platform,
+                ),
+                Ok(ProcessMemoryOutcome::Mapped(self.layout.envelope_frame))
+            );
+            platform
+                .apply(KernelIntent::ActivateDomain(dom2))
+                .expect("failed to reactivate dom2 after mapping moved envelope page");
+            self.stage = IpcProbeStage::AwaitingClientFinish;
+        }
+    }
+
+    fn on_page_fault(&mut self, fault: PageFaultRecord, _platform: &mut P) {
+        panic!("unexpected EL0 fault during unified IPC self-test: {fault}");
+    }
+
+    fn on_interrupt(&mut self, irq: IrqLine, platform: &mut P) {
+        platform
+            .apply(KernelIntent::AcknowledgeIrq(irq))
+            .expect("failed to acknowledge IRQ during IPC self-test");
+    }
+
+    fn on_timer_tick(&mut self, delta_ns: u64, platform: &mut P) {
+        self.reaction
+            .react(KernelEvent::TimerTick { delta_ns }, platform);
+    }
+}
+
+/// Live bare-metal `EL0 <-> EL0` unified IPC (`6` registers + zero-copy `Move`/`Freeze` +
+/// `RevocationEpoch` session revocation) hardware self-test.
+struct El0IpcProbe<'a> {
+    mmu: &'a mut LiveAarch64Mmu,
+    interrupts: &'a mut LiveInterrupts,
+    el0: &'a mut LiveEl0Bank,
+    traps: &'a mut LiveTrapChannel,
+}
+
+impl<'a> El0IpcProbe<'a> {
+    const fn new(
+        mmu: &'a mut LiveAarch64Mmu,
+        interrupts: &'a mut LiveInterrupts,
+        el0: &'a mut LiveEl0Bank,
+        traps: &'a mut LiveTrapChannel,
+    ) -> Self {
+        Self {
+            mmu,
+            interrupts,
+            el0,
+            traps,
+        }
+    }
+
+    fn verify(self, cpu: Aarch64Cpu) {
+        let code_vpage = VirtualPage::from_aligned(PROBE_USER_VPAGE).expect("aligned code VA");
+        let data_vpage = VirtualPage::from_aligned(PROBE_DATA_VPAGE).expect("aligned data VA");
+        let envelope_vpage =
+            VirtualPage::from_aligned(PROBE_OVER_QUOTA_VPAGE).expect("aligned envelope VA");
+        let mut pool = ContiguousFramePool::<1>::new(FreeRamWindow::new(16).span());
+
+        {
+            let mut platform = AsidCompensatedPlatform::new(Aarch64Platform::new(
+                cpu,
+                &mut *self.traps,
+                HardwareSubstrate::with_contexts(
+                    SealedKernelMmu::new(AliasGuardedMmu::<_, 32>::new(SafeAarch64Mmu::new(
+                        &mut *self.mmu,
+                    ))),
+                    StormGuardedIrqChip::new(
+                        IRQ_STORM_STREAK_LIMIT,
+                        SafeGicV2::<_, 16>::new(&mut self.interrupts.gic),
+                    ),
+                    SafeGenericTimer::new(&mut self.interrupts.timer),
+                    SafeAarch64ContextBank::new(&mut *self.el0),
+                ),
+            ));
+
+            let schedule = MinBudgetSchedule::new(
+                MIN_SCHED_SLICE,
+                SafeSchedule::new(
+                    MAX_KERNEL_DOMAINS,
+                    8,
+                    RUNTIME_SLICE_WINDOW,
+                    PROBE_TICK_CLAMP,
+                    RoundRobinSchedule::<8>::new(),
+                ),
+            );
+            let mut processes = SafeProcessSpace::new(
+                MAX_KERNEL_DOMAINS,
+                8,
+                ProcessTable::<_, _, 8, 8>::new(schedule, OwnedPageSpace::<_, 16>::new(&mut pool)),
+            );
+            let mut endpoints = SafeEndpointBank::new(16, 8, RendezvousEndpointBank::<8, 4>::new());
+
+            let endpoint = EndpointId::new(1);
+            let epoch0 = endpoints
+                .open_endpoint(endpoint)
+                .expect("failed to open IPC endpoint 1");
+
+            let dom1 = DomainId::new(1);
+            let dom2 = DomainId::new(2);
+            let quota = ProcessQuota::new(
+                PROBE_EL0_SLICE,
+                CpuQuota::unbounded(PROBE_CPU_PERIOD),
+                RamQuota::from_pages(4).expect("4-page RamQuota"),
+            )
+            .expect("valid IPC ProcessQuota");
+
+            let bp1 = ProcessBlueprint::new(
+                SandboxProfile::APPLICATION,
+                8,
+                ProcessSpec::new(
+                    TaskBootstrap::new(
+                        dom1,
+                        code_vpage.raw(),
+                        PROBE_USER_STACK_TOP,
+                        data_vpage.raw(),
+                    )
+                    .expect("valid dom1 bootstrap"),
+                    quota,
+                ),
+            );
+            let bp2 = ProcessBlueprint::new(
+                SandboxProfile::APPLICATION,
+                8,
+                ProcessSpec::new(
+                    TaskBootstrap::new(
+                        dom2,
+                        code_vpage.raw(),
+                        PROBE_USER_STACK_TOP,
+                        data_vpage.raw(),
+                    )
+                    .expect("valid dom2 bootstrap"),
+                    quota,
+                ),
+            );
+
+            // Spawn & load EL0 Client (dom1, slots 0..1) and EL0 Server (dom2, slots 0..1):
+            assert_eq!(
+                El0ProcessSeed::new(bp1, El0Program::IpcClient, code_vpage, data_vpage)
+                    .spawn_and_load(&mut processes, &mut platform),
+                ScheduleDecision::SwitchTo(dom1)
+            );
+            assert_eq!(
+                El0ProcessSeed::new(bp2, El0Program::IpcServer, code_vpage, data_vpage)
+                    .spawn_and_load(&mut processes, &mut platform),
+                ScheduleDecision::Unchanged(dom1)
+            );
+
+            let mut reaction =
+                IpcReaction::with_active(processes, endpoints, dom1, CoreReaction::new());
+
+            // Grant Bidirectional ChannelCaps at slot 2 in both dom1 and dom2:
+            assert_eq!(
+                reaction.apply_capability(
+                    ProcessCapOp::Grant {
+                        domain: dom1,
+                        cap: Capability::Channel(ChannelCap::with_epoch(
+                            endpoint,
+                            ChannelRights::Bidirectional,
+                            epoch0,
+                        )),
+                    },
+                    &mut platform,
+                ),
+                Ok(ProcessCapOutcome::Granted(CapSlot::new(2)))
+            );
+            assert_eq!(
+                reaction.apply_capability(
+                    ProcessCapOp::Grant {
+                        domain: dom2,
+                        cap: Capability::Channel(ChannelCap::with_epoch(
+                            endpoint,
+                            ChannelRights::Bidirectional,
+                            epoch0,
+                        )),
+                    },
+                    &mut platform,
+                ),
+                Ok(ProcessCapOutcome::Granted(CapSlot::new(2)))
+            );
+
+            // Allocate 4 KiB Exclusive envelope page at slot 3 in dom1:
+            let ProcessMemoryOutcome::Allocated(env_alloc) = reaction
+                .apply_memory(
+                    dom1,
+                    ProcessMemoryOp::AllocateAndMap {
+                        vpage: envelope_vpage,
+                        access: PageAccess::ReadWrite,
+                    },
+                    &mut platform,
+                )
+                .expect("failed to allocate IPC envelope page in dom1")
+            else {
+                unreachable!("AllocateAndMap yields Allocated");
+            };
+            assert_eq!(env_alloc.slot(), CapSlot::new(3));
+
+            platform
+                .apply(KernelIntent::ActivateDomain(dom1))
+                .expect("failed to activate dom1 before EL0 IPC trial");
+
+            let layout = IpcProbeLayout {
+                data_vpage,
+                envelope_vpage,
+                envelope_frame: env_alloc.frame(),
+            };
+            let mut target = IpcProbeTarget::new(&mut reaction, layout, endpoint);
+            for _ in 0..16 {
+                platform.next_event().deliver(&mut platform, &mut target);
+                if target.stage == IpcProbeStage::Verified {
+                    break;
+                }
+            }
+            assert_eq!(
+                target.stage,
+                IpcProbeStage::Verified,
+                "EL0 <-> EL0 unified IPC hardware probe did not reach Verified stage"
+            );
+
+            platform
+                .apply(KernelIntent::ActivateDomain(DomainId::KERNEL))
+                .expect("failed to restore KERNEL domain after IPC probe");
+        }
+
+        assert_eq!(
+            pool.available(),
+            16,
+            "EL0 unified IPC probe leaked physical RAM frames"
+        );
+    }
+}
+
+/// Decorator around [`El0Blueprint`] executing live bare-metal `EL0 <-> EL0` unified IPC
+/// (`Call`/`Receive`/`Reply` + zero-copy `Move`/`Freeze` + `RevocationEpoch` revocation) verification.
+pub struct VerifiedIpc<E> {
+    origin: E,
+}
+
+impl<E> VerifiedIpc<E> {
+    /// Code-free constructor wrapping `origin` with live `EL0` IPC hardware verification.
+    pub const fn new(origin: E) -> Self {
+        Self { origin }
+    }
+}
+
+impl<E: El0Blueprint> El0Blueprint for VerifiedIpc<E> {
+    fn initialize(
+        self,
+        console: &mut dyn Console,
+        cpu: Aarch64Cpu,
+        mmu: &mut LiveAarch64Mmu,
+        interrupts: &mut LiveInterrupts,
+        traps: &mut LiveTrapChannel,
+    ) -> LiveEl0Bank {
+        let mut live_el0 = self.origin.initialize(console, cpu, mmu, interrupts, traps);
+        El0IpcProbe::new(mmu, interrupts, &mut live_el0, traps).verify(cpu);
+        Scribe::new(TaggedConsole::new(console, "[IPC  ] ")).println(
+            "Self-test ok: 6-word EL0 Call/Reply + zero-copy Move unmap & Freeze share verified",
         );
         live_el0
     }

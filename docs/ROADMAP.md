@@ -34,7 +34,7 @@ Run isolated unprivileged (`EL0`) processes communicating strictly through capab
 
 - [x] Implement per-process unforgeable `CapTable` (`PageCap`, `ChannelCap`, `MmioCap`, `IrqCap`, `DmaCap`, `TimerCap`)
 - [x] Add preemptive scheduler, `EL0` context switching & per-process CPU/RAM quotas
-- [ ] Implement the single unified IPC syscall (`6 registers` + optional `CapTable` slot `move` / `freeze`)
+- [x] Implement the single unified IPC syscall (`6 registers` + optional `CapTable` slot `move` / `freeze`)
 - [ ] Create the `badger-abi` user-space crate (safe syscall wrappers & reusable 4 KiB envelope pages)
 - [ ] **Milestone:** Run two isolated `EL0` Rust processes exchanging register calls and zero-copy `move` pages
 

@@ -13,8 +13,12 @@ use crate::timer::TimerQuantum;
 /// Synchronization condition causing an isolated process to enter [`TaskState::Blocked`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockReason {
+    /// Waiting synchronously to transmit an IPC message on `EndpointId`.
+    IpcSend(EndpointId),
     /// Waiting synchronously to receive an IPC message on `EndpointId`.
     IpcRecv(EndpointId),
+    /// Waiting synchronously for a two-way `Call` reply on `EndpointId`.
+    IpcReply(EndpointId),
     /// Waiting for an unmasked peripheral interrupt asserted on `IrqLine`.
     IrqWait(IrqLine),
     /// Suspended voluntarily until the monotonic clock reaches `MonotonicClock`.
@@ -24,7 +28,9 @@ pub enum BlockReason {
 impl fmt::Display for BlockReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::IpcRecv(ep) => write!(f, "ipc({ep})"),
+            Self::IpcSend(ep) => write!(f, "ipc_send({ep})"),
+            Self::IpcRecv(ep) => write!(f, "ipc_recv({ep})"),
+            Self::IpcReply(ep) => write!(f, "ipc_reply({ep})"),
             Self::IrqWait(irq) => write!(f, "irq({})", irq.raw()),
             Self::SleepUntil(deadline) => write!(f, "sleep({deadline})"),
         }

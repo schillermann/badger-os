@@ -1,8 +1,9 @@
 use core::fmt;
 
 use crate::captable::{
-    AllocatedPageCap, ArrayCapTable, CapExchange, CapFault, CapTable, Capability, DomainCapPortal,
-    DomainRealm, PageRights, SafeCapTable, SandboxProfile, TransferOutcome,
+    AllocatedPageCap, ArrayCapTable, CapExchange, CapFault, CapTable, Capability, ChannelCap,
+    ChannelRights, DomainCapPortal, DomainRealm, PageRights, SafeCapTable, SandboxProfile,
+    TransferOutcome,
 };
 use crate::console::{Console, Scribe, TaggedConsole};
 use crate::domain::{
@@ -79,6 +80,13 @@ pub enum ProcessMemoryOp {
         vpage: VirtualPage,
         access: PageAccess,
     },
+    /// Maps an existing `PageCap` held at `slot` (such as a page received via zero-copy IPC `Move`
+    /// or `Freeze`) at `vpage` with `access`.
+    MapSlot {
+        slot: CapSlot,
+        vpage: VirtualPage,
+        access: PageAccess,
+    },
     /// Freezes `slot` (`Exclusive -> Frozen`) and remaps `vpage` with immutable `access`
     /// (`ReadExecute` for `EL0` `W^X` code or `ReadOnly` for read-only data).
     FreezeAndRemap {
@@ -86,6 +94,43 @@ pub enum ProcessMemoryOp {
         vpage: VirtualPage,
         access: PageAccess,
     },
+    /// Unmaps `vpage` from the process's user page table without revoking its `PageCap`.
+    Unmap { vpage: VirtualPage },
+}
+
+impl ProcessMemoryOp {
+    /// Verifies that this memory operation obeys Badger OS's `W^X` `Exclusive -> Frozen` lifecycle:
+    /// `AllocateAndMap` maps non-executable RAM, `MapSlot` maps non-MMIO RAM, and `FreezeAndRemap`
+    /// remaps strictly immutable (`ReadExecute` or `ReadOnly`) RAM.
+    pub const fn validate_wx_lifecycle(self) -> Result<(), ProcessFault> {
+        match self {
+            Self::AllocateAndMap {
+                access: PageAccess::ReadWrite | PageAccess::ReadOnly,
+                ..
+            }
+            | Self::MapSlot {
+                access: PageAccess::ReadWrite | PageAccess::ReadOnly | PageAccess::ReadExecute,
+                ..
+            }
+            | Self::FreezeAndRemap {
+                access: PageAccess::ReadExecute | PageAccess::ReadOnly,
+                ..
+            }
+            | Self::Unmap { .. } => Ok(()),
+            Self::AllocateAndMap {
+                access: PageAccess::ReadExecute | PageAccess::DeviceMmio,
+                ..
+            }
+            | Self::MapSlot {
+                access: PageAccess::DeviceMmio,
+                ..
+            }
+            | Self::FreezeAndRemap {
+                access: PageAccess::ReadWrite | PageAccess::DeviceMmio,
+                ..
+            } => Err(ProcessFault::Capability(CapFault::InsufficientRights)),
+        }
+    }
 }
 
 impl fmt::Display for ProcessMemoryOp {
@@ -94,6 +139,16 @@ impl fmt::Display for ProcessMemoryOp {
             Self::AllocateAndMap { vpage, access } => {
                 write!(f, "alloc_map(vpage={:#x}, {access})", vpage.raw())
             }
+            Self::MapSlot {
+                slot,
+                vpage,
+                access,
+            } => write!(
+                f,
+                "map_slot(slot={}, vpage={:#x}, {access})",
+                slot.index(),
+                vpage.raw()
+            ),
             Self::FreezeAndRemap {
                 slot,
                 vpage,
@@ -104,6 +159,7 @@ impl fmt::Display for ProcessMemoryOp {
                 slot.index(),
                 vpage.raw()
             ),
+            Self::Unmap { vpage } => write!(f, "unmap(vpage={:#x})", vpage.raw()),
         }
     }
 }
@@ -113,8 +169,12 @@ impl fmt::Display for ProcessMemoryOp {
 pub enum ProcessMemoryOutcome {
     /// Fresh `Exclusive` page allocated, granted into `slot`, and mapped into `TTBR0`.
     Allocated(AllocatedPageCap),
+    /// Existing `PageCap` mapped at physical `FrameAddress`.
+    Mapped(FrameAddress),
     /// Existing `PageCap` frozen into immutable `Frozen` state at physical `FrameAddress`.
     Frozen(FrameAddress),
+    /// Virtual page unmapped from `TTBR0`.
+    Unmapped,
 }
 
 /// Capability-table operation executed across [`ProcessSpace::apply_capability`].
@@ -122,7 +182,15 @@ pub enum ProcessMemoryOutcome {
 pub enum ProcessCapOp {
     /// Grants a non-page [`Capability`] into `domain`'s [`SafeCapTable`].
     Grant { domain: DomainId, cap: Capability },
-    /// Atomically transfers (`Move` or `Freeze`) a capability from `from` to `to`.
+    /// Verifies `channel_slot` in `domain` holds [`ChannelCap`] with `required` rights and pre-validates `transfer`.
+    AuthorizeChannel {
+        domain: DomainId,
+        channel_slot: CapSlot,
+        required: ChannelRights,
+        transfer: CapTransfer,
+    },
+    /// Atomically transfers (`Move` or `Freeze`) a capability from `from` to `to`, automatically
+    /// unmapping `Move`d pages or downgrading `Freeze`d pages to `ReadOnly` in `from`'s MMU realm.
     Transfer {
         from: DomainId,
         to: DomainId,
@@ -134,6 +202,17 @@ impl fmt::Display for ProcessCapOp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Grant { domain, cap } => write!(f, "grant(dom={}, {cap})", domain.raw()),
+            Self::AuthorizeChannel {
+                domain,
+                channel_slot,
+                required,
+                transfer,
+            } => write!(
+                f,
+                "auth_chan(dom={}, slot={}, {required}, {transfer})",
+                domain.raw(),
+                channel_slot.index()
+            ),
             Self::Transfer {
                 from,
                 to,
@@ -148,6 +227,8 @@ impl fmt::Display for ProcessCapOp {
 pub enum ProcessCapOutcome {
     /// Capability admitted at local [`CapSlot`].
     Granted(CapSlot),
+    /// Verified [`ChannelCap`] resolved for an IPC syscall.
+    AuthorizedChannel(ChannelCap),
     /// Cross-process capability transfer completed with [`TransferOutcome`].
     Transferred(TransferOutcome),
 }
@@ -244,8 +325,12 @@ pub trait ProcessSpace {
         platform: &mut H,
     ) -> Result<ProcessMemoryOutcome, ProcessFault>;
 
-    /// Executes `op` (`Grant` or cross-domain `Transfer`) across managed [`SafeCapTable`]s.
-    fn apply_capability(&mut self, op: ProcessCapOp) -> Result<ProcessCapOutcome, ProcessFault>;
+    /// Executes `op` (`Grant`, `AuthorizeChannel`, or cross-domain `Transfer`) on `platform`.
+    fn apply_capability<H: Platform>(
+        &mut self,
+        op: ProcessCapOp,
+        platform: &mut H,
+    ) -> Result<ProcessCapOutcome, ProcessFault>;
 
     /// Advances preemptive execution, transitions, ABI replies, or fault containment on `platform`.
     fn advance<H: Platform>(
@@ -273,8 +358,12 @@ impl<R: ProcessSpace + ?Sized> ProcessSpace for &mut R {
         (**self).apply_memory(domain, op, platform)
     }
 
-    fn apply_capability(&mut self, op: ProcessCapOp) -> Result<ProcessCapOutcome, ProcessFault> {
-        (**self).apply_capability(op)
+    fn apply_capability<H: Platform>(
+        &mut self,
+        op: ProcessCapOp,
+        platform: &mut H,
+    ) -> Result<ProcessCapOutcome, ProcessFault> {
+        (**self).apply_capability(op, platform)
     }
 
     fn advance<H: Platform>(
@@ -286,42 +375,129 @@ impl<R: ProcessSpace + ?Sized> ProcessSpace for &mut R {
     }
 }
 
+#[derive(Clone, Copy)]
+struct MappedPageEntry {
+    vpage: VirtualPage,
+    frame: FrameAddress,
+    access: PageAccess,
+}
+
+impl MappedPageEntry {
+    const PLACEHOLDER: Self = Self {
+        vpage: VirtualPage::NULL,
+        frame: FrameAddress::from_frame_index(0),
+        access: PageAccess::ReadOnly,
+    };
+
+    const fn new(vpage: VirtualPage, frame: FrameAddress, access: PageAccess) -> Self {
+        Self {
+            vpage,
+            frame,
+            access,
+        }
+    }
+}
+
 struct MappedPageSet<const MAX_PAGES: usize> {
-    pages: [VirtualPage; MAX_PAGES],
+    entries: [MappedPageEntry; MAX_PAGES],
     len: usize,
 }
 
 impl<const MAX_PAGES: usize> MappedPageSet<MAX_PAGES> {
     const fn new() -> Self {
         Self {
-            pages: [VirtualPage::NULL; MAX_PAGES],
+            entries: [MappedPageEntry::PLACEHOLDER; MAX_PAGES],
             len: 0,
         }
     }
 
-    fn contains(&self, page: VirtualPage) -> bool {
-        self.pages[..self.len].contains(&page)
+    fn index_of(&self, vpage: VirtualPage) -> Option<usize> {
+        self.entries[..self.len]
+            .iter()
+            .position(|entry| entry.vpage == vpage)
     }
 
-    fn record(&mut self, page: VirtualPage) -> Result<(), ProcessFault> {
-        if self.contains(page) {
+    fn has_vpage(&self, vpage: VirtualPage) -> bool {
+        self.index_of(vpage).is_some()
+    }
+
+    fn upsert(&mut self, entry: MappedPageEntry) -> Result<(), ProcessFault> {
+        if let Some(idx) = self.index_of(entry.vpage) {
+            self.entries[idx] = entry;
             return Ok(());
         }
         if self.len >= MAX_PAGES {
             return Err(ProcessFault::MappingLimitReached);
         }
-        self.pages[self.len] = page;
+        self.entries[self.len] = entry;
         self.len += 1;
         Ok(())
     }
 
-    fn pop_last(&mut self) -> Option<VirtualPage> {
+    fn remove_vpage(&mut self, vpage: VirtualPage) -> bool {
+        let Some(idx) = self.index_of(vpage) else {
+            return false;
+        };
+        self.len -= 1;
+        self.entries[idx] = self.entries[self.len];
+        true
+    }
+
+    fn pop_last(&mut self) -> Option<MappedPageEntry> {
         if self.len == 0 {
             None
         } else {
             self.len -= 1;
-            Some(self.pages[self.len])
+            Some(self.entries[self.len])
         }
+    }
+
+    fn unmap_frame_on<H: Platform>(
+        &mut self,
+        domain: DomainId,
+        frame: FrameAddress,
+        platform: &mut H,
+    ) -> Result<(), ProcessFault> {
+        let mut idx = 0;
+        while idx < self.len {
+            if self.entries[idx].frame == frame {
+                let vpage = self.entries[idx].vpage;
+                platform
+                    .apply(KernelIntent::UnmapPage {
+                        domain,
+                        page: vpage,
+                    })
+                    .map_err(ProcessFault::Platform)?;
+                self.len -= 1;
+                self.entries[idx] = self.entries[self.len];
+            } else {
+                idx += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn downgrade_writable_frame_on<H: Platform>(
+        &mut self,
+        domain: DomainId,
+        frame: FrameAddress,
+        platform: &mut H,
+    ) -> Result<(), ProcessFault> {
+        for idx in 0..self.len {
+            if self.entries[idx].frame == frame && self.entries[idx].access == PageAccess::ReadWrite
+            {
+                platform
+                    .apply(KernelIntent::MapPage {
+                        domain,
+                        page: self.entries[idx].vpage,
+                        frame,
+                        access: PageAccess::ReadOnly,
+                    })
+                    .map_err(ProcessFault::Platform)?;
+                self.entries[idx].access = PageAccess::ReadOnly;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -329,6 +505,20 @@ struct ProcessRecord<const MAX_CAPS: usize, const MAX_PAGES: usize> {
     domain: DomainId,
     caps: SafeCapTable<ArrayCapTable<MAX_CAPS>>,
     mapped: MappedPageSet<MAX_PAGES>,
+}
+
+impl<const MAX_CAPS: usize, const MAX_PAGES: usize> ProcessRecord<MAX_CAPS, MAX_PAGES> {
+    fn retains_frame(&self, frame: FrameAddress) -> bool {
+        let limit = MAX_CAPS.min(u16::MAX as usize) as u16;
+        for raw in 0..limit {
+            if let Ok(Capability::Page(page_cap)) = self.caps.resolve(CapSlot::new(raw)) {
+                if page_cap.frame() == frame {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 struct ProcessPair<'a, const MAX_CAPS: usize, const MAX_PAGES: usize> {
@@ -436,14 +626,26 @@ pub struct ProcessTable<
 impl<S, P, const MAX_PROCS: usize, const MAX_CAPS: usize, const MAX_PAGES: usize>
     ProcessTable<S, P, MAX_PROCS, MAX_CAPS, MAX_PAGES>
 {
-    /// Code-free constructor binding `schedule` and underlying [`PageSpace`] `raw_space`.
-    #[must_use]
-    pub const fn new(schedule: S, raw_space: P) -> Self {
+    const fn from_parts(
+        schedule: S,
+        space: ProcessQuotaPageSpace<P, MAX_PROCS>,
+        procs: ProcessSlotBank<MAX_PROCS, MAX_CAPS, MAX_PAGES>,
+    ) -> Self {
         Self {
             schedule,
-            space: ProcessQuotaPageSpace::new(raw_space),
-            procs: ProcessSlotBank::new(),
+            space,
+            procs,
         }
+    }
+
+    /// Secondary code-free constructor binding `schedule` and underlying [`PageSpace`] `raw_space`.
+    #[must_use]
+    pub const fn new(schedule: S, raw_space: P) -> Self {
+        Self::from_parts(
+            schedule,
+            ProcessQuotaPageSpace::new(raw_space),
+            ProcessSlotBank::new(),
+        )
     }
 }
 
@@ -461,11 +663,11 @@ impl<
         platform: &mut H,
     ) -> Result<(), ProcessFault> {
         let mut removed = self.procs.remove(domain)?;
-        while let Some(vpage) = removed.mapped.pop_last() {
+        while let Some(entry) = removed.mapped.pop_last() {
             platform
                 .apply(KernelIntent::UnmapPage {
                     domain,
-                    page: vpage,
+                    page: entry.vpage,
                 })
                 .map_err(ProcessFault::Platform)?;
         }
@@ -586,7 +788,7 @@ impl<
 
         match op {
             ProcessMemoryOp::AllocateAndMap { vpage, access } => {
-                if !proc_rec.mapped.contains(vpage) && proc_rec.mapped.len >= MAX_PAGES {
+                if !proc_rec.mapped.has_vpage(vpage) && proc_rec.mapped.len >= MAX_PAGES {
                     return Err(ProcessFault::MappingLimitReached);
                 }
                 let allocated = CapExchange::new(&mut self.space)
@@ -606,16 +808,39 @@ impl<
                 }
                 proc_rec
                     .mapped
-                    .record(vpage)
+                    .upsert(MappedPageEntry::new(vpage, allocated.frame(), access))
                     .expect("pre-checked mapping capacity");
                 Ok(ProcessMemoryOutcome::Allocated(allocated))
+            }
+            ProcessMemoryOp::MapSlot {
+                slot,
+                vpage,
+                access,
+            } => {
+                if !proc_rec.mapped.has_vpage(vpage) && proc_rec.mapped.len >= MAX_PAGES {
+                    return Err(ProcessFault::MappingLimitReached);
+                }
+                let Capability::Page(page_cap) = proc_rec
+                    .caps
+                    .resolve(slot)
+                    .map_err(ProcessFault::Capability)?
+                else {
+                    return Err(ProcessFault::Capability(CapFault::WrongCapabilityKind));
+                };
+                DomainCapPortal::new(domain, &proc_rec.caps, platform)
+                    .map_page_slot(slot, vpage, access)
+                    .map_err(ProcessFault::Capability)?;
+                proc_rec
+                    .mapped
+                    .upsert(MappedPageEntry::new(vpage, page_cap.frame(), access))?;
+                Ok(ProcessMemoryOutcome::Mapped(page_cap.frame()))
             }
             ProcessMemoryOp::FreezeAndRemap {
                 slot,
                 vpage,
                 access,
             } => {
-                if !proc_rec.mapped.contains(vpage) && proc_rec.mapped.len >= MAX_PAGES {
+                if !proc_rec.mapped.has_vpage(vpage) && proc_rec.mapped.len >= MAX_PAGES {
                     return Err(ProcessFault::MappingLimitReached);
                 }
                 let Capability::Page(page_cap) = proc_rec
@@ -642,13 +867,31 @@ impl<
                 DomainCapPortal::new(domain, &proc_rec.caps, platform)
                     .map_page_slot(slot, vpage, access)
                     .map_err(ProcessFault::Capability)?;
-                proc_rec.mapped.record(vpage)?;
+                proc_rec
+                    .mapped
+                    .upsert(MappedPageEntry::new(vpage, page_cap.frame(), access))?;
                 Ok(ProcessMemoryOutcome::Frozen(page_cap.frame()))
+            }
+            ProcessMemoryOp::Unmap { vpage } => {
+                if !proc_rec.mapped.remove_vpage(vpage) {
+                    return Err(ProcessFault::Platform(PlatformFault::NotMapped));
+                }
+                platform
+                    .apply(KernelIntent::UnmapPage {
+                        domain,
+                        page: vpage,
+                    })
+                    .map_err(ProcessFault::Platform)?;
+                Ok(ProcessMemoryOutcome::Unmapped)
             }
         }
     }
 
-    fn apply_capability(&mut self, op: ProcessCapOp) -> Result<ProcessCapOutcome, ProcessFault> {
+    fn apply_capability<H: Platform>(
+        &mut self,
+        op: ProcessCapOp,
+        platform: &mut H,
+    ) -> Result<ProcessCapOutcome, ProcessFault> {
         match op {
             ProcessCapOp::Grant { domain, cap } => {
                 if matches!(cap, Capability::Page(_)) {
@@ -661,12 +904,60 @@ impl<
                 let slot = proc_rec.caps.grant(cap).map_err(ProcessFault::Capability)?;
                 Ok(ProcessCapOutcome::Granted(slot))
             }
+            ProcessCapOp::AuthorizeChannel {
+                domain,
+                channel_slot,
+                required,
+                transfer,
+            } => {
+                let proc_rec = self
+                    .procs
+                    .get_mut(domain)
+                    .ok_or(ProcessFault::Schedule(ScheduleFault::UnknownDomain))?;
+                let Capability::Channel(ch) = proc_rec
+                    .caps
+                    .resolve(channel_slot)
+                    .map_err(ProcessFault::Capability)?
+                else {
+                    return Err(ProcessFault::Capability(CapFault::WrongCapabilityKind));
+                };
+                ch.verify_rights(required)
+                    .map_err(ProcessFault::Capability)?;
+                match transfer {
+                    CapTransfer::None => {}
+                    CapTransfer::Move(src_slot) => {
+                        let _ = proc_rec
+                            .caps
+                            .resolve(src_slot)
+                            .map_err(ProcessFault::Capability)?;
+                    }
+                    CapTransfer::Freeze(src_slot) => {
+                        let cap = proc_rec
+                            .caps
+                            .resolve(src_slot)
+                            .map_err(ProcessFault::Capability)?;
+                        if !matches!(cap, Capability::Page(_)) {
+                            return Err(ProcessFault::Capability(CapFault::FreezeUnsupported));
+                        }
+                    }
+                }
+                Ok(ProcessCapOutcome::AuthorizedChannel(ch))
+            }
             ProcessCapOp::Transfer {
                 from,
                 to,
                 directive,
             } => {
                 let pair = self.procs.pair_mut(from, to)?;
+                let inspected = match directive {
+                    CapTransfer::None => None,
+                    CapTransfer::Move(slot) | CapTransfer::Freeze(slot) => Some(
+                        pair.from
+                            .caps
+                            .resolve(slot)
+                            .map_err(ProcessFault::Capability)?,
+                    ),
+                };
                 let outcome = CapExchange::new(&mut self.space)
                     .transfer(
                         DomainRealm::new(from, &mut pair.from.caps),
@@ -674,6 +965,29 @@ impl<
                         directive,
                     )
                     .map_err(ProcessFault::Capability)?;
+
+                if let Some(Capability::Page(page_cap)) = inspected {
+                    match directive {
+                        CapTransfer::Move(_) => {
+                            if !pair.from.retains_frame(page_cap.frame()) {
+                                pair.from.mapped.unmap_frame_on(
+                                    from,
+                                    page_cap.frame(),
+                                    platform,
+                                )?;
+                            }
+                        }
+                        CapTransfer::Freeze(_) if page_cap.rights() == PageRights::Exclusive => {
+                            pair.from.mapped.downgrade_writable_frame_on(
+                                from,
+                                page_cap.frame(),
+                                platform,
+                            )?;
+                        }
+                        CapTransfer::Freeze(_) | CapTransfer::None => {}
+                    }
+                }
+
                 Ok(ProcessCapOutcome::Transferred(outcome))
             }
         }
@@ -776,15 +1090,21 @@ impl<R: ProcessSpace> ProcessSpace for BoundedProcessSpace<R> {
         self.origin.apply_memory(domain, op, platform)
     }
 
-    fn apply_capability(&mut self, op: ProcessCapOp) -> Result<ProcessCapOutcome, ProcessFault> {
+    fn apply_capability<H: Platform>(
+        &mut self,
+        op: ProcessCapOp,
+        platform: &mut H,
+    ) -> Result<ProcessCapOutcome, ProcessFault> {
         match op {
-            ProcessCapOp::Grant { domain, .. } => self.verify_user_domain(domain)?,
+            ProcessCapOp::Grant { domain, .. } | ProcessCapOp::AuthorizeChannel { domain, .. } => {
+                self.verify_user_domain(domain)?;
+            }
             ProcessCapOp::Transfer { from, to, .. } => {
                 self.verify_user_domain(from)?;
                 self.verify_user_domain(to)?;
             }
         }
-        self.origin.apply_capability(op)
+        self.origin.apply_capability(op, platform)
     }
 
     fn advance<H: Platform>(
@@ -848,8 +1168,12 @@ impl<R: ProcessSpace> ProcessSpace for CappedProcessSpace<R> {
         self.origin.apply_memory(domain, op, platform)
     }
 
-    fn apply_capability(&mut self, op: ProcessCapOp) -> Result<ProcessCapOutcome, ProcessFault> {
-        self.origin.apply_capability(op)
+    fn apply_capability<H: Platform>(
+        &mut self,
+        op: ProcessCapOp,
+        platform: &mut H,
+    ) -> Result<ProcessCapOutcome, ProcessFault> {
+        self.origin.apply_capability(op, platform)
     }
 
     fn advance<H: Platform>(
@@ -904,8 +1228,12 @@ impl<R: ProcessSpace> ProcessSpace for SealedProcessSpace<R> {
         self.origin.apply_memory(domain, op, platform)
     }
 
-    fn apply_capability(&mut self, op: ProcessCapOp) -> Result<ProcessCapOutcome, ProcessFault> {
-        self.origin.apply_capability(op)
+    fn apply_capability<H: Platform>(
+        &mut self,
+        op: ProcessCapOp,
+        platform: &mut H,
+    ) -> Result<ProcessCapOutcome, ProcessFault> {
+        self.origin.apply_capability(op, platform)
     }
 
     fn advance<H: Platform>(
@@ -951,8 +1279,12 @@ impl<R: ProcessSpace> ProcessSpace for CountedProcessSpace<'_, R> {
         self.origin.apply_memory(domain, op, platform)
     }
 
-    fn apply_capability(&mut self, op: ProcessCapOp) -> Result<ProcessCapOutcome, ProcessFault> {
-        self.origin.apply_capability(op)
+    fn apply_capability<H: Platform>(
+        &mut self,
+        op: ProcessCapOp,
+        platform: &mut H,
+    ) -> Result<ProcessCapOutcome, ProcessFault> {
+        self.origin.apply_capability(op, platform)
     }
 
     fn advance<H: Platform>(
@@ -1004,8 +1336,12 @@ impl<R: ProcessSpace, C: Console> ProcessSpace for TracedProcessSpace<R, C> {
         outcome
     }
 
-    fn apply_capability(&mut self, op: ProcessCapOp) -> Result<ProcessCapOutcome, ProcessFault> {
-        let outcome = self.origin.apply_capability(op);
+    fn apply_capability<H: Platform>(
+        &mut self,
+        op: ProcessCapOp,
+        platform: &mut H,
+    ) -> Result<ProcessCapOutcome, ProcessFault> {
+        let outcome = self.origin.apply_capability(op, platform);
         Scribe::new(TaggedConsole::new(&mut self.console, "[PROC ] "))
             .inscribe_line(format_args!("cap({op}) -> {outcome:?}"));
         outcome
@@ -1036,27 +1372,6 @@ impl<R> WxLifecycleProcessSpace<R> {
     pub const fn new(origin: R) -> Self {
         Self { origin }
     }
-
-    const fn validate_memory_op(op: ProcessMemoryOp) -> Result<(), ProcessFault> {
-        match op {
-            ProcessMemoryOp::AllocateAndMap {
-                access: PageAccess::ReadWrite | PageAccess::ReadOnly,
-                ..
-            }
-            | ProcessMemoryOp::FreezeAndRemap {
-                access: PageAccess::ReadExecute | PageAccess::ReadOnly,
-                ..
-            } => Ok(()),
-            ProcessMemoryOp::AllocateAndMap {
-                access: PageAccess::ReadExecute | PageAccess::DeviceMmio,
-                ..
-            }
-            | ProcessMemoryOp::FreezeAndRemap {
-                access: PageAccess::ReadWrite | PageAccess::DeviceMmio,
-                ..
-            } => Err(ProcessFault::Capability(CapFault::InsufficientRights)),
-        }
-    }
 }
 
 impl<R: ProcessSpace> ProcessSpace for WxLifecycleProcessSpace<R> {
@@ -1074,12 +1389,16 @@ impl<R: ProcessSpace> ProcessSpace for WxLifecycleProcessSpace<R> {
         op: ProcessMemoryOp,
         platform: &mut H,
     ) -> Result<ProcessMemoryOutcome, ProcessFault> {
-        Self::validate_memory_op(op)?;
+        op.validate_wx_lifecycle()?;
         self.origin.apply_memory(domain, op, platform)
     }
 
-    fn apply_capability(&mut self, op: ProcessCapOp) -> Result<ProcessCapOutcome, ProcessFault> {
-        self.origin.apply_capability(op)
+    fn apply_capability<H: Platform>(
+        &mut self,
+        op: ProcessCapOp,
+        platform: &mut H,
+    ) -> Result<ProcessCapOutcome, ProcessFault> {
+        self.origin.apply_capability(op, platform)
     }
 
     fn advance<H: Platform>(
@@ -1132,8 +1451,12 @@ impl<R: ProcessSpace> ProcessSpace for SafeProcessSpace<R> {
         self.inner.apply_memory(domain, op, platform)
     }
 
-    fn apply_capability(&mut self, op: ProcessCapOp) -> Result<ProcessCapOutcome, ProcessFault> {
-        self.inner.apply_capability(op)
+    fn apply_capability<H: Platform>(
+        &mut self,
+        op: ProcessCapOp,
+        platform: &mut H,
+    ) -> Result<ProcessCapOutcome, ProcessFault> {
+        self.inner.apply_capability(op, platform)
     }
 
     fn advance<H: Platform>(
@@ -1215,8 +1538,12 @@ impl<const MAX_PROCS: usize, const MAX_CAPS: usize, const MAX_FRAMES: usize> Pro
         self.inner.apply_memory(domain, op, platform)
     }
 
-    fn apply_capability(&mut self, op: ProcessCapOp) -> Result<ProcessCapOutcome, ProcessFault> {
-        self.inner.apply_capability(op)
+    fn apply_capability<H: Platform>(
+        &mut self,
+        op: ProcessCapOp,
+        platform: &mut H,
+    ) -> Result<ProcessCapOutcome, ProcessFault> {
+        self.inner.apply_capability(op, platform)
     }
 
     fn advance<H: Platform>(
@@ -1308,10 +1635,13 @@ mod tests {
             // PURE_COMPUTATION forbids TimerCap:
             let ten_ms = TimerQuantum::from_millis(10).unwrap();
             assert_eq!(
-                space.apply_capability(ProcessCapOp::Grant {
-                    domain: dom1,
-                    cap: Capability::Timer(TimerCap::new(TimerRights::ReadClock, ten_ms)),
-                }),
+                space.apply_capability(
+                    ProcessCapOp::Grant {
+                        domain: dom1,
+                        cap: Capability::Timer(TimerCap::new(TimerRights::ReadClock, ten_ms)),
+                    },
+                    &mut platform,
+                ),
                 Err(ProcessFault::Capability(CapFault::KindForbidden))
             );
 
@@ -1416,11 +1746,14 @@ mod tests {
 
             // Share dom1's Frozen code page into dom2:
             assert!(matches!(
-                space.apply_capability(ProcessCapOp::Transfer {
-                    from: dom1,
-                    to: dom2,
-                    directive: CapTransfer::Freeze(code_alloc.slot()),
-                }),
+                space.apply_capability(
+                    ProcessCapOp::Transfer {
+                        from: dom1,
+                        to: dom2,
+                        directive: CapTransfer::Freeze(code_alloc.slot()),
+                    },
+                    &mut platform,
+                ),
                 Ok(ProcessCapOutcome::Transferred(
                     TransferOutcome::Delivered { .. }
                 ))
@@ -1487,6 +1820,121 @@ mod tests {
                 &mut platform
             ),
             Ok(ScheduleDecision::SwitchTo(DomainId::new(1)))
+        );
+    }
+
+    #[test]
+    fn cross_process_page_move_unmaps_sender_and_freeze_downgrades_writable_pte() {
+        let caps = HardwareCapabilities::new(
+            AsidSupport::Hardware { bits: 16 },
+            IommuSupport::Absent,
+            PacSupport::Absent,
+        );
+        let raw_plat = FkPlatform::<4, 32>::new("aarch64", "EL1", caps);
+        let mut platform = crate::platform::CheckedMmuPlatform::<_, 16>::new(raw_plat);
+        let span = FrameSpan::new(FrameAddress::from_aligned(0x6000_0000).unwrap(), 4);
+        let mut space = SafeProcessSpace::new(8, 4, FkProcessSpace::<4, 8, 4>::new(span));
+
+        let dom1 = DomainId::new(1);
+        let dom2 = DomainId::new(2);
+        space
+            .spawn(
+                sample_blueprint(1, SandboxProfile::APPLICATION, 2),
+                &mut platform,
+            )
+            .unwrap();
+        space
+            .spawn(
+                sample_blueprint(2, SandboxProfile::APPLICATION, 2),
+                &mut platform,
+            )
+            .unwrap();
+
+        let vpage_a = VirtualPage::from_aligned(0x0080_0000).unwrap();
+        let vpage_b = VirtualPage::from_aligned(0x0080_1000).unwrap();
+
+        // 1. Move of Exclusive page automatically unmaps dom1's ReadWrite mapping so dom2 can map ReadWrite:
+        let ProcessMemoryOutcome::Allocated(move_alloc) = space
+            .apply_memory(
+                dom1,
+                ProcessMemoryOp::AllocateAndMap {
+                    vpage: vpage_a,
+                    access: PageAccess::ReadWrite,
+                },
+                &mut platform,
+            )
+            .unwrap()
+        else {
+            panic!("expected Allocated");
+        };
+        let ProcessCapOutcome::Transferred(TransferOutcome::Delivered {
+            receiver_slot: dom2_moved_slot,
+        }) = space
+            .apply_capability(
+                ProcessCapOp::Transfer {
+                    from: dom1,
+                    to: dom2,
+                    directive: CapTransfer::Move(move_alloc.slot()),
+                },
+                &mut platform,
+            )
+            .unwrap()
+        else {
+            panic!("expected Delivered");
+        };
+        assert_eq!(
+            space.apply_memory(
+                dom2,
+                ProcessMemoryOp::MapSlot {
+                    slot: dom2_moved_slot,
+                    vpage: vpage_a,
+                    access: PageAccess::ReadWrite,
+                },
+                &mut platform,
+            ),
+            Ok(ProcessMemoryOutcome::Mapped(move_alloc.frame()))
+        );
+
+        // 2. Freeze of Exclusive ReadWrite page automatically downgrades dom1 to ReadOnly so dom2 maps ReadOnly:
+        let ProcessMemoryOutcome::Allocated(freeze_alloc) = space
+            .apply_memory(
+                dom1,
+                ProcessMemoryOp::AllocateAndMap {
+                    vpage: vpage_b,
+                    access: PageAccess::ReadWrite,
+                },
+                &mut platform,
+            )
+            .unwrap()
+        else {
+            panic!("expected Allocated");
+        };
+        let ProcessCapOutcome::Transferred(TransferOutcome::Delivered {
+            receiver_slot: dom2_frozen_slot,
+        }) = space
+            .apply_capability(
+                ProcessCapOp::Transfer {
+                    from: dom1,
+                    to: dom2,
+                    directive: CapTransfer::Freeze(freeze_alloc.slot()),
+                },
+                &mut platform,
+            )
+            .unwrap()
+        else {
+            panic!("expected Delivered");
+        };
+        assert_eq!(
+            space.apply_memory(
+                dom2,
+                ProcessMemoryOp::MapSlot {
+                    slot: dom2_frozen_slot,
+                    vpage: vpage_b,
+                    access: PageAccess::ReadOnly,
+                },
+                &mut platform,
+            ),
+            Ok(ProcessMemoryOutcome::Mapped(freeze_alloc.frame()))
         );
     }
 }

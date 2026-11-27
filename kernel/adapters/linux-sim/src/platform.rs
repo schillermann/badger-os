@@ -597,4 +597,153 @@ mod tests {
             .unwrap();
         assert!(sim.mapping_at(dom3, vpage).is_none());
     }
+
+    #[test]
+    fn linux_sim_unified_ipc_routes_six_word_rpc_and_unmaps_moved_page_from_sender() {
+        use badger_core::{
+            CapSlot, CapTransfer, Capability, ChannelCap, ChannelRights, CoreReaction, EndpointId,
+            FkProcessSpace, IpcReaction, IpcVerb, ProcessCapOp, ProcessCapOutcome,
+            ProcessMemoryOutcome, Reaction, RendezvousEndpointBank, SafeEndpointBank,
+            SyscallPayload,
+        };
+
+        let mut sim = LinuxSimPlatform::new();
+        let ten_ms = TimerQuantum::from_millis(10).unwrap();
+        let fifty_ms = TimerQuantum::from_millis(50).unwrap();
+        let quota = ProcessQuota::new(
+            ten_ms,
+            CpuQuota::unbounded(fifty_ms),
+            RamQuota::from_pages(4).unwrap(),
+        )
+        .unwrap();
+
+        let span = FrameSpan::new(FrameAddress::from_aligned(0x7000_0000).unwrap(), 4);
+        let processes = SafeProcessSpace::new(16, 4, FkProcessSpace::<4, 8, 4>::new(span));
+        let endpoints = SafeEndpointBank::new(8, 4, RendezvousEndpointBank::<4, 4>::new());
+        let mut ipc = IpcReaction::new(processes, endpoints, CoreReaction::new());
+
+        let ep = EndpointId::new(1);
+        let epoch = ipc.open_endpoint(ep).unwrap();
+
+        let dom1 = DomainId::new(1);
+        let dom2 = DomainId::new(2);
+        let vpage = VirtualPage::from_aligned(0x0090_0000).unwrap();
+
+        ipc.spawn(
+            ProcessBlueprint::new(
+                SandboxProfile::APPLICATION,
+                8,
+                ProcessSpec::new(
+                    TaskBootstrap::new(dom1, 0x40_0000, 0x40_2000, 1).unwrap(),
+                    quota,
+                ),
+            ),
+            &mut sim,
+        )
+        .unwrap();
+        ipc.spawn(
+            ProcessBlueprint::new(
+                SandboxProfile::APPLICATION,
+                8,
+                ProcessSpec::new(
+                    TaskBootstrap::new(dom2, 0x40_0000, 0x40_2000, 2).unwrap(),
+                    quota,
+                ),
+            ),
+            &mut sim,
+        )
+        .unwrap();
+
+        let ProcessCapOutcome::Granted(ch1) = ipc
+            .apply_capability(
+                ProcessCapOp::Grant {
+                    domain: dom1,
+                    cap: Capability::Channel(ChannelCap::with_epoch(
+                        ep,
+                        ChannelRights::Bidirectional,
+                        epoch,
+                    )),
+                },
+                &mut sim,
+            )
+            .unwrap()
+        else {
+            panic!("expected Granted");
+        };
+        let ProcessCapOutcome::Granted(ch2) = ipc
+            .apply_capability(
+                ProcessCapOp::Grant {
+                    domain: dom2,
+                    cap: Capability::Channel(ChannelCap::with_epoch(
+                        ep,
+                        ChannelRights::Bidirectional,
+                        epoch,
+                    )),
+                },
+                &mut sim,
+            )
+            .unwrap()
+        else {
+            panic!("expected Granted");
+        };
+
+        let ProcessMemoryOutcome::Allocated(env_page) = ipc
+            .apply_memory(
+                dom1,
+                ProcessMemoryOp::AllocateAndMap {
+                    vpage,
+                    access: PageAccess::ReadWrite,
+                },
+                &mut sim,
+            )
+            .unwrap()
+        else {
+            panic!("expected Allocated");
+        };
+        assert!(sim.mapping_at(dom1, vpage).is_some());
+
+        // Enqueue dom1's Call + Move(env_page) and dom2's Receive into LinuxSimPlatform's per-domain trap queues:
+        sim.enqueue_domain_trap(
+            dom1,
+            KernelEvent::Syscall(SyscallPayload::ipc_request(
+                IpcVerb::Call,
+                ch1,
+                [1, 2, 3, 4, 5, 6],
+                CapTransfer::Move(env_page.slot()),
+            )),
+        );
+        sim.enqueue_domain_trap(
+            dom2,
+            KernelEvent::Syscall(SyscallPayload::ipc_request(
+                IpcVerb::Receive,
+                ch2,
+                [0; 6],
+                CapTransfer::None,
+            )),
+        );
+
+        // Step 1: dom1 calls -> blocks and activates dom2:
+        let ev1 = sim.next_event();
+        ipc.react(ev1, &mut sim);
+        assert_eq!(sim.active_domain(), dom2);
+
+        // Step 2: dom2 receives -> unmaps dom1's page automatically and delivers slot 1 to dom2!
+        let ev2 = sim.next_event();
+        ipc.react(ev2, &mut sim);
+        assert!(
+            sim.mapping_at(dom1, vpage).is_none(),
+            "LinuxSimPlatform confirmed sender's moved page was unmapped"
+        );
+        ipc.apply_memory(
+            dom2,
+            ProcessMemoryOp::MapSlot {
+                slot: CapSlot::new(1),
+                vpage,
+                access: PageAccess::ReadWrite,
+            },
+            &mut sim,
+        )
+        .unwrap();
+        assert!(sim.mapping_at(dom2, vpage).is_some());
+    }
 }

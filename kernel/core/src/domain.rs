@@ -224,6 +224,18 @@ pub enum CapTransfer {
     Freeze(CapSlot),
 }
 
+impl CapTransfer {
+    /// Projects this transfer mode onto `target_slot` (such as the newly granted slot in a receiver's `CapTable`).
+    #[must_use]
+    pub const fn rebound(self, target_slot: CapSlot) -> Self {
+        match self {
+            Self::None => Self::None,
+            Self::Move(_) => Self::Move(target_slot),
+            Self::Freeze(_) => Self::Freeze(target_slot),
+        }
+    }
+}
+
 impl fmt::Display for CapTransfer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -234,27 +246,276 @@ impl fmt::Display for CapTransfer {
     }
 }
 
-/// Unified Badger OS IPC syscall payload: 6 register words (48 bytes) + [`CapTransfer`].
+/// Operation selector encoded in `x6[15:8]` (`a6[15:8]` on RISC-V) of the single unified IPC syscall.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SyscallPayload {
-    words: [u64; 6],
+pub enum IpcVerb {
+    /// Raw / bootstrap kernel probe or direct reply image (`0`).
+    Raw,
+    /// Synchronous blocking send onto `channel` with optional [`CapTransfer`] (`1`).
+    Send,
+    /// Synchronous blocking receive from `channel` (`2`).
+    Receive,
+    /// Atomic synchronous two-way RPC (`Send` + suspend awaiting `Reply` on `channel`) (`3`).
+    Call,
+    /// Non-blocking send returning [`IpcStatus::WouldBlock`] if no receiver is waiting (`4`).
+    TrySend,
+    /// Non-blocking receive returning [`IpcStatus::WouldBlock`] if no message is waiting (`5`).
+    TryReceive,
+    /// Synchronous server reply waking the earliest pending [`Self::Call`] origin on `channel` (`6`).
+    Reply,
+    /// Unrecognized ABI verb byte supplied by untrusted user registers.
+    Unknown(u8),
+}
+
+impl IpcVerb {
+    /// Encodes this verb into its 8-bit register representation.
+    #[must_use]
+    pub const fn to_abi_byte(self) -> u8 {
+        match self {
+            Self::Raw => 0,
+            Self::Send => 1,
+            Self::Receive => 2,
+            Self::Call => 3,
+            Self::TrySend => 4,
+            Self::TryReceive => 5,
+            Self::Reply => 6,
+            Self::Unknown(code) => code,
+        }
+    }
+
+    /// Decodes an 8-bit register byte into an [`IpcVerb`] without panicking.
+    #[must_use]
+    pub const fn from_abi_byte(raw: u8) -> Self {
+        match raw {
+            0 => Self::Raw,
+            1 => Self::Send,
+            2 => Self::Receive,
+            3 => Self::Call,
+            4 => Self::TrySend,
+            5 => Self::TryReceive,
+            6 => Self::Reply,
+            other => Self::Unknown(other),
+        }
+    }
+}
+
+impl fmt::Display for IpcVerb {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Raw => f.write_str("raw"),
+            Self::Send => f.write_str("send"),
+            Self::Receive => f.write_str("recv"),
+            Self::Call => f.write_str("call"),
+            Self::TrySend => f.write_str("try_send"),
+            Self::TryReceive => f.write_str("try_recv"),
+            Self::Reply => f.write_str("reply"),
+            Self::Unknown(code) => write!(f, "unknown({code:#x})"),
+        }
+    }
+}
+
+/// Outcome status encoded in `x6[23:16]` (`a6[23:16]` on RISC-V) when the kernel imbues an IPC result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IpcStatus {
+    /// Message (and optional [`CapTransfer`] into receiver slot) delivered cleanly (`0`).
+    Delivered,
+    /// Non-blocking `TrySend` / `TryReceive` had no ready rendezvous partner (`1`).
+    WouldBlock,
+    /// Specified `channel` or `CapTransfer` slot failed `CapTable` authorization (`2`).
+    InvalidCapability,
+    /// Target endpoint is closed, its [`crate::RevocationEpoch`] was bumped, or partner exited (`3`).
+    EndpointClosed,
+    /// Destination `CapTable` or `RamQuota` rejected the attached [`CapTransfer`] (`4`).
+    TransferRejected,
+    /// Unrecognized [`IpcVerb`] or illegal protocol operation (`5`).
+    InvalidVerb,
+}
+
+impl IpcStatus {
+    /// Encodes this status into its 8-bit register representation.
+    #[must_use]
+    pub const fn to_abi_byte(self) -> u8 {
+        match self {
+            Self::Delivered => 0,
+            Self::WouldBlock => 1,
+            Self::InvalidCapability => 2,
+            Self::EndpointClosed => 3,
+            Self::TransferRejected => 4,
+            Self::InvalidVerb => 5,
+        }
+    }
+
+    /// Decodes an 8-bit register byte into an [`IpcStatus`].
+    #[must_use]
+    pub const fn from_abi_byte(raw: u8) -> Self {
+        match raw {
+            0 => Self::Delivered,
+            1 => Self::WouldBlock,
+            2 => Self::InvalidCapability,
+            3 => Self::EndpointClosed,
+            4 => Self::TransferRejected,
+            _ => Self::InvalidVerb,
+        }
+    }
+}
+
+impl fmt::Display for IpcStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Delivered => f.write_str("delivered"),
+            Self::WouldBlock => f.write_str("would_block"),
+            Self::InvalidCapability => f.write_str("invalid_cap"),
+            Self::EndpointClosed => f.write_str("endpoint_closed"),
+            Self::TransferRejected => f.write_str("transfer_rejected"),
+            Self::InvalidVerb => f.write_str("invalid_verb"),
+        }
+    }
+}
+
+/// Cohesive IPC control descriptor carried in `x6..x7` (`a6..a7` on RISC-V) alongside the 6 payload words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IpcControl {
+    verb: IpcVerb,
+    status: IpcStatus,
+    channel: CapSlot,
     transfer: CapTransfer,
 }
 
+impl IpcControl {
+    /// Primary code-free constructor binding `verb`, `status`, `channel`, and `transfer`.
+    #[must_use]
+    pub const fn new(
+        verb: IpcVerb,
+        status: IpcStatus,
+        channel: CapSlot,
+        transfer: CapTransfer,
+    ) -> Self {
+        Self {
+            verb,
+            status,
+            channel,
+            transfer,
+        }
+    }
+
+    /// Secondary constructor for raw / legacy payloads (`Raw`, `Delivered`, `slot 0`).
+    #[must_use]
+    pub const fn raw(transfer: CapTransfer) -> Self {
+        Self::new(
+            IpcVerb::Raw,
+            IpcStatus::Delivered,
+            CapSlot::new(0),
+            transfer,
+        )
+    }
+
+    /// Secondary constructor for an outbound `EL0 -> EL1` unified IPC request on `channel`.
+    #[must_use]
+    pub const fn request(verb: IpcVerb, channel: CapSlot, transfer: CapTransfer) -> Self {
+        Self::new(verb, IpcStatus::Delivered, channel, transfer)
+    }
+
+    /// Secondary constructor for a successful `EL1 -> EL0` IPC delivery (`delivered` holds receiver's slot).
+    #[must_use]
+    pub const fn delivery(delivered: CapTransfer) -> Self {
+        Self::new(
+            IpcVerb::Raw,
+            IpcStatus::Delivered,
+            CapSlot::new(0),
+            delivered,
+        )
+    }
+
+    /// Secondary constructor for a failed `EL1 -> EL0` IPC syscall carrying `status`.
+    #[must_use]
+    pub const fn error(status: IpcStatus) -> Self {
+        Self::new(IpcVerb::Raw, status, CapSlot::new(0), CapTransfer::None)
+    }
+
+    /// Returns the requested [`IpcVerb`].
+    #[must_use]
+    pub const fn verb(self) -> IpcVerb {
+        self.verb
+    }
+
+    /// Returns the [`IpcStatus`] code.
+    #[must_use]
+    pub const fn status(self) -> IpcStatus {
+        self.status
+    }
+
+    /// Returns the target `ChannelCap` [`CapSlot`] in the caller's `CapTable`.
+    #[must_use]
+    pub const fn channel(self) -> CapSlot {
+        self.channel
+    }
+
+    /// Returns the optional [`CapTransfer`] directive (or delivered slot on reception).
+    #[must_use]
+    pub const fn transfer(self) -> CapTransfer {
+        self.transfer
+    }
+}
+
+/// Unified Badger OS IPC syscall payload: 6 register words (`48` bytes) + [`IpcControl`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SyscallPayload {
+    words: [u64; 6],
+    control: IpcControl,
+}
+
 impl SyscallPayload {
-    /// Constructs a 6-word IPC syscall payload with an optional capability transfer.
+    /// Primary code-free constructor binding `words` and `control`.
+    #[must_use]
+    pub const fn with_control(words: [u64; 6], control: IpcControl) -> Self {
+        Self { words, control }
+    }
+
+    /// Secondary constructor preserving raw 6-word + [`CapTransfer`] construction.
+    #[must_use]
     pub const fn new(words: [u64; 6], transfer: CapTransfer) -> Self {
-        Self { words, transfer }
+        Self::with_control(words, IpcControl::raw(transfer))
+    }
+
+    /// Secondary constructor building a unified IPC request (`Send`, `Receive`, `Call`, `Reply`, etc.).
+    #[must_use]
+    pub const fn ipc_request(
+        verb: IpcVerb,
+        channel: CapSlot,
+        words: [u64; 6],
+        transfer: CapTransfer,
+    ) -> Self {
+        Self::with_control(words, IpcControl::request(verb, channel, transfer))
+    }
+
+    /// Secondary constructor building an `EL1 -> EL0` delivered IPC message image.
+    #[must_use]
+    pub const fn ipc_delivery(words: [u64; 6], delivered: CapTransfer) -> Self {
+        Self::with_control(words, IpcControl::delivery(delivered))
+    }
+
+    /// Secondary constructor building an `EL1 -> EL0` IPC status error reply with scrubbed words.
+    #[must_use]
+    pub const fn ipc_error(status: IpcStatus) -> Self {
+        Self::with_control([0; 6], IpcControl::error(status))
     }
 
     /// Returns the 6 fixed register words (`48` bytes).
+    #[must_use]
     pub const fn words(&self) -> &[u64; 6] {
         &self.words
     }
 
-    /// Returns the requested capability slot transfer directive.
+    /// Returns the requested or delivered capability slot transfer directive.
+    #[must_use]
     pub const fn transfer(&self) -> CapTransfer {
-        self.transfer
+        self.control.transfer()
+    }
+
+    /// Returns the full [`IpcControl`] header (`verb`, `status`, `channel`, and `transfer`).
+    #[must_use]
+    pub const fn control(&self) -> IpcControl {
+        self.control
     }
 }
 
@@ -307,5 +568,34 @@ mod tests {
         let mut near_max = MonotonicClock::from_nanos(u64::MAX - 5);
         near_max.advance(20);
         assert_eq!(near_max.nanos(), u64::MAX);
+    }
+
+    #[test]
+    fn unified_ipc_control_and_syscall_payload_preserve_abi_round_trips() {
+        for raw in [0_u8, 1, 2, 3, 4, 5, 6, 0xfe] {
+            let verb = IpcVerb::from_abi_byte(raw);
+            assert_eq!(verb.to_abi_byte(), raw);
+        }
+        for status in [
+            IpcStatus::Delivered,
+            IpcStatus::WouldBlock,
+            IpcStatus::InvalidCapability,
+            IpcStatus::EndpointClosed,
+            IpcStatus::TransferRejected,
+            IpcStatus::InvalidVerb,
+        ] {
+            assert_eq!(IpcStatus::from_abi_byte(status.to_abi_byte()), status);
+        }
+
+        let req = SyscallPayload::ipc_request(
+            IpcVerb::Call,
+            CapSlot::new(4),
+            [10, 20, 30, 40, 50, 60],
+            CapTransfer::Move(CapSlot::new(9)),
+        );
+        assert_eq!(req.control().verb(), IpcVerb::Call);
+        assert_eq!(req.control().channel(), CapSlot::new(4));
+        assert_eq!(req.transfer(), CapTransfer::Move(CapSlot::new(9)));
+        assert_eq!(req.control().status(), IpcStatus::Delivered);
     }
 }

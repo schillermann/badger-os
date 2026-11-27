@@ -23,7 +23,7 @@ use badger_core::{BannerKernel, EternalSystem, TimerQuantum};
 
 use crate::boot::{
     Aarch64BootKernel, Aarch64HardwareKernel, ExecutionStage, InterruptStage, PanicHalt,
-    VerifiedEl0, VerifiedGic, VerifiedMmu, VerifiedTimer, VerifiedVectors,
+    VerifiedEl0, VerifiedGic, VerifiedIpc, VerifiedMmu, VerifiedTimer, VerifiedVectors,
 };
 use crate::context::UnarmedEl0Bank;
 use crate::cpu::Aarch64Cpu;
@@ -204,7 +204,10 @@ pub extern "C" fn kernel_main() -> ! {
                         VerifiedTimer::new(UnarmedGenericTimer::new()),
                         KERNEL_TICK_QUANTUM,
                     ),
-                    ExecutionStage::new(Aarch64Cpu::new(), VerifiedEl0::new(UnarmedEl0Bank::new())),
+                    ExecutionStage::new(
+                        Aarch64Cpu::new(),
+                        VerifiedIpc::new(VerifiedEl0::new(UnarmedEl0Bank::new())),
+                    ),
                 ),
             ),
         ),

@@ -87,6 +87,9 @@ impl BootTranscript {
             && text.contains(
                 "[SCHED] Self-test ok: EL0 preemption, ASID context switch, CPU/RAM quotas & TimerCap trap verified\r\n",
             )
+            && text.contains(
+                "[IPC  ] Self-test ok: 6-word EL0 Call/Reply + zero-copy Move unmap & Freeze share verified\r\n",
+            )
             && text.contains("[CPU ] Architecture aarch64 active in EL1\r\n")
             && text.contains("[CAPS] ASID: 16-bit hardware")
             && text.contains("[OK  ] Kernel up and running (idle loop).\r\n")
@@ -312,6 +315,9 @@ mod tests {
         );
         transcript.append(
             b"[SCHED] Self-test ok: EL0 preemption, ASID context switch, CPU/RAM quotas & TimerCap trap verified\r\n",
+        );
+        transcript.append(
+            b"[IPC  ] Self-test ok: 6-word EL0 Call/Reply + zero-copy Move unmap & Freeze share verified\r\n",
         );
         transcript.append(b"[CPU ] Architecture aarch64 active in EL1\r\n");
         transcript.append(b"[CAPS] ASID: 16-bit hardware | IOMMU: absent\r\n");

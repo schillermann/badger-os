@@ -5,10 +5,13 @@
 //!
 //! Designed in strict *Elegant Objects* style:
 //! - Hardware-inversion contracts [`Platform`], [`Mmu`], [`IrqChip`], [`Timer`], [`CapTable`],
-//!   [`ContextBank`], [`Schedule`], [`ProcessSpace`], and [`EventSource`] (pure domain nouns
-//!   without `-er` suffixes) with normalized [`KernelEvent`] inputs, [`HardwareCapabilities`]
-//!   security-policy derivation, [`HardwareSubstrate`], [`CapExchange`], [`DomainCapMmu`],
-//!   [`ProcessTable`], and [`KernelIntent`] commands
+//!   [`ContextBank`], [`Schedule`], [`ProcessSpace`], [`EndpointBank`], and [`EventSource`] (pure
+//!   domain nouns without `-er` suffixes) with normalized [`KernelEvent`] inputs,
+//!   [`HardwareCapabilities`] security-policy derivation, [`HardwareSubstrate`], [`CapExchange`],
+//!   [`DomainCapMmu`], [`ProcessTable`], [`IpcPortal`], and [`KernelIntent`] commands
+//! - Unified single-primitive IPC ([`SyscallPayload`], [`IpcControl`], [`IpcVerb`], [`IpcStatus`],
+//!   [`RendezvousEndpointBank`], [`IpcPortal`], [`IpcReaction`]) delivering `6` register words +
+//!   atomic zero-copy [`CapTransfer::Move`] / [`CapTransfer::Freeze`] capability handoffs
 //! - Preemptive task scheduling ([`RoundRobinSchedule`], [`ProcessSpec`], [`TaskBootstrap`],
 //!   [`ScheduleDecision`], [`FaultOutcome`]) and per-process CPU/RAM resource quotas
 //!   ([`ProcessQuota`], [`CpuQuota`], [`RamQuota`], [`CpuAccount`], [`ProcessQuotaPageSpace`])
@@ -35,6 +38,8 @@
 //!   [`SealedSchedule`], [`CountedSchedule`], [`TracedSchedule`], [`ScheduledReaction`],
 //!   [`BoundedProcessSpace`], [`CappedProcessSpace`], [`WxLifecycleProcessSpace`],
 //!   [`SealedProcessSpace`], [`CountedProcessSpace`], [`TracedProcessSpace`],
+//!   [`BoundedEndpointBank`], [`CappedEndpointBank`], [`EpochGuardedEndpointBank`],
+//!   [`SealedEndpointBank`], [`CountedEndpointBank`], [`TracedEndpointBank`], [`IpcReaction`],
 //!   [`SlotBoundedCapTable`], [`QuotaCapTable`], [`KindFilteredCapTable`],
 //!   [`FrozenOnlyCapTable`], [`RevocableCapTable`], [`SealedCapTable`],
 //!   [`CountedCapTable`], [`TracedCapTable`],
@@ -47,10 +52,11 @@
 //!   [`CappedConsole`], [`MirroredConsole`], [`BannerKernel`], [`LoggedKernel`],
 //!   [`CountedKernel`], [`CountedLiveKernel`]) and **Envelopes** ([`SafeSerialConsole`],
 //!   [`CoreReaction`], [`BoundedPageSpace`], [`SafeMmu`], [`SafeIrqChip`], [`SafeTimer`],
-//!   [`SafeCapTable`], [`SafeContextBank`], [`SafeSchedule`], [`SafeProcessSpace`])
+//!   [`SafeCapTable`], [`SafeContextBank`], [`SafeSchedule`], [`SafeProcessSpace`],
+//!   [`SafeEndpointBank`])
 //! - First-class fail-fast fakes ([`FkPlatform`], [`FkMmu`], [`FkIrqChip`], [`FkTimer`],
-//!   [`FkCapTable`], [`FkContextBank`], [`FkSchedule`], [`FkProcessSpace`], [`FkFramePool`],
-//!   [`FkConsole`]).
+//!   [`FkCapTable`], [`FkContextBank`], [`FkSchedule`], [`FkProcessSpace`], [`FkEndpointBank`],
+//!   [`FkFramePool`], [`FkConsole`]).
 
 pub mod capabilities;
 pub mod captable;
@@ -59,6 +65,7 @@ pub mod context;
 pub mod domain;
 pub mod event;
 pub mod frame;
+pub mod ipc;
 pub mod irq;
 pub mod kernel;
 pub mod mmu;
@@ -92,8 +99,8 @@ pub use context::{
     TracedContextBank,
 };
 pub use domain::{
-    CapSlot, CapTransfer, DomainId, FrameAddress, IrqLine, MonotonicClock, PageAccess,
-    SyscallPayload, VirtualPage,
+    CapSlot, CapTransfer, DomainId, FrameAddress, IpcControl, IpcStatus, IpcVerb, IrqLine,
+    MonotonicClock, PageAccess, SyscallPayload, VirtualPage,
 };
 pub use event::{
     AccessAttempt, CappedEventSource, EventQueue, EventSource, EventTarget, FaultKind,
@@ -102,6 +109,12 @@ pub use event::{
 pub use frame::{
     ContiguousFramePool, FkFramePool, FrameFault, FramePool, FrameSpan, QuarantinedFramePool,
     QuotaFramePool, ReservedFramePool, TracedFramePool,
+};
+pub use ipc::{
+    BoundedEndpointBank, CappedEndpointBank, CountedEndpointBank, DisplacedDomains, EndpointBank,
+    EndpointOrder, EpochGuardedEndpointBank, ExchangePair, FkEndpointBank, IpcFault, IpcPortal,
+    IpcReaction, OriginDisposition, RendezvousDirective, RendezvousEndpointBank, SafeEndpointBank,
+    SealedEndpointBank, TargetDisposition, TracedEndpointBank, MAX_DISPLACED_DOMAINS,
 };
 pub use irq::{
     BoundedIrqChip, DisciplinedIrqChip, FkIrqChip, IrqChip, IrqFault, SafeIrqChip,

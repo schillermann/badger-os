@@ -3,7 +3,8 @@
 use core::fmt;
 
 use badger_core::{
-    AccessAttempt, CapSlot, CapTransfer, FaultKind, KernelEvent, PageFaultRecord, SyscallPayload,
+    AccessAttempt, CapSlot, CapTransfer, FaultKind, IpcControl, IpcStatus, IpcVerb, KernelEvent,
+    PageFaultRecord, SyscallPayload,
 };
 
 /// ARMv8-A `ESR_EL1.EC` (`bits [31:26]`) exception class classification.
@@ -69,12 +70,21 @@ impl EncodedAbi {
     }
 
     pub(crate) const fn from_payload(payload: SyscallPayload) -> Self {
-        let (kind, slot) = match payload.transfer() {
-            CapTransfer::None => (0, 0),
-            CapTransfer::Move(cap) => (1, cap.index() as u64),
-            CapTransfer::Freeze(cap) => (2, cap.index() as u64),
+        let ctl = payload.control();
+        let transfer_kind: u64 = match ctl.transfer() {
+            CapTransfer::None => 0,
+            CapTransfer::Move(_) => 1,
+            CapTransfer::Freeze(_) => 2,
         };
-        Self::from_parts(*payload.words(), kind, slot)
+        let transfer_slot: u64 = match ctl.transfer() {
+            CapTransfer::None => 0,
+            CapTransfer::Move(cap) | CapTransfer::Freeze(cap) => cap.index() as u64,
+        };
+        let reg_x6 = transfer_kind
+            | ((ctl.verb().to_abi_byte() as u64) << 8)
+            | ((ctl.status().to_abi_byte() as u64) << 16);
+        let reg_x7 = transfer_slot | ((ctl.channel().index() as u64) << 16);
+        Self::from_parts(*payload.words(), reg_x6, reg_x7)
     }
 
     pub(crate) fn imbue_into(self, regs: &mut [u64; 31]) {
@@ -113,13 +123,16 @@ impl<'a> SyscallRegisters<'a> {
     pub(crate) const fn to_payload(self) -> SyscallPayload {
         let r = self.0;
         let words = [r[0], r[1], r[2], r[3], r[4], r[5]];
-        let slot = CapSlot::new(r[7] as u16);
+        let transfer_slot = CapSlot::new((r[7] & 0xffff) as u16);
+        let channel_slot = CapSlot::new(((r[7] >> 16) & 0xffff) as u16);
         let transfer = match r[6] & 0x3 {
-            1 => CapTransfer::Move(slot),
-            2 => CapTransfer::Freeze(slot),
+            1 => CapTransfer::Move(transfer_slot),
+            2 => CapTransfer::Freeze(transfer_slot),
             _ => CapTransfer::None,
         };
-        SyscallPayload::new(words, transfer)
+        let verb = IpcVerb::from_abi_byte(((r[6] >> 8) & 0xff) as u8);
+        let status = IpcStatus::from_abi_byte(((r[6] >> 16) & 0xff) as u8);
+        SyscallPayload::with_control(words, IpcControl::new(verb, status, channel_slot, transfer))
     }
 }
 

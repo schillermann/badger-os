@@ -561,6 +561,118 @@ __el0_timer_trap_start:
     mrs     x0, cntpct_el0
     udf     #0
 __el0_timer_trap_end:
+
+    // 4. Unified IPC `EL0` client writing a 64-bit magic payload into its `Exclusive` envelope page
+    //    `[x0 + 0x1000]`, invoking synchronous 6-word `Call` + zero-copy `CapTransfer::Move(slot 3)`
+    //    on `ChannelCap` `slot 2`, storing the server's `Reply` + `Freeze` slot into `[x0, #0..24]`,
+    //    and emitting completion sentinel `0x7777`:
+    .balign 16
+    .global __el0_ipc_client_start
+    .global __el0_ipc_client_end
+__el0_ipc_client_start:
+    mov     x28, x0
+    add     x27, x28, #0x1000
+    movz    x9,  #0x0001
+    movk    x9,  #0xcafe, lsl #16
+    movk    x9,  #0xbad6, lsl #32
+    str     x9,  [x27, #0]
+
+    mov     x0, #0x10
+    mov     x1, #0x20
+    mov     x2, #0x30
+    mov     x3, #0x40
+    mov     x4, #0x50
+    mov     x5, #0x60
+    movz    x6, #0x0301
+    movz    x7, #0x0003
+    movk    x7, #0x0002, lsl #16
+    svc     #0
+
+    str     x0, [x28, #0]
+    str     x1, [x28, #8]
+    str     x6, [x28, #16]
+    str     x7, [x28, #24]
+
+    movz    x0, #0x7777
+    mov     x1, #0
+    mov     x2, #0
+    mov     x3, #0
+    mov     x4, #0
+    mov     x5, #0
+    mov     x6, #0
+    mov     x7, #0
+    svc     #0
+1:
+    b       1b
+__el0_ipc_client_end:
+
+    // 5. Unified IPC `EL0` server receiving a 6-word + `Move`d envelope page on `ChannelCap` `slot 2`,
+    //    summing all 6 register words, mutating the zero-copy envelope page in `EL0`, replying via
+    //    `IpcVerb::Reply` + `CapTransfer::Freeze`, and then parking in `Receive` to verify live
+    //    `RevocationEpoch` `EndpointClosed` wakeup:
+    .balign 16
+    .global __el0_ipc_server_start
+    .global __el0_ipc_server_end
+__el0_ipc_server_start:
+    mov     x28, x0
+    add     x27, x28, #0x1000
+
+    mov     x0, #0
+    mov     x1, #0
+    mov     x2, #0
+    mov     x3, #0
+    mov     x4, #0
+    mov     x5, #0
+    movz    x6, #0x0200
+    movz    x7, #0x0002, lsl #16
+    svc     #0
+
+    add     x10, x0, x1
+    add     x10, x10, x2
+    add     x10, x10, x3
+    add     x10, x10, x4
+    add     x10, x10, x5
+    str     x10, [x28, #0]
+    str     x7,  [x28, #8]
+
+    ldr     x11, [x27, #0]
+    add     x11, x11, #0x99
+    str     x11, [x27, #0]
+
+    mov     x0, x10
+    mov     x1, x11
+    mov     x2, #0xaa
+    mov     x3, #0xbb
+    mov     x4, #0xcc
+    mov     x5, #0xdd
+    movz    x6, #0x0602
+    and     x7, x7, #0xffff
+    movk    x7, #0x0002, lsl #16
+    svc     #0
+
+    mov     x0, #0
+    mov     x1, #0
+    mov     x2, #0
+    mov     x3, #0
+    mov     x4, #0
+    mov     x5, #0
+    movz    x6, #0x0200
+    movz    x7, #0x0002, lsl #16
+    svc     #0
+
+    str     x6, [x28, #16]
+    movz    x0, #0x8888
+    mov     x1, #0
+    mov     x2, #0
+    mov     x3, #0
+    mov     x4, #0
+    mov     x5, #0
+    mov     x6, #0
+    mov     x7, #0
+    svc     #0
+1:
+    b       1b
+__el0_ipc_server_end:
 "#
 );
 
@@ -571,6 +683,10 @@ extern "C" {
     static __el0_syscall_task_end: u8;
     static __el0_timer_trap_start: u8;
     static __el0_timer_trap_end: u8;
+    static __el0_ipc_client_start: u8;
+    static __el0_ipc_client_end: u8;
+    static __el0_ipc_server_start: u8;
+    static __el0_ipc_server_end: u8;
 }
 
 /// Self-contained position-independent `EL0` machine-code image for live hardware bring-up probes.
@@ -582,31 +698,48 @@ pub enum El0Program {
     SyscallTask,
     /// `PURE_COMPUTATION` probe attempting `mrs x0, cntpct_el0` without `TimerCap`.
     TimerTrapProbe,
+    /// `EL0` IPC client invoking 6-word `Call` + zero-copy `CapTransfer::Move` and verifying `Freeze` reply.
+    IpcClient,
+    /// `EL0` IPC server receiving `Move`d page, mutating in place, replying with `Freeze`, and testing revocation.
+    IpcServer,
+}
+
+struct ProgramBounds {
+    start: usize,
+    end: usize,
 }
 
 impl El0Program {
     fn bytes(self) -> &'static [u8] {
-        let (start, end) = match self {
-            Self::ComputeLoop => (
-                core::ptr::addr_of!(__el0_compute_loop_start) as usize,
-                core::ptr::addr_of!(__el0_compute_loop_end) as usize,
-            ),
-            Self::SyscallTask => (
-                core::ptr::addr_of!(__el0_syscall_task_start) as usize,
-                core::ptr::addr_of!(__el0_syscall_task_end) as usize,
-            ),
-            Self::TimerTrapProbe => (
-                core::ptr::addr_of!(__el0_timer_trap_start) as usize,
-                core::ptr::addr_of!(__el0_timer_trap_end) as usize,
-            ),
+        let bounds = match self {
+            Self::ComputeLoop => ProgramBounds {
+                start: core::ptr::addr_of!(__el0_compute_loop_start) as usize,
+                end: core::ptr::addr_of!(__el0_compute_loop_end) as usize,
+            },
+            Self::SyscallTask => ProgramBounds {
+                start: core::ptr::addr_of!(__el0_syscall_task_start) as usize,
+                end: core::ptr::addr_of!(__el0_syscall_task_end) as usize,
+            },
+            Self::TimerTrapProbe => ProgramBounds {
+                start: core::ptr::addr_of!(__el0_timer_trap_start) as usize,
+                end: core::ptr::addr_of!(__el0_timer_trap_end) as usize,
+            },
+            Self::IpcClient => ProgramBounds {
+                start: core::ptr::addr_of!(__el0_ipc_client_start) as usize,
+                end: core::ptr::addr_of!(__el0_ipc_client_end) as usize,
+            },
+            Self::IpcServer => ProgramBounds {
+                start: core::ptr::addr_of!(__el0_ipc_server_start) as usize,
+                end: core::ptr::addr_of!(__el0_ipc_server_end) as usize,
+            },
         };
-        let len = end.saturating_sub(start);
+        let len = bounds.end.saturating_sub(bounds.start);
         assert!(
             len > 0 && len <= PAGE_BYTES,
             "El0Program image must fit inside one 4 KiB page"
         );
         // SAFETY: `[start..end)` spans immutable linker-emitted `.rodata.el0_programs` bytes.
-        unsafe { core::slice::from_raw_parts(start as *const u8, len) }
+        unsafe { core::slice::from_raw_parts(bounds.start as *const u8, len) }
     }
 
     /// Zeroes `vpage`, copies this `EL0` program's machine instructions into `vpage`, cleans the
