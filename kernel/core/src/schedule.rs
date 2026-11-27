@@ -194,7 +194,7 @@ impl FaultOutcome {
         self,
         platform: &mut P,
     ) -> Result<DomainId, PlatformFault> {
-        let _ = platform.apply(KernelIntent::RetireTask(self.culprit));
+        platform.apply(KernelIntent::RetireTask(self.culprit))?;
         self.decision.enact(platform)?;
         Ok(self.culprit)
     }
@@ -422,13 +422,15 @@ impl<const MAX_TASKS: usize> RoundRobinSchedule<MAX_TASKS> {
         }
     }
 
-    /// Returns the current [`TaskState`] of `domain`, if admitted.
+    /// Returns the current [`TaskState`] of `domain`, if admitted (unit-test inspection).
+    #[cfg(test)]
     #[must_use]
     pub fn state_of(&self, domain: DomainId) -> Option<TaskState> {
         self.tasks.get(domain).map(|rec| rec.lifecycle.state)
     }
 
-    /// Returns cumulative CPU nanoseconds consumed by `domain`, if admitted.
+    /// Returns cumulative CPU nanoseconds consumed by `domain`, if admitted (unit-test inspection).
+    #[cfg(test)]
     #[must_use]
     pub fn cpu_nanos_of(&self, domain: DomainId) -> Option<u64> {
         self.tasks.get(domain).map(|rec| rec.account.total_nanos())
@@ -1204,6 +1206,16 @@ impl<P: Platform, S: Schedule> EventTarget<P> for ScheduleDispatch<'_, S> {
     }
 }
 
+/// Combined failure returned by [`ScheduledReaction::spawn_on`], preserving both architectural
+/// [`PlatformFault`]s and [`ScheduleFault`]s without lossy error flattening.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpawnFault {
+    /// Hardware [`Platform`] rejected `SpawnTask`, `ActivateDomain`, or rollback `RetireTask`.
+    Platform(PlatformFault),
+    /// [`Schedule`] rejected task admission.
+    Schedule(ScheduleFault),
+}
+
 /// [`Reaction`] decorator driving preemptive [`Schedule`] context switches on [`KernelEvent::TimerTick`]
 /// and containing unprivileged user crashes on [`KernelEvent::PageFault`] without panicking the kernel.
 ///
@@ -1227,20 +1239,20 @@ impl<S: Schedule, R> ScheduledReaction<S, R> {
         &mut self,
         spec: ProcessSpec,
         platform: &mut P,
-    ) -> Result<ScheduleDecision, ScheduleFault> {
+    ) -> Result<ScheduleDecision, SpawnFault> {
         platform
             .apply(KernelIntent::SpawnTask(spec.bootstrap()))
-            .map_err(|_| ScheduleFault::InvalidDomain)?;
+            .map_err(SpawnFault::Platform)?;
         match self.schedule.admit(spec) {
             Ok(decision) => {
-                decision
-                    .enact(platform)
-                    .map_err(|_| ScheduleFault::InvalidDomain)?;
+                decision.enact(platform).map_err(SpawnFault::Platform)?;
                 Ok(decision)
             }
             Err(sched_fault) => {
-                let _ = platform.apply(KernelIntent::RetireTask(spec.domain()));
-                Err(sched_fault)
+                platform
+                    .apply(KernelIntent::RetireTask(spec.domain()))
+                    .map_err(SpawnFault::Platform)?;
+                Err(SpawnFault::Schedule(sched_fault))
             }
         }
     }

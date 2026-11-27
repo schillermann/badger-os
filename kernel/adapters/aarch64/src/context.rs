@@ -11,7 +11,7 @@ use badger_core::{
 use crate::boot::LiveInterrupts;
 use crate::cpu::Aarch64Cpu;
 use crate::mmu::{AddressProbe, LiveAarch64Mmu};
-use crate::syndrome::{SyscallRegisters, TrapSyndrome};
+use crate::syndrome::{EncodedAbi, TrapSyndrome};
 use crate::vectors::{record_el0_irq_trap, LiveTrapChannel, VectorSlot};
 
 const MAX_EL0_DOMAINS: usize = 64;
@@ -140,19 +140,19 @@ impl El0ArchState {
         simd: El0SimdState::SCRUBBED,
     };
 
-    fn seeded_from(bootstrap: TaskBootstrap) -> Result<Self, ContextFault> {
+    fn seed_into(&mut self, bootstrap: TaskBootstrap) -> Result<(), ContextFault> {
         let pc = bootstrap.entry_pc();
         let sp = bootstrap.stack_top();
         if (pc & AARCH64_INSN_ALIGN_MASK) != 0 || pc >= USER_VA_LIMIT || sp > USER_VA_LIMIT {
             return Err(ContextFault::InvalidBootstrap);
         }
 
-        let mut arch = Self::SCRUBBED;
-        arch.gprs.regs[0] = bootstrap.arg0();
-        arch.gprs.sp_el0 = sp;
-        arch.control.elr = pc;
-        arch.control.spsr = El0Pstate::INITIAL.raw();
-        Ok(arch)
+        *self = Self::SCRUBBED;
+        self.gprs.regs[0] = bootstrap.arg0();
+        self.gprs.sp_el0 = sp;
+        self.control.elr = pc;
+        self.control.spsr = El0Pstate::INITIAL.raw();
+        Ok(())
     }
 
     fn sanitize_for_entry(&mut self) {
@@ -169,6 +169,27 @@ impl El0ArchState {
     }
 }
 
+/// Cohesive resolved arena slot index and 64-bit occupancy mask, avoiding anonymous tuples.
+#[derive(Clone, Copy)]
+struct DomainSlotBit {
+    index: usize,
+    mask: u64,
+}
+
+impl DomainSlotBit {
+    const fn resolve(domain: DomainId) -> Result<Self, ContextFault> {
+        let index = domain.raw() as usize;
+        if index >= MAX_EL0_DOMAINS {
+            Err(ContextFault::InvalidDomain)
+        } else {
+            Ok(Self {
+                index,
+                mask: 1_u64 << index,
+            })
+        }
+    }
+}
+
 /// Encapsulated `.bss` slice pairing a 64-domain occupancy bitmask with its `El0ArchState` frames
 /// so unspawned `El0ArchState` slots can never be accessed (*No Temporal Coupling*).
 struct ClaimedContextArena {
@@ -177,13 +198,9 @@ struct ClaimedContextArena {
 }
 
 impl ClaimedContextArena {
-    fn slot_mask(domain: DomainId) -> Result<(usize, u64), ContextFault> {
-        let idx = usize::from(domain.raw());
-        if idx >= MAX_EL0_DOMAINS {
-            Err(ContextFault::InvalidDomain)
-        } else {
-            Ok((idx, 1_u64 << idx))
-        }
+    fn verify_selectable(&self, domain: DomainId) -> Result<(), ContextFault> {
+        let _ = self.spawned_bits;
+        DomainSlotBit::resolve(domain).map(|_| ())
     }
 
     fn allocate(&mut self, bootstrap: TaskBootstrap) -> Result<(), ContextFault> {
@@ -191,12 +208,12 @@ impl ClaimedContextArena {
         if domain == DomainId::KERNEL {
             return Err(ContextFault::KernelDomainForbidden);
         }
-        let (idx, bit) = Self::slot_mask(domain)?;
-        if (self.spawned_bits & bit) != 0 {
+        let slot = DomainSlotBit::resolve(domain)?;
+        if (self.spawned_bits & slot.mask) != 0 {
             return Err(ContextFault::AlreadySpawned);
         }
-        self.frames[idx] = El0ArchState::seeded_from(bootstrap)?;
-        self.spawned_bits |= bit;
+        self.frames[slot.index].seed_into(bootstrap)?;
+        self.spawned_bits |= slot.mask;
         Ok(())
     }
 
@@ -204,23 +221,23 @@ impl ClaimedContextArena {
         if domain == DomainId::KERNEL {
             return Err(ContextFault::KernelDomainForbidden);
         }
-        let (idx, bit) = Self::slot_mask(domain)?;
-        if (self.spawned_bits & bit) == 0 {
+        let slot = DomainSlotBit::resolve(domain)?;
+        if (self.spawned_bits & slot.mask) == 0 {
             return Err(ContextFault::NotSpawned);
         }
-        Ok(&mut self.frames[idx])
+        Ok(&mut self.frames[slot.index])
     }
 
     fn release(&mut self, domain: DomainId) -> Result<(), ContextFault> {
         if domain == DomainId::KERNEL {
             return Err(ContextFault::KernelDomainForbidden);
         }
-        let (idx, bit) = Self::slot_mask(domain)?;
-        if (self.spawned_bits & bit) == 0 {
+        let slot = DomainSlotBit::resolve(domain)?;
+        if (self.spawned_bits & slot.mask) == 0 {
             return Err(ContextFault::NotSpawned);
         }
-        self.frames[idx] = El0ArchState::SCRUBBED;
-        self.spawned_bits &= !bit;
+        self.frames[slot.index] = El0ArchState::SCRUBBED;
+        self.spawned_bits &= !slot.mask;
         Ok(())
     }
 }
@@ -280,7 +297,7 @@ impl ContextBank for LiveEl0Bank {
     }
 
     fn select(&mut self, domain: DomainId) -> Result<(), ContextFault> {
-        let _ = ClaimedContextArena::slot_mask(domain)?;
+        self.arena.verify_selectable(domain)?;
         self.active = domain;
         Ok(())
     }
@@ -291,7 +308,7 @@ impl ContextBank for LiveEl0Bank {
         payload: SyscallPayload,
     ) -> Result<(), ContextFault> {
         let arch = self.arena.occupied_mut(domain)?;
-        SyscallRegisters::write_into(payload, &mut arch.gprs.regs);
+        EncodedAbi::from_payload(payload).imbue_into(&mut arch.gprs.regs);
         Ok(())
     }
 

@@ -50,6 +50,57 @@ impl FaultStatusCode {
     }
 }
 
+/// Encoded AArch64 `x0..x7` register image of a [`SyscallPayload`], eliminating static
+/// register-packing procedures and deduplicating `LiveEl0Bank` and `SvcProbe`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EncodedAbi {
+    words: [u64; 6],
+    reg_x6: u64,
+    reg_x7: u64,
+}
+
+impl EncodedAbi {
+    const fn from_parts(words: [u64; 6], reg_x6: u64, reg_x7: u64) -> Self {
+        Self {
+            words,
+            reg_x6,
+            reg_x7,
+        }
+    }
+
+    pub(crate) const fn from_payload(payload: SyscallPayload) -> Self {
+        let (kind, slot) = match payload.transfer() {
+            CapTransfer::None => (0, 0),
+            CapTransfer::Move(cap) => (1, cap.index() as u64),
+            CapTransfer::Freeze(cap) => (2, cap.index() as u64),
+        };
+        Self::from_parts(*payload.words(), kind, slot)
+    }
+
+    pub(crate) fn imbue_into(self, regs: &mut [u64; 31]) {
+        regs[0] = self.words[0];
+        regs[1] = self.words[1];
+        regs[2] = self.words[2];
+        regs[3] = self.words[3];
+        regs[4] = self.words[4];
+        regs[5] = self.words[5];
+        regs[6] = self.reg_x6;
+        regs[7] = self.reg_x7;
+    }
+
+    pub(crate) const fn words(&self) -> &[u64; 6] {
+        &self.words
+    }
+
+    pub(crate) const fn reg_x6(self) -> u64 {
+        self.reg_x6
+    }
+
+    pub(crate) const fn reg_x7(self) -> u64 {
+        self.reg_x7
+    }
+}
+
 /// Badger OS AArch64 unified IPC register ABI view over `x0..x7`.
 #[derive(Clone, Copy)]
 pub(crate) struct SyscallRegisters<'a>(&'a [u64; 31]);
@@ -63,30 +114,12 @@ impl<'a> SyscallRegisters<'a> {
         let r = self.0;
         let words = [r[0], r[1], r[2], r[3], r[4], r[5]];
         let slot = CapSlot::new(r[7] as u16);
-        let transfer = match r[6] {
+        let transfer = match r[6] & 0x3 {
             1 => CapTransfer::Move(slot),
             2 => CapTransfer::Freeze(slot),
             _ => CapTransfer::None,
         };
         SyscallPayload::new(words, transfer)
-    }
-
-    /// Encodes `payload` into `regs[0..8]` (`x0..x7`) using Badger OS's AArch64 IPC register ABI.
-    pub(crate) fn write_into(payload: SyscallPayload, regs: &mut [u64; 31]) {
-        let words = payload.words();
-        regs[0] = words[0];
-        regs[1] = words[1];
-        regs[2] = words[2];
-        regs[3] = words[3];
-        regs[4] = words[4];
-        regs[5] = words[5];
-        let (kind, slot): (u64, u64) = match payload.transfer() {
-            CapTransfer::None => (0, 0),
-            CapTransfer::Move(cap) => (1, u64::from(cap.index())),
-            CapTransfer::Freeze(cap) => (2, u64::from(cap.index())),
-        };
-        regs[6] = kind;
-        regs[7] = slot;
     }
 }
 

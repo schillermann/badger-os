@@ -830,14 +830,14 @@ impl<P: Platform, R: ProcessSpace> EventTarget<P> for TimerLockdownTarget<'_, R>
     fn on_page_fault(&mut self, fault: PageFaultRecord, platform: &mut P) {
         assert_eq!(fault.address(), self.expected_pc);
         assert_eq!(fault.kind(), FaultKind::PrivilegeViolation);
-        let AdvanceOutcome::FaultContained { culprit, .. } = self
+        let AdvanceOutcome::FaultContained(outcome) = self
             .space
             .advance(ProcessStep::ContainFault(fault), platform)
             .expect("failed to contain EL0 TimerCap privilege violation")
         else {
-            unreachable!("ContainFault yields FaultContained");
+            unreachable!("ContainFault while EL0 task active yields FaultContained");
         };
-        self.contained = culprit;
+        self.contained = Some(outcome.culprit());
     }
 
     fn on_interrupt(&mut self, irq: IrqLine, platform: &mut P) {

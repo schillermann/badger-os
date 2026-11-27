@@ -33,8 +33,8 @@
 //!   [`SealedContextBank`], [`CountedContextBank`], [`TracedContextBank`],
 //!   [`BoundedSchedule`], [`MinBudgetSchedule`], [`CappedTaskSchedule`], [`ClampedTickSchedule`],
 //!   [`SealedSchedule`], [`CountedSchedule`], [`TracedSchedule`], [`ScheduledReaction`],
-//!   [`BoundedProcessSpace`], [`CappedProcessSpace`], [`SealedProcessSpace`],
-//!   [`CountedProcessSpace`], [`TracedProcessSpace`],
+//!   [`BoundedProcessSpace`], [`CappedProcessSpace`], [`WxLifecycleProcessSpace`],
+//!   [`SealedProcessSpace`], [`CountedProcessSpace`], [`TracedProcessSpace`],
 //!   [`SlotBoundedCapTable`], [`QuotaCapTable`], [`KindFilteredCapTable`],
 //!   [`FrozenOnlyCapTable`], [`RevocableCapTable`], [`SealedCapTable`],
 //!   [`CountedCapTable`], [`TracedCapTable`],
@@ -127,7 +127,7 @@ pub use process::{
     AdvanceOutcome, BoundedProcessSpace, CappedProcessSpace, CountedProcessSpace, FkProcessSpace,
     ProcessBlueprint, ProcessCapOp, ProcessCapOutcome, ProcessFault, ProcessMemoryOp,
     ProcessMemoryOutcome, ProcessSpace, ProcessStep, ProcessTable, SafeProcessSpace,
-    SealedProcessSpace, TracedProcessSpace,
+    SealedProcessSpace, TracedProcessSpace, WxLifecycleProcessSpace,
 };
 pub use quota::{
     CpuAccount, CpuQuota, ProcessQuota, ProcessQuotaPageSpace, QuotaFault, RamQuota, SliceVerdict,
@@ -140,7 +140,7 @@ pub use schedule::{
     BlockReason, BoundedSchedule, CappedTaskSchedule, ClampedTickSchedule, CountedSchedule,
     ExitReason, FaultOutcome, FkSchedule, MinBudgetSchedule, ProcessSpec, QuantumWindow,
     RoundRobinSchedule, SafeSchedule, Schedule, ScheduleDecision, ScheduleFault, ScheduledReaction,
-    SealedSchedule, TaskState, TaskTransition, TracedSchedule,
+    SealedSchedule, SpawnFault, TaskState, TaskTransition, TracedSchedule,
 };
 pub use timer::{
     ArmState, BoundedQuantumTimer, ClampedDeltaTimer, ComparatorSchedule, CountedTimer,

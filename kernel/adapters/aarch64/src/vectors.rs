@@ -4,11 +4,10 @@ use core::fmt;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use badger_core::{
-    CapTransfer, Console, EventQueue, EventSource, KernelEvent, Scribe, SyscallPayload,
-    TaggedConsole,
+    Console, EventQueue, EventSource, KernelEvent, Scribe, SyscallPayload, TaggedConsole,
 };
 
-use crate::syndrome::{ExceptionClass, TrapSyndrome};
+use crate::syndrome::{EncodedAbi, ExceptionClass, TrapSyndrome};
 
 /// `SPSR_EL1.I` (`bit 7`) masking physical IRQs upon `EL1h` exception return.
 const SPSR_IRQ_MASK_BIT: u64 = 1 << 7;
@@ -606,12 +605,8 @@ impl SvcProbe {
 
     /// Emits `svc #0` using Badger OS's AArch64 register ABI (`x0..x7`).
     pub fn fire(self) {
-        let words = self.payload.words();
-        let (kind, slot): (u64, u64) = match self.payload.transfer() {
-            CapTransfer::None => (0, 0),
-            CapTransfer::Move(cap) => (1, u64::from(cap.index())),
-            CapTransfer::Freeze(cap) => (2, u64::from(cap.index())),
-        };
+        let encoded = EncodedAbi::from_payload(self.payload);
+        let words = encoded.words();
         // SAFETY: `VBAR_EL1` is installed prior to `SvcProbe::fire`, and `__trap_common`
         // preserves all general-purpose (`x0..x30`) and SIMD (`q0..q31`) registers across `eret`.
         unsafe {
@@ -623,8 +618,8 @@ impl SvcProbe {
                 in("x3") words[3],
                 in("x4") words[4],
                 in("x5") words[5],
-                in("x6") kind,
-                in("x7") slot,
+                in("x6") encoded.reg_x6(),
+                in("x7") encoded.reg_x7(),
                 options(nostack, preserves_flags),
             );
         }

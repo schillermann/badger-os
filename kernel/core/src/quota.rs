@@ -396,7 +396,8 @@ impl<S, const MAX_DOMAINS: usize> ProcessQuotaPageSpace<S, MAX_DOMAINS> {
         self.quotas.unregister(domain)
     }
 
-    /// Returns the number of `Exclusive` pages currently charged to `domain`.
+    /// Returns the number of `Exclusive` pages currently charged to `domain` (unit-test inspection).
+    #[cfg(test)]
     #[must_use]
     pub fn exclusive_pages_of(&self, domain: DomainId) -> u16 {
         self.quotas
