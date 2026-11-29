@@ -56,7 +56,8 @@ Build a usable, privacy-preserving user-space environment on top of the microker
 
 - [ ] Implement `init` / Root Capability Manager (spawns drivers and apps from declarative manifests with least-privilege `CapTable` grants)
 - [ ] Add VirtIO block & network user-space drivers for QEMU `virt` (with coarse 3-tier `Offline` / `LAN-Only` / `Internet-Only` `NetCap` enforcement)
-- [ ] Build capability-based storage & package service (`bundle/` + `data/` app confinement, selective A/B slots for critical system state, per-user encrypted realms & single-file portal grants)
+- [ ] Build `badger-store` core as `no_std` library with a `BlockDevice` trait (append-only log, content-hash Merkle tree, A/B root-pointer commit, GC, flash-wear-friendly batched group commits), tested on `adapter-linux-sim` with crash injection
+- [ ] Build capability-based storage & package service on top of `badger-store` (`bundle/` + `data/` app confinement, per-user encrypted realms with crypto-shredding, quotas & single-file portal grants)
 - [ ] Implement `sudo`-free Multi-User Login / Operator Console via Trusted Path, protected System Settings Service, gesture-only Compositor clipboard & Media/Sensor Broker (revocable Mic/Camera session `ChannelCap`s)
 - [ ] Create dynamic ELF application loader, interactive shell & demo applications in `apps/`
 
