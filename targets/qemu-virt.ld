@@ -99,6 +99,7 @@ SECTIONS
     } :data
 
     __free_ram_virt_start = ALIGN(4096);
+    __image_size = (__free_ram_virt_start - KERNEL_OFFSET) - 0x40080000;
 
     /DISCARD/ : {
         *(.comment)

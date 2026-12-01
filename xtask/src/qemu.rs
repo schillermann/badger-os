@@ -23,9 +23,11 @@ impl<'a, P> QemuMachine<'a, P> {
 
 impl<P: ArtifactProfile> Task for QemuMachine<'_, P> {
     fn perform(&self) -> Result<(), String> {
-        let image =
-            self.profile
-                .binary_path(self.workspace, "aarch64-unknown-none", "adapter-aarch64");
+        let image = self.profile.binary_path(
+            self.workspace,
+            "aarch64-unknown-none",
+            "adapter-aarch64.img",
+        );
         let args = vec![
             OsString::from("-M"),
             OsString::from("virt"),
@@ -71,7 +73,11 @@ impl BootTranscript {
         let text = String::from_utf8_lossy(&self.bytes);
         if text.contains("[PANIC]") {
             BootVerdict::Panicked
-        } else if text.contains("[TRAP ] VBAR_EL1 installed at ")
+        } else if text.contains("[FDT  ] Board 'linux,dummy-virt'")
+            && text.contains(
+                "[FDT  ] Peripherals: UART=0x09000000..0x09001000 (IRQ 33), GICD=0x08000000..0x08010000, GICC=0x08010000..0x08020000, Timer=PPI 30\r\n",
+            )
+            && text.contains("[TRAP ] VBAR_EL1 installed at ")
             && text.contains("[MMU  ] 4-level VMSAv8-64 active ")
             && text.contains(
                 "[MMU  ] Self-test ok: TTBR1 W^X + guard page & TTBR0 ASID isolation verified\r\n",
@@ -250,9 +256,11 @@ impl<'a, P> QemuBootProbe<'a, P> {
 
 impl<P: ArtifactProfile> Task for QemuBootProbe<'_, P> {
     fn perform(&self) -> Result<(), String> {
-        let image =
-            self.profile
-                .binary_path(self.workspace, "aarch64-unknown-none", "adapter-aarch64");
+        let image = self.profile.binary_path(
+            self.workspace,
+            "aarch64-unknown-none",
+            "adapter-aarch64.img",
+        );
         let qemu = PipedQemu::spawn(self.workspace, self.board, &image)?;
         qemu.await_ready(self.board, Duration::from_secs(5))
     }
@@ -305,6 +313,12 @@ mod tests {
     #[test]
     fn transcript_detects_ready_milestone_only_when_el1_caps_and_ok_are_present() {
         let mut transcript = BootTranscript::new();
+        transcript.append(
+            b"[FDT  ] Board 'linux,dummy-virt' (CPUs=4, RAM=0x40000000..0x48000000 (128 MiB), reserved=1, devs=8, virtio=32)\r\n",
+        );
+        transcript.append(
+            b"[FDT  ] Peripherals: UART=0x09000000..0x09001000 (IRQ 33), GICD=0x08000000..0x08010000, GICC=0x08010000..0x08020000, Timer=PPI 30\r\n",
+        );
         transcript.append(b"[TRAP ] VBAR_EL1 installed at 0xffff000040083800\r\n");
         transcript.append(b"[MMU  ] 4-level VMSAv8-64 active (TTBR1=0x400a9000)\r\n");
         transcript.append(

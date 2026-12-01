@@ -6,6 +6,7 @@
 mod boot;
 mod context;
 mod cpu;
+mod fdt;
 mod gic;
 mod mmio;
 mod mmu;
@@ -29,8 +30,8 @@ use crate::boot::{
 };
 use crate::context::UnarmedEl0Bank;
 use crate::cpu::Aarch64Cpu;
+use crate::fdt::{BootFdt, PanicUartSlot};
 use crate::gic::UnarmedGicV2;
-use crate::mmio::MmioRegion;
 use crate::mmu::UnarmedMmu;
 use crate::pl011::VirtConsole;
 use crate::timer::UnarmedGenericTimer;
@@ -38,21 +39,11 @@ use crate::user_driver::VerifiedUserDriver;
 use crate::user_ipc::VerifiedUserIpc;
 use crate::vectors::UnarmedVectors;
 
-/// Higher-half `TTBR1_EL1` offset (`0xFFFF_0000_0000_0000`) applied to `EL1` MMIO & kernel sections.
-const KERNEL_MMIO_OFFSET: usize = 0xffff_0000_0000_0000;
-
 /// Steady-state 100 Hz (`10 ms`) hardware timer tick quantum driving kernel timekeeping.
 const KERNEL_TICK_QUANTUM: TimerQuantum = match TimerQuantum::from_millis(10) {
     Some(q) => q,
     None => unreachable!(),
 };
-
-/// 4 KiB PL011 UART MMIO aperture in higher-half `TTBR1_EL1` space (`0xFFFF_0000_0900_0000`).
-const UART0_REGION: MmioRegion = MmioRegion::new(KERNEL_MMIO_OFFSET + 0x0900_0000, 0x1000);
-/// 64 KiB GICv2 Distributor (`GICD`) aperture in higher-half `TTBR1_EL1` (`0xFFFF_0000_0800_0000`).
-const GICD_REGION: MmioRegion = MmioRegion::new(KERNEL_MMIO_OFFSET + 0x0800_0000, 0x10000);
-/// 64 KiB GICv2 CPU Interface (`GICC`) aperture in higher-half `TTBR1_EL1` (`0xFFFF_0000_0801_0000`).
-const GICC_REGION: MmioRegion = MmioRegion::new(KERNEL_MMIO_OFFSET + 0x0801_0000, 0x10000);
 
 // Minimal AArch64 physical-to-higher-half boot stub:
 // 1. Park secondary CPU cores across Aff3:Aff2:Aff1:Aff0 (only 0.0.0.0 proceeds).
@@ -68,6 +59,23 @@ global_asm!(
     .global _start
     .type _start, @function
 _start:
+    // Standard 64-byte ARM64 Linux Kernel Image header (QEMU virt, U-Boot, Raspberry Pi):
+    // Causes QEMU / firmware to load this image at RAM_BASE + 0x80000 and pass DTB in x0.
+    b       .Lboot_entry             // 0x00: code0
+    .word   0                        // 0x04: code1
+    .quad   0x00080000               // 0x08: text_offset (512 KiB)
+    .quad   __image_size             // 0x10: image_size (covers .bss, stack & PT arena)
+    .quad   0x000000000000000a       // 0x18: flags (LE, 4 KiB pages, phys placement)
+    .quad   0                        // 0x20: res2
+    .quad   0                        // 0x28: res3
+    .quad   0                        // 0x30: res4
+    .ascii  "ARM\x64"                // 0x38: magic ("ARM\x64")
+    .word   0                        // 0x3c: res5
+
+.Lboot_entry:
+    // Preserve incoming boot DTB physical pointer (x0) in callee-saved x19 across EL2 -> EL1
+    mov     x19, x0
+
     // Read MPIDR_EL1 and test full affinity mask Aff3[39:32] | Aff2:Aff1:Aff0[23:0]
     mrs     x0, mpidr_el1
     ldr     x1, =0x000000ff00ffffff
@@ -181,7 +189,8 @@ _start:
     b       .Lbss_loop
 
 .Lbss_done:
-    // Jump via absolute 64-bit address into higher-half TTBR1_EL1 Rust kernel
+    // Pass preserved boot DTB physical address in x0 and jump into higher-half TTBR1_EL1 Rust kernel
+    mov     x0, x19
     ldr     x8, =kernel_main
     br      x8
 
@@ -194,35 +203,50 @@ _start:
 );
 
 #[no_mangle]
-pub extern "C" fn kernel_main() -> ! {
+pub extern "C" fn kernel_main(dtb_phys: u64) -> ! {
+    let board = BootFdt::new(dtb_phys)
+        .discover()
+        .expect("failed to parse boot Flattened DeviceTree");
+    let uart_region = board.uart().higher_half();
+    let gicd_region = board.gic().dist_region();
+    let gicc_region = board.gic().cpu_if_region();
+
     EternalSystem::new(
         BannerKernel::new(
             "Badger OS - AArch64 Microkernel",
             Aarch64BootKernel::new(
-                UART0_REGION,
+                board,
                 Aarch64HardwareKernel::new(
                     VerifiedVectors::new(UnarmedVectors::new()),
-                    VerifiedMmu::new(UnarmedMmu::new(UART0_REGION, GICD_REGION, GICC_REGION)),
+                    VerifiedMmu::new(UnarmedMmu::new(uart_region, gicd_region, gicc_region)),
                     InterruptStage::new(
-                        VerifiedGic::new(UnarmedGicV2::new(GICD_REGION, GICC_REGION)),
-                        VerifiedTimer::new(UnarmedGenericTimer::new()),
+                        VerifiedGic::new(UnarmedGicV2::new(gicd_region, gicc_region)),
+                        VerifiedTimer::new(UnarmedGenericTimer::with_ppi(board.timer_ppi())),
                         KERNEL_TICK_QUANTUM,
                     ),
                     ExecutionStage::new(
                         Aarch64Cpu::new(),
-                        VerifiedUserDriver::new(VerifiedUserIpc::new(VerifiedIpc::new(
-                            VerifiedEl0::new(UnarmedEl0Bank::new()),
-                        ))),
+                        VerifiedUserDriver::new(
+                            board.uart(),
+                            VerifiedUserIpc::new(VerifiedIpc::new(VerifiedEl0::new(
+                                UnarmedEl0Bank::new(),
+                            ))),
+                        ),
                     ),
                 ),
             ),
         ),
-        VirtConsole::new(UART0_REGION),
+        VirtConsole::new(uart_region),
     )
     .run()
 }
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    PanicHalt::new(info, VirtConsole::new(UART0_REGION), Aarch64Cpu::new()).halt()
+    PanicHalt::new(
+        info,
+        VirtConsole::new(PanicUartSlot::new().current()),
+        Aarch64Cpu::new(),
+    )
+    .halt()
 }

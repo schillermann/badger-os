@@ -96,7 +96,7 @@ qemu-system-aarch64 \
   -m 512M \
   -net none \
   -nographic \
-  -kernel target/aarch64-unknown-none/debug/adapter-aarch64
+  -kernel target/aarch64-unknown-none/debug/adapter-aarch64.img
 ```
 
 #### Raspberry Pi Emulation (`raspi3b` / `raspi4b`)

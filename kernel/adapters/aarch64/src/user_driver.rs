@@ -3,7 +3,7 @@
 use badger_core::{
     CapSlot, Capability, ChannelCap, ChannelRights, Console, ContiguousFramePool, CoreReaction,
     CpuQuota, DomainId, DriverReaction, ElfImage, ElfMachine, EndpointBank, EndpointId,
-    EventTarget, ExitReason, FrameAddress, FrameSpan, IpcVerb, IrqLine, KernelEvent, KernelIntent,
+    EventTarget, ExitReason, FrameAddress, IpcVerb, IrqLine, KernelEvent, KernelIntent,
     MinBudgetSchedule, MmioCap, OwnedPageSpace, PageFaultRecord, Platform, ProcessCapOp,
     ProcessCapOutcome, ProcessQuota, ProcessSpace, ProcessTable, QuantumWindow, RamQuota, Reaction,
     RendezvousEndpointBank, RoundRobinSchedule, SafeEndpointBank, SafeIrqRouter, SafeProcessSpace,
@@ -14,6 +14,7 @@ use badger_core::{
 use crate::boot::LiveInterrupts;
 use crate::context::{El0Blueprint, LiveEl0Bank};
 use crate::cpu::Aarch64Cpu;
+use crate::fdt::UartDevice;
 use crate::mmu::{AddressProbe, FreeRamWindow, LiveAarch64Mmu};
 use crate::user_ipc::ElfProcessSeed;
 use crate::vectors::LiveTrapChannel;
@@ -21,8 +22,6 @@ use crate::vectors::LiveTrapChannel;
 static PL011_DRIVER_ELF: &[u8] = include_bytes!(env!("BADGER_DRIVER_PL011_ELF"));
 
 const MAX_KERNEL_DOMAINS: u16 = 64;
-const PL011_PHYS_BASE: u64 = 0x0900_0000;
-const PL011_SPI_LINE: u32 = 33;
 const DRIVER_STACK_VPAGE: u64 = 0x0000_0000_0050_0000;
 const DRIVER_MMIO_VPAGE: u64 = 0x0000_0000_0070_0000;
 
@@ -135,9 +134,10 @@ struct Pl011DriverTarget<'a, R, B, Q, Next> {
     driver_domain: DomainId,
     mmio_vpage: VirtualPage,
     mmio_frame: FrameAddress,
+    uart_irq: IrqLine,
     endpoint: EndpointId,
     mmio_mapped: bool,
-    spi33_delivered: bool,
+    spi_delivered: bool,
     stage: DriverProbeStage,
 }
 
@@ -147,6 +147,7 @@ impl<'a, R, B, Q, Next> Pl011DriverTarget<'a, R, B, Q, Next> {
         driver_domain: DomainId,
         mmio_vpage: VirtualPage,
         mmio_frame: FrameAddress,
+        uart_irq: IrqLine,
         endpoint: EndpointId,
     ) -> Self {
         Self {
@@ -154,9 +155,10 @@ impl<'a, R, B, Q, Next> Pl011DriverTarget<'a, R, B, Q, Next> {
             driver_domain,
             mmio_vpage,
             mmio_frame,
+            uart_irq,
             endpoint,
             mmio_mapped: false,
-            spi33_delivered: false,
+            spi_delivered: false,
             stage: DriverProbeStage::Running,
         }
     }
@@ -228,8 +230,8 @@ impl<P: Platform, R: ProcessSpace, B: EndpointBank, Q: badger_core::IrqRouter, N
             && self.reaction.active_domain() == DomainId::KERNEL
         {
             assert!(
-                self.mmio_mapped && self.spi33_delivered,
-                "EL0 PL011 driver entered Receive before verifying MmioCap and SPI 33 IrqCap"
+                self.mmio_mapped && self.spi_delivered,
+                "EL0 PL011 driver entered Receive before verifying MmioCap and UART IrqCap"
             );
             self.reaction
                 .revoke_session(self.endpoint, platform)
@@ -243,8 +245,8 @@ impl<P: Platform, R: ProcessSpace, B: EndpointBank, Q: badger_core::IrqRouter, N
     }
 
     fn on_interrupt(&mut self, irq: IrqLine, platform: &mut P) {
-        if irq.raw() == PL011_SPI_LINE {
-            self.spi33_delivered = true;
+        if irq == self.uart_irq {
+            self.spi_delivered = true;
         }
         self.reaction.react(KernelEvent::Interrupt(irq), platform);
     }
@@ -256,8 +258,9 @@ impl<P: Platform, R: ProcessSpace, B: EndpointBank, Q: badger_core::IrqRouter, N
 }
 
 /// Live `EL0` PL011 driver verification harness proving user-space `MmioCap` mapping,
-/// real GICv2 SPI 33 `IrqCap` delivery, hardware `AT S1E0W` isolation, and zero-leak cleanup.
+/// real GICv2 UART `IrqCap` delivery, hardware `AT S1E0W` isolation, and zero-leak cleanup.
 struct Pl011DriverProbe<'a> {
+    uart: UartDevice,
     mmu: &'a mut LiveAarch64Mmu,
     interrupts: &'a mut LiveInterrupts,
     el0: &'a mut LiveEl0Bank,
@@ -266,12 +269,14 @@ struct Pl011DriverProbe<'a> {
 
 impl<'a> Pl011DriverProbe<'a> {
     fn new(
+        uart: UartDevice,
         mmu: &'a mut LiveAarch64Mmu,
         interrupts: &'a mut LiveInterrupts,
         el0: &'a mut LiveEl0Bank,
         traps: &'a mut LiveTrapChannel,
     ) -> Self {
         Self {
+            uart,
             mmu,
             interrupts,
             el0,
@@ -291,8 +296,13 @@ impl<'a> Pl011DriverProbe<'a> {
             VirtualPage::from_aligned(DRIVER_STACK_VPAGE).expect("aligned DRIVER_STACK_VPAGE");
         let mmio_vpage =
             VirtualPage::from_aligned(DRIVER_MMIO_VPAGE).expect("aligned DRIVER_MMIO_VPAGE");
-        let pl011_frame =
-            FrameAddress::from_aligned(PL011_PHYS_BASE).expect("aligned PL011_PHYS_BASE");
+        let mmio_span = self
+            .uart
+            .phys()
+            .to_frame_span()
+            .expect("FDT PL011 MMIO span must be 4 KiB-aligned");
+        let pl011_frame = mmio_span.frame_at(0).expect("non-empty FDT PL011 MMIO");
+        let uart_irq = self.uart.irq();
 
         let probe_span = FreeRamWindow::new(16).span();
         let mut pool = ContiguousFramePool::<1>::new(probe_span);
@@ -369,8 +379,7 @@ impl<'a> Pl011DriverProbe<'a> {
                 ),
                 Ok(ProcessCapOutcome::Granted(slots.channel_slot()))
             );
-            let mmio_cap =
-                MmioCap::new(FrameSpan::new(pl011_frame, 1)).expect("valid 1-page PL011 MmioCap");
+            let mmio_cap = MmioCap::new(mmio_span).expect("valid FDT PL011 MmioCap");
             assert_eq!(
                 reaction.apply_capability(
                     ProcessCapOp::Grant {
@@ -382,7 +391,7 @@ impl<'a> Pl011DriverProbe<'a> {
                 Ok(ProcessCapOutcome::Granted(slots.mmio_slot()))
             );
             assert_eq!(
-                reaction.bind_driver_irq(dom1, IrqLine::new(PL011_SPI_LINE), &mut platform),
+                reaction.bind_driver_irq(dom1, uart_irq, &mut platform),
                 Ok(slots.irq_slot())
             );
 
@@ -390,8 +399,14 @@ impl<'a> Pl011DriverProbe<'a> {
                 .apply(KernelIntent::ActivateDomain(dom1))
                 .expect("failed to activate dom1 before entering EL0 PL011 driver");
 
-            let mut target =
-                Pl011DriverTarget::new(&mut reaction, dom1, mmio_vpage, pl011_frame, endpoint);
+            let mut target = Pl011DriverTarget::new(
+                &mut reaction,
+                dom1,
+                mmio_vpage,
+                pl011_frame,
+                uart_irq,
+                endpoint,
+            );
             for _ in 0..32 {
                 platform.next_event().deliver(&mut platform, &mut target);
                 if target.stage == DriverProbeStage::Verified {
@@ -418,15 +433,16 @@ impl<'a> Pl011DriverProbe<'a> {
 }
 
 /// Decorator around [`El0Blueprint`] executing the Phase 3 milestone: running the isolated `EL0`
-/// PL011 UART driver (`drivers/pl011`) confined strictly by `MmioCap` and `IrqCap` (SPI 33).
+/// PL011 UART driver (`drivers/pl011`) confined strictly by FDT-discovered `MmioCap` and `IrqCap`.
 pub struct VerifiedUserDriver<E> {
+    uart: UartDevice,
     origin: E,
 }
 
 impl<E> VerifiedUserDriver<E> {
-    /// Code-free constructor wrapping `origin` with live `EL0` PL011 driver verification.
-    pub const fn new(origin: E) -> Self {
-        Self { origin }
+    /// Code-free constructor wrapping `origin` with live `EL0` PL011 driver verification for `uart`.
+    pub const fn new(uart: UartDevice, origin: E) -> Self {
+        Self { uart, origin }
     }
 }
 
@@ -440,7 +456,7 @@ impl<E: El0Blueprint> El0Blueprint for VerifiedUserDriver<E> {
         traps: &mut LiveTrapChannel,
     ) -> LiveEl0Bank {
         let mut live_el0 = self.origin.initialize(console, cpu, mmu, interrupts, traps);
-        Pl011DriverProbe::new(mmu, interrupts, &mut live_el0, traps).verify(cpu);
+        Pl011DriverProbe::new(self.uart, mmu, interrupts, &mut live_el0, traps).verify(cpu);
         Scribe::new(TaggedConsole::new(console, "[DRV  ] ")).println(
             "Self-test ok: EL0 PL011 driver MmioCap mapping, SPI 33 IrqCap delivery & cleanup verified",
         );

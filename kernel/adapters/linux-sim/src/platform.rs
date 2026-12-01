@@ -1005,4 +1005,48 @@ mod tests {
         assert!(sim.mapping_at(dom1, mmio_vpage).is_none());
         assert_eq!(driver.active_domain(), DomainId::KERNEL);
     }
+
+    #[test]
+    fn linux_sim_fdt_board_discovery_feeds_usable_ram_and_mmio_cap_bounds() {
+        use badger_core::{
+            BoardInventory, BoardLabel, BoundedDeviceTree, DeviceKind, DeviceTree, FkDeviceTree,
+            IrqLine, MmioCap, PeripheralEntry, PeripheralList, PhysicalSpan,
+            ReservedBlobDeviceTree, SpanList,
+        };
+
+        let mut ram = SpanList::new();
+        ram.push(PhysicalSpan::new(0x4000_0000, 0x0800_0000).unwrap())
+            .unwrap();
+        let mut peripherals = PeripheralList::new();
+        peripherals
+            .record(PeripheralEntry::new(
+                DeviceKind::Pl011Uart,
+                PhysicalSpan::new(0x0900_0000, 0x1000),
+                None,
+                Some(IrqLine::new(33)),
+            ))
+            .unwrap();
+        let inventory = BoardInventory::new(
+            BoardLabel::from_str_truncating("linux,dummy-virt"),
+            4,
+            ram,
+            SpanList::new(),
+            peripherals,
+        );
+
+        let dtb_span = PhysicalSpan::new(0x4000_0000, 0x2000).unwrap();
+        let tree = ReservedBlobDeviceTree::new(
+            dtb_span,
+            BoundedDeviceTree::new(64 * 1024 * 1024, FkDeviceTree::yielding(inventory)),
+        );
+        let board = tree.discover().expect("decorated DeviceTree must succeed");
+        assert!(!board.is_ram_usable(PhysicalSpan::new(0x4000_0000, 0x1000).unwrap()));
+        assert!(board.is_ram_usable(PhysicalSpan::new(0x4020_0000, 0x10000).unwrap()));
+
+        let uart = board.first_device(DeviceKind::Pl011Uart).unwrap();
+        let uart_frames = uart.mmio().unwrap().to_frame_span().unwrap();
+        assert_eq!(uart_frames.count(), 1);
+        assert!(MmioCap::new(uart_frames).is_some());
+        assert_eq!(uart.irq(), Some(IrqLine::new(33)));
+    }
 }

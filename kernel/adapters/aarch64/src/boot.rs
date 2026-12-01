@@ -11,7 +11,7 @@ use badger_core::{
     FrameDisposition, FrameFault, HardwareSubstrate, IpcReaction, IpcStatus, IpcVerb, IrqChip,
     IrqLine, Kernel, KernelEvent, KernelIntent, LoggedKernel, MemoryFault, Microkernel,
     MinBudgetSchedule, Mmu, OwnedMmu, OwnedPageSpace, PageAccess, PageFaultRecord,
-    PeriodicTimerPlatform, Platform, PlatformFault, ProcessBlueprint, ProcessCapOp,
+    PeriodicTimerPlatform, PhysicalSpan, Platform, PlatformFault, ProcessBlueprint, ProcessCapOp,
     ProcessCapOutcome, ProcessFault, ProcessMemoryOp, ProcessMemoryOutcome, ProcessQuota,
     ProcessSpace, ProcessSpec, ProcessStep, ProcessTable, QuantumWindow, RamQuota, Reaction,
     RendezvousEndpointBank, RevokeDisposition, RoundRobinSchedule, SafeCapTable, SafeEndpointBank,
@@ -23,8 +23,8 @@ use badger_core::{
 
 use crate::context::{El0Blueprint, El0Program, LiveEl0Bank, SafeAarch64ContextBank};
 use crate::cpu::{Aarch64Cpu, El1IrqWindow};
+use crate::fdt::Aarch64Board;
 use crate::gic::{GicBlueprint, LiveGicV2, SafeGicV2};
-use crate::mmio::MmioRegion;
 use crate::mmu::{
     AddressProbe, FreeRamWindow, KernelImageLayout, LiveAarch64Mmu, MappedWordSlot, MmuBlueprint,
     SafeAarch64Mmu,
@@ -99,19 +99,17 @@ const RUNTIME_SLICE_WINDOW: QuantumWindow =
         None => unreachable!(),
     };
 
-/// Decorator reporting early AArch64 `_start` and PL011 hardware bring-up before `origin.boot(...)`.
+/// Decorator reporting early AArch64 `_start`, FDT board discovery, and PL011 hardware bring-up
+/// before `origin.boot(...)`.
 pub struct Aarch64BootKernel<K> {
-    uart_region: MmioRegion,
+    board: Aarch64Board,
     origin: K,
 }
 
 impl<K> Aarch64BootKernel<K> {
-    /// Code-free constructor wrapping `origin` with early-boot hardware diagnostics.
-    pub const fn new(uart_region: MmioRegion, origin: K) -> Self {
-        Self {
-            uart_region,
-            origin,
-        }
+    /// Code-free constructor wrapping `origin` with early-boot FDT & hardware diagnostics.
+    pub const fn new(board: Aarch64Board, origin: K) -> Self {
+        Self { board, origin }
     }
 }
 
@@ -122,8 +120,22 @@ impl<K: Kernel> Kernel for Aarch64BootKernel<K> {
         Scribe::new(TaggedConsole::new(&mut *console, "[BOOT] "))
             .println("_start configured EL1, higher-half MMU trampoline, FP/SIMD, stack & .bss");
 
-        Scribe::new(TaggedConsole::new(&mut *console, "[UART] "))
-            .inscribe_line(format_args!("PL011 active at {}", self.uart_region));
+        let probe_frames = FreeRamWindow::new(16).span();
+        let probe_base = probe_frames
+            .frame_at(0)
+            .expect("non-empty probe RAM window");
+        let probe_span = PhysicalSpan::new(probe_base.raw(), (probe_frames.count() * 4096) as u64)
+            .expect("valid probe RAM physical span");
+        assert!(
+            self.board.inventory().is_ram_usable(probe_span),
+            "kernel free-RAM window lies outside FDT-discovered usable RAM or overlaps reserved space"
+        );
+        self.board.announce(&mut *console);
+
+        Scribe::new(TaggedConsole::new(&mut *console, "[UART] ")).inscribe_line(format_args!(
+            "PL011 active at {}",
+            self.board.uart().higher_half()
+        ));
 
         self.origin.boot(console)
     }

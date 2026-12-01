@@ -54,9 +54,12 @@
 //!   [`CoreReaction`], [`BoundedPageSpace`], [`SafeMmu`], [`SafeIrqChip`], [`SafeTimer`],
 //!   [`SafeCapTable`], [`SafeContextBank`], [`SafeSchedule`], [`SafeProcessSpace`],
 //!   [`SafeEndpointBank`])
+//! - Strict `W^X` ELF64 parser ([`ElfImage`]) and Flattened DeviceTree (FDT v17) hardware
+//!   discovery ([`DeviceTree`], [`FdtBlob`], [`BoardInventory`], [`PhysicalSpan`],
+//!   [`BoundedDeviceTree`], [`ReservedBlobDeviceTree`], [`SafeDeviceTree`], [`FkDeviceTree`])
 //! - First-class fail-fast fakes ([`FkPlatform`], [`FkMmu`], [`FkIrqChip`], [`FkTimer`],
 //!   [`FkCapTable`], [`FkContextBank`], [`FkSchedule`], [`FkProcessSpace`], [`FkEndpointBank`],
-//!   [`FkFramePool`], [`FkConsole`]).
+//!   [`FkFramePool`], [`FkConsole`], [`FkDeviceTree`]).
 
 pub mod capabilities;
 pub mod captable;
@@ -66,6 +69,7 @@ pub mod domain;
 pub mod driver;
 pub mod elf;
 pub mod event;
+pub mod fdt;
 pub mod frame;
 pub mod ipc;
 pub mod irq;
@@ -115,6 +119,11 @@ pub use elf::{
 pub use event::{
     AccessAttempt, CappedEventSource, EventQueue, EventSource, EventTarget, FaultKind,
     IrqEventSource, KernelEvent, PageFaultRecord, PrioritizedEventSource, TracedEventSource,
+};
+pub use fdt::{
+    BoardInventory, BoardLabel, BoundedDeviceTree, DeviceKind, DeviceTree, FdtBlob, FdtDeviceTree,
+    FdtFault, FdtHeader, FkDeviceTree, PeripheralEntry, PeripheralList, PhysicalSpan,
+    ReservedBlobDeviceTree, SafeDeviceTree, SpanList,
 };
 pub use frame::{
     ContiguousFramePool, FkFramePool, FrameFault, FramePool, FrameSpan, QuarantinedFramePool,

@@ -245,7 +245,41 @@ impl Task for QualityGate<'_> {
     }
 }
 
-/// Compiles `adapter-aarch64` for the bare-metal `aarch64-unknown-none` target.
+/// Extracts a flat ARM64 boot image (`adapter-aarch64.img`) from the compiled ELF via `rust-objcopy`
+/// so QEMU and firmware recognize the 64-byte ARM64 Image header and pass a live FDT in `x0`.
+struct RawKernelImage<'a, P> {
+    workspace: &'a Path,
+    profile: P,
+}
+
+impl<'a, P> RawKernelImage<'a, P> {
+    const fn new(workspace: &'a Path, profile: P) -> Self {
+        Self { workspace, profile }
+    }
+}
+
+impl<P: ArtifactProfile> Task for RawKernelImage<'_, P> {
+    fn perform(&self) -> Result<(), String> {
+        let elf =
+            self.profile
+                .binary_path(self.workspace, "aarch64-unknown-none", "adapter-aarch64");
+        let img = self.profile.binary_path(
+            self.workspace,
+            "aarch64-unknown-none",
+            "adapter-aarch64.img",
+        );
+        let args = vec![
+            OsString::from("-O"),
+            OsString::from("binary"),
+            elf.into_os_string(),
+            img.into_os_string(),
+        ];
+        DynamicProcess::new(self.workspace, "rust-objcopy", args).perform()
+    }
+}
+
+/// Compiles `adapter-aarch64` for the bare-metal `aarch64-unknown-none` target and generates its
+/// flat ARM64 boot image (`adapter-aarch64.img`).
 pub struct KernelCompilation<'a, P> {
     workspace: &'a Path,
     profile: P,
@@ -270,7 +304,8 @@ impl<P: ArtifactProfile> Task for KernelCompilation<'_, P> {
         .chain(self.profile.cargo_flags())
         .map(OsString::from)
         .collect();
-        DynamicProcess::new(self.workspace, "cargo", args).perform()
+        DynamicProcess::new(self.workspace, "cargo", args).perform()?;
+        RawKernelImage::new(self.workspace, &self.profile).perform()
     }
 }
 
