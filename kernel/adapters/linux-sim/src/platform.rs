@@ -3081,4 +3081,222 @@ mod tests {
             .unwrap();
         console.exit_operator_console(admin2).unwrap();
     }
+
+    #[test]
+    fn dynamic_elf_loader_and_interactive_shell_end_to_end_from_storage_bundles() {
+        use badger_abi::{CapSlot, ChannelHandle, FrozenPage};
+        use badger_loader::{
+            AppLoader, ArchPinnedLoader, AuditedLoader, BundleElfSource, DigestVerifiedSource,
+            DynamicAppLoader, ElfArch, FkPageCanvas, LoaderAuditEvent, PagePerm, PieOnlyLoader,
+            QuotaLimitedLoader, RingLoaderLog, SizeBoundedSource, SlidingAslrBias,
+            SyntheticElfBuilder, DEFAULT_BUNDLE_ELF_PATH,
+        };
+        use badger_privacy::{
+            OperatorConsole, SecureAttentionKey, SessionAuthority, SettingsCatalog, SettingsVault,
+            UserId,
+        };
+        use badger_shell::{
+            InteractiveShell, MemoryTerminal, PromptedTerminal, RealmShellEnv, ShellEnv,
+            TranscriptTerminal,
+        };
+        use badger_storage::{
+            AppId, ChaCha20Poly1305, ContainerArchive, QuotaLimit, RealmId, RealmKey, ScopedPath,
+            StorageService,
+        };
+        use badger_store::{FkRamDisk, LogStore, Sha256};
+
+        // 1. Provision encrypted user realm in badger-storage and install two PIE demo app bundles
+        let disk = FkRamDisk::<32>::new();
+        let store = LogStore::<_, 32, 16, 8, 4>::format(disk, 4).unwrap();
+        let (mut storage, owner_cap) = StorageService::<_, _, 2, 4, 4, 4, 1536, 2048>::bootstrap(
+            store,
+            ChaCha20Poly1305::new(),
+            0x8001,
+        );
+
+        let alice_realm = RealmId::new(2).unwrap();
+        let demo_calc = AppId::new(100).unwrap();
+        let demo_echo = AppId::new(101).unwrap();
+        storage
+            .create_realm(&owner_cap, alice_realm, QuotaLimit::new(8192, 32))
+            .unwrap();
+        let alice_key = RealmKey::derive_from_passphrase(b"alice-realm-key", b"salt-2", 8).unwrap();
+        let alice_realm_cap = storage.unlock_realm(alice_realm, alice_key).unwrap();
+
+        let elf_path = ScopedPath::parse(DEFAULT_BUNDLE_ELF_PATH).unwrap();
+
+        let mut calc_elf = [0u8; 0x600];
+        let calc_len = SyntheticElfBuilder::aarch64_pie(0x1200)
+            .write_into(&mut calc_elf)
+            .unwrap();
+        let mut calc_hasher = Sha256::new();
+        calc_hasher.update(&calc_elf[..calc_len]);
+        let calc_digest = calc_hasher.finalize();
+        let mut calc_bundle = ContainerArchive::<4, 1536>::new();
+        calc_bundle.put(elf_path, &calc_elf[..calc_len]).unwrap();
+        let calc_rec = storage
+            .install_package(
+                &alice_realm_cap,
+                demo_calc,
+                1,
+                &calc_bundle,
+                QuotaLimit::new(2048, 8),
+            )
+            .unwrap();
+
+        let mut echo_elf = [0u8; 0x600];
+        let echo_len = SyntheticElfBuilder::aarch64_pie(0x1200)
+            .write_into(&mut echo_elf)
+            .unwrap();
+        let mut echo_hasher = Sha256::new();
+        echo_hasher.update(&echo_elf[..echo_len]);
+        let echo_digest = echo_hasher.finalize();
+        let mut echo_bundle = ContainerArchive::<4, 1536>::new();
+        echo_bundle.put(elf_path, &echo_elf[..echo_len]).unwrap();
+        let echo_rec = storage
+            .install_package(
+                &alice_realm_cap,
+                demo_echo,
+                1,
+                &echo_bundle,
+                QuotaLimit::new(2048, 8),
+            )
+            .unwrap();
+
+        // 2. Wire BundleElfSource -> SizeBoundedSource -> DigestVerifiedSource
+        let mut bundle_source = BundleElfSource::<_, 4>::new(storage).unwrap();
+        bundle_source
+            .register_bundle(calc_rec.bundle_cap())
+            .unwrap();
+        bundle_source
+            .register_bundle(echo_rec.bundle_cap())
+            .unwrap();
+        let bounded = SizeBoundedSource::new(bundle_source, 2048);
+        let mut verified_source = DigestVerifiedSource::<_, 4>::new(bounded);
+        verified_source.pin(demo_calc, calc_digest).unwrap();
+        verified_source.pin(demo_echo, echo_digest).unwrap();
+
+        // 3. Stack DynamicAppLoader -> PieOnlyLoader -> ArchPinnedLoader -> QuotaLimitedLoader -> AuditedLoader
+        let core_loader = DynamicAppLoader::<_, _, 4>::new(
+            SlidingAslrBias::default_user_window(0xbad6_e205),
+            FkPageCanvas::<8>::new(),
+        );
+        let loader = AuditedLoader::new(
+            QuotaLimitedLoader::new(
+                ArchPinnedLoader::new(PieOnlyLoader::new(core_loader), ElfArch::Aarch64),
+                4,
+                8,
+            ),
+            RingLoaderLog::<16>::new(),
+        );
+
+        // 4. Authenticate unprivileged Alice session via Trusted Path OperatorConsole
+        let owner_user = UserId::new(1).unwrap();
+        let owner_realm = RealmId::new(1).unwrap();
+        let alice_user = UserId::new(2).unwrap();
+        let mut op = OperatorConsole::<4, 4>::bootstrap(
+            0x8002,
+            owner_user,
+            owner_realm,
+            b"owner-pass",
+            QuotaLimit::new(16384, 32),
+        )
+        .unwrap();
+        let mut sak = SecureAttentionKey::new(0x8002);
+        let admin = op
+            .enter_operator_console(sak.press(), b"owner-pass")
+            .unwrap();
+        op.create_user(
+            &admin,
+            alice_user,
+            alice_realm,
+            b"alice-pass",
+            QuotaLimit::new(16384, 32),
+        )
+        .unwrap();
+        op.exit_operator_console(admin).unwrap();
+        let alice_session = op
+            .login_user(
+                alice_user,
+                b"alice-pass",
+                ChannelHandle::new(CapSlot::new(1)),
+            )
+            .unwrap();
+
+        let settings = SettingsVault::<4>::new(0x8002, FrozenPage::new(CapSlot::new(2))).snapshot();
+        let mut env = RealmShellEnv::<_, _, 2048>::new(
+            Some(alice_session),
+            verified_source,
+            loader,
+            settings,
+        );
+        assert!(env.register_alias("demo-calc", demo_calc));
+        assert!(env.register_alias("demo-echo", demo_echo));
+
+        // 5. Run InteractiveShell through PromptedTerminal + TranscriptTerminal
+        let mut mem_term = MemoryTerminal::<32, 128>::new();
+        for line in [
+            "whoami",
+            "apps",
+            "run demo-calc",
+            "run demo-echo",
+            "ps",
+            "sudo kill 1",
+            "kill 1",
+            "ps",
+            "exit",
+        ] {
+            mem_term.push_input(line).unwrap();
+        }
+        let term = TranscriptTerminal::<_, 32, 128>::new(PromptedTerminal::new(
+            mem_term,
+            "badger[alice]> ",
+        ));
+
+        let mut shell = InteractiveShell::new(env, term);
+        let steps = shell.run_until_exit().unwrap();
+        assert_eq!(steps, 9);
+        assert!(shell.env().is_exiting());
+
+        // Verify demo-echo (inst#2) remains mapped with W^X + RELRO frozen and relocated pointer
+        let inst2 = shell
+            .env()
+            .loader()
+            .instance(badger_loader::InstanceId::new(2))
+            .expect("inst#2 active");
+        let bias2 = inst2.image().bias().raw();
+        let canvas = shell
+            .env()
+            .loader()
+            .origin()
+            .origin()
+            .origin()
+            .origin()
+            .canvas();
+        assert_eq!(
+            canvas.page_perm(2, bias2 + 0x1000),
+            Some(PagePerm::ReadExecute)
+        );
+        assert_eq!(
+            canvas.page_perm(2, bias2 + 0x2000),
+            Some(PagePerm::ReadOnly)
+        );
+        assert_eq!(canvas.read_u64(2, bias2 + 0x2000), Some(bias2 + 0x1200));
+
+        // Verify loader audit trail recorded 2 loads + 1 unload
+        let loader_log = shell.env().loader().sink();
+        assert_eq!(loader_log.len(), 3);
+        assert!(matches!(
+            loader_log.get(0),
+            Some(LoaderAuditEvent::AppLoaded { app, .. }) if app == demo_calc
+        ));
+        assert!(matches!(
+            loader_log.get(1),
+            Some(LoaderAuditEvent::AppLoaded { app, .. }) if app == demo_echo
+        ));
+        assert!(matches!(
+            loader_log.get(2),
+            Some(LoaderAuditEvent::AppUnloaded { .. })
+        ));
+    }
 }

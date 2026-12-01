@@ -1,0 +1,10 @@
+[package]
+name = "badger-loader"
+version = "0.1.0"
+edition = "2021"
+description = "Dynamic ELF64 (ET_DYN PIE / ET_EXEC) application loader with DT_RELA relocations, PT_GNU_RELRO freeze, and W^X enforcement for Badger OS"
+license = "MIT"
+
+[dependencies]
+badger-storage = { path = "../storage" }
+badger-store = { path = "../../store" }

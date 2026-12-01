@@ -1,0 +1,15 @@
+[package]
+name = "badger-app-demo-calc"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic TimerCap-free EL0 calculator demo app for Badger OS"
+license = "MIT"
+
+[dependencies]
+badger-abi = { path = "../../abi" }
+
+[[bin]]
+name = "badger-app-demo-calc"
+path = "src/main.rs"
+test = false
+bench = false

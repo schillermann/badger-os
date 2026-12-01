@@ -1,8 +1,11 @@
 [workspace]
 members = [
     "abi",
+    "apps/demo-calc",
+    "apps/demo-echo",
     "apps/ipc-client",
     "apps/ipc-server",
+    "apps/shell",
     "dma",
     "drivers/pl011",
     "drivers/virtio",
@@ -11,6 +14,7 @@ members = [
     "kernel/core",
     "kernel/adapters/aarch64",
     "kernel/adapters/linux-sim",
+    "services/loader",
     "services/privacy",
     "services/storage",
     "store",
@@ -18,10 +22,12 @@ members = [
 ]
 default-members = [
     "abi",
+    "apps/shell",
     "dma",
     "drivers/virtio",
     "kernel/core",
     "kernel/adapters/linux-sim",
+    "services/loader",
     "services/privacy",
     "services/storage",
     "store",

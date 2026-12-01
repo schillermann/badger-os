@@ -1,0 +1,14 @@
+[package]
+name = "badger-shell"
+version = "0.1.0"
+edition = "2021"
+description = "Capability-confined interactive shell with composable Elegant Objects decorators for Badger OS"
+license = "MIT"
+
+[dependencies]
+badger-loader = { path = "../../services/loader" }
+badger-privacy = { path = "../../services/privacy" }
+badger-storage = { path = "../../services/storage" }
+
+[dev-dependencies]
+badger-abi = { path = "../../abi" }

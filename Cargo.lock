@@ -18,7 +18,9 @@ dependencies = [
  "badger-abi",
  "badger-core",
  "badger-dma",
+ "badger-loader",
  "badger-privacy",
+ "badger-shell",
  "badger-storage",
  "badger-store",
  "badger-virtio",
@@ -27,6 +29,20 @@ dependencies = [
 [[package]]
 name = "badger-abi"
 version = "0.1.0"
+
+[[package]]
+name = "badger-app-demo-calc"
+version = "0.1.0"
+dependencies = [
+ "badger-abi",
+]
+
+[[package]]
+name = "badger-app-demo-echo"
+version = "0.1.0"
+dependencies = [
+ "badger-abi",
+]
 
 [[package]]
 name = "badger-app-ipc-client"
@@ -79,12 +95,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "badger-loader"
+version = "0.1.0"
+dependencies = [
+ "badger-storage",
+ "badger-store",
+]
+
+[[package]]
 name = "badger-privacy"
 version = "0.1.0"
 dependencies = [
  "badger-abi",
  "badger-storage",
  "badger-store",
+]
+
+[[package]]
+name = "badger-shell"
+version = "0.1.0"
+dependencies = [
+ "badger-abi",
+ "badger-loader",
+ "badger-privacy",
+ "badger-storage",
 ]
 
 [[package]]

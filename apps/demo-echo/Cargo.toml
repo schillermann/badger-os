@@ -1,0 +1,15 @@
+[package]
+name = "badger-app-demo-echo"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-copy EnvelopePage text-transform EL0 demo app with Elegant Objects filter decorators for Badger OS"
+license = "MIT"
+
+[dependencies]
+badger-abi = { path = "../../abi" }
+
+[[bin]]
+name = "badger-app-demo-echo"
+path = "src/main.rs"
+test = false
+bench = false
