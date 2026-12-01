@@ -45,7 +45,7 @@ Move all device drivers out of the kernel and confine third-party hardware acces
 
 - [x] Support user-space MMIO mapping & IRQ delivery via `MmioCap` and `IrqCap` (migrate PL011 UART driver to `drivers/`)
 - [x] Parse Flattened DeviceTree (FDT) at boot to discover board memory and peripherals dynamically
-- [ ] Build cache-line/page-aligned `badger-dma` crate with compile-time typestate (`DmaBuf` ↔ `InFlightDma`)
+- [x] Build cache-line/page-aligned `badger-dma` crate with compile-time typestate (`DmaBuf` ↔ `InFlightDma`)
 - [ ] Implement kernel **DMA Quarantine** on process crash/termination (`panic = "abort"` zombie-DMA protection)
 - [ ] Implement controlled DMA handling (`DmaCap` validation for SoC DMA + IOMMU/SMMU page tables where available)
 

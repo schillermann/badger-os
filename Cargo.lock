@@ -15,6 +15,7 @@ version = "0.1.0"
 dependencies = [
  "badger-abi",
  "badger-core",
+ "badger-dma",
 ]
 
 [[package]]
@@ -38,6 +39,13 @@ dependencies = [
 [[package]]
 name = "badger-core"
 version = "0.1.0"
+
+[[package]]
+name = "badger-dma"
+version = "0.1.0"
+dependencies = [
+ "badger-abi",
+]
 
 [[package]]
 name = "badger-driver-pl011"

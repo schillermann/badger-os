@@ -10,3 +10,4 @@ badger-core = { path = "../../core" }
 
 [dev-dependencies]
 badger-abi = { path = "../../../abi" }
+badger-dma = { path = "../../../dma" }

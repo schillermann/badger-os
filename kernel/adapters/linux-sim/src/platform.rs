@@ -1049,4 +1049,127 @@ mod tests {
         assert!(MmioCap::new(uart_frames).is_some());
         assert_eq!(uart.irq(), Some(IrqLine::new(33)));
     }
+
+    #[test]
+    fn linux_sim_dma_driver_typestate_ring_respects_dma_cap_and_non_coherent_cache() {
+        use core::num::NonZeroU16;
+
+        use badger_abi::{CapSlot as AbiCapSlot, DmaHandle, ExclusivePage};
+        use badger_core::{
+            ArrayCapTable, CapRequirement, CapTable, Capability, DmaCap, DmaStreamId, SafeCapTable,
+            SandboxProfile,
+        };
+        use badger_dma::{
+            CacheAction, CacheEvent, CoherentDma, DeviceResetProof, DmaAddress, DmaBuf,
+            DmaDirection, DmaPage, DmaRange, DmaRing, FkCache, FkDma, RingOccupancy, SafeDma,
+        };
+
+        // Kernel grants an attenuated DmaCap (stream 0, max 2 pages) to a DMA driver sandbox:
+        let mut caps = SafeCapTable::new(
+            SandboxProfile::DMA_DRIVER,
+            8,
+            16,
+            ArrayCapTable::<16>::new(),
+        );
+        let dma_cap = DmaCap::new(DmaStreamId::new(0), NonZeroU16::new(2).unwrap());
+        let core_dma_slot = caps.grant(Capability::Dma(dma_cap)).unwrap();
+        assert!(caps
+            .resolve(core_dma_slot)
+            .unwrap()
+            .satisfies(CapRequirement::SubmitDma {
+                stream: DmaStreamId::new(0),
+                pages: NonZeroU16::new(1).unwrap(),
+            })
+            .is_ok());
+
+        // User-space #![forbid(unsafe_code)] driver constructs a 4 KiB page-aligned typestate ring:
+        let dma_handle = DmaHandle::new(AbiCapSlot::new(core_dma_slot.index()));
+        let mut ring = DmaRing::<DmaPage, 2>::new(dma_handle);
+        let mut channel = CoherentDma::<_, _, 4>::new(
+            SafeDma::new(FkDma::<4>::with_latency(1)),
+            FkCache::<8>::new(),
+        );
+
+        let slot0 = ring
+            .insert_ready(DmaBuf::new(
+                DmaPage::zeroed(),
+                ExclusivePage::from_index(1),
+                DmaAddress::new(0x4020_0000),
+            ))
+            .unwrap();
+        let slot1 = ring
+            .insert_ready(DmaBuf::new(
+                DmaPage::zeroed(),
+                ExclusivePage::from_index(2),
+                DmaAddress::new(0x4020_1000),
+            ))
+            .unwrap();
+
+        let mut tx = ring.take_slot(slot0).unwrap();
+        let tx_range = tx.write_from(0, b"badger-virtio-blk-sector").unwrap();
+        ring.put_ready(slot0, tx).unwrap();
+
+        let _t0 = ring
+            .submit_slot(slot0, &mut channel, tx_range, DmaDirection::ToDevice)
+            .unwrap();
+        let _t1 = ring
+            .submit_slot(
+                slot1,
+                &mut channel,
+                DmaRange::full(512),
+                DmaDirection::FromDevice,
+            )
+            .unwrap();
+        assert_eq!(ring.occupancy(), RingOccupancy::new(2, 0, 2, 0));
+
+        // First poll ticks both Pending; next two complete slot0 and slot1:
+        assert_eq!(ring.poll_any(&mut channel).unwrap(), None);
+        let c0 = ring.poll_any(&mut channel).unwrap().unwrap();
+        let c1 = ring.poll_any(&mut channel).unwrap().unwrap();
+        assert_eq!(c0.bytes_transferred(), 24);
+        assert_eq!(c1.bytes_transferred(), 512);
+
+        // Non-coherent cache maintenance cleaned slot0 before submit, clean+invalidated slot1
+        // before FromDevice submit, and invalidated slot1 on completion:
+        assert_eq!(channel.cache().len(), 3);
+        assert_eq!(
+            channel.cache().get(0),
+            Some(CacheEvent::new(
+                CacheAction::Clean,
+                DmaAddress::new(0x4020_0000),
+                24
+            ))
+        );
+        assert_eq!(
+            channel.cache().get(1),
+            Some(CacheEvent::new(
+                CacheAction::CleanAndInvalidate,
+                DmaAddress::new(0x4020_1000),
+                512
+            ))
+        );
+        assert_eq!(
+            channel.cache().get(2),
+            Some(CacheEvent::new(
+                CacheAction::Invalidate,
+                DmaAddress::new(0x4020_1000),
+                512
+            ))
+        );
+
+        // Simulate device fault -> abort in-flight transfer into quarantine and recover via reset proof:
+        let _t2 = ring
+            .submit_slot(
+                slot0,
+                &mut channel,
+                DmaRange::full(64),
+                DmaDirection::Bidirectional,
+            )
+            .unwrap();
+        assert_eq!(ring.abort_all(&mut channel).unwrap(), 1);
+        assert_eq!(ring.occupancy().quarantined(), 1);
+        let proof = DeviceResetProof::new(dma_handle, 1);
+        assert_eq!(ring.reclaim_quarantined(&proof), 1);
+        assert_eq!(ring.occupancy(), RingOccupancy::new(2, 2, 0, 0));
+    }
 }

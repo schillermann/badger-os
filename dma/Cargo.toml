@@ -1,0 +1,12 @@
+[package]
+name = "badger-dma"
+version = "0.1.0"
+edition = "2021"
+description = "Cache-line and page-aligned no_std DMA typestate and descriptor ring crate for Badger OS"
+
+[lib]
+name = "badger_dma"
+path = "src/lib.rs"
+
+[dependencies]
+badger-abi = { path = "../abi" }

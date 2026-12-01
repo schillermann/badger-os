@@ -3,6 +3,7 @@ members = [
     "abi",
     "apps/ipc-client",
     "apps/ipc-server",
+    "dma",
     "drivers/pl011",
     "kernel/core",
     "kernel/adapters/aarch64",
@@ -11,6 +12,7 @@ members = [
 ]
 default-members = [
     "abi",
+    "dma",
     "kernel/core",
     "kernel/adapters/linux-sim",
     "xtask",
