@@ -2892,4 +2892,193 @@ mod tests {
             .unwrap();
         assert_eq!(&buf[..b_len], b"bob-isolated-ok");
     }
+
+    #[test]
+    fn privacy_services_end_to_end_trusted_path_settings_clipboard_and_media() {
+        use badger_abi::{CapSlot, ChannelHandle, FrozenPage};
+        use badger_privacy::{
+            AuditedClipboard, AuditedConsole, AuditedMediaGate, AuditedSettings, ClipboardChannel,
+            ClipboardFault, CompositorInput, DriverCapProfile, FakeSensorDriver, GestureClipboard,
+            GestureKind, HardwareMuteSwitch, LockoutConsole, MediaBroker, MediaFault, MediaGate,
+            NetworkBlindDriver, OperatorConsole, RingAuditLog, SameRealmClipboard,
+            SecureAttentionKey, SensorDriver, SensorKind, SessionAuthority, SettingKey,
+            SettingValue, SettingsCatalog, SettingsVault, SingleConsumeClipboard, Theme, UserId,
+            WindowId,
+        };
+        use badger_storage::{
+            AccessMode, AppId, ChaCha20Poly1305, QuotaLimit, RealmId, StorageService,
+        };
+        use badger_store::{ContentHash, FkRamDisk, LogStore};
+
+        // 1. Sudo-free Multi-User Login & Trusted Path Operator Console
+        let owner = UserId::new(1).unwrap();
+        let owner_realm = RealmId::new(1).unwrap();
+        let alice = UserId::new(2).unwrap();
+        let alice_realm = RealmId::new(2).unwrap();
+        let bob = UserId::new(3).unwrap();
+        let bob_realm = RealmId::new(3).unwrap();
+
+        let mut sak = SecureAttentionKey::new(0x7001);
+        let base_console: OperatorConsole = OperatorConsole::bootstrap(
+            0x7001,
+            owner,
+            owner_realm,
+            b"owner-trusted-pass",
+            QuotaLimit::new(4096, 32),
+        )
+        .unwrap();
+        let mut console = AuditedConsole::new(
+            LockoutConsole::new(base_console, 3),
+            RingAuditLog::<32>::new(),
+        );
+
+        let admin = console
+            .enter_operator_console(sak.press(), b"owner-trusted-pass")
+            .unwrap();
+        console
+            .create_user(
+                &admin,
+                alice,
+                alice_realm,
+                b"alice-pass",
+                QuotaLimit::new(2048, 16),
+            )
+            .unwrap();
+        console
+            .create_user(
+                &admin,
+                bob,
+                bob_realm,
+                b"bob-pass",
+                QuotaLimit::new(2048, 16),
+            )
+            .unwrap();
+        console
+            .stage_os_update(&admin, 1, ContentHash::from_bytes([0x42; 32]))
+            .unwrap();
+        assert_eq!(console.confirm_os_update(&admin), Ok(1));
+        console.exit_operator_console(admin).unwrap();
+
+        let alice_session = console
+            .login_user(alice, b"alice-pass", ChannelHandle::new(CapSlot::new(10)))
+            .unwrap();
+        let call_app = AppId::new(50).unwrap();
+        let share = console
+            .share_container(
+                &alice_session,
+                bob_realm,
+                call_app,
+                AccessMode::ReadOnly,
+                ChannelHandle::new(CapSlot::new(11)),
+            )
+            .unwrap();
+        assert_eq!(share.mode(), AccessMode::ReadOnly);
+
+        // 2. Protected System Settings Service: app proposal requires Trusted Path confirmation
+        let settings_page = FrozenPage::new(CapSlot::new(20));
+        let mut settings = AuditedSettings::new(
+            SettingsVault::<8>::new(0x7001, settings_page),
+            RingAuditLog::<16>::new(),
+        );
+        let pid = settings
+            .propose(
+                call_app,
+                SettingKey::Theme,
+                SettingValue::Theme(Theme::Dark),
+            )
+            .unwrap();
+        assert_eq!(settings.snapshot().theme(), Theme::Light);
+        let snap = settings.confirm(sak.press(), pid).unwrap();
+        assert_eq!(snap.theme(), Theme::Dark);
+        assert_eq!(snap.revision(), 2);
+
+        // 3. Gesture-Only Compositor Clipboard with same-realm & single-consume decorators
+        let mut input = CompositorInput::new(0x9001);
+        let mut clipboard = AuditedClipboard::new(
+            SingleConsumeClipboard::new(SameRealmClipboard::new(GestureClipboard::new(0x9001))),
+            RingAuditLog::<16>::new(),
+        );
+        let win_a1 = WindowId::new(1).unwrap();
+        let win_a2 = WindowId::new(2).unwrap();
+        let win_b1 = WindowId::new(3).unwrap();
+        let clip_page = FrozenPage::new(CapSlot::new(30));
+
+        clipboard
+            .stage(
+                input.emit(GestureKind::Copy, win_a1, alice_realm),
+                clip_page,
+                256,
+            )
+            .unwrap();
+        assert_eq!(
+            clipboard.transfer(input.emit(GestureKind::Paste, win_b1, bob_realm)),
+            Err(ClipboardFault::CrossRealmDenied {
+                source: alice_realm,
+                target: bob_realm
+            })
+        );
+        let delivery = clipboard
+            .transfer(input.emit(GestureKind::Paste, win_a2, alice_realm))
+            .unwrap();
+        assert_eq!(delivery.page(), clip_page);
+        assert!(!clipboard.has_staged());
+
+        // 4. Media/Sensor Broker: network-blind drivers, consent, indicator & DMA cut-off
+        let mic = NetworkBlindDriver::new(FakeSensorDriver::new(
+            SensorKind::Microphone,
+            DriverCapProfile::isolated_hardware(1, 1, 1),
+            100,
+        ));
+        let cam = NetworkBlindDriver::new(FakeSensorDriver::new(
+            SensorKind::Camera,
+            DriverCapProfile::isolated_hardware(1, 1, 1),
+            200,
+        ));
+        let mut media = AuditedMediaGate::new(
+            HardwareMuteSwitch::new(MediaBroker::<_, _, 4>::new(0x7001, mic, cam).unwrap()),
+            RingAuditLog::<16>::new(),
+        );
+        let mic_cap = media
+            .open_session(
+                sak.press(),
+                SensorKind::Microphone,
+                call_app,
+                win_a1,
+                ChannelHandle::new(CapSlot::new(40)),
+            )
+            .unwrap();
+        assert!(media.indicator().mic_active());
+        assert_eq!(media.deliver_frame(&mic_cap).unwrap().slot().index(), 100);
+        assert_eq!(media.inner_mut().mute(SensorKind::Microphone), 1);
+        assert!(!media.indicator().mic_active());
+        assert!(!media.inner().inner().mic_driver().inner().is_dma_active());
+        assert_eq!(
+            media.deliver_frame(&mic_cap),
+            Err(MediaFault::HardwareMuted(SensorKind::Microphone))
+        );
+
+        // 5. Owner deletes Alice from Operator Console and purges her encrypted realm without decrypting
+        console.logout_user(alice_session).unwrap();
+        let disk = FkRamDisk::<64>::new();
+        let store = LogStore::<_, 64, 16, 8, 4>::format(disk, 4).unwrap();
+        let (mut storage, owner_storage_cap) =
+            StorageService::<_, _, 4, 4, 8, 8, 512, 1024>::bootstrap(
+                store,
+                ChaCha20Poly1305::new(),
+                0x7001,
+            );
+        storage
+            .create_realm(&owner_storage_cap, alice_realm, QuotaLimit::new(2048, 16))
+            .unwrap();
+
+        let admin2 = console
+            .enter_operator_console(sak.press(), b"owner-trusted-pass")
+            .unwrap();
+        let purged_realm = console.delete_user(&admin2, alice).unwrap();
+        assert_eq!(purged_realm, alice_realm);
+        storage
+            .purge_realm(&owner_storage_cap, purged_realm)
+            .unwrap();
+        console.exit_operator_console(admin2).unwrap();
+    }
 }

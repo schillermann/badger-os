@@ -1,0 +1,11 @@
+[package]
+name = "badger-privacy"
+version = "0.1.0"
+edition = "2021"
+description = "Trusted Path multi-user operator console, protected settings, gesture clipboard, and media broker for Badger OS"
+license = "MIT"
+
+[dependencies]
+badger-abi = { path = "../../abi" }
+badger-storage = { path = "../storage" }
+badger-store = { path = "../../store" }

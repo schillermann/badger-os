@@ -18,6 +18,7 @@ dependencies = [
  "badger-abi",
  "badger-core",
  "badger-dma",
+ "badger-privacy",
  "badger-storage",
  "badger-store",
  "badger-virtio",
@@ -75,6 +76,15 @@ dependencies = [
  "badger-abi",
  "badger-dma",
  "badger-virtio",
+]
+
+[[package]]
+name = "badger-privacy"
+version = "0.1.0"
+dependencies = [
+ "badger-abi",
+ "badger-storage",
+ "badger-store",
 ]
 
 [[package]]
