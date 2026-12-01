@@ -2742,4 +2742,154 @@ mod tests {
             "store must enforce free-space reserve on full medium"
         );
     }
+
+    #[test]
+    fn linux_sim_capability_storage_service_realms_portals_quotas_and_crash_safety() {
+        use badger_storage::{
+            AccessMode, AppId, ChaCha20Poly1305, ContainerArchive, CountedStorage, PathFault,
+            PortalFault, PortalRights, QuotaFault, QuotaLimit, RealmId, RealmKey, ScopedPath,
+            StorageFault, StorageOps, StorageService,
+        };
+        use badger_store::{CrashInjectingDevice, CrashPolicy, FkRamDisk, LogStore};
+
+        // 1. Mount CrashInjectingDevice -> LogStore -> StorageService -> CountedStorage
+        let disk = FkRamDisk::<128>::new();
+        let crash_dev = CrashInjectingDevice::<_, 32>::new(disk, CrashPolicy::Healthy);
+        let store = LogStore::<_, 128, 32, 16, 4>::format(crash_dev, 8).unwrap();
+        let (svc, owner) = StorageService::<_, _, 4, 8, 8, 8, 1024, 1600>::bootstrap(
+            store,
+            ChaCha20Poly1305::new(),
+            0x5402_A6E0_0000_0001,
+        );
+        let mut storage = CountedStorage::new(svc);
+
+        let alice = RealmId::new(1).unwrap();
+        let bob = RealmId::new(2).unwrap();
+        let notes = AppId::new(10).unwrap();
+        let viewer = AppId::new(20).unwrap();
+
+        let alice_key =
+            RealmKey::derive_from_passphrase(b"alice-passphrase", b"alice-salt", 8).unwrap();
+        let bob_key = RealmKey::derive_from_passphrase(b"bob-passphrase", b"bob-salt", 8).unwrap();
+
+        storage
+            .inner_mut()
+            .create_realm(&owner, alice, QuotaLimit::new(512, 10))
+            .unwrap();
+        storage
+            .inner_mut()
+            .create_realm(&owner, bob, QuotaLimit::new(512, 10))
+            .unwrap();
+
+        let alice_cap = storage.inner_mut().unlock_realm(alice, alice_key).unwrap();
+        let bob_cap = storage.inner_mut().unlock_realm(bob, bob_key).unwrap();
+
+        // 2. Confined path traversal is impossible by construction
+        assert_eq!(ScopedPath::parse("../escape"), Err(PathFault::DotSegment));
+        assert_eq!(
+            ScopedPath::parse("/etc/shadow"),
+            Err(PathFault::AbsolutePath)
+        );
+
+        // 3. Install confined notes app (bundle/ + data/) in Alice's encrypted realm
+        let mut bundle = ContainerArchive::<8, 1024>::new();
+        let elf_path = ScopedPath::parse("bin/notes.elf").unwrap();
+        bundle.put(elf_path, b"ELF-NOTES-V1").unwrap();
+        bundle
+            .put(ScopedPath::parse("manifest.toml").unwrap(), b"net=offline")
+            .unwrap();
+
+        let rec = storage
+            .inner_mut()
+            .install_package(&alice_cap, notes, 1, &bundle, QuotaLimit::new(128, 6))
+            .unwrap();
+
+        let doc_path = ScopedPath::parse("docs/plan.md").unwrap();
+        storage
+            .write_data_entry(&rec.data_cap(), &doc_path, b"v1-committed-secret")
+            .unwrap();
+
+        // 4. Crash injection during write_data_entry rolls back cleanly without corrupting v1
+        storage
+            .inner_mut()
+            .store_mut()
+            .device_mut()
+            .arm(CrashPolicy::FailOnFlush { flush_number: 1 });
+        assert!(storage
+            .write_data_entry(&rec.data_cap(), &doc_path, b"v2-crashed-mid-flush")
+            .is_err());
+        storage
+            .inner_mut()
+            .store_mut()
+            .device_mut()
+            .arm(CrashPolicy::Healthy);
+
+        let mut buf = [0u8; 64];
+        let n = storage
+            .read_data_entry(&rec.data_cap(), &doc_path, &mut buf)
+            .unwrap();
+        assert_eq!(&buf[..n], b"v1-committed-secret");
+
+        // 5. Quota enforcement rejects oversized write without altering state
+        assert!(matches!(
+            storage.write_data_entry(&rec.data_cap(), &doc_path, &[0x55; 120]),
+            Err(StorageFault::Quota(
+                QuotaFault::ContainerBytesExceeded { .. }
+            ))
+        ));
+
+        // 6. Single-file File Picker Portal grant with monotonic attenuation + revocation
+        let portal_rw = storage
+            .inner_mut()
+            .issue_portal(&alice_cap, notes, doc_path, viewer, PortalRights::ReadWrite)
+            .unwrap();
+        let portal_ro = portal_rw.attenuate(PortalRights::ReadOnly).unwrap();
+        assert_eq!(
+            storage.write_portal(&portal_ro, b"denied"),
+            Err(StorageFault::Portal(PortalFault::ReadOnlyPortal))
+        );
+        storage.write_portal(&portal_rw, b"v2-portal-edit").unwrap();
+        let m = storage.read_portal(&portal_ro, &mut buf).unwrap();
+        assert_eq!(&buf[..m], b"v2-portal-edit");
+
+        // 7. Local ReadOnly container sharing via attenuated DataCap
+        let shared_ro = rec.data_cap().attenuate(AccessMode::ReadOnly).unwrap();
+        assert_eq!(
+            storage.write_data_entry(&shared_ro, &doc_path, b"nope"),
+            Err(StorageFault::DataReadOnly)
+        );
+
+        // 8. Crypto-shred Alice's realm -> irreversible erasure; Bob's realm remains intact
+        storage.inner_mut().crypto_shred_realm(alice_cap).unwrap();
+        assert_eq!(
+            storage.read_data_entry(&rec.data_cap(), &doc_path, &mut buf),
+            Err(StorageFault::RealmShredded(alice))
+        );
+        assert_eq!(
+            storage.read_portal(&portal_ro, &mut buf),
+            Err(StorageFault::Portal(PortalFault::RevokedOrNotFound(
+                portal_ro.id()
+            )))
+        );
+        assert!(
+            storage
+                .inner_mut()
+                .collect_garbage()
+                .unwrap()
+                .reclaimed_blocks()
+                > 0
+        );
+
+        let bob_rec = storage
+            .inner_mut()
+            .install_package(&bob_cap, notes, 1, &bundle, QuotaLimit::new(128, 6))
+            .unwrap();
+        storage
+            .write_data_entry(&bob_rec.data_cap(), &doc_path, b"bob-isolated-ok")
+            .unwrap();
+        let b_len = storage
+            .read_data_entry(&bob_rec.data_cap(), &doc_path, &mut buf)
+            .unwrap();
+        assert_eq!(&buf[..b_len], b"bob-isolated-ok");
+    }
 }

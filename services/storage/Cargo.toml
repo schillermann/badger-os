@@ -1,0 +1,9 @@
+[package]
+name = "badger-storage"
+version = "0.1.0"
+edition = "2021"
+description = "Capability-based storage & package service on top of badger-store for Badger OS"
+license = "MIT"
+
+[dependencies]
+badger-store = { path = "../../store" }

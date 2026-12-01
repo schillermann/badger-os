@@ -12,4 +12,5 @@ badger-core = { path = "../../core" }
 badger-abi = { path = "../../../abi" }
 badger-dma = { path = "../../../dma" }
 badger-store = { path = "../../../store" }
+badger-storage = { path = "../../../services/storage" }
 badger-virtio = { path = "../../../drivers/virtio" }
