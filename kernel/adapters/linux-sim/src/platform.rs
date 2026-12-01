@@ -3479,4 +3479,92 @@ mod tests {
         bridge.read_block(BlockId::new(1), &mut got_block).unwrap();
         assert_eq!(got_block, block);
     }
+
+    #[test]
+    fn riscv64_adapter_runs_unmodified_badger_core_microkernel_and_matches_badger_abi() {
+        use badger_abi::WireFrame;
+        use badger_core::{
+            BannerKernel, CapSlot, CapTransfer, DriverAdmissionPolicy, FkConsole, FkIrqChip,
+            HardwareSubstrate, IpcVerb, Kernel, KernelEvent, KernelIntent, LiveKernel, Microkernel,
+            SyscallPayload,
+        };
+        use badger_riscv64::{
+            AuditedPlatform, CanonicalContextBank, CountedConsole, CountedContextBank, CountedMmu,
+            CrlfConsole, FkCpuControl, FkTimebase, FkTlbFence, MonotonicTimebase, PrefixedConsole,
+            RingTrapQueue, Riscv64Cpu, Riscv64Platform, RiscvContextBank, RiscvSyscallAbi,
+            RiscvTimer, SafeSv39Mmu, Sv39Mmu, TrapFrame,
+        };
+
+        // 1. Verify badger-abi WireFrame matches RiscvSyscallAbi (a0..a7) bit-for-bit
+        let wire = WireFrame::request(
+            badger_abi::IpcVerb::Call,
+            badger_abi::CapSlot::new(3),
+            [10, 20, 30, 40, 50, 60],
+            badger_abi::CapTransfer::Freeze(badger_abi::CapSlot::new(7)),
+        );
+        let mut frame = TrapFrame::for_user(0x0040_0000, 0x0080_0000, 0);
+        frame.regs_mut()[10..16].copy_from_slice(wire.words());
+        frame.regs_mut()[16] = wire.control_reg();
+        frame.regs_mut()[17] = wire.slots_reg();
+        frame.record_cause(8, 0); // U-mode ecall
+        let expected = SyscallPayload::ipc_request(
+            IpcVerb::Call,
+            CapSlot::new(3),
+            [10, 20, 30, 40, 50, 60],
+            CapTransfer::Freeze(CapSlot::new(7)),
+        );
+        assert_eq!(
+            frame.to_kernel_event(),
+            Some(KernelEvent::Syscall(expected))
+        );
+        assert_eq!(
+            RiscvSyscallAbi::from_regs(frame.regs()).to_payload(),
+            expected
+        );
+
+        // 2. Compose full RISC-V 64 platform with Yegor decorators and boot unmodified Microkernel
+        let mmu = CountedMmu::new(SafeSv39Mmu::new(
+            Sv39Mmu::<FkTlbFence, 8, 16>::new(FkTlbFence::new(), 0x8040_0000),
+            7,
+        ));
+        let irq = FkIrqChip::<16, 8>::new();
+        let timer = RiscvTimer::virt(MonotonicTimebase::new(FkTimebase::new(0)));
+        let ctx = CountedContextBank::new(CanonicalContextBank::new(RiscvContextBank::<4>::new()));
+        let substrate = HardwareSubstrate::with_contexts(mmu, irq, timer, ctx);
+
+        let mut traps = RingTrapQueue::<4>::new();
+        assert!(traps.push(KernelEvent::Syscall(expected)));
+        let mut platform = AuditedPlatform::new(Riscv64Platform::new(
+            Riscv64Cpu::qemu_virt(FkCpuControl::new()),
+            traps,
+            substrate,
+        ));
+        assert_eq!(
+            platform.capabilities().bus_master_policy(),
+            DriverAdmissionPolicy::RequireVerifiedSafeRust
+        );
+        platform
+            .apply(KernelIntent::MapPage {
+                domain: DomainId::new(1),
+                page: VirtualPage::from_aligned(0x0040_0000).unwrap(),
+                frame: FrameAddress::from_aligned(0x8050_0000).unwrap(),
+                access: PageAccess::ReadExecute,
+            })
+            .unwrap();
+
+        let mut console = CountedConsole::new(PrefixedConsole::new(
+            "[rv64] ",
+            CrlfConsole::new(FkConsole::<512>::new()),
+        ));
+        let mut live = BannerKernel::new("Badger OS - RISC-V 64 Test", Microkernel::new(platform))
+            .boot(&mut console);
+        live.step();
+        live.step();
+
+        assert!(console.bytes() > 0);
+        assert!(console.lines() >= 2);
+        let log = console.inner().inner().inner().text().unwrap();
+        assert!(log.contains("Badger OS - RISC-V 64 Test"));
+        assert!(log.contains("RV64GC"));
+    }
 }

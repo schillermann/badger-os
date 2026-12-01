@@ -13,6 +13,7 @@ badger-abi = { path = "../../../abi" }
 badger-dma = { path = "../../../dma" }
 badger-loader = { path = "../../../services/loader" }
 badger-privacy = { path = "../../../services/privacy" }
+badger-riscv64 = { path = "../riscv64-hal" }
 badger-rpi = { path = "../../../drivers/rpi" }
 badger-shell = { path = "../../../apps/shell" }
 badger-storage = { path = "../../../services/storage" }

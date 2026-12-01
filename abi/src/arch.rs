@@ -1,7 +1,7 @@
 use crate::envelope::{EnvelopeFault, PageBuffer, PAGE_SIZE};
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 use crate::gate::SyscallGate;
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 use crate::wire::WireFrame;
 
 /// Bare-metal AArch64 `EL0 -> EL1` unified IPC syscall gate (`svc #0` over `x0..x7`).
@@ -57,6 +57,102 @@ impl SyscallGate for Aarch64Gate {
         }
 
         WireFrame::from_raw([w0, w1, w2, w3, w4, w5], x6, x7)
+    }
+}
+
+/// Bare-metal RISC-V 64 (`U-mode -> S-mode`) unified IPC syscall gate (`ecall` over `a0..a7`).
+///
+/// Matches Badger OS's `adapter-riscv64` `RiscvSyscallAbi` / `SyscallRegisters` layout bit-for-bit.
+/// Intentionally omits `nomem` on `asm!` because `CapTransfer::Move` / `Freeze` can unmap or
+/// downgrade pages across the syscall boundary, acting as a full compiler memory fence.
+#[cfg(target_arch = "riscv64")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Riscv64Gate;
+
+#[cfg(target_arch = "riscv64")]
+impl Riscv64Gate {
+    /// Primary code-free constructor returning a RISC-V 64 `ecall` syscall gate.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+#[cfg(target_arch = "riscv64")]
+impl SyscallGate for Riscv64Gate {
+    #[inline]
+    fn invoke(&mut self, outbound: WireFrame) -> WireFrame {
+        let words = outbound.words();
+        let mut w0 = words[0];
+        let mut w1 = words[1];
+        let mut w2 = words[2];
+        let mut w3 = words[3];
+        let mut w4 = words[4];
+        let mut w5 = words[5];
+        let mut a6 = outbound.control_reg();
+        let mut a7 = outbound.slots_reg();
+
+        // SAFETY: `ecall` is the sole architectural U-mode -> S-mode trap in Badger OS on RV64.
+        // Registers `a0..a7` carry the 6-word payload and `IpcControl` descriptor; the kernel
+        // preserves all callee-saved registers (`s0..s11`, `sp`, `ra`, `gp`, `tp`) and writes
+        // the reply strictly into `a0..a7`. `options(nostack)` leaves memory clobberable so
+        // `Move` / `Freeze` page visibility changes are never reordered across the trap.
+        unsafe {
+            core::arch::asm!(
+                "ecall",
+                inout("a0") w0,
+                inout("a1") w1,
+                inout("a2") w2,
+                inout("a3") w3,
+                inout("a4") w4,
+                inout("a5") w5,
+                inout("a6") a6,
+                inout("a7") a7,
+                options(nostack),
+            );
+        }
+
+        WireFrame::from_raw([w0, w1, w2, w3, w4, w5], a6, a7)
+    }
+}
+
+/// Architecture-selected native bare-metal [`SyscallGate`] (`Aarch64Gate` on ARM64,
+/// `Riscv64Gate` on RISC-V 64) allowing user-space drivers and apps to remain ISA-agnostic.
+#[cfg(target_arch = "aarch64")]
+pub type NativeGate = Aarch64Gate;
+
+/// Architecture-selected native bare-metal [`SyscallGate`] (`Aarch64Gate` on ARM64,
+/// `Riscv64Gate` on RISC-V 64) allowing user-space drivers and apps to remain ISA-agnostic.
+#[cfg(target_arch = "riscv64")]
+pub type NativeGate = Riscv64Gate;
+
+/// Triggers an architectural illegal-instruction trap to terminate a faulting user process
+/// deterministically (`udf #0` on AArch64, `unimp` on RISC-V 64).
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FaultTrap;
+
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+impl FaultTrap {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+
+    /// Executes the architectural illegal-instruction trap and never returns.
+    pub fn trigger(self) -> ! {
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: `udf #0` raises an immediate EL0 illegal-instruction exception to abort the process.
+        unsafe {
+            core::arch::asm!("udf #0", options(noreturn));
+        }
+
+        #[cfg(target_arch = "riscv64")]
+        // SAFETY: `unimp` raises an immediate U-mode illegal-instruction exception to abort the process.
+        unsafe {
+            core::arch::asm!("unimp", options(noreturn));
+        }
     }
 }
 

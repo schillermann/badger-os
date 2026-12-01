@@ -6,8 +6,8 @@
 use core::panic::PanicInfo;
 
 use badger_abi::{
-    Aarch64Gate, CapSlot, CapTransfer, Channel, ChannelHandle, IpcError, IpcMessage, IpcVerb,
-    IrqHandle, MappedMmio, MmioHandle, MmioPortal, SafeGate, SyscallGate, WireFrame,
+    CapSlot, CapTransfer, Channel, ChannelHandle, IpcError, IpcMessage, IpcVerb, IrqHandle,
+    MappedMmio, MmioHandle, MmioPortal, NativeGate, SafeGate, SyscallGate, WireFrame,
 };
 use badger_rpi::{
     BcmEmmcDriver, BoundedMmioBus, RpiMmioBus, SafeSd, SdBlockDevice, SD_SECTOR_BYTES,
@@ -179,13 +179,13 @@ impl<G: SyscallGate> RpiSdService<G> {
 #[no_mangle]
 pub extern "C" fn _start(raw_descriptor: u64) -> ! {
     let desc = DriverDescriptor::decode(raw_descriptor);
-    let gate = SafeGate::new(Aarch64Gate::new());
+    let gate = SafeGate::new(NativeGate::new());
     RpiSdService::new(desc, gate).run()
 }
 
 #[panic_handler]
 fn panic(_info: &PanicInfo<'_>) -> ! {
-    let mut gate = Aarch64Gate::new();
+    let mut gate = NativeGate::new();
     let _ = gate.invoke(WireFrame::request(
         IpcVerb::Raw,
         CapSlot::new(0),

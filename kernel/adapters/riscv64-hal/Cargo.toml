@@ -1,0 +1,9 @@
+[package]
+name = "badger-riscv64"
+version = "0.1.0"
+edition = "2021"
+description = "Hardware-blind, #![forbid(unsafe_code)] RISC-V 64 (RV64GC / Sv39 / PLIC / SBI / NS16550A) architectural HAL and decorators for Badger OS"
+license = "MIT"
+
+[dependencies]
+badger-core = { path = "../../core" }

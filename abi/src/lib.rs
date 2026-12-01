@@ -23,6 +23,10 @@ pub mod wire;
 
 #[cfg(target_arch = "aarch64")]
 pub use arch::Aarch64Gate;
+#[cfg(target_arch = "riscv64")]
+pub use arch::Riscv64Gate;
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+pub use arch::{FaultTrap, NativeGate};
 pub use arch::{MappedMmio, MappedPage};
 pub use channel::{Channel, IpcError, IpcMessage, PageCourier, PageTransferFault};
 pub use driver::{IommuPortal, IrqLinePortal, MmioPortal, SocDmaPortal};

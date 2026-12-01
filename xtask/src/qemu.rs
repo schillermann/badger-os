@@ -48,6 +48,42 @@ impl<'a, P> QemuMachine<'a, P> {
     }
 }
 
+/// Launches the compiled `adapter-riscv64` ELF interactively inside `qemu-system-riscv64` (`virt`).
+pub struct QemuRiscvMachine<'a, P> {
+    workspace: &'a Path,
+    profile: P,
+}
+
+impl<'a, P> QemuRiscvMachine<'a, P> {
+    pub const fn new(workspace: &'a Path, profile: P) -> Self {
+        Self { workspace, profile }
+    }
+}
+
+impl<P: ArtifactProfile> Task for QemuRiscvMachine<'_, P> {
+    fn perform(&self) -> Result<(), String> {
+        let elf = self.profile.binary_path(
+            self.workspace,
+            "riscv64gc-unknown-none-elf",
+            "adapter-riscv64",
+        );
+        let args = vec![
+            OsString::from("-M"),
+            OsString::from("virt"),
+            OsString::from("-smp"),
+            OsString::from("2"),
+            OsString::from("-m"),
+            OsString::from("512M"),
+            OsString::from("-nographic"),
+            OsString::from("-bios"),
+            OsString::from("default"),
+            OsString::from("-kernel"),
+            elf.into_os_string(),
+        ];
+        DynamicProcess::new(self.workspace, "qemu-system-riscv64", args).perform()
+    }
+}
+
 impl<P: ArtifactProfile> Task for QemuMachine<'_, P> {
     fn perform(&self) -> Result<(), String> {
         let image = self.profile.binary_path(

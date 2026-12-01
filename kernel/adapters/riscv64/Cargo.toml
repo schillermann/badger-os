@@ -1,0 +1,16 @@
+[package]
+name = "adapter-riscv64"
+version = "0.1.0"
+edition = "2021"
+description = "RISC-V 64 (RV64GC / Sv39 / QEMU virt) bare-metal hardware adapter for Badger OS"
+license = "MIT"
+
+[dependencies]
+badger-core = { path = "../../core" }
+badger-riscv64 = { path = "../riscv64-hal" }
+
+[[bin]]
+name = "adapter-riscv64"
+path = "src/main.rs"
+test = false
+bench = false

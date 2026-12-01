@@ -6,8 +6,9 @@
 use core::panic::PanicInfo;
 
 use badger_abi::{
-    Aarch64Gate, CapSlot, CapTransfer, Channel, ChannelHandle, EnvelopePage, ExclusivePage,
-    FrozenEnvelope, IpcMessage, IpcVerb, MappedPage, PageCourier, SafeGate, SyscallGate, WireFrame,
+    CapSlot, CapTransfer, Channel, ChannelHandle, EnvelopePage, ExclusivePage, FaultTrap,
+    FrozenEnvelope, IpcMessage, IpcVerb, MappedPage, NativeGate, PageCourier, SafeGate,
+    SyscallGate, WireFrame,
 };
 
 const OP_SUM_XOR: u64 = 0x0001_0000;
@@ -175,22 +176,19 @@ impl<G: SyscallGate> IpcClientSession<G> {
 pub extern "C" fn _start(raw_bootstrap: u64) -> ! {
     IpcClientSession::new(
         BootstrapDescriptor::decode(raw_bootstrap),
-        SafeGate::new(Aarch64Gate::new()),
+        SafeGate::new(NativeGate::new()),
     )
     .execute()
 }
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
-    let mut gate = Aarch64Gate::new();
+    let mut gate = NativeGate::new();
     let _ = gate.invoke(WireFrame::request(
         IpcVerb::Raw,
         CapSlot::new(0),
         [CLIENT_PANIC_TAG, 0, 0, 0, 0, 0],
         CapTransfer::None,
     ));
-    // SAFETY: Intentional unrecoverable EL0 trap after reporting panic sentinel.
-    unsafe {
-        core::arch::asm!("udf #0", options(noreturn));
-    }
+    FaultTrap::new().trigger()
 }

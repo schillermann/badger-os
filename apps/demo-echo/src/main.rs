@@ -6,9 +6,8 @@
 use core::panic::PanicInfo;
 
 use badger_abi::{
-    Aarch64Gate, CapSlot, CapTransfer, Channel, ChannelHandle, CountedGate, EnvelopePage,
-    ExclusivePage, FrozenEnvelope, IpcVerb, MappedPage, PageCourier, SafeGate, SyscallGate,
-    WireFrame,
+    CapSlot, CapTransfer, Channel, ChannelHandle, CountedGate, EnvelopePage, ExclusivePage,
+    FrozenEnvelope, IpcVerb, MappedPage, NativeGate, PageCourier, SafeGate, SyscallGate, WireFrame,
 };
 
 const OP_FILTER_PAGE: u64 = 0x0020_0000;
@@ -195,7 +194,7 @@ impl<G: SyscallGate, F: ByteFilter> EchoService<G, F> {
 #[link_section = ".text._start"]
 pub extern "C" fn _start(bootstrap_raw: u64) -> ! {
     let bootstrap = BootstrapDescriptor::decode(bootstrap_raw);
-    let gate = SafeGate::new(CountedGate::new(Aarch64Gate::new()));
+    let gate = SafeGate::new(CountedGate::new(NativeGate::new()));
     let filter = PrefixedFilter::new(
         b"BADGER-ECHO:",
         UppercaseFilter::new(TrimmedFilter::new(IdentityFilter)),
@@ -205,7 +204,7 @@ pub extern "C" fn _start(bootstrap_raw: u64) -> ! {
 
 #[panic_handler]
 fn panic(_info: &PanicInfo<'_>) -> ! {
-    let mut gate = Aarch64Gate::new();
+    let mut gate = NativeGate::new();
     let frame = WireFrame::request(
         IpcVerb::Raw,
         CapSlot::new(0),

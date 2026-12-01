@@ -20,11 +20,20 @@ dependencies = [
  "badger-dma",
  "badger-loader",
  "badger-privacy",
+ "badger-riscv64",
  "badger-rpi",
  "badger-shell",
  "badger-storage",
  "badger-store",
  "badger-virtio",
+]
+
+[[package]]
+name = "adapter-riscv64"
+version = "0.1.0"
+dependencies = [
+ "badger-core",
+ "badger-riscv64",
 ]
 
 [[package]]
@@ -118,6 +127,13 @@ dependencies = [
  "badger-abi",
  "badger-storage",
  "badger-store",
+]
+
+[[package]]
+name = "badger-riscv64"
+version = "0.1.0"
+dependencies = [
+ "badger-core",
 ]
 
 [[package]]

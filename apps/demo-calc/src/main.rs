@@ -6,7 +6,7 @@
 use core::panic::PanicInfo;
 
 use badger_abi::{
-    Aarch64Gate, CapSlot, CapTransfer, Channel, ChannelHandle, CountedGate, IpcMessage, IpcVerb,
+    CapSlot, CapTransfer, Channel, ChannelHandle, CountedGate, IpcMessage, IpcVerb, NativeGate,
     SafeGate, SyscallGate, WireFrame,
 };
 
@@ -176,14 +176,14 @@ impl<G: SyscallGate, E: Evaluator> CalcService<G, E> {
 #[link_section = ".text._start"]
 pub extern "C" fn _start(bootstrap_raw: u64) -> ! {
     let channel = ChannelHandle::from_index((bootstrap_raw & 0xffff) as u16);
-    let gate = SafeGate::new(CountedGate::new(Aarch64Gate::new()));
+    let gate = SafeGate::new(CountedGate::new(NativeGate::new()));
     let evaluator = BudgetedEvaluator::new(CheckedEvaluator, 1024);
     CalcService::new(channel, gate, evaluator).serve()
 }
 
 #[panic_handler]
 fn panic(_info: &PanicInfo<'_>) -> ! {
-    let mut gate = Aarch64Gate::new();
+    let mut gate = NativeGate::new();
     let frame = WireFrame::request(
         IpcVerb::Raw,
         CapSlot::new(0),

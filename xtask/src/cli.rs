@@ -5,9 +5,9 @@ use std::process::ExitCode;
 
 use crate::cargo::{
     ArtifactProfile, DebugProfile, HostSuite, KernelCompilation, LinuxSimulation, QualityGate,
-    ReleaseProfile, WatchedBuild, WorkspaceCheck,
+    ReleaseProfile, RiscvKernelCompilation, WatchedBuild, WatchedRiscvBuild, WorkspaceCheck,
 };
-use crate::qemu::{QemuMachine, QemuSmokeTest};
+use crate::qemu::{QemuMachine, QemuRiscvMachine, QemuSmokeTest};
 use crate::task::{AnnouncedTask, Sequence, Task, TimedTask};
 
 const MANUAL_TEXT: &str = "\
@@ -17,13 +17,15 @@ USAGE:
     cargo xtask <SUBCOMMAND> [--release]
 
 SUBCOMMANDS:
-    build   Compile `adapter-aarch64` for `aarch64-unknown-none`
-    run     Build `adapter-aarch64` and boot it inside QEMU (`virt`, Cortex-A72)
-    sim     Run `badger-core` natively on Linux via `adapter-linux-sim`
-    test    Run fmt, clippy, host tests, Linux sim, bare-metal build & QEMU EL1/EL2 smoke tests
-    lint    Run formatting (`cargo fmt --check`) and Clippy (`-D warnings`) audits
-    check   Type-check all host crates and bare-metal `adapter-aarch64`
-    help    Display this manual
+    build         Compile `adapter-aarch64` for `aarch64-unknown-none`
+    build-riscv64 Compile `adapter-riscv64` for `riscv64gc-unknown-none-elf`
+    run           Build `adapter-aarch64` and boot it inside QEMU (`virt`, Cortex-A72)
+    run-riscv64   Build `adapter-riscv64` and boot it inside QEMU (`virt`, RV64GC/OpenSBI)
+    sim           Run `badger-core` natively on Linux via `adapter-linux-sim`
+    test          Run fmt, clippy, host tests, Linux sim, AArch64/RISC-V builds & QEMU smoke tests
+    lint          Run formatting (`cargo fmt --check`) and Clippy (`-D warnings`) audits
+    check         Type-check all host crates, `adapter-aarch64`, and `adapter-riscv64`
+    help          Display this manual
 ";
 
 /// Writes the `cargo xtask` command reference into an encapsulated [`Write`] destination.
@@ -135,11 +137,20 @@ impl<'a> CliTask<'a> {
     ) -> Result<(), String> {
         match subcommand {
             "build" => WatchedBuild::new(self.workspace, profile).perform(),
+            "build-riscv64" => WatchedRiscvBuild::new(self.workspace, profile).perform(),
             "run" => Sequence::new(
                 WatchedBuild::new(self.workspace, profile),
                 AnnouncedTask::new(
                     "Booting Badger OS in QEMU (Ctrl+A then X to exit)",
                     QemuMachine::new(self.workspace, profile),
+                ),
+            )
+            .perform(),
+            "run-riscv64" => Sequence::new(
+                WatchedRiscvBuild::new(self.workspace, profile),
+                AnnouncedTask::new(
+                    "Booting Badger OS RISC-V 64 in QEMU (Ctrl+A then X to exit)",
+                    QemuRiscvMachine::new(self.workspace, profile),
                 ),
             )
             .perform(),
@@ -170,7 +181,13 @@ impl<'a> CliTask<'a> {
                                     "Compiling bare-metal adapter-aarch64",
                                     KernelCompilation::new(self.workspace, profile),
                                 ),
-                                QemuSmokeTest::new(self.workspace, profile),
+                                Sequence::new(
+                                    AnnouncedTask::new(
+                                        "Compiling bare-metal adapter-riscv64",
+                                        RiscvKernelCompilation::new(self.workspace, profile),
+                                    ),
+                                    QemuSmokeTest::new(self.workspace, profile),
+                                ),
                             ),
                         ),
                     ),

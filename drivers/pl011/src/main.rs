@@ -6,9 +6,9 @@
 use core::panic::PanicInfo;
 
 use badger_abi::{
-    Aarch64Gate, CapSlot, CapTransfer, Channel, ChannelHandle, IpcError, IpcMessage, IpcVerb,
-    IrqHandle, IrqLinePortal, MappedMmio, MmioHandle, MmioPortal, SafeGate, SyscallGate, WireFrame,
-    PAGE_SIZE,
+    CapSlot, CapTransfer, Channel, ChannelHandle, IpcError, IpcMessage, IpcVerb, IrqHandle,
+    IrqLinePortal, MappedMmio, MmioHandle, MmioPortal, NativeGate, SafeGate, SyscallGate,
+    WireFrame, PAGE_SIZE,
 };
 
 const UART_DR: usize = 0x00;
@@ -273,13 +273,13 @@ impl<G: SyscallGate> Pl011Service<G> {
 #[no_mangle]
 pub extern "C" fn _start(arg0: u64) -> ! {
     let desc = DriverDescriptor::decode(arg0);
-    let gate = SafeGate::new(Aarch64Gate::new());
+    let gate = SafeGate::new(NativeGate::new());
     Pl011Service::new(desc, gate).run()
 }
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
-    let mut gate = Aarch64Gate::new();
+    let mut gate = NativeGate::new();
     let _ = gate.invoke(WireFrame::request(
         IpcVerb::Raw,
         CapSlot::new(0),

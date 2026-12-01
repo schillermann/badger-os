@@ -3,3 +3,6 @@ xtask = "run --package xtask --"
 
 [target.aarch64-unknown-none]
 runner = "qemu-system-aarch64 -M virt -cpu cortex-a72 -smp 4 -m 512M -net none -nographic -kernel"
+
+[target.riscv64gc-unknown-none-elf]
+runner = "qemu-system-riscv64 -M virt -smp 2 -m 512M -nographic -bios default -kernel"

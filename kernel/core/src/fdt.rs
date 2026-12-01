@@ -240,6 +240,12 @@ pub enum DeviceKind {
     /// Broadcom / Arasan SDHCI / EMMC2 controller (`brcm,bcm2835-sdhci`, `brcm,bcm2711-emmc2`,
     /// `brcm,bcm2835-sdhost`, `arasan,sdhci-8.9a`).
     BcmEmmc,
+    /// 16550A-compatible UART (`ns16550a`, `ns16550`, `snps,dw-apb-uart`).
+    Ns16550Uart,
+    /// RISC-V Platform-Level Interrupt Controller (`riscv,plic0`, `sifive,plic-1.0.0`).
+    RiscvPlic,
+    /// RISC-V Core-Local Interruptor (`riscv,clint0`, `sifive,clint0`).
+    RiscvClint,
 }
 
 /// Discovered hardware peripheral descriptor (primary/secondary MMIO apertures + optional IRQ).
@@ -876,6 +882,30 @@ impl<'a> GicIrqCells<'a> {
     }
 }
 
+/// Decodes single-cell (`#interrupt-cells = <1>`) RISC-V PLIC interrupt properties.
+struct PlicIrqCells<'a> {
+    raw: &'a [u8],
+}
+
+impl<'a> PlicIrqCells<'a> {
+    const fn new(raw: &'a [u8]) -> Self {
+        Self { raw }
+    }
+
+    fn irq_at(self, index: usize) -> Option<IrqLine> {
+        if self.raw.len() != 4 {
+            return None;
+        }
+        let offset = index.checked_mul(4)?;
+        let reader = BigEndianSlice::new(self.raw);
+        let irq_num = reader.u32_at(offset).ok()?;
+        if irq_num == 0 {
+            return None;
+        }
+        Some(IrqLine::new(irq_num))
+    }
+}
+
 /// Per-depth cell inheritance frame pushed on `FDT_BEGIN_NODE` and popped on `FDT_END_NODE`.
 #[derive(Clone, Copy)]
 struct CellScope {
@@ -952,6 +982,15 @@ impl<'a> NodeCapture<'a> {
             || compat.contains("arasan,sdhci-8.9a")
         {
             Some(DeviceKind::BcmEmmc)
+        } else if compat.contains("ns16550a")
+            || compat.contains("ns16550")
+            || compat.contains("snps,dw-apb-uart")
+        {
+            Some(DeviceKind::Ns16550Uart)
+        } else if compat.contains("riscv,plic0") || compat.contains("sifive,plic-1.0.0") {
+            Some(DeviceKind::RiscvPlic)
+        } else if compat.contains("riscv,clint0") || compat.contains("sifive,clint0") {
+            Some(DeviceKind::RiscvClint)
         } else {
             None
         }
@@ -1028,7 +1067,9 @@ impl<const MAX_RAM: usize, const MAX_RESV: usize, const MAX_DEVS: usize>
                         .irq_at(1)
                         .or_else(|| GicIrqCells::new(raw_irq).irq_at(0))
                 }
-                (_, Some(raw_irq)) => GicIrqCells::new(raw_irq).irq_at(0),
+                (_, Some(raw_irq)) => GicIrqCells::new(raw_irq)
+                    .irq_at(0)
+                    .or_else(|| PlicIrqCells::new(raw_irq).irq_at(0)),
                 (_, None) => None,
             };
             self.peripherals
@@ -1782,6 +1823,89 @@ mod tests {
         assert_eq!(
             board.first_device(DeviceKind::BcmEmmc).unwrap().irq(),
             Some(IrqLine::new(32 + 126))
+        );
+    }
+
+    #[test]
+    fn discovers_riscv64_qemu_virt_uart_plic_clint_and_virtio_devices() {
+        let mut b = TestFdtBuilder::new();
+        b.begin_node("");
+        b.prop_bytes("model", b"riscv-virtio,qemu\0");
+        b.prop_u32("#address-cells", 2);
+        b.prop_u32("#size-cells", 2);
+
+        b.begin_node("cpus");
+        b.begin_node("cpu@0");
+        b.prop_bytes("device_type", b"cpu\0");
+        b.prop_bytes("compatible", b"riscv\0");
+        b.end_node();
+        b.begin_node("cpu@1");
+        b.prop_bytes("device_type", b"cpu\0");
+        b.prop_bytes("compatible", b"riscv\0");
+        b.end_node();
+        b.end_node();
+
+        b.begin_node("memory@80000000");
+        b.prop_bytes("device_type", b"memory\0");
+        b.prop_u32_list("reg", &[0, 0x8000_0000, 0, 0x0800_0000]);
+        b.end_node();
+
+        b.begin_node("soc");
+        b.prop_u32("#address-cells", 2);
+        b.prop_u32("#size-cells", 2);
+
+        b.begin_node("serial@10000000");
+        b.prop_bytes("compatible", b"ns16550a\0");
+        b.prop_u32_list("reg", &[0, 0x1000_0000, 0, 0x100]);
+        b.prop_u32_list("interrupts", &[10]);
+        b.end_node();
+
+        b.begin_node("plic@c000000");
+        b.prop_bytes("compatible", b"sifive,plic-1.0.0\0riscv,plic0\0");
+        b.prop_u32_list("reg", &[0, 0x0c00_0000, 0, 0x0060_0000]);
+        b.end_node();
+
+        b.begin_node("clint@2000000");
+        b.prop_bytes("compatible", b"sifive,clint0\0riscv,clint0\0");
+        b.prop_u32_list("reg", &[0, 0x0200_0000, 0, 0x1_0000]);
+        b.end_node();
+
+        b.begin_node("virtio_mmio@10001000");
+        b.prop_bytes("compatible", b"virtio,mmio\0");
+        b.prop_u32_list("reg", &[0, 0x1000_1000, 0, 0x1000]);
+        b.prop_u32_list("interrupts", &[1]);
+        b.end_node();
+
+        b.end_node();
+        b.end_node();
+
+        let mut buf = [0_u8; 3072];
+        let len = b.build(&mut buf);
+        let board = FdtDeviceTree::new(&buf[..len])
+            .discover()
+            .expect("RISC-V QEMU virt FDT must parse cleanly");
+
+        assert_eq!(board.model(), "riscv-virtio,qemu");
+        assert_eq!(board.cpu_count(), 2);
+        assert_eq!(
+            board.first_device(DeviceKind::Ns16550Uart).unwrap().mmio(),
+            PhysicalSpan::new(0x1000_0000, 0x100)
+        );
+        assert_eq!(
+            board.first_device(DeviceKind::Ns16550Uart).unwrap().irq(),
+            Some(IrqLine::new(10))
+        );
+        assert_eq!(
+            board.first_device(DeviceKind::RiscvPlic).unwrap().mmio(),
+            PhysicalSpan::new(0x0c00_0000, 0x0060_0000)
+        );
+        assert_eq!(
+            board.first_device(DeviceKind::RiscvClint).unwrap().mmio(),
+            PhysicalSpan::new(0x0200_0000, 0x1_0000)
+        );
+        assert_eq!(
+            board.first_device(DeviceKind::VirtioMmio).unwrap().irq(),
+            Some(IrqLine::new(1))
         );
     }
 }
