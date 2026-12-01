@@ -54,7 +54,7 @@ Move all device drivers out of the kernel and confine third-party hardware acces
 ## Phase 4: Core System Services, App Sandbox & Privacy Brokers
 Build a usable, privacy-preserving user-space environment on top of the microkernel.
 
-- [ ] Implement `init` / Root Capability Manager (spawns drivers and apps from declarative manifests with least-privilege `CapTable` grants)
+- [x] Implement `init` / Root Capability Manager (spawns drivers and apps from declarative manifests with least-privilege `CapTable` grants)
 - [ ] Add VirtIO block & network user-space drivers for QEMU `virt` (with coarse 3-tier `Offline` / `LAN-Only` / `Internet-Only` `NetCap` enforcement)
 - [ ] Build `badger-store` core as `no_std` library with a `BlockDevice` trait (append-only log, content-hash Merkle tree, A/B root-pointer commit with `pending`/`confirmed` system roots, root pinning, free-space reserve, GC, flash-wear-friendly batched group commits), tested on `adapter-linux-sim` with crash injection
 - [ ] Build capability-based storage & package service on top of `badger-store` (`bundle/` + `data/` app confinement, per-user encrypted realms with crypto-shredding, quotas & single-file portal grants)

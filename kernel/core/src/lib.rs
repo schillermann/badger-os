@@ -56,6 +56,10 @@
 //!   [`CoreReaction`], [`BoundedPageSpace`], [`SafeMmu`], [`SafeIrqChip`], [`SafeTimer`],
 //!   [`SafeCapTable`], [`SafeContextBank`], [`SafeSchedule`], [`SafeProcessSpace`],
 //!   [`SafeEndpointBank`])
+//! - Root Capability Authority / `init` ([`RootAuthority`], [`TableRootAuthority`],
+//!   [`BootLauncher`], [`ServiceManifest`], [`BootManifest`], [`CapGrantSpec`],
+//!   [`CappedRootAuthority`], [`RoleFilteredRootAuthority`], [`SealedRootAuthority`],
+//!   [`CountedRootAuthority`], [`TracedRootAuthority`], [`SafeRootAuthority`], [`FkRootAuthority`])
 //! - Strict `W^X` ELF64 parser ([`ElfImage`]) and Flattened DeviceTree (FDT v17) hardware
 //!   discovery ([`DeviceTree`], [`FdtBlob`], [`BoardInventory`], [`PhysicalSpan`],
 //!   [`BoundedDeviceTree`], [`ReservedBlobDeviceTree`], [`SafeDeviceTree`], [`FkDeviceTree`])
@@ -74,6 +78,7 @@ pub mod elf;
 pub mod event;
 pub mod fdt;
 pub mod frame;
+pub mod init;
 pub mod iommu;
 pub mod ipc;
 pub mod irq;
@@ -141,6 +146,14 @@ pub use fdt::{
 pub use frame::{
     ContiguousFramePool, FkFramePool, FrameFault, FramePool, FrameSpan, QuarantinedFramePool,
     QuotaFramePool, ReservedFramePool, TracedFramePool,
+};
+pub use init::{
+    AuthorityCounts, BootLauncher, BootManifest, BundleReceipt, CapGrantSpec, CappedRootAuthority,
+    CountedRootAuthority, EntrySeed, FkRootAuthority, GrantedCap, InitFault, ManifestFault,
+    RevokedService, RoleFilteredRootAuthority, RootAuthority, SafeRootAuthority,
+    SealedRootAuthority, ServiceLabel, ServiceManifest, ServiceRole, SpawnReceipt,
+    TableRootAuthority, TracedRootAuthority, DEFAULT_MAX_BOOT_SERVICES, MAX_MANIFEST_GRANTS,
+    MAX_SERVICE_LABEL_BYTES,
 };
 pub use iommu::{
     AbsentIommu, BoundedStreamIommu, CappedIommu, CountedIommu, DmaAccess, FkIommu, IoVirtualPage,

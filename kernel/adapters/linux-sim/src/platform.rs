@@ -2156,4 +2156,225 @@ mod tests {
         assert!(sim.iommu_mapping_at(stream, iova).is_none());
         assert_eq!(sim.iotlb_flushes(), 1);
     }
+
+    #[test]
+    fn linux_sim_init_spawns_manifest_services_enforces_least_privilege_and_routes_ipc() {
+        use badger_core::{
+            BoardInventory, BoardLabel, BootLauncher, BootManifest, CapFault, CapGrantSpec,
+            CapSlot, ChannelRights, ContiguousFramePool, DeviceKind, EndpointBank, EndpointId,
+            InitFault, IpcFault, IpcPortal, IpcVerb, OwnedPageSpace, PeripheralEntry,
+            PeripheralList, PhysicalSpan, ProcessFault, ProcessMemoryOutcome,
+            RendezvousEndpointBank, RootAuthority, SafeEndpointBank, SafeRootAuthority,
+            ServiceLabel, ServiceManifest, SpanList, TableRootAuthority,
+        };
+
+        let mut ram = SpanList::new();
+        ram.push(PhysicalSpan::new(0x4000_0000, 0x0400_0000).unwrap())
+            .unwrap();
+        let mut peripherals = PeripheralList::new();
+        peripherals
+            .record(PeripheralEntry::new(
+                DeviceKind::Pl011Uart,
+                PhysicalSpan::new(0x0900_0000, 0x1000),
+                None,
+                Some(IrqLine::new(33)),
+            ))
+            .unwrap();
+        let inventory = BoardInventory::new(
+            BoardLabel::from_str_truncating("linux-sim-virt"),
+            2,
+            ram,
+            SpanList::new(),
+            peripherals,
+        );
+
+        let manifest_text = r#"
+            [service]
+            name = "pl011-uart"
+            role = "mmio-driver"
+            entry = 0x400000
+            stack = 0x501000
+            cpu_budget_us = 2000
+            cpu_period_us = 10000
+            ram_pages = 8
+            cap_quota = 8
+            grant = "mmio:pl011:0"
+            grant = "irq:pl011:0"
+
+            [service]
+            name = "ipc-server"
+            role = "application"
+            entry = 0x400000
+            stack = 0x501000
+            cpu_budget_us = 2000
+            cpu_period_us = 10000
+            ram_pages = 8
+            cap_quota = 8
+            grant = "channel:42:recv"
+            grant = "timer:read:1000"
+
+            [service]
+            name = "ipc-client"
+            role = "pure-app"
+            entry = 0x400000
+            stack = 0x501000
+            cpu_budget_us = 1000
+            cpu_period_us = 10000
+            ram_pages = 4
+            cap_quota = 4
+            grant = "channel:42:send"
+        "#;
+
+        let bundle = BootManifest::<4>::parse(manifest_text).expect("valid boot manifest");
+        let mut sim = LinuxSimPlatform::new();
+        let caps = sim.capabilities();
+        let pool = ContiguousFramePool::<1>::new(FrameSpan::new(
+            FrameAddress::from_aligned(0x4100_0000).unwrap(),
+            32,
+        ));
+        let pages = OwnedPageSpace::<ContiguousFramePool<1>, 32>::new(pool);
+        let mut processes = ProcessTable::<
+            RoundRobinSchedule<8>,
+            OwnedPageSpace<ContiguousFramePool<1>, 32>,
+            8,
+            16,
+        >::new(RoundRobinSchedule::<8>::new(), pages);
+
+        let authority = SafeRootAuthority::new(4, TableRootAuthority::<4>::new(inventory, caps));
+        let mut launcher = BootLauncher::new(authority);
+        let receipts = launcher
+            .launch(&bundle, &mut processes, &mut sim)
+            .expect("init launches boot manifest");
+        assert_eq!(receipts.len(), 3);
+
+        // 1. PL011 driver maps its FDT-resolved MMIO aperture; PureApp client cannot.
+        let uart = receipts
+            .find(ServiceLabel::new("pl011-uart").unwrap())
+            .unwrap();
+        let server = receipts
+            .find(ServiceLabel::new("ipc-server").unwrap())
+            .unwrap();
+        let client = receipts
+            .find(ServiceLabel::new("ipc-client").unwrap())
+            .unwrap();
+
+        let uart_mmio_slot = uart
+            .slot_for(CapGrantSpec::DeviceMmio {
+                kind: DeviceKind::Pl011Uart,
+                index: 0,
+            })
+            .unwrap();
+        let mmio_vpage = VirtualPage::from_aligned(0x0070_0000).unwrap();
+        assert_eq!(
+            processes
+                .apply_memory(
+                    uart.domain(),
+                    ProcessMemoryOp::MapMmio {
+                        slot: uart_mmio_slot,
+                        frame_offset: 0,
+                        vpage: mmio_vpage,
+                    },
+                    &mut sim,
+                )
+                .unwrap(),
+            ProcessMemoryOutcome::Mapped(FrameAddress::from_aligned(0x0900_0000).unwrap())
+        );
+        assert_eq!(
+            sim.mapping_at(uart.domain(), mmio_vpage),
+            Some((
+                FrameAddress::from_aligned(0x0900_0000).unwrap(),
+                PageAccess::DeviceMmio
+            ))
+        );
+
+        // PureApp client has no MmioCap (slot 0 is its ChannelCap).
+        assert!(processes
+            .apply_memory(
+                client.domain(),
+                ProcessMemoryOp::MapMmio {
+                    slot: CapSlot::new(0),
+                    frame_offset: 0,
+                    vpage: mmio_vpage,
+                },
+                &mut sim,
+            )
+            .is_err());
+
+        // 2. Live IPC exchange between init-spawned client (SendOnly) and server (ReceiveOnly).
+        let server_ch = server
+            .slot_for(CapGrantSpec::Channel {
+                endpoint: EndpointId::new(42),
+                rights: ChannelRights::ReceiveOnly,
+            })
+            .unwrap();
+        let client_ch = client
+            .slot_for(CapGrantSpec::Channel {
+                endpoint: EndpointId::new(42),
+                rights: ChannelRights::SendOnly,
+            })
+            .unwrap();
+        let mut endpoints = SafeEndpointBank::new(64, 4, RendezvousEndpointBank::<4, 4>::new());
+        endpoints.open_endpoint(EndpointId::new(42)).unwrap();
+        let mut portal = IpcPortal::new(&mut processes, &mut endpoints);
+
+        // Server posts blocking Receive.
+        let recv_req =
+            SyscallPayload::ipc_request(IpcVerb::Receive, server_ch, [0; 6], CapTransfer::None);
+        portal
+            .execute_syscall(server.domain(), recv_req, &mut sim)
+            .expect("server blocks on receive");
+
+        // Client sends 6-word payload on its least-privilege SendOnly channel.
+        let send_req = SyscallPayload::ipc_request(
+            IpcVerb::Send,
+            client_ch,
+            [0xbad6_e200, 1, 2, 3, 4, 5],
+            CapTransfer::None,
+        );
+        portal
+            .execute_syscall(client.domain(), send_req, &mut sim)
+            .expect("client delivers message");
+
+        // Client attempting Receive on its SendOnly channel is rejected with InsufficientRights.
+        let bad_recv =
+            SyscallPayload::ipc_request(IpcVerb::Receive, client_ch, [0; 6], CapTransfer::None);
+        assert_eq!(
+            portal.execute_syscall(client.domain(), bad_recv, &mut sim),
+            Err(IpcFault::Process(ProcessFault::Capability(
+                CapFault::InsufficientRights
+            )))
+        );
+
+        // 3. Revoking pl011-uart unmaps its MMIO and frees hardware claim for restart; sealing blocks post-boot admits.
+        let authority = launcher.inner_mut();
+        authority
+            .revoke(uart.domain(), &mut processes, &mut sim)
+            .expect("revoke pl011-uart");
+        assert_eq!(sim.mapping_at(uart.domain(), mmio_vpage), None);
+
+        let restarted_uart = authority
+            .admit(bundle.get(0).unwrap(), &mut processes, &mut sim)
+            .expect("restarted pl011-uart reclaims hardware");
+        assert_ne!(restarted_uart.domain(), uart.domain());
+
+        authority.seal();
+        let extra = ServiceManifest::parse(
+            r#"
+            [service]
+            name = "late-app"
+            role = "pure-app"
+            entry = 0x400000
+            stack = 0x501000
+            cpu_budget_us = 1000
+            cpu_period_us = 10000
+            ram_pages = 4
+            cap_quota = 4
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            authority.admit(&extra, &mut processes, &mut sim),
+            Err(InitFault::AuthoritySealed)
+        );
+    }
 }

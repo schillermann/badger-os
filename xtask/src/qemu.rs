@@ -73,7 +73,9 @@ impl BootTranscript {
         let text = String::from_utf8_lossy(&self.bytes);
         if text.contains("[PANIC]") {
             BootVerdict::Panicked
-        } else if text.contains("[FDT  ] Board 'linux,dummy-virt'")
+        } else if text.contains(
+            "[INIT ] Root Capability Authority verified (3 services from declarative manifest, sealed)\r\n",
+        ) && text.contains("[FDT  ] Board 'linux,dummy-virt'")
             && text.contains(
                 "[FDT  ] Peripherals: UART=0x09000000..0x09001000 (IRQ 33), GICD=0x08000000..0x08010000, GICC=0x08010000..0x08020000, Timer=PPI 30\r\n",
             )
@@ -315,6 +317,9 @@ mod tests {
         let mut transcript = BootTranscript::new();
         transcript.append(
             b"[FDT  ] Board 'linux,dummy-virt' (CPUs=4, RAM=0x40000000..0x48000000 (128 MiB), reserved=1, devs=8, virtio=32)\r\n",
+        );
+        transcript.append(
+            b"[INIT ] Root Capability Authority verified (3 services from declarative manifest, sealed)\r\n",
         );
         transcript.append(
             b"[FDT  ] Peripherals: UART=0x09000000..0x09001000 (IRQ 33), GICD=0x08000000..0x08010000, GICC=0x08010000..0x08020000, Timer=PPI 30\r\n",
