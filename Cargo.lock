@@ -18,6 +18,7 @@ dependencies = [
  "badger-abi",
  "badger-core",
  "badger-dma",
+ "badger-store",
  "badger-virtio",
 ]
 
@@ -74,6 +75,10 @@ dependencies = [
  "badger-dma",
  "badger-virtio",
 ]
+
+[[package]]
+name = "badger-store"
+version = "0.1.0"
 
 [[package]]
 name = "badger-virtio"

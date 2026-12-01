@@ -11,4 +11,5 @@ badger-core = { path = "../../core" }
 [dev-dependencies]
 badger-abi = { path = "../../../abi" }
 badger-dma = { path = "../../../dma" }
+badger-store = { path = "../../../store" }
 badger-virtio = { path = "../../../drivers/virtio" }

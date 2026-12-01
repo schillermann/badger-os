@@ -1,0 +1,8 @@
+[package]
+name = "badger-store"
+version = "0.1.0"
+edition = "2021"
+description = "Hardware-blind, crash-safe, copy-on-write Merkle log store for Badger OS"
+license = "MIT"
+
+[dependencies]

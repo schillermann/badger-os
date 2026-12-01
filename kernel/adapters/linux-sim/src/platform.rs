@@ -2540,4 +2540,206 @@ mod tests {
             }))
         );
     }
+
+    #[test]
+    fn linux_sim_badger_store_crash_injection_merkle_gc_and_virtio_bridge() {
+        use badger_store::{
+            BlockDevice as StoreBlockDevice, BlockId, BootTarget, CountedDevice,
+            CrashInjectingDevice, CrashPolicy, DeviceFault, LogStore, ObjectStore, RootId,
+            StoreFault, BLOCK_SIZE,
+        };
+        use badger_virtio::{
+            BlockDevice as VirtioBlockDevice, BlockFault, FkBlockDevice, SectorId,
+        };
+
+        /// Thin adapter bridging `badger-virtio::BlockDevice` into `badger-store::BlockDevice`.
+        struct VirtioStoreBridge<B>(B);
+
+        fn snapshot_virtio(
+            src: &mut VirtioStoreBridge<FkBlockDevice<48>>,
+        ) -> VirtioStoreBridge<FkBlockDevice<48>> {
+            let mut dst = VirtioStoreBridge(FkBlockDevice::<48>::new());
+            let mut buf = [0u8; BLOCK_SIZE];
+            for idx in 0..src.block_count() {
+                src.read_block(BlockId::new(idx), &mut buf).unwrap();
+                dst.write_block(BlockId::new(idx), &buf).unwrap();
+            }
+            dst.flush().unwrap();
+            dst
+        }
+
+        impl<B: VirtioBlockDevice> StoreBlockDevice for VirtioStoreBridge<B> {
+            fn block_count(&self) -> u64 {
+                self.0.sector_count()
+            }
+
+            fn read_block(
+                &mut self,
+                id: BlockId,
+                buf: &mut [u8; BLOCK_SIZE],
+            ) -> Result<(), DeviceFault> {
+                self.0
+                    .read_sector(SectorId::new(id.raw()), buf)
+                    .map_err(|e| match e {
+                        BlockFault::OutOfBounds { limit, .. } => {
+                            DeviceFault::OutOfBounds { block: id, limit }
+                        }
+                        BlockFault::ReadOnly => DeviceFault::ReadOnly,
+                        _ => DeviceFault::IoError,
+                    })
+            }
+
+            fn write_block(
+                &mut self,
+                id: BlockId,
+                buf: &[u8; BLOCK_SIZE],
+            ) -> Result<(), DeviceFault> {
+                self.0
+                    .write_sector(SectorId::new(id.raw()), buf)
+                    .map_err(|e| match e {
+                        BlockFault::OutOfBounds { limit, .. } => {
+                            DeviceFault::OutOfBounds { block: id, limit }
+                        }
+                        BlockFault::ReadOnly => DeviceFault::ReadOnly,
+                        _ => DeviceFault::IoError,
+                    })
+            }
+
+            fn flush(&mut self) -> Result<(), DeviceFault> {
+                self.0.flush().map_err(|_| DeviceFault::IoError)
+            }
+        }
+
+        // 1. Format on top of VirtIO block bridge + CountedDevice + CrashInjectingDevice
+        let mut raw_virtio = VirtioStoreBridge(FkBlockDevice::<48>::new());
+        let mut crash_dev =
+            CrashInjectingDevice::<_, 16>::new(&mut raw_virtio, CrashPolicy::Healthy);
+        let mut counted = CountedDevice::new(&mut crash_dev);
+        let (bundle_bytes, bundle_root, data_v1, sys_v1) = {
+            let mut store = LogStore::<_, 46, 16>::format(&mut counted, 6).unwrap();
+            store.device_mut().reset_counters();
+
+            // 2. Batched group commit: multi-chunk Merkle bundle + app data + system root v1
+            let mut bundle_bytes = [0u8; 2_400];
+            for (i, b) in bundle_bytes.iter_mut().enumerate() {
+                *b = ((i * 17) ^ 0x5a) as u8;
+            }
+            let bundle_root = store.put_object(&bundle_bytes).unwrap();
+            let data_v1 = store.put_object(b"app-state-v1").unwrap();
+            let sys_v1 = store.put_object(b"badger-system-v1").unwrap();
+            store.set_root(RootId::new(10), bundle_root).unwrap();
+            store.set_root(RootId::new(11), data_v1).unwrap();
+            store.pin_root(data_v1).unwrap();
+            store.stage_system_root(sys_v1).unwrap();
+
+            // Zero writes until group commit!
+            assert_eq!(store.device().writes(), 0);
+            let receipt = store.commit().unwrap();
+            assert!(receipt.superblock_flipped());
+            assert_eq!(store.device().superblock_writes(), 1);
+
+            // Confirm system root v1 on healthy boot
+            assert_eq!(store.begin_boot().unwrap(), BootTarget::Pending(sys_v1));
+            store.confirm_system_root().unwrap();
+            store.commit().unwrap();
+            assert_eq!(store.begin_boot().unwrap(), BootTarget::Confirmed(sys_v1));
+            (bundle_bytes, bundle_root, data_v1, sys_v1)
+        };
+
+        // 3. Exhaustive crash-injection matrix across every write # during a commit (including torn superblock)
+        for fail_write in 1..=4 {
+            for torn_bytes in [0usize, 64, 256, 480] {
+                let mut clone_disk = snapshot_virtio(&mut raw_virtio);
+                let mut sim_dev =
+                    CrashInjectingDevice::<_, 16>::new(&mut clone_disk, CrashPolicy::Healthy);
+                let (data_v2, commit_res) = {
+                    let mut s = LogStore::<_, 46, 16>::mount(&mut sim_dev).unwrap();
+                    let data_v2 = s.put_object(b"app-state-v2-crashed").unwrap();
+                    s.set_root(RootId::new(11), data_v2).unwrap();
+                    s.device_mut().arm(CrashPolicy::FailOnWrite {
+                        write_number: fail_write,
+                        torn_bytes,
+                    });
+                    (data_v2, s.commit())
+                };
+                sim_dev.power_cycle();
+
+                let mut recovered = LogStore::<_, 46, 16>::mount(&mut sim_dev).unwrap();
+                let mut check_bundle = [0u8; 2_400];
+                let n = recovered
+                    .read_object(bundle_root, &mut check_bundle)
+                    .unwrap();
+                assert_eq!(n, 2_400);
+                assert_eq!(check_bundle, bundle_bytes);
+
+                let resolved = recovered.resolve_root(RootId::new(11)).unwrap();
+                if commit_res.is_ok() {
+                    assert_eq!(resolved, data_v2);
+                } else {
+                    assert_eq!(resolved, data_v1);
+                }
+            }
+        }
+
+        // 4. Pending system update crash -> automatic fallback to confirmed v1
+        let mut crash_dev =
+            CrashInjectingDevice::<_, 16>::new(&mut raw_virtio, CrashPolicy::Healthy);
+        {
+            let mut s = LogStore::<_, 46, 16>::mount(&mut crash_dev).unwrap();
+            let sys_v2 = s.put_object(b"badger-system-v2-panic").unwrap();
+            s.stage_system_root(sys_v2).unwrap();
+            s.commit().unwrap();
+            assert_eq!(s.begin_boot().unwrap(), BootTarget::Pending(sys_v2));
+        }
+
+        // Simulate abrupt reboot before confirm_system_root()
+        crash_dev.power_cycle();
+        let before_gc_used = {
+            let mut fallback = LogStore::<_, 46, 16>::mount(&mut crash_dev).unwrap();
+            assert_eq!(
+                fallback.begin_boot().unwrap(),
+                BootTarget::Confirmed(sys_v1)
+            );
+
+            // 5. Drop container + unpin + GC with crash injection mid-GC, then recover & complete GC
+            let before_gc_used = fallback.stats().log_used();
+            fallback.remove_root(RootId::new(10)).unwrap();
+            fallback.remove_root(RootId::new(11)).unwrap();
+            fallback.unpin_root(data_v1).unwrap();
+            fallback.commit().unwrap();
+
+            fallback
+                .device_mut()
+                .arm(CrashPolicy::FailOnFlush { flush_number: 1 });
+            assert!(fallback.collect_garbage().is_err());
+            before_gc_used
+        };
+
+        crash_dev.power_cycle();
+        let mut clean = LogStore::<_, 46, 16>::mount(&mut crash_dev).unwrap();
+        let report = clean.collect_garbage().unwrap();
+        assert!(report.reclaimed_blocks() > 0);
+        assert!(clean.stats().log_used() < before_gc_used);
+
+        // Confirmed system root v1 is still intact and readable after GC!
+        let mut sys_buf = [0u8; 32];
+        let sys_len = clean.read_object(sys_v1, &mut sys_buf).unwrap();
+        assert_eq!(&sys_buf[..sys_len], b"badger-system-v1");
+
+        // Verify reserve exhaustion rejects over-allocation cleanly
+        let mut filled = false;
+        for i in 0u8..48 {
+            let blob = [i; 128];
+            let _ = clean.put_object(&blob);
+            if clean.commit() == Err(StoreFault::ReserveExhausted) {
+                clean.discard_batch();
+                filled = true;
+                break;
+            }
+        }
+        assert!(
+            filled,
+            "store must enforce free-space reserve on full medium"
+        );
+    }
 }

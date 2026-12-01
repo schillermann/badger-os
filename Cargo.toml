@@ -11,6 +11,7 @@ members = [
     "kernel/core",
     "kernel/adapters/aarch64",
     "kernel/adapters/linux-sim",
+    "store",
     "xtask",
 ]
 default-members = [
@@ -19,6 +20,7 @@ default-members = [
     "drivers/virtio",
     "kernel/core",
     "kernel/adapters/linux-sim",
+    "store",
     "xtask",
 ]
 resolver = "2"
