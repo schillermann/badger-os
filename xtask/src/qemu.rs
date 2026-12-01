@@ -90,6 +90,9 @@ impl BootTranscript {
             && text.contains(
                 "[IPC  ] Self-test ok: 6-word EL0 Call/Reply + zero-copy Move unmap & Freeze share verified\r\n",
             )
+            && text.contains(
+                "[APP  ] Self-test ok: 2 isolated EL0 Rust processes exchanged 6-word RPC & zero-copy Move 4 KiB EnvelopePage\r\n",
+            )
             && text.contains("[CPU ] Architecture aarch64 active in EL1\r\n")
             && text.contains("[CAPS] ASID: 16-bit hardware")
             && text.contains("[OK  ] Kernel up and running (idle loop).\r\n")
@@ -318,6 +321,9 @@ mod tests {
         );
         transcript.append(
             b"[IPC  ] Self-test ok: 6-word EL0 Call/Reply + zero-copy Move unmap & Freeze share verified\r\n",
+        );
+        transcript.append(
+            b"[APP  ] Self-test ok: 2 isolated EL0 Rust processes exchanged 6-word RPC & zero-copy Move 4 KiB EnvelopePage\r\n",
         );
         transcript.append(b"[CPU ] Architecture aarch64 active in EL1\r\n");
         transcript.append(b"[CAPS] ASID: 16-bit hardware | IOMMU: absent\r\n");

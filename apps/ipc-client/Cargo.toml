@@ -1,0 +1,15 @@
+[package]
+name = "badger-app-ipc-client"
+version = "0.1.0"
+edition = "2021"
+description = "Isolated EL0 Rust IPC client exchanging 6-word RPCs and zero-copy Move pages"
+license = "MIT"
+
+[dependencies]
+badger-abi = { path = "../../abi" }
+
+[[bin]]
+name = "badger-app-ipc-client"
+path = "src/main.rs"
+test = false
+bench = false

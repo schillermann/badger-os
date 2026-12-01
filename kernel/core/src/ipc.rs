@@ -1521,6 +1521,12 @@ impl<R, B, Next> IpcReaction<R, B, Next> {
     pub const fn new(processes: R, endpoints: B, origin: Next) -> Self {
         Self::with_active(processes, endpoints, DomainId::KERNEL, origin)
     }
+
+    /// Returns the currently scheduled [`DomainId`] tracked by this reaction.
+    #[must_use]
+    pub const fn active_domain(&self) -> DomainId {
+        self.active
+    }
 }
 
 impl<R: ProcessSpace, B: EndpointBank, Next> IpcReaction<R, B, Next> {

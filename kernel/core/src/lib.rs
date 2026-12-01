@@ -63,6 +63,7 @@ pub mod captable;
 pub mod console;
 pub mod context;
 pub mod domain;
+pub mod elf;
 pub mod event;
 pub mod frame;
 pub mod ipc;
@@ -101,6 +102,9 @@ pub use context::{
 pub use domain::{
     CapSlot, CapTransfer, DomainId, FrameAddress, IpcControl, IpcStatus, IpcVerb, IrqLine,
     MonotonicClock, PageAccess, SyscallPayload, VirtualPage,
+};
+pub use elf::{
+    ElfFault, ElfImage, ElfMachine, ElfPageSlice, ElfSegment, ElfSegments, SegmentPages,
 };
 pub use event::{
     AccessAttempt, CappedEventSource, EventQueue, EventSource, EventTarget, FaultKind,

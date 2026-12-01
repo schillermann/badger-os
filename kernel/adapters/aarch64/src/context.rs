@@ -745,23 +745,65 @@ impl El0Program {
     /// Zeroes `vpage`, copies this `EL0` program's machine instructions into `vpage`, cleans the
     /// D-cache to PoU (`dc cvau`), and invalidates the I-cache (`ic ialluis`) for Harvard coherency.
     pub fn install_into(self, vpage: VirtualPage) {
+        PagePayload::new(0, self.bytes(), true).install_into(vpage);
+    }
+}
+
+/// Safe boundary object installing a zero-filled 4 KiB page slice into a mapped writable `EL0`
+/// page, optionally synchronizing Harvard D-cache/I-cache (`dc cvau` + `ic ialluis`) for executable
+/// code pages.
+#[derive(Clone, Copy)]
+pub struct PagePayload<'a> {
+    page_offset: usize,
+    bytes: &'a [u8],
+    executable: bool,
+}
+
+impl<'a> PagePayload<'a> {
+    /// Primary code-free constructor binding `page_offset`, `bytes`, and `executable` cache-sync mode.
+    #[must_use]
+    pub const fn new(page_offset: usize, bytes: &'a [u8], executable: bool) -> Self {
+        Self {
+            page_offset,
+            bytes,
+            executable,
+        }
+    }
+
+    /// Zeroes `vpage`, copies `self.bytes` at `self.page_offset`, and flushes I-cache when executable.
+    pub fn install_into(self, vpage: VirtualPage) {
         assert!(
             !vpage.is_null(),
-            "refusing to install EL0 program into null page"
+            "refusing to install page payload into null page"
+        );
+        assert!(
+            self.page_offset
+                .checked_add(self.bytes.len())
+                .is_some_and(|end| end <= PAGE_BYTES),
+            "page payload slice exceeds 4 KiB page boundary"
         );
         assert!(
             AddressProbe::new(vpage.raw()).el1_write().is_some(),
-            "target EL0 code page must be mapped writable in EL1 prior to freezing"
+            "target EL0 page must be mapped writable in EL1 prior to installation"
         );
 
-        let code = self.bytes();
         let dst = vpage.raw() as *mut u8;
         // SAFETY: `AddressProbe::el1_write` confirmed `[vpage, vpage + 4096)` is mapped writable
         // in the active translation tables; zeroing all 4096 bytes prevents residual RAM leakage
-        // before copying `code.len() <= 4096` instruction bytes.
+        // before copying `self.bytes` within `[page_offset..page_offset + bytes.len()] <= 4096`.
         unsafe {
             core::ptr::write_bytes(dst, 0, PAGE_BYTES);
-            core::ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len());
+            if !self.bytes.is_empty() {
+                core::ptr::copy_nonoverlapping(
+                    self.bytes.as_ptr(),
+                    dst.add(self.page_offset),
+                    self.bytes.len(),
+                );
+            }
+        }
+
+        if !self.executable {
+            return;
         }
 
         let base = vpage.raw() as usize;

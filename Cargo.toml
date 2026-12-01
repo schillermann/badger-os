@@ -1,6 +1,8 @@
 [workspace]
 members = [
     "abi",
+    "apps/ipc-client",
+    "apps/ipc-server",
     "kernel/core",
     "kernel/adapters/aarch64",
     "kernel/adapters/linux-sim",

@@ -14,6 +14,7 @@ mod platform;
 mod pte;
 mod syndrome;
 mod timer;
+mod user_ipc;
 mod vectors;
 
 use core::arch::global_asm;
@@ -32,6 +33,7 @@ use crate::mmio::MmioRegion;
 use crate::mmu::UnarmedMmu;
 use crate::pl011::VirtConsole;
 use crate::timer::UnarmedGenericTimer;
+use crate::user_ipc::VerifiedUserIpc;
 use crate::vectors::UnarmedVectors;
 
 /// Higher-half `TTBR1_EL1` offset (`0xFFFF_0000_0000_0000`) applied to `EL1` MMIO & kernel sections.
@@ -206,7 +208,9 @@ pub extern "C" fn kernel_main() -> ! {
                     ),
                     ExecutionStage::new(
                         Aarch64Cpu::new(),
-                        VerifiedIpc::new(VerifiedEl0::new(UnarmedEl0Bank::new())),
+                        VerifiedUserIpc::new(VerifiedIpc::new(VerifiedEl0::new(
+                            UnarmedEl0Bank::new(),
+                        ))),
                     ),
                 ),
             ),

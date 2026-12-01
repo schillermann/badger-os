@@ -164,6 +164,10 @@ impl<'a> ClippyAudit<'a> {
                     "--workspace",
                     "--exclude",
                     "adapter-aarch64",
+                    "--exclude",
+                    "badger-app-ipc-client",
+                    "--exclude",
+                    "badger-app-ipc-server",
                     "--all-targets",
                     "--",
                     "-D",
@@ -179,6 +183,10 @@ impl<'a> ClippyAudit<'a> {
                     "adapter-aarch64",
                     "--package",
                     "badger-abi",
+                    "--package",
+                    "badger-app-ipc-client",
+                    "--package",
+                    "badger-app-ipc-server",
                     "--target",
                     "aarch64-unknown-none",
                     "--",
@@ -308,7 +316,16 @@ impl<'a> WorkspaceCheck<'a> {
             StaticProcess::new(
                 workspace,
                 "cargo",
-                &["check", "--workspace", "--exclude", "adapter-aarch64"],
+                &[
+                    "check",
+                    "--workspace",
+                    "--exclude",
+                    "adapter-aarch64",
+                    "--exclude",
+                    "badger-app-ipc-client",
+                    "--exclude",
+                    "badger-app-ipc-server",
+                ],
             ),
             StaticProcess::new(
                 workspace,
@@ -319,6 +336,10 @@ impl<'a> WorkspaceCheck<'a> {
                     "adapter-aarch64",
                     "--package",
                     "badger-abi",
+                    "--package",
+                    "badger-app-ipc-client",
+                    "--package",
+                    "badger-app-ipc-server",
                     "--target",
                     "aarch64-unknown-none",
                 ],
@@ -348,7 +369,16 @@ impl<'a> HostSuite<'a> {
         Self::from_inner(StaticProcess::new(
             workspace,
             "cargo",
-            &["test", "--workspace", "--exclude", "adapter-aarch64"],
+            &[
+                "test",
+                "--workspace",
+                "--exclude",
+                "adapter-aarch64",
+                "--exclude",
+                "badger-app-ipc-client",
+                "--exclude",
+                "badger-app-ipc-server",
+            ],
         ))
     }
 }

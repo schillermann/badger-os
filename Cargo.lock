@@ -22,6 +22,20 @@ name = "badger-abi"
 version = "0.1.0"
 
 [[package]]
+name = "badger-app-ipc-client"
+version = "0.1.0"
+dependencies = [
+ "badger-abi",
+]
+
+[[package]]
+name = "badger-app-ipc-server"
+version = "0.1.0"
+dependencies = [
+ "badger-abi",
+]
+
+[[package]]
 name = "badger-core"
 version = "0.1.0"
 

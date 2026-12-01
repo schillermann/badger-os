@@ -528,6 +528,17 @@ type GuardedAarch64Platform<S = LiveTrapChannel> = PeriodicTimerPlatform<
     >,
 >;
 
+/// Borrowed hardware probe [`badger_core::Platform`] stack assembled by [`LiveInterrupts::probe_platform`].
+pub(crate) type ProbeAarch64Platform<'a, const ALIAS_CAP: usize> = AsidCompensatedPlatform<
+    Aarch64Platform<
+        &'a mut LiveTrapChannel,
+        SealedKernelMmu<AliasGuardedMmu<SafeAarch64Mmu<&'a mut LiveAarch64Mmu>, ALIAS_CAP>>,
+        StormGuardedIrqChip<SafeGicV2<&'a mut LiveGicV2, 16>>,
+        SafeGenericTimer<&'a mut LiveGenericTimer>,
+        SafeAarch64ContextBank<&'a mut LiveEl0Bank>,
+    >,
+>;
+
 /// Initialized interrupt-and-timer hardware pair encapsulating [`LiveGicV2`],
 /// [`LiveGenericTimer`], and the steady-state [`TimerQuantum`] without anonymous tuples.
 pub struct LiveInterrupts {
@@ -537,6 +548,31 @@ pub struct LiveInterrupts {
 }
 
 impl LiveInterrupts {
+    /// Assembles a borrowed, fully guarded [`Platform`] stack for boot-time hardware probes
+    /// without exposing internal GIC or Timer fields.
+    pub(crate) fn probe_platform<'a, const ALIAS_CAP: usize>(
+        &'a mut self,
+        cpu: Aarch64Cpu,
+        traps: &'a mut LiveTrapChannel,
+        mmu: &'a mut LiveAarch64Mmu,
+        el0: &'a mut LiveEl0Bank,
+    ) -> ProbeAarch64Platform<'a, ALIAS_CAP> {
+        AsidCompensatedPlatform::new(Aarch64Platform::new(
+            cpu,
+            traps,
+            HardwareSubstrate::with_contexts(
+                SealedKernelMmu::new(AliasGuardedMmu::<_, ALIAS_CAP>::new(SafeAarch64Mmu::new(
+                    mmu,
+                ))),
+                StormGuardedIrqChip::new(
+                    IRQ_STORM_STREAK_LIMIT,
+                    SafeGicV2::<_, 16>::new(&mut self.gic),
+                ),
+                SafeGenericTimer::new(&mut self.timer),
+                SafeAarch64ContextBank::new(el0),
+            ),
+        ))
+    }
     fn into_periodic_platform<S>(
         self,
         cpu: Aarch64Cpu,
