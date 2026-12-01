@@ -20,6 +20,7 @@ dependencies = [
  "badger-dma",
  "badger-loader",
  "badger-privacy",
+ "badger-rpi",
  "badger-shell",
  "badger-storage",
  "badger-store",
@@ -77,6 +78,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "badger-driver-rpi-sd"
+version = "0.1.0"
+dependencies = [
+ "badger-abi",
+ "badger-rpi",
+]
+
+[[package]]
 name = "badger-driver-virtio-blk"
 version = "0.1.0"
 dependencies = [
@@ -109,6 +118,13 @@ dependencies = [
  "badger-abi",
  "badger-storage",
  "badger-store",
+]
+
+[[package]]
+name = "badger-rpi"
+version = "0.1.0"
+dependencies = [
+ "badger-dma",
 ]
 
 [[package]]

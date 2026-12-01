@@ -1,0 +1,9 @@
+[package]
+name = "badger-rpi"
+version = "0.1.0"
+edition = "2021"
+description = "Pure no_std, forbid(unsafe_code) Raspberry Pi 3 / 4 / 5 hardware drivers (GPIO, VideoCore Mailbox, SoC DMA, SD/EMMC2) with composable capability decorators"
+license = "MIT"
+
+[dependencies]
+badger-dma = { path = "../../dma" }

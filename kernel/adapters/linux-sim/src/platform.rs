@@ -3299,4 +3299,184 @@ mod tests {
             Some(LoaderAuditEvent::AppUnloaded { .. })
         ));
     }
+
+    #[test]
+    fn raspberry_pi_gpio_mailbox_dma_and_sd_emmc_store_end_to_end() {
+        use badger_rpi::{
+            BcmEmmcDriver, BcmGpio, BoardProfile, BoundedBusMap, BusAddressMap, ClockId,
+            CountedMailbox, DirectBusMap, DmaChannelId, DmaTransferRequest, Dreq, FirmwareQueries,
+            FkEmmcBus, FkMailbox, FkMmioBus, FkSocDma, GpioController, GpioFault, GpioPin,
+            IommuSupport, MailboxFault, PinFunction, PinLevel, PinMask, PinPull, PowerDeviceId,
+            PowerState, PropertyTag, ReadOnlySd, RetriedMailbox, Rp1Gpio, RpiDmaFault, RpiModel,
+            SafeGpio, SafeSd, SafeSocDma, SdBlockDevice, SdFault, SocDmaEngine, TagFilteredMailbox,
+            TransferMode, SD_SECTOR_BYTES,
+        };
+        use badger_store::{
+            BlockDevice as StoreBlockDevice, BlockId, DeviceFault, BLOCK_SIZE as STORE_BLOCK_BYTES,
+        };
+
+        /// Adapter bridging `badger-rpi::SdBlockDevice` (512B sectors) to `badger-store::BlockDevice` (4 KiB blocks).
+        struct RpiSdStoreBridge<S> {
+            sd: S,
+        }
+
+        impl<S> RpiSdStoreBridge<S> {
+            const fn new(sd: S) -> Self {
+                Self { sd }
+            }
+        }
+
+        impl<S: SdBlockDevice> StoreBlockDevice for RpiSdStoreBridge<S> {
+            fn block_count(&self) -> u64 {
+                self.sd.sector_count()
+            }
+
+            fn read_block(
+                &mut self,
+                id: BlockId,
+                dst: &mut [u8; STORE_BLOCK_BYTES],
+            ) -> Result<(), DeviceFault> {
+                self.sd
+                    .read_sector(id.raw(), dst)
+                    .map_err(|_| DeviceFault::IoError)
+            }
+
+            fn write_block(
+                &mut self,
+                id: BlockId,
+                src: &[u8; STORE_BLOCK_BYTES],
+            ) -> Result<(), DeviceFault> {
+                self.sd
+                    .write_sector(id.raw(), src)
+                    .map_err(|_| DeviceFault::IoError)
+            }
+
+            fn flush(&mut self) -> Result<(), DeviceFault> {
+                self.sd.flush().map_err(|_| DeviceFault::IoError)
+            }
+        }
+
+        // 1. Verify Pi 3 / Pi 4 / Pi 5 profiles & bus maps
+        let pi3 = BoardProfile::for_model(RpiModel::Pi3B);
+        let pi4 = BoardProfile::for_model(RpiModel::Pi4B);
+        let pi5 = BoardProfile::for_model(RpiModel::Pi5);
+        assert_eq!(pi3.iommu(), IommuSupport::Absent);
+        assert_eq!(pi4.iommu(), IommuSupport::Absent);
+        assert_eq!(pi5.iommu(), IommuSupport::Present);
+        assert_eq!(
+            BoundedBusMap::new(DirectBusMap::new(), 0x0, 0x2_0000_0000)
+                .to_bus_addr(0x1_0000_0000, 32)
+                .unwrap()
+                .raw(),
+            0x1_0000_0000
+        );
+
+        // 2. Confined Pi 4 GPIO (UART0 pins 14/15 + LED pin 42) & Pi 5 RP1 GPIO
+        let p14 = GpioPin::new(14).unwrap();
+        let p15 = GpioPin::new(15).unwrap();
+        let p42 = GpioPin::new(42).unwrap();
+        let p18 = GpioPin::new(18).unwrap();
+        let allowed = PinMask::single(p14)
+            .union(PinMask::single(p15))
+            .union(PinMask::single(p42));
+        let mut gpio = SafeGpio::new(BcmGpio::pi4(FkMmioBus::<64>::new()), allowed);
+        gpio.set_function(p14, PinFunction::Alt0).unwrap();
+        gpio.set_pull(p15, PinPull::PullUp).unwrap();
+        gpio.set_function(p42, PinFunction::Output).unwrap();
+        gpio.write_level(p42, PinLevel::High).unwrap();
+        assert_eq!(
+            gpio.write_level(p18, PinLevel::High),
+            Err(GpioFault::PinNotAllowed(18))
+        );
+        assert_eq!(gpio.metrics().denied_ops(), 1);
+
+        let mut rp1 = Rp1Gpio::pi5_bank0(FkMmioBus::<256>::new());
+        let p4 = GpioPin::new(4).unwrap();
+        rp1.set_function(p4, PinFunction::Output).unwrap();
+        rp1.write_level(p4, PinLevel::High).unwrap();
+
+        // 3. VideoCore Property Mailbox with tag allowlist + retry + telemetry
+        let mbox = CountedMailbox::new(RetriedMailbox::new(
+            TagFilteredMailbox::new(
+                FkMailbox::new(0x00c0_3114, 0x3b40_0000, 200_000_000, 47_500, 1),
+                [
+                    PropertyTag::GetBoardRevision,
+                    PropertyTag::SetPowerState,
+                    PropertyTag::GetClockRate,
+                ],
+            ),
+            2,
+        ));
+        let mut fw = FirmwareQueries::new(mbox, 0x0010_0000);
+        assert_eq!(fw.board_revision().unwrap(), 0x00c0_3114);
+        assert_eq!(
+            fw.set_power_state(PowerDeviceId::SdCard, PowerState::On)
+                .unwrap(),
+            1
+        );
+        assert_eq!(fw.clock_rate_hz(ClockId::Emmc2).unwrap(), 200_000_000);
+        assert_eq!(
+            fw.temperature_millic(),
+            Err(MailboxFault::TagNotAllowed(
+                PropertyTag::GetTemperature.id()
+            ))
+        );
+
+        // 4. Central SoC DMA with channel confinement, byte quota & DMA Quarantine quiesce()
+        let ch4 = DmaChannelId::new(4).unwrap();
+        let ch6 = DmaChannelId::new(6).unwrap();
+        let mut dma = SafeSocDma::new(FkSocDma::new(), ch4, 4096);
+        let receipt = dma
+            .submit(DmaTransferRequest::new(
+                ch4,
+                0x0010_0000,
+                0x0020_0000,
+                0x0030_0000,
+                512,
+                TransferMode::PeripheralToMemory(Dreq::Emmc),
+            ))
+            .unwrap();
+        assert_eq!(receipt.bytes_transferred(), 512);
+        assert_eq!(
+            dma.submit(DmaTransferRequest::new(
+                ch6,
+                0x0010_0000,
+                0x0020_0000,
+                0x0030_0000,
+                512,
+                TransferMode::MemoryToMemory,
+            )),
+            Err(RpiDmaFault::ChannelNotAllowed {
+                expected: 4,
+                actual: 6
+            })
+        );
+        dma.quiesce(ch4).unwrap();
+        assert_eq!(dma.metrics().quiesces(), 1);
+
+        // 5. SD/EMMC2 controller init + partition confinement + ReadOnlySd + badger-store bridge
+        let emmc = BcmEmmcDriver::init(FkEmmcBus::<64>::new(), 64, 32).unwrap();
+        let mut part = SafeSd::new(emmc, 8, 32);
+        let mut sec = [0_u8; SD_SECTOR_BYTES];
+        sec[0..11].copy_from_slice(b"RPI-BADGER!");
+        part.write_sector(0, &sec).unwrap();
+        let mut readback = [0_u8; SD_SECTOR_BYTES];
+        part.read_sector(0, &mut readback).unwrap();
+        assert_eq!(readback, sec);
+
+        // Verify ReadOnlySd decorator blocks writes
+        let mut ro = ReadOnlySd::new(part);
+        assert_eq!(ro.write_sector(0, &sec), Err(SdFault::ReadOnly));
+
+        // Verify RpiSdStoreBridge reads/writes 512B badger-store blocks cleanly over EMMC2
+        let emmc_store = BcmEmmcDriver::init(FkEmmcBus::<64>::new(), 64, 32).unwrap();
+        let mut bridge = RpiSdStoreBridge::new(SafeSd::new(emmc_store, 0, 64));
+        assert_eq!(bridge.block_count(), 64);
+        let block = [0xa5_u8; STORE_BLOCK_BYTES];
+        bridge.write_block(BlockId::new(1), &block).unwrap();
+        bridge.flush().unwrap();
+        let mut got_block = [0_u8; STORE_BLOCK_BYTES];
+        bridge.read_block(BlockId::new(1), &mut got_block).unwrap();
+        assert_eq!(got_block, block);
+    }
 }

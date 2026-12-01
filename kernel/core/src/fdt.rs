@@ -230,6 +230,16 @@ pub enum DeviceKind {
     ArmGenericTimer,
     /// VirtIO MMIO transport device (`virtio,mmio`).
     VirtioMmio,
+    /// Broadcom / Raspberry Pi GPIO controller (`brcm,bcm2835-gpio`, `brcm,bcm2711-gpio`,
+    /// `raspberrypi,rp1-gpio`).
+    BcmGpio,
+    /// Broadcom VideoCore Property Mailbox (`brcm,bcm2835-mbox`).
+    BcmMailbox,
+    /// Broadcom Central SoC DMA controller (`brcm,bcm2835-dma`, `brcm,bcm2711-dma`).
+    BcmDma,
+    /// Broadcom / Arasan SDHCI / EMMC2 controller (`brcm,bcm2835-sdhci`, `brcm,bcm2711-emmc2`,
+    /// `brcm,bcm2835-sdhost`, `arasan,sdhci-8.9a`).
+    BcmEmmc,
 }
 
 /// Discovered hardware peripheral descriptor (primary/secondary MMIO apertures + optional IRQ).
@@ -927,6 +937,21 @@ impl<'a> NodeCapture<'a> {
             Some(DeviceKind::ArmGenericTimer)
         } else if compat.contains("virtio,mmio") {
             Some(DeviceKind::VirtioMmio)
+        } else if compat.contains("brcm,bcm2835-gpio")
+            || compat.contains("brcm,bcm2711-gpio")
+            || compat.contains("raspberrypi,rp1-gpio")
+        {
+            Some(DeviceKind::BcmGpio)
+        } else if compat.contains("brcm,bcm2835-mbox") {
+            Some(DeviceKind::BcmMailbox)
+        } else if compat.contains("brcm,bcm2835-dma") || compat.contains("brcm,bcm2711-dma") {
+            Some(DeviceKind::BcmDma)
+        } else if compat.contains("brcm,bcm2711-emmc2")
+            || compat.contains("brcm,bcm2835-sdhci")
+            || compat.contains("brcm,bcm2835-sdhost")
+            || compat.contains("arasan,sdhci-8.9a")
+        {
+            Some(DeviceKind::BcmEmmc)
         } else {
             None
         }
@@ -1661,5 +1686,102 @@ mod tests {
         let uart = board.first_device(DeviceKind::Pl011Uart).unwrap();
         assert_eq!(uart.mmio(), PhysicalSpan::new(0xfe20_1400, 0x1000));
         assert_eq!(uart.irq(), Some(IrqLine::new(32 + 122)));
+    }
+
+    #[test]
+    fn fdt_discovers_raspberry_pi_gpio_mailbox_dma_and_emmc_peripherals() {
+        let mut b = TestFdtBuilder::new();
+        b.begin_node("");
+        b.prop_bytes("model", b"Raspberry Pi 4 Model B Rev 1.4\0");
+        b.prop_u32("#address-cells", 2);
+        b.prop_u32("#size-cells", 1);
+
+        b.begin_node("cpus");
+        for _ in 0..4 {
+            b.begin_node("cpu");
+            b.prop_bytes("device_type", b"cpu\0");
+            b.end_node();
+        }
+        b.end_node();
+
+        b.begin_node("memory@0");
+        b.prop_bytes("device_type", b"memory\0");
+        b.prop_u32_list("reg", &[0, 0x0000_0000, 0x3b40_0000]);
+        b.end_node();
+
+        b.begin_node("timer");
+        b.prop_bytes("compatible", b"arm,armv8-timer\0");
+        b.prop_u32_list("interrupts", &[1, 13, 0xf08, 1, 14, 0xf08]);
+        b.end_node();
+
+        b.begin_node("soc");
+        b.prop_u32("#address-cells", 1);
+        b.prop_u32("#size-cells", 1);
+
+        b.begin_node("interrupt-controller@ff841000");
+        b.prop_bytes("compatible", b"arm,gic-400\0");
+        b.prop_u32_list("reg", &[0xff84_1000, 0x1000, 0xff84_2000, 0x2000]);
+        b.end_node();
+
+        b.begin_node("serial@fe201000");
+        b.prop_bytes("compatible", b"arm,pl011\0");
+        b.prop_u32_list("reg", &[0xfe20_1000, 0x1000]);
+        b.prop_u32_list("interrupts", &[0, 121, 4]);
+        b.end_node();
+
+        b.begin_node("gpio@fe200000");
+        b.prop_bytes("compatible", b"brcm,bcm2711-gpio\0");
+        b.prop_u32_list("reg", &[0xfe20_0000, 0xf4]);
+        b.end_node();
+
+        b.begin_node("mailbox@fe00b880");
+        b.prop_bytes("compatible", b"brcm,bcm2835-mbox\0");
+        b.prop_u32_list("reg", &[0xfe00_b880, 0x40]);
+        b.prop_u32_list("interrupts", &[0, 33, 4]);
+        b.end_node();
+
+        b.begin_node("dma@fe007000");
+        b.prop_bytes("compatible", b"brcm,bcm2711-dma\0");
+        b.prop_u32_list("reg", &[0xfe00_7000, 0x1000]);
+        b.prop_u32_list("interrupts", &[0, 80, 4]);
+        b.end_node();
+
+        b.begin_node("emmc2@fe340000");
+        b.prop_bytes("compatible", b"brcm,bcm2711-emmc2\0");
+        b.prop_u32_list("reg", &[0xfe34_0000, 0x100]);
+        b.prop_u32_list("interrupts", &[0, 126, 4]);
+        b.end_node();
+
+        b.end_node();
+        b.end_node();
+
+        let mut buf = [0_u8; 3072];
+        let len = b.build(&mut buf);
+        let board = FdtDeviceTree::new(&buf[..len])
+            .discover()
+            .expect("Raspberry Pi 4 FDT must parse cleanly");
+
+        assert_eq!(board.model(), "Raspberry Pi 4 Model B Rev 1.4");
+        assert_eq!(board.cpu_count(), 4);
+        assert_eq!(
+            board.first_device(DeviceKind::BcmGpio).unwrap().mmio(),
+            PhysicalSpan::new(0xfe20_0000, 0xf4)
+        );
+        assert_eq!(
+            board.first_device(DeviceKind::BcmMailbox).unwrap().mmio(),
+            PhysicalSpan::new(0xfe00_b880, 0x40)
+        );
+        assert_eq!(
+            board.first_device(DeviceKind::BcmDma).unwrap().mmio(),
+            PhysicalSpan::new(0xfe00_7000, 0x1000)
+        );
+        assert_eq!(
+            board.first_device(DeviceKind::BcmEmmc).unwrap().mmio(),
+            PhysicalSpan::new(0xfe34_0000, 0x100)
+        );
+        assert_eq!(
+            board.first_device(DeviceKind::BcmEmmc).unwrap().irq(),
+            Some(IrqLine::new(32 + 126))
+        );
     }
 }

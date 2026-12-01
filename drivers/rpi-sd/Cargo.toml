@@ -1,0 +1,16 @@
+[package]
+name = "badger-driver-rpi-sd"
+version = "0.1.0"
+edition = "2021"
+description = "Isolated EL0 Rust Raspberry Pi SD/EMMC2 user-space block driver confined by MmioCap, IrqCap, and ChannelCap"
+license = "MIT"
+
+[dependencies]
+badger-abi = { path = "../../abi" }
+badger-rpi = { path = "../rpi" }
+
+[[bin]]
+name = "badger-driver-rpi-sd"
+path = "src/main.rs"
+test = false
+bench = false
