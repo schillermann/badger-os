@@ -2,8 +2,8 @@ use core::fmt;
 
 use crate::captable::{
     AllocatedPageCap, ArrayCapTable, CapExchange, CapFault, CapTable, Capability, ChannelCap,
-    ChannelRights, DomainCapPortal, DomainRealm, PageRights, SafeCapTable, SandboxProfile,
-    TransferOutcome,
+    ChannelRights, DmaStreamId, DomainCapPortal, DomainRealm, PageCap, PageRights,
+    RevokeDisposition, SafeCapTable, SandboxProfile, TransferOutcome,
 };
 use crate::console::{Console, Scribe, TaggedConsole};
 use crate::domain::{
@@ -11,8 +11,13 @@ use crate::domain::{
 };
 use crate::event::PageFaultRecord;
 use crate::frame::{ContiguousFramePool, FrameSpan};
-use crate::ownership::{MemoryFault, OwnedPageSpace, OwnershipTransition, PageSpace};
+use crate::ownership::{
+    FrameDisposition, MemoryFault, OwnedPageSpace, OwnershipTransition, PageSpace,
+};
 use crate::platform::{KernelIntent, Platform, PlatformFault};
+use crate::quarantine::{
+    DmaFrameGuard, DmaPin, QuarantineFault, QuarantinedFrames, StreamResetProof,
+};
 use crate::quota::{ProcessQuotaPageSpace, QuotaFault};
 use crate::schedule::{
     ExitReason, FaultOutcome, ProcessSpec, RoundRobinSchedule, Schedule, ScheduleDecision,
@@ -331,6 +336,8 @@ pub enum ProcessFault {
     SpaceSealed,
     /// Process's fixed-capacity mapped virtual-page tracking table is full.
     MappingLimitReached,
+    /// Kernel DMA quarantine rejected a DMA pin, unpin, reset reclamation, or stream rebind.
+    Quarantine(QuarantineFault),
 }
 
 /// Getter-free 4-method multi-process isolation contract (`< 5` methods per *Elegant Objects* §3.1).
@@ -402,6 +409,80 @@ impl<R: ProcessSpace + ?Sized> ProcessSpace for &mut R {
         platform: &mut H,
     ) -> Result<AdvanceOutcome, ProcessFault> {
         (**self).advance(step, platform)
+    }
+}
+
+/// Process-scoped DMA pinning and crash-quarantine lifecycle contract (`< 5` methods per
+/// *Elegant Objects* §3.1).
+///
+/// Implemented by [`ProcessTable`] when its underlying [`PageSpace`] implements [`DmaFrameGuard`]
+/// (such as [`crate::DmaGuardedPageSpace`]) and forwarded transparently through [`SafeProcessSpace`]
+/// and all [`ProcessSpace`] decorators.
+pub trait ProcessDma {
+    /// Pins `domain`'s `Exclusive` page at `page_slot` as DMA-active under its `DmaCap` at `dma_slot`.
+    fn pin_dma_page(
+        &mut self,
+        domain: DomainId,
+        dma_slot: CapSlot,
+        page_slot: CapSlot,
+    ) -> Result<FrameAddress, ProcessFault>;
+
+    /// Unpins `domain`'s DMA-active page at `page_slot` after clean hardware DMA completion.
+    fn unpin_dma_page(
+        &mut self,
+        domain: DomainId,
+        dma_slot: CapSlot,
+        page_slot: CapSlot,
+    ) -> Result<FrameAddress, ProcessFault>;
+
+    /// Reclaims all quarantined physical frames of `proof.stream()` back into the [`crate::FramePool`]
+    /// after a verified hardware device reset.
+    fn reclaim_dma_stream(
+        &mut self,
+        proof: StreamResetProof,
+    ) -> Result<QuarantinedFrames, ProcessFault>;
+
+    /// Hands all quarantined physical frames of `domain`'s `DmaCap` stream directly back to the
+    /// restarted driver instance `domain`, charging its [`crate::RamQuota`] and granting `PageCap`s.
+    fn rebind_dma_stream(
+        &mut self,
+        domain: DomainId,
+        dma_slot: CapSlot,
+    ) -> Result<QuarantinedFrames, ProcessFault>;
+}
+
+impl<R: ProcessDma + ?Sized> ProcessDma for &mut R {
+    fn pin_dma_page(
+        &mut self,
+        domain: DomainId,
+        dma_slot: CapSlot,
+        page_slot: CapSlot,
+    ) -> Result<FrameAddress, ProcessFault> {
+        (**self).pin_dma_page(domain, dma_slot, page_slot)
+    }
+
+    fn unpin_dma_page(
+        &mut self,
+        domain: DomainId,
+        dma_slot: CapSlot,
+        page_slot: CapSlot,
+    ) -> Result<FrameAddress, ProcessFault> {
+        (**self).unpin_dma_page(domain, dma_slot, page_slot)
+    }
+
+    fn reclaim_dma_stream(
+        &mut self,
+        proof: StreamResetProof,
+    ) -> Result<QuarantinedFrames, ProcessFault> {
+        (**self).reclaim_dma_stream(proof)
+    }
+
+    fn rebind_dma_stream(
+        &mut self,
+        domain: DomainId,
+        dma_slot: CapSlot,
+    ) -> Result<QuarantinedFrames, ProcessFault> {
+        (**self).rebind_dma_stream(domain, dma_slot)
     }
 }
 
@@ -638,6 +719,36 @@ impl<const MAX_PROCS: usize, const MAX_CAPS: usize, const MAX_PAGES: usize>
     }
 }
 
+/// Deduplicating set of hardware DMA streams quiesced during a single process teardown.
+///
+/// If a process somehow held more than `N` distinct active DMA streams, `should_emit`
+/// fails safe by returning `true` so a hardware [`KernelIntent::QuiesceDma`] command is
+/// never silently dropped.
+struct QuiescedStreamSet<const N: usize> {
+    streams: [DmaStreamId; N],
+    len: usize,
+}
+
+impl<const N: usize> QuiescedStreamSet<N> {
+    const fn new() -> Self {
+        Self {
+            streams: [DmaStreamId::new(0); N],
+            len: 0,
+        }
+    }
+
+    fn should_emit(&mut self, stream: DmaStreamId) -> bool {
+        if self.streams[..self.len].contains(&stream) {
+            return false;
+        }
+        if self.len < N {
+            self.streams[self.len] = stream;
+            self.len += 1;
+        }
+        true
+    }
+}
+
 /// Concrete `no_std` [`ProcessSpace`] uniting a preemptive [`Schedule`], per-process
 /// [`ProcessQuotaPageSpace`] (`RamQuota`), and per-process [`SafeCapTable`]s with automatic
 /// zero-leak MMU unmapping, capability revocation, and physical frame reclamation on exit/crash.
@@ -701,12 +812,25 @@ impl<
                 })
                 .map_err(ProcessFault::Platform)?;
         }
+        let mut quiesced = QuiescedStreamSet::<8>::new();
+
         for raw_slot in 0..(MAX_CAPS.min(u16::MAX as usize) as u16) {
             let slot = CapSlot::new(raw_slot);
             if removed.caps.resolve(slot).is_ok() {
-                CapExchange::new(&mut self.space)
+                let outcome = CapExchange::new(&mut self.space)
                     .revoke_and_release(DomainRealm::new(domain, &mut removed.caps), slot)
                     .map_err(ProcessFault::Capability)?;
+                if let RevokeDisposition::PageReleased {
+                    disposition: FrameDisposition::Quarantined { stream },
+                    ..
+                } = outcome
+                {
+                    if quiesced.should_emit(stream) {
+                        platform
+                            .apply(KernelIntent::QuiesceDma(stream))
+                            .map_err(ProcessFault::Platform)?;
+                    }
+                }
             }
         }
         platform
@@ -1107,6 +1231,133 @@ impl<
                 Ok(AdvanceOutcome::FaultContained(outcome))
             }
         }
+    }
+}
+
+impl<
+        S: Schedule,
+        P: PageSpace + DmaFrameGuard,
+        const MAX_PROCS: usize,
+        const MAX_CAPS: usize,
+        const MAX_PAGES: usize,
+    > ProcessDma for ProcessTable<S, P, MAX_PROCS, MAX_CAPS, MAX_PAGES>
+{
+    fn pin_dma_page(
+        &mut self,
+        domain: DomainId,
+        dma_slot: CapSlot,
+        page_slot: CapSlot,
+    ) -> Result<FrameAddress, ProcessFault> {
+        let proc_rec = self
+            .procs
+            .get_mut(domain)
+            .ok_or(ProcessFault::Schedule(ScheduleFault::UnknownDomain))?;
+        let dma_cap = proc_rec
+            .caps
+            .resolve(dma_slot)
+            .map_err(ProcessFault::Capability)?
+            .authorize_dma()
+            .map_err(ProcessFault::Capability)?;
+        let Capability::Page(page_cap) = proc_rec
+            .caps
+            .resolve(page_slot)
+            .map_err(ProcessFault::Capability)?
+        else {
+            return Err(ProcessFault::Capability(CapFault::WrongCapabilityKind));
+        };
+        if page_cap.rights() != PageRights::Exclusive {
+            return Err(ProcessFault::Capability(CapFault::InsufficientRights));
+        }
+        self.space
+            .pin_dma(
+                DmaPin::new(domain, dma_cap.stream(), page_cap.frame()),
+                dma_cap.ceiling_pages(),
+            )
+            .map_err(ProcessFault::Quarantine)?;
+        Ok(page_cap.frame())
+    }
+
+    fn unpin_dma_page(
+        &mut self,
+        domain: DomainId,
+        dma_slot: CapSlot,
+        page_slot: CapSlot,
+    ) -> Result<FrameAddress, ProcessFault> {
+        let proc_rec = self
+            .procs
+            .get_mut(domain)
+            .ok_or(ProcessFault::Schedule(ScheduleFault::UnknownDomain))?;
+        let dma_cap = proc_rec
+            .caps
+            .resolve(dma_slot)
+            .map_err(ProcessFault::Capability)?
+            .authorize_dma()
+            .map_err(ProcessFault::Capability)?;
+        let Capability::Page(page_cap) = proc_rec
+            .caps
+            .resolve(page_slot)
+            .map_err(ProcessFault::Capability)?
+        else {
+            return Err(ProcessFault::Capability(CapFault::WrongCapabilityKind));
+        };
+        self.space
+            .unpin_dma(DmaPin::new(domain, dma_cap.stream(), page_cap.frame()))
+            .map_err(ProcessFault::Quarantine)?;
+        Ok(page_cap.frame())
+    }
+
+    fn reclaim_dma_stream(
+        &mut self,
+        proof: StreamResetProof,
+    ) -> Result<QuarantinedFrames, ProcessFault> {
+        self.space
+            .reclaim_quarantined_stream(proof)
+            .map_err(ProcessFault::Quarantine)
+    }
+
+    fn rebind_dma_stream(
+        &mut self,
+        domain: DomainId,
+        dma_slot: CapSlot,
+    ) -> Result<QuarantinedFrames, ProcessFault> {
+        let proc_rec = self
+            .procs
+            .get_mut(domain)
+            .ok_or(ProcessFault::Schedule(ScheduleFault::UnknownDomain))?;
+        let dma_cap = proc_rec
+            .caps
+            .resolve(dma_slot)
+            .map_err(ProcessFault::Capability)?
+            .authorize_dma()
+            .map_err(ProcessFault::Capability)?;
+        let rebound = self
+            .space
+            .rebind_quarantined_stream(dma_cap.stream(), domain, dma_cap.ceiling_pages())
+            .map_err(ProcessFault::Quarantine)?;
+
+        let mut granted_slots = [CapSlot::new(0); crate::quarantine::MAX_QUARANTINED_BATCH];
+        let mut granted_len = 0usize;
+        for &frame in rebound.frames() {
+            match proc_rec
+                .caps
+                .grant(Capability::Page(PageCap::exclusive(frame)))
+            {
+                Ok(slot) => {
+                    granted_slots[granted_len] = slot;
+                    granted_len += 1;
+                }
+                Err(cap_err) => {
+                    for &slot in &granted_slots[..granted_len] {
+                        let _ = proc_rec.caps.revoke(slot);
+                    }
+                    for &rebound_frame in rebound.frames() {
+                        let _ = self.space.release_frame(rebound_frame, domain);
+                    }
+                    return Err(ProcessFault::Capability(cap_err));
+                }
+            }
+        }
+        Ok(rebound)
     }
 }
 
@@ -1534,6 +1785,294 @@ impl<R: ProcessSpace> ProcessSpace for SafeProcessSpace<R> {
         platform: &mut H,
     ) -> Result<AdvanceOutcome, ProcessFault> {
         self.inner.advance(step, platform)
+    }
+}
+
+impl<R: ProcessDma> ProcessDma for BoundedProcessSpace<R> {
+    fn pin_dma_page(
+        &mut self,
+        domain: DomainId,
+        dma_slot: CapSlot,
+        page_slot: CapSlot,
+    ) -> Result<FrameAddress, ProcessFault> {
+        self.verify_user_domain(domain)?;
+        self.origin.pin_dma_page(domain, dma_slot, page_slot)
+    }
+
+    fn unpin_dma_page(
+        &mut self,
+        domain: DomainId,
+        dma_slot: CapSlot,
+        page_slot: CapSlot,
+    ) -> Result<FrameAddress, ProcessFault> {
+        self.verify_user_domain(domain)?;
+        self.origin.unpin_dma_page(domain, dma_slot, page_slot)
+    }
+
+    fn reclaim_dma_stream(
+        &mut self,
+        proof: StreamResetProof,
+    ) -> Result<QuarantinedFrames, ProcessFault> {
+        self.origin.reclaim_dma_stream(proof)
+    }
+
+    fn rebind_dma_stream(
+        &mut self,
+        domain: DomainId,
+        dma_slot: CapSlot,
+    ) -> Result<QuarantinedFrames, ProcessFault> {
+        self.verify_user_domain(domain)?;
+        self.origin.rebind_dma_stream(domain, dma_slot)
+    }
+}
+
+impl<R: ProcessDma> ProcessDma for CappedProcessSpace<R> {
+    fn pin_dma_page(
+        &mut self,
+        domain: DomainId,
+        dma_slot: CapSlot,
+        page_slot: CapSlot,
+    ) -> Result<FrameAddress, ProcessFault> {
+        self.origin.pin_dma_page(domain, dma_slot, page_slot)
+    }
+
+    fn unpin_dma_page(
+        &mut self,
+        domain: DomainId,
+        dma_slot: CapSlot,
+        page_slot: CapSlot,
+    ) -> Result<FrameAddress, ProcessFault> {
+        self.origin.unpin_dma_page(domain, dma_slot, page_slot)
+    }
+
+    fn reclaim_dma_stream(
+        &mut self,
+        proof: StreamResetProof,
+    ) -> Result<QuarantinedFrames, ProcessFault> {
+        self.origin.reclaim_dma_stream(proof)
+    }
+
+    fn rebind_dma_stream(
+        &mut self,
+        domain: DomainId,
+        dma_slot: CapSlot,
+    ) -> Result<QuarantinedFrames, ProcessFault> {
+        self.origin.rebind_dma_stream(domain, dma_slot)
+    }
+}
+
+impl<R: ProcessDma> ProcessDma for WxLifecycleProcessSpace<R> {
+    fn pin_dma_page(
+        &mut self,
+        domain: DomainId,
+        dma_slot: CapSlot,
+        page_slot: CapSlot,
+    ) -> Result<FrameAddress, ProcessFault> {
+        self.origin.pin_dma_page(domain, dma_slot, page_slot)
+    }
+
+    fn unpin_dma_page(
+        &mut self,
+        domain: DomainId,
+        dma_slot: CapSlot,
+        page_slot: CapSlot,
+    ) -> Result<FrameAddress, ProcessFault> {
+        self.origin.unpin_dma_page(domain, dma_slot, page_slot)
+    }
+
+    fn reclaim_dma_stream(
+        &mut self,
+        proof: StreamResetProof,
+    ) -> Result<QuarantinedFrames, ProcessFault> {
+        self.origin.reclaim_dma_stream(proof)
+    }
+
+    fn rebind_dma_stream(
+        &mut self,
+        domain: DomainId,
+        dma_slot: CapSlot,
+    ) -> Result<QuarantinedFrames, ProcessFault> {
+        self.origin.rebind_dma_stream(domain, dma_slot)
+    }
+}
+
+impl<R: ProcessDma> ProcessDma for SealedProcessSpace<R> {
+    fn pin_dma_page(
+        &mut self,
+        domain: DomainId,
+        dma_slot: CapSlot,
+        page_slot: CapSlot,
+    ) -> Result<FrameAddress, ProcessFault> {
+        self.origin.pin_dma_page(domain, dma_slot, page_slot)
+    }
+
+    fn unpin_dma_page(
+        &mut self,
+        domain: DomainId,
+        dma_slot: CapSlot,
+        page_slot: CapSlot,
+    ) -> Result<FrameAddress, ProcessFault> {
+        self.origin.unpin_dma_page(domain, dma_slot, page_slot)
+    }
+
+    fn reclaim_dma_stream(
+        &mut self,
+        proof: StreamResetProof,
+    ) -> Result<QuarantinedFrames, ProcessFault> {
+        self.origin.reclaim_dma_stream(proof)
+    }
+
+    fn rebind_dma_stream(
+        &mut self,
+        domain: DomainId,
+        dma_slot: CapSlot,
+    ) -> Result<QuarantinedFrames, ProcessFault> {
+        self.origin.rebind_dma_stream(domain, dma_slot)
+    }
+}
+
+impl<R: ProcessDma> ProcessDma for CountedProcessSpace<'_, R> {
+    fn pin_dma_page(
+        &mut self,
+        domain: DomainId,
+        dma_slot: CapSlot,
+        page_slot: CapSlot,
+    ) -> Result<FrameAddress, ProcessFault> {
+        self.origin.pin_dma_page(domain, dma_slot, page_slot)
+    }
+
+    fn unpin_dma_page(
+        &mut self,
+        domain: DomainId,
+        dma_slot: CapSlot,
+        page_slot: CapSlot,
+    ) -> Result<FrameAddress, ProcessFault> {
+        self.origin.unpin_dma_page(domain, dma_slot, page_slot)
+    }
+
+    fn reclaim_dma_stream(
+        &mut self,
+        proof: StreamResetProof,
+    ) -> Result<QuarantinedFrames, ProcessFault> {
+        self.origin.reclaim_dma_stream(proof)
+    }
+
+    fn rebind_dma_stream(
+        &mut self,
+        domain: DomainId,
+        dma_slot: CapSlot,
+    ) -> Result<QuarantinedFrames, ProcessFault> {
+        self.origin.rebind_dma_stream(domain, dma_slot)
+    }
+}
+
+impl<R: ProcessDma, C: Console> ProcessDma for TracedProcessSpace<R, C> {
+    fn pin_dma_page(
+        &mut self,
+        domain: DomainId,
+        dma_slot: CapSlot,
+        page_slot: CapSlot,
+    ) -> Result<FrameAddress, ProcessFault> {
+        let outcome = self.origin.pin_dma_page(domain, dma_slot, page_slot);
+        Scribe::new(TaggedConsole::new(&mut self.console, "[PROC ] ")).inscribe_line(format_args!(
+            "pin_dma(dom={}, dma={}, page={}) -> {outcome:?}",
+            domain.raw(),
+            dma_slot.index(),
+            page_slot.index()
+        ));
+        outcome
+    }
+
+    fn unpin_dma_page(
+        &mut self,
+        domain: DomainId,
+        dma_slot: CapSlot,
+        page_slot: CapSlot,
+    ) -> Result<FrameAddress, ProcessFault> {
+        let outcome = self.origin.unpin_dma_page(domain, dma_slot, page_slot);
+        Scribe::new(TaggedConsole::new(&mut self.console, "[PROC ] ")).inscribe_line(format_args!(
+            "unpin_dma(dom={}, dma={}, page={}) -> {outcome:?}",
+            domain.raw(),
+            dma_slot.index(),
+            page_slot.index()
+        ));
+        outcome
+    }
+
+    fn reclaim_dma_stream(
+        &mut self,
+        proof: StreamResetProof,
+    ) -> Result<QuarantinedFrames, ProcessFault> {
+        let outcome = self.origin.reclaim_dma_stream(proof);
+        match &outcome {
+            Ok(frames) => {
+                Scribe::new(TaggedConsole::new(&mut self.console, "[PROC ] ")).inscribe_line(
+                    format_args!("reclaim_dma({proof}) -> Ok({} frames)", frames.len()),
+                )
+            }
+            Err(fault) => Scribe::new(TaggedConsole::new(&mut self.console, "[PROC ] "))
+                .inscribe_line(format_args!("reclaim_dma({proof}) -> Err({fault:?})")),
+        }
+        outcome
+    }
+
+    fn rebind_dma_stream(
+        &mut self,
+        domain: DomainId,
+        dma_slot: CapSlot,
+    ) -> Result<QuarantinedFrames, ProcessFault> {
+        let outcome = self.origin.rebind_dma_stream(domain, dma_slot);
+        match &outcome {
+            Ok(frames) => Scribe::new(TaggedConsole::new(&mut self.console, "[PROC ] "))
+                .inscribe_line(format_args!(
+                    "rebind_dma(dom={}, dma={}) -> Ok({} frames)",
+                    domain.raw(),
+                    dma_slot.index(),
+                    frames.len()
+                )),
+            Err(fault) => Scribe::new(TaggedConsole::new(&mut self.console, "[PROC ] "))
+                .inscribe_line(format_args!(
+                    "rebind_dma(dom={}, dma={}) -> Err({fault:?})",
+                    domain.raw(),
+                    dma_slot.index()
+                )),
+        }
+        outcome
+    }
+}
+
+impl<R: ProcessDma> ProcessDma for SafeProcessSpace<R> {
+    fn pin_dma_page(
+        &mut self,
+        domain: DomainId,
+        dma_slot: CapSlot,
+        page_slot: CapSlot,
+    ) -> Result<FrameAddress, ProcessFault> {
+        self.inner.pin_dma_page(domain, dma_slot, page_slot)
+    }
+
+    fn unpin_dma_page(
+        &mut self,
+        domain: DomainId,
+        dma_slot: CapSlot,
+        page_slot: CapSlot,
+    ) -> Result<FrameAddress, ProcessFault> {
+        self.inner.unpin_dma_page(domain, dma_slot, page_slot)
+    }
+
+    fn reclaim_dma_stream(
+        &mut self,
+        proof: StreamResetProof,
+    ) -> Result<QuarantinedFrames, ProcessFault> {
+        self.inner.reclaim_dma_stream(proof)
+    }
+
+    fn rebind_dma_stream(
+        &mut self,
+        domain: DomainId,
+        dma_slot: CapSlot,
+    ) -> Result<QuarantinedFrames, ProcessFault> {
+        self.inner.rebind_dma_stream(domain, dma_slot)
     }
 }
 
@@ -2005,5 +2544,180 @@ mod tests {
             ),
             Ok(ProcessMemoryOutcome::Mapped(freeze_alloc.frame()))
         );
+    }
+
+    #[test]
+    fn process_table_deduplicates_quiesce_dma_and_rolls_back_failed_stream_rebind_atomically() {
+        use core::num::{NonZeroU16, NonZeroU64};
+
+        use crate::captable::DmaCap;
+        use crate::quarantine::{DmaGuardedPageSpace, SafeDmaQuarantine, TableDmaQuarantine};
+
+        let span = FrameSpan::new(FrameAddress::from_aligned(0x8800_0000).unwrap(), 2);
+        let mut pool = FkFramePool::<2>::new();
+        pool.seed_span(span);
+
+        let page_space = DmaGuardedPageSpace::new(
+            OwnedPageSpace::<_, 4>::new(&mut pool),
+            SafeDmaQuarantine::new(4, 4, TableDmaQuarantine::<4, 4>::new()),
+        );
+        let mut space = SafeProcessSpace::new(
+            8,
+            4,
+            ProcessTable::<_, _, 4, 8, 8>::new(RoundRobinSchedule::<4>::new(), page_space),
+        );
+        let mut platform = FkPlatform::<4, 64>::new(
+            "aarch64",
+            "EL1",
+            HardwareCapabilities::new(
+                AsidSupport::Hardware { bits: 16 },
+                IommuSupport::Absent,
+                PacSupport::Absent,
+            ),
+        );
+
+        let drv1 = DomainId::new(1);
+        let drv_low_ram = DomainId::new(2);
+        let drv_low_caps = DomainId::new(3);
+        let stream = DmaStreamId::new(0);
+
+        space
+            .spawn(
+                sample_blueprint(1, SandboxProfile::DMA_DRIVER, 4),
+                &mut platform,
+            )
+            .unwrap();
+        let ProcessCapOutcome::Granted(dma_slot) = space
+            .apply_capability(
+                ProcessCapOp::Grant {
+                    domain: drv1,
+                    cap: Capability::Dma(DmaCap::new(stream, NonZeroU16::new(2).unwrap())),
+                },
+                &mut platform,
+            )
+            .unwrap()
+        else {
+            panic!("expected Granted");
+        };
+
+        let v0 = VirtualPage::from_aligned(0x0080_0000).unwrap();
+        let v1 = VirtualPage::from_aligned(0x0080_1000).unwrap();
+        let ProcessMemoryOutcome::Allocated(a0) = space
+            .apply_memory(
+                drv1,
+                ProcessMemoryOp::AllocateAndMap {
+                    vpage: v0,
+                    access: PageAccess::ReadWrite,
+                },
+                &mut platform,
+            )
+            .unwrap()
+        else {
+            panic!("expected Allocated");
+        };
+        let ProcessMemoryOutcome::Allocated(a1) = space
+            .apply_memory(
+                drv1,
+                ProcessMemoryOp::AllocateAndMap {
+                    vpage: v1,
+                    access: PageAccess::ReadWrite,
+                },
+                &mut platform,
+            )
+            .unwrap()
+        else {
+            panic!("expected Allocated");
+        };
+
+        space.pin_dma_page(drv1, dma_slot, a0.slot()).unwrap();
+        space.pin_dma_page(drv1, dma_slot, a1.slot()).unwrap();
+
+        // Crash drv1 with 2 DMA-active frames on the SAME stream -> exactly ONE QuiesceDma(stream):
+        let before = platform.recorded_intents().len();
+        space
+            .advance(
+                ProcessStep::ContainFault(PageFaultRecord::new(
+                    0x1000,
+                    AccessAttempt::Write,
+                    FaultKind::PrivilegeViolation,
+                )),
+                &mut platform,
+            )
+            .unwrap();
+        let quiesce_count = platform.recorded_intents()[before..]
+            .iter()
+            .filter(|intent| **intent == KernelIntent::QuiesceDma(stream))
+            .count();
+        assert_eq!(quiesce_count, 1);
+
+        // Spawn restarted driver with RamQuota=1 (too small for 2 quarantined frames) -> atomic rollback:
+        space
+            .spawn(
+                sample_blueprint(2, SandboxProfile::DMA_DRIVER, 1),
+                &mut platform,
+            )
+            .unwrap();
+        let ProcessCapOutcome::Granted(low_ram_dma) = space
+            .apply_capability(
+                ProcessCapOp::Grant {
+                    domain: drv_low_ram,
+                    cap: Capability::Dma(DmaCap::new(stream, NonZeroU16::new(2).unwrap())),
+                },
+                &mut platform,
+            )
+            .unwrap()
+        else {
+            panic!("expected Granted");
+        };
+        assert_eq!(
+            space.rebind_dma_stream(drv_low_ram, low_ram_dma),
+            Err(ProcessFault::Quarantine(QuarantineFault::Memory(
+                MemoryFault::Pool(FrameFault::QuotaExceeded)
+            )))
+        );
+
+        // Spawn restarted driver with cap_quota=2 (1 DmaCap + room for only 1 PageCap, not 2) -> atomic rollback:
+        let low_caps_bp = ProcessBlueprint::new(
+            SandboxProfile::DMA_DRIVER,
+            2,
+            ProcessSpec::new(
+                TaskBootstrap::new(drv_low_caps, 0x40_0000, 0x40_2000, 3).unwrap(),
+                ProcessQuota::new(
+                    TimerQuantum::from_millis(1).unwrap(),
+                    CpuQuota::new(
+                        TimerQuantum::from_millis(2).unwrap(),
+                        TimerQuantum::from_millis(10).unwrap(),
+                    )
+                    .unwrap(),
+                    RamQuota::from_pages(4).unwrap(),
+                )
+                .unwrap(),
+            ),
+        );
+        space.spawn(low_caps_bp, &mut platform).unwrap();
+        let ProcessCapOutcome::Granted(low_caps_dma) = space
+            .apply_capability(
+                ProcessCapOp::Grant {
+                    domain: drv_low_caps,
+                    cap: Capability::Dma(DmaCap::new(stream, NonZeroU16::new(2).unwrap())),
+                },
+                &mut platform,
+            )
+            .unwrap()
+        else {
+            panic!("expected Granted");
+        };
+        assert_eq!(
+            space.rebind_dma_stream(drv_low_caps, low_caps_dma),
+            Err(ProcessFault::Capability(CapFault::QuotaExceeded))
+        );
+
+        // Both frames remained safely quarantined across both failed rebinds and reclaim cleanly on reset:
+        let reclaimed = space
+            .reclaim_dma_stream(StreamResetProof::new(stream, NonZeroU64::new(1).unwrap()))
+            .unwrap();
+        assert_eq!(reclaimed.len(), 2);
+        assert!(reclaimed.frames().contains(&a0.frame()));
+        assert!(reclaimed.frames().contains(&a1.frame()));
     }
 }

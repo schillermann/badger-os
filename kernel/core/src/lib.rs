@@ -5,10 +5,11 @@
 //!
 //! Designed in strict *Elegant Objects* style:
 //! - Hardware-inversion contracts [`Platform`], [`Mmu`], [`IrqChip`], [`Timer`], [`CapTable`],
-//!   [`ContextBank`], [`Schedule`], [`ProcessSpace`], [`EndpointBank`], and [`EventSource`] (pure
-//!   domain nouns without `-er` suffixes) with normalized [`KernelEvent`] inputs,
-//!   [`HardwareCapabilities`] security-policy derivation, [`HardwareSubstrate`], [`CapExchange`],
-//!   [`DomainCapMmu`], [`ProcessTable`], [`IpcPortal`], and [`KernelIntent`] commands
+//!   [`ContextBank`], [`Schedule`], [`ProcessSpace`], [`ProcessDma`], [`EndpointBank`],
+//!   [`DmaQuarantine`], [`DmaFrameGuard`], and [`EventSource`] (pure domain nouns without `-er`
+//!   suffixes) with normalized [`KernelEvent`] inputs, [`HardwareCapabilities`] security-policy
+//!   derivation, [`HardwareSubstrate`], [`CapExchange`], [`DomainCapMmu`], [`ProcessTable`],
+//!   [`IpcPortal`], and [`KernelIntent`] commands
 //! - Unified single-primitive IPC ([`SyscallPayload`], [`IpcControl`], [`IpcVerb`], [`IpcStatus`],
 //!   [`RendezvousEndpointBank`], [`IpcPortal`], [`IpcReaction`]) delivering `6` register words +
 //!   atomic zero-copy [`CapTransfer::Move`] / [`CapTransfer::Freeze`] capability handoffs
@@ -78,6 +79,7 @@ pub mod mmu;
 pub mod ownership;
 pub mod platform;
 pub mod process;
+pub mod quarantine;
 pub mod quota;
 pub mod reaction;
 pub mod schedule;
@@ -157,9 +159,16 @@ pub use platform::{
 };
 pub use process::{
     AdvanceOutcome, BoundedProcessSpace, CappedProcessSpace, CountedProcessSpace, FkProcessSpace,
-    ProcessBlueprint, ProcessCapOp, ProcessCapOutcome, ProcessFault, ProcessMemoryOp,
+    ProcessBlueprint, ProcessCapOp, ProcessCapOutcome, ProcessDma, ProcessFault, ProcessMemoryOp,
     ProcessMemoryOutcome, ProcessSpace, ProcessStep, ProcessTable, SafeProcessSpace,
     SealedProcessSpace, TracedProcessSpace, WxLifecycleProcessSpace,
+};
+pub use quarantine::{
+    BoundedDmaQuarantine, CappedDmaQuarantine, CountedDmaQuarantine, DmaFrameGuard, DmaFrameStatus,
+    DmaGuardedPageSpace, DmaPin, DmaQuarantine, FkDmaQuarantine, QuarantineCommand,
+    QuarantineCounts, QuarantineDisposition, QuarantineFault, QuarantinedFrames, SafeDmaQuarantine,
+    SealedDmaQuarantine, StreamResetProof, TableDmaQuarantine, TracedDmaQuarantine,
+    MAX_QUARANTINED_BATCH,
 };
 pub use quota::{
     CpuAccount, CpuQuota, ProcessQuota, ProcessQuotaPageSpace, QuotaFault, RamQuota, SliceVerdict,

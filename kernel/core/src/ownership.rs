@@ -1,9 +1,13 @@
 use core::fmt;
 use core::num::NonZeroU16;
 
+use crate::captable::DmaStreamId;
 use crate::console::{Console, Scribe, TaggedConsole};
 use crate::domain::{DomainId, FrameAddress, PageAccess};
 use crate::frame::{ContiguousFramePool, FrameFault, FramePool, FrameSpan, QuotaFramePool};
+use crate::quarantine::{
+    DmaFrameGuard, DmaPin, QuarantineFault, QuarantinedFrames, StreamResetProof,
+};
 
 /// Outcome of releasing a single domain hold on a tracked physical frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14,6 +18,9 @@ pub enum FrameDisposition {
     ReclaimedExclusive,
     /// Final `Frozen` reader released the frame, returning it to its [`FramePool`].
     ReclaimedFrozen,
+    /// Sole `Exclusive` owner released a DMA-active frame; withheld in kernel quarantine until
+    /// hardware `stream` is reset or rebound (`docs/ARCHITECTURE.md` §6).
+    Quarantined { stream: DmaStreamId },
 }
 
 /// Violation of Badger OS's `1 Writer XOR N Readers` page-ownership state machine.
@@ -31,6 +38,8 @@ pub enum OwnershipFault {
     ShareLimitReached,
     /// Requested `(domain, access)` mapping violates `PageState` or RAM-vs-MMIO isolation.
     AccessForbidden,
+    /// Attempted `Move`, `Freeze`, or `ShareFrozen` on a frame currently pinned or quarantined for DMA.
+    DmaActive,
 }
 
 /// Combined failure of a [`PageSpace`] operation across pool allocation and ownership rules.
@@ -515,7 +524,10 @@ impl<S: PageSpace, const MAX_DOMAINS: usize> PageSpace for DomainQuotaPageSpace<
         caller: DomainId,
     ) -> Result<FrameDisposition, MemoryFault> {
         let disposition = self.origin.release_frame(frame, caller)?;
-        if disposition == FrameDisposition::ReclaimedExclusive {
+        if matches!(
+            disposition,
+            FrameDisposition::ReclaimedExclusive | FrameDisposition::Quarantined { .. }
+        ) {
             self.usage.credit(caller);
         }
         Ok(disposition)
@@ -593,6 +605,49 @@ impl<S: PageSpace, C: Console> PageSpace for TracedPageSpace<S, C> {
         access: PageAccess,
     ) -> Result<(), MemoryFault> {
         self.origin.authorize_mapping(frame, domain, access)
+    }
+}
+
+impl<S: DmaFrameGuard, C: Console> DmaFrameGuard for TracedPageSpace<S, C> {
+    fn pin_dma(&mut self, pin: DmaPin, ceiling_pages: NonZeroU16) -> Result<(), QuarantineFault> {
+        let outcome = self.origin.pin_dma(pin, ceiling_pages);
+        Scribe::new(TaggedConsole::new(&mut self.console, "[MEM  ] "))
+            .inscribe_line(format_args!("pin_dma({pin}) -> {outcome:?}"));
+        outcome
+    }
+
+    fn unpin_dma(&mut self, pin: DmaPin) -> Result<(), QuarantineFault> {
+        let outcome = self.origin.unpin_dma(pin);
+        Scribe::new(TaggedConsole::new(&mut self.console, "[MEM  ] "))
+            .inscribe_line(format_args!("unpin_dma({pin}) -> {outcome:?}"));
+        outcome
+    }
+
+    fn reclaim_quarantined_stream(
+        &mut self,
+        proof: StreamResetProof,
+    ) -> Result<QuarantinedFrames, QuarantineFault> {
+        let outcome = self.origin.reclaim_quarantined_stream(proof);
+        Scribe::new(TaggedConsole::new(&mut self.console, "[MEM  ] "))
+            .inscribe_line(format_args!("reclaim_dma({proof}) -> {outcome:?}"));
+        outcome
+    }
+
+    fn rebind_quarantined_stream(
+        &mut self,
+        stream: DmaStreamId,
+        new_owner: DomainId,
+        ceiling_pages: NonZeroU16,
+    ) -> Result<QuarantinedFrames, QuarantineFault> {
+        let outcome = self
+            .origin
+            .rebind_quarantined_stream(stream, new_owner, ceiling_pages);
+        Scribe::new(TaggedConsole::new(&mut self.console, "[MEM  ] ")).inscribe_line(format_args!(
+            "rebind_dma(stream={}, dom={}) -> {outcome:?}",
+            stream.raw(),
+            new_owner.raw()
+        ));
+        outcome
     }
 }
 

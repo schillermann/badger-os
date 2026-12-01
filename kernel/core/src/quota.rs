@@ -1,9 +1,13 @@
 use core::fmt;
 use core::num::{NonZeroU16, NonZeroU64};
 
+use crate::captable::DmaStreamId;
 use crate::domain::{DomainId, FrameAddress, PageAccess, PAGE_SIZE};
 use crate::frame::FrameFault;
 use crate::ownership::{FrameDisposition, MemoryFault, OwnershipTransition, PageSpace};
+use crate::quarantine::{
+    DmaFrameGuard, DmaPin, QuarantineFault, QuarantinedFrames, StreamResetProof,
+};
 use crate::timer::TimerQuantum;
 
 /// Strictly positive per-process `Exclusive` physical RAM ceiling in 4 KiB pages.
@@ -364,6 +368,39 @@ impl<const MAX_DOMAINS: usize> DomainRamTable<MAX_DOMAINS> {
             self.entries[idx].used_pages = self.entries[idx].used_pages.saturating_sub(1);
         }
     }
+
+    fn verify_batch_headroom(
+        &self,
+        domain: DomainId,
+        pages: usize,
+    ) -> Result<Option<usize>, MemoryFault> {
+        if domain == DomainId::KERNEL {
+            return Ok(None);
+        }
+        let slot = self
+            .slot_of(domain)
+            .ok_or(MemoryFault::Pool(FrameFault::QuotaExceeded))?;
+        let entry = self.entries[slot];
+        let remaining = usize::from(
+            entry
+                .quota
+                .max_pages()
+                .get()
+                .saturating_sub(entry.used_pages),
+        );
+        if pages > remaining {
+            return Err(MemoryFault::Pool(FrameFault::QuotaExceeded));
+        }
+        Ok(Some(slot))
+    }
+
+    fn charge_batch(&mut self, slot: Option<usize>, pages: usize) {
+        if let Some(idx) = slot {
+            self.entries[idx].used_pages = self.entries[idx]
+                .used_pages
+                .saturating_add(pages.min(u16::MAX as usize) as u16);
+        }
+    }
 }
 
 /// [`PageSpace`] decorator enforcing distinct per-process [`RamQuota`] budgets on every user
@@ -444,7 +481,10 @@ impl<S: PageSpace, const MAX_DOMAINS: usize> PageSpace for ProcessQuotaPageSpace
         caller: DomainId,
     ) -> Result<FrameDisposition, MemoryFault> {
         let disposition = self.origin.release_frame(frame, caller)?;
-        if disposition == FrameDisposition::ReclaimedExclusive {
+        if matches!(
+            disposition,
+            FrameDisposition::ReclaimedExclusive | FrameDisposition::Quarantined { .. }
+        ) {
             self.quotas.credit_domain(caller);
         }
         Ok(disposition)
@@ -457,6 +497,54 @@ impl<S: PageSpace, const MAX_DOMAINS: usize> PageSpace for ProcessQuotaPageSpace
         access: PageAccess,
     ) -> Result<(), MemoryFault> {
         self.origin.authorize_mapping(frame, domain, access)
+    }
+}
+
+impl<S: PageSpace + DmaFrameGuard, const MAX_DOMAINS: usize> DmaFrameGuard
+    for ProcessQuotaPageSpace<S, MAX_DOMAINS>
+{
+    fn pin_dma(&mut self, pin: DmaPin, ceiling_pages: NonZeroU16) -> Result<(), QuarantineFault> {
+        self.origin.pin_dma(pin, ceiling_pages)
+    }
+
+    fn unpin_dma(&mut self, pin: DmaPin) -> Result<(), QuarantineFault> {
+        self.origin.unpin_dma(pin)
+    }
+
+    fn reclaim_quarantined_stream(
+        &mut self,
+        proof: StreamResetProof,
+    ) -> Result<QuarantinedFrames, QuarantineFault> {
+        self.origin.reclaim_quarantined_stream(proof)
+    }
+
+    fn rebind_quarantined_stream(
+        &mut self,
+        stream: DmaStreamId,
+        new_owner: DomainId,
+        ceiling_pages: NonZeroU16,
+    ) -> Result<QuarantinedFrames, QuarantineFault> {
+        // Ensure `new_owner` has a registered RamQuota before touching underlying state.
+        let _ = self
+            .quotas
+            .verify_batch_headroom(new_owner, 0)
+            .map_err(QuarantineFault::Memory)?;
+        let rebound = self
+            .origin
+            .rebind_quarantined_stream(stream, new_owner, ceiling_pages)?;
+        match self.quotas.verify_batch_headroom(new_owner, rebound.len()) {
+            Ok(slot) => {
+                self.quotas.charge_batch(slot, rebound.len());
+                Ok(rebound)
+            }
+            Err(mem_err) => {
+                // Re-quarantine every rebound frame atomically back to `stream` on quota failure.
+                for &frame in rebound.frames() {
+                    let _ = self.origin.release_frame(frame, new_owner);
+                }
+                Err(QuarantineFault::Memory(mem_err))
+            }
+        }
     }
 }
 

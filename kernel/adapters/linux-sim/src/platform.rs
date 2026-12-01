@@ -2,10 +2,11 @@ use std::collections::{BTreeMap, VecDeque};
 use std::thread;
 
 use badger_core::{
-    AsidSupport, CapTransfer, Console, ContextBank, ContextFault, DomainId, EventSource, FkIrqChip,
-    FkTimer, FrameAddress, HardwareCapabilities, IommuSupport, IrqLine, KernelEvent, KernelIntent,
-    Mmu, PacSupport, PageAccess, PageMapping, Platform, PlatformFault, SafeContextBank, SafeTimer,
-    Scribe, SyscallPayload, TaskBootstrap, Timer, TimerIrqEventSource, TimerQuantum, VirtualPage,
+    AsidSupport, CapTransfer, Console, ContextBank, ContextFault, DmaStreamId, DomainId,
+    EventSource, FkIrqChip, FkTimer, FrameAddress, HardwareCapabilities, IommuSupport, IrqLine,
+    KernelEvent, KernelIntent, Mmu, PacSupport, PageAccess, PageMapping, Platform, PlatformFault,
+    SafeContextBank, SafeTimer, Scribe, SyscallPayload, TaskBootstrap, Timer, TimerIrqEventSource,
+    TimerQuantum, VirtualPage,
 };
 
 const MAX_SIM_DOMAINS: u16 = 64;
@@ -158,6 +159,7 @@ impl ContextBank for SimulatedContexts {
 struct SimulatedExecution {
     mmu: SimulatedMmu,
     contexts: SafeContextBank<SimulatedContexts, 1>,
+    quiesced_streams: Vec<DmaStreamId>,
 }
 
 impl SimulatedExecution {
@@ -165,6 +167,7 @@ impl SimulatedExecution {
         Self {
             mmu: SimulatedMmu::new(),
             contexts: SafeContextBank::new(MAX_SIM_DOMAINS, SimulatedContexts::new()),
+            quiesced_streams: Vec::new(),
         }
     }
 }
@@ -272,6 +275,12 @@ impl LinuxSimPlatform {
     pub const fn tlb_flushes(&self) -> usize {
         self.execution.mmu.tlb_flushes
     }
+
+    /// Returns hardware DMA stream IDs commanded to quiesce after driver crash/termination.
+    #[must_use]
+    pub fn quiesced_dma_streams(&self) -> &[DmaStreamId] {
+        &self.execution.quiesced_streams
+    }
 }
 
 impl Default for LinuxSimPlatform {
@@ -302,8 +311,10 @@ impl Platform for LinuxSimPlatform {
     }
 
     fn apply(&mut self, intent: KernelIntent) -> Result<(), PlatformFault> {
-        if let KernelIntent::RetireTask(retired) = intent {
-            self.events.purge_domain(retired);
+        match intent {
+            KernelIntent::RetireTask(retired) => self.events.purge_domain(retired),
+            KernelIntent::QuiesceDma(stream) => self.execution.quiesced_streams.push(stream),
+            _ => {}
         }
         intent.execute(
             &mut self.execution.mmu,
@@ -1171,5 +1182,249 @@ mod tests {
         let proof = DeviceResetProof::new(dma_handle, 1);
         assert_eq!(ring.reclaim_quarantined(&proof), 1);
         assert_eq!(ring.occupancy(), RingOccupancy::new(2, 2, 0, 0));
+    }
+
+    #[test]
+    fn linux_sim_driver_crash_quarantines_dma_frames_and_emits_quiesce_intent() {
+        use core::num::{NonZeroU16, NonZeroU64};
+
+        use badger_core::{
+            CapFault, Capability, ContiguousFramePool, DmaCap, DmaGuardedPageSpace, DriverReaction,
+            FrameFault, MemoryFault, OwnedPageSpace, ProcessCapOp, ProcessCapOutcome, ProcessDma,
+            ProcessMemoryOutcome, QuarantineFault, Reaction, RendezvousEndpointBank,
+            SafeDmaQuarantine, SafeEndpointBank, SafeIrqRouter, StreamResetProof,
+            TableDmaQuarantine, TableIrqRouter,
+        };
+
+        let mut sim = LinuxSimPlatform::new();
+        let quota = ProcessQuota::new(
+            TimerQuantum::from_millis(2).unwrap(),
+            CpuQuota::new(
+                TimerQuantum::from_millis(5).unwrap(),
+                TimerQuantum::from_millis(20).unwrap(),
+            )
+            .unwrap(),
+            RamQuota::from_pages(4).unwrap(),
+        )
+        .unwrap();
+
+        // Tight 3-frame RAM pool: 1 normal driver frame, 1 DMA-active frame, 1 spare frame.
+        let span = FrameSpan::new(FrameAddress::from_aligned(0x7400_0000).unwrap(), 3);
+        let page_space = DmaGuardedPageSpace::new(
+            OwnedPageSpace::<_, 4>::new(ContiguousFramePool::<1>::new(span)),
+            SafeDmaQuarantine::new(4, 8, TableDmaQuarantine::<8, 8>::new()),
+        );
+        let processes = SafeProcessSpace::new(
+            16,
+            4,
+            ProcessTable::<_, _, 4, 8, 8>::new(RoundRobinSchedule::<4>::new(), page_space),
+        );
+        let endpoints = SafeEndpointBank::new(8, 4, RendezvousEndpointBank::<4, 4>::new());
+        let irqs = SafeIrqRouter::new(64, 8, TableIrqRouter::<8>::new());
+        let mut driver = DriverReaction::new(processes, endpoints, irqs, CoreReaction::new());
+
+        let drv = DomainId::new(1);
+        let app = DomainId::new(2);
+        let drv_v2 = DomainId::new(3);
+        let stream = DmaStreamId::new(0);
+        let dma_irq = IrqLine::new(40);
+
+        driver
+            .spawn(
+                ProcessBlueprint::new(
+                    SandboxProfile::DMA_DRIVER,
+                    8,
+                    ProcessSpec::new(
+                        TaskBootstrap::new(drv, 0x40_0000, 0x40_2000, 1).unwrap(),
+                        quota,
+                    ),
+                ),
+                &mut sim,
+            )
+            .unwrap();
+        driver
+            .spawn(
+                ProcessBlueprint::new(
+                    SandboxProfile::APPLICATION,
+                    8,
+                    ProcessSpec::new(
+                        TaskBootstrap::new(app, 0x50_0000, 0x50_2000, 2).unwrap(),
+                        quota,
+                    ),
+                ),
+                &mut sim,
+            )
+            .unwrap();
+
+        let _irq_slot = driver.bind_driver_irq(drv, dma_irq, &mut sim).unwrap();
+        let ProcessCapOutcome::Granted(dma_slot) = driver
+            .apply_capability(
+                ProcessCapOp::Grant {
+                    domain: drv,
+                    cap: Capability::Dma(DmaCap::new(stream, NonZeroU16::new(2).unwrap())),
+                },
+                &mut sim,
+            )
+            .unwrap()
+        else {
+            panic!("expected Granted DmaCap");
+        };
+
+        let v_norm = VirtualPage::from_aligned(0x0080_0000).unwrap();
+        let v_dma = VirtualPage::from_aligned(0x0080_1000).unwrap();
+        let ProcessMemoryOutcome::Allocated(norm_alloc) = driver
+            .apply_memory(
+                drv,
+                ProcessMemoryOp::AllocateAndMap {
+                    vpage: v_norm,
+                    access: PageAccess::ReadWrite,
+                },
+                &mut sim,
+            )
+            .unwrap()
+        else {
+            panic!("expected Allocated normal page");
+        };
+        let ProcessMemoryOutcome::Allocated(dma_alloc) = driver
+            .apply_memory(
+                drv,
+                ProcessMemoryOp::AllocateAndMap {
+                    vpage: v_dma,
+                    access: PageAccess::ReadWrite,
+                },
+                &mut sim,
+            )
+            .unwrap()
+        else {
+            panic!("expected Allocated DMA page");
+        };
+
+        // Pin dma_alloc for active hardware DMA:
+        assert_eq!(
+            driver.pin_dma_page(drv, dma_slot, dma_alloc.slot()),
+            Ok(dma_alloc.frame())
+        );
+
+        // Simulate `panic = "abort"` crash (synchronous page fault) in DMA driver while DMA is in flight:
+        driver.react(
+            KernelEvent::PageFault(PageFaultRecord::new(
+                0xdead_beef,
+                AccessAttempt::Write,
+                FaultKind::PrivilegeViolation,
+            )),
+            &mut sim,
+        );
+
+        // 1. Driver was contained, switched to innocent app, and Platform was ordered to QuiesceDma(stream):
+        assert_eq!(driver.active_domain(), app);
+        assert_eq!(sim.active_domain(), app);
+        assert!(sim.mapping_at(drv, v_norm).is_none());
+        assert!(sim.mapping_at(drv, v_dma).is_none());
+        assert_eq!(sim.quiesced_dma_streams(), &[stream]);
+
+        // 2. Bystander app can allocate the normal recycled frame + spare frame, NEVER the quarantined DMA frame:
+        let app_v0 = VirtualPage::from_aligned(0x0090_0000).unwrap();
+        let app_v1 = VirtualPage::from_aligned(0x0090_1000).unwrap();
+        let app_v2 = VirtualPage::from_aligned(0x0090_2000).unwrap();
+        let ProcessMemoryOutcome::Allocated(a0) = driver
+            .apply_memory(
+                app,
+                ProcessMemoryOp::AllocateAndMap {
+                    vpage: app_v0,
+                    access: PageAccess::ReadWrite,
+                },
+                &mut sim,
+            )
+            .unwrap()
+        else {
+            panic!("expected Allocated");
+        };
+        let ProcessMemoryOutcome::Allocated(a1) = driver
+            .apply_memory(
+                app,
+                ProcessMemoryOp::AllocateAndMap {
+                    vpage: app_v1,
+                    access: PageAccess::ReadWrite,
+                },
+                &mut sim,
+            )
+            .unwrap()
+        else {
+            panic!("expected Allocated");
+        };
+        assert_ne!(a0.frame(), dma_alloc.frame());
+        assert_ne!(a1.frame(), dma_alloc.frame());
+        assert_eq!(a0.frame(), norm_alloc.frame());
+        assert_eq!(
+            driver.apply_memory(
+                app,
+                ProcessMemoryOp::AllocateAndMap {
+                    vpage: app_v2,
+                    access: PageAccess::ReadWrite,
+                },
+                &mut sim,
+            ),
+            Err(ProcessFault::Capability(CapFault::Memory(
+                MemoryFault::Pool(FrameFault::Exhausted)
+            )))
+        );
+
+        // 3. Recovery path A: restarted driver v2 rebinds the quarantined DMA frame directly:
+        driver
+            .spawn(
+                ProcessBlueprint::new(
+                    SandboxProfile::DMA_DRIVER,
+                    8,
+                    ProcessSpec::new(
+                        TaskBootstrap::new(drv_v2, 0x60_0000, 0x60_2000, 3).unwrap(),
+                        quota,
+                    ),
+                ),
+                &mut sim,
+            )
+            .unwrap();
+        let ProcessCapOutcome::Granted(dma_slot_v2) = driver
+            .apply_capability(
+                ProcessCapOp::Grant {
+                    domain: drv_v2,
+                    cap: Capability::Dma(DmaCap::new(stream, NonZeroU16::new(2).unwrap())),
+                },
+                &mut sim,
+            )
+            .unwrap()
+        else {
+            panic!("expected Granted DmaCap");
+        };
+        let rebound = driver.rebind_dma_stream(drv_v2, dma_slot_v2).unwrap();
+        assert_eq!(rebound.frames(), &[dma_alloc.frame()]);
+
+        // 4. Recovery path B: drv_v2 terminates -> frame re-quarantines -> reset proof recycles it to pool!
+        driver
+            .terminate_process(drv_v2, ExitReason::Killed, &mut sim)
+            .unwrap();
+        assert_eq!(sim.quiesced_dma_streams(), &[stream, stream]);
+        let proof = StreamResetProof::new(stream, NonZeroU64::new(1).unwrap());
+        let reclaimed = driver.reclaim_dma_stream(proof).unwrap();
+        assert_eq!(reclaimed.frames(), &[dma_alloc.frame()]);
+        assert_eq!(
+            driver.reclaim_dma_stream(proof),
+            Err(ProcessFault::Quarantine(QuarantineFault::StaleResetProof))
+        );
+
+        // Now app can finally allocate the reset-verified physical frame:
+        let ProcessMemoryOutcome::Allocated(a2) = driver
+            .apply_memory(
+                app,
+                ProcessMemoryOp::AllocateAndMap {
+                    vpage: app_v2,
+                    access: PageAccess::ReadWrite,
+                },
+                &mut sim,
+            )
+            .unwrap()
+        else {
+            panic!("expected Allocated");
+        };
+        assert_eq!(a2.frame(), dma_alloc.frame());
     }
 }

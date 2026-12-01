@@ -1,6 +1,7 @@
 use core::fmt;
 
 use crate::capabilities::{HardwareCapabilities, TlbDiscipline};
+use crate::captable::DmaStreamId;
 use crate::console::{Console, Scribe, TaggedConsole};
 use crate::context::{ContextBank, ContextFault, FkContextBank, TaskBootstrap};
 use crate::domain::{DomainId, FrameAddress, IrqLine, PageAccess, SyscallPayload, VirtualPage};
@@ -45,6 +46,9 @@ pub enum KernelIntent {
     ArmTimer(TimerQuantum),
     /// Masks and disarms hardware timer tick delivery.
     DisarmTimer,
+    /// Commands the Platform/Adapter to halt or reset hardware DMA `DmaStreamId` after
+    /// a driver crashed or terminated with DMA-active frames in flight (`docs/ARCHITECTURE.md` §6).
+    QuiesceDma(DmaStreamId),
 }
 
 impl fmt::Display for KernelIntent {
@@ -87,6 +91,7 @@ impl fmt::Display for KernelIntent {
             Self::MaskIrq(irq) => write!(f, "MaskIrq({})", irq.raw()),
             Self::ArmTimer(quantum) => write!(f, "ArmTimer({quantum})"),
             Self::DisarmTimer => f.write_str("DisarmTimer"),
+            Self::QuiesceDma(stream) => write!(f, "QuiesceDma(stream={})", stream.raw()),
         }
     }
 }
@@ -140,6 +145,7 @@ impl KernelIntent {
                     .disarm()
                     .map_err(|_| PlatformFault::InvalidTimerQuantum)
             }
+            Self::QuiesceDma(_) => Ok(()),
         }
     }
 }

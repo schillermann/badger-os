@@ -375,6 +375,18 @@ impl DmaCap {
             Err(CapFault::PrivilegeEscalation)
         }
     }
+
+    /// Returns the bound hardware [`DmaStreamId`].
+    #[must_use]
+    pub const fn stream(self) -> DmaStreamId {
+        self.stream
+    }
+
+    /// Returns the maximum simultaneous DMA-active pages permitted on this stream.
+    #[must_use]
+    pub const fn ceiling_pages(self) -> NonZeroU16 {
+        self.ceiling_pages
+    }
 }
 
 impl fmt::Display for DmaCap {
@@ -677,6 +689,14 @@ impl Capability {
     pub const fn authorize_irq(self) -> Result<IrqLine, CapFault> {
         match self {
             Self::Irq(cap) => Ok(cap.line),
+            _ => Err(CapFault::WrongCapabilityKind),
+        }
+    }
+
+    /// Resolves the authorized [`DmaCap`] if this capability is a [`Self::Dma`] (*Tell, Don't Ask*).
+    pub const fn authorize_dma(self) -> Result<DmaCap, CapFault> {
+        match self {
+            Self::Dma(cap) => Ok(cap),
             _ => Err(CapFault::WrongCapabilityKind),
         }
     }

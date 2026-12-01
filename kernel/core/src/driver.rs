@@ -9,9 +9,10 @@ use crate::event::{EventTarget, KernelEvent, PageFaultRecord};
 use crate::ipc::{EndpointBank, IpcFault, IpcPortal};
 use crate::platform::{KernelIntent, Platform, PlatformFault};
 use crate::process::{
-    AdvanceOutcome, ProcessCapOp, ProcessCapOutcome, ProcessFault, ProcessMemoryOp,
+    AdvanceOutcome, ProcessCapOp, ProcessCapOutcome, ProcessDma, ProcessFault, ProcessMemoryOp,
     ProcessMemoryOutcome, ProcessSpace, ProcessStep,
 };
+use crate::quarantine::{QuarantinedFrames, StreamResetProof};
 use crate::reaction::{Reaction, TimeSource};
 use crate::schedule::{BlockReason, ExitReason, ScheduleDecision, TaskTransition};
 
@@ -1236,6 +1237,41 @@ impl<R: ProcessSpace, B: EndpointBank, Q: IrqRouter, Next: Reaction> Reaction
 impl<R, B, Q, Next: TimeSource> TimeSource for DriverReaction<R, B, Q, Next> {
     fn uptime(&self) -> MonotonicClock {
         self.origin.uptime()
+    }
+}
+
+impl<R: ProcessDma, B, Q, Next> ProcessDma for DriverReaction<R, B, Q, Next> {
+    fn pin_dma_page(
+        &mut self,
+        domain: DomainId,
+        dma_slot: crate::CapSlot,
+        page_slot: crate::CapSlot,
+    ) -> Result<crate::FrameAddress, ProcessFault> {
+        self.processes.pin_dma_page(domain, dma_slot, page_slot)
+    }
+
+    fn unpin_dma_page(
+        &mut self,
+        domain: DomainId,
+        dma_slot: crate::CapSlot,
+        page_slot: crate::CapSlot,
+    ) -> Result<crate::FrameAddress, ProcessFault> {
+        self.processes.unpin_dma_page(domain, dma_slot, page_slot)
+    }
+
+    fn reclaim_dma_stream(
+        &mut self,
+        proof: StreamResetProof,
+    ) -> Result<QuarantinedFrames, ProcessFault> {
+        self.processes.reclaim_dma_stream(proof)
+    }
+
+    fn rebind_dma_stream(
+        &mut self,
+        domain: DomainId,
+        dma_slot: crate::CapSlot,
+    ) -> Result<QuarantinedFrames, ProcessFault> {
+        self.processes.rebind_dma_stream(domain, dma_slot)
     }
 }
 
