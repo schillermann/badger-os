@@ -3567,4 +3567,146 @@ mod tests {
         assert!(log.contains("Badger OS - RISC-V 64 Test"));
         assert!(log.contains("RV64GC"));
     }
+
+    #[test]
+    fn build_and_loader_verification_policies_follow_negotiated_hardware_capabilities() {
+        use badger_core::{AsidSupport, HardwareCapabilities, IommuSupport, PacSupport};
+        use badger_loader::{
+            AppLoader, ArchPinnedLoader, AuditedLoader, BoardSecurityPolicy, BoardSecurityProfile,
+            BuildAttestation, DmaCrateGuarantee, DriverClass, DynamicAppLoader, ElfArch, ElfKind,
+            FkPageCanvas, FkProvenanceSource, IommuPresence, LaunchRequest, LoaderAuditEvent,
+            LoaderFault, PacHardening, PacPresence, PieOnlyLoader, PolicyEnforcingLoader,
+            PolicyViolation, QuotaLimitedLoader, RingLoaderLog, SlidingAslrBias,
+            SyntheticElfBuilder, UnsafeCodeGuarantee,
+        };
+        use badger_storage::{AppId, RealmId};
+        use badger_store::Sha256;
+
+        let map_profile = |caps: HardwareCapabilities| {
+            let iommu = match caps.bus_master_policy() {
+                DriverAdmissionPolicy::UntrustedBinariesIsolatedByIommu => {
+                    IommuPresence::HardwareIsolated
+                }
+                DriverAdmissionPolicy::RequireVerifiedSafeRust => IommuPresence::Absent,
+            };
+            let pac = match caps.bus_master_policy() {
+                DriverAdmissionPolicy::UntrustedBinariesIsolatedByIommu => PacPresence::Hardware,
+                DriverAdmissionPolicy::RequireVerifiedSafeRust => PacPresence::Absent,
+            };
+            BoardSecurityProfile::new(iommu, pac)
+        };
+
+        let realm = RealmId::new(1).expect("realm");
+        let raw_nvme = AppId::new(300).expect("app");
+        let unsafe_nvme = AppId::new(301).expect("app");
+        let safe_nvme = AppId::new(302).expect("app");
+
+        let mut elf_buf = [0u8; 0x600];
+        let elf_len = SyntheticElfBuilder::new(ElfArch::Aarch64, ElfKind::Pie, true, 0x1200)
+            .write_into(&mut elf_buf)
+            .expect("pie elf");
+        let elf = &elf_buf[..elf_len];
+
+        let mut hasher = Sha256::new();
+        hasher.update(elf);
+        let digest = hasher.finalize();
+
+        // 1. IOMMU-less board (Raspberry Pi 3/4 or QEMU virt without SMMU)
+        let iommu_less_caps = HardwareCapabilities::new(
+            AsidSupport::Absent,
+            IommuSupport::Absent,
+            PacSupport::Absent,
+        );
+        assert_eq!(
+            iommu_less_caps.bus_master_policy(),
+            DriverAdmissionPolicy::RequireVerifiedSafeRust
+        );
+
+        let mut provenance = FkProvenanceSource::<8>::new();
+        provenance
+            .register(
+                LaunchRequest::new(realm, unsafe_nvme),
+                BuildAttestation::new(
+                    digest,
+                    DriverClass::BusMasterDriver,
+                    UnsafeCodeGuarantee::Unverified,
+                    DmaCrateGuarantee::VerifiedBadgerDma,
+                    PacHardening::SoftwareCfiHardened,
+                ),
+            )
+            .expect("register unsafe nvme");
+        provenance
+            .register(
+                LaunchRequest::new(realm, safe_nvme),
+                BuildAttestation::verified_safe_bus_master(elf),
+            )
+            .expect("register safe nvme");
+
+        let mut strict_loader = AuditedLoader::new(
+            QuotaLimitedLoader::new(
+                PolicyEnforcingLoader::new(
+                    PieOnlyLoader::new(ArchPinnedLoader::new(
+                        DynamicAppLoader::<_, _, 8>::new(
+                            SlidingAslrBias::default_user_window(19),
+                            FkPageCanvas::<16>::new(),
+                        ),
+                        ElfArch::Aarch64,
+                    )),
+                    BoardSecurityPolicy::from_profile(map_profile(iommu_less_caps)),
+                    provenance,
+                ),
+                4,
+                16,
+            ),
+            RingLoaderLog::<16>::new(),
+        );
+
+        // Unattested binary bus-master driver is rejected fail-closed.
+        assert_eq!(
+            strict_loader
+                .load(LaunchRequest::new(realm, raw_nvme), elf)
+                .unwrap_err(),
+            LoaderFault::Policy(PolicyViolation::UntrustedBusMasterRejected)
+        );
+        // Bus-master driver without #![forbid(unsafe_code)] is rejected.
+        assert_eq!(
+            strict_loader
+                .load(LaunchRequest::new(realm, unsafe_nvme), elf)
+                .unwrap_err(),
+            LoaderFault::Policy(PolicyViolation::UnsafeCodeForbidden)
+        );
+        // Verified safe-Rust bus-master driver (#![forbid(unsafe_code)] + badger-dma + CFI + RELRO) loads cleanly.
+        let admitted = strict_loader
+            .load(LaunchRequest::new(realm, safe_nvme), elf)
+            .expect("verified safe-Rust bus-master driver must load");
+        assert_eq!(admitted.app(), safe_nvme);
+        assert_eq!(strict_loader.sink().len(), 3);
+        assert!(matches!(
+            strict_loader.sink().get(2),
+            Some(LoaderAuditEvent::AppLoaded { app, .. }) if app == safe_nvme
+        ));
+
+        // 2. IOMMU-isolated board admits untrusted RELRO binary bus-master drivers
+        let iommu_caps = HardwareCapabilities::new(
+            AsidSupport::Hardware { bits: 16 },
+            IommuSupport::HardwareIsolated,
+            PacSupport::Hardware,
+        );
+        assert_eq!(
+            iommu_caps.bus_master_policy(),
+            DriverAdmissionPolicy::UntrustedBinariesIsolatedByIommu
+        );
+        let mut iommu_loader = PolicyEnforcingLoader::new(
+            DynamicAppLoader::<_, _, 4>::new(
+                SlidingAslrBias::default_user_window(23),
+                FkPageCanvas::<16>::new(),
+            ),
+            BoardSecurityPolicy::from_profile(map_profile(iommu_caps)),
+            FkProvenanceSource::<4>::new(),
+        );
+        let binary_drv = iommu_loader
+            .load(LaunchRequest::new(realm, raw_nvme), elf)
+            .expect("iommu-isolated board admits untrusted binary bus-master driver");
+        assert_eq!(binary_drv.app(), raw_nvme);
+    }
 }

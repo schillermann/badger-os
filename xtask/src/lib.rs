@@ -4,6 +4,7 @@
 
 pub mod cargo;
 pub mod cli;
+pub mod policy;
 pub mod qemu;
 pub mod task;
 
@@ -12,6 +13,12 @@ pub use cargo::{
     LinuxSimulation, QualityGate, ReleaseProfile, WatchedBuild, WorkspaceCheck,
 };
 pub use cli::{CliTask, ExitStatus, UsageManual};
+pub use policy::{
+    BuildRule, CratePolicyAudit, CrateSnapshot, CrateSource, FkCrateSource, ForbidUnsafeRootRule,
+    FsCrateSource, NoStdRootRule, NoUnsafeAllowanceRule, PassRule, PolicyFailure,
+    RequiredDependencyRule, VerifiedBusMasterCrateRule, VerifiedSafeNoStdCrateRule,
+    WorkspacePolicyAudit,
+};
 pub use qemu::{QemuBootProbe, QemuMachine, QemuSmokeTest};
 pub use task::{
     AnnouncedTask, DynamicProcess, FkTask, RetriedTask, Sequence, StaticProcess, Task, TaskOutcome,

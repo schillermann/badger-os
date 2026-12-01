@@ -7,6 +7,7 @@ use crate::cargo::{
     ArtifactProfile, DebugProfile, HostSuite, KernelCompilation, LinuxSimulation, QualityGate,
     ReleaseProfile, RiscvKernelCompilation, WatchedBuild, WatchedRiscvBuild, WorkspaceCheck,
 };
+use crate::policy::WorkspacePolicyAudit;
 use crate::qemu::{QemuMachine, QemuRiscvMachine, QemuSmokeTest};
 use crate::task::{AnnouncedTask, Sequence, Task, TimedTask};
 
@@ -22,8 +23,9 @@ SUBCOMMANDS:
     run           Build `adapter-aarch64` and boot it inside QEMU (`virt`, Cortex-A72)
     run-riscv64   Build `adapter-riscv64` and boot it inside QEMU (`virt`, RV64GC/OpenSBI)
     sim           Run `badger-core` natively on Linux via `adapter-linux-sim`
-    test          Run fmt, clippy, host tests, Linux sim, AArch64/RISC-V builds & QEMU smoke tests
-    lint          Run formatting (`cargo fmt --check`) and Clippy (`-D warnings`) audits
+    test          Run fmt, clippy, build policies, host tests, Linux sim, AArch64/RISC-V builds & QEMU smoke tests
+    lint          Run formatting (`cargo fmt --check`), Clippy (`-D warnings`) & build policy audits
+    policy        Verify build-time security policies (`#![forbid(unsafe_code)]`, `badger-dma`, `#![no_std]`)
     check         Type-check all host crates, `adapter-aarch64`, and `adapter-riscv64`
     help          Display this manual
 ";
@@ -195,6 +197,14 @@ impl<'a> CliTask<'a> {
             )
             .perform(),
             "lint" => TimedTask::new("quality gate", QualityGate::new(self.workspace)).perform(),
+            "policy" => TimedTask::new(
+                "build policy verification",
+                AnnouncedTask::new(
+                    "Verifying build security policies (forbid(unsafe_code) & badger-dma)",
+                    WorkspacePolicyAudit::new(self.workspace),
+                ),
+            )
+            .perform(),
             "check" => TimedTask::new(
                 "workspace check",
                 AnnouncedTask::new(

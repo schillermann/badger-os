@@ -68,4 +68,4 @@ Prove both real-world board readiness and true ISA independence.
 
 - [x] Bring up Raspberry Pi support (Pi 3 / 4 / 5: GPIO, Mailbox, SD/DMA controller)
 - [x] Implement a second architecture adapter (`adapter-riscv64` on QEMU `virt`) running unmodified `badger-core`, `drivers/`, and `apps/`
-- [ ] Add build/loader verification policies (e.g., enforcing `#![forbid(unsafe_code)]` for bus-master drivers on IOMMU-less boards)
+- [x] Add build/loader verification policies (e.g., enforcing `#![forbid(unsafe_code)]` for bus-master drivers on IOMMU-less boards)

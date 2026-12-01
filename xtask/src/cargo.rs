@@ -1,6 +1,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use crate::policy::WorkspacePolicyAudit;
 use crate::task::{AnnouncedTask, DynamicProcess, Sequence, StaticProcess, Task, TimedTask};
 
 /// Polymorphic Cargo artifact profile contract replacing boolean/enum flag branching.
@@ -287,32 +288,47 @@ impl Task for ClippyAudit<'_> {
     }
 }
 
-/// Envelope guarding code style and static analysis (`FormatAudit` + `ClippyAudit`).
+/// Envelope guarding code style, static analysis, and build verification policies
+/// (`FormatAudit` + `ClippyAudit` + `WorkspacePolicyAudit`).
 pub struct QualityGate<'a> {
-    inner:
-        Sequence<AnnouncedTask<'static, FormatAudit<'a>>, AnnouncedTask<'static, ClippyAudit<'a>>>,
+    inner: Sequence<
+        AnnouncedTask<'static, FormatAudit<'a>>,
+        Sequence<
+            AnnouncedTask<'static, ClippyAudit<'a>>,
+            AnnouncedTask<'static, WorkspacePolicyAudit<'a>>,
+        >,
+    >,
 }
 
 impl<'a> QualityGate<'a> {
     const fn from_inner(
         inner: Sequence<
             AnnouncedTask<'static, FormatAudit<'a>>,
-            AnnouncedTask<'static, ClippyAudit<'a>>,
+            Sequence<
+                AnnouncedTask<'static, ClippyAudit<'a>>,
+                AnnouncedTask<'static, WorkspacePolicyAudit<'a>>,
+            >,
         >,
     ) -> Self {
         Self { inner }
     }
 
-    /// Secondary constructor combining formatting and Clippy lint verification.
+    /// Secondary constructor combining formatting, Clippy lints, and build policy verification.
     pub const fn new(workspace: &'a Path) -> Self {
         Self::from_inner(Sequence::new(
             AnnouncedTask::new(
                 "Checking formatting (cargo fmt --check)",
                 FormatAudit::new(workspace),
             ),
-            AnnouncedTask::new(
-                "Auditing lints (cargo clippy -D warnings)",
-                ClippyAudit::new(workspace),
+            Sequence::new(
+                AnnouncedTask::new(
+                    "Auditing lints (cargo clippy -D warnings)",
+                    ClippyAudit::new(workspace),
+                ),
+                AnnouncedTask::new(
+                    "Verifying build security policies (forbid(unsafe_code) & badger-dma)",
+                    WorkspacePolicyAudit::new(workspace),
+                ),
             ),
         ))
     }

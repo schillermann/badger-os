@@ -12,6 +12,7 @@ use badger_storage::{AppId, RealmId};
 use crate::elf::{
     DynamicElf, ElfArch, ElfFault, ElfKind, LoadBias, LoadBiasSource, MaterializedImage, PageCanvas,
 };
+use crate::policy::PolicyViolation;
 
 /// Default maximum concurrent loaded application instances in [`DynamicAppLoader`].
 pub const DEFAULT_MAX_LOADED_APPS: usize = 16;
@@ -124,11 +125,19 @@ pub enum LoaderFault {
     },
     /// Target [`InstanceId`] was not found in the active instance table.
     InstanceNotFound(InstanceId),
+    /// Build or loader verification policy rejected the image.
+    Policy(PolicyViolation),
 }
 
 impl From<ElfFault> for LoaderFault {
     fn from(fault: ElfFault) -> Self {
         Self::Elf(fault)
+    }
+}
+
+impl From<PolicyViolation> for LoaderFault {
+    fn from(violation: PolicyViolation) -> Self {
+        Self::Policy(violation)
     }
 }
 
@@ -153,6 +162,7 @@ impl fmt::Display for LoaderFault {
                 "page quota exceeded: {current} + {requested} > {limit} pages"
             ),
             Self::InstanceNotFound(id) => write!(f, "loaded instance {id} not found"),
+            Self::Policy(v) => write!(f, "verification policy violation: {v}"),
         }
     }
 }

@@ -1,0 +1,791 @@
+//! Build-time verification policy engine for Badger OS in Elegant Objects style:
+//! - [`CrateSource`] ([`FsCrateSource`], [`FkCrateSource`]): decouples crate inspection from the
+//!   host filesystem so every policy rule is unit-tested deterministically.
+//! - [`BuildRule`] and composable decorators ([`PassRule`], [`ForbidUnsafeRootRule`],
+//!   [`NoUnsafeAllowanceRule`], [`NoStdRootRule`], [`RequiredDependencyRule`]).
+//! - Policy envelopes ([`VerifiedBusMasterCrateRule`], [`VerifiedSafeNoStdCrateRule`]) enforcing
+//!   `#![forbid(unsafe_code)]` + `badger-dma` on IOMMU-less bus-master driver crates.
+//! - [`CratePolicyAudit`] and [`WorkspacePolicyAudit`] implementing [`Task`] for `cargo xtask`.
+
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::task::Task;
+
+/// Immutable snapshot of a Rust crate's manifest and source files inspected by [`BuildRule`]s.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CrateSnapshot {
+    name: String,
+    cargo_toml: String,
+    root_rs: String,
+    sources: Vec<(String, String)>,
+}
+
+impl CrateSnapshot {
+    /// Code-free primary constructor binding crate metadata and source snapshots.
+    #[must_use]
+    pub const fn new(
+        name: String,
+        cargo_toml: String,
+        root_rs: String,
+        sources: Vec<(String, String)>,
+    ) -> Self {
+        Self {
+            name,
+            cargo_toml,
+            root_rs,
+            sources,
+        }
+    }
+
+    /// Logical crate name or relative workspace path.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Contents of `Cargo.toml`.
+    #[must_use]
+    pub fn cargo_toml(&self) -> &str {
+        &self.cargo_toml
+    }
+
+    /// Contents of the crate root (`src/lib.rs` or `src/main.rs`).
+    #[must_use]
+    pub fn root_rs(&self) -> &str {
+        &self.root_rs
+    }
+
+    /// All `(relative_path, source_text)` Rust source files inside `src/`.
+    #[must_use]
+    pub fn sources(&self) -> &[(String, String)] {
+        &self.sources
+    }
+}
+
+/// Typed build-time policy violation emitted by [`BuildRule`] decorators.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PolicyFailure {
+    crate_name: String,
+    rule: &'static str,
+    detail: String,
+}
+
+impl PolicyFailure {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(crate_name: String, rule: &'static str, detail: String) -> Self {
+        Self {
+            crate_name,
+            rule,
+            detail,
+        }
+    }
+
+    /// Name of the offending crate.
+    #[must_use]
+    pub fn crate_name(&self) -> &str {
+        &self.crate_name
+    }
+
+    /// Name of the policy rule that failed.
+    #[must_use]
+    pub const fn rule(&self) -> &'static str {
+        self.rule
+    }
+
+    /// Human-readable diagnostic explanation.
+    #[must_use]
+    pub fn detail(&self) -> &str {
+        &self.detail
+    }
+}
+
+impl fmt::Display for PolicyFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "policy `{}` failed for crate `{}`: {}",
+            self.rule, self.crate_name, self.detail
+        )
+    }
+}
+
+/// Polymorphic contract supplying a [`CrateSnapshot`] for build-time verification.
+pub trait CrateSource {
+    /// Reads and returns the crate's manifest and source snapshot.
+    fn inspect(&self) -> Result<CrateSnapshot, String>;
+}
+
+/// Filesystem-backed [`CrateSource`] reading `Cargo.toml` and `src/**/*.rs` from a crate directory.
+pub struct FsCrateSource<'a> {
+    crate_dir: &'a Path,
+    label: &'a str,
+}
+
+impl<'a> FsCrateSource<'a> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(crate_dir: &'a Path, label: &'a str) -> Self {
+        Self { crate_dir, label }
+    }
+}
+
+impl CrateSource for FsCrateSource<'_> {
+    fn inspect(&self) -> Result<CrateSnapshot, String> {
+        let cargo_path = self.crate_dir.join("Cargo.toml");
+        let cargo_toml = fs::read_to_string(&cargo_path)
+            .map_err(|e| format!("failed to read `{}`: {e}", cargo_path.display()))?;
+
+        let lib_path = self.crate_dir.join("src").join("lib.rs");
+        let main_path = self.crate_dir.join("src").join("main.rs");
+        let root_path = if lib_path.exists() {
+            lib_path
+        } else {
+            main_path
+        };
+        let root_rs = fs::read_to_string(&root_path)
+            .map_err(|e| format!("failed to read crate root `{}`: {e}", root_path.display()))?;
+
+        let mut sources = Vec::new();
+        collect_rust_sources(&self.crate_dir.join("src"), self.crate_dir, &mut sources)?;
+        sources.sort_by(|a, b| a.0.cmp(&b.0));
+
+        Ok(CrateSnapshot::new(
+            self.label.to_owned(),
+            cargo_toml,
+            root_rs,
+            sources,
+        ))
+    }
+}
+
+fn collect_rust_sources(
+    dir: &Path,
+    crate_root: &Path,
+    out: &mut Vec<(String, String)>,
+) -> Result<(), String> {
+    let entries =
+        fs::read_dir(dir).map_err(|e| format!("failed to read dir `{}`: {e}", dir.display()))?;
+    for entry in entries {
+        let entry =
+            entry.map_err(|e| format!("failed to inspect entry in `{}`: {e}", dir.display()))?;
+        let path: PathBuf = entry.path();
+        if path.is_dir() {
+            collect_rust_sources(&path, crate_root, out)?;
+        } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+            let rel = path
+                .strip_prefix(crate_root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .into_owned();
+            let text = fs::read_to_string(&path)
+                .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
+            out.push((rel, text));
+        }
+    }
+    Ok(())
+}
+
+/// In-memory [`CrateSource`] fake for deterministic unit tests without filesystem I/O.
+#[derive(Clone, Debug)]
+pub struct FkCrateSource {
+    snapshot: CrateSnapshot,
+}
+
+impl FkCrateSource {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(snapshot: CrateSnapshot) -> Self {
+        Self { snapshot }
+    }
+}
+
+impl CrateSource for FkCrateSource {
+    fn inspect(&self) -> Result<CrateSnapshot, String> {
+        Ok(self.snapshot.clone())
+    }
+}
+
+/// Polymorphic build-time verification rule auditing a [`CrateSnapshot`].
+pub trait BuildRule {
+    /// Audits `snapshot`, returning [`PolicyFailure`] on violation.
+    fn audit(&self, snapshot: &CrateSnapshot) -> Result<(), PolicyFailure>;
+}
+
+/// Neutral base [`BuildRule`] accepting any crate so decorators can compose cleanly on top of it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PassRule;
+
+impl PassRule {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl BuildRule for PassRule {
+    fn audit(&self, _snapshot: &CrateSnapshot) -> Result<(), PolicyFailure> {
+        Ok(())
+    }
+}
+
+/// [`BuildRule`] decorator enforcing `#![forbid(unsafe_code)]` in the crate root.
+#[derive(Clone, Copy, Debug)]
+pub struct ForbidUnsafeRootRule<R> {
+    origin: R,
+}
+
+impl<R> ForbidUnsafeRootRule<R> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: R) -> Self {
+        Self { origin }
+    }
+}
+
+impl<R: BuildRule> BuildRule for ForbidUnsafeRootRule<R> {
+    fn audit(&self, snapshot: &CrateSnapshot) -> Result<(), PolicyFailure> {
+        let code = strip_comments_and_strings(snapshot.root_rs());
+        if !has_crate_attribute(&code, "forbid(unsafe_code)") {
+            return Err(PolicyFailure::new(
+                snapshot.name().to_owned(),
+                "forbid-unsafe-code",
+                String::from("crate root is missing `#![forbid(unsafe_code)]`"),
+            ));
+        }
+        self.origin.audit(snapshot)
+    }
+}
+
+/// [`BuildRule`] decorator enforcing `#![no_std]` in the crate root.
+#[derive(Clone, Copy, Debug)]
+pub struct NoStdRootRule<R> {
+    origin: R,
+}
+
+impl<R> NoStdRootRule<R> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: R) -> Self {
+        Self { origin }
+    }
+}
+
+impl<R: BuildRule> BuildRule for NoStdRootRule<R> {
+    fn audit(&self, snapshot: &CrateSnapshot) -> Result<(), PolicyFailure> {
+        let code = strip_comments_and_strings(snapshot.root_rs());
+        if !has_crate_attribute(&code, "no_std") {
+            return Err(PolicyFailure::new(
+                snapshot.name().to_owned(),
+                "no-std-root",
+                String::from("crate root is missing `#![no_std]`"),
+            ));
+        }
+        self.origin.audit(snapshot)
+    }
+}
+
+/// [`BuildRule`] decorator scanning every `.rs` source file in the crate to ensure no
+/// `allow(unsafe_code)` override or `unsafe` block/fn/impl/trait token appears in code.
+#[derive(Clone, Copy, Debug)]
+pub struct NoUnsafeAllowanceRule<R> {
+    origin: R,
+}
+
+impl<R> NoUnsafeAllowanceRule<R> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: R) -> Self {
+        Self { origin }
+    }
+}
+
+impl<R: BuildRule> BuildRule for NoUnsafeAllowanceRule<R> {
+    fn audit(&self, snapshot: &CrateSnapshot) -> Result<(), PolicyFailure> {
+        for (path, text) in snapshot.sources() {
+            let code = strip_comments_and_strings(text);
+            let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+            if compact.contains("allow(unsafe_code)") {
+                return Err(PolicyFailure::new(
+                    snapshot.name().to_owned(),
+                    "no-unsafe-allowance",
+                    format!("`{path}` attempts to weaken safety with `allow(unsafe_code)`"),
+                ));
+            }
+            if contains_unsafe_keyword(&code) {
+                return Err(PolicyFailure::new(
+                    snapshot.name().to_owned(),
+                    "no-unsafe-keyword",
+                    format!("`{path}` contains a forbidden `unsafe` keyword"),
+                ));
+            }
+        }
+        self.origin.audit(snapshot)
+    }
+}
+
+/// [`BuildRule`] decorator enforcing that `Cargo.toml` declares a required dependency
+/// (e.g., `badger-dma`) in its `[dependencies]` table.
+#[derive(Clone, Copy, Debug)]
+pub struct RequiredDependencyRule<R> {
+    origin: R,
+    dependency: &'static str,
+}
+
+impl<R> RequiredDependencyRule<R> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: R, dependency: &'static str) -> Self {
+        Self { origin, dependency }
+    }
+}
+
+impl<R: BuildRule> BuildRule for RequiredDependencyRule<R> {
+    fn audit(&self, snapshot: &CrateSnapshot) -> Result<(), PolicyFailure> {
+        if !cargo_declares_dependency(snapshot.cargo_toml(), self.dependency) {
+            return Err(PolicyFailure::new(
+                snapshot.name().to_owned(),
+                "required-dependency",
+                format!(
+                    "Cargo.toml `[dependencies]` must declare verified `{}` crate",
+                    self.dependency
+                ),
+            ));
+        }
+        self.origin.audit(snapshot)
+    }
+}
+
+/// Policy envelope for IOMMU-less bus-master / DMA driver crates:
+/// requires `#![no_std]`, `#![forbid(unsafe_code)]`, zero `unsafe` keywords/allowances,
+/// and a verified `badger-dma` dependency.
+#[derive(Clone, Copy, Debug)]
+pub struct VerifiedBusMasterCrateRule {
+    inner: ForbidUnsafeRootRule<
+        NoUnsafeAllowanceRule<RequiredDependencyRule<NoStdRootRule<PassRule>>>,
+    >,
+}
+
+impl VerifiedBusMasterCrateRule {
+    const fn from_inner(
+        inner: ForbidUnsafeRootRule<
+            NoUnsafeAllowanceRule<RequiredDependencyRule<NoStdRootRule<PassRule>>>,
+        >,
+    ) -> Self {
+        Self { inner }
+    }
+
+    /// Secondary constructor composing the full bus-master driver build-policy decorator stack.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self::from_inner(ForbidUnsafeRootRule::new(NoUnsafeAllowanceRule::new(
+            RequiredDependencyRule::new(NoStdRootRule::new(PassRule::new()), "badger-dma"),
+        )))
+    }
+}
+
+impl Default for VerifiedBusMasterCrateRule {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BuildRule for VerifiedBusMasterCrateRule {
+    fn audit(&self, snapshot: &CrateSnapshot) -> Result<(), PolicyFailure> {
+        self.inner.audit(snapshot)
+    }
+}
+
+/// Policy envelope for pure safe `no_std` core, HAL, storage, service, and shell crates:
+/// requires `#![no_std]`, `#![forbid(unsafe_code)]`, and zero `unsafe` keywords/allowances.
+#[derive(Clone, Copy, Debug)]
+pub struct VerifiedSafeNoStdCrateRule {
+    inner: ForbidUnsafeRootRule<NoUnsafeAllowanceRule<NoStdRootRule<PassRule>>>,
+}
+
+impl VerifiedSafeNoStdCrateRule {
+    const fn from_inner(
+        inner: ForbidUnsafeRootRule<NoUnsafeAllowanceRule<NoStdRootRule<PassRule>>>,
+    ) -> Self {
+        Self { inner }
+    }
+
+    /// Secondary constructor composing the pure safe `no_std` build-policy decorator stack.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self::from_inner(ForbidUnsafeRootRule::new(NoUnsafeAllowanceRule::new(
+            NoStdRootRule::new(PassRule::new()),
+        )))
+    }
+}
+
+impl Default for VerifiedSafeNoStdCrateRule {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BuildRule for VerifiedSafeNoStdCrateRule {
+    fn audit(&self, snapshot: &CrateSnapshot) -> Result<(), PolicyFailure> {
+        self.inner.audit(snapshot)
+    }
+}
+
+/// [`Task`] auditing a single [`CrateSource`] against a [`BuildRule`].
+pub struct CratePolicyAudit<S, R> {
+    source: S,
+    rule: R,
+}
+
+impl<S, R> CratePolicyAudit<S, R> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(source: S, rule: R) -> Self {
+        Self { source, rule }
+    }
+}
+
+impl<S: CrateSource, R: BuildRule> Task for CratePolicyAudit<S, R> {
+    fn perform(&self) -> Result<(), String> {
+        let snapshot = self.source.inspect()?;
+        self.rule
+            .audit(&snapshot)
+            .map_err(|failure| failure.to_string())
+    }
+}
+
+/// [`Task`] enforcing Badger OS build-time security policies across the workspace:
+/// - IOMMU-less bus-master / DMA driver libraries (`drivers/virtio`, `drivers/rpi`):
+///   `#![no_std]` + `#![forbid(unsafe_code)]` + zero unsafe + `badger-dma` dependency.
+/// - Safe `no_std` kernel core, RISC-V HAL, store, services, and shell:
+///   `#![no_std]` + `#![forbid(unsafe_code)]` + zero unsafe.
+pub struct WorkspacePolicyAudit<'a> {
+    workspace: &'a Path,
+}
+
+impl<'a> WorkspacePolicyAudit<'a> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(workspace: &'a Path) -> Self {
+        Self { workspace }
+    }
+}
+
+const BUS_MASTER_DRIVER_CRATES: &[&str] = &["drivers/virtio", "drivers/rpi"];
+
+const SAFE_NO_STD_CRATES: &[&str] = &[
+    "kernel/core",
+    "kernel/adapters/riscv64-hal",
+    "store",
+    "services/storage",
+    "services/privacy",
+    "services/loader",
+    "apps/shell",
+];
+
+impl Task for WorkspacePolicyAudit<'_> {
+    fn perform(&self) -> Result<(), String> {
+        let bus_master_rule = VerifiedBusMasterCrateRule::new();
+        for rel in BUS_MASTER_DRIVER_CRATES {
+            let dir = self.workspace.join(rel);
+            CratePolicyAudit::new(FsCrateSource::new(&dir, rel), bus_master_rule).perform()?;
+        }
+
+        let safe_rule = VerifiedSafeNoStdCrateRule::new();
+        for rel in SAFE_NO_STD_CRATES {
+            let dir = self.workspace.join(rel);
+            CratePolicyAudit::new(FsCrateSource::new(&dir, rel), safe_rule).perform()?;
+        }
+
+        Ok(())
+    }
+}
+
+fn has_crate_attribute(stripped_code: &str, attr_body: &str) -> bool {
+    let compact: String = stripped_code
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let needle = format!("#![{attr_body}]");
+    compact.contains(&needle)
+}
+
+fn contains_unsafe_keyword(stripped_code: &str) -> bool {
+    let bytes = stripped_code.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if is_ident_start(bytes[i]) {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && is_ident_continue(bytes[i]) {
+                i += 1;
+            }
+            if &stripped_code[start..i] == "unsafe" {
+                return true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+const fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+const fn is_ident_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn cargo_declares_dependency(cargo_toml: &str, dependency: &str) -> bool {
+    let mut in_dependencies = false;
+    for raw_line in cargo_toml.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let section = &line[1..line.len() - 1].trim();
+            in_dependencies = *section == "dependencies" || section.ends_with(".dependencies");
+            continue;
+        }
+        if in_dependencies {
+            if let Some((key, _)) = line.split_once('=') {
+                let key = key.trim();
+                if key == dependency
+                    || key
+                        .strip_prefix(dependency)
+                        .is_some_and(|rest| rest.starts_with('.'))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Strips Rust line comments (`//`), nested block comments (`/* ... */`), character literals
+/// (`'x'`, `'"'`, `'\''`), normal string literals (`"..."`), and raw string literals (`r#"..."#`)
+/// so doc-comments and literal contents never cause false positives or false negatives in policy
+/// scans.
+fn strip_comments_and_strings(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        // Line comment
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Nested block comment
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            let mut depth = 1usize;
+            i += 2;
+            while i + 1 < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push(' ');
+            continue;
+        }
+        // Raw string literal: r"..." / r#"..."# / br#"..."#
+        if bytes[i] == b'r' && (i == 0 || !is_ident_continue(bytes[i - 1]) || bytes[i - 1] == b'b')
+        {
+            let mut j = i + 1;
+            let mut hashes = 0usize;
+            while j < bytes.len() && bytes[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'"' {
+                i = j + 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'"' {
+                        let mut k = i + 1;
+                        let mut matched = 0usize;
+                        while matched < hashes && k < bytes.len() && bytes[k] == b'#' {
+                            matched += 1;
+                            k += 1;
+                        }
+                        if matched == hashes {
+                            i = k;
+                            break;
+                        }
+                    }
+                    i += 1;
+                }
+                out.push(' ');
+                continue;
+            }
+        }
+        // Character literal ('a', '"', '\'', '\x7f', '\u{1f9a1}') without swallowing lifetimes ('a)
+        if bytes[i] == b'\'' {
+            if let Some(end) = match_char_literal(src, i) {
+                i = end;
+                out.push(' ');
+                continue;
+            }
+        }
+        // Regular string literal
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push(' ');
+            continue;
+        }
+
+        // Preserve non-comment, non-string character
+        if let Some(ch) = src[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    out
+}
+
+fn match_char_literal(src: &str, start: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let mut j = start + 1;
+    if j >= bytes.len() {
+        return None;
+    }
+    if bytes[j] == b'\\' {
+        j += 1;
+        if j >= bytes.len() {
+            return None;
+        }
+        // Advance past escaped char (including \xNN or \u{...}) up to closing '\''
+        while j < bytes.len() && bytes[j] != b'\'' && bytes[j] != b'\n' {
+            j += 1;
+        }
+        if j < bytes.len() && bytes[j] == b'\'' {
+            return Some(j + 1);
+        }
+        return None;
+    }
+    let ch = src[j..].chars().next()?;
+    let after = j + ch.len_utf8();
+    if after < bytes.len() && bytes[after] == b'\'' {
+        Some(after + 1)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_bus_master_snapshot() -> CrateSnapshot {
+        let root = String::from(
+            "//! Pure `#![forbid(unsafe_code)]` driver mentioning unsafe only in docs.\n\
+             #![no_std]\n\
+             #![forbid(unsafe_code)]\n\
+             pub fn banner() -> &'static str { \"unsafe in string literal is ignored\" }\n",
+        );
+        CrateSnapshot::new(
+            String::from("drivers/fake-nvme"),
+            String::from("[package]\nname = \"fake-nvme\"\n[dependencies]\nbadger-dma = { path = \"../../dma\" }\n"),
+            root.clone(),
+            vec![(String::from("src/lib.rs"), root)],
+        )
+    }
+
+    #[test]
+    fn verified_bus_master_rule_accepts_compliant_crate_and_ignores_comments_and_strings() {
+        let audit = CratePolicyAudit::new(
+            FkCrateSource::new(valid_bus_master_snapshot()),
+            VerifiedBusMasterCrateRule::new(),
+        );
+        assert!(audit.perform().is_ok());
+    }
+
+    #[test]
+    fn verified_bus_master_rule_rejects_missing_forbid_unsafe_attribute() {
+        let mut snap = valid_bus_master_snapshot();
+        snap.root_rs = String::from("#![no_std]\n// #![forbid(unsafe_code)] commented out!\n");
+        let err = VerifiedBusMasterCrateRule::new().audit(&snap).unwrap_err();
+        assert_eq!(err.rule(), "forbid-unsafe-code");
+    }
+
+    #[test]
+    fn verified_bus_master_rule_rejects_missing_badger_dma_dependency() {
+        let mut snap = valid_bus_master_snapshot();
+        snap.cargo_toml = String::from("[package]\nname = \"fake-nvme\"\n[dependencies]\n");
+        let err = VerifiedBusMasterCrateRule::new().audit(&snap).unwrap_err();
+        assert_eq!(err.rule(), "required-dependency");
+    }
+
+    #[test]
+    fn verified_bus_master_rule_rejects_unsafe_block_or_allow_override_in_submodule() {
+        let mut snap = valid_bus_master_snapshot();
+        snap.sources.push((
+            String::from("src/ring.rs"),
+            String::from("pub fn sneaky() { unsafe { } }\n"),
+        ));
+        let err = VerifiedBusMasterCrateRule::new().audit(&snap).unwrap_err();
+        assert_eq!(err.rule(), "no-unsafe-keyword");
+
+        let mut allow_snap = valid_bus_master_snapshot();
+        allow_snap.sources.push((
+            String::from("src/escape.rs"),
+            String::from("#[allow(unsafe_code)]\npub fn escape() {}\n"),
+        ));
+        let err2 = VerifiedBusMasterCrateRule::new()
+            .audit(&allow_snap)
+            .unwrap_err();
+        assert_eq!(err2.rule(), "no-unsafe-allowance");
+    }
+
+    #[test]
+    fn char_quote_literal_does_not_mask_subsequent_unsafe_block_and_dotted_dep_is_recognized() {
+        let mut snap = valid_bus_master_snapshot();
+        snap.cargo_toml = String::from(
+            "[package]\nname = \"fake-nvme\"\n[dependencies]\nbadger-dma.path = \"../../dma\"\n",
+        );
+        snap.sources.push((
+            String::from("src/quote.rs"),
+            String::from("pub fn sneaky<'a>() -> char { let q = '\"'; unsafe { q } }\n"),
+        ));
+        let err = VerifiedBusMasterCrateRule::new().audit(&snap).unwrap_err();
+        assert_eq!(err.rule(), "no-unsafe-keyword");
+    }
+
+    #[test]
+    fn workspace_policy_audit_passes_on_real_badger_os_workspace() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let workspace = manifest_dir.parent().expect("workspace root");
+        WorkspacePolicyAudit::new(workspace)
+            .perform()
+            .expect("real workspace crates must satisfy build verification policies");
+    }
+}
