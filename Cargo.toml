@@ -5,6 +5,9 @@ members = [
     "apps/ipc-server",
     "dma",
     "drivers/pl011",
+    "drivers/virtio",
+    "drivers/virtio-blk",
+    "drivers/virtio-net",
     "kernel/core",
     "kernel/adapters/aarch64",
     "kernel/adapters/linux-sim",
@@ -13,6 +16,7 @@ members = [
 default-members = [
     "abi",
     "dma",
+    "drivers/virtio",
     "kernel/core",
     "kernel/adapters/linux-sim",
     "xtask",

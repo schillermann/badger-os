@@ -1,0 +1,17 @@
+[package]
+name = "badger-driver-virtio-net"
+version = "0.1.0"
+edition = "2021"
+description = "Isolated EL0 Rust VirtIO-Net user-space device driver enforcing 3-tier Offline/LAN-Only/Internet-Only NetCap"
+license = "MIT"
+
+[dependencies]
+badger-abi = { path = "../../abi" }
+badger-dma = { path = "../../dma" }
+badger-virtio = { path = "../virtio" }
+
+[[bin]]
+name = "badger-driver-virtio-net"
+path = "src/main.rs"
+test = false
+bench = false

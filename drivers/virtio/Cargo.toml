@@ -1,0 +1,9 @@
+[package]
+name = "badger-virtio"
+version = "0.1.0"
+edition = "2021"
+description = "Pure no_std, forbid(unsafe_code) VirtIO MMIO v2 transport, Split Virtqueue, Block & Network drivers, and 3-tier NetCap policy for Badger OS"
+license = "MIT"
+
+[dependencies]
+badger-dma = { path = "../../dma" }

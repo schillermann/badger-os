@@ -20,6 +20,7 @@ mod timer;
 mod user_driver;
 mod user_ipc;
 mod vectors;
+mod virtio;
 
 use core::arch::global_asm;
 use core::panic::PanicInfo;
@@ -42,6 +43,7 @@ use crate::timer::UnarmedGenericTimer;
 use crate::user_driver::VerifiedUserDriver;
 use crate::user_ipc::VerifiedUserIpc;
 use crate::vectors::UnarmedVectors;
+use crate::virtio::VerifiedVirtio;
 
 /// Steady-state 100 Hz (`10 ms`) hardware timer tick quantum driving kernel timekeeping.
 const KERNEL_TICK_QUANTUM: TimerQuantum = match TimerQuantum::from_millis(10) {
@@ -218,7 +220,7 @@ pub extern "C" fn kernel_main(dtb_phys: u64) -> ! {
     EternalSystem::new(
         BannerKernel::new(
             "Badger OS - AArch64 Microkernel",
-            VerifiedInit::new(
+            VerifiedVirtio::new(VerifiedInit::new(
                 *board.inventory(),
                 VerifiedSmmu::new(Aarch64BootKernel::new(
                     board,
@@ -241,7 +243,7 @@ pub extern "C" fn kernel_main(dtb_phys: u64) -> ! {
                         ),
                     ),
                 )),
-            ),
+            )),
         ),
         VirtConsole::new(uart_region),
     )

@@ -7,6 +7,8 @@ license = "MIT"
 
 [dependencies]
 badger-core = { path = "../../core" }
+badger-dma = { path = "../../../dma" }
+badger-virtio = { path = "../../../drivers/virtio" }
 
 [[bin]]
 name = "adapter-aarch64"

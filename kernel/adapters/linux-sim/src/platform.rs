@@ -2377,4 +2377,167 @@ mod tests {
             Err(InitFault::AuthoritySealed)
         );
     }
+
+    #[test]
+    fn linux_sim_virtio_drivers_and_three_tier_netcap_enforced_from_manifest() {
+        use badger_core::{
+            BoardInventory, BoardLabel, BootLauncher, BootManifest, CapGrantSpec,
+            ContiguousFramePool, DeviceKind, FrameAddress, FrameSpan, IrqLine, OwnedPageSpace,
+            PeripheralEntry, PeripheralList, PhysicalSpan, ProcessTable, RoundRobinSchedule,
+            SafeRootAuthority, ServiceLabel, SpanList, TableRootAuthority,
+        };
+        use badger_virtio::{
+            BlockDevice, BlockFault, BoundedBlock, FkBlockDevice, FkNetDevice, IpClass, Ipv4Addr,
+            MacAddress, NetCap, NetCapDevice, NetDenyReason, NetDevice, NetFault, NetScope,
+            ReadOnlyBlock, SectorId, ETHERTYPE_IPV4, SECTOR_SIZE,
+        };
+
+        let mut ram = SpanList::new();
+        ram.push(PhysicalSpan::new(0x4000_0000, 0x0800_0000).unwrap())
+            .unwrap();
+        let mut peripherals = PeripheralList::new();
+        peripherals
+            .record(PeripheralEntry::new(
+                DeviceKind::VirtioMmio,
+                PhysicalSpan::new(0x0a00_0000, 0x1000),
+                None,
+                Some(IrqLine::new(48)),
+            ))
+            .unwrap();
+        peripherals
+            .record(PeripheralEntry::new(
+                DeviceKind::VirtioMmio,
+                PhysicalSpan::new(0x0a00_1000, 0x1000),
+                None,
+                Some(IrqLine::new(49)),
+            ))
+            .unwrap();
+        let inventory = BoardInventory::new(
+            BoardLabel::from_str_truncating("linux,dummy-virt"),
+            4,
+            ram,
+            SpanList::new(),
+            peripherals,
+        );
+
+        let manifest = r#"
+        [service]
+        name = "virtio-blk"
+        role = "mmio-driver"
+        entry = 0x400000
+        stack = 0x501000
+        cpu_budget_us = 2000
+        cpu_period_us = 10000
+        ram_pages = 8
+        cap_quota = 8
+        grant = "mmio:virtio:0"
+        grant = "irq:virtio:0"
+        grant = "channel:10:rw"
+
+        [service]
+        name = "virtio-net"
+        role = "mmio-driver"
+        entry = 0x400000
+        stack = 0x501000
+        cpu_budget_us = 2000
+        cpu_period_us = 10000
+        ram_pages = 8
+        cap_quota = 8
+        grant = "mmio:virtio:1"
+        grant = "irq:virtio:1"
+        grant = "channel:11:rw"
+        "#;
+        let bundle = BootManifest::<4>::parse(manifest).unwrap();
+        let mut sim = LinuxSimPlatform::new();
+        let pool = ContiguousFramePool::<1>::new(FrameSpan::new(
+            FrameAddress::from_aligned(0x4400_0000).unwrap(),
+            32,
+        ));
+        let pages = OwnedPageSpace::<ContiguousFramePool<1>, 32>::new(pool);
+        let mut processes = ProcessTable::<
+            RoundRobinSchedule<8>,
+            OwnedPageSpace<ContiguousFramePool<1>, 32>,
+            8,
+            16,
+        >::new(RoundRobinSchedule::<8>::new(), pages);
+        let authority = SafeRootAuthority::new(
+            4,
+            TableRootAuthority::<4>::new(inventory, sim.capabilities()),
+        );
+        let mut launcher = BootLauncher::new(authority);
+        let receipts = launcher
+            .launch(&bundle, &mut processes, &mut sim)
+            .expect("virtio drivers should launch cleanly");
+        assert_eq!(receipts.len(), 2);
+
+        let blk_receipt = receipts
+            .find(ServiceLabel::new("virtio-blk").unwrap())
+            .unwrap();
+        assert!(blk_receipt
+            .slot_for(CapGrantSpec::DeviceMmio {
+                kind: DeviceKind::VirtioMmio,
+                index: 0,
+            })
+            .is_some());
+        let net_receipt = receipts
+            .find(ServiceLabel::new("virtio-net").unwrap())
+            .unwrap();
+        assert!(net_receipt
+            .slot_for(CapGrantSpec::DeviceMmio {
+                kind: DeviceKind::VirtioMmio,
+                index: 1,
+            })
+            .is_some());
+
+        // Exercise bounded + read-only block confinement
+        let mut blk = BoundedBlock::new(FkBlockDevice::<32>::new(), 8, 4);
+        let mut sector = [0_u8; SECTOR_SIZE];
+        sector[..8].copy_from_slice(b"STORE-OK");
+        blk.write_sector(SectorId::new(0), &sector).unwrap();
+        let mut ro = ReadOnlyBlock::new(blk);
+        assert_eq!(
+            ro.write_sector(SectorId::new(0), &sector),
+            Err(BlockFault::ReadOnly)
+        );
+
+        // Exercise 3-tier NetCap (Offline / LAN-Only / Internet-Only)
+        let make_ipv4 = |src: Ipv4Addr, dst: Ipv4Addr| {
+            let mut f = [0_u8; 34];
+            f[12] = (ETHERTYPE_IPV4 >> 8) as u8;
+            f[13] = ETHERTYPE_IPV4 as u8;
+            f[14] = 0x45;
+            f[26..30].copy_from_slice(&src.octets());
+            f[30..34].copy_from_slice(&dst.octets());
+            f
+        };
+        let lan_pkt = make_ipv4(Ipv4Addr::new(192, 168, 1, 5), Ipv4Addr::new(192, 168, 1, 1));
+        let web_pkt = make_ipv4(Ipv4Addr::new(10, 0, 2, 15), Ipv4Addr::new(1, 1, 1, 1));
+        let mac = MacAddress::new([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+
+        let mut offline = NetCapDevice::new(FkNetDevice::<4>::new(mac), NetCap::offline());
+        assert_eq!(
+            offline.transmit(&lan_pkt),
+            Err(NetFault::PolicyDenied(NetDenyReason::OfflineScope))
+        );
+
+        let mut lan = NetCapDevice::new(offline.into_inner(), NetCap::lan_only());
+        lan.transmit(&lan_pkt).unwrap();
+        assert_eq!(
+            lan.transmit(&web_pkt),
+            Err(NetFault::PolicyDenied(NetDenyReason::ScopeViolation {
+                scope: NetScope::LanOnly,
+                class: IpClass::PublicInternet,
+            }))
+        );
+
+        let mut internet = NetCapDevice::new(lan.into_inner(), NetCap::internet_only());
+        internet.transmit(&web_pkt).unwrap();
+        assert_eq!(
+            internet.transmit(&lan_pkt),
+            Err(NetFault::PolicyDenied(NetDenyReason::ScopeViolation {
+                scope: NetScope::InternetOnly,
+                class: IpClass::PrivateLan,
+            }))
+        );
+    }
 }

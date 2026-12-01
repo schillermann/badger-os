@@ -1,0 +1,17 @@
+[package]
+name = "badger-driver-virtio-blk"
+version = "0.1.0"
+edition = "2021"
+description = "Isolated EL0 Rust VirtIO-Blk user-space device driver confined by MmioCap, IrqCap, and ChannelCap"
+license = "MIT"
+
+[dependencies]
+badger-abi = { path = "../../abi" }
+badger-dma = { path = "../../dma" }
+badger-virtio = { path = "../virtio" }
+
+[[bin]]
+name = "badger-driver-virtio-blk"
+path = "src/main.rs"
+test = false
+bench = false

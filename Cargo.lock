@@ -7,6 +7,8 @@ name = "adapter-aarch64"
 version = "0.1.0"
 dependencies = [
  "badger-core",
+ "badger-dma",
+ "badger-virtio",
 ]
 
 [[package]]
@@ -16,6 +18,7 @@ dependencies = [
  "badger-abi",
  "badger-core",
  "badger-dma",
+ "badger-virtio",
 ]
 
 [[package]]
@@ -52,6 +55,31 @@ name = "badger-driver-pl011"
 version = "0.1.0"
 dependencies = [
  "badger-abi",
+]
+
+[[package]]
+name = "badger-driver-virtio-blk"
+version = "0.1.0"
+dependencies = [
+ "badger-abi",
+ "badger-dma",
+ "badger-virtio",
+]
+
+[[package]]
+name = "badger-driver-virtio-net"
+version = "0.1.0"
+dependencies = [
+ "badger-abi",
+ "badger-dma",
+ "badger-virtio",
+]
+
+[[package]]
+name = "badger-virtio"
+version = "0.1.0"
+dependencies = [
+ "badger-dma",
 ]
 
 [[package]]

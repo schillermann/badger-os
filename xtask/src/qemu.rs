@@ -1,6 +1,7 @@
 use std::ffi::OsString;
+use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
@@ -8,6 +9,32 @@ use std::time::{Duration, Instant};
 
 use crate::cargo::ArtifactProfile;
 use crate::task::{AnnouncedTask, DynamicProcess, Sequence, Task};
+
+const VIRTIO_BLK_IMAGE_BYTES: usize = 64 * 1024;
+const VIRTIO_NET_MAC: &str = "52:54:00:12:34:56";
+
+/// Scratch 64 KiB raw block image backing QEMU `virt`'s `virtio-blk-device`.
+struct ScratchVirtioDisk {
+    path: PathBuf,
+}
+
+impl ScratchVirtioDisk {
+    fn prepare(workspace: &Path) -> Result<Self, String> {
+        let target_dir = workspace.join("target");
+        fs::create_dir_all(&target_dir)
+            .map_err(|err| format!("failed to prepare target directory: {err}"))?;
+        let path = target_dir.join("qemu-virt-blk.img");
+        fs::write(&path, [0_u8; VIRTIO_BLK_IMAGE_BYTES])
+            .map_err(|err| format!("failed to initialize scratch VirtIO disk image: {err}"))?;
+        Ok(Self { path })
+    }
+
+    fn drive_arg(&self) -> OsString {
+        let mut arg = OsString::from("if=none,id=blk0,format=raw,file=");
+        arg.push(self.path.as_os_str());
+        arg
+    }
+}
 
 /// Launches the compiled `adapter-aarch64` ELF interactively inside `qemu-system-aarch64`.
 pub struct QemuMachine<'a, P> {
@@ -28,6 +55,7 @@ impl<P: ArtifactProfile> Task for QemuMachine<'_, P> {
             "aarch64-unknown-none",
             "adapter-aarch64.img",
         );
+        let disk = ScratchVirtioDisk::prepare(self.workspace)?;
         let args = vec![
             OsString::from("-M"),
             OsString::from("virt"),
@@ -37,8 +65,18 @@ impl<P: ArtifactProfile> Task for QemuMachine<'_, P> {
             OsString::from("4"),
             OsString::from("-m"),
             OsString::from("512M"),
-            OsString::from("-net"),
-            OsString::from("none"),
+            OsString::from("-global"),
+            OsString::from("virtio-mmio.force-legacy=false"),
+            OsString::from("-drive"),
+            disk.drive_arg(),
+            OsString::from("-device"),
+            OsString::from("virtio-blk-device,drive=blk0"),
+            OsString::from("-netdev"),
+            OsString::from("user,id=net0"),
+            OsString::from("-device"),
+            OsString::from(format!(
+                "virtio-net-device,netdev=net0,mac={VIRTIO_NET_MAC}"
+            )),
             OsString::from("-nographic"),
             OsString::from("-kernel"),
             image.into_os_string(),
@@ -74,6 +112,8 @@ impl BootTranscript {
         if text.contains("[PANIC]") {
             BootVerdict::Panicked
         } else if text.contains(
+            "[VIRTIO] Self-test ok: VirtIO-Blk (128 sectors R/W) & VirtIO-Net (52:54:00:12:34:56) + 3-tier NetCap verified\r\n",
+        ) && text.contains(
             "[INIT ] Root Capability Authority verified (3 services from declarative manifest, sealed)\r\n",
         ) && text.contains("[FDT  ] Board 'linux,dummy-virt'")
             && text.contains(
@@ -157,6 +197,7 @@ struct PipedQemu {
 
 impl PipedQemu {
     fn spawn(workspace: &Path, board: &str, image: &Path) -> Result<Self, String> {
+        let disk = ScratchVirtioDisk::prepare(workspace)?;
         let mut child = Command::new("qemu-system-aarch64")
             .current_dir(workspace)
             .args([
@@ -168,8 +209,18 @@ impl PipedQemu {
                 "4",
                 "-m",
                 "128M",
-                "-net",
-                "none",
+                "-global",
+                "virtio-mmio.force-legacy=false",
+                "-drive",
+            ])
+            .arg(disk.drive_arg())
+            .args([
+                "-device",
+                "virtio-blk-device,drive=blk0",
+                "-netdev",
+                "user,id=net0",
+                "-device",
+                &format!("virtio-net-device,netdev=net0,mac={VIRTIO_NET_MAC}"),
                 "-display",
                 "none",
                 "-serial",
@@ -317,6 +368,9 @@ mod tests {
         let mut transcript = BootTranscript::new();
         transcript.append(
             b"[FDT  ] Board 'linux,dummy-virt' (CPUs=4, RAM=0x40000000..0x48000000 (128 MiB), reserved=1, devs=8, virtio=32)\r\n",
+        );
+        transcript.append(
+            b"[VIRTIO] Self-test ok: VirtIO-Blk (128 sectors R/W) & VirtIO-Net (52:54:00:12:34:56) + 3-tier NetCap verified\r\n",
         );
         transcript.append(
             b"[INIT ] Root Capability Authority verified (3 services from declarative manifest, sealed)\r\n",
