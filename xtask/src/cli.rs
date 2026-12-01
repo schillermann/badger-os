@@ -157,7 +157,7 @@ impl<'a> CliTask<'a> {
                     QualityGate::new(self.workspace),
                     Sequence::new(
                         AnnouncedTask::new(
-                            "Running host unit tests (badger-core, adapter-linux-sim & xtask)",
+                            "Running host unit tests (badger-abi, badger-core, adapter-linux-sim & xtask)",
                             HostSuite::new(self.workspace),
                         ),
                         Sequence::new(

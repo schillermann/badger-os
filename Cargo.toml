@@ -1,11 +1,13 @@
 [workspace]
 members = [
+    "abi",
     "kernel/core",
     "kernel/adapters/aarch64",
     "kernel/adapters/linux-sim",
     "xtask",
 ]
 default-members = [
+    "abi",
     "kernel/core",
     "kernel/adapters/linux-sim",
     "xtask",

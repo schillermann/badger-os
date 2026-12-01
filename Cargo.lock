@@ -13,8 +13,13 @@ dependencies = [
 name = "adapter-linux-sim"
 version = "0.1.0"
 dependencies = [
+ "badger-abi",
  "badger-core",
 ]
+
+[[package]]
+name = "badger-abi"
+version = "0.1.0"
 
 [[package]]
 name = "badger-core"

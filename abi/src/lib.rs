@@ -1,0 +1,39 @@
+//! # `badger-abi`
+//!
+//! Pure `no_std` user-space ABI crate for Badger OS providing:
+//! - Exact 8-register (`x0..x7` / `a0..a7`) [`WireFrame`] encoding for the single unified IPC syscall.
+//! - Typed capability handles ([`ChannelHandle`], linear [`ExclusivePage`], shareable [`FrozenPage`],
+//!   [`MmioHandle`], [`IrqHandle`], [`DmaHandle`], [`TimerHandle`]).
+//! - Composable [`SyscallGate`] decorators ([`ValidatedGate`], [`SealedGate`], [`CappedGate`],
+//!   [`RetriedGate`], [`CountedGate`], [`TracedGate`], [`SafeGate`]) and deterministic [`FkGate`].
+//! - Safe high-level [`Channel`] IPC wrappers (`send`, `receive`, `call`, `reply`, `try_send`,
+//!   `try_receive`, `send_exclusive`, `freeze_and_send`, `call_moving`).
+//! - Reusable 4 KiB envelope pages ([`PageBuffer`], [`EnvelopePage`], [`FrozenEnvelope`],
+//!   [`EnvelopePool`]) for zero-copy `move` / `freeze` payloads and high-rate event batching.
+
+#![no_std]
+
+pub mod arch;
+pub mod channel;
+pub mod envelope;
+pub mod gate;
+pub mod handle;
+pub mod wire;
+
+#[cfg(target_arch = "aarch64")]
+pub use arch::Aarch64Gate;
+pub use arch::MappedPage;
+pub use channel::{Channel, IpcError, IpcMessage, PageCourier, PageTransferFault};
+pub use envelope::{
+    EnvelopeFault, EnvelopeHeader, EnvelopeMode, EnvelopePage, EnvelopePool, EnvelopeRecords,
+    FrozenEnvelope, PageBuffer, PoolLease, ENVELOPE_CAPACITY, ENVELOPE_HEADER_BYTES,
+    ENVELOPE_MAGIC, ENVELOPE_VERSION, PAGE_SIZE,
+};
+pub use gate::{
+    CappedGate, CountedGate, FkGate, RetriedGate, RingTrace, SafeGate, SealedGate, SyscallGate,
+    TraceEntry, TraceSink, TracedGate, ValidatedGate,
+};
+pub use handle::{
+    ChannelHandle, DmaHandle, ExclusivePage, FrozenPage, IrqHandle, MmioHandle, TimerHandle,
+};
+pub use wire::{CapSlot, CapTransfer, IpcStatus, IpcVerb, WireFrame};

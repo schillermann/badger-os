@@ -38,7 +38,7 @@ Badger OS is built on a strict **Defense-in-Depth** model that brings Rust's com
 │   ├── core/       # Pure, hardware-independent microkernel library (`badger-core`)
 │   └── adapters/   # Architecture & platform adapters (`adapter-aarch64`, `adapter-linux-sim`, planned `riscv64`)
 ├── xtask/          # Build, test, and QEMU emulation automation (`cargo xtask`)
-├── abi/            # Planned: Thin syscall & capability wrapper crate for user space
+├── abi/            # Thin user-space syscall, capability & 4 KiB envelope crate (`badger-abi`)
 ├── drivers/        # Isolated user-space device drivers (first- & third-party)
 ├── apps/           # Isolated native Rust applications (`no_std`)
 └── targets/        # Linker scripts & target configurations

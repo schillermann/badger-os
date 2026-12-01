@@ -1,0 +1,9 @@
+[package]
+name = "badger-abi"
+version = "0.1.0"
+edition = "2021"
+description = "User-space no_std syscall ABI, capability handles, and reusable 4 KiB envelope pages for Badger OS"
+
+[lib]
+name = "badger_abi"
+path = "src/lib.rs"
