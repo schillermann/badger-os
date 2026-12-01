@@ -21,6 +21,20 @@ pub enum IpcError {
     InvalidVerb,
 }
 
+impl IpcError {
+    /// Converts an [`IpcStatus`] into `Ok(())` on `Delivered` or the matching [`IpcError`].
+    pub const fn check_status(status: IpcStatus) -> Result<(), Self> {
+        match status {
+            IpcStatus::Delivered => Ok(()),
+            IpcStatus::WouldBlock => Err(Self::WouldBlock),
+            IpcStatus::InvalidCapability => Err(Self::InvalidCapability),
+            IpcStatus::EndpointClosed => Err(Self::EndpointClosed),
+            IpcStatus::TransferRejected => Err(Self::TransferRejected),
+            IpcStatus::InvalidVerb => Err(Self::InvalidVerb),
+        }
+    }
+}
+
 impl fmt::Display for IpcError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

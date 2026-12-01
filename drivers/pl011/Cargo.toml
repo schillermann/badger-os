@@ -1,0 +1,15 @@
+[package]
+name = "badger-driver-pl011"
+version = "0.1.0"
+edition = "2021"
+description = "Isolated EL0 Rust PL011 UART device driver confined by MmioCap and IrqCap"
+license = "MIT"
+
+[dependencies]
+badger-abi = { path = "../../abi" }
+
+[[bin]]
+name = "badger-driver-pl011"
+path = "src/main.rs"
+test = false
+bench = false

@@ -9,10 +9,11 @@ const UART_FR: usize = 0x18;
 /// Transmit FIFO full flag (`TXFF`, bit 5).
 const UART_FR_TXFF: u32 = 1 << 5;
 
-/// ARM PrimeCell PL011 UART raw byte console peripheral.
+/// Minimal early-boot and panic-handler PL011 UART serial sink inside `adapter-aarch64`.
 ///
-/// Responsible strictly for polling the hardware FIFO and writing raw bytes;
-/// sanitization and `CRLF` line endings are composed via [`VirtConsole`] / [`SafeSerialConsole`].
+/// The full, capability-confined, interrupt-driven PL011 UART driver (`MmioCap` + `IrqCap` SPI 33)
+/// runs in unprivileged `EL0` under `drivers/pl011` (`badger-driver-pl011`). This minimal kernel
+/// sink exists strictly for pre-user-space bootstrap diagnostics and panic reporting.
 pub struct Pl011 {
     region: MmioRegion,
 }

@@ -7,7 +7,7 @@ use crate::captable::{
 };
 use crate::console::{Console, Scribe, TaggedConsole};
 use crate::domain::{
-    CapSlot, CapTransfer, DomainId, FrameAddress, PageAccess, SyscallPayload, VirtualPage,
+    CapSlot, CapTransfer, DomainId, FrameAddress, IrqLine, PageAccess, SyscallPayload, VirtualPage,
 };
 use crate::event::PageFaultRecord;
 use crate::frame::{ContiguousFramePool, FrameSpan};
@@ -94,14 +94,22 @@ pub enum ProcessMemoryOp {
         vpage: VirtualPage,
         access: PageAccess,
     },
+    /// Maps the `frame_offset`-th 4 KiB peripheral register frame of an [`crate::MmioCap`] at
+    /// `slot` into `vpage` strictly as non-executable [`PageAccess::DeviceMmio`].
+    MapMmio {
+        slot: CapSlot,
+        frame_offset: usize,
+        vpage: VirtualPage,
+    },
     /// Unmaps `vpage` from the process's user page table without revoking its `PageCap`.
     Unmap { vpage: VirtualPage },
 }
 
 impl ProcessMemoryOp {
     /// Verifies that this memory operation obeys Badger OS's `W^X` `Exclusive -> Frozen` lifecycle:
-    /// `AllocateAndMap` maps non-executable RAM, `MapSlot` maps non-MMIO RAM, and `FreezeAndRemap`
-    /// remaps strictly immutable (`ReadExecute` or `ReadOnly`) RAM.
+    /// `AllocateAndMap` maps non-executable RAM, `MapSlot` maps non-MMIO RAM, `FreezeAndRemap`
+    /// remaps strictly immutable (`ReadExecute` or `ReadOnly`) RAM, and `MapMmio` maps strictly
+    /// non-executable `DeviceMmio`.
     pub const fn validate_wx_lifecycle(self) -> Result<(), ProcessFault> {
         match self {
             Self::AllocateAndMap {
@@ -116,6 +124,7 @@ impl ProcessMemoryOp {
                 access: PageAccess::ReadExecute | PageAccess::ReadOnly,
                 ..
             }
+            | Self::MapMmio { .. }
             | Self::Unmap { .. } => Ok(()),
             Self::AllocateAndMap {
                 access: PageAccess::ReadExecute | PageAccess::DeviceMmio,
@@ -159,6 +168,17 @@ impl fmt::Display for ProcessMemoryOp {
                 slot.index(),
                 vpage.raw()
             ),
+            Self::MapMmio {
+                slot,
+                frame_offset,
+                vpage,
+            } => write!(
+                f,
+                "map_mmio(slot={}, off={}, vpage={:#x})",
+                slot.index(),
+                frame_offset,
+                vpage.raw()
+            ),
             Self::Unmap { vpage } => write!(f, "unmap(vpage={:#x})", vpage.raw()),
         }
     }
@@ -189,6 +209,8 @@ pub enum ProcessCapOp {
         required: ChannelRights,
         transfer: CapTransfer,
     },
+    /// Verifies `irq_slot` in `domain` holds an [`crate::IrqCap`] and resolves its [`IrqLine`].
+    AuthorizeIrq { domain: DomainId, irq_slot: CapSlot },
     /// Atomically transfers (`Move` or `Freeze`) a capability from `from` to `to`, automatically
     /// unmapping `Move`d pages or downgrading `Freeze`d pages to `ReadOnly` in `from`'s MMU realm.
     Transfer {
@@ -213,6 +235,12 @@ impl fmt::Display for ProcessCapOp {
                 domain.raw(),
                 channel_slot.index()
             ),
+            Self::AuthorizeIrq { domain, irq_slot } => write!(
+                f,
+                "auth_irq(dom={}, slot={})",
+                domain.raw(),
+                irq_slot.index()
+            ),
             Self::Transfer {
                 from,
                 to,
@@ -229,6 +257,8 @@ pub enum ProcessCapOutcome {
     Granted(CapSlot),
     /// Verified [`ChannelCap`] resolved for an IPC syscall.
     AuthorizedChannel(ChannelCap),
+    /// Verified [`IrqLine`] resolved from an [`crate::IrqCap`] for driver IRQ syscalls.
+    AuthorizedIrq(IrqLine),
     /// Cross-process capability transfer completed with [`TransferOutcome`].
     Transferred(TransferOutcome),
 }
@@ -872,6 +902,30 @@ impl<
                     .upsert(MappedPageEntry::new(vpage, page_cap.frame(), access))?;
                 Ok(ProcessMemoryOutcome::Frozen(page_cap.frame()))
             }
+            ProcessMemoryOp::MapMmio {
+                slot,
+                frame_offset,
+                vpage,
+            } => {
+                if !proc_rec.mapped.has_vpage(vpage) && proc_rec.mapped.len >= MAX_PAGES {
+                    return Err(ProcessFault::MappingLimitReached);
+                }
+                let frame = proc_rec
+                    .caps
+                    .resolve(slot)
+                    .map_err(ProcessFault::Capability)?
+                    .authorize_mmio_map(frame_offset)
+                    .map_err(ProcessFault::Capability)?;
+                DomainCapPortal::new(domain, &proc_rec.caps, platform)
+                    .map_mmio_slot(slot, frame_offset, vpage)
+                    .map_err(ProcessFault::Capability)?;
+                proc_rec.mapped.upsert(MappedPageEntry::new(
+                    vpage,
+                    frame,
+                    PageAccess::DeviceMmio,
+                ))?;
+                Ok(ProcessMemoryOutcome::Mapped(frame))
+            }
             ProcessMemoryOp::Unmap { vpage } => {
                 if !proc_rec.mapped.remove_vpage(vpage) {
                     return Err(ProcessFault::Platform(PlatformFault::NotMapped));
@@ -942,6 +996,19 @@ impl<
                     }
                 }
                 Ok(ProcessCapOutcome::AuthorizedChannel(ch))
+            }
+            ProcessCapOp::AuthorizeIrq { domain, irq_slot } => {
+                let proc_rec = self
+                    .procs
+                    .get_mut(domain)
+                    .ok_or(ProcessFault::Schedule(ScheduleFault::UnknownDomain))?;
+                let line = proc_rec
+                    .caps
+                    .resolve(irq_slot)
+                    .map_err(ProcessFault::Capability)?
+                    .authorize_irq()
+                    .map_err(ProcessFault::Capability)?;
+                Ok(ProcessCapOutcome::AuthorizedIrq(line))
             }
             ProcessCapOp::Transfer {
                 from,
@@ -1096,7 +1163,9 @@ impl<R: ProcessSpace> ProcessSpace for BoundedProcessSpace<R> {
         platform: &mut H,
     ) -> Result<ProcessCapOutcome, ProcessFault> {
         match op {
-            ProcessCapOp::Grant { domain, .. } | ProcessCapOp::AuthorizeChannel { domain, .. } => {
+            ProcessCapOp::Grant { domain, .. }
+            | ProcessCapOp::AuthorizeChannel { domain, .. }
+            | ProcessCapOp::AuthorizeIrq { domain, .. } => {
                 self.verify_user_domain(domain)?;
             }
             ProcessCapOp::Transfer { from, to, .. } => {

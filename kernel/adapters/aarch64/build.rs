@@ -27,6 +27,10 @@ fn main() {
         "cargo:rerun-if-changed={}",
         workspace_root.join("apps/ipc-server").display()
     );
+    println!(
+        "cargo:rerun-if-changed={}",
+        workspace_root.join("drivers/pl011").display()
+    );
     println!("cargo:rustc-link-arg=-T{}", linker_script.display());
 
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
@@ -38,6 +42,8 @@ fn main() {
             "badger-app-ipc-client",
             "--package",
             "badger-app-ipc-server",
+            "--package",
+            "badger-driver-pl011",
             "--target",
             "aarch64-unknown-none",
             "--release",
@@ -46,16 +52,17 @@ fn main() {
         ])
         .arg(&user_target_dir)
         .status()
-        .expect("failed to invoke cargo for EL0 user-space apps");
+        .expect("failed to invoke cargo for EL0 user-space apps and drivers");
 
     assert!(
         status.success(),
-        "building EL0 user-space apps failed with status {status}"
+        "building EL0 user-space apps and drivers failed with status {status}"
     );
 
     let bin_dir = user_target_dir.join("aarch64-unknown-none/release");
     let client_elf = bin_dir.join("badger-app-ipc-client");
     let server_elf = bin_dir.join("badger-app-ipc-server");
+    let pl011_elf = bin_dir.join("badger-driver-pl011");
     assert!(
         client_elf.is_file(),
         "missing built EL0 client ELF at {}",
@@ -66,6 +73,11 @@ fn main() {
         "missing built EL0 server ELF at {}",
         server_elf.display()
     );
+    assert!(
+        pl011_elf.is_file(),
+        "missing built EL0 PL011 driver ELF at {}",
+        pl011_elf.display()
+    );
 
     println!(
         "cargo:rustc-env=BADGER_IPC_CLIENT_ELF={}",
@@ -74,5 +86,9 @@ fn main() {
     println!(
         "cargo:rustc-env=BADGER_IPC_SERVER_ELF={}",
         server_elf.display()
+    );
+    println!(
+        "cargo:rustc-env=BADGER_DRIVER_PL011_ELF={}",
+        pl011_elf.display()
     );
 }

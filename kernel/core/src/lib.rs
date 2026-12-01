@@ -63,6 +63,7 @@ pub mod captable;
 pub mod console;
 pub mod context;
 pub mod domain;
+pub mod driver;
 pub mod elf;
 pub mod event;
 pub mod frame;
@@ -102,6 +103,11 @@ pub use context::{
 pub use domain::{
     CapSlot, CapTransfer, DomainId, FrameAddress, IpcControl, IpcStatus, IpcVerb, IrqLine,
     MonotonicClock, PageAccess, SyscallPayload, VirtualPage,
+};
+pub use driver::{
+    BoundedIrqRouter, CappedIrqRouter, CountedIrqRouter, DriverPortal, DriverReaction, FkIrqRouter,
+    HardwareIrqOutcome, IrqDirective, IrqOrder, IrqRouteFault, IrqRouter, PurgedIrqs,
+    SafeIrqRouter, SealedIrqRouter, TableIrqRouter, TracedIrqRouter, MAX_PURGED_IRQS,
 };
 pub use elf::{
     ElfFault, ElfImage, ElfMachine, ElfPageSlice, ElfSegment, ElfSegments, SegmentPages,

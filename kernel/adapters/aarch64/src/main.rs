@@ -14,6 +14,7 @@ mod platform;
 mod pte;
 mod syndrome;
 mod timer;
+mod user_driver;
 mod user_ipc;
 mod vectors;
 
@@ -33,6 +34,7 @@ use crate::mmio::MmioRegion;
 use crate::mmu::UnarmedMmu;
 use crate::pl011::VirtConsole;
 use crate::timer::UnarmedGenericTimer;
+use crate::user_driver::VerifiedUserDriver;
 use crate::user_ipc::VerifiedUserIpc;
 use crate::vectors::UnarmedVectors;
 
@@ -208,8 +210,8 @@ pub extern "C" fn kernel_main() -> ! {
                     ),
                     ExecutionStage::new(
                         Aarch64Cpu::new(),
-                        VerifiedUserIpc::new(VerifiedIpc::new(VerifiedEl0::new(
-                            UnarmedEl0Bank::new(),
+                        VerifiedUserDriver::new(VerifiedUserIpc::new(VerifiedIpc::new(
+                            VerifiedEl0::new(UnarmedEl0Bank::new()),
                         ))),
                     ),
                 ),

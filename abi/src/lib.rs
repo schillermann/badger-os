@@ -15,6 +15,7 @@
 
 pub mod arch;
 pub mod channel;
+pub mod driver;
 pub mod envelope;
 pub mod gate;
 pub mod handle;
@@ -22,8 +23,9 @@ pub mod wire;
 
 #[cfg(target_arch = "aarch64")]
 pub use arch::Aarch64Gate;
-pub use arch::MappedPage;
+pub use arch::{MappedMmio, MappedPage};
 pub use channel::{Channel, IpcError, IpcMessage, PageCourier, PageTransferFault};
+pub use driver::{IrqLinePortal, MmioPortal};
 pub use envelope::{
     EnvelopeFault, EnvelopeHeader, EnvelopeMode, EnvelopePage, EnvelopePool, EnvelopeRecords,
     FrozenEnvelope, PageBuffer, PoolLease, ENVELOPE_CAPACITY, ENVELOPE_HEADER_BYTES,

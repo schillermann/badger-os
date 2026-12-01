@@ -266,7 +266,9 @@ impl IpcVerb {
             Self::Send | Self::TrySend | Self::Reply => Ok(ChannelRights::SendOnly),
             Self::Receive | Self::TryReceive => Ok(ChannelRights::ReceiveOnly),
             Self::Call => Ok(ChannelRights::Bidirectional),
-            Self::Raw | Self::Unknown(_) => Err(IpcFault::InvalidVerb),
+            Self::Raw | Self::MapMmio | Self::IrqWait | Self::IrqAck | Self::Unknown(_) => {
+                Err(IpcFault::InvalidVerb)
+            }
         }
     }
 }
@@ -785,7 +787,11 @@ impl<const MAX_ENDPOINTS: usize, const WAIT_CAP: usize> EndpointBank
                     target_step: TargetDisposition::WakeBlockedTarget,
                 })
             }
-            IpcVerb::Raw | IpcVerb::Unknown(_) => Err(IpcFault::InvalidVerb),
+            IpcVerb::Raw
+            | IpcVerb::MapMmio
+            | IpcVerb::IrqWait
+            | IpcVerb::IrqAck
+            | IpcVerb::Unknown(_) => Err(IpcFault::InvalidVerb),
         }
     }
 

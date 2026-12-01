@@ -263,6 +263,12 @@ pub enum IpcVerb {
     TryReceive,
     /// Synchronous server reply waking the earliest pending [`Self::Call`] origin on `channel` (`6`).
     Reply,
+    /// Maps a 4 KiB peripheral register frame from caller's `MmioCap` into its `TTBR0` (`7`).
+    MapMmio,
+    /// Waits for a hardware interrupt bound to caller's `IrqCap` (`8`).
+    IrqWait,
+    /// Acknowledges and re-arms the hardware interrupt bound to caller's `IrqCap` (`9`).
+    IrqAck,
     /// Unrecognized ABI verb byte supplied by untrusted user registers.
     Unknown(u8),
 }
@@ -279,6 +285,9 @@ impl IpcVerb {
             Self::TrySend => 4,
             Self::TryReceive => 5,
             Self::Reply => 6,
+            Self::MapMmio => 7,
+            Self::IrqWait => 8,
+            Self::IrqAck => 9,
             Self::Unknown(code) => code,
         }
     }
@@ -294,6 +303,9 @@ impl IpcVerb {
             4 => Self::TrySend,
             5 => Self::TryReceive,
             6 => Self::Reply,
+            7 => Self::MapMmio,
+            8 => Self::IrqWait,
+            9 => Self::IrqAck,
             other => Self::Unknown(other),
         }
     }
@@ -309,6 +321,9 @@ impl fmt::Display for IpcVerb {
             Self::TrySend => f.write_str("try_send"),
             Self::TryReceive => f.write_str("try_recv"),
             Self::Reply => f.write_str("reply"),
+            Self::MapMmio => f.write_str("map_mmio"),
+            Self::IrqWait => f.write_str("irq_wait"),
+            Self::IrqAck => f.write_str("irq_ack"),
             Self::Unknown(code) => write!(f, "unknown({code:#x})"),
         }
     }

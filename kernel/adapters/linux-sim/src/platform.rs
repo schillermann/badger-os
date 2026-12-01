@@ -773,7 +773,7 @@ mod tests {
             )
         }
 
-        // Exhaustively verify all 7 IpcVerb and 6 IpcStatus wire encodings match badger-core:
+        // Exhaustively verify all 10 IpcVerb and 6 IpcStatus wire encodings match badger-core:
         for (abi_verb, core_verb) in [
             (badger_abi::IpcVerb::Raw, IpcVerb::Raw),
             (badger_abi::IpcVerb::Send, IpcVerb::Send),
@@ -782,6 +782,9 @@ mod tests {
             (badger_abi::IpcVerb::TrySend, IpcVerb::TrySend),
             (badger_abi::IpcVerb::TryReceive, IpcVerb::TryReceive),
             (badger_abi::IpcVerb::Reply, IpcVerb::Reply),
+            (badger_abi::IpcVerb::MapMmio, IpcVerb::MapMmio),
+            (badger_abi::IpcVerb::IrqWait, IpcVerb::IrqWait),
+            (badger_abi::IpcVerb::IrqAck, IpcVerb::IrqAck),
         ] {
             assert_eq!(abi_verb.to_abi_byte(), core_verb.to_abi_byte());
         }
@@ -852,5 +855,154 @@ mod tests {
         assert_eq!(msg.words(), &[1, 2, 3, 4, 5, 6]);
         pool.release(lease).unwrap();
         assert_eq!(pool.available(), 2);
+    }
+
+    #[test]
+    fn linux_sim_driver_reaction_maps_mmio_delivers_irq_and_unmaps_on_crash() {
+        use badger_core::{
+            CapSlot, CapTransfer, Capability, ContiguousFramePool, CoreReaction, CpuQuota,
+            DomainId, DriverReaction, FrameAddress, FrameSpan, IpcVerb, IrqLine, KernelEvent,
+            MmioCap, OwnedPageSpace, PageAccess, PageFaultRecord, ProcessBlueprint, ProcessCapOp,
+            ProcessCapOutcome, ProcessQuota, ProcessSpec, ProcessTable, QuantumWindow, RamQuota,
+            Reaction, RendezvousEndpointBank, RoundRobinSchedule, SafeEndpointBank, SafeIrqRouter,
+            SafeProcessSpace, SafeSchedule, SandboxProfile, SyscallPayload, TableIrqRouter,
+            TaskBootstrap, TimerQuantum, VirtualPage,
+        };
+
+        let mut sim = LinuxSimPlatform::new();
+
+        let frames = ContiguousFramePool::<1>::new(FrameSpan::new(
+            FrameAddress::from_aligned(0x4200_0000).unwrap(),
+            16,
+        ));
+        let window = QuantumWindow::new(
+            TimerQuantum::from_micros(50).unwrap(),
+            TimerQuantum::from_millis(50).unwrap(),
+        )
+        .unwrap();
+        let sched = SafeSchedule::new(
+            8,
+            4,
+            window,
+            TimerQuantum::from_millis(2).unwrap(),
+            RoundRobinSchedule::<4>::new(),
+        );
+        let procs = SafeProcessSpace::new(
+            8,
+            4,
+            ProcessTable::<_, _, 4, 8, 8>::new(sched, OwnedPageSpace::<_, 16>::new(frames)),
+        );
+        let endpoints = SafeEndpointBank::new(8, 4, RendezvousEndpointBank::<4, 4>::new());
+        let irqs = SafeIrqRouter::new(1020, 4, TableIrqRouter::<4>::new());
+        let mut driver = DriverReaction::new(procs, endpoints, irqs, CoreReaction::new());
+
+        let dom1 = DomainId::new(1);
+        let quota = ProcessQuota::new(
+            TimerQuantum::from_millis(1).unwrap(),
+            CpuQuota::new(
+                TimerQuantum::from_millis(2).unwrap(),
+                TimerQuantum::from_millis(10).unwrap(),
+            )
+            .unwrap(),
+            RamQuota::from_pages(4).unwrap(),
+        )
+        .unwrap();
+        driver
+            .spawn(
+                ProcessBlueprint::new(
+                    SandboxProfile::MMIO_DRIVER,
+                    8,
+                    ProcessSpec::new(
+                        TaskBootstrap::new(dom1, 0x0040_0000, 0x0050_1000, 0).unwrap(),
+                        quota,
+                    ),
+                ),
+                &mut sim,
+            )
+            .unwrap();
+
+        let pl011_frame = FrameAddress::from_aligned(0x0900_0000).unwrap();
+        let mmio_vpage = VirtualPage::from_aligned(0x0070_0000).unwrap();
+        let ProcessCapOutcome::Granted(mmio_slot) = driver
+            .apply_capability(
+                ProcessCapOp::Grant {
+                    domain: dom1,
+                    cap: Capability::Mmio(MmioCap::new(FrameSpan::new(pl011_frame, 1)).unwrap()),
+                },
+                &mut sim,
+            )
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(mmio_slot, CapSlot::new(0));
+        assert_eq!(
+            driver
+                .bind_driver_irq(dom1, IrqLine::new(33), &mut sim)
+                .unwrap(),
+            CapSlot::new(1)
+        );
+
+        sim.enqueue_domain_trap(
+            dom1,
+            KernelEvent::Syscall(SyscallPayload::ipc_request(
+                IpcVerb::MapMmio,
+                CapSlot::new(0),
+                [0, 0x0070_0000, 0, 0, 0, 0],
+                CapTransfer::None,
+            )),
+        );
+        sim.enqueue_domain_trap(
+            dom1,
+            KernelEvent::Syscall(SyscallPayload::ipc_request(
+                IpcVerb::IrqWait,
+                CapSlot::new(1),
+                [0; 6],
+                CapTransfer::None,
+            )),
+        );
+        sim.enqueue_domain_trap(
+            dom1,
+            KernelEvent::Syscall(SyscallPayload::ipc_request(
+                IpcVerb::IrqAck,
+                CapSlot::new(1),
+                [0; 6],
+                CapTransfer::None,
+            )),
+        );
+        sim.enqueue_domain_trap(
+            dom1,
+            KernelEvent::PageFault(PageFaultRecord::new(
+                0xbad0_0000,
+                badger_core::AccessAttempt::Write,
+                badger_core::FaultKind::Unmapped,
+            )),
+        );
+
+        // 1. MapMmio installs DeviceMmio mapping into LinuxSimPlatform
+        let ev1 = sim.next_event();
+        driver.react(ev1, &mut sim);
+        assert_eq!(
+            sim.mapping_at(dom1, mmio_vpage),
+            Some((pl011_frame, PageAccess::DeviceMmio))
+        );
+
+        // 2. IrqWait parks driver -> 3. SPI 33 wakes driver -> 4. IrqAck rearms
+        let ev2 = sim.next_event();
+        driver.react(ev2, &mut sim);
+        assert_eq!(driver.active_domain(), DomainId::KERNEL);
+
+        driver.react(KernelEvent::Interrupt(IrqLine::new(33)), &mut sim);
+        assert_eq!(driver.active_domain(), dom1);
+
+        let ev4 = sim.next_event();
+        driver.react(ev4, &mut sim);
+        assert_eq!(driver.active_domain(), dom1);
+
+        // 5. Driver crash unmaps MMIO page cleanly from LinuxSimPlatform
+        let ev5 = sim.next_event();
+        driver.react(ev5, &mut sim);
+        assert!(sim.mapping_at(dom1, mmio_vpage).is_none());
+        assert_eq!(driver.active_domain(), DomainId::KERNEL);
     }
 }

@@ -40,5 +40,12 @@ name = "badger-core"
 version = "0.1.0"
 
 [[package]]
+name = "badger-driver-pl011"
+version = "0.1.0"
+dependencies = [
+ "badger-abi",
+]
+
+[[package]]
 name = "xtask"
 version = "0.1.0"

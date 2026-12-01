@@ -128,6 +128,12 @@ impl MmioHandle {
         Self { slot }
     }
 
+    /// Secondary constructor from a raw `u16` `CapTable` slot index.
+    #[must_use]
+    pub const fn from_index(index: u16) -> Self {
+        Self::new(CapSlot::new(index))
+    }
+
     /// Returns the underlying `CapTable` [`CapSlot`].
     #[must_use]
     pub const fn slot(self) -> CapSlot {
@@ -152,6 +158,12 @@ impl IrqHandle {
     #[must_use]
     pub const fn new(slot: CapSlot) -> Self {
         Self { slot }
+    }
+
+    /// Secondary constructor from a raw `u16` `CapTable` slot index.
+    #[must_use]
+    pub const fn from_index(index: u16) -> Self {
+        Self::new(CapSlot::new(index))
     }
 
     /// Returns the underlying `CapTable` [`CapSlot`].

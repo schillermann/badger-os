@@ -3,6 +3,7 @@ members = [
     "abi",
     "apps/ipc-client",
     "apps/ipc-server",
+    "drivers/pl011",
     "kernel/core",
     "kernel/adapters/aarch64",
     "kernel/adapters/linux-sim",

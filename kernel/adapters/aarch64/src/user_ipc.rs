@@ -140,18 +140,23 @@ impl UserBootstrapArg {
 /// Strict `W^X` ELF64 process installer mapping every `PT_LOAD` segment and a zeroed 4 KiB
 /// `SP_EL0` stack page into an isolated `EL0` [`ProcessSpace`] domain.
 #[derive(Clone, Copy)]
-struct ElfProcessSeed<'a> {
+pub(crate) struct ElfProcessSeed<'a> {
     domain: DomainId,
     image: ElfImage<'a>,
+    profile: SandboxProfile,
+    cap_quota: u16,
     quota: ProcessQuota,
     stack_vpage: VirtualPage,
     arg0: u64,
 }
 
 impl<'a> ElfProcessSeed<'a> {
-    const fn new(
+    /// Primary code-free constructor with explicit [`SandboxProfile`] and `cap_quota`.
+    pub(crate) const fn with_profile(
         domain: DomainId,
         image: ElfImage<'a>,
+        profile: SandboxProfile,
+        cap_quota: u16,
         quota: ProcessQuota,
         stack_vpage: VirtualPage,
         arg0: u64,
@@ -159,13 +164,34 @@ impl<'a> ElfProcessSeed<'a> {
         Self {
             domain,
             image,
+            profile,
+            cap_quota,
             quota,
             stack_vpage,
             arg0,
         }
     }
 
-    fn spawn_and_load<R: ProcessSpace, P: Platform>(
+    /// Secondary constructor defaulting to [`SandboxProfile::APPLICATION`] with 8 capability slots.
+    const fn new(
+        domain: DomainId,
+        image: ElfImage<'a>,
+        quota: ProcessQuota,
+        stack_vpage: VirtualPage,
+        arg0: u64,
+    ) -> Self {
+        Self::with_profile(
+            domain,
+            image,
+            SandboxProfile::APPLICATION,
+            8,
+            quota,
+            stack_vpage,
+            arg0,
+        )
+    }
+
+    pub(crate) fn spawn_and_load<R: ProcessSpace, P: Platform>(
         self,
         space: &mut R,
         platform: &mut P,
@@ -176,8 +202,8 @@ impl<'a> ElfProcessSeed<'a> {
             .checked_add(PAGE_BYTES)
             .expect("stack_vpage + PAGE_BYTES overflow");
         let blueprint = ProcessBlueprint::new(
-            SandboxProfile::APPLICATION,
-            8,
+            self.profile,
+            self.cap_quota,
             ProcessSpec::new(
                 TaskBootstrap::new(self.domain, self.image.entry_point(), stack_top, self.arg0)
                     .expect("valid EL0 ELF TaskBootstrap"),

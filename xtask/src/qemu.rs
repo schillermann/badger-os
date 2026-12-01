@@ -93,6 +93,12 @@ impl BootTranscript {
             && text.contains(
                 "[APP  ] Self-test ok: 2 isolated EL0 Rust processes exchanged 6-word RPC & zero-copy Move 4 KiB EnvelopePage\r\n",
             )
+            && text.contains(
+                "[DRV  ] PL011 EL0 driver active: MmioCap + SPI 33 IrqCap verified\r\n",
+            )
+            && text.contains(
+                "[DRV  ] Self-test ok: EL0 PL011 driver MmioCap mapping, SPI 33 IrqCap delivery & cleanup verified\r\n",
+            )
             && text.contains("[CPU ] Architecture aarch64 active in EL1\r\n")
             && text.contains("[CAPS] ASID: 16-bit hardware")
             && text.contains("[OK  ] Kernel up and running (idle loop).\r\n")
@@ -324,6 +330,10 @@ mod tests {
         );
         transcript.append(
             b"[APP  ] Self-test ok: 2 isolated EL0 Rust processes exchanged 6-word RPC & zero-copy Move 4 KiB EnvelopePage\r\n",
+        );
+        transcript.append(b"[DRV  ] PL011 EL0 driver active: MmioCap + SPI 33 IrqCap verified\r\n");
+        transcript.append(
+            b"[DRV  ] Self-test ok: EL0 PL011 driver MmioCap mapping, SPI 33 IrqCap delivery & cleanup verified\r\n",
         );
         transcript.append(b"[CPU ] Architecture aarch64 active in EL1\r\n");
         transcript.append(b"[CAPS] ASID: 16-bit hardware | IOMMU: absent\r\n");

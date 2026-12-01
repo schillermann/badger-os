@@ -43,7 +43,7 @@ Run isolated unprivileged (`EL0`) processes communicating strictly through capab
 ## Phase 3: Zero-Trust User-Space Drivers & Safe DMA
 Move all device drivers out of the kernel and confine third-party hardware access.
 
-- [ ] Support user-space MMIO mapping & IRQ delivery via `MmioCap` and `IrqCap` (migrate PL011 UART driver to `drivers/`)
+- [x] Support user-space MMIO mapping & IRQ delivery via `MmioCap` and `IrqCap` (migrate PL011 UART driver to `drivers/`)
 - [ ] Parse Flattened DeviceTree (FDT) at boot to discover board memory and peripherals dynamically
 - [ ] Build cache-line/page-aligned `badger-dma` crate with compile-time typestate (`DmaBuf` ↔ `InFlightDma`)
 - [ ] Implement kernel **DMA Quarantine** on process crash/termination (`panic = "abort"` zombie-DMA protection)

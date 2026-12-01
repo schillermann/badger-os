@@ -37,6 +37,10 @@ pub enum KernelIntent {
     FlushTlb,
     /// Signals end-of-interrupt (EOI) completion for `IrqLine` on the interrupt controller.
     AcknowledgeIrq(IrqLine),
+    /// Unmasks hardware `IrqLine` on the interrupt controller so signals reach the CPU.
+    UnmaskIrq(IrqLine),
+    /// Masks hardware `IrqLine` on the interrupt controller (e.g. while a user driver services it).
+    MaskIrq(IrqLine),
     /// Arms periodic hardware timer tick delivery at `TimerQuantum` intervals.
     ArmTimer(TimerQuantum),
     /// Masks and disarms hardware timer tick delivery.
@@ -79,6 +83,8 @@ impl fmt::Display for KernelIntent {
             }
             Self::FlushTlb => f.write_str("FlushTlb"),
             Self::AcknowledgeIrq(irq) => write!(f, "AcknowledgeIrq({})", irq.raw()),
+            Self::UnmaskIrq(irq) => write!(f, "UnmaskIrq({})", irq.raw()),
+            Self::MaskIrq(irq) => write!(f, "MaskIrq({})", irq.raw()),
             Self::ArmTimer(quantum) => write!(f, "ArmTimer({quantum})"),
             Self::DisarmTimer => f.write_str("DisarmTimer"),
         }
@@ -116,6 +122,8 @@ impl KernelIntent {
             Self::AcknowledgeIrq(irq) => irq_chip
                 .complete(irq)
                 .map_err(|_| PlatformFault::InvalidIrq),
+            Self::UnmaskIrq(irq) => irq_chip.unmask(irq).map_err(|_| PlatformFault::InvalidIrq),
+            Self::MaskIrq(irq) => irq_chip.mask(irq).map_err(|_| PlatformFault::InvalidIrq),
             Self::ArmTimer(quantum) => {
                 timer
                     .arm(quantum)
