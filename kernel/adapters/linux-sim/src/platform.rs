@@ -3,10 +3,11 @@ use std::thread;
 
 use badger_core::{
     AsidSupport, CapTransfer, Console, ContextBank, ContextFault, DmaStreamId, DomainId,
-    EventSource, FkIrqChip, FkTimer, FrameAddress, HardwareCapabilities, IommuSupport, IrqLine,
+    DriverAdmissionPolicy, EventSource, FkIommu, FkIrqChip, FkSocDmaEngine, FkTimer, FrameAddress,
+    HardwareCapabilities, IoVirtualPage, Iommu, IommuFault, IommuMapping, IommuSupport, IrqLine,
     KernelEvent, KernelIntent, Mmu, PacSupport, PageAccess, PageMapping, Platform, PlatformFault,
-    SafeContextBank, SafeTimer, Scribe, SyscallPayload, TaskBootstrap, Timer, TimerIrqEventSource,
-    TimerQuantum, VirtualPage,
+    SafeContextBank, SafeTimer, Scribe, SocDmaEngine, SocDmaTransfer, SyscallPayload,
+    TaskBootstrap, Timer, TimerIrqEventSource, TimerQuantum, VirtualPage,
 };
 
 const MAX_SIM_DOMAINS: u16 = 64;
@@ -155,19 +156,48 @@ impl ContextBank for SimulatedContexts {
     }
 }
 
+/// Cohesive simulated SoC DMA engine and optional IOMMU/SMMU plane inside [`LinuxSimPlatform`].
+struct SimulatedDma {
+    soc_engine: FkSocDmaEngine<16>,
+    iommu: Option<FkIommu<16>>,
+    quiesced_streams: Vec<DmaStreamId>,
+}
+
+impl SimulatedDma {
+    const fn new(iommu_present: bool) -> Self {
+        Self {
+            soc_engine: FkSocDmaEngine::new(),
+            iommu: if iommu_present {
+                Some(FkIommu::new())
+            } else {
+                None
+            },
+            quiesced_streams: Vec::new(),
+        }
+    }
+
+    fn quiesce(&mut self, stream: DmaStreamId) {
+        self.quiesced_streams.push(stream);
+        let _ = self.soc_engine.quiesce(stream);
+        if let Some(iommu) = &mut self.iommu {
+            let _ = iommu.purge_stream(stream);
+        }
+    }
+}
+
 /// Cohesive protection-domain and user-context plane inside [`LinuxSimPlatform`].
 struct SimulatedExecution {
     mmu: SimulatedMmu,
     contexts: SafeContextBank<SimulatedContexts, 1>,
-    quiesced_streams: Vec<DmaStreamId>,
+    dma: SimulatedDma,
 }
 
 impl SimulatedExecution {
-    const fn new() -> Self {
+    const fn new(iommu_present: bool) -> Self {
         Self {
             mmu: SimulatedMmu::new(),
             contexts: SafeContextBank::new(MAX_SIM_DOMAINS, SimulatedContexts::new()),
-            quiesced_streams: Vec::new(),
+            dma: SimulatedDma::new(iommu_present),
         }
     }
 }
@@ -227,9 +257,13 @@ pub struct LinuxSimPlatform {
 impl LinuxSimPlatform {
     /// Primary code-free constructor binding configurable [`HardwareCapabilities`].
     pub const fn with_capabilities(capabilities: HardwareCapabilities) -> Self {
+        let iommu_present = matches!(
+            capabilities.bus_master_policy(),
+            DriverAdmissionPolicy::UntrustedBinariesIsolatedByIommu
+        );
         Self {
             capabilities,
-            execution: SimulatedExecution::new(),
+            execution: SimulatedExecution::new(iommu_present),
             interrupts: SimulatedInterrupts::new(),
             events: SimulatedEventBus::new(),
         }
@@ -241,6 +275,16 @@ impl LinuxSimPlatform {
         Self::with_capabilities(HardwareCapabilities::new(
             AsidSupport::Absent,
             IommuSupport::Absent,
+            PacSupport::Absent,
+        ))
+    }
+
+    /// Secondary constructor creating a Linux host simulator profile equipped with a simulated
+    /// hardware IOMMU/SMMU (`IommuSupport::HardwareIsolated`).
+    pub const fn with_iommu() -> Self {
+        Self::with_capabilities(HardwareCapabilities::new(
+            AsidSupport::Absent,
+            IommuSupport::HardwareIsolated,
             PacSupport::Absent,
         ))
     }
@@ -279,7 +323,47 @@ impl LinuxSimPlatform {
     /// Returns hardware DMA stream IDs commanded to quiesce after driver crash/termination.
     #[must_use]
     pub fn quiesced_dma_streams(&self) -> &[DmaStreamId] {
-        &self.execution.quiesced_streams
+        &self.execution.dma.quiesced_streams
+    }
+
+    /// Looks up an active simulated SoC DMA transfer for `(stream, frame)`.
+    #[must_use]
+    pub fn active_soc_dma(
+        &self,
+        stream: DmaStreamId,
+        frame: FrameAddress,
+    ) -> Option<SocDmaTransfer> {
+        self.execution.dma.soc_engine.active_transfer(stream, frame)
+    }
+
+    /// Returns total simulated SoC DMA transfers submitted so far.
+    #[must_use]
+    pub const fn soc_dma_submitted(&self) -> usize {
+        self.execution.dma.soc_engine.submitted_total()
+    }
+
+    /// Looks up an active simulated IOMMU mapping at `(stream, iova)`.
+    #[must_use]
+    pub fn iommu_mapping_at(
+        &self,
+        stream: DmaStreamId,
+        iova: IoVirtualPage,
+    ) -> Option<IommuMapping> {
+        self.execution
+            .dma
+            .iommu
+            .as_ref()
+            .and_then(|iommu| iommu.mapping_at(stream, iova))
+    }
+
+    /// Returns total simulated IOTLB flushes executed (or `0` when IOMMU is absent).
+    #[must_use]
+    pub fn iotlb_flushes(&self) -> usize {
+        self.execution
+            .dma
+            .iommu
+            .as_ref()
+            .map_or(0, FkIommu::iotlb_flushes)
     }
 }
 
@@ -313,7 +397,67 @@ impl Platform for LinuxSimPlatform {
     fn apply(&mut self, intent: KernelIntent) -> Result<(), PlatformFault> {
         match intent {
             KernelIntent::RetireTask(retired) => self.events.purge_domain(retired),
-            KernelIntent::QuiesceDma(stream) => self.execution.quiesced_streams.push(stream),
+            KernelIntent::QuiesceDma(stream) => {
+                self.execution.dma.quiesce(stream);
+                return Ok(());
+            }
+            KernelIntent::SubmitSocDma(transfer) => {
+                return self
+                    .execution
+                    .dma
+                    .soc_engine
+                    .submit(transfer)
+                    .map_err(PlatformFault::DmaEngine);
+            }
+            KernelIntent::CompleteSocDma { stream, frame } => {
+                return self
+                    .execution
+                    .dma
+                    .soc_engine
+                    .complete(stream, frame)
+                    .map_err(PlatformFault::DmaEngine);
+            }
+            KernelIntent::MapIommu(mapping) => {
+                let iommu = self
+                    .execution
+                    .dma
+                    .iommu
+                    .as_mut()
+                    .ok_or(PlatformFault::Iommu(IommuFault::NotPresent))?;
+                return iommu.map_device(mapping).map_err(PlatformFault::Iommu);
+            }
+            KernelIntent::UnmapIommu { stream, iova } => {
+                let iommu = self
+                    .execution
+                    .dma
+                    .iommu
+                    .as_mut()
+                    .ok_or(PlatformFault::Iommu(IommuFault::NotPresent))?;
+                return iommu
+                    .unmap_device(stream, iova)
+                    .map_err(PlatformFault::Iommu);
+            }
+            KernelIntent::PurgeIommuStream(stream) => {
+                let iommu = self
+                    .execution
+                    .dma
+                    .iommu
+                    .as_mut()
+                    .ok_or(PlatformFault::Iommu(IommuFault::NotPresent))?;
+                return iommu
+                    .purge_stream(stream)
+                    .map(|_| ())
+                    .map_err(PlatformFault::Iommu);
+            }
+            KernelIntent::FlushIotlb(stream) => {
+                let iommu = self
+                    .execution
+                    .dma
+                    .iommu
+                    .as_mut()
+                    .ok_or(PlatformFault::Iommu(IommuFault::NotPresent))?;
+                return iommu.flush_iotlb(stream).map_err(PlatformFault::Iommu);
+            }
             _ => {}
         }
         intent.execute(
@@ -784,7 +928,7 @@ mod tests {
             )
         }
 
-        // Exhaustively verify all 10 IpcVerb and 6 IpcStatus wire encodings match badger-core:
+        // Exhaustively verify all 14 IpcVerb and 6 IpcStatus wire encodings match badger-core:
         for (abi_verb, core_verb) in [
             (badger_abi::IpcVerb::Raw, IpcVerb::Raw),
             (badger_abi::IpcVerb::Send, IpcVerb::Send),
@@ -796,6 +940,10 @@ mod tests {
             (badger_abi::IpcVerb::MapMmio, IpcVerb::MapMmio),
             (badger_abi::IpcVerb::IrqWait, IpcVerb::IrqWait),
             (badger_abi::IpcVerb::IrqAck, IpcVerb::IrqAck),
+            (badger_abi::IpcVerb::DmaSubmit, IpcVerb::DmaSubmit),
+            (badger_abi::IpcVerb::DmaComplete, IpcVerb::DmaComplete),
+            (badger_abi::IpcVerb::IommuMap, IpcVerb::IommuMap),
+            (badger_abi::IpcVerb::IommuUnmap, IpcVerb::IommuUnmap),
         ] {
             assert_eq!(abi_verb.to_abi_byte(), core_verb.to_abi_byte());
         }
@@ -1426,5 +1574,586 @@ mod tests {
             panic!("expected Allocated");
         };
         assert_eq!(a2.frame(), dma_alloc.frame());
+    }
+
+    #[test]
+    fn linux_sim_controlled_soc_dma_validates_dma_cap_batches_transfers_and_blocks_foreign_pages() {
+        use core::num::NonZeroU16;
+
+        use badger_core::{
+            CapFault, CapSlot, Capability, ContiguousFramePool, DmaByteRange, DmaCap,
+            DmaControlFault, DmaDirection, DmaGuardedPageSpace, DmaPortal, OwnedPageSpace,
+            ProcessCapOp, ProcessCapOutcome, ProcessMemoryOutcome, QuarantineFault,
+            SafeDmaQuarantine, SocDmaBatch, SocDmaRequest, TableDmaMapLedger, TableDmaQuarantine,
+        };
+
+        let mut sim = LinuxSimPlatform::new();
+        let quota = ProcessQuota::new(
+            TimerQuantum::from_millis(2).unwrap(),
+            CpuQuota::new(
+                TimerQuantum::from_millis(5).unwrap(),
+                TimerQuantum::from_millis(20).unwrap(),
+            )
+            .unwrap(),
+            RamQuota::from_pages(4).unwrap(),
+        )
+        .unwrap();
+
+        let span = FrameSpan::new(FrameAddress::from_aligned(0x7500_0000).unwrap(), 6);
+        let page_space = DmaGuardedPageSpace::new(
+            OwnedPageSpace::<_, 8>::new(ContiguousFramePool::<1>::new(span)),
+            SafeDmaQuarantine::new(4, 8, TableDmaQuarantine::<8, 8>::new()),
+        );
+        let mut processes = SafeProcessSpace::new(
+            16,
+            4,
+            ProcessTable::<_, _, 4, 8, 8>::new(RoundRobinSchedule::<4>::new(), page_space),
+        );
+        let mut ledger = TableDmaMapLedger::<8>::new();
+
+        let drv = DomainId::new(1);
+        let bystander = DomainId::new(2);
+        let stream = DmaStreamId::new(1);
+        let periph_fifo = 0x3f20_1000u64;
+
+        processes
+            .spawn(
+                ProcessBlueprint::new(
+                    SandboxProfile::DMA_DRIVER,
+                    8,
+                    ProcessSpec::new(
+                        TaskBootstrap::new(drv, 0x40_0000, 0x40_2000, 1).unwrap(),
+                        quota,
+                    ),
+                ),
+                &mut sim,
+            )
+            .unwrap();
+        processes
+            .spawn(
+                ProcessBlueprint::new(
+                    SandboxProfile::APPLICATION,
+                    8,
+                    ProcessSpec::new(
+                        TaskBootstrap::new(bystander, 0x50_0000, 0x50_2000, 2).unwrap(),
+                        quota,
+                    ),
+                ),
+                &mut sim,
+            )
+            .unwrap();
+
+        let ProcessCapOutcome::Granted(dma_slot) = processes
+            .apply_capability(
+                ProcessCapOp::Grant {
+                    domain: drv,
+                    cap: Capability::Dma(DmaCap::new(stream, NonZeroU16::new(2).unwrap())),
+                },
+                &mut sim,
+            )
+            .unwrap()
+        else {
+            panic!("expected Granted DmaCap");
+        };
+
+        let mut alloc_rw = |dom: DomainId, vaddr: u64| {
+            let ProcessMemoryOutcome::Allocated(alloc) = processes
+                .apply_memory(
+                    dom,
+                    ProcessMemoryOp::AllocateAndMap {
+                        vpage: VirtualPage::from_aligned(vaddr).unwrap(),
+                        access: PageAccess::ReadWrite,
+                    },
+                    &mut sim,
+                )
+                .unwrap()
+            else {
+                panic!("expected Allocated");
+            };
+            alloc
+        };
+
+        let p0 = alloc_rw(drv, 0x0080_0000);
+        let p1 = alloc_rw(drv, 0x0080_1000);
+        let p2 = alloc_rw(drv, 0x0080_2000);
+        let _foreign = alloc_rw(bystander, 0x0090_0000);
+
+        // Freeze p2 so it is read-only and cannot be submitted as Exclusive DMA:
+        processes
+            .apply_memory(
+                drv,
+                ProcessMemoryOp::FreezeAndRemap {
+                    slot: p2.slot(),
+                    vpage: VirtualPage::from_aligned(0x0080_2000).unwrap(),
+                    access: PageAccess::ReadOnly,
+                },
+                &mut sim,
+            )
+            .unwrap();
+
+        let range = DmaByteRange::new(64, 512).unwrap();
+
+        // 1. Bystander app without DmaCap cannot submit SoC DMA:
+        assert_eq!(
+            DmaPortal::new(&mut processes, &mut ledger).submit_soc_dma(
+                bystander,
+                SocDmaRequest::new(
+                    CapSlot::new(0),
+                    CapSlot::new(0),
+                    range,
+                    DmaDirection::ToDevice,
+                    periph_fifo,
+                ),
+                &mut sim,
+            ),
+            Err(DmaControlFault::Process(ProcessFault::Capability(
+                CapFault::WrongCapabilityKind
+            )))
+        );
+
+        // 2. Driver cannot submit a Frozen page for SoC DMA:
+        assert_eq!(
+            DmaPortal::new(&mut processes, &mut ledger).submit_soc_dma(
+                drv,
+                SocDmaRequest::new(
+                    dma_slot,
+                    p2.slot(),
+                    range,
+                    DmaDirection::FromDevice,
+                    periph_fifo,
+                ),
+                &mut sim,
+            ),
+            Err(DmaControlFault::Process(ProcessFault::Capability(
+                CapFault::InsufficientRights
+            )))
+        );
+        assert_eq!(sim.soc_dma_submitted(), 0);
+
+        // 3. Batch exceeding DmaCap ceiling (2) fails transactionally with ZERO hardware submissions:
+        let mut oversized_batch = SocDmaBatch::new();
+        oversized_batch
+            .push(SocDmaRequest::new(
+                dma_slot,
+                p0.slot(),
+                range,
+                DmaDirection::ToDevice,
+                periph_fifo,
+            ))
+            .unwrap();
+        oversized_batch
+            .push(SocDmaRequest::new(
+                dma_slot,
+                p1.slot(),
+                range,
+                DmaDirection::ToDevice,
+                periph_fifo,
+            ))
+            .unwrap();
+        oversized_batch
+            .push(SocDmaRequest::new(
+                dma_slot,
+                p2.slot(),
+                range,
+                DmaDirection::ToDevice,
+                periph_fifo,
+            ))
+            .unwrap();
+        assert!(DmaPortal::new(&mut processes, &mut ledger)
+            .submit_soc_dma_batch(drv, &oversized_batch, &mut sim)
+            .is_err());
+        assert_eq!(sim.soc_dma_submitted(), 0);
+
+        // 4. Valid 2-page SoC DMA batch pins both frames and programs exact physical addresses:
+        let mut valid_batch = SocDmaBatch::new();
+        valid_batch
+            .push(SocDmaRequest::new(
+                dma_slot,
+                p0.slot(),
+                range,
+                DmaDirection::ToDevice,
+                periph_fifo,
+            ))
+            .unwrap();
+        valid_batch
+            .push(SocDmaRequest::new(
+                dma_slot,
+                p1.slot(),
+                DmaByteRange::whole_page(),
+                DmaDirection::FromDevice,
+                periph_fifo,
+            ))
+            .unwrap();
+        let receipts = DmaPortal::new(&mut processes, &mut ledger)
+            .submit_soc_dma_batch(drv, &valid_batch, &mut sim)
+            .unwrap();
+        assert_eq!(receipts.len(), 2);
+        assert_eq!(sim.soc_dma_submitted(), 2);
+        assert_eq!(
+            sim.active_soc_dma(stream, p0.frame()).unwrap().phys_addr(),
+            p0.frame().raw() + 64
+        );
+        assert_eq!(
+            sim.active_soc_dma(stream, p1.frame()).unwrap().phys_addr(),
+            p1.frame().raw()
+        );
+
+        // 5. Clean completion retires the engine descriptor and unpins p0; double-complete fails with NotPinned:
+        assert_eq!(
+            DmaPortal::new(&mut processes, &mut ledger).complete_soc_dma(
+                drv,
+                dma_slot,
+                p0.slot(),
+                &mut sim
+            ),
+            Ok(p0.frame())
+        );
+        assert!(sim.active_soc_dma(stream, p0.frame()).is_none());
+        assert_eq!(
+            DmaPortal::new(&mut processes, &mut ledger).complete_soc_dma(
+                drv,
+                dma_slot,
+                p0.slot(),
+                &mut sim
+            ),
+            Err(DmaControlFault::Process(ProcessFault::Quarantine(
+                QuarantineFault::NotPinned
+            )))
+        );
+
+        // 6. Crash while p1 is still in-flight quarantines p1 and quiesces stream in SoC DMA engine:
+        processes
+            .advance(
+                ProcessStep::Transition {
+                    domain: drv,
+                    action: TaskTransition::Terminate(ExitReason::Fault(
+                        FaultKind::PrivilegeViolation,
+                    )),
+                },
+                &mut sim,
+            )
+            .unwrap();
+        assert_eq!(sim.quiesced_dma_streams(), &[stream]);
+        assert!(sim.active_soc_dma(stream, p1.frame()).is_none());
+    }
+
+    #[test]
+    fn linux_sim_iommu_isolates_bus_master_driver_and_rejects_raw_map_on_iommu_less_boards() {
+        use core::num::NonZeroU16;
+
+        use badger_core::{
+            Capability, ContiguousFramePool, DmaAccess, DmaCap, DmaControlFault,
+            DmaGuardedPageSpace, DmaPortal, IommuMapRequest, OwnedPageSpace, ProcessCapOp,
+            ProcessCapOutcome, ProcessMemoryOutcome, SafeDmaQuarantine, TableDmaMapLedger,
+            TableDmaQuarantine,
+        };
+
+        let quota = ProcessQuota::new(
+            TimerQuantum::from_millis(2).unwrap(),
+            CpuQuota::new(
+                TimerQuantum::from_millis(5).unwrap(),
+                TimerQuantum::from_millis(20).unwrap(),
+            )
+            .unwrap(),
+            RamQuota::from_pages(4).unwrap(),
+        )
+        .unwrap();
+
+        let span = FrameSpan::new(FrameAddress::from_aligned(0x7600_0000).unwrap(), 4);
+        let page_space = DmaGuardedPageSpace::new(
+            OwnedPageSpace::<_, 8>::new(ContiguousFramePool::<1>::new(span)),
+            SafeDmaQuarantine::new(4, 8, TableDmaQuarantine::<8, 8>::new()),
+        );
+        let mut processes = SafeProcessSpace::new(
+            16,
+            4,
+            ProcessTable::<_, _, 4, 8, 8>::new(RoundRobinSchedule::<4>::new(), page_space),
+        );
+        let mut ledger = TableDmaMapLedger::<8>::new();
+
+        let mut sim_no_iommu = LinuxSimPlatform::new();
+        let mut sim_iommu = LinuxSimPlatform::with_iommu();
+
+        let drv = DomainId::new(1);
+        let stream = DmaStreamId::new(2);
+        let iova0 = IoVirtualPage::from_aligned(0x0020_0000).unwrap();
+        let iova1 = IoVirtualPage::from_aligned(0x0020_1000).unwrap();
+
+        processes
+            .spawn(
+                ProcessBlueprint::new(
+                    SandboxProfile::DMA_DRIVER,
+                    8,
+                    ProcessSpec::new(
+                        TaskBootstrap::new(drv, 0x40_0000, 0x40_2000, 1).unwrap(),
+                        quota,
+                    ),
+                ),
+                &mut sim_iommu,
+            )
+            .unwrap();
+        let ProcessCapOutcome::Granted(dma_slot) = processes
+            .apply_capability(
+                ProcessCapOp::Grant {
+                    domain: drv,
+                    cap: Capability::Dma(DmaCap::new(stream, NonZeroU16::new(2).unwrap())),
+                },
+                &mut sim_iommu,
+            )
+            .unwrap()
+        else {
+            panic!("expected Granted DmaCap");
+        };
+        let ProcessMemoryOutcome::Allocated(p0) = processes
+            .apply_memory(
+                drv,
+                ProcessMemoryOp::AllocateAndMap {
+                    vpage: VirtualPage::from_aligned(0x0080_0000).unwrap(),
+                    access: PageAccess::ReadWrite,
+                },
+                &mut sim_iommu,
+            )
+            .unwrap()
+        else {
+            panic!("expected Allocated");
+        };
+        let ProcessMemoryOutcome::Allocated(p1) = processes
+            .apply_memory(
+                drv,
+                ProcessMemoryOp::AllocateAndMap {
+                    vpage: VirtualPage::from_aligned(0x0080_1000).unwrap(),
+                    access: PageAccess::ReadWrite,
+                },
+                &mut sim_iommu,
+            )
+            .unwrap()
+        else {
+            panic!("expected Allocated");
+        };
+
+        // 1. On IOMMU-less board, raw IOMMU map is rejected with IommuAbsent (no silent downgrade):
+        assert_eq!(
+            DmaPortal::new(&mut processes, &mut ledger).map_iommu_page(
+                drv,
+                IommuMapRequest::new(dma_slot, p0.slot(), iova0, DmaAccess::DeviceReadWrite),
+                &mut sim_no_iommu,
+            ),
+            Err(DmaControlFault::IommuAbsent)
+        );
+
+        // 2. On IOMMU-equipped board, owned Exclusive pages map cleanly into stream's device table:
+        let mapped0 = DmaPortal::new(&mut processes, &mut ledger)
+            .map_iommu_page(
+                drv,
+                IommuMapRequest::new(dma_slot, p0.slot(), iova0, DmaAccess::DeviceReadOnly),
+                &mut sim_iommu,
+            )
+            .unwrap();
+        assert_eq!(mapped0.frame(), p0.frame());
+        assert_eq!(sim_iommu.iommu_mapping_at(stream, iova0), Some(mapped0));
+
+        let mapped1 = DmaPortal::new(&mut processes, &mut ledger)
+            .map_iommu_page(
+                drv,
+                IommuMapRequest::new(dma_slot, p1.slot(), iova1, DmaAccess::DeviceReadWrite),
+                &mut sim_iommu,
+            )
+            .unwrap();
+        assert_eq!(sim_iommu.iommu_mapping_at(stream, iova1), Some(mapped1));
+
+        // 3. Clean unmap removes IOMMU entry, flushes IOTLB, and unpins p0:
+        assert_eq!(
+            DmaPortal::new(&mut processes, &mut ledger).unmap_iommu_page(
+                drv,
+                dma_slot,
+                p0.slot(),
+                iova0,
+                &mut sim_iommu
+            ),
+            Ok(p0.frame())
+        );
+        assert!(sim_iommu.iommu_mapping_at(stream, iova0).is_none());
+        assert_eq!(sim_iommu.iotlb_flushes(), 1);
+
+        // 4. Crash while p1 is still IOMMU-mapped purges the stream table, flushes IOTLB, and quarantines p1:
+        processes
+            .advance(
+                ProcessStep::Transition {
+                    domain: drv,
+                    action: TaskTransition::Terminate(ExitReason::Fault(
+                        FaultKind::PrivilegeViolation,
+                    )),
+                },
+                &mut sim_iommu,
+            )
+            .unwrap();
+        let purged = DmaPortal::new(&mut processes, &mut ledger)
+            .purge_domain_iommu(drv, &mut sim_iommu)
+            .unwrap();
+        assert_eq!(purged.streams(), &[stream]);
+        assert!(sim_iommu.iommu_mapping_at(stream, iova1).is_none());
+        assert!(sim_iommu.iotlb_flushes() >= 2);
+    }
+
+    #[test]
+    fn linux_sim_dma_portal_executes_unified_dma_and_iommu_syscalls() {
+        use core::num::NonZeroU16;
+
+        use badger_core::{
+            Capability, ContiguousFramePool, DmaAccess, DmaCap, DmaDirection, DmaGuardedPageSpace,
+            DmaPortal, IpcVerb, OwnedPageSpace, ProcessCapOp, ProcessCapOutcome,
+            ProcessMemoryOutcome, SafeDmaQuarantine, ScheduleDecision, TableDmaMapLedger,
+            TableDmaQuarantine,
+        };
+
+        let mut sim = LinuxSimPlatform::with_iommu();
+        let quota = ProcessQuota::new(
+            TimerQuantum::from_millis(2).unwrap(),
+            CpuQuota::new(
+                TimerQuantum::from_millis(5).unwrap(),
+                TimerQuantum::from_millis(20).unwrap(),
+            )
+            .unwrap(),
+            RamQuota::from_pages(4).unwrap(),
+        )
+        .unwrap();
+
+        let span = FrameSpan::new(FrameAddress::from_aligned(0x7700_0000).unwrap(), 4);
+        let page_space = DmaGuardedPageSpace::new(
+            OwnedPageSpace::<_, 8>::new(ContiguousFramePool::<1>::new(span)),
+            SafeDmaQuarantine::new(4, 8, TableDmaQuarantine::<8, 8>::new()),
+        );
+        let mut processes = SafeProcessSpace::new(
+            16,
+            4,
+            ProcessTable::<_, _, 4, 8, 8>::new(RoundRobinSchedule::<4>::new(), page_space),
+        );
+        let mut ledger = TableDmaMapLedger::<8>::new();
+
+        let drv = DomainId::new(1);
+        let stream = DmaStreamId::new(3);
+        let iova = IoVirtualPage::from_aligned(0x0030_0000).unwrap();
+
+        processes
+            .spawn(
+                ProcessBlueprint::new(
+                    SandboxProfile::DMA_DRIVER,
+                    8,
+                    ProcessSpec::new(
+                        TaskBootstrap::new(drv, 0x40_0000, 0x40_2000, 1).unwrap(),
+                        quota,
+                    ),
+                ),
+                &mut sim,
+            )
+            .unwrap();
+        let ProcessCapOutcome::Granted(dma_slot) = processes
+            .apply_capability(
+                ProcessCapOp::Grant {
+                    domain: drv,
+                    cap: Capability::Dma(DmaCap::new(stream, NonZeroU16::new(2).unwrap())),
+                },
+                &mut sim,
+            )
+            .unwrap()
+        else {
+            panic!("expected Granted DmaCap");
+        };
+        let ProcessMemoryOutcome::Allocated(page) = processes
+            .apply_memory(
+                drv,
+                ProcessMemoryOp::AllocateAndMap {
+                    vpage: VirtualPage::from_aligned(0x0080_0000).unwrap(),
+                    access: PageAccess::ReadWrite,
+                },
+                &mut sim,
+            )
+            .unwrap()
+        else {
+            panic!("expected Allocated");
+        };
+
+        // 1. DmaSubmit + DmaComplete via unified SyscallPayload:
+        let packed_range_dir =
+            64u64 | (256u64 << 16) | (u64::from(DmaDirection::ToDevice.to_abi_byte()) << 32);
+        let submit_req = SyscallPayload::ipc_request(
+            IpcVerb::DmaSubmit,
+            dma_slot,
+            [
+                u64::from(page.slot().index()),
+                packed_range_dir,
+                0x3f20_1000,
+                0,
+                0,
+                0,
+            ],
+            CapTransfer::None,
+        );
+        assert_eq!(
+            DmaPortal::new(&mut processes, &mut ledger)
+                .execute_dma_syscall(drv, submit_req, &mut sim)
+                .unwrap(),
+            Some(ScheduleDecision::Unchanged(drv))
+        );
+        assert_eq!(
+            sim.active_soc_dma(stream, page.frame())
+                .unwrap()
+                .phys_addr(),
+            page.frame().raw() + 64
+        );
+
+        let complete_req = SyscallPayload::ipc_request(
+            IpcVerb::DmaComplete,
+            dma_slot,
+            [u64::from(page.slot().index()), 0, 0, 0, 0, 0],
+            CapTransfer::None,
+        );
+        assert_eq!(
+            DmaPortal::new(&mut processes, &mut ledger)
+                .execute_dma_syscall(drv, complete_req, &mut sim)
+                .unwrap(),
+            Some(ScheduleDecision::Unchanged(drv))
+        );
+        assert!(sim.active_soc_dma(stream, page.frame()).is_none());
+
+        // 2. IommuMap + IommuUnmap via unified SyscallPayload:
+        let map_req = SyscallPayload::ipc_request(
+            IpcVerb::IommuMap,
+            dma_slot,
+            [
+                u64::from(page.slot().index()),
+                iova.raw(),
+                u64::from(DmaAccess::DeviceReadWrite.to_abi_byte()),
+                0,
+                0,
+                0,
+            ],
+            CapTransfer::None,
+        );
+        assert_eq!(
+            DmaPortal::new(&mut processes, &mut ledger)
+                .execute_dma_syscall(drv, map_req, &mut sim)
+                .unwrap(),
+            Some(ScheduleDecision::Unchanged(drv))
+        );
+        assert_eq!(
+            sim.iommu_mapping_at(stream, iova).unwrap().frame(),
+            page.frame()
+        );
+
+        let unmap_req = SyscallPayload::ipc_request(
+            IpcVerb::IommuUnmap,
+            dma_slot,
+            [u64::from(page.slot().index()), iova.raw(), 0, 0, 0, 0],
+            CapTransfer::None,
+        );
+        assert_eq!(
+            DmaPortal::new(&mut processes, &mut ledger)
+                .execute_dma_syscall(drv, unmap_req, &mut sim)
+                .unwrap(),
+            Some(ScheduleDecision::Unchanged(drv))
+        );
+        assert!(sim.iommu_mapping_at(stream, iova).is_none());
+        assert_eq!(sim.iotlb_flushes(), 1);
     }
 }

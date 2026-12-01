@@ -13,6 +13,7 @@ mod mmu;
 mod pl011;
 mod platform;
 mod pte;
+mod smmu;
 mod syndrome;
 mod timer;
 mod user_driver;
@@ -34,6 +35,7 @@ use crate::fdt::{BootFdt, PanicUartSlot};
 use crate::gic::UnarmedGicV2;
 use crate::mmu::UnarmedMmu;
 use crate::pl011::VirtConsole;
+use crate::smmu::VerifiedSmmu;
 use crate::timer::UnarmedGenericTimer;
 use crate::user_driver::VerifiedUserDriver;
 use crate::user_ipc::VerifiedUserIpc;
@@ -214,7 +216,7 @@ pub extern "C" fn kernel_main(dtb_phys: u64) -> ! {
     EternalSystem::new(
         BannerKernel::new(
             "Badger OS - AArch64 Microkernel",
-            Aarch64BootKernel::new(
+            VerifiedSmmu::new(Aarch64BootKernel::new(
                 board,
                 Aarch64HardwareKernel::new(
                     VerifiedVectors::new(UnarmedVectors::new()),
@@ -234,7 +236,7 @@ pub extern "C" fn kernel_main(dtb_phys: u64) -> ! {
                         ),
                     ),
                 ),
-            ),
+            )),
         ),
         VirtConsole::new(uart_region),
     )

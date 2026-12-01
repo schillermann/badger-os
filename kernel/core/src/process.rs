@@ -2,7 +2,7 @@ use core::fmt;
 
 use crate::captable::{
     AllocatedPageCap, ArrayCapTable, CapExchange, CapFault, CapTable, Capability, ChannelCap,
-    ChannelRights, DmaStreamId, DomainCapPortal, DomainRealm, PageCap, PageRights,
+    ChannelRights, DmaCap, DmaStreamId, DomainCapPortal, DomainRealm, PageCap, PageRights,
     RevokeDisposition, SafeCapTable, SandboxProfile, TransferOutcome,
 };
 use crate::console::{Console, Scribe, TaggedConsole};
@@ -216,6 +216,8 @@ pub enum ProcessCapOp {
     },
     /// Verifies `irq_slot` in `domain` holds an [`crate::IrqCap`] and resolves its [`IrqLine`].
     AuthorizeIrq { domain: DomainId, irq_slot: CapSlot },
+    /// Verifies `dma_slot` in `domain` holds a [`DmaCap`] and resolves its stream and page ceiling.
+    AuthorizeDma { domain: DomainId, dma_slot: CapSlot },
     /// Atomically transfers (`Move` or `Freeze`) a capability from `from` to `to`, automatically
     /// unmapping `Move`d pages or downgrading `Freeze`d pages to `ReadOnly` in `from`'s MMU realm.
     Transfer {
@@ -246,6 +248,12 @@ impl fmt::Display for ProcessCapOp {
                 domain.raw(),
                 irq_slot.index()
             ),
+            Self::AuthorizeDma { domain, dma_slot } => write!(
+                f,
+                "auth_dma(dom={}, slot={})",
+                domain.raw(),
+                dma_slot.index()
+            ),
             Self::Transfer {
                 from,
                 to,
@@ -264,6 +272,8 @@ pub enum ProcessCapOutcome {
     AuthorizedChannel(ChannelCap),
     /// Verified [`IrqLine`] resolved from an [`crate::IrqCap`] for driver IRQ syscalls.
     AuthorizedIrq(IrqLine),
+    /// Verified [`DmaCap`] resolved for controlled SoC DMA or IOMMU operations.
+    AuthorizedDma(DmaCap),
     /// Cross-process capability transfer completed with [`TransferOutcome`].
     Transferred(TransferOutcome),
 }
@@ -1134,6 +1144,19 @@ impl<
                     .map_err(ProcessFault::Capability)?;
                 Ok(ProcessCapOutcome::AuthorizedIrq(line))
             }
+            ProcessCapOp::AuthorizeDma { domain, dma_slot } => {
+                let proc_rec = self
+                    .procs
+                    .get_mut(domain)
+                    .ok_or(ProcessFault::Schedule(ScheduleFault::UnknownDomain))?;
+                let dma = proc_rec
+                    .caps
+                    .resolve(dma_slot)
+                    .map_err(ProcessFault::Capability)?
+                    .authorize_dma()
+                    .map_err(ProcessFault::Capability)?;
+                Ok(ProcessCapOutcome::AuthorizedDma(dma))
+            }
             ProcessCapOp::Transfer {
                 from,
                 to,
@@ -1416,7 +1439,8 @@ impl<R: ProcessSpace> ProcessSpace for BoundedProcessSpace<R> {
         match op {
             ProcessCapOp::Grant { domain, .. }
             | ProcessCapOp::AuthorizeChannel { domain, .. }
-            | ProcessCapOp::AuthorizeIrq { domain, .. } => {
+            | ProcessCapOp::AuthorizeIrq { domain, .. }
+            | ProcessCapOp::AuthorizeDma { domain, .. } => {
                 self.verify_user_domain(domain)?;
             }
             ProcessCapOp::Transfer { from, to, .. } => {

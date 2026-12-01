@@ -4,12 +4,13 @@
 //! `badger-core` — Hardware-blind microkernel core of Badger OS.
 //!
 //! Designed in strict *Elegant Objects* style:
-//! - Hardware-inversion contracts [`Platform`], [`Mmu`], [`IrqChip`], [`Timer`], [`CapTable`],
-//!   [`ContextBank`], [`Schedule`], [`ProcessSpace`], [`ProcessDma`], [`EndpointBank`],
-//!   [`DmaQuarantine`], [`DmaFrameGuard`], and [`EventSource`] (pure domain nouns without `-er`
-//!   suffixes) with normalized [`KernelEvent`] inputs, [`HardwareCapabilities`] security-policy
-//!   derivation, [`HardwareSubstrate`], [`CapExchange`], [`DomainCapMmu`], [`ProcessTable`],
-//!   [`IpcPortal`], and [`KernelIntent`] commands
+//! - Hardware-inversion contracts [`Platform`], [`Mmu`], [`Iommu`], [`SocDmaEngine`],
+//!   [`DmaMapLedger`], [`IrqChip`], [`Timer`], [`CapTable`], [`ContextBank`], [`Schedule`],
+//!   [`ProcessSpace`], [`ProcessDma`], [`EndpointBank`], [`DmaQuarantine`], [`DmaFrameGuard`],
+//!   and [`EventSource`] (pure domain nouns without `-er` suffixes) with normalized [`KernelEvent`]
+//!   inputs, [`HardwareCapabilities`] security-policy derivation, [`HardwareSubstrate`],
+//!   [`CapExchange`], [`DomainCapMmu`], [`ProcessTable`], [`IpcPortal`], [`DmaPortal`], and
+//!   [`KernelIntent`] commands
 //! - Unified single-primitive IPC ([`SyscallPayload`], [`IpcControl`], [`IpcVerb`], [`IpcStatus`],
 //!   [`RendezvousEndpointBank`], [`IpcPortal`], [`IpcReaction`]) delivering `6` register words +
 //!   atomic zero-copy [`CapTransfer::Move`] / [`CapTransfer::Freeze`] capability handoffs
@@ -66,12 +67,14 @@ pub mod capabilities;
 pub mod captable;
 pub mod console;
 pub mod context;
+pub mod dma;
 pub mod domain;
 pub mod driver;
 pub mod elf;
 pub mod event;
 pub mod fdt;
 pub mod frame;
+pub mod iommu;
 pub mod ipc;
 pub mod irq;
 pub mod kernel;
@@ -106,6 +109,14 @@ pub use context::{
     ElidedSelectContextBank, FkContextBank, SafeContextBank, SealedContextBank, TaskBootstrap,
     TracedContextBank,
 };
+pub use dma::{
+    AbsentSocDmaEngine, BoundedSocDmaEngine, CappedSocDmaEngine, CountedSocDmaEngine, DmaByteRange,
+    DmaControlFault, DmaDirection, DmaEngineFault, DmaMapLedger, DmaPortal, DomainIommuBinding,
+    FkSocDmaEngine, IommuMapRequest, PurgedIommuStreams, SafeSocDmaEngine, SealedSocDmaEngine,
+    SocDmaBatch, SocDmaBatchReceipt, SocDmaCounts, SocDmaEngine, SocDmaReceipt, SocDmaRequest,
+    SocDmaTransfer, TableDmaMapLedger, TracedSocDmaEngine, DMA_CACHE_LINE_BYTES,
+    MAX_PURGED_IOMMU_STREAMS, MAX_SOC_DMA_BATCH,
+};
 pub use domain::{
     CapSlot, CapTransfer, DomainId, FrameAddress, IpcControl, IpcStatus, IpcVerb, IrqLine,
     MonotonicClock, PageAccess, SyscallPayload, VirtualPage,
@@ -130,6 +141,10 @@ pub use fdt::{
 pub use frame::{
     ContiguousFramePool, FkFramePool, FrameFault, FramePool, FrameSpan, QuarantinedFramePool,
     QuotaFramePool, ReservedFramePool, TracedFramePool,
+};
+pub use iommu::{
+    AbsentIommu, BoundedStreamIommu, CappedIommu, CountedIommu, DmaAccess, FkIommu, IoVirtualPage,
+    Iommu, IommuCounts, IommuFault, IommuMapping, SafeIommu, SealedIommu, TracedIommu,
 };
 pub use ipc::{
     BoundedEndpointBank, CappedEndpointBank, CountedEndpointBank, DisplacedDomains, EndpointBank,

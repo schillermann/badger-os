@@ -47,7 +47,7 @@ Move all device drivers out of the kernel and confine third-party hardware acces
 - [x] Parse Flattened DeviceTree (FDT) at boot to discover board memory and peripherals dynamically
 - [x] Build cache-line/page-aligned `badger-dma` crate with compile-time typestate (`DmaBuf` ↔ `InFlightDma`)
 - [x] Implement kernel **DMA Quarantine** on process crash/termination (`panic = "abort"` zombie-DMA protection)
-- [ ] Implement controlled DMA handling (`DmaCap` validation for SoC DMA + IOMMU/SMMU page tables where available)
+- [x] Implement controlled DMA handling (`DmaCap` validation for SoC DMA + IOMMU/SMMU page tables where available)
 
 ---
 

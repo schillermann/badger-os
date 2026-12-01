@@ -91,6 +91,14 @@ pub enum IpcVerb {
     IrqWait,
     /// Acknowledges and re-arms the hardware interrupt bound to caller's `IrqCap` (`9`).
     IrqAck,
+    /// Submits a validated SoC DMA transfer using caller's `DmaCap` + `Exclusive` `PageCap` (`10`).
+    DmaSubmit,
+    /// Completes and unpins a finished SoC DMA transfer (`11`).
+    DmaComplete,
+    /// Maps an owned `Exclusive` `PageCap` into caller's hardware IOMMU/SMMU stream (`12`).
+    IommuMap,
+    /// Unmaps an IOVA from caller's hardware IOMMU/SMMU stream and flushes its IOTLB (`13`).
+    IommuUnmap,
     /// Unrecognized ABI verb byte.
     Unknown(u8),
 }
@@ -110,6 +118,10 @@ impl IpcVerb {
             Self::MapMmio => 7,
             Self::IrqWait => 8,
             Self::IrqAck => 9,
+            Self::DmaSubmit => 10,
+            Self::DmaComplete => 11,
+            Self::IommuMap => 12,
+            Self::IommuUnmap => 13,
             Self::Unknown(code) => code,
         }
     }
@@ -128,6 +140,10 @@ impl IpcVerb {
             7 => Self::MapMmio,
             8 => Self::IrqWait,
             9 => Self::IrqAck,
+            10 => Self::DmaSubmit,
+            11 => Self::DmaComplete,
+            12 => Self::IommuMap,
+            13 => Self::IommuUnmap,
             other => Self::Unknown(other),
         }
     }
@@ -146,6 +162,10 @@ impl fmt::Display for IpcVerb {
             Self::MapMmio => f.write_str("map_mmio"),
             Self::IrqWait => f.write_str("irq_wait"),
             Self::IrqAck => f.write_str("irq_ack"),
+            Self::DmaSubmit => f.write_str("dma_submit"),
+            Self::DmaComplete => f.write_str("dma_complete"),
+            Self::IommuMap => f.write_str("iommu_map"),
+            Self::IommuUnmap => f.write_str("iommu_unmap"),
             Self::Unknown(code) => write!(f, "unknown({code:#x})"),
         }
     }

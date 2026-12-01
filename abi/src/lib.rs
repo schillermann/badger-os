@@ -25,7 +25,7 @@ pub mod wire;
 pub use arch::Aarch64Gate;
 pub use arch::{MappedMmio, MappedPage};
 pub use channel::{Channel, IpcError, IpcMessage, PageCourier, PageTransferFault};
-pub use driver::{IrqLinePortal, MmioPortal};
+pub use driver::{IommuPortal, IrqLinePortal, MmioPortal, SocDmaPortal};
 pub use envelope::{
     EnvelopeFault, EnvelopeHeader, EnvelopeMode, EnvelopePage, EnvelopePool, EnvelopeRecords,
     FrozenEnvelope, PageBuffer, PoolLease, ENVELOPE_CAPACITY, ENVELOPE_HEADER_BYTES,

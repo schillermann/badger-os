@@ -4,8 +4,10 @@ use crate::capabilities::{HardwareCapabilities, TlbDiscipline};
 use crate::captable::DmaStreamId;
 use crate::console::{Console, Scribe, TaggedConsole};
 use crate::context::{ContextBank, ContextFault, FkContextBank, TaskBootstrap};
+use crate::dma::{DmaEngineFault, SocDmaTransfer};
 use crate::domain::{DomainId, FrameAddress, IrqLine, PageAccess, SyscallPayload, VirtualPage};
 use crate::event::{EventSource, KernelEvent};
+use crate::iommu::{IoVirtualPage, IommuFault, IommuMapping};
 use crate::irq::IrqChip;
 use crate::mmu::{Mmu, PageMapping};
 use crate::ownership::{FrameDisposition, MemoryFault, OwnershipTransition, PageSpace};
@@ -49,6 +51,26 @@ pub enum KernelIntent {
     /// Commands the Platform/Adapter to halt or reset hardware DMA `DmaStreamId` after
     /// a driver crashed or terminated with DMA-active frames in flight (`docs/ARCHITECTURE.md` §6).
     QuiesceDma(DmaStreamId),
+    /// Programs a kernel-validated physical transfer onto a central SoC DMA controller
+    /// (`docs/ARCHITECTURE.md` §6.2).
+    SubmitSocDma(SocDmaTransfer),
+    /// Retires a completed SoC DMA transfer descriptor for `(stream, frame)` on the controller.
+    CompleteSocDma {
+        stream: DmaStreamId,
+        frame: FrameAddress,
+    },
+    /// Installs a 4 KiB device page-table entry inside the hardware IOMMU / ARM SMMU
+    /// (`docs/ARCHITECTURE.md` §6.3).
+    MapIommu(IommuMapping),
+    /// Removes the 4 KiB device translation at `(stream, iova)` from the hardware IOMMU / ARM SMMU.
+    UnmapIommu {
+        stream: DmaStreamId,
+        iova: IoVirtualPage,
+    },
+    /// Tears down all IOMMU / ARM SMMU device translations for `stream` and invalidates its IOTLB.
+    PurgeIommuStream(DmaStreamId),
+    /// Invalidates cached IOTLB entries for `stream`.
+    FlushIotlb(DmaStreamId),
 }
 
 impl fmt::Display for KernelIntent {
@@ -92,6 +114,24 @@ impl fmt::Display for KernelIntent {
             Self::ArmTimer(quantum) => write!(f, "ArmTimer({quantum})"),
             Self::DisarmTimer => f.write_str("DisarmTimer"),
             Self::QuiesceDma(stream) => write!(f, "QuiesceDma(stream={})", stream.raw()),
+            Self::SubmitSocDma(transfer) => write!(f, "SubmitSocDma({transfer})"),
+            Self::CompleteSocDma { stream, frame } => write!(
+                f,
+                "CompleteSocDma(stream={}, frame={:#x})",
+                stream.raw(),
+                frame.raw()
+            ),
+            Self::MapIommu(mapping) => write!(f, "MapIommu({mapping})"),
+            Self::UnmapIommu { stream, iova } => write!(
+                f,
+                "UnmapIommu(stream={}, iova={:#x})",
+                stream.raw(),
+                iova.raw()
+            ),
+            Self::PurgeIommuStream(stream) => {
+                write!(f, "PurgeIommuStream(stream={})", stream.raw())
+            }
+            Self::FlushIotlb(stream) => write!(f, "FlushIotlb(stream={})", stream.raw()),
         }
     }
 }
@@ -146,6 +186,13 @@ impl KernelIntent {
                     .map_err(|_| PlatformFault::InvalidTimerQuantum)
             }
             Self::QuiesceDma(_) => Ok(()),
+            Self::SubmitSocDma(_) | Self::CompleteSocDma { .. } => {
+                Err(PlatformFault::DmaEngine(DmaEngineFault::NotPresent))
+            }
+            Self::MapIommu(_)
+            | Self::UnmapIommu { .. }
+            | Self::PurgeIommuStream(_)
+            | Self::FlushIotlb(_) => Err(PlatformFault::Iommu(IommuFault::NotPresent)),
         }
     }
 }
@@ -233,6 +280,10 @@ pub enum PlatformFault {
     InvalidTimerQuantum,
     /// Unprivileged execution-context lifecycle fault reported by [`ContextBank`].
     Context(ContextFault),
+    /// Hardware IOMMU / ARM SMMU fault reported during device page-table management.
+    Iommu(IommuFault),
+    /// Central SoC DMA controller fault reported during transfer submission or quiesce.
+    DmaEngine(DmaEngineFault),
 }
 
 /// Hardware-inversion contract separating `badger-core` from CPU/MMU/IRQ silicon details.
