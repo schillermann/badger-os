@@ -6,8 +6,14 @@ description = "AArch64 bare-metal hardware adapter for Badger OS"
 license = "MIT"
 
 [dependencies]
+badger-abi = { path = "../../../abi" }
 badger-core = { path = "../../core" }
 badger-dma = { path = "../../../dma" }
+badger-loader = { path = "../../../services/loader" }
+badger-privacy = { path = "../../../services/privacy" }
+badger-shell = { path = "../../../apps/shell" }
+badger-storage = { path = "../../../services/storage" }
+badger-store = { path = "../../../store" }
 badger-virtio = { path = "../../../drivers/virtio" }
 
 [[bin]]

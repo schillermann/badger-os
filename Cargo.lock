@@ -6,8 +6,14 @@ version = 4
 name = "adapter-aarch64"
 version = "0.1.0"
 dependencies = [
+ "badger-abi",
  "badger-core",
  "badger-dma",
+ "badger-loader",
+ "badger-privacy",
+ "badger-shell",
+ "badger-storage",
+ "badger-store",
  "badger-virtio",
 ]
 

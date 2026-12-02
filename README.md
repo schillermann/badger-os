@@ -71,20 +71,45 @@ rustup component add llvm-tools-preview
 cargo install cargo-binutils
 ```
 
-### 3. Emulating with QEMU
+### 3. Running & Interacting with Badger OS
 
-#### Generic `virt` Machine (Recommended for Kernel Development)
-Emulates a generic ARMv8-A virtual board (`Cortex-A72`, GIC, PL011 UART, MMU):
+Badger OS supports two interactive execution paths thanks to its hardware-independent **Adapter** architecture:
+
+#### A. Native Linux Host Shell (No Emulator Required)
+Because `badger-core`, `badger-storage`, `badger-loader`, `badger-privacy`, and `badger-shell` are pure hardware-blind Rust crates, `adapter-linux-sim` compiles and runs the OS natively as a standard Linux user-space process over `stdin`/`stdout`:
 
 ```bash
-# Run fmt, clippy, host unit tests, bare-metal build, and QEMU EL1/EL2 smoke tests
+# Launch the interactive Badger OS shell natively on Linux (type 'exit' or Ctrl+D to quit)
+cargo xtask shell
+
+# Or run a deterministic non-interactive 4-cycle kernel simulation
+cargo xtask sim
+```
+
+#### B. Bare-Metal Emulation in QEMU (`virt`, AArch64 & RISC-V 64)
+Emulates an ARMv8-A virtual board (`Cortex-A72`, GICv2, PL011 UART, MMU, VirtIO-Blk & VirtIO-Net). Once all kernel bring-up self-tests pass, `adapter-aarch64` attaches the interactive `badger-shell` directly to the PL011 serial console:
+
+```bash
+# Build and boot adapter-aarch64 in QEMU with interactive PL011 UART shell (Ctrl+A then X to exit QEMU)
+cargo xtask run
+
+# Build and boot adapter-riscv64 in QEMU (RV64GC / OpenSBI; requires riscv64gc-unknown-none-elf & qemu-system-riscv64)
+cargo xtask run-riscv64
+```
+
+Inside either interactive shell (`badger[alice]> `), try:
+`help`, `whoami`, `apps`, `run demo-calc`, `ps`, `sudo kill 1` *(demonstrates `sudo`-free refusal)*, `kill 1`, `settings`, `echo hello`, `exit`.
+
+#### C. Full Verification & Quality Gate
+
+```bash
+# Run fmt, clippy, build policies, host unit tests, Linux sim, AArch64/RISC-V builds & QEMU smoke tests
 cargo xtask test
 
-# Run badger-core directly on the Linux host via adapter-linux-sim
-cargo xtask sim
-
-# Build and boot adapter-aarch64 in QEMU (press Ctrl+A then X to exit)
-cargo xtask run
+# Run individual checks
+cargo xtask lint      # cargo fmt --check, clippy -D warnings & policy audit
+cargo xtask policy    # verify #![forbid(unsafe_code)], badger-dma & #![no_std] rules
+cargo xtask check     # type-check host crates, adapter-aarch64 & adapter-riscv64
 ```
 
 Or invoke QEMU manually after `cargo xtask build`:

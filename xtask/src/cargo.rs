@@ -717,6 +717,31 @@ impl<P: ArtifactProfile> Task for LinuxSimulation<'_, P> {
     }
 }
 
+/// Launches the interactive Badger OS shell on the Linux host via `adapter-linux-sim --shell`.
+pub struct LinuxShell<'a, P> {
+    workspace: &'a Path,
+    profile: P,
+}
+
+impl<'a, P> LinuxShell<'a, P> {
+    /// Code-free primary constructor binding `workspace` and `profile`.
+    pub const fn new(workspace: &'a Path, profile: P) -> Self {
+        Self { workspace, profile }
+    }
+}
+
+impl<P: ArtifactProfile> Task for LinuxShell<'_, P> {
+    fn perform(&self) -> Result<(), String> {
+        let args = ["run", "--package", "adapter-linux-sim"]
+            .iter()
+            .chain(self.profile.cargo_flags())
+            .chain(["--", "--shell"].iter())
+            .map(OsString::from)
+            .collect();
+        DynamicProcess::new(self.workspace, "cargo", args).perform()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

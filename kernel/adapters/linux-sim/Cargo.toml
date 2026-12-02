@@ -6,16 +6,16 @@ description = "Hosted Linux user-space simulation adapter for Badger OS"
 license = "MIT"
 
 [dependencies]
-badger-core = { path = "../../core" }
-
-[dev-dependencies]
 badger-abi = { path = "../../../abi" }
-badger-dma = { path = "../../../dma" }
+badger-core = { path = "../../core" }
 badger-loader = { path = "../../../services/loader" }
 badger-privacy = { path = "../../../services/privacy" }
-badger-riscv64 = { path = "../riscv64-hal" }
-badger-rpi = { path = "../../../drivers/rpi" }
 badger-shell = { path = "../../../apps/shell" }
 badger-storage = { path = "../../../services/storage" }
 badger-store = { path = "../../../store" }
+
+[dev-dependencies]
+badger-dma = { path = "../../../dma" }
+badger-riscv64 = { path = "../riscv64-hal" }
+badger-rpi = { path = "../../../drivers/rpi" }
 badger-virtio = { path = "../../../drivers/virtio" }

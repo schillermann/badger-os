@@ -25,6 +25,8 @@ pub use command::{
 };
 pub use shell::{InteractiveShell, RealmShellEnv, DEFAULT_ELF_STAGING_BYTES};
 pub use terminal::{
-    LineReader, LineWriter, MemoryTerminal, PromptedTerminal, Terminal, TerminalFault,
-    TranscriptTerminal, DEFAULT_LINE_WIDTH, DEFAULT_TERMINAL_LINES,
+    BannerTerminal, ByteSink, ByteSource, CrLfByteSink, FkByteSink, FkByteSource, InlineWriter,
+    KeystrokeEcho, LineReader, LineWriter, LivePromptTerminal, MemoryTerminal, PromptedTerminal,
+    SerialTerminal, SilentEcho, Terminal, TerminalFault, TranscriptTerminal, Vt100Echo,
+    DEFAULT_LINE_WIDTH, DEFAULT_TERMINAL_LINES,
 };

@@ -4,8 +4,9 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use crate::cargo::{
-    ArtifactProfile, DebugProfile, HostSuite, KernelCompilation, LinuxSimulation, QualityGate,
-    ReleaseProfile, RiscvKernelCompilation, WatchedBuild, WatchedRiscvBuild, WorkspaceCheck,
+    ArtifactProfile, DebugProfile, HostSuite, KernelCompilation, LinuxShell, LinuxSimulation,
+    QualityGate, ReleaseProfile, RiscvKernelCompilation, WatchedBuild, WatchedRiscvBuild,
+    WorkspaceCheck,
 };
 use crate::policy::WorkspacePolicyAudit;
 use crate::qemu::{QemuMachine, QemuRiscvMachine, QemuSmokeTest};
@@ -20,9 +21,10 @@ USAGE:
 SUBCOMMANDS:
     build         Compile `adapter-aarch64` for `aarch64-unknown-none`
     build-riscv64 Compile `adapter-riscv64` for `riscv64gc-unknown-none-elf`
-    run           Build `adapter-aarch64` and boot it inside QEMU (`virt`, Cortex-A72)
+    run           Build `adapter-aarch64` and boot it inside QEMU (`virt`, Cortex-A72, interactive UART shell)
     run-riscv64   Build `adapter-riscv64` and boot it inside QEMU (`virt`, RV64GC/OpenSBI)
     sim           Run `badger-core` natively on Linux via `adapter-linux-sim`
+    shell         Launch the interactive Badger OS shell natively on Linux via `adapter-linux-sim`
     test          Run fmt, clippy, build policies, host tests, Linux sim, AArch64/RISC-V builds & QEMU smoke tests
     lint          Run formatting (`cargo fmt --check`), Clippy (`-D warnings`) & build policy audits
     policy        Verify build-time security policies (`#![forbid(unsafe_code)]`, `badger-dma`, `#![no_std]`)
@@ -164,6 +166,11 @@ impl<'a> CliTask<'a> {
                 ),
             )
             .perform(),
+            "shell" => AnnouncedTask::new(
+                "Launching interactive Badger OS shell via adapter-linux-sim (type 'exit' or Ctrl+D to quit)",
+                LinuxShell::new(self.workspace, profile),
+            )
+            .perform(),
             "test" => TimedTask::new(
                 "verification suite",
                 Sequence::new(
@@ -274,6 +281,7 @@ mod tests {
         UsageManual::new(&mut captured).perform().unwrap();
         let text = String::from_utf8(captured).unwrap();
         assert!(text.contains("cargo xtask <SUBCOMMAND> [--release]"));
+        assert!(text.contains("shell"));
     }
 
     #[test]
@@ -284,6 +292,10 @@ mod tests {
         let parsed = help.absorb("--release").unwrap().absorb("sim").unwrap();
         assert_eq!(parsed.subcommand.name(), "sim");
         assert_eq!(parsed.profile, ProfileChoice::Release);
+
+        let shell = help.absorb("shell").unwrap();
+        assert_eq!(shell.subcommand.name(), "shell");
+        assert_eq!(shell.profile, ProfileChoice::Debug);
     }
 
     #[test]

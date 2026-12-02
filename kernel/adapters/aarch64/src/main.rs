@@ -14,6 +14,7 @@ mod mmu;
 mod pl011;
 mod platform;
 mod pte;
+mod shell;
 mod smmu;
 mod syndrome;
 mod timer;
@@ -38,6 +39,7 @@ use crate::gic::UnarmedGicV2;
 use crate::init::VerifiedInit;
 use crate::mmu::UnarmedMmu;
 use crate::pl011::VirtConsole;
+use crate::shell::ShellKernel;
 use crate::smmu::VerifiedSmmu;
 use crate::timer::UnarmedGenericTimer;
 use crate::user_driver::VerifiedUserDriver;
@@ -220,30 +222,39 @@ pub extern "C" fn kernel_main(dtb_phys: u64) -> ! {
     EternalSystem::new(
         BannerKernel::new(
             "Badger OS - AArch64 Microkernel",
-            VerifiedVirtio::new(VerifiedInit::new(
-                *board.inventory(),
-                VerifiedSmmu::new(Aarch64BootKernel::new(
-                    board,
-                    Aarch64HardwareKernel::new(
-                        VerifiedVectors::new(UnarmedVectors::new()),
-                        VerifiedMmu::new(UnarmedMmu::new(uart_region, gicd_region, gicc_region)),
-                        InterruptStage::new(
-                            VerifiedGic::new(UnarmedGicV2::new(gicd_region, gicc_region)),
-                            VerifiedTimer::new(UnarmedGenericTimer::with_ppi(board.timer_ppi())),
-                            KERNEL_TICK_QUANTUM,
-                        ),
-                        ExecutionStage::new(
-                            Aarch64Cpu::new(),
-                            VerifiedUserDriver::new(
-                                board.uart(),
-                                VerifiedUserIpc::new(VerifiedIpc::new(VerifiedEl0::new(
-                                    UnarmedEl0Bank::new(),
-                                ))),
+            ShellKernel::new(
+                uart_region,
+                VerifiedVirtio::new(VerifiedInit::new(
+                    *board.inventory(),
+                    VerifiedSmmu::new(Aarch64BootKernel::new(
+                        board,
+                        Aarch64HardwareKernel::new(
+                            VerifiedVectors::new(UnarmedVectors::new()),
+                            VerifiedMmu::new(UnarmedMmu::new(
+                                uart_region,
+                                gicd_region,
+                                gicc_region,
+                            )),
+                            InterruptStage::new(
+                                VerifiedGic::new(UnarmedGicV2::new(gicd_region, gicc_region)),
+                                VerifiedTimer::new(UnarmedGenericTimer::with_ppi(
+                                    board.timer_ppi(),
+                                )),
+                                KERNEL_TICK_QUANTUM,
+                            ),
+                            ExecutionStage::new(
+                                Aarch64Cpu::new(),
+                                VerifiedUserDriver::new(
+                                    board.uart(),
+                                    VerifiedUserIpc::new(VerifiedIpc::new(VerifiedEl0::new(
+                                        UnarmedEl0Bank::new(),
+                                    ))),
+                                ),
                             ),
                         ),
-                    ),
+                    )),
                 )),
-            )),
+            ),
         ),
         VirtConsole::new(uart_region),
     )

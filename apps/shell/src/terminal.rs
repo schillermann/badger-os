@@ -300,6 +300,484 @@ impl<T: LineWriter, const LINES: usize, const WIDTH: usize> LineWriter
     }
 }
 
+/// Sink contract for writing inline text (such as live prompts) without a trailing newline.
+pub trait InlineWriter {
+    /// Writes `text` directly to the output stream and flushes it immediately.
+    fn write_inline(&mut self, text: &str) -> Result<(), TerminalFault>;
+}
+
+/// Byte-oriented input source driving an interactive [`SerialTerminal`].
+pub trait ByteSource {
+    /// Reads the next raw byte, returning `None` at end-of-stream (EOF).
+    fn read_byte(&mut self) -> Option<u8>;
+}
+
+/// Byte-oriented output sink driven by an interactive [`SerialTerminal`].
+pub trait ByteSink {
+    /// Emits a single raw byte to the underlying stream.
+    fn write_byte(&mut self, byte: u8);
+
+    /// Flushes any buffered output bytes to the peer terminal.
+    fn flush(&mut self);
+}
+
+/// Composable Decorator around any [`ByteSink`] translating `\n` into `\r\n` for raw serial UARTs.
+pub struct CrLfByteSink<W> {
+    origin: W,
+    prev_cr: CrState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CrState {
+    Normal,
+    SawCr,
+}
+
+impl<W> CrLfByteSink<W> {
+    /// Code-free primary constructor wrapping `origin`.
+    #[must_use]
+    pub const fn new(origin: W) -> Self {
+        Self {
+            origin,
+            prev_cr: CrState::Normal,
+        }
+    }
+
+    /// Borrows the wrapped sink.
+    #[must_use]
+    pub const fn origin(&self) -> &W {
+        &self.origin
+    }
+}
+
+impl<W: ByteSink> ByteSink for CrLfByteSink<W> {
+    fn write_byte(&mut self, byte: u8) {
+        if byte == b'\n' && self.prev_cr == CrState::Normal {
+            self.origin.write_byte(b'\r');
+        }
+        self.origin.write_byte(byte);
+        self.prev_cr = if byte == b'\r' {
+            CrState::SawCr
+        } else {
+            CrState::Normal
+        };
+    }
+
+    fn flush(&mut self) {
+        self.origin.flush();
+    }
+}
+
+/// Strategy contract controlling interactive keystroke echo inside [`SerialTerminal`].
+pub trait KeystrokeEcho {
+    /// Echoes an accepted printable byte.
+    fn echo_char<W: ByteSink>(&self, sink: &mut W, byte: u8);
+
+    /// Echoes a destructive backspace sequence when a character is erased.
+    fn echo_backspace<W: ByteSink>(&self, sink: &mut W);
+
+    /// Echoes end-of-line confirmation when Enter is pressed.
+    fn echo_newline<W: ByteSink>(&self, sink: &mut W);
+
+    /// Echoes line cancellation (`^C`) when Ctrl+C is pressed.
+    fn echo_cancel<W: ByteSink>(&self, sink: &mut W);
+}
+
+/// Zero-sized [`KeystrokeEcho`] strategy for cooked host TTYs that already echo input locally.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SilentEcho;
+
+impl SilentEcho {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl KeystrokeEcho for SilentEcho {
+    fn echo_char<W: ByteSink>(&self, _sink: &mut W, _byte: u8) {}
+
+    fn echo_backspace<W: ByteSink>(&self, _sink: &mut W) {}
+
+    fn echo_newline<W: ByteSink>(&self, _sink: &mut W) {}
+
+    fn echo_cancel<W: ByteSink>(&self, _sink: &mut W) {}
+}
+
+/// Zero-sized [`KeystrokeEcho`] strategy for raw serial UARTs (e.g., QEMU PL011) requiring local
+/// VT100 echo, backspace erasure (`\x08 \x08`), and newline emission.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Vt100Echo;
+
+impl Vt100Echo {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl KeystrokeEcho for Vt100Echo {
+    fn echo_char<W: ByteSink>(&self, sink: &mut W, byte: u8) {
+        sink.write_byte(byte);
+        sink.flush();
+    }
+
+    fn echo_backspace<W: ByteSink>(&self, sink: &mut W) {
+        sink.write_byte(0x08);
+        sink.write_byte(b' ');
+        sink.write_byte(0x08);
+        sink.flush();
+    }
+
+    fn echo_newline<W: ByteSink>(&self, sink: &mut W) {
+        sink.write_byte(b'\n');
+        sink.flush();
+    }
+
+    fn echo_cancel<W: ByteSink>(&self, sink: &mut W) {
+        sink.write_byte(b'^');
+        sink.write_byte(b'C');
+        sink.write_byte(b'\n');
+        sink.flush();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LineBreakState {
+    Normal,
+    SkipNextLf,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LineCapacity {
+    Fitting,
+    Overflowed,
+}
+
+/// Zero-heap interactive [`Terminal`] bridging any [`ByteSource`] and [`ByteSink`] with pluggable
+/// [`KeystrokeEcho`] policy.
+pub struct SerialTerminal<R, W, E = SilentEcho> {
+    reader: R,
+    writer: W,
+    echo: E,
+    line_break: LineBreakState,
+}
+
+impl<R, W, E> SerialTerminal<R, W, E> {
+    /// Code-free primary constructor binding `reader`, `writer`, and `echo`.
+    #[must_use]
+    pub const fn with_echo(reader: R, writer: W, echo: E) -> Self {
+        Self {
+            reader,
+            writer,
+            echo,
+            line_break: LineBreakState::Normal,
+        }
+    }
+
+    /// Borrows the underlying byte sink.
+    #[must_use]
+    pub const fn writer(&self) -> &W {
+        &self.writer
+    }
+}
+
+impl<R, W> SerialTerminal<R, W, SilentEcho> {
+    /// Secondary constructor for cooked host terminals (`stdin`/`stdout`) using [`SilentEcho`].
+    #[must_use]
+    pub const fn new(reader: R, writer: W) -> Self {
+        Self::with_echo(reader, writer, SilentEcho::new())
+    }
+}
+
+impl<R, W> SerialTerminal<R, W, Vt100Echo> {
+    /// Secondary constructor for raw serial UART consoles using [`Vt100Echo`].
+    #[must_use]
+    pub const fn echoing(reader: R, writer: W) -> Self {
+        Self::with_echo(reader, writer, Vt100Echo::new())
+    }
+}
+
+impl<R: ByteSource, W: ByteSink, E: KeystrokeEcho> LineReader for SerialTerminal<R, W, E> {
+    fn read_line<'a>(&mut self, buf: &'a mut [u8]) -> Result<Option<&'a str>, TerminalFault> {
+        let mut len = 0usize;
+        let mut capacity = LineCapacity::Fitting;
+
+        loop {
+            let Some(byte) = self.reader.read_byte() else {
+                if len == 0 {
+                    return Ok(None);
+                }
+                break;
+            };
+
+            if self.line_break == LineBreakState::SkipNextLf {
+                self.line_break = LineBreakState::Normal;
+                if byte == b'\n' {
+                    continue;
+                }
+            }
+
+            match byte {
+                b'\r' => {
+                    self.line_break = LineBreakState::SkipNextLf;
+                    self.echo.echo_newline(&mut self.writer);
+                    break;
+                }
+                b'\n' => {
+                    self.echo.echo_newline(&mut self.writer);
+                    break;
+                }
+                0x04 if len == 0 => {
+                    self.echo.echo_newline(&mut self.writer);
+                    return Ok(None);
+                }
+                0x03 => {
+                    self.echo.echo_cancel(&mut self.writer);
+                    return Ok(Some(""));
+                }
+                0x08 | 0x7F => {
+                    if len > 0 {
+                        len -= 1;
+                        self.echo.echo_backspace(&mut self.writer);
+                    }
+                }
+                b if (0x20..=0x7E).contains(&b) || b == b'\t' => {
+                    if len < buf.len() {
+                        buf[len] = b;
+                        len += 1;
+                        self.echo.echo_char(&mut self.writer, b);
+                    } else {
+                        capacity = LineCapacity::Overflowed;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if capacity == LineCapacity::Overflowed {
+            return Err(TerminalFault::LineTooLong);
+        }
+
+        let line = core::str::from_utf8(&buf[..len]).map_err(|_| TerminalFault::InvalidUtf8)?;
+        Ok(Some(line))
+    }
+}
+
+impl<R, W: ByteSink, E> LineWriter for SerialTerminal<R, W, E> {
+    fn write_line(&mut self, line: &str) -> Result<(), TerminalFault> {
+        for &byte in line.as_bytes() {
+            self.writer.write_byte(byte);
+        }
+        self.writer.write_byte(b'\n');
+        self.writer.flush();
+        Ok(())
+    }
+}
+
+impl<R, W: ByteSink, E> InlineWriter for SerialTerminal<R, W, E> {
+    fn write_inline(&mut self, text: &str) -> Result<(), TerminalFault> {
+        for &byte in text.as_bytes() {
+            self.writer.write_byte(byte);
+        }
+        self.writer.flush();
+        Ok(())
+    }
+}
+
+/// Decorator emitting a live inline prompt *before* reading each command line.
+pub struct LivePromptTerminal<'p, T> {
+    origin: T,
+    prompt: &'p str,
+}
+
+impl<'p, T> LivePromptTerminal<'p, T> {
+    /// Code-free primary constructor wrapping `origin` with `prompt`.
+    #[must_use]
+    pub const fn new(origin: T, prompt: &'p str) -> Self {
+        Self { origin, prompt }
+    }
+
+    /// Borrows the wrapped terminal.
+    #[must_use]
+    pub const fn origin(&self) -> &T {
+        &self.origin
+    }
+}
+
+impl<T: Terminal + InlineWriter> LineReader for LivePromptTerminal<'_, T> {
+    fn read_line<'a>(&mut self, buf: &'a mut [u8]) -> Result<Option<&'a str>, TerminalFault> {
+        self.origin.write_inline(self.prompt)?;
+        self.origin.read_line(buf)
+    }
+}
+
+impl<T: LineWriter> LineWriter for LivePromptTerminal<'_, T> {
+    fn write_line(&mut self, line: &str) -> Result<(), TerminalFault> {
+        self.origin.write_line(line)
+    }
+}
+
+impl<T: InlineWriter> InlineWriter for LivePromptTerminal<'_, T> {
+    fn write_inline(&mut self, text: &str) -> Result<(), TerminalFault> {
+        self.origin.write_inline(text)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BannerState {
+    Pending,
+    Shown,
+}
+
+/// Decorator emitting a multi-line welcome banner once before the first interactive prompt.
+pub struct BannerTerminal<'b, T> {
+    origin: T,
+    lines: &'b [&'b str],
+    state: BannerState,
+}
+
+impl<'b, T> BannerTerminal<'b, T> {
+    /// Code-free primary constructor wrapping `origin` with welcome `lines`.
+    #[must_use]
+    pub const fn new(origin: T, lines: &'b [&'b str]) -> Self {
+        Self {
+            origin,
+            lines,
+            state: BannerState::Pending,
+        }
+    }
+
+    /// Borrows the wrapped terminal.
+    #[must_use]
+    pub const fn origin(&self) -> &T {
+        &self.origin
+    }
+}
+
+impl<T: Terminal> LineReader for BannerTerminal<'_, T> {
+    fn read_line<'a>(&mut self, buf: &'a mut [u8]) -> Result<Option<&'a str>, TerminalFault> {
+        if self.state == BannerState::Pending {
+            self.state = BannerState::Shown;
+            for line in self.lines {
+                self.origin.write_line(line)?;
+            }
+        }
+        self.origin.read_line(buf)
+    }
+}
+
+impl<T: LineWriter> LineWriter for BannerTerminal<'_, T> {
+    fn write_line(&mut self, line: &str) -> Result<(), TerminalFault> {
+        self.origin.write_line(line)
+    }
+}
+
+impl<T: InlineWriter> InlineWriter for BannerTerminal<'_, T> {
+    fn write_inline(&mut self, text: &str) -> Result<(), TerminalFault> {
+        self.origin.write_inline(text)
+    }
+}
+
+/// Deterministic zero-heap fake [`ByteSource`] for unit testing serial terminal decorators.
+pub struct FkByteSource<const CAP: usize = 256> {
+    bytes: [u8; CAP],
+    len: usize,
+    cursor: usize,
+}
+
+impl<const CAP: usize> FkByteSource<CAP> {
+    /// Code-free primary constructor creating an empty fake input stream.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            bytes: [0u8; CAP],
+            len: 0,
+            cursor: 0,
+        }
+    }
+
+    /// Secondary constructor preloaded with `input` bytes (truncated to `CAP`).
+    #[must_use]
+    pub fn from_bytes(input: &[u8]) -> Self {
+        let mut src = Self::new();
+        let count = input.len().min(CAP);
+        src.bytes[..count].copy_from_slice(&input[..count]);
+        src.len = count;
+        src
+    }
+}
+
+impl<const CAP: usize> Default for FkByteSource<CAP> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const CAP: usize> ByteSource for FkByteSource<CAP> {
+    fn read_byte(&mut self) -> Option<u8> {
+        if self.cursor < self.len {
+            let b = self.bytes[self.cursor];
+            self.cursor += 1;
+            Some(b)
+        } else {
+            None
+        }
+    }
+}
+
+/// Deterministic zero-heap fake [`ByteSink`] capturing emitted bytes for assertions.
+pub struct FkByteSink<const CAP: usize = 512> {
+    bytes: [u8; CAP],
+    len: usize,
+    flushes: usize,
+}
+
+impl<const CAP: usize> FkByteSink<CAP> {
+    /// Code-free primary constructor creating an empty capture sink.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            bytes: [0u8; CAP],
+            len: 0,
+            flushes: 0,
+        }
+    }
+
+    /// Captured output interpreted as UTF-8.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
+    }
+
+    /// Number of explicit [`ByteSink::flush`] calls observed.
+    #[must_use]
+    pub const fn flushes(&self) -> usize {
+        self.flushes
+    }
+}
+
+impl<const CAP: usize> Default for FkByteSink<CAP> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const CAP: usize> ByteSink for FkByteSink<CAP> {
+    fn write_byte(&mut self, byte: u8) {
+        if self.len < CAP {
+            self.bytes[self.len] = byte;
+            self.len += 1;
+        }
+    }
+
+    fn flush(&mut self) {
+        self.flushes = self.flushes.wrapping_add(1);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -326,5 +804,39 @@ mod tests {
             term.origin().origin().output_line(1),
             Some("user=1 realm=1")
         );
+    }
+
+    #[test]
+    fn serial_terminal_with_banner_live_prompt_and_crlf_echo_composes() {
+        let src = FkByteSource::<64>::from_bytes(b"helx\x7fp\r\n\x04");
+        let sink = CrLfByteSink::new(FkByteSink::<256>::new());
+        let serial = SerialTerminal::echoing(src, sink);
+        let prompted = LivePromptTerminal::new(serial, "badger> ");
+        let mut term = BannerTerminal::new(prompted, &["Welcome to Badger OS"]);
+
+        let mut buf = [0u8; 64];
+        let first = term.read_line(&mut buf).expect("read").expect("line");
+        assert_eq!(first, "help");
+        term.write_line("ok").expect("write");
+
+        // Ctrl+D on empty line signals clean EOF
+        assert_eq!(term.read_line(&mut buf).expect("eof"), None);
+
+        let captured = term.origin().origin().writer().origin().as_str();
+        assert!(captured.starts_with("Welcome to Badger OS\r\nbadger> "));
+        assert!(captured.contains("helx\x08 \x08p\r\nok\r\nbadger> "));
+        assert!(term.origin().origin().writer().origin().flushes() > 0);
+    }
+
+    #[test]
+    fn serial_terminal_silent_echo_handles_ctrl_c_and_overflow() {
+        let src = FkByteSource::<64>::from_bytes(b"abc\x03toolongline\n");
+        let sink = FkByteSink::<64>::new();
+        let mut term = SerialTerminal::new(src, sink);
+
+        let mut small = [0u8; 4];
+        assert_eq!(term.read_line(&mut small).expect("ctrl-c"), Some(""));
+        assert_eq!(term.read_line(&mut small), Err(TerminalFault::LineTooLong));
+        assert_eq!(term.writer().as_str(), "");
     }
 }
