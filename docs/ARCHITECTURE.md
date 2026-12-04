@@ -2,6 +2,16 @@
 
 This document defines the core architectural direction of **Badger OS**: an architecture-independent, capability-secured microkernel operating system in Rust designed to safely execute untrusted applications **and** untrusted third-party device drivers.
 
+## Target Devices
+
+Because drivers, compositors, and system services live in user space and are composed via declarative capability manifests, Badger OS scales cleanly across three intended device classes:
+
+1. **Headless Single-Board Computers (SBCs):** Single-board computers running without a monitor (such as Raspberry Pi boards, home/edge appliances, or dedicated network nodes). Only the microkernel, required hardware drivers, storage, and serial/network services are launched—omitting any display or compositor stack.
+2. **Display-Board Monitors:** Dedicated monitors acting as information boards, status dashboards, or digital signage. The system boots directly into a minimal graphics/compositor pipeline presenting one or more sandboxed display applications, with optional touch, keyboard, or mouse interaction and without interactive desktop clutter.
+3. **Classic PCs:** Traditional desktop and workstation PCs providing full interactive sessions with display, keyboard, mouse, and touch input, multi-user realms, protected system settings, and general-purpose sandboxed applications.
+
+Where local interaction is present, Badger OS supports control via **keyboard, mouse, or touch** through isolated user-space input drivers routed to the trusted Compositor.
+
 ---
 
 ## 1. Hardware Independence via the Adapter Pattern

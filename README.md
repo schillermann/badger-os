@@ -11,6 +11,16 @@ Badger OS brings Rust's ownership and zero-trust philosophy directly into the op
 * **Zero-trust drivers & residue-free sandboxes:** Drivers run isolated in user space, apps are confined to private sandboxes, and `sudo`/`root` is eliminated in favor of multi-user realms.
 * **Hardware-independent core:** A pure, assembly-free microkernel (`badger-core`) runs across `AArch64`, `RISC-V 64`, and a native Linux host simulator via thin hardware adapters.
 
+## Target Devices
+
+Badger OS is designed for three primary device classes:
+
+1. **Headless Single-Board Computers (SBCs):** Single-board computers operating without a monitor (e.g., Raspberry Pi, edge appliances, or local network servers), managed over serial or network interfaces with no graphics stack required.
+2. **Display-Board Monitors:** Monitors used as dedicated information boards, dashboards, or digital signage, presenting focused visual output (optionally interactive via touch, keyboard, or mouse) without the overhead of a full desktop environment.
+3. **Classic PCs:** Traditional personal computers with full interactive display, keyboard, mouse, and touch input, multi-user realms, and general-purpose applications.
+
+Interactive devices support control via **keyboard, mouse, or touch**.
+
 ## Quick Start
 
 ### Try it immediately on Linux (no emulator required)
