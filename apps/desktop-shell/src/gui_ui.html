@@ -378,7 +378,7 @@
   /* Unified CapsLock Navigation / Command Mode */
   .desktop.nav-desktop .rail.hidden {
     width: 306px;
-    padding: 16px;
+    padding: 16px 0;
     border-left: 1px solid var(--rail-border);
   }
   .search-bar-shell.nav-mode {
@@ -439,7 +439,7 @@
     min-width: 20px;
     height: 18px;
     padding: 0 6px;
-    border-radius: 12px 0 8px 0;
+    border-radius: 0;
     background: var(--kbd-bg);
     border-right: 1px solid var(--kbd-border);
     border-bottom: 1px solid var(--kbd-border);
@@ -459,9 +459,7 @@
     color: #ffffff;
   }
   .task-card.cmd-selected {
-    border-color: var(--accent);
-    box-shadow: 0 0 0 2.5px rgba(59, 130, 246, 0.32), var(--shadow-task);
-    transform: translateY(-1px);
+    box-shadow: inset 3px 0 0 var(--accent), inset 0 0 0 1px rgba(59, 130, 246, 0.35);
   }
 
   .card {
@@ -639,17 +637,18 @@
     border-left: 1px solid var(--rail-border);
     display: flex;
     flex-direction: column;
-    padding: 16px 16px 16px 16px;
+    padding: 16px 0;
     transition: width 170ms ease, padding 170ms ease;
     overflow: hidden;
   }
-  .rail.compact { width: 72px; padding: 16px 10px; }
+  .rail.compact { width: 72px; padding: 16px 0; }
   .rail.hidden { width: 0; padding: 0; border-left: none; }
 
   .rail-top {
     display: flex;
     align-items: center;
     justify-content: space-between;
+    padding: 0 16px;
     margin-bottom: 14px;
     min-height: 28px;
   }
@@ -684,34 +683,33 @@
     overflow-y: auto;
     display: flex;
     flex-direction: column;
-    gap: 10px;
-    padding-right: 2px;
+    gap: 0;
+    border-top: 1px solid var(--border-soft);
   }
 
   .task-card {
     position: relative;
     width: 100%;
     text-align: left;
-    padding: 20px 14px 12px 14px;
-    border-radius: 13px;
+    padding: 20px 16px 12px 16px;
+    border-radius: 0;
     background: var(--card-bg);
-    border: 1px solid var(--border-soft);
-    box-shadow: var(--shadow-task);
+    border: none;
+    border-bottom: 1px solid var(--border-soft);
+    box-shadow: none;
     cursor: pointer;
     overflow: hidden;
-    transition: transform 100ms ease, box-shadow 120ms ease, border-color 120ms ease;
+    transition: background 120ms ease, box-shadow 120ms ease, border-color 120ms ease;
     color: var(--text);
   }
-  .task-card:hover {
-    transform: translateY(-1px);
-    box-shadow: 0 6px 16px rgba(24, 30, 44, 0.08);
+  .task-card:not(.st-done):not(.st-pending):not(.st-error):hover {
+    background: var(--card-subtle-bg);
   }
-  .task-card.st-done { background: var(--ok-bg); border-color: var(--ok-border); }
-  .task-card.st-pending { background: var(--warn-bg); border-color: var(--warn-border); }
-  .task-card.st-error { background: var(--err-bg); border-color: var(--err-border); }
+  .task-card.st-done { background: var(--ok-bg); border-bottom-color: var(--ok-border); }
+  .task-card.st-pending { background: var(--warn-bg); border-bottom-color: var(--warn-border); }
+  .task-card.st-error { background: var(--err-bg); border-bottom-color: var(--err-border); }
   .task-card.active {
-    border-color: var(--accent);
-    box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.18), var(--shadow-task);
+    box-shadow: inset 3px 0 0 var(--accent);
   }
 
   .tc-head { display: flex; align-items: center; gap: 9px; font-weight: 600; font-size: 13.5px; padding-right: 18px; }
@@ -767,6 +765,7 @@
   .pdot.warn { background: var(--warn); border-color: var(--warn); }
   .pdot.err { background: var(--err); border-color: var(--err); }
 
+  .rail.compact .rail-top { padding: 0 10px; justify-content: center; }
   .rail.compact .rail-heading,
   .rail.compact .tc-title,
   .rail.compact .tc-foot,
@@ -778,7 +777,7 @@
 
   .rail-footer {
     margin-top: 12px;
-    padding-top: 10px;
+    padding: 10px 16px 0 16px;
     border-top: 1px solid var(--border-soft);
     display: flex;
     align-items: center;
