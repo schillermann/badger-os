@@ -1,0 +1,103 @@
+# Badger OS – Desktop Prototype Continuation Notes
+
+Quick-resume guide to pick up work on the **Classic PC Intent-First Desktop** from the exact current state.
+
+---
+
+## 1. Current State (Completed)
+
+### Documentation & Visual Reference
+* [**docs/DESKTOP_UI.md**](docs/DESKTOP_UI.md) — Full concept specification (Intent-First UX, LLM-free probabilistic engine, Single-Focus + Edge-to-Edge Fullscreen + 1-Key 2-Slot Split, Right-Side Live Task Status Rail, Structured Task Status IPC, Chord-Free `WASD` + One-Shot Command Mode).
+* [**desktop-conzept.jpeg**](desktop-conzept.jpeg) — Visual reference (calm light-mode gradient canvas, floating top-left status pill, centered white focused card, right-side status-tinted `ACTIVE TASKS` cards with progress dots).
+* [**docs/ROADMAP.md**](docs/ROADMAP.md) — Updated with **Phase 6: Classic PC Intent-First Desktop & Live Task Status Rail**.
+
+### Implemented Crates (`#![no_std]`, `#![forbid(unsafe_code)]`, Zero-Heap)
+* **[`abi/src/status.rs`](abi/src/status.rs)** — `TaskStatus` (`Idle`, `InProgress { done, total }`, `PendingInput`, `Done`, `Error`) encoded losslessly into a single 64-bit IPC register word.
+* **[`services/workspace`](services/workspace/src/lib.rs)** (`badger-workspace`) — Hardware-agnostic workspace state machine:
+  * `SingleFocus` default + 1-key edge-to-edge **`Fullscreen`** (hides chrome/rail for content-dense apps and restores previous rail state on exit) + 1-key 50/50 **`Split`** (max 2 tasks, no overlapping windows).
+  * Right-side Live Task Status Rail (`Expanded` / `Compact` / `Hidden`, auto-compacts in Split mode, explicit `set_rail_mode`).
+  * `jump_next_attention()` to jump straight to `Error` / `PendingInput` tasks, plus `close_task(id)` for closing any specific task cleanly.
+* **[`services/intent`](services/intent/src/lib.rs)** (`badger-intent`) — LLM-free probabilistic intent engine:
+  * Bilingual DE + EN cold-start seed vocabulary (e.g., *"möchte neue tabelle erstellen"*, *"create new spreadsheet"*, *"42 * 13"*).
+  * Typo tolerance (umlaut folding, prefix matching, bounded Levenshtein distance).
+  * Fixed-point integer scoring + per-user online learning (`UserIntentProfile`: token counts + bounded frecency).
+  * Confidence threshold with automatic `WebSearch` fallback (e.g., *"Rezept Pfannkuchen"*).
+  * Isolated `WebSearchBroker` boundary (`services/intent/src/web.rs`) with `FkWebSearchBroker` for offline simulation.
+* **[`apps/desktop-shell`](apps/desktop-shell/src/lib.rs)** (`badger-desktop-shell`) — Interactive prototype wired to `cargo xtask desktop`:
+  * `#![no_std]` `DesktopShell` state machine + VT100 renderer (`src/lib.rs`).
+  * Polished graphical UI (`src/gui.rs`, `src/gui_ui.html`) matching `desktop-conzept.jpeg` with zero external crates:
+    * **Visuals:** Calm Light (default) & Calm Dark theme toggle, frosted top-left status pill (clock, date, Wi-Fi/battery SVGs, conditional Attention chip), crisp SVG card chrome (`Split`, `Fullscreen`, `Close`, capability badge `Offline` / `Internet-Only`), non-dimming in-place Intent Search, and `?` shortcuts popover.
+    * **Home Screen:** Serene empty state with 4 quick-start intent cards (*New Spreadsheet*, *Write a Note*, *Calculator*, *Web Search*).
+    * **Interactive Apps (state preserved across task/layout switches):**
+      * **Calculator:** Safe recursive-descent live math evaluator + keypad.
+      * **Spreadsheet:** Editable cells with live row & grand totals, `+ Add Row`, and extra `Category` / `Notes` columns revealed automatically in **Fullscreen**.
+      * **Note:** Editable H1 title, word counter, `+ Heading` / `+ Bullet` helpers, expands smoothly in Fullscreen.
+      * **Background Tasks:** Real Rust state transitions — `Confirm & Continue` resolves `PendingInput` → `Done`, `Retry Connection` transitions `Error` → `InProgress`, `Advance Step` ticks progress.
+      * **System Settings:** Live Light/Dark theme switch, Rail mode selector, Privacy & Network Tier overview.
+    * **Unified `CapsLock` + Spatial `WASD` Navigation Mode:**
+      * Single uniform toggle key **`CapsLock`** everywhere (Search, App, Active Tasks, Text Editors, Spreadsheets) — `Space` always stays free for typing.
+      * **`A` / `D`** cycles cleanly across desktop regions (`Search ↔ App ↔ Active Tasks`) in NAV mode.
+      * **`W` / `S` + `Enter`** navigates and triggers inside each region (suggestions in Search, buttons/scroll in App, tasks in Active Tasks Rail).
+      * **`1`–`9`** corner index badges always sit cleanly in the **top-left corner** of each Active Task card (subtle normally, accent-blue in NAV mode) and jump directly to Task `#1`–`#9` from anywhere in NAV mode.
+      * Selecting a task via `Enter` / `1`–`9` / click moves focus directly into the opened App (`NAV · App` or `NAV · Editor`) instead of leaving focus in the right-side rail.
+
+---
+
+## 2. How to Run & Verify
+
+### Launch Graphical Desktop Prototype
+```bash
+cargo xtask desktop
+```
+Open **`http://127.0.0.1:7878`** in a browser (custom port: `cargo run -p badger-desktop-shell -- --port 8080`).
+
+* VT100 terminal mode: `cargo run -p badger-desktop-shell -- --tui`
+* Non-interactive VT100 snapshot: `cargo run -p badger-desktop-shell -- --demo`
+
+### Keyboard Controls (Unified `CapsLock` + Spatial `WASD` Model)
+* **`CapsLock`** (uniform toggle everywhere — Search, App, Active Tasks, Text Editors, Spreadsheets) → **Navigation / Command Mode** (press `CapsLock` again to return to typing; `Space` always stays free for typing):
+  * **Global in NAV Mode:**
+    * **`A` / `D`** — Switch region in a ring: **`Search` ↔ `App` ↔ `Active Tasks`**
+    * **`1`–`9`** — Jump directly to open task `#1`–`#9` (top-left corner index in the Active Tasks Rail) and move focus into the app
+  * **In Intent Search (`NAV · Search`):**
+    * **`W` / `S`** (or `↑` / `↓`) — Browse fuzzy-filtered suggestions (unnumbered)
+    * **`Enter`** — Run selected suggestion and move focus into the opened app
+    * **`Esc`** — Close Search
+  * **In Focused App (`NAV · App`):**
+    * **`W` / `S`** (or `↑` / `↓`) — Cycle through app buttons/controls (or scroll content)
+    * **`Enter`** — Trigger focused button
+    * **`F`** (Fullscreen), **`T`** (Split), **`E`** (Alert), **`R`** (Rail), **`Q`** (Close), **`P`** (Advance background progress), **`Space`** (Search)
+  * **In Active Tasks Rail (`NAV · Tasks`):**
+    * **`W` / `S`** (or `↑` / `↓`) + **`Enter`** — Browse tasks and open/focus the selected app
+    * **`F`**, **`T`**, **`E`**, **`R`**, **`Q`**, **`P`**, **`Space`** — Same 1-key desktop actions
+  * **In Text Editors, Calculator & Spreadsheet Cells (`NAV · Editor`):**
+    * **`W` / `A` / `S` / `D`** — 2D cursor (`↑` / `←` / `↓` / `→`) or editable table cell navigation without chords
+    * **`Tab`** — Jump focus directly to the Active Tasks Rail (`1`–`9` jumps directly to a task)
+* **Classic Fallback Shortcuts:** `Alt+W/A/S/D`, `Alt+Space` / `Ctrl+K` (Search), `F11` / `Alt+F` (Fullscreen), `?` (Shortcuts overview).
+
+### Run Tests & Policy Checks
+```bash
+cargo xtask policy
+cargo test -p badger-workspace -p badger-desktop-shell
+cargo clippy -p badger-abi -p badger-workspace -p badger-intent -p badger-desktop-shell --all-targets -- -D warnings
+```
+
+---
+
+## 3. Architectural & UX Decisions Locked In
+
+1. **No LLM required:** Probabilistic scoring + curated DE/EN seeds + local online feedback loop covers single-step intents locally and deterministically (`< 10 ms`, zero `NetCap`).
+2. **Strict Network Split:** `badger-intent` is always `Offline`. External queries only cross `WebSearchBroker` (`Internet-Only`) on explicit user confirmation.
+3. **Calm Focus Model:** Single-Focus default + 1-key Edge-to-Edge Fullscreen (for content-dense apps) + 1-key 50/50 Split + Right-Side Live Task Status Rail.
+4. **Chord-Free Left-Hand `WASD` Keyboard Model:** Unified **`CapsLock`** Navigation / Command Mode + spatial `WASD` (`A`/`D` across regions `Search ↔ App ↔ Active Tasks`, `W`/`S` + `Enter` inside regions, 2D `WASD` in editors/tables, global `1`–`9` task jump) keeps `Space` free for typing, keeps the right hand free for the mouse, and stays 100% uniform across the OS and all apps via the trusted Compositor.
+5. **Hardware-Blind Graphics Path:** UI state, layout, and pixel rendering live in `no_std` crates behind an abstract `Framebuffer` (`&mut [u32]` ARGB8888) + `InputEvent` interface. Simulate first on host, then plug into QEMU (`virtio-gpu` + `virtio-input`) or Raspberry Pi HDMI without changing UI code.
+
+---
+
+## 4. Next Steps (Where to Resume)
+
+- [ ] **Hardware-Blind `no_std` Pixel Compositor (`services/compositor`):** Render the finalized desktop design (gradient canvas, status pill, centered card / fullscreen / 2-slot split, right-side live status rail, `WASD` command bar) into an abstract `ARGB8888` `Framebuffer` trait with host simulation (`<canvas>` stream + pixel snapshot tests in `adapter-linux-sim`).
+- [ ] **Persist `UserIntentProfile` in `badger-store`:** Serialize learned token/frecency weights into the user's encrypted realm (`services/storage`) so learning survives restarts and is crypto-shredded on realm deletion.
+- [ ] **Declarative `IntentManifest` in `badger-loader`:** Let sandboxed apps declare supported intents + seed phrases in their `bundle/` manifest, and launch them via a least-privilege `IntentBroker`.
+- [ ] **Open-Task Switching in Intent Search:** Surface already-open tasks at the top of `badger-intent` suggestions (`Switch to: ...`) when the query matches an active task title.
+- [ ] **QEMU Graphical Bring-Up (`drivers/virtio-gpu` + `drivers/virtio-input`):** Wire the unmodified `services/compositor` + `badger-workspace` + `badger-intent` onto `adapter-aarch64` in QEMU `virt` with native `1× CapsLock` `WASD` navigation.

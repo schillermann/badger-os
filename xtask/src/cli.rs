@@ -4,9 +4,9 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use crate::cargo::{
-    ArtifactProfile, DebugProfile, HostSuite, KernelCompilation, LinuxShell, LinuxSimulation,
-    QualityGate, ReleaseProfile, RiscvKernelCompilation, WatchedBuild, WatchedRiscvBuild,
-    WorkspaceCheck,
+    ArtifactProfile, DebugProfile, HostSuite, KernelCompilation, LinuxDesktop, LinuxShell,
+    LinuxSimulation, QualityGate, ReleaseProfile, RiscvKernelCompilation, WatchedBuild,
+    WatchedRiscvBuild, WorkspaceCheck,
 };
 use crate::policy::WorkspacePolicyAudit;
 use crate::qemu::{QemuMachine, QemuRiscvMachine, QemuSmokeTest};
@@ -25,6 +25,7 @@ SUBCOMMANDS:
     run-riscv64   Build `adapter-riscv64` and boot it inside QEMU (`virt`, RV64GC/OpenSBI)
     sim           Run `badger-core` natively on Linux via `adapter-linux-sim`
     shell         Launch the interactive Badger OS shell natively on Linux via `adapter-linux-sim`
+    desktop       Launch the keyboard-first Classic PC desktop prototype (`badger-desktop-shell`)
     test          Run fmt, clippy, build policies, host tests, Linux sim, AArch64/RISC-V builds & QEMU smoke tests
     lint          Run formatting (`cargo fmt --check`), Clippy (`-D warnings`) & build policy audits
     policy        Verify build-time security policies (`#![forbid(unsafe_code)]`, `badger-dma`, `#![no_std]`)
@@ -169,6 +170,11 @@ impl<'a> CliTask<'a> {
             "shell" => AnnouncedTask::new(
                 "Launching interactive Badger OS shell via adapter-linux-sim (type 'exit' or Ctrl+D to quit)",
                 LinuxShell::new(self.workspace, profile),
+            )
+            .perform(),
+            "desktop" => AnnouncedTask::new(
+                "Launching Badger OS Intent-First Desktop prototype (Ctrl+Q to quit)",
+                LinuxDesktop::new(self.workspace, profile),
             )
             .perform(),
             "test" => TimedTask::new(

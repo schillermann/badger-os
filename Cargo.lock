@@ -79,6 +79,15 @@ name = "badger-core"
 version = "0.1.0"
 
 [[package]]
+name = "badger-desktop-shell"
+version = "0.1.0"
+dependencies = [
+ "badger-abi",
+ "badger-intent",
+ "badger-workspace",
+]
+
+[[package]]
 name = "badger-dma"
 version = "0.1.0"
 dependencies = [
@@ -117,6 +126,10 @@ dependencies = [
  "badger-dma",
  "badger-virtio",
 ]
+
+[[package]]
+name = "badger-intent"
+version = "0.1.0"
 
 [[package]]
 name = "badger-loader"
@@ -175,6 +188,13 @@ name = "badger-virtio"
 version = "0.1.0"
 dependencies = [
  "badger-dma",
+]
+
+[[package]]
+name = "badger-workspace"
+version = "0.1.0"
+dependencies = [
+ "badger-abi",
 ]
 
 [[package]]

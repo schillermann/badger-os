@@ -1,0 +1,6 @@
+[package]
+name = "badger-intent"
+version = "0.1.0"
+edition = "2021"
+description = "LLM-free probabilistic intent classifier with typo tolerance, online user learning, and isolated web fallback for Badger OS"
+license = "MIT"

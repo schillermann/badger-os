@@ -69,3 +69,15 @@ Prove both real-world board readiness and true ISA independence.
 - [x] Bring up Raspberry Pi support (Pi 3 / 4 / 5: GPIO, Mailbox, SD/DMA controller)
 - [x] Implement a second architecture adapter (`adapter-riscv64` on QEMU `virt`) running unmodified `badger-core`, `drivers/`, and `apps/`
 - [x] Add build/loader verification policies (e.g., enforcing `#![forbid(unsafe_code)]` for bus-master drivers on IOMMU-less boards)
+
+---
+
+## Phase 6: Classic PC Intent-First Desktop & Live Task Status Rail
+Deliver a beginner-friendly, 100% keyboard-operable desktop centered on user intents and live background task visibility (see [**DESKTOP_UI.md**](DESKTOP_UI.md)).
+
+- [x] Add zero-heap register-encoded `TaskStatus` IPC wire format in `badger-abi` (`Idle`, `InProgress { done, total }`, `PendingInput`, `Done`, `Error`)
+- [x] Build `badger-workspace` (`no_std`, `#![forbid(unsafe_code)]`): Single-Focus default, 1-key 50/50 2-Slot Split, right-side Live Task Status Rail (with auto-compact), and attention-jump navigation
+- [x] Build `badger-intent` (`no_std`, `#![forbid(unsafe_code)]`): LLM-free probabilistic intent engine with bilingual (DE/EN) cold-start seeds, typo tolerance, online user learning, confidence-threshold Web Search fallback, and isolated `WebSearchBroker` boundary
+- [x] Build interactive keyboard-first VT100 prototype (`apps/desktop-shell`, runnable via `cargo xtask desktop`)
+- [ ] Persist `UserIntentProfile` inside encrypted `badger-store` user realms & wire declarative `IntentManifest`s into `badger-loader`
+- [ ] Add graphical Framebuffer Compositor renderer reusing `badger-workspace` and `badger-intent` unchanged

@@ -153,8 +153,9 @@ Instead of a traditional overlapping window manager with manual resizing and sca
 +--------------------------------------------------+----------------------+
 ```
 
-### 5.1 Single-Focus Default + Optional 2-Slot Split
+### 5.1 Single-Focus Default + Fullscreen + Optional 2-Slot Split
 * **Single-Focus by Default:** Exactly **one** active task occupies the main workspace so the user's attention stays centered on what they are currently doing.
+* **1-Key Edge-to-Edge Fullscreen:** For content-dense apps that need maximum screen real estate (such as large spreadsheets, documents, or media/web views), a single shortcut (`F11` / `Alt+F`, or the card's Fullscreen button) expands the active task edge-to-edge across the entire display and automatically hides desktop chrome and the right-side rail. Pressing `Esc`, `Alt+F`, or `F11` returns immediately to Single-Focus and restores the previous rail state.
 * **1-Key 2-Slot Split (Maximum 2 Tasks):** For the rarer cases where side-by-side visibility genuinely reduces cognitive load—such as comparing two documents, checking an error log while editing, or following a recipe while writing a shopping list—a single keyboard shortcut toggles a clean **50/50 side-by-side split** with a second task. Pressing the toggle again returns immediately to Single-Focus.
 * **No Overlapping Windows:** Free-floating windows, manual drag-resizing, and complex multi-pane tiling trees are intentionally omitted to keep the mental model effortless for both beginners and keyboard-driven power users.
 
@@ -183,16 +184,25 @@ Because this status is structured and OS-native:
 
 ---
 
-## 6. Keyboard-First Interaction Model
+## 6. Keyboard-First & Left-Hand `WASD` Interaction Model
 
-To keep keyboard control effortless for beginners (rather than feeling like a power-user tiling window manager):
+Badger OS is designed so users can operate the entire desktop and every application **without chorded finger acrobatics**, keeping left-hand navigation (`W A S D`) natural alongside a right-hand mouse, while standard arrow keys (`↑ ↓ ← →`) always work in parallel for beginners:
 
-* **Small, Universal Key Set:**
-  * `Super` (or `Alt+Space`): Open/focus the Central Intent Surface from anywhere.
-  * `↑` / `↓` (and `Tab` / `Shift+Tab`): Move selection or UI focus linearly with a clear, high-contrast focus indicator.
-  * `Enter`: Activate the focused action or button.
-  * `Esc`: Step back, close an overlay, or cancel.
-  * `Alt+Tab` (or `Super+↑/↓` on the Status Rail): Switch instantly between open tasks.
-  * `Super+!` (or dedicated attention key): Jump directly to the next task in `Error` or `PendingInput` state.
-  * `Super+S` (1-Key Split Toggle): Place a second task side-by-side (50/50) or return to Single-Focus.
-* **Discoverable Hints:** Keycap hints (e.g., `[Enter]`, `[Esc]`, `[↑↓]`) appear subtly next to primary actions so beginners learn keyboard navigation naturally without memorizing shortcuts.
+### 6.1 One-Shot Command Mode (No Chords Required)
+* Outside text inputs, tapping **`Space`** (or **`1× CapsLock`** on native Badger OS) enters a brief, visually clear **Command / Navigation Mode**:
+  * **`1`–`9`**: Jump directly to open task `#1`–`#9` (numbers appear directly on the right-side Status Rail cards).
+  * **`W` / `S`** (or `↑` / `↓`) + **`Enter`**: Browse open tasks in the right-side Status Rail.
+  * **`Space`**: Open/focus the Central Intent Surface.
+  * **`F`**: Toggle edge-to-edge **Fullscreen** (`Esc` exits back to Single-Focus).
+  * **`T`**: Toggle 50/50 **2-Slot Split** (*Teilen*).
+  * **`E`**: Jump directly to the next **`Error`** or **`PendingInput`** task.
+  * **`R`**: Cycle the right-side Status Rail (`Expanded` / `Compact` / `Hidden`).
+  * **`Q`**: Close the focused task.
+* After a single desktop action key is pressed, Command Mode **automatically returns to normal input**—eliminating Vim-style mode errors.
+
+### 6.2 OS-Wide `WASD` Navigation (`1× CapsLock` Toggle)
+To keep navigation **100% uniform across every text editor, spreadsheet, search bar, and list** without apps needing custom modes, the trusted **Compositor** translates `W A S D` into standard navigation events (`↑ ← ↓ →`) whenever Navigation Mode is toggled on via **`1× CapsLock`**:
+* **Left hand:** `W` = `↑`, `A` = `←`, `S` = `↓`, `D` = `→` (right hand can stay comfortably on the mouse).
+* Pressing **`CapsLock`** again (or `Esc`) returns immediately to normal typing.
+* Standard arrow keys (`↑ ↓ ← →`), `Tab`/`Shift+Tab`, `Enter`, and `Esc` always work in parallel alongside mouse and touch.
+* **Discoverable Hints:** Keycap hints (e.g., `[Enter]`, `[Esc]`, `[Space]`) appear subtly next to primary actions so beginners learn keyboard navigation naturally without memorizing shortcuts.

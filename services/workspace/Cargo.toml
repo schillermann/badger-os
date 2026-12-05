@@ -1,0 +1,9 @@
+[package]
+name = "badger-workspace"
+version = "0.1.0"
+edition = "2021"
+description = "Single-Focus + 2-Slot Split workspace and right-side Live Task Status Rail for Badger OS"
+license = "MIT"
+
+[dependencies]
+badger-abi = { path = "../../abi" }

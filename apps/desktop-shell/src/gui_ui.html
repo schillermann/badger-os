@@ -1,0 +1,2226 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Badger OS — Intent-First Desktop</title>
+<style>
+  :root {
+    --bg-canvas: linear-gradient(122deg, #cbd1db 0%, #dcdde2 48%, #eee5d6 100%);
+    --text: #1c2230;
+    --text-soft: #5c6475;
+    --text-muted: #8a92a3;
+    --accent: #3b82f6;
+    --accent-hover: #2563eb;
+    --accent-soft: rgba(59, 130, 246, 0.11);
+    --pill-bg: rgba(255, 255, 255, 0.72);
+    --pill-border: rgba(255, 255, 255, 0.85);
+    --rail-bg: rgba(248, 246, 241, 0.90);
+    --rail-border: rgba(28, 34, 48, 0.07);
+    --card-bg: #ffffff;
+    --card-chrome-bg: #ffffff;
+    --card-subtle-bg: #f7f8fa;
+    --card-border: rgba(255, 255, 255, 0.92);
+    --border-soft: rgba(28, 34, 48, 0.08);
+    --border-strong: rgba(28, 34, 48, 0.13);
+    --hover-bg: rgba(28, 34, 48, 0.045);
+    --shadow-card: 0 18px 48px rgba(24, 30, 44, 0.09), 0 2px 10px rgba(24, 30, 44, 0.04);
+    --shadow-pill: 0 4px 16px rgba(24, 30, 44, 0.06);
+    --shadow-task: 0 2px 8px rgba(24, 30, 44, 0.04);
+    --ok: #1f9d68;
+    --ok-bg: #eef7f0;
+    --ok-border: #cde6d3;
+    --warn: #b7791f;
+    --warn-bg: #fdf6df;
+    --warn-border: #efd794;
+    --err: #cf3c3c;
+    --err-bg: #fdeeee;
+    --err-border: #f2c0c0;
+    --dot-empty: #c8cfd9;
+    --kbd-bg: rgba(28, 34, 48, 0.055);
+    --kbd-border: rgba(28, 34, 48, 0.10);
+    --radius: 16px;
+  }
+
+  [data-theme="dark"] {
+    --bg-canvas: linear-gradient(122deg, #141821 0%, #1b202c 52%, #242126 100%);
+    --text: #eef1f7;
+    --text-soft: #9aa3b5;
+    --text-muted: #6f788a;
+    --accent: #60a5fa;
+    --accent-hover: #3b82f6;
+    --accent-soft: rgba(96, 165, 250, 0.14);
+    --pill-bg: rgba(30, 35, 48, 0.78);
+    --pill-border: rgba(255, 255, 255, 0.10);
+    --rail-bg: rgba(24, 28, 38, 0.90);
+    --rail-border: rgba(255, 255, 255, 0.07);
+    --card-bg: #1e2330;
+    --card-chrome-bg: #1b202c;
+    --card-subtle-bg: #252b3b;
+    --card-border: rgba(255, 255, 255, 0.09);
+    --border-soft: rgba(255, 255, 255, 0.08);
+    --border-strong: rgba(255, 255, 255, 0.14);
+    --hover-bg: rgba(255, 255, 255, 0.06);
+    --shadow-card: 0 20px 52px rgba(0, 0, 0, 0.42), 0 2px 10px rgba(0, 0, 0, 0.25);
+    --shadow-pill: 0 4px 16px rgba(0, 0, 0, 0.28);
+    --shadow-task: 0 2px 8px rgba(0, 0, 0, 0.22);
+    --ok: #34d399;
+    --ok-bg: rgba(52, 211, 153, 0.11);
+    --ok-border: rgba(52, 211, 153, 0.24);
+    --warn: #fbbf24;
+    --warn-bg: rgba(251, 191, 36, 0.11);
+    --warn-border: rgba(251, 191, 36, 0.26);
+    --err: #f87171;
+    --err-bg: rgba(248, 113, 113, 0.11);
+    --err-border: rgba(248, 113, 113, 0.26);
+    --dot-empty: #475066;
+    --kbd-bg: rgba(255, 255, 255, 0.07);
+    --kbd-border: rgba(255, 255, 255, 0.12);
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    height: 100%;
+    color: var(--text);
+    font-family: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    font-size: 14px;
+    line-height: 1.5;
+    overflow: hidden;
+    user-select: none;
+    background: var(--bg-canvas);
+    transition: background 220ms ease, color 180ms ease;
+  }
+
+  .desktop {
+    display: flex;
+    height: 100vh;
+    width: 100vw;
+    position: relative;
+  }
+
+  /* Left/Center Airy Canvas */
+  .canvas {
+    flex: 1;
+    min-width: 0;
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 66px 38px 54px 38px;
+    gap: 18px;
+    transition: padding 180ms ease, gap 180ms ease;
+  }
+
+  /* Floating Top-Left Status Pill (faithful to desktop-conzept.jpeg) */
+  .status-pill {
+    position: absolute;
+    top: 16px;
+    left: 20px;
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    padding: 7px 14px;
+    border-radius: 12px;
+    background: var(--pill-bg);
+    backdrop-filter: blur(14px);
+    border: 1px solid var(--pill-border);
+    box-shadow: var(--shadow-pill);
+    font-size: 12.5px;
+    color: var(--text);
+    z-index: 10;
+  }
+  .clock {
+    font-weight: 600;
+    font-size: 15px;
+    letter-spacing: -0.02em;
+    font-variant-numeric: tabular-nums;
+  }
+  .date {
+    font-size: 10.5px;
+    line-height: 1.18;
+    color: var(--text-soft);
+    text-transform: uppercase;
+    letter-spacing: 0.02em;
+  }
+  .pill-icons {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--text-soft);
+    padding-left: 4px;
+  }
+  .pill-sep { width: 1px; height: 16px; background: var(--border-soft); }
+  .alert-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 9px;
+    border-radius: 999px;
+    background: var(--warn-bg);
+    border: 1px solid var(--warn-border);
+    color: var(--warn);
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: transform 100ms ease;
+  }
+  .alert-chip:hover { transform: translateY(-1px); }
+
+  /* Persistent Top-of-Workspace Intent Search Bar (never dims the background!) */
+  .search-bar-shell {
+    width: 100%;
+    max-width: 720px;
+    background: var(--pill-bg);
+    backdrop-filter: blur(16px);
+    border: 1px solid var(--pill-border);
+    border-radius: 14px;
+    box-shadow: var(--shadow-pill);
+    padding: 11px 16px;
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    transition: box-shadow 150ms ease, border-color 150ms ease, background 150ms ease, max-width 180ms ease;
+  }
+  .search-bar-shell.focused {
+    background: var(--card-bg);
+    border-color: rgba(59, 130, 246, 0.45);
+    box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.13), var(--shadow-card);
+  }
+  .search-icon {
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+  }
+  .intent-input {
+    flex: 1;
+    min-width: 0;
+    background: transparent;
+    border: none;
+    outline: none;
+    color: var(--text);
+    font-size: 15.5px;
+    font-weight: 500;
+    letter-spacing: -0.01em;
+  }
+  .intent-input::placeholder { color: var(--text-muted); font-weight: 400; }
+
+  /* Home Greeting Header (shown only on Home / Empty state) */
+  .home-header {
+    text-align: center;
+    margin-top: 22px;
+    margin-bottom: 4px;
+  }
+  .home-title {
+    font-size: 28px;
+    font-weight: 600;
+    letter-spacing: -0.025em;
+    color: var(--text);
+  }
+  .home-sub {
+    margin-top: 4px;
+    font-size: 13.5px;
+    color: var(--text-soft);
+  }
+
+  /* In-Place Suggestions View (replaces the app card while searching — zero backdrop dim!) */
+  .search-results-card {
+    width: 100%;
+    max-width: 720px;
+    background: var(--card-bg);
+    border: 1px solid var(--card-border);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow-card);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+  .suggestions {
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .suggestion {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 11px 14px;
+    border-radius: 11px;
+    cursor: pointer;
+    border: 1px solid transparent;
+    transition: background 100ms ease, border-color 100ms ease;
+  }
+  .suggestion:hover { background: var(--hover-bg); }
+  .suggestion.selected {
+    background: var(--accent-soft);
+    border-color: rgba(59, 130, 246, 0.28);
+  }
+  .sug-left { display: flex; align-items: center; gap: 12px; }
+  .sug-title { font-weight: 600; font-size: 14px; color: var(--text); }
+  .sug-cat { font-size: 11.5px; color: var(--text-soft); }
+  .sug-right { display: flex; align-items: center; gap: 8px; }
+  .conf-bar {
+    width: 46px; height: 5px; border-radius: 99px;
+    background: var(--border-soft); overflow: hidden;
+  }
+  .conf-fill { height: 100%; background: var(--accent); border-radius: 99px; }
+  .conf-num { font-size: 11.5px; color: var(--text-soft); width: 32px; text-align: right; font-variant-numeric: tabular-nums; }
+  .search-footer {
+    padding: 10px 16px;
+    background: var(--card-subtle-bg);
+    border-top: 1px solid var(--border-soft);
+    font-size: 11.5px;
+    color: var(--text-soft);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+  }
+
+  /* Quick-Start Cards on Home State */
+  .quick-grid {
+    width: 100%;
+    max-width: 720px;
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 12px;
+    margin-top: 6px;
+  }
+  .quick-card {
+    background: var(--pill-bg);
+    backdrop-filter: blur(12px);
+    border: 1px solid var(--pill-border);
+    border-radius: 14px;
+    padding: 14px 14px 13px;
+    text-align: left;
+    cursor: pointer;
+    color: var(--text);
+    box-shadow: var(--shadow-task);
+    transition: transform 110ms ease, box-shadow 130ms ease, background 130ms ease;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .quick-card:hover {
+    transform: translateY(-2px);
+    background: var(--card-bg);
+    box-shadow: var(--shadow-pill);
+  }
+  .quick-icon {
+    width: 28px; height: 28px;
+    border-radius: 8px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .quick-name { font-weight: 600; font-size: 13px; }
+  .quick-hint { font-size: 11.5px; color: var(--text-soft); }
+
+  /* Active App Stage (shown cleanly BELOW the search bar once confirmed) */
+  .stage {
+    width: 100%;
+    max-width: 760px;
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    gap: 18px;
+    transition: max-width 180ms ease;
+  }
+  .stage.split {
+    max-width: 1160px;
+  }
+
+  /* Edge-to-Edge Fullscreen Mode for Content-Dense Apps */
+  .desktop.fullscreen .canvas {
+    padding: 0;
+    gap: 0;
+  }
+  .desktop.fullscreen .status-pill,
+  .desktop.fullscreen .search-bar-shell,
+  .desktop.fullscreen .bottom-hints,
+  .desktop.fullscreen .home-header,
+  .desktop.fullscreen .quick-grid {
+    display: none;
+  }
+  .desktop.fullscreen .stage {
+    max-width: none;
+    width: 100%;
+    height: 100%;
+  }
+  .desktop.fullscreen .card {
+    border-radius: 0;
+    border: none;
+    box-shadow: none;
+  }
+  .desktop.fullscreen .card.focused {
+    box-shadow: none;
+  }
+  .desktop.fullscreen .card-chrome {
+    padding: 10px 22px;
+    background: var(--card-subtle-bg);
+  }
+  .desktop.fullscreen .card-body {
+    padding: 26px 36px;
+  }
+  .desktop.fullscreen .note-area {
+    min-height: calc(100vh - 260px);
+  }
+  .desktop.fullscreen .fs-only {
+    display: table-cell;
+  }
+  .fs-only {
+    display: none;
+  }
+
+  /* Unified CapsLock Navigation / Command Mode */
+  .desktop.nav-desktop .rail.hidden {
+    width: 306px;
+    padding: 16px;
+    border-left: 1px solid var(--rail-border);
+  }
+  .search-bar-shell.nav-mode {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.22), var(--shadow-card);
+  }
+  .nav-mode-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--accent);
+    color: #ffffff;
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    flex-shrink: 0;
+  }
+  .desktop.nav-active .note-area:focus,
+  .desktop.nav-active .calc-input:focus,
+  .desktop.nav-active .note-title-input:focus {
+    box-shadow: 0 0 0 2.5px rgba(59, 130, 246, 0.28);
+  }
+  .command-bar {
+    position: absolute;
+    bottom: 14px;
+    left: 50%;
+    transform: translateX(-50%);
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 8px;
+    padding: 8px 16px;
+    border-radius: 999px;
+    background: var(--card-bg);
+    border: 1.5px solid var(--accent);
+    box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.14), var(--shadow-card);
+    font-size: 12px;
+    color: var(--text);
+    z-index: 25;
+    max-width: calc(100% - 32px);
+  }
+  .cmd-pill-label {
+    font-weight: 700;
+    font-size: 11px;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--accent);
+    padding-right: 4px;
+  }
+  .tc-num {
+    position: absolute;
+    top: 0;
+    left: 0;
+    min-width: 20px;
+    height: 18px;
+    padding: 0 6px;
+    border-radius: 12px 0 8px 0;
+    background: var(--kbd-bg);
+    border-right: 1px solid var(--kbd-border);
+    border-bottom: 1px solid var(--kbd-border);
+    color: var(--text-soft);
+    font-size: 10.5px;
+    font-weight: 700;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    line-height: 1;
+    transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+  }
+  .desktop.nav-active .tc-num {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #ffffff;
+  }
+  .task-card.cmd-selected {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2.5px rgba(59, 130, 246, 0.32), var(--shadow-task);
+    transform: translateY(-1px);
+  }
+
+  .card {
+    flex: 1;
+    min-width: 0;
+    background: var(--card-bg);
+    border-radius: var(--radius);
+    border: 1px solid var(--card-border);
+    box-shadow: var(--shadow-card);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    transition: box-shadow 150ms ease, border-radius 150ms ease;
+  }
+  .card:focus { outline: none; }
+  .card.focused {
+    box-shadow: 0 0 0 1.5px rgba(59, 130, 246, 0.24), var(--shadow-card);
+  }
+  .card-chrome {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 11px 16px;
+    background: var(--card-chrome-bg);
+    border-bottom: 1px solid var(--border-soft);
+    gap: 10px;
+  }
+  .card-chrome-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+  .dots-deco { display: inline-flex; gap: 6px; flex-shrink: 0; }
+  .dots-deco span { width: 8px; height: 8px; border-radius: 50%; background: var(--dot-empty); }
+  .chrome-title {
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--text-soft);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .net-badge {
+    font-size: 10.5px;
+    font-weight: 500;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: var(--card-subtle-bg);
+    border: 1px solid var(--border-soft);
+    color: var(--text-soft);
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+  .net-badge.net-internet {
+    background: var(--accent-soft);
+    border-color: rgba(59, 130, 246, 0.25);
+    color: var(--accent);
+  }
+  .card-tools { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
+  .icon-btn {
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    cursor: pointer;
+    padding: 5px 7px;
+    border-radius: 8px;
+    font-size: 12px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    transition: background 100ms ease, color 100ms ease;
+  }
+  .icon-btn:hover { background: var(--hover-bg); color: var(--text); }
+  .icon-btn.active-tool { background: var(--accent-soft); color: var(--accent); font-weight: 500; }
+
+  .card-body {
+    flex: 1;
+    padding: 24px 28px;
+    overflow-y: auto;
+    user-select: text;
+  }
+  .doc-h1 {
+    font-size: 21px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    margin-bottom: 4px;
+    color: var(--text);
+  }
+  .doc-sub {
+    font-size: 12.5px;
+    color: var(--text-soft);
+    margin-bottom: 18px;
+  }
+
+  /* Subtle Bottom Keyboard Hints */
+  .bottom-hints {
+    position: absolute;
+    bottom: 14px;
+    left: 50%;
+    transform: translateX(-50%);
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 5px 10px;
+    border-radius: 999px;
+    background: var(--pill-bg);
+    backdrop-filter: blur(12px);
+    border: 1px solid var(--pill-border);
+    box-shadow: var(--shadow-pill);
+    font-size: 11.5px;
+    color: var(--text-soft);
+    z-index: 8;
+  }
+  .hint-chip {
+    border: none; background: transparent; color: var(--text-soft);
+    cursor: pointer; font: inherit; display: inline-flex; align-items: center; gap: 5px;
+    padding: 3px 7px; border-radius: 999px;
+    transition: background 100ms ease, color 100ms ease;
+  }
+  .hint-chip:hover { background: var(--hover-bg); color: var(--text); }
+
+  /* Floating Keyboard Shortcuts Popover (Non-dimming!) */
+  .shortcuts-popover {
+    position: absolute;
+    bottom: 56px;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 440px;
+    max-width: calc(100% - 40px);
+    background: var(--card-bg);
+    border: 1px solid var(--card-border);
+    border-radius: 14px;
+    box-shadow: var(--shadow-card);
+    padding: 16px 18px;
+    z-index: 20;
+  }
+  .shortcuts-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 10px;
+    font-weight: 600;
+    font-size: 13px;
+  }
+  .shortcut-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 5px 0;
+    font-size: 12.5px;
+    color: var(--text-soft);
+    border-bottom: 1px solid var(--border-soft);
+  }
+  .shortcut-row:last-child { border-bottom: none; }
+
+  kbd {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10.5px;
+    padding: 2px 6px;
+    border-radius: 5px;
+    background: var(--kbd-bg);
+    border: 1px solid var(--kbd-border);
+    color: var(--text);
+  }
+
+  /* Right-Side Live Task Status Rail */
+  .rail {
+    width: 306px;
+    flex-shrink: 0;
+    background: var(--rail-bg);
+    backdrop-filter: blur(18px);
+    border-left: 1px solid var(--rail-border);
+    display: flex;
+    flex-direction: column;
+    padding: 16px 16px 16px 16px;
+    transition: width 170ms ease, padding 170ms ease;
+    overflow: hidden;
+  }
+  .rail.compact { width: 72px; padding: 16px 10px; }
+  .rail.hidden { width: 0; padding: 0; border-left: none; }
+
+  .rail-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 14px;
+    min-height: 28px;
+  }
+  .rail-heading {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    color: var(--text-soft);
+    text-transform: uppercase;
+  }
+  .rail-top-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+  }
+  .gear-btn {
+    border: none;
+    background: transparent;
+    color: var(--text-soft);
+    cursor: pointer;
+    width: 28px; height: 28px;
+    border-radius: 8px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: background 100ms ease, color 100ms ease;
+  }
+  .gear-btn:hover { background: var(--hover-bg); color: var(--text); }
+
+  .rail-list {
+    flex: 1;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding-right: 2px;
+  }
+
+  .task-card {
+    position: relative;
+    width: 100%;
+    text-align: left;
+    padding: 20px 14px 12px 14px;
+    border-radius: 13px;
+    background: var(--card-bg);
+    border: 1px solid var(--border-soft);
+    box-shadow: var(--shadow-task);
+    cursor: pointer;
+    overflow: hidden;
+    transition: transform 100ms ease, box-shadow 120ms ease, border-color 120ms ease;
+    color: var(--text);
+  }
+  .task-card:hover {
+    transform: translateY(-1px);
+    box-shadow: 0 6px 16px rgba(24, 30, 44, 0.08);
+  }
+  .task-card.st-done { background: var(--ok-bg); border-color: var(--ok-border); }
+  .task-card.st-pending { background: var(--warn-bg); border-color: var(--warn-border); }
+  .task-card.st-error { background: var(--err-bg); border-color: var(--err-border); }
+  .task-card.active {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.18), var(--shadow-task);
+  }
+
+  .tc-head { display: flex; align-items: center; gap: 9px; font-weight: 600; font-size: 13.5px; padding-right: 18px; }
+  .tc-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tc-close {
+    position: absolute;
+    top: 10px;
+    right: 10px;
+    width: 20px;
+    height: 20px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-muted);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    opacity: 0;
+    transition: opacity 120ms ease, background 100ms ease, color 100ms ease;
+  }
+  .task-card:hover .tc-close { opacity: 1; }
+  .tc-close:hover { background: var(--hover-bg); color: var(--text); }
+
+  .tc-badge {
+    width: 22px; height: 22px;
+    border-radius: 7px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    background: var(--hover-bg);
+  }
+  .tc-badge.b-progress { background: rgba(31, 157, 104, 0.14); color: var(--ok); }
+  .tc-badge.b-done { background: rgba(31, 157, 104, 0.16); color: var(--ok); }
+  .tc-badge.b-pending { background: rgba(183, 121, 31, 0.16); color: var(--warn); }
+  .tc-badge.b-error { background: rgba(207, 60, 60, 0.16); color: var(--err); }
+  .tc-badge.b-idle { background: var(--hover-bg); color: var(--text-soft); }
+
+  .tc-foot {
+    margin-top: 8px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--text-soft);
+  }
+  .progress-dots { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
+  .pdot { width: 8px; height: 8px; border-radius: 50%; border: 1.5px solid var(--dot-empty); background: transparent; }
+  .pdot.filled { background: var(--accent); border-color: var(--accent); }
+  .pdot.done { background: var(--ok); border-color: var(--ok); }
+  .pdot.warn { background: var(--warn); border-color: var(--warn); }
+  .pdot.err { background: var(--err); border-color: var(--err); }
+
+  .rail.compact .rail-heading,
+  .rail.compact .tc-title,
+  .rail.compact .tc-foot,
+  .rail.compact .tc-close,
+  .rail.compact .rail-footer { display: none; }
+  .rail.compact .task-card { padding: 14px 0 8px 0; display: flex; justify-content: center; }
+  .rail.compact .tc-num { min-width: 16px; height: 15px; font-size: 9.5px; padding: 0 4px; }
+  .rail.compact .tc-head { padding-right: 0; }
+
+  .rail-footer {
+    margin-top: 12px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border-soft);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+  .rail-notice-text {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* Inside-Card Interactive Widgets */
+  .sheet-wrap { overflow-x: auto; }
+  .sheet {
+    width: 100%;
+    border-collapse: collapse;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 13px;
+  }
+  .sheet th, .sheet td { border: 1px solid var(--border-soft); padding: 9px 11px; text-align: left; }
+  .sheet th { background: var(--card-subtle-bg); color: var(--text-soft); font-weight: 600; font-family: inherit; font-size: 12px; }
+  .sheet td[contenteditable="true"]:focus { outline: 2px solid var(--accent); background: var(--accent-soft); }
+  .sheet tfoot td { background: var(--card-subtle-bg); font-weight: 700; }
+  .num-cell { text-align: right !important; font-variant-numeric: tabular-nums; }
+
+  .calc-display {
+    background: var(--card-subtle-bg);
+    border: 1px solid var(--border-soft);
+    border-radius: 12px;
+    padding: 16px 18px;
+    margin-bottom: 14px;
+  }
+  .calc-input {
+    width: 100%;
+    background: transparent;
+    border: none;
+    outline: none;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 18px;
+    color: var(--text);
+  }
+  .calc-result {
+    margin-top: 6px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 28px;
+    font-weight: 700;
+    color: var(--accent);
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+  }
+  .calc-pad {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 8px;
+    max-width: 340px;
+  }
+  .calc-key {
+    padding: 11px;
+    border-radius: 10px;
+    border: 1px solid var(--border-soft);
+    background: var(--card-subtle-bg);
+    color: var(--text);
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .calc-key:hover { background: var(--hover-bg); }
+  .calc-key.op { background: var(--accent-soft); color: var(--accent); border-color: rgba(59,130,246,0.2); }
+
+  .note-title-input {
+    width: 100%;
+    background: transparent;
+    border: none;
+    outline: none;
+    font-size: 22px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: var(--text);
+    margin-bottom: 6px;
+  }
+  .note-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 10px;
+    gap: 8px;
+  }
+  .note-area {
+    width: 100%;
+    min-height: 230px;
+    background: var(--card-subtle-bg);
+    border: 1px solid var(--border-soft);
+    border-radius: 12px;
+    padding: 15px 16px;
+    color: var(--text);
+    font: inherit;
+    line-height: 1.65;
+    resize: vertical;
+    outline: none;
+  }
+  .note-area:focus { border-color: var(--accent); background: var(--card-bg); }
+
+  .result-card {
+    padding: 14px 16px;
+    border: 1px solid var(--border-soft);
+    border-radius: 12px;
+    background: var(--card-subtle-bg);
+    margin-bottom: 12px;
+  }
+  .result-title { font-weight: 600; color: var(--accent); margin-bottom: 2px; }
+  .result-source { font-size: 11.5px; color: var(--ok); margin-bottom: 5px; font-weight: 500; }
+  .result-snippet { font-size: 13px; color: var(--text-soft); }
+
+  .progress-track {
+    width: 100%;
+    height: 8px;
+    border-radius: 99px;
+    background: var(--border-soft);
+    overflow: hidden;
+    margin: 12px 0 8px;
+  }
+  .progress-fill {
+    height: 100%;
+    border-radius: 99px;
+    background: var(--accent);
+    transition: width 220ms ease;
+  }
+
+  .btn-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 14px;
+  }
+  .action-btn {
+    padding: 8px 14px;
+    border-radius: 9px;
+    border: 1px solid var(--border-strong);
+    background: var(--card-subtle-bg);
+    color: var(--text);
+    cursor: pointer;
+    font: inherit;
+    font-size: 12.5px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    transition: background 100ms ease, border-color 100ms ease;
+  }
+  .action-btn:hover { background: var(--hover-bg); }
+  .action-btn:focus {
+    outline: none;
+    box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.35);
+    border-color: var(--accent);
+  }
+  .action-btn.primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #ffffff;
+  }
+  .action-btn.primary:hover { background: var(--accent-hover); }
+  .action-btn.primary:focus {
+    outline: none;
+    box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.42);
+  }
+  .action-btn.active-seg {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  .settings-section {
+    padding: 15px 16px;
+    border: 1px solid var(--border-soft);
+    border-radius: 12px;
+    background: var(--card-subtle-bg);
+    margin-bottom: 12px;
+  }
+  .settings-title { font-weight: 600; font-size: 13.5px; margin-bottom: 4px; }
+  .settings-desc { font-size: 12px; color: var(--text-soft); margin-bottom: 10px; }
+  .seg-group { display: inline-flex; gap: 6px; flex-wrap: wrap; }
+
+  .sec-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 16px;
+    font-size: 11.5px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: var(--card-subtle-bg);
+    border: 1px solid var(--border-soft);
+    color: var(--text-soft);
+  }
+  .hidden-el { display: none !important; }
+</style>
+</head>
+<body>
+<div class="desktop" id="desktop">
+  <section class="canvas">
+    <!-- Floating Top-Left Status Pill (calm, minimal — matching desktop-conzept.jpeg) -->
+    <div class="status-pill">
+      <span class="clock" id="clock">09:47</span>
+      <span class="date" id="date">DEC 05<br>SAT</span>
+      <span class="pill-icons" title="Badger OS Network Policy: Offline by Default · LAN & Internet Isolated">
+        <!-- Wi-Fi SVG -->
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg>
+        <!-- Battery SVG -->
+        <svg width="16" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="7" width="16" height="10" rx="2"/><line x1="22" y1="11" x2="22" y2="13"/><rect x="4.5" y="9.5" width="9" height="5" rx="1" fill="currentColor" stroke="none"/></svg>
+      </span>
+      <span class="pill-sep hidden-el" id="alert-sep"></span>
+      <button class="alert-chip hidden-el" id="alert-chip" onclick="sendKey('JumpAttention')" title="Jump to next Error or Pending task (Alt+A)">
+        0 Attention
+      </button>
+    </div>
+
+    <!-- Calm Home Greeting (shown only when no tasks are open) -->
+    <div class="home-header hidden-el" id="home-header">
+      <div class="home-title">What would you like to do?</div>
+      <div class="home-sub">Type any task, calculation, or question — Badger OS handles the rest locally.</div>
+    </div>
+
+    <!-- Persistent Search Bar cleanly ABOVE the active app (zero dimming overlay) -->
+    <div class="search-bar-shell" id="search-bar-shell">
+      <span class="search-icon">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+      </span>
+      <input id="intent-input" class="intent-input" type="text" autocomplete="off"
+             placeholder="What would you like to do? (e.g. 'neue tabelle erstellen', '42 * 13', 'Rezept Pfannkuchen')">
+      <span class="nav-mode-pill hidden-el" id="search-nav-pill">NAV · W/S</span>
+      <kbd id="search-kbd-hint">Alt+Space</kbd>
+    </div>
+
+    <!-- In-Place Intent Suggestions (shown INSTEAD of the app card while searching) -->
+    <div class="search-results-card" id="search-results-card">
+      <div class="suggestions" id="suggestions"></div>
+      <div class="search-footer">
+        <span><kbd>CapsLock</kbd> W/S Nav &nbsp; <kbd>↑</kbd><kbd>↓</kbd> Choose &nbsp; <kbd>Enter</kbd> Run &nbsp; <kbd>Esc</kbd> Back</span>
+        <span id="learned-label">Offline Probabilistic Engine · Learned: 0</span>
+      </div>
+    </div>
+
+    <!-- Beginner-Friendly Quick-Start Intents (shown on empty Home screen) -->
+    <div class="quick-grid hidden-el" id="quick-grid">
+      <button class="quick-card" onclick="runQuickIntent('neue tabelle erstellen')">
+        <span class="quick-icon">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/><line x1="3" y1="15" x2="21" y2="15"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
+        </span>
+        <span class="quick-name">New Spreadsheet</span>
+        <span class="quick-hint">Tables & live sums</span>
+      </button>
+      <button class="quick-card" onclick="runQuickIntent('neue notiz schreiben')">
+        <span class="quick-icon">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>
+        </span>
+        <span class="quick-name">Write a Note</span>
+        <span class="quick-hint">Encrypted local doc</span>
+      </button>
+      <button class="quick-card" onclick="runQuickIntent('42 * 13')">
+        <span class="quick-icon">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="2" width="16" height="20" rx="2"/><line x1="8" y1="6" x2="16" y2="6"/><line x1="8" y1="12" x2="10" y2="12"/><line x1="14" y1="12" x2="16" y2="12"/><line x1="8" y1="16" x2="10" y2="16"/><line x1="14" y1="16" x2="16" y2="16"/></svg>
+        </span>
+        <span class="quick-name">Calculator</span>
+        <span class="quick-hint">Try “42 * 13”</span>
+      </button>
+      <button class="quick-card" onclick="runQuickIntent('Rezept Pfannkuchen')">
+        <span class="quick-icon">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+        </span>
+        <span class="quick-name">Web Search</span>
+        <span class="quick-hint">Isolated Internet-Only</span>
+      </button>
+    </div>
+
+    <!-- Active App Stage (shown cleanly BELOW the search bar when not searching) -->
+    <div class="stage" id="stage"></div>
+
+    <!-- Floating Keyboard Shortcuts Cheat Sheet (toggled via ?) -->
+    <div class="shortcuts-popover hidden-el" id="shortcuts-popover">
+      <div class="shortcuts-head">
+        <span>Keyboard Controls (Unified CapsLock · WASD)</span>
+        <button class="icon-btn" onclick="toggleShortcuts(false)" title="Close">✕</button>
+      </div>
+      <div class="shortcut-row"><span>Toggle Nav / Command Mode (everywhere!)</span><span><kbd>CapsLock</kbd></span></div>
+      <div class="shortcut-row"><span>Switch Region: Search ↔ App ↔ Active Tasks</span><span><kbd>A</kbd> / <kbd>D</kbd></span></div>
+      <div class="shortcut-row"><span>Jump Directly to Active Task #1–9 (in NAV)</span><span><kbd>1</kbd>–<kbd>9</kbd></span></div>
+      <div class="shortcut-row"><span>Inside Search / App / Tasks: Browse & Trigger</span><span><kbd>W</kbd>/<kbd>S</kbd> + <kbd>Enter</kbd></span></div>
+      <div class="shortcut-row"><span>In Text Editors & Cells: Move Cursor</span><span><kbd>W</kbd>/<kbd>A</kbd>/<kbd>S</kbd>/<kbd>D</kbd> (no chords!)</span></div>
+      <div class="shortcut-row"><span>From Editor to Active Tasks Rail (in NAV)</span><span><kbd>Tab</kbd></span></div>
+      <div class="shortcut-row"><span>Open / Focus Intent Search</span><span><kbd>CapsLock</kbd> → <kbd>Space</kbd> / <kbd>Alt+Space</kbd></span></div>
+      <div class="shortcut-row"><span>Toggle Fullscreen (edge-to-edge)</span><span><kbd>CapsLock</kbd> → <kbd>F</kbd> / <kbd>F11</kbd></span></div>
+      <div class="shortcut-row"><span>Toggle 50/50 2-Slot Split</span><span><kbd>CapsLock</kbd> → <kbd>T</kbd></span></div>
+      <div class="shortcut-row"><span>Jump to Error or Pending Task</span><span><kbd>CapsLock</kbd> → <kbd>E</kbd></span></div>
+      <div class="shortcut-row"><span>Cycle Right Status Rail</span><span><kbd>CapsLock</kbd> → <kbd>R</kbd></span></div>
+      <div class="shortcut-row"><span>Close Focused Task</span><span><kbd>CapsLock</kbd> → <kbd>Q</kbd></span></div>
+    </div>
+
+    <!-- Unified Navigation / Command Mode Bar (toggled via CapsLock everywhere) -->
+    <div class="command-bar hidden-el" id="command-bar"></div>
+
+    <!-- Whisper-Quiet Bottom Keyboard Hints -->
+    <div class="bottom-hints" id="bottom-hints">
+      <button class="hint-chip" onclick="setNavMode(!navMode)" title="Toggle unified WASD Navigation / Command Mode everywhere"><kbd>CapsLock</kbd> Nav Mode</button>
+      <button class="hint-chip" onclick="sendKey('ToggleIntent')"><kbd>Alt+Space</kbd> Search</button>
+      <button class="hint-chip" onclick="sendKey('ToggleFullscreen')"><kbd>F</kbd> Fullscreen</button>
+      <button class="hint-chip" onclick="sendKey('ToggleSplit')"><kbd>T</kbd> Split</button>
+      <button class="hint-chip" onclick="toggleShortcuts()" title="All Keyboard Shortcuts"><kbd>?</kbd></button>
+    </div>
+  </section>
+
+  <!-- Right-Side Live Task Status Rail (always crisp, never dimmed) -->
+  <aside class="rail" id="rail">
+    <div class="rail-top">
+      <span class="rail-heading">Active Tasks</span>
+      <div class="rail-top-actions">
+        <button class="gear-btn" onclick="openSettings()" title="System Settings">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        </button>
+      </div>
+    </div>
+    <div class="rail-list" id="rail-list"></div>
+    <div class="rail-footer">
+      <span class="rail-notice-text" id="rail-notice">Ready</span>
+      <kbd>Alt+R</kbd>
+    </div>
+  </aside>
+</div>
+
+<script>
+let state = null;
+let shortcutsOpen = false;
+let navMode = false;
+let railNavFocused = false;
+let commandRailIdx = 0;
+const appState = {}; // Local interactive widget state keyed by task.id
+
+const desktopEl = document.getElementById('desktop');
+const inputEl = document.getElementById('intent-input');
+const searchShellEl = document.getElementById('search-bar-shell');
+const searchNavPillEl = document.getElementById('search-nav-pill');
+const searchKbdHintEl = document.getElementById('search-kbd-hint');
+const searchResultsEl = document.getElementById('search-results-card');
+const stageEl = document.getElementById('stage');
+const homeHeaderEl = document.getElementById('home-header');
+const quickGridEl = document.getElementById('quick-grid');
+const shortcutsEl = document.getElementById('shortcuts-popover');
+const commandBarEl = document.getElementById('command-bar');
+const bottomHintsEl = document.getElementById('bottom-hints');
+
+// Theme persistence (Calm Light default matching desktop-conzept.jpeg)
+function applyTheme(theme) {
+  const next = theme === 'dark' ? 'dark' : 'light';
+  document.documentElement.setAttribute('data-theme', next);
+  try { localStorage.setItem('badger-theme', next); } catch (_) {}
+  if (state) render();
+}
+try {
+  const saved = localStorage.getItem('badger-theme');
+  if (saved === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+} catch (_) {}
+
+function currentTheme() {
+  return document.documentElement.getAttribute('data-theme') || 'light';
+}
+
+function isEditableElement(el) {
+  return Boolean(el && (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT' || el.isContentEditable));
+}
+
+function currentNavContext() {
+  if (state && state.intent_open) return 'search';
+  const active = document.activeElement;
+  if (isEditableElement(active) && active !== inputEl) return 'editor';
+  if (railNavFocused) return 'rail';
+  if (state && state.tasks.length > 0 && state.focused_id != null) return 'app';
+  return 'rail';
+}
+
+function toggleShortcuts(force) {
+  shortcutsOpen = typeof force === 'boolean' ? force : !shortcutsOpen;
+  if (shortcutsOpen) navMode = false;
+  shortcutsEl.classList.toggle('hidden-el', !shortcutsOpen);
+  if (state) updateNavUI();
+}
+
+function setNavMode(on) {
+  navMode = Boolean(on);
+  if (navMode) {
+    shortcutsOpen = false;
+    shortcutsEl.classList.add('hidden-el');
+    const active = document.activeElement;
+    const inStage = Boolean(active && active.closest('.stage'));
+    const inSearch = Boolean(state && state.intent_open);
+    railNavFocused = !inStage && !inSearch;
+    if (state && state.tasks.length > 0) {
+      const idx = state.tasks.findIndex(t => t.id === state.focused_id);
+      commandRailIdx = idx >= 0 ? idx : 0;
+    } else {
+      commandRailIdx = 0;
+    }
+  } else {
+    railNavFocused = false;
+  }
+  if (state) updateNavUI();
+}
+
+function focusActiveTaskCard() {
+  const card = stageEl.querySelector('.card.focused');
+  if (!card) return;
+  const target =
+    card.querySelector('.note-area') ||
+    card.querySelector('.calc-input') ||
+    card.querySelector('td[contenteditable="true"]') ||
+    card.querySelector('.action-btn.primary') ||
+    card.querySelector('.action-btn') ||
+    card;
+  if (target && typeof target.focus === 'function') {
+    target.focus();
+  }
+  if (state) updateNavUI();
+}
+
+async function openTaskFromRail(taskId) {
+  railNavFocused = false;
+  if (document.activeElement && document.activeElement.closest('.rail')) {
+    document.activeElement.blur();
+  }
+  await postAction({ focus: String(taskId) });
+  focusActiveTaskCard();
+}
+
+async function focusRailNav() {
+  railNavFocused = true;
+  if (document.activeElement && document.activeElement !== document.body) {
+    document.activeElement.blur();
+  }
+  if (state && state.intent_open) {
+    await postAction({ key: 'Escape' });
+  }
+  if (state && state.tasks.length > 0) {
+    const idx = state.tasks.findIndex(t => t.id === state.focused_id);
+    if (idx >= 0) commandRailIdx = idx;
+  }
+  updateNavUI();
+}
+
+async function focusAppNav() {
+  railNavFocused = false;
+  if (state && state.intent_open) {
+    await postAction({ key: 'Escape' });
+  }
+  focusActiveTaskCard();
+}
+
+async function focusSearchNav() {
+  railNavFocused = false;
+  if (state && !state.intent_open) {
+    await postAction({ key: 'ToggleIntent' });
+  } else {
+    inputEl.focus();
+    updateNavUI();
+  }
+}
+
+function cycleNavRegion(dir) {
+  const hasTasks = Boolean(state && state.tasks.length > 0 && state.focused_id != null);
+  const regions = hasTasks ? ['search', 'app', 'rail'] : ['search', 'rail'];
+  const ctx = currentNavContext();
+  const cur = ctx === 'editor' ? 'app' : ctx;
+  const idx = Math.max(0, regions.indexOf(cur));
+  const next = regions[(idx + dir + regions.length) % regions.length];
+  if (next === 'search') focusSearchNav();
+  else if (next === 'app') focusAppNav();
+  else focusRailNav();
+}
+
+function moveCaret(el, dir) {
+  if (!el) return;
+  if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
+    const pos = el.selectionStart ?? 0;
+    const val = el.value || '';
+    if (dir === 'left') {
+      const next = Math.max(0, pos - 1);
+      el.setSelectionRange(next, next);
+      return;
+    }
+    if (dir === 'right') {
+      const next = Math.min(val.length, pos + 1);
+      el.setSelectionRange(next, next);
+      return;
+    }
+    if (dir === 'up' || dir === 'down') {
+      const lineStart = val.lastIndexOf('\n', pos - 1) + 1;
+      const col = pos - lineStart;
+      if (dir === 'up' && lineStart > 0) {
+        const prevEnd = lineStart - 1;
+        const prevStart = val.lastIndexOf('\n', prevEnd - 1) + 1;
+        const target = Math.min(prevStart + col, prevEnd);
+        el.setSelectionRange(target, target);
+      } else if (dir === 'down') {
+        const curEnd = val.indexOf('\n', pos);
+        if (curEnd !== -1) {
+          const nextStart = curEnd + 1;
+          const nextEnd = val.indexOf('\n', nextStart);
+          const endPos = nextEnd === -1 ? val.length : nextEnd;
+          const target = Math.min(nextStart + col, endPos);
+          el.setSelectionRange(target, target);
+        }
+      }
+      return;
+    }
+  }
+  if (el.isContentEditable) {
+    // Spreadsheet cell navigation (W/S/A/D moves across editable table cells if inside a table)
+    const td = el.closest('td');
+    if (td && td.parentElement) {
+      const tr = td.parentElement;
+      const tbody = tr.parentElement;
+      const cells = Array.from(tr.children);
+      const colIdx = cells.indexOf(td);
+      if (dir === 'left' || dir === 'right') {
+        const step = dir === 'left' ? -1 : 1;
+        for (let c = colIdx + step; c >= 0 && c < cells.length; c += step) {
+          if (cells[c].isContentEditable && cells[c].offsetParent !== null) {
+            cells[c].focus();
+            return;
+          }
+        }
+      } else if (tbody && (dir === 'up' || dir === 'down')) {
+        const rows = Array.from(tbody.children);
+        const rowIdx = rows.indexOf(tr);
+        const targetRow = rows[rowIdx + (dir === 'up' ? -1 : 1)];
+        const targetCell = targetRow && targetRow.children[colIdx];
+        if (targetCell && targetCell.isContentEditable) {
+          targetCell.focus();
+          return;
+        }
+      }
+    }
+    const sel = window.getSelection();
+    if (sel && sel.modify) {
+      const map = { left: ['backward', 'character'], right: ['forward', 'character'], up: ['backward', 'line'], down: ['forward', 'line'] };
+      const [alterDir, gran] = map[dir] || [];
+      if (alterDir) sel.modify('move', alterDir, gran);
+    }
+  }
+}
+
+function updateClock() {
+  const now = new Date();
+  const hh = String(now.getHours()).padStart(2, '0');
+  const mm = String(now.getMinutes()).padStart(2, '0');
+  document.getElementById('clock').textContent = `${hh}:${mm}`;
+  const months = ['JAN','FEB','MAR','APR','MAY','JUN','JUL','AUG','SEP','OCT','NOV','DEC'];
+  const days = ['SUN','MON','TUE','WED','THU','FRI','SAT'];
+  document.getElementById('date').innerHTML = `${months[now.getMonth()]} ${String(now.getDate()).padStart(2,'0')}<br>${days[now.getDay()]}`;
+}
+updateClock();
+setInterval(updateClock, 15000);
+
+async function postAction(payload) {
+  const res = await fetch('/api/action', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams(payload).toString()
+  });
+  state = await res.json();
+  render();
+}
+
+async function fetchState() {
+  const res = await fetch('/api/state');
+  state = await res.json();
+  render();
+}
+
+function sendKey(key) { postAction({ key }); }
+function closeTask(id, ev) { if (ev) ev.stopPropagation(); postAction({ close: String(id) }); }
+function resolveTask(id, action) { postAction({ resolve: `${id}:${action}` }); }
+function setRailMode(mode) { postAction({ rail: mode }); }
+function openSettings() { postAction({ query: 'settings' }).then(() => sendKey('Enter')); }
+function runQuickIntent(query) { postAction({ query }).then(() => sendKey('Enter')); }
+
+function esc(str) {
+  return String(str)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+// Safe recursive-descent arithmetic evaluator (zero eval!)
+function evalMath(expr) {
+  const cleaned = String(expr || '').replace(/,/g, '.').replace(/×/g, '*').replace(/÷/g, '/').trim();
+  if (!cleaned) return '';
+  let i = 0;
+  function skipWs() { while (i < cleaned.length && /\s/.test(cleaned[i])) i++; }
+  function parseExpr() {
+    let val = parseTerm();
+    while (true) {
+      skipWs();
+      if (cleaned[i] === '+') { i++; val += parseTerm(); }
+      else if (cleaned[i] === '-') { i++; val -= parseTerm(); }
+      else break;
+    }
+    return val;
+  }
+  function parseTerm() {
+    let val = parseFactor();
+    while (true) {
+      skipWs();
+      if (cleaned[i] === '*') { i++; val *= parseFactor(); }
+      else if (cleaned[i] === '/') { i++; val /= parseFactor(); }
+      else break;
+    }
+    return val;
+  }
+  function parseFactor() {
+    skipWs();
+    if (cleaned[i] === '+') { i++; return parseFactor(); }
+    if (cleaned[i] === '-') { i++; return -parseFactor(); }
+    if (cleaned[i] === '(') {
+      i++;
+      const val = parseExpr();
+      skipWs();
+      if (cleaned[i] !== ')') throw new Error('paren');
+      i++;
+      return val;
+    }
+    const start = i;
+    while (i < cleaned.length && /[0-9.]/.test(cleaned[i])) i++;
+    if (i === start) throw new Error('num');
+    const num = Number(cleaned.slice(start, i));
+    if (!Number.isFinite(num)) throw new Error('nan');
+    return num;
+  }
+  try {
+    const res = parseExpr();
+    skipWs();
+    if (i !== cleaned.length || !Number.isFinite(res)) return '—';
+    return Number.isInteger(res) ? String(res) : String(Math.round(res * 1000000) / 1000000);
+  } catch (_) {
+    return '—';
+  }
+}
+
+// Spreadsheet local state helpers
+function getSheetState(task) {
+  if (!appState[task.id]) {
+    appState[task.id] = {
+      rows: [
+        { item: 'Groceries', qty: '2', price: '21.25', cat: 'Household', note: 'Weekly market' },
+        { item: 'Electricity', qty: '1', price: '68.00', cat: 'Utilities', note: 'Monthly plan' },
+        { item: 'Internet', qty: '1', price: '34.90', cat: 'Utilities', note: 'Fiber 250' },
+        { item: '', qty: '', price: '', cat: '', note: '' }
+      ]
+    };
+  }
+  return appState[task.id];
+}
+
+function updateSheetCell(taskId, rowIdx, field, val) {
+  const s = appState[taskId];
+  if (!s || !s.rows[rowIdx]) return;
+  s.rows[rowIdx][field] = val;
+  recalcSheetTotals(taskId);
+}
+
+function recalcSheetTotals(taskId) {
+  const s = appState[taskId];
+  if (!s) return;
+  let grand = 0;
+  s.rows.forEach((r, idx) => {
+    const q = parseFloat(String(r.qty).replace(',', '.')) || 0;
+    const p = parseFloat(String(r.price).replace(',', '.')) || 0;
+    const total = q * p;
+    grand += total;
+    const cell = document.getElementById(`sheet-total-${taskId}-${idx}`);
+    if (cell) cell.textContent = (r.qty || r.price) ? total.toFixed(2) : '';
+  });
+  const grandEl = document.getElementById(`sheet-grand-${taskId}`);
+  if (grandEl) grandEl.textContent = grand.toFixed(2);
+}
+
+function addSheetRow(taskId) {
+  const s = appState[taskId];
+  if (!s) return;
+  s.rows.push({ item: '', qty: '', price: '', cat: '', note: '' });
+  render();
+}
+
+// Calculator local state helpers
+function getCalcState(task) {
+  if (!appState[task.id]) {
+    const seed = /[0-9]/.test(task.detail) ? task.detail : '42 * 13';
+    appState[task.id] = { expr: seed };
+  }
+  return appState[task.id];
+}
+
+function setCalcExpr(taskId, expr) {
+  if (!appState[taskId]) appState[taskId] = { expr: '' };
+  appState[taskId].expr = expr;
+  const out = document.getElementById(`calc-res-${taskId}`);
+  if (out) out.textContent = `= ${evalMath(expr)}`;
+}
+
+function appendCalc(taskId, token) {
+  const c = appState[taskId] || { expr: '' };
+  if (token === 'C') c.expr = '';
+  else if (token === '⌫') c.expr = c.expr.slice(0, -1);
+  else c.expr += token;
+  appState[taskId] = c;
+  const inp = document.getElementById(`calc-inp-${taskId}`);
+  if (inp) inp.value = c.expr;
+  setCalcExpr(taskId, c.expr);
+}
+
+// Note local state helpers
+function getNoteState(task) {
+  if (!appState[task.id]) {
+    const body = task.detail && task.detail !== 'Blank document'
+      ? `${task.detail}\n\n• Key point one\n• Key point two`
+      : '';
+    appState[task.id] = { title: task.title, body };
+  }
+  return appState[task.id];
+}
+
+function updateNote(taskId, field, value) {
+  if (!appState[taskId]) return;
+  appState[taskId][field] = value;
+  const wc = document.getElementById(`note-wc-${taskId}`);
+  if (wc) {
+    const words = appState[taskId].body.trim() ? appState[taskId].body.trim().split(/\s+/).length : 0;
+    wc.textContent = `${words} words`;
+  }
+}
+
+function insertNoteSnippet(taskId, snippet) {
+  const n = appState[taskId];
+  if (!n) return;
+  n.body = n.body ? `${n.body}\n${snippet}` : snippet;
+  render();
+}
+
+// Crisp SVG status icons for the Right-Side Rail
+function statusSvg(kind) {
+  if (kind === 'Done') {
+    return '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>';
+  }
+  if (kind === 'InProgress') {
+    return '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="12" r="6"/></svg>';
+  }
+  if (kind === 'PendingInput') {
+    return '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>';
+  }
+  if (kind === 'Error') {
+    return '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>';
+  }
+  return '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><circle cx="12" cy="12" r="6"/></svg>';
+}
+
+function renderProgressDots(task) {
+  if (task.status_kind === 'InProgress' && task.total > 0) {
+    const count = Math.min(task.total, 5);
+    const filled = Math.round((task.done / task.total) * count);
+    let html = '<span class="progress-dots">';
+    for (let i = 0; i < count; i++) {
+      html += `<span class="pdot ${i < filled ? 'filled' : ''}"></span>`;
+    }
+    return html + '</span>';
+  }
+  if (task.status_kind === 'Done') return '<span class="progress-dots"><span class="pdot done"></span></span>';
+  if (task.status_kind === 'PendingInput') return '<span class="progress-dots"><span class="pdot warn"></span></span>';
+  if (task.status_kind === 'Error') return '<span class="progress-dots"><span class="pdot err"></span></span>';
+  return '';
+}
+
+function renderTaskBody(task) {
+  if (task.kind === 'Spreadsheet') {
+    const s = getSheetState(task);
+    let grand = 0;
+    const rowsHtml = s.rows.map((r, idx) => {
+      const q = parseFloat(String(r.qty).replace(',', '.')) || 0;
+      const p = parseFloat(String(r.price).replace(',', '.')) || 0;
+      const total = q * p;
+      grand += total;
+      return `
+        <tr>
+          <td>${idx + 1}</td>
+          <td contenteditable="true" oninput="updateSheetCell(${task.id},${idx},'item',this.textContent)">${esc(r.item)}</td>
+          <td contenteditable="true" class="num-cell" oninput="updateSheetCell(${task.id},${idx},'qty',this.textContent)">${esc(r.qty)}</td>
+          <td contenteditable="true" class="num-cell" oninput="updateSheetCell(${task.id},${idx},'price',this.textContent)">${esc(r.price)}</td>
+          <td class="num-cell" id="sheet-total-${task.id}-${idx}">${(r.qty || r.price) ? total.toFixed(2) : ''}</td>
+          <td contenteditable="true" class="fs-only" oninput="updateSheetCell(${task.id},${idx},'cat',this.textContent)">${esc(r.cat)}</td>
+          <td contenteditable="true" class="fs-only" oninput="updateSheetCell(${task.id},${idx},'note',this.textContent)">${esc(r.note)}</td>
+        </tr>
+      `;
+    }).join('');
+    return `
+      <div class="doc-h1">${esc(task.title)}</div>
+      <div class="doc-sub">Click any cell to edit · Fullscreen (<kbd>Alt+F</kbd>) reveals Category & Notes columns</div>
+      <div class="sheet-wrap">
+        <table class="sheet">
+          <thead>
+            <tr>
+              <th>#</th><th>Item</th><th class="num-cell">Qty</th><th class="num-cell">Unit</th><th class="num-cell">Total</th>
+              <th class="fs-only">Category</th><th class="fs-only">Notes</th>
+            </tr>
+          </thead>
+          <tbody>${rowsHtml}</tbody>
+          <tfoot>
+            <tr>
+              <td colspan="4">Grand Total</td>
+              <td class="num-cell" id="sheet-grand-${task.id}">${grand.toFixed(2)}</td>
+              <td class="fs-only" colspan="2"></td>
+            </tr>
+          </tfoot>
+        </table>
+      </div>
+      <div class="btn-row">
+        <button class="action-btn" onclick="addSheetRow(${task.id})">+ Add Row</button>
+        <button class="action-btn" onclick="sendKey('ToggleFullscreen')">${state.is_fullscreen ? 'Exit Fullscreen' : 'Expand Fullscreen'} <kbd>Alt+F</kbd></button>
+      </div>
+      <div class="sec-tag">Offline Container · Zero NetCap · Encrypted User Realm</div>
+    `;
+  }
+
+  if (task.kind === 'WebResults') {
+    const cards = (task.web_results || []).map(r => `
+      <div class="result-card">
+        <div class="result-title">${esc(r.title)}</div>
+        <div class="result-source">${esc(r.source)}</div>
+        <div class="result-snippet">${esc(r.snippet)}</div>
+      </div>
+    `).join('');
+    return `
+      <div class="doc-h1">Web Results: ${esc(task.detail)}</div>
+      <div class="doc-sub">Fetched via isolated Internet-Only search broker</div>
+      ${cards}
+      <div class="sec-tag">Internet-Only NetCap · Zero Local Realm Access</div>
+    `;
+  }
+
+  if (task.kind === 'Note') {
+    const n = getNoteState(task);
+    const words = n.body.trim() ? n.body.trim().split(/\s+/).length : 0;
+    return `
+      <input class="note-title-input" value="${esc(n.title)}" oninput="updateNote(${task.id},'title',this.value)" placeholder="Document title">
+      <div class="note-toolbar">
+        <span class="doc-sub" style="margin:0;">Stored in your encrypted local realm · <span id="note-wc-${task.id}">${words} words</span></span>
+        <div class="seg-group">
+          <button class="action-btn" style="padding:4px 9px;font-size:11.5px;" onclick="insertNoteSnippet(${task.id}, '## Section Heading')">+ Heading</button>
+          <button class="action-btn" style="padding:4px 9px;font-size:11.5px;" onclick="insertNoteSnippet(${task.id}, '• ')">+ Bullet</button>
+        </div>
+      </div>
+      <textarea class="note-area" placeholder="Start writing..." oninput="updateNote(${task.id},'body',this.value)">${esc(n.body)}</textarea>
+      <div class="sec-tag">Offline Container · Zero NetCap</div>
+    `;
+  }
+
+  if (task.kind === 'Calculator') {
+    const c = getCalcState(task);
+    const res = evalMath(c.expr);
+    const keys = ['7','8','9','/','4','5','6','*','1','2','3','-','C','0','.','+','(',')','⌫'];
+    return `
+      <div class="doc-h1">Calculator</div>
+      <div class="doc-sub">Sandboxed offline computation — type any arithmetic expression</div>
+      <div class="calc-display">
+        <input id="calc-inp-${task.id}" class="calc-input" value="${esc(c.expr)}"
+               oninput="setCalcExpr(${task.id}, this.value)" placeholder="e.g. (42 * 13) + 7">
+        <div class="calc-result" id="calc-res-${task.id}">= ${esc(res)}</div>
+      </div>
+      <div class="calc-pad">
+        ${keys.map(k => `<button class="calc-key ${['/','*','-','+','C','⌫'].includes(k) ? 'op' : ''}" onclick="appendCalc(${task.id}, '${k}')">${k}</button>`).join('')}
+      </div>
+      <div class="sec-tag">Offline Container · Zero NetCap</div>
+    `;
+  }
+
+  if (task.kind === 'Settings') {
+    const theme = currentTheme();
+    return `
+      <div class="doc-h1">System Settings</div>
+      <div class="doc-sub">Protected Settings Service · Live Desktop Preferences</div>
+      <div class="settings-section">
+        <div class="settings-title">Appearance</div>
+        <div class="settings-desc">Choose between Calm Light (default) and Calm Dark theme.</div>
+        <div class="seg-group">
+          <button class="action-btn ${theme === 'light' ? 'active-seg' : ''}" onclick="applyTheme('light')">Calm Light</button>
+          <button class="action-btn ${theme === 'dark' ? 'active-seg' : ''}" onclick="applyTheme('dark')">Calm Dark</button>
+        </div>
+      </div>
+      <div class="settings-section">
+        <div class="settings-title">Right-Side Live Task Status Rail</div>
+        <div class="settings-desc">Control how background tasks appear along the right edge (<kbd>Alt+R</kbd>).</div>
+        <div class="seg-group">
+          <button class="action-btn ${state.rail_mode === 'Expanded' ? 'active-seg' : ''}" onclick="setRailMode('Expanded')">Expanded</button>
+          <button class="action-btn ${state.rail_mode === 'Compact' ? 'active-seg' : ''}" onclick="setRailMode('Compact')">Compact</button>
+          <button class="action-btn ${state.rail_mode === 'Hidden' ? 'active-seg' : ''}" onclick="setRailMode('Hidden')">Hidden</button>
+        </div>
+      </div>
+      <div class="settings-section">
+        <div class="settings-title">Privacy & Capability Isolation</div>
+        <div class="settings-desc" style="margin-bottom:0;">
+          Layout: Single-Focus + Fullscreen + 1-Key 50/50 Split<br>
+          Intent Engine: 100% Local Probabilistic (Zero LLM · ${state.learned_selections} learned selections)<br>
+          Network Tiers: Offline (Default) · LAN-Only · Internet-Only
+        </div>
+      </div>
+    `;
+  }
+
+  // Background Jobs with interactive lifecycle controls!
+  if (task.status_kind === 'PendingInput') {
+    return `
+      <div class="doc-h1">${esc(task.title)}</div>
+      <div class="doc-sub">Background Task · Waiting for your confirmation</div>
+      <div class="result-card" style="background:var(--warn-bg);border-color:var(--warn-border);">
+        <div class="result-source" style="color:var(--warn);">Action Required</div>
+        <div style="font-size:14px;color:var(--text);font-weight:500;">${esc(task.detail)}</div>
+      </div>
+      <div class="btn-row">
+        <button class="action-btn primary" onclick="resolveTask(${task.id}, 'confirm')">Confirm & Continue</button>
+        <button class="action-btn" onclick="resolveTask(${task.id}, 'cancel')">Cancel</button>
+      </div>
+    `;
+  }
+  if (task.status_kind === 'Error') {
+    return `
+      <div class="doc-h1">${esc(task.title)}</div>
+      <div class="doc-sub">Background Task · Attention Needed</div>
+      <div class="result-card" style="background:var(--err-bg);border-color:var(--err-border);">
+        <div class="result-source" style="color:var(--err);">Error Reported</div>
+        <div style="font-family:monospace;font-size:13.5px;color:var(--text);">${esc(task.detail)}</div>
+      </div>
+      <div class="btn-row">
+        <button class="action-btn primary" onclick="resolveTask(${task.id}, 'retry')">Retry Connection</button>
+        <button class="action-btn" onclick="closeTask(${task.id})">Dismiss Task</button>
+      </div>
+    `;
+  }
+  if (task.status_kind === 'InProgress') {
+    const pct = task.total > 0 ? Math.round((task.done / task.total) * 100) : 0;
+    return `
+      <div class="doc-h1">${esc(task.title)}</div>
+      <div class="doc-sub">Background Task · ${esc(task.status_text)} (${pct}%)</div>
+      <div class="result-card">
+        <div class="result-source">Running Command</div>
+        <div style="font-family:monospace;font-size:13.5px;color:var(--text);">${esc(task.detail)}</div>
+        <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
+        <div style="font-size:11.5px;color:var(--text-soft);">Step ${task.done} of ${task.total} completed cleanly</div>
+      </div>
+      <div class="btn-row">
+        <button class="action-btn primary" onclick="sendKey('TickBackground')">Advance Step <kbd>Alt+T</kbd></button>
+      </div>
+    `;
+  }
+  return `
+    <div class="doc-h1">${esc(task.title)}</div>
+    <div class="doc-sub">${esc(task.kind_label)} · ${esc(task.status_text)}</div>
+    <div class="result-card" style="background:var(--ok-bg);border-color:var(--ok-border);">
+      <div class="result-source" style="color:var(--ok);">Completed</div>
+      <div style="font-family:monospace;font-size:13.5px;color:var(--text);">${esc(task.detail)}</div>
+    </div>
+    <div class="btn-row">
+      <button class="action-btn" onclick="closeTask(${task.id})">Close Completed Task</button>
+    </div>
+  `;
+}
+
+function renderCard(task, isFocused) {
+  const isFs = Boolean(state && state.is_fullscreen);
+  const isNet = task.kind === 'WebResults';
+  const netPill = isNet
+    ? `<span class="net-badge net-internet" title="Isolated Internet-Only Capability">Internet-Only</span>`
+    : `<span class="net-badge" title="Offline Capability — Zero Network Access">Offline</span>`;
+  const searchBtn = isFs
+    ? `<button class="icon-btn" onclick="sendKey('ToggleIntent')" title="Open Intent Search (Alt+Space)">
+         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+       </button>`
+    : '';
+  const fsBtn = isFs
+    ? `<button class="icon-btn active-tool" onclick="sendKey('ToggleFullscreen')" title="Exit Fullscreen (Esc / Alt+F / F11)">
+         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+         <kbd>Esc</kbd>
+       </button>`
+    : `<button class="icon-btn" onclick="sendKey('ToggleFullscreen')" title="Fullscreen (Alt+F / F11)">
+         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+       </button>`;
+  const splitBtn = `<button class="icon-btn ${state.split_right_id != null ? 'active-tool' : ''}" onclick="sendKey('ToggleSplit')" title="Toggle 50/50 Split (Alt+S)">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="12" y1="3" x2="12" y2="21"/></svg>
+    </button>`;
+  const closeBtn = `<button class="icon-btn" onclick="closeTask(${task.id})" title="Close task (Alt+W)">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+    </button>`;
+
+  return `
+    <article class="card ${isFocused ? 'focused' : ''}" tabindex="-1">
+      <div class="card-chrome">
+        <div class="card-chrome-left">
+          <div class="dots-deco"><span></span><span></span><span></span></div>
+          <span class="chrome-title">${esc(task.title)}</span>
+          ${netPill}
+        </div>
+        <div class="card-tools">
+          ${searchBtn}
+          ${splitBtn}
+          ${fsBtn}
+          ${closeBtn}
+        </div>
+      </div>
+      <div class="card-body">${renderTaskBody(task)}</div>
+    </article>
+  `;
+}
+
+function cardStateClass(kind) {
+  if (kind === 'Done') return 'st-done';
+  if (kind === 'PendingInput') return 'st-pending';
+  if (kind === 'Error') return 'st-error';
+  return '';
+}
+
+function badgeClass(kind) {
+  if (kind === 'InProgress') return 'b-progress';
+  if (kind === 'Done') return 'b-done';
+  if (kind === 'PendingInput') return 'b-pending';
+  if (kind === 'Error') return 'b-error';
+  return 'b-idle';
+}
+
+function renderSuggestions() {
+  if (!state) return;
+  document.getElementById('suggestions').innerHTML = state.suggestions.map((s, idx) => {
+    const sel = idx === state.selected_idx;
+    const title = (s.is_web && state.query.trim())
+      ? `Search web for "${state.query.trim()}"`
+      : s.label;
+    return `
+      <div class="suggestion ${sel ? 'selected' : ''}" onclick="postAction({ confirm: '${idx}' }).then(() => focusActiveTaskCard())">
+        <div class="sug-left">
+          <kbd>${sel ? 'Enter' : '↓'}</kbd>
+          <div>
+            <div class="sug-title">${esc(title)}</div>
+            <div class="sug-cat">${esc(s.category)}</div>
+          </div>
+        </div>
+        <div class="sug-right">
+          <div class="conf-bar"><div class="conf-fill" style="width:${s.confidence}%"></div></div>
+          <span class="conf-num">${s.confidence}%</span>
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+function renderRail() {
+  if (!state) return;
+  const railNav = navMode && currentNavContext() === 'rail';
+  const railEl = document.getElementById('rail');
+  railEl.className = 'rail ' + (state.rail_mode === 'Compact' ? 'compact' : state.rail_mode === 'Hidden' ? 'hidden' : '');
+  document.getElementById('rail-list').innerHTML = state.tasks.length === 0
+    ? `<div style="font-size:12px;color:var(--text-muted);padding:12px 4px;">No active tasks yet.</div>`
+    : state.tasks.map((t, idx) => {
+        const active = t.id === state.focused_id;
+        const cmdSel = railNav && idx === commandRailIdx;
+        const numBadge = idx < 9
+          ? `<span class="tc-num" title="Shortcut #${idx + 1}">${idx + 1}</span>`
+          : '';
+        return `
+          <div class="task-card ${cardStateClass(t.status_kind)} ${active ? 'active' : ''} ${cmdSel ? 'cmd-selected' : ''}"
+               role="button" tabindex="0"
+               onclick="openTaskFromRail(${t.id})"
+               onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();openTaskFromRail(${t.id});}"
+               title="${esc(t.title)} — ${esc(t.status_text)}">
+            ${numBadge}
+            <button class="tc-close" onclick="closeTask(${t.id}, event)" title="Close task">✕</button>
+            <div class="tc-head">
+              <span class="tc-badge ${badgeClass(t.status_kind)}">${statusSvg(t.status_kind)}</span>
+              <span class="tc-title">${esc(t.title)}</span>
+            </div>
+            <div class="tc-foot">
+              <span>${esc(t.status_text)}</span>
+              ${renderProgressDots(t)}
+            </div>
+          </div>
+        `;
+      }).join('');
+}
+
+function updateNavUI() {
+  if (!state) return;
+  const hasTasks = state.tasks.length > 0 && state.focused_id != null;
+  const isFullscreenActive = Boolean(state.is_fullscreen && !state.intent_open && hasTasks);
+  const ctx = currentNavContext();
+  const isSearchNav = navMode && ctx === 'search';
+  const isRailNav = navMode && ctx === 'rail';
+
+  desktopEl.classList.toggle('nav-active', navMode);
+  desktopEl.classList.toggle('nav-desktop', isRailNav);
+  searchShellEl.classList.toggle('nav-mode', isSearchNav);
+  searchNavPillEl.classList.toggle('hidden-el', !isSearchNav);
+  searchKbdHintEl.classList.toggle('hidden-el', isSearchNav);
+  commandBarEl.classList.toggle('hidden-el', !navMode);
+  bottomHintsEl.classList.toggle('hidden-el', navMode || isFullscreenActive);
+
+  if (navMode) {
+    if (ctx === 'search') {
+      commandBarEl.innerHTML = `
+        <span class="cmd-pill-label">NAV · Search</span>
+        <span><kbd>A</kbd>/<kbd>D</kbd> Area</span>
+        <span><kbd>W</kbd>/<kbd>S</kbd> List</span>
+        <span><kbd>Enter</kbd> Run</span>
+        <span><kbd>1</kbd>–<kbd>9</kbd> Tasks</span>
+        <span><kbd>CapsLock</kbd> Type</span>
+        <span><kbd>Esc</kbd> Back</span>
+      `;
+    } else if (ctx === 'editor') {
+      commandBarEl.innerHTML = `
+        <span class="cmd-pill-label">NAV · Editor</span>
+        <span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> Cursor</span>
+        <span><kbd>1</kbd>–<kbd>9</kbd> Tasks</span>
+        <span><kbd>Tab</kbd> Rail</span>
+        <span><kbd>CapsLock</kbd> Type</span>
+        <span><kbd>Esc</kbd> Exit Nav</span>
+      `;
+    } else if (ctx === 'app') {
+      commandBarEl.innerHTML = `
+        <span class="cmd-pill-label">NAV · App</span>
+        <span><kbd>A</kbd>/<kbd>D</kbd> Area</span>
+        <span><kbd>W</kbd>/<kbd>S</kbd> Controls</span>
+        <span><kbd>Enter</kbd> Trigger</span>
+        <span><kbd>1</kbd>–<kbd>9</kbd> Tasks</span>
+        <span><kbd>F</kbd> Full</span>
+        <span><kbd>T</kbd> Split</span>
+        <span><kbd>CapsLock</kbd> Exit</span>
+      `;
+    } else {
+      commandBarEl.innerHTML = `
+        <span class="cmd-pill-label">NAV · Tasks</span>
+        <span><kbd>A</kbd>/<kbd>D</kbd> Area</span>
+        <span><kbd>W</kbd>/<kbd>S</kbd> Browse</span>
+        <span><kbd>Enter</kbd> Open</span>
+        <span><kbd>1</kbd>–<kbd>9</kbd> Task</span>
+        <span><kbd>F</kbd> Full</span>
+        <span><kbd>T</kbd> Split</span>
+        <span><kbd>E</kbd> Alert</span>
+        <span><kbd>R</kbd> Rail</span>
+        <span><kbd>Q</kbd> Close</span>
+        <span><kbd>CapsLock</kbd> Exit</span>
+      `;
+    }
+  }
+
+  renderSuggestions();
+  renderRail();
+}
+
+function render() {
+  if (!state) return;
+
+  const hasTasks = state.tasks.length > 0 && state.focused_id != null;
+  const isHome = !hasTasks;
+  const isFullscreenActive = Boolean(state.is_fullscreen && !state.intent_open && hasTasks);
+
+  desktopEl.classList.toggle('fullscreen', isFullscreenActive);
+
+  // Attention chip appears in top-left pill ONLY when tasks need attention (keeps pill serene!)
+  const alertChip = document.getElementById('alert-chip');
+  const alertSep = document.getElementById('alert-sep');
+  const hasAlerts = state.attention_count > 0;
+  alertChip.classList.toggle('hidden-el', !hasAlerts);
+  alertSep.classList.toggle('hidden-el', !hasAlerts);
+  if (hasAlerts) {
+    alertChip.textContent = `${state.attention_count} Attention`;
+  }
+
+  document.getElementById('learned-label').textContent =
+    `Offline Probabilistic Engine · Learned: ${state.learned_selections}`;
+  document.getElementById('rail-notice').textContent = state.notice || 'Ready';
+
+  // Home state vs. Active Task state vs. Searching state
+  const showSuggestions = state.intent_open || (isHome && state.query.trim().length > 0);
+  homeHeaderEl.classList.toggle('hidden-el', !isHome || isFullscreenActive);
+  quickGridEl.classList.toggle('hidden-el', !isHome || showSuggestions || isFullscreenActive);
+  searchShellEl.classList.toggle('focused', state.intent_open);
+  searchResultsEl.classList.toggle('hidden-el', !showSuggestions);
+  stageEl.classList.toggle('hidden-el', showSuggestions || isHome);
+
+  if (inputEl.value !== state.query) inputEl.value = state.query;
+  if (state.intent_open) {
+    setTimeout(() => inputEl.focus(), 0);
+  } else if (document.activeElement === inputEl) {
+    inputEl.blur();
+  }
+
+  // Active App Stage
+  const byId = Object.fromEntries(state.tasks.map(t => [t.id, t]));
+  if (hasTasks && byId[state.focused_id]) {
+    if (state.split_right_id != null && byId[state.split_right_id]) {
+      stageEl.className = 'stage split' + (showSuggestions ? ' hidden-el' : '');
+      stageEl.innerHTML = renderCard(byId[state.focused_id], true) + renderCard(byId[state.split_right_id], false);
+    } else {
+      stageEl.className = 'stage' + (showSuggestions ? ' hidden-el' : '');
+      stageEl.innerHTML = renderCard(byId[state.focused_id], true);
+    }
+  } else {
+    stageEl.innerHTML = '';
+  }
+
+  updateNavUI();
+}
+
+inputEl.addEventListener('focus', () => {
+  if (state && !state.intent_open) {
+    sendKey('ToggleIntent');
+  } else if (navMode) {
+    updateNavUI();
+  }
+});
+
+inputEl.addEventListener('input', () => {
+  postAction({ query: inputEl.value });
+});
+
+document.addEventListener('focusin', () => {
+  if (navMode && state) updateNavUI();
+});
+
+document.addEventListener('focusout', () => {
+  if (navMode && state) setTimeout(() => { if (navMode && state) updateNavUI(); }, 0);
+});
+
+window.addEventListener('keydown', (e) => {
+  const active = document.activeElement;
+  const isEditing = isEditableElement(active);
+
+  // Unified toggle key everywhere (Desktop, Tasks, Search, Text Editors): CapsLock
+  if (e.code === 'CapsLock' || e.key === 'CapsLock') {
+    e.preventDefault();
+    if (!e.repeat) {
+      setNavMode(!navMode);
+    }
+    return;
+  }
+
+  // Unified Navigation / Command Mode (active after 1x CapsLock)
+  if (navMode) {
+    const k = e.key.toLowerCase();
+    const ctx = currentNavContext();
+
+    // Global in NAV mode: 1-9 always jumps directly to Active Task #1-#9!
+    if (!e.ctrlKey && !e.metaKey && !e.altKey && k >= '1' && k <= '9') {
+      e.preventDefault();
+      const idx = Number(k) - 1;
+      if (state && state.tasks[idx]) {
+        openTaskFromRail(state.tasks[idx].id);
+      }
+      return;
+    }
+
+    // 1) Search Field & Suggestions List
+    if (ctx === 'search') {
+      if (k === 'a') { e.preventDefault(); cycleNavRegion(-1); return; }
+      if (k === 'd') { e.preventDefault(); cycleNavRegion(1); return; }
+      if (e.key === 'Tab') { e.preventDefault(); focusRailNav(); return; }
+      if (e.key === 'ArrowDown' || k === 's') { e.preventDefault(); sendKey('Down'); return; }
+      if (e.key === 'ArrowUp' || k === 'w') { e.preventDefault(); sendKey('Up'); return; }
+      if (e.key === 'ArrowLeft') { e.preventDefault(); moveCaret(inputEl, 'left'); return; }
+      if (e.key === 'ArrowRight') { e.preventDefault(); moveCaret(inputEl, 'right'); return; }
+      if (e.key === 'Enter') { e.preventDefault(); postAction({ key: 'Enter' }).then(() => focusActiveTaskCard()); return; }
+      if (e.key === 'Escape') { e.preventDefault(); sendKey('Escape'); return; }
+      // Prevent stray characters from being typed into the search input while in NAV mode
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.length === 1) {
+        e.preventDefault();
+      }
+      return;
+    }
+
+    // 2) Inside Text Editor / Calculator / Spreadsheet Cell
+    if (ctx === 'editor') {
+      if (e.key === 'Tab') { e.preventDefault(); focusRailNav(); return; }
+      if (e.key === 'Escape') { e.preventDefault(); setNavMode(false); return; }
+      if (e.key === 'ArrowUp' || k === 'w') { e.preventDefault(); moveCaret(active, 'up'); return; }
+      if (e.key === 'ArrowDown' || k === 's') { e.preventDefault(); moveCaret(active, 'down'); return; }
+      if (e.key === 'ArrowLeft' || k === 'a') { e.preventDefault(); moveCaret(active, 'left'); return; }
+      if (e.key === 'ArrowRight' || k === 'd') { e.preventDefault(); moveCaret(active, 'right'); return; }
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.length === 1) {
+        e.preventDefault();
+      }
+      return;
+    }
+
+    // 3) Focused App Card (non-editor tasks: Background Jobs, Settings, Web Results)
+    if (ctx === 'app') {
+      if (e.code === 'Space' && e.repeat) { e.preventDefault(); return; }
+      e.preventDefault();
+      if (k === 'escape') { setNavMode(false); return; }
+      if (k === 'a') { cycleNavRegion(-1); return; }
+      if (k === 'd') { cycleNavRegion(1); return; }
+      if (e.key === 'Tab') { focusRailNav(); return; }
+      if (e.code === 'Space' || k === '/') { focusSearchNav(); return; }
+      const card = stageEl.querySelector('.card.focused');
+      const body = card && card.querySelector('.card-body');
+      const btns = card ? Array.from(card.querySelectorAll('.card-body button')) : [];
+      const curIdx = btns.indexOf(active);
+      if (e.key === 'ArrowUp' || k === 'w') {
+        if (btns.length > 0) {
+          const nextIdx = curIdx > 0 ? curIdx - 1 : btns.length - 1;
+          btns[nextIdx].focus();
+        } else if (body) {
+          body.scrollBy({ top: -64, behavior: 'smooth' });
+        }
+        return;
+      }
+      if (e.key === 'ArrowDown' || k === 's') {
+        if (btns.length > 0) {
+          const nextIdx = curIdx >= 0 ? (curIdx + 1) % btns.length : 0;
+          btns[nextIdx].focus();
+        } else if (body) {
+          body.scrollBy({ top: 64, behavior: 'smooth' });
+        }
+        return;
+      }
+      if (e.key === 'Enter') {
+        if (active && active.tagName === 'BUTTON' && active.closest('.stage')) {
+          active.click();
+        } else if (btns.length > 0) {
+          btns[0].click();
+        }
+        return;
+      }
+      if (k === 'f') { sendKey('ToggleFullscreen'); return; }
+      if (k === 't') { sendKey('ToggleSplit'); return; }
+      if (k === 'e') { sendKey('JumpAttention'); return; }
+      if (k === 'r') { sendKey('ToggleRail'); return; }
+      if (k === 'p') { sendKey('TickBackground'); return; }
+      if (k === 'q') { sendKey('CloseTask'); return; }
+      if (e.key === '?') { toggleShortcuts(true); return; }
+      return;
+    }
+
+    // 4) Right-Side Active Tasks Rail
+    if (e.code === 'Space' && e.repeat) { e.preventDefault(); return; }
+    e.preventDefault();
+    if (k === 'a') { cycleNavRegion(-1); return; }
+    if (k === 'd') { cycleNavRegion(1); return; }
+    if (e.key === 'Tab') {
+      railNavFocused = false;
+      focusActiveTaskCard();
+      return;
+    }
+    if (k === 'escape') { setNavMode(false); return; }
+    if (e.code === 'Space' || k === '/') { focusSearchNav(); return; }
+    if (e.key === 'ArrowDown' || k === 's') {
+      if (state && state.tasks.length > 0) {
+        railNavFocused = true;
+        if (active && active.closest('.stage')) active.blur();
+        commandRailIdx = (commandRailIdx + 1) % state.tasks.length;
+        updateNavUI();
+      }
+      return;
+    }
+    if (e.key === 'ArrowUp' || k === 'w') {
+      if (state && state.tasks.length > 0) {
+        railNavFocused = true;
+        if (active && active.closest('.stage')) active.blur();
+        commandRailIdx = (commandRailIdx + state.tasks.length - 1) % state.tasks.length;
+        updateNavUI();
+      }
+      return;
+    }
+    if (e.key === 'Enter') {
+      const target = state && state.tasks[commandRailIdx];
+      if (target) openTaskFromRail(target.id);
+      return;
+    }
+    if (k === 'f') { sendKey('ToggleFullscreen'); return; }
+    if (k === 't') { sendKey('ToggleSplit'); return; }
+    if (k === 'e') { sendKey('JumpAttention'); return; }
+    if (k === 'r') { sendKey('ToggleRail'); return; }
+    if (k === 'p') { sendKey('TickBackground'); return; }
+    if (k === 'q') { sendKey('CloseTask'); return; }
+    if (e.key === '?') { toggleShortcuts(true); return; }
+    return;
+  }
+
+  // Optional Alt+WASD quick fallback when not in CapsLock Nav Mode
+  if (e.altKey && !e.ctrlKey && !e.metaKey) {
+    const k = e.key.toLowerCase();
+    if (state && state.intent_open) {
+      if (k === 'w') { e.preventDefault(); sendKey('Up'); return; }
+      if (k === 's') { e.preventDefault(); sendKey('Down'); return; }
+      if (k === 'a') { e.preventDefault(); moveCaret(inputEl, 'left'); return; }
+      if (k === 'd') { e.preventDefault(); moveCaret(inputEl, 'right'); return; }
+    } else if (isEditing) {
+      if (k === 'w') { e.preventDefault(); moveCaret(active, 'up'); return; }
+      if (k === 's') { e.preventDefault(); moveCaret(active, 'down'); return; }
+      if (k === 'a') { e.preventDefault(); moveCaret(active, 'left'); return; }
+      if (k === 'd') { e.preventDefault(); moveCaret(active, 'right'); return; }
+    }
+  }
+
+  if ((e.altKey && e.code === 'Space') || (e.ctrlKey && e.key.toLowerCase() === 'k')) {
+    e.preventDefault(); toggleShortcuts(false); sendKey('ToggleIntent'); return;
+  }
+  if (e.altKey && e.key.toLowerCase() === 'n') { e.preventDefault(); sendKey('NextTask'); return; }
+  if (e.altKey && e.key.toLowerCase() === 'p') { e.preventDefault(); sendKey('PrevTask'); return; }
+  if (e.altKey && e.key.toLowerCase() === 'a') { e.preventDefault(); sendKey('JumpAttention'); return; }
+  if ((e.altKey && e.key.toLowerCase() === 'f') || e.key === 'F11') { e.preventDefault(); toggleShortcuts(false); sendKey('ToggleFullscreen'); return; }
+  if (e.altKey && e.key.toLowerCase() === 's') { e.preventDefault(); sendKey('ToggleSplit'); return; }
+  if (e.altKey && e.key.toLowerCase() === 'r') { e.preventDefault(); sendKey('ToggleRail'); return; }
+  if (e.altKey && e.key.toLowerCase() === 't') { e.preventDefault(); sendKey('TickBackground'); return; }
+  if (e.altKey && e.key.toLowerCase() === 'w') { e.preventDefault(); sendKey('CloseTask'); return; }
+
+  if (e.key === '?' && !isEditing) {
+    e.preventDefault(); toggleShortcuts(); return;
+  }
+
+  if (e.key === 'Escape' && shortcutsOpen) {
+    e.preventDefault(); toggleShortcuts(false); return;
+  }
+
+  if (state && state.intent_open) {
+    if (e.key === 'ArrowDown') { e.preventDefault(); sendKey('Down'); return; }
+    if (e.key === 'ArrowUp') { e.preventDefault(); sendKey('Up'); return; }
+    if (e.key === 'Enter') { e.preventDefault(); sendKey('Enter'); return; }
+    if (e.key === 'Escape') { e.preventDefault(); sendKey('Escape'); return; }
+  } else if (e.key === 'Escape') {
+    if (isEditing) {
+      active.blur();
+    } else if (state && state.is_fullscreen) {
+      e.preventDefault();
+      sendKey('Escape');
+    }
+  }
+});
+
+fetchState();
+</script>
+</body>
+</html>

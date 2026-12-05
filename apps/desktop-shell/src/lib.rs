@@ -1,0 +1,1108 @@
+//! # `badger-desktop-shell`
+//!
+//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap keyboard-first Classic PC desktop
+//! shell prototype for Badger OS:
+//! - **Central Intent Surface:** Live type-ahead probabilistic intent bar (`badger-intent`)
+//!   that turns *"möchte neue tabelle erstellen"* into a new spreadsheet and *"Rezept Pfannkuchen"*
+//!   into isolated web search results—without an LLM.
+//! - **Single-Focus + 1-Key 2-Slot Split:** Calm workspace layout (`badger-workspace`) with zero
+//!   overlapping windows.
+//! - **Right-Side Live Task Status Rail:** Displays structured [`TaskStatus`] updates for all
+//!   background tasks with 1-key attention jumping (`Error` / `PendingInput`).
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+use core::fmt::{self, Write};
+
+use badger_abi::TaskStatus;
+use badger_intent::{
+    FkWebSearchBroker, IntentEngine, IntentKind, SuggestionList, WebSearchBroker, WebSearchResults,
+};
+use badger_workspace::{
+    InlineText, RailMode, TaskEntry, TaskId, TaskKind, Workspace, WorkspaceLayout,
+};
+
+/// Maximum UTF-8 byte length of the live intent query buffer.
+pub const MAX_QUERY_BYTES: usize = 64;
+
+/// Maximum cached web result panels kept alongside open tasks.
+const MAX_WEB_CACHE: usize = 4;
+
+/// Normalized keyboard input events consumed by [`DesktopShell`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyEvent {
+    /// Printable character typed by the user.
+    Char(char),
+    /// Delete the last character in the Intent Surface.
+    Backspace,
+    /// Confirm the selected intent or action.
+    Enter,
+    /// Dismiss overlay or return to active task.
+    Escape,
+    /// Move selection up.
+    Up,
+    /// Move selection down.
+    Down,
+    /// Toggle/open the Central Intent Surface (`Ctrl+Space` or `F2`).
+    ToggleIntent,
+    /// Cycle focus to the next open task (`Ctrl+N`).
+    NextTask,
+    /// Cycle focus to the previous open task (`Ctrl+P`).
+    PrevTask,
+    /// Jump directly to the next `Error` or `PendingInput` task (`Ctrl+A`).
+    JumpAttention,
+    /// Toggle edge-to-edge Fullscreen mode for the focused task (`Ctrl+F` / `Alt+F` / `F11`).
+    ToggleFullscreen,
+    /// Toggle 50/50 2-Slot Split (`Ctrl+S`).
+    ToggleSplit,
+    /// Cycle right-side Live Task Status Rail (`Expanded -> Compact -> Hidden`, `Ctrl+R`).
+    ToggleRail,
+    /// Advance simulated background job progress (`Ctrl+T`).
+    TickBackground,
+    /// Close the currently focused task (`Ctrl+W`).
+    CloseTask,
+    /// Exit the prototype cleanly (`Ctrl+Q`).
+    Quit,
+}
+
+#[derive(Clone, Copy)]
+struct CachedWebView {
+    task_id: TaskId,
+    results: WebSearchResults,
+}
+
+/// Complete, hardware-agnostic state machine and VT100 renderer for the Badger OS PC desktop.
+pub struct DesktopShell<B> {
+    workspace: Workspace,
+    intent_engine: IntentEngine,
+    web_broker: B,
+    intent_open: bool,
+    query_bytes: [u8; MAX_QUERY_BYTES],
+    query_len: usize,
+    selected_idx: usize,
+    notice: InlineText<80>,
+    web_cache: [Option<CachedWebView>; MAX_WEB_CACHE],
+    web_cache_next: usize,
+    spreadsheet_counter: u16,
+    note_counter: u16,
+}
+
+impl DesktopShell<FkWebSearchBroker> {
+    /// Creates a demo-ready [`DesktopShell`] wired to [`FkWebSearchBroker`] and pre-populated
+    /// with realistic background tasks in the right-side Live Task Status Rail.
+    #[must_use]
+    pub fn demo() -> Self {
+        let mut shell = Self::new(FkWebSearchBroker::new());
+        let _ = shell.workspace.open_task(
+            TaskKind::BackgroundJob,
+            "Build Badger OS",
+            "cargo xtask build --release",
+            TaskStatus::InProgress { done: 3, total: 5 },
+            true,
+        );
+        let _ = shell.workspace.open_task(
+            TaskKind::BackgroundJob,
+            "Backup Photos",
+            "badger-store snapshot -> NAS (LAN-Only)",
+            TaskStatus::Done,
+            false,
+        );
+        let _ = shell.workspace.open_task(
+            TaskKind::BackgroundJob,
+            "Sync Server",
+            "Connection refused on peer 10.0.0.4",
+            TaskStatus::Error,
+            false,
+        );
+        let _ = shell.workspace.open_task(
+            TaskKind::BackgroundJob,
+            "Export Report",
+            "Confirm overwrite of Q4-summary.csv?",
+            TaskStatus::PendingInput,
+            false,
+        );
+        shell.notice = InlineText::from_str_truncating(
+            "Type what you want to do (e.g. 'neue tabelle erstellen' or 'Rezept Pfannkuchen')",
+        );
+        shell
+    }
+}
+
+impl<B: WebSearchBroker> DesktopShell<B> {
+    /// Creates an empty [`DesktopShell`] with the Central Intent Surface open by default.
+    #[must_use]
+    pub fn new(web_broker: B) -> Self {
+        Self {
+            workspace: Workspace::new(),
+            intent_engine: IntentEngine::new(),
+            web_broker,
+            intent_open: true,
+            query_bytes: [0; MAX_QUERY_BYTES],
+            query_len: 0,
+            selected_idx: 0,
+            notice: InlineText::empty(),
+            web_cache: [None; MAX_WEB_CACHE],
+            web_cache_next: 0,
+            spreadsheet_counter: 0,
+            note_counter: 0,
+        }
+    }
+
+    /// Read-only access to the underlying [`Workspace`].
+    #[must_use]
+    pub const fn workspace(&self) -> &Workspace {
+        &self.workspace
+    }
+
+    /// Read-only access to the underlying [`IntentEngine`].
+    #[must_use]
+    pub const fn intent_engine(&self) -> &IntentEngine {
+        &self.intent_engine
+    }
+
+    /// Returns `true` while the Central Intent Surface overlay is open.
+    #[must_use]
+    pub const fn is_intent_open(&self) -> bool {
+        self.intent_open
+    }
+
+    /// Current live query typed into the Central Intent Surface.
+    #[must_use]
+    pub fn query(&self) -> &str {
+        core::str::from_utf8(&self.query_bytes[..self.query_len]).unwrap_or("")
+    }
+
+    /// Currently highlighted suggestion index in the Central Intent Surface.
+    #[must_use]
+    pub const fn selected_index(&self) -> usize {
+        self.selected_idx
+    }
+
+    /// Current status notice message.
+    #[must_use]
+    pub fn notice(&self) -> &str {
+        self.notice.as_str()
+    }
+
+    /// Cached web search results for a `WebResults` task, if available.
+    #[must_use]
+    pub fn web_results(&self, id: TaskId) -> Option<&WebSearchResults> {
+        self.web_results_for(id)
+    }
+
+    /// Replaces the live intent query buffer (used by graphical text inputs).
+    pub fn set_query(&mut self, text: &str) {
+        self.clear_query();
+        for ch in text.chars() {
+            self.push_query_char(ch);
+        }
+        self.selected_idx = 0;
+        self.intent_open = true;
+    }
+
+    /// Selects and executes a specific suggestion by index.
+    pub fn confirm_suggestion(&mut self, index: usize) {
+        let suggestions = self.suggestions();
+        if let Some(chosen) = suggestions.get(index) {
+            self.execute_intent(chosen.intent());
+        }
+    }
+
+    /// Focuses a specific task by [`TaskId`] and closes the Intent Surface overlay.
+    pub fn focus_task_by_id(&mut self, id: TaskId) {
+        self.intent_open = false;
+        if self.workspace.focus_task(id).is_ok() {
+            self.set_focus_notice(id);
+        }
+    }
+
+    /// Closes a specific task by [`TaskId`].
+    pub fn close_task_by_id(&mut self, id: TaskId) {
+        if self.workspace.close_task(id).is_ok() {
+            let mut msg = InlineText::<80>::empty();
+            let _ = write_to_inline(&mut msg, format_args!("Closed {id}"));
+            self.notice = msg;
+        }
+    }
+
+    /// Updates a task's [`TaskStatus`] (e.g., confirming a `PendingInput` prompt or retrying an `Error`).
+    pub fn resolve_task(&mut self, id: TaskId, status: TaskStatus, notice: &str) {
+        if self.workspace.update_status(id, status).is_ok() {
+            self.notice = InlineText::from_str_truncating(notice);
+        }
+    }
+
+    /// Explicitly sets the right-side status rail mode.
+    pub fn set_rail_mode(&mut self, mode: RailMode) {
+        self.workspace.set_rail_mode(mode);
+        self.notice = InlineText::from_str_truncating(match mode {
+            RailMode::Expanded => "Right Status Rail: Expanded",
+            RailMode::Compact => "Right Status Rail: Compact badges",
+            RailMode::Hidden => "Right Status Rail: Hidden",
+        });
+    }
+
+    /// Computes live ranked intent suggestions for the current query.
+    #[must_use]
+    pub fn suggestions(&self) -> SuggestionList {
+        self.intent_engine.rank(self.query())
+    }
+
+    /// Processes a single [`KeyEvent`]. Returns `false` when the user requests to quit.
+    pub fn handle_key(&mut self, key: KeyEvent) -> bool {
+        match key {
+            KeyEvent::Quit => return false,
+            KeyEvent::ToggleIntent => {
+                self.intent_open = !self.intent_open;
+                self.selected_idx = 0;
+                return true;
+            }
+            KeyEvent::NextTask => {
+                self.intent_open = false;
+                if let Some(id) = self.workspace.focus_next() {
+                    self.set_focus_notice(id);
+                }
+                return true;
+            }
+            KeyEvent::PrevTask => {
+                self.intent_open = false;
+                if let Some(id) = self.workspace.focus_prev() {
+                    self.set_focus_notice(id);
+                }
+                return true;
+            }
+            KeyEvent::JumpAttention => {
+                self.intent_open = false;
+                if let Some(id) = self.workspace.jump_next_attention() {
+                    self.set_focus_notice(id);
+                } else {
+                    self.notice =
+                        InlineText::from_str_truncating("No tasks need attention right now");
+                }
+                return true;
+            }
+            KeyEvent::ToggleFullscreen => {
+                self.intent_open = false;
+                match self.workspace.toggle_fullscreen() {
+                    Ok(WorkspaceLayout::Fullscreen(_)) => {
+                        self.notice = InlineText::from_str_truncating(
+                            "Fullscreen mode active — press Esc to exit",
+                        );
+                    }
+                    Ok(WorkspaceLayout::SingleFocus(_)) => {
+                        self.notice = InlineText::from_str_truncating("Exited Fullscreen mode");
+                    }
+                    Ok(_) | Err(_) => {
+                        self.notice = InlineText::from_str_truncating(
+                            "Open a task first to enter Fullscreen mode",
+                        );
+                    }
+                }
+                return true;
+            }
+            KeyEvent::ToggleSplit => {
+                self.intent_open = false;
+                match self.workspace.toggle_split() {
+                    Ok(WorkspaceLayout::Split { .. }) => {
+                        self.notice = InlineText::from_str_truncating(
+                            "2-Slot Split active (50/50) — press Ctrl+S again for Single-Focus",
+                        );
+                    }
+                    Ok(WorkspaceLayout::SingleFocus(_)) => {
+                        self.notice =
+                            InlineText::from_str_truncating("Returned to Single-Focus mode");
+                    }
+                    Ok(WorkspaceLayout::Empty | WorkspaceLayout::Fullscreen(_)) | Err(_) => {
+                        self.notice = InlineText::from_str_truncating(
+                            "Open at least two tasks to use 2-Slot Split",
+                        );
+                    }
+                }
+                return true;
+            }
+            KeyEvent::ToggleRail => {
+                let mode = self.workspace.toggle_rail();
+                self.notice = InlineText::from_str_truncating(match mode {
+                    RailMode::Expanded => "Right Status Rail: Expanded",
+                    RailMode::Compact => "Right Status Rail: Compact badges",
+                    RailMode::Hidden => "Right Status Rail: Hidden",
+                });
+                return true;
+            }
+            KeyEvent::TickBackground => {
+                self.tick_background_jobs();
+                return true;
+            }
+            KeyEvent::CloseTask => {
+                if let Some(closed) = self.workspace.close_focused() {
+                    let mut msg = InlineText::<80>::empty();
+                    let _ = write_to_inline(&mut msg, format_args!("Closed {closed}"));
+                    self.notice = msg;
+                }
+                return true;
+            }
+            _ => {}
+        }
+
+        if self.intent_open {
+            self.handle_intent_key(key);
+        } else if key == KeyEvent::Escape {
+            if self.workspace.exit_fullscreen() {
+                self.notice = InlineText::from_str_truncating("Exited Fullscreen mode");
+            }
+        } else if key == KeyEvent::Char('/') {
+            self.intent_open = true;
+            self.selected_idx = 0;
+        }
+        true
+    }
+
+    fn handle_intent_key(&mut self, key: KeyEvent) {
+        let suggestions = self.suggestions();
+        let count = suggestions.len();
+
+        match key {
+            KeyEvent::Escape => {
+                if self.query_len > 0 {
+                    self.clear_query();
+                } else if self.workspace.task_count() > 0 {
+                    self.intent_open = false;
+                }
+            }
+            KeyEvent::Up => {
+                if count > 0 {
+                    self.selected_idx = (self.selected_idx + count - 1) % count;
+                }
+            }
+            KeyEvent::Down => {
+                if count > 0 {
+                    self.selected_idx = (self.selected_idx + 1) % count;
+                }
+            }
+            KeyEvent::Backspace => {
+                self.pop_query_char();
+                self.selected_idx = 0;
+            }
+            KeyEvent::Char(ch) => {
+                self.push_query_char(ch);
+                self.selected_idx = 0;
+            }
+            KeyEvent::Enter => {
+                if let Some(chosen) = suggestions
+                    .get(self.selected_idx)
+                    .or_else(|| suggestions.top())
+                {
+                    self.execute_intent(chosen.intent());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn execute_intent(&mut self, intent: IntentKind) {
+        let query_copy = InlineText::<MAX_QUERY_BYTES>::from_str_truncating(self.query());
+        let query_str = query_copy.as_str().trim();
+
+        // Feed selection back into the probabilistic engine (local online learning).
+        if !query_str.is_empty() {
+            self.intent_engine.record_selection(query_str, intent);
+        }
+
+        match intent {
+            IntentKind::SpreadsheetCreate => {
+                self.spreadsheet_counter = self.spreadsheet_counter.saturating_add(1);
+                let mut title = InlineText::<48>::empty();
+                let _ = write_to_inline(
+                    &mut title,
+                    format_args!("Spreadsheet #{}", self.spreadsheet_counter),
+                );
+                let detail = if query_str.is_empty() {
+                    "New empty table"
+                } else {
+                    query_str
+                };
+                if self
+                    .workspace
+                    .open_task(
+                        TaskKind::Spreadsheet,
+                        title.as_str(),
+                        detail,
+                        TaskStatus::Idle,
+                        true,
+                    )
+                    .is_ok()
+                {
+                    self.notice = InlineText::from_str_truncating(
+                        "Created new spreadsheet — no app selection needed!",
+                    );
+                }
+            }
+            IntentKind::NoteCreate => {
+                self.note_counter = self.note_counter.saturating_add(1);
+                let mut title = InlineText::<48>::empty();
+                let _ = write_to_inline(&mut title, format_args!("Note #{}", self.note_counter));
+                let detail = if query_str.is_empty() {
+                    "Blank document"
+                } else {
+                    query_str
+                };
+                let _ = self.workspace.open_task(
+                    TaskKind::Note,
+                    title.as_str(),
+                    detail,
+                    TaskStatus::Idle,
+                    true,
+                );
+                self.notice = InlineText::from_str_truncating("Opened a fresh note workspace");
+            }
+            IntentKind::CalculatorOpen => {
+                let detail = if query_str.is_empty() {
+                    "Ready for expressions"
+                } else {
+                    query_str
+                };
+                let _ = self.workspace.open_task(
+                    TaskKind::Calculator,
+                    "Calculator",
+                    detail,
+                    TaskStatus::Idle,
+                    true,
+                );
+                self.notice = InlineText::from_str_truncating("Opened Calculator");
+            }
+            IntentKind::SystemSettings => {
+                let _ = self.workspace.open_task(
+                    TaskKind::Settings,
+                    "System Settings",
+                    "Protected Settings Broker (Read-Only Snapshot)",
+                    TaskStatus::Idle,
+                    true,
+                );
+                self.notice = InlineText::from_str_truncating("Opened System Settings");
+            }
+            IntentKind::WebSearch => {
+                let search_term = if query_str.is_empty() {
+                    "Badger OS"
+                } else {
+                    query_str
+                };
+                let results = self.web_broker.search(search_term);
+                let mut title = InlineText::<48>::empty();
+                let _ = write_to_inline(&mut title, format_args!("Web: {search_term}"));
+                if let Ok(task_id) = self.workspace.open_task(
+                    TaskKind::WebResults,
+                    title.as_str(),
+                    search_term,
+                    TaskStatus::Done,
+                    true,
+                ) {
+                    self.web_cache[self.web_cache_next] = Some(CachedWebView { task_id, results });
+                    self.web_cache_next = (self.web_cache_next + 1) % MAX_WEB_CACHE;
+                    self.notice = InlineText::from_str_truncating(
+                        "Fetched web results via isolated Internet-Only broker",
+                    );
+                }
+            }
+        }
+
+        self.clear_query();
+        self.selected_idx = 0;
+        self.intent_open = false;
+    }
+
+    fn tick_background_jobs(&mut self) {
+        let mut updates: [(TaskId, TaskStatus); 16] = [(TaskId::new(0), TaskStatus::Idle); 16];
+        let mut count = 0usize;
+
+        for entry in self.workspace.tasks() {
+            if let TaskStatus::InProgress { done, total } = entry.status() {
+                let next_status = if total > 0 && done + 1 >= total {
+                    TaskStatus::Done
+                } else {
+                    TaskStatus::InProgress {
+                        done: done.saturating_add(1),
+                        total,
+                    }
+                };
+                if count < updates.len() {
+                    updates[count] = (entry.id(), next_status);
+                    count += 1;
+                }
+            }
+        }
+
+        for &(id, status) in &updates[..count] {
+            let _ = self.workspace.update_status(id, status);
+        }
+        self.notice = if count > 0 {
+            InlineText::from_str_truncating("Ticked background task progress in right Status Rail")
+        } else {
+            InlineText::from_str_truncating("All background jobs are settled")
+        };
+    }
+
+    fn set_focus_notice(&mut self, id: TaskId) {
+        if let Some(entry) = self.workspace.task(id) {
+            let mut msg = InlineText::<80>::empty();
+            let _ = write_to_inline(
+                &mut msg,
+                format_args!("Focused: {} [{}]", entry.title(), entry.status()),
+            );
+            self.notice = msg;
+        }
+    }
+
+    fn clear_query(&mut self) {
+        self.query_len = 0;
+    }
+
+    fn push_query_char(&mut self, ch: char) {
+        let mut buf = [0u8; 4];
+        let encoded = ch.encode_utf8(&mut buf);
+        if self.query_len + encoded.len() <= MAX_QUERY_BYTES {
+            self.query_bytes[self.query_len..self.query_len + encoded.len()]
+                .copy_from_slice(encoded.as_bytes());
+            self.query_len += encoded.len();
+        }
+    }
+
+    fn pop_query_char(&mut self) {
+        if self.query_len == 0 {
+            return;
+        }
+        let mut new_len = self.query_len - 1;
+        while new_len > 0 && !is_utf8_char_boundary(self.query_bytes[new_len]) {
+            new_len -= 1;
+        }
+        self.query_len = new_len;
+    }
+
+    fn web_results_for(&self, id: TaskId) -> Option<&WebSearchResults> {
+        self.web_cache
+            .iter()
+            .flatten()
+            .find(|cached| cached.task_id == id)
+            .map(|cached| &cached.results)
+    }
+
+    /// Renders the complete desktop UI as a clean VT100 frame into `out`.
+    pub fn render_vt100(&self, out: &mut impl Write) -> fmt::Result {
+        const TOTAL_WIDTH: usize = 98;
+        let rail_width: usize = match self.workspace.rail_mode() {
+            RailMode::Expanded => 28,
+            RailMode::Compact => 8,
+            RailMode::Hidden => 0,
+        };
+        let main_width = if rail_width > 0 {
+            TOTAL_WIDTH - rail_width - 1
+        } else {
+            TOTAL_WIDTH
+        };
+
+        // Clear screen and move cursor home.
+        out.write_str("\x1b[2J\x1b[H")?;
+
+        // Top bar
+        let mode_label = match self.workspace.layout() {
+            WorkspaceLayout::Empty => "Home",
+            WorkspaceLayout::SingleFocus(_) => "Single-Focus",
+            WorkspaceLayout::Fullscreen(_) => "Fullscreen",
+            WorkspaceLayout::Split { .. } => "2-Slot Split (50/50)",
+        };
+        let alerts = self.workspace.attention_count();
+        writeln!(
+            out,
+            "\x1b[1;36m BADGER OS \x1b[0m| Mode: \x1b[1m{mode_label}\x1b[0m | Attention: \x1b[33m{alerts}\x1b[0m | Learned: {}",
+            self.intent_engine.profile().total_selections()
+        )?;
+        write_rule(out, TOTAL_WIDTH)?;
+
+        // Prepare right rail rows (up to 18 visible lines)
+        let mut rail_lines: [InlineText<32>; 18] = [InlineText::empty(); 18];
+        self.build_rail_lines(&mut rail_lines);
+
+        // Prepare main area rows (18 lines)
+        let mut main_lines: [InlineText<104>; 18] = [InlineText::empty(); 18];
+        if self.intent_open {
+            self.build_intent_lines(&mut main_lines, main_width);
+        } else {
+            self.build_workspace_lines(&mut main_lines, main_width);
+        }
+
+        // Composite main area (left) + Live Task Status Rail (right)
+        for row in 0..18 {
+            write_padded(out, main_lines[row].as_str(), main_width)?;
+            if rail_width > 0 {
+                out.write_str("│")?;
+                write_padded(out, rail_lines[row].as_str(), rail_width)?;
+            }
+            out.write_str("\r\n")?;
+        }
+
+        write_rule(out, TOTAL_WIDTH)?;
+        if !self.notice.is_empty() {
+            writeln!(out, " \x1b[2m{}\x1b[0m\r", self.notice.as_str())?;
+        }
+        writeln!(
+            out,
+            " [Ctrl+Space] Intent [Ctrl+N/P] Switch [Ctrl+A] Alert [Ctrl+F] Full [Ctrl+S] Split [Ctrl+R] Rail [Ctrl+Q] Quit\r"
+        )?;
+        Ok(())
+    }
+
+    fn build_intent_lines(&self, lines: &mut [InlineText<104>; 18], width: usize) {
+        let suggestions = self.suggestions();
+        let _ = write_to_inline(&mut lines[1], format_args!("  What would you like to do?"));
+        let _ = write_to_inline(&mut lines[2], format_args!("  > {}_", self.query()));
+        let _ = write_to_inline(
+            &mut lines[3],
+            format_args!(
+                "  {}",
+                "----------------------------------------------------"
+            ),
+        );
+
+        let mut row = 5usize;
+        for (idx, item) in suggestions.iter().enumerate() {
+            if row >= 15 {
+                break;
+            }
+            let marker = if idx == self.selected_idx {
+                "[Enter]"
+            } else {
+                " [ ↓ ] "
+            };
+            let pointer = if idx == self.selected_idx { ">" } else { " " };
+            if item.intent() == IntentKind::WebSearch && !self.query().trim().is_empty() {
+                let _ = write_to_inline(
+                    &mut lines[row],
+                    format_args!(
+                        " {pointer} {marker} Search web: \"{}\" ({}%)",
+                        self.query().trim(),
+                        item.confidence()
+                    ),
+                );
+            } else {
+                let _ = write_to_inline(
+                    &mut lines[row],
+                    format_args!(
+                        " {pointer} {marker} {} ({}%)",
+                        item.intent().label(),
+                        item.confidence()
+                    ),
+                );
+            }
+            let _ = write_to_inline(
+                &mut lines[row + 1],
+                format_args!("            [{}]", item.intent().category()),
+            );
+            row += 2;
+        }
+
+        if width >= 50 {
+            let _ = write_to_inline(
+                &mut lines[15],
+                format_args!("  Try: 'neue tabelle erstellen', '42 * 13', 'Rezept Pfannkuchen'"),
+            );
+            let _ = write_to_inline(
+                &mut lines[16],
+                format_args!("  [↑/↓] Choose   [Enter] Run   [Esc] Clear/Close"),
+            );
+        }
+    }
+
+    fn build_workspace_lines(&self, lines: &mut [InlineText<104>; 18], width: usize) {
+        match self.workspace.layout() {
+            WorkspaceLayout::Empty => {
+                let _ = write_to_inline(
+                    &mut lines[6],
+                    format_args!("  No active task. Press [Ctrl+Space] or [/] to start."),
+                );
+            }
+            WorkspaceLayout::SingleFocus(id) | WorkspaceLayout::Fullscreen(id) => {
+                if let Some(entry) = self.workspace.task(id) {
+                    self.render_task_pane(entry, lines, 0, width);
+                }
+            }
+            WorkspaceLayout::Split { left, right } => {
+                let half = width.saturating_sub(3) / 2;
+                let mut left_lines: [InlineText<104>; 18] = [InlineText::empty(); 18];
+                let mut right_lines: [InlineText<104>; 18] = [InlineText::empty(); 18];
+                if let Some(l) = self.workspace.task(left) {
+                    self.render_task_pane(l, &mut left_lines, 0, half);
+                }
+                if let Some(r) = self.workspace.task(right) {
+                    self.render_task_pane(r, &mut right_lines, 0, half);
+                }
+                for row in 0..18 {
+                    let _ = write_split_row(
+                        &mut lines[row],
+                        left_lines[row].as_str(),
+                        right_lines[row].as_str(),
+                        half,
+                    );
+                }
+            }
+        }
+    }
+
+    fn render_task_pane(
+        &self,
+        entry: &TaskEntry,
+        lines: &mut [InlineText<104>; 18],
+        start_row: usize,
+        _width: usize,
+    ) {
+        let _ = write_to_inline(
+            &mut lines[start_row],
+            format_args!(
+                " {} {}  [{}]",
+                entry.status().glyph(),
+                entry.title(),
+                entry.kind().label()
+            ),
+        );
+        let _ = write_to_inline(
+            &mut lines[start_row + 1],
+            format_args!(" Status: {} | {}", entry.status(), entry.detail()),
+        );
+        let _ = write_to_inline(
+            &mut lines[start_row + 2],
+            format_args!(" --------------------------------------------------"),
+        );
+
+        match entry.kind() {
+            TaskKind::Spreadsheet => {
+                let _ = write_to_inline(
+                    &mut lines[start_row + 4],
+                    format_args!("   |    A (Item)    |   B (Qty)  |  C (Total)"),
+                );
+                let _ = write_to_inline(
+                    &mut lines[start_row + 5],
+                    format_args!(" --+----------------+------------+------------"),
+                );
+                let _ = write_to_inline(
+                    &mut lines[start_row + 6],
+                    format_args!(" 1 | [Ready]        |          0 |       0.00"),
+                );
+                let _ = write_to_inline(
+                    &mut lines[start_row + 7],
+                    format_args!(" 2 |                |            |           "),
+                );
+                let _ = write_to_inline(
+                    &mut lines[start_row + 8],
+                    format_args!(" 3 |                |            |           "),
+                );
+                let _ = write_to_inline(
+                    &mut lines[start_row + 10],
+                    format_args!(" Sandboxed Offline Container (Zero NetCap)"),
+                );
+            }
+            TaskKind::WebResults => {
+                if let Some(results) = self.web_results_for(entry.id()) {
+                    let mut row = start_row + 4;
+                    for (i, item) in results.iter().enumerate() {
+                        if row + 2 >= lines.len() {
+                            break;
+                        }
+                        let _ = write_to_inline(
+                            &mut lines[row],
+                            format_args!(" {}. {}  ({})", i + 1, item.title(), item.source()),
+                        );
+                        let _ = write_to_inline(
+                            &mut lines[row + 1],
+                            format_args!("    {}", item.snippet()),
+                        );
+                        row += 3;
+                    }
+                }
+            }
+            TaskKind::Calculator => {
+                let _ = write_to_inline(
+                    &mut lines[start_row + 4],
+                    format_args!(" Expression: {}", entry.detail()),
+                );
+                let _ = write_to_inline(
+                    &mut lines[start_row + 6],
+                    format_args!(" Sandboxed Offline Calculator (Zero NetCap)"),
+                );
+            }
+            TaskKind::Note => {
+                let _ = write_to_inline(
+                    &mut lines[start_row + 4],
+                    format_args!(" Document ready in encrypted user realm."),
+                );
+                let _ = write_to_inline(
+                    &mut lines[start_row + 6],
+                    format_args!(" Topic: {}", entry.detail()),
+                );
+            }
+            TaskKind::Settings => {
+                let _ = write_to_inline(
+                    &mut lines[start_row + 4],
+                    format_args!(" Theme: Minimal Calm  |  Rail: Right (Default)"),
+                );
+                let _ = write_to_inline(
+                    &mut lines[start_row + 5],
+                    format_args!(" Intent Engine: Offline Probabilistic (Zero LLM)"),
+                );
+                let _ = write_to_inline(
+                    &mut lines[start_row + 6],
+                    format_args!(" Network Policy: Offline / LAN-Only / Internet-Only"),
+                );
+            }
+            TaskKind::BackgroundJob => {
+                let _ = write_to_inline(
+                    &mut lines[start_row + 4],
+                    format_args!(" Command/Detail: {}", entry.detail()),
+                );
+                let _ = write_to_inline(
+                    &mut lines[start_row + 6],
+                    format_args!(" Press [Ctrl+T] to advance live background progress."),
+                );
+            }
+        }
+    }
+
+    fn build_rail_lines(&self, lines: &mut [InlineText<32>; 18]) {
+        match self.workspace.rail_mode() {
+            RailMode::Hidden => {}
+            RailMode::Compact => {
+                let _ = write_to_inline(&mut lines[0], format_args!(" TASKS"));
+                for (i, entry) in self.workspace.tasks().enumerate() {
+                    let row = 2 + i;
+                    if row >= lines.len() {
+                        break;
+                    }
+                    let focus = if self.workspace.focused_id() == Some(entry.id()) {
+                        ">"
+                    } else {
+                        " "
+                    };
+                    let _ = write_to_inline(
+                        &mut lines[row],
+                        format_args!("{focus}{} #{}", entry.status().glyph(), entry.id().raw()),
+                    );
+                }
+            }
+            RailMode::Expanded => {
+                let _ = write_to_inline(&mut lines[0], format_args!(" LIVE TASK STATUS"));
+                let _ = write_to_inline(&mut lines[1], format_args!(" ------------------------"));
+                let mut row = 2usize;
+                for entry in self.workspace.tasks() {
+                    if row + 1 >= lines.len() {
+                        break;
+                    }
+                    let focus = if self.workspace.focused_id() == Some(entry.id()) {
+                        ">"
+                    } else {
+                        " "
+                    };
+                    let _ = write_to_inline(
+                        &mut lines[row],
+                        format_args!("{focus}{} {}", entry.status().glyph(), entry.title()),
+                    );
+                    let _ =
+                        write_to_inline(&mut lines[row + 1], format_args!("   {}", entry.status()));
+                    row += 2;
+                }
+            }
+        }
+    }
+}
+
+const fn is_utf8_char_boundary(byte: u8) -> bool {
+    (byte & 0b1100_0000) != 0b1000_0000
+}
+
+fn write_rule(out: &mut impl Write, width: usize) -> fmt::Result {
+    for _ in 0..width {
+        out.write_char('─')?;
+    }
+    out.write_str("\r\n")
+}
+
+fn write_padded(out: &mut impl Write, text: &str, width: usize) -> fmt::Result {
+    let mut written = 0usize;
+    for ch in text.chars() {
+        if written >= width {
+            break;
+        }
+        out.write_char(ch)?;
+        written += 1;
+    }
+    while written < width {
+        out.write_char(' ')?;
+        written += 1;
+    }
+    Ok(())
+}
+
+fn write_split_row(
+    dest: &mut InlineText<104>,
+    left: &str,
+    right: &str,
+    half: usize,
+) -> fmt::Result {
+    let mut buf = InlineBuf::<104>::new();
+    write_padded(&mut buf, left, half)?;
+    buf.write_str(" │ ")?;
+    write_padded(&mut buf, right, half)?;
+    *dest = InlineText::from_str_truncating(buf.as_str());
+    Ok(())
+}
+
+struct InlineBuf<const N: usize> {
+    bytes: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> InlineBuf<N> {
+    const fn new() -> Self {
+        Self {
+            bytes: [0; N],
+            len: 0,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
+    }
+}
+
+impl<const N: usize> Write for InlineBuf<N> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        for ch in s.chars() {
+            let mut tmp = [0u8; 4];
+            let enc = ch.encode_utf8(&mut tmp);
+            if self.len + enc.len() > N {
+                break;
+            }
+            self.bytes[self.len..self.len + enc.len()].copy_from_slice(enc.as_bytes());
+            self.len += enc.len();
+        }
+        Ok(())
+    }
+}
+
+fn write_to_inline<const N: usize>(
+    dest: &mut InlineText<N>,
+    args: fmt::Arguments<'_>,
+) -> fmt::Result {
+    let mut buf = InlineBuf::<N>::new();
+    buf.write_fmt(args)?;
+    *dest = InlineText::from_str_truncating(buf.as_str());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn type_text<B: WebSearchBroker>(shell: &mut DesktopShell<B>, text: &str) {
+        for ch in text.chars() {
+            assert!(shell.handle_key(KeyEvent::Char(ch)));
+        }
+    }
+
+    #[test]
+    fn typing_german_spreadsheet_intent_creates_spreadsheet_task() {
+        let mut shell = DesktopShell::demo();
+        type_text(&mut shell, "möchte neue tabelle erstellen");
+        assert_eq!(
+            shell.suggestions().top().unwrap().intent(),
+            IntentKind::SpreadsheetCreate
+        );
+
+        assert!(shell.handle_key(KeyEvent::Enter));
+        assert!(!shell.is_intent_open());
+        let focused = shell.workspace().focused_id().unwrap();
+        assert_eq!(
+            shell.workspace().task(focused).unwrap().kind(),
+            TaskKind::Spreadsheet
+        );
+    }
+
+    #[test]
+    fn typing_pancake_recipe_opens_isolated_web_search_results() {
+        let mut shell = DesktopShell::demo();
+        type_text(&mut shell, "Rezept Pfannkuchen");
+        assert_eq!(
+            shell.suggestions().top().unwrap().intent(),
+            IntentKind::WebSearch
+        );
+
+        assert!(shell.handle_key(KeyEvent::Enter));
+        let focused = shell.workspace().focused_id().unwrap();
+        let entry = shell.workspace().task(focused).unwrap();
+        assert_eq!(entry.kind(), TaskKind::WebResults);
+        assert!(entry.title().contains("Pfannkuchen"));
+    }
+
+    #[test]
+    fn attention_jump_and_two_slot_split_work_via_keyboard() {
+        let mut shell = DesktopShell::demo();
+        assert!(shell.handle_key(KeyEvent::JumpAttention));
+        let err_id = shell.workspace().focused_id().unwrap();
+        assert_eq!(
+            shell.workspace().task(err_id).unwrap().status(),
+            TaskStatus::Error
+        );
+
+        assert!(shell.handle_key(KeyEvent::ToggleSplit));
+        assert!(matches!(
+            shell.workspace().layout(),
+            WorkspaceLayout::Split { left, .. } if left == err_id
+        ));
+        assert_eq!(shell.workspace().rail_mode(), RailMode::Compact);
+    }
+
+    #[test]
+    fn renders_clean_vt100_frame_without_heap() {
+        let shell = DesktopShell::demo();
+        let mut out = InlineBuf::<4096>::new();
+        shell.render_vt100(&mut out).unwrap();
+        let rendered = out.as_str();
+        assert!(rendered.contains("BADGER OS"));
+        assert!(rendered.contains("LIVE TASK STATUS"));
+        assert!(rendered.contains("What would you like to do?"));
+    }
+
+    #[test]
+    fn fullscreen_toggle_and_escape_work_via_keyboard() {
+        let mut shell = DesktopShell::demo();
+        let focused = shell.workspace().focused_id().unwrap();
+
+        assert!(shell.handle_key(KeyEvent::ToggleFullscreen));
+        assert!(!shell.is_intent_open());
+        assert_eq!(
+            shell.workspace().layout(),
+            WorkspaceLayout::Fullscreen(focused)
+        );
+        assert_eq!(shell.workspace().rail_mode(), RailMode::Hidden);
+
+        assert!(shell.handle_key(KeyEvent::Escape));
+        assert_eq!(
+            shell.workspace().layout(),
+            WorkspaceLayout::SingleFocus(focused)
+        );
+        assert_eq!(shell.workspace().rail_mode(), RailMode::Expanded);
+    }
+
+    #[test]
+    fn resolves_pending_task_and_clears_attention() {
+        let mut shell = DesktopShell::demo();
+        let initial_alerts = shell.workspace().attention_count();
+        assert!(initial_alerts >= 1);
+
+        assert!(shell.handle_key(KeyEvent::JumpAttention));
+        let alert_id = shell.workspace().focused_id().unwrap();
+        shell.resolve_task(alert_id, TaskStatus::Done, "Confirmed");
+        assert_eq!(
+            shell.workspace().task(alert_id).unwrap().status(),
+            TaskStatus::Done
+        );
+        assert_eq!(shell.workspace().attention_count(), initial_alerts - 1);
+    }
+}

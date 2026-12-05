@@ -742,6 +742,30 @@ impl<P: ArtifactProfile> Task for LinuxShell<'_, P> {
     }
 }
 
+/// Launches the interactive keyboard-first Badger OS desktop prototype (`badger-desktop-shell`).
+pub struct LinuxDesktop<'a, P> {
+    workspace: &'a Path,
+    profile: P,
+}
+
+impl<'a, P> LinuxDesktop<'a, P> {
+    /// Code-free primary constructor binding `workspace` and `profile`.
+    pub const fn new(workspace: &'a Path, profile: P) -> Self {
+        Self { workspace, profile }
+    }
+}
+
+impl<P: ArtifactProfile> Task for LinuxDesktop<'_, P> {
+    fn perform(&self) -> Result<(), String> {
+        let args = ["run", "--package", "badger-desktop-shell"]
+            .iter()
+            .chain(self.profile.cargo_flags())
+            .map(OsString::from)
+            .collect();
+        DynamicProcess::new(self.workspace, "cargo", args).perform()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

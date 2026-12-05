@@ -19,6 +19,7 @@ pub mod driver;
 pub mod envelope;
 pub mod gate;
 pub mod handle;
+pub mod status;
 pub mod wire;
 
 #[cfg(target_arch = "aarch64")]
@@ -42,4 +43,5 @@ pub use gate::{
 pub use handle::{
     ChannelHandle, DmaHandle, ExclusivePage, FrozenPage, IrqHandle, MmioHandle, TimerHandle,
 };
+pub use status::TaskStatus;
 pub use wire::{CapSlot, CapTransfer, IpcStatus, IpcVerb, WireFrame};

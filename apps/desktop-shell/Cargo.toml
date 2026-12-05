@@ -1,0 +1,11 @@
+[package]
+name = "badger-desktop-shell"
+version = "0.1.0"
+edition = "2021"
+description = "Keyboard-first, intent-driven Classic PC desktop shell prototype with right-side Live Task Status Rail for Badger OS"
+license = "MIT"
+
+[dependencies]
+badger-abi = { path = "../../abi" }
+badger-intent = { path = "../../services/intent" }
+badger-workspace = { path = "../../services/workspace" }

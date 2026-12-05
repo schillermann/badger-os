@@ -10,7 +10,7 @@ pub mod task;
 
 pub use cargo::{
     ArtifactProfile, ClippyAudit, DebugProfile, FormatAudit, HostSuite, KernelCompilation,
-    LinuxSimulation, QualityGate, ReleaseProfile, WatchedBuild, WorkspaceCheck,
+    LinuxDesktop, LinuxSimulation, QualityGate, ReleaseProfile, WatchedBuild, WorkspaceCheck,
 };
 pub use cli::{CliTask, ExitStatus, UsageManual};
 pub use policy::{
