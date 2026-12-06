@@ -385,20 +385,6 @@
     border-color: var(--accent);
     box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.22), var(--shadow-card);
   }
-  .nav-mode-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    padding: 2px 8px;
-    border-radius: 999px;
-    background: var(--accent);
-    color: #ffffff;
-    font-size: 10.5px;
-    font-weight: 700;
-    letter-spacing: 0.04em;
-    text-transform: uppercase;
-    flex-shrink: 0;
-  }
   .desktop.nav-active .note-area:focus,
   .desktop.nav-active .calc-input:focus,
   .desktop.nav-active .note-title-input:focus {
@@ -454,12 +440,28 @@
     transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
   }
   .desktop.nav-active .tc-num {
-    background: var(--accent);
-    border-color: var(--accent);
-    color: #ffffff;
+    color: var(--text);
   }
-  .task-card.cmd-selected {
-    box-shadow: inset 3px 0 0 var(--accent), inset 0 0 0 1px rgba(59, 130, 246, 0.35);
+  .desktop.nav-region-rail .rail {
+    border-left-color: var(--accent);
+    box-shadow: inset 2px 0 0 var(--accent);
+  }
+  .desktop.nav-region-rail .rail-heading {
+    color: var(--accent);
+  }
+  .desktop.nav-region-rail .task-card.active:not(.cmd-selected) {
+    box-shadow: inset 3px 0 0 var(--border-strong);
+  }
+  .desktop.nav-region-app .card.focused {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.24), var(--shadow-card);
+  }
+  .desktop.fullscreen.nav-region-app .card.focused {
+    box-shadow: inset 0 0 0 2.5px var(--accent);
+  }
+  .desktop.nav-active:not(.nav-region-app) .card.focused {
+    border-color: var(--card-border);
+    box-shadow: var(--shadow-card);
   }
 
   .card {
@@ -702,14 +704,15 @@
     transition: background 120ms ease, box-shadow 120ms ease, border-color 120ms ease;
     color: var(--text);
   }
-  .task-card:not(.st-done):not(.st-pending):not(.st-error):hover {
+  .task-card:hover {
     background: var(--card-subtle-bg);
   }
-  .task-card.st-done { background: var(--ok-bg); border-bottom-color: var(--ok-border); }
-  .task-card.st-pending { background: var(--warn-bg); border-bottom-color: var(--warn-border); }
-  .task-card.st-error { background: var(--err-bg); border-bottom-color: var(--err-border); }
   .task-card.active {
     box-shadow: inset 3px 0 0 var(--accent);
+  }
+  .task-card.cmd-selected {
+    background: var(--card-subtle-bg);
+    box-shadow: inset 4px 0 0 var(--accent), inset 0 0 0 1px rgba(59, 130, 246, 0.45);
   }
 
   .tc-head { display: flex; align-items: center; gap: 9px; font-weight: 600; font-size: 13.5px; padding-right: 18px; }
@@ -1010,7 +1013,6 @@
       </span>
       <input id="intent-input" class="intent-input" type="text" autocomplete="off"
              placeholder="What would you like to do? (e.g. 'neue tabelle erstellen', '42 * 13', 'Rezept Pfannkuchen')">
-      <span class="nav-mode-pill hidden-el" id="search-nav-pill">NAV · W/S</span>
       <kbd id="search-kbd-hint">Alt+Space</kbd>
     </div>
 
@@ -1120,8 +1122,6 @@ const appState = {}; // Local interactive widget state keyed by task.id
 const desktopEl = document.getElementById('desktop');
 const inputEl = document.getElementById('intent-input');
 const searchShellEl = document.getElementById('search-bar-shell');
-const searchNavPillEl = document.getElementById('search-nav-pill');
-const searchKbdHintEl = document.getElementById('search-kbd-hint');
 const searchResultsEl = document.getElementById('search-results-card');
 const stageEl = document.getElementById('stage');
 const homeHeaderEl = document.getElementById('home-header');
@@ -1877,13 +1877,15 @@ function updateNavUI() {
   const isFullscreenActive = Boolean(state.is_fullscreen && !state.intent_open && hasTasks);
   const ctx = currentNavContext();
   const isSearchNav = navMode && ctx === 'search';
+  const isAppNav = navMode && (ctx === 'app' || ctx === 'editor');
   const isRailNav = navMode && ctx === 'rail';
 
   desktopEl.classList.toggle('nav-active', navMode);
   desktopEl.classList.toggle('nav-desktop', isRailNav);
+  desktopEl.classList.toggle('nav-region-search', isSearchNav);
+  desktopEl.classList.toggle('nav-region-app', isAppNav);
+  desktopEl.classList.toggle('nav-region-rail', isRailNav);
   searchShellEl.classList.toggle('nav-mode', isSearchNav);
-  searchNavPillEl.classList.toggle('hidden-el', !isSearchNav);
-  searchKbdHintEl.classList.toggle('hidden-el', isSearchNav);
   commandBarEl.classList.toggle('hidden-el', !navMode);
   bottomHintsEl.classList.toggle('hidden-el', navMode || isFullscreenActive);
 
