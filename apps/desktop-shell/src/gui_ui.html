@@ -800,27 +800,11 @@
   .tc-detail.st-err { color: var(--err); }
   .tc-detail.st-warn { color: var(--warn); }
 
-  .tc-progress-track {
-    margin-top: 8px;
-    width: 100%;
-    height: 4px;
-    border-radius: 999px;
-    background: var(--border-soft);
-    overflow: hidden;
-  }
-  .tc-progress-fill {
-    height: 100%;
-    border-radius: 999px;
-    background: var(--accent);
-    transition: width 220ms ease;
-  }
-
   .rail.compact .rail-top { padding: 0 10px; justify-content: center; }
   .rail.compact .rail-heading,
   .rail.compact .tc-title,
   .rail.compact .tc-foot,
   .rail.compact .tc-detail,
-  .rail.compact .tc-progress-track,
   .rail.compact .tc-close,
   .rail.compact .rail-footer { display: none; }
   .rail.compact .task-card { padding: 14px 0 8px 0; display: flex; justify-content: center; }
@@ -1111,21 +1095,19 @@
     <!-- Floating Keyboard Shortcuts Cheat Sheet (toggled via ?) -->
     <div class="shortcuts-popover hidden-el" id="shortcuts-popover">
       <div class="shortcuts-head">
-        <span>Keyboard Controls (Unified CapsLock · WASD)</span>
+        <span>Keyboard Controls (Focus-Scoped · CapsLock WASD)</span>
         <button class="icon-btn" onclick="toggleShortcuts(false)" title="Close">✕</button>
       </div>
-      <div class="shortcut-row"><span>Toggle Nav / Command Mode (everywhere!)</span><span><kbd>CapsLock</kbd></span></div>
-      <div class="shortcut-row"><span>Switch Region: Search ↔ App ↔ Active Tasks</span><span><kbd>A</kbd> / <kbd>D</kbd></span></div>
-      <div class="shortcut-row"><span>Jump Directly to Active Task #1–9 (in NAV)</span><span><kbd>1</kbd>–<kbd>9</kbd></span></div>
-      <div class="shortcut-row"><span>Inside Search / App / Tasks: Browse & Trigger</span><span><kbd>W</kbd>/<kbd>S</kbd> + <kbd>Enter</kbd></span></div>
-      <div class="shortcut-row"><span>In Text Editors & Cells: Move Cursor</span><span><kbd>W</kbd>/<kbd>A</kbd>/<kbd>S</kbd>/<kbd>D</kbd> (no chords!)</span></div>
-      <div class="shortcut-row"><span>From Editor to Active Tasks Rail (in NAV)</span><span><kbd>Tab</kbd></span></div>
-      <div class="shortcut-row"><span>Open / Focus Intent Search</span><span><kbd>CapsLock</kbd> → <kbd>Space</kbd> / <kbd>Alt+Space</kbd></span></div>
-      <div class="shortcut-row"><span>Toggle Fullscreen (edge-to-edge)</span><span><kbd>CapsLock</kbd> → <kbd>F</kbd> / <kbd>F11</kbd></span></div>
-      <div class="shortcut-row"><span>Toggle 50/50 2-Slot Split</span><span><kbd>CapsLock</kbd> → <kbd>T</kbd></span></div>
-      <div class="shortcut-row"><span>Jump to Error or Pending Task</span><span><kbd>CapsLock</kbd> → <kbd>E</kbd></span></div>
-      <div class="shortcut-row"><span>Cycle Right Status Rail</span><span><kbd>CapsLock</kbd> → <kbd>R</kbd></span></div>
-      <div class="shortcut-row"><span>Close Focused Task</span><span><kbd>CapsLock</kbd> → <kbd>Q</kbd></span></div>
+      <div class="shortcut-row"><span>Toggle Nav / Command Mode (Global)</span><span><kbd>CapsLock</kbd></span></div>
+      <div class="shortcut-row"><span>Switch Area: Search ↔ App ↔ Active Tasks</span><span><kbd>A</kbd> / <kbd>D</kbd></span></div>
+      <div class="shortcut-row"><span>Search: Browse & Run Suggestions</span><span><kbd>W</kbd>/<kbd>S</kbd> + <kbd>Enter</kbd></span></div>
+      <div class="shortcut-row"><span>Editor: Move Cursor / Leave to Tasks</span><span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> · <kbd>Tab</kbd></span></div>
+      <div class="shortcut-row"><span>App: Toggle Fullscreen / 50/50 Split</span><span><kbd>F</kbd> · <kbd>T</kbd></span></div>
+      <div class="shortcut-row"><span>App: Close Focused App</span><span><kbd>Q</kbd></span></div>
+      <div class="shortcut-row"><span>Active Tasks: Browse & Open</span><span><kbd>W</kbd>/<kbd>S</kbd> + <kbd>Enter</kbd></span></div>
+      <div class="shortcut-row"><span>Active Tasks: Jump Directly to Task #1–9</span><span><kbd>1</kbd>–<kbd>9</kbd></span></div>
+      <div class="shortcut-row"><span>Active Tasks: Jump to Error / Pending</span><span><kbd>E</kbd></span></div>
+      <div class="shortcut-row"><span>Active Tasks: Cycle Rail / Close Task</span><span><kbd>R</kbd> · <kbd>Q</kbd></span></div>
     </div>
 
     <!-- Unified Navigation / Command Mode Bar (toggled via CapsLock everywhere) -->
@@ -1200,6 +1182,7 @@ function isEditableElement(el) {
 function currentNavContext() {
   if (state && state.intent_open) return 'search';
   const active = document.activeElement;
+  if (active && active.closest && active.closest('.rail')) return 'rail';
   if (isEditableElement(active) && active !== inputEl) return 'editor';
   if (railNavFocused) return 'rail';
   if (state && state.tasks.length > 0 && state.focused_id != null) return 'app';
@@ -1609,10 +1592,6 @@ function renderTaskStatusDetail(task) {
 }
 
 function renderTaskExtra(task) {
-  if (task.status_kind === 'InProgress' && task.total > 0) {
-    const pct = Math.max(0, Math.min(100, Math.round((task.done / task.total) * 100)));
-    return `<div class="tc-progress-track" aria-hidden="true"><div class="tc-progress-fill" style="width:${pct}%"></div></div>`;
-  }
   if ((task.status_kind === 'Error' || task.status_kind === 'PendingInput') && task.detail) {
     const cls = task.status_kind === 'Error' ? 'st-err' : 'st-warn';
     return `<div class="tc-detail ${cls}" title="${esc(task.detail)}">${esc(task.detail)}</div>`;
@@ -1901,6 +1880,11 @@ function renderSuggestions() {
 
 function renderRail() {
   if (!state) return;
+  if (state.tasks.length === 0) {
+    commandRailIdx = 0;
+  } else if (commandRailIdx >= state.tasks.length) {
+    commandRailIdx = state.tasks.length - 1;
+  }
   const railNav = navMode && currentNavContext() === 'rail';
   const railEl = document.getElementById('rail');
   railEl.className = 'rail ' + (state.rail_mode === 'Compact' ? 'compact' : state.rail_mode === 'Hidden' ? 'hidden' : '');
@@ -1963,7 +1947,6 @@ function updateNavUI() {
         <span><kbd>A</kbd>/<kbd>D</kbd> Area</span>
         <span><kbd>W</kbd>/<kbd>S</kbd> List</span>
         <span><kbd>Enter</kbd> Run</span>
-        <span><kbd>1</kbd>–<kbd>9</kbd> Tasks</span>
         <span><kbd>CapsLock</kbd> Type</span>
         <span><kbd>Esc</kbd> Back</span>
       `;
@@ -1971,7 +1954,6 @@ function updateNavUI() {
       commandBarEl.innerHTML = `
         <span class="cmd-pill-label">NAV · Editor</span>
         <span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> Cursor</span>
-        <span><kbd>1</kbd>–<kbd>9</kbd> Tasks</span>
         <span><kbd>Tab</kbd> Rail</span>
         <span><kbd>CapsLock</kbd> Type</span>
         <span><kbd>Esc</kbd> Exit Nav</span>
@@ -1982,9 +1964,9 @@ function updateNavUI() {
         <span><kbd>A</kbd>/<kbd>D</kbd> Area</span>
         <span><kbd>W</kbd>/<kbd>S</kbd> Controls</span>
         <span><kbd>Enter</kbd> Trigger</span>
-        <span><kbd>1</kbd>–<kbd>9</kbd> Tasks</span>
         <span><kbd>F</kbd> Full</span>
         <span><kbd>T</kbd> Split</span>
+        <span><kbd>Q</kbd> Close</span>
         <span><kbd>CapsLock</kbd> Exit</span>
       `;
     } else {
@@ -1994,8 +1976,6 @@ function updateNavUI() {
         <span><kbd>W</kbd>/<kbd>S</kbd> Browse</span>
         <span><kbd>Enter</kbd> Open</span>
         <span><kbd>1</kbd>–<kbd>9</kbd> Task</span>
-        <span><kbd>F</kbd> Full</span>
-        <span><kbd>T</kbd> Split</span>
         <span><kbd>E</kbd> Alert</span>
         <span><kbd>R</kbd> Rail</span>
         <span><kbd>Q</kbd> Close</span>
@@ -2078,7 +2058,14 @@ inputEl.addEventListener('input', () => {
   postAction({ query: inputEl.value });
 });
 
-document.addEventListener('focusin', () => {
+document.addEventListener('focusin', (e) => {
+  if (e.target && e.target.closest) {
+    if (e.target.closest('.stage')) {
+      railNavFocused = false;
+    } else if (e.target.closest('.rail')) {
+      railNavFocused = true;
+    }
+  }
   if (navMode && state) updateNavUI();
 });
 
@@ -2089,6 +2076,8 @@ document.addEventListener('focusout', () => {
 window.addEventListener('keydown', (e) => {
   const active = document.activeElement;
   const isEditing = isEditableElement(active);
+  const k = e.key.toLowerCase();
+  const ctx = currentNavContext();
 
   // Unified toggle key everywhere (Desktop, Tasks, Search, Text Editors): CapsLock
   if (e.code === 'CapsLock' || e.key === 'CapsLock') {
@@ -2101,19 +2090,6 @@ window.addEventListener('keydown', (e) => {
 
   // Unified Navigation / Command Mode (active after 1x CapsLock)
   if (navMode) {
-    const k = e.key.toLowerCase();
-    const ctx = currentNavContext();
-
-    // Global in NAV mode: 1-9 always jumps directly to Active Task #1-#9!
-    if (!e.ctrlKey && !e.metaKey && !e.altKey && k >= '1' && k <= '9') {
-      e.preventDefault();
-      const idx = Number(k) - 1;
-      if (state && state.tasks[idx]) {
-        openTaskFromRail(state.tasks[idx].id);
-      }
-      return;
-    }
-
     // 1) Search Field & Suggestions List
     if (ctx === 'search') {
       if (k === 'a') { e.preventDefault(); cycleNavRegion(-1); return; }
@@ -2185,17 +2161,16 @@ window.addEventListener('keydown', (e) => {
         }
         return;
       }
+      // App-area shortcuts only (Fullscreen, Split, Background step, Close App)
       if (k === 'f') { sendKey('ToggleFullscreen'); return; }
       if (k === 't') { sendKey('ToggleSplit'); return; }
-      if (k === 'e') { sendKey('JumpAttention'); return; }
-      if (k === 'r') { sendKey('ToggleRail'); return; }
       if (k === 'p') { sendKey('TickBackground'); return; }
       if (k === 'q') { sendKey('CloseTask'); return; }
       if (e.key === '?') { toggleShortcuts(true); return; }
       return;
     }
 
-    // 4) Right-Side Active Tasks Rail
+    // 4) Right-Side Active Tasks Rail (only rail/task-list shortcuts)
     if (e.code === 'Space' && e.repeat) { e.preventDefault(); return; }
     e.preventDefault();
     if (k === 'a') { cycleNavRegion(-1); return; }
@@ -2207,6 +2182,13 @@ window.addEventListener('keydown', (e) => {
     }
     if (k === 'escape') { setNavMode(false); return; }
     if (e.code === 'Space' || k === '/') { focusSearchNav(); return; }
+    if (!e.ctrlKey && !e.metaKey && !e.altKey && k >= '1' && k <= '9') {
+      const idx = Number(k) - 1;
+      if (state && state.tasks[idx]) {
+        openTaskFromRail(state.tasks[idx].id);
+      }
+      return;
+    }
     if (e.key === 'ArrowDown' || k === 's') {
       if (state && state.tasks.length > 0) {
         railNavFocused = true;
@@ -2230,64 +2212,85 @@ window.addEventListener('keydown', (e) => {
       if (target) openTaskFromRail(target.id);
       return;
     }
-    if (k === 'f') { sendKey('ToggleFullscreen'); return; }
-    if (k === 't') { sendKey('ToggleSplit'); return; }
     if (k === 'e') { sendKey('JumpAttention'); return; }
     if (k === 'r') { sendKey('ToggleRail'); return; }
-    if (k === 'p') { sendKey('TickBackground'); return; }
-    if (k === 'q') { sendKey('CloseTask'); return; }
+    if (k === 'q') {
+      const target = state && state.tasks[commandRailIdx];
+      if (target) {
+        postAction({ close: String(target.id) });
+      }
+      return;
+    }
     if (e.key === '?') { toggleShortcuts(true); return; }
     return;
   }
 
-  // Optional Alt+WASD quick fallback when not in CapsLock Nav Mode
-  if (e.altKey && !e.ctrlKey && !e.metaKey) {
-    const k = e.key.toLowerCase();
-    if (state && state.intent_open) {
-      if (k === 'w') { e.preventDefault(); sendKey('Up'); return; }
-      if (k === 's') { e.preventDefault(); sendKey('Down'); return; }
-      if (k === 'a') { e.preventDefault(); moveCaret(inputEl, 'left'); return; }
-      if (k === 'd') { e.preventDefault(); moveCaret(inputEl, 'right'); return; }
-    } else if (isEditing) {
-      if (k === 'w') { e.preventDefault(); moveCaret(active, 'up'); return; }
-      if (k === 's') { e.preventDefault(); moveCaret(active, 'down'); return; }
-      if (k === 'a') { e.preventDefault(); moveCaret(active, 'left'); return; }
-      if (k === 'd') { e.preventDefault(); moveCaret(active, 'right'); return; }
-    }
-  }
-
-  if ((e.altKey && e.code === 'Space') || (e.ctrlKey && e.key.toLowerCase() === 'k')) {
+  // Global focus-switching & help shortcuts outside Nav Mode
+  if ((e.altKey && e.code === 'Space') || (e.ctrlKey && k === 'k')) {
     e.preventDefault(); toggleShortcuts(false); sendKey('ToggleIntent'); return;
   }
-  if (e.altKey && e.key.toLowerCase() === 'n') { e.preventDefault(); sendKey('NextTask'); return; }
-  if (e.altKey && e.key.toLowerCase() === 'p') { e.preventDefault(); sendKey('PrevTask'); return; }
-  if (e.altKey && e.key.toLowerCase() === 'a') { e.preventDefault(); sendKey('JumpAttention'); return; }
-  if ((e.altKey && e.key.toLowerCase() === 'f') || e.key === 'F11') { e.preventDefault(); toggleShortcuts(false); sendKey('ToggleFullscreen'); return; }
-  if (e.altKey && e.key.toLowerCase() === 's') { e.preventDefault(); sendKey('ToggleSplit'); return; }
-  if (e.altKey && e.key.toLowerCase() === 'r') { e.preventDefault(); sendKey('ToggleRail'); return; }
-  if (e.altKey && e.key.toLowerCase() === 't') { e.preventDefault(); sendKey('TickBackground'); return; }
-  if (e.altKey && e.key.toLowerCase() === 'w') { e.preventDefault(); sendKey('CloseTask'); return; }
-
   if (e.key === '?' && !isEditing) {
     e.preventDefault(); toggleShortcuts(); return;
   }
-
   if (e.key === 'Escape' && shortcutsOpen) {
     e.preventDefault(); toggleShortcuts(false); return;
   }
 
-  if (state && state.intent_open) {
+  // Focus-scoped shortcuts outside Nav Mode
+  if (ctx === 'search') {
+    if (e.altKey && !e.ctrlKey && !e.metaKey) {
+      if (k === 'w') { e.preventDefault(); sendKey('Up'); return; }
+      if (k === 's') { e.preventDefault(); sendKey('Down'); return; }
+      if (k === 'a') { e.preventDefault(); moveCaret(inputEl, 'left'); return; }
+      if (k === 'd') { e.preventDefault(); moveCaret(inputEl, 'right'); return; }
+    }
     if (e.key === 'ArrowDown') { e.preventDefault(); sendKey('Down'); return; }
     if (e.key === 'ArrowUp') { e.preventDefault(); sendKey('Up'); return; }
-    if (e.key === 'Enter') { e.preventDefault(); sendKey('Enter'); return; }
+    if (e.key === 'Enter') { e.preventDefault(); postAction({ key: 'Enter' }).then(() => focusActiveTaskCard()); return; }
     if (e.key === 'Escape') { e.preventDefault(); sendKey('Escape'); return; }
-  } else if (e.key === 'Escape') {
-    if (isEditing) {
-      active.blur();
-    } else if (state && state.is_fullscreen) {
+    return;
+  }
+
+  if (ctx === 'editor') {
+    if (e.altKey && !e.ctrlKey && !e.metaKey) {
+      if (k === 'w') { e.preventDefault(); moveCaret(active, 'up'); return; }
+      if (k === 's') { e.preventDefault(); moveCaret(active, 'down'); return; }
+      if (k === 'a') { e.preventDefault(); moveCaret(active, 'left'); return; }
+      if (k === 'd') { e.preventDefault(); moveCaret(active, 'right'); return; }
+      if (k === 'f') { e.preventDefault(); toggleShortcuts(false); sendKey('ToggleFullscreen'); return; }
+      if (k === 't') { e.preventDefault(); sendKey('TickBackground'); return; }
+    }
+    if (e.key === 'F11') { e.preventDefault(); toggleShortcuts(false); sendKey('ToggleFullscreen'); return; }
+    if (e.key === 'Escape') { active.blur(); return; }
+    return;
+  }
+
+  if (ctx === 'app') {
+    if ((e.altKey && k === 'f') || e.key === 'F11') { e.preventDefault(); toggleShortcuts(false); sendKey('ToggleFullscreen'); return; }
+    if (e.altKey && k === 's') { e.preventDefault(); sendKey('ToggleSplit'); return; }
+    if (e.altKey && k === 't') { e.preventDefault(); sendKey('TickBackground'); return; }
+    if (e.altKey && k === 'w') { e.preventDefault(); sendKey('CloseTask'); return; }
+    if (e.key === 'Escape' && state && state.is_fullscreen) {
       e.preventDefault();
       sendKey('Escape');
     }
+    return;
+  }
+
+  if (ctx === 'rail') {
+    if (!e.ctrlKey && !e.metaKey && !e.altKey && k >= '1' && k <= '9') {
+      e.preventDefault();
+      const idx = Number(k) - 1;
+      if (state && state.tasks[idx]) {
+        openTaskFromRail(state.tasks[idx].id);
+      }
+      return;
+    }
+    if (e.altKey && k === 'n') { e.preventDefault(); sendKey('NextTask'); return; }
+    if (e.altKey && k === 'p') { e.preventDefault(); sendKey('PrevTask'); return; }
+    if (e.altKey && k === 'a') { e.preventDefault(); sendKey('JumpAttention'); return; }
+    if (e.altKey && k === 'r') { e.preventDefault(); sendKey('ToggleRail'); return; }
+    return;
   }
 });
 
