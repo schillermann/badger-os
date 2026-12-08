@@ -1,0 +1,825 @@
+//! Polymorphic [`IntentResolver`] contract and composable Elegant Objects decorators:
+//! - [`OpenTaskSwitchResolver`]: surfaces already-open tasks (`Switch to: …`) at the top of
+//!   suggestions whenever the query matches an active task title.
+//! - [`ManifestIntentResolver`]: merges declarative app intents and seed phrases (loaded from
+//!   `bundle/intent.manifest`) into live type-ahead suggestions.
+//! - [`OfflineOnlyResolver`]: enforces strict air-gapped operation by stripping
+//!   [`IntentKind::WebSearch`] proposals.
+
+use core::fmt::{self, Write as _};
+
+use crate::web::FixedStr;
+use crate::{
+    match_weight, score_to_confidence, tokenize_query, IntentEngine, IntentKind,
+    CONFIDENCE_THRESHOLD, MAX_SUGGESTIONS, MAX_TOKEN_BYTES,
+};
+
+/// Maximum UTF-8 byte length of an open task title or manifest app label.
+pub const MAX_PROPOSAL_TITLE_BYTES: usize = 48;
+
+/// Maximum UTF-8 byte length of a formatted suggestion label (`"Switch to: "` + title).
+pub const MAX_PROPOSAL_LABEL_BYTES: usize = 64;
+
+/// Maximum seed phrases per [`ManifestIntentEntry`].
+pub const MAX_ENTRY_SEEDS: usize = 8;
+
+/// Default maximum open tasks tracked by [`OpenTaskSwitchResolver`].
+pub const DEFAULT_MAX_OPEN_TASKS: usize = 16;
+
+/// Default maximum manifest entries tracked by [`ManifestIntentResolver`].
+pub const DEFAULT_MAX_MANIFEST_ENTRIES: usize = 16;
+
+/// Minimum score required for an open task title match to surface at the top of suggestions.
+const OPEN_TASK_MIN_SCORE: u32 = 45;
+
+/// Immutable reference to an already-open workspace task used for open-task switching.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenTaskRef {
+    task_id: u16,
+    title: FixedStr<MAX_PROPOSAL_TITLE_BYTES>,
+    needs_attention: bool,
+}
+
+impl OpenTaskRef {
+    /// Code-free primary constructor from a pre-bounded [`FixedStr`].
+    #[must_use]
+    pub const fn from_fixed(
+        task_id: u16,
+        title: FixedStr<MAX_PROPOSAL_TITLE_BYTES>,
+        needs_attention: bool,
+    ) -> Self {
+        Self {
+            task_id,
+            title,
+            needs_attention,
+        }
+    }
+
+    /// Secondary constructor copying and truncating `title` without heap allocation.
+    #[must_use]
+    pub fn new(task_id: u16, title: &str, needs_attention: bool) -> Self {
+        Self::from_fixed(
+            task_id,
+            FixedStr::from_str_truncating(title),
+            needs_attention,
+        )
+    }
+
+    /// Opaque numeric identifier of the open task.
+    #[must_use]
+    pub const fn task_id(self) -> u16 {
+        self.task_id
+    }
+
+    /// Display title of the open task.
+    #[must_use]
+    pub fn title(&self) -> &str {
+        self.title.as_str()
+    }
+
+    /// Raw fixed-capacity title buffer.
+    #[must_use]
+    pub const fn title_fixed(self) -> FixedStr<MAX_PROPOSAL_TITLE_BYTES> {
+        self.title
+    }
+
+    /// Whether the task currently needs attention (`Error` or `PendingInput`).
+    #[must_use]
+    pub const fn needs_attention(self) -> bool {
+        self.needs_attention
+    }
+}
+
+/// Declarative app intent + seed phrases supplied by `badger-loader`'s `IntentManifest`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ManifestIntentEntry {
+    app_id: u32,
+    intent: IntentKind,
+    label: FixedStr<MAX_PROPOSAL_TITLE_BYTES>,
+    seeds: [FixedStr<MAX_TOKEN_BYTES>; MAX_ENTRY_SEEDS],
+    seed_len: usize,
+}
+
+impl ManifestIntentEntry {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn from_parts(
+        app_id: u32,
+        intent: IntentKind,
+        label: FixedStr<MAX_PROPOSAL_TITLE_BYTES>,
+        seeds: [FixedStr<MAX_TOKEN_BYTES>; MAX_ENTRY_SEEDS],
+        seed_len: usize,
+    ) -> Self {
+        Self {
+            app_id,
+            intent,
+            label,
+            seeds,
+            seed_len,
+        }
+    }
+
+    /// Secondary constructor building an entry from string slices (zero-heap).
+    #[must_use]
+    pub fn new(app_id: u32, intent: IntentKind, label: &str, seed_words: &[&str]) -> Self {
+        let mut seeds = [FixedStr::empty(); MAX_ENTRY_SEEDS];
+        let mut seed_len = 0usize;
+        for word in seed_words {
+            if seed_len >= MAX_ENTRY_SEEDS {
+                break;
+            }
+            let trimmed = word.trim();
+            if !trimmed.is_empty() {
+                seeds[seed_len] = FixedStr::from_str_truncating(trimmed);
+                seed_len += 1;
+            }
+        }
+        Self::from_parts(
+            app_id,
+            intent,
+            FixedStr::from_str_truncating(label),
+            seeds,
+            seed_len,
+        )
+    }
+
+    /// Owning sandboxed application identifier.
+    #[must_use]
+    pub const fn app_id(self) -> u32 {
+        self.app_id
+    }
+
+    /// Semantic [`IntentKind`] handled by this application.
+    #[must_use]
+    pub const fn intent(self) -> IntentKind {
+        self.intent
+    }
+
+    /// Human-readable application label shown in the Intent Surface.
+    #[must_use]
+    pub fn label(&self) -> &str {
+        self.label.as_str()
+    }
+
+    /// Iterates over the declared seed phrases.
+    pub fn seeds(&self) -> impl Iterator<Item = &str> {
+        self.seeds[..self.seed_len].iter().map(FixedStr::as_str)
+    }
+}
+
+/// Action proposed by an [`IntentResolver`] for a user query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResolvedAction {
+    /// Execute a core built-in [`IntentKind`].
+    BuiltIn(IntentKind),
+    /// Focus an already-open workspace task (`Switch to: <title>`).
+    SwitchTask {
+        /// Opaque task identifier (`TaskId::raw()`).
+        task_id: u16,
+        /// Display title of the open task.
+        title: FixedStr<MAX_PROPOSAL_TITLE_BYTES>,
+    },
+    /// Launch a sandboxed application declared via an `IntentManifest`.
+    LaunchApp {
+        /// Application identifier (`AppId::raw()`).
+        app_id: u32,
+        /// Semantic [`IntentKind`] handled by the app.
+        intent: IntentKind,
+        /// Display label declared by the app's manifest.
+        label: FixedStr<MAX_PROPOSAL_TITLE_BYTES>,
+    },
+}
+
+impl ResolvedAction {
+    /// Short category badge shown alongside the proposal.
+    #[must_use]
+    pub const fn category(self) -> &'static str {
+        match self {
+            Self::BuiltIn(kind) => kind.category(),
+            Self::SwitchTask { .. } => "Open Task",
+            Self::LaunchApp { .. } => "Installed App",
+        }
+    }
+
+    /// Returns `true` when this proposal triggers an isolated external web search.
+    #[must_use]
+    pub const fn is_web(self) -> bool {
+        matches!(self, Self::BuiltIn(IntentKind::WebSearch))
+    }
+
+    /// Formats the human-readable label into a stack-allocated [`FixedStr`].
+    #[must_use]
+    pub fn label_text(self) -> FixedStr<MAX_PROPOSAL_LABEL_BYTES> {
+        match self {
+            Self::BuiltIn(kind) => FixedStr::from_str_truncating(kind.label()),
+            Self::SwitchTask { title, .. } => {
+                let mut writer = FixedWriter::<MAX_PROPOSAL_LABEL_BYTES>::new();
+                let _ = write!(writer, "Switch to: {}", title.as_str());
+                writer.finish()
+            }
+            Self::LaunchApp { label, .. } => {
+                let mut writer = FixedWriter::<MAX_PROPOSAL_LABEL_BYTES>::new();
+                let _ = write!(writer, "Launch: {}", label.as_str());
+                writer.finish()
+            }
+        }
+    }
+}
+
+/// Single ranked proposal returned by an [`IntentResolver`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RankedProposal {
+    action: ResolvedAction,
+    confidence: u8,
+    score: u32,
+}
+
+impl RankedProposal {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(action: ResolvedAction, confidence: u8, score: u32) -> Self {
+        Self {
+            action,
+            confidence,
+            score,
+        }
+    }
+
+    /// Proposed [`ResolvedAction`].
+    #[must_use]
+    pub const fn action(self) -> ResolvedAction {
+        self.action
+    }
+
+    /// Normalized confidence (`0..=100`).
+    #[must_use]
+    pub const fn confidence(self) -> u8 {
+        self.confidence
+    }
+
+    /// Internal ranking score.
+    #[must_use]
+    pub const fn score(self) -> u32 {
+        self.score
+    }
+
+    /// Short category badge for UI display.
+    #[must_use]
+    pub const fn category(self) -> &'static str {
+        self.action.category()
+    }
+
+    /// Returns `true` when this proposal is a web search fallback.
+    #[must_use]
+    pub const fn is_web(self) -> bool {
+        self.action.is_web()
+    }
+
+    /// Formatted display label (e.g., `"Switch to: Build Badger OS"`).
+    #[must_use]
+    pub fn label_text(self) -> FixedStr<MAX_PROPOSAL_LABEL_BYTES> {
+        self.action.label_text()
+    }
+}
+
+/// Fixed-capacity ranked list of [`RankedProposal`]s for live type-ahead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProposalList {
+    items: [Option<RankedProposal>; MAX_SUGGESTIONS],
+    len: usize,
+}
+
+impl ProposalList {
+    /// Creates an empty [`ProposalList`].
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            items: [None; MAX_SUGGESTIONS],
+            len: 0,
+        }
+    }
+
+    /// Appends `item` if capacity remains.
+    pub fn push(&mut self, item: RankedProposal) {
+        if self.len < MAX_SUGGESTIONS {
+            self.items[self.len] = Some(item);
+            self.len += 1;
+        }
+    }
+
+    /// Number of ranked proposals.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns `true` when empty.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Returns the proposal at `index`, if present.
+    #[must_use]
+    pub fn get(&self, index: usize) -> Option<RankedProposal> {
+        if index < self.len {
+            self.items[index]
+        } else {
+            None
+        }
+    }
+
+    /// Top-ranked proposal (triggered by pressing `Enter`).
+    #[must_use]
+    pub fn top(&self) -> Option<RankedProposal> {
+        self.get(0)
+    }
+
+    /// Iterates over all ranked proposals in order.
+    pub fn iter(&self) -> impl Iterator<Item = RankedProposal> + '_ {
+        self.items[..self.len].iter().flatten().copied()
+    }
+}
+
+/// Polymorphic contract resolving a user's free-text query into ranked [`ProposalList`] actions.
+pub trait IntentResolver {
+    /// Ranks proposals for `query`.
+    fn resolve(&self, query: &str) -> ProposalList;
+}
+
+impl<R: IntentResolver + ?Sized> IntentResolver for &R {
+    fn resolve(&self, query: &str) -> ProposalList {
+        (**self).resolve(query)
+    }
+}
+
+impl IntentResolver for IntentEngine {
+    fn resolve(&self, query: &str) -> ProposalList {
+        let mut out = ProposalList::empty();
+        for suggestion in self.rank(query).iter() {
+            out.push(RankedProposal::new(
+                ResolvedAction::BuiltIn(suggestion.intent()),
+                suggestion.confidence(),
+                suggestion.score(),
+            ));
+        }
+        out
+    }
+}
+
+/// [`IntentResolver`] decorator surfacing matching already-open tasks (`Switch to: …`) at the
+/// top of suggestions whenever the query matches an active task title.
+pub struct OpenTaskSwitchResolver<R, const MAX_TASKS: usize = DEFAULT_MAX_OPEN_TASKS> {
+    origin: R,
+    tasks: [Option<OpenTaskRef>; MAX_TASKS],
+    len: usize,
+}
+
+impl<R, const MAX_TASKS: usize> OpenTaskSwitchResolver<R, MAX_TASKS> {
+    /// Code-free primary constructor starting with an empty open-task snapshot.
+    #[must_use]
+    pub const fn new(origin: R) -> Self {
+        Self {
+            origin,
+            tasks: [None; MAX_TASKS],
+            len: 0,
+        }
+    }
+
+    /// Secondary constructor initializing the decorator immutably from a slice of open tasks.
+    #[must_use]
+    pub fn from_slice(origin: R, tasks: &[OpenTaskRef]) -> Self {
+        let mut resolver = Self::new(origin);
+        for &task in tasks {
+            if !resolver.add_task(task) {
+                break;
+            }
+        }
+        resolver
+    }
+
+    /// Registers an open task snapshot into this resolver.
+    pub fn add_task(&mut self, task: OpenTaskRef) -> bool {
+        if self.len >= MAX_TASKS {
+            return false;
+        }
+        self.tasks[self.len] = Some(task);
+        self.len += 1;
+        true
+    }
+
+    /// Borrows the wrapped [`IntentResolver`].
+    #[must_use]
+    pub const fn origin(&self) -> &R {
+        &self.origin
+    }
+}
+
+impl<R: IntentResolver, const MAX_TASKS: usize> IntentResolver
+    for OpenTaskSwitchResolver<R, MAX_TASKS>
+{
+    fn resolve(&self, query: &str) -> ProposalList {
+        let trimmed = query.trim();
+        let base = self.origin.resolve(query);
+        if trimmed.is_empty() || self.len == 0 {
+            return base;
+        }
+
+        let query_tokens = tokenize_query(trimmed);
+        let mut matched = [None; MAX_TASKS];
+        let mut matched_len = 0usize;
+
+        for task in self.tasks[..self.len].iter().flatten().copied() {
+            let score = score_open_task(task, &query_tokens);
+            if score >= OPEN_TASK_MIN_SCORE {
+                let conf = score_to_confidence(score).max(75);
+                matched[matched_len] = Some(RankedProposal::new(
+                    ResolvedAction::SwitchTask {
+                        task_id: task.task_id(),
+                        title: task.title_fixed(),
+                    },
+                    conf,
+                    score,
+                ));
+                matched_len += 1;
+            }
+        }
+
+        if matched_len == 0 {
+            return base;
+        }
+
+        sort_proposals_desc(&mut matched[..matched_len]);
+
+        let mut out = ProposalList::empty();
+        // Surface matching open tasks at the very top (up to MAX_SUGGESTIONS - 1 so at least one
+        // base action remains reachable unless base is empty).
+        let max_switches = if base.is_empty() {
+            MAX_SUGGESTIONS
+        } else {
+            MAX_SUGGESTIONS.saturating_sub(1)
+        };
+        for item in matched[..matched_len].iter().flatten().take(max_switches) {
+            out.push(*item);
+        }
+        for item in base.iter() {
+            out.push(item);
+        }
+        out
+    }
+}
+
+/// [`IntentResolver`] decorator merging declarative [`ManifestIntentEntry`] app intents and
+/// seed phrases into live suggestions.
+pub struct ManifestIntentResolver<R, const MAX_ENTRIES: usize = DEFAULT_MAX_MANIFEST_ENTRIES> {
+    origin: R,
+    entries: [Option<ManifestIntentEntry>; MAX_ENTRIES],
+    len: usize,
+}
+
+impl<R, const MAX_ENTRIES: usize> ManifestIntentResolver<R, MAX_ENTRIES> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: R) -> Self {
+        Self {
+            origin,
+            entries: [None; MAX_ENTRIES],
+            len: 0,
+        }
+    }
+
+    /// Secondary constructor initializing the decorator immutably from a slice of manifest entries.
+    #[must_use]
+    pub fn from_slice(origin: R, entries: &[ManifestIntentEntry]) -> Self {
+        let mut resolver = Self::new(origin);
+        for &entry in entries {
+            if !resolver.register(entry) {
+                break;
+            }
+        }
+        resolver
+    }
+
+    /// Registers a declarative [`ManifestIntentEntry`].
+    pub fn register(&mut self, entry: ManifestIntentEntry) -> bool {
+        if self.len >= MAX_ENTRIES {
+            return false;
+        }
+        self.entries[self.len] = Some(entry);
+        self.len += 1;
+        true
+    }
+
+    /// Borrows the wrapped [`IntentResolver`].
+    #[must_use]
+    pub const fn origin(&self) -> &R {
+        &self.origin
+    }
+}
+
+impl<R: IntentResolver, const MAX_ENTRIES: usize> IntentResolver
+    for ManifestIntentResolver<R, MAX_ENTRIES>
+{
+    fn resolve(&self, query: &str) -> ProposalList {
+        let trimmed = query.trim();
+        let base = self.origin.resolve(query);
+        if trimmed.is_empty() || self.len == 0 {
+            return base;
+        }
+
+        let query_tokens = tokenize_query(trimmed);
+        let mut manifest_hits = [None; MAX_ENTRIES];
+        let mut hit_len = 0usize;
+
+        for entry in self.entries[..self.len].iter().flatten().copied() {
+            let score = score_manifest_entry(&entry, &query_tokens);
+            let conf = score_to_confidence(score);
+            if conf >= CONFIDENCE_THRESHOLD {
+                manifest_hits[hit_len] = Some(RankedProposal::new(
+                    ResolvedAction::LaunchApp {
+                        app_id: entry.app_id(),
+                        intent: entry.intent(),
+                        label: entry.label,
+                    },
+                    conf,
+                    score,
+                ));
+                hit_len += 1;
+            }
+        }
+
+        if hit_len == 0 {
+            return base;
+        }
+
+        sort_proposals_desc(&mut manifest_hits[..hit_len]);
+
+        // Merge manifest hits and non-web base proposals by score, keeping WebSearch at the end.
+        let mut combined = [None; MAX_SUGGESTIONS * 2];
+        let mut combined_len = 0usize;
+        let mut web_fallback = None;
+
+        for item in manifest_hits[..hit_len].iter().flatten() {
+            if combined_len < combined.len() {
+                combined[combined_len] = Some(*item);
+                combined_len += 1;
+            }
+        }
+        for item in base.iter() {
+            if item.is_web() {
+                web_fallback = Some(item);
+            } else if combined_len < combined.len() {
+                combined[combined_len] = Some(item);
+                combined_len += 1;
+            }
+        }
+
+        sort_proposals_desc(&mut combined[..combined_len]);
+
+        let mut out = ProposalList::empty();
+        let non_web_limit = if web_fallback.is_some() {
+            MAX_SUGGESTIONS.saturating_sub(1)
+        } else {
+            MAX_SUGGESTIONS
+        };
+        for item in combined[..combined_len].iter().flatten().take(non_web_limit) {
+            out.push(*item);
+        }
+        if let Some(web) = web_fallback {
+            out.push(web);
+        }
+        out
+    }
+}
+
+/// [`IntentResolver`] decorator enforcing strict air-gapped / `Offline` policy by filtering
+/// out [`IntentKind::WebSearch`] proposals.
+#[derive(Debug)]
+pub struct OfflineOnlyResolver<R> {
+    origin: R,
+}
+
+impl<R> OfflineOnlyResolver<R> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: R) -> Self {
+        Self { origin }
+    }
+
+    /// Borrows the wrapped [`IntentResolver`].
+    #[must_use]
+    pub const fn origin(&self) -> &R {
+        &self.origin
+    }
+}
+
+impl<R: IntentResolver> IntentResolver for OfflineOnlyResolver<R> {
+    fn resolve(&self, query: &str) -> ProposalList {
+        let mut out = ProposalList::empty();
+        for item in self.origin.resolve(query).iter() {
+            if !item.is_web() {
+                out.push(item);
+            }
+        }
+        out
+    }
+}
+
+fn score_open_task(task: OpenTaskRef, query_tokens: &crate::TokenList) -> u32 {
+    if query_tokens.len() == 0 {
+        return 0;
+    }
+    let title_tokens = tokenize_query(task.title());
+    if title_tokens.len() == 0 {
+        return 0;
+    }
+
+    let mut evidence = 0u32;
+    let mut matched = 0u32;
+    for qtok in query_tokens.iter() {
+        let mut best = 0u32;
+        for ttok in title_tokens.iter() {
+            let hit = match_weight(qtok, ttok, 80);
+            if hit > best {
+                best = hit;
+            }
+        }
+        if best > 0 {
+            evidence = evidence.saturating_add(best);
+            matched += 1;
+        }
+    }
+    if matched == 0 {
+        return 0;
+    }
+
+    let coverage = (matched * 24) / (query_tokens.len() as u32);
+    let attention_bonus = if task.needs_attention() { 6 } else { 0 };
+    evidence
+        .saturating_add(coverage)
+        .saturating_add(attention_bonus)
+}
+
+fn score_manifest_entry(entry: &ManifestIntentEntry, query_tokens: &crate::TokenList) -> u32 {
+    if query_tokens.len() == 0 {
+        return 0;
+    }
+    let mut evidence = 0u32;
+    let mut matched = 0u32;
+
+    for qtok in query_tokens.iter() {
+        let mut best = 0u32;
+        for seed in entry.seeds() {
+            let seed_tokens = tokenize_query(seed);
+            for stok in seed_tokens.iter() {
+                let hit = match_weight(qtok, stok, 74);
+                if hit > best {
+                    best = hit;
+                }
+            }
+        }
+        // Also match against the app's own label words.
+        let label_tokens = tokenize_query(entry.label());
+        for ltok in label_tokens.iter() {
+            let hit = match_weight(qtok, ltok, 76);
+            if hit > best {
+                best = hit;
+            }
+        }
+        if best > 0 {
+            evidence = evidence.saturating_add(best);
+            matched += 1;
+        }
+    }
+
+    if matched == 0 {
+        return 0;
+    }
+    let coverage = (matched * 16) / (query_tokens.len() as u32);
+    evidence.saturating_add(coverage)
+}
+
+fn sort_proposals_desc(items: &mut [Option<RankedProposal>]) {
+    let n = items.len();
+    for i in 0..n {
+        let mut best = i;
+        for j in (i + 1)..n {
+            let s_j = items[j].map_or(0, RankedProposal::score);
+            let s_best = items[best].map_or(0, RankedProposal::score);
+            if s_j > s_best {
+                best = j;
+            }
+        }
+        items.swap(i, best);
+    }
+}
+
+struct FixedWriter<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> FixedWriter<N> {
+    const fn new() -> Self {
+        Self {
+            buf: [0; N],
+            len: 0,
+        }
+    }
+
+    fn finish(self) -> FixedStr<N> {
+        let s = core::str::from_utf8(&self.buf[..self.len]).unwrap_or("");
+        FixedStr::from_str_truncating(s)
+    }
+}
+
+impl<const N: usize> fmt::Write for FixedWriter<N> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        for ch in s.chars() {
+            let mut tmp = [0u8; 4];
+            let encoded = ch.encode_utf8(&mut tmp).as_bytes();
+            if self.len + encoded.len() > N {
+                break;
+            }
+            self.buf[self.len..self.len + encoded.len()].copy_from_slice(encoded);
+            self.len += encoded.len();
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_task_switch_decorator_surfaces_matching_tasks_at_rank_one() {
+        let engine = IntentEngine::new();
+        let mut resolver = OpenTaskSwitchResolver::<_, 8>::new(&engine);
+        resolver.add_task(OpenTaskRef::new(1, "Build Badger OS", false));
+        resolver.add_task(OpenTaskRef::new(2, "Backup Photos", false));
+        resolver.add_task(OpenTaskRef::new(3, "Sync Server", true));
+
+        let res = resolver.resolve("backup");
+        let top = res.top().expect("top proposal");
+        assert!(matches!(
+            top.action(),
+            ResolvedAction::SwitchTask { task_id: 2, .. }
+        ));
+        assert_eq!(top.label_text().as_str(), "Switch to: Backup Photos");
+        assert_eq!(top.category(), "Open Task");
+
+        // Typo-tolerant match ("servr" -> "Sync Server")
+        let typo = resolver.resolve("servr");
+        assert!(matches!(
+            typo.top().unwrap().action(),
+            ResolvedAction::SwitchTask { task_id: 3, .. }
+        ));
+
+        // Unrelated query falls through to base engine
+        let unrelated = resolver.resolve("Rezept Pfannkuchen");
+        assert_eq!(
+            unrelated.top().unwrap().action(),
+            ResolvedAction::BuiltIn(IntentKind::WebSearch)
+        );
+    }
+
+    #[test]
+    fn stacked_manifest_open_task_and_offline_decorators_compose_cleanly() {
+        let engine = IntentEngine::new();
+        let mut manifest_res = ManifestIntentResolver::<_, 4>::new(&engine);
+        manifest_res.register(ManifestIntentEntry::new(
+            77,
+            IntentKind::SpreadsheetCreate,
+            "CalcSheet Pro",
+            &["buchhaltung", "umsatz", "bilanz"],
+        ));
+
+        let mut with_tasks = OpenTaskSwitchResolver::<_, 4>::new(manifest_res);
+        with_tasks.add_task(OpenTaskRef::new(5, "Export Report", true));
+
+        let offline = OfflineOnlyResolver::new(with_tasks);
+
+        // 1. Declarative manifest seed resolves to LaunchApp(77)
+        let app_hit = offline.resolve("buchhaltung");
+        assert!(matches!(
+            app_hit.top().unwrap().action(),
+            ResolvedAction::LaunchApp { app_id: 77, .. }
+        ));
+        assert_eq!(
+            app_hit.top().unwrap().label_text().as_str(),
+            "Launch: CalcSheet Pro"
+        );
+
+        // 2. Open task title surfaces above manifest & built-ins
+        let task_hit = offline.resolve("export");
+        assert!(matches!(
+            task_hit.top().unwrap().action(),
+            ResolvedAction::SwitchTask { task_id: 5, .. }
+        ));
+
+        // 3. OfflineOnlyResolver strips WebSearch completely
+        let web_query = offline.resolve("Rezept Pfannkuchen");
+        assert!(web_query.iter().all(|p| !p.is_web()));
+    }
+}

@@ -16,10 +16,24 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod profile_store;
+pub mod resolver;
 pub mod web;
 
 use core::fmt;
 
+pub use profile_store::{
+    AuditedProfileVault, CachedProfileVault, FkProfileVault, ProfileAuditEvent, ProfileAuditSink,
+    ProfileFault, ProfileVault, ReadOnlyProfileVault, RealmProfileVault, RingProfileLog,
+    DEFAULT_PROFILE_AUDIT_CAP, DEFAULT_PROFILE_PATH, PROFILE_FORMAT_VERSION, PROFILE_MAGIC,
+    PROFILE_MAX_ENCODED_BYTES,
+};
+pub use resolver::{
+    IntentResolver, ManifestIntentEntry, ManifestIntentResolver, OfflineOnlyResolver, OpenTaskRef,
+    OpenTaskSwitchResolver, ProposalList, RankedProposal, ResolvedAction,
+    DEFAULT_MAX_MANIFEST_ENTRIES, DEFAULT_MAX_OPEN_TASKS, MAX_ENTRY_SEEDS,
+    MAX_PROPOSAL_LABEL_BYTES, MAX_PROPOSAL_TITLE_BYTES,
+};
 pub use web::{
     FixedStr, FkWebSearchBroker, WebResult, WebSearchBroker, WebSearchResults, MAX_WEB_RESULTS,
 };
@@ -40,7 +54,7 @@ pub const MAX_LEARNED_ASSOCIATIONS: usize = 64;
 pub const CONFIDENCE_THRESHOLD: u8 = 45;
 
 /// Number of distinct local (non-web) intents.
-const LOCAL_INTENT_COUNT: usize = 4;
+pub(crate) const LOCAL_INTENT_COUNT: usize = 4;
 
 /// Supported high-level user intents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -97,6 +111,56 @@ impl IntentKind {
             Self::SpreadsheetCreate | Self::NoteCreate | Self::CalculatorOpen => "Local Action",
             Self::SystemSettings => "System",
             Self::WebSearch => "Web Search",
+        }
+    }
+
+    /// Stable wire-format tag for binary persistence in [`UserIntentProfile`].
+    #[must_use]
+    pub(crate) const fn to_tag(self) -> u8 {
+        match self {
+            Self::SpreadsheetCreate => 0,
+            Self::NoteCreate => 1,
+            Self::CalculatorOpen => 2,
+            Self::SystemSettings => 3,
+            Self::WebSearch => 4,
+        }
+    }
+
+    /// Decodes a wire-format tag back into an [`IntentKind`].
+    #[must_use]
+    pub(crate) const fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Self::SpreadsheetCreate),
+            1 => Some(Self::NoteCreate),
+            2 => Some(Self::CalculatorOpen),
+            3 => Some(Self::SystemSettings),
+            4 => Some(Self::WebSearch),
+            _ => None,
+        }
+    }
+
+    /// Canonical declarative manifest identifier (e.g., `"spreadsheet.create"`).
+    #[must_use]
+    pub const fn manifest_key(self) -> &'static str {
+        match self {
+            Self::SpreadsheetCreate => "spreadsheet.create",
+            Self::NoteCreate => "note.create",
+            Self::CalculatorOpen => "calc.open",
+            Self::SystemSettings => "system.settings",
+            Self::WebSearch => "web.search",
+        }
+    }
+
+    /// Parses a canonical manifest identifier into an [`IntentKind`].
+    #[must_use]
+    pub fn from_manifest_key(key: &str) -> Option<Self> {
+        match key.trim() {
+            "spreadsheet.create" => Some(Self::SpreadsheetCreate),
+            "note.create" => Some(Self::NoteCreate),
+            "calc.open" => Some(Self::CalculatorOpen),
+            "system.settings" => Some(Self::SystemSettings),
+            "web.search" => Some(Self::WebSearch),
+            _ => None,
         }
     }
 }
@@ -204,10 +268,10 @@ impl SuggestionList {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct LearnedAssociation {
-    token_hash: u64,
-    intent: IntentKind,
-    count: u16,
+pub(crate) struct LearnedAssociation {
+    pub(crate) token_hash: u64,
+    pub(crate) intent: IntentKind,
+    pub(crate) count: u16,
 }
 
 /// Per-user local probabilistic learning state (stored encrypted inside the user's realm).
@@ -216,15 +280,15 @@ struct LearnedAssociation {
 /// without ever transmitting queries off-device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UserIntentProfile {
-    associations: [Option<LearnedAssociation>; MAX_LEARNED_ASSOCIATIONS],
-    len: usize,
-    frecency: [u16; LOCAL_INTENT_COUNT],
-    total_selections: u32,
+    pub(crate) associations: [Option<LearnedAssociation>; MAX_LEARNED_ASSOCIATIONS],
+    pub(crate) len: usize,
+    pub(crate) frecency: [u16; LOCAL_INTENT_COUNT],
+    pub(crate) total_selections: u32,
 }
 
 impl UserIntentProfile {
-    const MAX_TOKEN_COUNT: u16 = 20;
-    const MAX_FRECENCY: u16 = 16;
+    pub(crate) const MAX_TOKEN_COUNT: u16 = 20;
+    pub(crate) const MAX_FRECENCY: u16 = 16;
 
     /// Creates a fresh empty user profile (cold start relies on curated seeds).
     #[must_use]
@@ -778,7 +842,7 @@ impl Default for IntentEngine {
     }
 }
 
-const fn score_to_confidence(score: u32) -> u8 {
+pub(crate) const fn score_to_confidence(score: u32) -> u8 {
     if score >= 110 {
         99
     } else if score == 0 {
@@ -816,7 +880,7 @@ fn looks_like_math_expr(text: &str) -> bool {
     has_digit && has_op
 }
 
-fn match_weight(token: &str, seed: &str, base_weight: u32) -> u32 {
+pub(crate) fn match_weight(token: &str, seed: &str, base_weight: u32) -> u32 {
     if token == seed {
         return base_weight;
     }
@@ -905,7 +969,7 @@ impl TokenBuf {
     }
 }
 
-struct TokenList {
+pub(crate) struct TokenList {
     items: [TokenBuf; MAX_QUERY_TOKENS],
     len: usize,
 }
@@ -925,16 +989,16 @@ impl TokenList {
         }
     }
 
-    const fn len(&self) -> usize {
+    pub(crate) const fn len(&self) -> usize {
         self.len
     }
 
-    fn iter(&self) -> impl Iterator<Item = &str> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &str> {
         self.items[..self.len].iter().map(TokenBuf::as_str)
     }
 }
 
-fn tokenize_query(query: &str) -> TokenList {
+pub(crate) fn tokenize_query(query: &str) -> TokenList {
     let mut list = TokenList::empty();
     let mut current = TokenBuf::empty();
 

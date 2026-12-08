@@ -408,6 +408,63 @@ pub trait StorageOps {
     fn write_portal(&mut self, cap: &PortalCap, data: &[u8]) -> Result<(), StorageFault>;
 }
 
+impl<S: StorageOps + ?Sized> StorageOps for &mut S {
+    fn read_bundle_entry(
+        &mut self,
+        cap: &BundleCap,
+        path: &ScopedPath,
+        out: &mut [u8],
+    ) -> Result<usize, StorageFault> {
+        (**self).read_bundle_entry(cap, path, out)
+    }
+
+    fn list_bundle_entries(
+        &mut self,
+        cap: &BundleCap,
+        out: &mut [ScopedPath],
+    ) -> Result<usize, StorageFault> {
+        (**self).list_bundle_entries(cap, out)
+    }
+
+    fn read_data_entry(
+        &mut self,
+        cap: &DataCap,
+        path: &ScopedPath,
+        out: &mut [u8],
+    ) -> Result<usize, StorageFault> {
+        (**self).read_data_entry(cap, path, out)
+    }
+
+    fn write_data_entry(
+        &mut self,
+        cap: &DataCap,
+        path: &ScopedPath,
+        data: &[u8],
+    ) -> Result<(), StorageFault> {
+        (**self).write_data_entry(cap, path, data)
+    }
+
+    fn delete_data_entry(&mut self, cap: &DataCap, path: &ScopedPath) -> Result<(), StorageFault> {
+        (**self).delete_data_entry(cap, path)
+    }
+
+    fn list_data_entries(
+        &mut self,
+        cap: &DataCap,
+        out: &mut [ScopedPath],
+    ) -> Result<usize, StorageFault> {
+        (**self).list_data_entries(cap, out)
+    }
+
+    fn read_portal(&mut self, cap: &PortalCap, out: &mut [u8]) -> Result<usize, StorageFault> {
+        (**self).read_portal(cap, out)
+    }
+
+    fn write_portal(&mut self, cap: &PortalCap, data: &[u8]) -> Result<(), StorageFault> {
+        (**self).write_portal(cap, data)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct RealmRecord {
     id: RealmId,

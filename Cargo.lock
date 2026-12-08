@@ -130,11 +130,16 @@ dependencies = [
 [[package]]
 name = "badger-intent"
 version = "0.1.0"
+dependencies = [
+ "badger-storage",
+ "badger-store",
+]
 
 [[package]]
 name = "badger-loader"
 version = "0.1.0"
 dependencies = [
+ "badger-intent",
  "badger-storage",
  "badger-store",
 ]

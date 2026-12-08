@@ -19,6 +19,7 @@
 #![forbid(unsafe_code)]
 
 pub mod elf;
+pub mod intent;
 pub mod loader;
 pub mod policy;
 pub mod source;
@@ -28,6 +29,14 @@ pub use elf::{
     LoadBiasSource, LoadSegment, MaterializedImage, PageCanvas, PagePerm, RelaEntry, RelroWindow,
     SlidingAslrBias, SyntheticElfBuilder, DEFAULT_CANVAS_PAGES, MAX_LOAD_SEGMENTS, PAGE_BYTES,
     USER_VA_LIMIT,
+};
+pub use intent::{
+    AuditedIntentBroker, BrokerAuditEvent, BrokerAuditSink, BrokerFault, BrokeredLaunch,
+    BundleManifestSource, CapabilityGrant, FkManifestSource, IntentBroker, IntentManifest,
+    LocalIntentOnlyBroker, ManifestFault, ManifestIntentBroker, ManifestSource,
+    NetworkBoundedManifestSource, NetworkTier, RingBrokerLog, DEFAULT_BROKER_AUDIT_CAP,
+    DEFAULT_BUNDLE_MANIFEST_PATH, DEFAULT_MANIFEST_MAX_PAGES, DEFAULT_MAX_MANIFEST_APPS,
+    MANIFEST_FORMAT_VERSION, MAX_MANIFEST_BYTES,
 };
 pub use loader::{
     AppLoader, ArchPinnedLoader, AuditedLoader, DynamicAppLoader, InstanceId, LaunchRequest,

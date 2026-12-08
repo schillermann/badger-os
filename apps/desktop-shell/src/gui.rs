@@ -6,7 +6,7 @@ use std::net::{TcpListener, TcpStream};
 
 use badger_abi::TaskStatus;
 use badger_desktop_shell::{DesktopShell, KeyEvent};
-use badger_intent::{FkWebSearchBroker, IntentKind};
+use badger_intent::FkWebSearchBroker;
 use badger_workspace::{RailMode, TaskId, TaskKind, WorkspaceLayout};
 
 const INDEX_HTML: &str = include_str!("gui_ui.html");
@@ -190,22 +190,23 @@ fn render_state_json(shell: &DesktopShell<FkWebSearchBroker>) -> String {
         None => out.push_str("null"),
     }
 
-    // Ranked suggestions
+    // Ranked suggestions (open-task switching + probabilistic intent engine)
     out.push_str(",\"suggestions\":[");
-    for (idx, item) in shell.suggestions().iter().enumerate() {
+    for (idx, item) in shell.proposals().iter().enumerate() {
         if idx > 0 {
             out.push(',');
         }
+        let label = item.label_text();
         out.push('{');
         out.push_str("\"label\":");
-        push_json_str(&mut out, item.intent().label());
+        push_json_str(&mut out, label.as_str());
         out.push_str(",\"category\":");
-        push_json_str(&mut out, item.intent().category());
+        push_json_str(&mut out, item.category());
         let _ = write!(
             out,
             ",\"confidence\":{},\"is_web\":{}",
             item.confidence(),
-            item.intent() == IntentKind::WebSearch
+            item.is_web()
         );
         out.push('}');
     }

@@ -17,7 +17,9 @@ use core::fmt::{self, Write};
 
 use badger_abi::TaskStatus;
 use badger_intent::{
-    FkWebSearchBroker, IntentEngine, IntentKind, SuggestionList, WebSearchBroker, WebSearchResults,
+    FkWebSearchBroker, IntentEngine, IntentKind, IntentResolver, OpenTaskRef,
+    OpenTaskSwitchResolver, ProfileFault, ProfileVault, ProposalList, ResolvedAction,
+    SuggestionList, WebSearchBroker, WebSearchResults,
 };
 use badger_workspace::{
     InlineText, RailMode, TaskEntry, TaskId, TaskKind, Workspace, WorkspaceLayout,
@@ -201,11 +203,27 @@ impl<B: WebSearchBroker> DesktopShell<B> {
         self.intent_open = true;
     }
 
-    /// Selects and executes a specific suggestion by index.
+    /// Hydrates the shell's [`IntentEngine`] from a persisted [`ProfileVault`], if present.
+    pub fn load_intent_profile<V: ProfileVault>(&mut self, vault: &mut V) -> Result<bool, ProfileFault> {
+        if let Some(profile) = vault.load()? {
+            self.intent_engine = IntentEngine::with_profile(profile);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Persists the shell's learned [`UserIntentProfile`](badger_intent::UserIntentProfile) into
+    /// a [`ProfileVault`].
+    pub fn save_intent_profile<V: ProfileVault>(&self, vault: &mut V) -> Result<(), ProfileFault> {
+        vault.save(self.intent_engine.profile())
+    }
+
+    /// Selects and executes a specific proposal by index (open-task switch or intent).
     pub fn confirm_suggestion(&mut self, index: usize) {
-        let suggestions = self.suggestions();
-        if let Some(chosen) = suggestions.get(index) {
-            self.execute_intent(chosen.intent());
+        let proposals = self.proposals();
+        if let Some(chosen) = proposals.get(index) {
+            self.execute_action(chosen.action());
         }
     }
 
@@ -243,10 +261,28 @@ impl<B: WebSearchBroker> DesktopShell<B> {
         });
     }
 
-    /// Computes live ranked intent suggestions for the current query.
+    /// Computes live ranked intent suggestions for the current query (built-in engine only).
     #[must_use]
     pub fn suggestions(&self) -> SuggestionList {
         self.intent_engine.rank(self.query())
+    }
+
+    /// Computes live ranked proposals combining open-task switching (`Switch to: …`) with
+    /// probabilistic intent classification via [`OpenTaskSwitchResolver`].
+    #[must_use]
+    pub fn proposals(&self) -> ProposalList {
+        let mut resolver =
+            OpenTaskSwitchResolver::<_, { badger_workspace::MAX_WORKSPACE_TASKS }>::new(
+                &self.intent_engine,
+            );
+        for task in self.workspace.tasks() {
+            resolver.add_task(OpenTaskRef::new(
+                task.id().raw(),
+                task.title(),
+                task.status().needs_attention(),
+            ));
+        }
+        resolver.resolve(self.query())
     }
 
     /// Processes a single [`KeyEvent`]. Returns `false` when the user requests to quit.
@@ -359,8 +395,8 @@ impl<B: WebSearchBroker> DesktopShell<B> {
     }
 
     fn handle_intent_key(&mut self, key: KeyEvent) {
-        let suggestions = self.suggestions();
-        let count = suggestions.len();
+        let proposals = self.proposals();
+        let count = proposals.len();
 
         match key {
             KeyEvent::Escape => {
@@ -389,14 +425,26 @@ impl<B: WebSearchBroker> DesktopShell<B> {
                 self.selected_idx = 0;
             }
             KeyEvent::Enter => {
-                if let Some(chosen) = suggestions
+                if let Some(chosen) = proposals
                     .get(self.selected_idx)
-                    .or_else(|| suggestions.top())
+                    .or_else(|| proposals.top())
                 {
-                    self.execute_intent(chosen.intent());
+                    self.execute_action(chosen.action());
                 }
             }
             _ => {}
+        }
+    }
+
+    fn execute_action(&mut self, action: ResolvedAction) {
+        match action {
+            ResolvedAction::SwitchTask { task_id, .. } => {
+                self.clear_query();
+                self.focus_task_by_id(TaskId::new(task_id));
+            }
+            ResolvedAction::BuiltIn(intent) | ResolvedAction::LaunchApp { intent, .. } => {
+                self.execute_intent(intent);
+            }
         }
     }
 
@@ -652,7 +700,7 @@ impl<B: WebSearchBroker> DesktopShell<B> {
     }
 
     fn build_intent_lines(&self, lines: &mut [InlineText<104>; 18], width: usize) {
-        let suggestions = self.suggestions();
+        let proposals = self.proposals();
         let _ = write_to_inline(&mut lines[1], format_args!("  What would you like to do?"));
         let _ = write_to_inline(&mut lines[2], format_args!("  > {}_", self.query()));
         let _ = write_to_inline(
@@ -664,7 +712,7 @@ impl<B: WebSearchBroker> DesktopShell<B> {
         );
 
         let mut row = 5usize;
-        for (idx, item) in suggestions.iter().enumerate() {
+        for (idx, item) in proposals.iter().enumerate() {
             if row >= 15 {
                 break;
             }
@@ -674,7 +722,7 @@ impl<B: WebSearchBroker> DesktopShell<B> {
                 " [ ↓ ] "
             };
             let pointer = if idx == self.selected_idx { ">" } else { " " };
-            if item.intent() == IntentKind::WebSearch && !self.query().trim().is_empty() {
+            if item.is_web() && !self.query().trim().is_empty() {
                 let _ = write_to_inline(
                     &mut lines[row],
                     format_args!(
@@ -684,18 +732,15 @@ impl<B: WebSearchBroker> DesktopShell<B> {
                     ),
                 );
             } else {
+                let label = item.label_text();
                 let _ = write_to_inline(
                     &mut lines[row],
-                    format_args!(
-                        " {pointer} {marker} {} ({}%)",
-                        item.intent().label(),
-                        item.confidence()
-                    ),
+                    format_args!(" {pointer} {marker} {} ({}%)", label.as_str(), item.confidence()),
                 );
             }
             let _ = write_to_inline(
                 &mut lines[row + 1],
-                format_args!("            [{}]", item.intent().category()),
+                format_args!("            [{}]", item.category()),
             );
             row += 2;
         }
@@ -1104,5 +1149,43 @@ mod tests {
             TaskStatus::Done
         );
         assert_eq!(shell.workspace().attention_count(), initial_alerts - 1);
+    }
+
+    #[test]
+    fn open_task_switching_surfaces_active_task_and_focuses_it_on_enter() {
+        let mut shell = DesktopShell::demo();
+        shell.set_query("backup");
+
+        let top = shell.proposals().top().expect("top proposal");
+        assert_eq!(top.label_text().as_str(), "Switch to: Backup Photos");
+        assert_eq!(top.category(), "Open Task");
+
+        assert!(shell.handle_key(KeyEvent::Enter));
+        assert!(!shell.is_intent_open());
+        let focused = shell.workspace().focused_id().unwrap();
+        assert_eq!(
+            shell.workspace().task(focused).unwrap().title(),
+            "Backup Photos"
+        );
+    }
+
+    #[test]
+    fn profile_vault_persists_and_restores_learned_intents_across_shell_restart() {
+        let mut vault = badger_intent::CachedProfileVault::new(badger_intent::FkProfileVault::new());
+
+        let mut shell_a = DesktopShell::demo();
+        assert!(!shell_a.load_intent_profile(&mut vault).unwrap());
+        shell_a.set_query("monatsabrechnung");
+        shell_a.confirm_suggestion(1); // train or use record directly via repeated selection
+        shell_a.set_query("neue tabelle");
+        shell_a.confirm_suggestion(0);
+        shell_a.save_intent_profile(&mut vault).unwrap();
+
+        let mut shell_b = DesktopShell::demo();
+        assert!(shell_b.load_intent_profile(&mut vault).unwrap());
+        assert_eq!(
+            shell_b.intent_engine().profile().total_selections(),
+            shell_a.intent_engine().profile().total_selections()
+        );
     }
 }

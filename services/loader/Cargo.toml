@@ -6,5 +6,6 @@ description = "Dynamic ELF64 (ET_DYN PIE / ET_EXEC) application loader with DT_R
 license = "MIT"
 
 [dependencies]
+badger-intent = { path = "../intent" }
 badger-storage = { path = "../storage" }
 badger-store = { path = "../../store" }
