@@ -2,6 +2,11 @@
 
 Quick-resume guide to pick up work on the **Classic PC Intent-First Desktop** from the exact current state.
 
+> [!IMPORTANT]
+> **Resume here (last session: 2026-12-08):** Phase 6 is complete (incl. `badger-compositor`). The next step is **ADR-001 — declarative UI trees + capability-gated `MediaSurface`**. Read [**docs/DECISIONS.md**](docs/DECISIONS.md) first: it contains the binding decisions (ADR-001 & ADR-002 accepted, ADR-003 & ADR-004 rejected) and the step-by-step implementation plan.
+>
+> Workflow used every session: implement in Elegant Objects / Yegor style with **Decorators** → review & fix critique → `cargo xtask policy` + `cargo test` + `cargo clippy --all-targets -- -D warnings` → commit message → `git push`.
+
 ---
 
 ## 1. Current State (Completed)
@@ -101,3 +106,5 @@ cargo clippy -p badger-abi -p badger-workspace -p badger-intent -p badger-deskto
 - [x] **Declarative `IntentManifest` in `badger-loader`:** Let sandboxed apps declare supported intents + seed phrases in their `bundle/intent.manifest`, and launch them via a least-privilege `IntentBroker` (`BundleManifestSource`, `NetworkBoundedManifestSource`, `ManifestIntentBroker`, `LocalIntentOnlyBroker`, `AuditedIntentBroker`).
 - [x] **Open-Task Switching in Intent Search:** Surface already-open tasks at the top of `badger-intent` suggestions (`Switch to: ...`) via `OpenTaskSwitchResolver` when the query matches an active task title.
 - [ ] **QEMU Graphical Bring-Up (`drivers/virtio-gpu` + `drivers/virtio-input`):** Wire the unmodified `services/compositor` + `badger-workspace` + `badger-intent` onto `adapter-aarch64` in QEMU `virt` with native `1× CapsLock` `WASD` navigation.
+- [ ] **NEXT → ADR-001 Declarative UI Trees + `MediaSurface`** ([docs/DECISIONS.md](docs/DECISIONS.md#adr-001-hybrid-ui-model--declarative-ui-trees-by-default-capability-gated-mediasurface)): `services/compositor/src/ui.rs` (`UiTree`, `UiTreeSource`, decorators `BoundedUiTree` / `CapabilityGatedUiTree` / `AuditedUiTree`), `UiTreeLayer` in the render pipeline, `ui=declarative|media` in `IntentManifest`, pixel snapshot tests.
+- [ ] **Later → ADR-002 Content-Addressed Storage + Path-Tree Projections** (Git/GitHub-compatible project portals).

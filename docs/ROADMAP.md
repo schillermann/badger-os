@@ -81,3 +81,11 @@ Deliver a beginner-friendly, 100% keyboard-operable desktop centered on user int
 - [x] Build interactive keyboard-first VT100 prototype (`apps/desktop-shell`, runnable via `cargo xtask desktop`)
 - [x] Persist `UserIntentProfile` inside encrypted `badger-store` user realms & wire declarative `IntentManifest`s into `badger-loader`
 - [x] Add graphical Framebuffer Compositor renderer reusing `badger-workspace` and `badger-intent` unchanged
+
+---
+
+## Phase 7: Declarative App UI & Graphical Bring-Up
+Let apps describe *what* to show instead of drawing pixels, and bring the compositor up on real (virtual) hardware (see [**DECISIONS.md**](DECISIONS.md)).
+
+- [ ] **ADR-001:** Declarative zero-heap UI trees (`UiTree`) rendered by the trusted compositor, with capability-gated `MediaSurface` for video/camera/3D apps (`ui=media` in `IntentManifest`)
+- [ ] QEMU graphical bring-up: `drivers/virtio-gpu` (dirty-rect scanout) + `drivers/virtio-input` (semantic input events) on `adapter-aarch64`

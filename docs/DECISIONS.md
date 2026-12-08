@@ -1,0 +1,103 @@
+# Badger OS – Architecture Decision Records (ADR)
+
+Short, binding records of architectural decisions, including the **rejected** alternatives, so future work never re-litigates settled questions.
+
+> Status values: **Accepted** (to be implemented), **Implemented**, **Rejected** (do not pursue without a new ADR).
+> Implementation style for all accepted ADRs: Elegant Objects (Yegor Bugayenko) — immutable value objects, code-free primary constructors, small polymorphic contracts, composition via **Decorators**, `Fk*` fakes for tests, pure `#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap.
+
+| ADR | Title | Status | Date |
+| :-- | :-- | :-- | :-- |
+| [001](#adr-001-hybrid-ui-model--declarative-ui-trees-by-default-capability-gated-mediasurface) | Hybrid UI model: declarative UI trees + capability-gated `MediaSurface` | **Accepted** (next step) | 2026-12-08 |
+| [002](#adr-002-content-addressed-storage-with-path-tree-projections-git-compatible) | Content-addressed storage with path-tree projections (Git-compatible) | **Accepted** | 2026-12-08 |
+| [003](#adr-003-reject-verifiable-bytecode-capability-modules-keep-native-rust-elf) | Reject verifiable bytecode modules (keep native Rust ELF) | **Rejected** | 2026-12-08 |
+| [004](#adr-004-reject-orthogonal-persistence-keep-explicit-lifecycle--saving) | Reject orthogonal persistence (keep explicit lifecycle & saving) | **Rejected** | 2026-12-08 |
+
+Context: these decisions came out of the question *"What would Badger OS look like free of all historical baggage (POSIX, X11/Wayland, ELF/C-ABI, scancodes, file paths)?"* after Phase 6 (intent-first desktop + `badger-compositor`) was completed.
+
+---
+
+## ADR-001: Hybrid UI model — declarative UI trees by default, capability-gated `MediaSurface`
+
+**Status:** Accepted — **this is the next implementation step.**
+
+### Context
+X11/Wayland-style designs hand every app a pixel buffer, forcing each app to ship its own rendering stack and letting it fake chrome, spoof dialogs, or draw inconsistent UIs. A pure "apps never touch pixels" model fails for video playback, camera preview, 3D, CAD, image editing, maps, and high-frequency visualizations.
+
+### Decision
+1. **Default:** Apps never receive a framebuffer. They publish an immutable, zero-heap **declarative UI tree** (semantic nodes: `Text`, `Heading`, `Table`, `Action`, `Input`, `Progress`, `List`, …) written into a page and handed to the compositor via `freeze` (`1 Writer XOR N Readers`, zero-copy).
+2. **Exception:** A single **`MediaSurface`** node embeds an isolated pixel region (`DmaBuf`) inside the tree. It is only accepted if the app's `bundle/intent.manifest` declares it (e.g. `ui=media`) and the loader grants the corresponding capability.
+3. The **trusted compositor** always owns chrome, focus, the status rail, theming (Calm Light/Dark), and the uniform `CapsLock` + `WASD` navigation — also around `MediaSurface` regions. Apps never see raw key scancodes outside their focus.
+
+### Consequences
+- ➕ ~90–95 % of apps (office, settings, tools, messaging) become tiny, visually consistent, and accessible by construction; no GPU attack surface for them.
+- ➕ Media/3D apps remain possible without weakening the default.
+- ➖ The compositor grows a UI-tree interpreter and layout engine (must stay bounded: max depth, max node count).
+- ➖ Apps needing custom widgets must either compose existing nodes or request `MediaSurface`.
+
+### Implementation plan (resume here)
+| Step | Location | Content |
+| :-- | :-- | :-- |
+| 1 | `services/compositor/src/ui.rs` (new) | Immutable zero-heap `UiTree` / `UiNode` value objects (`Text`, `Heading`, `Table`, `Action`, `Progress`, `List`, `MediaSurface { rect_hint, surface_id }`), fixed-capacity node arena, stable binary wire encoding (versioned, like `UserIntentProfile`). |
+| 2 | same | Contract `UiTreeSource` (yields a validated tree) + `FkUiTreeSource`. |
+| 3 | same | **Decorators:** `BoundedUiTree` (max depth / node count / text bytes), `CapabilityGatedUiTree` (rejects `MediaSurface` without grant), `AuditedUiTree` + `RingUiLog`. |
+| 4 | `services/compositor/src/layer.rs` | `UiTreeLayer<L>` decorator rendering the tree inside the focused card via `ClippedFramebuffer`; `MediaSurface` blits only into its granted, clipped rect. |
+| 5 | `services/loader/src/intent.rs` | Parse `ui=declarative|media` in `IntentManifest`; extend `CapabilityGrant` with `media_surface: bool`. |
+| 6 | `apps/desktop-shell`, `kernel/adapters/linux-sim` | Render a demo app tree in the `/compositor` preview; deterministic pixel snapshot tests incl. rejected `MediaSurface`. |
+| 7 | Verification | `cargo xtask policy`, `cargo test`, `cargo clippy ... --all-targets -- -D warnings`; then commit + push. |
+
+---
+
+## ADR-002: Content-addressed storage with path-tree projections (Git-compatible)
+
+**Status:** Accepted (later phase; not scheduled yet).
+
+### Context
+Hierarchical paths (`/home/user/Documents/final_v2.xlsx`) are hard for beginners, enable path-traversal bugs, and invite ambient filesystem authority. However, developers must keep working with Git/GitHub, `cargo`, editors, USB sticks (FAT32), and ZIP files, all of which expect named directory trees.
+
+### Decision
+- **Internally**, everything is stored content-addressed in `badger-store` (Merkle tree, A/B root commits, dedup, integrity).
+- **For end users**, everyday content (notes, sheets, photos) is found via `badger-intent` search, tags, and tasks — not folders.
+- **For projects and exchange**, a *project object* exposes a deterministic **path-tree projection** (`name → content hash`, exactly like a Git *tree* object). Developer tools receive it through a portal/capability scoped to that one project; inside it, `src/main.rs`, `Cargo.toml`, `.git/` work normally.
+- Import/export projections cover USB/FAT32, ZIP, and web uploads.
+
+### Answer to "Can I still collaborate on GitHub?"
+**Yes, without restriction.** Git itself is a content-addressed Merkle DAG where paths are just a view; Badger OS mirrors that model. Required pieces: project path-tree portal, `Internet-Only` `NetCap` for `git push`/`fetch`, SSH keys stored in the encrypted user realm.
+
+### Consequences
+- ➕ Integrity, dedup, snapshots/time travel, no `../` escapes, fine-grained object capabilities.
+- ➖ Needs a solid local search index, transparent GC, and projection layers for the outside world.
+- Building blocks already present: `ScopedPath` (rejects `..`/absolute paths) and `ContainerArchive` (path → bytes) in `services/storage`.
+
+---
+
+## ADR-003: Reject verifiable bytecode capability modules; keep native Rust ELF
+
+**Status:** Rejected.
+
+### Considered
+Shipping apps as ISA-independent, pre-verified modules (e.g. Wasm Component Model / typed bytecode) AOT-compiled on install, replacing ELF64 + relocations.
+
+### Why rejected
+- 5–20 % performance overhead for SIMD/memory-heavy workloads.
+- The AOT compiler becomes part of the trusted computing base (a compiler bug breaks the sandbox).
+- Ecosystem friction (threads, atomics, intrinsics, existing C/C++ libraries).
+
+### Decision
+Keep **native Rust ELF** loaded by `badger-loader` (PIE-only, arch pinning, quotas, RELRO, W^X, digest/attestation policies) plus build-time `#![forbid(unsafe_code)]` verification via `cargo xtask policy`. Revisit only with a new ADR.
+
+---
+
+## ADR-004: Reject orthogonal persistence; keep explicit lifecycle & saving
+
+**Status:** Rejected.
+
+### Considered
+Transparently persisting the entire running system/app memory so that power loss or reboot resumes exactly where the user left off, with no boot scripts or "Save" dialogs.
+
+### Why rejected
+- A reboot no longer heals corrupted state or leaks — the corruption is persisted too.
+- Frozen memory snapshots break across app updates (schema/layout migrations).
+- Ephemeral external resources (TCP sockets, DMA handles, short-lived tokens) cannot be meaningfully restored.
+
+### Decision
+Keep a **classic explicit lifecycle**: boot → realm unlock → apps start fresh; apps save explicitly. **Targeted, versioned state persistence per feature remains allowed** (precedent: `UserIntentProfile` via `ProfileVault` with `PROFILE_FORMAT_VERSION`), but never as a global system principle. Revisit only with a new ADR.

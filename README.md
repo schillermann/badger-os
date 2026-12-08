@@ -46,4 +46,5 @@ Inside the interactive shell (`badger[alice]> `), try:
 * [**Architecture Specification**](docs/ARCHITECTURE.md) — In-depth design principles, memory ownership rules, IPC, and driver isolation model.
 * [**Classic PC Desktop UI & Intent Shell**](docs/DESKTOP_UI.md) — Beginner-friendly, keyboard-first, intent-driven desktop concept with LLM-free probabilistic search.
 * [**Roadmap**](docs/ROADMAP.md) — Near-term project milestones and progress.
+* [**Architecture Decisions (ADR)**](docs/DECISIONS.md) — Binding accepted & rejected design decisions and the next implementation plan.
 * [**Backlog**](docs/BACKLOG.md) — Long-term goals and future platform targets not yet scheduled on the roadmap.
