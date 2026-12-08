@@ -163,7 +163,8 @@ fn render_state_json(shell: &DesktopShell<FkWebSearchBroker>) -> String {
     out.push('{');
     let _ = write!(
         out,
-        "\"layout_mode\":\"{layout_mode}\",\"is_fullscreen\":{},\"rail_mode\":\"{rail_mode}\",\"attention_count\":{},\"learned_selections\":{},\"intent_open\":{},\"selected_idx\":{},",
+        "\"version\":\"{}\",\"layout_mode\":\"{layout_mode}\",\"is_fullscreen\":{},\"rail_mode\":\"{rail_mode}\",\"attention_count\":{},\"learned_selections\":{},\"intent_open\":{},\"selected_idx\":{},",
+        env!("CARGO_PKG_VERSION"),
         ws.is_fullscreen(),
         ws.attention_count(),
         shell.intent_engine().profile().total_selections(),
