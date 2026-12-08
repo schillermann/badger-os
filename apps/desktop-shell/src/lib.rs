@@ -1055,7 +1055,7 @@ mod tests {
             shell.workspace().layout(),
             WorkspaceLayout::Split { left, .. } if left == err_id
         ));
-        assert_eq!(shell.workspace().rail_mode(), RailMode::Compact);
+        assert_eq!(shell.workspace().rail_mode(), RailMode::Expanded);
     }
 
     #[test]

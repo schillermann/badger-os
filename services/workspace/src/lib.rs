@@ -208,12 +208,11 @@ pub enum RailMode {
 }
 
 impl RailMode {
-    /// Cycles `Expanded -> Compact -> Hidden -> Expanded`.
+    /// Toggles between `Expanded` and `Hidden` (hiding from `Compact` as well).
     #[must_use]
     pub const fn next(self) -> Self {
         match self {
-            Self::Expanded => Self::Compact,
-            Self::Compact => Self::Hidden,
+            Self::Expanded | Self::Compact => Self::Hidden,
             Self::Hidden => Self::Expanded,
         }
     }
@@ -255,6 +254,7 @@ pub struct Workspace {
     layout: WorkspaceLayout,
     rail_mode: RailMode,
     rail_before_fullscreen: Option<RailMode>,
+    layout_before_fullscreen: Option<WorkspaceLayout>,
 }
 
 impl Workspace {
@@ -268,6 +268,7 @@ impl Workspace {
             layout: WorkspaceLayout::Empty,
             rail_mode: RailMode::Expanded,
             rail_before_fullscreen: None,
+            layout_before_fullscreen: None,
         }
     }
 
@@ -443,16 +444,13 @@ impl Workspace {
 
     /// Toggles between Single-Focus and a clean 50/50 2-Slot Split with the next open task.
     ///
-    /// Automatically compacts an expanded right-side rail when entering Split mode to preserve
-    /// horizontal workspace width, and restores it when returning to Single-Focus.
+    /// Preserves the user's right-side rail mode; the UI hides the rail dynamically when the
+    /// viewport is too narrow to comfortably fit two split apps alongside the expanded rail.
     pub fn toggle_split(&mut self) -> Result<WorkspaceLayout, WorkspaceFault> {
         match self.layout {
             WorkspaceLayout::Empty => Err(WorkspaceFault::NeedSecondTaskForSplit),
             WorkspaceLayout::Split { left, .. } => {
                 self.layout = WorkspaceLayout::SingleFocus(left);
-                if self.rail_mode == RailMode::Compact {
-                    self.rail_mode = RailMode::Expanded;
-                }
                 Ok(self.layout)
             }
             WorkspaceLayout::SingleFocus(left) | WorkspaceLayout::Fullscreen(left) => {
@@ -469,9 +467,6 @@ impl Workspace {
                     self.restore_rail_after_fullscreen();
                 }
                 self.layout = WorkspaceLayout::Split { left, right };
-                if self.rail_mode == RailMode::Expanded {
-                    self.rail_mode = RailMode::Compact;
-                }
                 Ok(self.layout)
             }
         }
@@ -481,30 +476,39 @@ impl Workspace {
     ///
     /// Entering Fullscreen automatically hides the right-side status rail so content-dense
     /// apps (such as spreadsheets, documents, or web views) can use the entire display.
-    /// Exiting Fullscreen returns to Single-Focus and restores the previous rail mode.
+    /// Exiting Fullscreen restores the previous layout (Single-Focus or Split) and rail mode.
     pub fn toggle_fullscreen(&mut self) -> Result<WorkspaceLayout, WorkspaceFault> {
         match self.layout {
             WorkspaceLayout::Empty => Err(WorkspaceFault::NoActiveTaskForFullscreen),
             WorkspaceLayout::Fullscreen(id) => {
-                self.layout = WorkspaceLayout::SingleFocus(id);
+                self.layout = self.restored_layout_after_fullscreen(id);
                 self.restore_rail_after_fullscreen();
                 Ok(self.layout)
             }
-            WorkspaceLayout::SingleFocus(id) | WorkspaceLayout::Split { left: id, .. } => {
+            WorkspaceLayout::SingleFocus(id) => {
                 self.rail_before_fullscreen = Some(self.rail_mode);
+                self.layout_before_fullscreen = Some(WorkspaceLayout::SingleFocus(id));
                 self.rail_mode = RailMode::Hidden;
                 self.layout = WorkspaceLayout::Fullscreen(id);
+                Ok(self.layout)
+            }
+            WorkspaceLayout::Split { left, right } => {
+                self.rail_before_fullscreen = Some(self.rail_mode);
+                self.layout_before_fullscreen = Some(WorkspaceLayout::Split { left, right });
+                self.rail_mode = RailMode::Hidden;
+                self.layout = WorkspaceLayout::Fullscreen(left);
                 Ok(self.layout)
             }
         }
     }
 
-    /// Exits Fullscreen mode back to Single-Focus, restoring the previous rail mode.
+    /// Exits Fullscreen mode back to the previous layout (Single-Focus or Split), restoring the
+    /// previous rail mode.
     ///
     /// Returns `true` if Fullscreen mode was active and has now been exited.
     pub fn exit_fullscreen(&mut self) -> bool {
         if let WorkspaceLayout::Fullscreen(id) = self.layout {
-            self.layout = WorkspaceLayout::SingleFocus(id);
+            self.layout = self.restored_layout_after_fullscreen(id);
             self.restore_rail_after_fullscreen();
             true
         } else {
@@ -512,7 +516,7 @@ impl Workspace {
         }
     }
 
-    /// Cycles the right-side Live Task Status Rail (`Expanded -> Compact -> Hidden -> Expanded`).
+    /// Toggles the right-side Live Task Status Rail between `Expanded` and `Hidden`.
     pub fn toggle_rail(&mut self) -> RailMode {
         self.rail_mode = self.rail_mode.next();
         self.rail_mode
@@ -578,7 +582,25 @@ impl Workspace {
         Ok(())
     }
 
+    fn restored_layout_after_fullscreen(&mut self, active_id: TaskId) -> WorkspaceLayout {
+        if let Some(WorkspaceLayout::Split { left, right }) = self.layout_before_fullscreen.take() {
+            let left_ok = self.index_of(left).is_some();
+            let right_ok = self.index_of(right).is_some();
+            if left_ok && right_ok {
+                if active_id == left || active_id == right {
+                    return WorkspaceLayout::Split { left, right };
+                }
+                return WorkspaceLayout::Split {
+                    left: active_id,
+                    right,
+                };
+            }
+        }
+        WorkspaceLayout::SingleFocus(active_id)
+    }
+
     fn restore_rail_after_fullscreen(&mut self) {
+        self.layout_before_fullscreen = None;
         if let Some(prev) = self.rail_before_fullscreen.take() {
             self.rail_mode = prev;
         }
@@ -699,7 +721,7 @@ mod tests {
                 right: t2
             })
         );
-        assert_eq!(ws.rail_mode(), RailMode::Compact);
+        assert_eq!(ws.rail_mode(), RailMode::Expanded);
         assert_eq!(ws.toggle_split(), Ok(WorkspaceLayout::SingleFocus(t1)));
         assert_eq!(ws.rail_mode(), RailMode::Expanded);
     }
@@ -781,10 +803,65 @@ mod tests {
                 right: t2
             })
         );
-        assert_eq!(ws.rail_mode(), RailMode::Compact);
+        assert_eq!(ws.rail_mode(), RailMode::Expanded);
 
         ws.close_task(t2).unwrap();
         assert_eq!(ws.layout(), WorkspaceLayout::SingleFocus(t1));
+        assert_eq!(ws.rail_mode(), RailMode::Expanded);
+    }
+
+    #[test]
+    fn toggle_rail_switches_only_between_expanded_and_hidden() {
+        let mut ws = Workspace::new();
+        assert_eq!(ws.rail_mode(), RailMode::Expanded);
+        assert_eq!(ws.toggle_rail(), RailMode::Hidden);
+        assert_eq!(ws.toggle_rail(), RailMode::Expanded);
+        assert_eq!(ws.toggle_rail(), RailMode::Hidden);
+
+        ws.set_rail_mode(RailMode::Compact);
+        assert_eq!(ws.toggle_rail(), RailMode::Hidden);
+    }
+
+    #[test]
+    fn fullscreen_from_split_restores_split_on_exit() {
+        let mut ws = Workspace::new();
+        let t1 = ws
+            .open_task(TaskKind::Note, "Notes", "", TaskStatus::Idle, true)
+            .unwrap();
+        let t2 = ws
+            .open_task(TaskKind::Calculator, "Calc", "", TaskStatus::Idle, false)
+            .unwrap();
+
+        assert_eq!(
+            ws.toggle_split(),
+            Ok(WorkspaceLayout::Split {
+                left: t1,
+                right: t2
+            })
+        );
+        assert_eq!(ws.toggle_fullscreen(), Ok(WorkspaceLayout::Fullscreen(t1)));
+        assert_eq!(ws.rail_mode(), RailMode::Hidden);
+
+        // Exiting via toggle_fullscreen restores the Split layout and rail mode.
+        assert_eq!(
+            ws.toggle_fullscreen(),
+            Ok(WorkspaceLayout::Split {
+                left: t1,
+                right: t2
+            })
+        );
+        assert_eq!(ws.rail_mode(), RailMode::Expanded);
+
+        // Entering Fullscreen again and exiting via Esc (exit_fullscreen) also restores Split.
+        assert_eq!(ws.toggle_fullscreen(), Ok(WorkspaceLayout::Fullscreen(t1)));
+        assert!(ws.exit_fullscreen());
+        assert_eq!(
+            ws.layout(),
+            WorkspaceLayout::Split {
+                left: t1,
+                right: t2
+            }
+        );
         assert_eq!(ws.rail_mode(), RailMode::Expanded);
     }
 }
