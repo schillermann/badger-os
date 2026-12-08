@@ -482,6 +482,7 @@ const SAFE_NO_STD_CRATES: &[&str] = &[
     "store",
     "services/storage",
     "services/privacy",
+    "services/compositor",
     "services/intent",
     "services/workspace",
     "services/loader",

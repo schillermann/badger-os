@@ -5,11 +5,43 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 
 use badger_abi::TaskStatus;
+use badger_compositor::{
+    DesktopCompositor, DesktopScene, DesktopTheme, NavFocus, SliceFramebuffer, StatusPillData,
+};
 use badger_desktop_shell::{DesktopShell, KeyEvent};
 use badger_intent::FkWebSearchBroker;
 use badger_workspace::{RailMode, TaskId, TaskKind, WorkspaceLayout};
 
 const INDEX_HTML: &str = include_str!("gui_ui.html");
+const COMPOSITOR_WIDTH: u32 = 640;
+const COMPOSITOR_HEIGHT: u32 = 360;
+const COMPOSITOR_HTML: &str = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Badger OS — no_std Pixel Compositor Preview</title>
+<style>
+  body { margin: 0; background: #141821; color: #eef1f7; font-family: system-ui, sans-serif; display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100vh; gap: 12px; }
+  canvas { border-radius: 12px; box-shadow: 0 20px 50px rgba(0,0,0,0.45); image-rendering: pixelated; max-width: 96vw; height: auto; }
+  small { color: #9aa3b5; }
+</style>
+</head>
+<body>
+<canvas id="fb" width="640" height="360"></canvas>
+<small>Live ARGB8888 pixel buffer streamed from no_std badger-compositor</small>
+<script>
+const canvas = document.getElementById('fb');
+const ctx = canvas.getContext('2d');
+async function draw() {
+  const res = await fetch('/api/frame.rgba');
+  const bytes = new Uint8ClampedArray(await res.arrayBuffer());
+  ctx.putImageData(new ImageData(bytes, 640, 360), 0, 0);
+}
+draw();
+setInterval(draw, 500);
+</script>
+</body>
+</html>"#;
 
 /// Starts the localhost graphical UI server backed live by [`DesktopShell`].
 pub fn run_gui_server(port: u16) -> Result<(), String> {
@@ -39,6 +71,13 @@ fn handle_connection(stream: &mut TcpStream, shell: &mut DesktopShell<FkWebSearc
     match (method.as_str(), path.as_str()) {
         ("GET", "/") | ("GET", "/index.html") => {
             write_http_response(stream, "200 OK", "text/html; charset=utf-8", INDEX_HTML);
+        }
+        ("GET", "/compositor") => {
+            write_http_response(stream, "200 OK", "text/html; charset=utf-8", COMPOSITOR_HTML);
+        }
+        ("GET", "/api/frame.rgba") => {
+            let rgba = render_compositor_rgba(shell);
+            write_http_bytes(stream, "200 OK", "application/octet-stream", &rgba);
         }
         ("GET", "/api/state") => {
             let json = render_state_json(shell);
@@ -346,13 +385,48 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 }
 
 fn write_http_response(stream: &mut TcpStream, status: &str, content_type: &str, body: &str) {
+    write_http_bytes(stream, status, content_type, body.as_bytes());
+}
+
+fn write_http_bytes(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) {
     let header = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(header.as_bytes());
-    let _ = stream.write_all(body.as_bytes());
+    let _ = stream.write_all(body);
     let _ = stream.flush();
+}
+
+fn render_compositor_rgba(shell: &DesktopShell<FkWebSearchBroker>) -> Vec<u8> {
+    let pixel_count = (COMPOSITOR_WIDTH as usize) * (COMPOSITOR_HEIGHT as usize);
+    let mut argb = vec![0u32; pixel_count];
+    if let Ok(mut fb) = SliceFramebuffer::new(&mut argb, COMPOSITOR_WIDTH, COMPOSITOR_HEIGHT) {
+        let nav = if shell.is_intent_open() {
+            NavFocus::NavSearch
+        } else {
+            NavFocus::NavApp
+        };
+        let scene = DesktopScene::new(
+            shell.workspace(),
+            shell.proposals(),
+            shell.query(),
+            shell.is_intent_open(),
+            shell.selected_index(),
+            nav,
+            DesktopTheme::calm_light(),
+            StatusPillData::new("14:32", "TUE 08 DEC", true, 92),
+        );
+        let _ = DesktopCompositor::new().render(&scene, &mut fb);
+    }
+    let mut rgba = Vec::with_capacity(pixel_count * 4);
+    for px in argb {
+        rgba.push(((px >> 16) & 0xFF) as u8);
+        rgba.push(((px >> 8) & 0xFF) as u8);
+        rgba.push((px & 0xFF) as u8);
+        rgba.push(((px >> 24) & 0xFF) as u8);
+    }
+    rgba
 }
 
 fn percent_decode(input: &str) -> String {

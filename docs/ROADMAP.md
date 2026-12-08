@@ -80,4 +80,4 @@ Deliver a beginner-friendly, 100% keyboard-operable desktop centered on user int
 - [x] Build `badger-intent` (`no_std`, `#![forbid(unsafe_code)]`): LLM-free probabilistic intent engine with bilingual (DE/EN) cold-start seeds, typo tolerance, online user learning, confidence-threshold Web Search fallback, and isolated `WebSearchBroker` boundary
 - [x] Build interactive keyboard-first VT100 prototype (`apps/desktop-shell`, runnable via `cargo xtask desktop`)
 - [x] Persist `UserIntentProfile` inside encrypted `badger-store` user realms & wire declarative `IntentManifest`s into `badger-loader`
-- [ ] Add graphical Framebuffer Compositor renderer reusing `badger-workspace` and `badger-intent` unchanged
+- [x] Add graphical Framebuffer Compositor renderer reusing `badger-workspace` and `badger-intent` unchanged

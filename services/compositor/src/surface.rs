@@ -1,0 +1,766 @@
+//! Hardware-blind ARGB8888 [`Framebuffer`] contract, immutable geometry/color value objects
+//! ([`Color`], [`Rect`]), core surfaces ([`SliceFramebuffer`], [`FkFramebuffer`]), and
+//! composable Elegant Objects decorators ([`ClippedFramebuffer`], [`DirtyTrackingFramebuffer`],
+//! [`CountedFramebuffer`]).
+
+use core::fmt;
+
+/// Immutable ARGB8888 pixel color (`0xAA_RR_GG_BB`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Color(u32);
+
+impl Color {
+    /// Transparent black (`0x0000_0000`).
+    pub const TRANSPARENT: Self = Self(0x0000_0000);
+
+    /// Code-free primary constructor from a raw `0xAARRGGBB` word.
+    #[must_use]
+    pub const fn from_argb_u32(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    /// Opaque RGB color (`alpha = 0xFF`).
+    #[must_use]
+    pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
+        Self::argb(0xFF, r, g, b)
+    }
+
+    /// Alpha-enabled ARGB color.
+    #[must_use]
+    pub const fn argb(a: u8, r: u8, g: u8, b: u8) -> Self {
+        Self(
+            ((a as u32) << 24)
+                | ((r as u32) << 16)
+                | ((g as u32) << 8)
+                | (b as u32),
+        )
+    }
+
+    /// Raw `0xAARRGGBB` word.
+    #[must_use]
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+
+    /// Alpha channel (`0..=255`).
+    #[must_use]
+    pub const fn alpha(self) -> u8 {
+        ((self.0 >> 24) & 0xFF) as u8
+    }
+
+    /// Red channel (`0..=255`).
+    #[must_use]
+    pub const fn red(self) -> u8 {
+        ((self.0 >> 16) & 0xFF) as u8
+    }
+
+    /// Green channel (`0..=255`).
+    #[must_use]
+    pub const fn green(self) -> u8 {
+        ((self.0 >> 8) & 0xFF) as u8
+    }
+
+    /// Blue channel (`0..=255`).
+    #[must_use]
+    pub const fn blue(self) -> u8 {
+        (self.0 & 0xFF) as u8
+    }
+
+    /// Alpha-blends `self` (source) over `dst` using pure integer arithmetic.
+    #[must_use]
+    pub const fn blend_over(self, dst: Self) -> Self {
+        let a = self.alpha() as u32;
+        if a == 255 {
+            return self;
+        }
+        if a == 0 {
+            return dst;
+        }
+        let inv = 255 - a;
+        let r = (self.red() as u32 * a + dst.red() as u32 * inv + 127) / 255;
+        let g = (self.green() as u32 * a + dst.green() as u32 * inv + 127) / 255;
+        let b = (self.blue() as u32 * a + dst.blue() as u32 * inv + 127) / 255;
+        Self::rgb(r as u8, g as u8, b as u8)
+    }
+
+    /// Linearly interpolates between `self` and `other` at fraction `num / den`.
+    #[must_use]
+    pub const fn lerp(self, other: Self, num: u32, den: u32) -> Self {
+        if den == 0 {
+            return self;
+        }
+        let t = if num > den { den } else { num };
+        let inv = den - t;
+        let r = (self.red() as u32 * inv + other.red() as u32 * t) / den;
+        let g = (self.green() as u32 * inv + other.green() as u32 * t) / den;
+        let b = (self.blue() as u32 * inv + other.blue() as u32 * t) / den;
+        Self::rgb(r as u8, g as u8, b as u8)
+    }
+}
+
+/// Immutable axis-aligned pixel rectangle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Rect {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+impl Rect {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(x: u32, y: u32, width: u32, height: u32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// Left coordinate.
+    #[must_use]
+    pub const fn x(self) -> u32 {
+        self.x
+    }
+
+    /// Top coordinate.
+    #[must_use]
+    pub const fn y(self) -> u32 {
+        self.y
+    }
+
+    /// Width in pixels.
+    #[must_use]
+    pub const fn width(self) -> u32 {
+        self.width
+    }
+
+    /// Height in pixels.
+    #[must_use]
+    pub const fn height(self) -> u32 {
+        self.height
+    }
+
+    /// Exclusive right edge (`x + width`, saturating).
+    #[must_use]
+    pub const fn right(self) -> u32 {
+        self.x.saturating_add(self.width)
+    }
+
+    /// Exclusive bottom edge (`y + height`, saturating).
+    #[must_use]
+    pub const fn bottom(self) -> u32 {
+        self.y.saturating_add(self.height)
+    }
+
+    /// Returns `true` when either dimension is zero.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.width == 0 || self.height == 0
+    }
+
+    /// Returns `true` when `(px, py)` lies inside this rectangle.
+    #[must_use]
+    pub const fn contains(self, px: u32, py: u32) -> bool {
+        px >= self.x && px < self.right() && py >= self.y && py < self.bottom()
+    }
+
+    /// Shrinks the rectangle symmetrically by `pad` pixels on each side.
+    #[must_use]
+    pub const fn inset(self, pad: u32) -> Self {
+        let double = pad.saturating_mul(2);
+        Self {
+            x: self.x.saturating_add(pad),
+            y: self.y.saturating_add(pad),
+            width: self.width.saturating_sub(double),
+            height: self.height.saturating_sub(double),
+        }
+    }
+
+    /// Computes the intersection of `self` and `other`.
+    #[must_use]
+    pub const fn intersect(self, other: Self) -> Self {
+        let x1 = if self.x > other.x { self.x } else { other.x };
+        let y1 = if self.y > other.y { self.y } else { other.y };
+        let x2 = if self.right() < other.right() {
+            self.right()
+        } else {
+            other.right()
+        };
+        let y2 = if self.bottom() < other.bottom() {
+            self.bottom()
+        } else {
+            other.bottom()
+        };
+        if x2 <= x1 || y2 <= y1 {
+            Self::new(x1, y1, 0, 0)
+        } else {
+            Self::new(x1, y1, x2 - x1, y2 - y1)
+        }
+    }
+
+    /// Computes the minimal bounding rectangle enclosing both `self` and `other`.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        if self.is_empty() {
+            return other;
+        }
+        if other.is_empty() {
+            return self;
+        }
+        let x1 = if self.x < other.x { self.x } else { other.x };
+        let y1 = if self.y < other.y { self.y } else { other.y };
+        let x2 = if self.right() > other.right() {
+            self.right()
+        } else {
+            other.right()
+        };
+        let y2 = if self.bottom() > other.bottom() {
+            self.bottom()
+        } else {
+            other.bottom()
+        };
+        Self::new(x1, y1, x2 - x1, y2 - y1)
+    }
+}
+
+/// Typed failure returned when constructing a [`SliceFramebuffer`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SurfaceFault {
+    /// Zero width or zero height framebuffer is invalid.
+    ZeroDimensions,
+    /// Provided pixel buffer was smaller than `width * height`.
+    BufferTooSmall { required: usize, provided: usize },
+}
+
+impl fmt::Display for SurfaceFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ZeroDimensions => f.write_str("framebuffer width and height must be non-zero"),
+            Self::BufferTooSmall { required, provided } => {
+                write!(
+                    f,
+                    "framebuffer slice too small: need {required} pixels, got {provided}"
+                )
+            }
+        }
+    }
+}
+
+/// Hardware-blind ARGB8888 pixel surface contract.
+///
+/// Implemented by slice-backed framebuffers (DMA / `virtio-gpu` / HDMI / host `<canvas>`),
+/// deterministic test fakes, and composable decorators.
+pub trait Framebuffer {
+    /// Surface width in pixels.
+    fn width(&self) -> u32;
+
+    /// Surface height in pixels.
+    fn height(&self) -> u32;
+
+    /// Writes an opaque or raw pixel at `(x, y)` (out-of-bounds writes are ignored).
+    fn put_pixel(&mut self, x: u32, y: u32, color: Color);
+
+    /// Reads the pixel at `(x, y)` (returns [`Color::TRANSPARENT`] if out of bounds).
+    fn get_pixel(&self, x: u32, y: u32) -> Color;
+
+    /// Alpha-blends `color` over the existing pixel at `(x, y)`.
+    fn blend_pixel(&mut self, x: u32, y: u32, color: Color) {
+        if color.alpha() == 255 {
+            self.put_pixel(x, y, color);
+        } else if color.alpha() > 0 && x < self.width() && y < self.height() {
+            let dst = self.get_pixel(x, y);
+            self.put_pixel(x, y, color.blend_over(dst));
+        }
+    }
+
+    /// Fills `rect` with `color` (alpha-blended if `color.alpha() < 255`).
+    fn fill_rect(&mut self, rect: Rect, color: Color) {
+        let bounds = Rect::new(0, 0, self.width(), self.height()).intersect(rect);
+        if bounds.is_empty() || color.alpha() == 0 {
+            return;
+        }
+        for py in bounds.y()..bounds.bottom() {
+            for px in bounds.x()..bounds.right() {
+                self.blend_pixel(px, py, color);
+            }
+        }
+    }
+}
+
+impl<F: Framebuffer + ?Sized> Framebuffer for &mut F {
+    fn width(&self) -> u32 {
+        (**self).width()
+    }
+
+    fn height(&self) -> u32 {
+        (**self).height()
+    }
+
+    fn put_pixel(&mut self, x: u32, y: u32, color: Color) {
+        (**self).put_pixel(x, y, color);
+    }
+
+    fn get_pixel(&self, x: u32, y: u32) -> Color {
+        (**self).get_pixel(x, y)
+    }
+
+    fn blend_pixel(&mut self, x: u32, y: u32, color: Color) {
+        (**self).blend_pixel(x, y, color);
+    }
+
+    fn fill_rect(&mut self, rect: Rect, color: Color) {
+        (**self).fill_rect(rect, color);
+    }
+}
+
+/// [`Framebuffer`] wrapping a caller-owned `&mut [u32]` ARGB8888 pixel buffer (suitable for
+/// QEMU `virtio-gpu`, Raspberry Pi HDMI, or host `<canvas>` streaming).
+pub struct SliceFramebuffer<'a> {
+    pixels: &'a mut [u32],
+    width: u32,
+    height: u32,
+}
+
+impl<'a> SliceFramebuffer<'a> {
+    /// Validates dimensions and wraps `pixels` in a [`SliceFramebuffer`].
+    pub fn new(pixels: &'a mut [u32], width: u32, height: u32) -> Result<Self, SurfaceFault> {
+        if width == 0 || height == 0 {
+            return Err(SurfaceFault::ZeroDimensions);
+        }
+        let required = (width as usize).saturating_mul(height as usize);
+        if pixels.len() < required {
+            return Err(SurfaceFault::BufferTooSmall {
+                required,
+                provided: pixels.len(),
+            });
+        }
+        Ok(Self {
+            pixels,
+            width,
+            height,
+        })
+    }
+
+    /// Read-only view of the active ARGB8888 pixel slice (`width * height`).
+    #[must_use]
+    pub fn pixels(&self) -> &[u32] {
+        let len = (self.width as usize) * (self.height as usize);
+        &self.pixels[..len]
+    }
+
+    /// Deterministic FNV-1a 64-bit snapshot checksum over all active pixels.
+    #[must_use]
+    pub fn checksum(&self) -> u64 {
+        fnv1a_pixels(self.pixels())
+    }
+}
+
+impl Framebuffer for SliceFramebuffer<'_> {
+    fn width(&self) -> u32 {
+        self.width
+    }
+
+    fn height(&self) -> u32 {
+        self.height
+    }
+
+    fn put_pixel(&mut self, x: u32, y: u32, color: Color) {
+        if x < self.width && y < self.height {
+            let idx = (y as usize) * (self.width as usize) + (x as usize);
+            self.pixels[idx] = color.raw();
+        }
+    }
+
+    fn get_pixel(&self, x: u32, y: u32) -> Color {
+        if x < self.width && y < self.height {
+            let idx = (y as usize) * (self.width as usize) + (x as usize);
+            Color::from_argb_u32(self.pixels[idx])
+        } else {
+            Color::TRANSPARENT
+        }
+    }
+
+    fn fill_rect(&mut self, rect: Rect, color: Color) {
+        let bounds = Rect::new(0, 0, self.width, self.height).intersect(rect);
+        if bounds.is_empty() || color.alpha() == 0 {
+            return;
+        }
+        if color.alpha() == 255 {
+            let raw = color.raw();
+            let stride = self.width as usize;
+            for py in bounds.y()..bounds.bottom() {
+                let start = (py as usize) * stride + (bounds.x() as usize);
+                let end = start + (bounds.width() as usize);
+                self.pixels[start..end].fill(raw);
+            }
+        } else {
+            for py in bounds.y()..bounds.bottom() {
+                for px in bounds.x()..bounds.right() {
+                    self.blend_pixel(px, py, color);
+                }
+            }
+        }
+    }
+}
+
+/// Deterministic zero-heap stack-allocated [`Framebuffer`] fake for unit & snapshot tests.
+pub struct FkFramebuffer<const PIXELS: usize> {
+    pixels: [u32; PIXELS],
+    width: u32,
+    height: u32,
+}
+
+impl<const PIXELS: usize> FkFramebuffer<PIXELS> {
+    /// Creates a zeroed [`FkFramebuffer`] after validating `width * height <= PIXELS`.
+    pub const fn new(width: u32, height: u32) -> Result<Self, SurfaceFault> {
+        if width == 0 || height == 0 {
+            return Err(SurfaceFault::ZeroDimensions);
+        }
+        let required = (width as usize).saturating_mul(height as usize);
+        if PIXELS < required {
+            return Err(SurfaceFault::BufferTooSmall {
+                required,
+                provided: PIXELS,
+            });
+        }
+        Ok(Self {
+            pixels: [0; PIXELS],
+            width,
+            height,
+        })
+    }
+
+    /// Read-only view of the active ARGB8888 pixel slice (`width * height`).
+    #[must_use]
+    pub fn pixels(&self) -> &[u32] {
+        let len = (self.width as usize) * (self.height as usize);
+        &self.pixels[..len]
+    }
+
+    /// Deterministic FNV-1a 64-bit snapshot checksum over all active pixels.
+    #[must_use]
+    pub fn checksum(&self) -> u64 {
+        fnv1a_pixels(self.pixels())
+    }
+}
+
+impl<const PIXELS: usize> Framebuffer for FkFramebuffer<PIXELS> {
+    fn width(&self) -> u32 {
+        self.width
+    }
+
+    fn height(&self) -> u32 {
+        self.height
+    }
+
+    fn put_pixel(&mut self, x: u32, y: u32, color: Color) {
+        if x < self.width && y < self.height {
+            let idx = (y as usize) * (self.width as usize) + (x as usize);
+            self.pixels[idx] = color.raw();
+        }
+    }
+
+    fn get_pixel(&self, x: u32, y: u32) -> Color {
+        if x < self.width && y < self.height {
+            let idx = (y as usize) * (self.width as usize) + (x as usize);
+            Color::from_argb_u32(self.pixels[idx])
+        } else {
+            Color::TRANSPARENT
+        }
+    }
+
+    fn fill_rect(&mut self, rect: Rect, color: Color) {
+        let bounds = Rect::new(0, 0, self.width, self.height).intersect(rect);
+        if bounds.is_empty() || color.alpha() == 0 {
+            return;
+        }
+        if color.alpha() == 255 {
+            let raw = color.raw();
+            let stride = self.width as usize;
+            for py in bounds.y()..bounds.bottom() {
+                let start = (py as usize) * stride + (bounds.x() as usize);
+                let end = start + (bounds.width() as usize);
+                self.pixels[start..end].fill(raw);
+            }
+        } else {
+            for py in bounds.y()..bounds.bottom() {
+                for px in bounds.x()..bounds.right() {
+                    self.blend_pixel(px, py, color);
+                }
+            }
+        }
+    }
+}
+
+/// [`Framebuffer`] decorator restricting all pixel writes strictly inside `clip`.
+pub struct ClippedFramebuffer<F> {
+    origin: F,
+    clip: Rect,
+}
+
+impl<F> ClippedFramebuffer<F> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: F, clip: Rect) -> Self {
+        Self { origin, clip }
+    }
+
+    /// Configured clipping rectangle.
+    #[must_use]
+    pub const fn clip(&self) -> Rect {
+        self.clip
+    }
+
+    /// Borrows the wrapped [`Framebuffer`].
+    #[must_use]
+    pub const fn origin(&self) -> &F {
+        &self.origin
+    }
+}
+
+impl<F: Framebuffer> Framebuffer for ClippedFramebuffer<F> {
+    fn width(&self) -> u32 {
+        self.origin.width()
+    }
+
+    fn height(&self) -> u32 {
+        self.origin.height()
+    }
+
+    fn put_pixel(&mut self, x: u32, y: u32, color: Color) {
+        if self.clip.contains(x, y) {
+            self.origin.put_pixel(x, y, color);
+        }
+    }
+
+    fn get_pixel(&self, x: u32, y: u32) -> Color {
+        self.origin.get_pixel(x, y)
+    }
+
+    fn blend_pixel(&mut self, x: u32, y: u32, color: Color) {
+        if self.clip.contains(x, y) {
+            self.origin.blend_pixel(x, y, color);
+        }
+    }
+
+    fn fill_rect(&mut self, rect: Rect, color: Color) {
+        let clipped = rect.intersect(self.clip);
+        if !clipped.is_empty() {
+            self.origin.fill_rect(clipped, color);
+        }
+    }
+}
+
+/// [`Framebuffer`] decorator tracking the minimal dirty bounding [`Rect`] modified since the
+/// last flush (enabling minimal `virtio-gpu` / HDMI damage uploads).
+pub struct DirtyTrackingFramebuffer<F> {
+    origin: F,
+    dirty: Option<Rect>,
+    pixels_written: u64,
+}
+
+impl<F> DirtyTrackingFramebuffer<F> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: F) -> Self {
+        Self {
+            origin,
+            dirty: None,
+            pixels_written: 0,
+        }
+    }
+
+    /// Minimal bounding rectangle covering all writes since the last `reset_dirty`.
+    #[must_use]
+    pub const fn dirty_rect(&self) -> Option<Rect> {
+        self.dirty
+    }
+
+    /// Total pixel writes recorded since the last `reset_dirty`.
+    #[must_use]
+    pub const fn pixels_written(&self) -> u64 {
+        self.pixels_written
+    }
+
+    /// Clears the accumulated dirty rectangle after flushing to hardware.
+    pub fn reset_dirty(&mut self) {
+        self.dirty = None;
+        self.pixels_written = 0;
+    }
+
+    /// Borrows the wrapped [`Framebuffer`].
+    #[must_use]
+    pub const fn origin(&self) -> &F {
+        &self.origin
+    }
+
+    fn mark(&mut self, rect: Rect) {
+        if rect.is_empty() {
+            return;
+        }
+        self.dirty = Some(match self.dirty {
+            Some(existing) => existing.union(rect),
+            None => rect,
+        });
+    }
+}
+
+impl<F: Framebuffer> Framebuffer for DirtyTrackingFramebuffer<F> {
+    fn width(&self) -> u32 {
+        self.origin.width()
+    }
+
+    fn height(&self) -> u32 {
+        self.origin.height()
+    }
+
+    fn put_pixel(&mut self, x: u32, y: u32, color: Color) {
+        if x < self.origin.width() && y < self.origin.height() {
+            self.origin.put_pixel(x, y, color);
+            self.mark(Rect::new(x, y, 1, 1));
+            self.pixels_written = self.pixels_written.saturating_add(1);
+        }
+    }
+
+    fn get_pixel(&self, x: u32, y: u32) -> Color {
+        self.origin.get_pixel(x, y)
+    }
+
+    fn blend_pixel(&mut self, x: u32, y: u32, color: Color) {
+        if color.alpha() > 0 && x < self.origin.width() && y < self.origin.height() {
+            self.origin.blend_pixel(x, y, color);
+            self.mark(Rect::new(x, y, 1, 1));
+            self.pixels_written = self.pixels_written.saturating_add(1);
+        }
+    }
+
+    fn fill_rect(&mut self, rect: Rect, color: Color) {
+        let bounds = Rect::new(0, 0, self.origin.width(), self.origin.height()).intersect(rect);
+        if bounds.is_empty() || color.alpha() == 0 {
+            return;
+        }
+        self.origin.fill_rect(bounds, color);
+        self.mark(bounds);
+        let area = u64::from(bounds.width()).saturating_mul(u64::from(bounds.height()));
+        self.pixels_written = self.pixels_written.saturating_add(area);
+    }
+}
+
+/// [`Framebuffer`] decorator counting pixel and rectangle draw calls for telemetry & tests.
+pub struct CountedFramebuffer<F> {
+    origin: F,
+    pixel_calls: u64,
+    rect_calls: u64,
+}
+
+impl<F> CountedFramebuffer<F> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: F) -> Self {
+        Self {
+            origin,
+            pixel_calls: 0,
+            rect_calls: 0,
+        }
+    }
+
+    /// Number of `put_pixel` / `blend_pixel` invocations.
+    #[must_use]
+    pub const fn pixel_calls(&self) -> u64 {
+        self.pixel_calls
+    }
+
+    /// Number of `fill_rect` invocations.
+    #[must_use]
+    pub const fn rect_calls(&self) -> u64 {
+        self.rect_calls
+    }
+
+    /// Borrows the wrapped [`Framebuffer`].
+    #[must_use]
+    pub const fn origin(&self) -> &F {
+        &self.origin
+    }
+}
+
+impl<F: Framebuffer> Framebuffer for CountedFramebuffer<F> {
+    fn width(&self) -> u32 {
+        self.origin.width()
+    }
+
+    fn height(&self) -> u32 {
+        self.origin.height()
+    }
+
+    fn put_pixel(&mut self, x: u32, y: u32, color: Color) {
+        self.pixel_calls = self.pixel_calls.saturating_add(1);
+        self.origin.put_pixel(x, y, color);
+    }
+
+    fn get_pixel(&self, x: u32, y: u32) -> Color {
+        self.origin.get_pixel(x, y)
+    }
+
+    fn blend_pixel(&mut self, x: u32, y: u32, color: Color) {
+        self.pixel_calls = self.pixel_calls.saturating_add(1);
+        self.origin.blend_pixel(x, y, color);
+    }
+
+    fn fill_rect(&mut self, rect: Rect, color: Color) {
+        self.rect_calls = self.rect_calls.saturating_add(1);
+        self.origin.fill_rect(rect, color);
+    }
+}
+
+/// Deterministic FNV-1a 64-bit checksum over an ARGB8888 pixel slice.
+#[must_use]
+pub fn fnv1a_pixels(pixels: &[u32]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &px in pixels {
+        for b in px.to_le_bytes() {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    hash
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stacked_framebuffer_decorators_clip_track_dirty_rect_and_count_ops() {
+        let fb = FkFramebuffer::<64>::new(8, 8).unwrap();
+        let dirty = DirtyTrackingFramebuffer::new(fb);
+        let counted = CountedFramebuffer::new(dirty);
+        let mut clipped = ClippedFramebuffer::new(counted, Rect::new(2, 2, 4, 4));
+
+        // Attempt to fill entire 8x8 surface -> clipped strictly to (2, 2, 4, 4)
+        clipped.fill_rect(Rect::new(0, 0, 8, 8), Color::rgb(0x3b, 0x82, 0xf6));
+
+        assert_eq!(clipped.origin().rect_calls(), 1);
+        assert_eq!(
+            clipped.origin().origin().dirty_rect(),
+            Some(Rect::new(2, 2, 4, 4))
+        );
+        assert_eq!(clipped.origin().origin().pixels_written(), 16);
+        assert_eq!(clipped.get_pixel(0, 0), Color::TRANSPARENT);
+        assert_eq!(clipped.get_pixel(3, 3), Color::rgb(0x3b, 0x82, 0xf6));
+    }
+
+    #[test]
+    fn alpha_blending_and_lerp_produce_expected_intermediate_colors() {
+        let white = Color::rgb(255, 255, 255);
+        let black = Color::rgb(0, 0, 0);
+        let mid = black.lerp(white, 1, 2);
+        assert_eq!(mid, Color::rgb(127, 127, 127));
+
+        let semi = Color::argb(128, 255, 0, 0);
+        let blended = semi.blend_over(Color::rgb(0, 0, 255));
+        assert!(blended.red() > 120 && blended.blue() > 120);
+    }
+}

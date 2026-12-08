@@ -7,5 +7,6 @@ license = "MIT"
 
 [dependencies]
 badger-abi = { path = "../../abi" }
+badger-compositor = { path = "../../services/compositor" }
 badger-intent = { path = "../../services/intent" }
 badger-workspace = { path = "../../services/workspace" }

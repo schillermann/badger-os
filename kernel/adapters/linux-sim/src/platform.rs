@@ -3709,4 +3709,118 @@ mod tests {
             .expect("iommu-isolated board admits untrusted binary bus-master driver");
         assert_eq!(binary_drv.app(), raw_nvme);
     }
+
+    #[test]
+    fn linux_sim_compositor_renders_deterministic_pixel_snapshots_across_layouts() {
+        use badger_abi::TaskStatus;
+        use badger_compositor::{
+            DesktopCompositor, DesktopScene, DesktopTheme, NavFocus, Rect, SliceFramebuffer,
+            StatusPillData, ThemeMode,
+        };
+        use badger_intent::{IntentEngine, IntentResolver, OpenTaskRef, OpenTaskSwitchResolver};
+        use badger_workspace::{RailMode, TaskKind, Workspace};
+
+        let mut ws = Workspace::new();
+        let _ = ws.open_task(
+            TaskKind::Spreadsheet,
+            "Budget 2026",
+            "Monthly expenses",
+            TaskStatus::Idle,
+            true,
+        );
+        let _ = ws.open_task(
+            TaskKind::BackgroundJob,
+            "Build Badger OS",
+            "cargo xtask build",
+            TaskStatus::InProgress { done: 3, total: 5 },
+            false,
+        );
+        let _ = ws.open_task(
+            TaskKind::BackgroundJob,
+            "Export Report",
+            "Confirm overwrite?",
+            TaskStatus::PendingInput,
+            false,
+        );
+
+        let engine = IntentEngine::new();
+        let mut resolver = OpenTaskSwitchResolver::<_, 8>::new(&engine);
+        for task in ws.tasks() {
+            resolver.add_task(OpenTaskRef::new(
+                task.id().raw(),
+                task.title(),
+                task.status().needs_attention(),
+            ));
+        }
+        let proposals = resolver.resolve("build");
+        let pill = StatusPillData::new("17:45", "TUE 08 DEC", true, 88);
+        let compositor = DesktopCompositor::new();
+
+        let (w, h) = (640u32, 360u32);
+        let mut buf = vec![0u32; (w * h) as usize];
+        let mut fb = SliceFramebuffer::new(&mut buf, w, h).expect("slice framebuffer");
+
+        // 1. SingleFocus + Expanded Rail + Intent Overlay
+        let single_scene = DesktopScene::new(
+            &ws,
+            proposals,
+            "build",
+            true,
+            0,
+            NavFocus::NavSearch,
+            DesktopTheme::for_mode(ThemeMode::Light),
+            pill,
+        );
+        let r1 = compositor.render(&single_scene, &mut fb);
+        assert_eq!(r1.dirty, Some(Rect::new(0, 0, w, h)));
+        assert!(r1.metrics.rail.is_some());
+        assert!(r1.metrics.split_right_card.is_none());
+        let hash_single = fb.checksum();
+
+        // Re-rendering identical scene produces bit-for-bit identical pixel snapshot
+        compositor.render(&single_scene, &mut fb);
+        assert_eq!(fb.checksum(), hash_single);
+
+        // 2. 2-Slot Split renders two distinct cards and respects explicit Compact rail mode
+        ws.toggle_split().expect("enter 2-slot split");
+        ws.set_rail_mode(RailMode::Compact);
+        assert_eq!(ws.rail_mode(), RailMode::Compact);
+        let split_scene = DesktopScene::new(
+            &ws,
+            proposals,
+            "",
+            false,
+            0,
+            NavFocus::NavApp,
+            DesktopTheme::for_mode(ThemeMode::Light),
+            pill,
+        );
+        let r2 = compositor.render(&split_scene, &mut fb);
+        let right_card = r2.metrics.split_right_card.expect("split right card");
+        assert_eq!(
+            r2.metrics
+                .hit_region(right_card.x() + 4, right_card.y() + 4, false),
+            badger_compositor::HitRegion::SplitRightCard
+        );
+        let hash_split = fb.checksum();
+        assert_ne!(hash_split, hash_single);
+
+        // 3. Fullscreen hides chrome/rail and occupies edge-to-edge display
+        ws.toggle_fullscreen().expect("enter fullscreen");
+        let full_scene = DesktopScene::new(
+            &ws,
+            proposals,
+            "",
+            false,
+            0,
+            NavFocus::NavApp,
+            DesktopTheme::for_mode(ThemeMode::Dark),
+            pill,
+        );
+        let r3 = compositor.render(&full_scene, &mut fb);
+        assert!(r3.metrics.rail.is_none());
+        assert!(r3.metrics.status_pill.is_none());
+        assert_eq!(r3.metrics.primary_card, Rect::new(0, 0, w, h));
+        assert_ne!(fb.checksum(), hash_split);
+    }
 }

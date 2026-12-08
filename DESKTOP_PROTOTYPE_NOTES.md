@@ -96,7 +96,7 @@ cargo clippy -p badger-abi -p badger-workspace -p badger-intent -p badger-deskto
 
 ## 4. Next Steps (Where to Resume)
 
-- [ ] **Hardware-Blind `no_std` Pixel Compositor (`services/compositor`):** Render the finalized desktop design (gradient canvas, status pill, centered card / fullscreen / 2-slot split, right-side live status rail, `WASD` command bar) into an abstract `ARGB8888` `Framebuffer` trait with host simulation (`<canvas>` stream + pixel snapshot tests in `adapter-linux-sim`).
+- [x] **Hardware-Blind `no_std` Pixel Compositor (`services/compositor`):** Render the finalized desktop design (gradient canvas, status pill, centered card / fullscreen / 2-slot split, right-side live status rail, `WASD` command bar) into an abstract `ARGB8888` `Framebuffer` trait with host simulation (`<canvas>` stream at `/compositor` + pixel snapshot tests in `adapter-linux-sim`).
 - [x] **Persist `UserIntentProfile` in `badger-store`:** Serialize learned token/frecency weights into the user's encrypted realm (`services/storage`) so learning survives restarts and is crypto-shredded on realm deletion (`ProfileVault`, `RealmProfileVault`, `CachedProfileVault`, `ReadOnlyProfileVault`, `AuditedProfileVault`).
 - [x] **Declarative `IntentManifest` in `badger-loader`:** Let sandboxed apps declare supported intents + seed phrases in their `bundle/intent.manifest`, and launch them via a least-privilege `IntentBroker` (`BundleManifestSource`, `NetworkBoundedManifestSource`, `ManifestIntentBroker`, `LocalIntentOnlyBroker`, `AuditedIntentBroker`).
 - [x] **Open-Task Switching in Intent Search:** Surface already-open tasks at the top of `badger-intent` suggestions (`Switch to: ...`) via `OpenTaskSwitchResolver` when the query matches an active task title.

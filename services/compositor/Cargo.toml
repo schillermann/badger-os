@@ -1,0 +1,11 @@
+[package]
+name = "badger-compositor"
+version = "0.1.0"
+edition = "2021"
+description = "Hardware-blind, pure no_std ARGB8888 pixel compositor for the Badger OS Classic PC Intent-First Desktop"
+license = "MIT"
+
+[dependencies]
+badger-abi = { path = "../../abi" }
+badger-intent = { path = "../intent" }
+badger-workspace = { path = "../workspace" }

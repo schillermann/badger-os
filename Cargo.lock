@@ -22,8 +22,10 @@ name = "adapter-linux-sim"
 version = "0.1.0"
 dependencies = [
  "badger-abi",
+ "badger-compositor",
  "badger-core",
  "badger-dma",
+ "badger-intent",
  "badger-loader",
  "badger-privacy",
  "badger-riscv64",
@@ -32,6 +34,7 @@ dependencies = [
  "badger-storage",
  "badger-store",
  "badger-virtio",
+ "badger-workspace",
 ]
 
 [[package]]
@@ -75,6 +78,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "badger-compositor"
+version = "0.1.0"
+dependencies = [
+ "badger-abi",
+ "badger-intent",
+ "badger-workspace",
+]
+
+[[package]]
 name = "badger-core"
 version = "0.1.0"
 
@@ -83,6 +95,7 @@ name = "badger-desktop-shell"
 version = "0.1.0"
 dependencies = [
  "badger-abi",
+ "badger-compositor",
  "badger-intent",
  "badger-workspace",
 ]

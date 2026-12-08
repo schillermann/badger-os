@@ -1,0 +1,819 @@
+//! Composable Elegant Objects [`RenderLayer`] decorator pipeline for the Badger OS Classic PC
+//! desktop:
+//! - Base layer: [`GradientCanvasLayer`]
+//! - Decorators:
+//!   - [`WorkspaceCardsLayer`] (Home, centered `SingleFocus`, edge-to-edge `Fullscreen`, 50/50 `Split`)
+//!   - [`StatusRailLayer`] (right-side Live Task Status Rail with status tints, progress dots,
+//!     and `1`–`9` corner badges)
+//!   - [`StatusPillLayer`] (floating top-left frosted status pill with attention badge)
+//!   - [`IntentOverlayLayer`] (non-dimming in-place Intent Search + `Switch to: …` proposals)
+//!   - [`CommandBarLayer`] (context-aware `CapsLock` + `WASD` navigation hint bar)
+//! - Facade envelope: [`DesktopCompositor`]
+
+use badger_abi::TaskStatus;
+use badger_workspace::{RailMode, TaskEntry, WorkspaceLayout};
+
+use crate::font::{
+    draw_progress_dots, fill_circle, fill_diagonal_gradient, fill_rounded_rect,
+    stroke_rounded_rect, BitmapFont,
+};
+use crate::scene::{DesktopLayoutMetrics, DesktopScene, NavFocus};
+use crate::surface::{ClippedFramebuffer, Color, DirtyTrackingFramebuffer, Framebuffer, Rect};
+use crate::theme::DesktopTheme;
+
+/// Polymorphic rendering layer contract composed via Elegant Objects decorators.
+pub trait RenderLayer {
+    /// Paints this layer (after delegating to its wrapped origin layer, if any) onto `fb`.
+    fn paint<F: Framebuffer>(
+        &self,
+        scene: &DesktopScene<'_>,
+        metrics: &DesktopLayoutMetrics,
+        fb: &mut F,
+    );
+}
+
+/// Base [`RenderLayer`] painting the 3-stop calm diagonal gradient desktop canvas.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GradientCanvasLayer;
+
+impl GradientCanvasLayer {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl RenderLayer for GradientCanvasLayer {
+    fn paint<F: Framebuffer>(
+        &self,
+        scene: &DesktopScene<'_>,
+        metrics: &DesktopLayoutMetrics,
+        fb: &mut F,
+    ) {
+        let theme = scene.theme();
+        fill_diagonal_gradient(
+            fb,
+            metrics.screen,
+            theme.canvas_start,
+            theme.canvas_mid,
+            theme.canvas_end,
+        );
+    }
+}
+
+/// [`RenderLayer`] decorator painting the Home screen, centered `SingleFocus` card,
+/// edge-to-edge `Fullscreen` card, or 50/50 `Split` cards using per-card [`ClippedFramebuffer`]s.
+#[derive(Clone, Copy, Debug)]
+pub struct WorkspaceCardsLayer<L> {
+    origin: L,
+}
+
+impl<L> WorkspaceCardsLayer<L> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: L) -> Self {
+        Self { origin }
+    }
+
+    /// Borrows the wrapped [`RenderLayer`].
+    #[must_use]
+    pub const fn origin(&self) -> &L {
+        &self.origin
+    }
+}
+
+impl<L: RenderLayer> RenderLayer for WorkspaceCardsLayer<L> {
+    fn paint<F: Framebuffer>(
+        &self,
+        scene: &DesktopScene<'_>,
+        metrics: &DesktopLayoutMetrics,
+        fb: &mut F,
+    ) {
+        self.origin.paint(scene, metrics, fb);
+        let ws = scene.workspace();
+        let theme = scene.theme();
+        let focused_ring = scene.nav_focus() == NavFocus::NavApp;
+
+        match ws.layout() {
+            WorkspaceLayout::Empty => {
+                paint_home_card(fb, metrics.primary_card, theme);
+            }
+            WorkspaceLayout::SingleFocus(id) => {
+                if let Some(task) = ws.task(id) {
+                    paint_task_card(fb, metrics.primary_card, task, theme, 12, focused_ring);
+                }
+            }
+            WorkspaceLayout::Fullscreen(id) => {
+                if let Some(task) = ws.task(id) {
+                    paint_task_card(fb, metrics.primary_card, task, theme, 0, focused_ring);
+                }
+            }
+            WorkspaceLayout::Split { left, right } => {
+                if let Some(left_task) = ws.task(left) {
+                    paint_task_card(fb, metrics.primary_card, left_task, theme, 12, focused_ring);
+                }
+                if let (Some(right_rect), Some(right_task)) =
+                    (metrics.split_right_card, ws.task(right))
+                {
+                    paint_task_card(fb, right_rect, right_task, theme, 12, false);
+                }
+            }
+        }
+    }
+}
+
+/// [`RenderLayer`] decorator painting the right-side Live Task Status Rail (`Expanded` flush
+/// square tiles with 1px dividers, status tints, progress dots, and `1`–`9` corner badges;
+/// `Compact` badge column; omitted when `Hidden` or `Fullscreen`).
+#[derive(Clone, Copy, Debug)]
+pub struct StatusRailLayer<L> {
+    origin: L,
+}
+
+impl<L> StatusRailLayer<L> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: L) -> Self {
+        Self { origin }
+    }
+
+    /// Borrows the wrapped [`RenderLayer`].
+    #[must_use]
+    pub const fn origin(&self) -> &L {
+        &self.origin
+    }
+}
+
+impl<L: RenderLayer> RenderLayer for StatusRailLayer<L> {
+    fn paint<F: Framebuffer>(
+        &self,
+        scene: &DesktopScene<'_>,
+        metrics: &DesktopLayoutMetrics,
+        fb: &mut F,
+    ) {
+        self.origin.paint(scene, metrics, fb);
+        let Some(rail_rect) = metrics.rail else {
+            return;
+        };
+
+        let theme = scene.theme();
+        let font = BitmapFont::new();
+        let nav_tasks = scene.nav_focus() == NavFocus::NavTasks;
+        let mut clipped = ClippedFramebuffer::new(fb, rail_rect);
+
+        clipped.fill_rect(rail_rect, theme.rail_bg);
+        // 1px left divider (accent-highlighted when NAV · Tasks is active)
+        let divider_color = if nav_tasks {
+            theme.accent
+        } else {
+            theme.rail_border
+        };
+        clipped.fill_rect(
+            Rect::new(rail_rect.x(), rail_rect.y(), 1, rail_rect.height()),
+            divider_color,
+        );
+
+        let ws = scene.workspace();
+        match ws.rail_mode() {
+            RailMode::Expanded => {
+                font.draw_text(
+                    &mut clipped,
+                    rail_rect.x().saturating_add(12),
+                    rail_rect.y().saturating_add(14),
+                    "ACTIVE TASKS",
+                    if nav_tasks {
+                        theme.accent
+                    } else {
+                        theme.text_muted
+                    },
+                    1,
+                );
+                let mut tile_y = rail_rect.y().saturating_add(32);
+                let tile_h = 56u32;
+                let focused_id = ws.focused_id();
+
+                for (idx, task) in ws.tasks().enumerate() {
+                    if tile_y >= rail_rect.bottom() {
+                        break;
+                    }
+                    let tile_rect = Rect::new(
+                        rail_rect.x().saturating_add(1),
+                        tile_y,
+                        rail_rect.width().saturating_sub(1),
+                        tile_h,
+                    );
+                    let is_focused = focused_id == Some(task.id());
+                    paint_rail_tile(
+                        &mut clipped,
+                        tile_rect,
+                        task,
+                        idx,
+                        is_focused,
+                        scene.nav_focus().is_nav_mode(),
+                        theme,
+                    );
+                    tile_y = tile_y.saturating_add(tile_h);
+                }
+            }
+            RailMode::Compact => {
+                let mut dot_y = rail_rect.y().saturating_add(24);
+                for task in ws.tasks() {
+                    if dot_y >= rail_rect.bottom().saturating_sub(8) {
+                        break;
+                    }
+                    let (_, accent) = status_colors(task.status(), theme);
+                    let cx = rail_rect.x().saturating_add(rail_rect.width() / 2);
+                    fill_circle(&mut clipped, cx, dot_y, 7, accent);
+                    dot_y = dot_y.saturating_add(24);
+                }
+            }
+            RailMode::Hidden => {}
+        }
+    }
+}
+
+/// [`RenderLayer`] decorator painting the floating top-left frosted status pill (clock, date,
+/// Wi-Fi/battery indicators, and conditional Attention chip).
+#[derive(Clone, Copy, Debug)]
+pub struct StatusPillLayer<L> {
+    origin: L,
+}
+
+impl<L> StatusPillLayer<L> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: L) -> Self {
+        Self { origin }
+    }
+
+    /// Borrows the wrapped [`RenderLayer`].
+    #[must_use]
+    pub const fn origin(&self) -> &L {
+        &self.origin
+    }
+}
+
+impl<L: RenderLayer> RenderLayer for StatusPillLayer<L> {
+    fn paint<F: Framebuffer>(
+        &self,
+        scene: &DesktopScene<'_>,
+        metrics: &DesktopLayoutMetrics,
+        fb: &mut F,
+    ) {
+        self.origin.paint(scene, metrics, fb);
+        let Some(pill) = metrics.status_pill else {
+            return;
+        };
+
+        let theme = scene.theme();
+        let font = BitmapFont::new();
+        let data = scene.status_pill();
+
+        fill_rounded_rect(fb, pill, 10, theme.pill_bg);
+        stroke_rounded_rect(fb, pill, 10, theme.pill_border);
+
+        let text_y = pill.y().saturating_add(11);
+        {
+            let mut clipped = ClippedFramebuffer::new(&mut *fb, pill.inset(2));
+            font.draw_text(
+                &mut clipped,
+                pill.x().saturating_add(10),
+                text_y,
+                data.clock(),
+                theme.text,
+                1,
+            );
+            font.draw_text(
+                &mut clipped,
+                pill.x().saturating_add(48),
+                text_y,
+                data.date(),
+                theme.text_soft,
+                1,
+            );
+
+            // Wi-Fi & battery indicator dots on the right side of the pill
+            let wifi_col = if data.wifi_connected() {
+                theme.ok
+            } else {
+                theme.text_muted
+            };
+            let bat_col = if data.battery_percent() <= 20 {
+                theme.err
+            } else {
+                theme.ok
+            };
+            let cy = pill.y().saturating_add(pill.height() / 2);
+            fill_circle(&mut clipped, pill.right().saturating_sub(24), cy, 3, wifi_col);
+            fill_circle(&mut clipped, pill.right().saturating_sub(12), cy, 3, bat_col);
+        }
+
+        // Conditional Attention indicator next to the pill when Error/PendingInput tasks exist
+        let alerts = scene.workspace().attention_count();
+        if alerts > 0 {
+            let chip_rect = Rect::new(pill.right().saturating_add(8), pill.y(), 64, pill.height());
+            if chip_rect.right() <= metrics.canvas.right() {
+                fill_rounded_rect(fb, chip_rect, 10, theme.err_bg);
+                stroke_rounded_rect(fb, chip_rect, 10, theme.err_border);
+                font.draw_text(
+                    fb,
+                    chip_rect.x().saturating_add(10),
+                    text_y,
+                    "ALERT",
+                    theme.err,
+                    1,
+                );
+            }
+        }
+    }
+}
+
+/// [`RenderLayer`] decorator painting the non-dimming in-place Central Intent Surface and live
+/// ranked proposals (including `Switch to: …` open tasks).
+#[derive(Clone, Copy, Debug)]
+pub struct IntentOverlayLayer<L> {
+    origin: L,
+}
+
+impl<L> IntentOverlayLayer<L> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: L) -> Self {
+        Self { origin }
+    }
+
+    /// Borrows the wrapped [`RenderLayer`].
+    #[must_use]
+    pub const fn origin(&self) -> &L {
+        &self.origin
+    }
+}
+
+impl<L: RenderLayer> RenderLayer for IntentOverlayLayer<L> {
+    fn paint<F: Framebuffer>(
+        &self,
+        scene: &DesktopScene<'_>,
+        metrics: &DesktopLayoutMetrics,
+        fb: &mut F,
+    ) {
+        self.origin.paint(scene, metrics, fb);
+        if !scene.is_intent_open() {
+            return;
+        }
+
+        let panel = metrics.intent_panel;
+        let theme = scene.theme();
+        let font = BitmapFont::new();
+
+        fill_rounded_rect(fb, panel, 12, theme.card_bg);
+        let border = if scene.nav_focus() == NavFocus::NavSearch {
+            theme.accent
+        } else {
+            theme.border_soft
+        };
+        stroke_rounded_rect(fb, panel, 12, border);
+
+        let mut clipped = ClippedFramebuffer::new(fb, panel.inset(2));
+        // Input row
+        let input_rect = Rect::new(
+            panel.x().saturating_add(10),
+            panel.y().saturating_add(10),
+            panel.width().saturating_sub(20),
+            24,
+        );
+        fill_rounded_rect(&mut clipped, input_rect, 6, theme.card_subtle_bg);
+        let prompt = if scene.query().is_empty() {
+            "WHAT WOULD YOU LIKE TO DO?"
+        } else {
+            scene.query()
+        };
+        let prompt_color = if scene.query().is_empty() {
+            theme.text_muted
+        } else {
+            theme.text
+        };
+        font.draw_text(
+            &mut clipped,
+            input_rect.x().saturating_add(8),
+            input_rect.y().saturating_add(8),
+            prompt,
+            prompt_color,
+            1,
+        );
+
+        // Ranked proposal rows
+        let mut row_y = input_rect.bottom().saturating_add(8);
+        let row_h = 24u32;
+        for (idx, item) in scene.proposals().iter().enumerate() {
+            if row_y.saturating_add(row_h) > panel.bottom().saturating_sub(6) {
+                break;
+            }
+            let row_rect = Rect::new(
+                panel.x().saturating_add(10),
+                row_y,
+                panel.width().saturating_sub(20),
+                row_h,
+            );
+            if idx == scene.selected_proposal() {
+                fill_rounded_rect(&mut clipped, row_rect, 6, theme.accent_soft);
+            }
+            let label = item.label_text();
+            font.draw_text(
+                &mut clipped,
+                row_rect.x().saturating_add(8),
+                row_rect.y().saturating_add(8),
+                label.as_str(),
+                theme.text,
+                1,
+            );
+            row_y = row_y.saturating_add(row_h.saturating_add(2));
+        }
+    }
+}
+
+/// [`RenderLayer`] decorator painting the bottom context-aware `CapsLock` + `WASD` command bar.
+#[derive(Clone, Copy, Debug)]
+pub struct CommandBarLayer<L> {
+    origin: L,
+}
+
+impl<L> CommandBarLayer<L> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: L) -> Self {
+        Self { origin }
+    }
+
+    /// Borrows the wrapped [`RenderLayer`].
+    #[must_use]
+    pub const fn origin(&self) -> &L {
+        &self.origin
+    }
+}
+
+impl<L: RenderLayer> RenderLayer for CommandBarLayer<L> {
+    fn paint<F: Framebuffer>(
+        &self,
+        scene: &DesktopScene<'_>,
+        metrics: &DesktopLayoutMetrics,
+        fb: &mut F,
+    ) {
+        self.origin.paint(scene, metrics, fb);
+        let Some(bar) = metrics.command_bar else {
+            return;
+        };
+
+        let theme = scene.theme();
+        let font = BitmapFont::new();
+        let mut clipped = ClippedFramebuffer::new(fb, bar);
+        clipped.fill_rect(bar, theme.pill_bg);
+        clipped.fill_rect(Rect::new(bar.x(), bar.y(), bar.width(), 1), theme.border_soft);
+
+        let text = scene.nav_focus().hint_text();
+        let ink = if scene.nav_focus().is_nav_mode() {
+            theme.accent
+        } else {
+            theme.text_soft
+        };
+        font.draw_text(
+            &mut clipped,
+            bar.x().saturating_add(14),
+            bar.y().saturating_add(8),
+            text,
+            ink,
+            1,
+        );
+    }
+}
+
+/// Immutable telemetry summary returned after rendering one frame via [`DesktopCompositor`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RenderReport {
+    /// Rendered layout geometry for this frame.
+    pub metrics: DesktopLayoutMetrics,
+    /// Minimal dirty bounding rectangle written during this frame.
+    pub dirty: Option<Rect>,
+    /// Total pixel writes performed during this frame.
+    pub pixels_written: u64,
+}
+
+type FullDesktopPipeline = CommandBarLayer<
+    IntentOverlayLayer<
+        StatusPillLayer<StatusRailLayer<WorkspaceCardsLayer<GradientCanvasLayer>>>,
+    >,
+>;
+
+/// Facade envelope composing the full Badger OS Classic PC [`RenderLayer`] decorator pipeline.
+#[derive(Clone, Copy, Debug)]
+pub struct DesktopCompositor {
+    pipeline: FullDesktopPipeline,
+}
+
+impl DesktopCompositor {
+    /// Primary code-free constructor assembling the complete decorator stack.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            pipeline: CommandBarLayer::new(IntentOverlayLayer::new(StatusPillLayer::new(
+                StatusRailLayer::new(WorkspaceCardsLayer::new(GradientCanvasLayer::new())),
+            ))),
+        }
+    }
+
+    /// Renders `scene` onto any [`Framebuffer`], returning a [`RenderReport`] with dirty-rect
+    /// bounds for minimal hardware flushes (`virtio-gpu` / HDMI).
+    pub fn render<F: Framebuffer>(&self, scene: &DesktopScene<'_>, fb: &mut F) -> RenderReport {
+        let metrics = DesktopLayoutMetrics::compute(fb.width(), fb.height(), scene.workspace());
+        let mut tracked = DirtyTrackingFramebuffer::new(fb);
+        self.pipeline.paint(scene, &metrics, &mut tracked);
+        RenderReport {
+            metrics,
+            dirty: tracked.dirty_rect(),
+            pixels_written: tracked.pixels_written(),
+        }
+    }
+}
+
+impl Default for DesktopCompositor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn paint_home_card<F: Framebuffer>(fb: &mut F, rect: Rect, theme: DesktopTheme) {
+    fill_rounded_rect(fb, rect, 14, theme.card_bg);
+    stroke_rounded_rect(fb, rect, 14, theme.card_border);
+
+    let mut clipped = ClippedFramebuffer::new(fb, rect.inset(4));
+    let font = BitmapFont::new();
+    font.draw_text(
+        &mut clipped,
+        rect.x().saturating_add(18),
+        rect.y().saturating_add(18),
+        "BADGER OS",
+        theme.text,
+        2,
+    );
+    font.draw_text(
+        &mut clipped,
+        rect.x().saturating_add(18),
+        rect.y().saturating_add(40),
+        "TYPE WHAT YOU WANT TO DO",
+        theme.text_soft,
+        1,
+    );
+}
+
+fn paint_task_card<F: Framebuffer>(
+    fb: &mut F,
+    rect: Rect,
+    task: &TaskEntry,
+    theme: DesktopTheme,
+    radius: u32,
+    focused_ring: bool,
+) {
+    fill_rounded_rect(fb, rect, radius, theme.card_bg);
+    let border = if focused_ring {
+        theme.accent
+    } else {
+        theme.card_border
+    };
+    stroke_rounded_rect(fb, rect, radius, border);
+
+    let mut clipped = ClippedFramebuffer::new(fb, rect.inset(1));
+    let header_h = 30u32.min(rect.height());
+    let header = Rect::new(rect.x(), rect.y(), rect.width(), header_h);
+    clipped.fill_rect(header, theme.card_chrome_bg);
+    clipped.fill_rect(
+        Rect::new(rect.x(), header.bottom().saturating_sub(1), rect.width(), 1),
+        theme.border_soft,
+    );
+
+    let font = BitmapFont::new();
+    font.draw_text(
+        &mut clipped,
+        rect.x().saturating_add(12),
+        rect.y().saturating_add(11),
+        task.title(),
+        theme.text,
+        1,
+    );
+
+    if !task.detail().is_empty() && rect.height() > header_h.saturating_add(24) {
+        font.draw_text(
+            &mut clipped,
+            rect.x().saturating_add(12),
+            header.bottom().saturating_add(14),
+            task.detail(),
+            theme.text_soft,
+            1,
+        );
+    }
+
+    if let TaskStatus::InProgress { done, total } = task.status() {
+        draw_progress_dots(
+            &mut clipped,
+            rect.x().saturating_add(16),
+            header.bottom().saturating_add(36),
+            done,
+            total,
+            theme.accent,
+            theme.dot_empty,
+        );
+    }
+}
+
+fn paint_rail_tile<F: Framebuffer>(
+    fb: &mut F,
+    rect: Rect,
+    task: &TaskEntry,
+    idx: usize,
+    is_focused: bool,
+    nav_mode: bool,
+    theme: DesktopTheme,
+) {
+    let (bg, accent) = status_colors(task.status(), theme);
+    fb.fill_rect(rect, bg);
+    // 1px bottom divider between flush square tiles
+    fb.fill_rect(
+        Rect::new(rect.x(), rect.bottom().saturating_sub(1), rect.width(), 1),
+        theme.rail_border,
+    );
+    // 3px left accent strip when focused
+    if is_focused {
+        fb.fill_rect(Rect::new(rect.x(), rect.y(), 3, rect.height()), theme.accent);
+    }
+
+    let font = BitmapFont::new();
+    // Top-left 1-9 corner index badge
+    if idx < 9 {
+        let badge_char = [b'1' + (idx as u8)];
+        let badge_str = core::str::from_utf8(&badge_char).unwrap_or("1");
+        let badge_color = if nav_mode {
+            theme.accent
+        } else {
+            theme.text_muted
+        };
+        font.draw_text(
+            fb,
+            rect.x().saturating_add(6),
+            rect.y().saturating_add(6),
+            badge_str,
+            badge_color,
+            1,
+        );
+    }
+
+    font.draw_text(
+        fb,
+        rect.x().saturating_add(18),
+        rect.y().saturating_add(10),
+        task.title(),
+        theme.text,
+        1,
+    );
+
+    match task.status() {
+        TaskStatus::InProgress { done, total } => {
+            draw_progress_dots(
+                fb,
+                rect.x().saturating_add(20),
+                rect.y().saturating_add(34),
+                done,
+                total,
+                theme.accent,
+                theme.dot_empty,
+            );
+        }
+        _ => {
+            fill_circle(
+                fb,
+                rect.x().saturating_add(20),
+                rect.y().saturating_add(34),
+                3,
+                accent,
+            );
+        }
+    }
+}
+
+const fn status_colors(status: TaskStatus, theme: DesktopTheme) -> (Color, Color) {
+    match status {
+        TaskStatus::Done => (theme.ok_bg, theme.ok),
+        TaskStatus::PendingInput => (theme.warn_bg, theme.warn),
+        TaskStatus::Error => (theme.err_bg, theme.err),
+        TaskStatus::InProgress { .. } => (theme.card_bg, theme.accent),
+        TaskStatus::Idle => (theme.card_subtle_bg, theme.text_muted),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use badger_intent::{IntentEngine, IntentResolver, OpenTaskRef, OpenTaskSwitchResolver};
+    use badger_workspace::{TaskKind, Workspace};
+
+    use super::*;
+    use crate::scene::StatusPillData;
+    use crate::surface::SliceFramebuffer;
+    use crate::theme::ThemeMode;
+
+    fn sample_workspace() -> Workspace {
+        let mut ws = Workspace::new();
+        let _ = ws.open_task(
+            TaskKind::BackgroundJob,
+            "Build Badger OS",
+            "cargo xtask build",
+            TaskStatus::InProgress { done: 3, total: 5 },
+            true,
+        );
+        let _ = ws.open_task(
+            TaskKind::BackgroundJob,
+            "Backup Photos",
+            "badger-store snapshot",
+            TaskStatus::Done,
+            false,
+        );
+        let _ = ws.open_task(
+            TaskKind::BackgroundJob,
+            "Sync Server",
+            "Connection refused",
+            TaskStatus::Error,
+            false,
+        );
+        ws
+    }
+
+    #[test]
+    fn compositor_renders_deterministic_light_dark_split_and_fullscreen_frames() {
+        let mut ws = sample_workspace();
+        let engine = IntentEngine::new();
+        let mut resolver = OpenTaskSwitchResolver::<_, 8>::new(&engine);
+        for task in ws.tasks() {
+            resolver.add_task(OpenTaskRef::new(
+                task.id().raw(),
+                task.title(),
+                task.status().needs_attention(),
+            ));
+        }
+        let proposals = resolver.resolve("backup");
+        let pill = StatusPillData::new("14:32", "TUE 08 DEC", true, 92);
+
+        let compositor = DesktopCompositor::new();
+        let mut pixels = [0u32; 320 * 200];
+        let mut fb = SliceFramebuffer::new(&mut pixels, 320, 200).unwrap();
+
+        let scene_light = DesktopScene::new(
+            &ws,
+            proposals,
+            "backup",
+            true,
+            0,
+            NavFocus::NavSearch,
+            DesktopTheme::for_mode(ThemeMode::Light),
+            pill,
+        );
+        let report_light = compositor.render(&scene_light, &mut fb);
+        assert_eq!(report_light.dirty, Some(Rect::new(0, 0, 320, 200)));
+        assert!(report_light.metrics.rail.is_some());
+        assert!(report_light.metrics.status_pill.is_some());
+        let hash_light = fb.checksum();
+
+        // Identical scene renders bit-for-bit deterministically
+        compositor.render(&scene_light, &mut fb);
+        assert_eq!(fb.checksum(), hash_light);
+
+        // Dark mode produces distinct pixel snapshot
+        let scene_dark = DesktopScene::new(
+            &ws,
+            proposals,
+            "backup",
+            true,
+            0,
+            NavFocus::NavSearch,
+            DesktopTheme::for_mode(ThemeMode::Dark),
+            pill,
+        );
+        compositor.render(&scene_dark, &mut fb);
+        assert_ne!(fb.checksum(), hash_light);
+
+        // Fullscreen hides rail, status pill, and command bar, filling edge-to-edge
+        ws.toggle_fullscreen().unwrap();
+        let scene_full = DesktopScene::new(
+            &ws,
+            proposals,
+            "",
+            false,
+            0,
+            NavFocus::NavApp,
+            DesktopTheme::calm_light(),
+            pill,
+        );
+        let report_full = compositor.render(&scene_full, &mut fb);
+        assert!(report_full.metrics.rail.is_none());
+        assert!(report_full.metrics.status_pill.is_none());
+        assert!(report_full.metrics.command_bar.is_none());
+        assert_eq!(report_full.metrics.primary_card, Rect::new(0, 0, 320, 200));
+        assert_ne!(fb.checksum(), hash_light);
+    }
+}
