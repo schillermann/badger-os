@@ -45,4 +45,5 @@ Inside the interactive shell (`badger[alice]> `), try:
 * [**Development & Setup Guide**](docs/DEVELOPMENT.md) — Detailed architecture overview, project structure, toolchain setup, QEMU/Raspberry Pi emulation, tests, and GDB debugging.
 * [**Architecture Specification**](docs/ARCHITECTURE.md) — In-depth design principles, memory ownership rules, IPC, and driver isolation model.
 * [**Classic PC Desktop UI & Intent Shell**](docs/DESKTOP_UI.md) — Beginner-friendly, keyboard-first, intent-driven desktop concept with LLM-free probabilistic search.
-* [**Roadmap**](docs/ROADMAP.md) — Project milestones and progress.
+* [**Roadmap**](docs/ROADMAP.md) — Near-term project milestones and progress.
+* [**Backlog**](docs/BACKLOG.md) — Long-term goals and future platform targets not yet scheduled on the roadmap.
