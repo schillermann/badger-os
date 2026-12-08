@@ -1050,7 +1050,6 @@
       </span>
       <input id="intent-input" class="intent-input" type="text" autocomplete="off"
              placeholder="What would you like to do? (e.g. 'neue tabelle erstellen', '42 * 13', 'Rezept Pfannkuchen')">
-      <kbd id="search-kbd-hint">Alt+Space</kbd>
     </div>
 
     <!-- In-Place Intent Suggestions (shown INSTEAD of the app card while searching) -->
@@ -1119,14 +1118,8 @@
     <!-- Unified Navigation / Command Mode Bar (toggled via CapsLock everywhere) -->
     <div class="command-bar hidden-el" id="command-bar"></div>
 
-    <!-- Whisper-Quiet Bottom Keyboard Hints -->
-    <div class="bottom-hints" id="bottom-hints">
-      <button class="hint-chip" onclick="setNavMode(!navMode)" title="Toggle unified WASD Navigation / Command Mode everywhere"><kbd>CapsLock</kbd> Nav Mode</button>
-      <button class="hint-chip" onclick="sendKey('ToggleIntent')"><kbd>Alt+Space</kbd> Search</button>
-      <button class="hint-chip" onclick="sendKey('ToggleFullscreen')"><kbd>F</kbd> Fullscreen</button>
-      <button class="hint-chip" onclick="sendKey('ToggleSplit')"><kbd>T</kbd> Split</button>
-      <button class="hint-chip" onclick="toggleShortcuts()" title="All Keyboard Shortcuts"><kbd>?</kbd></button>
-    </div>
+    <!-- Whisper-Quiet Context-Aware Bottom Keyboard Hints (populated by renderBottomHints) -->
+    <div class="bottom-hints hidden-el" id="bottom-hints"></div>
   </section>
 
   <!-- Right-Side Live Task Status Rail (always crisp, never dimmed) -->
@@ -1197,8 +1190,8 @@ function statusPillButtons() {
 }
 
 function currentNavContext() {
-  if (state && state.intent_open) return 'search';
   const active = document.activeElement;
+  if ((state && state.intent_open) || active === inputEl) return 'search';
   if (active && active.closest && active.closest('.status-pill')) return 'status';
   if (active && active.closest && active.closest('.rail')) return 'rail';
   if (isEditableElement(active) && active !== inputEl) return 'editor';
@@ -1269,6 +1262,21 @@ function focusActiveTaskCard(preferInput = false) {
     target.focus();
   }
   if (state) updateNavUI();
+}
+
+async function escapeFromSearch() {
+  await postAction({ key: 'Escape' });
+  if (state && !state.intent_open) {
+    focusActiveTaskCard();
+  }
+}
+
+async function toggleIntentAndFocus() {
+  const wasOpen = Boolean(state && state.intent_open);
+  await postAction({ key: 'ToggleIntent' });
+  if (wasOpen && state && !state.intent_open) {
+    focusActiveTaskCard();
+  }
 }
 
 async function openTaskFromRail(taskId) {
@@ -1755,7 +1763,7 @@ function renderTaskBody(task) {
     }).join('');
     return `
       <div class="doc-h1">${esc(task.title)}</div>
-      <div class="doc-sub">Click any cell to edit · Fullscreen (<kbd>Alt+F</kbd>) reveals Category & Notes columns</div>
+      <div class="doc-sub">Click any cell to edit · Fullscreen (<kbd>F</kbd> in Nav Mode) reveals Category & Notes columns</div>
       <div class="sheet-wrap">
         <table class="sheet">
           <thead>
@@ -1776,7 +1784,7 @@ function renderTaskBody(task) {
       </div>
       <div class="btn-row">
         <button class="action-btn" onclick="addSheetRow(${task.id})">+ Add Row</button>
-        <button class="action-btn" onclick="sendKey('ToggleFullscreen')">${state.is_fullscreen ? 'Exit Fullscreen' : 'Expand Fullscreen'} <kbd>Alt+F</kbd></button>
+        <button class="action-btn" onclick="sendKey('ToggleFullscreen')">${state.is_fullscreen ? 'Exit Fullscreen' : 'Expand Fullscreen'}</button>
       </div>
       <div class="sec-tag">Offline Container · Zero NetCap · Encrypted User Realm</div>
     `;
@@ -1849,7 +1857,7 @@ function renderTaskBody(task) {
       </div>
       <div class="settings-section">
         <div class="settings-title">Right-Side Live Task Status Rail</div>
-        <div class="settings-desc">Show or hide the Active Tasks rail (<kbd>R</kbd> in Nav Mode · <kbd>Alt+R</kbd>). When hidden, it briefly peeks in if a task reports a problem.</div>
+        <div class="settings-desc">Show or hide the Active Tasks rail (<kbd>R</kbd> in Nav Mode). When hidden, it briefly peeks in if a task reports a problem.</div>
         <div class="seg-group">
           <button class="action-btn ${state.rail_mode !== 'Hidden' ? 'active-seg' : ''}" onclick="setRailMode('Expanded')">Shown</button>
           <button class="action-btn ${state.rail_mode === 'Hidden' ? 'active-seg' : ''}" onclick="setRailMode('Hidden')">Hidden</button>
@@ -1907,7 +1915,7 @@ function renderTaskBody(task) {
         <div style="font-size:11.5px;color:var(--text-soft);">Step ${task.done} of ${task.total} completed cleanly</div>
       </div>
       <div class="btn-row">
-        <button class="action-btn primary" onclick="sendKey('TickBackground')">Advance Step <kbd>Alt+T</kbd></button>
+        <button class="action-btn primary" onclick="sendKey('TickBackground')">Advance Step</button>
       </div>
     `;
   }
@@ -1931,22 +1939,22 @@ function renderCard(task, isFocused, slot = 'left') {
     ? `<span class="net-badge net-internet" title="Isolated Internet-Only Capability">Internet-Only</span>`
     : `<span class="net-badge" title="Offline Capability — Zero Network Access">Offline</span>`;
   const searchBtn = isFs
-    ? `<button class="icon-btn" onclick="sendKey('ToggleIntent')" title="Open Intent Search (Alt+Space)">
+    ? `<button class="icon-btn" onclick="sendKey('ToggleIntent')" title="Open Intent Search (Space in Nav Mode)">
          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
        </button>`
     : '';
   const fsBtn = isFs
-    ? `<button class="icon-btn active-tool" onclick="sendKey('ToggleFullscreen')" title="Exit Fullscreen (Esc / Alt+F / F11)">
+    ? `<button class="icon-btn active-tool" onclick="sendKey('ToggleFullscreen')" title="Exit Fullscreen (Esc / F in Nav Mode)">
          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
          <kbd>Esc</kbd>
        </button>`
-    : `<button class="icon-btn" onclick="sendKey('ToggleFullscreen')" title="Fullscreen (Alt+F / F11)">
+    : `<button class="icon-btn" onclick="sendKey('ToggleFullscreen')" title="Fullscreen (F in Nav Mode)">
          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
        </button>`;
-  const splitBtn = `<button class="icon-btn ${state.split_right_id != null ? 'active-tool' : ''}" onclick="sendKey('ToggleSplit')" title="Toggle 50/50 Split (Alt+S)">
+  const splitBtn = `<button class="icon-btn ${state.split_right_id != null ? 'active-tool' : ''}" onclick="sendKey('ToggleSplit')" title="Toggle 50/50 Split (T in Nav Mode)">
       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="12" y1="3" x2="12" y2="21"/></svg>
     </button>`;
-  const closeBtn = `<button class="icon-btn" onclick="closeTask(${task.id})" title="Close task (Alt+W)">
+  const closeBtn = `<button class="icon-btn" onclick="closeTask(${task.id})" title="Close task (Q in Nav Mode)">
       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
     </button>`;
 
@@ -2055,6 +2063,54 @@ function renderRail() {
       }).join('');
 }
 
+let lastBottomHintsHtml = '';
+
+function renderBottomHints() {
+  if (!state) return;
+  const hasTasks = state.tasks.length > 0 && state.focused_id != null;
+  const isFullscreenActive = Boolean(state.is_fullscreen && !state.intent_open && hasTasks);
+  const ctx = currentNavContext();
+
+  // Hide only in Nav Mode (command-bar takes over) or Fullscreen
+  const hideHints = navMode || isFullscreenActive;
+  bottomHintsEl.classList.toggle('hidden-el', hideHints);
+  if (hideHints) return;
+
+  const navBtn = `<button class="hint-chip" onclick="setNavMode(true)" title="Switch to WASD Navigation / Command Mode"><kbd>CapsLock</kbd> Nav Mode</button>`;
+  const helpBtn = `<button class="hint-chip" onclick="toggleShortcuts()" title="All Keyboard Shortcuts"><kbd>?</kbd> Shortcuts</button>`;
+
+  let html;
+  if (ctx === 'search') {
+    const hasQuery = state.query.trim().length > 0;
+    const escBtn = hasQuery
+      ? `<button class="hint-chip" onclick="escapeFromSearch()"><kbd>Esc</kbd> Clear</button>`
+      : hasTasks
+        ? `<button class="hint-chip" onclick="escapeFromSearch()"><kbd>Esc</kbd> Back to App</button>`
+        : '';
+    html = `
+      ${navBtn}
+      <button class="hint-chip" onclick="sendKey('Down')"><kbd>↑</kbd><kbd>↓</kbd> Choose</button>
+      <button class="hint-chip" onclick="postAction({ key: 'Enter' }).then(() => focusActiveTaskCard())"><kbd>Enter</kbd> Run</button>
+      ${escBtn}
+    `;
+  } else if (ctx === 'editor') {
+    html = `
+      ${navBtn}
+      <button class="hint-chip" onclick="if(document.activeElement)document.activeElement.blur()"><kbd>Esc</kbd> Leave Editor</button>
+    `;
+  } else {
+    html = `
+      ${navBtn}
+      ${helpBtn}
+    `;
+  }
+
+  if (html !== lastBottomHintsHtml) {
+    lastBottomHintsHtml = html;
+    bottomHintsEl.innerHTML = html;
+  }
+}
+
 function updateNavUI() {
   if (!state) return;
   const hasTasks = state.tasks.length > 0 && state.focused_id != null;
@@ -2073,7 +2129,7 @@ function updateNavUI() {
   desktopEl.classList.toggle('nav-region-rail', isRailNav);
   searchShellEl.classList.toggle('nav-mode', isSearchNav);
   commandBarEl.classList.toggle('hidden-el', !navMode);
-  bottomHintsEl.classList.toggle('hidden-el', navMode || isFullscreenActive);
+  renderBottomHints();
 
   if (navMode) {
     if (ctx === 'status') {
@@ -2111,6 +2167,7 @@ function updateNavUI() {
         <span><kbd>A</kbd>/<kbd>D</kbd> Area</span>
         <span><kbd>W</kbd>/<kbd>S</kbd> Controls</span>
         <span><kbd>Enter</kbd> Focus</span>
+        <span><kbd>Space</kbd> Search</span>
         <span><kbd>F</kbd> Full</span>
         <span><kbd>T</kbd> Split</span>
         <span><kbd>Q</kbd> Close</span>
@@ -2229,6 +2286,8 @@ inputEl.addEventListener('focus', () => {
     sendKey('ToggleIntent');
   } else if (navMode) {
     updateNavUI();
+  } else if (state) {
+    renderBottomHints();
   }
 });
 
@@ -2237,6 +2296,7 @@ inputEl.addEventListener('input', () => {
 });
 
 document.addEventListener('focusin', (e) => {
+  if (e.target && e.target.closest && e.target.closest('.bottom-hints')) return;
   if (e.target && e.target.closest) {
     if (e.target.closest('.status-pill')) {
       statusNavFocused = true;
@@ -2253,7 +2313,11 @@ document.addEventListener('focusin', (e) => {
       railNavFocused = true;
     }
   }
-  if (navMode && state) updateNavUI();
+  if (navMode && state) {
+    updateNavUI();
+  } else if (state) {
+    renderBottomHints();
+  }
 });
 
 stageEl.addEventListener('mousedown', (e) => {
@@ -2265,7 +2329,13 @@ stageEl.addEventListener('mousedown', (e) => {
 });
 
 document.addEventListener('focusout', () => {
-  if (navMode && state) setTimeout(() => { if (navMode && state) updateNavUI(); }, 0);
+  if (state) {
+    setTimeout(() => {
+      if (!state) return;
+      if (navMode) updateNavUI();
+      else renderBottomHints();
+    }, 0);
+  }
 });
 
 window.addEventListener('keydown', (e) => {
@@ -2343,7 +2413,7 @@ window.addEventListener('keydown', (e) => {
       if (e.key === 'ArrowLeft') { e.preventDefault(); moveCaret(inputEl, 'left'); return; }
       if (e.key === 'ArrowRight') { e.preventDefault(); moveCaret(inputEl, 'right'); return; }
       if (e.key === 'Enter') { e.preventDefault(); postAction({ key: 'Enter' }).then(() => focusActiveTaskCard()); return; }
-      if (e.key === 'Escape') { e.preventDefault(); sendKey('Escape'); return; }
+      if (e.key === 'Escape') { e.preventDefault(); escapeFromSearch(); return; }
       // Prevent stray characters from being typed into the search input while in NAV mode
       if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.length === 1) {
         e.preventDefault();
@@ -2495,12 +2565,9 @@ window.addEventListener('keydown', (e) => {
     return;
   }
 
-  // Global focus-switching & help shortcuts outside Nav Mode
-  if ((e.altKey && e.code === 'Space') || (e.ctrlKey && k === 'k')) {
-    e.preventDefault(); toggleShortcuts(false); sendKey('ToggleIntent'); return;
-  }
-  if (e.altKey && !e.ctrlKey && !e.metaKey && k === 'r') {
-    e.preventDefault(); toggleRailWithFocus(); return;
+  // Global help & modal dismiss outside Nav Mode (all other actions use CapsLock Nav Mode)
+  if (e.ctrlKey && !e.altKey && k === 'k') {
+    e.preventDefault(); toggleShortcuts(false); toggleIntentAndFocus(); return;
   }
   if (e.key === '?' && !isEditing) {
     e.preventDefault(); toggleShortcuts(); return;
@@ -2509,40 +2576,23 @@ window.addEventListener('keydown', (e) => {
     e.preventDefault(); toggleShortcuts(false); return;
   }
 
-  // Focus-scoped shortcuts outside Nav Mode
+  // Focus-scoped controls outside Nav Mode (no Alt shortcuts — switch to CapsLock Nav Mode instead)
   if (ctx === 'search') {
-    if (e.altKey && !e.ctrlKey && !e.metaKey) {
-      if (k === 'w') { e.preventDefault(); sendKey('Up'); return; }
-      if (k === 's') { e.preventDefault(); sendKey('Down'); return; }
-      if (k === 'a') { e.preventDefault(); moveCaret(inputEl, 'left'); return; }
-      if (k === 'd') { e.preventDefault(); moveCaret(inputEl, 'right'); return; }
-    }
     if (e.key === 'ArrowDown') { e.preventDefault(); sendKey('Down'); return; }
     if (e.key === 'ArrowUp') { e.preventDefault(); sendKey('Up'); return; }
     if (e.key === 'Enter') { e.preventDefault(); postAction({ key: 'Enter' }).then(() => focusActiveTaskCard()); return; }
-    if (e.key === 'Escape') { e.preventDefault(); sendKey('Escape'); return; }
+    if (e.key === 'Escape') { e.preventDefault(); escapeFromSearch(); return; }
     return;
   }
 
   if (ctx === 'editor') {
-    if (e.altKey && !e.ctrlKey && !e.metaKey) {
-      if (k === 'w') { e.preventDefault(); moveCaret(active, 'up'); return; }
-      if (k === 's') { e.preventDefault(); moveCaret(active, 'down'); return; }
-      if (k === 'a') { e.preventDefault(); moveCaret(active, 'left'); return; }
-      if (k === 'd') { e.preventDefault(); moveCaret(active, 'right'); return; }
-      if (k === 'f') { e.preventDefault(); toggleShortcuts(false); sendKey('ToggleFullscreen'); return; }
-      if (k === 't') { e.preventDefault(); sendKey('TickBackground'); return; }
-    }
     if (e.key === 'F11') { e.preventDefault(); toggleShortcuts(false); sendKey('ToggleFullscreen'); return; }
     if (e.key === 'Escape') { active.blur(); return; }
     return;
   }
 
   if (ctx === 'app') {
-    if ((e.altKey && k === 'f') || e.key === 'F11') { e.preventDefault(); toggleShortcuts(false); sendKey('ToggleFullscreen'); return; }
-    if (e.altKey && k === 's') { e.preventDefault(); sendKey('ToggleSplit'); return; }
-    if (e.altKey && k === 't') { e.preventDefault(); sendKey('TickBackground'); return; }
-    if (e.altKey && k === 'w') { e.preventDefault(); sendKey('CloseTask'); return; }
+    if (e.key === 'F11') { e.preventDefault(); toggleShortcuts(false); sendKey('ToggleFullscreen'); return; }
     if (e.key === 'Escape' && state && state.is_fullscreen) {
       e.preventDefault();
       sendKey('Escape');
@@ -2559,10 +2609,6 @@ window.addEventListener('keydown', (e) => {
       }
       return;
     }
-    if (e.altKey && k === 'n') { e.preventDefault(); sendKey('NextTask'); return; }
-    if (e.altKey && k === 'p') { e.preventDefault(); sendKey('PrevTask'); return; }
-    if (e.altKey && k === 'a') { e.preventDefault(); sendKey('JumpAttention'); return; }
-    if (e.altKey && k === 'r') { e.preventDefault(); sendKey('ToggleRail'); return; }
     return;
   }
 });
