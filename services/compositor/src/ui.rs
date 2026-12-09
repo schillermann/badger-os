@@ -397,7 +397,7 @@ impl UiElement {
 /// (`depth == 0`) or a child of the nearest preceding container one level up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UiTree {
-    elements: [UiElement; MAX_UI_NODES],
+    elements: [Option<UiElement>; MAX_UI_NODES],
     len: usize,
 }
 
@@ -406,7 +406,7 @@ impl UiTree {
     #[must_use]
     pub const fn empty() -> Self {
         Self {
-            elements: [UiElement::new(UiNode::Progress { done: 0, total: 1 }, 0); MAX_UI_NODES],
+            elements: [None; MAX_UI_NODES],
             len: 0,
         }
     }
@@ -435,14 +435,14 @@ impl UiTree {
             }
         }
         let mut next = self;
-        next.elements[next.len] = UiElement::new(node, depth);
+        next.elements[next.len] = Some(UiElement::new(node, depth));
         next.len += 1;
         Ok(next)
     }
 
     /// Nearest open container at `depth` reachable from the tail without closing it.
     fn container_at_tail(&self, depth: u8) -> Option<UiNode> {
-        for element in self.elements[..self.len].iter().rev() {
+        for element in self.elements[..self.len].iter().rev().flatten() {
             if element.depth < depth {
                 return None;
             }
@@ -468,12 +468,12 @@ impl UiTree {
     /// Element at `index` in pre-order.
     #[must_use]
     pub fn get(&self, index: usize) -> Option<UiElement> {
-        self.elements[..self.len].get(index).copied()
+        self.elements[..self.len].get(index).copied().flatten()
     }
 
     /// Iterates over all elements in pre-order.
     pub fn elements(&self) -> impl Iterator<Item = UiElement> + '_ {
-        self.elements[..self.len].iter().copied()
+        self.elements[..self.len].iter().flatten().copied()
     }
 
     /// Index of the parent container of the element at `index`.
@@ -485,7 +485,7 @@ impl UiTree {
         }
         (0..index)
             .rev()
-            .find(|&i| self.elements[i].depth == depth - 1)
+            .find(|&i| self.get(i).is_some_and(|e| e.depth == depth - 1))
     }
 
     /// Deepest nesting level used (`0` for flat or empty trees).
@@ -675,6 +675,52 @@ impl fmt::Debug for FrozenUiPage {
     }
 }
 
+/// [`UiTreeSource`] decorator enforcing the zero-copy page hand-off: the origin's tree is
+/// frozen into a [`FrozenUiPage`] and strictly re-decoded, so the compositor only ever sees what
+/// survives the versioned wire format.
+#[derive(Clone, Copy, Debug)]
+pub struct FrozenUiTree<S> {
+    origin: S,
+}
+
+impl<S> FrozenUiTree<S> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: S) -> Self {
+        Self { origin }
+    }
+}
+
+impl<S: UiTreeSource> UiTreeSource for FrozenUiTree<S> {
+    fn ui_tree(&mut self) -> Result<UiTree, UiFault> {
+        FrozenUiPage::freeze(&mut self.origin)?.reader().ui_tree()
+    }
+}
+
+/// [`UiTreeSource`] decorator prepending a root [`UiNode::Heading`] to the origin's tree.
+#[derive(Clone, Copy, Debug)]
+pub struct HeadedUiTree<S> {
+    origin: S,
+    title: UiText,
+}
+
+impl<S> HeadedUiTree<S> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: S, title: UiText) -> Self {
+        Self { origin, title }
+    }
+}
+
+impl<S: UiTreeSource> UiTreeSource for HeadedUiTree<S> {
+    fn ui_tree(&mut self) -> Result<UiTree, UiFault> {
+        self.origin.ui_tree()?.elements().try_fold(
+            UiTree::empty().with(0, UiNode::Heading(self.title))?,
+            |tree, element| tree.with(element.depth(), element.node()),
+        )
+    }
+}
+
 /// Deterministic [`UiTreeSource`] fake counting pulls.
 #[derive(Clone, Copy, Debug)]
 pub struct FkUiTreeSource {
@@ -821,16 +867,6 @@ pub enum SurfaceGrant {
 }
 
 impl SurfaceGrant {
-    /// Maps the loader's `CapabilityGrant::media_surface()` flag.
-    #[must_use]
-    pub const fn from_media_flag(media_surface: bool) -> Self {
-        if media_surface {
-            Self::Media
-        } else {
-            Self::DeclarativeOnly
-        }
-    }
-
     /// Whether [`UiNode::MediaSurface`] is allowed.
     #[must_use]
     pub const fn allows_media(self) -> bool {
@@ -1065,18 +1101,24 @@ struct OpenContainer {
     width: u32,
 }
 
-/// Pure deterministic geometry of a [`UiTree`] inside a card body (one [`Rect`] per element,
-/// always clipped to the body).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct UiLayout {
-    rects: [Rect; MAX_UI_NODES],
-    len: usize,
+/// Pure deterministic geometry of a [`UiTree`] inside a card body.
+#[derive(Clone, Copy, Debug)]
+pub struct UiLayout<'a> {
+    tree: &'a UiTree,
+    body: Rect,
 }
 
-impl UiLayout {
-    /// Lays out `tree` top-to-bottom inside `body`.
+impl<'a> UiLayout<'a> {
+    /// Code-free primary constructor.
     #[must_use]
-    pub fn compute(tree: &UiTree, body: Rect) -> Self {
+    pub const fn new(tree: &'a UiTree, body: Rect) -> Self {
+        Self { tree, body }
+    }
+
+    /// Arranges the tree top-to-bottom, one [`Rect`] per element, always clipped to the body.
+    #[must_use]
+    pub fn rects(&self) -> UiRects {
+        let (tree, body) = (self.tree, self.body);
         let mut rects = [Rect::new(0, 0, 0, 0); MAX_UI_NODES];
         let mut stack: [Option<OpenContainer>; MAX_UI_DEPTH as usize + 1] =
             [None; MAX_UI_DEPTH as usize + 1];
@@ -1175,15 +1217,24 @@ impl UiLayout {
         for rect in rects.iter_mut().take(tree.len()) {
             *rect = rect.intersect(body);
         }
-        Self {
+        UiRects {
             rects,
             len: tree.len(),
         }
     }
+}
 
+/// Immutable per-element rectangles produced by [`UiLayout::rects`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UiRects {
+    rects: [Rect; MAX_UI_NODES],
+    len: usize,
+}
+
+impl UiRects {
     /// Clipped rectangle of the element at `index`.
     #[must_use]
-    pub fn rect(&self, index: usize) -> Option<Rect> {
+    pub fn get(&self, index: usize) -> Option<Rect> {
         self.rects[..self.len].get(index).copied()
     }
 
@@ -1376,7 +1427,7 @@ mod tests {
             let mut source = AuditedUiTree::new(
                 CapabilityGatedUiTree::new(
                     BoundedUiTree::new(WireUiTreeSource::new(&page[..len]), UiLimits::default()),
-                    SurfaceGrant::from_media_flag(false),
+                    SurfaceGrant::DeclarativeOnly,
                 ),
                 &mut log,
             );
@@ -1440,29 +1491,68 @@ mod tests {
     }
 
     #[test]
+    fn frozen_and_headed_decorators_compose_around_any_source() {
+        // HeadedUiTree prepends a root heading while preserving nested structure
+        let body = UiTree::empty()
+            .with(0, UiNode::list("").unwrap())
+            .unwrap()
+            .with(1, UiNode::text("item").unwrap())
+            .unwrap();
+        let mut headed = FrozenUiTree::new(HeadedUiTree::new(
+            FkUiTreeSource::new(body),
+            UiText::parse("Notes").unwrap(),
+        ));
+        let tree = headed.ui_tree().unwrap();
+        assert_eq!(tree.len(), 3);
+        assert_eq!(
+            tree.get(0).unwrap().node(),
+            UiNode::heading("Notes").unwrap()
+        );
+        assert_eq!(tree.parent_of(2), Some(1));
+
+        // Heading counts against capacity: a full origin overflows instead of truncating
+        let mut full = UiTree::empty();
+        for _ in 0..MAX_UI_NODES {
+            full = full.with(0, UiNode::text("x").unwrap()).unwrap();
+        }
+        assert!(matches!(
+            HeadedUiTree::new(FkUiTreeSource::new(full), UiText::empty()).ui_tree(),
+            Err(UiFault::TooManyNodes { .. })
+        ));
+
+        // Faults pass through both decorators untouched
+        assert_eq!(
+            FrozenUiTree::new(FkUiTreeSource::failing(UiFault::Unavailable))
+                .ui_tree()
+                .unwrap_err(),
+            UiFault::Unavailable
+        );
+    }
+
+    #[test]
     fn layout_is_deterministic_and_clipped_to_card_body() {
         let body = Rect::new(20, 40, 300, 200);
         let tree = budget_tree();
-        let layout = UiLayout::compute(&tree, body);
-        assert_eq!(layout, UiLayout::compute(&tree, body));
+        let layout = UiLayout::new(&tree, body).rects();
+        assert_eq!(layout, UiLayout::new(&tree, body).rects());
         assert_eq!(layout.len(), tree.len());
         for i in 0..layout.len() {
-            let r = layout.rect(i).unwrap();
+            let r = layout.get(i).unwrap();
             assert_eq!(r.intersect(body), r, "element {i} escapes body");
         }
         // Table cells form a 2-column grid; second row sits below the header row
-        let header = layout.rect(3).unwrap();
-        let next_col = layout.rect(4).unwrap();
-        let second_row = layout.rect(5).unwrap();
+        let header = layout.get(3).unwrap();
+        let next_col = layout.get(4).unwrap();
+        let second_row = layout.get(5).unwrap();
         assert_eq!(header.y(), next_col.y());
         assert!(next_col.x() > header.x());
         assert_eq!(second_row.y(), header.y() + UI_TABLE_ROW_HEIGHT);
         // Table outline encloses its header row
-        let table = layout.rect(2).unwrap();
+        let table = layout.get(2).unwrap();
         assert_eq!(table.y(), header.y());
         assert_eq!(table.bottom(), second_row.bottom());
         // Elements after the table start below it
-        assert!(layout.rect(7).unwrap().y() >= layout.rect(2).unwrap().bottom());
+        assert!(layout.get(7).unwrap().y() >= layout.get(2).unwrap().bottom());
 
         // Media rect never exceeds body even when the hint is huge
         let huge = UiTree::empty()
@@ -1475,7 +1565,7 @@ mod tests {
                 },
             )
             .unwrap();
-        let media = UiLayout::compute(&huge, body).rect(0).unwrap();
+        let media = UiLayout::new(&huge, body).rects().get(0).unwrap();
         assert_eq!(media.intersect(body.inset(UI_BODY_PADDING)), media);
     }
 }

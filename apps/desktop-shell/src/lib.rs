@@ -9,8 +9,9 @@
 //!   overlapping windows.
 //! - **Right-Side Live Task Status Rail:** Displays structured [`TaskStatus`] updates for all
 //!   background tasks with 1-key attention jumping (`Error` / `PendingInput`).
-//! - **ADR-001 Declarative App UI:** [`ui_demo::TaskUiTreeSource`] publishes semantic UI trees
-//!   that [`ui_demo::CompositorUiPipeline`] validates before the trusted compositor renders them.
+//! - **ADR-001 Declarative App UI:** polymorphic per-app sources behind
+//!   [`ui_demo::TaskUiTreeSource`] publish semantic UI trees that the trusted compositor
+//!   validates through its decorator stack before rendering them.
 
 #![no_std]
 #![forbid(unsafe_code)]

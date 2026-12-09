@@ -14,7 +14,8 @@
 //!   `badger-workspace` and `badger-intent` completely unchanged.
 //! - **ADR-001 Declarative UI Trees + capability-gated `MediaSurface`** ([`UiTree`],
 //!   [`UiTreeSource`], [`BoundedUiTree`], [`CapabilityGatedUiTree`], [`AuditedUiTree`],
-//!   [`UiLayout`], [`UiFrame`], and [`UiTreeLayer`]): apps publish semantic trees, never pixels.
+//!   [`FrozenUiTree`], [`HeadedUiTree`], [`UiLayout`], [`UiFrame`], [`CardBody`], and
+//!   [`UiTreeLayer`]): apps publish semantic trees, never pixels.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -31,8 +32,9 @@ pub use font::{
     stroke_rounded_rect, BitmapFont, GLYPH_ADVANCE, GLYPH_HEIGHT, GLYPH_WIDTH,
 };
 pub use layer::{
-    CommandBarLayer, DesktopCompositor, GradientCanvasLayer, IntentOverlayLayer, RenderLayer,
-    RenderReport, StatusPillLayer, StatusRailLayer, UiTreeLayer, WorkspaceCardsLayer,
+    CardBody, CommandBarLayer, DesktopCompositor, GradientCanvasLayer, IntentOverlayLayer,
+    RenderLayer, RenderReport, StatusPillLayer, StatusRailLayer, UiTreeLayer,
+    WorkspaceCardsLayer,
 };
 pub use scene::{
     DesktopLayoutMetrics, DesktopScene, HitRegion, InputEvent, NavFocus, StatusPillData, UiFrame,
@@ -44,7 +46,8 @@ pub use surface::{
 pub use theme::{DesktopTheme, ThemeMode};
 pub use ui::{
     AuditedUiTree, BoundedUiTree, CapabilityGatedUiTree, FkMediaSurface, FkUiTreeSource,
-    FrozenUiPage, MediaSurfaceSource, RingUiLog, SurfaceGrant, UiAuditEvent, UiAuditSink,
-    UiElement, UiFault, UiLayout, UiLimits, UiNode, UiText, UiTree, UiTreeSource, WireUiTreeSource,
-    MAX_UI_DEPTH, MAX_UI_NODES, MAX_UI_TEXT_BYTES, MAX_UI_WIRE_BYTES, UI_TREE_FORMAT_VERSION,
+    FrozenUiPage, FrozenUiTree, HeadedUiTree, MediaSurfaceSource, RingUiLog, SurfaceGrant,
+    UiAuditEvent, UiAuditSink, UiElement, UiFault, UiLayout, UiLimits, UiNode, UiRects, UiText,
+    UiTree, UiTreeSource, WireUiTreeSource, MAX_UI_DEPTH, MAX_UI_NODES, MAX_UI_TEXT_BYTES,
+    MAX_UI_WIRE_BYTES, UI_TREE_FORMAT_VERSION,
 };

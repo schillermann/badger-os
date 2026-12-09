@@ -142,6 +142,12 @@ impl<'a> UiFrame<'a> {
         }
     }
 
+    /// Secondary constructor binding the outcome of a [`crate::ui::UiTreeSource`] pull.
+    #[must_use]
+    pub fn from_outcome(task: TaskId, outcome: &'a Result<UiTree, UiFault>) -> Self {
+        Self::new(task, outcome.as_ref().map_err(|fault| *fault))
+    }
+
     /// Returns a copy attaching an isolated [`MediaSurfaceSource`].
     #[must_use]
     pub const fn with_media(self, media: &'a dyn MediaSurfaceSource) -> Self {

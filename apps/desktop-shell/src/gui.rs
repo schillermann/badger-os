@@ -6,10 +6,11 @@ use std::net::{TcpListener, TcpStream};
 
 use badger_abi::TaskStatus;
 use badger_compositor::{
-    DesktopCompositor, DesktopScene, DesktopTheme, NavFocus, SliceFramebuffer, StatusPillData,
-    UiFrame,
+    BoundedUiTree, CapabilityGatedUiTree, DesktopCompositor, DesktopScene, DesktopTheme,
+    FrozenUiTree, NavFocus, SliceFramebuffer, StatusPillData, SurfaceGrant, UiFrame, UiLimits,
+    UiTreeSource,
 };
-use badger_desktop_shell::ui_demo::{CompositorUiPipeline, TaskUiTreeSource};
+use badger_desktop_shell::ui_demo::TaskUiTreeSource;
 use badger_desktop_shell::{DesktopShell, KeyEvent};
 use badger_intent::FkWebSearchBroker;
 use badger_workspace::{RailMode, TaskId, TaskKind, WorkspaceLayout};
@@ -430,15 +431,18 @@ fn render_compositor_rgba(shell: &DesktopShell<FkWebSearchBroker>) -> Vec<u8> {
             .focused_id()
             .and_then(|id| shell.workspace().task(id));
         let accepted = focused.map(|task| {
-            (
-                task.id(),
-                CompositorUiPipeline::default().accept(TaskUiTreeSource::new(task)),
+            let outcome = CapabilityGatedUiTree::new(
+                BoundedUiTree::new(
+                    FrozenUiTree::new(TaskUiTreeSource::new(task)),
+                    UiLimits::compositor_default(),
+                ),
+                SurfaceGrant::DeclarativeOnly,
             )
+            .ui_tree();
+            (task.id(), outcome)
         });
         let scene = match &accepted {
-            Some((id, outcome)) => {
-                scene.with_ui(UiFrame::new(*id, outcome.as_ref().map_err(|f| *f)))
-            }
+            Some((id, outcome)) => scene.with_ui(UiFrame::from_outcome(*id, outcome)),
             None => scene,
         };
         let _ = DesktopCompositor::new().render(&scene, &mut fb);

@@ -47,10 +47,10 @@ Quick-resume guide to pick up work on the **Classic PC Intent-First Desktop** fr
       * Selecting a task via `Enter` / `1`–`9` / click moves focus directly into the opened App (`NAV · App` or `NAV · Editor`) instead of leaving focus in the right-side rail.
 * **[`services/compositor/src/ui.rs`](services/compositor/src/ui.rs) — ADR-001 Declarative UI Trees:**
   * Immutable zero-heap `UiTree` (`Heading`, `Text`, `Action`, `Input`, `Progress`, `List`, `Table`, `MediaSurface`) with versioned wire encoding in one frozen page (`FrozenUiPage` → `WireUiTreeSource`).
-  * Decorators `BoundedUiTree` (nodes/depth/text budget), `CapabilityGatedUiTree` (`SurfaceGrant`), `AuditedUiTree` + `RingUiLog`; pure `UiLayout` geometry.
+  * Decorators `FrozenUiTree` (page round-trip), `HeadedUiTree` (title), `BoundedUiTree` (nodes/depth/text budget), `CapabilityGatedUiTree` (`SurfaceGrant`), `AuditedUiTree` + `RingUiLog`; pure `UiLayout` → `UiRects` geometry.
   * `UiTreeLayer` renders the tree inside the task's card body (`DesktopScene::with_ui(UiFrame)`); granted media blits only into its clipped rect, rejected trees show a compositor-drawn notice.
-  * Loader: `ui=declarative|media` in `bundle/intent.manifest` → `CapabilityGrant::media_surface()`, `UiSurfaceBoundedManifestSource`.
-  * Desktop shell: `TaskUiTreeSource` + `CompositorUiPipeline` drive the `/compositor` preview with per-app declarative trees.
+  * Loader: `ui=declarative|media` in `bundle/intent.manifest` → `CapabilityGrant::ui_surface()`, `UiSurfaceBoundedManifestSource`.
+  * Desktop shell: polymorphic per-app sources behind `TaskUiTreeSource`, explicitly decorated as `CapabilityGatedUiTree(BoundedUiTree(FrozenUiTree(...)))`, drive the `/compositor` preview.
 
 ---
 

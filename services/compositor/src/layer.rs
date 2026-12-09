@@ -149,21 +149,38 @@ impl<L> UiTreeLayer<L> {
     pub const fn origin(&self) -> &L {
         &self.origin
     }
+}
 
-    /// Card body rect (below the 30px header, above the rounded bottom corners) hosting the
-    /// declarative UI of `frame`'s task, if that task is currently visible.
+/// Body area of the card currently showing a [`UiFrame`]'s task: below the compositor-owned
+/// header and above the rounded bottom corners.
+#[derive(Clone, Copy)]
+pub struct CardBody<'s> {
+    scene: &'s DesktopScene<'s>,
+    metrics: &'s DesktopLayoutMetrics,
+}
+
+impl<'s> CardBody<'s> {
+    /// Code-free primary constructor.
     #[must_use]
-    pub fn body_rect(scene: &DesktopScene<'_>, metrics: &DesktopLayoutMetrics) -> Option<Rect> {
-        let frame = scene.ui_frame()?;
-        let card = match scene.workspace().layout() {
+    pub const fn new(scene: &'s DesktopScene<'s>, metrics: &'s DesktopLayoutMetrics) -> Self {
+        Self { scene, metrics }
+    }
+
+    /// Body rectangle, or `None` when the frame's task is not visible.
+    #[must_use]
+    pub fn rect(&self) -> Option<Rect> {
+        let frame = self.scene.ui_frame()?;
+        let card = match self.scene.workspace().layout() {
             WorkspaceLayout::SingleFocus(id) | WorkspaceLayout::Fullscreen(id)
                 if id == frame.task() =>
             {
-                metrics.primary_card
+                self.metrics.primary_card
             }
-            WorkspaceLayout::Split { left, .. } if left == frame.task() => metrics.primary_card,
+            WorkspaceLayout::Split { left, .. } if left == frame.task() => {
+                self.metrics.primary_card
+            }
             WorkspaceLayout::Split { right, .. } if right == frame.task() => {
-                metrics.split_right_card?
+                self.metrics.split_right_card?
             }
             _ => return None,
         };
@@ -187,7 +204,8 @@ impl<L: RenderLayer> RenderLayer for UiTreeLayer<L> {
         fb: &mut F,
     ) {
         self.origin.paint(scene, metrics, fb);
-        let (Some(frame), Some(body)) = (scene.ui_frame(), Self::body_rect(scene, metrics)) else {
+        let (Some(frame), Some(body)) = (scene.ui_frame(), CardBody::new(scene, metrics).rect())
+        else {
             return;
         };
         let theme = scene.theme();
@@ -647,10 +665,10 @@ fn paint_ui_tree<F: Framebuffer>(
     media: Option<&dyn MediaSurfaceSource>,
     theme: DesktopTheme,
 ) {
-    let layout = UiLayout::compute(tree, body);
+    let rects = UiLayout::new(tree, body).rects();
     let font = BitmapFont::new();
     for (i, element) in tree.elements().enumerate() {
-        let Some(r) = layout.rect(i) else {
+        let Some(r) = rects.get(i) else {
             continue;
         };
         if r.is_empty() {
@@ -1181,7 +1199,7 @@ mod tests {
         )
         .ui_tree();
         assert!(denied.is_err());
-        let rejected_scene = base.with_ui(UiFrame::new(focused, denied.as_ref().map_err(|f| *f)));
+        let rejected_scene = base.with_ui(UiFrame::from_outcome(focused, &denied));
         compositor.render(&rejected_scene, &mut fb);
         let hash_rejected = fb.checksum();
         assert_ne!(hash_rejected, hash_tree);
@@ -1196,9 +1214,8 @@ mod tests {
         let source = FkMediaSurface::solid(magenta);
         let media_scene = base.with_ui(UiFrame::new(focused, Ok(&granted)).with_media(&source));
         let report = compositor.render(&media_scene, &mut fb);
-        let body =
-            UiTreeLayer::<GradientCanvasLayer>::body_rect(&media_scene, &report.metrics).unwrap();
-        let media_rect = UiLayout::compute(&granted, body).rect(1).unwrap();
+        let body = CardBody::new(&media_scene, &report.metrics).rect().unwrap();
+        let media_rect = UiLayout::new(&granted, body).rects().get(1).unwrap();
         assert!(!media_rect.is_empty());
         let mut inside = 0u32;
         for y in 0..200u32 {

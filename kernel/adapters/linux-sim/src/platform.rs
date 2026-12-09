@@ -3857,11 +3857,13 @@ mod tests {
             IntentManifest::parse(app, "version=1\nintent=note.create\nlabel=Cam\nui=media\n")
                 .unwrap();
         assert_eq!(declarative_manifest.ui(), UiSurface::Declarative);
-        let denied_grant = SurfaceGrant::from_media_flag(
-            declarative_manifest.least_privilege_grant().media_surface(),
-        );
-        let media_grant =
-            SurfaceGrant::from_media_flag(media_manifest.least_privilege_grant().media_surface());
+        // Typed mapping loader UiSurface -> compositor SurfaceGrant (no boolean flags)
+        let surface_grant = |surface: UiSurface| match surface {
+            UiSurface::Declarative => SurfaceGrant::DeclarativeOnly,
+            UiSurface::Media => SurfaceGrant::Media,
+        };
+        let denied_grant = surface_grant(declarative_manifest.least_privilege_grant().ui_surface());
+        let media_grant = surface_grant(media_manifest.least_privilege_grant().ui_surface());
 
         // App side: publishes a tree with a MediaSurface into a frozen page
         let tree = UiTree::empty()
@@ -3922,7 +3924,7 @@ mod tests {
         compositor.render(&base, &mut fb);
         let hash_plain = fb.checksum();
 
-        let rejected_scene = base.with_ui(UiFrame::new(camera, rejected.as_ref().map_err(|f| *f)));
+        let rejected_scene = base.with_ui(UiFrame::from_outcome(camera, &rejected));
         compositor.render(&rejected_scene, &mut fb);
         let hash_rejected = fb.checksum();
         compositor.render(&rejected_scene, &mut fb);

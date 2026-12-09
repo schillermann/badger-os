@@ -140,7 +140,7 @@ pub struct CapabilityGrant {
     data_read_write: bool,
     network: NetworkTier,
     max_pages: usize,
-    media_surface: bool,
+    ui: UiSurface,
 }
 
 impl CapabilityGrant {
@@ -151,21 +151,22 @@ impl CapabilityGrant {
         data_read_write: bool,
         network: NetworkTier,
         max_pages: usize,
-        media_surface: bool,
+        ui: UiSurface,
     ) -> Self {
         Self {
             bundle_read_only,
             data_read_write,
             network,
             max_pages,
-            media_surface,
+            ui,
         }
     }
 
-    /// Whether the compositor may accept an isolated `MediaSurface` node from this app.
+    /// Granted [`UiSurface`]; only [`UiSurface::Media`] lets the compositor accept an isolated
+    /// `MediaSurface` node from this app.
     #[must_use]
-    pub const fn media_surface(self) -> bool {
-        self.media_surface
+    pub const fn ui_surface(self) -> UiSurface {
+        self.ui
     }
 
     /// Whether read-only `BundleCap` access is granted.
@@ -426,7 +427,7 @@ impl IntentManifest {
             self.data_read_write,
             self.network,
             self.max_pages,
-            matches!(self.ui, UiSurface::Media),
+            self.ui,
         )
     }
 
@@ -1266,12 +1267,15 @@ seed=foto
         // Default is declarative-only: no MediaSurface capability
         let declarative = IntentManifest::parse(sheet, SHEET_MANIFEST).unwrap();
         assert_eq!(declarative.ui(), UiSurface::Declarative);
-        assert!(!declarative.least_privilege_grant().media_surface());
+        assert_eq!(
+            declarative.least_privilege_grant().ui_surface(),
+            UiSurface::Declarative
+        );
 
         // ui=media grants the isolated MediaSurface capability
         let media = IntentManifest::parse(camera, CAMERA_MANIFEST).unwrap();
         assert_eq!(media.ui(), UiSurface::Media);
-        assert!(media.least_privilege_grant().media_surface());
+        assert_eq!(media.least_privilege_grant().ui_surface(), UiSurface::Media);
 
         // Unknown ui value rejected
         assert_eq!(
