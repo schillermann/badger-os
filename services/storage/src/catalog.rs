@@ -1,0 +1,911 @@
+//! Tag- and intent-indexed content catalog ([`ContentCatalog`]) and [`ContentIndex`] contract
+//! for folder-free end-user discovery (ADR-002), persisted encrypted inside user realms.
+
+use core::fmt;
+
+use badger_store::ContentHash;
+
+use crate::container::ArchiveFault;
+use crate::path::ScopedPath;
+use crate::service::{DataCap, StorageFault, StorageOps};
+use crate::tree::{AuditSink, RingAuditLog};
+
+/// Maximum UTF-8 byte length of a cataloged object's display title (`32`).
+pub const MAX_CONTENT_TITLE_LEN: usize = 32;
+
+/// Maximum ASCII byte length of a single discovery tag (`16`).
+pub const MAX_CONTENT_TAG_LEN: usize = 16;
+
+/// Maximum tags attached to a single [`ContentRecord`] (`4`).
+pub const MAX_RECORD_TAGS: usize = 4;
+
+/// Default maximum records in a [`ContentCatalog`] (`16`).
+pub const DEFAULT_MAX_CATALOG_RECORDS: usize = 16;
+
+/// Default relative path inside the desktop/storage app's confined `data/` container.
+pub const DEFAULT_CATALOG_PATH: &str = "content/catalog.bin";
+
+/// Wire magic identifying a serialized [`ContentCatalog`] (`v1`).
+pub const CATALOG_MAGIC: [u8; 8] = *b"BDGRCT1\0";
+
+/// Wire format version for [`ContentCatalog`].
+pub const CATALOG_FORMAT_VERSION: u16 = 1;
+
+/// Fixed catalog header size (`8` magic + `2` version + `2` count = `12` bytes).
+pub const CATALOG_HEADER_LEN: usize = 12;
+
+/// Maximum encoded byte length for a default 16-record [`ContentCatalog`].
+pub const CATALOG_MAX_ENCODED_BYTES: usize =
+    CATALOG_HEADER_LEN + DEFAULT_MAX_CATALOG_RECORDS * (32 + 1 + 1 + MAX_CONTENT_TITLE_LEN + 1 + MAX_RECORD_TAGS * (1 + MAX_CONTENT_TAG_LEN) + 4);
+
+/// Default capacity of [`RingCatalogLog`].
+pub const DEFAULT_CATALOG_AUDIT_CAP: usize = 32;
+
+/// Typed failure raised by [`ContentCatalog`] and [`ContentIndex`] operations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CatalogFault {
+    /// Title is empty, contains control bytes, or exceeds [`MAX_CONTENT_TITLE_LEN`].
+    InvalidTitle,
+    /// Tag is empty, exceeds [`MAX_CONTENT_TAG_LEN`], or contains non-tag bytes.
+    InvalidTag,
+    /// Record already has [`MAX_RECORD_TAGS`] tags.
+    TooManyTags,
+    /// Catalog capacity is full.
+    CatalogFull,
+    /// Output buffer was too small.
+    BufferTooSmall { required: usize, provided: usize },
+    /// Encoded catalog bytes are malformed, truncated, or have an unsupported version.
+    CorruptCatalog,
+    /// Mutation rejected by [`ReadOnlyContentIndex`].
+    ReadOnly,
+    /// Underlying `badger-storage` fault.
+    Storage(StorageFault),
+}
+
+impl From<StorageFault> for CatalogFault {
+    fn from(fault: StorageFault) -> Self {
+        Self::Storage(fault)
+    }
+}
+
+impl fmt::Display for CatalogFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidTitle => f.write_str("invalid content title"),
+            Self::InvalidTag => f.write_str("invalid content tag"),
+            Self::TooManyTags => f.write_str("record exceeds max tag count"),
+            Self::CatalogFull => f.write_str("content catalog is full"),
+            Self::BufferTooSmall { required, provided } => {
+                write!(f, "catalog buffer too small: need {required}, got {provided}")
+            }
+            Self::CorruptCatalog => f.write_str("corrupt content catalog encoding"),
+            Self::ReadOnly => f.write_str("content index is read-only"),
+            Self::Storage(err) => write!(f, "content index storage error: {err}"),
+        }
+    }
+}
+
+/// High-level semantic category of a content-addressed object (no folder paths).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ContentKind {
+    /// Text note or document.
+    Note,
+    /// Spreadsheet / table.
+    Spreadsheet,
+    /// Image or photo.
+    Photo,
+    /// Git-compatible source project tree.
+    Project,
+    /// General document or exported artifact.
+    Document,
+}
+
+impl ContentKind {
+    /// Binary wire tag.
+    #[must_use]
+    pub const fn to_tag(self) -> u8 {
+        match self {
+            Self::Note => 1,
+            Self::Spreadsheet => 2,
+            Self::Photo => 3,
+            Self::Project => 4,
+            Self::Document => 5,
+        }
+    }
+
+    /// Parses a binary wire tag.
+    #[must_use]
+    pub const fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            1 => Some(Self::Note),
+            2 => Some(Self::Spreadsheet),
+            3 => Some(Self::Photo),
+            4 => Some(Self::Project),
+            5 => Some(Self::Document),
+            _ => None,
+        }
+    }
+
+    /// Human-readable category label used for display and intent matching.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Note => "Note",
+            Self::Spreadsheet => "Spreadsheet",
+            Self::Photo => "Photo",
+            Self::Project => "Project",
+            Self::Document => "Document",
+        }
+    }
+}
+
+/// Immutable, validated lowercase ASCII discovery tag (`[a-z0-9_-]`, `1..=16` bytes).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ContentTag {
+    bytes: [u8; MAX_CONTENT_TAG_LEN],
+    len: u8,
+}
+
+impl ContentTag {
+    /// Code-free primary constructor from validated bytes.
+    const fn from_parts(bytes: [u8; MAX_CONTENT_TAG_LEN], len: u8) -> Self {
+        Self { bytes, len }
+    }
+
+    /// Secondary constructor validating and normalizing ASCII tag characters.
+    pub fn parse(raw: &str) -> Result<Self, CatalogFault> {
+        let trimmed = raw.trim();
+        let src = trimmed.as_bytes();
+        if src.is_empty() || src.len() > MAX_CONTENT_TAG_LEN {
+            return Err(CatalogFault::InvalidTag);
+        }
+        let mut bytes = [0u8; MAX_CONTENT_TAG_LEN];
+        for (i, &b) in src.iter().enumerate() {
+            let lower = b.to_ascii_lowercase();
+            if !(lower.is_ascii_lowercase() || lower.is_ascii_digit() || lower == b'-' || lower == b'_') {
+                return Err(CatalogFault::InvalidTag);
+            }
+            bytes[i] = lower;
+        }
+        Ok(Self::from_parts(bytes, src.len() as u8))
+    }
+
+    /// Validated tag string slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or("")
+    }
+}
+
+impl fmt::Debug for ContentTag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ContentTag({:?})", self.as_str())
+    }
+}
+
+/// Immutable, validated display title (`1..=32` UTF-8 bytes, no control chars).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ContentTitle {
+    bytes: [u8; MAX_CONTENT_TITLE_LEN],
+    len: u8,
+}
+
+impl ContentTitle {
+    /// Code-free primary constructor from pre-validated bytes.
+    const fn from_parts(bytes: [u8; MAX_CONTENT_TITLE_LEN], len: u8) -> Self {
+        Self { bytes, len }
+    }
+
+    /// Secondary constructor validating a UTF-8 title string.
+    pub fn parse(raw: &str) -> Result<Self, CatalogFault> {
+        let trimmed = raw.trim();
+        let src = trimmed.as_bytes();
+        if src.is_empty() || src.len() > MAX_CONTENT_TITLE_LEN {
+            return Err(CatalogFault::InvalidTitle);
+        }
+        if trimmed.chars().any(char::is_control) {
+            return Err(CatalogFault::InvalidTitle);
+        }
+        let mut bytes = [0u8; MAX_CONTENT_TITLE_LEN];
+        bytes[..src.len()].copy_from_slice(src);
+        Ok(Self::from_parts(bytes, src.len() as u8))
+    }
+
+    /// Title as a UTF-8 string slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or("")
+    }
+}
+
+impl fmt::Debug for ContentTitle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ContentTitle({:?})", self.as_str())
+    }
+}
+
+/// Immutable metadata entry binding a SHA-256 [`ContentHash`] to a title, kind, and tags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContentRecord {
+    hash: ContentHash,
+    kind: ContentKind,
+    title: ContentTitle,
+    tags: [Option<ContentTag>; MAX_RECORD_TAGS],
+    tag_count: usize,
+    revision: u32,
+}
+
+impl ContentRecord {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn from_parts(
+        hash: ContentHash,
+        kind: ContentKind,
+        title: ContentTitle,
+        tags: [Option<ContentTag>; MAX_RECORD_TAGS],
+        tag_count: usize,
+        revision: u32,
+    ) -> Self {
+        Self {
+            hash,
+            kind,
+            title,
+            tags,
+            tag_count,
+            revision,
+        }
+    }
+
+    /// Secondary constructor creating an untagged record at revision `1`.
+    #[must_use]
+    pub const fn new(hash: ContentHash, kind: ContentKind, title: ContentTitle) -> Self {
+        Self::from_parts(hash, kind, title, [None; MAX_RECORD_TAGS], 0, 1)
+    }
+
+    /// Returns a new immutable [`ContentRecord`] with an additional tag attached.
+    pub fn with_tag(&self, tag: ContentTag) -> Result<Self, CatalogFault> {
+        if self.tags().any(|existing| existing == tag) {
+            return Ok(*self);
+        }
+        if self.tag_count >= MAX_RECORD_TAGS {
+            return Err(CatalogFault::TooManyTags);
+        }
+        let mut tags = self.tags;
+        tags[self.tag_count] = Some(tag);
+        Ok(Self::from_parts(
+            self.hash,
+            self.kind,
+            self.title,
+            tags,
+            self.tag_count + 1,
+            self.revision,
+        ))
+    }
+
+    /// Returns a new immutable [`ContentRecord`] at `revision`.
+    #[must_use]
+    pub const fn with_revision(&self, revision: u32) -> Self {
+        Self::from_parts(
+            self.hash,
+            self.kind,
+            self.title,
+            self.tags,
+            self.tag_count,
+            revision,
+        )
+    }
+
+    /// Content-addressed SHA-256 root hash of the object.
+    #[must_use]
+    pub const fn hash(&self) -> ContentHash {
+        self.hash
+    }
+
+    /// Semantic object category.
+    #[must_use]
+    pub const fn kind(&self) -> ContentKind {
+        self.kind
+    }
+
+    /// Display title.
+    #[must_use]
+    pub const fn title(&self) -> &ContentTitle {
+        &self.title
+    }
+
+    /// Monotonic revision number.
+    #[must_use]
+    pub const fn revision(&self) -> u32 {
+        self.revision
+    }
+
+    /// Iterates over attached discovery tags.
+    pub fn tags(&self) -> impl Iterator<Item = ContentTag> + '_ {
+        self.tags[..self.tag_count].iter().flatten().copied()
+    }
+}
+
+/// Deterministic, zero-heap local catalog mapping content hashes to searchable metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContentCatalog<const MAX_RECORDS: usize = DEFAULT_MAX_CATALOG_RECORDS> {
+    records: [Option<ContentRecord>; MAX_RECORDS],
+    len: usize,
+}
+
+impl<const MAX_RECORDS: usize> ContentCatalog<MAX_RECORDS> {
+    /// Code-free primary constructor from pre-validated records.
+    #[must_use]
+    pub const fn from_parts(records: [Option<ContentRecord>; MAX_RECORDS], len: usize) -> Self {
+        Self { records, len }
+    }
+
+    /// Secondary constructor creating an empty catalog.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self::from_parts([None; MAX_RECORDS], 0)
+    }
+
+    /// Number of indexed records.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns `true` when the catalog is empty.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Iterates over indexed [`ContentRecord`]s.
+    pub fn records(&self) -> impl Iterator<Item = &ContentRecord> {
+        self.records[..self.len].iter().flatten()
+    }
+
+    /// Looks up a record by [`ContentHash`].
+    #[must_use]
+    pub fn get(&self, hash: ContentHash) -> Option<&ContentRecord> {
+        self.records().find(|r| r.hash() == hash)
+    }
+
+    /// Inserts or replaces a record by [`ContentHash`], returning an updated immutable catalog.
+    pub fn with_record(&self, record: ContentRecord) -> Result<Self, CatalogFault> {
+        let mut next = self.records;
+        for slot in next[..self.len].iter_mut() {
+            if matches!(slot, Some(existing) if existing.hash() == record.hash()) {
+                *slot = Some(record);
+                return Ok(Self::from_parts(next, self.len));
+            }
+        }
+        if self.len >= MAX_RECORDS {
+            return Err(CatalogFault::CatalogFull);
+        }
+        next[self.len] = Some(record);
+        Ok(Self::from_parts(next, self.len + 1))
+    }
+
+    /// Removes a record by [`ContentHash`], returning `(updated_catalog, existed)`.
+    #[must_use]
+    pub fn without_record(&self, hash: ContentHash) -> (Self, bool) {
+        let mut next = [None; MAX_RECORDS];
+        let mut count = 0usize;
+        let mut removed = false;
+        for existing in self.records() {
+            if existing.hash() == hash {
+                removed = true;
+                continue;
+            }
+            next[count] = Some(*existing);
+            count += 1;
+        }
+        (Self::from_parts(next, count), removed)
+    }
+
+    /// Exact encoded byte length of this catalog.
+    #[must_use]
+    pub fn encoded_len(&self) -> usize {
+        let mut total = CATALOG_HEADER_LEN;
+        for rec in self.records() {
+            total += 32 + 1 + 1 + rec.title().as_str().len() + 1 + 4;
+            for tag in rec.tags() {
+                total += 1 + tag.as_str().len();
+            }
+        }
+        total
+    }
+
+    /// Deterministically serializes this catalog into `out`.
+    pub fn encode(&self, out: &mut [u8]) -> Result<usize, CatalogFault> {
+        let required = self.encoded_len();
+        if out.len() < required {
+            return Err(CatalogFault::BufferTooSmall {
+                required,
+                provided: out.len(),
+            });
+        }
+        out[0..8].copy_from_slice(&CATALOG_MAGIC);
+        out[8..10].copy_from_slice(&CATALOG_FORMAT_VERSION.to_le_bytes());
+        out[10..12].copy_from_slice(&(self.len as u16).to_le_bytes());
+
+        let mut cursor = CATALOG_HEADER_LEN;
+        for rec in self.records() {
+            out[cursor..cursor + 32].copy_from_slice(rec.hash().as_bytes());
+            cursor += 32;
+            out[cursor] = rec.kind().to_tag();
+            cursor += 1;
+            let title_bytes = rec.title().as_str().as_bytes();
+            out[cursor] = title_bytes.len() as u8;
+            cursor += 1;
+            out[cursor..cursor + title_bytes.len()].copy_from_slice(title_bytes);
+            cursor += title_bytes.len();
+            out[cursor] = rec.tag_count as u8;
+            cursor += 1;
+            for tag in rec.tags() {
+                let tb = tag.as_str().as_bytes();
+                out[cursor] = tb.len() as u8;
+                cursor += 1;
+                out[cursor..cursor + tb.len()].copy_from_slice(tb);
+                cursor += tb.len();
+            }
+            out[cursor..cursor + 4].copy_from_slice(&rec.revision().to_le_bytes());
+            cursor += 4;
+        }
+        Ok(cursor)
+    }
+
+    /// Decodes a deterministically serialized [`ContentCatalog`].
+    pub fn decode(raw: &[u8]) -> Result<Self, CatalogFault> {
+        if raw.len() < CATALOG_HEADER_LEN || raw[0..8] != CATALOG_MAGIC {
+            return Err(CatalogFault::CorruptCatalog);
+        }
+        let version = u16::from_le_bytes([raw[8], raw[9]]);
+        if version != CATALOG_FORMAT_VERSION {
+            return Err(CatalogFault::CorruptCatalog);
+        }
+        let count = usize::from(u16::from_le_bytes([raw[10], raw[11]]));
+        if count > MAX_RECORDS {
+            return Err(CatalogFault::CatalogFull);
+        }
+
+        let mut catalog = Self::empty();
+        let mut cursor = CATALOG_HEADER_LEN;
+        for _ in 0..count {
+            if cursor + 34 > raw.len() {
+                return Err(CatalogFault::CorruptCatalog);
+            }
+            let hash = ContentHash::from_slice(&raw[cursor..cursor + 32])
+                .ok_or(CatalogFault::CorruptCatalog)?;
+            cursor += 32;
+            let kind = ContentKind::from_tag(raw[cursor]).ok_or(CatalogFault::CorruptCatalog)?;
+            cursor += 1;
+            let title_len = usize::from(raw[cursor]);
+            cursor += 1;
+            if cursor + title_len + 1 > raw.len() {
+                return Err(CatalogFault::CorruptCatalog);
+            }
+            let title_str = core::str::from_utf8(&raw[cursor..cursor + title_len])
+                .map_err(|_| CatalogFault::CorruptCatalog)?;
+            let title = ContentTitle::parse(title_str)?;
+            cursor += title_len;
+
+            let tag_count = usize::from(raw[cursor]);
+            cursor += 1;
+            if tag_count > MAX_RECORD_TAGS {
+                return Err(CatalogFault::TooManyTags);
+            }
+            let mut rec = ContentRecord::new(hash, kind, title);
+            for _ in 0..tag_count {
+                if cursor >= raw.len() {
+                    return Err(CatalogFault::CorruptCatalog);
+                }
+                let tlen = usize::from(raw[cursor]);
+                cursor += 1;
+                if cursor + tlen > raw.len() {
+                    return Err(CatalogFault::CorruptCatalog);
+                }
+                let tstr = core::str::from_utf8(&raw[cursor..cursor + tlen])
+                    .map_err(|_| CatalogFault::CorruptCatalog)?;
+                rec = rec.with_tag(ContentTag::parse(tstr)?)?;
+                cursor += tlen;
+            }
+            if cursor + 4 > raw.len() {
+                return Err(CatalogFault::CorruptCatalog);
+            }
+            let rev = u32::from_le_bytes([
+                raw[cursor],
+                raw[cursor + 1],
+                raw[cursor + 2],
+                raw[cursor + 3],
+            ]);
+            cursor += 4;
+            if catalog.get(hash).is_some() {
+                return Err(CatalogFault::CorruptCatalog);
+            }
+            catalog = catalog.with_record(rec.with_revision(rev))?;
+        }
+        if cursor != raw.len() {
+            return Err(CatalogFault::CorruptCatalog);
+        }
+        Ok(catalog)
+    }
+}
+
+impl<const MAX_RECORDS: usize> Default for ContentCatalog<MAX_RECORDS> {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+/// Polymorphic contract for persisting and querying a user's [`ContentCatalog`].
+pub trait ContentIndex {
+    /// Loads the current [`ContentCatalog`] snapshot.
+    fn load(&mut self) -> Result<ContentCatalog, CatalogFault>;
+
+    /// Inserts or updates a [`ContentRecord`].
+    fn upsert(&mut self, record: ContentRecord) -> Result<(), CatalogFault>;
+
+    /// Removes a record by [`ContentHash`], returning `true` if it existed.
+    fn remove(&mut self, hash: ContentHash) -> Result<bool, CatalogFault>;
+}
+
+impl<I: ContentIndex + ?Sized> ContentIndex for &mut I {
+    fn load(&mut self) -> Result<ContentCatalog, CatalogFault> {
+        (**self).load()
+    }
+
+    fn upsert(&mut self, record: ContentRecord) -> Result<(), CatalogFault> {
+        (**self).upsert(record)
+    }
+
+    fn remove(&mut self, hash: ContentHash) -> Result<bool, CatalogFault> {
+        (**self).remove(hash)
+    }
+}
+
+/// [`ContentIndex`] persisted encrypted inside a user's `badger-storage` `data/` container.
+pub struct RealmContentIndex<S> {
+    storage: S,
+    data_cap: DataCap,
+    path: ScopedPath,
+}
+
+impl<S> RealmContentIndex<S> {
+    /// Code-free primary constructor binding `storage`, a container [`DataCap`], and `path`.
+    #[must_use]
+    pub const fn with_path(storage: S, data_cap: DataCap, path: ScopedPath) -> Self {
+        Self {
+            storage,
+            data_cap,
+            path,
+        }
+    }
+
+    /// Secondary constructor using [`DEFAULT_CATALOG_PATH`].
+    pub fn new(storage: S, data_cap: DataCap) -> Result<Self, CatalogFault> {
+        let path = ScopedPath::parse(DEFAULT_CATALOG_PATH)
+            .map_err(|e| CatalogFault::Storage(StorageFault::Path(e)))?;
+        Ok(Self::with_path(storage, data_cap, path))
+    }
+
+    /// Borrows the underlying [`StorageOps`].
+    #[must_use]
+    pub const fn storage(&self) -> &S {
+        &self.storage
+    }
+}
+
+impl<S: StorageOps> ContentIndex for RealmContentIndex<S> {
+    fn load(&mut self) -> Result<ContentCatalog, CatalogFault> {
+        let mut buf = [0u8; CATALOG_MAX_ENCODED_BYTES];
+        match self.storage.read_data_entry(&self.data_cap, &self.path, &mut buf) {
+            Ok(len) => ContentCatalog::decode(&buf[..len]),
+            Err(StorageFault::Archive(ArchiveFault::EntryNotFound)) => Ok(ContentCatalog::empty()),
+            Err(err) => Err(CatalogFault::Storage(err)),
+        }
+    }
+
+    fn upsert(&mut self, record: ContentRecord) -> Result<(), CatalogFault> {
+        let current = self.load()?;
+        let updated = current.with_record(record)?;
+        let mut buf = [0u8; CATALOG_MAX_ENCODED_BYTES];
+        let len = updated.encode(&mut buf)?;
+        self.storage
+            .write_data_entry(&self.data_cap, &self.path, &buf[..len])?;
+        Ok(())
+    }
+
+    fn remove(&mut self, hash: ContentHash) -> Result<bool, CatalogFault> {
+        let current = self.load()?;
+        let (updated, existed) = current.without_record(hash);
+        if !existed {
+            return Ok(false);
+        }
+        let mut buf = [0u8; CATALOG_MAX_ENCODED_BYTES];
+        let len = updated.encode(&mut buf)?;
+        self.storage
+            .write_data_entry(&self.data_cap, &self.path, &buf[..len])?;
+        Ok(true)
+    }
+}
+
+/// Deterministic in-memory fake [`ContentIndex`] for tests.
+pub struct FkContentIndex {
+    catalog: ContentCatalog,
+}
+
+impl FkContentIndex {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            catalog: ContentCatalog::empty(),
+        }
+    }
+}
+
+impl Default for FkContentIndex {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ContentIndex for FkContentIndex {
+    fn load(&mut self) -> Result<ContentCatalog, CatalogFault> {
+        Ok(self.catalog.clone())
+    }
+
+    fn upsert(&mut self, record: ContentRecord) -> Result<(), CatalogFault> {
+        self.catalog = self.catalog.with_record(record)?;
+        Ok(())
+    }
+
+    fn remove(&mut self, hash: ContentHash) -> Result<bool, CatalogFault> {
+        let (next, existed) = self.catalog.without_record(hash);
+        self.catalog = next;
+        Ok(existed)
+    }
+}
+
+/// Decorator caching [`ContentCatalog`] reads/writes in RAM to avoid repeated AEAD decrypts.
+pub struct CachedContentIndex<I> {
+    inner: I,
+    cached: Option<ContentCatalog>,
+    loads: u64,
+    cache_hits: u64,
+}
+
+impl<I> CachedContentIndex<I> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(inner: I) -> Self {
+        Self {
+            inner,
+            cached: None,
+            loads: 0,
+            cache_hits: 0,
+        }
+    }
+
+    /// Borrows the wrapped index.
+    #[must_use]
+    pub const fn inner(&self) -> &I {
+        &self.inner
+    }
+
+    /// Total backend loads triggered.
+    #[must_use]
+    pub const fn loads(&self) -> u64 {
+        self.loads
+    }
+
+    /// Total cache hits served from RAM.
+    #[must_use]
+    pub const fn cache_hits(&self) -> u64 {
+        self.cache_hits
+    }
+}
+
+impl<I: ContentIndex> ContentIndex for CachedContentIndex<I> {
+    fn load(&mut self) -> Result<ContentCatalog, CatalogFault> {
+        if let Some(ref cat) = self.cached {
+            self.cache_hits += 1;
+            return Ok(cat.clone());
+        }
+        self.loads += 1;
+        let cat = self.inner.load()?;
+        self.cached = Some(cat.clone());
+        Ok(cat)
+    }
+
+    fn upsert(&mut self, record: ContentRecord) -> Result<(), CatalogFault> {
+        self.inner.upsert(record)?;
+        let current = match self.cached.take() {
+            Some(c) => c,
+            None => self.inner.load()?,
+        };
+        self.cached = Some(current.with_record(record)?);
+        Ok(())
+    }
+
+    fn remove(&mut self, hash: ContentHash) -> Result<bool, CatalogFault> {
+        let existed = self.inner.remove(hash)?;
+        if let Some(cat) = self.cached.take() {
+            let (next, _) = cat.without_record(hash);
+            self.cached = Some(next);
+        }
+        Ok(existed)
+    }
+}
+
+/// Decorator enforcing read-only access on any [`ContentIndex`].
+pub struct ReadOnlyContentIndex<I> {
+    inner: I,
+}
+
+impl<I> ReadOnlyContentIndex<I> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(inner: I) -> Self {
+        Self { inner }
+    }
+
+    /// Borrows the wrapped index.
+    #[must_use]
+    pub const fn inner(&self) -> &I {
+        &self.inner
+    }
+}
+
+impl<I: ContentIndex> ContentIndex for ReadOnlyContentIndex<I> {
+    fn load(&mut self) -> Result<ContentCatalog, CatalogFault> {
+        self.inner.load()
+    }
+
+    fn upsert(&mut self, _record: ContentRecord) -> Result<(), CatalogFault> {
+        Err(CatalogFault::ReadOnly)
+    }
+
+    fn remove(&mut self, _hash: ContentHash) -> Result<bool, CatalogFault> {
+        Err(CatalogFault::ReadOnly)
+    }
+}
+
+/// Immutable audit event emitted by [`AuditedContentIndex`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CatalogAuditEvent {
+    /// Loaded the content catalog.
+    Load(usize),
+    /// Indexed or updated a content record.
+    Upsert(ContentHash),
+    /// Removed a content record.
+    Remove(ContentHash, bool),
+}
+
+/// Ring log specialization for [`CatalogAuditEvent`].
+pub type RingCatalogLog<const CAP: usize = DEFAULT_CATALOG_AUDIT_CAP> =
+    RingAuditLog<CatalogAuditEvent, CAP>;
+
+/// Decorator auditing [`ContentIndex`] operations into an [`AuditSink<CatalogAuditEvent>`].
+pub struct AuditedContentIndex<I, L> {
+    inner: I,
+    log: L,
+}
+
+impl<I, L> AuditedContentIndex<I, L> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(inner: I, log: L) -> Self {
+        Self { inner, log }
+    }
+
+    /// Borrows the wrapped index.
+    #[must_use]
+    pub const fn inner(&self) -> &I {
+        &self.inner
+    }
+
+    /// Borrows the audit log.
+    #[must_use]
+    pub const fn log(&self) -> &L {
+        &self.log
+    }
+}
+
+impl<I: ContentIndex, L: AuditSink<CatalogAuditEvent>> ContentIndex for AuditedContentIndex<I, L> {
+    fn load(&mut self) -> Result<ContentCatalog, CatalogFault> {
+        let cat = self.inner.load()?;
+        self.log.record(CatalogAuditEvent::Load(cat.len()));
+        Ok(cat)
+    }
+
+    fn upsert(&mut self, record: ContentRecord) -> Result<(), CatalogFault> {
+        self.inner.upsert(record)?;
+        self.log
+            .record(CatalogAuditEvent::Upsert(record.hash()));
+        Ok(())
+    }
+
+    fn remove(&mut self, hash: ContentHash) -> Result<bool, CatalogFault> {
+        let existed = self.inner.remove(hash)?;
+        self.log.record(CatalogAuditEvent::Remove(hash, existed));
+        Ok(existed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use badger_store::{FkRamDisk, LogStore};
+
+    use super::*;
+    use crate::container::ContainerArchive;
+    use crate::crypto::{ChaCha20Poly1305, RealmKey};
+    use crate::path::{AppId, RealmId};
+    use crate::quota::QuotaLimit;
+    use crate::service::StorageService;
+
+    #[test]
+    fn content_catalog_persists_encrypted_in_realm_and_vanishes_on_crypto_shred() {
+        let disk = FkRamDisk::<128>::new();
+        let store = LogStore::<_, 128, 32, 16, 4>::format(disk, 8).unwrap();
+        let (mut storage, owner) =
+            StorageService::<_, _, 4, 8, 8, 8, 1024, 1600>::bootstrap(store, ChaCha20Poly1305::new(), 77);
+        let realm = RealmId::new(1).unwrap();
+        let app = AppId::new(11).unwrap();
+        storage
+            .create_realm(&owner, realm, QuotaLimit::new(4096, 32))
+            .unwrap();
+        let rcap = storage
+            .unlock_realm(realm, RealmKey::from_bytes([0x42; 32]).unwrap())
+            .unwrap();
+        let mut bundle = ContainerArchive::<8, 1024>::new();
+        bundle
+            .put(ScopedPath::parse("bin/app.elf").unwrap(), b"ELF")
+            .unwrap();
+        let receipt = storage
+            .install_package(&rcap, app, 1, &bundle, QuotaLimit::new(2048, 16))
+            .unwrap();
+
+        let rec = ContentRecord::new(
+            ContentHash::of(b"steuer-sheet"),
+            ContentKind::Spreadsheet,
+            ContentTitle::parse("Steuer 2026").unwrap(),
+        )
+        .with_tag(ContentTag::parse("Finanzen").unwrap())
+        .unwrap()
+        .with_tag(ContentTag::parse("2026").unwrap())
+        .unwrap();
+
+        {
+            let realm_idx = RealmContentIndex::new(&mut storage, receipt.data_cap()).unwrap();
+            let cached = CachedContentIndex::new(realm_idx);
+            let mut audited = AuditedContentIndex::new(cached, RingCatalogLog::<8>::new());
+
+            audited.upsert(rec).unwrap();
+            let loaded = audited.load().unwrap();
+            assert_eq!(loaded.len(), 1);
+            assert_eq!(loaded.get(rec.hash()).unwrap().title().as_str(), "Steuer 2026");
+            assert_eq!(audited.inner().cache_hits(), 1);
+            assert_eq!(audited.log().total(), 2);
+        }
+
+        storage.crypto_shred_realm(rcap).unwrap();
+        let mut ro_check = RealmContentIndex::new(&mut storage, receipt.data_cap()).unwrap();
+        assert!(ro_check.load().is_err());
+    }
+
+    #[test]
+    fn readonly_content_index_decorator_blocks_mutations() {
+        let mut fk = FkContentIndex::new();
+        let rec = ContentRecord::new(
+            ContentHash::of(b"note"),
+            ContentKind::Note,
+            ContentTitle::parse("Einkaufsliste").unwrap(),
+        );
+        fk.upsert(rec).unwrap();
+
+        let mut ro = ReadOnlyContentIndex::new(fk);
+        assert_eq!(ro.load().unwrap().len(), 1);
+        assert_eq!(ro.upsert(rec), Err(CatalogFault::ReadOnly));
+        assert_eq!(ro.remove(rec.hash()), Err(CatalogFault::ReadOnly));
+    }
+}

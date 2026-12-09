@@ -22,7 +22,7 @@ use core::fmt::{self, Write};
 
 use badger_abi::TaskStatus;
 use badger_intent::{
-    FkWebSearchBroker, IntentEngine, IntentKind, IntentResolver, OpenTaskRef,
+    ContentKind, FkWebSearchBroker, IntentEngine, IntentKind, IntentResolver, OpenTaskRef,
     OpenTaskSwitchResolver, ProfileFault, ProfileVault, ProposalList, ResolvedAction,
     SuggestionList, WebSearchBroker, WebSearchResults,
 };
@@ -449,6 +449,24 @@ impl<B: WebSearchBroker> DesktopShell<B> {
             }
             ResolvedAction::BuiltIn(intent) | ResolvedAction::LaunchApp { intent, .. } => {
                 self.execute_intent(intent);
+            }
+            ResolvedAction::OpenContent { hash, kind, title } => {
+                let task_kind = match kind {
+                    ContentKind::Spreadsheet => TaskKind::Spreadsheet,
+                    ContentKind::Note | ContentKind::Document => TaskKind::Note,
+                    ContentKind::Photo | ContentKind::Project => TaskKind::BackgroundJob,
+                };
+                let mut detail = InlineText::<64>::empty();
+                let _ = write_to_inline(&mut detail, format_args!("CAS {hash:?}"));
+                let _ = self.workspace.open_task(
+                    task_kind,
+                    title.as_str(),
+                    detail.as_str(),
+                    TaskStatus::Idle,
+                    true,
+                );
+                self.notice = InlineText::from_str_truncating("Opened content-addressed item");
+                self.clear_query();
             }
         }
     }

@@ -3947,4 +3947,166 @@ mod tests {
         compositor.render(&rejected_scene, &mut fb);
         assert!(!fb.pixels().iter().any(|&px| px == lime.raw()));
     }
+
+    #[test]
+    fn linux_sim_adr002_content_addressed_projects_projections_and_intent_discovery() {
+        use badger_intent::{
+            ContentSearchResolver, IntentEngine, IntentResolver, OfflineOnlyResolver,
+            ResolvedAction,
+        };
+        use badger_storage::{
+            AppId, AuditedContentIndex, AuditedContentVault, AuditedProjectPortal,
+            AuditedProjectionSink, AutoGcContentVault, CachedContentIndex, CachedTreeVault,
+            CapabilityGatedProjectPortal, ChaCha20Poly1305, ContainerArchive, ContentCatalog,
+            ContentIndex, ContentKind, ContentRecord, ContentTag, ContentTitle, ContentVault,
+            EntryKind, Fat32SafeProjectionSink, GitTreeObject, MaxSizeBoundedSink,
+            PortalProjectionSink, PortalProjectionSource, PrefixFilterMode, PrefixFilteringSink,
+            ProjectId, ProjectPortalRegistry, ProjectRights, ProjectTreePortal, ProjectionSource,
+            QuotaLimit, RealmContentIndex, RealmId, RealmKey, RingCatalogLog, RingContentLog,
+            RingProjectLog, RingProjectionLog, ScopedPath, StorageService, StoreContentVault,
+            SubtreeScopedPortal, VaultProjectPortal, ZipProjectionSink, ZipProjectionSource,
+        };
+        use badger_store::{FkRamDisk, LogStore};
+
+        let pid = ProjectId::new(42).unwrap();
+        let realm = RealmId::new(1).unwrap();
+        let editor = AppId::new(100).unwrap();
+        let p_cargo = ScopedPath::parse("Cargo.toml").unwrap();
+        let p_main = ScopedPath::parse("src/main.rs").unwrap();
+        let p_git_head = ScopedPath::parse(".git/HEAD").unwrap();
+
+        let mut zip_buf = [0u8; 2048];
+        let (snap_root, zip_len) = {
+            // 1. ContentVault decorator stack on LogStore: Store -> Cached -> AutoGc -> Audited
+            let disk = FkRamDisk::<64>::new();
+            let store = LogStore::<_, 64, 16, 16, 4>::format(disk, 8).unwrap();
+            let vault = AuditedContentVault::new(
+                AutoGcContentVault::new(
+                    CachedTreeVault::<_, 8>::new(StoreContentVault::new(store)),
+                    16,
+                ),
+                RingContentLog::<32>::new(),
+            );
+            let mut portal = VaultProjectPortal::create_empty(vault, pid).unwrap();
+
+            let mut registry = ProjectPortalRegistry::<4>::new();
+            let rw_cap = registry
+                .issue(pid, realm, editor, ProjectRights::ReadWrite)
+                .unwrap();
+
+            {
+                let gated = CapabilityGatedProjectPortal::new(&mut portal, &registry, rw_cap, pid);
+                let mut audited = AuditedProjectPortal::new(gated, RingProjectLog::<16>::new());
+                audited
+                    .write_file(&p_cargo, EntryKind::Blob, b"[package]\nname = \"badger-demo\"\n")
+                    .unwrap();
+                audited
+                    .write_file(&p_main, EntryKind::Executable, b"fn main() {}\n")
+                    .unwrap();
+                audited
+                    .write_file(&p_git_head, EntryKind::Blob, b"ref: refs/heads/main\n")
+                    .unwrap();
+                assert_eq!(audited.sink().total(), 3);
+            }
+
+            // Snapshot + Git tree object projection
+            let snap = portal.snapshot().unwrap();
+            let root_tree = portal.vault_mut().get_tree(snap.root_tree()).unwrap();
+            let git_tree = GitTreeObject::new(root_tree);
+            let mut git_wire = [0u8; 512];
+            let glen = git_tree.encode(&mut git_wire).unwrap();
+            assert_eq!(
+                GitTreeObject::<32>::decode(&git_wire[..glen])
+                    .unwrap()
+                    .object_id()
+                    .unwrap(),
+                git_tree.object_id().unwrap()
+            );
+
+            // Subtree-scoped portal confines a tool strictly to src/
+            {
+                let gated = CapabilityGatedProjectPortal::new(&mut portal, &registry, rw_cap, pid);
+                let mut src_only = SubtreeScopedPortal::new(gated, ScopedPath::parse("src").unwrap());
+                let mut src_entries = [None; 4];
+                let n = src_only.list_entries(&mut src_entries).unwrap();
+                assert_eq!(n, 1);
+                assert_eq!(src_entries[0].unwrap().path().as_str(), "main.rs");
+            }
+
+            // Export excluding .git/ to a real Store-mode ZIP
+            let zip_sink = ZipProjectionSink::<8>::new(&mut zip_buf);
+            let mut filtered = PrefixFilteringSink::new(zip_sink, ".git", PrefixFilterMode::Exclude);
+            PortalProjectionSource::<_, 16, 512>::new(&mut portal)
+                .drive(&mut filtered)
+                .unwrap();
+            (snap.root_tree(), filtered.inner().bytes_written())
+        };
+
+        // Re-import ZIP into a fresh Store-backed project with FAT32 + budget guards
+        {
+            let dst_disk = FkRamDisk::<64>::new();
+            let dst_store = LogStore::<_, 64, 16, 16, 4>::format(dst_disk, 8).unwrap();
+            let mut dst_portal =
+                VaultProjectPortal::create_empty(StoreContentVault::new(dst_store), pid).unwrap();
+            let sink = PortalProjectionSink::new(&mut dst_portal, true);
+            let mut guarded = AuditedProjectionSink::new(
+                Fat32SafeProjectionSink::new(MaxSizeBoundedSink::new(sink, 8, 1024)),
+                RingProjectionLog::<8>::new(),
+            );
+            assert_eq!(
+                ZipProjectionSource::new(&zip_buf[..zip_len])
+                    .drive(&mut guarded)
+                    .unwrap(),
+                2
+            );
+            assert_eq!(guarded.log().total(), 2);
+        }
+
+        // 2. Folder-free end-user discovery via encrypted RealmContentIndex + ContentSearchResolver
+        let loaded_catalog: ContentCatalog = {
+            let idx_disk = FkRamDisk::<64>::new();
+            let idx_store = LogStore::<_, 64, 16, 16, 4>::format(idx_disk, 8).unwrap();
+            let (mut svc, owner) =
+                StorageService::<_, _, 4, 8, 8, 8, 1024, 1600>::bootstrap(idx_store, ChaCha20Poly1305::new(), 99);
+            svc.create_realm(&owner, realm, QuotaLimit::new(4096, 32))
+                .unwrap();
+            let rcap = svc
+                .unlock_realm(realm, RealmKey::from_bytes([0x5A; 32]).unwrap())
+                .unwrap();
+            let mut bundle = ContainerArchive::<8, 1024>::new();
+            bundle
+                .put(ScopedPath::parse("bin/shell.elf").unwrap(), b"ELF")
+                .unwrap();
+            let receipt = svc
+                .install_package(&rcap, editor, 1, &bundle, QuotaLimit::new(2048, 16))
+                .unwrap();
+
+            let mut idx = AuditedContentIndex::new(
+                CachedContentIndex::new(RealmContentIndex::new(&mut svc, receipt.data_cap()).unwrap()),
+                RingCatalogLog::<8>::new(),
+            );
+            idx.upsert(
+                ContentRecord::new(
+                    snap_root,
+                    ContentKind::Project,
+                    ContentTitle::parse("Badger Demo").unwrap(),
+                )
+                .with_tag(ContentTag::parse("rust").unwrap())
+                .unwrap()
+                .with_tag(ContentTag::parse("github").unwrap())
+                .unwrap(),
+            )
+            .unwrap();
+            idx.load().unwrap()
+        };
+
+        let engine = IntentEngine::new();
+        let resolver = OfflineOnlyResolver::new(ContentSearchResolver::new(&engine, &loaded_catalog));
+        let proposals = resolver.resolve("github");
+        let top = proposals.top().expect("project proposal");
+        assert!(matches!(
+            top.action(),
+            ResolvedAction::OpenContent { hash, kind: ContentKind::Project, .. } if hash == snap_root
+        ));
+    }
 }

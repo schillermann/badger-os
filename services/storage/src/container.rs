@@ -213,6 +213,14 @@ impl<const MAX_ENTRIES: usize, const MAX_BYTES: usize> ContainerArchive<MAX_ENTR
         self.remove_at(idx)
     }
 
+    /// Iterates over all stored `(ScopedPath, &[u8])` entries without allocation.
+    pub fn entries(&self) -> impl Iterator<Item = (ScopedPath, &[u8])> + '_ {
+        self.entries[..self.entry_count]
+            .iter()
+            .flatten()
+            .map(|slot| (slot.path, &self.payload[slot.offset..slot.offset + slot.len]))
+    }
+
     /// Writes all stored entry paths into `out` and returns the count written.
     pub fn list(&self, out: &mut [ScopedPath]) -> Result<usize, ArchiveFault> {
         if out.len() < self.entry_count {

@@ -89,3 +89,4 @@ Let apps describe *what* to show instead of drawing pixels, and bring the compos
 
 - [x] **ADR-001:** Declarative zero-heap UI trees (`UiTree`) rendered by the trusted compositor, with capability-gated `MediaSurface` for video/camera/3D apps (`ui=media` in `IntentManifest`)
 - [x] QEMU graphical bring-up: `drivers/virtio-gpu` (dirty-rect scanout) + `drivers/virtio-input` (semantic input events) on `adapter-aarch64`
+- [x] **ADR-002:** Content-addressed `PathTree` storage, Git-compatible `ProjectTreePortal`s, ZIP/FAT32/archive projections, and tag-indexed `badger-intent` discovery (`ContentSearchResolver`)

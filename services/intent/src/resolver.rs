@@ -8,6 +8,8 @@
 
 use core::fmt::{self, Write as _};
 
+use badger_storage::{ContentCatalog, ContentHash, ContentKind, ContentRecord, DEFAULT_MAX_CATALOG_RECORDS};
+
 use crate::web::FixedStr;
 use crate::{
     match_weight, score_to_confidence, tokenize_query, IntentEngine, IntentKind,
@@ -188,6 +190,15 @@ pub enum ResolvedAction {
         /// Display label declared by the app's manifest.
         label: FixedStr<MAX_PROPOSAL_TITLE_BYTES>,
     },
+    /// Open a content-addressed object or project found by title/tags (no folder paths).
+    OpenContent {
+        /// SHA-256 content address of the object or project root.
+        hash: ContentHash,
+        /// Semantic object kind (`Note`, `Spreadsheet`, `Photo`, `Project`, `Document`).
+        kind: ContentKind,
+        /// Display title of the indexed object.
+        title: FixedStr<MAX_PROPOSAL_TITLE_BYTES>,
+    },
 }
 
 impl ResolvedAction {
@@ -198,6 +209,7 @@ impl ResolvedAction {
             Self::BuiltIn(kind) => kind.category(),
             Self::SwitchTask { .. } => "Open Task",
             Self::LaunchApp { .. } => "Installed App",
+            Self::OpenContent { kind, .. } => kind.label(),
         }
     }
 
@@ -220,6 +232,11 @@ impl ResolvedAction {
             Self::LaunchApp { label, .. } => {
                 let mut writer = FixedWriter::<MAX_PROPOSAL_LABEL_BYTES>::new();
                 let _ = write!(writer, "Launch: {}", label.as_str());
+                writer.finish()
+            }
+            Self::OpenContent { title, .. } => {
+                let mut writer = FixedWriter::<MAX_PROPOSAL_LABEL_BYTES>::new();
+                let _ = write!(writer, "Open: {}", title.as_str());
                 writer.finish()
             }
         }
@@ -552,44 +569,149 @@ impl<R: IntentResolver, const MAX_ENTRIES: usize> IntentResolver
             return base;
         }
 
-        sort_proposals_desc(&mut manifest_hits[..hit_len]);
-
-        // Merge manifest hits and non-web base proposals by score, keeping WebSearch at the end.
-        let mut combined = [None; MAX_SUGGESTIONS * 2];
-        let mut combined_len = 0usize;
-        let mut web_fallback = None;
-
-        for item in manifest_hits[..hit_len].iter().flatten() {
-            if combined_len < combined.len() {
-                combined[combined_len] = Some(*item);
-                combined_len += 1;
-            }
-        }
-        for item in base.iter() {
-            if item.is_web() {
-                web_fallback = Some(item);
-            } else if combined_len < combined.len() {
-                combined[combined_len] = Some(item);
-                combined_len += 1;
-            }
-        }
-
-        sort_proposals_desc(&mut combined[..combined_len]);
-
-        let mut out = ProposalList::empty();
-        let non_web_limit = if web_fallback.is_some() {
-            MAX_SUGGESTIONS.saturating_sub(1)
-        } else {
-            MAX_SUGGESTIONS
-        };
-        for item in combined[..combined_len].iter().flatten().take(non_web_limit) {
-            out.push(*item);
-        }
-        if let Some(web) = web_fallback {
-            out.push(web);
-        }
-        out
+        merge_ranked_proposals(&mut manifest_hits[..hit_len], base)
     }
+}
+
+/// [`IntentResolver`] decorator surfacing content-addressed objects (notes, sheets, photos,
+/// Git projects) indexed by title and tags in [`ContentCatalog`] — zero folder paths (ADR-002).
+#[derive(Debug)]
+pub struct ContentSearchResolver<'a, R, const MAX_RECORDS: usize = DEFAULT_MAX_CATALOG_RECORDS> {
+    origin: R,
+    catalog: &'a ContentCatalog<MAX_RECORDS>,
+}
+
+impl<'a, R, const MAX_RECORDS: usize> ContentSearchResolver<'a, R, MAX_RECORDS> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: R, catalog: &'a ContentCatalog<MAX_RECORDS>) -> Self {
+        Self { origin, catalog }
+    }
+
+    /// Borrows the wrapped [`IntentResolver`].
+    #[must_use]
+    pub const fn origin(&self) -> &R {
+        &self.origin
+    }
+
+    /// Borrows the underlying [`ContentCatalog`].
+    #[must_use]
+    pub const fn catalog(&self) -> &ContentCatalog<MAX_RECORDS> {
+        self.catalog
+    }
+}
+
+impl<R: IntentResolver, const MAX_RECORDS: usize> IntentResolver
+    for ContentSearchResolver<'_, R, MAX_RECORDS>
+{
+    fn resolve(&self, query: &str) -> ProposalList {
+        let trimmed = query.trim();
+        let base = self.origin.resolve(query);
+        if trimmed.is_empty() || self.catalog.is_empty() {
+            return base;
+        }
+
+        let query_tokens = tokenize_query(trimmed);
+        let mut hits = [None; MAX_RECORDS];
+        let mut hit_len = 0usize;
+
+        for record in self.catalog.records() {
+            let score = score_content_record(record, &query_tokens);
+            let conf = score_to_confidence(score);
+            if conf >= CONFIDENCE_THRESHOLD && hit_len < hits.len() {
+                hits[hit_len] = Some(RankedProposal::new(
+                    ResolvedAction::OpenContent {
+                        hash: record.hash(),
+                        kind: record.kind(),
+                        title: FixedStr::from_str_truncating(record.title().as_str()),
+                    },
+                    conf,
+                    score,
+                ));
+                hit_len += 1;
+            }
+        }
+
+        if hit_len == 0 {
+            return base;
+        }
+        merge_ranked_proposals(&mut hits[..hit_len], base)
+    }
+}
+
+fn merge_ranked_proposals(hits: &mut [Option<RankedProposal>], base: ProposalList) -> ProposalList {
+    sort_proposals_desc(hits);
+
+    let mut combined = [None; MAX_SUGGESTIONS * 2];
+    let mut combined_len = 0usize;
+    let mut web_fallback = None;
+
+    for item in hits.iter().flatten() {
+        if combined_len < combined.len() {
+            combined[combined_len] = Some(*item);
+            combined_len += 1;
+        }
+    }
+    for item in base.iter() {
+        if item.is_web() {
+            web_fallback = Some(item);
+        } else if combined_len < combined.len() {
+            combined[combined_len] = Some(item);
+            combined_len += 1;
+        }
+    }
+
+    sort_proposals_desc(&mut combined[..combined_len]);
+
+    let mut out = ProposalList::empty();
+    let non_web_limit = if web_fallback.is_some() {
+        MAX_SUGGESTIONS.saturating_sub(1)
+    } else {
+        MAX_SUGGESTIONS
+    };
+    for item in combined[..combined_len].iter().flatten().take(non_web_limit) {
+        out.push(*item);
+    }
+    if let Some(web) = web_fallback {
+        out.push(web);
+    }
+    out
+}
+
+fn score_content_record(record: &ContentRecord, query_tokens: &crate::TokenList) -> u32 {
+    if query_tokens.len() == 0 {
+        return 0;
+    }
+
+    let title_tokens = tokenize_query(record.title().as_str());
+    let kind_tokens = tokenize_query(record.kind().label());
+    let mut evidence = 0u32;
+    let mut matched = 0u32;
+
+    for qtok in query_tokens.iter() {
+        let mut best = 0u32;
+        for ttok in title_tokens.iter() {
+            best = best.max(match_weight(qtok, ttok, 90));
+        }
+        for tag in record.tags() {
+            for tag_tok in tokenize_query(tag.as_str()).iter() {
+                best = best.max(match_weight(qtok, tag_tok, 86));
+            }
+        }
+        for ktok in kind_tokens.iter() {
+            best = best.max(match_weight(qtok, ktok, 64));
+        }
+        if best > 0 {
+            evidence = evidence.saturating_add(best);
+            matched += 1;
+        }
+    }
+
+    if matched == 0 {
+        return 0;
+    }
+    let coverage = (matched * 16) / (query_tokens.len() as u32);
+    evidence.saturating_add(coverage)
 }
 
 /// [`IntentResolver`] decorator enforcing strict air-gapped / `Offline` policy by filtering
@@ -821,5 +943,59 @@ mod tests {
         // 3. OfflineOnlyResolver strips WebSearch completely
         let web_query = offline.resolve("Rezept Pfannkuchen");
         assert!(web_query.iter().all(|p| !p.is_web()));
+    }
+
+    #[test]
+    fn content_search_resolver_discovers_objects_by_tag_or_title_without_folders() {
+        use badger_storage::{ContentHash, ContentKind, ContentRecord, ContentTag, ContentTitle};
+
+        let engine = IntentEngine::new();
+        let mut catalog = ContentCatalog::<8>::empty();
+        let sheet_hash = ContentHash::of(b"steuer-2026");
+        let repo_hash = ContentHash::of(b"badger-os-tree");
+
+        catalog = catalog
+            .with_record(
+                ContentRecord::new(
+                    sheet_hash,
+                    ContentKind::Spreadsheet,
+                    ContentTitle::parse("Steuer 2026").unwrap(),
+                )
+                .with_tag(ContentTag::parse("finanzen").unwrap())
+                .unwrap(),
+            )
+            .unwrap();
+        catalog = catalog
+            .with_record(
+                ContentRecord::new(
+                    repo_hash,
+                    ContentKind::Project,
+                    ContentTitle::parse("Badger Kernel").unwrap(),
+                )
+                .with_tag(ContentTag::parse("github").unwrap())
+                .unwrap()
+                .with_tag(ContentTag::parse("rust").unwrap())
+                .unwrap(),
+            )
+            .unwrap();
+
+        let resolver = ContentSearchResolver::new(&engine, &catalog);
+
+        // Tag-based discovery ("finanzen") without knowing any folder path
+        let by_tag = resolver.resolve("finanzen");
+        let top_tag = by_tag.top().unwrap();
+        assert!(matches!(
+            top_tag.action(),
+            ResolvedAction::OpenContent { hash, kind: ContentKind::Spreadsheet, .. } if hash == sheet_hash
+        ));
+        assert_eq!(top_tag.label_text().as_str(), "Open: Steuer 2026");
+        assert_eq!(top_tag.category(), "Spreadsheet");
+
+        // Typo-tolerant title/tag discovery ("githb") finds the Git-compatible project
+        let by_typo = resolver.resolve("githb");
+        assert!(matches!(
+            by_typo.top().unwrap().action(),
+            ResolvedAction::OpenContent { hash, kind: ContentKind::Project, .. } if hash == repo_hash
+        ));
     }
 }

@@ -22,6 +22,7 @@ pub mod web;
 
 use core::fmt;
 
+pub use badger_storage::ContentKind;
 pub use profile_store::{
     AuditedProfileVault, CachedProfileVault, FkProfileVault, ProfileAuditEvent, ProfileAuditSink,
     ProfileFault, ProfileVault, ReadOnlyProfileVault, RealmProfileVault, RingProfileLog,
@@ -29,9 +30,9 @@ pub use profile_store::{
     PROFILE_MAX_ENCODED_BYTES,
 };
 pub use resolver::{
-    IntentResolver, ManifestIntentEntry, ManifestIntentResolver, OfflineOnlyResolver, OpenTaskRef,
-    OpenTaskSwitchResolver, ProposalList, RankedProposal, ResolvedAction,
-    DEFAULT_MAX_MANIFEST_ENTRIES, DEFAULT_MAX_OPEN_TASKS, MAX_ENTRY_SEEDS,
+    ContentSearchResolver, IntentResolver, ManifestIntentEntry, ManifestIntentResolver,
+    OfflineOnlyResolver, OpenTaskRef, OpenTaskSwitchResolver, ProposalList, RankedProposal,
+    ResolvedAction, DEFAULT_MAX_MANIFEST_ENTRIES, DEFAULT_MAX_OPEN_TASKS, MAX_ENTRY_SEEDS,
     MAX_PROPOSAL_LABEL_BYTES, MAX_PROPOSAL_TITLE_BYTES,
 };
 pub use web::{

@@ -15,13 +15,26 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod catalog;
 pub mod container;
 pub mod crypto;
 pub mod path;
 pub mod portal;
+pub mod project;
+pub mod projection;
 pub mod quota;
 pub mod service;
+pub mod tree;
 
+pub use badger_store::ContentHash;
+pub use catalog::{
+    AuditedContentIndex, CachedContentIndex, CatalogAuditEvent, CatalogFault, ContentCatalog,
+    ContentIndex, ContentKind, ContentRecord, ContentTag, ContentTitle, FkContentIndex,
+    ReadOnlyContentIndex, RealmContentIndex, RingCatalogLog, CATALOG_FORMAT_VERSION,
+    CATALOG_HEADER_LEN, CATALOG_MAGIC, CATALOG_MAX_ENCODED_BYTES, DEFAULT_CATALOG_AUDIT_CAP,
+    DEFAULT_CATALOG_PATH, DEFAULT_MAX_CATALOG_RECORDS, MAX_CONTENT_TAG_LEN, MAX_CONTENT_TITLE_LEN,
+    MAX_RECORD_TAGS,
+};
 pub use container::{
     ArchiveFault, ContainerArchive, ARCHIVE_HEADER_LEN, ARCHIVE_MAGIC, DEFAULT_MAX_ARCHIVE_BYTES,
     DEFAULT_MAX_ENTRIES, ENTRY_FRAMING_LEN,
@@ -32,9 +45,29 @@ pub use crypto::{
 };
 pub use path::{root_id_for, AppId, ContainerSpace, PathFault, RealmId, ScopedPath, MAX_PATH_LEN};
 pub use portal::{PortalCap, PortalFault, PortalId, PortalRegistry, PortalRights, PortalTarget};
+pub use project::{
+    AuditedProjectPortal, CapabilityGatedProjectPortal, FkProjectPortal, ProjectAuditEvent,
+    ProjectCap, ProjectFault, ProjectGate, ProjectId, ProjectPortalRegistry, ProjectRights,
+    ProjectSnapshot, ProjectTreePortal, ProjectedEntry, RingProjectLog, SubtreeScopedPortal,
+    VaultProjectPortal, DEFAULT_MAX_PROJECTS, DEFAULT_PROJECT_AUDIT_CAP, MAX_PROJECT_DEPTH,
+};
+pub use projection::{
+    crc32_ieee, ArchiveProjectionSink, ArchiveProjectionSource, AuditedProjectionSink,
+    Fat32SafeProjectionSink, FkVolume, MaxSizeBoundedSink, PortalProjectionSink,
+    PortalProjectionSource, PrefixFilterMode, PrefixFilteringSink, ProjectionAuditEvent,
+    ProjectionFault, ProjectionSink, ProjectionSource, RingProjectionLog, ZipProjectionSink,
+    ZipProjectionSource, DEFAULT_PROJECTION_AUDIT_CAP, DEFAULT_ZIP_MAX_ENTRIES,
+};
 pub use quota::{QuotaFault, QuotaLedger, QuotaLimit, QuotaUsage};
 pub use service::{
     AccessMode, BundleCap, CountedStorage, DataCap, InstallReceipt, OwnerAdminCap, RealmCap,
     StorageFault, StorageOps, StorageService, DEFAULT_BUF_CAP, DEFAULT_MAX_APPS,
     DEFAULT_MAX_PORTALS, DEFAULT_MAX_REALMS,
+};
+pub use tree::{
+    AuditSink, AuditedContentVault, AutoGcContentVault, CachedTreeVault, ContentAuditEvent,
+    ContentVault, EntryKind, EntryName, FkContentVault, GitTreeObject, PathTree,
+    ReadOnlyContentVault, RingAuditLog, RingContentLog, StoreContentVault, TreeEntry, TreeFault,
+    DEFAULT_CONTENT_AUDIT_CAP, DEFAULT_MAX_TREE_ENTRIES, DEFAULT_TREE_WIRE_BYTES,
+    MAX_ENTRY_NAME_LEN, TREE_ENTRY_WIRE_OVERHEAD, TREE_HEADER_LEN, TREE_MAGIC,
 };

@@ -8,7 +8,7 @@ Short, binding records of architectural decisions, including the **rejected** al
 | ADR | Title | Status | Date |
 | :-- | :-- | :-- | :-- |
 | [001](#adr-001-hybrid-ui-model--declarative-ui-trees-by-default-capability-gated-mediasurface) | Hybrid UI model: declarative UI trees + capability-gated `MediaSurface` | **Implemented** (2026-12-09) | 2026-12-08 |
-| [002](#adr-002-content-addressed-storage-with-path-tree-projections-git-compatible) | Content-addressed storage with path-tree projections (Git-compatible) | **Accepted** | 2026-12-08 |
+| [002](#adr-002-content-addressed-storage-with-path-tree-projections-git-compatible) | Content-addressed storage with path-tree projections (Git-compatible) | **Implemented** (2026-12-09) | 2026-12-08 |
 | [003](#adr-003-reject-verifiable-bytecode-capability-modules-keep-native-rust-elf) | Reject verifiable bytecode modules (keep native Rust ELF) | **Rejected** | 2026-12-08 |
 | [004](#adr-004-reject-orthogonal-persistence-keep-explicit-lifecycle--saving) | Reject orthogonal persistence (keep explicit lifecycle & saving) | **Rejected** | 2026-12-08 |
 | [005](#adr-005-separate-headless-cli--desktop-profiles-app-owned-intent-output--follow-ups) | Separate Headless CLI & Desktop profiles; app-owned intent output & follow-ups | **Accepted** | 2026-12-09 |
@@ -62,7 +62,7 @@ X11/Wayland-style designs hand every app a pixel buffer, forcing each app to shi
 
 ## ADR-002: Content-addressed storage with path-tree projections (Git-compatible)
 
-**Status:** Accepted (later phase; not scheduled yet).
+**Status:** Implemented (2026-12-09).
 
 ### Context
 Hierarchical paths (`/home/user/Documents/final_v2.xlsx`) are hard for beginners, enable path-traversal bugs, and invite ambient filesystem authority. However, developers must keep working with Git/GitHub, `cargo`, editors, USB sticks (FAT32), and ZIP files, all of which expect named directory trees.
@@ -80,6 +80,14 @@ Hierarchical paths (`/home/user/Documents/final_v2.xlsx`) are hard for beginners
 - ➕ Integrity, dedup, snapshots/time travel, no `../` escapes, fine-grained object capabilities.
 - ➖ Needs a solid local search index, transparent GC, and projection layers for the outside world.
 - Building blocks already present: `ScopedPath` (rejects `..`/absolute paths) and `ContainerArchive` (path → bytes) in `services/storage`.
+
+### As implemented
+| Piece | Where | Notes |
+| :-- | :-- | :-- |
+| Content trees & Git framing | [`tree.rs`](../services/storage/src/tree.rs) | Immutable `EntryName`, `EntryKind` (`Blob`/`Executable`/`Tree`), `TreeEntry` (Git canonical `cmp_git`), `PathTree`, `GitTreeObject` (`"tree <len>\0..."` SHA-256 object format), `ContentVault` (`StoreContentVault`, `FkContentVault`), decorators `ReadOnlyContentVault`, `CachedTreeVault`, `AutoGcContentVault`, `AuditedContentVault` + generic `AuditSink`/`RingAuditLog`. |
+| Project portals & time travel | [`project.rs`](../services/storage/src/project.rs) | `ProjectId`, `ProjectRights`, `ProjectCap`, `ProjectSnapshot`, `ProjectPortalRegistry` (`ProjectGate`), `ProjectTreePortal` (`VaultProjectPortal`, `FkProjectPortal`), decorators `CapabilityGatedProjectPortal`, `SubtreeScopedPortal` (confines a tool to e.g. `src/`), `AuditedProjectPortal`. |
+| Import/export projections | [`projection.rs`](../services/storage/src/projection.rs) | `ProjectionSource` / `ProjectionSink` contracts, `PortalProjectionSource/Sink`, `ArchiveProjectionSource/Sink`, Store-mode PKZIP with IEEE CRC-32 (`ZipProjectionSource/Sink` blocking Zip-Slip), `FkVolume`, decorators `Fat32SafeProjectionSink`, `MaxSizeBoundedSink`, `PrefixFilteringSink`, `AuditedProjectionSink`. |
+| Tag/intent index & search | [`catalog.rs`](../services/storage/src/catalog.rs), [`resolver.rs`](../services/intent/src/resolver.rs) | `ContentCatalog` (`RealmContentIndex` encrypted in user realms, `FkContentIndex`, `CachedContentIndex`, `ReadOnlyContentIndex`, `AuditedContentIndex`), `ResolvedAction::OpenContent`, and `ContentSearchResolver` decorator for folder-free discovery via `badger-intent` (`desktop-shell` integrated). |
 
 ---
 
