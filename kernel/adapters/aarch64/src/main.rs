@@ -6,6 +6,7 @@
 mod boot;
 mod context;
 mod cpu;
+mod desktop;
 mod fdt;
 mod gic;
 mod init;
@@ -34,6 +35,7 @@ use crate::boot::{
 };
 use crate::context::UnarmedEl0Bank;
 use crate::cpu::Aarch64Cpu;
+use crate::desktop::VerifiedDesktop;
 use crate::fdt::{BootFdt, PanicUartSlot};
 use crate::gic::UnarmedGicV2;
 use crate::init::VerifiedInit;
@@ -224,7 +226,7 @@ pub extern "C" fn kernel_main(dtb_phys: u64) -> ! {
             "Badger OS - AArch64 Microkernel",
             ShellKernel::new(
                 uart_region,
-                VerifiedVirtio::new(VerifiedInit::new(
+                VerifiedDesktop::new(VerifiedVirtio::new(VerifiedInit::new(
                     *board.inventory(),
                     VerifiedSmmu::new(Aarch64BootKernel::new(
                         board,
@@ -253,7 +255,7 @@ pub extern "C" fn kernel_main(dtb_phys: u64) -> ! {
                             ),
                         ),
                     )),
-                )),
+                ))),
             ),
         ),
         VirtConsole::new(uart_region),

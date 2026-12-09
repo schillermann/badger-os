@@ -7,14 +7,19 @@ license = "MIT"
 
 [dependencies]
 badger-abi = { path = "../../../abi" }
+badger-compositor = { path = "../../../services/compositor" }
 badger-core = { path = "../../core" }
 badger-dma = { path = "../../../dma" }
+badger-intent = { path = "../../../services/intent" }
 badger-loader = { path = "../../../services/loader" }
 badger-privacy = { path = "../../../services/privacy" }
 badger-shell = { path = "../../../apps/shell" }
 badger-storage = { path = "../../../services/storage" }
 badger-store = { path = "../../../store" }
 badger-virtio = { path = "../../../drivers/virtio" }
+badger-virtio-gpu = { path = "../../../drivers/virtio-gpu" }
+badger-virtio-input = { path = "../../../drivers/virtio-input" }
+badger-workspace = { path = "../../../services/workspace" }
 
 [[bin]]
 name = "adapter-aarch64"

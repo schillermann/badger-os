@@ -22,6 +22,7 @@ SUBCOMMANDS:
     build         Compile `adapter-aarch64` for `aarch64-unknown-none`
     build-riscv64 Compile `adapter-riscv64` for `riscv64gc-unknown-none-elf`
     run           Build `adapter-aarch64` and boot it inside QEMU (`virt`, Cortex-A72, interactive UART shell)
+    run-gui       Build `adapter-aarch64` and boot graphical desktop in QEMU (`virtio-gpu` + `virtio-input`)
     run-riscv64   Build `adapter-riscv64` and boot it inside QEMU (`virt`, RV64GC/OpenSBI)
     sim           Run `badger-core` natively on Linux via `adapter-linux-sim`
     shell         Launch the interactive Badger OS shell natively on Linux via `adapter-linux-sim`
@@ -148,6 +149,14 @@ impl<'a> CliTask<'a> {
                 AnnouncedTask::new(
                     "Booting Badger OS in QEMU (Ctrl+A then X to exit)",
                     QemuMachine::new(self.workspace, profile),
+                ),
+            )
+            .perform(),
+            "run-gui" => Sequence::new(
+                WatchedBuild::new(self.workspace, profile),
+                AnnouncedTask::new(
+                    "Booting Badger OS graphical desktop in QEMU (VirtIO-GPU + VirtIO-Input)",
+                    QemuMachine::graphical(self.workspace, profile),
                 ),
             )
             .perform(),

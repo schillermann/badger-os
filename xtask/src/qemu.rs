@@ -36,15 +36,72 @@ impl ScratchVirtioDisk {
     }
 }
 
+/// Shared VirtIO 1.2 MMIO v2 device flags (`blk`, `net`, `gpu`, `keyboard`) for QEMU `virt`.
+struct VirtioDeviceArgs<'a> {
+    disk: &'a ScratchVirtioDisk,
+}
+
+impl<'a> VirtioDeviceArgs<'a> {
+    const fn new(disk: &'a ScratchVirtioDisk) -> Self {
+        Self { disk }
+    }
+
+    fn as_args(&self) -> Vec<OsString> {
+        vec![
+            OsString::from("-global"),
+            OsString::from("virtio-mmio.force-legacy=false"),
+            OsString::from("-drive"),
+            self.disk.drive_arg(),
+            OsString::from("-device"),
+            OsString::from("virtio-blk-device,drive=blk0"),
+            OsString::from("-netdev"),
+            OsString::from("user,id=net0"),
+            OsString::from("-device"),
+            OsString::from(format!(
+                "virtio-net-device,netdev=net0,mac={VIRTIO_NET_MAC}"
+            )),
+            OsString::from("-device"),
+            OsString::from("virtio-gpu-device"),
+            OsString::from("-device"),
+            OsString::from("virtio-keyboard-device"),
+        ]
+    }
+}
+
+/// Output display mode for interactive [`QemuMachine`] launches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QemuDisplayMode {
+    /// Headless serial-only console (`-nographic`).
+    Headless,
+    /// Graphical window backed by `virtio-gpu-device` + `virtio-keyboard-device` with serial stdio.
+    Graphical,
+}
+
 /// Launches the compiled `adapter-aarch64` ELF interactively inside `qemu-system-aarch64`.
 pub struct QemuMachine<'a, P> {
     workspace: &'a Path,
     profile: P,
+    display: QemuDisplayMode,
 }
 
 impl<'a, P> QemuMachine<'a, P> {
+    /// Primary code-free constructor specifying `display` mode.
+    pub const fn with_display(workspace: &'a Path, profile: P, display: QemuDisplayMode) -> Self {
+        Self {
+            workspace,
+            profile,
+            display,
+        }
+    }
+
+    /// Secondary constructor launching headless (`-nographic`) interactive UART mode.
     pub const fn new(workspace: &'a Path, profile: P) -> Self {
-        Self { workspace, profile }
+        Self::with_display(workspace, profile, QemuDisplayMode::Headless)
+    }
+
+    /// Secondary constructor launching graphical QEMU VirtIO-GPU + VirtIO-Input mode.
+    pub const fn graphical(workspace: &'a Path, profile: P) -> Self {
+        Self::with_display(workspace, profile, QemuDisplayMode::Graphical)
     }
 }
 
@@ -92,7 +149,7 @@ impl<P: ArtifactProfile> Task for QemuMachine<'_, P> {
             "adapter-aarch64.img",
         );
         let disk = ScratchVirtioDisk::prepare(self.workspace)?;
-        let args = vec![
+        let mut args = vec![
             OsString::from("-M"),
             OsString::from("virt"),
             OsString::from("-cpu"),
@@ -101,22 +158,19 @@ impl<P: ArtifactProfile> Task for QemuMachine<'_, P> {
             OsString::from("4"),
             OsString::from("-m"),
             OsString::from("512M"),
-            OsString::from("-global"),
-            OsString::from("virtio-mmio.force-legacy=false"),
-            OsString::from("-drive"),
-            disk.drive_arg(),
-            OsString::from("-device"),
-            OsString::from("virtio-blk-device,drive=blk0"),
-            OsString::from("-netdev"),
-            OsString::from("user,id=net0"),
-            OsString::from("-device"),
-            OsString::from(format!(
-                "virtio-net-device,netdev=net0,mac={VIRTIO_NET_MAC}"
-            )),
-            OsString::from("-nographic"),
-            OsString::from("-kernel"),
-            image.into_os_string(),
         ];
+        args.extend(VirtioDeviceArgs::new(&disk).as_args());
+        match self.display {
+            QemuDisplayMode::Headless => {
+                args.push(OsString::from("-nographic"));
+            }
+            QemuDisplayMode::Graphical => {
+                args.push(OsString::from("-serial"));
+                args.push(OsString::from("stdio"));
+            }
+        }
+        args.push(OsString::from("-kernel"));
+        args.push(image.into_os_string());
         DynamicProcess::new(self.workspace, "qemu-system-aarch64", args).perform()
     }
 }
@@ -149,6 +203,8 @@ impl BootTranscript {
             BootVerdict::Panicked
         } else if text.contains(
             "[VIRTIO] Self-test ok: VirtIO-Blk (128 sectors R/W) & VirtIO-Net (52:54:00:12:34:56) + 3-tier NetCap verified\r\n",
+        ) && text.contains(
+            "[GFX  ] Self-test ok: VirtIO-GPU (640x480, dirty-rect scanout, 2 flushes) & VirtIO-Input (1x CapsLock+WASD) verified\r\n",
         ) && text.contains(
             "[INIT ] Root Capability Authority verified (3 services from declarative manifest, sealed)\r\n",
         ) && text.contains("[FDT  ] Board 'linux,dummy-virt'")
@@ -236,33 +292,9 @@ impl PipedQemu {
         let disk = ScratchVirtioDisk::prepare(workspace)?;
         let mut child = Command::new("qemu-system-aarch64")
             .current_dir(workspace)
-            .args([
-                "-M",
-                board,
-                "-cpu",
-                "cortex-a72",
-                "-smp",
-                "4",
-                "-m",
-                "128M",
-                "-global",
-                "virtio-mmio.force-legacy=false",
-                "-drive",
-            ])
-            .arg(disk.drive_arg())
-            .args([
-                "-device",
-                "virtio-blk-device,drive=blk0",
-                "-netdev",
-                "user,id=net0",
-                "-device",
-                &format!("virtio-net-device,netdev=net0,mac={VIRTIO_NET_MAC}"),
-                "-display",
-                "none",
-                "-serial",
-                "stdio",
-                "-kernel",
-            ])
+            .args(["-M", board, "-cpu", "cortex-a72", "-smp", "4", "-m", "128M"])
+            .args(VirtioDeviceArgs::new(&disk).as_args())
+            .args(["-display", "none", "-serial", "stdio", "-kernel"])
             .arg(image)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -407,6 +439,9 @@ mod tests {
         );
         transcript.append(
             b"[VIRTIO] Self-test ok: VirtIO-Blk (128 sectors R/W) & VirtIO-Net (52:54:00:12:34:56) + 3-tier NetCap verified\r\n",
+        );
+        transcript.append(
+            b"[GFX  ] Self-test ok: VirtIO-GPU (640x480, dirty-rect scanout, 2 flushes) & VirtIO-Input (1x CapsLock+WASD) verified\r\n",
         );
         transcript.append(
             b"[INIT ] Root Capability Authority verified (3 services from declarative manifest, sealed)\r\n",

@@ -34,6 +34,7 @@ pub use queue::{
 };
 pub use transport::{
     reg, CountedBus, FkVirtioBus, MmioRegisterBus, QueueAddresses, VirtioDeviceKind, VirtioFault,
-    VirtioMmioTransport, VirtioStatus, VIRTIO_DEVICE_ID_BLOCK, VIRTIO_DEVICE_ID_NET,
-    VIRTIO_F_VERSION_1, VIRTIO_MMIO_MAGIC, VIRTIO_MMIO_VERSION_MODERN,
+    VirtioMmioTransport, VirtioStatus, VIRTIO_DEVICE_ID_BLOCK, VIRTIO_DEVICE_ID_GPU,
+    VIRTIO_DEVICE_ID_INPUT, VIRTIO_DEVICE_ID_NET, VIRTIO_F_VERSION_1, VIRTIO_MMIO_MAGIC,
+    VIRTIO_MMIO_VERSION_MODERN,
 };

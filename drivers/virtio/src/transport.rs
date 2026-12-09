@@ -19,6 +19,10 @@ pub const VIRTIO_MMIO_VERSION_MODERN: u32 = 2;
 pub const VIRTIO_DEVICE_ID_NET: u32 = 1;
 /// VirtIO Device ID for a Block Device (Section 5.2).
 pub const VIRTIO_DEVICE_ID_BLOCK: u32 = 2;
+/// VirtIO Device ID for a GPU Device (Section 5.7).
+pub const VIRTIO_DEVICE_ID_GPU: u32 = 16;
+/// VirtIO Device ID for an Input Device (Section 5.8).
+pub const VIRTIO_DEVICE_ID_INPUT: u32 = 18;
 
 /// VirtIO 1.0+ mandatory transport feature bit (`VIRTIO_F_VERSION_1`, bit 32).
 pub const VIRTIO_F_VERSION_1: u64 = 1_u64 << 32;
@@ -125,6 +129,10 @@ pub enum VirtioDeviceKind {
     Network,
     /// VirtIO Block Device (`DeviceID = 2`).
     Block,
+    /// VirtIO GPU Device (`DeviceID = 16`).
+    Gpu,
+    /// VirtIO Input Device (`DeviceID = 18`).
+    Input,
 }
 
 impl VirtioDeviceKind {
@@ -134,6 +142,8 @@ impl VirtioDeviceKind {
         match id {
             VIRTIO_DEVICE_ID_NET => Some(Self::Network),
             VIRTIO_DEVICE_ID_BLOCK => Some(Self::Block),
+            VIRTIO_DEVICE_ID_GPU => Some(Self::Gpu),
+            VIRTIO_DEVICE_ID_INPUT => Some(Self::Input),
             _ => None,
         }
     }
@@ -144,6 +154,8 @@ impl VirtioDeviceKind {
         match self {
             Self::Network => VIRTIO_DEVICE_ID_NET,
             Self::Block => VIRTIO_DEVICE_ID_BLOCK,
+            Self::Gpu => VIRTIO_DEVICE_ID_GPU,
+            Self::Input => VIRTIO_DEVICE_ID_INPUT,
         }
     }
 }

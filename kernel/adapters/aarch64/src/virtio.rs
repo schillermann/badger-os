@@ -13,13 +13,13 @@ use badger_virtio::{
 
 use crate::mmio::MmioRegion;
 
-const KERNEL_VA_OFFSET: u64 = 0xffff_0000_0000_0000;
+pub(crate) const KERNEL_VA_OFFSET: u64 = 0xffff_0000_0000_0000;
 const QEMU_VIRT_VIRTIO_BASE_PHYS: u64 = 0x0a00_0000;
 const QEMU_VIRT_VIRTIO_SLOT_STRIDE: usize = 0x200;
 const QEMU_VIRT_VIRTIO_SLOTS: usize = 32;
 
 /// Single-owner static DMA backing slot in `.bss` (guarantees pinned physical addresses).
-struct OnceDmaSlot<T> {
+pub(crate) struct OnceDmaSlot<T> {
     taken: AtomicBool,
     cell: UnsafeCell<T>,
 }
@@ -28,7 +28,7 @@ struct OnceDmaSlot<T> {
 unsafe impl<T> Sync for OnceDmaSlot<T> {}
 
 impl<T> OnceDmaSlot<T> {
-    const fn new(value: T) -> Self {
+    pub(crate) const fn new(value: T) -> Self {
         Self {
             taken: AtomicBool::new(false),
             cell: UnsafeCell::new(value),
@@ -36,7 +36,7 @@ impl<T> OnceDmaSlot<T> {
     }
 
     #[allow(clippy::mut_from_ref)]
-    fn take(&self) -> &'static mut T
+    pub(crate) fn take(&self) -> &'static mut T
     where
         T: 'static,
     {
@@ -53,12 +53,12 @@ static VIRTIO_BLK_MEM: OnceDmaSlot<VirtioBlkMemory> = OnceDmaSlot::new(VirtioBlk
 static VIRTIO_NET_MEM: OnceDmaSlot<VirtioNetMemory> = OnceDmaSlot::new(VirtioNetMemory::new());
 
 /// Hardware [`MmioRegisterBus`] adapter targeting a single 512-byte QEMU `virt` VirtIO MMIO slot.
-struct Aarch64VirtioBus {
+pub(crate) struct Aarch64VirtioBus {
     region: MmioRegion,
 }
 
 impl Aarch64VirtioBus {
-    const fn slot(index: usize) -> Self {
+    pub(crate) const fn slot(index: usize) -> Self {
         let base = (KERNEL_VA_OFFSET as usize)
             + (QEMU_VIRT_VIRTIO_BASE_PHYS as usize)
             + index * QEMU_VIRT_VIRTIO_SLOT_STRIDE;
@@ -66,6 +66,19 @@ impl Aarch64VirtioBus {
             region: MmioRegion::new(base, QEMU_VIRT_VIRTIO_SLOT_STRIDE),
         }
     }
+}
+
+/// Scans all 32 QEMU `virt` VirtIO MMIO v2 slots for the first device matching `kind`.
+pub(crate) fn find_virtio_slot(kind: VirtioDeviceKind) -> Option<usize> {
+    let mut idx = 0;
+    while idx < QEMU_VIRT_VIRTIO_SLOTS {
+        let probe = VirtioMmioTransport::new(Aarch64VirtioBus::slot(idx));
+        if probe.probe_device() == Ok(kind) {
+            return Some(idx);
+        }
+        idx += 1;
+    }
+    None
 }
 
 impl MmioRegisterBus for Aarch64VirtioBus {
@@ -130,15 +143,7 @@ impl<K> VerifiedVirtio<K> {
     }
 
     fn find_slot(kind: VirtioDeviceKind) -> Option<usize> {
-        let mut idx = 0;
-        while idx < QEMU_VIRT_VIRTIO_SLOTS {
-            let probe = VirtioMmioTransport::new(Aarch64VirtioBus::slot(idx));
-            if probe.probe_device() == Ok(kind) {
-                return Some(idx);
-            }
-            idx += 1;
-        }
-        None
+        find_virtio_slot(kind)
     }
 
     #[inline(never)]

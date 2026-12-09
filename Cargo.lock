@@ -7,14 +7,19 @@ name = "adapter-aarch64"
 version = "0.1.0"
 dependencies = [
  "badger-abi",
+ "badger-compositor",
  "badger-core",
  "badger-dma",
+ "badger-intent",
  "badger-loader",
  "badger-privacy",
  "badger-shell",
  "badger-storage",
  "badger-store",
  "badger-virtio",
+ "badger-virtio-gpu",
+ "badger-virtio-input",
+ "badger-workspace",
 ]
 
 [[package]]
@@ -206,6 +211,24 @@ name = "badger-virtio"
 version = "0.1.0"
 dependencies = [
  "badger-dma",
+]
+
+[[package]]
+name = "badger-virtio-gpu"
+version = "0.1.0"
+dependencies = [
+ "badger-compositor",
+ "badger-dma",
+ "badger-virtio",
+]
+
+[[package]]
+name = "badger-virtio-input"
+version = "0.1.0"
+dependencies = [
+ "badger-compositor",
+ "badger-dma",
+ "badger-virtio",
 ]
 
 [[package]]

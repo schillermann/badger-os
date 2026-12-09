@@ -474,7 +474,12 @@ impl<'a> WorkspacePolicyAudit<'a> {
     }
 }
 
-const BUS_MASTER_DRIVER_CRATES: &[&str] = &["drivers/virtio", "drivers/rpi"];
+const BUS_MASTER_DRIVER_CRATES: &[&str] = &[
+    "drivers/virtio",
+    "drivers/virtio-gpu",
+    "drivers/virtio-input",
+    "drivers/rpi",
+];
 
 const SAFE_NO_STD_CRATES: &[&str] = &[
     "kernel/core",

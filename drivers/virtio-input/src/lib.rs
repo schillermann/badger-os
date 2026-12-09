@@ -1,0 +1,1034 @@
+//! # `badger-virtio-input`
+//!
+//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap VirtIO 1.2 Input driver (Section 5.8),
+//! Linux evdev-to-semantic [`InputEvent`] translator (Badger OS uniform `1× CapsLock` with `WASD`
+//! and `1–9` navigation), composable Elegant Objects decorators, and deterministic fakes.
+//!
+//! - Immutable value objects: [`RawInputEvent`], [`PointerBounds`], [`InputFault`].
+//! - Polymorphic contracts: [`RawEventSource`], [`InputSource`], [`InputAuditSink`].
+//! - Hardware driver: [`VirtioInputDriver`] + [`VirtioInputMemory`].
+//! - Composable decorators: [`NoRepeatRawSource`], [`EvdevInputSource`], [`CountedInputSource`],
+//!   [`AuditedInputSource`], and [`RingInputLog`].
+//! - Test fakes: [`FkRawEventSource`], [`FkInputSource`].
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+use core::fmt;
+use core::sync::atomic::{fence, Ordering};
+
+use badger_compositor::InputEvent;
+use badger_dma::{CacheCoherency, DmaAddress, DmaDirection};
+use badger_virtio::{
+    AddressTranslator, DescEntry, MmioRegisterBus, SplitVirtqueue, VirtioDeviceKind, VirtioFault,
+    VirtioMmioTransport,
+};
+
+/// Linux evdev event types (`<linux/input-event-codes.h>`).
+pub mod evdev {
+    /// Synchronization event (`EV_SYN`).
+    pub const EV_SYN: u16 = 0x00;
+    /// Key / button state change (`EV_KEY`).
+    pub const EV_KEY: u16 = 0x01;
+    /// Absolute pointer axis (`EV_ABS`).
+    pub const EV_ABS: u16 = 0x03;
+
+    /// Key release value (`0`).
+    pub const KEY_RELEASE: u32 = 0;
+    /// Key press value (`1`).
+    pub const KEY_PRESS: u32 = 1;
+    /// Key auto-repeat value (`2`).
+    pub const KEY_REPEAT: u32 = 2;
+
+    /// `KEY_ESC`.
+    pub const KEY_ESC: u16 = 1;
+    /// `KEY_1`..`KEY_0`.
+    pub const KEY_1: u16 = 2;
+    pub const KEY_2: u16 = 3;
+    pub const KEY_3: u16 = 4;
+    pub const KEY_4: u16 = 5;
+    pub const KEY_5: u16 = 6;
+    pub const KEY_6: u16 = 7;
+    pub const KEY_7: u16 = 8;
+    pub const KEY_8: u16 = 9;
+    pub const KEY_9: u16 = 10;
+    pub const KEY_0: u16 = 11;
+    pub const KEY_MINUS: u16 = 12;
+    pub const KEY_EQUAL: u16 = 13;
+    /// `KEY_BACKSPACE`.
+    pub const KEY_BACKSPACE: u16 = 14;
+    /// `KEY_TAB`.
+    pub const KEY_TAB: u16 = 15;
+    /// Top QWERTY row.
+    pub const KEY_Q: u16 = 16;
+    pub const KEY_W: u16 = 17;
+    pub const KEY_E: u16 = 18;
+    pub const KEY_R: u16 = 19;
+    pub const KEY_T: u16 = 20;
+    pub const KEY_Y: u16 = 21;
+    pub const KEY_U: u16 = 22;
+    pub const KEY_I: u16 = 23;
+    pub const KEY_O: u16 = 24;
+    pub const KEY_P: u16 = 25;
+    pub const KEY_LEFTBRACE: u16 = 26;
+    pub const KEY_RIGHTBRACE: u16 = 27;
+    /// `KEY_ENTER`.
+    pub const KEY_ENTER: u16 = 28;
+    /// Home QWERTY row.
+    pub const KEY_A: u16 = 30;
+    pub const KEY_S: u16 = 31;
+    pub const KEY_D: u16 = 32;
+    pub const KEY_F: u16 = 33;
+    pub const KEY_G: u16 = 34;
+    pub const KEY_H: u16 = 35;
+    pub const KEY_J: u16 = 36;
+    pub const KEY_K: u16 = 37;
+    pub const KEY_L: u16 = 38;
+    pub const KEY_SEMICOLON: u16 = 39;
+    pub const KEY_APOSTROPHE: u16 = 40;
+    /// Left Shift.
+    pub const KEY_LEFTSHIFT: u16 = 42;
+    /// Bottom QWERTY row.
+    pub const KEY_Z: u16 = 44;
+    pub const KEY_X: u16 = 45;
+    pub const KEY_C: u16 = 46;
+    pub const KEY_V: u16 = 47;
+    pub const KEY_B: u16 = 48;
+    pub const KEY_N: u16 = 49;
+    pub const KEY_M: u16 = 50;
+    pub const KEY_COMMA: u16 = 51;
+    pub const KEY_DOT: u16 = 52;
+    pub const KEY_SLASH: u16 = 53;
+    /// Right Shift.
+    pub const KEY_RIGHTSHIFT: u16 = 54;
+    /// `KEY_SPACE`.
+    pub const KEY_SPACE: u16 = 57;
+    /// `KEY_CAPSLOCK` — Badger OS uniform 1× Navigation Mode toggle.
+    pub const KEY_CAPSLOCK: u16 = 58;
+    /// Arrow keys.
+    pub const KEY_UP: u16 = 103;
+    pub const KEY_LEFT: u16 = 105;
+    pub const KEY_RIGHT: u16 = 106;
+    pub const KEY_DOWN: u16 = 108;
+
+    /// Absolute X axis (`ABS_X`, `0..=32767` on QEMU `virtio-tablet-device`).
+    pub const ABS_X: u16 = 0x00;
+    /// Absolute Y axis (`ABS_Y`, `0..=32767` on QEMU `virtio-tablet-device`).
+    pub const ABS_Y: u16 = 0x01;
+    /// Primary pointer button (`BTN_LEFT`).
+    pub const BTN_LEFT: u16 = 0x110;
+    /// Maximum coordinate value reported by QEMU `virtio-tablet-device`.
+    pub const VIRTIO_ABS_MAX: u32 = 32_767;
+}
+
+const EVENT_QUEUE_INDEX: u16 = 0;
+const EVENT_QUEUE_SIZE: usize = 16;
+const RAW_EVENT_BYTES: usize = 8;
+
+/// Immutable 8-byte VirtIO 1.2 Input event (`struct virtio_input_event`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RawInputEvent {
+    ev_type: u16,
+    code: u16,
+    value: u32,
+}
+
+impl RawInputEvent {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(ev_type: u16, code: u16, value: u32) -> Self {
+        Self {
+            ev_type,
+            code,
+            value,
+        }
+    }
+
+    /// Secondary constructor decoding an 8-byte little-endian VirtIO wire record.
+    #[must_use]
+    pub const fn from_le_bytes(bytes: [u8; RAW_EVENT_BYTES]) -> Self {
+        Self::new(
+            u16::from_le_bytes([bytes[0], bytes[1]]),
+            u16::from_le_bytes([bytes[2], bytes[3]]),
+            u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+        )
+    }
+
+    /// Secondary constructor for a key press (`EV_KEY`, `value = 1`).
+    #[must_use]
+    pub const fn key_press(code: u16) -> Self {
+        Self::new(evdev::EV_KEY, code, evdev::KEY_PRESS)
+    }
+
+    /// Secondary constructor for a key release (`EV_KEY`, `value = 0`).
+    #[must_use]
+    pub const fn key_release(code: u16) -> Self {
+        Self::new(evdev::EV_KEY, code, evdev::KEY_RELEASE)
+    }
+
+    /// Secondary constructor for a key auto-repeat (`EV_KEY`, `value = 2`).
+    #[must_use]
+    pub const fn key_repeat(code: u16) -> Self {
+        Self::new(evdev::EV_KEY, code, evdev::KEY_REPEAT)
+    }
+
+    /// Linux evdev event type (`EV_KEY`, `EV_ABS`, `EV_SYN`, ...).
+    #[must_use]
+    pub const fn ev_type(self) -> u16 {
+        self.ev_type
+    }
+
+    /// Linux evdev key/axis code.
+    #[must_use]
+    pub const fn code(self) -> u16 {
+        self.code
+    }
+
+    /// Event payload value (`0` = release, `1` = press, `2` = repeat, or axis coordinate).
+    #[must_use]
+    pub const fn value(self) -> u32 {
+        self.value
+    }
+}
+
+/// Immutable display coordinate bounds used to scale `EV_ABS` tablet axes into pixel coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PointerBounds {
+    width: u32,
+    height: u32,
+}
+
+impl PointerBounds {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(width: u32, height: u32) -> Self {
+        Self { width, height }
+    }
+
+    /// Scales a raw `0..=32767` `ABS_X` coordinate into `0..width`.
+    #[must_use]
+    pub const fn scale_x(self, raw: u32) -> u32 {
+        if self.width == 0 {
+            return 0;
+        }
+        let clamped = if raw > evdev::VIRTIO_ABS_MAX {
+            evdev::VIRTIO_ABS_MAX
+        } else {
+            raw
+        };
+        let scaled =
+            ((clamped as u64) * (self.width as u64)) / ((evdev::VIRTIO_ABS_MAX as u64) + 1);
+        scaled as u32
+    }
+
+    /// Scales a raw `0..=32767` `ABS_Y` coordinate into `0..height`.
+    #[must_use]
+    pub const fn scale_y(self, raw: u32) -> u32 {
+        if self.height == 0 {
+            return 0;
+        }
+        let clamped = if raw > evdev::VIRTIO_ABS_MAX {
+            evdev::VIRTIO_ABS_MAX
+        } else {
+            raw
+        };
+        let scaled =
+            ((clamped as u64) * (self.height as u64)) / ((evdev::VIRTIO_ABS_MAX as u64) + 1);
+        scaled as u32
+    }
+}
+
+/// Typed failure raised by [`RawEventSource`] or [`InputSource`] operations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputFault {
+    /// Underlying VirtIO MMIO transport, queue, or DMA cache error.
+    Transport(VirtioFault),
+    /// Completed descriptor index exceeded the pre-allocated event slot ring.
+    InvalidSlotIndex(u16),
+}
+
+impl fmt::Display for InputFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Transport(err) => write!(f, "virtio-input transport fault: {err}"),
+            Self::InvalidSlotIndex(idx) => {
+                write!(
+                    f,
+                    "virtio-input completed descriptor index {idx} out of range"
+                )
+            }
+        }
+    }
+}
+
+/// Minimal 1-method contract polling raw 8-byte VirtIO/evdev input events.
+pub trait RawEventSource {
+    /// Returns the next pending [`RawInputEvent`], or `Ok(None)` if the queue is currently empty.
+    fn poll_raw(&mut self) -> Result<Option<RawInputEvent>, InputFault>;
+}
+
+impl<R: RawEventSource + ?Sized> RawEventSource for &mut R {
+    fn poll_raw(&mut self) -> Result<Option<RawInputEvent>, InputFault> {
+        (**self).poll_raw()
+    }
+}
+
+/// Minimal 1-method hardware-blind contract polling semantic [`InputEvent`]s.
+pub trait InputSource {
+    /// Returns the next semantic [`InputEvent`], or `Ok(None)` if no semantic event is ready.
+    fn poll_event(&mut self) -> Result<Option<InputEvent>, InputFault>;
+}
+
+impl<S: InputSource + ?Sized> InputSource for &mut S {
+    fn poll_event(&mut self) -> Result<Option<InputEvent>, InputFault> {
+        (**self).poll_event()
+    }
+}
+
+/// Polymorphic audit sink receiving semantic [`InputEvent`]s from [`AuditedInputSource`].
+pub trait InputAuditSink {
+    /// Records a single semantic input event.
+    fn record(&mut self, event: InputEvent);
+}
+
+/// Fixed-capacity zero-heap ring buffer implementing [`InputAuditSink`].
+pub struct RingInputLog<const N: usize> {
+    entries: [Option<InputEvent>; N],
+    cursor: usize,
+    total: u64,
+}
+
+impl<const N: usize> RingInputLog<N> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            entries: [None; N],
+            cursor: 0,
+            total: 0,
+        }
+    }
+
+    /// Total number of semantic events ever recorded.
+    #[must_use]
+    pub const fn total(&self) -> u64 {
+        self.total
+    }
+
+    /// Most recently recorded semantic event, if any.
+    #[must_use]
+    pub fn latest(&self) -> Option<InputEvent> {
+        if N == 0 || self.total == 0 {
+            return None;
+        }
+        let idx = if self.cursor == 0 {
+            N - 1
+        } else {
+            self.cursor - 1
+        };
+        self.entries[idx]
+    }
+}
+
+impl<const N: usize> Default for RingInputLog<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> InputAuditSink for RingInputLog<N> {
+    fn record(&mut self, event: InputEvent) {
+        self.total = self.total.saturating_add(1);
+        if N > 0 {
+            self.entries[self.cursor] = Some(event);
+            self.cursor = (self.cursor + 1) % N;
+        }
+    }
+}
+
+/// Cache-line aligned 8-byte VirtIO input event DMA slot preventing false sharing.
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct AlignedEventSlot {
+    bytes: [u8; RAW_EVENT_BYTES],
+}
+
+impl AlignedEventSlot {
+    const ZERO: Self = Self {
+        bytes: [0; RAW_EVENT_BYTES],
+    };
+}
+
+/// Page-aligned DMA arena holding the `eventq` Split Virtqueue and 16 pre-posted event slots.
+#[repr(C, align(4096))]
+pub struct VirtioInputMemory {
+    eventq: SplitVirtqueue<EVENT_QUEUE_SIZE>,
+    slots: [AlignedEventSlot; EVENT_QUEUE_SIZE],
+}
+
+impl VirtioInputMemory {
+    /// Code-free primary constructor for static `.bss` placement.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            eventq: SplitVirtqueue::new(),
+            slots: [AlignedEventSlot::ZERO; EVENT_QUEUE_SIZE],
+        }
+    }
+}
+
+impl Default for VirtioInputMemory {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Pure `#![forbid(unsafe_code)]` VirtIO 1.2 Input driver (`eventq`, queue 0) implementing
+/// [`RawEventSource`].
+pub struct VirtioInputDriver<'m, B, C, T> {
+    transport: VirtioMmioTransport<B>,
+    memory: &'m mut VirtioInputMemory,
+    cache: C,
+    translator: T,
+    slot_for_desc: [u8; EVENT_QUEUE_SIZE],
+}
+
+impl<'m, B, C, T> VirtioInputDriver<'m, B, C, T> {
+    /// Primary code-free constructor.
+    #[must_use]
+    const fn from_parts(
+        transport: VirtioMmioTransport<B>,
+        memory: &'m mut VirtioInputMemory,
+        cache: C,
+        translator: T,
+        slot_for_desc: [u8; EVENT_QUEUE_SIZE],
+    ) -> Self {
+        Self {
+            transport,
+            memory,
+            cache,
+            translator,
+            slot_for_desc,
+        }
+    }
+
+    /// Releases the underlying [`VirtioMmioTransport`].
+    #[must_use]
+    pub fn into_transport(self) -> VirtioMmioTransport<B> {
+        self.transport
+    }
+}
+
+impl<'m, B: MmioRegisterBus, C: CacheCoherency, T: AddressTranslator>
+    VirtioInputDriver<'m, B, C, T>
+{
+    /// Probes, negotiates, configures `eventq` (queue 0), pre-posts all 16 device-writable
+    /// event slots, and transitions the device to `DRIVER_OK`.
+    pub fn initialize(
+        mut transport: VirtioMmioTransport<B>,
+        memory: &'m mut VirtioInputMemory,
+        cache: C,
+        translator: T,
+    ) -> Result<Self, InputFault> {
+        transport
+            .negotiate_features(VirtioDeviceKind::Input, 0)
+            .map_err(InputFault::Transport)?;
+
+        let queue_addrs = memory
+            .eventq
+            .queue_addresses(|virt| translator.virt_to_phys(virt));
+        transport
+            .configure_queue(EVENT_QUEUE_INDEX, memory.eventq.capacity(), queue_addrs)
+            .map_err(InputFault::Transport)?;
+
+        let mut driver =
+            Self::from_parts(transport, memory, cache, translator, [0; EVENT_QUEUE_SIZE]);
+        for slot_idx in 0..EVENT_QUEUE_SIZE {
+            driver.post_slot(slot_idx)?;
+        }
+        driver.transport.finish_init();
+        fence(Ordering::SeqCst);
+        driver.transport.notify_queue(EVENT_QUEUE_INDEX);
+        Ok(driver)
+    }
+
+    fn post_slot(&mut self, slot_idx: usize) -> Result<(), InputFault> {
+        let phys = self
+            .translator
+            .virt_to_phys(self.memory.slots[slot_idx].bytes.as_ptr());
+        self.cache
+            .prepare(
+                DmaAddress::new(phys),
+                RAW_EVENT_BYTES,
+                DmaDirection::FromDevice,
+            )
+            .map_err(|err| InputFault::Transport(VirtioFault::Cache(err)))?;
+        let entry = [DescEntry::device_write(phys, RAW_EVENT_BYTES as u32)];
+        let head = self
+            .memory
+            .eventq
+            .push_chain(&entry)
+            .map_err(|err| InputFault::Transport(VirtioFault::Queue(err)))?;
+        if (head as usize) >= EVENT_QUEUE_SIZE {
+            return Err(InputFault::InvalidSlotIndex(head));
+        }
+        self.slot_for_desc[head as usize] = slot_idx as u8;
+        Ok(())
+    }
+}
+
+impl<B: MmioRegisterBus, C: CacheCoherency, T: AddressTranslator> RawEventSource
+    for VirtioInputDriver<'_, B, C, T>
+{
+    fn poll_raw(&mut self) -> Result<Option<RawInputEvent>, InputFault> {
+        let Some(completion) = self.memory.eventq.pop_used() else {
+            return Ok(None);
+        };
+        let _ = self.transport.acknowledge_interrupt();
+        let desc_head = completion.head() as usize;
+        if desc_head >= EVENT_QUEUE_SIZE {
+            return Err(InputFault::InvalidSlotIndex(completion.head()));
+        }
+        let slot_idx = self.slot_for_desc[desc_head] as usize;
+        let phys = self
+            .translator
+            .virt_to_phys(self.memory.slots[slot_idx].bytes.as_ptr());
+        self.cache
+            .finish(
+                DmaAddress::new(phys),
+                RAW_EVENT_BYTES,
+                DmaDirection::FromDevice,
+            )
+            .map_err(|err| InputFault::Transport(VirtioFault::Cache(err)))?;
+
+        let raw = RawInputEvent::from_le_bytes(self.memory.slots[slot_idx].bytes);
+        self.post_slot(slot_idx)?;
+        fence(Ordering::SeqCst);
+        self.transport.notify_queue(EVENT_QUEUE_INDEX);
+        Ok(Some(raw))
+    }
+}
+
+/// [`RawEventSource`] decorator filtering out `EV_KEY` auto-repeat events (`value == 2`)
+/// so navigation toggles and commands fire once per physical key press.
+pub struct NoRepeatRawSource<R> {
+    origin: R,
+}
+
+impl<R> NoRepeatRawSource<R> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: R) -> Self {
+        Self { origin }
+    }
+
+    /// Releases the inner raw event source.
+    #[must_use]
+    pub fn into_inner(self) -> R {
+        self.origin
+    }
+}
+
+impl<R: RawEventSource> RawEventSource for NoRepeatRawSource<R> {
+    fn poll_raw(&mut self) -> Result<Option<RawInputEvent>, InputFault> {
+        loop {
+            let Some(raw) = self.origin.poll_raw()? else {
+                return Ok(None);
+            };
+            if raw.ev_type() == evdev::EV_KEY && raw.value() == evdev::KEY_REPEAT {
+                continue;
+            }
+            return Ok(Some(raw));
+        }
+    }
+}
+
+/// Polymorphic keymap contract translating Linux evdev keycodes into printable characters.
+pub trait Keymap {
+    /// Decodes `code` under `shifted` modifier state into a character, or `None` for non-printable keys.
+    fn decode(&self, code: u16, shifted: bool) -> Option<char>;
+}
+
+/// Standard US-QWERTY [`Keymap`] supporting Badger OS's `WASD` + `1–9` and intent typing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UsQwertyKeymap;
+
+impl UsQwertyKeymap {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl Keymap for UsQwertyKeymap {
+    fn decode(&self, code: u16, shifted: bool) -> Option<char> {
+        let pair = match code {
+            evdev::KEY_1 => ('1', '!'),
+            evdev::KEY_2 => ('2', '@'),
+            evdev::KEY_3 => ('3', '#'),
+            evdev::KEY_4 => ('4', '$'),
+            evdev::KEY_5 => ('5', '%'),
+            evdev::KEY_6 => ('6', '^'),
+            evdev::KEY_7 => ('7', '&'),
+            evdev::KEY_8 => ('8', '*'),
+            evdev::KEY_9 => ('9', '('),
+            evdev::KEY_0 => ('0', ')'),
+            evdev::KEY_MINUS => ('-', '_'),
+            evdev::KEY_EQUAL => ('=', '+'),
+            evdev::KEY_Q => ('q', 'Q'),
+            evdev::KEY_W => ('w', 'W'),
+            evdev::KEY_E => ('e', 'E'),
+            evdev::KEY_R => ('r', 'R'),
+            evdev::KEY_T => ('t', 'T'),
+            evdev::KEY_Y => ('y', 'Y'),
+            evdev::KEY_U => ('u', 'U'),
+            evdev::KEY_I => ('i', 'I'),
+            evdev::KEY_O => ('o', 'O'),
+            evdev::KEY_P => ('p', 'P'),
+            evdev::KEY_LEFTBRACE => ('[', '{'),
+            evdev::KEY_RIGHTBRACE => (']', '}'),
+            evdev::KEY_A => ('a', 'A'),
+            evdev::KEY_S => ('s', 'S'),
+            evdev::KEY_D => ('d', 'D'),
+            evdev::KEY_F => ('f', 'F'),
+            evdev::KEY_G => ('g', 'G'),
+            evdev::KEY_H => ('h', 'H'),
+            evdev::KEY_J => ('j', 'J'),
+            evdev::KEY_K => ('k', 'K'),
+            evdev::KEY_L => ('l', 'L'),
+            evdev::KEY_SEMICOLON => (';', ':'),
+            evdev::KEY_APOSTROPHE => ('\'', '"'),
+            evdev::KEY_Z => ('z', 'Z'),
+            evdev::KEY_X => ('x', 'X'),
+            evdev::KEY_C => ('c', 'C'),
+            evdev::KEY_V => ('v', 'V'),
+            evdev::KEY_B => ('b', 'B'),
+            evdev::KEY_N => ('n', 'N'),
+            evdev::KEY_M => ('m', 'M'),
+            evdev::KEY_COMMA => (',', '<'),
+            evdev::KEY_DOT => ('.', '>'),
+            evdev::KEY_SLASH => ('/', '?'),
+            evdev::KEY_SPACE => (' ', ' '),
+            _ => return None,
+        };
+        Some(if shifted { pair.1 } else { pair.0 })
+    }
+}
+
+/// Immutable Left/Right Shift modifier state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ShiftState {
+    left: bool,
+    right: bool,
+}
+
+impl ShiftState {
+    const fn new() -> Self {
+        Self {
+            left: false,
+            right: false,
+        }
+    }
+
+    const fn with_left(self, pressed: bool) -> Self {
+        Self {
+            left: pressed,
+            right: self.right,
+        }
+    }
+
+    const fn with_right(self, pressed: bool) -> Self {
+        Self {
+            left: self.left,
+            right: pressed,
+        }
+    }
+
+    const fn is_active(self) -> bool {
+        self.left || self.right
+    }
+}
+
+/// Encapsulated absolute pointer cursor scaled to [`PointerBounds`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PointerCursor {
+    bounds: PointerBounds,
+    x: u32,
+    y: u32,
+}
+
+impl PointerCursor {
+    const fn new(bounds: PointerBounds) -> Self {
+        Self { bounds, x: 0, y: 0 }
+    }
+
+    fn move_x(&mut self, raw: u32) {
+        self.x = self.bounds.scale_x(raw);
+    }
+
+    fn move_y(&mut self, raw: u32) {
+        self.y = self.bounds.scale_y(raw);
+    }
+
+    const fn click(self) -> InputEvent {
+        InputEvent::PointerClick {
+            x: self.x,
+            y: self.y,
+        }
+    }
+}
+
+/// [`InputSource`] decorator translating Linux evdev [`RawInputEvent`]s from `R` into
+/// hardware-blind [`InputEvent`]s using a polymorphic [`Keymap`].
+pub struct EvdevInputSource<R, K = UsQwertyKeymap> {
+    origin: R,
+    keymap: K,
+    shift: ShiftState,
+    cursor: PointerCursor,
+}
+
+impl<R, K> EvdevInputSource<R, K> {
+    /// Primary code-free constructor with an explicit [`Keymap`].
+    #[must_use]
+    pub const fn with_keymap(origin: R, keymap: K, bounds: PointerBounds) -> Self {
+        Self {
+            origin,
+            keymap,
+            shift: ShiftState::new(),
+            cursor: PointerCursor::new(bounds),
+        }
+    }
+
+    /// Returns `true` if either Shift key is currently held.
+    #[must_use]
+    pub const fn shift_held(&self) -> bool {
+        self.shift.is_active()
+    }
+
+    /// Releases the inner raw event source.
+    #[must_use]
+    pub fn into_inner(self) -> R {
+        self.origin
+    }
+}
+
+impl<R> EvdevInputSource<R, UsQwertyKeymap> {
+    /// Secondary constructor using the default [`UsQwertyKeymap`].
+    #[must_use]
+    pub const fn new(origin: R, bounds: PointerBounds) -> Self {
+        Self::with_keymap(origin, UsQwertyKeymap::new(), bounds)
+    }
+}
+
+impl<R, K: Keymap> EvdevInputSource<R, K> {
+    fn absorb(&mut self, raw: RawInputEvent) -> Option<InputEvent> {
+        match raw.ev_type() {
+            evdev::EV_ABS => {
+                match raw.code() {
+                    evdev::ABS_X => self.cursor.move_x(raw.value()),
+                    evdev::ABS_Y => self.cursor.move_y(raw.value()),
+                    _ => {}
+                }
+                None
+            }
+            evdev::EV_KEY => self.absorb_key(raw.code(), raw.value()),
+            _ => None,
+        }
+    }
+
+    fn absorb_key(&mut self, code: u16, value: u32) -> Option<InputEvent> {
+        let pressed = value != evdev::KEY_RELEASE;
+        match code {
+            evdev::KEY_LEFTSHIFT => {
+                self.shift = self.shift.with_left(pressed);
+                return None;
+            }
+            evdev::KEY_RIGHTSHIFT => {
+                self.shift = self.shift.with_right(pressed);
+                return None;
+            }
+            _ => {}
+        }
+        if !pressed {
+            return None;
+        }
+        match code {
+            evdev::KEY_CAPSLOCK => Some(InputEvent::CapsLockToggle),
+            evdev::KEY_ENTER => Some(InputEvent::Enter),
+            evdev::KEY_ESC => Some(InputEvent::Escape),
+            evdev::KEY_BACKSPACE => Some(InputEvent::Backspace),
+            evdev::KEY_TAB => Some(InputEvent::Tab),
+            evdev::KEY_UP => Some(InputEvent::ArrowUp),
+            evdev::KEY_DOWN => Some(InputEvent::ArrowDown),
+            evdev::KEY_LEFT => Some(InputEvent::ArrowLeft),
+            evdev::KEY_RIGHT => Some(InputEvent::ArrowRight),
+            evdev::BTN_LEFT => Some(self.cursor.click()),
+            other => self
+                .keymap
+                .decode(other, self.shift.is_active())
+                .map(InputEvent::KeyChar),
+        }
+    }
+}
+
+impl<R: RawEventSource, K: Keymap> InputSource for EvdevInputSource<R, K> {
+    fn poll_event(&mut self) -> Result<Option<InputEvent>, InputFault> {
+        loop {
+            let Some(raw) = self.origin.poll_raw()? else {
+                return Ok(None);
+            };
+            if let Some(event) = self.absorb(raw) {
+                return Ok(Some(event));
+            }
+        }
+    }
+}
+
+/// [`InputSource`] decorator counting polled semantic events and `CapsLock` navigation toggles.
+pub struct CountedInputSource<S> {
+    origin: S,
+    events: u64,
+    capslock_toggles: u64,
+}
+
+impl<S> CountedInputSource<S> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: S) -> Self {
+        Self {
+            origin,
+            events: 0,
+            capslock_toggles: 0,
+        }
+    }
+
+    /// Total semantic [`InputEvent`]s returned.
+    #[must_use]
+    pub const fn events(&self) -> u64 {
+        self.events
+    }
+
+    /// Total `CapsLock` navigation toggles observed.
+    #[must_use]
+    pub const fn capslock_toggles(&self) -> u64 {
+        self.capslock_toggles
+    }
+
+    /// Borrows the inner input source.
+    #[must_use]
+    pub const fn inner(&self) -> &S {
+        &self.origin
+    }
+
+    /// Releases the inner input source.
+    #[must_use]
+    pub fn into_inner(self) -> S {
+        self.origin
+    }
+}
+
+impl<S: InputSource> InputSource for CountedInputSource<S> {
+    fn poll_event(&mut self) -> Result<Option<InputEvent>, InputFault> {
+        let Some(event) = self.origin.poll_event()? else {
+            return Ok(None);
+        };
+        self.events = self.events.saturating_add(1);
+        if event == InputEvent::CapsLockToggle {
+            self.capslock_toggles = self.capslock_toggles.saturating_add(1);
+        }
+        Ok(Some(event))
+    }
+}
+
+/// [`InputSource`] decorator recording every polled [`InputEvent`] into an [`InputAuditSink`].
+pub struct AuditedInputSource<S, L> {
+    origin: S,
+    sink: L,
+}
+
+impl<S, L> AuditedInputSource<S, L> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: S, sink: L) -> Self {
+        Self { origin, sink }
+    }
+
+    /// Borrows the audit sink.
+    #[must_use]
+    pub const fn sink(&self) -> &L {
+        &self.sink
+    }
+
+    /// Borrows the inner input source.
+    #[must_use]
+    pub const fn inner(&self) -> &S {
+        &self.origin
+    }
+
+    /// Releases the inner input source and audit sink.
+    #[must_use]
+    pub fn into_parts(self) -> (S, L) {
+        (self.origin, self.sink)
+    }
+}
+
+impl<S: InputSource, L: InputAuditSink> InputSource for AuditedInputSource<S, L> {
+    fn poll_event(&mut self) -> Result<Option<InputEvent>, InputFault> {
+        let Some(event) = self.origin.poll_event()? else {
+            return Ok(None);
+        };
+        self.sink.record(event);
+        Ok(Some(event))
+    }
+}
+
+/// Deterministic scripted [`RawEventSource`] fake for zero-hardware tests.
+pub struct FkRawEventSource<const N: usize> {
+    events: [Option<RawInputEvent>; N],
+    len: usize,
+    cursor: usize,
+}
+
+impl<const N: usize> FkRawEventSource<N> {
+    /// Code-free primary constructor for an empty scripted raw source.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            events: [None; N],
+            len: 0,
+            cursor: 0,
+        }
+    }
+
+    /// Appends a raw event to the scripted queue (returns `false` if full).
+    pub fn push(&mut self, event: RawInputEvent) -> bool {
+        if self.len >= N {
+            return false;
+        }
+        self.events[self.len] = Some(event);
+        self.len += 1;
+        true
+    }
+}
+
+impl<const N: usize> Default for FkRawEventSource<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> RawEventSource for FkRawEventSource<N> {
+    fn poll_raw(&mut self) -> Result<Option<RawInputEvent>, InputFault> {
+        if self.cursor >= self.len {
+            return Ok(None);
+        }
+        let item = self.events[self.cursor];
+        self.cursor += 1;
+        Ok(item)
+    }
+}
+
+/// Deterministic scripted [`InputSource`] fake for zero-hardware desktop tests.
+pub struct FkInputSource<const N: usize> {
+    events: [Option<InputEvent>; N],
+    len: usize,
+    cursor: usize,
+}
+
+impl<const N: usize> FkInputSource<N> {
+    /// Code-free primary constructor for an empty scripted semantic input source.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            events: [None; N],
+            len: 0,
+            cursor: 0,
+        }
+    }
+
+    /// Appends a semantic event to the scripted queue (returns `false` if full).
+    pub fn push(&mut self, event: InputEvent) -> bool {
+        if self.len >= N {
+            return false;
+        }
+        self.events[self.len] = Some(event);
+        self.len += 1;
+        true
+    }
+}
+
+impl<const N: usize> Default for FkInputSource<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> InputSource for FkInputSource<N> {
+    fn poll_event(&mut self) -> Result<Option<InputEvent>, InputFault> {
+        if self.cursor >= self.len {
+            return Ok(None);
+        }
+        let item = self.events[self.cursor];
+        self.cursor += 1;
+        Ok(item)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evdev_translates_capslock_wasd_and_shift_through_decorator_stack() {
+        let mut raw = FkRawEventSource::<12>::new();
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_CAPSLOCK)));
+        assert!(raw.push(RawInputEvent::key_repeat(evdev::KEY_CAPSLOCK)));
+        assert!(raw.push(RawInputEvent::key_release(evdev::KEY_CAPSLOCK)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_D)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_LEFTSHIFT)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_A)));
+        assert!(raw.push(RawInputEvent::key_release(evdev::KEY_LEFTSHIFT)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_ENTER)));
+
+        let mut source = AuditedInputSource::new(
+            CountedInputSource::new(EvdevInputSource::new(
+                NoRepeatRawSource::new(raw),
+                PointerBounds::new(640, 480),
+            )),
+            RingInputLog::<8>::new(),
+        );
+
+        assert_eq!(source.poll_event(), Ok(Some(InputEvent::CapsLockToggle)));
+        assert_eq!(source.poll_event(), Ok(Some(InputEvent::KeyChar('d'))));
+        assert_eq!(source.poll_event(), Ok(Some(InputEvent::KeyChar('A'))));
+        assert_eq!(source.poll_event(), Ok(Some(InputEvent::Enter)));
+        assert_eq!(source.poll_event(), Ok(None));
+
+        assert_eq!(source.inner().events(), 4);
+        assert_eq!(source.inner().capslock_toggles(), 1);
+        assert_eq!(source.sink().total(), 4);
+        assert_eq!(source.sink().latest(), Some(InputEvent::Enter));
+    }
+
+    #[test]
+    fn evdev_scales_tablet_abs_coordinates_into_pointer_click() {
+        let mut raw = FkRawEventSource::<4>::new();
+        assert!(raw.push(RawInputEvent::new(evdev::EV_ABS, evdev::ABS_X, 16_384)));
+        assert!(raw.push(RawInputEvent::new(evdev::EV_ABS, evdev::ABS_Y, 16_384)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::BTN_LEFT)));
+
+        let mut source = EvdevInputSource::new(raw, PointerBounds::new(640, 480));
+        assert_eq!(
+            source.poll_event(),
+            Ok(Some(InputEvent::PointerClick { x: 320, y: 240 }))
+        );
+    }
+
+    #[test]
+    fn raw_event_decodes_little_endian_wire_format() {
+        let bytes = [0x01, 0x00, 0x3a, 0x00, 0x01, 0x00, 0x00, 0x00];
+        let ev = RawInputEvent::from_le_bytes(bytes);
+        assert_eq!(ev, RawInputEvent::key_press(evdev::KEY_CAPSLOCK));
+    }
+}
