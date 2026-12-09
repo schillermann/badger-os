@@ -6,9 +6,9 @@ This document defines the core architectural direction of **Badger OS**: an arch
 
 Because drivers, compositors, and system services live in user space and are composed via declarative capability manifests, Badger OS scales cleanly across three intended device classes:
 
-1. **Headless Single-Board Computers (SBCs):** Single-board computers running without a monitor (such as Raspberry Pi boards, home/edge appliances, or dedicated network nodes). Only the microkernel, required hardware drivers, storage, and serial/network services are launched—omitting any display or compositor stack.
+1. **Headless Single-Board Computers (SBCs):** Single-board computers running without a monitor (such as Raspberry Pi boards, home/edge appliances, or dedicated network nodes). Only the microkernel, required hardware drivers, storage, and serial/network services—including the minimal text shell (`badger-shell`)—are launched, omitting any display or compositor stack.
 2. **Display-Board Monitors:** Dedicated monitors acting as information boards, status dashboards, or digital signage. The system boots directly into a minimal graphics/compositor pipeline presenting one or more sandboxed display applications, with optional touch, keyboard, or mouse interaction and without interactive desktop clutter.
-3. **Classic PCs:** Traditional desktop and workstation PCs providing full interactive sessions with display, keyboard, mouse, and touch input, multi-user realms, protected system settings, and general-purpose sandboxed applications.
+3. **Classic PCs:** Traditional desktop and workstation PCs booting directly into the graphical Compositor and Intent-First Desktop (`badger-desktop-shell`) with full interactive display, keyboard, mouse, and touch input, multi-user realms, protected system settings, and general-purpose sandboxed applications. Classic PCs do not include a non-graphical text shell in their normal boot path (A/B root rollback in `badger-store` recovers from broken graphics updates; developer CLIs run as regular sandboxed apps when needed — see [ADR-005](DECISIONS.md#adr-005-separate-headless-cli--desktop-profiles-app-owned-intent-output--follow-ups)).
 
 Where local interaction is present, Badger OS supports control via **keyboard, mouse, or touch** through isolated user-space input drivers routed to the trusted Compositor.
 

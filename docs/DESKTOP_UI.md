@@ -49,6 +49,13 @@ As the user types, the Intent Surface updates a short list of **2 to 4 ranked su
 
 This live ranking makes occasional misclassifications painless: if the top guess is wrong, the user presses `↓` and `Enter`—and that correction automatically teaches the system for next time.
 
+### Output, Follow-Up Inputs & Focus Preservation
+The Central Intent Surface is strictly a **stateless, trusted launcher and dispatcher**—not a chat transcript or monolithic command console (see [ADR-005](DECISIONS.md#adr-005-separate-headless-cli--desktop-profiles-app-owned-intent-output--follow-ups)):
+* **App-Owned Output & Follow-Up Prompts:** Whenever an executed intent produces readable output or requires follow-up input (e.g., calculation results, Wi-Fi password, search results, settings form, or build logs), it opens or focuses the **dedicated, least-privilege target app** as a workspace task. Because apps render declarative [`UiTree`](DECISIONS.md#adr-001-hybrid-ui-model--declarative-ui-trees-by-default-capability-gated-mediasurface)s in a single 4 KiB page, this is lightweight, visually uniform, and keeps app-specific state and credentials out of the trusted Intent Surface. Background tasks that need user input later signal **`PendingInput`** in the right-side Status Rail.
+* **Focus-Preserving One-Shot System Actions:** Trivial system actions that require no follow-up input (e.g., adjusting volume, changing brightness, toggling dark mode) execute without stealing focus from the currently active task, surfacing only a brief, non-intrusive confirmation.
+* **No Catch-All "Intent Output App":** Routing all outputs into a single shared output app is explicitly avoided, as it would accumulate ambient capabilities across domains and weaken Badger OS's zero-trust model.
+* **No Bare-Metal Text Shell on Classic PCs:** Classic PCs boot directly into the graphical Compositor and Intent-First Desktop; `badger-shell` belongs exclusively to the Headless SBC and serial bring-up profile. If developers need interactive CLI workflows (such as `git` or `cargo` alongside [ADR-002](DECISIONS.md#adr-002-content-addressed-storage-with-path-tree-projections-git-compatible)), they run inside a regular sandboxed desktop app rather than as a non-graphical desktop boot mode.
+
 ---
 
 ## 3. LLM-Free Probabilistic Intent Resolution

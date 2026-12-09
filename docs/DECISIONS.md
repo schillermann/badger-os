@@ -11,6 +11,7 @@ Short, binding records of architectural decisions, including the **rejected** al
 | [002](#adr-002-content-addressed-storage-with-path-tree-projections-git-compatible) | Content-addressed storage with path-tree projections (Git-compatible) | **Accepted** | 2026-12-08 |
 | [003](#adr-003-reject-verifiable-bytecode-capability-modules-keep-native-rust-elf) | Reject verifiable bytecode modules (keep native Rust ELF) | **Rejected** | 2026-12-08 |
 | [004](#adr-004-reject-orthogonal-persistence-keep-explicit-lifecycle--saving) | Reject orthogonal persistence (keep explicit lifecycle & saving) | **Rejected** | 2026-12-08 |
+| [005](#adr-005-separate-headless-cli--desktop-profiles-app-owned-intent-output--follow-ups) | Separate Headless CLI & Desktop profiles; app-owned intent output & follow-ups | **Accepted** | 2026-12-09 |
 
 Context: these decisions came out of the question *"What would Badger OS look like free of all historical baggage (POSIX, X11/Wayland, ELF/C-ABI, scancodes, file paths)?"* after Phase 6 (intent-first desktop + `badger-compositor`) was completed.
 
@@ -113,3 +114,31 @@ Transparently persisting the entire running system/app memory so that power loss
 
 ### Decision
 Keep a **classic explicit lifecycle**: boot → realm unlock → apps start fresh; apps save explicitly. **Targeted, versioned state persistence per feature remains allowed** (precedent: `UserIntentProfile` via `ProfileVault` with `PROFILE_FORMAT_VERSION`), but never as a global system principle. Revisit only with a new ADR.
+
+---
+
+## ADR-005: Separate Headless CLI & Desktop profiles; app-owned intent output & follow-ups
+
+**Status:** Accepted (2026-12-09).
+
+### Context
+Badger OS currently contains both a text-based interactive shell (`apps/shell`, introduced in Phase 4) and a graphical Intent-First Desktop (`apps/desktop-shell`, introduced in Phase 6). Two design questions needed a binding boundary:
+1. Does a Classic PC desktop need a non-graphical text shell in its boot path, or is that historical baggage?
+2. When a user executes an action in the Central Intent Surface, where should its output and follow-up prompts live?
+
+### Decision
+1. **Strict Device-Profile Separation (`badger-shell` vs. `badger-desktop-shell`):**
+   - **Classic PC profile** boots directly into the graphical Compositor and Intent-First Desktop (`badger-desktop-shell`), with no bare-metal text shell in the desktop boot path. Broken graphics updates are handled by A/B system-root rollback in `badger-store`, not by dropping end users into a Linux-style rescue TTY.
+   - **Headless SBC / Bring-up profile** uses `badger-shell` over serial/network with no graphics or compositor stack.
+   - **Developer CLI workflows on Classic PCs** (e.g. `git`, `cargo` alongside [ADR-002](#adr-002-content-addressed-storage-with-path-tree-projections-git-compatible)), when needed, run inside a regular sandboxed desktop app—not as a non-graphical boot mode.
+2. **Stateless Intent Surface; App-Owned Output & Follow-Up Inputs:**
+   - The trusted Central Intent Surface remains minimal and stateless: it resolves an intent and dispatches it.
+   - Any intent that produces readable output or requires follow-up input (e.g. calculation results, Wi-Fi password, settings forms, search results) opens or focuses its **dedicated, least-privilege target app** as a workspace task rendering a declarative [`UiTree`](#adr-001-hybrid-ui-model--declarative-ui-trees-by-default-capability-gated-mediasurface) (and signaling later follow-ups via `PendingInput` in the Status Rail).
+   - **Exception (Focus Preservation):** Trivial one-shot system actions without follow-up input (e.g. volume, brightness, dark mode) execute without stealing focus from the active task, showing only a brief non-intrusive confirmation.
+   - **Rejected alternative:** Routing all intent outputs into a single catch-all "intent output app" is rejected because it would accumulate cross-domain capabilities and undermine zero-trust isolation.
+
+### Consequences
+- ➕ Trusted Intent Surface stays tiny, auditable, and free of app-specific dialog logic or credentials.
+- ➕ Capability isolation is preserved: every follow-up prompt runs strictly inside the specialized app/broker holding only the required capabilities.
+- ➕ Declarative `UiTree` tasks (4 KiB frozen page) make opening a dedicated app fast and visually uniform rather than heavy.
+- ➖ Classic PC and Headless SBC boot wiring should be separated into explicit profiles (removing `ShellKernel` from the desktop boot chain in `adapter-aarch64` when desktop bring-up matures).
