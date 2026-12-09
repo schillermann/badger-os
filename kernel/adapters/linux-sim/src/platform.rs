@@ -3823,4 +3823,126 @@ mod tests {
         assert_eq!(r3.metrics.primary_card, Rect::new(0, 0, w, h));
         assert_ne!(fb.checksum(), hash_split);
     }
+
+    #[test]
+    fn linux_sim_compositor_renders_declarative_ui_trees_and_rejects_ungranted_media_surface() {
+        use badger_abi::TaskStatus;
+        use badger_compositor::{
+            AuditedUiTree, BoundedUiTree, CapabilityGatedUiTree, Color, DesktopCompositor,
+            DesktopScene, DesktopTheme, FkMediaSurface, FkUiTreeSource, FrozenUiPage, NavFocus,
+            RingUiLog, SliceFramebuffer, StatusPillData, SurfaceGrant, UiAuditEvent, UiFault,
+            UiFrame, UiLimits, UiNode, UiTree, UiTreeSource,
+        };
+        use badger_intent::ProposalList;
+        use badger_loader::{IntentManifest, UiSurface};
+        use badger_storage::AppId;
+        use badger_workspace::{TaskKind, Workspace};
+
+        let mut ws = Workspace::new();
+        let camera = ws
+            .open_task(
+                TaskKind::Note,
+                "Camera Note",
+                "Live preview",
+                TaskStatus::Idle,
+                true,
+            )
+            .expect("open camera task");
+
+        // Loader side: `ui=` in the bundle manifest decides the compositor SurfaceGrant
+        let app = AppId::new(77).unwrap();
+        let declarative_manifest =
+            IntentManifest::parse(app, "version=1\nintent=note.create\nlabel=Cam\n").unwrap();
+        let media_manifest =
+            IntentManifest::parse(app, "version=1\nintent=note.create\nlabel=Cam\nui=media\n")
+                .unwrap();
+        assert_eq!(declarative_manifest.ui(), UiSurface::Declarative);
+        let denied_grant = SurfaceGrant::from_media_flag(
+            declarative_manifest.least_privilege_grant().media_surface(),
+        );
+        let media_grant =
+            SurfaceGrant::from_media_flag(media_manifest.least_privilege_grant().media_surface());
+
+        // App side: publishes a tree with a MediaSurface into a frozen page
+        let tree = UiTree::empty()
+            .with(0, UiNode::heading("Camera").unwrap())
+            .unwrap()
+            .with(
+                0,
+                UiNode::MediaSurface {
+                    surface_id: 5,
+                    width: 160,
+                    height: 90,
+                },
+            )
+            .unwrap()
+            .with(0, UiNode::action("Capture", 1).unwrap())
+            .unwrap();
+        let page = FrozenUiPage::freeze(FkUiTreeSource::new(tree)).unwrap();
+
+        let mut log = RingUiLog::<4>::new();
+        let rejected = AuditedUiTree::new(
+            CapabilityGatedUiTree::new(
+                BoundedUiTree::new(page.reader(), UiLimits::compositor_default()),
+                denied_grant,
+            ),
+            &mut log,
+        )
+        .ui_tree();
+        assert_eq!(rejected, Err(UiFault::MediaSurfaceDenied { surface_id: 5 }));
+        let accepted = AuditedUiTree::new(
+            CapabilityGatedUiTree::new(
+                BoundedUiTree::new(page.reader(), UiLimits::compositor_default()),
+                media_grant,
+            ),
+            &mut log,
+        )
+        .ui_tree()
+        .expect("granted media tree");
+        assert_eq!(
+            log.get(1),
+            Some(UiAuditEvent::Accepted { nodes: 3, media: 1 })
+        );
+
+        let compositor = DesktopCompositor::new();
+        let base = DesktopScene::new(
+            &ws,
+            ProposalList::empty(),
+            "",
+            false,
+            0,
+            NavFocus::NavApp,
+            DesktopTheme::calm_light(),
+            StatusPillData::new("09:30", "WED 09 DEC", true, 80),
+        );
+        let (w, h) = (640u32, 360u32);
+        let mut buf = vec![0u32; (w * h) as usize];
+        let mut fb = SliceFramebuffer::new(&mut buf, w, h).expect("slice framebuffer");
+
+        compositor.render(&base, &mut fb);
+        let hash_plain = fb.checksum();
+
+        let rejected_scene = base.with_ui(UiFrame::new(camera, rejected.as_ref().map_err(|f| *f)));
+        compositor.render(&rejected_scene, &mut fb);
+        let hash_rejected = fb.checksum();
+        compositor.render(&rejected_scene, &mut fb);
+        assert_eq!(
+            fb.checksum(),
+            hash_rejected,
+            "deterministic rejection snapshot"
+        );
+        assert_ne!(hash_rejected, hash_plain);
+
+        let lime = Color::rgb(0, 255, 0);
+        let media = FkMediaSurface::new(lime, Color::rgb(0, 0, 0), 8);
+        let media_scene = base.with_ui(UiFrame::new(camera, Ok(&accepted)).with_media(&media));
+        compositor.render(&media_scene, &mut fb);
+        let hash_media = fb.checksum();
+        assert_ne!(hash_media, hash_rejected);
+        assert!(fb.pixels().iter().any(|&px| px == lime.raw()));
+
+        // Rejected frame never shows any media pixels
+        compositor.render(&rejected_scene, &mut fb);
+        assert!(!fb.pixels().iter().any(|&px| px == lime.raw()));
+    }
 }

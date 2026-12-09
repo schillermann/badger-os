@@ -2,9 +2,10 @@
 //! [`IntentBroker`] launching in Elegant Objects style:
 //! - [`IntentManifest`]: parsed from `bundle/intent.manifest`, declaring the supported
 //!   [`IntentKind`], human-readable label, coarse [`NetworkTier`] (`Offline` / `LanOnly` /
-//!   `InternetOnly`), page ceiling, and seed phrases for [`badger_intent::ManifestIntentResolver`].
+//!   `InternetOnly`), [`UiSurface`] (`ui=declarative|media`, ADR-001), page ceiling, and seed
+//!   phrases for [`badger_intent::ManifestIntentResolver`].
 //! - [`ManifestSource`] contract + [`BundleManifestSource`] + [`FkManifestSource`] +
-//!   [`NetworkBoundedManifestSource`] decorator.
+//!   [`NetworkBoundedManifestSource`] and [`UiSurfaceBoundedManifestSource`] decorators.
 //! - [`IntentBroker`] contract + [`ManifestIntentBroker`] + composable decorators
 //!   ([`LocalIntentOnlyBroker`], [`AuditedIntentBroker`], [`RingBrokerLog`]).
 
@@ -87,6 +88,51 @@ impl NetworkTier {
     }
 }
 
+/// UI surface model requested by a sandboxed application manifest (ADR-001).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UiSurface {
+    /// Declarative UI tree only — the app never touches pixels (default).
+    Declarative,
+    /// Declarative UI tree plus one capability-gated isolated `MediaSurface` region.
+    Media,
+}
+
+impl UiSurface {
+    /// Parses a manifest `ui=` value (`declarative`, `media`).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "declarative" => Some(Self::Declarative),
+            "media" => Some(Self::Media),
+            _ => None,
+        }
+    }
+
+    /// Canonical manifest string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Declarative => "declarative",
+            Self::Media => "media",
+        }
+    }
+
+    /// Monotonic privilege rank (`Declarative < Media`).
+    #[must_use]
+    pub const fn privilege_rank(self) -> u8 {
+        match self {
+            Self::Declarative => 0,
+            Self::Media => 1,
+        }
+    }
+
+    /// Returns `true` when `self` does not exceed `ceiling`.
+    #[must_use]
+    pub const fn within(self, ceiling: Self) -> bool {
+        self.privilege_rank() <= ceiling.privilege_rank()
+    }
+}
+
 /// Immutable least-privilege capability grant derived strictly from an [`IntentManifest`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CapabilityGrant {
@@ -94,6 +140,7 @@ pub struct CapabilityGrant {
     data_read_write: bool,
     network: NetworkTier,
     max_pages: usize,
+    media_surface: bool,
 }
 
 impl CapabilityGrant {
@@ -104,13 +151,21 @@ impl CapabilityGrant {
         data_read_write: bool,
         network: NetworkTier,
         max_pages: usize,
+        media_surface: bool,
     ) -> Self {
         Self {
             bundle_read_only,
             data_read_write,
             network,
             max_pages,
+            media_surface,
         }
+    }
+
+    /// Whether the compositor may accept an isolated `MediaSurface` node from this app.
+    #[must_use]
+    pub const fn media_surface(self) -> bool {
+        self.media_surface
     }
 
     /// Whether read-only `BundleCap` access is granted.
@@ -157,6 +212,8 @@ pub enum ManifestFault {
     InvalidMaxPages,
     /// More than [`MAX_ENTRY_SEEDS`] `seed=` entries were declared.
     TooManySeeds,
+    /// `ui=` value was not one of `declarative`, `media`.
+    InvalidUiSurface,
     /// No manifest was registered for the requested [`AppId`].
     NotFound(AppId),
     /// Fixed-capacity manifest registry is full.
@@ -165,6 +222,11 @@ pub enum ManifestFault {
     NetworkTierDenied {
         requested: NetworkTier,
         ceiling: NetworkTier,
+    },
+    /// Manifest requested a [`UiSurface`] exceeding policy ceiling.
+    UiSurfaceDenied {
+        requested: UiSurface,
+        ceiling: UiSurface,
     },
     /// Underlying `badger-storage` service failed while reading `bundle/`.
     Storage(StorageFault),
@@ -181,18 +243,27 @@ impl fmt::Display for ManifestFault {
         match self {
             Self::InvalidEncoding => f.write_str("invalid UTF-8 or oversized intent manifest"),
             Self::MalformedLine => f.write_str("malformed line in intent manifest"),
-            Self::UnsupportedVersion => f.write_str("missing or unsupported intent manifest version"),
+            Self::UnsupportedVersion => {
+                f.write_str("missing or unsupported intent manifest version")
+            }
             Self::InvalidIntent => f.write_str("missing or unknown intent key in manifest"),
             Self::MissingLabel => f.write_str("missing app label in intent manifest"),
             Self::InvalidNetworkTier => f.write_str("invalid network tier in intent manifest"),
             Self::InvalidMaxPages => f.write_str("invalid max_pages value in intent manifest"),
             Self::TooManySeeds => f.write_str("intent manifest exceeded maximum seed count"),
+            Self::InvalidUiSurface => f.write_str("invalid ui surface in intent manifest"),
             Self::NotFound(app) => write!(f, "intent manifest not found for {app}"),
             Self::RegistryFull => f.write_str("manifest source registry capacity exceeded"),
             Self::NetworkTierDenied { requested, ceiling } => write!(
                 f,
                 "manifest network tier {:?} exceeds allowed ceiling {:?}",
                 requested, ceiling
+            ),
+            Self::UiSurfaceDenied { requested, ceiling } => write!(
+                f,
+                "manifest ui surface `{}` exceeds allowed ceiling `{}`",
+                requested.as_str(),
+                ceiling.as_str()
             ),
             Self::Storage(err) => write!(f, "manifest storage fault: {err}"),
         }
@@ -206,6 +277,7 @@ pub struct IntentManifest {
     intent: IntentKind,
     label: FixedStr<MAX_PROPOSAL_TITLE_BYTES>,
     network: NetworkTier,
+    ui: UiSurface,
     data_read_write: bool,
     max_pages: usize,
     seeds: [FixedStr<MAX_TOKEN_BYTES>; MAX_ENTRY_SEEDS],
@@ -219,6 +291,7 @@ impl IntentManifest {
         let mut intent: Option<IntentKind> = None;
         let mut label: Option<FixedStr<MAX_PROPOSAL_TITLE_BYTES>> = None;
         let mut network = NetworkTier::Offline;
+        let mut ui = UiSurface::Declarative;
         let mut data_read_write = true;
         let mut max_pages = DEFAULT_MANIFEST_MAX_PAGES;
         let mut seeds = [FixedStr::empty(); MAX_ENTRY_SEEDS];
@@ -255,6 +328,9 @@ impl IntentManifest {
                 }
                 "net" => {
                     network = NetworkTier::parse(val).ok_or(ManifestFault::InvalidNetworkTier)?;
+                }
+                "ui" => {
+                    ui = UiSurface::parse(val).ok_or(ManifestFault::InvalidUiSurface)?;
                 }
                 "data" => match val {
                     "rw" => data_read_write = true,
@@ -293,6 +369,7 @@ impl IntentManifest {
             intent: intent.ok_or(ManifestFault::InvalidIntent)?,
             label: label.ok_or(ManifestFault::MissingLabel)?,
             network,
+            ui,
             data_read_write,
             max_pages,
             seeds,
@@ -324,6 +401,12 @@ impl IntentManifest {
         self.network
     }
 
+    /// Requested [`UiSurface`] model (`Declarative` unless `ui=media` is declared).
+    #[must_use]
+    pub const fn ui(&self) -> UiSurface {
+        self.ui
+    }
+
     /// Maximum 4 KiB pages authorized for this app.
     #[must_use]
     pub const fn max_pages(&self) -> usize {
@@ -338,7 +421,13 @@ impl IntentManifest {
     /// Derives the least-privilege [`CapabilityGrant`] authorized by this manifest.
     #[must_use]
     pub const fn least_privilege_grant(&self) -> CapabilityGrant {
-        CapabilityGrant::new(true, self.data_read_write, self.network, self.max_pages)
+        CapabilityGrant::new(
+            true,
+            self.data_read_write,
+            self.network,
+            self.max_pages,
+            matches!(self.ui, UiSurface::Media),
+        )
     }
 
     /// Converts this manifest into a [`ManifestIntentEntry`] consumable by
@@ -555,6 +644,45 @@ impl<M: ManifestSource> ManifestSource for NetworkBoundedManifestSource<M> {
     }
 }
 
+/// [`ManifestSource`] decorator enforcing a maximum allowed [`UiSurface`] ceiling (e.g. kiosk or
+/// low-trust realms permitting declarative UI trees only).
+#[derive(Debug)]
+pub struct UiSurfaceBoundedManifestSource<M> {
+    origin: M,
+    ceiling: UiSurface,
+}
+
+impl<M> UiSurfaceBoundedManifestSource<M> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: M, ceiling: UiSurface) -> Self {
+        Self { origin, ceiling }
+    }
+
+    /// Borrows the wrapped [`ManifestSource`].
+    #[must_use]
+    pub const fn origin(&self) -> &M {
+        &self.origin
+    }
+}
+
+impl<M: ManifestSource> ManifestSource for UiSurfaceBoundedManifestSource<M> {
+    fn fetch_manifest(&mut self, app: AppId) -> Result<IntentManifest, ManifestFault> {
+        let manifest = self.origin.fetch_manifest(app)?;
+        if !manifest.ui().within(self.ceiling) {
+            return Err(ManifestFault::UiSurfaceDenied {
+                requested: manifest.ui(),
+                ceiling: self.ceiling,
+            });
+        }
+        Ok(manifest)
+    }
+
+    fn list_manifest_apps(&self, out: &mut [Option<AppId>]) -> usize {
+        self.origin.list_manifest_apps(out)
+    }
+}
+
 /// Immutable receipt returned by an [`IntentBroker`] after launching a sandboxed app.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BrokeredLaunch {
@@ -632,10 +760,18 @@ impl fmt::Display for BrokerFault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoHandlerForIntent(kind) => {
-                write!(f, "no installed app handles intent `{}`", kind.manifest_key())
+                write!(
+                    f,
+                    "no installed app handles intent `{}`",
+                    kind.manifest_key()
+                )
             }
             Self::IntentDenied(kind) => {
-                write!(f, "intent `{}` denied by broker policy", kind.manifest_key())
+                write!(
+                    f,
+                    "intent `{}` denied by broker policy",
+                    kind.manifest_key()
+                )
             }
             Self::ManifestPageCeilingExceeded { mapped, limit } => {
                 write!(
@@ -702,8 +838,13 @@ impl<M, E, L, const MAX_APPS: usize, const ELF_BUF: usize>
     }
 }
 
-impl<M: ManifestSource, E: ElfSource, L: AppLoader, const MAX_APPS: usize, const ELF_BUF: usize>
-    IntentBroker for ManifestIntentBroker<M, E, L, MAX_APPS, ELF_BUF>
+impl<
+        M: ManifestSource,
+        E: ElfSource,
+        L: AppLoader,
+        const MAX_APPS: usize,
+        const ELF_BUF: usize,
+    > IntentBroker for ManifestIntentBroker<M, E, L, MAX_APPS, ELF_BUF>
 {
     fn launch_for_intent(
         &mut self,
@@ -731,8 +872,13 @@ impl<M: ManifestSource, E: ElfSource, L: AppLoader, const MAX_APPS: usize, const
     }
 }
 
-impl<M: ManifestSource, E: ElfSource, L: AppLoader, const MAX_APPS: usize, const ELF_BUF: usize>
-    ManifestIntentBroker<M, E, L, MAX_APPS, ELF_BUF>
+impl<
+        M: ManifestSource,
+        E: ElfSource,
+        L: AppLoader,
+        const MAX_APPS: usize,
+        const ELF_BUF: usize,
+    > ManifestIntentBroker<M, E, L, MAX_APPS, ELF_BUF>
 {
     fn launch_with_manifest(
         &mut self,
@@ -741,9 +887,10 @@ impl<M: ManifestSource, E: ElfSource, L: AppLoader, const MAX_APPS: usize, const
     ) -> Result<BrokeredLaunch, BrokerFault> {
         let mut elf_buf = [0u8; ELF_BUF];
         let elf_len = self.elves.fetch_elf(manifest.app(), &mut elf_buf)?;
-        let loaded = self
-            .loader
-            .load(LaunchRequest::new(realm, manifest.app()), &elf_buf[..elf_len])?;
+        let loaded = self.loader.load(
+            LaunchRequest::new(realm, manifest.app()),
+            &elf_buf[..elf_len],
+        )?;
         if loaded.image().mapped_pages() > manifest.max_pages() {
             let _ = self.loader.unload(loaded.instance());
             return Err(BrokerFault::ManifestPageCeilingExceeded {
@@ -806,10 +953,7 @@ pub enum BrokerAuditEvent {
         network: NetworkTier,
     },
     /// An intent launch attempt was denied or failed.
-    Denied {
-        realm: RealmId,
-        fault: BrokerFault,
-    },
+    Denied { realm: RealmId, fault: BrokerFault },
 }
 
 /// Sink contract receiving immutable [`BrokerAuditEvent`] records.
@@ -1043,7 +1187,10 @@ seed=notiz
 
         let mut bundle = ContainerArchive::<8, 2048>::new();
         bundle
-            .put(ScopedPath::parse("bin/app.elf").unwrap(), &elf_bytes[..elf_len])
+            .put(
+                ScopedPath::parse("bin/app.elf").unwrap(),
+                &elf_bytes[..elf_len],
+            )
             .unwrap();
         bundle
             .put(
@@ -1101,6 +1248,53 @@ seed=notiz
         let mut out = [0u8; 0x600];
         let fetched = bundle_elves.fetch_elf(sheet_app, &mut out).unwrap();
         assert_eq!(fetched, elf_len);
+    }
+
+    const CAMERA_MANIFEST: &str = "\
+version=1
+intent=note.create
+label=CameraNote
+ui=media
+seed=foto
+";
+
+    #[test]
+    fn ui_surface_manifest_key_maps_to_media_grant_and_is_policy_bounded() {
+        let sheet = AppId::new(40).unwrap();
+        let camera = AppId::new(41).unwrap();
+
+        // Default is declarative-only: no MediaSurface capability
+        let declarative = IntentManifest::parse(sheet, SHEET_MANIFEST).unwrap();
+        assert_eq!(declarative.ui(), UiSurface::Declarative);
+        assert!(!declarative.least_privilege_grant().media_surface());
+
+        // ui=media grants the isolated MediaSurface capability
+        let media = IntentManifest::parse(camera, CAMERA_MANIFEST).unwrap();
+        assert_eq!(media.ui(), UiSurface::Media);
+        assert!(media.least_privilege_grant().media_surface());
+
+        // Unknown ui value rejected
+        assert_eq!(
+            IntentManifest::parse(camera, "version=1\nintent=calc.open\nlabel=X\nui=gpu\n")
+                .unwrap_err(),
+            ManifestFault::InvalidUiSurface
+        );
+
+        // Declarative-only ceiling rejects media apps but keeps declarative apps working
+        let mut manifests = FkManifestSource::<4>::new();
+        manifests.insert(declarative).unwrap();
+        manifests.insert(media).unwrap();
+        let mut bounded = UiSurfaceBoundedManifestSource::new(manifests, UiSurface::Declarative);
+        assert_eq!(
+            bounded.fetch_manifest(camera).unwrap_err(),
+            ManifestFault::UiSurfaceDenied {
+                requested: UiSurface::Media,
+                ceiling: UiSurface::Declarative,
+            }
+        );
+        assert_eq!(bounded.fetch_manifest(sheet).unwrap().app(), sheet);
+        let mut out = [None; 4];
+        assert_eq!(bounded.list_manifest_apps(&mut out), 2);
     }
 
     #[test]

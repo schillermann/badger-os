@@ -34,9 +34,10 @@ pub use intent::{
     AuditedIntentBroker, BrokerAuditEvent, BrokerAuditSink, BrokerFault, BrokeredLaunch,
     BundleManifestSource, CapabilityGrant, FkManifestSource, IntentBroker, IntentManifest,
     LocalIntentOnlyBroker, ManifestFault, ManifestIntentBroker, ManifestSource,
-    NetworkBoundedManifestSource, NetworkTier, RingBrokerLog, DEFAULT_BROKER_AUDIT_CAP,
-    DEFAULT_BUNDLE_MANIFEST_PATH, DEFAULT_MANIFEST_MAX_PAGES, DEFAULT_MAX_MANIFEST_APPS,
-    MANIFEST_FORMAT_VERSION, MAX_MANIFEST_BYTES,
+    NetworkBoundedManifestSource, NetworkTier, RingBrokerLog, UiSurface,
+    UiSurfaceBoundedManifestSource, DEFAULT_BROKER_AUDIT_CAP, DEFAULT_BUNDLE_MANIFEST_PATH,
+    DEFAULT_MANIFEST_MAX_PAGES, DEFAULT_MAX_MANIFEST_APPS, MANIFEST_FORMAT_VERSION,
+    MAX_MANIFEST_BYTES,
 };
 pub use loader::{
     AppLoader, ArchPinnedLoader, AuditedLoader, DynamicAppLoader, InstanceId, LaunchRequest,

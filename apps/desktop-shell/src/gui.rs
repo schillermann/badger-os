@@ -7,7 +7,9 @@ use std::net::{TcpListener, TcpStream};
 use badger_abi::TaskStatus;
 use badger_compositor::{
     DesktopCompositor, DesktopScene, DesktopTheme, NavFocus, SliceFramebuffer, StatusPillData,
+    UiFrame,
 };
+use badger_desktop_shell::ui_demo::{CompositorUiPipeline, TaskUiTreeSource};
 use badger_desktop_shell::{DesktopShell, KeyEvent};
 use badger_intent::FkWebSearchBroker;
 use badger_workspace::{RailMode, TaskId, TaskKind, WorkspaceLayout};
@@ -73,7 +75,12 @@ fn handle_connection(stream: &mut TcpStream, shell: &mut DesktopShell<FkWebSearc
             write_http_response(stream, "200 OK", "text/html; charset=utf-8", INDEX_HTML);
         }
         ("GET", "/compositor") => {
-            write_http_response(stream, "200 OK", "text/html; charset=utf-8", COMPOSITOR_HTML);
+            write_http_response(
+                stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                COMPOSITOR_HTML,
+            );
         }
         ("GET", "/api/frame.rgba") => {
             let rgba = render_compositor_rgba(shell);
@@ -417,6 +424,23 @@ fn render_compositor_rgba(shell: &DesktopShell<FkWebSearchBroker>) -> Vec<u8> {
             DesktopTheme::calm_light(),
             StatusPillData::new("14:32", "TUE 08 DEC", true, 92),
         );
+        // ADR-001: the focused app publishes a declarative tree, never pixels.
+        let focused = shell
+            .workspace()
+            .focused_id()
+            .and_then(|id| shell.workspace().task(id));
+        let accepted = focused.map(|task| {
+            (
+                task.id(),
+                CompositorUiPipeline::default().accept(TaskUiTreeSource::new(task)),
+            )
+        });
+        let scene = match &accepted {
+            Some((id, outcome)) => {
+                scene.with_ui(UiFrame::new(*id, outcome.as_ref().map_err(|f| *f)))
+            }
+            None => scene,
+        };
         let _ = DesktopCompositor::new().render(&scene, &mut fb);
     }
     let mut rgba = Vec::with_capacity(pixel_count * 4);

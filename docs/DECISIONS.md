@@ -7,7 +7,7 @@ Short, binding records of architectural decisions, including the **rejected** al
 
 | ADR | Title | Status | Date |
 | :-- | :-- | :-- | :-- |
-| [001](#adr-001-hybrid-ui-model--declarative-ui-trees-by-default-capability-gated-mediasurface) | Hybrid UI model: declarative UI trees + capability-gated `MediaSurface` | **Accepted** (next step) | 2026-12-08 |
+| [001](#adr-001-hybrid-ui-model--declarative-ui-trees-by-default-capability-gated-mediasurface) | Hybrid UI model: declarative UI trees + capability-gated `MediaSurface` | **Implemented** (2026-12-09) | 2026-12-08 |
 | [002](#adr-002-content-addressed-storage-with-path-tree-projections-git-compatible) | Content-addressed storage with path-tree projections (Git-compatible) | **Accepted** | 2026-12-08 |
 | [003](#adr-003-reject-verifiable-bytecode-capability-modules-keep-native-rust-elf) | Reject verifiable bytecode modules (keep native Rust ELF) | **Rejected** | 2026-12-08 |
 | [004](#adr-004-reject-orthogonal-persistence-keep-explicit-lifecycle--saving) | Reject orthogonal persistence (keep explicit lifecycle & saving) | **Rejected** | 2026-12-08 |
@@ -18,7 +18,7 @@ Context: these decisions came out of the question *"What would Badger OS look li
 
 ## ADR-001: Hybrid UI model — declarative UI trees by default, capability-gated `MediaSurface`
 
-**Status:** Accepted — **this is the next implementation step.**
+**Status:** Implemented (2026-12-09).
 
 ### Context
 X11/Wayland-style designs hand every app a pixel buffer, forcing each app to ship its own rendering stack and letting it fake chrome, spoof dialogs, or draw inconsistent UIs. A pure "apps never touch pixels" model fails for video playback, camera preview, 3D, CAD, image editing, maps, and high-frequency visualizations.
@@ -34,7 +34,7 @@ X11/Wayland-style designs hand every app a pixel buffer, forcing each app to shi
 - ➖ The compositor grows a UI-tree interpreter and layout engine (must stay bounded: max depth, max node count).
 - ➖ Apps needing custom widgets must either compose existing nodes or request `MediaSurface`.
 
-### Implementation plan (resume here)
+### Implementation plan (completed)
 | Step | Location | Content |
 | :-- | :-- | :-- |
 | 1 | `services/compositor/src/ui.rs` (new) | Immutable zero-heap `UiTree` / `UiNode` value objects (`Text`, `Heading`, `Table`, `Action`, `Progress`, `List`, `MediaSurface { rect_hint, surface_id }`), fixed-capacity node arena, stable binary wire encoding (versioned, like `UserIntentProfile`). |
@@ -44,6 +44,18 @@ X11/Wayland-style designs hand every app a pixel buffer, forcing each app to shi
 | 5 | `services/loader/src/intent.rs` | Parse `ui=declarative|media` in `IntentManifest`; extend `CapabilityGrant` with `media_surface: bool`. |
 | 6 | `apps/desktop-shell`, `kernel/adapters/linux-sim` | Render a demo app tree in the `/compositor` preview; deterministic pixel snapshot tests incl. rejected `MediaSurface`. |
 | 7 | Verification | `cargo xtask policy`, `cargo test`, `cargo clippy ... --all-targets -- -D warnings`; then commit + push. |
+
+### As implemented
+| Piece | Where | Notes |
+| :-- | :-- | :-- |
+| Value objects | [`ui.rs`](../services/compositor/src/ui.rs) | `UiText` (rejects, never truncates), `UiNode` (`Heading`, `Text`, `Action`, `Input`, `Progress`, `List`, `Table`, `MediaSurface`), `UiElement`, `UiTree` (32-node pre-order arena, structurally valid by construction via immutable `with(depth, node)`). |
+| Wire format | same | `"UT"` magic + `UI_TREE_FORMAT_VERSION = 1` + node count; per node `tag, depth, p0:u16, p1:u16, p2:u32, len, text`. Strict decode (canonical payloads, no trailing bytes). Worst case `MAX_UI_WIRE_BYTES` ≤ one 4 KiB page (compile-time assert). `FrozenUiPage` = write once, then read-only `WireUiTreeSource` readers. |
+| Contracts & decorators | same | `UiTreeSource`, `WireUiTreeSource`, `FkUiTreeSource`, `BoundedUiTree` + `UiLimits` (default 24 nodes / depth 3 / 512 text bytes), `CapabilityGatedUiTree` + `SurfaceGrant`, `AuditedUiTree` + `RingUiLog`. |
+| Geometry | same | `UiLayout`: pure deterministic per-node rects, always clipped to the card body; tables lay out row-major grids; media rects clamp to their hint and the body. |
+| Media pixels | same | `MediaSurfaceSource` contract (local coordinates only) + `FkMediaSurface` checkerboard fake. |
+| Rendering | [`layer.rs`](../services/compositor/src/layer.rs), [`scene.rs`](../services/compositor/src/scene.rs) | `DesktopScene::with_ui(UiFrame)` binds one task's `Result<&UiTree, UiFault>`; `UiTreeLayer` sits between `WorkspaceCardsLayer` and `StatusRailLayer`, replaces only the card body (chrome stays compositor-owned), blits media strictly into its `UiLayout` rect, and draws an unspoofable `UI REJECTED BY COMPOSITOR` notice on faults. |
+| Loader | [`intent.rs`](../services/loader/src/intent.rs) | `ui=declarative|media` → `UiSurface`; `CapabilityGrant::media_surface()`; `UiSurfaceBoundedManifestSource` policy decorator (e.g. declarative-only realms). |
+| Demo & tests | [`ui_demo.rs`](../apps/desktop-shell/src/ui_demo.rs), `kernel/adapters/linux-sim` | `TaskUiTreeSource` publishes a tree per `TaskKind`; `CompositorUiPipeline` (freeze → bounded → gated) feeds the `/compositor` preview. Pixel snapshot tests cover determinism, media confinement, and rejected `MediaSurface` without grant. |
 
 ---
 

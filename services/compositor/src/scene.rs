@@ -2,10 +2,11 @@
 //! and pure deterministic [`DesktopLayoutMetrics`] geometry for any framebuffer resolution.
 
 use badger_intent::ProposalList;
-use badger_workspace::{RailMode, Workspace, WorkspaceLayout};
+use badger_workspace::{RailMode, TaskId, Workspace, WorkspaceLayout};
 
 use crate::surface::Rect;
 use crate::theme::DesktopTheme;
+use crate::ui::{MediaSurfaceSource, UiFault, UiTree};
 
 /// Active keyboard navigation region under Badger OS's unified `CapsLock` + `WASD` model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -119,6 +120,56 @@ impl<'a> StatusPillData<'a> {
     }
 }
 
+/// Immutable per-frame binding of one task's declarative UI (ADR-001) for
+/// [`crate::layer::UiTreeLayer`]: either a validated [`UiTree`] or the [`UiFault`] explaining
+/// why the trusted compositor refused to render it, plus an optional isolated pixel provider
+/// for granted `MediaSurface` regions.
+#[derive(Clone, Copy)]
+pub struct UiFrame<'a> {
+    task: TaskId,
+    content: Result<&'a UiTree, UiFault>,
+    media: Option<&'a dyn MediaSurfaceSource>,
+}
+
+impl<'a> UiFrame<'a> {
+    /// Code-free primary constructor (no media pixels attached).
+    #[must_use]
+    pub const fn new(task: TaskId, content: Result<&'a UiTree, UiFault>) -> Self {
+        Self {
+            task,
+            content,
+            media: None,
+        }
+    }
+
+    /// Returns a copy attaching an isolated [`MediaSurfaceSource`].
+    #[must_use]
+    pub const fn with_media(self, media: &'a dyn MediaSurfaceSource) -> Self {
+        Self {
+            task: self.task,
+            content: self.content,
+            media: Some(media),
+        }
+    }
+
+    /// Task whose card body is replaced by this UI.
+    #[must_use]
+    pub const fn task(&self) -> TaskId {
+        self.task
+    }
+
+    /// Validated tree, or the rejection reason.
+    pub const fn content(&self) -> Result<&'a UiTree, UiFault> {
+        self.content
+    }
+
+    /// Isolated pixel provider for granted media regions.
+    #[must_use]
+    pub const fn media(&self) -> Option<&'a dyn MediaSurfaceSource> {
+        self.media
+    }
+}
+
 /// Immutable frame snapshot consumed by [`crate::layer::RenderLayer`] decorators.
 #[derive(Clone, Copy)]
 pub struct DesktopScene<'a> {
@@ -130,6 +181,7 @@ pub struct DesktopScene<'a> {
     nav_focus: NavFocus,
     theme: DesktopTheme,
     status_pill: StatusPillData<'a>,
+    ui: Option<UiFrame<'a>>,
 }
 
 impl<'a> DesktopScene<'a> {
@@ -155,7 +207,23 @@ impl<'a> DesktopScene<'a> {
             nav_focus,
             theme,
             status_pill,
+            ui: None,
         }
+    }
+
+    /// Returns a copy binding a task's declarative [`UiFrame`].
+    #[must_use]
+    pub const fn with_ui(self, frame: UiFrame<'a>) -> Self {
+        Self {
+            ui: Some(frame),
+            ..self
+        }
+    }
+
+    /// Declarative UI bound to this frame, if any.
+    #[must_use]
+    pub const fn ui_frame(&self) -> Option<UiFrame<'a>> {
+        self.ui
     }
 
     /// Borrowed workspace state machine.
@@ -288,7 +356,8 @@ impl DesktopLayoutMetrics {
         if workspace.is_fullscreen() {
             let intent_w = width.saturating_mul(56) / 100;
             let intent_x = width.saturating_sub(intent_w) / 2;
-            let intent_panel = Rect::new(intent_x, 24, intent_w.max(160).min(width), 144.min(height));
+            let intent_panel =
+                Rect::new(intent_x, 24, intent_w.max(160).min(width), 144.min(height));
             return Self {
                 screen,
                 canvas: screen,

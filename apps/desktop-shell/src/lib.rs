@@ -9,9 +9,13 @@
 //!   overlapping windows.
 //! - **Right-Side Live Task Status Rail:** Displays structured [`TaskStatus`] updates for all
 //!   background tasks with 1-key attention jumping (`Error` / `PendingInput`).
+//! - **ADR-001 Declarative App UI:** [`ui_demo::TaskUiTreeSource`] publishes semantic UI trees
+//!   that [`ui_demo::CompositorUiPipeline`] validates before the trusted compositor renders them.
 
 #![no_std]
 #![forbid(unsafe_code)]
+
+pub mod ui_demo;
 
 use core::fmt::{self, Write};
 

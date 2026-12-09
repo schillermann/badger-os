@@ -87,5 +87,5 @@ Deliver a beginner-friendly, 100% keyboard-operable desktop centered on user int
 ## Phase 7: Declarative App UI & Graphical Bring-Up
 Let apps describe *what* to show instead of drawing pixels, and bring the compositor up on real (virtual) hardware (see [**DECISIONS.md**](DECISIONS.md)).
 
-- [ ] **ADR-001:** Declarative zero-heap UI trees (`UiTree`) rendered by the trusted compositor, with capability-gated `MediaSurface` for video/camera/3D apps (`ui=media` in `IntentManifest`)
+- [x] **ADR-001:** Declarative zero-heap UI trees (`UiTree`) rendered by the trusted compositor, with capability-gated `MediaSurface` for video/camera/3D apps (`ui=media` in `IntentManifest`)
 - [ ] QEMU graphical bring-up: `drivers/virtio-gpu` (dirty-rect scanout) + `drivers/virtio-input` (semantic input events) on `adapter-aarch64`

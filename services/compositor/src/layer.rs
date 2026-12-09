@@ -3,6 +3,8 @@
 //! - Base layer: [`GradientCanvasLayer`]
 //! - Decorators:
 //!   - [`WorkspaceCardsLayer`] (Home, centered `SingleFocus`, edge-to-edge `Fullscreen`, 50/50 `Split`)
+//!   - [`UiTreeLayer`] (ADR-001 declarative UI tree inside the task's card body, capability-gated
+//!     `MediaSurface` blits, compositor-drawn rejection notices)
 //!   - [`StatusRailLayer`] (right-side Live Task Status Rail with status tints, progress dots,
 //!     and `1`–`9` corner badges)
 //!   - [`StatusPillLayer`] (floating top-left frosted status pill with attention badge)
@@ -20,6 +22,7 @@ use crate::font::{
 use crate::scene::{DesktopLayoutMetrics, DesktopScene, NavFocus};
 use crate::surface::{ClippedFramebuffer, Color, DirtyTrackingFramebuffer, Framebuffer, Rect};
 use crate::theme::DesktopTheme;
+use crate::ui::{MediaSurfaceSource, UiFault, UiLayout, UiNode, UiTree, UI_TABLE_ROW_HEIGHT};
 
 /// Polymorphic rendering layer contract composed via Elegant Objects decorators.
 pub trait RenderLayer {
@@ -119,6 +122,80 @@ impl<L: RenderLayer> RenderLayer for WorkspaceCardsLayer<L> {
                     paint_task_card(fb, right_rect, right_task, theme, 12, false);
                 }
             }
+        }
+    }
+}
+
+/// [`RenderLayer`] decorator interpreting a task's declarative [`UiTree`] (ADR-001) inside its
+/// visible card body via a [`ClippedFramebuffer`].
+///
+/// The trusted compositor keeps owning the card chrome (header, focus ring, radius); a granted
+/// `MediaSurface` blits only into its own clipped [`UiLayout`] rect, and a rejected tree is
+/// replaced by a compositor-drawn notice the app cannot spoof.
+#[derive(Clone, Copy, Debug)]
+pub struct UiTreeLayer<L> {
+    origin: L,
+}
+
+impl<L> UiTreeLayer<L> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: L) -> Self {
+        Self { origin }
+    }
+
+    /// Borrows the wrapped [`RenderLayer`].
+    #[must_use]
+    pub const fn origin(&self) -> &L {
+        &self.origin
+    }
+
+    /// Card body rect (below the 30px header, above the rounded bottom corners) hosting the
+    /// declarative UI of `frame`'s task, if that task is currently visible.
+    #[must_use]
+    pub fn body_rect(scene: &DesktopScene<'_>, metrics: &DesktopLayoutMetrics) -> Option<Rect> {
+        let frame = scene.ui_frame()?;
+        let card = match scene.workspace().layout() {
+            WorkspaceLayout::SingleFocus(id) | WorkspaceLayout::Fullscreen(id)
+                if id == frame.task() =>
+            {
+                metrics.primary_card
+            }
+            WorkspaceLayout::Split { left, .. } if left == frame.task() => metrics.primary_card,
+            WorkspaceLayout::Split { right, .. } if right == frame.task() => {
+                metrics.split_right_card?
+            }
+            _ => return None,
+        };
+        let header_h = CARD_HEADER_HEIGHT.min(card.height());
+        let body = Rect::new(
+            card.x().saturating_add(1),
+            card.y().saturating_add(header_h),
+            card.width().saturating_sub(2),
+            card.height()
+                .saturating_sub(header_h.saturating_add(CARD_BODY_BOTTOM_INSET)),
+        );
+        (!body.is_empty()).then_some(body)
+    }
+}
+
+impl<L: RenderLayer> RenderLayer for UiTreeLayer<L> {
+    fn paint<F: Framebuffer>(
+        &self,
+        scene: &DesktopScene<'_>,
+        metrics: &DesktopLayoutMetrics,
+        fb: &mut F,
+    ) {
+        self.origin.paint(scene, metrics, fb);
+        let (Some(frame), Some(body)) = (scene.ui_frame(), Self::body_rect(scene, metrics)) else {
+            return;
+        };
+        let theme = scene.theme();
+        let mut clipped = ClippedFramebuffer::new(fb, body);
+        clipped.fill_rect(body, theme.card_bg);
+        match frame.content() {
+            Ok(tree) => paint_ui_tree(&mut clipped, tree, body, frame.media(), theme),
+            Err(fault) => paint_ui_rejection(&mut clipped, body, fault, theme),
         }
     }
 }
@@ -305,8 +382,20 @@ impl<L: RenderLayer> RenderLayer for StatusPillLayer<L> {
                 theme.ok
             };
             let cy = pill.y().saturating_add(pill.height() / 2);
-            fill_circle(&mut clipped, pill.right().saturating_sub(24), cy, 3, wifi_col);
-            fill_circle(&mut clipped, pill.right().saturating_sub(12), cy, 3, bat_col);
+            fill_circle(
+                &mut clipped,
+                pill.right().saturating_sub(24),
+                cy,
+                3,
+                wifi_col,
+            );
+            fill_circle(
+                &mut clipped,
+                pill.right().saturating_sub(12),
+                cy,
+                3,
+                bat_col,
+            );
         }
 
         // Conditional Attention indicator next to the pill when Error/PendingInput tasks exist
@@ -468,7 +557,10 @@ impl<L: RenderLayer> RenderLayer for CommandBarLayer<L> {
         let font = BitmapFont::new();
         let mut clipped = ClippedFramebuffer::new(fb, bar);
         clipped.fill_rect(bar, theme.pill_bg);
-        clipped.fill_rect(Rect::new(bar.x(), bar.y(), bar.width(), 1), theme.border_soft);
+        clipped.fill_rect(
+            Rect::new(bar.x(), bar.y(), bar.width(), 1),
+            theme.border_soft,
+        );
 
         let text = scene.nav_focus().hint_text();
         let ink = if scene.nav_focus().is_nav_mode() {
@@ -500,7 +592,7 @@ pub struct RenderReport {
 
 type FullDesktopPipeline = CommandBarLayer<
     IntentOverlayLayer<
-        StatusPillLayer<StatusRailLayer<WorkspaceCardsLayer<GradientCanvasLayer>>>,
+        StatusPillLayer<StatusRailLayer<UiTreeLayer<WorkspaceCardsLayer<GradientCanvasLayer>>>>,
     >,
 >;
 
@@ -516,7 +608,9 @@ impl DesktopCompositor {
     pub const fn new() -> Self {
         Self {
             pipeline: CommandBarLayer::new(IntentOverlayLayer::new(StatusPillLayer::new(
-                StatusRailLayer::new(WorkspaceCardsLayer::new(GradientCanvasLayer::new())),
+                StatusRailLayer::new(UiTreeLayer::new(WorkspaceCardsLayer::new(
+                    GradientCanvasLayer::new(),
+                ))),
             ))),
         }
     }
@@ -539,6 +633,201 @@ impl Default for DesktopCompositor {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Height of the compositor-owned card header (title chrome).
+const CARD_HEADER_HEIGHT: u32 = 30;
+/// Bottom strip of the card left untouched so rounded corners stay intact.
+const CARD_BODY_BOTTOM_INSET: u32 = 8;
+
+fn paint_ui_tree<F: Framebuffer>(
+    fb: &mut F,
+    tree: &UiTree,
+    body: Rect,
+    media: Option<&dyn MediaSurfaceSource>,
+    theme: DesktopTheme,
+) {
+    let layout = UiLayout::compute(tree, body);
+    let font = BitmapFont::new();
+    for (i, element) in tree.elements().enumerate() {
+        let Some(r) = layout.rect(i) else {
+            continue;
+        };
+        if r.is_empty() {
+            continue;
+        }
+        let parent = tree
+            .parent_of(i)
+            .and_then(|p| tree.get(p))
+            .map(|p| p.node());
+        match element.node() {
+            UiNode::Heading(text) => {
+                font.draw_text(
+                    fb,
+                    r.x(),
+                    r.y().saturating_add(2),
+                    text.as_str(),
+                    theme.text,
+                    2,
+                );
+            }
+            UiNode::Text(text) => match parent {
+                Some(UiNode::Table { columns }) => {
+                    let header_row = tree
+                        .parent_of(i)
+                        .is_some_and(|p| i.saturating_sub(p + 1) < usize::from(columns));
+                    fb.fill_rect(
+                        Rect::new(r.x(), r.bottom().saturating_sub(1), r.width(), 1),
+                        theme.border_soft,
+                    );
+                    let mut cell = ClippedFramebuffer::new(&mut *fb, r);
+                    font.draw_text(
+                        &mut cell,
+                        r.x().saturating_add(4),
+                        r.y().saturating_add(5),
+                        text.as_str(),
+                        if header_row {
+                            theme.text
+                        } else {
+                            theme.text_soft
+                        },
+                        1,
+                    );
+                }
+                Some(UiNode::List(_)) => {
+                    fill_circle(
+                        fb,
+                        r.x().saturating_add(2),
+                        r.y().saturating_add(5),
+                        2,
+                        theme.accent,
+                    );
+                    font.draw_text(
+                        fb,
+                        r.x().saturating_add(10),
+                        r.y().saturating_add(2),
+                        text.as_str(),
+                        theme.text_soft,
+                        1,
+                    );
+                }
+                _ => {
+                    font.draw_text(
+                        fb,
+                        r.x(),
+                        r.y().saturating_add(2),
+                        text.as_str(),
+                        theme.text_soft,
+                        1,
+                    );
+                }
+            },
+            UiNode::Action { label, .. } => {
+                fill_rounded_rect(fb, r, 6, theme.accent_soft);
+                font.draw_text(
+                    fb,
+                    r.x().saturating_add(8),
+                    r.y().saturating_add(7),
+                    label.as_str(),
+                    theme.accent,
+                    1,
+                );
+            }
+            UiNode::Input { placeholder, .. } => {
+                fill_rounded_rect(fb, r, 6, theme.card_subtle_bg);
+                stroke_rounded_rect(fb, r, 6, theme.border_soft);
+                font.draw_text(
+                    fb,
+                    r.x().saturating_add(8),
+                    r.y().saturating_add(8),
+                    placeholder.as_str(),
+                    theme.text_muted,
+                    1,
+                );
+            }
+            UiNode::Progress { done, total } => {
+                draw_progress_dots(
+                    fb,
+                    r.x().saturating_add(4),
+                    r.y().saturating_add(6),
+                    done,
+                    total,
+                    theme.accent,
+                    theme.dot_empty,
+                );
+            }
+            UiNode::List(label) => {
+                font.draw_text(
+                    fb,
+                    r.x(),
+                    r.y().saturating_add(2),
+                    label.as_str(),
+                    theme.text_muted,
+                    1,
+                );
+            }
+            UiNode::Table { .. } => {
+                let header_band =
+                    Rect::new(r.x(), r.y(), r.width(), UI_TABLE_ROW_HEIGHT).intersect(r);
+                fb.fill_rect(header_band, theme.card_chrome_bg);
+                stroke_rounded_rect(fb, r, 4, theme.border_soft);
+            }
+            UiNode::MediaSurface { surface_id, .. } => {
+                let mut region = ClippedFramebuffer::new(&mut *fb, r);
+                match media {
+                    Some(source) => {
+                        for py in r.y()..r.bottom() {
+                            for px in r.x()..r.right() {
+                                let local = source.sample(surface_id, px - r.x(), py - r.y());
+                                region.put_pixel(px, py, local);
+                            }
+                        }
+                    }
+                    None => {
+                        region.fill_rect(r, theme.card_subtle_bg);
+                        font.draw_text(
+                            &mut region,
+                            r.x().saturating_add(6),
+                            r.y().saturating_add(6),
+                            "MEDIA",
+                            theme.text_muted,
+                            1,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn paint_ui_rejection<F: Framebuffer>(fb: &mut F, body: Rect, fault: UiFault, theme: DesktopTheme) {
+    let notice = Rect::new(
+        body.x().saturating_add(12),
+        body.y().saturating_add(12),
+        body.width().saturating_sub(24),
+        40,
+    )
+    .intersect(body);
+    fill_rounded_rect(fb, notice, 8, theme.err_bg);
+    stroke_rounded_rect(fb, notice, 8, theme.err_border);
+    let font = BitmapFont::new();
+    let mut inner = ClippedFramebuffer::new(fb, notice.inset(2));
+    font.draw_text(
+        &mut inner,
+        notice.x().saturating_add(10),
+        notice.y().saturating_add(9),
+        "UI REJECTED BY COMPOSITOR",
+        theme.err,
+        1,
+    );
+    font.draw_text(
+        &mut inner,
+        notice.x().saturating_add(10),
+        notice.y().saturating_add(23),
+        fault.label(),
+        theme.text_soft,
+        1,
+    );
 }
 
 fn paint_home_card<F: Framebuffer>(fb: &mut F, rect: Rect, theme: DesktopTheme) {
@@ -642,7 +931,10 @@ fn paint_rail_tile<F: Framebuffer>(
     );
     // 3px left accent strip when focused
     if is_focused {
-        fb.fill_rect(Rect::new(rect.x(), rect.y(), 3, rect.height()), theme.accent);
+        fb.fill_rect(
+            Rect::new(rect.x(), rect.y(), 3, rect.height()),
+            theme.accent,
+        );
     }
 
     let font = BitmapFont::new();
@@ -815,5 +1107,111 @@ mod tests {
         assert!(report_full.metrics.command_bar.is_none());
         assert_eq!(report_full.metrics.primary_card, Rect::new(0, 0, 320, 200));
         assert_ne!(fb.checksum(), hash_light);
+    }
+
+    #[test]
+    fn ui_tree_layer_renders_declarative_tree_and_confines_granted_media_to_its_rect() {
+        use crate::ui::{
+            CapabilityGatedUiTree, FkMediaSurface, FkUiTreeSource, SurfaceGrant, UiLayout,
+            UiTreeSource,
+        };
+        use crate::UiFrame;
+
+        let ws = sample_workspace();
+        let focused = ws.focused_id().unwrap();
+        let pill = StatusPillData::new("14:32", "TUE 08 DEC", true, 92);
+        let compositor = DesktopCompositor::new();
+        let base = DesktopScene::new(
+            &ws,
+            badger_intent::ProposalList::empty(),
+            "",
+            false,
+            0,
+            NavFocus::NavApp,
+            DesktopTheme::calm_light(),
+            pill,
+        );
+        let mut pixels = [0u32; 320 * 200];
+        let mut fb = SliceFramebuffer::new(&mut pixels, 320, 200).unwrap();
+        compositor.render(&base, &mut fb);
+        let hash_plain = fb.checksum();
+
+        // A frame bound to an invisible task leaves the frame bit-for-bit unchanged
+        let hidden_tree = UiTree::empty()
+            .with(0, UiNode::heading("Hidden").unwrap())
+            .unwrap();
+        let hidden = base.with_ui(UiFrame::new(
+            badger_workspace::TaskId::new(999),
+            Ok(&hidden_tree),
+        ));
+        compositor.render(&hidden, &mut fb);
+        assert_eq!(fb.checksum(), hash_plain);
+
+        // Declarative tree replaces the card body deterministically
+        let tree = UiTree::empty()
+            .with(0, UiNode::heading("Build").unwrap())
+            .unwrap()
+            .with(0, UiNode::Progress { done: 3, total: 5 })
+            .unwrap()
+            .with(0, UiNode::action("Cancel", 1).unwrap())
+            .unwrap();
+        let declarative = base.with_ui(UiFrame::new(focused, Ok(&tree)));
+        compositor.render(&declarative, &mut fb);
+        let hash_tree = fb.checksum();
+        assert_ne!(hash_tree, hash_plain);
+        compositor.render(&declarative, &mut fb);
+        assert_eq!(fb.checksum(), hash_tree);
+
+        // MediaSurface: denied without grant -> compositor-drawn rejection notice
+        let media_tree = UiTree::empty()
+            .with(0, UiNode::heading("Cam").unwrap())
+            .unwrap()
+            .with(
+                0,
+                UiNode::MediaSurface {
+                    surface_id: 7,
+                    width: 48,
+                    height: 24,
+                },
+            )
+            .unwrap();
+        let denied = CapabilityGatedUiTree::new(
+            FkUiTreeSource::new(media_tree),
+            SurfaceGrant::DeclarativeOnly,
+        )
+        .ui_tree();
+        assert!(denied.is_err());
+        let rejected_scene = base.with_ui(UiFrame::new(focused, denied.as_ref().map_err(|f| *f)));
+        compositor.render(&rejected_scene, &mut fb);
+        let hash_rejected = fb.checksum();
+        assert_ne!(hash_rejected, hash_tree);
+        assert_ne!(hash_rejected, hash_plain);
+
+        // Granted: magenta pixels land exactly inside the media rect and nowhere else
+        let granted =
+            CapabilityGatedUiTree::new(FkUiTreeSource::new(media_tree), SurfaceGrant::Media)
+                .ui_tree()
+                .unwrap();
+        let magenta = Color::rgb(255, 0, 255);
+        let source = FkMediaSurface::solid(magenta);
+        let media_scene = base.with_ui(UiFrame::new(focused, Ok(&granted)).with_media(&source));
+        let report = compositor.render(&media_scene, &mut fb);
+        let body =
+            UiTreeLayer::<GradientCanvasLayer>::body_rect(&media_scene, &report.metrics).unwrap();
+        let media_rect = UiLayout::compute(&granted, body).rect(1).unwrap();
+        assert!(!media_rect.is_empty());
+        let mut inside = 0u32;
+        for y in 0..200u32 {
+            for x in 0..320u32 {
+                if fb.get_pixel(x, y) == magenta {
+                    assert!(
+                        media_rect.contains(x, y),
+                        "media pixel escaped at ({x},{y})"
+                    );
+                    inside += 1;
+                }
+            }
+        }
+        assert_eq!(inside, media_rect.width() * media_rect.height());
     }
 }

@@ -3,7 +3,7 @@
 Quick-resume guide to pick up work on the **Classic PC Intent-First Desktop** from the exact current state.
 
 > [!IMPORTANT]
-> **Resume here (last session: 2026-12-08):** Phase 6 is complete (incl. `badger-compositor`). The next step is **ADR-001 — declarative UI trees + capability-gated `MediaSurface`**. Read [**docs/DECISIONS.md**](docs/DECISIONS.md) first: it contains the binding decisions (ADR-001 & ADR-002 accepted, ADR-003 & ADR-004 rejected) and the step-by-step implementation plan.
+> **Resume here (last session: 2026-12-09):** Phase 6 and **ADR-001 (declarative UI trees + capability-gated `MediaSurface`)** are complete. The next step is the **QEMU Graphical Bring-Up** (`drivers/virtio-gpu` + `drivers/virtio-input`). Read [**docs/DECISIONS.md**](docs/DECISIONS.md) first: it contains the binding decisions (ADR-001 implemented, ADR-002 accepted, ADR-003 & ADR-004 rejected).
 >
 > Workflow used every session: implement in Elegant Objects / Yegor style with **Decorators** → review & fix critique → `cargo xtask policy` + `cargo test` + `cargo clippy --all-targets -- -D warnings` → commit message → `git push`.
 
@@ -45,6 +45,12 @@ Quick-resume guide to pick up work on the **Classic PC Intent-First Desktop** fr
       * **`W` / `S` + `Enter`** navigates and triggers inside each region (suggestions in Search, buttons/scroll in App, tasks in Active Tasks Rail).
       * **`1`–`9`** corner index badges always sit cleanly in the **top-left corner** of each Active Task card (subtle normally, accent-blue in NAV mode) and jump directly to Task `#1`–`#9` from anywhere in NAV mode.
       * Selecting a task via `Enter` / `1`–`9` / click moves focus directly into the opened App (`NAV · App` or `NAV · Editor`) instead of leaving focus in the right-side rail.
+* **[`services/compositor/src/ui.rs`](services/compositor/src/ui.rs) — ADR-001 Declarative UI Trees:**
+  * Immutable zero-heap `UiTree` (`Heading`, `Text`, `Action`, `Input`, `Progress`, `List`, `Table`, `MediaSurface`) with versioned wire encoding in one frozen page (`FrozenUiPage` → `WireUiTreeSource`).
+  * Decorators `BoundedUiTree` (nodes/depth/text budget), `CapabilityGatedUiTree` (`SurfaceGrant`), `AuditedUiTree` + `RingUiLog`; pure `UiLayout` geometry.
+  * `UiTreeLayer` renders the tree inside the task's card body (`DesktopScene::with_ui(UiFrame)`); granted media blits only into its clipped rect, rejected trees show a compositor-drawn notice.
+  * Loader: `ui=declarative|media` in `bundle/intent.manifest` → `CapabilityGrant::media_surface()`, `UiSurfaceBoundedManifestSource`.
+  * Desktop shell: `TaskUiTreeSource` + `CompositorUiPipeline` drive the `/compositor` preview with per-app declarative trees.
 
 ---
 
@@ -83,8 +89,8 @@ Open **`http://127.0.0.1:7878`** in a browser (custom port: `cargo run -p badger
 ### Run Tests & Policy Checks
 ```bash
 cargo xtask policy
-cargo test -p badger-workspace -p badger-desktop-shell
-cargo clippy -p badger-abi -p badger-workspace -p badger-intent -p badger-desktop-shell --all-targets -- -D warnings
+cargo test
+cargo clippy --all-targets -- -D warnings
 ```
 
 ---
@@ -105,6 +111,6 @@ cargo clippy -p badger-abi -p badger-workspace -p badger-intent -p badger-deskto
 - [x] **Persist `UserIntentProfile` in `badger-store`:** Serialize learned token/frecency weights into the user's encrypted realm (`services/storage`) so learning survives restarts and is crypto-shredded on realm deletion (`ProfileVault`, `RealmProfileVault`, `CachedProfileVault`, `ReadOnlyProfileVault`, `AuditedProfileVault`).
 - [x] **Declarative `IntentManifest` in `badger-loader`:** Let sandboxed apps declare supported intents + seed phrases in their `bundle/intent.manifest`, and launch them via a least-privilege `IntentBroker` (`BundleManifestSource`, `NetworkBoundedManifestSource`, `ManifestIntentBroker`, `LocalIntentOnlyBroker`, `AuditedIntentBroker`).
 - [x] **Open-Task Switching in Intent Search:** Surface already-open tasks at the top of `badger-intent` suggestions (`Switch to: ...`) via `OpenTaskSwitchResolver` when the query matches an active task title.
-- [ ] **QEMU Graphical Bring-Up (`drivers/virtio-gpu` + `drivers/virtio-input`):** Wire the unmodified `services/compositor` + `badger-workspace` + `badger-intent` onto `adapter-aarch64` in QEMU `virt` with native `1× CapsLock` `WASD` navigation.
-- [ ] **NEXT → ADR-001 Declarative UI Trees + `MediaSurface`** ([docs/DECISIONS.md](docs/DECISIONS.md#adr-001-hybrid-ui-model--declarative-ui-trees-by-default-capability-gated-mediasurface)): `services/compositor/src/ui.rs` (`UiTree`, `UiTreeSource`, decorators `BoundedUiTree` / `CapabilityGatedUiTree` / `AuditedUiTree`), `UiTreeLayer` in the render pipeline, `ui=declarative|media` in `IntentManifest`, pixel snapshot tests.
+- [ ] **NEXT → QEMU Graphical Bring-Up (`drivers/virtio-gpu` + `drivers/virtio-input`):** Wire the unmodified `services/compositor` + `badger-workspace` + `badger-intent` onto `adapter-aarch64` in QEMU `virt` with native `1× CapsLock` `WASD` navigation.
+- [x] **ADR-001 Declarative UI Trees + `MediaSurface`** ([docs/DECISIONS.md](docs/DECISIONS.md#adr-001-hybrid-ui-model--declarative-ui-trees-by-default-capability-gated-mediasurface)): `services/compositor/src/ui.rs` (`UiTree`, `UiTreeSource`, decorators `BoundedUiTree` / `CapabilityGatedUiTree` / `AuditedUiTree`), `UiTreeLayer` in the render pipeline, `ui=declarative|media` in `IntentManifest`, pixel snapshot tests.
 - [ ] **Later → ADR-002 Content-Addressed Storage + Path-Tree Projections** (Git/GitHub-compatible project portals).
