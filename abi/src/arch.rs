@@ -1,7 +1,15 @@
 use crate::envelope::{EnvelopeFault, PageBuffer, PAGE_SIZE};
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "riscv64",
+    all(target_arch = "x86_64", target_os = "none")
+))]
 use crate::gate::SyscallGate;
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "riscv64",
+    all(target_arch = "x86_64", target_os = "none")
+))]
 use crate::wire::WireFrame;
 
 /// Bare-metal AArch64 `EL0 -> EL1` unified IPC syscall gate (`svc #0` over `x0..x7`).
@@ -116,23 +124,98 @@ impl SyscallGate for Riscv64Gate {
     }
 }
 
+/// Bare-metal x86_64 (`Ring 3 -> Ring 0`) unified IPC syscall gate (`syscall` over
+/// `rdi, rsi, rdx, r8, r9, r10` + `rax` control + `r12` slots).
+///
+/// Matches Badger OS's `adapter-x86_64` `X86SyscallAbi` layout bit-for-bit.
+/// `rcx` (saved user RIP) and `r11` (saved user RFLAGS) are hardware-clobbered by `syscall`.
+/// Intentionally omits `nomem` on `asm!` because `CapTransfer::Move` / `Freeze` can unmap or
+/// downgrade pages across the syscall boundary, acting as a full compiler memory fence.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct X86_64Gate;
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+impl X86_64Gate {
+    /// Primary code-free constructor returning an x86_64 `syscall` gate.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+impl SyscallGate for X86_64Gate {
+    #[inline]
+    fn invoke(&mut self, outbound: WireFrame) -> WireFrame {
+        let words = outbound.words();
+        let mut w0 = words[0];
+        let mut w1 = words[1];
+        let mut w2 = words[2];
+        let mut w3 = words[3];
+        let mut w4 = words[4];
+        let mut w5 = words[5];
+        let mut control = outbound.control_reg();
+        let mut slots = outbound.slots_reg();
+
+        // SAFETY: `syscall` is the sole architectural Ring 3 -> Ring 0 trap in Badger OS on x86_64.
+        // `rdi, rsi, rdx, r8, r9, r10, rax, r12` carry the 6-word payload and `IpcControl`
+        // descriptor; `rcx` and `r11` are clobbered by hardware. `options(nostack)` leaves memory
+        // clobberable so `Move` / `Freeze` page visibility changes are never reordered.
+        unsafe {
+            core::arch::asm!(
+                "syscall",
+                inout("rdi") w0,
+                inout("rsi") w1,
+                inout("rdx") w2,
+                inout("r8") w3,
+                inout("r9") w4,
+                inout("r10") w5,
+                inout("rax") control,
+                inout("r12") slots,
+                out("rcx") _,
+                out("r11") _,
+                options(nostack),
+            );
+        }
+
+        WireFrame::from_raw([w0, w1, w2, w3, w4, w5], control, slots)
+    }
+}
+
 /// Architecture-selected native bare-metal [`SyscallGate`] (`Aarch64Gate` on ARM64,
-/// `Riscv64Gate` on RISC-V 64) allowing user-space drivers and apps to remain ISA-agnostic.
+/// `Riscv64Gate` on RISC-V 64, `X86_64Gate` on bare-metal x86_64) allowing user-space drivers
+/// and apps to remain ISA-agnostic.
 #[cfg(target_arch = "aarch64")]
 pub type NativeGate = Aarch64Gate;
 
 /// Architecture-selected native bare-metal [`SyscallGate`] (`Aarch64Gate` on ARM64,
-/// `Riscv64Gate` on RISC-V 64) allowing user-space drivers and apps to remain ISA-agnostic.
+/// `Riscv64Gate` on RISC-V 64, `X86_64Gate` on bare-metal x86_64) allowing user-space drivers
+/// and apps to remain ISA-agnostic.
 #[cfg(target_arch = "riscv64")]
 pub type NativeGate = Riscv64Gate;
 
+/// Architecture-selected native bare-metal [`SyscallGate`] (`Aarch64Gate` on ARM64,
+/// `Riscv64Gate` on RISC-V 64, `X86_64Gate` on bare-metal x86_64) allowing user-space drivers
+/// and apps to remain ISA-agnostic.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub type NativeGate = X86_64Gate;
+
 /// Triggers an architectural illegal-instruction trap to terminate a faulting user process
-/// deterministically (`udf #0` on AArch64, `unimp` on RISC-V 64).
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+/// deterministically (`udf #0` on AArch64, `unimp` on RISC-V 64, `ud2` on bare-metal x86_64).
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "riscv64",
+    all(target_arch = "x86_64", target_os = "none")
+))]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FaultTrap;
 
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "riscv64",
+    all(target_arch = "x86_64", target_os = "none")
+))]
 impl FaultTrap {
     /// Code-free primary constructor.
     #[must_use]
@@ -152,6 +235,12 @@ impl FaultTrap {
         // SAFETY: `unimp` raises an immediate U-mode illegal-instruction exception to abort the process.
         unsafe {
             core::arch::asm!("unimp", options(noreturn));
+        }
+
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+        // SAFETY: `ud2` raises an immediate Ring-3 `#UD` invalid-opcode exception to abort the process.
+        unsafe {
+            core::arch::asm!("ud2", options(noreturn));
         }
     }
 }

@@ -5,8 +5,8 @@ use std::process::ExitCode;
 
 use crate::cargo::{
     ArtifactProfile, DebugProfile, HostSuite, KernelCompilation, LinuxDesktop, LinuxShell,
-    LinuxSimulation, QualityGate, ReleaseProfile, RiscvKernelCompilation, WatchedBuild,
-    WatchedRiscvBuild, WorkspaceCheck,
+    LinuxSimulation, QualityGate, ReleaseProfile, RiscvKernelCompilation, UefiEspImageTask,
+    WatchedBuild, WatchedRiscvBuild, WatchedX86Build, WorkspaceCheck,
 };
 use crate::policy::WorkspacePolicyAudit;
 use crate::qemu::{QemuMachine, QemuRiscvMachine, QemuSmokeTest};
@@ -22,6 +22,8 @@ SUBCOMMANDS:
     build         Compile `adapter-aarch64` [profile-desktop] for `aarch64-unknown-none`
     build-headless Compile `adapter-aarch64` [profile-headless] for `aarch64-unknown-none`
     build-riscv64 Compile `adapter-riscv64` for `riscv64gc-unknown-none-elf`
+    build-x86_64  Compile `adapter-x86_64` [profile-desktop] for `x86_64-unknown-none`
+    esp-image     Generate a verified UEFI FAT32 ESP disk image (`badger-uefi-esp.img`) for VirtualBox/QEMU x86_64
     run           Build `adapter-aarch64` [profile-headless] and boot interactive UART shell in QEMU
     run-gui       Build `adapter-aarch64` [profile-desktop] and boot graphical desktop in QEMU (`virtio-gpu` + `virtio-input`)
     run-riscv64   Build `adapter-riscv64` and boot it inside QEMU (`virt`, RV64GC/OpenSBI)
@@ -146,6 +148,15 @@ impl<'a> CliTask<'a> {
             "build" => WatchedBuild::new(self.workspace, profile).perform(),
             "build-headless" => WatchedBuild::headless(self.workspace, profile).perform(),
             "build-riscv64" => WatchedRiscvBuild::new(self.workspace, profile).perform(),
+            "build-x86_64" => WatchedX86Build::new(self.workspace, profile).perform(),
+            "esp-image" => TimedTask::new(
+                "UEFI FAT32 ESP image",
+                AnnouncedTask::new(
+                    "Synthesizing verified UEFI FAT32 ESP image for Classic PC / VirtualBox / QEMU x86_64",
+                    UefiEspImageTask::new(self.workspace, profile),
+                ),
+            )
+            .perform(),
             "run" => Sequence::new(
                 WatchedBuild::headless(self.workspace, profile),
                 AnnouncedTask::new(

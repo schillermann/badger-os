@@ -5,3 +5,6 @@ edition = "2021"
 description = "Build, test, and QEMU emulation tasks for Badger OS"
 license = "MIT"
 publish = false
+
+[dependencies]
+badger-x86_64 = { path = "../kernel/adapters/x86_64-hal" }

@@ -1,0 +1,502 @@
+//! x86_64 Local APIC & I/O APIC interrupt controller ([`ApicIrqChip`]) and Local APIC
+//! periodic timer ([`ApicTimer`]) implementing `badger-core::IrqChip` and `badger-core::Timer`,
+//! with composable *Elegant Objects* decorators ([`SafeApicIrqChip`], [`CountedIrqChip`],
+//! [`MonotonicTsc`]).
+//!
+//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap.
+
+#![forbid(unsafe_code)]
+
+use badger_core::{
+    ComparatorSchedule, CounterClock, CounterFrequency, IrqChip, IrqFault, IrqLine, Timer,
+    TimerFault, TimerQuantum,
+};
+
+use crate::io::MmioBus;
+
+/// Default Local APIC MMIO physical base (`0xFEE0_0000`).
+pub const LAPIC_DEFAULT_PHYS: u64 = 0xFEE0_0000;
+/// Default I/O APIC MMIO physical base (`0xFEC0_0000`).
+pub const IOAPIC_DEFAULT_PHYS: u64 = 0xFEC0_0000;
+/// Standard MMIO span of Local APIC / I/O APIC register pages (4 KiB).
+pub const APIC_MMIO_SPAN: usize = 0x1000;
+
+/// Local APIC End-Of-Interrupt register offset.
+pub const LAPIC_REG_EOI: usize = 0x0B0;
+/// Local APIC Spurious Interrupt Vector Register offset.
+pub const LAPIC_REG_SVR: usize = 0x0F0;
+/// Local APIC LVT Timer register offset.
+pub const LAPIC_REG_LVT_TIMER: usize = 0x320;
+/// Local APIC Timer Initial Count register offset.
+pub const LAPIC_REG_TIMER_INIT: usize = 0x380;
+/// Local APIC Timer Current Count register offset.
+pub const LAPIC_REG_TIMER_CURR: usize = 0x390;
+/// Local APIC Timer Divide Configuration register offset.
+pub const LAPIC_REG_TIMER_DIV: usize = 0x3E0;
+
+/// Local APIC SVR software enable bit (bit 8) + spurious vector `0xFF`.
+pub const LAPIC_SVR_ENABLE: u32 = (1 << 8) | 0xFF;
+/// LVT Timer masked bit (bit 16).
+pub const LVT_MASKED: u32 = 1 << 16;
+/// LVT Timer periodic mode bit (bit 17).
+pub const LVT_PERIODIC: u32 = 1 << 17;
+/// Divide by 16 configuration (`0b0011`).
+pub const LAPIC_TIMER_DIV_16: u32 = 0x3;
+
+/// I/O APIC indirect register selector offset (`IOREGSEL`).
+pub const IOAPIC_REG_SEL: usize = 0x00;
+/// I/O APIC indirect register window offset (`IOWIN`).
+pub const IOAPIC_REG_WIN: usize = 0x10;
+/// First I/O APIC redirection table entry index (`IOREDTBL0`).
+pub const IOAPIC_REDTBL_BASE: u32 = 0x10;
+/// Redirection entry mask bit (bit 16).
+pub const IOAPIC_ENTRY_MASKED: u32 = 1 << 16;
+
+/// First external IDT vector (vectors `0..32` are reserved for CPU exceptions).
+pub const IRQ_VECTOR_BASE: u8 = 32;
+/// Dedicated Local APIC timer IRQ line (mapped to IDT vector `32 + 24 = 56`).
+pub const APIC_TIMER_IRQ_LINE: u32 = 24;
+/// Standard I/O APIC GSI count (`0..24`) plus Local APIC timer line (`24`).
+pub const APIC_MAX_LINES: u32 = 32;
+
+/// Local APIC + I/O APIC interrupt controller implementing `badger-core::IrqChip`.
+pub struct ApicIrqChip<L, I> {
+    lapic: L,
+    ioapic: I,
+    unmasked: u32,
+    pending: u32,
+    in_flight: u32,
+}
+
+impl<L, I> ApicIrqChip<L, I> {
+    /// Primary code-free constructor binding Local APIC (`lapic`) and I/O APIC (`ioapic`) MMIO buses.
+    #[must_use]
+    pub const fn new(lapic: L, ioapic: I) -> Self {
+        Self {
+            lapic,
+            ioapic,
+            unmasked: 0,
+            pending: 0,
+            in_flight: 0,
+        }
+    }
+
+    /// Asserts a pending hardware interrupt on `irq` (invoked from IDT stub or host tests).
+    pub fn raise(&mut self, irq: IrqLine) {
+        if irq.raw() < APIC_MAX_LINES {
+            self.pending |= 1u32 << irq.raw();
+        }
+    }
+
+    /// Borrows the Local APIC MMIO bus.
+    #[must_use]
+    pub const fn lapic(&self) -> &L {
+        &self.lapic
+    }
+
+    /// Borrows the I/O APIC MMIO bus.
+    #[must_use]
+    pub const fn ioapic(&self) -> &I {
+        &self.ioapic
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RedirState {
+    Masked,
+    Unmasked,
+}
+
+impl<L: MmioBus, I: MmioBus> ApicIrqChip<L, I> {
+    /// Enables the Local APIC via SVR (`0x1FF`) and masks all I/O APIC redirection entries.
+    pub fn initialize(&mut self) {
+        let _ = self.lapic.write_u32(LAPIC_REG_SVR, LAPIC_SVR_ENABLE);
+        let mut gsi: u32 = 0;
+        while gsi < APIC_TIMER_IRQ_LINE {
+            self.write_ioapic_redir(gsi, u32::from(IRQ_VECTOR_BASE) + gsi, RedirState::Masked);
+            gsi += 1;
+        }
+    }
+
+    fn write_ioapic_redir(&mut self, gsi: u32, vector: u32, state: RedirState) {
+        let low_reg = IOAPIC_REDTBL_BASE + gsi * 2;
+        let high_reg = low_reg + 1;
+        let mask_bit = match state {
+            RedirState::Masked => IOAPIC_ENTRY_MASKED,
+            RedirState::Unmasked => 0,
+        };
+        let low_val = (vector & 0xFF) | mask_bit;
+        let _ = self.ioapic.write_u32(IOAPIC_REG_SEL, low_reg);
+        let _ = self.ioapic.write_u32(IOAPIC_REG_WIN, low_val);
+        let _ = self.ioapic.write_u32(IOAPIC_REG_SEL, high_reg);
+        let _ = self.ioapic.write_u32(IOAPIC_REG_WIN, 0);
+    }
+}
+
+impl<L: MmioBus, I: MmioBus> IrqChip for ApicIrqChip<L, I> {
+    fn unmask(&mut self, irq: IrqLine) -> Result<(), IrqFault> {
+        let line = irq.raw();
+        if line >= APIC_MAX_LINES {
+            return Err(IrqFault::LineOutOfRange);
+        }
+        self.unmasked |= 1u32 << line;
+        if line < APIC_TIMER_IRQ_LINE {
+            self.write_ioapic_redir(
+                line,
+                u32::from(IRQ_VECTOR_BASE) + line,
+                RedirState::Unmasked,
+            );
+        }
+        Ok(())
+    }
+
+    fn mask(&mut self, irq: IrqLine) -> Result<(), IrqFault> {
+        let line = irq.raw();
+        if line >= APIC_MAX_LINES {
+            return Err(IrqFault::LineOutOfRange);
+        }
+        self.unmasked &= !(1u32 << line);
+        if line < APIC_TIMER_IRQ_LINE {
+            self.write_ioapic_redir(line, u32::from(IRQ_VECTOR_BASE) + line, RedirState::Masked);
+        }
+        Ok(())
+    }
+
+    fn claim_pending(&mut self) -> Option<IrqLine> {
+        let deliverable = self.pending & self.unmasked & !self.in_flight;
+        if deliverable == 0 {
+            return None;
+        }
+        let line = deliverable.trailing_zeros();
+        let bit = 1u32 << line;
+        self.pending &= !bit;
+        self.in_flight |= bit;
+        Some(IrqLine::new(line))
+    }
+
+    fn complete(&mut self, irq: IrqLine) -> Result<(), IrqFault> {
+        let line = irq.raw();
+        if line >= APIC_MAX_LINES {
+            return Err(IrqFault::LineOutOfRange);
+        }
+        let bit = 1u32 << line;
+        if (self.in_flight & bit) == 0 {
+            return Err(IrqFault::NotInFlight);
+        }
+        self.in_flight &= !bit;
+        let _ = self.lapic.write_u32(LAPIC_REG_EOI, 0);
+        Ok(())
+    }
+}
+
+/// [`IrqChip`] decorator rejecting out-of-range GSI lines before delegating to `origin`.
+pub struct SafeApicIrqChip<C> {
+    origin: C,
+    max_lines: u32,
+}
+
+impl<C> SafeApicIrqChip<C> {
+    /// Primary code-free constructor.
+    #[must_use]
+    pub const fn with_limit(origin: C, max_lines: u32) -> Self {
+        Self { origin, max_lines }
+    }
+
+    /// Secondary constructor bounding lines to [`APIC_MAX_LINES`].
+    #[must_use]
+    pub const fn new(origin: C) -> Self {
+        Self::with_limit(origin, APIC_MAX_LINES)
+    }
+
+    /// Borrows the wrapped [`IrqChip`].
+    #[must_use]
+    pub const fn inner(&self) -> &C {
+        &self.origin
+    }
+
+    /// Mutably borrows the wrapped [`IrqChip`].
+    pub fn inner_mut(&mut self) -> &mut C {
+        &mut self.origin
+    }
+}
+
+impl<C: IrqChip> IrqChip for SafeApicIrqChip<C> {
+    fn unmask(&mut self, irq: IrqLine) -> Result<(), IrqFault> {
+        if irq.raw() >= self.max_lines {
+            return Err(IrqFault::LineOutOfRange);
+        }
+        self.origin.unmask(irq)
+    }
+
+    fn mask(&mut self, irq: IrqLine) -> Result<(), IrqFault> {
+        if irq.raw() >= self.max_lines {
+            return Err(IrqFault::LineOutOfRange);
+        }
+        self.origin.mask(irq)
+    }
+
+    fn claim_pending(&mut self) -> Option<IrqLine> {
+        self.origin.claim_pending()
+    }
+
+    fn complete(&mut self, irq: IrqLine) -> Result<(), IrqFault> {
+        if irq.raw() >= self.max_lines {
+            return Err(IrqFault::LineOutOfRange);
+        }
+        self.origin.complete(irq)
+    }
+}
+
+/// [`IrqChip`] decorator counting claimed and completed hardware interrupts.
+pub struct CountedIrqChip<C> {
+    origin: C,
+    claimed: u64,
+    completed: u64,
+}
+
+impl<C> CountedIrqChip<C> {
+    /// Primary code-free constructor.
+    #[must_use]
+    pub const fn new(origin: C) -> Self {
+        Self {
+            origin,
+            claimed: 0,
+            completed: 0,
+        }
+    }
+
+    /// Total interrupts claimed.
+    #[must_use]
+    pub const fn claimed(&self) -> u64 {
+        self.claimed
+    }
+
+    /// Total interrupts completed with EOI.
+    #[must_use]
+    pub const fn completed(&self) -> u64 {
+        self.completed
+    }
+
+    /// Borrows the wrapped [`IrqChip`].
+    #[must_use]
+    pub const fn inner(&self) -> &C {
+        &self.origin
+    }
+
+    /// Mutably borrows the wrapped [`IrqChip`].
+    pub fn inner_mut(&mut self) -> &mut C {
+        &mut self.origin
+    }
+}
+
+impl<C: IrqChip> IrqChip for CountedIrqChip<C> {
+    fn unmask(&mut self, irq: IrqLine) -> Result<(), IrqFault> {
+        self.origin.unmask(irq)
+    }
+
+    fn mask(&mut self, irq: IrqLine) -> Result<(), IrqFault> {
+        self.origin.mask(irq)
+    }
+
+    fn claim_pending(&mut self) -> Option<IrqLine> {
+        let claimed = self.origin.claim_pending()?;
+        self.claimed = self.claimed.saturating_add(1);
+        Some(claimed)
+    }
+
+    fn complete(&mut self, irq: IrqLine) -> Result<(), IrqFault> {
+        self.origin.complete(irq)?;
+        self.completed = self.completed.saturating_add(1);
+        Ok(())
+    }
+}
+
+/// Hardware-blind x86_64 Time-Stamp Counter (`RDTSC`) contract (`<= 2` methods).
+pub trait TscSource {
+    /// Reads the current monotonic tick counter.
+    fn now_ticks(&self) -> u64;
+}
+
+impl<T: TscSource + ?Sized> TscSource for &T {
+    fn now_ticks(&self) -> u64 {
+        (**self).now_ticks()
+    }
+}
+
+/// Deterministic fake [`TscSource`] for host tests.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FkTsc {
+    ticks: u64,
+}
+
+impl FkTsc {
+    /// Primary code-free constructor.
+    #[must_use]
+    pub const fn new(ticks: u64) -> Self {
+        Self { ticks }
+    }
+
+    /// Advances the fake TSC by `delta` cycles.
+    pub fn advance(&mut self, delta: u64) {
+        self.ticks = self.ticks.saturating_add(delta);
+    }
+}
+
+impl TscSource for FkTsc {
+    fn now_ticks(&self) -> u64 {
+        self.ticks
+    }
+}
+
+/// [`TscSource`] decorator clamping readings so they never regress backwards across cores.
+pub struct MonotonicTsc<T> {
+    origin: T,
+    floor: u64,
+}
+
+impl<T> MonotonicTsc<T> {
+    /// Primary code-free constructor.
+    #[must_use]
+    pub const fn new(origin: T, floor: u64) -> Self {
+        Self { origin, floor }
+    }
+}
+
+impl<T: TscSource> TscSource for MonotonicTsc<T> {
+    fn now_ticks(&self) -> u64 {
+        let reading = self.origin.now_ticks();
+        if reading < self.floor {
+            self.floor
+        } else {
+            reading
+        }
+    }
+}
+
+/// Local APIC periodic timer implementing `badger-core::Timer`.
+pub struct ApicTimer<B, T> {
+    lapic: B,
+    tsc: T,
+    clock: CounterClock,
+    schedule: ComparatorSchedule,
+    irq: IrqLine,
+}
+
+impl<B, T> ApicTimer<B, T> {
+    /// Primary code-free constructor binding Local APIC MMIO bus, `tsc`, `frequency`, and `irq`.
+    #[must_use]
+    pub const fn with_irq(
+        lapic: B,
+        tsc: T,
+        frequency: CounterFrequency,
+        boot_ticks: u64,
+        irq: IrqLine,
+    ) -> Self {
+        Self {
+            lapic,
+            tsc,
+            clock: CounterClock::new(frequency, boot_ticks),
+            schedule: ComparatorSchedule::Disarmed,
+            irq,
+        }
+    }
+
+    /// Secondary constructor targeting the standard [`APIC_TIMER_IRQ_LINE`].
+    #[must_use]
+    pub const fn new(lapic: B, tsc: T, frequency: CounterFrequency, boot_ticks: u64) -> Self {
+        Self::with_irq(
+            lapic,
+            tsc,
+            frequency,
+            boot_ticks,
+            IrqLine::new(APIC_TIMER_IRQ_LINE),
+        )
+    }
+
+    /// Mutably borrows the underlying [`TscSource`] (for advancing fake clocks in tests).
+    pub fn tsc_mut(&mut self) -> &mut T {
+        &mut self.tsc
+    }
+}
+
+impl<B: MmioBus, T: TscSource> Timer for ApicTimer<B, T> {
+    fn irq_line(&self) -> IrqLine {
+        self.irq
+    }
+
+    fn arm(&mut self, quantum: TimerQuantum) -> Result<(), TimerFault> {
+        let step_ticks = self.clock.ticks_for(quantum);
+        let now = self.tsc.now_ticks();
+        let (schedule, _deadline) = ComparatorSchedule::arm_from(now, step_ticks);
+        self.schedule = schedule;
+
+        let vector = u32::from(IRQ_VECTOR_BASE) + self.irq.raw();
+        let init_count = if step_ticks.get() > u64::from(u32::MAX) {
+            u32::MAX
+        } else {
+            step_ticks.get() as u32
+        };
+
+        let _ = self
+            .lapic
+            .write_u32(LAPIC_REG_TIMER_DIV, LAPIC_TIMER_DIV_16);
+        let _ = self
+            .lapic
+            .write_u32(LAPIC_REG_LVT_TIMER, LVT_PERIODIC | (vector & 0xFF));
+        let _ = self.lapic.write_u32(LAPIC_REG_TIMER_INIT, init_count);
+        Ok(())
+    }
+
+    fn disarm(&mut self) -> Result<(), TimerFault> {
+        self.schedule = ComparatorSchedule::Disarmed;
+        let _ = self.lapic.write_u32(LAPIC_REG_LVT_TIMER, LVT_MASKED);
+        let _ = self.lapic.write_u32(LAPIC_REG_TIMER_INIT, 0);
+        Ok(())
+    }
+
+    fn harvest_tick(&mut self) -> Option<u64> {
+        let now = self.tsc.now_ticks();
+        self.schedule.advance_past(now)?;
+        Some(self.clock.advance_to(now))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::{BoundedMmio, FkMmioBus};
+
+    #[test]
+    fn decorated_apic_irq_chip_routes_ioapic_and_writes_lapic_eoi() {
+        let lapic = BoundedMmio::new(FkMmioBus::<256>::new(), APIC_MMIO_SPAN);
+        let ioapic = BoundedMmio::new(FkMmioBus::<64>::new(), 256);
+        let mut apic = ApicIrqChip::new(lapic, ioapic);
+        apic.initialize();
+
+        let mut chip = CountedIrqChip::new(SafeApicIrqChip::new(apic));
+        let irq = IrqLine::new(4);
+        chip.unmask(irq).unwrap();
+        chip.inner_mut().inner_mut().raise(irq);
+
+        assert_eq!(chip.claim_pending(), Some(irq));
+        chip.complete(irq).unwrap();
+        assert_eq!(chip.claimed(), 1);
+        assert_eq!(chip.completed(), 1);
+        assert_eq!(chip.unmask(IrqLine::new(99)), Err(IrqFault::LineOutOfRange));
+    }
+
+    #[test]
+    fn apic_timer_programs_lvt_and_harvests_monotonic_ticks() {
+        let lapic = FkMmioBus::<256>::new();
+        let freq = CounterFrequency::new(1_000_000).unwrap();
+        let mut timer = ApicTimer::new(lapic, FkTsc::new(0), freq, 0);
+        let quantum = TimerQuantum::from_millis(10).unwrap();
+
+        timer.arm(quantum).unwrap();
+        timer.tsc_mut().advance(10_000);
+        let delta = timer.harvest_tick().unwrap();
+        assert_eq!(delta, 10_000_000);
+        timer.disarm().unwrap();
+        assert!(timer.harvest_tick().is_none());
+    }
+}

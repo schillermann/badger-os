@@ -90,3 +90,11 @@ Let apps describe *what* to show instead of drawing pixels, and bring the compos
 - [x] **ADR-001:** Declarative zero-heap UI trees (`UiTree`) rendered by the trusted compositor, with capability-gated `MediaSurface` for video/camera/3D apps (`ui=media` in `IntentManifest`)
 - [x] QEMU graphical bring-up: `drivers/virtio-gpu` (dirty-rect scanout) + `drivers/virtio-input` (semantic input events) on `adapter-aarch64`
 - [x] **ADR-002:** Content-addressed `PathTree` storage, Git-compatible `ProjectTreePortal`s, ZIP/FAT32/archive projections, and tag-indexed `badger-intent` discovery (`ContentSearchResolver`)
+
+---
+
+## Phase 8: `x86_64` Classic PC Adapter & UEFI Boot Foundation
+Extend Badger OS's architecture-independent microkernel to standard `x86_64` Classic PCs, VirtualBox, and QEMU `x86_64`.
+
+- [x] Implement pure `#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap `kernel/adapters/x86_64-hal` (`badger-x86_64`) conforming to `badger-core::Platform` & `badger-core::Iommu`: 4-level paging (`PML4 -> PDPT -> PD -> PT`) with strict `W^X` & 12-bit `PCID`, `IDT` & `X86SyscallAbi`, `Local APIC` / `I/O APIC` & `APIC Timer`, Ring-3 `X86ContextBank`, `Intel VT-d` / `AMD-Vi` IOMMU, `COM1` UART, and `UEFI` handoff + verified `FAT32` ESP image builder (`Fat32EspImage` / `VerifiedEspImage`)
+- [x] Add bare-metal `kernel/adapters/x86_64` (`adapter-x86_64`) with ADR-005 mutually exclusive `profile-desktop` / `profile-headless` features, `targets/x86_64-uefi.ld`, `badger-abi::X86_64Gate`, `cargo xtask build-x86_64` & `cargo xtask esp-image`, policy audits, and `adapter-linux-sim` end-to-end verification

@@ -6,6 +6,6 @@ This document tracks long-term architectural and platform goals that are **not**
 
 ## Architecture & Platform Targets
 
-### `x86_64` Adapter (`adapter-x86_64`) & VirtualBox / Classic PC Boot
-- Implement an `x86_64` hardware adapter (`kernel/adapters/x86_64`) conforming to the `badger-core` `Platform` trait (long mode, IDT/interrupts, APIC/IOAPIC, 4-level paging with `W^X` & PCID/ASID handling, IOMMU / Intel VT-d & AMD-Vi support).
-- Add UEFI boot support and bootable disk/ISO image generation (via `cargo xtask`) so Badger OS can boot natively on standard `x86_64` Classic PCs as well as in **VirtualBox** (and QEMU `x86_64`).
+### Live `x86_64` UEFI Firmware & VirtualBox / QEMU `q35` Graphical Bring-Up
+- Add `x86_64-unknown-uefi` bootloader stub (`EFI/BOOT/BOOTX64.EFI`) wiring live UEFI GOP framebuffer + ACPI MADT/DMAR/IVRS tables into `adapter-x86_64` (`badger-x86_64::UefiBootInfo`).
+- Add automated `qemu-system-x86_64` (OVMF) and VirtualBox `.vdi`/`.iso` smoke-test targets in `cargo xtask`.

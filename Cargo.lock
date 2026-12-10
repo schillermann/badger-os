@@ -40,6 +40,7 @@ dependencies = [
  "badger-store",
  "badger-virtio",
  "badger-workspace",
+ "badger-x86_64",
 ]
 
 [[package]]
@@ -48,6 +49,16 @@ version = "0.1.0"
 dependencies = [
  "badger-core",
  "badger-riscv64",
+]
+
+[[package]]
+name = "adapter-x86_64"
+version = "0.1.0"
+dependencies = [
+ "badger-compositor",
+ "badger-core",
+ "badger-shell",
+ "badger-x86_64",
 ]
 
 [[package]]
@@ -239,5 +250,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "badger-x86_64"
+version = "0.1.0"
+dependencies = [
+ "badger-core",
+]
+
+[[package]]
 name = "xtask"
 version = "0.1.0"
+dependencies = [
+ "badger-x86_64",
+]

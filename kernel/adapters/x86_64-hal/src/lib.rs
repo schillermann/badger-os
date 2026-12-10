@@ -1,0 +1,62 @@
+//! # `badger-x86_64`
+//!
+//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap x86_64 (`Long Mode` / 4-level paging
+//! with `W^X` + 12-bit `PCID` / `IDT` / `Local APIC` + `I/O APIC` / `Intel VT-d` & `AMD-Vi`
+//! IOMMU / `COM1` UART / `UEFI` + `FAT32 ESP`) architectural HAL, composable *Elegant Objects*
+//! decorators, and deterministic test fakes (`Fk*`) backing `adapter-x86_64`.
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+pub mod apic;
+pub mod context;
+pub mod idt;
+pub mod io;
+pub mod iommu;
+pub mod mmu;
+pub mod platform;
+pub mod pte;
+pub mod serial;
+pub mod uefi;
+
+pub use apic::{
+    ApicIrqChip, ApicTimer, CountedIrqChip, FkTsc, MonotonicTsc, SafeApicIrqChip, TscSource,
+    APIC_MAX_LINES, APIC_MMIO_SPAN, APIC_TIMER_IRQ_LINE, IOAPIC_DEFAULT_PHYS, IRQ_VECTOR_BASE,
+    LAPIC_DEFAULT_PHYS,
+};
+pub use context::{CanonicalContextBank, CountedContextBank, X86ContextBank};
+pub use idt::{
+    IdtEntry, IdtTable, IdtrDescriptor, PageFaultCode, RingTrapQueue, X86SyscallAbi, X86TrapFrame,
+    X86TrapVector, IDT_ENTRIES, IDT_INTERRUPT_GATE, IDT_TRAP_GATE, KERNEL_CS_SELECTOR,
+    USER_CS_SELECTOR, USER_RFLAGS_DEFAULT, USER_SS_SELECTOR,
+};
+pub use io::{
+    BoundedMmio, BoundedPortBus, BusFault, CountedMmio, CountedPortBus, FkMmioBus, FkPortBus,
+    MmioBus, PortBus, ReadOnlyMmio,
+};
+pub use iommu::{
+    AuditedX86Iommu, DmaRemapEntry, IommuAuditEvent, IommuVendor, RingIommuLog, VendorTaggedIommu,
+    X86Iommu, DMA_PTE_READ, DMA_PTE_WRITE,
+};
+pub use mmu::{
+    CountedMmu, FkTlbFence, PcidMode, PcidScopedMmu, SafeX86Mmu, WxGuardedMmu, X86Mmu,
+    X86PageTable, X86TlbFence,
+};
+pub use platform::{
+    AuditedX86Platform, FkX86CpuControl, IommuEnforcedPlatform, X86CpuControl, X86_64Cpu,
+    X86_64Platform,
+};
+pub use pte::{
+    Cr3TlbAction, Cr3Value, PrivilegeRing, X86Pte, X86Va, CR3_NO_FLUSH, ENTRIES_PER_TABLE,
+    KERNEL_HIGHER_HALF_OFFSET, MAX_PCID, PAGE_BYTES, PTE_ACCESSED, PTE_DIRTY, PTE_GLOBAL,
+    PTE_NO_EXECUTE, PTE_PCD, PTE_PRESENT, PTE_PWT, PTE_USER, PTE_WRITABLE, X86_USER_VA_LIMIT,
+};
+pub use serial::{
+    Com1Serial, CountedConsole, CrlfConsole, PrefixedConsole, COM1_BASE_PORT, COM1_PORT_SPAN,
+    LSR_THRE, UART_LSR_OFFSET,
+};
+pub use uefi::{
+    EspImageFault, EspImageSource, Fat32EspImage, UefiBootInfo, UefiFramebufferInfo,
+    UefiMemoryKind, UefiMemoryRegion, VerifiedEspImage, DATA_START_SECTOR, FAT32_BOOT_SIG,
+    MIN_ESP_SECTORS, SECTOR_BYTES,
+};

@@ -484,6 +484,7 @@ const BUS_MASTER_DRIVER_CRATES: &[&str] = &[
 const SAFE_NO_STD_CRATES: &[&str] = &[
     "kernel/core",
     "kernel/adapters/riscv64-hal",
+    "kernel/adapters/x86_64-hal",
     "store",
     "services/storage",
     "services/privacy",
@@ -592,6 +593,16 @@ impl Task for WorkspacePolicyAudit<'_> {
         CratePolicyAudit::new(
             FsCrateSource::new(&aarch64_dir, "kernel/adapters/aarch64"),
             DeviceProfileIsolationRule::new(),
+        )
+        .perform()?;
+
+        let x86_64_dir = self.workspace.join("kernel/adapters/x86_64");
+        CratePolicyAudit::new(
+            FsCrateSource::new(&x86_64_dir, "kernel/adapters/x86_64"),
+            OptionalDependencyRule::new(
+                OptionalDependencyRule::new(PassRule::new(), "badger-shell"),
+                "badger-compositor",
+            ),
         )
         .perform()?;
 

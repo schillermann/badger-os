@@ -4240,4 +4240,125 @@ mod tests {
         // 7. Audit log captured all 7 dispatch attempts.
         assert_eq!(surface.dispatcher().sink().total(), 7);
     }
+
+    #[test]
+    fn x86_64_adapter_runs_unmodified_badger_core_microkernel_with_pcid_iommu_and_uefi_esp() {
+        use badger_abi::WireFrame;
+        use badger_core::{
+            AsidCompensatedPlatform, CounterFrequency, DmaAccess, DmaStreamId,
+            DriverAdmissionPolicy, HardwareSubstrate, IoVirtualPage, IommuMapping, Kernel,
+            Microkernel, PageAccess, Platform, TaskBootstrap, TlbDiscipline,
+        };
+        use badger_x86_64::{
+            ApicIrqChip, ApicTimer, AuditedX86Iommu, AuditedX86Platform, CanonicalContextBank,
+            CountedContextBank, CountedIrqChip, CountedMmu, EspImageSource, Fat32EspImage,
+            FkMmioBus, FkTlbFence, FkTsc, FkX86CpuControl, IommuEnforcedPlatform, IommuVendor,
+            MonotonicTsc, RingTrapQueue, SafeApicIrqChip, SafeX86Mmu, VendorTaggedIommu,
+            VerifiedEspImage, X86ContextBank, X86Iommu, X86Mmu, X86PageTable, X86SyscallAbi,
+            X86TrapFrame, X86TrapVector, X86_64Cpu, X86_64Platform, MIN_ESP_SECTORS, SECTOR_BYTES,
+        };
+
+        let mut page_table_pool = [X86PageTable::empty(); 16];
+        let mmu = CountedMmu::new(SafeX86Mmu::new(X86Mmu::<FkTlbFence, 8>::new(
+            FkTlbFence::new(),
+            0x0010_0000,
+            &mut page_table_pool,
+        )));
+        let mut apic = ApicIrqChip::new(FkMmioBus::<256>::new(), FkMmioBus::<64>::new());
+        apic.initialize();
+        let irq_chip = CountedIrqChip::new(SafeApicIrqChip::new(apic));
+        let freq = CounterFrequency::new(1_000_000).unwrap();
+        let timer = ApicTimer::new(
+            FkMmioBus::<256>::new(),
+            MonotonicTsc::new(FkTsc::new(0), 0),
+            freq,
+            0,
+        );
+        let contexts =
+            CountedContextBank::new(CanonicalContextBank::new(X86ContextBank::<16>::new()));
+        let substrate = HardwareSubstrate::with_contexts(mmu, irq_chip, timer, contexts);
+        let iommu = AuditedX86Iommu::<_, 16>::new(VendorTaggedIommu::new(
+            X86Iommu::<32>::new(),
+            IommuVendor::IntelVtd,
+        ));
+        let cpu = X86_64Cpu::classic_pc_vtd(FkX86CpuControl::new());
+
+        let mut traps = RingTrapQueue::<16>::new();
+        let dom = DomainId::new(2);
+        let wire = WireFrame::from_raw([10, 20, 30, 40, 50, 60], 0, 0);
+        let mut trap_frame = X86TrapFrame::user_initial(0x0040_0000, 0x0080_0000);
+        trap_frame.rdi = wire.words()[0];
+        trap_frame.rsi = wire.words()[1];
+        trap_frame.rdx = wire.words()[2];
+        trap_frame.r8 = wire.words()[3];
+        trap_frame.r9 = wire.words()[4];
+        trap_frame.r10 = wire.words()[5];
+        trap_frame.rax = wire.control_reg();
+        trap_frame.r12 = wire.slots_reg();
+        let syscall_event = X86TrapVector::Syscall.to_kernel_event(&trap_frame);
+        assert!(traps.push(syscall_event));
+
+        let mut platform = AsidCompensatedPlatform::new(AuditedX86Platform::new(
+            IommuEnforcedPlatform::new(X86_64Platform::new(cpu, traps, substrate, iommu)),
+        ));
+        assert_eq!(
+            platform.capabilities().tlb_discipline(),
+            TlbDiscipline::HardwareTagged
+        );
+        assert_eq!(
+            platform.capabilities().bus_master_policy(),
+            DriverAdmissionPolicy::UntrustedBinariesIsolatedByIommu
+        );
+
+        // Exercise 4-level W^X paging + PCID + Ring-3 spawn + Intel VT-d IOMMU intents.
+        let page = VirtualPage::from_aligned(0x0040_0000).unwrap();
+        let frame = FrameAddress::from_aligned(0x0020_0000).unwrap();
+        platform
+            .apply(KernelIntent::SpawnTask(
+                TaskBootstrap::new(dom, 0x0040_0000, 0x0080_0000, 99).unwrap(),
+            ))
+            .unwrap();
+        platform.apply(KernelIntent::ActivateDomain(dom)).unwrap();
+        platform
+            .apply(KernelIntent::MapPage {
+                domain: dom,
+                page,
+                frame,
+                access: PageAccess::ReadExecute,
+            })
+            .unwrap();
+
+        let stream = DmaStreamId::new(0x0010);
+        let iova = IoVirtualPage::from_aligned(0x2000_0000).unwrap();
+        platform
+            .apply(KernelIntent::MapIommu(IommuMapping::new(
+                stream,
+                iova,
+                frame,
+                DmaAccess::DeviceReadWrite,
+            )))
+            .unwrap();
+        platform
+            .apply(KernelIntent::PurgeIommuStream(stream))
+            .unwrap();
+
+        // Boot unmodified badger-core Microkernel on the x86_64 Platform!
+        let mut console = FkConsole::<512>::new();
+        let _live = Microkernel::new(platform).boot(&mut console);
+        let boot_log = console.text().unwrap();
+        assert!(boot_log.contains("[x86_64] Architecture: x86_64 Long Mode"));
+        assert!(boot_log.contains("Intel VT-d (DMAR)"));
+
+        // Verify ABI round-trip matches WireFrame bit-for-bit.
+        assert_eq!(
+            X86SyscallAbi::from_frame(&trap_frame).to_payload().words(),
+            wire.words()
+        );
+
+        // Verify UEFI FAT32 ESP image generation for Classic PC / VirtualBox boot.
+        let esp = VerifiedEspImage::new(Fat32EspImage::new(b"MZ\x90\x00BADGER-X86_64"));
+        let mut img = vec![0u8; MIN_ESP_SECTORS * SECTOR_BYTES];
+        let written = esp.write_into(&mut img).unwrap();
+        assert_eq!(written, img.len());
+    }
 }

@@ -1,0 +1,23 @@
+[package]
+name = "adapter-x86_64"
+version = "0.1.0"
+edition = "2021"
+description = "x86_64 Long-Mode (UEFI / QEMU q35 / VirtualBox) bare-metal hardware adapter for Badger OS"
+license = "MIT"
+
+[features]
+default = ["profile-desktop"]
+profile-desktop = ["dep:badger-compositor"]
+profile-headless = ["dep:badger-shell"]
+
+[dependencies]
+badger-core = { path = "../../core" }
+badger-x86_64 = { path = "../x86_64-hal" }
+badger-compositor = { path = "../../../services/compositor", optional = true }
+badger-shell = { path = "../../../apps/shell", optional = true }
+
+[[bin]]
+name = "adapter-x86_64"
+path = "src/main.rs"
+test = false
+bench = false

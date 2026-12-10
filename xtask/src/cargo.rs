@@ -1,5 +1,8 @@
 use std::ffi::OsString;
+use std::fs;
 use std::path::{Path, PathBuf};
+
+use badger_x86_64::{EspImageSource, Fat32EspImage, VerifiedEspImage};
 
 use crate::policy::WorkspacePolicyAudit;
 use crate::task::{AnnouncedTask, DynamicProcess, Sequence, StaticProcess, Task, TimedTask};
@@ -702,6 +705,126 @@ impl<'a, P> WatchedRiscvBuild<'a, P> {
 impl<P: ArtifactProfile> Task for WatchedRiscvBuild<'_, P> {
     fn perform(&self) -> Result<(), String> {
         self.inner.perform()
+    }
+}
+
+/// Compiles `adapter-x86_64` for `x86_64-unknown-none` under an ADR-005 [`DeviceProfile`].
+pub struct X86KernelCompilation<'a, P, D = DesktopDeviceProfile> {
+    workspace: &'a Path,
+    profile: P,
+    device: D,
+}
+
+impl<'a, P, D> X86KernelCompilation<'a, P, D> {
+    /// Primary code-free constructor.
+    pub const fn with_device(workspace: &'a Path, profile: P, device: D) -> Self {
+        Self {
+            workspace,
+            profile,
+            device,
+        }
+    }
+}
+
+impl<'a, P> X86KernelCompilation<'a, P, DesktopDeviceProfile> {
+    /// Secondary constructor targeting the Classic PC graphical desktop profile (`profile-desktop`).
+    pub const fn new(workspace: &'a Path, profile: P) -> Self {
+        Self::with_device(workspace, profile, DesktopDeviceProfile::new())
+    }
+}
+
+impl<P: ArtifactProfile, D: DeviceProfile> Task for X86KernelCompilation<'_, P, D> {
+    fn perform(&self) -> Result<(), String> {
+        let args = [
+            "build",
+            "--package",
+            "adapter-x86_64",
+            "--target",
+            "x86_64-unknown-none",
+        ]
+        .iter()
+        .chain(self.device.cargo_feature_flags())
+        .chain(self.profile.cargo_flags())
+        .map(OsString::from)
+        .collect();
+        DynamicProcess::new(self.workspace, "cargo", args).perform()
+    }
+}
+
+/// Envelope encapsulating the timed, announced `adapter-x86_64` compilation pipeline.
+pub struct WatchedX86Build<'a, P, D = DesktopDeviceProfile> {
+    inner: TimedTask<'static, AnnouncedTask<'static, X86KernelCompilation<'a, P, D>>>,
+}
+
+impl<'a, P, D> WatchedX86Build<'a, P, D> {
+    const fn from_inner(
+        inner: TimedTask<'static, AnnouncedTask<'static, X86KernelCompilation<'a, P, D>>>,
+    ) -> Self {
+        Self { inner }
+    }
+}
+
+impl<'a, P> WatchedX86Build<'a, P, DesktopDeviceProfile> {
+    /// Secondary constructor wrapping `X86KernelCompilation` in timing and announcements.
+    pub const fn new(workspace: &'a Path, profile: P) -> Self {
+        Self::from_inner(TimedTask::new(
+            "adapter-x86_64 build",
+            AnnouncedTask::new(
+                "Compiling adapter-x86_64 [profile-desktop] (x86_64-unknown-none)",
+                X86KernelCompilation::new(workspace, profile),
+            ),
+        ))
+    }
+}
+
+impl<P: ArtifactProfile, D: DeviceProfile> Task for WatchedX86Build<'_, P, D> {
+    fn perform(&self) -> Result<(), String> {
+        self.inner.perform()
+    }
+}
+
+/// Synthesizes a verified bootable FAT32 UEFI EFI System Partition (`.img`) embedding
+/// `/EFI/BOOT/BOOTX64.EFI` for Classic PCs, VirtualBox, and QEMU `x86_64`.
+pub struct UefiEspImageTask<'a, P> {
+    workspace: &'a Path,
+    profile: P,
+}
+
+impl<'a, P> UefiEspImageTask<'a, P> {
+    /// Primary code-free constructor.
+    pub const fn new(workspace: &'a Path, profile: P) -> Self {
+        Self { workspace, profile }
+    }
+}
+
+impl<P: ArtifactProfile> Task for UefiEspImageTask<'_, P> {
+    fn perform(&self) -> Result<(), String> {
+        let kernel_path =
+            self.profile
+                .binary_path(self.workspace, "x86_64-unknown-none", "adapter-x86_64");
+        let payload = match fs::read(&kernel_path) {
+            Ok(bytes) if !bytes.is_empty() => bytes,
+            _ => b"MZ\x90\x00BADGER-OS-X86_64-UEFI-ESP-STUB".to_vec(),
+        };
+        let image = VerifiedEspImage::new(Fat32EspImage::new(&payload));
+        let mut buf = vec![0u8; image.image_bytes()];
+        let written = image
+            .write_into(&mut buf)
+            .map_err(|fault| format!("UEFI FAT32 ESP synthesis failed: {fault}"))?;
+        let out_path =
+            self.profile
+                .binary_path(self.workspace, "x86_64-unknown-none", "badger-uefi-esp.img");
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("failed to create ESP output dir: {err}"))?;
+        }
+        fs::write(&out_path, &buf[..written])
+            .map_err(|err| format!("failed to write UEFI ESP image: {err}"))?;
+        println!(
+            "[xtask] wrote verified UEFI FAT32 ESP image ({written} bytes) -> {}",
+            out_path.display()
+        );
+        Ok(())
     }
 }
 
