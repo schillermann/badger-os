@@ -50,7 +50,7 @@ use crate::desktop::VerifiedDesktop;
 use crate::fdt::{BootFdt, PanicUartSlot};
 use crate::gic::UnarmedGicV2;
 use crate::init::VerifiedInit;
-use crate::mmu::UnarmedMmu;
+use crate::mmu::{MappedApertureMmu, UnarmedMmu};
 use crate::pl011::VirtConsole;
 #[cfg(feature = "profile-headless")]
 use crate::shell::ShellKernel;
@@ -232,37 +232,44 @@ pub extern "C" fn kernel_main(dtb_phys: u64) -> ! {
     let uart_region = board.uart().higher_half();
     let gicd_region = board.gic().dist_region();
     let gicc_region = board.gic().cpu_if_region();
+    let virtio_bus = board.virtio();
 
-    let core_kernel = VerifiedVirtio::new(VerifiedInit::new(
-        *board.inventory(),
-        VerifiedSmmu::new(Aarch64BootKernel::new(
-            board,
-            Aarch64HardwareKernel::new(
-                VerifiedVectors::new(UnarmedVectors::new()),
-                VerifiedMmu::new(UnarmedMmu::new(uart_region, gicd_region, gicc_region)),
-                InterruptStage::new(
-                    VerifiedGic::new(UnarmedGicV2::new(gicd_region, gicc_region)),
-                    VerifiedTimer::new(UnarmedGenericTimer::with_ppi(board.timer_ppi())),
-                    KERNEL_TICK_QUANTUM,
-                ),
-                ExecutionStage::new(
-                    Aarch64Cpu::new(),
-                    VerifiedUserDriver::new(
-                        board.uart(),
-                        VerifiedUserIpc::new(VerifiedIpc::new(VerifiedEl0::new(
-                            UnarmedEl0Bank::new(),
-                        ))),
+    let core_kernel = VerifiedVirtio::new(
+        virtio_bus,
+        VerifiedInit::new(
+            *board.inventory(),
+            VerifiedSmmu::new(Aarch64BootKernel::new(
+                board,
+                Aarch64HardwareKernel::new(
+                    VerifiedVectors::new(UnarmedVectors::new()),
+                    VerifiedMmu::new(MappedApertureMmu::new(
+                        virtio_bus.higher_half(),
+                        UnarmedMmu::new(uart_region, gicd_region, gicc_region),
+                    )),
+                    InterruptStage::new(
+                        VerifiedGic::new(UnarmedGicV2::new(gicd_region, gicc_region)),
+                        VerifiedTimer::new(UnarmedGenericTimer::with_ppi(board.timer_ppi())),
+                        KERNEL_TICK_QUANTUM,
+                    ),
+                    ExecutionStage::new(
+                        Aarch64Cpu::new(),
+                        VerifiedUserDriver::new(
+                            board.uart(),
+                            VerifiedUserIpc::new(VerifiedIpc::new(VerifiedEl0::new(
+                                UnarmedEl0Bank::new(),
+                            ))),
+                        ),
                     ),
                 ),
-            ),
-        )),
-    ));
+            )),
+        ),
+    );
 
     #[cfg(feature = "profile-desktop")]
     EternalSystem::new(
         BannerKernel::new(
             "Badger OS - AArch64 Desktop Profile",
-            VerifiedDesktop::new(core_kernel),
+            VerifiedDesktop::new(virtio_bus, core_kernel),
         ),
         VirtConsole::new(uart_region),
     )

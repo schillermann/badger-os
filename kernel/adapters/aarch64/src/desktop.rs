@@ -23,7 +23,8 @@ use badger_virtio_input::{
 };
 use badger_workspace::{RailMode, TaskKind, Workspace, WorkspaceLayout};
 
-use crate::virtio::{find_virtio_slot, Aarch64VirtioBus, OnceDmaSlot, KERNEL_VA_OFFSET};
+use crate::fdt::VirtioBusDevice;
+use crate::virtio::{Aarch64VirtioBus, FdtVirtioBus, OnceDmaSlot, KERNEL_VA_OFFSET};
 
 const DESKTOP_WIDTH: u32 = 640;
 const DESKTOP_HEIGHT: u32 = 480;
@@ -380,30 +381,28 @@ impl ActiveDesktop {
     }
 }
 
-/// Boot-time [`Kernel`] decorator bringing up live QEMU `virtio-gpu-device` (dirty-rect scanout)
-/// and `virtio-keyboard-device` (`1× CapsLock` + `WASD` semantic input) with unmodified
-/// `badger-compositor`, `badger-workspace`, and `badger-intent`.
-pub struct VerifiedDesktop<K> {
-    origin: K,
+/// Unactivated QEMU VirtIO-GPU & VirtIO-Input desktop ready to bind under the active `TTBR1_EL1`.
+struct QemuDesktop {
+    virtio: VirtioBusDevice,
 }
 
-impl<K> VerifiedDesktop<K> {
-    /// Code-free primary constructor wrapping `origin`.
-    #[must_use]
-    pub const fn new(origin: K) -> Self {
-        Self { origin }
+impl QemuDesktop {
+    const fn new(virtio: VirtioBusDevice) -> Self {
+        Self { virtio }
     }
 
     #[inline(never)]
-    fn bring_up(console: &mut dyn Console) -> ActiveDesktop {
+    fn activate(self, console: &mut dyn Console) -> ActiveDesktop {
+        let bus = FdtVirtioBus::new(self.virtio);
         let translator = LinearOffsetTranslator::new(KERNEL_VA_OFFSET);
         let geometry = DisplayGeometry::new(DESKTOP_WIDTH, DESKTOP_HEIGHT);
         let fb = DESKTOP_FB.take();
 
-        let gpu_slot = find_virtio_slot(VirtioDeviceKind::Gpu)
-            .expect("no VirtIO-GPU MMIO v2 device found on QEMU virt");
+        let gpu_slot = bus
+            .find_slot(VirtioDeviceKind::Gpu)
+            .expect("no VirtIO-GPU MMIO v2 device found on FDT VirtIO bus");
         let raw_gpu = VirtioGpuDriver::initialize(
-            VirtioMmioTransport::new(Aarch64VirtioBus::slot(gpu_slot)),
+            VirtioMmioTransport::new(bus.slot(gpu_slot)),
             VIRTIO_GPU_MEM.take(),
             CoherentCache::new(),
             translator,
@@ -416,10 +415,11 @@ impl<K> VerifiedDesktop<K> {
             RingGpuLog::<8>::new(),
         );
 
-        let input_slot = find_virtio_slot(VirtioDeviceKind::Input)
-            .expect("no VirtIO-Input MMIO v2 device found on QEMU virt");
+        let input_slot = bus
+            .find_slot(VirtioDeviceKind::Input)
+            .expect("no VirtIO-Input MMIO v2 device found on FDT VirtIO bus");
         let raw_input = VirtioInputDriver::initialize(
-            VirtioMmioTransport::new(Aarch64VirtioBus::slot(input_slot)),
+            VirtioMmioTransport::new(bus.slot(input_slot)),
             VIRTIO_INPUT_MEM.take(),
             CoherentCache::new(),
             translator,
@@ -474,12 +474,31 @@ impl<K> VerifiedDesktop<K> {
     }
 }
 
+/// Post-MMU [`Kernel`] decorator bringing up live QEMU `virtio-gpu-device` (dirty-rect scanout)
+/// and `virtio-keyboard-device` (`1× CapsLock` + `WASD` semantic input) under the final 4-level
+/// `W^X` `TTBR1_EL1` page tables with unmodified `badger-compositor`, `badger-workspace`, and
+/// `badger-intent`.
+pub struct VerifiedDesktop<K> {
+    virtio: VirtioBusDevice,
+    origin: K,
+}
+
+impl<K> VerifiedDesktop<K> {
+    /// Code-free primary constructor wrapping `origin` with the FDT-discovered `virtio` bus.
+    #[must_use]
+    pub const fn new(virtio: VirtioBusDevice, origin: K) -> Self {
+        Self { virtio, origin }
+    }
+}
+
 impl<K: Kernel> Kernel for VerifiedDesktop<K> {
     type Live = DesktopLive<K::Live>;
 
     fn boot(self, console: &mut dyn Console) -> Self::Live {
-        let desktop = Self::bring_up(console);
-        DesktopLive::new(desktop, self.origin.boot(console))
+        let Self { virtio, origin } = self;
+        let live = origin.boot(console);
+        let desktop = QemuDesktop::new(virtio).activate(console);
+        DesktopLive::new(desktop, live)
     }
 }
 

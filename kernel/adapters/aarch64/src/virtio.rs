@@ -11,12 +11,10 @@ use badger_virtio::{
     ETHERTYPE_IPV6, SECTOR_SIZE,
 };
 
+use crate::fdt::VirtioBusDevice;
 use crate::mmio::MmioRegion;
 
 pub(crate) const KERNEL_VA_OFFSET: u64 = 0xffff_0000_0000_0000;
-const QEMU_VIRT_VIRTIO_BASE_PHYS: u64 = 0x0a00_0000;
-const QEMU_VIRT_VIRTIO_SLOT_STRIDE: usize = 0x200;
-const QEMU_VIRT_VIRTIO_SLOTS: usize = 32;
 
 /// Single-owner static DMA backing slot in `.bss` (guarantees pinned physical addresses).
 pub(crate) struct OnceDmaSlot<T> {
@@ -52,44 +50,58 @@ impl<T> OnceDmaSlot<T> {
 static VIRTIO_BLK_MEM: OnceDmaSlot<VirtioBlkMemory> = OnceDmaSlot::new(VirtioBlkMemory::new());
 static VIRTIO_NET_MEM: OnceDmaSlot<VirtioNetMemory> = OnceDmaSlot::new(VirtioNetMemory::new());
 
-/// Hardware [`MmioRegisterBus`] adapter targeting a single 512-byte QEMU `virt` VirtIO MMIO slot.
+/// Hardware [`MmioRegisterBus`] adapter targeting a single FDT-discovered VirtIO MMIO slot.
 pub(crate) struct Aarch64VirtioBus {
     region: MmioRegion,
 }
 
 impl Aarch64VirtioBus {
-    pub(crate) const fn slot(index: usize) -> Self {
-        let base = (KERNEL_VA_OFFSET as usize)
-            + (QEMU_VIRT_VIRTIO_BASE_PHYS as usize)
-            + index * QEMU_VIRT_VIRTIO_SLOT_STRIDE;
-        Self {
-            region: MmioRegion::new(base, QEMU_VIRT_VIRTIO_SLOT_STRIDE),
-        }
+    /// Code-free primary constructor binding a single higher-half VirtIO MMIO slot `region`.
+    pub(crate) const fn new(region: MmioRegion) -> Self {
+        Self { region }
     }
 }
 
-/// Scans all 32 QEMU `virt` VirtIO MMIO v2 slots for the first device matching `kind`.
-pub(crate) fn find_virtio_slot(kind: VirtioDeviceKind) -> Option<usize> {
-    let mut idx = 0;
-    while idx < QEMU_VIRT_VIRTIO_SLOTS {
-        let probe = VirtioMmioTransport::new(Aarch64VirtioBus::slot(idx));
-        if probe.probe_device() == Ok(kind) {
-            return Some(idx);
-        }
-        idx += 1;
+/// FDT-backed VirtIO MMIO bus probing slots mapped in `TTBR1_EL1`.
+#[derive(Clone, Copy)]
+pub(crate) struct FdtVirtioBus {
+    bus: VirtioBusDevice,
+}
+
+impl FdtVirtioBus {
+    /// Code-free primary constructor binding the FDT-discovered [`VirtioBusDevice`].
+    pub(crate) const fn new(bus: VirtioBusDevice) -> Self {
+        Self { bus }
     }
-    None
+
+    /// Returns an [`Aarch64VirtioBus`] targeting slot `index`.
+    pub(crate) fn slot(self, index: usize) -> Aarch64VirtioBus {
+        Aarch64VirtioBus::new(self.bus.slot_region(index))
+    }
+
+    /// Scans all FDT-discovered VirtIO MMIO v2 slots for the first device matching `kind`.
+    pub(crate) fn find_slot(self, kind: VirtioDeviceKind) -> Option<usize> {
+        let mut idx = 0;
+        while idx < self.bus.slot_count() {
+            let probe = VirtioMmioTransport::new(self.slot(idx));
+            if probe.probe_device() == Ok(kind) {
+                return Some(idx);
+            }
+            idx += 1;
+        }
+        None
+    }
 }
 
 impl MmioRegisterBus for Aarch64VirtioBus {
     fn read_u32(&self, offset: usize) -> u32 {
-        // SAFETY: `_start` mapped physical `[0x0000_0000..0x4000_0000)` as Device-nGnRnE at
-        // `KERNEL_VA_OFFSET`, covering all 32 QEMU `virt` VirtIO MMIO slots (`0x0a00_0000..0x0a00_4000`).
+        // SAFETY: `MappedApertureMmu` maps the FDT-discovered VirtIO MMIO aperture as
+        // `PageAccess::DeviceMmio` in `TTBR1_EL1`, and `MmioRegion` enforces slot bounds.
         unsafe { self.region.read_u32(offset) }
     }
 
     fn write_u32(&mut self, offset: usize, value: u32) {
-        // SAFETY: Same Device-nGnRnE higher-half mapping and bounds-checked 512-byte slot aperture.
+        // SAFETY: Same `TTBR1_EL1` `DeviceMmio` mapping and bounds-checked slot aperture.
         unsafe { self.region.write_u32(offset, value) }
     }
 
@@ -129,32 +141,27 @@ fn build_ipv6_eth(src: Ipv6Addr, dst: Ipv6Addr) -> [u8; 60] {
     frame
 }
 
-/// Boot-time [`Kernel`] decorator probing live QEMU `virt` VirtIO MMIO v2 Block & Network
-/// devices over real DMA and verifying 3-tier `Offline` / `LAN-Only` / `Internet-Only` `NetCap`.
-pub struct VerifiedVirtio<K> {
-    origin: K,
+/// Self-contained VirtIO-Blk & VirtIO-Net DMA + 3-tier `NetCap` verification suite.
+struct VirtioSelfTest {
+    virtio: VirtioBusDevice,
 }
 
-impl<K> VerifiedVirtio<K> {
-    /// Primary code-free constructor wrapping `origin`.
-    #[must_use]
-    pub const fn new(origin: K) -> Self {
-        Self { origin }
-    }
-
-    fn find_slot(kind: VirtioDeviceKind) -> Option<usize> {
-        find_virtio_slot(kind)
+impl VirtioSelfTest {
+    const fn new(virtio: VirtioBusDevice) -> Self {
+        Self { virtio }
     }
 
     #[inline(never)]
-    fn verify_virtio_devices(console: &mut dyn Console) {
+    fn verify(self, console: &mut dyn Console) {
+        let bus = FdtVirtioBus::new(self.virtio);
         let translator = LinearOffsetTranslator::new(KERNEL_VA_OFFSET);
 
         // 1. Discover and drive real QEMU `virtio-blk-device` over VirtIO MMIO v2 + Split Virtqueue.
-        let blk_slot = Self::find_slot(VirtioDeviceKind::Block)
-            .expect("no VirtIO-Blk MMIO v2 device found on QEMU virt");
+        let blk_slot = bus
+            .find_slot(VirtioDeviceKind::Block)
+            .expect("no VirtIO-Blk MMIO v2 device found on FDT VirtIO bus");
         let blk_driver = VirtioBlockDriver::initialize(
-            VirtioMmioTransport::new(Aarch64VirtioBus::slot(blk_slot)),
+            VirtioMmioTransport::new(bus.slot(blk_slot)),
             VIRTIO_BLK_MEM.take(),
             CoherentCache::new(),
             translator,
@@ -187,10 +194,11 @@ impl<K> VerifiedVirtio<K> {
         );
 
         // 2. Discover and drive real QEMU `virtio-net-device` with 3-tier `NetCap` enforcement.
-        let net_slot = Self::find_slot(VirtioDeviceKind::Network)
-            .expect("no VirtIO-Net MMIO v2 device found on QEMU virt");
+        let net_slot = bus
+            .find_slot(VirtioDeviceKind::Network)
+            .expect("no VirtIO-Net MMIO v2 device found on FDT VirtIO bus");
         let raw_nic = VirtioNetDriver::initialize(
-            VirtioMmioTransport::new(Aarch64VirtioBus::slot(net_slot)),
+            VirtioMmioTransport::new(bus.slot(net_slot)),
             VIRTIO_NET_MEM.take(),
             CoherentCache::new(),
             translator,
@@ -257,9 +265,9 @@ impl<K> VerifiedVirtio<K> {
         );
         assert_eq!(internet_only.tx_frames(), 1);
 
-        // Quiesce both VirtIO devices cleanly before handing off to later boot stages.
-        VirtioMmioTransport::new(Aarch64VirtioBus::slot(blk_slot)).reset();
-        VirtioMmioTransport::new(Aarch64VirtioBus::slot(net_slot)).reset();
+        // Quiesce both VirtIO devices cleanly after verification.
+        VirtioMmioTransport::new(bus.slot(blk_slot)).reset();
+        VirtioMmioTransport::new(bus.slot(net_slot)).reset();
 
         Scribe::new(TaggedConsole::new(console, "[VIRTIO] ")).inscribe_line(format_args!(
             "Self-test ok: VirtIO-Blk ({total_sectors} sectors R/W) & VirtIO-Net ({mac}) + 3-tier NetCap verified"
@@ -267,11 +275,28 @@ impl<K> VerifiedVirtio<K> {
     }
 }
 
+/// Post-MMU [`Kernel`] decorator probing live VirtIO MMIO v2 Block & Network devices over real
+/// DMA under the final 4-level `W^X` `TTBR1_EL1` page tables and verifying 3-tier `NetCap`.
+pub struct VerifiedVirtio<K> {
+    virtio: VirtioBusDevice,
+    origin: K,
+}
+
+impl<K> VerifiedVirtio<K> {
+    /// Primary code-free constructor wrapping `origin` with the FDT-discovered `virtio` bus.
+    #[must_use]
+    pub const fn new(virtio: VirtioBusDevice, origin: K) -> Self {
+        Self { virtio, origin }
+    }
+}
+
 impl<K: Kernel> Kernel for VerifiedVirtio<K> {
     type Live = K::Live;
 
     fn boot(self, console: &mut dyn Console) -> Self::Live {
-        Self::verify_virtio_devices(console);
-        self.origin.boot(console)
+        let Self { virtio, origin } = self;
+        let live = origin.boot(console);
+        VirtioSelfTest::new(virtio).verify(console);
+        live
     }
 }

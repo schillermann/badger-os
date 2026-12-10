@@ -112,12 +112,48 @@ impl GicV2Device {
     }
 }
 
+/// Discovered VirtIO MMIO transport bus spanning `slots` uniform registers from FDT.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VirtioBusDevice {
+    mmio: PhysicalSpan,
+    slots: usize,
+}
+
+impl VirtioBusDevice {
+    const fn new(mmio: PhysicalSpan, slots: usize) -> Self {
+        Self { mmio, slots }
+    }
+
+    /// Higher-half `TTBR1_EL1` [`MmioRegion`] covering all discovered VirtIO MMIO pages.
+    #[must_use]
+    pub const fn higher_half(self) -> MmioRegion {
+        let aligned_size = ((self.mmio.size() as usize) + 4095) & !4095;
+        MmioRegion::new((KERNEL_VA_OFFSET + self.mmio.base()) as usize, aligned_size)
+    }
+
+    /// Number of discovered VirtIO MMIO slots.
+    #[must_use]
+    pub const fn slot_count(self) -> usize {
+        self.slots
+    }
+
+    /// Higher-half [`MmioRegion`] for the single VirtIO MMIO slot at `index`.
+    #[must_use]
+    pub fn slot_region(self, index: usize) -> MmioRegion {
+        assert!(index < self.slots, "VirtIO MMIO slot index out of bounds");
+        let stride = (self.mmio.size() as usize) / self.slots;
+        let base = (KERNEL_VA_OFFSET + self.mmio.base()) as usize + index * stride;
+        MmioRegion::new(base, stride)
+    }
+}
+
 /// Immutable AArch64 board topology resolved dynamically from the boot Flattened DeviceTree.
 #[derive(Clone, Copy)]
 pub struct Aarch64Board {
     inventory: BoardInventory,
     uart: UartDevice,
     gic: GicV2Device,
+    virtio: VirtioBusDevice,
     timer_ppi: IrqLine,
 }
 
@@ -126,12 +162,14 @@ impl Aarch64Board {
         inventory: BoardInventory,
         uart: UartDevice,
         gic: GicV2Device,
+        virtio: VirtioBusDevice,
         timer_ppi: IrqLine,
     ) -> Self {
         Self {
             inventory,
             uart,
             gic,
+            virtio,
             timer_ppi,
         }
     }
@@ -152,6 +190,12 @@ impl Aarch64Board {
     #[must_use]
     pub const fn gic(&self) -> GicV2Device {
         self.gic
+    }
+
+    /// Discovered VirtIO MMIO bus descriptor.
+    #[must_use]
+    pub const fn virtio(&self) -> VirtioBusDevice {
+        self.virtio
     }
 
     /// Discovered ARM Generic Timer non-secure physical timer PPI line.
@@ -248,12 +292,19 @@ impl BootFdt {
                 .ok_or(FdtFault::MalformedProperty)?,
         );
 
+        let virtio_span = inventory.virtio_span().ok_or(FdtFault::MalformedProperty)?;
+        let virtio_slots = usize::from(inventory.peripherals().virtio_total());
+        if virtio_slots == 0 || !virtio_span.size().is_multiple_of(virtio_slots as u64) {
+            return Err(FdtFault::MalformedProperty);
+        }
+        let virtio = VirtioBusDevice::new(virtio_span, virtio_slots);
+
         let timer_ppi = inventory
             .first_device(DeviceKind::ArmGenericTimer)
             .and_then(|entry| entry.irq())
             .ok_or(FdtFault::MalformedProperty)?;
 
         PanicUartSlot::new().record_phys(uart.phys());
-        Ok(Aarch64Board::new(inventory, uart, gic, timer_ppi))
+        Ok(Aarch64Board::new(inventory, uart, gic, virtio, timer_ppi))
     }
 }

@@ -796,7 +796,7 @@ pub trait MmuBlueprint {
     fn initialize(self, console: &mut dyn Console) -> LiveAarch64Mmu;
 }
 
-/// Uninitialized ARMv8-A 4-level MMU blueprint holding `EL1` peripheral apertures to map.
+/// Uninitialized ARMv8-A 4-level MMU blueprint holding core `EL1` peripheral apertures to map.
 #[derive(Clone, Copy)]
 pub struct UnarmedMmu {
     uart: MmioRegion,
@@ -808,6 +808,30 @@ impl UnarmedMmu {
     /// Code-free constructor binding `uart`, `gicd`, and `gicc` higher-half apertures.
     pub const fn new(uart: MmioRegion, gicd: MmioRegion, gicc: MmioRegion) -> Self {
         Self { uart, gicd, gicc }
+    }
+}
+
+/// [`MmuBlueprint`] decorator mapping an additional higher-half [`MmioRegion`] into `TTBR1_EL1`
+/// immediately after `origin` activates the 4-level `W^X` kernel page tables.
+pub struct MappedApertureMmu<M> {
+    aperture: MmioRegion,
+    origin: M,
+}
+
+impl<M> MappedApertureMmu<M> {
+    /// Code-free primary constructor wrapping `origin` with an extra kernel MMIO `aperture`.
+    pub const fn new(aperture: MmioRegion, origin: M) -> Self {
+        Self { aperture, origin }
+    }
+}
+
+impl<M: MmuBlueprint> MmuBlueprint for MappedApertureMmu<M> {
+    fn initialize(self, console: &mut dyn Console) -> LiveAarch64Mmu {
+        let mut live = self.origin.initialize(console);
+        self.aperture
+            .map_into_kernel(&mut live, KERNEL_VA_OFFSET)
+            .expect("failed to map additional kernel MMIO aperture into TTBR1_EL1");
+        live
     }
 }
 

@@ -147,6 +147,22 @@ impl PhysicalSpan {
         self.base < other.end() && other.base < self.end()
     }
 
+    /// Returns the smallest [`PhysicalSpan`] covering both `self` and `other`.
+    #[must_use]
+    pub const fn covering(self, other: Self) -> Self {
+        let base = if self.base < other.base {
+            self.base
+        } else {
+            other.base
+        };
+        let end = if self.end() > other.end() {
+            self.end()
+        } else {
+            other.end()
+        };
+        Self::from_parts(base, end - base)
+    }
+
     /// Converts a 4 KiB-aligned span into a [`FrameSpan`] of whole 4 KiB frames.
     #[must_use]
     pub fn to_frame_span(self) -> Option<FrameSpan> {
@@ -400,12 +416,13 @@ impl<const N: usize> Default for SpanList<N> {
     }
 }
 
-/// Fixed-capacity list of [`PeripheralEntry`] records plus total `virtio,mmio` tally.
+/// Fixed-capacity list of [`PeripheralEntry`] records plus total `virtio,mmio` tally and span.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PeripheralList<const N: usize> {
     entries: [Option<PeripheralEntry>; N],
     count: usize,
     virtio_total: u16,
+    virtio_span: Option<PhysicalSpan>,
 }
 
 impl<const N: usize> PeripheralList<N> {
@@ -413,27 +430,35 @@ impl<const N: usize> PeripheralList<N> {
         entries: [Option<PeripheralEntry>; N],
         count: usize,
         virtio_total: u16,
+        virtio_span: Option<PhysicalSpan>,
     ) -> Self {
         Self {
             entries,
             count,
             virtio_total,
+            virtio_span,
         }
     }
 
     /// Constructs an empty [`PeripheralList`].
     #[must_use]
     pub const fn new() -> Self {
-        Self::from_parts([None; N], 0, 0)
+        Self::from_parts([None; N], 0, 0, None)
     }
 
-    /// Records `entry`. Always increments `virtio_total` for [`DeviceKind::VirtioMmio`] even if
-    /// the fixed-capacity catalog has already filled with earlier slots. Core non-VirtIO
-    /// peripherals displace the last `VirtioMmio` entry when full so bus slots never starve boot
-    /// devices (UART, GIC, Timer).
+    /// Records `entry`. Always increments `virtio_total` and extends `virtio_span` for
+    /// [`DeviceKind::VirtioMmio`] even if the fixed-capacity catalog has already filled with
+    /// earlier slots. Core non-VirtIO peripherals displace the last `VirtioMmio` entry when full
+    /// so bus slots never starve boot devices (UART, GIC, Timer).
     pub fn record(&mut self, entry: PeripheralEntry) -> Result<(), FdtFault> {
         if entry.kind() == DeviceKind::VirtioMmio {
             self.virtio_total = self.virtio_total.saturating_add(1);
+            if let Some(span) = entry.mmio() {
+                self.virtio_span = Some(match self.virtio_span {
+                    Some(existing) => existing.covering(span),
+                    None => span,
+                });
+            }
             if self.count < N {
                 self.entries[self.count] = Some(entry);
                 self.count += 1;
@@ -499,6 +524,12 @@ impl<const N: usize> PeripheralList<N> {
     #[must_use]
     pub const fn virtio_total(&self) -> u16 {
         self.virtio_total
+    }
+
+    /// Bounding physical MMIO span covering every discovered `virtio,mmio` slot, if any.
+    #[must_use]
+    pub const fn virtio_span(&self) -> Option<PhysicalSpan> {
+        self.virtio_span
     }
 }
 
@@ -593,6 +624,12 @@ impl<const MAX_RAM: usize, const MAX_RESV: usize, const MAX_DEVS: usize>
     #[must_use]
     pub fn first_device(&self, kind: DeviceKind) -> Option<PeripheralEntry> {
         self.peripherals.first(kind)
+    }
+
+    /// Bounding physical MMIO span covering all discovered `virtio,mmio` slots, if any.
+    #[must_use]
+    pub const fn virtio_span(&self) -> Option<PhysicalSpan> {
+        self.peripherals.virtio_span()
     }
 
     /// Returns `true` if `candidate` lies inside a discovered RAM span and does not overlap any
@@ -1723,6 +1760,10 @@ mod tests {
         assert_eq!(board.model(), "Raspberry Pi 4 Model B");
         assert_eq!(board.total_ram_bytes(), 64 * 1024 * 1024);
         assert_eq!(board.peripherals().virtio_total(), 10);
+        assert_eq!(
+            board.virtio_span(),
+            PhysicalSpan::new(0x0a00_0000, 10 * 0x200)
+        );
 
         let uart = board.first_device(DeviceKind::Pl011Uart).unwrap();
         assert_eq!(uart.mmio(), PhysicalSpan::new(0xfe20_1400, 0x1000));
