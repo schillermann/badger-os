@@ -304,6 +304,10 @@ impl<'a> ClippyAudit<'a> {
                     "--exclude",
                     "adapter-riscv64",
                     "--exclude",
+                    "adapter-x86_64",
+                    "--exclude",
+                    "boot-uefi-x86_64",
+                    "--exclude",
                     "badger-app-demo-calc",
                     "--exclude",
                     "badger-app-demo-echo",
@@ -803,6 +807,153 @@ impl<P: ArtifactProfile, D: DeviceProfile> Task for WatchedX86Build<'_, P, D> {
     }
 }
 
+/// Compiles the dedicated `x86_64-unknown-uefi` PE32+ bootloader stub (`boot-uefi-x86_64` ->
+/// `bootx64.efi`) under an ADR-005 [`DeviceProfile`].
+pub struct UefiStubCompilation<'a, P, D = DesktopDeviceProfile> {
+    workspace: &'a Path,
+    profile: P,
+    device: D,
+}
+
+impl<'a, P, D> UefiStubCompilation<'a, P, D> {
+    /// Primary code-free constructor.
+    pub const fn with_device(workspace: &'a Path, profile: P, device: D) -> Self {
+        Self {
+            workspace,
+            profile,
+            device,
+        }
+    }
+}
+
+impl<'a, P> UefiStubCompilation<'a, P, DesktopDeviceProfile> {
+    /// Secondary constructor targeting the Classic PC graphical desktop profile (`profile-desktop`).
+    pub const fn new(workspace: &'a Path, profile: P) -> Self {
+        Self::with_device(workspace, profile, DesktopDeviceProfile::new())
+    }
+}
+
+impl<'a, P> UefiStubCompilation<'a, P, HeadlessDeviceProfile> {
+    /// Secondary constructor targeting the ADR-005 headless serial-only profile (`profile-headless`).
+    pub const fn headless(workspace: &'a Path, profile: P) -> Self {
+        Self::with_device(workspace, profile, HeadlessDeviceProfile::new())
+    }
+}
+
+impl<P: ArtifactProfile, D: DeviceProfile> Task for UefiStubCompilation<'_, P, D> {
+    fn perform(&self) -> Result<(), String> {
+        let args = [
+            "build",
+            "--package",
+            "boot-uefi-x86_64",
+            "--target",
+            "x86_64-unknown-uefi",
+        ]
+        .iter()
+        .chain(self.device.cargo_feature_flags())
+        .chain(self.profile.cargo_flags())
+        .map(OsString::from)
+        .collect();
+        DynamicProcess::new(self.workspace, "cargo", args).perform()
+    }
+}
+
+/// Envelope encapsulating the timed, announced `boot-uefi-x86_64` PE32+ build pipeline.
+pub struct WatchedUefiStubBuild<'a, P, D = DesktopDeviceProfile> {
+    inner: TimedTask<'static, AnnouncedTask<'static, UefiStubCompilation<'a, P, D>>>,
+}
+
+impl<'a, P, D> WatchedUefiStubBuild<'a, P, D> {
+    const fn from_inner(
+        inner: TimedTask<'static, AnnouncedTask<'static, UefiStubCompilation<'a, P, D>>>,
+    ) -> Self {
+        Self { inner }
+    }
+}
+
+impl<'a, P> WatchedUefiStubBuild<'a, P, DesktopDeviceProfile> {
+    /// Secondary constructor wrapping desktop `UefiStubCompilation` in timing and announcements.
+    pub const fn new(workspace: &'a Path, profile: P) -> Self {
+        Self::from_inner(TimedTask::new(
+            "boot-uefi-x86_64 desktop build",
+            AnnouncedTask::new(
+                "Compiling boot-uefi-x86_64 [profile-desktop] (x86_64-unknown-uefi -> bootx64.efi)",
+                UefiStubCompilation::new(workspace, profile),
+            ),
+        ))
+    }
+}
+
+impl<'a, P> WatchedUefiStubBuild<'a, P, HeadlessDeviceProfile> {
+    /// Secondary constructor wrapping headless `UefiStubCompilation` in timing and announcements.
+    pub const fn headless(workspace: &'a Path, profile: P) -> Self {
+        Self::from_inner(TimedTask::new(
+            "boot-uefi-x86_64 headless build",
+            AnnouncedTask::new(
+                "Compiling boot-uefi-x86_64 [profile-headless] (x86_64-unknown-uefi -> bootx64.efi)",
+                UefiStubCompilation::headless(workspace, profile),
+            ),
+        ))
+    }
+}
+
+impl<P: ArtifactProfile, D: DeviceProfile> Task for WatchedUefiStubBuild<'_, P, D> {
+    fn perform(&self) -> Result<(), String> {
+        self.inner.perform()
+    }
+}
+
+/// Polymorphic contract supplying the `BOOTX64.EFI` payload bytes embedded into FAT32 ESP / VDI images.
+pub trait Bootx64PayloadSource {
+    /// Loads the `BOOTX64.EFI` binary payload.
+    fn load_bytes(&self) -> Vec<u8>;
+}
+
+/// Deterministic fallback `BOOTX64.EFI` PE stub used when no cross-compiled UEFI binary is present.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FallbackPeStubPayload;
+
+impl FallbackPeStubPayload {
+    /// Deterministic PE/MZ fallback marker bytes.
+    pub const STUB_BYTES: &'static [u8] = b"MZ\x90\x00BADGER-OS-X86_64-UEFI-ESP-STUB";
+
+    /// Primary code-free constructor.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl Bootx64PayloadSource for FallbackPeStubPayload {
+    fn load_bytes(&self) -> Vec<u8> {
+        Self::STUB_BYTES.to_vec()
+    }
+}
+
+/// [`Bootx64PayloadSource`] decorator attempting to read a compiled binary from `path` first,
+/// transparently falling back to `origin` if missing or empty.
+pub struct FilePreferredPayload<S> {
+    path: PathBuf,
+    origin: S,
+}
+
+impl<S> FilePreferredPayload<S> {
+    /// Primary code-free constructor.
+    #[must_use]
+    pub const fn new(path: PathBuf, origin: S) -> Self {
+        Self { path, origin }
+    }
+}
+
+impl<S: Bootx64PayloadSource> Bootx64PayloadSource for FilePreferredPayload<S> {
+    fn load_bytes(&self) -> Vec<u8> {
+        match fs::read(&self.path) {
+            Ok(bytes) if !bytes.is_empty() => bytes,
+            _ => self.origin.load_bytes(),
+        }
+    }
+}
+
 /// Encapsulated UEFI `BOOTX64.EFI` payload loader & disk image emitter shared by
 /// [`UefiEspImageTask`] and [`VirtualBoxImageTask`].
 struct UefiDiskEmitter<'a, P> {
@@ -818,13 +969,17 @@ impl<'a, P> UefiDiskEmitter<'a, P> {
 
 impl<P: ArtifactProfile> UefiDiskEmitter<'_, P> {
     fn load_bootx64_payload(&self) -> Vec<u8> {
+        let uefi_stub_path =
+            self.profile
+                .binary_path(self.workspace, "x86_64-unknown-uefi", "bootx64.efi");
         let kernel_path =
             self.profile
                 .binary_path(self.workspace, "x86_64-unknown-none", "adapter-x86_64");
-        match fs::read(&kernel_path) {
-            Ok(bytes) if !bytes.is_empty() => bytes,
-            _ => b"MZ\x90\x00BADGER-OS-X86_64-UEFI-ESP-STUB".to_vec(),
-        }
+        FilePreferredPayload::new(
+            uefi_stub_path,
+            FilePreferredPayload::new(kernel_path, FallbackPeStubPayload::new()),
+        )
+        .load_bytes()
     }
 
     fn emit<S: EspImageSource>(
@@ -1026,6 +1181,10 @@ impl<'a> WorkspaceCheck<'a> {
                     "--exclude",
                     "adapter-riscv64",
                     "--exclude",
+                    "adapter-x86_64",
+                    "--exclude",
+                    "boot-uefi-x86_64",
+                    "--exclude",
                     "badger-app-demo-calc",
                     "--exclude",
                     "badger-app-demo-echo",
@@ -1155,6 +1314,10 @@ impl<'a> HostSuite<'a> {
                 "adapter-aarch64",
                 "--exclude",
                 "adapter-riscv64",
+                "--exclude",
+                "adapter-x86_64",
+                "--exclude",
+                "boot-uefi-x86_64",
                 "--exclude",
                 "badger-app-demo-calc",
                 "--exclude",
@@ -1299,5 +1462,31 @@ mod tests {
         let data_off = vdi.data_offset();
         assert_eq!(&buf[data_off + 510..data_off + 512], &[0x55, 0xAA]);
         assert_eq!(&buf[data_off + 82..data_off + 90], b"FAT32   ");
+    }
+
+    #[test]
+    fn bootx64_payload_decorator_falls_back_cleanly_and_prefers_existing_file() {
+        let fallback = FilePreferredPayload::new(
+            PathBuf::from("/nonexistent/bootx64.efi"),
+            FallbackPeStubPayload::new(),
+        );
+        assert_eq!(fallback.load_bytes(), FallbackPeStubPayload::STUB_BYTES);
+
+        let dir = std::env::temp_dir().join("badger-xtask-payload-test");
+        let _ = fs::create_dir_all(&dir);
+        let efi_path = dir.join("bootx64.efi");
+        let custom_pe = b"MZ\x90\x00LIVE-PE32PLUS-UEFI-STUB";
+        fs::write(&efi_path, custom_pe).unwrap();
+
+        let preferred = FilePreferredPayload::new(
+            efi_path.clone(),
+            FilePreferredPayload::new(
+                PathBuf::from("/nonexistent/adapter-x86_64"),
+                FallbackPeStubPayload::new(),
+            ),
+        );
+        assert_eq!(preferred.load_bytes(), custom_pe);
+        let _ = fs::remove_file(&efi_path);
+        let _ = fs::remove_dir(&dir);
     }
 }

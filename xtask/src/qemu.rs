@@ -203,7 +203,7 @@ impl<P: ArtifactProfile, D: DeviceProfile> Task for QemuMachine<'_, P, D> {
 
 /// Evaluation verdict of a captured bare-metal serial boot stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BootVerdict {
+pub enum BootVerdict {
     Incomplete,
     Ready,
     Panicked,
@@ -538,22 +538,65 @@ impl<'a> OvmfFirmwareLocator<'a> {
     }
 }
 
+/// Execution mode for [`QemuX86Args`] separating interactive launches from automated serial probes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QemuX86ExecutionMode {
+    /// Interactive user session (GUI window for `Graphical`, `-nographic` for `Headless`).
+    Interactive,
+    /// Non-interactive CI/smoke probe (`-display none -serial stdio`, preserving `-vga std` in
+    /// `Graphical` mode so OVMF initializes a real UEFI GOP linear framebuffer).
+    AutomatedProbe,
+}
+
 /// Immutable `qemu-system-x86_64` (`q35` + OVMF + Intel VT-d IOMMU + PCID) command-line builder.
 pub struct QemuX86Args<'a> {
     ovmf_code: &'a Path,
     esp_image: &'a Path,
     display: QemuDisplayMode,
+    execution: QemuX86ExecutionMode,
 }
 
 impl<'a> QemuX86Args<'a> {
     /// Primary code-free constructor.
     #[must_use]
-    pub const fn new(ovmf_code: &'a Path, esp_image: &'a Path, display: QemuDisplayMode) -> Self {
+    pub const fn with_execution(
+        ovmf_code: &'a Path,
+        esp_image: &'a Path,
+        display: QemuDisplayMode,
+        execution: QemuX86ExecutionMode,
+    ) -> Self {
         Self {
             ovmf_code,
             esp_image,
             display,
+            execution,
         }
+    }
+
+    /// Secondary constructor for interactive QEMU `q35` sessions.
+    #[must_use]
+    pub const fn new(ovmf_code: &'a Path, esp_image: &'a Path, display: QemuDisplayMode) -> Self {
+        Self::with_execution(
+            ovmf_code,
+            esp_image,
+            display,
+            QemuX86ExecutionMode::Interactive,
+        )
+    }
+
+    /// Secondary constructor for automated headless serial smoke probes (`-display none`).
+    #[must_use]
+    pub const fn for_probe(
+        ovmf_code: &'a Path,
+        esp_image: &'a Path,
+        display: QemuDisplayMode,
+    ) -> Self {
+        Self::with_execution(
+            ovmf_code,
+            esp_image,
+            display,
+            QemuX86ExecutionMode::AutomatedProbe,
+        )
     }
 
     /// Renders the complete `qemu-system-x86_64` argument vector.
@@ -580,15 +623,29 @@ impl<'a> QemuX86Args<'a> {
             OsString::from("-drive"),
             esp_drive,
         ];
-        match self.display {
-            QemuDisplayMode::Graphical => {
+        match (self.display, self.execution) {
+            (QemuDisplayMode::Graphical, QemuX86ExecutionMode::Interactive) => {
                 args.push(OsString::from("-vga"));
                 args.push(OsString::from("std"));
                 args.push(OsString::from("-serial"));
                 args.push(OsString::from("stdio"));
             }
-            QemuDisplayMode::Headless => {
+            (QemuDisplayMode::Graphical, QemuX86ExecutionMode::AutomatedProbe) => {
+                args.push(OsString::from("-vga"));
+                args.push(OsString::from("std"));
+                args.push(OsString::from("-display"));
+                args.push(OsString::from("none"));
+                args.push(OsString::from("-serial"));
+                args.push(OsString::from("stdio"));
+            }
+            (QemuDisplayMode::Headless, QemuX86ExecutionMode::Interactive) => {
                 args.push(OsString::from("-nographic"));
+            }
+            (QemuDisplayMode::Headless, QemuX86ExecutionMode::AutomatedProbe) => {
+                args.push(OsString::from("-display"));
+                args.push(OsString::from("none"));
+                args.push(OsString::from("-serial"));
+                args.push(OsString::from("stdio"));
             }
         }
         args
@@ -641,6 +698,309 @@ impl<P: ArtifactProfile> Task for QemuX86Machine<'_, P> {
         }
         let args = QemuX86Args::new(&ovmf, &esp, self.display).as_args();
         DynamicProcess::new(self.workspace, "qemu-system-x86_64", args).perform()
+    }
+}
+
+/// Polymorphic `x86_64` QEMU `q35` boot profile contract (`<= 3` methods) enforcing ADR-005
+/// transcript isolation between graphical UEFI GOP desktop boot and serial-only headless boot.
+pub trait X86BootProfile {
+    /// Human-readable profile label (`"x86_64-desktop"` or `"x86_64-headless"`).
+    fn label(&self) -> &'static str;
+
+    /// Required QEMU display mode (`Graphical` for OVMF GOP, `Headless` for serial-only).
+    fn display_mode(&self) -> QemuDisplayMode;
+
+    /// Verifies that a captured QEMU `q35` COM1 serial transcript satisfies this profile's
+    /// required bring-up milestones and ADR-005 isolation invariants.
+    fn matches_x86_transcript(&self, transcript: &str) -> bool;
+}
+
+impl<D: X86BootProfile + ?Sized> X86BootProfile for &D {
+    fn label(&self) -> &'static str {
+        (**self).label()
+    }
+
+    fn display_mode(&self) -> QemuDisplayMode {
+        (**self).display_mode()
+    }
+
+    fn matches_x86_transcript(&self, transcript: &str) -> bool {
+        (**self).matches_x86_transcript(transcript)
+    }
+}
+
+/// Classic PC graphical `x86_64` UEFI boot profile (`profile-desktop`: ACPI + Intel VT-d + GOP).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct X86DesktopBootProfile;
+
+impl X86DesktopBootProfile {
+    /// Primary code-free constructor.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl X86BootProfile for X86DesktopBootProfile {
+    fn label(&self) -> &'static str {
+        "x86_64-desktop"
+    }
+
+    fn display_mode(&self) -> QemuDisplayMode {
+        QemuDisplayMode::Graphical
+    }
+
+    fn matches_x86_transcript(&self, transcript: &str) -> bool {
+        transcript.contains("[x86_64] Profile: profile-desktop (UEFI GOP + badger-compositor)")
+            && transcript.contains("[x86_64] UEFI GOP initial desktop frame rendered")
+            && transcript.contains("Intel VT-d (DMAR)")
+            && !transcript.contains("profile-headless")
+    }
+}
+
+/// Headless serial-only `x86_64` UEFI boot profile (`profile-headless`: strictly zero graphics).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct X86HeadlessBootProfile;
+
+impl X86HeadlessBootProfile {
+    /// Primary code-free constructor.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl X86BootProfile for X86HeadlessBootProfile {
+    fn label(&self) -> &'static str {
+        "x86_64-headless"
+    }
+
+    fn display_mode(&self) -> QemuDisplayMode {
+        QemuDisplayMode::Headless
+    }
+
+    fn matches_x86_transcript(&self, transcript: &str) -> bool {
+        transcript
+            .contains("[x86_64] Profile: profile-headless (ADR-005 serial-only, zero graphics)")
+            && !transcript.contains("UEFI GOP")
+            && !transcript.contains("profile-desktop")
+    }
+}
+
+/// Captured `x86_64` QEMU `q35` COM1 serial boot transcript classifying bring-up completion vs.
+/// panic polymorphically against an [`X86BootProfile`].
+pub struct X86BootTranscript<'a, D> {
+    profile: &'a D,
+    bytes: Vec<u8>,
+}
+
+impl<'a, D: X86BootProfile> X86BootTranscript<'a, D> {
+    /// Primary code-free constructor.
+    #[must_use]
+    pub const fn new(profile: &'a D) -> Self {
+        Self {
+            profile,
+            bytes: Vec::new(),
+        }
+    }
+
+    /// Appends raw COM1 serial bytes captured from QEMU `q35`.
+    pub fn append(&mut self, chunk: &[u8]) {
+        self.bytes.extend_from_slice(chunk);
+    }
+
+    /// Evaluates the current boot verdict (`Ready`, `Panicked`, or `Incomplete`).
+    #[must_use]
+    pub fn verdict(&self) -> BootVerdict {
+        let text = String::from_utf8_lossy(&self.bytes);
+        if text.contains("[PANIC]") {
+            return BootVerdict::Panicked;
+        }
+        let core_ready = text.contains("Booting Badger OS x86_64 Long-Mode adapter...")
+            && text.contains("[x86_64] Architecture: x86_64 Long Mode")
+            && text.contains("[OK  ] Kernel up and running");
+
+        if core_ready && self.profile.matches_x86_transcript(&text) {
+            BootVerdict::Ready
+        } else {
+            BootVerdict::Incomplete
+        }
+    }
+
+    /// Renders the captured transcript as UTF-8 text for diagnostics.
+    #[must_use]
+    pub fn render(&self) -> String {
+        String::from_utf8_lossy(&self.bytes).into_owned()
+    }
+}
+
+/// Automated QEMU `q35` process guard that reaps `qemu-system-x86_64` on `Drop`.
+struct PipedQemuX86 {
+    child: Child,
+    serial_rx: Receiver<Result<Vec<u8>, String>>,
+}
+
+impl PipedQemuX86 {
+    fn spawn<D: X86BootProfile>(
+        workspace: &Path,
+        ovmf: &Path,
+        esp: &Path,
+        profile: &D,
+    ) -> Result<Self, String> {
+        let args = QemuX86Args::for_probe(ovmf, esp, profile.display_mode()).as_args();
+        let mut child = Command::new("qemu-system-x86_64")
+            .current_dir(workspace)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|err| {
+                format!(
+                    "unable to spawn qemu-system-x86_64 ({}): {err}",
+                    profile.label()
+                )
+            })?;
+
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| String::from("missing piped stdout from QEMU x86_64"))?;
+
+        let (tx, serial_rx) = mpsc::channel();
+        thread::spawn(move || SerialPump::new(stdout, tx).run());
+
+        Ok(Self { child, serial_rx })
+    }
+
+    fn await_ready<D: X86BootProfile>(&self, profile: &D, timeout: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        let mut transcript = X86BootTranscript::new(profile);
+
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(format!(
+                    "QEMU q35 boot probe `{}` timed out; output:\n{}",
+                    profile.label(),
+                    transcript.render()
+                ));
+            }
+            let chunk = self
+                .serial_rx
+                .recv_timeout(remaining)
+                .map_err(|_| {
+                    format!(
+                        "QEMU q35 boot probe `{}` ended prematurely; output:\n{}",
+                        profile.label(),
+                        transcript.render()
+                    )
+                })?
+                .map_err(|err| format!("QEMU q35 serial pipe read error: {err}"))?;
+
+            transcript.append(&chunk);
+            match transcript.verdict() {
+                BootVerdict::Ready => return Ok(()),
+                BootVerdict::Panicked => {
+                    return Err(format!(
+                        "x86_64 kernel panicked during `{}` probe:\n{}",
+                        profile.label(),
+                        transcript.render()
+                    ));
+                }
+                BootVerdict::Incomplete => {}
+            }
+        }
+    }
+}
+
+impl Drop for PipedQemuX86 {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Automated QEMU `q35` + OVMF UEFI boot probe verifying `adapter-x86_64` bring-up under an
+/// ADR-005 [`X86BootProfile`] (analogous to [`QemuBootProbe`] for AArch64).
+pub struct QemuX86BootProbe<'a, P, D = X86DesktopBootProfile> {
+    workspace: &'a Path,
+    artifact_profile: P,
+    boot_profile: D,
+}
+
+impl<'a, P, D> QemuX86BootProbe<'a, P, D> {
+    /// Primary code-free constructor.
+    #[must_use]
+    pub const fn with_profile(workspace: &'a Path, artifact_profile: P, boot_profile: D) -> Self {
+        Self {
+            workspace,
+            artifact_profile,
+            boot_profile,
+        }
+    }
+}
+
+impl<'a, P> QemuX86BootProbe<'a, P, X86DesktopBootProfile> {
+    /// Secondary constructor probing graphical UEFI GOP + ACPI + Intel VT-d desktop boot.
+    #[must_use]
+    pub const fn new(workspace: &'a Path, artifact_profile: P) -> Self {
+        Self::with_profile(workspace, artifact_profile, X86DesktopBootProfile::new())
+    }
+}
+
+impl<'a, P> QemuX86BootProbe<'a, P, X86HeadlessBootProfile> {
+    /// Secondary constructor probing ADR-005 headless serial-only UEFI boot.
+    #[must_use]
+    pub const fn headless(workspace: &'a Path, artifact_profile: P) -> Self {
+        Self::with_profile(workspace, artifact_profile, X86HeadlessBootProfile::new())
+    }
+}
+
+impl<P: ArtifactProfile, D: X86BootProfile> Task for QemuX86BootProbe<'_, P, D> {
+    fn perform(&self) -> Result<(), String> {
+        let ovmf = OvmfFirmwareLocator::standard().locate()?;
+        let esp = self.artifact_profile.binary_path(
+            self.workspace,
+            "x86_64-unknown-none",
+            "badger-uefi-esp.img",
+        );
+        if !esp.exists() {
+            return Err(format!(
+                "missing UEFI ESP image `{}` (run `cargo xtask esp-image` first)",
+                esp.display()
+            ));
+        }
+        let qemu = PipedQemuX86::spawn(self.workspace, &ovmf, &esp, &self.boot_profile)?;
+        qemu.await_ready(&self.boot_profile, Duration::from_secs(10))
+    }
+}
+
+/// Envelope executing automated QEMU `q35` + OVMF smoke probes for desktop UEFI GOP boot.
+pub struct QemuX86SmokeTest<'a, P> {
+    inner: AnnouncedTask<'static, QemuX86BootProbe<'a, P, X86DesktopBootProfile>>,
+}
+
+impl<'a, P> QemuX86SmokeTest<'a, P> {
+    const fn from_inner(
+        inner: AnnouncedTask<'static, QemuX86BootProbe<'a, P, X86DesktopBootProfile>>,
+    ) -> Self {
+        Self { inner }
+    }
+
+    /// Secondary constructor probing `x86_64` desktop UEFI GOP + ACPI + Intel VT-d boot.
+    #[must_use]
+    pub const fn new(workspace: &'a Path, profile: P) -> Self {
+        Self::from_inner(AnnouncedTask::new(
+            "Probing QEMU q35 + OVMF x86_64 UEFI boot (ACPI + Intel VT-d + GOP)",
+            QemuX86BootProbe::new(workspace, profile),
+        ))
+    }
+}
+
+impl<P: ArtifactProfile> Task for QemuX86SmokeTest<'_, P> {
+    fn perform(&self) -> Result<(), String> {
+        self.inner.perform()
     }
 }
 
@@ -751,5 +1111,77 @@ mod tests {
         let mut transcript = BootTranscript::new(&desktop);
         transcript.append(b"[PANIC] assertion failed\r\n");
         assert_eq!(transcript.verdict(), BootVerdict::Panicked);
+    }
+
+    #[test]
+    fn x86_desktop_transcript_verifies_uefi_gop_acpi_and_intel_vtd_and_rejects_headless_bleed() {
+        let profile = X86DesktopBootProfile::new();
+        let mut transcript = X86BootTranscript::new(&profile);
+        transcript.append(b"[badger-x86_64] Booting Badger OS x86_64 Long-Mode adapter...\r\n");
+        transcript.append(
+            b"[badger-x86_64] [x86_64] Profile: profile-desktop (UEFI GOP + badger-compositor)\r\n",
+        );
+        transcript.append(b"[badger-x86_64] [x86_64] UEFI GOP initial desktop frame rendered\r\n");
+        transcript.append(
+            b"[badger-x86_64] [x86_64] Architecture: x86_64 Long Mode | IOMMU: Intel VT-d (DMAR)\r\n",
+        );
+        assert_eq!(transcript.verdict(), BootVerdict::Incomplete);
+
+        transcript.append(b"[badger-x86_64] [OK  ] Kernel up and running (idle loop).\r\n");
+        assert_eq!(transcript.verdict(), BootVerdict::Ready);
+
+        // ADR-005 isolation: headless marker must invalidate desktop transcript.
+        transcript.append(b"[x86_64] Profile: profile-headless\r\n");
+        assert_eq!(transcript.verdict(), BootVerdict::Incomplete);
+    }
+
+    #[test]
+    fn x86_headless_transcript_enforces_adr005_zero_graphics_and_detects_panic() {
+        let profile = X86HeadlessBootProfile::new();
+        let mut transcript = X86BootTranscript::new(&profile);
+        transcript.append(b"[badger-x86_64] Booting Badger OS x86_64 Long-Mode adapter...\r\n");
+        transcript.append(
+            b"[badger-x86_64] [x86_64] Profile: profile-headless (ADR-005 serial-only, zero graphics)\r\n",
+        );
+        transcript.append(b"[badger-x86_64] [x86_64] Architecture: x86_64 Long Mode\r\n");
+        transcript.append(b"[badger-x86_64] [OK  ] Kernel up and running (idle loop).\r\n");
+        assert_eq!(transcript.verdict(), BootVerdict::Ready);
+
+        // ADR-005 isolation: any UEFI GOP output in headless mode fails verification.
+        transcript.append(b"[x86_64] UEFI GOP initial desktop frame rendered\r\n");
+        assert_eq!(transcript.verdict(), BootVerdict::Incomplete);
+
+        // Kernel panic takes immediate precedence.
+        transcript.append(b"[PANIC] page fault in ring 0\r\n");
+        assert_eq!(transcript.verdict(), BootVerdict::Panicked);
+    }
+
+    #[test]
+    fn qemu_x86_probe_args_keep_vga_std_for_gop_while_suppressing_host_display() {
+        let ovmf = Path::new("/usr/share/OVMF/OVMF_CODE.fd");
+        let esp = Path::new("/workspace/target/x86_64-unknown-none/debug/badger-uefi-esp.img");
+
+        let desktop_probe: Vec<String> =
+            QemuX86Args::for_probe(ovmf, esp, QemuDisplayMode::Graphical)
+                .as_args()
+                .into_iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect();
+        assert!(desktop_probe.contains(&String::from("-vga")));
+        assert!(desktop_probe.contains(&String::from("std")));
+        assert!(desktop_probe.contains(&String::from("-display")));
+        assert!(desktop_probe.contains(&String::from("none")));
+        assert!(desktop_probe.contains(&String::from("-serial")));
+        assert!(desktop_probe.contains(&String::from("stdio")));
+
+        let headless_probe: Vec<String> =
+            QemuX86Args::for_probe(ovmf, esp, QemuDisplayMode::Headless)
+                .as_args()
+                .into_iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect();
+        assert!(!headless_probe.contains(&String::from("-vga")));
+        assert!(headless_probe.contains(&String::from("-display")));
+        assert!(headless_probe.contains(&String::from("none")));
     }
 }

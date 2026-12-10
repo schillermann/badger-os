@@ -606,6 +606,16 @@ impl Task for WorkspacePolicyAudit<'_> {
         )
         .perform()?;
 
+        let uefi_stub_dir = self.workspace.join("boot/uefi-x86_64");
+        CratePolicyAudit::new(
+            FsCrateSource::new(&uefi_stub_dir, "boot/uefi-x86_64"),
+            NoStdRootRule::new(RequiredDependencyRule::new(
+                RequiredDependencyRule::new(PassRule::new(), "badger-x86_64"),
+                "adapter-x86_64",
+            )),
+        )
+        .perform()?;
+
         Ok(())
     }
 }

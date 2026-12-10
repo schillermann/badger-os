@@ -4636,4 +4636,318 @@ mod tests {
             badger_x86_64::SwizzledColor::new(sample).swapped().raw()
         );
     }
+
+    #[test]
+    fn x86_64_full_uefi_boot_chain_from_firmware_exit_boot_services_to_gop_desktop_snapshot() {
+        use badger_abi::TaskStatus;
+        use badger_compositor::{
+            DesktopCompositor, DesktopScene, DesktopTheme, NavFocus, Rect, SliceFramebuffer,
+            StatusPillData, ThemeMode,
+        };
+        use badger_core::{
+            AsidCompensatedPlatform, CounterFrequency, DriverAdmissionPolicy, HardwareSubstrate,
+            Kernel, Microkernel, Platform, TlbDiscipline,
+        };
+        use badger_intent::{IntentEngine, IntentResolver};
+        use badger_workspace::{TaskKind, Workspace};
+        use badger_x86_64::{
+            AcpiChecksum, AcpiDiscovery, AcpiTableScanner, ApicIrqChip, ApicTimer, AuditedAcpi,
+            AuditedUefiBoot, AuditedX86Platform, BootServicesState, BoundedAcpiMemory,
+            ChecksumVerifiedAcpi, ClippedGopFramebuffer, CountedGopFramebuffer, CountedIrqChip,
+            ExitBootServicesStatus, FkAcpiMemory, FkMmioBus, FkTlbFence, FkTsc, FkUefiFirmware,
+            FkX86CpuControl, GopFramebuffer, GopModeDescriptor, GopModeList, GopPixelFormat,
+            GopSnapshotHash, IommuEnforcedPlatform, IommuUnit, IommuVendor, MonotonicTsc,
+            PreferredResolutionGop, RawUefiMemoryDescriptor, RingTrapQueue, SafeApicIrqChip,
+            SafeX86Mmu, UefiBootAuditEvent, UefiBootInfo, UefiBootLoader, UefiBootSequence,
+            UefiFramebufferInfo, UefiMapKey, UefiMemoryKind, UefiMemoryMap, UefiMemoryType,
+            ValidatedAcpiHandoff, VendorTaggedIommu, X86ContextBank, X86Iommu, X86Mmu,
+            X86PageTable, X86_64Cpu, X86_64Platform, DMAR_SIGNATURE, MADT_SIGNATURE,
+            RSDP_SIGNATURE, RSDP_V1_LEN, RSDP_V2_LEN, SDT_HEADER_LEN, XSDT_SIGNATURE,
+        };
+
+        /// Encapsulated ACPI table builder populating `FkAcpiMemory` with valid checksummed tables.
+        struct SyntheticAcpiRom {
+            memory: FkAcpiMemory<4096>,
+        }
+
+        impl SyntheticAcpiRom {
+            const fn new(base_phys: u64) -> Self {
+                Self {
+                    memory: FkAcpiMemory::new(base_phys),
+                }
+            }
+
+            fn write_rsdp(&mut self, phys: u64, xsdt_phys: u64) {
+                let mut raw = [0u8; RSDP_V2_LEN];
+                raw[0..8].copy_from_slice(&RSDP_SIGNATURE);
+                raw[9..15].copy_from_slice(b"BADGER");
+                raw[15] = 2;
+                raw[8] = AcpiChecksum::of_bytes(&raw[..RSDP_V1_LEN]).complement();
+                raw[20..24].copy_from_slice(&(RSDP_V2_LEN as u32).to_le_bytes());
+                raw[24..32].copy_from_slice(&xsdt_phys.to_le_bytes());
+                raw[32] = AcpiChecksum::of_bytes(&raw).complement();
+                self.memory.write_bytes(phys, &raw).unwrap();
+            }
+
+            fn write_sdt(&mut self, phys: u64, sig: [u8; 4], rev: u8, body: &[u8]) {
+                let total = SDT_HEADER_LEN + body.len();
+                let mut hdr = [0u8; SDT_HEADER_LEN];
+                hdr[0..4].copy_from_slice(&sig);
+                hdr[4..8].copy_from_slice(&(total as u32).to_le_bytes());
+                hdr[8] = rev;
+                hdr[10..16].copy_from_slice(b"BADGER");
+                let h_sum = AcpiChecksum::of_bytes(&hdr).complement();
+                let b_sum = AcpiChecksum::of_bytes(body).complement();
+                hdr[9] = h_sum.wrapping_add(b_sum);
+                self.memory.write_bytes(phys, &hdr).unwrap();
+                self.memory
+                    .write_bytes(phys + SDT_HEADER_LEN as u64, body)
+                    .unwrap();
+            }
+        }
+
+        // 1. Synthesize RSDP v2 -> XSDT -> MADT (2 CPUs + I/O APIC) + DMAR (Intel VT-d).
+        let acpi_base = 0x000E_0000u64;
+        let rsdp_phys = acpi_base;
+        let xsdt_phys = acpi_base + 0x100;
+        let madt_phys = acpi_base + 0x200;
+        let dmar_phys = acpi_base + 0x400;
+
+        let mut rom = SyntheticAcpiRom::new(acpi_base);
+        rom.write_rsdp(rsdp_phys, xsdt_phys);
+        let mut xsdt_entries = [0u8; 16];
+        xsdt_entries[0..8].copy_from_slice(&madt_phys.to_le_bytes());
+        xsdt_entries[8..16].copy_from_slice(&dmar_phys.to_le_bytes());
+        rom.write_sdt(xsdt_phys, XSDT_SIGNATURE, 1, &xsdt_entries);
+
+        let mut madt = [0u8; 8 + 2 * 8 + 12];
+        madt[0..4].copy_from_slice(&0xFEE0_0000u32.to_le_bytes());
+        madt[4..8].copy_from_slice(&1u32.to_le_bytes());
+        for cpu in 0..2usize {
+            let off = 8 + cpu * 8;
+            madt[off] = 0;
+            madt[off + 1] = 8;
+            madt[off + 2] = cpu as u8;
+            madt[off + 3] = cpu as u8;
+            madt[off + 4..off + 8].copy_from_slice(&1u32.to_le_bytes());
+        }
+        let ioapic_off = 8 + 2 * 8;
+        madt[ioapic_off] = 1;
+        madt[ioapic_off + 1] = 12;
+        madt[ioapic_off + 4..ioapic_off + 8].copy_from_slice(&0xFEC0_0000u32.to_le_bytes());
+        rom.write_sdt(madt_phys, MADT_SIGNATURE, 4, &madt);
+
+        let mut dmar = [0u8; 12 + 16];
+        dmar[0] = 38;
+        dmar[14..16].copy_from_slice(&16u16.to_le_bytes());
+        dmar[20..28].copy_from_slice(&0xFED9_0000u64.to_le_bytes());
+        rom.write_sdt(dmar_phys, DMAR_SIGNATURE, 1, &dmar);
+
+        // 2. Configure FkUefiFirmware with multiple GOP modes, UEFI memory map & 2 stale MapKey retries.
+        let gop_modes = GopModeList::empty()
+            .with_mode(GopModeDescriptor::new(
+                0,
+                UefiFramebufferInfo::with_format(
+                    0xE000_0000,
+                    640,
+                    480,
+                    640,
+                    GopPixelFormat::Rgbx8888,
+                ),
+            ))
+            .with_mode(GopModeDescriptor::new(
+                1,
+                UefiFramebufferInfo::with_format(
+                    0xE000_0000,
+                    320,
+                    200,
+                    352,
+                    GopPixelFormat::Rgbx8888,
+                ),
+            ))
+            .with_mode(GopModeDescriptor::new(
+                2,
+                UefiFramebufferInfo::with_format(
+                    0xE000_0000,
+                    320,
+                    200,
+                    352,
+                    GopPixelFormat::Bgrx8888,
+                ),
+            ));
+
+        let mem_map = UefiMemoryMap::empty(UefiMapKey::new(100))
+            .with_descriptor(RawUefiMemoryDescriptor::new(
+                UefiMemoryType::ConventionalMemory,
+                0x0010_0000,
+                512,
+                0,
+            ))
+            .with_descriptor(RawUefiMemoryDescriptor::new(
+                UefiMemoryType::BootServicesData,
+                0x0040_0000,
+                128,
+                0,
+            ))
+            .with_descriptor(RawUefiMemoryDescriptor::new(
+                UefiMemoryType::AcpiReclaimMemory,
+                acpi_base,
+                4,
+                0,
+            ))
+            .with_descriptor(RawUefiMemoryDescriptor::new(
+                UefiMemoryType::MemoryMappedIo,
+                0xFEE0_0000,
+                1,
+                0,
+            ));
+
+        let fk_fw = FkUefiFirmware::new(rsdp_phys, gop_modes, mem_map).with_stale_exits(2);
+        let bounded_acpi = BoundedAcpiMemory::new(&rom.memory, acpi_base, acpi_base + 4096);
+
+        // 3. Compose PreferredResolutionGop -> ValidatedAcpiHandoff -> AuditedUefiBoot -> UefiBootLoader.
+        let decorated_fw = AuditedUefiBoot::<_, 16>::new(ValidatedAcpiHandoff::new(
+            PreferredResolutionGop::new(fk_fw, 320, 200),
+            &bounded_acpi,
+        ));
+        let mut loader = UefiBootLoader::desktop(decorated_fw);
+        let boot_info: UefiBootInfo<16> = loader.prepare_handoff().unwrap();
+
+        // Verify loader selected the 320x200 Bgrx8888 mode, normalized memory, and retried ExitBootServices.
+        let fb_info = boot_info.framebuffer().expect("desktop GOP handoff");
+        assert_eq!(fb_info.width(), 320);
+        assert_eq!(fb_info.height(), 200);
+        assert_eq!(fb_info.stride_pixels(), 352);
+        assert_eq!(fb_info.format(), GopPixelFormat::Bgrx8888);
+        assert_eq!(boot_info.conventional_pages(), 640);
+        assert_eq!(boot_info.pages_of_kind(UefiMemoryKind::AcpiTable), 4);
+        assert_eq!(boot_info.pages_of_kind(UefiMemoryKind::Reserved), 1);
+
+        let audit = loader.firmware();
+        assert_eq!(
+            audit.inner().inner().inner().state(),
+            BootServicesState::Exited
+        );
+        assert_eq!(audit.inner().inner().inner().exit_attempts(), 3);
+        assert_eq!(
+            audit.event(4),
+            Some(UefiBootAuditEvent::ExitBootServicesAttempt {
+                map_key: 100,
+                status: ExitBootServicesStatus::StaleMapKey,
+            })
+        );
+        assert_eq!(
+            audit.event(8),
+            Some(UefiBootAuditEvent::ExitBootServicesAttempt {
+                map_key: 102,
+                status: ExitBootServicesStatus::Exited,
+            })
+        );
+
+        // Verify ADR-005 headless loader produces graphics-free handoff.
+        let headless_fw = FkUefiFirmware::from_parts(Some(rsdp_phys), None, Some(mem_map), 10, 0);
+        let headless_info: UefiBootInfo<16> =
+            UefiBootLoader::headless(ValidatedAcpiHandoff::new(headless_fw, &bounded_acpi))
+                .prepare_handoff()
+                .unwrap();
+        assert_eq!(headless_info.framebuffer(), None);
+
+        // 4. UefiBootInfo -> AcpiBoardTopology -> X86_64Platform -> unmodified Microkernel.
+        let verified_acpi =
+            ChecksumVerifiedAcpi::new(AcpiTableScanner::new(&bounded_acpi), &bounded_acpi);
+        let mut audited_acpi = AuditedAcpi::<_, 4>::new(verified_acpi);
+        let topology = audited_acpi.discover(boot_info.rsdp_phys()).unwrap();
+        assert_eq!(topology.processor_count(), 2);
+        assert_eq!(
+            topology.primary_iommu(),
+            Some(IommuUnit::new(IommuVendor::IntelVtd, 0xFED9_0000, 0))
+        );
+
+        let mut page_table_pool = [X86PageTable::empty(); 16];
+        let mmu = SafeX86Mmu::new(X86Mmu::<FkTlbFence, 8>::new(
+            FkTlbFence::new(),
+            0x0010_0000,
+            &mut page_table_pool,
+        ));
+        let mut apic = ApicIrqChip::new(FkMmioBus::<256>::new(), FkMmioBus::<64>::new());
+        apic.initialize();
+        let irq_chip = CountedIrqChip::new(SafeApicIrqChip::new(apic));
+        let timer = ApicTimer::new(
+            FkMmioBus::<256>::new(),
+            MonotonicTsc::new(FkTsc::new(0), 0),
+            CounterFrequency::new(1_000_000).unwrap(),
+            0,
+        );
+        let substrate =
+            HardwareSubstrate::with_contexts(mmu, irq_chip, timer, X86ContextBank::<16>::new());
+        let iommu = VendorTaggedIommu::new(
+            X86Iommu::<32>::new(),
+            topology.iommu_vendor().expect("Intel VT-d vendor"),
+        );
+        let cpu = X86_64Cpu::from_acpi_topology(FkX86CpuControl::new(), 12, &topology);
+        let platform =
+            AsidCompensatedPlatform::new(AuditedX86Platform::new(IommuEnforcedPlatform::new(
+                X86_64Platform::new(cpu, RingTrapQueue::<16>::new(), substrate, iommu),
+            )));
+        assert_eq!(
+            platform.capabilities().tlb_discipline(),
+            TlbDiscipline::HardwareTagged
+        );
+        assert_eq!(
+            platform.capabilities().bus_master_policy(),
+            DriverAdmissionPolicy::UntrustedBinariesIsolatedByIommu
+        );
+
+        let mut console = FkConsole::<512>::new();
+        let _live = Microkernel::new(platform).boot(&mut console);
+        let boot_log = console.text().unwrap();
+        assert!(boot_log.contains("[x86_64] Architecture: x86_64 Long Mode"));
+        assert!(boot_log.contains("Intel VT-d (DMAR)"));
+
+        // 5. Render full DesktopScene through GopFramebuffer and assert pixel snapshot equality.
+        let mut workspace = Workspace::new();
+        workspace
+            .open_task(
+                TaskKind::Note,
+                "UEFI Boot Verified",
+                "Offline",
+                TaskStatus::Done,
+                true,
+            )
+            .unwrap();
+        let proposals = IntentEngine::new().resolve("neue tabelle");
+        let scene = DesktopScene::new(
+            &workspace,
+            proposals,
+            "neue tabelle",
+            true,
+            0,
+            NavFocus::NavApp,
+            DesktopTheme::for_mode(ThemeMode::Light),
+            StatusPillData::new("10:30", "UEFI PE32+", false, 100),
+        );
+        let compositor = DesktopCompositor::new();
+
+        let mut ref_pixels = vec![0u32; 320 * 200];
+        let mut ref_fb = SliceFramebuffer::new(&mut ref_pixels, 320, 200).unwrap();
+        compositor.render(&scene, &mut ref_fb);
+        let expected_hash = GopSnapshotHash::of_framebuffer(&ref_fb);
+
+        let sentinel = 0xDEAD_BEEFu32;
+        let mut gop_pixels = vec![sentinel; 352 * 200];
+        let mut gop_surface = CountedGopFramebuffer::new(ClippedGopFramebuffer::new(
+            GopFramebuffer::new(fb_info, &mut gop_pixels).unwrap(),
+            Rect::new(0, 0, 320, 200),
+        ));
+        compositor.render(&scene, &mut gop_surface);
+        assert_eq!(gop_surface.inner().inner().snapshot_hash(), expected_hash);
+        for y in 0..200usize {
+            for pad_x in 320..352usize {
+                assert_eq!(
+                    gop_surface.inner().inner().pixels()[y * 352 + pad_x],
+                    sentinel
+                );
+            }
+        }
+    }
 }

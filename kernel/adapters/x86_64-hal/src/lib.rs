@@ -21,6 +21,7 @@ pub mod platform;
 pub mod pte;
 pub mod serial;
 pub mod uefi;
+pub mod uefi_loader;
 
 pub use acpi::{
     AcpiAuditEvent, AcpiBoardTopology, AcpiChecksum, AcpiDiscovery, AcpiFault, AcpiMemory,
@@ -74,4 +75,11 @@ pub use uefi::{
     EspImageFault, EspImageSource, Fat32EspImage, GopPixelFormat, UefiBootInfo,
     UefiFramebufferInfo, UefiMemoryKind, UefiMemoryRegion, VerifiedEspImage, DATA_START_SECTOR,
     FAT32_BOOT_SIG, MIN_ESP_SECTORS, SECTOR_BYTES,
+};
+pub use uefi_loader::{
+    AuditedUefiBoot, BootServicesState, ExitBootServicesStatus, FkUefiFirmware, GopModeDescriptor,
+    GopModeList, PreferredResolutionGop, RawUefiMemoryDescriptor, UefiBootAuditEvent,
+    UefiBootLoader, UefiBootProfile, UefiBootSequence, UefiFirmware, UefiLoaderFault, UefiMapKey,
+    UefiMemoryMap, UefiMemoryType, ValidatedAcpiHandoff, DEFAULT_EXIT_RETRIES, MAX_GOP_MODES,
+    MAX_UEFI_MEMORY_DESCRIPTORS,
 };

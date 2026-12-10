@@ -9,8 +9,10 @@ pub mod qemu;
 pub mod task;
 
 pub use cargo::{
-    ArtifactProfile, ClippyAudit, DebugProfile, FormatAudit, HostSuite, KernelCompilation,
-    LinuxDesktop, LinuxSimulation, QualityGate, ReleaseProfile, WatchedBuild, WorkspaceCheck,
+    ArtifactProfile, Bootx64PayloadSource, ClippyAudit, DebugProfile, FallbackPeStubPayload,
+    FilePreferredPayload, FormatAudit, HostSuite, KernelCompilation, LinuxDesktop, LinuxSimulation,
+    QualityGate, ReleaseProfile, UefiStubCompilation, WatchedBuild, WatchedUefiStubBuild,
+    WorkspaceCheck,
 };
 pub use cli::{CliTask, ExitStatus, UsageManual};
 pub use policy::{
@@ -19,7 +21,11 @@ pub use policy::{
     RequiredDependencyRule, VerifiedBusMasterCrateRule, VerifiedSafeNoStdCrateRule,
     WorkspacePolicyAudit,
 };
-pub use qemu::{QemuBootProbe, QemuMachine, QemuSmokeTest};
+pub use qemu::{
+    BootVerdict, QemuBootProbe, QemuMachine, QemuSmokeTest, QemuX86BootProbe, QemuX86ExecutionMode,
+    QemuX86SmokeTest, X86BootProfile, X86BootTranscript, X86DesktopBootProfile,
+    X86HeadlessBootProfile,
+};
 pub use task::{
     AnnouncedTask, DynamicProcess, FkTask, RetriedTask, Sequence, StaticProcess, Task, TaskOutcome,
     TimedTask,

@@ -221,20 +221,44 @@ impl<const MAX_REGIONS: usize> UefiBootInfo<MAX_REGIONS> {
         self.region_count
     }
 
-    /// Sums total usable conventional RAM pages across all recorded regions.
+    /// Returns the normalized memory region at `index`, if present.
     #[must_use]
-    pub const fn conventional_pages(&self) -> u64 {
+    pub const fn region(&self, index: usize) -> Option<UefiMemoryRegion> {
+        if index < self.region_count {
+            self.regions[index]
+        } else {
+            None
+        }
+    }
+
+    /// Sums total 4 KiB pages across all recorded regions matching `kind`.
+    #[must_use]
+    pub const fn pages_of_kind(&self, kind: UefiMemoryKind) -> u64 {
         let mut total = 0u64;
         let mut i = 0;
         while i < self.region_count {
             if let Some(reg) = self.regions[i] {
-                if matches!(reg.kind(), UefiMemoryKind::ConventionalRam) {
+                let matched = matches!(
+                    (reg.kind(), kind),
+                    (
+                        UefiMemoryKind::ConventionalRam,
+                        UefiMemoryKind::ConventionalRam
+                    ) | (UefiMemoryKind::AcpiTable, UefiMemoryKind::AcpiTable)
+                        | (UefiMemoryKind::Reserved, UefiMemoryKind::Reserved)
+                );
+                if matched {
                     total = total.saturating_add(reg.page_count());
                 }
             }
             i += 1;
         }
         total
+    }
+
+    /// Sums total usable conventional RAM pages across all recorded regions.
+    #[must_use]
+    pub const fn conventional_pages(&self) -> u64 {
+        self.pages_of_kind(UefiMemoryKind::ConventionalRam)
     }
 }
 

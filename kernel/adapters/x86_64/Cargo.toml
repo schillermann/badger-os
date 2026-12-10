@@ -25,6 +25,12 @@ badger-intent = { path = "../../../services/intent", optional = true }
 badger-workspace = { path = "../../../services/workspace", optional = true }
 badger-shell = { path = "../../../apps/shell", optional = true }
 
+[lib]
+name = "adapter_x86_64"
+path = "src/lib.rs"
+test = false
+bench = false
+
 [[bin]]
 name = "adapter-x86_64"
 path = "src/main.rs"
