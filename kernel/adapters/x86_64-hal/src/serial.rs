@@ -101,11 +101,18 @@ impl<C: Console> Console for CrlfConsole<C> {
     }
 }
 
+/// Line-boundary cursor state for [`PrefixedConsole`] (no naked `bool` flag).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LineCursor {
+    AtStart,
+    MidLine,
+}
+
 /// [`Console`] decorator prepending a fixed tag at the start of every line.
 pub struct PrefixedConsole<C> {
     origin: C,
     prefix: &'static [u8],
-    at_line_start: bool,
+    cursor: LineCursor,
 }
 
 impl<C> PrefixedConsole<C> {
@@ -115,24 +122,24 @@ impl<C> PrefixedConsole<C> {
         Self {
             origin,
             prefix,
-            at_line_start: true,
+            cursor: LineCursor::AtStart,
         }
     }
 }
 
 impl<C: Console> Console for PrefixedConsole<C> {
     fn put(&mut self, byte: u8) {
-        if self.at_line_start {
+        if matches!(self.cursor, LineCursor::AtStart) {
             let mut i = 0;
             while i < self.prefix.len() {
                 self.origin.put(self.prefix[i]);
                 i += 1;
             }
-            self.at_line_start = false;
+            self.cursor = LineCursor::MidLine;
         }
         self.origin.put(byte);
         if byte == b'\n' {
-            self.at_line_start = true;
+            self.cursor = LineCursor::AtStart;
         }
     }
 }

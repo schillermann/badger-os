@@ -604,7 +604,7 @@ impl<'a> QemuX86Args<'a> {
     pub fn as_args(&self) -> Vec<OsString> {
         let mut pflash = OsString::from("if=pflash,format=raw,readonly=on,file=");
         pflash.push(self.ovmf_code.as_os_str());
-        let mut esp_drive = OsString::from("if=ide,format=raw,file=");
+        let mut esp_drive = OsString::from("if=none,id=esp0,format=raw,file=");
         esp_drive.push(self.esp_image.as_os_str());
 
         let mut args = vec![
@@ -622,6 +622,8 @@ impl<'a> QemuX86Args<'a> {
             pflash,
             OsString::from("-drive"),
             esp_drive,
+            OsString::from("-device"),
+            OsString::from("virtio-blk-pci,drive=esp0"),
         ];
         match (self.display, self.execution) {
             (QemuDisplayMode::Graphical, QemuX86ExecutionMode::Interactive) => {
@@ -1025,8 +1027,9 @@ mod tests {
             "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE.fd"
         )));
         assert!(gui_args.contains(&String::from(
-            "if=ide,format=raw,file=/workspace/target/x86_64-unknown-none/debug/badger-uefi-esp.img"
+            "if=none,id=esp0,format=raw,file=/workspace/target/x86_64-unknown-none/debug/badger-uefi-esp.img"
         )));
+        assert!(gui_args.contains(&String::from("virtio-blk-pci,drive=esp0")));
         assert!(gui_args.contains(&String::from("-vga")));
         assert!(gui_args.contains(&String::from("std")));
         assert!(!gui_args.contains(&String::from("-nographic")));

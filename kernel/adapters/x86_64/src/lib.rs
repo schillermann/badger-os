@@ -26,11 +26,12 @@ use badger_core::{
 };
 use badger_x86_64::{
     AcpiBoardTopology, AcpiDiscovery, AcpiFault, AcpiMemory, AcpiTableScanner, ApicIrqChip,
-    ApicTimer, AuditedAcpi, AuditedX86Platform, BoundedAcpiMemory, BoundedPortBus, BusFault,
-    ChecksumVerifiedAcpi, Com1Serial, CountedIrqChip, CrlfConsole, FkMmioBus, FkTlbFence, FkTsc,
-    IommuEnforcedPlatform, IommuVendor, MonotonicTsc, PortBus, PrefixedConsole, RingTrapQueue,
-    SafeApicIrqChip, SafeX86Mmu, UefiBootInfo, VendorTaggedIommu, X86ContextBank, X86CpuControl,
-    X86Iommu, X86Mmu, X86PageTable, X86_64Cpu, X86_64Platform, COM1_BASE_PORT, COM1_PORT_SPAN,
+    ApicTimer, AuditedAcpi, AuditedX86Platform, BoundedAcpiMemory, BoundedMmio, BoundedPortBus,
+    BusFault, ChecksumVerifiedAcpi, Com1Serial, CountedIrqChip, Cr3Value, CrlfConsole,
+    IommuEnforcedPlatform, IommuVendor, MmioBus, MonotonicTsc, PortBus, PrefixedConsole,
+    RingTrapQueue, SafeApicIrqChip, SafeX86Mmu, TscSource, UefiBootInfo, VendorTaggedIommu,
+    X86ContextBank, X86CpuControl, X86Iommu, X86Mmu, X86PageTable, X86TlbFence, X86Va, X86_64Cpu,
+    X86_64Platform, APIC_MMIO_SPAN, COM1_BASE_PORT, COM1_PORT_SPAN, IOAPIC_DEFAULT_PHYS,
     LAPIC_DEFAULT_PHYS,
 };
 
@@ -95,6 +96,126 @@ impl X86CpuControl for HardwareX86CpuControl {
     }
 }
 
+/// Live identity-mapped x86_64 MMIO register aperture always confined by [`BoundedMmio`].
+struct HardwareMmioBus {
+    base_phys: u64,
+}
+
+impl HardwareMmioBus {
+    const fn new(base_phys: u64) -> Self {
+        Self { base_phys }
+    }
+
+    fn ptr_at(&self, offset: usize) -> Result<usize, BusFault> {
+        let addr = self
+            .base_phys
+            .checked_add(offset as u64)
+            .ok_or(BusFault::OutOfRange)?;
+        usize::try_from(addr).map_err(|_| BusFault::OutOfRange)
+    }
+}
+
+impl MmioBus for HardwareMmioBus {
+    fn read_u32(&self, offset: usize) -> Result<u32, BusFault> {
+        let addr = self.ptr_at(offset)?;
+        // SAFETY: Caller confines `offset` and 4-byte alignment via `BoundedMmio`.
+        Ok(unsafe { core::ptr::read_volatile(addr as *const u32) })
+    }
+
+    fn write_u32(&mut self, offset: usize, value: u32) -> Result<(), BusFault> {
+        let addr = self.ptr_at(offset)?;
+        // SAFETY: Caller confines `offset` and 4-byte alignment via `BoundedMmio`.
+        unsafe {
+            core::ptr::write_volatile(addr as *mut u32, value);
+        }
+        Ok(())
+    }
+
+    fn read_u64(&self, offset: usize) -> Result<u64, BusFault> {
+        let addr = self.ptr_at(offset)?;
+        // SAFETY: Caller confines `offset` and 8-byte alignment via `BoundedMmio`.
+        Ok(unsafe { core::ptr::read_volatile(addr as *const u64) })
+    }
+
+    fn write_u64(&mut self, offset: usize, value: u64) -> Result<(), BusFault> {
+        let addr = self.ptr_at(offset)?;
+        // SAFETY: Caller confines `offset` and 8-byte alignment via `BoundedMmio`.
+        unsafe {
+            core::ptr::write_volatile(addr as *mut u64, value);
+        }
+        Ok(())
+    }
+}
+
+/// Live x86_64 Ring-0 `CR3` / `invlpg` TLB fence adapter.
+struct HardwareCr3TlbFence;
+
+impl HardwareCr3TlbFence {
+    const fn new() -> Self {
+        Self
+    }
+}
+
+impl X86TlbFence for HardwareCr3TlbFence {
+    fn load_cr3(&mut self, cr3: Cr3Value) {
+        let raw = cr3.raw();
+        // SAFETY: Ring-0 kernel updates CR3 with a validated PML4 physical root + PCID.
+        unsafe {
+            asm!("mov cr3, {}", in(reg) raw, options(nostack, preserves_flags));
+        }
+    }
+
+    fn invlpg(&mut self, va: X86Va) {
+        let addr = va.raw();
+        // SAFETY: Ring-0 single-page TLB invalidation for canonical virtual address `addr`.
+        unsafe {
+            asm!("invlpg [{}]", in(reg) addr, options(nostack, preserves_flags));
+        }
+    }
+
+    fn flush_all(&mut self) {
+        // SAFETY: Reloading CR3 with its current value flushes all non-global TLB entries.
+        unsafe {
+            asm!(
+                "mov {tmp}, cr3",
+                "mov cr3, {tmp}",
+                tmp = lateout(reg) _,
+                options(nostack, preserves_flags)
+            );
+        }
+    }
+
+    fn flush_pcid(&mut self, _pcid: u16) {
+        self.flush_all();
+    }
+}
+
+/// Live x86_64 `rdtsc` time-stamp counter source always decorated by [`MonotonicTsc`].
+struct HardwareRdtsc;
+
+impl HardwareRdtsc {
+    const fn new() -> Self {
+        Self
+    }
+}
+
+impl TscSource for HardwareRdtsc {
+    fn now_ticks(&self) -> u64 {
+        let low: u32;
+        let high: u32;
+        // SAFETY: `rdtsc` is an unprivileged read-only x86_64 counter instruction.
+        unsafe {
+            asm!(
+                "rdtsc",
+                out("eax") low,
+                out("edx") high,
+                options(nomem, nostack, preserves_flags)
+            );
+        }
+        ((high as u64) << 32) | (low as u64)
+    }
+}
+
 /// Identity-mapped physical memory reader for UEFI ACPI firmware tables confined by
 /// [`BoundedAcpiMemory`].
 struct IdentityAcpiMemory;
@@ -149,20 +270,25 @@ impl<'a> UefiBootHandoff<'a> {
         #[cfg(feature = "profile-headless")]
         headless_boot::HeadlessBootBanner::new().announce(console);
 
+        let lapic_phys = topology.local_apic_phys();
+        let ioapic_phys = topology
+            .primary_io_apic()
+            .map_or(IOAPIC_DEFAULT_PHYS, |desc| desc.phys_base());
+
         let mut page_table_pool = [X86PageTable::empty(); 16];
-        let mmu = SafeX86Mmu::new(X86Mmu::<FkTlbFence, 8>::new(
-            FkTlbFence::new(),
+        let mmu = SafeX86Mmu::new(X86Mmu::<HardwareCr3TlbFence, 8>::new(
+            HardwareCr3TlbFence::new(),
             0x0010_0000,
             &mut page_table_pool,
         ));
         let irq_chip = CountedIrqChip::new(SafeApicIrqChip::new(ApicIrqChip::new(
-            FkMmioBus::<256>::new(),
-            FkMmioBus::<64>::new(),
+            BoundedMmio::new(HardwareMmioBus::new(lapic_phys), APIC_MMIO_SPAN),
+            BoundedMmio::new(HardwareMmioBus::new(ioapic_phys), APIC_MMIO_SPAN),
         )));
         let freq = CounterFrequency::new(1_000_000).expect("non-zero frequency");
         let timer = ApicTimer::new(
-            FkMmioBus::<256>::new(),
-            MonotonicTsc::new(FkTsc::new(0), 0),
+            BoundedMmio::new(HardwareMmioBus::new(lapic_phys), APIC_MMIO_SPAN),
+            MonotonicTsc::new(HardwareRdtsc::new(), 0),
             freq,
             0,
         );

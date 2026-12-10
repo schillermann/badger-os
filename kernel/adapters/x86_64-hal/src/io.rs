@@ -61,11 +61,22 @@ impl<P: PortBus + ?Sized> PortBus for &mut P {
     }
 }
 
+/// Immutable `(port, value)` slot stored inside [`FkPortBus`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PortSlot {
+    port: u16,
+    value: u32,
+}
+
+impl PortSlot {
+    const fn new(port: u16, value: u32) -> Self {
+        Self { port, value }
+    }
+}
+
 /// Deterministic fake [`PortBus`] backed by fixed-capacity register slots for host tests.
 pub struct FkPortBus<const SLOTS: usize = 32> {
-    ports: [u16; SLOTS],
-    values: [u32; SLOTS],
-    occupied: [bool; SLOTS],
+    slots: [Option<PortSlot>; SLOTS],
     tx_log: [u8; 64],
     tx_len: usize,
 }
@@ -75,9 +86,7 @@ impl<const SLOTS: usize> FkPortBus<SLOTS> {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            ports: [0; SLOTS],
-            values: [0; SLOTS],
-            occupied: [false; SLOTS],
+            slots: [None; SLOTS],
             tx_log: [0; 64],
             tx_len: 0,
         }
@@ -87,18 +96,18 @@ impl<const SLOTS: usize> FkPortBus<SLOTS> {
     pub fn preload(&mut self, port: u16, value: u32) {
         let mut i = 0;
         while i < SLOTS {
-            if self.occupied[i] && self.ports[i] == port {
-                self.values[i] = value;
-                return;
+            if let Some(slot) = self.slots[i] {
+                if slot.port == port {
+                    self.slots[i] = Some(PortSlot::new(port, value));
+                    return;
+                }
             }
             i += 1;
         }
         let mut j = 0;
         while j < SLOTS {
-            if !self.occupied[j] {
-                self.occupied[j] = true;
-                self.ports[j] = port;
-                self.values[j] = value;
+            if self.slots[j].is_none() {
+                self.slots[j] = Some(PortSlot::new(port, value));
                 return;
             }
             j += 1;
@@ -111,11 +120,13 @@ impl<const SLOTS: usize> FkPortBus<SLOTS> {
         &self.tx_log[..self.tx_len]
     }
 
-    fn find(&self, port: u16) -> Option<usize> {
+    fn find(&self, port: u16) -> Option<u32> {
         let mut i = 0;
         while i < SLOTS {
-            if self.occupied[i] && self.ports[i] == port {
-                return Some(i);
+            if let Some(slot) = self.slots[i] {
+                if slot.port == port {
+                    return Some(slot.value);
+                }
             }
             i += 1;
         }
@@ -131,7 +142,7 @@ impl<const SLOTS: usize> Default for FkPortBus<SLOTS> {
 
 impl<const SLOTS: usize> PortBus for FkPortBus<SLOTS> {
     fn read_u8(&mut self, port: u16) -> Result<u8, BusFault> {
-        Ok(self.find(port).map_or(0, |idx| self.values[idx] as u8))
+        Ok(self.find(port).map_or(0, |value| value as u8))
     }
 
     fn write_u8(&mut self, port: u16, value: u8) -> Result<(), BusFault> {
@@ -144,7 +155,7 @@ impl<const SLOTS: usize> PortBus for FkPortBus<SLOTS> {
     }
 
     fn read_u32(&mut self, port: u16) -> Result<u32, BusFault> {
-        Ok(self.find(port).map_or(0, |idx| self.values[idx]))
+        Ok(self.find(port).unwrap_or(0))
     }
 
     fn write_u32(&mut self, port: u16, value: u32) -> Result<(), BusFault> {

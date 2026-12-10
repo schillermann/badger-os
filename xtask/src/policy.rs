@@ -148,9 +148,7 @@ impl CrateSource for FsCrateSource<'_> {
         let root_rs = fs::read_to_string(&root_path)
             .map_err(|e| format!("failed to read crate root `{}`: {e}", root_path.display()))?;
 
-        let mut sources = Vec::new();
-        collect_rust_sources(&self.crate_dir.join("src"), self.crate_dir, &mut sources)?;
-        sources.sort_by(|a, b| a.0.cmp(&b.0));
+        let sources = RustSourceTree::new(&self.crate_dir.join("src"), self.crate_dir).collect()?;
 
         Ok(CrateSnapshot::new(
             self.label.to_owned(),
@@ -161,31 +159,46 @@ impl CrateSource for FsCrateSource<'_> {
     }
 }
 
-fn collect_rust_sources(
-    dir: &Path,
-    crate_root: &Path,
-    out: &mut Vec<(String, String)>,
-) -> Result<(), String> {
-    let entries =
-        fs::read_dir(dir).map_err(|e| format!("failed to read dir `{}`: {e}", dir.display()))?;
-    for entry in entries {
-        let entry =
-            entry.map_err(|e| format!("failed to inspect entry in `{}`: {e}", dir.display()))?;
-        let path: PathBuf = entry.path();
-        if path.is_dir() {
-            collect_rust_sources(&path, crate_root, out)?;
-        } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
-            let rel = path
-                .strip_prefix(crate_root)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .into_owned();
-            let text = fs::read_to_string(&path)
-                .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
-            out.push((rel, text));
-        }
+/// Encapsulated recursive `.rs` source tree collector replacing procedural directory walkers.
+struct RustSourceTree<'a> {
+    dir: &'a Path,
+    crate_root: &'a Path,
+}
+
+impl<'a> RustSourceTree<'a> {
+    const fn new(dir: &'a Path, crate_root: &'a Path) -> Self {
+        Self { dir, crate_root }
     }
-    Ok(())
+
+    fn collect(&self) -> Result<Vec<(String, String)>, String> {
+        let mut out = Vec::new();
+        self.walk_into(self.dir, &mut out)?;
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+
+    fn walk_into(&self, dir: &Path, out: &mut Vec<(String, String)>) -> Result<(), String> {
+        let entries = fs::read_dir(dir)
+            .map_err(|e| format!("failed to read dir `{}`: {e}", dir.display()))?;
+        for entry in entries {
+            let entry = entry
+                .map_err(|e| format!("failed to inspect entry in `{}`: {e}", dir.display()))?;
+            let path: PathBuf = entry.path();
+            if path.is_dir() {
+                self.walk_into(&path, out)?;
+            } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+                let rel = path
+                    .strip_prefix(self.crate_root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .into_owned();
+                let text = fs::read_to_string(&path)
+                    .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
+                out.push((rel, text));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// In-memory [`CrateSource`] fake for deterministic unit tests without filesystem I/O.
@@ -248,8 +261,8 @@ impl<R> ForbidUnsafeRootRule<R> {
 
 impl<R: BuildRule> BuildRule for ForbidUnsafeRootRule<R> {
     fn audit(&self, snapshot: &CrateSnapshot) -> Result<(), PolicyFailure> {
-        let code = strip_comments_and_strings(snapshot.root_rs());
-        if !has_crate_attribute(&code, "forbid(unsafe_code)") {
+        let code = RustSourceCode::new(snapshot.root_rs()).stripped();
+        if !code.has_crate_attribute("forbid(unsafe_code)") {
             return Err(PolicyFailure::new(
                 snapshot.name().to_owned(),
                 "forbid-unsafe-code",
@@ -276,8 +289,8 @@ impl<R> NoStdRootRule<R> {
 
 impl<R: BuildRule> BuildRule for NoStdRootRule<R> {
     fn audit(&self, snapshot: &CrateSnapshot) -> Result<(), PolicyFailure> {
-        let code = strip_comments_and_strings(snapshot.root_rs());
-        if !has_crate_attribute(&code, "no_std") {
+        let code = RustSourceCode::new(snapshot.root_rs()).stripped();
+        if !code.has_crate_attribute("no_std") {
             return Err(PolicyFailure::new(
                 snapshot.name().to_owned(),
                 "no-std-root",
@@ -306,16 +319,15 @@ impl<R> NoUnsafeAllowanceRule<R> {
 impl<R: BuildRule> BuildRule for NoUnsafeAllowanceRule<R> {
     fn audit(&self, snapshot: &CrateSnapshot) -> Result<(), PolicyFailure> {
         for (path, text) in snapshot.sources() {
-            let code = strip_comments_and_strings(text);
-            let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
-            if compact.contains("allow(unsafe_code)") {
+            let code = RustSourceCode::new(text).stripped();
+            if code.has_unsafe_allowance() {
                 return Err(PolicyFailure::new(
                     snapshot.name().to_owned(),
                     "no-unsafe-allowance",
                     format!("`{path}` attempts to weaken safety with `allow(unsafe_code)`"),
                 ));
             }
-            if contains_unsafe_keyword(&code) {
+            if code.contains_unsafe_keyword() {
                 return Err(PolicyFailure::new(
                     snapshot.name().to_owned(),
                     "no-unsafe-keyword",
@@ -345,7 +357,7 @@ impl<R> RequiredDependencyRule<R> {
 
 impl<R: BuildRule> BuildRule for RequiredDependencyRule<R> {
     fn audit(&self, snapshot: &CrateSnapshot) -> Result<(), PolicyFailure> {
-        if !cargo_declares_dependency(snapshot.cargo_toml(), self.dependency) {
+        if !CargoManifest::new(snapshot.cargo_toml()).declares_dependency(self.dependency) {
             return Err(PolicyFailure::new(
                 snapshot.name().to_owned(),
                 "required-dependency",
@@ -514,7 +526,8 @@ impl<R> OptionalDependencyRule<R> {
 
 impl<R: BuildRule> BuildRule for OptionalDependencyRule<R> {
     fn audit(&self, snapshot: &CrateSnapshot) -> Result<(), PolicyFailure> {
-        if !cargo_declares_optional_dependency(snapshot.cargo_toml(), self.dependency) {
+        if !CargoManifest::new(snapshot.cargo_toml()).declares_optional_dependency(self.dependency)
+        {
             return Err(PolicyFailure::new(
                 snapshot.name().to_owned(),
                 "adr005-profile-isolation",
@@ -620,226 +633,298 @@ impl Task for WorkspacePolicyAudit<'_> {
     }
 }
 
-fn has_crate_attribute(stripped_code: &str, attr_body: &str) -> bool {
-    let compact: String = stripped_code
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect();
-    let needle = format!("#![{attr_body}]");
-    compact.contains(&needle)
+/// Section classifier for [`CargoManifest`] line scanning (no naked `bool` flag).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ManifestSection {
+    Other,
+    Dependencies,
 }
 
-fn contains_unsafe_keyword(stripped_code: &str) -> bool {
-    let bytes = stripped_code.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if is_ident_start(bytes[i]) {
-            let start = i;
-            i += 1;
-            while i < bytes.len() && is_ident_continue(bytes[i]) {
-                i += 1;
-            }
-            if &stripped_code[start..i] == "unsafe" {
-                return true;
+/// Immutable stripped line of a `Cargo.toml` manifest.
+struct ManifestLine<'a> {
+    trimmed: &'a str,
+}
+
+impl<'a> ManifestLine<'a> {
+    const fn from_trimmed(trimmed: &'a str) -> Self {
+        Self { trimmed }
+    }
+
+    fn parse(raw_line: &'a str) -> Self {
+        Self::from_trimmed(raw_line.split('#').next().unwrap_or("").trim())
+    }
+
+    fn section(&self) -> Option<ManifestSection> {
+        if self.trimmed.starts_with('[') && self.trimmed.ends_with(']') {
+            let header = self.trimmed[1..self.trimmed.len() - 1].trim();
+            if header == "dependencies" || header.ends_with(".dependencies") {
+                Some(ManifestSection::Dependencies)
+            } else {
+                Some(ManifestSection::Other)
             }
         } else {
-            i += 1;
+            None
         }
     }
-    false
+
+    fn dependency_entry(&self) -> Option<(&'a str, &'a str)> {
+        let (key, value) = self.trimmed.split_once('=')?;
+        Some((key.trim(), value))
+    }
 }
 
-const fn is_ident_start(b: u8) -> bool {
-    b.is_ascii_alphabetic() || b == b'_'
+/// Immutable `Cargo.toml` manifest inspector encapsulating dependency-table queries.
+struct CargoManifest<'a> {
+    text: &'a str,
 }
 
-const fn is_ident_continue(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
+impl<'a> CargoManifest<'a> {
+    const fn new(text: &'a str) -> Self {
+        Self { text }
+    }
 
-fn cargo_declares_optional_dependency(cargo_toml: &str, dependency: &str) -> bool {
-    let mut in_dependencies = false;
-    for raw_line in cargo_toml.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
+    fn declares_optional_dependency(&self, dependency: &str) -> bool {
+        let mut section = ManifestSection::Other;
+        for raw_line in self.text.lines() {
+            let line = ManifestLine::parse(raw_line);
+            if let Some(next) = line.section() {
+                section = next;
+                continue;
+            }
+            if section == ManifestSection::Dependencies {
+                if let Some((key, value)) = line.dependency_entry() {
+                    if key == dependency {
+                        let compact: String =
+                            value.chars().filter(|c| !c.is_whitespace()).collect();
+                        if compact.contains("optional=true") {
+                            return true;
+                        }
+                    }
+                }
+            }
         }
-        if line.starts_with('[') && line.ends_with(']') {
-            let section = &line[1..line.len() - 1].trim();
-            in_dependencies = *section == "dependencies" || section.ends_with(".dependencies");
-            continue;
-        }
-        if in_dependencies {
-            if let Some((key, value)) = line.split_once('=') {
-                if key.trim() == dependency {
-                    let compact: String = value.chars().filter(|c| !c.is_whitespace()).collect();
-                    if compact.contains("optional=true") {
+        false
+    }
+
+    fn declares_dependency(&self, dependency: &str) -> bool {
+        let mut section = ManifestSection::Other;
+        for raw_line in self.text.lines() {
+            let line = ManifestLine::parse(raw_line);
+            if let Some(next) = line.section() {
+                section = next;
+                continue;
+            }
+            if section == ManifestSection::Dependencies {
+                if let Some((key, _)) = line.dependency_entry() {
+                    if key == dependency
+                        || key
+                            .strip_prefix(dependency)
+                            .is_some_and(|rest| rest.starts_with('.'))
+                    {
                         return true;
                     }
                 }
             }
         }
+        false
     }
-    false
 }
 
-fn cargo_declares_dependency(cargo_toml: &str, dependency: &str) -> bool {
-    let mut in_dependencies = false;
-    for raw_line in cargo_toml.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            let section = &line[1..line.len() - 1].trim();
-            in_dependencies = *section == "dependencies" || section.ends_with(".dependencies");
-            continue;
-        }
-        if in_dependencies {
-            if let Some((key, _)) = line.split_once('=') {
-                let key = key.trim();
-                if key == dependency
-                    || key
-                        .strip_prefix(dependency)
-                        .is_some_and(|rest| rest.starts_with('.'))
-                {
+/// Immutable ASCII Rust identifier byte classifier.
+#[derive(Clone, Copy)]
+struct IdentByte {
+    byte: u8,
+}
+
+impl IdentByte {
+    const fn new(byte: u8) -> Self {
+        Self { byte }
+    }
+
+    const fn is_start(self) -> bool {
+        self.byte.is_ascii_alphabetic() || self.byte == b'_'
+    }
+
+    const fn is_continue(self) -> bool {
+        self.byte.is_ascii_alphanumeric() || self.byte == b'_'
+    }
+}
+
+/// Immutable comment- and literal-stripped Rust source snapshot for policy rule matching.
+struct StrippedRustCode {
+    code: String,
+}
+
+impl StrippedRustCode {
+    const fn new(code: String) -> Self {
+        Self { code }
+    }
+
+    fn compact(&self) -> String {
+        self.code.chars().filter(|c| !c.is_whitespace()).collect()
+    }
+
+    fn has_crate_attribute(&self, attr_body: &str) -> bool {
+        let needle = format!("#![{attr_body}]");
+        self.compact().contains(&needle)
+    }
+
+    fn has_unsafe_allowance(&self) -> bool {
+        self.compact().contains("allow(unsafe_code)")
+    }
+
+    fn contains_unsafe_keyword(&self) -> bool {
+        let bytes = self.code.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if IdentByte::new(bytes[i]).is_start() {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && IdentByte::new(bytes[i]).is_continue() {
+                    i += 1;
+                }
+                if &self.code[start..i] == "unsafe" {
                     return true;
                 }
-            }
-        }
-    }
-    false
-}
-
-/// Strips Rust line comments (`//`), nested block comments (`/* ... */`), character literals
-/// (`'x'`, `'"'`, `'\''`), normal string literals (`"..."`), and raw string literals (`r#"..."#`)
-/// so doc-comments and literal contents never cause false positives or false negatives in policy
-/// scans.
-fn strip_comments_and_strings(src: &str) -> String {
-    let bytes = src.as_bytes();
-    let mut out = String::with_capacity(src.len());
-    let mut i = 0usize;
-
-    while i < bytes.len() {
-        // Line comment
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
+            } else {
                 i += 1;
             }
-            continue;
         }
-        // Nested block comment
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            let mut depth = 1usize;
-            i += 2;
-            while i + 1 < bytes.len() && depth > 0 {
-                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                    depth += 1;
-                    i += 2;
-                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            out.push(' ');
-            continue;
-        }
-        // Raw string literal: r"..." / r#"..."# / br#"..."#
-        if bytes[i] == b'r' && (i == 0 || !is_ident_continue(bytes[i - 1]) || bytes[i - 1] == b'b')
-        {
-            let mut j = i + 1;
-            let mut hashes = 0usize;
-            while j < bytes.len() && bytes[j] == b'#' {
-                hashes += 1;
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b'"' {
-                i = j + 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'"' {
-                        let mut k = i + 1;
-                        let mut matched = 0usize;
-                        while matched < hashes && k < bytes.len() && bytes[k] == b'#' {
-                            matched += 1;
-                            k += 1;
-                        }
-                        if matched == hashes {
-                            i = k;
-                            break;
-                        }
-                    }
-                    i += 1;
-                }
-                out.push(' ');
-                continue;
-            }
-        }
-        // Character literal ('a', '"', '\'', '\x7f', '\u{1f9a1}') without swallowing lifetimes ('a)
-        if bytes[i] == b'\'' {
-            if let Some(end) = match_char_literal(src, i) {
-                i = end;
-                out.push(' ');
-                continue;
-            }
-        }
-        // Regular string literal
-        if bytes[i] == b'"' {
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' {
-                    i = (i + 2).min(bytes.len());
-                } else if bytes[i] == b'"' {
-                    i += 1;
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
-            out.push(' ');
-            continue;
-        }
-
-        // Preserve non-comment, non-string character
-        if let Some(ch) = src[i..].chars().next() {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
+        false
     }
-
-    out
 }
 
-fn match_char_literal(src: &str, start: usize) -> Option<usize> {
-    let bytes = src.as_bytes();
-    let mut j = start + 1;
-    if j >= bytes.len() {
-        return None;
+/// Immutable Rust source text value object stripping comments (`//`, nested `/* ... */`),
+/// char literals, string literals, and raw string literals (`r#"..."#`).
+struct RustSourceCode<'a> {
+    src: &'a str,
+}
+
+impl<'a> RustSourceCode<'a> {
+    const fn new(src: &'a str) -> Self {
+        Self { src }
     }
-    if bytes[j] == b'\\' {
-        j += 1;
+
+    fn stripped(&self) -> StrippedRustCode {
+        let bytes = self.src.as_bytes();
+        let mut out = String::with_capacity(self.src.len());
+        let mut i = 0usize;
+
+        while i < bytes.len() {
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                let mut depth = 1usize;
+                i += 2;
+                while i + 1 < bytes.len() && depth > 0 {
+                    if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                out.push(' ');
+                continue;
+            }
+            if bytes[i] == b'r'
+                && (i == 0 || !IdentByte::new(bytes[i - 1]).is_continue() || bytes[i - 1] == b'b')
+            {
+                let mut j = i + 1;
+                let mut hashes = 0usize;
+                while j < bytes.len() && bytes[j] == b'#' {
+                    hashes += 1;
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'"' {
+                    i = j + 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'"' {
+                            let mut k = i + 1;
+                            let mut matched = 0usize;
+                            while matched < hashes && k < bytes.len() && bytes[k] == b'#' {
+                                matched += 1;
+                                k += 1;
+                            }
+                            if matched == hashes {
+                                i = k;
+                                break;
+                            }
+                        }
+                        i += 1;
+                    }
+                    out.push(' ');
+                    continue;
+                }
+            }
+            if bytes[i] == b'\'' {
+                if let Some(end) = self.match_char_literal(i) {
+                    i = end;
+                    out.push(' ');
+                    continue;
+                }
+            }
+            if bytes[i] == b'"' {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                out.push(' ');
+                continue;
+            }
+
+            if let Some(ch) = self.src[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+
+        StrippedRustCode::new(out)
+    }
+
+    fn match_char_literal(&self, start: usize) -> Option<usize> {
+        let bytes = self.src.as_bytes();
+        let mut j = start + 1;
         if j >= bytes.len() {
             return None;
         }
-        // Advance past escaped char (including \xNN or \u{...}) up to closing '\''
-        while j < bytes.len() && bytes[j] != b'\'' && bytes[j] != b'\n' {
+        if bytes[j] == b'\\' {
             j += 1;
+            if j >= bytes.len() {
+                return None;
+            }
+            while j < bytes.len() && bytes[j] != b'\'' && bytes[j] != b'\n' {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'\'' {
+                return Some(j + 1);
+            }
+            return None;
         }
-        if j < bytes.len() && bytes[j] == b'\'' {
-            return Some(j + 1);
+        let ch = self.src[j..].chars().next()?;
+        let after = j + ch.len_utf8();
+        if after < bytes.len() && bytes[after] == b'\'' {
+            Some(after + 1)
+        } else {
+            None
         }
-        return None;
-    }
-    let ch = src[j..].chars().next()?;
-    let after = j + ch.len_utf8();
-    if after < bytes.len() && bytes[after] == b'\'' {
-        Some(after + 1)
-    } else {
-        None
     }
 }
 

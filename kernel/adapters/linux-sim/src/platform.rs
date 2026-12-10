@@ -4362,6 +4362,54 @@ mod tests {
         assert_eq!(written, img.len());
     }
 
+    /// Shared deterministic ACPI table synthesizer populating `FkAcpiMemory` with valid
+    /// checksummed `RSDP v2`, `XSDT`, `MADT`, and `DMAR` tables for `x86_64` host tests.
+    struct FkAcpiRom {
+        memory: badger_x86_64::FkAcpiMemory<4096>,
+    }
+
+    impl FkAcpiRom {
+        const fn new(base_phys: u64) -> Self {
+            Self {
+                memory: badger_x86_64::FkAcpiMemory::new(base_phys),
+            }
+        }
+
+        const fn memory(&self) -> &badger_x86_64::FkAcpiMemory<4096> {
+            &self.memory
+        }
+
+        fn write_rsdp(&mut self, phys: u64, xsdt_phys: u64) {
+            use badger_x86_64::{AcpiChecksum, RSDP_SIGNATURE, RSDP_V1_LEN, RSDP_V2_LEN};
+            let mut raw = [0u8; RSDP_V2_LEN];
+            raw[0..8].copy_from_slice(&RSDP_SIGNATURE);
+            raw[9..15].copy_from_slice(b"BADGER");
+            raw[15] = 2;
+            raw[8] = AcpiChecksum::of_bytes(&raw[..RSDP_V1_LEN]).complement();
+            raw[20..24].copy_from_slice(&(RSDP_V2_LEN as u32).to_le_bytes());
+            raw[24..32].copy_from_slice(&xsdt_phys.to_le_bytes());
+            raw[32] = AcpiChecksum::of_bytes(&raw).complement();
+            self.memory.write_bytes(phys, &raw).unwrap();
+        }
+
+        fn write_sdt(&mut self, phys: u64, sig: [u8; 4], rev: u8, body: &[u8]) {
+            use badger_x86_64::{AcpiChecksum, SDT_HEADER_LEN};
+            let total = SDT_HEADER_LEN + body.len();
+            let mut hdr = [0u8; SDT_HEADER_LEN];
+            hdr[0..4].copy_from_slice(&sig);
+            hdr[4..8].copy_from_slice(&(total as u32).to_le_bytes());
+            hdr[8] = rev;
+            hdr[10..16].copy_from_slice(b"BADGER");
+            let h_sum = AcpiChecksum::of_bytes(&hdr).complement();
+            let b_sum = AcpiChecksum::of_bytes(body).complement();
+            hdr[9] = h_sum.wrapping_add(b_sum);
+            self.memory.write_bytes(phys, &hdr).unwrap();
+            self.memory
+                .write_bytes(phys + SDT_HEADER_LEN as u64, body)
+                .unwrap();
+        }
+    }
+
     #[test]
     fn x86_64_uefi_acpi_discovery_boots_microkernel_and_renders_gop_desktop_snapshot() {
         use badger_abi::TaskStatus;
@@ -4376,67 +4424,25 @@ mod tests {
         use badger_intent::{IntentEngine, IntentResolver};
         use badger_workspace::{TaskKind, Workspace};
         use badger_x86_64::{
-            AcpiAuditEvent, AcpiChecksum, AcpiDiscovery, AcpiTableScanner, ApicIrqChip, ApicTimer,
-            AuditedAcpi, AuditedX86Platform, BgrSwizzledFramebuffer, BoundedAcpiMemory,
-            ChecksumVerifiedAcpi, ClippedGopFramebuffer, CountedGopFramebuffer, CountedIrqChip,
-            FkAcpiMemory, FkMmioBus, FkTlbFence, FkTsc, FkX86CpuControl, GopFramebuffer,
-            GopPixelFormat, GopSnapshotHash, IoApicDescriptor, IommuEnforcedPlatform, IommuUnit,
-            IommuVendor, MonotonicTsc, RingTrapQueue, SafeApicIrqChip, SafeX86Mmu, UefiBootInfo,
-            UefiFramebufferInfo, UefiMemoryKind, UefiMemoryRegion, VendorTaggedIommu,
-            X86ContextBank, X86Iommu, X86Mmu, X86PageTable, X86_64Cpu, X86_64Platform,
-            DMAR_SIGNATURE, MADT_SIGNATURE, RSDP_SIGNATURE, RSDP_V1_LEN, RSDP_V2_LEN,
-            SDT_HEADER_LEN, XSDT_SIGNATURE,
+            AcpiAuditEvent, AcpiDiscovery, AcpiTableScanner, ApicIrqChip, ApicTimer, AuditedAcpi,
+            AuditedX86Platform, BgrSwizzledFramebuffer, BoundedAcpiMemory, ChecksumVerifiedAcpi,
+            ClippedGopFramebuffer, CountedGopFramebuffer, CountedIrqChip, FkMmioBus, FkTlbFence,
+            FkTsc, FkX86CpuControl, GopFramebuffer, GopPixelFormat, GopSnapshotHash,
+            IoApicDescriptor, IommuEnforcedPlatform, IommuUnit, IommuVendor, MonotonicTsc,
+            RingTrapQueue, SafeApicIrqChip, SafeX86Mmu, UefiBootInfo, UefiFramebufferInfo,
+            UefiMemoryKind, UefiMemoryRegion, VendorTaggedIommu, X86ContextBank, X86Iommu, X86Mmu,
+            X86PageTable, X86_64Cpu, X86_64Platform, DMAR_SIGNATURE, MADT_SIGNATURE,
+            XSDT_SIGNATURE,
         };
 
-        /// Encapsulated firmware ACPI table synthesizer writing checksummed tables into `FkAcpiMemory`.
-        struct LiveAcpiFirmware {
-            memory: FkAcpiMemory<4096>,
-        }
-
-        impl LiveAcpiFirmware {
-            const fn new(base_phys: u64) -> Self {
-                Self {
-                    memory: FkAcpiMemory::new(base_phys),
-                }
-            }
-
-            fn write_rsdp(&mut self, phys: u64, xsdt_phys: u64) {
-                let mut raw = [0u8; RSDP_V2_LEN];
-                raw[0..8].copy_from_slice(&RSDP_SIGNATURE);
-                raw[9..15].copy_from_slice(b"BADGER");
-                raw[15] = 2;
-                raw[8] = AcpiChecksum::of_bytes(&raw[..RSDP_V1_LEN]).complement();
-                raw[20..24].copy_from_slice(&(RSDP_V2_LEN as u32).to_le_bytes());
-                raw[24..32].copy_from_slice(&xsdt_phys.to_le_bytes());
-                raw[32] = AcpiChecksum::of_bytes(&raw).complement();
-                self.memory.write_bytes(phys, &raw).unwrap();
-            }
-
-            fn write_sdt(&mut self, phys: u64, sig: [u8; 4], rev: u8, body: &[u8]) {
-                let total = SDT_HEADER_LEN + body.len();
-                let mut hdr = [0u8; SDT_HEADER_LEN];
-                hdr[0..4].copy_from_slice(&sig);
-                hdr[4..8].copy_from_slice(&(total as u32).to_le_bytes());
-                hdr[8] = rev;
-                hdr[10..16].copy_from_slice(b"BADGER");
-                let h_sum = AcpiChecksum::of_bytes(&hdr).complement();
-                let b_sum = AcpiChecksum::of_bytes(body).complement();
-                hdr[9] = h_sum.wrapping_add(b_sum);
-                self.memory.write_bytes(phys, &hdr).unwrap();
-                self.memory
-                    .write_bytes(phys + SDT_HEADER_LEN as u64, body)
-                    .unwrap();
-            }
-        }
-
-        // 1. Synthesize real checksummed RSDP v2 -> XSDT -> MADT + DMAR tables in FkAcpiMemory.
+        // 1. Synthesize real checksummed RSDP v2 -> XSDT -> MADT + DMAR tables in FkAcpiRom.
         let acpi_base = 0x000E_0000u64;
         let rsdp_phys = acpi_base;
         let xsdt_phys = acpi_base + 0x100;
         let madt_phys = acpi_base + 0x200;
         let dmar_phys = acpi_base + 0x400;
 
-        let mut fw = LiveAcpiFirmware::new(acpi_base);
+        let mut fw = FkAcpiRom::new(acpi_base);
         fw.write_rsdp(rsdp_phys, xsdt_phys);
 
         let mut xsdt_entries = [0u8; 16];
@@ -4491,7 +4497,7 @@ mod tests {
             ));
 
         // 3. Discover AcpiBoardTopology through Bounded + ChecksumVerified + Audited decorators.
-        let bounded = BoundedAcpiMemory::new(&fw.memory, acpi_base, acpi_base + 4096);
+        let bounded = BoundedAcpiMemory::new(fw.memory(), acpi_base, acpi_base + 4096);
         let verified = ChecksumVerifiedAcpi::new(AcpiTableScanner::new(&bounded), &bounded);
         let mut audited = AuditedAcpi::<_, 4>::new(verified);
         let topology = audited.discover(boot_info.rsdp_phys()).unwrap();
@@ -4651,60 +4657,18 @@ mod tests {
         use badger_intent::{IntentEngine, IntentResolver};
         use badger_workspace::{TaskKind, Workspace};
         use badger_x86_64::{
-            AcpiChecksum, AcpiDiscovery, AcpiTableScanner, ApicIrqChip, ApicTimer, AuditedAcpi,
-            AuditedUefiBoot, AuditedX86Platform, BootServicesState, BoundedAcpiMemory,
-            ChecksumVerifiedAcpi, ClippedGopFramebuffer, CountedGopFramebuffer, CountedIrqChip,
-            ExitBootServicesStatus, FkAcpiMemory, FkMmioBus, FkTlbFence, FkTsc, FkUefiFirmware,
-            FkX86CpuControl, GopFramebuffer, GopModeDescriptor, GopModeList, GopPixelFormat,
-            GopSnapshotHash, IommuEnforcedPlatform, IommuUnit, IommuVendor, MonotonicTsc,
-            PreferredResolutionGop, RawUefiMemoryDescriptor, RingTrapQueue, SafeApicIrqChip,
-            SafeX86Mmu, UefiBootAuditEvent, UefiBootInfo, UefiBootLoader, UefiBootSequence,
-            UefiFramebufferInfo, UefiMapKey, UefiMemoryKind, UefiMemoryMap, UefiMemoryType,
-            ValidatedAcpiHandoff, VendorTaggedIommu, X86ContextBank, X86Iommu, X86Mmu,
-            X86PageTable, X86_64Cpu, X86_64Platform, DMAR_SIGNATURE, MADT_SIGNATURE,
-            RSDP_SIGNATURE, RSDP_V1_LEN, RSDP_V2_LEN, SDT_HEADER_LEN, XSDT_SIGNATURE,
+            AcpiDiscovery, AcpiTableScanner, ApicIrqChip, ApicTimer, AuditedAcpi, AuditedUefiBoot,
+            AuditedX86Platform, BootServicesState, BoundedAcpiMemory, ChecksumVerifiedAcpi,
+            ClippedGopFramebuffer, CountedGopFramebuffer, CountedIrqChip, ExitBootServicesStatus,
+            FkMmioBus, FkTlbFence, FkTsc, FkUefiFirmware, FkX86CpuControl, GopFramebuffer,
+            GopModeDescriptor, GopModeList, GopPixelFormat, GopSnapshotHash, IommuEnforcedPlatform,
+            IommuUnit, IommuVendor, MonotonicTsc, PreferredResolutionGop, RawUefiMemoryDescriptor,
+            RingTrapQueue, SafeApicIrqChip, SafeX86Mmu, UefiBootAuditEvent, UefiBootInfo,
+            UefiBootLoader, UefiBootSequence, UefiFramebufferInfo, UefiMapKey, UefiMemoryKind,
+            UefiMemoryMap, UefiMemoryType, ValidatedAcpiHandoff, VendorTaggedIommu, X86ContextBank,
+            X86Iommu, X86Mmu, X86PageTable, X86_64Cpu, X86_64Platform, DMAR_SIGNATURE,
+            MADT_SIGNATURE, XSDT_SIGNATURE,
         };
-
-        /// Encapsulated ACPI table builder populating `FkAcpiMemory` with valid checksummed tables.
-        struct SyntheticAcpiRom {
-            memory: FkAcpiMemory<4096>,
-        }
-
-        impl SyntheticAcpiRom {
-            const fn new(base_phys: u64) -> Self {
-                Self {
-                    memory: FkAcpiMemory::new(base_phys),
-                }
-            }
-
-            fn write_rsdp(&mut self, phys: u64, xsdt_phys: u64) {
-                let mut raw = [0u8; RSDP_V2_LEN];
-                raw[0..8].copy_from_slice(&RSDP_SIGNATURE);
-                raw[9..15].copy_from_slice(b"BADGER");
-                raw[15] = 2;
-                raw[8] = AcpiChecksum::of_bytes(&raw[..RSDP_V1_LEN]).complement();
-                raw[20..24].copy_from_slice(&(RSDP_V2_LEN as u32).to_le_bytes());
-                raw[24..32].copy_from_slice(&xsdt_phys.to_le_bytes());
-                raw[32] = AcpiChecksum::of_bytes(&raw).complement();
-                self.memory.write_bytes(phys, &raw).unwrap();
-            }
-
-            fn write_sdt(&mut self, phys: u64, sig: [u8; 4], rev: u8, body: &[u8]) {
-                let total = SDT_HEADER_LEN + body.len();
-                let mut hdr = [0u8; SDT_HEADER_LEN];
-                hdr[0..4].copy_from_slice(&sig);
-                hdr[4..8].copy_from_slice(&(total as u32).to_le_bytes());
-                hdr[8] = rev;
-                hdr[10..16].copy_from_slice(b"BADGER");
-                let h_sum = AcpiChecksum::of_bytes(&hdr).complement();
-                let b_sum = AcpiChecksum::of_bytes(body).complement();
-                hdr[9] = h_sum.wrapping_add(b_sum);
-                self.memory.write_bytes(phys, &hdr).unwrap();
-                self.memory
-                    .write_bytes(phys + SDT_HEADER_LEN as u64, body)
-                    .unwrap();
-            }
-        }
 
         // 1. Synthesize RSDP v2 -> XSDT -> MADT (2 CPUs + I/O APIC) + DMAR (Intel VT-d).
         let acpi_base = 0x000E_0000u64;
@@ -4713,7 +4677,7 @@ mod tests {
         let madt_phys = acpi_base + 0x200;
         let dmar_phys = acpi_base + 0x400;
 
-        let mut rom = SyntheticAcpiRom::new(acpi_base);
+        let mut rom = FkAcpiRom::new(acpi_base);
         rom.write_rsdp(rsdp_phys, xsdt_phys);
         let mut xsdt_entries = [0u8; 16];
         xsdt_entries[0..8].copy_from_slice(&madt_phys.to_le_bytes());
@@ -4803,7 +4767,7 @@ mod tests {
             ));
 
         let fk_fw = FkUefiFirmware::new(rsdp_phys, gop_modes, mem_map).with_stale_exits(2);
-        let bounded_acpi = BoundedAcpiMemory::new(&rom.memory, acpi_base, acpi_base + 4096);
+        let bounded_acpi = BoundedAcpiMemory::new(rom.memory(), acpi_base, acpi_base + 4096);
 
         // 3. Compose PreferredResolutionGop -> ValidatedAcpiHandoff -> AuditedUefiBoot -> UefiBootLoader.
         let decorated_fw = AuditedUefiBoot::<_, 16>::new(ValidatedAcpiHandoff::new(
