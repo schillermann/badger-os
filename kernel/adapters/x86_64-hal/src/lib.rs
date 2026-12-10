@@ -72,9 +72,11 @@ pub use serial::{
     LSR_THRE, UART_LSR_OFFSET,
 };
 pub use uefi::{
-    EspImageFault, EspImageSource, Fat32EspImage, GopPixelFormat, UefiBootInfo,
-    UefiFramebufferInfo, UefiMemoryKind, UefiMemoryRegion, VerifiedEspImage, DATA_START_SECTOR,
-    FAT32_BOOT_SIG, MIN_ESP_SECTORS, SECTOR_BYTES,
+    BootableUefiDisk, EspImageFault, EspImageSource, Fat32EspImage, Fat32Geometry, GopPixelFormat,
+    MbrPartitionOffset, MbrPartitionedEsp, UefiBootInfo, UefiFramebufferInfo, UefiMemoryKind,
+    UefiMemoryRegion, VerifiedEspImage, VerifiedMbrDisk, DATA_START_SECTOR,
+    DEFAULT_MBR_PART_START_LBA, FAT32_BOOT_SIG, FAT32_MIN_CLUSTERS, MBR_PART_TYPE_ESP,
+    MIN_ESP_SECTORS, SECTOR_BYTES,
 };
 pub use uefi_loader::{
     AuditedUefiBoot, BootServicesState, ExitBootServicesStatus, FkUefiFirmware, GopModeDescriptor,

@@ -21,8 +21,8 @@ compile_error!(
 use core::arch::asm;
 
 use badger_core::{
-    AsidCompensatedPlatform, Console, CounterFrequency, HardwareSubstrate, Kernel, Microkernel,
-    Scribe,
+    AsidCompensatedPlatform, Console, CounterFrequency, HardwareSubstrate, Kernel, LoggedKernel,
+    Microkernel, Scribe,
 };
 use badger_x86_64::{
     AcpiBoardTopology, AcpiDiscovery, AcpiFault, AcpiMemory, AcpiTableScanner, ApicIrqChip,
@@ -302,7 +302,7 @@ impl<'a> UefiBootHandoff<'a> {
                 X86_64Platform::new(cpu, RingTrapQueue::<32>::new(), substrate, iommu),
             )));
 
-        let kernel = Microkernel::new(platform);
+        let kernel = LoggedKernel::new(Microkernel::new(platform));
         let _live = kernel.boot(console);
 
         CpuHalt::new().forever()

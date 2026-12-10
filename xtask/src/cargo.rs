@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use badger_x86_64::{EspImageFault, EspImageSource, Fat32EspImage, VerifiedEspImage, SECTOR_BYTES};
+use badger_x86_64::{BootableUefiDisk, EspImageFault, EspImageSource, SECTOR_BYTES};
 
 use crate::policy::WorkspacePolicyAudit;
 use crate::task::{AnnouncedTask, DynamicProcess, Sequence, StaticProcess, Task, TimedTask};
@@ -1027,7 +1027,7 @@ impl<P: ArtifactProfile + Copy> Task for UefiEspImageTask<'_, P> {
     fn perform(&self) -> Result<(), String> {
         let emitter = UefiDiskEmitter::new(self.workspace, self.profile);
         let payload = emitter.load_bootx64_payload();
-        let image = VerifiedEspImage::new(Fat32EspImage::new(&payload));
+        let image = BootableUefiDisk::new(&payload);
         emitter.emit(&image, "badger-uefi-esp.img", "UEFI FAT32 ESP image")
     }
 }
@@ -1150,7 +1150,7 @@ impl<P: ArtifactProfile + Copy> Task for VirtualBoxImageTask<'_, P> {
     fn perform(&self) -> Result<(), String> {
         let emitter = UefiDiskEmitter::new(self.workspace, self.profile);
         let payload = emitter.load_bootx64_payload();
-        let vdi = VirtualBoxVdiImage::new(VerifiedEspImage::new(Fat32EspImage::new(&payload)));
+        let vdi = VirtualBoxVdiImage::new(BootableUefiDisk::new(&payload));
         emitter.emit(&vdi, "badger-uefi-esp.vdi", "VirtualBox UEFI VDI image")
     }
 }
@@ -1439,9 +1439,9 @@ mod tests {
     }
 
     #[test]
-    fn virtualbox_vdi_decorator_wraps_verified_fat32_esp_with_valid_vdi11_header() {
+    fn virtualbox_vdi_decorator_wraps_verified_mbr_fat32_esp_with_valid_vdi11_header() {
         let pe_stub = b"MZ\x90\x00BADGER-VBOX-UEFI";
-        let vdi = VirtualBoxVdiImage::new(VerifiedEspImage::new(Fat32EspImage::new(pe_stub)));
+        let vdi = VirtualBoxVdiImage::new(BootableUefiDisk::compact(pe_stub));
         let mut buf = vec![0u8; vdi.image_bytes()];
         let written = vdi.write_into(&mut buf).unwrap();
 
@@ -1449,19 +1449,21 @@ mod tests {
         assert!(buf.starts_with(b"<<< Oracle VM VirtualBox Disk Image >>>\n"));
         assert_eq!(
             u32::from_le_bytes(buf[64..68].try_into().unwrap()),
-            VirtualBoxVdiImage::<Fat32EspImage<'_>>::VDI_SIGNATURE
+            VirtualBoxVdiImage::<BootableUefiDisk<'_>>::VDI_SIGNATURE
         );
         assert_eq!(
             u32::from_le_bytes(buf[68..72].try_into().unwrap()),
-            VirtualBoxVdiImage::<Fat32EspImage<'_>>::VDI_VERSION_1_1
+            VirtualBoxVdiImage::<BootableUefiDisk<'_>>::VDI_VERSION_1_1
         );
         assert_eq!(
             u32::from_le_bytes(buf[76..80].try_into().unwrap()),
-            VirtualBoxVdiImage::<Fat32EspImage<'_>>::VDI_TYPE_FIXED
+            VirtualBoxVdiImage::<BootableUefiDisk<'_>>::VDI_TYPE_FIXED
         );
         let data_off = vdi.data_offset();
         assert_eq!(&buf[data_off + 510..data_off + 512], &[0x55, 0xAA]);
-        assert_eq!(&buf[data_off + 82..data_off + 90], b"FAT32   ");
+        assert_eq!(buf[data_off + 450], badger_x86_64::MBR_PART_TYPE_ESP);
+        let part_off = data_off + SECTOR_BYTES;
+        assert_eq!(&buf[part_off + 82..part_off + 90], b"FAT32   ");
     }
 
     #[test]

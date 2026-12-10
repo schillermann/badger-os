@@ -4250,12 +4250,12 @@ mod tests {
             Microkernel, PageAccess, Platform, TaskBootstrap, TlbDiscipline,
         };
         use badger_x86_64::{
-            ApicIrqChip, ApicTimer, AuditedX86Iommu, AuditedX86Platform, CanonicalContextBank,
-            CountedContextBank, CountedIrqChip, CountedMmu, EspImageSource, Fat32EspImage,
+            ApicIrqChip, ApicTimer, AuditedX86Iommu, AuditedX86Platform, BootableUefiDisk,
+            CanonicalContextBank, CountedContextBank, CountedIrqChip, CountedMmu, EspImageSource,
             FkMmioBus, FkTlbFence, FkTsc, FkX86CpuControl, IommuEnforcedPlatform, IommuVendor,
             MonotonicTsc, RingTrapQueue, SafeApicIrqChip, SafeX86Mmu, VendorTaggedIommu,
-            VerifiedEspImage, X86ContextBank, X86Iommu, X86Mmu, X86PageTable, X86SyscallAbi,
-            X86TrapFrame, X86TrapVector, X86_64Cpu, X86_64Platform, MIN_ESP_SECTORS, SECTOR_BYTES,
+            X86ContextBank, X86Iommu, X86Mmu, X86PageTable, X86SyscallAbi, X86TrapFrame,
+            X86TrapVector, X86_64Cpu, X86_64Platform,
         };
 
         let mut page_table_pool = [X86PageTable::empty(); 16];
@@ -4355,9 +4355,9 @@ mod tests {
             wire.words()
         );
 
-        // Verify UEFI FAT32 ESP image generation for Classic PC / VirtualBox boot.
-        let esp = VerifiedEspImage::new(Fat32EspImage::new(b"MZ\x90\x00BADGER-X86_64"));
-        let mut img = vec![0u8; MIN_ESP_SECTORS * SECTOR_BYTES];
+        // Verify UEFI MBR-partitioned FAT32 ESP image generation for Classic PC / VirtualBox boot.
+        let esp = BootableUefiDisk::compact(b"MZ\x90\x00BADGER-X86_64");
+        let mut img = vec![0u8; esp.image_bytes()];
         let written = esp.write_into(&mut img).unwrap();
         assert_eq!(written, img.len());
     }

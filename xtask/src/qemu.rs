@@ -618,6 +618,8 @@ impl<'a> QemuX86Args<'a> {
             OsString::from("2"),
             OsString::from("-m"),
             OsString::from("512M"),
+            OsString::from("-net"),
+            OsString::from("none"),
             OsString::from("-drive"),
             pflash,
             OsString::from("-drive"),
@@ -1170,6 +1172,7 @@ mod tests {
                 .into_iter()
                 .map(|s| s.to_string_lossy().into_owned())
                 .collect();
+        assert!(desktop_probe.contains(&String::from("-net")));
         assert!(desktop_probe.contains(&String::from("-vga")));
         assert!(desktop_probe.contains(&String::from("std")));
         assert!(desktop_probe.contains(&String::from("-display")));

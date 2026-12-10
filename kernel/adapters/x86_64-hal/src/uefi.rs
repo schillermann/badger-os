@@ -13,23 +13,33 @@ use badger_core::FrameAddress;
 
 /// Standard 512-byte disk sector size.
 pub const SECTOR_BYTES: usize = 512;
-/// Minimal valid FAT32 EFI System Partition sector count (64 sectors = 32 KiB for compact tests,
-/// or scaled by caller for full disk images).
-pub const MIN_ESP_SECTORS: usize = 64;
-/// FAT32 boot sector signature (`0xAA55` little-endian at bytes 510..512).
+/// Microsoft FAT32 specification minimum data cluster count (`65_525` clusters ≈ 32 MiB at
+/// 512 bytes/cluster) required by EDK2/OVMF `FatDxe` and real UEFI firmware.
+pub const FAT32_MIN_CLUSTERS: usize = 65_525;
+/// Compact data cluster floor reserved exclusively for small `#![no_std]` stack unit tests.
+const COMPACT_MIN_CLUSTERS: usize = 24;
+/// Number of 32-bit FAT entries stored in a single 512-byte sector.
+const FAT32_ENTRIES_PER_SECTOR: usize = SECTOR_BYTES / 4;
+/// Minimal sector count for compact stack-allocated unit-test ESP images.
+pub const MIN_ESP_SECTORS: usize = Fat32Geometry::compact().total_sectors(1);
+/// FAT32 / MBR boot sector signature (`0xAA55` little-endian at bytes 510..512).
 pub const FAT32_BOOT_SIG: [u8; 2] = [0x55, 0xAA];
+/// Standard MBR partition type byte identifying a UEFI EFI System Partition (ESP).
+pub const MBR_PART_TYPE_ESP: u8 = 0xEF;
+/// Standard 1 MiB-aligned starting LBA (`2048`) for MBR-partitioned UEFI ESP disks.
+pub const DEFAULT_MBR_PART_START_LBA: usize = 2048;
 /// FAT32 directory attribute: subdirectory.
 const ATTR_DIRECTORY: u8 = 0x10;
 /// FAT32 directory attribute: regular archive file.
 const ATTR_ARCHIVE: u8 = 0x20;
 /// Reserved sectors before FAT#1 (Boot sector + FSInfo + backup).
 const RESERVED_SECTORS: usize = 32;
-/// Sectors per FAT table in compact ESP image.
-const SECTORS_PER_FAT: usize = 4;
 /// Number of FAT copies.
 const NUM_FATS: usize = 2;
-/// First data sector (cluster 2 = root directory).
-pub const DATA_START_SECTOR: usize = RESERVED_SECTORS + (NUM_FATS * SECTORS_PER_FAT);
+/// Backup boot sector index inside the FAT32 reserved region.
+const BACKUP_BOOT_SECTOR: usize = 6;
+/// First data sector for compact stack-allocated test volumes.
+pub const DATA_START_SECTOR: usize = Fat32Geometry::compact().data_start_sector(1);
 
 /// UEFI memory map descriptor kind normalized for `badger-core` frame admission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -292,28 +302,103 @@ pub trait EspImageSource {
     fn write_into(&self, dst: &mut [u8]) -> Result<usize, EspImageFault>;
 }
 
+/// Immutable FAT32 volume geometry value object computing spec-compliant cluster counts
+/// and dynamic `BPB_FATSz32` sizing so FAT tables never overflow for any `BOOTX64.EFI` size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fat32Geometry {
+    min_data_clusters: usize,
+}
+
+impl Fat32Geometry {
+    /// Primary code-free constructor binding the minimum data cluster count.
+    #[must_use]
+    pub const fn new(min_data_clusters: usize) -> Self {
+        Self { min_data_clusters }
+    }
+
+    /// Standard UEFI / Microsoft FAT32 specification geometry (`>= 65_525` clusters).
+    #[must_use]
+    pub const fn standard() -> Self {
+        Self::new(FAT32_MIN_CLUSTERS)
+    }
+
+    /// Compact geometry reserved exclusively for small `#![no_std]` stack unit tests.
+    #[must_use]
+    pub const fn compact() -> Self {
+        Self::new(COMPACT_MIN_CLUSTERS)
+    }
+
+    /// Data cluster count accommodating root, `/EFI`, `/EFI/BOOT`, and `payload_sectors`.
+    #[must_use]
+    pub const fn data_clusters(self, payload_sectors: usize) -> usize {
+        let required = 3 + payload_sectors;
+        if required > self.min_data_clusters {
+            required
+        } else {
+            self.min_data_clusters
+        }
+    }
+
+    /// Dynamic sectors per FAT (`BPB_FATSz32`) holding all `2 + data_clusters` 32-bit entries.
+    #[must_use]
+    pub const fn sectors_per_fat(self, payload_sectors: usize) -> usize {
+        let entries = 2 + self.data_clusters(payload_sectors);
+        entries.div_ceil(FAT32_ENTRIES_PER_SECTOR)
+    }
+
+    /// First data sector (cluster 2 = root directory) for this geometry and payload size.
+    #[must_use]
+    pub const fn data_start_sector(self, payload_sectors: usize) -> usize {
+        RESERVED_SECTORS + (NUM_FATS * self.sectors_per_fat(payload_sectors))
+    }
+
+    /// Total sectors in the FAT32 partition (`BPB_TotSec32`).
+    #[must_use]
+    pub const fn total_sectors(self, payload_sectors: usize) -> usize {
+        self.data_start_sector(payload_sectors) + self.data_clusters(payload_sectors)
+    }
+}
+
 /// Pure `#![no_std]` FAT32 EFI System Partition image builder placing `payload` at
 /// `/EFI/BOOT/BOOTX64.EFI` (1 sector per cluster, 512-byte sectors) so UEFI firmware
 /// on Classic PCs, VirtualBox, and QEMU `x86_64` discovers and boots Badger OS directly.
 pub struct Fat32EspImage<'a> {
     bootx64_payload: &'a [u8],
     volume_label: [u8; 11],
+    geometry: Fat32Geometry,
 }
 
 impl<'a> Fat32EspImage<'a> {
-    /// Primary code-free constructor binding `bootx64_payload` and an 11-byte FAT32 `volume_label`.
+    /// Primary code-free constructor binding `bootx64_payload`, `volume_label`, and `geometry`.
     #[must_use]
-    pub const fn with_label(bootx64_payload: &'a [u8], volume_label: [u8; 11]) -> Self {
+    pub const fn with_geometry(
+        bootx64_payload: &'a [u8],
+        volume_label: [u8; 11],
+        geometry: Fat32Geometry,
+    ) -> Self {
         Self {
             bootx64_payload,
             volume_label,
+            geometry,
         }
     }
 
-    /// Secondary constructor using the default `"BADGER_ESP "` volume label.
+    /// Secondary constructor with custom `volume_label` and standard UEFI FAT32 geometry.
+    #[must_use]
+    pub const fn with_label(bootx64_payload: &'a [u8], volume_label: [u8; 11]) -> Self {
+        Self::with_geometry(bootx64_payload, volume_label, Fat32Geometry::standard())
+    }
+
+    /// Secondary constructor using `"BADGER_ESP "` label and standard UEFI FAT32 geometry.
     #[must_use]
     pub const fn new(bootx64_payload: &'a [u8]) -> Self {
-        Self::with_label(bootx64_payload, *b"BADGER_ESP ")
+        Self::with_geometry(bootx64_payload, *b"BADGER_ESP ", Fat32Geometry::standard())
+    }
+
+    /// Secondary constructor using compact geometry for small `#![no_std]` stack unit tests.
+    #[must_use]
+    pub const fn compact(bootx64_payload: &'a [u8]) -> Self {
+        Self::with_geometry(bootx64_payload, *b"BADGER_ESP ", Fat32Geometry::compact())
     }
 
     const fn payload_sectors(&self) -> usize {
@@ -323,28 +408,21 @@ impl<'a> Fat32EspImage<'a> {
             self.bootx64_payload.len().div_ceil(SECTOR_BYTES)
         }
     }
-
-    const fn total_sectors(&self) -> usize {
-        // Clusters: 2 = root dir, 3 = EFI dir, 4 = BOOT dir, 5.. = BOOTX64.EFI payload.
-        let needed = DATA_START_SECTOR + 3 + self.payload_sectors();
-        if needed < MIN_ESP_SECTORS {
-            MIN_ESP_SECTORS
-        } else {
-            needed
-        }
-    }
 }
 
 impl EspImageSource for Fat32EspImage<'_> {
     fn image_bytes(&self) -> usize {
-        self.total_sectors() * SECTOR_BYTES
+        self.geometry.total_sectors(self.payload_sectors()) * SECTOR_BYTES
     }
 
     fn write_into(&self, dst: &mut [u8]) -> Result<usize, EspImageFault> {
         if self.bootx64_payload.is_empty() {
             return Err(EspImageFault::EmptyPayload);
         }
-        let total_sectors = self.total_sectors();
+        let payload_clusters = self.payload_sectors();
+        let sectors_per_fat = self.geometry.sectors_per_fat(payload_clusters);
+        let data_start_sector = self.geometry.data_start_sector(payload_clusters);
+        let total_sectors = self.geometry.total_sectors(payload_clusters);
         let total_bytes = total_sectors * SECTOR_BYTES;
         if dst.len() < total_bytes {
             return Err(EspImageFault::BufferTooSmall);
@@ -362,11 +440,14 @@ impl EspImageSource for Fat32EspImage<'_> {
         out[14..16].copy_from_slice(&(RESERVED_SECTORS as u16).to_le_bytes());
         out[16] = NUM_FATS as u8;
         out[21] = 0xF8; // Fixed disk media descriptor
+        out[24..26].copy_from_slice(&63u16.to_le_bytes()); // Sectors per track
+        out[26..28].copy_from_slice(&255u16.to_le_bytes()); // Number of heads
         out[32..36].copy_from_slice(&(total_sectors as u32).to_le_bytes()); // Total sectors
-        out[36..40].copy_from_slice(&(SECTORS_PER_FAT as u32).to_le_bytes()); // FAT32 sectors/FAT
+        out[36..40].copy_from_slice(&(sectors_per_fat as u32).to_le_bytes()); // Dynamic FAT32 sectors/FAT
         out[44..48].copy_from_slice(&2u32.to_le_bytes()); // Root cluster = 2
         out[48..50].copy_from_slice(&1u16.to_le_bytes()); // FSInfo sector = 1
-        out[50..52].copy_from_slice(&6u16.to_le_bytes()); // Backup boot sector = 6
+        out[50..52].copy_from_slice(&(BACKUP_BOOT_SECTOR as u16).to_le_bytes()); // Backup boot sector = 6
+        out[64] = 0x80; // BIOS drive number (fixed disk)
         out[66] = 0x29; // Extended boot signature
         out[67..71].copy_from_slice(&0xBADC_0501u32.to_le_bytes()); // Volume serial
         out[71..82].copy_from_slice(&self.volume_label);
@@ -382,15 +463,14 @@ impl EspImageSource for Fat32EspImage<'_> {
         out[fsinfo + 510..fsinfo + 512].copy_from_slice(&FAT32_BOOT_SIG);
 
         // Backup boot sector at sector 6.
-        let backup = 6 * SECTOR_BYTES;
+        let backup = BACKUP_BOOT_SECTOR * SECTOR_BYTES;
         let (first, rest) = out.split_at_mut(backup);
         rest[..SECTOR_BYTES].copy_from_slice(&first[..SECTOR_BYTES]);
 
         // Populate FAT#1 and FAT#2 + directory hierarchy through an encapsulated Fat32Volume.
         let mut volume = Fat32Volume::new(out);
-        let payload_clusters = self.payload_sectors();
         for fat_idx in 0..NUM_FATS {
-            let fat_base = (RESERVED_SECTORS + fat_idx * SECTORS_PER_FAT) * SECTOR_BYTES;
+            let fat_base = (RESERVED_SECTORS + fat_idx * sectors_per_fat) * SECTOR_BYTES;
             volume.set_fat_entry(fat_base, 0, 0x0FFF_FFF8);
             volume.set_fat_entry(fat_base, 1, 0x0FFF_FFFF);
             volume.set_fat_entry(fat_base, 2, 0x0FFF_FFFF); // Root dir
@@ -408,17 +488,17 @@ impl EspImageSource for Fat32EspImage<'_> {
         }
 
         // Cluster 2 (Root directory): entry "EFI        " -> cluster 3.
-        let root_off = DATA_START_SECTOR * SECTOR_BYTES;
+        let root_off = data_start_sector * SECTOR_BYTES;
         volume.inscribe_dir_entry(root_off, *b"EFI        ", ATTR_DIRECTORY, 3, 0);
 
         // Cluster 3 (/EFI): ".", "..", "BOOT       " -> cluster 4.
-        let efi_off = (DATA_START_SECTOR + 1) * SECTOR_BYTES;
+        let efi_off = (data_start_sector + 1) * SECTOR_BYTES;
         volume.inscribe_dir_entry(efi_off, *b".          ", ATTR_DIRECTORY, 3, 0);
         volume.inscribe_dir_entry(efi_off + 32, *b"..         ", ATTR_DIRECTORY, 0, 0);
         volume.inscribe_dir_entry(efi_off + 64, *b"BOOT       ", ATTR_DIRECTORY, 4, 0);
 
         // Cluster 4 (/EFI/BOOT): ".", "..", "BOOTX64 EFI" -> cluster 5.
-        let boot_off = (DATA_START_SECTOR + 2) * SECTOR_BYTES;
+        let boot_off = (data_start_sector + 2) * SECTOR_BYTES;
         volume.inscribe_dir_entry(boot_off, *b".          ", ATTR_DIRECTORY, 4, 0);
         volume.inscribe_dir_entry(boot_off + 32, *b"..         ", ATTR_DIRECTORY, 3, 0);
         volume.inscribe_dir_entry(
@@ -430,7 +510,7 @@ impl EspImageSource for Fat32EspImage<'_> {
         );
 
         // Cluster 5..: BOOTX64.EFI payload bytes.
-        let payload_off = (DATA_START_SECTOR + 3) * SECTOR_BYTES;
+        let payload_off = (data_start_sector + 3) * SECTOR_BYTES;
         volume.inscribe_bytes(payload_off, self.bootx64_payload);
 
         Ok(total_bytes)
@@ -475,8 +555,102 @@ impl<'a> Fat32Volume<'a> {
     }
 }
 
+/// Immutable read-only FAT32 BPB inspector used by verification decorators.
+struct Fat32BpbView<'a> {
+    volume: &'a [u8],
+}
+
+impl<'a> Fat32BpbView<'a> {
+    const fn new(volume: &'a [u8]) -> Self {
+        Self { volume }
+    }
+
+    fn is_valid_boot_sector(&self) -> bool {
+        self.volume.len() >= (BACKUP_BOOT_SECTOR + 1) * SECTOR_BYTES
+            && self.volume[510..512] == FAT32_BOOT_SIG
+            && &self.volume[82..90] == b"FAT32   "
+            && self.volume[..SECTOR_BYTES]
+                == self.volume
+                    [BACKUP_BOOT_SECTOR * SECTOR_BYTES..(BACKUP_BOOT_SECTOR + 1) * SECTOR_BYTES]
+    }
+
+    fn reserved_sectors(&self) -> usize {
+        u16::from_le_bytes([self.volume[14], self.volume[15]]) as usize
+    }
+
+    fn num_fats(&self) -> usize {
+        self.volume[16] as usize
+    }
+
+    fn total_sectors(&self) -> usize {
+        u32::from_le_bytes([
+            self.volume[32],
+            self.volume[33],
+            self.volume[34],
+            self.volume[35],
+        ]) as usize
+    }
+
+    fn hidden_sectors(&self) -> usize {
+        u32::from_le_bytes([
+            self.volume[28],
+            self.volume[29],
+            self.volume[30],
+            self.volume[31],
+        ]) as usize
+    }
+
+    fn sectors_per_fat(&self) -> usize {
+        u32::from_le_bytes([
+            self.volume[36],
+            self.volume[37],
+            self.volume[38],
+            self.volume[39],
+        ]) as usize
+    }
+
+    fn data_start_sector(&self) -> Option<usize> {
+        let fat_span = self.num_fats().checked_mul(self.sectors_per_fat())?;
+        self.reserved_sectors().checked_add(fat_span)
+    }
+
+    fn verifies_layout_and_bootx64(&self) -> bool {
+        if !self.is_valid_boot_sector() {
+            return false;
+        }
+        let Some(data_start) = self.data_start_sector() else {
+            return false;
+        };
+        let total_sectors = self.total_sectors();
+        if total_sectors <= data_start + 3 || self.volume.len() < total_sectors * SECTOR_BYTES {
+            return false;
+        }
+        let data_clusters = total_sectors - data_start;
+        let fat_capacity = self
+            .sectors_per_fat()
+            .saturating_mul(FAT32_ENTRIES_PER_SECTOR);
+        if fat_capacity < 2 + data_clusters {
+            return false;
+        }
+        let boot_entry = (data_start + 2) * SECTOR_BYTES + 64;
+        if boot_entry + 32 > self.volume.len() {
+            return false;
+        }
+        let file_size = u32::from_le_bytes([
+            self.volume[boot_entry + 28],
+            self.volume[boot_entry + 29],
+            self.volume[boot_entry + 30],
+            self.volume[boot_entry + 31],
+        ]) as usize;
+        &self.volume[boot_entry..boot_entry + 11] == b"BOOTX64 EFI"
+            && file_size > 0
+            && file_size.div_ceil(SECTOR_BYTES) + 3 <= data_clusters
+    }
+}
+
 /// [`EspImageSource`] decorator verifying the FAT32 boot signature (`0xAA55`), `"FAT32   "`
-/// filesystem tag, and `/EFI/BOOT/BOOTX64.EFI` directory entry after emission.
+/// filesystem tag, backup boot sector match, non-overflowing FAT capacity, and
+/// `/EFI/BOOT/BOOTX64.EFI` directory entry after emission.
 pub struct VerifiedEspImage<S> {
     origin: S,
 }
@@ -496,15 +670,231 @@ impl<S: EspImageSource> EspImageSource for VerifiedEspImage<S> {
 
     fn write_into(&self, dst: &mut [u8]) -> Result<usize, EspImageFault> {
         let written = self.origin.write_into(dst)?;
-        let boot_ok = written >= (DATA_START_SECTOR + 4) * SECTOR_BYTES
-            && dst[510..512] == FAT32_BOOT_SIG
-            && &dst[82..90] == b"FAT32   ";
-        let boot_dir_off = (DATA_START_SECTOR + 2) * SECTOR_BYTES + 64;
-        let efi_entry_ok = &dst[boot_dir_off..boot_dir_off + 11] == b"BOOTX64 EFI";
-        if !boot_ok || !efi_entry_ok {
+        if !Fat32BpbView::new(&dst[..written]).verifies_layout_and_bootx64() {
             return Err(EspImageFault::VerificationFailed);
         }
         Ok(written)
+    }
+}
+
+/// Valid-by-construction non-zero starting LBA for an MBR-partitioned UEFI ESP.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MbrPartitionOffset {
+    start_lba: usize,
+}
+
+impl MbrPartitionOffset {
+    /// Standard 1 MiB-aligned UEFI ESP partition start (`LBA 2048`).
+    #[must_use]
+    pub const fn standard() -> Self {
+        Self {
+            start_lba: DEFAULT_MBR_PART_START_LBA,
+        }
+    }
+
+    /// Compact starting LBA (`LBA 1`) reserved for small `#![no_std]` stack unit tests.
+    #[must_use]
+    pub const fn tight() -> Self {
+        Self { start_lba: 1 }
+    }
+
+    /// Checked constructor rejecting LBA `0` (reserved for the MBR itself).
+    #[must_use]
+    pub const fn checked(start_lba: usize) -> Option<Self> {
+        if start_lba == 0 {
+            None
+        } else {
+            Some(Self { start_lba })
+        }
+    }
+
+    const fn lba(self) -> usize {
+        self.start_lba
+    }
+
+    const fn byte_offset(self) -> usize {
+        self.start_lba * SECTOR_BYTES
+    }
+}
+
+/// [`EspImageSource`] decorator wrapping any FAT32 UEFI ESP partition image inside a
+/// UEFI-bootable MBR disk with Partition #1 marked `0xEF` (EFI System Partition) and
+/// `BPB_HiddSec` synchronized in both primary and backup boot sectors.
+pub struct MbrPartitionedEsp<S> {
+    origin: S,
+    offset: MbrPartitionOffset,
+}
+
+impl<S> MbrPartitionedEsp<S> {
+    /// Primary code-free constructor binding `origin` and a valid non-zero [`MbrPartitionOffset`].
+    #[must_use]
+    pub const fn with_offset(origin: S, offset: MbrPartitionOffset) -> Self {
+        Self { origin, offset }
+    }
+
+    /// Secondary constructor placing the ESP at the standard 1 MiB-aligned LBA (`2048`).
+    #[must_use]
+    pub const fn new(origin: S) -> Self {
+        Self::with_offset(origin, MbrPartitionOffset::standard())
+    }
+
+    /// Secondary constructor placing the ESP immediately after the MBR at LBA `1`
+    /// (for compact `#![no_std]` stack unit tests).
+    #[must_use]
+    pub const fn tight(origin: S) -> Self {
+        Self::with_offset(origin, MbrPartitionOffset::tight())
+    }
+}
+
+impl<S: EspImageSource> EspImageSource for MbrPartitionedEsp<S> {
+    fn image_bytes(&self) -> usize {
+        self.offset.byte_offset() + self.origin.image_bytes()
+    }
+
+    fn write_into(&self, dst: &mut [u8]) -> Result<usize, EspImageFault> {
+        let part_offset = self.offset.byte_offset();
+        let total = self.image_bytes();
+        if dst.len() < total {
+            return Err(EspImageFault::BufferTooSmall);
+        }
+
+        dst[..part_offset].fill(0);
+        let written_part = self.origin.write_into(&mut dst[part_offset..total])?;
+        let part_sectors = written_part / SECTOR_BYTES;
+
+        // Synchronize FAT32 BPB_HiddSec (offset 28..32) in primary and backup boot sectors.
+        let hidden = (self.offset.lba() as u32).to_le_bytes();
+        if written_part >= (BACKUP_BOOT_SECTOR + 1) * SECTOR_BYTES {
+            dst[part_offset + 28..part_offset + 32].copy_from_slice(&hidden);
+            let backup_off = part_offset + BACKUP_BOOT_SECTOR * SECTOR_BYTES;
+            dst[backup_off + 28..backup_off + 32].copy_from_slice(&hidden);
+        }
+
+        // Sector 0: MBR with Partition #1 = UEFI EFI System Partition (type 0xEF).
+        dst[440..444].copy_from_slice(&0xBADC_0501u32.to_le_bytes()); // Disk signature
+        let entry = &mut dst[446..462];
+        entry[0] = 0x00; // Non-legacy-BIOS active flag (standard for UEFI ESP)
+        entry[1..4].copy_from_slice(&[0xFE, 0xFF, 0xFF]); // LBA start CHS sentinel
+        entry[4] = MBR_PART_TYPE_ESP;
+        entry[5..8].copy_from_slice(&[0xFE, 0xFF, 0xFF]); // LBA end CHS sentinel
+        entry[8..12].copy_from_slice(&(self.offset.lba() as u32).to_le_bytes());
+        entry[12..16].copy_from_slice(&(part_sectors as u32).to_le_bytes());
+        dst[510..512].copy_from_slice(&FAT32_BOOT_SIG);
+
+        Ok(part_offset + written_part)
+    }
+}
+
+/// Immutable read-only MBR partition-table inspector used by [`VerifiedMbrDisk`].
+struct MbrBootSectorView<'a> {
+    disk: &'a [u8],
+}
+
+impl<'a> MbrBootSectorView<'a> {
+    const fn new(disk: &'a [u8]) -> Self {
+        Self { disk }
+    }
+
+    fn verifies_esp_partition(&self) -> bool {
+        if self.disk.len() < 2 * SECTOR_BYTES
+            || self.disk[510..512] != FAT32_BOOT_SIG
+            || self.disk[446 + 4] != MBR_PART_TYPE_ESP
+        {
+            return false;
+        }
+        let start_lba = u32::from_le_bytes([
+            self.disk[454],
+            self.disk[455],
+            self.disk[456],
+            self.disk[457],
+        ]) as usize;
+        let part_sectors = u32::from_le_bytes([
+            self.disk[458],
+            self.disk[459],
+            self.disk[460],
+            self.disk[461],
+        ]) as usize;
+        let Some(end_lba) = start_lba.checked_add(part_sectors) else {
+            return false;
+        };
+        if start_lba == 0 || part_sectors == 0 || end_lba * SECTOR_BYTES > self.disk.len() {
+            return false;
+        }
+        let part = &self.disk[start_lba * SECTOR_BYTES..end_lba * SECTOR_BYTES];
+        let bpb = Fat32BpbView::new(part);
+        bpb.verifies_layout_and_bootx64() && bpb.hidden_sectors() == start_lba
+    }
+}
+
+/// [`EspImageSource`] decorator verifying an MBR-partitioned UEFI ESP disk (`0x55AA` MBR
+/// signature, Partition #1 type `0xEF`, in-bounds LBA range, synchronized `BPB_HiddSec`,
+/// and embedded valid FAT32 ESP layout).
+pub struct VerifiedMbrDisk<S> {
+    origin: S,
+}
+
+impl<S> VerifiedMbrDisk<S> {
+    /// Primary code-free constructor.
+    #[must_use]
+    pub const fn new(origin: S) -> Self {
+        Self { origin }
+    }
+}
+
+impl<S: EspImageSource> EspImageSource for VerifiedMbrDisk<S> {
+    fn image_bytes(&self) -> usize {
+        self.origin.image_bytes()
+    }
+
+    fn write_into(&self, dst: &mut [u8]) -> Result<usize, EspImageFault> {
+        let written = self.origin.write_into(dst)?;
+        if !MbrBootSectorView::new(&dst[..written]).verifies_esp_partition() {
+            return Err(EspImageFault::VerificationFailed);
+        }
+        Ok(written)
+    }
+}
+
+/// Canonical bootable `x86_64` UEFI disk envelope composing the full decorator stack:
+/// `VerifiedMbrDisk(MbrPartitionedEsp(VerifiedEspImage(Fat32EspImage)))`.
+pub struct BootableUefiDisk<'a> {
+    inner: VerifiedMbrDisk<MbrPartitionedEsp<VerifiedEspImage<Fat32EspImage<'a>>>>,
+}
+
+impl<'a> BootableUefiDisk<'a> {
+    /// Primary code-free constructor wrapping a pre-composed MBR+FAT32 ESP stack.
+    #[must_use]
+    pub const fn from_inner(
+        inner: VerifiedMbrDisk<MbrPartitionedEsp<VerifiedEspImage<Fat32EspImage<'a>>>>,
+    ) -> Self {
+        Self { inner }
+    }
+
+    /// Secondary constructor for production Classic PC / QEMU `q35` / VirtualBox UEFI disks
+    /// (1 MiB-aligned MBR `0xEF` partition + spec-compliant `>= 65_525`-cluster FAT32 ESP).
+    #[must_use]
+    pub const fn new(bootx64_payload: &'a [u8]) -> Self {
+        Self::from_inner(VerifiedMbrDisk::new(MbrPartitionedEsp::new(
+            VerifiedEspImage::new(Fat32EspImage::new(bootx64_payload)),
+        )))
+    }
+
+    /// Secondary constructor for compact `#![no_std]` stack unit tests.
+    #[must_use]
+    pub const fn compact(bootx64_payload: &'a [u8]) -> Self {
+        Self::from_inner(VerifiedMbrDisk::new(MbrPartitionedEsp::tight(
+            VerifiedEspImage::new(Fat32EspImage::compact(bootx64_payload)),
+        )))
+    }
+}
+
+impl EspImageSource for BootableUefiDisk<'_> {
+    fn image_bytes(&self) -> usize {
+        self.inner.image_bytes()
+    }
+
+    fn write_into(&self, dst: &mut [u8]) -> Result<usize, EspImageFault> {
+        self.inner.write_into(dst)
     }
 }
 
@@ -515,7 +905,7 @@ mod tests {
     #[test]
     fn verified_fat32_esp_image_embeds_bootx64_efi_and_passes_signature_checks() {
         let pe_stub = b"MZ\x90\x00BADGER-X86_64-UEFI-STUB";
-        let image = VerifiedEspImage::new(Fat32EspImage::new(pe_stub));
+        let image = VerifiedEspImage::new(Fat32EspImage::compact(pe_stub));
         let mut buf = [0u8; MIN_ESP_SECTORS * SECTOR_BYTES];
         let written = image.write_into(&mut buf).unwrap();
 
@@ -523,6 +913,68 @@ mod tests {
         assert_eq!(&buf[510..512], &FAT32_BOOT_SIG);
         let payload_off = (DATA_START_SECTOR + 3) * SECTOR_BYTES;
         assert_eq!(&buf[payload_off..payload_off + pe_stub.len()], pe_stub);
+    }
+
+    #[test]
+    fn standard_fat32_geometry_satisfies_uefi_minimum_cluster_count_and_dynamic_fat_sizing() {
+        let geom = Fat32Geometry::standard();
+        // Typical 257 KiB PE32+ BOOTX64.EFI (514 sectors) must never overflow FAT32.
+        let payload_sectors = 514;
+        let clusters = geom.data_clusters(payload_sectors);
+        let fat_sectors = geom.sectors_per_fat(payload_sectors);
+        assert!(clusters >= FAT32_MIN_CLUSTERS);
+        assert!(fat_sectors * FAT32_ENTRIES_PER_SECTOR >= 2 + clusters);
+    }
+
+    #[test]
+    fn verified_mbr_disk_decorator_wraps_esp_with_0xef_partition_and_synced_hidden_sectors() {
+        let pe_stub = b"MZ\x90\x00BADGER-MBR-ESP";
+        let disk = BootableUefiDisk::compact(pe_stub);
+        let mut buf = [0u8; (1 + MIN_ESP_SECTORS) * SECTOR_BYTES];
+        let written = disk.write_into(&mut buf).unwrap();
+
+        assert_eq!(written, (1 + MIN_ESP_SECTORS) * SECTOR_BYTES);
+        assert_eq!(buf[450], MBR_PART_TYPE_ESP);
+        assert_eq!(&buf[510..512], &FAT32_BOOT_SIG);
+        let part_base = SECTOR_BYTES;
+        assert_eq!(&buf[part_base + 28..part_base + 32], &1u32.to_le_bytes());
+        assert_eq!(&buf[part_base + 82..part_base + 90], b"FAT32   ");
+        assert!(MbrPartitionOffset::checked(0).is_none());
+    }
+
+    struct FkCorruptEsp {
+        bytes: usize,
+    }
+
+    impl EspImageSource for FkCorruptEsp {
+        fn image_bytes(&self) -> usize {
+            self.bytes
+        }
+
+        fn write_into(&self, dst: &mut [u8]) -> Result<usize, EspImageFault> {
+            dst[..self.bytes].fill(0xAA);
+            Ok(self.bytes)
+        }
+    }
+
+    #[test]
+    fn verification_decorators_reject_corrupt_fat32_and_mbr_images() {
+        let mut buf = [0u8; (1 + MIN_ESP_SECTORS) * SECTOR_BYTES];
+        let corrupt_fat = VerifiedEspImage::new(FkCorruptEsp {
+            bytes: MIN_ESP_SECTORS * SECTOR_BYTES,
+        });
+        assert_eq!(
+            corrupt_fat.write_into(&mut buf),
+            Err(EspImageFault::VerificationFailed)
+        );
+
+        let corrupt_mbr = VerifiedMbrDisk::new(FkCorruptEsp {
+            bytes: (1 + MIN_ESP_SECTORS) * SECTOR_BYTES,
+        });
+        assert_eq!(
+            corrupt_mbr.write_into(&mut buf),
+            Err(EspImageFault::VerificationFailed)
+        );
     }
 
     #[test]
