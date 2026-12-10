@@ -55,9 +55,12 @@ dependencies = [
 name = "adapter-x86_64"
 version = "0.1.0"
 dependencies = [
+ "badger-abi",
  "badger-compositor",
  "badger-core",
+ "badger-intent",
  "badger-shell",
+ "badger-workspace",
  "badger-x86_64",
 ]
 
@@ -253,6 +256,7 @@ dependencies = [
 name = "badger-x86_64"
 version = "0.1.0"
 dependencies = [
+ "badger-compositor",
  "badger-core",
 ]
 

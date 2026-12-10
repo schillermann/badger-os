@@ -2,8 +2,13 @@
 name = "badger-x86_64"
 version = "0.1.0"
 edition = "2021"
-description = "Pure no_std, forbid(unsafe_code) x86_64 HAL (4-level paging + PCID, IDT, APIC/IOAPIC, VT-d/AMD-Vi IOMMU, UEFI/FAT32 ESP) for Badger OS"
+description = "Pure no_std, forbid(unsafe_code) x86_64 HAL (4-level paging + PCID, IDT, APIC/IOAPIC, ACPI, VT-d/AMD-Vi IOMMU, UEFI GOP/FAT32 ESP) for Badger OS"
 license = "MIT"
 
+[features]
+default = ["gop"]
+gop = ["dep:badger-compositor"]
+
 [dependencies]
+badger-compositor = { path = "../../../services/compositor", optional = true }
 badger-core = { path = "../../core" }

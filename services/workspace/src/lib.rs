@@ -545,7 +545,8 @@ impl Workspace {
         self.len -= 1;
         self.tasks[self.len] = None;
 
-        let was_fullscreen_target = matches!(self.layout, WorkspaceLayout::Fullscreen(id) if id == target);
+        let was_fullscreen_target =
+            matches!(self.layout, WorkspaceLayout::Fullscreen(id) if id == target);
         if was_fullscreen_target {
             self.restore_rail_after_fullscreen();
         }

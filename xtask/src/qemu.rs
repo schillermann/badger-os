@@ -489,9 +489,203 @@ impl<P: ArtifactProfile> Task for QemuSmokeTest<'_, P> {
     }
 }
 
+/// Polymorphic OVMF UEFI firmware path locator for `qemu-system-x86_64` (`q35`).
+pub struct OvmfFirmwareLocator<'a> {
+    candidates: &'a [&'a str],
+}
+
+impl<'a> OvmfFirmwareLocator<'a> {
+    /// Standard Linux distribution paths for OVMF UEFI code images.
+    pub const STANDARD_PATHS: &'static [&'static str] = &[
+        "/usr/share/OVMF/OVMF_CODE.fd",
+        "/usr/share/OVMF/OVMF_CODE_4M.fd",
+        "/usr/share/edk2/ovmf/OVMF_CODE.fd",
+        "/usr/share/qemu/OVMF.fd",
+    ];
+
+    /// Primary code-free constructor.
+    #[must_use]
+    pub const fn new(candidates: &'a [&'a str]) -> Self {
+        Self { candidates }
+    }
+
+    /// Secondary constructor using standard Linux OVMF locations.
+    #[must_use]
+    pub const fn standard() -> Self {
+        Self::new(Self::STANDARD_PATHS)
+    }
+
+    /// Resolves the first existing OVMF firmware image, checking `OVMF_CODE` env first.
+    pub fn locate(&self) -> Result<PathBuf, String> {
+        if let Ok(env_path) = std::env::var("OVMF_CODE") {
+            let path = PathBuf::from(&env_path);
+            if path.exists() {
+                return Ok(path);
+            }
+            return Err(format!(
+                "OVMF_CODE environment variable points to missing file `{env_path}`"
+            ));
+        }
+        for candidate in self.candidates {
+            let path = Path::new(candidate);
+            if path.exists() {
+                return Ok(path.to_path_buf());
+            }
+        }
+        Err(String::from(
+            "OVMF UEFI firmware not found (install `ovmf` or set `OVMF_CODE=/path/to/OVMF_CODE.fd`)",
+        ))
+    }
+}
+
+/// Immutable `qemu-system-x86_64` (`q35` + OVMF + Intel VT-d IOMMU + PCID) command-line builder.
+pub struct QemuX86Args<'a> {
+    ovmf_code: &'a Path,
+    esp_image: &'a Path,
+    display: QemuDisplayMode,
+}
+
+impl<'a> QemuX86Args<'a> {
+    /// Primary code-free constructor.
+    #[must_use]
+    pub const fn new(ovmf_code: &'a Path, esp_image: &'a Path, display: QemuDisplayMode) -> Self {
+        Self {
+            ovmf_code,
+            esp_image,
+            display,
+        }
+    }
+
+    /// Renders the complete `qemu-system-x86_64` argument vector.
+    #[must_use]
+    pub fn as_args(&self) -> Vec<OsString> {
+        let mut pflash = OsString::from("if=pflash,format=raw,readonly=on,file=");
+        pflash.push(self.ovmf_code.as_os_str());
+        let mut esp_drive = OsString::from("if=ide,format=raw,file=");
+        esp_drive.push(self.esp_image.as_os_str());
+
+        let mut args = vec![
+            OsString::from("-machine"),
+            OsString::from("q35,kernel-irqchip=split"),
+            OsString::from("-device"),
+            OsString::from("intel-iommu,intremap=on"),
+            OsString::from("-cpu"),
+            OsString::from("qemu64,+pcid"),
+            OsString::from("-smp"),
+            OsString::from("2"),
+            OsString::from("-m"),
+            OsString::from("512M"),
+            OsString::from("-drive"),
+            pflash,
+            OsString::from("-drive"),
+            esp_drive,
+        ];
+        match self.display {
+            QemuDisplayMode::Graphical => {
+                args.push(OsString::from("-vga"));
+                args.push(OsString::from("std"));
+                args.push(OsString::from("-serial"));
+                args.push(OsString::from("stdio"));
+            }
+            QemuDisplayMode::Headless => {
+                args.push(OsString::from("-nographic"));
+            }
+        }
+        args
+    }
+}
+
+/// Launches the verified UEFI FAT32 ESP image (`badger-uefi-esp.img`) inside
+/// `qemu-system-x86_64` (`q35` + OVMF + Intel VT-d IOMMU).
+pub struct QemuX86Machine<'a, P> {
+    workspace: &'a Path,
+    profile: P,
+    display: QemuDisplayMode,
+}
+
+impl<'a, P> QemuX86Machine<'a, P> {
+    /// Primary code-free constructor.
+    #[must_use]
+    pub const fn with_display(workspace: &'a Path, profile: P, display: QemuDisplayMode) -> Self {
+        Self {
+            workspace,
+            profile,
+            display,
+        }
+    }
+
+    /// Secondary constructor launching graphical UEFI GOP desktop mode (`-vga std`).
+    #[must_use]
+    pub const fn new(workspace: &'a Path, profile: P) -> Self {
+        Self::with_display(workspace, profile, QemuDisplayMode::Graphical)
+    }
+
+    /// Secondary constructor launching ADR-005 headless serial-only mode (`-nographic`).
+    #[must_use]
+    pub const fn headless(workspace: &'a Path, profile: P) -> Self {
+        Self::with_display(workspace, profile, QemuDisplayMode::Headless)
+    }
+}
+
+impl<P: ArtifactProfile> Task for QemuX86Machine<'_, P> {
+    fn perform(&self) -> Result<(), String> {
+        let ovmf = OvmfFirmwareLocator::standard().locate()?;
+        let esp =
+            self.profile
+                .binary_path(self.workspace, "x86_64-unknown-none", "badger-uefi-esp.img");
+        if !esp.exists() {
+            return Err(format!(
+                "missing UEFI ESP image `{}` (run `cargo xtask esp-image` first)",
+                esp.display()
+            ));
+        }
+        let args = QemuX86Args::new(&ovmf, &esp, self.display).as_args();
+        DynamicProcess::new(self.workspace, "qemu-system-x86_64", args).perform()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qemu_x86_args_wire_q35_ovmf_intel_iommu_and_profile_display_mode() {
+        let ovmf = Path::new("/usr/share/OVMF/OVMF_CODE.fd");
+        let esp = Path::new("/workspace/target/x86_64-unknown-none/debug/badger-uefi-esp.img");
+
+        let gui_args: Vec<String> = QemuX86Args::new(ovmf, esp, QemuDisplayMode::Graphical)
+            .as_args()
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(gui_args.contains(&String::from("q35,kernel-irqchip=split")));
+        assert!(gui_args.contains(&String::from("intel-iommu,intremap=on")));
+        assert!(gui_args.contains(&String::from("qemu64,+pcid")));
+        assert!(gui_args.contains(&String::from(
+            "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE.fd"
+        )));
+        assert!(gui_args.contains(&String::from(
+            "if=ide,format=raw,file=/workspace/target/x86_64-unknown-none/debug/badger-uefi-esp.img"
+        )));
+        assert!(gui_args.contains(&String::from("-vga")));
+        assert!(gui_args.contains(&String::from("std")));
+        assert!(!gui_args.contains(&String::from("-nographic")));
+
+        let headless_args: Vec<String> = QemuX86Args::new(ovmf, esp, QemuDisplayMode::Headless)
+            .as_args()
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(headless_args.contains(&String::from("-nographic")));
+        assert!(!headless_args.contains(&String::from("-vga")));
+    }
+
+    #[test]
+    fn ovmf_locator_returns_descriptive_error_when_no_candidates_exist() {
+        let locator = OvmfFirmwareLocator::new(&["/nonexistent/ovmf/OVMF_CODE.fd"]);
+        let err = locator.locate().unwrap_err();
+        assert!(err.contains("OVMF"));
+    }
 
     #[test]
     fn transcript_detects_ready_milestone_only_when_el1_caps_and_ok_are_present() {

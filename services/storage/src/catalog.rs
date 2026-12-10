@@ -35,8 +35,15 @@ pub const CATALOG_FORMAT_VERSION: u16 = 1;
 pub const CATALOG_HEADER_LEN: usize = 12;
 
 /// Maximum encoded byte length for a default 16-record [`ContentCatalog`].
-pub const CATALOG_MAX_ENCODED_BYTES: usize =
-    CATALOG_HEADER_LEN + DEFAULT_MAX_CATALOG_RECORDS * (32 + 1 + 1 + MAX_CONTENT_TITLE_LEN + 1 + MAX_RECORD_TAGS * (1 + MAX_CONTENT_TAG_LEN) + 4);
+pub const CATALOG_MAX_ENCODED_BYTES: usize = CATALOG_HEADER_LEN
+    + DEFAULT_MAX_CATALOG_RECORDS
+        * (32
+            + 1
+            + 1
+            + MAX_CONTENT_TITLE_LEN
+            + 1
+            + MAX_RECORD_TAGS * (1 + MAX_CONTENT_TAG_LEN)
+            + 4);
 
 /// Default capacity of [`RingCatalogLog`].
 pub const DEFAULT_CATALOG_AUDIT_CAP: usize = 32;
@@ -76,7 +83,10 @@ impl fmt::Display for CatalogFault {
             Self::TooManyTags => f.write_str("record exceeds max tag count"),
             Self::CatalogFull => f.write_str("content catalog is full"),
             Self::BufferTooSmall { required, provided } => {
-                write!(f, "catalog buffer too small: need {required}, got {provided}")
+                write!(
+                    f,
+                    "catalog buffer too small: need {required}, got {provided}"
+                )
             }
             Self::CorruptCatalog => f.write_str("corrupt content catalog encoding"),
             Self::ReadOnly => f.write_str("content index is read-only"),
@@ -162,7 +172,11 @@ impl ContentTag {
         let mut bytes = [0u8; MAX_CONTENT_TAG_LEN];
         for (i, &b) in src.iter().enumerate() {
             let lower = b.to_ascii_lowercase();
-            if !(lower.is_ascii_lowercase() || lower.is_ascii_digit() || lower == b'-' || lower == b'_') {
+            if !(lower.is_ascii_lowercase()
+                || lower.is_ascii_digit()
+                || lower == b'-'
+                || lower == b'_')
+            {
                 return Err(CatalogFault::InvalidTag);
             }
             bytes[i] = lower;
@@ -597,7 +611,10 @@ impl<S> RealmContentIndex<S> {
 impl<S: StorageOps> ContentIndex for RealmContentIndex<S> {
     fn load(&mut self) -> Result<ContentCatalog, CatalogFault> {
         let mut buf = [0u8; CATALOG_MAX_ENCODED_BYTES];
-        match self.storage.read_data_entry(&self.data_cap, &self.path, &mut buf) {
+        match self
+            .storage
+            .read_data_entry(&self.data_cap, &self.path, &mut buf)
+        {
             Ok(len) => ContentCatalog::decode(&buf[..len]),
             Err(StorageFault::Archive(ArchiveFault::EntryNotFound)) => Ok(ContentCatalog::empty()),
             Err(err) => Err(CatalogFault::Storage(err)),
@@ -820,8 +837,7 @@ impl<I: ContentIndex, L: AuditSink<CatalogAuditEvent>> ContentIndex for AuditedC
 
     fn upsert(&mut self, record: ContentRecord) -> Result<(), CatalogFault> {
         self.inner.upsert(record)?;
-        self.log
-            .record(CatalogAuditEvent::Upsert(record.hash()));
+        self.log.record(CatalogAuditEvent::Upsert(record.hash()));
         Ok(())
     }
 
@@ -847,8 +863,11 @@ mod tests {
     fn content_catalog_persists_encrypted_in_realm_and_vanishes_on_crypto_shred() {
         let disk = FkRamDisk::<128>::new();
         let store = LogStore::<_, 128, 32, 16, 4>::format(disk, 8).unwrap();
-        let (mut storage, owner) =
-            StorageService::<_, _, 4, 8, 8, 8, 1024, 1600>::bootstrap(store, ChaCha20Poly1305::new(), 77);
+        let (mut storage, owner) = StorageService::<_, _, 4, 8, 8, 8, 1024, 1600>::bootstrap(
+            store,
+            ChaCha20Poly1305::new(),
+            77,
+        );
         let realm = RealmId::new(1).unwrap();
         let app = AppId::new(11).unwrap();
         storage
@@ -883,7 +902,10 @@ mod tests {
             audited.upsert(rec).unwrap();
             let loaded = audited.load().unwrap();
             assert_eq!(loaded.len(), 1);
-            assert_eq!(loaded.get(rec.hash()).unwrap().title().as_str(), "Steuer 2026");
+            assert_eq!(
+                loaded.get(rec.hash()).unwrap().title().as_str(),
+                "Steuer 2026"
+            );
             assert_eq!(audited.inner().cache_hits(), 1);
             assert_eq!(audited.log().total(), 2);
         }

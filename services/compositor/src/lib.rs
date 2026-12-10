@@ -33,8 +33,7 @@ pub use font::{
 };
 pub use layer::{
     CardBody, CommandBarLayer, DesktopCompositor, GradientCanvasLayer, IntentOverlayLayer,
-    RenderLayer, RenderReport, StatusPillLayer, StatusRailLayer, UiTreeLayer,
-    WorkspaceCardsLayer,
+    RenderLayer, RenderReport, StatusPillLayer, StatusRailLayer, UiTreeLayer, WorkspaceCardsLayer,
 };
 pub use scene::{
     DesktopLayoutMetrics, DesktopScene, HitRegion, InputEvent, NavFocus, StatusPillData, UiFrame,

@@ -8,8 +8,11 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod acpi;
 pub mod apic;
 pub mod context;
+#[cfg(feature = "gop")]
+pub mod gop;
 pub mod idt;
 pub mod io;
 pub mod iommu;
@@ -19,12 +22,24 @@ pub mod pte;
 pub mod serial;
 pub mod uefi;
 
+pub use acpi::{
+    AcpiAuditEvent, AcpiBoardTopology, AcpiChecksum, AcpiDiscovery, AcpiFault, AcpiMemory,
+    AcpiSdtHeader, AcpiTableScanner, AuditedAcpi, BoundedAcpiMemory, ChecksumVerifiedAcpi,
+    FkAcpiMemory, IoApicDescriptor, IommuUnit, IrqPolarity, IrqSourceOverride, IrqTriggerMode,
+    DMAR_SIGNATURE, IVRS_SIGNATURE, MADT_SIGNATURE, RSDP_SIGNATURE, RSDP_V1_LEN, RSDP_V2_LEN,
+    SDT_HEADER_LEN, XSDT_SIGNATURE,
+};
 pub use apic::{
     ApicIrqChip, ApicTimer, CountedIrqChip, FkTsc, MonotonicTsc, SafeApicIrqChip, TscSource,
     APIC_MAX_LINES, APIC_MMIO_SPAN, APIC_TIMER_IRQ_LINE, IOAPIC_DEFAULT_PHYS, IRQ_VECTOR_BASE,
     LAPIC_DEFAULT_PHYS,
 };
 pub use context::{CanonicalContextBank, CountedContextBank, X86ContextBank};
+#[cfg(feature = "gop")]
+pub use gop::{
+    BgrSwizzledFramebuffer, ClippedGopFramebuffer, CountedGopFramebuffer, FkGopFramebuffer,
+    GopFault, GopFramebuffer, GopSnapshotHash, SwizzledColor,
+};
 pub use idt::{
     IdtEntry, IdtTable, IdtrDescriptor, PageFaultCode, RingTrapQueue, X86SyscallAbi, X86TrapFrame,
     X86TrapVector, IDT_ENTRIES, IDT_INTERRUPT_GATE, IDT_TRAP_GATE, KERNEL_CS_SELECTOR,
@@ -56,7 +71,7 @@ pub use serial::{
     LSR_THRE, UART_LSR_OFFSET,
 };
 pub use uefi::{
-    EspImageFault, EspImageSource, Fat32EspImage, UefiBootInfo, UefiFramebufferInfo,
-    UefiMemoryKind, UefiMemoryRegion, VerifiedEspImage, DATA_START_SECTOR, FAT32_BOOT_SIG,
-    MIN_ESP_SECTORS, SECTOR_BYTES,
+    EspImageFault, EspImageSource, Fat32EspImage, GopPixelFormat, UefiBootInfo,
+    UefiFramebufferInfo, UefiMemoryKind, UefiMemoryRegion, VerifiedEspImage, DATA_START_SECTOR,
+    FAT32_BOOT_SIG, MIN_ESP_SECTORS, SECTOR_BYTES,
 };

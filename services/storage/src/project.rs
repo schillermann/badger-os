@@ -8,7 +8,9 @@ use core::num::NonZeroU64;
 use badger_store::ContentHash;
 
 use crate::path::{AppId, PathFault, RealmId, ScopedPath, MAX_PATH_LEN};
-use crate::tree::{AuditSink, ContentVault, EntryKind, EntryName, PathTree, RingAuditLog, TreeEntry, TreeFault};
+use crate::tree::{
+    AuditSink, ContentVault, EntryKind, EntryName, PathTree, RingAuditLog, TreeEntry, TreeFault,
+};
 
 /// Maximum directory nesting depth inside a project path-tree (`8`).
 pub const MAX_PROJECT_DEPTH: usize = 8;
@@ -303,7 +305,10 @@ impl fmt::Display for ProjectFault {
             Self::ReadOnly => f.write_str("write denied on ReadOnly project capability"),
             Self::ScopeDenied => f.write_str("operation denied outside subtree portal scope"),
             Self::BufferTooSmall { required, provided } => {
-                write!(f, "project buffer too small: need {required}, got {provided}")
+                write!(
+                    f,
+                    "project buffer too small: need {required}, got {provided}"
+                )
             }
             Self::RevokedOrNotFound(id) => write!(f, "{id} portal is revoked or not found"),
             Self::StaleGeneration => f.write_str("stale project capability generation"),
@@ -1068,8 +1073,7 @@ impl<P: ProjectTreePortal, S: AuditSink<ProjectAuditEvent>> ProjectTreePortal
 
     fn checkout(&mut self, snapshot_root: ContentHash) -> Result<(), ProjectFault> {
         self.inner.checkout(snapshot_root)?;
-        self.sink
-            .record(ProjectAuditEvent::Checkout(snapshot_root));
+        self.sink.record(ProjectAuditEvent::Checkout(snapshot_root));
         Ok(())
     }
 }
@@ -1249,7 +1253,11 @@ mod tests {
             .write_file(&p_cargo, EntryKind::Blob, b"[package]\nname = \"demo\"\n")
             .unwrap();
         portal
-            .write_file(&p_main, EntryKind::Blob, b"fn main() { println!(\"v1\"); }\n")
+            .write_file(
+                &p_main,
+                EntryKind::Blob,
+                b"fn main() { println!(\"v1\"); }\n",
+            )
             .unwrap();
         portal
             .write_file(&p_git_head, EntryKind::Blob, b"ref: refs/heads/main\n")
@@ -1261,7 +1269,11 @@ mod tests {
 
         // Mutate src/main.rs -> new root, Cargo.toml & .git/HEAD stay deduplicated
         portal
-            .write_file(&p_main, EntryKind::Blob, b"fn main() { println!(\"v2\"); }\n")
+            .write_file(
+                &p_main,
+                EntryKind::Blob,
+                b"fn main() { println!(\"v2\"); }\n",
+            )
             .unwrap();
         let snap_v2 = portal.snapshot().unwrap();
         assert_ne!(snap_v1.root_tree(), snap_v2.root_tree());
@@ -1324,7 +1336,11 @@ mod tests {
 
             // Write inside src/ works; snapshot/checkout outside scope is denied
             audited
-                .write_file(&ScopedPath::parse("mod.rs").unwrap(), EntryKind::Blob, b"pub mod a;")
+                .write_file(
+                    &ScopedPath::parse("mod.rs").unwrap(),
+                    EntryKind::Blob,
+                    b"pub mod a;",
+                )
                 .unwrap();
             assert_eq!(audited.snapshot(), Err(ProjectFault::ScopeDenied));
             assert_eq!(audited.sink().total(), 2);
@@ -1335,7 +1351,11 @@ mod tests {
             let mut ro_portal =
                 CapabilityGatedProjectPortal::new(&mut raw_portal, &registry, ro_cap, pid);
             assert_eq!(
-                ro_portal.write_file(&ScopedPath::parse("Cargo.toml").unwrap(), EntryKind::Blob, b"x"),
+                ro_portal.write_file(
+                    &ScopedPath::parse("Cargo.toml").unwrap(),
+                    EntryKind::Blob,
+                    b"x"
+                ),
                 Err(ProjectFault::ReadOnly)
             );
         }

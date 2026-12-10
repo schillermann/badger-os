@@ -6,10 +6,10 @@ use std::process::ExitCode;
 use crate::cargo::{
     ArtifactProfile, DebugProfile, HostSuite, KernelCompilation, LinuxDesktop, LinuxShell,
     LinuxSimulation, QualityGate, ReleaseProfile, RiscvKernelCompilation, UefiEspImageTask,
-    WatchedBuild, WatchedRiscvBuild, WatchedX86Build, WorkspaceCheck,
+    VirtualBoxImageTask, WatchedBuild, WatchedRiscvBuild, WatchedX86Build, WorkspaceCheck,
 };
 use crate::policy::WorkspacePolicyAudit;
-use crate::qemu::{QemuMachine, QemuRiscvMachine, QemuSmokeTest};
+use crate::qemu::{QemuMachine, QemuRiscvMachine, QemuSmokeTest, QemuX86Machine};
 use crate::task::{AnnouncedTask, Sequence, Task, TimedTask};
 
 const MANUAL_TEXT: &str = "\
@@ -23,10 +23,14 @@ SUBCOMMANDS:
     build-headless Compile `adapter-aarch64` [profile-headless] for `aarch64-unknown-none`
     build-riscv64 Compile `adapter-riscv64` for `riscv64gc-unknown-none-elf`
     build-x86_64  Compile `adapter-x86_64` [profile-desktop] for `x86_64-unknown-none`
+    build-x86_64-headless Compile `adapter-x86_64` [profile-headless] for `x86_64-unknown-none`
     esp-image     Generate a verified UEFI FAT32 ESP disk image (`badger-uefi-esp.img`) for VirtualBox/QEMU x86_64
+    vbox-image    Export a verified VirtualBox VDI 1.1 UEFI disk image (`badger-uefi-esp.vdi`)
     run           Build `adapter-aarch64` [profile-headless] and boot interactive UART shell in QEMU
     run-gui       Build `adapter-aarch64` [profile-desktop] and boot graphical desktop in QEMU (`virtio-gpu` + `virtio-input`)
     run-riscv64   Build `adapter-riscv64` and boot it inside QEMU (`virt`, RV64GC/OpenSBI)
+    run-x86_64    Build `adapter-x86_64` [profile-desktop], generate ESP image & boot QEMU `q35` + OVMF graphical GOP
+    run-x86_64-headless Build `adapter-x86_64` [profile-headless], generate ESP image & boot QEMU `q35` + OVMF serial-only
     sim           Run `badger-core` natively on Linux via `adapter-linux-sim`
     shell         Launch the interactive Badger OS shell natively on Linux via `adapter-linux-sim`
     desktop       Launch the keyboard-first Classic PC desktop prototype (`badger-desktop-shell`)
@@ -149,11 +153,42 @@ impl<'a> CliTask<'a> {
             "build-headless" => WatchedBuild::headless(self.workspace, profile).perform(),
             "build-riscv64" => WatchedRiscvBuild::new(self.workspace, profile).perform(),
             "build-x86_64" => WatchedX86Build::new(self.workspace, profile).perform(),
+            "build-x86_64-headless" => WatchedX86Build::headless(self.workspace, profile).perform(),
             "esp-image" => TimedTask::new(
                 "UEFI FAT32 ESP image",
                 AnnouncedTask::new(
                     "Synthesizing verified UEFI FAT32 ESP image for Classic PC / VirtualBox / QEMU x86_64",
                     UefiEspImageTask::new(self.workspace, profile),
+                ),
+            )
+            .perform(),
+            "vbox-image" => TimedTask::new(
+                "VirtualBox UEFI VDI image",
+                AnnouncedTask::new(
+                    "Exporting verified VirtualBox VDI 1.1 UEFI disk image",
+                    VirtualBoxImageTask::new(self.workspace, profile),
+                ),
+            )
+            .perform(),
+            "run-x86_64" => Sequence::new(
+                WatchedX86Build::new(self.workspace, profile),
+                Sequence::new(
+                    UefiEspImageTask::new(self.workspace, profile),
+                    AnnouncedTask::new(
+                        "Booting Badger OS x86_64 [profile-desktop] in QEMU q35 + OVMF (UEFI GOP)",
+                        QemuX86Machine::new(self.workspace, profile),
+                    ),
+                ),
+            )
+            .perform(),
+            "run-x86_64-headless" => Sequence::new(
+                WatchedX86Build::headless(self.workspace, profile),
+                Sequence::new(
+                    UefiEspImageTask::new(self.workspace, profile),
+                    AnnouncedTask::new(
+                        "Booting Badger OS x86_64 [profile-headless] in QEMU q35 + OVMF (serial-only)",
+                        QemuX86Machine::headless(self.workspace, profile),
+                    ),
                 ),
             )
             .perform(),
@@ -316,6 +351,8 @@ mod tests {
         let text = String::from_utf8(captured).unwrap();
         assert!(text.contains("cargo xtask <SUBCOMMAND> [--release]"));
         assert!(text.contains("shell"));
+        assert!(text.contains("run-x86_64"));
+        assert!(text.contains("vbox-image"));
     }
 
     #[test]

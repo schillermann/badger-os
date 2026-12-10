@@ -70,10 +70,16 @@ impl fmt::Display for ProfileFault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::BufferTooSmall { required, provided } => {
-                write!(f, "profile buffer too small: need {required}, got {provided}")
+                write!(
+                    f,
+                    "profile buffer too small: need {required}, got {provided}"
+                )
             }
             Self::InvalidLength { expected, actual } => {
-                write!(f, "invalid profile length: expected {expected}, got {actual}")
+                write!(
+                    f,
+                    "invalid profile length: expected {expected}, got {actual}"
+                )
             }
             Self::InvalidMagic => f.write_str("invalid UserIntentProfile magic header"),
             Self::UnsupportedVersion(v) => write!(f, "unsupported profile format version {v}"),
@@ -279,7 +285,10 @@ impl<S> RealmProfileVault<S> {
 impl<S: StorageOps> ProfileVault for RealmProfileVault<S> {
     fn load(&mut self) -> Result<Option<UserIntentProfile>, ProfileFault> {
         let mut buf = [0u8; PROFILE_MAX_ENCODED_BYTES];
-        match self.storage.read_data_entry(&self.data_cap, &self.path, &mut buf) {
+        match self
+            .storage
+            .read_data_entry(&self.data_cap, &self.path, &mut buf)
+        {
             Ok(len) => UserIntentProfile::decode(&buf[..len]).map(Some),
             Err(StorageFault::Archive(ArchiveFault::EntryNotFound)) => Ok(None),
             Err(err) => Err(ProfileFault::Storage(err)),
@@ -452,7 +461,10 @@ pub enum ProfileAuditEvent {
     /// Profile was loaded (`found = false` indicates a cold start).
     Loaded { found: bool, selections: u32 },
     /// Profile snapshot was saved.
-    Saved { selections: u32, associations: usize },
+    Saved {
+        selections: u32,
+        associations: usize,
+    },
     /// Profile snapshot was erased.
     Erased,
     /// A vault operation failed or was denied by policy.

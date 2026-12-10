@@ -7,13 +7,22 @@ license = "MIT"
 
 [features]
 default = ["profile-desktop"]
-profile-desktop = ["dep:badger-compositor"]
+profile-desktop = [
+    "dep:badger-abi",
+    "dep:badger-compositor",
+    "dep:badger-intent",
+    "dep:badger-workspace",
+    "badger-x86_64/gop",
+]
 profile-headless = ["dep:badger-shell"]
 
 [dependencies]
+badger-abi = { path = "../../../abi", optional = true }
 badger-core = { path = "../../core" }
-badger-x86_64 = { path = "../x86_64-hal" }
+badger-x86_64 = { path = "../x86_64-hal", default-features = false }
 badger-compositor = { path = "../../../services/compositor", optional = true }
+badger-intent = { path = "../../../services/intent", optional = true }
+badger-workspace = { path = "../../../services/workspace", optional = true }
 badger-shell = { path = "../../../apps/shell", optional = true }
 
 [[bin]]

@@ -218,7 +218,12 @@ impl<const MAX_ENTRIES: usize, const MAX_BYTES: usize> ContainerArchive<MAX_ENTR
         self.entries[..self.entry_count]
             .iter()
             .flatten()
-            .map(|slot| (slot.path, &self.payload[slot.offset..slot.offset + slot.len]))
+            .map(|slot| {
+                (
+                    slot.path,
+                    &self.payload[slot.offset..slot.offset + slot.len],
+                )
+            })
     }
 
     /// Writes all stored entry paths into `out` and returns the count written.

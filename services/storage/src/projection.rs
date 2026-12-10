@@ -88,7 +88,10 @@ impl fmt::Display for ProjectionFault {
             Self::CorruptZip => f.write_str("corrupt or unsupported ZIP archive"),
             Self::ChecksumMismatch => f.write_str("ZIP CRC-32 checksum mismatch"),
             Self::BufferTooSmall { required, provided } => {
-                write!(f, "projection buffer too small: need {required}, got {provided}")
+                write!(
+                    f,
+                    "projection buffer too small: need {required}, got {provided}"
+                )
             }
             Self::CapacityExceeded => f.write_str("projection entry capacity exceeded"),
             Self::Fat32Incompatible => f.write_str("path is incompatible with FAT32/USB volumes"),
@@ -793,7 +796,8 @@ impl<S: ProjectionSink, L: AuditSink<ProjectionAuditEvent>> ProjectionSink
         data: &[u8],
     ) -> Result<(), ProjectionFault> {
         self.inner.accept(path, kind, data)?;
-        self.log.record(ProjectionAuditEvent::new(*path, data.len()));
+        self.log
+            .record(ProjectionAuditEvent::new(*path, data.len()));
         Ok(())
     }
 
@@ -950,7 +954,8 @@ mod tests {
         let mut zip_buf = [0u8; 2048];
         let zip_len = {
             let zip_sink = ZipProjectionSink::<8>::new(&mut zip_buf);
-            let mut filtered = PrefixFilteringSink::new(zip_sink, ".git", PrefixFilterMode::Exclude);
+            let mut filtered =
+                PrefixFilteringSink::new(zip_sink, ".git", PrefixFilterMode::Exclude);
             PortalProjectionSource::<_, 16, 512>::new(&mut src_portal)
                 .drive(&mut filtered)
                 .unwrap();
@@ -998,7 +1003,8 @@ mod tests {
     #[test]
     fn fat32_and_archive_projections_enforce_portability_and_budgets() {
         let mut fk_vol = FkVolume::<8, 256>::new();
-        let mut guarded = MaxSizeBoundedSink::new(Fat32SafeProjectionSink::new(&mut fk_vol), 4, 256);
+        let mut guarded =
+            MaxSizeBoundedSink::new(Fat32SafeProjectionSink::new(&mut fk_vol), 4, 256);
 
         // Reserved DOS/FAT32 device name rejected
         assert_eq!(

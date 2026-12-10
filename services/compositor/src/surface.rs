@@ -28,12 +28,7 @@ impl Color {
     /// Alpha-enabled ARGB color.
     #[must_use]
     pub const fn argb(a: u8, r: u8, g: u8, b: u8) -> Self {
-        Self(
-            ((a as u32) << 24)
-                | ((r as u32) << 16)
-                | ((g as u32) << 8)
-                | (b as u32),
-        )
+        Self(((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32))
     }
 
     /// Raw `0xAARRGGBB` word.

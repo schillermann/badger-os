@@ -12,6 +12,7 @@ use badger_core::{
     KernelIntent, Mmu, PacSupport, Platform, PlatformFault, PrioritizedEventSource, Scribe, Timer,
 };
 
+use crate::acpi::AcpiBoardTopology;
 use crate::iommu::{IommuVendor, X86Iommu};
 
 /// Hardware-blind x86_64 Ring-0 CPU idle/IRQ-window control contract (`<= 2` methods).
@@ -102,6 +103,21 @@ impl<C> X86_64Cpu<C> {
     #[must_use]
     pub const fn classic_pc_amdvi(control: C) -> Self {
         Self::new(control, 12, Some(IommuVendor::AmdVi))
+    }
+
+    /// Secondary constructor deriving silicon IOMMU capabilities directly from a discovered
+    /// [`AcpiBoardTopology`].
+    #[must_use]
+    pub const fn from_acpi_topology<
+        const MAX_IOAPICS: usize,
+        const MAX_OVERRIDES: usize,
+        const MAX_IOMMUS: usize,
+    >(
+        control: C,
+        pcid_bits: u8,
+        topology: &AcpiBoardTopology<MAX_IOAPICS, MAX_OVERRIDES, MAX_IOMMUS>,
+    ) -> Self {
+        Self::new(control, pcid_bits, topology.iommu_vendor())
     }
 
     /// Reports x86_64 Long-Mode architecture and capabilities onto `console`.

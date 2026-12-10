@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use badger_x86_64::{EspImageSource, Fat32EspImage, VerifiedEspImage};
+use badger_x86_64::{EspImageFault, EspImageSource, Fat32EspImage, VerifiedEspImage, SECTOR_BYTES};
 
 use crate::policy::WorkspacePolicyAudit;
 use crate::task::{AnnouncedTask, DynamicProcess, Sequence, StaticProcess, Task, TimedTask};
@@ -733,6 +733,13 @@ impl<'a, P> X86KernelCompilation<'a, P, DesktopDeviceProfile> {
     }
 }
 
+impl<'a, P> X86KernelCompilation<'a, P, HeadlessDeviceProfile> {
+    /// Secondary constructor targeting the ADR-005 headless serial-only profile (`profile-headless`).
+    pub const fn headless(workspace: &'a Path, profile: P) -> Self {
+        Self::with_device(workspace, profile, HeadlessDeviceProfile::new())
+    }
+}
+
 impl<P: ArtifactProfile, D: DeviceProfile> Task for X86KernelCompilation<'_, P, D> {
     fn perform(&self) -> Result<(), String> {
         let args = [
@@ -777,9 +784,73 @@ impl<'a, P> WatchedX86Build<'a, P, DesktopDeviceProfile> {
     }
 }
 
+impl<'a, P> WatchedX86Build<'a, P, HeadlessDeviceProfile> {
+    /// Secondary constructor wrapping headless `X86KernelCompilation` in timing and announcements.
+    pub const fn headless(workspace: &'a Path, profile: P) -> Self {
+        Self::from_inner(TimedTask::new(
+            "adapter-x86_64 headless build",
+            AnnouncedTask::new(
+                "Compiling adapter-x86_64 [profile-headless] (x86_64-unknown-none)",
+                X86KernelCompilation::headless(workspace, profile),
+            ),
+        ))
+    }
+}
+
 impl<P: ArtifactProfile, D: DeviceProfile> Task for WatchedX86Build<'_, P, D> {
     fn perform(&self) -> Result<(), String> {
         self.inner.perform()
+    }
+}
+
+/// Encapsulated UEFI `BOOTX64.EFI` payload loader & disk image emitter shared by
+/// [`UefiEspImageTask`] and [`VirtualBoxImageTask`].
+struct UefiDiskEmitter<'a, P> {
+    workspace: &'a Path,
+    profile: P,
+}
+
+impl<'a, P> UefiDiskEmitter<'a, P> {
+    const fn new(workspace: &'a Path, profile: P) -> Self {
+        Self { workspace, profile }
+    }
+}
+
+impl<P: ArtifactProfile> UefiDiskEmitter<'_, P> {
+    fn load_bootx64_payload(&self) -> Vec<u8> {
+        let kernel_path =
+            self.profile
+                .binary_path(self.workspace, "x86_64-unknown-none", "adapter-x86_64");
+        match fs::read(&kernel_path) {
+            Ok(bytes) if !bytes.is_empty() => bytes,
+            _ => b"MZ\x90\x00BADGER-OS-X86_64-UEFI-ESP-STUB".to_vec(),
+        }
+    }
+
+    fn emit<S: EspImageSource>(
+        &self,
+        source: &S,
+        file_name: &str,
+        label: &str,
+    ) -> Result<(), String> {
+        let mut buf = vec![0u8; source.image_bytes()];
+        let written = source
+            .write_into(&mut buf)
+            .map_err(|fault| format!("{label} synthesis failed: {fault}"))?;
+        let out_path = self
+            .profile
+            .binary_path(self.workspace, "x86_64-unknown-none", file_name);
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("failed to create output dir for {file_name}: {err}"))?;
+        }
+        fs::write(&out_path, &buf[..written])
+            .map_err(|err| format!("failed to write {file_name}: {err}"))?;
+        println!(
+            "[xtask] wrote verified {label} ({written} bytes) -> {}",
+            out_path.display()
+        );
+        Ok(())
     }
 }
 
@@ -797,34 +868,135 @@ impl<'a, P> UefiEspImageTask<'a, P> {
     }
 }
 
-impl<P: ArtifactProfile> Task for UefiEspImageTask<'_, P> {
+impl<P: ArtifactProfile + Copy> Task for UefiEspImageTask<'_, P> {
     fn perform(&self) -> Result<(), String> {
-        let kernel_path =
-            self.profile
-                .binary_path(self.workspace, "x86_64-unknown-none", "adapter-x86_64");
-        let payload = match fs::read(&kernel_path) {
-            Ok(bytes) if !bytes.is_empty() => bytes,
-            _ => b"MZ\x90\x00BADGER-OS-X86_64-UEFI-ESP-STUB".to_vec(),
-        };
+        let emitter = UefiDiskEmitter::new(self.workspace, self.profile);
+        let payload = emitter.load_bootx64_payload();
         let image = VerifiedEspImage::new(Fat32EspImage::new(&payload));
-        let mut buf = vec![0u8; image.image_bytes()];
-        let written = image
-            .write_into(&mut buf)
-            .map_err(|fault| format!("UEFI FAT32 ESP synthesis failed: {fault}"))?;
-        let out_path =
-            self.profile
-                .binary_path(self.workspace, "x86_64-unknown-none", "badger-uefi-esp.img");
-        if let Some(parent) = out_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|err| format!("failed to create ESP output dir: {err}"))?;
+        emitter.emit(&image, "badger-uefi-esp.img", "UEFI FAT32 ESP image")
+    }
+}
+
+/// [`EspImageSource`] decorator wrapping any verified FAT32 UEFI ESP image in a VirtualBox
+/// VDI 1.1 static (fixed) disk image container (`.vdi`) with zero external tool dependencies.
+pub struct VirtualBoxVdiImage<S> {
+    origin: S,
+}
+
+impl<S> VirtualBoxVdiImage<S> {
+    /// VirtualBox VDI 1.1 binary magic signature (`0xBEDA107F`).
+    pub const VDI_SIGNATURE: u32 = 0xBEDA_107F;
+    /// VirtualBox VDI format version 1.1 (`0x0001_0001`).
+    pub const VDI_VERSION_1_1: u32 = 0x0001_0001;
+    /// VirtualBox static/fixed disk image type discriminator.
+    pub const VDI_TYPE_FIXED: u32 = 2;
+    /// Standard VDI block size (1 MiB).
+    const VDI_BLOCK_BYTES: usize = 1024 * 1024;
+    /// VDI 1.1 header region size (512 bytes, block map starts immediately after).
+    const VDI_HEADER_REGION: usize = 512;
+
+    /// Primary code-free constructor.
+    #[must_use]
+    pub const fn new(origin: S) -> Self {
+        Self { origin }
+    }
+
+    /// Borrows the wrapped [`EspImageSource`].
+    #[must_use]
+    pub const fn inner(&self) -> &S {
+        &self.origin
+    }
+}
+
+impl<S: EspImageSource> VirtualBoxVdiImage<S> {
+    fn block_count(&self) -> usize {
+        self.origin
+            .image_bytes()
+            .div_ceil(Self::VDI_BLOCK_BYTES)
+            .max(1)
+    }
+
+    fn block_map_bytes(&self) -> usize {
+        let raw = self.block_count() * 4;
+        raw.div_ceil(SECTOR_BYTES) * SECTOR_BYTES
+    }
+
+    /// Byte offset inside the `.vdi` file where the embedded FAT32 ESP begins.
+    #[must_use]
+    pub fn data_offset(&self) -> usize {
+        Self::VDI_HEADER_REGION + self.block_map_bytes()
+    }
+}
+
+impl<S: EspImageSource> EspImageSource for VirtualBoxVdiImage<S> {
+    fn image_bytes(&self) -> usize {
+        self.data_offset() + self.origin.image_bytes()
+    }
+
+    fn write_into(&self, dst: &mut [u8]) -> Result<usize, EspImageFault> {
+        let total = self.image_bytes();
+        if dst.len() < total {
+            return Err(EspImageFault::BufferTooSmall);
         }
-        fs::write(&out_path, &buf[..written])
-            .map_err(|err| format!("failed to write UEFI ESP image: {err}"))?;
-        println!(
-            "[xtask] wrote verified UEFI FAT32 ESP image ({written} bytes) -> {}",
-            out_path.display()
-        );
-        Ok(())
+        let disk_bytes = self.origin.image_bytes();
+        let blocks = self.block_count() as u32;
+        let offset_blocks = Self::VDI_HEADER_REGION as u32;
+        let offset_data = self.data_offset();
+
+        dst[..offset_data].fill(0);
+        let banner = b"<<< Oracle VM VirtualBox Disk Image >>>\n";
+        dst[0..banner.len()].copy_from_slice(banner);
+        dst[64..68].copy_from_slice(&Self::VDI_SIGNATURE.to_le_bytes());
+        dst[68..72].copy_from_slice(&Self::VDI_VERSION_1_1.to_le_bytes());
+        dst[72..76].copy_from_slice(&400u32.to_le_bytes()); // VDI 1.1 header size
+        dst[76..80].copy_from_slice(&Self::VDI_TYPE_FIXED.to_le_bytes());
+        let desc = b"Badger OS x86_64 UEFI ESP";
+        dst[84..84 + desc.len()].copy_from_slice(desc);
+        dst[340..344].copy_from_slice(&offset_blocks.to_le_bytes());
+        dst[344..348].copy_from_slice(&(offset_data as u32).to_le_bytes());
+        dst[360..364].copy_from_slice(&(SECTOR_BYTES as u32).to_le_bytes());
+        dst[368..376].copy_from_slice(&(disk_bytes as u64).to_le_bytes());
+        dst[376..380].copy_from_slice(&(Self::VDI_BLOCK_BYTES as u32).to_le_bytes());
+        dst[384..388].copy_from_slice(&blocks.to_le_bytes());
+        dst[388..392].copy_from_slice(&blocks.to_le_bytes());
+        // Deterministic Badger OS VDI UUID.
+        dst[392..408].copy_from_slice(&[
+            0xBA, 0xD6, 0xE2, 0x05, 0x86, 0x64, 0x4E, 0xF1, 0x8B, 0xAD, 0x6E, 0x20, 0x55, 0x45,
+            0x46, 0x49,
+        ]);
+
+        // Linear identity block map for fixed VDI image.
+        for idx in 0..blocks {
+            let off = Self::VDI_HEADER_REGION + (idx as usize) * 4;
+            dst[off..off + 4].copy_from_slice(&idx.to_le_bytes());
+        }
+
+        let payload_written = self.origin.write_into(&mut dst[offset_data..])?;
+        Ok(offset_data + payload_written)
+    }
+}
+
+/// Exports a verified VirtualBox `.vdi` UEFI disk image (`badger-uefi-esp.vdi`) wrapping
+/// the verified FAT32 ESP image for direct VirtualBox VM attachment.
+pub struct VirtualBoxImageTask<'a, P> {
+    workspace: &'a Path,
+    profile: P,
+}
+
+impl<'a, P> VirtualBoxImageTask<'a, P> {
+    /// Primary code-free constructor.
+    #[must_use]
+    pub const fn new(workspace: &'a Path, profile: P) -> Self {
+        Self { workspace, profile }
+    }
+}
+
+impl<P: ArtifactProfile + Copy> Task for VirtualBoxImageTask<'_, P> {
+    fn perform(&self) -> Result<(), String> {
+        let emitter = UefiDiskEmitter::new(self.workspace, self.profile);
+        let payload = emitter.load_bootx64_payload();
+        let vdi = VirtualBoxVdiImage::new(VerifiedEspImage::new(Fat32EspImage::new(&payload)));
+        emitter.emit(&vdi, "badger-uefi-esp.vdi", "VirtualBox UEFI VDI image")
     }
 }
 
@@ -1101,5 +1273,31 @@ mod tests {
             DebugProfile::new().binary_path(root, "riscv64gc-unknown-none-elf", "adapter-riscv64"),
             PathBuf::from("/workspace/target/riscv64gc-unknown-none-elf/debug/adapter-riscv64")
         );
+    }
+
+    #[test]
+    fn virtualbox_vdi_decorator_wraps_verified_fat32_esp_with_valid_vdi11_header() {
+        let pe_stub = b"MZ\x90\x00BADGER-VBOX-UEFI";
+        let vdi = VirtualBoxVdiImage::new(VerifiedEspImage::new(Fat32EspImage::new(pe_stub)));
+        let mut buf = vec![0u8; vdi.image_bytes()];
+        let written = vdi.write_into(&mut buf).unwrap();
+
+        assert_eq!(written, buf.len());
+        assert!(buf.starts_with(b"<<< Oracle VM VirtualBox Disk Image >>>\n"));
+        assert_eq!(
+            u32::from_le_bytes(buf[64..68].try_into().unwrap()),
+            VirtualBoxVdiImage::<Fat32EspImage<'_>>::VDI_SIGNATURE
+        );
+        assert_eq!(
+            u32::from_le_bytes(buf[68..72].try_into().unwrap()),
+            VirtualBoxVdiImage::<Fat32EspImage<'_>>::VDI_VERSION_1_1
+        );
+        assert_eq!(
+            u32::from_le_bytes(buf[76..80].try_into().unwrap()),
+            VirtualBoxVdiImage::<Fat32EspImage<'_>>::VDI_TYPE_FIXED
+        );
+        let data_off = vdi.data_offset();
+        assert_eq!(&buf[data_off + 510..data_off + 512], &[0x55, 0xAA]);
+        assert_eq!(&buf[data_off + 82..data_off + 90], b"FAT32   ");
     }
 }

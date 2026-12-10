@@ -436,12 +436,12 @@ impl<const MAX_ENTRIES: usize> PathTree<MAX_ENTRIES> {
             if cursor + name_len + 32 > raw.len() {
                 return Err(TreeFault::CorruptTree);
             }
-            let name_str =
-                core::str::from_utf8(&raw[cursor..cursor + name_len]).map_err(|_| TreeFault::CorruptTree)?;
+            let name_str = core::str::from_utf8(&raw[cursor..cursor + name_len])
+                .map_err(|_| TreeFault::CorruptTree)?;
             let name = EntryName::parse(name_str)?;
             cursor += name_len;
-            let hash = ContentHash::from_slice(&raw[cursor..cursor + 32])
-                .ok_or(TreeFault::CorruptTree)?;
+            let hash =
+                ContentHash::from_slice(&raw[cursor..cursor + 32]).ok_or(TreeFault::CorruptTree)?;
             cursor += 32;
 
             let entry = TreeEntry::new(name, kind, hash);
@@ -848,12 +848,7 @@ impl<const CAP: usize, const OBJ_BYTES: usize> FkContentVault<CAP, OBJ_BYTES> {
             });
         }
         let hash = ContentHash::of(data);
-        if self
-            .objects
-            .iter()
-            .flatten()
-            .any(|obj| obj.hash == hash)
-        {
+        if self.objects.iter().flatten().any(|obj| obj.hash == hash) {
             return Ok(hash);
         }
         let slot = self
@@ -1319,9 +1314,7 @@ impl<V, S> AuditedContentVault<V, S> {
     }
 }
 
-impl<V: ContentVault, S: AuditSink<ContentAuditEvent>> ContentVault
-    for AuditedContentVault<V, S>
-{
+impl<V: ContentVault, S: AuditSink<ContentAuditEvent>> ContentVault for AuditedContentVault<V, S> {
     fn put_blob(&mut self, data: &[u8]) -> Result<ContentHash, TreeFault> {
         let h = self.inner.put_blob(data)?;
         self.sink.record(ContentAuditEvent::PutBlob(h));

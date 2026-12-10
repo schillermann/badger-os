@@ -91,9 +91,9 @@ fn read_key(stdin: &mut impl Read) -> Option<KeyEvent> {
     }
     let byte = first[0];
     match byte {
-        0x00 => Some(KeyEvent::ToggleIntent),  // Ctrl+Space
-        0x01 => Some(KeyEvent::JumpAttention), // Ctrl+A
-        0x03 | 0x11 => Some(KeyEvent::Quit),   // Ctrl+C / Ctrl+Q
+        0x00 => Some(KeyEvent::ToggleIntent),     // Ctrl+Space
+        0x01 => Some(KeyEvent::JumpAttention),    // Ctrl+A
+        0x03 | 0x11 => Some(KeyEvent::Quit),      // Ctrl+C / Ctrl+Q
         0x06 => Some(KeyEvent::ToggleFullscreen), // Ctrl+F
         0x08 | 0x7F => Some(KeyEvent::Backspace),
         0x0A | 0x0D => Some(KeyEvent::Enter),

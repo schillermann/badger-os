@@ -80,6 +80,15 @@ impl UefiMemoryRegion {
     }
 }
 
+/// UEFI Graphics Output Protocol (GOP) 32-bit pixel channel ordering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GopPixelFormat {
+    /// UEFI `PixelBlueGreenRedReserved8BitPerColor` (little-endian `0xAA_RR_GG_BB`, matching `badger-compositor`).
+    Bgrx8888,
+    /// UEFI `PixelRedGreenBlueReserved8BitPerColor` (little-endian `0xAA_BB_GG_RR`, requiring R↔B swizzle).
+    Rgbx8888,
+}
+
 /// UEFI Graphics Output Protocol (GOP) linear framebuffer handoff descriptor
 /// feeding `badger-compositor` unchanged on Classic PCs and VirtualBox.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,18 +97,38 @@ pub struct UefiFramebufferInfo {
     width: u32,
     height: u32,
     stride_pixels: u32,
+    format: GopPixelFormat,
 }
 
 impl UefiFramebufferInfo {
-    /// Primary code-free constructor.
+    /// Primary code-free constructor specifying explicit [`GopPixelFormat`].
     #[must_use]
-    pub const fn new(phys_base: u64, width: u32, height: u32, stride_pixels: u32) -> Self {
+    pub const fn with_format(
+        phys_base: u64,
+        width: u32,
+        height: u32,
+        stride_pixels: u32,
+        format: GopPixelFormat,
+    ) -> Self {
         Self {
             phys_base,
             width,
             height,
             stride_pixels,
+            format,
         }
+    }
+
+    /// Secondary constructor defaulting to standard UEFI `Bgrx8888` (`0xAARRGGBB`) scanout format.
+    #[must_use]
+    pub const fn new(phys_base: u64, width: u32, height: u32, stride_pixels: u32) -> Self {
+        Self::with_format(
+            phys_base,
+            width,
+            height,
+            stride_pixels,
+            GopPixelFormat::Bgrx8888,
+        )
     }
 
     /// Physical address of the GOP ARGB8888/BGRA8888 linear framebuffer.
@@ -124,6 +153,12 @@ impl UefiFramebufferInfo {
     #[must_use]
     pub const fn stride_pixels(self) -> u32 {
         self.stride_pixels
+    }
+
+    /// GOP pixel channel ordering.
+    #[must_use]
+    pub const fn format(self) -> GopPixelFormat {
+        self.format
     }
 
     /// Total framebuffer byte size (`stride_pixels * height * 4`).
