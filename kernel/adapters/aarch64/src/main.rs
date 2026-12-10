@@ -3,9 +3,18 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+#[cfg(all(feature = "profile-desktop", feature = "profile-headless"))]
+compile_error!(
+    "ADR-005: `profile-desktop` and `profile-headless` are mutually exclusive; select exactly one device profile"
+);
+
+#[cfg(not(any(feature = "profile-desktop", feature = "profile-headless")))]
+compile_error!("ADR-005: select one device profile (`profile-desktop` or `profile-headless`)");
+
 mod boot;
 mod context;
 mod cpu;
+#[cfg(feature = "profile-desktop")]
 mod desktop;
 mod fdt;
 mod gic;
@@ -15,6 +24,7 @@ mod mmu;
 mod pl011;
 mod platform;
 mod pte;
+#[cfg(feature = "profile-headless")]
 mod shell;
 mod smmu;
 mod syndrome;
@@ -35,12 +45,14 @@ use crate::boot::{
 };
 use crate::context::UnarmedEl0Bank;
 use crate::cpu::Aarch64Cpu;
+#[cfg(feature = "profile-desktop")]
 use crate::desktop::VerifiedDesktop;
 use crate::fdt::{BootFdt, PanicUartSlot};
 use crate::gic::UnarmedGicV2;
 use crate::init::VerifiedInit;
 use crate::mmu::UnarmedMmu;
 use crate::pl011::VirtConsole;
+#[cfg(feature = "profile-headless")]
 use crate::shell::ShellKernel;
 use crate::smmu::VerifiedSmmu;
 use crate::timer::UnarmedGenericTimer;
@@ -221,42 +233,46 @@ pub extern "C" fn kernel_main(dtb_phys: u64) -> ! {
     let gicd_region = board.gic().dist_region();
     let gicc_region = board.gic().cpu_if_region();
 
+    let core_kernel = VerifiedVirtio::new(VerifiedInit::new(
+        *board.inventory(),
+        VerifiedSmmu::new(Aarch64BootKernel::new(
+            board,
+            Aarch64HardwareKernel::new(
+                VerifiedVectors::new(UnarmedVectors::new()),
+                VerifiedMmu::new(UnarmedMmu::new(uart_region, gicd_region, gicc_region)),
+                InterruptStage::new(
+                    VerifiedGic::new(UnarmedGicV2::new(gicd_region, gicc_region)),
+                    VerifiedTimer::new(UnarmedGenericTimer::with_ppi(board.timer_ppi())),
+                    KERNEL_TICK_QUANTUM,
+                ),
+                ExecutionStage::new(
+                    Aarch64Cpu::new(),
+                    VerifiedUserDriver::new(
+                        board.uart(),
+                        VerifiedUserIpc::new(VerifiedIpc::new(VerifiedEl0::new(
+                            UnarmedEl0Bank::new(),
+                        ))),
+                    ),
+                ),
+            ),
+        )),
+    ));
+
+    #[cfg(feature = "profile-desktop")]
     EternalSystem::new(
         BannerKernel::new(
-            "Badger OS - AArch64 Microkernel",
-            ShellKernel::new(
-                uart_region,
-                VerifiedDesktop::new(VerifiedVirtio::new(VerifiedInit::new(
-                    *board.inventory(),
-                    VerifiedSmmu::new(Aarch64BootKernel::new(
-                        board,
-                        Aarch64HardwareKernel::new(
-                            VerifiedVectors::new(UnarmedVectors::new()),
-                            VerifiedMmu::new(UnarmedMmu::new(
-                                uart_region,
-                                gicd_region,
-                                gicc_region,
-                            )),
-                            InterruptStage::new(
-                                VerifiedGic::new(UnarmedGicV2::new(gicd_region, gicc_region)),
-                                VerifiedTimer::new(UnarmedGenericTimer::with_ppi(
-                                    board.timer_ppi(),
-                                )),
-                                KERNEL_TICK_QUANTUM,
-                            ),
-                            ExecutionStage::new(
-                                Aarch64Cpu::new(),
-                                VerifiedUserDriver::new(
-                                    board.uart(),
-                                    VerifiedUserIpc::new(VerifiedIpc::new(VerifiedEl0::new(
-                                        UnarmedEl0Bank::new(),
-                                    ))),
-                                ),
-                            ),
-                        ),
-                    )),
-                ))),
-            ),
+            "Badger OS - AArch64 Desktop Profile",
+            VerifiedDesktop::new(core_kernel),
+        ),
+        VirtConsole::new(uart_region),
+    )
+    .run();
+
+    #[cfg(feature = "profile-headless")]
+    EternalSystem::new(
+        BannerKernel::new(
+            "Badger OS - AArch64 Headless Profile",
+            ShellKernel::new(uart_region, core_kernel),
         ),
         VirtConsole::new(uart_region),
     )

@@ -11,7 +11,7 @@ Short, binding records of architectural decisions, including the **rejected** al
 | [002](#adr-002-content-addressed-storage-with-path-tree-projections-git-compatible) | Content-addressed storage with path-tree projections (Git-compatible) | **Implemented** (2026-12-09) | 2026-12-08 |
 | [003](#adr-003-reject-verifiable-bytecode-capability-modules-keep-native-rust-elf) | Reject verifiable bytecode modules (keep native Rust ELF) | **Rejected** | 2026-12-08 |
 | [004](#adr-004-reject-orthogonal-persistence-keep-explicit-lifecycle--saving) | Reject orthogonal persistence (keep explicit lifecycle & saving) | **Rejected** | 2026-12-08 |
-| [005](#adr-005-separate-headless-cli--desktop-profiles-app-owned-intent-output--follow-ups) | Separate Headless CLI & Desktop profiles; app-owned intent output & follow-ups | **Accepted** | 2026-12-09 |
+| [005](#adr-005-separate-headless-cli--desktop-profiles-app-owned-intent-output--follow-ups) | Separate Headless CLI & Desktop profiles; app-owned intent output & follow-ups | **Implemented** (2026-12-10) | 2026-12-09 |
 
 Context: these decisions came out of the question *"What would Badger OS look like free of all historical baggage (POSIX, X11/Wayland, ELF/C-ABI, scancodes, file paths)?"* after Phase 6 (intent-first desktop + `badger-compositor`) was completed.
 
@@ -127,7 +127,7 @@ Keep a **classic explicit lifecycle**: boot → realm unlock → apps start fres
 
 ## ADR-005: Separate Headless CLI & Desktop profiles; app-owned intent output & follow-ups
 
-**Status:** Accepted (2026-12-09).
+**Status:** Implemented (2026-12-10).
 
 ### Context
 Badger OS currently contains both a text-based interactive shell (`apps/shell`, introduced in Phase 4) and a graphical Intent-First Desktop (`apps/desktop-shell`, introduced in Phase 6). Two design questions needed a binding boundary:
@@ -150,3 +150,12 @@ Badger OS currently contains both a text-based interactive shell (`apps/shell`, 
 - ➕ Capability isolation is preserved: every follow-up prompt runs strictly inside the specialized app/broker holding only the required capabilities.
 - ➕ Declarative `UiTree` tasks (4 KiB frozen page) make opening a dedicated app fast and visually uniform rather than heavy.
 - ➖ Classic PC and Headless SBC boot wiring should be separated into explicit profiles (removing `ShellKernel` from the desktop boot chain in `adapter-aarch64` when desktop bring-up matures).
+
+### As implemented
+| Piece | Where | Notes |
+| :-- | :-- | :-- |
+| Mutually exclusive boot profiles | [`kernel/adapters/aarch64/Cargo.toml`](../kernel/adapters/aarch64/Cargo.toml), [`main.rs`](../kernel/adapters/aarch64/src/main.rs), [`pl011.rs`](../kernel/adapters/aarch64/src/pl011.rs) | `profile-desktop` (default: `VerifiedDesktop`, VirtIO-GPU/Input, `badger-compositor`, zero `badger-shell`) vs. `profile-headless` (`ShellKernel` + `badger-shell` over UART, zero graphics/compositor stack), enforced with `compile_error!` mutual exclusion. |
+| Build, QEMU & policy automation | [`xtask/src/cargo.rs`](../xtask/src/cargo.rs), [`qemu.rs`](../xtask/src/qemu.rs), [`cli.rs`](../xtask/src/cli.rs), [`policy.rs`](../xtask/src/policy.rs) | Polymorphic `DeviceProfile` (`DesktopDeviceProfile` / `HeadlessDeviceProfile`) driving `build` / `build-headless` / `run` / `run-gui`, dual-profile Clippy & QEMU smoke probes, plus `OptionalDependencyRule` / `DeviceProfileIsolationRule` in `cargo xtask policy`. |
+| Quick actions & focus preservation | [`services/intent/src/resolver.rs`](../services/intent/src/resolver.rs) | Immutable `QuickAction` (`ToggleDarkMode`, `VolumeUp/Down`, `ToggleMute`, `BrightnessUp/Down`), `ResolvedAction::QuickSystem`, and `QuickActionResolver` decorator with bilingual DE+EN matching. |
+| Stateless Intent Surface & decorators | [`services/intent/src/dispatch.rs`](../services/intent/src/dispatch.rs) | `IntentDispatcher`, `QuickSystemExecutor`, `StatelessIntentSurface`, `FkIntentDispatcher`, `FkQuickSystemExecutor`, and decorators `FocusPreservingDispatcher` (no focus steal), `OfflineOnlyDispatcher`, `DomainIsolatedDispatcher` (rejects cross-domain catch-all apps), `AuditedDispatcher` + `RingDispatchLog`. |
+| Desktop shell & app-owned `UiTree` | [`apps/desktop-shell/src/lib.rs`](../apps/desktop-shell/src/lib.rs), [`ui_demo.rs`](../apps/desktop-shell/src/ui_demo.rs), `kernel/adapters/linux-sim` | `DesktopShell` composes `QuickActionResolver` and `FocusPreservingDispatcher(WorkspaceTaskDispatcher, &mut SystemPreferences)`; `CalculatorUi::with_expression` owns intent calculation output in its declarative `UiTree`; end-to-end ADR-005 test in `adapter-linux-sim`. |

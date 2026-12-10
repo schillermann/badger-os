@@ -1,4 +1,5 @@
 use badger_core::{Console, SafeSerialConsole};
+#[cfg(feature = "profile-headless")]
 use badger_shell::{ByteSink, ByteSource};
 
 use crate::mmio::MmioRegion;
@@ -8,6 +9,7 @@ const UART_DR: usize = 0x00;
 /// UART Flag Register offset.
 const UART_FR: usize = 0x18;
 /// Receive FIFO empty flag (`RXFE`, bit 4).
+#[cfg(feature = "profile-headless")]
 const UART_FR_RXFE: u32 = 1 << 4;
 /// Transmit FIFO full flag (`TXFF`, bit 5).
 const UART_FR_TXFF: u32 = 1 << 5;
@@ -30,6 +32,7 @@ impl Pl011 {
     }
 
     /// Reads one byte from the PL011 RX FIFO if available without blocking.
+    #[cfg(feature = "profile-headless")]
     pub fn try_get(&self) -> Option<u8> {
         // SAFETY: `self.region` points to the board's PL011 MMIO frame (`0x0900_0000..0x0900_1000`
         // on QEMU `virt`), and `UART_FR`/`UART_DR` are aligned 32-bit PL011 registers.
@@ -56,6 +59,7 @@ impl Console for Pl011 {
     }
 }
 
+#[cfg(feature = "profile-headless")]
 impl ByteSource for Pl011 {
     fn read_byte(&mut self) -> Option<u8> {
         loop {
@@ -71,6 +75,7 @@ impl ByteSource for Pl011 {
     }
 }
 
+#[cfg(feature = "profile-headless")]
 impl ByteSink for Pl011 {
     fn write_byte(&mut self, byte: u8) {
         self.put(byte);

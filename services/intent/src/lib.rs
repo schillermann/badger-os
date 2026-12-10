@@ -16,6 +16,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod dispatch;
 pub mod profile_store;
 pub mod resolver;
 pub mod web;
@@ -23,6 +24,13 @@ pub mod web;
 use core::fmt;
 
 pub use badger_storage::ContentKind;
+pub use dispatch::{
+    AuditedDispatcher, DispatchAuditEvent, DispatchAuditSink, DispatchFault, DispatchOutcome,
+    DomainIsolatedDispatcher, FkAudio, FkIntentDispatcher, FkQuickSystemExecutor, FkTheme,
+    FocusDisposition, FocusPreservingDispatcher, FollowUpState, IntentDispatcher, IntentRequest,
+    OfflineOnlyDispatcher, QuickSystemExecutor, RingDispatchLog, StatelessIntentSurface,
+    TargetAppKind, DEFAULT_DISPATCH_AUDIT_CAP, DEFAULT_MAX_ISOLATED_APPS, MAX_CONFIRMATION_BYTES,
+};
 pub use profile_store::{
     AuditedProfileVault, CachedProfileVault, FkProfileVault, ProfileAuditEvent, ProfileAuditSink,
     ProfileFault, ProfileVault, ReadOnlyProfileVault, RealmProfileVault, RingProfileLog,
@@ -31,9 +39,9 @@ pub use profile_store::{
 };
 pub use resolver::{
     ContentSearchResolver, IntentResolver, ManifestIntentEntry, ManifestIntentResolver,
-    OfflineOnlyResolver, OpenTaskRef, OpenTaskSwitchResolver, ProposalList, RankedProposal,
-    ResolvedAction, DEFAULT_MAX_MANIFEST_ENTRIES, DEFAULT_MAX_OPEN_TASKS, MAX_ENTRY_SEEDS,
-    MAX_PROPOSAL_LABEL_BYTES, MAX_PROPOSAL_TITLE_BYTES,
+    OfflineOnlyResolver, OpenTaskRef, OpenTaskSwitchResolver, ProposalList, QuickAction,
+    QuickActionResolver, RankedProposal, ResolvedAction, DEFAULT_MAX_MANIFEST_ENTRIES,
+    DEFAULT_MAX_OPEN_TASKS, MAX_ENTRY_SEEDS, MAX_PROPOSAL_LABEL_BYTES, MAX_PROPOSAL_TITLE_BYTES,
 };
 pub use web::{
     FixedStr, FkWebSearchBroker, WebResult, WebSearchBroker, WebSearchResults, MAX_WEB_RESULTS,

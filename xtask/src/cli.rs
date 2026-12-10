@@ -19,10 +19,11 @@ USAGE:
     cargo xtask <SUBCOMMAND> [--release]
 
 SUBCOMMANDS:
-    build         Compile `adapter-aarch64` for `aarch64-unknown-none`
+    build         Compile `adapter-aarch64` [profile-desktop] for `aarch64-unknown-none`
+    build-headless Compile `adapter-aarch64` [profile-headless] for `aarch64-unknown-none`
     build-riscv64 Compile `adapter-riscv64` for `riscv64gc-unknown-none-elf`
-    run           Build `adapter-aarch64` and boot it inside QEMU (`virt`, Cortex-A72, interactive UART shell)
-    run-gui       Build `adapter-aarch64` and boot graphical desktop in QEMU (`virtio-gpu` + `virtio-input`)
+    run           Build `adapter-aarch64` [profile-headless] and boot interactive UART shell in QEMU
+    run-gui       Build `adapter-aarch64` [profile-desktop] and boot graphical desktop in QEMU (`virtio-gpu` + `virtio-input`)
     run-riscv64   Build `adapter-riscv64` and boot it inside QEMU (`virt`, RV64GC/OpenSBI)
     sim           Run `badger-core` natively on Linux via `adapter-linux-sim`
     shell         Launch the interactive Badger OS shell natively on Linux via `adapter-linux-sim`
@@ -143,11 +144,12 @@ impl<'a> CliTask<'a> {
     ) -> Result<(), String> {
         match subcommand {
             "build" => WatchedBuild::new(self.workspace, profile).perform(),
+            "build-headless" => WatchedBuild::headless(self.workspace, profile).perform(),
             "build-riscv64" => WatchedRiscvBuild::new(self.workspace, profile).perform(),
             "run" => Sequence::new(
-                WatchedBuild::new(self.workspace, profile),
+                WatchedBuild::headless(self.workspace, profile),
                 AnnouncedTask::new(
-                    "Booting Badger OS in QEMU (Ctrl+A then X to exit)",
+                    "Booting Badger OS headless UART shell in QEMU (Ctrl+A then X to exit)",
                     QemuMachine::new(self.workspace, profile),
                 ),
             )
@@ -202,15 +204,21 @@ impl<'a> CliTask<'a> {
                             ),
                             Sequence::new(
                                 AnnouncedTask::new(
-                                    "Compiling bare-metal adapter-aarch64",
+                                    "Compiling bare-metal adapter-aarch64 [profile-desktop]",
                                     KernelCompilation::new(self.workspace, profile),
                                 ),
                                 Sequence::new(
                                     AnnouncedTask::new(
-                                        "Compiling bare-metal adapter-riscv64",
-                                        RiscvKernelCompilation::new(self.workspace, profile),
+                                        "Compiling bare-metal adapter-aarch64 [profile-headless]",
+                                        KernelCompilation::headless(self.workspace, profile),
                                     ),
-                                    QemuSmokeTest::new(self.workspace, profile),
+                                    Sequence::new(
+                                        AnnouncedTask::new(
+                                            "Compiling bare-metal adapter-riscv64",
+                                            RiscvKernelCompilation::new(self.workspace, profile),
+                                        ),
+                                        QemuSmokeTest::new(self.workspace, profile),
+                                    ),
                                 ),
                             ),
                         ),

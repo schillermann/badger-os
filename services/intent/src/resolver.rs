@@ -8,7 +8,9 @@
 
 use core::fmt::{self, Write as _};
 
-use badger_storage::{ContentCatalog, ContentHash, ContentKind, ContentRecord, DEFAULT_MAX_CATALOG_RECORDS};
+use badger_storage::{
+    ContentCatalog, ContentHash, ContentKind, ContentRecord, DEFAULT_MAX_CATALOG_RECORDS,
+};
 
 use crate::web::FixedStr;
 use crate::{
@@ -33,6 +35,127 @@ pub const DEFAULT_MAX_MANIFEST_ENTRIES: usize = 16;
 
 /// Minimum score required for an open task title match to surface at the top of suggestions.
 const OPEN_TASK_MIN_SCORE: u32 = 45;
+
+/// Minimum score required for a one-shot quick system action to surface at the top of suggestions.
+const QUICK_ACTION_MIN_SCORE: u32 = 50;
+
+/// Trivial one-shot system action executed without stealing focus from the active task
+/// (ADR-005 focus-preservation exception).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum QuickAction {
+    /// Toggle between Calm Light and Calm Dark appearance.
+    ToggleDarkMode,
+    /// Increase audio volume by one step.
+    VolumeUp,
+    /// Decrease audio volume by one step.
+    VolumeDown,
+    /// Toggle audio mute state.
+    ToggleMute,
+    /// Increase display brightness by one step.
+    BrightnessUp,
+    /// Decrease display brightness by one step.
+    BrightnessDown,
+}
+
+impl QuickAction {
+    /// All supported one-shot quick system actions in canonical order.
+    pub const ALL: [Self; 6] = [
+        Self::ToggleDarkMode,
+        Self::VolumeUp,
+        Self::VolumeDown,
+        Self::ToggleMute,
+        Self::BrightnessUp,
+        Self::BrightnessDown,
+    ];
+
+    /// Human-readable label shown in the Central Intent Surface.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ToggleDarkMode => "Toggle Dark / Light Mode (Dunkelmodus)",
+            Self::VolumeUp => "Volume Up (Lauter)",
+            Self::VolumeDown => "Volume Down (Leiser)",
+            Self::ToggleMute => "Toggle Mute (Stumm)",
+            Self::BrightnessUp => "Brightness Up (Heller)",
+            Self::BrightnessDown => "Brightness Down (Dunkler)",
+        }
+    }
+
+    /// Brief non-intrusive default confirmation shown without stealing focus.
+    #[must_use]
+    pub const fn default_confirmation(self) -> &'static str {
+        match self {
+            Self::ToggleDarkMode => "Toggled appearance theme",
+            Self::VolumeUp => "Volume increased",
+            Self::VolumeDown => "Volume decreased",
+            Self::ToggleMute => "Toggled mute",
+            Self::BrightnessUp => "Brightness increased",
+            Self::BrightnessDown => "Brightness decreased",
+        }
+    }
+
+    /// Bilingual DE + EN seed tokens for probabilistic typo-tolerant matching.
+    #[must_use]
+    const fn seeds(self) -> &'static [&'static str] {
+        match self {
+            Self::ToggleDarkMode => &[
+                "dark",
+                "darkmode",
+                "dunkelmodus",
+                "hellmodus",
+                "lightmode",
+                "nachtmodus",
+                "theme",
+            ],
+            Self::VolumeUp => &["lauter", "louder", "volup"],
+            Self::VolumeDown => &["leiser", "quieter", "voldown"],
+            Self::ToggleMute => &["mute", "stumm", "tonaus", "lautlos"],
+            Self::BrightnessUp => &["heller", "brighter"],
+            Self::BrightnessDown => &["dunkler", "dimmer"],
+        }
+    }
+
+    /// Multi-word bilingual phrase boost for two-token commands (e.g. `"volume up"`, `"dark mode"`).
+    #[must_use]
+    const fn phrase_pairs(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::ToggleDarkMode => &[("dark", "mode"), ("light", "mode"), ("dunkel", "modus")],
+            Self::VolumeUp => &[("volume", "up"), ("ton", "lauter"), ("lautstaerke", "hoch")],
+            Self::VolumeDown => &[
+                ("volume", "down"),
+                ("ton", "leiser"),
+                ("lautstaerke", "runter"),
+            ],
+            Self::ToggleMute => &[("ton", "aus"), ("volume", "mute"), ("audio", "mute")],
+            Self::BrightnessUp => &[("brightness", "up"), ("helligkeit", "hoch")],
+            Self::BrightnessDown => &[("brightness", "down"), ("helligkeit", "runter")],
+        }
+    }
+
+    /// Scores how well `tokens` match this quick action's bilingual phrases and seeds.
+    #[must_use]
+    fn score(self, tokens: &crate::TokenList) -> u32 {
+        let mut total = 0u32;
+        for &(first, second) in self.phrase_pairs() {
+            let has_first = tokens.iter().any(|tok| match_weight(tok, first, 80) >= 40);
+            let has_second = tokens.iter().any(|tok| match_weight(tok, second, 80) >= 40);
+            if has_first && has_second {
+                total = total.saturating_add(110);
+            }
+        }
+        for tok in tokens.iter() {
+            let mut best = 0u32;
+            for &seed in self.seeds() {
+                let w = match_weight(tok, seed, 80);
+                if w > best {
+                    best = w;
+                }
+            }
+            total = total.saturating_add(best);
+        }
+        total
+    }
+}
 
 /// Immutable reference to an already-open workspace task used for open-task switching.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -199,6 +322,8 @@ pub enum ResolvedAction {
         /// Display title of the indexed object.
         title: FixedStr<MAX_PROPOSAL_TITLE_BYTES>,
     },
+    /// Trivial one-shot system action executed without stealing focus (ADR-005).
+    QuickSystem(QuickAction),
 }
 
 impl ResolvedAction {
@@ -210,6 +335,7 @@ impl ResolvedAction {
             Self::SwitchTask { .. } => "Open Task",
             Self::LaunchApp { .. } => "Installed App",
             Self::OpenContent { kind, .. } => kind.label(),
+            Self::QuickSystem(_) => "Quick Action",
         }
     }
 
@@ -239,6 +365,7 @@ impl ResolvedAction {
                 let _ = write!(writer, "Open: {}", title.as_str());
                 writer.finish()
             }
+            Self::QuickSystem(action) => FixedStr::from_str_truncating(action.label()),
         }
     }
 }
@@ -669,7 +796,11 @@ fn merge_ranked_proposals(hits: &mut [Option<RankedProposal>], base: ProposalLis
     } else {
         MAX_SUGGESTIONS
     };
-    for item in combined[..combined_len].iter().flatten().take(non_web_limit) {
+    for item in combined[..combined_len]
+        .iter()
+        .flatten()
+        .take(non_web_limit)
+    {
         out.push(*item);
     }
     if let Some(web) = web_fallback {
@@ -867,6 +998,89 @@ impl<const N: usize> fmt::Write for FixedWriter<N> {
             self.len += encoded.len();
         }
         Ok(())
+    }
+}
+
+/// [`IntentResolver`] decorator surfacing trivial one-shot [`QuickAction`]s (ADR-005
+/// focus-preservation exception: dark mode, volume, brightness) when the query matches them.
+#[derive(Clone, Copy, Debug)]
+pub struct QuickActionResolver<R> {
+    origin: R,
+}
+
+impl<R> QuickActionResolver<R> {
+    /// Code-free primary constructor wrapping `origin`.
+    #[must_use]
+    pub const fn new(origin: R) -> Self {
+        Self { origin }
+    }
+
+    /// Read-only access to the wrapped resolver.
+    #[must_use]
+    pub const fn inner(&self) -> &R {
+        &self.origin
+    }
+}
+
+impl<R: IntentResolver> IntentResolver for QuickActionResolver<R> {
+    fn resolve(&self, query: &str) -> ProposalList {
+        let base = self.origin.resolve(query);
+        let tokens = tokenize_query(query);
+        if tokens.len() == 0 {
+            return base;
+        }
+
+        let mut matches: [Option<RankedProposal>; MAX_SUGGESTIONS] = [None; MAX_SUGGESTIONS];
+        let mut match_count = 0usize;
+
+        for action in QuickAction::ALL {
+            let score = action.score(&tokens);
+            if score >= QUICK_ACTION_MIN_SCORE {
+                let proposal = RankedProposal::new(
+                    ResolvedAction::QuickSystem(action),
+                    score_to_confidence(score),
+                    score,
+                );
+                let mut pos = match_count.min(MAX_SUGGESTIONS);
+                while pos > 0
+                    && matches[pos - 1]
+                        .map(|prev| proposal.score() > prev.score())
+                        .unwrap_or(true)
+                {
+                    if pos < MAX_SUGGESTIONS {
+                        matches[pos] = matches[pos - 1];
+                    }
+                    pos -= 1;
+                }
+                if pos < MAX_SUGGESTIONS {
+                    matches[pos] = Some(proposal);
+                    if match_count < MAX_SUGGESTIONS {
+                        match_count += 1;
+                    }
+                }
+            }
+        }
+
+        if match_count == 0 {
+            return base;
+        }
+
+        let mut merged = ProposalList::empty();
+        // Preserve higher-priority OpenTaskSwitch proposals first, then quick actions, then base.
+        for item in base.iter() {
+            if matches!(item.action(), ResolvedAction::SwitchTask { .. }) {
+                merged.push(item);
+            }
+        }
+        for item in matches[..match_count].iter().flatten().copied() {
+            merged.push(item);
+        }
+        for item in base.iter() {
+            if !matches!(item.action(), ResolvedAction::SwitchTask { .. }) {
+                merged.push(item);
+            }
+        }
+        merged
     }
 }
 

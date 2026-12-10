@@ -494,6 +494,86 @@ const SAFE_NO_STD_CRATES: &[&str] = &[
     "apps/shell",
 ];
 
+/// [`BuildRule`] decorator enforcing that `dependency` is declared strictly as `optional = true`
+/// in `Cargo.toml` (used by ADR-005 to guarantee `badger-shell` and graphics crates stay isolated
+/// behind mutually exclusive device-profile features).
+#[derive(Clone, Copy, Debug)]
+pub struct OptionalDependencyRule<R> {
+    origin: R,
+    dependency: &'static str,
+}
+
+impl<R> OptionalDependencyRule<R> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: R, dependency: &'static str) -> Self {
+        Self { origin, dependency }
+    }
+}
+
+impl<R: BuildRule> BuildRule for OptionalDependencyRule<R> {
+    fn audit(&self, snapshot: &CrateSnapshot) -> Result<(), PolicyFailure> {
+        if !cargo_declares_optional_dependency(snapshot.cargo_toml(), self.dependency) {
+            return Err(PolicyFailure::new(
+                snapshot.name().to_owned(),
+                "adr005-profile-isolation",
+                format!(
+                    "ADR-005 requires `{}` to be an optional profile-gated dependency in Cargo.toml",
+                    self.dependency
+                ),
+            ));
+        }
+        self.origin.audit(snapshot)
+    }
+}
+
+/// Composed ADR-005 profile-isolation rule verifying that `badger-shell` and graphics crates
+/// remain optional, feature-gated dependencies in `adapter-aarch64`.
+#[derive(Clone, Copy, Debug)]
+pub struct DeviceProfileIsolationRule {
+    inner: OptionalDependencyRule<
+        OptionalDependencyRule<OptionalDependencyRule<OptionalDependencyRule<PassRule>>>,
+    >,
+}
+
+impl DeviceProfileIsolationRule {
+    const fn from_inner(
+        inner: OptionalDependencyRule<
+            OptionalDependencyRule<OptionalDependencyRule<OptionalDependencyRule<PassRule>>>,
+        >,
+    ) -> Self {
+        Self { inner }
+    }
+
+    /// Secondary constructor enforcing optional gating for `badger-shell`, `badger-compositor`,
+    /// `badger-virtio-gpu`, and `badger-virtio-input`.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self::from_inner(OptionalDependencyRule::new(
+            OptionalDependencyRule::new(
+                OptionalDependencyRule::new(
+                    OptionalDependencyRule::new(PassRule::new(), "badger-shell"),
+                    "badger-compositor",
+                ),
+                "badger-virtio-gpu",
+            ),
+            "badger-virtio-input",
+        ))
+    }
+}
+
+impl Default for DeviceProfileIsolationRule {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BuildRule for DeviceProfileIsolationRule {
+    fn audit(&self, snapshot: &CrateSnapshot) -> Result<(), PolicyFailure> {
+        self.inner.audit(snapshot)
+    }
+}
+
 impl Task for WorkspacePolicyAudit<'_> {
     fn perform(&self) -> Result<(), String> {
         let bus_master_rule = VerifiedBusMasterCrateRule::new();
@@ -507,6 +587,13 @@ impl Task for WorkspacePolicyAudit<'_> {
             let dir = self.workspace.join(rel);
             CratePolicyAudit::new(FsCrateSource::new(&dir, rel), safe_rule).perform()?;
         }
+
+        let aarch64_dir = self.workspace.join("kernel/adapters/aarch64");
+        CratePolicyAudit::new(
+            FsCrateSource::new(&aarch64_dir, "kernel/adapters/aarch64"),
+            DeviceProfileIsolationRule::new(),
+        )
+        .perform()?;
 
         Ok(())
     }
@@ -547,6 +634,32 @@ const fn is_ident_start(b: u8) -> bool {
 
 const fn is_ident_continue(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn cargo_declares_optional_dependency(cargo_toml: &str, dependency: &str) -> bool {
+    let mut in_dependencies = false;
+    for raw_line in cargo_toml.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let section = &line[1..line.len() - 1].trim();
+            in_dependencies = *section == "dependencies" || section.ends_with(".dependencies");
+            continue;
+        }
+        if in_dependencies {
+            if let Some((key, value)) = line.split_once('=') {
+                if key.trim() == dependency {
+                    let compact: String = value.chars().filter(|c| !c.is_whitespace()).collect();
+                    if compact.contains("optional=true") {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 fn cargo_declares_dependency(cargo_toml: &str, dependency: &str) -> bool {
@@ -786,6 +899,20 @@ mod tests {
         ));
         let err = VerifiedBusMasterCrateRule::new().audit(&snap).unwrap_err();
         assert_eq!(err.rule(), "no-unsafe-keyword");
+    }
+
+    #[test]
+    fn device_profile_isolation_rule_rejects_unconditional_shell_dependency() {
+        let mut snap = valid_bus_master_snapshot();
+        snap.cargo_toml = String::from(
+            "[package]\nname = \"adapter-aarch64\"\n[dependencies]\n\
+             badger-shell = { path = \"../../../apps/shell\" }\n\
+             badger-compositor = { path = \"../../../services/compositor\", optional = true }\n\
+             badger-virtio-gpu = { path = \"../../../drivers/virtio-gpu\", optional = true }\n\
+             badger-virtio-input = { path = \"../../../drivers/virtio-input\", optional = true }\n",
+        );
+        let err = DeviceProfileIsolationRule::new().audit(&snap).unwrap_err();
+        assert_eq!(err.rule(), "adr005-profile-isolation");
     }
 
     #[test]

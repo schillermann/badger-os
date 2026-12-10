@@ -22,13 +22,153 @@ use core::fmt::{self, Write};
 
 use badger_abi::TaskStatus;
 use badger_intent::{
-    ContentKind, FkWebSearchBroker, IntentEngine, IntentKind, IntentResolver, OpenTaskRef,
-    OpenTaskSwitchResolver, ProfileFault, ProfileVault, ProposalList, ResolvedAction,
-    SuggestionList, WebSearchBroker, WebSearchResults,
+    ContentKind, DispatchFault, DispatchOutcome, FixedStr, FkWebSearchBroker,
+    FocusPreservingDispatcher, FollowUpState, IntentDispatcher, IntentEngine, IntentKind,
+    IntentRequest, IntentResolver, OpenTaskRef, OpenTaskSwitchResolver, ProfileFault, ProfileVault,
+    ProposalList, QuickAction, QuickActionResolver, QuickSystemExecutor, ResolvedAction,
+    SuggestionList, TargetAppKind, WebSearchBroker, WebSearchResults, MAX_CONFIRMATION_BYTES,
 };
 use badger_workspace::{
     InlineText, RailMode, TaskEntry, TaskId, TaskKind, Workspace, WorkspaceLayout,
 };
+
+/// Calm visual theme preference toggled by one-shot quick actions without stealing focus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThemeAppearance {
+    /// Calm Light default appearance.
+    Light,
+    /// Calm Dark appearance.
+    Dark,
+}
+
+/// Audio mute state toggled by one-shot quick actions without stealing focus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioMuteState {
+    /// Audio output active.
+    Active,
+    /// Audio output muted.
+    Muted,
+}
+
+/// Lightweight desktop system preferences mutated by ADR-005 one-shot [`QuickAction`]s
+/// without stealing focus from the active workspace task.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SystemPreferences {
+    appearance: ThemeAppearance,
+    audio: AudioMuteState,
+    volume_percent: u8,
+    brightness_percent: u8,
+}
+
+impl SystemPreferences {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn from_parts(
+        appearance: ThemeAppearance,
+        audio: AudioMuteState,
+        volume_percent: u8,
+        brightness_percent: u8,
+    ) -> Self {
+        Self {
+            appearance,
+            audio,
+            volume_percent,
+            brightness_percent,
+        }
+    }
+
+    /// Secondary constructor with calm desktop defaults (Light, Active, 70% volume, 80% brightness).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self::from_parts(ThemeAppearance::Light, AudioMuteState::Active, 70, 80)
+    }
+
+    /// Current visual theme preference.
+    #[must_use]
+    pub const fn appearance(&self) -> ThemeAppearance {
+        self.appearance
+    }
+
+    /// Current audio mute state.
+    #[must_use]
+    pub const fn audio(&self) -> AudioMuteState {
+        self.audio
+    }
+
+    /// Current volume level (`0..=100`).
+    #[must_use]
+    pub const fn volume_percent(&self) -> u8 {
+        self.volume_percent
+    }
+
+    /// Current display brightness level (`10..=100`).
+    #[must_use]
+    pub const fn brightness_percent(&self) -> u8 {
+        self.brightness_percent
+    }
+}
+
+impl Default for SystemPreferences {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl QuickSystemExecutor for SystemPreferences {
+    fn execute(&mut self, action: QuickAction) -> FixedStr<MAX_CONFIRMATION_BYTES> {
+        let mut msg = InlineText::<MAX_CONFIRMATION_BYTES>::empty();
+        match action {
+            QuickAction::ToggleDarkMode => {
+                self.appearance = match self.appearance {
+                    ThemeAppearance::Light => {
+                        let _ = write_to_inline(&mut msg, format_args!("Dark mode enabled"));
+                        ThemeAppearance::Dark
+                    }
+                    ThemeAppearance::Dark => {
+                        let _ = write_to_inline(&mut msg, format_args!("Light mode enabled"));
+                        ThemeAppearance::Light
+                    }
+                };
+            }
+            QuickAction::VolumeUp => {
+                self.audio = AudioMuteState::Active;
+                self.volume_percent = self.volume_percent.saturating_add(10).min(100);
+                let _ = write_to_inline(&mut msg, format_args!("Volume: {}%", self.volume_percent));
+            }
+            QuickAction::VolumeDown => {
+                self.volume_percent = self.volume_percent.saturating_sub(10);
+                let _ = write_to_inline(&mut msg, format_args!("Volume: {}%", self.volume_percent));
+            }
+            QuickAction::ToggleMute => {
+                self.audio = match self.audio {
+                    AudioMuteState::Active => {
+                        let _ = write_to_inline(&mut msg, format_args!("Audio muted"));
+                        AudioMuteState::Muted
+                    }
+                    AudioMuteState::Muted => {
+                        let _ = write_to_inline(&mut msg, format_args!("Audio unmuted"));
+                        AudioMuteState::Active
+                    }
+                };
+            }
+            QuickAction::BrightnessUp => {
+                self.brightness_percent = self.brightness_percent.saturating_add(10).min(100);
+                let _ = write_to_inline(
+                    &mut msg,
+                    format_args!("Brightness: {}%", self.brightness_percent),
+                );
+            }
+            QuickAction::BrightnessDown => {
+                self.brightness_percent = self.brightness_percent.saturating_sub(10).max(10);
+                let _ = write_to_inline(
+                    &mut msg,
+                    format_args!("Brightness: {}%", self.brightness_percent),
+                );
+            }
+        }
+        FixedStr::from_str_truncating(msg.as_str())
+    }
+}
 
 /// Maximum UTF-8 byte length of the live intent query buffer.
 pub const MAX_QUERY_BYTES: usize = 64;
@@ -79,6 +219,218 @@ struct CachedWebView {
     results: WebSearchResults,
 }
 
+/// Workspace-backed [`IntentDispatcher`] opening or focusing dedicated least-privilege app tasks
+/// (decorated by [`FocusPreservingDispatcher`] inside [`DesktopShell`]).
+struct WorkspaceTaskDispatcher<'a, B> {
+    workspace: &'a mut Workspace,
+    intent_engine: &'a mut IntentEngine,
+    web_broker: &'a mut B,
+    web_cache: &'a mut [Option<CachedWebView>; MAX_WEB_CACHE],
+    web_cache_next: &'a mut usize,
+    spreadsheet_counter: &'a mut u16,
+    note_counter: &'a mut u16,
+    notice: &'a mut InlineText<80>,
+}
+
+impl<'a, B> WorkspaceTaskDispatcher<'a, B> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        workspace: &'a mut Workspace,
+        intent_engine: &'a mut IntentEngine,
+        web_broker: &'a mut B,
+        web_cache: &'a mut [Option<CachedWebView>; MAX_WEB_CACHE],
+        web_cache_next: &'a mut usize,
+        spreadsheet_counter: &'a mut u16,
+        note_counter: &'a mut u16,
+        notice: &'a mut InlineText<80>,
+    ) -> Self {
+        Self {
+            workspace,
+            intent_engine,
+            web_broker,
+            web_cache,
+            web_cache_next,
+            spreadsheet_counter,
+            note_counter,
+            notice,
+        }
+    }
+}
+
+impl<B: WebSearchBroker> IntentDispatcher for WorkspaceTaskDispatcher<'_, B> {
+    fn dispatch(&mut self, request: IntentRequest<'_>) -> Result<DispatchOutcome, DispatchFault> {
+        let query_str = request.query().trim();
+        match request.action() {
+            ResolvedAction::SwitchTask { task_id, .. } => {
+                let id = TaskId::new(task_id);
+                self.workspace
+                    .focus_task(id)
+                    .map_err(|_| DispatchFault::TargetUnavailable)?;
+                if let Some(entry) = self.workspace.task(id) {
+                    let mut msg = InlineText::<80>::empty();
+                    let _ = write_to_inline(
+                        &mut msg,
+                        format_args!("Focused: {} [{}]", entry.title(), entry.status()),
+                    );
+                    *self.notice = msg;
+                }
+                Ok(DispatchOutcome::ExistingTaskFocused { task_id })
+            }
+            ResolvedAction::OpenContent { hash, kind, title } => {
+                let task_kind = match kind {
+                    ContentKind::Spreadsheet => TaskKind::Spreadsheet,
+                    ContentKind::Note | ContentKind::Document => TaskKind::Note,
+                    ContentKind::Photo | ContentKind::Project => TaskKind::BackgroundJob,
+                };
+                let mut detail = InlineText::<64>::empty();
+                let _ = write_to_inline(&mut detail, format_args!("CAS {hash:?}"));
+                let id = self
+                    .workspace
+                    .open_task(
+                        task_kind,
+                        title.as_str(),
+                        detail.as_str(),
+                        TaskStatus::Idle,
+                        true,
+                    )
+                    .map_err(|_| DispatchFault::WorkspaceFull)?;
+                *self.notice = InlineText::from_str_truncating("Opened content-addressed item");
+                Ok(DispatchOutcome::AppTaskOpened {
+                    task_id: id.raw(),
+                    target: TargetAppKind::for_content(kind),
+                    follow_up: FollowUpState::Settled,
+                })
+            }
+            ResolvedAction::BuiltIn(intent) | ResolvedAction::LaunchApp { intent, .. } => {
+                if !query_str.is_empty() {
+                    self.intent_engine.record_selection(query_str, intent);
+                }
+                let id = match intent {
+                    IntentKind::SpreadsheetCreate => {
+                        *self.spreadsheet_counter = self.spreadsheet_counter.saturating_add(1);
+                        let mut title = InlineText::<48>::empty();
+                        let _ = write_to_inline(
+                            &mut title,
+                            format_args!("Spreadsheet #{}", *self.spreadsheet_counter),
+                        );
+                        let detail = if query_str.is_empty() {
+                            "New empty table"
+                        } else {
+                            query_str
+                        };
+                        let id = self
+                            .workspace
+                            .open_task(
+                                TaskKind::Spreadsheet,
+                                title.as_str(),
+                                detail,
+                                TaskStatus::Idle,
+                                true,
+                            )
+                            .map_err(|_| DispatchFault::WorkspaceFull)?;
+                        *self.notice = InlineText::from_str_truncating(
+                            "Created new spreadsheet — no app selection needed!",
+                        );
+                        id
+                    }
+                    IntentKind::NoteCreate => {
+                        *self.note_counter = self.note_counter.saturating_add(1);
+                        let mut title = InlineText::<48>::empty();
+                        let _ = write_to_inline(
+                            &mut title,
+                            format_args!("Note #{}", *self.note_counter),
+                        );
+                        let detail = if query_str.is_empty() {
+                            "Blank document"
+                        } else {
+                            query_str
+                        };
+                        let id = self
+                            .workspace
+                            .open_task(
+                                TaskKind::Note,
+                                title.as_str(),
+                                detail,
+                                TaskStatus::Idle,
+                                true,
+                            )
+                            .map_err(|_| DispatchFault::WorkspaceFull)?;
+                        *self.notice =
+                            InlineText::from_str_truncating("Opened a fresh note workspace");
+                        id
+                    }
+                    IntentKind::CalculatorOpen => {
+                        let detail = if query_str.is_empty() {
+                            "Ready for expressions"
+                        } else {
+                            query_str
+                        };
+                        let id = self
+                            .workspace
+                            .open_task(
+                                TaskKind::Calculator,
+                                "Calculator",
+                                detail,
+                                TaskStatus::Idle,
+                                true,
+                            )
+                            .map_err(|_| DispatchFault::WorkspaceFull)?;
+                        *self.notice = InlineText::from_str_truncating("Opened Calculator");
+                        id
+                    }
+                    IntentKind::SystemSettings => {
+                        let id = self
+                            .workspace
+                            .open_task(
+                                TaskKind::Settings,
+                                "System Settings",
+                                "Protected Settings Broker (Read-Only Snapshot)",
+                                TaskStatus::Idle,
+                                true,
+                            )
+                            .map_err(|_| DispatchFault::WorkspaceFull)?;
+                        *self.notice = InlineText::from_str_truncating("Opened System Settings");
+                        id
+                    }
+                    IntentKind::WebSearch => {
+                        let search_term = if query_str.is_empty() {
+                            "Badger OS"
+                        } else {
+                            query_str
+                        };
+                        let results = self.web_broker.search(search_term);
+                        let mut title = InlineText::<48>::empty();
+                        let _ = write_to_inline(&mut title, format_args!("Web: {search_term}"));
+                        let task_id = self
+                            .workspace
+                            .open_task(
+                                TaskKind::WebResults,
+                                title.as_str(),
+                                search_term,
+                                TaskStatus::Done,
+                                true,
+                            )
+                            .map_err(|_| DispatchFault::WorkspaceFull)?;
+                        self.web_cache[*self.web_cache_next] =
+                            Some(CachedWebView { task_id, results });
+                        *self.web_cache_next = (*self.web_cache_next + 1) % MAX_WEB_CACHE;
+                        *self.notice = InlineText::from_str_truncating(
+                            "Fetched web results via isolated Internet-Only broker",
+                        );
+                        task_id
+                    }
+                };
+                Ok(DispatchOutcome::AppTaskOpened {
+                    task_id: id.raw(),
+                    target: TargetAppKind::for_intent(intent),
+                    follow_up: FollowUpState::Settled,
+                })
+            }
+            ResolvedAction::QuickSystem(_) => Err(DispatchFault::TargetUnavailable),
+        }
+    }
+}
+
 /// Complete, hardware-agnostic state machine and VT100 renderer for the Badger OS PC desktop.
 pub struct DesktopShell<B> {
     workspace: Workspace,
@@ -93,6 +445,7 @@ pub struct DesktopShell<B> {
     web_cache_next: usize,
     spreadsheet_counter: u16,
     note_counter: u16,
+    preferences: SystemPreferences,
 }
 
 impl DesktopShell<FkWebSearchBroker> {
@@ -153,7 +506,14 @@ impl<B: WebSearchBroker> DesktopShell<B> {
             web_cache_next: 0,
             spreadsheet_counter: 0,
             note_counter: 0,
+            preferences: SystemPreferences::new(),
         }
+    }
+
+    /// Read-only access to the desktop's [`SystemPreferences`].
+    #[must_use]
+    pub const fn system_preferences(&self) -> &SystemPreferences {
+        &self.preferences
     }
 
     /// Read-only access to the underlying [`Workspace`].
@@ -209,7 +569,10 @@ impl<B: WebSearchBroker> DesktopShell<B> {
     }
 
     /// Hydrates the shell's [`IntentEngine`] from a persisted [`ProfileVault`], if present.
-    pub fn load_intent_profile<V: ProfileVault>(&mut self, vault: &mut V) -> Result<bool, ProfileFault> {
+    pub fn load_intent_profile<V: ProfileVault>(
+        &mut self,
+        vault: &mut V,
+    ) -> Result<bool, ProfileFault> {
         if let Some(profile) = vault.load()? {
             self.intent_engine = IntentEngine::with_profile(profile);
             Ok(true)
@@ -272,22 +635,23 @@ impl<B: WebSearchBroker> DesktopShell<B> {
         self.intent_engine.rank(self.query())
     }
 
-    /// Computes live ranked proposals combining open-task switching (`Switch to: …`) with
-    /// probabilistic intent classification via [`OpenTaskSwitchResolver`].
+    /// Computes live ranked proposals combining open-task switching (`Switch to: …`),
+    /// focus-preserving one-shot quick actions ([`QuickActionResolver`]), and probabilistic
+    /// intent classification via [`OpenTaskSwitchResolver`].
     #[must_use]
     pub fn proposals(&self) -> ProposalList {
-        let mut resolver =
+        let mut with_tasks =
             OpenTaskSwitchResolver::<_, { badger_workspace::MAX_WORKSPACE_TASKS }>::new(
                 &self.intent_engine,
             );
         for task in self.workspace.tasks() {
-            resolver.add_task(OpenTaskRef::new(
+            with_tasks.add_task(OpenTaskRef::new(
                 task.id().raw(),
                 task.title(),
                 task.status().needs_attention(),
             ));
         }
-        resolver.resolve(self.query())
+        QuickActionResolver::new(with_tasks).resolve(self.query())
     }
 
     /// Processes a single [`KeyEvent`]. Returns `false` when the user requests to quit.
@@ -430,10 +794,7 @@ impl<B: WebSearchBroker> DesktopShell<B> {
                 self.selected_idx = 0;
             }
             KeyEvent::Enter => {
-                if let Some(chosen) = proposals
-                    .get(self.selected_idx)
-                    .or_else(|| proposals.top())
-                {
+                if let Some(chosen) = proposals.get(self.selected_idx).or_else(|| proposals.top()) {
                     self.execute_action(chosen.action());
                 }
             }
@@ -442,141 +803,25 @@ impl<B: WebSearchBroker> DesktopShell<B> {
     }
 
     fn execute_action(&mut self, action: ResolvedAction) {
-        match action {
-            ResolvedAction::SwitchTask { task_id, .. } => {
-                self.clear_query();
-                self.focus_task_by_id(TaskId::new(task_id));
-            }
-            ResolvedAction::BuiltIn(intent) | ResolvedAction::LaunchApp { intent, .. } => {
-                self.execute_intent(intent);
-            }
-            ResolvedAction::OpenContent { hash, kind, title } => {
-                let task_kind = match kind {
-                    ContentKind::Spreadsheet => TaskKind::Spreadsheet,
-                    ContentKind::Note | ContentKind::Document => TaskKind::Note,
-                    ContentKind::Photo | ContentKind::Project => TaskKind::BackgroundJob,
-                };
-                let mut detail = InlineText::<64>::empty();
-                let _ = write_to_inline(&mut detail, format_args!("CAS {hash:?}"));
-                let _ = self.workspace.open_task(
-                    task_kind,
-                    title.as_str(),
-                    detail.as_str(),
-                    TaskStatus::Idle,
-                    true,
-                );
-                self.notice = InlineText::from_str_truncating("Opened content-addressed item");
-                self.clear_query();
-            }
-        }
-    }
-
-    fn execute_intent(&mut self, intent: IntentKind) {
         let query_copy = InlineText::<MAX_QUERY_BYTES>::from_str_truncating(self.query());
-        let query_str = query_copy.as_str().trim();
-
-        // Feed selection back into the probabilistic engine (local online learning).
-        if !query_str.is_empty() {
-            self.intent_engine.record_selection(query_str, intent);
+        let mut dispatcher = FocusPreservingDispatcher::new(
+            WorkspaceTaskDispatcher::new(
+                &mut self.workspace,
+                &mut self.intent_engine,
+                &mut self.web_broker,
+                &mut self.web_cache,
+                &mut self.web_cache_next,
+                &mut self.spreadsheet_counter,
+                &mut self.note_counter,
+                &mut self.notice,
+            ),
+            &mut self.preferences,
+        );
+        if let Ok(DispatchOutcome::QuickActionConfirmed { confirmation, .. }) =
+            dispatcher.dispatch(IntentRequest::new(action, query_copy.as_str()))
+        {
+            self.notice = InlineText::from_str_truncating(confirmation.as_str());
         }
-
-        match intent {
-            IntentKind::SpreadsheetCreate => {
-                self.spreadsheet_counter = self.spreadsheet_counter.saturating_add(1);
-                let mut title = InlineText::<48>::empty();
-                let _ = write_to_inline(
-                    &mut title,
-                    format_args!("Spreadsheet #{}", self.spreadsheet_counter),
-                );
-                let detail = if query_str.is_empty() {
-                    "New empty table"
-                } else {
-                    query_str
-                };
-                if self
-                    .workspace
-                    .open_task(
-                        TaskKind::Spreadsheet,
-                        title.as_str(),
-                        detail,
-                        TaskStatus::Idle,
-                        true,
-                    )
-                    .is_ok()
-                {
-                    self.notice = InlineText::from_str_truncating(
-                        "Created new spreadsheet — no app selection needed!",
-                    );
-                }
-            }
-            IntentKind::NoteCreate => {
-                self.note_counter = self.note_counter.saturating_add(1);
-                let mut title = InlineText::<48>::empty();
-                let _ = write_to_inline(&mut title, format_args!("Note #{}", self.note_counter));
-                let detail = if query_str.is_empty() {
-                    "Blank document"
-                } else {
-                    query_str
-                };
-                let _ = self.workspace.open_task(
-                    TaskKind::Note,
-                    title.as_str(),
-                    detail,
-                    TaskStatus::Idle,
-                    true,
-                );
-                self.notice = InlineText::from_str_truncating("Opened a fresh note workspace");
-            }
-            IntentKind::CalculatorOpen => {
-                let detail = if query_str.is_empty() {
-                    "Ready for expressions"
-                } else {
-                    query_str
-                };
-                let _ = self.workspace.open_task(
-                    TaskKind::Calculator,
-                    "Calculator",
-                    detail,
-                    TaskStatus::Idle,
-                    true,
-                );
-                self.notice = InlineText::from_str_truncating("Opened Calculator");
-            }
-            IntentKind::SystemSettings => {
-                let _ = self.workspace.open_task(
-                    TaskKind::Settings,
-                    "System Settings",
-                    "Protected Settings Broker (Read-Only Snapshot)",
-                    TaskStatus::Idle,
-                    true,
-                );
-                self.notice = InlineText::from_str_truncating("Opened System Settings");
-            }
-            IntentKind::WebSearch => {
-                let search_term = if query_str.is_empty() {
-                    "Badger OS"
-                } else {
-                    query_str
-                };
-                let results = self.web_broker.search(search_term);
-                let mut title = InlineText::<48>::empty();
-                let _ = write_to_inline(&mut title, format_args!("Web: {search_term}"));
-                if let Ok(task_id) = self.workspace.open_task(
-                    TaskKind::WebResults,
-                    title.as_str(),
-                    search_term,
-                    TaskStatus::Done,
-                    true,
-                ) {
-                    self.web_cache[self.web_cache_next] = Some(CachedWebView { task_id, results });
-                    self.web_cache_next = (self.web_cache_next + 1) % MAX_WEB_CACHE;
-                    self.notice = InlineText::from_str_truncating(
-                        "Fetched web results via isolated Internet-Only broker",
-                    );
-                }
-            }
-        }
-
         self.clear_query();
         self.selected_idx = 0;
         self.intent_open = false;
@@ -758,7 +1003,11 @@ impl<B: WebSearchBroker> DesktopShell<B> {
                 let label = item.label_text();
                 let _ = write_to_inline(
                     &mut lines[row],
-                    format_args!(" {pointer} {marker} {} ({}%)", label.as_str(), item.confidence()),
+                    format_args!(
+                        " {pointer} {marker} {} ({}%)",
+                        label.as_str(),
+                        item.confidence()
+                    ),
                 );
             }
             let _ = write_to_inline(
@@ -1194,7 +1443,8 @@ mod tests {
 
     #[test]
     fn profile_vault_persists_and_restores_learned_intents_across_shell_restart() {
-        let mut vault = badger_intent::CachedProfileVault::new(badger_intent::FkProfileVault::new());
+        let mut vault =
+            badger_intent::CachedProfileVault::new(badger_intent::FkProfileVault::new());
 
         let mut shell_a = DesktopShell::demo();
         assert!(!shell_a.load_intent_profile(&mut vault).unwrap());
@@ -1210,5 +1460,39 @@ mod tests {
             shell_b.intent_engine().profile().total_selections(),
             shell_a.intent_engine().profile().total_selections()
         );
+    }
+
+    #[test]
+    fn quick_system_actions_preserve_active_task_focus_and_show_brief_confirmation() {
+        let mut shell = DesktopShell::demo();
+        let initial_focused = shell.workspace().focused_id().unwrap();
+        let initial_count = shell.workspace().task_count();
+        assert_eq!(
+            shell.system_preferences().appearance(),
+            ThemeAppearance::Light
+        );
+
+        // Execute one-shot quick action ("dark mode") — must NOT steal focus or open a task.
+        shell.set_query("dark mode");
+        let top = shell.proposals().top().expect("top proposal");
+        assert_eq!(top.category(), "Quick Action");
+        assert!(shell.handle_key(KeyEvent::Enter));
+
+        assert!(!shell.is_intent_open());
+        assert_eq!(shell.workspace().focused_id(), Some(initial_focused));
+        assert_eq!(shell.workspace().task_count(), initial_count);
+        assert_eq!(
+            shell.system_preferences().appearance(),
+            ThemeAppearance::Dark
+        );
+        assert_eq!(shell.notice(), "Dark mode enabled");
+
+        // Execute German one-shot quick action ("lauter") — still preserves focus.
+        shell.set_query("lauter");
+        assert!(shell.handle_key(KeyEvent::Enter));
+        assert_eq!(shell.workspace().focused_id(), Some(initial_focused));
+        assert_eq!(shell.workspace().task_count(), initial_count);
+        assert_eq!(shell.system_preferences().volume_percent(), 80);
+        assert_eq!(shell.notice(), "Volume: 80%");
     }
 }

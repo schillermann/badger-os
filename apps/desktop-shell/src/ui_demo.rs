@@ -32,15 +32,37 @@ impl UiTreeSource for SpreadsheetUi {
     }
 }
 
-/// Calculator app: expression input, result, and keypad grid.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct CalculatorUi;
+/// Calculator app: owns its expression input, output, and keypad grid inside a declarative
+/// [`UiTree`] (ADR-005: intent output lives strictly inside the dedicated target app).
+#[derive(Clone, Copy, Debug)]
+pub struct CalculatorUi<'a> {
+    expression: &'a str,
+}
 
-impl UiTreeSource for CalculatorUi {
+impl<'a> CalculatorUi<'a> {
+    /// Code-free primary constructor binding the app-owned expression string.
+    #[must_use]
+    pub const fn with_expression(expression: &'a str) -> Self {
+        Self { expression }
+    }
+}
+
+impl Default for CalculatorUi<'static> {
+    fn default() -> Self {
+        Self::with_expression("42 * 13")
+    }
+}
+
+impl UiTreeSource for CalculatorUi<'_> {
     fn ui_tree(&mut self) -> Result<UiTree, UiFault> {
+        let expr = if self.expression.is_empty() {
+            "42 * 13"
+        } else {
+            clipped(self.expression)
+        };
         UiTree::empty()
-            .with(0, UiNode::input("42 * 13", 1)?)?
-            .with(0, UiNode::text("= 546")?)?
+            .with(0, UiNode::input(expr, 1)?)?
+            .with(0, UiNode::text("App-owned calculation output")?)?
             .with(0, UiNode::Table { columns: 4 })?
             .with(1, UiNode::text("7")?)?
             .with(1, UiNode::text("8")?)?
@@ -166,7 +188,10 @@ impl UiTreeSource for TaskUiTreeSource<'_> {
         let title = UiText::parse(self.task.kind().label())?;
         match self.task.kind() {
             TaskKind::Spreadsheet => HeadedUiTree::new(SpreadsheetUi, title).ui_tree(),
-            TaskKind::Calculator => HeadedUiTree::new(CalculatorUi, title).ui_tree(),
+            TaskKind::Calculator => {
+                HeadedUiTree::new(CalculatorUi::with_expression(self.task.detail()), title)
+                    .ui_tree()
+            }
             TaskKind::Note => HeadedUiTree::new(NoteUi, title).ui_tree(),
             TaskKind::Settings => HeadedUiTree::new(SettingsUi, title).ui_tree(),
             TaskKind::WebResults => {

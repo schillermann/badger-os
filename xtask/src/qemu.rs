@@ -7,7 +7,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::cargo::ArtifactProfile;
+use crate::cargo::{ArtifactProfile, DesktopDeviceProfile, DeviceProfile, HeadlessDeviceProfile};
 use crate::task::{AnnouncedTask, DynamicProcess, Sequence, Task};
 
 const VIRTIO_BLK_IMAGE_BYTES: usize = 64 * 1024;
@@ -36,18 +36,20 @@ impl ScratchVirtioDisk {
     }
 }
 
-/// Shared VirtIO 1.2 MMIO v2 device flags (`blk`, `net`, `gpu`, `keyboard`) for QEMU `virt`.
-struct VirtioDeviceArgs<'a> {
+/// Shared VirtIO 1.2 MMIO v2 device flags (`blk`, `net`, plus any profile-supplied devices)
+/// for QEMU `virt`.
+struct VirtioDeviceArgs<'a, D> {
     disk: &'a ScratchVirtioDisk,
+    device: &'a D,
 }
 
-impl<'a> VirtioDeviceArgs<'a> {
-    const fn new(disk: &'a ScratchVirtioDisk) -> Self {
-        Self { disk }
+impl<'a, D: DeviceProfile> VirtioDeviceArgs<'a, D> {
+    const fn new(disk: &'a ScratchVirtioDisk, device: &'a D) -> Self {
+        Self { disk, device }
     }
 
     fn as_args(&self) -> Vec<OsString> {
-        vec![
+        let mut args = vec![
             OsString::from("-global"),
             OsString::from("virtio-mmio.force-legacy=false"),
             OsString::from("-drive"),
@@ -60,11 +62,14 @@ impl<'a> VirtioDeviceArgs<'a> {
             OsString::from(format!(
                 "virtio-net-device,netdev=net0,mac={VIRTIO_NET_MAC}"
             )),
-            OsString::from("-device"),
-            OsString::from("virtio-gpu-device"),
-            OsString::from("-device"),
-            OsString::from("virtio-keyboard-device"),
-        ]
+        ];
+        args.extend(
+            self.device
+                .qemu_extra_virtio_args()
+                .iter()
+                .map(OsString::from),
+        );
+        args
     }
 }
 
@@ -77,31 +82,52 @@ pub enum QemuDisplayMode {
     Graphical,
 }
 
-/// Launches the compiled `adapter-aarch64` ELF interactively inside `qemu-system-aarch64`.
-pub struct QemuMachine<'a, P> {
+/// Launches the compiled `adapter-aarch64` image interactively inside `qemu-system-aarch64`.
+pub struct QemuMachine<'a, P, D = HeadlessDeviceProfile> {
     workspace: &'a Path,
     profile: P,
+    device: D,
     display: QemuDisplayMode,
 }
 
-impl<'a, P> QemuMachine<'a, P> {
-    /// Primary code-free constructor specifying `display` mode.
-    pub const fn with_display(workspace: &'a Path, profile: P, display: QemuDisplayMode) -> Self {
+impl<'a, P, D> QemuMachine<'a, P, D> {
+    /// Primary code-free constructor specifying `device` profile and `display` mode.
+    pub const fn with_device(
+        workspace: &'a Path,
+        profile: P,
+        device: D,
+        display: QemuDisplayMode,
+    ) -> Self {
         Self {
             workspace,
             profile,
+            device,
             display,
         }
     }
+}
 
-    /// Secondary constructor launching headless (`-nographic`) interactive UART mode.
+impl<'a, P> QemuMachine<'a, P, HeadlessDeviceProfile> {
+    /// Secondary constructor launching headless (`-nographic`) interactive UART shell mode.
     pub const fn new(workspace: &'a Path, profile: P) -> Self {
-        Self::with_display(workspace, profile, QemuDisplayMode::Headless)
+        Self::with_device(
+            workspace,
+            profile,
+            HeadlessDeviceProfile::new(),
+            QemuDisplayMode::Headless,
+        )
     }
+}
 
-    /// Secondary constructor launching graphical QEMU VirtIO-GPU + VirtIO-Input mode.
+impl<'a, P> QemuMachine<'a, P, DesktopDeviceProfile> {
+    /// Secondary constructor launching graphical QEMU VirtIO-GPU + VirtIO-Input desktop mode.
     pub const fn graphical(workspace: &'a Path, profile: P) -> Self {
-        Self::with_display(workspace, profile, QemuDisplayMode::Graphical)
+        Self::with_device(
+            workspace,
+            profile,
+            DesktopDeviceProfile::new(),
+            QemuDisplayMode::Graphical,
+        )
     }
 }
 
@@ -141,12 +167,12 @@ impl<P: ArtifactProfile> Task for QemuRiscvMachine<'_, P> {
     }
 }
 
-impl<P: ArtifactProfile> Task for QemuMachine<'_, P> {
+impl<P: ArtifactProfile, D: DeviceProfile> Task for QemuMachine<'_, P, D> {
     fn perform(&self) -> Result<(), String> {
         let image = self.profile.binary_path(
             self.workspace,
             "aarch64-unknown-none",
-            "adapter-aarch64.img",
+            self.device.image_name(),
         );
         let disk = ScratchVirtioDisk::prepare(self.workspace)?;
         let mut args = vec![
@@ -159,7 +185,7 @@ impl<P: ArtifactProfile> Task for QemuMachine<'_, P> {
             OsString::from("-m"),
             OsString::from("512M"),
         ];
-        args.extend(VirtioDeviceArgs::new(&disk).as_args());
+        args.extend(VirtioDeviceArgs::new(&disk, &self.device).as_args());
         match self.display {
             QemuDisplayMode::Headless => {
                 args.push(OsString::from("-nographic"));
@@ -183,14 +209,19 @@ enum BootVerdict {
     Panicked,
 }
 
-/// Captured serial boot transcript classifying bring-up completion vs kernel panic.
-struct BootTranscript {
+/// Captured serial boot transcript classifying bring-up completion vs kernel panic
+/// polymorphically against a [`DeviceProfile`].
+struct BootTranscript<'a, D> {
+    device: &'a D,
     bytes: Vec<u8>,
 }
 
-impl BootTranscript {
-    const fn new() -> Self {
-        Self { bytes: Vec::new() }
+impl<'a, D: DeviceProfile> BootTranscript<'a, D> {
+    const fn new(device: &'a D) -> Self {
+        Self {
+            device,
+            bytes: Vec::new(),
+        }
     }
 
     fn append(&mut self, chunk: &[u8]) {
@@ -200,11 +231,10 @@ impl BootTranscript {
     fn verdict(&self) -> BootVerdict {
         let text = String::from_utf8_lossy(&self.bytes);
         if text.contains("[PANIC]") {
-            BootVerdict::Panicked
-        } else if text.contains(
+            return BootVerdict::Panicked;
+        }
+        let core_ready = text.contains(
             "[VIRTIO] Self-test ok: VirtIO-Blk (128 sectors R/W) & VirtIO-Net (52:54:00:12:34:56) + 3-tier NetCap verified\r\n",
-        ) && text.contains(
-            "[GFX  ] Self-test ok: VirtIO-GPU (640x480, dirty-rect scanout, 2 flushes) & VirtIO-Input (1x CapsLock+WASD) verified\r\n",
         ) && text.contains(
             "[INIT ] Root Capability Authority verified (3 services from declarative manifest, sealed)\r\n",
         ) && text.contains("[FDT  ] Board 'linux,dummy-virt'")
@@ -241,8 +271,9 @@ impl BootTranscript {
             )
             && text.contains("[CPU ] Architecture aarch64 active in EL1\r\n")
             && text.contains("[CAPS] ASID: 16-bit hardware")
-            && text.contains("[OK  ] Kernel up and running (idle loop).\r\n")
-        {
+            && text.contains("[OK  ] Kernel up and running (idle loop).\r\n");
+
+        if core_ready && self.device.matches_boot_transcript(&text) {
             BootVerdict::Ready
         } else {
             BootVerdict::Incomplete
@@ -288,12 +319,17 @@ struct PipedQemu {
 }
 
 impl PipedQemu {
-    fn spawn(workspace: &Path, board: &str, image: &Path) -> Result<Self, String> {
+    fn spawn<D: DeviceProfile>(
+        workspace: &Path,
+        board: &str,
+        image: &Path,
+        device: &D,
+    ) -> Result<Self, String> {
         let disk = ScratchVirtioDisk::prepare(workspace)?;
         let mut child = Command::new("qemu-system-aarch64")
             .current_dir(workspace)
             .args(["-M", board, "-cpu", "cortex-a72", "-smp", "4", "-m", "128M"])
-            .args(VirtioDeviceArgs::new(&disk).as_args())
+            .args(VirtioDeviceArgs::new(&disk, device).as_args())
             .args(["-display", "none", "-serial", "stdio", "-kernel"])
             .arg(image)
             .stdin(Stdio::null())
@@ -313,9 +349,14 @@ impl PipedQemu {
         Ok(Self { child, serial_rx })
     }
 
-    fn await_ready(&self, board: &str, timeout: Duration) -> Result<(), String> {
+    fn await_ready<D: DeviceProfile>(
+        &self,
+        board: &str,
+        device: &D,
+        timeout: Duration,
+    ) -> Result<(), String> {
         let deadline = Instant::now() + timeout;
-        let mut transcript = BootTranscript::new();
+        let mut transcript = BootTranscript::new(device);
 
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -358,64 +399,85 @@ impl Drop for PipedQemu {
     }
 }
 
-/// Automated headless QEMU boot probe verifying `adapter-aarch64` bring-up on `board`.
-pub struct QemuBootProbe<'a, P> {
+/// Automated headless QEMU boot probe verifying `adapter-aarch64` bring-up on `board`
+/// under a specific ADR-005 [`DeviceProfile`].
+pub struct QemuBootProbe<'a, P, D = DesktopDeviceProfile> {
     workspace: &'a Path,
     board: &'a str,
     profile: P,
+    device: D,
 }
 
-impl<'a, P> QemuBootProbe<'a, P> {
-    pub const fn new(workspace: &'a Path, board: &'a str, profile: P) -> Self {
+impl<'a, P, D> QemuBootProbe<'a, P, D> {
+    /// Primary code-free constructor.
+    pub const fn with_device(workspace: &'a Path, board: &'a str, profile: P, device: D) -> Self {
         Self {
             workspace,
             board,
             profile,
+            device,
         }
     }
 }
 
-impl<P: ArtifactProfile> Task for QemuBootProbe<'_, P> {
+impl<'a, P> QemuBootProbe<'a, P, DesktopDeviceProfile> {
+    /// Secondary constructor probing the Classic PC graphical desktop profile.
+    pub const fn new(workspace: &'a Path, board: &'a str, profile: P) -> Self {
+        Self::with_device(workspace, board, profile, DesktopDeviceProfile::new())
+    }
+}
+
+impl<'a, P> QemuBootProbe<'a, P, HeadlessDeviceProfile> {
+    /// Secondary constructor probing the Headless SBC / Bring-up profile.
+    pub const fn headless(workspace: &'a Path, board: &'a str, profile: P) -> Self {
+        Self::with_device(workspace, board, profile, HeadlessDeviceProfile::new())
+    }
+}
+
+impl<P: ArtifactProfile, D: DeviceProfile> Task for QemuBootProbe<'_, P, D> {
     fn perform(&self) -> Result<(), String> {
         let image = self.profile.binary_path(
             self.workspace,
             "aarch64-unknown-none",
-            "adapter-aarch64.img",
+            self.device.image_name(),
         );
-        let qemu = PipedQemu::spawn(self.workspace, self.board, &image)?;
-        qemu.await_ready(self.board, Duration::from_secs(5))
+        let qemu = PipedQemu::spawn(self.workspace, self.board, &image, &self.device)?;
+        qemu.await_ready(self.board, &self.device, Duration::from_secs(5))
     }
 }
 
-/// Envelope executing headless QEMU boot smoke tests across both `EL1` (`virt`)
-/// and `EL2 -> EL1` (`virt,virtualization=on`) entry paths.
+type DesktopProbe<'a, P> = AnnouncedTask<'static, QemuBootProbe<'a, P, DesktopDeviceProfile>>;
+type HeadlessProbe<'a, P> = AnnouncedTask<'static, QemuBootProbe<'a, P, HeadlessDeviceProfile>>;
+type SmokePipeline<'a, P> =
+    Sequence<DesktopProbe<'a, P>, Sequence<DesktopProbe<'a, P>, HeadlessProbe<'a, P>>>;
+
+/// Envelope executing QEMU boot smoke tests across both `EL1` (`virt`) and `EL2 -> EL1`
+/// (`virt,virtualization=on`) for the desktop profile plus `EL1` for the headless profile.
 pub struct QemuSmokeTest<'a, P> {
-    inner: Sequence<
-        AnnouncedTask<'static, QemuBootProbe<'a, P>>,
-        AnnouncedTask<'static, QemuBootProbe<'a, P>>,
-    >,
+    inner: SmokePipeline<'a, P>,
 }
 
 impl<'a, P: Copy> QemuSmokeTest<'a, P> {
-    const fn from_inner(
-        inner: Sequence<
-            AnnouncedTask<'static, QemuBootProbe<'a, P>>,
-            AnnouncedTask<'static, QemuBootProbe<'a, P>>,
-        >,
-    ) -> Self {
+    const fn from_inner(inner: SmokePipeline<'a, P>) -> Self {
         Self { inner }
     }
 
-    /// Secondary constructor probing both direct `EL1` and `EL2 -> EL1` QEMU boot paths.
+    /// Secondary constructor probing desktop (`EL1` + `EL2 -> EL1`) and headless (`EL1`) profiles.
     pub const fn new(workspace: &'a Path, profile: P) -> Self {
         Self::from_inner(Sequence::new(
             AnnouncedTask::new(
-                "Probing QEMU boot in direct EL1 mode (-M virt)",
+                "Probing QEMU desktop boot in direct EL1 mode (-M virt)",
                 QemuBootProbe::new(workspace, "virt", profile),
             ),
-            AnnouncedTask::new(
-                "Probing QEMU boot via EL2 -> EL1 transition (-M virt,virtualization=on)",
-                QemuBootProbe::new(workspace, "virt,virtualization=on", profile),
+            Sequence::new(
+                AnnouncedTask::new(
+                    "Probing QEMU desktop boot via EL2 -> EL1 transition (-M virt,virtualization=on)",
+                    QemuBootProbe::new(workspace, "virt,virtualization=on", profile),
+                ),
+                AnnouncedTask::new(
+                    "Probing QEMU headless profile boot in direct EL1 mode (-M virt, no GPU)",
+                    QemuBootProbe::headless(workspace, "virt", profile),
+                ),
             ),
         ))
     }
@@ -433,7 +495,9 @@ mod tests {
 
     #[test]
     fn transcript_detects_ready_milestone_only_when_el1_caps_and_ok_are_present() {
-        let mut transcript = BootTranscript::new();
+        let desktop = DesktopDeviceProfile::new();
+        let mut transcript = BootTranscript::new(&desktop);
+        transcript.append(b"Badger OS - AArch64 Desktop Profile\r\n");
         transcript.append(
             b"[FDT  ] Board 'linux,dummy-virt' (CPUs=4, RAM=0x40000000..0x48000000 (128 MiB), reserved=1, devs=8, virtio=32)\r\n",
         );
@@ -489,7 +553,8 @@ mod tests {
 
     #[test]
     fn transcript_flags_kernel_panic_immediately() {
-        let mut transcript = BootTranscript::new();
+        let desktop = DesktopDeviceProfile::new();
+        let mut transcript = BootTranscript::new(&desktop);
         transcript.append(b"[PANIC] assertion failed\r\n");
         assert_eq!(transcript.verdict(), BootVerdict::Panicked);
     }

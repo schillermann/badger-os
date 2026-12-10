@@ -3998,7 +3998,11 @@ mod tests {
                 let gated = CapabilityGatedProjectPortal::new(&mut portal, &registry, rw_cap, pid);
                 let mut audited = AuditedProjectPortal::new(gated, RingProjectLog::<16>::new());
                 audited
-                    .write_file(&p_cargo, EntryKind::Blob, b"[package]\nname = \"badger-demo\"\n")
+                    .write_file(
+                        &p_cargo,
+                        EntryKind::Blob,
+                        b"[package]\nname = \"badger-demo\"\n",
+                    )
                     .unwrap();
                 audited
                     .write_file(&p_main, EntryKind::Executable, b"fn main() {}\n")
@@ -4026,7 +4030,8 @@ mod tests {
             // Subtree-scoped portal confines a tool strictly to src/
             {
                 let gated = CapabilityGatedProjectPortal::new(&mut portal, &registry, rw_cap, pid);
-                let mut src_only = SubtreeScopedPortal::new(gated, ScopedPath::parse("src").unwrap());
+                let mut src_only =
+                    SubtreeScopedPortal::new(gated, ScopedPath::parse("src").unwrap());
                 let mut src_entries = [None; 4];
                 let n = src_only.list_entries(&mut src_entries).unwrap();
                 assert_eq!(n, 1);
@@ -4035,7 +4040,8 @@ mod tests {
 
             // Export excluding .git/ to a real Store-mode ZIP
             let zip_sink = ZipProjectionSink::<8>::new(&mut zip_buf);
-            let mut filtered = PrefixFilteringSink::new(zip_sink, ".git", PrefixFilterMode::Exclude);
+            let mut filtered =
+                PrefixFilteringSink::new(zip_sink, ".git", PrefixFilterMode::Exclude);
             PortalProjectionSource::<_, 16, 512>::new(&mut portal)
                 .drive(&mut filtered)
                 .unwrap();
@@ -4066,8 +4072,11 @@ mod tests {
         let loaded_catalog: ContentCatalog = {
             let idx_disk = FkRamDisk::<64>::new();
             let idx_store = LogStore::<_, 64, 16, 16, 4>::format(idx_disk, 8).unwrap();
-            let (mut svc, owner) =
-                StorageService::<_, _, 4, 8, 8, 8, 1024, 1600>::bootstrap(idx_store, ChaCha20Poly1305::new(), 99);
+            let (mut svc, owner) = StorageService::<_, _, 4, 8, 8, 8, 1024, 1600>::bootstrap(
+                idx_store,
+                ChaCha20Poly1305::new(),
+                99,
+            );
             svc.create_realm(&owner, realm, QuotaLimit::new(4096, 32))
                 .unwrap();
             let rcap = svc
@@ -4082,7 +4091,9 @@ mod tests {
                 .unwrap();
 
             let mut idx = AuditedContentIndex::new(
-                CachedContentIndex::new(RealmContentIndex::new(&mut svc, receipt.data_cap()).unwrap()),
+                CachedContentIndex::new(
+                    RealmContentIndex::new(&mut svc, receipt.data_cap()).unwrap(),
+                ),
                 RingCatalogLog::<8>::new(),
             );
             idx.upsert(
@@ -4101,12 +4112,132 @@ mod tests {
         };
 
         let engine = IntentEngine::new();
-        let resolver = OfflineOnlyResolver::new(ContentSearchResolver::new(&engine, &loaded_catalog));
+        let resolver =
+            OfflineOnlyResolver::new(ContentSearchResolver::new(&engine, &loaded_catalog));
         let proposals = resolver.resolve("github");
         let top = proposals.top().expect("project proposal");
         assert!(matches!(
             top.action(),
             ResolvedAction::OpenContent { hash, kind: ContentKind::Project, .. } if hash == snap_root
         ));
+    }
+
+    #[test]
+    fn linux_sim_adr005_stateless_intent_dispatch_focus_preservation_and_domain_isolation() {
+        use badger_intent::{
+            AuditedDispatcher, DispatchFault, DispatchOutcome, DomainIsolatedDispatcher, FixedStr,
+            FkIntentDispatcher, FkQuickSystemExecutor, FocusDisposition, FocusPreservingDispatcher,
+            FollowUpState, IntentEngine, IntentKind, IntentRequest, OfflineOnlyDispatcher,
+            OpenTaskRef, OpenTaskSwitchResolver, QuickAction, QuickActionResolver, ResolvedAction,
+            RingDispatchLog, StatelessIntentSurface, TargetAppKind,
+        };
+
+        let engine = IntentEngine::new();
+        let mut with_tasks = OpenTaskSwitchResolver::<_, 4>::new(&engine);
+        with_tasks.add_task(OpenTaskRef::new(9, "Budget Q4", false));
+        let resolver = QuickActionResolver::new(with_tasks);
+
+        let dispatcher = AuditedDispatcher::new(
+            DomainIsolatedDispatcher::<_, 8>::new(OfflineOnlyDispatcher::new(
+                FocusPreservingDispatcher::new(
+                    FkIntentDispatcher::new(),
+                    FkQuickSystemExecutor::new(),
+                ),
+            )),
+            RingDispatchLog::<16>::new(),
+        );
+        let mut surface = StatelessIntentSurface::new(resolver, dispatcher);
+
+        // 1. One-shot quick system action preserves focus without invoking the app dispatcher.
+        let quick = surface.submit("dark mode", 0).unwrap();
+        assert_eq!(quick.focus_disposition(), FocusDisposition::PreserveFocus);
+        assert!(matches!(
+            quick,
+            DispatchOutcome::QuickActionConfirmed {
+                action: QuickAction::ToggleDarkMode,
+                ..
+            }
+        ));
+        assert_eq!(
+            surface
+                .dispatcher()
+                .inner()
+                .inner()
+                .inner()
+                .inner()
+                .dispatched_count(),
+            0
+        );
+
+        // 2. App-opening intent dispatches to its dedicated Calculator target with query payload.
+        let calc = surface.submit("42 * 13", 0).unwrap();
+        assert_eq!(calc.focus_disposition(), FocusDisposition::FocusApp);
+        assert_eq!(
+            calc,
+            DispatchOutcome::AppTaskOpened {
+                task_id: 1,
+                target: TargetAppKind::Calculator,
+                follow_up: FollowUpState::Settled,
+            }
+        );
+        assert_eq!(
+            surface
+                .dispatcher()
+                .inner()
+                .inner()
+                .inner()
+                .inner()
+                .last_query(),
+            "42 * 13"
+        );
+
+        // 3. Settings intent signals follow-up input via FollowUpState::PendingInput.
+        let settings = surface.submit("einstellungen", 0).unwrap();
+        assert_eq!(
+            settings,
+            DispatchOutcome::AppTaskOpened {
+                task_id: 2,
+                target: TargetAppKind::Settings,
+                follow_up: FollowUpState::PendingInput,
+            }
+        );
+
+        // 4. Open task switching focuses the existing task directly.
+        let switched = surface.submit("budget", 0).unwrap();
+        assert_eq!(
+            switched,
+            DispatchOutcome::ExistingTaskFocused { task_id: 9 }
+        );
+
+        // 5. OfflineOnlyDispatcher rejects external WebSearch dispatch.
+        let blocked = surface.submit("Rezept Pfannkuchen", 0).unwrap_err();
+        assert_eq!(blocked, DispatchFault::OfflinePolicyBlocked);
+
+        // 6. DomainIsolatedDispatcher rejects a catch-all cross-domain app.
+        let app_calc = IntentRequest::new(
+            ResolvedAction::LaunchApp {
+                app_id: 500,
+                intent: IntentKind::CalculatorOpen,
+                label: FixedStr::from_str_truncating("PocketCalc"),
+            },
+            "7 * 8",
+        );
+        assert!(surface.dispatch_request(app_calc).is_ok());
+
+        let catch_all_attempt = IntentRequest::new(
+            ResolvedAction::LaunchApp {
+                app_id: 500,
+                intent: IntentKind::SystemSettings,
+                label: FixedStr::from_str_truncating("CatchAllOutput"),
+            },
+            "wifi password",
+        );
+        assert_eq!(
+            surface.dispatch_request(catch_all_attempt),
+            Err(DispatchFault::CrossDomainCatchAllForbidden { app_id: 500 })
+        );
+
+        // 7. Audit log captured all 7 dispatch attempts.
+        assert_eq!(surface.dispatcher().sink().total(), 7);
     }
 }

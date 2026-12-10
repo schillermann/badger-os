@@ -5,21 +5,38 @@ edition = "2021"
 description = "AArch64 bare-metal hardware adapter for Badger OS"
 license = "MIT"
 
+[features]
+default = ["profile-desktop"]
+profile-desktop = [
+    "dep:badger-compositor",
+    "dep:badger-intent",
+    "dep:badger-virtio-gpu",
+    "dep:badger-virtio-input",
+    "dep:badger-workspace",
+]
+profile-headless = [
+    "dep:badger-loader",
+    "dep:badger-privacy",
+    "dep:badger-shell",
+    "dep:badger-storage",
+    "dep:badger-store",
+]
+
 [dependencies]
 badger-abi = { path = "../../../abi" }
-badger-compositor = { path = "../../../services/compositor" }
+badger-compositor = { path = "../../../services/compositor", optional = true }
 badger-core = { path = "../../core" }
 badger-dma = { path = "../../../dma" }
-badger-intent = { path = "../../../services/intent" }
-badger-loader = { path = "../../../services/loader" }
-badger-privacy = { path = "../../../services/privacy" }
-badger-shell = { path = "../../../apps/shell" }
-badger-storage = { path = "../../../services/storage" }
-badger-store = { path = "../../../store" }
+badger-intent = { path = "../../../services/intent", optional = true }
+badger-loader = { path = "../../../services/loader", optional = true }
+badger-privacy = { path = "../../../services/privacy", optional = true }
+badger-shell = { path = "../../../apps/shell", optional = true }
+badger-storage = { path = "../../../services/storage", optional = true }
+badger-store = { path = "../../../store", optional = true }
 badger-virtio = { path = "../../../drivers/virtio" }
-badger-virtio-gpu = { path = "../../../drivers/virtio-gpu" }
-badger-virtio-input = { path = "../../../drivers/virtio-input" }
-badger-workspace = { path = "../../../services/workspace" }
+badger-virtio-gpu = { path = "../../../drivers/virtio-gpu", optional = true }
+badger-virtio-input = { path = "../../../drivers/virtio-input", optional = true }
+badger-workspace = { path = "../../../services/workspace", optional = true }
 
 [[bin]]
 name = "adapter-aarch64"

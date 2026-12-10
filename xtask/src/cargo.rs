@@ -118,6 +118,129 @@ impl ArtifactProfile for ReleaseProfile {
     }
 }
 
+/// Polymorphic ADR-005 device profile contract separating Classic PC graphical boot
+/// (`profile-desktop`, no `badger-shell`) from Headless SBC / Bring-up boot
+/// (`profile-headless`, no graphics/compositor stack).
+pub trait DeviceProfile {
+    /// Human-readable device profile label (`"desktop"` or `"headless"`).
+    fn label(&self) -> &'static str;
+
+    /// Immutable Cargo feature flags selecting this device profile exclusively.
+    fn cargo_feature_flags(&self) -> &'static [&'static str];
+
+    /// Flat ARM64 boot image filename produced for this device profile.
+    fn image_name(&self) -> &'static str;
+
+    /// Extra QEMU VirtIO device arguments required exclusively by this profile.
+    fn qemu_extra_virtio_args(&self) -> &'static [&'static str];
+
+    /// Verifies that a captured QEMU serial boot transcript satisfies this profile's
+    /// required bring-up markers and isolation invariants.
+    fn matches_boot_transcript(&self, transcript: &str) -> bool;
+}
+
+impl<D: DeviceProfile + ?Sized> DeviceProfile for &D {
+    fn label(&self) -> &'static str {
+        (**self).label()
+    }
+
+    fn cargo_feature_flags(&self) -> &'static [&'static str] {
+        (**self).cargo_feature_flags()
+    }
+
+    fn image_name(&self) -> &'static str {
+        (**self).image_name()
+    }
+
+    fn qemu_extra_virtio_args(&self) -> &'static [&'static str] {
+        (**self).qemu_extra_virtio_args()
+    }
+
+    fn matches_boot_transcript(&self, transcript: &str) -> bool {
+        (**self).matches_boot_transcript(transcript)
+    }
+}
+
+/// Classic PC graphical device profile (`profile-desktop`): boots directly into
+/// `badger-compositor` + Intent-First Desktop with zero `badger-shell` in the boot path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DesktopDeviceProfile;
+
+impl DesktopDeviceProfile {
+    /// Code-free constructor.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl DeviceProfile for DesktopDeviceProfile {
+    fn label(&self) -> &'static str {
+        "desktop"
+    }
+
+    fn cargo_feature_flags(&self) -> &'static [&'static str] {
+        &["--no-default-features", "--features", "profile-desktop"]
+    }
+
+    fn image_name(&self) -> &'static str {
+        "adapter-aarch64-desktop.img"
+    }
+
+    fn qemu_extra_virtio_args(&self) -> &'static [&'static str] {
+        &[
+            "-device",
+            "virtio-gpu-device",
+            "-device",
+            "virtio-keyboard-device",
+        ]
+    }
+
+    fn matches_boot_transcript(&self, transcript: &str) -> bool {
+        transcript.contains("Badger OS - AArch64 Desktop Profile")
+            && transcript.contains(
+                "[GFX  ] Self-test ok: VirtIO-GPU (640x480, dirty-rect scanout, 2 flushes) & VirtIO-Input (1x CapsLock+WASD) verified\r\n",
+            )
+            && !transcript.contains("Badger OS Interactive Shell")
+    }
+}
+
+/// Headless SBC / Bring-up device profile (`profile-headless`): boots into `badger-shell`
+/// over serial UART with zero graphics or compositor stack compiled in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HeadlessDeviceProfile;
+
+impl HeadlessDeviceProfile {
+    /// Code-free constructor.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl DeviceProfile for HeadlessDeviceProfile {
+    fn label(&self) -> &'static str {
+        "headless"
+    }
+
+    fn cargo_feature_flags(&self) -> &'static [&'static str] {
+        &["--no-default-features", "--features", "profile-headless"]
+    }
+
+    fn image_name(&self) -> &'static str {
+        "adapter-aarch64-headless.img"
+    }
+
+    fn qemu_extra_virtio_args(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn matches_boot_transcript(&self, transcript: &str) -> bool {
+        transcript.contains("Badger OS - AArch64 Headless Profile")
+            && !transcript.contains("[GFX  ]")
+    }
+}
+
 /// Envelope verifying uniform Rust formatting across the workspace (`cargo fmt --check`).
 pub struct FormatAudit<'a> {
     inner: StaticProcess<'a>,
@@ -145,19 +268,26 @@ impl Task for FormatAudit<'_> {
 }
 
 /// Envelope enforcing zero Clippy warnings (`-D warnings`) across host and bare-metal targets
-/// (`aarch64-unknown-none` and `riscv64gc-unknown-none-elf`).
+/// (`aarch64-unknown-none` desktop + headless profiles, and `riscv64gc-unknown-none-elf`).
 pub struct ClippyAudit<'a> {
-    inner: Sequence<StaticProcess<'a>, Sequence<StaticProcess<'a>, StaticProcess<'a>>>,
+    inner: Sequence<
+        StaticProcess<'a>,
+        Sequence<StaticProcess<'a>, Sequence<StaticProcess<'a>, StaticProcess<'a>>>,
+    >,
 }
 
 impl<'a> ClippyAudit<'a> {
     const fn from_inner(
-        inner: Sequence<StaticProcess<'a>, Sequence<StaticProcess<'a>, StaticProcess<'a>>>,
+        inner: Sequence<
+            StaticProcess<'a>,
+            Sequence<StaticProcess<'a>, Sequence<StaticProcess<'a>, StaticProcess<'a>>>,
+        >,
     ) -> Self {
         Self { inner }
     }
 
-    /// Secondary constructor auditing host workspace crates, `adapter-aarch64`, and `adapter-riscv64`.
+    /// Secondary constructor auditing host workspace crates, `adapter-aarch64` (both
+    /// `profile-desktop` and `profile-headless`), and `adapter-riscv64`.
     pub const fn new(workspace: &'a Path) -> Self {
         Self::from_inner(Sequence::new(
             StaticProcess::new(
@@ -200,40 +330,9 @@ impl<'a> ClippyAudit<'a> {
                         "clippy",
                         "--package",
                         "adapter-aarch64",
-                        "--package",
-                        "badger-abi",
-                        "--package",
-                        "badger-dma",
-                        "--package",
-                        "badger-app-demo-calc",
-                        "--package",
-                        "badger-app-demo-echo",
-                        "--package",
-                        "badger-app-ipc-client",
-                        "--package",
-                        "badger-app-ipc-server",
-                        "--package",
-                        "badger-shell",
-                        "--package",
-                        "badger-driver-pl011",
-                        "--package",
-                        "badger-rpi",
-                        "--package",
-                        "badger-driver-rpi-sd",
-                        "--package",
-                        "badger-virtio",
-                        "--package",
-                        "badger-driver-virtio-blk",
-                        "--package",
-                        "badger-driver-virtio-net",
-                        "--package",
-                        "badger-store",
-                        "--package",
-                        "badger-storage",
-                        "--package",
-                        "badger-privacy",
-                        "--package",
-                        "badger-loader",
+                        "--no-default-features",
+                        "--features",
+                        "profile-desktop",
                         "--target",
                         "aarch64-unknown-none",
                         "--",
@@ -241,41 +340,94 @@ impl<'a> ClippyAudit<'a> {
                         "warnings",
                     ],
                 ),
-                StaticProcess::new(
-                    workspace,
-                    "cargo",
-                    &[
-                        "clippy",
-                        "--package",
-                        "adapter-riscv64",
-                        "--package",
-                        "badger-riscv64",
-                        "--package",
-                        "badger-core",
-                        "--package",
-                        "badger-abi",
-                        "--package",
-                        "badger-dma",
-                        "--package",
-                        "badger-app-demo-calc",
-                        "--package",
-                        "badger-app-demo-echo",
-                        "--package",
-                        "badger-app-ipc-client",
-                        "--package",
-                        "badger-app-ipc-server",
-                        "--package",
-                        "badger-virtio",
-                        "--package",
-                        "badger-driver-virtio-blk",
-                        "--package",
-                        "badger-driver-virtio-net",
-                        "--target",
-                        "riscv64gc-unknown-none-elf",
-                        "--",
-                        "-D",
-                        "warnings",
-                    ],
+                Sequence::new(
+                    StaticProcess::new(
+                        workspace,
+                        "cargo",
+                        &[
+                            "clippy",
+                            "--package",
+                            "adapter-aarch64",
+                            "--no-default-features",
+                            "--features",
+                            "profile-headless",
+                            "--package",
+                            "badger-abi",
+                            "--package",
+                            "badger-dma",
+                            "--package",
+                            "badger-app-demo-calc",
+                            "--package",
+                            "badger-app-demo-echo",
+                            "--package",
+                            "badger-app-ipc-client",
+                            "--package",
+                            "badger-app-ipc-server",
+                            "--package",
+                            "badger-shell",
+                            "--package",
+                            "badger-driver-pl011",
+                            "--package",
+                            "badger-rpi",
+                            "--package",
+                            "badger-driver-rpi-sd",
+                            "--package",
+                            "badger-virtio",
+                            "--package",
+                            "badger-driver-virtio-blk",
+                            "--package",
+                            "badger-driver-virtio-net",
+                            "--package",
+                            "badger-store",
+                            "--package",
+                            "badger-storage",
+                            "--package",
+                            "badger-privacy",
+                            "--package",
+                            "badger-loader",
+                            "--target",
+                            "aarch64-unknown-none",
+                            "--",
+                            "-D",
+                            "warnings",
+                        ],
+                    ),
+                    StaticProcess::new(
+                        workspace,
+                        "cargo",
+                        &[
+                            "clippy",
+                            "--package",
+                            "adapter-riscv64",
+                            "--package",
+                            "badger-riscv64",
+                            "--package",
+                            "badger-core",
+                            "--package",
+                            "badger-abi",
+                            "--package",
+                            "badger-dma",
+                            "--package",
+                            "badger-app-demo-calc",
+                            "--package",
+                            "badger-app-demo-echo",
+                            "--package",
+                            "badger-app-ipc-client",
+                            "--package",
+                            "badger-app-ipc-server",
+                            "--package",
+                            "badger-virtio",
+                            "--package",
+                            "badger-driver-virtio-blk",
+                            "--package",
+                            "badger-driver-virtio-net",
+                            "--target",
+                            "riscv64gc-unknown-none-elf",
+                            "--",
+                            "-D",
+                            "warnings",
+                        ],
+                    ),
                 ),
             ),
         ))
@@ -340,20 +492,25 @@ impl Task for QualityGate<'_> {
     }
 }
 
-/// Extracts a flat ARM64 boot image (`adapter-aarch64.img`) from the compiled ELF via `rust-objcopy`
+/// Extracts a flat ARM64 boot image from the compiled ELF via `rust-objcopy`
 /// so QEMU and firmware recognize the 64-byte ARM64 Image header and pass a live FDT in `x0`.
-struct RawKernelImage<'a, P> {
+struct RawKernelImage<'a, P, D> {
     workspace: &'a Path,
     profile: P,
+    device: D,
 }
 
-impl<'a, P> RawKernelImage<'a, P> {
-    const fn new(workspace: &'a Path, profile: P) -> Self {
-        Self { workspace, profile }
+impl<'a, P, D> RawKernelImage<'a, P, D> {
+    const fn new(workspace: &'a Path, profile: P, device: D) -> Self {
+        Self {
+            workspace,
+            profile,
+            device,
+        }
     }
 }
 
-impl<P: ArtifactProfile> Task for RawKernelImage<'_, P> {
+impl<P: ArtifactProfile, D: DeviceProfile> Task for RawKernelImage<'_, P, D> {
     fn perform(&self) -> Result<(), String> {
         let elf =
             self.profile
@@ -361,7 +518,7 @@ impl<P: ArtifactProfile> Task for RawKernelImage<'_, P> {
         let img = self.profile.binary_path(
             self.workspace,
             "aarch64-unknown-none",
-            "adapter-aarch64.img",
+            self.device.image_name(),
         );
         let args = vec![
             OsString::from("-O"),
@@ -373,20 +530,40 @@ impl<P: ArtifactProfile> Task for RawKernelImage<'_, P> {
     }
 }
 
-/// Compiles `adapter-aarch64` for the bare-metal `aarch64-unknown-none` target and generates its
-/// flat ARM64 boot image (`adapter-aarch64.img`).
-pub struct KernelCompilation<'a, P> {
+/// Compiles `adapter-aarch64` for the bare-metal `aarch64-unknown-none` target under a specific
+/// ADR-005 [`DeviceProfile`] and generates its flat ARM64 boot image.
+pub struct KernelCompilation<'a, P, D = DesktopDeviceProfile> {
     workspace: &'a Path,
     profile: P,
+    device: D,
 }
 
-impl<'a, P> KernelCompilation<'a, P> {
-    pub const fn new(workspace: &'a Path, profile: P) -> Self {
-        Self { workspace, profile }
+impl<'a, P, D> KernelCompilation<'a, P, D> {
+    /// Primary code-free constructor binding `workspace`, artifact `profile`, and `device` profile.
+    pub const fn with_device(workspace: &'a Path, profile: P, device: D) -> Self {
+        Self {
+            workspace,
+            profile,
+            device,
+        }
     }
 }
 
-impl<P: ArtifactProfile> Task for KernelCompilation<'_, P> {
+impl<'a, P> KernelCompilation<'a, P, DesktopDeviceProfile> {
+    /// Secondary constructor targeting the Classic PC graphical desktop profile (`profile-desktop`).
+    pub const fn new(workspace: &'a Path, profile: P) -> Self {
+        Self::with_device(workspace, profile, DesktopDeviceProfile::new())
+    }
+}
+
+impl<'a, P> KernelCompilation<'a, P, HeadlessDeviceProfile> {
+    /// Secondary constructor targeting the Headless SBC / Bring-up profile (`profile-headless`).
+    pub const fn headless(workspace: &'a Path, profile: P) -> Self {
+        Self::with_device(workspace, profile, HeadlessDeviceProfile::new())
+    }
+}
+
+impl<P: ArtifactProfile, D: DeviceProfile> Task for KernelCompilation<'_, P, D> {
     fn perform(&self) -> Result<(), String> {
         let args = [
             "build",
@@ -396,39 +573,55 @@ impl<P: ArtifactProfile> Task for KernelCompilation<'_, P> {
             "aarch64-unknown-none",
         ]
         .iter()
+        .chain(self.device.cargo_feature_flags())
         .chain(self.profile.cargo_flags())
         .map(OsString::from)
         .collect();
         DynamicProcess::new(self.workspace, "cargo", args).perform()?;
-        RawKernelImage::new(self.workspace, &self.profile).perform()
+        RawKernelImage::new(self.workspace, &self.profile, &self.device).perform()
     }
 }
 
 /// Envelope encapsulating the timed, announced `adapter-aarch64` compilation pipeline.
-pub struct WatchedBuild<'a, P> {
-    inner: TimedTask<'static, AnnouncedTask<'static, KernelCompilation<'a, P>>>,
+pub struct WatchedBuild<'a, P, D = DesktopDeviceProfile> {
+    inner: TimedTask<'static, AnnouncedTask<'static, KernelCompilation<'a, P, D>>>,
 }
 
-impl<'a, P> WatchedBuild<'a, P> {
+impl<'a, P, D> WatchedBuild<'a, P, D> {
     const fn from_inner(
-        inner: TimedTask<'static, AnnouncedTask<'static, KernelCompilation<'a, P>>>,
+        inner: TimedTask<'static, AnnouncedTask<'static, KernelCompilation<'a, P, D>>>,
     ) -> Self {
         Self { inner }
     }
+}
 
-    /// Secondary constructor wrapping `KernelCompilation` in timing and announcements.
+impl<'a, P> WatchedBuild<'a, P, DesktopDeviceProfile> {
+    /// Secondary constructor wrapping desktop `KernelCompilation` in timing and announcements.
     pub const fn new(workspace: &'a Path, profile: P) -> Self {
         Self::from_inner(TimedTask::new(
-            "adapter-aarch64 build",
+            "adapter-aarch64 desktop build",
             AnnouncedTask::new(
-                "Compiling adapter-aarch64 (aarch64-unknown-none)",
+                "Compiling adapter-aarch64 [profile-desktop] (aarch64-unknown-none)",
                 KernelCompilation::new(workspace, profile),
             ),
         ))
     }
 }
 
-impl<P: ArtifactProfile> Task for WatchedBuild<'_, P> {
+impl<'a, P> WatchedBuild<'a, P, HeadlessDeviceProfile> {
+    /// Secondary constructor wrapping headless `KernelCompilation` in timing and announcements.
+    pub const fn headless(workspace: &'a Path, profile: P) -> Self {
+        Self::from_inner(TimedTask::new(
+            "adapter-aarch64 headless build",
+            AnnouncedTask::new(
+                "Compiling adapter-aarch64 [profile-headless] (aarch64-unknown-none)",
+                KernelCompilation::headless(workspace, profile),
+            ),
+        ))
+    }
+}
+
+impl<P: ArtifactProfile, D: DeviceProfile> Task for WatchedBuild<'_, P, D> {
     fn perform(&self) -> Result<(), String> {
         self.inner.perform()
     }
