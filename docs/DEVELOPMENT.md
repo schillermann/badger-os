@@ -49,37 +49,52 @@ Badger OS is built on a strict **Defense-in-Depth** model that brings Rust's com
 
 ### 1. System Packages (Ubuntu / Debian)
 
-To build and emulate Badger OS on the `AArch64` reference target, install the QEMU system emulator and multi-architecture GDB debugger:
+To build and emulate Badger OS on the `AArch64` reference target (including the graphical QEMU desktop), install the QEMU system emulator, GUI display backend, and multi-architecture GDB debugger:
 
 ```bash
 sudo apt update
-sudo apt install qemu-system-arm gdb-multiarch
+sudo apt install qemu-system-arm qemu-system-gui gdb-multiarch
 ```
 
-*(Note: The `qemu-system-arm` package includes the 64-bit `qemu-system-aarch64` binary).*
+*(Notes: `qemu-system-arm` includes the 64-bit `qemu-system-aarch64` binary. `qemu-system-gui` provides the GTK/SDL window backend required by `cargo xtask run-gui` on minimal/server Ubuntu installs; an active X11, Wayland, or WSLg session is also required. `gdb-multiarch` is only needed for GDB debugging.)*
+
+For optional `x86_64` UEFI (`q35` + OVMF) or `riscv64` emulation:
+
+```bash
+sudo apt install qemu-system-x86 ovmf qemu-system-misc
+```
 
 ### 2. Rust Toolchain Setup
 
 Add the bare-metal `AArch64` target and LLVM binary utilities to your Rust toolchain:
 
 ```bash
-# Add the bare-metal 64-bit ARM target
+# Add the bare-metal 64-bit ARM target (required for `run` and `run-gui`)
 rustup target add aarch64-unknown-none
 
-# Install LLVM tools for inspecting ELF binaries and generating raw kernel images
+# Install LLVM tools for inspecting ELF binaries and generating raw kernel images (`rust-objcopy`)
 rustup component add llvm-tools-preview
 cargo install cargo-binutils
 ```
 
-## Running & Emulating Badger OS
-
-Badger OS supports two interactive execution paths thanks to its hardware-independent **Adapter** architecture:
-
-### A. Native Linux Host Shell (No Emulator Required)
-
-Because `badger-core`, `badger-storage`, `badger-loader`, `badger-privacy`, and `badger-shell` are pure hardware-blind Rust crates, `adapter-linux-sim` compiles and runs the OS natively as a standard Linux user-space process over `stdin`/`stdout`:
+Optional bare-metal targets for `x86_64` UEFI and `riscv64`:
 
 ```bash
+rustup target add x86_64-unknown-none x86_64-unknown-uefi riscv64gc-unknown-none-elf
+```
+
+## Running & Emulating Badger OS
+
+Badger OS supports both native host execution and bare-metal QEMU emulation thanks to its hardware-independent **Adapter** architecture:
+
+### A. Native Linux Host Shell & Desktop Prototype (No Emulator Required)
+
+Because `badger-core`, `badger-storage`, `badger-loader`, `badger-privacy`, `badger-workspace`, `badger-intent`, `badger-compositor`, and `badger-shell` are hardware-blind Rust crates, you can run them directly on Linux:
+
+```bash
+# Launch the interactive graphical Desktop prototype in your browser at http://127.0.0.1:7878
+cargo xtask desktop
+
 # Launch the interactive Badger OS shell natively on Linux (type 'exit' or Ctrl+D to quit)
 cargo xtask shell
 
@@ -87,19 +102,32 @@ cargo xtask shell
 cargo xtask sim
 ```
 
-### B. Bare-Metal Emulation in QEMU (`virt`, AArch64 & RISC-V 64)
-
-Emulates an ARMv8-A virtual board (`Cortex-A72`, GICv2, PL011 UART, MMU, VirtIO-Blk & VirtIO-Net). Once all kernel bring-up self-tests pass, `adapter-aarch64` attaches the interactive `badger-shell` directly to the PL011 serial console:
+### B. Bare-Metal Emulation in QEMU (`AArch64`, `x86_64` UEFI & `RISC-V 64`)
 
 ```bash
-# Build and boot adapter-aarch64 in QEMU with interactive PL011 UART shell (Ctrl+A then X to exit QEMU)
+# Build `adapter-aarch64` [profile-desktop] and boot the interactive graphical desktop in QEMU
+# (VirtIO-GPU 640x480 dirty-rect scanout + VirtIO-Input keyboard; requires `qemu-system-gui` & X11/Wayland)
+cargo xtask run-gui
+
+# Build `adapter-aarch64` [profile-headless] and boot the interactive PL011 UART shell in QEMU
+# (Ctrl+A then X to exit QEMU)
 cargo xtask run
 
-# Build and boot adapter-riscv64 in QEMU (RV64GC / OpenSBI; requires riscv64gc-unknown-none-elf & qemu-system-riscv64)
+# Build `adapter-x86_64` [profile-desktop], generate a UEFI FAT32 ESP image & boot QEMU q35 + OVMF GOP
+# (renders the initial UEFI GOP desktop frame; serial-only variant: `cargo xtask run-x86_64-headless`)
+cargo xtask run-x86_64
+
+# Run automated QEMU q35 + OVMF serial smoke probe (ACPI + Intel VT-d + GOP)
+cargo xtask smoke-x86_64
+
+# Export a VirtualBox VDI 1.1 UEFI disk image (`badger-uefi-esp.vdi`)
+cargo xtask vbox-image
+
+# Build and boot `adapter-riscv64` in QEMU (RV64GC / OpenSBI)
 cargo xtask run-riscv64
 ```
 
-Inside either interactive shell (`badger[alice]> `), try:
+Inside the interactive UART shell (`badger[alice]> `), try:
 `help`, `whoami`, `apps`, `run demo-calc`, `ps`, `sudo kill 1` *(demonstrates `sudo`-free refusal)*, `kill 1`, `settings`, `echo hello`, `exit`.
 
 Or invoke QEMU manually after `cargo xtask build`:
