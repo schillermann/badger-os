@@ -344,6 +344,7 @@ impl DesktopSession {
             DesktopCommand::StepTaskRail(direction) => self.step_task_rail(direction),
             DesktopCommand::OpenPickedTask => self.focus_task_at(self.rail_selected),
             DesktopCommand::ClosePickedTask => self.close_task_at(self.rail_selected),
+            DesktopCommand::CloseFocusedTask => self.close_focused_task(),
             DesktopCommand::StepProposal(direction) => {
                 let count = self.resolve_proposals().len();
                 self.bar.step_selection(direction, count)
@@ -493,6 +494,16 @@ impl DesktopSession {
             idx.min(remaining - 1)
         };
         true
+    }
+
+    fn close_focused_task(&mut self) -> bool {
+        match self.workspace.close_focused() {
+            Some(_) => {
+                self.sync_rail_selection();
+                true
+            }
+            None => false,
+        }
     }
 
     fn resolve_proposals(&self) -> badger_intent::ProposalList {

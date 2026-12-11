@@ -36,7 +36,7 @@ impl NavFocus {
         match self {
             Self::Typing => "[CAPSLOCK] NAV MODE   [SPACE] SEARCH   [ESC] EXIT",
             Self::NavSearch => "NAV SEARCH  [W/S] PICK  [ENTER] RUN  [A/D] REGION  [1-9] TASK",
-            Self::NavApp => "NAV APP  [W/S] CTRL  [F] FULL  [T] SPLIT  [R] RAIL  [E] ALERT",
+            Self::NavApp => "NAV APP  [F] FULL  [T] SPLIT  [Q] CLOSE  [R] RAIL  [E] ALERT",
             Self::NavTasks => "NAV TASKS  [W/S] PICK  [ENTER] OPEN  [Q] CLOSE  [A/D] REGION",
         }
     }
@@ -303,8 +303,10 @@ pub enum DesktopCommand {
     StepTaskRail(VerticalDirection),
     /// Open / focus the currently highlighted task in the Active Tasks rail (`Enter`).
     OpenPickedTask,
-    /// Close the currently highlighted task in the Active Tasks rail (`Q`).
+    /// Close the currently highlighted task in the Active Tasks rail (`Q` in `NavTasks`).
     ClosePickedTask,
+    /// Close the currently focused task in the active app stage (`Q` in `NavApp`).
+    CloseFocusedTask,
     /// Step vertically inside Intent Search proposals (`W`/`S` or `ArrowUp`/`ArrowDown`).
     StepProposal(VerticalDirection),
     /// Open the Central Intent Search surface (`Space`).
@@ -480,11 +482,37 @@ impl<R: InputRouter> InputRouter for TaskRailInputRouter<R> {
     }
 }
 
+/// [`InputRouter`] decorator decoding focused app-stage bindings (`Q` to close the focused task)
+/// when [`NavFocus::NavApp`] is active.
+#[derive(Clone, Copy, Debug)]
+pub struct AppInputRouter<R> {
+    origin: R,
+}
+
+impl<R> AppInputRouter<R> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: R) -> Self {
+        Self { origin }
+    }
+}
+
+impl<R: InputRouter> InputRouter for AppInputRouter<R> {
+    fn route(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
+        match (focus, event) {
+            (NavFocus::NavApp, InputEvent::KeyChar('q' | 'Q')) => {
+                Some(DesktopCommand::CloseFocusedTask)
+            }
+            _ => self.origin.route(focus, event),
+        }
+    }
+}
+
 /// Immutable facade composing the default Badger OS [`InputRouter`] decorator stack:
-/// `TaskRailInputRouter -> SearchInputRouter -> GlobalNavRouter -> NullInputRouter`.
+/// `TaskRailInputRouter -> AppInputRouter -> SearchInputRouter -> GlobalNavRouter -> NullInputRouter`.
 #[derive(Clone, Copy, Debug)]
 pub struct DesktopInputRouter {
-    inner: TaskRailInputRouter<SearchInputRouter<GlobalNavRouter<NullInputRouter>>>,
+    inner: TaskRailInputRouter<AppInputRouter<SearchInputRouter<GlobalNavRouter<NullInputRouter>>>>,
 }
 
 impl DesktopInputRouter {
@@ -492,10 +520,10 @@ impl DesktopInputRouter {
     #[must_use]
     pub const fn new(visibility: SearchVisibility) -> Self {
         Self {
-            inner: TaskRailInputRouter::new(SearchInputRouter::new(
+            inner: TaskRailInputRouter::new(AppInputRouter::new(SearchInputRouter::new(
                 GlobalNavRouter::new(NullInputRouter::new()),
                 visibility,
-            )),
+            ))),
         }
     }
 }
@@ -1114,16 +1142,23 @@ mod tests {
         assert_eq!(delegated.step(0, VerticalDirection::Up, 3), Some(2));
     }
 
+    struct FkInputRouter(DesktopCommand);
+
+    impl FkInputRouter {
+        const fn new(command: DesktopCommand) -> Self {
+            Self(command)
+        }
+    }
+
+    impl InputRouter for FkInputRouter {
+        fn route(&self, _focus: NavFocus, _event: InputEvent) -> Option<DesktopCommand> {
+            Some(self.0)
+        }
+    }
+
     #[test]
     fn task_rail_input_router_delegates_unhandled_events_to_origin() {
-        struct FkRouter(DesktopCommand);
-        impl InputRouter for FkRouter {
-            fn route(&self, _focus: NavFocus, _event: InputEvent) -> Option<DesktopCommand> {
-                Some(self.0)
-            }
-        }
-
-        let router = TaskRailInputRouter::new(FkRouter(DesktopCommand::JumpAttention));
+        let router = TaskRailInputRouter::new(FkInputRouter::new(DesktopCommand::JumpAttention));
         // Handled locally in NavTasks without touching origin.
         assert_eq!(
             router.route(NavFocus::NavTasks, InputEvent::KeyChar('w')),
@@ -1272,6 +1307,73 @@ mod tests {
         assert_eq!(
             delegated_compact.step(NavState::new(NavFocus::NavApp, None), NavDirection::Right),
             NavState::new(NavFocus::NavTasks, None)
+        );
+    }
+
+    #[test]
+    fn app_input_router_decodes_q_in_nav_app_and_delegates_others_to_origin() {
+        let router = AppInputRouter::new(FkInputRouter::new(DesktopCommand::JumpAttention));
+        // Handled locally in NavApp without touching origin.
+        assert_eq!(
+            router.route(NavFocus::NavApp, InputEvent::KeyChar('q')),
+            Some(DesktopCommand::CloseFocusedTask)
+        );
+        assert_eq!(
+            router.route(NavFocus::NavApp, InputEvent::KeyChar('Q')),
+            Some(DesktopCommand::CloseFocusedTask)
+        );
+        // Unhandled key in NavApp delegates to origin.
+        assert_eq!(
+            router.route(NavFocus::NavApp, InputEvent::KeyChar('e')),
+            Some(DesktopCommand::JumpAttention)
+        );
+        // Q outside NavApp delegates to origin.
+        assert_eq!(
+            router.route(NavFocus::NavTasks, InputEvent::KeyChar('q')),
+            Some(DesktopCommand::JumpAttention)
+        );
+        assert_eq!(
+            router.route(NavFocus::NavSearch, InputEvent::KeyChar('q')),
+            Some(DesktopCommand::JumpAttention)
+        );
+        assert_eq!(
+            router.route(NavFocus::Typing, InputEvent::KeyChar('q')),
+            Some(DesktopCommand::JumpAttention)
+        );
+    }
+
+    #[test]
+    fn desktop_input_router_decodes_q_by_active_nav_focus() {
+        let closed = DesktopInputRouter::new(SearchVisibility::Closed);
+        assert_eq!(
+            closed.route(NavFocus::NavApp, InputEvent::KeyChar('q')),
+            Some(DesktopCommand::CloseFocusedTask)
+        );
+        assert_eq!(
+            closed.route(NavFocus::NavApp, InputEvent::KeyChar('Q')),
+            Some(DesktopCommand::CloseFocusedTask)
+        );
+        assert_eq!(
+            closed.route(NavFocus::NavTasks, InputEvent::KeyChar('q')),
+            Some(DesktopCommand::ClosePickedTask)
+        );
+        assert_eq!(
+            closed.route(NavFocus::NavSearch, InputEvent::KeyChar('q')),
+            None
+        );
+        assert_eq!(
+            closed.route(NavFocus::Typing, InputEvent::KeyChar('q')),
+            None
+        );
+
+        let open = DesktopInputRouter::new(SearchVisibility::Open);
+        assert_eq!(
+            open.route(NavFocus::Typing, InputEvent::KeyChar('q')),
+            Some(DesktopCommand::TypeSearchChar('q'))
+        );
+        assert_eq!(
+            open.route(NavFocus::NavApp, InputEvent::KeyChar('q')),
+            Some(DesktopCommand::CloseFocusedTask)
         );
     }
 

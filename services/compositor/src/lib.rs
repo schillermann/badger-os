@@ -37,11 +37,11 @@ pub use layer::{
     WorkspaceCardsLayer,
 };
 pub use scene::{
-    ClampedListNav, DesktopCommand, DesktopInputRouter, DesktopLayoutMetrics, DesktopScene,
-    GlobalNavRouter, HitRegion, InputEvent, InputRouter, NavDirection, NavFocus, NavState, NavStep,
-    NullInputRouter, RailAwareNav, RailPeek, RegionRingNav, SearchInputRouter, SearchVisibility,
-    SplitAwareNav, StatusPillData, TaskRailInputRouter, UiFrame, VerticalDirection, VerticalStep,
-    WrappingListNav, DEFAULT_RAIL_PEEK_MS,
+    AppInputRouter, ClampedListNav, DesktopCommand, DesktopInputRouter, DesktopLayoutMetrics,
+    DesktopScene, GlobalNavRouter, HitRegion, InputEvent, InputRouter, NavDirection, NavFocus,
+    NavState, NavStep, NullInputRouter, RailAwareNav, RailPeek, RegionRingNav, SearchInputRouter,
+    SearchVisibility, SplitAwareNav, StatusPillData, TaskRailInputRouter, UiFrame,
+    VerticalDirection, VerticalStep, WrappingListNav, DEFAULT_RAIL_PEEK_MS,
 };
 pub use surface::{
     fnv1a_pixels, ClippedFramebuffer, Color, CountedFramebuffer, DirtyTrackingFramebuffer,
