@@ -5,8 +5,9 @@
 
 use badger_abi::TaskStatus;
 use badger_compositor::{
-    fnv1a_pixels, DesktopCompositor, DesktopScene, DesktopTheme, InputEvent, NavFocus, Rect,
-    SliceFramebuffer, StatusPillData, ThemeMode,
+    fnv1a_pixels, DesktopCompositor, DesktopScene, DesktopTheme, InputEvent, NavDirection,
+    NavFocus, NavState, NavStep, Rect, RegionRingNav, SliceFramebuffer, SplitAwareNav,
+    StatusPillData, ThemeMode,
 };
 use badger_core::{Console, Kernel, LiveKernel, Scribe, TaggedConsole};
 use badger_dma::CoherentCache;
@@ -21,7 +22,7 @@ use badger_virtio_input::{
     NoRepeatRawSource, PointerBounds, RawInputEvent, RingInputLog, VirtioInputDriver,
     VirtioInputMemory,
 };
-use badger_workspace::{RailMode, TaskKind, Workspace, WorkspaceLayout};
+use badger_workspace::{RailMode, SplitSlot, TaskKind, Workspace, WorkspaceLayout};
 
 use crate::fdt::VirtioBusDevice;
 use crate::virtio::{Aarch64VirtioBus, FdtVirtioBus, OnceDmaSlot, KERNEL_VA_OFFSET};
@@ -237,26 +238,22 @@ impl DesktopSession {
         }
     }
 
+    fn step_horizontal(&mut self, direction: NavDirection) -> bool {
+        let nav = SplitAwareNav::new(RegionRingNav::new(), self.workspace.layout());
+        let current = NavState::new(self.nav_focus, self.workspace.active_split_slot());
+        let next = nav.step(current, direction);
+        self.nav_focus = next.focus();
+        if let Some(slot) = next.split_slot() {
+            self.workspace.focus_split_slot(slot);
+        }
+        self.bar.set_open(self.nav_focus == NavFocus::NavSearch);
+        true
+    }
+
     fn apply_nav_char(&mut self, ch: char) -> bool {
         match ch.to_ascii_lowercase() {
-            'd' => {
-                self.nav_focus = match self.nav_focus {
-                    NavFocus::NavSearch => NavFocus::NavApp,
-                    NavFocus::NavApp => NavFocus::NavTasks,
-                    NavFocus::NavTasks | NavFocus::Typing => NavFocus::NavSearch,
-                };
-                self.bar.set_open(self.nav_focus == NavFocus::NavSearch);
-                true
-            }
-            'a' => {
-                self.nav_focus = match self.nav_focus {
-                    NavFocus::NavSearch => NavFocus::NavTasks,
-                    NavFocus::NavApp => NavFocus::NavSearch,
-                    NavFocus::NavTasks | NavFocus::Typing => NavFocus::NavApp,
-                };
-                self.bar.set_open(self.nav_focus == NavFocus::NavSearch);
-                true
-            }
+            'd' => self.step_horizontal(NavDirection::Right),
+            'a' => self.step_horizontal(NavDirection::Left),
             'f' => self.workspace.toggle_fullscreen().is_ok(),
             't' => self.workspace.toggle_split().is_ok(),
             'r' => {
@@ -412,30 +409,57 @@ impl NavSelfTest {
     }
 
     fn verify(&self, session: &mut DesktopSession) {
-        let mut scripted = FkRawEventSource::<8>::new();
+        let mut scripted = FkRawEventSource::<12>::new();
         assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_CAPSLOCK)));
         assert!(scripted.push(RawInputEvent::key_repeat(evdev::KEY_CAPSLOCK)));
         assert!(scripted.push(RawInputEvent::key_release(evdev::KEY_CAPSLOCK)));
-        assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_D)));
         assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_T)));
+        assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_D)));
+        assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_A)));
+        assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_D)));
+        assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_D)));
 
         let mut source = AuditedInputSource::new(
             CountedInputSource::new(EvdevInputSource::new(
                 NoRepeatRawSource::new(scripted),
                 PointerBounds::new(DESKTOP_WIDTH, DESKTOP_HEIGHT),
             )),
-            RingInputLog::<8>::new(),
+            RingInputLog::<12>::new(),
         );
+        let mut step = 0usize;
         while let Ok(Some(ev)) = source.poll_event() {
             assert!(
                 session.apply(ev),
                 "expected navigation event to mutate desktop"
             );
+            step += 1;
+            match step {
+                2 => assert_eq!(session.layout().active_split_slot(), Some(SplitSlot::Left)),
+                3 => {
+                    assert_eq!(session.nav_focus(), NavFocus::NavApp);
+                    assert_eq!(session.layout().active_split_slot(), Some(SplitSlot::Right));
+                }
+                4 => {
+                    assert_eq!(session.nav_focus(), NavFocus::NavApp);
+                    assert_eq!(session.layout().active_split_slot(), Some(SplitSlot::Left));
+                }
+                5 => {
+                    assert_eq!(session.nav_focus(), NavFocus::NavApp);
+                    assert_eq!(session.layout().active_split_slot(), Some(SplitSlot::Right));
+                }
+                _ => {}
+            }
         }
-        assert_eq!(source.inner().events(), 3);
+        assert_eq!(source.inner().events(), 6);
         assert_eq!(source.inner().capslock_toggles(), 1);
         assert_eq!(session.nav_focus(), NavFocus::NavTasks);
-        assert!(matches!(session.layout(), WorkspaceLayout::Split { .. }));
+        assert!(matches!(
+            session.layout(),
+            WorkspaceLayout::Split {
+                active: SplitSlot::Right,
+                ..
+            }
+        ));
     }
 }
 

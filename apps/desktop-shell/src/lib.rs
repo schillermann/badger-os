@@ -1042,7 +1042,7 @@ impl<B: WebSearchBroker> DesktopShell<B> {
                     self.render_task_pane(entry, lines, 0, width);
                 }
             }
-            WorkspaceLayout::Split { left, right } => {
+            WorkspaceLayout::Split { left, right, .. } => {
                 let half = width.saturating_sub(3) / 2;
                 let mut left_lines: [InlineText<104>; 18] = [InlineText::empty(); 18];
                 let mut right_lines: [InlineText<104>; 18] = [InlineText::empty(); 18];

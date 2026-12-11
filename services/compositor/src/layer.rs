@@ -13,7 +13,7 @@
 //! - Facade envelope: [`DesktopCompositor`]
 
 use badger_abi::TaskStatus;
-use badger_workspace::{RailMode, TaskEntry, WorkspaceLayout};
+use badger_workspace::{RailMode, SplitSlot, TaskEntry, WorkspaceLayout};
 
 use crate::font::{
     draw_progress_dots, fill_circle, fill_diagonal_gradient, fill_rounded_rect,
@@ -86,6 +86,39 @@ impl<L> WorkspaceCardsLayer<L> {
     }
 }
 
+/// Visual focus state of a rendered workspace card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CardFocus {
+    /// Card owns active keyboard focus (`accent` border ring).
+    Focused,
+    /// Card is visible without active keyboard focus (`card_border`).
+    Unfocused,
+}
+
+impl CardFocus {
+    const fn from_nav(nav: NavFocus) -> Self {
+        match nav {
+            NavFocus::NavApp => Self::Focused,
+            NavFocus::Typing | NavFocus::NavSearch | NavFocus::NavTasks => Self::Unfocused,
+        }
+    }
+
+    const fn for_split_slot(nav: NavFocus, active: SplitSlot, slot: SplitSlot) -> Self {
+        match (nav, active, slot) {
+            (NavFocus::NavApp, SplitSlot::Left, SplitSlot::Left)
+            | (NavFocus::NavApp, SplitSlot::Right, SplitSlot::Right) => Self::Focused,
+            _ => Self::Unfocused,
+        }
+    }
+
+    const fn border_color(self, theme: DesktopTheme) -> Color {
+        match self {
+            Self::Focused => theme.accent,
+            Self::Unfocused => theme.card_border,
+        }
+    }
+}
+
 impl<L: RenderLayer> RenderLayer for WorkspaceCardsLayer<L> {
     fn paint<F: Framebuffer>(
         &self,
@@ -96,7 +129,8 @@ impl<L: RenderLayer> RenderLayer for WorkspaceCardsLayer<L> {
         self.origin.paint(scene, metrics, fb);
         let ws = scene.workspace();
         let theme = scene.theme();
-        let focused_ring = scene.nav_focus() == NavFocus::NavApp;
+        let nav = scene.nav_focus();
+        let single_focus = CardFocus::from_nav(nav);
 
         match ws.layout() {
             WorkspaceLayout::Empty => {
@@ -104,22 +138,40 @@ impl<L: RenderLayer> RenderLayer for WorkspaceCardsLayer<L> {
             }
             WorkspaceLayout::SingleFocus(id) => {
                 if let Some(task) = ws.task(id) {
-                    paint_task_card(fb, metrics.primary_card, task, theme, 12, focused_ring);
+                    paint_task_card(fb, metrics.primary_card, task, theme, 12, single_focus);
                 }
             }
             WorkspaceLayout::Fullscreen(id) => {
                 if let Some(task) = ws.task(id) {
-                    paint_task_card(fb, metrics.primary_card, task, theme, 0, focused_ring);
+                    paint_task_card(fb, metrics.primary_card, task, theme, 0, single_focus);
                 }
             }
-            WorkspaceLayout::Split { left, right } => {
+            WorkspaceLayout::Split {
+                left,
+                right,
+                active,
+            } => {
                 if let Some(left_task) = ws.task(left) {
-                    paint_task_card(fb, metrics.primary_card, left_task, theme, 12, focused_ring);
+                    paint_task_card(
+                        fb,
+                        metrics.primary_card,
+                        left_task,
+                        theme,
+                        12,
+                        CardFocus::for_split_slot(nav, active, SplitSlot::Left),
+                    );
                 }
                 if let (Some(right_rect), Some(right_task)) =
                     (metrics.split_right_card, ws.task(right))
                 {
-                    paint_task_card(fb, right_rect, right_task, theme, 12, false);
+                    paint_task_card(
+                        fb,
+                        right_rect,
+                        right_task,
+                        theme,
+                        12,
+                        CardFocus::for_split_slot(nav, active, SplitSlot::Right),
+                    );
                 }
             }
         }
@@ -878,15 +930,10 @@ fn paint_task_card<F: Framebuffer>(
     task: &TaskEntry,
     theme: DesktopTheme,
     radius: u32,
-    focused_ring: bool,
+    focus: CardFocus,
 ) {
     fill_rounded_rect(fb, rect, radius, theme.card_bg);
-    let border = if focused_ring {
-        theme.accent
-    } else {
-        theme.card_border
-    };
-    stroke_rounded_rect(fb, rect, radius, border);
+    stroke_rounded_rect(fb, rect, radius, focus.border_color(theme));
 
     let mut clipped = ClippedFramebuffer::new(fb, rect.inset(1));
     let header_h = 30u32.min(rect.height());
@@ -1230,5 +1277,62 @@ mod tests {
             }
         }
         assert_eq!(inside, media_rect.width() * media_rect.height());
+    }
+
+    #[test]
+    fn split_focus_ring_moves_to_right_card_when_right_slot_is_active() {
+        use crate::surface::FkFramebuffer;
+        use badger_intent::ProposalList;
+
+        let mut ws = Workspace::new();
+        ws.open_task(TaskKind::Note, "Left", "A", TaskStatus::Idle, true)
+            .unwrap();
+        ws.open_task(TaskKind::Calculator, "Right", "B", TaskStatus::Idle, false)
+            .unwrap();
+        ws.toggle_split().unwrap();
+
+        let theme = DesktopTheme::for_mode(ThemeMode::Light);
+        let pill = StatusPillData::new("10:00", "WED", true, 100);
+        let compositor = DesktopCompositor::new();
+        let mut fb_left = FkFramebuffer::<{ 320 * 200 }>::new(320, 200).unwrap();
+        let scene_left = DesktopScene::new(
+            &ws,
+            ProposalList::empty(),
+            "",
+            false,
+            0,
+            NavFocus::NavApp,
+            theme,
+            pill,
+        );
+        let report_left = compositor.render(&scene_left, &mut fb_left);
+        let left_rect = report_left.metrics.primary_card;
+        let right_rect = report_left.metrics.split_right_card.unwrap();
+
+        // Top-edge midpoint of each card sits on its 1px border ring.
+        let left_mid_x = left_rect.x() + left_rect.width() / 2;
+        let right_mid_x = right_rect.x() + right_rect.width() / 2;
+        assert_eq!(fb_left.get_pixel(left_mid_x, left_rect.y()), theme.accent);
+        assert_ne!(fb_left.get_pixel(right_mid_x, right_rect.y()), theme.accent);
+
+        assert!(ws.focus_split_slot(SplitSlot::Right));
+        let mut fb_right = FkFramebuffer::<{ 320 * 200 }>::new(320, 200).unwrap();
+        let scene_right = DesktopScene::new(
+            &ws,
+            ProposalList::empty(),
+            "",
+            false,
+            0,
+            NavFocus::NavApp,
+            theme,
+            pill,
+        );
+        compositor.render(&scene_right, &mut fb_right);
+        assert_ne!(fb_right.get_pixel(left_mid_x, left_rect.y()), theme.accent);
+        assert_eq!(
+            fb_right.get_pixel(right_mid_x, right_rect.y()),
+            theme.accent
+        );
+        assert_ne!(fb_left.checksum(), fb_right.checksum());
     }
 }

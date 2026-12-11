@@ -2,7 +2,7 @@
 //! and pure deterministic [`DesktopLayoutMetrics`] geometry for any framebuffer resolution.
 
 use badger_intent::ProposalList;
-use badger_workspace::{RailMode, TaskId, Workspace, WorkspaceLayout};
+use badger_workspace::{RailMode, SplitSlot, TaskId, Workspace, WorkspaceLayout};
 
 use crate::surface::Rect;
 use crate::theme::DesktopTheme;
@@ -36,6 +36,120 @@ impl NavFocus {
             Self::NavSearch => "NAV SEARCH  [W/S] PICK  [ENTER] RUN  [A/D] REGION  [1-9] TASK",
             Self::NavApp => "NAV APP  [W/S] CTRL  [F] FULL  [T] SPLIT  [R] RAIL  [E] ALERT",
             Self::NavTasks => "NAV TASKS  [W/S] PICK  [ENTER] OPEN  [Q] CLOSE  [A/D] REGION",
+        }
+    }
+}
+
+/// Horizontal navigation direction under `CapsLock` + `A`/`D`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NavDirection {
+    /// Step left (`A`).
+    Left,
+    /// Step right (`D`).
+    Right,
+}
+
+/// Immutable navigation cursor combining active desktop region and optional 2-Slot Split pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct NavState {
+    focus: NavFocus,
+    split_slot: Option<SplitSlot>,
+}
+
+impl NavState {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(focus: NavFocus, split_slot: Option<SplitSlot>) -> Self {
+        Self { focus, split_slot }
+    }
+
+    /// Active [`NavFocus`] region.
+    #[must_use]
+    pub const fn focus(self) -> NavFocus {
+        self.focus
+    }
+
+    /// Active [`SplitSlot`] when in 2-Slot Split mode.
+    #[must_use]
+    pub const fn split_slot(self) -> Option<SplitSlot> {
+        self.split_slot
+    }
+}
+
+/// Minimal 1-method contract resolving a horizontal navigation step (`A`/`D`).
+pub trait NavStep {
+    /// Computes the next immutable [`NavState`] from `current` in `direction`.
+    #[must_use]
+    fn step(&self, current: NavState, direction: NavDirection) -> NavState;
+}
+
+/// Base horizontal navigation ring cycling `NavSearch ↔ NavApp ↔ NavTasks`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RegionRingNav;
+
+impl RegionRingNav {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl NavStep for RegionRingNav {
+    fn step(&self, current: NavState, direction: NavDirection) -> NavState {
+        let next_focus = match (direction, current.focus()) {
+            (NavDirection::Right, NavFocus::NavSearch) => NavFocus::NavApp,
+            (NavDirection::Right, NavFocus::NavApp) => NavFocus::NavTasks,
+            (NavDirection::Right, NavFocus::NavTasks | NavFocus::Typing) => NavFocus::NavSearch,
+            (NavDirection::Left, NavFocus::NavSearch) => NavFocus::NavTasks,
+            (NavDirection::Left, NavFocus::NavApp) => NavFocus::NavSearch,
+            (NavDirection::Left, NavFocus::NavTasks | NavFocus::Typing) => NavFocus::NavApp,
+        };
+        NavState::new(next_focus, current.split_slot())
+    }
+}
+
+/// [`NavStep`] decorator inserting `SplitSlot::Left ↔ SplitSlot::Right` into horizontal
+/// navigation whenever `layout` is [`WorkspaceLayout::Split`].
+#[derive(Clone, Copy, Debug)]
+pub struct SplitAwareNav<N> {
+    origin: N,
+    layout: WorkspaceLayout,
+}
+
+impl<N> SplitAwareNav<N> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: N, layout: WorkspaceLayout) -> Self {
+        Self { origin, layout }
+    }
+}
+
+impl<N: NavStep> NavStep for SplitAwareNav<N> {
+    fn step(&self, current: NavState, direction: NavDirection) -> NavState {
+        let Some(active_slot) = self.layout.active_split_slot() else {
+            return self.origin.step(current, direction);
+        };
+        let slot = current.split_slot().unwrap_or(active_slot);
+        match (direction, current.focus(), slot) {
+            (NavDirection::Right, NavFocus::NavApp, SplitSlot::Left) => {
+                NavState::new(NavFocus::NavApp, Some(SplitSlot::Right))
+            }
+            (NavDirection::Left, NavFocus::NavApp, SplitSlot::Right) => {
+                NavState::new(NavFocus::NavApp, Some(SplitSlot::Left))
+            }
+            _ => {
+                let next = self.origin.step(current, direction);
+                if next.focus() == NavFocus::NavApp && current.focus() != NavFocus::NavApp {
+                    let entry_slot = match direction {
+                        NavDirection::Right => SplitSlot::Left,
+                        NavDirection::Left => SplitSlot::Right,
+                    };
+                    NavState::new(NavFocus::NavApp, Some(entry_slot))
+                } else {
+                    NavState::new(next.focus(), Some(slot))
+                }
+            }
         }
     }
 }
@@ -440,5 +554,95 @@ impl DesktopLayoutMetrics {
             intent_panel,
             command_bar,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_aware_nav_steps_between_left_and_right_split_panes() {
+        let split = WorkspaceLayout::Split {
+            left: TaskId::new(1),
+            right: TaskId::new(2),
+            active: SplitSlot::Left,
+        };
+        let nav = SplitAwareNav::new(RegionRingNav::new(), split);
+
+        // Full rightward cycle: Search -> Left -> Right -> Tasks -> Search
+        let s0 = NavState::new(NavFocus::NavSearch, Some(SplitSlot::Left));
+        let s1 = nav.step(s0, NavDirection::Right);
+        assert_eq!(s1, NavState::new(NavFocus::NavApp, Some(SplitSlot::Left)));
+        let s2 = nav.step(s1, NavDirection::Right);
+        assert_eq!(s2, NavState::new(NavFocus::NavApp, Some(SplitSlot::Right)));
+        let s3 = nav.step(s2, NavDirection::Right);
+        assert_eq!(
+            s3,
+            NavState::new(NavFocus::NavTasks, Some(SplitSlot::Right))
+        );
+        let s4 = nav.step(s3, NavDirection::Right);
+        assert_eq!(
+            s4,
+            NavState::new(NavFocus::NavSearch, Some(SplitSlot::Right))
+        );
+
+        // Full leftward cycle: Tasks -> Right -> Left -> Search -> Tasks
+        let b1 = nav.step(s3, NavDirection::Left);
+        assert_eq!(b1, NavState::new(NavFocus::NavApp, Some(SplitSlot::Right)));
+        let b2 = nav.step(b1, NavDirection::Left);
+        assert_eq!(b2, NavState::new(NavFocus::NavApp, Some(SplitSlot::Left)));
+        let b3 = nav.step(b2, NavDirection::Left);
+        assert_eq!(
+            b3,
+            NavState::new(NavFocus::NavSearch, Some(SplitSlot::Left))
+        );
+        let b4 = nav.step(b3, NavDirection::Left);
+        assert_eq!(b4, NavState::new(NavFocus::NavTasks, Some(SplitSlot::Left)));
+    }
+
+    #[test]
+    fn split_aware_nav_delegates_to_origin_in_single_focus() {
+        let single = WorkspaceLayout::SingleFocus(TaskId::new(1));
+        let nav = SplitAwareNav::new(RegionRingNav::new(), single);
+
+        let cur = NavState::new(NavFocus::NavApp, None);
+        assert_eq!(
+            nav.step(cur, NavDirection::Right),
+            NavState::new(NavFocus::NavTasks, None)
+        );
+        assert_eq!(
+            nav.step(cur, NavDirection::Left),
+            NavState::new(NavFocus::NavSearch, None)
+        );
+    }
+
+    #[test]
+    fn split_aware_nav_delegates_boundary_transitions_to_wrapped_origin() {
+        struct FkNavStep(NavFocus);
+        impl NavStep for FkNavStep {
+            fn step(&self, current: NavState, _direction: NavDirection) -> NavState {
+                NavState::new(self.0, current.split_slot())
+            }
+        }
+
+        let split = WorkspaceLayout::Split {
+            left: TaskId::new(1),
+            right: TaskId::new(2),
+            active: SplitSlot::Right,
+        };
+        let nav = SplitAwareNav::new(FkNavStep(NavFocus::NavSearch), split);
+        let right_app = NavState::new(NavFocus::NavApp, Some(SplitSlot::Right));
+
+        // Stepping right past the right split pane delegates to the wrapped origin.
+        assert_eq!(
+            nav.step(right_app, NavDirection::Right),
+            NavState::new(NavFocus::NavSearch, Some(SplitSlot::Right))
+        );
+        // Stepping left stays inside the split and switches to Left without asking origin.
+        assert_eq!(
+            nav.step(right_app, NavDirection::Left),
+            NavState::new(NavFocus::NavApp, Some(SplitSlot::Left))
+        );
     }
 }

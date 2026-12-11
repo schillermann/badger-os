@@ -36,7 +36,8 @@ pub use layer::{
     RenderLayer, RenderReport, StatusPillLayer, StatusRailLayer, UiTreeLayer, WorkspaceCardsLayer,
 };
 pub use scene::{
-    DesktopLayoutMetrics, DesktopScene, HitRegion, InputEvent, NavFocus, StatusPillData, UiFrame,
+    DesktopLayoutMetrics, DesktopScene, HitRegion, InputEvent, NavDirection, NavFocus, NavState,
+    NavStep, RegionRingNav, SplitAwareNav, StatusPillData, UiFrame,
 };
 pub use surface::{
     fnv1a_pixels, ClippedFramebuffer, Color, CountedFramebuffer, DirtyTrackingFramebuffer,

@@ -196,7 +196,7 @@ fn render_state_json(shell: &DesktopShell<FkWebSearchBroker>) -> String {
         WorkspaceLayout::Empty => ("Home", None, None),
         WorkspaceLayout::SingleFocus(id) => ("Single-Focus", Some(id.raw()), None),
         WorkspaceLayout::Fullscreen(id) => ("Fullscreen", Some(id.raw()), None),
-        WorkspaceLayout::Split { left, right } => {
+        WorkspaceLayout::Split { left, right, .. } => {
             ("2-Slot Split (50/50)", Some(left.raw()), Some(right.raw()))
         }
     };

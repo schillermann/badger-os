@@ -178,6 +178,26 @@ impl TaskEntry {
     }
 }
 
+/// Active side in a 50/50 2-Slot Split layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SplitSlot {
+    /// Left split pane.
+    Left,
+    /// Right split pane.
+    Right,
+}
+
+impl SplitSlot {
+    /// Returns the opposite split pane.
+    #[must_use]
+    pub const fn opposite(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+        }
+    }
+}
+
 /// Active workspace layout—Single-Focus, Fullscreen, or a clean 50/50 2-Slot Split.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkspaceLayout {
@@ -187,13 +207,58 @@ pub enum WorkspaceLayout {
     SingleFocus(TaskId),
     /// Focused task expanded edge-to-edge across the entire display for content-dense apps.
     Fullscreen(TaskId),
-    /// Two tasks placed cleanly side-by-side (50/50 split).
+    /// Two tasks placed cleanly side-by-side (50/50 split) with an explicit active slot.
     Split {
-        /// Primary focused task on the left.
+        /// Task pinned to the left split slot.
         left: TaskId,
-        /// Companion comparison task on the right.
+        /// Task pinned to the right split slot.
         right: TaskId,
+        /// Currently focused split slot (`Left` or `Right`).
+        active: SplitSlot,
     },
+}
+
+impl WorkspaceLayout {
+    /// Returns the currently focused [`TaskId`], if any task is active.
+    #[must_use]
+    pub const fn focused_id(self) -> Option<TaskId> {
+        match self {
+            Self::Empty => None,
+            Self::SingleFocus(id) | Self::Fullscreen(id) => Some(id),
+            Self::Split {
+                left,
+                active: SplitSlot::Left,
+                ..
+            } => Some(left),
+            Self::Split {
+                right,
+                active: SplitSlot::Right,
+                ..
+            } => Some(right),
+        }
+    }
+
+    /// Returns the active [`SplitSlot`] when in 2-Slot Split mode.
+    #[must_use]
+    pub const fn active_split_slot(self) -> Option<SplitSlot> {
+        match self {
+            Self::Split { active, .. } => Some(active),
+            Self::Empty | Self::SingleFocus(_) | Self::Fullscreen(_) => None,
+        }
+    }
+
+    /// Returns a copy of this layout with `slot` active when in 2-Slot Split mode.
+    #[must_use]
+    pub const fn with_split_slot(self, slot: SplitSlot) -> Self {
+        match self {
+            Self::Split { left, right, .. } => Self::Split {
+                left,
+                right,
+                active: slot,
+            },
+            other => other,
+        }
+    }
 }
 
 /// Display mode of the right-side Live Task Status Rail.
@@ -296,15 +361,27 @@ impl Workspace {
         self.rail_mode
     }
 
-    /// Returns the primary focused [`TaskId`], if any task is open.
+    /// Returns the currently focused [`TaskId`], if any task is open.
     #[must_use]
     pub const fn focused_id(&self) -> Option<TaskId> {
-        match self.layout {
-            WorkspaceLayout::Empty => None,
-            WorkspaceLayout::SingleFocus(id)
-            | WorkspaceLayout::Fullscreen(id)
-            | WorkspaceLayout::Split { left: id, .. } => Some(id),
+        self.layout.focused_id()
+    }
+
+    /// Returns the active [`SplitSlot`] when in 2-Slot Split mode.
+    #[must_use]
+    pub const fn active_split_slot(&self) -> Option<SplitSlot> {
+        self.layout.active_split_slot()
+    }
+
+    /// Focuses `slot` in 2-Slot Split mode without swapping left/right positions.
+    ///
+    /// Returns `true` when the workspace is in 2-Slot Split mode.
+    pub fn focus_split_slot(&mut self, slot: SplitSlot) -> bool {
+        if self.layout.active_split_slot().is_none() {
+            return false;
         }
+        self.layout = self.layout.with_split_slot(slot);
+        true
     }
 
     /// Looks up a [`TaskEntry`] by [`TaskId`].
@@ -351,9 +428,24 @@ impl Workspace {
                 self.restore_rail_after_fullscreen();
             }
             self.layout = match self.layout {
-                WorkspaceLayout::Split { right, .. } if right != id => {
-                    WorkspaceLayout::Split { left: id, right }
-                }
+                WorkspaceLayout::Split {
+                    right,
+                    active: SplitSlot::Left,
+                    ..
+                } if right != id => WorkspaceLayout::Split {
+                    left: id,
+                    right,
+                    active: SplitSlot::Left,
+                },
+                WorkspaceLayout::Split {
+                    left,
+                    active: SplitSlot::Right,
+                    ..
+                } if left != id => WorkspaceLayout::Split {
+                    left,
+                    right: id,
+                    active: SplitSlot::Right,
+                },
                 _ => WorkspaceLayout::SingleFocus(id),
             };
         }
@@ -373,17 +465,40 @@ impl Workspace {
         Ok(())
     }
 
-    /// Focuses the requested task directly.
+    /// Focuses the requested task directly without swapping split slot positions.
     pub fn focus_task(&mut self, id: TaskId) -> Result<(), WorkspaceFault> {
         if self.index_of(id).is_none() {
             return Err(WorkspaceFault::UnknownTask(id));
         }
         self.layout = match self.layout {
-            WorkspaceLayout::Split { left, right } if id == right => WorkspaceLayout::Split {
-                left: right,
-                right: left,
+            WorkspaceLayout::Split { left, right, .. } if id == left => WorkspaceLayout::Split {
+                left,
+                right,
+                active: SplitSlot::Left,
             },
-            WorkspaceLayout::Split { right, .. } => WorkspaceLayout::Split { left: id, right },
+            WorkspaceLayout::Split { left, right, .. } if id == right => WorkspaceLayout::Split {
+                left,
+                right,
+                active: SplitSlot::Right,
+            },
+            WorkspaceLayout::Split {
+                right,
+                active: SplitSlot::Left,
+                ..
+            } => WorkspaceLayout::Split {
+                left: id,
+                right,
+                active: SplitSlot::Left,
+            },
+            WorkspaceLayout::Split {
+                left,
+                active: SplitSlot::Right,
+                ..
+            } => WorkspaceLayout::Split {
+                left,
+                right: id,
+                active: SplitSlot::Right,
+            },
             WorkspaceLayout::Fullscreen(_) => WorkspaceLayout::Fullscreen(id),
             WorkspaceLayout::Empty | WorkspaceLayout::SingleFocus(_) => {
                 WorkspaceLayout::SingleFocus(id)
@@ -449,8 +564,12 @@ impl Workspace {
     pub fn toggle_split(&mut self) -> Result<WorkspaceLayout, WorkspaceFault> {
         match self.layout {
             WorkspaceLayout::Empty => Err(WorkspaceFault::NeedSecondTaskForSplit),
-            WorkspaceLayout::Split { left, .. } => {
-                self.layout = WorkspaceLayout::SingleFocus(left);
+            WorkspaceLayout::Split { .. } => {
+                let focused = self
+                    .layout
+                    .focused_id()
+                    .ok_or(WorkspaceFault::NeedSecondTaskForSplit)?;
+                self.layout = WorkspaceLayout::SingleFocus(focused);
                 Ok(self.layout)
             }
             WorkspaceLayout::SingleFocus(left) | WorkspaceLayout::Fullscreen(left) => {
@@ -466,7 +585,11 @@ impl Workspace {
                 if was_fullscreen {
                     self.restore_rail_after_fullscreen();
                 }
-                self.layout = WorkspaceLayout::Split { left, right };
+                self.layout = WorkspaceLayout::Split {
+                    left,
+                    right,
+                    active: SplitSlot::Left,
+                };
                 Ok(self.layout)
             }
         }
@@ -492,11 +615,23 @@ impl Workspace {
                 self.layout = WorkspaceLayout::Fullscreen(id);
                 Ok(self.layout)
             }
-            WorkspaceLayout::Split { left, right } => {
+            WorkspaceLayout::Split {
+                left,
+                right,
+                active,
+            } => {
+                let focused = self
+                    .layout
+                    .focused_id()
+                    .ok_or(WorkspaceFault::NoActiveTaskForFullscreen)?;
                 self.rail_before_fullscreen = Some(self.rail_mode);
-                self.layout_before_fullscreen = Some(WorkspaceLayout::Split { left, right });
+                self.layout_before_fullscreen = Some(WorkspaceLayout::Split {
+                    left,
+                    right,
+                    active,
+                });
                 self.rail_mode = RailMode::Hidden;
-                self.layout = WorkspaceLayout::Fullscreen(left);
+                self.layout = WorkspaceLayout::Fullscreen(focused);
                 Ok(self.layout)
             }
         }
@@ -560,13 +695,13 @@ impl Workspace {
                 .ok_or(WorkspaceFault::UnknownTask(target))?
                 .id;
             match self.layout {
-                WorkspaceLayout::Split { left, right } if left == target => {
+                WorkspaceLayout::Split { left, right, .. } if left == target => {
                     if self.rail_mode == RailMode::Compact {
                         self.rail_mode = RailMode::Expanded;
                     }
                     WorkspaceLayout::SingleFocus(right)
                 }
-                WorkspaceLayout::Split { left, right } if right == target => {
+                WorkspaceLayout::Split { left, right, .. } if right == target => {
                     if self.rail_mode == RailMode::Compact {
                         self.rail_mode = RailMode::Expanded;
                     }
@@ -584,16 +719,40 @@ impl Workspace {
     }
 
     fn restored_layout_after_fullscreen(&mut self, active_id: TaskId) -> WorkspaceLayout {
-        if let Some(WorkspaceLayout::Split { left, right }) = self.layout_before_fullscreen.take() {
+        if let Some(WorkspaceLayout::Split {
+            left,
+            right,
+            active,
+        }) = self.layout_before_fullscreen.take()
+        {
             let left_ok = self.index_of(left).is_some();
             let right_ok = self.index_of(right).is_some();
             if left_ok && right_ok {
-                if active_id == left || active_id == right {
-                    return WorkspaceLayout::Split { left, right };
+                if active_id == left {
+                    return WorkspaceLayout::Split {
+                        left,
+                        right,
+                        active: SplitSlot::Left,
+                    };
                 }
-                return WorkspaceLayout::Split {
-                    left: active_id,
-                    right,
+                if active_id == right {
+                    return WorkspaceLayout::Split {
+                        left,
+                        right,
+                        active: SplitSlot::Right,
+                    };
+                }
+                return match active {
+                    SplitSlot::Left => WorkspaceLayout::Split {
+                        left: active_id,
+                        right,
+                        active: SplitSlot::Left,
+                    },
+                    SplitSlot::Right => WorkspaceLayout::Split {
+                        left,
+                        right: active_id,
+                        active: SplitSlot::Right,
+                    },
                 };
             }
         }
@@ -719,7 +878,8 @@ mod tests {
             ws.toggle_split(),
             Ok(WorkspaceLayout::Split {
                 left: t1,
-                right: t2
+                right: t2,
+                active: SplitSlot::Left,
             })
         );
         assert_eq!(ws.rail_mode(), RailMode::Expanded);
@@ -801,7 +961,8 @@ mod tests {
             ws.toggle_split(),
             Ok(WorkspaceLayout::Split {
                 left: t1,
-                right: t2
+                right: t2,
+                active: SplitSlot::Left,
             })
         );
         assert_eq!(ws.rail_mode(), RailMode::Expanded);
@@ -837,7 +998,8 @@ mod tests {
             ws.toggle_split(),
             Ok(WorkspaceLayout::Split {
                 left: t1,
-                right: t2
+                right: t2,
+                active: SplitSlot::Left,
             })
         );
         assert_eq!(ws.toggle_fullscreen(), Ok(WorkspaceLayout::Fullscreen(t1)));
@@ -848,7 +1010,8 @@ mod tests {
             ws.toggle_fullscreen(),
             Ok(WorkspaceLayout::Split {
                 left: t1,
-                right: t2
+                right: t2,
+                active: SplitSlot::Left,
             })
         );
         assert_eq!(ws.rail_mode(), RailMode::Expanded);
@@ -860,9 +1023,65 @@ mod tests {
             ws.layout(),
             WorkspaceLayout::Split {
                 left: t1,
-                right: t2
+                right: t2,
+                active: SplitSlot::Left,
             }
         );
         assert_eq!(ws.rail_mode(), RailMode::Expanded);
+    }
+
+    #[test]
+    fn split_slot_focus_preserves_positions_and_targets_active_pane() {
+        let mut ws = Workspace::new();
+        let t1 = ws
+            .open_task(TaskKind::Note, "Notes", "", TaskStatus::Idle, true)
+            .unwrap();
+        let t2 = ws
+            .open_task(TaskKind::Calculator, "Calc", "", TaskStatus::Idle, false)
+            .unwrap();
+
+        assert_eq!(SplitSlot::Left.opposite(), SplitSlot::Right);
+        assert_eq!(SplitSlot::Right.opposite(), SplitSlot::Left);
+
+        assert!(!ws.focus_split_slot(SplitSlot::Right));
+        assert_eq!(
+            ws.toggle_split(),
+            Ok(WorkspaceLayout::Split {
+                left: t1,
+                right: t2,
+                active: SplitSlot::Left,
+            })
+        );
+        assert_eq!(ws.focused_id(), Some(t1));
+        assert_eq!(ws.active_split_slot(), Some(SplitSlot::Left));
+
+        // Focusing right slot keeps left/right positions intact.
+        assert!(ws.focus_split_slot(SplitSlot::Right));
+        assert_eq!(
+            ws.layout(),
+            WorkspaceLayout::Split {
+                left: t1,
+                right: t2,
+                active: SplitSlot::Right,
+            }
+        );
+        assert_eq!(ws.focused_id(), Some(t2));
+        assert_eq!(ws.active_split_slot(), Some(SplitSlot::Right));
+
+        // Fullscreen targets the active right pane and restores it cleanly on exit.
+        assert_eq!(ws.toggle_fullscreen(), Ok(WorkspaceLayout::Fullscreen(t2)));
+        assert!(ws.exit_fullscreen());
+        assert_eq!(
+            ws.layout(),
+            WorkspaceLayout::Split {
+                left: t1,
+                right: t2,
+                active: SplitSlot::Right,
+            }
+        );
+
+        // Exiting split keeps the currently focused right task in SingleFocus.
+        assert_eq!(ws.toggle_split(), Ok(WorkspaceLayout::SingleFocus(t2)));
+        assert_eq!(ws.active_split_slot(), None);
     }
 }
