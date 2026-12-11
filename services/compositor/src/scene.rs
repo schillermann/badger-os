@@ -154,6 +154,33 @@ impl<N: NavStep> NavStep for SplitAwareNav<N> {
     }
 }
 
+/// [`NavStep`] decorator skipping [`NavFocus::NavTasks`] whenever `rail_mode` is
+/// [`RailMode::Hidden`].
+#[derive(Clone, Copy, Debug)]
+pub struct RailAwareNav<N> {
+    origin: N,
+    rail_mode: RailMode,
+}
+
+impl<N> RailAwareNav<N> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: N, rail_mode: RailMode) -> Self {
+        Self { origin, rail_mode }
+    }
+}
+
+impl<N: NavStep> NavStep for RailAwareNav<N> {
+    fn step(&self, current: NavState, direction: NavDirection) -> NavState {
+        let next = self.origin.step(current, direction);
+        if self.rail_mode == RailMode::Hidden && next.focus() == NavFocus::NavTasks {
+            self.origin.step(next, direction)
+        } else {
+            next
+        }
+    }
+}
+
 /// Vertical navigation direction under `CapsLock` + `W`/`S` (or `ArrowUp`/`ArrowDown`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum VerticalDirection {
@@ -298,6 +325,10 @@ pub enum DesktopCommand {
     JumpAttention,
     /// Jump directly to task slot `0..9` (`1`–`9`).
     JumpTaskIndex(usize),
+    /// Jump focus directly to the Active Tasks rail (`Tab`).
+    FocusTaskRail,
+    /// Return focus from the Active Tasks rail to the active app card (`Tab` in `NavTasks`).
+    FocusApp,
 }
 
 /// Minimal 1-method contract routing a raw [`InputEvent`] to a semantic [`DesktopCommand`].
@@ -345,6 +376,7 @@ impl<R: InputRouter> InputRouter for GlobalNavRouter<R> {
         match event {
             InputEvent::CapsLockToggle => Some(DesktopCommand::ToggleNavMode),
             InputEvent::Escape => Some(DesktopCommand::Dismiss),
+            InputEvent::Tab if focus.is_nav_mode() => Some(DesktopCommand::FocusTaskRail),
             InputEvent::KeyChar(ch) if focus.is_nav_mode() => match ch.to_ascii_lowercase() {
                 'a' => Some(DesktopCommand::StepRegion(NavDirection::Left)),
                 'd' => Some(DesktopCommand::StepRegion(NavDirection::Right)),
@@ -440,6 +472,7 @@ impl<R: InputRouter> InputRouter for TaskRailInputRouter<R> {
             }
             InputEvent::Enter => Some(DesktopCommand::OpenPickedTask),
             InputEvent::KeyChar('q' | 'Q') => Some(DesktopCommand::ClosePickedTask),
+            InputEvent::Tab => Some(DesktopCommand::FocusApp),
             _ => self.origin.route(focus, event),
         }
     }
@@ -1086,5 +1119,78 @@ mod tests {
             closed_router.route(NavFocus::Typing, InputEvent::KeyChar('w')),
             None
         );
+    }
+
+    #[test]
+    fn rail_aware_nav_skips_hidden_task_rail_and_preserves_split_slots() {
+        let split = WorkspaceLayout::Split {
+            left: TaskId::new(1),
+            right: TaskId::new(2),
+            active: SplitSlot::Right,
+        };
+        let hidden = RailAwareNav::new(
+            SplitAwareNav::new(RegionRingNav::new(), split),
+            RailMode::Hidden,
+        );
+        let right_app = NavState::new(NavFocus::NavApp, Some(SplitSlot::Right));
+        // Right from SplitSlot::Right skips Hidden NavTasks and lands directly on NavSearch.
+        let search = hidden.step(right_app, NavDirection::Right);
+        assert_eq!(
+            search,
+            NavState::new(NavFocus::NavSearch, Some(SplitSlot::Right))
+        );
+        // Left from NavSearch skips Hidden NavTasks and enters SplitSlot::Right.
+        assert_eq!(
+            hidden.step(search, NavDirection::Left),
+            NavState::new(NavFocus::NavApp, Some(SplitSlot::Right))
+        );
+
+        let expanded = RailAwareNav::new(
+            SplitAwareNav::new(RegionRingNav::new(), split),
+            RailMode::Expanded,
+        );
+        assert_eq!(
+            expanded.step(right_app, NavDirection::Right),
+            NavState::new(NavFocus::NavTasks, Some(SplitSlot::Right))
+        );
+
+        // Verify decorator delegates directly to its wrapped origin.
+        struct FkNav;
+        impl NavStep for FkNav {
+            fn step(&self, current: NavState, _direction: NavDirection) -> NavState {
+                match current.focus() {
+                    NavFocus::NavTasks => NavState::new(NavFocus::NavSearch, current.split_slot()),
+                    _ => NavState::new(NavFocus::NavTasks, current.split_slot()),
+                }
+            }
+        }
+        let delegated_hidden = RailAwareNav::new(FkNav, RailMode::Hidden);
+        assert_eq!(
+            delegated_hidden.step(NavState::new(NavFocus::NavApp, None), NavDirection::Right),
+            NavState::new(NavFocus::NavSearch, None)
+        );
+        let delegated_compact = RailAwareNav::new(FkNav, RailMode::Compact);
+        assert_eq!(
+            delegated_compact.step(NavState::new(NavFocus::NavApp, None), NavDirection::Right),
+            NavState::new(NavFocus::NavTasks, None)
+        );
+    }
+
+    #[test]
+    fn desktop_input_router_toggles_task_rail_with_tab() {
+        let router = DesktopInputRouter::new(SearchVisibility::Closed);
+        assert_eq!(
+            router.route(NavFocus::NavApp, InputEvent::Tab),
+            Some(DesktopCommand::FocusTaskRail)
+        );
+        assert_eq!(
+            router.route(NavFocus::NavSearch, InputEvent::Tab),
+            Some(DesktopCommand::FocusTaskRail)
+        );
+        assert_eq!(
+            router.route(NavFocus::NavTasks, InputEvent::Tab),
+            Some(DesktopCommand::FocusApp)
+        );
+        assert_eq!(router.route(NavFocus::Typing, InputEvent::Tab), None);
     }
 }

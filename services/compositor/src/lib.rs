@@ -38,8 +38,9 @@ pub use layer::{
 pub use scene::{
     ClampedListNav, DesktopCommand, DesktopInputRouter, DesktopLayoutMetrics, DesktopScene,
     GlobalNavRouter, HitRegion, InputEvent, InputRouter, NavDirection, NavFocus, NavState, NavStep,
-    NullInputRouter, RegionRingNav, SearchInputRouter, SearchVisibility, SplitAwareNav,
-    StatusPillData, TaskRailInputRouter, UiFrame, VerticalDirection, VerticalStep, WrappingListNav,
+    NullInputRouter, RailAwareNav, RegionRingNav, SearchInputRouter, SearchVisibility,
+    SplitAwareNav, StatusPillData, TaskRailInputRouter, UiFrame, VerticalDirection, VerticalStep,
+    WrappingListNav,
 };
 pub use surface::{
     fnv1a_pixels, ClippedFramebuffer, Color, CountedFramebuffer, DirtyTrackingFramebuffer,

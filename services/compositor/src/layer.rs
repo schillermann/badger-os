@@ -315,6 +315,11 @@ impl<L: RenderLayer> RenderLayer for StatusRailLayer<L> {
         );
 
         let ws = scene.workspace();
+        let picked_idx = if nav_tasks {
+            scene.selected_task()
+        } else {
+            None
+        };
         match ws.rail_mode() {
             RailMode::Expanded => {
                 font.draw_text(
@@ -332,11 +337,6 @@ impl<L: RenderLayer> RenderLayer for StatusRailLayer<L> {
                 let mut tile_y = rail_rect.y().saturating_add(32);
                 let tile_h = 56u32;
                 let focused_id = ws.focused_id();
-                let picked_idx = if nav_tasks {
-                    scene.selected_task()
-                } else {
-                    None
-                };
                 let badge_style = if scene.nav_focus().is_nav_mode() {
                     NavBadgeStyle::Highlighted
                 } else {
@@ -376,13 +376,20 @@ impl<L: RenderLayer> RenderLayer for StatusRailLayer<L> {
             }
             RailMode::Compact => {
                 let mut dot_y = rail_rect.y().saturating_add(24);
-                for task in ws.tasks() {
+                for (idx, task) in ws.tasks().enumerate() {
                     if dot_y >= rail_rect.bottom().saturating_sub(8) {
                         break;
                     }
                     let (_, accent) = status_colors(task.status(), theme);
                     let cx = rail_rect.x().saturating_add(rail_rect.width() / 2);
-                    fill_circle(&mut clipped, cx, dot_y, 7, accent);
+                    let dot = CompactRailDot::new(cx, dot_y, 7, accent);
+                    if picked_idx == Some(idx) {
+                        let ring =
+                            Rect::new(cx.saturating_sub(11), dot_y.saturating_sub(11), 23, 23);
+                        PickedRailBorder::new(dot, ring, theme.accent).paint(&mut clipped);
+                    } else {
+                        dot.paint(&mut clipped);
+                    }
                     dot_y = dot_y.saturating_add(24);
                 }
             }
@@ -1279,6 +1286,32 @@ impl<C: CardPaint> CardPaint for PickedRailBorder<C> {
     }
 }
 
+/// Immutable [`CardPaint`] object rendering one status dot in [`RailMode::Compact`].
+#[derive(Clone, Copy)]
+struct CompactRailDot {
+    cx: u32,
+    cy: u32,
+    radius: u32,
+    color: Color,
+}
+
+impl CompactRailDot {
+    const fn new(cx: u32, cy: u32, radius: u32, color: Color) -> Self {
+        Self {
+            cx,
+            cy,
+            radius,
+            color,
+        }
+    }
+}
+
+impl CardPaint for CompactRailDot {
+    fn paint<F: Framebuffer>(&self, fb: &mut F) {
+        fill_circle(fb, self.cx, self.cy, self.radius, self.color);
+    }
+}
+
 const fn status_colors(status: TaskStatus, theme: DesktopTheme) -> (Color, Color) {
     match status {
         TaskStatus::Done => (theme.ok_bg, theme.ok),
@@ -1694,5 +1727,65 @@ mod tests {
             hash0, hash1,
             "picking a different rail tile must update pixels"
         );
+    }
+
+    #[test]
+    fn compact_rail_highlights_picked_dot_with_sharp_accent_border() {
+        use crate::surface::fnv1a_pixels;
+        use badger_intent::ProposalList;
+
+        let mut ws = Workspace::new();
+        ws.open_task(TaskKind::Note, "First", "Body", TaskStatus::Idle, true)
+            .unwrap();
+        ws.open_task(
+            TaskKind::BackgroundJob,
+            "Second",
+            "Body",
+            TaskStatus::PendingInput,
+            false,
+        )
+        .unwrap();
+        ws.set_rail_mode(RailMode::Compact);
+
+        let theme = DesktopTheme::for_mode(ThemeMode::Light);
+        let pill = StatusPillData::new("10:00", "WED 09 DEC", true, 100);
+        let compositor = DesktopCompositor::new();
+        let mut buf = [0u32; 320 * 240];
+
+        let scene0 = DesktopScene::new(
+            &ws,
+            ProposalList::empty(),
+            "",
+            false,
+            0,
+            NavFocus::NavTasks,
+            theme,
+            pill,
+        )
+        .with_selected_task(0);
+        let (rail, pixel0) = {
+            let mut fb = SliceFramebuffer::new(&mut buf, 320, 240).unwrap();
+            let report = compositor.render(&scene0, &mut fb);
+            let rail = report.metrics.rail.unwrap();
+            let cx = rail.x() + rail.width() / 2;
+            let dot1_y = rail.y() + 24 + 24;
+            let pixel = fb.get_pixel(cx - 11, dot1_y - 11);
+            (rail, pixel)
+        };
+        let hash0 = fnv1a_pixels(&buf);
+
+        let scene1 = scene0.with_selected_task(1);
+        let pixel1 = {
+            let mut fb = SliceFramebuffer::new(&mut buf, 320, 240).unwrap();
+            let _ = compositor.render(&scene1, &mut fb);
+            let cx = rail.x() + rail.width() / 2;
+            let dot1_y = rail.y() + 24 + 24;
+            fb.get_pixel(cx - 11, dot1_y - 11)
+        };
+        let hash1 = fnv1a_pixels(&buf);
+
+        assert_eq!(pixel1, theme.accent);
+        assert_ne!(pixel0, theme.accent);
+        assert_ne!(hash0, hash1);
     }
 }
