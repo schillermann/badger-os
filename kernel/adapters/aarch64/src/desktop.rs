@@ -6,10 +6,11 @@
 use badger_abi::TaskStatus;
 use badger_compositor::{
     fnv1a_pixels, ClampedListNav, DesktopCommand, DesktopCompositor, DesktopInputRouter,
-    DesktopScene, DesktopTheme, InputEvent, InputRouter, NavDirection, NavFocus, NavState, NavStep,
-    RailAwareNav, RailPeek, Rect, RegionRingNav, SearchVisibility, SliceFramebuffer, SplitAwareNav,
-    StatusPillData, ThemeMode, VerticalDirection, VerticalStep, WrappingListNav,
-    DEFAULT_RAIL_PEEK_MS,
+    DesktopLayoutMetrics, DesktopScene, DesktopTheme, InputEvent, InputRouter, NavDirection,
+    NavFocus, NavState, NavStep, PointerInputRouter, PowerAction, PowerModalInputRouter,
+    PowerModalState, RailAwareNav, RailPeek, Rect, RegionRingNav, SearchVisibility,
+    SliceFramebuffer, SplitAwareNav, StatusPillData, ThemeMode, VerticalDirection, VerticalStep,
+    WrappingListNav, DEFAULT_RAIL_PEEK_MS,
 };
 use badger_core::{Console, Kernel, LiveKernel, Scribe, TaggedConsole};
 use badger_dma::CoherentCache;
@@ -230,6 +231,63 @@ impl<'a> ProposalExecution<'a> {
     }
 }
 
+/// Encapsulated Trusted-Path Power & Session modal controller.
+struct PowerSession {
+    state: PowerModalState,
+    last_action: Option<PowerAction>,
+}
+
+impl PowerSession {
+    const fn closed() -> Self {
+        Self {
+            state: PowerModalState::Closed,
+            last_action: None,
+        }
+    }
+
+    const fn state(&self) -> PowerModalState {
+        self.state
+    }
+
+    fn open(&mut self) -> bool {
+        self.state = PowerModalState::open();
+        true
+    }
+
+    fn step(&mut self, direction: VerticalDirection) -> bool {
+        let next = self.state.step(direction);
+        let changed = next != self.state;
+        self.state = next;
+        changed
+    }
+
+    fn dismiss(&mut self) -> bool {
+        let was_open = self.state.is_open();
+        self.state = PowerModalState::Closed;
+        was_open
+    }
+
+    fn confirm(&mut self, workspace: &mut Workspace) -> Option<PowerAction> {
+        let action = self.state.selected_action()?;
+        self.execute(action, workspace);
+        Some(action)
+    }
+
+    fn execute(&mut self, action: PowerAction, workspace: &mut Workspace) {
+        self.state = PowerModalState::Closed;
+        match action {
+            PowerAction::Cancel => {}
+            PowerAction::LogOut => {
+                self.last_action = Some(PowerAction::LogOut);
+                while workspace.close_focused().is_some() {}
+            }
+            PowerAction::Restart | PowerAction::ShutDown => {
+                self.last_action = Some(action);
+            }
+        }
+    }
+}
+
 /// Hardware-blind desktop session combining unmodified `badger-workspace`, `badger-intent`,
 /// and `badger-compositor` under Badger OS's uniform `1× CapsLock` + `WASD` navigation model.
 struct DesktopSession {
@@ -239,11 +297,13 @@ struct DesktopSession {
     nav_focus: NavFocus,
     rail_selected: usize,
     rail_peek: RailPeek,
+    power: PowerSession,
     bar: IntentBar,
 }
 
 impl DesktopSession {
     /// Code-free primary constructor.
+    #[allow(clippy::too_many_arguments)]
     const fn new(
         workspace: Workspace,
         intent: IntentEngine,
@@ -251,6 +311,7 @@ impl DesktopSession {
         nav_focus: NavFocus,
         rail_selected: usize,
         rail_peek: RailPeek,
+        power: PowerSession,
         bar: IntentBar,
     ) -> Self {
         Self {
@@ -260,6 +321,7 @@ impl DesktopSession {
             nav_focus,
             rail_selected,
             rail_peek,
+            power,
             bar,
         }
     }
@@ -296,6 +358,7 @@ impl DesktopSession {
             NavFocus::Typing,
             0,
             rail_peek,
+            PowerSession::closed(),
             IntentBar::closed(),
         )
     }
@@ -320,9 +383,17 @@ impl DesktopSession {
     }
 
     fn apply(&mut self, event: InputEvent) -> bool {
-        let Some(command) =
-            DesktopInputRouter::new(self.bar.visibility()).route(self.nav_focus, event)
-        else {
+        let metrics = DesktopLayoutMetrics::compute(DESKTOP_WIDTH, DESKTOP_HEIGHT, &self.workspace);
+        let router = PointerInputRouter::new(
+            PowerModalInputRouter::new(
+                DesktopInputRouter::new(self.bar.visibility()),
+                self.power.state(),
+            ),
+            metrics,
+            self.power.state(),
+            self.bar.is_open(),
+        );
+        let Some(command) = router.route(self.nav_focus, event) else {
             return false;
         };
         self.execute(command)
@@ -416,6 +487,60 @@ impl DesktopSession {
                 self.bar.set_visibility(SearchVisibility::Closed);
                 true
             }
+            DesktopCommand::OpenSettings => self.open_settings_app(),
+            DesktopCommand::OpenPowerModal => {
+                self.bar.set_visibility(SearchVisibility::Closed);
+                self.power.open()
+            }
+            DesktopCommand::StepPowerModal(direction) => self.power.step(direction),
+            DesktopCommand::ConfirmPowerModal => {
+                let Some(action) = self.power.confirm(&mut self.workspace) else {
+                    return false;
+                };
+                self.after_power_action(action);
+                true
+            }
+            DesktopCommand::DismissPowerModal => self.power.dismiss(),
+            DesktopCommand::SelectPowerAction(action) => {
+                self.power.execute(action, &mut self.workspace);
+                self.after_power_action(action);
+                true
+            }
+        }
+    }
+
+    fn open_settings_app(&mut self) -> bool {
+        let existing = self
+            .workspace
+            .tasks()
+            .find(|task| task.kind() == TaskKind::Settings)
+            .map(|task| task.id());
+        let opened = match existing {
+            Some(id) => self.workspace.focus_task(id).is_ok(),
+            None => self
+                .workspace
+                .open_task(
+                    TaskKind::Settings,
+                    "System Settings",
+                    "Protected Settings Broker",
+                    TaskStatus::Idle,
+                    true,
+                )
+                .is_ok(),
+        };
+        if opened {
+            self.sync_rail_selection();
+            self.nav_focus = NavFocus::NavApp;
+            self.bar.set_visibility(SearchVisibility::Closed);
+        }
+        opened
+    }
+
+    fn after_power_action(&mut self, action: PowerAction) {
+        if action == PowerAction::LogOut {
+            self.rail_selected = 0;
+            self.nav_focus = NavFocus::Typing;
+            self.bar.close_and_clear();
         }
     }
 
@@ -533,7 +658,8 @@ impl DesktopSession {
             pill,
         )
         .with_selected_task(self.rail_selected)
-        .with_rail_peek(self.rail_peek.is_active());
+        .with_rail_peek(self.rail_peek.is_active())
+        .with_power_modal(self.power.state());
         let mut surface = SliceFramebuffer::new(&mut fb.pixels, DESKTOP_WIDTH, DESKTOP_HEIGHT)
             .expect("desktop framebuffer dimensions valid");
         DesktopCompositor::new().render(&scene, &mut surface).dirty

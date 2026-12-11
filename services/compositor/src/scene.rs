@@ -263,6 +263,113 @@ pub enum SearchVisibility {
     Open,
 }
 
+/// Trusted-Path system session/power action presented inside the centered Power modal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PowerAction {
+    /// Terminate the active user session cleanly.
+    LogOut,
+    /// Reboot the machine cleanly.
+    Restart,
+    /// Power off the machine cleanly.
+    ShutDown,
+    /// Dismiss the Trusted-Path modal without mutating power/session state.
+    Cancel,
+}
+
+impl PowerAction {
+    /// Canonical vertical display order inside the centered Trusted-Path Power modal.
+    pub const ALL: [Self; 4] = [Self::LogOut, Self::Restart, Self::ShutDown, Self::Cancel];
+
+    /// Human-readable label rendered for this action.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::LogOut => "LOG OUT",
+            Self::Restart => "RESTART",
+            Self::ShutDown => "SHUT DOWN",
+            Self::Cancel => "CANCEL",
+        }
+    }
+
+    /// Returns `true` when confirming this action powers down the machine.
+    #[must_use]
+    pub const fn is_destructive(self) -> bool {
+        matches!(self, Self::ShutDown)
+    }
+
+    /// Maps a 0-based vertical list index to its [`PowerAction`].
+    #[must_use]
+    pub const fn from_index(index: usize) -> Option<Self> {
+        match index {
+            0 => Some(Self::LogOut),
+            1 => Some(Self::Restart),
+            2 => Some(Self::ShutDown),
+            3 => Some(Self::Cancel),
+            _ => None,
+        }
+    }
+}
+
+/// Immutable state of the centered, focus-locked Trusted-Path Power modal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PowerModalState {
+    /// Power modal is closed; normal workspace input routing applies.
+    #[default]
+    Closed,
+    /// Power modal is open with `selected` highlighting an entry in [`PowerAction::ALL`].
+    Open {
+        /// Highlighted index in `0..PowerAction::ALL.len()`.
+        selected: usize,
+    },
+}
+
+impl PowerModalState {
+    /// Opens the Power modal with the first entry (`Log Out`) highlighted.
+    #[must_use]
+    pub const fn open() -> Self {
+        Self::Open { selected: 0 }
+    }
+
+    /// Returns `true` while the Trusted-Path Power modal holds exclusive focus.
+    #[must_use]
+    pub const fn is_open(self) -> bool {
+        matches!(self, Self::Open { .. })
+    }
+
+    /// Highlighted option index while open.
+    #[must_use]
+    pub const fn selected(self) -> Option<usize> {
+        match self {
+            Self::Closed => None,
+            Self::Open { selected } => Some(selected),
+        }
+    }
+
+    /// Highlighted [`PowerAction`] while open.
+    #[must_use]
+    pub const fn selected_action(self) -> Option<PowerAction> {
+        match self {
+            Self::Closed => None,
+            Self::Open { selected } => PowerAction::from_index(selected),
+        }
+    }
+
+    /// Steps the highlighted option vertically with wrap-around when open.
+    #[must_use]
+    pub fn step(self, direction: VerticalDirection) -> Self {
+        match self {
+            Self::Closed => Self::Closed,
+            Self::Open { selected } => {
+                let nav = WrappingListNav::new(ClampedListNav::new());
+                let next = nav
+                    .step(selected, direction, PowerAction::ALL.len())
+                    .unwrap_or(selected);
+                Self::Open { selected: next }
+            }
+        }
+    }
+}
+
 /// Hardware-blind input events consumed by the desktop compositor & shell.
 ///
 /// Identical across host simulation, QEMU `virtio-input`, and USB/PS2/touch hardware.
@@ -333,6 +440,18 @@ pub enum DesktopCommand {
     FocusTaskRail,
     /// Return focus from the Active Tasks rail to the active app card (`Tab` in `NavTasks`).
     FocusApp,
+    /// Open or focus the replaceable System Settings app (`TaskKind::Settings`).
+    OpenSettings,
+    /// Open the centered, focus-locked Trusted-Path Power modal.
+    OpenPowerModal,
+    /// Step vertically inside the centered Trusted-Path Power modal (`W`/`S` or arrows).
+    StepPowerModal(VerticalDirection),
+    /// Confirm the currently highlighted entry inside the Trusted-Path Power modal (`Enter`).
+    ConfirmPowerModal,
+    /// Dismiss the Trusted-Path Power modal without changing power/session state (`Escape`).
+    DismissPowerModal,
+    /// Execute a specific [`PowerAction`] directly (e.g. pointer click on a modal option).
+    SelectPowerAction(PowerAction),
 }
 
 /// Minimal 1-method contract routing a raw [`InputEvent`] to a semantic [`DesktopCommand`].
@@ -388,6 +507,8 @@ impl<R: InputRouter> InputRouter for GlobalNavRouter<R> {
                 't' => Some(DesktopCommand::ToggleSplit),
                 'r' => Some(DesktopCommand::CycleRailMode),
                 'e' => Some(DesktopCommand::JumpAttention),
+                ',' => Some(DesktopCommand::OpenSettings),
+                'p' => Some(DesktopCommand::OpenPowerModal),
                 '1'..='9' => Some(DesktopCommand::JumpTaskIndex((ch as u8 - b'1') as usize)),
                 ' ' => Some(DesktopCommand::OpenSearch),
                 _ => self.origin.route(focus, event),
@@ -503,6 +624,90 @@ impl<R: InputRouter> InputRouter for AppInputRouter<R> {
             (NavFocus::NavApp, InputEvent::KeyChar('q' | 'Q')) => {
                 Some(DesktopCommand::CloseFocusedTask)
             }
+            _ => self.origin.route(focus, event),
+        }
+    }
+}
+
+/// [`InputRouter`] decorator enforcing exclusive Trusted-Path focus lock while the centered Power
+/// modal is open: only `W`/`S`/arrows, `Enter`, and `Escape` are accepted and every other key is
+/// swallowed so the user cannot jump out of focus without choosing an option or cancelling.
+#[derive(Clone, Copy, Debug)]
+pub struct PowerModalInputRouter<R> {
+    origin: R,
+    modal: PowerModalState,
+}
+
+impl<R> PowerModalInputRouter<R> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: R, modal: PowerModalState) -> Self {
+        Self { origin, modal }
+    }
+}
+
+impl<R: InputRouter> InputRouter for PowerModalInputRouter<R> {
+    fn route(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
+        if !self.modal.is_open() {
+            return self.origin.route(focus, event);
+        }
+        match event {
+            InputEvent::KeyChar('w' | 'W') | InputEvent::ArrowUp => {
+                Some(DesktopCommand::StepPowerModal(VerticalDirection::Up))
+            }
+            InputEvent::KeyChar('s' | 'S') | InputEvent::ArrowDown => {
+                Some(DesktopCommand::StepPowerModal(VerticalDirection::Down))
+            }
+            InputEvent::Enter => Some(DesktopCommand::ConfirmPowerModal),
+            InputEvent::Escape => Some(DesktopCommand::DismissPowerModal),
+            _ => None,
+        }
+    }
+}
+
+/// [`InputRouter`] decorator mapping [`InputEvent::PointerClick`] coordinates via
+/// [`DesktopLayoutMetrics`] onto status-pill actions (`⚙` Settings, `⏻` Power) and focus-locked
+/// Power modal options while delegating all other events to `origin`.
+#[derive(Clone, Copy, Debug)]
+pub struct PointerInputRouter<R> {
+    origin: R,
+    metrics: DesktopLayoutMetrics,
+    modal: PowerModalState,
+    intent_open: bool,
+}
+
+impl<R> PointerInputRouter<R> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(
+        origin: R,
+        metrics: DesktopLayoutMetrics,
+        modal: PowerModalState,
+        intent_open: bool,
+    ) -> Self {
+        Self {
+            origin,
+            metrics,
+            modal,
+            intent_open,
+        }
+    }
+}
+
+impl<R: InputRouter> InputRouter for PointerInputRouter<R> {
+    fn route(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
+        let InputEvent::PointerClick { x, y } = event else {
+            return self.origin.route(focus, event);
+        };
+        if self.modal.is_open() {
+            return self
+                .metrics
+                .power_modal_action_at(x, y)
+                .map(DesktopCommand::SelectPowerAction);
+        }
+        match self.metrics.hit_region(x, y, self.intent_open) {
+            HitRegion::SettingsButton => Some(DesktopCommand::OpenSettings),
+            HitRegion::PowerButton => Some(DesktopCommand::OpenPowerModal),
             _ => self.origin.route(focus, event),
         }
     }
@@ -734,6 +939,7 @@ pub struct DesktopScene<'a> {
     selected_proposal: usize,
     selected_task: Option<usize>,
     rail_peek: bool,
+    power_modal: PowerModalState,
     nav_focus: NavFocus,
     theme: DesktopTheme,
     status_pill: StatusPillData<'a>,
@@ -762,11 +968,27 @@ impl<'a> DesktopScene<'a> {
             selected_proposal,
             selected_task: None,
             rail_peek: false,
+            power_modal: PowerModalState::Closed,
             nav_focus,
             theme,
             status_pill,
             ui: None,
         }
+    }
+
+    /// Returns a copy binding the centered Trusted-Path Power modal state.
+    #[must_use]
+    pub const fn with_power_modal(self, power_modal: PowerModalState) -> Self {
+        Self {
+            power_modal,
+            ..self
+        }
+    }
+
+    /// Centered Trusted-Path Power modal state for this frame.
+    #[must_use]
+    pub const fn power_modal(&self) -> PowerModalState {
+        self.power_modal
     }
 
     /// Returns a copy binding the highlighted task index in the Active Tasks rail.
@@ -869,6 +1091,12 @@ pub struct DesktopLayoutMetrics {
     pub canvas: Rect,
     /// Floating top-left status pill (`None` in Fullscreen).
     pub status_pill: Option<Rect>,
+    /// Settings (`⚙`) button inside the floating top-left status pill (`None` when pill omitted).
+    pub settings_button: Option<Rect>,
+    /// Power (`⏻`) button inside the floating top-left status pill (`None` when pill omitted).
+    pub power_button: Option<Rect>,
+    /// Centered Trusted-Path Power modal bounds.
+    pub power_modal: Rect,
     /// Right-side Live Task Status Rail (`None` when Hidden or Fullscreen).
     pub rail: Option<Rect>,
     /// Primary workspace card (SingleFocus, Home, or Fullscreen edge-to-edge).
@@ -884,6 +1112,10 @@ pub struct DesktopLayoutMetrics {
 /// Logical desktop region identified by pointer/touch hit-testing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum HitRegion {
+    /// Settings (`⚙`) button inside the floating top-left status pill.
+    SettingsButton,
+    /// Power (`⏻`) button inside the floating top-left status pill.
+    PowerButton,
     /// Floating top-left status pill.
     StatusPill,
     /// In-place Intent Search overlay panel.
@@ -901,11 +1133,64 @@ pub enum HitRegion {
 }
 
 impl DesktopLayoutMetrics {
+    /// Deterministic option button rectangle for index `0..PowerAction::ALL.len()` inside
+    /// [`Self::power_modal`].
+    #[must_use]
+    pub const fn power_modal_option_rect(&self, index: usize) -> Option<Rect> {
+        if index >= PowerAction::ALL.len() {
+            return None;
+        }
+        let pad_x = 14u32;
+        let header_h = 46u32;
+        let row_h = 26u32;
+        let gap = 6u32;
+        let w = self.power_modal.width().saturating_sub(pad_x * 2);
+        if w < 40 {
+            return None;
+        }
+        let y = self
+            .power_modal
+            .y()
+            .saturating_add(header_h)
+            .saturating_add((index as u32).saturating_mul(row_h + gap));
+        let rect = Rect::new(self.power_modal.x().saturating_add(pad_x), y, w, row_h);
+        if rect.bottom() <= self.power_modal.bottom().saturating_sub(18) {
+            Some(rect)
+        } else {
+            None
+        }
+    }
+
+    /// Maps a pointer coordinate `(x, y)` inside the open Power modal to its [`PowerAction`].
+    #[must_use]
+    pub const fn power_modal_action_at(&self, x: u32, y: u32) -> Option<PowerAction> {
+        let mut idx = 0usize;
+        while idx < PowerAction::ALL.len() {
+            if let Some(rect) = self.power_modal_option_rect(idx) {
+                if rect.contains(x, y) {
+                    return PowerAction::from_index(idx);
+                }
+            }
+            idx += 1;
+        }
+        None
+    }
+
     /// Maps a pointer/touch coordinate `(x, y)` to the top-most [`HitRegion`].
     #[must_use]
     pub const fn hit_region(&self, x: u32, y: u32, intent_open: bool) -> HitRegion {
         if intent_open && self.intent_panel.contains(x, y) {
             return HitRegion::IntentPanel;
+        }
+        if let Some(btn) = self.settings_button {
+            if btn.contains(x, y) {
+                return HitRegion::SettingsButton;
+            }
+        }
+        if let Some(btn) = self.power_button {
+            if btn.contains(x, y) {
+                return HitRegion::PowerButton;
+            }
         }
         if let Some(pill) = self.status_pill {
             if pill.contains(x, y) {
@@ -937,6 +1222,14 @@ impl DesktopLayoutMetrics {
     #[must_use]
     pub fn compute(width: u32, height: u32, workspace: &Workspace) -> Self {
         let screen = Rect::new(0, 0, width, height);
+        let modal_w = 248u32.min(width.saturating_sub(24)).max(120.min(width));
+        let modal_h = 196u32.min(height.saturating_sub(24)).max(120.min(height));
+        let power_modal = Rect::new(
+            width.saturating_sub(modal_w) / 2,
+            height.saturating_sub(modal_h) / 2,
+            modal_w,
+            modal_h,
+        );
 
         if workspace.is_fullscreen() {
             let intent_w = width.saturating_mul(56) / 100;
@@ -947,6 +1240,9 @@ impl DesktopLayoutMetrics {
                 screen,
                 canvas: screen,
                 status_pill: None,
+                settings_button: None,
+                power_button: None,
+                power_modal,
                 rail: None,
                 primary_card: screen,
                 split_right_card: None,
@@ -968,11 +1264,21 @@ impl DesktopLayoutMetrics {
             None
         };
 
-        let pill_w = 210u32.min(canvas_w.saturating_sub(24));
+        let pill_w = 248u32.min(canvas_w.saturating_sub(24));
         let status_pill = if pill_w >= 80 && height >= 80 {
             Some(Rect::new(16, 12, pill_w, 30))
         } else {
             None
+        };
+        let (settings_button, power_button) = match status_pill {
+            Some(pill) if pill.width() >= 140 => {
+                let btn_y = pill.y().saturating_add(3);
+                let btn_h = pill.height().saturating_sub(6);
+                let settings = Rect::new(pill.right().saturating_sub(48), btn_y, 22, btn_h);
+                let power = Rect::new(pill.right().saturating_sub(24), btn_y, 22, btn_h);
+                (Some(settings), Some(power))
+            }
+            _ => (None, None),
         };
 
         let cmd_h = if height >= 160 { 24 } else { 0 };
@@ -1013,6 +1319,9 @@ impl DesktopLayoutMetrics {
             screen,
             canvas,
             status_pill,
+            settings_button,
+            power_button,
+            power_modal,
             rail,
             primary_card,
             split_right_card,
@@ -1448,5 +1757,144 @@ mod tests {
         ws.set_rail_mode(RailMode::Expanded);
         let peek = peek.next(&ws, 4_200);
         assert!(!peek.is_active());
+    }
+
+    #[test]
+    fn power_modal_input_router_enforces_exclusive_focus_lock_and_delegates_when_closed() {
+        let closed = PowerModalInputRouter::new(
+            FkInputRouter::new(DesktopCommand::ToggleSplit),
+            PowerModalState::Closed,
+        );
+        assert_eq!(
+            closed.route(NavFocus::NavApp, InputEvent::KeyChar('t')),
+            Some(DesktopCommand::ToggleSplit)
+        );
+
+        let locked = PowerModalInputRouter::new(
+            FkInputRouter::new(DesktopCommand::ToggleSplit),
+            PowerModalState::open(),
+        );
+        assert_eq!(
+            locked.route(NavFocus::NavApp, InputEvent::KeyChar('s')),
+            Some(DesktopCommand::StepPowerModal(VerticalDirection::Down))
+        );
+        assert_eq!(
+            locked.route(NavFocus::Typing, InputEvent::KeyChar('W')),
+            Some(DesktopCommand::StepPowerModal(VerticalDirection::Up))
+        );
+        assert_eq!(
+            locked.route(NavFocus::NavApp, InputEvent::ArrowDown),
+            Some(DesktopCommand::StepPowerModal(VerticalDirection::Down))
+        );
+        assert_eq!(
+            locked.route(NavFocus::NavApp, InputEvent::Enter),
+            Some(DesktopCommand::ConfirmPowerModal)
+        );
+        assert_eq!(
+            locked.route(NavFocus::NavApp, InputEvent::Escape),
+            Some(DesktopCommand::DismissPowerModal)
+        );
+        // Every non-modal key is swallowed so the user cannot jump out of focus.
+        for blocked in [
+            InputEvent::CapsLockToggle,
+            InputEvent::Tab,
+            InputEvent::KeyChar('1'),
+            InputEvent::KeyChar('a'),
+            InputEvent::KeyChar('d'),
+            InputEvent::KeyChar('f'),
+            InputEvent::KeyChar('q'),
+            InputEvent::KeyChar(' '),
+        ] {
+            assert_eq!(locked.route(NavFocus::NavApp, blocked), None);
+        }
+    }
+
+    #[test]
+    fn pointer_input_router_dispatches_pill_buttons_and_locks_clicks_to_power_modal() {
+        let ws = Workspace::new();
+        let metrics = DesktopLayoutMetrics::compute(640, 480, &ws);
+        let settings_btn = metrics.settings_button.expect("settings button visible");
+        let power_btn = metrics.power_button.expect("power button visible");
+
+        let closed_router = PointerInputRouter::new(
+            PowerModalInputRouter::new(
+                DesktopInputRouter::new(SearchVisibility::Closed),
+                PowerModalState::Closed,
+            ),
+            metrics,
+            PowerModalState::Closed,
+            false,
+        );
+        assert_eq!(
+            closed_router.route(
+                NavFocus::Typing,
+                InputEvent::PointerClick {
+                    x: settings_btn.x() + 4,
+                    y: settings_btn.y() + 4,
+                },
+            ),
+            Some(DesktopCommand::OpenSettings)
+        );
+        assert_eq!(
+            closed_router.route(
+                NavFocus::Typing,
+                InputEvent::PointerClick {
+                    x: power_btn.x() + 4,
+                    y: power_btn.y() + 4,
+                },
+            ),
+            Some(DesktopCommand::OpenPowerModal)
+        );
+
+        let open_router = PointerInputRouter::new(
+            PowerModalInputRouter::new(
+                DesktopInputRouter::new(SearchVisibility::Closed),
+                PowerModalState::open(),
+            ),
+            metrics,
+            PowerModalState::open(),
+            false,
+        );
+        // Clicking outside the modal options is swallowed while locked.
+        assert_eq!(
+            open_router.route(
+                NavFocus::NavApp,
+                InputEvent::PointerClick {
+                    x: settings_btn.x() + 4,
+                    y: settings_btn.y() + 4,
+                },
+            ),
+            None
+        );
+        // Clicking each of the 4 modal options dispatches its PowerAction.
+        for (idx, expected) in PowerAction::ALL.iter().copied().enumerate() {
+            let rect = metrics.power_modal_option_rect(idx).expect("option rect");
+            assert_eq!(
+                open_router.route(
+                    NavFocus::NavApp,
+                    InputEvent::PointerClick {
+                        x: rect.x() + 6,
+                        y: rect.y() + 6,
+                    },
+                ),
+                Some(DesktopCommand::SelectPowerAction(expected))
+            );
+        }
+    }
+
+    #[test]
+    fn power_modal_state_steps_with_wrap_around() {
+        let s0 = PowerModalState::open();
+        assert_eq!(s0.selected_action(), Some(PowerAction::LogOut));
+        let s1 = s0.step(VerticalDirection::Down);
+        assert_eq!(s1.selected_action(), Some(PowerAction::Restart));
+        let s2 = s1.step(VerticalDirection::Down);
+        assert_eq!(s2.selected_action(), Some(PowerAction::ShutDown));
+        let s3 = s2.step(VerticalDirection::Down);
+        assert_eq!(s3.selected_action(), Some(PowerAction::Cancel));
+        let wrapped = s3.step(VerticalDirection::Down);
+        assert_eq!(wrapped.selected_action(), Some(PowerAction::LogOut));
+        let wrapped_up = s0.step(VerticalDirection::Up);
+        assert_eq!(wrapped_up.selected_action(), Some(PowerAction::Cancel));
     }
 }
