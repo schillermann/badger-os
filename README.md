@@ -47,4 +47,5 @@ Inside the interactive shell (`badger[alice]> `), try:
 * [**Classic PC Desktop UI & Intent Shell**](docs/DESKTOP_UI.md) — Beginner-friendly, keyboard-first, intent-driven desktop concept with LLM-free probabilistic search.
 * [**Roadmap**](docs/ROADMAP.md) — Near-term project milestones and progress.
 * [**Architecture Decisions (ADR)**](docs/DECISIONS.md) — Binding accepted & rejected design decisions and the next implementation plan.
+* [**Rust vs. C Trade-Off Analysis**](docs/RUST_VS_C.md) — Architectural pros and cons of implementing Badger OS in Rust versus C (excluding OOP).
 * [**Backlog**](docs/BACKLOG.md) — Long-term goals and future platform targets not yet scheduled on the roadmap.
