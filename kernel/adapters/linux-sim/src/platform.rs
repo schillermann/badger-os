@@ -3769,9 +3769,9 @@ mod tests {
             None,
         );
         let r1 = compositor.render(&single_scene, &mut fb);
-        assert_eq!(r1.dirty, Some(Rect::new(0, 0, w, h)));
-        assert!(r1.metrics.rail.is_some());
-        assert!(r1.metrics.split_right_card.is_none());
+        assert_eq!(r1.dirty(), Some(Rect::new(0, 0, w, h)));
+        assert!(r1.metrics().stage().rail().is_some());
+        assert!(r1.metrics().stage().split_right_card().is_none());
         let hash_single = fb.checksum();
 
         // Re-rendering identical scene produces bit-for-bit identical pixel snapshot
@@ -3790,9 +3790,13 @@ mod tests {
             None,
         );
         let r2 = compositor.render(&split_scene, &mut fb);
-        let right_card = r2.metrics.split_right_card.expect("split right card");
+        let right_card = r2
+            .metrics()
+            .stage()
+            .split_right_card()
+            .expect("split right card");
         assert_eq!(
-            r2.metrics
+            r2.metrics()
                 .hit_region(right_card.x() + 4, right_card.y() + 4, false),
             badger_compositor::HitRegion::SplitRightCard
         );
@@ -3809,9 +3813,9 @@ mod tests {
             None,
         );
         let r3 = compositor.render(&full_scene, &mut fb);
-        assert!(r3.metrics.rail.is_none());
-        assert!(r3.metrics.status_pill.is_none());
-        assert_eq!(r3.metrics.primary_card, Rect::new(0, 0, w, h));
+        assert!(r3.metrics().stage().rail().is_none());
+        assert!(r3.metrics().pill().is_none());
+        assert_eq!(r3.metrics().stage().primary_card(), Rect::new(0, 0, w, h));
         assert_ne!(fb.checksum(), hash_split);
     }
 

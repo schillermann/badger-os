@@ -10,7 +10,7 @@ pub use controls::{
     AppControls, DesktopCommand, DesktopControls, GlobalNavControls, InputEvent, NullControls,
     PointerControls, PowerModalControls, SearchControls, StandardControls, TaskRailControls,
 };
-pub use metrics::{DesktopLayoutMetrics, HitRegion};
+pub use metrics::{DesktopLayoutMetrics, HitRegion, OverlayGeometry, PillGeometry, StageGeometry};
 pub use nav::{
     ClampedListNav, NavDirection, NavFocus, NavState, NavStep, PowerAction, PowerModalState,
     RailAwareNav, RegionRingNav, SearchVisibility, SplitAwareNav, VerticalDirection, VerticalStep,
@@ -540,8 +540,9 @@ mod tests {
     fn pointer_controls_dispatch_pill_buttons_and_lock_clicks_to_power_modal() {
         let ws = Workspace::new();
         let metrics = DesktopLayoutMetrics::compute(640, 480, &ws);
-        let settings_btn = metrics.settings_button.expect("settings button visible");
-        let power_btn = metrics.power_button.expect("power button visible");
+        let pill = metrics.pill().expect("pill visible");
+        let settings_btn = pill.settings_button().expect("settings button visible");
+        let power_btn = pill.power_button().expect("power button visible");
 
         let closed_controls = PointerControls::new(
             PowerModalControls::new(

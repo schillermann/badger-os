@@ -313,7 +313,7 @@ impl<L: RenderLayer> RenderLayer for StatusRailLayer<L> {
         fb: &mut F,
     ) {
         self.origin.paint(scene, metrics, fb);
-        let Some(rail_rect) = metrics.rail else {
+        let Some(rail_rect) = metrics.stage().rail() else {
             return;
         };
 
@@ -397,24 +397,25 @@ impl<L: RenderLayer> RenderLayer for PeekingRailLayer<L> {
     ) {
         self.origin.paint(scene, metrics, fb);
         let ws = scene.workspace();
-        if metrics.rail.is_some()
+        if metrics.stage().rail().is_some()
             || ws.rail_mode() != RailMode::Hidden
             || ws.is_fullscreen()
             || !scene.chrome().rail().is_peeking()
         {
             return;
         }
-        let peek_w = (metrics.screen.width() / 4)
+        let screen = metrics.screen();
+        let peek_w = (screen.width() / 4)
             .clamp(120, 260)
-            .min(metrics.screen.width() / 2);
+            .min(screen.width() / 2);
         if peek_w == 0 {
             return;
         }
         let rail_rect = Rect::new(
-            metrics.screen.width().saturating_sub(peek_w),
+            screen.width().saturating_sub(peek_w),
             0,
             peek_w,
-            metrics.screen.height(),
+            screen.height(),
         );
         let theme = scene.theme();
         ExpandedRailPanel::new(rail_rect, scene, theme.err_border, theme.err, None).draw(fb);

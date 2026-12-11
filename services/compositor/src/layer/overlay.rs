@@ -115,7 +115,7 @@ impl<L: RenderLayer> RenderLayer for IntentOverlayLayer<L> {
     ) {
         self.origin.paint(scene, metrics, fb);
         if scene.intent().is_open() {
-            IntentOverlayCard::new(metrics.intent_panel, scene).draw(fb);
+            IntentOverlayCard::new(metrics.overlays().intent_panel(), scene).draw(fb);
         }
     }
 }
@@ -249,7 +249,7 @@ impl<'a> PowerModalCard<'a> {
 
 impl Drawable for PowerModalCard<'_> {
     fn draw<F: Framebuffer>(&self, fb: &mut F) {
-        let modal = self.metrics.power_modal;
+        let modal = self.metrics.overlays().power_modal();
         SharpBordered::new(
             SharpBordered::new(
                 FilledBox::new(modal, self.theme.card_bg),

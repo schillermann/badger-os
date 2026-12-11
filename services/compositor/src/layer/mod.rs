@@ -47,7 +47,7 @@ impl RenderLayer for GradientCanvasLayer {
     ) {
         let theme = scene.theme();
         DiagonalGradient::new(
-            metrics.screen,
+            metrics.screen(),
             theme.canvas_start,
             theme.canvas_mid,
             theme.canvas_end,
@@ -78,7 +78,7 @@ impl<L: RenderLayer> RenderLayer for CommandBarLayer<L> {
         fb: &mut F,
     ) {
         self.origin.paint(scene, metrics, fb);
-        let Some(bar) = metrics.command_bar else {
+        let Some(bar) = metrics.overlays().command_bar() else {
             return;
         };
 
@@ -119,12 +119,43 @@ impl<L: RenderLayer> RenderLayer for CommandBarLayer<L> {
 /// Immutable telemetry summary returned after rendering one frame via [`DesktopCompositor`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RenderReport {
+    metrics: DesktopLayoutMetrics,
+    dirty: Option<Rect>,
+    pixels_written: u64,
+}
+
+impl RenderReport {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(
+        metrics: DesktopLayoutMetrics,
+        dirty: Option<Rect>,
+        pixels_written: u64,
+    ) -> Self {
+        Self {
+            metrics,
+            dirty,
+            pixels_written,
+        }
+    }
+
     /// Rendered layout geometry for this frame.
-    pub metrics: DesktopLayoutMetrics,
+    #[must_use]
+    pub const fn metrics(&self) -> &DesktopLayoutMetrics {
+        &self.metrics
+    }
+
     /// Minimal dirty bounding rectangle written during this frame.
-    pub dirty: Option<Rect>,
+    #[must_use]
+    pub const fn dirty(&self) -> Option<Rect> {
+        self.dirty
+    }
+
     /// Total pixel writes performed during this frame.
-    pub pixels_written: u64,
+    #[must_use]
+    pub const fn pixels_written(&self) -> u64 {
+        self.pixels_written
+    }
 }
 
 type FullDesktopPipeline = PowerModalLayer<
@@ -164,11 +195,7 @@ impl DesktopCompositor {
         let metrics = DesktopLayoutMetrics::compute(fb.width(), fb.height(), scene.workspace());
         let mut tracked = DirtyTrackingFramebuffer::new(fb);
         self.pipeline.paint(scene, &metrics, &mut tracked);
-        RenderReport {
-            metrics,
-            dirty: tracked.dirty_rect(),
-            pixels_written: tracked.pixels_written(),
-        }
+        RenderReport::new(metrics, tracked.dirty_rect(), tracked.pixels_written())
     }
 }
 
@@ -227,8 +254,8 @@ mod tests {
         {
             let mut fb = SliceFramebuffer::new(&mut buf, 640, 360).unwrap();
             let report = compositor.render(&light, &mut fb);
-            assert!(report.metrics.status_pill.is_some());
-            assert!(report.dirty.is_some());
+            assert!(report.metrics().pill().is_some());
+            assert!(report.dirty().is_some());
         }
         let hash_light = PixelChecksum::new(&buf).value();
 
@@ -262,7 +289,7 @@ mod tests {
         {
             let mut fb = SliceFramebuffer::new(&mut buf, 640, 360).unwrap();
             let report = compositor.render(&hidden, &mut fb);
-            assert!(report.metrics.rail.is_none());
+            assert!(report.metrics().stage().rail().is_none());
         }
         let hash_hidden = PixelChecksum::new(&buf).value();
 
@@ -314,15 +341,16 @@ mod tests {
         let (settings_rect, power_rect, modal_rect) = {
             let mut fb = SliceFramebuffer::new(&mut buf, 640, 360).unwrap();
             let report = compositor.render(&closed_scene, &mut fb);
-            let settings_rect = report.metrics.settings_button.expect("settings button");
-            let power_rect = report.metrics.power_button.expect("power button");
+            let pill_geom = report.metrics().pill().expect("pill");
+            let settings_rect = pill_geom.settings_button().expect("settings button");
+            let power_rect = pill_geom.power_button().expect("power button");
             let has_ink = |r: Rect| {
                 (r.y()..r.bottom())
                     .any(|y| (r.x()..r.right()).any(|x| fb.get_pixel(x, y) == theme.text_soft))
             };
             assert!(has_ink(settings_rect), "Settings gear glyph must paint ink");
             assert!(has_ink(power_rect), "Power glyph must paint ink");
-            (settings_rect, power_rect, report.metrics.power_modal)
+            (settings_rect, power_rect, report.metrics().overlays().power_modal())
         };
         let hash_closed = PixelChecksum::new(&buf).value();
         assert!(settings_rect.right() <= power_rect.x());
@@ -343,7 +371,7 @@ mod tests {
             let mut fb = SliceFramebuffer::new(&mut buf, 640, 360).unwrap();
             let report = compositor.render(&open_scene, &mut fb);
             let shutdown_row = report
-                .metrics
+                .metrics()
                 .power_modal_option_rect(2)
                 .expect("shutdown row");
             let active_power_ink = (power_rect.y()..power_rect.bottom()).any(|y| {

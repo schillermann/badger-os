@@ -289,41 +289,174 @@ impl PowerSession {
     }
 }
 
-/// Hardware-blind desktop session combining unmodified `badger-workspace`, `badger-intent`,
-/// and `badger-compositor` under Badger OS's uniform `1× CapsLock` + `WASD` navigation model.
-struct DesktopSession {
-    workspace: Workspace,
-    intent: IntentEngine,
-    theme: ThemeMode,
-    nav_focus: NavFocus,
+/// Encapsulated navigation cursor combining `NavFocus`, picked rail slot, and hidden-rail peek.
+struct NavCursor {
+    focus: NavFocus,
     rail_selected: usize,
     rail_peek: RailPeek,
-    power: PowerSession,
+}
+
+impl NavCursor {
+    const fn new(focus: NavFocus, rail_selected: usize, rail_peek: RailPeek) -> Self {
+        Self {
+            focus,
+            rail_selected,
+            rail_peek,
+        }
+    }
+
+    const fn focus(&self) -> NavFocus {
+        self.focus
+    }
+
+    const fn rail_selected(&self) -> usize {
+        self.rail_selected
+    }
+
+    const fn view_state(&self) -> RailViewState {
+        RailViewState::new(Some(self.rail_selected), self.rail_peek.is_active())
+    }
+
+    fn set_focus(&mut self, focus: NavFocus) {
+        self.focus = focus;
+    }
+
+    fn set_rail_selected(&mut self, idx: usize) {
+        self.rail_selected = idx;
+    }
+
+    fn observe_peek(&mut self, workspace: &Workspace, now_ms: u64) -> bool {
+        let next = self.rail_peek.next(workspace, now_ms);
+        let changed = next.is_active() != self.rail_peek.is_active();
+        self.rail_peek = next;
+        changed
+    }
+
+    fn sync_rail(&mut self, workspace: &Workspace) {
+        let focused = workspace.focused_id();
+        self.rail_selected = workspace
+            .tasks()
+            .position(|task| Some(task.id()) == focused)
+            .unwrap_or(0);
+    }
+
+    fn step_rail(&mut self, workspace: &Workspace, direction: VerticalDirection) -> bool {
+        let count = workspace.tasks().count();
+        let nav = WrappingListNav::new(ClampedListNav::new());
+        let Some(next) = nav.step(self.rail_selected, direction, count) else {
+            return false;
+        };
+        if next == self.rail_selected {
+            return false;
+        }
+        self.rail_selected = next;
+        true
+    }
+}
+
+/// Encapsulated Central Intent Surface pairing the probabilistic `IntentEngine` with `IntentBar`.
+struct IntentSurface {
+    engine: IntentEngine,
     bar: IntentBar,
+}
+
+impl IntentSurface {
+    const fn new(engine: IntentEngine, bar: IntentBar) -> Self {
+        Self { engine, bar }
+    }
+
+    const fn visibility(&self) -> SearchVisibility {
+        self.bar.visibility()
+    }
+
+    const fn is_open(&self) -> bool {
+        self.bar.is_open()
+    }
+
+    fn open_fresh(&mut self) {
+        self.bar.open_fresh();
+    }
+
+    fn set_visibility(&mut self, visibility: SearchVisibility) {
+        self.bar.set_visibility(visibility);
+    }
+
+    fn close_and_clear(&mut self) {
+        self.bar.close_and_clear();
+    }
+
+    fn push_ascii(&mut self, ch: char) -> bool {
+        self.bar.push_ascii(ch)
+    }
+
+    fn pop(&mut self) -> bool {
+        self.bar.pop()
+    }
+
+    fn step_selection(&mut self, workspace: &Workspace, direction: VerticalDirection) -> bool {
+        let count = self.resolve(workspace).len();
+        self.bar.step_selection(direction, count)
+    }
+
+    fn resolve(&self, workspace: &Workspace) -> badger_intent::ProposalList {
+        let mut resolver = OpenTaskSwitchResolver::<_, 8>::new(&self.engine);
+        for task in workspace.tasks() {
+            resolver.add_task(OpenTaskRef::new(
+                task.id().raw(),
+                task.title(),
+                task.status().needs_attention(),
+            ));
+        }
+        resolver.resolve(self.bar.as_str())
+    }
+
+    fn confirm(&mut self, workspace: &mut Workspace) {
+        let proposals = self.resolve(workspace);
+        if let Some(proposal) = proposals
+            .get(self.bar.selected())
+            .or_else(|| proposals.get(0))
+        {
+            ProposalExecution::new(proposal.action(), self.bar.as_str()).apply(workspace);
+        }
+        self.bar.close_and_clear();
+    }
+
+    fn overlay_state(&self, workspace: &Workspace) -> IntentOverlayState<'_> {
+        IntentOverlayState::new(
+            self.resolve(workspace),
+            self.bar.as_str(),
+            self.bar.visibility(),
+            self.bar.selected(),
+        )
+    }
+}
+
+/// Hardware-blind desktop session combining unmodified `badger-workspace`, `badger-intent`,
+/// and `badger-compositor` under Badger OS's uniform `1× CapsLock` + `WASD` navigation model
+/// (strictly 5 cohesive attributes).
+struct DesktopSession {
+    workspace: Workspace,
+    theme: ThemeMode,
+    nav: NavCursor,
+    intent: IntentSurface,
+    power: PowerSession,
 }
 
 impl DesktopSession {
     /// Code-free primary constructor.
-    #[allow(clippy::too_many_arguments)]
     const fn new(
         workspace: Workspace,
-        intent: IntentEngine,
         theme: ThemeMode,
-        nav_focus: NavFocus,
-        rail_selected: usize,
-        rail_peek: RailPeek,
+        nav: NavCursor,
+        intent: IntentSurface,
         power: PowerSession,
-        bar: IntentBar,
     ) -> Self {
         Self {
             workspace,
-            intent,
             theme,
-            nav_focus,
-            rail_selected,
-            rail_peek,
+            nav,
+            intent,
             power,
-            bar,
         }
     }
 
@@ -354,29 +487,23 @@ impl DesktopSession {
         let rail_peek = RailPeek::seeded(&workspace, DEFAULT_RAIL_PEEK_MS);
         Self::new(
             workspace,
-            IntentEngine::new(),
             ThemeMode::Light,
-            NavFocus::Typing,
-            0,
-            rail_peek,
+            NavCursor::new(NavFocus::Typing, 0, rail_peek),
+            IntentSurface::new(IntentEngine::new(), IntentBar::closed()),
             PowerSession::closed(),
-            IntentBar::closed(),
         )
     }
 
     fn observe_peek(&mut self, now_ms: u64) -> bool {
-        let next = self.rail_peek.next(&self.workspace, now_ms);
-        let changed = next.is_active() != self.rail_peek.is_active();
-        self.rail_peek = next;
-        changed
+        self.nav.observe_peek(&self.workspace, now_ms)
     }
 
     const fn nav_focus(&self) -> NavFocus {
-        self.nav_focus
+        self.nav.focus()
     }
 
     const fn rail_selected(&self) -> usize {
-        self.rail_selected
+        self.nav.rail_selected()
     }
 
     const fn layout(&self) -> WorkspaceLayout {
@@ -387,14 +514,14 @@ impl DesktopSession {
         let metrics = DesktopLayoutMetrics::compute(DESKTOP_WIDTH, DESKTOP_HEIGHT, &self.workspace);
         let controls = PointerControls::new(
             PowerModalControls::new(
-                StandardControls::new(self.bar.visibility()),
+                StandardControls::new(self.intent.visibility()),
                 self.power.state(),
             ),
             metrics,
             self.power.state(),
-            self.bar.is_open(),
+            self.intent.is_open(),
         );
-        let Some(command) = controls.command(self.nav_focus, event) else {
+        let Some(command) = controls.command(self.nav.focus(), event) else {
             return false;
         };
         self.execute(command)
@@ -403,53 +530,47 @@ impl DesktopSession {
     fn execute(&mut self, command: DesktopCommand) -> bool {
         match command {
             DesktopCommand::ToggleNavMode => {
-                self.nav_focus = if self.nav_focus.is_nav_mode() {
+                let next = if self.nav.focus().is_nav_mode() {
                     NavFocus::Typing
-                } else if self.bar.is_open() {
+                } else if self.intent.is_open() {
                     NavFocus::NavSearch
                 } else {
                     NavFocus::NavApp
                 };
+                self.nav.set_focus(next);
                 true
             }
             DesktopCommand::StepRegion(direction) => self.step_horizontal(direction),
-            DesktopCommand::StepTaskRail(direction) => self.step_task_rail(direction),
-            DesktopCommand::OpenPickedTask => self.focus_task_at(self.rail_selected),
-            DesktopCommand::ClosePickedTask => self.close_task_at(self.rail_selected),
+            DesktopCommand::StepTaskRail(direction) => {
+                self.nav.step_rail(&self.workspace, direction)
+            }
+            DesktopCommand::OpenPickedTask => self.focus_task_at(self.nav.rail_selected()),
+            DesktopCommand::ClosePickedTask => self.close_task_at(self.nav.rail_selected()),
             DesktopCommand::CloseFocusedTask => self.close_focused_task(),
             DesktopCommand::StepProposal(direction) => {
-                let count = self.resolve_proposals().len();
-                self.bar.step_selection(direction, count)
+                self.intent.step_selection(&self.workspace, direction)
             }
             DesktopCommand::OpenSearch => {
-                if self.nav_focus.is_nav_mode() {
-                    self.bar.set_visibility(SearchVisibility::Open);
-                    self.nav_focus = NavFocus::NavSearch;
+                if self.nav.focus().is_nav_mode() {
+                    self.intent.set_visibility(SearchVisibility::Open);
+                    self.nav.set_focus(NavFocus::NavSearch);
                 } else {
-                    self.bar.open_fresh();
+                    self.intent.open_fresh();
                 }
                 true
             }
-            DesktopCommand::TypeSearchChar(ch) => self.bar.push_ascii(ch),
-            DesktopCommand::BackspaceSearch => self.bar.pop(),
+            DesktopCommand::TypeSearchChar(ch) => self.intent.push_ascii(ch),
+            DesktopCommand::BackspaceSearch => self.intent.pop(),
             DesktopCommand::ConfirmSearch => {
-                let proposals = self.resolve_proposals();
-                if let Some(proposal) = proposals
-                    .get(self.bar.selected())
-                    .or_else(|| proposals.get(0))
-                {
-                    ProposalExecution::new(proposal.action(), self.bar.as_str())
-                        .apply(&mut self.workspace);
-                }
-                self.bar.close_and_clear();
-                self.sync_rail_selection();
-                self.nav_focus = NavFocus::NavApp;
+                self.intent.confirm(&mut self.workspace);
+                self.nav.sync_rail(&self.workspace);
+                self.nav.set_focus(NavFocus::NavApp);
                 true
             }
             DesktopCommand::Dismiss => {
-                if self.bar.is_open() {
-                    self.bar.set_visibility(SearchVisibility::Closed);
-                    self.nav_focus = NavFocus::Typing;
+                if self.intent.is_open() {
+                    self.intent.set_visibility(SearchVisibility::Closed);
+                    self.nav.set_focus(NavFocus::Typing);
                     true
                 } else if self.workspace.is_fullscreen() {
                     let _ = self.workspace.toggle_fullscreen();
@@ -467,8 +588,8 @@ impl DesktopSession {
                     RailMode::Hidden => RailMode::Expanded,
                 };
                 self.workspace.set_rail_mode(next);
-                if next == RailMode::Hidden && self.nav_focus == NavFocus::NavTasks {
-                    self.nav_focus = NavFocus::NavApp;
+                if next == RailMode::Hidden && self.nav.focus() == NavFocus::NavTasks {
+                    self.nav.set_focus(NavFocus::NavApp);
                 }
                 true
             }
@@ -478,19 +599,19 @@ impl DesktopSession {
                 if self.workspace.rail_mode() == RailMode::Hidden {
                     self.workspace.set_rail_mode(RailMode::Expanded);
                 }
-                self.nav_focus = NavFocus::NavTasks;
-                self.sync_rail_selection();
-                self.bar.set_visibility(SearchVisibility::Closed);
+                self.nav.set_focus(NavFocus::NavTasks);
+                self.nav.sync_rail(&self.workspace);
+                self.intent.set_visibility(SearchVisibility::Closed);
                 true
             }
             DesktopCommand::FocusApp => {
-                self.nav_focus = NavFocus::NavApp;
-                self.bar.set_visibility(SearchVisibility::Closed);
+                self.nav.set_focus(NavFocus::NavApp);
+                self.intent.set_visibility(SearchVisibility::Closed);
                 true
             }
             DesktopCommand::OpenSettings => self.open_settings_app(),
             DesktopCommand::OpenPowerModal => {
-                self.bar.set_visibility(SearchVisibility::Closed);
+                self.intent.set_visibility(SearchVisibility::Closed);
                 self.power.open()
             }
             DesktopCommand::StepPowerModal(direction) => self.power.step(direction),
@@ -530,18 +651,18 @@ impl DesktopSession {
                 .is_ok(),
         };
         if opened {
-            self.sync_rail_selection();
-            self.nav_focus = NavFocus::NavApp;
-            self.bar.set_visibility(SearchVisibility::Closed);
+            self.nav.sync_rail(&self.workspace);
+            self.nav.set_focus(NavFocus::NavApp);
+            self.intent.set_visibility(SearchVisibility::Closed);
         }
         opened
     }
 
     fn after_power_action(&mut self, action: PowerAction) {
         if action == PowerAction::LogOut {
-            self.rail_selected = 0;
-            self.nav_focus = NavFocus::Typing;
-            self.bar.close_and_clear();
+            self.nav.set_rail_selected(0);
+            self.nav.set_focus(NavFocus::Typing);
+            self.intent.close_and_clear();
         }
     }
 
@@ -550,19 +671,19 @@ impl DesktopSession {
             SplitAwareNav::new(RegionRingNav::new(), self.workspace.layout()),
             self.workspace.rail_mode(),
         );
-        let current = NavState::new(self.nav_focus, self.workspace.active_split_slot());
+        let current = NavState::new(self.nav.focus(), self.workspace.active_split_slot());
         let next = nav.step(current, direction);
         let entering_tasks =
-            next.focus() == NavFocus::NavTasks && self.nav_focus != NavFocus::NavTasks;
-        self.nav_focus = next.focus();
+            next.focus() == NavFocus::NavTasks && self.nav.focus() != NavFocus::NavTasks;
+        self.nav.set_focus(next.focus());
         if let Some(slot) = next.split_slot() {
             self.workspace.focus_split_slot(slot);
         }
         if entering_tasks {
-            self.sync_rail_selection();
+            self.nav.sync_rail(&self.workspace);
         }
-        self.bar
-            .set_visibility(if self.nav_focus == NavFocus::NavSearch {
+        self.intent
+            .set_visibility(if self.nav.focus() == NavFocus::NavSearch {
                 SearchVisibility::Open
             } else {
                 SearchVisibility::Closed
@@ -570,35 +691,13 @@ impl DesktopSession {
         true
     }
 
-    fn step_task_rail(&mut self, direction: VerticalDirection) -> bool {
-        let count = self.workspace.tasks().count();
-        let nav = WrappingListNav::new(ClampedListNav::new());
-        let Some(next) = nav.step(self.rail_selected, direction, count) else {
-            return false;
-        };
-        if next == self.rail_selected {
-            return false;
-        }
-        self.rail_selected = next;
-        true
-    }
-
-    fn sync_rail_selection(&mut self) {
-        let focused = self.workspace.focused_id();
-        self.rail_selected = self
-            .workspace
-            .tasks()
-            .position(|task| Some(task.id()) == focused)
-            .unwrap_or(0);
-    }
-
     fn focus_task_at(&mut self, idx: usize) -> bool {
         let target = self.workspace.tasks().nth(idx).map(|t| t.id());
         if let Some(id) = target {
             let _ = self.workspace.focus_task(id);
-            self.rail_selected = idx;
-            self.nav_focus = NavFocus::NavApp;
-            self.bar.set_visibility(SearchVisibility::Closed);
+            self.nav.set_rail_selected(idx);
+            self.nav.set_focus(NavFocus::NavApp);
+            self.intent.set_visibility(SearchVisibility::Closed);
             true
         } else {
             false
@@ -614,52 +713,34 @@ impl DesktopSession {
             return false;
         }
         let remaining = self.workspace.tasks().count();
-        self.rail_selected = if remaining == 0 {
+        self.nav.set_rail_selected(if remaining == 0 {
             0
         } else {
             idx.min(remaining - 1)
-        };
+        });
         true
     }
 
     fn close_focused_task(&mut self) -> bool {
         match self.workspace.close_focused() {
             Some(_) => {
-                self.sync_rail_selection();
+                self.nav.sync_rail(&self.workspace);
                 true
             }
             None => false,
         }
     }
 
-    fn resolve_proposals(&self) -> badger_intent::ProposalList {
-        let mut resolver = OpenTaskSwitchResolver::<_, 8>::new(&self.intent);
-        for task in self.workspace.tasks() {
-            resolver.add_task(OpenTaskRef::new(
-                task.id().raw(),
-                task.title(),
-                task.status().needs_attention(),
-            ));
-        }
-        resolver.resolve(self.bar.as_str())
-    }
-
     #[inline(never)]
     fn render_into(&self, fb: &mut DesktopFramebuffer) -> Option<Rect> {
-        let proposals = self.resolve_proposals();
         let telemetry = StatusTelemetry::new("10:00", "WED 09 DEC", true, 100);
         let scene = DesktopScene::new(
             &self.workspace,
-            IntentOverlayState::new(
-                proposals,
-                self.bar.as_str(),
-                self.bar.visibility(),
-                self.bar.selected(),
-            ),
+            self.intent.overlay_state(&self.workspace),
             ChromeState::new(
-                self.nav_focus,
+                self.nav.focus(),
                 telemetry,
-                RailViewState::new(Some(self.rail_selected), self.rail_peek.is_active()),
+                self.nav.view_state(),
                 self.power.state(),
             ),
             DesktopTheme::for_mode(self.theme),
@@ -667,7 +748,7 @@ impl DesktopSession {
         );
         let mut surface = SliceFramebuffer::new(&mut fb.pixels, DESKTOP_WIDTH, DESKTOP_HEIGHT)
             .expect("desktop framebuffer dimensions valid");
-        DesktopCompositor::new().render(&scene, &mut surface).dirty
+        DesktopCompositor::new().render(&scene, &mut surface).dirty()
     }
 }
 

@@ -168,9 +168,10 @@ impl<L: RenderLayer> RenderLayer for StatusPillLayer<L> {
         fb: &mut F,
     ) {
         self.origin.paint(scene, metrics, fb);
-        let Some(pill) = metrics.status_pill else {
+        let Some(pill_geom) = metrics.pill() else {
             return;
         };
+        let pill = pill_geom.bounds();
 
         let theme = scene.theme();
         let font = BitmapFont::new();
@@ -210,7 +211,8 @@ impl<L: RenderLayer> RenderLayer for StatusPillLayer<L> {
             theme.ok
         };
         let cy = pill.y().saturating_add(pill.height() / 2);
-        let has_actions = metrics.settings_button.is_some() && metrics.power_button.is_some();
+        let has_actions =
+            pill_geom.settings_button().is_some() && pill_geom.power_button().is_some();
         let (wifi_x, bat_x) = if has_actions {
             (
                 pill.right().saturating_sub(74),
@@ -226,7 +228,7 @@ impl<L: RenderLayer> RenderLayer for StatusPillLayer<L> {
         FilledDisc::new(bat_x, cy, 3, bat_col).draw(&mut clipped);
 
         if let (Some(settings_rect), Some(power_rect)) =
-            (metrics.settings_button, metrics.power_button)
+            (pill_geom.settings_button(), pill_geom.power_button())
         {
             PillActionCluster::new(
                 pill,

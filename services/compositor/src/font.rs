@@ -51,7 +51,7 @@ impl BitmapFont {
         }
         let mut cursor_x = x;
         for ch in text.chars() {
-            let rows = glyph_rows(ch);
+            let rows = BitmapGlyph::new(ch).rows();
             for (row_idx, &bits) in rows.iter().enumerate() {
                 for col in 0..GLYPH_WIDTH {
                     if (bits & (1 << (GLYPH_WIDTH - 1 - col))) != 0 {
@@ -272,6 +272,36 @@ impl RoundedRectGeometry {
             Rect::new(self.right_in, self.bottom_in, r, r),
         ]
     }
+
+    const fn contains(self, px: u32, py: u32) -> bool {
+        if px < self.rect.x()
+            || px >= self.rect.right()
+            || py < self.rect.y()
+            || py >= self.rect.bottom()
+        {
+            return false;
+        }
+        if self.radius == 0 {
+            return true;
+        }
+        let cx = if px < self.left_in {
+            self.left_in
+        } else if px >= self.right_in {
+            self.right_in.saturating_sub(1)
+        } else {
+            return true;
+        };
+        let cy = if py < self.top_in {
+            self.top_in
+        } else if py >= self.bottom_in {
+            self.bottom_in.saturating_sub(1)
+        } else {
+            return true;
+        };
+        let dx = px.abs_diff(cx);
+        let dy = py.abs_diff(cy);
+        dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy)) <= self.radius_sq
+    }
 }
 
 /// Immutable filled rounded rectangle implementing [`Drawable`].
@@ -403,15 +433,12 @@ impl Drawable for RoundedOutline {
             return;
         }
 
-        let inner_r = geom.radius.saturating_sub(1);
-        let inner_r_sq = inner_r.saturating_mul(inner_r);
+        let inner_geom = RoundedRectGeometry::clamped(inner, geom.radius.saturating_sub(1));
         for corner in geom.corner_boxes() {
             let clipped = corner.intersect(bounds);
             for py in clipped.y()..clipped.bottom() {
                 for px in clipped.x()..clipped.right() {
-                    if inside_rounded_rect(px, py, self.rect, geom.radius, geom.radius_sq)
-                        && !inside_rounded_rect(px, py, inner, inner_r, inner_r_sq)
-                    {
+                    if geom.contains(px, py) && !inner_geom.contains(px, py) {
                         fb.blend_pixel(px, py, self.color);
                     }
                 }
@@ -520,42 +547,19 @@ impl Drawable for ProgressDots {
     }
 }
 
-const fn inside_rounded_rect(px: u32, py: u32, rect: Rect, r: u32, r_sq: u32) -> bool {
-    if px < rect.x() || px >= rect.right() || py < rect.y() || py >= rect.bottom() {
-        return false;
-    }
-    if r == 0 {
-        return true;
-    }
-    let left_in = rect.x().saturating_add(r);
-    let right_in = rect.right().saturating_sub(r);
-    let top_in = rect.y().saturating_add(r);
-    let bottom_in = rect.bottom().saturating_sub(r);
-
-    let cx = if px < left_in {
-        left_in
-    } else if px >= right_in {
-        right_in.saturating_sub(1)
-    } else {
-        return true;
-    };
-    let cy = if py < top_in {
-        top_in
-    } else if py >= bottom_in {
-        bottom_in.saturating_sub(1)
-    } else {
-        return true;
-    };
-
-    let dx = px.abs_diff(cx);
-    let dy = py.abs_diff(cy);
-    dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy)) <= r_sq
+/// Immutable 5×7 bitmap glyph lookup for a single Unicode scalar.
+#[derive(Clone, Copy)]
+struct BitmapGlyph {
+    ch: char,
 }
 
-/// Compact 5×7 glyph lookup (maps lowercase to uppercase cleanly where needed for ultra-small
-/// `no_std` footprint while keeping all digits and UI punctuation crisp).
-const fn glyph_rows(ch: char) -> [u8; 7] {
-    match ch {
+impl BitmapGlyph {
+    const fn new(ch: char) -> Self {
+        Self { ch }
+    }
+
+    const fn rows(self) -> [u8; 7] {
+        match self.ch {
         'ä' | 'Ä' => return [0x0A, 0x00, 0x0E, 0x11, 0x1F, 0x11, 0x11],
         'ö' | 'Ö' => return [0x0A, 0x00, 0x0E, 0x11, 0x11, 0x11, 0x0E],
         'ü' | 'Ü' => return [0x0A, 0x00, 0x11, 0x11, 0x11, 0x11, 0x0E],
@@ -565,7 +569,7 @@ const fn glyph_rows(ch: char) -> [u8; 7] {
         '=' => return [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
         _ => {}
     }
-    match ch.to_ascii_uppercase() {
+    match self.ch.to_ascii_uppercase() {
         ' ' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
         '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
         '#' => [0x0A, 0x1F, 0x0A, 0x0A, 0x1F, 0x0A, 0x00],
@@ -622,6 +626,7 @@ const fn glyph_rows(ch: char) -> [u8; 7] {
         'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
         _ => [0x0E, 0x11, 0x02, 0x04, 0x00, 0x04, 0x00],
     }
+    }
 }
 
 #[cfg(test)]
@@ -672,20 +677,15 @@ mod tests {
             RoundedBox::new(rect, radius, fill_col).draw(&mut fast);
             RoundedOutline::new(rect, radius, stroke_col).draw(&mut fast);
 
-            let r = radius.min(rect.width() / 2).min(rect.height() / 2);
-            let r_sq = r * r;
+            let outer_geom = RoundedRectGeometry::clamped(rect, radius);
             let inner = rect.inset(1);
-            let inner_r = r.saturating_sub(1);
-            let inner_r_sq = inner_r * inner_r;
+            let inner_geom = RoundedRectGeometry::clamped(inner, outer_geom.radius.saturating_sub(1));
             for py in rect.y()..rect.bottom() {
                 for px in rect.x()..rect.right() {
-                    if inside_rounded_rect(px, py, rect, r, r_sq) {
+                    if outer_geom.contains(px, py) {
                         ref_fb.blend_pixel(px, py, fill_col);
                     }
-                    if inside_rounded_rect(px, py, rect, r, r_sq)
-                        && (inner.is_empty()
-                            || !inside_rounded_rect(px, py, inner, inner_r, inner_r_sq))
-                    {
+                    if outer_geom.contains(px, py) && (inner.is_empty() || !inner_geom.contains(px, py)) {
                         ref_fb.blend_pixel(px, py, stroke_col);
                     }
                 }

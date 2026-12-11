@@ -291,14 +291,15 @@ impl<L: RenderLayer> RenderLayer for WorkspaceCardsLayer<L> {
         let theme = scene.theme();
         let nav = scene.chrome().nav_focus();
 
+        let stage = metrics.stage();
         match ws.layout() {
-            WorkspaceLayout::Empty => HomeCard::new(metrics.primary_card, theme).draw(fb),
+            WorkspaceLayout::Empty => HomeCard::new(stage.primary_card(), theme).draw(fb),
             WorkspaceLayout::SingleFocus(id) | WorkspaceLayout::Fullscreen(id) => {
                 if let Some(task) = ws.task(id) {
-                    TaskCard::new(metrics.primary_card, task, theme, CardFocus::from_nav(nav))
+                    TaskCard::new(stage.primary_card(), task, theme, CardFocus::from_nav(nav))
                         .draw(fb);
                 } else {
-                    HomeCard::new(metrics.primary_card, theme).draw(fb);
+                    HomeCard::new(stage.primary_card(), theme).draw(fb);
                 }
             }
             WorkspaceLayout::Split {
@@ -308,7 +309,7 @@ impl<L: RenderLayer> RenderLayer for WorkspaceCardsLayer<L> {
             } => {
                 if let Some(left_task) = ws.task(left) {
                     TaskCard::new(
-                        metrics.primary_card,
+                        stage.primary_card(),
                         left_task,
                         theme,
                         CardFocus::for_split_slot(nav, active, SplitSlot::Left),
@@ -316,7 +317,7 @@ impl<L: RenderLayer> RenderLayer for WorkspaceCardsLayer<L> {
                     .draw(fb);
                 }
                 if let (Some(right_rect), Some(right_task)) =
-                    (metrics.split_right_card, ws.task(right))
+                    (stage.split_right_card(), ws.task(right))
                 {
                     TaskCard::new(
                         right_rect,
@@ -350,17 +351,16 @@ impl<'s> CardBody<'s> {
     #[must_use]
     pub fn rect(&self) -> Option<Rect> {
         let frame = self.scene.ui_frame()?;
+        let stage = self.metrics.stage();
         let card = match self.scene.workspace().layout() {
             WorkspaceLayout::SingleFocus(id) | WorkspaceLayout::Fullscreen(id)
                 if id == frame.task() =>
             {
-                self.metrics.primary_card
+                stage.primary_card()
             }
-            WorkspaceLayout::Split { left, .. } if left == frame.task() => {
-                self.metrics.primary_card
-            }
+            WorkspaceLayout::Split { left, .. } if left == frame.task() => stage.primary_card(),
             WorkspaceLayout::Split { right, .. } if right == frame.task() => {
-                self.metrics.split_right_card?
+                stage.split_right_card()?
             }
             _ => return None,
         };
