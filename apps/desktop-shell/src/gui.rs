@@ -7,8 +7,9 @@ use std::time::Instant;
 
 use badger_abi::TaskStatus;
 use badger_compositor::{
-    BoundedUiTree, CapabilityGatedUiTree, DesktopCompositor, DesktopScene, DesktopTheme,
-    FrozenUiTree, NavFocus, RailPeek, SliceFramebuffer, StatusPillData, SurfaceGrant, UiFrame,
+    BoundedUiTree, CapabilityGatedUiTree, ChromeState, DesktopCompositor, DesktopScene,
+    DesktopTheme, FrozenUiTree, IntentOverlayState, NavFocus, PowerModalState, RailPeek,
+    RailViewState, SearchVisibility, SliceFramebuffer, StatusTelemetry, SurfaceGrant, UiFrame,
     UiLimits, UiTreeSource, DEFAULT_RAIL_PEEK_MS,
 };
 use badger_desktop_shell::ui_demo::TaskUiTreeSource;
@@ -442,17 +443,28 @@ fn render_compositor_rgba(shell: &DesktopShell<FkWebSearchBroker>, rail_peek: bo
         } else {
             NavFocus::NavApp
         };
+        let visibility = if shell.is_intent_open() {
+            SearchVisibility::Open
+        } else {
+            SearchVisibility::Closed
+        };
         let scene = DesktopScene::new(
             shell.workspace(),
-            shell.proposals(),
-            shell.query(),
-            shell.is_intent_open(),
-            shell.selected_index(),
-            nav,
+            IntentOverlayState::new(
+                shell.proposals(),
+                shell.query(),
+                visibility,
+                shell.selected_index(),
+            ),
+            ChromeState::new(
+                nav,
+                StatusTelemetry::new("14:32", "TUE 08 DEC", true, 92),
+                RailViewState::new(None, rail_peek),
+                PowerModalState::Closed,
+            ),
             DesktopTheme::calm_light(),
-            StatusPillData::new("14:32", "TUE 08 DEC", true, 92),
-        )
-        .with_rail_peek(rail_peek);
+            None,
+        );
         // ADR-001: the focused app publishes a declarative tree, never pixels.
         let focused = shell
             .workspace()

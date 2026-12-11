@@ -1,7 +1,7 @@
 //! Pure `#![no_std]`, zero-heap 5×7 bitmap font and 2D primitive painters operating strictly
 //! through the hardware-blind [`Framebuffer`] trait.
 
-use crate::surface::{Color, Framebuffer, Rect};
+use crate::surface::{Color, Drawable, Framebuffer, Rect};
 
 /// Glyph width in pixels at scale `1`.
 pub const GLYPH_WIDTH: u32 = 5;
@@ -114,45 +114,62 @@ impl DiagonalRamp {
     }
 }
 
-/// Paints a 3-stop diagonal linear gradient across `rect` (`start -> mid -> end`).
-pub fn fill_diagonal_gradient<F: Framebuffer>(
-    fb: &mut F,
+/// Immutable 3-stop diagonal linear gradient (`start -> mid -> end`) implementing [`Drawable`].
+#[derive(Clone, Copy, Debug)]
+pub struct DiagonalGradient {
     rect: Rect,
     start: Color,
     mid: Color,
     end: Color,
-) {
-    let bounds = Rect::new(0, 0, fb.width(), fb.height()).intersect(rect);
-    if bounds.is_empty() {
-        return;
-    }
-    let max_sum = bounds
-        .width()
-        .saturating_sub(1)
-        .saturating_add(bounds.height().saturating_sub(1))
-        .max(1);
+}
 
-    if let Some(ramp) = DiagonalRamp::precomputed(start, mid, end, max_sum) {
+impl DiagonalGradient {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(rect: Rect, start: Color, mid: Color, end: Color) -> Self {
+        Self {
+            rect,
+            start,
+            mid,
+            end,
+        }
+    }
+}
+
+impl Drawable for DiagonalGradient {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        let bounds = Rect::new(0, 0, fb.width(), fb.height()).intersect(self.rect);
+        if bounds.is_empty() {
+            return;
+        }
+        let max_sum = bounds
+            .width()
+            .saturating_sub(1)
+            .saturating_add(bounds.height().saturating_sub(1))
+            .max(1);
+
+        if let Some(ramp) = DiagonalRamp::precomputed(self.start, self.mid, self.end, max_sum) {
+            for py in bounds.y()..bounds.bottom() {
+                let dy = py - bounds.y();
+                fb.blit_row(bounds.x(), py, ramp.row_slice(dy, bounds.width()));
+            }
+            return;
+        }
+
+        let half = (max_sum / 2).max(1);
+        let tail = max_sum.saturating_sub(half).max(1);
         for py in bounds.y()..bounds.bottom() {
             let dy = py - bounds.y();
-            fb.blit_row(bounds.x(), py, ramp.row_slice(dy, bounds.width()));
-        }
-        return;
-    }
-
-    let half = (max_sum / 2).max(1);
-    let tail = max_sum.saturating_sub(half).max(1);
-    for py in bounds.y()..bounds.bottom() {
-        let dy = py - bounds.y();
-        for px in bounds.x()..bounds.right() {
-            let dx = px - bounds.x();
-            let pos = dx.saturating_add(dy);
-            let color = if pos <= half {
-                start.lerp(mid, pos, half)
-            } else {
-                mid.lerp(end, pos - half, tail)
-            };
-            fb.put_pixel(px, py, color);
+            for px in bounds.x()..bounds.right() {
+                let dx = px - bounds.x();
+                let pos = dx.saturating_add(dy);
+                let color = if pos <= half {
+                    self.start.lerp(self.mid, pos, half)
+                } else {
+                    self.mid.lerp(self.end, pos - half, tail)
+                };
+                fb.put_pixel(px, py, color);
+            }
         }
     }
 }
@@ -257,142 +274,249 @@ impl RoundedRectGeometry {
     }
 }
 
-/// Fills a rounded rectangle with corner radius `radius` using pure integer distance checks.
-pub fn fill_rounded_rect<F: Framebuffer>(fb: &mut F, rect: Rect, radius: u32, color: Color) {
-    let bounds = Rect::new(0, 0, fb.width(), fb.height()).intersect(rect);
-    if bounds.is_empty() || color.alpha() == 0 {
-        return;
-    }
-    let geom = RoundedRectGeometry::clamped(rect, radius);
-    if geom.radius == 0 {
-        fb.fill_rect(bounds, color);
-        return;
-    }
+/// Immutable filled rounded rectangle implementing [`Drawable`].
+#[derive(Clone, Copy, Debug)]
+pub struct RoundedBox {
+    rect: Rect,
+    radius: u32,
+    color: Color,
+}
 
-    let top_end = geom.top_in.min(bounds.bottom());
-    for py in bounds.y()..top_end {
-        let span = geom.corner_span(py, geom.top_in).intersect(bounds);
-        if !span.is_empty() {
-            fb.fill_rect(span, color);
-        }
-    }
-
-    let middle = geom.middle_band().intersect(bounds);
-    if !middle.is_empty() {
-        fb.fill_rect(middle, color);
-    }
-
-    let bottom_start = geom.bottom_in.max(bounds.y());
-    let bottom_cy = geom.bottom_in.saturating_sub(1);
-    for py in bottom_start..bounds.bottom() {
-        let span = geom.corner_span(py, bottom_cy).intersect(bounds);
-        if !span.is_empty() {
-            fb.fill_rect(span, color);
+impl RoundedBox {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(rect: Rect, radius: u32, color: Color) -> Self {
+        Self {
+            rect,
+            radius,
+            color,
         }
     }
 }
 
-/// Draws a 1px outline around a rounded rectangle.
-pub fn stroke_rounded_rect<F: Framebuffer>(fb: &mut F, rect: Rect, radius: u32, color: Color) {
-    let bounds = Rect::new(0, 0, fb.width(), fb.height()).intersect(rect);
-    if bounds.is_empty() || color.alpha() == 0 {
-        return;
-    }
-    let geom = RoundedRectGeometry::clamped(rect, radius);
-    let inner = rect.inset(1);
-    if inner.is_empty() {
-        fill_rounded_rect(fb, rect, geom.radius, color);
-        return;
-    }
+impl Drawable for RoundedBox {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        let bounds = Rect::new(0, 0, fb.width(), fb.height()).intersect(self.rect);
+        if bounds.is_empty() || self.color.alpha() == 0 {
+            return;
+        }
+        let geom = RoundedRectGeometry::clamped(self.rect, self.radius);
+        if geom.radius == 0 {
+            fb.fill_rect(bounds, self.color);
+            return;
+        }
 
-    let horiz_w = geom.right_in.saturating_sub(geom.left_in);
-    if horiz_w > 0 {
-        let top_edge = Rect::new(geom.left_in, rect.y(), horiz_w, 1).intersect(bounds);
-        if !top_edge.is_empty() {
-            fb.fill_rect(top_edge, color);
+        let top_end = geom.top_in.min(bounds.bottom());
+        for py in bounds.y()..top_end {
+            let span = geom.corner_span(py, geom.top_in).intersect(bounds);
+            if !span.is_empty() {
+                fb.fill_rect(span, self.color);
+            }
         }
-        let bottom_edge =
-            Rect::new(geom.left_in, rect.bottom().saturating_sub(1), horiz_w, 1).intersect(bounds);
-        if !bottom_edge.is_empty() {
-            fb.fill_rect(bottom_edge, color);
-        }
-    }
 
-    let vert_h = geom.bottom_in.saturating_sub(geom.top_in);
-    if vert_h > 0 {
-        let left_edge = Rect::new(rect.x(), geom.top_in, 1, vert_h).intersect(bounds);
-        if !left_edge.is_empty() {
-            fb.fill_rect(left_edge, color);
+        let middle = geom.middle_band().intersect(bounds);
+        if !middle.is_empty() {
+            fb.fill_rect(middle, self.color);
         }
-        let right_edge =
-            Rect::new(rect.right().saturating_sub(1), geom.top_in, 1, vert_h).intersect(bounds);
-        if !right_edge.is_empty() {
-            fb.fill_rect(right_edge, color);
+
+        let bottom_start = geom.bottom_in.max(bounds.y());
+        let bottom_cy = geom.bottom_in.saturating_sub(1);
+        for py in bottom_start..bounds.bottom() {
+            let span = geom.corner_span(py, bottom_cy).intersect(bounds);
+            if !span.is_empty() {
+                fb.fill_rect(span, self.color);
+            }
         }
     }
+}
 
-    if geom.radius == 0 {
-        return;
+/// Immutable 1px rounded rectangle outline implementing [`Drawable`].
+#[derive(Clone, Copy, Debug)]
+pub struct RoundedOutline {
+    rect: Rect,
+    radius: u32,
+    color: Color,
+}
+
+impl RoundedOutline {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(rect: Rect, radius: u32, color: Color) -> Self {
+        Self {
+            rect,
+            radius,
+            color,
+        }
     }
+}
 
-    let inner_r = geom.radius.saturating_sub(1);
-    let inner_r_sq = inner_r.saturating_mul(inner_r);
-    for corner in geom.corner_boxes() {
-        let clipped = corner.intersect(bounds);
-        for py in clipped.y()..clipped.bottom() {
-            for px in clipped.x()..clipped.right() {
-                if inside_rounded_rect(px, py, rect, geom.radius, geom.radius_sq)
-                    && !inside_rounded_rect(px, py, inner, inner_r, inner_r_sq)
-                {
-                    fb.blend_pixel(px, py, color);
+impl Drawable for RoundedOutline {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        let bounds = Rect::new(0, 0, fb.width(), fb.height()).intersect(self.rect);
+        if bounds.is_empty() || self.color.alpha() == 0 {
+            return;
+        }
+        let geom = RoundedRectGeometry::clamped(self.rect, self.radius);
+        let inner = self.rect.inset(1);
+        if inner.is_empty() {
+            RoundedBox::new(self.rect, geom.radius, self.color).draw(fb);
+            return;
+        }
+
+        let horiz_w = geom.right_in.saturating_sub(geom.left_in);
+        if horiz_w > 0 {
+            let top_edge = Rect::new(geom.left_in, self.rect.y(), horiz_w, 1).intersect(bounds);
+            if !top_edge.is_empty() {
+                fb.fill_rect(top_edge, self.color);
+            }
+            let bottom_edge = Rect::new(
+                geom.left_in,
+                self.rect.bottom().saturating_sub(1),
+                horiz_w,
+                1,
+            )
+            .intersect(bounds);
+            if !bottom_edge.is_empty() {
+                fb.fill_rect(bottom_edge, self.color);
+            }
+        }
+
+        let vert_h = geom.bottom_in.saturating_sub(geom.top_in);
+        if vert_h > 0 {
+            let left_edge = Rect::new(self.rect.x(), geom.top_in, 1, vert_h).intersect(bounds);
+            if !left_edge.is_empty() {
+                fb.fill_rect(left_edge, self.color);
+            }
+            let right_edge = Rect::new(
+                self.rect.right().saturating_sub(1),
+                geom.top_in,
+                1,
+                vert_h,
+            )
+            .intersect(bounds);
+            if !right_edge.is_empty() {
+                fb.fill_rect(right_edge, self.color);
+            }
+        }
+
+        if geom.radius == 0 {
+            return;
+        }
+
+        let inner_r = geom.radius.saturating_sub(1);
+        let inner_r_sq = inner_r.saturating_mul(inner_r);
+        for corner in geom.corner_boxes() {
+            let clipped = corner.intersect(bounds);
+            for py in clipped.y()..clipped.bottom() {
+                for px in clipped.x()..clipped.right() {
+                    if inside_rounded_rect(px, py, self.rect, geom.radius, geom.radius_sq)
+                        && !inside_rounded_rect(px, py, inner, inner_r, inner_r_sq)
+                    {
+                        fb.blend_pixel(px, py, self.color);
+                    }
                 }
             }
         }
     }
 }
 
-/// Fills a crisp circle centered at `(cx, cy)` with `radius`.
-pub fn fill_circle<F: Framebuffer>(fb: &mut F, cx: u32, cy: u32, radius: u32, color: Color) {
-    if radius == 0 || color.alpha() == 0 {
-        return;
-    }
-    let x0 = cx.saturating_sub(radius);
-    let y0 = cy.saturating_sub(radius);
-    let x1 = cx.saturating_add(radius).min(fb.width().saturating_sub(1));
-    let y1 = cy.saturating_add(radius).min(fb.height().saturating_sub(1));
-    let r_sq = radius.saturating_mul(radius);
+/// Immutable filled circle implementing [`Drawable`].
+#[derive(Clone, Copy, Debug)]
+pub struct FilledDisc {
+    cx: u32,
+    cy: u32,
+    radius: u32,
+    color: Color,
+}
 
-    for py in y0..=y1 {
-        let dy = py.abs_diff(cy);
-        for px in x0..=x1 {
-            let dx = px.abs_diff(cx);
-            if dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy)) <= r_sq {
-                fb.blend_pixel(px, py, color);
+impl FilledDisc {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(cx: u32, cy: u32, radius: u32, color: Color) -> Self {
+        Self {
+            cx,
+            cy,
+            radius,
+            color,
+        }
+    }
+}
+
+impl Drawable for FilledDisc {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        if self.radius == 0 || self.color.alpha() == 0 {
+            return;
+        }
+        let x0 = self.cx.saturating_sub(self.radius);
+        let y0 = self.cy.saturating_sub(self.radius);
+        let x1 = self
+            .cx
+            .saturating_add(self.radius)
+            .min(fb.width().saturating_sub(1));
+        let y1 = self
+            .cy
+            .saturating_add(self.radius)
+            .min(fb.height().saturating_sub(1));
+        let r_sq = self.radius.saturating_mul(self.radius);
+
+        for py in y0..=y1 {
+            let dy = py.abs_diff(self.cy);
+            for px in x0..=x1 {
+                let dx = px.abs_diff(self.cx);
+                if dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy)) <= r_sq {
+                    fb.blend_pixel(px, py, self.color);
+                }
             }
         }
     }
 }
 
-/// Draws a horizontal row of progress dots (used by `InProgress` tiles in the Status Rail).
-pub fn draw_progress_dots<F: Framebuffer>(
-    fb: &mut F,
+/// Immutable horizontal row of progress dots implementing [`Drawable`].
+#[derive(Clone, Copy, Debug)]
+pub struct ProgressDots {
     x: u32,
     cy: u32,
     done: u16,
     total: u16,
     filled_color: Color,
     empty_color: Color,
-) {
-    let count = total.clamp(1, 8);
-    let filled = done.min(count);
-    for i in 0..count {
-        let dot_x = x.saturating_add(u32::from(i).saturating_mul(10));
-        let col = if i < filled {
-            filled_color
-        } else {
-            empty_color
-        };
-        fill_circle(fb, dot_x, cy, 3, col);
+}
+
+impl ProgressDots {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(
+        x: u32,
+        cy: u32,
+        done: u16,
+        total: u16,
+        filled_color: Color,
+        empty_color: Color,
+    ) -> Self {
+        Self {
+            x,
+            cy,
+            done,
+            total,
+            filled_color,
+            empty_color,
+        }
+    }
+}
+
+impl Drawable for ProgressDots {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        let count = self.total.clamp(1, 8);
+        let filled = self.done.min(count);
+        for i in 0..count {
+            let dot_x = self.x.saturating_add(u32::from(i).saturating_mul(10));
+            let col = if i < filled {
+                self.filled_color
+            } else {
+                self.empty_color
+            };
+            FilledDisc::new(dot_x, self.cy, 3, col).draw(fb);
+        }
     }
 }
 
@@ -514,7 +638,7 @@ mod tests {
         let mid = Color::rgb(0xF6, 0xF7, 0xFB);
         let end = Color::rgb(0xE2, 0xEC, 0xF8);
 
-        fill_diagonal_gradient(&mut fast, rect, start, mid, end);
+        DiagonalGradient::new(rect, start, mid, end).draw(&mut fast);
 
         let max_sum = (rect.width() - 1) + (rect.height() - 1);
         let half = (max_sum / 2).max(1);
@@ -545,8 +669,8 @@ mod tests {
             let fill_col = Color::argb(200, 0xFF, 0xFF, 0xFF);
             let stroke_col = Color::rgb(0x3B, 0x82, 0xF6);
 
-            fill_rounded_rect(&mut fast, rect, radius, fill_col);
-            stroke_rounded_rect(&mut fast, rect, radius, stroke_col);
+            RoundedBox::new(rect, radius, fill_col).draw(&mut fast);
+            RoundedOutline::new(rect, radius, stroke_col).draw(&mut fast);
 
             let r = radius.min(rect.width() / 2).min(rect.height() / 2);
             let r_sq = r * r;

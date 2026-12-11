@@ -1,0 +1,369 @@
+//! Composable Elegant Objects [`RenderLayer`] decorator pipeline for the Badger OS Classic PC
+//! desktop split into cohesive submodules (`cards`, `rail`, `pill`, `overlay`).
+
+pub mod cards;
+pub mod overlay;
+pub mod pill;
+pub mod rail;
+
+pub use cards::{CardBody, UiTreeLayer, WorkspaceCardsLayer};
+pub use overlay::{IntentOverlayLayer, PowerModalLayer};
+pub use pill::StatusPillLayer;
+pub use rail::{PeekingRailLayer, StatusRailLayer};
+
+use crate::font::{BitmapFont, DiagonalGradient};
+use crate::scene::{DesktopLayoutMetrics, DesktopScene};
+use crate::surface::{ClippedFramebuffer, DirtyTrackingFramebuffer, Drawable, Framebuffer, Rect};
+
+/// Polymorphic rendering layer contract composed via Elegant Objects decorators.
+pub trait RenderLayer {
+    /// Paints this layer (after delegating to its wrapped origin layer, if any) onto `fb`.
+    fn paint<F: Framebuffer>(
+        &self,
+        scene: &DesktopScene<'_>,
+        metrics: &DesktopLayoutMetrics,
+        fb: &mut F,
+    );
+}
+
+/// Base [`RenderLayer`] painting the calm diagonal gradient canvas.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GradientCanvasLayer;
+
+impl GradientCanvasLayer {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl RenderLayer for GradientCanvasLayer {
+    fn paint<F: Framebuffer>(
+        &self,
+        scene: &DesktopScene<'_>,
+        metrics: &DesktopLayoutMetrics,
+        fb: &mut F,
+    ) {
+        let theme = scene.theme();
+        DiagonalGradient::new(
+            metrics.screen,
+            theme.canvas_start,
+            theme.canvas_mid,
+            theme.canvas_end,
+        )
+        .draw(fb);
+    }
+}
+
+/// [`RenderLayer`] decorator painting the bottom context-aware `CapsLock` + `WASD` command bar.
+#[derive(Clone, Copy, Debug)]
+pub struct CommandBarLayer<L> {
+    origin: L,
+}
+
+impl<L> CommandBarLayer<L> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: L) -> Self {
+        Self { origin }
+    }
+}
+
+impl<L: RenderLayer> RenderLayer for CommandBarLayer<L> {
+    fn paint<F: Framebuffer>(
+        &self,
+        scene: &DesktopScene<'_>,
+        metrics: &DesktopLayoutMetrics,
+        fb: &mut F,
+    ) {
+        self.origin.paint(scene, metrics, fb);
+        let Some(bar) = metrics.command_bar else {
+            return;
+        };
+
+        let theme = scene.theme();
+        let font = BitmapFont::new();
+        let mut clipped = ClippedFramebuffer::new(fb, bar);
+        clipped.fill_rect(bar, theme.pill_bg);
+        clipped.fill_rect(
+            Rect::new(bar.x(), bar.y(), bar.width(), 1),
+            theme.border_soft,
+        );
+
+        let chrome = scene.chrome();
+        let (text, ink) = if chrome.power_modal().is_open() {
+            (
+                "TRUSTED PATH  [W/S] PICK  [ENTER] CONFIRM  [ESC] CANCEL",
+                theme.accent,
+            )
+        } else {
+            let ink = if chrome.nav_focus().is_nav_mode() {
+                theme.accent
+            } else {
+                theme.text_soft
+            };
+            (chrome.nav_focus().hint_text(), ink)
+        };
+        font.draw_text(
+            &mut clipped,
+            bar.x().saturating_add(14),
+            bar.y().saturating_add(8),
+            text,
+            ink,
+            1,
+        );
+    }
+}
+
+/// Immutable telemetry summary returned after rendering one frame via [`DesktopCompositor`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RenderReport {
+    /// Rendered layout geometry for this frame.
+    pub metrics: DesktopLayoutMetrics,
+    /// Minimal dirty bounding rectangle written during this frame.
+    pub dirty: Option<Rect>,
+    /// Total pixel writes performed during this frame.
+    pub pixels_written: u64,
+}
+
+type FullDesktopPipeline = PowerModalLayer<
+    CommandBarLayer<
+        IntentOverlayLayer<
+            StatusPillLayer<
+                PeekingRailLayer<
+                    StatusRailLayer<UiTreeLayer<WorkspaceCardsLayer<GradientCanvasLayer>>>,
+                >,
+            >,
+        >,
+    >,
+>;
+
+/// Facade envelope composing the full Badger OS Classic PC [`RenderLayer`] decorator pipeline.
+#[derive(Clone, Copy, Debug)]
+pub struct DesktopCompositor {
+    pipeline: FullDesktopPipeline,
+}
+
+impl DesktopCompositor {
+    /// Primary code-free constructor assembling the complete decorator stack.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            pipeline: PowerModalLayer::new(CommandBarLayer::new(IntentOverlayLayer::new(
+                StatusPillLayer::new(PeekingRailLayer::new(StatusRailLayer::new(
+                    UiTreeLayer::new(WorkspaceCardsLayer::new(GradientCanvasLayer::new())),
+                ))),
+            ))),
+        }
+    }
+
+    /// Renders `scene` onto any [`Framebuffer`], returning a [`RenderReport`] with dirty-rect
+    /// bounds for minimal hardware flushes (`virtio-gpu` / HDMI).
+    pub fn render<F: Framebuffer>(&self, scene: &DesktopScene<'_>, fb: &mut F) -> RenderReport {
+        let metrics = DesktopLayoutMetrics::compute(fb.width(), fb.height(), scene.workspace());
+        let mut tracked = DirtyTrackingFramebuffer::new(fb);
+        self.pipeline.paint(scene, &metrics, &mut tracked);
+        RenderReport {
+            metrics,
+            dirty: tracked.dirty_rect(),
+            pixels_written: tracked.pixels_written(),
+        }
+    }
+}
+
+impl Default for DesktopCompositor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use badger_abi::TaskStatus;
+    use badger_intent::{IntentEngine, IntentResolver};
+    use badger_workspace::{RailMode, TaskKind, Workspace};
+
+    use super::*;
+    use crate::scene::{
+        ChromeState, IntentOverlayState, NavFocus, PowerModalState, RailViewState,
+        SearchVisibility, StatusTelemetry,
+    };
+    use crate::surface::{PixelChecksum, SliceFramebuffer};
+    use crate::theme::{DesktopTheme, ThemeMode};
+
+    #[test]
+    fn compositor_renders_light_dark_fullscreen_and_peeking_rail() {
+        let mut ws = Workspace::new();
+        ws.open_task(
+            TaskKind::Spreadsheet,
+            "Budget Q4",
+            "Monthly expenses",
+            TaskStatus::Idle,
+            true,
+        )
+        .unwrap();
+        ws.open_task(
+            TaskKind::BackgroundJob,
+            "Sync Server",
+            "Connection refused",
+            TaskStatus::Error,
+            false,
+        )
+        .unwrap();
+
+        let telemetry = StatusTelemetry::new("14:32", "TUE 08 DEC", true, 92);
+        let proposals = IntentEngine::new().resolve("");
+        let compositor = DesktopCompositor::new();
+        let mut buf = [0u32; 640 * 360];
+
+        let light = DesktopScene::new(
+            &ws,
+            IntentOverlayState::new(proposals, "budget", SearchVisibility::Open, 0),
+            ChromeState::basic(NavFocus::NavSearch, telemetry),
+            DesktopTheme::for_mode(ThemeMode::Light),
+            None,
+        );
+        {
+            let mut fb = SliceFramebuffer::new(&mut buf, 640, 360).unwrap();
+            let report = compositor.render(&light, &mut fb);
+            assert!(report.metrics.status_pill.is_some());
+            assert!(report.dirty.is_some());
+        }
+        let hash_light = PixelChecksum::new(&buf).value();
+
+        let dark = DesktopScene::new(
+            &ws,
+            IntentOverlayState::new(proposals, "budget", SearchVisibility::Open, 0),
+            ChromeState::basic(NavFocus::NavSearch, telemetry),
+            DesktopTheme::for_mode(ThemeMode::Dark),
+            None,
+        );
+        {
+            let mut fb = SliceFramebuffer::new(&mut buf, 640, 360).unwrap();
+            let _ = compositor.render(&dark, &mut fb);
+        }
+        let hash_dark = PixelChecksum::new(&buf).value();
+        assert_ne!(hash_light, hash_dark);
+
+        ws.set_rail_mode(RailMode::Hidden);
+        let hidden = DesktopScene::new(
+            &ws,
+            IntentOverlayState::closed(proposals),
+            ChromeState::new(
+                NavFocus::NavApp,
+                telemetry,
+                RailViewState::new(None, false),
+                PowerModalState::Closed,
+            ),
+            DesktopTheme::for_mode(ThemeMode::Light),
+            None,
+        );
+        {
+            let mut fb = SliceFramebuffer::new(&mut buf, 640, 360).unwrap();
+            let report = compositor.render(&hidden, &mut fb);
+            assert!(report.metrics.rail.is_none());
+        }
+        let hash_hidden = PixelChecksum::new(&buf).value();
+
+        let peeking = DesktopScene::new(
+            &ws,
+            IntentOverlayState::closed(proposals),
+            ChromeState::new(
+                NavFocus::NavApp,
+                telemetry,
+                RailViewState::new(None, true),
+                PowerModalState::Closed,
+            ),
+            DesktopTheme::for_mode(ThemeMode::Light),
+            None,
+        );
+        {
+            let mut fb = SliceFramebuffer::new(&mut buf, 640, 360).unwrap();
+            let _ = compositor.render(&peeking, &mut fb);
+        }
+        let hash_peeking = PixelChecksum::new(&buf).value();
+        assert_ne!(hash_hidden, hash_peeking);
+    }
+
+    #[test]
+    fn status_pill_paints_settings_and_power_icons_and_power_modal_renders_centered() {
+        let mut ws = Workspace::new();
+        ws.open_task(
+            TaskKind::Spreadsheet,
+            "Budget Q4",
+            "Monthly expenses",
+            TaskStatus::Idle,
+            true,
+        )
+        .unwrap();
+
+        let theme = DesktopTheme::for_mode(ThemeMode::Light);
+        let telemetry = StatusTelemetry::new("10:00", "WED 09 DEC", true, 100);
+        let proposals = IntentEngine::new().resolve("");
+        let compositor = DesktopCompositor::new();
+        let mut buf = [0u32; 640 * 360];
+
+        let closed_scene = DesktopScene::new(
+            &ws,
+            IntentOverlayState::closed(proposals),
+            ChromeState::basic(NavFocus::NavApp, telemetry),
+            theme,
+            None,
+        );
+        let (settings_rect, power_rect, modal_rect) = {
+            let mut fb = SliceFramebuffer::new(&mut buf, 640, 360).unwrap();
+            let report = compositor.render(&closed_scene, &mut fb);
+            let settings_rect = report.metrics.settings_button.expect("settings button");
+            let power_rect = report.metrics.power_button.expect("power button");
+            let has_ink = |r: Rect| {
+                (r.y()..r.bottom())
+                    .any(|y| (r.x()..r.right()).any(|x| fb.get_pixel(x, y) == theme.text_soft))
+            };
+            assert!(has_ink(settings_rect), "Settings gear glyph must paint ink");
+            assert!(has_ink(power_rect), "Power glyph must paint ink");
+            (settings_rect, power_rect, report.metrics.power_modal)
+        };
+        let hash_closed = PixelChecksum::new(&buf).value();
+        assert!(settings_rect.right() <= power_rect.x());
+
+        let open_scene = DesktopScene::new(
+            &ws,
+            IntentOverlayState::closed(proposals),
+            ChromeState::new(
+                NavFocus::NavApp,
+                telemetry,
+                RailViewState::new(None, false),
+                PowerModalState::Open { selected: 2 },
+            ),
+            theme,
+            None,
+        );
+        let (border_pixel, shutdown_fill, power_icon_active) = {
+            let mut fb = SliceFramebuffer::new(&mut buf, 640, 360).unwrap();
+            let report = compositor.render(&open_scene, &mut fb);
+            let shutdown_row = report
+                .metrics
+                .power_modal_option_rect(2)
+                .expect("shutdown row");
+            let active_power_ink = (power_rect.y()..power_rect.bottom()).any(|y| {
+                (power_rect.x()..power_rect.right())
+                    .any(|x| fb.get_pixel(x, y) == theme.accent)
+            });
+            (
+                fb.get_pixel(modal_rect.x(), modal_rect.y()),
+                fb.get_pixel(shutdown_row.x() + 2, shutdown_row.y() + 2),
+                active_power_ink,
+            )
+        };
+        let hash_open = PixelChecksum::new(&buf).value();
+
+        assert_eq!(border_pixel, theme.accent);
+        assert_eq!(shutdown_fill, theme.err);
+        assert!(
+            power_icon_active,
+            "Power icon must highlight when modal is open"
+        );
+        assert_ne!(hash_closed, hash_open);
+    }
+}

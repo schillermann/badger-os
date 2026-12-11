@@ -335,7 +335,8 @@ impl CpuHalt {
 mod desktop_boot {
     use badger_abi::TaskStatus;
     use badger_compositor::{
-        DesktopCompositor, DesktopScene, DesktopTheme, NavFocus, Rect, StatusPillData, ThemeMode,
+        ChromeState, DesktopCompositor, DesktopScene, DesktopTheme, IntentOverlayState, NavFocus,
+        Rect, StatusTelemetry, ThemeMode,
     };
     use badger_core::{Console, Scribe};
     use badger_intent::ProposalList;
@@ -393,13 +394,13 @@ mod desktop_boot {
             );
             let scene = DesktopScene::new(
                 &workspace,
-                ProposalList::empty(),
-                "",
-                false,
-                0,
-                NavFocus::NavApp,
+                IntentOverlayState::closed(ProposalList::empty()),
+                ChromeState::basic(
+                    NavFocus::NavApp,
+                    StatusTelemetry::new("12:00", "UEFI GOP", false, 100),
+                ),
                 DesktopTheme::for_mode(ThemeMode::Light),
-                StatusPillData::new("12:00", "UEFI GOP", false, 100),
+                None,
             );
             let clip = Rect::new(0, 0, fb_info.width(), fb_info.height());
             let compositor = DesktopCompositor::new();

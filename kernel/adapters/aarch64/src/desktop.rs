@@ -5,12 +5,13 @@
 
 use badger_abi::TaskStatus;
 use badger_compositor::{
-    fnv1a_pixels, ClampedListNav, DesktopCommand, DesktopCompositor, DesktopInputRouter,
-    DesktopLayoutMetrics, DesktopScene, DesktopTheme, InputEvent, InputRouter, NavDirection,
-    NavFocus, NavState, NavStep, PointerInputRouter, PowerAction, PowerModalInputRouter,
-    PowerModalState, RailAwareNav, RailPeek, Rect, RegionRingNav, SearchVisibility,
-    SliceFramebuffer, SplitAwareNav, StatusPillData, ThemeMode, VerticalDirection, VerticalStep,
-    WrappingListNav, DEFAULT_RAIL_PEEK_MS,
+    ChromeState, ClampedListNav, DesktopCommand, DesktopCompositor, DesktopControls,
+    DesktopLayoutMetrics, DesktopScene, DesktopTheme, InputEvent, IntentOverlayState,
+    NavDirection, NavFocus, NavState, NavStep, PixelChecksum, PointerControls, PowerAction,
+    PowerModalControls, PowerModalState, RailAwareNav, RailPeek, RailViewState, Rect,
+    RegionRingNav, SearchVisibility, SliceFramebuffer, SplitAwareNav, StandardControls,
+    StatusTelemetry, ThemeMode, VerticalDirection, VerticalStep, WrappingListNav,
+    DEFAULT_RAIL_PEEK_MS,
 };
 use badger_core::{Console, Kernel, LiveKernel, Scribe, TaggedConsole};
 use badger_dma::CoherentCache;
@@ -384,16 +385,16 @@ impl DesktopSession {
 
     fn apply(&mut self, event: InputEvent) -> bool {
         let metrics = DesktopLayoutMetrics::compute(DESKTOP_WIDTH, DESKTOP_HEIGHT, &self.workspace);
-        let router = PointerInputRouter::new(
-            PowerModalInputRouter::new(
-                DesktopInputRouter::new(self.bar.visibility()),
+        let controls = PointerControls::new(
+            PowerModalControls::new(
+                StandardControls::new(self.bar.visibility()),
                 self.power.state(),
             ),
             metrics,
             self.power.state(),
             self.bar.is_open(),
         );
-        let Some(command) = router.route(self.nav_focus, event) else {
+        let Some(command) = controls.command(self.nav_focus, event) else {
             return false;
         };
         self.execute(command)
@@ -646,20 +647,24 @@ impl DesktopSession {
     #[inline(never)]
     fn render_into(&self, fb: &mut DesktopFramebuffer) -> Option<Rect> {
         let proposals = self.resolve_proposals();
-        let pill = StatusPillData::new("10:00", "WED 09 DEC", true, 100);
+        let telemetry = StatusTelemetry::new("10:00", "WED 09 DEC", true, 100);
         let scene = DesktopScene::new(
             &self.workspace,
-            proposals,
-            self.bar.as_str(),
-            self.bar.is_open(),
-            self.bar.selected(),
-            self.nav_focus,
+            IntentOverlayState::new(
+                proposals,
+                self.bar.as_str(),
+                self.bar.visibility(),
+                self.bar.selected(),
+            ),
+            ChromeState::new(
+                self.nav_focus,
+                telemetry,
+                RailViewState::new(Some(self.rail_selected), self.rail_peek.is_active()),
+                self.power.state(),
+            ),
             DesktopTheme::for_mode(self.theme),
-            pill,
-        )
-        .with_selected_task(self.rail_selected)
-        .with_rail_peek(self.rail_peek.is_active())
-        .with_power_modal(self.power.state());
+            None,
+        );
         let mut surface = SliceFramebuffer::new(&mut fb.pixels, DESKTOP_WIDTH, DESKTOP_HEIGHT)
             .expect("desktop framebuffer dimensions valid");
         DesktopCompositor::new().render(&scene, &mut surface).dirty
@@ -745,7 +750,7 @@ impl<P> ChecksummedPresenter<P> {
 impl<P: DesktopPresenter + PixelSnapshot> DesktopPresenter for ChecksummedPresenter<P> {
     fn present(&mut self, session: &DesktopSession) -> Result<Option<Rect>, GpuFault> {
         let dirty = self.origin.present(session)?;
-        self.last_checksum = Some(fnv1a_pixels(self.origin.pixels()));
+        self.last_checksum = Some(PixelChecksum::new(self.origin.pixels()).value());
         Ok(dirty)
     }
 }

@@ -364,7 +364,7 @@ impl<'a> SliceFramebuffer<'a> {
     /// Deterministic FNV-1a 64-bit snapshot checksum over all active pixels.
     #[must_use]
     pub fn checksum(&self) -> u64 {
-        fnv1a_pixels(self.pixels())
+        PixelChecksum::new(self.pixels()).value()
     }
 }
 
@@ -464,7 +464,7 @@ impl<const PIXELS: usize> FkFramebuffer<PIXELS> {
     /// Deterministic FNV-1a 64-bit snapshot checksum over all active pixels.
     #[must_use]
     pub fn checksum(&self) -> u64 {
-        fnv1a_pixels(self.pixels())
+        PixelChecksum::new(self.pixels()).value()
     }
 }
 
@@ -780,17 +780,38 @@ impl<F: Framebuffer> Framebuffer for CountedFramebuffer<F> {
     }
 }
 
-/// Deterministic FNV-1a 64-bit checksum over an ARGB8888 pixel slice.
-#[must_use]
-pub fn fnv1a_pixels(pixels: &[u32]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &px in pixels {
-        for b in px.to_le_bytes() {
-            hash ^= u64::from(b);
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-        }
+/// Minimal 1-method polymorphic contract for any immutable visual primitive or composed surface
+/// that can draw itself onto a [`Framebuffer`].
+pub trait Drawable {
+    /// Renders this drawable onto `fb`.
+    fn draw<F: Framebuffer>(&self, fb: &mut F);
+}
+
+/// Immutable FNV-1a 64-bit checksum over an ARGB8888 pixel slice.
+#[derive(Clone, Copy, Debug)]
+pub struct PixelChecksum<'a> {
+    pixels: &'a [u32],
+}
+
+impl<'a> PixelChecksum<'a> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(pixels: &'a [u32]) -> Self {
+        Self { pixels }
     }
-    hash
+
+    /// Computes the deterministic FNV-1a 64-bit digest of the wrapped pixel slice.
+    #[must_use]
+    pub fn value(&self) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for &px in self.pixels {
+            for b in px.to_le_bytes() {
+                hash ^= u64::from(b);
+                hash = hash.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        hash
+    }
 }
 
 #[cfg(test)]

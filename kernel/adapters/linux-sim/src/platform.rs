@@ -3714,8 +3714,8 @@ mod tests {
     fn linux_sim_compositor_renders_deterministic_pixel_snapshots_across_layouts() {
         use badger_abi::TaskStatus;
         use badger_compositor::{
-            DesktopCompositor, DesktopScene, DesktopTheme, NavFocus, Rect, SliceFramebuffer,
-            StatusPillData, ThemeMode,
+            ChromeState, DesktopCompositor, DesktopScene, DesktopTheme, IntentOverlayState,
+            NavFocus, Rect, SearchVisibility, SliceFramebuffer, StatusTelemetry, ThemeMode,
         };
         use badger_intent::{IntentEngine, IntentResolver, OpenTaskRef, OpenTaskSwitchResolver};
         use badger_workspace::{RailMode, TaskKind, Workspace};
@@ -3753,7 +3753,7 @@ mod tests {
             ));
         }
         let proposals = resolver.resolve("build");
-        let pill = StatusPillData::new("17:45", "TUE 08 DEC", true, 88);
+        let pill = StatusTelemetry::new("17:45", "TUE 08 DEC", true, 88);
         let compositor = DesktopCompositor::new();
 
         let (w, h) = (640u32, 360u32);
@@ -3763,13 +3763,10 @@ mod tests {
         // 1. SingleFocus + Expanded Rail + Intent Overlay
         let single_scene = DesktopScene::new(
             &ws,
-            proposals,
-            "build",
-            true,
-            0,
-            NavFocus::NavSearch,
+            IntentOverlayState::new(proposals, "build", SearchVisibility::Open, 0),
+            ChromeState::basic(NavFocus::NavSearch, pill),
             DesktopTheme::for_mode(ThemeMode::Light),
-            pill,
+            None,
         );
         let r1 = compositor.render(&single_scene, &mut fb);
         assert_eq!(r1.dirty, Some(Rect::new(0, 0, w, h)));
@@ -3787,13 +3784,10 @@ mod tests {
         assert_eq!(ws.rail_mode(), RailMode::Compact);
         let split_scene = DesktopScene::new(
             &ws,
-            proposals,
-            "",
-            false,
-            0,
-            NavFocus::NavApp,
+            IntentOverlayState::closed(proposals),
+            ChromeState::basic(NavFocus::NavApp, pill),
             DesktopTheme::for_mode(ThemeMode::Light),
-            pill,
+            None,
         );
         let r2 = compositor.render(&split_scene, &mut fb);
         let right_card = r2.metrics.split_right_card.expect("split right card");
@@ -3809,13 +3803,10 @@ mod tests {
         ws.toggle_fullscreen().expect("enter fullscreen");
         let full_scene = DesktopScene::new(
             &ws,
-            proposals,
-            "",
-            false,
-            0,
-            NavFocus::NavApp,
+            IntentOverlayState::closed(proposals),
+            ChromeState::basic(NavFocus::NavApp, pill),
             DesktopTheme::for_mode(ThemeMode::Dark),
-            pill,
+            None,
         );
         let r3 = compositor.render(&full_scene, &mut fb);
         assert!(r3.metrics.rail.is_none());
@@ -3828,10 +3819,11 @@ mod tests {
     fn linux_sim_compositor_renders_declarative_ui_trees_and_rejects_ungranted_media_surface() {
         use badger_abi::TaskStatus;
         use badger_compositor::{
-            AuditedUiTree, BoundedUiTree, CapabilityGatedUiTree, Color, DesktopCompositor,
-            DesktopScene, DesktopTheme, FkMediaSurface, FkUiTreeSource, FrozenUiPage, NavFocus,
-            RingUiLog, SliceFramebuffer, StatusPillData, SurfaceGrant, UiAuditEvent, UiFault,
-            UiFrame, UiLimits, UiNode, UiTree, UiTreeSource,
+            AuditedUiTree, BoundedUiTree, CapabilityGatedUiTree, ChromeState, Color,
+            DesktopCompositor, DesktopScene, DesktopTheme, FkMediaSurface, FkUiTreeSource,
+            FrozenUiPage, IntentOverlayState, NavFocus, RingUiLog, SliceFramebuffer,
+            StatusTelemetry, SurfaceGrant, UiAuditEvent, UiFault, UiFrame, UiLimits, UiNode,
+            UiTree, UiTreeSource,
         };
         use badger_intent::ProposalList;
         use badger_loader::{IntentManifest, UiSurface};
@@ -3909,13 +3901,13 @@ mod tests {
         let compositor = DesktopCompositor::new();
         let base = DesktopScene::new(
             &ws,
-            ProposalList::empty(),
-            "",
-            false,
-            0,
-            NavFocus::NavApp,
+            IntentOverlayState::closed(ProposalList::empty()),
+            ChromeState::basic(
+                NavFocus::NavApp,
+                StatusTelemetry::new("09:30", "WED 09 DEC", true, 80),
+            ),
             DesktopTheme::calm_light(),
-            StatusPillData::new("09:30", "WED 09 DEC", true, 80),
+            None,
         );
         let (w, h) = (640u32, 360u32);
         let mut buf = vec![0u32; (w * h) as usize];
@@ -4414,8 +4406,9 @@ mod tests {
     fn x86_64_uefi_acpi_discovery_boots_microkernel_and_renders_gop_desktop_snapshot() {
         use badger_abi::TaskStatus;
         use badger_compositor::{
-            DesktopCompositor, DesktopScene, DesktopTheme, Framebuffer, NavFocus, Rect,
-            SliceFramebuffer, StatusPillData, ThemeMode,
+            ChromeState, DesktopCompositor, DesktopScene, DesktopTheme, Framebuffer,
+            IntentOverlayState, NavFocus, Rect, SearchVisibility, SliceFramebuffer,
+            StatusTelemetry, ThemeMode,
         };
         use badger_core::{
             AsidCompensatedPlatform, CounterFrequency, DriverAdmissionPolicy, HardwareSubstrate,
@@ -4590,13 +4583,13 @@ mod tests {
         let proposals = engine.resolve("neue tabelle");
         let scene = DesktopScene::new(
             &workspace,
-            proposals,
-            "neue tabelle",
-            true,
-            0,
-            NavFocus::NavSearch,
+            IntentOverlayState::new(proposals, "neue tabelle", SearchVisibility::Open, 0),
+            ChromeState::basic(
+                NavFocus::NavSearch,
+                StatusTelemetry::new("10:15", "UEFI GOP", true, 92),
+            ),
             DesktopTheme::for_mode(ThemeMode::Light),
-            StatusPillData::new("10:15", "UEFI GOP", true, 92),
+            None,
         );
         let compositor = DesktopCompositor::new();
 
@@ -4647,8 +4640,8 @@ mod tests {
     fn x86_64_full_uefi_boot_chain_from_firmware_exit_boot_services_to_gop_desktop_snapshot() {
         use badger_abi::TaskStatus;
         use badger_compositor::{
-            DesktopCompositor, DesktopScene, DesktopTheme, NavFocus, Rect, SliceFramebuffer,
-            StatusPillData, ThemeMode,
+            ChromeState, DesktopCompositor, DesktopScene, DesktopTheme, IntentOverlayState,
+            NavFocus, Rect, SearchVisibility, SliceFramebuffer, StatusTelemetry, ThemeMode,
         };
         use badger_core::{
             AsidCompensatedPlatform, CounterFrequency, DriverAdmissionPolicy, HardwareSubstrate,
@@ -4882,13 +4875,13 @@ mod tests {
         let proposals = IntentEngine::new().resolve("neue tabelle");
         let scene = DesktopScene::new(
             &workspace,
-            proposals,
-            "neue tabelle",
-            true,
-            0,
-            NavFocus::NavApp,
+            IntentOverlayState::new(proposals, "neue tabelle", SearchVisibility::Open, 0),
+            ChromeState::basic(
+                NavFocus::NavApp,
+                StatusTelemetry::new("10:30", "UEFI PE32+", false, 100),
+            ),
             DesktopTheme::for_mode(ThemeMode::Light),
-            StatusPillData::new("10:30", "UEFI PE32+", false, 100),
+            None,
         );
         let compositor = DesktopCompositor::new();
 

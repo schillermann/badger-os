@@ -1,0 +1,654 @@
+//! Immutable [`DesktopScene`] snapshot composed from small cohesive value objects
+//! ([`IntentOverlayState`], [`ChromeState`], [`StatusTelemetry`], [`RailViewState`], [`UiFrame`],
+//! [`RailPeek`]), plus navigation, controls, and layout metrics submodules.
+
+pub mod controls;
+pub mod metrics;
+pub mod nav;
+
+pub use controls::{
+    AppControls, DesktopCommand, DesktopControls, GlobalNavControls, InputEvent, NullControls,
+    PointerControls, PowerModalControls, SearchControls, StandardControls, TaskRailControls,
+};
+pub use metrics::{DesktopLayoutMetrics, HitRegion};
+pub use nav::{
+    ClampedListNav, NavDirection, NavFocus, NavState, NavStep, PowerAction, PowerModalState,
+    RailAwareNav, RegionRingNav, SearchVisibility, SplitAwareNav, VerticalDirection, VerticalStep,
+    WrappingListNav,
+};
+
+use badger_intent::ProposalList;
+use badger_workspace::{RailMode, TaskId, Workspace, MAX_WORKSPACE_TASKS};
+
+use crate::theme::DesktopTheme;
+use crate::ui::{MediaSurfaceSource, UiFault, UiTree};
+
+/// Immutable telemetry displayed inside the floating top-left frosted status pill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StatusTelemetry<'a> {
+    clock: &'a str,
+    date: &'a str,
+    wifi_connected: bool,
+    battery_percent: u8,
+}
+
+impl<'a> StatusTelemetry<'a> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(
+        clock: &'a str,
+        date: &'a str,
+        wifi_connected: bool,
+        battery_percent: u8,
+    ) -> Self {
+        Self {
+            clock,
+            date,
+            wifi_connected,
+            battery_percent,
+        }
+    }
+
+    /// Formatted clock label (e.g. `"14:32"`).
+    #[must_use]
+    pub const fn clock(self) -> &'a str {
+        self.clock
+    }
+
+    /// Formatted date label (e.g. `"TUE 08 DEC"`).
+    #[must_use]
+    pub const fn date(self) -> &'a str {
+        self.date
+    }
+
+    /// Whether network connectivity is active.
+    #[must_use]
+    pub const fn wifi_connected(self) -> bool {
+        self.wifi_connected
+    }
+
+    /// Battery percentage (`0..=100`).
+    #[must_use]
+    pub const fn battery_percent(self) -> u8 {
+        self.battery_percent
+    }
+}
+
+/// Immutable snapshot of the in-place Central Intent Surface (query, proposals, visibility,
+/// and highlighted row).
+#[derive(Clone, Copy)]
+pub struct IntentOverlayState<'a> {
+    proposals: ProposalList,
+    query: &'a str,
+    visibility: SearchVisibility,
+    selected: usize,
+}
+
+impl<'a> IntentOverlayState<'a> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(
+        proposals: ProposalList,
+        query: &'a str,
+        visibility: SearchVisibility,
+        selected: usize,
+    ) -> Self {
+        Self {
+            proposals,
+            query,
+            visibility,
+            selected,
+        }
+    }
+
+    /// Secondary constructor for a closed, empty Intent Surface.
+    #[must_use]
+    pub const fn closed(proposals: ProposalList) -> Self {
+        Self::new(proposals, "", SearchVisibility::Closed, 0)
+    }
+
+    /// Live ranked proposals.
+    #[must_use]
+    pub const fn proposals(&self) -> ProposalList {
+        self.proposals
+    }
+
+    /// Live query string typed into the Intent Surface.
+    #[must_use]
+    pub const fn query(&self) -> &'a str {
+        self.query
+    }
+
+    /// Whether the Central Intent Surface is open.
+    #[must_use]
+    pub const fn is_open(&self) -> bool {
+        matches!(self.visibility, SearchVisibility::Open)
+    }
+
+    /// Highlighted proposal index.
+    #[must_use]
+    pub const fn selected(&self) -> usize {
+        self.selected
+    }
+}
+
+/// Immutable view state of the right-side Active Tasks rail (picked task index & temporary peek).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RailViewState {
+    selected_task: Option<usize>,
+    peeking: bool,
+}
+
+impl RailViewState {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(selected_task: Option<usize>, peeking: bool) -> Self {
+        Self {
+            selected_task,
+            peeking,
+        }
+    }
+
+    /// Highlighted task index in the Active Tasks rail, if any.
+    #[must_use]
+    pub const fn selected_task(self) -> Option<usize> {
+        self.selected_task
+    }
+
+    /// Whether a hidden Active Tasks rail should temporarily peek into view.
+    #[must_use]
+    pub const fn is_peeking(self) -> bool {
+        self.peeking
+    }
+}
+
+/// Immutable snapshot of desktop chrome state (navigation focus, top-left telemetry, rail view,
+/// and centered Trusted-Path Power modal).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChromeState<'a> {
+    nav_focus: NavFocus,
+    telemetry: StatusTelemetry<'a>,
+    rail: RailViewState,
+    power_modal: PowerModalState,
+}
+
+impl<'a> ChromeState<'a> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(
+        nav_focus: NavFocus,
+        telemetry: StatusTelemetry<'a>,
+        rail: RailViewState,
+        power_modal: PowerModalState,
+    ) -> Self {
+        Self {
+            nav_focus,
+            telemetry,
+            rail,
+            power_modal,
+        }
+    }
+
+    /// Secondary constructor for default idle rail & closed Power modal.
+    #[must_use]
+    pub const fn basic(nav_focus: NavFocus, telemetry: StatusTelemetry<'a>) -> Self {
+        Self::new(
+            nav_focus,
+            telemetry,
+            RailViewState::new(None, false),
+            PowerModalState::Closed,
+        )
+    }
+
+    /// Active `CapsLock` + `WASD` navigation region.
+    #[must_use]
+    pub const fn nav_focus(self) -> NavFocus {
+        self.nav_focus
+    }
+
+    /// Status pill clock/date/hardware telemetry.
+    #[must_use]
+    pub const fn telemetry(self) -> StatusTelemetry<'a> {
+        self.telemetry
+    }
+
+    /// Right-side Active Tasks rail view state.
+    #[must_use]
+    pub const fn rail(self) -> RailViewState {
+        self.rail
+    }
+
+    /// Centered Trusted-Path Power modal state.
+    #[must_use]
+    pub const fn power_modal(self) -> PowerModalState {
+        self.power_modal
+    }
+}
+
+/// Immutable per-frame binding of one task's declarative UI (ADR-001) for
+/// [`crate::layer::UiTreeLayer`].
+#[derive(Clone, Copy)]
+pub struct UiFrame<'a> {
+    task: TaskId,
+    content: Result<&'a UiTree, UiFault>,
+    media: Option<&'a dyn MediaSurfaceSource>,
+}
+
+impl<'a> UiFrame<'a> {
+    /// Code-free primary constructor (no media pixels attached).
+    #[must_use]
+    pub const fn new(task: TaskId, content: Result<&'a UiTree, UiFault>) -> Self {
+        Self {
+            task,
+            content,
+            media: None,
+        }
+    }
+
+    /// Secondary constructor binding the outcome of a [`crate::ui::UiTreeSource`] pull.
+    #[must_use]
+    pub fn from_outcome(task: TaskId, outcome: &'a Result<UiTree, UiFault>) -> Self {
+        Self::new(task, outcome.as_ref().map_err(|fault| *fault))
+    }
+
+    /// Returns a copy attaching an isolated [`MediaSurfaceSource`].
+    #[must_use]
+    pub const fn with_media(self, media: &'a dyn MediaSurfaceSource) -> Self {
+        Self {
+            task: self.task,
+            content: self.content,
+            media: Some(media),
+        }
+    }
+
+    /// Task whose card body is replaced by this UI.
+    #[must_use]
+    pub const fn task(&self) -> TaskId {
+        self.task
+    }
+
+    /// Validated tree, or the rejection reason.
+    pub const fn content(&self) -> Result<&'a UiTree, UiFault> {
+        self.content
+    }
+
+    /// Isolated pixel provider for granted media regions.
+    #[must_use]
+    pub const fn media(&self) -> Option<&'a dyn MediaSurfaceSource> {
+        self.media
+    }
+}
+
+/// Default duration (in milliseconds) that a hidden Active Tasks rail gently peeks in when a task
+/// newly enters `Error` or `PendingInput`.
+pub const DEFAULT_RAIL_PEEK_MS: u64 = 2_800;
+
+/// Immutable, zero-allocation value object representing the temporary peek state of a hidden
+/// Active Tasks rail when a task newly enters `Error` or `PendingInput`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RailPeek {
+    duration_ms: u64,
+    known_attention: [Option<TaskId>; MAX_WORKSPACE_TASKS],
+    peek_until_ms: Option<u64>,
+}
+
+impl RailPeek {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(
+        duration_ms: u64,
+        known_attention: [Option<TaskId>; MAX_WORKSPACE_TASKS],
+        peek_until_ms: Option<u64>,
+    ) -> Self {
+        Self {
+            duration_ms,
+            known_attention,
+            peek_until_ms,
+        }
+    }
+
+    /// Secondary constructor capturing the initial attention tasks of `workspace` without peeking.
+    #[must_use]
+    pub fn seeded(workspace: &Workspace, duration_ms: u64) -> Self {
+        let mut known = [None; MAX_WORKSPACE_TASKS];
+        let mut idx = 0usize;
+        for task in workspace.tasks() {
+            if task.status().needs_attention() && idx < MAX_WORKSPACE_TASKS {
+                known[idx] = Some(task.id());
+                idx += 1;
+            }
+        }
+        Self::new(duration_ms, known, None)
+    }
+
+    /// Returns `true` while the hidden Active Tasks rail should be temporarily shown.
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        self.peek_until_ms.is_some()
+    }
+
+    /// Computes the next immutable [`RailPeek`] snapshot for `workspace` at monotonic `now_ms`.
+    #[must_use]
+    pub fn next(&self, workspace: &Workspace, now_ms: u64) -> Self {
+        let mut next_attention = [None; MAX_WORKSPACE_TASKS];
+        let mut count = 0usize;
+        let mut has_new_problem = false;
+
+        for task in workspace.tasks() {
+            if !task.status().needs_attention() {
+                continue;
+            }
+            let id = task.id();
+            if count < MAX_WORKSPACE_TASKS {
+                next_attention[count] = Some(id);
+                count += 1;
+            }
+            if !self.known_attention.contains(&Some(id)) {
+                has_new_problem = true;
+            }
+        }
+
+        let next_until =
+            if workspace.rail_mode() != RailMode::Hidden || workspace.is_fullscreen() || count == 0
+            {
+                None
+            } else if has_new_problem {
+                Some(now_ms.saturating_add(self.duration_ms))
+            } else {
+                self.peek_until_ms.filter(|&until| now_ms < until)
+            };
+
+        Self::new(self.duration_ms, next_attention, next_until)
+    }
+}
+
+/// Immutable frame snapshot consumed by [`crate::layer::RenderLayer`] decorators (strictly ≤ 5
+/// cohesive attributes).
+#[derive(Clone, Copy)]
+pub struct DesktopScene<'a> {
+    workspace: &'a Workspace,
+    intent: IntentOverlayState<'a>,
+    chrome: ChromeState<'a>,
+    theme: DesktopTheme,
+    ui: Option<UiFrame<'a>>,
+}
+
+impl<'a> DesktopScene<'a> {
+    /// Code-free primary constructor binding all 5 cohesive scene components.
+    #[must_use]
+    pub const fn new(
+        workspace: &'a Workspace,
+        intent: IntentOverlayState<'a>,
+        chrome: ChromeState<'a>,
+        theme: DesktopTheme,
+        ui: Option<UiFrame<'a>>,
+    ) -> Self {
+        Self {
+            workspace,
+            intent,
+            chrome,
+            theme,
+            ui,
+        }
+    }
+
+    /// Returns a copy attaching a task's declarative [`UiFrame`].
+    #[must_use]
+    pub const fn with_ui(self, frame: UiFrame<'a>) -> Self {
+        Self {
+            ui: Some(frame),
+            ..self
+        }
+    }
+
+    /// Borrowed workspace state machine.
+    #[must_use]
+    pub const fn workspace(&self) -> &'a Workspace {
+        self.workspace
+    }
+
+    /// In-place Intent Surface state.
+    #[must_use]
+    pub const fn intent(&self) -> &IntentOverlayState<'a> {
+        &self.intent
+    }
+
+    /// Desktop chrome state (nav focus, status telemetry, rail view, Power modal).
+    #[must_use]
+    pub const fn chrome(&self) -> ChromeState<'a> {
+        self.chrome
+    }
+
+    /// Active color palette (`Calm Light` or `Calm Dark`).
+    #[must_use]
+    pub const fn theme(&self) -> DesktopTheme {
+        self.theme
+    }
+
+    /// Declarative UI bound to this frame, if any.
+    #[must_use]
+    pub const fn ui_frame(&self) -> Option<UiFrame<'a>> {
+        self.ui
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use badger_abi::TaskStatus;
+    use badger_workspace::{SplitSlot, TaskKind};
+
+    struct FkControls {
+        command: DesktopCommand,
+    }
+
+    impl FkControls {
+        const fn new(command: DesktopCommand) -> Self {
+            Self { command }
+        }
+    }
+
+    impl DesktopControls for FkControls {
+        fn command(&self, _focus: NavFocus, _event: InputEvent) -> Option<DesktopCommand> {
+            Some(self.command)
+        }
+    }
+
+    #[test]
+    fn split_aware_nav_steps_between_left_and_right_split_panes() {
+        let mut ws = Workspace::new();
+        ws.open_task(TaskKind::Note, "Left", "A", TaskStatus::Idle, true)
+            .unwrap();
+        ws.open_task(TaskKind::Spreadsheet, "Right", "B", TaskStatus::Idle, false)
+            .unwrap();
+        ws.toggle_split().unwrap();
+
+        let nav = SplitAwareNav::new(RegionRingNav::new(), ws.layout());
+        let s0 = NavState::new(NavFocus::NavApp, Some(SplitSlot::Left));
+        let s1 = nav.step(s0, NavDirection::Right);
+        assert_eq!(s1, NavState::new(NavFocus::NavApp, Some(SplitSlot::Right)));
+        let s2 = nav.step(s1, NavDirection::Right);
+        assert_eq!(s2.focus(), NavFocus::NavTasks);
+        let s3 = nav.step(s2, NavDirection::Left);
+        assert_eq!(s3, NavState::new(NavFocus::NavApp, Some(SplitSlot::Right)));
+    }
+
+    #[test]
+    fn rail_aware_nav_skips_tasks_only_when_hidden() {
+        let hidden = RailAwareNav::new(RegionRingNav::new(), RailMode::Hidden);
+        assert_eq!(
+            hidden
+                .step(NavState::new(NavFocus::NavApp, None), NavDirection::Right)
+                .focus(),
+            NavFocus::NavSearch
+        );
+        let compact = RailAwareNav::new(RegionRingNav::new(), RailMode::Compact);
+        assert_eq!(
+            compact
+                .step(NavState::new(NavFocus::NavApp, None), NavDirection::Right)
+                .focus(),
+            NavFocus::NavTasks
+        );
+    }
+
+    #[test]
+    fn power_modal_controls_enforce_exclusive_focus_lock_and_delegate_when_closed() {
+        let closed = PowerModalControls::new(
+            FkControls::new(DesktopCommand::ToggleSplit),
+            PowerModalState::Closed,
+        );
+        assert_eq!(
+            closed.command(NavFocus::NavApp, InputEvent::KeyChar('t')),
+            Some(DesktopCommand::ToggleSplit)
+        );
+
+        let locked = PowerModalControls::new(
+            FkControls::new(DesktopCommand::ToggleSplit),
+            PowerModalState::open(),
+        );
+        assert_eq!(
+            locked.command(NavFocus::NavApp, InputEvent::KeyChar('s')),
+            Some(DesktopCommand::StepPowerModal(VerticalDirection::Down))
+        );
+        assert_eq!(
+            locked.command(NavFocus::Typing, InputEvent::KeyChar('W')),
+            Some(DesktopCommand::StepPowerModal(VerticalDirection::Up))
+        );
+        assert_eq!(
+            locked.command(NavFocus::NavApp, InputEvent::Enter),
+            Some(DesktopCommand::ConfirmPowerModal)
+        );
+        assert_eq!(
+            locked.command(NavFocus::NavApp, InputEvent::Escape),
+            Some(DesktopCommand::DismissPowerModal)
+        );
+        for blocked in [
+            InputEvent::CapsLockToggle,
+            InputEvent::Tab,
+            InputEvent::KeyChar('1'),
+            InputEvent::KeyChar('a'),
+            InputEvent::KeyChar('d'),
+            InputEvent::KeyChar('f'),
+            InputEvent::KeyChar('q'),
+            InputEvent::KeyChar(' '),
+        ] {
+            assert_eq!(locked.command(NavFocus::NavApp, blocked), None);
+        }
+    }
+
+    #[test]
+    fn pointer_controls_dispatch_pill_buttons_and_lock_clicks_to_power_modal() {
+        let ws = Workspace::new();
+        let metrics = DesktopLayoutMetrics::compute(640, 480, &ws);
+        let settings_btn = metrics.settings_button.expect("settings button visible");
+        let power_btn = metrics.power_button.expect("power button visible");
+
+        let closed_controls = PointerControls::new(
+            PowerModalControls::new(
+                StandardControls::new(SearchVisibility::Closed),
+                PowerModalState::Closed,
+            ),
+            metrics,
+            PowerModalState::Closed,
+            false,
+        );
+        assert_eq!(
+            closed_controls.command(
+                NavFocus::Typing,
+                InputEvent::PointerClick {
+                    x: settings_btn.x() + 4,
+                    y: settings_btn.y() + 4,
+                },
+            ),
+            Some(DesktopCommand::OpenSettings)
+        );
+        assert_eq!(
+            closed_controls.command(
+                NavFocus::Typing,
+                InputEvent::PointerClick {
+                    x: power_btn.x() + 4,
+                    y: power_btn.y() + 4,
+                },
+            ),
+            Some(DesktopCommand::OpenPowerModal)
+        );
+
+        let open_controls = PointerControls::new(
+            PowerModalControls::new(
+                StandardControls::new(SearchVisibility::Closed),
+                PowerModalState::open(),
+            ),
+            metrics,
+            PowerModalState::open(),
+            false,
+        );
+        assert_eq!(
+            open_controls.command(
+                NavFocus::NavApp,
+                InputEvent::PointerClick {
+                    x: settings_btn.x() + 4,
+                    y: settings_btn.y() + 4,
+                },
+            ),
+            None
+        );
+        for (idx, expected) in PowerAction::ALL.iter().copied().enumerate() {
+            let rect = metrics.power_modal_option_rect(idx).expect("option rect");
+            assert_eq!(
+                open_controls.command(
+                    NavFocus::NavApp,
+                    InputEvent::PointerClick {
+                        x: rect.x() + 6,
+                        y: rect.y() + 6,
+                    },
+                ),
+                Some(DesktopCommand::SelectPowerAction(expected))
+            );
+        }
+    }
+
+    #[test]
+    fn standard_controls_decode_q_and_tab_by_active_nav_focus() {
+        let closed = StandardControls::new(SearchVisibility::Closed);
+        assert_eq!(
+            closed.command(NavFocus::NavApp, InputEvent::KeyChar('q')),
+            Some(DesktopCommand::CloseFocusedTask)
+        );
+        assert_eq!(
+            closed.command(NavFocus::NavTasks, InputEvent::KeyChar('q')),
+            Some(DesktopCommand::ClosePickedTask)
+        );
+        assert_eq!(
+            closed.command(NavFocus::NavApp, InputEvent::Tab),
+            Some(DesktopCommand::FocusTaskRail)
+        );
+        assert_eq!(
+            closed.command(NavFocus::NavTasks, InputEvent::Tab),
+            Some(DesktopCommand::FocusApp)
+        );
+    }
+
+    #[test]
+    fn rail_peek_peeks_hidden_rail_on_new_problem_and_retracts_after_timeout() {
+        let mut ws = Workspace::new();
+        ws.open_task(TaskKind::Note, "Notes", "Idle", TaskStatus::Idle, true)
+            .unwrap();
+        ws.set_rail_mode(RailMode::Hidden);
+
+        let peek = RailPeek::seeded(&ws, 2_800);
+        assert!(!peek.is_active());
+
+        ws.open_task(
+            TaskKind::BackgroundJob,
+            "Backup",
+            "Disk full",
+            TaskStatus::Error,
+            false,
+        )
+        .unwrap();
+        let peek = peek.next(&ws, 1_000);
+        assert!(peek.is_active());
+        let peek = peek.next(&ws, 3_800);
+        assert!(!peek.is_active());
+    }
+}

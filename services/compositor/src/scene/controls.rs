@@ -1,0 +1,373 @@
+//! Hardware-blind input events, semantic desktop commands, and composable [`DesktopControls`]
+//! decorators (no `-er` naming; strict Trusted-Path focus lock for the centered Power modal).
+
+use super::metrics::{DesktopLayoutMetrics, HitRegion};
+use super::nav::{NavDirection, NavFocus, PowerAction, PowerModalState, SearchVisibility, VerticalDirection};
+
+/// Hardware-blind input events consumed by the desktop compositor & shell.
+///
+/// Identical across host simulation, QEMU `virtio-input`, and USB/PS2/touch hardware.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputEvent {
+    /// Printable character typed by the user.
+    KeyChar(char),
+    /// Uniform `CapsLock` navigation mode toggle.
+    CapsLockToggle,
+    /// Enter / Confirm.
+    Enter,
+    /// Escape / Cancel / Exit Fullscreen.
+    Escape,
+    /// Backspace.
+    Backspace,
+    /// Tab.
+    Tab,
+    /// Up arrow.
+    ArrowUp,
+    /// Down arrow.
+    ArrowDown,
+    /// Left arrow.
+    ArrowLeft,
+    /// Right arrow.
+    ArrowRight,
+    /// Pointer or touch tap at framebuffer coordinates `(x, y)`.
+    PointerClick { x: u32, y: u32 },
+}
+
+/// Semantic desktop command decoded from a raw [`InputEvent`] under the active [`NavFocus`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DesktopCommand {
+    /// Toggle `CapsLock` Navigation / Command Mode.
+    ToggleNavMode,
+    /// Step horizontally across desktop regions (`A`/`D`).
+    StepRegion(NavDirection),
+    /// Step vertically inside the Active Tasks rail (`W`/`S` or `ArrowUp`/`ArrowDown`).
+    StepTaskRail(VerticalDirection),
+    /// Open / focus the currently highlighted task in the Active Tasks rail (`Enter`).
+    OpenPickedTask,
+    /// Close the currently highlighted task in the Active Tasks rail (`Q` in `NavTasks`).
+    ClosePickedTask,
+    /// Close the currently focused task in the active app stage (`Q` in `NavApp`).
+    CloseFocusedTask,
+    /// Step vertically inside Intent Search proposals (`W`/`S` or `ArrowUp`/`ArrowDown`).
+    StepProposal(VerticalDirection),
+    /// Open the Central Intent Search surface (`Space`).
+    OpenSearch,
+    /// Append a typed character to the Intent Search query.
+    TypeSearchChar(char),
+    /// Remove the last character from the Intent Search query (`Backspace`).
+    BackspaceSearch,
+    /// Confirm / execute the highlighted Intent Search proposal (`Enter`).
+    ConfirmSearch,
+    /// Dismiss search overlay or exit fullscreen (`Escape`).
+    Dismiss,
+    /// Toggle Fullscreen mode (`F`).
+    ToggleFullscreen,
+    /// Toggle 2-Slot Split mode (`T`).
+    ToggleSplit,
+    /// Cycle the Active Tasks rail mode (`R`).
+    CycleRailMode,
+    /// Jump to the next task needing attention (`E`).
+    JumpAttention,
+    /// Jump directly to task slot `0..9` (`1`–`9`).
+    JumpTaskIndex(usize),
+    /// Jump focus directly to the Active Tasks rail (`Tab`).
+    FocusTaskRail,
+    /// Return focus from the Active Tasks rail to the active app card (`Tab` in `NavTasks`).
+    FocusApp,
+    /// Open or focus the replaceable System Settings app (`TaskKind::Settings`).
+    OpenSettings,
+    /// Open the centered, focus-locked Trusted-Path Power modal.
+    OpenPowerModal,
+    /// Step vertically inside the centered Trusted-Path Power modal (`W`/`S` or arrows).
+    StepPowerModal(VerticalDirection),
+    /// Confirm the currently highlighted entry inside the Trusted-Path Power modal (`Enter`).
+    ConfirmPowerModal,
+    /// Dismiss the Trusted-Path Power modal without changing power/session state (`Escape`).
+    DismissPowerModal,
+    /// Execute a specific [`PowerAction`] directly (e.g. pointer click on a modal option).
+    SelectPowerAction(PowerAction),
+}
+
+/// Minimal 1-method contract translating a raw [`InputEvent`] to a semantic [`DesktopCommand`].
+pub trait DesktopControls {
+    /// Decodes `event` under `focus`, returning `Some(DesktopCommand)` when handled.
+    #[must_use]
+    fn command(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand>;
+}
+
+/// Terminal [`DesktopControls`] returning `None` for every event.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NullControls;
+
+impl NullControls {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl DesktopControls for NullControls {
+    fn command(&self, _focus: NavFocus, _event: InputEvent) -> Option<DesktopCommand> {
+        None
+    }
+}
+
+/// [`DesktopControls`] decorator decoding global navigation & mode-toggle bindings (`CapsLock`,
+/// `Escape`, `A`/`D`, `F`, `T`, `R`, `E`, `,`, `P`, `1`–`9`, and `Space` in Nav Mode).
+#[derive(Clone, Copy, Debug)]
+pub struct GlobalNavControls<C> {
+    origin: C,
+}
+
+impl<C> GlobalNavControls<C> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: C) -> Self {
+        Self { origin }
+    }
+}
+
+impl<C: DesktopControls> DesktopControls for GlobalNavControls<C> {
+    fn command(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
+        match event {
+            InputEvent::CapsLockToggle => Some(DesktopCommand::ToggleNavMode),
+            InputEvent::Escape => Some(DesktopCommand::Dismiss),
+            InputEvent::Tab if focus.is_nav_mode() => Some(DesktopCommand::FocusTaskRail),
+            InputEvent::KeyChar(ch) if focus.is_nav_mode() => match ch.to_ascii_lowercase() {
+                'a' => Some(DesktopCommand::StepRegion(NavDirection::Left)),
+                'd' => Some(DesktopCommand::StepRegion(NavDirection::Right)),
+                'f' => Some(DesktopCommand::ToggleFullscreen),
+                't' => Some(DesktopCommand::ToggleSplit),
+                'r' => Some(DesktopCommand::CycleRailMode),
+                'e' => Some(DesktopCommand::JumpAttention),
+                ',' => Some(DesktopCommand::OpenSettings),
+                'p' => Some(DesktopCommand::OpenPowerModal),
+                '1'..='9' => Some(DesktopCommand::JumpTaskIndex((ch as u8 - b'1') as usize)),
+                ' ' => Some(DesktopCommand::OpenSearch),
+                _ => self.origin.command(focus, event),
+            },
+            _ => self.origin.command(focus, event),
+        }
+    }
+}
+
+/// [`DesktopControls`] decorator decoding Central Intent Search bindings (`W`/`S`, arrows,
+/// `Enter`, `Backspace`, typing when open, and `Space` to open from Typing mode).
+#[derive(Clone, Copy, Debug)]
+pub struct SearchControls<C> {
+    origin: C,
+    visibility: SearchVisibility,
+}
+
+impl<C> SearchControls<C> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: C, visibility: SearchVisibility) -> Self {
+        Self { origin, visibility }
+    }
+}
+
+impl<C: DesktopControls> DesktopControls for SearchControls<C> {
+    fn command(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
+        match (self.visibility, focus, event) {
+            (SearchVisibility::Open, NavFocus::NavSearch, InputEvent::KeyChar('w' | 'W'))
+            | (
+                SearchVisibility::Open,
+                NavFocus::NavSearch | NavFocus::Typing,
+                InputEvent::ArrowUp,
+            ) => Some(DesktopCommand::StepProposal(VerticalDirection::Up)),
+            (SearchVisibility::Open, NavFocus::NavSearch, InputEvent::KeyChar('s' | 'S'))
+            | (
+                SearchVisibility::Open,
+                NavFocus::NavSearch | NavFocus::Typing,
+                InputEvent::ArrowDown,
+            ) => Some(DesktopCommand::StepProposal(VerticalDirection::Down)),
+            (SearchVisibility::Open, NavFocus::NavSearch | NavFocus::Typing, InputEvent::Enter) => {
+                Some(DesktopCommand::ConfirmSearch)
+            }
+            (
+                SearchVisibility::Open,
+                NavFocus::NavSearch | NavFocus::Typing,
+                InputEvent::Backspace,
+            ) => Some(DesktopCommand::BackspaceSearch),
+            (SearchVisibility::Open, NavFocus::Typing, InputEvent::KeyChar(ch)) => {
+                Some(DesktopCommand::TypeSearchChar(ch))
+            }
+            (SearchVisibility::Closed, NavFocus::Typing, InputEvent::KeyChar(' ')) => {
+                Some(DesktopCommand::OpenSearch)
+            }
+            _ => self.origin.command(focus, event),
+        }
+    }
+}
+
+/// [`DesktopControls`] decorator decoding Active Tasks rail bindings (`W`/`S`, arrows, `Enter`,
+/// `Q`, `Tab`) when [`NavFocus::NavTasks`] is active.
+#[derive(Clone, Copy, Debug)]
+pub struct TaskRailControls<C> {
+    origin: C,
+}
+
+impl<C> TaskRailControls<C> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: C) -> Self {
+        Self { origin }
+    }
+}
+
+impl<C: DesktopControls> DesktopControls for TaskRailControls<C> {
+    fn command(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
+        if focus != NavFocus::NavTasks {
+            return self.origin.command(focus, event);
+        }
+        match event {
+            InputEvent::KeyChar('w' | 'W') | InputEvent::ArrowUp => {
+                Some(DesktopCommand::StepTaskRail(VerticalDirection::Up))
+            }
+            InputEvent::KeyChar('s' | 'S') | InputEvent::ArrowDown => {
+                Some(DesktopCommand::StepTaskRail(VerticalDirection::Down))
+            }
+            InputEvent::Enter => Some(DesktopCommand::OpenPickedTask),
+            InputEvent::KeyChar('q' | 'Q') => Some(DesktopCommand::ClosePickedTask),
+            InputEvent::Tab => Some(DesktopCommand::FocusApp),
+            _ => self.origin.command(focus, event),
+        }
+    }
+}
+
+/// [`DesktopControls`] decorator decoding focused app-stage bindings (`Q` to close focused task)
+/// when [`NavFocus::NavApp`] is active.
+#[derive(Clone, Copy, Debug)]
+pub struct AppControls<C> {
+    origin: C,
+}
+
+impl<C> AppControls<C> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: C) -> Self {
+        Self { origin }
+    }
+}
+
+impl<C: DesktopControls> DesktopControls for AppControls<C> {
+    fn command(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
+        match (focus, event) {
+            (NavFocus::NavApp, InputEvent::KeyChar('q' | 'Q')) => {
+                Some(DesktopCommand::CloseFocusedTask)
+            }
+            _ => self.origin.command(focus, event),
+        }
+    }
+}
+
+/// [`DesktopControls`] decorator enforcing exclusive Trusted-Path focus lock while the centered
+/// Power modal is open: only `W`/`S`/arrows, `Enter`, and `Escape` are accepted.
+#[derive(Clone, Copy, Debug)]
+pub struct PowerModalControls<C> {
+    origin: C,
+    modal: PowerModalState,
+}
+
+impl<C> PowerModalControls<C> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: C, modal: PowerModalState) -> Self {
+        Self { origin, modal }
+    }
+}
+
+impl<C: DesktopControls> DesktopControls for PowerModalControls<C> {
+    fn command(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
+        if !self.modal.is_open() {
+            return self.origin.command(focus, event);
+        }
+        match event {
+            InputEvent::KeyChar('w' | 'W') | InputEvent::ArrowUp => {
+                Some(DesktopCommand::StepPowerModal(VerticalDirection::Up))
+            }
+            InputEvent::KeyChar('s' | 'S') | InputEvent::ArrowDown => {
+                Some(DesktopCommand::StepPowerModal(VerticalDirection::Down))
+            }
+            InputEvent::Enter => Some(DesktopCommand::ConfirmPowerModal),
+            InputEvent::Escape => Some(DesktopCommand::DismissPowerModal),
+            _ => None,
+        }
+    }
+}
+
+/// [`DesktopControls`] decorator mapping [`InputEvent::PointerClick`] coordinates via
+/// [`DesktopLayoutMetrics`] onto status-pill actions (`⚙` Settings, `⏻` Power) and focus-locked
+/// Power modal options while delegating all other events to `origin`.
+#[derive(Clone, Copy, Debug)]
+pub struct PointerControls<C> {
+    origin: C,
+    metrics: DesktopLayoutMetrics,
+    modal: PowerModalState,
+    intent_open: bool,
+}
+
+impl<C> PointerControls<C> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(
+        origin: C,
+        metrics: DesktopLayoutMetrics,
+        modal: PowerModalState,
+        intent_open: bool,
+    ) -> Self {
+        Self {
+            origin,
+            metrics,
+            modal,
+            intent_open,
+        }
+    }
+}
+
+impl<C: DesktopControls> DesktopControls for PointerControls<C> {
+    fn command(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
+        let InputEvent::PointerClick { x, y } = event else {
+            return self.origin.command(focus, event);
+        };
+        if self.modal.is_open() {
+            return self
+                .metrics
+                .power_modal_action_at(x, y)
+                .map(DesktopCommand::SelectPowerAction);
+        }
+        match self.metrics.hit_region(x, y, self.intent_open) {
+            HitRegion::SettingsButton => Some(DesktopCommand::OpenSettings),
+            HitRegion::PowerButton => Some(DesktopCommand::OpenPowerModal),
+            _ => self.origin.command(focus, event),
+        }
+    }
+}
+
+/// Immutable facade composing the default Badger OS [`DesktopControls`] decorator stack:
+/// `TaskRailControls -> AppControls -> SearchControls -> GlobalNavControls -> NullControls`.
+#[derive(Clone, Copy, Debug)]
+pub struct StandardControls {
+    inner: TaskRailControls<AppControls<SearchControls<GlobalNavControls<NullControls>>>>,
+}
+
+impl StandardControls {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(visibility: SearchVisibility) -> Self {
+        Self {
+            inner: TaskRailControls::new(AppControls::new(SearchControls::new(
+                GlobalNavControls::new(NullControls::new()),
+                visibility,
+            ))),
+        }
+    }
+}
+
+impl DesktopControls for StandardControls {
+    fn command(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
+        self.inner.command(focus, event)
+    }
+}
