@@ -5,9 +5,10 @@
 
 use badger_abi::TaskStatus;
 use badger_compositor::{
-    fnv1a_pixels, DesktopCompositor, DesktopScene, DesktopTheme, InputEvent, NavDirection,
-    NavFocus, NavState, NavStep, Rect, RegionRingNav, SliceFramebuffer, SplitAwareNav,
-    StatusPillData, ThemeMode,
+    fnv1a_pixels, ClampedListNav, DesktopCommand, DesktopCompositor, DesktopInputRouter,
+    DesktopScene, DesktopTheme, InputEvent, InputRouter, NavDirection, NavFocus, NavState, NavStep,
+    Rect, RegionRingNav, SearchVisibility, SliceFramebuffer, SplitAwareNav, StatusPillData,
+    ThemeMode, VerticalDirection, VerticalStep, WrappingListNav,
 };
 use badger_core::{Console, Kernel, LiveKernel, Scribe, TaggedConsole};
 use badger_dma::CoherentCache;
@@ -70,9 +71,9 @@ type LiveInput = AuditedInputSource<
     RingInputLog<8>,
 >;
 
-/// Encapsulated in-place Intent Search bar state (open flag, query buffer, selected proposal).
+/// Encapsulated in-place Intent Search bar state (visibility, query buffer, selected proposal).
 struct IntentBar {
-    open: bool,
+    visibility: SearchVisibility,
     selected: usize,
     query: [u8; 64],
     len: usize,
@@ -81,15 +82,19 @@ struct IntentBar {
 impl IntentBar {
     const fn closed() -> Self {
         Self {
-            open: false,
+            visibility: SearchVisibility::Closed,
             selected: 0,
             query: [0; 64],
             len: 0,
         }
     }
 
+    const fn visibility(&self) -> SearchVisibility {
+        self.visibility
+    }
+
     const fn is_open(&self) -> bool {
-        self.open
+        matches!(self.visibility, SearchVisibility::Open)
     }
 
     const fn selected(&self) -> usize {
@@ -101,13 +106,25 @@ impl IntentBar {
     }
 
     fn open_fresh(&mut self) {
-        self.open = true;
+        self.visibility = SearchVisibility::Open;
         self.len = 0;
         self.selected = 0;
     }
 
-    fn set_open(&mut self, open: bool) {
-        self.open = open;
+    fn set_visibility(&mut self, visibility: SearchVisibility) {
+        self.visibility = visibility;
+    }
+
+    fn step_selection(&mut self, direction: VerticalDirection, count: usize) -> bool {
+        let nav = WrappingListNav::new(ClampedListNav::new());
+        let Some(next) = nav.step(self.selected, direction, count) else {
+            return false;
+        };
+        if next == self.selected {
+            return false;
+        }
+        self.selected = next;
+        true
     }
 
     fn push_ascii(&mut self, ch: char) -> bool {
@@ -136,6 +153,7 @@ struct DesktopSession {
     intent: IntentEngine,
     theme: ThemeMode,
     nav_focus: NavFocus,
+    rail_selected: usize,
     bar: IntentBar,
 }
 
@@ -146,6 +164,7 @@ impl DesktopSession {
         intent: IntentEngine,
         theme: ThemeMode,
         nav_focus: NavFocus,
+        rail_selected: usize,
         bar: IntentBar,
     ) -> Self {
         Self {
@@ -153,6 +172,7 @@ impl DesktopSession {
             intent,
             theme,
             nav_focus,
+            rail_selected,
             bar,
         }
     }
@@ -186,6 +206,7 @@ impl DesktopSession {
             IntentEngine::new(),
             ThemeMode::Light,
             NavFocus::Typing,
+            0,
             IntentBar::closed(),
         )
     }
@@ -194,13 +215,26 @@ impl DesktopSession {
         self.nav_focus
     }
 
+    const fn rail_selected(&self) -> usize {
+        self.rail_selected
+    }
+
     const fn layout(&self) -> WorkspaceLayout {
         self.workspace.layout()
     }
 
     fn apply(&mut self, event: InputEvent) -> bool {
-        match event {
-            InputEvent::CapsLockToggle => {
+        let Some(command) =
+            DesktopInputRouter::new(self.bar.visibility()).route(self.nav_focus, event)
+        else {
+            return false;
+        };
+        self.execute(command)
+    }
+
+    fn execute(&mut self, command: DesktopCommand) -> bool {
+        match command {
+            DesktopCommand::ToggleNavMode => {
                 self.nav_focus = if self.nav_focus.is_nav_mode() {
                     NavFocus::Typing
                 } else if self.bar.is_open() {
@@ -210,9 +244,33 @@ impl DesktopSession {
                 };
                 true
             }
-            InputEvent::Escape => {
+            DesktopCommand::StepRegion(direction) => self.step_horizontal(direction),
+            DesktopCommand::StepTaskRail(direction) => self.step_task_rail(direction),
+            DesktopCommand::OpenPickedTask => self.focus_task_at(self.rail_selected),
+            DesktopCommand::ClosePickedTask => self.close_task_at(self.rail_selected),
+            DesktopCommand::StepProposal(direction) => {
+                let count = self.resolve_proposals().len();
+                self.bar.step_selection(direction, count)
+            }
+            DesktopCommand::OpenSearch => {
+                if self.nav_focus.is_nav_mode() {
+                    self.bar.set_visibility(SearchVisibility::Open);
+                    self.nav_focus = NavFocus::NavSearch;
+                } else {
+                    self.bar.open_fresh();
+                }
+                true
+            }
+            DesktopCommand::TypeSearchChar(ch) => self.bar.push_ascii(ch),
+            DesktopCommand::BackspaceSearch => self.bar.pop(),
+            DesktopCommand::ConfirmSearch => {
+                self.bar.set_visibility(SearchVisibility::Closed);
+                self.nav_focus = NavFocus::NavApp;
+                true
+            }
+            DesktopCommand::Dismiss => {
                 if self.bar.is_open() {
-                    self.bar.set_open(false);
+                    self.bar.set_visibility(SearchVisibility::Closed);
                     self.nav_focus = NavFocus::Typing;
                     true
                 } else if self.workspace.is_fullscreen() {
@@ -222,41 +280,9 @@ impl DesktopSession {
                     false
                 }
             }
-            InputEvent::KeyChar(ch) if self.nav_focus.is_nav_mode() => self.apply_nav_char(ch),
-            InputEvent::KeyChar(' ') if !self.bar.is_open() => {
-                self.bar.open_fresh();
-                true
-            }
-            InputEvent::KeyChar(ch) if self.bar.is_open() => self.bar.push_ascii(ch),
-            InputEvent::Backspace if self.bar.is_open() => self.bar.pop(),
-            InputEvent::Enter if self.bar.is_open() => {
-                self.bar.set_open(false);
-                self.nav_focus = NavFocus::NavApp;
-                true
-            }
-            _ => false,
-        }
-    }
-
-    fn step_horizontal(&mut self, direction: NavDirection) -> bool {
-        let nav = SplitAwareNav::new(RegionRingNav::new(), self.workspace.layout());
-        let current = NavState::new(self.nav_focus, self.workspace.active_split_slot());
-        let next = nav.step(current, direction);
-        self.nav_focus = next.focus();
-        if let Some(slot) = next.split_slot() {
-            self.workspace.focus_split_slot(slot);
-        }
-        self.bar.set_open(self.nav_focus == NavFocus::NavSearch);
-        true
-    }
-
-    fn apply_nav_char(&mut self, ch: char) -> bool {
-        match ch.to_ascii_lowercase() {
-            'd' => self.step_horizontal(NavDirection::Right),
-            'a' => self.step_horizontal(NavDirection::Left),
-            'f' => self.workspace.toggle_fullscreen().is_ok(),
-            't' => self.workspace.toggle_split().is_ok(),
-            'r' => {
+            DesktopCommand::ToggleFullscreen => self.workspace.toggle_fullscreen().is_ok(),
+            DesktopCommand::ToggleSplit => self.workspace.toggle_split().is_ok(),
+            DesktopCommand::CycleRailMode => {
                 let next = match self.workspace.rail_mode() {
                     RailMode::Expanded => RailMode::Compact,
                     RailMode::Compact => RailMode::Hidden,
@@ -265,30 +291,86 @@ impl DesktopSession {
                 self.workspace.set_rail_mode(next);
                 true
             }
-            'e' => self.workspace.jump_next_attention().is_some(),
-            '1'..='9' => {
-                let idx = (ch as u8 - b'1') as usize;
-                let target = self.workspace.tasks().nth(idx).map(|t| t.id());
-                if let Some(id) = target {
-                    let _ = self.workspace.focus_task(id);
-                    self.nav_focus = NavFocus::NavApp;
-                    self.bar.set_open(false);
-                    true
-                } else {
-                    false
-                }
-            }
-            ' ' => {
-                self.bar.set_open(true);
-                self.nav_focus = NavFocus::NavSearch;
-                true
-            }
-            _ => false,
+            DesktopCommand::JumpAttention => self.workspace.jump_next_attention().is_some(),
+            DesktopCommand::JumpTaskIndex(idx) => self.focus_task_at(idx),
         }
     }
 
-    #[inline(never)]
-    fn render_into(&self, fb: &mut DesktopFramebuffer) -> Option<Rect> {
+    fn step_horizontal(&mut self, direction: NavDirection) -> bool {
+        let nav = SplitAwareNav::new(RegionRingNav::new(), self.workspace.layout());
+        let current = NavState::new(self.nav_focus, self.workspace.active_split_slot());
+        let next = nav.step(current, direction);
+        let entering_tasks =
+            next.focus() == NavFocus::NavTasks && self.nav_focus != NavFocus::NavTasks;
+        self.nav_focus = next.focus();
+        if let Some(slot) = next.split_slot() {
+            self.workspace.focus_split_slot(slot);
+        }
+        if entering_tasks {
+            self.sync_rail_selection();
+        }
+        self.bar
+            .set_visibility(if self.nav_focus == NavFocus::NavSearch {
+                SearchVisibility::Open
+            } else {
+                SearchVisibility::Closed
+            });
+        true
+    }
+
+    fn step_task_rail(&mut self, direction: VerticalDirection) -> bool {
+        let count = self.workspace.tasks().count();
+        let nav = WrappingListNav::new(ClampedListNav::new());
+        let Some(next) = nav.step(self.rail_selected, direction, count) else {
+            return false;
+        };
+        if next == self.rail_selected {
+            return false;
+        }
+        self.rail_selected = next;
+        true
+    }
+
+    fn sync_rail_selection(&mut self) {
+        let focused = self.workspace.focused_id();
+        self.rail_selected = self
+            .workspace
+            .tasks()
+            .position(|task| Some(task.id()) == focused)
+            .unwrap_or(0);
+    }
+
+    fn focus_task_at(&mut self, idx: usize) -> bool {
+        let target = self.workspace.tasks().nth(idx).map(|t| t.id());
+        if let Some(id) = target {
+            let _ = self.workspace.focus_task(id);
+            self.rail_selected = idx;
+            self.nav_focus = NavFocus::NavApp;
+            self.bar.set_visibility(SearchVisibility::Closed);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn close_task_at(&mut self, idx: usize) -> bool {
+        let target = self.workspace.tasks().nth(idx).map(|t| t.id());
+        let Some(id) = target else {
+            return false;
+        };
+        if self.workspace.close_task(id).is_err() {
+            return false;
+        }
+        let remaining = self.workspace.tasks().count();
+        self.rail_selected = if remaining == 0 {
+            0
+        } else {
+            idx.min(remaining - 1)
+        };
+        true
+    }
+
+    fn resolve_proposals(&self) -> badger_intent::ProposalList {
         let mut resolver = OpenTaskSwitchResolver::<_, 8>::new(&self.intent);
         for task in self.workspace.tasks() {
             resolver.add_task(OpenTaskRef::new(
@@ -297,7 +379,12 @@ impl DesktopSession {
                 task.status().needs_attention(),
             ));
         }
-        let proposals = resolver.resolve(self.bar.as_str());
+        resolver.resolve(self.bar.as_str())
+    }
+
+    #[inline(never)]
+    fn render_into(&self, fb: &mut DesktopFramebuffer) -> Option<Rect> {
+        let proposals = self.resolve_proposals();
         let pill = StatusPillData::new("10:00", "WED 09 DEC", true, 100);
         let scene = DesktopScene::new(
             &self.workspace,
@@ -308,7 +395,8 @@ impl DesktopSession {
             self.nav_focus,
             DesktopTheme::for_mode(self.theme),
             pill,
-        );
+        )
+        .with_selected_task(self.rail_selected);
         let mut surface = SliceFramebuffer::new(&mut fb.pixels, DESKTOP_WIDTH, DESKTOP_HEIGHT)
             .expect("desktop framebuffer dimensions valid");
         DesktopCompositor::new().render(&scene, &mut surface).dirty
@@ -418,6 +506,9 @@ impl NavSelfTest {
         assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_A)));
         assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_D)));
         assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_D)));
+        assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_S)));
+        assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_S)));
+        assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_W)));
 
         let mut source = AuditedInputSource::new(
             CountedInputSource::new(EvdevInputSource::new(
@@ -447,12 +538,20 @@ impl NavSelfTest {
                     assert_eq!(session.nav_focus(), NavFocus::NavApp);
                     assert_eq!(session.layout().active_split_slot(), Some(SplitSlot::Right));
                 }
+                6 => {
+                    assert_eq!(session.nav_focus(), NavFocus::NavTasks);
+                    assert_eq!(session.rail_selected(), 1);
+                }
+                7 => assert_eq!(session.rail_selected(), 2),
+                8 => assert_eq!(session.rail_selected(), 0),
+                9 => assert_eq!(session.rail_selected(), 2),
                 _ => {}
             }
         }
-        assert_eq!(source.inner().events(), 6);
+        assert_eq!(source.inner().events(), 9);
         assert_eq!(source.inner().capslock_toggles(), 1);
         assert_eq!(session.nav_focus(), NavFocus::NavTasks);
+        assert_eq!(session.rail_selected(), 2);
         assert!(matches!(
             session.layout(),
             WorkspaceLayout::Split {

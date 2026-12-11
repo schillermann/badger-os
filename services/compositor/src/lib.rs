@@ -36,8 +36,10 @@ pub use layer::{
     RenderLayer, RenderReport, StatusPillLayer, StatusRailLayer, UiTreeLayer, WorkspaceCardsLayer,
 };
 pub use scene::{
-    DesktopLayoutMetrics, DesktopScene, HitRegion, InputEvent, NavDirection, NavFocus, NavState,
-    NavStep, RegionRingNav, SplitAwareNav, StatusPillData, UiFrame,
+    ClampedListNav, DesktopCommand, DesktopInputRouter, DesktopLayoutMetrics, DesktopScene,
+    GlobalNavRouter, HitRegion, InputEvent, InputRouter, NavDirection, NavFocus, NavState, NavStep,
+    NullInputRouter, RegionRingNav, SearchInputRouter, SearchVisibility, SplitAwareNav,
+    StatusPillData, TaskRailInputRouter, UiFrame, VerticalDirection, VerticalStep, WrappingListNav,
 };
 pub use surface::{
     fnv1a_pixels, ClippedFramebuffer, Color, CountedFramebuffer, DirtyTrackingFramebuffer,

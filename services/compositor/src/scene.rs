@@ -154,6 +154,86 @@ impl<N: NavStep> NavStep for SplitAwareNav<N> {
     }
 }
 
+/// Vertical navigation direction under `CapsLock` + `W`/`S` (or `ArrowUp`/`ArrowDown`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum VerticalDirection {
+    /// Step upward (`W` / `ArrowUp`).
+    Up,
+    /// Step downward (`S` / `ArrowDown`).
+    Down,
+}
+
+/// Minimal 1-method contract resolving a vertical selection step (`W`/`S`) within a list of `len`.
+pub trait VerticalStep {
+    /// Computes the next highlighted index from `current` in `direction`, or `None` when `len == 0`.
+    #[must_use]
+    fn step(&self, current: usize, direction: VerticalDirection, len: usize) -> Option<usize>;
+}
+
+/// Base [`VerticalStep`] clamping movement within `0..len`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ClampedListNav;
+
+impl ClampedListNav {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl VerticalStep for ClampedListNav {
+    fn step(&self, current: usize, direction: VerticalDirection, len: usize) -> Option<usize> {
+        if len == 0 {
+            return None;
+        }
+        let clamped = current.min(len - 1);
+        let next = match direction {
+            VerticalDirection::Up => clamped.saturating_sub(1),
+            VerticalDirection::Down => (clamped + 1).min(len - 1),
+        };
+        Some(next)
+    }
+}
+
+/// [`VerticalStep`] decorator wrapping boundary steps (`0 + Up -> len - 1`, `last + Down -> 0`)
+/// while delegating interior and empty-list steps to its wrapped `origin`.
+#[derive(Clone, Copy, Debug)]
+pub struct WrappingListNav<V> {
+    origin: V,
+}
+
+impl<V> WrappingListNav<V> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: V) -> Self {
+        Self { origin }
+    }
+}
+
+impl<V: VerticalStep> VerticalStep for WrappingListNav<V> {
+    fn step(&self, current: usize, direction: VerticalDirection, len: usize) -> Option<usize> {
+        if len == 0 {
+            return self.origin.step(current, direction, len);
+        }
+        let clamped = current.min(len - 1);
+        match (direction, clamped) {
+            (VerticalDirection::Up, 0) => Some(len - 1),
+            (VerticalDirection::Down, idx) if idx + 1 >= len => Some(0),
+            _ => self.origin.step(clamped, direction, len),
+        }
+    }
+}
+
+/// Whether the Central Intent Search surface is currently visible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SearchVisibility {
+    /// Search bar is hidden.
+    Closed,
+    /// Search bar is open and accepting queries/selection.
+    Open,
+}
+
 /// Hardware-blind input events consumed by the desktop compositor & shell.
 ///
 /// Identical across host simulation, QEMU `virtio-input`, and USB/PS2/touch hardware.
@@ -181,6 +261,214 @@ pub enum InputEvent {
     ArrowRight,
     /// Pointer or touch tap at framebuffer coordinates `(x, y)`.
     PointerClick { x: u32, y: u32 },
+}
+
+/// Semantic desktop command decoded from a raw [`InputEvent`] under the active [`NavFocus`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DesktopCommand {
+    /// Toggle `CapsLock` Navigation / Command Mode.
+    ToggleNavMode,
+    /// Step horizontally across desktop regions (`A`/`D`).
+    StepRegion(NavDirection),
+    /// Step vertically inside the Active Tasks rail (`W`/`S` or `ArrowUp`/`ArrowDown`).
+    StepTaskRail(VerticalDirection),
+    /// Open / focus the currently highlighted task in the Active Tasks rail (`Enter`).
+    OpenPickedTask,
+    /// Close the currently highlighted task in the Active Tasks rail (`Q`).
+    ClosePickedTask,
+    /// Step vertically inside Intent Search proposals (`W`/`S` or `ArrowUp`/`ArrowDown`).
+    StepProposal(VerticalDirection),
+    /// Open the Central Intent Search surface (`Space`).
+    OpenSearch,
+    /// Append a typed character to the Intent Search query.
+    TypeSearchChar(char),
+    /// Remove the last character from the Intent Search query (`Backspace`).
+    BackspaceSearch,
+    /// Confirm / execute the highlighted Intent Search proposal (`Enter`).
+    ConfirmSearch,
+    /// Dismiss search overlay or exit fullscreen (`Escape`).
+    Dismiss,
+    /// Toggle Fullscreen mode (`F`).
+    ToggleFullscreen,
+    /// Toggle 2-Slot Split mode (`T`).
+    ToggleSplit,
+    /// Cycle the Active Tasks rail mode (`R`).
+    CycleRailMode,
+    /// Jump to the next task needing attention (`E`).
+    JumpAttention,
+    /// Jump directly to task slot `0..9` (`1`–`9`).
+    JumpTaskIndex(usize),
+}
+
+/// Minimal 1-method contract routing a raw [`InputEvent`] to a semantic [`DesktopCommand`].
+pub trait InputRouter {
+    /// Decodes `event` under `focus`, returning `Some(DesktopCommand)` when handled.
+    #[must_use]
+    fn route(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand>;
+}
+
+/// Terminal [`InputRouter`] returning `None` for every event.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NullInputRouter;
+
+impl NullInputRouter {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl InputRouter for NullInputRouter {
+    fn route(&self, _focus: NavFocus, _event: InputEvent) -> Option<DesktopCommand> {
+        None
+    }
+}
+
+/// [`InputRouter`] decorator decoding global navigation & mode-toggle bindings (`CapsLock`,
+/// `Escape`, `A`/`D`, `F`, `T`, `R`, `E`, `1`–`9`, and `Space` in Nav Mode).
+#[derive(Clone, Copy, Debug)]
+pub struct GlobalNavRouter<R> {
+    origin: R,
+}
+
+impl<R> GlobalNavRouter<R> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: R) -> Self {
+        Self { origin }
+    }
+}
+
+impl<R: InputRouter> InputRouter for GlobalNavRouter<R> {
+    fn route(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
+        match event {
+            InputEvent::CapsLockToggle => Some(DesktopCommand::ToggleNavMode),
+            InputEvent::Escape => Some(DesktopCommand::Dismiss),
+            InputEvent::KeyChar(ch) if focus.is_nav_mode() => match ch.to_ascii_lowercase() {
+                'a' => Some(DesktopCommand::StepRegion(NavDirection::Left)),
+                'd' => Some(DesktopCommand::StepRegion(NavDirection::Right)),
+                'f' => Some(DesktopCommand::ToggleFullscreen),
+                't' => Some(DesktopCommand::ToggleSplit),
+                'r' => Some(DesktopCommand::CycleRailMode),
+                'e' => Some(DesktopCommand::JumpAttention),
+                '1'..='9' => Some(DesktopCommand::JumpTaskIndex((ch as u8 - b'1') as usize)),
+                ' ' => Some(DesktopCommand::OpenSearch),
+                _ => self.origin.route(focus, event),
+            },
+            _ => self.origin.route(focus, event),
+        }
+    }
+}
+
+/// [`InputRouter`] decorator decoding Central Intent Search bindings (`W`/`S`, `ArrowUp`/`ArrowDown`,
+/// `Enter`, `Backspace`, typing when open, and `Space` to open from Typing mode).
+#[derive(Clone, Copy, Debug)]
+pub struct SearchInputRouter<R> {
+    origin: R,
+    visibility: SearchVisibility,
+}
+
+impl<R> SearchInputRouter<R> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: R, visibility: SearchVisibility) -> Self {
+        Self { origin, visibility }
+    }
+}
+
+impl<R: InputRouter> InputRouter for SearchInputRouter<R> {
+    fn route(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
+        match (self.visibility, focus, event) {
+            (SearchVisibility::Open, NavFocus::NavSearch, InputEvent::KeyChar('w' | 'W'))
+            | (
+                SearchVisibility::Open,
+                NavFocus::NavSearch | NavFocus::Typing,
+                InputEvent::ArrowUp,
+            ) => Some(DesktopCommand::StepProposal(VerticalDirection::Up)),
+            (SearchVisibility::Open, NavFocus::NavSearch, InputEvent::KeyChar('s' | 'S'))
+            | (
+                SearchVisibility::Open,
+                NavFocus::NavSearch | NavFocus::Typing,
+                InputEvent::ArrowDown,
+            ) => Some(DesktopCommand::StepProposal(VerticalDirection::Down)),
+            (SearchVisibility::Open, NavFocus::NavSearch | NavFocus::Typing, InputEvent::Enter) => {
+                Some(DesktopCommand::ConfirmSearch)
+            }
+            (
+                SearchVisibility::Open,
+                NavFocus::NavSearch | NavFocus::Typing,
+                InputEvent::Backspace,
+            ) => Some(DesktopCommand::BackspaceSearch),
+            (SearchVisibility::Open, NavFocus::Typing, InputEvent::KeyChar(ch)) => {
+                Some(DesktopCommand::TypeSearchChar(ch))
+            }
+            (SearchVisibility::Closed, NavFocus::Typing, InputEvent::KeyChar(' ')) => {
+                Some(DesktopCommand::OpenSearch)
+            }
+            _ => self.origin.route(focus, event),
+        }
+    }
+}
+
+/// [`InputRouter`] decorator decoding Active Tasks rail bindings (`W`/`S`, `ArrowUp`/`ArrowDown`,
+/// `Enter` to open picked task, and `Q` to close picked task) when [`NavFocus::NavTasks`] is active.
+#[derive(Clone, Copy, Debug)]
+pub struct TaskRailInputRouter<R> {
+    origin: R,
+}
+
+impl<R> TaskRailInputRouter<R> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: R) -> Self {
+        Self { origin }
+    }
+}
+
+impl<R: InputRouter> InputRouter for TaskRailInputRouter<R> {
+    fn route(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
+        if focus != NavFocus::NavTasks {
+            return self.origin.route(focus, event);
+        }
+        match event {
+            InputEvent::KeyChar('w' | 'W') | InputEvent::ArrowUp => {
+                Some(DesktopCommand::StepTaskRail(VerticalDirection::Up))
+            }
+            InputEvent::KeyChar('s' | 'S') | InputEvent::ArrowDown => {
+                Some(DesktopCommand::StepTaskRail(VerticalDirection::Down))
+            }
+            InputEvent::Enter => Some(DesktopCommand::OpenPickedTask),
+            InputEvent::KeyChar('q' | 'Q') => Some(DesktopCommand::ClosePickedTask),
+            _ => self.origin.route(focus, event),
+        }
+    }
+}
+
+/// Immutable facade composing the default Badger OS [`InputRouter`] decorator stack:
+/// `TaskRailInputRouter -> SearchInputRouter -> GlobalNavRouter -> NullInputRouter`.
+#[derive(Clone, Copy, Debug)]
+pub struct DesktopInputRouter {
+    inner: TaskRailInputRouter<SearchInputRouter<GlobalNavRouter<NullInputRouter>>>,
+}
+
+impl DesktopInputRouter {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(visibility: SearchVisibility) -> Self {
+        Self {
+            inner: TaskRailInputRouter::new(SearchInputRouter::new(
+                GlobalNavRouter::new(NullInputRouter::new()),
+                visibility,
+            )),
+        }
+    }
+}
+
+impl InputRouter for DesktopInputRouter {
+    fn route(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
+        self.inner.route(focus, event)
+    }
 }
 
 /// Immutable telemetry displayed inside the floating top-left frosted status pill.
@@ -298,6 +586,7 @@ pub struct DesktopScene<'a> {
     query: &'a str,
     intent_open: bool,
     selected_proposal: usize,
+    selected_task: Option<usize>,
     nav_focus: NavFocus,
     theme: DesktopTheme,
     status_pill: StatusPillData<'a>,
@@ -324,11 +613,27 @@ impl<'a> DesktopScene<'a> {
             query,
             intent_open,
             selected_proposal,
+            selected_task: None,
             nav_focus,
             theme,
             status_pill,
             ui: None,
         }
+    }
+
+    /// Returns a copy binding the highlighted task index in the Active Tasks rail.
+    #[must_use]
+    pub const fn with_selected_task(self, idx: usize) -> Self {
+        Self {
+            selected_task: Some(idx),
+            ..self
+        }
+    }
+
+    /// Highlighted task index in the Active Tasks rail, if any.
+    #[must_use]
+    pub const fn selected_task(&self) -> Option<usize> {
+        self.selected_task
     }
 
     /// Returns a copy binding a task's declarative [`UiFrame`].
@@ -643,6 +948,143 @@ mod tests {
         assert_eq!(
             nav.step(right_app, NavDirection::Left),
             NavState::new(NavFocus::NavApp, Some(SplitSlot::Left))
+        );
+    }
+
+    #[test]
+    fn wrapping_list_nav_cycles_boundaries_and_delegates_interior() {
+        struct FkVertical(Option<usize>);
+        impl VerticalStep for FkVertical {
+            fn step(
+                &self,
+                _current: usize,
+                _direction: VerticalDirection,
+                _len: usize,
+            ) -> Option<usize> {
+                self.0
+            }
+        }
+
+        let nav = WrappingListNav::new(ClampedListNav::new());
+        assert_eq!(nav.step(0, VerticalDirection::Down, 3), Some(1));
+        assert_eq!(nav.step(1, VerticalDirection::Down, 3), Some(2));
+        assert_eq!(nav.step(2, VerticalDirection::Down, 3), Some(0));
+        assert_eq!(nav.step(0, VerticalDirection::Up, 3), Some(2));
+        assert_eq!(nav.step(2, VerticalDirection::Up, 3), Some(1));
+        assert_eq!(nav.step(1, VerticalDirection::Up, 3), Some(0));
+        assert_eq!(nav.step(0, VerticalDirection::Down, 0), None);
+
+        // Interior step delegates to wrapped origin.
+        let delegated = WrappingListNav::new(FkVertical(Some(99)));
+        assert_eq!(delegated.step(1, VerticalDirection::Down, 3), Some(99));
+        // Boundary step wraps without calling origin.
+        assert_eq!(delegated.step(2, VerticalDirection::Down, 3), Some(0));
+        assert_eq!(delegated.step(0, VerticalDirection::Up, 3), Some(2));
+    }
+
+    #[test]
+    fn task_rail_input_router_delegates_unhandled_events_to_origin() {
+        struct FkRouter(DesktopCommand);
+        impl InputRouter for FkRouter {
+            fn route(&self, _focus: NavFocus, _event: InputEvent) -> Option<DesktopCommand> {
+                Some(self.0)
+            }
+        }
+
+        let router = TaskRailInputRouter::new(FkRouter(DesktopCommand::JumpAttention));
+        // Handled locally in NavTasks without touching origin.
+        assert_eq!(
+            router.route(NavFocus::NavTasks, InputEvent::KeyChar('w')),
+            Some(DesktopCommand::StepTaskRail(VerticalDirection::Up))
+        );
+        // Non-rail key in NavTasks delegates to origin.
+        assert_eq!(
+            router.route(NavFocus::NavTasks, InputEvent::KeyChar('e')),
+            Some(DesktopCommand::JumpAttention)
+        );
+        // Any key outside NavTasks delegates to origin.
+        assert_eq!(
+            router.route(NavFocus::NavApp, InputEvent::KeyChar('w')),
+            Some(DesktopCommand::JumpAttention)
+        );
+    }
+
+    #[test]
+    fn desktop_input_router_decodes_task_rail_ws_enter_q_and_delegates_region_keys() {
+        let router = DesktopInputRouter::new(SearchVisibility::Closed);
+
+        assert_eq!(
+            router.route(NavFocus::NavTasks, InputEvent::KeyChar('w')),
+            Some(DesktopCommand::StepTaskRail(VerticalDirection::Up))
+        );
+        assert_eq!(
+            router.route(NavFocus::NavTasks, InputEvent::KeyChar('S')),
+            Some(DesktopCommand::StepTaskRail(VerticalDirection::Down))
+        );
+        assert_eq!(
+            router.route(NavFocus::NavTasks, InputEvent::ArrowUp),
+            Some(DesktopCommand::StepTaskRail(VerticalDirection::Up))
+        );
+        assert_eq!(
+            router.route(NavFocus::NavTasks, InputEvent::ArrowDown),
+            Some(DesktopCommand::StepTaskRail(VerticalDirection::Down))
+        );
+        assert_eq!(
+            router.route(NavFocus::NavTasks, InputEvent::Enter),
+            Some(DesktopCommand::OpenPickedTask)
+        );
+        assert_eq!(
+            router.route(NavFocus::NavTasks, InputEvent::KeyChar('q')),
+            Some(DesktopCommand::ClosePickedTask)
+        );
+        // Region stepping & global commands still delegate through to GlobalNavRouter.
+        assert_eq!(
+            router.route(NavFocus::NavTasks, InputEvent::KeyChar('a')),
+            Some(DesktopCommand::StepRegion(NavDirection::Left))
+        );
+        assert_eq!(
+            router.route(NavFocus::NavTasks, InputEvent::KeyChar('d')),
+            Some(DesktopCommand::StepRegion(NavDirection::Right))
+        );
+        assert_eq!(
+            router.route(NavFocus::NavTasks, InputEvent::CapsLockToggle),
+            Some(DesktopCommand::ToggleNavMode)
+        );
+        // In NavApp, 'w'/'s' are NOT hijacked by TaskRailInputRouter.
+        assert_eq!(
+            router.route(NavFocus::NavApp, InputEvent::KeyChar('w')),
+            None
+        );
+    }
+
+    #[test]
+    fn desktop_input_router_decodes_search_ws_and_typing() {
+        let open_router = DesktopInputRouter::new(SearchVisibility::Open);
+        assert_eq!(
+            open_router.route(NavFocus::NavSearch, InputEvent::KeyChar('s')),
+            Some(DesktopCommand::StepProposal(VerticalDirection::Down))
+        );
+        assert_eq!(
+            open_router.route(NavFocus::NavSearch, InputEvent::KeyChar('w')),
+            Some(DesktopCommand::StepProposal(VerticalDirection::Up))
+        );
+        assert_eq!(
+            open_router.route(NavFocus::Typing, InputEvent::KeyChar('w')),
+            Some(DesktopCommand::TypeSearchChar('w'))
+        );
+        assert_eq!(
+            open_router.route(NavFocus::Typing, InputEvent::CapsLockToggle),
+            Some(DesktopCommand::ToggleNavMode)
+        );
+
+        let closed_router = DesktopInputRouter::new(SearchVisibility::Closed);
+        assert_eq!(
+            closed_router.route(NavFocus::Typing, InputEvent::KeyChar(' ')),
+            Some(DesktopCommand::OpenSearch)
+        );
+        assert_eq!(
+            closed_router.route(NavFocus::Typing, InputEvent::KeyChar('w')),
+            None
         );
     }
 }

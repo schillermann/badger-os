@@ -332,6 +332,16 @@ impl<L: RenderLayer> RenderLayer for StatusRailLayer<L> {
                 let mut tile_y = rail_rect.y().saturating_add(32);
                 let tile_h = 56u32;
                 let focused_id = ws.focused_id();
+                let picked_idx = if nav_tasks {
+                    scene.selected_task()
+                } else {
+                    None
+                };
+                let badge_style = if scene.nav_focus().is_nav_mode() {
+                    NavBadgeStyle::Highlighted
+                } else {
+                    NavBadgeStyle::Muted
+                };
 
                 for (idx, task) in ws.tasks().enumerate() {
                     if tile_y >= rail_rect.bottom() {
@@ -343,16 +353,24 @@ impl<L: RenderLayer> RenderLayer for StatusRailLayer<L> {
                         rail_rect.width().saturating_sub(1),
                         tile_h,
                     );
+                    let tile = RailTile::new(tile_rect, task, idx, badge_style, theme);
                     let is_focused = focused_id == Some(task.id());
-                    paint_rail_tile(
-                        &mut clipped,
-                        tile_rect,
-                        task,
-                        idx,
-                        is_focused,
-                        scene.nav_focus().is_nav_mode(),
-                        theme,
-                    );
+                    let is_picked = picked_idx == Some(idx);
+                    match (is_focused, is_picked) {
+                        (true, true) => PickedRailBorder::new(
+                            FocusedRailStrip::new(tile, tile_rect, theme.accent),
+                            tile_rect,
+                            theme.accent,
+                        )
+                        .paint(&mut clipped),
+                        (true, false) => {
+                            FocusedRailStrip::new(tile, tile_rect, theme.accent).paint(&mut clipped)
+                        }
+                        (false, true) => {
+                            PickedRailBorder::new(tile, tile_rect, theme.accent).paint(&mut clipped)
+                        }
+                        (false, false) => tile.paint(&mut clipped),
+                    }
                     tile_y = tile_y.saturating_add(tile_h);
                 }
             }
@@ -1101,80 +1119,163 @@ impl CardPaint for TaskCard<'_> {
     }
 }
 
-fn paint_rail_tile<F: Framebuffer>(
-    fb: &mut F,
-    rect: Rect,
-    task: &TaskEntry,
-    idx: usize,
-    is_focused: bool,
-    nav_mode: bool,
-    theme: DesktopTheme,
-) {
-    let (bg, accent) = status_colors(task.status(), theme);
-    fb.fill_rect(rect, bg);
-    // 1px bottom divider between flush square tiles
-    fb.fill_rect(
-        Rect::new(rect.x(), rect.bottom().saturating_sub(1), rect.width(), 1),
-        theme.rail_border,
-    );
-    // 3px left accent strip when focused
-    if is_focused {
-        fb.fill_rect(
-            Rect::new(rect.x(), rect.y(), 3, rect.height()),
-            theme.accent,
-        );
-    }
+/// Visual emphasis of the `1`–`9` shortcut corner badge inside a rail tile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NavBadgeStyle {
+    Highlighted,
+    Muted,
+}
 
-    let font = BitmapFont::new();
-    // Top-left 1-9 corner index badge
-    if idx < 9 {
-        let badge_char = [b'1' + (idx as u8)];
-        let badge_str = core::str::from_utf8(&badge_char).unwrap_or("1");
-        let badge_color = if nav_mode {
-            theme.accent
-        } else {
-            theme.text_muted
-        };
+impl NavBadgeStyle {
+    const fn ink(self, theme: DesktopTheme) -> Color {
+        match self {
+            Self::Highlighted => theme.accent,
+            Self::Muted => theme.text_muted,
+        }
+    }
+}
+
+/// Immutable [`CardPaint`] object rendering one Active Tasks rail tile.
+#[derive(Clone, Copy)]
+struct RailTile<'a> {
+    rect: Rect,
+    task: &'a TaskEntry,
+    idx: usize,
+    badge: NavBadgeStyle,
+    theme: DesktopTheme,
+}
+
+impl<'a> RailTile<'a> {
+    const fn new(
+        rect: Rect,
+        task: &'a TaskEntry,
+        idx: usize,
+        badge: NavBadgeStyle,
+        theme: DesktopTheme,
+    ) -> Self {
+        Self {
+            rect,
+            task,
+            idx,
+            badge,
+            theme,
+        }
+    }
+}
+
+impl CardPaint for RailTile<'_> {
+    fn paint<F: Framebuffer>(&self, fb: &mut F) {
+        let (bg, accent) = status_colors(self.task.status(), self.theme);
+        fb.fill_rect(self.rect, bg);
+        // 1px bottom divider between flush square tiles
+        fb.fill_rect(
+            Rect::new(
+                self.rect.x(),
+                self.rect.bottom().saturating_sub(1),
+                self.rect.width(),
+                1,
+            ),
+            self.theme.rail_border,
+        );
+
+        let font = BitmapFont::new();
+        // Top-left 1-9 corner index badge
+        if self.idx < 9 {
+            let badge_char = [b'1' + (self.idx as u8)];
+            let badge_str = core::str::from_utf8(&badge_char).unwrap_or("1");
+            font.draw_text(
+                fb,
+                self.rect.x().saturating_add(6),
+                self.rect.y().saturating_add(6),
+                badge_str,
+                self.badge.ink(self.theme),
+                1,
+            );
+        }
+
         font.draw_text(
             fb,
-            rect.x().saturating_add(6),
-            rect.y().saturating_add(6),
-            badge_str,
-            badge_color,
+            self.rect.x().saturating_add(18),
+            self.rect.y().saturating_add(10),
+            self.task.title(),
+            self.theme.text,
             1,
         );
+
+        match self.task.status() {
+            TaskStatus::InProgress { done, total } => {
+                draw_progress_dots(
+                    fb,
+                    self.rect.x().saturating_add(20),
+                    self.rect.y().saturating_add(34),
+                    done,
+                    total,
+                    self.theme.accent,
+                    self.theme.dot_empty,
+                );
+            }
+            _ => {
+                fill_circle(
+                    fb,
+                    self.rect.x().saturating_add(20),
+                    self.rect.y().saturating_add(34),
+                    3,
+                    accent,
+                );
+            }
+        }
     }
+}
 
-    font.draw_text(
-        fb,
-        rect.x().saturating_add(18),
-        rect.y().saturating_add(10),
-        task.title(),
-        theme.text,
-        1,
-    );
+/// [`CardPaint`] decorator painting a 3px left accent strip on the focused rail tile.
+#[derive(Clone, Copy)]
+struct FocusedRailStrip<C> {
+    origin: C,
+    rect: Rect,
+    color: Color,
+}
 
-    match task.status() {
-        TaskStatus::InProgress { done, total } => {
-            draw_progress_dots(
-                fb,
-                rect.x().saturating_add(20),
-                rect.y().saturating_add(34),
-                done,
-                total,
-                theme.accent,
-                theme.dot_empty,
-            );
+impl<C> FocusedRailStrip<C> {
+    const fn new(origin: C, rect: Rect, color: Color) -> Self {
+        Self {
+            origin,
+            rect,
+            color,
         }
-        _ => {
-            fill_circle(
-                fb,
-                rect.x().saturating_add(20),
-                rect.y().saturating_add(34),
-                3,
-                accent,
-            );
+    }
+}
+
+impl<C: CardPaint> CardPaint for FocusedRailStrip<C> {
+    fn paint<F: Framebuffer>(&self, fb: &mut F) {
+        self.origin.paint(fb);
+        fb.fill_rect(
+            Rect::new(self.rect.x(), self.rect.y(), 3, self.rect.height()),
+            self.color,
+        );
+    }
+}
+
+/// [`CardPaint`] decorator composing a crisp 2px sharp accent ring around a picked rail tile.
+#[derive(Clone, Copy)]
+struct PickedRailBorder<C> {
+    inner: SharpBorderedCard<SharpBorderedCard<C>>,
+}
+
+impl<C> PickedRailBorder<C> {
+    const fn new(origin: C, rect: Rect, color: Color) -> Self {
+        Self {
+            inner: SharpBorderedCard::new(
+                SharpBorderedCard::new(origin, rect.inset(1), color),
+                rect,
+                color,
+            ),
         }
+    }
+}
+
+impl<C: CardPaint> CardPaint for PickedRailBorder<C> {
+    fn paint<F: Framebuffer>(&self, fb: &mut F) {
+        self.inner.paint(fb);
     }
 }
 
@@ -1534,5 +1635,64 @@ mod tests {
         assert_eq!(fb.get_pixel(rect.x(), rect.bottom() - 1), expected);
         assert_eq!(fb.get_pixel(rect.right() - 1, rect.bottom() - 1), expected);
         assert_eq!(fb.get_pixel(rect.x() + 1, rect.y() + 1), bg);
+    }
+
+    #[test]
+    fn nav_tasks_highlights_picked_rail_tile_with_sharp_accent_border() {
+        use crate::surface::fnv1a_pixels;
+        use badger_intent::ProposalList;
+
+        let mut ws = Workspace::new();
+        ws.open_task(TaskKind::Note, "First Task", "Body", TaskStatus::Idle, true)
+            .unwrap();
+        ws.open_task(
+            TaskKind::BackgroundJob,
+            "Second Task",
+            "Body",
+            TaskStatus::PendingInput,
+            false,
+        )
+        .unwrap();
+
+        let theme = DesktopTheme::for_mode(ThemeMode::Light);
+        let pill = StatusPillData::new("10:00", "WED 09 DEC", true, 100);
+        let compositor = DesktopCompositor::new();
+
+        let mut buf = [0u32; 320 * 240];
+        let scene0 = DesktopScene::new(
+            &ws,
+            ProposalList::empty(),
+            "",
+            false,
+            0,
+            NavFocus::NavTasks,
+            theme,
+            pill,
+        )
+        .with_selected_task(0);
+        let (rail, pixel0) = {
+            let mut fb = SliceFramebuffer::new(&mut buf, 320, 240).unwrap();
+            let report = compositor.render(&scene0, &mut fb);
+            let rail = report.metrics.rail.unwrap();
+            let pixel = fb.get_pixel(rail.right() - 1, rail.y() + 32 + 56);
+            (rail, pixel)
+        };
+        let hash0 = fnv1a_pixels(&buf);
+
+        let scene1 = scene0.with_selected_task(1);
+        let pixel1 = {
+            let mut fb = SliceFramebuffer::new(&mut buf, 320, 240).unwrap();
+            let _ = compositor.render(&scene1, &mut fb);
+            fb.get_pixel(rail.right() - 1, rail.y() + 32 + 56)
+        };
+        let hash1 = fnv1a_pixels(&buf);
+
+        // Second tile top-right corner is accent-bordered when picked (index 1), not when index 0.
+        assert_eq!(pixel1, theme.accent);
+        assert_ne!(pixel0, theme.accent);
+        assert_ne!(
+            hash0, hash1,
+            "picking a different rail tile must update pixels"
+        );
     }
 }
