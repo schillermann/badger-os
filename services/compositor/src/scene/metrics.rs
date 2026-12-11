@@ -1,6 +1,7 @@
 //! Pure deterministic layout geometry and pointer/touch hit-testing for any framebuffer size,
 //! decomposed into cohesive encapsulated value objects ([`StageGeometry`], [`PillGeometry`],
-//! [`OverlayGeometry`], and [`DesktopLayoutMetrics`]).
+//! [`TopBarGeometry`], [`OverlayGeometry`], and [`DesktopLayoutMetrics`]) and composable
+//! [`TopBarLayout`] decorators ([`StackedTopBar`], [`ResponsiveTopBar`]).
 
 use badger_workspace::{RailMode, Workspace, WorkspaceLayout};
 
@@ -120,6 +121,187 @@ impl PillGeometry {
     }
 }
 
+/// Immutable top-left frosted status pill placement derived from a desktop `canvas`.
+#[derive(Clone, Copy, Debug)]
+struct TopLeftPill {
+    canvas: Rect,
+}
+
+impl TopLeftPill {
+    const fn new(canvas: Rect) -> Self {
+        Self { canvas }
+    }
+
+    fn geometry(self) -> Option<PillGeometry> {
+        let pill_w = 248u32.min(self.canvas.width().saturating_sub(24));
+        if pill_w < 80 || self.canvas.height() < 80 {
+            return None;
+        }
+        let bounds = Rect::new(16, 12, pill_w, 30);
+        let (settings_btn, power_btn) = if bounds.width() >= 140 {
+            let btn_y = bounds.y().saturating_add(3);
+            let btn_h = bounds.height().saturating_sub(6);
+            (
+                Some(Rect::new(bounds.right().saturating_sub(48), btn_y, 22, btn_h)),
+                Some(Rect::new(bounds.right().saturating_sub(24), btn_y, 22, btn_h)),
+            )
+        } else {
+            (None, None)
+        };
+        Some(PillGeometry::new(bounds, settings_btn, power_btn))
+    }
+}
+
+/// Encapsulated desktop top-bar geometry combining the optional status pill, the always-visible
+/// persistent search bar above workspace apps, the resulting stage `content_top`, and whether
+/// narrow-viewport stacking is active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TopBarGeometry {
+    pill: Option<PillGeometry>,
+    search_bar: Rect,
+    content_top: u32,
+    stacked: bool,
+}
+
+impl TopBarGeometry {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(
+        pill: Option<PillGeometry>,
+        search_bar: Rect,
+        content_top: u32,
+        stacked: bool,
+    ) -> Self {
+        Self {
+            pill,
+            search_bar,
+            content_top,
+            stacked,
+        }
+    }
+
+    /// Optional status pill geometry (`None` on tiny viewports).
+    #[must_use]
+    pub const fn pill(self) -> Option<PillGeometry> {
+        self.pill
+    }
+
+    /// Always-visible persistent Intent Search bar positioned above the workspace apps.
+    #[must_use]
+    pub const fn search_bar(self) -> Rect {
+        self.search_bar
+    }
+
+    /// Top Y coordinate where workspace app cards begin cleanly below the top bar.
+    #[must_use]
+    pub const fn content_top(self) -> u32 {
+        self.content_top
+    }
+
+    /// Returns `true` when narrow viewport width forced the status pill above the search bar.
+    #[must_use]
+    pub const fn is_stacked(self) -> bool {
+        self.stacked
+    }
+
+    /// Hit-tests pointer `(x, y)` against the status pill and persistent search bar.
+    #[must_use]
+    pub const fn hit_region(self, x: u32, y: u32) -> Option<HitRegion> {
+        if let Some(pill) = self.pill {
+            if let Some(hit) = pill.hit_region(x, y) {
+                return Some(hit);
+            }
+        }
+        if self.search_bar.contains(x, y) {
+            Some(HitRegion::SearchBar)
+        } else {
+            None
+        }
+    }
+}
+
+/// Minimal 1-method contract resolving the top bar (`status pill` + persistent `search bar`) for
+/// a given desktop `canvas`.
+pub trait TopBarLayout {
+    /// Computes the immutable [`TopBarGeometry`] for `canvas`.
+    #[must_use]
+    fn resolve(&self, canvas: Rect) -> TopBarGeometry;
+}
+
+/// Base [`TopBarLayout`] stacking the top-left status pill cleanly above the centered persistent
+/// search bar (used whenever horizontal width cannot symmetrically host both side-by-side).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StackedTopBar;
+
+impl StackedTopBar {
+    /// Maximum width of the centered persistent search bar.
+    pub const MAX_SEARCH_WIDTH: u32 = 460;
+
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl TopBarLayout for StackedTopBar {
+    fn resolve(&self, canvas: Rect) -> TopBarGeometry {
+        let pill = TopLeftPill::new(canvas).geometry();
+        let side_pad = (canvas.width() / 18).clamp(12, 32);
+        let content_w = canvas.width().saturating_sub(side_pad.saturating_mul(2));
+        let search_w = content_w.min(Self::MAX_SEARCH_WIDTH);
+        let search_x = side_pad.saturating_add(content_w.saturating_sub(search_w) / 2);
+        let search_y = match pill {
+            Some(p) => p.bounds().bottom().saturating_add(6),
+            None => 12,
+        };
+        let search_h = 26u32.min(canvas.height().saturating_sub(search_y));
+        let search_bar = Rect::new(search_x, search_y, search_w, search_h);
+        let content_top = search_bar.bottom().saturating_add(10);
+        TopBarGeometry::new(pill, search_bar, content_top, true)
+    }
+}
+
+/// [`TopBarLayout`] decorator promoting the stacked [`TopBarGeometry`] from `origin` into a
+/// single side-by-side row (status pill on the left, persistent search bar **symmetrically
+/// centered**) whenever `canvas` is wide enough.
+#[derive(Clone, Copy, Debug)]
+pub struct ResponsiveTopBar<L> {
+    origin: L,
+}
+
+impl<L> ResponsiveTopBar<L> {
+    /// Minimum centered search bar width required to keep status pill and search bar side-by-side.
+    pub const MIN_CENTERED_SEARCH_WIDTH: u32 = 280;
+    /// Horizontal breathing gap between the status pill and the centered search bar.
+    pub const HORIZONTAL_GAP: u32 = 12;
+
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: L) -> Self {
+        Self { origin }
+    }
+}
+
+impl<L: TopBarLayout> TopBarLayout for ResponsiveTopBar<L> {
+    fn resolve(&self, canvas: Rect) -> TopBarGeometry {
+        let stacked = self.origin.resolve(canvas);
+        let Some(pill) = stacked.pill() else {
+            return stacked;
+        };
+        let left_reserve = pill.bounds().right().saturating_add(Self::HORIZONTAL_GAP);
+        let symmetric_available = canvas.width().saturating_sub(left_reserve.saturating_mul(2));
+        if symmetric_available < Self::MIN_CENTERED_SEARCH_WIDTH {
+            return stacked;
+        }
+        let search_w = symmetric_available.min(StackedTopBar::MAX_SEARCH_WIDTH);
+        let search_x = canvas.width().saturating_sub(search_w) / 2;
+        let search_bar = Rect::new(search_x, pill.bounds().y(), search_w, pill.bounds().height());
+        let content_top = pill.bounds().bottom().saturating_add(12);
+        TopBarGeometry::new(Some(pill), search_bar, content_top, false)
+    }
+}
+
 /// Encapsulated overlay geometry (in-place Intent Search panel, centered Power modal, bottom bar).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OverlayGeometry {
@@ -210,7 +392,9 @@ pub enum HitRegion {
     PowerButton,
     /// Floating top-left status pill.
     StatusPill,
-    /// In-place Intent Search overlay panel.
+    /// Persistent Intent Search bar above workspace apps.
+    SearchBar,
+    /// In-place Intent Search proposals dropdown panel.
     IntentPanel,
     /// Right-side Live Task Status Rail.
     Rail,
@@ -230,7 +414,7 @@ pub enum HitRegion {
 pub struct DesktopLayoutMetrics {
     screen: Rect,
     stage: StageGeometry,
-    pill: Option<PillGeometry>,
+    top_bar: Option<TopBarGeometry>,
     overlays: OverlayGeometry,
 }
 
@@ -240,13 +424,13 @@ impl DesktopLayoutMetrics {
     pub const fn new(
         screen: Rect,
         stage: StageGeometry,
-        pill: Option<PillGeometry>,
+        top_bar: Option<TopBarGeometry>,
         overlays: OverlayGeometry,
     ) -> Self {
         Self {
             screen,
             stage,
-            pill,
+            top_bar,
             overlays,
         }
     }
@@ -263,10 +447,28 @@ impl DesktopLayoutMetrics {
         self.stage
     }
 
-    /// Floating top-left status pill geometry (`None` in Fullscreen).
+    /// Responsive top-bar geometry (`None` in Fullscreen).
+    #[must_use]
+    pub const fn top_bar(&self) -> Option<TopBarGeometry> {
+        self.top_bar
+    }
+
+    /// Floating status pill geometry (`None` in Fullscreen or on tiny viewports).
     #[must_use]
     pub const fn pill(&self) -> Option<PillGeometry> {
-        self.pill
+        match self.top_bar {
+            Some(bar) => bar.pill(),
+            None => None,
+        }
+    }
+
+    /// Always-visible persistent Intent Search bar above workspace apps (`None` in Fullscreen).
+    #[must_use]
+    pub const fn search_bar(&self) -> Option<Rect> {
+        match self.top_bar {
+            Some(bar) => Some(bar.search_bar()),
+            None => None,
+        }
     }
 
     /// Overlay geometry (Intent panel, Power modal, command bar).
@@ -294,8 +496,8 @@ impl DesktopLayoutMetrics {
         if intent_open && self.overlays.intent_panel().contains(x, y) {
             return HitRegion::IntentPanel;
         }
-        if let Some(pill) = self.pill {
-            if let Some(hit) = pill.hit_region(x, y) {
+        if let Some(top_bar) = self.top_bar {
+            if let Some(hit) = top_bar.hit_region(x, y) {
                 return hit;
             }
         }
@@ -359,23 +561,7 @@ impl DesktopLayoutMetrics {
             None
         };
 
-        let pill_w = 248u32.min(canvas_w.saturating_sub(24));
-        let pill = if pill_w >= 80 && height >= 80 {
-            let bounds = Rect::new(16, 12, pill_w, 30);
-            let (settings_btn, power_btn) = if bounds.width() >= 140 {
-                let btn_y = bounds.y().saturating_add(3);
-                let btn_h = bounds.height().saturating_sub(6);
-                (
-                    Some(Rect::new(bounds.right().saturating_sub(48), btn_y, 22, btn_h)),
-                    Some(Rect::new(bounds.right().saturating_sub(24), btn_y, 22, btn_h)),
-                )
-            } else {
-                (None, None)
-            };
-            Some(PillGeometry::new(bounds, settings_btn, power_btn))
-        } else {
-            None
-        };
+        let top_bar = ResponsiveTopBar::new(StackedTopBar::new()).resolve(canvas);
 
         let cmd_h = if height >= 160 { 24 } else { 0 };
         let command_bar = if cmd_h > 0 {
@@ -384,7 +570,7 @@ impl DesktopLayoutMetrics {
             None
         };
 
-        let top_pad = 54u32.min(height / 4);
+        let top_pad = top_bar.content_top().min(height.saturating_sub(cmd_h));
         let bottom_pad = cmd_h.saturating_add(14);
         let side_pad = (canvas_w / 18).clamp(12, 32);
         let content_w = canvas_w.saturating_sub(side_pad.saturating_mul(2));
@@ -406,15 +592,15 @@ impl DesktopLayoutMetrics {
             _ => (Rect::new(side_pad, top_pad, content_w, content_h), None),
         };
 
-        let intent_w = content_w.min(460);
-        let intent_x = side_pad.saturating_add(content_w.saturating_sub(intent_w) / 2);
-        let intent_h = 148u32.min(content_h);
-        let intent_panel = Rect::new(intent_x, top_pad, intent_w, intent_h);
+        let search_bar = top_bar.search_bar();
+        let intent_y = search_bar.bottom().saturating_add(4);
+        let intent_h = 124u32.min(height.saturating_sub(intent_y.saturating_add(bottom_pad)));
+        let intent_panel = Rect::new(search_bar.x(), intent_y, search_bar.width(), intent_h);
 
         Self::new(
             screen,
             StageGeometry::new(canvas, primary_card, split_right_card, rail),
-            pill,
+            Some(top_bar),
             OverlayGeometry::new(intent_panel, power_modal, command_bar),
         )
     }

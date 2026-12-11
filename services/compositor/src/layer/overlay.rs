@@ -1,4 +1,6 @@
-//! In-place Central Intent Surface overlay and centered, focus-locked Trusted-Path Power modal.
+//! Always-visible persistent Central Intent Search bar ([`SearchBarLayer`]), in-place ranked
+//! proposals dropdown ([`IntentOverlayLayer`]), and centered, focus-locked Trusted-Path Power
+//! modal ([`PowerModalLayer`]).
 
 use super::cards::{FilledBox, SharpBordered};
 use super::RenderLayer;
@@ -7,21 +9,126 @@ use crate::scene::{DesktopLayoutMetrics, DesktopScene, NavFocus, PowerAction, Po
 use crate::surface::{ClippedFramebuffer, Color, Drawable, Framebuffer, Rect};
 use crate::theme::DesktopTheme;
 
-/// Immutable [`Drawable`] painting the non-dimming in-place Central Intent Surface and ranked
-/// proposals inside `panel`.
+/// Immutable [`Drawable`] painting a rounded query/placeholder input box inside `rect`.
 #[derive(Clone, Copy)]
-struct IntentOverlayCard<'a> {
-    panel: Rect,
+struct SearchPromptBox<'a> {
+    rect: Rect,
+    radius: u32,
+    bg: Color,
+    border: Option<Color>,
     scene: &'a DesktopScene<'a>,
 }
 
-impl<'a> IntentOverlayCard<'a> {
-    const fn new(panel: Rect, scene: &'a DesktopScene<'a>) -> Self {
-        Self { panel, scene }
+impl<'a> SearchPromptBox<'a> {
+    const fn new(
+        rect: Rect,
+        radius: u32,
+        bg: Color,
+        border: Option<Color>,
+        scene: &'a DesktopScene<'a>,
+    ) -> Self {
+        Self {
+            rect,
+            radius,
+            bg,
+            border,
+            scene,
+        }
     }
 }
 
-impl Drawable for IntentOverlayCard<'_> {
+impl Drawable for SearchPromptBox<'_> {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        let intent = self.scene.intent();
+        let theme = self.scene.theme();
+        RoundedBox::new(self.rect, self.radius, self.bg).draw(fb);
+        if let Some(outline) = self.border {
+            RoundedOutline::new(self.rect, self.radius, outline).draw(fb);
+        }
+        let mut clipped = ClippedFramebuffer::new(fb, self.rect.inset(2));
+        let (prompt, color) = if intent.query().is_empty() {
+            ("WHAT WOULD YOU LIKE TO DO?", theme.text_muted)
+        } else {
+            (intent.query(), theme.text)
+        };
+        let text_y = self
+            .rect
+            .y()
+            .saturating_add(self.rect.height().saturating_sub(7) / 2);
+        BitmapFont::new().draw_text(
+            &mut clipped,
+            self.rect.x().saturating_add(10),
+            text_y,
+            prompt,
+            color,
+            1,
+        );
+    }
+}
+
+/// [`RenderLayer`] decorator painting the always-visible persistent Intent Search bar cleanly
+/// above workspace apps (side-by-side with the status pill on wide displays, stacked below it on
+/// narrow displays, hidden in Fullscreen).
+#[derive(Clone, Copy, Debug)]
+pub struct SearchBarLayer<L> {
+    origin: L,
+}
+
+impl<L> SearchBarLayer<L> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: L) -> Self {
+        Self { origin }
+    }
+}
+
+impl<L: RenderLayer> RenderLayer for SearchBarLayer<L> {
+    fn paint<F: Framebuffer>(
+        &self,
+        scene: &DesktopScene<'_>,
+        metrics: &DesktopLayoutMetrics,
+        fb: &mut F,
+    ) {
+        self.origin.paint(scene, metrics, fb);
+        if let Some(bar) = metrics.search_bar() {
+            let theme = scene.theme();
+            let active =
+                scene.chrome().nav_focus() == NavFocus::NavSearch || scene.intent().is_open();
+            let bg = if active {
+                theme.card_bg
+            } else {
+                theme.pill_bg
+            };
+            let border = if active {
+                theme.accent
+            } else {
+                theme.pill_border
+            };
+            SearchPromptBox::new(bar, 10, bg, Some(border), scene).draw(fb);
+        }
+    }
+}
+
+/// Immutable [`Drawable`] painting the non-dimming Central Intent proposals card inside `panel`
+/// starting at `list_top`.
+#[derive(Clone, Copy)]
+struct IntentProposalsCard<'a> {
+    panel: Rect,
+    list_top: u32,
+    scene: &'a DesktopScene<'a>,
+}
+
+impl<'a> IntentProposalsCard<'a> {
+    const fn new(panel: Rect, list_top: u32, scene: &'a DesktopScene<'a>) -> Self {
+        Self {
+            panel,
+            list_top,
+            scene,
+        }
+    }
+}
+
+impl Drawable for IntentProposalsCard<'_> {
     fn draw<F: Framebuffer>(&self, fb: &mut F) {
         let intent = self.scene.intent();
         let theme = self.scene.theme();
@@ -36,33 +143,7 @@ impl Drawable for IntentOverlayCard<'_> {
         RoundedOutline::new(self.panel, 12, border).draw(fb);
 
         let mut clipped = ClippedFramebuffer::new(fb, self.panel.inset(2));
-        let input_rect = Rect::new(
-            self.panel.x().saturating_add(10),
-            self.panel.y().saturating_add(10),
-            self.panel.width().saturating_sub(20),
-            24,
-        );
-        RoundedBox::new(input_rect, 6, theme.card_subtle_bg).draw(&mut clipped);
-        let prompt = if intent.query().is_empty() {
-            "WHAT WOULD YOU LIKE TO DO?"
-        } else {
-            intent.query()
-        };
-        let prompt_color = if intent.query().is_empty() {
-            theme.text_muted
-        } else {
-            theme.text
-        };
-        font.draw_text(
-            &mut clipped,
-            input_rect.x().saturating_add(8),
-            input_rect.y().saturating_add(8),
-            prompt,
-            prompt_color,
-            1,
-        );
-
-        let mut row_y = input_rect.bottom().saturating_add(8);
+        let mut row_y = self.list_top;
         let row_h = 24u32;
         for (idx, item) in intent.proposals().iter().enumerate() {
             if row_y.saturating_add(row_h) > self.panel.bottom().saturating_sub(6) {
@@ -91,8 +172,48 @@ impl Drawable for IntentOverlayCard<'_> {
     }
 }
 
-/// [`RenderLayer`] decorator painting the non-dimming in-place Central Intent Surface and live
-/// ranked proposals (including `Switch to: …` open tasks).
+/// [`Drawable`] decorator overlaying an embedded [`SearchPromptBox`] at the top of `origin`
+/// (used in Fullscreen where the persistent top bar is hidden).
+#[derive(Clone, Copy)]
+struct WithEmbeddedSearchPrompt<'a, D> {
+    origin: D,
+    panel: Rect,
+    scene: &'a DesktopScene<'a>,
+}
+
+impl<'a, D> WithEmbeddedSearchPrompt<'a, D> {
+    const fn new(origin: D, panel: Rect, scene: &'a DesktopScene<'a>) -> Self {
+        Self {
+            origin,
+            panel,
+            scene,
+        }
+    }
+}
+
+impl<D: Drawable> Drawable for WithEmbeddedSearchPrompt<'_, D> {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        self.origin.draw(fb);
+        let input_rect = Rect::new(
+            self.panel.x().saturating_add(10),
+            self.panel.y().saturating_add(10),
+            self.panel.width().saturating_sub(20),
+            24,
+        );
+        let mut clipped = ClippedFramebuffer::new(fb, self.panel.inset(2));
+        SearchPromptBox::new(
+            input_rect,
+            6,
+            self.scene.theme().card_subtle_bg,
+            None,
+            self.scene,
+        )
+        .draw(&mut clipped);
+    }
+}
+
+/// [`RenderLayer`] decorator painting the non-dimming in-place Central Intent Surface proposals
+/// dropdown (including `Switch to: …` open tasks).
 #[derive(Clone, Copy, Debug)]
 pub struct IntentOverlayLayer<L> {
     origin: L,
@@ -114,8 +235,20 @@ impl<L: RenderLayer> RenderLayer for IntentOverlayLayer<L> {
         fb: &mut F,
     ) {
         self.origin.paint(scene, metrics, fb);
-        if scene.intent().is_open() {
-            IntentOverlayCard::new(metrics.overlays().intent_panel(), scene).draw(fb);
+        if !scene.intent().is_open() {
+            return;
+        }
+        let panel = metrics.overlays().intent_panel();
+        if metrics.search_bar().is_some() {
+            IntentProposalsCard::new(panel, panel.y().saturating_add(8), scene).draw(fb);
+        } else {
+            let list_top = panel.y().saturating_add(42);
+            WithEmbeddedSearchPrompt::new(
+                IntentProposalsCard::new(panel, list_top, scene),
+                panel,
+                scene,
+            )
+            .draw(fb);
         }
     }
 }

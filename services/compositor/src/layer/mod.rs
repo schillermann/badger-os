@@ -7,7 +7,7 @@ pub mod pill;
 pub mod rail;
 
 pub use cards::{CardBody, UiTreeLayer, WorkspaceCardsLayer};
-pub use overlay::{IntentOverlayLayer, PowerModalLayer};
+pub use overlay::{IntentOverlayLayer, PowerModalLayer, SearchBarLayer};
 pub use pill::StatusPillLayer;
 pub use rail::{PeekingRailLayer, StatusRailLayer};
 
@@ -161,9 +161,11 @@ impl RenderReport {
 type FullDesktopPipeline = PowerModalLayer<
     CommandBarLayer<
         IntentOverlayLayer<
-            StatusPillLayer<
-                PeekingRailLayer<
-                    StatusRailLayer<UiTreeLayer<WorkspaceCardsLayer<GradientCanvasLayer>>>,
+            SearchBarLayer<
+                StatusPillLayer<
+                    PeekingRailLayer<
+                        StatusRailLayer<UiTreeLayer<WorkspaceCardsLayer<GradientCanvasLayer>>>,
+                    >,
                 >,
             >,
         >,
@@ -182,8 +184,10 @@ impl DesktopCompositor {
     pub const fn new() -> Self {
         Self {
             pipeline: PowerModalLayer::new(CommandBarLayer::new(IntentOverlayLayer::new(
-                StatusPillLayer::new(PeekingRailLayer::new(StatusRailLayer::new(
-                    UiTreeLayer::new(WorkspaceCardsLayer::new(GradientCanvasLayer::new())),
+                SearchBarLayer::new(StatusPillLayer::new(PeekingRailLayer::new(
+                    StatusRailLayer::new(UiTreeLayer::new(WorkspaceCardsLayer::new(
+                        GradientCanvasLayer::new(),
+                    ))),
                 ))),
             ))),
         }

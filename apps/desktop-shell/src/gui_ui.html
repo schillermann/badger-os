@@ -103,19 +103,47 @@
     flex: 1;
     min-width: 0;
     position: relative;
+    container-type: inline-size;
     display: flex;
     flex-direction: column;
     align-items: center;
-    padding: 66px 38px 54px 38px;
-    gap: 18px;
+    padding: 16px 38px 54px 38px;
+    gap: 16px;
     transition: padding 180ms ease, gap 180ms ease;
   }
 
-  /* Floating Top-Left Status Pill (faithful to desktop-conzept.jpeg) */
+  /* Responsive Top Bar: side-by-side (Status left + Search symmetrically centered) when wide,
+     stacked (Status top-left above centered Search) when narrow */
+  .top-bar {
+    width: 100%;
+    display: grid;
+    grid-template-columns: 1fr minmax(420px, 720px) 1fr;
+    align-items: center;
+    gap: 16px;
+    z-index: 10;
+  }
+  .top-bar .status-pill {
+    grid-column: 1;
+    justify-self: start;
+  }
+  .top-bar .search-bar-shell {
+    grid-column: 2;
+    justify-self: center;
+  }
+  @container (max-width: 1040px) {
+    .top-bar {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 12px;
+    }
+    .top-bar .status-pill {
+      align-self: flex-start;
+    }
+  }
+
+  /* Frosted Status Pill (faithful to desktop-conzept.jpeg) */
   .status-pill {
-    position: absolute;
-    top: 16px;
-    left: 20px;
     display: inline-flex;
     align-items: center;
     gap: 10px;
@@ -127,7 +155,8 @@
     box-shadow: var(--shadow-pill);
     font-size: 12.5px;
     color: var(--text);
-    z-index: 10;
+    white-space: nowrap;
+    flex-shrink: 0;
   }
   .clock {
     font-weight: 600;
@@ -323,8 +352,7 @@
     padding: 0;
     gap: 0;
   }
-  .desktop.fullscreen .status-pill,
-  .desktop.fullscreen .search-bar-shell,
+  .desktop.fullscreen .top-bar,
   .desktop.fullscreen .bottom-hints,
   .desktop.fullscreen .home-header,
   .desktop.fullscreen .quick-grid {
@@ -1021,35 +1049,37 @@
 <body>
 <div class="desktop" id="desktop">
   <section class="canvas">
-    <!-- Floating Top-Left Status Pill (calm, minimal — matching desktop-conzept.jpeg) -->
-    <div class="status-pill" id="status-pill">
-      <span class="clock" id="clock">09:47</span>
-      <span class="date" id="date">DEC 05<br>SAT</span>
-      <span class="pill-icons" title="Badger OS Network Policy: Offline by Default · LAN & Internet Isolated">
-        <!-- Wi-Fi SVG -->
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg>
-        <!-- Battery SVG -->
-        <svg width="16" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="7" width="16" height="10" rx="2"/><line x1="22" y1="11" x2="22" y2="13"/><rect x="4.5" y="9.5" width="9" height="5" rx="1" fill="currentColor" stroke="none"/></svg>
-      </span>
-      <span class="pill-sep"></span>
-      <button class="gear-btn" id="settings-btn" onclick="openSettings()" title="System Settings (Ctrl+,)">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-      </button>
+    <!-- Responsive Top Bar: Status Pill + Persistent Search Bar above workspace apps -->
+    <div class="top-bar" id="top-bar">
+      <div class="status-pill" id="status-pill">
+        <span class="clock" id="clock">09:47</span>
+        <span class="date" id="date">DEC 05<br>SAT</span>
+        <span class="pill-icons" title="Badger OS Network Policy: Offline by Default · LAN & Internet Isolated">
+          <!-- Wi-Fi SVG -->
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg>
+          <!-- Battery SVG -->
+          <svg width="16" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="7" width="16" height="10" rx="2"/><line x1="22" y1="11" x2="22" y2="13"/><rect x="4.5" y="9.5" width="9" height="5" rx="1" fill="currentColor" stroke="none"/></svg>
+        </span>
+        <span class="pill-sep"></span>
+        <button class="gear-btn" id="settings-btn" onclick="openSettings()" title="System Settings (Ctrl+,)">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        </button>
+      </div>
+
+      <!-- Persistent Search Bar cleanly ABOVE the active app (zero dimming overlay) -->
+      <div class="search-bar-shell" id="search-bar-shell">
+        <span class="search-icon">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        </span>
+        <input id="intent-input" class="intent-input" type="text" autocomplete="off"
+               placeholder="What would you like to do? (e.g. 'neue tabelle erstellen', '42 * 13', 'Rezept Pfannkuchen')">
+      </div>
     </div>
 
     <!-- Calm Home Greeting (shown only when no tasks are open) -->
     <div class="home-header hidden-el" id="home-header">
       <div class="home-title">What would you like to do?</div>
       <div class="home-sub">Type any task, calculation, or question — Badger OS handles the rest locally.</div>
-    </div>
-
-    <!-- Persistent Search Bar cleanly ABOVE the active app (zero dimming overlay) -->
-    <div class="search-bar-shell" id="search-bar-shell">
-      <span class="search-icon">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-      </span>
-      <input id="intent-input" class="intent-input" type="text" autocomplete="off"
-             placeholder="What would you like to do? (e.g. 'neue tabelle erstellen', '42 * 13', 'Rezept Pfannkuchen')">
     </div>
 
     <!-- In-Place Intent Suggestions (shown INSTEAD of the app card while searching) -->
@@ -1289,7 +1319,7 @@ async function openTaskFromRail(taskId) {
   focusActiveTaskCard();
 }
 
-async function focusStatusNav() {
+async function focusStatusNav(entryEdge = 'first') {
   railNavFocused = false;
   statusNavFocused = true;
   if (state && state.intent_open) {
@@ -1297,7 +1327,8 @@ async function focusStatusNav() {
   }
   const btns = statusPillButtons();
   if (btns.length > 0) {
-    btns[0].focus();
+    const idx = entryEdge === 'last' ? btns.length - 1 : 0;
+    btns[idx].focus();
   }
   updateNavUI();
 }
@@ -1359,7 +1390,7 @@ function cycleNavRegion(dir) {
   }
   const idx = Math.max(0, regions.indexOf(cur));
   const next = regions[(idx + dir + regions.length) % regions.length];
-  if (next === 'status') focusStatusNav();
+  if (next === 'status') focusStatusNav(dir < 0 ? 'last' : 'first');
   else if (next === 'search') focusSearchNav();
   else if (next === 'app-left') focusAppNav('left');
   else if (next === 'app-right') focusAppNav('right');
@@ -2135,8 +2166,7 @@ function updateNavUI() {
     if (ctx === 'status') {
       commandBarEl.innerHTML = `
         <span class="cmd-pill-label">NAV · Status</span>
-        <span><kbd>A</kbd>/<kbd>D</kbd> Area</span>
-        <span><kbd>W</kbd>/<kbd>S</kbd> Item</span>
+        <span><kbd>A</kbd>/<kbd>D</kbd> Pick / Area</span>
         <span><kbd>Enter</kbd> Open</span>
         <span><kbd>,</kbd> Settings</span>
         <span><kbd>CapsLock</kbd> Exit</span>
@@ -2362,30 +2392,30 @@ window.addEventListener('keydown', (e) => {
 
   // Unified Navigation / Command Mode (active after 1x CapsLock)
   if (navMode) {
-    // 0) Top-Left Status Pill (System Settings)
+    // 0) Top-Left Status Pill (horizontal A/D edge-overflow across triggers)
     if (ctx === 'status') {
       if (e.code === 'Space' && e.repeat) { e.preventDefault(); return; }
       e.preventDefault();
       if (k === 'escape') { setNavMode(false); return; }
-      if (k === 'a') { cycleNavRegion(-1); return; }
-      if (k === 'd') { cycleNavRegion(1); return; }
       if (e.key === 'Tab') { focusRailNav(); return; }
       if (e.code === 'Space' || k === '/') { focusSearchNav(); return; }
       if (k === 'r') { toggleRailWithFocus(); return; }
       if (e.key === ',') { openSettings(); return; }
       const btns = statusPillButtons();
       const curIdx = btns.indexOf(active);
-      if (e.key === 'ArrowUp' || k === 'w') {
-        if (btns.length > 0) {
-          const nextIdx = curIdx > 0 ? curIdx - 1 : btns.length - 1;
-          btns[nextIdx].focus();
+      if (e.key === 'ArrowLeft' || k === 'a') {
+        if (curIdx > 0) {
+          btns[curIdx - 1].focus();
+        } else {
+          cycleNavRegion(-1);
         }
         return;
       }
-      if (e.key === 'ArrowDown' || k === 's') {
-        if (btns.length > 0) {
-          const nextIdx = curIdx >= 0 ? (curIdx + 1) % btns.length : 0;
-          btns[nextIdx].focus();
+      if (e.key === 'ArrowRight' || k === 'd') {
+        if (curIdx >= 0 && curIdx + 1 < btns.length) {
+          btns[curIdx + 1].focus();
+        } else {
+          cycleNavRegion(1);
         }
         return;
       }

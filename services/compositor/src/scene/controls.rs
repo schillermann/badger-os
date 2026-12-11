@@ -79,9 +79,7 @@ pub enum DesktopCommand {
     FocusApp,
     /// Open or focus the replaceable System Settings app (`TaskKind::Settings`).
     OpenSettings,
-    /// Step between triggers (`⚙` Settings, `⏻` Power) inside the top-left Status Pill (`W`/`S`).
-    StepStatusPill(VerticalDirection),
-    /// Activate the currently highlighted trigger inside the top-left Status Pill (`Enter`).
+    /// Activate the currently highlighted trigger inside the Status Pill (`Enter`).
     ConfirmStatusPill,
     /// Open the centered, focus-locked Trusted-Path Power modal.
     OpenPowerModal,
@@ -281,8 +279,9 @@ impl<C: DesktopControls> DesktopControls for AppControls<C> {
     }
 }
 
-/// [`DesktopControls`] decorator decoding top-left Status Pill bindings (`W`/`S`, arrows, `Enter`)
-/// when [`NavFocus::NavStatus`] is active.
+/// [`DesktopControls`] decorator decoding Status Pill bindings (`ArrowLeft`/`ArrowRight`, `Enter`)
+/// when [`NavFocus::NavStatus`] is active (`A`/`D` delegate to [`GlobalNavControls`] for unified
+/// horizontal edge-overflow via [`super::nav::StatusPillAwareNav`]).
 #[derive(Clone, Copy, Debug)]
 pub struct StatusPillControls<C> {
     origin: C,
@@ -302,12 +301,8 @@ impl<C: DesktopControls> DesktopControls for StatusPillControls<C> {
             return self.origin.command(focus, event);
         }
         match event {
-            InputEvent::KeyChar('w' | 'W') | InputEvent::ArrowUp => {
-                Some(DesktopCommand::StepStatusPill(VerticalDirection::Up))
-            }
-            InputEvent::KeyChar('s' | 'S') | InputEvent::ArrowDown => {
-                Some(DesktopCommand::StepStatusPill(VerticalDirection::Down))
-            }
+            InputEvent::ArrowLeft => Some(DesktopCommand::StepRegion(NavDirection::Left)),
+            InputEvent::ArrowRight => Some(DesktopCommand::StepRegion(NavDirection::Right)),
             InputEvent::Enter => Some(DesktopCommand::ConfirmStatusPill),
             _ => self.origin.command(focus, event),
         }
@@ -392,6 +387,7 @@ impl<C: DesktopControls> DesktopControls for PointerControls<C> {
         match self.metrics.hit_region(x, y, self.intent_open) {
             HitRegion::SettingsButton => Some(DesktopCommand::OpenSettings),
             HitRegion::PowerButton => Some(DesktopCommand::OpenPowerModal),
+            HitRegion::SearchBar => Some(DesktopCommand::OpenSearch),
             _ => self.origin.command(focus, event),
         }
     }

@@ -11,11 +11,14 @@ pub use controls::{
     PointerControls, PowerModalControls, SearchControls, StandardControls, StatusPillControls,
     TaskRailControls,
 };
-pub use metrics::{DesktopLayoutMetrics, HitRegion, OverlayGeometry, PillGeometry, StageGeometry};
+pub use metrics::{
+    DesktopLayoutMetrics, HitRegion, OverlayGeometry, PillGeometry, ResponsiveTopBar,
+    StackedTopBar, StageGeometry, TopBarGeometry, TopBarLayout,
+};
 pub use nav::{
     ClampedListNav, FullscreenAwareNav, NavDirection, NavFocus, NavState, NavStep, PowerAction,
     PowerModalState, RailAwareNav, RegionRingNav, SearchVisibility, SplitAwareNav,
-    StatusPillAction, VerticalDirection, VerticalStep, WrappingListNav,
+    StatusPillAction, StatusPillAwareNav, VerticalDirection, VerticalStep, WrappingListNav,
 };
 
 use badger_intent::ProposalList;
@@ -503,13 +506,31 @@ mod tests {
         ws.toggle_split().unwrap();
 
         let nav = SplitAwareNav::new(RegionRingNav::new(), ws.layout());
-        let s0 = NavState::new(NavFocus::NavApp, Some(SplitSlot::Left));
+        let s0 = NavState::new(
+            NavFocus::NavApp,
+            Some(SplitSlot::Left),
+            StatusPillAction::Settings,
+        );
         let s1 = nav.step(s0, NavDirection::Right);
-        assert_eq!(s1, NavState::new(NavFocus::NavApp, Some(SplitSlot::Right)));
+        assert_eq!(
+            s1,
+            NavState::new(
+                NavFocus::NavApp,
+                Some(SplitSlot::Right),
+                StatusPillAction::Settings,
+            )
+        );
         let s2 = nav.step(s1, NavDirection::Right);
         assert_eq!(s2.focus(), NavFocus::NavTasks);
         let s3 = nav.step(s2, NavDirection::Left);
-        assert_eq!(s3, NavState::new(NavFocus::NavApp, Some(SplitSlot::Right)));
+        assert_eq!(
+            s3,
+            NavState::new(
+                NavFocus::NavApp,
+                Some(SplitSlot::Right),
+                StatusPillAction::Settings,
+            )
+        );
     }
 
     #[test]
@@ -517,93 +538,148 @@ mod tests {
         let hidden = RailAwareNav::new(RegionRingNav::new(), RailMode::Hidden);
         assert_eq!(
             hidden
-                .step(NavState::new(NavFocus::NavApp, None), NavDirection::Right)
+                .step(
+                    NavState::new(NavFocus::NavApp, None, StatusPillAction::Settings),
+                    NavDirection::Right,
+                )
                 .focus(),
             NavFocus::NavStatus
         );
         let compact = RailAwareNav::new(RegionRingNav::new(), RailMode::Compact);
         assert_eq!(
             compact
-                .step(NavState::new(NavFocus::NavApp, None), NavDirection::Right)
+                .step(
+                    NavState::new(NavFocus::NavApp, None, StatusPillAction::Settings),
+                    NavDirection::Right,
+                )
                 .focus(),
             NavFocus::NavTasks
         );
     }
 
     #[test]
-    fn fullscreen_aware_nav_visits_status_pill_normally_and_skips_in_fullscreen() {
+    fn status_pill_aware_nav_steps_horizontally_and_overflows_edges_even_in_fullscreen() {
         let mut ws = Workspace::new();
         ws.open_task(TaskKind::Note, "Doc", "Body", TaskStatus::Idle, true)
             .unwrap();
 
-        let normal = FullscreenAwareNav::new(
+        let normal = StatusPillAwareNav::new(FullscreenAwareNav::new(
             RailAwareNav::new(RegionRingNav::new(), RailMode::Expanded),
             ws.layout(),
-        );
-        let s0 = NavState::new(NavFocus::NavTasks, None);
+        ));
+        let s0 = NavState::new(NavFocus::NavTasks, None, StatusPillAction::Power);
         let s1 = normal.step(s0, NavDirection::Right);
-        assert_eq!(s1.focus(), NavFocus::NavStatus);
+        assert_eq!(
+            s1,
+            NavState::new(NavFocus::NavStatus, None, StatusPillAction::Settings)
+        );
         let s2 = normal.step(s1, NavDirection::Right);
-        assert_eq!(s2.focus(), NavFocus::NavSearch);
-        let s3 = normal.step(s2, NavDirection::Left);
-        assert_eq!(s3.focus(), NavFocus::NavStatus);
+        assert_eq!(
+            s2,
+            NavState::new(NavFocus::NavStatus, None, StatusPillAction::Power)
+        );
+        let s3 = normal.step(s2, NavDirection::Right);
+        assert_eq!(s3.focus(), NavFocus::NavSearch);
+
         let s4 = normal.step(s3, NavDirection::Left);
-        assert_eq!(s4.focus(), NavFocus::NavTasks);
+        assert_eq!(
+            s4,
+            NavState::new(NavFocus::NavStatus, None, StatusPillAction::Power)
+        );
+        let s5 = normal.step(s4, NavDirection::Left);
+        assert_eq!(
+            s5,
+            NavState::new(NavFocus::NavStatus, None, StatusPillAction::Settings)
+        );
+        let s6 = normal.step(s5, NavDirection::Left);
+        assert_eq!(s6.focus(), NavFocus::NavTasks);
 
         ws.toggle_fullscreen().unwrap();
-        let fullscreen = FullscreenAwareNav::new(
+        let fullscreen = StatusPillAwareNav::new(FullscreenAwareNav::new(
             RailAwareNav::new(RegionRingNav::new(), RailMode::Hidden),
             ws.layout(),
-        );
+        ));
         assert_eq!(
             fullscreen
-                .step(NavState::new(NavFocus::NavApp, None), NavDirection::Right)
+                .step(
+                    NavState::new(NavFocus::NavApp, None, StatusPillAction::Settings),
+                    NavDirection::Right,
+                )
                 .focus(),
             NavFocus::NavSearch
         );
         assert_eq!(
             fullscreen
-                .step(NavState::new(NavFocus::NavSearch, None), NavDirection::Left)
+                .step(
+                    NavState::new(NavFocus::NavSearch, None, StatusPillAction::Settings),
+                    NavDirection::Left,
+                )
                 .focus(),
             NavFocus::NavApp
         );
     }
 
     #[test]
-    fn status_pill_controls_step_and_confirm_only_in_nav_status() {
+    fn status_pill_controls_use_horizontal_navigation_and_confirm_only_in_nav_status() {
         let controls = StandardControls::new(SearchVisibility::Closed);
         assert_eq!(
-            controls.command(NavFocus::NavStatus, InputEvent::KeyChar('s')),
-            Some(DesktopCommand::StepStatusPill(VerticalDirection::Down))
-        );
-        assert_eq!(
-            controls.command(NavFocus::NavStatus, InputEvent::KeyChar('W')),
-            Some(DesktopCommand::StepStatusPill(VerticalDirection::Up))
-        );
-        assert_eq!(
-            controls.command(NavFocus::NavStatus, InputEvent::ArrowDown),
-            Some(DesktopCommand::StepStatusPill(VerticalDirection::Down))
-        );
-        assert_eq!(
-            controls.command(NavFocus::NavStatus, InputEvent::Enter),
-            Some(DesktopCommand::ConfirmStatusPill)
+            controls.command(NavFocus::NavStatus, InputEvent::KeyChar('a')),
+            Some(DesktopCommand::StepRegion(NavDirection::Left))
         );
         assert_eq!(
             controls.command(NavFocus::NavStatus, InputEvent::KeyChar('d')),
             Some(DesktopCommand::StepRegion(NavDirection::Right))
         );
         assert_eq!(
-            controls.command(NavFocus::NavApp, InputEvent::Enter),
+            controls.command(NavFocus::NavStatus, InputEvent::ArrowLeft),
+            Some(DesktopCommand::StepRegion(NavDirection::Left))
+        );
+        assert_eq!(
+            controls.command(NavFocus::NavStatus, InputEvent::ArrowRight),
+            Some(DesktopCommand::StepRegion(NavDirection::Right))
+        );
+        assert_eq!(
+            controls.command(NavFocus::NavStatus, InputEvent::Enter),
+            Some(DesktopCommand::ConfirmStatusPill)
+        );
+        assert_eq!(
+            controls.command(NavFocus::NavStatus, InputEvent::KeyChar('w')),
             None
         );
         assert_eq!(
-            StatusPillAction::Settings.step(VerticalDirection::Down),
-            StatusPillAction::Power
+            controls.command(NavFocus::NavStatus, InputEvent::KeyChar('s')),
+            None
         );
         assert_eq!(
-            StatusPillAction::Power.step(VerticalDirection::Down),
-            StatusPillAction::Settings
+            controls.command(NavFocus::NavApp, InputEvent::Enter),
+            None
         );
+    }
+
+    #[test]
+    fn responsive_top_bar_places_pill_and_search_side_by_side_when_wide_and_stacks_when_narrow() {
+        let ws = Workspace::new();
+
+        let wide = DesktopLayoutMetrics::compute(1280, 720, &ws);
+        let wide_bar = wide.top_bar().expect("top bar visible");
+        let wide_pill = wide_bar.pill().expect("pill visible").bounds();
+        let wide_search = wide_bar.search_bar();
+        assert!(!wide_bar.is_stacked());
+        assert_eq!(wide_pill.y(), wide_search.y());
+        assert!(wide_pill.right() < wide_search.x());
+        assert!(wide_search.bottom() < wide.stage().primary_card().y());
+        assert_eq!(
+            wide.hit_region(wide_search.x() + 10, wide_search.y() + 6, false),
+            HitRegion::SearchBar
+        );
+
+        let narrow = DesktopLayoutMetrics::compute(640, 480, &ws);
+        let narrow_bar = narrow.top_bar().expect("top bar visible");
+        let narrow_pill = narrow_bar.pill().expect("pill visible").bounds();
+        let narrow_search = narrow_bar.search_bar();
+        assert!(narrow_bar.is_stacked());
+        assert!(narrow_pill.bottom() < narrow_search.y());
+        assert!(narrow_search.bottom() < narrow.stage().primary_card().y());
     }
 
     #[test]

@@ -35,18 +35,19 @@ pub use font::{
 };
 pub use layer::{
     CardBody, CommandBarLayer, DesktopCompositor, GradientCanvasLayer, IntentOverlayLayer,
-    PeekingRailLayer, PowerModalLayer, RenderLayer, RenderReport, StatusPillLayer, StatusRailLayer,
-    UiTreeLayer, WorkspaceCardsLayer,
+    PeekingRailLayer, PowerModalLayer, RenderLayer, RenderReport, SearchBarLayer, StatusPillLayer,
+    StatusRailLayer, UiTreeLayer, WorkspaceCardsLayer,
 };
 pub use scene::{
     AppControls, ChromeState, ClampedListNav, DesktopCommand, DesktopControls,
     DesktopLayoutMetrics, DesktopScene, FullscreenAwareNav, GlobalNavControls, HitRegion,
     InputEvent, IntentOverlayState, NavDirection, NavFocus, NavState, NavStep, NullControls,
     OverlayGeometry, PillGeometry, PointerControls, PowerAction, PowerModalControls,
-    PowerModalState, RailAwareNav, RailPeek, RailViewState, RegionRingNav, SearchControls,
-    SearchVisibility, SplitAwareNav, StageGeometry, StandardControls, StatusPillAction,
-    StatusPillControls, StatusTelemetry, TaskRailControls, UiFrame, VerticalDirection,
-    VerticalStep, WrappingListNav, DEFAULT_RAIL_PEEK_MS,
+    PowerModalState, RailAwareNav, RailPeek, RailViewState, RegionRingNav, ResponsiveTopBar,
+    SearchControls, SearchVisibility, SplitAwareNav, StackedTopBar, StageGeometry,
+    StandardControls, StatusPillAction, StatusPillAwareNav, StatusPillControls, StatusTelemetry,
+    TaskRailControls, TopBarGeometry, TopBarLayout, UiFrame, VerticalDirection, VerticalStep,
+    WrappingListNav, DEFAULT_RAIL_PEEK_MS,
 };
 pub use surface::{
     ClippedFramebuffer, Color, CountedFramebuffer, DirtyTrackingFramebuffer, Drawable,
