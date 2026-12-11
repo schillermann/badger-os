@@ -136,14 +136,9 @@ impl<L: RenderLayer> RenderLayer for WorkspaceCardsLayer<L> {
             WorkspaceLayout::Empty => {
                 paint_home_card(fb, metrics.primary_card, theme);
             }
-            WorkspaceLayout::SingleFocus(id) => {
+            WorkspaceLayout::SingleFocus(id) | WorkspaceLayout::Fullscreen(id) => {
                 if let Some(task) = ws.task(id) {
-                    paint_task_card(fb, metrics.primary_card, task, theme, 12, single_focus);
-                }
-            }
-            WorkspaceLayout::Fullscreen(id) => {
-                if let Some(task) = ws.task(id) {
-                    paint_task_card(fb, metrics.primary_card, task, theme, 0, single_focus);
+                    TaskCard::new(metrics.primary_card, task, theme, single_focus).paint(fb);
                 }
             }
             WorkspaceLayout::Split {
@@ -152,26 +147,24 @@ impl<L: RenderLayer> RenderLayer for WorkspaceCardsLayer<L> {
                 active,
             } => {
                 if let Some(left_task) = ws.task(left) {
-                    paint_task_card(
-                        fb,
+                    TaskCard::new(
                         metrics.primary_card,
                         left_task,
                         theme,
-                        12,
                         CardFocus::for_split_slot(nav, active, SplitSlot::Left),
-                    );
+                    )
+                    .paint(fb);
                 }
                 if let (Some(right_rect), Some(right_task)) =
                     (metrics.split_right_card, ws.task(right))
                 {
-                    paint_task_card(
-                        fb,
+                    TaskCard::new(
                         right_rect,
                         right_task,
                         theme,
-                        12,
                         CardFocus::for_split_slot(nav, active, SplitSlot::Right),
-                    );
+                    )
+                    .paint(fb);
                 }
             }
         }
@@ -181,7 +174,7 @@ impl<L: RenderLayer> RenderLayer for WorkspaceCardsLayer<L> {
 /// [`RenderLayer`] decorator interpreting a task's declarative [`UiTree`] (ADR-001) inside its
 /// visible card body via a [`ClippedFramebuffer`].
 ///
-/// The trusted compositor keeps owning the card chrome (header, focus ring, radius); a granted
+/// The trusted compositor keeps owning the card chrome (header, sharp border, focus ring); a granted
 /// `MediaSurface` blits only into its own clipped [`UiLayout`] rect, and a rejected tree is
 /// replaced by a compositor-drawn notice the app cannot spoof.
 #[derive(Clone, Copy, Debug)]
@@ -204,7 +197,7 @@ impl<L> UiTreeLayer<L> {
 }
 
 /// Body area of the card currently showing a [`UiFrame`]'s task: below the compositor-owned
-/// header and above the rounded bottom corners.
+/// header and above the bottom inset.
 #[derive(Clone, Copy)]
 pub struct CardBody<'s> {
     scene: &'s DesktopScene<'s>,
@@ -707,7 +700,7 @@ impl Default for DesktopCompositor {
 
 /// Height of the compositor-owned card header (title chrome).
 const CARD_HEADER_HEIGHT: u32 = 30;
-/// Bottom strip of the card left untouched so rounded corners stay intact.
+/// Bottom padding strip of the card body above the lower frame edge.
 const CARD_BODY_BOTTOM_INSET: u32 = 8;
 
 fn paint_ui_tree<F: Framebuffer>(
@@ -924,57 +917,187 @@ fn paint_home_card<F: Framebuffer>(fb: &mut F, rect: Rect, theme: DesktopTheme) 
     );
 }
 
-fn paint_task_card<F: Framebuffer>(
-    fb: &mut F,
+/// Minimal 1-method contract for painting a card's visual layers onto a [`Framebuffer`].
+trait CardPaint {
+    /// Paints this card layer onto `fb`.
+    fn paint<F: Framebuffer>(&self, fb: &mut F);
+}
+
+/// Base [`CardPaint`] filling `rect` with a solid or alpha-blended `color`.
+#[derive(Clone, Copy, Debug)]
+struct FilledCard {
     rect: Rect,
-    task: &TaskEntry,
+    color: Color,
+}
+
+impl FilledCard {
+    const fn new(rect: Rect, color: Color) -> Self {
+        Self { rect, color }
+    }
+}
+
+impl CardPaint for FilledCard {
+    fn paint<F: Framebuffer>(&self, fb: &mut F) {
+        fb.fill_rect(self.rect, self.color);
+    }
+}
+
+/// [`CardPaint`] decorator adding a crisp 1px sharp-cornered border around `rect`.
+///
+/// Vertical side spans exclude the top and bottom corner rows so translucent borders blend
+/// every corner pixel exactly once.
+#[derive(Clone, Copy, Debug)]
+struct SharpBorderedCard<C> {
+    origin: C,
+    rect: Rect,
+    color: Color,
+}
+
+impl<C> SharpBorderedCard<C> {
+    const fn new(origin: C, rect: Rect, color: Color) -> Self {
+        Self {
+            origin,
+            rect,
+            color,
+        }
+    }
+}
+
+impl<C: CardPaint> CardPaint for SharpBorderedCard<C> {
+    fn paint<F: Framebuffer>(&self, fb: &mut F) {
+        self.origin.paint(fb);
+        if self.rect.is_empty() || self.color.alpha() == 0 {
+            return;
+        }
+        fb.fill_rect(
+            Rect::new(self.rect.x(), self.rect.y(), self.rect.width(), 1),
+            self.color,
+        );
+        if self.rect.height() > 1 {
+            fb.fill_rect(
+                Rect::new(
+                    self.rect.x(),
+                    self.rect.bottom().saturating_sub(1),
+                    self.rect.width(),
+                    1,
+                ),
+                self.color,
+            );
+        }
+        let side_h = self.rect.height().saturating_sub(2);
+        if side_h > 0 {
+            let side_y = self.rect.y().saturating_add(1);
+            fb.fill_rect(Rect::new(self.rect.x(), side_y, 1, side_h), self.color);
+            if self.rect.width() > 1 {
+                fb.fill_rect(
+                    Rect::new(self.rect.right().saturating_sub(1), side_y, 1, side_h),
+                    self.color,
+                );
+            }
+        }
+    }
+}
+
+/// [`CardPaint`] decorator painting a task card's clipped header chrome, title, detail, and
+/// progress dots inside `rect.inset(1)`.
+#[derive(Clone, Copy)]
+struct TaskCardBody<'a, C> {
+    origin: C,
+    rect: Rect,
+    task: &'a TaskEntry,
     theme: DesktopTheme,
-    radius: u32,
-    focus: CardFocus,
-) {
-    fill_rounded_rect(fb, rect, radius, theme.card_bg);
-    stroke_rounded_rect(fb, rect, radius, focus.border_color(theme));
+}
 
-    let mut clipped = ClippedFramebuffer::new(fb, rect.inset(1));
-    let header_h = 30u32.min(rect.height());
-    let header = Rect::new(rect.x(), rect.y(), rect.width(), header_h);
-    clipped.fill_rect(header, theme.card_chrome_bg);
-    clipped.fill_rect(
-        Rect::new(rect.x(), header.bottom().saturating_sub(1), rect.width(), 1),
-        theme.border_soft,
-    );
+impl<'a, C> TaskCardBody<'a, C> {
+    const fn new(origin: C, rect: Rect, task: &'a TaskEntry, theme: DesktopTheme) -> Self {
+        Self {
+            origin,
+            rect,
+            task,
+            theme,
+        }
+    }
+}
 
-    let font = BitmapFont::new();
-    font.draw_text(
-        &mut clipped,
-        rect.x().saturating_add(12),
-        rect.y().saturating_add(11),
-        task.title(),
-        theme.text,
-        1,
-    );
+impl<C: CardPaint> CardPaint for TaskCardBody<'_, C> {
+    fn paint<F: Framebuffer>(&self, fb: &mut F) {
+        self.origin.paint(fb);
 
-    if !task.detail().is_empty() && rect.height() > header_h.saturating_add(24) {
+        let mut clipped = ClippedFramebuffer::new(fb, self.rect.inset(1));
+        let header_h = CARD_HEADER_HEIGHT.min(self.rect.height());
+        let header = Rect::new(self.rect.x(), self.rect.y(), self.rect.width(), header_h);
+        clipped.fill_rect(header, self.theme.card_chrome_bg);
+        clipped.fill_rect(
+            Rect::new(
+                self.rect.x(),
+                header.bottom().saturating_sub(1),
+                self.rect.width(),
+                1,
+            ),
+            self.theme.border_soft,
+        );
+
+        let font = BitmapFont::new();
         font.draw_text(
             &mut clipped,
-            rect.x().saturating_add(12),
-            header.bottom().saturating_add(14),
-            task.detail(),
-            theme.text_soft,
+            self.rect.x().saturating_add(12),
+            self.rect.y().saturating_add(11),
+            self.task.title(),
+            self.theme.text,
             1,
         );
-    }
 
-    if let TaskStatus::InProgress { done, total } = task.status() {
-        draw_progress_dots(
-            &mut clipped,
-            rect.x().saturating_add(16),
-            header.bottom().saturating_add(36),
-            done,
-            total,
-            theme.accent,
-            theme.dot_empty,
-        );
+        if !self.task.detail().is_empty() && self.rect.height() > header_h.saturating_add(24) {
+            font.draw_text(
+                &mut clipped,
+                self.rect.x().saturating_add(12),
+                header.bottom().saturating_add(14),
+                self.task.detail(),
+                self.theme.text_soft,
+                1,
+            );
+        }
+
+        if let TaskStatus::InProgress { done, total } = self.task.status() {
+            draw_progress_dots(
+                &mut clipped,
+                self.rect.x().saturating_add(16),
+                header.bottom().saturating_add(36),
+                done,
+                total,
+                self.theme.accent,
+                self.theme.dot_empty,
+            );
+        }
+    }
+}
+
+/// Immutable facade composing a sharp-framed app task card via [`CardPaint`] decorators.
+#[derive(Clone, Copy)]
+struct TaskCard<'a> {
+    inner: TaskCardBody<'a, SharpBorderedCard<FilledCard>>,
+}
+
+impl<'a> TaskCard<'a> {
+    const fn new(rect: Rect, task: &'a TaskEntry, theme: DesktopTheme, focus: CardFocus) -> Self {
+        Self {
+            inner: TaskCardBody::new(
+                SharpBorderedCard::new(
+                    FilledCard::new(rect, theme.card_bg),
+                    rect,
+                    focus.border_color(theme),
+                ),
+                rect,
+                task,
+                theme,
+            ),
+        }
+    }
+}
+
+impl CardPaint for TaskCard<'_> {
+    fn paint<F: Framebuffer>(&self, fb: &mut F) {
+        self.inner.paint(fb);
     }
 }
 
@@ -1334,5 +1457,82 @@ mod tests {
             theme.accent
         );
         assert_ne!(fb_left.checksum(), fb_right.checksum());
+    }
+
+    #[test]
+    fn app_task_cards_render_sharp_corners_in_single_focus_and_split() {
+        use crate::surface::FkFramebuffer;
+        use badger_intent::ProposalList;
+
+        let mut ws = Workspace::new();
+        ws.open_task(TaskKind::Note, "Editor", "Body", TaskStatus::Idle, true)
+            .unwrap();
+        ws.open_task(TaskKind::Calculator, "Calc", "0", TaskStatus::Idle, false)
+            .unwrap();
+
+        let theme = DesktopTheme::for_mode(ThemeMode::Light);
+        let pill = StatusPillData::new("10:00", "WED", true, 100);
+        let compositor = DesktopCompositor::new();
+        let mut fb = FkFramebuffer::<{ 320 * 200 }>::new(320, 200).unwrap();
+
+        let assert_sharp_corners =
+            |fb: &FkFramebuffer<{ 320 * 200 }>, rect: Rect, border: Color| {
+                let expected = border.blend_over(theme.card_bg);
+                assert_eq!(fb.get_pixel(rect.x(), rect.y()), expected);
+                assert_eq!(fb.get_pixel(rect.right() - 1, rect.y()), expected);
+                assert_eq!(fb.get_pixel(rect.x(), rect.bottom() - 1), expected);
+                assert_eq!(fb.get_pixel(rect.right() - 1, rect.bottom() - 1), expected);
+            };
+
+        let single_scene = DesktopScene::new(
+            &ws,
+            ProposalList::empty(),
+            "",
+            false,
+            0,
+            NavFocus::NavApp,
+            theme,
+            pill,
+        );
+        let single_report = compositor.render(&single_scene, &mut fb);
+        assert_sharp_corners(&fb, single_report.metrics.primary_card, theme.accent);
+
+        ws.toggle_split().unwrap();
+        let split_scene = DesktopScene::new(
+            &ws,
+            ProposalList::empty(),
+            "",
+            false,
+            0,
+            NavFocus::NavApp,
+            theme,
+            pill,
+        );
+        let split_report = compositor.render(&split_scene, &mut fb);
+        assert_sharp_corners(&fb, split_report.metrics.primary_card, theme.accent);
+        assert_sharp_corners(
+            &fb,
+            split_report.metrics.split_right_card.unwrap(),
+            theme.card_border,
+        );
+    }
+
+    #[test]
+    fn sharp_bordered_card_decorator_blends_translucent_corners_exactly_once() {
+        use crate::surface::FkFramebuffer;
+
+        let mut fb = FkFramebuffer::<{ 16 * 16 }>::new(16, 16).unwrap();
+        let rect = Rect::new(2, 2, 8, 6);
+        let bg = Color::rgb(20, 40, 60);
+        let border = Color::argb(128, 220, 100, 40);
+
+        SharpBorderedCard::new(FilledCard::new(rect, bg), rect, border).paint(&mut fb);
+
+        let expected = border.blend_over(bg);
+        assert_eq!(fb.get_pixel(rect.x(), rect.y()), expected);
+        assert_eq!(fb.get_pixel(rect.right() - 1, rect.y()), expected);
+        assert_eq!(fb.get_pixel(rect.x(), rect.bottom() - 1), expected);
+        assert_eq!(fb.get_pixel(rect.right() - 1, rect.bottom() - 1), expected);
+        assert_eq!(fb.get_pixel(rect.x() + 1, rect.y() + 1), bg);
     }
 }
