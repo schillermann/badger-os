@@ -8,13 +8,14 @@ pub mod nav;
 
 pub use controls::{
     AppControls, DesktopCommand, DesktopControls, GlobalNavControls, InputEvent, NullControls,
-    PointerControls, PowerModalControls, SearchControls, StandardControls, TaskRailControls,
+    PointerControls, PowerModalControls, SearchControls, StandardControls, StatusPillControls,
+    TaskRailControls,
 };
 pub use metrics::{DesktopLayoutMetrics, HitRegion, OverlayGeometry, PillGeometry, StageGeometry};
 pub use nav::{
-    ClampedListNav, NavDirection, NavFocus, NavState, NavStep, PowerAction, PowerModalState,
-    RailAwareNav, RegionRingNav, SearchVisibility, SplitAwareNav, VerticalDirection, VerticalStep,
-    WrappingListNav,
+    ClampedListNav, FullscreenAwareNav, NavDirection, NavFocus, NavState, NavStep, PowerAction,
+    PowerModalState, RailAwareNav, RegionRingNav, SearchVisibility, SplitAwareNav,
+    StatusPillAction, VerticalDirection, VerticalStep, WrappingListNav,
 };
 
 use badger_intent::ProposalList;
@@ -170,10 +171,29 @@ pub struct ChromeState<'a> {
     telemetry: StatusTelemetry<'a>,
     rail: RailViewState,
     power_modal: PowerModalState,
+    pill_action: StatusPillAction,
 }
 
 impl<'a> ChromeState<'a> {
-    /// Code-free primary constructor.
+    /// Code-free primary constructor accepting all chrome fields.
+    #[must_use]
+    pub const fn from_parts(
+        nav_focus: NavFocus,
+        telemetry: StatusTelemetry<'a>,
+        rail: RailViewState,
+        power_modal: PowerModalState,
+        pill_action: StatusPillAction,
+    ) -> Self {
+        Self {
+            nav_focus,
+            telemetry,
+            rail,
+            power_modal,
+            pill_action,
+        }
+    }
+
+    /// Secondary constructor defaulting the Status Pill highlight to [`StatusPillAction::Settings`].
     #[must_use]
     pub const fn new(
         nav_focus: NavFocus,
@@ -181,12 +201,13 @@ impl<'a> ChromeState<'a> {
         rail: RailViewState,
         power_modal: PowerModalState,
     ) -> Self {
-        Self {
+        Self::from_parts(
             nav_focus,
             telemetry,
             rail,
             power_modal,
-        }
+            StatusPillAction::Settings,
+        )
     }
 
     /// Secondary constructor for default idle rail & closed Power modal.
@@ -197,6 +218,18 @@ impl<'a> ChromeState<'a> {
             telemetry,
             RailViewState::new(None, false),
             PowerModalState::Closed,
+        )
+    }
+
+    /// Returns a copy with `pill_action` highlighted inside the Status Pill when [`NavFocus::NavStatus`] is active.
+    #[must_use]
+    pub const fn with_pill_action(self, pill_action: StatusPillAction) -> Self {
+        Self::from_parts(
+            self.nav_focus,
+            self.telemetry,
+            self.rail,
+            self.power_modal,
+            pill_action,
         )
     }
 
@@ -222,6 +255,12 @@ impl<'a> ChromeState<'a> {
     #[must_use]
     pub const fn power_modal(self) -> PowerModalState {
         self.power_modal
+    }
+
+    /// Currently highlighted trigger inside the top-left Status Pill.
+    #[must_use]
+    pub const fn pill_action(self) -> StatusPillAction {
+        self.pill_action
     }
 }
 
@@ -480,7 +519,7 @@ mod tests {
             hidden
                 .step(NavState::new(NavFocus::NavApp, None), NavDirection::Right)
                 .focus(),
-            NavFocus::NavSearch
+            NavFocus::NavStatus
         );
         let compact = RailAwareNav::new(RegionRingNav::new(), RailMode::Compact);
         assert_eq!(
@@ -488,6 +527,82 @@ mod tests {
                 .step(NavState::new(NavFocus::NavApp, None), NavDirection::Right)
                 .focus(),
             NavFocus::NavTasks
+        );
+    }
+
+    #[test]
+    fn fullscreen_aware_nav_visits_status_pill_normally_and_skips_in_fullscreen() {
+        let mut ws = Workspace::new();
+        ws.open_task(TaskKind::Note, "Doc", "Body", TaskStatus::Idle, true)
+            .unwrap();
+
+        let normal = FullscreenAwareNav::new(
+            RailAwareNav::new(RegionRingNav::new(), RailMode::Expanded),
+            ws.layout(),
+        );
+        let s0 = NavState::new(NavFocus::NavTasks, None);
+        let s1 = normal.step(s0, NavDirection::Right);
+        assert_eq!(s1.focus(), NavFocus::NavStatus);
+        let s2 = normal.step(s1, NavDirection::Right);
+        assert_eq!(s2.focus(), NavFocus::NavSearch);
+        let s3 = normal.step(s2, NavDirection::Left);
+        assert_eq!(s3.focus(), NavFocus::NavStatus);
+        let s4 = normal.step(s3, NavDirection::Left);
+        assert_eq!(s4.focus(), NavFocus::NavTasks);
+
+        ws.toggle_fullscreen().unwrap();
+        let fullscreen = FullscreenAwareNav::new(
+            RailAwareNav::new(RegionRingNav::new(), RailMode::Hidden),
+            ws.layout(),
+        );
+        assert_eq!(
+            fullscreen
+                .step(NavState::new(NavFocus::NavApp, None), NavDirection::Right)
+                .focus(),
+            NavFocus::NavSearch
+        );
+        assert_eq!(
+            fullscreen
+                .step(NavState::new(NavFocus::NavSearch, None), NavDirection::Left)
+                .focus(),
+            NavFocus::NavApp
+        );
+    }
+
+    #[test]
+    fn status_pill_controls_step_and_confirm_only_in_nav_status() {
+        let controls = StandardControls::new(SearchVisibility::Closed);
+        assert_eq!(
+            controls.command(NavFocus::NavStatus, InputEvent::KeyChar('s')),
+            Some(DesktopCommand::StepStatusPill(VerticalDirection::Down))
+        );
+        assert_eq!(
+            controls.command(NavFocus::NavStatus, InputEvent::KeyChar('W')),
+            Some(DesktopCommand::StepStatusPill(VerticalDirection::Up))
+        );
+        assert_eq!(
+            controls.command(NavFocus::NavStatus, InputEvent::ArrowDown),
+            Some(DesktopCommand::StepStatusPill(VerticalDirection::Down))
+        );
+        assert_eq!(
+            controls.command(NavFocus::NavStatus, InputEvent::Enter),
+            Some(DesktopCommand::ConfirmStatusPill)
+        );
+        assert_eq!(
+            controls.command(NavFocus::NavStatus, InputEvent::KeyChar('d')),
+            Some(DesktopCommand::StepRegion(NavDirection::Right))
+        );
+        assert_eq!(
+            controls.command(NavFocus::NavApp, InputEvent::Enter),
+            None
+        );
+        assert_eq!(
+            StatusPillAction::Settings.step(VerticalDirection::Down),
+            StatusPillAction::Power
+        );
+        assert_eq!(
+            StatusPillAction::Power.step(VerticalDirection::Down),
+            StatusPillAction::Settings
         );
     }
 

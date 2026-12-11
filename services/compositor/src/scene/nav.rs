@@ -8,6 +8,8 @@ use badger_workspace::{RailMode, SplitSlot, WorkspaceLayout};
 pub enum NavFocus {
     /// Normal typing mode (`CapsLock` off).
     Typing,
+    /// Navigation mode focused on the top-left Status Pill (`NAV · Status`).
+    NavStatus,
     /// Navigation mode focused on the Central Intent Surface (`NAV · Search`).
     NavSearch,
     /// Navigation mode focused on the active workspace app card (`NAV · App`).
@@ -28,8 +30,9 @@ impl NavFocus {
     pub const fn hint_text(self) -> &'static str {
         match self {
             Self::Typing => "[CAPSLOCK] NAV MODE   [SPACE] SEARCH   [ESC] EXIT",
+            Self::NavStatus => "NAV STATUS  [W/S] PICK  [ENTER] OPEN  [A/D] REGION  [P] POWER",
             Self::NavSearch => "NAV SEARCH  [W/S] PICK  [ENTER] RUN  [A/D] REGION  [1-9] TASK",
-            Self::NavApp => "NAV APP  [F] FULL  [T] SPLIT  [Q] CLOSE  [R] RAIL  [E] ALERT",
+            Self::NavApp => "NAV APP  [F] FULL  [T] SPLIT  [Q] CLOSE  [R] RAIL  [A/D] REGION",
             Self::NavTasks => "NAV TASKS  [W/S] PICK  [ENTER] OPEN  [Q] CLOSE  [A/D] REGION",
         }
     }
@@ -78,7 +81,7 @@ pub trait NavStep {
     fn step(&self, current: NavState, direction: NavDirection) -> NavState;
 }
 
-/// Base horizontal navigation ring cycling `NavSearch ↔ NavApp ↔ NavTasks`.
+/// Base horizontal navigation ring cycling `NavStatus ↔ NavSearch ↔ NavApp ↔ NavTasks`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RegionRingNav;
 
@@ -93,10 +96,12 @@ impl RegionRingNav {
 impl NavStep for RegionRingNav {
     fn step(&self, current: NavState, direction: NavDirection) -> NavState {
         let next_focus = match (direction, current.focus()) {
+            (NavDirection::Right, NavFocus::NavStatus) => NavFocus::NavSearch,
             (NavDirection::Right, NavFocus::NavSearch) => NavFocus::NavApp,
             (NavDirection::Right, NavFocus::NavApp) => NavFocus::NavTasks,
-            (NavDirection::Right, NavFocus::NavTasks | NavFocus::Typing) => NavFocus::NavSearch,
-            (NavDirection::Left, NavFocus::NavSearch) => NavFocus::NavTasks,
+            (NavDirection::Right, NavFocus::NavTasks | NavFocus::Typing) => NavFocus::NavStatus,
+            (NavDirection::Left, NavFocus::NavStatus) => NavFocus::NavTasks,
+            (NavDirection::Left, NavFocus::NavSearch) => NavFocus::NavStatus,
             (NavDirection::Left, NavFocus::NavApp) => NavFocus::NavSearch,
             (NavDirection::Left, NavFocus::NavTasks | NavFocus::Typing) => NavFocus::NavApp,
         };
@@ -169,6 +174,35 @@ impl<N: NavStep> NavStep for RailAwareNav<N> {
     fn step(&self, current: NavState, direction: NavDirection) -> NavState {
         let next = self.origin.step(current, direction);
         if self.rail_mode == RailMode::Hidden && next.focus() == NavFocus::NavTasks {
+            self.origin.step(next, direction)
+        } else {
+            next
+        }
+    }
+}
+
+/// [`NavStep`] decorator skipping [`NavFocus::NavStatus`] whenever `layout` is
+/// [`WorkspaceLayout::Fullscreen`] (where the floating top-left status pill is hidden).
+#[derive(Clone, Copy, Debug)]
+pub struct FullscreenAwareNav<N> {
+    origin: N,
+    layout: WorkspaceLayout,
+}
+
+impl<N> FullscreenAwareNav<N> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: N, layout: WorkspaceLayout) -> Self {
+        Self { origin, layout }
+    }
+}
+
+impl<N: NavStep> NavStep for FullscreenAwareNav<N> {
+    fn step(&self, current: NavState, direction: NavDirection) -> NavState {
+        let next = self.origin.step(current, direction);
+        if matches!(self.layout, WorkspaceLayout::Fullscreen(_))
+            && next.focus() == NavFocus::NavStatus
+        {
             self.origin.step(next, direction)
         } else {
             next
@@ -253,6 +287,50 @@ pub enum SearchVisibility {
     Closed,
     /// Search bar is open and accepting queries/selection.
     Open,
+}
+
+/// Action selectable via keyboard (`W`/`S` + `Enter`) inside the top-left Status Pill.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StatusPillAction {
+    /// Open or focus the replaceable System Settings app (`⚙`).
+    #[default]
+    Settings,
+    /// Open the centered Trusted-Path Power modal (`⏻`).
+    Power,
+}
+
+impl StatusPillAction {
+    /// Canonical selection order inside the top-left Status Pill.
+    pub const ALL: [Self; 2] = [Self::Settings, Self::Power];
+
+    /// Zero-based index of this action inside [`Self::ALL`].
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Settings => 0,
+            Self::Power => 1,
+        }
+    }
+
+    /// Maps a 0-based index to its [`StatusPillAction`].
+    #[must_use]
+    pub const fn from_index(index: usize) -> Option<Self> {
+        match index {
+            0 => Some(Self::Settings),
+            1 => Some(Self::Power),
+            _ => None,
+        }
+    }
+
+    /// Steps to the next [`StatusPillAction`] with wrap-around.
+    #[must_use]
+    pub fn step(self, direction: VerticalDirection) -> Self {
+        let nav = WrappingListNav::new(ClampedListNav::new());
+        let next = nav
+            .step(self.index(), direction, Self::ALL.len())
+            .unwrap_or(self.index());
+        Self::from_index(next).unwrap_or(self)
+    }
 }
 
 /// Trusted-Path system session/power action presented inside the centered Power modal.

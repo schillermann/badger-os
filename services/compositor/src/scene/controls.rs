@@ -2,7 +2,10 @@
 //! decorators (no `-er` naming; strict Trusted-Path focus lock for the centered Power modal).
 
 use super::metrics::{DesktopLayoutMetrics, HitRegion};
-use super::nav::{NavDirection, NavFocus, PowerAction, PowerModalState, SearchVisibility, VerticalDirection};
+use super::nav::{
+    NavDirection, NavFocus, PowerAction, PowerModalState, SearchVisibility, StatusPillAction,
+    VerticalDirection,
+};
 
 /// Hardware-blind input events consumed by the desktop compositor & shell.
 ///
@@ -76,6 +79,10 @@ pub enum DesktopCommand {
     FocusApp,
     /// Open or focus the replaceable System Settings app (`TaskKind::Settings`).
     OpenSettings,
+    /// Step between triggers (`⚙` Settings, `⏻` Power) inside the top-left Status Pill (`W`/`S`).
+    StepStatusPill(VerticalDirection),
+    /// Activate the currently highlighted trigger inside the top-left Status Pill (`Enter`).
+    ConfirmStatusPill,
     /// Open the centered, focus-locked Trusted-Path Power modal.
     OpenPowerModal,
     /// Step vertically inside the centered Trusted-Path Power modal (`W`/`S` or arrows).
@@ -86,6 +93,17 @@ pub enum DesktopCommand {
     DismissPowerModal,
     /// Execute a specific [`PowerAction`] directly (e.g. pointer click on a modal option).
     SelectPowerAction(PowerAction),
+}
+
+impl StatusPillAction {
+    /// Resolves this trigger into the semantic [`DesktopCommand`] executed on confirmation.
+    #[must_use]
+    pub const fn command(self) -> DesktopCommand {
+        match self {
+            Self::Settings => DesktopCommand::OpenSettings,
+            Self::Power => DesktopCommand::OpenPowerModal,
+        }
+    }
 }
 
 /// Minimal 1-method contract translating a raw [`InputEvent`] to a semantic [`DesktopCommand`].
@@ -263,6 +281,39 @@ impl<C: DesktopControls> DesktopControls for AppControls<C> {
     }
 }
 
+/// [`DesktopControls`] decorator decoding top-left Status Pill bindings (`W`/`S`, arrows, `Enter`)
+/// when [`NavFocus::NavStatus`] is active.
+#[derive(Clone, Copy, Debug)]
+pub struct StatusPillControls<C> {
+    origin: C,
+}
+
+impl<C> StatusPillControls<C> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: C) -> Self {
+        Self { origin }
+    }
+}
+
+impl<C: DesktopControls> DesktopControls for StatusPillControls<C> {
+    fn command(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
+        if focus != NavFocus::NavStatus {
+            return self.origin.command(focus, event);
+        }
+        match event {
+            InputEvent::KeyChar('w' | 'W') | InputEvent::ArrowUp => {
+                Some(DesktopCommand::StepStatusPill(VerticalDirection::Up))
+            }
+            InputEvent::KeyChar('s' | 'S') | InputEvent::ArrowDown => {
+                Some(DesktopCommand::StepStatusPill(VerticalDirection::Down))
+            }
+            InputEvent::Enter => Some(DesktopCommand::ConfirmStatusPill),
+            _ => self.origin.command(focus, event),
+        }
+    }
+}
+
 /// [`DesktopControls`] decorator enforcing exclusive Trusted-Path focus lock while the centered
 /// Power modal is open: only `W`/`S`/arrows, `Enter`, and `Escape` are accepted.
 #[derive(Clone, Copy, Debug)]
@@ -347,10 +398,12 @@ impl<C: DesktopControls> DesktopControls for PointerControls<C> {
 }
 
 /// Immutable facade composing the default Badger OS [`DesktopControls`] decorator stack:
-/// `TaskRailControls -> AppControls -> SearchControls -> GlobalNavControls -> NullControls`.
+/// `StatusPillControls -> TaskRailControls -> AppControls -> SearchControls -> GlobalNavControls -> NullControls`.
 #[derive(Clone, Copy, Debug)]
 pub struct StandardControls {
-    inner: TaskRailControls<AppControls<SearchControls<GlobalNavControls<NullControls>>>>,
+    inner: StatusPillControls<
+        TaskRailControls<AppControls<SearchControls<GlobalNavControls<NullControls>>>>,
+    >,
 }
 
 impl StandardControls {
@@ -358,9 +411,8 @@ impl StandardControls {
     #[must_use]
     pub const fn new(visibility: SearchVisibility) -> Self {
         Self {
-            inner: TaskRailControls::new(AppControls::new(SearchControls::new(
-                GlobalNavControls::new(NullControls::new()),
-                visibility,
+            inner: StatusPillControls::new(TaskRailControls::new(AppControls::new(
+                SearchControls::new(GlobalNavControls::new(NullControls::new()), visibility),
             ))),
         }
     }

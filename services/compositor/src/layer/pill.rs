@@ -3,9 +3,92 @@
 
 use super::RenderLayer;
 use crate::font::{BitmapFont, FilledDisc, RoundedBox, RoundedOutline};
-use crate::scene::{DesktopLayoutMetrics, DesktopScene};
+use crate::scene::{DesktopLayoutMetrics, DesktopScene, NavFocus, PillGeometry, StatusPillAction};
 use crate::surface::{ClippedFramebuffer, Color, Drawable, Framebuffer, Rect};
 use crate::theme::DesktopTheme;
+
+/// Immutable [`Drawable`] glyph rendering a crisp pixel-art Wi-Fi signal fan centered in `rect`.
+#[derive(Clone, Copy)]
+struct WifiGlyph {
+    rect: Rect,
+    ink: Color,
+}
+
+impl WifiGlyph {
+    const fn new(rect: Rect, ink: Color) -> Self {
+        Self { rect, ink }
+    }
+}
+
+impl Drawable for WifiGlyph {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        let cx = self.rect.x().saturating_add(self.rect.width() / 2);
+        let top = self.rect.y().saturating_add(self.rect.height().saturating_sub(9) / 2);
+        // Outer arc
+        fb.fill_rect(Rect::new(cx.saturating_sub(3), top, 7, 1), self.ink);
+        fb.fill_rect(Rect::new(cx.saturating_sub(5), top.saturating_add(1), 2, 1), self.ink);
+        fb.fill_rect(Rect::new(cx.saturating_add(4), top.saturating_add(1), 2, 1), self.ink);
+        fb.fill_rect(Rect::new(cx.saturating_sub(6), top.saturating_add(2), 1, 1), self.ink);
+        fb.fill_rect(Rect::new(cx.saturating_add(6), top.saturating_add(2), 1, 1), self.ink);
+        // Middle arc
+        fb.fill_rect(Rect::new(cx.saturating_sub(2), top.saturating_add(3), 5, 1), self.ink);
+        fb.fill_rect(Rect::new(cx.saturating_sub(4), top.saturating_add(4), 2, 1), self.ink);
+        fb.fill_rect(Rect::new(cx.saturating_add(3), top.saturating_add(4), 2, 1), self.ink);
+        // Signal origin dot
+        fb.fill_rect(Rect::new(cx.saturating_sub(1), top.saturating_add(6), 3, 2), self.ink);
+    }
+}
+
+/// Immutable [`Drawable`] glyph rendering a crisp pixel-art battery outline, terminal nub, and
+/// charge fill bar proportional to `percent`.
+#[derive(Clone, Copy)]
+struct BatteryGlyph {
+    rect: Rect,
+    percent: u8,
+    outline: Color,
+    fill: Color,
+}
+
+impl BatteryGlyph {
+    const fn new(rect: Rect, percent: u8, outline: Color, fill: Color) -> Self {
+        Self {
+            rect,
+            percent,
+            outline,
+            fill,
+        }
+    }
+}
+
+impl Drawable for BatteryGlyph {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        let x = self.rect.x();
+        let y = self.rect.y().saturating_add(self.rect.height().saturating_sub(10) / 2);
+        let body_w = 15u32;
+        let body_h = 10u32;
+        // Battery body outline
+        fb.fill_rect(Rect::new(x, y, body_w, 1), self.outline);
+        fb.fill_rect(Rect::new(x, y.saturating_add(body_h - 1), body_w, 1), self.outline);
+        fb.fill_rect(Rect::new(x, y, 1, body_h), self.outline);
+        fb.fill_rect(Rect::new(x.saturating_add(body_w - 1), y, 1, body_h), self.outline);
+        // Positive terminal nub on the right
+        fb.fill_rect(Rect::new(x.saturating_add(body_w), y.saturating_add(3), 2, 4), self.outline);
+        // Proportional charge fill bar (inner 11x6 area)
+        let pct = u32::from(self.percent.min(100));
+        let inner_w = 11u32;
+        let fill_w = if pct == 0 {
+            0
+        } else {
+            ((pct.saturating_mul(inner_w).saturating_add(50)) / 100).clamp(1, inner_w)
+        };
+        if fill_w > 0 {
+            fb.fill_rect(
+                Rect::new(x.saturating_add(2), y.saturating_add(2), fill_w, 6),
+                self.fill,
+            );
+        }
+    }
+}
 
 /// Immutable [`Drawable`] glyph rendering a crisp pixel-art Settings gear (`⚙`) centered in `rect`.
 #[derive(Clone, Copy)]
@@ -93,29 +176,119 @@ impl Drawable for PowerGlyph {
     }
 }
 
+/// [`Drawable`] decorator painting a rounded keyboard-focus frame around a status-pill trigger
+/// before delegating glyph rendering to `origin`.
+#[derive(Clone, Copy)]
+struct FocusedPillTrigger<D> {
+    origin: D,
+    rect: Rect,
+    theme: DesktopTheme,
+}
+
+impl<D> FocusedPillTrigger<D> {
+    const fn new(origin: D, rect: Rect, theme: DesktopTheme) -> Self {
+        Self {
+            origin,
+            rect,
+            theme,
+        }
+    }
+}
+
+impl<D: Drawable> Drawable for FocusedPillTrigger<D> {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        RoundedBox::new(self.rect, 6, self.theme.accent_soft).draw(fb);
+        RoundedOutline::new(self.rect, 6, self.theme.accent).draw(fb);
+        self.origin.draw(fb);
+    }
+}
+
+/// Immutable [`Drawable`] cluster painting the status-pill Wi-Fi and battery icons.
+#[derive(Clone, Copy)]
+struct PillTelemetryCluster<'a> {
+    geom: PillGeometry,
+    telemetry: crate::scene::StatusTelemetry<'a>,
+    theme: DesktopTheme,
+}
+
+impl<'a> PillTelemetryCluster<'a> {
+    const fn new(
+        geom: PillGeometry,
+        telemetry: crate::scene::StatusTelemetry<'a>,
+        theme: DesktopTheme,
+    ) -> Self {
+        Self {
+            geom,
+            telemetry,
+            theme,
+        }
+    }
+}
+
+impl Drawable for PillTelemetryCluster<'_> {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        let pill = self.geom.bounds();
+        let wifi_col = if self.telemetry.wifi_connected() {
+            self.theme.ok
+        } else {
+            self.theme.text_muted
+        };
+        let bat_low = self.telemetry.battery_percent() <= 20;
+        let bat_fill = if bat_low {
+            self.theme.err
+        } else {
+            self.theme.ok
+        };
+        let bat_outline = if bat_low {
+            self.theme.err
+        } else {
+            self.theme.text_soft
+        };
+        let icon_y = pill.y().saturating_add(pill.height().saturating_sub(12) / 2);
+        let has_actions =
+            self.geom.settings_button().is_some() && self.geom.power_button().is_some();
+        let (wifi_x, bat_x) = if has_actions {
+            (
+                pill.right().saturating_sub(94),
+                pill.right().saturating_sub(74),
+            )
+        } else {
+            (
+                pill.right().saturating_sub(42),
+                pill.right().saturating_sub(22),
+            )
+        };
+        WifiGlyph::new(Rect::new(wifi_x, icon_y, 13, 12), wifi_col).draw(fb);
+        BatteryGlyph::new(
+            Rect::new(bat_x, icon_y, 17, 12),
+            self.telemetry.battery_percent(),
+            bat_outline,
+            bat_fill,
+        )
+        .draw(fb);
+    }
+}
+
 /// Immutable [`Drawable`] cluster painting the status-pill divider, `⚙` Settings trigger,
-/// and `⏻` Power trigger.
+/// and `⏻` Power trigger (with [`FocusedPillTrigger`] decorator when `focused_action` is `Some`).
 #[derive(Clone, Copy)]
 struct PillActionCluster {
-    pill: Rect,
-    settings_rect: Rect,
-    power_rect: Rect,
+    geom: PillGeometry,
+    focused_action: Option<StatusPillAction>,
     power_active: bool,
     theme: DesktopTheme,
 }
 
 impl PillActionCluster {
     const fn new(
-        pill: Rect,
-        settings_rect: Rect,
-        power_rect: Rect,
+        geom: PillGeometry,
+        focused_action: Option<StatusPillAction>,
         power_active: bool,
         theme: DesktopTheme,
     ) -> Self {
         Self {
-            pill,
-            settings_rect,
-            power_rect,
+            geom,
+            focused_action,
             power_active,
             theme,
         }
@@ -124,24 +297,49 @@ impl PillActionCluster {
 
 impl Drawable for PillActionCluster {
     fn draw<F: Framebuffer>(&self, fb: &mut F) {
-        let sep_x = self.settings_rect.x().saturating_sub(4);
+        let (Some(settings_rect), Some(power_rect)) =
+            (self.geom.settings_button(), self.geom.power_button())
+        else {
+            return;
+        };
+        let pill = self.geom.bounds();
+        let sep_x = settings_rect.x().saturating_sub(4);
         fb.fill_rect(
             Rect::new(
                 sep_x,
-                self.pill.y().saturating_add(6),
+                pill.y().saturating_add(6),
                 1,
-                self.pill.height().saturating_sub(12),
+                pill.height().saturating_sub(12),
             ),
             self.theme.border_soft,
         );
-        SettingsGearGlyph::new(self.settings_rect, self.theme.text_soft, self.theme.pill_bg)
+        if self.focused_action == Some(StatusPillAction::Settings) {
+            FocusedPillTrigger::new(
+                SettingsGearGlyph::new(settings_rect, self.theme.accent, self.theme.accent_soft),
+                settings_rect,
+                self.theme,
+            )
             .draw(fb);
-        let power_ink = if self.power_active {
-            self.theme.accent
         } else {
-            self.theme.text_soft
-        };
-        PowerGlyph::new(self.power_rect, power_ink, self.theme.pill_bg).draw(fb);
+            SettingsGearGlyph::new(settings_rect, self.theme.text_soft, self.theme.pill_bg)
+                .draw(fb);
+        }
+
+        if self.focused_action == Some(StatusPillAction::Power) {
+            FocusedPillTrigger::new(
+                PowerGlyph::new(power_rect, self.theme.accent, self.theme.accent_soft),
+                power_rect,
+                self.theme,
+            )
+            .draw(fb);
+        } else {
+            let power_ink = if self.power_active {
+                self.theme.accent
+            } else {
+                self.theme.text_soft
+            };
+            PowerGlyph::new(power_rect, power_ink, self.theme.pill_bg).draw(fb);
+        }
     }
 }
 
@@ -178,8 +376,14 @@ impl<L: RenderLayer> RenderLayer for StatusPillLayer<L> {
         let chrome = scene.chrome();
         let telemetry = chrome.telemetry();
 
+        let pill_focused = chrome.nav_focus() == NavFocus::NavStatus;
+        let pill_border = if pill_focused {
+            theme.accent
+        } else {
+            theme.pill_border
+        };
         RoundedBox::new(pill, 10, theme.pill_bg).draw(fb);
-        RoundedOutline::new(pill, 10, theme.pill_border).draw(fb);
+        RoundedOutline::new(pill, 10, pill_border).draw(fb);
 
         let text_y = pill.y().saturating_add(11);
         let mut clipped = ClippedFramebuffer::new(fb, pill.inset(2));
@@ -200,40 +404,13 @@ impl<L: RenderLayer> RenderLayer for StatusPillLayer<L> {
             1,
         );
 
-        let wifi_col = if telemetry.wifi_connected() {
-            theme.ok
-        } else {
-            theme.text_muted
-        };
-        let bat_col = if telemetry.battery_percent() <= 20 {
-            theme.err
-        } else {
-            theme.ok
-        };
-        let cy = pill.y().saturating_add(pill.height() / 2);
-        let has_actions =
-            pill_geom.settings_button().is_some() && pill_geom.power_button().is_some();
-        let (wifi_x, bat_x) = if has_actions {
-            (
-                pill.right().saturating_sub(74),
-                pill.right().saturating_sub(62),
-            )
-        } else {
-            (
-                pill.right().saturating_sub(24),
-                pill.right().saturating_sub(12),
-            )
-        };
-        FilledDisc::new(wifi_x, cy, 3, wifi_col).draw(&mut clipped);
-        FilledDisc::new(bat_x, cy, 3, bat_col).draw(&mut clipped);
+        PillTelemetryCluster::new(pill_geom, telemetry, theme).draw(&mut clipped);
 
-        if let (Some(settings_rect), Some(power_rect)) =
-            (pill_geom.settings_button(), pill_geom.power_button())
-        {
+        if pill_geom.settings_button().is_some() && pill_geom.power_button().is_some() {
+            let focused_action = pill_focused.then_some(chrome.pill_action());
             PillActionCluster::new(
-                pill,
-                settings_rect,
-                power_rect,
+                pill_geom,
+                focused_action,
                 chrome.power_modal().is_open(),
                 theme,
             )

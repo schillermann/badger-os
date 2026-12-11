@@ -40,11 +40,12 @@ pub use layer::{
 };
 pub use scene::{
     AppControls, ChromeState, ClampedListNav, DesktopCommand, DesktopControls,
-    DesktopLayoutMetrics, DesktopScene, GlobalNavControls, HitRegion, InputEvent,
-    IntentOverlayState, NavDirection, NavFocus, NavState, NavStep, NullControls, OverlayGeometry,
-    PillGeometry, PointerControls, PowerAction, PowerModalControls, PowerModalState, RailAwareNav,
-    RailPeek, RailViewState, RegionRingNav, SearchControls, SearchVisibility, SplitAwareNav,
-    StageGeometry, StandardControls, StatusTelemetry, TaskRailControls, UiFrame, VerticalDirection,
+    DesktopLayoutMetrics, DesktopScene, FullscreenAwareNav, GlobalNavControls, HitRegion,
+    InputEvent, IntentOverlayState, NavDirection, NavFocus, NavState, NavStep, NullControls,
+    OverlayGeometry, PillGeometry, PointerControls, PowerAction, PowerModalControls,
+    PowerModalState, RailAwareNav, RailPeek, RailViewState, RegionRingNav, SearchControls,
+    SearchVisibility, SplitAwareNav, StageGeometry, StandardControls, StatusPillAction,
+    StatusPillControls, StatusTelemetry, TaskRailControls, UiFrame, VerticalDirection,
     VerticalStep, WrappingListNav, DEFAULT_RAIL_PEEK_MS,
 };
 pub use surface::{

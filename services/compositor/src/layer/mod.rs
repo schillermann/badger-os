@@ -394,4 +394,61 @@ mod tests {
         );
         assert_ne!(hash_closed, hash_open);
     }
+
+    #[test]
+    fn status_pill_paints_wifi_battery_icons_and_keyboard_focus_highlight() {
+        let mut ws = Workspace::new();
+        ws.open_task(
+            TaskKind::Note,
+            "Notes",
+            "Draft",
+            TaskStatus::Idle,
+            true,
+        )
+        .unwrap();
+
+        let theme = DesktopTheme::for_mode(ThemeMode::Light);
+        let proposals = IntentEngine::new().resolve("");
+        let compositor = DesktopCompositor::new();
+        let mut buf = [0u32; 640 * 360];
+
+        let low_battery_telemetry = StatusTelemetry::new("10:00", "WED 09 DEC", true, 15);
+        let focused_settings_scene = DesktopScene::new(
+            &ws,
+            IntentOverlayState::closed(proposals),
+            ChromeState::basic(NavFocus::NavStatus, low_battery_telemetry)
+                .with_pill_action(crate::scene::StatusPillAction::Settings),
+            theme,
+            None,
+        );
+        let (has_wifi_ok, has_low_bat_err, settings_focused_accent, power_unfocused) = {
+            let mut fb = SliceFramebuffer::new(&mut buf, 640, 360).unwrap();
+            let report = compositor.render(&focused_settings_scene, &mut fb);
+            let pill_geom = report.metrics().pill().expect("pill");
+            let pill = pill_geom.bounds();
+            let settings_rect = pill_geom.settings_button().expect("settings button");
+            let power_rect = pill_geom.power_button().expect("power button");
+            let wifi_region = Rect::new(pill.right().saturating_sub(96), pill.y(), 16, pill.height());
+            let bat_region = Rect::new(pill.right().saturating_sub(76), pill.y(), 20, pill.height());
+            let has_color = |r: Rect, color: crate::surface::Color| {
+                (r.y()..r.bottom()).any(|y| (r.x()..r.right()).any(|x| fb.get_pixel(x, y) == color))
+            };
+            (
+                has_color(wifi_region, theme.ok),
+                has_color(bat_region, theme.err),
+                has_color(settings_rect.inset(4), theme.accent),
+                !has_color(power_rect.inset(4), theme.accent),
+            )
+        };
+        assert!(has_wifi_ok, "Wi-Fi icon must paint connected ink");
+        assert!(has_low_bat_err, "Low battery icon must paint warning fill");
+        assert!(
+            settings_focused_accent,
+            "Settings trigger must highlight with accent in NavStatus"
+        );
+        assert!(
+            power_unfocused,
+            "Unselected Power trigger must not highlight with accent"
+        );
+    }
 }

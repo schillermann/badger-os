@@ -6,11 +6,11 @@
 use badger_abi::TaskStatus;
 use badger_compositor::{
     ChromeState, ClampedListNav, DesktopCommand, DesktopCompositor, DesktopControls,
-    DesktopLayoutMetrics, DesktopScene, DesktopTheme, InputEvent, IntentOverlayState,
-    NavDirection, NavFocus, NavState, NavStep, PixelChecksum, PointerControls, PowerAction,
-    PowerModalControls, PowerModalState, RailAwareNav, RailPeek, RailViewState, Rect,
+    DesktopLayoutMetrics, DesktopScene, DesktopTheme, FullscreenAwareNav, InputEvent,
+    IntentOverlayState, NavDirection, NavFocus, NavState, NavStep, PixelChecksum, PointerControls,
+    PowerAction, PowerModalControls, PowerModalState, RailAwareNav, RailPeek, RailViewState, Rect,
     RegionRingNav, SearchVisibility, SliceFramebuffer, SplitAwareNav, StandardControls,
-    StatusTelemetry, ThemeMode, VerticalDirection, VerticalStep, WrappingListNav,
+    StatusPillAction, StatusTelemetry, ThemeMode, VerticalDirection, VerticalStep, WrappingListNav,
     DEFAULT_RAIL_PEEK_MS,
 };
 use badger_core::{Console, Kernel, LiveKernel, Scribe, TaggedConsole};
@@ -289,20 +289,32 @@ impl PowerSession {
     }
 }
 
-/// Encapsulated navigation cursor combining `NavFocus`, picked rail slot, and hidden-rail peek.
+/// Encapsulated navigation cursor combining `NavFocus`, picked rail slot, hidden-rail peek,
+/// and highlighted Status Pill trigger.
 struct NavCursor {
     focus: NavFocus,
     rail_selected: usize,
     rail_peek: RailPeek,
+    pill_action: StatusPillAction,
 }
 
 impl NavCursor {
-    const fn new(focus: NavFocus, rail_selected: usize, rail_peek: RailPeek) -> Self {
+    const fn from_parts(
+        focus: NavFocus,
+        rail_selected: usize,
+        rail_peek: RailPeek,
+        pill_action: StatusPillAction,
+    ) -> Self {
         Self {
             focus,
             rail_selected,
             rail_peek,
+            pill_action,
         }
+    }
+
+    const fn new(focus: NavFocus, rail_selected: usize, rail_peek: RailPeek) -> Self {
+        Self::from_parts(focus, rail_selected, rail_peek, StatusPillAction::Settings)
     }
 
     const fn focus(&self) -> NavFocus {
@@ -311,6 +323,10 @@ impl NavCursor {
 
     const fn rail_selected(&self) -> usize {
         self.rail_selected
+    }
+
+    const fn pill_action(&self) -> StatusPillAction {
+        self.pill_action
     }
 
     const fn view_state(&self) -> RailViewState {
@@ -323,6 +339,19 @@ impl NavCursor {
 
     fn set_rail_selected(&mut self, idx: usize) {
         self.rail_selected = idx;
+    }
+
+    fn reset_pill_action(&mut self) {
+        self.pill_action = StatusPillAction::Settings;
+    }
+
+    fn step_pill(&mut self, direction: VerticalDirection) -> bool {
+        let next = self.pill_action.step(direction);
+        if next == self.pill_action {
+            return false;
+        }
+        self.pill_action = next;
+        true
     }
 
     fn observe_peek(&mut self, workspace: &Workspace, now_ms: u64) -> bool {
@@ -579,7 +608,16 @@ impl DesktopSession {
                     false
                 }
             }
-            DesktopCommand::ToggleFullscreen => self.workspace.toggle_fullscreen().is_ok(),
+            DesktopCommand::ToggleFullscreen => {
+                if self.workspace.toggle_fullscreen().is_ok() {
+                    if self.workspace.is_fullscreen() && self.nav.focus() == NavFocus::NavStatus {
+                        self.nav.set_focus(NavFocus::NavApp);
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
             DesktopCommand::ToggleSplit => self.workspace.toggle_split().is_ok(),
             DesktopCommand::CycleRailMode => {
                 let next = match self.workspace.rail_mode() {
@@ -610,6 +648,8 @@ impl DesktopSession {
                 true
             }
             DesktopCommand::OpenSettings => self.open_settings_app(),
+            DesktopCommand::StepStatusPill(direction) => self.nav.step_pill(direction),
+            DesktopCommand::ConfirmStatusPill => self.execute(self.nav.pill_action().command()),
             DesktopCommand::OpenPowerModal => {
                 self.intent.set_visibility(SearchVisibility::Closed);
                 self.power.open()
@@ -667,20 +707,28 @@ impl DesktopSession {
     }
 
     fn step_horizontal(&mut self, direction: NavDirection) -> bool {
-        let nav = RailAwareNav::new(
-            SplitAwareNav::new(RegionRingNav::new(), self.workspace.layout()),
-            self.workspace.rail_mode(),
+        let nav = FullscreenAwareNav::new(
+            RailAwareNav::new(
+                SplitAwareNav::new(RegionRingNav::new(), self.workspace.layout()),
+                self.workspace.rail_mode(),
+            ),
+            self.workspace.layout(),
         );
         let current = NavState::new(self.nav.focus(), self.workspace.active_split_slot());
         let next = nav.step(current, direction);
         let entering_tasks =
             next.focus() == NavFocus::NavTasks && self.nav.focus() != NavFocus::NavTasks;
+        let entering_status =
+            next.focus() == NavFocus::NavStatus && self.nav.focus() != NavFocus::NavStatus;
         self.nav.set_focus(next.focus());
         if let Some(slot) = next.split_slot() {
             self.workspace.focus_split_slot(slot);
         }
         if entering_tasks {
             self.nav.sync_rail(&self.workspace);
+        }
+        if entering_status {
+            self.nav.reset_pill_action();
         }
         self.intent
             .set_visibility(if self.nav.focus() == NavFocus::NavSearch {
@@ -742,7 +790,8 @@ impl DesktopSession {
                 telemetry,
                 self.nav.view_state(),
                 self.power.state(),
-            ),
+            )
+            .with_pill_action(self.nav.pill_action()),
             DesktopTheme::for_mode(self.theme),
             None,
         );

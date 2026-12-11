@@ -102,7 +102,9 @@ impl CardFocus {
     const fn from_nav(nav: NavFocus) -> Self {
         match nav {
             NavFocus::NavApp => Self::Focused,
-            NavFocus::Typing | NavFocus::NavSearch | NavFocus::NavTasks => Self::Unfocused,
+            NavFocus::Typing | NavFocus::NavStatus | NavFocus::NavSearch | NavFocus::NavTasks => {
+                Self::Unfocused
+            }
         }
     }
 
