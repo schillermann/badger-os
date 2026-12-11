@@ -5,16 +5,16 @@
 
 use badger_abi::TaskStatus;
 use badger_compositor::{
-    DesktopCompositor, DesktopScene, DesktopTheme, InputEvent, NavFocus, Rect, SliceFramebuffer,
-    StatusPillData, ThemeMode,
+    fnv1a_pixels, DesktopCompositor, DesktopScene, DesktopTheme, InputEvent, NavFocus, Rect,
+    SliceFramebuffer, StatusPillData, ThemeMode,
 };
 use badger_core::{Console, Kernel, LiveKernel, Scribe, TaggedConsole};
 use badger_dma::CoherentCache;
 use badger_intent::{IntentEngine, IntentResolver, OpenTaskRef, OpenTaskSwitchResolver};
 use badger_virtio::{LinearOffsetTranslator, VirtioDeviceKind, VirtioMmioTransport};
 use badger_virtio_gpu::{
-    AuditedDisplay, ClippedDisplay, CountedDisplay, DisplayGeometry, GpuDisplay, RingGpuLog,
-    VirtioGpuDriver, VirtioGpuMemory,
+    AuditedDisplay, ClippedDisplay, CountedDisplay, DisplayGeometry, GpuDisplay, GpuFault,
+    RingGpuLog, VirtioGpuDriver, VirtioGpuMemory,
 };
 use badger_virtio_input::{
     evdev, AuditedInputSource, CountedInputSource, EvdevInputSource, FkRawEventSource, InputSource,
@@ -291,7 +291,7 @@ impl DesktopSession {
     }
 
     #[inline(never)]
-    fn render_into(&self, fb: &mut DesktopFramebuffer) -> (Option<Rect>, u64) {
+    fn render_into(&self, fb: &mut DesktopFramebuffer) -> Option<Rect> {
         let mut resolver = OpenTaskSwitchResolver::<_, 8>::new(&self.intent);
         for task in self.workspace.tasks() {
             resolver.add_task(OpenTaskRef::new(
@@ -314,8 +314,91 @@ impl DesktopSession {
         );
         let mut surface = SliceFramebuffer::new(&mut fb.pixels, DESKTOP_WIDTH, DESKTOP_HEIGHT)
             .expect("desktop framebuffer dimensions valid");
-        let report = DesktopCompositor::new().render(&scene, &mut surface);
-        (report.dirty, surface.checksum())
+        DesktopCompositor::new().render(&scene, &mut surface).dirty
+    }
+}
+
+/// Minimal 1-method contract presenting a [`DesktopSession`] onto a scanout display.
+trait DesktopPresenter {
+    /// Renders `session` and flushes the resulting dirty rectangle to the display.
+    fn present(&mut self, session: &DesktopSession) -> Result<Option<Rect>, GpuFault>;
+}
+
+/// Minimal 1-method contract exposing read-only ARGB8888 scanout pixels for verification decorators.
+trait PixelSnapshot {
+    /// Read-only view of the currently rendered ARGB8888 scanout framebuffer.
+    fn pixels(&self) -> &[u32];
+}
+
+/// Zero-overhead live [`DesktopPresenter`] pairing the DMA framebuffer with `LiveGpu`.
+struct LiveDesktopPresenter {
+    fb: &'static mut DesktopFramebuffer,
+    gpu: LiveGpu,
+}
+
+impl LiveDesktopPresenter {
+    const fn new(fb: &'static mut DesktopFramebuffer, gpu: LiveGpu) -> Self {
+        Self { fb, gpu }
+    }
+
+    const fn gpu(&self) -> &LiveGpu {
+        &self.gpu
+    }
+}
+
+impl PixelSnapshot for LiveDesktopPresenter {
+    fn pixels(&self) -> &[u32] {
+        &self.fb.pixels
+    }
+}
+
+impl DesktopPresenter for LiveDesktopPresenter {
+    fn present(&mut self, session: &DesktopSession) -> Result<Option<Rect>, GpuFault> {
+        let dirty = session.render_into(self.fb);
+        if let Some(rect) = dirty {
+            self.gpu.flush_rect(rect)?;
+        }
+        Ok(dirty)
+    }
+}
+
+/// Generic boot-verification [`DesktopPresenter`] decorator computing a deterministic FNV-1a
+/// snapshot checksum after each presentation so live interactive frames pay zero hashing overhead.
+struct ChecksummedPresenter<P> {
+    origin: P,
+    last_checksum: Option<u64>,
+}
+
+impl<P> ChecksummedPresenter<P> {
+    const fn from_parts(origin: P, last_checksum: Option<u64>) -> Self {
+        Self {
+            origin,
+            last_checksum,
+        }
+    }
+
+    const fn new(origin: P) -> Self {
+        Self::from_parts(origin, None)
+    }
+
+    const fn last_checksum(&self) -> Option<u64> {
+        self.last_checksum
+    }
+
+    const fn inner(&self) -> &P {
+        &self.origin
+    }
+
+    fn into_inner(self) -> P {
+        self.origin
+    }
+}
+
+impl<P: DesktopPresenter + PixelSnapshot> DesktopPresenter for ChecksummedPresenter<P> {
+    fn present(&mut self, session: &DesktopSession) -> Result<Option<Rect>, GpuFault> {
+        let dirty = self.origin.present(session)?;
+        self.last_checksum = Some(fnv1a_pixels(self.origin.pixels()));
+        Ok(dirty)
     }
 }
 
@@ -358,8 +441,7 @@ impl NavSelfTest {
 
 /// Active graphical runtime held by [`DesktopLive`] when VirtIO-GPU & VirtIO-Input are present.
 struct ActiveDesktop {
-    fb: &'static mut DesktopFramebuffer,
-    gpu: LiveGpu,
+    presenter: LiveDesktopPresenter,
     input: LiveInput,
     session: DesktopSession,
 }
@@ -373,10 +455,7 @@ impl ActiveDesktop {
             }
         }
         if changed {
-            let (dirty, _) = self.session.render_into(self.fb);
-            if let Some(rect) = dirty {
-                let _ = self.gpu.flush_rect(rect);
-            }
+            let _ = self.presenter.present(&self.session);
         }
     }
 }
@@ -410,7 +489,7 @@ impl QemuDesktop {
             &fb.pixels,
         )
         .expect("VirtIO-GPU initialization failed");
-        let mut gpu = AuditedDisplay::new(
+        let gpu = AuditedDisplay::new(
             CountedDisplay::new(ClippedDisplay::new(raw_gpu)),
             RingGpuLog::<8>::new(),
         );
@@ -435,39 +514,53 @@ impl QemuDesktop {
         // Verify live VirtIO-Input queue polls cleanly with no spurious boot events.
         assert_eq!(input.poll_event(), Ok(None));
 
+        // Decorate presenter with FNV-1a checksum verification exclusively for boot self-test.
+        let mut verified = ChecksummedPresenter::new(LiveDesktopPresenter::new(fb, gpu));
+
         // 1. Render initial Calm Light desktop and flush dirty rect to live QEMU VirtIO-GPU.
         let mut session = DesktopSession::seeded();
-        let (dirty_1, hash_1) = session.render_into(fb);
-        let rect_1 = dirty_1.expect("initial desktop render must produce a dirty rect");
-        gpu.flush_rect(rect_1)
+        let dirty_1 = verified
+            .present(&session)
             .expect("VirtIO-GPU initial dirty-rect scanout failed");
-        assert_eq!(gpu.inner().flushes(), 1);
+        assert!(
+            dirty_1.is_some(),
+            "initial desktop render must produce a dirty rect"
+        );
+        let hash_1 = verified
+            .last_checksum()
+            .expect("boot presenter must record initial checksum");
+        assert_eq!(verified.inner().gpu().inner().flushes(), 1);
 
         // 2. Drive 1x CapsLock + WASD + Split through the identical evdev decorator stack.
         NavSelfTest::new().verify(&mut session);
 
         // 3. Re-render updated split desktop and flush dirty rect to live QEMU VirtIO-GPU.
-        let (dirty_2, hash_2) = session.render_into(fb);
+        let dirty_2 = verified
+            .present(&session)
+            .expect("VirtIO-GPU second dirty-rect scanout failed");
+        assert!(
+            dirty_2.is_some(),
+            "updated desktop render must produce a dirty rect"
+        );
+        let hash_2 = verified
+            .last_checksum()
+            .expect("boot presenter must record updated checksum");
         assert_ne!(
             hash_1, hash_2,
             "CapsLock+WASD navigation must update pixels"
         );
-        let rect_2 = dirty_2.expect("updated desktop render must produce a dirty rect");
-        gpu.flush_rect(rect_2)
-            .expect("VirtIO-GPU second dirty-rect scanout failed");
-        assert_eq!(gpu.inner().flushes(), 2);
-        assert_eq!(gpu.sink().total(), 2);
+        assert_eq!(verified.inner().gpu().inner().flushes(), 2);
+        assert_eq!(verified.inner().gpu().sink().total(), 2);
 
         Scribe::new(TaggedConsole::new(console, "[GFX  ] ")).inscribe_line(format_args!(
             "Self-test ok: VirtIO-GPU ({}x{}, dirty-rect scanout, {} flushes) & VirtIO-Input (1x CapsLock+WASD) verified",
             DESKTOP_WIDTH,
             DESKTOP_HEIGHT,
-            gpu.inner().flushes(),
+            verified.inner().gpu().inner().flushes(),
         ));
 
         ActiveDesktop {
-            fb,
-            gpu,
+            presenter: verified.into_inner(),
             input,
             session,
         }

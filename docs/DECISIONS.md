@@ -5,6 +5,13 @@ Short, binding records of architectural decisions, including the **rejected** al
 > Status values: **Accepted** (to be implemented), **Implemented**, **Rejected** (do not pursue without a new ADR).
 > Implementation style for all accepted ADRs: Elegant Objects (Yegor Bugayenko) — immutable value objects, code-free primary constructors, small polymorphic contracts, composition via **Decorators**, `Fk*` fakes for tests, pure `#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap.
 
+## Core Engineering Principles
+
+Every design and implementation change in Badger OS is bound by two guiding principles:
+
+1. **Avoid historical baggage wherever possible:** Do not inherit legacy OS protocols, redundant compatibility layers, or prototype/self-test leftovers in live runtime paths. Only bridge legacy formats at explicit external boundaries (e.g., UEFI, FAT32, Git, hardware MMIO specs).
+2. **Avoid unnecessary complexity wherever possible:** Keep the trusted core and drivers as small and direct as possible. Do not add speculative abstractions, premature wiring, or duplicate hardware ownership before a concrete architectural requirement justifies the complexity.
+
 | ADR | Title | Status | Date |
 | :-- | :-- | :-- | :-- |
 | [001](#adr-001-hybrid-ui-model--declarative-ui-trees-by-default-capability-gated-mediasurface) | Hybrid UI model: declarative UI trees + capability-gated `MediaSurface` | **Implemented** (2026-12-09) | 2026-12-08 |

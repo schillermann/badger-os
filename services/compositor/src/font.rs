@@ -70,6 +70,50 @@ impl BitmapFont {
     }
 }
 
+/// Maximum precomputed diagonal ramp length (`w + h - 1`) kept on the stack (`8 KiB`).
+const DIAGONAL_RAMP_CAP: usize = 2048;
+
+/// Immutable 1D diagonal color lookup table for [`fill_diagonal_gradient`].
+///
+/// Precomputes `w + h - 1` interpolated ARGB8888 colors once instead of performing
+/// three integer divisions per pixel across the full 2D framebuffer.
+struct DiagonalRamp {
+    colors: [u32; DIAGONAL_RAMP_CAP],
+    len: usize,
+}
+
+impl DiagonalRamp {
+    const fn from_parts(colors: [u32; DIAGONAL_RAMP_CAP], len: usize) -> Self {
+        Self { colors, len }
+    }
+
+    fn precomputed(start: Color, mid: Color, end: Color, max_sum: u32) -> Option<Self> {
+        let len = (max_sum as usize).checked_add(1)?;
+        if len > DIAGONAL_RAMP_CAP {
+            return None;
+        }
+        let half = (max_sum / 2).max(1);
+        let tail = max_sum.saturating_sub(half).max(1);
+        let mut colors = [0_u32; DIAGONAL_RAMP_CAP];
+        for (idx, slot) in colors.iter_mut().take(len).enumerate() {
+            let pos = idx as u32;
+            let color = if pos <= half {
+                start.lerp(mid, pos, half)
+            } else {
+                mid.lerp(end, pos - half, tail)
+            };
+            *slot = color.raw();
+        }
+        Some(Self::from_parts(colors, len))
+    }
+
+    fn row_slice(&self, dy: u32, width: u32) -> &[u32] {
+        let start = dy as usize;
+        let end = (start + width as usize).min(self.len);
+        &self.colors[start..end]
+    }
+}
+
 /// Paints a 3-stop diagonal linear gradient across `rect` (`start -> mid -> end`).
 pub fn fill_diagonal_gradient<F: Framebuffer>(
     fb: &mut F,
@@ -87,8 +131,17 @@ pub fn fill_diagonal_gradient<F: Framebuffer>(
         .saturating_sub(1)
         .saturating_add(bounds.height().saturating_sub(1))
         .max(1);
-    let half = (max_sum / 2).max(1);
 
+    if let Some(ramp) = DiagonalRamp::precomputed(start, mid, end, max_sum) {
+        for py in bounds.y()..bounds.bottom() {
+            let dy = py - bounds.y();
+            fb.blit_row(bounds.x(), py, ramp.row_slice(dy, bounds.width()));
+        }
+        return;
+    }
+
+    let half = (max_sum / 2).max(1);
+    let tail = max_sum.saturating_sub(half).max(1);
     for py in bounds.y()..bounds.bottom() {
         let dy = py - bounds.y();
         for px in bounds.x()..bounds.right() {
@@ -97,10 +150,110 @@ pub fn fill_diagonal_gradient<F: Framebuffer>(
             let color = if pos <= half {
                 start.lerp(mid, pos, half)
             } else {
-                mid.lerp(end, pos - half, max_sum.saturating_sub(half).max(1))
+                mid.lerp(end, pos - half, tail)
             };
             fb.put_pixel(px, py, color);
         }
+    }
+}
+
+/// Immutable rounded-rectangle band geometry decomposing a rounded rect into a solid middle
+/// band plus symmetric horizontal corner spans (eliminating per-pixel interior loops).
+#[derive(Clone, Copy)]
+struct RoundedRectGeometry {
+    rect: Rect,
+    radius: u32,
+    radius_sq: u32,
+    left_in: u32,
+    right_in: u32,
+    top_in: u32,
+    bottom_in: u32,
+}
+
+impl RoundedRectGeometry {
+    const fn from_parts(
+        rect: Rect,
+        radius: u32,
+        radius_sq: u32,
+        left_in: u32,
+        right_in: u32,
+        top_in: u32,
+        bottom_in: u32,
+    ) -> Self {
+        Self {
+            rect,
+            radius,
+            radius_sq,
+            left_in,
+            right_in,
+            top_in,
+            bottom_in,
+        }
+    }
+
+    const fn clamped(rect: Rect, radius: u32) -> Self {
+        let r = {
+            let half_w = rect.width() / 2;
+            let half_h = rect.height() / 2;
+            let min_half = if half_w < half_h { half_w } else { half_h };
+            if radius < min_half {
+                radius
+            } else {
+                min_half
+            }
+        };
+        Self::from_parts(
+            rect,
+            r,
+            r.saturating_mul(r),
+            rect.x().saturating_add(r),
+            rect.right().saturating_sub(r),
+            rect.y().saturating_add(r),
+            rect.bottom().saturating_sub(r),
+        )
+    }
+
+    const fn corner_inset(self, dy: u32) -> u32 {
+        let dy_sq = dy.saturating_mul(dy);
+        let mut inset = 0_u32;
+        while inset < self.radius {
+            let dx = self.radius - inset;
+            if dx.saturating_mul(dx).saturating_add(dy_sq) <= self.radius_sq {
+                break;
+            }
+            inset += 1;
+        }
+        inset
+    }
+
+    const fn corner_span(self, py: u32, cy: u32) -> Rect {
+        let inset = self.corner_inset(py.abs_diff(cy));
+        let x0 = self.rect.x().saturating_add(inset);
+        let x1 = self.rect.right().saturating_sub(inset);
+        if x1 <= x0 {
+            Rect::new(x0, py, 0, 1)
+        } else {
+            Rect::new(x0, py, x1 - x0, 1)
+        }
+    }
+
+    const fn middle_band(self) -> Rect {
+        Rect::new(
+            self.rect.x(),
+            self.top_in,
+            self.rect.width(),
+            self.bottom_in.saturating_sub(self.top_in),
+        )
+    }
+
+    const fn corner_boxes(self) -> [Rect; 4] {
+        let r = self.radius;
+        [
+            Rect::new(self.rect.x(), self.rect.y(), r, r),
+            Rect::new(self.right_in, self.rect.y(), r, r),
+            Rect::new(self.rect.x(), self.bottom_in, r, r),
+            Rect::new(self.right_in, self.bottom_in, r, r),
+        ]
     }
 }
 
@@ -110,18 +263,31 @@ pub fn fill_rounded_rect<F: Framebuffer>(fb: &mut F, rect: Rect, radius: u32, co
     if bounds.is_empty() || color.alpha() == 0 {
         return;
     }
-    let r = radius.min(rect.width() / 2).min(rect.height() / 2);
-    if r == 0 {
+    let geom = RoundedRectGeometry::clamped(rect, radius);
+    if geom.radius == 0 {
         fb.fill_rect(bounds, color);
         return;
     }
 
-    let r_sq = r.saturating_mul(r);
-    for py in bounds.y()..bounds.bottom() {
-        for px in bounds.x()..bounds.right() {
-            if inside_rounded_rect(px, py, rect, r, r_sq) {
-                fb.blend_pixel(px, py, color);
-            }
+    let top_end = geom.top_in.min(bounds.bottom());
+    for py in bounds.y()..top_end {
+        let span = geom.corner_span(py, geom.top_in).intersect(bounds);
+        if !span.is_empty() {
+            fb.fill_rect(span, color);
+        }
+    }
+
+    let middle = geom.middle_band().intersect(bounds);
+    if !middle.is_empty() {
+        fb.fill_rect(middle, color);
+    }
+
+    let bottom_start = geom.bottom_in.max(bounds.y());
+    let bottom_cy = geom.bottom_in.saturating_sub(1);
+    for py in bottom_start..bounds.bottom() {
+        let span = geom.corner_span(py, bottom_cy).intersect(bounds);
+        if !span.is_empty() {
+            fb.fill_rect(span, color);
         }
     }
 }
@@ -132,18 +298,54 @@ pub fn stroke_rounded_rect<F: Framebuffer>(fb: &mut F, rect: Rect, radius: u32, 
     if bounds.is_empty() || color.alpha() == 0 {
         return;
     }
-    let r = radius.min(rect.width() / 2).min(rect.height() / 2);
-    let r_sq = r.saturating_mul(r);
+    let geom = RoundedRectGeometry::clamped(rect, radius);
     let inner = rect.inset(1);
-    let inner_r = r.saturating_sub(1);
-    let inner_r_sq = inner_r.saturating_mul(inner_r);
+    if inner.is_empty() {
+        fill_rounded_rect(fb, rect, geom.radius, color);
+        return;
+    }
 
-    for py in bounds.y()..bounds.bottom() {
-        for px in bounds.x()..bounds.right() {
-            if inside_rounded_rect(px, py, rect, r, r_sq)
-                && (inner.is_empty() || !inside_rounded_rect(px, py, inner, inner_r, inner_r_sq))
-            {
-                fb.blend_pixel(px, py, color);
+    let horiz_w = geom.right_in.saturating_sub(geom.left_in);
+    if horiz_w > 0 {
+        let top_edge = Rect::new(geom.left_in, rect.y(), horiz_w, 1).intersect(bounds);
+        if !top_edge.is_empty() {
+            fb.fill_rect(top_edge, color);
+        }
+        let bottom_edge =
+            Rect::new(geom.left_in, rect.bottom().saturating_sub(1), horiz_w, 1).intersect(bounds);
+        if !bottom_edge.is_empty() {
+            fb.fill_rect(bottom_edge, color);
+        }
+    }
+
+    let vert_h = geom.bottom_in.saturating_sub(geom.top_in);
+    if vert_h > 0 {
+        let left_edge = Rect::new(rect.x(), geom.top_in, 1, vert_h).intersect(bounds);
+        if !left_edge.is_empty() {
+            fb.fill_rect(left_edge, color);
+        }
+        let right_edge =
+            Rect::new(rect.right().saturating_sub(1), geom.top_in, 1, vert_h).intersect(bounds);
+        if !right_edge.is_empty() {
+            fb.fill_rect(right_edge, color);
+        }
+    }
+
+    if geom.radius == 0 {
+        return;
+    }
+
+    let inner_r = geom.radius.saturating_sub(1);
+    let inner_r_sq = inner_r.saturating_mul(inner_r);
+    for corner in geom.corner_boxes() {
+        let clipped = corner.intersect(bounds);
+        for py in clipped.y()..clipped.bottom() {
+            for px in clipped.x()..clipped.right() {
+                if inside_rounded_rect(px, py, rect, geom.radius, geom.radius_sq)
+                    && !inside_rounded_rect(px, py, inner, inner_r, inner_r_sq)
+                {
+                    fb.blend_pixel(px, py, color);
+                }
             }
         }
     }
@@ -295,5 +497,94 @@ const fn glyph_rows(ch: char) -> [u8; 7] {
         'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
         'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
         _ => [0x0E, 0x11, 0x02, 0x04, 0x00, 0x04, 0x00],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::surface::{ClippedFramebuffer, FkFramebuffer};
+
+    #[test]
+    fn diagonal_gradient_ramp_matches_per_pixel_formula() {
+        let mut fast = FkFramebuffer::<{ 64 * 48 }>::new(64, 48).unwrap();
+        let mut ref_fb = FkFramebuffer::<{ 64 * 48 }>::new(64, 48).unwrap();
+        let rect = Rect::new(4, 3, 55, 41);
+        let start = Color::rgb(0xE8, 0xEE, 0xF5);
+        let mid = Color::rgb(0xF6, 0xF7, 0xFB);
+        let end = Color::rgb(0xE2, 0xEC, 0xF8);
+
+        fill_diagonal_gradient(&mut fast, rect, start, mid, end);
+
+        let max_sum = (rect.width() - 1) + (rect.height() - 1);
+        let half = (max_sum / 2).max(1);
+        for py in rect.y()..rect.bottom() {
+            for px in rect.x()..rect.right() {
+                let pos = (px - rect.x()) + (py - rect.y());
+                let color = if pos <= half {
+                    start.lerp(mid, pos, half)
+                } else {
+                    mid.lerp(end, pos - half, max_sum.saturating_sub(half).max(1))
+                };
+                ref_fb.put_pixel(px, py, color);
+            }
+        }
+        assert_eq!(fast.pixels(), ref_fb.pixels());
+    }
+
+    #[test]
+    fn rounded_rect_fill_and_stroke_match_per_pixel_predicate() {
+        for radius in [0, 1, 6, 12, 20] {
+            let mut fast = FkFramebuffer::<{ 64 * 48 }>::new(64, 48).unwrap();
+            let mut ref_fb = FkFramebuffer::<{ 64 * 48 }>::new(64, 48).unwrap();
+            let bg = Color::rgb(0x20, 0x30, 0x40);
+            fast.fill_rect(Rect::new(0, 0, 64, 48), bg);
+            ref_fb.fill_rect(Rect::new(0, 0, 64, 48), bg);
+
+            let rect = Rect::new(5, 4, 47, 35);
+            let fill_col = Color::argb(200, 0xFF, 0xFF, 0xFF);
+            let stroke_col = Color::rgb(0x3B, 0x82, 0xF6);
+
+            fill_rounded_rect(&mut fast, rect, radius, fill_col);
+            stroke_rounded_rect(&mut fast, rect, radius, stroke_col);
+
+            let r = radius.min(rect.width() / 2).min(rect.height() / 2);
+            let r_sq = r * r;
+            let inner = rect.inset(1);
+            let inner_r = r.saturating_sub(1);
+            let inner_r_sq = inner_r * inner_r;
+            for py in rect.y()..rect.bottom() {
+                for px in rect.x()..rect.right() {
+                    if inside_rounded_rect(px, py, rect, r, r_sq) {
+                        ref_fb.blend_pixel(px, py, fill_col);
+                    }
+                    if inside_rounded_rect(px, py, rect, r, r_sq)
+                        && (inner.is_empty()
+                            || !inside_rounded_rect(px, py, inner, inner_r, inner_r_sq))
+                    {
+                        ref_fb.blend_pixel(px, py, stroke_col);
+                    }
+                }
+            }
+            assert_eq!(
+                fast.pixels(),
+                ref_fb.pixels(),
+                "mismatch for radius={radius}"
+            );
+        }
+    }
+
+    #[test]
+    fn clipped_blit_row_respects_clip_bounds() {
+        let mut fb = FkFramebuffer::<{ 16 * 8 }>::new(16, 8).unwrap();
+        let row = [Color::rgb(0x11, 0x22, 0x33).raw(); 10];
+        {
+            let mut clipped = ClippedFramebuffer::new(&mut fb, Rect::new(4, 2, 5, 3));
+            clipped.blit_row(2, 3, &row);
+        }
+        assert_eq!(fb.get_pixel(3, 3), Color::TRANSPARENT);
+        assert_eq!(fb.get_pixel(4, 3), Color::rgb(0x11, 0x22, 0x33));
+        assert_eq!(fb.get_pixel(8, 3), Color::rgb(0x11, 0x22, 0x33));
+        assert_eq!(fb.get_pixel(9, 3), Color::TRANSPARENT);
     }
 }

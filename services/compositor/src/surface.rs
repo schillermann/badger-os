@@ -283,6 +283,17 @@ pub trait Framebuffer {
             }
         }
     }
+
+    /// Copies a contiguous horizontal span of opaque ARGB8888 pixels starting at `(x, y)`.
+    fn blit_row(&mut self, x: u32, y: u32, pixels: &[u32]) {
+        if y >= self.height() || x >= self.width() || pixels.is_empty() {
+            return;
+        }
+        let count = pixels.len().min((self.width() - x) as usize);
+        for (offset, &raw) in pixels[..count].iter().enumerate() {
+            self.put_pixel(x + offset as u32, y, Color::from_argb_u32(raw));
+        }
+    }
 }
 
 impl<F: Framebuffer + ?Sized> Framebuffer for &mut F {
@@ -308,6 +319,10 @@ impl<F: Framebuffer + ?Sized> Framebuffer for &mut F {
 
     fn fill_rect(&mut self, rect: Rect, color: Color) {
         (**self).fill_rect(rect, color);
+    }
+
+    fn blit_row(&mut self, x: u32, y: u32, pixels: &[u32]) {
+        (**self).blit_row(x, y, pixels);
     }
 }
 
@@ -383,9 +398,9 @@ impl Framebuffer for SliceFramebuffer<'_> {
         if bounds.is_empty() || color.alpha() == 0 {
             return;
         }
+        let stride = self.width as usize;
         if color.alpha() == 255 {
             let raw = color.raw();
-            let stride = self.width as usize;
             for py in bounds.y()..bounds.bottom() {
                 let start = (py as usize) * stride + (bounds.x() as usize);
                 let end = start + (bounds.width() as usize);
@@ -393,11 +408,22 @@ impl Framebuffer for SliceFramebuffer<'_> {
             }
         } else {
             for py in bounds.y()..bounds.bottom() {
-                for px in bounds.x()..bounds.right() {
-                    self.blend_pixel(px, py, color);
+                let start = (py as usize) * stride + (bounds.x() as usize);
+                let end = start + (bounds.width() as usize);
+                for dst in &mut self.pixels[start..end] {
+                    *dst = color.blend_over(Color::from_argb_u32(*dst)).raw();
                 }
             }
         }
+    }
+
+    fn blit_row(&mut self, x: u32, y: u32, pixels: &[u32]) {
+        if y >= self.height || x >= self.width || pixels.is_empty() {
+            return;
+        }
+        let count = pixels.len().min((self.width - x) as usize);
+        let start = (y as usize) * (self.width as usize) + (x as usize);
+        self.pixels[start..start + count].copy_from_slice(&pixels[..count]);
     }
 }
 
@@ -472,9 +498,9 @@ impl<const PIXELS: usize> Framebuffer for FkFramebuffer<PIXELS> {
         if bounds.is_empty() || color.alpha() == 0 {
             return;
         }
+        let stride = self.width as usize;
         if color.alpha() == 255 {
             let raw = color.raw();
-            let stride = self.width as usize;
             for py in bounds.y()..bounds.bottom() {
                 let start = (py as usize) * stride + (bounds.x() as usize);
                 let end = start + (bounds.width() as usize);
@@ -482,11 +508,22 @@ impl<const PIXELS: usize> Framebuffer for FkFramebuffer<PIXELS> {
             }
         } else {
             for py in bounds.y()..bounds.bottom() {
-                for px in bounds.x()..bounds.right() {
-                    self.blend_pixel(px, py, color);
+                let start = (py as usize) * stride + (bounds.x() as usize);
+                let end = start + (bounds.width() as usize);
+                for dst in &mut self.pixels[start..end] {
+                    *dst = color.blend_over(Color::from_argb_u32(*dst)).raw();
                 }
             }
         }
+    }
+
+    fn blit_row(&mut self, x: u32, y: u32, pixels: &[u32]) {
+        if y >= self.height || x >= self.width || pixels.is_empty() {
+            return;
+        }
+        let count = pixels.len().min((self.width - x) as usize);
+        let start = (y as usize) * (self.width as usize) + (x as usize);
+        self.pixels[start..start + count].copy_from_slice(&pixels[..count]);
     }
 }
 
@@ -546,6 +583,21 @@ impl<F: Framebuffer> Framebuffer for ClippedFramebuffer<F> {
         if !clipped.is_empty() {
             self.origin.fill_rect(clipped, color);
         }
+    }
+
+    fn blit_row(&mut self, x: u32, y: u32, pixels: &[u32]) {
+        if pixels.is_empty() || y < self.clip.y() || y >= self.clip.bottom() {
+            return;
+        }
+        let span = Rect::new(x, y, pixels.len().min(u32::MAX as usize) as u32, 1);
+        let clipped = span.intersect(self.clip);
+        if clipped.is_empty() {
+            return;
+        }
+        let skip = (clipped.x() - x) as usize;
+        let count = clipped.width() as usize;
+        self.origin
+            .blit_row(clipped.x(), y, &pixels[skip..skip + count]);
     }
 }
 
@@ -642,6 +694,19 @@ impl<F: Framebuffer> Framebuffer for DirtyTrackingFramebuffer<F> {
         let area = u64::from(bounds.width()).saturating_mul(u64::from(bounds.height()));
         self.pixels_written = self.pixels_written.saturating_add(area);
     }
+
+    fn blit_row(&mut self, x: u32, y: u32, pixels: &[u32]) {
+        if y >= self.origin.height() || x >= self.origin.width() || pixels.is_empty() {
+            return;
+        }
+        let count = pixels.len().min((self.origin.width() - x) as usize);
+        if count == 0 {
+            return;
+        }
+        self.origin.blit_row(x, y, &pixels[..count]);
+        self.mark(Rect::new(x, y, count as u32, 1));
+        self.pixels_written = self.pixels_written.saturating_add(count as u64);
+    }
 }
 
 /// [`Framebuffer`] decorator counting pixel and rectangle draw calls for telemetry & tests.
@@ -707,6 +772,11 @@ impl<F: Framebuffer> Framebuffer for CountedFramebuffer<F> {
     fn fill_rect(&mut self, rect: Rect, color: Color) {
         self.rect_calls = self.rect_calls.saturating_add(1);
         self.origin.fill_rect(rect, color);
+    }
+
+    fn blit_row(&mut self, x: u32, y: u32, pixels: &[u32]) {
+        self.rect_calls = self.rect_calls.saturating_add(1);
+        self.origin.blit_row(x, y, pixels);
     }
 }
 
