@@ -33,14 +33,15 @@ pub use font::{
 };
 pub use layer::{
     CardBody, CommandBarLayer, DesktopCompositor, GradientCanvasLayer, IntentOverlayLayer,
-    RenderLayer, RenderReport, StatusPillLayer, StatusRailLayer, UiTreeLayer, WorkspaceCardsLayer,
+    PeekingRailLayer, RenderLayer, RenderReport, StatusPillLayer, StatusRailLayer, UiTreeLayer,
+    WorkspaceCardsLayer,
 };
 pub use scene::{
     ClampedListNav, DesktopCommand, DesktopInputRouter, DesktopLayoutMetrics, DesktopScene,
     GlobalNavRouter, HitRegion, InputEvent, InputRouter, NavDirection, NavFocus, NavState, NavStep,
-    NullInputRouter, RailAwareNav, RegionRingNav, SearchInputRouter, SearchVisibility,
+    NullInputRouter, RailAwareNav, RailPeek, RegionRingNav, SearchInputRouter, SearchVisibility,
     SplitAwareNav, StatusPillData, TaskRailInputRouter, UiFrame, VerticalDirection, VerticalStep,
-    WrappingListNav,
+    WrappingListNav, DEFAULT_RAIL_PEEK_MS,
 };
 pub use surface::{
     fnv1a_pixels, ClippedFramebuffer, Color, CountedFramebuffer, DirtyTrackingFramebuffer,

@@ -3,12 +3,13 @@
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::time::Instant;
 
 use badger_abi::TaskStatus;
 use badger_compositor::{
     BoundedUiTree, CapabilityGatedUiTree, DesktopCompositor, DesktopScene, DesktopTheme,
-    FrozenUiTree, NavFocus, SliceFramebuffer, StatusPillData, SurfaceGrant, UiFrame, UiLimits,
-    UiTreeSource,
+    FrozenUiTree, NavFocus, RailPeek, SliceFramebuffer, StatusPillData, SurfaceGrant, UiFrame,
+    UiLimits, UiTreeSource, DEFAULT_RAIL_PEEK_MS,
 };
 use badger_desktop_shell::ui_demo::TaskUiTreeSource;
 use badger_desktop_shell::{DesktopShell, KeyEvent};
@@ -46,6 +47,29 @@ setInterval(draw, 500);
 </body>
 </html>"#;
 
+struct GuiSession {
+    shell: DesktopShell<FkWebSearchBroker>,
+    rail_peek: RailPeek,
+    started_at: Instant,
+}
+
+impl GuiSession {
+    fn demo() -> Self {
+        let shell = DesktopShell::demo();
+        let rail_peek = RailPeek::seeded(shell.workspace(), DEFAULT_RAIL_PEEK_MS);
+        Self {
+            shell,
+            rail_peek,
+            started_at: Instant::now(),
+        }
+    }
+
+    fn refresh_peek(&mut self) {
+        let now_ms = self.started_at.elapsed().as_millis() as u64;
+        self.rail_peek = self.rail_peek.next(self.shell.workspace(), now_ms);
+    }
+}
+
 /// Starts the localhost graphical UI server backed live by [`DesktopShell`].
 pub fn run_gui_server(port: u16) -> Result<(), String> {
     let addr = format!("127.0.0.1:{port}");
@@ -55,18 +79,18 @@ pub fn run_gui_server(port: u16) -> Result<(), String> {
     println!("Badger OS Graphical Desktop running at http://{addr}");
     println!("Open this URL in your browser (press Ctrl+C to stop).");
 
-    let mut shell = DesktopShell::demo();
+    let mut session = GuiSession::demo();
 
     for incoming in listener.incoming() {
         let Ok(mut stream) = incoming else {
             continue;
         };
-        handle_connection(&mut stream, &mut shell);
+        handle_connection(&mut stream, &mut session);
     }
     Ok(())
 }
 
-fn handle_connection(stream: &mut TcpStream, shell: &mut DesktopShell<FkWebSearchBroker>) {
+fn handle_connection(stream: &mut TcpStream, session: &mut GuiSession) {
     let Some((method, path, body)) = read_http_request(stream) else {
         return;
     };
@@ -84,16 +108,19 @@ fn handle_connection(stream: &mut TcpStream, shell: &mut DesktopShell<FkWebSearc
             );
         }
         ("GET", "/api/frame.rgba") => {
-            let rgba = render_compositor_rgba(shell);
+            session.refresh_peek();
+            let rgba = render_compositor_rgba(&session.shell, session.rail_peek.is_active());
             write_http_bytes(stream, "200 OK", "application/octet-stream", &rgba);
         }
         ("GET", "/api/state") => {
-            let json = render_state_json(shell);
+            session.refresh_peek();
+            let json = render_state_json(&session.shell);
             write_http_response(stream, "200 OK", "application/json; charset=utf-8", &json);
         }
         ("POST", "/api/action") => {
-            apply_form_action(shell, &body);
-            let json = render_state_json(shell);
+            apply_form_action(&mut session.shell, &body);
+            session.refresh_peek();
+            let json = render_state_json(&session.shell);
             write_http_response(stream, "200 OK", "application/json; charset=utf-8", &json);
         }
         _ => {
@@ -406,7 +433,7 @@ fn write_http_bytes(stream: &mut TcpStream, status: &str, content_type: &str, bo
     let _ = stream.flush();
 }
 
-fn render_compositor_rgba(shell: &DesktopShell<FkWebSearchBroker>) -> Vec<u8> {
+fn render_compositor_rgba(shell: &DesktopShell<FkWebSearchBroker>, rail_peek: bool) -> Vec<u8> {
     let pixel_count = (COMPOSITOR_WIDTH as usize) * (COMPOSITOR_HEIGHT as usize);
     let mut argb = vec![0u32; pixel_count];
     if let Ok(mut fb) = SliceFramebuffer::new(&mut argb, COMPOSITOR_WIDTH, COMPOSITOR_HEIGHT) {
@@ -424,7 +451,8 @@ fn render_compositor_rgba(shell: &DesktopShell<FkWebSearchBroker>) -> Vec<u8> {
             nav,
             DesktopTheme::calm_light(),
             StatusPillData::new("14:32", "TUE 08 DEC", true, 92),
-        );
+        )
+        .with_rail_peek(rail_peek);
         // ADR-001: the focused app publishes a declarative tree, never pixels.
         let focused = shell
             .workspace()

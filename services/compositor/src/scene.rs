@@ -2,7 +2,9 @@
 //! and pure deterministic [`DesktopLayoutMetrics`] geometry for any framebuffer resolution.
 
 use badger_intent::ProposalList;
-use badger_workspace::{RailMode, SplitSlot, TaskId, Workspace, WorkspaceLayout};
+use badger_workspace::{
+    RailMode, SplitSlot, TaskId, Workspace, WorkspaceLayout, MAX_WORKSPACE_TASKS,
+};
 
 use crate::surface::Rect;
 use crate::theme::DesktopTheme;
@@ -611,6 +613,89 @@ impl<'a> UiFrame<'a> {
     }
 }
 
+/// Default duration (in milliseconds) that a hidden Active Tasks rail gently peeks in when a task
+/// newly enters `Error` or `PendingInput`.
+pub const DEFAULT_RAIL_PEEK_MS: u64 = 2_800;
+
+/// Immutable, zero-allocation value object representing the temporary peek state of a hidden
+/// Active Tasks rail when a task newly enters `Error` or `PendingInput`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RailPeek {
+    duration_ms: u64,
+    known_attention: [Option<TaskId>; MAX_WORKSPACE_TASKS],
+    peek_until_ms: Option<u64>,
+}
+
+impl RailPeek {
+    /// Code-free primary constructor binding duration, known attention tasks, and peek deadline.
+    #[must_use]
+    pub const fn new(
+        duration_ms: u64,
+        known_attention: [Option<TaskId>; MAX_WORKSPACE_TASKS],
+        peek_until_ms: Option<u64>,
+    ) -> Self {
+        Self {
+            duration_ms,
+            known_attention,
+            peek_until_ms,
+        }
+    }
+
+    /// Secondary constructor capturing the initial attention tasks of `workspace` without peeking.
+    #[must_use]
+    pub fn seeded(workspace: &Workspace, duration_ms: u64) -> Self {
+        let mut known = [None; MAX_WORKSPACE_TASKS];
+        let mut idx = 0usize;
+        for task in workspace.tasks() {
+            if task.status().needs_attention() && idx < MAX_WORKSPACE_TASKS {
+                known[idx] = Some(task.id());
+                idx += 1;
+            }
+        }
+        Self::new(duration_ms, known, None)
+    }
+
+    /// Returns `true` while the hidden Active Tasks rail should be temporarily shown.
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        self.peek_until_ms.is_some()
+    }
+
+    /// Computes the next immutable [`RailPeek`] snapshot for `workspace` at monotonic `now_ms`.
+    #[must_use]
+    pub fn next(&self, workspace: &Workspace, now_ms: u64) -> Self {
+        let mut next_attention = [None; MAX_WORKSPACE_TASKS];
+        let mut count = 0usize;
+        let mut has_new_problem = false;
+
+        for task in workspace.tasks() {
+            if !task.status().needs_attention() {
+                continue;
+            }
+            let id = task.id();
+            if count < MAX_WORKSPACE_TASKS {
+                next_attention[count] = Some(id);
+                count += 1;
+            }
+            if !self.known_attention.contains(&Some(id)) {
+                has_new_problem = true;
+            }
+        }
+
+        let next_until =
+            if workspace.rail_mode() != RailMode::Hidden || workspace.is_fullscreen() || count == 0
+            {
+                None
+            } else if has_new_problem {
+                Some(now_ms.saturating_add(self.duration_ms))
+            } else {
+                self.peek_until_ms.filter(|&until| now_ms < until)
+            };
+
+        Self::new(self.duration_ms, next_attention, next_until)
+    }
+}
+
 /// Immutable frame snapshot consumed by [`crate::layer::RenderLayer`] decorators.
 #[derive(Clone, Copy)]
 pub struct DesktopScene<'a> {
@@ -620,6 +705,7 @@ pub struct DesktopScene<'a> {
     intent_open: bool,
     selected_proposal: usize,
     selected_task: Option<usize>,
+    rail_peek: bool,
     nav_focus: NavFocus,
     theme: DesktopTheme,
     status_pill: StatusPillData<'a>,
@@ -647,6 +733,7 @@ impl<'a> DesktopScene<'a> {
             intent_open,
             selected_proposal,
             selected_task: None,
+            rail_peek: false,
             nav_focus,
             theme,
             status_pill,
@@ -667,6 +754,18 @@ impl<'a> DesktopScene<'a> {
     #[must_use]
     pub const fn selected_task(&self) -> Option<usize> {
         self.selected_task
+    }
+
+    /// Returns a copy binding whether a hidden Active Tasks rail should temporarily peek in.
+    #[must_use]
+    pub const fn with_rail_peek(self, rail_peek: bool) -> Self {
+        Self { rail_peek, ..self }
+    }
+
+    /// Whether a hidden Active Tasks rail should temporarily peek into view for this frame.
+    #[must_use]
+    pub const fn is_rail_peeking(&self) -> bool {
+        self.rail_peek
     }
 
     /// Returns a copy binding a task's declarative [`UiFrame`].
@@ -1192,5 +1291,60 @@ mod tests {
             Some(DesktopCommand::FocusApp)
         );
         assert_eq!(router.route(NavFocus::Typing, InputEvent::Tab), None);
+    }
+
+    #[test]
+    fn rail_peek_peeks_hidden_rail_on_new_problem_and_retracts_after_timeout() {
+        use badger_abi::TaskStatus;
+        use badger_workspace::TaskKind;
+
+        let mut ws = Workspace::new();
+        ws.open_task(TaskKind::Note, "Notes", "Idle", TaskStatus::Idle, true)
+            .unwrap();
+        ws.set_rail_mode(RailMode::Hidden);
+
+        let peek = RailPeek::seeded(&ws, 2_800);
+        assert!(!peek.is_active());
+
+        // New error task while rail is hidden starts a temporary peek.
+        let err_id = ws
+            .open_task(
+                TaskKind::BackgroundJob,
+                "Backup",
+                "Disk full",
+                TaskStatus::Error,
+                false,
+            )
+            .unwrap();
+        let peek = peek.next(&ws, 1_000);
+        assert!(peek.is_active());
+
+        // Still peeking before deadline.
+        let peek = peek.next(&ws, 3_799);
+        assert!(peek.is_active());
+
+        // Retracts once duration elapses.
+        let peek = peek.next(&ws, 3_800);
+        assert!(!peek.is_active());
+
+        // A second new problem peeks again, and expanding the rail clears it immediately.
+        let _ = ws.close_task(err_id);
+        let peek = peek.next(&ws, 4_000);
+        assert!(!peek.is_active());
+
+        ws.open_task(
+            TaskKind::BackgroundJob,
+            "Sync",
+            "Confirm",
+            TaskStatus::PendingInput,
+            false,
+        )
+        .unwrap();
+        let peek = peek.next(&ws, 4_100);
+        assert!(peek.is_active());
+
+        ws.set_rail_mode(RailMode::Expanded);
+        let peek = peek.next(&ws, 4_200);
+        assert!(!peek.is_active());
     }
 }

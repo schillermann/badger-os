@@ -7,8 +7,9 @@ use badger_abi::TaskStatus;
 use badger_compositor::{
     fnv1a_pixels, ClampedListNav, DesktopCommand, DesktopCompositor, DesktopInputRouter,
     DesktopScene, DesktopTheme, InputEvent, InputRouter, NavDirection, NavFocus, NavState, NavStep,
-    RailAwareNav, Rect, RegionRingNav, SearchVisibility, SliceFramebuffer, SplitAwareNav,
+    RailAwareNav, RailPeek, Rect, RegionRingNav, SearchVisibility, SliceFramebuffer, SplitAwareNav,
     StatusPillData, ThemeMode, VerticalDirection, VerticalStep, WrappingListNav,
+    DEFAULT_RAIL_PEEK_MS,
 };
 use badger_core::{Console, Kernel, LiveKernel, Scribe, TaggedConsole};
 use badger_dma::CoherentCache;
@@ -237,6 +238,7 @@ struct DesktopSession {
     theme: ThemeMode,
     nav_focus: NavFocus,
     rail_selected: usize,
+    rail_peek: RailPeek,
     bar: IntentBar,
 }
 
@@ -248,6 +250,7 @@ impl DesktopSession {
         theme: ThemeMode,
         nav_focus: NavFocus,
         rail_selected: usize,
+        rail_peek: RailPeek,
         bar: IntentBar,
     ) -> Self {
         Self {
@@ -256,6 +259,7 @@ impl DesktopSession {
             theme,
             nav_focus,
             rail_selected,
+            rail_peek,
             bar,
         }
     }
@@ -284,14 +288,23 @@ impl DesktopSession {
             TaskStatus::PendingInput,
             false,
         );
+        let rail_peek = RailPeek::seeded(&workspace, DEFAULT_RAIL_PEEK_MS);
         Self::new(
             workspace,
             IntentEngine::new(),
             ThemeMode::Light,
             NavFocus::Typing,
             0,
+            rail_peek,
             IntentBar::closed(),
         )
+    }
+
+    fn observe_peek(&mut self, now_ms: u64) -> bool {
+        let next = self.rail_peek.next(&self.workspace, now_ms);
+        let changed = next.is_active() != self.rail_peek.is_active();
+        self.rail_peek = next;
+        changed
     }
 
     const fn nav_focus(&self) -> NavFocus {
@@ -508,7 +521,8 @@ impl DesktopSession {
             DesktopTheme::for_mode(self.theme),
             pill,
         )
-        .with_selected_task(self.rail_selected);
+        .with_selected_task(self.rail_selected)
+        .with_rail_peek(self.rail_peek.is_active());
         let mut surface = SliceFramebuffer::new(&mut fb.pixels, DESKTOP_WIDTH, DESKTOP_HEIGHT)
             .expect("desktop framebuffer dimensions valid");
         DesktopCompositor::new().render(&scene, &mut surface).dirty
@@ -683,15 +697,20 @@ struct ActiveDesktop {
     presenter: LiveDesktopPresenter,
     input: LiveInput,
     session: DesktopSession,
+    elapsed_ms: u64,
 }
 
 impl ActiveDesktop {
     fn poll_and_present(&mut self) {
+        self.elapsed_ms = self.elapsed_ms.saturating_add(10);
         let mut changed = false;
         while let Ok(Some(event)) = self.input.poll_event() {
             if self.session.apply(event) {
                 changed = true;
             }
+        }
+        if self.session.observe_peek(self.elapsed_ms) {
+            changed = true;
         }
         if changed {
             let _ = self.presenter.present(&self.session);
@@ -802,6 +821,7 @@ impl QemuDesktop {
             presenter: verified.into_inner(),
             input,
             session,
+            elapsed_ms: 0,
         }
     }
 }

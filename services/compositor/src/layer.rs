@@ -7,7 +7,10 @@
 //!     `MediaSurface` blits, compositor-drawn rejection notices)
 //!   - [`StatusRailLayer`] (right-side Live Task Status Rail with status tints, progress dots,
 //!     and `1`–`9` corner badges)
-//!   - [`StatusPillLayer`] (floating top-left frosted status pill with attention badge)
+//!   - [`PeekingRailLayer`] (temporary right-edge Active Tasks overlay when the rail is hidden and
+//!     a task newly reports a problem)
+//!   - [`StatusPillLayer`] (floating top-left frosted status pill with clock, date, and hardware
+//!     indicators)
 //!   - [`IntentOverlayLayer`] (non-dimming in-place Intent Search + `Switch to: …` proposals)
 //!   - [`CommandBarLayer`] (context-aware `CapsLock` + `WASD` navigation hint bar)
 //! - Facade envelope: [`DesktopCompositor`]
@@ -263,6 +266,97 @@ impl<L: RenderLayer> RenderLayer for UiTreeLayer<L> {
     }
 }
 
+/// Immutable [`CardPaint`] object painting an expanded Active Tasks rail panel into `rect`.
+#[derive(Clone, Copy)]
+struct ExpandedRailPanel<'a> {
+    rect: Rect,
+    scene: &'a DesktopScene<'a>,
+    divider_color: Color,
+    heading_color: Color,
+    picked_idx: Option<usize>,
+}
+
+impl<'a> ExpandedRailPanel<'a> {
+    const fn new(
+        rect: Rect,
+        scene: &'a DesktopScene<'a>,
+        divider_color: Color,
+        heading_color: Color,
+        picked_idx: Option<usize>,
+    ) -> Self {
+        Self {
+            rect,
+            scene,
+            divider_color,
+            heading_color,
+            picked_idx,
+        }
+    }
+}
+
+impl CardPaint for ExpandedRailPanel<'_> {
+    fn paint<F: Framebuffer>(&self, fb: &mut F) {
+        let theme = self.scene.theme();
+        let font = BitmapFont::new();
+        let ws = self.scene.workspace();
+        let mut clipped = ClippedFramebuffer::new(fb, self.rect);
+
+        clipped.fill_rect(self.rect, theme.rail_bg);
+        clipped.fill_rect(
+            Rect::new(self.rect.x(), self.rect.y(), 1, self.rect.height()),
+            self.divider_color,
+        );
+        font.draw_text(
+            &mut clipped,
+            self.rect.x().saturating_add(12),
+            self.rect.y().saturating_add(14),
+            "ACTIVE TASKS",
+            self.heading_color,
+            1,
+        );
+
+        let mut tile_y = self.rect.y().saturating_add(32);
+        let tile_h = 56u32;
+        let focused_id = ws.focused_id();
+        let badge_style = if self.scene.nav_focus().is_nav_mode() {
+            NavBadgeStyle::Highlighted
+        } else {
+            NavBadgeStyle::Muted
+        };
+
+        for (idx, task) in ws.tasks().enumerate() {
+            if tile_y >= self.rect.bottom() {
+                break;
+            }
+            let tile_rect = Rect::new(
+                self.rect.x().saturating_add(1),
+                tile_y,
+                self.rect.width().saturating_sub(1),
+                tile_h,
+            );
+            let tile = RailTile::new(tile_rect, task, idx, badge_style, theme);
+            let is_focused = focused_id == Some(task.id());
+            let is_picked = self.picked_idx == Some(idx);
+            match (is_focused, is_picked) {
+                (true, true) => PickedRailBorder::new(
+                    FocusedRailStrip::new(tile, tile_rect, theme.accent),
+                    tile_rect,
+                    theme.accent,
+                )
+                .paint(&mut clipped),
+                (true, false) => {
+                    FocusedRailStrip::new(tile, tile_rect, theme.accent).paint(&mut clipped)
+                }
+                (false, true) => {
+                    PickedRailBorder::new(tile, tile_rect, theme.accent).paint(&mut clipped)
+                }
+                (false, false) => tile.paint(&mut clipped),
+            }
+            tile_y = tile_y.saturating_add(tile_h);
+        }
+    }
+}
+
 /// [`RenderLayer`] decorator painting the right-side Live Task Status Rail (`Expanded` flush
 /// square tiles with 1px dividers, status tints, progress dots, and `1`–`9` corner badges;
 /// `Compact` badge column; omitted when `Hidden` or `Fullscreen`).
@@ -298,83 +392,36 @@ impl<L: RenderLayer> RenderLayer for StatusRailLayer<L> {
         };
 
         let theme = scene.theme();
-        let font = BitmapFont::new();
         let nav_tasks = scene.nav_focus() == NavFocus::NavTasks;
-        let mut clipped = ClippedFramebuffer::new(fb, rail_rect);
-
-        clipped.fill_rect(rail_rect, theme.rail_bg);
-        // 1px left divider (accent-highlighted when NAV · Tasks is active)
         let divider_color = if nav_tasks {
             theme.accent
         } else {
             theme.rail_border
         };
-        clipped.fill_rect(
-            Rect::new(rail_rect.x(), rail_rect.y(), 1, rail_rect.height()),
-            divider_color,
-        );
-
-        let ws = scene.workspace();
         let picked_idx = if nav_tasks {
             scene.selected_task()
         } else {
             None
         };
+
+        let ws = scene.workspace();
         match ws.rail_mode() {
             RailMode::Expanded => {
-                font.draw_text(
-                    &mut clipped,
-                    rail_rect.x().saturating_add(12),
-                    rail_rect.y().saturating_add(14),
-                    "ACTIVE TASKS",
-                    if nav_tasks {
-                        theme.accent
-                    } else {
-                        theme.text_muted
-                    },
-                    1,
-                );
-                let mut tile_y = rail_rect.y().saturating_add(32);
-                let tile_h = 56u32;
-                let focused_id = ws.focused_id();
-                let badge_style = if scene.nav_focus().is_nav_mode() {
-                    NavBadgeStyle::Highlighted
+                let heading_color = if nav_tasks {
+                    theme.accent
                 } else {
-                    NavBadgeStyle::Muted
+                    theme.text_muted
                 };
-
-                for (idx, task) in ws.tasks().enumerate() {
-                    if tile_y >= rail_rect.bottom() {
-                        break;
-                    }
-                    let tile_rect = Rect::new(
-                        rail_rect.x().saturating_add(1),
-                        tile_y,
-                        rail_rect.width().saturating_sub(1),
-                        tile_h,
-                    );
-                    let tile = RailTile::new(tile_rect, task, idx, badge_style, theme);
-                    let is_focused = focused_id == Some(task.id());
-                    let is_picked = picked_idx == Some(idx);
-                    match (is_focused, is_picked) {
-                        (true, true) => PickedRailBorder::new(
-                            FocusedRailStrip::new(tile, tile_rect, theme.accent),
-                            tile_rect,
-                            theme.accent,
-                        )
-                        .paint(&mut clipped),
-                        (true, false) => {
-                            FocusedRailStrip::new(tile, tile_rect, theme.accent).paint(&mut clipped)
-                        }
-                        (false, true) => {
-                            PickedRailBorder::new(tile, tile_rect, theme.accent).paint(&mut clipped)
-                        }
-                        (false, false) => tile.paint(&mut clipped),
-                    }
-                    tile_y = tile_y.saturating_add(tile_h);
-                }
+                ExpandedRailPanel::new(rail_rect, scene, divider_color, heading_color, picked_idx)
+                    .paint(fb);
             }
             RailMode::Compact => {
+                let mut clipped = ClippedFramebuffer::new(fb, rail_rect);
+                clipped.fill_rect(rail_rect, theme.rail_bg);
+                clipped.fill_rect(
+                    Rect::new(rail_rect.x(), rail_rect.y(), 1, rail_rect.height()),
+                    divider_color,
+                );
                 let mut dot_y = rail_rect.y().saturating_add(24);
                 for (idx, task) in ws.tasks().enumerate() {
                     if dot_y >= rail_rect.bottom().saturating_sub(8) {
@@ -398,8 +445,63 @@ impl<L: RenderLayer> RenderLayer for StatusRailLayer<L> {
     }
 }
 
+/// [`RenderLayer`] decorator temporarily sliding the Active Tasks rail into view on the right
+/// edge when the rail is [`RailMode::Hidden`] (outside Fullscreen) and a task newly reports a
+/// problem.
+#[derive(Clone, Copy, Debug)]
+pub struct PeekingRailLayer<L> {
+    origin: L,
+}
+
+impl<L> PeekingRailLayer<L> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: L) -> Self {
+        Self { origin }
+    }
+
+    /// Borrows the wrapped [`RenderLayer`].
+    #[must_use]
+    pub const fn origin(&self) -> &L {
+        &self.origin
+    }
+}
+
+impl<L: RenderLayer> RenderLayer for PeekingRailLayer<L> {
+    fn paint<F: Framebuffer>(
+        &self,
+        scene: &DesktopScene<'_>,
+        metrics: &DesktopLayoutMetrics,
+        fb: &mut F,
+    ) {
+        self.origin.paint(scene, metrics, fb);
+        let ws = scene.workspace();
+        if metrics.rail.is_some()
+            || ws.rail_mode() != RailMode::Hidden
+            || ws.is_fullscreen()
+            || !scene.is_rail_peeking()
+        {
+            return;
+        }
+        let peek_w = (metrics.screen.width() / 4)
+            .clamp(120, 260)
+            .min(metrics.screen.width() / 2);
+        if peek_w == 0 {
+            return;
+        }
+        let rail_rect = Rect::new(
+            metrics.screen.width().saturating_sub(peek_w),
+            0,
+            peek_w,
+            metrics.screen.height(),
+        );
+        let theme = scene.theme();
+        ExpandedRailPanel::new(rail_rect, scene, theme.err_border, theme.err, None).paint(fb);
+    }
+}
+
 /// [`RenderLayer`] decorator painting the floating top-left frosted status pill (clock, date,
-/// Wi-Fi/battery indicators, and conditional Attention chip).
+/// and Wi-Fi/battery indicators).
 #[derive(Clone, Copy, Debug)]
 pub struct StatusPillLayer<L> {
     origin: L,
@@ -484,24 +586,6 @@ impl<L: RenderLayer> RenderLayer for StatusPillLayer<L> {
                 3,
                 bat_col,
             );
-        }
-
-        // Conditional Attention indicator next to the pill when Error/PendingInput tasks exist
-        let alerts = scene.workspace().attention_count();
-        if alerts > 0 {
-            let chip_rect = Rect::new(pill.right().saturating_add(8), pill.y(), 64, pill.height());
-            if chip_rect.right() <= metrics.canvas.right() {
-                fill_rounded_rect(fb, chip_rect, 10, theme.err_bg);
-                stroke_rounded_rect(fb, chip_rect, 10, theme.err_border);
-                font.draw_text(
-                    fb,
-                    chip_rect.x().saturating_add(10),
-                    text_y,
-                    "ALERT",
-                    theme.err,
-                    1,
-                );
-            }
         }
     }
 }
@@ -680,7 +764,11 @@ pub struct RenderReport {
 
 type FullDesktopPipeline = CommandBarLayer<
     IntentOverlayLayer<
-        StatusPillLayer<StatusRailLayer<UiTreeLayer<WorkspaceCardsLayer<GradientCanvasLayer>>>>,
+        StatusPillLayer<
+            PeekingRailLayer<
+                StatusRailLayer<UiTreeLayer<WorkspaceCardsLayer<GradientCanvasLayer>>>,
+            >,
+        >,
     >,
 >;
 
@@ -696,8 +784,8 @@ impl DesktopCompositor {
     pub const fn new() -> Self {
         Self {
             pipeline: CommandBarLayer::new(IntentOverlayLayer::new(StatusPillLayer::new(
-                StatusRailLayer::new(UiTreeLayer::new(WorkspaceCardsLayer::new(
-                    GradientCanvasLayer::new(),
+                PeekingRailLayer::new(StatusRailLayer::new(UiTreeLayer::new(
+                    WorkspaceCardsLayer::new(GradientCanvasLayer::new()),
                 ))),
             ))),
         }
@@ -1787,5 +1875,81 @@ mod tests {
         assert_eq!(pixel1, theme.accent);
         assert_ne!(pixel0, theme.accent);
         assert_ne!(hash0, hash1);
+    }
+
+    #[test]
+    fn hidden_rail_peeks_on_right_edge_without_status_pill_alert_chip() {
+        use crate::surface::fnv1a_pixels;
+        use badger_intent::ProposalList;
+
+        let mut ws = Workspace::new();
+        ws.open_task(TaskKind::Note, "Notes", "Body", TaskStatus::Idle, true)
+            .unwrap();
+        ws.open_task(
+            TaskKind::BackgroundJob,
+            "Sync",
+            "Disk full",
+            TaskStatus::Error,
+            false,
+        )
+        .unwrap();
+        ws.set_rail_mode(RailMode::Hidden);
+
+        let theme = DesktopTheme::for_mode(ThemeMode::Light);
+        let pill = StatusPillData::new("10:00", "WED 09 DEC", true, 100);
+        let compositor = DesktopCompositor::new();
+        let mut buf = [0u32; 640 * 360];
+
+        let base_scene = DesktopScene::new(
+            &ws,
+            ProposalList::empty(),
+            "",
+            false,
+            0,
+            NavFocus::NavApp,
+            theme,
+            pill,
+        );
+        let (pill_rect, right_divider_x, pixel_no_chip, pixel_hidden_edge, pixel_hidden_bg) = {
+            let mut fb = SliceFramebuffer::new(&mut buf, 640, 360).unwrap();
+            let report = compositor.render(&base_scene, &mut fb);
+            assert!(report.metrics.rail.is_none());
+            let pill_rect = report.metrics.status_pill.unwrap();
+            let peek_w = (640u32 / 4).clamp(120, 260);
+            let right_divider_x = 640 - peek_w;
+            // No ALERT chip should be painted next to the top-left status pill.
+            let pixel_no_chip = fb.get_pixel(pill_rect.right() + 12, pill_rect.y() + 10);
+            let pixel_hidden_edge = fb.get_pixel(right_divider_x, 20);
+            let pixel_hidden_bg = fb.get_pixel(right_divider_x + 4, 20);
+            (
+                pill_rect,
+                right_divider_x,
+                pixel_no_chip,
+                pixel_hidden_edge,
+                pixel_hidden_bg,
+            )
+        };
+        let hash_hidden = fnv1a_pixels(&buf);
+        assert_ne!(pixel_no_chip, theme.err_bg);
+        assert_ne!(pixel_hidden_edge, theme.err_border);
+
+        // When peeking, the hidden rail overlays the right edge with an error-tinted divider.
+        let peek_scene = base_scene.with_rail_peek(true);
+        let (pixel_peek_divider, pixel_peek_bg, pixel_no_chip_peek) = {
+            let mut fb = SliceFramebuffer::new(&mut buf, 640, 360).unwrap();
+            let report = compositor.render(&peek_scene, &mut fb);
+            assert!(report.metrics.rail.is_none());
+            (
+                fb.get_pixel(right_divider_x, 20),
+                fb.get_pixel(right_divider_x + 4, 20),
+                fb.get_pixel(pill_rect.right() + 12, pill_rect.y() + 10),
+            )
+        };
+        let hash_peeking = fnv1a_pixels(&buf);
+
+        assert_eq!(pixel_peek_divider, theme.err_border);
+        assert_ne!(pixel_peek_bg, pixel_hidden_bg);
+        assert_ne!(pixel_no_chip_peek, theme.err_bg);
+        assert_ne!(hash_hidden, hash_peeking);
     }
 }
