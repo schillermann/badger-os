@@ -1,6 +1,8 @@
 //! Hardware-blind input events, semantic desktop commands, and composable [`DesktopControls`]
 //! decorators (no `-er` naming; strict Trusted-Path focus lock for the centered Power modal).
 
+use badger_workspace::APP_RESIZE_STEP_PERCENT;
+
 use super::metrics::{DesktopLayoutMetrics, HitRegion};
 use super::nav::{
     NavDirection, NavFocus, PowerAction, PowerModalState, SearchVisibility, StatusPillAction,
@@ -14,6 +16,8 @@ use super::nav::{
 pub enum InputEvent {
     /// Printable character typed by the user.
     KeyChar(char),
+    /// Character pressed while `Ctrl` is held (e.g. `Ctrl+W/A/S/D` app resize).
+    CtrlChar(char),
     /// Uniform `CapsLock` navigation mode toggle.
     CapsLockToggle,
     /// Enter / Confirm.
@@ -93,6 +97,13 @@ pub enum DesktopCommand {
     DismissPowerModal,
     /// Execute a specific [`PowerAction`] directly (e.g. pointer click on a modal option).
     SelectPowerAction(PowerAction),
+    /// Adjust the focused app card's width/height percentage (`Ctrl + W/A/S/D`).
+    ResizeFocused {
+        /// Width percentage delta (`-` narrower, `+` wider).
+        dw: i8,
+        /// Height percentage delta (`-` shorter, `+` taller).
+        dh: i8,
+    },
 }
 
 impl StatusPillAction {
@@ -399,13 +410,45 @@ impl<C: DesktopControls> DesktopControls for PointerControls<C> {
     }
 }
 
+/// [`DesktopControls`] decorator decoding `Ctrl + W/A/S/D` app-size adjustments in any
+/// non-modal desktop focus (`A`/`D` = width, `W`/`S` = height).
+#[derive(Clone, Copy, Debug)]
+pub struct ResizeControls<C> {
+    origin: C,
+}
+
+impl<C> ResizeControls<C> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: C) -> Self {
+        Self { origin }
+    }
+}
+
+impl<C: DesktopControls> DesktopControls for ResizeControls<C> {
+    fn command(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
+        let InputEvent::CtrlChar(ch) = event else {
+            return self.origin.command(focus, event);
+        };
+        let step = APP_RESIZE_STEP_PERCENT;
+        match ch.to_ascii_lowercase() {
+            'a' => Some(DesktopCommand::ResizeFocused { dw: -step, dh: 0 }),
+            'd' => Some(DesktopCommand::ResizeFocused { dw: step, dh: 0 }),
+            'w' => Some(DesktopCommand::ResizeFocused { dw: 0, dh: -step }),
+            's' => Some(DesktopCommand::ResizeFocused { dw: 0, dh: step }),
+            _ => self.origin.command(focus, event),
+        }
+    }
+}
+
+type CoreControls = AppControls<SearchControls<GlobalNavControls<NullControls>>>;
+type StandardControlsChain = ResizeControls<StatusPillControls<TaskRailControls<CoreControls>>>;
+
 /// Immutable facade composing the default Badger OS [`DesktopControls`] decorator stack:
-/// `StatusPillControls -> TaskRailControls -> AppControls -> SearchControls -> GlobalNavControls -> NullControls`.
+/// `ResizeControls -> StatusPillControls -> TaskRailControls -> AppControls -> SearchControls -> GlobalNavControls -> NullControls`.
 #[derive(Clone, Copy, Debug)]
 pub struct StandardControls {
-    inner: StatusPillControls<
-        TaskRailControls<AppControls<SearchControls<GlobalNavControls<NullControls>>>>,
-    >,
+    inner: StandardControlsChain,
 }
 
 impl StandardControls {
@@ -413,8 +456,11 @@ impl StandardControls {
     #[must_use]
     pub const fn new(visibility: SearchVisibility) -> Self {
         Self {
-            inner: StatusPillControls::new(TaskRailControls::new(AppControls::new(
-                SearchControls::new(GlobalNavControls::new(NullControls::new()), visibility),
+            inner: ResizeControls::new(StatusPillControls::new(TaskRailControls::new(
+                AppControls::new(SearchControls::new(
+                    GlobalNavControls::new(NullControls::new()),
+                    visibility,
+                )),
             ))),
         }
     }

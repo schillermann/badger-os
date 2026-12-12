@@ -15,7 +15,9 @@ use badger_compositor::{
 use badger_desktop_shell::ui_demo::TaskUiTreeSource;
 use badger_desktop_shell::{DesktopShell, KeyEvent};
 use badger_intent::FkWebSearchBroker;
-use badger_workspace::{RailMode, TaskId, TaskKind, WorkspaceLayout};
+use badger_workspace::{
+    AppSize, RailMode, TaskId, TaskKind, WorkspaceLayout, APP_RESIZE_STEP_PERCENT,
+};
 
 const INDEX_HTML: &str = include_str!("gui_ui.html");
 const COMPOSITOR_WIDTH: u32 = 640;
@@ -188,6 +190,11 @@ fn apply_form_action(shell: &mut DesktopShell<FkWebSearchBroker>, body: &str) {
                 "Hidden" => shell.set_rail_mode(RailMode::Hidden),
                 _ => {}
             },
+            "resize" => {
+                if let Some(req) = ResizeRequest::parse(&value) {
+                    req.apply(shell);
+                }
+            }
             "key" => {
                 if let Some(ev) = parse_key_name(&value) {
                     let _ = shell.handle_key(ev);
@@ -195,6 +202,31 @@ fn apply_form_action(shell: &mut DesktopShell<FkWebSearchBroker>, body: &str) {
             }
             _ => {}
         }
+    }
+}
+
+/// Immutable parsed `resize=<task_id>:<width_pct>:<height_pct>` form command.
+#[derive(Clone, Copy)]
+struct ResizeRequest {
+    task_id: TaskId,
+    size: AppSize,
+}
+
+impl ResizeRequest {
+    const fn new(task_id: TaskId, size: AppSize) -> Self {
+        Self { task_id, size }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        let mut parts = raw.split(':');
+        let id = parts.next()?.parse::<u16>().ok()?;
+        let w = parts.next()?.parse::<u8>().ok()?;
+        let h = parts.next()?.parse::<u8>().ok()?;
+        Some(Self::new(TaskId::new(id), AppSize::clamped(w, h)))
+    }
+
+    fn apply(self, shell: &mut DesktopShell<FkWebSearchBroker>) {
+        shell.set_task_size(self.task_id, self.size);
     }
 }
 
@@ -213,6 +245,22 @@ fn parse_key_name(name: &str) -> Option<KeyEvent> {
         "Down" => Some(KeyEvent::Down),
         "Enter" => Some(KeyEvent::Enter),
         "Escape" => Some(KeyEvent::Escape),
+        "ResizeW" => Some(KeyEvent::ResizeFocused {
+            dw: 0,
+            dh: -APP_RESIZE_STEP_PERCENT,
+        }),
+        "ResizeS" => Some(KeyEvent::ResizeFocused {
+            dw: 0,
+            dh: APP_RESIZE_STEP_PERCENT,
+        }),
+        "ResizeA" => Some(KeyEvent::ResizeFocused {
+            dw: -APP_RESIZE_STEP_PERCENT,
+            dh: 0,
+        }),
+        "ResizeD" => Some(KeyEvent::ResizeFocused {
+            dw: APP_RESIZE_STEP_PERCENT,
+            dh: 0,
+        }),
         _ => None,
     }
 }
@@ -321,7 +369,13 @@ fn render_state_json(shell: &DesktopShell<FkWebSearchBroker>) -> String {
         out.push_str(status_kind);
         out.push_str("\",\"status_text\":");
         push_json_str(&mut out, &status_text);
-        let _ = write!(out, ",\"done\":{done},\"total\":{total}");
+        let size = entry.size();
+        let _ = write!(
+            out,
+            ",\"done\":{done},\"total\":{total},\"width_percent\":{},\"height_percent\":{}",
+            size.width_percent(),
+            size.height_percent()
+        );
 
         if let Some(results) = shell.web_results(entry.id()) {
             out.push_str(",\"web_results\":[");

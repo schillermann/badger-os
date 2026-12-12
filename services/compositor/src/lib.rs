@@ -44,11 +44,12 @@ pub use scene::{
     InputEvent, IntentOverlayState, LeftFlushedSearchTopBar, LeftFlushedStatusTopBar, NavDirection,
     NavFocus, NavState, NavStep, NullControls,
     OverlayGeometry, PillGeometry, PointerControls, PowerAction, PowerModalControls,
-    PowerModalState, RailAwareNav, RailPeek, RailViewState, RegionRingNav, ResponsiveTopBar,
-    SearchControls, SearchVisibility, SplitAwareNav, StackedTopBar, StageGeometry,
-    StandardControls, StatusPillAction, StatusPillControls, StatusTelemetry,
-    TaskRailControls, TopBarGeometry, TopBarLayout, UiFrame, VerticalDirection, VerticalStep,
-    WrappingListNav, DEFAULT_RAIL_PEEK_MS,
+    PowerModalState, RailAwareNav, RailPeek, RailViewState, RegionRingNav, ResizeControls,
+    ResponsiveTopBar, SearchControls, SearchVisibility, SizedStageLayout, SlotStageLayout,
+    SplitAwareNav, StackedTopBar, StageCardLayout, StageGeometry, StandardControls,
+    StatusPillAction, StatusPillControls, StatusTelemetry, TaskRailControls, TopBarGeometry,
+    TopBarLayout, UiFrame, VerticalDirection, VerticalStep, WrappingListNav, DEFAULT_RAIL_PEEK_MS,
+    RESIZE_GRIP_SIZE,
 };
 pub use surface::{
     ClippedFramebuffer, Color, CountedFramebuffer, DirtyTrackingFramebuffer, Drawable,

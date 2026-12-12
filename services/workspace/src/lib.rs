@@ -25,6 +25,116 @@ pub const MAX_TASK_TITLE_BYTES: usize = 48;
 /// Maximum UTF-8 byte length of a short detail/query subtitle stored per task.
 pub const MAX_TASK_DETAIL_BYTES: usize = 64;
 
+/// Minimum width/height percentage an app card can be resized to inside its stage slot.
+pub const MIN_APP_SIZE_PERCENT: u8 = 30;
+
+/// Maximum width/height percentage an app card can occupy inside its stage slot.
+pub const MAX_APP_SIZE_PERCENT: u8 = 100;
+
+/// Default keyboard resize step (`Ctrl + W/A/S/D`) in percentage points.
+pub const APP_RESIZE_STEP_PERCENT: i8 = 5;
+
+/// Immutable single-axis percentage clamped to `MIN_APP_SIZE_PERCENT..=MAX_APP_SIZE_PERCENT`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ClampedPercent(u8);
+
+impl ClampedPercent {
+    const fn new(raw: u8) -> Self {
+        Self(raw)
+    }
+
+    const fn full() -> Self {
+        Self::new(MAX_APP_SIZE_PERCENT)
+    }
+
+    const fn clamped(value: u8) -> Self {
+        if value < MIN_APP_SIZE_PERCENT {
+            Self::new(MIN_APP_SIZE_PERCENT)
+        } else if value > MAX_APP_SIZE_PERCENT {
+            Self::new(MAX_APP_SIZE_PERCENT)
+        } else {
+            Self::new(value)
+        }
+    }
+
+    const fn value(self) -> u8 {
+        self.0
+    }
+
+    const fn is_full(self) -> bool {
+        self.0 == MAX_APP_SIZE_PERCENT
+    }
+
+    const fn shifted_by(self, delta: i8) -> Self {
+        let next = (self.0 as i16).saturating_add(delta as i16);
+        if next < MIN_APP_SIZE_PERCENT as i16 {
+            Self::new(MIN_APP_SIZE_PERCENT)
+        } else if next > MAX_APP_SIZE_PERCENT as i16 {
+            Self::new(MAX_APP_SIZE_PERCENT)
+        } else {
+            Self::new(next as u8)
+        }
+    }
+}
+
+/// Immutable per-app card size expressed as percentage of its available stage slot (`30..=100`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AppSize {
+    width: ClampedPercent,
+    height: ClampedPercent,
+}
+
+impl AppSize {
+    const fn from_spans(width: ClampedPercent, height: ClampedPercent) -> Self {
+        Self { width, height }
+    }
+
+    /// Full-slot default size (`100% × 100%`).
+    #[must_use]
+    pub const fn full() -> Self {
+        Self::from_spans(ClampedPercent::full(), ClampedPercent::full())
+    }
+
+    /// Creates an [`AppSize`] clamped to `MIN_APP_SIZE_PERCENT..=MAX_APP_SIZE_PERCENT`.
+    #[must_use]
+    pub const fn clamped(width_percent: u8, height_percent: u8) -> Self {
+        Self::from_spans(
+            ClampedPercent::clamped(width_percent),
+            ClampedPercent::clamped(height_percent),
+        )
+    }
+
+    /// Width percentage (`30..=100`).
+    #[must_use]
+    pub const fn width_percent(self) -> u8 {
+        self.width.value()
+    }
+
+    /// Height percentage (`30..=100`).
+    #[must_use]
+    pub const fn height_percent(self) -> u8 {
+        self.height.value()
+    }
+
+    /// Returns `true` when occupying the full stage slot (`100% × 100%`).
+    #[must_use]
+    pub const fn is_full(self) -> bool {
+        self.width.is_full() && self.height.is_full()
+    }
+
+    /// Returns a resized copy adjusted by signed percentage deltas `(dw, dh)` and clamped.
+    #[must_use]
+    pub const fn resized_by(self, dw: i8, dh: i8) -> Self {
+        Self::from_spans(self.width.shifted_by(dw), self.height.shifted_by(dh))
+    }
+}
+
+impl Default for AppSize {
+    fn default() -> Self {
+        Self::full()
+    }
+}
+
 /// Opaque identifier for a running task inside a [`Workspace`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TaskId(u16);
@@ -124,26 +234,57 @@ impl<const N: usize> InlineText<N> {
     }
 }
 
-/// Snapshot of a single open task inside the [`Workspace`].
+/// Immutable inline display caption (title + detail subtitle) for a [`TaskEntry`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TaskCaption {
+    title: InlineText<MAX_TASK_TITLE_BYTES>,
+    detail: InlineText<MAX_TASK_DETAIL_BYTES>,
+}
+
+impl TaskCaption {
+    const fn from_inline(
+        title: InlineText<MAX_TASK_TITLE_BYTES>,
+        detail: InlineText<MAX_TASK_DETAIL_BYTES>,
+    ) -> Self {
+        Self { title, detail }
+    }
+
+    fn from_strs(title: &str, detail: &str) -> Self {
+        Self::from_inline(
+            InlineText::from_str_truncating(title),
+            InlineText::from_str_truncating(detail),
+        )
+    }
+
+    fn title(&self) -> &str {
+        self.title.as_str()
+    }
+
+    fn detail(&self) -> &str {
+        self.detail.as_str()
+    }
+}
+
+/// Snapshot of a single open task inside the [`Workspace`] (strictly 5 fields).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TaskEntry {
     id: TaskId,
     kind: TaskKind,
-    title: InlineText<MAX_TASK_TITLE_BYTES>,
-    detail: InlineText<MAX_TASK_DETAIL_BYTES>,
+    caption: TaskCaption,
     status: TaskStatus,
+    size: AppSize,
 }
 
 impl TaskEntry {
-    /// Creates a new [`TaskEntry`].
+    /// Creates a new [`TaskEntry`] with full-slot [`AppSize`].
     #[must_use]
     pub fn new(id: TaskId, kind: TaskKind, title: &str, detail: &str, status: TaskStatus) -> Self {
         Self {
             id,
             kind,
-            title: InlineText::from_str_truncating(title),
-            detail: InlineText::from_str_truncating(detail),
+            caption: TaskCaption::from_strs(title, detail),
             status,
+            size: AppSize::full(),
         }
     }
 
@@ -162,19 +303,25 @@ impl TaskEntry {
     /// Display title shown in headers and the right-side status rail.
     #[must_use]
     pub fn title(&self) -> &str {
-        self.title.as_str()
+        self.caption.title()
     }
 
     /// Optional subtitle or query payload associated with the task.
     #[must_use]
     pub fn detail(&self) -> &str {
-        self.detail.as_str()
+        self.caption.detail()
     }
 
     /// Current structured [`TaskStatus`].
     #[must_use]
     pub const fn status(&self) -> TaskStatus {
         self.status
+    }
+
+    /// Current per-app card [`AppSize`] inside its stage slot.
+    #[must_use]
+    pub const fn size(&self) -> AppSize {
+        self.size
     }
 }
 
@@ -462,6 +609,54 @@ impl Workspace {
             .ok_or(WorkspaceFault::UnknownTask(id))?;
         entry.status = status;
         Ok(())
+    }
+
+    /// Sets the per-app [`AppSize`] for a specific task, returning `true` if its size changed.
+    pub fn set_task_size(&mut self, id: TaskId, size: AppSize) -> Result<bool, WorkspaceFault> {
+        let entry = self.tasks[..self.len]
+            .iter_mut()
+            .flatten()
+            .find(|entry| entry.id == id)
+            .ok_or(WorkspaceFault::UnknownTask(id))?;
+        let clamped = AppSize::clamped(size.width_percent(), size.height_percent());
+        if entry.size == clamped {
+            return Ok(false);
+        }
+        entry.size = clamped;
+        Ok(true)
+    }
+
+    /// Adjusts the currently focused task's [`AppSize`] by signed percentage deltas `(dw, dh)`.
+    ///
+    /// Returns `true` when a non-fullscreen focused task's size changed.
+    pub fn resize_focused(&mut self, dw: i8, dh: i8) -> bool {
+        if self.is_fullscreen() {
+            return false;
+        }
+        let Some(id) = self.focused_id() else {
+            return false;
+        };
+        let Some(entry) = self.tasks[..self.len]
+            .iter_mut()
+            .flatten()
+            .find(|entry| entry.id == id)
+        else {
+            return false;
+        };
+        let next = entry.size.resized_by(dw, dh);
+        if next == entry.size {
+            return false;
+        }
+        entry.size = next;
+        true
+    }
+
+    /// Resets the currently focused task's [`AppSize`] back to full slot (`100% × 100%`).
+    pub fn reset_focused_size(&mut self) -> bool {
+        let Some(id) = self.focused_id() else {
+            return false;
+        };
+        self.set_task_size(id, AppSize::full()).unwrap_or(false)
     }
 
     /// Focuses the requested task directly without swapping split slot positions.
@@ -1073,5 +1268,49 @@ mod tests {
         // Exiting split keeps the currently focused right task in SingleFocus.
         assert_eq!(ws.toggle_split(), Ok(WorkspaceLayout::SingleFocus(t2)));
         assert_eq!(ws.active_split_slot(), None);
+    }
+
+    #[test]
+    fn app_size_clamps_and_workspace_resizes_focused_task_only_outside_fullscreen() {
+        let mut ws = Workspace::new();
+        assert!(!ws.resize_focused(-5, 0));
+
+        let t1 = ws
+            .open_task(TaskKind::Note, "Notes", "", TaskStatus::Idle, true)
+            .unwrap();
+        assert_eq!(ws.task(t1).unwrap().size(), AppSize::full());
+        assert!(ws.task(t1).unwrap().size().is_full());
+
+        assert!(ws.resize_focused(-APP_RESIZE_STEP_PERCENT, -10));
+        assert_eq!(ws.task(t1).unwrap().size(), AppSize::clamped(95, 90));
+
+        // Clamps cleanly at minimum and maximum bounds.
+        assert!(ws.resize_focused(-100, -100));
+        assert_eq!(
+            ws.task(t1).unwrap().size(),
+            AppSize::clamped(MIN_APP_SIZE_PERCENT, MIN_APP_SIZE_PERCENT)
+        );
+        assert!(!ws.resize_focused(-5, 0));
+
+        // Explicit set_task_size for mouse drag resize.
+        assert_eq!(
+            ws.set_task_size(t1, AppSize::clamped(72, 64)),
+            Ok(true)
+        );
+        assert_eq!(ws.task(t1).unwrap().size(), AppSize::clamped(72, 64));
+        assert_eq!(
+            ws.set_task_size(t1, AppSize::clamped(72, 64)),
+            Ok(false)
+        );
+
+        // Fullscreen ignores incremental resize.
+        ws.toggle_fullscreen().unwrap();
+        assert!(!ws.resize_focused(5, 5));
+        ws.exit_fullscreen();
+
+        // Reset returns to full slot.
+        assert!(ws.reset_focused_size());
+        assert_eq!(ws.task(t1).unwrap().size(), AppSize::full());
+        assert!(!ws.reset_focused_size());
     }
 }

@@ -4,10 +4,13 @@
 //! [`TopBarLayout`] decorators ([`StackedTopBar`], [`LeftFlushedSearchTopBar`],
 //! [`ResponsiveTopBar`], [`LeftFlushedStatusTopBar`]).
 
-use badger_workspace::{RailMode, Workspace, WorkspaceLayout};
+use badger_workspace::{AppSize, RailMode, Workspace, WorkspaceLayout};
 
 use super::nav::PowerAction;
 use crate::surface::Rect;
+
+/// Side length in pixels of the bottom-right resize triangle grip on every workspace app card.
+pub const RESIZE_GRIP_SIZE: u32 = 14;
 
 /// Encapsulated stage geometry (canvas, primary card, optional split card, optional task rail).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -456,6 +459,88 @@ impl OverlayGeometry {
     }
 }
 
+/// Minimal 1-method contract resolving primary and optional split-right app card bounds
+/// inside the available `content` stage area.
+pub trait StageCardLayout {
+    /// Returns `(primary_card, split_right_card)` inside `content` for `workspace`.
+    #[must_use]
+    fn resolve(&self, content: Rect, workspace: &Workspace) -> (Rect, Option<Rect>);
+}
+
+/// Base [`StageCardLayout`] computing full-slot `SingleFocus` or 50/50 2-Slot `Split` card
+/// rectangles inside `content`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SlotStageLayout;
+
+impl SlotStageLayout {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl StageCardLayout for SlotStageLayout {
+    fn resolve(&self, content: Rect, workspace: &Workspace) -> (Rect, Option<Rect>) {
+        match workspace.layout() {
+            WorkspaceLayout::Split { .. } => {
+                let gap = 12u32;
+                let half_w = content.width().saturating_sub(gap) / 2;
+                let left = Rect::new(content.x(), content.y(), half_w, content.height());
+                let right = Rect::new(
+                    content.x().saturating_add(half_w).saturating_add(gap),
+                    content.y(),
+                    content.width().saturating_sub(half_w).saturating_sub(gap),
+                    content.height(),
+                );
+                (left, Some(right))
+            }
+            _ => (content, None),
+        }
+    }
+}
+
+/// [`StageCardLayout`] decorator scaling each resolved card slot by its task's [`AppSize`]
+/// percentage (`width_percent% × height_percent%`).
+#[derive(Clone, Copy, Debug)]
+pub struct SizedStageLayout<L> {
+    origin: L,
+}
+
+impl<L> SizedStageLayout<L> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: L) -> Self {
+        Self { origin }
+    }
+}
+
+impl<L: StageCardLayout> StageCardLayout for SizedStageLayout<L> {
+    fn resolve(&self, content: Rect, workspace: &Workspace) -> (Rect, Option<Rect>) {
+        let (primary_slot, split_slot) = self.origin.resolve(content, workspace);
+        match workspace.layout() {
+            WorkspaceLayout::Split { left, right, .. } => {
+                let left_size = workspace.task(left).map_or(AppSize::full(), |t| t.size());
+                let right_size = workspace.task(right).map_or(AppSize::full(), |t| t.size());
+                let left_card = primary_slot
+                    .scaled_inside(left_size.width_percent(), left_size.height_percent());
+                let right_card = split_slot.map(|slot| {
+                    slot.scaled_inside(right_size.width_percent(), right_size.height_percent())
+                });
+                (left_card, right_card)
+            }
+            WorkspaceLayout::SingleFocus(id) => {
+                let size = workspace.task(id).map_or(AppSize::full(), |t| t.size());
+                (
+                    primary_slot.scaled_inside(size.width_percent(), size.height_percent()),
+                    split_slot,
+                )
+            }
+            _ => (primary_slot, split_slot),
+        }
+    }
+}
+
 /// Logical desktop region identified by pointer/touch hit-testing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum HitRegion {
@@ -473,8 +558,12 @@ pub enum HitRegion {
     Rail,
     /// Primary workspace card (`Empty`, `SingleFocus`, `Fullscreen`, or left `Split` slot).
     PrimaryCard,
+    /// Bottom-right resize triangle handle of the primary app card.
+    PrimaryResizeGrip,
     /// Secondary right-side `Split` card.
     SplitRightCard,
+    /// Bottom-right resize triangle handle of the right-side `Split` app card.
+    SplitRightResizeGrip,
     /// Bottom context-aware `CapsLock` + `WASD` command bar.
     CommandBar,
     /// Open background canvas.
@@ -585,11 +674,19 @@ impl DesktopLayoutMetrics {
             }
         }
         if let Some(right) = self.stage.split_right_card() {
+            if self.top_bar.is_some() && right.bottom_right_corner(RESIZE_GRIP_SIZE).contains(x, y)
+            {
+                return HitRegion::SplitRightResizeGrip;
+            }
             if right.contains(x, y) {
                 return HitRegion::SplitRightCard;
             }
         }
-        if self.stage.primary_card().contains(x, y) {
+        let primary = self.stage.primary_card();
+        if self.top_bar.is_some() && primary.bottom_right_corner(RESIZE_GRIP_SIZE).contains(x, y) {
+            return HitRegion::PrimaryResizeGrip;
+        }
+        if primary.contains(x, y) {
             return HitRegion::PrimaryCard;
         }
         HitRegion::Canvas
@@ -651,21 +748,9 @@ impl DesktopLayoutMetrics {
         let content_w = canvas_w.saturating_sub(side_pad.saturating_mul(2));
         let content_h = height.saturating_sub(top_pad.saturating_add(bottom_pad));
 
-        let (primary_card, split_right_card) = match workspace.layout() {
-            WorkspaceLayout::Split { .. } => {
-                let gap = 12u32;
-                let half_w = content_w.saturating_sub(gap) / 2;
-                let left = Rect::new(side_pad, top_pad, half_w, content_h);
-                let right = Rect::new(
-                    side_pad.saturating_add(half_w).saturating_add(gap),
-                    top_pad,
-                    content_w.saturating_sub(half_w).saturating_sub(gap),
-                    content_h,
-                );
-                (left, Some(right))
-            }
-            _ => (Rect::new(side_pad, top_pad, content_w, content_h), None),
-        };
+        let content = Rect::new(side_pad, top_pad, content_w, content_h);
+        let (primary_card, split_right_card) =
+            SizedStageLayout::new(SlotStageLayout::new()).resolve(content, workspace);
 
         let search_bar = top_bar.search_bar();
         let intent_y = search_bar.bottom().saturating_add(4);

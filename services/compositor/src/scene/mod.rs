@@ -8,13 +8,13 @@ pub mod nav;
 
 pub use controls::{
     AppControls, DesktopCommand, DesktopControls, GlobalNavControls, InputEvent, NullControls,
-    PointerControls, PowerModalControls, SearchControls, StandardControls, StatusPillControls,
-    TaskRailControls,
+    PointerControls, PowerModalControls, ResizeControls, SearchControls, StandardControls,
+    StatusPillControls, TaskRailControls,
 };
 pub use metrics::{
     DesktopLayoutMetrics, HitRegion, LeftFlushedSearchTopBar, LeftFlushedStatusTopBar,
-    OverlayGeometry, PillGeometry, ResponsiveTopBar, StackedTopBar, StageGeometry, TopBarGeometry,
-    TopBarLayout,
+    OverlayGeometry, PillGeometry, ResponsiveTopBar, SizedStageLayout, SlotStageLayout,
+    StackedTopBar, StageCardLayout, StageGeometry, TopBarGeometry, TopBarLayout, RESIZE_GRIP_SIZE,
 };
 pub use nav::{
     ClampedListNav, FullscreenAwareNav, NavDirection, NavFocus, NavState, NavStep, PowerAction,
@@ -950,5 +950,58 @@ mod tests {
         let done = retreating.next(&ws, 2_100);
         assert!(!done.is_active());
         assert_eq!(done.peek_percent(), 0);
+    }
+
+    #[test]
+    fn standard_controls_decode_ctrl_wasd_into_resize_focused_unless_modal_open() {
+        let closed = StandardControls::new(SearchVisibility::Closed);
+        assert_eq!(
+            closed.command(NavFocus::Typing, InputEvent::CtrlChar('a')),
+            Some(DesktopCommand::ResizeFocused { dw: -5, dh: 0 })
+        );
+        assert_eq!(
+            closed.command(NavFocus::NavApp, InputEvent::CtrlChar('d')),
+            Some(DesktopCommand::ResizeFocused { dw: 5, dh: 0 })
+        );
+        assert_eq!(
+            closed.command(NavFocus::NavTasks, InputEvent::CtrlChar('w')),
+            Some(DesktopCommand::ResizeFocused { dw: 0, dh: -5 })
+        );
+        assert_eq!(
+            closed.command(NavFocus::NavSearch, InputEvent::CtrlChar('s')),
+            Some(DesktopCommand::ResizeFocused { dw: 0, dh: 5 })
+        );
+
+        let locked = PowerModalControls::new(closed, PowerModalState::open());
+        assert_eq!(locked.command(NavFocus::NavApp, InputEvent::CtrlChar('d')), None);
+    }
+
+    #[test]
+    fn layout_metrics_scales_resized_card_and_hits_bottom_right_resize_grip() {
+        let mut ws = Workspace::new();
+        let t1 = ws
+            .open_task(TaskKind::Note, "Notes", "Idle", TaskStatus::Idle, true)
+            .unwrap();
+        let full = DesktopLayoutMetrics::compute(640, 360, &ws);
+        let full_card = full.stage().primary_card();
+
+        assert!(ws.resize_focused(-20, -25));
+        assert_eq!(ws.task(t1).unwrap().size().width_percent(), 80);
+        assert_eq!(ws.task(t1).unwrap().size().height_percent(), 75);
+
+        let resized = DesktopLayoutMetrics::compute(640, 360, &ws);
+        let card = resized.stage().primary_card();
+        assert!(card.width() < full_card.width());
+        assert!(card.height() < full_card.height());
+        assert_eq!(card.y(), full_card.y());
+
+        assert_eq!(
+            resized.hit_region(card.right() - 2, card.bottom() - 2, false),
+            HitRegion::PrimaryResizeGrip
+        );
+        assert_eq!(
+            resized.hit_region(card.x() + 10, card.y() + 10, false),
+            HitRegion::PrimaryCard
+        );
     }
 }

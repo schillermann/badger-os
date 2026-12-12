@@ -29,7 +29,7 @@ use badger_intent::{
     SuggestionList, TargetAppKind, WebSearchBroker, WebSearchResults, MAX_CONFIRMATION_BYTES,
 };
 use badger_workspace::{
-    InlineText, RailMode, TaskEntry, TaskId, TaskKind, Workspace, WorkspaceLayout,
+    AppSize, InlineText, RailMode, TaskEntry, TaskId, TaskKind, Workspace, WorkspaceLayout,
 };
 
 /// Calm visual theme preference toggled by one-shot quick actions without stealing focus.
@@ -209,6 +209,13 @@ pub enum KeyEvent {
     TickBackground,
     /// Close the currently focused task (`Ctrl+W`).
     CloseTask,
+    /// Adjust the focused app card's width/height percentage (`Ctrl + W/A/S/D`).
+    ResizeFocused {
+        /// Width percentage delta.
+        dw: i8,
+        /// Height percentage delta.
+        dh: i8,
+    },
     /// Exit the prototype cleanly (`Ctrl+Q`).
     Quit,
 }
@@ -628,6 +635,22 @@ impl<B: WebSearchBroker> DesktopShell<B> {
         });
     }
 
+    /// Sets a task's per-app card [`AppSize`] (e.g. from mouse drag on the bottom-right triangle).
+    pub fn set_task_size(&mut self, id: TaskId, size: AppSize) {
+        if let Ok(true) = self.workspace.set_task_size(id, size) {
+            let mut msg = InlineText::<80>::empty();
+            let _ = write_to_inline(
+                &mut msg,
+                format_args!(
+                    "App size: {}% x {}%",
+                    size.width_percent(),
+                    size.height_percent()
+                ),
+            );
+            self.notice = msg;
+        }
+    }
+
     /// Computes live ranked intent suggestions for the current query (built-in engine only).
     #[must_use]
     pub fn suggestions(&self) -> SuggestionList {
@@ -657,6 +680,28 @@ impl<B: WebSearchBroker> DesktopShell<B> {
     pub fn handle_key(&mut self, key: KeyEvent) -> bool {
         match key {
             KeyEvent::Quit => return false,
+            KeyEvent::ResizeFocused { dw, dh } => {
+                if self.workspace.resize_focused(dw, dh) {
+                    if let Some(size) = self
+                        .workspace
+                        .focused_id()
+                        .and_then(|id| self.workspace.task(id))
+                        .map(TaskEntry::size)
+                    {
+                        let mut msg = InlineText::<80>::empty();
+                        let _ = write_to_inline(
+                            &mut msg,
+                            format_args!(
+                                "App size: {}% x {}%",
+                                size.width_percent(),
+                                size.height_percent()
+                            ),
+                        );
+                        self.notice = msg;
+                    }
+                }
+                return true;
+            }
             KeyEvent::ToggleIntent => {
                 self.intent_open = !self.intent_open;
                 self.selected_idx = 0;

@@ -9,7 +9,7 @@ use super::RenderLayer;
 use crate::font::{
     BitmapFont, FilledDisc, ProgressDots, RoundedBox, RoundedOutline,
 };
-use crate::scene::{DesktopLayoutMetrics, DesktopScene, NavFocus};
+use crate::scene::{DesktopLayoutMetrics, DesktopScene, NavFocus, RESIZE_GRIP_SIZE};
 use crate::surface::{ClippedFramebuffer, Color, Drawable, Framebuffer, Rect};
 use crate::theme::DesktopTheme;
 use crate::ui::{MediaSurfaceSource, UiFault, UiLayout, UiNode, UiTree, UI_TABLE_ROW_HEIGHT};
@@ -120,6 +120,13 @@ impl CardFocus {
         match self {
             Self::Focused => theme.accent,
             Self::Unfocused => theme.card_border,
+        }
+    }
+
+    const fn grip_color(self, theme: DesktopTheme) -> Color {
+        match self {
+            Self::Focused => theme.accent,
+            Self::Unfocused => theme.text_muted,
         }
     }
 }
@@ -237,24 +244,68 @@ impl<D: Drawable> Drawable for TaskCardBody<'_, D> {
     }
 }
 
-/// Immutable facade composing a sharp-framed app task card via [`Drawable`] decorators.
+/// [`Drawable`] decorator painting a crisp right-angled resize triangle in the bottom-right
+/// corner of an app card (1px inset from the card frame).
+#[derive(Clone, Copy, Debug)]
+struct ResizeGripCorner<D> {
+    origin: D,
+    rect: Rect,
+    color: Color,
+}
+
+impl<D> ResizeGripCorner<D> {
+    const fn new(origin: D, rect: Rect, color: Color) -> Self {
+        Self {
+            origin,
+            rect,
+            color,
+        }
+    }
+}
+
+impl<D: Drawable> Drawable for ResizeGripCorner<D> {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        self.origin.draw(fb);
+        let inner = self.rect.inset(1);
+        let grip = inner.bottom_right_corner(RESIZE_GRIP_SIZE.saturating_sub(2));
+        let side = grip.width().min(grip.height());
+        if side < 2 || self.color.alpha() == 0 {
+            return;
+        }
+        let mut row = 0u32;
+        while row < side {
+            let span = row.saturating_add(1);
+            let x = grip.right().saturating_sub(span);
+            let y = grip.bottom().saturating_sub(side).saturating_add(row);
+            fb.fill_rect(Rect::new(x, y, span, 1), self.color);
+            row += 1;
+        }
+    }
+}
+
+/// Immutable facade composing a sharp-framed app task card with a bottom-right resize triangle
+/// via [`Drawable`] decorators.
 #[derive(Clone, Copy)]
 struct TaskCard<'a> {
-    inner: TaskCardBody<'a, SharpBordered<FilledBox>>,
+    inner: ResizeGripCorner<TaskCardBody<'a, SharpBordered<FilledBox>>>,
 }
 
 impl<'a> TaskCard<'a> {
     const fn new(rect: Rect, task: &'a TaskEntry, theme: DesktopTheme, focus: CardFocus) -> Self {
         Self {
-            inner: TaskCardBody::new(
-                SharpBordered::new(
-                    FilledBox::new(rect, theme.card_bg),
+            inner: ResizeGripCorner::new(
+                TaskCardBody::new(
+                    SharpBordered::new(
+                        FilledBox::new(rect, theme.card_bg),
+                        rect,
+                        focus.border_color(theme),
+                    ),
                     rect,
-                    focus.border_color(theme),
+                    task,
+                    theme,
                 ),
                 rect,
-                task,
-                theme,
+                focus.grip_color(theme),
             ),
         }
     }

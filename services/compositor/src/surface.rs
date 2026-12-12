@@ -187,6 +187,46 @@ impl Rect {
         )
     }
 
+    /// Scales this rectangle to `(width_percent%, height_percent%)` anchored at the top and
+    /// centered horizontally inside `self`.
+    #[must_use]
+    pub const fn scaled_inside(self, width_percent: u8, height_percent: u8) -> Self {
+        if width_percent >= 100 && height_percent >= 100 {
+            return self;
+        }
+        let wp = if width_percent > 100 {
+            100
+        } else {
+            width_percent as u32
+        };
+        let hp = if height_percent > 100 {
+            100
+        } else {
+            height_percent as u32
+        };
+        let new_w = self.width.saturating_mul(wp) / 100;
+        let new_h = self.height.saturating_mul(hp) / 100;
+        let new_x = self.x.saturating_add(self.width.saturating_sub(new_w) / 2);
+        Self::new(new_x, self.y, new_w, new_h)
+    }
+
+    /// Returns a `size × size` square anchored at the bottom-right corner of `self`.
+    #[must_use]
+    pub const fn bottom_right_corner(self, size: u32) -> Self {
+        let w = if size < self.width { size } else { self.width };
+        let h = if size < self.height {
+            size
+        } else {
+            self.height
+        };
+        Self::new(
+            self.right().saturating_sub(w),
+            self.bottom().saturating_sub(h),
+            w,
+            h,
+        )
+    }
+
     /// Computes the intersection of `self` and `other`.
     #[must_use]
     pub const fn intersect(self, other: Self) -> Self {

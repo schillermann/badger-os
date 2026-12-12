@@ -663,6 +663,7 @@ impl DesktopSession {
                 self.after_power_action(action);
                 true
             }
+            DesktopCommand::ResizeFocused { dw, dh } => self.workspace.resize_focused(dw, dh),
         }
     }
 

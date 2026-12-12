@@ -369,6 +369,11 @@
     border-radius: 0;
     border: none;
     box-shadow: none;
+    width: 100% !important;
+    height: 100% !important;
+  }
+  .desktop.fullscreen .card-resize-handle {
+    display: none;
   }
   .desktop.fullscreen .card.focused {
     box-shadow: none;
@@ -494,8 +499,20 @@
     box-shadow: var(--shadow-card);
   }
 
-  .card {
+  .stage-slot {
     flex: 1;
+    min-width: 0;
+    height: 100%;
+    display: flex;
+    justify-content: center;
+    align-items: flex-start;
+  }
+
+  .card {
+    position: relative;
+    flex: none;
+    width: 100%;
+    height: 100%;
     min-width: 0;
     background: var(--card-bg);
     border-radius: var(--radius);
@@ -505,6 +522,27 @@
     flex-direction: column;
     overflow: hidden;
     transition: box-shadow 150ms ease, border-radius 150ms ease;
+  }
+  .card-resize-handle {
+    position: absolute;
+    right: 0;
+    bottom: 0;
+    width: 18px;
+    height: 18px;
+    cursor: nwse-resize;
+    z-index: 8;
+    background: linear-gradient(135deg, transparent 50%, var(--text-muted) 50%);
+    opacity: 0.48;
+    transition: opacity 120ms ease, background 120ms ease;
+  }
+  .card.focused .card-resize-handle {
+    background: linear-gradient(135deg, transparent 50%, var(--accent) 50%);
+    opacity: 0.65;
+  }
+  .card-resize-handle:hover,
+  .card.resizing .card-resize-handle {
+    background: linear-gradient(135deg, transparent 50%, var(--accent) 50%);
+    opacity: 1;
   }
   .card:focus { outline: none; }
   .card.focused {
@@ -1141,6 +1179,7 @@
       <div class="shortcut-row"><span>Search: Browse & Run Suggestions</span><span><kbd>W</kbd>/<kbd>S</kbd> + <kbd>Enter</kbd></span></div>
       <div class="shortcut-row"><span>Editor: Move Cursor / Leave to Tasks</span><span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> · <kbd>Tab</kbd></span></div>
       <div class="shortcut-row"><span>App: Toggle Fullscreen / 50/50 Split</span><span><kbd>F</kbd> · <kbd>T</kbd></span></div>
+      <div class="shortcut-row"><span>App: Resize Width &amp; Height (or drag bottom-right ◢)</span><span><kbd>Ctrl</kbd>+<kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd></span></div>
       <div class="shortcut-row"><span>App: Close Focused App</span><span><kbd>Q</kbd></span></div>
       <div class="shortcut-row"><span>Active Tasks: Browse & Open</span><span><kbd>W</kbd>/<kbd>S</kbd> + <kbd>Enter</kbd></span></div>
       <div class="shortcut-row"><span>Active Tasks: Jump Directly to Task #1–9</span><span><kbd>1</kbd>–<kbd>9</kbd></span></div>
@@ -1992,22 +2031,33 @@ function renderCard(task, isFocused, slot = 'left') {
       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
     </button>`;
 
+  const wPct = typeof task.width_percent === 'number' ? task.width_percent : 100;
+  const hPct = typeof task.height_percent === 'number' ? task.height_percent : 100;
+  const sizeStyle = isFs ? '' : `style="width:${wPct}%;height:${hPct}%;"`;
+
   return `
-    <article class="card ${isFocused ? 'focused' : ''}" data-slot="${slot}" data-task-id="${task.id}" tabindex="-1">
-      <div class="card-chrome">
-        <div class="card-chrome-left">
-          <span class="chrome-title">${esc(task.title)}</span>
-          ${netPill}
+    <div class="stage-slot">
+      <article class="card ${isFocused ? 'focused' : ''}" data-slot="${slot}" data-task-id="${task.id}" ${sizeStyle} tabindex="-1">
+        <div class="card-chrome">
+          <div class="card-chrome-left">
+            <span class="chrome-title">${esc(task.title)}</span>
+            ${netPill}
+          </div>
+          <div class="card-tools">
+            ${searchBtn}
+            ${splitBtn}
+            ${fsBtn}
+            ${closeBtn}
+          </div>
         </div>
-        <div class="card-tools">
-          ${searchBtn}
-          ${splitBtn}
-          ${fsBtn}
-          ${closeBtn}
-        </div>
-      </div>
-      <div class="card-body">${renderTaskBody(task)}</div>
-    </article>
+        <div class="card-body">${renderTaskBody(task)}</div>
+        <div class="card-resize-handle"
+             data-resize-task="${task.id}"
+             title="Drag to resize · Double-click to reset · Ctrl+W/A/S/D"
+             onmousedown="startCardResize(event, ${task.id})"
+             ondblclick="resetCardSize(${task.id})"></div>
+      </article>
+    </div>
   `;
 }
 
@@ -2355,6 +2405,77 @@ document.addEventListener('focusout', () => {
   }
 });
 
+function clampAppPercent(v) {
+  return Math.max(30, Math.min(100, Math.round(v)));
+}
+
+function startCardResize(event, taskId) {
+  if (!state || state.is_fullscreen || event.button !== 0) return;
+  event.preventDefault();
+  event.stopPropagation();
+  const card = stageEl.querySelector(`.card[data-task-id="${taskId}"]`);
+  const slot = card && card.closest('.stage-slot');
+  if (!card || !slot) return;
+  if (isSplitActive() && card.dataset.slot) {
+    setSplitFocusSlot(card.dataset.slot);
+  }
+  const slotRect = slot.getBoundingClientRect();
+  const cardRect = card.getBoundingClientRect();
+  const startX = event.clientX;
+  const startY = event.clientY;
+  const startW = cardRect.width;
+  const startH = cardRect.height;
+  let lastW = clampAppPercent((startW / slotRect.width) * 100);
+  let lastH = clampAppPercent((startH / slotRect.height) * 100);
+  card.classList.add('resizing');
+
+  function onMove(ev) {
+    const dx = ev.clientX - startX;
+    const dy = ev.clientY - startY;
+    // Card is centered horizontally in its slot, so right-edge drag scales width by 2*dx.
+    lastW = clampAppPercent(((startW + dx * 2) / slotRect.width) * 100);
+    lastH = clampAppPercent(((startH + dy) / slotRect.height) * 100);
+    card.style.width = lastW + '%';
+    card.style.height = lastH + '%';
+  }
+
+  function onUp() {
+    window.removeEventListener('mousemove', onMove);
+    window.removeEventListener('mouseup', onUp);
+    card.classList.remove('resizing');
+    postAction({ resize: `${taskId}:${lastW}:${lastH}` });
+  }
+
+  window.addEventListener('mousemove', onMove);
+  window.addEventListener('mouseup', onUp);
+}
+
+function resetCardSize(taskId) {
+  if (!state || state.is_fullscreen) return;
+  postAction({ resize: `${taskId}:100:100` });
+}
+
+function resizeFocusedCardBy(dw, dh) {
+  if (!state || state.is_fullscreen) return;
+  const targetId = (isSplitActive() && splitFocusSlot === 'right' && state.split_right_id != null)
+    ? state.split_right_id
+    : state.focused_id;
+  if (targetId == null) return;
+  const task = state.tasks.find(t => t.id === targetId);
+  if (!task) return;
+  const curW = typeof task.width_percent === 'number' ? task.width_percent : 100;
+  const curH = typeof task.height_percent === 'number' ? task.height_percent : 100;
+  const nextW = clampAppPercent(curW + dw);
+  const nextH = clampAppPercent(curH + dh);
+  if (nextW === curW && nextH === curH) return;
+  const card = stageEl.querySelector(`.card[data-task-id="${targetId}"]`);
+  if (card) {
+    card.style.width = nextW + '%';
+    card.style.height = nextH + '%';
+  }
+  postAction({ resize: `${targetId}:${nextW}:${nextH}` });
+}
+
 window.addEventListener('keydown', (e) => {
   const active = document.activeElement;
   const isEditing = isEditableElement(active);
@@ -2367,6 +2488,17 @@ window.addEventListener('keydown', (e) => {
     toggleShortcuts(false);
     openSettings();
     return;
+  }
+
+  // Global direct shortcut for resizing the focused app (Ctrl + W/A/S/D)
+  if (e.ctrlKey && !e.altKey && !e.metaKey && (k === 'w' || k === 'a' || k === 's' || k === 'd')) {
+    if (state && state.focused_id != null && !state.is_fullscreen) {
+      e.preventDefault();
+      const deltas = { w: [0, -5], s: [0, 5], a: [-5, 0], d: [5, 0] };
+      const [dw, dh] = deltas[k];
+      resizeFocusedCardBy(dw, dh);
+      return;
+    }
   }
 
   // Unified toggle key everywhere (Desktop, Tasks, Search, Text Editors): CapsLock

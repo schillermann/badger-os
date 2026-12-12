@@ -74,6 +74,8 @@ pub mod evdev {
     pub const KEY_RIGHTBRACE: u16 = 27;
     /// `KEY_ENTER`.
     pub const KEY_ENTER: u16 = 28;
+    /// Left Control.
+    pub const KEY_LEFTCTRL: u16 = 29;
     /// Home QWERTY row.
     pub const KEY_A: u16 = 30;
     pub const KEY_S: u16 = 31;
@@ -105,6 +107,8 @@ pub mod evdev {
     pub const KEY_SPACE: u16 = 57;
     /// `KEY_CAPSLOCK` — Badger OS uniform 1× Navigation Mode toggle.
     pub const KEY_CAPSLOCK: u16 = 58;
+    /// Right Control.
+    pub const KEY_RIGHTCTRL: u16 = 97;
     /// Arrow keys.
     pub const KEY_UP: u16 = 103;
     pub const KEY_LEFT: u16 = 105;
@@ -618,12 +622,12 @@ impl Keymap for UsQwertyKeymap {
 
 /// Immutable Left/Right Shift modifier state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct ShiftState {
+struct DualModifier {
     left: bool,
     right: bool,
 }
 
-impl ShiftState {
+impl DualModifier {
     const fn new() -> Self {
         Self {
             left: false,
@@ -647,6 +651,44 @@ impl ShiftState {
 
     const fn is_active(self) -> bool {
         self.left || self.right
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ModifierKeys {
+    shift: DualModifier,
+    ctrl: DualModifier,
+}
+
+impl ModifierKeys {
+    const fn from_parts(shift: DualModifier, ctrl: DualModifier) -> Self {
+        Self { shift, ctrl }
+    }
+
+    const fn new() -> Self {
+        Self::from_parts(DualModifier::new(), DualModifier::new())
+    }
+
+    const fn absorbed(self, code: u16, pressed: bool) -> Option<Self> {
+        match code {
+            evdev::KEY_LEFTSHIFT => Some(Self::from_parts(self.shift.with_left(pressed), self.ctrl)),
+            evdev::KEY_RIGHTSHIFT => {
+                Some(Self::from_parts(self.shift.with_right(pressed), self.ctrl))
+            }
+            evdev::KEY_LEFTCTRL => Some(Self::from_parts(self.shift, self.ctrl.with_left(pressed))),
+            evdev::KEY_RIGHTCTRL => {
+                Some(Self::from_parts(self.shift, self.ctrl.with_right(pressed)))
+            }
+            _ => None,
+        }
+    }
+
+    const fn shift_active(self) -> bool {
+        self.shift.is_active()
+    }
+
+    const fn ctrl_active(self) -> bool {
+        self.ctrl.is_active()
     }
 }
 
@@ -684,7 +726,7 @@ impl PointerCursor {
 pub struct EvdevInputSource<R, K = UsQwertyKeymap> {
     origin: R,
     keymap: K,
-    shift: ShiftState,
+    modifiers: ModifierKeys,
     cursor: PointerCursor,
 }
 
@@ -695,7 +737,7 @@ impl<R, K> EvdevInputSource<R, K> {
         Self {
             origin,
             keymap,
-            shift: ShiftState::new(),
+            modifiers: ModifierKeys::new(),
             cursor: PointerCursor::new(bounds),
         }
     }
@@ -703,7 +745,13 @@ impl<R, K> EvdevInputSource<R, K> {
     /// Returns `true` if either Shift key is currently held.
     #[must_use]
     pub const fn shift_held(&self) -> bool {
-        self.shift.is_active()
+        self.modifiers.shift_active()
+    }
+
+    /// Returns `true` if either Control key is currently held.
+    #[must_use]
+    pub const fn ctrl_held(&self) -> bool {
+        self.modifiers.ctrl_active()
     }
 
     /// Releases the inner raw event source.
@@ -739,16 +787,9 @@ impl<R, K: Keymap> EvdevInputSource<R, K> {
 
     fn absorb_key(&mut self, code: u16, value: u32) -> Option<InputEvent> {
         let pressed = value != evdev::KEY_RELEASE;
-        match code {
-            evdev::KEY_LEFTSHIFT => {
-                self.shift = self.shift.with_left(pressed);
-                return None;
-            }
-            evdev::KEY_RIGHTSHIFT => {
-                self.shift = self.shift.with_right(pressed);
-                return None;
-            }
-            _ => {}
+        if let Some(next) = self.modifiers.absorbed(code, pressed) {
+            self.modifiers = next;
+            return None;
         }
         if !pressed {
             return None;
@@ -764,9 +805,12 @@ impl<R, K: Keymap> EvdevInputSource<R, K> {
             evdev::KEY_LEFT => Some(InputEvent::ArrowLeft),
             evdev::KEY_RIGHT => Some(InputEvent::ArrowRight),
             evdev::BTN_LEFT => Some(self.cursor.click()),
+            other if self.modifiers.ctrl_active() => {
+                self.keymap.decode(other, false).map(InputEvent::CtrlChar)
+            }
             other => self
                 .keymap
-                .decode(other, self.shift.is_active())
+                .decode(other, self.modifiers.shift_active())
                 .map(InputEvent::KeyChar),
         }
     }
@@ -1030,5 +1074,27 @@ mod tests {
         let bytes = [0x01, 0x00, 0x3a, 0x00, 0x01, 0x00, 0x00, 0x00];
         let ev = RawInputEvent::from_le_bytes(bytes);
         assert_eq!(ev, RawInputEvent::key_press(evdev::KEY_CAPSLOCK));
+    }
+
+    #[test]
+    fn evdev_translates_ctrl_wasd_into_ctrl_char_events() {
+        let mut raw = FkRawEventSource::<12>::new();
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_LEFTCTRL)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_W)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_A)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_S)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_D)));
+        assert!(raw.push(RawInputEvent::key_release(evdev::KEY_LEFTCTRL)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_D)));
+
+        let mut source = EvdevInputSource::new(raw, PointerBounds::new(640, 480));
+        assert_eq!(source.poll_event(), Ok(Some(InputEvent::CtrlChar('w'))));
+        assert!(source.ctrl_held());
+        assert_eq!(source.poll_event(), Ok(Some(InputEvent::CtrlChar('a'))));
+        assert_eq!(source.poll_event(), Ok(Some(InputEvent::CtrlChar('s'))));
+        assert_eq!(source.poll_event(), Ok(Some(InputEvent::CtrlChar('d'))));
+        assert_eq!(source.poll_event(), Ok(Some(InputEvent::KeyChar('d'))));
+        assert!(!source.ctrl_held());
+        assert_eq!(source.poll_event(), Ok(None));
     }
 }

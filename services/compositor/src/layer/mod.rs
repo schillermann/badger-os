@@ -549,4 +549,45 @@ mod tests {
             theme.accent
         );
     }
+
+    #[test]
+    fn task_card_paints_bottom_right_resize_triangle_corner() {
+        let mut ws = Workspace::new();
+        ws.open_task(
+            TaskKind::Note,
+            "Notes",
+            "Resizable card",
+            TaskStatus::Idle,
+            true,
+        )
+        .unwrap();
+
+        let theme = DesktopTheme::for_mode(ThemeMode::Light);
+        let telemetry = StatusTelemetry::new("10:00", "WED 09 DEC", true, 100);
+        let proposals = IntentEngine::new().resolve("");
+        let compositor = DesktopCompositor::new();
+        let mut buf = [0u32; 640 * 360];
+
+        let scene = DesktopScene::new(
+            &ws,
+            IntentOverlayState::closed(proposals),
+            ChromeState::basic(NavFocus::NavApp, telemetry),
+            theme,
+            None,
+        );
+        let mut fb = SliceFramebuffer::new(&mut buf, 640, 360).unwrap();
+        let report = compositor.render(&scene, &mut fb);
+        let card = report.metrics().stage().primary_card();
+
+        // Bottom-right interior corner (1px inside the sharp border) is filled by the triangle.
+        assert_eq!(
+            fb.get_pixel(card.right() - 2, card.bottom() - 2),
+            theme.accent
+        );
+        // Upper-left pixel of the same corner square stays card background (forming a triangle).
+        assert_eq!(
+            fb.get_pixel(card.right() - 12, card.bottom() - 12),
+            theme.card_bg
+        );
+    }
 }
