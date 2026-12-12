@@ -13,10 +13,14 @@ use badger_compositor::{
     StatusPillAction, StatusTelemetry, ThemeMode, VerticalDirection, VerticalStep,
     WrappingListNav, DEFAULT_RAIL_PEEK_MS,
 };
-use badger_core::{Console, Kernel, LiveKernel, Scribe, TaggedConsole};
+use badger_core::{
+    Console, FkMachinePower, Kernel, LiveKernel, MachinePower, PowerTransition, Scribe,
+    TaggedConsole,
+};
 use badger_dma::CoherentCache;
 use badger_intent::{
-    IntentEngine, IntentKind, IntentResolver, OpenTaskRef, OpenTaskSwitchResolver, ResolvedAction,
+    IntentEngine, IntentKind, IntentResolver, OpenTaskRef, OpenTaskSwitchResolver, QuickAction,
+    ResolvedAction,
 };
 use badger_virtio::{LinearOffsetTranslator, VirtioDeviceKind, VirtioMmioTransport};
 use badger_virtio_gpu::{
@@ -190,7 +194,7 @@ impl<'a> ProposalExecution<'a> {
         Self { action, query }
     }
 
-    fn apply(&self, workspace: &mut Workspace) {
+    fn apply(&self, workspace: &mut Workspace, theme: &mut ThemeMode) {
         let detail = if self.query.is_empty() {
             self.action.category()
         } else {
@@ -227,27 +231,39 @@ impl<'a> ProposalExecution<'a> {
                     true,
                 );
             }
+            ResolvedAction::QuickSystem(QuickAction::ToggleDarkMode) => {
+                *theme = match *theme {
+                    ThemeMode::Light => ThemeMode::Dark,
+                    ThemeMode::Dark => ThemeMode::Light,
+                };
+            }
             ResolvedAction::QuickSystem(_) => {}
         }
     }
 }
 
-/// Encapsulated Trusted-Path Power & Session modal controller.
-struct PowerSession {
+/// Encapsulated Trusted-Path Power & Session modal controller delegating terminal power
+/// transitions directly to a hardware-blind [`MachinePower`] contract.
+struct PowerSession<P> {
     state: PowerModalState,
-    last_action: Option<PowerAction>,
+    machine: P,
 }
 
-impl PowerSession {
-    const fn closed() -> Self {
-        Self {
-            state: PowerModalState::Closed,
-            last_action: None,
-        }
+impl<P> PowerSession<P> {
+    const fn from_parts(state: PowerModalState, machine: P) -> Self {
+        Self { state, machine }
+    }
+
+    const fn closed(machine: P) -> Self {
+        Self::from_parts(PowerModalState::Closed, machine)
     }
 
     const fn state(&self) -> PowerModalState {
         self.state
+    }
+
+    const fn machine(&self) -> &P {
+        &self.machine
     }
 
     fn open(&mut self) -> bool {
@@ -267,7 +283,9 @@ impl PowerSession {
         self.state = PowerModalState::Closed;
         was_open
     }
+}
 
+impl<P: MachinePower> PowerSession<P> {
     fn confirm(&mut self, workspace: &mut Workspace) -> Option<PowerAction> {
         let action = self.state.selected_action()?;
         self.execute(action, workspace);
@@ -278,12 +296,12 @@ impl PowerSession {
         self.state = PowerModalState::Closed;
         match action {
             PowerAction::Cancel => {}
-            PowerAction::LogOut => {
-                self.last_action = Some(PowerAction::LogOut);
-                while workspace.close_focused().is_some() {}
+            PowerAction::LogOut => while workspace.close_focused().is_some() {},
+            PowerAction::Restart => {
+                let _ = self.machine.transition(PowerTransition::Restart);
             }
-            PowerAction::Restart | PowerAction::ShutDown => {
-                self.last_action = Some(action);
+            PowerAction::ShutDown => {
+                let _ = self.machine.transition(PowerTransition::PowerOff);
             }
         }
     }
@@ -439,13 +457,13 @@ impl IntentSurface {
         resolver.resolve(self.bar.as_str())
     }
 
-    fn confirm(&mut self, workspace: &mut Workspace) {
+    fn confirm(&mut self, workspace: &mut Workspace, theme: &mut ThemeMode) {
         let proposals = self.resolve(workspace);
         if let Some(proposal) = proposals
             .get(self.bar.selected())
             .or_else(|| proposals.get(0))
         {
-            ProposalExecution::new(proposal.action(), self.bar.as_str()).apply(workspace);
+            ProposalExecution::new(proposal.action(), self.bar.as_str()).apply(workspace, theme);
         }
         self.bar.close_and_clear();
     }
@@ -463,22 +481,22 @@ impl IntentSurface {
 /// Hardware-blind desktop session combining unmodified `badger-workspace`, `badger-intent`,
 /// and `badger-compositor` under Badger OS's uniform `1× CapsLock` + `WASD` navigation model
 /// (strictly 5 cohesive attributes).
-struct DesktopSession {
+struct DesktopSession<P> {
     workspace: Workspace,
     theme: ThemeMode,
     nav: NavCursor,
     intent: IntentSurface,
-    power: PowerSession,
+    power: PowerSession<P>,
 }
 
-impl DesktopSession {
+impl<P> DesktopSession<P> {
     /// Code-free primary constructor.
     const fn new(
         workspace: Workspace,
         theme: ThemeMode,
         nav: NavCursor,
         intent: IntentSurface,
-        power: PowerSession,
+        power: PowerSession<P>,
     ) -> Self {
         Self {
             workspace,
@@ -490,7 +508,7 @@ impl DesktopSession {
     }
 
     /// Secondary constructor seeding a Calm Light workspace with live background tasks.
-    fn seeded() -> Self {
+    fn seeded(power: P) -> Self {
         let mut workspace = Workspace::new();
         let _ = workspace.open_task(
             TaskKind::Spreadsheet,
@@ -519,7 +537,7 @@ impl DesktopSession {
             ThemeMode::Light,
             NavCursor::new(NavFocus::Typing, 0, rail_peek),
             IntentSurface::new(IntentEngine::new(), IntentBar::closed()),
-            PowerSession::closed(),
+            PowerSession::closed(power),
         )
     }
 
@@ -539,6 +557,35 @@ impl DesktopSession {
         self.workspace.layout()
     }
 
+    const fn power_machine(&self) -> &P {
+        self.power.machine()
+    }
+
+    #[inline(never)]
+    fn render_into(&self, fb: &mut DesktopFramebuffer) -> Option<Rect> {
+        let telemetry = StatusTelemetry::new("10:00", "WED 09 DEC", true, 100);
+        let scene = DesktopScene::new(
+            &self.workspace,
+            self.intent.overlay_state(&self.workspace),
+            ChromeState::new(
+                self.nav.focus(),
+                telemetry,
+                self.nav.view_state(),
+                self.power.state(),
+            )
+            .with_pill_action(self.nav.pill_action()),
+            DesktopTheme::for_mode(self.theme),
+            None,
+        );
+        let mut surface = SliceFramebuffer::new(&mut fb.pixels, DESKTOP_WIDTH, DESKTOP_HEIGHT)
+            .expect("desktop framebuffer dimensions valid");
+        DesktopCompositor::new()
+            .render(&scene, &mut surface)
+            .dirty()
+    }
+}
+
+impl<P: MachinePower> DesktopSession<P> {
     fn apply(&mut self, event: InputEvent) -> bool {
         let metrics = DesktopLayoutMetrics::compute(DESKTOP_WIDTH, DESKTOP_HEIGHT, &self.workspace);
         let controls = PointerControls::new(
@@ -591,7 +638,7 @@ impl DesktopSession {
             DesktopCommand::TypeSearchChar(ch) => self.intent.push_ascii(ch),
             DesktopCommand::BackspaceSearch => self.intent.pop(),
             DesktopCommand::ConfirmSearch => {
-                self.intent.confirm(&mut self.workspace);
+                self.intent.confirm(&mut self.workspace, &mut self.theme);
                 self.nav.sync_rail(&self.workspace);
                 self.nav.set_focus(NavFocus::NavApp);
                 true
@@ -774,33 +821,12 @@ impl DesktopSession {
             None => false,
         }
     }
-
-    #[inline(never)]
-    fn render_into(&self, fb: &mut DesktopFramebuffer) -> Option<Rect> {
-        let telemetry = StatusTelemetry::new("10:00", "WED 09 DEC", true, 100);
-        let scene = DesktopScene::new(
-            &self.workspace,
-            self.intent.overlay_state(&self.workspace),
-            ChromeState::new(
-                self.nav.focus(),
-                telemetry,
-                self.nav.view_state(),
-                self.power.state(),
-            )
-            .with_pill_action(self.nav.pill_action()),
-            DesktopTheme::for_mode(self.theme),
-            None,
-        );
-        let mut surface = SliceFramebuffer::new(&mut fb.pixels, DESKTOP_WIDTH, DESKTOP_HEIGHT)
-            .expect("desktop framebuffer dimensions valid");
-        DesktopCompositor::new().render(&scene, &mut surface).dirty()
-    }
 }
 
 /// Minimal 1-method contract presenting a [`DesktopSession`] onto a scanout display.
 trait DesktopPresenter {
     /// Renders `session` and flushes the resulting dirty rectangle to the display.
-    fn present(&mut self, session: &DesktopSession) -> Result<Option<Rect>, GpuFault>;
+    fn present<P>(&mut self, session: &DesktopSession<P>) -> Result<Option<Rect>, GpuFault>;
 }
 
 /// Minimal 1-method contract exposing read-only ARGB8888 scanout pixels for verification decorators.
@@ -832,7 +858,7 @@ impl PixelSnapshot for LiveDesktopPresenter {
 }
 
 impl DesktopPresenter for LiveDesktopPresenter {
-    fn present(&mut self, session: &DesktopSession) -> Result<Option<Rect>, GpuFault> {
+    fn present<P>(&mut self, session: &DesktopSession<P>) -> Result<Option<Rect>, GpuFault> {
         let dirty = session.render_into(self.fb);
         if let Some(rect) = dirty {
             self.gpu.flush_rect(rect)?;
@@ -874,7 +900,7 @@ impl<P> ChecksummedPresenter<P> {
 }
 
 impl<P: DesktopPresenter + PixelSnapshot> DesktopPresenter for ChecksummedPresenter<P> {
-    fn present(&mut self, session: &DesktopSession) -> Result<Option<Rect>, GpuFault> {
+    fn present<M>(&mut self, session: &DesktopSession<M>) -> Result<Option<Rect>, GpuFault> {
         let dirty = self.origin.present(session)?;
         self.last_checksum = Some(PixelChecksum::new(self.origin.pixels()).value());
         Ok(dirty)
@@ -890,7 +916,7 @@ impl NavSelfTest {
         Self
     }
 
-    fn verify(&self, session: &mut DesktopSession) {
+    fn verify<P: MachinePower>(&self, session: &mut DesktopSession<P>) {
         let mut scripted = FkRawEventSource::<16>::new();
         assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_CAPSLOCK)));
         assert!(scripted.push(RawInputEvent::key_repeat(evdev::KEY_CAPSLOCK)));
@@ -960,15 +986,62 @@ impl NavSelfTest {
     }
 }
 
+/// Scripted boot-time Power modal self-test verifying that `Cancel`, `Restart`, and `Shut Down`
+/// invoke the injected [`MachinePower`] contract without halting the host during verification.
+struct PowerSelfTest;
+
+impl PowerSelfTest {
+    const fn new() -> Self {
+        Self
+    }
+
+    fn verify(&self) {
+        let mut session = DesktopSession::seeded(FkMachinePower::new());
+        // Enter nav mode -> Status Pill -> Power -> Modal -> Cancel (no transition).
+        assert!(session.apply(InputEvent::CapsLockToggle));
+        assert!(session.apply(InputEvent::KeyChar('a')));
+        assert!(session.apply(InputEvent::KeyChar('a')));
+        assert_eq!(session.nav_focus(), NavFocus::NavStatus);
+        assert!(session.apply(InputEvent::KeyChar('s')));
+        assert!(session.apply(InputEvent::Enter));
+        assert!(session.apply(InputEvent::KeyChar('s')));
+        assert!(session.apply(InputEvent::KeyChar('s')));
+        assert!(session.apply(InputEvent::KeyChar('s')));
+        assert!(session.apply(InputEvent::Enter));
+        assert_eq!(session.power_machine().count(), 0);
+
+        // Re-open Power modal -> Restart -> PowerTransition::Restart.
+        assert!(session.apply(InputEvent::Enter));
+        assert!(session.apply(InputEvent::KeyChar('s')));
+        assert!(session.apply(InputEvent::Enter));
+        assert_eq!(
+            session.power_machine().last_transition(),
+            Some(PowerTransition::Restart)
+        );
+        assert_eq!(session.power_machine().count(), 1);
+
+        // Re-open Power modal -> Shut Down -> PowerTransition::PowerOff.
+        assert!(session.apply(InputEvent::Enter));
+        assert!(session.apply(InputEvent::KeyChar('s')));
+        assert!(session.apply(InputEvent::KeyChar('s')));
+        assert!(session.apply(InputEvent::Enter));
+        assert_eq!(
+            session.power_machine().last_transition(),
+            Some(PowerTransition::PowerOff)
+        );
+        assert_eq!(session.power_machine().count(), 2);
+    }
+}
+
 /// Active graphical runtime held by [`DesktopLive`] when VirtIO-GPU & VirtIO-Input are present.
-struct ActiveDesktop {
+struct ActiveDesktop<P> {
     presenter: LiveDesktopPresenter,
     input: LiveInput,
-    session: DesktopSession,
+    session: DesktopSession<P>,
     elapsed_ms: u64,
 }
 
-impl ActiveDesktop {
+impl<P: MachinePower> ActiveDesktop<P> {
     fn poll_and_present(&mut self) {
         self.elapsed_ms = self.elapsed_ms.saturating_add(10);
         let mut changed = false;
@@ -987,17 +1060,18 @@ impl ActiveDesktop {
 }
 
 /// Unactivated QEMU VirtIO-GPU & VirtIO-Input desktop ready to bind under the active `TTBR1_EL1`.
-struct QemuDesktop {
+struct QemuDesktop<P> {
     virtio: VirtioBusDevice,
+    power: P,
 }
 
-impl QemuDesktop {
-    const fn new(virtio: VirtioBusDevice) -> Self {
-        Self { virtio }
+impl<P: MachinePower> QemuDesktop<P> {
+    const fn new(virtio: VirtioBusDevice, power: P) -> Self {
+        Self { virtio, power }
     }
 
     #[inline(never)]
-    fn activate(self, console: &mut dyn Console) -> ActiveDesktop {
+    fn activate(self, console: &mut dyn Console) -> ActiveDesktop<P> {
         let bus = FdtVirtioBus::new(self.virtio);
         let translator = LinearOffsetTranslator::new(KERNEL_VA_OFFSET);
         let geometry = DisplayGeometry::new(DESKTOP_WIDTH, DESKTOP_HEIGHT);
@@ -1044,7 +1118,7 @@ impl QemuDesktop {
         let mut verified = ChecksummedPresenter::new(LiveDesktopPresenter::new(fb, gpu));
 
         // 1. Render initial Calm Light desktop and flush dirty rect to live QEMU VirtIO-GPU.
-        let mut session = DesktopSession::seeded();
+        let mut session = DesktopSession::seeded(self.power);
         let dirty_1 = verified
             .present(&session)
             .expect("VirtIO-GPU initial dirty-rect scanout failed");
@@ -1057,8 +1131,9 @@ impl QemuDesktop {
             .expect("boot presenter must record initial checksum");
         assert_eq!(verified.inner().gpu().inner().flushes(), 1);
 
-        // 2. Drive 1x CapsLock + WASD + Split through the identical evdev decorator stack.
+        // 2. Drive 1x CapsLock + WASD + Split and Power modal contracts through the identical stack.
         NavSelfTest::new().verify(&mut session);
+        PowerSelfTest::new().verify();
 
         // 3. Re-render updated split desktop and flush dirty rect to live QEMU VirtIO-GPU.
         let dirty_2 = verified
@@ -1098,44 +1173,54 @@ impl QemuDesktop {
 /// and `virtio-keyboard-device` (`1× CapsLock` + `WASD` semantic input) under the final 4-level
 /// `W^X` `TTBR1_EL1` page tables with unmodified `badger-compositor`, `badger-workspace`, and
 /// `badger-intent`.
-pub struct VerifiedDesktop<K> {
+pub struct VerifiedDesktop<K, P> {
     virtio: VirtioBusDevice,
+    power: P,
     origin: K,
 }
 
-impl<K> VerifiedDesktop<K> {
-    /// Code-free primary constructor wrapping `origin` with the FDT-discovered `virtio` bus.
+impl<K, P> VerifiedDesktop<K, P> {
+    /// Code-free primary constructor wrapping `origin` with the FDT-discovered `virtio` bus and
+    /// hardware-blind [`MachinePower`] controller.
     #[must_use]
-    pub const fn new(virtio: VirtioBusDevice, origin: K) -> Self {
-        Self { virtio, origin }
+    pub const fn new(virtio: VirtioBusDevice, power: P, origin: K) -> Self {
+        Self {
+            virtio,
+            power,
+            origin,
+        }
     }
 }
 
-impl<K: Kernel> Kernel for VerifiedDesktop<K> {
-    type Live = DesktopLive<K::Live>;
+impl<K: Kernel, P: MachinePower> Kernel for VerifiedDesktop<K, P> {
+    type Live = DesktopLive<K::Live, P>;
 
     fn boot(self, console: &mut dyn Console) -> Self::Live {
-        let Self { virtio, origin } = self;
+        let Self {
+            virtio,
+            power,
+            origin,
+        } = self;
         let live = origin.boot(console);
-        let desktop = QemuDesktop::new(virtio).activate(console);
+        let desktop = QemuDesktop::new(virtio, power).activate(console);
         DesktopLive::new(desktop, live)
     }
 }
 
 /// [`LiveKernel`] decorator polling live QEMU `virtio-keyboard-device` input events and
 /// presenting dirty-rect updates onto `virtio-gpu-device` alongside `origin`.
-pub struct DesktopLive<L> {
-    desktop: ActiveDesktop,
+pub struct DesktopLive<L, P> {
+    desktop: ActiveDesktop<P>,
     origin: L,
 }
 
-impl<L> DesktopLive<L> {
-    const fn new(desktop: ActiveDesktop, origin: L) -> Self {
+impl<L, P> DesktopLive<L, P> {
+    const fn new(desktop: ActiveDesktop<P>, origin: L) -> Self {
         Self { desktop, origin }
     }
 }
 
-impl<L: LiveKernel> LiveKernel for DesktopLive<L> {
+impl<L: LiveKernel, P: MachinePower> LiveKernel for DesktopLive<L, P> {
     fn step(&mut self) {
         self.desktop.poll_and_present();
         self.origin.step();

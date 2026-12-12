@@ -86,6 +86,7 @@ pub mod kernel;
 pub mod mmu;
 pub mod ownership;
 pub mod platform;
+pub mod power;
 pub mod process;
 pub mod quarantine;
 pub mod quota;
@@ -140,7 +141,7 @@ pub use event::{
 };
 pub use fdt::{
     BoardInventory, BoardLabel, BoundedDeviceTree, DeviceKind, DeviceTree, FdtBlob, FdtDeviceTree,
-    FdtFault, FdtHeader, FkDeviceTree, PeripheralEntry, PeripheralList, PhysicalSpan,
+    FdtFault, FdtHeader, FkDeviceTree, PeripheralEntry, PeripheralList, PhysicalSpan, PsciConduit,
     ReservedBlobDeviceTree, SafeDeviceTree, SpanList,
 };
 pub use frame::{
@@ -184,6 +185,10 @@ pub use ownership::{
 pub use platform::{
     AsidCompensatedPlatform, CheckedMmuPlatform, FkPlatform, HardwareSubstrate, KernelIntent,
     OwnershipGuardedPlatform, PeriodicTimerPlatform, Platform, PlatformFault, TracedPlatform,
+};
+pub use power::{
+    AbsentMachinePower, AvailableMachinePower, CountedMachinePower, FkMachinePower, MachinePower,
+    PowerFault, PowerTransition, SealedMachinePower, TracedMachinePower,
 };
 pub use process::{
     AdvanceOutcome, BoundedProcessSpace, CappedProcessSpace, CountedProcessSpace, FkProcessSpace,

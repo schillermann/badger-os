@@ -539,6 +539,26 @@ impl<const N: usize> Default for PeripheralList<N> {
     }
 }
 
+/// ARM PSCI v0.2+ firmware conduit advertised by a `/psci` Devicetree node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PsciConduit {
+    /// Hypervisor call conduit (`method = "hvc"`).
+    Hvc,
+    /// Secure monitor call conduit (`method = "smc"`).
+    Smc,
+}
+
+impl PsciConduit {
+    /// Human-readable conduit label matching the Devicetree `method` property.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Hvc => "hvc",
+            Self::Smc => "smc",
+        }
+    }
+}
+
 /// Immutable board topology discovered from a Flattened DeviceTree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BoardInventory<
@@ -551,12 +571,33 @@ pub struct BoardInventory<
     ram: SpanList<MAX_RAM>,
     reserved: SpanList<MAX_RESV>,
     peripherals: PeripheralList<MAX_DEVS>,
+    psci_conduit: Option<PsciConduit>,
 }
 
 impl<const MAX_RAM: usize, const MAX_RESV: usize, const MAX_DEVS: usize>
     BoardInventory<MAX_RAM, MAX_RESV, MAX_DEVS>
 {
-    /// Code-free primary constructor binding discovered board properties.
+    /// Code-free primary constructor binding discovered board properties including PSCI conduit.
+    #[must_use]
+    pub const fn with_psci(
+        model: BoardLabel,
+        cpu_count: u16,
+        ram: SpanList<MAX_RAM>,
+        reserved: SpanList<MAX_RESV>,
+        peripherals: PeripheralList<MAX_DEVS>,
+        psci_conduit: Option<PsciConduit>,
+    ) -> Self {
+        Self {
+            model,
+            cpu_count,
+            ram,
+            reserved,
+            peripherals,
+            psci_conduit,
+        }
+    }
+
+    /// Secondary constructor binding board properties without an advertised PSCI conduit.
     #[must_use]
     pub const fn new(
         model: BoardLabel,
@@ -565,13 +606,13 @@ impl<const MAX_RAM: usize, const MAX_RESV: usize, const MAX_DEVS: usize>
         reserved: SpanList<MAX_RESV>,
         peripherals: PeripheralList<MAX_DEVS>,
     ) -> Self {
-        Self {
-            model,
-            cpu_count,
-            ram,
-            reserved,
-            peripherals,
-        }
+        Self::with_psci(model, cpu_count, ram, reserved, peripherals, None)
+    }
+
+    /// Discovered ARM PSCI v0.2+ conduit (`hvc` or `smc`), if advertised by the Devicetree.
+    #[must_use]
+    pub const fn psci_conduit(&self) -> Option<PsciConduit> {
+        self.psci_conduit
     }
 
     /// Board model or root compatible label.
@@ -967,6 +1008,7 @@ struct NodeCapture<'a> {
     status: Option<&'a [u8]>,
     reg: Option<&'a [u8]>,
     interrupts: Option<&'a [u8]>,
+    method: Option<&'a [u8]>,
 }
 
 impl<'a> NodeCapture<'a> {
@@ -979,6 +1021,19 @@ impl<'a> NodeCapture<'a> {
             status: None,
             reg: None,
             interrupts: None,
+            method: None,
+        }
+    }
+
+    fn psci_conduit(&self) -> Option<PsciConduit> {
+        let compat = CompatibleList::new(self.compatible?);
+        if !(compat.contains("arm,psci-0.2") || compat.contains("arm,psci-1.0")) {
+            return None;
+        }
+        match self.method.and_then(|m| CompatibleList::new(m).first_str()) {
+            Some("hvc") => Some(PsciConduit::Hvc),
+            Some("smc") => Some(PsciConduit::Smc),
+            _ => None,
         }
     }
 
@@ -1041,6 +1096,7 @@ struct DiscoveryDraft<const MAX_RAM: usize, const MAX_RESV: usize, const MAX_DEV
     ram: SpanList<MAX_RAM>,
     reserved: SpanList<MAX_RESV>,
     peripherals: PeripheralList<MAX_DEVS>,
+    psci_conduit: Option<PsciConduit>,
 }
 
 impl<const MAX_RAM: usize, const MAX_RESV: usize, const MAX_DEVS: usize>
@@ -1053,6 +1109,7 @@ impl<const MAX_RAM: usize, const MAX_RESV: usize, const MAX_DEVS: usize>
             ram: SpanList::new(),
             reserved: SpanList::new(),
             peripherals: PeripheralList::new(),
+            psci_conduit: None,
         }
     }
 
@@ -1067,6 +1124,11 @@ impl<const MAX_RAM: usize, const MAX_RESV: usize, const MAX_DEVS: usize>
         }
         if node.is_disabled() {
             return Ok(());
+        }
+        if self.psci_conduit.is_none() {
+            if let Some(conduit) = node.psci_conduit() {
+                self.psci_conduit = Some(conduit);
+            }
         }
         if node.is_device_type("cpu") {
             self.cpu_count = self.cpu_count.saturating_add(1);
@@ -1116,12 +1178,13 @@ impl<const MAX_RAM: usize, const MAX_RESV: usize, const MAX_DEVS: usize>
     }
 
     const fn finish(self) -> BoardInventory<MAX_RAM, MAX_RESV, MAX_DEVS> {
-        BoardInventory::new(
+        BoardInventory::with_psci(
             self.model,
             self.cpu_count,
             self.ram,
             self.reserved,
             self.peripherals,
+            self.psci_conduit,
         )
     }
 }
@@ -1270,6 +1333,7 @@ impl<'a> FdtBlob<'a> {
                             "status" => current.status = Some(value),
                             "reg" => current.reg = Some(value),
                             "interrupts" => current.interrupts = Some(value),
+                            "method" => current.method = Some(value),
                             _ => {}
                         }
                     }
@@ -1948,5 +2012,39 @@ mod tests {
             board.first_device(DeviceKind::VirtioMmio).unwrap().irq(),
             Some(IrqLine::new(1))
         );
+    }
+
+    #[test]
+    fn fdt_discovers_psci_v02_hvc_and_smc_conduits_without_legacy_v01() {
+        for (compat, method, expected) in [
+            (
+                b"arm,psci-0.2\0arm,psci\0".as_slice(),
+                b"hvc\0".as_slice(),
+                Some(PsciConduit::Hvc),
+            ),
+            (
+                b"arm,psci-1.0\0arm,psci-0.2\0".as_slice(),
+                b"smc\0".as_slice(),
+                Some(PsciConduit::Smc),
+            ),
+            (b"arm,psci\0".as_slice(), b"hvc\0".as_slice(), None),
+        ] {
+            let mut b = TestFdtBuilder::new();
+            b.begin_node("");
+            b.prop_u32("#address-cells", 2);
+            b.prop_u32("#size-cells", 2);
+            b.begin_node("psci");
+            b.prop_bytes("compatible", compat);
+            b.prop_bytes("method", method);
+            b.end_node();
+            b.end_node();
+
+            let mut buf = [0_u8; 3072];
+            let len = b.build(&mut buf);
+            let board = FdtDeviceTree::new(&buf[..len])
+                .discover()
+                .expect("PSCI FDT must parse cleanly");
+            assert_eq!(board.psci_conduit(), expected);
+        }
     }
 }

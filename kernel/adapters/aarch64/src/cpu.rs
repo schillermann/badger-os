@@ -1,6 +1,15 @@
 use core::fmt;
 
 use badger_core::{AsidSupport, Console, HardwareCapabilities, IommuSupport, PacSupport, Scribe};
+#[cfg(feature = "profile-desktop")]
+use badger_core::{MachinePower, PowerFault, PowerTransition, PsciConduit};
+
+/// ARM PSCI v0.2+ 32-bit `SYSTEM_OFF` function identifier (DEN 0022D §5.1.9).
+#[cfg(feature = "profile-desktop")]
+const PSCI_SYSTEM_OFF: u64 = 0x8400_0008;
+/// ARM PSCI v0.2+ 32-bit `SYSTEM_RESET` function identifier (DEN 0022D §5.1.10).
+#[cfg(feature = "profile-desktop")]
+const PSCI_SYSTEM_RESET: u64 = 0x8400_0009;
 
 /// Live representation of an [`Aarch64Cpu`] core's active `CurrentEL` register.
 #[derive(Clone, Copy)]
@@ -110,6 +119,92 @@ impl Aarch64Cpu {
         // neither instruction mutates memory or processor flags.
         unsafe {
             core::arch::asm!("dsb sy", "wfi", options(nomem, nostack, preserves_flags));
+        }
+    }
+
+    /// Invokes ARM PSCI v0.2+ `SYSTEM_OFF` via the FDT-discovered `conduit` (`hvc` or `smc`).
+    ///
+    /// Masks all `DAIF` interrupts, drains prior memory/MMIO writes, issues the PSCI call,
+    /// and parks the core in `wfe` if firmware does not terminate execution.
+    #[cfg(feature = "profile-desktop")]
+    pub fn system_off(self, conduit: PsciConduit) -> ! {
+        self.psci_call_noreturn(conduit, PSCI_SYSTEM_OFF)
+    }
+
+    /// Invokes ARM PSCI v0.2+ `SYSTEM_RESET` via the FDT-discovered `conduit` (`hvc` or `smc`).
+    ///
+    /// Masks all `DAIF` interrupts, drains prior memory/MMIO writes, issues the PSCI call,
+    /// and parks the core in `wfe` if firmware does not reset the machine.
+    #[cfg(feature = "profile-desktop")]
+    pub fn system_reset(self, conduit: PsciConduit) -> ! {
+        self.psci_call_noreturn(conduit, PSCI_SYSTEM_RESET)
+    }
+
+    #[cfg(feature = "profile-desktop")]
+    fn psci_call_noreturn(self, conduit: PsciConduit, function_id: u64) -> ! {
+        let _ = self.core_id;
+        match conduit {
+            PsciConduit::Hvc => {
+                // SAFETY: Masking `DAIF`, draining writes with `dsb sy; isb`, and issuing PSCI
+                // `SYSTEM_OFF`/`SYSTEM_RESET` via `hvc #0` (advertised by FDT `/psci`) is a valid
+                // EL1 architectural power call with no stack or Rust memory aliasing hazards.
+                unsafe {
+                    core::arch::asm!(
+                        "msr daifset, #0xf",
+                        "dsb sy",
+                        "isb",
+                        "hvc #0",
+                        inout("x0") function_id => _,
+                        options(nomem, nostack),
+                    );
+                }
+            }
+            PsciConduit::Smc => {
+                // SAFETY: Masking `DAIF`, draining writes with `dsb sy; isb`, and issuing PSCI
+                // `SYSTEM_OFF`/`SYSTEM_RESET` via `smc #0` (advertised by FDT `/psci`) is a valid
+                // EL1 architectural power call with no stack or Rust memory aliasing hazards.
+                unsafe {
+                    core::arch::asm!(
+                        "msr daifset, #0xf",
+                        "dsb sy",
+                        "isb",
+                        "smc #0",
+                        inout("x0") function_id => _,
+                        options(nomem, nostack),
+                    );
+                }
+            }
+        }
+        loop {
+            self.relax();
+        }
+    }
+}
+
+/// ARM PSCI v0.2+ [`MachinePower`] adapter executing `SYSTEM_OFF` / `SYSTEM_RESET` over a
+/// validated Devicetree-discovered conduit (`hvc` or `smc`).
+#[cfg(feature = "profile-desktop")]
+#[derive(Clone, Copy)]
+pub struct PsciMachinePower {
+    cpu: Aarch64Cpu,
+    conduit: PsciConduit,
+}
+
+#[cfg(feature = "profile-desktop")]
+impl PsciMachinePower {
+    /// Code-free primary constructor binding `cpu` and the validated FDT `conduit`.
+    #[must_use]
+    pub const fn new(cpu: Aarch64Cpu, conduit: PsciConduit) -> Self {
+        Self { cpu, conduit }
+    }
+}
+
+#[cfg(feature = "profile-desktop")]
+impl MachinePower for PsciMachinePower {
+    fn transition(&mut self, request: PowerTransition) -> Result<(), PowerFault> {
+        match request {
+            PowerTransition::PowerOff => self.cpu.system_off(self.conduit),
+            PowerTransition::Restart => self.cpu.system_reset(self.conduit),
         }
     }
 }

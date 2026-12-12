@@ -37,6 +37,8 @@ mod virtio;
 use core::arch::global_asm;
 use core::panic::PanicInfo;
 
+#[cfg(feature = "profile-desktop")]
+use badger_core::{AvailableMachinePower, TracedMachinePower};
 use badger_core::{BannerKernel, EternalSystem, TimerQuantum};
 
 use crate::boot::{
@@ -45,6 +47,8 @@ use crate::boot::{
 };
 use crate::context::UnarmedEl0Bank;
 use crate::cpu::Aarch64Cpu;
+#[cfg(feature = "profile-desktop")]
+use crate::cpu::PsciMachinePower;
 #[cfg(feature = "profile-desktop")]
 use crate::desktop::VerifiedDesktop;
 use crate::fdt::{BootFdt, PanicUartSlot};
@@ -233,6 +237,8 @@ pub extern "C" fn kernel_main(dtb_phys: u64) -> ! {
     let gicd_region = board.gic().dist_region();
     let gicc_region = board.gic().cpu_if_region();
     let virtio_bus = board.virtio();
+    #[cfg(feature = "profile-desktop")]
+    let psci_conduit = board.psci_conduit();
 
     let core_kernel = VerifiedVirtio::new(
         virtio_bus,
@@ -269,7 +275,17 @@ pub extern "C" fn kernel_main(dtb_phys: u64) -> ! {
     EternalSystem::new(
         BannerKernel::new(
             "Badger OS - AArch64 Desktop Profile",
-            VerifiedDesktop::new(virtio_bus, core_kernel),
+            VerifiedDesktop::new(
+                virtio_bus,
+                TracedMachinePower::new(
+                    AvailableMachinePower::new(
+                        psci_conduit
+                            .map(|conduit| PsciMachinePower::new(Aarch64Cpu::new(), conduit)),
+                    ),
+                    VirtConsole::new(uart_region),
+                ),
+                core_kernel,
+            ),
         ),
         VirtConsole::new(uart_region),
     )

@@ -1,5 +1,7 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+#[cfg(feature = "profile-desktop")]
+use badger_core::PsciConduit;
 use badger_core::{
     BoardInventory, Console, DeviceKind, DeviceTree, FdtFault, FdtHeader, IrqLine, PhysicalSpan,
     SafeDeviceTree, Scribe, TaggedConsole,
@@ -202,6 +204,13 @@ impl Aarch64Board {
     #[must_use]
     pub const fn timer_ppi(&self) -> IrqLine {
         self.timer_ppi
+    }
+
+    /// Discovered ARM PSCI v0.2+ firmware conduit (`hvc` or `smc`), if advertised by FDT.
+    #[cfg(feature = "profile-desktop")]
+    #[must_use]
+    pub const fn psci_conduit(&self) -> Option<PsciConduit> {
+        self.inventory.psci_conduit()
     }
 
     /// Reports the discovered FDT board topology and core peripheral bindings onto `console`.
