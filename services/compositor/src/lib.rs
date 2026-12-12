@@ -41,12 +41,12 @@ pub use layer::{
 pub use scene::{
     AppControls, ChromeState, ClampedListNav, DesktopCommand, DesktopControls,
     DesktopLayoutMetrics, DesktopScene, FullscreenAwareNav, GlobalNavControls, HitRegion,
-    InputEvent, IntentOverlayState, LeftFlushedSearchTopBar, NavDirection, NavFocus, NavState,
-    NavStep, NullControls,
+    InputEvent, IntentOverlayState, LeftFlushedSearchTopBar, LeftFlushedStatusTopBar, NavDirection,
+    NavFocus, NavState, NavStep, NullControls,
     OverlayGeometry, PillGeometry, PointerControls, PowerAction, PowerModalControls,
     PowerModalState, RailAwareNav, RailPeek, RailViewState, RegionRingNav, ResponsiveTopBar,
     SearchControls, SearchVisibility, SplitAwareNav, StackedTopBar, StageGeometry,
-    StandardControls, StatusPillAction, StatusPillAwareNav, StatusPillControls, StatusTelemetry,
+    StandardControls, StatusPillAction, StatusPillControls, StatusTelemetry,
     TaskRailControls, TopBarGeometry, TopBarLayout, UiFrame, VerticalDirection, VerticalStep,
     WrappingListNav, DEFAULT_RAIL_PEEK_MS,
 };

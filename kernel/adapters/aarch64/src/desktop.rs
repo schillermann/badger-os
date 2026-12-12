@@ -10,8 +10,8 @@ use badger_compositor::{
     IntentOverlayState, NavDirection, NavFocus, NavState, NavStep, PixelChecksum, PointerControls,
     PowerAction, PowerModalControls, PowerModalState, RailAwareNav, RailPeek, RailViewState, Rect,
     RegionRingNav, SearchVisibility, SliceFramebuffer, SplitAwareNav, StandardControls,
-    StatusPillAction, StatusPillAwareNav, StatusTelemetry, ThemeMode, VerticalDirection,
-    VerticalStep, WrappingListNav, DEFAULT_RAIL_PEEK_MS,
+    StatusPillAction, StatusTelemetry, ThemeMode, VerticalDirection, VerticalStep,
+    WrappingListNav, DEFAULT_RAIL_PEEK_MS,
 };
 use badger_core::{Console, Kernel, LiveKernel, Scribe, TaggedConsole};
 use badger_dma::CoherentCache;
@@ -341,8 +341,17 @@ impl NavCursor {
         self.rail_selected = idx;
     }
 
-    fn set_pill_action(&mut self, action: StatusPillAction) {
-        self.pill_action = action;
+    fn reset_pill_action(&mut self) {
+        self.pill_action = StatusPillAction::Settings;
+    }
+
+    fn step_pill(&mut self, direction: VerticalDirection) -> bool {
+        let next = self.pill_action.step(direction);
+        if next == self.pill_action {
+            return false;
+        }
+        self.pill_action = next;
+        true
     }
 
     fn observe_peek(&mut self, workspace: &Workspace, now_ms: u64) -> bool {
@@ -639,6 +648,7 @@ impl DesktopSession {
                 true
             }
             DesktopCommand::OpenSettings => self.open_settings_app(),
+            DesktopCommand::StepStatusPill(direction) => self.nav.step_pill(direction),
             DesktopCommand::ConfirmStatusPill => self.execute(self.nav.pill_action().command()),
             DesktopCommand::OpenPowerModal => {
                 self.intent.set_visibility(SearchVisibility::Closed);
@@ -697,28 +707,28 @@ impl DesktopSession {
     }
 
     fn step_horizontal(&mut self, direction: NavDirection) -> bool {
-        let nav = StatusPillAwareNav::new(FullscreenAwareNav::new(
+        let nav = FullscreenAwareNav::new(
             RailAwareNav::new(
                 SplitAwareNav::new(RegionRingNav::new(), self.workspace.layout()),
                 self.workspace.rail_mode(),
             ),
             self.workspace.layout(),
-        ));
-        let current = NavState::new(
-            self.nav.focus(),
-            self.workspace.active_split_slot(),
-            self.nav.pill_action(),
         );
+        let current = NavState::new(self.nav.focus(), self.workspace.active_split_slot());
         let next = nav.step(current, direction);
         let entering_tasks =
             next.focus() == NavFocus::NavTasks && self.nav.focus() != NavFocus::NavTasks;
+        let entering_status =
+            next.focus() == NavFocus::NavStatus && self.nav.focus() != NavFocus::NavStatus;
         self.nav.set_focus(next.focus());
-        self.nav.set_pill_action(next.pill_action());
         if let Some(slot) = next.split_slot() {
             self.workspace.focus_split_slot(slot);
         }
         if entering_tasks {
             self.nav.sync_rail(&self.workspace);
+        }
+        if entering_status {
+            self.nav.reset_pill_action();
         }
         self.intent
             .set_visibility(if self.nav.focus() == NavFocus::NavSearch {

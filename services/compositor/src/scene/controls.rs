@@ -79,6 +79,8 @@ pub enum DesktopCommand {
     FocusApp,
     /// Open or focus the replaceable System Settings app (`TaskKind::Settings`).
     OpenSettings,
+    /// Step between triggers inside the Status Pill (`W`/`S` or `ArrowUp`/`ArrowDown`).
+    StepStatusPill(VerticalDirection),
     /// Activate the currently highlighted trigger inside the Status Pill (`Enter`).
     ConfirmStatusPill,
     /// Open the centered, focus-locked Trusted-Path Power modal.
@@ -279,9 +281,9 @@ impl<C: DesktopControls> DesktopControls for AppControls<C> {
     }
 }
 
-/// [`DesktopControls`] decorator decoding Status Pill bindings (`ArrowLeft`/`ArrowRight`, `Enter`)
-/// when [`NavFocus::NavStatus`] is active (`A`/`D` delegate to [`GlobalNavControls`] for unified
-/// horizontal edge-overflow via [`super::nav::StatusPillAwareNav`]).
+/// [`DesktopControls`] decorator decoding Status Pill bindings (`W`/`S`, `ArrowUp`/`ArrowDown`,
+/// `Enter`) when [`NavFocus::NavStatus`] is active (`A`/`D` delegate to [`GlobalNavControls`]
+/// for horizontal desktop region stepping).
 #[derive(Clone, Copy, Debug)]
 pub struct StatusPillControls<C> {
     origin: C,
@@ -301,8 +303,12 @@ impl<C: DesktopControls> DesktopControls for StatusPillControls<C> {
             return self.origin.command(focus, event);
         }
         match event {
-            InputEvent::ArrowLeft => Some(DesktopCommand::StepRegion(NavDirection::Left)),
-            InputEvent::ArrowRight => Some(DesktopCommand::StepRegion(NavDirection::Right)),
+            InputEvent::KeyChar('w' | 'W') | InputEvent::ArrowUp => {
+                Some(DesktopCommand::StepStatusPill(VerticalDirection::Up))
+            }
+            InputEvent::KeyChar('s' | 'S') | InputEvent::ArrowDown => {
+                Some(DesktopCommand::StepStatusPill(VerticalDirection::Down))
+            }
             InputEvent::Enter => Some(DesktopCommand::ConfirmStatusPill),
             _ => self.origin.command(focus, event),
         }

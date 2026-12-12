@@ -100,6 +100,7 @@
 
   /* Left/Center Airy Canvas */
   .canvas {
+    --canvas-pad-x: 38px;
     flex: 1;
     min-width: 0;
     position: relative;
@@ -107,7 +108,7 @@
     display: flex;
     flex-direction: column;
     align-items: center;
-    padding: 16px 38px 54px 38px;
+    padding: 16px var(--canvas-pad-x) 54px var(--canvas-pad-x);
     gap: 16px;
     transition: padding 180ms ease, gap 180ms ease;
   }
@@ -125,6 +126,7 @@
   .top-bar .status-pill {
     grid-column: 1;
     justify-self: start;
+    margin-left: calc(-1 * var(--canvas-pad-x));
   }
   .top-bar .search-bar-shell {
     grid-column: 2;
@@ -147,8 +149,8 @@
     display: inline-flex;
     align-items: center;
     gap: 10px;
-    padding: 7px 14px;
-    border-radius: 12px;
+    padding: 7px 14px 7px calc(14px + var(--canvas-pad-x));
+    border-radius: 0;
     background: var(--pill-bg);
     backdrop-filter: blur(14px);
     border: 1px solid var(--pill-border);
@@ -457,7 +459,7 @@
   .status-pill .gear-btn {
     width: 26px;
     height: 26px;
-    border-radius: 7px;
+    border-radius: 0;
   }
   .desktop.nav-region-status .status-pill {
     border-color: var(--accent);
@@ -1319,7 +1321,7 @@ async function openTaskFromRail(taskId) {
   focusActiveTaskCard();
 }
 
-async function focusStatusNav(entryEdge = 'first') {
+async function focusStatusNav() {
   railNavFocused = false;
   statusNavFocused = true;
   if (state && state.intent_open) {
@@ -1327,8 +1329,7 @@ async function focusStatusNav(entryEdge = 'first') {
   }
   const btns = statusPillButtons();
   if (btns.length > 0) {
-    const idx = entryEdge === 'last' ? btns.length - 1 : 0;
-    btns[idx].focus();
+    btns[0].focus();
   }
   updateNavUI();
 }
@@ -1390,7 +1391,7 @@ function cycleNavRegion(dir) {
   }
   const idx = Math.max(0, regions.indexOf(cur));
   const next = regions[(idx + dir + regions.length) % regions.length];
-  if (next === 'status') focusStatusNav(dir < 0 ? 'last' : 'first');
+  if (next === 'status') focusStatusNav();
   else if (next === 'search') focusSearchNav();
   else if (next === 'app-left') focusAppNav('left');
   else if (next === 'app-right') focusAppNav('right');
@@ -2166,7 +2167,8 @@ function updateNavUI() {
     if (ctx === 'status') {
       commandBarEl.innerHTML = `
         <span class="cmd-pill-label">NAV · Status</span>
-        <span><kbd>A</kbd>/<kbd>D</kbd> Pick / Area</span>
+        <span><kbd>A</kbd>/<kbd>D</kbd> Area</span>
+        <span><kbd>W</kbd>/<kbd>S</kbd> Icons</span>
         <span><kbd>Enter</kbd> Open</span>
         <span><kbd>,</kbd> Settings</span>
         <span><kbd>CapsLock</kbd> Exit</span>
@@ -2392,30 +2394,30 @@ window.addEventListener('keydown', (e) => {
 
   // Unified Navigation / Command Mode (active after 1x CapsLock)
   if (navMode) {
-    // 0) Top-Left Status Pill (horizontal A/D edge-overflow across triggers)
+    // 0) Top-Left Status Bar (W/S steps through icons, A/D switches desktop region)
     if (ctx === 'status') {
       if (e.code === 'Space' && e.repeat) { e.preventDefault(); return; }
       e.preventDefault();
       if (k === 'escape') { setNavMode(false); return; }
+      if (k === 'a') { cycleNavRegion(-1); return; }
+      if (k === 'd') { cycleNavRegion(1); return; }
       if (e.key === 'Tab') { focusRailNav(); return; }
       if (e.code === 'Space' || k === '/') { focusSearchNav(); return; }
       if (k === 'r') { toggleRailWithFocus(); return; }
       if (e.key === ',') { openSettings(); return; }
       const btns = statusPillButtons();
       const curIdx = btns.indexOf(active);
-      if (e.key === 'ArrowLeft' || k === 'a') {
-        if (curIdx > 0) {
-          btns[curIdx - 1].focus();
-        } else {
-          cycleNavRegion(-1);
+      if (e.key === 'ArrowUp' || k === 'w') {
+        if (btns.length > 0) {
+          const nextIdx = curIdx <= 0 ? btns.length - 1 : curIdx - 1;
+          btns[nextIdx].focus();
         }
         return;
       }
-      if (e.key === 'ArrowRight' || k === 'd') {
-        if (curIdx >= 0 && curIdx + 1 < btns.length) {
-          btns[curIdx + 1].focus();
-        } else {
-          cycleNavRegion(1);
+      if (e.key === 'ArrowDown' || k === 's') {
+        if (btns.length > 0) {
+          const nextIdx = curIdx < 0 || curIdx + 1 >= btns.length ? 0 : curIdx + 1;
+          btns[nextIdx].focus();
         }
         return;
       }

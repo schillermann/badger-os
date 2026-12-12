@@ -485,4 +485,45 @@ mod tests {
             theme.accent
         );
     }
+
+    #[test]
+    fn status_pill_renders_sharp_corners_and_extends_to_left_screen_edge() {
+        let ws = Workspace::new();
+        let theme = DesktopTheme::for_mode(ThemeMode::Light);
+        let telemetry = StatusTelemetry::new("10:00", "WED 09 DEC", true, 100);
+        let proposals = IntentEngine::new().resolve("");
+        let compositor = DesktopCompositor::new();
+        let mut buf = [0u32; 640 * 360];
+
+        let scene = DesktopScene::new(
+            &ws,
+            IntentOverlayState::closed(proposals),
+            ChromeState::basic(NavFocus::NavStatus, telemetry)
+                .with_pill_action(crate::scene::StatusPillAction::Settings),
+            theme,
+            None,
+        );
+        let mut fb = SliceFramebuffer::new(&mut buf, 640, 360).unwrap();
+        let report = compositor.render(&scene, &mut fb);
+        let pill_geom = report.metrics().pill().expect("status pill");
+        let pill = pill_geom.bounds();
+        let settings_rect = pill_geom.settings_button().expect("settings button");
+
+        assert_eq!(pill.x(), 0, "status bar must reach left screen edge");
+        assert_eq!(fb.get_pixel(pill.x(), pill.y()), theme.accent);
+        assert_eq!(fb.get_pixel(pill.right() - 1, pill.y()), theme.accent);
+        assert_eq!(fb.get_pixel(pill.x(), pill.bottom() - 1), theme.accent);
+        assert_eq!(
+            fb.get_pixel(pill.right() - 1, pill.bottom() - 1),
+            theme.accent
+        );
+        assert_eq!(
+            fb.get_pixel(settings_rect.x(), settings_rect.y()),
+            theme.accent
+        );
+        assert_eq!(
+            fb.get_pixel(settings_rect.right() - 1, settings_rect.bottom() - 1),
+            theme.accent
+        );
+    }
 }

@@ -174,6 +174,19 @@ impl Rect {
         }
     }
 
+    /// Extends the left edge to `left_x` (if `left_x < self.x`) while keeping the right edge
+    /// anchored in place.
+    #[must_use]
+    pub const fn extended_left_to(self, left_x: u32) -> Self {
+        let new_x = if left_x < self.x { left_x } else { self.x };
+        Self::new(
+            new_x,
+            self.y,
+            self.right().saturating_sub(new_x),
+            self.height,
+        )
+    }
+
     /// Computes the intersection of `self` and `other`.
     #[must_use]
     pub const fn intersect(self, other: Self) -> Self {

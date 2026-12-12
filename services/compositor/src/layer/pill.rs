@@ -1,8 +1,9 @@
 //! Floating top-left frosted status pill (`clock`, `date`, Wi-Fi/battery indicators, `⚙`
 //! Settings trigger, and `⏻` Power trigger) composed from immutable [`Drawable`] glyphs.
 
+use super::cards::{FilledBox, SharpBordered};
 use super::RenderLayer;
-use crate::font::{BitmapFont, FilledDisc, RoundedBox, RoundedOutline};
+use crate::font::{BitmapFont, FilledDisc};
 use crate::scene::{DesktopLayoutMetrics, DesktopScene, NavFocus, PillGeometry, StatusPillAction};
 use crate::surface::{ClippedFramebuffer, Color, Drawable, Framebuffer, Rect};
 use crate::theme::DesktopTheme;
@@ -176,8 +177,8 @@ impl Drawable for PowerGlyph {
     }
 }
 
-/// [`Drawable`] decorator painting a rounded keyboard-focus frame around a status-pill trigger
-/// before delegating glyph rendering to `origin`.
+/// [`Drawable`] decorator painting a sharp-cornered keyboard-focus frame around a status-pill
+/// trigger before delegating glyph rendering to `origin`.
 #[derive(Clone, Copy)]
 struct FocusedPillTrigger<D> {
     origin: D,
@@ -197,8 +198,12 @@ impl<D> FocusedPillTrigger<D> {
 
 impl<D: Drawable> Drawable for FocusedPillTrigger<D> {
     fn draw<F: Framebuffer>(&self, fb: &mut F) {
-        RoundedBox::new(self.rect, 6, self.theme.accent_soft).draw(fb);
-        RoundedOutline::new(self.rect, 6, self.theme.accent).draw(fb);
+        SharpBordered::new(
+            FilledBox::new(self.rect, self.theme.accent_soft),
+            self.rect,
+            self.theme.accent,
+        )
+        .draw(fb);
         self.origin.draw(fb);
     }
 }
@@ -382,8 +387,7 @@ impl<L: RenderLayer> RenderLayer for StatusPillLayer<L> {
         } else {
             theme.pill_border
         };
-        RoundedBox::new(pill, 10, theme.pill_bg).draw(fb);
-        RoundedOutline::new(pill, 10, pill_border).draw(fb);
+        SharpBordered::new(FilledBox::new(pill, theme.pill_bg), pill, pill_border).draw(fb);
 
         let text_y = pill.y().saturating_add(11);
         let mut clipped = ClippedFramebuffer::new(fb, pill.inset(2));

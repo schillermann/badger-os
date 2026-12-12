@@ -30,7 +30,7 @@ impl NavFocus {
     pub const fn hint_text(self) -> &'static str {
         match self {
             Self::Typing => "[CAPSLOCK] NAV MODE   [SPACE] SEARCH   [ESC] EXIT",
-            Self::NavStatus => "NAV STATUS  [A/D] PICK / REGION  [ENTER] OPEN  [P] POWER",
+            Self::NavStatus => "NAV STATUS  [W/S] PICK  [ENTER] OPEN  [A/D] REGION  [P] POWER",
             Self::NavSearch => "NAV SEARCH  [W/S] PICK  [ENTER] RUN  [A/D] REGION  [1-9] TASK",
             Self::NavApp => "NAV APP  [F] FULL  [T] SPLIT  [Q] CLOSE  [R] RAIL  [A/D] REGION",
             Self::NavTasks => "NAV TASKS  [W/S] PICK  [ENTER] OPEN  [Q] CLOSE  [A/D] REGION",
@@ -47,28 +47,18 @@ pub enum NavDirection {
     Right,
 }
 
-/// Immutable navigation cursor combining active desktop region, optional 2-Slot Split pane,
-/// and active Status Pill trigger.
+/// Immutable navigation cursor combining active desktop region and optional 2-Slot Split pane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct NavState {
     focus: NavFocus,
     split_slot: Option<SplitSlot>,
-    pill_action: StatusPillAction,
 }
 
 impl NavState {
     /// Code-free primary constructor.
     #[must_use]
-    pub const fn new(
-        focus: NavFocus,
-        split_slot: Option<SplitSlot>,
-        pill_action: StatusPillAction,
-    ) -> Self {
-        Self {
-            focus,
-            split_slot,
-            pill_action,
-        }
+    pub const fn new(focus: NavFocus, split_slot: Option<SplitSlot>) -> Self {
+        Self { focus, split_slot }
     }
 
     /// Active [`NavFocus`] region.
@@ -81,12 +71,6 @@ impl NavState {
     #[must_use]
     pub const fn split_slot(self) -> Option<SplitSlot> {
         self.split_slot
-    }
-
-    /// Active [`StatusPillAction`] highlighted when [`NavFocus::NavStatus`] is focused.
-    #[must_use]
-    pub const fn pill_action(self) -> StatusPillAction {
-        self.pill_action
     }
 }
 
@@ -121,7 +105,7 @@ impl NavStep for RegionRingNav {
             (NavDirection::Left, NavFocus::NavApp) => NavFocus::NavSearch,
             (NavDirection::Left, NavFocus::NavTasks | NavFocus::Typing) => NavFocus::NavApp,
         };
-        NavState::new(next_focus, current.split_slot(), current.pill_action())
+        NavState::new(next_focus, current.split_slot())
     }
 }
 
@@ -149,10 +133,10 @@ impl<N: NavStep> NavStep for SplitAwareNav<N> {
         let slot = current.split_slot().unwrap_or(active_slot);
         match (direction, current.focus(), slot) {
             (NavDirection::Right, NavFocus::NavApp, SplitSlot::Left) => {
-                NavState::new(NavFocus::NavApp, Some(SplitSlot::Right), current.pill_action())
+                NavState::new(NavFocus::NavApp, Some(SplitSlot::Right))
             }
             (NavDirection::Left, NavFocus::NavApp, SplitSlot::Right) => {
-                NavState::new(NavFocus::NavApp, Some(SplitSlot::Left), current.pill_action())
+                NavState::new(NavFocus::NavApp, Some(SplitSlot::Left))
             }
             _ => {
                 let next = self.origin.step(current, direction);
@@ -161,7 +145,7 @@ impl<N: NavStep> NavStep for SplitAwareNav<N> {
                         NavDirection::Right => SplitSlot::Left,
                         NavDirection::Left => SplitSlot::Right,
                     };
-                    NavState::new(NavFocus::NavApp, Some(entry_slot), next.pill_action())
+                    NavState::new(NavFocus::NavApp, Some(entry_slot))
                 } else {
                     next
                 }
@@ -222,52 +206,6 @@ impl<N: NavStep> NavStep for FullscreenAwareNav<N> {
             self.origin.step(next, direction)
         } else {
             next
-        }
-    }
-}
-
-/// [`NavStep`] decorator enabling horizontal `A`/`D` edge-overflow inside the status pill
-/// (`⚙` Settings ↔ `⏻` Power): stepping inward moves between triggers, stepping past the left or
-/// right edge overflows to the neighboring desktop region, and entering [`NavFocus::NavStatus`]
-/// lands on the edge trigger matching travel direction.
-#[derive(Clone, Copy, Debug)]
-pub struct StatusPillAwareNav<N> {
-    origin: N,
-}
-
-impl<N> StatusPillAwareNav<N> {
-    /// Code-free primary constructor.
-    #[must_use]
-    pub const fn new(origin: N) -> Self {
-        Self { origin }
-    }
-}
-
-impl<N: NavStep> NavStep for StatusPillAwareNav<N> {
-    fn step(&self, current: NavState, direction: NavDirection) -> NavState {
-        match (current.focus(), direction, current.pill_action()) {
-            (NavFocus::NavStatus, NavDirection::Right, StatusPillAction::Settings) => {
-                NavState::new(NavFocus::NavStatus, current.split_slot(), StatusPillAction::Power)
-            }
-            (NavFocus::NavStatus, NavDirection::Left, StatusPillAction::Power) => {
-                NavState::new(
-                    NavFocus::NavStatus,
-                    current.split_slot(),
-                    StatusPillAction::Settings,
-                )
-            }
-            _ => {
-                let next = self.origin.step(current, direction);
-                if next.focus() == NavFocus::NavStatus && current.focus() != NavFocus::NavStatus {
-                    let entry = match direction {
-                        NavDirection::Right => StatusPillAction::Settings,
-                        NavDirection::Left => StatusPillAction::Power,
-                    };
-                    NavState::new(NavFocus::NavStatus, next.split_slot(), entry)
-                } else {
-                    next
-                }
-            }
         }
     }
 }
@@ -351,14 +289,48 @@ pub enum SearchVisibility {
     Open,
 }
 
-/// Action selectable horizontally via keyboard (`A`/`D` + `Enter`) inside the Status Pill.
+/// Action selectable via keyboard (`W`/`S` + `Enter`) inside the Status Pill.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum StatusPillAction {
-    /// Open or focus the replaceable System Settings app (`⚙`, left trigger).
+    /// Open or focus the replaceable System Settings app (`⚙`).
     #[default]
     Settings,
-    /// Open the centered Trusted-Path Power modal (`⏻`, right trigger).
+    /// Open the centered Trusted-Path Power modal (`⏻`).
     Power,
+}
+
+impl StatusPillAction {
+    /// Canonical selection order inside the Status Pill.
+    pub const ALL: [Self; 2] = [Self::Settings, Self::Power];
+
+    /// Zero-based index of this action inside [`Self::ALL`].
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Settings => 0,
+            Self::Power => 1,
+        }
+    }
+
+    /// Maps a 0-based index to its [`StatusPillAction`].
+    #[must_use]
+    pub const fn from_index(index: usize) -> Option<Self> {
+        match index {
+            0 => Some(Self::Settings),
+            1 => Some(Self::Power),
+            _ => None,
+        }
+    }
+
+    /// Steps to the next [`StatusPillAction`] with wrap-around.
+    #[must_use]
+    pub fn step(self, direction: VerticalDirection) -> Self {
+        let nav = WrappingListNav::new(ClampedListNav::new());
+        let next = nav
+            .step(self.index(), direction, Self::ALL.len())
+            .unwrap_or(self.index());
+        Self::from_index(next).unwrap_or(self)
+    }
 }
 
 /// Trusted-Path system session/power action presented inside the centered Power modal.

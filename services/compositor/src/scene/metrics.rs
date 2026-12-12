@@ -2,7 +2,7 @@
 //! decomposed into cohesive encapsulated value objects ([`StageGeometry`], [`PillGeometry`],
 //! [`TopBarGeometry`], [`OverlayGeometry`], and [`DesktopLayoutMetrics`]) and composable
 //! [`TopBarLayout`] decorators ([`StackedTopBar`], [`LeftFlushedSearchTopBar`],
-//! [`ResponsiveTopBar`]).
+//! [`ResponsiveTopBar`], [`LeftFlushedStatusTopBar`]).
 
 use badger_workspace::{RailMode, Workspace, WorkspaceLayout};
 
@@ -101,6 +101,17 @@ impl PillGeometry {
         self.power_button
     }
 
+    /// Returns a copy with outer bounds extended left to `left_x` while keeping the right edge
+    /// and action buttons anchored in place.
+    #[must_use]
+    pub const fn extended_left_to(self, left_x: u32) -> Self {
+        Self::new(
+            self.bounds.extended_left_to(left_x),
+            self.settings_button,
+            self.power_button,
+        )
+    }
+
     /// Hit-tests pointer `(x, y)` against the pill's triggers and body.
     #[must_use]
     pub const fn hit_region(self, x: u32, y: u32) -> Option<HitRegion> {
@@ -134,11 +145,12 @@ impl TopLeftPill {
     }
 
     fn geometry(self) -> Option<PillGeometry> {
-        let pill_w = 248u32.min(self.canvas.width().saturating_sub(24));
+        let side_pad = (self.canvas.width() / 18).clamp(12, 32);
+        let pill_w = 248u32.min(self.canvas.width().saturating_sub(side_pad.saturating_mul(2)));
         if pill_w < 80 || self.canvas.height() < 80 {
             return None;
         }
-        let bounds = Rect::new(16, 12, pill_w, 30);
+        let bounds = Rect::new(self.canvas.x().saturating_add(side_pad), 12, pill_w, 30);
         let (settings_btn, power_btn) = if bounds.width() >= 140 {
             let btn_y = bounds.y().saturating_add(3);
             let btn_h = bounds.height().saturating_sub(6);
@@ -203,6 +215,18 @@ impl TopBarGeometry {
     #[must_use]
     pub const fn is_stacked(self) -> bool {
         self.stacked
+    }
+
+    /// Returns a copy replacing the status pill geometry.
+    #[must_use]
+    pub const fn with_pill(self, pill: Option<PillGeometry>) -> Self {
+        Self::new(pill, self.search_bar, self.content_top, self.stacked)
+    }
+
+    /// Returns a copy replacing the persistent search bar bounds.
+    #[must_use]
+    pub const fn with_search_bar(self, search_bar: Rect) -> Self {
+        Self::new(self.pill, search_bar, self.content_top, self.stacked)
     }
 
     /// Hit-tests pointer `(x, y)` against the status pill and persistent search bar.
@@ -281,15 +305,32 @@ impl<L> LeftFlushedSearchTopBar<L> {
 impl<L: TopBarLayout> TopBarLayout for LeftFlushedSearchTopBar<L> {
     fn resolve(&self, canvas: Rect) -> TopBarGeometry {
         let resolved = self.origin.resolve(canvas);
-        let bar = resolved.search_bar();
-        let search_x = canvas.x();
-        let search_w = bar.right().saturating_sub(search_x);
-        let extended = Rect::new(search_x, bar.y(), search_w, bar.height());
-        TopBarGeometry::new(
-            resolved.pill(),
-            extended,
-            resolved.content_top(),
-            resolved.is_stacked(),
+        resolved.with_search_bar(resolved.search_bar().extended_left_to(canvas.x()))
+    }
+}
+
+/// [`TopBarLayout`] decorator extending the origin's status pill to the left screen edge
+/// (`canvas.x()`) while keeping its right edge and action triggers anchored in place.
+#[derive(Clone, Copy, Debug)]
+pub struct LeftFlushedStatusTopBar<L> {
+    origin: L,
+}
+
+impl<L> LeftFlushedStatusTopBar<L> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: L) -> Self {
+        Self { origin }
+    }
+}
+
+impl<L: TopBarLayout> TopBarLayout for LeftFlushedStatusTopBar<L> {
+    fn resolve(&self, canvas: Rect) -> TopBarGeometry {
+        let resolved = self.origin.resolve(canvas);
+        resolved.with_pill(
+            resolved
+                .pill()
+                .map(|pill| pill.extended_left_to(canvas.x())),
         )
     }
 }
@@ -593,9 +634,10 @@ impl DesktopLayoutMetrics {
             None
         };
 
-        let top_bar =
-            ResponsiveTopBar::new(LeftFlushedSearchTopBar::new(StackedTopBar::new()))
-                .resolve(canvas);
+        let top_bar = LeftFlushedStatusTopBar::new(ResponsiveTopBar::new(
+            LeftFlushedSearchTopBar::new(StackedTopBar::new()),
+        ))
+        .resolve(canvas);
 
         let cmd_h = if height >= 160 { 24 } else { 0 };
         let command_bar = if cmd_h > 0 {
