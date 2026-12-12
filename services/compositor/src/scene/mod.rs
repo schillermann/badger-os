@@ -141,17 +141,23 @@ impl<'a> IntentOverlayState<'a> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RailViewState {
     selected_task: Option<usize>,
-    peeking: bool,
+    peek_percent: u8,
 }
 
 impl RailViewState {
-    /// Code-free primary constructor.
+    /// Code-free primary constructor specifying the peek progress percentage (`0..=100`).
     #[must_use]
-    pub const fn new(selected_task: Option<usize>, peeking: bool) -> Self {
+    pub const fn with_peek_percent(selected_task: Option<usize>, peek_percent: u8) -> Self {
         Self {
             selected_task,
-            peeking,
+            peek_percent,
         }
+    }
+
+    /// Secondary constructor toggling full peek (`100`) or idle (`0`).
+    #[must_use]
+    pub const fn new(selected_task: Option<usize>, peeking: bool) -> Self {
+        Self::with_peek_percent(selected_task, if peeking { 100 } else { 0 })
     }
 
     /// Highlighted task index in the Active Tasks rail, if any.
@@ -160,10 +166,20 @@ impl RailViewState {
         self.selected_task
     }
 
+    /// Current subtle peek progress (`0` = off-screen to the right, `100` = maximum peek depth).
+    #[must_use]
+    pub const fn peek_percent(self) -> u8 {
+        if self.peek_percent > 100 {
+            100
+        } else {
+            self.peek_percent
+        }
+    }
+
     /// Whether a hidden Active Tasks rail should temporarily peek into view.
     #[must_use]
     pub const fn is_peeking(self) -> bool {
-        self.peeking
+        self.peek_percent > 0
     }
 }
 
@@ -322,17 +338,61 @@ impl<'a> UiFrame<'a> {
     }
 }
 
-/// Default duration (in milliseconds) that a hidden Active Tasks rail gently peeks in when a task
-/// newly enters `Error` or `PendingInput`.
-pub const DEFAULT_RAIL_PEEK_MS: u64 = 2_800;
+/// Immutable ease-out-in curve (`0..=100`) that gently slides in over the first 38% of
+/// `duration_ms` and immediately slides back out to `0` over the remaining 62%.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PeekCurve {
+    elapsed_ms: u64,
+    duration_ms: u64,
+}
 
-/// Immutable, zero-allocation value object representing the temporary peek state of a hidden
-/// Active Tasks rail when a task newly enters `Error` or `PendingInput`.
+impl PeekCurve {
+    const fn new(elapsed_ms: u64, duration_ms: u64) -> Self {
+        Self {
+            elapsed_ms,
+            duration_ms,
+        }
+    }
+
+    const fn percent(&self) -> u8 {
+        if self.duration_ms == 0 || self.elapsed_ms >= self.duration_ms {
+            return 0;
+        }
+        let peak_ms = (self.duration_ms * 38) / 100;
+        let peak_ms = if peak_ms == 0 { 1 } else { peak_ms };
+        let pct = if self.elapsed_ms <= peak_ms {
+            let t = (self.elapsed_ms * 100) / peak_ms;
+            let inv = 100 - t;
+            100 - (inv * inv) / 100
+        } else {
+            let retreat = self.elapsed_ms - peak_ms;
+            let retreat_dur = self.duration_ms - peak_ms;
+            let u = (retreat * 100) / retreat_dur;
+            let inv = 100 - u;
+            (inv * inv) / 100
+        };
+        if pct == 0 {
+            1
+        } else if pct > 100 {
+            100
+        } else {
+            pct as u8
+        }
+    }
+}
+
+/// Default duration (in milliseconds) for a collapsed Active Tasks rail to gently peek in from
+/// the right edge and immediately slide back out off-screen when a task newly reports a problem.
+pub const DEFAULT_RAIL_PEEK_MS: u64 = 1_100;
+
+/// Immutable, zero-allocation value object representing the brief slide-in / slide-out peek
+/// animation of a collapsed Active Tasks rail when a task newly enters `Error` or `PendingInput`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RailPeek {
     duration_ms: u64,
     known_attention: [Option<TaskId>; MAX_WORKSPACE_TASKS],
-    peek_until_ms: Option<u64>,
+    started_at_ms: Option<u64>,
+    peek_percent: u8,
 }
 
 impl RailPeek {
@@ -341,12 +401,14 @@ impl RailPeek {
     pub const fn new(
         duration_ms: u64,
         known_attention: [Option<TaskId>; MAX_WORKSPACE_TASKS],
-        peek_until_ms: Option<u64>,
+        started_at_ms: Option<u64>,
+        peek_percent: u8,
     ) -> Self {
         Self {
             duration_ms,
             known_attention,
-            peek_until_ms,
+            started_at_ms,
+            peek_percent,
         }
     }
 
@@ -361,13 +423,19 @@ impl RailPeek {
                 idx += 1;
             }
         }
-        Self::new(duration_ms, known, None)
+        Self::new(duration_ms, known, None, 0)
     }
 
-    /// Returns `true` while the hidden Active Tasks rail should be temporarily shown.
+    /// Returns `true` while the collapsed Active Tasks rail is performing its problem peek.
     #[must_use]
     pub const fn is_active(&self) -> bool {
-        self.peek_until_ms.is_some()
+        self.peek_percent > 0
+    }
+
+    /// Current subtle peek progress (`0` = off-screen to the right, `100` = maximum peek depth).
+    #[must_use]
+    pub const fn peek_percent(&self) -> u8 {
+        self.peek_percent
     }
 
     /// Computes the next immutable [`RailPeek`] snapshot for `workspace` at monotonic `now_ms`.
@@ -391,17 +459,27 @@ impl RailPeek {
             }
         }
 
-        let next_until =
-            if workspace.rail_mode() != RailMode::Hidden || workspace.is_fullscreen() || count == 0
-            {
-                None
-            } else if has_new_problem {
-                Some(now_ms.saturating_add(self.duration_ms))
+        let (next_started, next_percent) = if workspace.rail_mode() != RailMode::Hidden
+            || workspace.is_fullscreen()
+            || count == 0
+            || self.duration_ms == 0
+        {
+            (None, 0)
+        } else if has_new_problem {
+            let pct = PeekCurve::new(0, self.duration_ms).percent();
+            (Some(now_ms), pct)
+        } else if let Some(start) = self.started_at_ms {
+            let pct = PeekCurve::new(now_ms.saturating_sub(start), self.duration_ms).percent();
+            if pct == 0 {
+                (None, 0)
             } else {
-                self.peek_until_ms.filter(|&until| now_ms < until)
-            };
+                (Some(start), pct)
+            }
+        } else {
+            (None, 0)
+        };
 
-        Self::new(self.duration_ms, next_attention, next_until)
+        Self::new(self.duration_ms, next_attention, next_started, next_percent)
     }
 }
 
@@ -525,9 +603,9 @@ mod tests {
                 .focus(),
             NavFocus::NavStatus
         );
-        let compact = RailAwareNav::new(RegionRingNav::new(), RailMode::Compact);
+        let expanded = RailAwareNav::new(RegionRingNav::new(), RailMode::Expanded);
         assert_eq!(
-            compact
+            expanded
                 .step(NavState::new(NavFocus::NavApp, None), NavDirection::Right)
                 .focus(),
             NavFocus::NavTasks
@@ -848,8 +926,9 @@ mod tests {
             .unwrap();
         ws.set_rail_mode(RailMode::Hidden);
 
-        let peek = RailPeek::seeded(&ws, 2_800);
+        let peek = RailPeek::seeded(&ws, 1_100);
         assert!(!peek.is_active());
+        assert_eq!(peek.peek_percent(), 0);
 
         ws.open_task(
             TaskKind::BackgroundJob,
@@ -861,7 +940,15 @@ mod tests {
         .unwrap();
         let peek = peek.next(&ws, 1_000);
         assert!(peek.is_active());
-        let peek = peek.next(&ws, 3_800);
-        assert!(!peek.is_active());
+        assert!(peek.peek_percent() > 0);
+        let at_peak = peek.next(&ws, 1_418);
+        assert!(at_peak.is_active());
+        assert_eq!(at_peak.peek_percent(), 100);
+        let retreating = at_peak.next(&ws, 1_800);
+        assert!(retreating.is_active());
+        assert!(retreating.peek_percent() < 100);
+        let done = retreating.next(&ws, 2_100);
+        assert!(!done.is_active());
+        assert_eq!(done.peek_percent(), 0);
     }
 }

@@ -261,23 +261,22 @@ impl WorkspaceLayout {
     }
 }
 
-/// Display mode of the right-side Live Task Status Rail.
+/// Display mode of the right-side Live Task Status Rail (strictly two states:
+/// expanded or collapsed/hidden).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RailMode {
     /// Full right-side rail with task titles and structured progress labels.
     Expanded,
-    /// Narrow badge-only rail maximizing workspace width (e.g., during Split mode).
-    Compact,
-    /// Rail hidden on demand for pure full-width focus.
+    /// Rail collapsed off-screen to the right for full-width focus.
     Hidden,
 }
 
 impl RailMode {
-    /// Toggles between `Expanded` and `Hidden` (hiding from `Compact` as well).
+    /// Toggles between `Expanded` and `Hidden`.
     #[must_use]
     pub const fn next(self) -> Self {
         match self {
-            Self::Expanded | Self::Compact => Self::Hidden,
+            Self::Expanded => Self::Hidden,
             Self::Hidden => Self::Expanded,
         }
     }
@@ -696,15 +695,9 @@ impl Workspace {
                 .id;
             match self.layout {
                 WorkspaceLayout::Split { left, right, .. } if left == target => {
-                    if self.rail_mode == RailMode::Compact {
-                        self.rail_mode = RailMode::Expanded;
-                    }
                     WorkspaceLayout::SingleFocus(right)
                 }
                 WorkspaceLayout::Split { left, right, .. } if right == target => {
-                    if self.rail_mode == RailMode::Compact {
-                        self.rail_mode = RailMode::Expanded;
-                    }
                     WorkspaceLayout::SingleFocus(left)
                 }
                 WorkspaceLayout::SingleFocus(id) | WorkspaceLayout::Fullscreen(id)
@@ -978,9 +971,6 @@ mod tests {
         assert_eq!(ws.rail_mode(), RailMode::Expanded);
         assert_eq!(ws.toggle_rail(), RailMode::Hidden);
         assert_eq!(ws.toggle_rail(), RailMode::Expanded);
-        assert_eq!(ws.toggle_rail(), RailMode::Hidden);
-
-        ws.set_rail_mode(RailMode::Compact);
         assert_eq!(ws.toggle_rail(), RailMode::Hidden);
     }
 

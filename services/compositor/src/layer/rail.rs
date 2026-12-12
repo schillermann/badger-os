@@ -1,4 +1,4 @@
-//! Right-side Live Task Status Rail (`Expanded`, `Compact`, and temporary `PeekingRailLayer`)
+//! Right-side Live Task Status Rail (`Expanded`, `Hidden`, and temporary `PeekingRailLayer`)
 //! composed from immutable [`Drawable`] objects and decorators.
 
 use badger_abi::TaskStatus;
@@ -342,39 +342,71 @@ impl<L: RenderLayer> RenderLayer for StatusRailLayer<L> {
                 ExpandedRailPanel::new(rail_rect, scene, divider_color, heading_color, picked_idx)
                     .draw(fb);
             }
-            RailMode::Compact => {
-                let mut clipped = ClippedFramebuffer::new(fb, rail_rect);
-                clipped.fill_rect(rail_rect, theme.rail_bg);
-                clipped.fill_rect(
-                    Rect::new(rail_rect.x(), rail_rect.y(), 1, rail_rect.height()),
-                    divider_color,
-                );
-                let mut dot_y = rail_rect.y().saturating_add(24);
-                for (idx, task) in ws.tasks().enumerate() {
-                    if dot_y >= rail_rect.bottom().saturating_sub(8) {
-                        break;
-                    }
-                    let accent = TaskStatusColors::for_status(task.status(), theme).accent();
-                    let cx = rail_rect.x().saturating_add(rail_rect.width() / 2);
-                    let dot = FilledDisc::new(cx, dot_y, 7, accent);
-                    if picked_idx == Some(idx) {
-                        let ring =
-                            Rect::new(cx.saturating_sub(11), dot_y.saturating_sub(11), 23, 23);
-                        PickedRailBorder::new(dot, ring, theme.accent).draw(&mut clipped);
-                    } else {
-                        dot.draw(&mut clipped);
-                    }
-                    dot_y = dot_y.saturating_add(24);
-                }
-            }
             RailMode::Hidden => {}
         }
     }
 }
 
-/// [`RenderLayer`] decorator temporarily sliding the Active Tasks rail into view on the right
-/// edge when the rail is [`RailMode::Hidden`] (outside Fullscreen) and a task newly reports a
-/// problem.
+/// [`Drawable`] decorator restricting all pixel writes of `origin` strictly inside `clip`.
+#[derive(Clone, Copy)]
+struct ClippedDrawable<D> {
+    origin: D,
+    clip: Rect,
+}
+
+impl<D> ClippedDrawable<D> {
+    const fn new(origin: D, clip: Rect) -> Self {
+        Self { origin, clip }
+    }
+}
+
+impl<D: Drawable> Drawable for ClippedDrawable<D> {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        let mut clipped = ClippedFramebuffer::new(fb, self.clip);
+        self.origin.draw(&mut clipped);
+    }
+}
+
+/// Immutable right-edge peek geometry projecting `peek_percent` (`0..=100`) onto a subtle slice
+/// of the Active Tasks rail along the right edge of `screen`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RightEdgePeek {
+    screen: Rect,
+    peek_percent: u8,
+}
+
+impl RightEdgePeek {
+    const fn new(screen: Rect, peek_percent: u8) -> Self {
+        Self {
+            screen,
+            peek_percent,
+        }
+    }
+
+    fn rect(&self) -> Option<Rect> {
+        if self.peek_percent == 0 {
+            return None;
+        }
+        let full_w = (self.screen.width() / 4)
+            .clamp(120, 260)
+            .min(self.screen.width() / 2);
+        if full_w == 0 {
+            return None;
+        }
+        let max_peek_w = (full_w.saturating_mul(28) / 100).clamp(40, 76).min(full_w);
+        let visible_w = (max_peek_w.saturating_mul(u32::from(self.peek_percent)) / 100).max(1);
+        Some(Rect::new(
+            self.screen.width().saturating_sub(visible_w),
+            0,
+            full_w,
+            self.screen.height(),
+        ))
+    }
+}
+
+/// [`RenderLayer`] decorator temporarily sliding the collapsed Active Tasks rail slightly into
+/// view from the right edge when [`RailMode::Hidden`] (outside Fullscreen) and a task newly
+/// reports a problem, before sliding immediately back out to the right.
 #[derive(Clone, Copy, Debug)]
 pub struct PeekingRailLayer<L> {
     origin: L,
@@ -400,24 +432,20 @@ impl<L: RenderLayer> RenderLayer for PeekingRailLayer<L> {
         if metrics.stage().rail().is_some()
             || ws.rail_mode() != RailMode::Hidden
             || ws.is_fullscreen()
-            || !scene.chrome().rail().is_peeking()
         {
             return;
         }
         let screen = metrics.screen();
-        let peek_w = (screen.width() / 4)
-            .clamp(120, 260)
-            .min(screen.width() / 2);
-        if peek_w == 0 {
+        let Some(rail_rect) =
+            RightEdgePeek::new(screen, scene.chrome().rail().peek_percent()).rect()
+        else {
             return;
-        }
-        let rail_rect = Rect::new(
-            screen.width().saturating_sub(peek_w),
-            0,
-            peek_w,
-            screen.height(),
-        );
+        };
         let theme = scene.theme();
-        ExpandedRailPanel::new(rail_rect, scene, theme.err_border, theme.err, None).draw(fb);
+        ClippedDrawable::new(
+            ExpandedRailPanel::new(rail_rect, scene, theme.err_border, theme.err, None),
+            screen,
+        )
+        .draw(fb);
     }
 }

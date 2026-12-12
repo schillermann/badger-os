@@ -623,7 +623,6 @@ impl DesktopLayoutMetrics {
 
         let rail_width = match workspace.rail_mode() {
             RailMode::Expanded => (width / 4).clamp(120, 260).min(width / 2),
-            RailMode::Compact => (width / 10).clamp(48, 84).min(width / 3),
             RailMode::Hidden => 0,
         };
         let canvas_w = width.saturating_sub(rail_width);

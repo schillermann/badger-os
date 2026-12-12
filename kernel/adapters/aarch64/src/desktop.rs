@@ -330,7 +330,7 @@ impl NavCursor {
     }
 
     const fn view_state(&self) -> RailViewState {
-        RailViewState::new(Some(self.rail_selected), self.rail_peek.is_active())
+        RailViewState::with_peek_percent(Some(self.rail_selected), self.rail_peek.peek_percent())
     }
 
     fn set_focus(&mut self, focus: NavFocus) {
@@ -356,7 +356,7 @@ impl NavCursor {
 
     fn observe_peek(&mut self, workspace: &Workspace, now_ms: u64) -> bool {
         let next = self.rail_peek.next(workspace, now_ms);
-        let changed = next.is_active() != self.rail_peek.is_active();
+        let changed = next.peek_percent() != self.rail_peek.peek_percent();
         self.rail_peek = next;
         changed
     }
@@ -620,12 +620,7 @@ impl DesktopSession {
             }
             DesktopCommand::ToggleSplit => self.workspace.toggle_split().is_ok(),
             DesktopCommand::CycleRailMode => {
-                let next = match self.workspace.rail_mode() {
-                    RailMode::Expanded => RailMode::Compact,
-                    RailMode::Compact => RailMode::Hidden,
-                    RailMode::Hidden => RailMode::Expanded,
-                };
-                self.workspace.set_rail_mode(next);
+                let next = self.workspace.toggle_rail();
                 if next == RailMode::Hidden && self.nav.focus() == NavFocus::NavTasks {
                     self.nav.set_focus(NavFocus::NavApp);
                 }

@@ -110,7 +110,7 @@ fn handle_connection(stream: &mut TcpStream, session: &mut GuiSession) {
         }
         ("GET", "/api/frame.rgba") => {
             session.refresh_peek();
-            let rgba = render_compositor_rgba(&session.shell, session.rail_peek.is_active());
+            let rgba = render_compositor_rgba(&session.shell, session.rail_peek.peek_percent());
             write_http_bytes(stream, "200 OK", "application/octet-stream", &rgba);
         }
         ("GET", "/api/state") => {
@@ -185,7 +185,6 @@ fn apply_form_action(shell: &mut DesktopShell<FkWebSearchBroker>, body: &str) {
             }
             "rail" => match value.as_str() {
                 "Expanded" => shell.set_rail_mode(RailMode::Expanded),
-                "Compact" => shell.set_rail_mode(RailMode::Compact),
                 "Hidden" => shell.set_rail_mode(RailMode::Hidden),
                 _ => {}
             },
@@ -230,7 +229,6 @@ fn render_state_json(shell: &DesktopShell<FkWebSearchBroker>) -> String {
     };
     let rail_mode = match ws.rail_mode() {
         RailMode::Expanded => "Expanded",
-        RailMode::Compact => "Compact",
         RailMode::Hidden => "Hidden",
     };
 
@@ -434,7 +432,7 @@ fn write_http_bytes(stream: &mut TcpStream, status: &str, content_type: &str, bo
     let _ = stream.flush();
 }
 
-fn render_compositor_rgba(shell: &DesktopShell<FkWebSearchBroker>, rail_peek: bool) -> Vec<u8> {
+fn render_compositor_rgba(shell: &DesktopShell<FkWebSearchBroker>, rail_peek_percent: u8) -> Vec<u8> {
     let pixel_count = (COMPOSITOR_WIDTH as usize) * (COMPOSITOR_HEIGHT as usize);
     let mut argb = vec![0u32; pixel_count];
     if let Ok(mut fb) = SliceFramebuffer::new(&mut argb, COMPOSITOR_WIDTH, COMPOSITOR_HEIGHT) {
@@ -459,7 +457,7 @@ fn render_compositor_rgba(shell: &DesktopShell<FkWebSearchBroker>, rail_peek: bo
             ChromeState::new(
                 nav,
                 StatusTelemetry::new("14:32", "TUE 08 DEC", true, 92),
-                RailViewState::new(None, rail_peek),
+                RailViewState::with_peek_percent(None, rail_peek_percent),
                 PowerModalState::Closed,
             ),
             DesktopTheme::calm_light(),

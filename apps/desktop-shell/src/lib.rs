@@ -203,7 +203,7 @@ pub enum KeyEvent {
     ToggleFullscreen,
     /// Toggle 50/50 2-Slot Split (`Ctrl+S`).
     ToggleSplit,
-    /// Cycle right-side Live Task Status Rail (`Expanded -> Compact -> Hidden`, `Ctrl+R`).
+    /// Toggle right-side Live Task Status Rail (`Expanded <-> Hidden`, `Ctrl+R`).
     ToggleRail,
     /// Advance simulated background job progress (`Ctrl+T`).
     TickBackground,
@@ -624,7 +624,6 @@ impl<B: WebSearchBroker> DesktopShell<B> {
         self.workspace.set_rail_mode(mode);
         self.notice = InlineText::from_str_truncating(match mode {
             RailMode::Expanded => "Right Status Rail: Expanded",
-            RailMode::Compact => "Right Status Rail: Compact badges",
             RailMode::Hidden => "Right Status Rail: Hidden",
         });
     }
@@ -730,7 +729,6 @@ impl<B: WebSearchBroker> DesktopShell<B> {
                 let mode = self.workspace.toggle_rail();
                 self.notice = InlineText::from_str_truncating(match mode {
                     RailMode::Expanded => "Right Status Rail: Expanded",
-                    RailMode::Compact => "Right Status Rail: Compact badges",
                     RailMode::Hidden => "Right Status Rail: Hidden",
                 });
                 return true;
@@ -907,7 +905,6 @@ impl<B: WebSearchBroker> DesktopShell<B> {
         const TOTAL_WIDTH: usize = 98;
         let rail_width: usize = match self.workspace.rail_mode() {
             RailMode::Expanded => 28,
-            RailMode::Compact => 8,
             RailMode::Hidden => 0,
         };
         let main_width = if rail_width > 0 {
@@ -1185,24 +1182,6 @@ impl<B: WebSearchBroker> DesktopShell<B> {
     fn build_rail_lines(&self, lines: &mut [InlineText<32>; 18]) {
         match self.workspace.rail_mode() {
             RailMode::Hidden => {}
-            RailMode::Compact => {
-                let _ = write_to_inline(&mut lines[0], format_args!(" TASKS"));
-                for (i, entry) in self.workspace.tasks().enumerate() {
-                    let row = 2 + i;
-                    if row >= lines.len() {
-                        break;
-                    }
-                    let focus = if self.workspace.focused_id() == Some(entry.id()) {
-                        ">"
-                    } else {
-                        " "
-                    };
-                    let _ = write_to_inline(
-                        &mut lines[row],
-                        format_args!("{focus}{} #{}", entry.status().glyph(), entry.id().raw()),
-                    );
-                }
-            }
             RailMode::Expanded => {
                 let _ = write_to_inline(&mut lines[0], format_args!(" LIVE TASK STATUS"));
                 let _ = write_to_inline(&mut lines[1], format_args!(" ------------------------"));

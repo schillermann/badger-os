@@ -296,6 +296,8 @@ mod tests {
             assert!(report.metrics().stage().rail().is_none());
         }
         let hash_hidden = PixelChecksum::new(&buf).value();
+        let hidden_mid_right = buf[180 * 640 + 490];
+        let hidden_edge_right = buf[180 * 640 + 639];
 
         let peeking = DesktopScene::new(
             &ws,
@@ -315,6 +317,27 @@ mod tests {
         }
         let hash_peeking = PixelChecksum::new(&buf).value();
         assert_ne!(hash_hidden, hash_peeking);
+        // Subtle peek only enters slightly from the right edge; full-rail interior stays untouched.
+        assert_eq!(buf[180 * 640 + 490], hidden_mid_right);
+        assert_ne!(buf[180 * 640 + 639], hidden_edge_right);
+
+        let half_peek = DesktopScene::new(
+            &ws,
+            IntentOverlayState::closed(proposals),
+            ChromeState::new(
+                NavFocus::NavApp,
+                telemetry,
+                RailViewState::with_peek_percent(None, 50),
+                PowerModalState::Closed,
+            ),
+            DesktopTheme::for_mode(ThemeMode::Light),
+            None,
+        );
+        {
+            let mut fb = SliceFramebuffer::new(&mut buf, 640, 360).unwrap();
+            let _ = compositor.render(&half_peek, &mut fb);
+        }
+        assert_ne!(PixelChecksum::new(&buf).value(), hash_peeking);
     }
 
     #[test]

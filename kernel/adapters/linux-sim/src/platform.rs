@@ -3778,10 +3778,10 @@ mod tests {
         compositor.render(&single_scene, &mut fb);
         assert_eq!(fb.checksum(), hash_single);
 
-        // 2. 2-Slot Split renders two distinct cards and respects explicit Compact rail mode
+        // 2. 2-Slot Split renders two distinct cards and respects explicit Hidden rail mode
         ws.toggle_split().expect("enter 2-slot split");
-        ws.set_rail_mode(RailMode::Compact);
-        assert_eq!(ws.rail_mode(), RailMode::Compact);
+        ws.set_rail_mode(RailMode::Hidden);
+        assert_eq!(ws.rail_mode(), RailMode::Hidden);
         let split_scene = DesktopScene::new(
             &ws,
             IntentOverlayState::closed(proposals),

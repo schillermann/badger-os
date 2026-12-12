@@ -391,11 +391,6 @@
   }
 
   /* Unified CapsLock Navigation / Command Mode */
-  .desktop.nav-desktop .rail.hidden {
-    width: 306px;
-    padding: 16px 0;
-    border-left: 1px solid var(--rail-border);
-  }
   .search-bar-shell.nav-mode {
     border-color: var(--accent);
     box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.22), var(--shadow-card);
@@ -676,13 +671,31 @@
     transition: width 260ms cubic-bezier(0.22, 1, 0.36, 1), padding 260ms ease, border-color 220ms ease, box-shadow 220ms ease;
     overflow: hidden;
   }
-  .rail.compact { width: 72px; padding: 16px 0; }
+  @keyframes rail-problem-peek {
+    0% {
+      transform: translateX(100%);
+    }
+    38% {
+      transform: translateX(calc(100% - 76px));
+    }
+    100% {
+      transform: translateX(100%);
+    }
+  }
   .rail.hidden { width: 0; padding: 0; border-left: none; }
   .rail.hidden.peek {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
     width: 306px;
     padding: 16px 0;
-    border-left: 1px solid var(--err-border);
-    box-shadow: -8px 0 28px rgba(24, 30, 44, 0.08);
+    border-left: 2px solid var(--err-border);
+    box-shadow: -8px 0 24px rgba(24, 30, 44, 0.10);
+    z-index: 25;
+    pointer-events: none;
+    transition: none;
+    animation: rail-problem-peek 1100ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
   }
 
   .rail-top {
@@ -834,18 +847,6 @@
   }
   .tc-detail.st-err { color: var(--err); }
   .tc-detail.st-warn { color: var(--warn); }
-
-  .rail.compact .rail-top { padding: 0 10px; justify-content: center; }
-  .rail.compact .rail-heading,
-  .rail.compact .tc-title,
-  .rail.compact .tc-foot,
-  .rail.compact .tc-detail,
-  .rail.compact .tc-close,
-  .rail.compact .rail-footer { display: none; }
-  .rail.compact .task-card { padding: 14px 0 8px 0; display: flex; justify-content: center; }
-  .rail.compact .tc-num { min-width: 16px; height: 15px; font-size: 9.5px; padding: 0 4px; }
-  .rail.compact .tc-badge { display: inline-flex; }
-  .rail.compact .tc-head { padding-right: 0; }
 
   .rail-footer {
     margin-top: 12px;
@@ -1176,7 +1177,6 @@ let splitFocusSlot = 'left';
 let commandRailIdx = 0;
 let railPeeking = false;
 let railPeekTimer = null;
-let railPeekHovered = false;
 let alertIdsInitialized = false;
 let lastAlertIds = new Set();
 const appState = {}; // Local interactive widget state keyed by task.id
@@ -1225,12 +1225,12 @@ function currentNavContext() {
   const active = document.activeElement;
   if ((state && state.intent_open) || active === inputEl) return 'search';
   if (active && active.closest && active.closest('.status-pill')) return 'status';
-  if (active && active.closest && active.closest('.rail')) return 'rail';
+  if (!isRailEffectivelyHidden() && active && active.closest && active.closest('.rail')) return 'rail';
   if (isEditableElement(active) && active !== inputEl) return 'editor';
   if (statusNavFocused) return 'status';
-  if (railNavFocused) return 'rail';
+  if (!isRailEffectivelyHidden() && railNavFocused) return 'rail';
   if (state && state.tasks.length > 0 && state.focused_id != null) return 'app';
-  return 'rail';
+  return isRailEffectivelyHidden() ? 'search' : 'rail';
 }
 
 function toggleShortcuts(force) {
@@ -1250,7 +1250,7 @@ function setNavMode(on) {
     const inSearch = Boolean(state && state.intent_open);
     const inStatus = Boolean(active && active.closest('.status-pill'));
     statusNavFocused = inStatus;
-    railNavFocused = !inStage && !inSearch && !inStatus;
+    railNavFocused = !isRailEffectivelyHidden() && !inStage && !inSearch && !inStatus;
     if (state && state.tasks.length > 0) {
       const idx = state.tasks.findIndex(t => t.id === state.focused_id);
       commandRailIdx = idx >= 0 ? idx : 0;
@@ -1383,7 +1383,7 @@ function cycleNavRegion(dir) {
   } else if (hasTasks) {
     regions.push('app');
   }
-  regions.push('rail');
+  if (!isRailEffectivelyHidden()) regions.push('rail');
   const ctx = currentNavContext();
   let cur = ctx === 'editor' ? 'app' : ctx;
   if (split && cur === 'app') {
@@ -1530,17 +1530,19 @@ function clearRailPeek() {
     if (railEl) railEl.classList.remove('peek');
   }
 }
-function triggerRailPeek(durationMs = 2800) {
+function triggerRailPeek(durationMs = 1100) {
   if (!isRailEffectivelyHidden()) return;
   railPeeking = true;
-  if (railEl) railEl.classList.add('peek');
+  if (railEl) {
+    railEl.classList.remove('peek');
+    void railEl.offsetWidth;
+    railEl.classList.add('peek');
+  }
   if (railPeekTimer) clearTimeout(railPeekTimer);
   railPeekTimer = setTimeout(() => {
     railPeekTimer = null;
-    if (!railPeekHovered && !railNavFocused) {
-      railPeeking = false;
-      if (railEl) railEl.classList.remove('peek');
-    }
+    railPeeking = false;
+    if (railEl) railEl.classList.remove('peek');
   }, durationMs);
 }
 async function toggleRailWithFocus() {
@@ -2059,7 +2061,7 @@ function renderRail() {
   const railNav = navMode && currentNavContext() === 'rail';
   const hidden = isRailEffectivelyHidden();
   railEl.className = 'rail'
-    + (hidden ? ' hidden' : state.rail_mode === 'Compact' ? ' compact' : '')
+    + (hidden ? ' hidden' : '')
     + (railPeeking && hidden ? ' peek' : '');
   const headingEl = document.getElementById('rail-heading');
   if (headingEl) {
@@ -2294,22 +2296,6 @@ function render() {
   }
 
   updateNavUI();
-}
-
-if (railEl) {
-  railEl.addEventListener('mouseenter', () => {
-    railPeekHovered = true;
-    if (railPeekTimer) { clearTimeout(railPeekTimer); railPeekTimer = null; }
-  });
-  railEl.addEventListener('mouseleave', () => {
-    railPeekHovered = false;
-    if (railPeeking && !railNavFocused) {
-      railPeekTimer = setTimeout(() => {
-        railPeekTimer = null;
-        if (!railPeekHovered && !railNavFocused) clearRailPeek();
-      }, 600);
-    }
-  });
 }
 
 inputEl.addEventListener('focus', () => {
