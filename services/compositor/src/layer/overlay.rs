@@ -9,31 +9,18 @@ use crate::scene::{DesktopLayoutMetrics, DesktopScene, NavFocus, PowerAction, Po
 use crate::surface::{ClippedFramebuffer, Color, Drawable, Framebuffer, Rect};
 use crate::theme::DesktopTheme;
 
-/// Immutable [`Drawable`] painting a rounded query/placeholder input box inside `rect`.
+/// Immutable [`Drawable`] painting a sharp-cornered query/placeholder input box inside `rect`
+/// (compose with [`SharpBordered`] when an outer frame is required).
 #[derive(Clone, Copy)]
 struct SearchPromptBox<'a> {
     rect: Rect,
-    radius: u32,
     bg: Color,
-    border: Option<Color>,
     scene: &'a DesktopScene<'a>,
 }
 
 impl<'a> SearchPromptBox<'a> {
-    const fn new(
-        rect: Rect,
-        radius: u32,
-        bg: Color,
-        border: Option<Color>,
-        scene: &'a DesktopScene<'a>,
-    ) -> Self {
-        Self {
-            rect,
-            radius,
-            bg,
-            border,
-            scene,
-        }
+    const fn new(rect: Rect, bg: Color, scene: &'a DesktopScene<'a>) -> Self {
+        Self { rect, bg, scene }
     }
 }
 
@@ -41,10 +28,7 @@ impl Drawable for SearchPromptBox<'_> {
     fn draw<F: Framebuffer>(&self, fb: &mut F) {
         let intent = self.scene.intent();
         let theme = self.scene.theme();
-        RoundedBox::new(self.rect, self.radius, self.bg).draw(fb);
-        if let Some(outline) = self.border {
-            RoundedOutline::new(self.rect, self.radius, outline).draw(fb);
-        }
+        FilledBox::new(self.rect, self.bg).draw(fb);
         let mut clipped = ClippedFramebuffer::new(fb, self.rect.inset(2));
         let (prompt, color) = if intent.query().is_empty() {
             ("WHAT WOULD YOU LIKE TO DO?", theme.text_muted)
@@ -104,7 +88,7 @@ impl<L: RenderLayer> RenderLayer for SearchBarLayer<L> {
             } else {
                 theme.pill_border
             };
-            SearchPromptBox::new(bar, 10, bg, Some(border), scene).draw(fb);
+            SharpBordered::new(SearchPromptBox::new(bar, bg, scene), bar, border).draw(fb);
         }
     }
 }
@@ -201,14 +185,8 @@ impl<D: Drawable> Drawable for WithEmbeddedSearchPrompt<'_, D> {
             24,
         );
         let mut clipped = ClippedFramebuffer::new(fb, self.panel.inset(2));
-        SearchPromptBox::new(
-            input_rect,
-            6,
-            self.scene.theme().card_subtle_bg,
-            None,
-            self.scene,
-        )
-        .draw(&mut clipped);
+        SearchPromptBox::new(input_rect, self.scene.theme().card_subtle_bg, self.scene)
+            .draw(&mut clipped);
     }
 }
 

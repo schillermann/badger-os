@@ -12,8 +12,8 @@ pub use controls::{
     TaskRailControls,
 };
 pub use metrics::{
-    DesktopLayoutMetrics, HitRegion, OverlayGeometry, PillGeometry, ResponsiveTopBar,
-    StackedTopBar, StageGeometry, TopBarGeometry, TopBarLayout,
+    DesktopLayoutMetrics, HitRegion, LeftFlushedSearchTopBar, OverlayGeometry, PillGeometry,
+    ResponsiveTopBar, StackedTopBar, StageGeometry, TopBarGeometry, TopBarLayout,
 };
 pub use nav::{
     ClampedListNav, FullscreenAwareNav, NavDirection, NavFocus, NavState, NavStep, PowerAction,
@@ -678,8 +678,25 @@ mod tests {
         let narrow_pill = narrow_bar.pill().expect("pill visible").bounds();
         let narrow_search = narrow_bar.search_bar();
         assert!(narrow_bar.is_stacked());
+        assert_eq!(narrow_search.x(), 0);
         assert!(narrow_pill.bottom() < narrow_search.y());
         assert!(narrow_search.bottom() < narrow.stage().primary_card().y());
+        assert_eq!(
+            narrow.hit_region(0, narrow_search.y() + 6, false),
+            HitRegion::SearchBar
+        );
+
+        let canvas = crate::surface::Rect::new(0, 0, 480, 360);
+        let centered = StackedTopBar::new().resolve(canvas);
+        let flushed = LeftFlushedSearchTopBar::new(StackedTopBar::new()).resolve(canvas);
+        assert!(centered.search_bar().x() > 0);
+        assert_eq!(flushed.search_bar().x(), canvas.x());
+        assert_eq!(flushed.search_bar().right(), centered.search_bar().right());
+        assert_eq!(flushed.search_bar().y(), centered.search_bar().y());
+        assert_eq!(flushed.search_bar().height(), centered.search_bar().height());
+        assert_eq!(flushed.pill(), centered.pill());
+        assert_eq!(flushed.content_top(), centered.content_top());
+        assert_eq!(flushed.is_stacked(), centered.is_stacked());
     }
 
     #[test]

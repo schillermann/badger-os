@@ -455,4 +455,34 @@ mod tests {
             "Unselected Power trigger must not highlight with accent"
         );
     }
+
+    #[test]
+    fn search_bar_renders_sharp_corners_and_extends_to_left_screen_edge() {
+        let ws = Workspace::new();
+        let theme = DesktopTheme::for_mode(ThemeMode::Light);
+        let telemetry = StatusTelemetry::new("10:00", "WED 09 DEC", true, 100);
+        let proposals = IntentEngine::new().resolve("");
+        let compositor = DesktopCompositor::new();
+        let mut buf = [0u32; 640 * 360];
+
+        let scene = DesktopScene::new(
+            &ws,
+            IntentOverlayState::closed(proposals),
+            ChromeState::basic(NavFocus::NavSearch, telemetry),
+            theme,
+            None,
+        );
+        let mut fb = SliceFramebuffer::new(&mut buf, 640, 360).unwrap();
+        let report = compositor.render(&scene, &mut fb);
+        let bar = report.metrics().search_bar().expect("search bar");
+
+        assert_eq!(bar.x(), 0, "stacked search bar must reach left screen edge");
+        assert_eq!(fb.get_pixel(bar.x(), bar.y()), theme.accent);
+        assert_eq!(fb.get_pixel(bar.right() - 1, bar.y()), theme.accent);
+        assert_eq!(fb.get_pixel(bar.x(), bar.bottom() - 1), theme.accent);
+        assert_eq!(
+            fb.get_pixel(bar.right() - 1, bar.bottom() - 1),
+            theme.accent
+        );
+    }
 }

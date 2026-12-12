@@ -1,7 +1,8 @@
 //! Pure deterministic layout geometry and pointer/touch hit-testing for any framebuffer size,
 //! decomposed into cohesive encapsulated value objects ([`StageGeometry`], [`PillGeometry`],
 //! [`TopBarGeometry`], [`OverlayGeometry`], and [`DesktopLayoutMetrics`]) and composable
-//! [`TopBarLayout`] decorators ([`StackedTopBar`], [`ResponsiveTopBar`]).
+//! [`TopBarLayout`] decorators ([`StackedTopBar`], [`LeftFlushedSearchTopBar`],
+//! [`ResponsiveTopBar`]).
 
 use badger_workspace::{RailMode, Workspace, WorkspaceLayout};
 
@@ -259,6 +260,37 @@ impl TopBarLayout for StackedTopBar {
         let search_bar = Rect::new(search_x, search_y, search_w, search_h);
         let content_top = search_bar.bottom().saturating_add(10);
         TopBarGeometry::new(pill, search_bar, content_top, true)
+    }
+}
+
+/// [`TopBarLayout`] decorator extending the origin's persistent search bar to the left screen edge
+/// (`canvas.x()`) while keeping its right edge anchored in place.
+#[derive(Clone, Copy, Debug)]
+pub struct LeftFlushedSearchTopBar<L> {
+    origin: L,
+}
+
+impl<L> LeftFlushedSearchTopBar<L> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: L) -> Self {
+        Self { origin }
+    }
+}
+
+impl<L: TopBarLayout> TopBarLayout for LeftFlushedSearchTopBar<L> {
+    fn resolve(&self, canvas: Rect) -> TopBarGeometry {
+        let resolved = self.origin.resolve(canvas);
+        let bar = resolved.search_bar();
+        let search_x = canvas.x();
+        let search_w = bar.right().saturating_sub(search_x);
+        let extended = Rect::new(search_x, bar.y(), search_w, bar.height());
+        TopBarGeometry::new(
+            resolved.pill(),
+            extended,
+            resolved.content_top(),
+            resolved.is_stacked(),
+        )
     }
 }
 
@@ -561,7 +593,9 @@ impl DesktopLayoutMetrics {
             None
         };
 
-        let top_bar = ResponsiveTopBar::new(StackedTopBar::new()).resolve(canvas);
+        let top_bar =
+            ResponsiveTopBar::new(LeftFlushedSearchTopBar::new(StackedTopBar::new()))
+                .resolve(canvas);
 
         let cmd_h = if height >= 160 { 24 } else { 0 };
         let command_bar = if cmd_h > 0 {
