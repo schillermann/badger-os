@@ -78,11 +78,7 @@ impl<L: RenderLayer> RenderLayer for SearchBarLayer<L> {
             let theme = scene.theme();
             let active =
                 scene.chrome().nav_focus() == NavFocus::NavSearch || scene.intent().is_open();
-            let bg = if active {
-                theme.card_bg
-            } else {
-                theme.pill_bg
-            };
+            let bg = if active { theme.card_bg } else { theme.pill_bg };
             let border = if active {
                 theme.accent
             } else {

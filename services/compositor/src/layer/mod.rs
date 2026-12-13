@@ -2,11 +2,16 @@
 //! desktop split into cohesive submodules (`cards`, `rail`, `pill`, `overlay`).
 
 pub mod cards;
+pub mod gate;
 pub mod overlay;
 pub mod pill;
 pub mod rail;
 
 pub use cards::{CardBody, UiTreeLayer, WorkspaceCardsLayer};
+pub use gate::{
+    GateCanvasLayer, GateCardLayer, GateLayer, GatePowerLayer, GateRenderReport,
+    RealmGateCompositor,
+};
 pub use overlay::{IntentOverlayLayer, PowerModalLayer, SearchBarLayer};
 pub use pill::StatusPillLayer;
 pub use rail::{PeekingRailLayer, StatusRailLayer};
@@ -377,7 +382,11 @@ mod tests {
             };
             assert!(has_ink(settings_rect), "Settings gear glyph must paint ink");
             assert!(has_ink(power_rect), "Power glyph must paint ink");
-            (settings_rect, power_rect, report.metrics().overlays().power_modal())
+            (
+                settings_rect,
+                power_rect,
+                report.metrics().overlays().power_modal(),
+            )
         };
         let hash_closed = PixelChecksum::new(&buf).value();
         assert!(settings_rect.right() <= power_rect.x());
@@ -402,8 +411,7 @@ mod tests {
                 .power_modal_option_rect(2)
                 .expect("shutdown row");
             let active_power_ink = (power_rect.y()..power_rect.bottom()).any(|y| {
-                (power_rect.x()..power_rect.right())
-                    .any(|x| fb.get_pixel(x, y) == theme.accent)
+                (power_rect.x()..power_rect.right()).any(|x| fb.get_pixel(x, y) == theme.accent)
             });
             (
                 fb.get_pixel(modal_rect.x(), modal_rect.y()),
@@ -425,14 +433,8 @@ mod tests {
     #[test]
     fn status_pill_paints_wifi_battery_icons_and_keyboard_focus_highlight() {
         let mut ws = Workspace::new();
-        ws.open_task(
-            TaskKind::Note,
-            "Notes",
-            "Draft",
-            TaskStatus::Idle,
-            true,
-        )
-        .unwrap();
+        ws.open_task(TaskKind::Note, "Notes", "Draft", TaskStatus::Idle, true)
+            .unwrap();
 
         let theme = DesktopTheme::for_mode(ThemeMode::Light);
         let proposals = IntentEngine::new().resolve("");
@@ -455,8 +457,10 @@ mod tests {
             let pill = pill_geom.bounds();
             let settings_rect = pill_geom.settings_button().expect("settings button");
             let power_rect = pill_geom.power_button().expect("power button");
-            let wifi_region = Rect::new(pill.right().saturating_sub(96), pill.y(), 16, pill.height());
-            let bat_region = Rect::new(pill.right().saturating_sub(76), pill.y(), 20, pill.height());
+            let wifi_region =
+                Rect::new(pill.right().saturating_sub(96), pill.y(), 16, pill.height());
+            let bat_region =
+                Rect::new(pill.right().saturating_sub(76), pill.y(), 20, pill.height());
             let has_color = |r: Rect, color: crate::surface::Color| {
                 (r.y()..r.bottom()).any(|y| (r.x()..r.right()).any(|x| fb.get_pixel(x, y) == color))
             };

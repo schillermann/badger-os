@@ -16,3 +16,9 @@ This document tracks long-term architectural and platform goals that are **not**
 - Move `virtio-gpu` and `virtio-input` out of the `adapter-aarch64` kernel bring-up path (`VerifiedDesktop`) into isolated `EL0` driver processes spawned by `init`, matching `drivers/pl011`.
 - Deliver VirtIO-Input interrupts exclusively through `badger-core`'s `IrqRouter` + `IrqCap` (avoiding premature kernel-side `GICD` bypasses while the 100 Hz timer tick is active).
 - Pair with damage-region clipping in `badger-compositor` for high-resolution displays (`1920x1080` UEFI GOP / Raspberry Pi HDMI).
+
+### Orderly 2-Phase App Shutdown on Session End (`Log Out` / `Restart` / `Shut Down`)
+- Surface active `TaskStatus::InProgress` and `TaskStatus::PendingInput` workspace tasks directly inside the Trusted-Path Power modal before confirmation, eliminating app-owned veto popups that can spoof or indefinitely block session teardown.
+- **Phase 1 (Cooperative Flush):** Send a typed `LifecycleEvent::SessionClosing` IPC notification with a strict, bounded deadline so well-behaved apps atomically flush pending drafts into their `badger-store` `data/` container and exit cleanly.
+- **Phase 2 (Deterministic Revocation):** Once all apps confirm or the deadline expires, deterministically revoke remaining `CapTable` handles, terminate any stalled tasks, zeroize decrypted realm keys in RAM, and transition cleanly to the Trusted-Path `RealmGate` (or `MachinePower` transition).
+- Optional future **Lock** state (pausing display and input exclusively via the Trusted Compositor while keeping active tasks running) strictly separated from residue-free `Log Out` (per ADR-004).

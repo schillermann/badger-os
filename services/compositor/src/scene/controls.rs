@@ -165,7 +165,7 @@ impl<C: DesktopControls> DesktopControls for GlobalNavControls<C> {
             InputEvent::CapsLockToggle => Some(DesktopCommand::ToggleNavMode),
             InputEvent::Escape => Some(DesktopCommand::Dismiss),
             InputEvent::Tab if focus.is_nav_mode() => Some(DesktopCommand::FocusTaskRail),
-            InputEvent::AltChar(ch) if focus.is_nav_mode() => match ch.to_ascii_lowercase() {
+            InputEvent::AltChar(ch) => match ch.to_ascii_lowercase() {
                 'a' => Some(DesktopCommand::StepRegion(NavDirection::Left)),
                 'd' => Some(DesktopCommand::StepRegion(NavDirection::Right)),
                 _ => self.origin.command(focus, event),

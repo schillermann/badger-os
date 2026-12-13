@@ -3,6 +3,7 @@
 //! [`RailPeek`]), plus navigation, controls, and layout metrics submodules.
 
 pub mod controls;
+pub mod gate;
 pub mod metrics;
 pub mod nav;
 
@@ -10,6 +11,12 @@ pub use controls::{
     AppControls, DesktopCommand, DesktopControls, GlobalNavControls, InputEvent, NullControls,
     PointerControls, PowerModalControls, ResizeControls, SearchControls, StandardControls,
     StatusPillControls, TaskRailControls,
+};
+pub use gate::{
+    GateChrome, GateControls, GateFocus, GateGeometry, GatePassphraseControls, GatePointerControls,
+    GatePowerMenuControls, GatePowerMenuState, GatePowerOption, GateRegionControls,
+    GateTriggerControls, NullGateControls, RealmGateCommand, RealmGateScene, RealmGateStatus,
+    StandardGateControls,
 };
 pub use metrics::{
     DesktopLayoutMetrics, HitRegion, LeftFlushedSearchTopBar, LeftFlushedStatusTopBar,
@@ -698,10 +705,7 @@ mod tests {
             controls.command(NavFocus::NavStatus, InputEvent::ArrowDown),
             None
         );
-        assert_eq!(
-            controls.command(NavFocus::NavApp, InputEvent::Enter),
-            None
-        );
+        assert_eq!(controls.command(NavFocus::NavApp, InputEvent::Enter), None);
         assert_eq!(
             StatusPillAction::Settings.step(NavDirection::Right),
             StatusPillAction::Power
@@ -763,7 +767,10 @@ mod tests {
         assert_eq!(flushed.search_bar().x(), canvas.x());
         assert_eq!(flushed.search_bar().right(), centered.search_bar().right());
         assert_eq!(flushed.search_bar().y(), centered.search_bar().y());
-        assert_eq!(flushed.search_bar().height(), centered.search_bar().height());
+        assert_eq!(
+            flushed.search_bar().height(),
+            centered.search_bar().height()
+        );
         assert_eq!(flushed.pill(), centered.pill());
         assert_eq!(flushed.content_top(), centered.content_top());
         assert_eq!(flushed.is_stacked(), centered.is_stacked());
@@ -993,7 +1000,10 @@ mod tests {
         );
 
         let locked = PowerModalControls::new(closed, PowerModalState::open());
-        assert_eq!(locked.command(NavFocus::NavApp, InputEvent::CtrlChar('d')), None);
+        assert_eq!(
+            locked.command(NavFocus::NavApp, InputEvent::CtrlChar('d')),
+            None
+        );
     }
 
     #[test]

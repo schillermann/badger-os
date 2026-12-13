@@ -149,7 +149,11 @@ impl TopLeftPill {
 
     fn geometry(self) -> Option<PillGeometry> {
         let side_pad = (self.canvas.width() / 18).clamp(12, 32);
-        let pill_w = 248u32.min(self.canvas.width().saturating_sub(side_pad.saturating_mul(2)));
+        let pill_w = 248u32.min(
+            self.canvas
+                .width()
+                .saturating_sub(side_pad.saturating_mul(2)),
+        );
         if pill_w < 80 || self.canvas.height() < 80 {
             return None;
         }
@@ -158,8 +162,18 @@ impl TopLeftPill {
             let btn_y = bounds.y().saturating_add(3);
             let btn_h = bounds.height().saturating_sub(6);
             (
-                Some(Rect::new(bounds.right().saturating_sub(48), btn_y, 22, btn_h)),
-                Some(Rect::new(bounds.right().saturating_sub(24), btn_y, 22, btn_h)),
+                Some(Rect::new(
+                    bounds.right().saturating_sub(48),
+                    btn_y,
+                    22,
+                    btn_h,
+                )),
+                Some(Rect::new(
+                    bounds.right().saturating_sub(24),
+                    btn_y,
+                    22,
+                    btn_h,
+                )),
             )
         } else {
             (None, None)
@@ -366,13 +380,20 @@ impl<L: TopBarLayout> TopBarLayout for ResponsiveTopBar<L> {
             return stacked;
         };
         let left_reserve = pill.bounds().right().saturating_add(Self::HORIZONTAL_GAP);
-        let symmetric_available = canvas.width().saturating_sub(left_reserve.saturating_mul(2));
+        let symmetric_available = canvas
+            .width()
+            .saturating_sub(left_reserve.saturating_mul(2));
         if symmetric_available < Self::MIN_CENTERED_SEARCH_WIDTH {
             return stacked;
         }
         let search_w = symmetric_available.min(StackedTopBar::MAX_SEARCH_WIDTH);
         let search_x = canvas.width().saturating_sub(search_w) / 2;
-        let search_bar = Rect::new(search_x, pill.bounds().y(), search_w, pill.bounds().height());
+        let search_bar = Rect::new(
+            search_x,
+            pill.bounds().y(),
+            search_w,
+            pill.bounds().height(),
+        );
         let content_top = pill.bounds().bottom().saturating_add(12);
         TopBarGeometry::new(Some(pill), search_bar, content_top, false)
     }

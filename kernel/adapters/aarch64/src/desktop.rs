@@ -3,15 +3,17 @@
 //! scanout) and `virtio-keyboard-device` (`1× CapsLock` + `WASD` semantic input) via composable
 //! Elegant Objects decorators.
 
-use badger_abi::TaskStatus;
+use badger_abi::{CapSlot, ChannelHandle, TaskStatus};
 use badger_compositor::{
     ChromeState, ClampedListNav, DesktopCommand, DesktopCompositor, DesktopControls,
-    DesktopLayoutMetrics, DesktopScene, DesktopTheme, FullscreenAwareNav, InputEvent,
-    IntentOverlayState, NavDirection, NavFocus, NavState, NavStep, PixelChecksum, PointerControls,
-    PowerAction, PowerModalControls, PowerModalState, RailAwareNav, RailPeek, RailViewState, Rect,
-    RegionRingNav, SearchVisibility, SliceFramebuffer, SplitAwareNav, StandardControls,
-    StatusPillAction, StatusTelemetry, ThemeMode, VerticalDirection, VerticalStep,
-    WrappingListNav, DEFAULT_RAIL_PEEK_MS,
+    DesktopLayoutMetrics, DesktopScene, DesktopTheme, FullscreenAwareNav, GateChrome, GateControls,
+    GateFocus, GateGeometry, GatePointerControls, GatePowerMenuControls, GatePowerMenuState,
+    GatePowerOption, InputEvent, IntentOverlayState, NavDirection, NavFocus, NavState, NavStep,
+    PixelChecksum, PointerControls, PowerAction, PowerModalControls, PowerModalState, RailAwareNav,
+    RailPeek, RailViewState, RealmGateCommand, RealmGateCompositor, RealmGateScene,
+    RealmGateStatus, Rect, RegionRingNav, SearchVisibility, SliceFramebuffer, SplitAwareNav,
+    StandardControls, StandardGateControls, StatusPillAction, StatusTelemetry, ThemeMode,
+    VerticalDirection, VerticalStep, WrappingListNav, DEFAULT_RAIL_PEEK_MS,
 };
 use badger_core::{
     Console, FkMachinePower, Kernel, LiveKernel, MachinePower, PowerTransition, Scribe,
@@ -22,6 +24,11 @@ use badger_intent::{
     IntentEngine, IntentKind, IntentResolver, OpenTaskRef, OpenTaskSwitchResolver, QuickAction,
     ResolvedAction,
 };
+use badger_privacy::{
+    AuditedConsole, AuthFault, LockoutConsole, OperatorConsole, RingAuditLog, SecureAttentionKey,
+    SessionAuthority, UserId, UserSession,
+};
+use badger_storage::{QuotaLimit, RealmId};
 use badger_virtio::{LinearOffsetTranslator, VirtioDeviceKind, VirtioMmioTransport};
 use badger_virtio_gpu::{
     AuditedDisplay, ClippedDisplay, CountedDisplay, DisplayGeometry, GpuDisplay, GpuFault,
@@ -242,28 +249,42 @@ impl<'a> ProposalExecution<'a> {
     }
 }
 
-/// Encapsulated Trusted-Path Power & Session modal controller delegating terminal power
-/// transitions directly to a hardware-blind [`MachinePower`] contract.
-struct PowerSession<P> {
-    state: PowerModalState,
-    machine: P,
+/// Typed outcome emitted by [`DesktopSession`] so the outer [`GatedDesktop`] can handle
+/// residue-free session teardown (`LogOut`) and hardware [`MachinePower`] transitions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DesktopOutcome {
+    Unchanged,
+    Changed,
+    LogOut,
+    Power(PowerTransition),
 }
 
-impl<P> PowerSession<P> {
-    const fn from_parts(state: PowerModalState, machine: P) -> Self {
-        Self { state, machine }
+impl DesktopOutcome {
+    const fn from_changed(changed: bool) -> Self {
+        if changed {
+            Self::Changed
+        } else {
+            Self::Unchanged
+        }
+    }
+}
+
+/// Encapsulated Trusted-Path Power & Session modal state machine.
+struct PowerModal {
+    state: PowerModalState,
+}
+
+impl PowerModal {
+    const fn from_state(state: PowerModalState) -> Self {
+        Self { state }
     }
 
-    const fn closed(machine: P) -> Self {
-        Self::from_parts(PowerModalState::Closed, machine)
+    const fn closed() -> Self {
+        Self::from_state(PowerModalState::Closed)
     }
 
     const fn state(&self) -> PowerModalState {
         self.state
-    }
-
-    const fn machine(&self) -> &P {
-        &self.machine
     }
 
     fn open(&mut self) -> bool {
@@ -283,27 +304,313 @@ impl<P> PowerSession<P> {
         self.state = PowerModalState::Closed;
         was_open
     }
-}
 
-impl<P: MachinePower> PowerSession<P> {
-    fn confirm(&mut self, workspace: &mut Workspace) -> Option<PowerAction> {
+    fn confirm(&mut self) -> Option<PowerAction> {
         let action = self.state.selected_action()?;
-        self.execute(action, workspace);
+        self.state = PowerModalState::Closed;
         Some(action)
     }
 
-    fn execute(&mut self, action: PowerAction, workspace: &mut Workspace) {
+    fn close(&mut self) {
         self.state = PowerModalState::Closed;
-        match action {
-            PowerAction::Cancel => {}
-            PowerAction::LogOut => while workspace.close_focused().is_some() {},
-            PowerAction::Restart => {
-                let _ = self.machine.transition(PowerTransition::Restart);
+    }
+}
+
+/// Encapsulated fixed-capacity passphrase buffer that zeroizes its memory on clear and [`Drop`].
+struct PassphraseBuffer {
+    bytes: [u8; 64],
+    len: usize,
+}
+
+impl PassphraseBuffer {
+    const fn empty() -> Self {
+        Self {
+            bytes: [0; 64],
+            len: 0,
+        }
+    }
+
+    const fn len(&self) -> usize {
+        self.len
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+
+    fn push_ascii(&mut self, ch: char) -> bool {
+        if ch.is_ascii() && !ch.is_ascii_control() && self.len < self.bytes.len() {
+            self.bytes[self.len] = ch as u8;
+            self.len += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn pop(&mut self) -> bool {
+        if self.len > 0 {
+            self.len -= 1;
+            self.bytes[self.len] = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn zeroize(&mut self) {
+        self.bytes.fill(0);
+        self.len = 0;
+    }
+}
+
+impl Drop for PassphraseBuffer {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+/// Immutable descriptor binding a user account to its display label and session IPC channel.
+#[derive(Clone, Copy)]
+struct DesktopAccount {
+    user_id: UserId,
+    label: &'static str,
+    channel: ChannelHandle,
+}
+
+impl DesktopAccount {
+    const fn new(user_id: UserId, label: &'static str, channel: ChannelHandle) -> Self {
+        Self {
+            user_id,
+            label,
+            channel,
+        }
+    }
+
+    fn mario() -> Self {
+        Self::new(
+            UserId::new(2).expect("mario user id"),
+            "MARIO",
+            ChannelHandle::new(CapSlot::new(1)),
+        )
+    }
+}
+
+/// Typed outcome produced when applying an [`InputEvent`] to [`RealmGate`].
+enum GateOutcome {
+    Unchanged,
+    Changed,
+    Unlocked(UserSession),
+    Power(PowerTransition),
+}
+
+/// Encapsulated Sign-In / Realm Gate state held while no user session is active: zero
+/// workspace, zero applications, and zero ambient capabilities exist in this state (strictly 5
+/// cohesive attributes).
+struct RealmGate {
+    account: DesktopAccount,
+    passphrase: PassphraseBuffer,
+    status: RealmGateStatus,
+    chrome: GateChrome,
+    theme: ThemeMode,
+}
+
+impl RealmGate {
+    const fn from_parts(
+        account: DesktopAccount,
+        passphrase: PassphraseBuffer,
+        status: RealmGateStatus,
+        chrome: GateChrome,
+        theme: ThemeMode,
+    ) -> Self {
+        Self {
+            account,
+            passphrase,
+            status,
+            chrome,
+            theme,
+        }
+    }
+
+    const fn ready(account: DesktopAccount, theme: ThemeMode) -> Self {
+        Self::from_parts(
+            account,
+            PassphraseBuffer::empty(),
+            RealmGateStatus::Ready,
+            GateChrome::new(GateFocus::Passphrase, GatePowerMenuState::Closed),
+            theme,
+        )
+    }
+
+    const fn status(&self) -> RealmGateStatus {
+        self.status
+    }
+
+    fn apply<A: SessionAuthority>(&mut self, event: InputEvent, authority: &mut A) -> GateOutcome {
+        let screen = Rect::new(0, 0, DESKTOP_WIDTH, DESKTOP_HEIGHT);
+        let menu = self.chrome.power_menu();
+        let controls = GatePointerControls::new(
+            GatePowerMenuControls::new(StandardGateControls::new(), menu),
+            GateGeometry::compute(screen),
+            menu,
+        );
+        let Some(command) = controls.command(self.chrome.focus(), event) else {
+            return GateOutcome::Unchanged;
+        };
+        match command {
+            RealmGateCommand::TypeChar(ch) => {
+                if self.passphrase.push_ascii(ch) {
+                    if self.status == RealmGateStatus::Rejected {
+                        self.status = RealmGateStatus::Ready;
+                    }
+                    GateOutcome::Changed
+                } else {
+                    GateOutcome::Unchanged
+                }
             }
-            PowerAction::ShutDown => {
-                let _ = self.machine.transition(PowerTransition::PowerOff);
+            RealmGateCommand::Backspace => {
+                if self.passphrase.pop() {
+                    GateOutcome::Changed
+                } else {
+                    GateOutcome::Unchanged
+                }
+            }
+            RealmGateCommand::Clear => {
+                let had_input = self.passphrase.len() > 0;
+                self.passphrase.zeroize();
+                let reset_status = self.status == RealmGateStatus::Rejected;
+                if reset_status {
+                    self.status = RealmGateStatus::Ready;
+                }
+                if had_input || reset_status {
+                    GateOutcome::Changed
+                } else {
+                    GateOutcome::Unchanged
+                }
+            }
+            RealmGateCommand::CycleFocus => self.update_chrome(self.chrome.next_focus()),
+            RealmGateCommand::ToggleRegion => self.update_chrome(self.chrome.toggle_region()),
+            RealmGateCommand::FocusPassphrase => self.update_chrome(self.chrome.focus_passphrase()),
+            RealmGateCommand::OpenPowerMenu => self.update_chrome(self.chrome.open_power_menu()),
+            RealmGateCommand::StepPowerMenu(direction) => {
+                self.update_chrome(self.chrome.step_power_menu(direction))
+            }
+            RealmGateCommand::DismissPowerMenu => {
+                self.update_chrome(self.chrome.close_power_menu())
+            }
+            RealmGateCommand::ConfirmPowerMenu => {
+                let Some(option) = self.chrome.power_menu().selected_option() else {
+                    return GateOutcome::Unchanged;
+                };
+                self.resolve_power_option(option)
+            }
+            RealmGateCommand::SelectPowerOption(option) => self.resolve_power_option(option),
+            RealmGateCommand::Submit => self.submit(authority),
+        }
+    }
+
+    fn update_chrome(&mut self, next: GateChrome) -> GateOutcome {
+        let changed = next != self.chrome;
+        self.chrome = next;
+        if changed {
+            GateOutcome::Changed
+        } else {
+            GateOutcome::Unchanged
+        }
+    }
+
+    fn submit<A: SessionAuthority>(&mut self, authority: &mut A) -> GateOutcome {
+        let outcome = authority.login_user(
+            self.account.user_id,
+            self.passphrase.as_bytes(),
+            self.account.channel,
+        );
+        self.passphrase.zeroize();
+        match outcome {
+            Ok(session) => GateOutcome::Unlocked(session),
+            Err(AuthFault::AuthenticationLocked { .. }) => {
+                self.status = RealmGateStatus::LockedOut;
+                GateOutcome::Changed
+            }
+            Err(_) => {
+                self.status = RealmGateStatus::Rejected;
+                GateOutcome::Changed
             }
         }
+    }
+
+    fn resolve_power_option(&mut self, option: GatePowerOption) -> GateOutcome {
+        self.chrome = self.chrome.close_power_menu();
+        match option {
+            GatePowerOption::Cancel => GateOutcome::Changed,
+            GatePowerOption::Restart => GateOutcome::Power(PowerTransition::Restart),
+            GatePowerOption::ShutDown => GateOutcome::Power(PowerTransition::PowerOff),
+        }
+    }
+}
+
+impl RenderableFrame for RealmGate {
+    #[inline(never)]
+    fn render_into(&self, fb: &mut DesktopFramebuffer) -> Option<Rect> {
+        let scene = RealmGateScene::from_parts(
+            self.account.label,
+            self.passphrase.len(),
+            self.status,
+            self.chrome,
+            DesktopTheme::for_mode(self.theme),
+        );
+        let mut surface = SliceFramebuffer::new(&mut fb.pixels, DESKTOP_WIDTH, DESKTOP_HEIGHT)
+            .expect("desktop framebuffer dimensions valid");
+        RealmGateCompositor::new()
+            .render(&scene, &mut surface)
+            .dirty()
+    }
+}
+
+/// Composed Trusted-Path [`SessionAuthority`] decorator stack: lockout protection wrapping
+/// audit logging wrapping the `sudo`-free multi-user [`OperatorConsole`].
+type LiveSessionAuthority = LockoutConsole<AuditedConsole<OperatorConsole<2, 2>, RingAuditLog<8>>>;
+
+/// Pre-provisioned multi-user desktop [`LiveSessionAuthority`] (Owner + Mario) consuming itself
+/// into the composed `LockoutConsole -> AuditedConsole -> OperatorConsole` decorator stack.
+struct ProvisionedAuthority {
+    authority_seed: u64,
+}
+
+impl ProvisionedAuthority {
+    const fn new(authority_seed: u64) -> Self {
+        Self { authority_seed }
+    }
+
+    #[inline(never)]
+    fn into_authority(self) -> LiveSessionAuthority {
+        let owner_user = UserId::new(1).expect("owner user id");
+        let owner_realm = RealmId::new(1).expect("owner realm id");
+        let mario_user = UserId::new(2).expect("mario user id");
+        let mario_realm = RealmId::new(2).expect("mario realm id");
+        let mut op = OperatorConsole::<2, 2>::bootstrap(
+            self.authority_seed,
+            owner_user,
+            owner_realm,
+            b"owner-pass",
+            QuotaLimit::new(16384, 32),
+        )
+        .expect("bootstrap operator console");
+        let mut sak = SecureAttentionKey::new(self.authority_seed);
+        let admin = op
+            .enter_operator_console(sak.press(), b"owner-pass")
+            .expect("enter operator console");
+        op.create_user(
+            &admin,
+            mario_user,
+            mario_realm,
+            b"password",
+            QuotaLimit::new(16384, 32),
+        )
+        .expect("create mario");
+        op.exit_operator_console(admin)
+            .expect("exit operator console");
+        LockoutConsole::new(AuditedConsole::new(op, RingAuditLog::<8>::new()), 3)
     }
 }
 
@@ -428,10 +735,6 @@ impl IntentSurface {
         self.bar.set_visibility(visibility);
     }
 
-    fn close_and_clear(&mut self) {
-        self.bar.close_and_clear();
-    }
-
     fn push_ascii(&mut self, ch: char) -> bool {
         self.bar.push_ascii(ch)
     }
@@ -481,22 +784,22 @@ impl IntentSurface {
 /// Hardware-blind desktop session combining unmodified `badger-workspace`, `badger-intent`,
 /// and `badger-compositor` under Badger OS's uniform `1× CapsLock` + `WASD` navigation model
 /// (strictly 5 cohesive attributes).
-struct DesktopSession<P> {
+struct DesktopSession {
     workspace: Workspace,
     theme: ThemeMode,
     nav: NavCursor,
     intent: IntentSurface,
-    power: PowerSession<P>,
+    power: PowerModal,
 }
 
-impl<P> DesktopSession<P> {
+impl DesktopSession {
     /// Code-free primary constructor.
     const fn new(
         workspace: Workspace,
         theme: ThemeMode,
         nav: NavCursor,
         intent: IntentSurface,
-        power: PowerSession<P>,
+        power: PowerModal,
     ) -> Self {
         Self {
             workspace,
@@ -507,8 +810,8 @@ impl<P> DesktopSession<P> {
         }
     }
 
-    /// Secondary constructor seeding a Calm Light workspace with live background tasks.
-    fn seeded(power: P) -> Self {
+    /// Secondary constructor seeding a Calm Light workspace with live background tasks at `focus`.
+    fn seeded_with_focus(focus: NavFocus) -> Self {
         let mut workspace = Workspace::new();
         let _ = workspace.open_task(
             TaskKind::Spreadsheet,
@@ -535,14 +838,23 @@ impl<P> DesktopSession<P> {
         Self::new(
             workspace,
             ThemeMode::Light,
-            NavCursor::new(NavFocus::Typing, 0, rail_peek),
+            NavCursor::new(focus, 0, rail_peek),
             IntentSurface::new(IntentEngine::new(), IntentBar::closed()),
-            PowerSession::closed(power),
+            PowerModal::closed(),
         )
+    }
+
+    /// Secondary constructor seeding a Calm Light workspace in `Typing` focus for boot self-tests.
+    fn seeded() -> Self {
+        Self::seeded_with_focus(NavFocus::Typing)
     }
 
     fn observe_peek(&mut self, now_ms: u64) -> bool {
         self.nav.observe_peek(&self.workspace, now_ms)
+    }
+
+    const fn theme(&self) -> ThemeMode {
+        self.theme
     }
 
     const fn nav_focus(&self) -> NavFocus {
@@ -557,36 +869,7 @@ impl<P> DesktopSession<P> {
         self.workspace.layout()
     }
 
-    const fn power_machine(&self) -> &P {
-        self.power.machine()
-    }
-
-    #[inline(never)]
-    fn render_into(&self, fb: &mut DesktopFramebuffer) -> Option<Rect> {
-        let telemetry = StatusTelemetry::new("10:00", "WED 09 DEC", true, 100);
-        let scene = DesktopScene::new(
-            &self.workspace,
-            self.intent.overlay_state(&self.workspace),
-            ChromeState::new(
-                self.nav.focus(),
-                telemetry,
-                self.nav.view_state(),
-                self.power.state(),
-            )
-            .with_pill_action(self.nav.pill_action()),
-            DesktopTheme::for_mode(self.theme),
-            None,
-        );
-        let mut surface = SliceFramebuffer::new(&mut fb.pixels, DESKTOP_WIDTH, DESKTOP_HEIGHT)
-            .expect("desktop framebuffer dimensions valid");
-        DesktopCompositor::new()
-            .render(&scene, &mut surface)
-            .dirty()
-    }
-}
-
-impl<P: MachinePower> DesktopSession<P> {
-    fn apply(&mut self, event: InputEvent) -> bool {
+    fn apply(&mut self, event: InputEvent) -> DesktopOutcome {
         let metrics = DesktopLayoutMetrics::compute(DESKTOP_WIDTH, DESKTOP_HEIGHT, &self.workspace);
         let controls = PointerControls::new(
             PowerModalControls::new(
@@ -598,12 +881,12 @@ impl<P: MachinePower> DesktopSession<P> {
             self.intent.is_open(),
         );
         let Some(command) = controls.command(self.nav.focus(), event) else {
-            return false;
+            return DesktopOutcome::Unchanged;
         };
         self.execute(command)
     }
 
-    fn execute(&mut self, command: DesktopCommand) -> bool {
+    fn execute(&mut self, command: DesktopCommand) -> DesktopOutcome {
         match command {
             DesktopCommand::ToggleNavMode => {
                 let next = if self.nav.focus().is_nav_mode() {
@@ -614,17 +897,25 @@ impl<P: MachinePower> DesktopSession<P> {
                     NavFocus::NavApp
                 };
                 self.nav.set_focus(next);
-                true
+                DesktopOutcome::Changed
             }
-            DesktopCommand::StepRegion(direction) => self.step_horizontal(direction),
+            DesktopCommand::StepRegion(direction) => {
+                DesktopOutcome::from_changed(self.step_horizontal(direction))
+            }
             DesktopCommand::StepTaskRail(direction) => {
-                self.nav.step_rail(&self.workspace, direction)
+                DesktopOutcome::from_changed(self.nav.step_rail(&self.workspace, direction))
             }
-            DesktopCommand::OpenPickedTask => self.focus_task_at(self.nav.rail_selected()),
-            DesktopCommand::ClosePickedTask => self.close_task_at(self.nav.rail_selected()),
-            DesktopCommand::CloseFocusedTask => self.close_focused_task(),
+            DesktopCommand::OpenPickedTask => {
+                DesktopOutcome::from_changed(self.focus_task_at(self.nav.rail_selected()))
+            }
+            DesktopCommand::ClosePickedTask => {
+                DesktopOutcome::from_changed(self.close_task_at(self.nav.rail_selected()))
+            }
+            DesktopCommand::CloseFocusedTask => {
+                DesktopOutcome::from_changed(self.close_focused_task())
+            }
             DesktopCommand::StepProposal(direction) => {
-                self.intent.step_selection(&self.workspace, direction)
+                DesktopOutcome::from_changed(self.intent.step_selection(&self.workspace, direction))
             }
             DesktopCommand::OpenSearch => {
                 if self.nav.focus().is_nav_mode() {
@@ -633,48 +924,55 @@ impl<P: MachinePower> DesktopSession<P> {
                 } else {
                     self.intent.open_fresh();
                 }
-                true
+                DesktopOutcome::Changed
             }
-            DesktopCommand::TypeSearchChar(ch) => self.intent.push_ascii(ch),
-            DesktopCommand::BackspaceSearch => self.intent.pop(),
+            DesktopCommand::TypeSearchChar(ch) => {
+                DesktopOutcome::from_changed(self.intent.push_ascii(ch))
+            }
+            DesktopCommand::BackspaceSearch => DesktopOutcome::from_changed(self.intent.pop()),
             DesktopCommand::ConfirmSearch => {
                 self.intent.confirm(&mut self.workspace, &mut self.theme);
                 self.nav.sync_rail(&self.workspace);
                 self.nav.set_focus(NavFocus::NavApp);
+                DesktopOutcome::Changed
+            }
+            DesktopCommand::Dismiss => DesktopOutcome::from_changed(if self.intent.is_open() {
+                self.intent.set_visibility(SearchVisibility::Closed);
+                self.nav.set_focus(NavFocus::Typing);
                 true
-            }
-            DesktopCommand::Dismiss => {
-                if self.intent.is_open() {
-                    self.intent.set_visibility(SearchVisibility::Closed);
-                    self.nav.set_focus(NavFocus::Typing);
-                    true
-                } else if self.workspace.is_fullscreen() {
-                    let _ = self.workspace.toggle_fullscreen();
-                    true
-                } else {
-                    false
-                }
-            }
+            } else if self.workspace.is_fullscreen() {
+                let _ = self.workspace.toggle_fullscreen();
+                true
+            } else {
+                false
+            }),
             DesktopCommand::ToggleFullscreen => {
-                if self.workspace.toggle_fullscreen().is_ok() {
+                let changed = if self.workspace.toggle_fullscreen().is_ok() {
                     if self.workspace.is_fullscreen() && self.nav.focus() == NavFocus::NavStatus {
                         self.nav.set_focus(NavFocus::NavApp);
                     }
                     true
                 } else {
                     false
-                }
+                };
+                DesktopOutcome::from_changed(changed)
             }
-            DesktopCommand::ToggleSplit => self.workspace.toggle_split().is_ok(),
+            DesktopCommand::ToggleSplit => {
+                DesktopOutcome::from_changed(self.workspace.toggle_split().is_ok())
+            }
             DesktopCommand::CycleRailMode => {
                 let next = self.workspace.toggle_rail();
                 if next == RailMode::Hidden && self.nav.focus() == NavFocus::NavTasks {
                     self.nav.set_focus(NavFocus::NavApp);
                 }
-                true
+                DesktopOutcome::Changed
             }
-            DesktopCommand::JumpAttention => self.workspace.jump_next_attention().is_some(),
-            DesktopCommand::JumpTaskIndex(idx) => self.focus_task_at(idx),
+            DesktopCommand::JumpAttention => {
+                DesktopOutcome::from_changed(self.workspace.jump_next_attention().is_some())
+            }
+            DesktopCommand::JumpTaskIndex(idx) => {
+                DesktopOutcome::from_changed(self.focus_task_at(idx))
+            }
             DesktopCommand::FocusTaskRail => {
                 if self.workspace.rail_mode() == RailMode::Hidden {
                     self.workspace.set_rail_mode(RailMode::Expanded);
@@ -682,35 +980,51 @@ impl<P: MachinePower> DesktopSession<P> {
                 self.nav.set_focus(NavFocus::NavTasks);
                 self.nav.sync_rail(&self.workspace);
                 self.intent.set_visibility(SearchVisibility::Closed);
-                true
+                DesktopOutcome::Changed
             }
             DesktopCommand::FocusApp => {
                 self.nav.set_focus(NavFocus::NavApp);
                 self.intent.set_visibility(SearchVisibility::Closed);
-                true
+                DesktopOutcome::Changed
             }
-            DesktopCommand::OpenSettings => self.open_settings_app(),
-            DesktopCommand::StepStatusPill(direction) => self.nav.step_pill(direction),
+            DesktopCommand::OpenSettings => DesktopOutcome::from_changed(self.open_settings_app()),
+            DesktopCommand::StepStatusPill(direction) => {
+                DesktopOutcome::from_changed(self.nav.step_pill(direction))
+            }
             DesktopCommand::ConfirmStatusPill => self.execute(self.nav.pill_action().command()),
             DesktopCommand::OpenPowerModal => {
                 self.intent.set_visibility(SearchVisibility::Closed);
-                self.power.open()
+                DesktopOutcome::from_changed(self.power.open())
             }
-            DesktopCommand::StepPowerModal(direction) => self.power.step(direction),
+            DesktopCommand::StepPowerModal(direction) => {
+                DesktopOutcome::from_changed(self.power.step(direction))
+            }
             DesktopCommand::ConfirmPowerModal => {
-                let Some(action) = self.power.confirm(&mut self.workspace) else {
-                    return false;
+                let Some(action) = self.power.confirm() else {
+                    return DesktopOutcome::Unchanged;
                 };
-                self.after_power_action(action);
-                true
+                self.resolve_power_action(action)
             }
-            DesktopCommand::DismissPowerModal => self.power.dismiss(),
+            DesktopCommand::DismissPowerModal => DesktopOutcome::from_changed(self.power.dismiss()),
             DesktopCommand::SelectPowerAction(action) => {
-                self.power.execute(action, &mut self.workspace);
-                self.after_power_action(action);
-                true
+                self.power.close();
+                self.resolve_power_action(action)
             }
-            DesktopCommand::ResizeFocused { dw, dh } => self.workspace.resize_focused(dw, dh),
+            DesktopCommand::ResizeFocused { dw, dh } => {
+                DesktopOutcome::from_changed(self.workspace.resize_focused(dw, dh))
+            }
+        }
+    }
+
+    fn resolve_power_action(&mut self, action: PowerAction) -> DesktopOutcome {
+        match action {
+            PowerAction::Cancel => DesktopOutcome::Changed,
+            PowerAction::LogOut => {
+                while self.workspace.close_focused().is_some() {}
+                DesktopOutcome::LogOut
+            }
+            PowerAction::Restart => DesktopOutcome::Power(PowerTransition::Restart),
+            PowerAction::ShutDown => DesktopOutcome::Power(PowerTransition::PowerOff),
         }
     }
 
@@ -739,14 +1053,6 @@ impl<P: MachinePower> DesktopSession<P> {
             self.intent.set_visibility(SearchVisibility::Closed);
         }
         opened
-    }
-
-    fn after_power_action(&mut self, action: PowerAction) {
-        if action == PowerAction::LogOut {
-            self.nav.set_rail_selected(0);
-            self.nav.set_focus(NavFocus::Typing);
-            self.intent.close_and_clear();
-        }
     }
 
     fn step_horizontal(&mut self, direction: NavDirection) -> bool {
@@ -823,10 +1129,185 @@ impl<P: MachinePower> DesktopSession<P> {
     }
 }
 
-/// Minimal 1-method contract presenting a [`DesktopSession`] onto a scanout display.
+impl RenderableFrame for DesktopSession {
+    #[inline(never)]
+    fn render_into(&self, fb: &mut DesktopFramebuffer) -> Option<Rect> {
+        let telemetry = StatusTelemetry::new("10:00", "WED 09 DEC", true, 100);
+        let scene = DesktopScene::new(
+            &self.workspace,
+            self.intent.overlay_state(&self.workspace),
+            ChromeState::new(
+                self.nav.focus(),
+                telemetry,
+                self.nav.view_state(),
+                self.power.state(),
+            )
+            .with_pill_action(self.nav.pill_action()),
+            DesktopTheme::for_mode(self.theme),
+            None,
+        );
+        let mut surface = SliceFramebuffer::new(&mut fb.pixels, DESKTOP_WIDTH, DESKTOP_HEIGHT)
+            .expect("desktop framebuffer dimensions valid");
+        DesktopCompositor::new()
+            .render(&scene, &mut surface)
+            .dirty()
+    }
+}
+
+/// Typestate lifecycle of the desktop runtime: either locked behind the Trusted-Path
+/// [`RealmGate`] (zero workspace, zero apps, zero session capability) or actively holding a
+/// linear [`UserSession`] paired with a [`DesktopSession`].
+#[allow(clippy::large_enum_variant)]
+enum SessionPhase {
+    Locked(RealmGate),
+    Active {
+        user_session: UserSession,
+        desktop: DesktopSession,
+    },
+}
+
+/// Encapsulated desktop runtime gating [`DesktopSession`] behind [`SessionPhase`]
+/// (`Active` ↔ `RealmGate`), consuming linear [`UserSession`] tokens via [`SessionAuthority`],
+/// and delegating hardware power transitions to [`MachinePower`] (strictly 4 cohesive attributes).
+struct GatedDesktop<P, A> {
+    phase: SessionPhase,
+    authority: A,
+    power: P,
+    account: DesktopAccount,
+}
+
+impl<P, A> GatedDesktop<P, A> {
+    const fn from_parts(
+        phase: SessionPhase,
+        authority: A,
+        power: P,
+        account: DesktopAccount,
+    ) -> Self {
+        Self {
+            phase,
+            authority,
+            power,
+            account,
+        }
+    }
+
+    const fn is_locked(&self) -> bool {
+        matches!(self.phase, SessionPhase::Locked(_))
+    }
+
+    const fn gate_status(&self) -> Option<RealmGateStatus> {
+        match &self.phase {
+            SessionPhase::Locked(gate) => Some(gate.status()),
+            SessionPhase::Active { .. } => None,
+        }
+    }
+
+    const fn active_desktop(&self) -> Option<&DesktopSession> {
+        match &self.phase {
+            SessionPhase::Active { desktop, .. } => Some(desktop),
+            SessionPhase::Locked(_) => None,
+        }
+    }
+
+    const fn power_machine(&self) -> &P {
+        &self.power
+    }
+
+    fn observe_peek(&mut self, now_ms: u64) -> bool {
+        match &mut self.phase {
+            SessionPhase::Active { desktop, .. } => desktop.observe_peek(now_ms),
+            SessionPhase::Locked(_) => false,
+        }
+    }
+}
+
+impl<P: MachinePower, A: SessionAuthority> GatedDesktop<P, A> {
+    /// Secondary constructor authenticating `account` through `authority` into a fresh active
+    /// desktop session.
+    fn bootstrap_active(
+        power: P,
+        mut authority: A,
+        account: DesktopAccount,
+        passphrase: &[u8],
+    ) -> Self {
+        let user_session = authority
+            .login_user(account.user_id, passphrase, account.channel)
+            .expect("initial desktop user login");
+        Self::from_parts(
+            SessionPhase::Active {
+                user_session,
+                desktop: DesktopSession::seeded(),
+            },
+            authority,
+            power,
+            account,
+        )
+    }
+
+    fn apply(&mut self, event: InputEvent) -> bool {
+        match &mut self.phase {
+            SessionPhase::Locked(gate) => match gate.apply(event, &mut self.authority) {
+                GateOutcome::Unchanged => false,
+                GateOutcome::Changed => true,
+                GateOutcome::Power(transition) => {
+                    let _ = self.power.transition(transition);
+                    true
+                }
+                GateOutcome::Unlocked(user_session) => {
+                    self.phase = SessionPhase::Active {
+                        user_session,
+                        desktop: DesktopSession::seeded_with_focus(NavFocus::NavApp),
+                    };
+                    true
+                }
+            },
+            SessionPhase::Active { desktop, .. } => match desktop.apply(event) {
+                DesktopOutcome::Unchanged => false,
+                DesktopOutcome::Changed => true,
+                DesktopOutcome::Power(transition) => {
+                    let _ = self.power.transition(transition);
+                    true
+                }
+                DesktopOutcome::LogOut => {
+                    let theme = desktop.theme();
+                    let previous = core::mem::replace(
+                        &mut self.phase,
+                        SessionPhase::Locked(RealmGate::ready(self.account, theme)),
+                    );
+                    if let SessionPhase::Active {
+                        user_session,
+                        desktop: _,
+                    } = previous
+                    {
+                        let _ = self.authority.logout_user(user_session);
+                    }
+                    true
+                }
+            },
+        }
+    }
+}
+
+impl<P, A> RenderableFrame for GatedDesktop<P, A> {
+    #[inline(never)]
+    fn render_into(&self, fb: &mut DesktopFramebuffer) -> Option<Rect> {
+        match &self.phase {
+            SessionPhase::Locked(gate) => gate.render_into(fb),
+            SessionPhase::Active { desktop, .. } => desktop.render_into(fb),
+        }
+    }
+}
+
+/// Minimal 1-method contract rendering a desktop or Realm Gate state into the scanout framebuffer.
+trait RenderableFrame {
+    /// Paints this frame into `fb` and returns the minimal dirty rectangle written.
+    fn render_into(&self, fb: &mut DesktopFramebuffer) -> Option<Rect>;
+}
+
+/// Minimal 1-method contract presenting any [`RenderableFrame`] onto a scanout display.
 trait DesktopPresenter {
-    /// Renders `session` and flushes the resulting dirty rectangle to the display.
-    fn present<P>(&mut self, session: &DesktopSession<P>) -> Result<Option<Rect>, GpuFault>;
+    /// Renders `frame` and flushes the resulting dirty rectangle to the display.
+    fn present<R: RenderableFrame>(&mut self, frame: &R) -> Result<Option<Rect>, GpuFault>;
 }
 
 /// Minimal 1-method contract exposing read-only ARGB8888 scanout pixels for verification decorators.
@@ -858,8 +1339,8 @@ impl PixelSnapshot for LiveDesktopPresenter {
 }
 
 impl DesktopPresenter for LiveDesktopPresenter {
-    fn present<P>(&mut self, session: &DesktopSession<P>) -> Result<Option<Rect>, GpuFault> {
-        let dirty = session.render_into(self.fb);
+    fn present<R: RenderableFrame>(&mut self, frame: &R) -> Result<Option<Rect>, GpuFault> {
+        let dirty = frame.render_into(self.fb);
         if let Some(rect) = dirty {
             self.gpu.flush_rect(rect)?;
         }
@@ -900,15 +1381,15 @@ impl<P> ChecksummedPresenter<P> {
 }
 
 impl<P: DesktopPresenter + PixelSnapshot> DesktopPresenter for ChecksummedPresenter<P> {
-    fn present<M>(&mut self, session: &DesktopSession<M>) -> Result<Option<Rect>, GpuFault> {
-        let dirty = self.origin.present(session)?;
+    fn present<R: RenderableFrame>(&mut self, frame: &R) -> Result<Option<Rect>, GpuFault> {
+        let dirty = self.origin.present(frame)?;
         self.last_checksum = Some(PixelChecksum::new(self.origin.pixels()).value());
         Ok(dirty)
     }
 }
 
 /// Scripted boot-time `1× CapsLock` + `WASD` + Split self-test exercising the identical
-/// evdev decorator stack against a live [`DesktopSession`].
+/// evdev decorator stack against a live [`GatedDesktop`].
 struct NavSelfTest;
 
 impl NavSelfTest {
@@ -916,7 +1397,7 @@ impl NavSelfTest {
         Self
     }
 
-    fn verify<P: MachinePower>(&self, session: &mut DesktopSession<P>) {
+    fn verify<P: MachinePower, A: SessionAuthority>(&self, gated: &mut GatedDesktop<P, A>) {
         let mut scripted = FkRawEventSource::<16>::new();
         assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_CAPSLOCK)));
         assert!(scripted.push(RawInputEvent::key_repeat(evdev::KEY_CAPSLOCK)));
@@ -944,9 +1425,12 @@ impl NavSelfTest {
         let mut step = 0usize;
         while let Ok(Some(ev)) = source.poll_event() {
             assert!(
-                session.apply(ev),
+                gated.apply(ev),
                 "expected navigation event to mutate desktop"
             );
+            let session = gated
+                .active_desktop()
+                .expect("desktop must remain active during nav self-test");
             step += 1;
             match step {
                 2 => assert_eq!(session.layout().active_split_slot(), Some(SplitSlot::Left)),
@@ -974,6 +1458,9 @@ impl NavSelfTest {
                 _ => {}
             }
         }
+        let session = gated
+            .active_desktop()
+            .expect("desktop must remain active after nav self-test");
         assert_eq!(source.inner().events(), 11);
         assert_eq!(source.inner().capslock_toggles(), 1);
         assert_eq!(session.nav_focus(), NavFocus::NavTasks);
@@ -988,8 +1475,10 @@ impl NavSelfTest {
     }
 }
 
-/// Scripted boot-time Power modal self-test verifying that `Cancel`, `Restart`, and `Shut Down`
-/// invoke the injected [`MachinePower`] contract without halting the host during verification.
+/// Scripted boot-time Power modal & Trusted-Path `RealmGate` self-test verifying `Cancel`,
+/// real `LogOut` (consuming [`UserSession`] via [`SessionAuthority::logout_user`], locking into
+/// [`RealmGate`], rejecting invalid passphrases, and re-authenticating via `login_user`),
+/// `Restart`, and `Shut Down`.
 struct PowerSelfTest;
 
 impl PowerSelfTest {
@@ -998,21 +1487,86 @@ impl PowerSelfTest {
     }
 
     fn verify(&self) {
-        let mut session = DesktopSession::seeded(FkMachinePower::new());
+        let mut session = GatedDesktop::bootstrap_active(
+            FkMachinePower::new(),
+            ProvisionedAuthority::new(0xBADC_0FFE_E000_0001).into_authority(),
+            DesktopAccount::mario(),
+            b"password",
+        );
         // Enter nav mode -> Status Pill -> Power -> Modal -> Cancel (no transition).
         assert!(session.apply(InputEvent::CapsLockToggle));
         assert!(session.apply(InputEvent::AltChar('a')));
         assert!(session.apply(InputEvent::AltChar('a')));
-        assert_eq!(session.nav_focus(), NavFocus::NavStatus);
+        assert_eq!(
+            session.active_desktop().map(DesktopSession::nav_focus),
+            Some(NavFocus::NavStatus)
+        );
         assert!(session.apply(InputEvent::KeyChar('d')));
         assert!(session.apply(InputEvent::Enter));
         assert!(session.apply(InputEvent::KeyChar('s')));
         assert!(session.apply(InputEvent::KeyChar('s')));
         assert!(session.apply(InputEvent::KeyChar('s')));
         assert!(session.apply(InputEvent::Enter));
+        assert!(!session.is_locked());
         assert_eq!(session.power_machine().count(), 0);
 
-        // Re-open Power modal -> Restart -> PowerTransition::Restart.
+        // Re-open Power modal -> Log Out (first entry) -> consumes UserSession & enters RealmGate.
+        assert!(session.apply(InputEvent::Enter));
+        assert!(session.apply(InputEvent::Enter));
+        assert!(session.is_locked());
+        assert_eq!(session.gate_status(), Some(RealmGateStatus::Ready));
+        assert_eq!(session.power_machine().count(), 0);
+
+        // Desktop-only shortcuts must be ignored while locked behind Sign-In gate.
+        assert!(!session.apply(InputEvent::CapsLockToggle));
+        assert!(!session.apply(InputEvent::CtrlChar('d')));
+        assert!(session.is_locked());
+
+        // Wrong passphrase must be rejected by SessionAuthority without unlocking.
+        for ch in "wrong".chars() {
+            assert!(session.apply(InputEvent::KeyChar(ch)));
+        }
+        assert!(session.apply(InputEvent::Enter));
+        assert!(session.is_locked());
+        assert_eq!(session.gate_status(), Some(RealmGateStatus::Rejected));
+
+        // OS-wide Alt+A switches straight to the top-left POWER pill -> Restart & Shut Down.
+        assert!(session.apply(InputEvent::AltChar('a')));
+        assert!(session.apply(InputEvent::Enter));
+        assert!(session.apply(InputEvent::Enter));
+        assert_eq!(
+            session.power_machine().last_transition(),
+            Some(PowerTransition::Restart)
+        );
+        assert!(session.apply(InputEvent::Enter));
+        assert!(session.apply(InputEvent::KeyChar('s')));
+        assert!(session.apply(InputEvent::Enter));
+        assert_eq!(
+            session.power_machine().last_transition(),
+            Some(PowerTransition::PowerOff)
+        );
+        assert_eq!(session.power_machine().count(), 2);
+        // Alt+D switches cleanly back to the Sign-In card password box.
+        assert!(session.apply(InputEvent::AltChar('d')));
+
+        // Correct passphrase + Tab to SIGN IN button + Enter re-authenticates into a fresh desktop
+        // ready for immediate keyboard navigation (NavFocus::NavApp).
+        for ch in "password".chars() {
+            assert!(session.apply(InputEvent::KeyChar(ch)));
+        }
+        assert!(session.apply(InputEvent::Tab));
+        assert!(session.apply(InputEvent::Enter));
+        assert!(!session.is_locked());
+        assert_eq!(session.gate_status(), None);
+        assert_eq!(
+            session.active_desktop().map(DesktopSession::nav_focus),
+            Some(NavFocus::NavApp)
+        );
+
+        // Immediately after sign-in, Alt+A navigates directly to Status Pill without CapsLock.
+        assert!(session.apply(InputEvent::AltChar('a')));
+        assert!(session.apply(InputEvent::AltChar('a')));
+        assert!(session.apply(InputEvent::KeyChar('d')));
         assert!(session.apply(InputEvent::Enter));
         assert!(session.apply(InputEvent::KeyChar('s')));
         assert!(session.apply(InputEvent::Enter));
@@ -1020,7 +1574,7 @@ impl PowerSelfTest {
             session.power_machine().last_transition(),
             Some(PowerTransition::Restart)
         );
-        assert_eq!(session.power_machine().count(), 1);
+        assert_eq!(session.power_machine().count(), 3);
 
         // Re-open Power modal -> Shut Down -> PowerTransition::PowerOff.
         assert!(session.apply(InputEvent::Enter));
@@ -1031,7 +1585,7 @@ impl PowerSelfTest {
             session.power_machine().last_transition(),
             Some(PowerTransition::PowerOff)
         );
-        assert_eq!(session.power_machine().count(), 2);
+        assert_eq!(session.power_machine().count(), 4);
     }
 }
 
@@ -1039,7 +1593,7 @@ impl PowerSelfTest {
 struct ActiveDesktop<P> {
     presenter: LiveDesktopPresenter,
     input: LiveInput,
-    session: DesktopSession<P>,
+    session: GatedDesktop<P, LiveSessionAuthority>,
     elapsed_ms: u64,
 }
 
@@ -1120,7 +1674,12 @@ impl<P: MachinePower> QemuDesktop<P> {
         let mut verified = ChecksummedPresenter::new(LiveDesktopPresenter::new(fb, gpu));
 
         // 1. Render initial Calm Light desktop and flush dirty rect to live QEMU VirtIO-GPU.
-        let mut session = DesktopSession::seeded(self.power);
+        let mut session = GatedDesktop::bootstrap_active(
+            self.power,
+            ProvisionedAuthority::new(0xBADC_0FFE_E000_0000).into_authority(),
+            DesktopAccount::mario(),
+            b"password",
+        );
         let dirty_1 = verified
             .present(&session)
             .expect("VirtIO-GPU initial dirty-rect scanout failed");

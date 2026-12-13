@@ -24,19 +24,46 @@ impl WifiGlyph {
 impl Drawable for WifiGlyph {
     fn draw<F: Framebuffer>(&self, fb: &mut F) {
         let cx = self.rect.x().saturating_add(self.rect.width() / 2);
-        let top = self.rect.y().saturating_add(self.rect.height().saturating_sub(9) / 2);
+        let top = self
+            .rect
+            .y()
+            .saturating_add(self.rect.height().saturating_sub(9) / 2);
         // Outer arc
         fb.fill_rect(Rect::new(cx.saturating_sub(3), top, 7, 1), self.ink);
-        fb.fill_rect(Rect::new(cx.saturating_sub(5), top.saturating_add(1), 2, 1), self.ink);
-        fb.fill_rect(Rect::new(cx.saturating_add(4), top.saturating_add(1), 2, 1), self.ink);
-        fb.fill_rect(Rect::new(cx.saturating_sub(6), top.saturating_add(2), 1, 1), self.ink);
-        fb.fill_rect(Rect::new(cx.saturating_add(6), top.saturating_add(2), 1, 1), self.ink);
+        fb.fill_rect(
+            Rect::new(cx.saturating_sub(5), top.saturating_add(1), 2, 1),
+            self.ink,
+        );
+        fb.fill_rect(
+            Rect::new(cx.saturating_add(4), top.saturating_add(1), 2, 1),
+            self.ink,
+        );
+        fb.fill_rect(
+            Rect::new(cx.saturating_sub(6), top.saturating_add(2), 1, 1),
+            self.ink,
+        );
+        fb.fill_rect(
+            Rect::new(cx.saturating_add(6), top.saturating_add(2), 1, 1),
+            self.ink,
+        );
         // Middle arc
-        fb.fill_rect(Rect::new(cx.saturating_sub(2), top.saturating_add(3), 5, 1), self.ink);
-        fb.fill_rect(Rect::new(cx.saturating_sub(4), top.saturating_add(4), 2, 1), self.ink);
-        fb.fill_rect(Rect::new(cx.saturating_add(3), top.saturating_add(4), 2, 1), self.ink);
+        fb.fill_rect(
+            Rect::new(cx.saturating_sub(2), top.saturating_add(3), 5, 1),
+            self.ink,
+        );
+        fb.fill_rect(
+            Rect::new(cx.saturating_sub(4), top.saturating_add(4), 2, 1),
+            self.ink,
+        );
+        fb.fill_rect(
+            Rect::new(cx.saturating_add(3), top.saturating_add(4), 2, 1),
+            self.ink,
+        );
         // Signal origin dot
-        fb.fill_rect(Rect::new(cx.saturating_sub(1), top.saturating_add(6), 3, 2), self.ink);
+        fb.fill_rect(
+            Rect::new(cx.saturating_sub(1), top.saturating_add(6), 3, 2),
+            self.ink,
+        );
     }
 }
 
@@ -64,16 +91,28 @@ impl BatteryGlyph {
 impl Drawable for BatteryGlyph {
     fn draw<F: Framebuffer>(&self, fb: &mut F) {
         let x = self.rect.x();
-        let y = self.rect.y().saturating_add(self.rect.height().saturating_sub(10) / 2);
+        let y = self
+            .rect
+            .y()
+            .saturating_add(self.rect.height().saturating_sub(10) / 2);
         let body_w = 15u32;
         let body_h = 10u32;
         // Battery body outline
         fb.fill_rect(Rect::new(x, y, body_w, 1), self.outline);
-        fb.fill_rect(Rect::new(x, y.saturating_add(body_h - 1), body_w, 1), self.outline);
+        fb.fill_rect(
+            Rect::new(x, y.saturating_add(body_h - 1), body_w, 1),
+            self.outline,
+        );
         fb.fill_rect(Rect::new(x, y, 1, body_h), self.outline);
-        fb.fill_rect(Rect::new(x.saturating_add(body_w - 1), y, 1, body_h), self.outline);
+        fb.fill_rect(
+            Rect::new(x.saturating_add(body_w - 1), y, 1, body_h),
+            self.outline,
+        );
         // Positive terminal nub on the right
-        fb.fill_rect(Rect::new(x.saturating_add(body_w), y.saturating_add(3), 2, 4), self.outline);
+        fb.fill_rect(
+            Rect::new(x.saturating_add(body_w), y.saturating_add(3), 2, 4),
+            self.outline,
+        );
         // Proportional charge fill bar (inner 11x6 area)
         let pct = u32::from(self.percent.min(100));
         let inner_w = 11u32;
@@ -148,14 +187,14 @@ impl Drawable for SettingsGearGlyph {
 
 /// Immutable [`Drawable`] glyph rendering a crisp pixel-art Power symbol (`⏻`) centered in `rect`.
 #[derive(Clone, Copy)]
-struct PowerGlyph {
+pub(super) struct PowerGlyph {
     rect: Rect,
     ink: Color,
     cutout: Color,
 }
 
 impl PowerGlyph {
-    const fn new(rect: Rect, ink: Color, cutout: Color) -> Self {
+    pub(super) const fn new(rect: Rect, ink: Color, cutout: Color) -> Self {
         Self { rect, ink, cutout }
     }
 }
@@ -249,7 +288,9 @@ impl Drawable for PillTelemetryCluster<'_> {
         } else {
             self.theme.text_soft
         };
-        let icon_y = pill.y().saturating_add(pill.height().saturating_sub(12) / 2);
+        let icon_y = pill
+            .y()
+            .saturating_add(pill.height().saturating_sub(12) / 2);
         let has_actions =
             self.geom.settings_button().is_some() && self.geom.power_button().is_some();
         let (wifi_x, bat_x) = if has_actions {

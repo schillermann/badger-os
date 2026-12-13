@@ -486,7 +486,10 @@ fn write_http_bytes(stream: &mut TcpStream, status: &str, content_type: &str, bo
     let _ = stream.flush();
 }
 
-fn render_compositor_rgba(shell: &DesktopShell<FkWebSearchBroker>, rail_peek_percent: u8) -> Vec<u8> {
+fn render_compositor_rgba(
+    shell: &DesktopShell<FkWebSearchBroker>,
+    rail_peek_percent: u8,
+) -> Vec<u8> {
     let pixel_count = (COMPOSITOR_WIDTH as usize) * (COMPOSITOR_HEIGHT as usize);
     let mut argb = vec![0u32; pixel_count];
     if let Ok(mut fb) = SliceFramebuffer::new(&mut argb, COMPOSITOR_WIDTH, COMPOSITOR_HEIGHT) {

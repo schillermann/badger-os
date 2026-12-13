@@ -1293,15 +1293,9 @@ mod tests {
         assert!(!ws.resize_focused(-5, 0));
 
         // Explicit set_task_size for mouse drag resize.
-        assert_eq!(
-            ws.set_task_size(t1, AppSize::clamped(72, 64)),
-            Ok(true)
-        );
+        assert_eq!(ws.set_task_size(t1, AppSize::clamped(72, 64)), Ok(true));
         assert_eq!(ws.task(t1).unwrap().size(), AppSize::clamped(72, 64));
-        assert_eq!(
-            ws.set_task_size(t1, AppSize::clamped(72, 64)),
-            Ok(false)
-        );
+        assert_eq!(ws.set_task_size(t1, AppSize::clamped(72, 64)), Ok(false));
 
         // Fullscreen ignores incremental resize.
         ws.toggle_fullscreen().unwrap();

@@ -6,9 +6,7 @@ use badger_abi::TaskStatus;
 use badger_workspace::{SplitSlot, TaskEntry, WorkspaceLayout};
 
 use super::RenderLayer;
-use crate::font::{
-    BitmapFont, FilledDisc, ProgressDots, RoundedBox, RoundedOutline,
-};
+use crate::font::{BitmapFont, FilledDisc, ProgressDots, RoundedBox, RoundedOutline};
 use crate::scene::{DesktopLayoutMetrics, DesktopScene, NavFocus, RESIZE_GRIP_SIZE};
 use crate::surface::{ClippedFramebuffer, Color, Drawable, Framebuffer, Rect};
 use crate::theme::DesktopTheme;

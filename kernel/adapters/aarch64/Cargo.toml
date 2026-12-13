@@ -10,6 +10,8 @@ default = ["profile-desktop"]
 profile-desktop = [
     "dep:badger-compositor",
     "dep:badger-intent",
+    "dep:badger-privacy",
+    "dep:badger-storage",
     "dep:badger-virtio-gpu",
     "dep:badger-virtio-input",
     "dep:badger-workspace",
