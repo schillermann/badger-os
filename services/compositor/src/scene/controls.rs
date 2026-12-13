@@ -18,6 +18,8 @@ pub enum InputEvent {
     KeyChar(char),
     /// Character pressed while `Ctrl` is held (e.g. `Ctrl+W/A/S/D` app resize).
     CtrlChar(char),
+    /// Character pressed while `Alt` is held (e.g. `Alt+A`/`Alt+D` desktop region switching).
+    AltChar(char),
     /// Uniform `CapsLock` navigation mode toggle.
     CapsLockToggle,
     /// Enter / Confirm.
@@ -45,7 +47,7 @@ pub enum InputEvent {
 pub enum DesktopCommand {
     /// Toggle `CapsLock` Navigation / Command Mode.
     ToggleNavMode,
-    /// Step horizontally across desktop regions (`A`/`D`).
+    /// Step horizontally across desktop regions (`Alt+A`/`Alt+D`).
     StepRegion(NavDirection),
     /// Step vertically inside the Active Tasks rail (`W`/`S` or `ArrowUp`/`ArrowDown`).
     StepTaskRail(VerticalDirection),
@@ -143,7 +145,7 @@ impl DesktopControls for NullControls {
 }
 
 /// [`DesktopControls`] decorator decoding global navigation & mode-toggle bindings (`CapsLock`,
-/// `Escape`, `A`/`D`, `F`, `T`, `R`, `E`, `,`, `P`, `1`–`9`, and `Space` in Nav Mode).
+/// `Escape`, `Alt+A`/`Alt+D`, `F`, `T`, `R`, `E`, `,`, `P`, `1`–`9`, and `Space` in Nav Mode).
 #[derive(Clone, Copy, Debug)]
 pub struct GlobalNavControls<C> {
     origin: C,
@@ -163,9 +165,12 @@ impl<C: DesktopControls> DesktopControls for GlobalNavControls<C> {
             InputEvent::CapsLockToggle => Some(DesktopCommand::ToggleNavMode),
             InputEvent::Escape => Some(DesktopCommand::Dismiss),
             InputEvent::Tab if focus.is_nav_mode() => Some(DesktopCommand::FocusTaskRail),
-            InputEvent::KeyChar(ch) if focus.is_nav_mode() => match ch.to_ascii_lowercase() {
+            InputEvent::AltChar(ch) if focus.is_nav_mode() => match ch.to_ascii_lowercase() {
                 'a' => Some(DesktopCommand::StepRegion(NavDirection::Left)),
                 'd' => Some(DesktopCommand::StepRegion(NavDirection::Right)),
+                _ => self.origin.command(focus, event),
+            },
+            InputEvent::KeyChar(ch) if focus.is_nav_mode() => match ch.to_ascii_lowercase() {
                 'f' => Some(DesktopCommand::ToggleFullscreen),
                 't' => Some(DesktopCommand::ToggleSplit),
                 'r' => Some(DesktopCommand::CycleRailMode),
@@ -293,7 +298,7 @@ impl<C: DesktopControls> DesktopControls for AppControls<C> {
 }
 
 /// [`DesktopControls`] decorator decoding Status Pill bindings (`W`/`S`, `ArrowUp`/`ArrowDown`,
-/// `Enter`) when [`NavFocus::NavStatus`] is active (`A`/`D` delegate to [`GlobalNavControls`]
+/// `Enter`) when [`NavFocus::NavStatus`] is active (`Alt+A`/`Alt+D` delegate to [`GlobalNavControls`]
 /// for horizontal desktop region stepping).
 #[derive(Clone, Copy, Debug)]
 pub struct StatusPillControls<C> {

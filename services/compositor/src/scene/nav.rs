@@ -30,20 +30,20 @@ impl NavFocus {
     pub const fn hint_text(self) -> &'static str {
         match self {
             Self::Typing => "[CAPSLOCK] NAV MODE   [SPACE] SEARCH   [ESC] EXIT",
-            Self::NavStatus => "NAV STATUS  [W/S] PICK  [ENTER] OPEN  [A/D] REGION  [P] POWER",
-            Self::NavSearch => "NAV SEARCH  [W/S] PICK  [ENTER] RUN  [A/D] REGION  [1-9] TASK",
-            Self::NavApp => "NAV APP  [F] FULL  [T] SPLIT  [Q] CLOSE  [R] RAIL  [A/D] REGION",
-            Self::NavTasks => "NAV TASKS  [W/S] PICK  [ENTER] OPEN  [Q] CLOSE  [A/D] REGION",
+            Self::NavStatus => "NAV STATUS  [W/S] PICK  [ENTER] OPEN  [ALT+A/D] REGION  [P] POWER",
+            Self::NavSearch => "NAV SEARCH  [W/S] PICK  [ENTER] RUN  [ALT+A/D] REGION  [1-9] TASK",
+            Self::NavApp => "NAV APP  [F] FULL  [T] SPLIT  [Q] CLOSE  [R] RAIL  [ALT+A/D] REGION",
+            Self::NavTasks => "NAV TASKS  [W/S] PICK  [ENTER] OPEN  [Q] CLOSE  [ALT+A/D] REGION",
         }
     }
 }
 
-/// Horizontal navigation direction under `CapsLock` + `A`/`D`.
+/// Horizontal navigation direction under `CapsLock` + `Alt+A`/`Alt+D`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NavDirection {
-    /// Step left (`A`).
+    /// Step left (`Alt+A`).
     Left,
-    /// Step right (`D`).
+    /// Step right (`Alt+D`).
     Right,
 }
 
@@ -74,7 +74,7 @@ impl NavState {
     }
 }
 
-/// Minimal 1-method contract resolving a horizontal navigation step (`A`/`D`).
+/// Minimal 1-method contract resolving a horizontal navigation step (`Alt+A`/`Alt+D`).
 pub trait NavStep {
     /// Computes the next immutable [`NavState`] from `current` in `direction`.
     #[must_use]
@@ -110,7 +110,7 @@ impl NavStep for RegionRingNav {
 }
 
 /// [`NavStep`] decorator inserting the 2-Slot Split panes (`Left ↔ Right`) into the horizontal
-/// `A`/`D` navigation ring whenever `layout` is [`WorkspaceLayout::Split`].
+/// `Alt+A`/`Alt+D` navigation ring whenever `layout` is [`WorkspaceLayout::Split`].
 #[derive(Clone, Copy, Debug)]
 pub struct SplitAwareNav<N> {
     origin: N,

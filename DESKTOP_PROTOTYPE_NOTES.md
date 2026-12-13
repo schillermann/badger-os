@@ -41,8 +41,8 @@ Quick-resume guide to pick up work on the **Classic PC Intent-First Desktop** fr
       * **System Settings:** Live Light/Dark theme switch, Rail mode selector, Privacy & Network Tier overview.
     * **Unified `CapsLock` + Spatial `WASD` Navigation Mode:**
       * Single uniform toggle key **`CapsLock`** everywhere (Search, App, Active Tasks, Text Editors, Spreadsheets) — `Space` always stays free for typing.
-      * **`A` / `D`** cycles cleanly across desktop regions (`Search ↔ App ↔ Active Tasks`) in NAV mode.
-      * **`W` / `S` + `Enter`** navigates and triggers inside each region (suggestions in Search, buttons/scroll in App, tasks in Active Tasks Rail).
+      * **`Alt+A` / `Alt+D`** cycles cleanly across desktop regions (`Status ↔ Search ↔ App ↔ Active Tasks`) in NAV mode — including from inside editors.
+      * **`W` / `A` / `S` / `D` + `Enter`** navigates and triggers inside each region (2D cursor in editors/spreadsheets, suggestions in Search, buttons/scroll in App, tasks in Active Tasks Rail).
       * **`1`–`9`** corner index badges always sit cleanly in the **top-left corner** of each Active Task card (subtle normally, accent-blue in NAV mode) and jump directly to Task `#1`–`#9` from anywhere in NAV mode.
       * Selecting a task via `Enter` / `1`–`9` / click moves focus directly into the opened App (`NAV · App` or `NAV · Editor`) instead of leaving focus in the right-side rail.
 * **[`services/compositor/src/ui.rs`](services/compositor/src/ui.rs) — ADR-001 Declarative UI Trees:**
@@ -68,10 +68,10 @@ Open **`http://127.0.0.1:7878`** in a browser (custom port: `cargo run -p badger
 ### Keyboard Controls (Unified `CapsLock` + Spatial `WASD` Model)
 * **`CapsLock`** (uniform toggle everywhere — Search, App, Active Tasks, Text Editors, Spreadsheets) → **Navigation / Command Mode** (press `CapsLock` again to return to typing; `Space` always stays free for typing):
   * **Global in NAV Mode:**
-    * **`A` / `D`** — Switch region in a ring: **`Search` ↔ `App` ↔ `Active Tasks`**
+    * **`Alt+A` / `Alt+D`** — Switch region in a ring: **`Status` ↔ `Search` ↔ `App` ↔ `Active Tasks`**
     * **`1`–`9`** — Jump directly to open task `#1`–`#9` (top-left corner index in the Active Tasks Rail) and move focus into the app
   * **In Intent Search (`NAV · Search`):**
-    * **`W` / `S`** (or `↑` / `↓`) — Browse fuzzy-filtered suggestions (unnumbered)
+    * **`W` / `S`** (or `↑` / `↓`) — Browse fuzzy-filtered suggestions (unnumbered); **`A` / `D`** moves caret left/right
     * **`Enter`** — Run selected suggestion and move focus into the opened app
     * **`Esc`** — Close Search
   * **In Focused App (`NAV · App`):**
@@ -83,7 +83,7 @@ Open **`http://127.0.0.1:7878`** in a browser (custom port: `cargo run -p badger
     * **`F`**, **`T`**, **`E`**, **`R`**, **`Q`**, **`P`**, **`Space`** — Same 1-key desktop actions
   * **In Text Editors, Calculator & Spreadsheet Cells (`NAV · Editor`):**
     * **`W` / `A` / `S` / `D`** — 2D cursor (`↑` / `←` / `↓` / `→`) or editable table cell navigation without chords
-    * **`Tab`** — Jump focus directly to the Active Tasks Rail (`1`–`9` jumps directly to a task)
+    * **`Alt+A` / `Alt+D`** — Switch desktop region directly without leaving NAV mode; **`Tab`** jumps to the Active Tasks Rail (`1`–`9` jumps directly to a task)
 * **Classic Fallback Shortcuts:** `Alt+W/A/S/D`, `Alt+Space` / `Ctrl+K` (Search), `F11` / `Alt+F` (Fullscreen), `?` (Shortcuts overview).
 
 ### Run Tests & Policy Checks
@@ -100,7 +100,7 @@ cargo clippy --all-targets -- -D warnings
 1. **No LLM required:** Probabilistic scoring + curated DE/EN seeds + local online feedback loop covers single-step intents locally and deterministically (`< 10 ms`, zero `NetCap`).
 2. **Strict Network Split:** `badger-intent` is always `Offline`. External queries only cross `WebSearchBroker` (`Internet-Only`) on explicit user confirmation.
 3. **Calm Focus Model:** Single-Focus default + 1-key Edge-to-Edge Fullscreen (for content-dense apps) + 1-key 50/50 Split + Right-Side Live Task Status Rail.
-4. **Chord-Free Left-Hand `WASD` Keyboard Model:** Unified **`CapsLock`** Navigation / Command Mode + spatial `WASD` (`A`/`D` across regions `Search ↔ App ↔ Active Tasks`, `W`/`S` + `Enter` inside regions, 2D `WASD` in editors/tables, global `1`–`9` task jump) keeps `Space` free for typing, keeps the right hand free for the mouse, and stays 100% uniform across the OS and all apps via the trusted Compositor.
+4. **Chord-Free Left-Hand `WASD` + `Alt+A/D` Keyboard Model:** Unified **`CapsLock`** Navigation / Command Mode + spatial `WASD` (2D navigation inside apps, editors, spreadsheets, and lists) + **`Alt+A`/`Alt+D`** across desktop regions (`Status ↔ Search ↔ App ↔ Active Tasks`, including from inside editors) + global `1`–`9` task jump keeps `Space` free for typing, keeps the right hand free for the mouse, and stays 100% uniform across the OS and all apps via the trusted Compositor.
 5. **Hardware-Blind Graphics Path:** UI state, layout, and pixel rendering live in `no_std` crates behind an abstract `Framebuffer` (`&mut [u32]` ARGB8888) + `InputEvent` interface. Simulate first on host, then plug into QEMU (`virtio-gpu` + `virtio-input`) or Raspberry Pi HDMI without changing UI code.
 
 ---

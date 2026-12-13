@@ -922,10 +922,12 @@ impl NavSelfTest {
         assert!(scripted.push(RawInputEvent::key_repeat(evdev::KEY_CAPSLOCK)));
         assert!(scripted.push(RawInputEvent::key_release(evdev::KEY_CAPSLOCK)));
         assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_T)));
+        assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_LEFTALT)));
         assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_D)));
         assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_A)));
         assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_D)));
         assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_D)));
+        assert!(scripted.push(RawInputEvent::key_release(evdev::KEY_LEFTALT)));
         assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_S)));
         assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_S)));
         assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_W)));
@@ -999,8 +1001,8 @@ impl PowerSelfTest {
         let mut session = DesktopSession::seeded(FkMachinePower::new());
         // Enter nav mode -> Status Pill -> Power -> Modal -> Cancel (no transition).
         assert!(session.apply(InputEvent::CapsLockToggle));
-        assert!(session.apply(InputEvent::KeyChar('a')));
-        assert!(session.apply(InputEvent::KeyChar('a')));
+        assert!(session.apply(InputEvent::AltChar('a')));
+        assert!(session.apply(InputEvent::AltChar('a')));
         assert_eq!(session.nav_focus(), NavFocus::NavStatus);
         assert!(session.apply(InputEvent::KeyChar('s')));
         assert!(session.apply(InputEvent::Enter));

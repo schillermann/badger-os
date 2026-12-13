@@ -193,23 +193,37 @@ Because this status is structured and OS-native:
 
 ## 6. Keyboard-First & Left-Hand `WASD` Interaction Model
 
-Badger OS is designed so users can operate the entire desktop and every application **without chorded finger acrobatics**, keeping left-hand navigation (`W A S D`) natural alongside a right-hand mouse, while standard arrow keys (`↑ ↓ ← →`) always work in parallel for beginners:
+Badger OS is designed so users can operate the entire desktop and every application **without chorded finger acrobatics**, keeping left-hand navigation (`W A S D`) natural alongside a right-hand mouse, while standard arrow keys (`↑ ↓ ← →`) always work in parallel for beginners.
 
-### 6.1 One-Shot Command Mode (No Chords Required)
+### 6.1 Two-Layer Shortcut Architecture (System Grammar vs. App Zone)
+To prevent muscle-memory collisions (*negative transfer*) when switching between different applications while still giving each app room for its own specialized workflows, keyboard controls are strictly separated into two layers:
+
+1. **Layer 1 — Reserved System & Navigation Grammar (100% Uniform Across the OS):**
+   * Owned and enforced by the trusted **Compositor** so basic movement and orientation feel identical in every app.
+   * Covers: 2D navigation (`W A S D` → `↑ ← ↓ →`), Navigation Mode toggling (`CapsLock`), switching desktop regions (`Status ↔ Search ↔ App ↔ Active Tasks`), direct task switching (`1`–`9`), and universal actions (`Enter`, `Esc`, Undo/Copy/Paste).
+   * **Integrity Rule for `W A S D`:** The four navigation keys always stay together as an unbroken spatial cross without modifiers. Left/right movement is **never** split onto `Q`/`E` or gated behind a modifier.
+   * **Clean Separation of Region Switching:** Switching between desktop regions (`Status ↔ Search ↔ App ↔ Active Tasks`) uses **`Alt + A` / `Alt + D`** everywhere (including inside text editors and spreadsheets), keeping bare `A` and `D` unconditionally free for left/right navigation.
+2. **Layer 2 — App-Specific Shortcut Zone (Per-App Domain Actions):**
+   * Because applications fulfill fundamentally different tasks (e.g., text editing, image manipulation, spreadsheets, audio), every app receives its own dedicated shortcut space for domain-specific actions—either via unreserved keys in Navigation Mode or a uniform app Leader-Key / contextual action menu.
+   * Apps **cannot** override or fragment the reserved Layer 1 navigation grammar.
+   * *Deferred Scope:* Concrete app-level shortcut layouts and app-internal interaction schemes are intentionally left open for now and will be fleshed out when dedicated applications are developed.
+
+### 6.2 One-Shot Command Mode (No Chords Required)
 * Outside text inputs, tapping **`Space`** (or **`1× CapsLock`** on native Badger OS) enters a brief, visually clear **Command / Navigation Mode**:
+  * **`Alt + A` / `Alt + D`**: Switch desktop regions (`Status ↔ Search ↔ App ↔ Active Tasks`) cleanly without colliding with bare `W A S D`.
   * **`1`–`9`**: Jump directly to open task `#1`–`#9` (numbers appear directly on the right-side Status Rail cards).
-  * **`W` / `S`** (or `↑` / `↓`) + **`Enter`**: Browse open tasks in the right-side Status Rail.
+  * **`W` / `A` / `S` / `D`** (or `↑` / `←` / `↓` / `→`) + **`Enter`**: Navigate inside the active app, editor, search suggestions, or right-side Status Rail.
   * **`Space`**: Open/focus the Central Intent Surface.
   * **`F`**: Toggle edge-to-edge **Fullscreen** (`Esc` exits back to Single-Focus).
   * **`T`**: Toggle 50/50 **2-Slot Split** (*Teilen*).
   * **`E`**: Jump directly to the next **`Error`** or **`PendingInput`** task.
   * **`R`**: Cycle the right-side Status Rail (`Expanded` / `Compact` / `Hidden`).
-  * **`Q`**: Close the focused task.
+  * **`Q`**: Close the focused or selected task.
 * After a single desktop action key is pressed, Command Mode **automatically returns to normal input**—eliminating Vim-style mode errors.
 
-### 6.2 OS-Wide `WASD` Navigation (`1× CapsLock` Toggle)
+### 6.3 OS-Wide `WASD` Navigation (`1× CapsLock` Toggle)
 To keep navigation **100% uniform across every text editor, spreadsheet, search bar, and list** without apps needing custom modes, the trusted **Compositor** translates `W A S D` into standard navigation events (`↑ ← ↓ →`) whenever Navigation Mode is toggled on via **`1× CapsLock`**:
 * **Left hand:** `W` = `↑`, `A` = `←`, `S` = `↓`, `D` = `→` (right hand can stay comfortably on the mouse).
-* Pressing **`CapsLock`** again (or `Esc`) returns immediately to normal typing.
+* Pressing **`CapsLock`** again (or `Esc`) returns immediately to normal typing (future ergonomics refinement may also support hold-to-navigate quasi-mode on `CapsLock` or alternative layouts like home-row `ESDF` / two-handed `IJKL`).
 * Standard arrow keys (`↑ ↓ ← →`), `Tab`/`Shift+Tab`, `Enter`, and `Esc` always work in parallel alongside mouse and touch.
 * **Discoverable Hints:** Keycap hints (e.g., `[Enter]`, `[Esc]`, `[Space]`) appear subtly next to primary actions so beginners learn keyboard navigation naturally without memorizing shortcuts.

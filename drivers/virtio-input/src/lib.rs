@@ -103,12 +103,16 @@ pub mod evdev {
     pub const KEY_SLASH: u16 = 53;
     /// Right Shift.
     pub const KEY_RIGHTSHIFT: u16 = 54;
+    /// Left Alt.
+    pub const KEY_LEFTALT: u16 = 56;
     /// `KEY_SPACE`.
     pub const KEY_SPACE: u16 = 57;
     /// `KEY_CAPSLOCK` — Badger OS uniform 1× Navigation Mode toggle.
     pub const KEY_CAPSLOCK: u16 = 58;
     /// Right Control.
     pub const KEY_RIGHTCTRL: u16 = 97;
+    /// Right Alt.
+    pub const KEY_RIGHTALT: u16 = 100;
     /// Arrow keys.
     pub const KEY_UP: u16 = 103;
     pub const KEY_LEFT: u16 = 105;
@@ -658,27 +662,54 @@ impl DualModifier {
 struct ModifierKeys {
     shift: DualModifier,
     ctrl: DualModifier,
+    alt: DualModifier,
 }
 
 impl ModifierKeys {
-    const fn from_parts(shift: DualModifier, ctrl: DualModifier) -> Self {
-        Self { shift, ctrl }
+    const fn from_parts(shift: DualModifier, ctrl: DualModifier, alt: DualModifier) -> Self {
+        Self { shift, ctrl, alt }
     }
 
     const fn new() -> Self {
-        Self::from_parts(DualModifier::new(), DualModifier::new())
+        Self::from_parts(
+            DualModifier::new(),
+            DualModifier::new(),
+            DualModifier::new(),
+        )
     }
 
     const fn absorbed(self, code: u16, pressed: bool) -> Option<Self> {
         match code {
-            evdev::KEY_LEFTSHIFT => Some(Self::from_parts(self.shift.with_left(pressed), self.ctrl)),
-            evdev::KEY_RIGHTSHIFT => {
-                Some(Self::from_parts(self.shift.with_right(pressed), self.ctrl))
-            }
-            evdev::KEY_LEFTCTRL => Some(Self::from_parts(self.shift, self.ctrl.with_left(pressed))),
-            evdev::KEY_RIGHTCTRL => {
-                Some(Self::from_parts(self.shift, self.ctrl.with_right(pressed)))
-            }
+            evdev::KEY_LEFTSHIFT => Some(Self::from_parts(
+                self.shift.with_left(pressed),
+                self.ctrl,
+                self.alt,
+            )),
+            evdev::KEY_RIGHTSHIFT => Some(Self::from_parts(
+                self.shift.with_right(pressed),
+                self.ctrl,
+                self.alt,
+            )),
+            evdev::KEY_LEFTCTRL => Some(Self::from_parts(
+                self.shift,
+                self.ctrl.with_left(pressed),
+                self.alt,
+            )),
+            evdev::KEY_RIGHTCTRL => Some(Self::from_parts(
+                self.shift,
+                self.ctrl.with_right(pressed),
+                self.alt,
+            )),
+            evdev::KEY_LEFTALT => Some(Self::from_parts(
+                self.shift,
+                self.ctrl,
+                self.alt.with_left(pressed),
+            )),
+            evdev::KEY_RIGHTALT => Some(Self::from_parts(
+                self.shift,
+                self.ctrl,
+                self.alt.with_right(pressed),
+            )),
             _ => None,
         }
     }
@@ -689,6 +720,10 @@ impl ModifierKeys {
 
     const fn ctrl_active(self) -> bool {
         self.ctrl.is_active()
+    }
+
+    const fn alt_active(self) -> bool {
+        self.alt.is_active()
     }
 }
 
@@ -754,6 +789,12 @@ impl<R, K> EvdevInputSource<R, K> {
         self.modifiers.ctrl_active()
     }
 
+    /// Returns `true` if either Alt key is currently held.
+    #[must_use]
+    pub const fn alt_held(&self) -> bool {
+        self.modifiers.alt_active()
+    }
+
     /// Releases the inner raw event source.
     #[must_use]
     pub fn into_inner(self) -> R {
@@ -807,6 +848,9 @@ impl<R, K: Keymap> EvdevInputSource<R, K> {
             evdev::BTN_LEFT => Some(self.cursor.click()),
             other if self.modifiers.ctrl_active() => {
                 self.keymap.decode(other, false).map(InputEvent::CtrlChar)
+            }
+            other if self.modifiers.alt_active() => {
+                self.keymap.decode(other, false).map(InputEvent::AltChar)
             }
             other => self
                 .keymap
@@ -1095,6 +1139,24 @@ mod tests {
         assert_eq!(source.poll_event(), Ok(Some(InputEvent::CtrlChar('d'))));
         assert_eq!(source.poll_event(), Ok(Some(InputEvent::KeyChar('d'))));
         assert!(!source.ctrl_held());
+        assert_eq!(source.poll_event(), Ok(None));
+    }
+
+    #[test]
+    fn evdev_translates_alt_ad_into_alt_char_events() {
+        let mut raw = FkRawEventSource::<8>::new();
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_LEFTALT)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_A)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_D)));
+        assert!(raw.push(RawInputEvent::key_release(evdev::KEY_LEFTALT)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_A)));
+
+        let mut source = EvdevInputSource::new(raw, PointerBounds::new(640, 480));
+        assert_eq!(source.poll_event(), Ok(Some(InputEvent::AltChar('a'))));
+        assert!(source.alt_held());
+        assert_eq!(source.poll_event(), Ok(Some(InputEvent::AltChar('d'))));
+        assert_eq!(source.poll_event(), Ok(Some(InputEvent::KeyChar('a'))));
+        assert!(!source.alt_held());
         assert_eq!(source.poll_event(), Ok(None));
     }
 }

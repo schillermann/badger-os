@@ -675,12 +675,20 @@ mod tests {
             Some(DesktopCommand::ConfirmStatusPill)
         );
         assert_eq!(
-            controls.command(NavFocus::NavStatus, InputEvent::KeyChar('a')),
+            controls.command(NavFocus::NavStatus, InputEvent::AltChar('a')),
             Some(DesktopCommand::StepRegion(NavDirection::Left))
         );
         assert_eq!(
-            controls.command(NavFocus::NavStatus, InputEvent::KeyChar('d')),
+            controls.command(NavFocus::NavStatus, InputEvent::AltChar('d')),
             Some(DesktopCommand::StepRegion(NavDirection::Right))
+        );
+        assert_eq!(
+            controls.command(NavFocus::NavStatus, InputEvent::KeyChar('a')),
+            None
+        );
+        assert_eq!(
+            controls.command(NavFocus::NavStatus, InputEvent::KeyChar('d')),
+            None
         );
         assert_eq!(
             controls.command(NavFocus::NavStatus, InputEvent::ArrowLeft),
@@ -899,7 +907,7 @@ mod tests {
     }
 
     #[test]
-    fn standard_controls_decode_q_and_tab_by_active_nav_focus() {
+    fn standard_controls_decode_q_e_alt_ad_and_tab_by_active_nav_focus() {
         let closed = StandardControls::new(SearchVisibility::Closed);
         assert_eq!(
             closed.command(NavFocus::NavApp, InputEvent::KeyChar('q')),
@@ -908,6 +916,18 @@ mod tests {
         assert_eq!(
             closed.command(NavFocus::NavTasks, InputEvent::KeyChar('q')),
             Some(DesktopCommand::ClosePickedTask)
+        );
+        assert_eq!(
+            closed.command(NavFocus::NavTasks, InputEvent::KeyChar('e')),
+            Some(DesktopCommand::JumpAttention)
+        );
+        assert_eq!(
+            closed.command(NavFocus::NavApp, InputEvent::AltChar('a')),
+            Some(DesktopCommand::StepRegion(NavDirection::Left))
+        );
+        assert_eq!(
+            closed.command(NavFocus::NavApp, InputEvent::AltChar('d')),
+            Some(DesktopCommand::StepRegion(NavDirection::Right))
         );
         assert_eq!(
             closed.command(NavFocus::NavApp, InputEvent::Tab),
