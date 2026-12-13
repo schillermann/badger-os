@@ -201,8 +201,9 @@ impl DeviceProfile for DesktopDeviceProfile {
 
     fn matches_boot_transcript(&self, transcript: &str) -> bool {
         transcript.contains("Badger OS - AArch64 Desktop Profile")
+            && transcript.contains("[GFX  ] Self-test ok: VirtIO-GPU (")
             && transcript.contains(
-                "[GFX  ] Self-test ok: VirtIO-GPU (640x480, dirty-rect scanout, 2 flushes) & VirtIO-Input (1x CapsLock+WASD) verified\r\n",
+                ", dirty-rect scanout, 2 flushes) & VirtIO-Input (1x CapsLock+WASD) verified\r\n",
             )
             && !transcript.contains("Badger OS Interactive Shell")
     }

@@ -14,8 +14,8 @@ use crate::ui::{MediaSurfaceSource, UiFault, UiLayout, UiNode, UiTree, UI_TABLE_
 
 /// Height of the compositor-owned card header (title chrome).
 const CARD_HEADER_HEIGHT: u32 = 30;
-/// Bottom padding strip of the card body above the lower frame edge.
-const CARD_BODY_BOTTOM_INSET: u32 = 8;
+/// Bottom clearance below the card body so [`UiTreeLayer`] never clips [`ResizeGripCorner`].
+const CARD_BODY_BOTTOM_INSET: u32 = RESIZE_GRIP_SIZE;
 
 /// Base [`Drawable`] filling `rect` with a solid or alpha-blended `color`.
 #[derive(Clone, Copy, Debug)]
@@ -42,49 +42,60 @@ pub(super) struct SharpBordered<D> {
     origin: D,
     rect: Rect,
     color: Color,
+    thickness: u32,
 }
 
 impl<D> SharpBordered<D> {
-    pub(super) const fn new(origin: D, rect: Rect, color: Color) -> Self {
+    pub(super) const fn with_thickness(
+        origin: D,
+        rect: Rect,
+        color: Color,
+        thickness: u32,
+    ) -> Self {
         Self {
             origin,
             rect,
             color,
+            thickness,
         }
+    }
+
+    pub(super) const fn new(origin: D, rect: Rect, color: Color) -> Self {
+        Self::with_thickness(origin, rect, color, 1)
     }
 }
 
 impl<D: Drawable> Drawable for SharpBordered<D> {
     fn draw<F: Framebuffer>(&self, fb: &mut F) {
         self.origin.draw(fb);
-        if self.rect.is_empty() || self.color.alpha() == 0 {
+        if self.rect.is_empty() || self.color.alpha() == 0 || self.thickness == 0 {
             return;
         }
-        fb.fill_rect(
-            Rect::new(self.rect.x(), self.rect.y(), self.rect.width(), 1),
-            self.color,
-        );
-        if self.rect.height() > 1 {
-            fb.fill_rect(
-                Rect::new(
-                    self.rect.x(),
-                    self.rect.bottom().saturating_sub(1),
-                    self.rect.width(),
-                    1,
-                ),
-                self.color,
-            );
-        }
-        let side_h = self.rect.height().saturating_sub(2);
-        if side_h > 0 {
-            let side_y = self.rect.y().saturating_add(1);
-            fb.fill_rect(Rect::new(self.rect.x(), side_y, 1, side_h), self.color);
-            if self.rect.width() > 1 {
+        let mut ring = 0u32;
+        while ring < self.thickness {
+            let r = self.rect.inset(ring);
+            if r.is_empty() {
+                break;
+            }
+            fb.fill_rect(Rect::new(r.x(), r.y(), r.width(), 1), self.color);
+            if r.height() > 1 {
                 fb.fill_rect(
-                    Rect::new(self.rect.right().saturating_sub(1), side_y, 1, side_h),
+                    Rect::new(r.x(), r.bottom().saturating_sub(1), r.width(), 1),
                     self.color,
                 );
             }
+            let side_h = r.height().saturating_sub(2);
+            if side_h > 0 {
+                let side_y = r.y().saturating_add(1);
+                fb.fill_rect(Rect::new(r.x(), side_y, 1, side_h), self.color);
+                if r.width() > 1 {
+                    fb.fill_rect(
+                        Rect::new(r.right().saturating_sub(1), side_y, 1, side_h),
+                        self.color,
+                    );
+                }
+            }
+            ring += 1;
         }
     }
 }
@@ -121,6 +132,13 @@ impl CardFocus {
         }
     }
 
+    const fn border_width(self, theme: DesktopTheme) -> u32 {
+        match self {
+            Self::Focused => theme.text_scale.focus_ring_width(),
+            Self::Unfocused => 1,
+        }
+    }
+
     const fn grip_color(self, theme: DesktopTheme) -> Color {
         match self {
             Self::Focused => theme.accent,
@@ -149,21 +167,26 @@ impl Drawable for HomeCard {
 
         let mut clipped = ClippedFramebuffer::new(fb, self.rect.inset(4));
         let font = BitmapFont::new();
+        let body_scale = self.theme.text_scale.glyph_scale();
+        let head_scale = self.theme.text_scale.heading_scale();
         font.draw_text(
             &mut clipped,
             self.rect.x().saturating_add(18),
             self.rect.y().saturating_add(18),
             "BADGER OS",
             self.theme.text,
-            2,
+            head_scale,
         );
         font.draw_text(
             &mut clipped,
             self.rect.x().saturating_add(18),
-            self.rect.y().saturating_add(40),
+            self.rect
+                .y()
+                .saturating_add(26)
+                .saturating_add(7 * head_scale),
             "TYPE WHAT YOU WANT TO DO",
             self.theme.text_soft,
-            1,
+            body_scale,
         );
     }
 }
@@ -208,13 +231,18 @@ impl<D: Drawable> Drawable for TaskCardBody<'_, D> {
         );
 
         let font = BitmapFont::new();
+        let scale = self.theme.text_scale.glyph_scale();
+        let title_y = self
+            .rect
+            .y()
+            .saturating_add(header_h.saturating_sub(7 * scale) / 2);
         font.draw_text(
             &mut clipped,
             self.rect.x().saturating_add(12),
-            self.rect.y().saturating_add(11),
+            title_y,
             self.task.title(),
             self.theme.text,
-            1,
+            scale,
         );
 
         if !self.task.detail().is_empty() && self.rect.height() > header_h.saturating_add(24) {
@@ -224,7 +252,7 @@ impl<D: Drawable> Drawable for TaskCardBody<'_, D> {
                 header.bottom().saturating_add(14),
                 self.task.detail(),
                 self.theme.text_soft,
-                1,
+                scale,
             );
         }
 
@@ -285,22 +313,18 @@ impl<D: Drawable> Drawable for ResizeGripCorner<D> {
 /// via [`Drawable`] decorators.
 #[derive(Clone, Copy)]
 struct TaskCard<'a> {
-    inner: ResizeGripCorner<TaskCardBody<'a, SharpBordered<FilledBox>>>,
+    inner: ResizeGripCorner<SharpBordered<TaskCardBody<'a, FilledBox>>>,
 }
 
 impl<'a> TaskCard<'a> {
     const fn new(rect: Rect, task: &'a TaskEntry, theme: DesktopTheme, focus: CardFocus) -> Self {
         Self {
             inner: ResizeGripCorner::new(
-                TaskCardBody::new(
-                    SharpBordered::new(
-                        FilledBox::new(rect, theme.card_bg),
-                        rect,
-                        focus.border_color(theme),
-                    ),
+                SharpBordered::with_thickness(
+                    TaskCardBody::new(FilledBox::new(rect, theme.card_bg), rect, task, theme),
                     rect,
-                    task,
-                    theme,
+                    focus.border_color(theme),
+                    focus.border_width(theme),
                 ),
                 rect,
                 focus.grip_color(theme),
@@ -416,12 +440,14 @@ impl<'s> CardBody<'s> {
             _ => return None,
         };
         let header_h = CARD_HEADER_HEIGHT.min(card.height());
+        let side_inset = self.scene.theme().text_scale.focus_ring_width();
+        let bottom_inset = CARD_BODY_BOTTOM_INSET.max(side_inset);
         let body = Rect::new(
-            card.x().saturating_add(1),
+            card.x().saturating_add(side_inset),
             card.y().saturating_add(header_h),
-            card.width().saturating_sub(2),
+            card.width().saturating_sub(side_inset.saturating_mul(2)),
             card.height()
-                .saturating_sub(header_h.saturating_add(CARD_BODY_BOTTOM_INSET)),
+                .saturating_sub(header_h.saturating_add(bottom_inset)),
         );
         (!body.is_empty()).then_some(body)
     }
@@ -454,7 +480,9 @@ impl<'a> UiTreeCanvas<'a> {
 
 impl Drawable for UiTreeCanvas<'_> {
     fn draw<F: Framebuffer>(&self, fb: &mut F) {
-        let rects = UiLayout::new(self.tree, self.body).rects();
+        let scale = self.theme.text_scale.glyph_scale();
+        let head_scale = self.theme.text_scale.heading_scale();
+        let rects = UiLayout::with_scale(self.tree, self.body, self.theme.text_scale).rects();
         let font = BitmapFont::new();
         for (i, element) in self.tree.elements().enumerate() {
             let Some(r) = rects.get(i) else {
@@ -476,7 +504,7 @@ impl Drawable for UiTreeCanvas<'_> {
                         r.y().saturating_add(2),
                         text.as_str(),
                         self.theme.text,
-                        2,
+                        head_scale,
                     );
                 }
                 UiNode::Text(text) => match parent {
@@ -500,7 +528,7 @@ impl Drawable for UiTreeCanvas<'_> {
                             } else {
                                 self.theme.text_soft
                             },
-                            1,
+                            scale,
                         );
                     }
                     Some(UiNode::List(_)) => {
@@ -517,7 +545,7 @@ impl Drawable for UiTreeCanvas<'_> {
                             r.y().saturating_add(2),
                             text.as_str(),
                             self.theme.text_soft,
-                            1,
+                            scale,
                         );
                     }
                     _ => {
@@ -527,7 +555,7 @@ impl Drawable for UiTreeCanvas<'_> {
                             r.y().saturating_add(2),
                             text.as_str(),
                             self.theme.text_soft,
-                            1,
+                            scale,
                         );
                     }
                 },
@@ -539,7 +567,7 @@ impl Drawable for UiTreeCanvas<'_> {
                         r.y().saturating_add(7),
                         label.as_str(),
                         self.theme.accent,
-                        1,
+                        scale,
                     );
                 }
                 UiNode::Input { placeholder, .. } => {
@@ -551,7 +579,7 @@ impl Drawable for UiTreeCanvas<'_> {
                         r.y().saturating_add(8),
                         placeholder.as_str(),
                         self.theme.text_muted,
-                        1,
+                        scale,
                     );
                 }
                 UiNode::Progress { done, total } => {
@@ -572,7 +600,7 @@ impl Drawable for UiTreeCanvas<'_> {
                         r.y().saturating_add(2),
                         label.as_str(),
                         self.theme.text_muted,
-                        1,
+                        scale,
                     );
                 }
                 UiNode::Table { .. } => {

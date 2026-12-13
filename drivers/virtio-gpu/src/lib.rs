@@ -27,6 +27,8 @@ use badger_virtio::{
 pub const VIRTIO_GPU_CMD_GET_DISPLAY_INFO: u32 = 0x0100;
 /// VirtIO-GPU 2D command: create a 2D host resource (`VIRTIO_GPU_CMD_RESOURCE_CREATE_2D`).
 pub const VIRTIO_GPU_CMD_RESOURCE_CREATE_2D: u32 = 0x0101;
+/// VirtIO-GPU 2D command: destroy a 2D host resource (`VIRTIO_GPU_CMD_RESOURCE_UNREF`).
+pub const VIRTIO_GPU_CMD_RESOURCE_UNREF: u32 = 0x0102;
 /// VirtIO-GPU 2D command: bind a resource to a scanout (`VIRTIO_GPU_CMD_SET_SCANOUT`).
 pub const VIRTIO_GPU_CMD_SET_SCANOUT: u32 = 0x0103;
 /// VirtIO-GPU 2D command: flush a dirty rectangle to screen (`VIRTIO_GPU_CMD_RESOURCE_FLUSH`).
@@ -53,6 +55,12 @@ const CTRL_HDR_BYTES: usize = 24;
 const DISPLAY_INFO_RESP_BYTES: usize = 408;
 const MAX_CMD_BYTES: usize = 64;
 const DEFAULT_POLL_BUDGET: u32 = 2_000_000;
+/// VirtIO-GPU config space offset for pending host events (`events_read`, VirtIO 1.2 §5.7.4).
+const CONFIG_EVENTS_READ: usize = 0x00;
+/// VirtIO-GPU config space offset to clear handled host events (`events_clear`, VirtIO 1.2 §5.7.4).
+const CONFIG_EVENTS_CLEAR: usize = 0x04;
+/// VirtIO-GPU config event bit indicating a host display geometry change.
+const VIRTIO_GPU_EVENT_DISPLAY: u32 = 1 << 0;
 
 /// Immutable pixel dimensions of a 2D scanout display.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -143,6 +151,88 @@ impl DisplayGeometry {
     }
 }
 
+/// Polymorphic policy resolving the active scanout [`DisplayGeometry`] from the host-reported
+/// `VIRTIO_GPU_CMD_GET_DISPLAY_INFO` geometry and the backing framebuffer pixel capacity.
+pub trait ScanoutGeometryPolicy {
+    /// Chooses the scanout [`DisplayGeometry`] to activate within `buffer_pixels` available pixels.
+    fn choose(
+        &self,
+        host_preferred: Option<DisplayGeometry>,
+        buffer_pixels: usize,
+    ) -> Result<DisplayGeometry, GpuFault>;
+}
+
+/// [`ScanoutGeometryPolicy`] enforcing one caller-specified [`DisplayGeometry`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FixedGeometry {
+    geometry: DisplayGeometry,
+}
+
+impl FixedGeometry {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(geometry: DisplayGeometry) -> Self {
+        Self { geometry }
+    }
+
+    /// Configured target geometry.
+    #[must_use]
+    pub const fn geometry(self) -> DisplayGeometry {
+        self.geometry
+    }
+}
+
+impl ScanoutGeometryPolicy for FixedGeometry {
+    fn choose(
+        &self,
+        _host_preferred: Option<DisplayGeometry>,
+        _buffer_pixels: usize,
+    ) -> Result<DisplayGeometry, GpuFault> {
+        Ok(self.geometry)
+    }
+}
+
+/// [`ScanoutGeometryPolicy`] adopting the host-reported native display geometry from
+/// `VIRTIO_GPU_CMD_GET_DISPLAY_INFO` whenever it is valid and fits within the backing buffer,
+/// falling back to `fallback` otherwise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeGeometry {
+    fallback: DisplayGeometry,
+}
+
+impl NativeGeometry {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(fallback: DisplayGeometry) -> Self {
+        Self { fallback }
+    }
+
+    /// Fallback geometry used when no compatible host scanout is reported.
+    #[must_use]
+    pub const fn fallback(self) -> DisplayGeometry {
+        self.fallback
+    }
+}
+
+impl ScanoutGeometryPolicy for NativeGeometry {
+    fn choose(
+        &self,
+        host_preferred: Option<DisplayGeometry>,
+        buffer_pixels: usize,
+    ) -> Result<DisplayGeometry, GpuFault> {
+        if let Some(native) = host_preferred {
+            if !native.is_empty() && native.byte_len().is_some() {
+                if let Some(required) = native.pixel_count() {
+                    if required <= buffer_pixels {
+                        return Ok(native);
+                    }
+                }
+            }
+        }
+        Ok(self.fallback)
+    }
+}
+
 /// Typed failure raised by [`GpuDisplay`] initialization or dirty-rectangle scanout operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GpuFault {
@@ -216,6 +306,28 @@ impl<D: GpuDisplay + ?Sized> GpuDisplay for &mut D {
 
     fn flush_rect(&mut self, dirty: Rect) -> Result<(), GpuFault> {
         (**self).flush_rect(dirty)
+    }
+}
+
+/// Minimal 1-method contract for displays capable of servicing hardware display-change events
+/// through composable [`GpuDisplay`] decorators without breaking encapsulation.
+pub trait ResizableDisplay {
+    /// Services a pending display geometry event using `fallback` when the host reports no
+    /// compatible native scanout, returning the new [`DisplayGeometry`] if the scanout changed.
+    fn handle_resize(
+        &mut self,
+        fallback: DisplayGeometry,
+        framebuffer: &[u32],
+    ) -> Result<Option<DisplayGeometry>, GpuFault>;
+}
+
+impl<D: ResizableDisplay + ?Sized> ResizableDisplay for &mut D {
+    fn handle_resize(
+        &mut self,
+        fallback: DisplayGeometry,
+        framebuffer: &[u32],
+    ) -> Result<Option<DisplayGeometry>, GpuFault> {
+        (**self).handle_resize(fallback, framebuffer)
     }
 }
 
@@ -434,71 +546,43 @@ impl ScanoutBacking {
     }
 }
 
-/// Pure `#![forbid(unsafe_code)]` VirtIO 1.2 2D GPU scanout driver over an abstract
-/// [`MmioRegisterBus`], [`CacheCoherency`], and [`AddressMap`].
-pub struct VirtioGpu<'m, B, C, T> {
+/// Encapsulated VirtIO-GPU `controlq` transport channel (`transport`, `memory`, `cache`,
+/// `translator`) active prior to scanout binding so `GET_DISPLAY_INFO` can negotiate the native
+/// geometry before any backing resource is created.
+struct GpuControlChannel<'m, B, C, T> {
     transport: VirtioMmioTransport<B>,
     memory: &'m mut VirtioGpuMemory,
     cache: C,
     translator: T,
-    backing: ScanoutBacking,
-    host_preferred: Option<DisplayGeometry>,
 }
 
-impl<'m, B, C, T> VirtioGpu<'m, B, C, T> {
-    /// Primary code-free constructor from already-configured parts.
-    #[must_use]
+impl<'m, B, C, T> GpuControlChannel<'m, B, C, T> {
     const fn from_parts(
         transport: VirtioMmioTransport<B>,
         memory: &'m mut VirtioGpuMemory,
         cache: C,
         translator: T,
-        backing: ScanoutBacking,
-        host_preferred: Option<DisplayGeometry>,
     ) -> Self {
         Self {
             transport,
             memory,
             cache,
             translator,
-            backing,
-            host_preferred,
         }
     }
 
-    /// Host-reported preferred display geometry from `GET_DISPLAY_INFO`, if scanout 0 was enabled.
-    #[must_use]
-    pub const fn host_preferred_geometry(&self) -> Option<DisplayGeometry> {
-        self.host_preferred
-    }
-
-    /// Physical DMA address of the attached backing framebuffer.
-    #[must_use]
-    pub const fn framebuffer_phys(&self) -> u64 {
-        self.backing.phys()
-    }
-
-    /// Releases the underlying [`VirtioMmioTransport`].
-    #[must_use]
-    pub fn into_transport(self) -> VirtioMmioTransport<B> {
+    fn into_transport(self) -> VirtioMmioTransport<B> {
         self.transport
     }
 }
 
-impl<'m, B: MmioRegisterBus, C: CacheCoherency, T: AddressMap> VirtioGpu<'m, B, C, T> {
-    /// Probes, negotiates, creates a 2D scanout resource, attaches `framebuffer` as DMA backing,
-    /// and binds it to scanout 0.
-    pub fn initialize(
+impl<'m, B: MmioRegisterBus, C: CacheCoherency, T: AddressMap> GpuControlChannel<'m, B, C, T> {
+    fn open(
         mut transport: VirtioMmioTransport<B>,
         memory: &'m mut VirtioGpuMemory,
         cache: C,
         translator: T,
-        geometry: DisplayGeometry,
-        framebuffer: &[u32],
     ) -> Result<Self, GpuFault> {
-        let fb_phys = translator.virt_to_phys(framebuffer.as_ptr().cast::<u8>());
-        let backing = ScanoutBacking::validated(geometry, fb_phys, framebuffer.len())?;
-
         transport
             .negotiate_features(VirtioDeviceKind::Gpu, 0)
             .map_err(GpuFault::Transport)?;
@@ -511,13 +595,35 @@ impl<'m, B: MmioRegisterBus, C: CacheCoherency, T: AddressMap> VirtioGpu<'m, B, 
             .map_err(GpuFault::Transport)?;
         transport.finish_init();
 
-        let mut driver = Self::from_parts(transport, memory, cache, translator, backing, None);
+        Ok(Self::from_parts(transport, memory, cache, translator))
+    }
 
-        driver.host_preferred = driver.query_display_info()?;
-        driver.create_resource_2d()?;
-        driver.attach_backing()?;
-        driver.set_scanout()?;
-        Ok(driver)
+    fn virt_to_phys(&self, ptr: *const u8) -> u64 {
+        self.translator.virt_to_phys(ptr)
+    }
+
+    fn prepare_scanout_dma(&mut self, phys: u64, len: usize) -> Result<(), GpuFault> {
+        self.cache
+            .prepare(DmaAddress::new(phys), len, DmaDirection::ToDevice)
+            .map_err(|err| GpuFault::Transport(VirtioFault::Cache(err)))
+    }
+
+    fn cmd_bytes_mut(&mut self) -> &mut [u8] {
+        &mut self.memory.cmd.bytes
+    }
+
+    /// Acknowledges VirtIO MMIO interrupts and consumes a pending `VIRTIO_GPU_EVENT_DISPLAY`
+    /// configuration event (`events_read` / `events_clear`).
+    fn take_display_event(&mut self) -> bool {
+        let events = self.transport.read_config_u32(CONFIG_EVENTS_READ);
+        let _ = self.transport.acknowledge_interrupt();
+        if (events & VIRTIO_GPU_EVENT_DISPLAY) != 0 {
+            self.transport
+                .write_config_u32(CONFIG_EVENTS_CLEAR, VIRTIO_GPU_EVENT_DISPLAY);
+            true
+        } else {
+            false
+        }
     }
 
     fn query_display_info(&mut self) -> Result<Option<DisplayGeometry>, GpuFault> {
@@ -539,61 +645,6 @@ impl<'m, B: MmioRegisterBus, C: CacheCoherency, T: AddressMap> VirtioGpu<'m, B, 
         } else {
             Ok(None)
         }
-    }
-
-    fn create_resource_2d(&mut self) -> Result<(), GpuFault> {
-        self.write_ctrl_hdr(VIRTIO_GPU_CMD_RESOURCE_CREATE_2D);
-        let geom = self.backing.geometry();
-        let mut wire = WireOutput::new(&mut self.memory.cmd.bytes);
-        wire.put_u32(24, PRIMARY_RESOURCE_ID);
-        wire.put_u32(28, VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM);
-        wire.put_u32(32, geom.width());
-        wire.put_u32(36, geom.height());
-        self.expect_ok_nodata(40)
-    }
-
-    fn attach_backing(&mut self) -> Result<(), GpuFault> {
-        self.write_ctrl_hdr(VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING);
-        let backing = self.backing;
-        let mut wire = WireOutput::new(&mut self.memory.cmd.bytes);
-        wire.put_u32(24, PRIMARY_RESOURCE_ID);
-        wire.put_u32(28, 1);
-        wire.put_u64(32, backing.phys());
-        wire.put_u32(40, backing.byte_len());
-        wire.put_u32(44, 0);
-        self.expect_ok_nodata(48)
-    }
-
-    fn set_scanout(&mut self) -> Result<(), GpuFault> {
-        self.write_ctrl_hdr(VIRTIO_GPU_CMD_SET_SCANOUT);
-        let bounds = self.backing.geometry().bounds();
-        let mut wire = WireOutput::new(&mut self.memory.cmd.bytes);
-        wire.put_rect(24, bounds);
-        wire.put_u32(40, PRIMARY_SCANOUT_ID);
-        wire.put_u32(44, PRIMARY_RESOURCE_ID);
-        self.expect_ok_nodata(48)
-    }
-
-    fn transfer_to_host_2d(&mut self, dirty: Rect) -> Result<(), GpuFault> {
-        let offset = (u64::from(dirty.y()) * u64::from(self.backing.geometry().width())
-            + u64::from(dirty.x()))
-            * 4;
-        self.write_ctrl_hdr(VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D);
-        let mut wire = WireOutput::new(&mut self.memory.cmd.bytes);
-        wire.put_rect(24, dirty);
-        wire.put_u64(40, offset);
-        wire.put_u32(48, PRIMARY_RESOURCE_ID);
-        wire.put_u32(52, 0);
-        self.expect_ok_nodata(56)
-    }
-
-    fn resource_flush(&mut self, dirty: Rect) -> Result<(), GpuFault> {
-        self.write_ctrl_hdr(VIRTIO_GPU_CMD_RESOURCE_FLUSH);
-        let mut wire = WireOutput::new(&mut self.memory.cmd.bytes);
-        wire.put_rect(24, dirty);
-        wire.put_u32(40, PRIMARY_RESOURCE_ID);
-        wire.put_u32(44, 0);
-        self.expect_ok_nodata(48)
     }
 
     fn expect_ok_nodata(&mut self, cmd_len: usize) -> Result<(), GpuFault> {
@@ -671,6 +722,222 @@ impl<'m, B: MmioRegisterBus, C: CacheCoherency, T: AddressMap> VirtioGpu<'m, B, 
     }
 }
 
+/// Pure `#![forbid(unsafe_code)]` VirtIO 1.2 2D GPU scanout driver over an abstract
+/// [`MmioRegisterBus`], [`CacheCoherency`], and [`AddressMap`].
+pub struct VirtioGpu<'m, B, C, T> {
+    channel: GpuControlChannel<'m, B, C, T>,
+    backing: ScanoutBacking,
+    host_preferred: Option<DisplayGeometry>,
+}
+
+impl<'m, B, C, T> VirtioGpu<'m, B, C, T> {
+    /// Primary code-free constructor from already-configured parts.
+    #[must_use]
+    const fn from_parts(
+        channel: GpuControlChannel<'m, B, C, T>,
+        backing: ScanoutBacking,
+        host_preferred: Option<DisplayGeometry>,
+    ) -> Self {
+        Self {
+            channel,
+            backing,
+            host_preferred,
+        }
+    }
+
+    /// Host-reported preferred display geometry from `GET_DISPLAY_INFO`, if scanout 0 was enabled.
+    #[must_use]
+    pub const fn host_preferred_geometry(&self) -> Option<DisplayGeometry> {
+        self.host_preferred
+    }
+
+    /// Physical DMA address of the attached backing framebuffer.
+    #[must_use]
+    pub const fn framebuffer_phys(&self) -> u64 {
+        self.backing.phys()
+    }
+
+    /// Releases the underlying [`VirtioMmioTransport`].
+    #[must_use]
+    pub fn into_transport(self) -> VirtioMmioTransport<B> {
+        self.channel.into_transport()
+    }
+}
+
+impl<'m, B: MmioRegisterBus, C: CacheCoherency, T: AddressMap> VirtioGpu<'m, B, C, T> {
+    /// Probes, negotiates, queries `GET_DISPLAY_INFO`, resolves the scanout geometry via `policy`,
+    /// creates the 2D resource, attaches `framebuffer` as DMA backing, and binds it to scanout 0.
+    pub fn initialize_with_policy<P: ScanoutGeometryPolicy>(
+        transport: VirtioMmioTransport<B>,
+        memory: &'m mut VirtioGpuMemory,
+        cache: C,
+        translator: T,
+        policy: &P,
+        framebuffer: &[u32],
+    ) -> Result<Self, GpuFault> {
+        let mut channel = GpuControlChannel::open(transport, memory, cache, translator)?;
+        let host_preferred = channel.query_display_info()?;
+        let geometry = policy.choose(host_preferred, framebuffer.len())?;
+        let fb_phys = channel.virt_to_phys(framebuffer.as_ptr().cast::<u8>());
+        let backing = ScanoutBacking::validated(geometry, fb_phys, framebuffer.len())?;
+
+        let mut driver = Self::from_parts(channel, backing, host_preferred);
+        driver.create_resource_2d()?;
+        driver.attach_backing()?;
+        driver.set_scanout()?;
+        Ok(driver)
+    }
+
+    /// Probes, negotiates, creates a 2D scanout resource for `geometry`, attaches `framebuffer` as
+    /// DMA backing, and binds it to scanout 0.
+    pub fn initialize(
+        transport: VirtioMmioTransport<B>,
+        memory: &'m mut VirtioGpuMemory,
+        cache: C,
+        translator: T,
+        geometry: DisplayGeometry,
+        framebuffer: &[u32],
+    ) -> Result<Self, GpuFault> {
+        let policy = FixedGeometry::new(geometry);
+        Self::initialize_with_policy(transport, memory, cache, translator, &policy, framebuffer)
+    }
+
+    /// Probes, negotiates, adopts the host-reported native display geometry from
+    /// `GET_DISPLAY_INFO` whenever it fits within `framebuffer` (otherwise falling back to
+    /// `fallback`), and binds the 2D scanout resource.
+    pub fn initialize_native(
+        transport: VirtioMmioTransport<B>,
+        memory: &'m mut VirtioGpuMemory,
+        cache: C,
+        translator: T,
+        fallback: DisplayGeometry,
+        framebuffer: &[u32],
+    ) -> Result<Self, GpuFault> {
+        let policy = NativeGeometry::new(fallback);
+        Self::initialize_with_policy(transport, memory, cache, translator, &policy, framebuffer)
+    }
+
+    /// Handles a hardware VirtIO-GPU configuration interrupt by acknowledging
+    /// `VIRTIO_GPU_EVENT_DISPLAY`, querying `GET_DISPLAY_INFO`, and rebinding the 2D scanout
+    /// resource whenever `policy` selects a new [`DisplayGeometry`].
+    ///
+    /// Returns `Ok(Some(new_geometry))` if the active scanout resolution changed, or `Ok(None)` if
+    /// no display change was pending or the resolved geometry remained identical.
+    pub fn handle_display_event<P: ScanoutGeometryPolicy>(
+        &mut self,
+        policy: &P,
+        framebuffer: &[u32],
+    ) -> Result<Option<DisplayGeometry>, GpuFault> {
+        if !self.channel.take_display_event() {
+            return Ok(None);
+        }
+        let host_preferred = self.channel.query_display_info()?;
+        self.host_preferred = host_preferred;
+
+        let target = policy.choose(host_preferred, framebuffer.len())?;
+        if target == self.backing.geometry() {
+            return Ok(None);
+        }
+
+        let fb_phys = self.channel.virt_to_phys(framebuffer.as_ptr().cast::<u8>());
+        let new_backing = ScanoutBacking::validated(target, fb_phys, framebuffer.len())?;
+
+        self.detach_scanout()?;
+        self.resource_unref()?;
+        self.backing = new_backing;
+        self.create_resource_2d()?;
+        self.attach_backing()?;
+        self.set_scanout()?;
+        Ok(Some(target))
+    }
+
+    /// Handles a hardware VirtIO-GPU configuration interrupt using [`NativeGeometry`] with
+    /// `fallback`.
+    pub fn handle_native_resize(
+        &mut self,
+        fallback: DisplayGeometry,
+        framebuffer: &[u32],
+    ) -> Result<Option<DisplayGeometry>, GpuFault> {
+        let policy = NativeGeometry::new(fallback);
+        self.handle_display_event(&policy, framebuffer)
+    }
+
+    fn detach_scanout(&mut self) -> Result<(), GpuFault> {
+        self.channel.write_ctrl_hdr(VIRTIO_GPU_CMD_SET_SCANOUT);
+        let mut wire = WireOutput::new(self.channel.cmd_bytes_mut());
+        wire.put_rect(24, Rect::new(0, 0, 0, 0));
+        wire.put_u32(40, PRIMARY_SCANOUT_ID);
+        wire.put_u32(44, 0);
+        self.channel.expect_ok_nodata(48)
+    }
+
+    fn resource_unref(&mut self) -> Result<(), GpuFault> {
+        self.channel.write_ctrl_hdr(VIRTIO_GPU_CMD_RESOURCE_UNREF);
+        let mut wire = WireOutput::new(self.channel.cmd_bytes_mut());
+        wire.put_u32(24, PRIMARY_RESOURCE_ID);
+        wire.put_u32(28, 0);
+        self.channel.expect_ok_nodata(32)
+    }
+
+    fn create_resource_2d(&mut self) -> Result<(), GpuFault> {
+        self.channel
+            .write_ctrl_hdr(VIRTIO_GPU_CMD_RESOURCE_CREATE_2D);
+        let geom = self.backing.geometry();
+        let mut wire = WireOutput::new(self.channel.cmd_bytes_mut());
+        wire.put_u32(24, PRIMARY_RESOURCE_ID);
+        wire.put_u32(28, VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM);
+        wire.put_u32(32, geom.width());
+        wire.put_u32(36, geom.height());
+        self.channel.expect_ok_nodata(40)
+    }
+
+    fn attach_backing(&mut self) -> Result<(), GpuFault> {
+        self.channel
+            .write_ctrl_hdr(VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING);
+        let backing = self.backing;
+        let mut wire = WireOutput::new(self.channel.cmd_bytes_mut());
+        wire.put_u32(24, PRIMARY_RESOURCE_ID);
+        wire.put_u32(28, 1);
+        wire.put_u64(32, backing.phys());
+        wire.put_u32(40, backing.byte_len());
+        wire.put_u32(44, 0);
+        self.channel.expect_ok_nodata(48)
+    }
+
+    fn set_scanout(&mut self) -> Result<(), GpuFault> {
+        self.channel.write_ctrl_hdr(VIRTIO_GPU_CMD_SET_SCANOUT);
+        let bounds = self.backing.geometry().bounds();
+        let mut wire = WireOutput::new(self.channel.cmd_bytes_mut());
+        wire.put_rect(24, bounds);
+        wire.put_u32(40, PRIMARY_SCANOUT_ID);
+        wire.put_u32(44, PRIMARY_RESOURCE_ID);
+        self.channel.expect_ok_nodata(48)
+    }
+
+    fn transfer_to_host_2d(&mut self, dirty: Rect) -> Result<(), GpuFault> {
+        let offset = (u64::from(dirty.y()) * u64::from(self.backing.geometry().width())
+            + u64::from(dirty.x()))
+            * 4;
+        self.channel
+            .write_ctrl_hdr(VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D);
+        let mut wire = WireOutput::new(self.channel.cmd_bytes_mut());
+        wire.put_rect(24, dirty);
+        wire.put_u64(40, offset);
+        wire.put_u32(48, PRIMARY_RESOURCE_ID);
+        wire.put_u32(52, 0);
+        self.channel.expect_ok_nodata(56)
+    }
+
+    fn resource_flush(&mut self, dirty: Rect) -> Result<(), GpuFault> {
+        self.channel.write_ctrl_hdr(VIRTIO_GPU_CMD_RESOURCE_FLUSH);
+        let mut wire = WireOutput::new(self.channel.cmd_bytes_mut());
+        wire.put_rect(24, dirty);
+        wire.put_u32(40, PRIMARY_RESOURCE_ID);
+        wire.put_u32(44, 0);
+        self.channel.expect_ok_nodata(48)
+    }
+}
+
 impl<B: MmioRegisterBus, C: CacheCoherency, T: AddressMap> GpuDisplay for VirtioGpu<'_, B, C, T> {
     fn geometry(&self) -> DisplayGeometry {
         self.backing.geometry()
@@ -690,16 +957,23 @@ impl<B: MmioRegisterBus, C: CacheCoherency, T: AddressMap> GpuDisplay for Virtio
         let row_bytes = (geom.width() as usize) * 4;
         let span_offset = (dirty.y() as u64) * (row_bytes as u64);
         let span_len = (dirty.height() as usize) * row_bytes;
-        self.cache
-            .prepare(
-                DmaAddress::new(self.backing.phys().wrapping_add(span_offset)),
-                span_len,
-                DmaDirection::ToDevice,
-            )
-            .map_err(|err| GpuFault::Transport(VirtioFault::Cache(err)))?;
+        self.channel
+            .prepare_scanout_dma(self.backing.phys().wrapping_add(span_offset), span_len)?;
 
         self.transfer_to_host_2d(dirty)?;
         self.resource_flush(dirty)
+    }
+}
+
+impl<B: MmioRegisterBus, C: CacheCoherency, T: AddressMap> ResizableDisplay
+    for VirtioGpu<'_, B, C, T>
+{
+    fn handle_resize(
+        &mut self,
+        fallback: DisplayGeometry,
+        framebuffer: &[u32],
+    ) -> Result<Option<DisplayGeometry>, GpuFault> {
+        self.handle_native_resize(fallback, framebuffer)
     }
 }
 
@@ -739,6 +1013,16 @@ impl<D: GpuDisplay> GpuDisplay for ClippedDisplay<D> {
             Some(clipped) => self.origin.flush_rect(clipped),
             None => Ok(()),
         }
+    }
+}
+
+impl<D: ResizableDisplay> ResizableDisplay for ClippedDisplay<D> {
+    fn handle_resize(
+        &mut self,
+        fallback: DisplayGeometry,
+        framebuffer: &[u32],
+    ) -> Result<Option<DisplayGeometry>, GpuFault> {
+        self.origin.handle_resize(fallback, framebuffer)
     }
 }
 
@@ -810,6 +1094,16 @@ impl<D: GpuDisplay> GpuDisplay for CountedDisplay<D> {
     }
 }
 
+impl<D: ResizableDisplay> ResizableDisplay for CountedDisplay<D> {
+    fn handle_resize(
+        &mut self,
+        fallback: DisplayGeometry,
+        framebuffer: &[u32],
+    ) -> Result<Option<DisplayGeometry>, GpuFault> {
+        self.origin.handle_resize(fallback, framebuffer)
+    }
+}
+
 /// [`GpuDisplay`] decorator recording every flush attempt into an encapsulated [`GpuAuditSink`].
 pub struct AuditedDisplay<D, S> {
     origin: D,
@@ -853,6 +1147,16 @@ impl<D: GpuDisplay, S: GpuAuditSink> GpuDisplay for AuditedDisplay<D, S> {
         self.sink
             .record(GpuAuditEvent::new(dirty, pixels, result.is_ok()));
         result
+    }
+}
+
+impl<D: ResizableDisplay, S> ResizableDisplay for AuditedDisplay<D, S> {
+    fn handle_resize(
+        &mut self,
+        fallback: DisplayGeometry,
+        framebuffer: &[u32],
+    ) -> Result<Option<DisplayGeometry>, GpuFault> {
+        self.origin.handle_resize(fallback, framebuffer)
     }
 }
 
@@ -1122,6 +1426,45 @@ mod tests {
         assert_eq!(
             display.sink().latest(),
             Some(GpuAuditEvent::new(Rect::new(0, 0, 10, 10), 100, false))
+        );
+    }
+
+    #[test]
+    fn native_geometry_policy_adopts_host_display_when_within_backing_capacity() {
+        let policy = NativeGeometry::new(DisplayGeometry::new(1280, 720));
+        let hd_capacity = 1920 * 1080;
+
+        assert_eq!(
+            policy.choose(Some(DisplayGeometry::new(1920, 1080)), hd_capacity),
+            Ok(DisplayGeometry::new(1920, 1080))
+        );
+        assert_eq!(
+            policy.choose(Some(DisplayGeometry::new(1280, 800)), hd_capacity),
+            Ok(DisplayGeometry::new(1280, 800))
+        );
+        // Oversized host scanout falls back cleanly to configured fallback geometry.
+        assert_eq!(
+            policy.choose(Some(DisplayGeometry::new(3840, 2160)), hd_capacity),
+            Ok(DisplayGeometry::new(1280, 720))
+        );
+        // Disabled host scanout falls back cleanly.
+        assert_eq!(
+            policy.choose(None, hd_capacity),
+            Ok(DisplayGeometry::new(1280, 720))
+        );
+        // Zero-dimension host scanout is rejected in favor of fallback.
+        assert_eq!(
+            policy.choose(Some(DisplayGeometry::new(0, 720)), hd_capacity),
+            Ok(DisplayGeometry::new(1280, 720))
+        );
+    }
+
+    #[test]
+    fn fixed_geometry_policy_ignores_host_preferred_and_returns_configured_target() {
+        let policy = FixedGeometry::new(DisplayGeometry::new(1024, 768));
+        assert_eq!(
+            policy.choose(Some(DisplayGeometry::new(1920, 1080)), 1920 * 1080),
+            Ok(DisplayGeometry::new(1024, 768))
         );
     }
 }

@@ -271,6 +271,12 @@ pub trait MmioRegisterBus {
     /// Reads a 32-bit little-endian word from device-specific configuration space at
     /// `config_offset` (relative to `reg::CONFIG_BASE = 0x100`).
     fn read_config_u32(&self, config_offset: usize) -> u32;
+
+    /// Writes a 32-bit little-endian word into device-specific configuration space at
+    /// `config_offset` (relative to `reg::CONFIG_BASE = 0x100`).
+    fn write_config_u32(&mut self, config_offset: usize, value: u32) {
+        self.write_u32(reg::CONFIG_BASE + config_offset, value);
+    }
 }
 
 impl<B: MmioRegisterBus + ?Sized> MmioRegisterBus for &mut B {
@@ -288,6 +294,10 @@ impl<B: MmioRegisterBus + ?Sized> MmioRegisterBus for &mut B {
 
     fn read_config_u32(&self, config_offset: usize) -> u32 {
         (**self).read_config_u32(config_offset)
+    }
+
+    fn write_config_u32(&mut self, config_offset: usize, value: u32) {
+        (**self).write_config_u32(config_offset, value);
     }
 }
 
@@ -488,6 +498,17 @@ impl<B: MmioRegisterBus> VirtioMmioTransport<B> {
         status
     }
 
+    /// Reads a 32-bit little-endian word from device configuration space at `config_offset`.
+    #[must_use]
+    pub fn read_config_u32(&self, config_offset: usize) -> u32 {
+        self.bus.read_config_u32(config_offset)
+    }
+
+    /// Writes a 32-bit little-endian word into device configuration space at `config_offset`.
+    pub fn write_config_u32(&mut self, config_offset: usize, value: u32) {
+        self.bus.write_config_u32(config_offset, value);
+    }
+
     /// Reads an atomic 64-bit little-endian value from device configuration space using
     /// `CONFIG_GENERATION` retry protection (VirtIO 1.2 Section 2.4).
     #[must_use]
@@ -594,6 +615,10 @@ impl<B: MmioRegisterBus> MmioRegisterBus for CountedBus<B> {
 
     fn read_config_u32(&self, config_offset: usize) -> u32 {
         self.origin.read_config_u32(config_offset)
+    }
+
+    fn write_config_u32(&mut self, config_offset: usize, value: u32) {
+        self.origin.write_config_u32(config_offset, value);
     }
 }
 
@@ -842,6 +867,15 @@ impl MmioRegisterBus for FakeVirtioBus {
             self.config[config_offset + 2],
             self.config[config_offset + 3],
         ])
+    }
+
+    fn write_config_u32(&mut self, config_offset: usize, value: u32) {
+        let bytes = value.to_le_bytes();
+        let mut i = 0;
+        while i < 4 {
+            self.config[config_offset + i] = bytes[i];
+            i += 1;
+        }
     }
 }
 

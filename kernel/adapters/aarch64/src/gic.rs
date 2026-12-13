@@ -234,3 +234,36 @@ impl GicBlueprint for UnarmedGicV2 {
         live
     }
 }
+
+/// Scoped GICv2 distributor gate permitting a single discovered SPI [`IrqLine`] to be unmasked
+/// (re-armed) after its hardware interrupt source has been acknowledged.
+#[cfg(feature = "profile-desktop")]
+#[derive(Clone, Copy)]
+pub struct GicSpiGate {
+    dist: MmioRegion,
+    irq: IrqLine,
+}
+
+#[cfg(feature = "profile-desktop")]
+impl GicSpiGate {
+    /// Code-free primary constructor binding the GICv2 `dist` aperture to one SPI `irq`.
+    #[must_use]
+    pub const fn new(dist: MmioRegion, irq: IrqLine) -> Self {
+        Self { dist, irq }
+    }
+
+    /// Unmasks (arms) this SPI line in `GICD_ISENABLERn`.
+    pub fn unmask(self) {
+        let raw = self.irq.raw();
+        assert!(raw < GIC_MAX_VALID_INTID, "GICv2 SPI line out of range");
+        let offset = (raw / 32) as usize * 4;
+        let mask = 1_u32 << (raw % 32);
+        // SAFETY: `raw < GIC_MAX_VALID_INTID` bounds `offset` within `GICD_ISENABLERn` of the
+        // `TTBR1_EL1`-mapped GICv2 distributor aperture, and `GICD_ISENABLERn` is write-1-to-set
+        // (atomic bit-set without read-modify-write aliasing).
+        unsafe {
+            self.dist.write_u32(GICD_ISENABLER0 + offset, mask);
+            core::arch::asm!("dsb sy", "isb", options(nostack, preserves_flags));
+        }
+    }
+}

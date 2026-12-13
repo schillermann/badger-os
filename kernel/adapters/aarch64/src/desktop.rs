@@ -3,21 +3,25 @@
 //! scanout) and `virtio-keyboard-device` (`1× CapsLock` + `WASD` semantic input) via composable
 //! Elegant Objects decorators.
 
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
 use badger_abi::{CapSlot, ChannelHandle, TaskStatus};
 use badger_compositor::{
     Chrome, ClampedListNav, CyclicListNav, DesktopCommand, DesktopCompositor, DesktopControls,
-    DesktopKeyControls, DesktopLayoutMetrics, DesktopScene, DesktopTheme, FullscreenAwareNav,
-    GateChrome, GateControls, GateFocus, GateGeometry, GateKeyControls, GatePointerControls,
+    DesktopKeyControls, DesktopLayoutMetrics, DesktopScene, FullscreenAwareNav, GateChrome,
+    GateControls, GateFocus, GateGeometry, GateKeyControls, GatePointerControls,
     GatePowerMenuControls, GatePowerMenuState, GatePowerOption, InputEvent, IntentOverlay,
     NavDirection, NavFocus, NavStep, Navigation, PixelChecksum, PointerControls, PowerAction,
     PowerModalControls, PowerModalState, RailAwareNav, RailPeek, RailView, RealmGateCommand,
     RealmGateCompositor, RealmGateScene, RealmGateStatus, Rect, RegionRingNav, SearchVisibility,
-    SliceFramebuffer, SplitAwareNav, StatusPillAction, StatusTelemetry, ThemeMode,
-    VerticalDirection, VerticalStep, DEFAULT_RAIL_PEEK_MS,
+    SettingsControls, SliceFramebuffer, SplitAwareNav, StatusPillAction, StatusTelemetry, UiFault,
+    UiFrame, UiNode, UiTree, UiTreeSource, VerticalDirection, VerticalStep, VisualPreferences,
+    DEFAULT_RAIL_PEEK_MS,
 };
 use badger_core::{
-    Console, FakeMachinePower, Kernel, LiveKernel, MachinePower, PowerTransition, Scribe,
-    TaggedConsole,
+    Console, FakeMachinePower, IrqLine, Kernel, KernelEvent, KernelIntent, LiveKernel,
+    MachinePower, MonotonicClock, Platform, PowerTransition, Reaction, Scribe, TaggedConsole,
+    TimeSource,
 };
 use badger_dma::CoherentCache;
 use badger_intent::{
@@ -31,33 +35,122 @@ use badger_storage::{QuotaLimit, RealmId};
 use badger_virtio::{LinearOffsetMap, VirtioDeviceKind, VirtioMmioTransport};
 use badger_virtio_gpu::{
     AuditedDisplay, ClippedDisplay, CountedDisplay, DisplayGeometry, GpuDisplay, GpuFault,
-    RingGpuLog, VirtioGpu, VirtioGpuMemory,
+    ResizableDisplay, RingGpuLog, VirtioGpu, VirtioGpuMemory,
 };
 use badger_virtio_input::{
     evdev, AuditedInputSource, CountedInputSource, EvdevInputSource, FakeRawEventSource,
-    InputSource, NoRepeatRawSource, PointerBounds, RawInputEvent, RingInputLog, VirtioInput,
-    VirtioInputMemory,
+    InputSource, NoRepeatRawSource, PointerBounds, RawInputEvent, ResizableInput, RingInputLog,
+    VirtioInput, VirtioInputMemory,
 };
 use badger_workspace::{RailMode, SplitSlot, TaskId, TaskKind, Workspace, WorkspaceLayout};
 
 use crate::fdt::VirtioBusDevice;
+use crate::gic::GicSpiGate;
+use crate::mmio::MmioRegion;
 use crate::virtio::{Aarch64VirtioBus, FdtVirtioBus, OnceDmaSlot, KERNEL_VA_OFFSET};
 
-const DESKTOP_WIDTH: u32 = 640;
-const DESKTOP_HEIGHT: u32 = 480;
-const DESKTOP_PIXELS: usize = (DESKTOP_WIDTH as usize) * (DESKTOP_HEIGHT as usize);
+/// Lock-free interrupt signal bridging the GICv2 VirtIO-GPU SPI handler ([`DisplayIrqReaction`])
+/// with [`LiveDesktopDisplay`] so zero MMIO polling occurs while no display resize IRQ has fired.
+struct DisplayIrqSignal {
+    line: AtomicU32,
+    pending: AtomicBool,
+}
 
-/// Page-aligned 640×480 ARGB8888 scanout framebuffer pinned in `.bss` for VirtIO-GPU DMA.
+impl DisplayIrqSignal {
+    const fn new() -> Self {
+        Self {
+            line: AtomicU32::new(0),
+            pending: AtomicBool::new(false),
+        }
+    }
+
+    fn register(&self, irq: IrqLine) {
+        self.line.store(irq.raw(), Ordering::Release);
+    }
+
+    fn matches(&self, irq: IrqLine) -> bool {
+        let registered = self.line.load(Ordering::Acquire);
+        registered != 0 && registered == irq.raw()
+    }
+
+    fn signal(&self) {
+        self.pending.store(true, Ordering::Release);
+    }
+
+    fn take_pending(&self) -> bool {
+        self.pending.swap(false, Ordering::AcqRel)
+    }
+}
+
+static DISPLAY_RESIZE_IRQ: DisplayIrqSignal = DisplayIrqSignal::new();
+
+/// [`Reaction`] decorator intercepting the FDT-discovered VirtIO-GPU GICv2 SPI, latching the
+/// pending display-change signal, masking the level-sensitive SPI until `VirtioGpu` clears
+/// `events_clear` + `INTERRUPT_ACK`, and issuing GIC EOI.
+pub struct DisplayIrqReaction<R> {
+    origin: R,
+}
+
+impl<R> DisplayIrqReaction<R> {
+    /// Code-free primary constructor wrapping `origin`.
+    #[must_use]
+    pub const fn new(origin: R) -> Self {
+        Self { origin }
+    }
+}
+
+impl<R: Reaction> Reaction for DisplayIrqReaction<R> {
+    fn react<P: Platform>(&mut self, event: KernelEvent, platform: &mut P) {
+        if let KernelEvent::Interrupt(irq) = event {
+            if DISPLAY_RESIZE_IRQ.matches(irq) {
+                DISPLAY_RESIZE_IRQ.signal();
+                let _ = platform.apply(KernelIntent::MaskIrq(irq));
+                let _ = platform.apply(KernelIntent::AcknowledgeIrq(irq));
+                return;
+            }
+        }
+        self.origin.react(event, platform);
+    }
+}
+
+impl<R: TimeSource> TimeSource for DisplayIrqReaction<R> {
+    fn uptime(&self) -> MonotonicClock {
+        self.origin.uptime()
+    }
+}
+
+/// Maximum native scanout capacity reserved in `.bss` (`1920×1080` ARGB8888, ~7.9 MiB).
+const MAX_DESKTOP_WIDTH: u32 = 1920;
+const MAX_DESKTOP_HEIGHT: u32 = 1080;
+const MAX_DESKTOP_PIXELS: usize = (MAX_DESKTOP_WIDTH as usize) * (MAX_DESKTOP_HEIGHT as usize);
+
+/// Fallback scanout geometry used only when `VIRTIO_GPU_CMD_GET_DISPLAY_INFO` reports no active
+/// host display scanout (no legacy `640×480` VGA default).
+const FALLBACK_DESKTOP_WIDTH: u32 = 1280;
+const FALLBACK_DESKTOP_HEIGHT: u32 = 720;
+
+/// Page-aligned ARGB8888 scanout framebuffer pool pinned in `.bss` for VirtIO-GPU DMA, dynamically
+/// bound to the host-reported native [`DisplayGeometry`] up to `1920×1080`.
 #[repr(C, align(4096))]
 struct DesktopFramebuffer {
-    pixels: [u32; DESKTOP_PIXELS],
+    pixels: [u32; MAX_DESKTOP_PIXELS],
 }
 
 impl DesktopFramebuffer {
     const fn new() -> Self {
         Self {
-            pixels: [0; DESKTOP_PIXELS],
+            pixels: [0; MAX_DESKTOP_PIXELS],
         }
+    }
+
+    fn active_pixels(&self, geometry: DisplayGeometry) -> &[u32] {
+        let count = geometry.pixel_count().unwrap_or(0).min(MAX_DESKTOP_PIXELS);
+        &self.pixels[..count]
+    }
+
+    fn active_pixels_mut(&mut self, geometry: DisplayGeometry) -> &mut [u32] {
+        let count = geometry.pixel_count().unwrap_or(0).min(MAX_DESKTOP_PIXELS);
+        &mut self.pixels[..count]
     }
 }
 
@@ -198,7 +291,7 @@ impl<'a> ProposalExecution<'a> {
         Self { action, query }
     }
 
-    fn apply(&self, workspace: &mut Workspace, theme: &mut ThemeMode) {
+    fn apply(&self, workspace: &mut Workspace, visual: &mut VisualPreferences) {
         let detail = if self.query.is_empty() {
             self.action.category()
         } else {
@@ -236,10 +329,7 @@ impl<'a> ProposalExecution<'a> {
                 );
             }
             ResolvedAction::QuickSystem(QuickAction::ToggleDarkMode) => {
-                *theme = match *theme {
-                    ThemeMode::Light => ThemeMode::Dark,
-                    ThemeMode::Dark => ThemeMode::Light,
-                };
+                *visual = visual.cycle_theme();
             }
             ResolvedAction::QuickSystem(_) => {}
         }
@@ -409,7 +499,7 @@ struct RealmGate {
     passphrase: PassphraseBuffer,
     status: RealmGateStatus,
     chrome: GateChrome,
-    theme: ThemeMode,
+    visual: VisualPreferences,
 }
 
 impl RealmGate {
@@ -418,24 +508,24 @@ impl RealmGate {
         passphrase: PassphraseBuffer,
         status: RealmGateStatus,
         chrome: GateChrome,
-        theme: ThemeMode,
+        visual: VisualPreferences,
     ) -> Self {
         Self {
             account,
             passphrase,
             status,
             chrome,
-            theme,
+            visual,
         }
     }
 
-    const fn ready(account: DesktopAccount, theme: ThemeMode) -> Self {
+    const fn ready(account: DesktopAccount, visual: VisualPreferences) -> Self {
         Self::from_parts(
             account,
             PassphraseBuffer::empty(),
             RealmGateStatus::Ready,
             GateChrome::new(GateFocus::Passphrase, GatePowerMenuState::Closed),
-            theme,
+            visual,
         )
     }
 
@@ -443,8 +533,13 @@ impl RealmGate {
         self.status
     }
 
-    fn apply<A: SessionAuthority>(&mut self, event: InputEvent, authority: &mut A) -> GateOutcome {
-        let screen = Rect::new(0, 0, DESKTOP_WIDTH, DESKTOP_HEIGHT);
+    fn apply<A: SessionAuthority>(
+        &mut self,
+        event: InputEvent,
+        authority: &mut A,
+        geometry: DisplayGeometry,
+    ) -> GateOutcome {
+        let screen = geometry.bounds();
         let menu = self.chrome.power_menu();
         let controls = GatePointerControls::new(
             GatePowerMenuControls::new(GateKeyControls::new(), menu),
@@ -548,16 +643,20 @@ impl RealmGate {
 
 impl RenderableFrame for RealmGate {
     #[inline(never)]
-    fn render_into(&self, fb: &mut DesktopFramebuffer) -> Option<Rect> {
+    fn render_into(&self, fb: &mut DesktopFramebuffer, geometry: DisplayGeometry) -> Option<Rect> {
         let scene = RealmGateScene::from_parts(
             self.account.label,
             self.passphrase.len(),
             self.status,
             self.chrome,
-            DesktopTheme::for_mode(self.theme),
+            self.visual.resolved_theme(),
         );
-        let mut surface = SliceFramebuffer::new(&mut fb.pixels, DESKTOP_WIDTH, DESKTOP_HEIGHT)
-            .expect("desktop framebuffer dimensions valid");
+        let mut surface = SliceFramebuffer::new(
+            fb.active_pixels_mut(geometry),
+            geometry.width(),
+            geometry.height(),
+        )
+        .expect("desktop framebuffer dimensions valid");
         RealmGateCompositor::new()
             .render(&scene, &mut surface)
             .dirty()
@@ -757,13 +856,13 @@ impl IntentSurface {
         resolver.resolve(self.bar.as_str())
     }
 
-    fn confirm(&mut self, workspace: &mut Workspace, theme: &mut ThemeMode) {
+    fn confirm(&mut self, workspace: &mut Workspace, visual: &mut VisualPreferences) {
         let proposals = self.resolve(workspace);
         if let Some(proposal) = proposals
             .get(self.bar.selected())
             .or_else(|| proposals.get(0))
         {
-            ProposalExecution::new(proposal.action(), self.bar.as_str()).apply(workspace, theme);
+            ProposalExecution::new(proposal.action(), self.bar.as_str()).apply(workspace, visual);
         }
         self.bar.close_and_clear();
     }
@@ -778,12 +877,148 @@ impl IntentSurface {
     }
 }
 
+/// Selectable accessibility setting row inside the live System Settings card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsItem {
+    Theme,
+    TextSize,
+}
+
+impl SettingsItem {
+    const fn toggle(self) -> Self {
+        match self {
+            Self::Theme => Self::TextSize,
+            Self::TextSize => Self::Theme,
+        }
+    }
+}
+
+/// Immutable zero-heap stack label joining a static `prefix` and `value` (eliminating enum
+/// match duplication when presenting [`VisualPreferences`] rows).
+#[derive(Clone, Copy)]
+struct PrefixedLabel<const N: usize> {
+    bytes: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> PrefixedLabel<N> {
+    fn new(prefix: &str, value: &str) -> Self {
+        let mut bytes = [0u8; N];
+        let mut len = 0usize;
+        for &b in prefix.as_bytes().iter().chain(value.as_bytes()) {
+            if len >= N {
+                break;
+            }
+            bytes[len] = b;
+            len += 1;
+        }
+        Self { bytes, len }
+    }
+
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
+    }
+}
+
+/// Immutable System Settings state pairing active [`VisualPreferences`] with the highlighted
+/// [`SettingsItem`] for keyboard navigation inside `TaskKind::Settings`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SettingsState {
+    visual: VisualPreferences,
+    selected: SettingsItem,
+}
+
+impl SettingsState {
+    const fn from_parts(visual: VisualPreferences, selected: SettingsItem) -> Self {
+        Self { visual, selected }
+    }
+
+    const fn standard() -> Self {
+        Self::from_parts(VisualPreferences::standard(), SettingsItem::Theme)
+    }
+
+    const fn visual(self) -> VisualPreferences {
+        self.visual
+    }
+
+    const fn selected(self) -> SettingsItem {
+        self.selected
+    }
+
+    const fn with_visual(self, visual: VisualPreferences) -> Self {
+        Self::from_parts(visual, self.selected)
+    }
+
+    const fn step(self) -> Self {
+        Self::from_parts(self.visual, self.selected.toggle())
+    }
+
+    const fn cycle_theme(self) -> Self {
+        Self::from_parts(self.visual.cycle_theme(), self.selected)
+    }
+
+    const fn cycle_text_scale(self) -> Self {
+        Self::from_parts(self.visual.cycle_text_scale(), self.selected)
+    }
+
+    const fn toggle_selected(self) -> Self {
+        match self.selected {
+            SettingsItem::Theme => self.cycle_theme(),
+            SettingsItem::TextSize => self.cycle_text_scale(),
+        }
+    }
+}
+
+/// Immutable ADR-001 [`UiTreeSource`] presenting live visual & accessibility preferences inside
+/// the System Settings card (`TaskKind::Settings`).
+#[derive(Clone, Copy)]
+struct AccessibilitySettingsUi {
+    settings: SettingsState,
+}
+
+impl AccessibilitySettingsUi {
+    const fn new(settings: SettingsState) -> Self {
+        Self { settings }
+    }
+
+    fn row_node(&self, item: SettingsItem, label: &str, id: u16) -> Result<UiNode, UiFault> {
+        if self.settings.selected() == item {
+            UiNode::action(label, id)
+        } else {
+            UiNode::text(label)
+        }
+    }
+}
+
+impl UiTreeSource for AccessibilitySettingsUi {
+    fn ui_tree(&mut self) -> Result<UiTree, UiFault> {
+        let visual = self.settings.visual();
+        let theme_label = PrefixedLabel::<40>::new("THEME: ", visual.theme().label());
+        let scale_label = PrefixedLabel::<40>::new("TEXT SIZE: ", visual.text_scale().label());
+        let tree = UiTree::empty()
+            .with(0, UiNode::heading("ACCESSIBILITY & DISPLAY")?)?
+            .with(
+                0,
+                self.row_node(SettingsItem::Theme, theme_label.as_str(), 1)?,
+            )?
+            .with(
+                0,
+                self.row_node(SettingsItem::TextSize, scale_label.as_str(), 2)?,
+            )?
+            .with(0, UiNode::list("KEYBOARD")?)?
+            .with(1, UiNode::text("W/S OR ARROWS: SELECT")?)?
+            .with(1, UiNode::text("ENTER OR A/D: CHANGE")?)?
+            .with(1, UiNode::text("CTRL+H: THEME | CTRL+=: SIZE")?)?;
+        Ok(tree)
+    }
+}
+
 /// Hardware-blind desktop session combining unmodified `badger-workspace`, `badger-intent`,
 /// and `badger-compositor` under Badger OS's uniform `1× CapsLock` + `WASD` navigation model
 /// (strictly 5 cohesive attributes).
 struct DesktopSession {
     workspace: Workspace,
-    theme: ThemeMode,
+    settings: SettingsState,
     nav: NavCursor,
     intent: IntentSurface,
     power: PowerModal,
@@ -793,14 +1028,14 @@ impl DesktopSession {
     /// Code-free primary constructor.
     const fn new(
         workspace: Workspace,
-        theme: ThemeMode,
+        settings: SettingsState,
         nav: NavCursor,
         intent: IntentSurface,
         power: PowerModal,
     ) -> Self {
         Self {
             workspace,
-            theme,
+            settings,
             nav,
             intent,
             power,
@@ -834,7 +1069,7 @@ impl DesktopSession {
         let rail_peek = RailPeek::seeded(&workspace, DEFAULT_RAIL_PEEK_MS);
         Self::new(
             workspace,
-            ThemeMode::Light,
+            SettingsState::standard(),
             NavCursor::new(focus, 0, rail_peek),
             IntentSurface::new(Intents::new(), IntentBar::closed()),
             PowerModal::closed(),
@@ -850,8 +1085,15 @@ impl DesktopSession {
         self.nav.observe_peek(&self.workspace, now_ms)
     }
 
-    const fn theme(&self) -> ThemeMode {
-        self.theme
+    const fn visual(&self) -> VisualPreferences {
+        self.settings.visual()
+    }
+
+    fn is_settings_focused(&self) -> bool {
+        self.workspace
+            .focused_id()
+            .and_then(|id| self.workspace.tasks().find(|task| task.id() == id))
+            .is_some_and(|task| task.kind() == TaskKind::Settings)
     }
 
     const fn nav_focus(&self) -> NavFocus {
@@ -866,11 +1108,15 @@ impl DesktopSession {
         self.workspace.layout()
     }
 
-    fn apply(&mut self, event: InputEvent) -> DesktopOutcome {
-        let metrics = DesktopLayoutMetrics::compute(DESKTOP_WIDTH, DESKTOP_HEIGHT, &self.workspace);
+    fn apply(&mut self, event: InputEvent, geometry: DisplayGeometry) -> DesktopOutcome {
+        let metrics =
+            DesktopLayoutMetrics::compute(geometry.width(), geometry.height(), &self.workspace);
         let controls = PointerControls::new(
             PowerModalControls::new(
-                DesktopKeyControls::new(self.intent.visibility()),
+                SettingsControls::new(
+                    DesktopKeyControls::new(self.intent.visibility()),
+                    !self.intent.is_open() && self.is_settings_focused(),
+                ),
                 self.power.state(),
             ),
             metrics,
@@ -928,7 +1174,9 @@ impl DesktopSession {
             }
             DesktopCommand::BackspaceSearch => DesktopOutcome::from_changed(self.intent.pop()),
             DesktopCommand::ConfirmSearch => {
-                self.intent.confirm(&mut self.workspace, &mut self.theme);
+                let mut visual = self.settings.visual();
+                self.intent.confirm(&mut self.workspace, &mut visual);
+                self.settings = self.settings.with_visual(visual);
                 self.nav.sync_rail(&self.workspace);
                 self.nav.set_focus(NavFocus::NavApp);
                 DesktopOutcome::Changed
@@ -985,6 +1233,22 @@ impl DesktopSession {
                 DesktopOutcome::Changed
             }
             DesktopCommand::OpenSettings => DesktopOutcome::from_changed(self.open_settings_app()),
+            DesktopCommand::StepSettings => {
+                self.settings = self.settings.step();
+                DesktopOutcome::Changed
+            }
+            DesktopCommand::ToggleSelectedSetting => {
+                self.settings = self.settings.toggle_selected();
+                DesktopOutcome::Changed
+            }
+            DesktopCommand::CycleTheme => {
+                self.settings = self.settings.cycle_theme();
+                DesktopOutcome::Changed
+            }
+            DesktopCommand::CycleTextScale => {
+                self.settings = self.settings.cycle_text_scale();
+                DesktopOutcome::Changed
+            }
             DesktopCommand::StepStatusPill(direction) => {
                 DesktopOutcome::from_changed(self.nav.step_pill(direction))
             }
@@ -1128,8 +1392,22 @@ impl DesktopSession {
 
 impl RenderableFrame for DesktopSession {
     #[inline(never)]
-    fn render_into(&self, fb: &mut DesktopFramebuffer) -> Option<Rect> {
+    fn render_into(&self, fb: &mut DesktopFramebuffer, geometry: DisplayGeometry) -> Option<Rect> {
         let telemetry = StatusTelemetry::new("10:00", "WED 09 DEC", true, 100);
+        let settings_outcome = self
+            .workspace
+            .focused_id()
+            .and_then(|id| self.workspace.tasks().find(|task| task.id() == id))
+            .filter(|task| task.kind() == TaskKind::Settings)
+            .map(|task| {
+                (
+                    task.id(),
+                    AccessibilitySettingsUi::new(self.settings).ui_tree(),
+                )
+            });
+        let ui_frame = settings_outcome
+            .as_ref()
+            .map(|(task_id, outcome)| UiFrame::from_outcome(*task_id, outcome));
         let scene = DesktopScene::new(
             &self.workspace,
             self.intent.overlay_state(&self.workspace),
@@ -1140,11 +1418,15 @@ impl RenderableFrame for DesktopSession {
                 self.power.state(),
             )
             .with_pill_action(self.nav.pill_action()),
-            DesktopTheme::for_mode(self.theme),
-            None,
+            self.settings.visual().resolved_theme(),
+            ui_frame,
         );
-        let mut surface = SliceFramebuffer::new(&mut fb.pixels, DESKTOP_WIDTH, DESKTOP_HEIGHT)
-            .expect("desktop framebuffer dimensions valid");
+        let mut surface = SliceFramebuffer::new(
+            fb.active_pixels_mut(geometry),
+            geometry.width(),
+            geometry.height(),
+        )
+        .expect("desktop framebuffer dimensions valid");
         DesktopCompositor::new()
             .render(&scene, &mut surface)
             .dirty()
@@ -1241,9 +1523,9 @@ impl<P: MachinePower, A: SessionAuthority> GatedDesktop<P, A> {
         )
     }
 
-    fn apply(&mut self, event: InputEvent) -> bool {
+    fn apply(&mut self, event: InputEvent, geometry: DisplayGeometry) -> bool {
         match &mut self.phase {
-            SessionPhase::Locked(gate) => match gate.apply(event, &mut self.authority) {
+            SessionPhase::Locked(gate) => match gate.apply(event, &mut self.authority, geometry) {
                 GateOutcome::Unchanged => false,
                 GateOutcome::Changed => true,
                 GateOutcome::Power(transition) => {
@@ -1258,7 +1540,7 @@ impl<P: MachinePower, A: SessionAuthority> GatedDesktop<P, A> {
                     true
                 }
             },
-            SessionPhase::Active { desktop, .. } => match desktop.apply(event) {
+            SessionPhase::Active { desktop, .. } => match desktop.apply(event, geometry) {
                 DesktopOutcome::Unchanged => false,
                 DesktopOutcome::Changed => true,
                 DesktopOutcome::Power(transition) => {
@@ -1266,10 +1548,10 @@ impl<P: MachinePower, A: SessionAuthority> GatedDesktop<P, A> {
                     true
                 }
                 DesktopOutcome::LogOut => {
-                    let theme = desktop.theme();
+                    let visual = desktop.visual();
                     let previous = core::mem::replace(
                         &mut self.phase,
-                        SessionPhase::Locked(RealmGate::ready(self.account, theme)),
+                        SessionPhase::Locked(RealmGate::ready(self.account, visual)),
                     );
                     if let SessionPhase::Active {
                         user_session,
@@ -1287,18 +1569,18 @@ impl<P: MachinePower, A: SessionAuthority> GatedDesktop<P, A> {
 
 impl<P, A> RenderableFrame for GatedDesktop<P, A> {
     #[inline(never)]
-    fn render_into(&self, fb: &mut DesktopFramebuffer) -> Option<Rect> {
+    fn render_into(&self, fb: &mut DesktopFramebuffer, geometry: DisplayGeometry) -> Option<Rect> {
         match &self.phase {
-            SessionPhase::Locked(gate) => gate.render_into(fb),
-            SessionPhase::Active { desktop, .. } => desktop.render_into(fb),
+            SessionPhase::Locked(gate) => gate.render_into(fb, geometry),
+            SessionPhase::Active { desktop, .. } => desktop.render_into(fb, geometry),
         }
     }
 }
 
 /// Minimal 1-method contract rendering a desktop or Realm Gate state into the scanout framebuffer.
 trait RenderableFrame {
-    /// Paints this frame into `fb` and returns the minimal dirty rectangle written.
-    fn render_into(&self, fb: &mut DesktopFramebuffer) -> Option<Rect>;
+    /// Paints this frame into `fb` using `geometry` and returns the minimal dirty rectangle written.
+    fn render_into(&self, fb: &mut DesktopFramebuffer, geometry: DisplayGeometry) -> Option<Rect>;
 }
 
 /// Minimal 1-method contract presenting any [`RenderableFrame`] onto a scanout display.
@@ -1313,31 +1595,57 @@ trait PixelSnapshot {
     fn pixels(&self) -> &[u32];
 }
 
-/// Zero-overhead live [`DesktopDisplay`] pairing the DMA framebuffer with `LiveGpu`.
+/// Zero-overhead live [`DesktopDisplay`] pairing the DMA framebuffer, `LiveGpu`, and its optional
+/// GICv2 SPI re-arm gate for interrupt-driven live display resize.
 struct LiveDesktopDisplay {
     fb: &'static mut DesktopFramebuffer,
     gpu: LiveGpu,
+    resize_gate: Option<GicSpiGate>,
 }
 
 impl LiveDesktopDisplay {
-    const fn new(fb: &'static mut DesktopFramebuffer, gpu: LiveGpu) -> Self {
-        Self { fb, gpu }
+    const fn new(
+        fb: &'static mut DesktopFramebuffer,
+        gpu: LiveGpu,
+        resize_gate: Option<GicSpiGate>,
+    ) -> Self {
+        Self {
+            fb,
+            gpu,
+            resize_gate,
+        }
     }
 
     const fn gpu(&self) -> &LiveGpu {
         &self.gpu
     }
+
+    /// Services a GICv2 VirtIO-GPU config-change interrupt when latched by [`DisplayIrqReaction`],
+    /// rebinding the 2D scanout resource if the host reported a new native [`DisplayGeometry`] and
+    /// re-arming the level-sensitive SPI afterwards.
+    fn service_resize_irq(&mut self) -> Result<Option<DisplayGeometry>, GpuFault> {
+        if !DISPLAY_RESIZE_IRQ.take_pending() {
+            return Ok(None);
+        }
+        let fallback = DisplayGeometry::new(FALLBACK_DESKTOP_WIDTH, FALLBACK_DESKTOP_HEIGHT);
+        let outcome = self.gpu.handle_resize(fallback, &self.fb.pixels);
+        if let Some(gate) = self.resize_gate {
+            gate.unmask();
+        }
+        outcome
+    }
 }
 
 impl PixelSnapshot for LiveDesktopDisplay {
     fn pixels(&self) -> &[u32] {
-        &self.fb.pixels
+        self.fb.active_pixels(self.gpu.geometry())
     }
 }
 
 impl DesktopDisplay for LiveDesktopDisplay {
     fn present<R: RenderableFrame>(&mut self, frame: &R) -> Result<Option<Rect>, GpuFault> {
-        let dirty = frame.render_into(self.fb);
+        let geometry = self.gpu.geometry();
+        let dirty = frame.render_into(self.fb, geometry);
         if let Some(rect) = dirty {
             self.gpu.flush_rect(rect)?;
         }
@@ -1394,7 +1702,11 @@ impl NavSelfTest {
         Self
     }
 
-    fn verify<P: MachinePower, A: SessionAuthority>(&self, gated: &mut GatedDesktop<P, A>) {
+    fn verify<P: MachinePower, A: SessionAuthority>(
+        &self,
+        gated: &mut GatedDesktop<P, A>,
+        geometry: DisplayGeometry,
+    ) {
         let mut scripted = FakeRawEventSource::<16>::new();
         assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_CAPSLOCK)));
         assert!(scripted.push(RawInputEvent::key_repeat(evdev::KEY_CAPSLOCK)));
@@ -1415,14 +1727,14 @@ impl NavSelfTest {
         let mut source = AuditedInputSource::new(
             CountedInputSource::new(EvdevInputSource::new(
                 NoRepeatRawSource::new(scripted),
-                PointerBounds::new(DESKTOP_WIDTH, DESKTOP_HEIGHT),
+                PointerBounds::new(geometry.width(), geometry.height()),
             )),
             RingInputLog::<16>::new(),
         );
         let mut step = 0usize;
         while let Ok(Some(ev)) = source.poll_event() {
             assert!(
-                gated.apply(ev),
+                gated.apply(ev, geometry),
                 "expected navigation event to mutate desktop"
             );
             let session = gated
@@ -1483,7 +1795,7 @@ impl PowerSelfTest {
         Self
     }
 
-    fn verify(&self) {
+    fn verify(&self, geometry: DisplayGeometry) {
         let mut session = GatedDesktop::bootstrap_active(
             FakeMachinePower::new(),
             ProvisionedAuthority::new(0xBADC_0FFE_E000_0001).into_authority(),
@@ -1491,68 +1803,68 @@ impl PowerSelfTest {
             b"password",
         );
         // Enter nav mode -> Status Pill -> Power -> Modal -> Cancel (no transition).
-        assert!(session.apply(InputEvent::CapsLockToggle));
-        assert!(session.apply(InputEvent::AltChar('a')));
-        assert!(session.apply(InputEvent::AltChar('a')));
+        assert!(session.apply(InputEvent::CapsLockToggle, geometry));
+        assert!(session.apply(InputEvent::AltChar('a'), geometry));
+        assert!(session.apply(InputEvent::AltChar('a'), geometry));
         assert_eq!(
             session.active_desktop().map(DesktopSession::nav_focus),
             Some(NavFocus::NavStatus)
         );
-        assert!(session.apply(InputEvent::KeyChar('d')));
-        assert!(session.apply(InputEvent::Enter));
-        assert!(session.apply(InputEvent::KeyChar('s')));
-        assert!(session.apply(InputEvent::KeyChar('s')));
-        assert!(session.apply(InputEvent::KeyChar('s')));
-        assert!(session.apply(InputEvent::Enter));
+        assert!(session.apply(InputEvent::KeyChar('d'), geometry));
+        assert!(session.apply(InputEvent::Enter, geometry));
+        assert!(session.apply(InputEvent::KeyChar('s'), geometry));
+        assert!(session.apply(InputEvent::KeyChar('s'), geometry));
+        assert!(session.apply(InputEvent::KeyChar('s'), geometry));
+        assert!(session.apply(InputEvent::Enter, geometry));
         assert!(!session.is_locked());
         assert_eq!(session.power_machine().count(), 0);
 
         // Re-open Power modal -> Log Out (first entry) -> consumes UserSession & enters RealmGate.
-        assert!(session.apply(InputEvent::Enter));
-        assert!(session.apply(InputEvent::Enter));
+        assert!(session.apply(InputEvent::Enter, geometry));
+        assert!(session.apply(InputEvent::Enter, geometry));
         assert!(session.is_locked());
         assert_eq!(session.gate_status(), Some(RealmGateStatus::Ready));
         assert_eq!(session.power_machine().count(), 0);
 
         // Desktop-only shortcuts must be ignored while locked behind Sign-In gate.
-        assert!(!session.apply(InputEvent::CapsLockToggle));
-        assert!(!session.apply(InputEvent::CtrlChar('d')));
+        assert!(!session.apply(InputEvent::CapsLockToggle, geometry));
+        assert!(!session.apply(InputEvent::CtrlChar('d'), geometry));
         assert!(session.is_locked());
 
         // Wrong passphrase must be rejected by SessionAuthority without unlocking.
         for ch in "wrong".chars() {
-            assert!(session.apply(InputEvent::KeyChar(ch)));
+            assert!(session.apply(InputEvent::KeyChar(ch), geometry));
         }
-        assert!(session.apply(InputEvent::Enter));
+        assert!(session.apply(InputEvent::Enter, geometry));
         assert!(session.is_locked());
         assert_eq!(session.gate_status(), Some(RealmGateStatus::Rejected));
 
         // OS-wide Alt+A switches straight to the top-left POWER pill -> Restart & Shut Down.
-        assert!(session.apply(InputEvent::AltChar('a')));
-        assert!(session.apply(InputEvent::Enter));
-        assert!(session.apply(InputEvent::Enter));
+        assert!(session.apply(InputEvent::AltChar('a'), geometry));
+        assert!(session.apply(InputEvent::Enter, geometry));
+        assert!(session.apply(InputEvent::Enter, geometry));
         assert_eq!(
             session.power_machine().last_transition(),
             Some(PowerTransition::Restart)
         );
-        assert!(session.apply(InputEvent::Enter));
-        assert!(session.apply(InputEvent::KeyChar('s')));
-        assert!(session.apply(InputEvent::Enter));
+        assert!(session.apply(InputEvent::Enter, geometry));
+        assert!(session.apply(InputEvent::KeyChar('s'), geometry));
+        assert!(session.apply(InputEvent::Enter, geometry));
         assert_eq!(
             session.power_machine().last_transition(),
             Some(PowerTransition::PowerOff)
         );
         assert_eq!(session.power_machine().count(), 2);
         // Alt+D switches cleanly back to the Sign-In card password box.
-        assert!(session.apply(InputEvent::AltChar('d')));
+        assert!(session.apply(InputEvent::AltChar('d'), geometry));
 
         // Correct passphrase + Tab to SIGN IN button + Enter re-authenticates into a fresh desktop
         // ready for immediate keyboard navigation (NavFocus::NavApp).
         for ch in "password".chars() {
-            assert!(session.apply(InputEvent::KeyChar(ch)));
+            assert!(session.apply(InputEvent::KeyChar(ch), geometry));
         }
-        assert!(session.apply(InputEvent::Tab));
-        assert!(session.apply(InputEvent::Enter));
+        assert!(session.apply(InputEvent::Tab, geometry));
+        assert!(session.apply(InputEvent::Enter, geometry));
         assert!(!session.is_locked());
         assert_eq!(session.gate_status(), None);
         assert_eq!(
@@ -1561,12 +1873,12 @@ impl PowerSelfTest {
         );
 
         // Immediately after sign-in, Alt+A navigates directly to Status Pill without CapsLock.
-        assert!(session.apply(InputEvent::AltChar('a')));
-        assert!(session.apply(InputEvent::AltChar('a')));
-        assert!(session.apply(InputEvent::KeyChar('d')));
-        assert!(session.apply(InputEvent::Enter));
-        assert!(session.apply(InputEvent::KeyChar('s')));
-        assert!(session.apply(InputEvent::Enter));
+        assert!(session.apply(InputEvent::AltChar('a'), geometry));
+        assert!(session.apply(InputEvent::AltChar('a'), geometry));
+        assert!(session.apply(InputEvent::KeyChar('d'), geometry));
+        assert!(session.apply(InputEvent::Enter, geometry));
+        assert!(session.apply(InputEvent::KeyChar('s'), geometry));
+        assert!(session.apply(InputEvent::Enter, geometry));
         assert_eq!(
             session.power_machine().last_transition(),
             Some(PowerTransition::Restart)
@@ -1574,10 +1886,10 @@ impl PowerSelfTest {
         assert_eq!(session.power_machine().count(), 3);
 
         // Re-open Power modal -> Shut Down -> PowerTransition::PowerOff.
-        assert!(session.apply(InputEvent::Enter));
-        assert!(session.apply(InputEvent::KeyChar('s')));
-        assert!(session.apply(InputEvent::KeyChar('s')));
-        assert!(session.apply(InputEvent::Enter));
+        assert!(session.apply(InputEvent::Enter, geometry));
+        assert!(session.apply(InputEvent::KeyChar('s'), geometry));
+        assert!(session.apply(InputEvent::KeyChar('s'), geometry));
+        assert!(session.apply(InputEvent::Enter, geometry));
         assert_eq!(
             session.power_machine().last_transition(),
             Some(PowerTransition::PowerOff)
@@ -1598,8 +1910,14 @@ impl<P: MachinePower> ActiveDesktop<P> {
     fn poll_and_present(&mut self) {
         self.elapsed_ms = self.elapsed_ms.saturating_add(10);
         let mut changed = false;
+        if let Ok(Some(new_geom)) = self.presenter.service_resize_irq() {
+            self.input
+                .resize(PointerBounds::new(new_geom.width(), new_geom.height()));
+            changed = true;
+        }
+        let geometry = self.presenter.gpu().geometry();
         while let Ok(Some(event)) = self.input.poll_event() {
-            if self.session.apply(event) {
+            if self.session.apply(event, geometry) {
                 changed = true;
             }
         }
@@ -1615,37 +1933,49 @@ impl<P: MachinePower> ActiveDesktop<P> {
 /// Unactivated QEMU VirtIO-GPU & VirtIO-Input desktop ready to bind under the active `TTBR1_EL1`.
 struct QemuDesktop<P> {
     virtio: VirtioBusDevice,
+    gicd: MmioRegion,
     power: P,
 }
 
 impl<P: MachinePower> QemuDesktop<P> {
-    const fn new(virtio: VirtioBusDevice, power: P) -> Self {
-        Self { virtio, power }
+    const fn new(virtio: VirtioBusDevice, gicd: MmioRegion, power: P) -> Self {
+        Self {
+            virtio,
+            gicd,
+            power,
+        }
     }
 
     #[inline(never)]
     fn activate(self, console: &mut dyn Console) -> ActiveDesktop<P> {
         let bus = FdtVirtioBus::new(self.virtio);
         let translator = LinearOffsetMap::new(KERNEL_VA_OFFSET);
-        let geometry = DisplayGeometry::new(DESKTOP_WIDTH, DESKTOP_HEIGHT);
+        let fallback = DisplayGeometry::new(FALLBACK_DESKTOP_WIDTH, FALLBACK_DESKTOP_HEIGHT);
         let fb = DESKTOP_FB.take();
 
         let gpu_slot = bus
             .find_slot(VirtioDeviceKind::Gpu)
             .expect("no VirtIO-GPU MMIO v2 device found on FDT VirtIO bus");
-        let raw_gpu = VirtioGpu::initialize(
+        let raw_gpu = VirtioGpu::initialize_native(
             VirtioMmioTransport::new(bus.slot(gpu_slot)),
             VIRTIO_GPU_MEM.take(),
             CoherentCache::new(),
             translator,
-            geometry,
+            fallback,
             &fb.pixels,
         )
         .expect("VirtIO-GPU initialization failed");
+        let geometry = raw_gpu.geometry();
         let gpu = AuditedDisplay::new(
             CountedDisplay::new(ClippedDisplay::new(raw_gpu)),
             RingGpuLog::<8>::new(),
         );
+        let resize_gate = self.virtio.slot_irq(gpu_slot).map(|irq| {
+            DISPLAY_RESIZE_IRQ.register(irq);
+            let gate = GicSpiGate::new(self.gicd, irq);
+            gate.unmask();
+            gate
+        });
 
         let input_slot = bus
             .find_slot(VirtioDeviceKind::Input)
@@ -1660,7 +1990,7 @@ impl<P: MachinePower> QemuDesktop<P> {
         let mut input = AuditedInputSource::new(
             CountedInputSource::new(EvdevInputSource::new(
                 NoRepeatRawSource::new(raw_input),
-                PointerBounds::new(DESKTOP_WIDTH, DESKTOP_HEIGHT),
+                PointerBounds::new(geometry.width(), geometry.height()),
             )),
             RingInputLog::<8>::new(),
         );
@@ -1668,7 +1998,8 @@ impl<P: MachinePower> QemuDesktop<P> {
         assert_eq!(input.poll_event(), Ok(None));
 
         // Decorate presenter with FNV-1a checksum verification exclusively for boot self-test.
-        let mut verified = ChecksummedDesktopDisplay::new(LiveDesktopDisplay::new(fb, gpu));
+        let mut verified =
+            ChecksummedDesktopDisplay::new(LiveDesktopDisplay::new(fb, gpu, resize_gate));
 
         // 1. Render initial Calm Light desktop and flush dirty rect to live QEMU VirtIO-GPU.
         let mut session = GatedDesktop::bootstrap_active(
@@ -1690,8 +2021,8 @@ impl<P: MachinePower> QemuDesktop<P> {
         assert_eq!(verified.inner().gpu().inner().flushes(), 1);
 
         // 2. Drive 1x CapsLock + WASD + Split and Power modal contracts through the identical stack.
-        NavSelfTest::new().verify(&mut session);
-        PowerSelfTest::new().verify();
+        NavSelfTest::new().verify(&mut session, geometry);
+        PowerSelfTest::new().verify(geometry);
 
         // 3. Re-render updated split desktop and flush dirty rect to live QEMU VirtIO-GPU.
         let dirty_2 = verified
@@ -1713,8 +2044,8 @@ impl<P: MachinePower> QemuDesktop<P> {
 
         Scribe::new(TaggedConsole::new(console, "[GFX  ] ")).inscribe_line(format_args!(
             "Self-test ok: VirtIO-GPU ({}x{}, dirty-rect scanout, {} flushes) & VirtIO-Input (1x CapsLock+WASD) verified",
-            DESKTOP_WIDTH,
-            DESKTOP_HEIGHT,
+            geometry.width(),
+            geometry.height(),
             verified.inner().gpu().inner().flushes(),
         ));
 
@@ -1733,17 +2064,19 @@ impl<P: MachinePower> QemuDesktop<P> {
 /// `badger-intent`.
 pub struct VerifiedDesktop<K, P> {
     virtio: VirtioBusDevice,
+    gicd: MmioRegion,
     power: P,
     origin: K,
 }
 
 impl<K, P> VerifiedDesktop<K, P> {
-    /// Code-free primary constructor wrapping `origin` with the FDT-discovered `virtio` bus and
-    /// hardware-blind [`MachinePower`] controller.
+    /// Code-free primary constructor wrapping `origin` with the FDT-discovered `virtio` bus,
+    /// GICv2 distributor aperture `gicd`, and hardware-blind [`MachinePower`] controller.
     #[must_use]
-    pub const fn new(virtio: VirtioBusDevice, power: P, origin: K) -> Self {
+    pub const fn new(virtio: VirtioBusDevice, gicd: MmioRegion, power: P, origin: K) -> Self {
         Self {
             virtio,
+            gicd,
             power,
             origin,
         }
@@ -1756,11 +2089,12 @@ impl<K: Kernel, P: MachinePower> Kernel for VerifiedDesktop<K, P> {
     fn boot(self, console: &mut dyn Console) -> Self::Live {
         let Self {
             virtio,
+            gicd,
             power,
             origin,
         } = self;
         let live = origin.boot(console);
-        let desktop = QemuDesktop::new(virtio, power).activate(console);
+        let desktop = QemuDesktop::new(virtio, gicd, power).activate(console);
         DesktopLive::new(desktop, live)
     }
 }

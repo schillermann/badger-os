@@ -10,7 +10,7 @@ pub mod nav;
 pub use controls::{
     AbsentControls, AppControls, DesktopCommand, DesktopControls, DesktopKeyControls,
     GlobalNavControls, InputEvent, PointerControls, PowerModalControls, ResizeControls,
-    SearchControls, StatusPillControls, TaskRailControls,
+    SearchControls, SettingsControls, StatusPillControls, TaskRailControls,
 };
 pub use gate::{
     AbsentGateControls, GateChrome, GateControls, GateFocus, GateGeometry, GateKeyControls,

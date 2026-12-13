@@ -1,7 +1,7 @@
 //! Dedicated `x86_64-unknown-uefi` PE32+ bootloader stub (`EFI/BOOT/BOOTX64.EFI`) for Badger OS.
 //!
 //! Encapsulates the raw UEFI `EFI_SYSTEM_TABLE` behind `badger_x86_64::UefiFirmware`, composes
-//! the `Elegant Objects` decorator stack (`PreferredResolutionGop`, `ValidatedAcpiHandoff`,
+//! the `Elegant Objects` decorator stack (`NativeResolutionGop`, `ValidatedAcpiHandoff`,
 //! `AuditedUefiBoot`), executes `ExitBootServices` (with stale-`MapKey` retry) via
 //! `badger_x86_64::UefiBootStage`, and hands off the immutable `UefiBoot` directly to
 //! `adapter_x86_64::badger_uefi_entry` under ADR-005 profile isolation.
@@ -56,9 +56,9 @@ impl UefiStubEntry {
 
         #[cfg(feature = "profile-desktop")]
         let handoff: Result<UefiBoot, _> = {
-            use badger_x86_64::PreferredResolutionGop;
+            use badger_x86_64::NativeResolutionGop;
             let decorated = AuditedUefiBoot::<_, 16>::new(ValidatedAcpiHandoff::new(
-                PreferredResolutionGop::new(raw_fw, 1280, 720),
+                NativeResolutionGop::new(raw_fw),
                 bounded_acpi,
             ));
             UefiBootStage::desktop(decorated).prepare_handoff()

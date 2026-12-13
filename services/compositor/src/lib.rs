@@ -49,16 +49,16 @@ pub use scene::{
     NavFocus, NavStep, Navigation, OverlayGeometry, PillGeometry, PointerControls, PowerAction,
     PowerModalControls, PowerModalState, RailAwareNav, RailPeek, RailView, RealmGateCommand,
     RealmGateScene, RealmGateStatus, RegionRingNav, ResizeControls, ResponsiveTopBar,
-    SearchControls, SearchVisibility, SizedStageLayout, SlotStageLayout, SplitAwareNav,
-    StackedTopBar, StageCardLayout, StageGeometry, StatusPillAction, StatusPillControls,
-    StatusTelemetry, TaskRailControls, TopBarGeometry, TopBarLayout, UiFrame, VerticalDirection,
-    VerticalStep, DEFAULT_RAIL_PEEK_MS, RESIZE_GRIP_SIZE,
+    SearchControls, SearchVisibility, SettingsControls, SizedStageLayout, SlotStageLayout,
+    SplitAwareNav, StackedTopBar, StageCardLayout, StageGeometry, StatusPillAction,
+    StatusPillControls, StatusTelemetry, TaskRailControls, TopBarGeometry, TopBarLayout, UiFrame,
+    VerticalDirection, VerticalStep, DEFAULT_RAIL_PEEK_MS, RESIZE_GRIP_SIZE,
 };
 pub use surface::{
     ClippedFramebuffer, Color, CountedFramebuffer, DirtyTrackedFramebuffer, Drawable,
     FakeFramebuffer, Framebuffer, PixelChecksum, Rect, SliceFramebuffer, SurfaceFault,
 };
-pub use theme::{DesktopTheme, ThemeMode};
+pub use theme::{DesktopTheme, TextScale, ThemeMode, VisualPreferences};
 pub use ui::{
     AuditedUiTree, BoundedUiTree, CapabilityGatedUiTree, FakeMediaSurface, FakeUiTreeSource,
     FrozenUiPage, FrozenUiTree, HeadedUiTree, MediaSurfaceSource, RingUiLog, SurfaceGrant,

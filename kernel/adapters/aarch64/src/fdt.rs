@@ -119,11 +119,16 @@ impl GicV2Device {
 pub struct VirtioBusDevice {
     mmio: PhysicalSpan,
     slots: usize,
+    irq_base: Option<IrqLine>,
 }
 
 impl VirtioBusDevice {
-    const fn new(mmio: PhysicalSpan, slots: usize) -> Self {
-        Self { mmio, slots }
+    const fn new(mmio: PhysicalSpan, slots: usize, irq_base: Option<IrqLine>) -> Self {
+        Self {
+            mmio,
+            slots,
+            irq_base,
+        }
     }
 
     /// Higher-half `TTBR1_EL1` [`MmioRegion`] covering all discovered VirtIO MMIO pages.
@@ -146,6 +151,16 @@ impl VirtioBusDevice {
         let stride = (self.mmio.size() as usize) / self.slots;
         let base = (KERNEL_VA_OFFSET + self.mmio.base()) as usize + index * stride;
         MmioRegion::new(base, stride)
+    }
+
+    /// Discovered GIC SPI [`IrqLine`] for the VirtIO MMIO slot at `index`, if advertised by FDT.
+    #[cfg(feature = "profile-desktop")]
+    #[must_use]
+    pub fn slot_irq(self, index: usize) -> Option<IrqLine> {
+        assert!(index < self.slots, "VirtIO MMIO slot index out of bounds");
+        let base = self.irq_base?.raw();
+        let offset = u32::try_from(index).ok()?;
+        Some(IrqLine::new(base.checked_add(offset)?))
     }
 }
 
@@ -306,7 +321,11 @@ impl BootFdt {
         if virtio_slots == 0 || !virtio_span.size().is_multiple_of(virtio_slots as u64) {
             return Err(FdtFault::MalformedProperty);
         }
-        let virtio = VirtioBusDevice::new(virtio_span, virtio_slots);
+        let virtio = VirtioBusDevice::new(
+            virtio_span,
+            virtio_slots,
+            inventory.peripherals().virtio_irq_base(),
+        );
 
         let timer_ppi = inventory
             .first_device(DeviceKind::ArmGenericTimer)

@@ -80,8 +80,8 @@ pub use uefi::{
 };
 pub use uefi_loader::{
     AuditedUefiBoot, BootServicesState, ExitBootServicesStatus, FakeUefiFirmware,
-    GopModeDescriptor, GopModeList, PreferredResolutionGop, RawUefiMemoryDescriptor,
-    UefiBootAuditEvent, UefiBootProfile, UefiBootSequence, UefiBootStage, UefiFirmware,
-    UefiLoaderFault, UefiMapKey, UefiMemoryMap, UefiMemoryType, ValidatedAcpiHandoff,
+    GopModeDescriptor, GopModeList, NativeResolutionGop, PreferredResolutionGop,
+    RawUefiMemoryDescriptor, UefiBootAuditEvent, UefiBootProfile, UefiBootSequence, UefiBootStage,
+    UefiFirmware, UefiLoaderFault, UefiMapKey, UefiMemoryMap, UefiMemoryType, ValidatedAcpiHandoff,
     DEFAULT_EXIT_RETRIES, MAX_GOP_MODES, MAX_UEFI_MEMORY_DESCRIPTORS,
 };

@@ -277,6 +277,7 @@ pub extern "C" fn kernel_main(dtb_phys: u64) -> ! {
             "Badger OS - AArch64 Desktop Profile",
             VerifiedDesktop::new(
                 virtio_bus,
+                gicd_region,
                 TracedMachinePower::new(
                     AvailableMachinePower::new(
                         psci_conduit

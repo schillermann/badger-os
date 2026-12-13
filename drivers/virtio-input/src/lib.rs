@@ -293,6 +293,19 @@ impl<S: InputSource + ?Sized> InputSource for &mut S {
     }
 }
 
+/// Minimal 1-method contract updating pointer coordinate scaling bounds through composable
+/// [`InputSource`] decorators after a live display resize.
+pub trait ResizableInput {
+    /// Updates the display coordinate bounds used to scale absolute pointer events.
+    fn resize(&mut self, bounds: PointerBounds);
+}
+
+impl<S: ResizableInput + ?Sized> ResizableInput for &mut S {
+    fn resize(&mut self, bounds: PointerBounds) {
+        (**self).resize(bounds);
+    }
+}
+
 /// Polymorphic audit sink receiving semantic [`InputEvent`]s from [`AuditedInputSource`].
 pub trait InputAuditSink {
     /// Records a single semantic input event.
@@ -746,6 +759,12 @@ impl PointerCursor {
         self.y = self.bounds.scale_y(raw);
     }
 
+    fn resize(&mut self, bounds: PointerBounds) {
+        self.bounds = bounds;
+        self.x = self.x.min(bounds.width.saturating_sub(1));
+        self.y = self.y.min(bounds.height.saturating_sub(1));
+    }
+
     const fn click(self) -> InputEvent {
         InputEvent::PointerClick {
             x: self.x,
@@ -791,6 +810,12 @@ impl<R, K> EvdevInputSource<R, K> {
     #[must_use]
     pub const fn alt_held(&self) -> bool {
         self.modifiers.alt_active()
+    }
+
+    /// Updates the display coordinate bounds used to scale absolute pointer events after a live
+    /// display resize.
+    pub fn resize(&mut self, bounds: PointerBounds) {
+        self.cursor.resize(bounds);
     }
 
     /// Releases the inner raw event source.
@@ -858,6 +883,12 @@ impl<R, K: Keymap> EvdevInputSource<R, K> {
     }
 }
 
+impl<R, K> ResizableInput for EvdevInputSource<R, K> {
+    fn resize(&mut self, bounds: PointerBounds) {
+        self.cursor.resize(bounds);
+    }
+}
+
 impl<R: RawEventSource, K: Keymap> InputSource for EvdevInputSource<R, K> {
     fn poll_event(&mut self) -> Result<Option<InputEvent>, InputFault> {
         loop {
@@ -914,6 +945,12 @@ impl<S> CountedInputSource<S> {
     }
 }
 
+impl<S: ResizableInput> ResizableInput for CountedInputSource<S> {
+    fn resize(&mut self, bounds: PointerBounds) {
+        self.origin.resize(bounds);
+    }
+}
+
 impl<S: InputSource> InputSource for CountedInputSource<S> {
     fn poll_event(&mut self) -> Result<Option<InputEvent>, InputFault> {
         let Some(event) = self.origin.poll_event()? else {
@@ -956,6 +993,12 @@ impl<S, L> AuditedInputSource<S, L> {
     #[must_use]
     pub fn into_parts(self) -> (S, L) {
         (self.origin, self.sink)
+    }
+}
+
+impl<S: ResizableInput, L> ResizableInput for AuditedInputSource<S, L> {
+    fn resize(&mut self, bounds: PointerBounds) {
+        self.origin.resize(bounds);
     }
 }
 
@@ -1156,5 +1199,27 @@ mod tests {
         assert_eq!(source.poll_event(), Ok(Some(InputEvent::KeyChar('a'))));
         assert!(!source.alt_held());
         assert_eq!(source.poll_event(), Ok(None));
+    }
+
+    #[test]
+    fn evdev_resize_updates_pointer_bounds_for_subsequent_clicks() {
+        let mut raw = FakeRawEventSource::<8>::new();
+        assert!(raw.push(RawInputEvent::new(evdev::EV_ABS, evdev::ABS_X, 32_767)));
+        assert!(raw.push(RawInputEvent::new(evdev::EV_ABS, evdev::ABS_Y, 32_767)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::BTN_LEFT)));
+        assert!(raw.push(RawInputEvent::new(evdev::EV_ABS, evdev::ABS_X, 32_767)));
+        assert!(raw.push(RawInputEvent::new(evdev::EV_ABS, evdev::ABS_Y, 32_767)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::BTN_LEFT)));
+
+        let mut source = EvdevInputSource::new(raw, PointerBounds::new(1280, 720));
+        assert_eq!(
+            source.poll_event(),
+            Ok(Some(InputEvent::PointerClick { x: 1279, y: 719 }))
+        );
+        source.resize(PointerBounds::new(1920, 1080));
+        assert_eq!(
+            source.poll_event(),
+            Ok(Some(InputEvent::PointerClick { x: 1919, y: 1079 }))
+        );
     }
 }

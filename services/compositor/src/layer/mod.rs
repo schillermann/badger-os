@@ -594,4 +594,72 @@ mod tests {
             theme.card_bg
         );
     }
+
+    #[test]
+    fn high_contrast_and_text_scale_render_thick_focus_ring_and_distinct_native_snapshots() {
+        use crate::theme::{TextScale, VisualPreferences};
+        use crate::{UiFrame, UiNode, UiTree};
+
+        let mut ws = Workspace::new();
+        let id = ws
+            .open_task(
+                TaskKind::Settings,
+                "System Settings",
+                "Accessibility",
+                TaskStatus::Idle,
+                true,
+            )
+            .unwrap();
+        let tree = UiTree::empty()
+            .with(0, UiNode::heading("ACCESSIBILITY").unwrap())
+            .unwrap()
+            .with(0, UiNode::text("LARGE TEXT MODE").unwrap())
+            .unwrap();
+        let ui = UiFrame::new(id, Ok(&tree));
+        let telemetry = StatusTelemetry::new("10:00", "WED 09 DEC", true, 100);
+        let proposals = Intents::new().resolve("");
+        let compositor = DesktopCompositor::new();
+
+        let mut buf_std = [0u32; 640 * 360];
+        let std_scene = DesktopScene::new(
+            &ws,
+            IntentOverlay::closed(proposals),
+            Chrome::basic(NavFocus::NavApp, telemetry),
+            VisualPreferences::standard().resolved_theme(),
+            Some(ui),
+        );
+        let mut fb_std = SliceFramebuffer::new(&mut buf_std, 640, 360).unwrap();
+        let _ = compositor.render(&std_scene, &mut fb_std);
+        let hash_std = PixelChecksum::new(&buf_std).value();
+
+        let mut buf_acc = [0u32; 640 * 360];
+        let acc_theme =
+            VisualPreferences::new(ThemeMode::HighContrast, TextScale::ExtraLarge).resolved_theme();
+        let acc_scene = DesktopScene::new(
+            &ws,
+            IntentOverlay::closed(proposals),
+            Chrome::basic(NavFocus::NavApp, telemetry),
+            acc_theme,
+            Some(ui),
+        );
+        let mut fb_acc = SliceFramebuffer::new(&mut buf_acc, 640, 360).unwrap();
+        let report = compositor.render(&acc_scene, &mut fb_acc);
+        let card = report.metrics().stage().primary_card();
+        // 3px thick yellow High-Contrast focus ring at ExtraLarge text scale.
+        assert_eq!(fb_acc.get_pixel(card.x(), card.y()), acc_theme.accent);
+        assert_eq!(
+            fb_acc.get_pixel(card.x() + 1, card.y() + 1),
+            acc_theme.accent
+        );
+        assert_eq!(
+            fb_acc.get_pixel(card.x() + 2, card.y() + 2),
+            acc_theme.accent
+        );
+        // Top apex of the bottom-right resize triangle must remain intact (not clipped by UiTreeLayer).
+        let apex_x = card.right() - 2;
+        let apex_y = card.bottom() - 1 - (crate::scene::RESIZE_GRIP_SIZE - 2);
+        assert_eq!(fb_acc.get_pixel(apex_x, apex_y), acc_theme.accent);
+        let hash_acc = PixelChecksum::new(&buf_acc).value();
+        assert_ne!(hash_std, hash_acc);
+    }
 }

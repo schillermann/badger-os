@@ -1,5 +1,5 @@
-//! Calm Light and Calm Dark [`DesktopTheme`] palettes matching the finalized Badger OS
-//! Classic PC desktop design (`desktop-conzept.jpeg` & `apps/desktop-shell/src/gui_ui.html`).
+//! Calm Light, Calm Dark, and High Contrast [`DesktopTheme`] palettes plus semantic [`TextScale`]
+//! & [`VisualPreferences`] for hardware-blind, native-resolution accessibility.
 
 use crate::surface::Color;
 
@@ -10,6 +10,165 @@ pub enum ThemeMode {
     Light,
     /// Calm Dark gradient canvas.
     Dark,
+    /// High-contrast WCAG AAA palette (pure black surface, pure white ink, bright yellow focus)
+    /// for low-vision accessibility.
+    HighContrast,
+}
+
+impl ThemeMode {
+    /// Cycles through the available themes (`Light -> Dark -> HighContrast -> Light`).
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Light => Self::Dark,
+            Self::Dark => Self::HighContrast,
+            Self::HighContrast => Self::Light,
+        }
+    }
+
+    /// Human-readable label for Settings and status displays.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Light => "CALM LIGHT",
+            Self::Dark => "CALM DARK",
+            Self::HighContrast => "HIGH CONTRAST",
+        }
+    }
+}
+
+/// Semantic readability preset rendered natively at crisp integer glyph scales without blurry
+/// fractional bitmap scaling or legacy monitor resolution lists.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextScale {
+    /// Default crisp 1× glyph rendering (`5×7` body, `2×` headings, `1px` focus ring).
+    #[default]
+    Standard,
+    /// Large 2× glyph rendering (`10×14` body, `3×` headings, `2px` focus ring).
+    Large,
+    /// Extra-large 3× glyph rendering (`15×21` body, `4×` headings, `3px` focus ring) for low
+    /// vision and older users.
+    ExtraLarge,
+}
+
+impl TextScale {
+    /// Integer bitmap glyph scale for body text (`1`, `2`, or `3`).
+    #[must_use]
+    pub const fn glyph_scale(self) -> u32 {
+        match self {
+            Self::Standard => 1,
+            Self::Large => 2,
+            Self::ExtraLarge => 3,
+        }
+    }
+
+    /// Integer bitmap glyph scale for headings (`2`, `3`, or `4`).
+    #[must_use]
+    pub const fn heading_scale(self) -> u32 {
+        self.glyph_scale() + 1
+    }
+
+    /// Focus-ring stroke thickness in pixels (`1`, `2`, or `3`) for unmistakable keyboard/pointer
+    /// focus visibility.
+    #[must_use]
+    pub const fn focus_ring_width(self) -> u32 {
+        self.glyph_scale()
+    }
+
+    /// Cycles through readability presets (`Standard -> Large -> ExtraLarge -> Standard`).
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Standard => Self::Large,
+            Self::Large => Self::ExtraLarge,
+            Self::ExtraLarge => Self::Standard,
+        }
+    }
+
+    /// Human-readable label for Settings and status displays.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "STANDARD",
+            Self::Large => "LARGE",
+            Self::ExtraLarge => "EXTRA LARGE",
+        }
+    }
+}
+
+/// Immutable user visual & accessibility preferences pairing [`ThemeMode`] and [`TextScale`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct VisualPreferences {
+    theme: ThemeMode,
+    text_scale: TextScale,
+}
+
+impl VisualPreferences {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(theme: ThemeMode, text_scale: TextScale) -> Self {
+        Self { theme, text_scale }
+    }
+
+    /// Default Calm Light & Standard readability preferences.
+    #[must_use]
+    pub const fn standard() -> Self {
+        Self::new(ThemeMode::Light, TextScale::Standard)
+    }
+
+    /// High-visibility accessibility preset (`HighContrast` + `Large`).
+    #[must_use]
+    pub const fn accessible() -> Self {
+        Self::new(ThemeMode::HighContrast, TextScale::Large)
+    }
+
+    /// Active color theme mode.
+    #[must_use]
+    pub const fn theme(self) -> ThemeMode {
+        self.theme
+    }
+
+    /// Active semantic text & focus-ring readability preset.
+    #[must_use]
+    pub const fn text_scale(self) -> TextScale {
+        self.text_scale
+    }
+
+    /// Returns a copy with `theme`.
+    #[must_use]
+    pub const fn with_theme(self, theme: ThemeMode) -> Self {
+        Self::new(theme, self.text_scale)
+    }
+
+    /// Returns a copy with `text_scale`.
+    #[must_use]
+    pub const fn with_text_scale(self, text_scale: TextScale) -> Self {
+        Self::new(self.theme, text_scale)
+    }
+
+    /// Returns a copy advancing [`ThemeMode`] to its next preset.
+    #[must_use]
+    pub const fn cycle_theme(self) -> Self {
+        Self::new(self.theme.next(), self.text_scale)
+    }
+
+    /// Returns a copy advancing [`TextScale`] to its next readability preset.
+    #[must_use]
+    pub const fn cycle_text_scale(self) -> Self {
+        Self::new(self.theme, self.text_scale.next())
+    }
+
+    /// Resolves these preferences into a complete [`DesktopTheme`].
+    #[must_use]
+    pub const fn resolved_theme(self) -> DesktopTheme {
+        DesktopTheme::from_preferences(self)
+    }
+}
+
+impl Default for VisualPreferences {
+    fn default() -> Self {
+        Self::standard()
+    }
 }
 
 /// Immutable color token table for rendering every Badger OS desktop layer.
@@ -69,16 +228,32 @@ pub struct DesktopTheme {
     pub err_border: Color,
     /// Unfilled progress dot color.
     pub dot_empty: Color,
+    /// Semantic readability scale applied natively by all text and focus-ring layers.
+    pub text_scale: TextScale,
 }
 
 impl DesktopTheme {
-    /// Returns the palette for `mode`.
+    /// Returns the palette for `mode` at [`TextScale::Standard`].
     #[must_use]
     pub const fn for_mode(mode: ThemeMode) -> Self {
         match mode {
             ThemeMode::Light => Self::calm_light(),
             ThemeMode::Dark => Self::calm_dark(),
+            ThemeMode::HighContrast => Self::high_contrast(),
         }
+    }
+
+    /// Resolves `prefs` into a complete [`DesktopTheme`] with both color palette and [`TextScale`].
+    #[must_use]
+    pub const fn from_preferences(prefs: VisualPreferences) -> Self {
+        Self::for_mode(prefs.theme()).with_text_scale(prefs.text_scale())
+    }
+
+    /// Returns a copy of this theme with `text_scale`.
+    #[must_use]
+    pub const fn with_text_scale(mut self, text_scale: TextScale) -> Self {
+        self.text_scale = text_scale;
+        self
     }
 
     /// Default Calm Light theme matching `gui_ui.html` (`data-theme="light"`).
@@ -112,6 +287,7 @@ impl DesktopTheme {
             err_bg: Color::rgb(0xfd, 0xee, 0xee),
             err_border: Color::rgb(0xf2, 0xc0, 0xc0),
             dot_empty: Color::rgb(0xc8, 0xcf, 0xd9),
+            text_scale: TextScale::Standard,
         }
     }
 
@@ -146,6 +322,77 @@ impl DesktopTheme {
             err_bg: Color::argb(28, 0xf8, 0x71, 0x71),
             err_border: Color::argb(66, 0xf8, 0x71, 0x71),
             dot_empty: Color::rgb(0x47, 0x50, 0x66),
+            text_scale: TextScale::Standard,
         }
+    }
+
+    /// High-Contrast accessibility theme (pure black surfaces, pure white primary ink, vivid
+    /// yellow focus accents, solid white outlines — zero subtle translucency).
+    #[must_use]
+    pub const fn high_contrast() -> Self {
+        Self {
+            canvas_start: Color::rgb(0x00, 0x00, 0x00),
+            canvas_mid: Color::rgb(0x00, 0x00, 0x00),
+            canvas_end: Color::rgb(0x08, 0x08, 0x08),
+            text: Color::rgb(0xff, 0xff, 0xff),
+            text_soft: Color::rgb(0xf2, 0xf2, 0xf2),
+            text_muted: Color::rgb(0xd4, 0xd4, 0xd4),
+            accent: Color::rgb(0xff, 0xee, 0x00),
+            accent_soft: Color::rgb(0x28, 0x24, 0x00),
+            pill_bg: Color::rgb(0x00, 0x00, 0x00),
+            pill_border: Color::rgb(0xff, 0xff, 0xff),
+            rail_bg: Color::rgb(0x00, 0x00, 0x00),
+            rail_border: Color::rgb(0xff, 0xff, 0xff),
+            card_bg: Color::rgb(0x00, 0x00, 0x00),
+            card_chrome_bg: Color::rgb(0x00, 0x00, 0x00),
+            card_subtle_bg: Color::rgb(0x14, 0x14, 0x14),
+            card_border: Color::rgb(0xff, 0xff, 0xff),
+            border_soft: Color::rgb(0xc8, 0xc8, 0xc8),
+            ok: Color::rgb(0x00, 0xff, 0x66),
+            ok_bg: Color::rgb(0x00, 0x26, 0x0e),
+            ok_border: Color::rgb(0x00, 0xff, 0x66),
+            warn: Color::rgb(0xff, 0xcc, 0x00),
+            warn_bg: Color::rgb(0x2e, 0x22, 0x00),
+            warn_border: Color::rgb(0xff, 0xcc, 0x00),
+            err: Color::rgb(0xff, 0x4d, 0x4d),
+            err_bg: Color::rgb(0x33, 0x00, 0x00),
+            err_border: Color::rgb(0xff, 0x4d, 0x4d),
+            dot_empty: Color::rgb(0x70, 0x70, 0x70),
+            text_scale: TextScale::Standard,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn theme_mode_and_text_scale_cycle_deterministically() {
+        assert_eq!(ThemeMode::Light.next(), ThemeMode::Dark);
+        assert_eq!(ThemeMode::Dark.next(), ThemeMode::HighContrast);
+        assert_eq!(ThemeMode::HighContrast.next(), ThemeMode::Light);
+
+        assert_eq!(TextScale::Standard.next(), TextScale::Large);
+        assert_eq!(TextScale::Large.next(), TextScale::ExtraLarge);
+        assert_eq!(TextScale::ExtraLarge.next(), TextScale::Standard);
+
+        assert_eq!(TextScale::Standard.glyph_scale(), 1);
+        assert_eq!(TextScale::Large.glyph_scale(), 2);
+        assert_eq!(TextScale::ExtraLarge.glyph_scale(), 3);
+        assert_eq!(TextScale::ExtraLarge.focus_ring_width(), 3);
+    }
+
+    #[test]
+    fn visual_preferences_resolve_high_contrast_and_large_scale() {
+        let prefs = VisualPreferences::accessible();
+        assert_eq!(prefs.theme(), ThemeMode::HighContrast);
+        assert_eq!(prefs.text_scale(), TextScale::Large);
+
+        let theme = prefs.resolved_theme();
+        assert_eq!(theme.card_bg, Color::rgb(0x00, 0x00, 0x00));
+        assert_eq!(theme.text, Color::rgb(0xff, 0xff, 0xff));
+        assert_eq!(theme.accent, Color::rgb(0xff, 0xee, 0x00));
+        assert_eq!(theme.text_scale, TextScale::Large);
     }
 }

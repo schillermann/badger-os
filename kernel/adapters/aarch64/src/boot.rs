@@ -1676,9 +1676,14 @@ impl<E: El0Blueprint> ExecutionStage<E> {
     }
 }
 
+#[cfg(feature = "profile-desktop")]
+type BaseReaction = crate::desktop::DisplayIrqReaction<CoreReaction>;
+#[cfg(not(feature = "profile-desktop"))]
+type BaseReaction = CoreReaction;
+
 /// Decorated runtime `badger-core` reaction pipeline driving preemptive scheduling and timekeeping.
 type RuntimeReaction = ClampedTickReaction<
-    ScheduledReaction<MinBudgetSchedule<SafeSchedule<RoundRobinSchedule<32>>>, CoreReaction>,
+    ScheduledReaction<MinBudgetSchedule<SafeSchedule<RoundRobinSchedule<32>>>, BaseReaction>,
 >;
 
 /// Concrete [`badger_core::LiveKernel`] type produced by [`Aarch64HardwareKernel`].
@@ -1734,11 +1739,16 @@ impl<V: VectorBlueprint, M: MmuBlueprint, G: GicBlueprint, T: TimerBlueprint, E:
             ),
         );
 
+        #[cfg(feature = "profile-desktop")]
+        let base_reaction = crate::desktop::DisplayIrqReaction::new(CoreReaction::new());
+        #[cfg(not(feature = "profile-desktop"))]
+        let base_reaction = CoreReaction::new();
+
         LoggedKernel::new(Microkernel::with_reaction(
             live_interrupts.into_periodic_platform(live_exec.cpu, traps, live_mmu, live_exec.el0),
             ClampedTickReaction::new(
                 REACTION_TICK_CEILING,
-                ScheduledReaction::new(runtime_schedule, CoreReaction::new()),
+                ScheduledReaction::new(runtime_schedule, base_reaction),
             ),
         ))
         .boot(console)

@@ -416,13 +416,15 @@ impl<const N: usize> Default for SpanList<N> {
     }
 }
 
-/// Fixed-capacity list of [`PeripheralEntry`] records plus total `virtio,mmio` tally and span.
+/// Fixed-capacity list of [`PeripheralEntry`] records plus total `virtio,mmio` tally, span, and
+/// base IRQ line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PeripheralList<const N: usize> {
     entries: [Option<PeripheralEntry>; N],
     count: usize,
     virtio_total: u16,
     virtio_span: Option<PhysicalSpan>,
+    virtio_irq_base: Option<IrqLine>,
 }
 
 impl<const N: usize> PeripheralList<N> {
@@ -431,19 +433,21 @@ impl<const N: usize> PeripheralList<N> {
         count: usize,
         virtio_total: u16,
         virtio_span: Option<PhysicalSpan>,
+        virtio_irq_base: Option<IrqLine>,
     ) -> Self {
         Self {
             entries,
             count,
             virtio_total,
             virtio_span,
+            virtio_irq_base,
         }
     }
 
     /// Constructs an empty [`PeripheralList`].
     #[must_use]
     pub const fn new() -> Self {
-        Self::from_parts([None; N], 0, 0, None)
+        Self::from_parts([None; N], 0, 0, None, None)
     }
 
     /// Records `entry`. Always increments `virtio_total` and extends `virtio_span` for
@@ -457,6 +461,12 @@ impl<const N: usize> PeripheralList<N> {
                 self.virtio_span = Some(match self.virtio_span {
                     Some(existing) => existing.covering(span),
                     None => span,
+                });
+            }
+            if let Some(irq) = entry.irq() {
+                self.virtio_irq_base = Some(match self.virtio_irq_base {
+                    Some(existing) if existing.raw() <= irq.raw() => existing,
+                    _ => irq,
                 });
             }
             if self.count < N {
@@ -530,6 +540,12 @@ impl<const N: usize> PeripheralList<N> {
     #[must_use]
     pub const fn virtio_span(&self) -> Option<PhysicalSpan> {
         self.virtio_span
+    }
+
+    /// Lowest GIC/PLIC interrupt line discovered across `virtio,mmio` slots, if any.
+    #[must_use]
+    pub const fn virtio_irq_base(&self) -> Option<IrqLine> {
+        self.virtio_irq_base
     }
 }
 

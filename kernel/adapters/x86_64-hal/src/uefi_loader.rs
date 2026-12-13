@@ -555,6 +555,109 @@ impl<F: UefiFirmware> UefiFirmware for PreferredResolutionGop<F> {
     }
 }
 
+/// Encapsulated GOP mode comparator ranking modes by total pixel area (`width * height`, largest
+/// first) and breaking equal-resolution ties in favor of zero-swizzle `Bgrx8888` over `Rgbx8888`.
+struct NativeGopRanking;
+
+impl NativeGopRanking {
+    const fn new() -> Self {
+        Self
+    }
+
+    const fn is_better(&self, candidate: GopModeDescriptor, current: GopModeDescriptor) -> bool {
+        let cand_fb = candidate.framebuffer();
+        let curr_fb = current.framebuffer();
+        let cand_area = (cand_fb.width() as u64) * (cand_fb.height() as u64);
+        let curr_area = (curr_fb.width() as u64) * (curr_fb.height() as u64);
+        if cand_area != curr_area {
+            return cand_area > curr_area;
+        }
+        matches!(
+            (cand_fb.format(), curr_fb.format()),
+            (GopPixelFormat::Bgrx8888, GopPixelFormat::Rgbx8888)
+        )
+    }
+
+    fn promote_native(
+        &self,
+        raw: GopModeList<MAX_GOP_MODES>,
+    ) -> Result<GopModeList<MAX_GOP_MODES>, UefiLoaderFault> {
+        let mut best_idx = 0usize;
+        let mut best_mode = raw.mode(0).ok_or(UefiLoaderFault::NoCompatibleGopMode)?;
+
+        let mut idx = 1usize;
+        while idx < raw.count() {
+            if let Some(candidate) = raw.mode(idx) {
+                if self.is_better(candidate, best_mode) {
+                    best_idx = idx;
+                    best_mode = candidate;
+                }
+            }
+            idx += 1;
+        }
+
+        let mut ordered = GopModeList::empty().with_mode(best_mode);
+        let mut i = 0usize;
+        while i < raw.count() {
+            if i != best_idx {
+                if let Some(mode) = raw.mode(i) {
+                    ordered = ordered.with_mode(mode);
+                }
+            }
+            i += 1;
+        }
+        Ok(ordered)
+    }
+}
+
+/// [`UefiFirmware`] decorator promoting the highest-resolution 32-bit `BGRX`/`RGBX` linear GOP
+/// mode offered by firmware to slot 0 of [`GopModeList`] without any hardcoded legacy resolution.
+pub struct NativeResolutionGop<F> {
+    origin: F,
+}
+
+impl<F> NativeResolutionGop<F> {
+    /// Primary code-free constructor.
+    #[must_use]
+    pub const fn new(origin: F) -> Self {
+        Self { origin }
+    }
+
+    /// Borrows the wrapped [`UefiFirmware`].
+    #[must_use]
+    pub const fn inner(&self) -> &F {
+        &self.origin
+    }
+}
+
+impl<F: UefiFirmware> UefiFirmware for NativeResolutionGop<F> {
+    fn acpi_rsdp_phys(&mut self) -> Result<u64, UefiLoaderFault> {
+        self.origin.acpi_rsdp_phys()
+    }
+
+    fn query_gop_modes(&mut self) -> Result<GopModeList<MAX_GOP_MODES>, UefiLoaderFault> {
+        let raw = self.origin.query_gop_modes()?;
+        NativeGopRanking::new().promote_native(raw)
+    }
+
+    fn select_gop_mode(&mut self, mode_id: u32) -> Result<UefiFramebuffer, UefiLoaderFault> {
+        self.origin.select_gop_mode(mode_id)
+    }
+
+    fn memory_map(
+        &mut self,
+    ) -> Result<UefiMemoryMap<MAX_UEFI_MEMORY_DESCRIPTORS>, UefiLoaderFault> {
+        self.origin.memory_map()
+    }
+
+    fn exit_boot_services(
+        &mut self,
+        map_key: UefiMapKey,
+    ) -> Result<ExitBootServicesStatus, UefiLoaderFault> {
+        self.origin.exit_boot_services(map_key)
+    }
+}
+
 /// Encapsulated ACPI RSDP v2 structural & checksum verifier used before `ExitBootServices`.
 struct VerifiedRsdpV2<'a, M> {
     memory: &'a M,
@@ -1249,5 +1352,51 @@ mod tests {
             Err(UefiLoaderFault::ExitBootServicesRejected { attempts: 2 })
         );
         assert_eq!(loader.firmware().state(), BootServicesState::Active);
+    }
+
+    #[test]
+    fn native_resolution_gop_promotes_largest_bgrx_mode_without_hardcoded_dimensions() {
+        let rsdp_phys = 0x000E_0000;
+        let acpi_mem = valid_rsdp_memory(rsdp_phys, 0x000E_0100);
+        let modes = GopModeList::empty()
+            .with_mode(GopModeDescriptor::new(
+                0,
+                UefiFramebuffer::with_format(
+                    0xE000_0000,
+                    1280,
+                    720,
+                    1280,
+                    GopPixelFormat::Bgrx8888,
+                ),
+            ))
+            .with_mode(GopModeDescriptor::new(
+                1,
+                UefiFramebuffer::with_format(
+                    0xE100_0000,
+                    1920,
+                    1080,
+                    1920,
+                    GopPixelFormat::Rgbx8888,
+                ),
+            ))
+            .with_mode(GopModeDescriptor::new(
+                2,
+                UefiFramebuffer::with_format(
+                    0xE200_0000,
+                    1920,
+                    1080,
+                    1920,
+                    GopPixelFormat::Bgrx8888,
+                ),
+            ));
+        let fk = FakeUefiFirmware::new(rsdp_phys, modes, sample_memory_map());
+        let decorated = ValidatedAcpiHandoff::new(NativeResolutionGop::new(fk), &acpi_mem);
+        let mut loader = UefiBootStage::desktop(decorated);
+        let boot_info: UefiBoot<16> = loader.prepare_handoff().unwrap();
+
+        let fb = boot_info.framebuffer().expect("desktop GOP framebuffer");
+        assert_eq!(fb.width(), 1920);
+        assert_eq!(fb.height(), 1080);
+        assert_eq!(fb.format(), GopPixelFormat::Bgrx8888);
     }
 }

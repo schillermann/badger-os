@@ -543,8 +543,9 @@ impl<'a> OvmfFirmware<'a> {
 pub enum QemuX86ExecutionMode {
     /// Interactive user session (GUI window for `Graphical`, `-nographic` for `Headless`).
     Interactive,
-    /// Non-interactive CI/smoke probe (`-display none -serial stdio`, preserving `-vga std` in
-    /// `Graphical` mode so OVMF initializes a real UEFI GOP linear framebuffer).
+    /// Non-interactive CI/smoke probe (`-display none -serial stdio`, preserving
+    /// `-vga none -device virtio-gpu-pci` in `Graphical` mode so OVMF initializes a real UEFI GOP
+    /// linear framebuffer without legacy Bochs VGA).
     AutomatedProbe,
 }
 
@@ -630,13 +631,17 @@ impl<'a> QemuX86Args<'a> {
         match (self.display, self.execution) {
             (QemuDisplayMode::Graphical, QemuX86ExecutionMode::Interactive) => {
                 args.push(OsString::from("-vga"));
-                args.push(OsString::from("std"));
+                args.push(OsString::from("none"));
+                args.push(OsString::from("-device"));
+                args.push(OsString::from("virtio-gpu-pci"));
                 args.push(OsString::from("-serial"));
                 args.push(OsString::from("stdio"));
             }
             (QemuDisplayMode::Graphical, QemuX86ExecutionMode::AutomatedProbe) => {
                 args.push(OsString::from("-vga"));
-                args.push(OsString::from("std"));
+                args.push(OsString::from("none"));
+                args.push(OsString::from("-device"));
+                args.push(OsString::from("virtio-gpu-pci"));
                 args.push(OsString::from("-display"));
                 args.push(OsString::from("none"));
                 args.push(OsString::from("-serial"));
@@ -675,7 +680,7 @@ impl<'a, P> QemuX86Machine<'a, P> {
         }
     }
 
-    /// Secondary constructor launching graphical UEFI GOP desktop mode (`-vga std`).
+    /// Secondary constructor launching graphical UEFI GOP desktop mode (`-vga none -device virtio-gpu-pci`).
     #[must_use]
     pub const fn new(workspace: &'a Path, profile: P) -> Self {
         Self::with_display(workspace, profile, QemuDisplayMode::Graphical)
@@ -1033,7 +1038,9 @@ mod tests {
         )));
         assert!(gui_args.contains(&String::from("virtio-blk-pci,drive=esp0")));
         assert!(gui_args.contains(&String::from("-vga")));
-        assert!(gui_args.contains(&String::from("std")));
+        assert!(gui_args.contains(&String::from("none")));
+        assert!(gui_args.contains(&String::from("virtio-gpu-pci")));
+        assert!(!gui_args.contains(&String::from("std")));
         assert!(!gui_args.contains(&String::from("-nographic")));
 
         let headless_args: Vec<String> = QemuX86Args::new(ovmf, esp, QemuDisplayMode::Headless)
@@ -1064,7 +1071,7 @@ mod tests {
             b"[VIRTIO] Self-test ok: VirtIO-Blk (128 sectors R/W) & VirtIO-Net (52:54:00:12:34:56) + 3-tier NetCap verified\r\n",
         );
         transcript.append(
-            b"[GFX  ] Self-test ok: VirtIO-GPU (640x480, dirty-rect scanout, 2 flushes) & VirtIO-Input (1x CapsLock+WASD) verified\r\n",
+            b"[GFX  ] Self-test ok: VirtIO-GPU (1280x800, dirty-rect scanout, 2 flushes) & VirtIO-Input (1x CapsLock+WASD) verified\r\n",
         );
         transcript.append(
             b"[INIT ] Root Capability Authority verified (3 services from declarative manifest, sealed)\r\n",
@@ -1162,7 +1169,7 @@ mod tests {
     }
 
     #[test]
-    fn qemu_x86_probe_args_keep_vga_std_for_gop_while_suppressing_host_display() {
+    fn qemu_x86_probe_args_keep_virtio_gpu_for_gop_while_suppressing_host_display() {
         let ovmf = Path::new("/usr/share/OVMF/OVMF_CODE.fd");
         let esp = Path::new("/workspace/target/x86_64-unknown-none/debug/badger-uefi-esp.img");
 
@@ -1174,7 +1181,9 @@ mod tests {
                 .collect();
         assert!(desktop_probe.contains(&String::from("-net")));
         assert!(desktop_probe.contains(&String::from("-vga")));
-        assert!(desktop_probe.contains(&String::from("std")));
+        assert!(desktop_probe.contains(&String::from("none")));
+        assert!(desktop_probe.contains(&String::from("virtio-gpu-pci")));
+        assert!(!desktop_probe.contains(&String::from("std")));
         assert!(desktop_probe.contains(&String::from("-display")));
         assert!(desktop_probe.contains(&String::from("none")));
         assert!(desktop_probe.contains(&String::from("-serial")));

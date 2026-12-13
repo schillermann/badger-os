@@ -85,6 +85,14 @@ pub enum DesktopCommand {
     FocusApp,
     /// Open or focus the replaceable System Settings app (`TaskKind::Settings`).
     OpenSettings,
+    /// Move the active selection inside the System Settings card (`W`/`S` or `ArrowUp`/`ArrowDown`).
+    StepSettings,
+    /// Toggle/cycle the currently selected System Settings entry (`Enter` or `A`/`D`/`ArrowLeft`/`ArrowRight`).
+    ToggleSelectedSetting,
+    /// Cycle the visual color theme (`Calm Light -> Calm Dark -> High Contrast`).
+    CycleTheme,
+    /// Cycle the semantic readability text & focus-ring scale (`Standard -> Large -> Extra Large`).
+    CycleTextScale,
     /// Step horizontally between triggers inside the Status Pill (`A`/`D` or `ArrowLeft`/`ArrowRight`).
     StepStatusPill(NavDirection),
     /// Activate the currently highlighted trigger inside the Status Pill (`Enter`).
@@ -165,6 +173,11 @@ impl<C: DesktopControls> DesktopControls for GlobalNavControls<C> {
             InputEvent::CapsLockToggle => Some(DesktopCommand::ToggleNavMode),
             InputEvent::Escape => Some(DesktopCommand::Dismiss),
             InputEvent::Tab if focus.is_nav_mode() => Some(DesktopCommand::FocusTaskRail),
+            InputEvent::CtrlChar(ch) => match ch.to_ascii_lowercase() {
+                'h' => Some(DesktopCommand::CycleTheme),
+                '+' | '=' => Some(DesktopCommand::CycleTextScale),
+                _ => self.origin.command(focus, event),
+            },
             InputEvent::AltChar(ch) => match ch.to_ascii_lowercase() {
                 'a' => Some(DesktopCommand::StepRegion(NavDirection::Left)),
                 'd' => Some(DesktopCommand::StepRegion(NavDirection::Right)),
@@ -176,6 +189,8 @@ impl<C: DesktopControls> DesktopControls for GlobalNavControls<C> {
                 'r' => Some(DesktopCommand::CycleRailMode),
                 'e' => Some(DesktopCommand::JumpAttention),
                 ',' => Some(DesktopCommand::OpenSettings),
+                'h' => Some(DesktopCommand::CycleTheme),
+                '+' | '=' => Some(DesktopCommand::CycleTextScale),
                 'p' => Some(DesktopCommand::OpenPowerModal),
                 '1'..='9' => Some(DesktopCommand::JumpTaskIndex((ch as u8 - b'1') as usize)),
                 ' ' => Some(DesktopCommand::OpenSearch),
@@ -294,6 +309,45 @@ impl<C: DesktopControls> DesktopControls for AppControls<C> {
             }
             _ => self.origin.command(focus, event),
         }
+    }
+}
+
+/// [`DesktopControls`] decorator decoding keyboard navigation inside a focused System Settings
+/// card (`W`/`S`/`ArrowUp`/`ArrowDown` to select a row, `Enter`/`A`/`D`/`ArrowLeft`/`ArrowRight`
+/// to cycle the active value) while delegating all global shortcuts to `origin`.
+#[derive(Clone, Copy, Debug)]
+pub struct SettingsControls<C> {
+    origin: C,
+    active: bool,
+}
+
+impl<C> SettingsControls<C> {
+    /// Code-free primary constructor activating Settings navigation when `active` is `true`.
+    #[must_use]
+    pub const fn new(origin: C, active: bool) -> Self {
+        Self { origin, active }
+    }
+}
+
+impl<C: DesktopControls> DesktopControls for SettingsControls<C> {
+    fn command(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
+        if self.active && matches!(focus, NavFocus::NavApp | NavFocus::Typing) {
+            match event {
+                InputEvent::ArrowUp
+                | InputEvent::ArrowDown
+                | InputEvent::KeyChar('w' | 'W' | 's' | 'S') => {
+                    return Some(DesktopCommand::StepSettings);
+                }
+                InputEvent::Enter
+                | InputEvent::ArrowLeft
+                | InputEvent::ArrowRight
+                | InputEvent::KeyChar('a' | 'A' | 'd' | 'D') => {
+                    return Some(DesktopCommand::ToggleSelectedSetting);
+                }
+                _ => {}
+            }
+        }
+        self.origin.command(focus, event)
     }
 }
 

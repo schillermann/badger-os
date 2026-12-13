@@ -19,6 +19,7 @@ use core::fmt;
 
 use crate::font::{BitmapFont, GLYPH_HEIGHT};
 use crate::surface::{Color, Rect};
+use crate::theme::TextScale;
 
 /// Supported declarative UI tree wire format version.
 pub const UI_TREE_FORMAT_VERSION: u16 = 1;
@@ -1106,19 +1107,34 @@ struct OpenContainer {
 pub struct UiLayout<'a> {
     tree: &'a UiTree,
     body: Rect,
+    text_scale: TextScale,
 }
 
 impl<'a> UiLayout<'a> {
-    /// Code-free primary constructor.
+    /// Code-free primary constructor specifying the semantic [`TextScale`].
+    #[must_use]
+    pub const fn with_scale(tree: &'a UiTree, body: Rect, text_scale: TextScale) -> Self {
+        Self {
+            tree,
+            body,
+            text_scale,
+        }
+    }
+
+    /// Secondary constructor defaulting to [`TextScale::Standard`].
     #[must_use]
     pub const fn new(tree: &'a UiTree, body: Rect) -> Self {
-        Self { tree, body }
+        Self::with_scale(tree, body, TextScale::Standard)
     }
 
     /// Arranges the tree top-to-bottom, one [`Rect`] per element, always clipped to the body.
     #[must_use]
     pub fn rects(&self) -> UiRects {
         let (tree, body) = (self.tree, self.body);
+        let scale = self.text_scale.glyph_scale();
+        let table_row_h = GLYPH_HEIGHT
+            .saturating_mul(scale)
+            .saturating_add(UI_TABLE_ROW_HEIGHT.saturating_sub(GLYPH_HEIGHT));
         let mut rects = [Rect::new(0, 0, 0, 0); MAX_UI_NODES];
         let mut stack: [Option<OpenContainer>; MAX_UI_DEPTH as usize + 1] =
             [None; MAX_UI_DEPTH as usize + 1];
@@ -1134,7 +1150,7 @@ impl<'a> UiLayout<'a> {
             while depth_open > depth {
                 depth_open -= 1;
                 if let Some(open) = stack[depth_open].take() {
-                    cursor = close_container(&mut rects, open, cursor);
+                    cursor = close_container(&mut rects, open, cursor, table_row_h);
                 }
             }
 
@@ -1146,9 +1162,9 @@ impl<'a> UiLayout<'a> {
                 ) {
                     rects[i] = Rect::new(
                         parent.x.saturating_add(col * cell_w),
-                        parent.top.saturating_add(row * UI_TABLE_ROW_HEIGHT),
+                        parent.top.saturating_add(row * table_row_h),
                         cell_w,
-                        UI_TABLE_ROW_HEIGHT,
+                        table_row_h,
                     )
                     .intersect(body);
                     parent.children += 1;
@@ -1162,14 +1178,29 @@ impl<'a> UiLayout<'a> {
             let width = full_w.saturating_sub(indent);
             let node = element.node();
             let (w, h) = match node {
-                UiNode::Heading(_) => (width, GLYPH_HEIGHT * 2 + 6),
-                UiNode::Text(_) => (width, GLYPH_HEIGHT + 4),
-                UiNode::Action { label, .. } => {
-                    ((font.measure_width(label.as_str(), 1) + 16).min(width), 20)
+                UiNode::Heading(_) => (
+                    width,
+                    GLYPH_HEIGHT
+                        .saturating_mul(self.text_scale.heading_scale())
+                        .saturating_add(6),
+                ),
+                UiNode::Text(_) => (width, GLYPH_HEIGHT.saturating_mul(scale).saturating_add(4)),
+                UiNode::Action { label, .. } => (
+                    (font.measure_width(label.as_str(), scale) + 16).min(width),
+                    GLYPH_HEIGHT.saturating_mul(scale).saturating_add(13),
+                ),
+                UiNode::Input { .. } => {
+                    (width, GLYPH_HEIGHT.saturating_mul(scale).saturating_add(15))
                 }
-                UiNode::Input { .. } => (width, 22),
                 UiNode::Progress { .. } => (width, 12),
-                UiNode::List(label) => (width, if label.is_empty() { 0 } else { 11 }),
+                UiNode::List(label) => (
+                    width,
+                    if label.is_empty() {
+                        0
+                    } else {
+                        GLYPH_HEIGHT.saturating_mul(scale).saturating_add(4)
+                    },
+                ),
                 UiNode::Table { .. } => (width, 0),
                 UiNode::MediaSurface {
                     width: mw,
@@ -1211,7 +1242,7 @@ impl<'a> UiLayout<'a> {
         while depth_open > 0 {
             depth_open -= 1;
             if let Some(open) = stack[depth_open].take() {
-                cursor = close_container(&mut rects, open, cursor);
+                cursor = close_container(&mut rects, open, cursor, table_row_h);
             }
         }
         for rect in rects.iter_mut().take(tree.len()) {
@@ -1251,9 +1282,14 @@ impl UiRects {
     }
 }
 
-fn close_container(rects: &mut [Rect; MAX_UI_NODES], open: OpenContainer, cursor: u32) -> u32 {
+fn close_container(
+    rects: &mut [Rect; MAX_UI_NODES],
+    open: OpenContainer,
+    cursor: u32,
+    table_row_h: u32,
+) -> u32 {
     if open.columns > 0 {
-        let height = open.children.div_ceil(open.columns) * UI_TABLE_ROW_HEIGHT;
+        let height = open.children.div_ceil(open.columns) * table_row_h;
         rects[open.index] = Rect::new(open.x, open.top, open.width, height);
         open.top.saturating_add(height).saturating_add(UI_ROW_GAP)
     } else {
