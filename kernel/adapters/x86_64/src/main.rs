@@ -7,12 +7,12 @@ use core::panic::PanicInfo;
 
 use adapter_x86_64::{badger_uefi_entry, CpuHalt, HardwarePortBus};
 use badger_core::Console;
-use badger_x86_64::{BoundedPortBus, Com1Serial, UefiBootInfo, COM1_BASE_PORT, COM1_PORT_SPAN};
+use badger_x86_64::{BoundedPortBus, Com1Serial, UefiBoot, COM1_BASE_PORT, COM1_PORT_SPAN};
 
-/// Bare-metal x86_64 entry point invoked when booted without an external `UefiBootInfo` pointer.
+/// Bare-metal x86_64 entry point invoked when booted without an external `UefiBoot` pointer.
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
-    let fallback = UefiBootInfo::new(0, None);
+    let fallback = UefiBoot::new(0, None);
     badger_uefi_entry(&fallback)
 }
 

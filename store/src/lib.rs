@@ -3,7 +3,7 @@
 //! Hardware-blind, pure `no_std`, `#![forbid(unsafe_code)]`, zero-heap copy-on-write Merkle log
 //! store for Badger OS:
 //! - Minimal [`BlockDevice`] contract with composable decorators ([`CountedDevice`],
-//!   [`ReadOnlyDevice`], [`CrashInjectingDevice`]) and deterministic [`FkRamDisk`].
+//!   [`ReadOnlyDevice`], [`CrashInjectedDevice`]) and deterministic [`FakeRamDisk`].
 //! - Append-only content-hashed SHA-256 chunks (`Leaf` / `Branch` / `Catalog`) forming
 //!   cryptographically verified Merkle trees with automatic deduplication.
 //! - Checksummed A/B superblock root-pointer commits at fixed offsets (`BlockId(0)` / `BlockId(1)`)
@@ -24,8 +24,8 @@ pub mod superblock;
 pub use catalog::{CatalogFault, RootCatalog, RootId, DEFAULT_MAX_PINS, DEFAULT_MAX_ROOTS};
 pub use chunk::{ChunkBlock, ChunkFault, ChunkKind, BRANCH_FANOUT, MAX_LEAF_PAYLOAD};
 pub use device::{
-    BlockDevice, BlockId, CountedDevice, CrashInjectingDevice, CrashPolicy, DeviceFault, FkRamDisk,
-    ReadOnlyDevice, BLOCK_SIZE,
+    BlockDevice, BlockId, CountedDevice, CrashInjectedDevice, CrashPolicy, DeviceFault,
+    FakeRamDisk, ReadOnlyDevice, BLOCK_SIZE,
 };
 pub use hash::{ContentHash, Sha256, HASH_LEN};
 pub use store::{

@@ -490,11 +490,11 @@ impl<P: ArtifactProfile> Task for QemuSmokeTest<'_, P> {
 }
 
 /// Polymorphic OVMF UEFI firmware path locator for `qemu-system-x86_64` (`q35`).
-pub struct OvmfFirmwareLocator<'a> {
+pub struct OvmfFirmware<'a> {
     candidates: &'a [&'a str],
 }
 
-impl<'a> OvmfFirmwareLocator<'a> {
+impl<'a> OvmfFirmware<'a> {
     /// Standard Linux distribution paths for OVMF UEFI code images.
     pub const STANDARD_PATHS: &'static [&'static str] = &[
         "/usr/share/OVMF/OVMF_CODE.fd",
@@ -690,7 +690,7 @@ impl<'a, P> QemuX86Machine<'a, P> {
 
 impl<P: ArtifactProfile> Task for QemuX86Machine<'_, P> {
     fn perform(&self) -> Result<(), String> {
-        let ovmf = OvmfFirmwareLocator::standard().locate()?;
+        let ovmf = OvmfFirmware::standard().locate()?;
         let esp =
             self.profile
                 .binary_path(self.workspace, "x86_64-unknown-none", "badger-uefi-esp.img");
@@ -963,7 +963,7 @@ impl<'a, P> QemuX86BootProbe<'a, P, X86HeadlessBootProfile> {
 
 impl<P: ArtifactProfile, D: X86BootProfile> Task for QemuX86BootProbe<'_, P, D> {
     fn perform(&self) -> Result<(), String> {
-        let ovmf = OvmfFirmwareLocator::standard().locate()?;
+        let ovmf = OvmfFirmware::standard().locate()?;
         let esp = self.artifact_profile.binary_path(
             self.workspace,
             "x86_64-unknown-none",
@@ -1047,7 +1047,7 @@ mod tests {
 
     #[test]
     fn ovmf_locator_returns_descriptive_error_when_no_candidates_exist() {
-        let locator = OvmfFirmwareLocator::new(&["/nonexistent/ovmf/OVMF_CODE.fd"]);
+        let locator = OvmfFirmware::new(&["/nonexistent/ovmf/OVMF_CODE.fd"]);
         let err = locator.locate().unwrap_err();
         assert!(err.contains("OVMF"));
     }

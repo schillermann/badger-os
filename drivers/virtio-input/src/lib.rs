@@ -6,10 +6,10 @@
 //!
 //! - Immutable value objects: [`RawInputEvent`], [`PointerBounds`], [`InputFault`].
 //! - Polymorphic contracts: [`RawEventSource`], [`InputSource`], [`InputAuditSink`].
-//! - Hardware driver: [`VirtioInputDriver`] + [`VirtioInputMemory`].
+//! - Hardware driver: [`VirtioInput`] + [`VirtioInputMemory`].
 //! - Composable decorators: [`NoRepeatRawSource`], [`EvdevInputSource`], [`CountedInputSource`],
 //!   [`AuditedInputSource`], and [`RingInputLog`].
-//! - Test fakes: [`FkRawEventSource`], [`FkInputSource`].
+//! - Test fakes: [`FakeRawEventSource`], [`FakeInputSource`].
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -20,7 +20,7 @@ use core::sync::atomic::{fence, Ordering};
 use badger_compositor::InputEvent;
 use badger_dma::{CacheCoherency, DmaAddress, DmaDirection};
 use badger_virtio::{
-    AddressTranslator, DescEntry, MmioRegisterBus, SplitVirtqueue, VirtioDeviceKind, VirtioFault,
+    AddressMap, DescEntry, MmioRegisterBus, SplitVirtqueue, VirtioDeviceKind, VirtioFault,
     VirtioMmioTransport,
 };
 
@@ -393,7 +393,7 @@ impl Default for VirtioInputMemory {
 
 /// Pure `#![forbid(unsafe_code)]` VirtIO 1.2 Input driver (`eventq`, queue 0) implementing
 /// [`RawEventSource`].
-pub struct VirtioInputDriver<'m, B, C, T> {
+pub struct VirtioInput<'m, B, C, T> {
     transport: VirtioMmioTransport<B>,
     memory: &'m mut VirtioInputMemory,
     cache: C,
@@ -401,7 +401,7 @@ pub struct VirtioInputDriver<'m, B, C, T> {
     slot_for_desc: [u8; EVENT_QUEUE_SIZE],
 }
 
-impl<'m, B, C, T> VirtioInputDriver<'m, B, C, T> {
+impl<'m, B, C, T> VirtioInput<'m, B, C, T> {
     /// Primary code-free constructor.
     #[must_use]
     const fn from_parts(
@@ -427,9 +427,7 @@ impl<'m, B, C, T> VirtioInputDriver<'m, B, C, T> {
     }
 }
 
-impl<'m, B: MmioRegisterBus, C: CacheCoherency, T: AddressTranslator>
-    VirtioInputDriver<'m, B, C, T>
-{
+impl<'m, B: MmioRegisterBus, C: CacheCoherency, T: AddressMap> VirtioInput<'m, B, C, T> {
     /// Probes, negotiates, configures `eventq` (queue 0), pre-posts all 16 device-writable
     /// event slots, and transitions the device to `DRIVER_OK`.
     pub fn initialize(
@@ -485,8 +483,8 @@ impl<'m, B: MmioRegisterBus, C: CacheCoherency, T: AddressTranslator>
     }
 }
 
-impl<B: MmioRegisterBus, C: CacheCoherency, T: AddressTranslator> RawEventSource
-    for VirtioInputDriver<'_, B, C, T>
+impl<B: MmioRegisterBus, C: CacheCoherency, T: AddressMap> RawEventSource
+    for VirtioInput<'_, B, C, T>
 {
     fn poll_raw(&mut self) -> Result<Option<RawInputEvent>, InputFault> {
         let Some(completion) = self.memory.eventq.pop_used() else {
@@ -972,13 +970,13 @@ impl<S: InputSource, L: InputAuditSink> InputSource for AuditedInputSource<S, L>
 }
 
 /// Deterministic scripted [`RawEventSource`] fake for zero-hardware tests.
-pub struct FkRawEventSource<const N: usize> {
+pub struct FakeRawEventSource<const N: usize> {
     events: [Option<RawInputEvent>; N],
     len: usize,
     cursor: usize,
 }
 
-impl<const N: usize> FkRawEventSource<N> {
+impl<const N: usize> FakeRawEventSource<N> {
     /// Code-free primary constructor for an empty scripted raw source.
     #[must_use]
     pub const fn new() -> Self {
@@ -1000,13 +998,13 @@ impl<const N: usize> FkRawEventSource<N> {
     }
 }
 
-impl<const N: usize> Default for FkRawEventSource<N> {
+impl<const N: usize> Default for FakeRawEventSource<N> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const N: usize> RawEventSource for FkRawEventSource<N> {
+impl<const N: usize> RawEventSource for FakeRawEventSource<N> {
     fn poll_raw(&mut self) -> Result<Option<RawInputEvent>, InputFault> {
         if self.cursor >= self.len {
             return Ok(None);
@@ -1018,13 +1016,13 @@ impl<const N: usize> RawEventSource for FkRawEventSource<N> {
 }
 
 /// Deterministic scripted [`InputSource`] fake for zero-hardware desktop tests.
-pub struct FkInputSource<const N: usize> {
+pub struct FakeInputSource<const N: usize> {
     events: [Option<InputEvent>; N],
     len: usize,
     cursor: usize,
 }
 
-impl<const N: usize> FkInputSource<N> {
+impl<const N: usize> FakeInputSource<N> {
     /// Code-free primary constructor for an empty scripted semantic input source.
     #[must_use]
     pub const fn new() -> Self {
@@ -1046,13 +1044,13 @@ impl<const N: usize> FkInputSource<N> {
     }
 }
 
-impl<const N: usize> Default for FkInputSource<N> {
+impl<const N: usize> Default for FakeInputSource<N> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const N: usize> InputSource for FkInputSource<N> {
+impl<const N: usize> InputSource for FakeInputSource<N> {
     fn poll_event(&mut self) -> Result<Option<InputEvent>, InputFault> {
         if self.cursor >= self.len {
             return Ok(None);
@@ -1069,7 +1067,7 @@ mod tests {
 
     #[test]
     fn evdev_translates_capslock_wasd_and_shift_through_decorator_stack() {
-        let mut raw = FkRawEventSource::<12>::new();
+        let mut raw = FakeRawEventSource::<12>::new();
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_CAPSLOCK)));
         assert!(raw.push(RawInputEvent::key_repeat(evdev::KEY_CAPSLOCK)));
         assert!(raw.push(RawInputEvent::key_release(evdev::KEY_CAPSLOCK)));
@@ -1101,7 +1099,7 @@ mod tests {
 
     #[test]
     fn evdev_scales_tablet_abs_coordinates_into_pointer_click() {
-        let mut raw = FkRawEventSource::<4>::new();
+        let mut raw = FakeRawEventSource::<4>::new();
         assert!(raw.push(RawInputEvent::new(evdev::EV_ABS, evdev::ABS_X, 16_384)));
         assert!(raw.push(RawInputEvent::new(evdev::EV_ABS, evdev::ABS_Y, 16_384)));
         assert!(raw.push(RawInputEvent::key_press(evdev::BTN_LEFT)));
@@ -1122,7 +1120,7 @@ mod tests {
 
     #[test]
     fn evdev_translates_ctrl_wasd_into_ctrl_char_events() {
-        let mut raw = FkRawEventSource::<12>::new();
+        let mut raw = FakeRawEventSource::<12>::new();
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_LEFTCTRL)));
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_W)));
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_A)));
@@ -1144,7 +1142,7 @@ mod tests {
 
     #[test]
     fn evdev_translates_alt_ad_into_alt_char_events() {
-        let mut raw = FkRawEventSource::<8>::new();
+        let mut raw = FakeRawEventSource::<8>::new();
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_LEFTALT)));
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_A)));
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_D)));

@@ -68,7 +68,7 @@ impl fmt::Display for PageMapping {
     }
 }
 
-/// Hardware memory-management unit contract (`VMSAv8-64`, `Sv48`, [`FkMmu`]).
+/// Hardware memory-management unit contract (`VMSAv8-64`, `Sv48`, [`FakeMmu`]).
 ///
 /// Named as a concrete hardware noun (`Mmu` rather than `-er`) with strictly 4 methods
 /// (`< 5` per *Elegant Objects* §3.1). Composes cleanly with [`BoundedDomainMmu`],
@@ -570,7 +570,7 @@ impl<M: Mmu> Mmu for SafeMmu<M> {
     }
 }
 
-/// Encapsulated operation counters inside [`FkMmu`].
+/// Encapsulated operation counters inside [`FakeMmu`].
 #[derive(Clone, Copy)]
 struct MmuCounters {
     activations: usize,
@@ -590,14 +590,14 @@ impl MmuCounters {
     }
 }
 
-/// First-class `no_std` fake [`Mmu`] (`FkMmu`) for deterministic unit testing.
-pub struct FkMmu<const MAX_MAPPINGS: usize> {
+/// First-class `no_std` fake [`Mmu`] (`FakeMmu`) for deterministic unit testing.
+pub struct FakeMmu<const MAX_MAPPINGS: usize> {
     active_domain: DomainId,
     store: MappingStore<MAX_MAPPINGS>,
     counters: MmuCounters,
 }
 
-impl<const MAX_MAPPINGS: usize> FkMmu<MAX_MAPPINGS> {
+impl<const MAX_MAPPINGS: usize> FakeMmu<MAX_MAPPINGS> {
     const fn from_parts(
         active_domain: DomainId,
         store: MappingStore<MAX_MAPPINGS>,
@@ -648,13 +648,13 @@ impl<const MAX_MAPPINGS: usize> FkMmu<MAX_MAPPINGS> {
     }
 }
 
-impl<const MAX_MAPPINGS: usize> Default for FkMmu<MAX_MAPPINGS> {
+impl<const MAX_MAPPINGS: usize> Default for FakeMmu<MAX_MAPPINGS> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const MAX_MAPPINGS: usize> Mmu for FkMmu<MAX_MAPPINGS> {
+impl<const MAX_MAPPINGS: usize> Mmu for FakeMmu<MAX_MAPPINGS> {
     fn activate(&mut self, domain: DomainId) -> Result<(), PlatformFault> {
         self.active_domain = domain;
         self.counters.activations = self.counters.activations.saturating_add(1);
@@ -693,7 +693,7 @@ impl<const MAX_MAPPINGS: usize> Mmu for FkMmu<MAX_MAPPINGS> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::console::FkConsole;
+    use crate::console::FakeConsole;
     use crate::frame::FrameSpan;
     use crate::ownership::BoundedPageSpace;
 
@@ -702,7 +702,7 @@ mod tests {
 
     #[test]
     fn safe_mmu_enforces_domain_bounds_null_guard_and_canonical_realm_split() {
-        let mut fake = FkMmu::<8>::new();
+        let mut fake = FakeMmu::<8>::new();
         let frame = FrameAddress::from_frame_index(128);
         let user_page = VirtualPage::from_aligned(0x0000_0000_0040_0000).unwrap();
         let kernel_page = VirtualPage::from_aligned(0xffff_0000_4008_0000).unwrap();
@@ -786,7 +786,7 @@ mod tests {
 
     #[test]
     fn owned_alias_guarded_and_sealed_kernel_decorators_compose() {
-        let mut fake = FkMmu::<8>::new();
+        let mut fake = FakeMmu::<8>::new();
         let ram = FrameSpan::new(FrameAddress::from_aligned(0x4000_0000).unwrap(), 8);
         let space = BoundedPageSpace::<1, 8>::new(ram, 4);
         let dom1 = DomainId::new(1);
@@ -876,8 +876,8 @@ mod tests {
 
     #[test]
     fn traced_mmu_decorator_logs_operations_and_preserves_remap_and_unmap() {
-        let mut log = FkConsole::<512>::new();
-        let mut fake = FkMmu::<4>::new();
+        let mut log = FakeConsole::<512>::new();
+        let mut fake = FakeMmu::<4>::new();
         let dom = DomainId::new(2);
         let page = VirtualPage::from_page_number(8);
         let frame = FrameAddress::from_frame_index(32);

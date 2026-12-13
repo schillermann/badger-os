@@ -11,7 +11,7 @@
 //!   in `#![forbid(unsafe_code)]` drivers.
 //! - Minimal [`DmaChannel`] and [`CacheCoherency`] contracts with composable Elegant Objects
 //!   decorators ([`ValidatedDma`], [`SealedDma`], [`CappedDma`], [`CoherentDma`], [`CountedDma`],
-//!   [`TracedDma`], [`SafeDma`]) and deterministic fail-fast fakes ([`FkDma`], [`FkCache`]).
+//!   [`TracedDma`], [`SafeDma`]) and deterministic fail-fast fakes ([`FakeDma`], [`FakeCache`]).
 //! - Heap-free typestate descriptor ring ([`DmaRing`]) for zero-copy bus-master and SoC DMA drivers.
 
 #![no_std]
@@ -29,9 +29,9 @@ pub use buffer::{
 };
 pub use channel::{
     CappedDma, CoherentDma, CountedDma, DmaChannel, DmaRingTrace, DmaStats, DmaTraceEvent,
-    DmaTraceSink, FkDma, SafeDma, SealedDma, TracedDma, ValidatedDma,
+    DmaTraceSink, FakeDma, SafeDma, SealedDma, TracedDma, ValidatedDma,
 };
-pub use coherency::{CacheAction, CacheCoherency, CacheEvent, CoherentCache, FkCache};
+pub use coherency::{CacheAction, CacheCoherency, CacheEvent, CoherentCache, FakeCache};
 pub use ring::{CompletedSlot, DmaRing, RingIndex, RingOccupancy, RingPushFault, SlotPoll};
 pub use storage::{CacheLineBuf, DmaPage, DmaStorage};
 pub use types::{

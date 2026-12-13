@@ -9,9 +9,7 @@ use badger_abi::{
     CapSlot, CapTransfer, Channel, ChannelHandle, IpcError, IpcMessage, IpcVerb, IrqHandle,
     MappedMmio, MmioHandle, MmioPortal, NativeGate, SafeGate, SyscallGate, WireFrame,
 };
-use badger_rpi::{
-    BcmEmmcDriver, BoundedMmioBus, RpiMmioBus, SafeSd, SdBlockDevice, SD_SECTOR_BYTES,
-};
+use badger_rpi::{BcmEmmc, BoundedMmioBus, RpiMmioBus, SafeSd, SdBlockDevice, SD_SECTOR_BYTES};
 
 const OP_SD_INFO: u64 = 0x0005_0001;
 const OP_SD_READ_HEAD: u64 = 0x0005_0002;
@@ -87,12 +85,12 @@ impl RpiMmioBus for MappedRpiBus {
 }
 
 /// Isolated `EL0` Raspberry Pi SD/EMMC2 block service loop confined by `MmioCap` & `ChannelCap`.
-struct RpiSdService<G> {
+struct RpiSd<G> {
     desc: DriverDescriptor,
     gate: G,
 }
 
-impl<G: SyscallGate> RpiSdService<G> {
+impl<G: SyscallGate> RpiSd<G> {
     const fn new(desc: DriverDescriptor, gate: G) -> Self {
         Self { desc, gate }
     }
@@ -102,7 +100,7 @@ impl<G: SyscallGate> RpiSdService<G> {
             .map_page(0, self.desc.mmio_vpage)
             .expect("EMMC2 MmioCap map failed");
         let bus = BoundedMmioBus::new(MappedRpiBus::new(mapped), EMMC_APERTURE_BYTES);
-        let emmc = BcmEmmcDriver::init(bus, DEFAULT_PARTITION_SECTORS, EMMC_POLL_BUDGET)
+        let emmc = BcmEmmc::init(bus, DEFAULT_PARTITION_SECTORS, EMMC_POLL_BUDGET)
             .expect("Raspberry Pi SD/EMMC2 init failed");
         let mut sd = SafeSd::new(emmc, 0, DEFAULT_PARTITION_SECTORS);
 
@@ -180,7 +178,7 @@ impl<G: SyscallGate> RpiSdService<G> {
 pub extern "C" fn _start(raw_descriptor: u64) -> ! {
     let desc = DriverDescriptor::decode(raw_descriptor);
     let gate = SafeGate::new(NativeGate::new());
-    RpiSdService::new(desc, gate).run()
+    RpiSd::new(desc, gate).run()
 }
 
 #[panic_handler]

@@ -3,11 +3,11 @@ use std::thread;
 
 use badger_core::{
     AsidSupport, CapTransfer, Console, ContextBank, ContextFault, DmaStreamId, DomainId,
-    DriverAdmissionPolicy, EventSource, FkIommu, FkIrqChip, FkSocDmaEngine, FkTimer, FrameAddress,
-    HardwareCapabilities, IoVirtualPage, Iommu, IommuFault, IommuMapping, IommuSupport, IrqLine,
-    KernelEvent, KernelIntent, Mmu, PacSupport, PageAccess, PageMapping, Platform, PlatformFault,
-    SafeContextBank, SafeTimer, Scribe, SocDmaEngine, SocDmaTransfer, SyscallPayload,
-    TaskBootstrap, Timer, TimerIrqEventSource, TimerQuantum, VirtualPage,
+    DriverAdmissionPolicy, EventSource, FakeIommu, FakeIrqChip, FakeSocDma, FakeTimer,
+    FrameAddress, HardwareCapabilities, IoVirtualPage, Iommu, IommuFault, IommuMapping,
+    IommuSupport, IrqLine, KernelEvent, KernelIntent, Mmu, PacSupport, PageAccess, PageMapping,
+    Platform, PlatformFault, SafeContextBank, SafeTimer, Scribe, SocDma, SocDmaTransfer,
+    SyscallPayload, TaskBootstrap, Timer, TimerIrqEventSource, TimerQuantum, VirtualPage,
 };
 
 const MAX_SIM_DOMAINS: u16 = 64;
@@ -23,18 +23,18 @@ const SIM_MAX_QUANTUM: TimerQuantum = match TimerQuantum::from_millis(1_000) {
 
 /// Cohesive simulated interrupt-and-timer plane inside [`LinuxSimPlatform`].
 struct SimulatedInterrupts {
-    irq_chip: FkIrqChip<64, 16>,
-    timer: SafeTimer<FkTimer<16>>,
+    irq_chip: FakeIrqChip<64, 16>,
+    timer: SafeTimer<FakeTimer<16>>,
 }
 
 impl SimulatedInterrupts {
     const fn new() -> Self {
         Self {
-            irq_chip: FkIrqChip::new(),
+            irq_chip: FakeIrqChip::new(),
             timer: SafeTimer::new(
                 SIM_MIN_QUANTUM,
                 SIM_MAX_QUANTUM,
-                FkTimer::new(SIM_TIMER_IRQ),
+                FakeTimer::new(SIM_TIMER_IRQ),
             ),
         }
     }
@@ -158,17 +158,17 @@ impl ContextBank for SimulatedContexts {
 
 /// Cohesive simulated SoC DMA engine and optional IOMMU/SMMU plane inside [`LinuxSimPlatform`].
 struct SimulatedDma {
-    soc_engine: FkSocDmaEngine<16>,
-    iommu: Option<FkIommu<16>>,
+    soc_engine: FakeSocDma<16>,
+    iommu: Option<FakeIommu<16>>,
     quiesced_streams: Vec<DmaStreamId>,
 }
 
 impl SimulatedDma {
     const fn new(iommu_present: bool) -> Self {
         Self {
-            soc_engine: FkSocDmaEngine::new(),
+            soc_engine: FakeSocDma::new(),
             iommu: if iommu_present {
-                Some(FkIommu::new())
+                Some(FakeIommu::new())
             } else {
                 None
             },
@@ -363,7 +363,7 @@ impl LinuxSimPlatform {
             .dma
             .iommu
             .as_ref()
-            .map_or(0, FkIommu::iotlb_flushes)
+            .map_or(0, FakeIommu::iotlb_flushes)
     }
 }
 
@@ -474,7 +474,7 @@ mod tests {
     use super::*;
     use badger_core::{
         AccessAttempt, AsidCompensatedPlatform, BoundedPageSpace, CheckedMmuPlatform, CoreReaction,
-        CpuQuota, ExitReason, FaultKind, FkConsole, FrameDisposition, FrameSpan, Kernel,
+        CpuQuota, ExitReason, FakeConsole, FaultKind, FrameDisposition, FrameSpan, Kernel,
         LiveKernel, Microkernel, OwnershipGuardedPlatform, OwnershipTransition, PageFaultRecord,
         PageSpace, PeriodicTimerPlatform, ProcessBlueprint, ProcessFault, ProcessMemoryOp,
         ProcessQuota, ProcessSpace, ProcessSpec, ProcessStep, ProcessTable, RamQuota,
@@ -631,7 +631,7 @@ mod tests {
         // Disarmed by default -> IdleWake:
         assert_eq!(sim.next_event(), KernelEvent::IdleWake);
 
-        let mut boot_log = FkConsole::<512>::new();
+        let mut boot_log = FakeConsole::<512>::new();
         let mut live = Microkernel::new(PeriodicTimerPlatform::new(
             ten_ms,
             AsidCompensatedPlatform::new(&mut sim),
@@ -682,7 +682,7 @@ mod tests {
             .unwrap(),
         );
 
-        let mut boot_log = FkConsole::<512>::new();
+        let mut boot_log = FakeConsole::<512>::new();
         {
             let mut platform =
                 PeriodicTimerPlatform::new(ten_ms, AsidCompensatedPlatform::new(&mut sim));
@@ -757,7 +757,7 @@ mod tests {
     fn linux_sim_unified_ipc_routes_six_word_rpc_and_unmaps_moved_page_from_sender() {
         use badger_core::{
             CapSlot, CapTransfer, Capability, ChannelCap, ChannelRights, CoreReaction, EndpointId,
-            FkProcessSpace, IpcReaction, IpcVerb, ProcessCapOp, ProcessCapOutcome,
+            FakeProcessSpace, IpcReaction, IpcVerb, ProcessCapOp, ProcessCapOutcome,
             ProcessMemoryOutcome, Reaction, RendezvousEndpointBank, SafeEndpointBank,
             SyscallPayload,
         };
@@ -773,7 +773,7 @@ mod tests {
         .unwrap();
 
         let span = FrameSpan::new(FrameAddress::from_aligned(0x7000_0000).unwrap(), 4);
-        let processes = SafeProcessSpace::new(16, 4, FkProcessSpace::<4, 8, 4>::new(span));
+        let processes = SafeProcessSpace::new(16, 4, FakeProcessSpace::<4, 8, 4>::new(span));
         let endpoints = SafeEndpointBank::new(8, 4, RendezvousEndpointBank::<4, 4>::new());
         let mut ipc = IpcReaction::new(processes, endpoints, CoreReaction::new());
 
@@ -905,7 +905,7 @@ mod tests {
     #[test]
     fn badger_abi_wire_frame_and_envelope_pool_match_badger_core_ipc_abi_bit_for_bit() {
         use badger_abi::{
-            ChannelHandle, EnvelopePool, ExclusivePage, FkGate, FrozenEnvelope, IpcMessage,
+            ChannelHandle, EnvelopePool, ExclusivePage, FakeGate, FrozenEnvelope, IpcMessage,
             PageCourier, SafeGate, WireFrame,
         };
         use badger_core::{CapSlot, CapTransfer, IpcControl, IpcStatus, IpcVerb, SyscallPayload};
@@ -981,7 +981,7 @@ mod tests {
         assert_eq!(frozen_env.record_count(), 2);
 
         // Send Call + Move through badger-abi PageCourier + SafeGate and verify exact badger-core decode:
-        let mut fk = FkGate::<2>::empty();
+        let mut fk = FakeGate::<2>::empty();
         fk.enqueue(WireFrame::delivery(
             [0xdead, 0xbeef, 0, 0, 0, 0],
             badger_abi::CapTransfer::Freeze(badger_abi::CapSlot::new(5)),
@@ -1023,8 +1023,8 @@ mod tests {
             DomainId, DriverReaction, FrameAddress, FrameSpan, IpcVerb, IrqLine, KernelEvent,
             MmioCap, OwnedPageSpace, PageAccess, PageFaultRecord, ProcessBlueprint, ProcessCapOp,
             ProcessCapOutcome, ProcessQuota, ProcessSpec, ProcessTable, QuantumWindow, RamQuota,
-            Reaction, RendezvousEndpointBank, RoundRobinSchedule, SafeEndpointBank, SafeIrqRouter,
-            SafeProcessSpace, SafeSchedule, SandboxProfile, SyscallPayload, TableIrqRouter,
+            Reaction, RendezvousEndpointBank, RoundRobinSchedule, SafeEndpointBank, SafeIrqLines,
+            SafeProcessSpace, SafeSchedule, SandboxProfile, SyscallPayload, TableIrqLines,
             TaskBootstrap, TimerQuantum, VirtualPage,
         };
 
@@ -1052,7 +1052,7 @@ mod tests {
             ProcessTable::<_, _, 4, 8, 8>::new(sched, OwnedPageSpace::<_, 16>::new(frames)),
         );
         let endpoints = SafeEndpointBank::new(8, 4, RendezvousEndpointBank::<4, 4>::new());
-        let irqs = SafeIrqRouter::new(1020, 4, TableIrqRouter::<4>::new());
+        let irqs = SafeIrqLines::new(1020, 4, TableIrqLines::<4>::new());
         let mut driver = DriverReaction::new(procs, endpoints, irqs, CoreReaction::new());
 
         let dom1 = DomainId::new(1);
@@ -1168,7 +1168,7 @@ mod tests {
     #[test]
     fn linux_sim_fdt_board_discovery_feeds_usable_ram_and_mmio_cap_bounds() {
         use badger_core::{
-            BoardInventory, BoardLabel, BoundedDeviceTree, DeviceKind, DeviceTree, FkDeviceTree,
+            BoardInventory, BoardLabel, BoundedDeviceTree, DeviceKind, DeviceTree, FakeDeviceTree,
             IrqLine, MmioCap, PeripheralEntry, PeripheralList, PhysicalSpan,
             ReservedBlobDeviceTree, SpanList,
         };
@@ -1196,7 +1196,7 @@ mod tests {
         let dtb_span = PhysicalSpan::new(0x4000_0000, 0x2000).unwrap();
         let tree = ReservedBlobDeviceTree::new(
             dtb_span,
-            BoundedDeviceTree::new(64 * 1024 * 1024, FkDeviceTree::yielding(inventory)),
+            BoundedDeviceTree::new(64 * 1024 * 1024, FakeDeviceTree::yielding(inventory)),
         );
         let board = tree.discover().expect("decorated DeviceTree must succeed");
         assert!(!board.is_ram_usable(PhysicalSpan::new(0x4000_0000, 0x1000).unwrap()));
@@ -1220,7 +1220,7 @@ mod tests {
         };
         use badger_dma::{
             CacheAction, CacheEvent, CoherentDma, DeviceResetProof, DmaAddress, DmaBuf,
-            DmaDirection, DmaPage, DmaRange, DmaRing, FkCache, FkDma, RingOccupancy, SafeDma,
+            DmaDirection, DmaPage, DmaRange, DmaRing, FakeCache, FakeDma, RingOccupancy, SafeDma,
         };
 
         // Kernel grants an attenuated DmaCap (stream 0, max 2 pages) to a DMA driver sandbox:
@@ -1245,8 +1245,8 @@ mod tests {
         let dma_handle = DmaHandle::new(AbiCapSlot::new(core_dma_slot.index()));
         let mut ring = DmaRing::<DmaPage, 2>::new(dma_handle);
         let mut channel = CoherentDma::<_, _, 4>::new(
-            SafeDma::new(FkDma::<4>::with_latency(1)),
-            FkCache::<8>::new(),
+            SafeDma::new(FakeDma::<4>::with_latency(1)),
+            FakeCache::<8>::new(),
         );
 
         let slot0 = ring
@@ -1340,8 +1340,8 @@ mod tests {
             CapFault, Capability, ContiguousFramePool, DmaCap, DmaGuardedPageSpace, DriverReaction,
             FrameFault, MemoryFault, OwnedPageSpace, ProcessCapOp, ProcessCapOutcome, ProcessDma,
             ProcessMemoryOutcome, QuarantineFault, Reaction, RendezvousEndpointBank,
-            SafeDmaQuarantine, SafeEndpointBank, SafeIrqRouter, StreamResetProof,
-            TableDmaQuarantine, TableIrqRouter,
+            SafeDmaQuarantine, SafeEndpointBank, SafeIrqLines, StreamResetProof,
+            TableDmaQuarantine, TableIrqLines,
         };
 
         let mut sim = LinuxSimPlatform::new();
@@ -1368,7 +1368,7 @@ mod tests {
             ProcessTable::<_, _, 4, 8, 8>::new(RoundRobinSchedule::<4>::new(), page_space),
         );
         let endpoints = SafeEndpointBank::new(8, 4, RendezvousEndpointBank::<4, 4>::new());
-        let irqs = SafeIrqRouter::new(64, 8, TableIrqRouter::<8>::new());
+        let irqs = SafeIrqLines::new(64, 8, TableIrqLines::<8>::new());
         let mut driver = DriverReaction::new(processes, endpoints, irqs, CoreReaction::new());
 
         let drv = DomainId::new(1);
@@ -2160,7 +2160,7 @@ mod tests {
     #[test]
     fn linux_sim_init_spawns_manifest_services_enforces_least_privilege_and_routes_ipc() {
         use badger_core::{
-            BoardInventory, BoardLabel, BootLauncher, BootManifest, CapFault, CapGrantSpec,
+            BoardInventory, BoardLabel, BootManifest, BootSequence, CapFault, CapGrantSpec,
             CapSlot, ChannelRights, ContiguousFramePool, DeviceKind, EndpointBank, EndpointId,
             InitFault, IpcFault, IpcPortal, IpcVerb, OwnedPageSpace, PeripheralEntry,
             PeripheralList, PhysicalSpan, ProcessFault, ProcessMemoryOutcome,
@@ -2241,7 +2241,7 @@ mod tests {
         >::new(RoundRobinSchedule::<8>::new(), pages);
 
         let authority = SafeRootAuthority::new(4, TableRootAuthority::<4>::new(inventory, caps));
-        let mut launcher = BootLauncher::new(authority);
+        let mut launcher = BootSequence::new(authority);
         let receipts = launcher
             .launch(&bundle, &mut processes, &mut sim)
             .expect("init launches boot manifest");
@@ -2381,15 +2381,15 @@ mod tests {
     #[test]
     fn linux_sim_virtio_drivers_and_three_tier_netcap_enforced_from_manifest() {
         use badger_core::{
-            BoardInventory, BoardLabel, BootLauncher, BootManifest, CapGrantSpec,
+            BoardInventory, BoardLabel, BootManifest, BootSequence, CapGrantSpec,
             ContiguousFramePool, DeviceKind, FrameAddress, FrameSpan, IrqLine, OwnedPageSpace,
             PeripheralEntry, PeripheralList, PhysicalSpan, ProcessTable, RoundRobinSchedule,
             SafeRootAuthority, ServiceLabel, SpanList, TableRootAuthority,
         };
         use badger_virtio::{
-            BlockDevice, BlockFault, BoundedBlock, FkBlockDevice, FkNetDevice, IpClass, Ipv4Addr,
-            MacAddress, NetCap, NetCapDevice, NetDenyReason, NetDevice, NetFault, NetScope,
-            ReadOnlyBlock, SectorId, ETHERTYPE_IPV4, SECTOR_SIZE,
+            BlockDevice, BlockFault, BoundedBlock, FakeBlockDevice, FakeNetDevice, IpClass,
+            Ipv4Addr, MacAddress, NetCap, NetCapDevice, NetDenyReason, NetDevice, NetFault,
+            NetScope, ReadOnlyBlock, SectorId, ETHERTYPE_IPV4, SECTOR_SIZE,
         };
 
         let mut ram = SpanList::new();
@@ -2464,7 +2464,7 @@ mod tests {
             4,
             TableRootAuthority::<4>::new(inventory, sim.capabilities()),
         );
-        let mut launcher = BootLauncher::new(authority);
+        let mut launcher = BootSequence::new(authority);
         let receipts = launcher
             .launch(&bundle, &mut processes, &mut sim)
             .expect("virtio drivers should launch cleanly");
@@ -2490,7 +2490,7 @@ mod tests {
             .is_some());
 
         // Exercise bounded + read-only block confinement
-        let mut blk = BoundedBlock::new(FkBlockDevice::<32>::new(), 8, 4);
+        let mut blk = BoundedBlock::new(FakeBlockDevice::<32>::new(), 8, 4);
         let mut sector = [0_u8; SECTOR_SIZE];
         sector[..8].copy_from_slice(b"STORE-OK");
         blk.write_sector(SectorId::new(0), &sector).unwrap();
@@ -2514,7 +2514,7 @@ mod tests {
         let web_pkt = make_ipv4(Ipv4Addr::new(10, 0, 2, 15), Ipv4Addr::new(1, 1, 1, 1));
         let mac = MacAddress::new([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
 
-        let mut offline = NetCapDevice::new(FkNetDevice::<4>::new(mac), NetCap::offline());
+        let mut offline = NetCapDevice::new(FakeNetDevice::<4>::new(mac), NetCap::offline());
         assert_eq!(
             offline.transmit(&lan_pkt),
             Err(NetFault::PolicyDenied(NetDenyReason::OfflineScope))
@@ -2545,20 +2545,20 @@ mod tests {
     fn linux_sim_badger_store_crash_injection_merkle_gc_and_virtio_bridge() {
         use badger_store::{
             BlockDevice as StoreBlockDevice, BlockId, BootTarget, CountedDevice,
-            CrashInjectingDevice, CrashPolicy, DeviceFault, LogStore, ObjectStore, RootId,
+            CrashInjectedDevice, CrashPolicy, DeviceFault, LogStore, ObjectStore, RootId,
             StoreFault, BLOCK_SIZE,
         };
         use badger_virtio::{
-            BlockDevice as VirtioBlockDevice, BlockFault, FkBlockDevice, SectorId,
+            BlockDevice as VirtioBlockDevice, BlockFault, FakeBlockDevice, SectorId,
         };
 
         /// Thin adapter bridging `badger-virtio::BlockDevice` into `badger-store::BlockDevice`.
         struct VirtioStoreBridge<B>(B);
 
         fn snapshot_virtio(
-            src: &mut VirtioStoreBridge<FkBlockDevice<48>>,
-        ) -> VirtioStoreBridge<FkBlockDevice<48>> {
-            let mut dst = VirtioStoreBridge(FkBlockDevice::<48>::new());
+            src: &mut VirtioStoreBridge<FakeBlockDevice<48>>,
+        ) -> VirtioStoreBridge<FakeBlockDevice<48>> {
+            let mut dst = VirtioStoreBridge(FakeBlockDevice::<48>::new());
             let mut buf = [0u8; BLOCK_SIZE];
             for idx in 0..src.block_count() {
                 src.read_block(BlockId::new(idx), &mut buf).unwrap();
@@ -2610,10 +2610,10 @@ mod tests {
             }
         }
 
-        // 1. Format on top of VirtIO block bridge + CountedDevice + CrashInjectingDevice
-        let mut raw_virtio = VirtioStoreBridge(FkBlockDevice::<48>::new());
+        // 1. Format on top of VirtIO block bridge + CountedDevice + CrashInjectedDevice
+        let mut raw_virtio = VirtioStoreBridge(FakeBlockDevice::<48>::new());
         let mut crash_dev =
-            CrashInjectingDevice::<_, 16>::new(&mut raw_virtio, CrashPolicy::Healthy);
+            CrashInjectedDevice::<_, 16>::new(&mut raw_virtio, CrashPolicy::Healthy);
         let mut counted = CountedDevice::new(&mut crash_dev);
         let (bundle_bytes, bundle_root, data_v1, sys_v1) = {
             let mut store = LogStore::<_, 46, 16>::format(&mut counted, 6).unwrap();
@@ -2651,7 +2651,7 @@ mod tests {
             for torn_bytes in [0usize, 64, 256, 480] {
                 let mut clone_disk = snapshot_virtio(&mut raw_virtio);
                 let mut sim_dev =
-                    CrashInjectingDevice::<_, 16>::new(&mut clone_disk, CrashPolicy::Healthy);
+                    CrashInjectedDevice::<_, 16>::new(&mut clone_disk, CrashPolicy::Healthy);
                 let (data_v2, commit_res) = {
                     let mut s = LogStore::<_, 46, 16>::mount(&mut sim_dev).unwrap();
                     let data_v2 = s.put_object(b"app-state-v2-crashed").unwrap();
@@ -2683,7 +2683,7 @@ mod tests {
 
         // 4. Pending system update crash -> automatic fallback to confirmed v1
         let mut crash_dev =
-            CrashInjectingDevice::<_, 16>::new(&mut raw_virtio, CrashPolicy::Healthy);
+            CrashInjectedDevice::<_, 16>::new(&mut raw_virtio, CrashPolicy::Healthy);
         {
             let mut s = LogStore::<_, 46, 16>::mount(&mut crash_dev).unwrap();
             let sys_v2 = s.put_object(b"badger-system-v2-panic").unwrap();
@@ -2747,16 +2747,16 @@ mod tests {
     fn linux_sim_capability_storage_service_realms_portals_quotas_and_crash_safety() {
         use badger_storage::{
             AccessMode, AppId, ChaCha20Poly1305, ContainerArchive, CountedStorage, PathFault,
-            PortalFault, PortalRights, QuotaFault, QuotaLimit, RealmId, RealmKey, ScopedPath,
-            StorageFault, StorageOps, StorageService,
+            PortalFault, PortalRights, QuotaFault, QuotaLimit, RealmId, RealmKey, RealmStorage,
+            ScopedPath, Storage, StorageFault,
         };
-        use badger_store::{CrashInjectingDevice, CrashPolicy, FkRamDisk, LogStore};
+        use badger_store::{CrashInjectedDevice, CrashPolicy, FakeRamDisk, LogStore};
 
-        // 1. Mount CrashInjectingDevice -> LogStore -> StorageService -> CountedStorage
-        let disk = FkRamDisk::<128>::new();
-        let crash_dev = CrashInjectingDevice::<_, 32>::new(disk, CrashPolicy::Healthy);
+        // 1. Mount CrashInjectedDevice -> LogStore -> RealmStorage -> CountedStorage
+        let disk = FakeRamDisk::<128>::new();
+        let crash_dev = CrashInjectedDevice::<_, 32>::new(disk, CrashPolicy::Healthy);
         let store = LogStore::<_, 128, 32, 16, 4>::format(crash_dev, 8).unwrap();
-        let (svc, owner) = StorageService::<_, _, 4, 8, 8, 8, 1024, 1600>::bootstrap(
+        let (svc, owner) = RealmStorage::<_, _, 4, 8, 8, 8, 1024, 1600>::bootstrap(
             store,
             ChaCha20Poly1305::new(),
             0x5402_A6E0_0000_0001,
@@ -2898,17 +2898,17 @@ mod tests {
         use badger_abi::{CapSlot, ChannelHandle, FrozenPage};
         use badger_privacy::{
             AuditedClipboard, AuditedConsole, AuditedMediaGate, AuditedSettings, ClipboardChannel,
-            ClipboardFault, CompositorInput, DriverCapProfile, FakeSensorDriver, GestureClipboard,
-            GestureKind, HardwareMuteSwitch, LockoutConsole, MediaBroker, MediaFault, MediaGate,
-            NetworkBlindDriver, OperatorConsole, RingAuditLog, SameRealmClipboard,
-            SecureAttentionKey, SensorDriver, SensorKind, SessionAuthority, SettingKey,
+            ClipboardFault, CompositorInput, DriverCapProfile, FakeSensor, GestureClipboard,
+            GestureKind, HardwareMuteSwitch, LockoutConsole, MediaFault, MediaGate,
+            NetworkBlindSensor, OperatorConsole, RingAuditLog, SameRealmClipboard,
+            SecureAttentionKey, Sensor, SensorKind, SessionAuthority, SessionMediaGate, SettingKey,
             SettingValue, SettingsCatalog, SettingsVault, SingleConsumeClipboard, Theme, UserId,
             WindowId,
         };
         use badger_storage::{
-            AccessMode, AppId, ChaCha20Poly1305, QuotaLimit, RealmId, StorageService,
+            AccessMode, AppId, ChaCha20Poly1305, QuotaLimit, RealmId, RealmStorage,
         };
-        use badger_store::{ContentHash, FkRamDisk, LogStore};
+        use badger_store::{ContentHash, FakeRamDisk, LogStore};
 
         // 1. Sudo-free Multi-User Login & Trusted Path Operator Console
         let owner = UserId::new(1).unwrap();
@@ -3024,18 +3024,18 @@ mod tests {
         assert!(!clipboard.has_staged());
 
         // 4. Media/Sensor Broker: network-blind drivers, consent, indicator & DMA cut-off
-        let mic = NetworkBlindDriver::new(FakeSensorDriver::new(
+        let mic = NetworkBlindSensor::new(FakeSensor::new(
             SensorKind::Microphone,
             DriverCapProfile::isolated_hardware(1, 1, 1),
             100,
         ));
-        let cam = NetworkBlindDriver::new(FakeSensorDriver::new(
+        let cam = NetworkBlindSensor::new(FakeSensor::new(
             SensorKind::Camera,
             DriverCapProfile::isolated_hardware(1, 1, 1),
             200,
         ));
         let mut media = AuditedMediaGate::new(
-            HardwareMuteSwitch::new(MediaBroker::<_, _, 4>::new(0x7001, mic, cam).unwrap()),
+            HardwareMuteSwitch::new(SessionMediaGate::<_, _, 4>::new(0x7001, mic, cam).unwrap()),
             RingAuditLog::<16>::new(),
         );
         let mic_cap = media
@@ -3059,10 +3059,10 @@ mod tests {
 
         // 5. Owner deletes Alice from Operator Console and purges her encrypted realm without decrypting
         console.logout_user(alice_session).unwrap();
-        let disk = FkRamDisk::<64>::new();
+        let disk = FakeRamDisk::<64>::new();
         let store = LogStore::<_, 64, 16, 8, 4>::format(disk, 4).unwrap();
         let (mut storage, owner_storage_cap) =
-            StorageService::<_, _, 4, 4, 8, 8, 512, 1024>::bootstrap(
+            RealmStorage::<_, _, 4, 4, 8, 8, 512, 1024>::bootstrap(
                 store,
                 ChaCha20Poly1305::new(),
                 0x7001,
@@ -3086,29 +3086,29 @@ mod tests {
     fn dynamic_elf_loader_and_interactive_shell_end_to_end_from_storage_bundles() {
         use badger_abi::{CapSlot, ChannelHandle, FrozenPage};
         use badger_loader::{
-            AppLoader, ArchPinnedLoader, AuditedLoader, BundleElfSource, DigestVerifiedSource,
-            DynamicAppLoader, ElfArch, FkPageCanvas, LoaderAuditEvent, PagePerm, PieOnlyLoader,
-            QuotaLimitedLoader, RingLoaderLog, SizeBoundedSource, SlidingAslrBias,
-            SyntheticElfBuilder, DEFAULT_BUNDLE_ELF_PATH,
+            AppLaunch, ArchPinnedLaunch, AuditedLaunch, BundleElfSource, DigestVerifiedSource,
+            DynamicAppLaunch, ElfArch, FakePageCanvas, LoaderAuditEvent, PagePerm, PieOnlyLaunch,
+            QuotaLimitedLaunch, RingLoaderLog, SizeBoundedSource, SlidingAslrBias, SyntheticElf,
+            DEFAULT_BUNDLE_ELF_PATH,
         };
         use badger_privacy::{
             OperatorConsole, SecureAttentionKey, SessionAuthority, SettingsCatalog, SettingsVault,
             UserId,
         };
         use badger_shell::{
-            InteractiveShell, MemoryTerminal, PromptedTerminal, RealmShellEnv, ShellEnv,
+            BufferedTerminal, InteractiveShell, PromptedTerminal, RealmShellEnv, ShellEnv,
             TranscriptTerminal,
         };
         use badger_storage::{
-            AppId, ChaCha20Poly1305, ContainerArchive, QuotaLimit, RealmId, RealmKey, ScopedPath,
-            StorageService,
+            AppId, ChaCha20Poly1305, ContainerArchive, QuotaLimit, RealmId, RealmKey, RealmStorage,
+            ScopedPath,
         };
-        use badger_store::{FkRamDisk, LogStore, Sha256};
+        use badger_store::{FakeRamDisk, LogStore, Sha256};
 
         // 1. Provision encrypted user realm in badger-storage and install two PIE demo app bundles
-        let disk = FkRamDisk::<32>::new();
+        let disk = FakeRamDisk::<32>::new();
         let store = LogStore::<_, 32, 16, 8, 4>::format(disk, 4).unwrap();
-        let (mut storage, owner_cap) = StorageService::<_, _, 2, 4, 4, 4, 1536, 2048>::bootstrap(
+        let (mut storage, owner_cap) = RealmStorage::<_, _, 2, 4, 4, 4, 1536, 2048>::bootstrap(
             store,
             ChaCha20Poly1305::new(),
             0x8001,
@@ -3126,7 +3126,7 @@ mod tests {
         let elf_path = ScopedPath::parse(DEFAULT_BUNDLE_ELF_PATH).unwrap();
 
         let mut calc_elf = [0u8; 0x600];
-        let calc_len = SyntheticElfBuilder::aarch64_pie(0x1200)
+        let calc_len = SyntheticElf::aarch64_pie(0x1200)
             .write_into(&mut calc_elf)
             .unwrap();
         let mut calc_hasher = Sha256::new();
@@ -3145,7 +3145,7 @@ mod tests {
             .unwrap();
 
         let mut echo_elf = [0u8; 0x600];
-        let echo_len = SyntheticElfBuilder::aarch64_pie(0x1200)
+        let echo_len = SyntheticElf::aarch64_pie(0x1200)
             .write_into(&mut echo_elf)
             .unwrap();
         let mut echo_hasher = Sha256::new();
@@ -3176,14 +3176,14 @@ mod tests {
         verified_source.pin(demo_calc, calc_digest).unwrap();
         verified_source.pin(demo_echo, echo_digest).unwrap();
 
-        // 3. Stack DynamicAppLoader -> PieOnlyLoader -> ArchPinnedLoader -> QuotaLimitedLoader -> AuditedLoader
-        let core_loader = DynamicAppLoader::<_, _, 4>::new(
+        // 3. Stack DynamicAppLaunch -> PieOnlyLaunch -> ArchPinnedLaunch -> QuotaLimitedLaunch -> AuditedLaunch
+        let core_loader = DynamicAppLaunch::<_, _, 4>::new(
             SlidingAslrBias::default_user_window(0xbad6_e205),
-            FkPageCanvas::<8>::new(),
+            FakePageCanvas::<8>::new(),
         );
-        let loader = AuditedLoader::new(
-            QuotaLimitedLoader::new(
-                ArchPinnedLoader::new(PieOnlyLoader::new(core_loader), ElfArch::Aarch64),
+        let loader = AuditedLaunch::new(
+            QuotaLimitedLaunch::new(
+                ArchPinnedLaunch::new(PieOnlyLaunch::new(core_loader), ElfArch::Aarch64),
                 4,
                 8,
             ),
@@ -3234,7 +3234,7 @@ mod tests {
         assert!(env.register_alias("demo-echo", demo_echo));
 
         // 5. Run InteractiveShell through PromptedTerminal + TranscriptTerminal
-        let mut mem_term = MemoryTerminal::<32, 128>::new();
+        let mut mem_term = BufferedTerminal::<32, 128>::new();
         for line in [
             "whoami",
             "apps",
@@ -3303,13 +3303,13 @@ mod tests {
     #[test]
     fn raspberry_pi_gpio_mailbox_dma_and_sd_emmc_store_end_to_end() {
         use badger_rpi::{
-            BcmEmmcDriver, BcmGpio, BoardProfile, BoundedBusMap, BusAddressMap, ClockId,
-            CountedMailbox, DirectBusMap, DmaChannelId, DmaTransferRequest, Dreq, FirmwareQueries,
-            FkEmmcBus, FkMailbox, FkMmioBus, FkSocDma, GpioController, GpioFault, GpioPin,
-            IommuSupport, MailboxFault, PinFunction, PinLevel, PinMask, PinPull, PowerDeviceId,
-            PowerState, PropertyTag, ReadOnlySd, RetriedMailbox, Rp1Gpio, RpiDmaFault, RpiModel,
-            SafeGpio, SafeSd, SafeSocDma, SdBlockDevice, SdFault, SocDmaEngine, TagFilteredMailbox,
-            TransferMode, SD_SECTOR_BYTES,
+            BcmEmmc, BcmGpio, BoardProfile, BoundedBusMap, BusAddressMap, ClockId, CountedMailbox,
+            DirectBusMap, DmaChannelId, DmaTransferRequest, Dreq, FakeEmmcBus, FakeMailbox,
+            FakeMmioBus, FakeSocDma, FirmwareQueries, GpioBank, GpioFault, GpioPin, IommuSupport,
+            MailboxFault, PinFunction, PinLevel, PinMask, PinPull, PowerDeviceId, PowerState,
+            PropertyTag, ReadOnlySd, RetriedMailbox, Rp1Gpio, RpiDmaFault, RpiModel, SafeGpio,
+            SafeSd, SafeSocDma, SdBlockDevice, SdFault, SocDma, TagFilteredMailbox, TransferMode,
+            SD_SECTOR_BYTES,
         };
         use badger_store::{
             BlockDevice as StoreBlockDevice, BlockId, DeviceFault, BLOCK_SIZE as STORE_BLOCK_BYTES,
@@ -3379,7 +3379,7 @@ mod tests {
         let allowed = PinMask::single(p14)
             .union(PinMask::single(p15))
             .union(PinMask::single(p42));
-        let mut gpio = SafeGpio::new(BcmGpio::pi4(FkMmioBus::<64>::new()), allowed);
+        let mut gpio = SafeGpio::new(BcmGpio::pi4(FakeMmioBus::<64>::new()), allowed);
         gpio.set_function(p14, PinFunction::Alt0).unwrap();
         gpio.set_pull(p15, PinPull::PullUp).unwrap();
         gpio.set_function(p42, PinFunction::Output).unwrap();
@@ -3390,7 +3390,7 @@ mod tests {
         );
         assert_eq!(gpio.metrics().denied_ops(), 1);
 
-        let mut rp1 = Rp1Gpio::pi5_bank0(FkMmioBus::<256>::new());
+        let mut rp1 = Rp1Gpio::pi5_bank0(FakeMmioBus::<256>::new());
         let p4 = GpioPin::new(4).unwrap();
         rp1.set_function(p4, PinFunction::Output).unwrap();
         rp1.write_level(p4, PinLevel::High).unwrap();
@@ -3398,7 +3398,7 @@ mod tests {
         // 3. VideoCore Property Mailbox with tag allowlist + retry + telemetry
         let mbox = CountedMailbox::new(RetriedMailbox::new(
             TagFilteredMailbox::new(
-                FkMailbox::new(0x00c0_3114, 0x3b40_0000, 200_000_000, 47_500, 1),
+                FakeMailbox::new(0x00c0_3114, 0x3b40_0000, 200_000_000, 47_500, 1),
                 [
                     PropertyTag::GetBoardRevision,
                     PropertyTag::SetPowerState,
@@ -3425,7 +3425,7 @@ mod tests {
         // 4. Central SoC DMA with channel confinement, byte quota & DMA Quarantine quiesce()
         let ch4 = DmaChannelId::new(4).unwrap();
         let ch6 = DmaChannelId::new(6).unwrap();
-        let mut dma = SafeSocDma::new(FkSocDma::new(), ch4, 4096);
+        let mut dma = SafeSocDma::new(FakeSocDma::new(), ch4, 4096);
         let receipt = dma
             .submit(DmaTransferRequest::new(
                 ch4,
@@ -3455,7 +3455,7 @@ mod tests {
         assert_eq!(dma.metrics().quiesces(), 1);
 
         // 5. SD/EMMC2 controller init + partition confinement + ReadOnlySd + badger-store bridge
-        let emmc = BcmEmmcDriver::init(FkEmmcBus::<64>::new(), 64, 32).unwrap();
+        let emmc = BcmEmmc::init(FakeEmmcBus::<64>::new(), 64, 32).unwrap();
         let mut part = SafeSd::new(emmc, 8, 32);
         let mut sec = [0_u8; SD_SECTOR_BYTES];
         sec[0..11].copy_from_slice(b"RPI-BADGER!");
@@ -3469,7 +3469,7 @@ mod tests {
         assert_eq!(ro.write_sector(0, &sec), Err(SdFault::ReadOnly));
 
         // Verify RpiSdStoreBridge reads/writes 512B badger-store blocks cleanly over EMMC2
-        let emmc_store = BcmEmmcDriver::init(FkEmmcBus::<64>::new(), 64, 32).unwrap();
+        let emmc_store = BcmEmmc::init(FakeEmmcBus::<64>::new(), 64, 32).unwrap();
         let mut bridge = RpiSdStoreBridge::new(SafeSd::new(emmc_store, 0, 64));
         assert_eq!(bridge.block_count(), 64);
         let block = [0xa5_u8; STORE_BLOCK_BYTES];
@@ -3484,15 +3484,15 @@ mod tests {
     fn riscv64_adapter_runs_unmodified_badger_core_microkernel_and_matches_badger_abi() {
         use badger_abi::WireFrame;
         use badger_core::{
-            BannerKernel, CapSlot, CapTransfer, DriverAdmissionPolicy, FkConsole, FkIrqChip,
+            BannerKernel, CapSlot, CapTransfer, DriverAdmissionPolicy, FakeConsole, FakeIrqChip,
             HardwareSubstrate, IpcVerb, Kernel, KernelEvent, KernelIntent, LiveKernel, Microkernel,
             SyscallPayload,
         };
         use badger_riscv64::{
             AuditedPlatform, CanonicalContextBank, CountedConsole, CountedContextBank, CountedMmu,
-            CrlfConsole, FkCpuControl, FkTimebase, FkTlbFence, MonotonicTimebase, PrefixedConsole,
-            RingTrapQueue, Riscv64Cpu, Riscv64Platform, RiscvContextBank, RiscvSyscallAbi,
-            RiscvTimer, SafeSv39Mmu, Sv39Mmu, TrapFrame,
+            CrlfConsole, FakeCpuControl, FakeTimebase, FakeTlbFence, MonotonicTimebase,
+            PrefixedConsole, RingTrapQueue, Riscv64Cpu, Riscv64Platform, RiscvContextBank,
+            RiscvSyscallAbi, RiscvTimer, SafeSv39Mmu, Sv39Mmu, TrapFrame,
         };
 
         // 1. Verify badger-abi WireFrame matches RiscvSyscallAbi (a0..a7) bit-for-bit
@@ -3524,18 +3524,18 @@ mod tests {
 
         // 2. Compose full RISC-V 64 platform with Yegor decorators and boot unmodified Microkernel
         let mmu = CountedMmu::new(SafeSv39Mmu::new(
-            Sv39Mmu::<FkTlbFence, 8, 16>::new(FkTlbFence::new(), 0x8040_0000),
+            Sv39Mmu::<FakeTlbFence, 8, 16>::new(FakeTlbFence::new(), 0x8040_0000),
             7,
         ));
-        let irq = FkIrqChip::<16, 8>::new();
-        let timer = RiscvTimer::virt(MonotonicTimebase::new(FkTimebase::new(0)));
+        let irq = FakeIrqChip::<16, 8>::new();
+        let timer = RiscvTimer::virt(MonotonicTimebase::new(FakeTimebase::new(0)));
         let ctx = CountedContextBank::new(CanonicalContextBank::new(RiscvContextBank::<4>::new()));
         let substrate = HardwareSubstrate::with_contexts(mmu, irq, timer, ctx);
 
         let mut traps = RingTrapQueue::<4>::new();
         assert!(traps.push(KernelEvent::Syscall(expected)));
         let mut platform = AuditedPlatform::new(Riscv64Platform::new(
-            Riscv64Cpu::qemu_virt(FkCpuControl::new()),
+            Riscv64Cpu::qemu_virt(FakeCpuControl::new()),
             traps,
             substrate,
         ));
@@ -3554,7 +3554,7 @@ mod tests {
 
         let mut console = CountedConsole::new(PrefixedConsole::new(
             "[rv64] ",
-            CrlfConsole::new(FkConsole::<512>::new()),
+            CrlfConsole::new(FakeConsole::<512>::new()),
         ));
         let mut live = BannerKernel::new("Badger OS - RISC-V 64 Test", Microkernel::new(platform))
             .boot(&mut console);
@@ -3572,12 +3572,12 @@ mod tests {
     fn build_and_loader_verification_policies_follow_negotiated_hardware_capabilities() {
         use badger_core::{AsidSupport, HardwareCapabilities, IommuSupport, PacSupport};
         use badger_loader::{
-            AppLoader, ArchPinnedLoader, AuditedLoader, BoardSecurityPolicy, BoardSecurityProfile,
-            BuildAttestation, DmaCrateGuarantee, DriverClass, DynamicAppLoader, ElfArch, ElfKind,
-            FkPageCanvas, FkProvenanceSource, IommuPresence, LaunchRequest, LoaderAuditEvent,
-            LoaderFault, PacHardening, PacPresence, PieOnlyLoader, PolicyEnforcingLoader,
-            PolicyViolation, QuotaLimitedLoader, RingLoaderLog, SlidingAslrBias,
-            SyntheticElfBuilder, UnsafeCodeGuarantee,
+            AppLaunch, ArchPinnedLaunch, AuditedLaunch, BoardSecurityPolicy, BoardSecurityProfile,
+            BuildAttestation, DmaCrateGuarantee, DriverClass, DynamicAppLaunch, ElfArch, ElfKind,
+            FakePageCanvas, FakeProvenanceSource, IommuPresence, LaunchRequest, LoaderAuditEvent,
+            LoaderFault, PacHardening, PacPresence, PieOnlyLaunch, PolicyGatedLaunch,
+            PolicyViolation, QuotaLimitedLaunch, RingLoaderLog, SlidingAslrBias, SyntheticElf,
+            UnsafeCodeGuarantee,
         };
         use badger_storage::{AppId, RealmId};
         use badger_store::Sha256;
@@ -3602,7 +3602,7 @@ mod tests {
         let safe_nvme = AppId::new(302).expect("app");
 
         let mut elf_buf = [0u8; 0x600];
-        let elf_len = SyntheticElfBuilder::new(ElfArch::Aarch64, ElfKind::Pie, true, 0x1200)
+        let elf_len = SyntheticElf::new(ElfArch::Aarch64, ElfKind::Pie, true, 0x1200)
             .write_into(&mut elf_buf)
             .expect("pie elf");
         let elf = &elf_buf[..elf_len];
@@ -3622,7 +3622,7 @@ mod tests {
             DriverAdmissionPolicy::RequireVerifiedSafeRust
         );
 
-        let mut provenance = FkProvenanceSource::<8>::new();
+        let mut provenance = FakeProvenanceSource::<8>::new();
         provenance
             .register(
                 LaunchRequest::new(realm, unsafe_nvme),
@@ -3642,13 +3642,13 @@ mod tests {
             )
             .expect("register safe nvme");
 
-        let mut strict_loader = AuditedLoader::new(
-            QuotaLimitedLoader::new(
-                PolicyEnforcingLoader::new(
-                    PieOnlyLoader::new(ArchPinnedLoader::new(
-                        DynamicAppLoader::<_, _, 8>::new(
+        let mut strict_loader = AuditedLaunch::new(
+            QuotaLimitedLaunch::new(
+                PolicyGatedLaunch::new(
+                    PieOnlyLaunch::new(ArchPinnedLaunch::new(
+                        DynamicAppLaunch::<_, _, 8>::new(
                             SlidingAslrBias::default_user_window(19),
-                            FkPageCanvas::<16>::new(),
+                            FakePageCanvas::<16>::new(),
                         ),
                         ElfArch::Aarch64,
                     )),
@@ -3696,13 +3696,13 @@ mod tests {
             iommu_caps.bus_master_policy(),
             DriverAdmissionPolicy::UntrustedBinariesIsolatedByIommu
         );
-        let mut iommu_loader = PolicyEnforcingLoader::new(
-            DynamicAppLoader::<_, _, 4>::new(
+        let mut iommu_loader = PolicyGatedLaunch::new(
+            DynamicAppLaunch::<_, _, 4>::new(
                 SlidingAslrBias::default_user_window(23),
-                FkPageCanvas::<16>::new(),
+                FakePageCanvas::<16>::new(),
             ),
             BoardSecurityPolicy::from_profile(map_profile(iommu_caps)),
-            FkProvenanceSource::<4>::new(),
+            FakeProvenanceSource::<4>::new(),
         );
         let binary_drv = iommu_loader
             .load(LaunchRequest::new(realm, raw_nvme), elf)
@@ -3714,10 +3714,10 @@ mod tests {
     fn linux_sim_compositor_renders_deterministic_pixel_snapshots_across_layouts() {
         use badger_abi::TaskStatus;
         use badger_compositor::{
-            ChromeState, DesktopCompositor, DesktopScene, DesktopTheme, IntentOverlayState,
-            NavFocus, Rect, SearchVisibility, SliceFramebuffer, StatusTelemetry, ThemeMode,
+            Chrome, DesktopCompositor, DesktopScene, DesktopTheme, IntentOverlay, NavFocus, Rect,
+            SearchVisibility, SliceFramebuffer, StatusTelemetry, ThemeMode,
         };
-        use badger_intent::{IntentEngine, IntentResolver, OpenTaskRef, OpenTaskSwitchResolver};
+        use badger_intent::{IntentLookup, Intents, OpenTaskLookup, OpenTaskRef};
         use badger_workspace::{RailMode, TaskKind, Workspace};
 
         let mut ws = Workspace::new();
@@ -3743,8 +3743,8 @@ mod tests {
             false,
         );
 
-        let engine = IntentEngine::new();
-        let mut resolver = OpenTaskSwitchResolver::<_, 8>::new(&engine);
+        let engine = Intents::new();
+        let mut resolver = OpenTaskLookup::<_, 8>::new(&engine);
         for task in ws.tasks() {
             resolver.add_task(OpenTaskRef::new(
                 task.id().raw(),
@@ -3763,8 +3763,8 @@ mod tests {
         // 1. SingleFocus + Expanded Rail + Intent Overlay
         let single_scene = DesktopScene::new(
             &ws,
-            IntentOverlayState::new(proposals, "build", SearchVisibility::Open, 0),
-            ChromeState::basic(NavFocus::NavSearch, pill),
+            IntentOverlay::new(proposals, "build", SearchVisibility::Open, 0),
+            Chrome::basic(NavFocus::NavSearch, pill),
             DesktopTheme::for_mode(ThemeMode::Light),
             None,
         );
@@ -3784,8 +3784,8 @@ mod tests {
         assert_eq!(ws.rail_mode(), RailMode::Hidden);
         let split_scene = DesktopScene::new(
             &ws,
-            IntentOverlayState::closed(proposals),
-            ChromeState::basic(NavFocus::NavApp, pill),
+            IntentOverlay::closed(proposals),
+            Chrome::basic(NavFocus::NavApp, pill),
             DesktopTheme::for_mode(ThemeMode::Light),
             None,
         );
@@ -3807,8 +3807,8 @@ mod tests {
         ws.toggle_fullscreen().expect("enter fullscreen");
         let full_scene = DesktopScene::new(
             &ws,
-            IntentOverlayState::closed(proposals),
-            ChromeState::basic(NavFocus::NavApp, pill),
+            IntentOverlay::closed(proposals),
+            Chrome::basic(NavFocus::NavApp, pill),
             DesktopTheme::for_mode(ThemeMode::Dark),
             None,
         );
@@ -3823,11 +3823,10 @@ mod tests {
     fn linux_sim_compositor_renders_declarative_ui_trees_and_rejects_ungranted_media_surface() {
         use badger_abi::TaskStatus;
         use badger_compositor::{
-            AuditedUiTree, BoundedUiTree, CapabilityGatedUiTree, ChromeState, Color,
-            DesktopCompositor, DesktopScene, DesktopTheme, FkMediaSurface, FkUiTreeSource,
-            FrozenUiPage, IntentOverlayState, NavFocus, RingUiLog, SliceFramebuffer,
-            StatusTelemetry, SurfaceGrant, UiAuditEvent, UiFault, UiFrame, UiLimits, UiNode,
-            UiTree, UiTreeSource,
+            AuditedUiTree, BoundedUiTree, CapabilityGatedUiTree, Chrome, Color, DesktopCompositor,
+            DesktopScene, DesktopTheme, FakeMediaSurface, FakeUiTreeSource, FrozenUiPage,
+            IntentOverlay, NavFocus, RingUiLog, SliceFramebuffer, StatusTelemetry, SurfaceGrant,
+            UiAuditEvent, UiFault, UiFrame, UiLimits, UiNode, UiTree, UiTreeSource,
         };
         use badger_intent::ProposalList;
         use badger_loader::{IntentManifest, UiSurface};
@@ -3876,7 +3875,7 @@ mod tests {
             .unwrap()
             .with(0, UiNode::action("Capture", 1).unwrap())
             .unwrap();
-        let page = FrozenUiPage::freeze(FkUiTreeSource::new(tree)).unwrap();
+        let page = FrozenUiPage::freeze(FakeUiTreeSource::new(tree)).unwrap();
 
         let mut log = RingUiLog::<4>::new();
         let rejected = AuditedUiTree::new(
@@ -3905,8 +3904,8 @@ mod tests {
         let compositor = DesktopCompositor::new();
         let base = DesktopScene::new(
             &ws,
-            IntentOverlayState::closed(ProposalList::empty()),
-            ChromeState::basic(
+            IntentOverlay::closed(ProposalList::empty()),
+            Chrome::basic(
                 NavFocus::NavApp,
                 StatusTelemetry::new("09:30", "WED 09 DEC", true, 80),
             ),
@@ -3932,7 +3931,7 @@ mod tests {
         assert_ne!(hash_rejected, hash_plain);
 
         let lime = Color::rgb(0, 255, 0);
-        let media = FkMediaSurface::new(lime, Color::rgb(0, 0, 0), 8);
+        let media = FakeMediaSurface::new(lime, Color::rgb(0, 0, 0), 8);
         let media_scene = base.with_ui(UiFrame::new(camera, Ok(&accepted)).with_media(&media));
         compositor.render(&media_scene, &mut fb);
         let hash_media = fb.checksum();
@@ -3947,22 +3946,21 @@ mod tests {
     #[test]
     fn linux_sim_adr002_content_addressed_projects_projections_and_intent_discovery() {
         use badger_intent::{
-            ContentSearchResolver, IntentEngine, IntentResolver, OfflineOnlyResolver,
-            ResolvedAction,
+            ContentSearchLookup, IntentLookup, Intents, OfflineOnlyLookup, ResolvedAction,
         };
         use badger_storage::{
             AppId, AuditedContentIndex, AuditedContentVault, AuditedProjectPortal,
             AuditedProjectionSink, AutoGcContentVault, CachedContentIndex, CachedTreeVault,
-            CapabilityGatedProjectPortal, ChaCha20Poly1305, ContainerArchive, ContentCatalog,
-            ContentIndex, ContentKind, ContentRecord, ContentTag, ContentTitle, ContentVault,
-            EntryKind, Fat32SafeProjectionSink, GitTreeObject, MaxSizeBoundedSink,
-            PortalProjectionSink, PortalProjectionSource, PrefixFilterMode, PrefixFilteringSink,
+            ChaCha20Poly1305, ContainerArchive, ContentCatalog, ContentIndex, ContentKind,
+            ContentRecord, ContentTag, ContentTitle, ContentVault, EntryKind,
+            Fat32SafeProjectionSink, GatedProjectPortal, GitTreeObject, MaxSizeBoundedSink,
+            PortalProjectionSink, PortalProjectionSource, PrefixFilterMode, PrefixFilteredSink,
             ProjectId, ProjectPortalRegistry, ProjectRights, ProjectTreePortal, ProjectionSource,
-            QuotaLimit, RealmContentIndex, RealmId, RealmKey, RingCatalogLog, RingContentLog,
-            RingProjectLog, RingProjectionLog, ScopedPath, StorageService, StoreContentVault,
+            QuotaLimit, RealmContentIndex, RealmId, RealmKey, RealmStorage, RingCatalogLog,
+            RingContentLog, RingProjectLog, RingProjectionLog, ScopedPath, StoreContentVault,
             SubtreeScopedPortal, VaultProjectPortal, ZipProjectionSink, ZipProjectionSource,
         };
-        use badger_store::{FkRamDisk, LogStore};
+        use badger_store::{FakeRamDisk, LogStore};
 
         let pid = ProjectId::new(42).unwrap();
         let realm = RealmId::new(1).unwrap();
@@ -3974,7 +3972,7 @@ mod tests {
         let mut zip_buf = [0u8; 2048];
         let (snap_root, zip_len) = {
             // 1. ContentVault decorator stack on LogStore: Store -> Cached -> AutoGc -> Audited
-            let disk = FkRamDisk::<64>::new();
+            let disk = FakeRamDisk::<64>::new();
             let store = LogStore::<_, 64, 16, 16, 4>::format(disk, 8).unwrap();
             let vault = AuditedContentVault::new(
                 AutoGcContentVault::new(
@@ -3991,7 +3989,7 @@ mod tests {
                 .unwrap();
 
             {
-                let gated = CapabilityGatedProjectPortal::new(&mut portal, &registry, rw_cap, pid);
+                let gated = GatedProjectPortal::new(&mut portal, &registry, rw_cap, pid);
                 let mut audited = AuditedProjectPortal::new(gated, RingProjectLog::<16>::new());
                 audited
                     .write_file(
@@ -4025,7 +4023,7 @@ mod tests {
 
             // Subtree-scoped portal confines a tool strictly to src/
             {
-                let gated = CapabilityGatedProjectPortal::new(&mut portal, &registry, rw_cap, pid);
+                let gated = GatedProjectPortal::new(&mut portal, &registry, rw_cap, pid);
                 let mut src_only =
                     SubtreeScopedPortal::new(gated, ScopedPath::parse("src").unwrap());
                 let mut src_entries = [None; 4];
@@ -4036,8 +4034,7 @@ mod tests {
 
             // Export excluding .git/ to a real Store-mode ZIP
             let zip_sink = ZipProjectionSink::<8>::new(&mut zip_buf);
-            let mut filtered =
-                PrefixFilteringSink::new(zip_sink, ".git", PrefixFilterMode::Exclude);
+            let mut filtered = PrefixFilteredSink::new(zip_sink, ".git", PrefixFilterMode::Exclude);
             PortalProjectionSource::<_, 16, 512>::new(&mut portal)
                 .drive(&mut filtered)
                 .unwrap();
@@ -4046,7 +4043,7 @@ mod tests {
 
         // Re-import ZIP into a fresh Store-backed project with FAT32 + budget guards
         {
-            let dst_disk = FkRamDisk::<64>::new();
+            let dst_disk = FakeRamDisk::<64>::new();
             let dst_store = LogStore::<_, 64, 16, 16, 4>::format(dst_disk, 8).unwrap();
             let mut dst_portal =
                 VaultProjectPortal::create_empty(StoreContentVault::new(dst_store), pid).unwrap();
@@ -4064,11 +4061,11 @@ mod tests {
             assert_eq!(guarded.log().total(), 2);
         }
 
-        // 2. Folder-free end-user discovery via encrypted RealmContentIndex + ContentSearchResolver
+        // 2. Folder-free end-user discovery via encrypted RealmContentIndex + ContentSearchLookup
         let loaded_catalog: ContentCatalog = {
-            let idx_disk = FkRamDisk::<64>::new();
+            let idx_disk = FakeRamDisk::<64>::new();
             let idx_store = LogStore::<_, 64, 16, 16, 4>::format(idx_disk, 8).unwrap();
-            let (mut svc, owner) = StorageService::<_, _, 4, 8, 8, 8, 1024, 1600>::bootstrap(
+            let (mut svc, owner) = RealmStorage::<_, _, 4, 8, 8, 8, 1024, 1600>::bootstrap(
                 idx_store,
                 ChaCha20Poly1305::new(),
                 99,
@@ -4107,9 +4104,8 @@ mod tests {
             idx.load().unwrap()
         };
 
-        let engine = IntentEngine::new();
-        let resolver =
-            OfflineOnlyResolver::new(ContentSearchResolver::new(&engine, &loaded_catalog));
+        let engine = Intents::new();
+        let resolver = OfflineOnlyLookup::new(ContentSearchLookup::new(&engine, &loaded_catalog));
         let proposals = resolver.resolve("github");
         let top = proposals.top().expect("project proposal");
         assert!(matches!(
@@ -4121,25 +4117,23 @@ mod tests {
     #[test]
     fn linux_sim_adr005_stateless_intent_dispatch_focus_preservation_and_domain_isolation() {
         use badger_intent::{
-            AuditedDispatcher, DispatchFault, DispatchOutcome, DomainIsolatedDispatcher, FixedStr,
-            FkIntentDispatcher, FkQuickSystemExecutor, FocusDisposition, FocusPreservingDispatcher,
-            FollowUpState, IntentEngine, IntentKind, IntentRequest, OfflineOnlyDispatcher,
-            OpenTaskRef, OpenTaskSwitchResolver, QuickAction, QuickActionResolver, ResolvedAction,
-            RingDispatchLog, StatelessIntentSurface, TargetAppKind,
+            AuditedRoute, DispatchFault, DispatchOutcome, DomainIsolatedRoute, FakeIntentRoute,
+            FakeSystemAction, FixedStr, FocusDisposition, FocusPreservedRoute, FollowUpState,
+            IntentKind, IntentRequest, Intents, OfflineOnlyRoute, OpenTaskLookup, OpenTaskRef,
+            QuickAction, QuickActionLookup, ResolvedAction, RingDispatchLog,
+            StatelessIntentSurface, TargetAppKind,
         };
 
-        let engine = IntentEngine::new();
-        let mut with_tasks = OpenTaskSwitchResolver::<_, 4>::new(&engine);
+        let engine = Intents::new();
+        let mut with_tasks = OpenTaskLookup::<_, 4>::new(&engine);
         with_tasks.add_task(OpenTaskRef::new(9, "Budget Q4", false));
-        let resolver = QuickActionResolver::new(with_tasks);
+        let resolver = QuickActionLookup::new(with_tasks);
 
-        let dispatcher = AuditedDispatcher::new(
-            DomainIsolatedDispatcher::<_, 8>::new(OfflineOnlyDispatcher::new(
-                FocusPreservingDispatcher::new(
-                    FkIntentDispatcher::new(),
-                    FkQuickSystemExecutor::new(),
-                ),
-            )),
+        let dispatcher = AuditedRoute::new(
+            DomainIsolatedRoute::<_, 8>::new(OfflineOnlyRoute::new(FocusPreservedRoute::new(
+                FakeIntentRoute::new(),
+                FakeSystemAction::new(),
+            ))),
             RingDispatchLog::<16>::new(),
         );
         let mut surface = StatelessIntentSurface::new(resolver, dispatcher);
@@ -4205,11 +4199,11 @@ mod tests {
             DispatchOutcome::ExistingTaskFocused { task_id: 9 }
         );
 
-        // 5. OfflineOnlyDispatcher rejects external WebSearch dispatch.
+        // 5. OfflineOnlyRoute rejects external WebSearch dispatch.
         let blocked = surface.submit("Rezept Pfannkuchen", 0).unwrap_err();
         assert_eq!(blocked, DispatchFault::OfflinePolicyBlocked);
 
-        // 6. DomainIsolatedDispatcher rejects a catch-all cross-domain app.
+        // 6. DomainIsolatedRoute rejects a catch-all cross-domain app.
         let app_calc = IntentRequest::new(
             ResolvedAction::LaunchApp {
                 app_id: 500,
@@ -4248,25 +4242,25 @@ mod tests {
         use badger_x86_64::{
             ApicIrqChip, ApicTimer, AuditedX86Iommu, AuditedX86Platform, BootableUefiDisk,
             CanonicalContextBank, CountedContextBank, CountedIrqChip, CountedMmu, EspImageSource,
-            FkMmioBus, FkTlbFence, FkTsc, FkX86CpuControl, IommuEnforcedPlatform, IommuVendor,
-            MonotonicTsc, RingTrapQueue, SafeApicIrqChip, SafeX86Mmu, VendorTaggedIommu,
-            X86ContextBank, X86Iommu, X86Mmu, X86PageTable, X86SyscallAbi, X86TrapFrame,
-            X86TrapVector, X86_64Cpu, X86_64Platform,
+            FakeMmioBus, FakeTlbFence, FakeTsc, FakeX86CpuControl, IommuEnforcedPlatform,
+            IommuVendor, MonotonicTsc, RingTrapQueue, SafeApicIrqChip, SafeX86Mmu,
+            VendorTaggedIommu, X86ContextBank, X86Iommu, X86Mmu, X86PageTable, X86SyscallAbi,
+            X86TrapFrame, X86TrapVector, X86_64Cpu, X86_64Platform,
         };
 
         let mut page_table_pool = [X86PageTable::empty(); 16];
-        let mmu = CountedMmu::new(SafeX86Mmu::new(X86Mmu::<FkTlbFence, 8>::new(
-            FkTlbFence::new(),
+        let mmu = CountedMmu::new(SafeX86Mmu::new(X86Mmu::<FakeTlbFence, 8>::new(
+            FakeTlbFence::new(),
             0x0010_0000,
             &mut page_table_pool,
         )));
-        let mut apic = ApicIrqChip::new(FkMmioBus::<256>::new(), FkMmioBus::<64>::new());
+        let mut apic = ApicIrqChip::new(FakeMmioBus::<256>::new(), FakeMmioBus::<64>::new());
         apic.initialize();
         let irq_chip = CountedIrqChip::new(SafeApicIrqChip::new(apic));
         let freq = CounterFrequency::new(1_000_000).unwrap();
         let timer = ApicTimer::new(
-            FkMmioBus::<256>::new(),
-            MonotonicTsc::new(FkTsc::new(0), 0),
+            FakeMmioBus::<256>::new(),
+            MonotonicTsc::new(FakeTsc::new(0), 0),
             freq,
             0,
         );
@@ -4277,7 +4271,7 @@ mod tests {
             X86Iommu::<32>::new(),
             IommuVendor::IntelVtd,
         ));
-        let cpu = X86_64Cpu::classic_pc_vtd(FkX86CpuControl::new());
+        let cpu = X86_64Cpu::classic_pc_vtd(FakeX86CpuControl::new());
 
         let mut traps = RingTrapQueue::<16>::new();
         let dom = DomainId::new(2);
@@ -4339,7 +4333,7 @@ mod tests {
             .unwrap();
 
         // Boot unmodified badger-core Microkernel on the x86_64 Platform!
-        let mut console = FkConsole::<512>::new();
+        let mut console = FakeConsole::<512>::new();
         let _live = Microkernel::new(platform).boot(&mut console);
         let boot_log = console.text().unwrap();
         assert!(boot_log.contains("[x86_64] Architecture: x86_64 Long Mode"));
@@ -4358,20 +4352,20 @@ mod tests {
         assert_eq!(written, img.len());
     }
 
-    /// Shared deterministic ACPI table synthesizer populating `FkAcpiMemory` with valid
+    /// Shared deterministic ACPI table synthesizer populating `FakeAcpiMemory` with valid
     /// checksummed `RSDP v2`, `XSDT`, `MADT`, and `DMAR` tables for `x86_64` host tests.
-    struct FkAcpiRom {
-        memory: badger_x86_64::FkAcpiMemory<4096>,
+    struct FakeAcpiRom {
+        memory: badger_x86_64::FakeAcpiMemory<4096>,
     }
 
-    impl FkAcpiRom {
+    impl FakeAcpiRom {
         const fn new(base_phys: u64) -> Self {
             Self {
-                memory: badger_x86_64::FkAcpiMemory::new(base_phys),
+                memory: badger_x86_64::FakeAcpiMemory::new(base_phys),
             }
         }
 
-        const fn memory(&self) -> &badger_x86_64::FkAcpiMemory<4096> {
+        const fn memory(&self) -> &badger_x86_64::FakeAcpiMemory<4096> {
             &self.memory
         }
 
@@ -4410,36 +4404,35 @@ mod tests {
     fn x86_64_uefi_acpi_discovery_boots_microkernel_and_renders_gop_desktop_snapshot() {
         use badger_abi::TaskStatus;
         use badger_compositor::{
-            ChromeState, DesktopCompositor, DesktopScene, DesktopTheme, Framebuffer,
-            IntentOverlayState, NavFocus, Rect, SearchVisibility, SliceFramebuffer,
-            StatusTelemetry, ThemeMode,
+            Chrome, DesktopCompositor, DesktopScene, DesktopTheme, Framebuffer, IntentOverlay,
+            NavFocus, Rect, SearchVisibility, SliceFramebuffer, StatusTelemetry, ThemeMode,
         };
         use badger_core::{
             AsidCompensatedPlatform, CounterFrequency, DriverAdmissionPolicy, HardwareSubstrate,
             Kernel, Microkernel, Platform, TlbDiscipline,
         };
-        use badger_intent::{IntentEngine, IntentResolver};
+        use badger_intent::{IntentLookup, Intents};
         use badger_workspace::{TaskKind, Workspace};
         use badger_x86_64::{
-            AcpiAuditEvent, AcpiDiscovery, AcpiTableScanner, ApicIrqChip, ApicTimer, AuditedAcpi,
+            AcpiAuditEvent, AcpiDiscovery, AcpiTables, ApicIrqChip, ApicTimer, AuditedAcpi,
             AuditedX86Platform, BgrSwizzledFramebuffer, BoundedAcpiMemory, ChecksumVerifiedAcpi,
-            ClippedGopFramebuffer, CountedGopFramebuffer, CountedIrqChip, FkMmioBus, FkTlbFence,
-            FkTsc, FkX86CpuControl, GopFramebuffer, GopPixelFormat, GopSnapshotHash,
-            IoApicDescriptor, IommuEnforcedPlatform, IommuUnit, IommuVendor, MonotonicTsc,
-            RingTrapQueue, SafeApicIrqChip, SafeX86Mmu, UefiBootInfo, UefiFramebufferInfo,
+            ClippedGopFramebuffer, CountedGopFramebuffer, CountedIrqChip, FakeMmioBus,
+            FakeTlbFence, FakeTsc, FakeX86CpuControl, GopFramebuffer, GopPixelFormat,
+            GopSnapshotHash, IoApicDescriptor, IommuEnforcedPlatform, IommuUnit, IommuVendor,
+            MonotonicTsc, RingTrapQueue, SafeApicIrqChip, SafeX86Mmu, UefiBoot, UefiFramebuffer,
             UefiMemoryKind, UefiMemoryRegion, VendorTaggedIommu, X86ContextBank, X86Iommu, X86Mmu,
             X86PageTable, X86_64Cpu, X86_64Platform, DMAR_SIGNATURE, MADT_SIGNATURE,
             XSDT_SIGNATURE,
         };
 
-        // 1. Synthesize real checksummed RSDP v2 -> XSDT -> MADT + DMAR tables in FkAcpiRom.
+        // 1. Synthesize real checksummed RSDP v2 -> XSDT -> MADT + DMAR tables in FakeAcpiRom.
         let acpi_base = 0x000E_0000u64;
         let rsdp_phys = acpi_base;
         let xsdt_phys = acpi_base + 0x100;
         let madt_phys = acpi_base + 0x200;
         let dmar_phys = acpi_base + 0x400;
 
-        let mut fw = FkAcpiRom::new(acpi_base);
+        let mut fw = FakeAcpiRom::new(acpi_base);
         fw.write_rsdp(rsdp_phys, xsdt_phys);
 
         let mut xsdt_entries = [0u8; 16];
@@ -4485,9 +4478,9 @@ mod tests {
 
         // 2. Build UEFI handoff descriptor with non-trivial GOP row stride (352 > 320).
         let gop_info =
-            UefiFramebufferInfo::with_format(0xE000_0000, 320, 200, 352, GopPixelFormat::Bgrx8888);
+            UefiFramebuffer::with_format(0xE000_0000, 320, 200, 352, GopPixelFormat::Bgrx8888);
         let boot_info =
-            UefiBootInfo::<4>::new(rsdp_phys, Some(gop_info)).with_region(UefiMemoryRegion::new(
+            UefiBoot::<4>::new(rsdp_phys, Some(gop_info)).with_region(UefiMemoryRegion::new(
                 FrameAddress::from_aligned(0x0010_0000).unwrap(),
                 512,
                 UefiMemoryKind::ConventionalRam,
@@ -4495,7 +4488,7 @@ mod tests {
 
         // 3. Discover AcpiBoardTopology through Bounded + ChecksumVerified + Audited decorators.
         let bounded = BoundedAcpiMemory::new(fw.memory(), acpi_base, acpi_base + 4096);
-        let verified = ChecksumVerifiedAcpi::new(AcpiTableScanner::new(&bounded), &bounded);
+        let verified = ChecksumVerifiedAcpi::new(AcpiTables::new(&bounded), &bounded);
         let mut audited = AuditedAcpi::<_, 4>::new(verified);
         let topology = audited.discover(boot_info.rsdp_phys()).unwrap();
 
@@ -4522,17 +4515,17 @@ mod tests {
 
         // 4. Initialize X86_64Platform from AcpiBoardTopology and boot unmodified Microkernel.
         let mut page_table_pool = [X86PageTable::empty(); 16];
-        let mmu = SafeX86Mmu::new(X86Mmu::<FkTlbFence, 8>::new(
-            FkTlbFence::new(),
+        let mmu = SafeX86Mmu::new(X86Mmu::<FakeTlbFence, 8>::new(
+            FakeTlbFence::new(),
             0x0010_0000,
             &mut page_table_pool,
         ));
-        let mut apic = ApicIrqChip::new(FkMmioBus::<256>::new(), FkMmioBus::<64>::new());
+        let mut apic = ApicIrqChip::new(FakeMmioBus::<256>::new(), FakeMmioBus::<64>::new());
         apic.initialize();
         let irq_chip = CountedIrqChip::new(SafeApicIrqChip::new(apic));
         let timer = ApicTimer::new(
-            FkMmioBus::<256>::new(),
-            MonotonicTsc::new(FkTsc::new(0), 0),
+            FakeMmioBus::<256>::new(),
+            MonotonicTsc::new(FakeTsc::new(0), 0),
             CounterFrequency::new(1_000_000).unwrap(),
             0,
         );
@@ -4542,7 +4535,7 @@ mod tests {
             X86Iommu::<32>::new(),
             topology.iommu_vendor().expect("DMAR IOMMU vendor"),
         );
-        let cpu = X86_64Cpu::from_acpi_topology(FkX86CpuControl::new(), 12, &topology);
+        let cpu = X86_64Cpu::from_acpi_topology(FakeX86CpuControl::new(), 12, &topology);
         let platform =
             AsidCompensatedPlatform::new(AuditedX86Platform::new(IommuEnforcedPlatform::new(
                 X86_64Platform::new(cpu, RingTrapQueue::<16>::new(), substrate, iommu),
@@ -4556,7 +4549,7 @@ mod tests {
             DriverAdmissionPolicy::UntrustedBinariesIsolatedByIommu
         );
 
-        let mut console = FkConsole::<512>::new();
+        let mut console = FakeConsole::<512>::new();
         let _live = Microkernel::new(platform).boot(&mut console);
         let log = console.text().unwrap();
         assert!(log.contains("[x86_64] Architecture: x86_64 Long Mode"));
@@ -4583,12 +4576,12 @@ mod tests {
                 false,
             )
             .unwrap();
-        let engine = IntentEngine::new();
+        let engine = Intents::new();
         let proposals = engine.resolve("neue tabelle");
         let scene = DesktopScene::new(
             &workspace,
-            IntentOverlayState::new(proposals, "neue tabelle", SearchVisibility::Open, 0),
-            ChromeState::basic(
+            IntentOverlay::new(proposals, "neue tabelle", SearchVisibility::Open, 0),
+            Chrome::basic(
                 NavFocus::NavSearch,
                 StatusTelemetry::new("10:15", "UEFI GOP", true, 92),
             ),
@@ -4625,7 +4618,7 @@ mod tests {
 
         // UEFI GOP Rgbx8888 render through BgrSwizzledFramebuffer produces identical logical snapshot.
         let rgbx_info =
-            UefiFramebufferInfo::with_format(0xE000_0000, 320, 200, 352, GopPixelFormat::Rgbx8888);
+            UefiFramebuffer::with_format(0xE000_0000, 320, 200, 352, GopPixelFormat::Rgbx8888);
         let mut rgbx_pixels = vec![0u32; 352 * 200];
         let mut swizzled =
             BgrSwizzledFramebuffer::new(GopFramebuffer::new(rgbx_info, &mut rgbx_pixels).unwrap());
@@ -4644,27 +4637,27 @@ mod tests {
     fn x86_64_full_uefi_boot_chain_from_firmware_exit_boot_services_to_gop_desktop_snapshot() {
         use badger_abi::TaskStatus;
         use badger_compositor::{
-            ChromeState, DesktopCompositor, DesktopScene, DesktopTheme, IntentOverlayState,
-            NavFocus, Rect, SearchVisibility, SliceFramebuffer, StatusTelemetry, ThemeMode,
+            Chrome, DesktopCompositor, DesktopScene, DesktopTheme, IntentOverlay, NavFocus, Rect,
+            SearchVisibility, SliceFramebuffer, StatusTelemetry, ThemeMode,
         };
         use badger_core::{
             AsidCompensatedPlatform, CounterFrequency, DriverAdmissionPolicy, HardwareSubstrate,
             Kernel, Microkernel, Platform, TlbDiscipline,
         };
-        use badger_intent::{IntentEngine, IntentResolver};
+        use badger_intent::{IntentLookup, Intents};
         use badger_workspace::{TaskKind, Workspace};
         use badger_x86_64::{
-            AcpiDiscovery, AcpiTableScanner, ApicIrqChip, ApicTimer, AuditedAcpi, AuditedUefiBoot,
+            AcpiDiscovery, AcpiTables, ApicIrqChip, ApicTimer, AuditedAcpi, AuditedUefiBoot,
             AuditedX86Platform, BootServicesState, BoundedAcpiMemory, ChecksumVerifiedAcpi,
             ClippedGopFramebuffer, CountedGopFramebuffer, CountedIrqChip, ExitBootServicesStatus,
-            FkMmioBus, FkTlbFence, FkTsc, FkUefiFirmware, FkX86CpuControl, GopFramebuffer,
-            GopModeDescriptor, GopModeList, GopPixelFormat, GopSnapshotHash, IommuEnforcedPlatform,
-            IommuUnit, IommuVendor, MonotonicTsc, PreferredResolutionGop, RawUefiMemoryDescriptor,
-            RingTrapQueue, SafeApicIrqChip, SafeX86Mmu, UefiBootAuditEvent, UefiBootInfo,
-            UefiBootLoader, UefiBootSequence, UefiFramebufferInfo, UefiMapKey, UefiMemoryKind,
-            UefiMemoryMap, UefiMemoryType, ValidatedAcpiHandoff, VendorTaggedIommu, X86ContextBank,
-            X86Iommu, X86Mmu, X86PageTable, X86_64Cpu, X86_64Platform, DMAR_SIGNATURE,
-            MADT_SIGNATURE, XSDT_SIGNATURE,
+            FakeMmioBus, FakeTlbFence, FakeTsc, FakeUefiFirmware, FakeX86CpuControl,
+            GopFramebuffer, GopModeDescriptor, GopModeList, GopPixelFormat, GopSnapshotHash,
+            IommuEnforcedPlatform, IommuUnit, IommuVendor, MonotonicTsc, PreferredResolutionGop,
+            RawUefiMemoryDescriptor, RingTrapQueue, SafeApicIrqChip, SafeX86Mmu, UefiBoot,
+            UefiBootAuditEvent, UefiBootSequence, UefiBootStage, UefiFramebuffer, UefiMapKey,
+            UefiMemoryKind, UefiMemoryMap, UefiMemoryType, ValidatedAcpiHandoff, VendorTaggedIommu,
+            X86ContextBank, X86Iommu, X86Mmu, X86PageTable, X86_64Cpu, X86_64Platform,
+            DMAR_SIGNATURE, MADT_SIGNATURE, XSDT_SIGNATURE,
         };
 
         // 1. Synthesize RSDP v2 -> XSDT -> MADT (2 CPUs + I/O APIC) + DMAR (Intel VT-d).
@@ -4674,7 +4667,7 @@ mod tests {
         let madt_phys = acpi_base + 0x200;
         let dmar_phys = acpi_base + 0x400;
 
-        let mut rom = FkAcpiRom::new(acpi_base);
+        let mut rom = FakeAcpiRom::new(acpi_base);
         rom.write_rsdp(rsdp_phys, xsdt_phys);
         let mut xsdt_entries = [0u8; 16];
         xsdt_entries[0..8].copy_from_slice(&madt_phys.to_le_bytes());
@@ -4704,37 +4697,19 @@ mod tests {
         dmar[20..28].copy_from_slice(&0xFED9_0000u64.to_le_bytes());
         rom.write_sdt(dmar_phys, DMAR_SIGNATURE, 1, &dmar);
 
-        // 2. Configure FkUefiFirmware with multiple GOP modes, UEFI memory map & 2 stale MapKey retries.
+        // 2. Configure FakeUefiFirmware with multiple GOP modes, UEFI memory map & 2 stale MapKey retries.
         let gop_modes = GopModeList::empty()
             .with_mode(GopModeDescriptor::new(
                 0,
-                UefiFramebufferInfo::with_format(
-                    0xE000_0000,
-                    640,
-                    480,
-                    640,
-                    GopPixelFormat::Rgbx8888,
-                ),
+                UefiFramebuffer::with_format(0xE000_0000, 640, 480, 640, GopPixelFormat::Rgbx8888),
             ))
             .with_mode(GopModeDescriptor::new(
                 1,
-                UefiFramebufferInfo::with_format(
-                    0xE000_0000,
-                    320,
-                    200,
-                    352,
-                    GopPixelFormat::Rgbx8888,
-                ),
+                UefiFramebuffer::with_format(0xE000_0000, 320, 200, 352, GopPixelFormat::Rgbx8888),
             ))
             .with_mode(GopModeDescriptor::new(
                 2,
-                UefiFramebufferInfo::with_format(
-                    0xE000_0000,
-                    320,
-                    200,
-                    352,
-                    GopPixelFormat::Bgrx8888,
-                ),
+                UefiFramebuffer::with_format(0xE000_0000, 320, 200, 352, GopPixelFormat::Bgrx8888),
             ));
 
         let mem_map = UefiMemoryMap::empty(UefiMapKey::new(100))
@@ -4763,16 +4738,16 @@ mod tests {
                 0,
             ));
 
-        let fk_fw = FkUefiFirmware::new(rsdp_phys, gop_modes, mem_map).with_stale_exits(2);
+        let fk_fw = FakeUefiFirmware::new(rsdp_phys, gop_modes, mem_map).with_stale_exits(2);
         let bounded_acpi = BoundedAcpiMemory::new(rom.memory(), acpi_base, acpi_base + 4096);
 
-        // 3. Compose PreferredResolutionGop -> ValidatedAcpiHandoff -> AuditedUefiBoot -> UefiBootLoader.
+        // 3. Compose PreferredResolutionGop -> ValidatedAcpiHandoff -> AuditedUefiBoot -> UefiBootStage.
         let decorated_fw = AuditedUefiBoot::<_, 16>::new(ValidatedAcpiHandoff::new(
             PreferredResolutionGop::new(fk_fw, 320, 200),
             &bounded_acpi,
         ));
-        let mut loader = UefiBootLoader::desktop(decorated_fw);
-        let boot_info: UefiBootInfo<16> = loader.prepare_handoff().unwrap();
+        let mut loader = UefiBootStage::desktop(decorated_fw);
+        let boot_info: UefiBoot<16> = loader.prepare_handoff().unwrap();
 
         // Verify loader selected the 320x200 Bgrx8888 mode, normalized memory, and retried ExitBootServices.
         let fb_info = boot_info.framebuffer().expect("desktop GOP handoff");
@@ -4806,16 +4781,16 @@ mod tests {
         );
 
         // Verify ADR-005 headless loader produces graphics-free handoff.
-        let headless_fw = FkUefiFirmware::from_parts(Some(rsdp_phys), None, Some(mem_map), 10, 0);
-        let headless_info: UefiBootInfo<16> =
-            UefiBootLoader::headless(ValidatedAcpiHandoff::new(headless_fw, &bounded_acpi))
+        let headless_fw = FakeUefiFirmware::from_parts(Some(rsdp_phys), None, Some(mem_map), 10, 0);
+        let headless_info: UefiBoot<16> =
+            UefiBootStage::headless(ValidatedAcpiHandoff::new(headless_fw, &bounded_acpi))
                 .prepare_handoff()
                 .unwrap();
         assert_eq!(headless_info.framebuffer(), None);
 
-        // 4. UefiBootInfo -> AcpiBoardTopology -> X86_64Platform -> unmodified Microkernel.
+        // 4. UefiBoot -> AcpiBoardTopology -> X86_64Platform -> unmodified Microkernel.
         let verified_acpi =
-            ChecksumVerifiedAcpi::new(AcpiTableScanner::new(&bounded_acpi), &bounded_acpi);
+            ChecksumVerifiedAcpi::new(AcpiTables::new(&bounded_acpi), &bounded_acpi);
         let mut audited_acpi = AuditedAcpi::<_, 4>::new(verified_acpi);
         let topology = audited_acpi.discover(boot_info.rsdp_phys()).unwrap();
         assert_eq!(topology.processor_count(), 2);
@@ -4825,17 +4800,17 @@ mod tests {
         );
 
         let mut page_table_pool = [X86PageTable::empty(); 16];
-        let mmu = SafeX86Mmu::new(X86Mmu::<FkTlbFence, 8>::new(
-            FkTlbFence::new(),
+        let mmu = SafeX86Mmu::new(X86Mmu::<FakeTlbFence, 8>::new(
+            FakeTlbFence::new(),
             0x0010_0000,
             &mut page_table_pool,
         ));
-        let mut apic = ApicIrqChip::new(FkMmioBus::<256>::new(), FkMmioBus::<64>::new());
+        let mut apic = ApicIrqChip::new(FakeMmioBus::<256>::new(), FakeMmioBus::<64>::new());
         apic.initialize();
         let irq_chip = CountedIrqChip::new(SafeApicIrqChip::new(apic));
         let timer = ApicTimer::new(
-            FkMmioBus::<256>::new(),
-            MonotonicTsc::new(FkTsc::new(0), 0),
+            FakeMmioBus::<256>::new(),
+            MonotonicTsc::new(FakeTsc::new(0), 0),
             CounterFrequency::new(1_000_000).unwrap(),
             0,
         );
@@ -4845,7 +4820,7 @@ mod tests {
             X86Iommu::<32>::new(),
             topology.iommu_vendor().expect("Intel VT-d vendor"),
         );
-        let cpu = X86_64Cpu::from_acpi_topology(FkX86CpuControl::new(), 12, &topology);
+        let cpu = X86_64Cpu::from_acpi_topology(FakeX86CpuControl::new(), 12, &topology);
         let platform =
             AsidCompensatedPlatform::new(AuditedX86Platform::new(IommuEnforcedPlatform::new(
                 X86_64Platform::new(cpu, RingTrapQueue::<16>::new(), substrate, iommu),
@@ -4859,7 +4834,7 @@ mod tests {
             DriverAdmissionPolicy::UntrustedBinariesIsolatedByIommu
         );
 
-        let mut console = FkConsole::<512>::new();
+        let mut console = FakeConsole::<512>::new();
         let _live = Microkernel::new(platform).boot(&mut console);
         let boot_log = console.text().unwrap();
         assert!(boot_log.contains("[x86_64] Architecture: x86_64 Long Mode"));
@@ -4876,11 +4851,11 @@ mod tests {
                 true,
             )
             .unwrap();
-        let proposals = IntentEngine::new().resolve("neue tabelle");
+        let proposals = Intents::new().resolve("neue tabelle");
         let scene = DesktopScene::new(
             &workspace,
-            IntentOverlayState::new(proposals, "neue tabelle", SearchVisibility::Open, 0),
-            ChromeState::basic(
+            IntentOverlay::new(proposals, "neue tabelle", SearchVisibility::Open, 0),
+            Chrome::basic(
                 NavFocus::NavApp,
                 StatusTelemetry::new("10:30", "UEFI PE32+", false, 100),
             ),

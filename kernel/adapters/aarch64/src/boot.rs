@@ -7,7 +7,7 @@ use badger_core::{
     AsidCompensatedPlatform, BoundedPageSpace, CapExchange, CapFault, CapSlot, CapTable,
     CapTransfer, Capability, ChannelCap, ChannelRights, ClampedTickReaction, Console,
     ContiguousFramePool, CoreReaction, CpuQuota, DomainCapMmu, DomainId, DomainRealm, EndpointBank,
-    EndpointId, EventSource, EventTarget, ExitReason, FaultKind, FkPlatform, FrameAddress,
+    EndpointId, EventSource, EventTarget, ExitReason, FakePlatform, FaultKind, FrameAddress,
     FrameDisposition, FrameFault, HardwareSubstrate, IpcReaction, IpcStatus, IpcVerb, IrqChip,
     IrqLine, Kernel, KernelEvent, KernelIntent, LoggedKernel, MemoryFault, Microkernel,
     MinBudgetSchedule, Mmu, OwnedMmu, OwnedPageSpace, PageAccess, PageFaultRecord,
@@ -427,7 +427,7 @@ impl<'a> GenericTimerProbe<'a> {
     fn verify(self) {
         let cpu = Aarch64Cpu::new();
         let ppi = self.timer.irq_line();
-        let mut sink = FkPlatform::<1, 4>::new("aarch64", "EL1", cpu.capabilities());
+        let mut sink = FakePlatform::<1, 4>::new("aarch64", "EL1", cpu.capabilities());
         let mut reaction = CoreReaction::new();
         let pre_queued_sgi: Option<IrqLine>;
 

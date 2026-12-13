@@ -4,7 +4,7 @@
 //! `badger-core` — Hardware-blind microkernel core of Badger OS.
 //!
 //! Designed in strict *Elegant Objects* style:
-//! - Hardware-inversion contracts [`Platform`], [`Mmu`], [`Iommu`], [`SocDmaEngine`],
+//! - Hardware-inversion contracts [`Platform`], [`Mmu`], [`Iommu`], [`SocDma`],
 //!   [`DmaMapLedger`], [`IrqChip`], [`Timer`], [`CapTable`], [`ContextBank`], [`Schedule`],
 //!   [`ProcessSpace`], [`ProcessDma`], [`EndpointBank`], [`DmaQuarantine`], [`DmaFrameGuard`],
 //!   and [`EventSource`] (pure domain nouns without `-er` suffixes) with normalized [`KernelEvent`]
@@ -57,15 +57,15 @@
 //!   [`SafeCapTable`], [`SafeContextBank`], [`SafeSchedule`], [`SafeProcessSpace`],
 //!   [`SafeEndpointBank`])
 //! - Root Capability Authority / `init` ([`RootAuthority`], [`TableRootAuthority`],
-//!   [`BootLauncher`], [`ServiceManifest`], [`BootManifest`], [`CapGrantSpec`],
+//!   [`BootSequence`], [`ServiceManifest`], [`BootManifest`], [`CapGrantSpec`],
 //!   [`CappedRootAuthority`], [`RoleFilteredRootAuthority`], [`SealedRootAuthority`],
-//!   [`CountedRootAuthority`], [`TracedRootAuthority`], [`SafeRootAuthority`], [`FkRootAuthority`])
+//!   [`CountedRootAuthority`], [`TracedRootAuthority`], [`SafeRootAuthority`], [`FakeRootAuthority`])
 //! - Strict `W^X` ELF64 parser ([`ElfImage`]) and Flattened DeviceTree (FDT v17) hardware
 //!   discovery ([`DeviceTree`], [`FdtBlob`], [`BoardInventory`], [`PhysicalSpan`],
-//!   [`BoundedDeviceTree`], [`ReservedBlobDeviceTree`], [`SafeDeviceTree`], [`FkDeviceTree`])
-//! - First-class fail-fast fakes ([`FkPlatform`], [`FkMmu`], [`FkIrqChip`], [`FkTimer`],
-//!   [`FkCapTable`], [`FkContextBank`], [`FkSchedule`], [`FkProcessSpace`], [`FkEndpointBank`],
-//!   [`FkFramePool`], [`FkConsole`], [`FkDeviceTree`]).
+//!   [`BoundedDeviceTree`], [`ReservedBlobDeviceTree`], [`SafeDeviceTree`], [`FakeDeviceTree`])
+//! - First-class fail-fast fakes ([`FakePlatform`], [`FakeMmu`], [`FakeIrqChip`], [`FakeTimer`],
+//!   [`FakeCapTable`], [`FakeContextBank`], [`FakeSchedule`], [`FakeProcessSpace`], [`FakeEndpointBank`],
+//!   [`FakeFramePool`], [`FakeConsole`], [`FakeDeviceTree`]).
 
 pub mod capabilities;
 pub mod captable;
@@ -101,36 +101,36 @@ pub use capabilities::{
 pub use captable::{
     AllocatedPageCap, ArrayCapTable, CapExchange, CapFault, CapKind, CapRequirement, CapTable,
     Capability, ChannelCap, ChannelRights, CountedCapTable, DmaCap, DmaStreamId, DomainCapMmu,
-    DomainCapPortal, DomainRealm, EndpointId, EpochLookup, EpochRegistry, FkCapTable,
+    DomainCapPortal, DomainRealm, EndpointId, EpochLookup, EpochRegistry, FakeCapTable,
     FrozenOnlyCapTable, IrqCap, KindFilteredCapTable, MmioCap, PageCap, PageRights, QuotaCapTable,
     RevocableCapTable, RevocationEpoch, RevokeDisposition, SafeCapTable, SandboxProfile,
     SealedCapTable, SlotBoundedCapTable, TimerCap, TimerRights, TracedCapTable, TransferOutcome,
 };
 pub use console::{
-    CappedConsole, Console, CrLfConsole, FkConsole, MirroredConsole, SafeSerialConsole,
+    CappedConsole, Console, CrLfConsole, FakeConsole, MirroredConsole, SafeSerialConsole,
     SanitizedConsole, Scribe, TaggedConsole,
 };
 pub use context::{
     BoundedContextBank, ContextBank, ContextFault, CountedContextBank, DisciplinedContextBank,
-    ElidedSelectContextBank, FkContextBank, SafeContextBank, SealedContextBank, TaskBootstrap,
+    ElidedSelectContextBank, FakeContextBank, SafeContextBank, SealedContextBank, TaskBootstrap,
     TracedContextBank,
 };
 pub use dma::{
-    AbsentSocDmaEngine, BoundedSocDmaEngine, CappedSocDmaEngine, CountedSocDmaEngine, DmaByteRange,
-    DmaControlFault, DmaDirection, DmaEngineFault, DmaMapLedger, DmaPortal, DomainIommuBinding,
-    FkSocDmaEngine, IommuMapRequest, PurgedIommuStreams, SafeSocDmaEngine, SealedSocDmaEngine,
-    SocDmaBatch, SocDmaBatchReceipt, SocDmaCounts, SocDmaEngine, SocDmaReceipt, SocDmaRequest,
-    SocDmaTransfer, TableDmaMapLedger, TracedSocDmaEngine, DMA_CACHE_LINE_BYTES,
-    MAX_PURGED_IOMMU_STREAMS, MAX_SOC_DMA_BATCH,
+    AbsentSocDma, BoundedSocDma, CappedSocDma, CountedSocDma, DmaByteRange, DmaControlFault,
+    DmaDirection, DmaEngineFault, DmaMapLedger, DmaPortal, DomainIommuBinding, FakeSocDma,
+    IommuMapRequest, PurgedIommuStreams, SafeSocDma, SealedSocDma, SocDma, SocDmaBatch,
+    SocDmaBatchReceipt, SocDmaCounts, SocDmaReceipt, SocDmaRequest, SocDmaTransfer,
+    TableDmaMapLedger, TracedSocDma, DMA_CACHE_LINE_BYTES, MAX_PURGED_IOMMU_STREAMS,
+    MAX_SOC_DMA_BATCH,
 };
 pub use domain::{
     CapSlot, CapTransfer, DomainId, FrameAddress, IpcControl, IpcStatus, IpcVerb, IrqLine,
     MonotonicClock, PageAccess, SyscallPayload, VirtualPage,
 };
 pub use driver::{
-    BoundedIrqRouter, CappedIrqRouter, CountedIrqRouter, DriverPortal, DriverReaction, FkIrqRouter,
-    HardwareIrqOutcome, IrqDirective, IrqOrder, IrqRouteFault, IrqRouter, PurgedIrqs,
-    SafeIrqRouter, SealedIrqRouter, TableIrqRouter, TracedIrqRouter, MAX_PURGED_IRQS,
+    BoundedIrqLines, CappedIrqLines, CountedIrqLines, DriverPortal, DriverReaction, FakeIrqLines,
+    HardwareIrqOutcome, IrqDirective, IrqLines, IrqOrder, IrqRouteFault, PurgedIrqs, SafeIrqLines,
+    SealedIrqLines, TableIrqLines, TracedIrqLines, MAX_PURGED_IRQS,
 };
 pub use elf::{
     ElfFault, ElfImage, ElfMachine, ElfPageSlice, ElfSegment, ElfSegments, SegmentPages,
@@ -140,34 +140,35 @@ pub use event::{
     IrqEventSource, KernelEvent, PageFaultRecord, PrioritizedEventSource, TracedEventSource,
 };
 pub use fdt::{
-    BoardInventory, BoardLabel, BoundedDeviceTree, DeviceKind, DeviceTree, FdtBlob, FdtDeviceTree,
-    FdtFault, FdtHeader, FkDeviceTree, PeripheralEntry, PeripheralList, PhysicalSpan, PsciConduit,
+    BoardInventory, BoardLabel, BoundedDeviceTree, DeviceKind, DeviceTree, FakeDeviceTree, FdtBlob,
+    FdtDeviceTree, FdtFault, FdtHeader, PeripheralEntry, PeripheralList, PhysicalSpan, PsciConduit,
     ReservedBlobDeviceTree, SafeDeviceTree, SpanList,
 };
 pub use frame::{
-    ContiguousFramePool, FkFramePool, FrameFault, FramePool, FrameSpan, QuarantinedFramePool,
+    ContiguousFramePool, FakeFramePool, FrameFault, FramePool, FrameSpan, QuarantinedFramePool,
     QuotaFramePool, ReservedFramePool, TracedFramePool,
 };
 pub use init::{
-    AuthorityCounts, BootLauncher, BootManifest, BundleReceipt, CapGrantSpec, CappedRootAuthority,
-    CountedRootAuthority, EntrySeed, FkRootAuthority, GrantedCap, InitFault, ManifestFault,
+    AuthorityCounts, BootManifest, BootSequence, BundleReceipt, CapGrantSpec, CappedRootAuthority,
+    CountedRootAuthority, EntrySeed, FakeRootAuthority, GrantedCap, InitFault, ManifestFault,
     RevokedService, RoleFilteredRootAuthority, RootAuthority, SafeRootAuthority,
     SealedRootAuthority, ServiceLabel, ServiceManifest, ServiceRole, SpawnReceipt,
     TableRootAuthority, TracedRootAuthority, DEFAULT_MAX_BOOT_SERVICES, MAX_MANIFEST_GRANTS,
     MAX_SERVICE_LABEL_BYTES,
 };
 pub use iommu::{
-    AbsentIommu, BoundedStreamIommu, CappedIommu, CountedIommu, DmaAccess, FkIommu, IoVirtualPage,
-    Iommu, IommuCounts, IommuFault, IommuMapping, SafeIommu, SealedIommu, TracedIommu,
+    AbsentIommu, BoundedStreamIommu, CappedIommu, CountedIommu, DmaAccess, FakeIommu,
+    IoVirtualPage, Iommu, IommuCounts, IommuFault, IommuMapping, SafeIommu, SealedIommu,
+    TracedIommu,
 };
 pub use ipc::{
     BoundedEndpointBank, CappedEndpointBank, CountedEndpointBank, DisplacedDomains, EndpointBank,
-    EndpointOrder, EpochGuardedEndpointBank, ExchangePair, FkEndpointBank, IpcFault, IpcPortal,
+    EndpointOrder, EpochGuardedEndpointBank, ExchangePair, FakeEndpointBank, IpcFault, IpcPortal,
     IpcReaction, OriginDisposition, RendezvousDirective, RendezvousEndpointBank, SafeEndpointBank,
     SealedEndpointBank, TargetDisposition, TracedEndpointBank, MAX_DISPLACED_DOMAINS,
 };
 pub use irq::{
-    BoundedIrqChip, DisciplinedIrqChip, FkIrqChip, IrqChip, IrqFault, SafeIrqChip,
+    BoundedIrqChip, DisciplinedIrqChip, FakeIrqChip, IrqChip, IrqFault, SafeIrqChip,
     StormGuardedIrqChip, TracedIrqChip,
 };
 pub use kernel::{
@@ -175,7 +176,7 @@ pub use kernel::{
     EternalSystem, Kernel, LiveKernel, LoggedKernel, Microkernel,
 };
 pub use mmu::{
-    AliasGuardedMmu, AsidElidedMmu, BoundedDomainMmu, FkMmu, Mmu, OwnedMmu, PageMapping, SafeMmu,
+    AliasGuardedMmu, AsidElidedMmu, BoundedDomainMmu, FakeMmu, Mmu, OwnedMmu, PageMapping, SafeMmu,
     SealedKernelMmu, SplitRealmMmu, TracedMmu,
 };
 pub use ownership::{
@@ -183,22 +184,22 @@ pub use ownership::{
     OwnershipFault, OwnershipTransition, PageSpace, PageState, TracedPageSpace,
 };
 pub use platform::{
-    AsidCompensatedPlatform, CheckedMmuPlatform, FkPlatform, HardwareSubstrate, KernelIntent,
+    AsidCompensatedPlatform, CheckedMmuPlatform, FakePlatform, HardwareSubstrate, KernelIntent,
     OwnershipGuardedPlatform, PeriodicTimerPlatform, Platform, PlatformFault, TracedPlatform,
 };
 pub use power::{
-    AbsentMachinePower, AvailableMachinePower, CountedMachinePower, FkMachinePower, MachinePower,
+    AbsentMachinePower, AvailableMachinePower, CountedMachinePower, FakeMachinePower, MachinePower,
     PowerFault, PowerTransition, SealedMachinePower, TracedMachinePower,
 };
 pub use process::{
-    AdvanceOutcome, BoundedProcessSpace, CappedProcessSpace, CountedProcessSpace, FkProcessSpace,
+    AdvanceOutcome, BoundedProcessSpace, CappedProcessSpace, CountedProcessSpace, FakeProcessSpace,
     ProcessBlueprint, ProcessCapOp, ProcessCapOutcome, ProcessDma, ProcessFault, ProcessMemoryOp,
     ProcessMemoryOutcome, ProcessSpace, ProcessStep, ProcessTable, SafeProcessSpace,
     SealedProcessSpace, TracedProcessSpace, WxLifecycleProcessSpace,
 };
 pub use quarantine::{
     BoundedDmaQuarantine, CappedDmaQuarantine, CountedDmaQuarantine, DmaFrameGuard, DmaFrameStatus,
-    DmaGuardedPageSpace, DmaPin, DmaQuarantine, FkDmaQuarantine, QuarantineCommand,
+    DmaGuardedPageSpace, DmaPin, DmaQuarantine, FakeDmaQuarantine, QuarantineCommand,
     QuarantineCounts, QuarantineDisposition, QuarantineFault, QuarantinedFrames, SafeDmaQuarantine,
     SealedDmaQuarantine, StreamResetProof, TableDmaQuarantine, TracedDmaQuarantine,
     MAX_QUARANTINED_BATCH,
@@ -212,12 +213,12 @@ pub use reaction::{
 };
 pub use schedule::{
     BlockReason, BoundedSchedule, CappedTaskSchedule, ClampedTickSchedule, CountedSchedule,
-    ExitReason, FaultOutcome, FkSchedule, MinBudgetSchedule, ProcessSpec, QuantumWindow,
+    ExitReason, FakeSchedule, FaultOutcome, MinBudgetSchedule, ProcessSpec, QuantumWindow,
     RoundRobinSchedule, SafeSchedule, Schedule, ScheduleDecision, ScheduleFault, ScheduledReaction,
     SealedSchedule, SpawnFault, TaskState, TaskTransition, TracedSchedule,
 };
 pub use timer::{
     ArmState, BoundedQuantumTimer, ClampedDeltaTimer, ComparatorSchedule, CountedTimer,
-    CounterClock, CounterFrequency, DisciplinedTimer, ElidedArmTimer, FkTimer, SafeTimer, Timer,
+    CounterClock, CounterFrequency, DisciplinedTimer, ElidedArmTimer, FakeTimer, SafeTimer, Timer,
     TimerFault, TimerIrqEventSource, TimerQuantum, TracedTimer,
 };

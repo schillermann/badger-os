@@ -302,11 +302,11 @@ impl<G: SyscallGate> PageCourier<G> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gate::FkGate;
+    use crate::gate::FakeGate;
 
     #[test]
     fn channel_and_page_courier_execute_rpc_and_linear_page_transfers() {
-        let mut fk = FkGate::<6>::empty();
+        let mut fk = FakeGate::<6>::empty();
         // 1. call reply with moved page
         fk.enqueue(WireFrame::delivery(
             [100, 200, 0, 0, 0, 0],
@@ -367,7 +367,7 @@ mod tests {
 
     #[test]
     fn channel_maps_all_ipc_error_statuses_accurately() {
-        let mut fk = FkGate::<5>::empty();
+        let mut fk = FakeGate::<5>::empty();
         fk.enqueue(WireFrame::status_only(IpcStatus::WouldBlock));
         fk.enqueue(WireFrame::status_only(IpcStatus::InvalidCapability));
         fk.enqueue(WireFrame::status_only(IpcStatus::EndpointClosed));

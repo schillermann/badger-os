@@ -154,7 +154,7 @@ impl PackedText {
     }
 }
 
-/// Cohesive completion summary emitted by [`Pl011Service::run`].
+/// Cohesive completion summary emitted by [`Pl011Port::run`].
 #[derive(Clone, Copy)]
 struct DriverReceipt {
     total_bytes: u64,
@@ -174,12 +174,12 @@ impl DriverReceipt {
 
 /// Isolated `EL0` PL011 UART driver service enforcing `MmioCap` confinement, real `IrqCap`
 /// interrupt delivery, and IPC serial output requests.
-struct Pl011Service<G> {
+struct Pl011Port<G> {
     desc: DriverDescriptor,
     gate: G,
 }
 
-impl<G: SyscallGate> Pl011Service<G> {
+impl<G: SyscallGate> Pl011Port<G> {
     const fn new(desc: DriverDescriptor, gate: G) -> Self {
         Self { desc, gate }
     }
@@ -274,7 +274,7 @@ impl<G: SyscallGate> Pl011Service<G> {
 pub extern "C" fn _start(arg0: u64) -> ! {
     let desc = DriverDescriptor::decode(arg0);
     let gate = SafeGate::new(NativeGate::new());
-    Pl011Service::new(desc, gate).run()
+    Pl011Port::new(desc, gate).run()
 }
 
 #[panic_handler]

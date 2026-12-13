@@ -14,11 +14,11 @@ pub use gate::{
 };
 pub use overlay::{IntentOverlayLayer, PowerModalLayer, SearchBarLayer};
 pub use pill::StatusPillLayer;
-pub use rail::{PeekingRailLayer, StatusRailLayer};
+pub use rail::{RailPeekLayer, StatusRailLayer};
 
 use crate::font::{BitmapFont, DiagonalGradient};
 use crate::scene::{DesktopLayoutMetrics, DesktopScene};
-use crate::surface::{ClippedFramebuffer, DirtyTrackingFramebuffer, Drawable, Framebuffer, Rect};
+use crate::surface::{ClippedFramebuffer, DirtyTrackedFramebuffer, Drawable, Framebuffer, Rect};
 
 /// Polymorphic rendering layer contract composed via Elegant Objects decorators.
 pub trait RenderLayer {
@@ -168,7 +168,7 @@ type FullDesktopPipeline = PowerModalLayer<
         IntentOverlayLayer<
             SearchBarLayer<
                 StatusPillLayer<
-                    PeekingRailLayer<
+                    RailPeekLayer<
                         StatusRailLayer<UiTreeLayer<WorkspaceCardsLayer<GradientCanvasLayer>>>,
                     >,
                 >,
@@ -189,7 +189,7 @@ impl DesktopCompositor {
     pub const fn new() -> Self {
         Self {
             pipeline: PowerModalLayer::new(CommandBarLayer::new(IntentOverlayLayer::new(
-                SearchBarLayer::new(StatusPillLayer::new(PeekingRailLayer::new(
+                SearchBarLayer::new(StatusPillLayer::new(RailPeekLayer::new(
                     StatusRailLayer::new(UiTreeLayer::new(WorkspaceCardsLayer::new(
                         GradientCanvasLayer::new(),
                     ))),
@@ -202,7 +202,7 @@ impl DesktopCompositor {
     /// bounds for minimal hardware flushes (`virtio-gpu` / HDMI).
     pub fn render<F: Framebuffer>(&self, scene: &DesktopScene<'_>, fb: &mut F) -> RenderReport {
         let metrics = DesktopLayoutMetrics::compute(fb.width(), fb.height(), scene.workspace());
-        let mut tracked = DirtyTrackingFramebuffer::new(fb);
+        let mut tracked = DirtyTrackedFramebuffer::new(fb);
         self.pipeline.paint(scene, &metrics, &mut tracked);
         RenderReport::new(metrics, tracked.dirty_rect(), tracked.pixels_written())
     }
@@ -217,13 +217,13 @@ impl Default for DesktopCompositor {
 #[cfg(test)]
 mod tests {
     use badger_abi::TaskStatus;
-    use badger_intent::{IntentEngine, IntentResolver};
+    use badger_intent::{IntentLookup, Intents};
     use badger_workspace::{RailMode, TaskKind, Workspace};
 
     use super::*;
     use crate::scene::{
-        ChromeState, IntentOverlayState, NavFocus, PowerModalState, RailViewState,
-        SearchVisibility, StatusTelemetry,
+        Chrome, IntentOverlay, NavFocus, PowerModalState, RailView, SearchVisibility,
+        StatusTelemetry,
     };
     use crate::surface::{PixelChecksum, SliceFramebuffer};
     use crate::theme::{DesktopTheme, ThemeMode};
@@ -249,14 +249,14 @@ mod tests {
         .unwrap();
 
         let telemetry = StatusTelemetry::new("14:32", "TUE 08 DEC", true, 92);
-        let proposals = IntentEngine::new().resolve("");
+        let proposals = Intents::new().resolve("");
         let compositor = DesktopCompositor::new();
         let mut buf = [0u32; 640 * 360];
 
         let light = DesktopScene::new(
             &ws,
-            IntentOverlayState::new(proposals, "budget", SearchVisibility::Open, 0),
-            ChromeState::basic(NavFocus::NavSearch, telemetry),
+            IntentOverlay::new(proposals, "budget", SearchVisibility::Open, 0),
+            Chrome::basic(NavFocus::NavSearch, telemetry),
             DesktopTheme::for_mode(ThemeMode::Light),
             None,
         );
@@ -270,8 +270,8 @@ mod tests {
 
         let dark = DesktopScene::new(
             &ws,
-            IntentOverlayState::new(proposals, "budget", SearchVisibility::Open, 0),
-            ChromeState::basic(NavFocus::NavSearch, telemetry),
+            IntentOverlay::new(proposals, "budget", SearchVisibility::Open, 0),
+            Chrome::basic(NavFocus::NavSearch, telemetry),
             DesktopTheme::for_mode(ThemeMode::Dark),
             None,
         );
@@ -285,11 +285,11 @@ mod tests {
         ws.set_rail_mode(RailMode::Hidden);
         let hidden = DesktopScene::new(
             &ws,
-            IntentOverlayState::closed(proposals),
-            ChromeState::new(
+            IntentOverlay::closed(proposals),
+            Chrome::new(
                 NavFocus::NavApp,
                 telemetry,
-                RailViewState::new(None, false),
+                RailView::new(None, false),
                 PowerModalState::Closed,
             ),
             DesktopTheme::for_mode(ThemeMode::Light),
@@ -306,11 +306,11 @@ mod tests {
 
         let peeking = DesktopScene::new(
             &ws,
-            IntentOverlayState::closed(proposals),
-            ChromeState::new(
+            IntentOverlay::closed(proposals),
+            Chrome::new(
                 NavFocus::NavApp,
                 telemetry,
-                RailViewState::new(None, true),
+                RailView::new(None, true),
                 PowerModalState::Closed,
             ),
             DesktopTheme::for_mode(ThemeMode::Light),
@@ -328,11 +328,11 @@ mod tests {
 
         let half_peek = DesktopScene::new(
             &ws,
-            IntentOverlayState::closed(proposals),
-            ChromeState::new(
+            IntentOverlay::closed(proposals),
+            Chrome::new(
                 NavFocus::NavApp,
                 telemetry,
-                RailViewState::with_peek_percent(None, 50),
+                RailView::with_peek_percent(None, 50),
                 PowerModalState::Closed,
             ),
             DesktopTheme::for_mode(ThemeMode::Light),
@@ -359,14 +359,14 @@ mod tests {
 
         let theme = DesktopTheme::for_mode(ThemeMode::Light);
         let telemetry = StatusTelemetry::new("10:00", "WED 09 DEC", true, 100);
-        let proposals = IntentEngine::new().resolve("");
+        let proposals = Intents::new().resolve("");
         let compositor = DesktopCompositor::new();
         let mut buf = [0u32; 640 * 360];
 
         let closed_scene = DesktopScene::new(
             &ws,
-            IntentOverlayState::closed(proposals),
-            ChromeState::basic(NavFocus::NavApp, telemetry),
+            IntentOverlay::closed(proposals),
+            Chrome::basic(NavFocus::NavApp, telemetry),
             theme,
             None,
         );
@@ -393,11 +393,11 @@ mod tests {
 
         let open_scene = DesktopScene::new(
             &ws,
-            IntentOverlayState::closed(proposals),
-            ChromeState::new(
+            IntentOverlay::closed(proposals),
+            Chrome::new(
                 NavFocus::NavApp,
                 telemetry,
-                RailViewState::new(None, false),
+                RailView::new(None, false),
                 PowerModalState::Open { selected: 2 },
             ),
             theme,
@@ -437,15 +437,15 @@ mod tests {
             .unwrap();
 
         let theme = DesktopTheme::for_mode(ThemeMode::Light);
-        let proposals = IntentEngine::new().resolve("");
+        let proposals = Intents::new().resolve("");
         let compositor = DesktopCompositor::new();
         let mut buf = [0u32; 640 * 360];
 
         let low_battery_telemetry = StatusTelemetry::new("10:00", "WED 09 DEC", true, 15);
         let focused_settings_scene = DesktopScene::new(
             &ws,
-            IntentOverlayState::closed(proposals),
-            ChromeState::basic(NavFocus::NavStatus, low_battery_telemetry)
+            IntentOverlay::closed(proposals),
+            Chrome::basic(NavFocus::NavStatus, low_battery_telemetry)
                 .with_pill_action(crate::scene::StatusPillAction::Settings),
             theme,
             None,
@@ -488,14 +488,14 @@ mod tests {
         let ws = Workspace::new();
         let theme = DesktopTheme::for_mode(ThemeMode::Light);
         let telemetry = StatusTelemetry::new("10:00", "WED 09 DEC", true, 100);
-        let proposals = IntentEngine::new().resolve("");
+        let proposals = Intents::new().resolve("");
         let compositor = DesktopCompositor::new();
         let mut buf = [0u32; 640 * 360];
 
         let scene = DesktopScene::new(
             &ws,
-            IntentOverlayState::closed(proposals),
-            ChromeState::basic(NavFocus::NavSearch, telemetry),
+            IntentOverlay::closed(proposals),
+            Chrome::basic(NavFocus::NavSearch, telemetry),
             theme,
             None,
         );
@@ -518,14 +518,14 @@ mod tests {
         let ws = Workspace::new();
         let theme = DesktopTheme::for_mode(ThemeMode::Light);
         let telemetry = StatusTelemetry::new("10:00", "WED 09 DEC", true, 100);
-        let proposals = IntentEngine::new().resolve("");
+        let proposals = Intents::new().resolve("");
         let compositor = DesktopCompositor::new();
         let mut buf = [0u32; 640 * 360];
 
         let scene = DesktopScene::new(
             &ws,
-            IntentOverlayState::closed(proposals),
-            ChromeState::basic(NavFocus::NavStatus, telemetry)
+            IntentOverlay::closed(proposals),
+            Chrome::basic(NavFocus::NavStatus, telemetry)
                 .with_pill_action(crate::scene::StatusPillAction::Settings),
             theme,
             None,
@@ -568,14 +568,14 @@ mod tests {
 
         let theme = DesktopTheme::for_mode(ThemeMode::Light);
         let telemetry = StatusTelemetry::new("10:00", "WED 09 DEC", true, 100);
-        let proposals = IntentEngine::new().resolve("");
+        let proposals = Intents::new().resolve("");
         let compositor = DesktopCompositor::new();
         let mut buf = [0u32; 640 * 360];
 
         let scene = DesktopScene::new(
             &ws,
-            IntentOverlayState::closed(proposals),
-            ChromeState::basic(NavFocus::NavApp, telemetry),
+            IntentOverlay::closed(proposals),
+            Chrome::basic(NavFocus::NavApp, telemetry),
             theme,
             None,
         );

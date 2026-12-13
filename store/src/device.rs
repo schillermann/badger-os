@@ -1,6 +1,6 @@
 //! Hardware-blind [`BlockDevice`] contract, composable Elegant Objects decorators
-//! ([`CountedDevice`], [`ReadOnlyDevice`], [`CrashInjectingDevice`]), and deterministic
-//! [`FkRamDisk`] fake.
+//! ([`CountedDevice`], [`ReadOnlyDevice`], [`CrashInjectedDevice`]), and deterministic
+//! [`FakeRamDisk`] fake.
 
 use core::fmt;
 
@@ -104,12 +104,12 @@ impl<D: BlockDevice + ?Sized> BlockDevice for &mut D {
 
 /// Deterministic zero-heap in-memory [`BlockDevice`] fake with `N` blocks.
 #[derive(Clone)]
-pub struct FkRamDisk<const N: usize> {
+pub struct FakeRamDisk<const N: usize> {
     blocks: [[u8; BLOCK_SIZE]; N],
     flushes: u64,
 }
 
-impl<const N: usize> FkRamDisk<N> {
+impl<const N: usize> FakeRamDisk<N> {
     /// Code-free primary constructor initializing all `N` blocks to zero.
     #[must_use]
     pub const fn new() -> Self {
@@ -164,13 +164,13 @@ impl<const N: usize> FkRamDisk<N> {
     }
 }
 
-impl<const N: usize> Default for FkRamDisk<N> {
+impl<const N: usize> Default for FakeRamDisk<N> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const N: usize> BlockDevice for FkRamDisk<N> {
+impl<const N: usize> BlockDevice for FakeRamDisk<N> {
     fn block_count(&self) -> u64 {
         N as u64
     }
@@ -347,7 +347,7 @@ impl<D: BlockDevice> BlockDevice for CountedDevice<D> {
     }
 }
 
-/// Fault-injection policy for [`CrashInjectingDevice`].
+/// Fault-injection policy for [`CrashInjectedDevice`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CrashPolicy {
     /// No fault injection; writes still stage in the volatile cache until `flush()`.
@@ -383,7 +383,7 @@ impl CachedBlock {
 /// Writes stay in the volatile cache until `flush()` persists them to `durable`. Calling
 /// [`Self::power_cycle`] discards all unflushed volatile writes and restores power so recovery
 /// can be tested deterministically against the durable medium.
-pub struct CrashInjectingDevice<D, const CACHE: usize> {
+pub struct CrashInjectedDevice<D, const CACHE: usize> {
     durable: D,
     cache: [CachedBlock; CACHE],
     policy: CrashPolicy,
@@ -392,7 +392,7 @@ pub struct CrashInjectingDevice<D, const CACHE: usize> {
     power_lost: bool,
 }
 
-impl<D, const CACHE: usize> CrashInjectingDevice<D, CACHE> {
+impl<D, const CACHE: usize> CrashInjectedDevice<D, CACHE> {
     /// Primary constructor wrapping a durable [`BlockDevice`] with a [`CrashPolicy`].
     #[must_use]
     pub const fn new(durable: D, policy: CrashPolicy) -> Self {
@@ -451,7 +451,7 @@ impl<D, const CACHE: usize> CrashInjectingDevice<D, CACHE> {
     }
 }
 
-impl<D: BlockDevice, const CACHE: usize> BlockDevice for CrashInjectingDevice<D, CACHE> {
+impl<D: BlockDevice, const CACHE: usize> BlockDevice for CrashInjectedDevice<D, CACHE> {
     fn block_count(&self) -> u64 {
         self.durable.block_count()
     }
@@ -543,7 +543,7 @@ mod tests {
 
     #[test]
     fn fk_ram_disk_and_decorators_enforce_bounds_readonly_and_counts() {
-        let mut dev = CountedDevice::new(FkRamDisk::<4>::new());
+        let mut dev = CountedDevice::new(FakeRamDisk::<4>::new());
         let data = [0x5au8; BLOCK_SIZE];
         dev.write_block(BlockId::new(0), &data).unwrap();
         dev.write_block(BlockId::new(2), &data).unwrap();
@@ -576,7 +576,7 @@ mod tests {
     #[test]
     fn crash_injecting_device_drops_unflushed_writes_and_persists_torn_prefix() {
         let mut disk =
-            CrashInjectingDevice::<_, 8>::new(FkRamDisk::<4>::new(), CrashPolicy::Healthy);
+            CrashInjectedDevice::<_, 8>::new(FakeRamDisk::<4>::new(), CrashPolicy::Healthy);
         let original = [0x11u8; BLOCK_SIZE];
         disk.write_block(BlockId::new(0), &original).unwrap();
         disk.flush().unwrap();

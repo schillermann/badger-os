@@ -6,9 +6,9 @@ use std::io::{self, Read, Write};
 
 use badger_abi::{CapSlot, ChannelHandle, FrozenPage};
 use badger_loader::{
-    ArchPinnedLoader, AuditedLoader, BundleElfSource, DigestVerifiedSource, DynamicAppLoader,
-    ElfArch, FkPageCanvas, PieOnlyLoader, QuotaLimitedLoader, RingLoaderLog, SizeBoundedSource,
-    SlidingAslrBias, SyntheticElfBuilder, DEFAULT_BUNDLE_ELF_PATH,
+    ArchPinnedLaunch, AuditedLaunch, BundleElfSource, DigestVerifiedSource, DynamicAppLaunch,
+    ElfArch, FakePageCanvas, PieOnlyLaunch, QuotaLimitedLaunch, RingLoaderLog, SizeBoundedSource,
+    SlidingAslrBias, SyntheticElf, DEFAULT_BUNDLE_ELF_PATH,
 };
 use badger_privacy::{
     OperatorConsole, SecureAttentionKey, SessionAuthority, SettingsCatalog, SettingsVault, UserId,
@@ -19,10 +19,10 @@ use badger_shell::{
     SerialTerminal, ShellFault,
 };
 use badger_storage::{
-    AppId, ChaCha20Poly1305, ContainerArchive, QuotaLimit, RealmId, RealmKey, ScopedPath,
-    StorageService,
+    AppId, ChaCha20Poly1305, ContainerArchive, QuotaLimit, RealmId, RealmKey, RealmStorage,
+    ScopedPath,
 };
-use badger_store::{FkRamDisk, LogStore, Sha256};
+use badger_store::{FakeRamDisk, LogStore, Sha256};
 
 const SHELL_BANNER: [&str; 3] = [
     "",
@@ -31,12 +31,12 @@ const SHELL_BANNER: [&str; 3] = [
 ];
 
 type HostedStorage =
-    StorageService<LogStore<FkRamDisk<32>, 32, 16, 8, 4>, ChaCha20Poly1305, 2, 4, 4, 4, 1536, 2048>;
+    RealmStorage<LogStore<FakeRamDisk<32>, 32, 16, 8, 4>, ChaCha20Poly1305, 2, 4, 4, 4, 1536, 2048>;
 type HostedElfSource =
     DigestVerifiedSource<SizeBoundedSource<BundleElfSource<HostedStorage, 4>>, 4>;
-type HostedLoader = AuditedLoader<
-    QuotaLimitedLoader<
-        ArchPinnedLoader<PieOnlyLoader<DynamicAppLoader<SlidingAslrBias, FkPageCanvas<8>, 4>>>,
+type HostedLoader = AuditedLaunch<
+    QuotaLimitedLaunch<
+        ArchPinnedLaunch<PieOnlyLaunch<DynamicAppLaunch<SlidingAslrBias, FakePageCanvas<8>, 4>>>,
     >,
     RingLoaderLog<16>,
 >;
@@ -112,10 +112,10 @@ impl HostedBundleStore {
     }
 
     fn open_verified_source(&self) -> HostedElfSource {
-        let disk = FkRamDisk::<32>::new();
+        let disk = FakeRamDisk::<32>::new();
         let store = LogStore::<_, 32, 16, 8, 4>::format(disk, 4)
             .expect("host simulator storage format must succeed");
-        let (mut storage, owner_cap) = StorageService::<_, _, 2, 4, 4, 4, 1536, 2048>::bootstrap(
+        let (mut storage, owner_cap) = RealmStorage::<_, _, 2, 4, 4, 4, 1536, 2048>::bootstrap(
             store,
             ChaCha20Poly1305::new(),
             self.storage_seed,
@@ -133,7 +133,7 @@ impl HostedBundleStore {
         let elf_path = ScopedPath::parse(DEFAULT_BUNDLE_ELF_PATH).expect("valid elf path");
         let mut elf_buf = [0u8; 0x600];
 
-        let calc_len = SyntheticElfBuilder::aarch64_pie(0x1200)
+        let calc_len = SyntheticElf::aarch64_pie(0x1200)
             .write_into(&mut elf_buf)
             .expect("build demo-calc ELF");
         let mut calc_hasher = Sha256::new();
@@ -153,7 +153,7 @@ impl HostedBundleStore {
             )
             .expect("install demo-calc");
 
-        let echo_len = SyntheticElfBuilder::aarch64_pie(0x1200)
+        let echo_len = SyntheticElf::aarch64_pie(0x1200)
             .write_into(&mut elf_buf)
             .expect("build demo-echo ELF");
         let mut echo_hasher = Sha256::new();
@@ -204,12 +204,12 @@ impl HostedLoaderStack {
     }
 
     fn assemble(&self) -> HostedLoader {
-        AuditedLoader::new(
-            QuotaLimitedLoader::new(
-                ArchPinnedLoader::new(
-                    PieOnlyLoader::new(DynamicAppLoader::<_, _, 4>::new(
+        AuditedLaunch::new(
+            QuotaLimitedLaunch::new(
+                ArchPinnedLaunch::new(
+                    PieOnlyLaunch::new(DynamicAppLaunch::<_, _, 4>::new(
                         SlidingAslrBias::default_user_window(self.aslr_seed),
-                        FkPageCanvas::<8>::new(),
+                        FakePageCanvas::<8>::new(),
                     )),
                     ElfArch::Aarch64,
                 ),

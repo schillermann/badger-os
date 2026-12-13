@@ -1,6 +1,6 @@
 //! Hardware-blind machine power control contracts (`PowerOff`, `Restart`) and zero-cost
 //! composable decorators (`AbsentMachinePower`, `AvailableMachinePower`, `SealedMachinePower`,
-//! `CountedMachinePower`, `TracedMachinePower`, `FkMachinePower`).
+//! `CountedMachinePower`, `TracedMachinePower`, `FakeMachinePower`).
 
 use core::fmt;
 
@@ -44,7 +44,7 @@ pub enum PowerFault {
 /// Hardware-inversion contract for cleanly powering off or restarting the machine.
 ///
 /// On bare-metal firmware targets a successful transition does not return; returning `Ok(())`
-/// allows deterministic in-memory verification with [`FkMachinePower`] and decorators.
+/// allows deterministic in-memory verification with [`FakeMachinePower`] and decorators.
 pub trait MachinePower {
     /// Requests the platform to perform `request`.
     fn transition(&mut self, request: PowerTransition) -> Result<(), PowerFault>;
@@ -226,13 +226,13 @@ impl<P: MachinePower, C: Console> MachinePower for TracedMachinePower<P, C> {
 
 /// First-class fail-fast fake [`MachinePower`] recording requested transitions without halting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FkMachinePower {
+pub struct FakeMachinePower {
     supported: bool,
     last_transition: Option<PowerTransition>,
     count: usize,
 }
 
-impl FkMachinePower {
+impl FakeMachinePower {
     /// Primary code-free constructor.
     #[must_use]
     pub const fn from_parts(
@@ -272,13 +272,13 @@ impl FkMachinePower {
     }
 }
 
-impl Default for FkMachinePower {
+impl Default for FakeMachinePower {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl MachinePower for FkMachinePower {
+impl MachinePower for FakeMachinePower {
     fn transition(&mut self, request: PowerTransition) -> Result<(), PowerFault> {
         if !self.supported {
             return Err(PowerFault::Unsupported);
@@ -291,15 +291,15 @@ impl MachinePower for FkMachinePower {
 
 #[cfg(test)]
 mod tests {
-    use crate::console::FkConsole;
+    use crate::console::FakeConsole;
 
     use super::*;
 
     #[test]
     fn fk_and_traced_machine_power_decorators_compose() {
         let mut power = TracedMachinePower::new(
-            CountedMachinePower::new(AvailableMachinePower::new(Some(FkMachinePower::new()))),
-            FkConsole::<128>::new(),
+            CountedMachinePower::new(AvailableMachinePower::new(Some(FakeMachinePower::new()))),
+            FakeConsole::<128>::new(),
         );
         assert_eq!(power.transition(PowerTransition::PowerOff), Ok(()));
         assert_eq!(power.transition(PowerTransition::Restart), Ok(()));
@@ -312,7 +312,7 @@ mod tests {
 
     #[test]
     fn absent_available_and_sealed_machine_power_fail_deterministically() {
-        let mut sealed = SealedMachinePower::new(FkMachinePower::new());
+        let mut sealed = SealedMachinePower::new(FakeMachinePower::new());
         sealed.seal();
         assert!(sealed.is_sealed());
         assert_eq!(
@@ -322,8 +322,8 @@ mod tests {
         assert_eq!(sealed.inner().count(), 0);
 
         let mut absent = TracedMachinePower::new(
-            AvailableMachinePower::<FkMachinePower>::new(None),
-            FkConsole::<128>::new(),
+            AvailableMachinePower::<FakeMachinePower>::new(None),
+            FakeConsole::<128>::new(),
         );
         assert_eq!(
             absent.transition(PowerTransition::Restart),

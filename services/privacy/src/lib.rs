@@ -11,8 +11,8 @@
 //! - **Gesture-Only Compositor Clipboard** ([`GestureClipboard`], [`ClipboardChannel`],
 //!   [`CompositorInput`], [`HardwareGesture`], [`SameRealmClipboard`],
 //!   [`SingleConsumeClipboard`], [`AuditedClipboard`]).
-//! - **Media & Sensor Broker** ([`MediaBroker`], [`MediaGate`], [`SensorDriver`],
-//!   [`NetworkBlindDriver`], [`HardwareMuteSwitch`], [`AuditedMediaGate`],
+//! - **Media & Sensor Broker** ([`SessionMediaGate`], [`MediaGate`], [`Sensor`],
+//!   [`NetworkBlindSensor`], [`HardwareMuteSwitch`], [`AuditedMediaGate`],
 //!   [`CaptureIndicator`], [`MediaSessionCap`]).
 
 #![no_std]
@@ -31,9 +31,9 @@ pub use clipboard::{
     SingleConsumeClipboard, WindowId,
 };
 pub use media::{
-    AuditedMediaGate, CaptureIndicator, DriverCapProfile, FakeSensorDriver, HardwareMuteSwitch,
-    MediaBroker, MediaFault, MediaGate, MediaSessionCap, NetworkBlindDriver, SensorDriver,
-    SensorKind, DEFAULT_MAX_MEDIA_SESSIONS,
+    AuditedMediaGate, CaptureIndicator, DriverCapProfile, FakeSensor, HardwareMuteSwitch,
+    MediaFault, MediaGate, MediaSessionCap, NetworkBlindSensor, Sensor, SensorKind,
+    SessionMediaGate, DEFAULT_MAX_MEDIA_SESSIONS,
 };
 pub use settings::{
     AuditedSettings, FrozenSettingsSnapshot, Locale, PolicyLockedSettings, ProposalId, SettingKey,

@@ -1,5 +1,5 @@
 //! x86_64 4-level MMU (`PML4 -> PDPT -> PD -> PT`) implementing `badger-core::Mmu`,
-//! TLB fence contract ([`X86TlbFence`]), deterministic [`FkTlbFence`], and composable
+//! TLB fence contract ([`X86TlbFence`]), deterministic [`FakeTlbFence`], and composable
 //! *Elegant Objects* decorators ([`WxGuardedMmu`], [`PcidScopedMmu`], [`CountedMmu`],
 //! [`SafeX86Mmu`]).
 //!
@@ -57,7 +57,7 @@ impl<F: X86TlbFence + ?Sized> X86TlbFence for &mut F {
 
 /// Deterministic fake [`X86TlbFence`] recording `CR3` loads, `invlpg`, and PCID flushes for tests.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct FkTlbFence {
+pub struct FakeTlbFence {
     last_cr3: Option<Cr3Value>,
     cr3_loads: u64,
     invlpg_calls: u64,
@@ -65,7 +65,7 @@ pub struct FkTlbFence {
     pcid_flushes: u64,
 }
 
-impl FkTlbFence {
+impl FakeTlbFence {
     /// Primary code-free constructor.
     #[must_use]
     pub const fn new() -> Self {
@@ -109,7 +109,7 @@ impl FkTlbFence {
     }
 }
 
-impl X86TlbFence for FkTlbFence {
+impl X86TlbFence for FakeTlbFence {
     fn load_cr3(&mut self, cr3: Cr3Value) {
         self.last_cr3 = Some(cr3);
         self.cr3_loads = self.cr3_loads.saturating_add(1);
@@ -165,7 +165,7 @@ impl Default for X86PageTable {
 /// Zero-heap x86_64 4-level MMU managing up to `MAX_DOMAINS` protection domains over an
 /// injected page-table pool (`&'a mut [X86PageTable]`), keeping the MMU handle tiny (~64 bytes)
 /// for deep decorator composition without stack copies.
-pub struct X86Mmu<'a, F = FkTlbFence, const MAX_DOMAINS: usize = 8> {
+pub struct X86Mmu<'a, F = FakeTlbFence, const MAX_DOMAINS: usize = 8> {
     fence: F,
     pool_phys_base: u64,
     pcid_mode: PcidMode,
@@ -647,7 +647,7 @@ mod tests {
     #[test]
     fn x86_4level_mmu_maps_translates_unmaps_and_tags_cr3_with_pcid() {
         let mut pool = [X86PageTable::empty(); 16];
-        let mmu = X86Mmu::<FkTlbFence, 8>::new(FkTlbFence::new(), 0x0010_0000, &mut pool);
+        let mmu = X86Mmu::<FakeTlbFence, 8>::new(FakeTlbFence::new(), 0x0010_0000, &mut pool);
         let mut safe = CountedMmu::new(SafeX86Mmu::new(mmu));
         let dom = DomainId::new(3);
         let page = VirtualPage::from_aligned(0x0040_1000).unwrap();
@@ -676,7 +676,7 @@ mod tests {
     #[test]
     fn wx_guarded_mmu_rejects_null_and_higher_half_user_pages() {
         let mut pool = [X86PageTable::empty(); 8];
-        let mmu = X86Mmu::<FkTlbFence, 4>::new(FkTlbFence::new(), 0x0010_0000, &mut pool);
+        let mmu = X86Mmu::<FakeTlbFence, 4>::new(FakeTlbFence::new(), 0x0010_0000, &mut pool);
         let mut guarded = SafeX86Mmu::new(mmu);
         let dom = DomainId::new(1);
         let frame = FrameAddress::from_aligned(0x0020_0000).unwrap();

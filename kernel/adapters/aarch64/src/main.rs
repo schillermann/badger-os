@@ -60,7 +60,7 @@ use crate::pl011::VirtConsole;
 use crate::shell::ShellKernel;
 use crate::smmu::VerifiedSmmu;
 use crate::timer::UnarmedGenericTimer;
-use crate::user_driver::VerifiedUserDriver;
+use crate::user_driver::VerifiedUserImage;
 use crate::user_ipc::VerifiedUserIpc;
 use crate::vectors::UnarmedVectors;
 use crate::virtio::VerifiedVirtio;
@@ -259,7 +259,7 @@ pub extern "C" fn kernel_main(dtb_phys: u64) -> ! {
                     ),
                     ExecutionStage::new(
                         Aarch64Cpu::new(),
-                        VerifiedUserDriver::new(
+                        VerifiedUserImage::new(
                             board.uart(),
                             VerifiedUserIpc::new(VerifiedIpc::new(VerifiedEl0::new(
                                 UnarmedEl0Bank::new(),

@@ -2100,9 +2100,9 @@ impl<R: ProcessDma> ProcessDma for SafeProcessSpace<R> {
     }
 }
 
-/// First-class deterministic `no_std` fake [`ProcessSpace`] (`FkProcessSpace`) with built-in
+/// First-class deterministic `no_std` fake [`ProcessSpace`] (`FakeProcessSpace`) with built-in
 /// [`ContiguousFramePool`] and [`RoundRobinSchedule`] for isolated unit testing.
-pub struct FkProcessSpace<
+pub struct FakeProcessSpace<
     const MAX_PROCS: usize,
     const MAX_CAPS: usize,
     const MAX_FRAMES: usize = 16,
@@ -2116,7 +2116,7 @@ pub struct FkProcessSpace<
 }
 
 impl<const MAX_PROCS: usize, const MAX_CAPS: usize, const MAX_FRAMES: usize>
-    FkProcessSpace<MAX_PROCS, MAX_CAPS, MAX_FRAMES>
+    FakeProcessSpace<MAX_PROCS, MAX_CAPS, MAX_FRAMES>
 {
     const fn from_inner(
         inner: ProcessTable<
@@ -2140,7 +2140,7 @@ impl<const MAX_PROCS: usize, const MAX_CAPS: usize, const MAX_FRAMES: usize>
 }
 
 impl<const MAX_PROCS: usize, const MAX_CAPS: usize, const MAX_FRAMES: usize> Default
-    for FkProcessSpace<MAX_PROCS, MAX_CAPS, MAX_FRAMES>
+    for FakeProcessSpace<MAX_PROCS, MAX_CAPS, MAX_FRAMES>
 {
     fn default() -> Self {
         Self::new(FrameSpan::new(
@@ -2151,7 +2151,7 @@ impl<const MAX_PROCS: usize, const MAX_CAPS: usize, const MAX_FRAMES: usize> Def
 }
 
 impl<const MAX_PROCS: usize, const MAX_CAPS: usize, const MAX_FRAMES: usize> ProcessSpace
-    for FkProcessSpace<MAX_PROCS, MAX_CAPS, MAX_FRAMES>
+    for FakeProcessSpace<MAX_PROCS, MAX_CAPS, MAX_FRAMES>
 {
     fn spawn<H: Platform>(
         &mut self,
@@ -2192,11 +2192,11 @@ mod tests {
     use super::*;
     use crate::capabilities::{AsidSupport, HardwareCapabilities, IommuSupport, PacSupport};
     use crate::captable::{TimerCap, TimerRights};
-    use crate::console::FkConsole;
+    use crate::console::FakeConsole;
     use crate::context::TaskBootstrap;
     use crate::event::{AccessAttempt, FaultKind};
-    use crate::frame::{FkFramePool, FrameFault};
-    use crate::platform::FkPlatform;
+    use crate::frame::{FakeFramePool, FrameFault};
+    use crate::platform::FakePlatform;
     use crate::quota::{CpuQuota, ProcessQuota, RamQuota};
     use crate::timer::TimerQuantum;
 
@@ -2221,12 +2221,12 @@ mod tests {
             IommuSupport::Absent,
             PacSupport::Absent,
         );
-        let mut platform = FkPlatform::<4, 32>::new("aarch64", "EL1", caps);
+        let mut platform = FakePlatform::<4, 32>::new("aarch64", "EL1", caps);
         let span = FrameSpan::new(FrameAddress::from_aligned(0x4000_0000).unwrap(), 6);
-        let mut pool = FkFramePool::<6>::new();
+        let mut pool = FakeFramePool::<6>::new();
         pool.seed_span(span);
 
-        let mut log = FkConsole::<2048>::new();
+        let mut log = FakeConsole::<2048>::new();
         let mut spawns = 0;
 
         let dom1 = DomainId::new(1);
@@ -2441,10 +2441,10 @@ mod tests {
             IommuSupport::Absent,
             PacSupport::Absent,
         );
-        let mut platform = FkPlatform::<2, 16>::new("sim64", "EL1", caps);
+        let mut platform = FakePlatform::<2, 16>::new("sim64", "EL1", caps);
         let span = FrameSpan::new(FrameAddress::from_aligned(0x5000_0000).unwrap(), 4);
-        let mut fk = FkProcessSpace::<4, 4, 4>::new(span);
-        let _default_fk = FkProcessSpace::<2, 4, 2>::default();
+        let mut fk = FakeProcessSpace::<4, 4, 4>::new(span);
+        let _default_fk = FakeProcessSpace::<2, 4, 2>::default();
 
         assert_eq!(
             fk.spawn(
@@ -2462,10 +2462,10 @@ mod tests {
             IommuSupport::Absent,
             PacSupport::Absent,
         );
-        let raw_plat = FkPlatform::<4, 32>::new("aarch64", "EL1", caps);
+        let raw_plat = FakePlatform::<4, 32>::new("aarch64", "EL1", caps);
         let mut platform = crate::platform::CheckedMmuPlatform::<_, 16>::new(raw_plat);
         let span = FrameSpan::new(FrameAddress::from_aligned(0x6000_0000).unwrap(), 4);
-        let mut space = SafeProcessSpace::new(8, 4, FkProcessSpace::<4, 8, 4>::new(span));
+        let mut space = SafeProcessSpace::new(8, 4, FakeProcessSpace::<4, 8, 4>::new(span));
 
         let dom1 = DomainId::new(1);
         let dom2 = DomainId::new(2);
@@ -2578,7 +2578,7 @@ mod tests {
         use crate::quarantine::{DmaGuardedPageSpace, SafeDmaQuarantine, TableDmaQuarantine};
 
         let span = FrameSpan::new(FrameAddress::from_aligned(0x8800_0000).unwrap(), 2);
-        let mut pool = FkFramePool::<2>::new();
+        let mut pool = FakeFramePool::<2>::new();
         pool.seed_span(span);
 
         let page_space = DmaGuardedPageSpace::new(
@@ -2590,7 +2590,7 @@ mod tests {
             4,
             ProcessTable::<_, _, 4, 8, 8>::new(RoundRobinSchedule::<4>::new(), page_space),
         );
-        let mut platform = FkPlatform::<4, 64>::new(
+        let mut platform = FakePlatform::<4, 64>::new(
             "aarch64",
             "EL1",
             HardwareCapabilities::new(

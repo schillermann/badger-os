@@ -1,9 +1,9 @@
-//! Dynamic ELF application loader contract ([`AppLoader`]), core implementation
-//! ([`DynamicAppLoader`]), and composable Elegant Objects decorators:
-//! - [`PieOnlyLoader`]: rejects non-PIE (`ET_EXEC`) images, enforcing ASLR-ready `ET_DYN` binaries
-//! - [`ArchPinnedLoader`]: restricts loading strictly to one target [`ElfArch`]
-//! - [`QuotaLimitedLoader`]: caps active loaded instances and total mapped 4 KiB pages
-//! - [`AuditedLoader`]: emits immutable [`LoaderAuditEvent`]s into any [`LoaderAuditSink`]
+//! Dynamic ELF application loader contract ([`AppLaunch`]), core implementation
+//! ([`DynamicAppLaunch`]), and composable Elegant Objects decorators:
+//! - [`PieOnlyLaunch`]: rejects non-PIE (`ET_EXEC`) images, enforcing ASLR-ready `ET_DYN` binaries
+//! - [`ArchPinnedLaunch`]: restricts loading strictly to one target [`ElfArch`]
+//! - [`QuotaLimitedLaunch`]: caps active loaded instances and total mapped 4 KiB pages
+//! - [`AuditedLaunch`]: emits immutable [`LoaderAuditEvent`]s into any [`LoaderAuditSink`]
 
 use core::fmt;
 
@@ -14,7 +14,7 @@ use crate::elf::{
 };
 use crate::policy::PolicyViolation;
 
-/// Default maximum concurrent loaded application instances in [`DynamicAppLoader`].
+/// Default maximum concurrent loaded application instances in [`DynamicAppLaunch`].
 pub const DEFAULT_MAX_LOADED_APPS: usize = 16;
 
 /// Default capacity of [`RingLoaderLog`].
@@ -106,18 +106,18 @@ impl LoadedApp {
     }
 }
 
-/// Typed failure returned by [`AppLoader`] implementations and decorators.
+/// Typed failure returned by [`AppLaunch`] implementations and decorators.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoaderFault {
     /// ELF validation, relocation, or page-mapping failure.
     Elf(ElfFault),
-    /// Static `ET_EXEC` image rejected by [`PieOnlyLoader`].
+    /// Static `ET_EXEC` image rejected by [`PieOnlyLaunch`].
     NonPieRejected,
-    /// Image architecture did not match [`ArchPinnedLoader`]'s pinned [`ElfArch`].
+    /// Image architecture did not match [`ArchPinnedLaunch`]'s pinned [`ElfArch`].
     ArchMismatch { expected: ElfArch, actual: ElfArch },
-    /// Loader table or [`QuotaLimitedLoader`] concurrent instance limit reached.
+    /// Loader table or [`QuotaLimitedLaunch`] concurrent instance limit reached.
     InstanceQuotaExceeded,
-    /// [`QuotaLimitedLoader`] total mapped page limit would be exceeded.
+    /// [`QuotaLimitedLaunch`] total mapped page limit would be exceeded.
     PageQuotaExceeded {
         current: usize,
         requested: usize,
@@ -168,7 +168,7 @@ impl fmt::Display for LoaderFault {
 }
 
 /// Polymorphic contract for dynamically loading and unloading ELF applications.
-pub trait AppLoader {
+pub trait AppLaunch {
     /// Validates, relocates, maps, and registers an ELF application, returning [`LoadedApp`].
     fn load(&mut self, request: LaunchRequest, elf_bytes: &[u8]) -> Result<LoadedApp, LoaderFault>;
 
@@ -189,14 +189,14 @@ pub trait AppLoader {
 }
 
 /// Core zero-heap dynamic ELF application loader.
-pub struct DynamicAppLoader<B, C, const MAX_APPS: usize = DEFAULT_MAX_LOADED_APPS> {
+pub struct DynamicAppLaunch<B, C, const MAX_APPS: usize = DEFAULT_MAX_LOADED_APPS> {
     bias_source: B,
     canvas: C,
     instances: [Option<LoadedApp>; MAX_APPS],
     next_id: u64,
 }
 
-impl<B, C, const MAX_APPS: usize> DynamicAppLoader<B, C, MAX_APPS> {
+impl<B, C, const MAX_APPS: usize> DynamicAppLaunch<B, C, MAX_APPS> {
     /// Code-free primary constructor wiring a [`LoadBiasSource`] and a [`PageCanvas`].
     #[must_use]
     pub const fn new(bias_source: B, canvas: C) -> Self {
@@ -215,8 +215,8 @@ impl<B, C, const MAX_APPS: usize> DynamicAppLoader<B, C, MAX_APPS> {
     }
 }
 
-impl<B: LoadBiasSource, C: PageCanvas, const MAX_APPS: usize> AppLoader
-    for DynamicAppLoader<B, C, MAX_APPS>
+impl<B: LoadBiasSource, C: PageCanvas, const MAX_APPS: usize> AppLaunch
+    for DynamicAppLaunch<B, C, MAX_APPS>
 {
     fn load(&mut self, request: LaunchRequest, elf_bytes: &[u8]) -> Result<LoadedApp, LoaderFault> {
         let free_idx = self
@@ -299,11 +299,11 @@ impl<B: LoadBiasSource, C: PageCanvas, const MAX_APPS: usize> AppLoader
 /// Policy decorator rejecting non-PIE (`ET_EXEC`) binaries so every dynamically loaded
 /// application benefits from ASLR placement.
 #[derive(Debug)]
-pub struct PieOnlyLoader<L> {
+pub struct PieOnlyLaunch<L> {
     origin: L,
 }
 
-impl<L> PieOnlyLoader<L> {
+impl<L> PieOnlyLaunch<L> {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn new(origin: L) -> Self {
@@ -317,7 +317,7 @@ impl<L> PieOnlyLoader<L> {
     }
 }
 
-impl<L: AppLoader> AppLoader for PieOnlyLoader<L> {
+impl<L: AppLaunch> AppLaunch for PieOnlyLaunch<L> {
     fn load(&mut self, request: LaunchRequest, elf_bytes: &[u8]) -> Result<LoadedApp, LoaderFault> {
         let elf = DynamicElf::parse(elf_bytes)?;
         if elf.kind() != ElfKind::Pie {
@@ -349,12 +349,12 @@ impl<L: AppLoader> AppLoader for PieOnlyLoader<L> {
 
 /// Policy decorator enforcing that every loaded ELF matches a single target [`ElfArch`].
 #[derive(Debug)]
-pub struct ArchPinnedLoader<L> {
+pub struct ArchPinnedLaunch<L> {
     origin: L,
     arch: ElfArch,
 }
 
-impl<L> ArchPinnedLoader<L> {
+impl<L> ArchPinnedLaunch<L> {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn new(origin: L, arch: ElfArch) -> Self {
@@ -368,7 +368,7 @@ impl<L> ArchPinnedLoader<L> {
     }
 }
 
-impl<L: AppLoader> AppLoader for ArchPinnedLoader<L> {
+impl<L: AppLaunch> AppLaunch for ArchPinnedLaunch<L> {
     fn load(&mut self, request: LaunchRequest, elf_bytes: &[u8]) -> Result<LoadedApp, LoaderFault> {
         let elf = DynamicElf::parse(elf_bytes)?;
         if elf.arch() != self.arch {
@@ -403,13 +403,13 @@ impl<L: AppLoader> AppLoader for ArchPinnedLoader<L> {
 
 /// Resource-quota decorator bounding maximum concurrent instances and total mapped 4 KiB pages.
 #[derive(Debug)]
-pub struct QuotaLimitedLoader<L> {
+pub struct QuotaLimitedLaunch<L> {
     origin: L,
     max_instances: usize,
     max_total_pages: usize,
 }
 
-impl<L> QuotaLimitedLoader<L> {
+impl<L> QuotaLimitedLaunch<L> {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn new(origin: L, max_instances: usize, max_total_pages: usize) -> Self {
@@ -427,7 +427,7 @@ impl<L> QuotaLimitedLoader<L> {
     }
 }
 
-impl<L: AppLoader> AppLoader for QuotaLimitedLoader<L> {
+impl<L: AppLaunch> AppLaunch for QuotaLimitedLaunch<L> {
     fn load(&mut self, request: LaunchRequest, elf_bytes: &[u8]) -> Result<LoadedApp, LoaderFault> {
         if self.origin.active_count() >= self.max_instances {
             return Err(LoaderFault::InstanceQuotaExceeded);
@@ -470,7 +470,7 @@ impl<L: AppLoader> AppLoader for QuotaLimitedLoader<L> {
     }
 }
 
-/// Immutable audit event emitted by [`AuditedLoader`].
+/// Immutable audit event emitted by [`AuditedLaunch`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoaderAuditEvent {
     /// An ELF application was validated, relocated, and mapped.
@@ -567,13 +567,13 @@ impl<const N: usize> LoaderAuditSink for RingLoaderLog<N> {
     }
 }
 
-/// Auditing decorator wrapping any [`AppLoader`] and emitting [`LoaderAuditEvent`]s.
-pub struct AuditedLoader<L, S> {
+/// Auditing decorator wrapping any [`AppLaunch`] and emitting [`LoaderAuditEvent`]s.
+pub struct AuditedLaunch<L, S> {
     origin: L,
     sink: S,
 }
 
-impl<L, S> AuditedLoader<L, S> {
+impl<L, S> AuditedLaunch<L, S> {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn new(origin: L, sink: S) -> Self {
@@ -593,7 +593,7 @@ impl<L, S> AuditedLoader<L, S> {
     }
 }
 
-impl<L: AppLoader, S: LoaderAuditSink> AppLoader for AuditedLoader<L, S> {
+impl<L: AppLaunch, S: LoaderAuditSink> AppLaunch for AuditedLaunch<L, S> {
     fn load(&mut self, request: LaunchRequest, elf_bytes: &[u8]) -> Result<LoadedApp, LoaderFault> {
         match self.origin.load(request, elf_bytes) {
             Ok(loaded) => {
@@ -643,26 +643,26 @@ impl<L: AppLoader, S: LoaderAuditSink> AppLoader for AuditedLoader<L, S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::elf::{FkPageCanvas, SlidingAslrBias, SyntheticElfBuilder};
+    use crate::elf::{FakePageCanvas, SlidingAslrBias, SyntheticElf};
 
     #[test]
     fn stacked_loader_decorators_enforce_pie_arch_quota_and_emit_audit_trail() {
-        let core = DynamicAppLoader::<_, _, 8>::new(
+        let core = DynamicAppLaunch::<_, _, 8>::new(
             SlidingAslrBias::default_user_window(42),
-            FkPageCanvas::<16>::new(),
+            FakePageCanvas::<16>::new(),
         );
-        let pie_only = PieOnlyLoader::new(core);
-        let arch_pinned = ArchPinnedLoader::new(pie_only, ElfArch::Aarch64);
-        let quota_limited = QuotaLimitedLoader::new(arch_pinned, 2, 4);
-        let mut loader = AuditedLoader::new(quota_limited, RingLoaderLog::<16>::new());
+        let pie_only = PieOnlyLaunch::new(core);
+        let arch_pinned = ArchPinnedLaunch::new(pie_only, ElfArch::Aarch64);
+        let quota_limited = QuotaLimitedLaunch::new(arch_pinned, 2, 4);
+        let mut loader = AuditedLaunch::new(quota_limited, RingLoaderLog::<16>::new());
 
         let realm = RealmId::new(1).expect("realm");
         let calc = AppId::new(10).expect("app");
         let echo = AppId::new(11).expect("app");
 
-        // 1. Static ET_EXEC is rejected by PieOnlyLoader
+        // 1. Static ET_EXEC is rejected by PieOnlyLaunch
         let mut static_buf = [0u8; 0x600];
-        let static_len = SyntheticElfBuilder::new(ElfArch::Aarch64, ElfKind::StaticExec, false, 0)
+        let static_len = SyntheticElf::new(ElfArch::Aarch64, ElfKind::StaticExec, false, 0)
             .write_into(&mut static_buf)
             .expect("static elf");
         assert_eq!(
@@ -672,9 +672,9 @@ mod tests {
             LoaderFault::NonPieRejected
         );
 
-        // 2. Wrong architecture (RISC-V) is rejected by ArchPinnedLoader
+        // 2. Wrong architecture (RISC-V) is rejected by ArchPinnedLaunch
         let mut rv_buf = [0u8; 0x600];
-        let rv_len = SyntheticElfBuilder::new(ElfArch::Riscv64, ElfKind::Pie, true, 0x1200)
+        let rv_len = SyntheticElf::new(ElfArch::Riscv64, ElfKind::Pie, true, 0x1200)
             .write_into(&mut rv_buf)
             .expect("rv elf");
         assert_eq!(
@@ -689,7 +689,7 @@ mod tests {
 
         // 3. Valid AArch64 PIE loads succeed with distinct ASLR biases
         let mut pie_buf = [0u8; 0x600];
-        let pie_len = SyntheticElfBuilder::aarch64_pie(0x1200)
+        let pie_len = SyntheticElf::aarch64_pie(0x1200)
             .write_into(&mut pie_buf)
             .expect("pie elf");
         let inst1 = loader
@@ -702,7 +702,7 @@ mod tests {
         assert_eq!(loader.active_count(), 2);
         assert_eq!(loader.total_mapped_pages(), 4);
 
-        // 4. Third load hits QuotaLimitedLoader instance ceiling
+        // 4. Third load hits QuotaLimitedLaunch instance ceiling
         assert_eq!(
             loader
                 .load(LaunchRequest::new(realm, calc), &pie_buf[..pie_len])

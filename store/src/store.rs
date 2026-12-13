@@ -1232,11 +1232,11 @@ impl<S: ObjectStore> ObjectStore for CountedStore<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::{CountedDevice, CrashInjectingDevice, CrashPolicy, FkRamDisk};
+    use crate::device::{CountedDevice, CrashInjectedDevice, CrashPolicy, FakeRamDisk};
 
     #[test]
     fn merkle_multi_level_object_roundtrips_deduplicates_and_batches_group_commits() {
-        let disk = CountedDevice::new(FkRamDisk::<128>::new());
+        let disk = CountedDevice::new(FakeRamDisk::<128>::new());
         let mut store = CountedStore::new(LogStore::<_, 126, 64>::format(disk, 8).unwrap());
         store.inner_mut().device_mut().reset_counters();
 
@@ -1288,7 +1288,7 @@ mod tests {
 
     #[test]
     fn pending_confirmed_system_roots_fallback_on_unconfirmed_boot_and_retain_previous() {
-        let disk = FkRamDisk::<64>::new();
+        let disk = FakeRamDisk::<64>::new();
         let mut store = LogStore::<_, 62>::format(disk, 6).unwrap();
 
         // Install OS v1 and confirm it
@@ -1334,7 +1334,7 @@ mod tests {
     #[test]
     fn root_pinning_free_space_reserve_and_gc_reclaim_dead_chunks_even_when_full() {
         // Small medium: 2 superblocks + 14 log blocks, reserve = 4 -> 10 writable blocks
-        let disk = FkRamDisk::<16>::new();
+        let disk = FakeRamDisk::<16>::new();
         let mut store = LogStore::<_, 14, 16>::format(disk, 4).unwrap();
 
         // Write 8 unique 1-block objects + 1 catalog chunk = 9 blocks used (1 writable left)
@@ -1380,7 +1380,8 @@ mod tests {
 
     #[test]
     fn crash_injection_mid_commit_torn_superblock_and_mid_gc_preserve_committed_state() {
-        let disk = CrashInjectingDevice::<_, 32>::new(FkRamDisk::<32>::new(), CrashPolicy::Healthy);
+        let disk =
+            CrashInjectedDevice::<_, 32>::new(FakeRamDisk::<32>::new(), CrashPolicy::Healthy);
         let mut store = LogStore::<_, 30, 32>::format(disk, 4).unwrap();
 
         let v1 = store.put_object(b"durable-state-v1").unwrap();
@@ -1434,7 +1435,7 @@ mod tests {
 
     #[test]
     fn merkle_exact_fanout_boundaries_empty_object_and_live_bitrot_detection() {
-        let mut disk = FkRamDisk::<96>::new();
+        let mut disk = FakeRamDisk::<96>::new();
         let mut store = LogStore::<_, 94, 40>::format(&mut disk, 6).unwrap();
 
         // Empty object (0 bytes)
@@ -1485,7 +1486,7 @@ mod tests {
 
     #[test]
     fn full_batch_cap_with_catalog_update_commits_without_batch_full() {
-        let mut disk = FkRamDisk::<16>::new();
+        let mut disk = FakeRamDisk::<16>::new();
         // BATCH_CAP = 2: stage 2 unique data chunks + bind root -> commit still succeeds!
         let mut store = LogStore::<_, 14, 2>::format(&mut disk, 4).unwrap();
         let h1 = store.put_object(b"first").unwrap();

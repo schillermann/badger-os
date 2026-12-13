@@ -25,14 +25,13 @@ use badger_core::{
     Microkernel, Scribe,
 };
 use badger_x86_64::{
-    AcpiBoardTopology, AcpiDiscovery, AcpiFault, AcpiMemory, AcpiTableScanner, ApicIrqChip,
-    ApicTimer, AuditedAcpi, AuditedX86Platform, BoundedAcpiMemory, BoundedMmio, BoundedPortBus,
-    BusFault, ChecksumVerifiedAcpi, Com1Serial, CountedIrqChip, Cr3Value, CrlfConsole,
-    IommuEnforcedPlatform, IommuVendor, MmioBus, MonotonicTsc, PortBus, PrefixedConsole,
-    RingTrapQueue, SafeApicIrqChip, SafeX86Mmu, TscSource, UefiBootInfo, VendorTaggedIommu,
-    X86ContextBank, X86CpuControl, X86Iommu, X86Mmu, X86PageTable, X86TlbFence, X86Va, X86_64Cpu,
-    X86_64Platform, APIC_MMIO_SPAN, COM1_BASE_PORT, COM1_PORT_SPAN, IOAPIC_DEFAULT_PHYS,
-    LAPIC_DEFAULT_PHYS,
+    AcpiBoardTopology, AcpiDiscovery, AcpiFault, AcpiMemory, AcpiTables, ApicIrqChip, ApicTimer,
+    AuditedAcpi, AuditedX86Platform, BoundedAcpiMemory, BoundedMmio, BoundedPortBus, BusFault,
+    ChecksumVerifiedAcpi, Com1Serial, CountedIrqChip, Cr3Value, CrlfConsole, IommuEnforcedPlatform,
+    IommuVendor, MmioBus, MonotonicTsc, PortBus, PrefixedConsole, RingTrapQueue, SafeApicIrqChip,
+    SafeX86Mmu, TscSource, UefiBoot, VendorTaggedIommu, X86ContextBank, X86CpuControl, X86Iommu,
+    X86Mmu, X86PageTable, X86TlbFence, X86Va, X86_64Cpu, X86_64Platform, APIC_MMIO_SPAN,
+    COM1_BASE_PORT, COM1_PORT_SPAN, IOAPIC_DEFAULT_PHYS, LAPIC_DEFAULT_PHYS,
 };
 
 /// Upper physical address bound for identity-mapped UEFI ACPI table discovery (4 GiB).
@@ -237,11 +236,11 @@ impl AcpiMemory for IdentityAcpiMemory {
 /// Encapsulated UEFI firmware handoff driving ACPI discovery, profile-specific bring-up,
 /// and unmodified `badger-core::Microkernel` boot.
 struct UefiBootHandoff<'a> {
-    boot_info: &'a UefiBootInfo,
+    boot_info: &'a UefiBoot,
 }
 
 impl<'a> UefiBootHandoff<'a> {
-    const fn new(boot_info: &'a UefiBootInfo) -> Self {
+    const fn new(boot_info: &'a UefiBoot) -> Self {
         Self { boot_info }
     }
 
@@ -251,7 +250,7 @@ impl<'a> UefiBootHandoff<'a> {
             return None;
         }
         let bounded = BoundedAcpiMemory::new(IdentityAcpiMemory, 0x1000, ACPI_IDENTITY_LIMIT);
-        let verified = ChecksumVerifiedAcpi::new(AcpiTableScanner::new(&bounded), &bounded);
+        let verified = ChecksumVerifiedAcpi::new(AcpiTables::new(&bounded), &bounded);
         let mut audited = AuditedAcpi::<_, 4>::new(verified);
         audited.discover(rsdp).ok()
     }
@@ -335,25 +334,25 @@ impl CpuHalt {
 mod desktop_boot {
     use badger_abi::TaskStatus;
     use badger_compositor::{
-        ChromeState, DesktopCompositor, DesktopScene, DesktopTheme, IntentOverlayState, NavFocus,
-        Rect, StatusTelemetry, ThemeMode,
+        Chrome, DesktopCompositor, DesktopScene, DesktopTheme, IntentOverlay, NavFocus, Rect,
+        StatusTelemetry, ThemeMode,
     };
     use badger_core::{Console, Scribe};
     use badger_intent::ProposalList;
     use badger_workspace::{TaskKind, Workspace};
     use badger_x86_64::{
         BgrSwizzledFramebuffer, ClippedGopFramebuffer, CountedGopFramebuffer, GopFramebuffer,
-        GopPixelFormat, UefiBootInfo, UefiFramebufferInfo,
+        GopPixelFormat, UefiBoot, UefiFramebuffer,
     };
 
     /// Encapsulated UEFI GOP desktop presenter rendering the initial Intent-First Desktop frame.
     pub struct DesktopBootSurface<'a> {
-        boot_info: &'a UefiBootInfo,
+        boot_info: &'a UefiBoot,
     }
 
     impl<'a> DesktopBootSurface<'a> {
         /// Primary code-free constructor.
-        pub const fn new(boot_info: &'a UefiBootInfo) -> Self {
+        pub const fn new(boot_info: &'a UefiBoot) -> Self {
             Self { boot_info }
         }
 
@@ -383,7 +382,7 @@ mod desktop_boot {
             scribe.println("[x86_64] UEFI GOP initial desktop frame rendered");
         }
 
-        fn render_into(&self, fb_info: UefiFramebufferInfo, pixels: &mut [u32]) {
+        fn render_into(&self, fb_info: UefiFramebuffer, pixels: &mut [u32]) {
             let mut workspace = Workspace::new();
             let _ = workspace.open_task(
                 TaskKind::Note,
@@ -394,8 +393,8 @@ mod desktop_boot {
             );
             let scene = DesktopScene::new(
                 &workspace,
-                IntentOverlayState::closed(ProposalList::empty()),
-                ChromeState::basic(
+                IntentOverlay::closed(ProposalList::empty()),
+                Chrome::basic(
                     NavFocus::NavApp,
                     StatusTelemetry::new("12:00", "UEFI GOP", false, 100),
                 ),
@@ -448,7 +447,7 @@ mod headless_boot {
 
 /// Direct UEFI bootloader handoff entry point (`EFI/BOOT/BOOTX64.EFI -> adapter-x86_64`).
 #[no_mangle]
-pub extern "C" fn badger_uefi_entry(boot_info: &UefiBootInfo) -> ! {
+pub extern "C" fn badger_uefi_entry(boot_info: &UefiBoot) -> ! {
     let mut com1 = Com1Serial::new(BoundedPortBus::new(
         HardwarePortBus,
         COM1_BASE_PORT,

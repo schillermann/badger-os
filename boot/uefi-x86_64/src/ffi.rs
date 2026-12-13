@@ -10,7 +10,7 @@ use core::ptr;
 
 use badger_x86_64::{
     AcpiFault, AcpiMemory, ExitBootServicesStatus, GopModeDescriptor, GopModeList, GopPixelFormat,
-    RawUefiMemoryDescriptor, UefiFirmware, UefiFramebufferInfo, UefiLoaderFault, UefiMapKey,
+    RawUefiMemoryDescriptor, UefiFirmware, UefiFramebuffer, UefiLoaderFault, UefiMapKey,
     UefiMemoryMap, UefiMemoryType, MAX_GOP_MODES, MAX_UEFI_MEMORY_DESCRIPTORS,
 };
 
@@ -331,7 +331,7 @@ impl UefiFirmware for RawUefiFirmware {
                 // SAFETY: `QueryMode` succeeded and populated `info_ptr`.
                 let info = unsafe { &*info_ptr };
                 if let Some(fmt) = EfiPixelFormat::new(info.pixel_format).to_gop_format() {
-                    let fb = UefiFramebufferInfo::with_format(
+                    let fb = UefiFramebuffer::with_format(
                         fb_base,
                         info.horizontal_resolution,
                         info.vertical_resolution,
@@ -349,7 +349,7 @@ impl UefiFirmware for RawUefiFirmware {
         Ok(list)
     }
 
-    fn select_gop_mode(&mut self, mode_id: u32) -> Result<UefiFramebufferInfo, UefiLoaderFault> {
+    fn select_gop_mode(&mut self, mode_id: u32) -> Result<UefiFramebuffer, UefiLoaderFault> {
         let gop_ptr = self.locate_gop()?;
         // SAFETY: `gop_ptr` was returned by UEFI `LocateProtocol(EFI_GOP_GUID)`.
         let gop = unsafe { &*gop_ptr };
@@ -370,7 +370,7 @@ impl UefiFirmware for RawUefiFirmware {
         let fmt = EfiPixelFormat::new(info.pixel_format)
             .to_gop_format()
             .ok_or(UefiLoaderFault::NoCompatibleGopMode)?;
-        Ok(UefiFramebufferInfo::with_format(
+        Ok(UefiFramebuffer::with_format(
             mode.frame_buffer_base,
             info.horizontal_resolution,
             info.vertical_resolution,

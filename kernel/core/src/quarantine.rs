@@ -1062,12 +1062,12 @@ impl<Q: DmaQuarantine> DmaQuarantine for SafeDmaQuarantine<Q> {
     }
 }
 
-/// First-class deterministic `no_std` fake [`DmaQuarantine`] (`FkDmaQuarantine`) for unit testing.
-pub struct FkDmaQuarantine<const CAP: usize> {
+/// First-class deterministic `no_std` fake [`DmaQuarantine`] (`FakeDmaQuarantine`) for unit testing.
+pub struct FakeDmaQuarantine<const CAP: usize> {
     inner: TableDmaQuarantine<CAP, CAP, CAP>,
 }
 
-impl<const CAP: usize> FkDmaQuarantine<CAP> {
+impl<const CAP: usize> FakeDmaQuarantine<CAP> {
     /// Code-free constructor creating an empty deterministic fake quarantine of capacity `CAP`.
     #[must_use]
     pub const fn new() -> Self {
@@ -1077,13 +1077,13 @@ impl<const CAP: usize> FkDmaQuarantine<CAP> {
     }
 }
 
-impl<const CAP: usize> Default for FkDmaQuarantine<CAP> {
+impl<const CAP: usize> Default for FakeDmaQuarantine<CAP> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const CAP: usize> DmaQuarantine for FkDmaQuarantine<CAP> {
+impl<const CAP: usize> DmaQuarantine for FakeDmaQuarantine<CAP> {
     fn apply(
         &mut self,
         command: QuarantineCommand,
@@ -1310,8 +1310,8 @@ impl<S: PageSpace, Q: DmaQuarantine> DmaFrameGuard for DmaGuardedPageSpace<S, Q>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::console::FkConsole;
-    use crate::frame::{FkFramePool, FrameFault, FrameSpan};
+    use crate::console::FakeConsole;
+    use crate::frame::{FakeFramePool, FrameFault, FrameSpan};
     use crate::ownership::OwnedPageSpace;
 
     fn nz16(v: u16) -> NonZeroU16 {
@@ -1325,7 +1325,7 @@ mod tests {
     #[test]
     fn dma_guarded_page_space_quarantines_on_crash_and_reclaims_only_after_reset_proof() {
         let span = FrameSpan::new(FrameAddress::from_aligned(0x5000_0000).unwrap(), 3);
-        let mut pool = FkFramePool::<3>::new();
+        let mut pool = FakeFramePool::<3>::new();
         pool.seed_span(span);
 
         let drv = DomainId::new(1);
@@ -1425,7 +1425,7 @@ mod tests {
     #[test]
     fn rebind_quarantined_stream_hands_frames_to_restarted_driver_without_exposing_to_pool() {
         let span = FrameSpan::new(FrameAddress::from_aligned(0x6000_0000).unwrap(), 2);
-        let mut pool = FkFramePool::<2>::new();
+        let mut pool = FakeFramePool::<2>::new();
         pool.seed_span(span);
 
         let drv_v1 = DomainId::new(1);
@@ -1435,7 +1435,7 @@ mod tests {
 
         let mut space = DmaGuardedPageSpace::new(
             OwnedPageSpace::<_, 4>::new(&mut pool),
-            FkDmaQuarantine::<8>::new(),
+            FakeDmaQuarantine::<8>::new(),
         );
 
         let f0 = space.allocate_exclusive(drv_v1).unwrap();
@@ -1498,7 +1498,7 @@ mod tests {
 
     #[test]
     fn safe_counted_and_traced_quarantine_decorators_compose_and_enforce_bounds_cap_and_seal() {
-        let mut log = FkConsole::<1024>::new();
+        let mut log = FakeConsole::<1024>::new();
         let mut counted = CountedDmaQuarantine::new(SafeDmaQuarantine::new(
             2,
             1,

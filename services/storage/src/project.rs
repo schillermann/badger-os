@@ -1,5 +1,5 @@
 //! Project objects, capability-gated [`ProjectTreePortal`]s, time-travel [`ProjectSnapshot`]s,
-//! and composable Elegant Objects decorators (`CapabilityGatedProjectPortal`,
+//! and composable Elegant Objects decorators (`GatedProjectPortal`,
 //! `SubtreeScopedPortal`, `AuditedProjectPortal`).
 
 use core::fmt;
@@ -791,14 +791,14 @@ impl<V: ContentVault> ProjectTreePortal for VaultProjectPortal<V> {
 }
 
 /// Decorator enforcing [`ProjectCap`] authorization and rights on any [`ProjectTreePortal`].
-pub struct CapabilityGatedProjectPortal<'a, P, G> {
+pub struct GatedProjectPortal<'a, P, G> {
     inner: P,
     gate: &'a G,
     cap: ProjectCap,
     project: ProjectId,
 }
 
-impl<'a, P, G> CapabilityGatedProjectPortal<'a, P, G> {
+impl<'a, P, G> GatedProjectPortal<'a, P, G> {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn new(inner: P, gate: &'a G, cap: ProjectCap, project: ProjectId) -> Self {
@@ -823,9 +823,7 @@ impl<'a, P, G> CapabilityGatedProjectPortal<'a, P, G> {
     }
 }
 
-impl<P: ProjectTreePortal, G: ProjectGate> ProjectTreePortal
-    for CapabilityGatedProjectPortal<'_, P, G>
-{
+impl<P: ProjectTreePortal, G: ProjectGate> ProjectTreePortal for GatedProjectPortal<'_, P, G> {
     fn read_file(&mut self, path: &ScopedPath, out: &mut [u8]) -> Result<usize, ProjectFault> {
         self.gate.authorize(&self.cap, self.project, false)?;
         self.inner.read_file(path, out)
@@ -1079,7 +1077,7 @@ impl<P: ProjectTreePortal, S: AuditSink<ProjectAuditEvent>> ProjectTreePortal
 }
 
 #[derive(Clone, Copy)]
-struct FakeFile<const MAX_BYTES: usize> {
+struct StoredFile<const MAX_BYTES: usize> {
     path: ScopedPath,
     kind: EntryKind,
     data: [u8; MAX_BYTES],
@@ -1088,13 +1086,13 @@ struct FakeFile<const MAX_BYTES: usize> {
 }
 
 /// Pure in-memory fake [`ProjectTreePortal`] for tests.
-pub struct FkProjectPortal<const MAX_FILES: usize = 16, const MAX_BYTES: usize = 512> {
+pub struct FakeProjectPortal<const MAX_FILES: usize = 16, const MAX_BYTES: usize = 512> {
     project: ProjectId,
-    files: [Option<FakeFile<MAX_BYTES>>; MAX_FILES],
+    files: [Option<StoredFile<MAX_BYTES>>; MAX_FILES],
     seq: u64,
 }
 
-impl<const MAX_FILES: usize, const MAX_BYTES: usize> FkProjectPortal<MAX_FILES, MAX_BYTES> {
+impl<const MAX_FILES: usize, const MAX_BYTES: usize> FakeProjectPortal<MAX_FILES, MAX_BYTES> {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn new(project: ProjectId) -> Self {
@@ -1107,7 +1105,7 @@ impl<const MAX_FILES: usize, const MAX_BYTES: usize> FkProjectPortal<MAX_FILES, 
 }
 
 impl<const MAX_FILES: usize, const MAX_BYTES: usize> ProjectTreePortal
-    for FkProjectPortal<MAX_FILES, MAX_BYTES>
+    for FakeProjectPortal<MAX_FILES, MAX_BYTES>
 {
     fn read_file(&mut self, path: &ScopedPath, out: &mut [u8]) -> Result<usize, ProjectFault> {
         let file = self
@@ -1144,7 +1142,7 @@ impl<const MAX_FILES: usize, const MAX_BYTES: usize> ProjectTreePortal
         let hash = ContentHash::of(data);
         let mut buf = [0u8; MAX_BYTES];
         buf[..data.len()].copy_from_slice(data);
-        let record = FakeFile {
+        let record = StoredFile {
             path: *path,
             kind,
             data: buf,
@@ -1232,14 +1230,14 @@ impl<const MAX_FILES: usize, const MAX_BYTES: usize> ProjectTreePortal
 
 #[cfg(test)]
 mod tests {
-    use badger_store::{FkRamDisk, LogStore};
+    use badger_store::{FakeRamDisk, LogStore};
 
     use super::*;
     use crate::tree::{CachedTreeVault, StoreContentVault};
 
     #[test]
     fn vault_project_portal_supports_git_paths_dedup_and_time_travel_snapshots() {
-        let disk = FkRamDisk::<128>::new();
+        let disk = FakeRamDisk::<128>::new();
         let store = LogStore::<_, 128, 32, 16, 4>::format(disk, 8).unwrap();
         let vault = CachedTreeVault::<_, 8>::new(StoreContentVault::new(store));
         let pid = ProjectId::new(1).unwrap();
@@ -1296,7 +1294,7 @@ mod tests {
 
     #[test]
     fn stacked_portal_decorators_gate_capabilities_scope_subtrees_and_audit() {
-        let vault = crate::tree::FkContentVault::<64>::new(64);
+        let vault = crate::tree::FakeContentVault::<64>::new(64);
         let pid = ProjectId::new(7).unwrap();
         let realm = RealmId::new(1).unwrap();
         let editor = AppId::new(42).unwrap();
@@ -1325,7 +1323,7 @@ mod tests {
 
         // SubtreeScopedPortal(src/) + CapabilityGated(rw) + Audited
         {
-            let gated = CapabilityGatedProjectPortal::new(&mut raw_portal, &registry, rw_cap, pid);
+            let gated = GatedProjectPortal::new(&mut raw_portal, &registry, rw_cap, pid);
             let scoped = SubtreeScopedPortal::new(gated, ScopedPath::parse("src").unwrap());
             let mut audited = AuditedProjectPortal::new(scoped, RingProjectLog::<8>::new());
 
@@ -1348,8 +1346,7 @@ mod tests {
 
         // Attenuated ReadOnly capability blocks writes, and revocation blocks reads too
         {
-            let mut ro_portal =
-                CapabilityGatedProjectPortal::new(&mut raw_portal, &registry, ro_cap, pid);
+            let mut ro_portal = GatedProjectPortal::new(&mut raw_portal, &registry, ro_cap, pid);
             assert_eq!(
                 ro_portal.write_file(
                     &ScopedPath::parse("Cargo.toml").unwrap(),
@@ -1362,7 +1359,7 @@ mod tests {
         registry.revoke_project(realm, pid);
         {
             let mut revoked_portal =
-                CapabilityGatedProjectPortal::new(&mut raw_portal, &registry, ro_cap, pid);
+                GatedProjectPortal::new(&mut raw_portal, &registry, ro_cap, pid);
             assert_eq!(
                 revoked_portal.stat(&ScopedPath::parse("Cargo.toml").unwrap()),
                 Err(ProjectFault::RevokedOrNotFound(pid))

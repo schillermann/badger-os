@@ -3,7 +3,7 @@
 //! Architecture invariants:
 //! - **Network-Blind Drivers:** Hardware drivers may hold only hardware capabilities
 //!   (`MmioCap`, `IrqCap`, `DmaCap`) and **zero** network or storage capabilities, enforced by
-//!   [`DriverCapProfile::verify_network_blind`] and the [`NetworkBlindDriver`] decorator.
+//!   [`DriverCapProfile::verify_network_blind`] and the [`NetworkBlindSensor`] decorator.
 //! - **Ephemeral Session Capabilities:** Applications receive a revocable, linear
 //!   [`MediaSessionCap`] (carrying a scoped [`ChannelHandle`]) only after explicit user consent
 //!   attested by a [`TrustedPathSeal`].
@@ -80,7 +80,7 @@ impl fmt::Display for MediaFault {
     }
 }
 
-/// Sensitive capture peripheral mediated by [`MediaBroker`].
+/// Sensitive capture peripheral mediated by [`SessionMediaGate`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SensorKind {
     Microphone,
@@ -138,7 +138,7 @@ impl DriverCapProfile {
 }
 
 /// Hardware-side contract implemented by isolated Microphone and Camera user-space drivers.
-pub trait SensorDriver {
+pub trait Sensor {
     /// Sensor peripheral controlled by this driver.
     fn sensor(&self) -> SensorKind;
 
@@ -158,14 +158,14 @@ pub trait SensorDriver {
     fn capture_frame(&mut self) -> Result<FrozenPage, MediaFault>;
 }
 
-/// Decorator wrapping any [`SensorDriver`] to enforce the network-blind & storage-blind
+/// Decorator wrapping any [`Sensor`] to enforce the network-blind & storage-blind
 /// capability invariant on every DMA activation and frame capture.
 #[derive(Debug)]
-pub struct NetworkBlindDriver<D> {
+pub struct NetworkBlindSensor<D> {
     inner: D,
 }
 
-impl<D> NetworkBlindDriver<D> {
+impl<D> NetworkBlindSensor<D> {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn new(inner: D) -> Self {
@@ -179,7 +179,7 @@ impl<D> NetworkBlindDriver<D> {
     }
 }
 
-impl<D: SensorDriver> SensorDriver for NetworkBlindDriver<D> {
+impl<D: Sensor> Sensor for NetworkBlindSensor<D> {
     fn sensor(&self) -> SensorKind {
         self.inner.sensor()
     }
@@ -207,9 +207,9 @@ impl<D: SensorDriver> SensorDriver for NetworkBlindDriver<D> {
     }
 }
 
-/// Deterministic in-memory [`SensorDriver`] for host unit tests and `adapter-linux-sim`.
+/// Deterministic in-memory [`Sensor`] for host unit tests and `adapter-linux-sim`.
 #[derive(Debug)]
-pub struct FakeSensorDriver {
+pub struct FakeSensor {
     sensor: SensorKind,
     profile: DriverCapProfile,
     dma_active: bool,
@@ -218,7 +218,7 @@ pub struct FakeSensorDriver {
     power_off_count: u64,
 }
 
-impl FakeSensorDriver {
+impl FakeSensor {
     /// Code-free primary constructor.
     const fn from_parts(
         sensor: SensorKind,
@@ -257,7 +257,7 @@ impl FakeSensorDriver {
     }
 }
 
-impl SensorDriver for FakeSensorDriver {
+impl Sensor for FakeSensor {
     fn sensor(&self) -> SensorKind {
         self.sensor
     }
@@ -432,7 +432,7 @@ struct SessionEntry {
 
 /// Core System Media Broker mediating isolated Microphone and Camera drivers.
 #[derive(Debug)]
-pub struct MediaBroker<M, C, const MAX_SESSIONS: usize = DEFAULT_MAX_MEDIA_SESSIONS> {
+pub struct SessionMediaGate<M, C, const MAX_SESSIONS: usize = DEFAULT_MAX_MEDIA_SESSIONS> {
     console_id: u64,
     last_consent_seq: u64,
     next_session_id: u64,
@@ -442,7 +442,7 @@ pub struct MediaBroker<M, C, const MAX_SESSIONS: usize = DEFAULT_MAX_MEDIA_SESSI
     sessions: [Option<SessionEntry>; MAX_SESSIONS],
 }
 
-impl<M: SensorDriver, C: SensorDriver, const MAX_SESSIONS: usize> MediaBroker<M, C, MAX_SESSIONS> {
+impl<M: Sensor, C: Sensor, const MAX_SESSIONS: usize> SessionMediaGate<M, C, MAX_SESSIONS> {
     /// Code-free primary constructor.
     const fn from_parts(
         console_id: u64,
@@ -522,8 +522,8 @@ impl<M: SensorDriver, C: SensorDriver, const MAX_SESSIONS: usize> MediaBroker<M,
     }
 }
 
-impl<M: SensorDriver, C: SensorDriver, const MAX_SESSIONS: usize> MediaGate
-    for MediaBroker<M, C, MAX_SESSIONS>
+impl<M: Sensor, C: Sensor, const MAX_SESSIONS: usize> MediaGate
+    for SessionMediaGate<M, C, MAX_SESSIONS>
 {
     fn open_session(
         &mut self,
@@ -855,18 +855,18 @@ mod tests {
 
     #[test]
     fn rejects_driver_with_network_or_storage_capabilities() {
-        let leaky_mic = FakeSensorDriver::new(
+        let leaky_mic = FakeSensor::new(
             SensorKind::Microphone,
             DriverCapProfile::new(1, 1, 1, 1, 0),
             100,
         );
-        let ok_cam = FakeSensorDriver::new(
+        let ok_cam = FakeSensor::new(
             SensorKind::Camera,
             DriverCapProfile::isolated_hardware(1, 1, 1),
             200,
         );
         assert_eq!(
-            MediaBroker::<_, _, 4>::new(1, leaky_mic, ok_cam).unwrap_err(),
+            SessionMediaGate::<_, _, 4>::new(1, leaky_mic, ok_cam).unwrap_err(),
             MediaFault::DriverNotIsolated {
                 net_caps: 1,
                 storage_caps: 0
@@ -876,17 +876,17 @@ mod tests {
 
     #[test]
     fn media_broker_enforces_consent_indicator_zero_copy_and_instant_dma_cutoff() {
-        let mic = NetworkBlindDriver::new(FakeSensorDriver::new(
+        let mic = NetworkBlindSensor::new(FakeSensor::new(
             SensorKind::Microphone,
             DriverCapProfile::isolated_hardware(1, 1, 1),
             100,
         ));
-        let cam = NetworkBlindDriver::new(FakeSensorDriver::new(
+        let cam = NetworkBlindSensor::new(FakeSensor::new(
             SensorKind::Camera,
             DriverCapProfile::isolated_hardware(1, 1, 1),
             200,
         ));
-        let broker: MediaBroker<_, _, 4> = MediaBroker::new(0xA0D1, mic, cam).unwrap();
+        let broker: SessionMediaGate<_, _, 4> = SessionMediaGate::new(0xA0D1, mic, cam).unwrap();
         let mut gate =
             AuditedMediaGate::new(HardwareMuteSwitch::new(broker), RingAuditLog::<16>::new());
 

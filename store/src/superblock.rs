@@ -546,11 +546,11 @@ impl<D: BlockDevice> SuperblockPair<D> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::FkRamDisk;
+    use crate::device::FakeRamDisk;
 
     #[test]
     fn ab_superblock_selects_highest_valid_generation_and_survives_torn_alternate_slot() {
-        let mut disk = FkRamDisk::<16>::new();
+        let mut disk = FakeRamDisk::<16>::new();
         let sb0 = Superblock::fresh(14, 4).unwrap();
         SuperblockPair::new(&mut disk)
             .persist(SuperblockSlot::A, &sb0)

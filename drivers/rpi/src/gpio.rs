@@ -198,7 +198,7 @@ pub enum PinLevel {
     High,
 }
 
-/// Typed failure returned by [`GpioController`] operations.
+/// Typed failure returned by [`GpioBank`] operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GpioFault {
     /// Pin index exceeds the hardware bank's maximum pin count.
@@ -222,7 +222,7 @@ impl fmt::Display for GpioFault {
 }
 
 /// Hardware-blind Raspberry Pi GPIO controller contract.
-pub trait GpioController {
+pub trait GpioBank {
     /// Configures `pin` multiplexing mode (`Input`, `Output`, `Alt0`..`Alt5`).
     fn set_function(&mut self, pin: GpioPin, func: PinFunction) -> Result<(), GpioFault>;
 
@@ -297,7 +297,7 @@ impl<B> BcmGpio<B> {
     }
 }
 
-impl<B: RpiMmioBus> GpioController for BcmGpio<B> {
+impl<B: RpiMmioBus> GpioBank for BcmGpio<B> {
     fn set_function(&mut self, pin: GpioPin, func: PinFunction) -> Result<(), GpioFault> {
         let idx = self.validate_pin(pin)?;
         let reg_offset = bcm_reg::GPFSEL0 + (idx / 10) * 4;
@@ -407,7 +407,7 @@ impl<B> Rp1Gpio<B> {
     }
 }
 
-impl<B: RpiMmioBus> GpioController for Rp1Gpio<B> {
+impl<B: RpiMmioBus> GpioBank for Rp1Gpio<B> {
     fn set_function(&mut self, pin: GpioPin, func: PinFunction) -> Result<(), GpioFault> {
         let idx = self.validate_pin(pin)?;
         let ctrl_offset = idx * rp1_reg::IO_PIN_STRIDE + rp1_reg::IO_CTRL_OFFSET;
@@ -458,7 +458,7 @@ impl<B: RpiMmioBus> GpioController for Rp1Gpio<B> {
     }
 }
 
-/// Capability-confining decorator restricting a [`GpioController`] strictly to pins in `allowed`.
+/// Capability-confining decorator restricting a [`GpioBank`] strictly to pins in `allowed`.
 pub struct PinScopedGpio<G> {
     origin: G,
     allowed: PinMask,
@@ -492,7 +492,7 @@ impl<G> PinScopedGpio<G> {
     }
 }
 
-impl<G: GpioController> GpioController for PinScopedGpio<G> {
+impl<G: GpioBank> GpioBank for PinScopedGpio<G> {
     fn set_function(&mut self, pin: GpioPin, func: PinFunction) -> Result<(), GpioFault> {
         self.guard(pin)?;
         self.origin.set_function(pin, func)
@@ -526,14 +526,14 @@ impl<G> ReadOnlyGpio<G> {
         Self { origin }
     }
 
-    /// Underlying [`GpioController`].
+    /// Underlying [`GpioBank`].
     #[must_use]
     pub const fn origin(&self) -> &G {
         &self.origin
     }
 }
 
-impl<G: GpioController> GpioController for ReadOnlyGpio<G> {
+impl<G: GpioBank> GpioBank for ReadOnlyGpio<G> {
     fn set_function(&mut self, _pin: GpioPin, _func: PinFunction) -> Result<(), GpioFault> {
         Err(GpioFault::WriteDenied)
     }
@@ -608,7 +608,7 @@ impl<G> CountedGpio<G> {
     }
 }
 
-impl<G: GpioController> GpioController for CountedGpio<G> {
+impl<G: GpioBank> GpioBank for CountedGpio<G> {
     fn set_function(&mut self, pin: GpioPin, func: PinFunction) -> Result<(), GpioFault> {
         match self.origin.set_function(pin, func) {
             Ok(()) => {
@@ -685,7 +685,7 @@ impl<G> SafeGpio<G> {
     }
 }
 
-impl<G: GpioController> GpioController for SafeGpio<G> {
+impl<G: GpioBank> GpioBank for SafeGpio<G> {
     fn set_function(&mut self, pin: GpioPin, func: PinFunction) -> Result<(), GpioFault> {
         self.inner.set_function(pin, func)
     }
@@ -703,14 +703,14 @@ impl<G: GpioController> GpioController for SafeGpio<G> {
     }
 }
 
-/// First-class deterministic fake [`GpioController`] shipped alongside the contract.
-pub struct FkGpio {
+/// First-class deterministic fake [`GpioBank`] shipped alongside the contract.
+pub struct FakeGpio {
     functions: [PinFunction; 58],
     pulls: [PinPull; 58],
     levels: [PinLevel; 58],
 }
 
-impl FkGpio {
+impl FakeGpio {
     /// Primary code-free constructor initializing all 58 pins to `Input`, `None`, `Low`.
     #[must_use]
     pub const fn new() -> Self {
@@ -734,13 +734,13 @@ impl FkGpio {
     }
 }
 
-impl Default for FkGpio {
+impl Default for FakeGpio {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl GpioController for FkGpio {
+impl GpioBank for FakeGpio {
     fn set_function(&mut self, pin: GpioPin, func: PinFunction) -> Result<(), GpioFault> {
         self.functions[usize::from(pin.number())] = func;
         Ok(())
@@ -764,11 +764,11 @@ impl GpioController for FkGpio {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mmio::FkMmioBus;
+    use crate::mmio::FakeMmioBus;
 
     #[test]
     fn pi4_bcm_gpio_programs_gpfsel_direct_pull_and_set_clear_registers() {
-        let mut bus = FkMmioBus::<64>::new();
+        let mut bus = FakeMmioBus::<64>::new();
         // Seed GPLEV0 bit 14 high
         bus.seed(bcm_reg::GPLEV0, 1 << 14);
         let mut gpio = BcmGpio::pi4(bus);
@@ -795,7 +795,7 @@ mod tests {
 
     #[test]
     fn pi3_legacy_pull_and_pi5_rp1_gpio_program_correct_registers() {
-        let mut pi3 = BcmGpio::pi3(FkMmioBus::<64>::new());
+        let mut pi3 = BcmGpio::pi3(FakeMmioBus::<64>::new());
         let p15 = GpioPin::new(15).unwrap();
         pi3.set_pull(p15, PinPull::PullDown).unwrap();
         // Legacy sequence clears GPPUD and GPPUDCLK0 at the end
@@ -809,7 +809,7 @@ mod tests {
             })
         );
 
-        let mut rp1_bus = FkMmioBus::<256>::new();
+        let mut rp1_bus = FakeMmioBus::<256>::new();
         rp1_bus.seed(rp1_reg::RIO_IN, 1 << 4);
         let mut pi5 = Rp1Gpio::pi5_bank0(rp1_bus);
         let p4 = GpioPin::new(4).unwrap();
@@ -839,7 +839,7 @@ mod tests {
         let p18 = GpioPin::new(18).unwrap();
 
         let mask = PinMask::single(p14).union(PinMask::single(p15));
-        let mut safe = SafeGpio::new(FkGpio::new(), mask);
+        let mut safe = SafeGpio::new(FakeGpio::new(), mask);
 
         safe.set_function(p14, PinFunction::Alt0).unwrap();
         safe.write_level(p15, PinLevel::High).unwrap();

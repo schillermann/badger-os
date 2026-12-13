@@ -337,7 +337,7 @@ impl<S: EventSource, C: Console> EventSource for TracedEventSource<S, C> {
 mod tests {
     use super::*;
     use crate::capabilities::{AsidSupport, HardwareCapabilities, IommuSupport, PacSupport};
-    use crate::platform::FkPlatform;
+    use crate::platform::FakePlatform;
 
     struct IrqProbe(Option<IrqLine>);
 
@@ -354,7 +354,7 @@ mod tests {
             IommuSupport::Absent,
             PacSupport::Absent,
         );
-        let mut platform = FkPlatform::<1, 1>::new("fake64", "EL1", caps);
+        let mut platform = FakePlatform::<1, 1>::new("fake64", "EL1", caps);
         let mut probe = IrqProbe(None);
 
         KernelEvent::IdleWake.deliver(&mut platform, &mut probe);
@@ -385,20 +385,20 @@ mod tests {
 
     #[test]
     fn prioritized_capped_and_traced_event_sources_compose() {
-        use crate::console::FkConsole;
-        use crate::irq::FkIrqChip;
+        use crate::console::FakeConsole;
+        use crate::irq::FakeIrqChip;
 
         let mut sync_queue = EventQueue::<4>::new();
         sync_queue
             .push(KernelEvent::TimerTick { delta_ns: 100 })
             .unwrap();
 
-        let mut irq_chip = FkIrqChip::<16, 4>::new();
+        let mut irq_chip = FakeIrqChip::<16, 4>::new();
         irq_chip.unmask(IrqLine::new(5)).unwrap();
         irq_chip.raise(IrqLine::new(5));
         irq_chip.raise(IrqLine::new(5));
 
-        let mut log = FkConsole::<256>::new();
+        let mut log = FakeConsole::<256>::new();
         {
             let mut source = TracedEventSource::new(
                 CappedEventSource::new(

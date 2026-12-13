@@ -12,7 +12,7 @@
 //! - [`RelroRequiredPolicy`]: requires `PT_GNU_RELRO` protection on loaded ELF images
 //! - [`BoardSecurityPolicy`]: envelope composing the full board-derived decorator stack
 //! - [`RealmScopedProvenance`]: provenance decorator isolating attestations to one [`RealmId`]
-//! - [`PolicyEnforcingLoader`]: [`AppLoader`] decorator verifying policy before loading
+//! - [`PolicyGatedLaunch`]: [`AppLaunch`] decorator verifying policy before loading
 
 use core::fmt;
 
@@ -20,9 +20,9 @@ use badger_storage::RealmId;
 use badger_store::{ContentHash, Sha256};
 
 use crate::elf::{DynamicElf, ElfFault};
-use crate::loader::{AppLoader, InstanceId, LaunchRequest, LoadedApp, LoaderFault};
+use crate::loader::{AppLaunch, InstanceId, LaunchRequest, LoadedApp, LoaderFault};
 
-/// Default capacity of [`FkProvenanceSource`].
+/// Default capacity of [`FakeProvenanceSource`].
 pub const DEFAULT_PROVENANCE_CAP: usize = 16;
 
 /// Hardware IOMMU / ARM SMMU isolation presence negotiated from the board adapter.
@@ -283,11 +283,11 @@ impl<S: ProvenanceSource + ?Sized> ProvenanceSource for &S {
 
 /// Zero-heap in-memory [`ProvenanceSource`] fake for deterministic tests and static manifests.
 #[derive(Debug)]
-pub struct FkProvenanceSource<const N: usize = DEFAULT_PROVENANCE_CAP> {
+pub struct FakeProvenanceSource<const N: usize = DEFAULT_PROVENANCE_CAP> {
     entries: [Option<(LaunchRequest, BuildAttestation)>; N],
 }
 
-impl<const N: usize> FkProvenanceSource<N> {
+impl<const N: usize> FakeProvenanceSource<N> {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn new() -> Self {
@@ -318,13 +318,13 @@ impl<const N: usize> FkProvenanceSource<N> {
     }
 }
 
-impl<const N: usize> Default for FkProvenanceSource<N> {
+impl<const N: usize> Default for FakeProvenanceSource<N> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const N: usize> ProvenanceSource for FkProvenanceSource<N> {
+impl<const N: usize> ProvenanceSource for FakeProvenanceSource<N> {
     fn attestation(&self, request: LaunchRequest) -> Option<BuildAttestation> {
         self.entries
             .iter()
@@ -649,16 +649,16 @@ impl VerificationPolicy for BoardSecurityPolicy {
     }
 }
 
-/// [`AppLoader`] decorator enforcing a [`VerificationPolicy`] against a [`ProvenanceSource`]
+/// [`AppLaunch`] decorator enforcing a [`VerificationPolicy`] against a [`ProvenanceSource`]
 /// before delegating to the wrapped loader.
 #[derive(Debug)]
-pub struct PolicyEnforcingLoader<L, P, S> {
+pub struct PolicyGatedLaunch<L, P, S> {
     origin: L,
     policy: P,
     provenance: S,
 }
 
-impl<L, P, S> PolicyEnforcingLoader<L, P, S> {
+impl<L, P, S> PolicyGatedLaunch<L, P, S> {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn new(origin: L, policy: P, provenance: S) -> Self {
@@ -669,7 +669,7 @@ impl<L, P, S> PolicyEnforcingLoader<L, P, S> {
         }
     }
 
-    /// Borrows the wrapped [`AppLoader`].
+    /// Borrows the wrapped [`AppLaunch`].
     #[must_use]
     pub const fn origin(&self) -> &L {
         &self.origin
@@ -694,8 +694,8 @@ impl<L, P, S> PolicyEnforcingLoader<L, P, S> {
     }
 }
 
-impl<L: AppLoader, P: VerificationPolicy, S: ProvenanceSource> AppLoader
-    for PolicyEnforcingLoader<L, P, S>
+impl<L: AppLaunch, P: VerificationPolicy, S: ProvenanceSource> AppLaunch
+    for PolicyGatedLaunch<L, P, S>
 {
     fn load(&mut self, request: LaunchRequest, elf_bytes: &[u8]) -> Result<LoadedApp, LoaderFault> {
         let attestation = self.provenance.attestation(request);
@@ -736,15 +736,15 @@ mod tests {
     use badger_storage::AppId;
 
     use super::*;
-    use crate::elf::{ElfArch, ElfKind, FkPageCanvas, SlidingAslrBias, SyntheticElfBuilder};
+    use crate::elf::{ElfArch, ElfKind, FakePageCanvas, SlidingAslrBias, SyntheticElf};
     use crate::loader::{
-        ArchPinnedLoader, AuditedLoader, DynamicAppLoader, LoaderAuditEvent, PieOnlyLoader,
-        QuotaLimitedLoader, RingLoaderLog,
+        ArchPinnedLaunch, AuditedLaunch, DynamicAppLaunch, LoaderAuditEvent, PieOnlyLaunch,
+        QuotaLimitedLaunch, RingLoaderLog,
     };
 
     fn build_pie_elf(with_relro: bool) -> ([u8; 0x600], usize) {
         let mut buf = [0u8; 0x600];
-        let len = SyntheticElfBuilder::new(ElfArch::Aarch64, ElfKind::Pie, with_relro, 0x1200)
+        let len = SyntheticElf::new(ElfArch::Aarch64, ElfKind::Pie, with_relro, 0x1200)
             .write_into(&mut buf)
             .expect("synthetic pie elf");
         (buf, len)
@@ -764,7 +764,7 @@ mod tests {
         let elf = &elf_buf[..elf_len];
         let digest = sha256_of(elf);
 
-        let mut provenance = FkProvenanceSource::<8>::new();
+        let mut provenance = FakeProvenanceSource::<8>::new();
         // drv_untrusted intentionally omitted (no attestation).
         provenance
             .register(
@@ -809,17 +809,17 @@ mod tests {
             )
             .expect("register verified");
 
-        let core = DynamicAppLoader::<_, _, 8>::new(
+        let core = DynamicAppLaunch::<_, _, 8>::new(
             SlidingAslrBias::default_user_window(7),
-            FkPageCanvas::<16>::new(),
+            FakePageCanvas::<16>::new(),
         );
-        let policy_loader = PolicyEnforcingLoader::new(
-            PieOnlyLoader::new(ArchPinnedLoader::new(core, ElfArch::Aarch64)),
+        let policy_loader = PolicyGatedLaunch::new(
+            PieOnlyLaunch::new(ArchPinnedLaunch::new(core, ElfArch::Aarch64)),
             BoardSecurityPolicy::from_profile(BoardSecurityProfile::iommu_less()),
             provenance,
         );
-        let mut loader = AuditedLoader::new(
-            QuotaLimitedLoader::new(policy_loader, 4, 16),
+        let mut loader = AuditedLaunch::new(
+            QuotaLimitedLaunch::new(policy_loader, 4, 16),
             RingLoaderLog::<16>::new(),
         );
 
@@ -883,14 +883,14 @@ mod tests {
         let (relro_buf, relro_len) = build_pie_elf(true);
         let (no_relro_buf, no_relro_len) = build_pie_elf(false);
 
-        let core = DynamicAppLoader::<_, _, 4>::new(
+        let core = DynamicAppLaunch::<_, _, 4>::new(
             SlidingAslrBias::default_user_window(11),
-            FkPageCanvas::<16>::new(),
+            FakePageCanvas::<16>::new(),
         );
-        let mut loader = PolicyEnforcingLoader::new(
+        let mut loader = PolicyGatedLaunch::new(
             core,
             BoardSecurityPolicy::from_profile(BoardSecurityProfile::iommu_isolated()),
-            FkProvenanceSource::<4>::new(),
+            FakeProvenanceSource::<4>::new(),
         );
 
         // Missing PT_GNU_RELRO is still rejected even with hardware IOMMU + PAC.
@@ -919,7 +919,7 @@ mod tests {
         let (elf_buf, elf_len) = build_pie_elf(true);
         let elf = &elf_buf[..elf_len];
 
-        let mut source = FkProvenanceSource::<4>::new();
+        let mut source = FakeProvenanceSource::<4>::new();
         source
             .register(
                 LaunchRequest::new(realm_a, app),

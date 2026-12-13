@@ -216,7 +216,8 @@ fn clipped(text: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use badger_compositor::{
-        BoundedUiTree, CapabilityGatedUiTree, FkUiTreeSource, FrozenUiTree, SurfaceGrant, UiLimits,
+        BoundedUiTree, CapabilityGatedUiTree, FakeUiTreeSource, FrozenUiTree, SurfaceGrant,
+        UiLimits,
     };
     use badger_workspace::TaskId;
 
@@ -277,11 +278,12 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            compositor_side(FkUiTreeSource::new(media), SurfaceGrant::DeclarativeOnly).unwrap_err(),
+            compositor_side(FakeUiTreeSource::new(media), SurfaceGrant::DeclarativeOnly)
+                .unwrap_err(),
             UiFault::MediaSurfaceDenied { surface_id: 9 }
         );
         assert_eq!(
-            compositor_side(FkUiTreeSource::new(media), SurfaceGrant::Media).unwrap(),
+            compositor_side(FakeUiTreeSource::new(media), SurfaceGrant::Media).unwrap(),
             media
         );
     }

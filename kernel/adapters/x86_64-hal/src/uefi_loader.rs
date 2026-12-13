@@ -2,16 +2,16 @@
 //! zero-heap) implementing the complete pre-kernel UEFI boot sequence in *Elegant Objects* style:
 //! - [`UefiFirmware`]: small polymorphic firmware contract (ACPI RSDP lookup, GOP mode query &
 //!   selection, UEFI memory map capture, and `ExitBootServices` with stale-`MapKey` retry).
-//! - [`FkUefiFirmware`]: deterministic zero-heap firmware fake for host simulation and unit tests.
+//! - [`FakeUefiFirmware`]: deterministic zero-heap firmware fake for host simulation and unit tests.
 //! - Composable [`UefiFirmware`] decorators:
 //!   - [`PreferredResolutionGop`]: ranks and promotes the best 32-bit `BGRX`/`RGBX` linear GOP mode.
 //!   - [`ValidatedAcpiHandoff`]: verifies ACPI `RSDP v2` signature, v1+v2 checksums, and XSDT
 //!     pointer *before* `ExitBootServices` is invoked.
 //!   - [`AuditedUefiBoot`]: zero-heap ring-buffer audit log recording every UEFI boot phase.
-//! - [`UefiBootSequence`] / [`UefiBootLoader`]: normalizes UEFI memory descriptors into
+//! - [`UefiBootSequence`] / [`UefiBootStage`]: normalizes UEFI memory descriptors into
 //!   [`UefiMemoryKind`] (`ConventionalRam` / `AcpiTable` / `Reserved`), retries `ExitBootServices`
 //!   on stale map keys, enforces ADR-005 (`Desktop` GOP vs. `Headless` graphics-free), and emits
-//!   an immutable [`UefiBootInfo`] for `adapter-x86_64::badger_uefi_entry`.
+//!   an immutable [`UefiBoot`] for `adapter-x86_64::badger_uefi_entry`.
 
 #![forbid(unsafe_code)]
 
@@ -20,9 +20,7 @@ use core::fmt;
 use badger_core::FrameAddress;
 
 use crate::acpi::{AcpiChecksum, AcpiMemory, RSDP_SIGNATURE, RSDP_V1_LEN, RSDP_V2_LEN};
-use crate::uefi::{
-    GopPixelFormat, UefiBootInfo, UefiFramebufferInfo, UefiMemoryKind, UefiMemoryRegion,
-};
+use crate::uefi::{GopPixelFormat, UefiBoot, UefiFramebuffer, UefiMemoryKind, UefiMemoryRegion};
 
 /// Maximum number of GOP modes queried in a single zero-heap snapshot.
 pub const MAX_GOP_MODES: usize = 8;
@@ -315,13 +313,13 @@ impl<const MAX_DESCRIPTORS: usize> UefiMemoryMap<MAX_DESCRIPTORS> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GopModeDescriptor {
     mode_id: u32,
-    framebuffer: UefiFramebufferInfo,
+    framebuffer: UefiFramebuffer,
 }
 
 impl GopModeDescriptor {
     /// Primary code-free constructor.
     #[must_use]
-    pub const fn new(mode_id: u32, framebuffer: UefiFramebufferInfo) -> Self {
+    pub const fn new(mode_id: u32, framebuffer: UefiFramebuffer) -> Self {
         Self {
             mode_id,
             framebuffer,
@@ -336,7 +334,7 @@ impl GopModeDescriptor {
 
     /// Framebuffer geometry and pixel format for this mode.
     #[must_use]
-    pub const fn framebuffer(self) -> UefiFramebufferInfo {
+    pub const fn framebuffer(self) -> UefiFramebuffer {
         self.framebuffer
     }
 }
@@ -420,8 +418,8 @@ pub trait UefiFirmware {
     /// Queries compatible 32-bit linear UEFI GOP modes.
     fn query_gop_modes(&mut self) -> Result<GopModeList<MAX_GOP_MODES>, UefiLoaderFault>;
 
-    /// Activates the selected GOP mode and returns its live [`UefiFramebufferInfo`].
-    fn select_gop_mode(&mut self, mode_id: u32) -> Result<UefiFramebufferInfo, UefiLoaderFault>;
+    /// Activates the selected GOP mode and returns its live [`UefiFramebuffer`].
+    fn select_gop_mode(&mut self, mode_id: u32) -> Result<UefiFramebuffer, UefiLoaderFault>;
 
     /// Captures the current UEFI memory map and its [`UefiMapKey`].
     fn memory_map(&mut self)
@@ -434,10 +432,10 @@ pub trait UefiFirmware {
     ) -> Result<ExitBootServicesStatus, UefiLoaderFault>;
 }
 
-/// Polymorphic UEFI boot sequence contract producing an immutable [`UefiBootInfo`] handoff.
+/// Polymorphic UEFI boot sequence contract producing an immutable [`UefiBoot`] handoff.
 pub trait UefiBootSequence<const MAX_REGIONS: usize = 16> {
     /// Executes RSDP lookup, optional GOP setup, memory map normalization, and `ExitBootServices`.
-    fn prepare_handoff(&mut self) -> Result<UefiBootInfo<MAX_REGIONS>, UefiLoaderFault>;
+    fn prepare_handoff(&mut self) -> Result<UefiBoot<MAX_REGIONS>, UefiLoaderFault>;
 }
 
 /// Encapsulated GOP mode fitness comparator preferring exact resolution matches and native
@@ -539,7 +537,7 @@ impl<F: UefiFirmware> UefiFirmware for PreferredResolutionGop<F> {
         GopModeFitness::new(self.target_width, self.target_height).promote_best(raw)
     }
 
-    fn select_gop_mode(&mut self, mode_id: u32) -> Result<UefiFramebufferInfo, UefiLoaderFault> {
+    fn select_gop_mode(&mut self, mode_id: u32) -> Result<UefiFramebuffer, UefiLoaderFault> {
         self.origin.select_gop_mode(mode_id)
     }
 
@@ -558,11 +556,11 @@ impl<F: UefiFirmware> UefiFirmware for PreferredResolutionGop<F> {
 }
 
 /// Encapsulated ACPI RSDP v2 structural & checksum verifier used before `ExitBootServices`.
-struct RsdpV2Validator<'a, M> {
+struct VerifiedRsdpV2<'a, M> {
     memory: &'a M,
 }
 
-impl<'a, M: AcpiMemory> RsdpV2Validator<'a, M> {
+impl<'a, M: AcpiMemory> VerifiedRsdpV2<'a, M> {
     const fn new(memory: &'a M) -> Self {
         Self { memory }
     }
@@ -628,7 +626,7 @@ impl<F, M> ValidatedAcpiHandoff<F, M> {
 impl<F: UefiFirmware, M: AcpiMemory> UefiFirmware for ValidatedAcpiHandoff<F, M> {
     fn acpi_rsdp_phys(&mut self) -> Result<u64, UefiLoaderFault> {
         let rsdp_phys = self.origin.acpi_rsdp_phys()?;
-        RsdpV2Validator::new(&self.memory).verify(rsdp_phys)?;
+        VerifiedRsdpV2::new(&self.memory).verify(rsdp_phys)?;
         self.verified_rsdp = Some(rsdp_phys);
         Ok(rsdp_phys)
     }
@@ -637,7 +635,7 @@ impl<F: UefiFirmware, M: AcpiMemory> UefiFirmware for ValidatedAcpiHandoff<F, M>
         self.origin.query_gop_modes()
     }
 
-    fn select_gop_mode(&mut self, mode_id: u32) -> Result<UefiFramebufferInfo, UefiLoaderFault> {
+    fn select_gop_mode(&mut self, mode_id: u32) -> Result<UefiFramebuffer, UefiLoaderFault> {
         self.origin.select_gop_mode(mode_id)
     }
 
@@ -655,7 +653,7 @@ impl<F: UefiFirmware, M: AcpiMemory> UefiFirmware for ValidatedAcpiHandoff<F, M>
             Some(phys) => phys,
             None => self.acpi_rsdp_phys()?,
         };
-        RsdpV2Validator::new(&self.memory).verify(rsdp_phys)?;
+        VerifiedRsdpV2::new(&self.memory).verify(rsdp_phys)?;
         self.origin.exit_boot_services(map_key)
     }
 }
@@ -767,7 +765,7 @@ impl<F: UefiFirmware, const LOG_CAP: usize> UefiFirmware for AuditedUefiBoot<F, 
         }
     }
 
-    fn select_gop_mode(&mut self, mode_id: u32) -> Result<UefiFramebufferInfo, UefiLoaderFault> {
+    fn select_gop_mode(&mut self, mode_id: u32) -> Result<UefiFramebuffer, UefiLoaderFault> {
         match self.origin.select_gop_mode(mode_id) {
             Ok(fb) => {
                 self.record(UefiBootAuditEvent::GopModeSelected {
@@ -824,14 +822,14 @@ impl<F: UefiFirmware, const LOG_CAP: usize> UefiFirmware for AuditedUefiBoot<F, 
 }
 
 /// Hardware-blind UEFI bootloader orchestrator converting any [`UefiFirmware`] stack into
-/// an immutable [`UefiBootInfo`] handoff ready for `adapter-x86_64::badger_uefi_entry`.
-pub struct UefiBootLoader<F> {
+/// an immutable [`UefiBoot`] handoff ready for `adapter-x86_64::badger_uefi_entry`.
+pub struct UefiBootStage<F> {
     firmware: F,
     profile: UefiBootProfile,
     max_exit_retries: u8,
 }
 
-impl<F> UefiBootLoader<F> {
+impl<F> UefiBootStage<F> {
     /// Primary code-free constructor.
     #[must_use]
     pub const fn with_retries(firmware: F, profile: UefiBootProfile, max_exit_retries: u8) -> Self {
@@ -861,10 +859,8 @@ impl<F> UefiBootLoader<F> {
     }
 }
 
-impl<F: UefiFirmware, const MAX_REGIONS: usize> UefiBootSequence<MAX_REGIONS>
-    for UefiBootLoader<F>
-{
-    fn prepare_handoff(&mut self) -> Result<UefiBootInfo<MAX_REGIONS>, UefiLoaderFault> {
+impl<F: UefiFirmware, const MAX_REGIONS: usize> UefiBootSequence<MAX_REGIONS> for UefiBootStage<F> {
+    fn prepare_handoff(&mut self) -> Result<UefiBoot<MAX_REGIONS>, UefiLoaderFault> {
         let rsdp_phys = self.firmware.acpi_rsdp_phys()?;
         if rsdp_phys == 0 {
             return Err(UefiLoaderFault::RsdpMissing);
@@ -890,7 +886,7 @@ impl<F: UefiFirmware, const MAX_REGIONS: usize> UefiBootSequence<MAX_REGIONS>
         while attempt < limit {
             attempt = attempt.saturating_add(1);
             let map = self.firmware.memory_map()?;
-            let mut boot_info = UefiBootInfo::<MAX_REGIONS>::new(rsdp_phys, framebuffer);
+            let mut boot_info = UefiBoot::<MAX_REGIONS>::new(rsdp_phys, framebuffer);
             let mut i = 0usize;
             while i < map.count() {
                 if let Some(desc) = map.descriptor(i) {
@@ -910,7 +906,7 @@ impl<F: UefiFirmware, const MAX_REGIONS: usize> UefiBootSequence<MAX_REGIONS>
     }
 }
 
-/// Lifecycle state of [`FkUefiFirmware`] Boot Services (no naked `bool` flag).
+/// Lifecycle state of [`FakeUefiFirmware`] Boot Services (no naked `bool` flag).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BootServicesState {
     /// UEFI Boot Services are currently active.
@@ -922,7 +918,7 @@ pub enum BootServicesState {
 /// Deterministic zero-heap [`UefiFirmware`] fake for unit tests and host simulation,
 /// supporting configurable ACPI RSDP, GOP mode tables, UEFI memory maps, and simulated
 /// stale `MapKey` retries during `ExitBootServices`.
-pub struct FkUefiFirmware {
+pub struct FakeUefiFirmware {
     rsdp_phys: Option<u64>,
     gop_modes: Option<GopModeList<MAX_GOP_MODES>>,
     selected_mode: Option<u32>,
@@ -933,7 +929,7 @@ pub struct FkUefiFirmware {
     exit_attempts: u8,
 }
 
-impl FkUefiFirmware {
+impl FakeUefiFirmware {
     /// Primary code-free constructor.
     #[must_use]
     pub const fn from_parts(
@@ -971,7 +967,7 @@ impl FkUefiFirmware {
         )
     }
 
-    /// Returns a new [`FkUefiFirmware`] configured to reject `count` `ExitBootServices` calls
+    /// Returns a new [`FakeUefiFirmware`] configured to reject `count` `ExitBootServices` calls
     /// with [`ExitBootServicesStatus::StaleMapKey`] before succeeding.
     #[must_use]
     pub const fn with_stale_exits(mut self, count: u8) -> Self {
@@ -1005,7 +1001,7 @@ impl FkUefiFirmware {
     }
 }
 
-impl UefiFirmware for FkUefiFirmware {
+impl UefiFirmware for FakeUefiFirmware {
     fn acpi_rsdp_phys(&mut self) -> Result<u64, UefiLoaderFault> {
         self.require_active()?;
         self.rsdp_phys.ok_or(UefiLoaderFault::RsdpMissing)
@@ -1016,7 +1012,7 @@ impl UefiFirmware for FkUefiFirmware {
         self.gop_modes.ok_or(UefiLoaderFault::GopUnavailable)
     }
 
-    fn select_gop_mode(&mut self, mode_id: u32) -> Result<UefiFramebufferInfo, UefiLoaderFault> {
+    fn select_gop_mode(&mut self, mode_id: u32) -> Result<UefiFramebuffer, UefiLoaderFault> {
         self.require_active()?;
         let modes = self.gop_modes.ok_or(UefiLoaderFault::GopUnavailable)?;
         let mut i = 0usize;
@@ -1069,10 +1065,10 @@ impl UefiFirmware for FkUefiFirmware {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acpi::FkAcpiMemory;
+    use crate::acpi::FakeAcpiMemory;
 
-    fn valid_rsdp_memory(rsdp_phys: u64, xsdt_phys: u64) -> FkAcpiMemory<256> {
-        let mut mem = FkAcpiMemory::<256>::new(rsdp_phys);
+    fn valid_rsdp_memory(rsdp_phys: u64, xsdt_phys: u64) -> FakeAcpiMemory<256> {
+        let mut mem = FakeAcpiMemory::<256>::new(rsdp_phys);
         let mut raw = [0u8; RSDP_V2_LEN];
         raw[0..8].copy_from_slice(&RSDP_SIGNATURE);
         raw[9..15].copy_from_slice(b"BADGER");
@@ -1089,17 +1085,11 @@ mod tests {
         GopModeList::empty()
             .with_mode(GopModeDescriptor::new(
                 0,
-                UefiFramebufferInfo::with_format(
-                    0xE000_0000,
-                    640,
-                    480,
-                    640,
-                    GopPixelFormat::Rgbx8888,
-                ),
+                UefiFramebuffer::with_format(0xE000_0000, 640, 480, 640, GopPixelFormat::Rgbx8888),
             ))
             .with_mode(GopModeDescriptor::new(
                 1,
-                UefiFramebufferInfo::with_format(
+                UefiFramebuffer::with_format(
                     0xE000_0000,
                     1280,
                     720,
@@ -1109,7 +1099,7 @@ mod tests {
             ))
             .with_mode(GopModeDescriptor::new(
                 2,
-                UefiFramebufferInfo::with_format(
+                UefiFramebuffer::with_format(
                     0xE000_0000,
                     1280,
                     720,
@@ -1151,15 +1141,15 @@ mod tests {
     fn decorated_uefi_loader_selects_preferred_bgrx_mode_retries_exit_and_audits_phases() {
         let rsdp_phys = 0x000E_0000;
         let acpi_mem = valid_rsdp_memory(rsdp_phys, 0x000E_0100);
-        let fk =
-            FkUefiFirmware::new(rsdp_phys, sample_modes(), sample_memory_map()).with_stale_exits(2);
+        let fk = FakeUefiFirmware::new(rsdp_phys, sample_modes(), sample_memory_map())
+            .with_stale_exits(2);
 
         let decorated = AuditedUefiBoot::<_, 16>::new(ValidatedAcpiHandoff::new(
             PreferredResolutionGop::new(fk, 1280, 720),
             &acpi_mem,
         ));
-        let mut loader = UefiBootLoader::desktop(decorated);
-        let boot_info: UefiBootInfo<16> = loader.prepare_handoff().unwrap();
+        let mut loader = UefiBootStage::desktop(decorated);
+        let boot_info: UefiBoot<16> = loader.prepare_handoff().unwrap();
 
         assert_eq!(boot_info.rsdp_phys(), rsdp_phys);
         let fb = boot_info.framebuffer().unwrap();
@@ -1217,11 +1207,11 @@ mod tests {
         let mut corrupt_mem = valid_rsdp_memory(rsdp_phys, 0x000E_0100);
         corrupt_mem.write_bytes(rsdp_phys + 32, &[0xFF]).unwrap();
 
-        let fk = FkUefiFirmware::new(rsdp_phys, sample_modes(), sample_memory_map());
+        let fk = FakeUefiFirmware::new(rsdp_phys, sample_modes(), sample_memory_map());
         let decorated = ValidatedAcpiHandoff::new(fk, &corrupt_mem);
-        let mut loader = UefiBootLoader::desktop(decorated);
+        let mut loader = UefiBootStage::desktop(decorated);
 
-        let outcome: Result<UefiBootInfo<16>, UefiLoaderFault> = loader.prepare_handoff();
+        let outcome: Result<UefiBoot<16>, UefiLoaderFault> = loader.prepare_handoff();
         assert_eq!(outcome, Err(UefiLoaderFault::InvalidRsdp));
         assert_eq!(loader.firmware().inner().state(), BootServicesState::Active);
         assert_eq!(loader.firmware().inner().exit_attempts(), 0);
@@ -1231,7 +1221,7 @@ mod tests {
     fn headless_profile_skips_gop_completely_per_adr005() {
         let rsdp_phys = 0x000E_0000;
         let acpi_mem = valid_rsdp_memory(rsdp_phys, 0x000E_0100);
-        let fk = FkUefiFirmware::from_parts(
+        let fk = FakeUefiFirmware::from_parts(
             Some(rsdp_phys),
             None, // GOP completely absent on headless firmware!
             Some(sample_memory_map()),
@@ -1239,8 +1229,8 @@ mod tests {
             0,
         );
         let decorated = AuditedUefiBoot::<_, 8>::new(ValidatedAcpiHandoff::new(fk, &acpi_mem));
-        let mut loader = UefiBootLoader::headless(decorated);
-        let boot_info: UefiBootInfo<16> = loader.prepare_handoff().unwrap();
+        let mut loader = UefiBootStage::headless(decorated);
+        let boot_info: UefiBoot<16> = loader.prepare_handoff().unwrap();
 
         assert_eq!(boot_info.framebuffer(), None);
         assert_eq!(boot_info.conventional_pages(), 320);
@@ -1250,10 +1240,10 @@ mod tests {
     #[test]
     fn exit_boot_services_retry_limit_fails_deterministically() {
         let rsdp_phys = 0x000E_0000;
-        let fk =
-            FkUefiFirmware::new(rsdp_phys, sample_modes(), sample_memory_map()).with_stale_exits(5);
-        let mut loader = UefiBootLoader::with_retries(fk, UefiBootProfile::Headless, 2);
-        let outcome: Result<UefiBootInfo<16>, UefiLoaderFault> = loader.prepare_handoff();
+        let fk = FakeUefiFirmware::new(rsdp_phys, sample_modes(), sample_memory_map())
+            .with_stale_exits(5);
+        let mut loader = UefiBootStage::with_retries(fk, UefiBootProfile::Headless, 2);
+        let outcome: Result<UefiBoot<16>, UefiLoaderFault> = loader.prepare_handoff();
         assert_eq!(
             outcome,
             Err(UefiLoaderFault::ExitBootServicesRejected { attempts: 2 })

@@ -519,20 +519,20 @@ impl IommuMapRequest {
     }
 }
 
-/// Failure reason returned by a hardware [`SocDmaEngine`] implementation.
+/// Failure reason returned by a hardware [`SocDma`] implementation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DmaEngineFault {
     /// Hardware board has no central SoC DMA engine attached.
     NotPresent,
-    /// Target [`DmaStreamId`] exceeds [`BoundedSocDmaEngine`]'s channel count.
+    /// Target [`DmaStreamId`] exceeds [`BoundedSocDma`]'s channel count.
     StreamOutOfRange,
     /// In-flight hardware descriptor queue is full.
     QueueFull,
     /// Target `(stream, frame)` transfer is not currently active in the engine.
     TransferNotFound,
-    /// Engine has been sealed against new submissions by [`SealedSocDmaEngine`].
+    /// Engine has been sealed against new submissions by [`SealedSocDma`].
     Sealed,
-    /// Active transfer count reached [`CappedSocDmaEngine`]'s ceiling.
+    /// Active transfer count reached [`CappedSocDma`]'s ceiling.
     QuotaExceeded,
 }
 
@@ -552,9 +552,9 @@ impl fmt::Display for DmaEngineFault {
 /// Hardware-blind central SoC DMA engine contract (`docs/ARCHITECTURE.md` §6.2).
 ///
 /// Strictly 3 methods (`< 5` per *Elegant Objects* §3.1) and composable with
-/// [`BoundedSocDmaEngine`], [`CappedSocDmaEngine`], [`SealedSocDmaEngine`],
-/// [`CountedSocDmaEngine`], [`TracedSocDmaEngine`], and [`SafeSocDmaEngine`].
-pub trait SocDmaEngine {
+/// [`BoundedSocDma`], [`CappedSocDma`], [`SealedSocDma`],
+/// [`CountedSocDma`], [`TracedSocDma`], and [`SafeSocDma`].
+pub trait SocDma {
     /// Programs a kernel-validated [`SocDmaTransfer`] into hardware channel `transfer.stream()`.
     fn submit(&mut self, transfer: SocDmaTransfer) -> Result<(), DmaEngineFault>;
 
@@ -565,7 +565,7 @@ pub trait SocDmaEngine {
     fn quiesce(&mut self, stream: DmaStreamId) -> Result<usize, DmaEngineFault>;
 }
 
-impl<E: SocDmaEngine + ?Sized> SocDmaEngine for &mut E {
+impl<E: SocDma + ?Sized> SocDma for &mut E {
     fn submit(&mut self, transfer: SocDmaTransfer) -> Result<(), DmaEngineFault> {
         (**self).submit(transfer)
     }
@@ -579,11 +579,11 @@ impl<E: SocDmaEngine + ?Sized> SocDmaEngine for &mut E {
     }
 }
 
-/// Honest zero-sized [`SocDmaEngine`] for targets without a central SoC DMA controller.
+/// Honest zero-sized [`SocDma`] for targets without a central SoC DMA controller.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct AbsentSocDmaEngine;
+pub struct AbsentSocDma;
 
-impl AbsentSocDmaEngine {
+impl AbsentSocDma {
     /// Primary code-free constructor.
     #[must_use]
     pub const fn new() -> Self {
@@ -591,7 +591,7 @@ impl AbsentSocDmaEngine {
     }
 }
 
-impl SocDmaEngine for AbsentSocDmaEngine {
+impl SocDma for AbsentSocDma {
     fn submit(&mut self, _transfer: SocDmaTransfer) -> Result<(), DmaEngineFault> {
         Err(DmaEngineFault::NotPresent)
     }
@@ -609,13 +609,13 @@ impl SocDmaEngine for AbsentSocDmaEngine {
     }
 }
 
-/// [`SocDmaEngine`] decorator enforcing `stream.raw() < max_streams`.
-pub struct BoundedSocDmaEngine<E> {
+/// [`SocDma`] decorator enforcing `stream.raw() < max_streams`.
+pub struct BoundedSocDma<E> {
     max_streams: u16,
     origin: E,
 }
 
-impl<E> BoundedSocDmaEngine<E> {
+impl<E> BoundedSocDma<E> {
     /// Primary code-free constructor binding `max_streams` and `origin`.
     #[must_use]
     pub const fn new(max_streams: u16, origin: E) -> Self {
@@ -634,7 +634,7 @@ impl<E> BoundedSocDmaEngine<E> {
     }
 }
 
-impl<E: SocDmaEngine> SocDmaEngine for BoundedSocDmaEngine<E> {
+impl<E: SocDma> SocDma for BoundedSocDma<E> {
     fn submit(&mut self, transfer: SocDmaTransfer) -> Result<(), DmaEngineFault> {
         self.check_stream(transfer.stream())?;
         self.origin.submit(transfer)
@@ -651,14 +651,14 @@ impl<E: SocDmaEngine> SocDmaEngine for BoundedSocDmaEngine<E> {
     }
 }
 
-/// [`SocDmaEngine`] decorator bounding simultaneous in-flight SoC DMA transfers.
-pub struct CappedSocDmaEngine<E> {
+/// [`SocDma`] decorator bounding simultaneous in-flight SoC DMA transfers.
+pub struct CappedSocDma<E> {
     in_flight: usize,
     limit: usize,
     origin: E,
 }
 
-impl<E> CappedSocDmaEngine<E> {
+impl<E> CappedSocDma<E> {
     /// Primary code-free constructor binding `in_flight`, `limit`, and `origin`.
     #[must_use]
     pub const fn with_in_flight(in_flight: usize, limit: usize, origin: E) -> Self {
@@ -676,7 +676,7 @@ impl<E> CappedSocDmaEngine<E> {
     }
 }
 
-impl<E: SocDmaEngine> SocDmaEngine for CappedSocDmaEngine<E> {
+impl<E: SocDma> SocDma for CappedSocDma<E> {
     fn submit(&mut self, transfer: SocDmaTransfer) -> Result<(), DmaEngineFault> {
         if self.in_flight >= self.limit {
             return Err(DmaEngineFault::QuotaExceeded);
@@ -699,12 +699,12 @@ impl<E: SocDmaEngine> SocDmaEngine for CappedSocDmaEngine<E> {
     }
 }
 
-/// [`SocDmaEngine`] decorator blocking new `submit` calls while still allowing `complete` and `quiesce`.
-pub struct SealedSocDmaEngine<E> {
+/// [`SocDma`] decorator blocking new `submit` calls while still allowing `complete` and `quiesce`.
+pub struct SealedSocDma<E> {
     origin: E,
 }
 
-impl<E> SealedSocDmaEngine<E> {
+impl<E> SealedSocDma<E> {
     /// Primary code-free constructor.
     #[must_use]
     pub const fn new(origin: E) -> Self {
@@ -712,7 +712,7 @@ impl<E> SealedSocDmaEngine<E> {
     }
 }
 
-impl<E: SocDmaEngine> SocDmaEngine for SealedSocDmaEngine<E> {
+impl<E: SocDma> SocDma for SealedSocDma<E> {
     fn submit(&mut self, _transfer: SocDmaTransfer) -> Result<(), DmaEngineFault> {
         Err(DmaEngineFault::Sealed)
     }
@@ -726,7 +726,7 @@ impl<E: SocDmaEngine> SocDmaEngine for SealedSocDmaEngine<E> {
     }
 }
 
-/// Telemetry counters accumulated by [`CountedSocDmaEngine`].
+/// Telemetry counters accumulated by [`CountedSocDma`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SocDmaCounts {
     submitted: usize,
@@ -780,20 +780,20 @@ impl SocDmaCounts {
     }
 }
 
-/// [`SocDmaEngine`] telemetry decorator accumulating counts into [`SocDmaCounts`].
-pub struct CountedSocDmaEngine<'a, E> {
+/// [`SocDma`] telemetry decorator accumulating counts into [`SocDmaCounts`].
+pub struct CountedSocDma<'a, E> {
     counts: &'a mut SocDmaCounts,
     origin: E,
 }
 
-impl<'a, E> CountedSocDmaEngine<'a, E> {
+impl<'a, E> CountedSocDma<'a, E> {
     /// Primary code-free constructor binding `counts` and `origin`.
     pub const fn new(counts: &'a mut SocDmaCounts, origin: E) -> Self {
         Self { counts, origin }
     }
 }
 
-impl<E: SocDmaEngine> SocDmaEngine for CountedSocDmaEngine<'_, E> {
+impl<E: SocDma> SocDma for CountedSocDma<'_, E> {
     fn submit(&mut self, transfer: SocDmaTransfer) -> Result<(), DmaEngineFault> {
         let res = self.origin.submit(transfer);
         if res.is_ok() {
@@ -827,13 +827,13 @@ impl<E: SocDmaEngine> SocDmaEngine for CountedSocDmaEngine<'_, E> {
     }
 }
 
-/// Diagnostic [`SocDmaEngine`] decorator logging operations onto a [`Console`].
-pub struct TracedSocDmaEngine<E, C> {
+/// Diagnostic [`SocDma`] decorator logging operations onto a [`Console`].
+pub struct TracedSocDma<E, C> {
     origin: E,
     console: C,
 }
 
-impl<E, C> TracedSocDmaEngine<E, C> {
+impl<E, C> TracedSocDma<E, C> {
     /// Primary code-free constructor binding `origin` and `console`.
     #[must_use]
     pub const fn new(origin: E, console: C) -> Self {
@@ -841,7 +841,7 @@ impl<E, C> TracedSocDmaEngine<E, C> {
     }
 }
 
-impl<E: SocDmaEngine, C: Console> SocDmaEngine for TracedSocDmaEngine<E, C> {
+impl<E: SocDma, C: Console> SocDma for TracedSocDma<E, C> {
     fn submit(&mut self, transfer: SocDmaTransfer) -> Result<(), DmaEngineFault> {
         let res = self.origin.submit(transfer);
         Scribe::new(TaggedConsole::new(&mut self.console, "[SOC-DMA] "))
@@ -869,25 +869,22 @@ impl<E: SocDmaEngine, C: Console> SocDmaEngine for TracedSocDmaEngine<E, C> {
     }
 }
 
-/// Cohesive *Elegant Objects* **Envelope** composing [`BoundedSocDmaEngine`] and [`CappedSocDmaEngine`].
-pub struct SafeSocDmaEngine<E> {
-    inner: BoundedSocDmaEngine<CappedSocDmaEngine<E>>,
+/// Cohesive *Elegant Objects* **Envelope** composing [`BoundedSocDma`] and [`CappedSocDma`].
+pub struct SafeSocDma<E> {
+    inner: BoundedSocDma<CappedSocDma<E>>,
 }
 
-impl<E> SafeSocDmaEngine<E> {
+impl<E> SafeSocDma<E> {
     /// Primary code-free constructor binding `max_streams`, `max_in_flight`, and `origin`.
     #[must_use]
     pub const fn new(max_streams: u16, max_in_flight: usize, origin: E) -> Self {
         Self {
-            inner: BoundedSocDmaEngine::new(
-                max_streams,
-                CappedSocDmaEngine::new(max_in_flight, origin),
-            ),
+            inner: BoundedSocDma::new(max_streams, CappedSocDma::new(max_in_flight, origin)),
         }
     }
 }
 
-impl<E: SocDmaEngine> SocDmaEngine for SafeSocDmaEngine<E> {
+impl<E: SocDma> SocDma for SafeSocDma<E> {
     fn submit(&mut self, transfer: SocDmaTransfer) -> Result<(), DmaEngineFault> {
         self.inner.submit(transfer)
     }
@@ -901,14 +898,14 @@ impl<E: SocDmaEngine> SocDmaEngine for SafeSocDmaEngine<E> {
     }
 }
 
-/// First-class deterministic fake [`SocDmaEngine`] (`FkSocDmaEngine`) for unit tests and simulation.
-pub struct FkSocDmaEngine<const MAX_IN_FLIGHT: usize> {
+/// First-class deterministic fake [`SocDma`] (`FakeSocDma`) for unit tests and simulation.
+pub struct FakeSocDma<const MAX_IN_FLIGHT: usize> {
     active: [Option<SocDmaTransfer>; MAX_IN_FLIGHT],
     submitted_total: usize,
     quiesced_total: usize,
 }
 
-impl<const MAX_IN_FLIGHT: usize> FkSocDmaEngine<MAX_IN_FLIGHT> {
+impl<const MAX_IN_FLIGHT: usize> FakeSocDma<MAX_IN_FLIGHT> {
     /// Primary code-free constructor creating an idle fake SoC DMA engine.
     #[must_use]
     pub const fn new() -> Self {
@@ -952,13 +949,13 @@ impl<const MAX_IN_FLIGHT: usize> FkSocDmaEngine<MAX_IN_FLIGHT> {
     }
 }
 
-impl<const MAX_IN_FLIGHT: usize> Default for FkSocDmaEngine<MAX_IN_FLIGHT> {
+impl<const MAX_IN_FLIGHT: usize> Default for FakeSocDma<MAX_IN_FLIGHT> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const MAX_IN_FLIGHT: usize> SocDmaEngine for FkSocDmaEngine<MAX_IN_FLIGHT> {
+impl<const MAX_IN_FLIGHT: usize> SocDma for FakeSocDma<MAX_IN_FLIGHT> {
     fn submit(&mut self, transfer: SocDmaTransfer) -> Result<(), DmaEngineFault> {
         let free = self
             .active
@@ -1739,7 +1736,7 @@ impl<R: ProcessSpace + ProcessDma, L: DmaMapLedger> DmaPortal<'_, R, L> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::console::FkConsole;
+    use crate::console::FakeConsole;
 
     #[test]
     fn dma_byte_range_enforces_cache_line_alignment_and_4kib_bounds() {
@@ -1790,9 +1787,9 @@ mod tests {
 
     #[test]
     fn safe_sealed_counted_and_traced_soc_dma_engine_decorators_compose() {
-        let mut fk = FkSocDmaEngine::<4>::new();
+        let mut fk = FakeSocDma::<4>::new();
         let mut counts = SocDmaCounts::new();
-        let mut log = FkConsole::<1024>::new();
+        let mut log = FakeConsole::<1024>::new();
 
         let s0 = DmaStreamId::new(0);
         let s_bad = DmaStreamId::new(4);
@@ -1802,8 +1799,8 @@ mod tests {
         let range = DmaByteRange::new(64, 256).unwrap();
 
         {
-            let mut engine = TracedSocDmaEngine::new(
-                CountedSocDmaEngine::new(&mut counts, SafeSocDmaEngine::new(4, 2, &mut fk)),
+            let mut engine = TracedSocDma::new(
+                CountedSocDma::new(&mut counts, SafeSocDma::new(4, 2, &mut fk)),
                 &mut log,
             );
 
@@ -1851,7 +1848,7 @@ mod tests {
             assert_eq!(engine.quiesce(s0), Ok(1));
         }
 
-        let mut sealed = SealedSocDmaEngine::new(&mut fk);
+        let mut sealed = SealedSocDma::new(&mut fk);
         assert_eq!(
             sealed.submit(SocDmaTransfer::new(
                 s0,

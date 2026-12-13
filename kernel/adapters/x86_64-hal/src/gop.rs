@@ -1,7 +1,7 @@
 //! UEFI Graphics Output Protocol (GOP) framebuffer adapter ([`GopFramebuffer`]),
-//! deterministic test fake ([`FkGopFramebuffer`]), and composable *Elegant Objects*
+//! deterministic test fake ([`FakeGopFramebuffer`]), and composable *Elegant Objects*
 //! decorators ([`ClippedGopFramebuffer`], [`BgrSwizzledFramebuffer`],
-//! [`CountedGopFramebuffer`]) bridging [`UefiFramebufferInfo`] onto
+//! [`CountedGopFramebuffer`]) bridging [`UefiFramebuffer`] onto
 //! `badger-compositor`'s hardware-blind [`Framebuffer`] contract.
 //!
 //! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap.
@@ -12,7 +12,7 @@ use core::fmt;
 
 use badger_compositor::{Color, Framebuffer, Rect};
 
-use crate::uefi::UefiFramebufferInfo;
+use crate::uefi::UefiFramebuffer;
 
 /// Typed fault emitted when constructing a UEFI GOP framebuffer adapter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,19 +111,19 @@ impl GopSnapshotHash {
 /// Validated UEFI GOP linear framebuffer geometry helper.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ValidatedGopGeometry {
-    info: UefiFramebufferInfo,
+    info: UefiFramebuffer,
     required_pixels: usize,
 }
 
 impl ValidatedGopGeometry {
-    const fn from_parts(info: UefiFramebufferInfo, required_pixels: usize) -> Self {
+    const fn from_parts(info: UefiFramebuffer, required_pixels: usize) -> Self {
         Self {
             info,
             required_pixels,
         }
     }
 
-    const fn validate(info: UefiFramebufferInfo, provided: usize) -> Result<Self, GopFault> {
+    const fn validate(info: UefiFramebuffer, provided: usize) -> Result<Self, GopFault> {
         if info.width() == 0 || info.height() == 0 {
             return Err(GopFault::ZeroDimensions);
         }
@@ -162,14 +162,14 @@ impl<'a> GopFramebuffer<'a> {
     }
 
     /// Validates `info` against `pixels.len()` and wraps the linear GOP buffer.
-    pub fn new(info: UefiFramebufferInfo, pixels: &'a mut [u32]) -> Result<Self, GopFault> {
+    pub fn new(info: UefiFramebuffer, pixels: &'a mut [u32]) -> Result<Self, GopFault> {
         let geometry = ValidatedGopGeometry::validate(info, pixels.len())?;
         Ok(Self::from_validated(geometry, pixels))
     }
 
     /// Underlying UEFI GOP descriptor.
     #[must_use]
-    pub const fn info(&self) -> UefiFramebufferInfo {
+    pub const fn info(&self) -> UefiFramebuffer {
         self.geometry.info
     }
 
@@ -232,18 +232,18 @@ impl Framebuffer for GopFramebuffer<'_> {
 }
 
 /// Deterministic zero-heap stack-allocated UEFI GOP [`Framebuffer`] fake with configurable stride.
-pub struct FkGopFramebuffer<const PIXELS: usize> {
+pub struct FakeGopFramebuffer<const PIXELS: usize> {
     geometry: ValidatedGopGeometry,
     pixels: [u32; PIXELS],
 }
 
-impl<const PIXELS: usize> FkGopFramebuffer<PIXELS> {
+impl<const PIXELS: usize> FakeGopFramebuffer<PIXELS> {
     const fn from_validated(geometry: ValidatedGopGeometry, pixels: [u32; PIXELS]) -> Self {
         Self { geometry, pixels }
     }
 
-    /// Creates a zero-initialized [`FkGopFramebuffer`] validated against `info`.
-    pub const fn new(info: UefiFramebufferInfo) -> Result<Self, GopFault> {
+    /// Creates a zero-initialized [`FakeGopFramebuffer`] validated against `info`.
+    pub const fn new(info: UefiFramebuffer) -> Result<Self, GopFault> {
         match ValidatedGopGeometry::validate(info, PIXELS) {
             Ok(geometry) => Ok(Self::from_validated(geometry, [0u32; PIXELS])),
             Err(fault) => Err(fault),
@@ -252,7 +252,7 @@ impl<const PIXELS: usize> FkGopFramebuffer<PIXELS> {
 
     /// Underlying UEFI GOP descriptor.
     #[must_use]
-    pub const fn info(&self) -> UefiFramebufferInfo {
+    pub const fn info(&self) -> UefiFramebuffer {
         self.geometry.info
     }
 
@@ -269,7 +269,7 @@ impl<const PIXELS: usize> FkGopFramebuffer<PIXELS> {
     }
 }
 
-impl<const PIXELS: usize> Framebuffer for FkGopFramebuffer<PIXELS> {
+impl<const PIXELS: usize> Framebuffer for FakeGopFramebuffer<PIXELS> {
     fn width(&self) -> u32 {
         self.geometry.info.width()
     }
@@ -503,7 +503,7 @@ mod tests {
     #[test]
     fn gop_framebuffer_respects_stride_padding_and_preserves_sentinel_pixels() {
         // 8x4 visible display with 12-pixel hardware row stride (4 padding pixels/row).
-        let info = UefiFramebufferInfo::new(0xE000_0000, 8, 4, 12);
+        let info = UefiFramebuffer::new(0xE000_0000, 8, 4, 12);
         let sentinel = 0xDEAD_BEEFu32;
         let mut buf = [sentinel; 12 * 4];
         let mut fb = GopFramebuffer::new(info, &mut buf).unwrap();
@@ -522,9 +522,8 @@ mod tests {
 
     #[test]
     fn gop_decorators_compose_clipping_bgr_swizzle_and_counters() {
-        let info =
-            UefiFramebufferInfo::with_format(0xE000_0000, 16, 16, 20, GopPixelFormat::Rgbx8888);
-        let base = FkGopFramebuffer::<{ 20 * 16 }>::new(info).unwrap();
+        let info = UefiFramebuffer::with_format(0xE000_0000, 16, 16, 20, GopPixelFormat::Rgbx8888);
+        let base = FakeGopFramebuffer::<{ 20 * 16 }>::new(info).unwrap();
         let swizzled = BgrSwizzledFramebuffer::new(base);
         let clipped = ClippedGopFramebuffer::new(swizzled, Rect::new(4, 4, 8, 8));
         let mut counted = CountedGopFramebuffer::new(clipped);
@@ -547,10 +546,10 @@ mod tests {
 
     #[test]
     fn gop_snapshot_hash_is_independent_of_hardware_stride() {
-        let tight_info = UefiFramebufferInfo::new(0xE000_0000, 10, 6, 10);
-        let padded_info = UefiFramebufferInfo::new(0xE000_0000, 10, 6, 16);
-        let mut tight = FkGopFramebuffer::<60>::new(tight_info).unwrap();
-        let mut padded = FkGopFramebuffer::<96>::new(padded_info).unwrap();
+        let tight_info = UefiFramebuffer::new(0xE000_0000, 10, 6, 10);
+        let padded_info = UefiFramebuffer::new(0xE000_0000, 10, 6, 16);
+        let mut tight = FakeGopFramebuffer::<60>::new(tight_info).unwrap();
+        let mut padded = FakeGopFramebuffer::<96>::new(padded_info).unwrap();
 
         let blue = Color::rgb(0x20, 0x60, 0xF0);
         tight.fill_rect(Rect::new(2, 1, 6, 4), blue);
@@ -561,7 +560,7 @@ mod tests {
 
     #[test]
     fn gop_framebuffer_rejects_invalid_stride_and_undersized_buffers() {
-        let bad_stride = UefiFramebufferInfo::new(0xE000_0000, 16, 8, 8);
+        let bad_stride = UefiFramebuffer::new(0xE000_0000, 16, 8, 8);
         let mut buf = [0u32; 256];
         assert_eq!(
             GopFramebuffer::new(bad_stride, &mut buf).err(),
@@ -571,7 +570,7 @@ mod tests {
             })
         );
 
-        let small_info = UefiFramebufferInfo::new(0xE000_0000, 16, 16, 20);
+        let small_info = UefiFramebuffer::new(0xE000_0000, 16, 16, 20);
         let mut tiny = [0u32; 64];
         assert_eq!(
             GopFramebuffer::new(small_info, &mut tiny).err(),

@@ -195,12 +195,12 @@ impl<C: Console> Console for CountedConsole<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mmio::FkMmioBus;
-    use badger_core::FkConsole;
+    use crate::mmio::FakeMmioBus;
+    use badger_core::FakeConsole;
 
     #[test]
     fn ns16550_initializes_8n1_fifo_and_transmits_when_lsr_thre_set() {
-        let mut raw = FkMmioBus::<UART_SPAN_BYTES>::new();
+        let mut raw = FakeMmioBus::<UART_SPAN_BYTES>::new();
         raw.bytes_mut()[UART_LSR] = LSR_THRE;
         let mut uart = Ns16550Uart::new(raw);
         uart.initialize();
@@ -216,7 +216,7 @@ mod tests {
     fn console_decorators_compose_prefix_crlf_and_byte_line_counting() {
         let mut console = CountedConsole::new(PrefixedConsole::new(
             "[rv64] ",
-            CrlfConsole::new(FkConsole::<64>::new()),
+            CrlfConsole::new(FakeConsole::<64>::new()),
         ));
         for &b in b"boot\nok\n" {
             console.put(b);

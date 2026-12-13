@@ -128,9 +128,9 @@ pub trait DesktopControls {
 
 /// Terminal [`DesktopControls`] returning `None` for every event.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct NullControls;
+pub struct AbsentControls;
 
-impl NullControls {
+impl AbsentControls {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn new() -> Self {
@@ -138,7 +138,7 @@ impl NullControls {
     }
 }
 
-impl DesktopControls for NullControls {
+impl DesktopControls for AbsentControls {
     fn command(&self, _focus: NavFocus, _event: InputEvent) -> Option<DesktopCommand> {
         None
     }
@@ -446,24 +446,24 @@ impl<C: DesktopControls> DesktopControls for ResizeControls<C> {
     }
 }
 
-type CoreControls = AppControls<SearchControls<GlobalNavControls<NullControls>>>;
+type CoreControls = AppControls<SearchControls<GlobalNavControls<AbsentControls>>>;
 type StandardControlsChain = ResizeControls<StatusPillControls<TaskRailControls<CoreControls>>>;
 
 /// Immutable facade composing the default Badger OS [`DesktopControls`] decorator stack:
-/// `ResizeControls -> StatusPillControls -> TaskRailControls -> AppControls -> SearchControls -> GlobalNavControls -> NullControls`.
+/// `ResizeControls -> StatusPillControls -> TaskRailControls -> AppControls -> SearchControls -> GlobalNavControls -> AbsentControls`.
 #[derive(Clone, Copy, Debug)]
-pub struct StandardControls {
+pub struct DesktopKeyControls {
     inner: StandardControlsChain,
 }
 
-impl StandardControls {
+impl DesktopKeyControls {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn new(visibility: SearchVisibility) -> Self {
         Self {
             inner: ResizeControls::new(StatusPillControls::new(TaskRailControls::new(
                 AppControls::new(SearchControls::new(
-                    GlobalNavControls::new(NullControls::new()),
+                    GlobalNavControls::new(AbsentControls::new()),
                     visibility,
                 )),
             ))),
@@ -471,7 +471,7 @@ impl StandardControls {
     }
 }
 
-impl DesktopControls for StandardControls {
+impl DesktopControls for DesktopKeyControls {
     fn command(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
         self.inner.command(focus, event)
     }

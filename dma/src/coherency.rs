@@ -121,7 +121,7 @@ impl CacheAction {
     }
 }
 
-/// Single cache maintenance operation observed by [`FkCache`].
+/// Single cache maintenance operation observed by [`FakeCache`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CacheEvent {
     action: CacheAction,
@@ -162,13 +162,13 @@ impl CacheEvent {
 }
 
 /// Deterministic, fail-fast fake [`CacheCoherency`] recording non-coherent cache operations in fixed memory.
-pub struct FkCache<const N: usize> {
+pub struct FakeCache<const N: usize> {
     events: [Option<CacheEvent>; N],
     len: usize,
     fail_next: bool,
 }
 
-impl<const N: usize> FkCache<N> {
+impl<const N: usize> FakeCache<N> {
     /// Primary code-free constructor creating an empty cache-maintenance recorder.
     #[must_use]
     pub const fn new() -> Self {
@@ -209,20 +209,20 @@ impl<const N: usize> FkCache<N> {
     fn push(&mut self, event: CacheEvent) {
         assert!(
             self.len < N,
-            "FkCache capacity ({N}) overflowed while recording cache event"
+            "FakeCache capacity ({N}) overflowed while recording cache event"
         );
         self.events[self.len] = Some(event);
         self.len += 1;
     }
 }
 
-impl<const N: usize> Default for FkCache<N> {
+impl<const N: usize> Default for FakeCache<N> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const N: usize> CacheCoherency for FkCache<N> {
+impl<const N: usize> CacheCoherency for FakeCache<N> {
     fn prepare(
         &mut self,
         addr: DmaAddress,
@@ -270,7 +270,7 @@ mod tests {
 
     #[test]
     fn fk_cache_records_non_coherent_arm_actions_for_all_directions() {
-        let mut cache = FkCache::<8>::new();
+        let mut cache = FakeCache::<8>::new();
         let addr = DmaAddress::new(0x8000_0000);
 
         // ToDevice: Clean before submit, nothing on finish
@@ -314,9 +314,9 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "FkCache capacity (1) overflowed")]
+    #[should_panic(expected = "FakeCache capacity (1) overflowed")]
     fn fk_cache_fails_fast_when_event_capacity_overflows() {
-        let mut cache = FkCache::<1>::new();
+        let mut cache = FakeCache::<1>::new();
         let addr = DmaAddress::new(0x8000_0000);
         cache.prepare(addr, 64, DmaDirection::ToDevice).unwrap();
         cache.prepare(addr, 64, DmaDirection::ToDevice).unwrap();

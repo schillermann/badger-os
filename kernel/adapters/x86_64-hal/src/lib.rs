@@ -25,20 +25,20 @@ pub mod uefi_loader;
 
 pub use acpi::{
     AcpiAuditEvent, AcpiBoardTopology, AcpiChecksum, AcpiDiscovery, AcpiFault, AcpiMemory,
-    AcpiSdtHeader, AcpiTableScanner, AuditedAcpi, BoundedAcpiMemory, ChecksumVerifiedAcpi,
-    FkAcpiMemory, IoApicDescriptor, IommuUnit, IrqPolarity, IrqSourceOverride, IrqTriggerMode,
+    AcpiSdtHeader, AcpiTables, AuditedAcpi, BoundedAcpiMemory, ChecksumVerifiedAcpi,
+    FakeAcpiMemory, IoApicDescriptor, IommuUnit, IrqPolarity, IrqSourceOverride, IrqTriggerMode,
     DMAR_SIGNATURE, IVRS_SIGNATURE, MADT_SIGNATURE, RSDP_SIGNATURE, RSDP_V1_LEN, RSDP_V2_LEN,
     SDT_HEADER_LEN, XSDT_SIGNATURE,
 };
 pub use apic::{
-    ApicIrqChip, ApicTimer, CountedIrqChip, FkTsc, MonotonicTsc, SafeApicIrqChip, TscSource,
+    ApicIrqChip, ApicTimer, CountedIrqChip, FakeTsc, MonotonicTsc, SafeApicIrqChip, TscSource,
     APIC_MAX_LINES, APIC_MMIO_SPAN, APIC_TIMER_IRQ_LINE, IOAPIC_DEFAULT_PHYS, IRQ_VECTOR_BASE,
     LAPIC_DEFAULT_PHYS,
 };
 pub use context::{CanonicalContextBank, CountedContextBank, X86ContextBank};
 #[cfg(feature = "gop")]
 pub use gop::{
-    BgrSwizzledFramebuffer, ClippedGopFramebuffer, CountedGopFramebuffer, FkGopFramebuffer,
+    BgrSwizzledFramebuffer, ClippedGopFramebuffer, CountedGopFramebuffer, FakeGopFramebuffer,
     GopFault, GopFramebuffer, GopSnapshotHash, SwizzledColor,
 };
 pub use idt::{
@@ -47,7 +47,7 @@ pub use idt::{
     USER_CS_SELECTOR, USER_RFLAGS_DEFAULT, USER_SS_SELECTOR,
 };
 pub use io::{
-    BoundedMmio, BoundedPortBus, BusFault, CountedMmio, CountedPortBus, FkMmioBus, FkPortBus,
+    BoundedMmio, BoundedPortBus, BusFault, CountedMmio, CountedPortBus, FakeMmioBus, FakePortBus,
     MmioBus, PortBus, ReadOnlyMmio,
 };
 pub use iommu::{
@@ -55,11 +55,11 @@ pub use iommu::{
     X86Iommu, DMA_PTE_READ, DMA_PTE_WRITE,
 };
 pub use mmu::{
-    CountedMmu, FkTlbFence, PcidMode, PcidScopedMmu, SafeX86Mmu, WxGuardedMmu, X86Mmu,
+    CountedMmu, FakeTlbFence, PcidMode, PcidScopedMmu, SafeX86Mmu, WxGuardedMmu, X86Mmu,
     X86PageTable, X86TlbFence,
 };
 pub use platform::{
-    AuditedX86Platform, FkX86CpuControl, IommuEnforcedPlatform, X86CpuControl, X86_64Cpu,
+    AuditedX86Platform, FakeX86CpuControl, IommuEnforcedPlatform, X86CpuControl, X86_64Cpu,
     X86_64Platform,
 };
 pub use pte::{
@@ -73,15 +73,15 @@ pub use serial::{
 };
 pub use uefi::{
     BootableUefiDisk, EspImageFault, EspImageSource, Fat32EspImage, Fat32Geometry, GopPixelFormat,
-    MbrPartitionOffset, MbrPartitionedEsp, UefiBootInfo, UefiFramebufferInfo, UefiMemoryKind,
+    MbrPartitionOffset, MbrPartitionedEsp, UefiBoot, UefiFramebuffer, UefiMemoryKind,
     UefiMemoryRegion, VerifiedEspImage, VerifiedMbrDisk, DATA_START_SECTOR,
     DEFAULT_MBR_PART_START_LBA, FAT32_BOOT_SIG, FAT32_MIN_CLUSTERS, MBR_PART_TYPE_ESP,
     MIN_ESP_SECTORS, SECTOR_BYTES,
 };
 pub use uefi_loader::{
-    AuditedUefiBoot, BootServicesState, ExitBootServicesStatus, FkUefiFirmware, GopModeDescriptor,
-    GopModeList, PreferredResolutionGop, RawUefiMemoryDescriptor, UefiBootAuditEvent,
-    UefiBootLoader, UefiBootProfile, UefiBootSequence, UefiFirmware, UefiLoaderFault, UefiMapKey,
-    UefiMemoryMap, UefiMemoryType, ValidatedAcpiHandoff, DEFAULT_EXIT_RETRIES, MAX_GOP_MODES,
-    MAX_UEFI_MEMORY_DESCRIPTORS,
+    AuditedUefiBoot, BootServicesState, ExitBootServicesStatus, FakeUefiFirmware,
+    GopModeDescriptor, GopModeList, PreferredResolutionGop, RawUefiMemoryDescriptor,
+    UefiBootAuditEvent, UefiBootProfile, UefiBootSequence, UefiBootStage, UefiFirmware,
+    UefiLoaderFault, UefiMapKey, UefiMemoryMap, UefiMemoryType, ValidatedAcpiHandoff,
+    DEFAULT_EXIT_RETRIES, MAX_GOP_MODES, MAX_UEFI_MEMORY_DESCRIPTORS,
 };

@@ -92,7 +92,7 @@ impl fmt::Display for ManifestFault {
     }
 }
 
-/// Typed failure returned by [`RootAuthority`] and [`BootLauncher`] operations.
+/// Typed failure returned by [`RootAuthority`] and [`BootSequence`] operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InitFault {
     /// Declarative manifest validation failed.
@@ -1014,7 +1014,7 @@ impl fmt::Display for SpawnReceipt {
     }
 }
 
-/// Immutable receipt collection returned by [`BootLauncher::launch`].
+/// Immutable receipt collection returned by [`BootSequence::launch`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BundleReceipt<const MAX_SERVICES: usize = DEFAULT_MAX_BOOT_SERVICES> {
     receipts: [Option<SpawnReceipt>; MAX_SERVICES],
@@ -1147,7 +1147,7 @@ impl AuthorityCounts {
 /// least-privilege `CapTable` grants, dynamic FDT hardware resolution, and exclusive hardware
 /// ownership tracking. Composes cleanly with [`CappedRootAuthority`],
 /// [`RoleFilteredRootAuthority`], [`SealedRootAuthority`], [`CountedRootAuthority`],
-/// [`TracedRootAuthority`], [`SafeRootAuthority`], and [`BootLauncher`].
+/// [`TracedRootAuthority`], [`SafeRootAuthority`], and [`BootSequence`].
 pub trait RootAuthority {
     /// Admits `manifest` into `processes` on `platform`, resolving declared hardware capabilities
     /// against board inventory and rolling back atomically if any grant fails.
@@ -1445,11 +1445,11 @@ impl<const MAX_SERVICES: usize> RootAuthority for TableRootAuthority<MAX_SERVICE
 
 /// Transactional launcher that admits an entire [`BootManifest`] through any [`RootAuthority`],
 /// rolling back all previously admitted services in reverse order if any manifest fails.
-pub struct BootLauncher<A> {
+pub struct BootSequence<A> {
     authority: A,
 }
 
-impl<A> BootLauncher<A> {
+impl<A> BootSequence<A> {
     /// Primary code-free constructor wrapping `authority`.
     #[must_use]
     pub const fn new(authority: A) -> Self {
@@ -1475,7 +1475,7 @@ impl<A> BootLauncher<A> {
     }
 }
 
-impl<A: RootAuthority> BootLauncher<A> {
+impl<A: RootAuthority> BootSequence<A> {
     /// Launches all services declared in `bundle` atomically; on any failure, revokes every
     /// earlier service in reverse order so zero partial boot state leaks.
     pub fn launch<P: ProcessSpace, H: Platform, const N: usize>(
@@ -1872,7 +1872,7 @@ impl<A: RootAuthority> RootAuthority for SafeRootAuthority<A> {
 }
 
 /// Deterministic fail-fast [`RootAuthority`] test double for unit-testing callers and decorators.
-pub struct FkRootAuthority<const N: usize = 8> {
+pub struct FakeRootAuthority<const N: usize = 8> {
     admits: [Option<ServiceLabel>; N],
     admit_count: usize,
     revokes: [Option<DomainId>; N],
@@ -1882,8 +1882,8 @@ pub struct FkRootAuthority<const N: usize = 8> {
     fail_after: Option<usize>,
 }
 
-impl<const N: usize> FkRootAuthority<N> {
-    /// Constructs an empty [`FkRootAuthority`] that succeeds on every admission.
+impl<const N: usize> FakeRootAuthority<N> {
+    /// Constructs an empty [`FakeRootAuthority`] that succeeds on every admission.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -1926,13 +1926,13 @@ impl<const N: usize> FkRootAuthority<N> {
     }
 }
 
-impl<const N: usize> Default for FkRootAuthority<N> {
+impl<const N: usize> Default for FakeRootAuthority<N> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const N: usize> RootAuthority for FkRootAuthority<N> {
+impl<const N: usize> RootAuthority for FakeRootAuthority<N> {
     fn admit<P: ProcessSpace, H: Platform>(
         &mut self,
         manifest: &ServiceManifest,
@@ -1946,7 +1946,7 @@ impl<const N: usize> RootAuthority for FkRootAuthority<N> {
         }
         assert!(
             self.admit_count < N,
-            "FkRootAuthority admit log capacity exceeded"
+            "FakeRootAuthority admit log capacity exceeded"
         );
         let domain = DomainId::new(self.next_domain);
         self.next_domain = self.next_domain.saturating_add(1);
@@ -1969,7 +1969,7 @@ impl<const N: usize> RootAuthority for FkRootAuthority<N> {
     ) -> Result<RevokedService, InitFault> {
         assert!(
             self.revoke_count < N,
-            "FkRootAuthority revoke log capacity exceeded"
+            "FakeRootAuthority revoke log capacity exceeded"
         );
         self.revokes[self.revoke_count] = Some(domain);
         self.revoke_count += 1;
@@ -2177,13 +2177,13 @@ mod tests {
 
     use super::*;
     use crate::capabilities::{AsidSupport, IommuSupport, PacSupport};
-    use crate::console::FkConsole;
+    use crate::console::FakeConsole;
     use crate::domain::IrqLine;
     use crate::fdt::{BoardLabel, PeripheralList, PhysicalSpan, SpanList};
     use crate::frame::{ContiguousFramePool, FrameSpan};
     use crate::ownership::OwnedPageSpace;
-    use crate::platform::FkPlatform;
-    use crate::process::{FkProcessSpace, ProcessTable};
+    use crate::platform::FakePlatform;
+    use crate::process::{FakeProcessSpace, ProcessTable};
     use crate::schedule::RoundRobinSchedule;
     use crate::FrameAddress;
 
@@ -2348,7 +2348,7 @@ mod tests {
         );
         let mut authority = TableRootAuthority::<4>::new(sample_inventory(), caps_no_iommu);
         let mut processes = sample_process_table();
-        let mut platform = FkPlatform::<8, 64>::new("sim", "EL1", caps_no_iommu);
+        let mut platform = FakePlatform::<8, 64>::new("sim", "EL1", caps_no_iommu);
 
         let uart_manifest = ServiceManifest::parse(
             r#"
@@ -2471,9 +2471,9 @@ mod tests {
             PacSupport::Absent,
         );
         let mut launcher =
-            BootLauncher::new(TableRootAuthority::<4>::new(sample_inventory(), caps));
+            BootSequence::new(TableRootAuthority::<4>::new(sample_inventory(), caps));
         let mut processes = sample_process_table();
-        let mut platform = FkPlatform::<8, 64>::new("sim", "EL1", caps);
+        let mut platform = FakePlatform::<8, 64>::new("sim", "EL1", caps);
 
         // Service 1 is valid; Service 2 references a missing VirtIO[5] peripheral.
         let bundle = BootManifest::<4>::parse(
@@ -2527,17 +2527,17 @@ mod tests {
             IommuSupport::HardwareIsolated,
             PacSupport::Absent,
         );
-        let mut processes = FkProcessSpace::<4, 8, 16>::new(FrameSpan::new(
+        let mut processes = FakeProcessSpace::<4, 8, 16>::new(FrameSpan::new(
             FrameAddress::from_aligned(0x4100_0000).unwrap(),
             16,
         ));
-        let mut platform = FkPlatform::<8, 64>::new("sim", "EL1", caps);
+        let mut platform = FakePlatform::<8, 64>::new("sim", "EL1", caps);
 
-        let raw = FkRootAuthority::<4>::new();
+        let raw = FakeRootAuthority::<4>::new();
         let safe = SafeRootAuthority::new(1, raw);
         let filtered = RoleFilteredRootAuthority::apps_only(safe);
         let counted = CountedRootAuthority::new(filtered);
-        let mut traced = TracedRootAuthority::new(counted, FkConsole::<256>::new());
+        let mut traced = TracedRootAuthority::new(counted, FakeConsole::<256>::new());
 
         let slice = TimerQuantum::from_millis(5).unwrap();
         let driver = ServiceManifest::new(
@@ -2605,7 +2605,7 @@ mod tests {
         let mut authority =
             SafeRootAuthority::new(4, TableRootAuthority::<4>::new(sample_inventory(), caps));
         let mut processes = sample_process_table();
-        let mut platform = FkPlatform::<8, 64>::new("sim", "EL1", caps);
+        let mut platform = FakePlatform::<8, 64>::new("sim", "EL1", caps);
 
         let app = ServiceManifest::parse(
             r#"
@@ -2729,7 +2729,7 @@ mod tests {
             4,
             1,
         >::new(RoundRobinSchedule::<4>::new(), pages);
-        let mut platform = FkPlatform::<8, 64>::new("sim", "EL1", caps);
+        let mut platform = FakePlatform::<8, 64>::new("sim", "EL1", caps);
 
         let two_grant_drv = ServiceManifest::parse(
             r#"

@@ -180,11 +180,11 @@ impl<C: Console> Console for CountedConsole<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::io::{BoundedPortBus, FkPortBus};
+    use crate::io::{BoundedPortBus, FakePortBus};
 
     #[test]
     fn decorated_com1_serial_translates_crlf_prefixes_and_counts() {
-        let mut fake = FkPortBus::<16>::new();
+        let mut fake = FakePortBus::<16>::new();
         fake.preload(COM1_BASE_PORT + UART_LSR_OFFSET, u32::from(LSR_THRE));
         let serial = Com1Serial::new(BoundedPortBus::new(fake, COM1_BASE_PORT, COM1_PORT_SPAN));
         let mut console =

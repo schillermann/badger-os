@@ -551,7 +551,7 @@ impl<S: PageSpace + DmaFrameGuard, const MAX_DOMAINS: usize> DmaFrameGuard
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frame::{FkFramePool, FrameSpan};
+    use crate::frame::{FakeFramePool, FrameSpan};
     use crate::ownership::OwnedPageSpace;
 
     #[test]
@@ -596,7 +596,7 @@ mod tests {
     #[test]
     fn process_quota_page_space_enforces_heterogeneous_per_domain_ram_ceilings() {
         let span = FrameSpan::new(FrameAddress::from_aligned(0x5000_0000).unwrap(), 8);
-        let mut pool = FkFramePool::<8>::new();
+        let mut pool = FakeFramePool::<8>::new();
         pool.seed_span(span);
 
         let dom_small = DomainId::new(1);

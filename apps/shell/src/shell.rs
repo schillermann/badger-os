@@ -1,10 +1,10 @@
 //! Interactive shell REPL ([`InteractiveShell`]) and capability-confined realm environment
-//! ([`RealmShellEnv`]) combining `badger-loader` (`AppLoader` + `ElfSource`), `badger-privacy`
+//! ([`RealmShellEnv`]) combining `badger-loader` (`AppLaunch` + `ElfSource`), `badger-privacy`
 //! (`UserSession` + `FrozenSettingsSnapshot`), and decorated [`ShellCommand`]s.
 
 use core::fmt::Write as _;
 
-use badger_loader::{AppLoader, ElfSource, InstanceId, LaunchRequest, LoadedApp};
+use badger_loader::{AppLaunch, ElfSource, InstanceId, LaunchRequest, LoadedApp};
 use badger_privacy::{FrozenSettingsSnapshot, UserId, UserSession};
 use badger_storage::{AppId, RealmId};
 
@@ -23,7 +23,7 @@ pub const DEFAULT_ELF_STAGING_BYTES: usize = 4096;
 pub const MAX_APP_ALIASES: usize = 8;
 
 /// Capability-confined [`ShellEnv`] backed by an unprivileged [`UserSession`], an [`ElfSource`],
-/// an [`AppLoader`], and an immutable [`FrozenSettingsSnapshot`].
+/// an [`AppLaunch`], and an immutable [`FrozenSettingsSnapshot`].
 pub struct RealmShellEnv<S, L, const STAGING: usize = DEFAULT_ELF_STAGING_BYTES> {
     session: Option<UserSession>,
     source: S,
@@ -76,19 +76,19 @@ impl<S, L, const STAGING: usize> RealmShellEnv<S, L, STAGING> {
         &self.source
     }
 
-    /// Borrows the underlying [`AppLoader`].
+    /// Borrows the underlying [`AppLaunch`].
     #[must_use]
     pub const fn loader(&self) -> &L {
         &self.loader
     }
 
-    /// Mutably borrows the underlying [`AppLoader`].
+    /// Mutably borrows the underlying [`AppLaunch`].
     pub fn loader_mut(&mut self) -> &mut L {
         &mut self.loader
     }
 }
 
-impl<S: ElfSource, L: AppLoader, const STAGING: usize> ShellEnv for RealmShellEnv<S, L, STAGING> {
+impl<S: ElfSource, L: AppLaunch, const STAGING: usize> ShellEnv for RealmShellEnv<S, L, STAGING> {
     fn active_identity(&self) -> Option<(UserId, RealmId)> {
         self.session.as_ref().map(|s| (s.user(), s.realm()))
     }
@@ -328,11 +328,11 @@ impl<E: ShellEnv, T: Terminal, A: ShellAuditSink> InteractiveShell<E, T, A> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::terminal::{MemoryTerminal, PromptedTerminal, TranscriptTerminal};
+    use crate::terminal::{BufferedTerminal, PromptedTerminal, TranscriptTerminal};
     use badger_abi::{CapSlot, ChannelHandle, FrozenPage};
     use badger_loader::{
-        DynamicAppLoader, FkElfSource, FkPageCanvas, PieOnlyLoader, SlidingAslrBias,
-        SyntheticElfBuilder,
+        DynamicAppLaunch, FakeElfSource, FakePageCanvas, PieOnlyLaunch, SlidingAslrBias,
+        SyntheticElf,
     };
     use badger_privacy::{
         OperatorConsole, SecureAttentionKey, SessionAuthority, SettingsCatalog, SettingsVault,
@@ -372,19 +372,19 @@ mod tests {
             .login_user(alice, b"alice-secret", ChannelHandle::new(CapSlot::new(10)))
             .expect("alice login");
 
-        // 2. Populate FkElfSource with a valid AArch64 PIE app
+        // 2. Populate FakeElfSource with a valid AArch64 PIE app
         let calc = AppId::new(100).expect("app id");
         let mut elf = [0u8; 0x600];
-        let len = SyntheticElfBuilder::aarch64_pie(0x1200)
+        let len = SyntheticElf::aarch64_pie(0x1200)
             .write_into(&mut elf)
             .expect("pie");
-        let mut source = FkElfSource::<4, 0x600>::new();
+        let mut source = FakeElfSource::<4, 0x600>::new();
         source.insert(calc, &elf[..len]).expect("insert");
 
         // 3. Stack PIE-only dynamic loader
-        let loader = PieOnlyLoader::new(DynamicAppLoader::<_, _, 4>::new(
+        let loader = PieOnlyLaunch::new(DynamicAppLaunch::<_, _, 4>::new(
             SlidingAslrBias::default_user_window(99),
-            FkPageCanvas::<16>::new(),
+            FakePageCanvas::<16>::new(),
         ));
         let settings =
             SettingsVault::<4>::new(0x7001, FrozenPage::new(CapSlot::new(20))).snapshot();
@@ -392,7 +392,7 @@ mod tests {
         assert!(env.register_alias("demo-calc", calc));
 
         // 4. Script interactive session through PromptedTerminal + TranscriptTerminal
-        let mut raw_term = MemoryTerminal::<32, 128>::new();
+        let mut raw_term = BufferedTerminal::<32, 128>::new();
         for cmd in [
             "whoami",
             "apps",
@@ -438,22 +438,22 @@ mod tests {
     fn session_guard_rate_limit_and_cross_realm_isolation_are_enforced() {
         let calc = AppId::new(100).expect("app id");
         let mut elf = [0u8; 0x600];
-        let len = SyntheticElfBuilder::aarch64_pie(0x1200)
+        let len = SyntheticElf::aarch64_pie(0x1200)
             .write_into(&mut elf)
             .expect("pie");
 
         // 1. Unauthenticated shell (session = None) denies guarded commands without ambient authority
-        let mut source_unauth = FkElfSource::<4, 0x600>::new();
+        let mut source_unauth = FakeElfSource::<4, 0x600>::new();
         source_unauth.insert(calc, &elf[..len]).expect("insert");
-        let loader_unauth = PieOnlyLoader::new(DynamicAppLoader::<_, _, 4>::new(
+        let loader_unauth = PieOnlyLaunch::new(DynamicAppLaunch::<_, _, 4>::new(
             SlidingAslrBias::default_user_window(11),
-            FkPageCanvas::<8>::new(),
+            FakePageCanvas::<8>::new(),
         ));
         let settings =
             SettingsVault::<4>::new(0x7002, FrozenPage::new(CapSlot::new(21))).snapshot();
         let env_unauth =
             RealmShellEnv::<_, _, 0x600>::new(None, source_unauth, loader_unauth, settings);
-        let mut term_unauth = MemoryTerminal::<8, 128>::new();
+        let mut term_unauth = BufferedTerminal::<8, 128>::new();
         term_unauth.push_input("whoami").expect("push");
         term_unauth.push_input("run 100").expect("push");
         term_unauth.push_input("exit").expect("push");
@@ -503,11 +503,11 @@ mod tests {
             .login_user(alice, b"alice-secret", ChannelHandle::new(CapSlot::new(12)))
             .expect("login");
 
-        let mut source = FkElfSource::<4, 0x600>::new();
+        let mut source = FakeElfSource::<4, 0x600>::new();
         source.insert(calc, &elf[..len]).expect("insert");
-        let mut loader = PieOnlyLoader::new(DynamicAppLoader::<_, _, 4>::new(
+        let mut loader = PieOnlyLaunch::new(DynamicAppLaunch::<_, _, 4>::new(
             SlidingAslrBias::default_user_window(22),
-            FkPageCanvas::<16>::new(),
+            FakePageCanvas::<16>::new(),
         ));
         // Preload a foreign instance belonging to Bob's realm (inst#1)
         loader
@@ -515,7 +515,7 @@ mod tests {
             .expect("bob load");
 
         let env = RealmShellEnv::<_, _, 0x600>::new(Some(session), source, loader, settings);
-        let mut term = MemoryTerminal::<16, 128>::new();
+        let mut term = BufferedTerminal::<16, 128>::new();
         for cmd in ["ps", "kill 1", "run 100", "run 100", "exit"] {
             term.push_input(cmd).expect("push");
         }

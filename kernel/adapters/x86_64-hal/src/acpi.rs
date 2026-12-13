@@ -2,7 +2,7 @@
 //! (`RSDP v2 -> XSDT -> MADT / DMAR / IVRS`) producing immutable [`AcpiBoardTopology`]
 //! value objects, with polymorphic [`AcpiMemory`] / [`AcpiDiscovery`] contracts,
 //! composable *Elegant Objects* decorators ([`BoundedAcpiMemory`], [`ChecksumVerifiedAcpi`],
-//! [`AuditedAcpi`]), and deterministic [`FkAcpiMemory`] test fake.
+//! [`AuditedAcpi`]), and deterministic [`FakeAcpiMemory`] test fake.
 
 #![forbid(unsafe_code)]
 
@@ -89,12 +89,12 @@ impl<M: AcpiMemory + ?Sized> AcpiMemory for &M {
 }
 
 /// Deterministic zero-heap fake [`AcpiMemory`] backed by a fixed byte window at `base_phys`.
-pub struct FkAcpiMemory<const SIZE: usize = 4096> {
+pub struct FakeAcpiMemory<const SIZE: usize = 4096> {
     base_phys: u64,
     bytes: [u8; SIZE],
 }
 
-impl<const SIZE: usize> FkAcpiMemory<SIZE> {
+impl<const SIZE: usize> FakeAcpiMemory<SIZE> {
     /// Primary code-free constructor binding `base_phys` and pre-populated `bytes`.
     #[must_use]
     pub const fn with_bytes(base_phys: u64, bytes: [u8; SIZE]) -> Self {
@@ -141,7 +141,7 @@ impl<const SIZE: usize> FkAcpiMemory<SIZE> {
     }
 }
 
-impl<const SIZE: usize> AcpiMemory for FkAcpiMemory<SIZE> {
+impl<const SIZE: usize> AcpiMemory for FakeAcpiMemory<SIZE> {
     fn read_bytes(&self, phys: u64, dst: &mut [u8]) -> Result<(), AcpiFault> {
         let start = self.checked_offset(phys, dst.len())?;
         dst.copy_from_slice(&self.bytes[start..start + dst.len()]);
@@ -749,11 +749,11 @@ pub trait AcpiDiscovery {
 }
 
 /// Core ACPI `RSDP v2 -> XSDT -> MADT / DMAR / IVRS` parser over any [`AcpiMemory`].
-pub struct AcpiTableScanner<M> {
+pub struct AcpiTables<M> {
     memory: M,
 }
 
-impl<M> AcpiTableScanner<M> {
+impl<M> AcpiTables<M> {
     /// Primary code-free constructor.
     #[must_use]
     pub const fn new(memory: M) -> Self {
@@ -767,7 +767,7 @@ impl<M> AcpiTableScanner<M> {
     }
 }
 
-impl<M: AcpiMemory> AcpiTableScanner<M> {
+impl<M: AcpiMemory> AcpiTables<M> {
     fn parse_madt(
         &self,
         phys: u64,
@@ -906,7 +906,7 @@ impl<M: AcpiMemory> AcpiTableScanner<M> {
     }
 }
 
-/// Immutable validated `RSDP v2 -> XSDT` directory shared by [`AcpiTableScanner`] and
+/// Immutable validated `RSDP v2 -> XSDT` directory shared by [`AcpiTables`] and
 /// [`ChecksumVerifiedAcpi`] so neither duplicates root-table parsing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct XsdtDirectory {
@@ -946,7 +946,7 @@ impl XsdtDirectory {
     }
 }
 
-impl<M: AcpiMemory> AcpiDiscovery for AcpiTableScanner<M> {
+impl<M: AcpiMemory> AcpiDiscovery for AcpiTables<M> {
     fn discover(&mut self, rsdp_phys: u64) -> Result<AcpiBoardTopology, AcpiFault> {
         let dir = XsdtDirectory::open(&self.memory, rsdp_phys)?;
         let cursor = AcpiCursor::new(&self.memory);
@@ -1110,15 +1110,15 @@ impl<D: AcpiDiscovery, const CAP: usize> AcpiDiscovery for AuditedAcpi<D, CAP> {
 mod tests {
     use super::*;
 
-    /// Encapsulated test fixture assembling valid checksummed ACPI tables in [`FkAcpiMemory`].
+    /// Encapsulated test fixture assembling valid checksummed ACPI tables in [`FakeAcpiMemory`].
     struct AcpiFixture<const SIZE: usize> {
-        memory: FkAcpiMemory<SIZE>,
+        memory: FakeAcpiMemory<SIZE>,
     }
 
     impl<const SIZE: usize> AcpiFixture<SIZE> {
         const fn new(base_phys: u64) -> Self {
             Self {
-                memory: FkAcpiMemory::new(base_phys),
+                memory: FakeAcpiMemory::new(base_phys),
             }
         }
 
@@ -1206,7 +1206,7 @@ mod tests {
         fixture.install_sdt(dmar_phys, DMAR_SIGNATURE, 1, &dmar);
 
         let bounded = BoundedAcpiMemory::new(&fixture.memory, base, base + 2048);
-        let scanner = AcpiTableScanner::new(&bounded);
+        let scanner = AcpiTables::new(&bounded);
         let verified = ChecksumVerifiedAcpi::new(scanner, &bounded);
         let mut audited = AuditedAcpi::<_, 8>::new(verified);
 
@@ -1279,7 +1279,7 @@ mod tests {
         fixture.install_sdt(ivrs_phys, IVRS_SIGNATURE, 2, &ivrs);
 
         let mut verified =
-            ChecksumVerifiedAcpi::new(AcpiTableScanner::new(&fixture.memory), &fixture.memory);
+            ChecksumVerifiedAcpi::new(AcpiTables::new(&fixture.memory), &fixture.memory);
         let topo = verified.discover(rsdp_phys).unwrap();
         assert_eq!(topo.local_apic_phys(), 0x0000_0001_FEE0_0000);
         assert_eq!(
@@ -1303,8 +1303,7 @@ mod tests {
         // Corrupt 1 byte inside MADT after checksum calculation.
         fixture.memory.write_bytes(madt_phys + 40, &[0xFF]).unwrap();
 
-        let verified =
-            ChecksumVerifiedAcpi::new(AcpiTableScanner::new(&fixture.memory), &fixture.memory);
+        let verified = ChecksumVerifiedAcpi::new(AcpiTables::new(&fixture.memory), &fixture.memory);
         let mut audited = AuditedAcpi::<_, 4>::new(verified);
         let err = audited.discover(rsdp_phys).unwrap_err();
         assert_eq!(
@@ -1325,7 +1324,7 @@ mod tests {
 
     #[test]
     fn bounded_acpi_memory_rejects_reads_outside_firmware_window() {
-        let mem = FkAcpiMemory::<512>::new(0x000E_0000);
+        let mem = FakeAcpiMemory::<512>::new(0x000E_0000);
         let bounded = BoundedAcpiMemory::new(&mem, 0x000E_0000, 0x000E_0100);
         let mut buf = [0u8; 16];
         assert!(bounded.read_bytes(0x000E_00F0, &mut buf).is_ok());

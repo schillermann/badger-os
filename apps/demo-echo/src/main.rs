@@ -35,14 +35,14 @@ impl BootstrapDescriptor {
 }
 
 /// Polymorphic byte-stream filter contract composed exclusively through decorators.
-trait ByteFilter {
+trait ByteTransform {
     fn apply(&self, input: &[u8], out: &mut [u8]) -> usize;
 }
 
 /// Base identity filter copying bytes verbatim up to output capacity.
-struct IdentityFilter;
+struct IdentityTransform;
 
-impl ByteFilter for IdentityFilter {
+impl ByteTransform for IdentityTransform {
     fn apply(&self, input: &[u8], out: &mut [u8]) -> usize {
         let n = input.len().min(out.len());
         out[..n].copy_from_slice(&input[..n]);
@@ -51,17 +51,17 @@ impl ByteFilter for IdentityFilter {
 }
 
 /// Decorator stripping leading and trailing ASCII whitespace before delegating.
-struct TrimmedFilter<F> {
+struct TrimmedTransform<F> {
     origin: F,
 }
 
-impl<F> TrimmedFilter<F> {
+impl<F> TrimmedTransform<F> {
     const fn new(origin: F) -> Self {
         Self { origin }
     }
 }
 
-impl<F: ByteFilter> ByteFilter for TrimmedFilter<F> {
+impl<F: ByteTransform> ByteTransform for TrimmedTransform<F> {
     fn apply(&self, input: &[u8], out: &mut [u8]) -> usize {
         let mut start = 0;
         while start < input.len() && input[start].is_ascii_whitespace() {
@@ -76,17 +76,17 @@ impl<F: ByteFilter> ByteFilter for TrimmedFilter<F> {
 }
 
 /// Decorator converting ASCII lowercase bytes to uppercase after delegating.
-struct UppercaseFilter<F> {
+struct UppercaseTransform<F> {
     origin: F,
 }
 
-impl<F> UppercaseFilter<F> {
+impl<F> UppercaseTransform<F> {
     const fn new(origin: F) -> Self {
         Self { origin }
     }
 }
 
-impl<F: ByteFilter> ByteFilter for UppercaseFilter<F> {
+impl<F: ByteTransform> ByteTransform for UppercaseTransform<F> {
     fn apply(&self, input: &[u8], out: &mut [u8]) -> usize {
         let n = self.origin.apply(input, out);
         for byte in &mut out[..n] {
@@ -97,18 +97,18 @@ impl<F: ByteFilter> ByteFilter for UppercaseFilter<F> {
 }
 
 /// Decorator prepending an immutable ASCII banner prefix ahead of the wrapped filter's output.
-struct PrefixedFilter<'a, F> {
+struct PrefixedTransform<'a, F> {
     prefix: &'a [u8],
     origin: F,
 }
 
-impl<'a, F> PrefixedFilter<'a, F> {
+impl<'a, F> PrefixedTransform<'a, F> {
     const fn new(prefix: &'a [u8], origin: F) -> Self {
         Self { prefix, origin }
     }
 }
 
-impl<F: ByteFilter> ByteFilter for PrefixedFilter<'_, F> {
+impl<F: ByteTransform> ByteTransform for PrefixedTransform<'_, F> {
     fn apply(&self, input: &[u8], out: &mut [u8]) -> usize {
         let p = self.prefix.len().min(out.len());
         out[..p].copy_from_slice(&self.prefix[..p]);
@@ -118,13 +118,13 @@ impl<F: ByteFilter> ByteFilter for PrefixedFilter<'_, F> {
 }
 
 /// Zero-copy `EnvelopePage` echo/transform service running at `EL0`.
-struct EchoService<G, F> {
+struct Echo<G, F> {
     bootstrap: BootstrapDescriptor,
     gate: G,
     filter: F,
 }
 
-impl<G, F> EchoService<G, F> {
+impl<G, F> Echo<G, F> {
     const fn new(bootstrap: BootstrapDescriptor, gate: G, filter: F) -> Self {
         Self {
             bootstrap,
@@ -134,7 +134,7 @@ impl<G, F> EchoService<G, F> {
     }
 }
 
-impl<G: SyscallGate, F: ByteFilter> EchoService<G, F> {
+impl<G: SyscallGate, F: ByteTransform> Echo<G, F> {
     fn serve_once(mut self) -> ! {
         let received = {
             let mut channel = Channel::new(self.bootstrap.channel, &mut self.gate);
@@ -195,11 +195,11 @@ impl<G: SyscallGate, F: ByteFilter> EchoService<G, F> {
 pub extern "C" fn _start(bootstrap_raw: u64) -> ! {
     let bootstrap = BootstrapDescriptor::decode(bootstrap_raw);
     let gate = SafeGate::new(CountedGate::new(NativeGate::new()));
-    let filter = PrefixedFilter::new(
+    let filter = PrefixedTransform::new(
         b"BADGER-ECHO:",
-        UppercaseFilter::new(TrimmedFilter::new(IdentityFilter)),
+        UppercaseTransform::new(TrimmedTransform::new(IdentityTransform)),
     );
-    EchoService::new(bootstrap, gate, filter).serve_once()
+    Echo::new(bootstrap, gate, filter).serve_once()
 }
 
 #[panic_handler]

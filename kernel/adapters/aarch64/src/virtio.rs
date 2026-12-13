@@ -5,10 +5,9 @@ use badger_core::{Console, Kernel, Scribe, TaggedConsole};
 use badger_dma::CoherentCache;
 use badger_virtio::{
     reg, BlockDevice, BoundedBlock, CountedBlock, CountedNetDevice, IpClass, Ipv4Addr, Ipv6Addr,
-    LinearOffsetTranslator, MmioRegisterBus, NetCap, NetCapDevice, NetDenyReason, NetDevice,
-    NetFault, NetScope, ReadOnlyBlock, SectorId, VirtioBlkMemory, VirtioBlockDriver,
-    VirtioDeviceKind, VirtioMmioTransport, VirtioNetDriver, VirtioNetMemory, ETHERTYPE_IPV4,
-    ETHERTYPE_IPV6, SECTOR_SIZE,
+    LinearOffsetMap, MmioRegisterBus, NetCap, NetCapDevice, NetDenyReason, NetDevice, NetFault,
+    NetScope, ReadOnlyBlock, SectorId, VirtioBlkMemory, VirtioBlock, VirtioDeviceKind,
+    VirtioMmioTransport, VirtioNet, VirtioNetMemory, ETHERTYPE_IPV4, ETHERTYPE_IPV6, SECTOR_SIZE,
 };
 
 use crate::fdt::VirtioBusDevice;
@@ -154,13 +153,13 @@ impl VirtioSelfTest {
     #[inline(never)]
     fn verify(self, console: &mut dyn Console) {
         let bus = FdtVirtioBus::new(self.virtio);
-        let translator = LinearOffsetTranslator::new(KERNEL_VA_OFFSET);
+        let translator = LinearOffsetMap::new(KERNEL_VA_OFFSET);
 
         // 1. Discover and drive real QEMU `virtio-blk-device` over VirtIO MMIO v2 + Split Virtqueue.
         let blk_slot = bus
             .find_slot(VirtioDeviceKind::Block)
             .expect("no VirtIO-Blk MMIO v2 device found on FDT VirtIO bus");
-        let blk_driver = VirtioBlockDriver::initialize(
+        let blk_driver = VirtioBlock::initialize(
             VirtioMmioTransport::new(bus.slot(blk_slot)),
             VIRTIO_BLK_MEM.take(),
             CoherentCache::new(),
@@ -197,7 +196,7 @@ impl VirtioSelfTest {
         let net_slot = bus
             .find_slot(VirtioDeviceKind::Network)
             .expect("no VirtIO-Net MMIO v2 device found on FDT VirtIO bus");
-        let raw_nic = VirtioNetDriver::initialize(
+        let raw_nic = VirtioNet::initialize(
             VirtioMmioTransport::new(bus.slot(net_slot)),
             VIRTIO_NET_MEM.take(),
             CoherentCache::new(),

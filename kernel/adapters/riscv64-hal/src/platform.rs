@@ -6,7 +6,7 @@
 #![forbid(unsafe_code)]
 
 use badger_core::{
-    AsidSupport, Console, ContextBank, EventSource, FkContextBank, HardwareCapabilities,
+    AsidSupport, Console, ContextBank, EventSource, FakeContextBank, HardwareCapabilities,
     HardwareSubstrate, IommuSupport, IrqChip, KernelEvent, KernelIntent, Mmu, PacSupport, Platform,
     PlatformFault, PrioritizedEventSource, Scribe, Timer,
 };
@@ -33,12 +33,12 @@ impl<C: RiscvCpuControl + ?Sized> RiscvCpuControl for &mut C {
 
 /// Deterministic fake [`RiscvCpuControl`] counting `wfi` and IRQ window pulses for host tests.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct FkCpuControl {
+pub struct FakeCpuControl {
     irq_pulses: u64,
     wfi_calls: u64,
 }
 
-impl FkCpuControl {
+impl FakeCpuControl {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn new() -> Self {
@@ -61,7 +61,7 @@ impl FkCpuControl {
     }
 }
 
-impl RiscvCpuControl for FkCpuControl {
+impl RiscvCpuControl for FakeCpuControl {
     fn pulse_irq_window(&mut self) {
         self.irq_pulses = self.irq_pulses.saturating_add(1);
     }
@@ -74,7 +74,7 @@ impl RiscvCpuControl for FkCpuControl {
 /// RISC-V 64 (RV64GC / Sv39 / S-mode) CPU descriptor reporting silicon capabilities and
 /// delegating `wfi` / `SIE` pulses to `C: RiscvCpuControl`.
 #[derive(Clone, Copy, Debug)]
-pub struct Riscv64Cpu<C = FkCpuControl> {
+pub struct Riscv64Cpu<C = FakeCpuControl> {
     control: C,
     asid_bits: u8,
     iommu: IommuSupport,
@@ -138,7 +138,7 @@ impl<C: RiscvCpuControl> Riscv64Cpu<C> {
 
 /// RISC-V 64 hardware [`Platform`] composed over an injected synchronous trap [`EventSource`]
 /// and `badger-core`'s 4-plane [`HardwareSubstrate`] (`Mmu` + `IrqChip` + `Timer` + `ContextBank`).
-pub struct Riscv64Platform<S, M, I, T, C = FkContextBank<16>, K = FkCpuControl> {
+pub struct Riscv64Platform<S, M, I, T, C = FakeContextBank<16>, K = FakeCpuControl> {
     cpu: Riscv64Cpu<K>,
     traps: S,
     substrate: HardwareSubstrate<M, I, T, C>,
@@ -294,22 +294,22 @@ impl<P: Platform> Platform for AuditedPlatform<P> {
 mod tests {
     use super::*;
     use crate::context::{CanonicalContextBank, RiscvContextBank};
-    use crate::mmu::{FkTlbFence, SafeSv39Mmu, Sv39Mmu};
-    use crate::timer::{FkTimebase, RiscvTimer};
+    use crate::mmu::{FakeTlbFence, SafeSv39Mmu, Sv39Mmu};
+    use crate::timer::{FakeTimebase, RiscvTimer};
     use crate::trap::RingTrapQueue;
     use badger_core::{
-        CapSlot, CapTransfer, DomainId, DriverAdmissionPolicy, FkConsole, FkIrqChip, FrameAddress,
-        IpcVerb, PageAccess, SyscallPayload, VirtualPage,
+        CapSlot, CapTransfer, DomainId, DriverAdmissionPolicy, FakeConsole, FakeIrqChip,
+        FrameAddress, IpcVerb, PageAccess, SyscallPayload, VirtualPage,
     };
 
     #[test]
     fn riscv64_platform_runs_with_unmodified_badger_core_substrate_and_audited_decorator() {
         let mmu = SafeSv39Mmu::new(
-            Sv39Mmu::<FkTlbFence, 8, 16>::new(FkTlbFence::new(), 0x8040_0000),
+            Sv39Mmu::<FakeTlbFence, 8, 16>::new(FakeTlbFence::new(), 0x8040_0000),
             7,
         );
-        let irq = FkIrqChip::<8, 8>::new();
-        let timer = RiscvTimer::virt(FkTimebase::new(0));
+        let irq = FakeIrqChip::<8, 8>::new();
+        let timer = RiscvTimer::virt(FakeTimebase::new(0));
         let ctx = CanonicalContextBank::new(RiscvContextBank::<4>::new());
         let substrate = HardwareSubstrate::with_contexts(mmu, irq, timer, ctx);
 
@@ -323,7 +323,7 @@ mod tests {
         assert!(traps.push(KernelEvent::Syscall(syscall)));
 
         let mut platform = AuditedPlatform::new(Riscv64Platform::new(
-            Riscv64Cpu::qemu_virt(FkCpuControl::new()),
+            Riscv64Cpu::qemu_virt(FakeCpuControl::new()),
             traps,
             substrate,
         ));
@@ -334,7 +334,7 @@ mod tests {
             DriverAdmissionPolicy::RequireVerifiedSafeRust
         );
 
-        let mut console = FkConsole::<256>::new();
+        let mut console = FakeConsole::<256>::new();
         platform.announce(&mut console);
         assert!(console.text().unwrap().contains("RV64GC"));
 

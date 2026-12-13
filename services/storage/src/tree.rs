@@ -789,7 +789,7 @@ impl<S: ObjectStore> ContentVault for StoreContentVault<S> {
 }
 
 #[derive(Clone, Copy)]
-struct FakeObject<const OBJ_BYTES: usize> {
+struct StoredObject<const OBJ_BYTES: usize> {
     hash: ContentHash,
     data: [u8; OBJ_BYTES],
     len: usize,
@@ -798,14 +798,15 @@ struct FakeObject<const OBJ_BYTES: usize> {
 }
 
 /// Deterministic zero-heap in-memory fake [`ContentVault`] for Elegant Objects unit tests.
-pub struct FkContentVault<const CAP: usize = 64, const OBJ_BYTES: usize = DEFAULT_TREE_WIRE_BYTES> {
-    objects: [Option<FakeObject<OBJ_BYTES>>; CAP],
+pub struct FakeContentVault<const CAP: usize = 64, const OBJ_BYTES: usize = DEFAULT_TREE_WIRE_BYTES>
+{
+    objects: [Option<StoredObject<OBJ_BYTES>>; CAP],
     commits: u64,
     gc_runs: u32,
     simulated_free_blocks: u64,
 }
 
-impl<const CAP: usize, const OBJ_BYTES: usize> FkContentVault<CAP, OBJ_BYTES> {
+impl<const CAP: usize, const OBJ_BYTES: usize> FakeContentVault<CAP, OBJ_BYTES> {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn new(simulated_free_blocks: u64) -> Self {
@@ -858,7 +859,7 @@ impl<const CAP: usize, const OBJ_BYTES: usize> FkContentVault<CAP, OBJ_BYTES> {
             .ok_or(TreeFault::TreeFull)?;
         let mut buf = [0u8; OBJ_BYTES];
         buf[..data.len()].copy_from_slice(data);
-        *slot = Some(FakeObject {
+        *slot = Some(StoredObject {
             hash,
             data: buf,
             len: data.len(),
@@ -870,13 +871,13 @@ impl<const CAP: usize, const OBJ_BYTES: usize> FkContentVault<CAP, OBJ_BYTES> {
     }
 }
 
-impl<const CAP: usize, const OBJ_BYTES: usize> Default for FkContentVault<CAP, OBJ_BYTES> {
+impl<const CAP: usize, const OBJ_BYTES: usize> Default for FakeContentVault<CAP, OBJ_BYTES> {
     fn default() -> Self {
         Self::new(CAP as u64)
     }
 }
 
-impl<const CAP: usize, const OBJ_BYTES: usize> ContentVault for FkContentVault<CAP, OBJ_BYTES> {
+impl<const CAP: usize, const OBJ_BYTES: usize> ContentVault for FakeContentVault<CAP, OBJ_BYTES> {
     fn put_blob(&mut self, data: &[u8]) -> Result<ContentHash, TreeFault> {
         self.store_bytes(data, false)
     }
@@ -1371,7 +1372,7 @@ impl<V: ContentVault, S: AuditSink<ContentAuditEvent>> ContentVault for AuditedC
 
 #[cfg(test)]
 mod tests {
-    use badger_store::{FkRamDisk, LogStore};
+    use badger_store::{FakeRamDisk, LogStore};
 
     use super::*;
 
@@ -1443,7 +1444,7 @@ mod tests {
 
     #[test]
     fn stacked_content_vault_decorators_cache_enforce_readonly_auto_gc_and_audit() {
-        let disk = FkRamDisk::<128>::new();
+        let disk = FakeRamDisk::<128>::new();
         let store = LogStore::<_, 128, 32, 16, 4>::format(disk, 8).unwrap();
         let vault = StoreContentVault::new(store);
         let cached = CachedTreeVault::<_, 4>::new(vault);

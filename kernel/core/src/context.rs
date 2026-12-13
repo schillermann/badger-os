@@ -106,7 +106,7 @@ impl fmt::Display for TaskBootstrap {
 /// Hardware-inversion contract managing per-domain unprivileged (`EL0`) CPU register contexts.
 ///
 /// Named as a pure domain noun (`ContextBank` without `-er` suffixes) with strictly 4 methods
-/// (`< 5` per *Elegant Objects* §3.1). Concrete banks (`LiveEl0Bank`, [`FkContextBank`]) also
+/// (`< 5` per *Elegant Objects* §3.1). Concrete banks (`LiveEl0Bank`, [`FakeContextBank`]) also
 /// implement [`EventSource`] to resume the selected `EL0` context until its next trap or IRQ.
 pub trait ContextBank {
     /// Initializes a zero-scrubbed user-mode register context seeded from `bootstrap`.
@@ -570,27 +570,27 @@ impl<C: EventSource, const WORDS: usize> EventSource for SafeContextBank<C, WORD
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FkTaskSlot {
+struct FakeTaskSlot {
     bootstrap: TaskBootstrap,
     registers: SyscallPayload,
 }
 
-impl FkTaskSlot {
+impl FakeTaskSlot {
     const PLACEHOLDER: Self = Self {
         bootstrap: TaskBootstrap::from_parts(DomainId::new(1), 0x1000, 0x2000, 0),
         registers: SyscallPayload::new([0; 6], CapTransfer::None),
     };
 }
 
-struct FkSlotTable<const MAX_TASKS: usize> {
-    entries: [FkTaskSlot; MAX_TASKS],
+struct FakeSlotTable<const MAX_TASKS: usize> {
+    entries: [FakeTaskSlot; MAX_TASKS],
     len: usize,
 }
 
-impl<const MAX_TASKS: usize> FkSlotTable<MAX_TASKS> {
+impl<const MAX_TASKS: usize> FakeSlotTable<MAX_TASKS> {
     const fn new() -> Self {
         Self {
-            entries: [FkTaskSlot::PLACEHOLDER; MAX_TASKS],
+            entries: [FakeTaskSlot::PLACEHOLDER; MAX_TASKS],
             len: 0,
         }
     }
@@ -610,7 +610,7 @@ impl<const MAX_TASKS: usize> FkSlotTable<MAX_TASKS> {
         }
         let initial_regs =
             SyscallPayload::new([bootstrap.arg0(), 0, 0, 0, 0, 0], CapTransfer::None);
-        self.entries[self.len] = FkTaskSlot {
+        self.entries[self.len] = FakeTaskSlot {
             bootstrap,
             registers: initial_regs,
         };
@@ -642,12 +642,12 @@ struct ScriptedDomainTrap {
     event: KernelEvent,
 }
 
-struct FkDomainTrapQueue<const CAP: usize> {
+struct FakeDomainTrapQueue<const CAP: usize> {
     items: [ScriptedDomainTrap; CAP],
     len: usize,
 }
 
-impl<const CAP: usize> FkDomainTrapQueue<CAP> {
+impl<const CAP: usize> FakeDomainTrapQueue<CAP> {
     const fn new() -> Self {
         Self {
             items: [ScriptedDomainTrap {
@@ -661,7 +661,7 @@ impl<const CAP: usize> FkDomainTrapQueue<CAP> {
     fn push(&mut self, domain: DomainId, event: KernelEvent) {
         assert!(
             self.len < CAP,
-            "FkContextBank scripted trap queue exhausted"
+            "FakeContextBank scripted trap queue exhausted"
         );
         self.items[self.len] = ScriptedDomainTrap { domain, event };
         self.len += 1;
@@ -689,25 +689,25 @@ impl<const CAP: usize> FkDomainTrapQueue<CAP> {
     }
 }
 
-/// First-class deterministic `no_std` fake [`ContextBank`] (`FkContextBank`) for unit tests
+/// First-class deterministic `no_std` fake [`ContextBank`] (`FakeContextBank`) for unit tests
 /// and hosted simulation (`adapter-linux-sim`).
 ///
 /// Tracks spawned [`TaskBootstrap`] seeds, imbued ABI register frames, and optional per-domain
 /// scripted synchronous traps yielded through [`EventSource`] only while that domain is active.
-pub struct FkContextBank<const MAX_TASKS: usize> {
-    slots: FkSlotTable<MAX_TASKS>,
+pub struct FakeContextBank<const MAX_TASKS: usize> {
+    slots: FakeSlotTable<MAX_TASKS>,
     active: DomainId,
-    traps: FkDomainTrapQueue<32>,
+    traps: FakeDomainTrapQueue<32>,
 }
 
-impl<const MAX_TASKS: usize> FkContextBank<MAX_TASKS> {
+impl<const MAX_TASKS: usize> FakeContextBank<MAX_TASKS> {
     /// Code-free constructor creating an empty fake context bank in [`DomainId::KERNEL`].
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            slots: FkSlotTable::new(),
+            slots: FakeSlotTable::new(),
             active: DomainId::KERNEL,
-            traps: FkDomainTrapQueue::new(),
+            traps: FakeDomainTrapQueue::new(),
         }
     }
 
@@ -731,13 +731,13 @@ impl<const MAX_TASKS: usize> FkContextBank<MAX_TASKS> {
     }
 }
 
-impl<const MAX_TASKS: usize> Default for FkContextBank<MAX_TASKS> {
+impl<const MAX_TASKS: usize> Default for FakeContextBank<MAX_TASKS> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const MAX_TASKS: usize> ContextBank for FkContextBank<MAX_TASKS> {
+impl<const MAX_TASKS: usize> ContextBank for FakeContextBank<MAX_TASKS> {
     fn spawn(&mut self, bootstrap: TaskBootstrap) -> Result<(), ContextFault> {
         self.slots.insert(bootstrap)
     }
@@ -765,7 +765,7 @@ impl<const MAX_TASKS: usize> ContextBank for FkContextBank<MAX_TASKS> {
     }
 }
 
-impl<const MAX_TASKS: usize> EventSource for FkContextBank<MAX_TASKS> {
+impl<const MAX_TASKS: usize> EventSource for FakeContextBank<MAX_TASKS> {
     fn poll_event(&mut self) -> Option<KernelEvent> {
         if self.active == DomainId::KERNEL || self.slots.slot_of(self.active).is_none() {
             return None;
@@ -777,7 +777,7 @@ impl<const MAX_TASKS: usize> EventSource for FkContextBank<MAX_TASKS> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::console::FkConsole;
+    use crate::console::FakeConsole;
     use crate::domain::CapSlot;
 
     #[test]
@@ -809,8 +809,8 @@ mod tests {
 
     #[test]
     fn safe_counted_and_traced_context_bank_decorators_enforce_lifecycle_and_elision() {
-        let mut raw = FkContextBank::<4>::new();
-        let mut log = FkConsole::<512>::new();
+        let mut raw = FakeContextBank::<4>::new();
+        let mut log = FakeConsole::<512>::new();
         let mut switches = 0;
 
         let dom1 = DomainId::new(1);

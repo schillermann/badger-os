@@ -5,7 +5,7 @@
 //! - [`RpiModel`] & [`BoardProfile`] encapsulate per-generation MMIO apertures, pull-resistor
 //!   register styles, VideoCore DMA bus aliases, and IOMMU availability.
 //! - [`BusAddressMap`] translates CPU physical addresses into DMA/VideoCore bus addresses with
-//!   composable decorators ([`BoundedBusMap`], [`CountedBusMap`]) and fail-fast [`FkBusMap`].
+//!   composable decorators ([`BoundedBusMap`], [`CountedBusMap`]) and fail-fast [`FakeBusMap`].
 
 use core::cell::Cell;
 use core::fmt;
@@ -473,11 +473,11 @@ impl<M: BusAddressMap> BusAddressMap for CountedBusMap<M> {
 
 /// First-class fake [`BusAddressMap`] shipped alongside the contract for deterministic tests.
 #[derive(Clone, Copy, Debug)]
-pub struct FkBusMap {
+pub struct FakeBusMap {
     outcome: Result<BusAddress, BusMapFault>,
 }
 
-impl FkBusMap {
+impl FakeBusMap {
     /// Primary code-free constructor binding a scripted `outcome`.
     #[must_use]
     pub const fn with_outcome(outcome: Result<BusAddress, BusMapFault>) -> Self {
@@ -497,7 +497,7 @@ impl FkBusMap {
     }
 }
 
-impl BusAddressMap for FkBusMap {
+impl BusAddressMap for FakeBusMap {
     fn to_bus_addr(&self, _phys: u64, _alignment: u64) -> Result<BusAddress, BusMapFault> {
         self.outcome
     }
@@ -586,7 +586,7 @@ mod tests {
             BusAddress::new(0x1_0000_0000)
         );
         assert_eq!(
-            FkBusMap::failing().to_bus_addr(0, 16),
+            FakeBusMap::failing().to_bus_addr(0, 16),
             Err(BusMapFault::SimulatedFailure)
         );
     }

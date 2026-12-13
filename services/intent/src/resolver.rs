@@ -1,9 +1,9 @@
-//! Polymorphic [`IntentResolver`] contract and composable Elegant Objects decorators:
-//! - [`OpenTaskSwitchResolver`]: surfaces already-open tasks (`Switch to: …`) at the top of
+//! Polymorphic [`IntentLookup`] contract and composable Elegant Objects decorators:
+//! - [`OpenTaskLookup`]: surfaces already-open tasks (`Switch to: …`) at the top of
 //!   suggestions whenever the query matches an active task title.
-//! - [`ManifestIntentResolver`]: merges declarative app intents and seed phrases (loaded from
+//! - [`ManifestLookup`]: merges declarative app intents and seed phrases (loaded from
 //!   `bundle/intent.manifest`) into live type-ahead suggestions.
-//! - [`OfflineOnlyResolver`]: enforces strict air-gapped operation by stripping
+//! - [`OfflineOnlyLookup`]: enforces strict air-gapped operation by stripping
 //!   [`IntentKind::WebSearch`] proposals.
 
 use core::fmt::{self, Write as _};
@@ -14,8 +14,8 @@ use badger_storage::{
 
 use crate::web::FixedStr;
 use crate::{
-    match_weight, score_to_confidence, tokenize_query, IntentEngine, IntentKind,
-    CONFIDENCE_THRESHOLD, MAX_SUGGESTIONS, MAX_TOKEN_BYTES,
+    match_weight, score_to_confidence, tokenize_query, IntentKind, Intents, CONFIDENCE_THRESHOLD,
+    MAX_SUGGESTIONS, MAX_TOKEN_BYTES,
 };
 
 /// Maximum UTF-8 byte length of an open task title or manifest app label.
@@ -27,10 +27,10 @@ pub const MAX_PROPOSAL_LABEL_BYTES: usize = 64;
 /// Maximum seed phrases per [`ManifestIntentEntry`].
 pub const MAX_ENTRY_SEEDS: usize = 8;
 
-/// Default maximum open tasks tracked by [`OpenTaskSwitchResolver`].
+/// Default maximum open tasks tracked by [`OpenTaskLookup`].
 pub const DEFAULT_MAX_OPEN_TASKS: usize = 16;
 
-/// Default maximum manifest entries tracked by [`ManifestIntentResolver`].
+/// Default maximum manifest entries tracked by [`ManifestLookup`].
 pub const DEFAULT_MAX_MANIFEST_ENTRIES: usize = 16;
 
 /// Minimum score required for an open task title match to surface at the top of suggestions.
@@ -292,7 +292,7 @@ impl ManifestIntentEntry {
     }
 }
 
-/// Action proposed by an [`IntentResolver`] for a user query.
+/// Action proposed by an [`IntentLookup`] for a user query.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResolvedAction {
     /// Execute a core built-in [`IntentKind`].
@@ -351,17 +351,17 @@ impl ResolvedAction {
         match self {
             Self::BuiltIn(kind) => FixedStr::from_str_truncating(kind.label()),
             Self::SwitchTask { title, .. } => {
-                let mut writer = FixedWriter::<MAX_PROPOSAL_LABEL_BYTES>::new();
+                let mut writer = FixedOutput::<MAX_PROPOSAL_LABEL_BYTES>::new();
                 let _ = write!(writer, "Switch to: {}", title.as_str());
                 writer.finish()
             }
             Self::LaunchApp { label, .. } => {
-                let mut writer = FixedWriter::<MAX_PROPOSAL_LABEL_BYTES>::new();
+                let mut writer = FixedOutput::<MAX_PROPOSAL_LABEL_BYTES>::new();
                 let _ = write!(writer, "Launch: {}", label.as_str());
                 writer.finish()
             }
             Self::OpenContent { title, .. } => {
-                let mut writer = FixedWriter::<MAX_PROPOSAL_LABEL_BYTES>::new();
+                let mut writer = FixedOutput::<MAX_PROPOSAL_LABEL_BYTES>::new();
                 let _ = write!(writer, "Open: {}", title.as_str());
                 writer.finish()
             }
@@ -370,7 +370,7 @@ impl ResolvedAction {
     }
 }
 
-/// Single ranked proposal returned by an [`IntentResolver`].
+/// Single ranked proposal returned by an [`IntentLookup`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RankedProposal {
     action: ResolvedAction,
@@ -486,18 +486,18 @@ impl ProposalList {
 }
 
 /// Polymorphic contract resolving a user's free-text query into ranked [`ProposalList`] actions.
-pub trait IntentResolver {
+pub trait IntentLookup {
     /// Ranks proposals for `query`.
     fn resolve(&self, query: &str) -> ProposalList;
 }
 
-impl<R: IntentResolver + ?Sized> IntentResolver for &R {
+impl<R: IntentLookup + ?Sized> IntentLookup for &R {
     fn resolve(&self, query: &str) -> ProposalList {
         (**self).resolve(query)
     }
 }
 
-impl IntentResolver for IntentEngine {
+impl IntentLookup for Intents {
     fn resolve(&self, query: &str) -> ProposalList {
         let mut out = ProposalList::empty();
         for suggestion in self.rank(query).iter() {
@@ -511,15 +511,15 @@ impl IntentResolver for IntentEngine {
     }
 }
 
-/// [`IntentResolver`] decorator surfacing matching already-open tasks (`Switch to: …`) at the
+/// [`IntentLookup`] decorator surfacing matching already-open tasks (`Switch to: …`) at the
 /// top of suggestions whenever the query matches an active task title.
-pub struct OpenTaskSwitchResolver<R, const MAX_TASKS: usize = DEFAULT_MAX_OPEN_TASKS> {
+pub struct OpenTaskLookup<R, const MAX_TASKS: usize = DEFAULT_MAX_OPEN_TASKS> {
     origin: R,
     tasks: [Option<OpenTaskRef>; MAX_TASKS],
     len: usize,
 }
 
-impl<R, const MAX_TASKS: usize> OpenTaskSwitchResolver<R, MAX_TASKS> {
+impl<R, const MAX_TASKS: usize> OpenTaskLookup<R, MAX_TASKS> {
     /// Code-free primary constructor starting with an empty open-task snapshot.
     #[must_use]
     pub const fn new(origin: R) -> Self {
@@ -552,16 +552,14 @@ impl<R, const MAX_TASKS: usize> OpenTaskSwitchResolver<R, MAX_TASKS> {
         true
     }
 
-    /// Borrows the wrapped [`IntentResolver`].
+    /// Borrows the wrapped [`IntentLookup`].
     #[must_use]
     pub const fn origin(&self) -> &R {
         &self.origin
     }
 }
 
-impl<R: IntentResolver, const MAX_TASKS: usize> IntentResolver
-    for OpenTaskSwitchResolver<R, MAX_TASKS>
-{
+impl<R: IntentLookup, const MAX_TASKS: usize> IntentLookup for OpenTaskLookup<R, MAX_TASKS> {
     fn resolve(&self, query: &str) -> ProposalList {
         let trimmed = query.trim();
         let base = self.origin.resolve(query);
@@ -613,15 +611,15 @@ impl<R: IntentResolver, const MAX_TASKS: usize> IntentResolver
     }
 }
 
-/// [`IntentResolver`] decorator merging declarative [`ManifestIntentEntry`] app intents and
+/// [`IntentLookup`] decorator merging declarative [`ManifestIntentEntry`] app intents and
 /// seed phrases into live suggestions.
-pub struct ManifestIntentResolver<R, const MAX_ENTRIES: usize = DEFAULT_MAX_MANIFEST_ENTRIES> {
+pub struct ManifestLookup<R, const MAX_ENTRIES: usize = DEFAULT_MAX_MANIFEST_ENTRIES> {
     origin: R,
     entries: [Option<ManifestIntentEntry>; MAX_ENTRIES],
     len: usize,
 }
 
-impl<R, const MAX_ENTRIES: usize> ManifestIntentResolver<R, MAX_ENTRIES> {
+impl<R, const MAX_ENTRIES: usize> ManifestLookup<R, MAX_ENTRIES> {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn new(origin: R) -> Self {
@@ -654,16 +652,14 @@ impl<R, const MAX_ENTRIES: usize> ManifestIntentResolver<R, MAX_ENTRIES> {
         true
     }
 
-    /// Borrows the wrapped [`IntentResolver`].
+    /// Borrows the wrapped [`IntentLookup`].
     #[must_use]
     pub const fn origin(&self) -> &R {
         &self.origin
     }
 }
 
-impl<R: IntentResolver, const MAX_ENTRIES: usize> IntentResolver
-    for ManifestIntentResolver<R, MAX_ENTRIES>
-{
+impl<R: IntentLookup, const MAX_ENTRIES: usize> IntentLookup for ManifestLookup<R, MAX_ENTRIES> {
     fn resolve(&self, query: &str) -> ProposalList {
         let trimmed = query.trim();
         let base = self.origin.resolve(query);
@@ -700,22 +696,22 @@ impl<R: IntentResolver, const MAX_ENTRIES: usize> IntentResolver
     }
 }
 
-/// [`IntentResolver`] decorator surfacing content-addressed objects (notes, sheets, photos,
+/// [`IntentLookup`] decorator surfacing content-addressed objects (notes, sheets, photos,
 /// Git projects) indexed by title and tags in [`ContentCatalog`] — zero folder paths (ADR-002).
 #[derive(Debug)]
-pub struct ContentSearchResolver<'a, R, const MAX_RECORDS: usize = DEFAULT_MAX_CATALOG_RECORDS> {
+pub struct ContentSearchLookup<'a, R, const MAX_RECORDS: usize = DEFAULT_MAX_CATALOG_RECORDS> {
     origin: R,
     catalog: &'a ContentCatalog<MAX_RECORDS>,
 }
 
-impl<'a, R, const MAX_RECORDS: usize> ContentSearchResolver<'a, R, MAX_RECORDS> {
+impl<'a, R, const MAX_RECORDS: usize> ContentSearchLookup<'a, R, MAX_RECORDS> {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn new(origin: R, catalog: &'a ContentCatalog<MAX_RECORDS>) -> Self {
         Self { origin, catalog }
     }
 
-    /// Borrows the wrapped [`IntentResolver`].
+    /// Borrows the wrapped [`IntentLookup`].
     #[must_use]
     pub const fn origin(&self) -> &R {
         &self.origin
@@ -728,8 +724,8 @@ impl<'a, R, const MAX_RECORDS: usize> ContentSearchResolver<'a, R, MAX_RECORDS> 
     }
 }
 
-impl<R: IntentResolver, const MAX_RECORDS: usize> IntentResolver
-    for ContentSearchResolver<'_, R, MAX_RECORDS>
+impl<R: IntentLookup, const MAX_RECORDS: usize> IntentLookup
+    for ContentSearchLookup<'_, R, MAX_RECORDS>
 {
     fn resolve(&self, query: &str) -> ProposalList {
         let trimmed = query.trim();
@@ -845,28 +841,28 @@ fn score_content_record(record: &ContentRecord, query_tokens: &crate::TokenList)
     evidence.saturating_add(coverage)
 }
 
-/// [`IntentResolver`] decorator enforcing strict air-gapped / `Offline` policy by filtering
+/// [`IntentLookup`] decorator enforcing strict air-gapped / `Offline` policy by filtering
 /// out [`IntentKind::WebSearch`] proposals.
 #[derive(Debug)]
-pub struct OfflineOnlyResolver<R> {
+pub struct OfflineOnlyLookup<R> {
     origin: R,
 }
 
-impl<R> OfflineOnlyResolver<R> {
+impl<R> OfflineOnlyLookup<R> {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn new(origin: R) -> Self {
         Self { origin }
     }
 
-    /// Borrows the wrapped [`IntentResolver`].
+    /// Borrows the wrapped [`IntentLookup`].
     #[must_use]
     pub const fn origin(&self) -> &R {
         &self.origin
     }
 }
 
-impl<R: IntentResolver> IntentResolver for OfflineOnlyResolver<R> {
+impl<R: IntentLookup> IntentLookup for OfflineOnlyLookup<R> {
     fn resolve(&self, query: &str) -> ProposalList {
         let mut out = ProposalList::empty();
         for item in self.origin.resolve(query).iter() {
@@ -967,12 +963,12 @@ fn sort_proposals_desc(items: &mut [Option<RankedProposal>]) {
     }
 }
 
-struct FixedWriter<const N: usize> {
+struct FixedOutput<const N: usize> {
     buf: [u8; N],
     len: usize,
 }
 
-impl<const N: usize> FixedWriter<N> {
+impl<const N: usize> FixedOutput<N> {
     const fn new() -> Self {
         Self {
             buf: [0; N],
@@ -986,7 +982,7 @@ impl<const N: usize> FixedWriter<N> {
     }
 }
 
-impl<const N: usize> fmt::Write for FixedWriter<N> {
+impl<const N: usize> fmt::Write for FixedOutput<N> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         for ch in s.chars() {
             let mut tmp = [0u8; 4];
@@ -1001,14 +997,14 @@ impl<const N: usize> fmt::Write for FixedWriter<N> {
     }
 }
 
-/// [`IntentResolver`] decorator surfacing trivial one-shot [`QuickAction`]s (ADR-005
+/// [`IntentLookup`] decorator surfacing trivial one-shot [`QuickAction`]s (ADR-005
 /// focus-preservation exception: dark mode, volume, brightness) when the query matches them.
 #[derive(Clone, Copy, Debug)]
-pub struct QuickActionResolver<R> {
+pub struct QuickActionLookup<R> {
     origin: R,
 }
 
-impl<R> QuickActionResolver<R> {
+impl<R> QuickActionLookup<R> {
     /// Code-free primary constructor wrapping `origin`.
     #[must_use]
     pub const fn new(origin: R) -> Self {
@@ -1022,7 +1018,7 @@ impl<R> QuickActionResolver<R> {
     }
 }
 
-impl<R: IntentResolver> IntentResolver for QuickActionResolver<R> {
+impl<R: IntentLookup> IntentLookup for QuickActionLookup<R> {
     fn resolve(&self, query: &str) -> ProposalList {
         let base = self.origin.resolve(query);
         let tokens = tokenize_query(query);
@@ -1090,8 +1086,8 @@ mod tests {
 
     #[test]
     fn open_task_switch_decorator_surfaces_matching_tasks_at_rank_one() {
-        let engine = IntentEngine::new();
-        let mut resolver = OpenTaskSwitchResolver::<_, 8>::new(&engine);
+        let engine = Intents::new();
+        let mut resolver = OpenTaskLookup::<_, 8>::new(&engine);
         resolver.add_task(OpenTaskRef::new(1, "Build Badger OS", false));
         resolver.add_task(OpenTaskRef::new(2, "Backup Photos", false));
         resolver.add_task(OpenTaskRef::new(3, "Sync Server", true));
@@ -1122,8 +1118,8 @@ mod tests {
 
     #[test]
     fn stacked_manifest_open_task_and_offline_decorators_compose_cleanly() {
-        let engine = IntentEngine::new();
-        let mut manifest_res = ManifestIntentResolver::<_, 4>::new(&engine);
+        let engine = Intents::new();
+        let mut manifest_res = ManifestLookup::<_, 4>::new(&engine);
         manifest_res.register(ManifestIntentEntry::new(
             77,
             IntentKind::SpreadsheetCreate,
@@ -1131,10 +1127,10 @@ mod tests {
             &["buchhaltung", "umsatz", "bilanz"],
         ));
 
-        let mut with_tasks = OpenTaskSwitchResolver::<_, 4>::new(manifest_res);
+        let mut with_tasks = OpenTaskLookup::<_, 4>::new(manifest_res);
         with_tasks.add_task(OpenTaskRef::new(5, "Export Report", true));
 
-        let offline = OfflineOnlyResolver::new(with_tasks);
+        let offline = OfflineOnlyLookup::new(with_tasks);
 
         // 1. Declarative manifest seed resolves to LaunchApp(77)
         let app_hit = offline.resolve("buchhaltung");
@@ -1154,7 +1150,7 @@ mod tests {
             ResolvedAction::SwitchTask { task_id: 5, .. }
         ));
 
-        // 3. OfflineOnlyResolver strips WebSearch completely
+        // 3. OfflineOnlyLookup strips WebSearch completely
         let web_query = offline.resolve("Rezept Pfannkuchen");
         assert!(web_query.iter().all(|p| !p.is_web()));
     }
@@ -1163,7 +1159,7 @@ mod tests {
     fn content_search_resolver_discovers_objects_by_tag_or_title_without_folders() {
         use badger_storage::{ContentHash, ContentKind, ContentRecord, ContentTag, ContentTitle};
 
-        let engine = IntentEngine::new();
+        let engine = Intents::new();
         let mut catalog = ContentCatalog::<8>::empty();
         let sheet_hash = ContentHash::of(b"steuer-2026");
         let repo_hash = ContentHash::of(b"badger-os-tree");
@@ -1193,7 +1189,7 @@ mod tests {
             )
             .unwrap();
 
-        let resolver = ContentSearchResolver::new(&engine, &catalog);
+        let resolver = ContentSearchLookup::new(&engine, &catalog);
 
         // Tag-based discovery ("finanzen") without knowing any folder path
         let by_tag = resolver.resolve("finanzen");

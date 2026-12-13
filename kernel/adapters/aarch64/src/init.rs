@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
 use badger_core::{
-    AsidSupport, BoardInventory, BootLauncher, BootManifest, CapGrantSpec, ChannelRights, Console,
-    ContiguousFramePool, DeviceKind, EndpointId, FkPlatform, FrameAddress, FrameSpan,
+    AsidSupport, BoardInventory, BootManifest, BootSequence, CapGrantSpec, ChannelRights, Console,
+    ContiguousFramePool, DeviceKind, EndpointId, FakePlatform, FrameAddress, FrameSpan,
     HardwareCapabilities, InitFault, IommuSupport, Kernel, OwnedPageSpace, PacSupport,
     ProcessMemoryOp, ProcessMemoryOutcome, ProcessSpace, ProcessTable, RootAuthority,
     RoundRobinSchedule, SafeRootAuthority, Scribe, ServiceLabel, ServiceManifest,
@@ -85,10 +85,10 @@ impl<K> VerifiedInit<K> {
             8,
             16,
         >::new(RoundRobinSchedule::<8>::new(), pages);
-        let mut platform = FkPlatform::<8, 64>::new("aarch64-init-probe", "EL1", caps);
+        let mut platform = FakePlatform::<8, 64>::new("aarch64-init-probe", "EL1", caps);
 
         let authority = SafeRootAuthority::new(4, TableRootAuthority::<4>::new(inventory, caps));
-        let mut launcher = BootLauncher::new(authority);
+        let mut launcher = BootSequence::new(authority);
         let receipts = launcher
             .launch(&bundle, &mut processes, &mut platform)
             .expect("root authority failed to launch boot manifest");

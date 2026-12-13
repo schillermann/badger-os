@@ -89,7 +89,7 @@ pub enum FrameFault {
 
 /// Physical 4 KiB frame supply contract (*Elegant Objects* domain noun rather than `-er`).
 ///
-/// Implementations ([`ContiguousFramePool`], [`FkFramePool`]) compose cleanly with
+/// Implementations ([`ContiguousFramePool`], [`FakeFramePool`]) compose cleanly with
 /// zero-cost decorators ([`QuotaFramePool`], [`ReservedFramePool`],
 /// [`QuarantinedFramePool`], [`TracedFramePool`]).
 pub trait FramePool {
@@ -416,24 +416,24 @@ impl<P: FramePool, C: Console> FramePool for TracedFramePool<P, C> {
     }
 }
 
-/// Entry tracked inside [`FkFramePool`].
+/// Entry tracked inside [`FakeFramePool`].
 #[derive(Clone, Copy)]
-struct FkFrameSlot {
+struct FakeFrameSlot {
     frame: FrameAddress,
     claimed: bool,
 }
 
-/// First-class fake [`FramePool`] (`FkFramePool`) for deterministic `no_std` unit tests.
-pub struct FkFramePool<const CAP: usize> {
-    slots: [FkFrameSlot; CAP],
+/// First-class fake [`FramePool`] (`FakeFramePool`) for deterministic `no_std` unit tests.
+pub struct FakeFramePool<const CAP: usize> {
+    slots: [FakeFrameSlot; CAP],
     seeded: usize,
 }
 
-impl<const CAP: usize> FkFramePool<CAP> {
+impl<const CAP: usize> FakeFramePool<CAP> {
     /// Code-free constructor creating an empty fake pool with capacity `CAP`.
     pub const fn new() -> Self {
         Self {
-            slots: [FkFrameSlot {
+            slots: [FakeFrameSlot {
                 frame: FrameAddress::from_frame_index(0),
                 claimed: false,
             }; CAP],
@@ -445,7 +445,7 @@ impl<const CAP: usize> FkFramePool<CAP> {
     pub fn seed_span(&mut self, span: FrameSpan) {
         assert!(
             self.seeded.saturating_add(span.count()) <= CAP,
-            "FkFramePool capacity exhausted by seeded FrameSpan"
+            "FakeFramePool capacity exhausted by seeded FrameSpan"
         );
         for idx in 0..span.count() {
             self.seed(span.frame_at(idx).expect("valid frame offset"));
@@ -454,12 +454,12 @@ impl<const CAP: usize> FkFramePool<CAP> {
 
     /// Registers an unclaimed [`FrameAddress`] into the fake pool (failing fast on overflow/duplicate).
     pub fn seed(&mut self, frame: FrameAddress) {
-        assert!(self.seeded < CAP, "FkFramePool seed capacity exhausted");
+        assert!(self.seeded < CAP, "FakeFramePool seed capacity exhausted");
         assert!(
             !self.slots[..self.seeded].iter().any(|s| s.frame == frame),
-            "duplicate frame seeded into FkFramePool"
+            "duplicate frame seeded into FakeFramePool"
         );
-        self.slots[self.seeded] = FkFrameSlot {
+        self.slots[self.seeded] = FakeFrameSlot {
             frame,
             claimed: false,
         };
@@ -475,13 +475,13 @@ impl<const CAP: usize> FkFramePool<CAP> {
     }
 }
 
-impl<const CAP: usize> Default for FkFramePool<CAP> {
+impl<const CAP: usize> Default for FakeFramePool<CAP> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const CAP: usize> FramePool for FkFramePool<CAP> {
+impl<const CAP: usize> FramePool for FakeFramePool<CAP> {
     fn acquire(&mut self) -> Result<FrameAddress, FrameFault> {
         let slot = self.slots[..self.seeded]
             .iter_mut()
@@ -507,7 +507,7 @@ impl<const CAP: usize> FramePool for FkFramePool<CAP> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::console::FkConsole;
+    use crate::console::FakeConsole;
 
     #[test]
     fn contiguous_frame_pool_acquires_releases_and_rejects_double_release() {
@@ -540,7 +540,7 @@ mod tests {
         let raw = ContiguousFramePool::<1>::new(FrameSpan::new(base, 8));
         // Reserve first 2 frames (0x8000_0000 and 0x8000_1000) for kernel image:
         let reserved = FrameSpan::new(base, 2);
-        let mut log = FkConsole::<512>::new();
+        let mut log = FakeConsole::<512>::new();
 
         let mut pool = QuarantinedFramePool::<_, 4>::new(QuotaFramePool::new(
             2,

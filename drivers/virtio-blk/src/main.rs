@@ -13,8 +13,8 @@ use badger_abi::{
 };
 use badger_dma::CoherentCache;
 use badger_virtio::{
-    reg, BlockDevice, IdentityTranslator, MmioRegisterBus, SectorId, VirtioBlkMemory,
-    VirtioBlockDriver, VirtioMmioTransport, SECTOR_SIZE,
+    reg, BlockDevice, IdentityMap, MmioRegisterBus, SectorId, VirtioBlkMemory, VirtioBlock,
+    VirtioMmioTransport, SECTOR_SIZE,
 };
 
 const OP_BLK_INFO: u64 = 0x0004_0001;
@@ -132,12 +132,12 @@ impl MmioRegisterBus for MappedVirtioBus {
 }
 
 /// Isolated `EL0` VirtIO Block driver service confined to `MmioCap`, `IrqCap`, and `ChannelCap`.
-struct VirtioBlkService<G> {
+struct VirtioBlk<G> {
     desc: DriverDescriptor,
     gate: G,
 }
 
-impl<G: SyscallGate> VirtioBlkService<G> {
+impl<G: SyscallGate> VirtioBlk<G> {
     const fn new(desc: DriverDescriptor, gate: G) -> Self {
         Self { desc, gate }
     }
@@ -157,11 +157,11 @@ impl<G: SyscallGate> VirtioBlkService<G> {
 
         let transport =
             VirtioMmioTransport::new(MappedVirtioBus::new(mapped_mmio, self.desc.slot_offset));
-        let mut blk = VirtioBlockDriver::initialize(
+        let mut blk = VirtioBlock::initialize(
             transport,
             BLK_DMA_MEMORY.take(),
             CoherentCache::new(),
-            IdentityTranslator::new(),
+            IdentityMap::new(),
         )
         .expect("virtio-blk initialization failed");
 
@@ -238,7 +238,7 @@ impl<G: SyscallGate> VirtioBlkService<G> {
 pub extern "C" fn _start(arg0: u64) -> ! {
     let desc = DriverDescriptor::decode(arg0);
     let gate = SafeGate::new(NativeGate::new());
-    VirtioBlkService::new(desc, gate).run()
+    VirtioBlk::new(desc, gate).run()
 }
 
 #[panic_handler]

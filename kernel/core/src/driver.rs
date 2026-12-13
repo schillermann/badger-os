@@ -65,7 +65,7 @@ impl Default for PurgedIrqs {
     }
 }
 
-/// Cohesive routing command submitted to [`IrqRouter::handle`].
+/// Cohesive routing command submitted to [`IrqLines::handle`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IrqOrder {
     /// Driver `domain` invoked `IpcVerb::IrqWait` on its bound `irq`.
@@ -88,7 +88,7 @@ impl fmt::Display for IrqOrder {
     }
 }
 
-/// Action directive returned by [`IrqRouter::handle`] (*Tell, Don't Ask*).
+/// Action directive returned by [`IrqLines::handle`] (*Tell, Don't Ask*).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IrqDirective {
     /// A hardware IRQ was already latched while the driver ran; imbue `irq` without blocking.
@@ -105,7 +105,7 @@ pub enum IrqDirective {
     Unbound { irq: IrqLine },
 }
 
-/// Failure reason returned by [`IrqRouter`] or [`DriverPortal`] operations.
+/// Failure reason returned by [`IrqLines`] or [`DriverPortal`] operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IrqRouteFault {
     /// Fixed-capacity router table has no free binding slots remaining.
@@ -120,11 +120,11 @@ pub enum IrqRouteFault {
     AckRequired,
     /// Driver invoked `IrqAck` when no delivered IRQ was awaiting acknowledgement.
     NotAwaitingAck,
-    /// Requested [`IrqLine`] exceeds [`BoundedIrqRouter`]'s configured ceiling.
+    /// Requested [`IrqLine`] exceeds [`BoundedIrqLines`]'s configured ceiling.
     LineOutOfRange,
-    /// Router has been frozen by [`SealedIrqRouter`].
+    /// Router has been frozen by [`SealedIrqLines`].
     RouterSealed,
-    /// Active IRQ binding count reached [`CappedIrqRouter`]'s ceiling.
+    /// Active IRQ binding count reached [`CappedIrqLines`]'s ceiling.
     QuotaExceeded,
     /// Underlying [`ProcessSpace`] rejected the capability or memory operation.
     Process(ProcessFault),
@@ -135,9 +135,9 @@ pub enum IrqRouteFault {
 /// Hardware-blind user-space interrupt routing contract (`docs/ARCHITECTURE.md` §3.4 & §6.1).
 ///
 /// Contains strictly 4 methods (`< 5` per *Elegant Objects* §3.1) and composes with
-/// [`BoundedIrqRouter`], [`CappedIrqRouter`], [`SealedIrqRouter`], [`CountedIrqRouter`],
-/// [`TracedIrqRouter`], and [`SafeIrqRouter`].
-pub trait IrqRouter {
+/// [`BoundedIrqLines`], [`CappedIrqLines`], [`SealedIrqLines`], [`CountedIrqLines`],
+/// [`TracedIrqLines`], and [`SafeIrqLines`].
+pub trait IrqLines {
     /// Exclusively binds hardware `irq` to user-space driver `domain`.
     fn bind(&mut self, domain: DomainId, irq: IrqLine) -> Result<(), IrqRouteFault>;
 
@@ -151,7 +151,7 @@ pub trait IrqRouter {
     fn purge_domain(&mut self, domain: DomainId) -> PurgedIrqs;
 }
 
-impl<R: IrqRouter + ?Sized> IrqRouter for &mut R {
+impl<R: IrqLines + ?Sized> IrqLines for &mut R {
     fn bind(&mut self, domain: DomainId, irq: IrqLine) -> Result<(), IrqRouteFault> {
         (**self).bind(domain, irq)
     }
@@ -195,13 +195,13 @@ impl IrqBinding {
     }
 }
 
-/// Concrete fixed-capacity `no_std` [`IrqRouter`] enforcing exclusive per-line driver ownership
+/// Concrete fixed-capacity `no_std` [`IrqLines`] enforcing exclusive per-line driver ownership
 /// and storm-free mask-on-assert / unmask-on-ack level-triggered delivery discipline.
-pub struct TableIrqRouter<const MAX_LINES: usize> {
+pub struct TableIrqLines<const MAX_LINES: usize> {
     slots: [Option<IrqBinding>; MAX_LINES],
 }
 
-impl<const MAX_LINES: usize> TableIrqRouter<MAX_LINES> {
+impl<const MAX_LINES: usize> TableIrqLines<MAX_LINES> {
     /// Primary code-free constructor creating an empty IRQ router table.
     #[must_use]
     pub const fn new() -> Self {
@@ -217,13 +217,13 @@ impl<const MAX_LINES: usize> TableIrqRouter<MAX_LINES> {
     }
 }
 
-impl<const MAX_LINES: usize> Default for TableIrqRouter<MAX_LINES> {
+impl<const MAX_LINES: usize> Default for TableIrqLines<MAX_LINES> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const MAX_LINES: usize> IrqRouter for TableIrqRouter<MAX_LINES> {
+impl<const MAX_LINES: usize> IrqLines for TableIrqLines<MAX_LINES> {
     fn bind(&mut self, domain: DomainId, irq: IrqLine) -> Result<(), IrqRouteFault> {
         if domain == DomainId::KERNEL {
             return Err(IrqRouteFault::NotOwner);
@@ -318,12 +318,12 @@ impl<const MAX_LINES: usize> IrqRouter for TableIrqRouter<MAX_LINES> {
 }
 
 /// Decorator rejecting any [`IrqLine`] with `irq.raw() >= max_line` before touching `origin`.
-pub struct BoundedIrqRouter<R> {
+pub struct BoundedIrqLines<R> {
     max_line: u32,
     origin: R,
 }
 
-impl<R> BoundedIrqRouter<R> {
+impl<R> BoundedIrqLines<R> {
     /// Primary code-free constructor enforcing `irq.raw() < max_line` around `origin`.
     #[must_use]
     pub const fn new(max_line: u32, origin: R) -> Self {
@@ -339,7 +339,7 @@ impl<R> BoundedIrqRouter<R> {
     }
 }
 
-impl<R: IrqRouter> IrqRouter for BoundedIrqRouter<R> {
+impl<R: IrqLines> IrqLines for BoundedIrqLines<R> {
     fn bind(&mut self, domain: DomainId, irq: IrqLine) -> Result<(), IrqRouteFault> {
         self.check_line(irq)?;
         self.origin.bind(domain, irq)
@@ -366,13 +366,13 @@ impl<R: IrqRouter> IrqRouter for BoundedIrqRouter<R> {
 }
 
 /// Decorator capping the maximum number of simultaneously bound user-space IRQ lines.
-pub struct CappedIrqRouter<R> {
+pub struct CappedIrqLines<R> {
     max_bound: u16,
     bound: u16,
     origin: R,
 }
 
-impl<R> CappedIrqRouter<R> {
+impl<R> CappedIrqLines<R> {
     const fn from_parts(max_bound: u16, bound: u16, origin: R) -> Self {
         Self {
             max_bound,
@@ -388,7 +388,7 @@ impl<R> CappedIrqRouter<R> {
     }
 }
 
-impl<R: IrqRouter> IrqRouter for CappedIrqRouter<R> {
+impl<R: IrqLines> IrqLines for CappedIrqLines<R> {
     fn bind(&mut self, domain: DomainId, irq: IrqLine) -> Result<(), IrqRouteFault> {
         if self.bound >= self.max_bound {
             return Err(IrqRouteFault::QuotaExceeded);
@@ -417,12 +417,12 @@ impl<R: IrqRouter> IrqRouter for CappedIrqRouter<R> {
 }
 
 /// Decorator freezing new IRQ driver bindings once [`Self::seal`] is invoked after boot.
-pub struct SealedIrqRouter<R> {
+pub struct SealedIrqLines<R> {
     sealed: bool,
     origin: R,
 }
 
-impl<R> SealedIrqRouter<R> {
+impl<R> SealedIrqLines<R> {
     const fn from_parts(sealed: bool, origin: R) -> Self {
         Self { sealed, origin }
     }
@@ -433,13 +433,13 @@ impl<R> SealedIrqRouter<R> {
         Self::from_parts(false, origin)
     }
 
-    /// Permanently freezes future [`IrqRouter::bind`] calls.
+    /// Permanently freezes future [`IrqLines::bind`] calls.
     pub fn seal(&mut self) {
         self.sealed = true;
     }
 }
 
-impl<R: IrqRouter> IrqRouter for SealedIrqRouter<R> {
+impl<R: IrqLines> IrqLines for SealedIrqLines<R> {
     fn bind(&mut self, domain: DomainId, irq: IrqLine) -> Result<(), IrqRouteFault> {
         if self.sealed {
             return Err(IrqRouteFault::RouterSealed);
@@ -460,7 +460,7 @@ impl<R: IrqRouter> IrqRouter for SealedIrqRouter<R> {
     }
 }
 
-/// Cohesive telemetry counters inside [`CountedIrqRouter`].
+/// Cohesive telemetry counters inside [`CountedIrqLines`].
 struct IrqRouteTally {
     deliveries: usize,
     acks: usize,
@@ -477,13 +477,13 @@ impl IrqRouteTally {
     }
 }
 
-/// Telemetry [`IrqRouter`] decorator counting user-space IRQ deliveries, acks, and purges.
-pub struct CountedIrqRouter<R> {
+/// Telemetry [`IrqLines`] decorator counting user-space IRQ deliveries, acks, and purges.
+pub struct CountedIrqLines<R> {
     tally: IrqRouteTally,
     origin: R,
 }
 
-impl<R> CountedIrqRouter<R> {
+impl<R> CountedIrqLines<R> {
     const fn from_parts(tally: IrqRouteTally, origin: R) -> Self {
         Self { tally, origin }
     }
@@ -513,7 +513,7 @@ impl<R> CountedIrqRouter<R> {
     }
 }
 
-impl<R: IrqRouter> IrqRouter for CountedIrqRouter<R> {
+impl<R: IrqLines> IrqLines for CountedIrqLines<R> {
     fn bind(&mut self, domain: DomainId, irq: IrqLine) -> Result<(), IrqRouteFault> {
         self.origin.bind(domain, irq)
     }
@@ -545,13 +545,13 @@ impl<R: IrqRouter> IrqRouter for CountedIrqRouter<R> {
     }
 }
 
-/// Diagnostic [`IrqRouter`] decorator logging bindings, orders, and purges onto `console`.
-pub struct TracedIrqRouter<R, C> {
+/// Diagnostic [`IrqLines`] decorator logging bindings, orders, and purges onto `console`.
+pub struct TracedIrqLines<R, C> {
     origin: R,
     console: C,
 }
 
-impl<R, C> TracedIrqRouter<R, C> {
+impl<R, C> TracedIrqLines<R, C> {
     /// Primary code-free constructor wrapping `origin` with `[IRQD ]` logs onto `console`.
     #[must_use]
     pub const fn new(origin: R, console: C) -> Self {
@@ -559,7 +559,7 @@ impl<R, C> TracedIrqRouter<R, C> {
     }
 }
 
-impl<R: IrqRouter, C: Console> IrqRouter for TracedIrqRouter<R, C> {
+impl<R: IrqLines, C: Console> IrqLines for TracedIrqLines<R, C> {
     fn bind(&mut self, domain: DomainId, irq: IrqLine) -> Result<(), IrqRouteFault> {
         let outcome = self.origin.bind(domain, irq);
         Scribe::new(TaggedConsole::new(&mut self.console, "[IRQD ] ")).inscribe_line(format_args!(
@@ -595,27 +595,27 @@ impl<R: IrqRouter, C: Console> IrqRouter for TracedIrqRouter<R, C> {
     }
 }
 
-/// Safe [`IrqRouter`] envelope composing [`BoundedIrqRouter`] over [`CappedIrqRouter`].
-pub struct SafeIrqRouter<R> {
-    inner: BoundedIrqRouter<CappedIrqRouter<R>>,
+/// Safe [`IrqLines`] envelope composing [`BoundedIrqLines`] over [`CappedIrqLines`].
+pub struct SafeIrqLines<R> {
+    inner: BoundedIrqLines<CappedIrqLines<R>>,
 }
 
-impl<R> SafeIrqRouter<R> {
-    const fn from_inner(inner: BoundedIrqRouter<CappedIrqRouter<R>>) -> Self {
+impl<R> SafeIrqLines<R> {
+    const fn from_inner(inner: BoundedIrqLines<CappedIrqLines<R>>) -> Self {
         Self { inner }
     }
 
     /// Secondary code-free constructor enforcing `max_line` and `max_bound` ceilings around `raw`.
     #[must_use]
     pub const fn new(max_line: u32, max_bound: u16, raw: R) -> Self {
-        Self::from_inner(BoundedIrqRouter::new(
+        Self::from_inner(BoundedIrqLines::new(
             max_line,
-            CappedIrqRouter::new(max_bound, raw),
+            CappedIrqLines::new(max_bound, raw),
         ))
     }
 }
 
-impl<R: IrqRouter> IrqRouter for SafeIrqRouter<R> {
+impl<R: IrqLines> IrqLines for SafeIrqLines<R> {
     fn bind(&mut self, domain: DomainId, irq: IrqLine) -> Result<(), IrqRouteFault> {
         self.inner.bind(domain, irq)
     }
@@ -633,20 +633,20 @@ impl<R: IrqRouter> IrqRouter for SafeIrqRouter<R> {
     }
 }
 
-/// First-class deterministic `no_std` fake [`IrqRouter`] (`FkIrqRouter`) for unit testing.
-pub struct FkIrqRouter<const MAX_LINES: usize = 8> {
-    inner: CountedIrqRouter<TableIrqRouter<MAX_LINES>>,
+/// First-class deterministic `no_std` fake [`IrqLines`] (`FakeIrqLines`) for unit testing.
+pub struct FakeIrqLines<const MAX_LINES: usize = 8> {
+    inner: CountedIrqLines<TableIrqLines<MAX_LINES>>,
 }
 
-impl<const MAX_LINES: usize> FkIrqRouter<MAX_LINES> {
-    const fn from_inner(inner: CountedIrqRouter<TableIrqRouter<MAX_LINES>>) -> Self {
+impl<const MAX_LINES: usize> FakeIrqLines<MAX_LINES> {
+    const fn from_inner(inner: CountedIrqLines<TableIrqLines<MAX_LINES>>) -> Self {
         Self { inner }
     }
 
     /// Secondary code-free `const fn` constructor creating an empty fake IRQ router.
     #[must_use]
     pub const fn new() -> Self {
-        Self::from_inner(CountedIrqRouter::new(TableIrqRouter::new()))
+        Self::from_inner(CountedIrqLines::new(TableIrqLines::new()))
     }
 
     /// Returns total user-space IRQ deliveries observed in tests.
@@ -664,13 +664,13 @@ impl<const MAX_LINES: usize> FkIrqRouter<MAX_LINES> {
     }
 }
 
-impl<const MAX_LINES: usize> Default for FkIrqRouter<MAX_LINES> {
+impl<const MAX_LINES: usize> Default for FakeIrqLines<MAX_LINES> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const MAX_LINES: usize> IrqRouter for FkIrqRouter<MAX_LINES> {
+impl<const MAX_LINES: usize> IrqLines for FakeIrqLines<MAX_LINES> {
     fn bind(&mut self, domain: DomainId, irq: IrqLine) -> Result<(), IrqRouteFault> {
         self.inner.bind(domain, irq)
     }
@@ -697,7 +697,7 @@ pub enum HardwareIrqOutcome {
     Unbound(IrqLine),
 }
 
-/// Cohesive coordinator uniting [`ProcessSpace`] and [`IrqRouter`] to serve capability-gated
+/// Cohesive coordinator uniting [`ProcessSpace`] and [`IrqLines`] to serve capability-gated
 /// user-space MMIO mappings (`MapMmio`) and interrupt delivery (`IrqWait` / `IrqAck`).
 pub struct DriverPortal<'a, R, Q> {
     processes: &'a mut R,
@@ -712,7 +712,7 @@ impl<'a, R, Q> DriverPortal<'a, R, Q> {
     }
 }
 
-impl<R: ProcessSpace, Q: IrqRouter> DriverPortal<'_, R, Q> {
+impl<R: ProcessSpace, Q: IrqLines> DriverPortal<'_, R, Q> {
     fn imbue<H: Platform>(
         &mut self,
         domain: DomainId,
@@ -745,7 +745,7 @@ impl<R: ProcessSpace, Q: IrqRouter> DriverPortal<'_, R, Q> {
         }
     }
 
-    /// Transactionally binds `irq` to `domain` in [`IrqRouter`] and grants its [`IrqCap`].
+    /// Transactionally binds `irq` to `domain` in [`IrqLines`] and grants its [`IrqCap`].
     ///
     /// If `CapTable` admission fails (for instance because `domain` uses [`crate::SandboxProfile::APPLICATION`]),
     /// the router binding is rolled back so zero stale bindings remain.
@@ -1035,7 +1035,7 @@ struct DriverDispatch<'a, R, B, Q> {
     forward_to_origin: bool,
 }
 
-impl<P: Platform, R: ProcessSpace, B: EndpointBank, Q: IrqRouter> EventTarget<P>
+impl<P: Platform, R: ProcessSpace, B: EndpointBank, Q: IrqLines> EventTarget<P>
     for DriverDispatch<'_, R, B, Q>
 {
     fn on_syscall(&mut self, payload: SyscallPayload, platform: &mut P) {
@@ -1140,7 +1140,7 @@ impl<R, B, Q, Next> DriverReaction<R, B, Q, Next> {
     }
 }
 
-impl<R: ProcessSpace, B: EndpointBank, Q: IrqRouter, Next> DriverReaction<R, B, Q, Next> {
+impl<R: ProcessSpace, B: EndpointBank, Q: IrqLines, Next> DriverReaction<R, B, Q, Next> {
     /// Spawns a new isolated process via [`ProcessSpace::spawn`] and updates `active` if switched.
     pub fn spawn<H: Platform>(
         &mut self,
@@ -1216,7 +1216,7 @@ impl<R: ProcessSpace, B: EndpointBank, Q: IrqRouter, Next> DriverReaction<R, B, 
     }
 }
 
-impl<R: ProcessSpace, B: EndpointBank, Q: IrqRouter, Next: Reaction> Reaction
+impl<R: ProcessSpace, B: EndpointBank, Q: IrqLines, Next: Reaction> Reaction
     for DriverReaction<R, B, Q, Next>
 {
     fn react<P: Platform>(&mut self, event: KernelEvent, platform: &mut P) {
@@ -1279,14 +1279,14 @@ impl<R: ProcessDma, B, Q, Next> ProcessDma for DriverReaction<R, B, Q, Next> {
 mod tests {
     use super::*;
     use crate::captable::{MmioCap, SandboxProfile};
-    use crate::console::FkConsole;
+    use crate::console::FakeConsole;
     use crate::context::TaskBootstrap;
     use crate::domain::{CapSlot, FrameAddress, PageAccess};
     use crate::event::{AccessAttempt, FaultKind};
     use crate::frame::{ContiguousFramePool, FrameSpan};
     use crate::ipc::{RendezvousEndpointBank, SafeEndpointBank};
     use crate::ownership::OwnedPageSpace;
-    use crate::platform::FkPlatform;
+    use crate::platform::FakePlatform;
     use crate::process::{ProcessBlueprint, ProcessTable, SafeProcessSpace};
     use crate::quota::{CpuQuota, ProcessQuota, RamQuota};
     use crate::reaction::CoreReaction;
@@ -1327,17 +1327,17 @@ mod tests {
 
     #[test]
     fn safe_sealed_counted_and_traced_irq_router_decorators_compose() {
-        let raw = TableIrqRouter::<4>::new();
-        let safe = SafeIrqRouter::new(64, 2, raw);
-        let sealed = SealedIrqRouter::new(safe);
-        let counted = CountedIrqRouter::new(sealed);
-        let mut traced = TracedIrqRouter::new(counted, FkConsole::<1024>::new());
+        let raw = TableIrqLines::<4>::new();
+        let safe = SafeIrqLines::new(64, 2, raw);
+        let sealed = SealedIrqLines::new(safe);
+        let counted = CountedIrqLines::new(sealed);
+        let mut traced = TracedIrqLines::new(counted, FakeConsole::<1024>::new());
 
         let dom1 = DomainId::new(1);
         let dom2 = DomainId::new(2);
         let uart_irq = IrqLine::new(33);
 
-        // Out-of-range line rejected by BoundedIrqRouter inside SafeIrqRouter
+        // Out-of-range line rejected by BoundedIrqLines inside SafeIrqLines
         assert_eq!(
             traced.bind(dom1, IrqLine::new(64)),
             Err(IrqRouteFault::LineOutOfRange)
@@ -1430,9 +1430,9 @@ mod tests {
         );
         let procs = SafeProcessSpace::new(8, 4, ProcessTable::<_, _, 4, 8, 8>::new(sched, space));
         let endpoints = SafeEndpointBank::new(8, 4, RendezvousEndpointBank::<4, 4>::new());
-        let irqs = FkIrqRouter::<4>::new();
+        let irqs = FakeIrqLines::<4>::new();
         let mut reaction = DriverReaction::new(procs, endpoints, irqs, CoreReaction::new());
-        let mut platform = FkPlatform::<8, 64>::new(
+        let mut platform = FakePlatform::<8, 64>::new(
             "aarch64",
             "EL1",
             crate::capabilities::HardwareCapabilities::new(

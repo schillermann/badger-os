@@ -133,7 +133,7 @@ impl HardwareCapabilities {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::console::FkConsole;
+    use crate::console::FakeConsole;
 
     #[test]
     fn missing_iommu_enforces_safe_rust_driver_policy_and_missing_asid_flushes_tlb() {
@@ -159,7 +159,7 @@ mod tests {
             DriverAdmissionPolicy::UntrustedBinariesIsolatedByIommu
         );
 
-        let mut out = FkConsole::<128>::new();
+        let mut out = FakeConsole::<128>::new();
         minimal.announce(&mut out);
         assert!(out
             .text()

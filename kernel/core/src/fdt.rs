@@ -10,7 +10,7 @@
 //!   [`DeviceKind::ArmGenericTimer`], and [`DeviceKind::VirtioMmio`]) with GIC SPI/PPI decoding
 //!
 //! Composes cleanly via the [`DeviceTree`] contract, decorators ([`BoundedDeviceTree`],
-//! [`ReservedBlobDeviceTree`]), the [`SafeDeviceTree`] envelope, and fail-fast [`FkDeviceTree`].
+//! [`ReservedBlobDeviceTree`]), the [`SafeDeviceTree`] envelope, and fail-fast [`FakeDeviceTree`].
 
 use core::fmt;
 
@@ -1469,11 +1469,11 @@ impl DeviceTree for SafeDeviceTree<'_> {
 
 /// First-class deterministic fake [`DeviceTree`] for host unit and integration tests.
 #[derive(Clone, Copy)]
-pub struct FkDeviceTree {
+pub struct FakeDeviceTree {
     outcome: Result<BoardInventory, FdtFault>,
 }
 
-impl FkDeviceTree {
+impl FakeDeviceTree {
     /// Code-free primary constructor returning a fixed `outcome`.
     #[must_use]
     pub const fn from_outcome(outcome: Result<BoardInventory, FdtFault>) -> Self {
@@ -1493,7 +1493,7 @@ impl FkDeviceTree {
     }
 }
 
-impl DeviceTree for FkDeviceTree {
+impl DeviceTree for FakeDeviceTree {
     fn discover(&self) -> Result<BoardInventory, FdtFault> {
         self.outcome
     }
@@ -1502,10 +1502,10 @@ impl DeviceTree for FkDeviceTree {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::console::FkConsole;
+    use crate::console::FakeConsole;
 
     /// Minimal fixed-buffer FDT v17 builder for deterministic unit tests (no heap allocation).
-    struct TestFdtBuilder {
+    struct FakeFdt {
         rsvmap: [u8; 64],
         rsvmap_len: usize,
         struct_buf: [u8; 2048],
@@ -1514,7 +1514,7 @@ mod tests {
         strings_len: usize,
     }
 
-    impl TestFdtBuilder {
+    impl FakeFdt {
         const fn new() -> Self {
             Self {
                 rsvmap: [0; 64],
@@ -1623,7 +1623,7 @@ mod tests {
     }
 
     fn build_qemu_virt_sample(buf: &mut [u8; 3072]) -> usize {
-        let mut b = TestFdtBuilder::new();
+        let mut b = FakeFdt::new();
         b.push_rsv(0x4000_0000, 0x0000_2000);
         b.begin_node("");
         b.prop_bytes("compatible", b"linux,dummy-virt\0");
@@ -1712,7 +1712,7 @@ mod tests {
         assert!(!board.is_ram_usable(PhysicalSpan::new(0x4000_0000, 0x1000).unwrap()));
         assert!(board.is_ram_usable(PhysicalSpan::new(0x4020_0000, 0x10000).unwrap()));
 
-        let mut console = FkConsole::<256>::new();
+        let mut console = FakeConsole::<256>::new();
         board.announce(&mut console);
         let output = console.text().expect("valid UTF-8 console output");
         assert!(output.contains("Board 'linux,dummy-virt'"));
@@ -1744,7 +1744,7 @@ mod tests {
         let bounded = BoundedDeviceTree::new(256 * 1024 * 1024, FdtDeviceTree::new(&buf[..len]));
         assert_eq!(bounded.discover(), Err(FdtFault::InsufficientMemory));
 
-        let fake_fail = FkDeviceTree::failing(FdtFault::NoCpusDiscovered);
+        let fake_fail = FakeDeviceTree::failing(FdtFault::NoCpusDiscovered);
         assert_eq!(fake_fail.discover(), Err(FdtFault::NoCpusDiscovered));
     }
 
@@ -1767,7 +1767,7 @@ mod tests {
     #[test]
     fn fdt_skips_disabled_devices_handles_nested_cell_widths_and_displaces_virtio_for_core_devices()
     {
-        let mut b = TestFdtBuilder::new();
+        let mut b = FakeFdt::new();
         b.begin_node("");
         b.prop_bytes("model", b"Raspberry Pi 4 Model B\0");
         b.prop_u32("#address-cells", 2);
@@ -1836,7 +1836,7 @@ mod tests {
 
     #[test]
     fn fdt_discovers_raspberry_pi_gpio_mailbox_dma_and_emmc_peripherals() {
-        let mut b = TestFdtBuilder::new();
+        let mut b = FakeFdt::new();
         b.begin_node("");
         b.prop_bytes("model", b"Raspberry Pi 4 Model B Rev 1.4\0");
         b.prop_u32("#address-cells", 2);
@@ -1933,7 +1933,7 @@ mod tests {
 
     #[test]
     fn discovers_riscv64_qemu_virt_uart_plic_clint_and_virtio_devices() {
-        let mut b = TestFdtBuilder::new();
+        let mut b = FakeFdt::new();
         b.begin_node("");
         b.prop_bytes("model", b"riscv-virtio,qemu\0");
         b.prop_u32("#address-cells", 2);
@@ -2029,7 +2029,7 @@ mod tests {
             ),
             (b"arm,psci\0".as_slice(), b"hvc\0".as_slice(), None),
         ] {
-            let mut b = TestFdtBuilder::new();
+            let mut b = FakeFdt::new();
             b.begin_node("");
             b.prop_u32("#address-cells", 2);
             b.prop_u32("#size-cells", 2);

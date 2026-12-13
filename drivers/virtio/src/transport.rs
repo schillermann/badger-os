@@ -598,7 +598,7 @@ impl<B: MmioRegisterBus> MmioRegisterBus for CountedBus<B> {
 }
 
 /// Deterministic in-memory VirtIO MMIO v2 register bus fake for unit tests and `adapter-linux-sim`.
-pub struct FkVirtioBus {
+pub struct FakeVirtioBus {
     magic: u32,
     version: u32,
     device_id: u32,
@@ -622,7 +622,7 @@ pub struct FkVirtioBus {
     config: [u8; 64],
 }
 
-impl FkVirtioBus {
+impl FakeVirtioBus {
     /// Constructs a modern VirtIO MMIO v2 fake device of `kind` with `device_features`.
     #[must_use]
     pub const fn new(kind: VirtioDeviceKind, device_features: u64) -> Self {
@@ -735,7 +735,7 @@ impl FkVirtioBus {
     }
 }
 
-impl MmioRegisterBus for FkVirtioBus {
+impl MmioRegisterBus for FakeVirtioBus {
     fn read_u32(&self, offset: usize) -> u32 {
         match offset {
             reg::MAGIC_VALUE => self.magic,
@@ -851,7 +851,7 @@ mod tests {
 
     #[test]
     fn transport_completes_virtio_v2_handshake_and_queue_configuration() {
-        let mut bus = FkVirtioBus::new(VirtioDeviceKind::Block, 0x10);
+        let mut bus = FakeVirtioBus::new(VirtioDeviceKind::Block, 0x10);
         bus.set_config_u64(0, 128);
         let mut transport = VirtioMmioTransport::new(CountedBus::new(bus));
 
@@ -879,27 +879,28 @@ mod tests {
     #[test]
     fn transport_rejects_bad_magic_legacy_version_and_rejected_features() {
         let bad_magic = VirtioMmioTransport::new(
-            FkVirtioBus::new(VirtioDeviceKind::Block, 0).with_magic(0xdead_beef),
+            FakeVirtioBus::new(VirtioDeviceKind::Block, 0).with_magic(0xdead_beef),
         );
         assert_eq!(
             bad_magic.probe_device(),
             Err(VirtioFault::InvalidMagic(0xdead_beef))
         );
 
-        let legacy =
-            VirtioMmioTransport::new(FkVirtioBus::new(VirtioDeviceKind::Block, 0).with_version(1));
+        let legacy = VirtioMmioTransport::new(
+            FakeVirtioBus::new(VirtioDeviceKind::Block, 0).with_version(1),
+        );
         assert_eq!(
             legacy.probe_device(),
             Err(VirtioFault::UnsupportedVersion(1))
         );
 
         let empty = VirtioMmioTransport::new(
-            FkVirtioBus::new(VirtioDeviceKind::Block, 0).with_device_id(0),
+            FakeVirtioBus::new(VirtioDeviceKind::Block, 0).with_device_id(0),
         );
         assert_eq!(empty.probe_device(), Err(VirtioFault::EmptySlot));
 
         let mut rejected = VirtioMmioTransport::new(
-            FkVirtioBus::new(VirtioDeviceKind::Network, 0).rejecting_features(),
+            FakeVirtioBus::new(VirtioDeviceKind::Network, 0).rejecting_features(),
         );
         assert_eq!(
             rejected.negotiate_features(VirtioDeviceKind::Network, 0),
@@ -911,7 +912,7 @@ mod tests {
     #[test]
     fn transport_rejects_non_power_of_two_or_oversized_queues() {
         let mut transport = VirtioMmioTransport::new(
-            FkVirtioBus::new(VirtioDeviceKind::Block, 0).with_queue_max(0, 8),
+            FakeVirtioBus::new(VirtioDeviceKind::Block, 0).with_queue_max(0, 8),
         );
         let addrs = QueueAddresses::new(0x1000, 0x2000, 0x3000);
         assert_eq!(

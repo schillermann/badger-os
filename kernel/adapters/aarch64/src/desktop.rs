@@ -5,38 +5,37 @@
 
 use badger_abi::{CapSlot, ChannelHandle, TaskStatus};
 use badger_compositor::{
-    ChromeState, ClampedListNav, DesktopCommand, DesktopCompositor, DesktopControls,
-    DesktopLayoutMetrics, DesktopScene, DesktopTheme, FullscreenAwareNav, GateChrome, GateControls,
-    GateFocus, GateGeometry, GatePointerControls, GatePowerMenuControls, GatePowerMenuState,
-    GatePowerOption, InputEvent, IntentOverlayState, NavDirection, NavFocus, NavState, NavStep,
-    PixelChecksum, PointerControls, PowerAction, PowerModalControls, PowerModalState, RailAwareNav,
-    RailPeek, RailViewState, RealmGateCommand, RealmGateCompositor, RealmGateScene,
-    RealmGateStatus, Rect, RegionRingNav, SearchVisibility, SliceFramebuffer, SplitAwareNav,
-    StandardControls, StandardGateControls, StatusPillAction, StatusTelemetry, ThemeMode,
-    VerticalDirection, VerticalStep, WrappingListNav, DEFAULT_RAIL_PEEK_MS,
+    Chrome, ClampedListNav, CyclicListNav, DesktopCommand, DesktopCompositor, DesktopControls,
+    DesktopKeyControls, DesktopLayoutMetrics, DesktopScene, DesktopTheme, FullscreenAwareNav,
+    GateChrome, GateControls, GateFocus, GateGeometry, GateKeyControls, GatePointerControls,
+    GatePowerMenuControls, GatePowerMenuState, GatePowerOption, InputEvent, IntentOverlay,
+    NavDirection, NavFocus, NavStep, Navigation, PixelChecksum, PointerControls, PowerAction,
+    PowerModalControls, PowerModalState, RailAwareNav, RailPeek, RailView, RealmGateCommand,
+    RealmGateCompositor, RealmGateScene, RealmGateStatus, Rect, RegionRingNav, SearchVisibility,
+    SliceFramebuffer, SplitAwareNav, StatusPillAction, StatusTelemetry, ThemeMode,
+    VerticalDirection, VerticalStep, DEFAULT_RAIL_PEEK_MS,
 };
 use badger_core::{
-    Console, FkMachinePower, Kernel, LiveKernel, MachinePower, PowerTransition, Scribe,
+    Console, FakeMachinePower, Kernel, LiveKernel, MachinePower, PowerTransition, Scribe,
     TaggedConsole,
 };
 use badger_dma::CoherentCache;
 use badger_intent::{
-    IntentEngine, IntentKind, IntentResolver, OpenTaskRef, OpenTaskSwitchResolver, QuickAction,
-    ResolvedAction,
+    IntentKind, IntentLookup, Intents, OpenTaskLookup, OpenTaskRef, QuickAction, ResolvedAction,
 };
 use badger_privacy::{
     AuditedConsole, AuthFault, LockoutConsole, OperatorConsole, RingAuditLog, SecureAttentionKey,
     SessionAuthority, UserId, UserSession,
 };
 use badger_storage::{QuotaLimit, RealmId};
-use badger_virtio::{LinearOffsetTranslator, VirtioDeviceKind, VirtioMmioTransport};
+use badger_virtio::{LinearOffsetMap, VirtioDeviceKind, VirtioMmioTransport};
 use badger_virtio_gpu::{
     AuditedDisplay, ClippedDisplay, CountedDisplay, DisplayGeometry, GpuDisplay, GpuFault,
-    RingGpuLog, VirtioGpuDriver, VirtioGpuMemory,
+    RingGpuLog, VirtioGpu, VirtioGpuMemory,
 };
 use badger_virtio_input::{
-    evdev, AuditedInputSource, CountedInputSource, EvdevInputSource, FkRawEventSource, InputSource,
-    NoRepeatRawSource, PointerBounds, RawInputEvent, RingInputLog, VirtioInputDriver,
+    evdev, AuditedInputSource, CountedInputSource, EvdevInputSource, FakeRawEventSource,
+    InputSource, NoRepeatRawSource, PointerBounds, RawInputEvent, RingInputLog, VirtioInput,
     VirtioInputMemory,
 };
 use badger_workspace::{RailMode, SplitSlot, TaskId, TaskKind, Workspace, WorkspaceLayout};
@@ -69,9 +68,7 @@ static VIRTIO_INPUT_MEM: OnceDmaSlot<VirtioInputMemory> =
 
 type LiveGpu = AuditedDisplay<
     CountedDisplay<
-        ClippedDisplay<
-            VirtioGpuDriver<'static, Aarch64VirtioBus, CoherentCache, LinearOffsetTranslator>,
-        >,
+        ClippedDisplay<VirtioGpu<'static, Aarch64VirtioBus, CoherentCache, LinearOffsetMap>>,
     >,
     RingGpuLog<8>,
 >;
@@ -80,7 +77,7 @@ type LiveInput = AuditedInputSource<
     CountedInputSource<
         EvdevInputSource<
             NoRepeatRawSource<
-                VirtioInputDriver<'static, Aarch64VirtioBus, CoherentCache, LinearOffsetTranslator>,
+                VirtioInput<'static, Aarch64VirtioBus, CoherentCache, LinearOffsetMap>,
             >,
         >,
     >,
@@ -138,7 +135,7 @@ impl IntentBar {
     }
 
     fn step_selection(&mut self, direction: VerticalDirection, count: usize) -> bool {
-        let nav = WrappingListNav::new(ClampedListNav::new());
+        let nav = CyclicListNav::new(ClampedListNav::new());
         let Some(next) = nav.step(self.selected, direction, count) else {
             return false;
         };
@@ -450,7 +447,7 @@ impl RealmGate {
         let screen = Rect::new(0, 0, DESKTOP_WIDTH, DESKTOP_HEIGHT);
         let menu = self.chrome.power_menu();
         let controls = GatePointerControls::new(
-            GatePowerMenuControls::new(StandardGateControls::new(), menu),
+            GatePowerMenuControls::new(GateKeyControls::new(), menu),
             GateGeometry::compute(screen),
             menu,
         );
@@ -654,8 +651,8 @@ impl NavCursor {
         self.pill_action
     }
 
-    const fn view_state(&self) -> RailViewState {
-        RailViewState::with_peek_percent(Some(self.rail_selected), self.rail_peek.peek_percent())
+    const fn view_state(&self) -> RailView {
+        RailView::with_peek_percent(Some(self.rail_selected), self.rail_peek.peek_percent())
     }
 
     fn set_focus(&mut self, focus: NavFocus) {
@@ -696,7 +693,7 @@ impl NavCursor {
 
     fn step_rail(&mut self, workspace: &Workspace, direction: VerticalDirection) -> bool {
         let count = workspace.tasks().count();
-        let nav = WrappingListNav::new(ClampedListNav::new());
+        let nav = CyclicListNav::new(ClampedListNav::new());
         let Some(next) = nav.step(self.rail_selected, direction, count) else {
             return false;
         };
@@ -708,14 +705,14 @@ impl NavCursor {
     }
 }
 
-/// Encapsulated Central Intent Surface pairing the probabilistic `IntentEngine` with `IntentBar`.
+/// Encapsulated Central Intent Surface pairing the probabilistic `Intents` with `IntentBar`.
 struct IntentSurface {
-    engine: IntentEngine,
+    engine: Intents,
     bar: IntentBar,
 }
 
 impl IntentSurface {
-    const fn new(engine: IntentEngine, bar: IntentBar) -> Self {
+    const fn new(engine: Intents, bar: IntentBar) -> Self {
         Self { engine, bar }
     }
 
@@ -749,7 +746,7 @@ impl IntentSurface {
     }
 
     fn resolve(&self, workspace: &Workspace) -> badger_intent::ProposalList {
-        let mut resolver = OpenTaskSwitchResolver::<_, 8>::new(&self.engine);
+        let mut resolver = OpenTaskLookup::<_, 8>::new(&self.engine);
         for task in workspace.tasks() {
             resolver.add_task(OpenTaskRef::new(
                 task.id().raw(),
@@ -771,8 +768,8 @@ impl IntentSurface {
         self.bar.close_and_clear();
     }
 
-    fn overlay_state(&self, workspace: &Workspace) -> IntentOverlayState<'_> {
-        IntentOverlayState::new(
+    fn overlay_state(&self, workspace: &Workspace) -> IntentOverlay<'_> {
+        IntentOverlay::new(
             self.resolve(workspace),
             self.bar.as_str(),
             self.bar.visibility(),
@@ -839,7 +836,7 @@ impl DesktopSession {
             workspace,
             ThemeMode::Light,
             NavCursor::new(focus, 0, rail_peek),
-            IntentSurface::new(IntentEngine::new(), IntentBar::closed()),
+            IntentSurface::new(Intents::new(), IntentBar::closed()),
             PowerModal::closed(),
         )
     }
@@ -873,7 +870,7 @@ impl DesktopSession {
         let metrics = DesktopLayoutMetrics::compute(DESKTOP_WIDTH, DESKTOP_HEIGHT, &self.workspace);
         let controls = PointerControls::new(
             PowerModalControls::new(
-                StandardControls::new(self.intent.visibility()),
+                DesktopKeyControls::new(self.intent.visibility()),
                 self.power.state(),
             ),
             metrics,
@@ -1063,7 +1060,7 @@ impl DesktopSession {
             ),
             self.workspace.layout(),
         );
-        let current = NavState::new(self.nav.focus(), self.workspace.active_split_slot());
+        let current = Navigation::new(self.nav.focus(), self.workspace.active_split_slot());
         let next = nav.step(current, direction);
         let entering_tasks =
             next.focus() == NavFocus::NavTasks && self.nav.focus() != NavFocus::NavTasks;
@@ -1136,7 +1133,7 @@ impl RenderableFrame for DesktopSession {
         let scene = DesktopScene::new(
             &self.workspace,
             self.intent.overlay_state(&self.workspace),
-            ChromeState::new(
+            Chrome::new(
                 self.nav.focus(),
                 telemetry,
                 self.nav.view_state(),
@@ -1305,7 +1302,7 @@ trait RenderableFrame {
 }
 
 /// Minimal 1-method contract presenting any [`RenderableFrame`] onto a scanout display.
-trait DesktopPresenter {
+trait DesktopDisplay {
     /// Renders `frame` and flushes the resulting dirty rectangle to the display.
     fn present<R: RenderableFrame>(&mut self, frame: &R) -> Result<Option<Rect>, GpuFault>;
 }
@@ -1316,13 +1313,13 @@ trait PixelSnapshot {
     fn pixels(&self) -> &[u32];
 }
 
-/// Zero-overhead live [`DesktopPresenter`] pairing the DMA framebuffer with `LiveGpu`.
-struct LiveDesktopPresenter {
+/// Zero-overhead live [`DesktopDisplay`] pairing the DMA framebuffer with `LiveGpu`.
+struct LiveDesktopDisplay {
     fb: &'static mut DesktopFramebuffer,
     gpu: LiveGpu,
 }
 
-impl LiveDesktopPresenter {
+impl LiveDesktopDisplay {
     const fn new(fb: &'static mut DesktopFramebuffer, gpu: LiveGpu) -> Self {
         Self { fb, gpu }
     }
@@ -1332,13 +1329,13 @@ impl LiveDesktopPresenter {
     }
 }
 
-impl PixelSnapshot for LiveDesktopPresenter {
+impl PixelSnapshot for LiveDesktopDisplay {
     fn pixels(&self) -> &[u32] {
         &self.fb.pixels
     }
 }
 
-impl DesktopPresenter for LiveDesktopPresenter {
+impl DesktopDisplay for LiveDesktopDisplay {
     fn present<R: RenderableFrame>(&mut self, frame: &R) -> Result<Option<Rect>, GpuFault> {
         let dirty = frame.render_into(self.fb);
         if let Some(rect) = dirty {
@@ -1348,14 +1345,14 @@ impl DesktopPresenter for LiveDesktopPresenter {
     }
 }
 
-/// Generic boot-verification [`DesktopPresenter`] decorator computing a deterministic FNV-1a
+/// Generic boot-verification [`DesktopDisplay`] decorator computing a deterministic FNV-1a
 /// snapshot checksum after each presentation so live interactive frames pay zero hashing overhead.
-struct ChecksummedPresenter<P> {
+struct ChecksummedDesktopDisplay<P> {
     origin: P,
     last_checksum: Option<u64>,
 }
 
-impl<P> ChecksummedPresenter<P> {
+impl<P> ChecksummedDesktopDisplay<P> {
     const fn from_parts(origin: P, last_checksum: Option<u64>) -> Self {
         Self {
             origin,
@@ -1380,7 +1377,7 @@ impl<P> ChecksummedPresenter<P> {
     }
 }
 
-impl<P: DesktopPresenter + PixelSnapshot> DesktopPresenter for ChecksummedPresenter<P> {
+impl<P: DesktopDisplay + PixelSnapshot> DesktopDisplay for ChecksummedDesktopDisplay<P> {
     fn present<R: RenderableFrame>(&mut self, frame: &R) -> Result<Option<Rect>, GpuFault> {
         let dirty = self.origin.present(frame)?;
         self.last_checksum = Some(PixelChecksum::new(self.origin.pixels()).value());
@@ -1398,7 +1395,7 @@ impl NavSelfTest {
     }
 
     fn verify<P: MachinePower, A: SessionAuthority>(&self, gated: &mut GatedDesktop<P, A>) {
-        let mut scripted = FkRawEventSource::<16>::new();
+        let mut scripted = FakeRawEventSource::<16>::new();
         assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_CAPSLOCK)));
         assert!(scripted.push(RawInputEvent::key_repeat(evdev::KEY_CAPSLOCK)));
         assert!(scripted.push(RawInputEvent::key_release(evdev::KEY_CAPSLOCK)));
@@ -1488,7 +1485,7 @@ impl PowerSelfTest {
 
     fn verify(&self) {
         let mut session = GatedDesktop::bootstrap_active(
-            FkMachinePower::new(),
+            FakeMachinePower::new(),
             ProvisionedAuthority::new(0xBADC_0FFE_E000_0001).into_authority(),
             DesktopAccount::mario(),
             b"password",
@@ -1591,7 +1588,7 @@ impl PowerSelfTest {
 
 /// Active graphical runtime held by [`DesktopLive`] when VirtIO-GPU & VirtIO-Input are present.
 struct ActiveDesktop<P> {
-    presenter: LiveDesktopPresenter,
+    presenter: LiveDesktopDisplay,
     input: LiveInput,
     session: GatedDesktop<P, LiveSessionAuthority>,
     elapsed_ms: u64,
@@ -1629,14 +1626,14 @@ impl<P: MachinePower> QemuDesktop<P> {
     #[inline(never)]
     fn activate(self, console: &mut dyn Console) -> ActiveDesktop<P> {
         let bus = FdtVirtioBus::new(self.virtio);
-        let translator = LinearOffsetTranslator::new(KERNEL_VA_OFFSET);
+        let translator = LinearOffsetMap::new(KERNEL_VA_OFFSET);
         let geometry = DisplayGeometry::new(DESKTOP_WIDTH, DESKTOP_HEIGHT);
         let fb = DESKTOP_FB.take();
 
         let gpu_slot = bus
             .find_slot(VirtioDeviceKind::Gpu)
             .expect("no VirtIO-GPU MMIO v2 device found on FDT VirtIO bus");
-        let raw_gpu = VirtioGpuDriver::initialize(
+        let raw_gpu = VirtioGpu::initialize(
             VirtioMmioTransport::new(bus.slot(gpu_slot)),
             VIRTIO_GPU_MEM.take(),
             CoherentCache::new(),
@@ -1653,7 +1650,7 @@ impl<P: MachinePower> QemuDesktop<P> {
         let input_slot = bus
             .find_slot(VirtioDeviceKind::Input)
             .expect("no VirtIO-Input MMIO v2 device found on FDT VirtIO bus");
-        let raw_input = VirtioInputDriver::initialize(
+        let raw_input = VirtioInput::initialize(
             VirtioMmioTransport::new(bus.slot(input_slot)),
             VIRTIO_INPUT_MEM.take(),
             CoherentCache::new(),
@@ -1671,7 +1668,7 @@ impl<P: MachinePower> QemuDesktop<P> {
         assert_eq!(input.poll_event(), Ok(None));
 
         // Decorate presenter with FNV-1a checksum verification exclusively for boot self-test.
-        let mut verified = ChecksummedPresenter::new(LiveDesktopPresenter::new(fb, gpu));
+        let mut verified = ChecksummedDesktopDisplay::new(LiveDesktopDisplay::new(fb, gpu));
 
         // 1. Render initial Calm Light desktop and flush dirty rect to live QEMU VirtIO-GPU.
         let mut session = GatedDesktop::bootstrap_active(

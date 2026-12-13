@@ -3,7 +3,7 @@ use core::fmt;
 use crate::capabilities::{HardwareCapabilities, TlbDiscipline};
 use crate::captable::DmaStreamId;
 use crate::console::{Console, Scribe, TaggedConsole};
-use crate::context::{ContextBank, ContextFault, FkContextBank, TaskBootstrap};
+use crate::context::{ContextBank, ContextFault, FakeContextBank, TaskBootstrap};
 use crate::dma::{DmaEngineFault, SocDmaTransfer};
 use crate::domain::{DomainId, FrameAddress, IrqLine, PageAccess, SyscallPayload, VirtualPage};
 use crate::event::{EventSource, KernelEvent};
@@ -201,7 +201,7 @@ impl KernelIntent {
 ///
 /// Unifies [`KernelIntent`] execution, active `EL0` user-context dispatch, and
 /// [`TimerIrqEventSource`] interrupt/tick polling without leaking internal getters.
-pub struct HardwareSubstrate<M, I, T, C = FkContextBank<16>> {
+pub struct HardwareSubstrate<M, I, T, C = FakeContextBank<16>> {
     mmu: M,
     irq_chip: I,
     timer: T,
@@ -220,10 +220,10 @@ impl<M, I, T, C> HardwareSubstrate<M, I, T, C> {
     }
 }
 
-impl<M, I, T> HardwareSubstrate<M, I, T, FkContextBank<16>> {
-    /// Secondary code-free constructor binding `mmu`, `irq_chip`, and `timer` with an idle [`FkContextBank`].
+impl<M, I, T> HardwareSubstrate<M, I, T, FakeContextBank<16>> {
+    /// Secondary code-free constructor binding `mmu`, `irq_chip`, and `timer` with an idle [`FakeContextBank`].
     pub const fn new(mmu: M, irq_chip: I, timer: T) -> Self {
-        Self::with_contexts(mmu, irq_chip, timer, FkContextBank::new())
+        Self::with_contexts(mmu, irq_chip, timer, FakeContextBank::new())
     }
 }
 
@@ -289,7 +289,7 @@ pub enum PlatformFault {
 /// Hardware-inversion contract separating `badger-core` from CPU/MMU/IRQ silicon details.
 ///
 /// Named as a pure domain noun (`Platform` rather than `-er`) in *Elegant Objects* style.
-/// Concrete implementations (`Aarch64Platform`, `LinuxSimPlatform`, [`FkPlatform`]) compose
+/// Concrete implementations (`Aarch64Platform`, `LinuxSimPlatform`, [`FakePlatform`]) compose
 /// cleanly with decorators such as [`AsidCompensatedPlatform`], [`CheckedMmuPlatform`], and
 /// [`TracedPlatform`].
 pub trait Platform {
@@ -782,7 +782,7 @@ impl<P: PageSpace> PageSpace for PeriodicTimerPlatform<P> {
     }
 }
 
-/// Scripted `no_std` queue of [`KernelEvent`]s replayed by [`FkPlatform`].
+/// Scripted `no_std` queue of [`KernelEvent`]s replayed by [`FakePlatform`].
 struct EventScript<const N: usize> {
     events: [KernelEvent; N],
     len: usize,
@@ -801,7 +801,7 @@ impl<const N: usize> EventScript<N> {
     }
 
     fn push(&mut self, event: KernelEvent) {
-        assert!(self.len < N, "FkPlatform scripted event queue exhausted");
+        assert!(self.len < N, "FakePlatform scripted event queue exhausted");
         self.events[self.len] = event;
         self.len += 1;
     }
@@ -818,7 +818,7 @@ impl<const N: usize> EventScript<N> {
     }
 }
 
-/// Fail-fast `no_std` journal recording [`KernelIntent`]s applied to [`FkPlatform`].
+/// Fail-fast `no_std` journal recording [`KernelIntent`]s applied to [`FakePlatform`].
 struct IntentJournal<const N: usize> {
     entries: [KernelIntent; N],
     len: usize,
@@ -833,7 +833,7 @@ impl<const N: usize> IntentJournal<N> {
     }
 
     fn record(&mut self, intent: KernelIntent) {
-        assert!(self.len < N, "FkPlatform intent log exhausted");
+        assert!(self.len < N, "FakePlatform intent log exhausted");
         self.entries[self.len] = intent;
         self.len += 1;
     }
@@ -843,18 +843,18 @@ impl<const N: usize> IntentJournal<N> {
     }
 }
 
-/// First-class fake [`Platform`] (`FkPlatform`) for deterministic `no_std` unit testing.
+/// First-class fake [`Platform`] (`FakePlatform`) for deterministic `no_std` unit testing.
 ///
 /// Replays a scripted sequence of `KernelEvent`s (defaulting to [`KernelEvent::IdleWake`]
 /// once exhausted) and records every issued [`KernelIntent`] with fail-fast capacity checks.
-pub struct FkPlatform<const MAX_EVENTS: usize, const MAX_INTENTS: usize> {
+pub struct FakePlatform<const MAX_EVENTS: usize, const MAX_INTENTS: usize> {
     banner: (&'static str, &'static str),
     capabilities: HardwareCapabilities,
     script: EventScript<MAX_EVENTS>,
     journal: IntentJournal<MAX_INTENTS>,
 }
 
-impl<const MAX_EVENTS: usize, const MAX_INTENTS: usize> FkPlatform<MAX_EVENTS, MAX_INTENTS> {
+impl<const MAX_EVENTS: usize, const MAX_INTENTS: usize> FakePlatform<MAX_EVENTS, MAX_INTENTS> {
     /// Constructs a fake platform with the given identity labels and [`HardwareCapabilities`].
     pub const fn new(
         architecture: &'static str,
@@ -886,7 +886,7 @@ impl<const MAX_EVENTS: usize, const MAX_INTENTS: usize> FkPlatform<MAX_EVENTS, M
 }
 
 impl<const MAX_EVENTS: usize, const MAX_INTENTS: usize> Platform
-    for FkPlatform<MAX_EVENTS, MAX_INTENTS>
+    for FakePlatform<MAX_EVENTS, MAX_INTENTS>
 {
     fn announce(&self, console: &mut dyn Console) {
         Scribe::new(console).inscribe_line(format_args!(
@@ -913,7 +913,7 @@ impl<const MAX_EVENTS: usize, const MAX_INTENTS: usize> Platform
 mod tests {
     use super::*;
     use crate::capabilities::{AsidSupport, IommuSupport, PacSupport};
-    use crate::console::FkConsole;
+    use crate::console::FakeConsole;
 
     #[test]
     fn asid_compensated_decorator_injects_tlb_flush_only_when_asids_are_absent() {
@@ -922,7 +922,7 @@ mod tests {
             IommuSupport::Absent,
             PacSupport::Absent,
         );
-        let mut raw = FkPlatform::<4, 8>::new("riscv64", "S-Mode", no_asid_caps);
+        let mut raw = FakePlatform::<4, 8>::new("riscv64", "S-Mode", no_asid_caps);
         {
             let mut decorated = AsidCompensatedPlatform::new(&mut raw);
             // Switching to already-active KERNEL domain (0) is elided:
@@ -950,7 +950,7 @@ mod tests {
             IommuSupport::HardwareIsolated,
             PacSupport::Hardware,
         );
-        let mut raw = FkPlatform::<4, 8>::new("aarch64", "EL1", hw_asid_caps);
+        let mut raw = FakePlatform::<4, 8>::new("aarch64", "EL1", hw_asid_caps);
         {
             let mut decorated = AsidCompensatedPlatform::new(&mut raw);
             decorated
@@ -970,7 +970,7 @@ mod tests {
             IommuSupport::Absent,
             PacSupport::Absent,
         );
-        let mut raw = FkPlatform::<2, 8>::new("fake64", "EL1", caps);
+        let mut raw = FakePlatform::<2, 8>::new("fake64", "EL1", caps);
         let dom_a = DomainId::new(1);
         let dom_b = DomainId::new(2);
         let vpage = VirtualPage::from_page_number(4);
@@ -1059,8 +1059,8 @@ mod tests {
             IommuSupport::Absent,
             PacSupport::Absent,
         );
-        let mut raw = FkPlatform::<2, 4>::new("fake64", "EL1", caps);
-        let mut trace = FkConsole::<256>::new();
+        let mut raw = FakePlatform::<2, 4>::new("fake64", "EL1", caps);
+        let mut trace = FakeConsole::<256>::new();
         {
             let mut traced = TracedPlatform::new(&mut raw, &mut trace);
             traced
@@ -1075,7 +1075,7 @@ mod tests {
 
     #[test]
     fn ownership_guarded_platform_enforces_exclusive_and_frozen_page_states() {
-        use crate::frame::{FkFramePool, FrameSpan};
+        use crate::frame::{FakeFramePool, FrameSpan};
         use crate::ownership::OwnedPageSpace;
 
         let caps = HardwareCapabilities::new(
@@ -1083,9 +1083,9 @@ mod tests {
             IommuSupport::Absent,
             PacSupport::Absent,
         );
-        let mut raw = FkPlatform::<2, 8>::new("aarch64", "EL1", caps);
+        let mut raw = FakePlatform::<2, 8>::new("aarch64", "EL1", caps);
         let span = FrameSpan::new(FrameAddress::from_aligned(0x4000_0000).unwrap(), 2);
-        let mut pool = FkFramePool::<2>::new();
+        let mut pool = FakeFramePool::<2>::new();
         pool.seed_span(span);
 
         let dom1 = DomainId::new(1);
@@ -1164,20 +1164,20 @@ mod tests {
 
     #[test]
     fn hardware_substrate_executes_timer_intents_and_demuxes_timer_ticks() {
-        use crate::irq::{FkIrqChip, SafeIrqChip};
-        use crate::mmu::FkMmu;
-        use crate::timer::{FkTimer, SafeTimer};
+        use crate::irq::{FakeIrqChip, SafeIrqChip};
+        use crate::mmu::FakeMmu;
+        use crate::timer::{FakeTimer, SafeTimer};
 
         let ppi = IrqLine::new(30);
         let min_q = TimerQuantum::from_micros(100).unwrap();
         let max_q = TimerQuantum::from_millis(1_000).unwrap();
         let ten_ms = TimerQuantum::from_millis(10).unwrap();
 
-        let mmu = FkMmu::<8>::new();
-        let mut raw_irq = FkIrqChip::<64, 8>::new();
+        let mmu = FakeMmu::<8>::new();
+        let mut raw_irq = FakeIrqChip::<64, 8>::new();
         raw_irq.raise(ppi);
 
-        let mut raw_timer = FkTimer::<4>::new(ppi);
+        let mut raw_timer = FakeTimer::<4>::new(ppi);
         raw_timer.queue_tick(10_000_000);
 
         let mut substrate = HardwareSubstrate::new(
@@ -1215,7 +1215,7 @@ mod tests {
             IommuSupport::Absent,
             PacSupport::Absent,
         );
-        let mut raw = FkPlatform::<2, 8>::new("aarch64", "EL1", caps);
+        let mut raw = FakePlatform::<2, 8>::new("aarch64", "EL1", caps);
         let ten_ms = TimerQuantum::from_millis(10).unwrap();
 
         {
@@ -1232,7 +1232,7 @@ mod tests {
         assert_eq!(raw.recorded_intents(), &[KernelIntent::ArmTimer(ten_ms)]);
 
         // Also commutes when wrapped inside AsidCompensatedPlatform:
-        let mut inner_raw = FkPlatform::<2, 8>::new("aarch64", "EL1", caps);
+        let mut inner_raw = FakePlatform::<2, 8>::new("aarch64", "EL1", caps);
         {
             let mut reversed =
                 AsidCompensatedPlatform::new(PeriodicTimerPlatform::new(ten_ms, &mut inner_raw));

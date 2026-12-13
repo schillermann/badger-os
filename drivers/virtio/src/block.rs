@@ -1,5 +1,5 @@
 //! Pure `#![forbid(unsafe_code)]` VirtIO 1.2 Block Driver (Section 5.2), [`BlockDevice`]
-//! contract, composable Elegant Objects decorators, and deterministic [`FkBlockDevice`].
+//! contract, composable Elegant Objects decorators, and deterministic [`FakeBlockDevice`].
 
 use core::fmt;
 use core::sync::atomic::{fence, AtomicU8, Ordering};
@@ -28,12 +28,12 @@ const VIRTIO_BLK_S_UNSUPP: u8 = 2;
 const DEFAULT_POLL_BUDGET: u32 = 1_000_000;
 
 /// Hardware-inversion contract translating driver virtual buffer pointers to DMA physical addresses.
-pub trait AddressTranslator {
+pub trait AddressMap {
     /// Translates virtual pointer `virt` into the physical address visible to the VirtIO device.
     fn virt_to_phys(&self, virt: *const u8) -> u64;
 }
 
-impl<T: AddressTranslator + ?Sized> AddressTranslator for &T {
+impl<T: AddressMap + ?Sized> AddressMap for &T {
     fn virt_to_phys(&self, virt: *const u8) -> u64 {
         (**self).virt_to_phys(virt)
     }
@@ -41,9 +41,9 @@ impl<T: AddressTranslator + ?Sized> AddressTranslator for &T {
 
 /// Identity translator (`phys == virt`) for host tests and identity-mapped DMA arenas.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct IdentityTranslator;
+pub struct IdentityMap;
 
-impl IdentityTranslator {
+impl IdentityMap {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn new() -> Self {
@@ -51,7 +51,7 @@ impl IdentityTranslator {
     }
 }
 
-impl AddressTranslator for IdentityTranslator {
+impl AddressMap for IdentityMap {
     fn virt_to_phys(&self, virt: *const u8) -> u64 {
         virt as usize as u64
     }
@@ -59,11 +59,11 @@ impl AddressTranslator for IdentityTranslator {
 
 /// Linear higher-half translator (`phys = virt - va_offset`) for `TTBR1_EL1` kernel brings-up.
 #[derive(Clone, Copy, Debug)]
-pub struct LinearOffsetTranslator {
+pub struct LinearOffsetMap {
     va_offset: u64,
 }
 
-impl LinearOffsetTranslator {
+impl LinearOffsetMap {
     /// Code-free primary constructor binding `va_offset`.
     #[must_use]
     pub const fn new(va_offset: u64) -> Self {
@@ -71,7 +71,7 @@ impl LinearOffsetTranslator {
     }
 }
 
-impl AddressTranslator for LinearOffsetTranslator {
+impl AddressMap for LinearOffsetMap {
     fn virt_to_phys(&self, virt: *const u8) -> u64 {
         (virt as usize as u64).wrapping_sub(self.va_offset)
     }
@@ -205,10 +205,10 @@ impl AlignedBlkStatus {
     }
 }
 
-/// Pinned DMA backing memory for [`VirtioBlockDriver`].
+/// Pinned DMA backing memory for [`VirtioBlock`].
 ///
 /// Keeping DMA rings and bounce buffers in a separate caller-owned struct borrowed by
-/// [`VirtioBlockDriver`] guarantees physical addresses registered with VirtIO hardware
+/// [`VirtioBlock`] guarantees physical addresses registered with VirtIO hardware
 /// never shift if the driver handle itself is moved.
 #[repr(C, align(4096))]
 pub struct VirtioBlkMemory {
@@ -238,7 +238,7 @@ impl Default for VirtioBlkMemory {
 }
 
 /// Pure `#![forbid(unsafe_code)]` VirtIO 1.2 Block Driver implementing [`BlockDevice`].
-pub struct VirtioBlockDriver<'a, B, C, T> {
+pub struct VirtioBlock<'a, B, C, T> {
     transport: VirtioMmioTransport<B>,
     memory: &'a mut VirtioBlkMemory,
     cache: C,
@@ -249,9 +249,7 @@ pub struct VirtioBlockDriver<'a, B, C, T> {
     poll_budget: u32,
 }
 
-impl<'a, B: MmioRegisterBus, C: CacheCoherency, T: AddressTranslator>
-    VirtioBlockDriver<'a, B, C, T>
-{
+impl<'a, B: MmioRegisterBus, C: CacheCoherency, T: AddressMap> VirtioBlock<'a, B, C, T> {
     /// Probes, negotiates VirtIO 1.2 block features, configures Queue 0, and activates the device.
     pub fn initialize(
         mut transport: VirtioMmioTransport<B>,
@@ -393,8 +391,8 @@ impl<'a, B: MmioRegisterBus, C: CacheCoherency, T: AddressTranslator>
     }
 }
 
-impl<B: MmioRegisterBus, C: CacheCoherency, T: AddressTranslator> BlockDevice
-    for VirtioBlockDriver<'_, B, C, T>
+impl<B: MmioRegisterBus, C: CacheCoherency, T: AddressMap> BlockDevice
+    for VirtioBlock<'_, B, C, T>
 {
     fn sector_count(&self) -> u64 {
         self.sectors
@@ -652,12 +650,12 @@ impl<D: BlockDevice> BlockDevice for CountedBlock<D> {
 
 /// Deterministic in-memory [`BlockDevice`] fake with fixed `SECTORS` capacity for host tests and
 /// `adapter-linux-sim`.
-pub struct FkBlockDevice<const SECTORS: usize> {
+pub struct FakeBlockDevice<const SECTORS: usize> {
     storage: [[u8; SECTOR_SIZE]; SECTORS],
     flushes: u64,
 }
 
-impl<const SECTORS: usize> FkBlockDevice<SECTORS> {
+impl<const SECTORS: usize> FakeBlockDevice<SECTORS> {
     /// Code-free primary constructor allocating `SECTORS` zeroed 512-byte sectors.
     #[must_use]
     pub const fn new() -> Self {
@@ -674,13 +672,13 @@ impl<const SECTORS: usize> FkBlockDevice<SECTORS> {
     }
 }
 
-impl<const SECTORS: usize> Default for FkBlockDevice<SECTORS> {
+impl<const SECTORS: usize> Default for FakeBlockDevice<SECTORS> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const SECTORS: usize> BlockDevice for FkBlockDevice<SECTORS> {
+impl<const SECTORS: usize> BlockDevice for FakeBlockDevice<SECTORS> {
     fn sector_count(&self) -> u64 {
         SECTORS as u64
     }
@@ -735,7 +733,7 @@ mod tests {
 
     #[test]
     fn fk_block_bounded_readonly_and_counted_decorators_compose() {
-        let mut raw = FkBlockDevice::<16>::new();
+        let mut raw = FakeBlockDevice::<16>::new();
         let mut pattern = [0_u8; SECTOR_SIZE];
         pattern[..8].copy_from_slice(b"BADGEROS");
         raw.write_sector(SectorId::new(4), &pattern).unwrap();

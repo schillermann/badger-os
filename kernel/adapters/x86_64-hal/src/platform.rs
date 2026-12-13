@@ -7,7 +7,7 @@
 #![forbid(unsafe_code)]
 
 use badger_core::{
-    AsidSupport, Console, ContextBank, DriverAdmissionPolicy, EventSource, FkContextBank,
+    AsidSupport, Console, ContextBank, DriverAdmissionPolicy, EventSource, FakeContextBank,
     HardwareCapabilities, HardwareSubstrate, Iommu, IommuSupport, IrqChip, KernelEvent,
     KernelIntent, Mmu, PacSupport, Platform, PlatformFault, PrioritizedEventSource, Scribe, Timer,
 };
@@ -36,12 +36,12 @@ impl<C: X86CpuControl + ?Sized> X86CpuControl for &mut C {
 
 /// Deterministic fake [`X86CpuControl`] counting `sti; cli` pulses and `hlt` calls for host tests.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct FkX86CpuControl {
+pub struct FakeX86CpuControl {
     irq_pulses: u64,
     halts: u64,
 }
 
-impl FkX86CpuControl {
+impl FakeX86CpuControl {
     /// Primary code-free constructor.
     #[must_use]
     pub const fn new() -> Self {
@@ -64,7 +64,7 @@ impl FkX86CpuControl {
     }
 }
 
-impl X86CpuControl for FkX86CpuControl {
+impl X86CpuControl for FakeX86CpuControl {
     fn pulse_irq_window(&mut self) {
         self.irq_pulses = self.irq_pulses.saturating_add(1);
     }
@@ -76,7 +76,7 @@ impl X86CpuControl for FkX86CpuControl {
 
 /// x86_64 Long-Mode CPU descriptor reporting negotiated PCID & VT-d/AMD-Vi silicon capabilities.
 #[derive(Clone, Copy, Debug)]
-pub struct X86_64Cpu<C = FkX86CpuControl> {
+pub struct X86_64Cpu<C = FakeX86CpuControl> {
     control: C,
     pcid_bits: u8,
     iommu_vendor: Option<IommuVendor>,
@@ -172,8 +172,15 @@ impl<C: X86CpuControl> X86_64Cpu<C> {
 
 /// x86_64 hardware [`Platform`] uniting synchronous trap delivery, `badger-core`'s 4-plane
 /// [`HardwareSubstrate`] (`Mmu` + `IrqChip` + `Timer` + `ContextBank`), and hardware [`Iommu`].
-pub struct X86_64Platform<S, M, I, T, C = FkContextBank<16>, D = X86Iommu<64>, K = FkX86CpuControl>
-{
+pub struct X86_64Platform<
+    S,
+    M,
+    I,
+    T,
+    C = FakeContextBank<16>,
+    D = X86Iommu<64>,
+    K = FakeX86CpuControl,
+> {
     cpu: X86_64Cpu<K>,
     traps: S,
     substrate: HardwareSubstrate<M, I, T, C>,

@@ -5,7 +5,7 @@
 //! - Typed capability handles ([`ChannelHandle`], linear [`ExclusivePage`], shareable [`FrozenPage`],
 //!   [`MmioHandle`], [`IrqHandle`], [`DmaHandle`], [`TimerHandle`]).
 //! - Composable [`SyscallGate`] decorators ([`ValidatedGate`], [`SealedGate`], [`CappedGate`],
-//!   [`RetriedGate`], [`CountedGate`], [`TracedGate`], [`SafeGate`]) and deterministic [`FkGate`].
+//!   [`RetriedGate`], [`CountedGate`], [`TracedGate`], [`SafeGate`]) and deterministic [`FakeGate`].
 //! - Safe high-level [`Channel`] IPC wrappers (`send`, `receive`, `call`, `reply`, `try_send`,
 //!   `try_receive`, `send_exclusive`, `freeze_and_send`, `call_moving`).
 //! - Reusable 4 KiB envelope pages ([`PageBuffer`], [`EnvelopePage`], [`FrozenEnvelope`],
@@ -43,7 +43,7 @@ pub use envelope::{
     ENVELOPE_MAGIC, ENVELOPE_VERSION, PAGE_SIZE,
 };
 pub use gate::{
-    CappedGate, CountedGate, FkGate, RetriedGate, RingTrace, SafeGate, SealedGate, SyscallGate,
+    CappedGate, CountedGate, FakeGate, RetriedGate, RingTrace, SafeGate, SealedGate, SyscallGate,
     TraceEntry, TraceSink, TracedGate, ValidatedGate,
 };
 pub use handle::{

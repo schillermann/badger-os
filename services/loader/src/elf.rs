@@ -22,7 +22,7 @@ pub const USER_VA_LIMIT: u64 = 0x0001_0000_0000_0000;
 /// Maximum `PT_LOAD` segments tracked in a single [`DynamicElf`].
 pub const MAX_LOAD_SEGMENTS: usize = 8;
 
-/// Default page capacity of [`FkPageCanvas`].
+/// Default page capacity of [`FakePageCanvas`].
 pub const DEFAULT_CANVAS_PAGES: usize = 64;
 
 const ELF_MAGIC: [u8; 4] = *b"\x7fELF";
@@ -510,14 +510,14 @@ impl RelaEntry {
 
 /// Parsed `PT_DYNAMIC` metadata extracted from an `ET_DYN` image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DynamicInfo {
+pub struct ElfDynamic {
     rela_vaddr: Option<u64>,
     rela_size: u64,
     rela_ent: u64,
     flags_1: u64,
 }
 
-impl DynamicInfo {
+impl ElfDynamic {
     /// Whether `DF_1_PIE` is advertised in `DT_FLAGS_1`.
     #[must_use]
     pub const fn is_marked_pie(&self) -> bool {
@@ -544,7 +544,7 @@ pub struct DynamicElf<'a> {
     entry_vaddr: u64,
     segments: [Option<LoadSegment<'a>>; MAX_LOAD_SEGMENTS],
     segment_count: usize,
-    dynamic: Option<DynamicInfo>,
+    dynamic: Option<ElfDynamic>,
     relro: Option<RelroWindow>,
 }
 
@@ -696,7 +696,7 @@ impl<'a> DynamicElf<'a> {
         Ok(elf)
     }
 
-    fn parse_dynamic(cur: LeBytes<'_>, off: usize, len: usize) -> Result<DynamicInfo, ElfFault> {
+    fn parse_dynamic(cur: LeBytes<'_>, off: usize, len: usize) -> Result<ElfDynamic, ElfFault> {
         let mut rela_vaddr = None;
         let mut rela_size = 0u64;
         let mut rela_ent = 0u64;
@@ -728,7 +728,7 @@ impl<'a> DynamicElf<'a> {
             return Err(ElfFault::InvalidDynamicTable);
         }
 
-        Ok(DynamicInfo {
+        Ok(ElfDynamic {
             rela_vaddr,
             rela_size,
             rela_ent,
@@ -817,7 +817,7 @@ impl<'a> DynamicElf<'a> {
 
     /// Parsed `PT_DYNAMIC` metadata, if present.
     #[must_use]
-    pub const fn dynamic(&self) -> Option<DynamicInfo> {
+    pub const fn dynamic(&self) -> Option<ElfDynamic> {
         self.dynamic
     }
 
@@ -1052,7 +1052,7 @@ pub trait PageCanvas {
 }
 
 #[derive(Clone, Copy)]
-struct FakePageSlot {
+struct StoredPageSlot {
     owner_id: u64,
     page_va: u64,
     perm: PagePerm,
@@ -1060,11 +1060,11 @@ struct FakePageSlot {
 }
 
 /// Deterministic zero-heap [`PageCanvas`] fake for host simulation and unit tests.
-pub struct FkPageCanvas<const MAX_PAGES: usize = DEFAULT_CANVAS_PAGES> {
-    slots: [Option<FakePageSlot>; MAX_PAGES],
+pub struct FakePageCanvas<const MAX_PAGES: usize = DEFAULT_CANVAS_PAGES> {
+    slots: [Option<StoredPageSlot>; MAX_PAGES],
 }
 
-impl<const MAX_PAGES: usize> FkPageCanvas<MAX_PAGES> {
+impl<const MAX_PAGES: usize> FakePageCanvas<MAX_PAGES> {
     /// Code-free primary constructor creating an empty page canvas.
     #[must_use]
     pub const fn new() -> Self {
@@ -1115,13 +1115,13 @@ impl<const MAX_PAGES: usize> FkPageCanvas<MAX_PAGES> {
     }
 }
 
-impl<const MAX_PAGES: usize> Default for FkPageCanvas<MAX_PAGES> {
+impl<const MAX_PAGES: usize> Default for FakePageCanvas<MAX_PAGES> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const MAX_PAGES: usize> PageCanvas for FkPageCanvas<MAX_PAGES> {
+impl<const MAX_PAGES: usize> PageCanvas for FakePageCanvas<MAX_PAGES> {
     fn map_page(
         &mut self,
         owner_id: u64,
@@ -1151,7 +1151,7 @@ impl<const MAX_PAGES: usize> PageCanvas for FkPageCanvas<MAX_PAGES> {
             .ok_or(ElfFault::CanvasExhausted)?;
         let mut page = [0u8; PAGE_BYTES as usize];
         page[page_offset..page_offset + bytes.len()].copy_from_slice(bytes);
-        *free = Some(FakePageSlot {
+        *free = Some(StoredPageSlot {
             owner_id,
             page_va,
             perm,
@@ -1208,14 +1208,14 @@ impl<const MAX_PAGES: usize> PageCanvas for FkPageCanvas<MAX_PAGES> {
 /// with `PT_LOAD` (`RX` code + `RW` data), `PT_DYNAMIC` (`DT_RELA`), and `PT_GNU_RELRO`
 /// for host simulation, shell demos, and tests.
 #[derive(Clone, Copy, Debug)]
-pub struct SyntheticElfBuilder {
+pub struct SyntheticElf {
     arch: ElfArch,
     kind: ElfKind,
     with_relro: bool,
     reloc_addend: i64,
 }
 
-impl SyntheticElfBuilder {
+impl SyntheticElf {
     /// Primary code-free constructor.
     #[must_use]
     pub const fn new(arch: ElfArch, kind: ElfKind, with_relro: bool, reloc_addend: i64) -> Self {
@@ -1269,7 +1269,7 @@ impl SyntheticElfBuilder {
             2
         };
 
-        let mut writer = LeWriter::new(out);
+        let mut writer = LeOutput::new(out);
 
         // ELF64 header
         writer.put_bytes(0, &ELF_MAGIC);
@@ -1370,11 +1370,11 @@ impl SyntheticElfBuilder {
 }
 
 /// Little-endian mutable byte writer object mirroring [`LeBytes`] without free helper functions.
-struct LeWriter<'a> {
+struct LeOutput<'a> {
     raw: &'a mut [u8],
 }
 
-impl<'a> LeWriter<'a> {
+impl<'a> LeOutput<'a> {
     fn new(raw: &'a mut [u8]) -> Self {
         Self { raw }
     }
@@ -1429,7 +1429,7 @@ mod tests {
     #[test]
     fn pie_elf_relocates_rela_entries_and_freezes_relro_to_readonly() {
         let mut buf = [0u8; 0x600];
-        let len = SyntheticElfBuilder::aarch64_pie(0x1200)
+        let len = SyntheticElf::aarch64_pie(0x1200)
             .write_into(&mut buf)
             .expect("synthetic PIE build");
 
@@ -1441,7 +1441,7 @@ mod tests {
         assert!(elf.relro().is_some());
 
         let bias = LoadBias::new(0x0000_0001_0000_0000).expect("aligned bias");
-        let mut canvas = FkPageCanvas::<16>::new();
+        let mut canvas = FakePageCanvas::<16>::new();
         let img = elf
             .materialize(7, bias, &mut canvas)
             .expect("materialize PIE");
@@ -1476,13 +1476,13 @@ mod tests {
     #[test]
     fn wx_violation_and_code_targeting_relocation_are_rejected() {
         let mut buf = [0u8; 0x600];
-        let len = SyntheticElfBuilder::aarch64_pie(0x1200)
+        let len = SyntheticElf::aarch64_pie(0x1200)
             .write_into(&mut buf)
             .expect("build");
 
         // Corrupt PHDR 0 flags to PF_R | PF_W | PF_X
         let mut wx_buf = buf;
-        LeWriter::new(&mut wx_buf).put_u32(ELF_HEADER_BYTES + 4, PF_R | PF_W | PF_X);
+        LeOutput::new(&mut wx_buf).put_u32(ELF_HEADER_BYTES + 4, PF_R | PF_W | PF_X);
         assert_eq!(
             DynamicElf::parse(&wx_buf[..len]).unwrap_err(),
             ElfFault::WriteExecuteViolation
@@ -1490,7 +1490,7 @@ mod tests {
 
         // Corrupt DT_RELA r_offset to target the RX text segment (0x1000)
         let mut bad_reloc = buf;
-        LeWriter::new(&mut bad_reloc).put_u64(0x360, 0x1000);
+        LeOutput::new(&mut bad_reloc).put_u64(0x360, 0x1000);
         assert_eq!(
             DynamicElf::parse(&bad_reloc[..len]).unwrap_err(),
             ElfFault::InvalidRelocation

@@ -1,4 +1,4 @@
-//! Right-side Live Task Status Rail (`Expanded`, `Hidden`, and temporary `PeekingRailLayer`)
+//! Right-side Live Task Status Rail (`Expanded`, `Hidden`, and temporary `RailPeekLayer`)
 //! composed from immutable [`Drawable`] objects and decorators.
 
 use badger_abi::TaskStatus;
@@ -408,11 +408,11 @@ impl RightEdgePeek {
 /// view from the right edge when [`RailMode::Hidden`] (outside Fullscreen) and a task newly
 /// reports a problem, before sliding immediately back out to the right.
 #[derive(Clone, Copy, Debug)]
-pub struct PeekingRailLayer<L> {
+pub struct RailPeekLayer<L> {
     origin: L,
 }
 
-impl<L> PeekingRailLayer<L> {
+impl<L> RailPeekLayer<L> {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn new(origin: L) -> Self {
@@ -420,7 +420,7 @@ impl<L> PeekingRailLayer<L> {
     }
 }
 
-impl<L: RenderLayer> RenderLayer for PeekingRailLayer<L> {
+impl<L: RenderLayer> RenderLayer for RailPeekLayer<L> {
     fn paint<F: Framebuffer>(
         &self,
         scene: &DesktopScene<'_>,

@@ -708,15 +708,15 @@ impl<const WORDS: usize, const MAX_FRAMES: usize> PageSpace
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::console::FkConsole;
-    use crate::frame::FkFramePool;
+    use crate::console::FakeConsole;
+    use crate::frame::FakeFramePool;
 
     #[test]
     fn exclusive_move_freeze_share_and_refcounted_reclaim_lifecycle() {
         let span = FrameSpan::new(FrameAddress::from_aligned(0x4000_0000).unwrap(), 4);
-        let mut pool = FkFramePool::<4>::new();
+        let mut pool = FakeFramePool::<4>::new();
         pool.seed_span(span);
-        let mut log = FkConsole::<1024>::new();
+        let mut log = FakeConsole::<1024>::new();
 
         let dom_a = DomainId::new(1);
         let dom_b = DomainId::new(2);
@@ -824,7 +824,7 @@ mod tests {
     #[test]
     fn domain_quota_decorator_tracks_allocations_moves_freezes_and_releases() {
         let span = FrameSpan::new(FrameAddress::from_aligned(0x6000_0000).unwrap(), 4);
-        let mut pool = FkFramePool::<4>::new();
+        let mut pool = FakeFramePool::<4>::new();
         pool.seed_span(span);
 
         let dom1 = DomainId::new(1);
@@ -888,7 +888,7 @@ mod tests {
     #[test]
     fn tracking_exhaustion_does_not_leak_physical_frames_from_pool() {
         let span = FrameSpan::new(FrameAddress::from_aligned(0x5000_0000).unwrap(), 3);
-        let mut pool = FkFramePool::<3>::new();
+        let mut pool = FakeFramePool::<3>::new();
         pool.seed_span(span);
         {
             let mut space = OwnedPageSpace::<_, 1>::new(&mut pool);

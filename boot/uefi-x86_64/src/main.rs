@@ -3,7 +3,7 @@
 //! Encapsulates the raw UEFI `EFI_SYSTEM_TABLE` behind `badger_x86_64::UefiFirmware`, composes
 //! the `Elegant Objects` decorator stack (`PreferredResolutionGop`, `ValidatedAcpiHandoff`,
 //! `AuditedUefiBoot`), executes `ExitBootServices` (with stale-`MapKey` retry) via
-//! `badger_x86_64::UefiBootLoader`, and hands off the immutable `UefiBootInfo` directly to
+//! `badger_x86_64::UefiBootStage`, and hands off the immutable `UefiBoot` directly to
 //! `adapter_x86_64::badger_uefi_entry` under ADR-005 profile isolation.
 
 #![no_std]
@@ -26,8 +26,8 @@ use core::panic::PanicInfo;
 use adapter_x86_64::{badger_uefi_entry, CpuHalt, HardwarePortBus};
 use badger_core::Console;
 use badger_x86_64::{
-    AuditedUefiBoot, BoundedAcpiMemory, BoundedPortBus, Com1Serial, UefiBootInfo, UefiBootLoader,
-    UefiBootSequence, ValidatedAcpiHandoff, COM1_BASE_PORT, COM1_PORT_SPAN,
+    AuditedUefiBoot, BoundedAcpiMemory, BoundedPortBus, Com1Serial, UefiBoot, UefiBootSequence,
+    UefiBootStage, ValidatedAcpiHandoff, COM1_BASE_PORT, COM1_PORT_SPAN,
 };
 
 use ffi::{EfiSystemTable, IdentityAcpiMemory, RawUefiFirmware, EFI_LOAD_ERROR};
@@ -55,20 +55,20 @@ impl UefiStubEntry {
             BoundedAcpiMemory::new(IdentityAcpiMemory::new(), 0x1000, ACPI_IDENTITY_LIMIT);
 
         #[cfg(feature = "profile-desktop")]
-        let handoff: Result<UefiBootInfo, _> = {
+        let handoff: Result<UefiBoot, _> = {
             use badger_x86_64::PreferredResolutionGop;
             let decorated = AuditedUefiBoot::<_, 16>::new(ValidatedAcpiHandoff::new(
                 PreferredResolutionGop::new(raw_fw, 1280, 720),
                 bounded_acpi,
             ));
-            UefiBootLoader::desktop(decorated).prepare_handoff()
+            UefiBootStage::desktop(decorated).prepare_handoff()
         };
 
         #[cfg(feature = "profile-headless")]
-        let handoff: Result<UefiBootInfo, _> = {
+        let handoff: Result<UefiBoot, _> = {
             let decorated =
                 AuditedUefiBoot::<_, 16>::new(ValidatedAcpiHandoff::new(raw_fw, bounded_acpi));
-            UefiBootLoader::headless(decorated).prepare_handoff()
+            UefiBootStage::headless(decorated).prepare_handoff()
         };
 
         match handoff {

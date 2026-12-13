@@ -1,16 +1,16 @@
-//! Zero-heap terminal I/O contracts ([`LineReader`], [`LineWriter`], [`Terminal`]),
-//! deterministic [`MemoryTerminal`], and composable Elegant Objects decorators
+//! Zero-heap terminal I/O contracts ([`LineInput`], [`LineOutput`], [`Terminal`]),
+//! deterministic [`BufferedTerminal`], and composable Elegant Objects decorators
 //! ([`PromptedTerminal`], [`TranscriptTerminal`]).
 
 use core::fmt;
 
-/// Default maximum line width in [`MemoryTerminal`] and [`TranscriptTerminal`].
+/// Default maximum line width in [`BufferedTerminal`] and [`TranscriptTerminal`].
 pub const DEFAULT_LINE_WIDTH: usize = 128;
 
-/// Default line capacity in [`MemoryTerminal`] and [`TranscriptTerminal`].
+/// Default line capacity in [`BufferedTerminal`] and [`TranscriptTerminal`].
 pub const DEFAULT_TERMINAL_LINES: usize = 32;
 
-/// Typed failure returned by [`LineReader`] / [`LineWriter`] implementations.
+/// Typed failure returned by [`LineInput`] / [`LineOutput`] implementations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TerminalFault {
     /// Input or output line exceeded the terminal's fixed line buffer capacity.
@@ -32,21 +32,21 @@ impl fmt::Display for TerminalFault {
 }
 
 /// Sink contract for writing complete text lines to an interactive terminal.
-pub trait LineWriter {
+pub trait LineOutput {
     /// Writes one line (without trailing newline) to the terminal.
     fn write_line(&mut self, line: &str) -> Result<(), TerminalFault>;
 }
 
 /// Source contract for reading complete command lines from an interactive terminal.
-pub trait LineReader {
+pub trait LineInput {
     /// Reads the next input line into `buf`, returning `Ok(None)` at EOF.
     fn read_line<'a>(&mut self, buf: &'a mut [u8]) -> Result<Option<&'a str>, TerminalFault>;
 }
 
 /// Combined interactive terminal contract.
-pub trait Terminal: LineReader + LineWriter {}
+pub trait Terminal: LineInput + LineOutput {}
 
-impl<T: LineReader + LineWriter> Terminal for T {}
+impl<T: LineInput + LineOutput> Terminal for T {}
 
 /// Fixed-capacity stack-resident UTF-8 line value object.
 #[derive(Clone, Copy, Debug)]
@@ -82,7 +82,7 @@ impl<const WIDTH: usize> FixedLine<WIDTH> {
 }
 
 /// Deterministic zero-heap [`Terminal`] backed by fixed-capacity input and output line queues.
-pub struct MemoryTerminal<
+pub struct BufferedTerminal<
     const LINES: usize = DEFAULT_TERMINAL_LINES,
     const WIDTH: usize = DEFAULT_LINE_WIDTH,
 > {
@@ -93,7 +93,7 @@ pub struct MemoryTerminal<
     out_len: usize,
 }
 
-impl<const LINES: usize, const WIDTH: usize> MemoryTerminal<LINES, WIDTH> {
+impl<const LINES: usize, const WIDTH: usize> BufferedTerminal<LINES, WIDTH> {
     /// Code-free primary constructor initializing empty input and output buffers.
     #[must_use]
     pub const fn new() -> Self {
@@ -133,13 +133,13 @@ impl<const LINES: usize, const WIDTH: usize> MemoryTerminal<LINES, WIDTH> {
     }
 }
 
-impl<const LINES: usize, const WIDTH: usize> Default for MemoryTerminal<LINES, WIDTH> {
+impl<const LINES: usize, const WIDTH: usize> Default for BufferedTerminal<LINES, WIDTH> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const LINES: usize, const WIDTH: usize> LineReader for MemoryTerminal<LINES, WIDTH> {
+impl<const LINES: usize, const WIDTH: usize> LineInput for BufferedTerminal<LINES, WIDTH> {
     fn read_line<'a>(&mut self, buf: &'a mut [u8]) -> Result<Option<&'a str>, TerminalFault> {
         if self.in_head >= self.in_tail {
             return Ok(None);
@@ -156,7 +156,7 @@ impl<const LINES: usize, const WIDTH: usize> LineReader for MemoryTerminal<LINES
     }
 }
 
-impl<const LINES: usize, const WIDTH: usize> LineWriter for MemoryTerminal<LINES, WIDTH> {
+impl<const LINES: usize, const WIDTH: usize> LineOutput for BufferedTerminal<LINES, WIDTH> {
     fn write_line(&mut self, line: &str) -> Result<(), TerminalFault> {
         if self.out_len >= LINES {
             return Err(TerminalFault::OutputFull);
@@ -192,7 +192,7 @@ impl<'p, T> PromptedTerminal<'p, T> {
     }
 }
 
-impl<T: Terminal> LineReader for PromptedTerminal<'_, T> {
+impl<T: Terminal> LineInput for PromptedTerminal<'_, T> {
     fn read_line<'a>(&mut self, buf: &'a mut [u8]) -> Result<Option<&'a str>, TerminalFault> {
         let maybe_line = self.origin.read_line(buf)?;
         if let Some(line) = maybe_line {
@@ -212,7 +212,7 @@ impl<T: Terminal> LineReader for PromptedTerminal<'_, T> {
     }
 }
 
-impl<T: LineWriter> LineWriter for PromptedTerminal<'_, T> {
+impl<T: LineOutput> LineOutput for PromptedTerminal<'_, T> {
     fn write_line(&mut self, line: &str) -> Result<(), TerminalFault> {
         self.origin.write_line(line)
     }
@@ -276,7 +276,7 @@ impl<T, const LINES: usize, const WIDTH: usize> TranscriptTerminal<T, LINES, WID
     }
 }
 
-impl<T: LineReader, const LINES: usize, const WIDTH: usize> LineReader
+impl<T: LineInput, const LINES: usize, const WIDTH: usize> LineInput
     for TranscriptTerminal<T, LINES, WIDTH>
 {
     fn read_line<'a>(&mut self, buf: &'a mut [u8]) -> Result<Option<&'a str>, TerminalFault> {
@@ -284,7 +284,7 @@ impl<T: LineReader, const LINES: usize, const WIDTH: usize> LineReader
     }
 }
 
-impl<T: LineWriter, const LINES: usize, const WIDTH: usize> LineWriter
+impl<T: LineOutput, const LINES: usize, const WIDTH: usize> LineOutput
     for TranscriptTerminal<T, LINES, WIDTH>
 {
     fn write_line(&mut self, line: &str) -> Result<(), TerminalFault> {
@@ -301,7 +301,7 @@ impl<T: LineWriter, const LINES: usize, const WIDTH: usize> LineWriter
 }
 
 /// Sink contract for writing inline text (such as live prompts) without a trailing newline.
-pub trait InlineWriter {
+pub trait InlineOutput {
     /// Writes `text` directly to the output stream and flushes it immediately.
     fn write_inline(&mut self, text: &str) -> Result<(), TerminalFault>;
 }
@@ -324,11 +324,11 @@ pub trait ByteSink {
 /// Composable Decorator around any [`ByteSink`] translating `\n` into `\r\n` for raw serial UARTs.
 pub struct CrLfByteSink<W> {
     origin: W,
-    prev_cr: CrState,
+    prev_cr: CarriageReturnState,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CrState {
+enum CarriageReturnState {
     Normal,
     SawCr,
 }
@@ -339,7 +339,7 @@ impl<W> CrLfByteSink<W> {
     pub const fn new(origin: W) -> Self {
         Self {
             origin,
-            prev_cr: CrState::Normal,
+            prev_cr: CarriageReturnState::Normal,
         }
     }
 
@@ -352,14 +352,14 @@ impl<W> CrLfByteSink<W> {
 
 impl<W: ByteSink> ByteSink for CrLfByteSink<W> {
     fn write_byte(&mut self, byte: u8) {
-        if byte == b'\n' && self.prev_cr == CrState::Normal {
+        if byte == b'\n' && self.prev_cr == CarriageReturnState::Normal {
             self.origin.write_byte(b'\r');
         }
         self.origin.write_byte(byte);
         self.prev_cr = if byte == b'\r' {
-            CrState::SawCr
+            CarriageReturnState::SawCr
         } else {
-            CrState::Normal
+            CarriageReturnState::Normal
         };
     }
 
@@ -500,7 +500,7 @@ impl<R, W> SerialTerminal<R, W, Vt100Echo> {
     }
 }
 
-impl<R: ByteSource, W: ByteSink, E: KeystrokeEcho> LineReader for SerialTerminal<R, W, E> {
+impl<R: ByteSource, W: ByteSink, E: KeystrokeEcho> LineInput for SerialTerminal<R, W, E> {
     fn read_line<'a>(&mut self, buf: &'a mut [u8]) -> Result<Option<&'a str>, TerminalFault> {
         let mut len = 0usize;
         let mut capacity = LineCapacity::Fitting;
@@ -566,7 +566,7 @@ impl<R: ByteSource, W: ByteSink, E: KeystrokeEcho> LineReader for SerialTerminal
     }
 }
 
-impl<R, W: ByteSink, E> LineWriter for SerialTerminal<R, W, E> {
+impl<R, W: ByteSink, E> LineOutput for SerialTerminal<R, W, E> {
     fn write_line(&mut self, line: &str) -> Result<(), TerminalFault> {
         for &byte in line.as_bytes() {
             self.writer.write_byte(byte);
@@ -577,7 +577,7 @@ impl<R, W: ByteSink, E> LineWriter for SerialTerminal<R, W, E> {
     }
 }
 
-impl<R, W: ByteSink, E> InlineWriter for SerialTerminal<R, W, E> {
+impl<R, W: ByteSink, E> InlineOutput for SerialTerminal<R, W, E> {
     fn write_inline(&mut self, text: &str) -> Result<(), TerminalFault> {
         for &byte in text.as_bytes() {
             self.writer.write_byte(byte);
@@ -607,20 +607,20 @@ impl<'p, T> LivePromptTerminal<'p, T> {
     }
 }
 
-impl<T: Terminal + InlineWriter> LineReader for LivePromptTerminal<'_, T> {
+impl<T: Terminal + InlineOutput> LineInput for LivePromptTerminal<'_, T> {
     fn read_line<'a>(&mut self, buf: &'a mut [u8]) -> Result<Option<&'a str>, TerminalFault> {
         self.origin.write_inline(self.prompt)?;
         self.origin.read_line(buf)
     }
 }
 
-impl<T: LineWriter> LineWriter for LivePromptTerminal<'_, T> {
+impl<T: LineOutput> LineOutput for LivePromptTerminal<'_, T> {
     fn write_line(&mut self, line: &str) -> Result<(), TerminalFault> {
         self.origin.write_line(line)
     }
 }
 
-impl<T: InlineWriter> InlineWriter for LivePromptTerminal<'_, T> {
+impl<T: InlineOutput> InlineOutput for LivePromptTerminal<'_, T> {
     fn write_inline(&mut self, text: &str) -> Result<(), TerminalFault> {
         self.origin.write_inline(text)
     }
@@ -657,7 +657,7 @@ impl<'b, T> BannerTerminal<'b, T> {
     }
 }
 
-impl<T: Terminal> LineReader for BannerTerminal<'_, T> {
+impl<T: Terminal> LineInput for BannerTerminal<'_, T> {
     fn read_line<'a>(&mut self, buf: &'a mut [u8]) -> Result<Option<&'a str>, TerminalFault> {
         if self.state == BannerState::Pending {
             self.state = BannerState::Shown;
@@ -669,26 +669,26 @@ impl<T: Terminal> LineReader for BannerTerminal<'_, T> {
     }
 }
 
-impl<T: LineWriter> LineWriter for BannerTerminal<'_, T> {
+impl<T: LineOutput> LineOutput for BannerTerminal<'_, T> {
     fn write_line(&mut self, line: &str) -> Result<(), TerminalFault> {
         self.origin.write_line(line)
     }
 }
 
-impl<T: InlineWriter> InlineWriter for BannerTerminal<'_, T> {
+impl<T: InlineOutput> InlineOutput for BannerTerminal<'_, T> {
     fn write_inline(&mut self, text: &str) -> Result<(), TerminalFault> {
         self.origin.write_inline(text)
     }
 }
 
 /// Deterministic zero-heap fake [`ByteSource`] for unit testing serial terminal decorators.
-pub struct FkByteSource<const CAP: usize = 256> {
+pub struct FakeByteSource<const CAP: usize = 256> {
     bytes: [u8; CAP],
     len: usize,
     cursor: usize,
 }
 
-impl<const CAP: usize> FkByteSource<CAP> {
+impl<const CAP: usize> FakeByteSource<CAP> {
     /// Code-free primary constructor creating an empty fake input stream.
     #[must_use]
     pub const fn new() -> Self {
@@ -710,13 +710,13 @@ impl<const CAP: usize> FkByteSource<CAP> {
     }
 }
 
-impl<const CAP: usize> Default for FkByteSource<CAP> {
+impl<const CAP: usize> Default for FakeByteSource<CAP> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const CAP: usize> ByteSource for FkByteSource<CAP> {
+impl<const CAP: usize> ByteSource for FakeByteSource<CAP> {
     fn read_byte(&mut self) -> Option<u8> {
         if self.cursor < self.len {
             let b = self.bytes[self.cursor];
@@ -729,13 +729,13 @@ impl<const CAP: usize> ByteSource for FkByteSource<CAP> {
 }
 
 /// Deterministic zero-heap fake [`ByteSink`] capturing emitted bytes for assertions.
-pub struct FkByteSink<const CAP: usize = 512> {
+pub struct FakeByteSink<const CAP: usize = 512> {
     bytes: [u8; CAP],
     len: usize,
     flushes: usize,
 }
 
-impl<const CAP: usize> FkByteSink<CAP> {
+impl<const CAP: usize> FakeByteSink<CAP> {
     /// Code-free primary constructor creating an empty capture sink.
     #[must_use]
     pub const fn new() -> Self {
@@ -759,13 +759,13 @@ impl<const CAP: usize> FkByteSink<CAP> {
     }
 }
 
-impl<const CAP: usize> Default for FkByteSink<CAP> {
+impl<const CAP: usize> Default for FakeByteSink<CAP> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const CAP: usize> ByteSink for FkByteSink<CAP> {
+impl<const CAP: usize> ByteSink for FakeByteSink<CAP> {
     fn write_byte(&mut self, byte: u8) {
         if self.len < CAP {
             self.bytes[self.len] = byte;
@@ -784,7 +784,7 @@ mod tests {
 
     #[test]
     fn prompted_and_transcript_terminal_decorators_compose_cleanly() {
-        let mut mem = MemoryTerminal::<8, 64>::new();
+        let mut mem = BufferedTerminal::<8, 64>::new();
         mem.push_input("whoami").expect("push");
         let prompted = PromptedTerminal::new(mem, "badger> ");
         let mut term = TranscriptTerminal::<_, 8, 64>::new(prompted);
@@ -808,8 +808,8 @@ mod tests {
 
     #[test]
     fn serial_terminal_with_banner_live_prompt_and_crlf_echo_composes() {
-        let src = FkByteSource::<64>::from_bytes(b"helx\x7fp\r\n\x04");
-        let sink = CrLfByteSink::new(FkByteSink::<256>::new());
+        let src = FakeByteSource::<64>::from_bytes(b"helx\x7fp\r\n\x04");
+        let sink = CrLfByteSink::new(FakeByteSink::<256>::new());
         let serial = SerialTerminal::echoing(src, sink);
         let prompted = LivePromptTerminal::new(serial, "badger> ");
         let mut term = BannerTerminal::new(prompted, &["Welcome to Badger OS"]);
@@ -830,8 +830,8 @@ mod tests {
 
     #[test]
     fn serial_terminal_silent_echo_handles_ctrl_c_and_overflow() {
-        let src = FkByteSource::<64>::from_bytes(b"abc\x03toolongline\n");
-        let sink = FkByteSink::<64>::new();
+        let src = FakeByteSource::<64>::from_bytes(b"abc\x03toolongline\n");
+        let sink = FakeByteSink::<64>::new();
         let mut term = SerialTerminal::new(src, sink);
 
         let mut small = [0u8; 4];

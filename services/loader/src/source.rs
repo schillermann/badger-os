@@ -4,16 +4,16 @@
 
 use core::fmt;
 
-use badger_storage::{AppId, BundleCap, ScopedPath, StorageFault, StorageOps};
+use badger_storage::{AppId, BundleCap, ScopedPath, Storage, StorageFault};
 use badger_store::{ContentHash, Sha256};
 
 /// Default entry path inside an application's immutable `bundle/` container.
 pub const DEFAULT_BUNDLE_ELF_PATH: &str = "bin/app.elf";
 
-/// Maximum entries tracked in [`FkElfSource`].
+/// Maximum entries tracked in [`FakeElfSource`].
 pub const DEFAULT_MAX_SOURCE_APPS: usize = 8;
 
-/// Maximum ELF byte size stored per entry in [`FkElfSource`].
+/// Maximum ELF byte size stored per entry in [`FakeElfSource`].
 pub const DEFAULT_FAKE_ELF_BYTES: usize = 2048;
 
 /// Typed failure returned by [`ElfSource`] implementations and decorators.
@@ -134,19 +134,19 @@ impl<S, const MAX_APPS: usize> BundleElfSource<S, MAX_APPS> {
         false
     }
 
-    /// Borrows the underlying `StorageOps` implementation.
+    /// Borrows the underlying `Storage` implementation.
     #[must_use]
     pub const fn storage(&self) -> &S {
         &self.storage
     }
 
-    /// Mutably borrows the underlying `StorageOps` implementation.
+    /// Mutably borrows the underlying `Storage` implementation.
     pub fn storage_mut(&mut self) -> &mut S {
         &mut self.storage
     }
 }
 
-impl<S: StorageOps, const MAX_APPS: usize> ElfSource for BundleElfSource<S, MAX_APPS> {
+impl<S: Storage, const MAX_APPS: usize> ElfSource for BundleElfSource<S, MAX_APPS> {
     fn fetch_elf(&mut self, app: AppId, out: &mut [u8]) -> Result<usize, SourceFault> {
         let cap = self
             .caps
@@ -283,21 +283,21 @@ impl<S: ElfSource, const MAX_PINS: usize> ElfSource for DigestVerifiedSource<S, 
 }
 
 #[derive(Clone, Copy)]
-struct FakeAppBinary<const BUF: usize> {
+struct StoredAppBinary<const BUF: usize> {
     app: AppId,
     len: usize,
     bytes: [u8; BUF],
 }
 
 /// Deterministic zero-heap [`ElfSource`] fake for unit tests and host simulation.
-pub struct FkElfSource<
+pub struct FakeElfSource<
     const MAX_APPS: usize = DEFAULT_MAX_SOURCE_APPS,
     const BUF: usize = DEFAULT_FAKE_ELF_BYTES,
 > {
-    entries: [Option<FakeAppBinary<BUF>>; MAX_APPS],
+    entries: [Option<StoredAppBinary<BUF>>; MAX_APPS],
 }
 
-impl<const MAX_APPS: usize, const BUF: usize> FkElfSource<MAX_APPS, BUF> {
+impl<const MAX_APPS: usize, const BUF: usize> FakeElfSource<MAX_APPS, BUF> {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn new() -> Self {
@@ -316,7 +316,7 @@ impl<const MAX_APPS: usize, const BUF: usize> FkElfSource<MAX_APPS, BUF> {
         }
         let mut buf = [0u8; BUF];
         buf[..elf_bytes.len()].copy_from_slice(elf_bytes);
-        let entry = FakeAppBinary {
+        let entry = StoredAppBinary {
             app,
             len: elf_bytes.len(),
             bytes: buf,
@@ -337,13 +337,13 @@ impl<const MAX_APPS: usize, const BUF: usize> FkElfSource<MAX_APPS, BUF> {
     }
 }
 
-impl<const MAX_APPS: usize, const BUF: usize> Default for FkElfSource<MAX_APPS, BUF> {
+impl<const MAX_APPS: usize, const BUF: usize> Default for FakeElfSource<MAX_APPS, BUF> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const MAX_APPS: usize, const BUF: usize> ElfSource for FkElfSource<MAX_APPS, BUF> {
+impl<const MAX_APPS: usize, const BUF: usize> ElfSource for FakeElfSource<MAX_APPS, BUF> {
     fn fetch_elf(&mut self, app: AppId, out: &mut [u8]) -> Result<usize, SourceFault> {
         let entry = self
             .entries
@@ -377,20 +377,20 @@ impl<const MAX_APPS: usize, const BUF: usize> ElfSource for FkElfSource<MAX_APPS
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::elf::SyntheticElfBuilder;
+    use crate::elf::SyntheticElf;
 
     #[test]
     fn digest_verified_and_size_bounded_decorators_compose_and_scrub_tampered_bytes() {
         let app = AppId::new(10).expect("app id");
         let mut elf = [0u8; 0x600];
-        let len = SyntheticElfBuilder::aarch64_pie(0x1200)
+        let len = SyntheticElf::aarch64_pie(0x1200)
             .write_into(&mut elf)
             .expect("build");
         let mut hasher = Sha256::new();
         hasher.update(&elf[..len]);
         let expected_hash = hasher.finalize();
 
-        let mut fake = FkElfSource::<4, 0x600>::new();
+        let mut fake = FakeElfSource::<4, 0x600>::new();
         fake.insert(app, &elf[..len]).expect("insert");
 
         let bounded = SizeBoundedSource::new(fake, 0x500);

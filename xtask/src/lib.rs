@@ -16,7 +16,7 @@ pub use cargo::{
 };
 pub use cli::{CliTask, ExitStatus, UsageManual};
 pub use policy::{
-    BuildRule, CratePolicyAudit, CrateSnapshot, CrateSource, FkCrateSource, ForbidUnsafeRootRule,
+    BuildRule, CratePolicyAudit, CrateSnapshot, CrateSource, FakeCrateSource, ForbidUnsafeRootRule,
     FsCrateSource, NoStdRootRule, NoUnsafeAllowanceRule, PassRule, PolicyFailure,
     RequiredDependencyRule, VerifiedBusMasterCrateRule, VerifiedSafeNoStdCrateRule,
     WorkspacePolicyAudit,
@@ -27,6 +27,6 @@ pub use qemu::{
     X86HeadlessBootProfile,
 };
 pub use task::{
-    AnnouncedTask, DynamicProcess, FkTask, RetriedTask, Sequence, StaticProcess, Task, TaskOutcome,
-    TimedTask,
+    AnnouncedTask, DynamicProcess, FakeTask, RetriedTask, Sequence, StaticProcess, Task,
+    TaskOutcome, TimedTask,
 };

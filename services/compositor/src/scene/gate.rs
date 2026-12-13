@@ -5,7 +5,7 @@
 //! a calm top-left `⏻ POWER` corner trigger and popover menu — matching the desktop Status Pill
 //! corner for consistent muscle memory without cluttering the login card.
 
-use crate::scene::{ClampedListNav, InputEvent, VerticalDirection, VerticalStep, WrappingListNav};
+use crate::scene::{ClampedListNav, CyclicListNav, InputEvent, VerticalDirection, VerticalStep};
 use crate::surface::Rect;
 use crate::theme::DesktopTheme;
 
@@ -93,7 +93,7 @@ impl GatePowerMenuState {
         match self {
             Self::Closed => Self::Closed,
             Self::Open { selected } => {
-                let nav = WrappingListNav::new(ClampedListNav::new());
+                let nav = CyclicListNav::new(ClampedListNav::new());
                 let next = nav
                     .step(selected, direction, GatePowerOption::ALL.len())
                     .unwrap_or(selected);
@@ -500,9 +500,9 @@ pub trait GateControls {
 
 /// Terminal [`GateControls`] returning `None` for every event.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct NullGateControls;
+pub struct AbsentGateControls;
 
-impl NullGateControls {
+impl AbsentGateControls {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn new() -> Self {
@@ -510,7 +510,7 @@ impl NullGateControls {
     }
 }
 
-impl GateControls for NullGateControls {
+impl GateControls for AbsentGateControls {
     fn command(&self, _focus: GateFocus, _event: InputEvent) -> Option<RealmGateCommand> {
         None
     }
@@ -605,35 +605,35 @@ impl<C: GateControls> GateControls for GateTriggerControls<C> {
 }
 
 type FullGateControls =
-    GateRegionControls<GatePassphraseControls<GateTriggerControls<NullGateControls>>>;
+    GateRegionControls<GatePassphraseControls<GateTriggerControls<AbsentGateControls>>>;
 
 /// Facade envelope composing the complete Sign-In keyboard [`GateControls`] decorator stack
 /// (`GateRegionControls` -> `GatePassphraseControls` -> `GateTriggerControls` ->
-/// `NullGateControls`).
+/// `AbsentGateControls`).
 #[derive(Clone, Copy, Debug)]
-pub struct StandardGateControls {
+pub struct GateKeyControls {
     inner: FullGateControls,
 }
 
-impl StandardGateControls {
+impl GateKeyControls {
     /// Code-free primary constructor assembling the keyboard Sign-In decorator pipeline.
     #[must_use]
     pub const fn new() -> Self {
         Self {
             inner: GateRegionControls::new(GatePassphraseControls::new(GateTriggerControls::new(
-                NullGateControls::new(),
+                AbsentGateControls::new(),
             ))),
         }
     }
 }
 
-impl Default for StandardGateControls {
+impl Default for GateKeyControls {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl GateControls for StandardGateControls {
+impl GateControls for GateKeyControls {
     fn command(&self, focus: GateFocus, event: InputEvent) -> Option<RealmGateCommand> {
         self.inner.command(focus, event)
     }
@@ -727,7 +727,7 @@ mod tests {
     fn gate_controls_stack_routes_signin_corner_power_menu_and_blocks_desktop_shortcuts() {
         let geom = GateGeometry::compute(Rect::new(0, 0, 640, 480));
         let closed = GatePointerControls::new(
-            GatePowerMenuControls::new(StandardGateControls::new(), GatePowerMenuState::Closed),
+            GatePowerMenuControls::new(GateKeyControls::new(), GatePowerMenuState::Closed),
             geom,
             GatePowerMenuState::Closed,
         );
@@ -789,7 +789,7 @@ mod tests {
 
         // While Power menu is open, keyboard & pointer lock to the popover options.
         let open = GatePointerControls::new(
-            GatePowerMenuControls::new(StandardGateControls::new(), GatePowerMenuState::open()),
+            GatePowerMenuControls::new(GateKeyControls::new(), GatePowerMenuState::open()),
             geom,
             GatePowerMenuState::open(),
         );

@@ -22,11 +22,11 @@ use core::fmt::{self, Write};
 
 use badger_abi::TaskStatus;
 use badger_intent::{
-    ContentKind, DispatchFault, DispatchOutcome, FixedStr, FkWebSearchBroker,
-    FocusPreservingDispatcher, FollowUpState, IntentDispatcher, IntentEngine, IntentKind,
-    IntentRequest, IntentResolver, OpenTaskRef, OpenTaskSwitchResolver, ProfileFault, ProfileVault,
-    ProposalList, QuickAction, QuickActionResolver, QuickSystemExecutor, ResolvedAction,
-    SuggestionList, TargetAppKind, WebSearchBroker, WebSearchResults, MAX_CONFIRMATION_BYTES,
+    ContentKind, DispatchFault, DispatchOutcome, FakeWebSearch, FixedStr, FocusPreservedRoute,
+    FollowUpState, IntentKind, IntentLookup, IntentRequest, IntentRoute, Intents, OpenTaskLookup,
+    OpenTaskRef, ProfileFault, ProfileVault, ProposalList, QuickAction, QuickActionLookup,
+    ResolvedAction, SuggestionList, SystemAction, TargetAppKind, WebSearch, WebSearchResults,
+    MAX_CONFIRMATION_BYTES,
 };
 use badger_workspace::{
     AppSize, InlineText, RailMode, TaskEntry, TaskId, TaskKind, Workspace, WorkspaceLayout,
@@ -114,7 +114,7 @@ impl Default for SystemPreferences {
     }
 }
 
-impl QuickSystemExecutor for SystemPreferences {
+impl SystemAction for SystemPreferences {
     fn execute(&mut self, action: QuickAction) -> FixedStr<MAX_CONFIRMATION_BYTES> {
         let mut msg = InlineText::<MAX_CONFIRMATION_BYTES>::empty();
         match action {
@@ -226,11 +226,11 @@ struct CachedWebView {
     results: WebSearchResults,
 }
 
-/// Workspace-backed [`IntentDispatcher`] opening or focusing dedicated least-privilege app tasks
-/// (decorated by [`FocusPreservingDispatcher`] inside [`DesktopShell`]).
-struct WorkspaceTaskDispatcher<'a, B> {
+/// Workspace-backed [`IntentRoute`] opening or focusing dedicated least-privilege app tasks
+/// (decorated by [`FocusPreservedRoute`] inside [`DesktopShell`]).
+struct WorkspaceTaskRoute<'a, B> {
     workspace: &'a mut Workspace,
-    intent_engine: &'a mut IntentEngine,
+    intent_engine: &'a mut Intents,
     web_broker: &'a mut B,
     web_cache: &'a mut [Option<CachedWebView>; MAX_WEB_CACHE],
     web_cache_next: &'a mut usize,
@@ -239,11 +239,11 @@ struct WorkspaceTaskDispatcher<'a, B> {
     notice: &'a mut InlineText<80>,
 }
 
-impl<'a, B> WorkspaceTaskDispatcher<'a, B> {
+impl<'a, B> WorkspaceTaskRoute<'a, B> {
     #[allow(clippy::too_many_arguments)]
     fn new(
         workspace: &'a mut Workspace,
-        intent_engine: &'a mut IntentEngine,
+        intent_engine: &'a mut Intents,
         web_broker: &'a mut B,
         web_cache: &'a mut [Option<CachedWebView>; MAX_WEB_CACHE],
         web_cache_next: &'a mut usize,
@@ -264,7 +264,7 @@ impl<'a, B> WorkspaceTaskDispatcher<'a, B> {
     }
 }
 
-impl<B: WebSearchBroker> IntentDispatcher for WorkspaceTaskDispatcher<'_, B> {
+impl<B: WebSearch> IntentRoute for WorkspaceTaskRoute<'_, B> {
     fn dispatch(&mut self, request: IntentRequest<'_>) -> Result<DispatchOutcome, DispatchFault> {
         let query_str = request.query().trim();
         match request.action() {
@@ -441,7 +441,7 @@ impl<B: WebSearchBroker> IntentDispatcher for WorkspaceTaskDispatcher<'_, B> {
 /// Complete, hardware-agnostic state machine and VT100 renderer for the Badger OS PC desktop.
 pub struct DesktopShell<B> {
     workspace: Workspace,
-    intent_engine: IntentEngine,
+    intent_engine: Intents,
     web_broker: B,
     intent_open: bool,
     query_bytes: [u8; MAX_QUERY_BYTES],
@@ -455,12 +455,12 @@ pub struct DesktopShell<B> {
     preferences: SystemPreferences,
 }
 
-impl DesktopShell<FkWebSearchBroker> {
-    /// Creates a demo-ready [`DesktopShell`] wired to [`FkWebSearchBroker`] and pre-populated
+impl DesktopShell<FakeWebSearch> {
+    /// Creates a demo-ready [`DesktopShell`] wired to [`FakeWebSearch`] and pre-populated
     /// with realistic background tasks in the right-side Live Task Status Rail.
     #[must_use]
     pub fn demo() -> Self {
-        let mut shell = Self::new(FkWebSearchBroker::new());
+        let mut shell = Self::new(FakeWebSearch::new());
         let _ = shell.workspace.open_task(
             TaskKind::BackgroundJob,
             "Build Badger OS",
@@ -496,13 +496,13 @@ impl DesktopShell<FkWebSearchBroker> {
     }
 }
 
-impl<B: WebSearchBroker> DesktopShell<B> {
+impl<B: WebSearch> DesktopShell<B> {
     /// Creates an empty [`DesktopShell`] with the Central Intent Surface open by default.
     #[must_use]
     pub fn new(web_broker: B) -> Self {
         Self {
             workspace: Workspace::new(),
-            intent_engine: IntentEngine::new(),
+            intent_engine: Intents::new(),
             web_broker,
             intent_open: true,
             query_bytes: [0; MAX_QUERY_BYTES],
@@ -529,9 +529,9 @@ impl<B: WebSearchBroker> DesktopShell<B> {
         &self.workspace
     }
 
-    /// Read-only access to the underlying [`IntentEngine`].
+    /// Read-only access to the underlying [`Intents`].
     #[must_use]
-    pub const fn intent_engine(&self) -> &IntentEngine {
+    pub const fn intent_engine(&self) -> &Intents {
         &self.intent_engine
     }
 
@@ -575,13 +575,13 @@ impl<B: WebSearchBroker> DesktopShell<B> {
         self.intent_open = true;
     }
 
-    /// Hydrates the shell's [`IntentEngine`] from a persisted [`ProfileVault`], if present.
+    /// Hydrates the shell's [`Intents`] from a persisted [`ProfileVault`], if present.
     pub fn load_intent_profile<V: ProfileVault>(
         &mut self,
         vault: &mut V,
     ) -> Result<bool, ProfileFault> {
         if let Some(profile) = vault.load()? {
-            self.intent_engine = IntentEngine::with_profile(profile);
+            self.intent_engine = Intents::with_profile(profile);
             Ok(true)
         } else {
             Ok(false)
@@ -658,14 +658,13 @@ impl<B: WebSearchBroker> DesktopShell<B> {
     }
 
     /// Computes live ranked proposals combining open-task switching (`Switch to: …`),
-    /// focus-preserving one-shot quick actions ([`QuickActionResolver`]), and probabilistic
-    /// intent classification via [`OpenTaskSwitchResolver`].
+    /// focus-preserving one-shot quick actions ([`QuickActionLookup`]), and probabilistic
+    /// intent classification via [`OpenTaskLookup`].
     #[must_use]
     pub fn proposals(&self) -> ProposalList {
-        let mut with_tasks =
-            OpenTaskSwitchResolver::<_, { badger_workspace::MAX_WORKSPACE_TASKS }>::new(
-                &self.intent_engine,
-            );
+        let mut with_tasks = OpenTaskLookup::<_, { badger_workspace::MAX_WORKSPACE_TASKS }>::new(
+            &self.intent_engine,
+        );
         for task in self.workspace.tasks() {
             with_tasks.add_task(OpenTaskRef::new(
                 task.id().raw(),
@@ -673,7 +672,7 @@ impl<B: WebSearchBroker> DesktopShell<B> {
                 task.status().needs_attention(),
             ));
         }
-        QuickActionResolver::new(with_tasks).resolve(self.query())
+        QuickActionLookup::new(with_tasks).resolve(self.query())
     }
 
     /// Processes a single [`KeyEvent`]. Returns `false` when the user requests to quit.
@@ -847,8 +846,8 @@ impl<B: WebSearchBroker> DesktopShell<B> {
 
     fn execute_action(&mut self, action: ResolvedAction) {
         let query_copy = InlineText::<MAX_QUERY_BYTES>::from_str_truncating(self.query());
-        let mut dispatcher = FocusPreservingDispatcher::new(
-            WorkspaceTaskDispatcher::new(
+        let mut dispatcher = FocusPreservedRoute::new(
+            WorkspaceTaskRoute::new(
                 &mut self.workspace,
                 &mut self.intent_engine,
                 &mut self.web_broker,
@@ -1341,7 +1340,7 @@ fn write_to_inline<const N: usize>(
 mod tests {
     use super::*;
 
-    fn type_text<B: WebSearchBroker>(shell: &mut DesktopShell<B>, text: &str) {
+    fn type_text<B: WebSearch>(shell: &mut DesktopShell<B>, text: &str) {
         for ch in text.chars() {
             assert!(shell.handle_key(KeyEvent::Char(ch)));
         }
@@ -1468,7 +1467,7 @@ mod tests {
     #[test]
     fn profile_vault_persists_and_restores_learned_intents_across_shell_restart() {
         let mut vault =
-            badger_intent::CachedProfileVault::new(badger_intent::FkProfileVault::new());
+            badger_intent::CachedProfileVault::new(badger_intent::FakeProfileVault::new());
 
         let mut shell_a = DesktopShell::demo();
         assert!(!shell_a.load_intent_profile(&mut vault).unwrap());

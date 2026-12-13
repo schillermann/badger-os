@@ -4,13 +4,13 @@
 //! - Value objects: [`UiText`], [`UiNode`], [`UiElement`], [`UiTree`] (fixed-capacity pre-order
 //!   arena with a stable, versioned binary wire encoding that fits a single frozen 4 KiB page).
 //! - Contract [`UiTreeSource`] + [`WireUiTreeSource`] (decodes a frozen page) +
-//!   [`FkUiTreeSource`] (deterministic fake).
+//!   [`FakeUiTreeSource`] (deterministic fake).
 //! - Decorators: [`BoundedUiTree`] (max depth / node count / text bytes),
 //!   [`CapabilityGatedUiTree`] (rejects `MediaSurface` without a [`SurfaceGrant`]),
 //!   [`AuditedUiTree`] + [`RingUiLog`].
 //! - Pure deterministic geometry: [`UiLayout`].
 //! - Isolated pixel provider contract for granted media regions: [`MediaSurfaceSource`] +
-//!   [`FkMediaSurface`].
+//!   [`FakeMediaSurface`].
 //!
 //! Apps never receive a framebuffer: the trusted compositor interprets the tree and owns chrome,
 //! focus, theming, and the uniform `CapsLock` + `WASD` navigation.
@@ -723,12 +723,12 @@ impl<S: UiTreeSource> UiTreeSource for HeadedUiTree<S> {
 
 /// Deterministic [`UiTreeSource`] fake counting pulls.
 #[derive(Clone, Copy, Debug)]
-pub struct FkUiTreeSource {
+pub struct FakeUiTreeSource {
     outcome: Result<UiTree, UiFault>,
     pulls: u32,
 }
 
-impl FkUiTreeSource {
+impl FakeUiTreeSource {
     /// Fake always yielding `tree`.
     #[must_use]
     pub const fn new(tree: UiTree) -> Self {
@@ -754,7 +754,7 @@ impl FkUiTreeSource {
     }
 }
 
-impl UiTreeSource for FkUiTreeSource {
+impl UiTreeSource for FakeUiTreeSource {
     fn ui_tree(&mut self) -> Result<UiTree, UiFault> {
         self.pulls = self.pulls.saturating_add(1);
         self.outcome
@@ -1051,13 +1051,13 @@ pub trait MediaSurfaceSource {
 
 /// Deterministic checkerboard [`MediaSurfaceSource`] fake.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FkMediaSurface {
+pub struct FakeMediaSurface {
     even: Color,
     odd: Color,
     cell: u32,
 }
 
-impl FkMediaSurface {
+impl FakeMediaSurface {
     /// Code-free primary constructor (`cell` pixels per checker square).
     #[must_use]
     pub const fn new(even: Color, odd: Color, cell: u32) -> Self {
@@ -1071,7 +1071,7 @@ impl FkMediaSurface {
     }
 }
 
-impl MediaSurfaceSource for FkMediaSurface {
+impl MediaSurfaceSource for FakeMediaSurface {
     fn sample(&self, _surface_id: u32, x: u32, y: u32) -> Color {
         let cell = self.cell.max(1);
         if ((x / cell) + (y / cell)).is_multiple_of(2) {
@@ -1462,7 +1462,7 @@ mod tests {
         // BoundedUiTree budgets
         let tree = budget_tree();
         assert_eq!(
-            BoundedUiTree::new(FkUiTreeSource::new(tree), UiLimits::new(4, 3, 512))
+            BoundedUiTree::new(FakeUiTreeSource::new(tree), UiLimits::new(4, 3, 512))
                 .ui_tree()
                 .unwrap_err(),
             UiFault::TooManyNodes {
@@ -1471,16 +1471,16 @@ mod tests {
             }
         );
         assert_eq!(
-            BoundedUiTree::new(FkUiTreeSource::new(tree), UiLimits::new(24, 0, 512))
+            BoundedUiTree::new(FakeUiTreeSource::new(tree), UiLimits::new(24, 0, 512))
                 .ui_tree()
                 .unwrap_err(),
             UiFault::TooDeep { depth: 1, limit: 0 }
         );
         assert!(matches!(
-            BoundedUiTree::new(FkUiTreeSource::new(tree), UiLimits::new(24, 3, 10)).ui_tree(),
+            BoundedUiTree::new(FakeUiTreeSource::new(tree), UiLimits::new(24, 3, 10)).ui_tree(),
             Err(UiFault::TextBudgetExceeded { limit: 10, .. })
         ));
-        let mut fk = FkUiTreeSource::failing(UiFault::Unavailable);
+        let mut fk = FakeUiTreeSource::failing(UiFault::Unavailable);
         assert_eq!(
             BoundedUiTree::new(&mut fk, UiLimits::default())
                 .ui_tree()
@@ -1499,7 +1499,7 @@ mod tests {
             .with(1, UiNode::text("item").unwrap())
             .unwrap();
         let mut headed = FrozenUiTree::new(HeadedUiTree::new(
-            FkUiTreeSource::new(body),
+            FakeUiTreeSource::new(body),
             UiText::parse("Notes").unwrap(),
         ));
         let tree = headed.ui_tree().unwrap();
@@ -1516,13 +1516,13 @@ mod tests {
             full = full.with(0, UiNode::text("x").unwrap()).unwrap();
         }
         assert!(matches!(
-            HeadedUiTree::new(FkUiTreeSource::new(full), UiText::empty()).ui_tree(),
+            HeadedUiTree::new(FakeUiTreeSource::new(full), UiText::empty()).ui_tree(),
             Err(UiFault::TooManyNodes { .. })
         ));
 
         // Faults pass through both decorators untouched
         assert_eq!(
-            FrozenUiTree::new(FkUiTreeSource::failing(UiFault::Unavailable))
+            FrozenUiTree::new(FakeUiTreeSource::failing(UiFault::Unavailable))
                 .ui_tree()
                 .unwrap_err(),
             UiFault::Unavailable

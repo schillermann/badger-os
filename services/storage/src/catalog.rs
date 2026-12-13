@@ -7,7 +7,7 @@ use badger_store::ContentHash;
 
 use crate::container::ArchiveFault;
 use crate::path::ScopedPath;
-use crate::service::{DataCap, StorageFault, StorageOps};
+use crate::service::{DataCap, Storage, StorageFault};
 use crate::tree::{AuditSink, RingAuditLog};
 
 /// Maximum UTF-8 byte length of a cataloged object's display title (`32`).
@@ -601,14 +601,14 @@ impl<S> RealmContentIndex<S> {
         Ok(Self::with_path(storage, data_cap, path))
     }
 
-    /// Borrows the underlying [`StorageOps`].
+    /// Borrows the underlying [`Storage`].
     #[must_use]
     pub const fn storage(&self) -> &S {
         &self.storage
     }
 }
 
-impl<S: StorageOps> ContentIndex for RealmContentIndex<S> {
+impl<S: Storage> ContentIndex for RealmContentIndex<S> {
     fn load(&mut self) -> Result<ContentCatalog, CatalogFault> {
         let mut buf = [0u8; CATALOG_MAX_ENCODED_BYTES];
         match self
@@ -646,11 +646,11 @@ impl<S: StorageOps> ContentIndex for RealmContentIndex<S> {
 }
 
 /// Deterministic in-memory fake [`ContentIndex`] for tests.
-pub struct FkContentIndex {
+pub struct FakeContentIndex {
     catalog: ContentCatalog,
 }
 
-impl FkContentIndex {
+impl FakeContentIndex {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn new() -> Self {
@@ -660,13 +660,13 @@ impl FkContentIndex {
     }
 }
 
-impl Default for FkContentIndex {
+impl Default for FakeContentIndex {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl ContentIndex for FkContentIndex {
+impl ContentIndex for FakeContentIndex {
     fn load(&mut self) -> Result<ContentCatalog, CatalogFault> {
         Ok(self.catalog.clone())
     }
@@ -850,20 +850,20 @@ impl<I: ContentIndex, L: AuditSink<CatalogAuditEvent>> ContentIndex for AuditedC
 
 #[cfg(test)]
 mod tests {
-    use badger_store::{FkRamDisk, LogStore};
+    use badger_store::{FakeRamDisk, LogStore};
 
     use super::*;
     use crate::container::ContainerArchive;
     use crate::crypto::{ChaCha20Poly1305, RealmKey};
     use crate::path::{AppId, RealmId};
     use crate::quota::QuotaLimit;
-    use crate::service::StorageService;
+    use crate::service::RealmStorage;
 
     #[test]
     fn content_catalog_persists_encrypted_in_realm_and_vanishes_on_crypto_shred() {
-        let disk = FkRamDisk::<128>::new();
+        let disk = FakeRamDisk::<128>::new();
         let store = LogStore::<_, 128, 32, 16, 4>::format(disk, 8).unwrap();
-        let (mut storage, owner) = StorageService::<_, _, 4, 8, 8, 8, 1024, 1600>::bootstrap(
+        let (mut storage, owner) = RealmStorage::<_, _, 4, 8, 8, 8, 1024, 1600>::bootstrap(
             store,
             ChaCha20Poly1305::new(),
             77,
@@ -917,7 +917,7 @@ mod tests {
 
     #[test]
     fn readonly_content_index_decorator_blocks_mutations() {
-        let mut fk = FkContentIndex::new();
+        let mut fk = FakeContentIndex::new();
         let rec = ContentRecord::new(
             ContentHash::of(b"note"),
             ContentKind::Note,

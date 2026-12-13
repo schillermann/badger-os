@@ -212,12 +212,12 @@ impl<G: SyscallGate> IommuPortal<'_, G> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gate::FkGate;
+    use crate::gate::FakeGate;
     use crate::wire::IpcStatus;
 
     #[test]
     fn mmio_and_irq_portals_encode_driver_verbs_and_map_statuses() {
-        let mut gate = FkGate::<4>::scripted(
+        let mut gate = FakeGate::<4>::scripted(
             [
                 WireFrame::delivery([0x0070_0000, 0, 0, 0, 0, 0], CapTransfer::None),
                 WireFrame::status_only(IpcStatus::InvalidCapability),
@@ -258,7 +258,7 @@ mod tests {
 
     #[test]
     fn soc_dma_and_iommu_portals_encode_dma_verbs_and_reject_invalid_ranges() {
-        let mut gate = FkGate::<4>::scripted(
+        let mut gate = FakeGate::<4>::scripted(
             [
                 WireFrame::delivery([0x7400_0040, 0, 0, 0, 0, 0], CapTransfer::None),
                 WireFrame::delivery([0; 6], CapTransfer::None),

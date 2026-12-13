@@ -623,14 +623,14 @@ impl<I: Iommu> Iommu for SafeIommu<I> {
     }
 }
 
-/// First-class deterministic fake [`Iommu`] (`FkIommu`) for `no_std` unit tests and simulation.
-pub struct FkIommu<const MAX_MAPPINGS: usize> {
+/// First-class deterministic fake [`Iommu`] (`FakeIommu`) for `no_std` unit tests and simulation.
+pub struct FakeIommu<const MAX_MAPPINGS: usize> {
     entries: [Option<IommuMapping>; MAX_MAPPINGS],
     iotlb_flushes: usize,
     stream_purges: usize,
 }
 
-impl<const MAX_MAPPINGS: usize> FkIommu<MAX_MAPPINGS> {
+impl<const MAX_MAPPINGS: usize> FakeIommu<MAX_MAPPINGS> {
     /// Primary code-free constructor creating an empty IOMMU table.
     #[must_use]
     pub const fn new() -> Self {
@@ -670,13 +670,13 @@ impl<const MAX_MAPPINGS: usize> FkIommu<MAX_MAPPINGS> {
     }
 }
 
-impl<const MAX_MAPPINGS: usize> Default for FkIommu<MAX_MAPPINGS> {
+impl<const MAX_MAPPINGS: usize> Default for FakeIommu<MAX_MAPPINGS> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const MAX_MAPPINGS: usize> Iommu for FkIommu<MAX_MAPPINGS> {
+impl<const MAX_MAPPINGS: usize> Iommu for FakeIommu<MAX_MAPPINGS> {
     fn map_device(&mut self, mapping: IommuMapping) -> Result<(), IommuFault> {
         if mapping.iova().is_null() {
             return Err(IommuFault::NullIovaForbidden);
@@ -725,7 +725,7 @@ impl<const MAX_MAPPINGS: usize> Iommu for FkIommu<MAX_MAPPINGS> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::console::FkConsole;
+    use crate::console::FakeConsole;
 
     #[test]
     fn io_virtual_page_and_dma_access_enforce_alignment_and_abi_round_trip() {
@@ -777,9 +777,9 @@ mod tests {
 
     #[test]
     fn safe_sealed_counted_and_traced_iommu_decorators_compose() {
-        let mut fk = FkIommu::<8>::new();
+        let mut fk = FakeIommu::<8>::new();
         let mut counts = IommuCounts::new();
-        let mut log = FkConsole::<1024>::new();
+        let mut log = FakeConsole::<1024>::new();
 
         let stream0 = DmaStreamId::new(0);
         let stream1 = DmaStreamId::new(1);

@@ -1,5 +1,5 @@
 //! Immutable [`DesktopScene`] snapshot composed from small cohesive value objects
-//! ([`IntentOverlayState`], [`ChromeState`], [`StatusTelemetry`], [`RailViewState`], [`UiFrame`],
+//! ([`IntentOverlay`], [`Chrome`], [`StatusTelemetry`], [`RailView`], [`UiFrame`],
 //! [`RailPeek`]), plus navigation, controls, and layout metrics submodules.
 
 pub mod controls;
@@ -8,15 +8,15 @@ pub mod metrics;
 pub mod nav;
 
 pub use controls::{
-    AppControls, DesktopCommand, DesktopControls, GlobalNavControls, InputEvent, NullControls,
-    PointerControls, PowerModalControls, ResizeControls, SearchControls, StandardControls,
-    StatusPillControls, TaskRailControls,
+    AbsentControls, AppControls, DesktopCommand, DesktopControls, DesktopKeyControls,
+    GlobalNavControls, InputEvent, PointerControls, PowerModalControls, ResizeControls,
+    SearchControls, StatusPillControls, TaskRailControls,
 };
 pub use gate::{
-    GateChrome, GateControls, GateFocus, GateGeometry, GatePassphraseControls, GatePointerControls,
-    GatePowerMenuControls, GatePowerMenuState, GatePowerOption, GateRegionControls,
-    GateTriggerControls, NullGateControls, RealmGateCommand, RealmGateScene, RealmGateStatus,
-    StandardGateControls,
+    AbsentGateControls, GateChrome, GateControls, GateFocus, GateGeometry, GateKeyControls,
+    GatePassphraseControls, GatePointerControls, GatePowerMenuControls, GatePowerMenuState,
+    GatePowerOption, GateRegionControls, GateTriggerControls, RealmGateCommand, RealmGateScene,
+    RealmGateStatus,
 };
 pub use metrics::{
     DesktopLayoutMetrics, HitRegion, LeftFlushedSearchTopBar, LeftFlushedStatusTopBar,
@@ -24,9 +24,9 @@ pub use metrics::{
     StackedTopBar, StageCardLayout, StageGeometry, TopBarGeometry, TopBarLayout, RESIZE_GRIP_SIZE,
 };
 pub use nav::{
-    ClampedListNav, FullscreenAwareNav, NavDirection, NavFocus, NavState, NavStep, PowerAction,
-    PowerModalState, RailAwareNav, RegionRingNav, SearchVisibility, SplitAwareNav,
-    StatusPillAction, VerticalDirection, VerticalStep, WrappingListNav,
+    ClampedListNav, CyclicListNav, FullscreenAwareNav, NavDirection, NavFocus, NavStep, Navigation,
+    PowerAction, PowerModalState, RailAwareNav, RegionRingNav, SearchVisibility, SplitAwareNav,
+    StatusPillAction, VerticalDirection, VerticalStep,
 };
 
 use badger_intent::ProposalList;
@@ -89,14 +89,14 @@ impl<'a> StatusTelemetry<'a> {
 /// Immutable snapshot of the in-place Central Intent Surface (query, proposals, visibility,
 /// and highlighted row).
 #[derive(Clone, Copy)]
-pub struct IntentOverlayState<'a> {
+pub struct IntentOverlay<'a> {
     proposals: ProposalList,
     query: &'a str,
     visibility: SearchVisibility,
     selected: usize,
 }
 
-impl<'a> IntentOverlayState<'a> {
+impl<'a> IntentOverlay<'a> {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn new(
@@ -146,12 +146,12 @@ impl<'a> IntentOverlayState<'a> {
 
 /// Immutable view state of the right-side Active Tasks rail (picked task index & temporary peek).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct RailViewState {
+pub struct RailView {
     selected_task: Option<usize>,
     peek_percent: u8,
 }
 
-impl RailViewState {
+impl RailView {
     /// Code-free primary constructor specifying the peek progress percentage (`0..=100`).
     #[must_use]
     pub const fn with_peek_percent(selected_task: Option<usize>, peek_percent: u8) -> Self {
@@ -193,21 +193,21 @@ impl RailViewState {
 /// Immutable snapshot of desktop chrome state (navigation focus, top-left telemetry, rail view,
 /// and centered Trusted-Path Power modal).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ChromeState<'a> {
+pub struct Chrome<'a> {
     nav_focus: NavFocus,
     telemetry: StatusTelemetry<'a>,
-    rail: RailViewState,
+    rail: RailView,
     power_modal: PowerModalState,
     pill_action: StatusPillAction,
 }
 
-impl<'a> ChromeState<'a> {
+impl<'a> Chrome<'a> {
     /// Code-free primary constructor accepting all chrome fields.
     #[must_use]
     pub const fn from_parts(
         nav_focus: NavFocus,
         telemetry: StatusTelemetry<'a>,
-        rail: RailViewState,
+        rail: RailView,
         power_modal: PowerModalState,
         pill_action: StatusPillAction,
     ) -> Self {
@@ -225,7 +225,7 @@ impl<'a> ChromeState<'a> {
     pub const fn new(
         nav_focus: NavFocus,
         telemetry: StatusTelemetry<'a>,
-        rail: RailViewState,
+        rail: RailView,
         power_modal: PowerModalState,
     ) -> Self {
         Self::from_parts(
@@ -243,7 +243,7 @@ impl<'a> ChromeState<'a> {
         Self::new(
             nav_focus,
             telemetry,
-            RailViewState::new(None, false),
+            RailView::new(None, false),
             PowerModalState::Closed,
         )
     }
@@ -274,7 +274,7 @@ impl<'a> ChromeState<'a> {
 
     /// Right-side Active Tasks rail view state.
     #[must_use]
-    pub const fn rail(self) -> RailViewState {
+    pub const fn rail(self) -> RailView {
         self.rail
     }
 
@@ -495,8 +495,8 @@ impl RailPeek {
 #[derive(Clone, Copy)]
 pub struct DesktopScene<'a> {
     workspace: &'a Workspace,
-    intent: IntentOverlayState<'a>,
-    chrome: ChromeState<'a>,
+    intent: IntentOverlay<'a>,
+    chrome: Chrome<'a>,
     theme: DesktopTheme,
     ui: Option<UiFrame<'a>>,
 }
@@ -506,8 +506,8 @@ impl<'a> DesktopScene<'a> {
     #[must_use]
     pub const fn new(
         workspace: &'a Workspace,
-        intent: IntentOverlayState<'a>,
-        chrome: ChromeState<'a>,
+        intent: IntentOverlay<'a>,
+        chrome: Chrome<'a>,
         theme: DesktopTheme,
         ui: Option<UiFrame<'a>>,
     ) -> Self {
@@ -537,13 +537,13 @@ impl<'a> DesktopScene<'a> {
 
     /// In-place Intent Surface state.
     #[must_use]
-    pub const fn intent(&self) -> &IntentOverlayState<'a> {
+    pub const fn intent(&self) -> &IntentOverlay<'a> {
         &self.intent
     }
 
     /// Desktop chrome state (nav focus, status telemetry, rail view, Power modal).
     #[must_use]
-    pub const fn chrome(&self) -> ChromeState<'a> {
+    pub const fn chrome(&self) -> Chrome<'a> {
         self.chrome
     }
 
@@ -566,17 +566,17 @@ mod tests {
     use badger_abi::TaskStatus;
     use badger_workspace::{SplitSlot, TaskKind};
 
-    struct FkControls {
+    struct FakeControls {
         command: DesktopCommand,
     }
 
-    impl FkControls {
+    impl FakeControls {
         const fn new(command: DesktopCommand) -> Self {
             Self { command }
         }
     }
 
-    impl DesktopControls for FkControls {
+    impl DesktopControls for FakeControls {
         fn command(&self, _focus: NavFocus, _event: InputEvent) -> Option<DesktopCommand> {
             Some(self.command)
         }
@@ -592,13 +592,19 @@ mod tests {
         ws.toggle_split().unwrap();
 
         let nav = SplitAwareNav::new(RegionRingNav::new(), ws.layout());
-        let s0 = NavState::new(NavFocus::NavApp, Some(SplitSlot::Left));
+        let s0 = Navigation::new(NavFocus::NavApp, Some(SplitSlot::Left));
         let s1 = nav.step(s0, NavDirection::Right);
-        assert_eq!(s1, NavState::new(NavFocus::NavApp, Some(SplitSlot::Right)));
+        assert_eq!(
+            s1,
+            Navigation::new(NavFocus::NavApp, Some(SplitSlot::Right))
+        );
         let s2 = nav.step(s1, NavDirection::Right);
         assert_eq!(s2.focus(), NavFocus::NavTasks);
         let s3 = nav.step(s2, NavDirection::Left);
-        assert_eq!(s3, NavState::new(NavFocus::NavApp, Some(SplitSlot::Right)));
+        assert_eq!(
+            s3,
+            Navigation::new(NavFocus::NavApp, Some(SplitSlot::Right))
+        );
     }
 
     #[test]
@@ -606,14 +612,14 @@ mod tests {
         let hidden = RailAwareNav::new(RegionRingNav::new(), RailMode::Hidden);
         assert_eq!(
             hidden
-                .step(NavState::new(NavFocus::NavApp, None), NavDirection::Right)
+                .step(Navigation::new(NavFocus::NavApp, None), NavDirection::Right)
                 .focus(),
             NavFocus::NavStatus
         );
         let expanded = RailAwareNav::new(RegionRingNav::new(), RailMode::Expanded);
         assert_eq!(
             expanded
-                .step(NavState::new(NavFocus::NavApp, None), NavDirection::Right)
+                .step(Navigation::new(NavFocus::NavApp, None), NavDirection::Right)
                 .focus(),
             NavFocus::NavTasks
         );
@@ -629,7 +635,7 @@ mod tests {
             RailAwareNav::new(RegionRingNav::new(), RailMode::Expanded),
             ws.layout(),
         );
-        let s0 = NavState::new(NavFocus::NavTasks, None);
+        let s0 = Navigation::new(NavFocus::NavTasks, None);
         let s1 = normal.step(s0, NavDirection::Right);
         assert_eq!(s1.focus(), NavFocus::NavStatus);
         let s2 = normal.step(s1, NavDirection::Right);
@@ -646,13 +652,16 @@ mod tests {
         );
         assert_eq!(
             fullscreen
-                .step(NavState::new(NavFocus::NavApp, None), NavDirection::Right)
+                .step(Navigation::new(NavFocus::NavApp, None), NavDirection::Right)
                 .focus(),
             NavFocus::NavSearch
         );
         assert_eq!(
             fullscreen
-                .step(NavState::new(NavFocus::NavSearch, None), NavDirection::Left)
+                .step(
+                    Navigation::new(NavFocus::NavSearch, None),
+                    NavDirection::Left
+                )
                 .focus(),
             NavFocus::NavApp
         );
@@ -660,7 +669,7 @@ mod tests {
 
     #[test]
     fn status_pill_controls_use_ad_for_icons_and_alt_ad_for_regions_only_in_nav_status() {
-        let controls = StandardControls::new(SearchVisibility::Closed);
+        let controls = DesktopKeyControls::new(SearchVisibility::Closed);
         assert_eq!(
             controls.command(NavFocus::NavStatus, InputEvent::KeyChar('a')),
             Some(DesktopCommand::StepStatusPill(NavDirection::Left))
@@ -799,7 +808,7 @@ mod tests {
     #[test]
     fn power_modal_controls_enforce_exclusive_focus_lock_and_delegate_when_closed() {
         let closed = PowerModalControls::new(
-            FkControls::new(DesktopCommand::ToggleSplit),
+            FakeControls::new(DesktopCommand::ToggleSplit),
             PowerModalState::Closed,
         );
         assert_eq!(
@@ -808,7 +817,7 @@ mod tests {
         );
 
         let locked = PowerModalControls::new(
-            FkControls::new(DesktopCommand::ToggleSplit),
+            FakeControls::new(DesktopCommand::ToggleSplit),
             PowerModalState::open(),
         );
         assert_eq!(
@@ -851,7 +860,7 @@ mod tests {
 
         let closed_controls = PointerControls::new(
             PowerModalControls::new(
-                StandardControls::new(SearchVisibility::Closed),
+                DesktopKeyControls::new(SearchVisibility::Closed),
                 PowerModalState::Closed,
             ),
             metrics,
@@ -881,7 +890,7 @@ mod tests {
 
         let open_controls = PointerControls::new(
             PowerModalControls::new(
-                StandardControls::new(SearchVisibility::Closed),
+                DesktopKeyControls::new(SearchVisibility::Closed),
                 PowerModalState::open(),
             ),
             metrics,
@@ -915,7 +924,7 @@ mod tests {
 
     #[test]
     fn standard_controls_decode_q_e_alt_ad_and_tab_by_active_nav_focus() {
-        let closed = StandardControls::new(SearchVisibility::Closed);
+        let closed = DesktopKeyControls::new(SearchVisibility::Closed);
         assert_eq!(
             closed.command(NavFocus::NavApp, InputEvent::KeyChar('q')),
             Some(DesktopCommand::CloseFocusedTask)
@@ -981,7 +990,7 @@ mod tests {
 
     #[test]
     fn standard_controls_decode_ctrl_wasd_into_resize_focused_unless_modal_open() {
-        let closed = StandardControls::new(SearchVisibility::Closed);
+        let closed = DesktopKeyControls::new(SearchVisibility::Closed);
         assert_eq!(
             closed.command(NavFocus::Typing, InputEvent::CtrlChar('a')),
             Some(DesktopCommand::ResizeFocused { dw: -5, dh: 0 })

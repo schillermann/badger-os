@@ -2,30 +2,30 @@
 //!
 //! Architecture:
 //! - The trusted Central Intent Surface ([`StatelessIntentSurface`]) stays minimal and stateless:
-//!   it resolves a query via [`IntentResolver`] and immediately dispatches the chosen
-//!   [`IntentRequest`] to an [`IntentDispatcher`]. It holds zero app state, zero output buffers,
+//!   it resolves a query via [`IntentLookup`] and immediately dispatches the chosen
+//!   [`IntentRequest`] to an [`IntentRoute`]. It holds zero app state, zero output buffers,
 //!   and zero credentials.
 //! - Any intent producing readable output or requiring follow-up input opens or focuses its
 //!   dedicated, least-privilege target app ([`TargetAppKind`]), signaling deferred follow-ups
 //!   via [`FollowUpState::PendingInput`] in the Status Rail.
-//! - Trivial one-shot system actions ([`QuickAction`]) execute via [`FocusPreservingDispatcher`]
+//! - Trivial one-shot system actions ([`QuickAction`]) execute via [`FocusPreservedRoute`]
 //!   without stealing focus from the active task, returning only a brief non-intrusive
 //!   confirmation ([`FocusDisposition::PreserveFocus`]).
 //! - Catch-all cross-domain "intent output apps" are rejected at dispatch time by
-//!   [`DomainIsolatedDispatcher`].
+//!   [`DomainIsolatedRoute`].
 
 use core::fmt;
 
 use badger_storage::ContentKind;
 
-use crate::resolver::{IntentResolver, ProposalList, QuickAction, ResolvedAction};
+use crate::resolver::{IntentLookup, ProposalList, QuickAction, ResolvedAction};
 use crate::web::FixedStr;
 use crate::IntentKind;
 
 /// Maximum UTF-8 byte length of a brief non-intrusive quick-action confirmation.
 pub const MAX_CONFIRMATION_BYTES: usize = 64;
 
-/// Default maximum app-to-domain bindings tracked by [`DomainIsolatedDispatcher`].
+/// Default maximum app-to-domain bindings tracked by [`DomainIsolatedRoute`].
 pub const DEFAULT_MAX_ISOLATED_APPS: usize = 16;
 
 /// Default ring buffer capacity for [`RingDispatchLog`].
@@ -104,7 +104,7 @@ pub enum FocusDisposition {
     PreserveFocus,
 }
 
-/// Immutable request handed from the stateless Intent Surface to an [`IntentDispatcher`].
+/// Immutable request handed from the stateless Intent Surface to an [`IntentRoute`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IntentRequest<'a> {
     action: ResolvedAction,
@@ -170,7 +170,7 @@ impl DispatchOutcome {
     }
 }
 
-/// Typed faults returned when an [`IntentDispatcher`] or policy decorator rejects a request.
+/// Typed faults returned when an [`IntentRoute`] or policy decorator rejects a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DispatchFault {
     /// No proposal existed at the selected index.
@@ -210,24 +210,24 @@ impl fmt::Display for DispatchFault {
 }
 
 /// Polymorphic contract for dispatching a resolved [`IntentRequest`] to its owning target.
-pub trait IntentDispatcher {
+pub trait IntentRoute {
     /// Executes `request` and returns a structured [`DispatchOutcome`].
     fn dispatch(&mut self, request: IntentRequest<'_>) -> Result<DispatchOutcome, DispatchFault>;
 }
 
 /// Polymorphic contract executing trivial one-shot [`QuickAction`]s without workspace focus change.
-pub trait QuickSystemExecutor {
+pub trait SystemAction {
     /// Applies `action` and returns a brief non-intrusive confirmation string.
     fn execute(&mut self, action: QuickAction) -> FixedStr<MAX_CONFIRMATION_BYTES>;
 }
 
-impl<Q: QuickSystemExecutor + ?Sized> QuickSystemExecutor for &mut Q {
+impl<Q: SystemAction + ?Sized> SystemAction for &mut Q {
     fn execute(&mut self, action: QuickAction) -> FixedStr<MAX_CONFIRMATION_BYTES> {
         (**self).execute(action)
     }
 }
 
-/// Immutable audit event recorded by [`AuditedDispatcher`].
+/// Immutable audit event recorded by [`AuditedRoute`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DispatchAuditEvent {
     action: ResolvedAction,
@@ -331,16 +331,16 @@ impl<const N: usize> DispatchAuditSink for RingDispatchLog<N> {
     }
 }
 
-/// [`IntentDispatcher`] decorator implementing ADR-005's Focus-Preservation Exception:
+/// [`IntentRoute`] decorator implementing ADR-005's Focus-Preservation Exception:
 /// intercepts [`ResolvedAction::QuickSystem`] and delegates exclusively to `Q` without invoking
 /// the workspace dispatcher `D` or stealing focus from the active task.
 #[derive(Clone, Copy, Debug)]
-pub struct FocusPreservingDispatcher<D, Q> {
+pub struct FocusPreservedRoute<D, Q> {
     origin: D,
     quick: Q,
 }
 
-impl<D, Q> FocusPreservingDispatcher<D, Q> {
+impl<D, Q> FocusPreservedRoute<D, Q> {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn new(origin: D, quick: Q) -> Self {
@@ -360,9 +360,7 @@ impl<D, Q> FocusPreservingDispatcher<D, Q> {
     }
 }
 
-impl<D: IntentDispatcher, Q: QuickSystemExecutor> IntentDispatcher
-    for FocusPreservingDispatcher<D, Q>
-{
+impl<D: IntentRoute, Q: SystemAction> IntentRoute for FocusPreservedRoute<D, Q> {
     fn dispatch(&mut self, request: IntentRequest<'_>) -> Result<DispatchOutcome, DispatchFault> {
         if let ResolvedAction::QuickSystem(action) = request.action() {
             let confirmation = self.quick.execute(action);
@@ -375,14 +373,14 @@ impl<D: IntentDispatcher, Q: QuickSystemExecutor> IntentDispatcher
     }
 }
 
-/// [`IntentDispatcher`] policy decorator blocking external `WebSearch` dispatch in air-gapped
+/// [`IntentRoute`] policy decorator blocking external `WebSearch` dispatch in air-gapped
 /// or offline realms.
 #[derive(Clone, Copy, Debug)]
-pub struct OfflineOnlyDispatcher<D> {
+pub struct OfflineOnlyRoute<D> {
     origin: D,
 }
 
-impl<D> OfflineOnlyDispatcher<D> {
+impl<D> OfflineOnlyRoute<D> {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn new(origin: D) -> Self {
@@ -396,7 +394,7 @@ impl<D> OfflineOnlyDispatcher<D> {
     }
 }
 
-impl<D: IntentDispatcher> IntentDispatcher for OfflineOnlyDispatcher<D> {
+impl<D: IntentRoute> IntentRoute for OfflineOnlyRoute<D> {
     fn dispatch(&mut self, request: IntentRequest<'_>) -> Result<DispatchOutcome, DispatchFault> {
         let is_web = matches!(
             request.action(),
@@ -419,17 +417,17 @@ struct AppDomainBinding {
     domain: TargetAppKind,
 }
 
-/// [`IntentDispatcher`] policy decorator enforcing ADR-005's rejection of catch-all
+/// [`IntentRoute`] policy decorator enforcing ADR-005's rejection of catch-all
 /// cross-domain "intent output apps": each sandboxed `app_id` is pinned to a single
 /// [`TargetAppKind`] domain and rejected if it attempts to handle intents from another domain.
 #[derive(Clone, Copy, Debug)]
-pub struct DomainIsolatedDispatcher<D, const MAX_APPS: usize = DEFAULT_MAX_ISOLATED_APPS> {
+pub struct DomainIsolatedRoute<D, const MAX_APPS: usize = DEFAULT_MAX_ISOLATED_APPS> {
     origin: D,
     bindings: [Option<AppDomainBinding>; MAX_APPS],
     len: usize,
 }
 
-impl<D, const MAX_APPS: usize> DomainIsolatedDispatcher<D, MAX_APPS> {
+impl<D, const MAX_APPS: usize> DomainIsolatedRoute<D, MAX_APPS> {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn new(origin: D) -> Self {
@@ -471,9 +469,7 @@ impl<D, const MAX_APPS: usize> DomainIsolatedDispatcher<D, MAX_APPS> {
     }
 }
 
-impl<D: IntentDispatcher, const MAX_APPS: usize> IntentDispatcher
-    for DomainIsolatedDispatcher<D, MAX_APPS>
-{
+impl<D: IntentRoute, const MAX_APPS: usize> IntentRoute for DomainIsolatedRoute<D, MAX_APPS> {
     fn dispatch(&mut self, request: IntentRequest<'_>) -> Result<DispatchOutcome, DispatchFault> {
         if let ResolvedAction::LaunchApp { app_id, intent, .. } = request.action() {
             self.verify_and_pin(app_id, TargetAppKind::for_intent(intent))?;
@@ -482,14 +478,14 @@ impl<D: IntentDispatcher, const MAX_APPS: usize> IntentDispatcher
     }
 }
 
-/// [`IntentDispatcher`] decorator recording every dispatch attempt into a [`DispatchAuditSink`].
+/// [`IntentRoute`] decorator recording every dispatch attempt into a [`DispatchAuditSink`].
 #[derive(Clone, Copy, Debug)]
-pub struct AuditedDispatcher<D, S> {
+pub struct AuditedRoute<D, S> {
     origin: D,
     sink: S,
 }
 
-impl<D, S> AuditedDispatcher<D, S> {
+impl<D, S> AuditedRoute<D, S> {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn new(origin: D, sink: S) -> Self {
@@ -509,7 +505,7 @@ impl<D, S> AuditedDispatcher<D, S> {
     }
 }
 
-impl<D: IntentDispatcher, S: DispatchAuditSink> IntentDispatcher for AuditedDispatcher<D, S> {
+impl<D: IntentRoute, S: DispatchAuditSink> IntentRoute for AuditedRoute<D, S> {
     fn dispatch(&mut self, request: IntentRequest<'_>) -> Result<DispatchOutcome, DispatchFault> {
         let outcome = self.origin.dispatch(request);
         self.sink
@@ -537,20 +533,20 @@ impl<R, D> StatelessIntentSurface<R, D> {
         }
     }
 
-    /// Read-only access to the underlying [`IntentResolver`].
+    /// Read-only access to the underlying [`IntentLookup`].
     #[must_use]
     pub const fn resolver(&self) -> &R {
         &self.resolver
     }
 
-    /// Read-only access to the underlying [`IntentDispatcher`].
+    /// Read-only access to the underlying [`IntentRoute`].
     #[must_use]
     pub const fn dispatcher(&self) -> &D {
         &self.dispatcher
     }
 }
 
-impl<R: IntentResolver, D: IntentDispatcher> StatelessIntentSurface<R, D> {
+impl<R: IntentLookup, D: IntentRoute> StatelessIntentSurface<R, D> {
     /// Returns live ranked proposals for `query` without mutating any state.
     #[must_use]
     pub fn propose(&self, query: &str) -> ProposalList {
@@ -578,9 +574,9 @@ impl<R: IntentResolver, D: IntentDispatcher> StatelessIntentSurface<R, D> {
     }
 }
 
-/// Simulated theme state inside [`FkQuickSystemExecutor`].
+/// Simulated theme state inside [`FakeSystemAction`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum FkTheme {
+pub enum FakeTheme {
     /// Calm Light mode.
     #[default]
     Light,
@@ -588,9 +584,9 @@ pub enum FkTheme {
     Dark,
 }
 
-/// Simulated audio mute state inside [`FkQuickSystemExecutor`].
+/// Simulated audio mute state inside [`FakeSystemAction`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum FkAudio {
+pub enum FakeAudio {
     /// Audio unmuted.
     #[default]
     Active,
@@ -598,24 +594,24 @@ pub enum FkAudio {
     Muted,
 }
 
-/// Deterministic fake [`QuickSystemExecutor`] for unit tests.
+/// Deterministic fake [`SystemAction`] for unit tests.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct FkQuickSystemExecutor {
-    theme: FkTheme,
+pub struct FakeSystemAction {
+    theme: FakeTheme,
     volume: u8,
     brightness: u8,
-    audio: FkAudio,
+    audio: FakeAudio,
     executed_count: usize,
 }
 
-impl FkQuickSystemExecutor {
+impl FakeSystemAction {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn from_state(
-        theme: FkTheme,
+        theme: FakeTheme,
         volume: u8,
         brightness: u8,
-        audio: FkAudio,
+        audio: FakeAudio,
         executed_count: usize,
     ) -> Self {
         Self {
@@ -630,12 +626,12 @@ impl FkQuickSystemExecutor {
     /// Secondary constructor with sensible desktop defaults (Light, 70% volume, 80% brightness, Active).
     #[must_use]
     pub const fn new() -> Self {
-        Self::from_state(FkTheme::Light, 70, 80, FkAudio::Active, 0)
+        Self::from_state(FakeTheme::Light, 70, 80, FakeAudio::Active, 0)
     }
 
     /// Current simulated theme state.
     #[must_use]
-    pub const fn theme(&self) -> FkTheme {
+    pub const fn theme(&self) -> FakeTheme {
         self.theme
     }
 
@@ -653,7 +649,7 @@ impl FkQuickSystemExecutor {
 
     /// Current simulated audio mute state.
     #[must_use]
-    pub const fn audio(&self) -> FkAudio {
+    pub const fn audio(&self) -> FakeAudio {
         self.audio
     }
 
@@ -664,22 +660,22 @@ impl FkQuickSystemExecutor {
     }
 }
 
-impl QuickSystemExecutor for FkQuickSystemExecutor {
+impl SystemAction for FakeSystemAction {
     fn execute(&mut self, action: QuickAction) -> FixedStr<MAX_CONFIRMATION_BYTES> {
         self.executed_count = self.executed_count.saturating_add(1);
         match action {
             QuickAction::ToggleDarkMode => {
                 self.theme = match self.theme {
-                    FkTheme::Light => FkTheme::Dark,
-                    FkTheme::Dark => FkTheme::Light,
+                    FakeTheme::Light => FakeTheme::Dark,
+                    FakeTheme::Dark => FakeTheme::Light,
                 };
                 FixedStr::from_str_truncating(match self.theme {
-                    FkTheme::Dark => "Dark mode enabled",
-                    FkTheme::Light => "Light mode enabled",
+                    FakeTheme::Dark => "Dark mode enabled",
+                    FakeTheme::Light => "Light mode enabled",
                 })
             }
             QuickAction::VolumeUp => {
-                self.audio = FkAudio::Active;
+                self.audio = FakeAudio::Active;
                 self.volume = self.volume.saturating_add(10).min(100);
                 FixedStr::from_str_truncating(action.default_confirmation())
             }
@@ -689,12 +685,12 @@ impl QuickSystemExecutor for FkQuickSystemExecutor {
             }
             QuickAction::ToggleMute => {
                 self.audio = match self.audio {
-                    FkAudio::Active => FkAudio::Muted,
-                    FkAudio::Muted => FkAudio::Active,
+                    FakeAudio::Active => FakeAudio::Muted,
+                    FakeAudio::Muted => FakeAudio::Active,
                 };
                 FixedStr::from_str_truncating(match self.audio {
-                    FkAudio::Muted => "Audio muted",
-                    FkAudio::Active => "Audio unmuted",
+                    FakeAudio::Muted => "Audio muted",
+                    FakeAudio::Active => "Audio unmuted",
                 })
             }
             QuickAction::BrightnessUp => {
@@ -709,15 +705,15 @@ impl QuickSystemExecutor for FkQuickSystemExecutor {
     }
 }
 
-/// Deterministic fake [`IntentDispatcher`] for unit tests.
+/// Deterministic fake [`IntentRoute`] for unit tests.
 #[derive(Clone, Copy, Debug)]
-pub struct FkIntentDispatcher {
+pub struct FakeIntentRoute {
     next_task_id: u16,
     dispatched_count: usize,
     last_query: FixedStr<64>,
 }
 
-impl FkIntentDispatcher {
+impl FakeIntentRoute {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn from_parts(
@@ -751,13 +747,13 @@ impl FkIntentDispatcher {
     }
 }
 
-impl Default for FkIntentDispatcher {
+impl Default for FakeIntentRoute {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl IntentDispatcher for FkIntentDispatcher {
+impl IntentRoute for FakeIntentRoute {
     fn dispatch(&mut self, request: IntentRequest<'_>) -> Result<DispatchOutcome, DispatchFault> {
         self.dispatched_count = self.dispatched_count.saturating_add(1);
         self.last_query = FixedStr::from_str_truncating(request.query());
@@ -795,15 +791,15 @@ impl IntentDispatcher for FkIntentDispatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::resolver::QuickActionResolver;
-    use crate::IntentEngine;
+    use crate::resolver::QuickActionLookup;
+    use crate::Intents;
 
     #[test]
     fn quick_action_preserves_focus_without_touching_app_dispatcher() {
-        let engine = IntentEngine::new();
-        let resolver = QuickActionResolver::new(&engine);
-        let dispatcher = AuditedDispatcher::new(
-            FocusPreservingDispatcher::new(FkIntentDispatcher::new(), FkQuickSystemExecutor::new()),
+        let engine = Intents::new();
+        let resolver = QuickActionLookup::new(&engine);
+        let dispatcher = AuditedRoute::new(
+            FocusPreservedRoute::new(FakeIntentRoute::new(), FakeSystemAction::new()),
             RingDispatchLog::<8>::new(),
         );
         let mut surface = StatelessIntentSurface::new(resolver, dispatcher);
@@ -821,17 +817,16 @@ mod tests {
         assert_eq!(surface.dispatcher().inner().inner().dispatched_count(), 0);
         assert_eq!(
             surface.dispatcher().inner().quick_executor().theme(),
-            FkTheme::Dark
+            FakeTheme::Dark
         );
         assert_eq!(surface.dispatcher().sink().total(), 1);
     }
 
     #[test]
     fn app_intent_opens_dedicated_app_and_passes_query_to_app() {
-        let engine = IntentEngine::new();
-        let resolver = QuickActionResolver::new(&engine);
-        let dispatcher =
-            FocusPreservingDispatcher::new(FkIntentDispatcher::new(), FkQuickSystemExecutor::new());
+        let engine = Intents::new();
+        let resolver = QuickActionLookup::new(&engine);
+        let dispatcher = FocusPreservedRoute::new(FakeIntentRoute::new(), FakeSystemAction::new());
         let mut surface = StatelessIntentSurface::new(resolver, dispatcher);
 
         let outcome = surface.submit("42 * 13", 0).unwrap();
@@ -849,7 +844,7 @@ mod tests {
 
     #[test]
     fn offline_only_dispatcher_blocks_web_search() {
-        let mut dispatcher = OfflineOnlyDispatcher::new(FkIntentDispatcher::new());
+        let mut dispatcher = OfflineOnlyRoute::new(FakeIntentRoute::new());
         let err = dispatcher
             .dispatch(IntentRequest::new(
                 ResolvedAction::BuiltIn(IntentKind::WebSearch),
@@ -862,7 +857,7 @@ mod tests {
 
     #[test]
     fn domain_isolated_dispatcher_rejects_cross_domain_catch_all_app() {
-        let mut dispatcher = DomainIsolatedDispatcher::<_, 4>::new(FkIntentDispatcher::new());
+        let mut dispatcher = DomainIsolatedRoute::<_, 4>::new(FakeIntentRoute::new());
 
         // App 42 binds to Calculator domain — allowed.
         let ok = dispatcher.dispatch(IntentRequest::new(

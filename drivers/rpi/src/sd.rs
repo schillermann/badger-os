@@ -138,7 +138,7 @@ pub enum CardAddressing {
     BlockAddressed,
 }
 
-/// Identified SD card metadata produced during [`BcmEmmcDriver::init`].
+/// Identified SD card metadata produced during [`BcmEmmc::init`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SdCardIdentity {
     rca: u16,
@@ -177,13 +177,13 @@ impl SdCardIdentity {
 }
 
 /// Concrete Raspberry Pi SD / EMMC2 driver (`Arasan SDHCI` / `BCM2711 EMMC2`) over [`RpiMmioBus`].
-pub struct BcmEmmcDriver<B> {
+pub struct BcmEmmc<B> {
     bus: B,
     identity: SdCardIdentity,
     poll_budget: u32,
 }
 
-impl<B: RpiMmioBus> BcmEmmcDriver<B> {
+impl<B: RpiMmioBus> BcmEmmc<B> {
     /// Initializes the EMMC controller and runs the SD v2.0 card identification handshake
     /// (`CMD0` -> `CMD8` -> `ACMD41` -> `CMD2` -> `CMD3` -> `CMD7` -> `CMD16`).
     pub fn init(mut bus: B, capacity_sectors: u64, poll_budget: u32) -> Result<Self, SdFault> {
@@ -320,7 +320,7 @@ impl<B: RpiMmioBus> BcmEmmcDriver<B> {
     }
 }
 
-impl<B: RpiMmioBus> SdBlockDevice for BcmEmmcDriver<B> {
+impl<B: RpiMmioBus> SdBlockDevice for BcmEmmc<B> {
     fn sector_count(&self) -> u64 {
         self.identity.sectors()
     }
@@ -636,11 +636,11 @@ impl<S: SdBlockDevice> SdBlockDevice for SafeSd<S> {
 }
 
 /// First-class deterministic fake [`SdBlockDevice`] backed by `SECTORS` in-memory 512-byte sectors.
-pub struct FkSdCard<const SECTORS: usize> {
+pub struct FakeSdCard<const SECTORS: usize> {
     storage: [[u8; SD_SECTOR_BYTES]; SECTORS],
 }
 
-impl<const SECTORS: usize> FkSdCard<SECTORS> {
+impl<const SECTORS: usize> FakeSdCard<SECTORS> {
     /// Primary code-free constructor initializing all sectors to zero.
     #[must_use]
     pub const fn new() -> Self {
@@ -650,13 +650,13 @@ impl<const SECTORS: usize> FkSdCard<SECTORS> {
     }
 }
 
-impl<const SECTORS: usize> Default for FkSdCard<SECTORS> {
+impl<const SECTORS: usize> Default for FakeSdCard<SECTORS> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const SECTORS: usize> SdBlockDevice for FkSdCard<SECTORS> {
+impl<const SECTORS: usize> SdBlockDevice for FakeSdCard<SECTORS> {
     fn sector_count(&self) -> u64 {
         SECTORS as u64
     }
@@ -693,8 +693,8 @@ impl<const SECTORS: usize> SdBlockDevice for FkSdCard<SECTORS> {
 }
 
 /// First-class register-level fake EMMC2 [`RpiMmioBus`] emulating SD v2.0 SDHC handshake and
-/// single-block `CMD17`/`CMD24` FIFO transfers for [`BcmEmmcDriver`].
-pub struct FkEmmcBus<const SECTORS: usize> {
+/// single-block `CMD17`/`CMD24` FIFO transfers for [`BcmEmmc`].
+pub struct FakeEmmcBus<const SECTORS: usize> {
     storage: [[u8; SD_SECTOR_BYTES]; SECTORS],
     control1: u32,
     arg1: u32,
@@ -705,7 +705,7 @@ pub struct FkEmmcBus<const SECTORS: usize> {
     app_cmd_next: bool,
 }
 
-impl<const SECTORS: usize> FkEmmcBus<SECTORS> {
+impl<const SECTORS: usize> FakeEmmcBus<SECTORS> {
     /// Primary code-free constructor initializing an empty `SECTORS`-sector SDHC card.
     #[must_use]
     pub const fn new() -> Self {
@@ -722,13 +722,13 @@ impl<const SECTORS: usize> FkEmmcBus<SECTORS> {
     }
 }
 
-impl<const SECTORS: usize> Default for FkEmmcBus<SECTORS> {
+impl<const SECTORS: usize> Default for FakeEmmcBus<SECTORS> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const SECTORS: usize> RpiMmioBus for FkEmmcBus<SECTORS> {
+impl<const SECTORS: usize> RpiMmioBus for FakeEmmcBus<SECTORS> {
     fn read_u32(&self, offset: usize) -> u32 {
         match offset {
             reg::CONTROL1 => self.control1,
@@ -848,8 +848,8 @@ mod tests {
 
     #[test]
     fn bcm_emmc_driver_completes_sdhc_handshake_and_reads_writes_sectors() {
-        let bus = FkEmmcBus::<16>::new();
-        let driver = BcmEmmcDriver::init(bus, 16, 32).unwrap();
+        let bus = FakeEmmcBus::<16>::new();
+        let driver = BcmEmmc::init(bus, 16, 32).unwrap();
         assert_eq!(driver.identity().rca(), 0x1234);
         assert_eq!(
             driver.identity().addressing(),

@@ -5,10 +5,10 @@
 //! composable Elegant Objects decorators, and deterministic fakes:
 //! - Immutable value objects: [`DisplayGeometry`], [`GpuFault`], [`GpuAuditEvent`].
 //! - Polymorphic contracts: [`GpuDisplay`], [`GpuAuditSink`].
-//! - Hardware driver: [`VirtioGpuDriver`] + [`VirtioGpuMemory`] (DMA-safe, cache-coherent).
+//! - Hardware driver: [`VirtioGpu`] + [`VirtioGpuMemory`] (DMA-safe, cache-coherent).
 //! - Composable decorators: [`ClippedDisplay`], [`CountedDisplay`], [`AuditedDisplay`],
 //!   [`CoalescedDisplay`], and [`RingGpuLog`].
-//! - Test fake: [`FkDisplay`].
+//! - Test fake: [`FakeDisplay`].
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -19,7 +19,7 @@ use core::sync::atomic::{fence, Ordering};
 use badger_compositor::Rect;
 use badger_dma::{CacheCoherency, DmaAddress, DmaDirection};
 use badger_virtio::{
-    AddressTranslator, DescEntry, MmioRegisterBus, SplitVirtqueue, VirtioDeviceKind, VirtioFault,
+    AddressMap, DescEntry, MmioRegisterBus, SplitVirtqueue, VirtioDeviceKind, VirtioFault,
     VirtioMmioTransport,
 };
 
@@ -435,8 +435,8 @@ impl ScanoutBacking {
 }
 
 /// Pure `#![forbid(unsafe_code)]` VirtIO 1.2 2D GPU scanout driver over an abstract
-/// [`MmioRegisterBus`], [`CacheCoherency`], and [`AddressTranslator`].
-pub struct VirtioGpuDriver<'m, B, C, T> {
+/// [`MmioRegisterBus`], [`CacheCoherency`], and [`AddressMap`].
+pub struct VirtioGpu<'m, B, C, T> {
     transport: VirtioMmioTransport<B>,
     memory: &'m mut VirtioGpuMemory,
     cache: C,
@@ -445,7 +445,7 @@ pub struct VirtioGpuDriver<'m, B, C, T> {
     host_preferred: Option<DisplayGeometry>,
 }
 
-impl<'m, B, C, T> VirtioGpuDriver<'m, B, C, T> {
+impl<'m, B, C, T> VirtioGpu<'m, B, C, T> {
     /// Primary code-free constructor from already-configured parts.
     #[must_use]
     const fn from_parts(
@@ -485,7 +485,7 @@ impl<'m, B, C, T> VirtioGpuDriver<'m, B, C, T> {
     }
 }
 
-impl<'m, B: MmioRegisterBus, C: CacheCoherency, T: AddressTranslator> VirtioGpuDriver<'m, B, C, T> {
+impl<'m, B: MmioRegisterBus, C: CacheCoherency, T: AddressMap> VirtioGpu<'m, B, C, T> {
     /// Probes, negotiates, creates a 2D scanout resource, attaches `framebuffer` as DMA backing,
     /// and binds it to scanout 0.
     pub fn initialize(
@@ -530,7 +530,7 @@ impl<'m, B: MmioRegisterBus, C: CacheCoherency, T: AddressTranslator> VirtioGpuD
             });
         }
         // Scanout 0 sits at byte offset 24: rect(x, y, width, height) + enabled(u32) + flags(u32).
-        let resp = WireReader::new(&self.memory.resp.bytes);
+        let resp = WireInput::new(&self.memory.resp.bytes);
         let width = resp.u32_at(32);
         let height = resp.u32_at(36);
         let enabled = resp.u32_at(40);
@@ -544,7 +544,7 @@ impl<'m, B: MmioRegisterBus, C: CacheCoherency, T: AddressTranslator> VirtioGpuD
     fn create_resource_2d(&mut self) -> Result<(), GpuFault> {
         self.write_ctrl_hdr(VIRTIO_GPU_CMD_RESOURCE_CREATE_2D);
         let geom = self.backing.geometry();
-        let mut wire = WireWriter::new(&mut self.memory.cmd.bytes);
+        let mut wire = WireOutput::new(&mut self.memory.cmd.bytes);
         wire.put_u32(24, PRIMARY_RESOURCE_ID);
         wire.put_u32(28, VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM);
         wire.put_u32(32, geom.width());
@@ -555,7 +555,7 @@ impl<'m, B: MmioRegisterBus, C: CacheCoherency, T: AddressTranslator> VirtioGpuD
     fn attach_backing(&mut self) -> Result<(), GpuFault> {
         self.write_ctrl_hdr(VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING);
         let backing = self.backing;
-        let mut wire = WireWriter::new(&mut self.memory.cmd.bytes);
+        let mut wire = WireOutput::new(&mut self.memory.cmd.bytes);
         wire.put_u32(24, PRIMARY_RESOURCE_ID);
         wire.put_u32(28, 1);
         wire.put_u64(32, backing.phys());
@@ -567,7 +567,7 @@ impl<'m, B: MmioRegisterBus, C: CacheCoherency, T: AddressTranslator> VirtioGpuD
     fn set_scanout(&mut self) -> Result<(), GpuFault> {
         self.write_ctrl_hdr(VIRTIO_GPU_CMD_SET_SCANOUT);
         let bounds = self.backing.geometry().bounds();
-        let mut wire = WireWriter::new(&mut self.memory.cmd.bytes);
+        let mut wire = WireOutput::new(&mut self.memory.cmd.bytes);
         wire.put_rect(24, bounds);
         wire.put_u32(40, PRIMARY_SCANOUT_ID);
         wire.put_u32(44, PRIMARY_RESOURCE_ID);
@@ -579,7 +579,7 @@ impl<'m, B: MmioRegisterBus, C: CacheCoherency, T: AddressTranslator> VirtioGpuD
             + u64::from(dirty.x()))
             * 4;
         self.write_ctrl_hdr(VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D);
-        let mut wire = WireWriter::new(&mut self.memory.cmd.bytes);
+        let mut wire = WireOutput::new(&mut self.memory.cmd.bytes);
         wire.put_rect(24, dirty);
         wire.put_u64(40, offset);
         wire.put_u32(48, PRIMARY_RESOURCE_ID);
@@ -589,7 +589,7 @@ impl<'m, B: MmioRegisterBus, C: CacheCoherency, T: AddressTranslator> VirtioGpuD
 
     fn resource_flush(&mut self, dirty: Rect) -> Result<(), GpuFault> {
         self.write_ctrl_hdr(VIRTIO_GPU_CMD_RESOURCE_FLUSH);
-        let mut wire = WireWriter::new(&mut self.memory.cmd.bytes);
+        let mut wire = WireOutput::new(&mut self.memory.cmd.bytes);
         wire.put_rect(24, dirty);
         wire.put_u32(40, PRIMARY_RESOURCE_ID);
         wire.put_u32(44, 0);
@@ -609,7 +609,7 @@ impl<'m, B: MmioRegisterBus, C: CacheCoherency, T: AddressTranslator> VirtioGpuD
 
     fn write_ctrl_hdr(&mut self, cmd_type: u32) {
         self.memory.cmd.bytes.fill(0);
-        WireWriter::new(&mut self.memory.cmd.bytes).put_u32(0, cmd_type);
+        WireOutput::new(&mut self.memory.cmd.bytes).put_u32(0, cmd_type);
     }
 
     fn submit_ctrl(&mut self, cmd_len: usize, resp_len: usize) -> Result<u32, GpuFault> {
@@ -663,7 +663,7 @@ impl<'m, B: MmioRegisterBus, C: CacheCoherency, T: AddressTranslator> VirtioGpuD
             )
             .map_err(|err| GpuFault::Transport(VirtioFault::Cache(err)))?;
 
-        let resp_type = WireReader::new(&self.memory.resp.bytes).u32_at(0);
+        let resp_type = WireInput::new(&self.memory.resp.bytes).u32_at(0);
         if resp_type >= 0x1200 {
             return Err(GpuFault::DeviceError(resp_type));
         }
@@ -671,9 +671,7 @@ impl<'m, B: MmioRegisterBus, C: CacheCoherency, T: AddressTranslator> VirtioGpuD
     }
 }
 
-impl<B: MmioRegisterBus, C: CacheCoherency, T: AddressTranslator> GpuDisplay
-    for VirtioGpuDriver<'_, B, C, T>
-{
+impl<B: MmioRegisterBus, C: CacheCoherency, T: AddressMap> GpuDisplay for VirtioGpu<'_, B, C, T> {
     fn geometry(&self) -> DisplayGeometry {
         self.backing.geometry()
     }
@@ -922,14 +920,14 @@ impl<D: GpuDisplay> GpuDisplay for CoalescedDisplay<D> {
 }
 
 /// Deterministic zero-hardware [`GpuDisplay`] fake recording flushed rectangles for tests.
-pub struct FkDisplay<const N: usize> {
+pub struct FakeDisplay<const N: usize> {
     geometry: DisplayGeometry,
     history: [Option<Rect>; N],
     recorded: usize,
     injected_fault: Option<GpuFault>,
 }
 
-impl<const N: usize> FkDisplay<N> {
+impl<const N: usize> FakeDisplay<N> {
     /// Code-free primary constructor for a healthy fake display.
     #[must_use]
     pub const fn new(geometry: DisplayGeometry) -> Self {
@@ -969,7 +967,7 @@ impl<const N: usize> FkDisplay<N> {
     }
 }
 
-impl<const N: usize> GpuDisplay for FkDisplay<N> {
+impl<const N: usize> GpuDisplay for FakeDisplay<N> {
     fn geometry(&self) -> DisplayGeometry {
         self.geometry
     }
@@ -996,11 +994,11 @@ impl<const N: usize> GpuDisplay for FkDisplay<N> {
 }
 
 /// Encapsulated little-endian wire writer over a command DMA buffer.
-struct WireWriter<'a> {
+struct WireOutput<'a> {
     buf: &'a mut [u8],
 }
 
-impl<'a> WireWriter<'a> {
+impl<'a> WireOutput<'a> {
     const fn new(buf: &'a mut [u8]) -> Self {
         Self { buf }
     }
@@ -1022,11 +1020,11 @@ impl<'a> WireWriter<'a> {
 }
 
 /// Encapsulated little-endian wire reader over a response DMA buffer.
-struct WireReader<'a> {
+struct WireInput<'a> {
     buf: &'a [u8],
 }
 
-impl<'a> WireReader<'a> {
+impl<'a> WireInput<'a> {
     const fn new(buf: &'a [u8]) -> Self {
         Self { buf }
     }
@@ -1061,7 +1059,8 @@ mod tests {
 
     #[test]
     fn clipped_display_confines_dirty_rects_and_skips_offscreen() {
-        let mut display = ClippedDisplay::new(FkDisplay::<4>::new(DisplayGeometry::new(320, 240)));
+        let mut display =
+            ClippedDisplay::new(FakeDisplay::<4>::new(DisplayGeometry::new(320, 240)));
         display
             .flush_rect(Rect::new(300, 220, 100, 50))
             .expect("clipped flush");
@@ -1075,7 +1074,7 @@ mod tests {
 
     #[test]
     fn counted_and_audited_decorators_compose_cleanly() {
-        let fk = FkDisplay::<4>::new(DisplayGeometry::new(640, 480));
+        let fk = FakeDisplay::<4>::new(DisplayGeometry::new(640, 480));
         let mut display = AuditedDisplay::new(CountedDisplay::new(fk), RingGpuLog::<4>::new());
         display
             .flush_rect(Rect::new(10, 10, 100, 50))
@@ -1096,7 +1095,7 @@ mod tests {
 
     #[test]
     fn coalesced_display_merges_multiple_dirty_rects_into_one_flush() {
-        let mut display = CoalescedDisplay::new(CountedDisplay::new(FkDisplay::<4>::new(
+        let mut display = CoalescedDisplay::new(CountedDisplay::new(FakeDisplay::<4>::new(
             DisplayGeometry::new(640, 480),
         )));
         display.mark_dirty(Rect::new(10, 20, 30, 40));
@@ -1111,7 +1110,7 @@ mod tests {
 
     #[test]
     fn audited_display_records_failed_flushes() {
-        let failing = FkDisplay::<2>::failing(
+        let failing = FakeDisplay::<2>::failing(
             DisplayGeometry::new(320, 240),
             GpuFault::DeviceError(0x1200),
         );

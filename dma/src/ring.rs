@@ -447,7 +447,7 @@ mod tests {
     use badger_abi::{CapSlot, DmaHandle, ExclusivePage};
 
     use super::*;
-    use crate::channel::{FkDma, SafeDma};
+    use crate::channel::{FakeDma, SafeDma};
     use crate::storage::CacheLineBuf;
     use crate::types::DmaAddress;
 
@@ -463,7 +463,7 @@ mod tests {
     fn dma_ring_orchestrates_ready_in_flight_completion_and_quarantine_reclamation() {
         let dma = DmaHandle::new(CapSlot::new(4));
         let mut ring = DmaRing::<CacheLineBuf<64>, 2>::new(dma);
-        let mut channel = SafeDma::new(FkDma::<4>::with_latency(1));
+        let mut channel = SafeDma::new(FakeDma::<4>::with_latency(1));
 
         let i0 = ring.insert_ready(make_buf(1, 0x4000_0000)).unwrap();
         let i1 = ring.insert_ready(make_buf(2, 0x4000_0040)).unwrap();

@@ -956,18 +956,18 @@ impl<S: Bootx64PayloadSource> Bootx64PayloadSource for FilePreferredPayload<S> {
 
 /// Encapsulated UEFI `BOOTX64.EFI` payload loader & disk image emitter shared by
 /// [`UefiEspImageTask`] and [`VirtualBoxImageTask`].
-struct UefiDiskEmitter<'a, P> {
+struct UefiDiskImage<'a, P> {
     workspace: &'a Path,
     profile: P,
 }
 
-impl<'a, P> UefiDiskEmitter<'a, P> {
+impl<'a, P> UefiDiskImage<'a, P> {
     const fn new(workspace: &'a Path, profile: P) -> Self {
         Self { workspace, profile }
     }
 }
 
-impl<P: ArtifactProfile> UefiDiskEmitter<'_, P> {
+impl<P: ArtifactProfile> UefiDiskImage<'_, P> {
     fn load_bootx64_payload(&self) -> Vec<u8> {
         let uefi_stub_path =
             self.profile
@@ -1025,7 +1025,7 @@ impl<'a, P> UefiEspImageTask<'a, P> {
 
 impl<P: ArtifactProfile + Copy> Task for UefiEspImageTask<'_, P> {
     fn perform(&self) -> Result<(), String> {
-        let emitter = UefiDiskEmitter::new(self.workspace, self.profile);
+        let emitter = UefiDiskImage::new(self.workspace, self.profile);
         let payload = emitter.load_bootx64_payload();
         let image = BootableUefiDisk::new(&payload);
         emitter.emit(&image, "badger-uefi-esp.img", "UEFI FAT32 ESP image")
@@ -1148,7 +1148,7 @@ impl<'a, P> VirtualBoxImageTask<'a, P> {
 
 impl<P: ArtifactProfile + Copy> Task for VirtualBoxImageTask<'_, P> {
     fn perform(&self) -> Result<(), String> {
-        let emitter = UefiDiskEmitter::new(self.workspace, self.profile);
+        let emitter = UefiDiskImage::new(self.workspace, self.profile);
         let payload = emitter.load_bootx64_payload();
         let vdi = VirtualBoxVdiImage::new(BootableUefiDisk::new(&payload));
         emitter.emit(&vdi, "badger-uefi-esp.vdi", "VirtualBox UEFI VDI image")

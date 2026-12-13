@@ -14,13 +14,13 @@ pub mod queue;
 pub mod transport;
 
 pub use block::{
-    AddressTranslator, BlockDevice, BlockFault, BoundedBlock, CountedBlock, FkBlockDevice,
-    IdentityTranslator, LinearOffsetTranslator, ReadOnlyBlock, SectorId, VirtioBlkMemory,
-    VirtioBlockDriver, SECTOR_SIZE, VIRTIO_BLK_F_FLUSH, VIRTIO_BLK_F_RO,
+    AddressMap, BlockDevice, BlockFault, BoundedBlock, CountedBlock, FakeBlockDevice, IdentityMap,
+    LinearOffsetMap, ReadOnlyBlock, SectorId, VirtioBlkMemory, VirtioBlock, SECTOR_SIZE,
+    VIRTIO_BLK_F_FLUSH, VIRTIO_BLK_F_RO,
 };
 pub use net::{
-    CappedNetDevice, CountedNetDevice, FkNetDevice, MacAddress, NetCapDevice, NetDevice, NetFault,
-    SafeNetDevice, VirtioNetDriver, VirtioNetMemory, NET_DMA_SLOT_BYTES, VIRTIO_NET_F_MAC,
+    CappedNetDevice, CountedNetDevice, FakeNetDevice, MacAddress, NetCapDevice, NetDevice,
+    NetFault, SafeNetDevice, VirtioNet, VirtioNetMemory, NET_DMA_SLOT_BYTES, VIRTIO_NET_F_MAC,
     VIRTIO_NET_F_STATUS, VIRTIO_NET_HDR_LEN,
 };
 pub use netcap::{
@@ -33,7 +33,7 @@ pub use queue::{
     VirtqUsedElem, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE,
 };
 pub use transport::{
-    reg, CountedBus, FkVirtioBus, MmioRegisterBus, QueueAddresses, VirtioDeviceKind, VirtioFault,
+    reg, CountedBus, FakeVirtioBus, MmioRegisterBus, QueueAddresses, VirtioDeviceKind, VirtioFault,
     VirtioMmioTransport, VirtioStatus, VIRTIO_DEVICE_ID_BLOCK, VIRTIO_DEVICE_ID_GPU,
     VIRTIO_DEVICE_ID_INPUT, VIRTIO_DEVICE_ID_NET, VIRTIO_F_VERSION_1, VIRTIO_MMIO_MAGIC,
     VIRTIO_MMIO_VERSION_MODERN,

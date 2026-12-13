@@ -1,6 +1,6 @@
 //! RISC-V **Sv39** 3-level MMU implementing [`badger_core::Mmu`] with composable
 //! *Elegant Objects* decorators ([`WxGuardedMmu`], [`AsidScopedMmu`], [`CountedMmu`],
-//! [`SafeSv39Mmu`]) and a deterministic [`FkTlbFence`].
+//! [`SafeSv39Mmu`]) and a deterministic [`FakeTlbFence`].
 //!
 //! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap.
 
@@ -38,14 +38,14 @@ impl<T: TlbFence + ?Sized> TlbFence for &mut T {
 
 /// Deterministic fake [`TlbFence`] recording `satp` activations and TLB shootdowns for host tests.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct FkTlbFence {
+pub struct FakeTlbFence {
     last_satp: SatpValue,
     activations: u64,
     page_flushes: u64,
     full_flushes: u64,
 }
 
-impl FkTlbFence {
+impl FakeTlbFence {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn new() -> Self {
@@ -82,7 +82,7 @@ impl FkTlbFence {
     }
 }
 
-impl TlbFence for FkTlbFence {
+impl TlbFence for FakeTlbFence {
     fn activate_satp(&mut self, satp: SatpValue) {
         self.last_satp = satp;
         self.activations = self.activations.saturating_add(1);
@@ -620,7 +620,7 @@ mod tests {
 
     #[test]
     fn sv39_mmu_maps_translates_activates_and_unmaps_with_decorators() {
-        let raw = Sv39Mmu::<FkTlbFence, 8, 16>::new(FkTlbFence::new(), 0x8040_0000);
+        let raw = Sv39Mmu::<FakeTlbFence, 8, 16>::new(FakeTlbFence::new(), 0x8040_0000);
         let mut mmu = CountedMmu::new(SafeSv39Mmu::new(raw, 7));
 
         let domain = DomainId::new(2);
@@ -650,7 +650,7 @@ mod tests {
 
     #[test]
     fn safe_sv39_mmu_rejects_null_non_user_va_and_out_of_range_asid() {
-        let raw = Sv39Mmu::<FkTlbFence, 8, 16>::new(FkTlbFence::new(), 0x8040_0000);
+        let raw = Sv39Mmu::<FakeTlbFence, 8, 16>::new(FakeTlbFence::new(), 0x8040_0000);
         let mut mmu = SafeSv39Mmu::new(raw, 4);
         let frame = FrameAddress::from_aligned(0x8050_0000).unwrap();
 

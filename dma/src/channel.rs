@@ -688,15 +688,15 @@ impl<C: DmaChannel> DmaChannel for SafeDma<C> {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct FkSlot {
+struct FakeSlot {
     ticket: DmaTicket,
     len: usize,
     pending_polls: usize,
 }
 
 /// Deterministic, fail-fast fake [`DmaChannel`] for host unit and integration testing.
-pub struct FkDma<const N: usize> {
-    slots: [Option<FkSlot>; N],
+pub struct FakeDma<const N: usize> {
+    slots: [Option<FakeSlot>; N],
     next_id: u64,
     polls_until_complete: usize,
     next_submit_fault: Option<DmaFault>,
@@ -704,7 +704,7 @@ pub struct FkDma<const N: usize> {
     next_abort_fault: Option<DmaFault>,
 }
 
-impl<const N: usize> FkDma<N> {
+impl<const N: usize> FakeDma<N> {
     /// Primary code-free constructor creating a fake DMA channel completing on the first poll.
     #[must_use]
     pub const fn new() -> Self {
@@ -746,13 +746,13 @@ impl<const N: usize> FkDma<N> {
     }
 }
 
-impl<const N: usize> Default for FkDma<N> {
+impl<const N: usize> Default for FakeDma<N> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const N: usize> DmaChannel for FkDma<N> {
+impl<const N: usize> DmaChannel for FakeDma<N> {
     fn submit(&mut self, request: DmaRequest) -> Result<DmaTicket, DmaFault> {
         if let Some(fault) = self.next_submit_fault.take() {
             return Err(fault);
@@ -761,10 +761,10 @@ impl<const N: usize> DmaChannel for FkDma<N> {
             .slots
             .iter()
             .position(Option::is_none)
-            .expect("FkDma slot capacity overflowed during test");
+            .expect("FakeDma slot capacity overflowed during test");
         let ticket = DmaTicket::new(self.next_id);
         self.next_id += 1;
-        self.slots[slot_idx] = Some(FkSlot {
+        self.slots[slot_idx] = Some(FakeSlot {
             ticket,
             len: request.range().len(),
             pending_polls: self.polls_until_complete,
@@ -818,7 +818,7 @@ mod tests {
     use badger_abi::{CapSlot, DmaHandle};
 
     use super::*;
-    use crate::coherency::{CacheAction, CacheEvent, FkCache};
+    use crate::coherency::{CacheAction, CacheEvent, FakeCache};
     use crate::types::DmaRange;
 
     fn sample_request(addr: u64, len: usize, dir: DmaDirection) -> DmaRequest {
@@ -833,10 +833,10 @@ mod tests {
 
     #[test]
     fn safe_capped_coherent_counted_and_traced_dma_decorators_compose() {
-        let base = FkDma::<4>::with_latency(1);
+        let base = FakeDma::<4>::with_latency(1);
         let safe = SafeDma::new(base);
         let capped = CappedDma::new(safe, 2, 3);
-        let coherent = CoherentDma::<_, _, 4>::new(capped, FkCache::<8>::new());
+        let coherent = CoherentDma::<_, _, 4>::new(capped, FakeCache::<8>::new());
         let counted = CountedDma::new(coherent);
         let mut traced = TracedDma::new(counted, DmaRingTrace::<8>::new());
 
@@ -914,7 +914,7 @@ mod tests {
 
     #[test]
     fn sealed_dma_blocks_new_submissions_while_allowing_in_flight_drain_and_abort() {
-        let mut safe = SafeDma::new(FkDma::<4>::with_latency(0));
+        let mut safe = SafeDma::new(FakeDma::<4>::with_latency(0));
         let t1 = safe
             .submit(sample_request(0x4000_2000, 64, DmaDirection::FromDevice))
             .unwrap();
@@ -939,7 +939,7 @@ mod tests {
 
     #[test]
     fn capped_dma_enforces_in_flight_ceiling_and_submission_budget() {
-        let mut capped = CappedDma::new(FkDma::<4>::new(), 1, 2);
+        let mut capped = CappedDma::new(FakeDma::<4>::new(), 1, 2);
         let req = sample_request(0x4000_0000, 64, DmaDirection::ToDevice);
 
         let t1 = capped.submit(req).unwrap();
@@ -985,9 +985,9 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "FkDma slot capacity overflowed")]
+    #[should_panic(expected = "FakeDma slot capacity overflowed")]
     fn fk_dma_fails_fast_when_slot_capacity_overflows() {
-        let mut fake = FkDma::<1>::new();
+        let mut fake = FakeDma::<1>::new();
         let _ = fake
             .submit(sample_request(0x4000_0000, 64, DmaDirection::ToDevice))
             .unwrap();

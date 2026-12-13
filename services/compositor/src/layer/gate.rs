@@ -8,7 +8,7 @@ use crate::font::{BitmapFont, DiagonalGradient};
 use crate::scene::{
     GateFocus, GateGeometry, GatePowerMenuState, GatePowerOption, RealmGateScene, RealmGateStatus,
 };
-use crate::surface::{ClippedFramebuffer, DirtyTrackingFramebuffer, Drawable, Framebuffer, Rect};
+use crate::surface::{ClippedFramebuffer, DirtyTrackedFramebuffer, Drawable, Framebuffer, Rect};
 use crate::theme::DesktopTheme;
 
 /// Polymorphic Sign-In / Realm Gate rendering layer composed via decorators.
@@ -552,7 +552,7 @@ impl RealmGateCompositor {
         fb: &mut F,
     ) -> GateRenderReport {
         let screen = Rect::new(0, 0, fb.width(), fb.height());
-        let mut tracked = DirtyTrackingFramebuffer::new(fb);
+        let mut tracked = DirtyTrackedFramebuffer::new(fb);
         self.pipeline.paint(scene, screen, &mut tracked);
         GateRenderReport::new(tracked.dirty_rect(), tracked.pixels_written())
     }

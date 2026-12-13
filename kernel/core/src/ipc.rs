@@ -1110,13 +1110,13 @@ impl EndpointTally {
     }
 }
 
-/// First-class deterministic `no_std` fake [`EndpointBank`] (`FkEndpointBank`) for unit testing.
-pub struct FkEndpointBank<const MAX_ENDPOINTS: usize = 8, const WAIT_CAP: usize = 4> {
+/// First-class deterministic `no_std` fake [`EndpointBank`] (`FakeEndpointBank`) for unit testing.
+pub struct FakeEndpointBank<const MAX_ENDPOINTS: usize = 8, const WAIT_CAP: usize = 4> {
     inner: RendezvousEndpointBank<MAX_ENDPOINTS, WAIT_CAP>,
     tally: EndpointTally,
 }
 
-impl<const MAX_ENDPOINTS: usize, const WAIT_CAP: usize> FkEndpointBank<MAX_ENDPOINTS, WAIT_CAP> {
+impl<const MAX_ENDPOINTS: usize, const WAIT_CAP: usize> FakeEndpointBank<MAX_ENDPOINTS, WAIT_CAP> {
     const fn from_parts(
         inner: RendezvousEndpointBank<MAX_ENDPOINTS, WAIT_CAP>,
         tally: EndpointTally,
@@ -1146,7 +1146,7 @@ impl<const MAX_ENDPOINTS: usize, const WAIT_CAP: usize> FkEndpointBank<MAX_ENDPO
 }
 
 impl<const MAX_ENDPOINTS: usize, const WAIT_CAP: usize> Default
-    for FkEndpointBank<MAX_ENDPOINTS, WAIT_CAP>
+    for FakeEndpointBank<MAX_ENDPOINTS, WAIT_CAP>
 {
     fn default() -> Self {
         Self::new()
@@ -1154,7 +1154,7 @@ impl<const MAX_ENDPOINTS: usize, const WAIT_CAP: usize> Default
 }
 
 impl<const MAX_ENDPOINTS: usize, const WAIT_CAP: usize> EpochLookup
-    for FkEndpointBank<MAX_ENDPOINTS, WAIT_CAP>
+    for FakeEndpointBank<MAX_ENDPOINTS, WAIT_CAP>
 {
     fn current_epoch(&self, endpoint: EndpointId) -> RevocationEpoch {
         self.inner.current_epoch(endpoint)
@@ -1162,7 +1162,7 @@ impl<const MAX_ENDPOINTS: usize, const WAIT_CAP: usize> EpochLookup
 }
 
 impl<const MAX_ENDPOINTS: usize, const WAIT_CAP: usize> EndpointBank
-    for FkEndpointBank<MAX_ENDPOINTS, WAIT_CAP>
+    for FakeEndpointBank<MAX_ENDPOINTS, WAIT_CAP>
 {
     fn open_endpoint(&mut self, id: EndpointId) -> Result<RevocationEpoch, IpcFault> {
         self.inner.open_endpoint(id)
@@ -1634,13 +1634,13 @@ mod tests {
     use super::*;
     use crate::capabilities::{AsidSupport, HardwareCapabilities, IommuSupport, PacSupport};
     use crate::captable::{Capability, ChannelCap, SandboxProfile};
-    use crate::console::FkConsole;
+    use crate::console::FakeConsole;
     use crate::context::TaskBootstrap;
     use crate::domain::{CapSlot, FrameAddress, PageAccess, VirtualPage};
     use crate::event::{AccessAttempt, FaultKind};
     use crate::frame::FrameSpan;
-    use crate::platform::{CheckedMmuPlatform, FkPlatform, KernelIntent};
-    use crate::process::{FkProcessSpace, SafeProcessSpace};
+    use crate::platform::{CheckedMmuPlatform, FakePlatform, KernelIntent};
+    use crate::process::{FakeProcessSpace, SafeProcessSpace};
     use crate::quota::{CpuQuota, ProcessQuota, RamQuota};
     use crate::reaction::CoreReaction;
     use crate::schedule::ProcessSpec;
@@ -1664,7 +1664,7 @@ mod tests {
     fn safe_sealed_epoch_guarded_counted_and_traced_endpoint_bank_decorators_compose() {
         use crate::captable::EpochRegistry;
 
-        let mut log = FkConsole::<2048>::new();
+        let mut log = FakeConsole::<2048>::new();
         let mut deliveries = 0;
         let mut epochs = EpochRegistry::<4>::new();
 
@@ -1762,12 +1762,12 @@ mod tests {
             IommuSupport::Absent,
             PacSupport::Absent,
         );
-        let mut raw_plat = FkPlatform::<8, 64>::new("aarch64", "EL1", caps);
+        let mut raw_plat = FakePlatform::<8, 64>::new("aarch64", "EL1", caps);
         let mut platform = CheckedMmuPlatform::<_, 16>::new(&mut raw_plat);
 
         let span = FrameSpan::new(FrameAddress::from_aligned(0x7000_0000).unwrap(), 6);
-        let processes = SafeProcessSpace::new(8, 4, FkProcessSpace::<4, 8, 6>::new(span));
-        let mut endpoints = FkEndpointBank::<4, 4>::new();
+        let processes = SafeProcessSpace::new(8, 4, FakeProcessSpace::<4, 8, 6>::new(span));
+        let mut endpoints = FakeEndpointBank::<4, 4>::new();
         let ep = EndpointId::new(1);
         let epoch0 = endpoints.open_endpoint(ep).unwrap();
 

@@ -99,13 +99,13 @@ impl<B: Timebase> Timebase for MonotonicTimebase<B> {
 
 /// Deterministic fake [`Timebase`] for host unit testing.
 #[derive(Clone, Copy, Debug)]
-pub struct FkTimebase {
+pub struct FakeTimebase {
     now: u64,
     deadline: u64,
     armed: bool,
 }
 
-impl FkTimebase {
+impl FakeTimebase {
     /// Code-free primary constructor starting at tick `start_ticks`.
     #[must_use]
     pub const fn new(start_ticks: u64) -> Self {
@@ -134,7 +134,7 @@ impl FkTimebase {
     }
 }
 
-impl Timebase for FkTimebase {
+impl Timebase for FakeTimebase {
     fn now_ticks(&self) -> u64 {
         self.now
     }
@@ -251,7 +251,7 @@ mod tests {
 
     #[test]
     fn riscv_timer_arms_at_10mhz_harvests_delta_ns_and_rearms_monotonically() {
-        let tb = MonotonicTimebase::new(FkTimebase::new(1_000));
+        let tb = MonotonicTimebase::new(FakeTimebase::new(1_000));
         let mut timer = RiscvTimer::virt(tb);
         let quantum = TimerQuantum::from_millis(10).unwrap();
 
@@ -260,7 +260,7 @@ mod tests {
         assert_eq!(timer.harvest_tick(), None);
 
         // Advance exactly 10 ms (100_000 ticks at 10 MHz)
-        let mut raw = FkTimebase::new(1_000);
+        let mut raw = FakeTimebase::new(1_000);
         let mut t2 = RiscvTimer::virt(&mut raw);
         t2.arm(quantum).unwrap();
         t2.timebase_mut().advance(100_000);

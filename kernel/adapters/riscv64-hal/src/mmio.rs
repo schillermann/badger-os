@@ -31,7 +31,7 @@ impl fmt::Display for MmioFault {
 /// Hardware-blind MMIO register bus contract (`<= 4` methods per *Elegant Objects* §3.1).
 ///
 /// Concrete silicon adapters implement volatile register loads/stores; host unit tests inject
-/// [`FkMmioBus`]; security and observability compose via [`BoundedMmio`], [`ReadOnlyMmio`], and
+/// [`FakeMmioBus`]; security and observability compose via [`BoundedMmio`], [`ReadOnlyMmio`], and
 /// [`CountedMmio`].
 pub trait MmioBus {
     /// Reads an 8-bit register at `offset` bytes from the aperture base.
@@ -225,11 +225,11 @@ impl<B: MmioBus> MmioBus for CountedMmio<B> {
 
 /// Deterministic in-memory fake [`MmioBus`] backed by a fixed byte array for host unit tests.
 #[derive(Clone, Debug)]
-pub struct FkMmioBus<const BYTES: usize> {
+pub struct FakeMmioBus<const BYTES: usize> {
     storage: [u8; BYTES],
 }
 
-impl<const BYTES: usize> FkMmioBus<BYTES> {
+impl<const BYTES: usize> FakeMmioBus<BYTES> {
     /// Code-free primary constructor backed by a zeroed register bank.
     #[must_use]
     pub const fn new() -> Self {
@@ -250,13 +250,13 @@ impl<const BYTES: usize> FkMmioBus<BYTES> {
     }
 }
 
-impl<const BYTES: usize> Default for FkMmioBus<BYTES> {
+impl<const BYTES: usize> Default for FakeMmioBus<BYTES> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const BYTES: usize> MmioBus for FkMmioBus<BYTES> {
+impl<const BYTES: usize> MmioBus for FakeMmioBus<BYTES> {
     fn read_u8(&self, offset: usize) -> Result<u8, MmioFault> {
         self.storage
             .get(offset)
@@ -306,7 +306,7 @@ mod tests {
 
     #[test]
     fn bounded_and_counted_mmio_enforce_alignment_bounds_and_count_writes() {
-        let mut bus = CountedMmio::new(BoundedMmio::new(FkMmioBus::<16>::new(), 12));
+        let mut bus = CountedMmio::new(BoundedMmio::new(FakeMmioBus::<16>::new(), 12));
         bus.write_u32(0, 0x1122_3344).unwrap();
         bus.write_u8(8, 0xab).unwrap();
         assert_eq!(bus.read_u32(0).unwrap(), 0x1122_3344);
@@ -321,7 +321,7 @@ mod tests {
 
     #[test]
     fn read_only_mmio_blocks_writes_while_preserving_reads() {
-        let mut raw = FkMmioBus::<8>::new();
+        let mut raw = FakeMmioBus::<8>::new();
         raw.write_u32(0, 0xdead_beef).unwrap();
         let mut ro = ReadOnlyMmio::new(raw);
         assert_eq!(ro.read_u32(0).unwrap(), 0xdead_beef);

@@ -502,12 +502,12 @@ mod tests {
     use badger_abi::{CapSlot, DmaHandle, ExclusivePage};
 
     use super::*;
-    use crate::channel::{FkDma, SafeDma};
+    use crate::channel::{FakeDma, SafeDma};
     use crate::storage::{CacheLineBuf, DmaPage};
 
     #[test]
     fn dmabuf_to_in_flight_to_dmabuf_round_trip_preserves_ownership_and_payload() {
-        let mut channel = SafeDma::new(FkDma::<4>::with_latency(1));
+        let mut channel = SafeDma::new(FakeDma::<4>::with_latency(1));
         let dma = DmaHandle::new(CapSlot::new(4));
         let mut buf = DmaBuf::new(
             CacheLineBuf::<128>::zeroed(),
@@ -586,7 +586,7 @@ mod tests {
 
     #[test]
     fn failed_submit_reclaims_linear_dmabuf_without_leaking_page() {
-        let mut channel = SafeDma::new(FkDma::<2>::new());
+        let mut channel = SafeDma::new(FakeDma::<2>::new());
         let dma = DmaHandle::new(CapSlot::new(4));
         let buf = DmaBuf::new(
             DmaPage::zeroed(),
@@ -609,7 +609,7 @@ mod tests {
 
     #[test]
     fn aborted_in_flight_enters_quarantine_and_scrubs_only_after_matching_device_reset() {
-        let mut channel = SafeDma::new(FkDma::<2>::with_latency(5));
+        let mut channel = SafeDma::new(FakeDma::<2>::with_latency(5));
         let dma_a = DmaHandle::new(CapSlot::new(4));
         let dma_b = DmaHandle::new(CapSlot::new(5));
 

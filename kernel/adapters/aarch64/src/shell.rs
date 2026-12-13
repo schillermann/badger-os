@@ -4,9 +4,9 @@
 use badger_abi::{CapSlot, ChannelHandle, FrozenPage};
 use badger_core::{Console, Kernel, LiveKernel, Scribe, TaggedConsole};
 use badger_loader::{
-    ArchPinnedLoader, AuditedLoader, DigestVerifiedSource, DynamicAppLoader, ElfArch, FkElfSource,
-    FkPageCanvas, PieOnlyLoader, QuotaLimitedLoader, RingLoaderLog, SizeBoundedSource,
-    SlidingAslrBias, SyntheticElfBuilder,
+    ArchPinnedLaunch, AuditedLaunch, DigestVerifiedSource, DynamicAppLaunch, ElfArch,
+    FakeElfSource, FakePageCanvas, PieOnlyLaunch, QuotaLimitedLaunch, RingLoaderLog,
+    SizeBoundedSource, SlidingAslrBias, SyntheticElf,
 };
 use badger_privacy::{
     OperatorConsole, SecureAttentionKey, SessionAuthority, SettingsCatalog, SettingsVault, UserId,
@@ -28,10 +28,10 @@ const UART_SHELL_BANNER: [&str; 3] = [
     "Type 'help' for commands, 'apps' to list bundles, 'run demo-calc', or 'exit' for idle loop.",
 ];
 
-type BareMetalSource = DigestVerifiedSource<SizeBoundedSource<FkElfSource<2, 1536>>, 2>;
-type BareMetalLoader = AuditedLoader<
-    QuotaLimitedLoader<
-        ArchPinnedLoader<PieOnlyLoader<DynamicAppLoader<SlidingAslrBias, FkPageCanvas<4>, 2>>>,
+type BareMetalSource = DigestVerifiedSource<SizeBoundedSource<FakeElfSource<2, 1536>>, 2>;
+type BareMetalLoader = AuditedLaunch<
+    QuotaLimitedLaunch<
+        ArchPinnedLaunch<PieOnlyLaunch<DynamicAppLaunch<SlidingAslrBias, FakePageCanvas<4>, 2>>>,
     >,
     RingLoaderLog<8>,
 >;
@@ -52,10 +52,10 @@ impl DemoBundleCatalog {
 
     #[inline(never)]
     fn materialize(&self) -> BareMetalSource {
-        let mut source = FkElfSource::<2, 1536>::new();
+        let mut source = FakeElfSource::<2, 1536>::new();
         let mut elf_buf = [0u8; 0x600];
 
-        let calc_len = SyntheticElfBuilder::aarch64_pie(0x1200)
+        let calc_len = SyntheticElf::aarch64_pie(0x1200)
             .write_into(&mut elf_buf)
             .expect("build demo-calc ELF");
         let mut calc_hasher = Sha256::new();
@@ -65,7 +65,7 @@ impl DemoBundleCatalog {
             .insert(self.demo_calc, &elf_buf[..calc_len])
             .expect("insert demo-calc");
 
-        let echo_len = SyntheticElfBuilder::aarch64_pie(0x1200)
+        let echo_len = SyntheticElf::aarch64_pie(0x1200)
             .write_into(&mut elf_buf)
             .expect("build demo-echo ELF");
         let mut echo_hasher = Sha256::new();
@@ -98,12 +98,12 @@ impl Aarch64LoaderStack {
 
     #[inline(never)]
     fn assemble(&self) -> BareMetalLoader {
-        AuditedLoader::new(
-            QuotaLimitedLoader::new(
-                ArchPinnedLoader::new(
-                    PieOnlyLoader::new(DynamicAppLoader::<_, _, 2>::new(
+        AuditedLaunch::new(
+            QuotaLimitedLaunch::new(
+                ArchPinnedLaunch::new(
+                    PieOnlyLaunch::new(DynamicAppLaunch::<_, _, 2>::new(
                         SlidingAslrBias::default_user_window(self.aslr_seed),
-                        FkPageCanvas::<4>::new(),
+                        FakePageCanvas::<4>::new(),
                     )),
                     ElfArch::Aarch64,
                 ),

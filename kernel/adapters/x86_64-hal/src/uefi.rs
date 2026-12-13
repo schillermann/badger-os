@@ -1,4 +1,4 @@
-//! UEFI x86_64 boot handoff descriptors ([`UefiBootInfo`], [`UefiFramebufferInfo`],
+//! UEFI x86_64 boot handoff descriptors ([`UefiBoot`], [`UefiFramebuffer`],
 //! [`UefiMemoryRegion`]) and pure `#![no_std]` FAT32 EFI System Partition (ESP) image
 //! synthesis ([`EspImageSource`], [`Fat32EspImage`], and [`VerifiedEspImage`] decorator)
 //! for Classic PC, VirtualBox, and QEMU `x86_64` UEFI boot.
@@ -102,7 +102,7 @@ pub enum GopPixelFormat {
 /// UEFI Graphics Output Protocol (GOP) linear framebuffer handoff descriptor
 /// feeding `badger-compositor` unchanged on Classic PCs and VirtualBox.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct UefiFramebufferInfo {
+pub struct UefiFramebuffer {
     phys_base: u64,
     width: u32,
     height: u32,
@@ -110,7 +110,7 @@ pub struct UefiFramebufferInfo {
     format: GopPixelFormat,
 }
 
-impl UefiFramebufferInfo {
+impl UefiFramebuffer {
     /// Primary code-free constructor specifying explicit [`GopPixelFormat`].
     #[must_use]
     pub const fn with_format(
@@ -184,17 +184,17 @@ impl UefiFramebufferInfo {
 
 /// Immutable UEFI firmware handoff bundle passed from `EFI/BOOT/BOOTX64.EFI` into `adapter-x86_64`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct UefiBootInfo<const MAX_REGIONS: usize = 16> {
+pub struct UefiBoot<const MAX_REGIONS: usize = 16> {
     rsdp_phys: u64,
-    framebuffer: Option<UefiFramebufferInfo>,
+    framebuffer: Option<UefiFramebuffer>,
     regions: [Option<UefiMemoryRegion>; MAX_REGIONS],
     region_count: usize,
 }
 
-impl<const MAX_REGIONS: usize> UefiBootInfo<MAX_REGIONS> {
+impl<const MAX_REGIONS: usize> UefiBoot<MAX_REGIONS> {
     /// Primary code-free constructor.
     #[must_use]
-    pub const fn new(rsdp_phys: u64, framebuffer: Option<UefiFramebufferInfo>) -> Self {
+    pub const fn new(rsdp_phys: u64, framebuffer: Option<UefiFramebuffer>) -> Self {
         Self {
             rsdp_phys,
             framebuffer,
@@ -203,7 +203,7 @@ impl<const MAX_REGIONS: usize> UefiBootInfo<MAX_REGIONS> {
         }
     }
 
-    /// Returns a new [`UefiBootInfo`] with `region` appended if capacity remains.
+    /// Returns a new [`UefiBoot`] with `region` appended if capacity remains.
     #[must_use]
     pub const fn with_region(mut self, region: UefiMemoryRegion) -> Self {
         if self.region_count < MAX_REGIONS {
@@ -221,7 +221,7 @@ impl<const MAX_REGIONS: usize> UefiBootInfo<MAX_REGIONS> {
 
     /// Optional GOP linear framebuffer (`Some` on Classic PC desktop profile, `None` on headless).
     #[must_use]
-    pub const fn framebuffer(&self) -> Option<UefiFramebufferInfo> {
+    pub const fn framebuffer(&self) -> Option<UefiFramebuffer> {
         self.framebuffer
     }
 
@@ -942,11 +942,11 @@ mod tests {
         assert!(MbrPartitionOffset::checked(0).is_none());
     }
 
-    struct FkCorruptEsp {
+    struct FakeCorruptEsp {
         bytes: usize,
     }
 
-    impl EspImageSource for FkCorruptEsp {
+    impl EspImageSource for FakeCorruptEsp {
         fn image_bytes(&self) -> usize {
             self.bytes
         }
@@ -960,7 +960,7 @@ mod tests {
     #[test]
     fn verification_decorators_reject_corrupt_fat32_and_mbr_images() {
         let mut buf = [0u8; (1 + MIN_ESP_SECTORS) * SECTOR_BYTES];
-        let corrupt_fat = VerifiedEspImage::new(FkCorruptEsp {
+        let corrupt_fat = VerifiedEspImage::new(FakeCorruptEsp {
             bytes: MIN_ESP_SECTORS * SECTOR_BYTES,
         });
         assert_eq!(
@@ -968,7 +968,7 @@ mod tests {
             Err(EspImageFault::VerificationFailed)
         );
 
-        let corrupt_mbr = VerifiedMbrDisk::new(FkCorruptEsp {
+        let corrupt_mbr = VerifiedMbrDisk::new(FakeCorruptEsp {
             bytes: (1 + MIN_ESP_SECTORS) * SECTOR_BYTES,
         });
         assert_eq!(
@@ -979,8 +979,8 @@ mod tests {
 
     #[test]
     fn uefi_boot_info_aggregates_conventional_ram_and_gop_framebuffer() {
-        let fb = UefiFramebufferInfo::new(0xE000_0000, 1280, 720, 1280);
-        let info = UefiBootInfo::<4>::new(0x000E_0000, Some(fb))
+        let fb = UefiFramebuffer::new(0xE000_0000, 1280, 720, 1280);
+        let info = UefiBoot::<4>::new(0x000E_0000, Some(fb))
             .with_region(UefiMemoryRegion::new(
                 FrameAddress::from_aligned(0x0010_0000).unwrap(),
                 256,

@@ -1,6 +1,6 @@
 //! Hardware-blind ARGB8888 [`Framebuffer`] contract, immutable geometry/color value objects
-//! ([`Color`], [`Rect`]), core surfaces ([`SliceFramebuffer`], [`FkFramebuffer`]), and
-//! composable Elegant Objects decorators ([`ClippedFramebuffer`], [`DirtyTrackingFramebuffer`],
+//! ([`Color`], [`Rect`]), core surfaces ([`SliceFramebuffer`], [`FakeFramebuffer`]), and
+//! composable Elegant Objects decorators ([`ClippedFramebuffer`], [`DirtyTrackedFramebuffer`],
 //! [`CountedFramebuffer`]).
 
 use core::fmt;
@@ -481,14 +481,14 @@ impl Framebuffer for SliceFramebuffer<'_> {
 }
 
 /// Deterministic zero-heap stack-allocated [`Framebuffer`] fake for unit & snapshot tests.
-pub struct FkFramebuffer<const PIXELS: usize> {
+pub struct FakeFramebuffer<const PIXELS: usize> {
     pixels: [u32; PIXELS],
     width: u32,
     height: u32,
 }
 
-impl<const PIXELS: usize> FkFramebuffer<PIXELS> {
-    /// Creates a zeroed [`FkFramebuffer`] after validating `width * height <= PIXELS`.
+impl<const PIXELS: usize> FakeFramebuffer<PIXELS> {
+    /// Creates a zeroed [`FakeFramebuffer`] after validating `width * height <= PIXELS`.
     pub const fn new(width: u32, height: u32) -> Result<Self, SurfaceFault> {
         if width == 0 || height == 0 {
             return Err(SurfaceFault::ZeroDimensions);
@@ -521,7 +521,7 @@ impl<const PIXELS: usize> FkFramebuffer<PIXELS> {
     }
 }
 
-impl<const PIXELS: usize> Framebuffer for FkFramebuffer<PIXELS> {
+impl<const PIXELS: usize> Framebuffer for FakeFramebuffer<PIXELS> {
     fn width(&self) -> u32 {
         self.width
     }
@@ -656,13 +656,13 @@ impl<F: Framebuffer> Framebuffer for ClippedFramebuffer<F> {
 
 /// [`Framebuffer`] decorator tracking the minimal dirty bounding [`Rect`] modified since the
 /// last flush (enabling minimal `virtio-gpu` / HDMI damage uploads).
-pub struct DirtyTrackingFramebuffer<F> {
+pub struct DirtyTrackedFramebuffer<F> {
     origin: F,
     dirty: Option<Rect>,
     pixels_written: u64,
 }
 
-impl<F> DirtyTrackingFramebuffer<F> {
+impl<F> DirtyTrackedFramebuffer<F> {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn new(origin: F) -> Self {
@@ -708,7 +708,7 @@ impl<F> DirtyTrackingFramebuffer<F> {
     }
 }
 
-impl<F: Framebuffer> Framebuffer for DirtyTrackingFramebuffer<F> {
+impl<F: Framebuffer> Framebuffer for DirtyTrackedFramebuffer<F> {
     fn width(&self) -> u32 {
         self.origin.width()
     }
@@ -873,8 +873,8 @@ mod tests {
 
     #[test]
     fn stacked_framebuffer_decorators_clip_track_dirty_rect_and_count_ops() {
-        let fb = FkFramebuffer::<64>::new(8, 8).unwrap();
-        let dirty = DirtyTrackingFramebuffer::new(fb);
+        let fb = FakeFramebuffer::<64>::new(8, 8).unwrap();
+        let dirty = DirtyTrackedFramebuffer::new(fb);
         let counted = CountedFramebuffer::new(dirty);
         let mut clipped = ClippedFramebuffer::new(counted, Rect::new(2, 2, 4, 4));
 

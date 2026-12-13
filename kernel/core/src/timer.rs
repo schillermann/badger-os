@@ -274,7 +274,7 @@ pub enum TimerFault {
     CounterStalled,
 }
 
-/// Hardware timer comparator contract (`ARM Generic Timer`, `CLINT/Sstc`, [`FkTimer`]).
+/// Hardware timer comparator contract (`ARM Generic Timer`, `CLINT/Sstc`, [`FakeTimer`]).
 ///
 /// Named as a concrete hardware noun (`Timer` rather than `-er`) with strictly 4 methods
 /// (`< 5` per *Elegant Objects* §3.1). Composes cleanly with [`BoundedQuantumTimer`],
@@ -313,7 +313,7 @@ impl<T: Timer + ?Sized> Timer for &mut T {
     }
 }
 
-/// Structural arming state tracked inside [`DisciplinedTimer`] and [`FkTimer`].
+/// Structural arming state tracked inside [`DisciplinedTimer`] and [`FakeTimer`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArmState {
     /// Comparator is masked and inactive.
@@ -630,7 +630,7 @@ impl<I: IrqChip, T: Timer> EventSource for TimerIrqEventSource<I, T> {
     }
 }
 
-/// Fixed-capacity `no_std` FIFO ring of scripted `delta_ns` values inside [`FkTimer`].
+/// Fixed-capacity `no_std` FIFO ring of scripted `delta_ns` values inside [`FakeTimer`].
 struct TickScript<const N: usize> {
     deltas: [u64; N],
     head: usize,
@@ -647,7 +647,7 @@ impl<const N: usize> TickScript<N> {
     }
 
     fn push(&mut self, delta_ns: u64) {
-        assert!(self.len < N, "FkTimer scripted tick queue exhausted");
+        assert!(self.len < N, "FakeTimer scripted tick queue exhausted");
         let tail = (self.head + self.len) % N;
         self.deltas[tail] = delta_ns;
         self.len += 1;
@@ -664,7 +664,7 @@ impl<const N: usize> TickScript<N> {
     }
 }
 
-/// Cohesive arm/disarm transition counters inside [`FkTimer`].
+/// Cohesive arm/disarm transition counters inside [`FakeTimer`].
 struct TransitionTally {
     arms: usize,
     disarms: usize,
@@ -679,15 +679,15 @@ impl TransitionTally {
     }
 }
 
-/// First-class fake [`Timer`] (`FkTimer`) for deterministic `no_std` unit testing.
-pub struct FkTimer<const MAX_TICKS: usize> {
+/// First-class fake [`Timer`] (`FakeTimer`) for deterministic `no_std` unit testing.
+pub struct FakeTimer<const MAX_TICKS: usize> {
     irq: IrqLine,
     state: ArmState,
     script: TickScript<MAX_TICKS>,
     tally: TransitionTally,
 }
 
-impl<const MAX_TICKS: usize> FkTimer<MAX_TICKS> {
+impl<const MAX_TICKS: usize> FakeTimer<MAX_TICKS> {
     /// Code-free constructor binding `irq` in [`ArmState::Disarmed`] with an empty tick queue.
     pub const fn new(irq: IrqLine) -> Self {
         Self {
@@ -716,7 +716,7 @@ impl<const MAX_TICKS: usize> FkTimer<MAX_TICKS> {
     }
 }
 
-impl<const MAX_TICKS: usize> Timer for FkTimer<MAX_TICKS> {
+impl<const MAX_TICKS: usize> Timer for FakeTimer<MAX_TICKS> {
     fn irq_line(&self) -> IrqLine {
         self.irq
     }
@@ -744,8 +744,8 @@ impl<const MAX_TICKS: usize> Timer for FkTimer<MAX_TICKS> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::console::FkConsole;
-    use crate::irq::{FkIrqChip, SafeIrqChip};
+    use crate::console::FakeConsole;
+    use crate::irq::{FakeIrqChip, SafeIrqChip};
 
     #[test]
     fn counter_clock_eliminates_cumulative_rounding_drift_on_fractional_frequencies() {
@@ -787,12 +787,12 @@ mod tests {
         let max_q = TimerQuantum::from_millis(1_000).unwrap();
         let cap_q = TimerQuantum::from_millis(50).unwrap();
 
-        let mut raw = FkTimer::<4>::new(ppi);
+        let mut raw = FakeTimer::<4>::new(ppi);
         raw.queue_tick(10_000_000);
         raw.queue_tick(250_000_000); // Simulated 250 ms VM pause -> clamped to 50 ms
 
         let mut ticks = 0_u64;
-        let mut log = FkConsole::<256>::new();
+        let mut log = FakeConsole::<256>::new();
 
         {
             let mut timer = TracedTimer::new(
@@ -836,13 +836,13 @@ mod tests {
         let timer_ppi = IrqLine::new(30);
         let uart_spi = IrqLine::new(33);
 
-        let mut raw_chip = FkIrqChip::<64, 8>::new();
+        let mut raw_chip = FakeIrqChip::<64, 8>::new();
         raw_chip.unmask(timer_ppi).unwrap();
         raw_chip.unmask(uart_spi).unwrap();
         raw_chip.raise(timer_ppi);
         raw_chip.raise(uart_spi);
 
-        let mut timer = FkTimer::<4>::new(timer_ppi);
+        let mut timer = FakeTimer::<4>::new(timer_ppi);
         timer.arm(TimerQuantum::from_millis(10).unwrap()).unwrap();
         timer.queue_tick(10_000_500);
 

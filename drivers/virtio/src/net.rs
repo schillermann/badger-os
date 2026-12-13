@@ -1,12 +1,12 @@
 //! Pure `#![forbid(unsafe_code)]` VirtIO 1.2 Network Driver (Section 5.1), [`NetDevice`]
-//! contract, [`NetCapDevice`] 3-tier enforcement decorator, and deterministic [`FkNetDevice`].
+//! contract, [`NetCapDevice`] 3-tier enforcement decorator, and deterministic [`FakeNetDevice`].
 
 use core::fmt;
 use core::sync::atomic::{fence, Ordering};
 
 use badger_dma::{CacheCoherency, DmaAddress, DmaDirection};
 
-use crate::block::AddressTranslator;
+use crate::block::AddressMap;
 use crate::netcap::{
     NetCap, NetCapPolicy, NetDenyReason, NetPolicy, NetPolicyVerdict, ETH_HEADER_LEN,
     ETH_MAX_FRAME_LEN,
@@ -109,9 +109,9 @@ impl AlignedNetSlot {
     }
 }
 
-/// Pinned DMA backing memory for [`VirtioNetDriver`].
+/// Pinned DMA backing memory for [`VirtioNet`].
 ///
-/// Caller-owned storage borrowed by [`VirtioNetDriver`] so physical ring and buffer addresses
+/// Caller-owned storage borrowed by [`VirtioNet`] so physical ring and buffer addresses
 /// registered with VirtIO hardware never shift if the driver handle is moved.
 #[repr(C, align(4096))]
 pub struct VirtioNetMemory {
@@ -148,7 +148,7 @@ impl Default for VirtioNetMemory {
 }
 
 /// Pure `#![forbid(unsafe_code)]` VirtIO 1.2 Network Driver implementing [`NetDevice`].
-pub struct VirtioNetDriver<'a, B, C, T> {
+pub struct VirtioNet<'a, B, C, T> {
     transport: VirtioMmioTransport<B>,
     memory: &'a mut VirtioNetMemory,
     cache: C,
@@ -157,7 +157,7 @@ pub struct VirtioNetDriver<'a, B, C, T> {
     poll_budget: u32,
 }
 
-impl<'a, B: MmioRegisterBus, C: CacheCoherency, T: AddressTranslator> VirtioNetDriver<'a, B, C, T> {
+impl<'a, B: MmioRegisterBus, C: CacheCoherency, T: AddressMap> VirtioNet<'a, B, C, T> {
     /// Probes, negotiates VirtIO 1.2 network features, configures Queue 0 (RX) and Queue 1 (TX),
     /// pre-posts RX DMA buffers, and activates the device (`DRIVER_OK`).
     pub fn initialize(
@@ -246,9 +246,7 @@ impl<'a, B: MmioRegisterBus, C: CacheCoherency, T: AddressTranslator> VirtioNetD
     }
 }
 
-impl<B: MmioRegisterBus, C: CacheCoherency, T: AddressTranslator> NetDevice
-    for VirtioNetDriver<'_, B, C, T>
-{
+impl<B: MmioRegisterBus, C: CacheCoherency, T: AddressMap> NetDevice for VirtioNet<'_, B, C, T> {
     fn mac_address(&self) -> MacAddress {
         self.mac
     }
@@ -569,7 +567,7 @@ impl<D: NetDevice> NetDevice for SafeNetDevice<D> {
 
 /// Deterministic in-memory [`NetDevice`] fake with fixed TX/RX frame queues for host tests and
 /// `adapter-linux-sim`.
-pub struct FkNetDevice<const CAP: usize> {
+pub struct FakeNetDevice<const CAP: usize> {
     mac: MacAddress,
     tx_log: [[u8; ETH_MAX_FRAME_LEN]; CAP],
     tx_lens: [usize; CAP],
@@ -580,7 +578,7 @@ pub struct FkNetDevice<const CAP: usize> {
     rx_tail: usize,
 }
 
-impl<const CAP: usize> FkNetDevice<CAP> {
+impl<const CAP: usize> FakeNetDevice<CAP> {
     /// Code-free primary constructor with fixed `mac`.
     #[must_use]
     pub const fn new(mac: MacAddress) -> Self {
@@ -598,10 +596,13 @@ impl<const CAP: usize> FkNetDevice<CAP> {
 
     /// Enqueues an incoming Ethernet frame to be returned by the next [`NetDevice::receive`].
     pub fn inject_rx(&mut self, frame: &[u8]) {
-        assert!(self.rx_tail < CAP, "FkNetDevice RX queue capacity exceeded");
+        assert!(
+            self.rx_tail < CAP,
+            "FakeNetDevice RX queue capacity exceeded"
+        );
         assert!(
             frame.len() <= ETH_MAX_FRAME_LEN,
-            "FkNetDevice injected frame exceeds MTU"
+            "FakeNetDevice injected frame exceeds MTU"
         );
         self.rx_queue[self.rx_tail][..frame.len()].copy_from_slice(frame);
         self.rx_lens[self.rx_tail] = frame.len();
@@ -625,7 +626,7 @@ impl<const CAP: usize> FkNetDevice<CAP> {
     }
 }
 
-impl<const CAP: usize> NetDevice for FkNetDevice<CAP> {
+impl<const CAP: usize> NetDevice for FakeNetDevice<CAP> {
     fn mac_address(&self) -> MacAddress {
         self.mac
     }
@@ -634,7 +635,10 @@ impl<const CAP: usize> NetDevice for FkNetDevice<CAP> {
         if frame.len() < ETH_HEADER_LEN || frame.len() > ETH_MAX_FRAME_LEN {
             return Err(NetFault::InvalidFrameLength(frame.len()));
         }
-        assert!(self.tx_count < CAP, "FkNetDevice TX log capacity exceeded");
+        assert!(
+            self.tx_count < CAP,
+            "FakeNetDevice TX log capacity exceeded"
+        );
         self.tx_log[self.tx_count][..frame.len()].copy_from_slice(frame);
         self.tx_lens[self.tx_count] = frame.len();
         self.tx_count += 1;
@@ -666,7 +670,7 @@ mod tests {
     #[test]
     fn netcap_device_enforces_tx_and_rx_isolation_and_scrubs_dropped_rx() {
         let mac = MacAddress::new([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
-        let mut fake = FkNetDevice::<4>::new(mac);
+        let mut fake = FakeNetDevice::<4>::new(mac);
         let lan_rx = ipv4_frame(Ipv4Addr::new(192, 168, 1, 1), Ipv4Addr::new(10, 0, 2, 15));
         let web_rx = ipv4_frame(Ipv4Addr::new(93, 184, 216, 34), Ipv4Addr::new(10, 0, 2, 15));
         fake.inject_rx(&lan_rx);
@@ -674,7 +678,7 @@ mod tests {
 
         let mut guarded = NetCapDevice::new(fake, NetCap::internet_only());
 
-        // TX to LAN must be blocked before hitting FkNetDevice
+        // TX to LAN must be blocked before hitting FakeNetDevice
         let lan_tx = ipv4_frame(Ipv4Addr::new(10, 0, 2, 15), Ipv4Addr::new(192, 168, 1, 1));
         assert_eq!(
             guarded.transmit(&lan_tx),
@@ -710,7 +714,7 @@ mod tests {
 
     #[test]
     fn safe_net_device_combines_netcap_and_tx_quota_enforcement() {
-        let fake = FkNetDevice::<4>::new(MacAddress::new([0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc]));
+        let fake = FakeNetDevice::<4>::new(MacAddress::new([0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc]));
         let mut safe = CountedNetDevice::new(SafeNetDevice::new(fake, NetCap::lan_only(), 1));
 
         let lan_tx = ipv4_frame(Ipv4Addr::new(192, 168, 1, 2), Ipv4Addr::new(192, 168, 1, 1));

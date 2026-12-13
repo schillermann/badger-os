@@ -48,14 +48,14 @@ impl CalcOp {
 }
 
 /// Polymorphic calculator evaluator contract (pure computation, zero `TimerCap`).
-trait Evaluator {
+trait Calculation {
     fn eval(&mut self, op: CalcOp, lhs: i64, rhs: i64) -> Result<i64, u64>;
 }
 
 /// Core checked 64-bit integer evaluator.
-struct CheckedEvaluator;
+struct CheckedCalc;
 
-impl Evaluator for CheckedEvaluator {
+impl Calculation for CheckedCalc {
     fn eval(&mut self, op: CalcOp, lhs: i64, rhs: i64) -> Result<i64, u64> {
         match op {
             CalcOp::Add => lhs.checked_add(rhs).ok_or(ERR_OVERFLOW),
@@ -81,12 +81,12 @@ impl Evaluator for CheckedEvaluator {
 }
 
 /// Elegant Objects decorator bounding total evaluations per calculator session.
-struct BudgetedEvaluator<E> {
+struct BudgetedCalc<E> {
     origin: E,
     remaining: u64,
 }
 
-impl<E> BudgetedEvaluator<E> {
+impl<E> BudgetedCalc<E> {
     const fn new(origin: E, budget: u64) -> Self {
         Self {
             origin,
@@ -95,7 +95,7 @@ impl<E> BudgetedEvaluator<E> {
     }
 }
 
-impl<E: Evaluator> Evaluator for BudgetedEvaluator<E> {
+impl<E: Calculation> Calculation for BudgetedCalc<E> {
     fn eval(&mut self, op: CalcOp, lhs: i64, rhs: i64) -> Result<i64, u64> {
         if self.remaining == 0 {
             return Err(ERR_BUDGET_EXCEEDED);
@@ -106,13 +106,13 @@ impl<E: Evaluator> Evaluator for BudgetedEvaluator<E> {
 }
 
 /// Isolated `EL0` calculator loop serving 6-word register RPCs over a single `ChannelHandle`.
-struct CalcService<G, E> {
+struct Calc<G, E> {
     channel: ChannelHandle,
     gate: G,
     evaluator: E,
 }
 
-impl<G, E> CalcService<G, E> {
+impl<G, E> Calc<G, E> {
     const fn new(channel: ChannelHandle, gate: G, evaluator: E) -> Self {
         Self {
             channel,
@@ -122,7 +122,7 @@ impl<G, E> CalcService<G, E> {
     }
 }
 
-impl<G: SyscallGate, E: Evaluator> CalcService<G, E> {
+impl<G: SyscallGate, E: Calculation> Calc<G, E> {
     fn serve(mut self) -> ! {
         let mut completed = 0u64;
         loop {
@@ -177,8 +177,8 @@ impl<G: SyscallGate, E: Evaluator> CalcService<G, E> {
 pub extern "C" fn _start(bootstrap_raw: u64) -> ! {
     let channel = ChannelHandle::from_index((bootstrap_raw & 0xffff) as u16);
     let gate = SafeGate::new(CountedGate::new(NativeGate::new()));
-    let evaluator = BudgetedEvaluator::new(CheckedEvaluator, 1024);
-    CalcService::new(channel, gate, evaluator).serve()
+    let evaluator = BudgetedCalc::new(CheckedCalc, 1024);
+    Calc::new(channel, gate, evaluator).serve()
 }
 
 #[panic_handler]

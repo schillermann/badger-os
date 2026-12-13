@@ -49,7 +49,7 @@ impl<const N: usize> FixedStr<N> {
     }
 }
 
-/// A single structured search result returned by an isolated `Internet-Only` [`WebSearchBroker`].
+/// A single structured search result returned by an isolated `Internet-Only` [`WebSearch`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WebResult {
     title: FixedStr<MAX_RESULT_TITLE>,
@@ -134,24 +134,24 @@ impl WebSearchResults {
 ///
 /// The offline intent classifier never invokes this trait while the user is typing;
 /// it is only called when the user explicitly confirms a `WebSearch` intent.
-pub trait WebSearchBroker {
+pub trait WebSearch {
     /// Executes a web search query and returns structured results.
     fn search(&self, query: &str) -> WebSearchResults;
 }
 
-/// Deterministic offline [`WebSearchBroker`] fake for unit tests and local Linux simulation.
+/// Deterministic offline [`WebSearch`] fake for unit tests and local Linux simulation.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct FkWebSearchBroker;
+pub struct FakeWebSearch;
 
-impl FkWebSearchBroker {
-    /// Creates a new deterministic [`FkWebSearchBroker`].
+impl FakeWebSearch {
+    /// Creates a new deterministic [`FakeWebSearch`].
     #[must_use]
     pub const fn new() -> Self {
         Self
     }
 }
 
-impl WebSearchBroker for FkWebSearchBroker {
+impl WebSearch for FakeWebSearch {
     fn search(&self, query: &str) -> WebSearchResults {
         let mut results = WebSearchResults::empty();
         if contains_ascii_ci(query, "pfannkuchen") || contains_ascii_ci(query, "pancake") {

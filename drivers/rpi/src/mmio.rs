@@ -1,5 +1,5 @@
 //! Hardware-blind 32-bit MMIO register bus contract, composable decorators, and deterministic
-//! fake register bank (`FkMmioBus`) for Raspberry Pi peripheral drivers.
+//! fake register bank (`FakeMmioBus`) for Raspberry Pi peripheral drivers.
 
 use core::cell::Cell;
 
@@ -167,11 +167,11 @@ impl<B: RpiMmioBus> RpiMmioBus for ReadOnlyMmioBus<B> {
 }
 
 /// First-class deterministic fake [`RpiMmioBus`] backed by a fixed array of `WORDS` 32-bit registers.
-pub struct FkMmioBus<const WORDS: usize> {
+pub struct FakeMmioBus<const WORDS: usize> {
     regs: [u32; WORDS],
 }
 
-impl<const WORDS: usize> FkMmioBus<WORDS> {
+impl<const WORDS: usize> FakeMmioBus<WORDS> {
     /// Primary code-free constructor initializing all `WORDS` registers to zero.
     #[must_use]
     pub const fn new() -> Self {
@@ -192,17 +192,17 @@ impl<const WORDS: usize> FkMmioBus<WORDS> {
     }
 }
 
-impl<const WORDS: usize> Default for FkMmioBus<WORDS> {
+impl<const WORDS: usize> Default for FakeMmioBus<WORDS> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const WORDS: usize> RpiMmioBus for FkMmioBus<WORDS> {
+impl<const WORDS: usize> RpiMmioBus for FakeMmioBus<WORDS> {
     fn read_u32(&self, offset: usize) -> u32 {
         assert!(
             offset.is_multiple_of(4) && (offset / 4) < WORDS,
-            "FkMmioBus read out of bounds at {offset:#x}"
+            "FakeMmioBus read out of bounds at {offset:#x}"
         );
         self.regs[offset / 4]
     }
@@ -210,7 +210,7 @@ impl<const WORDS: usize> RpiMmioBus for FkMmioBus<WORDS> {
     fn write_u32(&mut self, offset: usize, value: u32) {
         assert!(
             offset.is_multiple_of(4) && (offset / 4) < WORDS,
-            "FkMmioBus write out of bounds at {offset:#x}"
+            "FakeMmioBus write out of bounds at {offset:#x}"
         );
         self.regs[offset / 4] = value;
     }
@@ -226,7 +226,7 @@ mod tests {
 
     #[test]
     fn mmio_decorators_compose_and_track_counts_and_read_only_protection() {
-        let mut raw = FkMmioBus::<16>::new();
+        let mut raw = FakeMmioBus::<16>::new();
         raw.seed(0x04, 0xdead_beef);
 
         let mut ro = ReadOnlyMmioBus::new(CountedMmioBus::new(BoundedMmioBus::new(raw, 0x40)));
@@ -241,7 +241,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "exceeds aperture")]
     fn bounded_mmio_bus_fails_fast_out_of_bounds() {
-        let bus = BoundedMmioBus::new(FkMmioBus::<16>::new(), 0x10);
+        let bus = BoundedMmioBus::new(FakeMmioBus::<16>::new(), 0x10);
         let _ = bus.read_u32(0x10);
     }
 }

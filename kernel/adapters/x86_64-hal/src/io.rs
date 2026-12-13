@@ -61,7 +61,7 @@ impl<P: PortBus + ?Sized> PortBus for &mut P {
     }
 }
 
-/// Immutable `(port, value)` slot stored inside [`FkPortBus`].
+/// Immutable `(port, value)` slot stored inside [`FakePortBus`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PortSlot {
     port: u16,
@@ -75,13 +75,13 @@ impl PortSlot {
 }
 
 /// Deterministic fake [`PortBus`] backed by fixed-capacity register slots for host tests.
-pub struct FkPortBus<const SLOTS: usize = 32> {
+pub struct FakePortBus<const SLOTS: usize = 32> {
     slots: [Option<PortSlot>; SLOTS],
     tx_log: [u8; 64],
     tx_len: usize,
 }
 
-impl<const SLOTS: usize> FkPortBus<SLOTS> {
+impl<const SLOTS: usize> FakePortBus<SLOTS> {
     /// Primary code-free constructor.
     #[must_use]
     pub const fn new() -> Self {
@@ -134,13 +134,13 @@ impl<const SLOTS: usize> FkPortBus<SLOTS> {
     }
 }
 
-impl<const SLOTS: usize> Default for FkPortBus<SLOTS> {
+impl<const SLOTS: usize> Default for FakePortBus<SLOTS> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const SLOTS: usize> PortBus for FkPortBus<SLOTS> {
+impl<const SLOTS: usize> PortBus for FakePortBus<SLOTS> {
     fn read_u8(&mut self, port: u16) -> Result<u8, BusFault> {
         Ok(self.find(port).map_or(0, |value| value as u8))
     }
@@ -309,11 +309,11 @@ impl<M: MmioBus + ?Sized> MmioBus for &mut M {
 }
 
 /// Deterministic zero-heap fake [`MmioBus`] storing `WORDS` 32-bit register slots.
-pub struct FkMmioBus<const WORDS: usize = 256> {
+pub struct FakeMmioBus<const WORDS: usize = 256> {
     words: [u32; WORDS],
 }
 
-impl<const WORDS: usize> FkMmioBus<WORDS> {
+impl<const WORDS: usize> FakeMmioBus<WORDS> {
     /// Primary code-free constructor.
     #[must_use]
     pub const fn new() -> Self {
@@ -332,13 +332,13 @@ impl<const WORDS: usize> FkMmioBus<WORDS> {
     }
 }
 
-impl<const WORDS: usize> Default for FkMmioBus<WORDS> {
+impl<const WORDS: usize> Default for FakeMmioBus<WORDS> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const WORDS: usize> MmioBus for FkMmioBus<WORDS> {
+impl<const WORDS: usize> MmioBus for FakeMmioBus<WORDS> {
     fn read_u32(&self, offset: usize) -> Result<u32, BusFault> {
         if (offset & 3) != 0 {
             return Err(BusFault::Unaligned);
@@ -511,7 +511,7 @@ mod tests {
 
     #[test]
     fn bounded_and_counted_port_bus_confines_range_and_tracks_io() {
-        let mut bus = CountedPortBus::new(BoundedPortBus::new(FkPortBus::<8>::new(), 0x3F8, 8));
+        let mut bus = CountedPortBus::new(BoundedPortBus::new(FakePortBus::<8>::new(), 0x3F8, 8));
         bus.write_u8(0x3F8, b'A').unwrap();
         assert_eq!(bus.read_u8(0x3F8).unwrap(), b'A');
         assert_eq!(bus.write_u8(0x400, b'X'), Err(BusFault::OutOfRange));
@@ -521,7 +521,7 @@ mod tests {
 
     #[test]
     fn bounded_and_readonly_mmio_enforce_alignment_bounds_and_immutability() {
-        let mut mmio = CountedMmio::new(BoundedMmio::new(FkMmioBus::<16>::new(), 64));
+        let mut mmio = CountedMmio::new(BoundedMmio::new(FakeMmioBus::<16>::new(), 64));
         mmio.write_u64(8, 0x1122_3344_5566_7788).unwrap();
         assert_eq!(mmio.read_u64(8).unwrap(), 0x1122_3344_5566_7788);
         assert_eq!(mmio.read_u32(2), Err(BusFault::Unaligned));

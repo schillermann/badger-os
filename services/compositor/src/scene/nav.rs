@@ -49,12 +49,12 @@ pub enum NavDirection {
 
 /// Immutable navigation cursor combining active desktop region and optional 2-Slot Split pane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct NavState {
+pub struct Navigation {
     focus: NavFocus,
     split_slot: Option<SplitSlot>,
 }
 
-impl NavState {
+impl Navigation {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn new(focus: NavFocus, split_slot: Option<SplitSlot>) -> Self {
@@ -76,9 +76,9 @@ impl NavState {
 
 /// Minimal 1-method contract resolving a horizontal navigation step (`Alt+A`/`Alt+D`).
 pub trait NavStep {
-    /// Computes the next immutable [`NavState`] from `current` in `direction`.
+    /// Computes the next immutable [`Navigation`] from `current` in `direction`.
     #[must_use]
-    fn step(&self, current: NavState, direction: NavDirection) -> NavState;
+    fn step(&self, current: Navigation, direction: NavDirection) -> Navigation;
 }
 
 /// Base horizontal navigation ring cycling `NavStatus ↔ NavSearch ↔ NavApp ↔ NavTasks`.
@@ -94,7 +94,7 @@ impl RegionRingNav {
 }
 
 impl NavStep for RegionRingNav {
-    fn step(&self, current: NavState, direction: NavDirection) -> NavState {
+    fn step(&self, current: Navigation, direction: NavDirection) -> Navigation {
         let next_focus = match (direction, current.focus()) {
             (NavDirection::Right, NavFocus::NavStatus) => NavFocus::NavSearch,
             (NavDirection::Right, NavFocus::NavSearch) => NavFocus::NavApp,
@@ -105,7 +105,7 @@ impl NavStep for RegionRingNav {
             (NavDirection::Left, NavFocus::NavApp) => NavFocus::NavSearch,
             (NavDirection::Left, NavFocus::NavTasks | NavFocus::Typing) => NavFocus::NavApp,
         };
-        NavState::new(next_focus, current.split_slot())
+        Navigation::new(next_focus, current.split_slot())
     }
 }
 
@@ -126,17 +126,17 @@ impl<N> SplitAwareNav<N> {
 }
 
 impl<N: NavStep> NavStep for SplitAwareNav<N> {
-    fn step(&self, current: NavState, direction: NavDirection) -> NavState {
+    fn step(&self, current: Navigation, direction: NavDirection) -> Navigation {
         let Some(active_slot) = self.layout.active_split_slot() else {
             return self.origin.step(current, direction);
         };
         let slot = current.split_slot().unwrap_or(active_slot);
         match (direction, current.focus(), slot) {
             (NavDirection::Right, NavFocus::NavApp, SplitSlot::Left) => {
-                NavState::new(NavFocus::NavApp, Some(SplitSlot::Right))
+                Navigation::new(NavFocus::NavApp, Some(SplitSlot::Right))
             }
             (NavDirection::Left, NavFocus::NavApp, SplitSlot::Right) => {
-                NavState::new(NavFocus::NavApp, Some(SplitSlot::Left))
+                Navigation::new(NavFocus::NavApp, Some(SplitSlot::Left))
             }
             _ => {
                 let next = self.origin.step(current, direction);
@@ -145,7 +145,7 @@ impl<N: NavStep> NavStep for SplitAwareNav<N> {
                         NavDirection::Right => SplitSlot::Left,
                         NavDirection::Left => SplitSlot::Right,
                     };
-                    NavState::new(NavFocus::NavApp, Some(entry_slot))
+                    Navigation::new(NavFocus::NavApp, Some(entry_slot))
                 } else {
                     next
                 }
@@ -171,7 +171,7 @@ impl<N> RailAwareNav<N> {
 }
 
 impl<N: NavStep> NavStep for RailAwareNav<N> {
-    fn step(&self, current: NavState, direction: NavDirection) -> NavState {
+    fn step(&self, current: Navigation, direction: NavDirection) -> Navigation {
         let next = self.origin.step(current, direction);
         if self.rail_mode == RailMode::Hidden && next.focus() == NavFocus::NavTasks {
             self.origin.step(next, direction)
@@ -198,7 +198,7 @@ impl<N> FullscreenAwareNav<N> {
 }
 
 impl<N: NavStep> NavStep for FullscreenAwareNav<N> {
-    fn step(&self, current: NavState, direction: NavDirection) -> NavState {
+    fn step(&self, current: Navigation, direction: NavDirection) -> Navigation {
         let next = self.origin.step(current, direction);
         if matches!(self.layout, WorkspaceLayout::Fullscreen(_))
             && next.focus() == NavFocus::NavStatus
@@ -254,11 +254,11 @@ impl VerticalStep for ClampedListNav {
 /// [`VerticalStep`] decorator wrapping boundary steps (`0 -> len - 1` on `Up`, `len - 1 -> 0` on
 /// `Down`) and delegating interior movement to `origin`.
 #[derive(Clone, Copy, Debug)]
-pub struct WrappingListNav<V> {
+pub struct CyclicListNav<V> {
     origin: V,
 }
 
-impl<V> WrappingListNav<V> {
+impl<V> CyclicListNav<V> {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn new(origin: V) -> Self {
@@ -266,7 +266,7 @@ impl<V> WrappingListNav<V> {
     }
 }
 
-impl<V: VerticalStep> VerticalStep for WrappingListNav<V> {
+impl<V: VerticalStep> VerticalStep for CyclicListNav<V> {
     fn step(&self, current: usize, direction: VerticalDirection, len: usize) -> Option<usize> {
         if len == 0 {
             return None;
@@ -330,7 +330,7 @@ impl StatusPillAction {
             NavDirection::Left => VerticalDirection::Up,
             NavDirection::Right => VerticalDirection::Down,
         };
-        let nav = WrappingListNav::new(ClampedListNav::new());
+        let nav = CyclicListNav::new(ClampedListNav::new());
         let next = nav
             .step(self.index(), step_dir, Self::ALL.len())
             .unwrap_or(self.index());
@@ -435,7 +435,7 @@ impl PowerModalState {
         match self {
             Self::Closed => Self::Closed,
             Self::Open { selected } => {
-                let nav = WrappingListNav::new(ClampedListNav::new());
+                let nav = CyclicListNav::new(ClampedListNav::new());
                 let next = nav
                     .step(selected, direction, PowerAction::ALL.len())
                     .unwrap_or(selected);

@@ -447,9 +447,9 @@ impl TimeSource for CoreReaction {
 mod tests {
     use super::*;
     use crate::capabilities::{AsidSupport, HardwareCapabilities, IommuSupport, PacSupport};
-    use crate::console::FkConsole;
+    use crate::console::FakeConsole;
     use crate::event::{AccessAttempt, FaultKind};
-    use crate::platform::FkPlatform;
+    use crate::platform::FakePlatform;
 
     #[test]
     fn composed_reaction_decorators_log_faults_trace_events_ack_irqs_and_track_time() {
@@ -458,9 +458,9 @@ mod tests {
             IommuSupport::Absent,
             PacSupport::Absent,
         );
-        let mut platform = FkPlatform::<4, 4>::new("fake64", "EL1", caps);
-        let mut fault_log = FkConsole::<128>::new();
-        let mut event_log = FkConsole::<256>::new();
+        let mut platform = FakePlatform::<4, 4>::new("fake64", "EL1", caps);
+        let mut fault_log = FakeConsole::<128>::new();
+        let mut event_log = FakeConsole::<256>::new();
         let mut non_idle_events = 0;
 
         {
@@ -510,8 +510,8 @@ mod tests {
             IommuSupport::Absent,
             PacSupport::Absent,
         );
-        let mut platform = FkPlatform::<4, 4>::new("fake64", "EL1", caps);
-        let mut beat_log = FkConsole::<256>::new();
+        let mut platform = FakePlatform::<4, 4>::new("fake64", "EL1", caps);
+        let mut beat_log = FakeConsole::<256>::new();
 
         let cap = TimerQuantum::from_millis(20).unwrap();
         let interval = TimerQuantum::from_millis(25).unwrap();

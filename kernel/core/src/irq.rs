@@ -10,7 +10,7 @@ pub enum IrqFault {
     NotInFlight,
 }
 
-/// Hardware interrupt distribution chip contract (`GICv2`, `PLIC`, [`FkIrqChip`]).
+/// Hardware interrupt distribution chip contract (`GICv2`, `PLIC`, [`FakeIrqChip`]).
 ///
 /// Named as a concrete hardware noun (`IrqChip` rather than `-er`) with strictly 4 methods
 /// (`< 5` per *Elegant Objects* §3.1). Composes cleanly with [`BoundedIrqChip`],
@@ -336,7 +336,7 @@ impl<I: IrqChip, const MAX_ACTIVE: usize> IrqChip for SafeIrqChip<I, MAX_ACTIVE>
     }
 }
 
-/// Fixed-capacity `no_std` queue inside [`FkIrqChip`].
+/// Fixed-capacity `no_std` queue inside [`FakeIrqChip`].
 struct PendingIrqs<const N: usize> {
     queue: [IrqLine; N],
     len: usize,
@@ -351,7 +351,7 @@ impl<const N: usize> PendingIrqs<N> {
     }
 
     fn push(&mut self, irq: IrqLine) {
-        assert!(self.len < N, "FkIrqChip pending queue exhausted");
+        assert!(self.len < N, "FakeIrqChip pending queue exhausted");
         self.queue[self.len] = irq;
         self.len += 1;
     }
@@ -367,14 +367,14 @@ impl<const N: usize> PendingIrqs<N> {
     }
 }
 
-/// First-class fake [`IrqChip`] (`FkIrqChip`) for deterministic `no_std` unit testing.
-pub struct FkIrqChip<const MAX_LINES: usize, const MAX_PENDING: usize> {
+/// First-class fake [`IrqChip`] (`FakeIrqChip`) for deterministic `no_std` unit testing.
+pub struct FakeIrqChip<const MAX_LINES: usize, const MAX_PENDING: usize> {
     enabled: [bool; MAX_LINES],
     pending: PendingIrqs<MAX_PENDING>,
     completed: usize,
 }
 
-impl<const MAX_LINES: usize, const MAX_PENDING: usize> FkIrqChip<MAX_LINES, MAX_PENDING> {
+impl<const MAX_LINES: usize, const MAX_PENDING: usize> FakeIrqChip<MAX_LINES, MAX_PENDING> {
     /// Code-free constructor creating an all-masked fake interrupt chip.
     pub const fn new() -> Self {
         Self {
@@ -408,7 +408,7 @@ impl<const MAX_LINES: usize, const MAX_PENDING: usize> FkIrqChip<MAX_LINES, MAX_
 }
 
 impl<const MAX_LINES: usize, const MAX_PENDING: usize> Default
-    for FkIrqChip<MAX_LINES, MAX_PENDING>
+    for FakeIrqChip<MAX_LINES, MAX_PENDING>
 {
     fn default() -> Self {
         Self::new()
@@ -416,7 +416,7 @@ impl<const MAX_LINES: usize, const MAX_PENDING: usize> Default
 }
 
 impl<const MAX_LINES: usize, const MAX_PENDING: usize> IrqChip
-    for FkIrqChip<MAX_LINES, MAX_PENDING>
+    for FakeIrqChip<MAX_LINES, MAX_PENDING>
 {
     fn unmask(&mut self, irq: IrqLine) -> Result<(), IrqFault> {
         let slot = self
@@ -452,12 +452,12 @@ impl<const MAX_LINES: usize, const MAX_PENDING: usize> IrqChip
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::console::FkConsole;
+    use crate::console::FakeConsole;
 
     #[test]
     fn safe_and_traced_irq_chip_decorators_enforce_bounds_masking_and_eoi_discipline() {
-        let mut raw = FkIrqChip::<64, 8>::new();
-        let mut log = FkConsole::<256>::new();
+        let mut raw = FakeIrqChip::<64, 8>::new();
+        let mut log = FakeConsole::<256>::new();
 
         let uart_irq = IrqLine::new(33);
         raw.raise(uart_irq);
@@ -490,7 +490,7 @@ mod tests {
 
     #[test]
     fn storm_guarded_decorator_masks_and_completes_runaway_interrupt_line() {
-        let mut raw = FkIrqChip::<32, 8>::new();
+        let mut raw = FakeIrqChip::<32, 8>::new();
         let noisy = IrqLine::new(7);
         raw.unmask(noisy).unwrap();
         for _ in 0..4 {

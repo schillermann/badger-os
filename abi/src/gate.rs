@@ -7,7 +7,7 @@ use crate::wire::{IpcStatus, IpcVerb, WireFrame};
 /// Mirrors Badger OS's single unified IPC primitive: every user-space kernel transition
 /// submits one 8-register [`WireFrame`] (`x0..x7` / `a0..a7`) and receives one [`WireFrame`]
 /// back. Concrete adapters (such as `Aarch64Gate`) execute the architectural trap instruction,
-/// while decorators and [`FkGate`] compose policies and deterministic host testing.
+/// while decorators and [`FakeGate`] compose policies and deterministic host testing.
 pub trait SyscallGate {
     /// Submits `outbound` across the syscall boundary and returns the kernel's reply [`WireFrame`].
     fn invoke(&mut self, outbound: WireFrame) -> WireFrame;
@@ -365,7 +365,7 @@ impl<G: SyscallGate> SyscallGate for SafeGate<G> {
 ///
 /// Serves scripted [`WireFrame`] replies in FIFO order and captures every outbound
 /// [`WireFrame`] submitted by the code under test, failing fast on capacity overflow.
-pub struct FkGate<const N: usize> {
+pub struct FakeGate<const N: usize> {
     responses: [WireFrame; N],
     response_count: usize,
     response_cursor: usize,
@@ -373,7 +373,7 @@ pub struct FkGate<const N: usize> {
     recorded_count: usize,
 }
 
-impl<const N: usize> FkGate<N> {
+impl<const N: usize> FakeGate<N> {
     const EMPTY_FRAME: WireFrame = WireFrame::from_raw([0; 6], 0, 0);
 
     const fn from_parts(
@@ -408,7 +408,7 @@ impl<const N: usize> FkGate<N> {
     pub fn enqueue(&mut self, reply: WireFrame) {
         assert!(
             self.response_count < N,
-            "FkGate response queue capacity ({N}) exceeded"
+            "FakeGate response queue capacity ({N}) exceeded"
         );
         self.responses[self.response_count] = reply;
         self.response_count += 1;
@@ -431,11 +431,11 @@ impl<const N: usize> FkGate<N> {
     }
 }
 
-impl<const N: usize> SyscallGate for FkGate<N> {
+impl<const N: usize> SyscallGate for FakeGate<N> {
     fn invoke(&mut self, outbound: WireFrame) -> WireFrame {
         assert!(
             self.recorded_count < N,
-            "FkGate recorded invocation capacity ({N}) exceeded"
+            "FakeGate recorded invocation capacity ({N}) exceeded"
         );
         self.recorded[self.recorded_count] = outbound;
         self.recorded_count += 1;
@@ -456,7 +456,7 @@ mod tests {
 
     #[test]
     fn safe_capped_retried_counted_and_traced_gate_decorators_compose() {
-        let mut fk = FkGate::<4>::empty();
+        let mut fk = FakeGate::<4>::empty();
         fk.enqueue(WireFrame::status_only(IpcStatus::WouldBlock));
         fk.enqueue(WireFrame::delivery([1, 2, 3, 4, 5, 6], CapTransfer::None));
 
@@ -489,7 +489,7 @@ mod tests {
 
     #[test]
     fn capped_and_counted_gates_track_budget_and_outcomes() {
-        let mut fk = FkGate::<4>::empty();
+        let mut fk = FakeGate::<4>::empty();
         fk.enqueue(WireFrame::delivery([7; 6], CapTransfer::None));
         fk.enqueue(WireFrame::status_only(IpcStatus::InvalidCapability));
 
@@ -508,7 +508,7 @@ mod tests {
 
     #[test]
     fn ring_trace_wraps_around_preserving_latest_entries() {
-        let mut fk = FkGate::<4>::empty();
+        let mut fk = FakeGate::<4>::empty();
         for n in 1_u64..=3 {
             fk.enqueue(WireFrame::delivery([n; 6], CapTransfer::None));
         }
@@ -528,9 +528,9 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "FkGate response queue capacity (1) exceeded")]
+    #[should_panic(expected = "FakeGate response queue capacity (1) exceeded")]
     fn fk_gate_fails_fast_when_response_capacity_overflows() {
-        let mut fk = FkGate::<1>::empty();
+        let mut fk = FakeGate::<1>::empty();
         fk.enqueue(WireFrame::status_only(IpcStatus::Delivered));
         fk.enqueue(WireFrame::status_only(IpcStatus::Delivered));
     }

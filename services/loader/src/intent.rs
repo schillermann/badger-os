@@ -1,13 +1,13 @@
 //! Declarative [`IntentManifest`] parsing from immutable `bundle/` containers and least-privilege
-//! [`IntentBroker`] launching in Elegant Objects style:
+//! [`IntentGate`] launching in Elegant Objects style:
 //! - [`IntentManifest`]: parsed from `bundle/intent.manifest`, declaring the supported
 //!   [`IntentKind`], human-readable label, coarse [`NetworkTier`] (`Offline` / `LanOnly` /
 //!   `InternetOnly`), [`UiSurface`] (`ui=declarative|media`, ADR-001), page ceiling, and seed
-//!   phrases for [`badger_intent::ManifestIntentResolver`].
-//! - [`ManifestSource`] contract + [`BundleManifestSource`] + [`FkManifestSource`] +
-//!   [`NetworkBoundedManifestSource`] and [`UiSurfaceBoundedManifestSource`] decorators.
-//! - [`IntentBroker`] contract + [`ManifestIntentBroker`] + composable decorators
-//!   ([`LocalIntentOnlyBroker`], [`AuditedIntentBroker`], [`RingBrokerLog`]).
+//!   phrases for [`badger_intent::ManifestLookup`].
+//! - [`ManifestSource`] contract + [`BundleManifestSource`] + [`FakeManifestSource`] +
+//!   [`NetBoundedManifests`] and [`SurfaceBoundedManifests`] decorators.
+//! - [`IntentGate`] contract + [`ManifestIntentGate`] + composable decorators
+//!   ([`LocalOnlyIntentGate`], [`AuditedIntentGate`], [`RingBrokerLog`]).
 
 use core::fmt;
 
@@ -15,9 +15,9 @@ use badger_intent::{
     FixedStr, IntentKind, ManifestIntentEntry, MAX_ENTRY_SEEDS, MAX_PROPOSAL_TITLE_BYTES,
     MAX_TOKEN_BYTES,
 };
-use badger_storage::{AppId, BundleCap, RealmId, ScopedPath, StorageFault, StorageOps};
+use badger_storage::{AppId, BundleCap, RealmId, ScopedPath, Storage, StorageFault};
 
-use crate::loader::{AppLoader, InstanceId, LaunchRequest, LoadedApp, LoaderFault};
+use crate::loader::{AppLaunch, InstanceId, LaunchRequest, LoadedApp, LoaderFault};
 use crate::source::{ElfSource, SourceFault, DEFAULT_FAKE_ELF_BYTES};
 
 /// Default relative path of the declarative intent manifest inside an app's `bundle/`.
@@ -29,7 +29,7 @@ pub const MANIFEST_FORMAT_VERSION: u16 = 1;
 /// Maximum UTF-8 byte length of a `bundle/intent.manifest` file.
 pub const MAX_MANIFEST_BYTES: usize = 512;
 
-/// Default maximum apps registered in [`BundleManifestSource`] / [`FkManifestSource`].
+/// Default maximum apps registered in [`BundleManifestSource`] / [`FakeManifestSource`].
 pub const DEFAULT_MAX_MANIFEST_APPS: usize = 8;
 
 /// Default maximum 4 KiB pages granted when a manifest omits `max_pages`.
@@ -45,7 +45,7 @@ pub enum NetworkTier {
     Offline,
     /// Local network only (e.g. NAS / printer).
     LanOnly,
-    /// Isolated external internet access (e.g. `WebSearchBroker`).
+    /// Isolated external internet access (e.g. `WebSearch`).
     InternetOnly,
 }
 
@@ -432,7 +432,7 @@ impl IntentManifest {
     }
 
     /// Converts this manifest into a [`ManifestIntentEntry`] consumable by
-    /// `badger_intent::ManifestIntentResolver`.
+    /// `badger_intent::ManifestLookup`.
     #[must_use]
     pub const fn to_intent_entry(&self) -> ManifestIntentEntry {
         ManifestIntentEntry::from_parts(
@@ -507,14 +507,14 @@ impl<S, const MAX_APPS: usize> BundleManifestSource<S, MAX_APPS> {
         Ok(())
     }
 
-    /// Borrows the underlying `StorageOps` implementation.
+    /// Borrows the underlying `Storage` implementation.
     #[must_use]
     pub const fn storage(&self) -> &S {
         &self.storage
     }
 }
 
-impl<S: StorageOps, const MAX_APPS: usize> ManifestSource for BundleManifestSource<S, MAX_APPS> {
+impl<S: Storage, const MAX_APPS: usize> ManifestSource for BundleManifestSource<S, MAX_APPS> {
     fn fetch_manifest(&mut self, app: AppId) -> Result<IntentManifest, ManifestFault> {
         let cap = self
             .caps
@@ -545,11 +545,11 @@ impl<S: StorageOps, const MAX_APPS: usize> ManifestSource for BundleManifestSour
 }
 
 /// Deterministic zero-heap [`ManifestSource`] fake for unit tests.
-pub struct FkManifestSource<const MAX_APPS: usize = DEFAULT_MAX_MANIFEST_APPS> {
+pub struct FakeManifestSource<const MAX_APPS: usize = DEFAULT_MAX_MANIFEST_APPS> {
     manifests: [Option<IntentManifest>; MAX_APPS],
 }
 
-impl<const MAX_APPS: usize> FkManifestSource<MAX_APPS> {
+impl<const MAX_APPS: usize> FakeManifestSource<MAX_APPS> {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn new() -> Self {
@@ -576,13 +576,13 @@ impl<const MAX_APPS: usize> FkManifestSource<MAX_APPS> {
     }
 }
 
-impl<const MAX_APPS: usize> Default for FkManifestSource<MAX_APPS> {
+impl<const MAX_APPS: usize> Default for FakeManifestSource<MAX_APPS> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const MAX_APPS: usize> ManifestSource for FkManifestSource<MAX_APPS> {
+impl<const MAX_APPS: usize> ManifestSource for FakeManifestSource<MAX_APPS> {
     fn fetch_manifest(&mut self, app: AppId) -> Result<IntentManifest, ManifestFault> {
         self.manifests
             .iter()
@@ -609,12 +609,12 @@ impl<const MAX_APPS: usize> ManifestSource for FkManifestSource<MAX_APPS> {
 ///
 /// Rejects any over-privileged manifest before an ELF binary is even fetched or loaded.
 #[derive(Debug)]
-pub struct NetworkBoundedManifestSource<M> {
+pub struct NetBoundedManifests<M> {
     origin: M,
     ceiling: NetworkTier,
 }
 
-impl<M> NetworkBoundedManifestSource<M> {
+impl<M> NetBoundedManifests<M> {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn new(origin: M, ceiling: NetworkTier) -> Self {
@@ -628,7 +628,7 @@ impl<M> NetworkBoundedManifestSource<M> {
     }
 }
 
-impl<M: ManifestSource> ManifestSource for NetworkBoundedManifestSource<M> {
+impl<M: ManifestSource> ManifestSource for NetBoundedManifests<M> {
     fn fetch_manifest(&mut self, app: AppId) -> Result<IntentManifest, ManifestFault> {
         let manifest = self.origin.fetch_manifest(app)?;
         if !manifest.network().within(self.ceiling) {
@@ -648,12 +648,12 @@ impl<M: ManifestSource> ManifestSource for NetworkBoundedManifestSource<M> {
 /// [`ManifestSource`] decorator enforcing a maximum allowed [`UiSurface`] ceiling (e.g. kiosk or
 /// low-trust realms permitting declarative UI trees only).
 #[derive(Debug)]
-pub struct UiSurfaceBoundedManifestSource<M> {
+pub struct SurfaceBoundedManifests<M> {
     origin: M,
     ceiling: UiSurface,
 }
 
-impl<M> UiSurfaceBoundedManifestSource<M> {
+impl<M> SurfaceBoundedManifests<M> {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn new(origin: M, ceiling: UiSurface) -> Self {
@@ -667,7 +667,7 @@ impl<M> UiSurfaceBoundedManifestSource<M> {
     }
 }
 
-impl<M: ManifestSource> ManifestSource for UiSurfaceBoundedManifestSource<M> {
+impl<M: ManifestSource> ManifestSource for SurfaceBoundedManifests<M> {
     fn fetch_manifest(&mut self, app: AppId) -> Result<IntentManifest, ManifestFault> {
         let manifest = self.origin.fetch_manifest(app)?;
         if !manifest.ui().within(self.ceiling) {
@@ -684,7 +684,7 @@ impl<M: ManifestSource> ManifestSource for UiSurfaceBoundedManifestSource<M> {
     }
 }
 
-/// Immutable receipt returned by an [`IntentBroker`] after launching a sandboxed app.
+/// Immutable receipt returned by an [`IntentGate`] after launching a sandboxed app.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BrokeredLaunch {
     loaded: LoadedApp,
@@ -722,12 +722,12 @@ impl BrokeredLaunch {
     }
 }
 
-/// Typed failure returned by [`IntentBroker`] implementations and decorators.
+/// Typed failure returned by [`IntentGate`] implementations and decorators.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BrokerFault {
     /// No installed application declared support for the requested [`IntentKind`].
     NoHandlerForIntent(IntentKind),
-    /// Intent was denied by a policy decorator (e.g., [`LocalIntentOnlyBroker`]).
+    /// Intent was denied by a policy decorator (e.g., [`LocalOnlyIntentGate`]).
     IntentDenied(IntentKind),
     /// Loaded binary exceeded the manifest's declared `max_pages` ceiling.
     ManifestPageCeilingExceeded { mapped: usize, limit: usize },
@@ -788,7 +788,7 @@ impl fmt::Display for BrokerFault {
 }
 
 /// Polymorphic least-privilege contract launching sandboxed apps by intent or [`AppId`].
-pub trait IntentBroker {
+pub trait IntentGate {
     /// Resolves an installed handler for `intent` and launches it in `realm`.
     fn launch_for_intent(
         &mut self,
@@ -800,9 +800,9 @@ pub trait IntentBroker {
     fn launch_app(&mut self, realm: RealmId, app: AppId) -> Result<BrokeredLaunch, BrokerFault>;
 }
 
-/// Core least-privilege [`IntentBroker`] coordinating a [`ManifestSource`], an [`ElfSource`],
-/// and an [`AppLoader`].
-pub struct ManifestIntentBroker<
+/// Core least-privilege [`IntentGate`] coordinating a [`ManifestSource`], an [`ElfSource`],
+/// and an [`AppLaunch`].
+pub struct ManifestIntentGate<
     M,
     E,
     L,
@@ -815,7 +815,7 @@ pub struct ManifestIntentBroker<
 }
 
 impl<M, E, L, const MAX_APPS: usize, const ELF_BUF: usize>
-    ManifestIntentBroker<M, E, L, MAX_APPS, ELF_BUF>
+    ManifestIntentGate<M, E, L, MAX_APPS, ELF_BUF>
 {
     /// Code-free primary constructor wiring manifest, ELF, and loader collaborators.
     #[must_use]
@@ -827,13 +827,13 @@ impl<M, E, L, const MAX_APPS: usize, const ELF_BUF: usize>
         }
     }
 
-    /// Borrows the underlying [`AppLoader`].
+    /// Borrows the underlying [`AppLaunch`].
     #[must_use]
     pub const fn loader(&self) -> &L {
         &self.loader
     }
 
-    /// Mutably borrows the underlying [`AppLoader`].
+    /// Mutably borrows the underlying [`AppLaunch`].
     pub fn loader_mut(&mut self) -> &mut L {
         &mut self.loader
     }
@@ -842,10 +842,10 @@ impl<M, E, L, const MAX_APPS: usize, const ELF_BUF: usize>
 impl<
         M: ManifestSource,
         E: ElfSource,
-        L: AppLoader,
+        L: AppLaunch,
         const MAX_APPS: usize,
         const ELF_BUF: usize,
-    > IntentBroker for ManifestIntentBroker<M, E, L, MAX_APPS, ELF_BUF>
+    > IntentGate for ManifestIntentGate<M, E, L, MAX_APPS, ELF_BUF>
 {
     fn launch_for_intent(
         &mut self,
@@ -876,10 +876,10 @@ impl<
 impl<
         M: ManifestSource,
         E: ElfSource,
-        L: AppLoader,
+        L: AppLaunch,
         const MAX_APPS: usize,
         const ELF_BUF: usize,
-    > ManifestIntentBroker<M, E, L, MAX_APPS, ELF_BUF>
+    > ManifestIntentGate<M, E, L, MAX_APPS, ELF_BUF>
 {
     fn launch_with_manifest(
         &mut self,
@@ -904,28 +904,28 @@ impl<
     }
 }
 
-/// [`IntentBroker`] decorator blocking [`IntentKind::WebSearch`] launches on local-only broker
+/// [`IntentGate`] decorator blocking [`IntentKind::WebSearch`] launches on local-only broker
 /// endpoints.
 #[derive(Debug)]
-pub struct LocalIntentOnlyBroker<B> {
+pub struct LocalOnlyIntentGate<B> {
     origin: B,
 }
 
-impl<B> LocalIntentOnlyBroker<B> {
+impl<B> LocalOnlyIntentGate<B> {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn new(origin: B) -> Self {
         Self { origin }
     }
 
-    /// Borrows the wrapped [`IntentBroker`].
+    /// Borrows the wrapped [`IntentGate`].
     #[must_use]
     pub const fn origin(&self) -> &B {
         &self.origin
     }
 }
 
-impl<B: IntentBroker> IntentBroker for LocalIntentOnlyBroker<B> {
+impl<B: IntentGate> IntentGate for LocalOnlyIntentGate<B> {
     fn launch_for_intent(
         &mut self,
         realm: RealmId,
@@ -942,7 +942,7 @@ impl<B: IntentBroker> IntentBroker for LocalIntentOnlyBroker<B> {
     }
 }
 
-/// Immutable audit event emitted by [`AuditedIntentBroker`].
+/// Immutable audit event emitted by [`AuditedIntentGate`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BrokerAuditEvent {
     /// An application was launched via its declarative [`IntentManifest`].
@@ -1033,20 +1033,20 @@ impl<const N: usize> BrokerAuditSink for RingBrokerLog<N> {
     }
 }
 
-/// Auditing decorator wrapping any [`IntentBroker`] and emitting [`BrokerAuditEvent`]s.
-pub struct AuditedIntentBroker<B, S> {
+/// Auditing decorator wrapping any [`IntentGate`] and emitting [`BrokerAuditEvent`]s.
+pub struct AuditedIntentGate<B, S> {
     origin: B,
     sink: S,
 }
 
-impl<B, S> AuditedIntentBroker<B, S> {
+impl<B, S> AuditedIntentGate<B, S> {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn new(origin: B, sink: S) -> Self {
         Self { origin, sink }
     }
 
-    /// Borrows the wrapped [`IntentBroker`].
+    /// Borrows the wrapped [`IntentGate`].
     #[must_use]
     pub const fn origin(&self) -> &B {
         &self.origin
@@ -1059,7 +1059,7 @@ impl<B, S> AuditedIntentBroker<B, S> {
     }
 }
 
-impl<B: IntentBroker, S: BrokerAuditSink> IntentBroker for AuditedIntentBroker<B, S> {
+impl<B: IntentGate, S: BrokerAuditSink> IntentGate for AuditedIntentGate<B, S> {
     fn launch_for_intent(
         &mut self,
         realm: RealmId,
@@ -1105,16 +1105,14 @@ impl<B: IntentBroker, S: BrokerAuditSink> IntentBroker for AuditedIntentBroker<B
 
 #[cfg(test)]
 mod tests {
-    use badger_intent::{IntentEngine, IntentResolver, ManifestIntentResolver, ResolvedAction};
-    use badger_storage::{
-        ChaCha20Poly1305, ContainerArchive, QuotaLimit, RealmKey, StorageService,
-    };
-    use badger_store::{FkRamDisk, LogStore};
+    use badger_intent::{IntentLookup, Intents, ManifestLookup, ResolvedAction};
+    use badger_storage::{ChaCha20Poly1305, ContainerArchive, QuotaLimit, RealmKey, RealmStorage};
+    use badger_store::{FakeRamDisk, LogStore};
 
     use super::*;
-    use crate::elf::{FkPageCanvas, SlidingAslrBias, SyntheticElfBuilder};
-    use crate::loader::{DynamicAppLoader, PieOnlyLoader};
-    use crate::source::{BundleElfSource, FkElfSource};
+    use crate::elf::{FakePageCanvas, SlidingAslrBias, SyntheticElf};
+    use crate::loader::{DynamicAppLaunch, PieOnlyLaunch};
+    use crate::source::{BundleElfSource, FakeElfSource};
 
     const SHEET_MANIFEST: &str = "\
 # Declarative Badger OS intent manifest
@@ -1145,9 +1143,9 @@ seed=notiz
         assert_eq!(manifest.network(), NetworkTier::Offline);
         assert_eq!(manifest.max_pages(), 4);
 
-        // Bridge directly into badger-intent's ManifestIntentResolver decorator
-        let engine = IntentEngine::new();
-        let mut resolver = ManifestIntentResolver::<_, 4>::new(&engine);
+        // Bridge directly into badger-intent's ManifestLookup decorator
+        let engine = Intents::new();
+        let mut resolver = ManifestLookup::<_, 4>::new(&engine);
         resolver.register(manifest.to_intent_entry());
 
         let proposals = resolver.resolve("buchhaltung");
@@ -1165,9 +1163,9 @@ seed=notiz
 
     #[test]
     fn bundle_manifest_and_elf_launch_through_stacked_least_privilege_broker() {
-        let disk = FkRamDisk::<128>::new();
+        let disk = FakeRamDisk::<128>::new();
         let store = LogStore::<_, 128, 32, 16, 4>::format(disk, 8).unwrap();
-        let (mut storage, owner) = StorageService::<_, _, 4, 8, 8, 8, 2048, 2560>::bootstrap(
+        let (mut storage, owner) = RealmStorage::<_, _, 4, 8, 8, 8, 2048, 2560>::bootstrap(
             store,
             ChaCha20Poly1305::new(),
             0xBADC_0FFE_CAFE_2222,
@@ -1182,7 +1180,7 @@ seed=notiz
         let rcap = storage.unlock_realm(alice, key).unwrap();
 
         let mut elf_bytes = [0u8; 0x600];
-        let elf_len = SyntheticElfBuilder::aarch64_pie(0x1200)
+        let elf_len = SyntheticElf::aarch64_pie(0x1200)
             .write_into(&mut elf_bytes)
             .unwrap();
 
@@ -1203,29 +1201,29 @@ seed=notiz
             .install_package(&rcap, sheet_app, 1, &bundle, QuotaLimit::new(2048, 8))
             .unwrap();
 
-        // Read manifest strictly from bundle/ via BundleManifestSource + NetworkBoundedManifestSource
+        // Read manifest strictly from bundle/ via BundleManifestSource + NetBoundedManifests
         {
             let mut bundle_manifests = BundleManifestSource::<_, 4>::new(&mut storage).unwrap();
             bundle_manifests
                 .register_bundle(receipt.bundle_cap())
                 .unwrap();
             let bounded_manifests =
-                NetworkBoundedManifestSource::new(bundle_manifests, NetworkTier::Offline);
+                NetBoundedManifests::new(bundle_manifests, NetworkTier::Offline);
 
-            // Fetch ELF from fake (or another storage handle) and load through PieOnlyLoader
-            let mut elves = FkElfSource::<4, 0x600>::new();
+            // Fetch ELF from fake (or another storage handle) and load through PieOnlyLaunch
+            let mut elves = FakeElfSource::<4, 0x600>::new();
             elves.insert(sheet_app, &elf_bytes[..elf_len]).unwrap();
-            let loader = PieOnlyLoader::new(DynamicAppLoader::<_, _, 4>::new(
+            let loader = PieOnlyLaunch::new(DynamicAppLaunch::<_, _, 4>::new(
                 SlidingAslrBias::default_user_window(7),
-                FkPageCanvas::<16>::new(),
+                FakePageCanvas::<16>::new(),
             ));
 
             let core_broker =
-                ManifestIntentBroker::<_, _, _, 4, 0x600>::new(bounded_manifests, elves, loader);
-            let local_only = LocalIntentOnlyBroker::new(core_broker);
-            let mut broker = AuditedIntentBroker::new(local_only, RingBrokerLog::<8>::new());
+                ManifestIntentGate::<_, _, _, 4, 0x600>::new(bounded_manifests, elves, loader);
+            let local_only = LocalOnlyIntentGate::new(core_broker);
+            let mut broker = AuditedIntentGate::new(local_only, RingBrokerLog::<8>::new());
 
-            // 1. WebSearch denied by LocalIntentOnlyBroker
+            // 1. WebSearch denied by LocalOnlyIntentGate
             assert_eq!(
                 broker
                     .launch_for_intent(alice, IntentKind::WebSearch)
@@ -1285,10 +1283,10 @@ seed=foto
         );
 
         // Declarative-only ceiling rejects media apps but keeps declarative apps working
-        let mut manifests = FkManifestSource::<4>::new();
+        let mut manifests = FakeManifestSource::<4>::new();
         manifests.insert(declarative).unwrap();
         manifests.insert(media).unwrap();
-        let mut bounded = UiSurfaceBoundedManifestSource::new(manifests, UiSurface::Declarative);
+        let mut bounded = SurfaceBoundedManifests::new(manifests, UiSurface::Declarative);
         assert_eq!(
             bounded.fetch_manifest(camera).unwrap_err(),
             ManifestFault::UiSurfaceDenied {
@@ -1307,7 +1305,7 @@ seed=foto
         let leaky = AppId::new(99).unwrap();
         let sheet = AppId::new(100).unwrap();
 
-        let mut manifests = FkManifestSource::<4>::new();
+        let mut manifests = FakeManifestSource::<4>::new();
         // Register over-privileged app BEFORE valid offline app
         manifests
             .insert(IntentManifest::parse(leaky, OVERPRIVILEGED_MANIFEST).unwrap())
@@ -1315,20 +1313,20 @@ seed=foto
         manifests
             .insert(IntentManifest::parse(sheet, SHEET_MANIFEST).unwrap())
             .unwrap();
-        let bounded = NetworkBoundedManifestSource::new(manifests, NetworkTier::Offline);
+        let bounded = NetBoundedManifests::new(manifests, NetworkTier::Offline);
 
         let mut elf_bytes = [0u8; 0x600];
-        let elf_len = SyntheticElfBuilder::aarch64_pie(0x1200)
+        let elf_len = SyntheticElf::aarch64_pie(0x1200)
             .write_into(&mut elf_bytes)
             .unwrap();
-        let mut elves = FkElfSource::<4, 0x600>::new();
+        let mut elves = FakeElfSource::<4, 0x600>::new();
         elves.insert(sheet, &elf_bytes[..elf_len]).unwrap();
 
-        let loader = DynamicAppLoader::<_, _, 4>::new(
+        let loader = DynamicAppLaunch::<_, _, 4>::new(
             SlidingAslrBias::default_user_window(11),
-            FkPageCanvas::<8>::new(),
+            FakePageCanvas::<8>::new(),
         );
-        let mut broker = ManifestIntentBroker::<_, _, _, 4, 0x600>::new(bounded, elves, loader);
+        let mut broker = ManifestIntentGate::<_, _, _, 4, 0x600>::new(bounded, elves, loader);
 
         // Direct launch of over-privileged app is denied before any ELF pages are mapped
         let err = broker.launch_app(realm, leaky).unwrap_err();

@@ -1,5 +1,5 @@
-//! Capability-based storage & package service ([`StorageService`]) built on top of
-//! `badger-store`'s [`ObjectStore`], plus the [`StorageOps`] contract and composable
+//! Capability-based storage & package service ([`RealmStorage`]) built on top of
+//! `badger-store`'s [`ObjectStore`], plus the [`Storage`] contract and composable
 //! [`CountedStorage`] decorator.
 
 use core::fmt;
@@ -70,8 +70,8 @@ impl OwnerAdminCap {
 
 /// Authenticated user session capability bound to a single unlocked [`RealmId`].
 ///
-/// Linear (non-`Copy`): calling [`StorageService::lock_realm`] or
-/// [`StorageService::crypto_shred_realm`] consumes the handle at compile time.
+/// Linear (non-`Copy`): calling [`RealmStorage::lock_realm`] or
+/// [`RealmStorage::crypto_shred_realm`] consumes the handle at compile time.
 #[derive(Debug, PartialEq, Eq)]
 pub struct RealmCap {
     realm: RealmId,
@@ -254,7 +254,7 @@ impl InstallReceipt {
     }
 }
 
-/// Typed failure raised by [`StorageService`] and [`StorageOps`] operations.
+/// Typed failure raised by [`RealmStorage`] and [`Storage`] operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StorageFault {
     /// Underlying `badger-store` Merkle log error.
@@ -359,7 +359,7 @@ impl fmt::Display for StorageFault {
 }
 
 /// Polymorphic contract for confined application and single-file portal storage I/O.
-pub trait StorageOps {
+pub trait Storage {
     /// Reads a file from an application's immutable `bundle/` namespace.
     fn read_bundle_entry(
         &mut self,
@@ -408,7 +408,7 @@ pub trait StorageOps {
     fn write_portal(&mut self, cap: &PortalCap, data: &[u8]) -> Result<(), StorageFault>;
 }
 
-impl<S: StorageOps + ?Sized> StorageOps for &mut S {
+impl<S: Storage + ?Sized> Storage for &mut S {
     fn read_bundle_entry(
         &mut self,
         cap: &BundleCap,
@@ -483,7 +483,7 @@ struct AppRecord {
 }
 
 /// Capability-based storage & package service layered on top of `badger-store`.
-pub struct StorageService<
+pub struct RealmStorage<
     S,
     C,
     const MAX_REALMS: usize = DEFAULT_MAX_REALMS,
@@ -514,9 +514,9 @@ impl<
         const MAX_ENTRIES: usize,
         const MAX_ARCHIVE: usize,
         const BUF_CAP: usize,
-    > StorageService<S, C, MAX_REALMS, MAX_APPS, MAX_PORTALS, MAX_ENTRIES, MAX_ARCHIVE, BUF_CAP>
+    > RealmStorage<S, C, MAX_REALMS, MAX_APPS, MAX_PORTALS, MAX_ENTRIES, MAX_ARCHIVE, BUF_CAP>
 {
-    /// Bootstraps a new [`StorageService`] and returns `(service, OwnerAdminCap)`.
+    /// Bootstraps a new [`RealmStorage`] and returns `(service, OwnerAdminCap)`.
     ///
     /// Seeds `mount_epoch` from the persistent `badger-store` superblock generation so AEAD
     /// nonces remain unique across reboots and crash recoveries.
@@ -1165,8 +1165,8 @@ impl<
         const MAX_ENTRIES: usize,
         const MAX_ARCHIVE: usize,
         const BUF_CAP: usize,
-    > StorageOps
-    for StorageService<S, C, MAX_REALMS, MAX_APPS, MAX_PORTALS, MAX_ENTRIES, MAX_ARCHIVE, BUF_CAP>
+    > Storage
+    for RealmStorage<S, C, MAX_REALMS, MAX_APPS, MAX_PORTALS, MAX_ENTRIES, MAX_ARCHIVE, BUF_CAP>
 {
     fn read_bundle_entry(
         &mut self,
@@ -1362,7 +1362,7 @@ impl<T> CountedStorage<T> {
     }
 }
 
-impl<T: StorageOps> StorageOps for CountedStorage<T> {
+impl<T: Storage> Storage for CountedStorage<T> {
     fn read_bundle_entry(
         &mut self,
         cap: &BundleCap,
@@ -1433,18 +1433,18 @@ impl<T: StorageOps> StorageOps for CountedStorage<T> {
 
 #[cfg(test)]
 mod tests {
-    use badger_store::{FkRamDisk, LogStore};
+    use badger_store::{FakeRamDisk, LogStore};
 
     use super::*;
     use crate::crypto::ChaCha20Poly1305;
 
-    type TestStore = LogStore<FkRamDisk<128>, 128, 32, 16, 4>;
-    type TestService = StorageService<TestStore, ChaCha20Poly1305, 4, 8, 8, 8, 1024, 1600>;
+    type TestStore = LogStore<FakeRamDisk<128>, 128, 32, 16, 4>;
+    type TestService = RealmStorage<TestStore, ChaCha20Poly1305, 4, 8, 8, 8, 1024, 1600>;
 
     fn make_service() -> (TestService, OwnerAdminCap) {
-        let disk = FkRamDisk::<128>::new();
+        let disk = FakeRamDisk::<128>::new();
         let store = LogStore::<_, 128, 32, 16, 4>::format(disk, 8).unwrap();
-        StorageService::bootstrap(store, ChaCha20Poly1305::new(), 0xBADC_0FFE_CAFE_0001)
+        RealmStorage::bootstrap(store, ChaCha20Poly1305::new(), 0xBADC_0FFE_CAFE_0001)
     }
 
     fn sample_bundle(elf: &[u8], manifest: &[u8]) -> ContainerArchive<8, 1024> {

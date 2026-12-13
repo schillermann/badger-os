@@ -24,24 +24,24 @@ pub mod sd;
 
 pub use board::{
     BcmBusAliasMap, BoardProfile, BoundedBusMap, BusAddress, BusAddressMap, BusMapFault,
-    CountedBusMap, DirectBusMap, FkBusMap, GpioPullArchitecture, IommuSupport, RpiModel,
+    CountedBusMap, DirectBusMap, FakeBusMap, GpioPullArchitecture, IommuSupport, RpiModel,
 };
 pub use dma::{
-    BcmDmaController, ChannelScopedDma, CountedDma, DmaChannelId, DmaControlBlock,
-    DmaTransferReceipt, DmaTransferRequest, Dreq, FkSocDma, QuotaLimitedDma, RpiDmaFault,
-    SafeSocDma, SocDmaEngine, TransferMode,
+    BcmDma, ChannelScopedDma, CountedDma, DmaChannelId, DmaControlBlock, DmaTransferReceipt,
+    DmaTransferRequest, Dreq, FakeSocDma, QuotaLimitedDma, RpiDmaFault, SafeSocDma, SocDma,
+    TransferMode,
 };
 pub use gpio::{
-    BcmGpio, BcmPullStyle, CountedGpio, FkGpio, GpioController, GpioFault, GpioPin, PinFunction,
+    BcmGpio, BcmPullStyle, CountedGpio, FakeGpio, GpioBank, GpioFault, GpioPin, PinFunction,
     PinLevel, PinMask, PinPull, PinScopedGpio, ReadOnlyGpio, Rp1Gpio, SafeGpio,
 };
 pub use mailbox::{
-    ClockId, CountedMailbox, FirmwareQueries, FkMailbox, MailboxFault, MailboxMessage,
+    ClockId, CountedMailbox, FakeMailbox, FirmwareQueries, MailboxFault, MailboxMessage,
     PowerDeviceId, PowerState, PropertyMailbox, PropertyTag, RetriedMailbox, TagFilteredMailbox,
     VideoCoreMailbox, PROPERTY_CHANNEL,
 };
-pub use mmio::{BoundedMmioBus, CountedMmioBus, FkMmioBus, ReadOnlyMmioBus, RpiMmioBus};
+pub use mmio::{BoundedMmioBus, CountedMmioBus, FakeMmioBus, ReadOnlyMmioBus, RpiMmioBus};
 pub use sd::{
-    BcmEmmcDriver, BoundedSd, CardAddressing, CountedSd, FkEmmcBus, FkSdCard, ReadOnlySd, SafeSd,
+    BcmEmmc, BoundedSd, CardAddressing, CountedSd, FakeEmmcBus, FakeSdCard, ReadOnlySd, SafeSd,
     SdBlockDevice, SdCardIdentity, SdFault, SD_SECTOR_BYTES,
 };

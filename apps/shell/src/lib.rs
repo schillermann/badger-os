@@ -2,12 +2,12 @@
 //!
 //! Capability-confined, `sudo`-free interactive shell for Badger OS, pure `#![no_std]`,
 //! `#![forbid(unsafe_code)]`, and zero-heap in Elegant Objects style:
-//! - **Terminal I/O & Decorators** ([`LineReader`], [`LineWriter`], [`Terminal`],
-//!   [`MemoryTerminal`], [`PromptedTerminal`], [`TranscriptTerminal`]).
+//! - **Terminal I/O & Decorators** ([`LineInput`], [`LineOutput`], [`Terminal`],
+//!   [`BufferedTerminal`], [`PromptedTerminal`], [`TranscriptTerminal`]).
 //! - **Command Parser, Built-Ins & Decorators** ([`CommandLine`], [`ShellCommand`],
 //!   [`AuditedCommand`], [`SessionGuardedCommand`], [`RateLimitedCommand`], [`RingShellLog`]).
 //! - **Realm-Scoped REPL** ([`InteractiveShell`], [`RealmShellEnv`]) wired directly to
-//!   `badger-loader` (`AppLoader` + `ElfSource`) and `badger-privacy` (`UserSession` +
+//!   `badger-loader` (`AppLaunch` + `ElfSource`) and `badger-privacy` (`UserSession` +
 //!   `FrozenSettingsSnapshot`).
 
 #![no_std]
@@ -25,8 +25,8 @@ pub use command::{
 };
 pub use shell::{InteractiveShell, RealmShellEnv, DEFAULT_ELF_STAGING_BYTES};
 pub use terminal::{
-    BannerTerminal, ByteSink, ByteSource, CrLfByteSink, FkByteSink, FkByteSource, InlineWriter,
-    KeystrokeEcho, LineReader, LineWriter, LivePromptTerminal, MemoryTerminal, PromptedTerminal,
-    SerialTerminal, SilentEcho, Terminal, TerminalFault, TranscriptTerminal, Vt100Echo,
-    DEFAULT_LINE_WIDTH, DEFAULT_TERMINAL_LINES,
+    BannerTerminal, BufferedTerminal, ByteSink, ByteSource, CrLfByteSink, FakeByteSink,
+    FakeByteSource, InlineOutput, KeystrokeEcho, LineInput, LineOutput, LivePromptTerminal,
+    PromptedTerminal, SerialTerminal, SilentEcho, Terminal, TerminalFault, TranscriptTerminal,
+    Vt100Echo, DEFAULT_LINE_WIDTH, DEFAULT_TERMINAL_LINES,
 };

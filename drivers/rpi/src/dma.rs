@@ -286,7 +286,7 @@ impl DmaTransferReceipt {
     }
 }
 
-/// Typed failure returned by [`SocDmaEngine`] operations.
+/// Typed failure returned by [`SocDma`] operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RpiDmaFault {
     /// Zero-length transfer request rejected.
@@ -325,7 +325,7 @@ impl fmt::Display for RpiDmaFault {
 }
 
 /// Hardware-blind Raspberry Pi Central SoC DMA Engine contract.
-pub trait SocDmaEngine {
+pub trait SocDma {
     /// Programs and executes a controlled DMA transfer, maintaining non-coherent caches.
     fn submit(&mut self, req: DmaTransferRequest) -> Result<DmaTransferReceipt, RpiDmaFault>;
 
@@ -334,14 +334,14 @@ pub trait SocDmaEngine {
 }
 
 /// Concrete Broadcom Central SoC DMA driver over [`RpiMmioBus`], [`BusAddressMap`], and [`CacheCoherency`].
-pub struct BcmDmaController<B, M, C> {
+pub struct BcmDma<B, M, C> {
     bus: B,
     bus_map: M,
     cache: C,
     poll_budget: u32,
 }
 
-impl<B, M, C> BcmDmaController<B, M, C> {
+impl<B, M, C> BcmDma<B, M, C> {
     /// Primary code-free constructor binding `bus`, `bus_map`, `cache`, and `poll_budget`.
     #[must_use]
     pub const fn new(bus: B, bus_map: M, cache: C, poll_budget: u32) -> Self {
@@ -360,9 +360,7 @@ impl<B, M, C> BcmDmaController<B, M, C> {
     }
 }
 
-impl<B: RpiMmioBus, M: BusAddressMap, C: CacheCoherency> SocDmaEngine
-    for BcmDmaController<B, M, C>
-{
+impl<B: RpiMmioBus, M: BusAddressMap, C: CacheCoherency> SocDma for BcmDma<B, M, C> {
     fn submit(&mut self, req: DmaTransferRequest) -> Result<DmaTransferReceipt, RpiDmaFault> {
         if req.len_bytes() == 0 {
             return Err(RpiDmaFault::ZeroLength);
@@ -499,7 +497,7 @@ impl<B: RpiMmioBus, M: BusAddressMap, C: CacheCoherency> SocDmaEngine
     }
 }
 
-/// Capability decorator confining a [`SocDmaEngine`] strictly to a single granted [`DmaChannelId`].
+/// Capability decorator confining a [`SocDma`] strictly to a single granted [`DmaChannelId`].
 pub struct ChannelScopedDma<D> {
     origin: D,
     granted: DmaChannelId,
@@ -512,7 +510,7 @@ impl<D> ChannelScopedDma<D> {
         Self { origin, granted }
     }
 
-    /// Underlying [`SocDmaEngine`].
+    /// Underlying [`SocDma`].
     #[must_use]
     pub const fn origin(&self) -> &D {
         &self.origin
@@ -530,7 +528,7 @@ impl<D> ChannelScopedDma<D> {
     }
 }
 
-impl<D: SocDmaEngine> SocDmaEngine for ChannelScopedDma<D> {
+impl<D: SocDma> SocDma for ChannelScopedDma<D> {
     fn submit(&mut self, req: DmaTransferRequest) -> Result<DmaTransferReceipt, RpiDmaFault> {
         self.guard(req.channel())?;
         self.origin.submit(req)
@@ -564,14 +562,14 @@ impl<D> QuotaLimitedDma<D> {
         self.remaining_bytes
     }
 
-    /// Underlying [`SocDmaEngine`].
+    /// Underlying [`SocDma`].
     #[must_use]
     pub const fn origin(&self) -> &D {
         &self.origin
     }
 }
 
-impl<D: SocDmaEngine> SocDmaEngine for QuotaLimitedDma<D> {
+impl<D: SocDma> SocDma for QuotaLimitedDma<D> {
     fn submit(&mut self, req: DmaTransferRequest) -> Result<DmaTransferReceipt, RpiDmaFault> {
         let cost = u64::from(req.len_bytes());
         if cost > self.remaining_bytes {
@@ -633,14 +631,14 @@ impl<D> CountedDma<D> {
         self.failures
     }
 
-    /// Underlying [`SocDmaEngine`].
+    /// Underlying [`SocDma`].
     #[must_use]
     pub const fn origin(&self) -> &D {
         &self.origin
     }
 }
 
-impl<D: SocDmaEngine> SocDmaEngine for CountedDma<D> {
+impl<D: SocDma> SocDma for CountedDma<D> {
     fn submit(&mut self, req: DmaTransferRequest) -> Result<DmaTransferReceipt, RpiDmaFault> {
         match self.origin.submit(req) {
             Ok(receipt) => {
@@ -697,7 +695,7 @@ impl<D> SafeSocDma<D> {
     }
 }
 
-impl<D: SocDmaEngine> SocDmaEngine for SafeSocDma<D> {
+impl<D: SocDma> SocDma for SafeSocDma<D> {
     fn submit(&mut self, req: DmaTransferRequest) -> Result<DmaTransferReceipt, RpiDmaFault> {
         self.inner.submit(req)
     }
@@ -707,12 +705,12 @@ impl<D: SocDmaEngine> SocDmaEngine for SafeSocDma<D> {
     }
 }
 
-/// First-class deterministic fake [`SocDmaEngine`] shipped alongside the contract.
-pub struct FkSocDma {
+/// First-class deterministic fake [`SocDma`] shipped alongside the contract.
+pub struct FakeSocDma {
     quiesced_mask: u16,
 }
 
-impl FkSocDma {
+impl FakeSocDma {
     /// Primary code-free constructor.
     #[must_use]
     pub const fn new() -> Self {
@@ -726,13 +724,13 @@ impl FkSocDma {
     }
 }
 
-impl Default for FkSocDma {
+impl Default for FakeSocDma {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl SocDmaEngine for FkSocDma {
+impl SocDma for FakeSocDma {
     fn submit(&mut self, req: DmaTransferRequest) -> Result<DmaTransferReceipt, RpiDmaFault> {
         if req.len_bytes() == 0 {
             return Err(RpiDmaFault::ZeroLength);
@@ -756,7 +754,7 @@ impl SocDmaEngine for FkSocDma {
 mod tests {
     use super::*;
     use crate::board::BcmBusAliasMap;
-    use badger_dma::FkCache;
+    use badger_dma::FakeCache;
 
     /// Minimal fake DMA MMIO bus that immediately completes `CS.ACTIVE` by asserting `CS.END`.
     struct InstantDmaBus {
@@ -819,10 +817,10 @@ mod tests {
     #[test]
     fn bcm_dma_controller_programs_control_block_enables_channel_and_quiesces() {
         let ch4 = DmaChannelId::new(4).unwrap();
-        let ctrl = BcmDmaController::new(
+        let ctrl = BcmDma::new(
             InstantDmaBus::new(),
             BcmBusAliasMap::uncached(),
-            FkCache::<8>::new(),
+            FakeCache::<8>::new(),
             16,
         );
         let mut safe = SafeSocDma::new(ctrl, ch4, 4096);

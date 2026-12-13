@@ -2,7 +2,7 @@
 //! - Deterministic, versioned, zero-heap binary wire codec ([`PROFILE_MAGIC`],
 //!   [`PROFILE_FORMAT_VERSION`], [`PROFILE_MAX_ENCODED_BYTES`]).
 //! - Polymorphic [`ProfileVault`] contract backed by `badger-storage` encrypted user realms
-//!   ([`RealmProfileVault`]) or an in-memory fake ([`FkProfileVault`]).
+//!   ([`RealmProfileVault`]) or an in-memory fake ([`FakeProfileVault`]).
 //! - Composable Decorators:
 //!   - [`CachedProfileVault`]: write-through in-memory cache avoiding redundant AEAD decrypts.
 //!   - [`ReadOnlyProfileVault`]: enforces read-only sessions (e.g. guest or attenuated access).
@@ -11,7 +11,7 @@
 
 use core::fmt;
 
-use badger_storage::{ArchiveFault, DataCap, ScopedPath, StorageFault, StorageOps};
+use badger_storage::{ArchiveFault, DataCap, ScopedPath, Storage, StorageFault};
 
 use crate::{
     IntentKind, LearnedAssociation, UserIntentProfile, LOCAL_INTENT_COUNT, MAX_LEARNED_ASSOCIATIONS,
@@ -270,19 +270,19 @@ impl<S> RealmProfileVault<S> {
         Ok(Self::with_path(storage, data_cap, path))
     }
 
-    /// Borrows the underlying `StorageOps` implementation.
+    /// Borrows the underlying `Storage` implementation.
     #[must_use]
     pub const fn storage(&self) -> &S {
         &self.storage
     }
 
-    /// Mutably borrows the underlying `StorageOps` implementation.
+    /// Mutably borrows the underlying `Storage` implementation.
     pub fn storage_mut(&mut self) -> &mut S {
         &mut self.storage
     }
 }
 
-impl<S: StorageOps> ProfileVault for RealmProfileVault<S> {
+impl<S: Storage> ProfileVault for RealmProfileVault<S> {
     fn load(&mut self) -> Result<Option<UserIntentProfile>, ProfileFault> {
         let mut buf = [0u8; PROFILE_MAX_ENCODED_BYTES];
         match self
@@ -313,13 +313,13 @@ impl<S: StorageOps> ProfileVault for RealmProfileVault<S> {
 
 /// Deterministic zero-heap in-memory [`ProfileVault`] fake for unit tests.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct FkProfileVault {
+pub struct FakeProfileVault {
     stored: Option<UserIntentProfile>,
     loads: u32,
     saves: u32,
 }
 
-impl FkProfileVault {
+impl FakeProfileVault {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn new() -> Self {
@@ -343,7 +343,7 @@ impl FkProfileVault {
     }
 }
 
-impl ProfileVault for FkProfileVault {
+impl ProfileVault for FakeProfileVault {
     fn load(&mut self) -> Result<Option<UserIntentProfile>, ProfileFault> {
         self.loads = self.loads.saturating_add(1);
         Ok(self.stored)
@@ -631,20 +631,20 @@ impl<V: ProfileVault, S: ProfileAuditSink> ProfileVault for AuditedProfileVault<
 #[cfg(test)]
 mod tests {
     use badger_storage::{
-        AppId, ChaCha20Poly1305, ContainerArchive, QuotaLimit, RealmId, RealmKey, StorageService,
+        AppId, ChaCha20Poly1305, ContainerArchive, QuotaLimit, RealmId, RealmKey, RealmStorage,
     };
-    use badger_store::{FkRamDisk, LogStore};
+    use badger_store::{FakeRamDisk, LogStore};
 
     use super::*;
-    use crate::IntentEngine;
+    use crate::Intents;
 
-    type TestStore = LogStore<FkRamDisk<128>, 128, 32, 16, 4>;
-    type TestStorage = StorageService<TestStore, ChaCha20Poly1305, 4, 8, 8, 8, 1024, 1600>;
+    type TestStore = LogStore<FakeRamDisk<128>, 128, 32, 16, 4>;
+    type TestStorage = RealmStorage<TestStore, ChaCha20Poly1305, 4, 8, 8, 8, 1024, 1600>;
 
     fn make_storage() -> (TestStorage, badger_storage::OwnerAdminCap) {
-        let disk = FkRamDisk::<128>::new();
+        let disk = FakeRamDisk::<128>::new();
         let store = LogStore::<_, 128, 32, 16, 4>::format(disk, 8).unwrap();
-        StorageService::bootstrap(store, ChaCha20Poly1305::new(), 0xBADC_0FFE_CAFE_1111)
+        RealmStorage::bootstrap(store, ChaCha20Poly1305::new(), 0xBADC_0FFE_CAFE_1111)
     }
 
     #[test]
@@ -708,14 +708,14 @@ mod tests {
             assert_eq!(vault.load().unwrap(), None);
 
             // Train personal vocabulary and save into encrypted realm
-            let mut engine = IntentEngine::new();
+            let mut engine = Intents::new();
             engine.record_selection("monatsabrechnung", IntentKind::SpreadsheetCreate);
             engine.record_selection("monatsabrechnung", IntentKind::SpreadsheetCreate);
             vault.save(engine.profile()).unwrap();
 
             // Simulate restart: new engine loads persisted profile and immediately predicts locally
             let restored = vault.load().unwrap().expect("persisted profile");
-            let restarted_engine = IntentEngine::with_profile(restored);
+            let restarted_engine = Intents::with_profile(restored);
             assert_eq!(
                 restarted_engine
                     .rank("monatsabrechnung")
@@ -738,12 +738,12 @@ mod tests {
 
     #[test]
     fn stacked_profile_vault_decorators_cache_enforce_readonly_and_audit() {
-        let fake = FkProfileVault::new();
+        let fake = FakeProfileVault::new();
         let cached = CachedProfileVault::new(fake);
         let mut audited = AuditedProfileVault::new(cached, RingProfileLog::<8>::new());
 
         assert_eq!(audited.load().unwrap(), None);
-        // Second load hits cache -> underlying FkProfileVault still sees only 1 load!
+        // Second load hits cache -> underlying FakeProfileVault still sees only 1 load!
         assert_eq!(audited.load().unwrap(), None);
         assert_eq!(audited.origin().origin().load_count(), 1);
 
@@ -756,7 +756,7 @@ mod tests {
 
         // Read-only decorator denies writes and audits the denial
         let mut ro_owned = AuditedProfileVault::new(
-            ReadOnlyProfileVault::new(FkProfileVault::new()),
+            ReadOnlyProfileVault::new(FakeProfileVault::new()),
             RingProfileLog::<8>::new(),
         );
         assert_eq!(ro_owned.load().unwrap(), None);

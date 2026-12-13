@@ -13,8 +13,8 @@ use badger_abi::{
 };
 use badger_dma::CoherentCache;
 use badger_virtio::{
-    reg, IdentityTranslator, MmioRegisterBus, NetCap, NetCapDevice, NetDevice, VirtioMmioTransport,
-    VirtioNetDriver, VirtioNetMemory, ETH_MAX_FRAME_LEN,
+    reg, IdentityMap, MmioRegisterBus, NetCap, NetCapDevice, NetDevice, VirtioMmioTransport,
+    VirtioNet, VirtioNetMemory, ETH_MAX_FRAME_LEN,
 };
 
 const OP_NET_MAC: u64 = 0x0005_0001;
@@ -140,12 +140,12 @@ impl MmioRegisterBus for MappedVirtioBus {
 }
 
 /// Isolated `EL0` VirtIO Network driver service enforcing 3-tier [`NetCap`] isolation.
-struct VirtioNetService<G> {
+struct VirtioNetPort<G> {
     desc: DriverDescriptor,
     gate: G,
 }
 
-impl<G: SyscallGate> VirtioNetService<G> {
+impl<G: SyscallGate> VirtioNetPort<G> {
     const fn new(desc: DriverDescriptor, gate: G) -> Self {
         Self { desc, gate }
     }
@@ -175,11 +175,11 @@ impl<G: SyscallGate> VirtioNetService<G> {
 
         let transport =
             VirtioMmioTransport::new(MappedVirtioBus::new(mapped_mmio, self.desc.slot_offset));
-        let raw_nic = VirtioNetDriver::initialize(
+        let raw_nic = VirtioNet::initialize(
             transport,
             NET_DMA_MEMORY.take(),
             CoherentCache::new(),
-            IdentityTranslator::new(),
+            IdentityMap::new(),
         )
         .expect("virtio-net initialization failed");
         let mut nic = NetCapDevice::new(raw_nic, self.desc.net_cap);
@@ -255,7 +255,7 @@ impl<G: SyscallGate> VirtioNetService<G> {
 pub extern "C" fn _start(arg0: u64) -> ! {
     let desc = DriverDescriptor::decode(arg0);
     let gate = SafeGate::new(NativeGate::new());
-    VirtioNetService::new(desc, gate).run()
+    VirtioNetPort::new(desc, gate).run()
 }
 
 #[panic_handler]

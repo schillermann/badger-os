@@ -1,5 +1,5 @@
 //! Build-time verification policy engine for Badger OS in Elegant Objects style:
-//! - [`CrateSource`] ([`FsCrateSource`], [`FkCrateSource`]): decouples crate inspection from the
+//! - [`CrateSource`] ([`FsCrateSource`], [`FakeCrateSource`]): decouples crate inspection from the
 //!   host filesystem so every policy rule is unit-tested deterministically.
 //! - [`BuildRule`] and composable decorators ([`PassRule`], [`ForbidUnsafeRootRule`],
 //!   [`NoUnsafeAllowanceRule`], [`NoStdRootRule`], [`RequiredDependencyRule`]).
@@ -203,11 +203,11 @@ impl<'a> RustSourceTree<'a> {
 
 /// In-memory [`CrateSource`] fake for deterministic unit tests without filesystem I/O.
 #[derive(Clone, Debug)]
-pub struct FkCrateSource {
+pub struct FakeCrateSource {
     snapshot: CrateSnapshot,
 }
 
-impl FkCrateSource {
+impl FakeCrateSource {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn new(snapshot: CrateSnapshot) -> Self {
@@ -215,7 +215,7 @@ impl FkCrateSource {
     }
 }
 
-impl CrateSource for FkCrateSource {
+impl CrateSource for FakeCrateSource {
     fn inspect(&self) -> Result<CrateSnapshot, String> {
         Ok(self.snapshot.clone())
     }
@@ -950,7 +950,7 @@ mod tests {
     #[test]
     fn verified_bus_master_rule_accepts_compliant_crate_and_ignores_comments_and_strings() {
         let audit = CratePolicyAudit::new(
-            FkCrateSource::new(valid_bus_master_snapshot()),
+            FakeCrateSource::new(valid_bus_master_snapshot()),
             VerifiedBusMasterCrateRule::new(),
         );
         assert!(audit.perform().is_ok());

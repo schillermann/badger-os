@@ -3,7 +3,7 @@
 //!
 //! Built around the polymorphic [`ProjectionSource`] and [`ProjectionSink`] contracts with
 //! composable Elegant Objects decorators ([`Fat32SafeProjectionSink`], [`MaxSizeBoundedSink`],
-//! [`PrefixFilteringSink`], [`AuditedProjectionSink`]).
+//! [`PrefixFilteredSink`], [`AuditedProjectionSink`]).
 
 use core::fmt;
 
@@ -665,7 +665,7 @@ impl<S: ProjectionSink> ProjectionSink for MaxSizeBoundedSink<S> {
     }
 }
 
-/// Filter mode for [`PrefixFilteringSink`].
+/// Filter mode for [`PrefixFilteredSink`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PrefixFilterMode {
     /// Forward only entries whose path starts with `prefix/` (or equals `prefix`).
@@ -675,13 +675,13 @@ pub enum PrefixFilterMode {
 }
 
 /// Decorator filtering entries by path prefix before forwarding to `inner`.
-pub struct PrefixFilteringSink<'a, S> {
+pub struct PrefixFilteredSink<'a, S> {
     inner: S,
     prefix: &'a str,
     mode: PrefixFilterMode,
 }
 
-impl<'a, S> PrefixFilteringSink<'a, S> {
+impl<'a, S> PrefixFilteredSink<'a, S> {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn new(inner: S, prefix: &'a str, mode: PrefixFilterMode) -> Self {
@@ -706,7 +706,7 @@ impl<'a, S> PrefixFilteringSink<'a, S> {
     }
 }
 
-impl<S: ProjectionSink> ProjectionSink for PrefixFilteringSink<'_, S> {
+impl<S: ProjectionSink> ProjectionSink for PrefixFilteredSink<'_, S> {
     fn accept(
         &mut self,
         path: &ScopedPath,
@@ -807,7 +807,7 @@ impl<S: ProjectionSink, L: AuditSink<ProjectionAuditEvent>> ProjectionSink
 }
 
 #[derive(Clone, Copy)]
-struct FakeVolumeEntry<const MAX_BYTES: usize> {
+struct VolumeEntry<const MAX_BYTES: usize> {
     path: ScopedPath,
     kind: EntryKind,
     data: [u8; MAX_BYTES],
@@ -816,13 +816,13 @@ struct FakeVolumeEntry<const MAX_BYTES: usize> {
 
 /// Pure in-memory fake [`ProjectionSink`] / [`ProjectionSource`] representing an external
 /// USB/FAT32 volume in deterministic unit tests.
-pub struct FkVolume<const MAX_FILES: usize = 16, const MAX_BYTES: usize = 512> {
-    entries: [Option<FakeVolumeEntry<MAX_BYTES>>; MAX_FILES],
+pub struct FakeVolume<const MAX_FILES: usize = 16, const MAX_BYTES: usize = 512> {
+    entries: [Option<VolumeEntry<MAX_BYTES>>; MAX_FILES],
     count: usize,
     finished: bool,
 }
 
-impl<const MAX_FILES: usize, const MAX_BYTES: usize> FkVolume<MAX_FILES, MAX_BYTES> {
+impl<const MAX_FILES: usize, const MAX_BYTES: usize> FakeVolume<MAX_FILES, MAX_BYTES> {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn new() -> Self {
@@ -862,14 +862,14 @@ impl<const MAX_FILES: usize, const MAX_BYTES: usize> FkVolume<MAX_FILES, MAX_BYT
     }
 }
 
-impl<const MAX_FILES: usize, const MAX_BYTES: usize> Default for FkVolume<MAX_FILES, MAX_BYTES> {
+impl<const MAX_FILES: usize, const MAX_BYTES: usize> Default for FakeVolume<MAX_FILES, MAX_BYTES> {
     fn default() -> Self {
         Self::new()
     }
 }
 
 impl<const MAX_FILES: usize, const MAX_BYTES: usize> ProjectionSink
-    for FkVolume<MAX_FILES, MAX_BYTES>
+    for FakeVolume<MAX_FILES, MAX_BYTES>
 {
     fn accept(
         &mut self,
@@ -888,7 +888,7 @@ impl<const MAX_FILES: usize, const MAX_BYTES: usize> ProjectionSink
         }
         let mut buf = [0u8; MAX_BYTES];
         buf[..data.len()].copy_from_slice(data);
-        self.entries[self.count] = Some(FakeVolumeEntry {
+        self.entries[self.count] = Some(VolumeEntry {
             path: *path,
             kind,
             data: buf,
@@ -905,7 +905,7 @@ impl<const MAX_FILES: usize, const MAX_BYTES: usize> ProjectionSink
 }
 
 impl<const MAX_FILES: usize, const MAX_BYTES: usize> ProjectionSource
-    for FkVolume<MAX_FILES, MAX_BYTES>
+    for FakeVolume<MAX_FILES, MAX_BYTES>
 {
     fn drive(&mut self, sink: &mut dyn ProjectionSink) -> Result<usize, ProjectionFault> {
         for entry in self.entries[..self.count].iter().flatten() {
@@ -920,11 +920,11 @@ impl<const MAX_FILES: usize, const MAX_BYTES: usize> ProjectionSource
 mod tests {
     use super::*;
     use crate::project::{ProjectId, VaultProjectPortal};
-    use crate::tree::FkContentVault;
+    use crate::tree::FakeContentVault;
 
     #[test]
     fn project_exports_to_real_zip_and_reimports_with_crc_and_zip_slip_protection() {
-        let vault = FkContentVault::<64, 2122>::new(64);
+        let vault = FakeContentVault::<64, 2122>::new(64);
         let pid = ProjectId::new(10).unwrap();
         let mut src_portal = VaultProjectPortal::create_empty(vault, pid).unwrap();
 
@@ -954,8 +954,7 @@ mod tests {
         let mut zip_buf = [0u8; 2048];
         let zip_len = {
             let zip_sink = ZipProjectionSink::<8>::new(&mut zip_buf);
-            let mut filtered =
-                PrefixFilteringSink::new(zip_sink, ".git", PrefixFilterMode::Exclude);
+            let mut filtered = PrefixFilteredSink::new(zip_sink, ".git", PrefixFilterMode::Exclude);
             PortalProjectionSource::<_, 16, 512>::new(&mut src_portal)
                 .drive(&mut filtered)
                 .unwrap();
@@ -964,7 +963,7 @@ mod tests {
         assert!(zip_buf[..zip_len].starts_with(&ZIP_LOCAL_MAGIC));
 
         // Import ZIP into a fresh ProjectTreePortal via MaxSizeBounded + Fat32Safe + Audited decorators
-        let dst_vault = FkContentVault::<64, 2122>::new(64);
+        let dst_vault = FakeContentVault::<64, 2122>::new(64);
         let mut dst_portal = VaultProjectPortal::create_empty(dst_vault, pid).unwrap();
         {
             let p_sink = PortalProjectionSink::new(&mut dst_portal, true);
@@ -993,7 +992,7 @@ mod tests {
 
         // Corrupt a payload byte -> CRC-32 mismatch detected on import
         zip_buf[45] ^= 0xFF;
-        let mut dummy = FkVolume::<8, 256>::new();
+        let mut dummy = FakeVolume::<8, 256>::new();
         assert_eq!(
             ZipProjectionSource::new(&zip_buf[..zip_len]).drive(&mut dummy),
             Err(ProjectionFault::ChecksumMismatch)
@@ -1002,7 +1001,7 @@ mod tests {
 
     #[test]
     fn fat32_and_archive_projections_enforce_portability_and_budgets() {
-        let mut fk_vol = FkVolume::<8, 256>::new();
+        let mut fk_vol = FakeVolume::<8, 256>::new();
         let mut guarded =
             MaxSizeBoundedSink::new(Fat32SafeProjectionSink::new(&mut fk_vol), 4, 256);
 

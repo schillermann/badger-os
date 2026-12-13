@@ -103,13 +103,13 @@ struct EchoReceipt {
 
 /// Isolated `EL0` Rust IPC echo service handling 6-word register RPCs and zero-copy
 /// `CapTransfer::Move` 4 KiB [`EnvelopePage`] transformations until endpoint revocation.
-struct EchoService<G> {
+struct Echo<G> {
     bootstrap: BootstrapDescriptor,
     gate: G,
     served: u64,
 }
 
-impl<G> EchoService<G> {
+impl<G> Echo<G> {
     const fn new(bootstrap: BootstrapDescriptor, gate: G) -> Self {
         Self {
             bootstrap,
@@ -119,7 +119,7 @@ impl<G> EchoService<G> {
     }
 }
 
-impl<G: SyscallGate> EchoService<G> {
+impl<G: SyscallGate> Echo<G> {
     fn serve_until_closed(mut self) -> ! {
         loop {
             let incoming = {
@@ -225,7 +225,7 @@ impl<G: SyscallGate> EchoService<G> {
 #[no_mangle]
 #[link_section = ".text._start"]
 pub extern "C" fn _start(raw_bootstrap: u64) -> ! {
-    EchoService::new(
+    Echo::new(
         BootstrapDescriptor::decode(raw_bootstrap),
         SafeGate::new(NativeGate::new()),
     )

@@ -1121,13 +1121,13 @@ impl ScheduleTally {
     }
 }
 
-/// First-class deterministic `no_std` fake [`Schedule`] (`FkSchedule`) for unit testing.
-pub struct FkSchedule<const MAX_TASKS: usize> {
+/// First-class deterministic `no_std` fake [`Schedule`] (`FakeSchedule`) for unit testing.
+pub struct FakeSchedule<const MAX_TASKS: usize> {
     inner: RoundRobinSchedule<MAX_TASKS>,
     tally: ScheduleTally,
 }
 
-impl<const MAX_TASKS: usize> FkSchedule<MAX_TASKS> {
+impl<const MAX_TASKS: usize> FakeSchedule<MAX_TASKS> {
     /// Code-free constructor creating an empty fake schedule.
     #[must_use]
     pub const fn new() -> Self {
@@ -1157,13 +1157,13 @@ impl<const MAX_TASKS: usize> FkSchedule<MAX_TASKS> {
     }
 }
 
-impl<const MAX_TASKS: usize> Default for FkSchedule<MAX_TASKS> {
+impl<const MAX_TASKS: usize> Default for FakeSchedule<MAX_TASKS> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const MAX_TASKS: usize> Schedule for FkSchedule<MAX_TASKS> {
+impl<const MAX_TASKS: usize> Schedule for FakeSchedule<MAX_TASKS> {
     fn admit(&mut self, spec: ProcessSpec) -> Result<ScheduleDecision, ScheduleFault> {
         let decision = self.inner.admit(spec)?;
         Ok(self.record_decision(decision))
@@ -1286,9 +1286,9 @@ impl<S, R: TimeSource> TimeSource for ScheduledReaction<S, R> {
 mod tests {
     use super::*;
     use crate::capabilities::{AsidSupport, HardwareCapabilities, IommuSupport, PacSupport};
-    use crate::console::FkConsole;
+    use crate::console::FakeConsole;
     use crate::event::AccessAttempt;
-    use crate::platform::FkPlatform;
+    use crate::platform::FakePlatform;
     use crate::quota::{CpuQuota, RamQuota};
     use crate::reaction::CoreReaction;
 
@@ -1380,7 +1380,7 @@ mod tests {
         let spike_cap = TimerQuantum::from_millis(20).unwrap();
         let window = QuantumWindow::new(min_q, max_q).unwrap();
 
-        let mut log = FkConsole::<1024>::new();
+        let mut log = FakeConsole::<1024>::new();
         let mut switches = 0;
 
         {
@@ -1470,8 +1470,8 @@ mod tests {
             IommuSupport::Absent,
             PacSupport::Absent,
         );
-        let mut platform = FkPlatform::<8, 16>::new("aarch64", "EL1", caps);
-        let mut sched = FkSchedule::<4>::new();
+        let mut platform = FakePlatform::<8, 16>::new("aarch64", "EL1", caps);
+        let mut sched = FakeSchedule::<4>::new();
         let dom1 = DomainId::new(1);
         let dom2 = DomainId::new(2);
 

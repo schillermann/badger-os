@@ -10,7 +10,7 @@ pub trait Task {
     fn perform(&self) -> Result<(), String>;
 }
 
-/// Scripted execution result for [`FkTask`], avoiding naked boolean constructor flags.
+/// Scripted execution result for [`FakeTask`], avoiding naked boolean constructor flags.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TaskOutcome {
     /// Task completes with `Ok(())`.
@@ -19,13 +19,13 @@ pub enum TaskOutcome {
     Failure(&'static str),
 }
 
-/// First-class fake [`Task`] (`FkTask`) shipped alongside the [`Task`] contract.
-pub struct FkTask<'a> {
+/// First-class fake [`Task`] (`FakeTask`) shipped alongside the [`Task`] contract.
+pub struct FakeTask<'a> {
     invocations: &'a Cell<usize>,
     outcome: TaskOutcome,
 }
 
-impl<'a> FkTask<'a> {
+impl<'a> FakeTask<'a> {
     /// Primary code-free constructor binding `invocations` and scripted `outcome`.
     pub const fn with_outcome(invocations: &'a Cell<usize>, outcome: TaskOutcome) -> Self {
         Self {
@@ -43,12 +43,12 @@ impl<'a> FkTask<'a> {
     pub const fn failing(invocations: &'a Cell<usize>) -> Self {
         Self::with_outcome(
             invocations,
-            TaskOutcome::Failure("simulated FkTask failure"),
+            TaskOutcome::Failure("simulated FakeTask failure"),
         )
     }
 }
 
-impl Task for FkTask<'_> {
+impl Task for FakeTask<'_> {
     fn perform(&self) -> Result<(), String> {
         self.invocations.set(self.invocations.get() + 1);
         match self.outcome {
@@ -229,8 +229,8 @@ mod tests {
         let pipeline = TimedTask::new(
             "full pipeline",
             Sequence::new(
-                AnnouncedTask::new("step 1", FkTask::succeeding(&first_calls)),
-                AnnouncedTask::new("step 2", FkTask::succeeding(&second_calls)),
+                AnnouncedTask::new("step 1", FakeTask::succeeding(&first_calls)),
+                AnnouncedTask::new("step 2", FakeTask::succeeding(&second_calls)),
             ),
         );
 
@@ -247,8 +247,8 @@ mod tests {
         let pipeline = TimedTask::new(
             "failing pipeline",
             Sequence::new(
-                AnnouncedTask::new("step 1", FkTask::failing(&first_calls)),
-                AnnouncedTask::new("step 2", FkTask::succeeding(&second_calls)),
+                AnnouncedTask::new("step 1", FakeTask::failing(&first_calls)),
+                AnnouncedTask::new("step 2", FakeTask::succeeding(&second_calls)),
             ),
         );
 
@@ -260,7 +260,7 @@ mod tests {
     #[test]
     fn retried_task_decorator_exhausts_retry_budget_before_returning_error() {
         let calls = Cell::new(0);
-        let retried = RetriedTask::new(2, FkTask::failing(&calls));
+        let retried = RetriedTask::new(2, FakeTask::failing(&calls));
         assert!(retried.perform().is_err());
         assert_eq!(calls.get(), 3);
     }

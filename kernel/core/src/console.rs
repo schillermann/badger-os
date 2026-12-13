@@ -137,7 +137,7 @@ impl<C: Console> Console for CappedConsole<C> {
 
 /// Decorator broadcasting every emitted byte simultaneously to `primary` and `secondary` sinks.
 ///
-/// Enables flight-recorder diagnostics (e.g. mirroring live UART output into an [`FkConsole`]).
+/// Enables flight-recorder diagnostics (e.g. mirroring live UART output into an [`FakeConsole`]).
 pub struct MirroredConsole<A, B> {
     primary: A,
     secondary: B,
@@ -232,15 +232,15 @@ impl<C: Console> fmt::Write for Scribe<C> {
     }
 }
 
-/// First-class fake [`Console`] (`FkConsole`) with strict fail-fast capacity enforcement.
+/// First-class fake [`Console`] (`FakeConsole`) with strict fail-fast capacity enforcement.
 ///
 /// Shipped alongside [`Console`] for deterministic `no_std` unit tests and host simulation.
-pub struct FkConsole<const N: usize> {
+pub struct FakeConsole<const N: usize> {
     buf: [u8; N],
     len: usize,
 }
 
-impl<const N: usize> FkConsole<N> {
+impl<const N: usize> FakeConsole<N> {
     /// Creates an empty fixed-capacity fake console.
     pub const fn new() -> Self {
         Self {
@@ -260,17 +260,17 @@ impl<const N: usize> FkConsole<N> {
     }
 }
 
-impl<const N: usize> Default for FkConsole<N> {
+impl<const N: usize> Default for FakeConsole<N> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const N: usize> Console for FkConsole<N> {
+impl<const N: usize> Console for FakeConsole<N> {
     fn put(&mut self, byte: u8) {
         assert!(
             self.len < N,
-            "FkConsole capacity ({N} bytes) exhausted: fail-fast overflow"
+            "FakeConsole capacity ({N} bytes) exhausted: fail-fast overflow"
         );
         self.buf[self.len] = byte;
         self.len += 1;
@@ -283,21 +283,21 @@ mod tests {
 
     #[test]
     fn crlf_decorator_expands_lf_and_preserves_existing_crlf() {
-        let mut mem = FkConsole::<64>::new();
+        let mut mem = FakeConsole::<64>::new();
         Scribe::new(CrLfConsole::new(&mut mem)).print("alpha\nbeta\r\ngamma\n");
         assert_eq!(mem.text().unwrap(), "alpha\r\nbeta\r\ngamma\r\n");
     }
 
     #[test]
     fn sanitized_decorator_blocks_ansi_escape_injection() {
-        let mut mem = FkConsole::<64>::new();
+        let mut mem = FakeConsole::<64>::new();
         Scribe::new(SanitizedConsole::new(&mut mem)).print("ok\x1b[31mred\x07\n");
         assert_eq!(mem.text().unwrap(), "ok?[31mred?\n");
     }
 
     #[test]
     fn tagged_decorator_prefixes_every_non_empty_line() {
-        let mut mem = FkConsole::<128>::new();
+        let mut mem = FakeConsole::<128>::new();
         {
             let mut scribe = Scribe::new(TaggedConsole::new(&mut mem, "[BOOT] "));
             scribe.inscribe_line(format_args!("first\n\nsecond"));
@@ -307,7 +307,7 @@ mod tests {
 
     #[test]
     fn safe_serial_envelope_and_tagged_decorator_compose() {
-        let mut mem = FkConsole::<128>::new();
+        let mut mem = FakeConsole::<128>::new();
         {
             let mut scribe = Scribe::new(TaggedConsole::new(
                 SafeSerialConsole::new(&mut mem),
@@ -320,24 +320,24 @@ mod tests {
 
     #[test]
     fn capped_decorator_enforces_explicit_byte_budget() {
-        let mut mem = FkConsole::<16>::new();
+        let mut mem = FakeConsole::<16>::new();
         Scribe::new(CappedConsole::new(&mut mem, 5)).print("hello world");
         assert_eq!(mem.text().unwrap(), "hello");
     }
 
     #[test]
     fn mirrored_decorator_broadcasts_output_to_both_sinks() {
-        let mut left = FkConsole::<32>::new();
-        let mut right = FkConsole::<32>::new();
+        let mut left = FakeConsole::<32>::new();
+        let mut right = FakeConsole::<32>::new();
         Scribe::new(MirroredConsole::new(&mut left, &mut right)).println("echo");
         assert_eq!(left.text().unwrap(), "echo\n");
         assert_eq!(right.text().unwrap(), "echo\n");
     }
 
     #[test]
-    #[should_panic(expected = "FkConsole capacity")]
+    #[should_panic(expected = "FakeConsole capacity")]
     fn fk_console_fails_fast_when_capacity_overflows() {
-        let mut mem = FkConsole::<4>::new();
+        let mut mem = FakeConsole::<4>::new();
         Scribe::new(&mut mem).print("12345");
     }
 }

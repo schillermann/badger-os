@@ -1652,7 +1652,7 @@ impl<S: PageSpace> CapExchange<'_, S> {
     }
 }
 
-/// Cohesive grant/revocation tally inside [`FkCapTable`].
+/// Cohesive grant/revocation tally inside [`FakeCapTable`].
 struct CapTally {
     grants: usize,
     revocations: usize,
@@ -1667,13 +1667,13 @@ impl CapTally {
     }
 }
 
-/// First-class deterministic `no_std` fake [`CapTable`] (`FkCapTable`) for unit testing.
-pub struct FkCapTable<const MAX_CAPS: usize> {
+/// First-class deterministic `no_std` fake [`CapTable`] (`FakeCapTable`) for unit testing.
+pub struct FakeCapTable<const MAX_CAPS: usize> {
     inner: ArrayCapTable<MAX_CAPS>,
     tally: CapTally,
 }
 
-impl<const MAX_CAPS: usize> FkCapTable<MAX_CAPS> {
+impl<const MAX_CAPS: usize> FakeCapTable<MAX_CAPS> {
     /// Code-free constructor creating an empty fake capability table.
     #[must_use]
     pub const fn new() -> Self {
@@ -1702,13 +1702,13 @@ impl<const MAX_CAPS: usize> FkCapTable<MAX_CAPS> {
     }
 }
 
-impl<const MAX_CAPS: usize> Default for FkCapTable<MAX_CAPS> {
+impl<const MAX_CAPS: usize> Default for FakeCapTable<MAX_CAPS> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const MAX_CAPS: usize> CapTable for FkCapTable<MAX_CAPS> {
+impl<const MAX_CAPS: usize> CapTable for FakeCapTable<MAX_CAPS> {
     fn grant(&mut self, cap: Capability) -> Result<CapSlot, CapFault> {
         let slot = self.inner.grant(cap)?;
         self.tally.grants += 1;
@@ -1733,9 +1733,9 @@ impl<const MAX_CAPS: usize> CapTable for FkCapTable<MAX_CAPS> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::console::FkConsole;
-    use crate::frame::{FkFramePool, FrameFault};
-    use crate::mmu::{AliasGuardedMmu, FkMmu, SafeMmu};
+    use crate::console::FakeConsole;
+    use crate::frame::{FakeFramePool, FrameFault};
+    use crate::mmu::{AliasGuardedMmu, FakeMmu, SafeMmu};
     use crate::ownership::{DomainQuotaPageSpace, OwnedPageSpace};
 
     #[test]
@@ -1744,7 +1744,7 @@ mod tests {
         let mmio_base = FrameAddress::from_aligned(0x0900_0000).unwrap();
         let foreign_mmio = FrameAddress::from_aligned(0x0901_0000).unwrap();
 
-        let mut raw = FkCapTable::<16>::new();
+        let mut raw = FakeCapTable::<16>::new();
 
         let page_slot = raw
             .grant(Capability::Page(PageCap::exclusive(ram_frame)))
@@ -1895,7 +1895,7 @@ mod tests {
         let initial_epoch = epochs.current_epoch(mic_ep);
 
         let mut raw = ArrayCapTable::<8>::new();
-        let mut log = FkConsole::<512>::new();
+        let mut log = FakeConsole::<512>::new();
         let mut granted_count = 0_usize;
 
         let session_slot = {
@@ -1972,7 +1972,7 @@ mod tests {
     #[test]
     fn cap_exchange_and_domain_cap_mmu_enforce_zero_copy_move_freeze_and_mmio_bounds() {
         let span = FrameSpan::new(FrameAddress::from_aligned(0x5000_0000).unwrap(), 4);
-        let mut pool = FkFramePool::<4>::new();
+        let mut pool = FakeFramePool::<4>::new();
         pool.seed_span(span);
 
         let dom_a = DomainId::new(1);
@@ -1992,7 +1992,7 @@ mod tests {
         let mut caps_c =
             SafeCapTable::new(SandboxProfile::APPLICATION, 1, 8, ArrayCapTable::<8>::new());
 
-        let mut raw_mmu = FkMmu::<16>::new();
+        let mut raw_mmu = FakeMmu::<16>::new();
         let mut mmu = AliasGuardedMmu::<_, 16>::new(SafeMmu::new(
             8,
             0x0000_ffff_ffff_f000,
@@ -2149,7 +2149,7 @@ mod tests {
     #[test]
     fn domain_cap_portal_mediates_irq_eoi_timer_arming_and_clock_side_channels() {
         use crate::capabilities::{AsidSupport, HardwareCapabilities, IommuSupport, PacSupport};
-        use crate::platform::FkPlatform;
+        use crate::platform::FakePlatform;
         use crate::reaction::{ClockedReaction, IdleReaction};
 
         let caps_profile = HardwareCapabilities::new(
@@ -2157,7 +2157,7 @@ mod tests {
             IommuSupport::Absent,
             PacSupport::Absent,
         );
-        let mut platform = FkPlatform::<2, 8>::new("aarch64", "EL1", caps_profile);
+        let mut platform = FakePlatform::<2, 8>::new("aarch64", "EL1", caps_profile);
         let clock = ClockedReaction::with_clock(
             MonotonicClock::from_nanos(42_000_000),
             IdleReaction::new(),

@@ -570,7 +570,7 @@ impl<M: PropertyMailbox> FirmwareQueries<M> {
 }
 
 /// First-class deterministic fake [`PropertyMailbox`] simulating Raspberry Pi VideoCore firmware.
-pub struct FkMailbox {
+pub struct FakeMailbox {
     board_revision: u32,
     arm_mem_size: u32,
     emmc_clock_hz: u32,
@@ -578,7 +578,7 @@ pub struct FkMailbox {
     transient_timeouts: u8,
 }
 
-impl FkMailbox {
+impl FakeMailbox {
     /// Primary code-free constructor configuring simulated firmware responses.
     #[must_use]
     pub const fn new(
@@ -604,7 +604,7 @@ impl FkMailbox {
     }
 }
 
-impl PropertyMailbox for FkMailbox {
+impl PropertyMailbox for FakeMailbox {
     fn call(&mut self, _phys_addr: u64, msg: &mut MailboxMessage) -> Result<(), MailboxFault> {
         msg.validate()?;
         if self.transient_timeouts > 0 {
@@ -661,7 +661,7 @@ impl PropertyMailbox for FkMailbox {
 mod tests {
     use super::*;
     use crate::board::BcmBusAliasMap;
-    use badger_dma::FkCache;
+    use badger_dma::FakeCache;
 
     /// Minimal fake MMIO bus simulating VideoCore echoing the written channel-8 pointer back on READ.
     struct EchoMailboxBus {
@@ -696,7 +696,7 @@ mod tests {
 
     #[test]
     fn mailbox_decorators_enforce_tag_allowlist_retries_and_telemetry() {
-        let fk = FkMailbox::new(0x00c0_3114, 0x3b40_0000, 200_000_000, 49_000, 1);
+        let fk = FakeMailbox::new(0x00c0_3114, 0x3b40_0000, 200_000_000, 49_000, 1);
         let filtered = TagFilteredMailbox::new(
             fk,
             [
@@ -734,7 +734,7 @@ mod tests {
     #[test]
     fn videocore_mailbox_translates_bus_address_and_maintains_non_coherent_cache() {
         let bus = EchoMailboxBus::new();
-        let cache = FkCache::<8>::new();
+        let cache = FakeCache::<8>::new();
         let mut mbox = VideoCoreMailbox::new(bus, BcmBusAliasMap::uncached(), cache, 16);
 
         let mut msg = MailboxMessage::single_tag(PropertyTag::GetBoardRevision, &[], 1);
@@ -748,7 +748,7 @@ mod tests {
     #[test]
     fn tag_filtered_mailbox_blocks_multi_tag_smuggling_in_same_buffer() {
         let mut filtered =
-            TagFilteredMailbox::new(FkMailbox::pi4_defaults(), [PropertyTag::GetBoardRevision]);
+            TagFilteredMailbox::new(FakeMailbox::pi4_defaults(), [PropertyTag::GetBoardRevision]);
 
         // Craft a 2-tag buffer: first tag allowed (GetBoardRevision), second tag disallowed (SetClockRate)
         let mut msg = MailboxMessage::single_tag(PropertyTag::GetBoardRevision, &[], 1);

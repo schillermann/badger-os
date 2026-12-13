@@ -23,11 +23,12 @@ pub use fdt::{
     BoardDiscoveryFault, RiscvVirtBoard, VIRT_CLINT_PHYS, VIRT_PLIC_PHYS, VIRT_UART_IRQ,
     VIRT_UART_PHYS,
 };
-pub use mmio::{BoundedMmio, CountedMmio, FkMmioBus, MmioBus, MmioFault, ReadOnlyMmio};
+pub use mmio::{BoundedMmio, CountedMmio, FakeMmioBus, MmioBus, MmioFault, ReadOnlyMmio};
 pub use mmu::{
-    AsidScopedMmu, CountedMmu, FkTlbFence, SafeSv39Mmu, Sv39Mmu, Sv39Table, TlbFence, WxGuardedMmu,
+    AsidScopedMmu, CountedMmu, FakeTlbFence, SafeSv39Mmu, Sv39Mmu, Sv39Table, TlbFence,
+    WxGuardedMmu,
 };
-pub use platform::{AuditedPlatform, FkCpuControl, Riscv64Cpu, Riscv64Platform, RiscvCpuControl};
+pub use platform::{AuditedPlatform, FakeCpuControl, Riscv64Cpu, Riscv64Platform, RiscvCpuControl};
 pub use plic::{
     CountedPlic, PlicChip, SafePlic, PLIC_HART0_SMODE_CONTEXT, PLIC_MAX_SOURCES, PLIC_SPAN_BYTES,
 };
@@ -36,7 +37,7 @@ pub use pte::{
     PTE_D, PTE_G, PTE_R, PTE_U, PTE_V, PTE_W, PTE_X, SATP_MODE_SV39, SV39_USER_VA_LIMIT,
 };
 pub use timer::{
-    FkTimebase, MonotonicTimebase, RiscvTimer, Timebase, RISCV_SUPERVISOR_TIMER_IRQ,
+    FakeTimebase, MonotonicTimebase, RiscvTimer, Timebase, RISCV_SUPERVISOR_TIMER_IRQ,
     VIRT_TIMEBASE_HZ,
 };
 pub use trap::{

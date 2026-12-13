@@ -7,14 +7,14 @@ use std::time::Instant;
 
 use badger_abi::TaskStatus;
 use badger_compositor::{
-    BoundedUiTree, CapabilityGatedUiTree, ChromeState, DesktopCompositor, DesktopScene,
-    DesktopTheme, FrozenUiTree, IntentOverlayState, NavFocus, PowerModalState, RailPeek,
-    RailViewState, SearchVisibility, SliceFramebuffer, StatusTelemetry, SurfaceGrant, UiFrame,
-    UiLimits, UiTreeSource, DEFAULT_RAIL_PEEK_MS,
+    BoundedUiTree, CapabilityGatedUiTree, Chrome, DesktopCompositor, DesktopScene, DesktopTheme,
+    FrozenUiTree, IntentOverlay, NavFocus, PowerModalState, RailPeek, RailView, SearchVisibility,
+    SliceFramebuffer, StatusTelemetry, SurfaceGrant, UiFrame, UiLimits, UiTreeSource,
+    DEFAULT_RAIL_PEEK_MS,
 };
 use badger_desktop_shell::ui_demo::TaskUiTreeSource;
 use badger_desktop_shell::{DesktopShell, KeyEvent};
-use badger_intent::FkWebSearchBroker;
+use badger_intent::FakeWebSearch;
 use badger_workspace::{
     AppSize, RailMode, TaskId, TaskKind, WorkspaceLayout, APP_RESIZE_STEP_PERCENT,
 };
@@ -51,7 +51,7 @@ setInterval(draw, 500);
 </html>"#;
 
 struct GuiSession {
-    shell: DesktopShell<FkWebSearchBroker>,
+    shell: DesktopShell<FakeWebSearch>,
     rail_peek: RailPeek,
     started_at: Instant,
 }
@@ -137,7 +137,7 @@ fn handle_connection(stream: &mut TcpStream, session: &mut GuiSession) {
     }
 }
 
-fn apply_form_action(shell: &mut DesktopShell<FkWebSearchBroker>, body: &str) {
+fn apply_form_action(shell: &mut DesktopShell<FakeWebSearch>, body: &str) {
     for pair in body.split('&') {
         let Some((k, v)) = pair.split_once('=') else {
             continue;
@@ -225,7 +225,7 @@ impl ResizeRequest {
         Some(Self::new(TaskId::new(id), AppSize::clamped(w, h)))
     }
 
-    fn apply(self, shell: &mut DesktopShell<FkWebSearchBroker>) {
+    fn apply(self, shell: &mut DesktopShell<FakeWebSearch>) {
         shell.set_task_size(self.task_id, self.size);
     }
 }
@@ -265,7 +265,7 @@ fn parse_key_name(name: &str) -> Option<KeyEvent> {
     }
 }
 
-fn render_state_json(shell: &DesktopShell<FkWebSearchBroker>) -> String {
+fn render_state_json(shell: &DesktopShell<FakeWebSearch>) -> String {
     let ws = shell.workspace();
     let (layout_mode, focused_id, split_right_id) = match ws.layout() {
         WorkspaceLayout::Empty => ("Home", None, None),
@@ -486,10 +486,7 @@ fn write_http_bytes(stream: &mut TcpStream, status: &str, content_type: &str, bo
     let _ = stream.flush();
 }
 
-fn render_compositor_rgba(
-    shell: &DesktopShell<FkWebSearchBroker>,
-    rail_peek_percent: u8,
-) -> Vec<u8> {
+fn render_compositor_rgba(shell: &DesktopShell<FakeWebSearch>, rail_peek_percent: u8) -> Vec<u8> {
     let pixel_count = (COMPOSITOR_WIDTH as usize) * (COMPOSITOR_HEIGHT as usize);
     let mut argb = vec![0u32; pixel_count];
     if let Ok(mut fb) = SliceFramebuffer::new(&mut argb, COMPOSITOR_WIDTH, COMPOSITOR_HEIGHT) {
@@ -505,16 +502,16 @@ fn render_compositor_rgba(
         };
         let scene = DesktopScene::new(
             shell.workspace(),
-            IntentOverlayState::new(
+            IntentOverlay::new(
                 shell.proposals(),
                 shell.query(),
                 visibility,
                 shell.selected_index(),
             ),
-            ChromeState::new(
+            Chrome::new(
                 nav,
                 StatusTelemetry::new("14:32", "TUE 08 DEC", true, 92),
-                RailViewState::with_peek_percent(None, rail_peek_percent),
+                RailView::with_peek_percent(None, rail_peek_percent),
                 PowerModalState::Closed,
             ),
             DesktopTheme::calm_light(),

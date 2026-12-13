@@ -8,7 +8,7 @@ use badger_loader::{InstanceId, LoadedApp, LoaderFault, SourceFault};
 use badger_privacy::{FrozenSettingsSnapshot, UserId};
 use badger_storage::{AppId, RealmId};
 
-use crate::terminal::{LineWriter, TerminalFault};
+use crate::terminal::{LineOutput, TerminalFault};
 
 /// Maximum arguments accepted after the command verb on a single [`CommandLine`].
 pub const MAX_COMMAND_ARGS: usize = 8;
@@ -201,7 +201,7 @@ pub trait ShellCommand<E: ShellEnv> {
         &mut self,
         args: &[&str],
         env: &mut E,
-        out: &mut dyn LineWriter,
+        out: &mut dyn LineOutput,
     ) -> Result<(), ShellFault>;
 }
 
@@ -218,7 +218,7 @@ impl<E: ShellEnv, C: ShellCommand<E> + ?Sized> ShellCommand<E> for &mut C {
         &mut self,
         args: &[&str],
         env: &mut E,
-        out: &mut dyn LineWriter,
+        out: &mut dyn LineOutput,
     ) -> Result<(), ShellFault> {
         (**self).execute(args, env, out)
     }
@@ -355,7 +355,7 @@ impl<E: ShellEnv, C: ShellCommand<E>> ShellCommand<E> for SessionGuardedCommand<
         &mut self,
         args: &[&str],
         env: &mut E,
-        out: &mut dyn LineWriter,
+        out: &mut dyn LineOutput,
     ) -> Result<(), ShellFault> {
         if env.active_identity().is_none() {
             return Err(ShellFault::NoActiveSession);
@@ -400,7 +400,7 @@ impl<E: ShellEnv, C: ShellCommand<E>> ShellCommand<E> for RateLimitedCommand<C> 
         &mut self,
         args: &[&str],
         env: &mut E,
-        out: &mut dyn LineWriter,
+        out: &mut dyn LineOutput,
     ) -> Result<(), ShellFault> {
         if self.remaining == 0 {
             return Err(ShellFault::RateLimitExceeded);
@@ -443,7 +443,7 @@ impl<E: ShellEnv, C: ShellCommand<E>, S: ShellAuditSink> ShellCommand<E> for Aud
         &mut self,
         args: &[&str],
         env: &mut E,
-        out: &mut dyn LineWriter,
+        out: &mut dyn LineOutput,
     ) -> Result<(), ShellFault> {
         let res = self.origin.execute(args, env, out);
         self.sink.record(ShellAuditEvent::new(
@@ -502,7 +502,7 @@ impl<E: ShellEnv> ShellCommand<E> for WhoamiCommand {
         &mut self,
         _args: &[&str],
         env: &mut E,
-        out: &mut dyn LineWriter,
+        out: &mut dyn LineOutput,
     ) -> Result<(), ShellFault> {
         let (user, realm) = env.active_identity().ok_or(ShellFault::NoActiveSession)?;
         let mut line = StackLine::<96>::new();
@@ -534,7 +534,7 @@ impl<E: ShellEnv> ShellCommand<E> for AppsCommand {
         &mut self,
         _args: &[&str],
         env: &mut E,
-        out: &mut dyn LineWriter,
+        out: &mut dyn LineOutput,
     ) -> Result<(), ShellFault> {
         let mut buf = [None; 16];
         let count = env.list_installed_apps(&mut buf);
@@ -568,7 +568,7 @@ impl<E: ShellEnv> ShellCommand<E> for RunCommand {
         &mut self,
         args: &[&str],
         env: &mut E,
-        out: &mut dyn LineWriter,
+        out: &mut dyn LineOutput,
     ) -> Result<(), ShellFault> {
         let Some(&name) = args.first() else {
             return Err(ShellFault::InvalidArguments);
@@ -609,7 +609,7 @@ impl<E: ShellEnv> ShellCommand<E> for PsCommand {
         &mut self,
         _args: &[&str],
         env: &mut E,
-        out: &mut dyn LineWriter,
+        out: &mut dyn LineOutput,
     ) -> Result<(), ShellFault> {
         let mut instances = [None; 16];
         let count = env.list_running(&mut instances);
@@ -651,7 +651,7 @@ impl<E: ShellEnv> ShellCommand<E> for KillCommand {
         &mut self,
         args: &[&str],
         env: &mut E,
-        out: &mut dyn LineWriter,
+        out: &mut dyn LineOutput,
     ) -> Result<(), ShellFault> {
         let Some(&raw_id) = args.first() else {
             return Err(ShellFault::InvalidArguments);
@@ -685,7 +685,7 @@ impl<E: ShellEnv> ShellCommand<E> for SettingsCommand {
         &mut self,
         _args: &[&str],
         env: &mut E,
-        out: &mut dyn LineWriter,
+        out: &mut dyn LineOutput,
     ) -> Result<(), ShellFault> {
         let snap = env.settings_snapshot();
         let mut line = StackLine::<128>::new();
@@ -719,7 +719,7 @@ impl<E: ShellEnv> ShellCommand<E> for EchoCommand {
         &mut self,
         args: &[&str],
         _env: &mut E,
-        out: &mut dyn LineWriter,
+        out: &mut dyn LineOutput,
     ) -> Result<(), ShellFault> {
         let mut line = StackLine::<128>::new();
         for (idx, arg) in args.iter().enumerate() {
@@ -750,7 +750,7 @@ impl<E: ShellEnv> ShellCommand<E> for SudoRefusalCommand {
         &mut self,
         _args: &[&str],
         _env: &mut E,
-        _out: &mut dyn LineWriter,
+        _out: &mut dyn LineOutput,
     ) -> Result<(), ShellFault> {
         Err(ShellFault::SudoForbidden)
     }
@@ -773,7 +773,7 @@ impl<E: ShellEnv> ShellCommand<E> for ExitCommand {
         &mut self,
         _args: &[&str],
         env: &mut E,
-        out: &mut dyn LineWriter,
+        out: &mut dyn LineOutput,
     ) -> Result<(), ShellFault> {
         env.request_exit();
         out.write_line("session closed")?;
@@ -798,7 +798,7 @@ impl<E: ShellEnv> ShellCommand<E> for HelpCommand {
         &mut self,
         _args: &[&str],
         _env: &mut E,
-        out: &mut dyn LineWriter,
+        out: &mut dyn LineOutput,
     ) -> Result<(), ShellFault> {
         out.write_line("commands: help whoami apps run ps kill settings echo exit")?;
         Ok(())

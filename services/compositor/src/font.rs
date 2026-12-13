@@ -627,12 +627,12 @@ impl BitmapGlyph {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::surface::{ClippedFramebuffer, FkFramebuffer};
+    use crate::surface::{ClippedFramebuffer, FakeFramebuffer};
 
     #[test]
     fn diagonal_gradient_ramp_matches_per_pixel_formula() {
-        let mut fast = FkFramebuffer::<{ 64 * 48 }>::new(64, 48).unwrap();
-        let mut ref_fb = FkFramebuffer::<{ 64 * 48 }>::new(64, 48).unwrap();
+        let mut fast = FakeFramebuffer::<{ 64 * 48 }>::new(64, 48).unwrap();
+        let mut ref_fb = FakeFramebuffer::<{ 64 * 48 }>::new(64, 48).unwrap();
         let rect = Rect::new(4, 3, 55, 41);
         let start = Color::rgb(0xE8, 0xEE, 0xF5);
         let mid = Color::rgb(0xF6, 0xF7, 0xFB);
@@ -659,8 +659,8 @@ mod tests {
     #[test]
     fn rounded_rect_fill_and_stroke_match_per_pixel_predicate() {
         for radius in [0, 1, 6, 12, 20] {
-            let mut fast = FkFramebuffer::<{ 64 * 48 }>::new(64, 48).unwrap();
-            let mut ref_fb = FkFramebuffer::<{ 64 * 48 }>::new(64, 48).unwrap();
+            let mut fast = FakeFramebuffer::<{ 64 * 48 }>::new(64, 48).unwrap();
+            let mut ref_fb = FakeFramebuffer::<{ 64 * 48 }>::new(64, 48).unwrap();
             let bg = Color::rgb(0x20, 0x30, 0x40);
             fast.fill_rect(Rect::new(0, 0, 64, 48), bg);
             ref_fb.fill_rect(Rect::new(0, 0, 64, 48), bg);
@@ -698,7 +698,7 @@ mod tests {
 
     #[test]
     fn clipped_blit_row_respects_clip_bounds() {
-        let mut fb = FkFramebuffer::<{ 16 * 8 }>::new(16, 8).unwrap();
+        let mut fb = FakeFramebuffer::<{ 16 * 8 }>::new(16, 8).unwrap();
         let row = [Color::rgb(0x11, 0x22, 0x33).raw(); 10];
         {
             let mut clipped = ClippedFramebuffer::new(&mut fb, Rect::new(4, 2, 5, 3));

@@ -6,8 +6,8 @@ use badger_core::{
     EventTarget, ExitReason, FrameAddress, IpcVerb, IrqLine, KernelEvent, KernelIntent,
     MinBudgetSchedule, MmioCap, OwnedPageSpace, PageFaultRecord, Platform, ProcessCapOp,
     ProcessCapOutcome, ProcessQuota, ProcessSpace, ProcessTable, QuantumWindow, RamQuota, Reaction,
-    RendezvousEndpointBank, RoundRobinSchedule, SafeEndpointBank, SafeIrqRouter, SafeProcessSpace,
-    SafeSchedule, SandboxProfile, ScheduleDecision, Scribe, SyscallPayload, TableIrqRouter,
+    RendezvousEndpointBank, RoundRobinSchedule, SafeEndpointBank, SafeIrqLines, SafeProcessSpace,
+    SafeSchedule, SandboxProfile, ScheduleDecision, Scribe, SyscallPayload, TableIrqLines,
     TaggedConsole, TimerQuantum, VirtualPage,
 };
 
@@ -164,7 +164,7 @@ impl<'a, R, B, Q, Next> Pl011DriverTarget<'a, R, B, Q, Next> {
     }
 }
 
-impl<P: Platform, R: ProcessSpace, B: EndpointBank, Q: badger_core::IrqRouter, Next: Reaction>
+impl<P: Platform, R: ProcessSpace, B: EndpointBank, Q: badger_core::IrqLines, Next: Reaction>
     EventTarget<P> for Pl011DriverTarget<'_, R, B, Q, Next>
 {
     fn on_syscall(&mut self, payload: SyscallPayload, platform: &mut P) {
@@ -324,7 +324,7 @@ impl<'a> Pl011DriverProbe<'a> {
                 ProcessTable::<_, _, 4, 12>::new(schedule, OwnedPageSpace::<_, 16>::new(&mut pool)),
             );
             let mut endpoints = SafeEndpointBank::new(8, 4, RendezvousEndpointBank::<4, 4>::new());
-            let irqs = SafeIrqRouter::new(1020, 4, TableIrqRouter::<4>::new());
+            let irqs = SafeIrqLines::new(1020, 4, TableIrqLines::<4>::new());
 
             let endpoint = EndpointId::new(1);
             let epoch0 = endpoints
@@ -434,19 +434,19 @@ impl<'a> Pl011DriverProbe<'a> {
 
 /// Decorator around [`El0Blueprint`] executing the Phase 3 milestone: running the isolated `EL0`
 /// PL011 UART driver (`drivers/pl011`) confined strictly by FDT-discovered `MmioCap` and `IrqCap`.
-pub struct VerifiedUserDriver<E> {
+pub struct VerifiedUserImage<E> {
     uart: UartDevice,
     origin: E,
 }
 
-impl<E> VerifiedUserDriver<E> {
+impl<E> VerifiedUserImage<E> {
     /// Code-free constructor wrapping `origin` with live `EL0` PL011 driver verification for `uart`.
     pub const fn new(uart: UartDevice, origin: E) -> Self {
         Self { uart, origin }
     }
 }
 
-impl<E: El0Blueprint> El0Blueprint for VerifiedUserDriver<E> {
+impl<E: El0Blueprint> El0Blueprint for VerifiedUserImage<E> {
     fn initialize(
         self,
         console: &mut dyn Console,

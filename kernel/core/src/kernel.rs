@@ -246,21 +246,21 @@ impl<K: Kernel, C: Console> BoundedSystem<K, C> {
 mod tests {
     use super::*;
     use crate::capabilities::{AsidSupport, HardwareCapabilities, IommuSupport, PacSupport};
-    use crate::console::{FkConsole, SafeSerialConsole};
+    use crate::console::{FakeConsole, SafeSerialConsole};
     use crate::domain::IrqLine;
     use crate::event::{AccessAttempt, FaultKind, KernelEvent, PageFaultRecord};
-    use crate::platform::{AsidCompensatedPlatform, FkPlatform};
+    use crate::platform::{AsidCompensatedPlatform, FakePlatform};
     use crate::reaction::LoggedFaultReaction;
 
     #[test]
     fn microkernel_negotiates_capabilities_activates_domain_and_handles_events() {
-        let mut output = FkConsole::<512>::new();
+        let mut output = FakeConsole::<512>::new();
         let caps = HardwareCapabilities::new(
             AsidSupport::Hardware { bits: 16 },
             IommuSupport::Absent,
             PacSupport::Absent,
         );
-        let mut platform = FkPlatform::<4, 8>::new("fake64", "EL1", caps);
+        let mut platform = FakePlatform::<4, 8>::new("fake64", "EL1", caps);
         platform.push_event(KernelEvent::TimerTick {
             delta_ns: 1_000_000,
         });
@@ -306,7 +306,7 @@ mod tests {
             IommuSupport::Absent,
             PacSupport::Absent,
         );
-        let mut platform = FkPlatform::<4, 4>::new("sim64", "RING0", caps);
+        let mut platform = FakePlatform::<4, 4>::new("sim64", "RING0", caps);
         platform.push_event(KernelEvent::TimerTick { delta_ns: 250_000 });
         platform.push_event(KernelEvent::PageFault(PageFaultRecord::new(
             0x0,
@@ -315,8 +315,8 @@ mod tests {
         )));
         platform.push_event(KernelEvent::TimerTick { delta_ns: 750_000 });
 
-        let mut boot_sink = FkConsole::<256>::new();
-        let mut fault_sink = FkConsole::<128>::new();
+        let mut boot_sink = FakeConsole::<256>::new();
+        let mut fault_sink = FakeConsole::<128>::new();
         {
             let mut live = Microkernel::with_reaction(
                 &mut platform,

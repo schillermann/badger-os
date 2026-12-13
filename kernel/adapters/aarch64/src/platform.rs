@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use badger_core::{
-    Console, ContextBank, EventSource, FkContextBank, HardwareCapabilities, HardwareSubstrate,
+    Console, ContextBank, EventSource, FakeContextBank, HardwareCapabilities, HardwareSubstrate,
     IrqChip, KernelEvent, KernelIntent, Mmu, Platform, PlatformFault, PrioritizedEventSource,
     Timer,
 };
@@ -11,7 +11,7 @@ use crate::cpu::{Aarch64Cpu, El1IrqWindow};
 /// Bare-metal ARMv8-A (`AArch64`) hardware [`Platform`] composed over an injected
 /// synchronous trap [`EventSource`] and a 4-plane [`HardwareSubstrate`]
 /// (`Mmu` + `IrqChip` + `Timer` + `ContextBank`).
-pub struct Aarch64Platform<S, M, I, T, C = FkContextBank<16>> {
+pub struct Aarch64Platform<S, M, I, T, C = FakeContextBank<16>> {
     cpu: Aarch64Cpu,
     traps: S,
     substrate: HardwareSubstrate<M, I, T, C>,

@@ -102,7 +102,7 @@ impl<L, I> ApicIrqChip<L, I> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RedirState {
+enum RedirectionState {
     Masked,
     Unmasked,
 }
@@ -113,17 +113,21 @@ impl<L: MmioBus, I: MmioBus> ApicIrqChip<L, I> {
         let _ = self.lapic.write_u32(LAPIC_REG_SVR, LAPIC_SVR_ENABLE);
         let mut gsi: u32 = 0;
         while gsi < APIC_TIMER_IRQ_LINE {
-            self.write_ioapic_redir(gsi, u32::from(IRQ_VECTOR_BASE) + gsi, RedirState::Masked);
+            self.write_ioapic_redir(
+                gsi,
+                u32::from(IRQ_VECTOR_BASE) + gsi,
+                RedirectionState::Masked,
+            );
             gsi += 1;
         }
     }
 
-    fn write_ioapic_redir(&mut self, gsi: u32, vector: u32, state: RedirState) {
+    fn write_ioapic_redir(&mut self, gsi: u32, vector: u32, state: RedirectionState) {
         let low_reg = IOAPIC_REDTBL_BASE + gsi * 2;
         let high_reg = low_reg + 1;
         let mask_bit = match state {
-            RedirState::Masked => IOAPIC_ENTRY_MASKED,
-            RedirState::Unmasked => 0,
+            RedirectionState::Masked => IOAPIC_ENTRY_MASKED,
+            RedirectionState::Unmasked => 0,
         };
         let low_val = (vector & 0xFF) | mask_bit;
         let _ = self.ioapic.write_u32(IOAPIC_REG_SEL, low_reg);
@@ -144,7 +148,7 @@ impl<L: MmioBus, I: MmioBus> IrqChip for ApicIrqChip<L, I> {
             self.write_ioapic_redir(
                 line,
                 u32::from(IRQ_VECTOR_BASE) + line,
-                RedirState::Unmasked,
+                RedirectionState::Unmasked,
             );
         }
         Ok(())
@@ -157,7 +161,11 @@ impl<L: MmioBus, I: MmioBus> IrqChip for ApicIrqChip<L, I> {
         }
         self.unmasked &= !(1u32 << line);
         if line < APIC_TIMER_IRQ_LINE {
-            self.write_ioapic_redir(line, u32::from(IRQ_VECTOR_BASE) + line, RedirState::Masked);
+            self.write_ioapic_redir(
+                line,
+                u32::from(IRQ_VECTOR_BASE) + line,
+                RedirectionState::Masked,
+            );
         }
         Ok(())
     }
@@ -325,11 +333,11 @@ impl<T: TscSource + ?Sized> TscSource for &T {
 
 /// Deterministic fake [`TscSource`] for host tests.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct FkTsc {
+pub struct FakeTsc {
     ticks: u64,
 }
 
-impl FkTsc {
+impl FakeTsc {
     /// Primary code-free constructor.
     #[must_use]
     pub const fn new(ticks: u64) -> Self {
@@ -342,7 +350,7 @@ impl FkTsc {
     }
 }
 
-impl TscSource for FkTsc {
+impl TscSource for FakeTsc {
     fn now_ticks(&self) -> u64 {
         self.ticks
     }
@@ -464,12 +472,12 @@ impl<B: MmioBus, T: TscSource> Timer for ApicTimer<B, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::io::{BoundedMmio, FkMmioBus};
+    use crate::io::{BoundedMmio, FakeMmioBus};
 
     #[test]
     fn decorated_apic_irq_chip_routes_ioapic_and_writes_lapic_eoi() {
-        let lapic = BoundedMmio::new(FkMmioBus::<256>::new(), APIC_MMIO_SPAN);
-        let ioapic = BoundedMmio::new(FkMmioBus::<64>::new(), 256);
+        let lapic = BoundedMmio::new(FakeMmioBus::<256>::new(), APIC_MMIO_SPAN);
+        let ioapic = BoundedMmio::new(FakeMmioBus::<64>::new(), 256);
         let mut apic = ApicIrqChip::new(lapic, ioapic);
         apic.initialize();
 
@@ -487,9 +495,9 @@ mod tests {
 
     #[test]
     fn apic_timer_programs_lvt_and_harvests_monotonic_ticks() {
-        let lapic = FkMmioBus::<256>::new();
+        let lapic = FakeMmioBus::<256>::new();
         let freq = CounterFrequency::new(1_000_000).unwrap();
-        let mut timer = ApicTimer::new(lapic, FkTsc::new(0), freq, 0);
+        let mut timer = ApicTimer::new(lapic, FakeTsc::new(0), freq, 0);
         let quantum = TimerQuantum::from_millis(10).unwrap();
 
         timer.arm(quantum).unwrap();

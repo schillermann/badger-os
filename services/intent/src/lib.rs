@@ -11,7 +11,7 @@
 //! - **Confidence Threshold & Web Fallback:** Promotes [`IntentKind::WebSearch`] to Rank #1
 //!   whenever no local intent reaches [`CONFIDENCE_THRESHOLD`].
 //! - **Strict `Offline` vs. `Internet-Only` Boundary:** Classification runs completely offline;
-//!   external queries only cross the [`WebSearchBroker`] boundary upon explicit user confirmation.
+//!   external queries only cross the [`WebSearch`] boundary upon explicit user confirmation.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -25,27 +25,25 @@ use core::fmt;
 
 pub use badger_storage::ContentKind;
 pub use dispatch::{
-    AuditedDispatcher, DispatchAuditEvent, DispatchAuditSink, DispatchFault, DispatchOutcome,
-    DomainIsolatedDispatcher, FkAudio, FkIntentDispatcher, FkQuickSystemExecutor, FkTheme,
-    FocusDisposition, FocusPreservingDispatcher, FollowUpState, IntentDispatcher, IntentRequest,
-    OfflineOnlyDispatcher, QuickSystemExecutor, RingDispatchLog, StatelessIntentSurface,
-    TargetAppKind, DEFAULT_DISPATCH_AUDIT_CAP, DEFAULT_MAX_ISOLATED_APPS, MAX_CONFIRMATION_BYTES,
+    AuditedRoute, DispatchAuditEvent, DispatchAuditSink, DispatchFault, DispatchOutcome,
+    DomainIsolatedRoute, FakeAudio, FakeIntentRoute, FakeSystemAction, FakeTheme, FocusDisposition,
+    FocusPreservedRoute, FollowUpState, IntentRequest, IntentRoute, OfflineOnlyRoute,
+    RingDispatchLog, StatelessIntentSurface, SystemAction, TargetAppKind,
+    DEFAULT_DISPATCH_AUDIT_CAP, DEFAULT_MAX_ISOLATED_APPS, MAX_CONFIRMATION_BYTES,
 };
 pub use profile_store::{
-    AuditedProfileVault, CachedProfileVault, FkProfileVault, ProfileAuditEvent, ProfileAuditSink,
+    AuditedProfileVault, CachedProfileVault, FakeProfileVault, ProfileAuditEvent, ProfileAuditSink,
     ProfileFault, ProfileVault, ReadOnlyProfileVault, RealmProfileVault, RingProfileLog,
     DEFAULT_PROFILE_AUDIT_CAP, DEFAULT_PROFILE_PATH, PROFILE_FORMAT_VERSION, PROFILE_MAGIC,
     PROFILE_MAX_ENCODED_BYTES,
 };
 pub use resolver::{
-    ContentSearchResolver, IntentResolver, ManifestIntentEntry, ManifestIntentResolver,
-    OfflineOnlyResolver, OpenTaskRef, OpenTaskSwitchResolver, ProposalList, QuickAction,
-    QuickActionResolver, RankedProposal, ResolvedAction, DEFAULT_MAX_MANIFEST_ENTRIES,
-    DEFAULT_MAX_OPEN_TASKS, MAX_ENTRY_SEEDS, MAX_PROPOSAL_LABEL_BYTES, MAX_PROPOSAL_TITLE_BYTES,
+    ContentSearchLookup, IntentLookup, ManifestIntentEntry, ManifestLookup, OfflineOnlyLookup,
+    OpenTaskLookup, OpenTaskRef, ProposalList, QuickAction, QuickActionLookup, RankedProposal,
+    ResolvedAction, DEFAULT_MAX_MANIFEST_ENTRIES, DEFAULT_MAX_OPEN_TASKS, MAX_ENTRY_SEEDS,
+    MAX_PROPOSAL_LABEL_BYTES, MAX_PROPOSAL_TITLE_BYTES,
 };
-pub use web::{
-    FixedStr, FkWebSearchBroker, WebResult, WebSearchBroker, WebSearchResults, MAX_WEB_RESULTS,
-};
+pub use web::{FakeWebSearch, FixedStr, WebResult, WebSearch, WebSearchResults, MAX_WEB_RESULTS};
 
 /// Maximum number of ranked suggestions returned for live type-ahead.
 pub const MAX_SUGGESTIONS: usize = 4;
@@ -674,12 +672,12 @@ const STOP_WORDS: &[&str] = &[
 ];
 
 /// LLM-free probabilistic intent engine combining curated seeds and per-user learning.
-pub struct IntentEngine {
+pub struct Intents {
     profile: UserIntentProfile,
 }
 
-impl IntentEngine {
-    /// Creates a new [`IntentEngine`] with a fresh cold-start [`UserIntentProfile`].
+impl Intents {
+    /// Creates a new [`Intents`] with a fresh cold-start [`UserIntentProfile`].
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -687,7 +685,7 @@ impl IntentEngine {
         }
     }
 
-    /// Creates an [`IntentEngine`] initialized with an existing [`UserIntentProfile`].
+    /// Creates an [`Intents`] initialized with an existing [`UserIntentProfile`].
     #[must_use]
     pub const fn with_profile(profile: UserIntentProfile) -> Self {
         Self { profile }
@@ -845,7 +843,7 @@ impl IntentEngine {
     }
 }
 
-impl Default for IntentEngine {
+impl Default for Intents {
     fn default() -> Self {
         Self::new()
     }
@@ -1071,7 +1069,7 @@ mod tests {
 
     #[test]
     fn classifies_german_and_english_spreadsheet_queries_on_day_one() {
-        let engine = IntentEngine::new();
+        let engine = Intents::new();
 
         let de = engine.rank("möchte neue tabelle erstellen");
         assert_eq!(de.top().unwrap().intent(), IntentKind::SpreadsheetCreate);
@@ -1084,14 +1082,14 @@ mod tests {
 
     #[test]
     fn falls_back_to_web_search_for_pancake_recipe() {
-        let engine = IntentEngine::new();
+        let engine = Intents::new();
         let results = engine.rank("Rezept Pfannkuchen");
         assert_eq!(results.top().unwrap().intent(), IntentKind::WebSearch);
     }
 
     #[test]
     fn tolerates_beginner_typos_and_prefixes() {
-        let engine = IntentEngine::new();
+        let engine = Intents::new();
 
         let typo = engine.rank("neue tabele erstelen");
         assert_eq!(typo.top().unwrap().intent(), IntentKind::SpreadsheetCreate);
@@ -1105,7 +1103,7 @@ mod tests {
 
     #[test]
     fn learns_custom_user_vocabulary_without_llm() {
-        let mut engine = IntentEngine::new();
+        let mut engine = Intents::new();
 
         // Unknown personal word initially falls back to Web Search.
         assert_eq!(
@@ -1124,14 +1122,14 @@ mod tests {
 
     #[test]
     fn detects_inline_math_for_calculator() {
-        let engine = IntentEngine::new();
+        let engine = Intents::new();
         let res = engine.rank("42 * 13");
         assert_eq!(res.top().unwrap().intent(), IntentKind::CalculatorOpen);
     }
 
     #[test]
     fn isolated_web_broker_returns_structured_pancake_results() {
-        let broker = FkWebSearchBroker::new();
+        let broker = FakeWebSearch::new();
         let res = broker.search("Rezept Pfannkuchen");
         assert_eq!(res.len(), 3);
         assert!(res.iter().next().unwrap().title().contains("Pfannkuchen"));
