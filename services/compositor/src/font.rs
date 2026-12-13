@@ -50,9 +50,10 @@ impl BitmapFont {
         if scale == 0 || color.alpha() == 0 {
             return;
         }
+        let glyphs = FallbackGlyph::new(LatinExtrasGlyphs::new(AsciiGlyphs::new()), '?');
         let mut cursor_x = x;
         for ch in text.chars() {
-            let rows = BitmapGlyph::new(ch).rows();
+            let rows = glyphs.rows(ch).unwrap_or([0; 7]);
             for (row_idx, &bits) in rows.iter().enumerate() {
                 for col in 0..GLYPH_WIDTH {
                     if (bits & (1 << (GLYPH_WIDTH - 1 - col))) != 0 {
@@ -535,33 +536,30 @@ impl Drawable for ProgressDots {
     }
 }
 
-/// Immutable 5×7 bitmap glyph lookup for a single Unicode scalar.
-#[derive(Clone, Copy)]
-struct BitmapGlyph {
-    ch: char,
+/// Minimal 1-method contract resolving a 5×7 bitmap raster for a Unicode scalar.
+trait GlyphMap {
+    /// Returns the 7-row bitmap mask for `ch`, or `None` when unsupported by this map.
+    fn rows(&self, ch: char) -> Option<[u8; 7]>;
 }
 
-impl BitmapGlyph {
-    const fn new(ch: char) -> Self {
-        Self { ch }
-    }
+/// Base [`GlyphMap`] covering uppercase/lowercase ASCII letters, digits, and core punctuation.
+#[derive(Clone, Copy)]
+struct AsciiGlyphs;
 
-    const fn rows(self) -> [u8; 7] {
-        match self.ch {
-            'ä' | 'Ä' => return [0x0A, 0x00, 0x0E, 0x11, 0x1F, 0x11, 0x11],
-            'ö' | 'Ö' => return [0x0A, 0x00, 0x0E, 0x11, 0x11, 0x11, 0x0E],
-            'ü' | 'Ü' => return [0x0A, 0x00, 0x11, 0x11, 0x11, 0x11, 0x0E],
-            'ß' => return [0x0E, 0x11, 0x12, 0x1C, 0x12, 0x11, 0x1E],
-            '·' | '•' => return [0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00],
-            '–' | '—' => return [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
-            '=' => return [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
-            _ => {}
-        }
-        match self.ch.to_ascii_uppercase() {
+impl AsciiGlyphs {
+    const fn new() -> Self {
+        Self
+    }
+}
+
+impl GlyphMap for AsciiGlyphs {
+    fn rows(&self, ch: char) -> Option<[u8; 7]> {
+        Some(match ch.to_ascii_uppercase() {
             ' ' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
             '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
             '#' => [0x0A, 0x1F, 0x0A, 0x0A, 0x1F, 0x0A, 0x00],
             '%' => [0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03],
+            '&' => [0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D],
             '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
             ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
             '*' => [0x00, 0x0A, 0x04, 0x1F, 0x04, 0x0A, 0x00],
@@ -571,6 +569,7 @@ impl BitmapGlyph {
             '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x06],
             '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
             ':' => [0x00, 0x06, 0x06, 0x00, 0x06, 0x06, 0x00],
+            '=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
             '>' => [0x10, 0x08, 0x04, 0x02, 0x04, 0x08, 0x10],
             '?' => [0x0E, 0x11, 0x02, 0x04, 0x04, 0x00, 0x04],
             '[' => [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E],
@@ -612,8 +611,55 @@ impl BitmapGlyph {
             'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
             'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
             'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
-            _ => [0x0E, 0x11, 0x02, 0x04, 0x00, 0x04, 0x00],
+            _ => return None,
+        })
+    }
+}
+
+/// [`GlyphMap`] decorator adding German umlauts and typographic punctuation atop `origin`.
+#[derive(Clone, Copy)]
+struct LatinExtrasGlyphs<G> {
+    origin: G,
+}
+
+impl<G> LatinExtrasGlyphs<G> {
+    const fn new(origin: G) -> Self {
+        Self { origin }
+    }
+}
+
+impl<G: GlyphMap> GlyphMap for LatinExtrasGlyphs<G> {
+    fn rows(&self, ch: char) -> Option<[u8; 7]> {
+        match ch {
+            'ä' | 'Ä' => Some([0x0A, 0x00, 0x0E, 0x11, 0x1F, 0x11, 0x11]),
+            'ö' | 'Ö' => Some([0x0A, 0x00, 0x0E, 0x11, 0x11, 0x11, 0x0E]),
+            'ü' | 'Ü' => Some([0x0A, 0x00, 0x11, 0x11, 0x11, 0x11, 0x0E]),
+            'ß' => Some([0x0E, 0x11, 0x12, 0x1C, 0x12, 0x11, 0x1E]),
+            '·' | '•' => Some([0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00]),
+            '–' | '—' => Some([0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00]),
+            _ => self.origin.rows(ch),
         }
+    }
+}
+
+/// [`GlyphMap`] decorator substituting `fallback` whenever `origin` does not map a scalar.
+#[derive(Clone, Copy)]
+struct FallbackGlyph<G> {
+    origin: G,
+    fallback: char,
+}
+
+impl<G> FallbackGlyph<G> {
+    const fn new(origin: G, fallback: char) -> Self {
+        Self { origin, fallback }
+    }
+}
+
+impl<G: GlyphMap> GlyphMap for FallbackGlyph<G> {
+    fn rows(&self, ch: char) -> Option<[u8; 7]> {
+        self.origin
+            .rows(ch)
+            .or_else(|| self.origin.rows(self.fallback))
     }
 }
 
@@ -701,5 +747,18 @@ mod tests {
         assert_eq!(fb.get_pixel(4, 3), Color::rgb(0x11, 0x22, 0x33));
         assert_eq!(fb.get_pixel(8, 3), Color::rgb(0x11, 0x22, 0x33));
         assert_eq!(fb.get_pixel(9, 3), Color::TRANSPARENT);
+    }
+
+    #[test]
+    fn glyph_map_decorators_resolve_ampersand_latin_extras_and_fallback() {
+        let base = AsciiGlyphs::new();
+        assert!(base.rows('&').is_some());
+        assert!(base.rows('ä').is_none());
+        assert!(base.rows('\u{FFFD}').is_none());
+
+        let composed = FallbackGlyph::new(LatinExtrasGlyphs::new(base), '?');
+        assert_ne!(composed.rows('&'), composed.rows('?'));
+        assert!(composed.rows('ä').is_some());
+        assert_eq!(composed.rows('\u{FFFD}'), composed.rows('?'));
     }
 }

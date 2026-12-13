@@ -294,15 +294,21 @@ pub enum SearchVisibility {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum StatusPillAction {
     /// Open or focus the replaceable System Settings app (`⚙`).
-    #[default]
     Settings,
     /// Open the centered Trusted-Path Power modal (`⏻`).
+    #[default]
     Power,
 }
 
 impl StatusPillAction {
     /// Canonical selection order inside the Status Pill.
     pub const ALL: [Self; 2] = [Self::Settings, Self::Power];
+
+    /// Initial action highlighted upon entering [`NavFocus::NavStatus`] (rightmost Power trigger).
+    #[must_use]
+    pub const fn initial() -> Self {
+        Self::Power
+    }
 
     /// Zero-based index of this action inside [`Self::ALL`].
     #[must_use]

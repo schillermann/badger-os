@@ -735,7 +735,7 @@ impl NavCursor {
     }
 
     const fn new(focus: NavFocus, rail_selected: usize, rail_peek: RailPeek) -> Self {
-        Self::from_parts(focus, rail_selected, rail_peek, StatusPillAction::Settings)
+        Self::from_parts(focus, rail_selected, rail_peek, StatusPillAction::initial())
     }
 
     const fn focus(&self) -> NavFocus {
@@ -763,7 +763,7 @@ impl NavCursor {
     }
 
     fn reset_pill_action(&mut self) {
-        self.pill_action = StatusPillAction::Settings;
+        self.pill_action = StatusPillAction::initial();
     }
 
     fn step_pill(&mut self, direction: NavDirection) -> bool {
@@ -1810,7 +1810,6 @@ impl PowerSelfTest {
             session.active_desktop().map(DesktopSession::nav_focus),
             Some(NavFocus::NavStatus)
         );
-        assert!(session.apply(InputEvent::KeyChar('d'), geometry));
         assert!(session.apply(InputEvent::Enter, geometry));
         assert!(session.apply(InputEvent::KeyChar('s'), geometry));
         assert!(session.apply(InputEvent::KeyChar('s'), geometry));
@@ -1875,7 +1874,6 @@ impl PowerSelfTest {
         // Immediately after sign-in, Alt+A navigates directly to Status Pill without CapsLock.
         assert!(session.apply(InputEvent::AltChar('a'), geometry));
         assert!(session.apply(InputEvent::AltChar('a'), geometry));
-        assert!(session.apply(InputEvent::KeyChar('d'), geometry));
         assert!(session.apply(InputEvent::Enter, geometry));
         assert!(session.apply(InputEvent::KeyChar('s'), geometry));
         assert!(session.apply(InputEvent::Enter, geometry));

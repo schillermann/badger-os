@@ -220,7 +220,7 @@ impl<'a> Chrome<'a> {
         }
     }
 
-    /// Secondary constructor defaulting the Status Pill highlight to [`StatusPillAction::Settings`].
+    /// Secondary constructor defaulting the Status Pill highlight to [`StatusPillAction::initial`].
     #[must_use]
     pub const fn new(
         nav_focus: NavFocus,
@@ -233,7 +233,7 @@ impl<'a> Chrome<'a> {
             telemetry,
             rail,
             power_modal,
-            StatusPillAction::Settings,
+            StatusPillAction::initial(),
         )
     }
 
@@ -715,6 +715,7 @@ mod tests {
             None
         );
         assert_eq!(controls.command(NavFocus::NavApp, InputEvent::Enter), None);
+        assert_eq!(StatusPillAction::default(), StatusPillAction::Power);
         assert_eq!(
             StatusPillAction::Settings.step(NavDirection::Right),
             StatusPillAction::Power
