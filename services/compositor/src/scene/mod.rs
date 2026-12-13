@@ -652,23 +652,23 @@ mod tests {
     }
 
     #[test]
-    fn status_pill_controls_use_ws_for_icons_and_ad_for_regions_only_in_nav_status() {
+    fn status_pill_controls_use_ad_for_icons_and_alt_ad_for_regions_only_in_nav_status() {
         let controls = StandardControls::new(SearchVisibility::Closed);
         assert_eq!(
-            controls.command(NavFocus::NavStatus, InputEvent::KeyChar('w')),
-            Some(DesktopCommand::StepStatusPill(VerticalDirection::Up))
+            controls.command(NavFocus::NavStatus, InputEvent::KeyChar('a')),
+            Some(DesktopCommand::StepStatusPill(NavDirection::Left))
         );
         assert_eq!(
-            controls.command(NavFocus::NavStatus, InputEvent::KeyChar('s')),
-            Some(DesktopCommand::StepStatusPill(VerticalDirection::Down))
+            controls.command(NavFocus::NavStatus, InputEvent::KeyChar('d')),
+            Some(DesktopCommand::StepStatusPill(NavDirection::Right))
         );
         assert_eq!(
-            controls.command(NavFocus::NavStatus, InputEvent::ArrowUp),
-            Some(DesktopCommand::StepStatusPill(VerticalDirection::Up))
+            controls.command(NavFocus::NavStatus, InputEvent::ArrowLeft),
+            Some(DesktopCommand::StepStatusPill(NavDirection::Left))
         );
         assert_eq!(
-            controls.command(NavFocus::NavStatus, InputEvent::ArrowDown),
-            Some(DesktopCommand::StepStatusPill(VerticalDirection::Down))
+            controls.command(NavFocus::NavStatus, InputEvent::ArrowRight),
+            Some(DesktopCommand::StepStatusPill(NavDirection::Right))
         );
         assert_eq!(
             controls.command(NavFocus::NavStatus, InputEvent::Enter),
@@ -683,19 +683,19 @@ mod tests {
             Some(DesktopCommand::StepRegion(NavDirection::Right))
         );
         assert_eq!(
-            controls.command(NavFocus::NavStatus, InputEvent::KeyChar('a')),
+            controls.command(NavFocus::NavStatus, InputEvent::KeyChar('w')),
             None
         );
         assert_eq!(
-            controls.command(NavFocus::NavStatus, InputEvent::KeyChar('d')),
+            controls.command(NavFocus::NavStatus, InputEvent::KeyChar('s')),
             None
         );
         assert_eq!(
-            controls.command(NavFocus::NavStatus, InputEvent::ArrowLeft),
+            controls.command(NavFocus::NavStatus, InputEvent::ArrowUp),
             None
         );
         assert_eq!(
-            controls.command(NavFocus::NavStatus, InputEvent::ArrowRight),
+            controls.command(NavFocus::NavStatus, InputEvent::ArrowDown),
             None
         );
         assert_eq!(
@@ -703,15 +703,15 @@ mod tests {
             None
         );
         assert_eq!(
-            StatusPillAction::Settings.step(VerticalDirection::Down),
+            StatusPillAction::Settings.step(NavDirection::Right),
             StatusPillAction::Power
         );
         assert_eq!(
-            StatusPillAction::Power.step(VerticalDirection::Down),
+            StatusPillAction::Power.step(NavDirection::Right),
             StatusPillAction::Settings
         );
         assert_eq!(
-            StatusPillAction::Settings.step(VerticalDirection::Up),
+            StatusPillAction::Settings.step(NavDirection::Left),
             StatusPillAction::Power
         );
     }

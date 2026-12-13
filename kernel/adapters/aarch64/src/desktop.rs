@@ -363,7 +363,7 @@ impl NavCursor {
         self.pill_action = StatusPillAction::Settings;
     }
 
-    fn step_pill(&mut self, direction: VerticalDirection) -> bool {
+    fn step_pill(&mut self, direction: NavDirection) -> bool {
         let next = self.pill_action.step(direction);
         if next == self.pill_action {
             return false;
@@ -1004,7 +1004,7 @@ impl PowerSelfTest {
         assert!(session.apply(InputEvent::AltChar('a')));
         assert!(session.apply(InputEvent::AltChar('a')));
         assert_eq!(session.nav_focus(), NavFocus::NavStatus);
-        assert!(session.apply(InputEvent::KeyChar('s')));
+        assert!(session.apply(InputEvent::KeyChar('d')));
         assert!(session.apply(InputEvent::Enter));
         assert!(session.apply(InputEvent::KeyChar('s')));
         assert!(session.apply(InputEvent::KeyChar('s')));

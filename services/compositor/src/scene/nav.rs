@@ -30,7 +30,7 @@ impl NavFocus {
     pub const fn hint_text(self) -> &'static str {
         match self {
             Self::Typing => "[CAPSLOCK] NAV MODE   [SPACE] SEARCH   [ESC] EXIT",
-            Self::NavStatus => "NAV STATUS  [W/S] PICK  [ENTER] OPEN  [ALT+A/D] REGION  [P] POWER",
+            Self::NavStatus => "NAV STATUS  [A/D] PICK  [ENTER] OPEN  [ALT+A/D] REGION  [P] POWER",
             Self::NavSearch => "NAV SEARCH  [W/S] PICK  [ENTER] RUN  [ALT+A/D] REGION  [1-9] TASK",
             Self::NavApp => "NAV APP  [F] FULL  [T] SPLIT  [Q] CLOSE  [R] RAIL  [ALT+A/D] REGION",
             Self::NavTasks => "NAV TASKS  [W/S] PICK  [ENTER] OPEN  [Q] CLOSE  [ALT+A/D] REGION",
@@ -289,7 +289,8 @@ pub enum SearchVisibility {
     Open,
 }
 
-/// Action selectable via keyboard (`W`/`S` + `Enter`) inside the Status Pill.
+/// Action selectable horizontally via keyboard (`A`/`D` or `ArrowLeft`/`ArrowRight` + `Enter`)
+/// inside the Status Pill.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum StatusPillAction {
     /// Open or focus the replaceable System Settings app (`⚙`).
@@ -322,12 +323,16 @@ impl StatusPillAction {
         }
     }
 
-    /// Steps to the next [`StatusPillAction`] with wrap-around.
+    /// Steps horizontally to the next [`StatusPillAction`] with wrap-around.
     #[must_use]
-    pub fn step(self, direction: VerticalDirection) -> Self {
+    pub fn step(self, direction: NavDirection) -> Self {
+        let step_dir = match direction {
+            NavDirection::Left => VerticalDirection::Up,
+            NavDirection::Right => VerticalDirection::Down,
+        };
         let nav = WrappingListNav::new(ClampedListNav::new());
         let next = nav
-            .step(self.index(), direction, Self::ALL.len())
+            .step(self.index(), step_dir, Self::ALL.len())
             .unwrap_or(self.index());
         Self::from_index(next).unwrap_or(self)
     }
