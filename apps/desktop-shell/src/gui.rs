@@ -20,8 +20,8 @@ use badger_workspace::{
 };
 
 const INDEX_HTML: &str = include_str!("gui_ui.html");
-const COMPOSITOR_WIDTH: u32 = 640;
-const COMPOSITOR_HEIGHT: u32 = 360;
+const DEFAULT_COMPOSITOR_WIDTH: u32 = 1280;
+const DEFAULT_COMPOSITOR_HEIGHT: u32 = 720;
 const COMPOSITOR_HTML: &str = r#"<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -29,21 +29,34 @@ const COMPOSITOR_HTML: &str = r#"<!DOCTYPE html>
 <title>Badger OS — no_std Pixel Compositor Preview</title>
 <style>
   body { margin: 0; background: #141821; color: #eef1f7; font-family: system-ui, sans-serif; display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100vh; gap: 12px; }
-  canvas { border-radius: 12px; box-shadow: 0 20px 50px rgba(0,0,0,0.45); image-rendering: pixelated; max-width: 96vw; height: auto; }
+  canvas { border-radius: 12px; box-shadow: 0 20px 50px rgba(0,0,0,0.45); max-width: 96vw; max-height: 90vh; }
   small { color: #9aa3b5; }
 </style>
 </head>
 <body>
-<canvas id="fb" width="640" height="360"></canvas>
-<small>Live ARGB8888 pixel buffer streamed from no_std badger-compositor</small>
+<canvas id="fb" width="1280" height="720"></canvas>
+<small>Live native-resolution ARGB8888 pixel buffer streamed from no_std badger-compositor</small>
 <script>
 const canvas = document.getElementById('fb');
 const ctx = canvas.getContext('2d');
-async function draw() {
-  const res = await fetch('/api/frame.rgba');
-  const bytes = new Uint8ClampedArray(await res.arrayBuffer());
-  ctx.putImageData(new ImageData(bytes, 640, 360), 0, 0);
+function targetSize() {
+  const w = Math.max(320, Math.min(2560, Math.floor(window.innerWidth * 0.94)));
+  const h = Math.max(200, Math.min(1440, Math.floor(window.innerHeight * 0.86)));
+  return { w, h };
 }
+async function draw() {
+  const { w, h } = targetSize();
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+  }
+  const res = await fetch(`/api/frame.rgba?w=${w}&h=${h}`);
+  const bytes = new Uint8ClampedArray(await res.arrayBuffer());
+  if (bytes.length === w * h * 4) {
+    ctx.putImageData(new ImageData(bytes, w, h), 0, 0);
+  }
+}
+window.addEventListener('resize', draw);
 draw();
 setInterval(draw, 500);
 </script>
@@ -98,7 +111,8 @@ fn handle_connection(stream: &mut TcpStream, session: &mut GuiSession) {
         return;
     };
 
-    match (method.as_str(), path.as_str()) {
+    let (route, query) = path.split_once('?').unwrap_or((path.as_str(), ""));
+    match (method.as_str(), route) {
         ("GET", "/") | ("GET", "/index.html") => {
             write_http_response(stream, "200 OK", "text/html; charset=utf-8", INDEX_HTML);
         }
@@ -112,7 +126,9 @@ fn handle_connection(stream: &mut TcpStream, session: &mut GuiSession) {
         }
         ("GET", "/api/frame.rgba") => {
             session.refresh_peek();
-            let rgba = render_compositor_rgba(&session.shell, session.rail_peek.peek_percent());
+            let size = FrameSize::from_query(query);
+            let rgba =
+                render_compositor_rgba(&session.shell, session.rail_peek.peek_percent(), size);
             write_http_bytes(stream, "200 OK", "application/octet-stream", &rgba);
         }
         ("GET", "/api/state") => {
@@ -486,10 +502,56 @@ fn write_http_bytes(stream: &mut TcpStream, status: &str, content_type: &str, bo
     let _ = stream.flush();
 }
 
-fn render_compositor_rgba(shell: &DesktopShell<FakeWebSearch>, rail_peek_percent: u8) -> Vec<u8> {
-    let pixel_count = (COMPOSITOR_WIDTH as usize) * (COMPOSITOR_HEIGHT as usize);
+/// Immutable bounded preview framebuffer dimensions parsed from `/api/frame.rgba?w=...&h=...`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FrameSize {
+    width: u32,
+    height: u32,
+}
+
+impl FrameSize {
+    const fn new(width: u32, height: u32) -> Self {
+        Self { width, height }
+    }
+
+    fn from_query(query: &str) -> Self {
+        let mut width = DEFAULT_COMPOSITOR_WIDTH;
+        let mut height = DEFAULT_COMPOSITOR_HEIGHT;
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if let Ok(val) = v.parse::<u32>() {
+                    match k {
+                        "w" => width = val.clamp(320, 2560),
+                        "h" => height = val.clamp(200, 1440),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Self::new(width, height)
+    }
+
+    const fn width(self) -> u32 {
+        self.width
+    }
+
+    const fn height(self) -> u32 {
+        self.height
+    }
+
+    const fn pixel_count(self) -> usize {
+        (self.width as usize) * (self.height as usize)
+    }
+}
+
+fn render_compositor_rgba(
+    shell: &DesktopShell<FakeWebSearch>,
+    rail_peek_percent: u8,
+    size: FrameSize,
+) -> Vec<u8> {
+    let pixel_count = size.pixel_count();
     let mut argb = vec![0u32; pixel_count];
-    if let Ok(mut fb) = SliceFramebuffer::new(&mut argb, COMPOSITOR_WIDTH, COMPOSITOR_HEIGHT) {
+    if let Ok(mut fb) = SliceFramebuffer::new(&mut argb, size.width(), size.height()) {
         let nav = if shell.is_intent_open() {
             NavFocus::NavSearch
         } else {

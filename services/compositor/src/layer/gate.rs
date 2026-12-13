@@ -3,11 +3,12 @@
 //! workspace/app layers present.
 
 use super::cards::{FilledBox, SharpBordered};
-use super::pill::PowerGlyph;
+use super::pill::PowerShape;
 use crate::font::{BitmapFont, DiagonalGradient};
 use crate::scene::{
     GateFocus, GateGeometry, GatePowerMenuState, GatePowerOption, RealmGateScene, RealmGateStatus,
 };
+use crate::shape::AntiAliased;
 use crate::surface::{ClippedFramebuffer, DirtyTrackedFramebuffer, Drawable, Framebuffer, Rect};
 use crate::theme::DesktopTheme;
 
@@ -340,7 +341,7 @@ impl Drawable for GatePowerTriggerPill {
             14,
             14,
         );
-        PowerGlyph::new(glyph_rect, ink, bg).draw(fb);
+        AntiAliased::new(PowerShape::new(), glyph_rect, ink).draw(fb);
         let text_y = self
             .rect
             .y()

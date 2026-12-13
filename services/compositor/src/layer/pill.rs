@@ -3,72 +3,85 @@
 
 use super::cards::{FilledBox, SharpBordered};
 use super::RenderLayer;
-use crate::font::{BitmapFont, FilledDisc};
+use crate::font::BitmapFont;
 use crate::scene::{DesktopLayoutMetrics, DesktopScene, NavFocus, PillGeometry, StatusPillAction};
+use crate::shape::{
+    AntiAliased, Capsule, Difference, Disc, Intersection, Ring, Rotated45, RoundedRectShape, Shape,
+    Stroke, Union, UpwardFan,
+};
 use crate::surface::{ClippedFramebuffer, Color, Drawable, Framebuffer, Rect};
 use crate::theme::DesktopTheme;
 
-/// Immutable [`Drawable`] glyph rendering a crisp pixel-art Wi-Fi signal fan centered in `rect`.
+/// Immutable [`Shape`] describing a Wi-Fi signal fan from concentric [`Ring`]s clipped by an
+/// [`UpwardFan`] plus an origin [`Disc`].
 #[derive(Clone, Copy)]
-struct WifiGlyph {
-    rect: Rect,
-    ink: Color,
-}
+struct WifiShape;
 
-impl WifiGlyph {
-    const fn new(rect: Rect, ink: Color) -> Self {
-        Self { rect, ink }
+impl WifiShape {
+    const fn new() -> Self {
+        Self
     }
 }
 
-impl Drawable for WifiGlyph {
-    fn draw<F: Framebuffer>(&self, fb: &mut F) {
-        let cx = self.rect.x().saturating_add(self.rect.width() / 2);
-        let top = self
-            .rect
-            .y()
-            .saturating_add(self.rect.height().saturating_sub(9) / 2);
-        // Outer arc
-        fb.fill_rect(Rect::new(cx.saturating_sub(3), top, 7, 1), self.ink);
-        fb.fill_rect(
-            Rect::new(cx.saturating_sub(5), top.saturating_add(1), 2, 1),
-            self.ink,
+impl Shape for WifiShape {
+    fn signed_distance(&self, x: i32, y: i32) -> i32 {
+        let fan = UpwardFan::new(0, 580);
+        let arcs = Union::new(
+            Intersection::new(Ring::new(0, 580, 1260, 115), fan),
+            Intersection::new(Ring::new(0, 580, 760, 115), fan),
         );
-        fb.fill_rect(
-            Rect::new(cx.saturating_add(4), top.saturating_add(1), 2, 1),
-            self.ink,
-        );
-        fb.fill_rect(
-            Rect::new(cx.saturating_sub(6), top.saturating_add(2), 1, 1),
-            self.ink,
-        );
-        fb.fill_rect(
-            Rect::new(cx.saturating_add(6), top.saturating_add(2), 1, 1),
-            self.ink,
-        );
-        // Middle arc
-        fb.fill_rect(
-            Rect::new(cx.saturating_sub(2), top.saturating_add(3), 5, 1),
-            self.ink,
-        );
-        fb.fill_rect(
-            Rect::new(cx.saturating_sub(4), top.saturating_add(4), 2, 1),
-            self.ink,
-        );
-        fb.fill_rect(
-            Rect::new(cx.saturating_add(3), top.saturating_add(4), 2, 1),
-            self.ink,
-        );
-        // Signal origin dot
-        fb.fill_rect(
-            Rect::new(cx.saturating_sub(1), top.saturating_add(6), 3, 2),
-            self.ink,
-        );
+        Union::new(arcs, Disc::new(0, 580, 210)).signed_distance(x, y)
     }
 }
 
-/// Immutable [`Drawable`] glyph rendering a crisp pixel-art battery outline, terminal nub, and
-/// charge fill bar proportional to `percent`.
+/// Immutable [`Shape`] describing the hollow battery casing and positive terminal nub.
+#[derive(Clone, Copy)]
+struct BatteryShellShape;
+
+impl BatteryShellShape {
+    const fn new() -> Self {
+        Self
+    }
+}
+
+impl Shape for BatteryShellShape {
+    fn signed_distance(&self, x: i32, y: i32) -> i32 {
+        Union::new(
+            Stroke::new(RoundedRectShape::new(-110, 0, 1020, 620, 180), 95),
+            RoundedRectShape::new(1100, 0, 140, 270, 80),
+        )
+        .signed_distance(x, y)
+    }
+}
+
+/// Immutable [`Shape`] describing the proportional inner charge bar of a battery (`0..=100`).
+#[derive(Clone, Copy)]
+struct BatteryChargeShape {
+    percent: u8,
+}
+
+impl BatteryChargeShape {
+    const fn new(percent: u8) -> Self {
+        Self { percent }
+    }
+}
+
+impl Shape for BatteryChargeShape {
+    fn signed_distance(&self, x: i32, y: i32) -> i32 {
+        let pct = i32::from(self.percent.min(100));
+        if pct == 0 {
+            return i32::MAX;
+        }
+        let max_w = 1620i32;
+        let fill_w = ((max_w * pct + 50) / 100).clamp(220, max_w);
+        let half_w = fill_w / 2;
+        let fill_cx = -920 + half_w;
+        RoundedRectShape::new(fill_cx, 0, half_w, 410, 90).signed_distance(x, y)
+    }
+}
+
+/// Immutable [`Drawable`] composing [`BatteryShellShape`] and [`BatteryChargeShape`] via two
+/// [`AntiAliased`] decorators.
 #[derive(Clone, Copy)]
 struct BatteryGlyph {
     rect: Rect,
@@ -90,129 +103,58 @@ impl BatteryGlyph {
 
 impl Drawable for BatteryGlyph {
     fn draw<F: Framebuffer>(&self, fb: &mut F) {
-        let x = self.rect.x();
-        let y = self
-            .rect
-            .y()
-            .saturating_add(self.rect.height().saturating_sub(10) / 2);
-        let body_w = 15u32;
-        let body_h = 10u32;
-        // Battery body outline
-        fb.fill_rect(Rect::new(x, y, body_w, 1), self.outline);
-        fb.fill_rect(
-            Rect::new(x, y.saturating_add(body_h - 1), body_w, 1),
-            self.outline,
-        );
-        fb.fill_rect(Rect::new(x, y, 1, body_h), self.outline);
-        fb.fill_rect(
-            Rect::new(x.saturating_add(body_w - 1), y, 1, body_h),
-            self.outline,
-        );
-        // Positive terminal nub on the right
-        fb.fill_rect(
-            Rect::new(x.saturating_add(body_w), y.saturating_add(3), 2, 4),
-            self.outline,
-        );
-        // Proportional charge fill bar (inner 11x6 area)
-        let pct = u32::from(self.percent.min(100));
-        let inner_w = 11u32;
-        let fill_w = if pct == 0 {
-            0
-        } else {
-            ((pct.saturating_mul(inner_w).saturating_add(50)) / 100).clamp(1, inner_w)
-        };
-        if fill_w > 0 {
-            fb.fill_rect(
-                Rect::new(x.saturating_add(2), y.saturating_add(2), fill_w, 6),
-                self.fill,
-            );
+        AntiAliased::new(BatteryShellShape::new(), self.rect, self.outline).draw(fb);
+        if self.percent > 0 {
+            AntiAliased::new(BatteryChargeShape::new(self.percent), self.rect, self.fill).draw(fb);
         }
     }
 }
 
-/// Immutable [`Drawable`] glyph rendering a crisp pixel-art Settings gear (`⚙`) centered in `rect`.
+/// Immutable [`Shape`] describing an 8-tooth Settings gear (`⚙`) with a genuinely transparent
+/// center hole via [`Difference`] and [`Rotated45`].
 #[derive(Clone, Copy)]
-struct SettingsGearGlyph {
-    rect: Rect,
-    ink: Color,
-    cutout: Color,
-}
+struct SettingsGearShape;
 
-impl SettingsGearGlyph {
-    const fn new(rect: Rect, ink: Color, cutout: Color) -> Self {
-        Self { rect, ink, cutout }
+impl SettingsGearShape {
+    const fn new() -> Self {
+        Self
     }
 }
 
-impl Drawable for SettingsGearGlyph {
-    fn draw<F: Framebuffer>(&self, fb: &mut F) {
-        let cx = self.rect.x().saturating_add(self.rect.width() / 2);
-        let cy = self.rect.y().saturating_add(self.rect.height() / 2);
-        fb.fill_rect(
-            Rect::new(cx.saturating_sub(1), cy.saturating_sub(6), 3, 2),
-            self.ink,
+impl Shape for SettingsGearShape {
+    fn signed_distance(&self, x: i32, y: i32) -> i32 {
+        let cross = Union::new(
+            Capsule::new(-840, 0, 840, 0, 165),
+            Capsule::new(0, -840, 0, 840, 165),
         );
-        fb.fill_rect(
-            Rect::new(cx.saturating_sub(1), cy.saturating_add(5), 3, 2),
-            self.ink,
-        );
-        fb.fill_rect(
-            Rect::new(cx.saturating_sub(6), cy.saturating_sub(1), 2, 3),
-            self.ink,
-        );
-        fb.fill_rect(
-            Rect::new(cx.saturating_add(5), cy.saturating_sub(1), 2, 3),
-            self.ink,
-        );
-        fb.fill_rect(
-            Rect::new(cx.saturating_sub(5), cy.saturating_sub(5), 2, 2),
-            self.ink,
-        );
-        fb.fill_rect(
-            Rect::new(cx.saturating_add(4), cy.saturating_sub(5), 2, 2),
-            self.ink,
-        );
-        fb.fill_rect(
-            Rect::new(cx.saturating_sub(5), cy.saturating_add(4), 2, 2),
-            self.ink,
-        );
-        fb.fill_rect(
-            Rect::new(cx.saturating_add(4), cy.saturating_add(4), 2, 2),
-            self.ink,
-        );
-        FilledDisc::new(cx, cy, 4, self.ink).draw(fb);
-        FilledDisc::new(cx, cy, 2, self.cutout).draw(fb);
+        let teeth = Union::new(cross, Rotated45::new(cross));
+        Difference::new(
+            Union::new(Disc::new(0, 0, 660), teeth),
+            Disc::new(0, 0, 310),
+        )
+        .signed_distance(x, y)
     }
 }
 
-/// Immutable [`Drawable`] glyph rendering a crisp pixel-art Power symbol (`⏻`) centered in `rect`.
+/// Immutable [`Shape`] describing the Power symbol (`⏻`) with genuine geometric transparency via
+/// [`Difference`] and [`Union`].
 #[derive(Clone, Copy)]
-pub(super) struct PowerGlyph {
-    rect: Rect,
-    ink: Color,
-    cutout: Color,
-}
+pub(super) struct PowerShape;
 
-impl PowerGlyph {
-    pub(super) const fn new(rect: Rect, ink: Color, cutout: Color) -> Self {
-        Self { rect, ink, cutout }
+impl PowerShape {
+    pub(super) const fn new() -> Self {
+        Self
     }
 }
 
-impl Drawable for PowerGlyph {
-    fn draw<F: Framebuffer>(&self, fb: &mut F) {
-        let cx = self.rect.x().saturating_add(self.rect.width() / 2);
-        let cy = self.rect.y().saturating_add(self.rect.height() / 2);
-        FilledDisc::new(cx, cy.saturating_add(1), 5, self.ink).draw(fb);
-        FilledDisc::new(cx, cy.saturating_add(1), 3, self.cutout).draw(fb);
-        fb.fill_rect(
-            Rect::new(cx.saturating_sub(2), cy.saturating_sub(5), 5, 4),
-            self.cutout,
+impl Shape for PowerShape {
+    fn signed_distance(&self, x: i32, y: i32) -> i32 {
+        let open_ring = Difference::new(
+            Ring::new(0, 80, 720, 130),
+            RoundedRectShape::new(0, -680, 300, 360, 0),
         );
-        fb.fill_rect(
-            Rect::new(cx.saturating_sub(1), cy.saturating_sub(5), 2, 6),
-            self.ink,
-        );
+        let stem = Capsule::new(0, -860, 0, -100, 130);
+        Union::new(open_ring, stem).signed_distance(x, y)
     }
 }
 
@@ -304,7 +246,12 @@ impl Drawable for PillTelemetryCluster<'_> {
                 pill.right().saturating_sub(22),
             )
         };
-        WifiGlyph::new(Rect::new(wifi_x, icon_y, 13, 12), wifi_col).draw(fb);
+        AntiAliased::new(
+            WifiShape::new(),
+            Rect::new(wifi_x, icon_y, 13, 12),
+            wifi_col,
+        )
+        .draw(fb);
         BatteryGlyph::new(
             Rect::new(bat_x, icon_y, 17, 12),
             self.telemetry.battery_percent(),
@@ -359,21 +306,27 @@ impl Drawable for PillActionCluster {
             ),
             self.theme.border_soft,
         );
+        let settings_icon = settings_rect.inset(4);
+        let power_icon = power_rect.inset(4);
         if self.focused_action == Some(StatusPillAction::Settings) {
             FocusedPillTrigger::new(
-                SettingsGearGlyph::new(settings_rect, self.theme.accent, self.theme.accent_soft),
+                AntiAliased::new(SettingsGearShape::new(), settings_icon, self.theme.accent),
                 settings_rect,
                 self.theme,
             )
             .draw(fb);
         } else {
-            SettingsGearGlyph::new(settings_rect, self.theme.text_soft, self.theme.pill_bg)
-                .draw(fb);
+            AntiAliased::new(
+                SettingsGearShape::new(),
+                settings_icon,
+                self.theme.text_soft,
+            )
+            .draw(fb);
         }
 
         if self.focused_action == Some(StatusPillAction::Power) {
             FocusedPillTrigger::new(
-                PowerGlyph::new(power_rect, self.theme.accent, self.theme.accent_soft),
+                AntiAliased::new(PowerShape::new(), power_icon, self.theme.accent),
                 power_rect,
                 self.theme,
             )
@@ -384,7 +337,7 @@ impl Drawable for PillActionCluster {
             } else {
                 self.theme.text_soft
             };
-            PowerGlyph::new(power_rect, power_ink, self.theme.pill_bg).draw(fb);
+            AntiAliased::new(PowerShape::new(), power_icon, power_ink).draw(fb);
         }
     }
 }

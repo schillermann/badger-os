@@ -1,6 +1,7 @@
 //! Pure `#![no_std]`, zero-heap 5×7 bitmap font and 2D primitive painters operating strictly
 //! through the hardware-blind [`Framebuffer`] trait.
 
+use crate::shape::{AntiAliased, Disc, SHAPE_UNIT};
 use crate::surface::{Color, Drawable, Framebuffer, Rect};
 
 /// Glyph width in pixels at scale `1`.
@@ -469,27 +470,19 @@ impl Drawable for FilledDisc {
         if self.radius == 0 || self.color.alpha() == 0 {
             return;
         }
-        let x0 = self.cx.saturating_sub(self.radius);
-        let y0 = self.cy.saturating_sub(self.radius);
-        let x1 = self
-            .cx
-            .saturating_add(self.radius)
-            .min(fb.width().saturating_sub(1));
-        let y1 = self
-            .cy
-            .saturating_add(self.radius)
-            .min(fb.height().saturating_sub(1));
-        let r_sq = self.radius.saturating_mul(self.radius);
-
-        for py in y0..=y1 {
-            let dy = py.abs_diff(self.cy);
-            for px in x0..=x1 {
-                let dx = px.abs_diff(self.cx);
-                if dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy)) <= r_sq {
-                    fb.blend_pixel(px, py, self.color);
-                }
-            }
-        }
+        let span = self.radius.saturating_add(1);
+        let x0 = self.cx.saturating_sub(span);
+        let y0 = self.cy.saturating_sub(span);
+        let x1 = self.cx.saturating_add(span).saturating_add(1);
+        let y1 = self.cy.saturating_add(span).saturating_add(1);
+        let bounds = Rect::new(x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0));
+        let side = bounds.width().min(bounds.height()).max(1) as i64;
+        let cx_doubled = (x0 as i64) * 2 + (bounds.width() as i64);
+        let cy_doubled = (y0 as i64) * 2 + (bounds.height() as i64);
+        let disc_cx = (((self.cx as i64 * 2 + 1) - cx_doubled) * (SHAPE_UNIT as i64) / side) as i32;
+        let disc_cy = (((self.cy as i64 * 2 + 1) - cy_doubled) * (SHAPE_UNIT as i64) / side) as i32;
+        let disc_r = ((self.radius as i64) * 2 * (SHAPE_UNIT as i64) / side) as i32;
+        AntiAliased::new(Disc::new(disc_cx, disc_cy, disc_r), bounds, self.color).draw(fb);
     }
 }
 

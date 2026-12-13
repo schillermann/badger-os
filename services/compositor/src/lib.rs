@@ -25,6 +25,7 @@
 pub mod font;
 pub mod layer;
 pub mod scene;
+pub mod shape;
 pub mod surface;
 pub mod theme;
 pub mod ui;
@@ -53,6 +54,10 @@ pub use scene::{
     SplitAwareNav, StackedTopBar, StageCardLayout, StageGeometry, StatusPillAction,
     StatusPillControls, StatusTelemetry, TaskRailControls, TopBarGeometry, TopBarLayout, UiFrame,
     VerticalDirection, VerticalStep, DEFAULT_RAIL_PEEK_MS, RESIZE_GRIP_SIZE,
+};
+pub use shape::{
+    AntiAliased, Capsule, Difference, Disc, Intersection, Ring, Rotated45, RoundedRectShape, Shape,
+    Stroke, Union, UpwardFan, SHAPE_UNIT,
 };
 pub use surface::{
     ClippedFramebuffer, Color, CountedFramebuffer, DirtyTrackedFramebuffer, Drawable,
