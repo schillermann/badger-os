@@ -1181,8 +1181,24 @@ impl<B: WebSearch> DesktopShell<B> {
                     &mut lines[start_row + 4],
                     format_args!(" Expression: {}", entry.detail()),
                 );
+                let eval_result = badger_calc::Expression::parse(entry.detail())
+                    .and_then(|expr| badger_calc::Evaluator::evaluate(&mut badger_calc::ParsedEvaluator::new(), &expr));
+                match eval_result {
+                    Ok(value) => {
+                        let _ = write_to_inline(
+                            &mut lines[start_row + 5],
+                            format_args!(" Result:     = {value}"),
+                        );
+                    }
+                    Err(fault) => {
+                        let _ = write_to_inline(
+                            &mut lines[start_row + 5],
+                            format_args!(" Status:     {fault}"),
+                        );
+                    }
+                }
                 let _ = write_to_inline(
-                    &mut lines[start_row + 6],
+                    &mut lines[start_row + 7],
                     format_args!(" Sandboxed Offline Calculator (Zero NetCap)"),
                 );
             }

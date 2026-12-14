@@ -22,7 +22,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-pub mod font;
+pub mod app;
+mod font;
 pub mod layer;
 pub mod scene;
 pub mod shape;
@@ -30,6 +31,10 @@ pub mod surface;
 pub mod theme;
 pub mod ui;
 
+pub use app::{
+    AppAuditEvent, AppAuditLog, AppHost, AppInput, AuditedAppHost, FakeAppHost, RingAppAuditLog,
+    VerifiedAppHost, DEFAULT_APP_AUDIT_CAP,
+};
 pub use font::{
     BitmapFont, DiagonalGradient, FilledDisc, ProgressDots, RoundedBox, RoundedOutline,
     GLYPH_ADVANCE, GLYPH_HEIGHT, GLYPH_WIDTH,
@@ -66,8 +71,9 @@ pub use surface::{
 pub use theme::{DesktopTheme, TextScale, ThemeMode, VisualPreferences};
 pub use ui::{
     AuditedUiTree, BoundedUiTree, CapabilityGatedUiTree, FakeMediaSurface, FakeUiTreeSource,
-    FrozenUiPage, FrozenUiTree, HeadedUiTree, MediaSurfaceSource, RingUiLog, SurfaceGrant,
-    UiAuditEvent, UiAuditSink, UiElement, UiFault, UiLayout, UiLimits, UiNode, UiRects, UiText,
+    FrozenUiPage, FrozenUiTree, HeadedUiTree, MediaSurfaceSource, ResponsiveSplitLayout, RingUiLog,
+    SurfaceGrant, UiAuditEvent, UiAuditSink, UiElement, UiFault, UiGeometry, UiLayout, UiLimits,
+    UiNode, UiRects, UiText,
     UiTree, UiTreeSource, WireUiTreeSource, MAX_UI_DEPTH, MAX_UI_NODES, MAX_UI_TEXT_BYTES,
     MAX_UI_WIRE_BYTES, UI_TREE_FORMAT_VERSION,
 };

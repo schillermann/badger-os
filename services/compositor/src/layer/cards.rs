@@ -10,7 +10,10 @@ use crate::font::{BitmapFont, FilledDisc, ProgressDots, RoundedBox, RoundedOutli
 use crate::scene::{DesktopLayoutMetrics, DesktopScene, NavFocus, RESIZE_GRIP_SIZE};
 use crate::surface::{ClippedFramebuffer, Color, Drawable, Framebuffer, Rect};
 use crate::theme::DesktopTheme;
-use crate::ui::{MediaSurfaceSource, UiFault, UiLayout, UiNode, UiTree, UI_TABLE_ROW_HEIGHT};
+use crate::ui::{
+    MediaSurfaceSource, ResponsiveSplitLayout, UiFault, UiGeometry, UiLayout, UiNode, UiTree,
+    UI_BODY_PADDING, UI_TABLE_ROW_HEIGHT,
+};
 
 /// Height of the compositor-owned card header (title chrome).
 const CARD_HEADER_HEIGHT: u32 = 30;
@@ -426,21 +429,33 @@ impl<'s> CardBody<'s> {
     #[must_use]
     pub fn rect(&self) -> Option<Rect> {
         let frame = self.scene.ui_frame()?;
-        let stage = self.metrics.stage();
-        let card = match self.scene.workspace().layout() {
-            WorkspaceLayout::SingleFocus(id) | WorkspaceLayout::Fullscreen(id)
-                if id == frame.task() =>
-            {
+        Self::for_task(
+            self.scene.workspace(),
+            self.metrics,
+            self.scene.theme().text_scale,
+            frame.task(),
+        )
+    }
+
+    /// Body rectangle of `task_id` inside the current workspace layout, or `None` when not visible.
+    #[must_use]
+    pub fn for_task(
+        workspace: &badger_workspace::Workspace,
+        metrics: &DesktopLayoutMetrics,
+        text_scale: crate::theme::TextScale,
+        task_id: badger_workspace::TaskId,
+    ) -> Option<Rect> {
+        let stage = metrics.stage();
+        let card = match workspace.layout() {
+            WorkspaceLayout::SingleFocus(id) | WorkspaceLayout::Fullscreen(id) if id == task_id => {
                 stage.primary_card()
             }
-            WorkspaceLayout::Split { left, .. } if left == frame.task() => stage.primary_card(),
-            WorkspaceLayout::Split { right, .. } if right == frame.task() => {
-                stage.split_right_card()?
-            }
+            WorkspaceLayout::Split { left, .. } if left == task_id => stage.primary_card(),
+            WorkspaceLayout::Split { right, .. } if right == task_id => stage.split_right_card()?,
             _ => return None,
         };
         let header_h = CARD_HEADER_HEIGHT.min(card.height());
-        let side_inset = self.scene.theme().text_scale.focus_ring_width();
+        let side_inset = text_scale.focus_ring_width();
         let bottom_inset = CARD_BODY_BOTTOM_INSET.max(side_inset);
         let body = Rect::new(
             card.x().saturating_add(side_inset),
@@ -482,7 +497,19 @@ impl Drawable for UiTreeCanvas<'_> {
     fn draw<F: Framebuffer>(&self, fb: &mut F) {
         let scale = self.theme.text_scale.glyph_scale();
         let head_scale = self.theme.text_scale.heading_scale();
-        let rects = UiLayout::with_scale(self.tree, self.body, self.theme.text_scale).rects();
+        let base_layout = UiLayout::with_scale(self.tree, self.body, self.theme.text_scale);
+        let layout = ResponsiveSplitLayout::new(
+            base_layout,
+            self.tree,
+            self.body,
+            self.theme.text_scale,
+        );
+        let rects = layout.rects();
+        if let Some(div_x) = layout.split_divider_x() {
+            let div_y = self.body.y().saturating_add(UI_BODY_PADDING);
+            let div_h = self.body.height().saturating_sub(UI_BODY_PADDING * 2);
+            fb.fill_rect(Rect::new(div_x, div_y, 1, div_h), self.theme.border_soft);
+        }
         let font = BitmapFont::new();
         for (i, element) in self.tree.elements().enumerate() {
             let Some(r) = rects.get(i) else {
@@ -559,17 +586,47 @@ impl Drawable for UiTreeCanvas<'_> {
                         );
                     }
                 },
-                UiNode::Action { label, .. } => {
-                    RoundedBox::new(r, 6, self.theme.accent_soft).draw(fb);
-                    font.draw_text(
-                        fb,
-                        r.x().saturating_add(8),
-                        r.y().saturating_add(7),
-                        label.as_str(),
-                        self.theme.accent,
-                        scale,
-                    );
-                }
+                UiNode::Action { label, .. } => match parent {
+                    Some(UiNode::ActionGrid { .. }) => {
+                        let text = label.as_str();
+                        let (fill, outline, fg) = if text == "=" {
+                            (self.theme.accent, self.theme.accent, self.theme.card_bg)
+                        } else if matches!(
+                            text,
+                            "/" | "*" | "-" | "+" | "^" | "%" | "C" | "(" | ")" | "<"
+                        ) {
+                            (
+                                self.theme.accent_soft,
+                                self.theme.border_soft,
+                                self.theme.accent,
+                            )
+                        } else {
+                            (
+                                self.theme.card_subtle_bg,
+                                self.theme.border_soft,
+                                self.theme.text,
+                            )
+                        };
+                        RoundedBox::new(r, 6, fill).draw(fb);
+                        RoundedOutline::new(r, 6, outline).draw(fb);
+                        let tw = font.measure_width(text, scale);
+                        let th = crate::font::GLYPH_HEIGHT.saturating_mul(scale);
+                        let tx = r.x().saturating_add(r.width().saturating_sub(tw) / 2);
+                        let ty = r.y().saturating_add(r.height().saturating_sub(th) / 2);
+                        font.draw_text(fb, tx, ty, text, fg, scale);
+                    }
+                    _ => {
+                        RoundedBox::new(r, 6, self.theme.accent_soft).draw(fb);
+                        font.draw_text(
+                            fb,
+                            r.x().saturating_add(8),
+                            r.y().saturating_add(7),
+                            label.as_str(),
+                            self.theme.accent,
+                            scale,
+                        );
+                    }
+                },
                 UiNode::Input { placeholder, .. } => {
                     RoundedBox::new(r, 6, self.theme.card_subtle_bg).draw(fb);
                     RoundedOutline::new(r, 6, self.theme.border_soft).draw(fb);
@@ -609,6 +666,7 @@ impl Drawable for UiTreeCanvas<'_> {
                     fb.fill_rect(header_band, self.theme.card_chrome_bg);
                     RoundedOutline::new(r, 4, self.theme.border_soft).draw(fb);
                 }
+                UiNode::ActionGrid { .. } => {}
                 UiNode::MediaSurface { surface_id, .. } => {
                     let mut region = ClippedFramebuffer::new(&mut *fb, r);
                     match self.media {
@@ -707,16 +765,19 @@ impl<L: RenderLayer> RenderLayer for UiTreeLayer<L> {
         fb: &mut F,
     ) {
         self.origin.paint(scene, metrics, fb);
-        let (Some(frame), Some(body)) = (scene.ui_frame(), CardBody::new(scene, metrics).rect())
-        else {
-            return;
-        };
         let theme = scene.theme();
-        let mut clipped = ClippedFramebuffer::new(fb, body);
-        clipped.fill_rect(body, theme.card_bg);
-        match frame.content() {
-            Ok(tree) => UiTreeCanvas::new(tree, body, frame.media(), theme).draw(&mut clipped),
-            Err(fault) => UiRejectionNotice::new(body, fault, theme).draw(&mut clipped),
+        for frame in scene.ui_frames().into_iter().flatten() {
+            let Some(body) =
+                CardBody::for_task(scene.workspace(), metrics, theme.text_scale, frame.task())
+            else {
+                continue;
+            };
+            let mut clipped = ClippedFramebuffer::new(&mut *fb, body);
+            clipped.fill_rect(body, theme.card_bg);
+            match frame.content() {
+                Ok(tree) => UiTreeCanvas::new(tree, body, frame.media(), theme).draw(&mut clipped),
+                Err(fault) => UiRejectionNotice::new(body, fault, theme).draw(&mut clipped),
+            }
         }
     }
 }

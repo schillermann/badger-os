@@ -8,6 +8,7 @@ license = "MIT"
 [features]
 default = ["profile-desktop"]
 profile-desktop = [
+    "dep:badger-calc",
     "dep:badger-compositor",
     "dep:badger-intent",
     "dep:badger-privacy",
@@ -26,6 +27,7 @@ profile-headless = [
 
 [dependencies]
 badger-abi = { path = "../../../abi" }
+badger-calc = { path = "../../../apps/calc", optional = true }
 badger-compositor = { path = "../../../services/compositor", optional = true }
 badger-core = { path = "../../core" }
 badger-dma = { path = "../../../dma" }

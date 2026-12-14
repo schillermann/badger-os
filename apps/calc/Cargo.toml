@@ -1,0 +1,9 @@
+[package]
+name = "badger-calc"
+version = "0.1.0"
+edition = "2021"
+description = "Mode-free, exact-decimal, declarative-UI calculator app for Badger OS in Elegant Objects style"
+license = "MIT"
+
+[dependencies]
+badger-compositor = { path = "../../services/compositor" }

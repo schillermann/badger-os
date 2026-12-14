@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "abi",
+    "apps/calc",
     "apps/demo-calc",
     "apps/demo-echo",
     "apps/desktop-shell",
@@ -35,6 +36,7 @@ members = [
 ]
 default-members = [
     "abi",
+    "apps/calc",
     "apps/desktop-shell",
     "apps/shell",
     "dma",

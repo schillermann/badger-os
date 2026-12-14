@@ -504,6 +504,7 @@ const SAFE_NO_STD_CRATES: &[&str] = &[
     "services/intent",
     "services/workspace",
     "services/loader",
+    "apps/calc",
     "apps/shell",
 ];
 

@@ -103,11 +103,11 @@ impl IntentKind {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::SpreadsheetCreate => "Create new spreadsheet (Neue Tabelle)",
-            Self::NoteCreate => "Create new note / document (Neue Notiz)",
-            Self::CalculatorOpen => "Open calculator (Rechner)",
-            Self::SystemSettings => "Open system settings (Einstellungen)",
-            Self::WebSearch => "Search the web (Im Internet suchen)",
+            Self::SpreadsheetCreate => "Create new spreadsheet",
+            Self::NoteCreate => "Create new note / document",
+            Self::CalculatorOpen => "Open calculator",
+            Self::SystemSettings => "Open system settings",
+            Self::WebSearch => "Search the web",
         }
     }
 

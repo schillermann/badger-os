@@ -62,6 +62,7 @@ const TAG_PROGRESS: u8 = 5;
 const TAG_LIST: u8 = 6;
 const TAG_TABLE: u8 = 7;
 const TAG_MEDIA: u8 = 8;
+const TAG_ACTION_GRID: u8 = 9;
 
 /// Typed failure produced while building, decoding, bounding, or gating a [`UiTree`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -232,6 +233,8 @@ pub enum UiNode {
     List(UiText),
     /// Container whose [`UiNode::Text`] children fill a row-major grid of `columns`.
     Table { columns: u8 },
+    /// Container whose [`UiNode::Action`] children render as tactile, spaced buttons in `columns`.
+    ActionGrid { columns: u8 },
     /// Capability-gated isolated pixel region (`width × height` hint in pixels).
     MediaSurface {
         surface_id: u32,
@@ -275,7 +278,10 @@ impl UiNode {
     /// Whether this node may own children.
     #[must_use]
     pub const fn is_container(&self) -> bool {
-        matches!(self, Self::List(_) | Self::Table { .. })
+        matches!(
+            self,
+            Self::List(_) | Self::Table { .. } | Self::ActionGrid { .. }
+        )
     }
 
     /// Text carried by this node (empty for text-less nodes).
@@ -285,7 +291,10 @@ impl UiNode {
             Self::Heading(t) | Self::Text(t) | Self::List(t) => t.as_str(),
             Self::Action { label, .. } => label.as_str(),
             Self::Input { placeholder, .. } => placeholder.as_str(),
-            Self::Progress { .. } | Self::Table { .. } | Self::MediaSurface { .. } => "",
+            Self::Progress { .. }
+            | Self::Table { .. }
+            | Self::ActionGrid { .. }
+            | Self::MediaSurface { .. } => "",
         }
     }
 
@@ -298,6 +307,7 @@ impl UiNode {
             Self::Progress { .. } => TAG_PROGRESS,
             Self::List(_) => TAG_LIST,
             Self::Table { .. } => TAG_TABLE,
+            Self::ActionGrid { .. } => TAG_ACTION_GRID,
             Self::MediaSurface { .. } => TAG_MEDIA,
         }
     }
@@ -307,7 +317,7 @@ impl UiNode {
             Self::Action { action, .. } => (action, 0, 0),
             Self::Input { field, .. } => (field, 0, 0),
             Self::Progress { done, total } => (done, total, 0),
-            Self::Table { columns } => (columns as u16, 0, 0),
+            Self::Table { columns } | Self::ActionGrid { columns } => (columns as u16, 0, 0),
             Self::MediaSurface {
                 surface_id,
                 width,
@@ -320,7 +330,9 @@ impl UiNode {
     fn validate(&self) -> Result<(), UiFault> {
         let valid = match *self {
             Self::Progress { done, total } => total > 0 && done <= total,
-            Self::Table { columns } => columns > 0 && columns <= MAX_UI_TABLE_COLUMNS,
+            Self::Table { columns } | Self::ActionGrid { columns } => {
+                columns > 0 && columns <= MAX_UI_TABLE_COLUMNS
+            }
             Self::MediaSurface { width, height, .. } => width > 0 && height > 0,
             _ => true,
         };
@@ -352,12 +364,15 @@ impl UiNode {
             TAG_TABLE if p0 <= u16::from(u8::MAX) && p1 == 0 && p2 == 0 && textless => {
                 Self::Table { columns: p0 as u8 }
             }
+            TAG_ACTION_GRID if p0 <= u16::from(u8::MAX) && p1 == 0 && p2 == 0 && textless => {
+                Self::ActionGrid { columns: p0 as u8 }
+            }
             TAG_MEDIA if textless => Self::MediaSurface {
                 surface_id: p2,
                 width: p0,
                 height: p1,
             },
-            TAG_HEADING..=TAG_MEDIA => return Err(UiFault::InvalidPayload),
+            TAG_HEADING..=TAG_ACTION_GRID => return Err(UiFault::InvalidPayload),
             unknown => return Err(UiFault::UnknownTag(unknown)),
         };
         node.validate()?;
@@ -432,6 +447,11 @@ impl UiTree {
                 .container_at_tail(depth - 1)
                 .ok_or(UiFault::MalformedStructure)?;
             if matches!(parent, UiNode::Table { .. }) && !matches!(node, UiNode::Text(_)) {
+                return Err(UiFault::MalformedStructure);
+            }
+            if matches!(parent, UiNode::ActionGrid { .. })
+                && !matches!(node, UiNode::Action { .. })
+            {
                 return Err(UiFault::MalformedStructure);
             }
         }
@@ -781,10 +801,10 @@ impl UiLimits {
         }
     }
 
-    /// Default per-card compositor budget (24 nodes, depth 3, 512 text bytes).
+    /// Default per-card compositor budget (32 nodes, depth 3, 512 text bytes — always <= 4 KiB).
     #[must_use]
     pub const fn compositor_default() -> Self {
-        Self::new(24, 3, 512)
+        Self::new(MAX_UI_NODES, 3, 512)
     }
 
     /// Maximum element count.
@@ -1091,6 +1111,23 @@ pub const UI_ROW_GAP: u32 = 6;
 pub const UI_INDENT: u32 = 12;
 /// Height of one table row.
 pub const UI_TABLE_ROW_HEIGHT: u32 = 16;
+/// Gap in pixels between tactile buttons inside a [`UiNode::ActionGrid`].
+pub const UI_KEY_GAP: u32 = 6;
+/// Base height of a tactile button inside a [`UiNode::ActionGrid`].
+pub const UI_KEY_HEIGHT: u32 = 28;
+/// Maximum width of a tactile [`UiNode::ActionGrid`] so buttons stay compact instead of stretching.
+pub const UI_ACTION_GRID_MAX_WIDTH: u32 = 264;
+/// Minimum card body width at which [`ResponsiveSplitLayout`] switches from narrow stack to 2-column split.
+pub const UI_RESPONSIVE_SPLIT_MIN_WIDTH: u32 = 440;
+/// Horizontal gap between left primary pane and right secondary pane in [`ResponsiveSplitLayout`].
+pub const UI_SPLIT_COLUMN_GAP: u32 = 20;
+
+/// Small polymorphic layout contract computing per-element rectangles for a [`UiTree`].
+pub trait UiGeometry {
+    /// Computes deterministic, clipped per-element rectangles.
+    #[must_use]
+    fn rects(&self) -> UiRects;
+}
 
 #[derive(Clone, Copy)]
 struct OpenContainer {
@@ -1100,6 +1137,8 @@ struct OpenContainer {
     top: u32,
     x: u32,
     width: u32,
+    gap: u32,
+    row_height: u32,
 }
 
 /// Pure deterministic geometry of a [`UiTree`] inside a card body.
@@ -1135,6 +1174,9 @@ impl<'a> UiLayout<'a> {
         let table_row_h = GLYPH_HEIGHT
             .saturating_mul(scale)
             .saturating_add(UI_TABLE_ROW_HEIGHT.saturating_sub(GLYPH_HEIGHT));
+        let key_row_h = GLYPH_HEIGHT
+            .saturating_mul(scale)
+            .saturating_add(UI_KEY_HEIGHT.saturating_sub(GLYPH_HEIGHT));
         let mut rects = [Rect::new(0, 0, 0, 0); MAX_UI_NODES];
         let mut stack: [Option<OpenContainer>; MAX_UI_DEPTH as usize + 1] =
             [None; MAX_UI_DEPTH as usize + 1];
@@ -1150,25 +1192,31 @@ impl<'a> UiLayout<'a> {
             while depth_open > depth {
                 depth_open -= 1;
                 if let Some(open) = stack[depth_open].take() {
-                    cursor = close_container(&mut rects, open, cursor, table_row_h);
+                    cursor = close_container(&mut rects, open, cursor);
                 }
             }
 
             if let Some(parent) = depth.checked_sub(1).and_then(|d| stack[d].as_mut()) {
-                if let (Some(cell_w), Some(row), Some(col)) = (
-                    parent.width.checked_div(parent.columns),
-                    parent.children.checked_div(parent.columns),
-                    parent.children.checked_rem(parent.columns),
-                ) {
-                    rects[i] = Rect::new(
-                        parent.x.saturating_add(col * cell_w),
-                        parent.top.saturating_add(row * table_row_h),
-                        cell_w,
-                        table_row_h,
-                    )
-                    .intersect(body);
-                    parent.children += 1;
-                    continue;
+                if parent.columns > 0 {
+                    let total_gaps = parent.gap.saturating_mul(parent.columns.saturating_sub(1));
+                    let avail_w = parent.width.saturating_sub(total_gaps);
+                    if let (Some(cell_w), Some(row), Some(col)) = (
+                        avail_w.checked_div(parent.columns),
+                        parent.children.checked_div(parent.columns),
+                        parent.children.checked_rem(parent.columns),
+                    ) {
+                        let stride_x = cell_w.saturating_add(parent.gap);
+                        let stride_y = parent.row_height.saturating_add(parent.gap);
+                        rects[i] = Rect::new(
+                            parent.x.saturating_add(col * stride_x),
+                            parent.top.saturating_add(row * stride_y),
+                            cell_w,
+                            parent.row_height,
+                        )
+                        .intersect(body);
+                        parent.children += 1;
+                        continue;
+                    }
                 }
                 parent.children += 1;
             }
@@ -1202,6 +1250,7 @@ impl<'a> UiLayout<'a> {
                     },
                 ),
                 UiNode::Table { .. } => (width, 0),
+                UiNode::ActionGrid { .. } => (width.min(UI_ACTION_GRID_MAX_WIDTH), 0),
                 UiNode::MediaSurface {
                     width: mw,
                     height: mh,
@@ -1214,10 +1263,16 @@ impl<'a> UiLayout<'a> {
             rects[i] = Rect::new(x, cursor, w, h).intersect(body);
 
             match node {
-                UiNode::List(_) | UiNode::Table { .. } => {
-                    let columns = match node {
-                        UiNode::Table { columns } => u32::from(columns),
-                        _ => 0,
+                UiNode::List(_) | UiNode::Table { .. } | UiNode::ActionGrid { .. } => {
+                    let (columns, gap, row_height, container_w) = match node {
+                        UiNode::Table { columns } => (u32::from(columns), 0, table_row_h, width),
+                        UiNode::ActionGrid { columns } => (
+                            u32::from(columns),
+                            UI_KEY_GAP,
+                            key_row_h,
+                            width.min(UI_ACTION_GRID_MAX_WIDTH),
+                        ),
+                        _ => (0, 0, table_row_h, width),
                     };
                     let top = cursor;
                     if h > 0 {
@@ -1229,7 +1284,9 @@ impl<'a> UiLayout<'a> {
                         children: 0,
                         top: if columns > 0 { cursor } else { top },
                         x,
-                        width,
+                        width: container_w,
+                        gap,
+                        row_height,
                     });
                     depth_open = depth + 1;
                 }
@@ -1242,7 +1299,7 @@ impl<'a> UiLayout<'a> {
         while depth_open > 0 {
             depth_open -= 1;
             if let Some(open) = stack[depth_open].take() {
-                cursor = close_container(&mut rects, open, cursor, table_row_h);
+                cursor = close_container(&mut rects, open, cursor);
             }
         }
         for rect in rects.iter_mut().take(tree.len()) {
@@ -1252,6 +1309,139 @@ impl<'a> UiLayout<'a> {
             rects,
             len: tree.len(),
         }
+    }
+}
+
+impl UiGeometry for UiLayout<'_> {
+    fn rects(&self) -> UiRects {
+        UiLayout::rects(self)
+    }
+}
+
+/// [`UiGeometry`] decorator adapting layout between narrow stacked cards (50/50 split) and wide
+/// 2-column cards (Single-Focus / Fullscreen) without apps ever inspecting pixel dimensions.
+///
+/// When `body.width() >= UI_RESPONSIVE_SPLIT_MIN_WIDTH` and the tree contains a root-level
+/// [`UiNode::ActionGrid`] followed by a trailing root-level [`UiNode::List`], the primary
+/// controls stay compact on the left while the trailing list (e.g. `RECENT`) moves into a
+/// dedicated right-hand column.
+#[derive(Clone, Copy, Debug)]
+pub struct ResponsiveSplitLayout<'a, L> {
+    origin: L,
+    tree: &'a UiTree,
+    body: Rect,
+    text_scale: TextScale,
+}
+
+impl<'a, L> ResponsiveSplitLayout<'a, L> {
+    /// Code-free primary constructor decorating `origin`.
+    #[must_use]
+    pub const fn new(origin: L, tree: &'a UiTree, body: Rect, text_scale: TextScale) -> Self {
+        Self {
+            origin,
+            tree,
+            body,
+            text_scale,
+        }
+    }
+
+    /// Finds the split boundary: index of a trailing root `List` when a root `ActionGrid`
+    /// precedes it and the card body is wide enough for two columns.
+    fn split_list_index(&self) -> Option<usize> {
+        if self.body.width() < UI_RESPONSIVE_SPLIT_MIN_WIDTH {
+            return None;
+        }
+        let mut saw_action_grid = false;
+        for (i, element) in self.tree.elements().enumerate() {
+            if element.depth() == 0 {
+                match element.node() {
+                    UiNode::ActionGrid { .. } => saw_action_grid = true,
+                    UiNode::List(_) if saw_action_grid => return Some(i),
+                    _ => {}
+                }
+            }
+        }
+        None
+    }
+
+    /// Width reserved for the left primary column when split mode is active.
+    fn left_column_width(&self) -> u32 {
+        let max_left = self
+            .body
+            .width()
+            .saturating_sub(UI_BODY_PADDING * 2 + UI_SPLIT_COLUMN_GAP)
+            / 2;
+        UI_ACTION_GRID_MAX_WIDTH.min(max_left).max(160)
+    }
+
+    /// X-coordinate of the subtle vertical divider when 2-column split mode is active.
+    #[must_use]
+    pub fn split_divider_x(&self) -> Option<u32> {
+        self.split_list_index()?;
+        let left_right = self
+            .body
+            .x()
+            .saturating_add(UI_BODY_PADDING)
+            .saturating_add(self.left_column_width());
+        Some(left_right.saturating_add(UI_SPLIT_COLUMN_GAP / 2))
+    }
+}
+
+impl<L: UiGeometry> UiGeometry for ResponsiveSplitLayout<'_, L> {
+    fn rects(&self) -> UiRects {
+        let Some(split_idx) = self.split_list_index() else {
+            return self.origin.rects();
+        };
+
+        let left_w = self.left_column_width();
+        let left_body = Rect::new(
+            self.body.x(),
+            self.body.y(),
+            left_w.saturating_add(UI_BODY_PADDING * 2),
+            self.body.height(),
+        )
+        .intersect(self.body);
+        let right_x = self
+            .body
+            .x()
+            .saturating_add(UI_BODY_PADDING)
+            .saturating_add(left_w)
+            .saturating_add(UI_SPLIT_COLUMN_GAP);
+        let right_w = self
+            .body
+            .right()
+            .saturating_sub(right_x)
+            .saturating_sub(UI_BODY_PADDING);
+
+        let mut rects = UiLayout::with_scale(self.tree, left_body, self.text_scale).rects();
+        let scale = self.text_scale.glyph_scale();
+        let row_h = GLYPH_HEIGHT.saturating_mul(scale).saturating_add(4);
+        let mut cursor = self.body.y().saturating_add(UI_BODY_PADDING);
+
+        for (i, slot) in rects
+            .rects
+            .iter_mut()
+            .enumerate()
+            .take(self.tree.len())
+            .skip(split_idx)
+        {
+            let Some(element) = self.tree.get(i) else {
+                continue;
+            };
+            let indent = UI_INDENT.saturating_mul(u32::from(element.depth()));
+            let x = right_x.saturating_add(indent);
+            let w = right_w.saturating_sub(indent);
+            let h = match element.node() {
+                UiNode::List(label) if label.is_empty() => 0,
+                UiNode::Action { .. } => GLYPH_HEIGHT.saturating_mul(scale).saturating_add(13),
+                _ => row_h,
+            };
+            *slot = Rect::new(x, cursor, w, h).intersect(self.body);
+            if h > 0 {
+                cursor = cursor.saturating_add(h + UI_ROW_GAP);
+            }
+        }
+        rects
     }
 }
 
@@ -1286,10 +1476,13 @@ fn close_container(
     rects: &mut [Rect; MAX_UI_NODES],
     open: OpenContainer,
     cursor: u32,
-    table_row_h: u32,
 ) -> u32 {
     if open.columns > 0 {
-        let height = open.children.div_ceil(open.columns) * table_row_h;
+        let rows = open.children.div_ceil(open.columns);
+        let gaps = open.gap.saturating_mul(rows.saturating_sub(1));
+        let height = rows
+            .saturating_mul(open.row_height)
+            .saturating_add(gaps);
         rects[open.index] = Rect::new(open.x, open.top, open.width, height);
         open.top.saturating_add(height).saturating_add(UI_ROW_GAP)
     } else {

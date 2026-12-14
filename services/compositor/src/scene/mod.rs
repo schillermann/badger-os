@@ -498,7 +498,7 @@ pub struct DesktopScene<'a> {
     intent: IntentOverlay<'a>,
     chrome: Chrome<'a>,
     theme: DesktopTheme,
-    ui: Option<UiFrame<'a>>,
+    ui: [Option<UiFrame<'a>>; 2],
 }
 
 impl<'a> DesktopScene<'a> {
@@ -516,15 +516,24 @@ impl<'a> DesktopScene<'a> {
             intent,
             chrome,
             theme,
-            ui,
+            ui: [ui, None],
         }
     }
 
-    /// Returns a copy attaching a task's declarative [`UiFrame`].
+    /// Returns a copy attaching a primary task's declarative [`UiFrame`].
     #[must_use]
     pub const fn with_ui(self, frame: UiFrame<'a>) -> Self {
         Self {
-            ui: Some(frame),
+            ui: [Some(frame), self.ui[1]],
+            ..self
+        }
+    }
+
+    /// Returns a copy attaching a second visible task's declarative [`UiFrame`] (for 2-slot split).
+    #[must_use]
+    pub const fn with_secondary_ui(self, frame: UiFrame<'a>) -> Self {
+        Self {
+            ui: [self.ui[0], Some(frame)],
             ..self
         }
     }
@@ -553,9 +562,15 @@ impl<'a> DesktopScene<'a> {
         self.theme
     }
 
-    /// Declarative UI bound to this frame, if any.
+    /// Primary declarative UI bound to this frame, if any.
     #[must_use]
     pub const fn ui_frame(&self) -> Option<UiFrame<'a>> {
+        self.ui[0]
+    }
+
+    /// All declarative UI frames bound to visible stage cards (up to 2 in 2-slot split).
+    #[must_use]
+    pub const fn ui_frames(&self) -> [Option<UiFrame<'a>>; 2] {
         self.ui
     }
 }
