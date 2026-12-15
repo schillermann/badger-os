@@ -498,12 +498,8 @@ impl Drawable for UiTreeCanvas<'_> {
         let scale = self.theme.text_scale.glyph_scale();
         let head_scale = self.theme.text_scale.heading_scale();
         let base_layout = UiLayout::with_scale(self.tree, self.body, self.theme.text_scale);
-        let layout = ResponsiveSplitLayout::new(
-            base_layout,
-            self.tree,
-            self.body,
-            self.theme.text_scale,
-        );
+        let layout =
+            ResponsiveSplitLayout::new(base_layout, self.tree, self.body, self.theme.text_scale);
         let rects = layout.rects();
         if let Some(div_x) = layout.split_divider_x() {
             let div_y = self.body.y().saturating_add(UI_BODY_PADDING);

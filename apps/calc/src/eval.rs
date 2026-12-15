@@ -384,10 +384,7 @@ impl<'a> ParserCursor<'a> {
     fn parse_literal(&mut self) -> Result<Decimal, CalcFault> {
         let start = self.pos;
         if self.bytes.get(start) == Some(&b'0')
-            && matches!(
-                self.bytes.get(start + 1),
-                Some(b'x' | b'X' | b'b' | b'B')
-            )
+            && matches!(self.bytes.get(start + 1), Some(b'x' | b'X' | b'b' | b'B'))
         {
             self.pos += 2;
             while let Some(b) = self.peek() {

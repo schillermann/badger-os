@@ -1181,8 +1181,12 @@ impl<B: WebSearch> DesktopShell<B> {
                     &mut lines[start_row + 4],
                     format_args!(" Expression: {}", entry.detail()),
                 );
-                let eval_result = badger_calc::Expression::parse(entry.detail())
-                    .and_then(|expr| badger_calc::Evaluator::evaluate(&mut badger_calc::ParsedEvaluator::new(), &expr));
+                let eval_result = badger_calc::Expression::parse(entry.detail()).and_then(|expr| {
+                    badger_calc::Evaluator::evaluate(
+                        &mut badger_calc::ParsedEvaluator::new(),
+                        &expr,
+                    )
+                });
                 match eval_result {
                     Ok(value) => {
                         let _ = write_to_inline(

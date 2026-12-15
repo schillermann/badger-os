@@ -70,7 +70,10 @@ mod tests {
     fn mode_free_hex_and_binary_literals_work_without_mode_switch() {
         assert_eq!(eval("0xFF + 1").unwrap(), Decimal::from_i64(256));
         assert_eq!(eval("0b1010 * 3").unwrap(), Decimal::from_i64(30));
-        assert_eq!(eval("0x10 + 0b0100 + 2.5").unwrap(), Decimal::parse("22.5").unwrap());
+        assert_eq!(
+            eval("0x10 + 0b0100 + 2.5").unwrap(),
+            Decimal::parse("22.5").unwrap()
+        );
     }
 
     #[test]
@@ -81,7 +84,10 @@ mod tests {
         assert_eq!(eval("(1 + 2").unwrap_err(), CalcFault::UnmatchedParen);
         assert_eq!(eval("1 + 2)").unwrap_err(), CalcFault::UnmatchedParen);
         assert_eq!(eval("2 ^ 0.5").unwrap_err(), CalcFault::NonIntegerExponent);
-        assert_eq!(eval("(((((((((((((((((1)))))))))))))))))").unwrap_err(), CalcFault::DepthExceeded);
+        assert_eq!(
+            eval("(((((((((((((((((1)))))))))))))))))").unwrap_err(),
+            CalcFault::DepthExceeded
+        );
         assert_eq!(
             Expression::parse("1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1")
                 .unwrap_err(),
@@ -120,10 +126,22 @@ mod tests {
         )
         .ui_tree()
         .unwrap();
-        assert_eq!(ok_tree.get(0).unwrap().node(), UiNode::heading("Calculator").unwrap());
-        assert_eq!(ok_tree.get(1).unwrap().node(), UiNode::input("42 * 13", 1).unwrap());
-        assert_eq!(ok_tree.get(2).unwrap().node(), UiNode::heading("= 546").unwrap());
-        assert_eq!(ok_tree.get(3).unwrap().node(), UiNode::ActionGrid { columns: 4 });
+        assert_eq!(
+            ok_tree.get(0).unwrap().node(),
+            UiNode::heading("Calculator").unwrap()
+        );
+        assert_eq!(
+            ok_tree.get(1).unwrap().node(),
+            UiNode::input("42 * 13", 1).unwrap()
+        );
+        assert_eq!(
+            ok_tree.get(2).unwrap().node(),
+            UiNode::heading("= 546").unwrap()
+        );
+        assert_eq!(
+            ok_tree.get(3).unwrap().node(),
+            UiNode::ActionGrid { columns: 4 }
+        );
         assert_eq!(ok_tree.media_count(), 0);
 
         let err_tree = CapabilityGatedUiTree::new(
@@ -192,7 +210,9 @@ mod tests {
             wide_body,
             TextScale::Standard,
         );
-        let div_x = wide.split_divider_x().expect("wide card enables split divider");
+        let div_x = wide
+            .split_divider_x()
+            .expect("wide card enables split divider");
         let wide_rects = wide.rects();
         assert!(wide_rects.get(grid_idx).unwrap().right() < div_x);
         assert!(wide_rects.get(recent_idx).unwrap().x() > div_x);
@@ -204,8 +224,12 @@ mod tests {
 
     #[test]
     fn calc_session_ui_tree_uses_injected_polymorphic_evaluator() {
-        let mut session = CalcSession::<_, 4>::seeded("1 + 1", FakeEvaluator::new(Ok(Decimal::from_i64(777))));
+        let mut session =
+            CalcSession::<_, 4>::seeded("1 + 1", FakeEvaluator::new(Ok(Decimal::from_i64(777))));
         let tree = session.ui_tree().unwrap();
-        assert_eq!(tree.get(1).unwrap().node(), UiNode::heading("= 777").unwrap());
+        assert_eq!(
+            tree.get(1).unwrap().node(),
+            UiNode::heading("= 777").unwrap()
+        );
     }
 }

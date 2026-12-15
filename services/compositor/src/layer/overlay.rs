@@ -5,7 +5,7 @@
 use super::cards::{FilledBox, SharpBordered};
 use super::RenderLayer;
 use crate::font::BitmapFont;
-use crate::scene::{DesktopLayoutMetrics, DesktopScene, NavFocus, PowerAction, PowerModalState};
+use crate::scene::{DesktopLayoutMetrics, DesktopScene, PowerAction, PowerModalState};
 use crate::surface::{ClippedFramebuffer, Color, Drawable, Framebuffer, Rect};
 use crate::theme::DesktopTheme;
 
@@ -76,8 +76,7 @@ impl<L: RenderLayer> RenderLayer for SearchBarLayer<L> {
         self.origin.paint(scene, metrics, fb);
         if let Some(bar) = metrics.search_bar() {
             let theme = scene.theme();
-            let active =
-                scene.chrome().nav_focus() == NavFocus::NavSearch || scene.intent().is_open();
+            let active = scene.is_search_active();
             let bg = if active { theme.card_bg } else { theme.pill_bg };
             let border = if active {
                 theme.accent
@@ -114,9 +113,7 @@ impl Drawable for IntentProposalsCard<'_> {
         let theme = self.scene.theme();
         let font = BitmapFont::new();
 
-        let active =
-            self.scene.chrome().nav_focus() == NavFocus::NavSearch || intent.is_open();
-        let border = if active {
+        let border = if self.scene.is_search_active() {
             theme.accent
         } else {
             theme.border_soft

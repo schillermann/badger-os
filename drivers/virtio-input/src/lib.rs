@@ -74,6 +74,8 @@ pub mod evdev {
     pub const KEY_RIGHTBRACE: u16 = 27;
     /// `KEY_ENTER`.
     pub const KEY_ENTER: u16 = 28;
+    /// `KEY_KPENTER` (numeric keypad Enter).
+    pub const KEY_KPENTER: u16 = 96;
     /// Left Control.
     pub const KEY_LEFTCTRL: u16 = 29;
     /// Home QWERTY row.
@@ -860,7 +862,7 @@ impl<R, K: Keymap> EvdevInputSource<R, K> {
         }
         match code {
             evdev::KEY_CAPSLOCK => Some(InputEvent::CapsLockToggle),
-            evdev::KEY_ENTER => Some(InputEvent::Enter),
+            evdev::KEY_ENTER | evdev::KEY_KPENTER => Some(InputEvent::Enter),
             evdev::KEY_ESC => Some(InputEvent::Escape),
             evdev::KEY_BACKSPACE => Some(InputEvent::Backspace),
             evdev::KEY_TAB => Some(InputEvent::Tab),

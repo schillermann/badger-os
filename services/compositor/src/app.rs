@@ -309,7 +309,8 @@ mod tests {
         let ok_tree = UiTree::empty()
             .with(0, UiNode::heading("Calc").unwrap())
             .unwrap();
-        let ok_host = VerifiedAppHost::declarative_default(FakeAppHost::new(Some(Ok(ok_tree)), true));
+        let ok_host =
+            VerifiedAppHost::declarative_default(FakeAppHost::new(Some(Ok(ok_tree)), true));
         assert_eq!(ok_host.ui_tree(TaskId::new(1)), Some(Ok(ok_tree)));
 
         let media_tree = UiTree::empty()
@@ -353,6 +354,9 @@ mod tests {
         host.despawn(id);
 
         assert_eq!(host.log().total(), 3);
-        assert_eq!(host.log().latest(), Some(AppAuditEvent::Despawned { task_id: id }));
+        assert_eq!(
+            host.log().latest(),
+            Some(AppAuditEvent::Despawned { task_id: id })
+        );
     }
 }

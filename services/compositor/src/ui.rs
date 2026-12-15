@@ -449,8 +449,7 @@ impl UiTree {
             if matches!(parent, UiNode::Table { .. }) && !matches!(node, UiNode::Text(_)) {
                 return Err(UiFault::MalformedStructure);
             }
-            if matches!(parent, UiNode::ActionGrid { .. })
-                && !matches!(node, UiNode::Action { .. })
+            if matches!(parent, UiNode::ActionGrid { .. }) && !matches!(node, UiNode::Action { .. })
             {
                 return Err(UiFault::MalformedStructure);
             }
@@ -1472,17 +1471,11 @@ impl UiRects {
     }
 }
 
-fn close_container(
-    rects: &mut [Rect; MAX_UI_NODES],
-    open: OpenContainer,
-    cursor: u32,
-) -> u32 {
+fn close_container(rects: &mut [Rect; MAX_UI_NODES], open: OpenContainer, cursor: u32) -> u32 {
     if open.columns > 0 {
         let rows = open.children.div_ceil(open.columns);
         let gaps = open.gap.saturating_mul(rows.saturating_sub(1));
-        let height = rows
-            .saturating_mul(open.row_height)
-            .saturating_add(gaps);
+        let height = rows.saturating_mul(open.row_height).saturating_add(gaps);
         rects[open.index] = Rect::new(open.x, open.top, open.width, height);
         open.top.saturating_add(height).saturating_add(UI_ROW_GAP)
     } else {

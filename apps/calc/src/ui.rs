@@ -136,12 +136,11 @@ impl<E: Evaluator> UiTreeSource for CalculatorUi<'_, E> {
         let display_expr = clipped(raw);
 
         let mut out_buf = [0u8; MAX_UI_TEXT_BYTES];
-        let output_node = match Expression::parse(raw)
-            .and_then(|expr| self.evaluator.evaluate(&expr))
-        {
-            Ok(value) => UiNode::heading(format_result(value, &mut out_buf))?,
-            Err(fault) => UiNode::text(clipped(fault.label()))?,
-        };
+        let output_node =
+            match Expression::parse(raw).and_then(|expr| self.evaluator.evaluate(&expr)) {
+                Ok(value) => UiNode::heading(format_result(value, &mut out_buf))?,
+                Err(fault) => UiNode::text(clipped(fault.label()))?,
+            };
 
         let mut tree = UiTree::empty()
             .with(0, UiNode::input(display_expr, 1)?)?
@@ -185,7 +184,8 @@ impl<S: UiTreeSource, const N: usize> UiTreeSource for RecentHistoryUi<'_, S, N>
         for offset in 0..count {
             if let Some(entry) = self.log.recent(offset) {
                 let mut line = [0u8; MAX_UI_TEXT_BYTES];
-                let text = format_history_line(entry.expression().as_str(), entry.outcome(), &mut line);
+                let text =
+                    format_history_line(entry.expression().as_str(), entry.outcome(), &mut line);
                 tree = tree.with(1, UiNode::text(text)?)?;
             }
         }

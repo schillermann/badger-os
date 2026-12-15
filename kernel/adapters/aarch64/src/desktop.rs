@@ -1241,11 +1241,7 @@ impl DesktopSession {
         }
     }
 
-    fn handle_app_input(
-        &mut self,
-        event: InputEvent,
-        metrics: &DesktopLayoutMetrics,
-    ) -> bool {
+    fn handle_app_input(&mut self, event: InputEvent, metrics: &DesktopLayoutMetrics) -> bool {
         if self.intent.is_open() || self.power.state().is_open() {
             return false;
         }
@@ -1856,7 +1852,11 @@ impl LiveDesktopDisplay {
         gpu: LiveGpu,
         resize_gate: Option<GicSpiGate>,
     ) -> Self {
-        Self::new(fb, RowDiffScanout::new(DirectScanout::new(gpu)), resize_gate)
+        Self::new(
+            fb,
+            RowDiffScanout::new(DirectScanout::new(gpu)),
+            resize_gate,
+        )
     }
 
     const fn gpu(&self) -> &LiveGpu {

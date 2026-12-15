@@ -17,7 +17,7 @@ use core::fmt;
 use core::sync::atomic::{fence, Ordering};
 
 use badger_compositor::Rect;
-use badger_dma::{CacheCoherency, DmaAddress, DmaDirection};
+use badger_dma::{CacheCoherency, DmaAddress, DmaDirection, CACHE_LINE_SIZE};
 use badger_virtio::{
     AddressMap, DescEntry, MmioRegisterBus, SplitVirtqueue, VirtioDeviceKind, VirtioFault,
     VirtioMmioTransport,
@@ -938,6 +938,42 @@ impl<'m, B: MmioRegisterBus, C: CacheCoherency, T: AddressMap> VirtioGpu<'m, B, 
     }
 }
 
+/// Immutable cache-line-aligned DMA span covering a dirty scanline band inside a backing buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AlignedDmaSpan {
+    phys: u64,
+    len: usize,
+}
+
+impl AlignedDmaSpan {
+    const fn from_parts(phys: u64, len: usize) -> Self {
+        Self { phys, len }
+    }
+
+    /// Computes the minimal 64-byte cache-line-aligned DMA range covering `dirty` inside a
+    /// cache-line-aligned `backing_phys` scanout buffer of `width` ARGB8888 pixels per row.
+    const fn for_dirty_rows(backing_phys: u64, width: u32, dirty: Rect) -> Self {
+        let mask = (CACHE_LINE_SIZE as u64) - 1;
+        let row_bytes = (width as usize) * 4;
+        let span_offset = (dirty.y() as u64) * (row_bytes as u64);
+        let span_len = (dirty.height() as usize) * row_bytes;
+        let aligned_offset = span_offset & !mask;
+        let lead = (span_offset - aligned_offset) as usize;
+        Self::from_parts(
+            backing_phys.wrapping_add(aligned_offset),
+            span_len.saturating_add(lead),
+        )
+    }
+
+    const fn phys(self) -> u64 {
+        self.phys
+    }
+
+    const fn len(self) -> usize {
+        self.len
+    }
+}
+
 impl<B: MmioRegisterBus, C: CacheCoherency, T: AddressMap> GpuDisplay for VirtioGpu<'_, B, C, T> {
     fn geometry(&self) -> DisplayGeometry {
         self.backing.geometry()
@@ -954,11 +990,8 @@ impl<B: MmioRegisterBus, C: CacheCoherency, T: AddressMap> GpuDisplay for Virtio
                 geometry: geom,
             });
         }
-        let row_bytes = (geom.width() as usize) * 4;
-        let span_offset = (dirty.y() as u64) * (row_bytes as u64);
-        let span_len = (dirty.height() as usize) * row_bytes;
-        self.channel
-            .prepare_scanout_dma(self.backing.phys().wrapping_add(span_offset), span_len)?;
+        let span = AlignedDmaSpan::for_dirty_rows(self.backing.phys(), geom.width(), dirty);
+        self.channel.prepare_scanout_dma(span.phys(), span.len())?;
 
         self.transfer_to_host_2d(dirty)?;
         self.resource_flush(dirty)
@@ -1670,9 +1703,8 @@ mod tests {
         let geom = DisplayGeometry::new(16, 12);
         let full = Rect::new(0, 0, 16, 12);
         let mut pixels = [0xFF10_2030_u32; 16 * 12];
-        let mut scanout = RowDiffScanout::<_, 16>::new(DirectScanout::new(FakeDisplay::<4>::new(
-            geom,
-        )));
+        let mut scanout =
+            RowDiffScanout::<_, 16>::new(DirectScanout::new(FakeDisplay::<4>::new(geom)));
 
         // 1. Initial frame flushes full dirty rect.
         assert_eq!(
@@ -1706,5 +1738,28 @@ mod tests {
             Some(full)
         );
         assert_eq!(scanout.inner().inner().recorded_count(), 3);
+    }
+
+    #[test]
+    fn aligned_dma_span_keeps_unaligned_row_offsets_cache_line_aligned() {
+        use badger_dma::CoherentCache;
+
+        // 1366 * 4 = 5464 bytes/row (not divisible by 64), y = 15 produces unaligned offset.
+        let backing_phys = 0x4000_0000_u64;
+        let dirty = Rect::new(0, 15, 1366, 40);
+        let span = AlignedDmaSpan::for_dirty_rows(backing_phys, 1366, dirty);
+        let raw_start = backing_phys + (15 * 1366 * 4);
+        let raw_end = raw_start + (40 * 1366 * 4);
+
+        assert_eq!(span.phys() % (CACHE_LINE_SIZE as u64), 0);
+        assert!(span.phys() <= raw_start);
+        assert!(span.phys() + (span.len() as u64) >= raw_end);
+        CoherentCache::new()
+            .prepare(
+                DmaAddress::new(span.phys()),
+                span.len(),
+                DmaDirection::ToDevice,
+            )
+            .expect("aligned DMA span must pass cache-line alignment verification");
     }
 }

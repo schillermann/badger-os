@@ -556,6 +556,12 @@ impl<'a> DesktopScene<'a> {
         self.chrome
     }
 
+    /// Returns `true` when the Central Intent Search surface is focused or its dropdown is open.
+    #[must_use]
+    pub const fn is_search_active(&self) -> bool {
+        matches!(self.chrome.nav_focus(), NavFocus::NavSearch) || self.intent.is_open()
+    }
+
     /// Active color palette (`Calm Light` or `Calm Dark`).
     #[must_use]
     pub const fn theme(&self) -> DesktopTheme {

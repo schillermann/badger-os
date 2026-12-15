@@ -212,9 +212,7 @@ impl Decimal {
         let r = self.scaled % rhs.scaled;
 
         let int_scaled = q.checked_mul(DECIMAL_SCALE).ok_or(CalcFault::Overflow)?;
-        let rem_scaled = r
-            .checked_mul(DECIMAL_SCALE)
-            .ok_or(CalcFault::Overflow)?;
+        let rem_scaled = r.checked_mul(DECIMAL_SCALE).ok_or(CalcFault::Overflow)?;
         let mut frac_q = rem_scaled / rhs.scaled;
         let frac_r = rem_scaled % rhs.scaled;
         if let Some(double_r) = frac_r.checked_abs().and_then(|v| v.checked_mul(2)) {
