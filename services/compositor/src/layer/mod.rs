@@ -662,4 +662,37 @@ mod tests {
         let hash_acc = PixelChecksum::new(&buf_acc).value();
         assert_ne!(hash_std, hash_acc);
     }
+
+    #[test]
+    fn intent_proposals_panel_is_sharp_cornered_and_docked_beneath_search_bar() {
+        let ws = Workspace::new();
+        let telemetry = StatusTelemetry::new("10:00", "WED 09 DEC", true, 100);
+        let proposals = Intents::new().resolve("rechner");
+        let theme = DesktopTheme::calm_light();
+        let scene = DesktopScene::new(
+            &ws,
+            IntentOverlay::new(proposals, "rechner", SearchVisibility::Open, 0),
+            Chrome::basic(NavFocus::NavSearch, telemetry),
+            theme,
+            None,
+        );
+        let mut buf = [0u32; 640 * 360];
+        let mut fb = SliceFramebuffer::new(&mut buf, 640, 360).unwrap();
+        let report = DesktopCompositor::new().render(&scene, &mut fb);
+
+        let bar = report.metrics().search_bar().expect("search bar visible");
+        let panel = report.metrics().overlays().intent_panel();
+        assert_eq!(panel.x(), bar.x());
+        assert_eq!(panel.width(), bar.width());
+        assert_eq!(panel.y(), bar.bottom() - 1);
+
+        // Sharp-cornered border paints exact outer corner pixels with accent color.
+        assert_eq!(fb.get_pixel(panel.x(), panel.y()), theme.accent);
+        assert_eq!(fb.get_pixel(panel.right() - 1, panel.y()), theme.accent);
+        assert_eq!(fb.get_pixel(panel.x(), panel.bottom() - 1), theme.accent);
+        assert_eq!(
+            fb.get_pixel(panel.right() - 1, panel.bottom() - 1),
+            theme.accent
+        );
+    }
 }

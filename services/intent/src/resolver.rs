@@ -6,6 +6,7 @@
 //! - [`OfflineOnlyLookup`]: enforces strict air-gapped operation by stripping
 //!   [`IntentKind::WebSearch`] proposals.
 
+use core::cell::Cell;
 use core::fmt::{self, Write as _};
 
 use badger_storage::{
@@ -1080,6 +1081,86 @@ impl<R: IntentLookup> IntentLookup for QuickActionLookup<R> {
     }
 }
 
+/// Maximum UTF-8 byte length of a query cached by [`StickyIntentLookup`].
+pub const MAX_STICKY_QUERY_BYTES: usize = 64;
+
+/// Immutable cached `(query, proposals)` snapshot held inside [`StickyIntentLookup`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StickyEntry {
+    query: FixedStr<MAX_STICKY_QUERY_BYTES>,
+    proposals: ProposalList,
+}
+
+impl StickyEntry {
+    const fn new(query: FixedStr<MAX_STICKY_QUERY_BYTES>, proposals: ProposalList) -> Self {
+        Self { query, proposals }
+    }
+
+    fn matches(&self, query: &str) -> bool {
+        self.query.as_str() == query
+    }
+
+    const fn proposals(self) -> ProposalList {
+        self.proposals
+    }
+}
+
+/// Elegant Objects `Sticky` [`IntentLookup`] decorator memoizing the most recent resolved
+/// [`ProposalList`] for identical queries so repeated navigation/render frames avoid redundant
+/// probabilistic scoring.
+#[derive(Debug)]
+pub struct StickyIntentLookup<R> {
+    origin: R,
+    cached: Cell<Option<StickyEntry>>,
+}
+
+impl<R> StickyIntentLookup<R> {
+    /// Code-free primary constructor wrapping `origin`.
+    #[must_use]
+    pub const fn new(origin: R) -> Self {
+        Self {
+            origin,
+            cached: Cell::new(None),
+        }
+    }
+
+    /// Drops the sticky cached result (e.g. after updating learned user weights).
+    pub fn invalidate(&self) {
+        self.cached.set(None);
+    }
+
+    /// Read-only access to the wrapped resolver.
+    #[must_use]
+    pub const fn inner(&self) -> &R {
+        &self.origin
+    }
+
+    /// Mutable access to the wrapped resolver, automatically invalidating any cached result.
+    pub fn inner_mut(&mut self) -> &mut R {
+        self.cached.set(None);
+        &mut self.origin
+    }
+}
+
+impl<R: IntentLookup> IntentLookup for StickyIntentLookup<R> {
+    fn resolve(&self, query: &str) -> ProposalList {
+        if query.len() > MAX_STICKY_QUERY_BYTES {
+            return self.origin.resolve(query);
+        }
+        if let Some(entry) = self.cached.get() {
+            if entry.matches(query) {
+                return entry.proposals();
+            }
+        }
+        let proposals = self.origin.resolve(query);
+        self.cached.set(Some(StickyEntry::new(
+            FixedStr::from_str_truncating(query),
+            proposals,
+        )));
+        proposals
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1207,5 +1288,48 @@ mod tests {
             by_typo.top().unwrap().action(),
             ResolvedAction::OpenContent { hash, kind: ContentKind::Project, .. } if hash == repo_hash
         ));
+    }
+
+    #[test]
+    fn sticky_intent_lookup_memoizes_identical_queries_and_recomputes_on_change() {
+        struct CountingLookup<R> {
+            origin: R,
+            calls: Cell<usize>,
+        }
+
+        impl<R> CountingLookup<R> {
+            const fn new(origin: R) -> Self {
+                Self {
+                    origin,
+                    calls: Cell::new(0),
+                }
+            }
+
+            fn calls(&self) -> usize {
+                self.calls.get()
+            }
+        }
+
+        impl<R: IntentLookup> IntentLookup for CountingLookup<R> {
+            fn resolve(&self, query: &str) -> ProposalList {
+                self.calls.set(self.calls.get().saturating_add(1));
+                self.origin.resolve(query)
+            }
+        }
+
+        let sticky = StickyIntentLookup::new(CountingLookup::new(Intents::new()));
+        let first = sticky.resolve("rechner");
+        let second = sticky.resolve("rechner");
+        assert_eq!(first, second);
+        assert_eq!(sticky.inner().calls(), 1);
+
+        let changed = sticky.resolve("tabelle");
+        assert_ne!(first, changed);
+        assert_eq!(sticky.inner().calls(), 2);
+
+        sticky.invalidate();
+        let after_invalidation = sticky.resolve("tabelle");
+        assert_eq!(changed, after_invalidation);
+        assert_eq!(sticky.inner().calls(), 3);
     }
 }

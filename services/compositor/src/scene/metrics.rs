@@ -774,9 +774,8 @@ impl DesktopLayoutMetrics {
             SizedStageLayout::new(SlotStageLayout::new()).resolve(content, workspace);
 
         let search_bar = top_bar.search_bar();
-        let intent_y = search_bar.bottom().saturating_add(4);
-        let intent_h = 124u32.min(height.saturating_sub(intent_y.saturating_add(bottom_pad)));
-        let intent_panel = Rect::new(search_bar.x(), intent_y, search_bar.width(), intent_h);
+        let intent_panel =
+            DockedBelow::new(search_bar, 124, height.saturating_sub(bottom_pad)).rect();
 
         Self::new(
             screen,
@@ -784,5 +783,35 @@ impl DesktopLayoutMetrics {
             Some(top_bar),
             OverlayGeometry::new(intent_panel, power_modal, command_bar),
         )
+    }
+}
+
+/// Immutable geometry value object docking a sharp-cornered panel seamlessly beneath an anchor
+/// bar, sharing a 1 px border seam so adjacent outlines never double up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DockedBelow {
+    anchor: Rect,
+    preferred_height: u32,
+    max_bottom: u32,
+}
+
+impl DockedBelow {
+    const fn new(anchor: Rect, preferred_height: u32, max_bottom: u32) -> Self {
+        Self {
+            anchor,
+            preferred_height,
+            max_bottom,
+        }
+    }
+
+    const fn rect(self) -> Rect {
+        let top = self.anchor.bottom().saturating_sub(1);
+        let available = self.max_bottom.saturating_sub(top);
+        let height = if self.preferred_height < available {
+            self.preferred_height
+        } else {
+            available
+        };
+        Rect::new(self.anchor.x(), top, self.anchor.width(), height)
     }
 }

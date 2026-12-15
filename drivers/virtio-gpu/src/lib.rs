@@ -1297,6 +1297,203 @@ impl<const N: usize> GpuDisplay for FakeDisplay<N> {
     }
 }
 
+/// Minimal 1-method contract flushing an ARGB8888 pixel buffer's dirty region onto a display.
+pub trait PixelScanout {
+    /// Flushes `dirty` from `pixels` (`geometry.width() * geometry.height()` ARGB8888 words) and
+    /// returns the minimal rectangle actually transferred to hardware (`None` when skipped).
+    fn present_pixels(
+        &mut self,
+        pixels: &[u32],
+        geometry: DisplayGeometry,
+        dirty: Rect,
+    ) -> Result<Option<Rect>, GpuFault>;
+}
+
+/// [`PixelScanout`] adapter forwarding every non-empty dirty rectangle straight to a [`GpuDisplay`].
+pub struct DirectScanout<D> {
+    origin: D,
+}
+
+impl<D> DirectScanout<D> {
+    /// Code-free primary constructor wrapping `origin`.
+    #[must_use]
+    pub const fn new(origin: D) -> Self {
+        Self { origin }
+    }
+
+    /// Borrows the wrapped [`GpuDisplay`].
+    #[must_use]
+    pub const fn inner(&self) -> &D {
+        &self.origin
+    }
+
+    /// Mutably borrows the wrapped [`GpuDisplay`].
+    pub fn inner_mut(&mut self) -> &mut D {
+        &mut self.origin
+    }
+
+    /// Releases the wrapped [`GpuDisplay`].
+    #[must_use]
+    pub fn into_inner(self) -> D {
+        self.origin
+    }
+}
+
+impl<D: GpuDisplay> PixelScanout for DirectScanout<D> {
+    fn present_pixels(
+        &mut self,
+        _pixels: &[u32],
+        _geometry: DisplayGeometry,
+        dirty: Rect,
+    ) -> Result<Option<Rect>, GpuFault> {
+        if dirty.is_empty() {
+            return Ok(None);
+        }
+        self.origin.flush_rect(dirty)?;
+        Ok(Some(dirty))
+    }
+}
+
+/// Immutable fast 64-bit FNV-1a digest over one ARGB8888 scanline (processes two pixels per step).
+#[derive(Clone, Copy)]
+struct RowDigest<'a> {
+    row: &'a [u32],
+}
+
+impl<'a> RowDigest<'a> {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+
+    const fn new(row: &'a [u32]) -> Self {
+        Self { row }
+    }
+
+    fn value(self) -> u64 {
+        let mut acc = Self::OFFSET_BASIS;
+        let (pairs, remainder) = self.row.as_chunks::<2>();
+        for &[first, second] in pairs {
+            let word = u64::from(first) | (u64::from(second) << 32);
+            acc = (acc ^ word).wrapping_mul(Self::PRIME);
+        }
+        if let Some(&tail) = remainder.first() {
+            acc = (acc ^ u64::from(tail)).wrapping_mul(Self::PRIME);
+        }
+        acc
+    }
+}
+
+/// Scene-blind Elegant Objects [`PixelScanout`] decorator tracking per-row pixel digests so only
+/// the minimal vertically changed band is transferred to hardware (`Ok(None)` when identical).
+pub struct RowDiffScanout<S, const MAX_ROWS: usize> {
+    origin: S,
+    row_hashes: [u64; MAX_ROWS],
+    last_geometry: Option<DisplayGeometry>,
+}
+
+impl<S, const MAX_ROWS: usize> RowDiffScanout<S, MAX_ROWS> {
+    /// Code-free primary constructor wrapping `origin`.
+    #[must_use]
+    pub const fn new(origin: S) -> Self {
+        Self {
+            origin,
+            row_hashes: [0; MAX_ROWS],
+            last_geometry: None,
+        }
+    }
+
+    /// Forces the next presentation to re-sync all row digests and flush the full dirty region.
+    pub fn invalidate(&mut self) {
+        self.last_geometry = None;
+    }
+
+    /// Borrows the wrapped [`PixelScanout`].
+    #[must_use]
+    pub const fn inner(&self) -> &S {
+        &self.origin
+    }
+
+    /// Mutably borrows the wrapped [`PixelScanout`].
+    pub fn inner_mut(&mut self) -> &mut S {
+        &mut self.origin
+    }
+
+    /// Releases the wrapped [`PixelScanout`].
+    #[must_use]
+    pub fn into_inner(self) -> S {
+        self.origin
+    }
+}
+
+impl<S: PixelScanout, const MAX_ROWS: usize> PixelScanout for RowDiffScanout<S, MAX_ROWS> {
+    fn present_pixels(
+        &mut self,
+        pixels: &[u32],
+        geometry: DisplayGeometry,
+        dirty: Rect,
+    ) -> Result<Option<Rect>, GpuFault> {
+        let Some(clipped) = geometry.clip(dirty) else {
+            return Ok(None);
+        };
+        let width = geometry.width() as usize;
+        let height = geometry.height() as usize;
+        let expected = width.saturating_mul(height);
+        if height > MAX_ROWS || pixels.len() < expected {
+            self.last_geometry = None;
+            return self.origin.present_pixels(pixels, geometry, clipped);
+        }
+
+        if self.last_geometry != Some(geometry) {
+            let outcome = self.origin.present_pixels(pixels, geometry, clipped)?;
+            for (y, slot) in self.row_hashes.iter_mut().take(height).enumerate() {
+                let start = y * width;
+                *slot = RowDigest::new(&pixels[start..start + width]).value();
+            }
+            self.last_geometry = Some(geometry);
+            return Ok(outcome);
+        }
+
+        let mut min_y: Option<u32> = None;
+        let mut max_y: u32 = 0;
+        let y_start = clipped.y() as usize;
+        let y_end = clipped.bottom() as usize;
+        for (y, slot) in self
+            .row_hashes
+            .iter_mut()
+            .enumerate()
+            .take(y_end)
+            .skip(y_start)
+        {
+            let start = y * width;
+            let digest = RowDigest::new(&pixels[start..start + width]).value();
+            if *slot != digest {
+                *slot = digest;
+                let y_u32 = y as u32;
+                if min_y.is_none() {
+                    min_y = Some(y_u32);
+                }
+                max_y = y_u32;
+            }
+        }
+
+        let Some(top) = min_y else {
+            return Ok(None);
+        };
+        let band = Rect::new(
+            clipped.x(),
+            top,
+            clipped.width(),
+            max_y.saturating_sub(top).saturating_add(1),
+        );
+        match self.origin.present_pixels(pixels, geometry, band) {
+            Ok(flushed) => Ok(flushed),
+            Err(fault) => {
+                self.last_geometry = None;
+                Err(fault)
+            }
+        }
+    }
+}
+
 /// Encapsulated little-endian wire writer over a command DMA buffer.
 struct WireOutput<'a> {
     buf: &'a mut [u8],
@@ -1466,5 +1663,48 @@ mod tests {
             policy.choose(Some(DisplayGeometry::new(1920, 1080)), 1920 * 1080),
             Ok(DisplayGeometry::new(1024, 768))
         );
+    }
+
+    #[test]
+    fn row_diff_scanout_flushes_only_changed_rows_and_skips_identical_frames() {
+        let geom = DisplayGeometry::new(16, 12);
+        let full = Rect::new(0, 0, 16, 12);
+        let mut pixels = [0xFF10_2030_u32; 16 * 12];
+        let mut scanout = RowDiffScanout::<_, 16>::new(DirectScanout::new(FakeDisplay::<4>::new(
+            geom,
+        )));
+
+        // 1. Initial frame flushes full dirty rect.
+        assert_eq!(
+            scanout.present_pixels(&pixels, geom, full).unwrap(),
+            Some(full)
+        );
+        assert_eq!(scanout.inner().inner().recorded_count(), 1);
+
+        // 2. Identical pixels skip hardware flush completely.
+        assert_eq!(scanout.present_pixels(&pixels, geom, full).unwrap(), None);
+        assert_eq!(scanout.inner().inner().recorded_count(), 1);
+
+        // 3. Mutating only rows 4..=6 flushes strictly that 3-row band.
+        for y in 4..=6 {
+            pixels[y * 16 + 3] = 0xFFFF_0000;
+        }
+        assert_eq!(
+            scanout.present_pixels(&pixels, geom, full).unwrap(),
+            Some(Rect::new(0, 4, 16, 3))
+        );
+        assert_eq!(scanout.inner().inner().recorded_count(), 2);
+        assert_eq!(
+            scanout.inner().inner().flushed(1),
+            Some(Rect::new(0, 4, 16, 3))
+        );
+
+        // 4. Invalidating forces a clean full flush on the next frame.
+        scanout.invalidate();
+        assert_eq!(
+            scanout.present_pixels(&pixels, geom, full).unwrap(),
+            Some(full)
+        );
+        assert_eq!(scanout.inner().inner().recorded_count(), 3);
     }
 }

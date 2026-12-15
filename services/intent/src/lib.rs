@@ -40,8 +40,8 @@ pub use profile_store::{
 pub use resolver::{
     ContentSearchLookup, IntentLookup, ManifestIntentEntry, ManifestLookup, OfflineOnlyLookup,
     OpenTaskLookup, OpenTaskRef, ProposalList, QuickAction, QuickActionLookup, RankedProposal,
-    ResolvedAction, DEFAULT_MAX_MANIFEST_ENTRIES, DEFAULT_MAX_OPEN_TASKS, MAX_ENTRY_SEEDS,
-    MAX_PROPOSAL_LABEL_BYTES, MAX_PROPOSAL_TITLE_BYTES,
+    ResolvedAction, StickyIntentLookup, DEFAULT_MAX_MANIFEST_ENTRIES, DEFAULT_MAX_OPEN_TASKS,
+    MAX_ENTRY_SEEDS, MAX_PROPOSAL_LABEL_BYTES, MAX_PROPOSAL_TITLE_BYTES, MAX_STICKY_QUERY_BYTES,
 };
 pub use web::{FakeWebSearch, FixedStr, WebResult, WebSearch, WebSearchResults, MAX_WEB_RESULTS};
 

@@ -27,7 +27,8 @@ use badger_core::{
 };
 use badger_dma::CoherentCache;
 use badger_intent::{
-    IntentKind, IntentLookup, Intents, OpenTaskLookup, OpenTaskRef, QuickAction, ResolvedAction,
+    IntentKind, IntentLookup, Intents, OpenTaskLookup, OpenTaskRef, ProposalList, QuickAction,
+    ResolvedAction, StickyIntentLookup,
 };
 use badger_privacy::{
     AuditedConsole, AuthFault, LockoutConsole, OperatorConsole, RingAuditLog, SecureAttentionKey,
@@ -36,8 +37,9 @@ use badger_privacy::{
 use badger_storage::{QuotaLimit, RealmId};
 use badger_virtio::{LinearOffsetMap, VirtioDeviceKind, VirtioMmioTransport};
 use badger_virtio_gpu::{
-    AuditedDisplay, ClippedDisplay, CountedDisplay, DisplayGeometry, GpuDisplay, GpuFault,
-    ResizableDisplay, RingGpuLog, VirtioGpu, VirtioGpuMemory,
+    AuditedDisplay, ClippedDisplay, CountedDisplay, DirectScanout, DisplayGeometry, GpuDisplay,
+    GpuFault, PixelScanout, ResizableDisplay, RingGpuLog, RowDiffScanout, VirtioGpu,
+    VirtioGpuMemory,
 };
 use badger_virtio_input::{
     evdev, AuditedInputSource, CountedInputSource, EvdevInputSource, FakeRawEventSource,
@@ -807,14 +809,15 @@ impl NavCursor {
     }
 }
 
-/// Encapsulated Central Intent Surface pairing the probabilistic `Intents` with `IntentBar`.
+/// Encapsulated Central Intent Surface pairing a [`StickyIntentLookup`]-decorated `Intents`
+/// engine with `IntentBar` so repeated navigation/render frames avoid redundant scoring.
 struct IntentSurface {
-    engine: Intents,
+    engine: StickyIntentLookup<Intents>,
     bar: IntentBar,
 }
 
 impl IntentSurface {
-    const fn new(engine: Intents, bar: IntentBar) -> Self {
+    const fn new(engine: StickyIntentLookup<Intents>, bar: IntentBar) -> Self {
         Self { engine, bar }
     }
 
@@ -871,8 +874,13 @@ impl IntentSurface {
     }
 
     fn overlay_state(&self, workspace: &Workspace) -> IntentOverlay<'_> {
+        let proposals = if self.bar.is_open() {
+            self.resolve(workspace)
+        } else {
+            ProposalList::empty()
+        };
         IntentOverlay::new(
-            self.resolve(workspace),
+            proposals,
             self.bar.as_str(),
             self.bar.visibility(),
             self.bar.selected(),
@@ -1200,7 +1208,7 @@ impl DesktopSession {
             workspace,
             VerifiedAppHost::declarative_default(LocalAppHost::standard()),
             NavCursor::new(focus, 0, rail_peek),
-            IntentSurface::new(Intents::new(), IntentBar::closed()),
+            IntentSurface::new(StickyIntentLookup::new(Intents::new()), IntentBar::closed()),
             PowerModal::closed(),
         )
     }
@@ -1817,29 +1825,42 @@ trait PixelSnapshot {
     fn pixels(&self) -> &[u32];
 }
 
-/// Zero-overhead live [`DesktopDisplay`] pairing the DMA framebuffer, `LiveGpu`, and its optional
-/// GICv2 SPI re-arm gate for interrupt-driven live display resize.
+/// Scene-blind row-diffing [`PixelScanout`] stack driving live VirtIO-GPU flushes.
+type LiveScanout = RowDiffScanout<DirectScanout<LiveGpu>, { MAX_DESKTOP_HEIGHT as usize }>;
+
+/// Zero-overhead live [`DesktopDisplay`] pairing the DMA framebuffer, `LiveScanout`, and its
+/// optional GICv2 SPI re-arm gate for interrupt-driven live display resize.
 struct LiveDesktopDisplay {
     fb: &'static mut DesktopFramebuffer,
-    gpu: LiveGpu,
+    scanout: LiveScanout,
     resize_gate: Option<GicSpiGate>,
 }
 
 impl LiveDesktopDisplay {
+    /// Code-free primary constructor.
     const fn new(
         fb: &'static mut DesktopFramebuffer,
-        gpu: LiveGpu,
+        scanout: LiveScanout,
         resize_gate: Option<GicSpiGate>,
     ) -> Self {
         Self {
             fb,
-            gpu,
+            scanout,
             resize_gate,
         }
     }
 
+    /// Secondary constructor decorating `gpu` with [`RowDiffScanout`] over [`DirectScanout`].
+    const fn from_gpu(
+        fb: &'static mut DesktopFramebuffer,
+        gpu: LiveGpu,
+        resize_gate: Option<GicSpiGate>,
+    ) -> Self {
+        Self::new(fb, RowDiffScanout::new(DirectScanout::new(gpu)), resize_gate)
+    }
+
     const fn gpu(&self) -> &LiveGpu {
-        &self.gpu
+        self.scanout.inner().inner()
     }
 
     /// Services a GICv2 VirtIO-GPU config-change interrupt when latched by [`DisplayIrqReaction`],
@@ -1850,7 +1871,14 @@ impl LiveDesktopDisplay {
             return Ok(None);
         }
         let fallback = DisplayGeometry::new(FALLBACK_DESKTOP_WIDTH, FALLBACK_DESKTOP_HEIGHT);
-        let outcome = self.gpu.handle_resize(fallback, &self.fb.pixels);
+        let outcome = self
+            .scanout
+            .inner_mut()
+            .inner_mut()
+            .handle_resize(fallback, &self.fb.pixels);
+        if matches!(outcome, Ok(Some(_))) {
+            self.scanout.invalidate();
+        }
         if let Some(gate) = self.resize_gate {
             gate.unmask();
         }
@@ -1860,18 +1888,18 @@ impl LiveDesktopDisplay {
 
 impl PixelSnapshot for LiveDesktopDisplay {
     fn pixels(&self) -> &[u32] {
-        self.fb.active_pixels(self.gpu.geometry())
+        self.fb.active_pixels(self.gpu().geometry())
     }
 }
 
 impl DesktopDisplay for LiveDesktopDisplay {
     fn present<R: RenderableFrame>(&mut self, frame: &R) -> Result<Option<Rect>, GpuFault> {
-        let geometry = self.gpu.geometry();
-        let dirty = frame.render_into(self.fb, geometry);
-        if let Some(rect) = dirty {
-            self.gpu.flush_rect(rect)?;
-        }
-        Ok(dirty)
+        let geometry = self.gpu().geometry();
+        let Some(dirty) = frame.render_into(self.fb, geometry) else {
+            return Ok(None);
+        };
+        let pixels = self.fb.active_pixels(geometry);
+        self.scanout.present_pixels(pixels, geometry, dirty)
     }
 }
 
@@ -2219,7 +2247,7 @@ impl<P: MachinePower> QemuDesktop<P> {
 
         // Decorate presenter with FNV-1a checksum verification exclusively for boot self-test.
         let mut verified =
-            ChecksummedDesktopDisplay::new(LiveDesktopDisplay::new(fb, gpu, resize_gate));
+            ChecksummedDesktopDisplay::new(LiveDesktopDisplay::from_gpu(fb, gpu, resize_gate));
 
         // 1. Render initial Calm Light desktop and flush dirty rect to live QEMU VirtIO-GPU.
         let mut session = GatedDesktop::bootstrap_active(

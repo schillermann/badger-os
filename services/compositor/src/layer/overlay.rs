@@ -4,7 +4,7 @@
 
 use super::cards::{FilledBox, SharpBordered};
 use super::RenderLayer;
-use crate::font::{BitmapFont, RoundedBox, RoundedOutline};
+use crate::font::BitmapFont;
 use crate::scene::{DesktopLayoutMetrics, DesktopScene, NavFocus, PowerAction, PowerModalState};
 use crate::surface::{ClippedFramebuffer, Color, Drawable, Framebuffer, Rect};
 use crate::theme::DesktopTheme;
@@ -114,13 +114,19 @@ impl Drawable for IntentProposalsCard<'_> {
         let theme = self.scene.theme();
         let font = BitmapFont::new();
 
-        RoundedBox::new(self.panel, 12, theme.card_bg).draw(fb);
-        let border = if self.scene.chrome().nav_focus() == NavFocus::NavSearch {
+        let active =
+            self.scene.chrome().nav_focus() == NavFocus::NavSearch || intent.is_open();
+        let border = if active {
             theme.accent
         } else {
             theme.border_soft
         };
-        RoundedOutline::new(self.panel, 12, border).draw(fb);
+        SharpBordered::new(
+            FilledBox::new(self.panel, theme.card_bg),
+            self.panel,
+            border,
+        )
+        .draw(fb);
 
         let mut clipped = ClippedFramebuffer::new(fb, self.panel.inset(2));
         let mut row_y = self.list_top;
@@ -136,7 +142,7 @@ impl Drawable for IntentProposalsCard<'_> {
                 row_h,
             );
             if idx == intent.selected() {
-                RoundedBox::new(row_rect, 6, theme.accent_soft).draw(&mut clipped);
+                FilledBox::new(row_rect, theme.accent_soft).draw(&mut clipped);
             }
             let label = item.label_text();
             font.draw_text(

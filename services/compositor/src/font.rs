@@ -72,8 +72,9 @@ impl BitmapFont {
     }
 }
 
-/// Maximum precomputed diagonal ramp length (`w + h - 1`) kept on the stack (`8 KiB`).
-const DIAGONAL_RAMP_CAP: usize = 2048;
+/// Maximum precomputed diagonal ramp length (`w + h - 1`) kept on the stack (`16 KiB`),
+/// covering displays up to `2560x1440` (`3999 <= 4096`) without per-pixel division fallback.
+const DIAGONAL_RAMP_CAP: usize = 4096;
 
 /// Immutable 1D diagonal color lookup table for [`fill_diagonal_gradient`].
 ///
