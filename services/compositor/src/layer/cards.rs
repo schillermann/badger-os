@@ -152,50 +152,6 @@ impl CardFocus {
     }
 }
 
-/// Immutable [`Drawable`] painting the serene empty Home card.
-#[derive(Clone, Copy)]
-struct HomeCard {
-    rect: Rect,
-    theme: DesktopTheme,
-}
-
-impl HomeCard {
-    const fn new(rect: Rect, theme: DesktopTheme) -> Self {
-        Self { rect, theme }
-    }
-}
-
-impl Drawable for HomeCard {
-    fn draw<F: Framebuffer>(&self, fb: &mut F) {
-        RoundedBox::new(self.rect, 14, self.theme.card_bg).draw(fb);
-        RoundedOutline::new(self.rect, 14, self.theme.card_border).draw(fb);
-
-        let mut clipped = ClippedFramebuffer::new(fb, self.rect.inset(4));
-        let font = BitmapFont::new();
-        let body_scale = self.theme.text_scale.glyph_scale();
-        let head_scale = self.theme.text_scale.heading_scale();
-        font.draw_text(
-            &mut clipped,
-            self.rect.x().saturating_add(18),
-            self.rect.y().saturating_add(18),
-            "BADGER OS",
-            self.theme.text,
-            head_scale,
-        );
-        font.draw_text(
-            &mut clipped,
-            self.rect.x().saturating_add(18),
-            self.rect
-                .y()
-                .saturating_add(26)
-                .saturating_add(7 * head_scale),
-            "TYPE WHAT YOU WANT TO DO",
-            self.theme.text_soft,
-            body_scale,
-        );
-    }
-}
-
 /// [`Drawable`] decorator painting a task card's clipped header chrome, title, detail, and
 /// progress dots inside `rect.inset(1)`.
 #[derive(Clone, Copy)]
@@ -373,13 +329,11 @@ impl<L: RenderLayer> RenderLayer for WorkspaceCardsLayer<L> {
 
         let stage = metrics.stage();
         match ws.layout() {
-            WorkspaceLayout::Empty => HomeCard::new(stage.primary_card(), theme).draw(fb),
+            WorkspaceLayout::Empty => {}
             WorkspaceLayout::SingleFocus(id) | WorkspaceLayout::Fullscreen(id) => {
                 if let Some(task) = ws.task(id) {
                     TaskCard::new(stage.primary_card(), task, theme, CardFocus::from_nav(nav))
                         .draw(fb);
-                } else {
-                    HomeCard::new(stage.primary_card(), theme).draw(fb);
                 }
             }
             WorkspaceLayout::Split {
