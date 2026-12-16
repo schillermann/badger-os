@@ -701,6 +701,45 @@ impl Workspace {
         Ok(())
     }
 
+    /// Focuses `id` directly in Single-Focus mode (leaving Split or Fullscreen cleanly).
+    pub fn focus_single(&mut self, id: TaskId) -> Result<(), WorkspaceFault> {
+        if self.index_of(id).is_none() {
+            return Err(WorkspaceFault::UnknownTask(id));
+        }
+        if matches!(self.layout, WorkspaceLayout::Fullscreen(_)) {
+            self.restore_rail_after_fullscreen();
+        }
+        self.layout = WorkspaceLayout::SingleFocus(id);
+        Ok(())
+    }
+
+    /// Focuses a paired 2-Slot Split context (`left` | `right`) with `active` focused.
+    pub fn focus_pair(
+        &mut self,
+        left: TaskId,
+        right: TaskId,
+        active: SplitSlot,
+    ) -> Result<(), WorkspaceFault> {
+        if self.index_of(left).is_none() {
+            return Err(WorkspaceFault::UnknownTask(left));
+        }
+        if self.index_of(right).is_none() {
+            return Err(WorkspaceFault::UnknownTask(right));
+        }
+        if left == right {
+            return Err(WorkspaceFault::NeedSecondTaskForSplit);
+        }
+        if matches!(self.layout, WorkspaceLayout::Fullscreen(_)) {
+            self.restore_rail_after_fullscreen();
+        }
+        self.layout = WorkspaceLayout::Split {
+            left,
+            right,
+            active,
+        };
+        Ok(())
+    }
+
     /// Cycles focus forward to the next open task.
     pub fn focus_next(&mut self) -> Option<TaskId> {
         if self.len == 0 {
@@ -1306,5 +1345,49 @@ mod tests {
         assert!(ws.reset_focused_size());
         assert_eq!(ws.task(t1).unwrap().size(), AppSize::full());
         assert!(!ws.reset_focused_size());
+    }
+
+    #[test]
+    fn focus_single_and_focus_pair_switch_between_single_and_paired_contexts() {
+        let mut ws = Workspace::new();
+        let t1 = ws
+            .open_task(TaskKind::Note, "Notes", "", TaskStatus::Idle, true)
+            .unwrap();
+        let t2 = ws
+            .open_task(TaskKind::Spreadsheet, "Sheet", "", TaskStatus::Idle, false)
+            .unwrap();
+        let t3 = ws
+            .open_task(TaskKind::Note, "Memo", "", TaskStatus::Idle, false)
+            .unwrap();
+
+        ws.focus_pair(t1, t2, SplitSlot::Right).unwrap();
+        assert_eq!(
+            ws.layout(),
+            WorkspaceLayout::Split {
+                left: t1,
+                right: t2,
+                active: SplitSlot::Right,
+            }
+        );
+
+        // Switching to a single context leaves split cleanly.
+        ws.focus_single(t3).unwrap();
+        assert_eq!(ws.layout(), WorkspaceLayout::SingleFocus(t3));
+
+        // Returning to the paired context restores both sides and active slot.
+        ws.focus_pair(t1, t2, SplitSlot::Left).unwrap();
+        assert_eq!(
+            ws.layout(),
+            WorkspaceLayout::Split {
+                left: t1,
+                right: t2,
+                active: SplitSlot::Left,
+            }
+        );
+
+        assert_eq!(
+            ws.focus_pair(t1, t1, SplitSlot::Left),
+            Err(WorkspaceFault::NeedSecondTaskForSplit)
+        );
     }
 }

@@ -715,12 +715,42 @@ impl ProvisionedAuthority {
     }
 }
 
+/// Snapshot of the active task (and split slot, if any) captured before live-previewing
+/// tasks inside `NavTasks`, allowing `Escape` to revert cleanly.
+#[derive(Clone, Copy)]
+struct RailPreviewOrigin {
+    task_id: TaskId,
+    split_slot: Option<SplitSlot>,
+}
+
+/// Snapshot of an active Live-Split-Picker session (`Alt+T` on a single task in Typing mode):
+/// keeps `anchor_id` pinned on the left while `W`/`S` or `1`–`9` live-preview any partner on the
+/// right until `Enter`/`T` commits or `Escape` cancels.
+#[derive(Clone, Copy)]
+struct SplitPickerState {
+    anchor_id: TaskId,
+    rail_was_hidden: bool,
+}
+
+/// Mutually exclusive transient session active inside the right-side Active Tasks rail,
+/// preventing impossible combinations of live preview, `Alt+Tab` hold, and Live-Split-Picker.
+#[derive(Clone, Copy)]
+enum RailSession {
+    Idle,
+    Preview {
+        origin: RailPreviewOrigin,
+        alt_tab_rail_was_hidden: Option<bool>,
+    },
+    SplitPicker(SplitPickerState),
+}
+
 /// Encapsulated navigation cursor combining `NavFocus`, picked rail slot, hidden-rail peek,
-/// and highlighted Status Pill trigger.
+/// transient [`RailSession`], and highlighted Status Pill trigger.
 struct NavCursor {
     focus: NavFocus,
     rail_selected: usize,
     rail_peek: RailPeek,
+    rail_session: RailSession,
     pill_action: StatusPillAction,
 }
 
@@ -735,6 +765,7 @@ impl NavCursor {
             focus,
             rail_selected,
             rail_peek,
+            rail_session: RailSession::Idle,
             pill_action,
         }
     }
@@ -793,6 +824,114 @@ impl NavCursor {
             .tasks()
             .position(|task| Some(task.id()) == focused)
             .unwrap_or(0);
+    }
+
+    fn capture_rail_preview(&mut self, workspace: &Workspace) {
+        if matches!(self.rail_session, RailSession::Idle) {
+            if let Some(task_id) = workspace.focused_id() {
+                self.rail_session = RailSession::Preview {
+                    origin: RailPreviewOrigin {
+                        task_id,
+                        split_slot: workspace.active_split_slot(),
+                    },
+                    alt_tab_rail_was_hidden: None,
+                };
+            }
+        }
+    }
+
+    fn clear_rail_preview(&mut self) {
+        self.rail_session = RailSession::Idle;
+    }
+
+    fn take_rail_preview(&mut self) -> Option<(RailPreviewOrigin, Option<bool>)> {
+        match core::mem::replace(&mut self.rail_session, RailSession::Idle) {
+            RailSession::Preview {
+                origin,
+                alt_tab_rail_was_hidden,
+            } => Some((origin, alt_tab_rail_was_hidden)),
+            other => {
+                self.rail_session = other;
+                None
+            }
+        }
+    }
+
+    const fn rail_preview_slot(&self) -> Option<SplitSlot> {
+        match self.rail_session {
+            RailSession::Preview { origin, .. } => origin.split_slot,
+            RailSession::Idle | RailSession::SplitPicker(_) => None,
+        }
+    }
+
+    const fn rail_preview_task_id(&self) -> Option<TaskId> {
+        match self.rail_session {
+            RailSession::Preview { origin, .. } => Some(origin.task_id),
+            RailSession::Idle | RailSession::SplitPicker(_) => None,
+        }
+    }
+
+    const fn is_alt_tab_active(&self) -> bool {
+        matches!(
+            self.rail_session,
+            RailSession::Preview {
+                alt_tab_rail_was_hidden: Some(_),
+                ..
+            }
+        )
+    }
+
+    fn begin_alt_tab(&mut self, workspace: &Workspace, rail_was_hidden: bool) {
+        if let Some(task_id) = workspace.focused_id() {
+            self.rail_session = RailSession::Preview {
+                origin: RailPreviewOrigin {
+                    task_id,
+                    split_slot: workspace.active_split_slot(),
+                },
+                alt_tab_rail_was_hidden: Some(rail_was_hidden),
+            };
+        }
+    }
+
+    fn take_alt_tab(&mut self) -> Option<bool> {
+        match self.rail_session {
+            RailSession::Preview {
+                alt_tab_rail_was_hidden: Some(was_hidden),
+                ..
+            } => {
+                self.rail_session = RailSession::Idle;
+                Some(was_hidden)
+            }
+            _ => None,
+        }
+    }
+
+    const fn is_split_picker_active(&self) -> bool {
+        matches!(self.rail_session, RailSession::SplitPicker(_))
+    }
+
+    const fn split_picker_anchor(&self) -> Option<TaskId> {
+        match self.rail_session {
+            RailSession::SplitPicker(state) => Some(state.anchor_id),
+            RailSession::Idle | RailSession::Preview { .. } => None,
+        }
+    }
+
+    fn begin_split_picker(&mut self, anchor_id: TaskId, rail_was_hidden: bool) {
+        self.rail_session = RailSession::SplitPicker(SplitPickerState {
+            anchor_id,
+            rail_was_hidden,
+        });
+    }
+
+    fn take_split_picker(&mut self) -> Option<SplitPickerState> {
+        match self.rail_session {
+            RailSession::SplitPicker(state) => {
+                self.rail_session = RailSession::Idle;
+                Some(state)
+            }
+            RailSession::Idle | RailSession::Preview { .. } => None,
+        }
     }
 
     fn step_rail(&mut self, workspace: &Workspace, direction: VerticalDirection) -> bool {
@@ -1330,25 +1469,22 @@ impl DesktopSession {
 
     fn execute(&mut self, command: DesktopCommand) -> DesktopOutcome {
         match command {
-            DesktopCommand::ToggleNavMode => {
-                let next = if self.nav.focus().is_nav_mode() {
-                    NavFocus::Typing
-                } else if self.intent.is_open() {
-                    NavFocus::NavSearch
-                } else {
-                    NavFocus::NavApp
-                };
-                self.nav.set_focus(next);
-                DesktopOutcome::Changed
-            }
+            DesktopCommand::ToggleNavMode => DesktopOutcome::Unchanged,
             DesktopCommand::StepRegion(direction) => {
                 DesktopOutcome::from_changed(self.step_horizontal(direction))
             }
             DesktopCommand::StepTaskRail(direction) => {
-                DesktopOutcome::from_changed(self.nav.step_rail(&self.workspace, direction))
+                DesktopOutcome::from_changed(self.step_task_rail(direction))
             }
+            DesktopCommand::AltTabStep(direction) => {
+                DesktopOutcome::from_changed(self.alt_tab_step(direction))
+            }
+            DesktopCommand::AltTabCommit => DesktopOutcome::from_changed(self.alt_tab_commit()),
             DesktopCommand::OpenPickedTask => {
                 DesktopOutcome::from_changed(self.focus_task_at(self.nav.rail_selected()))
+            }
+            DesktopCommand::CancelTaskRailPreview => {
+                DesktopOutcome::from_changed(self.cancel_task_rail_preview())
             }
             DesktopCommand::ClosePickedTask => {
                 DesktopOutcome::from_changed(self.close_task_at(self.nav.rail_selected()))
@@ -1360,6 +1496,7 @@ impl DesktopSession {
                 DesktopOutcome::from_changed(self.intent.step_selection(&self.workspace, direction))
             }
             DesktopCommand::OpenSearch => {
+                self.nav.clear_rail_preview();
                 if self.nav.focus().is_nav_mode() {
                     self.intent.set_visibility(SearchVisibility::Open);
                     self.nav.set_focus(NavFocus::NavSearch);
@@ -1403,6 +1540,9 @@ impl DesktopSession {
                 self.intent.set_visibility(SearchVisibility::Closed);
                 self.nav.set_focus(NavFocus::Typing);
                 true
+            } else if self.nav.focus() == NavFocus::NavStatus {
+                self.nav.set_focus(NavFocus::Typing);
+                true
             } else if self.workspace.is_fullscreen() {
                 let _ = self.workspace.toggle_fullscreen();
                 true
@@ -1420,17 +1560,17 @@ impl DesktopSession {
                 };
                 DesktopOutcome::from_changed(changed)
             }
-            DesktopCommand::ToggleSplit => {
-                DesktopOutcome::from_changed(self.workspace.toggle_split().is_ok())
-            }
+            DesktopCommand::ToggleSplit => DesktopOutcome::from_changed(self.handle_toggle_split()),
             DesktopCommand::CycleRailMode => {
                 let next = self.workspace.toggle_rail();
                 if next == RailMode::Hidden && self.nav.focus() == NavFocus::NavTasks {
+                    self.nav.clear_rail_preview();
                     self.nav.set_focus(NavFocus::NavApp);
                 }
                 DesktopOutcome::Changed
             }
             DesktopCommand::JumpAttention => {
+                self.nav.clear_rail_preview();
                 DesktopOutcome::from_changed(self.workspace.jump_next_attention().is_some())
             }
             DesktopCommand::JumpTaskIndex(idx) => {
@@ -1442,11 +1582,23 @@ impl DesktopSession {
                 }
                 self.nav.set_focus(NavFocus::NavTasks);
                 self.nav.sync_rail(&self.workspace);
+                self.nav.capture_rail_preview(&self.workspace);
                 self.intent.set_visibility(SearchVisibility::Closed);
                 DesktopOutcome::Changed
             }
             DesktopCommand::FocusApp => {
+                if self.nav.is_split_picker_active() {
+                    return DesktopOutcome::from_changed(self.commit_split_picker(None));
+                }
+                self.nav.clear_rail_preview();
                 self.nav.set_focus(NavFocus::NavApp);
+                self.intent.set_visibility(SearchVisibility::Closed);
+                DesktopOutcome::Changed
+            }
+            DesktopCommand::FocusStatusPill => {
+                self.nav.clear_rail_preview();
+                self.nav.reset_pill_action();
+                self.nav.set_focus(NavFocus::NavStatus);
                 self.intent.set_visibility(SearchVisibility::Closed);
                 DesktopOutcome::Changed
             }
@@ -1544,6 +1696,17 @@ impl DesktopSession {
     }
 
     fn step_horizontal(&mut self, direction: NavDirection) -> bool {
+        // Modeless Alt+A / Alt+D in Typing mode directly switches active 50/50 Split half.
+        if self.nav.focus() == NavFocus::Typing {
+            if self.workspace.active_split_slot().is_some() {
+                let slot = match direction {
+                    NavDirection::Left => SplitSlot::Left,
+                    NavDirection::Right => SplitSlot::Right,
+                };
+                return self.workspace.focus_split_slot(slot);
+            }
+            return false;
+        }
         let nav = FullscreenAwareNav::new(
             RailAwareNav::new(
                 SplitAwareNav::new(RegionRingNav::new(), self.workspace.layout()),
@@ -1555,14 +1718,20 @@ impl DesktopSession {
         let next = nav.step(current, direction);
         let entering_tasks =
             next.focus() == NavFocus::NavTasks && self.nav.focus() != NavFocus::NavTasks;
+        let leaving_tasks =
+            self.nav.focus() == NavFocus::NavTasks && next.focus() != NavFocus::NavTasks;
         let entering_status =
             next.focus() == NavFocus::NavStatus && self.nav.focus() != NavFocus::NavStatus;
+        if leaving_tasks {
+            self.nav.clear_rail_preview();
+        }
         self.nav.set_focus(next.focus());
         if let Some(slot) = next.split_slot() {
             self.workspace.focus_split_slot(slot);
         }
         if entering_tasks {
             self.nav.sync_rail(&self.workspace);
+            self.nav.capture_rail_preview(&self.workspace);
         }
         if entering_status {
             self.nav.reset_pill_action();
@@ -1576,12 +1745,220 @@ impl DesktopSession {
         true
     }
 
+    fn handle_toggle_split(&mut self) -> bool {
+        if self.nav.is_split_picker_active() {
+            return self.commit_split_picker(None);
+        }
+        // In modeless Typing mode on a single task, Alt+T starts the Live-Split-Picker so the
+        // user can pick ANY partner task (even non-adjacent) with W/S, Alt+Tab, or 1-9.
+        if self.nav.focus() == NavFocus::Typing {
+            if let WorkspaceLayout::SingleFocus(anchor_id)
+            | WorkspaceLayout::Fullscreen(anchor_id) = self.workspace.layout()
+            {
+                return self.start_split_picker(anchor_id);
+            }
+        }
+        self.workspace.toggle_split().is_ok()
+    }
+
+    fn start_split_picker(&mut self, anchor_id: TaskId) -> bool {
+        let count = self.workspace.tasks().count();
+        if count < 2 {
+            return false;
+        }
+        let anchor_idx = self
+            .workspace
+            .tasks()
+            .position(|t| t.id() == anchor_id)
+            .unwrap_or(0);
+        let partner_idx = (anchor_idx + 1) % count;
+        let Some(partner_id) = self.workspace.tasks().nth(partner_idx).map(|t| t.id()) else {
+            return false;
+        };
+        let rail_was_hidden = self.workspace.rail_mode() == RailMode::Hidden;
+        if rail_was_hidden {
+            self.workspace.set_rail_mode(RailMode::Expanded);
+        }
+        self.nav.clear_rail_preview();
+        self.nav.begin_split_picker(anchor_id, rail_was_hidden);
+        self.nav.set_rail_selected(partner_idx);
+        self.nav.set_focus(NavFocus::NavTasks);
+        self.intent.set_visibility(SearchVisibility::Closed);
+        self.workspace
+            .focus_pair(anchor_id, partner_id, SplitSlot::Right)
+            .is_ok()
+    }
+
+    fn step_split_picker(&mut self, direction: VerticalDirection) -> bool {
+        let Some(anchor_id) = self.nav.split_picker_anchor() else {
+            return false;
+        };
+        let count = self.workspace.tasks().count();
+        if count < 2 {
+            return false;
+        }
+        // Step through rail tasks, skipping the pinned left anchor task.
+        for _ in 0..count {
+            if !self.nav.step_rail(&self.workspace, direction) {
+                return false;
+            }
+            let cand = self
+                .workspace
+                .tasks()
+                .nth(self.nav.rail_selected())
+                .map(|t| t.id());
+            if let Some(partner_id) = cand {
+                if partner_id != anchor_id {
+                    let _ = self
+                        .workspace
+                        .focus_pair(anchor_id, partner_id, SplitSlot::Right);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn commit_split_picker(&mut self, explicit_partner: Option<TaskId>) -> bool {
+        let Some(picker) = self.nav.take_split_picker() else {
+            return false;
+        };
+        let partner = explicit_partner.or_else(|| {
+            self.workspace
+                .tasks()
+                .nth(self.nav.rail_selected())
+                .map(|t| t.id())
+        });
+        if let Some(partner_id) = partner.filter(|&id| id != picker.anchor_id) {
+            let _ = self
+                .workspace
+                .focus_pair(picker.anchor_id, partner_id, SplitSlot::Left);
+        } else {
+            let _ = self.workspace.focus_single(picker.anchor_id);
+        }
+        if picker.rail_was_hidden {
+            self.workspace.set_rail_mode(RailMode::Hidden);
+        }
+        let _ = self.nav.take_alt_tab();
+        self.nav.clear_rail_preview();
+        self.nav.sync_rail(&self.workspace);
+        self.nav.set_focus(NavFocus::Typing);
+        self.intent.set_visibility(SearchVisibility::Closed);
+        true
+    }
+
+    fn step_task_rail(&mut self, direction: VerticalDirection) -> bool {
+        if self.nav.is_split_picker_active() {
+            return self.step_split_picker(direction);
+        }
+        self.nav.capture_rail_preview(&self.workspace);
+        if !self.nav.step_rail(&self.workspace, direction) {
+            return false;
+        }
+        let target = self
+            .workspace
+            .tasks()
+            .nth(self.nav.rail_selected())
+            .map(|t| t.id());
+        if let Some(id) = target {
+            if let Some(slot) = self
+                .nav
+                .rail_preview_slot()
+                .or_else(|| self.workspace.active_split_slot())
+            {
+                let _ = self.workspace.focus_split_slot(slot);
+            }
+            let _ = self.workspace.focus_task(id);
+        }
+        true
+    }
+
+    fn alt_tab_step(&mut self, direction: VerticalDirection) -> bool {
+        if self.nav.is_split_picker_active() {
+            return self.step_split_picker(direction);
+        }
+        if !self.nav.is_alt_tab_active() {
+            let rail_was_hidden = self.workspace.rail_mode() == RailMode::Hidden;
+            if rail_was_hidden {
+                self.workspace.set_rail_mode(RailMode::Expanded);
+            }
+            self.nav.sync_rail(&self.workspace);
+            self.nav.begin_alt_tab(&self.workspace, rail_was_hidden);
+            self.nav.set_focus(NavFocus::NavTasks);
+            self.intent.set_visibility(SearchVisibility::Closed);
+        }
+        self.step_task_rail(direction)
+    }
+
+    fn alt_tab_commit(&mut self) -> bool {
+        if self.nav.is_split_picker_active() {
+            return self.commit_split_picker(None);
+        }
+        let Some(rail_was_hidden) = self.nav.take_alt_tab() else {
+            return false;
+        };
+        if rail_was_hidden {
+            self.workspace.set_rail_mode(RailMode::Hidden);
+        }
+        self.nav.set_focus(NavFocus::Typing);
+        true
+    }
+
+    fn cancel_task_rail_preview(&mut self) -> bool {
+        if let Some(picker) = self.nav.take_split_picker() {
+            let _ = self.workspace.focus_single(picker.anchor_id);
+            if picker.rail_was_hidden {
+                self.workspace.set_rail_mode(RailMode::Hidden);
+            }
+            self.nav.sync_rail(&self.workspace);
+            self.nav.set_focus(NavFocus::Typing);
+            self.intent.set_visibility(SearchVisibility::Closed);
+            return true;
+        }
+        if let Some((origin, alt_tab_hidden)) = self.nav.take_rail_preview() {
+            if let Some(slot) = origin.split_slot {
+                let _ = self.workspace.focus_split_slot(slot);
+            }
+            let _ = self.workspace.focus_task(origin.task_id);
+            if alt_tab_hidden == Some(true) {
+                self.workspace.set_rail_mode(RailMode::Hidden);
+            }
+        }
+        self.nav.sync_rail(&self.workspace);
+        self.nav.set_focus(NavFocus::Typing);
+        self.intent.set_visibility(SearchVisibility::Closed);
+        true
+    }
+
     fn focus_task_at(&mut self, idx: usize) -> bool {
+        if self.nav.is_split_picker_active() {
+            let picked = self.workspace.tasks().nth(idx).map(|t| t.id());
+            if picked.is_some() && picked != self.nav.split_picker_anchor() {
+                return self.commit_split_picker(picked);
+            }
+            return false;
+        }
+        let was_typing = self.nav.focus() == NavFocus::Typing;
         let target = self.workspace.tasks().nth(idx).map(|t| t.id());
         if let Some(id) = target {
+            if let Some(slot) = self
+                .nav
+                .rail_preview_slot()
+                .or_else(|| self.workspace.active_split_slot())
+            {
+                let _ = self.workspace.focus_split_slot(slot);
+            }
             let _ = self.workspace.focus_task(id);
+            self.nav.clear_rail_preview();
+            if self.nav.take_alt_tab() == Some(true) {
+                self.workspace.set_rail_mode(RailMode::Hidden);
+            }
             self.nav.set_rail_selected(idx);
-            self.nav.set_focus(NavFocus::NavApp);
+            self.nav.set_focus(if was_typing {
+                NavFocus::Typing
+            } else {
+                NavFocus::NavApp
+            });
             self.intent.set_visibility(SearchVisibility::Closed);
             true
         } else {
@@ -1596,6 +1973,9 @@ impl DesktopSession {
         };
         if self.workspace.close_task(id).is_err() {
             return false;
+        }
+        if self.nav.rail_preview_task_id() == Some(id) {
+            self.nav.clear_rail_preview();
         }
         self.apps.despawn(id);
         let remaining = self.workspace.tasks().count();
@@ -1759,9 +2139,11 @@ impl<P: MachinePower, A: SessionAuthority> GatedDesktop<P, A> {
                     true
                 }
                 GateOutcome::Unlocked(user_session) => {
+                    let mut desktop = DesktopSession::seeded_with_focus(NavFocus::Typing);
+                    desktop.workspace.set_rail_mode(RailMode::Hidden);
                     self.phase = SessionPhase::Active {
                         user_session,
-                        desktop: DesktopSession::seeded_with_focus(NavFocus::NavApp),
+                        desktop,
                     };
                     true
                 }
@@ -1943,8 +2325,8 @@ impl<P: DesktopDisplay + PixelSnapshot> DesktopDisplay for ChecksummedDesktopDis
     }
 }
 
-/// Scripted boot-time `1× CapsLock` + `WASD` + Split self-test exercising the identical
-/// evdev decorator stack against a live [`GatedDesktop`].
+/// Scripted boot-time modeless `Alt+T` Live-Split-Picker + `Alt+A/D` + `Alt+Tab` self-test
+/// exercising the identical evdev decorator stack against a live [`GatedDesktop`].
 struct NavSelfTest;
 
 impl NavSelfTest {
@@ -1957,22 +2339,31 @@ impl NavSelfTest {
         gated: &mut GatedDesktop<P, A>,
         geometry: DisplayGeometry,
     ) {
+        // CapsLock no longer enters a sticky nav mode in QEMU.
+        assert!(!gated.apply(InputEvent::CapsLockToggle, geometry));
+        assert_eq!(
+            gated.active_desktop().map(DesktopSession::nav_focus),
+            Some(NavFocus::Typing)
+        );
+
         let mut scripted = FakeRawEventSource::<16>::new();
-        assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_CAPSLOCK)));
-        assert!(scripted.push(RawInputEvent::key_repeat(evdev::KEY_CAPSLOCK)));
-        assert!(scripted.push(RawInputEvent::key_release(evdev::KEY_CAPSLOCK)));
+        // Alt+T starts Live-Split-Picker (pins task 0 left, previews task 1 right); Enter commits.
+        assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_LEFTALT)));
         assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_T)));
+        assert!(scripted.push(RawInputEvent::key_release(evdev::KEY_LEFTALT)));
+        assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_ENTER)));
+        // Alt+D / Alt+A / Alt+D switch active split half directly in Typing mode.
         assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_LEFTALT)));
         assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_D)));
         assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_A)));
         assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_D)));
-        assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_D)));
+        // Alt+Tab / Alt+Tab / Alt+Shift+Tab live-preview rail into right slot; Alt release commits.
+        assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_TAB)));
+        assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_TAB)));
+        assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_LEFTSHIFT)));
+        assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_TAB)));
+        assert!(scripted.push(RawInputEvent::key_release(evdev::KEY_LEFTSHIFT)));
         assert!(scripted.push(RawInputEvent::key_release(evdev::KEY_LEFTALT)));
-        assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_S)));
-        assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_S)));
-        assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_W)));
-        assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_TAB)));
-        assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_TAB)));
 
         let mut source = AuditedInputSource::new(
             CountedInputSource::new(EvdevInputSource::new(
@@ -1992,38 +2383,42 @@ impl NavSelfTest {
                 .expect("desktop must remain active during nav self-test");
             step += 1;
             match step {
-                2 => assert_eq!(session.layout().active_split_slot(), Some(SplitSlot::Left)),
+                1 => {
+                    assert_eq!(session.nav_focus(), NavFocus::NavTasks);
+                    assert_eq!(session.rail_selected(), 1);
+                }
+                2 => {
+                    assert_eq!(session.nav_focus(), NavFocus::Typing);
+                    assert_eq!(session.layout().active_split_slot(), Some(SplitSlot::Left));
+                }
                 3 => {
-                    assert_eq!(session.nav_focus(), NavFocus::NavApp);
+                    assert_eq!(session.nav_focus(), NavFocus::Typing);
                     assert_eq!(session.layout().active_split_slot(), Some(SplitSlot::Right));
                 }
                 4 => {
-                    assert_eq!(session.nav_focus(), NavFocus::NavApp);
+                    assert_eq!(session.nav_focus(), NavFocus::Typing);
                     assert_eq!(session.layout().active_split_slot(), Some(SplitSlot::Left));
                 }
                 5 => {
-                    assert_eq!(session.nav_focus(), NavFocus::NavApp);
+                    assert_eq!(session.nav_focus(), NavFocus::Typing);
                     assert_eq!(session.layout().active_split_slot(), Some(SplitSlot::Right));
                 }
                 6 => {
                     assert_eq!(session.nav_focus(), NavFocus::NavTasks);
-                    assert_eq!(session.rail_selected(), 1);
+                    assert_eq!(session.rail_selected(), 2);
                 }
-                7 => assert_eq!(session.rail_selected(), 2),
-                8 => assert_eq!(session.rail_selected(), 0),
-                9 => assert_eq!(session.rail_selected(), 2),
-                10 => assert_eq!(session.nav_focus(), NavFocus::NavApp),
-                11 => assert_eq!(session.nav_focus(), NavFocus::NavTasks),
+                7 => assert_eq!(session.rail_selected(), 0),
+                8 => assert_eq!(session.rail_selected(), 2),
+                9 => assert_eq!(session.nav_focus(), NavFocus::Typing),
                 _ => {}
             }
         }
         let session = gated
             .active_desktop()
             .expect("desktop must remain active after nav self-test");
-        assert_eq!(source.inner().events(), 11);
-        assert_eq!(source.inner().capslock_toggles(), 1);
-        assert_eq!(session.nav_focus(), NavFocus::NavTasks);
-        assert_eq!(session.rail_selected(), 1);
+        assert_eq!(source.inner().events(), 9);
+        assert_eq!(session.nav_focus(), NavFocus::Typing);
+        assert_eq!(session.rail_selected(), 2);
         assert!(matches!(
             session.layout(),
             WorkspaceLayout::Split {
@@ -2052,10 +2447,8 @@ impl PowerSelfTest {
             DesktopAccount::mario(),
             b"password",
         );
-        // Enter nav mode -> Status Pill -> Power -> Modal -> Cancel (no transition).
-        assert!(session.apply(InputEvent::CapsLockToggle, geometry));
-        assert!(session.apply(InputEvent::AltChar('a'), geometry));
-        assert!(session.apply(InputEvent::AltChar('a'), geometry));
+        // Modeless Alt+S focuses Status Pill -> Enter opens Power modal -> Cancel (no transition).
+        assert!(session.apply(InputEvent::AltChar('s'), geometry));
         assert_eq!(
             session.active_desktop().map(DesktopSession::nav_focus),
             Some(NavFocus::NavStatus)
@@ -2107,8 +2500,8 @@ impl PowerSelfTest {
         // Alt+D switches cleanly back to the Sign-In card password box.
         assert!(session.apply(InputEvent::AltChar('d'), geometry));
 
-        // Correct passphrase + Tab to SIGN IN button + Enter re-authenticates into a fresh desktop
-        // ready for immediate keyboard navigation (NavFocus::NavApp).
+        // Correct passphrase + Tab to SIGN IN button + Enter re-authenticates into a fresh
+        // modeless desktop (NavFocus::Typing) with calm hidden rail (auto-expands on Alt+Tab).
         for ch in "password".chars() {
             assert!(session.apply(InputEvent::KeyChar(ch), geometry));
         }
@@ -2118,13 +2511,73 @@ impl PowerSelfTest {
         assert_eq!(session.gate_status(), None);
         assert_eq!(
             session.active_desktop().map(DesktopSession::nav_focus),
-            Some(NavFocus::NavApp)
+            Some(NavFocus::Typing)
+        );
+        assert_eq!(
+            session.active_desktop().map(|d| d.workspace.rail_mode()),
+            Some(RailMode::Hidden)
         );
 
-        // Immediately after sign-in, Alt+A navigates directly to Status Pill without CapsLock.
-        assert!(session.apply(InputEvent::AltChar('a'), geometry));
-        assert!(session.apply(InputEvent::AltChar('a'), geometry));
+        // Modeless Alt+Tab expands rail + live-previews next task, AltRelease commits & retracts.
+        assert!(session.apply(InputEvent::AltTab, geometry));
+        assert_eq!(
+            session.active_desktop().map(DesktopSession::nav_focus),
+            Some(NavFocus::NavTasks)
+        );
+        assert_eq!(
+            session.active_desktop().map(|d| d.workspace.rail_mode()),
+            Some(RailMode::Expanded)
+        );
+        assert_eq!(
+            session.active_desktop().map(DesktopSession::rail_selected),
+            Some(1)
+        );
+        assert!(session.apply(InputEvent::AltRelease, geometry));
+        assert_eq!(
+            session.active_desktop().map(DesktopSession::nav_focus),
+            Some(NavFocus::Typing)
+        );
+        assert_eq!(
+            session.active_desktop().map(|d| d.workspace.rail_mode()),
+            Some(RailMode::Hidden)
+        );
+
+        // Live-Split-Picker: Alt+T pins task #1 on left, W/S picks non-adjacent partner, Enter pairs!
+        assert!(session.apply(InputEvent::AltChar('t'), geometry));
+        assert_eq!(
+            session.active_desktop().map(DesktopSession::nav_focus),
+            Some(NavFocus::NavTasks)
+        );
+        assert_eq!(
+            session.active_desktop().map(|d| d.workspace.rail_mode()),
+            Some(RailMode::Expanded)
+        );
+        assert!(session.apply(InputEvent::KeyChar('s'), geometry));
         assert!(session.apply(InputEvent::Enter, geometry));
+        assert_eq!(
+            session.active_desktop().map(DesktopSession::nav_focus),
+            Some(NavFocus::Typing)
+        );
+        assert_eq!(
+            session.active_desktop().map(|d| d.workspace.rail_mode()),
+            Some(RailMode::Hidden)
+        );
+        assert!(matches!(
+            session.active_desktop().map(DesktopSession::layout),
+            Some(WorkspaceLayout::Split {
+                active: SplitSlot::Left,
+                ..
+            })
+        ));
+        // Alt+T on an active Split unpairs back to SingleFocus.
+        assert!(session.apply(InputEvent::AltChar('t'), geometry));
+        assert!(matches!(
+            session.active_desktop().map(DesktopSession::layout),
+            Some(WorkspaceLayout::SingleFocus(_))
+        ));
+
+        // Immediately after sign-in, Alt+P opens the Trusted-Path Power modal without CapsLock.
+        assert!(session.apply(InputEvent::AltChar('p'), geometry));
         assert!(session.apply(InputEvent::KeyChar('s'), geometry));
         assert!(session.apply(InputEvent::Enter, geometry));
         assert_eq!(
@@ -2134,7 +2587,7 @@ impl PowerSelfTest {
         assert_eq!(session.power_machine().count(), 3);
 
         // Re-open Power modal -> Shut Down -> PowerTransition::PowerOff.
-        assert!(session.apply(InputEvent::Enter, geometry));
+        assert!(session.apply(InputEvent::AltChar('p'), geometry));
         assert!(session.apply(InputEvent::KeyChar('s'), geometry));
         assert!(session.apply(InputEvent::KeyChar('s'), geometry));
         assert!(session.apply(InputEvent::Enter, geometry));

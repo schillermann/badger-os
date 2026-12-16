@@ -343,10 +343,201 @@
     min-height: 0;
     display: flex;
     gap: 18px;
-    transition: max-width 180ms ease;
+    transform-origin: center center;
+    transition: max-width 180ms ease, transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
   }
   .stage.split {
     max-width: 1160px;
+  }
+
+  /* Zoom-Out OS Mode (1x CapsLock = unified OS overview) */
+  .desktop.os-mode .canvas {
+    background: rgba(59, 130, 246, 0.028);
+  }
+  .desktop.os-mode .stage {
+    transform: scale(0.92);
+  }
+  .desktop.os-mode .card.focused {
+    box-shadow: 0 0 0 2.5px rgba(59, 130, 246, 0.46), var(--shadow-card);
+  }
+  .desktop.os-mode .tc-num {
+    opacity: 1;
+    color: var(--accent);
+    background: var(--accent-soft);
+    border-color: rgba(59, 130, 246, 0.42);
+  }
+  .desktop.os-mode .rail {
+    border-left-color: rgba(59, 130, 246, 0.35);
+    box-shadow: -8px 0 28px rgba(24, 30, 44, 0.08);
+  }
+
+  /* Calm Floating Right-Edge Status-HUD (shown in App Mode when Rail is retracted) */
+  .status-hud {
+    position: fixed;
+    right: 12px;
+    top: 50%;
+    transform: translateY(-50%);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 6px;
+    border-radius: 999px;
+    background: var(--card-bg);
+    border: 1px solid var(--card-border);
+    box-shadow: var(--shadow-card);
+    backdrop-filter: blur(14px);
+    z-index: 22;
+    transition: opacity 180ms ease, transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .hud-item {
+    position: relative;
+    width: 28px;
+    height: 28px;
+    border-radius: 999px;
+    border: 1px solid transparent;
+    background: transparent;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    padding: 0;
+    transition: background 140ms ease, border-color 140ms ease, transform 140ms ease;
+  }
+  .hud-item:hover {
+    background: var(--accent-soft);
+    transform: scale(1.08);
+  }
+  .hud-item.active {
+    background: var(--accent-soft);
+    border-color: rgba(59, 130, 246, 0.45);
+  }
+  .hud-item.alert {
+    background: var(--err-bg);
+    border-color: var(--err-border);
+  }
+  .hud-item.warn {
+    background: var(--warn-bg);
+    border-color: var(--warn-border);
+  }
+  .hud-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--text-muted);
+  }
+  .hud-item.active .hud-dot { background: var(--accent); width: 9px; height: 9px; }
+  .hud-item.running .hud-dot { background: var(--run-fg); }
+  .hud-item.done .hud-dot { background: var(--ok-fg); }
+  .hud-item.warn .hud-dot { background: var(--warn-fg); }
+  .hud-item.alert .hud-dot { background: var(--err-fg); }
+  .hud-pair-dots {
+    display: inline-flex;
+    gap: 2px;
+    align-items: center;
+  }
+  .hud-pair-dots .hud-dot {
+    width: 6px;
+    height: 6px;
+  }
+  .hud-sep {
+    width: 14px;
+    height: 1px;
+    background: var(--card-border);
+    margin: 2px 0;
+  }
+  .hud-expand {
+    width: 26px;
+    height: 24px;
+    border-radius: 8px;
+    border: none;
+    background: transparent;
+    color: var(--text-soft);
+    font-size: 10px;
+    font-weight: 700;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .hud-expand:hover {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  /* Paired Split Task Card inside Active Tasks Rail */
+  .task-card.pair-card {
+    padding: 10px 12px;
+  }
+  .pair-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 6px;
+    padding-left: 14px;
+  }
+  .pair-badge {
+    font-size: 9.5px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--accent);
+    background: var(--accent-soft);
+    padding: 1px 6px;
+    border-radius: 999px;
+  }
+  .pair-halves {
+    display: grid;
+    grid-template-columns: 1fr 1px 1fr;
+    gap: 8px;
+    align-items: center;
+  }
+  .pair-divider {
+    width: 1px;
+    height: 26px;
+    background: var(--card-border);
+  }
+  .pair-half {
+    min-width: 0;
+    padding: 4px 6px;
+    border-radius: 8px;
+    border: 1px solid transparent;
+    cursor: pointer;
+  }
+  .pair-half.active-half {
+    background: var(--accent-soft);
+    border-color: rgba(59, 130, 246, 0.35);
+  }
+  .pair-half-title {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .pair-half-kind {
+    font-size: 10px;
+    color: var(--text-soft);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .task-card.split-anchor {
+    border-style: dashed;
+    border-color: var(--accent);
+    opacity: 0.78;
+  }
+  .anchor-badge {
+    font-size: 9.5px;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--accent);
+    background: var(--accent-soft);
+    padding: 1px 6px;
+    border-radius: 999px;
+    margin-left: auto;
   }
 
   /* Edge-to-Edge Fullscreen Mode for Content-Dense Apps */
@@ -1170,21 +1361,19 @@
     <!-- Floating Keyboard Shortcuts Cheat Sheet (toggled via ?) -->
     <div class="shortcuts-popover hidden-el" id="shortcuts-popover">
       <div class="shortcuts-head">
-        <span>Keyboard Controls (Focus-Scoped · CapsLock WASD)</span>
+        <span>Keyboard Controls (2-Level Zoom-Out OS Mode)</span>
         <button class="icon-btn" onclick="toggleShortcuts(false)" title="Close">✕</button>
       </div>
-      <div class="shortcut-row"><span>Toggle Nav / Command Mode (Global)</span><span><kbd>CapsLock</kbd></span></div>
-      <div class="shortcut-row"><span>Switch Area: Status ↔ Search ↔ App ↔ Active Tasks</span><span><kbd>Alt</kbd>+<kbd>A</kbd> / <kbd>D</kbd></span></div>
-      <div class="shortcut-row"><span>Open System Settings</span><span><kbd>Ctrl+,</kbd> · <kbd>,</kbd></span></div>
-      <div class="shortcut-row"><span>Search: Browse & Run Suggestions</span><span><kbd>W</kbd>/<kbd>S</kbd> + <kbd>Enter</kbd></span></div>
-      <div class="shortcut-row"><span>Editor: Move Cursor / Switch Area</span><span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> · <kbd>Alt</kbd>+<kbd>A</kbd>/<kbd>D</kbd></span></div>
-      <div class="shortcut-row"><span>App: Toggle Fullscreen / 50/50 Split</span><span><kbd>F</kbd> · <kbd>T</kbd></span></div>
-      <div class="shortcut-row"><span>App: Resize Width &amp; Height (or drag bottom-right ◢)</span><span><kbd>Ctrl</kbd>+<kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd></span></div>
-      <div class="shortcut-row"><span>App: Close Focused App</span><span><kbd>Q</kbd></span></div>
-      <div class="shortcut-row"><span>Active Tasks: Browse & Open</span><span><kbd>W</kbd>/<kbd>S</kbd> + <kbd>Enter</kbd></span></div>
-      <div class="shortcut-row"><span>Active Tasks: Jump Directly to Task #1–9</span><span><kbd>1</kbd>–<kbd>9</kbd></span></div>
-      <div class="shortcut-row"><span>Active Tasks: Jump to Error / Pending</span><span><kbd>E</kbd></span></div>
-      <div class="shortcut-row"><span>Active Tasks: Toggle Rail / Close Task</span><span><kbd>R</kbd> · <kbd>Q</kbd></span></div>
+      <div class="shortcut-row"><span>Zoom Out to OS Mode / Return to App</span><span><kbd>CapsLock</kbd></span></div>
+      <div class="shortcut-row"><span>Live-Preview Active Tasks &amp; Split Pairs</span><span><kbd>W</kbd>/<kbd>S</kbd></span></div>
+      <div class="shortcut-row"><span>Switch Active Half inside a Split Pair</span><span><kbd>Alt</kbd>+<kbd>A</kbd>/<kbd>D</kbd> · <kbd>A</kbd>/<kbd>D</kbd></span></div>
+      <div class="shortcut-row"><span>Pair / Unpair 50/50 Split Context</span><span><kbd>T</kbd></span></div>
+      <div class="shortcut-row"><span>Commit Preview &amp; Zoom In / Revert Preview</span><span><kbd>Enter</kbd> · <kbd>Esc</kbd></span></div>
+      <div class="shortcut-row"><span>Jump Directly to Context #1–9</span><span><kbd>1</kbd>–<kbd>9</kbd></span></div>
+      <div class="shortcut-row"><span>Open Intent Search</span><span><kbd>Space</kbd> · <kbd>Ctrl+K</kbd></span></div>
+      <div class="shortcut-row"><span>Fullscreen / Jump to Alert / Close Task</span><span><kbd>F</kbd> · <kbd>E</kbd> · <kbd>Q</kbd></span></div>
+      <div class="shortcut-row"><span>Pin/Unpin Rail · Open Settings</span><span><kbd>R</kbd> · <kbd>,</kbd></span></div>
+      <div class="shortcut-row"><span>Resize Focused App (or drag bottom-right ◢)</span><span><kbd>Ctrl</kbd>+<kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd></span></div>
     </div>
 
     <!-- Unified Navigation / Command Mode Bar (toggled via CapsLock everywhere) -->
@@ -1194,7 +1383,10 @@
     <div class="bottom-hints hidden-el" id="bottom-hints"></div>
   </section>
 
-  <!-- Right-Side Live Task Status Rail (always crisp, never dimmed) -->
+  <!-- Calm Floating Right-Edge Status-HUD (visible in App Mode when Rail is retracted) -->
+  <div class="status-hud hidden-el" id="status-hud" aria-label="Active Tasks Status HUD"></div>
+
+  <!-- Right-Side Live Task Status Rail (auto-expands in Zoom-Out OS Mode) -->
   <aside class="rail" id="rail">
     <div class="rail-top">
       <span class="rail-heading" id="rail-heading">Active Tasks</span>
@@ -1214,6 +1406,10 @@ let statusNavFocused = false;
 let railNavFocused = false;
 let splitFocusSlot = 'left';
 let commandRailIdx = 0;
+let railPreviewOrigin = null;
+let taskPairs = []; // Paired split contexts: { left: taskId, right: taskId, active: 'left' | 'right' }
+let splitPicker = null; // null | { anchorId: taskId, candidates: taskId[], idx: number }
+let railPinnedOpen = false; // In App Mode, Rail stays calm Status-HUD unless pinned open
 let railPeeking = false;
 let railPeekTimer = null;
 let alertIdsInitialized = false;
@@ -1223,6 +1419,7 @@ const appState = {}; // Local interactive widget state keyed by task.id
 const desktopEl = document.getElementById('desktop');
 const statusPillEl = document.getElementById('status-pill');
 const railEl = document.getElementById('rail');
+const statusHudEl = document.getElementById('status-hud');
 const inputEl = document.getElementById('intent-input');
 const searchShellEl = document.getElementById('search-bar-shell');
 const searchResultsEl = document.getElementById('search-results-card');
@@ -1279,31 +1476,261 @@ function toggleShortcuts(force) {
   if (state) updateNavUI();
 }
 
+function pruneTaskPairs() {
+  if (!state) return;
+  const ids = new Set(state.tasks.map(t => t.id));
+  taskPairs = taskPairs.filter(p => p.left !== p.right && ids.has(p.left) && ids.has(p.right));
+}
+
+function findPairContaining(taskId) {
+  return taskPairs.find(p => p.left === taskId || p.right === taskId) || null;
+}
+
+function buildRailContexts() {
+  if (!state) return [];
+  pruneTaskPairs();
+  const byId = Object.fromEntries(state.tasks.map(t => [t.id, t]));
+  const consumed = new Set();
+  const contexts = [];
+  for (const t of state.tasks) {
+    if (consumed.has(t.id)) continue;
+    const pair = findPairContaining(t.id);
+    if (pair && byId[pair.left] && byId[pair.right]) {
+      consumed.add(pair.left);
+      consumed.add(pair.right);
+      contexts.push({
+        type: 'pair',
+        key: `p:${pair.left}:${pair.right}`,
+        leftId: pair.left,
+        rightId: pair.right,
+        leftTask: byId[pair.left],
+        rightTask: byId[pair.right],
+        activeSlot: pair.active === 'right' ? 'right' : 'left',
+      });
+    } else {
+      consumed.add(t.id);
+      contexts.push({
+        type: 'single',
+        key: `s:${t.id}`,
+        id: t.id,
+        task: t,
+      });
+    }
+  }
+  return contexts;
+}
+
+function currentContextSnapshot() {
+  if (!state) return null;
+  if (isSplitActive() && state.focused_id != null && state.split_right_id != null) {
+    return {
+      type: 'pair',
+      leftId: state.focused_id,
+      rightId: state.split_right_id,
+      activeSlot: splitFocusSlot === 'right' ? 'right' : 'left',
+    };
+  }
+  if (state.focused_id != null) {
+    return { type: 'single', id: state.focused_id };
+  }
+  return null;
+}
+
+function currentActiveContextIndex(contexts) {
+  if (!state || contexts.length === 0) return 0;
+  if (isSplitActive() && state.focused_id != null && state.split_right_id != null) {
+    const pIdx = contexts.findIndex(
+      c => c.type === 'pair' && c.leftId === state.focused_id && c.rightId === state.split_right_id
+    );
+    if (pIdx >= 0) return pIdx;
+  }
+  const activeId = currentActiveTaskId();
+  const idx = contexts.findIndex(c =>
+    c.type === 'pair' ? (c.leftId === activeId || c.rightId === activeId) : c.id === activeId
+  );
+  return idx >= 0 ? idx : 0;
+}
+
+function currentActiveTaskId() {
+  if (!state) return null;
+  if (isSplitActive() && splitFocusSlot === 'right' && state.split_right_id != null) {
+    return state.split_right_id;
+  }
+  return state.focused_id ?? null;
+}
+
+function captureRailPreviewOrigin() {
+  if (!state || railPreviewOrigin) return;
+  railPreviewOrigin = currentContextSnapshot();
+}
+
+function clearRailPreviewOrigin() {
+  railPreviewOrigin = null;
+}
+
+async function applyContext(ctx) {
+  if (!ctx) return;
+  if (ctx.type === 'pair') {
+    const slot = ctx.activeSlot === 'right' ? 'right' : 'left';
+    await postAction({ focus_pair: `${ctx.leftId}:${ctx.rightId}:${slot}` });
+    setSplitFocusSlot(slot);
+  } else {
+    await postAction({ focus_single: String(ctx.id) });
+    setSplitFocusSlot('left');
+  }
+}
+
+async function startSplitPicker(anchorId) {
+  if (!state || state.tasks.length < 2) return;
+  pruneTaskPairs();
+  const candidates = state.tasks.filter(t => t.id !== anchorId).map(t => t.id);
+  if (candidates.length === 0) return;
+
+  // Prefer the next unpaired task after anchorId as the initial live preview
+  const anchorPos = state.tasks.findIndex(t => t.id === anchorId);
+  let initialId = candidates[0];
+  for (let off = 1; off < state.tasks.length; off++) {
+    const cand = state.tasks[(anchorPos + off) % state.tasks.length];
+    if (cand && cand.id !== anchorId && !findPairContaining(cand.id)) {
+      initialId = cand.id;
+      break;
+    }
+  }
+  const idx = Math.max(0, candidates.indexOf(initialId));
+  splitPicker = { anchorId, candidates, idx };
+  navMode = true;
+  railNavFocused = true;
+  if (document.activeElement && document.activeElement !== document.body) {
+    document.activeElement.blur();
+  }
+  await postAction({ focus_pair: `${anchorId}:${candidates[idx]}:right` });
+  setSplitFocusSlot('right');
+  updateNavUI();
+}
+
+async function stepSplitPicker(delta) {
+  if (!splitPicker || splitPicker.candidates.length === 0) return;
+  const len = splitPicker.candidates.length;
+  splitPicker.idx = ((splitPicker.idx + delta) % len + len) % len;
+  const partnerId = splitPicker.candidates[splitPicker.idx];
+  await postAction({ focus_pair: `${splitPicker.anchorId}:${partnerId}:right` });
+  setSplitFocusSlot('right');
+  if (document.activeElement && document.activeElement.closest('.stage')) {
+    document.activeElement.blur();
+  }
+  updateNavUI();
+}
+
+async function commitSplitPicker(explicitPartnerId = null, zoomIn = true) {
+  if (!splitPicker) return;
+  const anchorId = splitPicker.anchorId;
+  const partnerId = explicitPartnerId != null
+    ? explicitPartnerId
+    : splitPicker.candidates[splitPicker.idx];
+  splitPicker = null;
+  if (partnerId == null || partnerId === anchorId) {
+    await postAction({ focus_single: String(anchorId) });
+    setSplitFocusSlot('left');
+    updateNavUI();
+    return;
+  }
+  taskPairs = taskPairs.filter(
+    p => p.left !== anchorId && p.right !== anchorId && p.left !== partnerId && p.right !== partnerId
+  );
+  taskPairs.push({ left: anchorId, right: partnerId, active: 'left' });
+  clearRailPreviewOrigin();
+  await postAction({ focus_pair: `${anchorId}:${partnerId}:left` });
+  setSplitFocusSlot('left');
+  const contexts = buildRailContexts();
+  commandRailIdx = currentActiveContextIndex(contexts);
+  if (zoomIn) {
+    navMode = false;
+    focusActiveTaskCard(true);
+  } else {
+    updateNavUI();
+  }
+}
+
+async function cancelSplitPicker() {
+  if (!splitPicker) return;
+  const anchorId = splitPicker.anchorId;
+  splitPicker = null;
+  await postAction({ focus_single: String(anchorId) });
+  setSplitFocusSlot('left');
+  const contexts = buildRailContexts();
+  commandRailIdx = currentActiveContextIndex(contexts);
+  updateNavUI();
+}
+
+async function toggleTaskPair() {
+  if (!state || state.tasks.length < 2) return;
+  if (splitPicker) {
+    await commitSplitPicker(null, true);
+    return;
+  }
+  pruneTaskPairs();
+  if (isSplitActive() && state.focused_id != null && state.split_right_id != null) {
+    const keepId = currentActiveTaskId() ?? state.focused_id;
+    taskPairs = taskPairs.filter(
+      p => !(p.left === state.focused_id && p.right === state.split_right_id)
+    );
+    await postAction({ focus_single: String(keepId) });
+    setSplitFocusSlot('left');
+    const contexts = buildRailContexts();
+    commandRailIdx = currentActiveContextIndex(contexts);
+    updateNavUI();
+  } else if (state.focused_id != null) {
+    await startSplitPicker(state.focused_id);
+  }
+}
+
+async function switchPairHalf(slot, focusInput = false) {
+  if (!isSplitActive() || !state || state.focused_id == null || state.split_right_id == null) return;
+  const next = slot === 'right' ? 'right' : 'left';
+  const pair = taskPairs.find(
+    p => p.left === state.focused_id && p.right === state.split_right_id
+  );
+  if (pair) pair.active = next;
+  setSplitFocusSlot(next);
+  await postAction({ focus_pair: `${state.focused_id}:${state.split_right_id}:${next}` });
+  setSplitFocusSlot(next);
+  if (focusInput && !navMode) {
+    focusActiveTaskCard(true);
+    return;
+  }
+  if (navMode && document.activeElement && document.activeElement.closest('.stage')) {
+    document.activeElement.blur();
+  }
+  updateNavUI();
+}
+
 function setNavMode(on) {
   navMode = Boolean(on);
   if (navMode) {
     shortcutsOpen = false;
     shortcutsEl.classList.add('hidden-el');
-    const active = document.activeElement;
-    const inStage = Boolean(active && active.closest('.stage'));
-    const inSearch = Boolean(state && state.intent_open);
-    const inStatus = Boolean(active && active.closest('.status-pill'));
-    statusNavFocused = inStatus;
-    railNavFocused = !isRailEffectivelyHidden() && !inStage && !inSearch && !inStatus;
-    if (state && state.tasks.length > 0) {
-      const idx = state.tasks.findIndex(t => t.id === state.focused_id);
-      commandRailIdx = idx >= 0 ? idx : 0;
-    } else {
-      commandRailIdx = 0;
-    }
-  } else {
-    const wasAppNav = currentNavContext() === 'app';
     statusNavFocused = false;
-    railNavFocused = false;
-    if (wasAppNav) {
-      focusActiveTaskCard(true);
+    railNavFocused = true;
+    captureRailPreviewOrigin();
+    if (document.activeElement && document.activeElement !== document.body && document.activeElement !== inputEl) {
+      document.activeElement.blur();
+    }
+    const contexts = buildRailContexts();
+    commandRailIdx = currentActiveContextIndex(contexts);
+  } else {
+    if (splitPicker) {
+      commitSplitPicker(null, true);
       return;
     }
+    clearRailPreviewOrigin();
+    statusNavFocused = false;
+    railNavFocused = false;
+    if (state && state.intent_open) {
+      postAction({ key: 'Escape' }).then(() => focusActiveTaskCard(true));
+      return;
+    }
+    focusActiveTaskCard(true);
+    return;
   }
   if (state) updateNavUI();
 }
@@ -1350,17 +1777,94 @@ async function toggleIntentAndFocus() {
   }
 }
 
-async function openTaskFromRail(taskId) {
+async function openContext(ctx, zoomIn = true) {
+  if (!ctx) return;
+  clearRailPreviewOrigin();
   statusNavFocused = false;
-  railNavFocused = false;
+  railNavFocused = !zoomIn;
   if (document.activeElement && document.activeElement.closest('.rail')) {
     document.activeElement.blur();
   }
-  await postAction({ focus: String(taskId) });
-  focusActiveTaskCard();
+  await applyContext(ctx);
+  if (zoomIn) {
+    navMode = false;
+    focusActiveTaskCard(true);
+  } else {
+    updateNavUI();
+  }
+}
+
+async function openContextByIndex(idx, zoomIn = true) {
+  const contexts = buildRailContexts();
+  const ctx = contexts[idx];
+  if (!ctx) return;
+  commandRailIdx = idx;
+  await openContext(ctx, zoomIn);
+}
+
+async function openPairHalf(leftId, rightId, slot, event) {
+  if (event) event.stopPropagation();
+  const pair = taskPairs.find(p => p.left === leftId && p.right === rightId);
+  if (pair) pair.active = slot;
+  await openContext({ type: 'pair', leftId, rightId, activeSlot: slot }, true);
+}
+
+async function openTaskFromRail(taskId) {
+  const contexts = buildRailContexts();
+  const idx = contexts.findIndex(c =>
+    c.type === 'pair' ? (c.leftId === taskId || c.rightId === taskId) : c.id === taskId
+  );
+  if (idx >= 0) {
+    await openContextByIndex(idx, true);
+    return;
+  }
+  clearRailPreviewOrigin();
+  navMode = false;
+  await postAction({ focus_single: String(taskId) });
+  focusActiveTaskCard(true);
+}
+
+async function previewRailTaskAt(nextIdx) {
+  const contexts = buildRailContexts();
+  if (contexts.length === 0) return;
+  captureRailPreviewOrigin();
+  railNavFocused = true;
+  const active = document.activeElement;
+  if (active && active.closest('.stage')) active.blur();
+  commandRailIdx = ((nextIdx % contexts.length) + contexts.length) % contexts.length;
+  const target = contexts[commandRailIdx];
+  if (!target) {
+    updateNavUI();
+    return;
+  }
+  await applyContext(target);
+  // Stay zoomed out in OS Mode while stage live-previews the selected context
+  railNavFocused = true;
+  if (document.activeElement && document.activeElement.closest('.stage')) {
+    document.activeElement.blur();
+  }
+  updateNavUI();
+}
+
+async function cancelRailPreviewAndExit() {
+  const origin = railPreviewOrigin;
+  clearRailPreviewOrigin();
+  statusNavFocused = false;
+  railNavFocused = false;
+  if (origin && state) {
+    const ids = new Set(state.tasks.map(t => t.id));
+    if (origin.type === 'pair' && ids.has(origin.leftId) && ids.has(origin.rightId)) {
+      await applyContext(origin);
+    } else if (origin.type === 'single' && ids.has(origin.id)) {
+      await applyContext(origin);
+    }
+  }
+  navMode = false;
+  focusActiveTaskCard(true);
 }
 
 async function focusStatusNav() {
+  clearRailPreviewOrigin();
   railNavFocused = false;
   statusNavFocused = true;
   if (state && state.intent_open) {
@@ -1376,6 +1880,7 @@ async function focusStatusNav() {
 async function focusRailNav() {
   statusNavFocused = false;
   railNavFocused = true;
+  captureRailPreviewOrigin();
   if (document.activeElement && document.activeElement !== document.body) {
     document.activeElement.blur();
   }
@@ -1383,13 +1888,15 @@ async function focusRailNav() {
     await postAction({ key: 'Escape' });
   }
   if (state && state.tasks.length > 0) {
-    const idx = state.tasks.findIndex(t => t.id === state.focused_id);
+    const activeId = currentActiveTaskId();
+    const idx = state.tasks.findIndex(t => t.id === activeId);
     if (idx >= 0) commandRailIdx = idx;
   }
   updateNavUI();
 }
 
 async function focusAppNav(slot) {
+  clearRailPreviewOrigin();
   statusNavFocused = false;
   railNavFocused = false;
   if (state && state.intent_open) {
@@ -1400,6 +1907,7 @@ async function focusAppNav(slot) {
 }
 
 async function focusSearchNav() {
+  clearRailPreviewOrigin();
   statusNavFocused = false;
   railNavFocused = false;
   if (state && !state.intent_open) {
@@ -1556,10 +2064,16 @@ function isRailAutoHiddenForSplit() {
   return isSplitActive() && window.innerWidth < SPLIT_WITH_RAIL_MIN_WIDTH;
 }
 function isRailEffectivelyHidden() {
-  return Boolean(state && (state.rail_mode === 'Hidden' || isRailAutoHiddenForSplit()));
+  if (!state) return true;
+  // In Zoom-Out OS Mode, Active Tasks Rail always slides in smoothly for overview!
+  if (navMode) return false;
+  // In App Mode, stay calm (Status-HUD) unless explicitly pinned open
+  if (!railPinnedOpen) return true;
+  return Boolean(state.rail_mode === 'Hidden' || isRailAutoHiddenForSplit());
 }
 function setRailMode(mode) {
   clearRailPeek();
+  railPinnedOpen = mode === 'Expanded';
   postAction({ rail: mode });
 }
 function clearRailPeek() {
@@ -1586,18 +2100,9 @@ function triggerRailPeek(durationMs = 1100) {
 }
 async function toggleRailWithFocus() {
   clearRailPeek();
-  await postAction({ key: 'ToggleRail' });
-  if (state && state.rail_mode === 'Hidden') {
-    railNavFocused = false;
-    if (document.activeElement && document.activeElement.closest('.rail')) {
-      document.activeElement.blur();
-    }
-    if (state.tasks.length > 0 && state.focused_id != null) {
-      focusActiveTaskCard();
-    } else {
-      updateNavUI();
-    }
-  }
+  railPinnedOpen = !railPinnedOpen;
+  await postAction({ rail: railPinnedOpen ? 'Expanded' : 'Hidden' });
+  updateNavUI();
 }
 async function openSettings() {
   statusNavFocused = false;
@@ -2024,7 +2529,7 @@ function renderCard(task, isFocused, slot = 'left') {
     : `<button class="icon-btn" onclick="sendKey('ToggleFullscreen')" title="Fullscreen (F in Nav Mode)">
          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
        </button>`;
-  const splitBtn = `<button class="icon-btn ${state.split_right_id != null ? 'active-tool' : ''}" onclick="sendKey('ToggleSplit')" title="Toggle 50/50 Split (T in Nav Mode)">
+  const splitBtn = `<button class="icon-btn ${state.split_right_id != null ? 'active-tool' : ''}" onclick="toggleTaskPair()" title="Pair / Unpair 50/50 Split (T in OS Mode)">
       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="12" y1="3" x2="12" y2="21"/></svg>
     </button>`;
   const closeBtn = `<button class="icon-btn" onclick="closeTask(${task.id})" title="Close task (Q in Nav Mode)">
@@ -2101,35 +2606,172 @@ function renderSuggestions() {
   }).join('');
 }
 
+function hudToneClass(statusKind) {
+  if (statusKind === 'Error') return 'alert';
+  if (statusKind === 'PendingInput') return 'warn';
+  if (statusKind === 'InProgress') return 'running';
+  if (statusKind === 'Done') return 'done';
+  return '';
+}
+
+function renderStatusHud(contexts, activeIdx) {
+  if (!statusHudEl || !state) return;
+  const hasTasks = state.tasks.length > 0 && state.focused_id != null;
+  const isFullscreenActive = Boolean(state.is_fullscreen && !state.intent_open && hasTasks);
+  const showHud = !navMode && !isFullscreenActive && isRailEffectivelyHidden() && contexts.length > 0;
+  statusHudEl.classList.toggle('hidden-el', !showHud);
+  if (!showHud) return;
+
+  const itemsHtml = contexts.map((ctx, idx) => {
+    const isActive = idx === activeIdx;
+    if (ctx.type === 'pair') {
+      const toneL = hudToneClass(ctx.leftTask.status_kind);
+      const toneR = hudToneClass(ctx.rightTask.status_kind);
+      const itemTone = (toneL === 'alert' || toneR === 'alert')
+        ? 'alert'
+        : (toneL === 'warn' || toneR === 'warn')
+          ? 'warn'
+          : (toneL === 'running' || toneR === 'running')
+            ? 'running'
+            : '';
+      const tip = `#${idx + 1} Split: ${ctx.leftTask.title} | ${ctx.rightTask.title}`;
+      return `
+        <button class="hud-item ${isActive ? 'active' : ''} ${itemTone}"
+                onclick="openContextByIndex(${idx}, true)"
+                title="${esc(tip)}">
+          <span class="hud-pair-dots">
+            <span class="hud-dot"></span>
+            <span class="hud-dot"></span>
+          </span>
+        </button>
+      `;
+    }
+    const tone = hudToneClass(ctx.task.status_kind);
+    const tip = `#${idx + 1} ${ctx.task.title} — ${ctx.task.status_text}`;
+    return `
+      <button class="hud-item ${isActive ? 'active' : ''} ${tone}"
+              onclick="openContextByIndex(${idx}, true)"
+              title="${esc(tip)}">
+        <span class="hud-dot"></span>
+      </button>
+    `;
+  }).join('');
+
+  statusHudEl.innerHTML = `
+    <button class="hud-expand" onclick="setNavMode(true)" title="Zoom Out to OS Mode (CapsLock)">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
+    </button>
+    <div class="hud-sep"></div>
+    ${itemsHtml}
+  `;
+}
+
 function renderRail() {
   if (!state) return;
-  if (state.tasks.length === 0) {
+  const contexts = buildRailContexts();
+  if (contexts.length === 0) {
     commandRailIdx = 0;
-  } else if (commandRailIdx >= state.tasks.length) {
-    commandRailIdx = state.tasks.length - 1;
+  } else if (commandRailIdx >= contexts.length) {
+    commandRailIdx = contexts.length - 1;
   }
-  const railNav = navMode && currentNavContext() === 'rail';
+  const activeIdx = currentActiveContextIndex(contexts);
   const hidden = isRailEffectivelyHidden();
   railEl.className = 'rail'
     + (hidden ? ' hidden' : '')
     + (railPeeking && hidden ? ' peek' : '');
   const headingEl = document.getElementById('rail-heading');
   if (headingEl) {
-    headingEl.textContent = `Active Tasks (${state.tasks.length})`;
+    if (splitPicker) {
+      headingEl.textContent = 'Pick Split Partner';
+    } else {
+      const pairCount = contexts.filter(c => c.type === 'pair').length;
+      headingEl.textContent = pairCount > 0
+        ? `Active Tasks (${contexts.length} · ${pairCount} Split)`
+        : `Active Tasks (${contexts.length})`;
+    }
   }
-  document.getElementById('rail-list').innerHTML = state.tasks.length === 0
+  if (splitPicker) {
+    const selectedPartnerId = splitPicker.candidates[splitPicker.idx];
+    document.getElementById('rail-list').innerHTML = state.tasks.map((t, idx) => {
+      const isAnchor = t.id === splitPicker.anchorId;
+      const isPicked = t.id === selectedPartnerId;
+      const numBadge = idx < 9
+        ? `<span class="tc-num" title="Shortcut #${idx + 1}">${idx + 1}</span>`
+        : '';
+      const anchorBadge = isAnchor ? `<span class="anchor-badge">Left</span>` : '';
+      const clickAttr = isAnchor
+        ? `onclick="cancelSplitPicker()"`
+        : `onclick="commitSplitPicker(${t.id}, true)"`;
+      return `
+        <div class="task-card ${cardStateClass(t.status_kind)} ${isAnchor ? 'split-anchor' : ''} ${isPicked ? 'cmd-selected active' : ''}"
+             role="button" tabindex="0"
+             ${clickAttr}
+             title="${isAnchor ? 'Pinned on Left (click to cancel)' : 'Pair with ' + esc(t.title)}">
+          ${numBadge}
+          <div class="tc-head">
+            <span class="tc-badge ${badgeClass(t.status_kind)}">${statusSvg(t.status_kind)}</span>
+            <span class="tc-title">${esc(t.title)}</span>
+            ${anchorBadge}
+          </div>
+          <div class="tc-foot">
+            <span class="tc-kind">${esc(t.kind_label)}</span>
+            ${renderTaskStatusDetail(t)}
+          </div>
+        </div>
+      `;
+    }).join('');
+    renderStatusHud(contexts, activeIdx);
+    return;
+  }
+  document.getElementById('rail-list').innerHTML = contexts.length === 0
     ? `<div style="font-size:12px;color:var(--text-muted);padding:12px 4px;">No active tasks yet.</div>`
-    : state.tasks.map((t, idx) => {
-        const active = t.id === state.focused_id;
-        const cmdSel = railNav && idx === commandRailIdx;
+    : contexts.map((ctx, idx) => {
+        const isActive = idx === activeIdx;
+        const cmdSel = navMode && idx === commandRailIdx;
         const numBadge = idx < 9
           ? `<span class="tc-num" title="Shortcut #${idx + 1}">${idx + 1}</span>`
           : '';
+        if (ctx.type === 'pair') {
+          const leftActive = isActive && splitFocusSlot === 'left';
+          const rightActive = isActive && splitFocusSlot === 'right';
+          const pairTone = (ctx.leftTask.status_kind === 'Error' || ctx.rightTask.status_kind === 'Error')
+            ? 'state-err'
+            : (ctx.leftTask.status_kind === 'PendingInput' || ctx.rightTask.status_kind === 'PendingInput')
+              ? 'state-warn'
+              : (ctx.leftTask.status_kind === 'InProgress' || ctx.rightTask.status_kind === 'InProgress')
+                ? 'state-run'
+                : 'state-idle';
+          return `
+            <div class="task-card pair-card ${pairTone} ${isActive ? 'active' : ''} ${cmdSel ? 'cmd-selected' : ''}"
+                 role="button" tabindex="0"
+                 onclick="openContextByIndex(${idx}, true)"
+                 title="Split Pair: ${esc(ctx.leftTask.title)} | ${esc(ctx.rightTask.title)}">
+              ${numBadge}
+              <div class="pair-header">
+                <span class="pair-badge">50/50 Split</span>
+              </div>
+              <div class="pair-halves">
+                <div class="pair-half ${leftActive ? 'active-half' : ''}"
+                     onclick="openPairHalf(${ctx.leftId}, ${ctx.rightId}, 'left', event)">
+                  <div class="pair-half-title">${esc(ctx.leftTask.title)}</div>
+                  <div class="pair-half-kind">${esc(ctx.leftTask.kind_label)}</div>
+                </div>
+                <div class="pair-divider"></div>
+                <div class="pair-half ${rightActive ? 'active-half' : ''}"
+                     onclick="openPairHalf(${ctx.leftId}, ${ctx.rightId}, 'right', event)">
+                  <div class="pair-half-title">${esc(ctx.rightTask.title)}</div>
+                  <div class="pair-half-kind">${esc(ctx.rightTask.kind_label)}</div>
+                </div>
+              </div>
+            </div>
+          `;
+        }
+        const t = ctx.task;
         return `
-          <div class="task-card ${cardStateClass(t.status_kind)} ${active ? 'active' : ''} ${cmdSel ? 'cmd-selected' : ''}"
+          <div class="task-card ${cardStateClass(t.status_kind)} ${isActive ? 'active' : ''} ${cmdSel ? 'cmd-selected' : ''}"
                role="button" tabindex="0"
-               onclick="openTaskFromRail(${t.id})"
-               onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();openTaskFromRail(${t.id});}"
+               onclick="openContextByIndex(${idx}, true)"
+               onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();openContextByIndex(${idx}, true);}"
                title="${esc(t.title)} — ${esc(t.status_text)}">
             ${numBadge}
             <button class="tc-close" onclick="closeTask(${t.id}, event)" title="Close task">✕</button>
@@ -2145,6 +2787,8 @@ function renderRail() {
           </div>
         `;
       }).join('');
+
+  renderStatusHud(contexts, activeIdx);
 }
 
 let lastBottomHintsHtml = '';
@@ -2160,7 +2804,10 @@ function renderBottomHints() {
   bottomHintsEl.classList.toggle('hidden-el', hideHints);
   if (hideHints) return;
 
-  const navBtn = `<button class="hint-chip" onclick="setNavMode(true)" title="Switch to WASD Navigation / Command Mode"><kbd>CapsLock</kbd> Nav Mode</button>`;
+  const navBtn = `<button class="hint-chip" onclick="setNavMode(true)" title="Zoom Out to OS Overview"><kbd>CapsLock</kbd> OS Overview</button>`;
+  const splitSwitchBtn = isSplitActive()
+    ? `<button class="hint-chip" onclick="switchPairHalf(splitFocusSlot === 'right' ? 'left' : 'right', true)" title="Switch Active Split Half"><kbd>Alt</kbd>+<kbd>A</kbd>/<kbd>D</kbd> Switch Split</button>`
+    : '';
   const helpBtn = `<button class="hint-chip" onclick="toggleShortcuts()" title="All Keyboard Shortcuts"><kbd>?</kbd> Shortcuts</button>`;
 
   let html;
@@ -2180,11 +2827,13 @@ function renderBottomHints() {
   } else if (ctx === 'editor') {
     html = `
       ${navBtn}
+      ${splitSwitchBtn}
       <button class="hint-chip" onclick="if(document.activeElement)document.activeElement.blur()"><kbd>Esc</kbd> Leave Editor</button>
     `;
   } else {
     html = `
       ${navBtn}
+      ${splitSwitchBtn}
       ${helpBtn}
     `;
   }
@@ -2197,77 +2846,51 @@ function renderBottomHints() {
 
 function updateNavUI() {
   if (!state) return;
-  const hasTasks = state.tasks.length > 0 && state.focused_id != null;
-  const isFullscreenActive = Boolean(state.is_fullscreen && !state.intent_open && hasTasks);
-  const ctx = currentNavContext();
-  const isStatusNav = navMode && ctx === 'status';
-  const isSearchNav = navMode && ctx === 'search';
-  const isAppNav = navMode && (ctx === 'app' || ctx === 'editor');
-  const isRailNav = navMode && ctx === 'rail';
+  const isSearchOpen = Boolean(state.intent_open);
+  const split = isSplitActive();
 
+  desktopEl.classList.toggle('os-mode', navMode);
   desktopEl.classList.toggle('nav-active', navMode);
-  desktopEl.classList.toggle('nav-desktop', isRailNav);
-  desktopEl.classList.toggle('nav-region-status', isStatusNav);
-  desktopEl.classList.toggle('nav-region-search', isSearchNav);
-  desktopEl.classList.toggle('nav-region-app', isAppNav);
-  desktopEl.classList.toggle('nav-region-rail', isRailNav);
-  searchShellEl.classList.toggle('nav-mode', isSearchNav);
+  desktopEl.classList.toggle('nav-desktop', navMode && !isSearchOpen);
+  desktopEl.classList.toggle('nav-region-search', navMode && isSearchOpen);
+  desktopEl.classList.toggle('nav-region-rail', navMode && !isSearchOpen);
+  desktopEl.classList.toggle('nav-region-status', false);
+  desktopEl.classList.toggle('nav-region-app', false);
+  searchShellEl.classList.toggle('nav-mode', navMode && isSearchOpen);
   commandBarEl.classList.toggle('hidden-el', !navMode);
   renderBottomHints();
 
   if (navMode) {
-    if (ctx === 'status') {
+    if (splitPicker) {
       commandBarEl.innerHTML = `
-        <span class="cmd-pill-label">NAV · Status</span>
-        <span><kbd>Alt</kbd>+<kbd>A</kbd>/<kbd>D</kbd> Area</span>
-        <span><kbd>A</kbd>/<kbd>D</kbd> Icons</span>
+        <span class="cmd-pill-label">OS · Pick Split Partner</span>
+        <span><kbd>W</kbd>/<kbd>S</kbd> Preview Partner</span>
+        <span><kbd>1</kbd>–<kbd>9</kbd> Pick Directly</span>
+        <span><kbd>Enter</kbd>/<kbd>T</kbd> Pair</span>
+        <span><kbd>Esc</kbd> Cancel</span>
+      `;
+    } else if (isSearchOpen) {
+      commandBarEl.innerHTML = `
+        <span class="cmd-pill-label">OS · Search</span>
+        <span><kbd>↑</kbd>/<kbd>↓</kbd> Choose</span>
         <span><kbd>Enter</kbd> Open</span>
-        <span><kbd>,</kbd> Settings</span>
-        <span><kbd>CapsLock</kbd> Exit</span>
-      `;
-    } else if (ctx === 'search') {
-      commandBarEl.innerHTML = `
-        <span class="cmd-pill-label">NAV · Search</span>
-        <span><kbd>Alt</kbd>+<kbd>A</kbd>/<kbd>D</kbd> Area</span>
-        <span><kbd>W</kbd>/<kbd>S</kbd> List</span>
-        <span><kbd>Enter</kbd> Run</span>
-        <span><kbd>CapsLock</kbd> Type</span>
-        <span><kbd>Esc</kbd> Back</span>
-      `;
-    } else if (ctx === 'editor') {
-      commandBarEl.innerHTML = `
-        <span class="cmd-pill-label">NAV · Editor</span>
-        <span><kbd>Alt</kbd>+<kbd>A</kbd>/<kbd>D</kbd> Area</span>
-        <span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> Cursor</span>
-        <span><kbd>Tab</kbd> Rail</span>
-        <span><kbd>CapsLock</kbd> Type</span>
-        <span><kbd>Esc</kbd> Exit Nav</span>
-      `;
-    } else if (ctx === 'app') {
-      const appLabel = isSplitActive()
-        ? (splitFocusSlot === 'right' ? 'NAV · App (Right)' : 'NAV · App (Left)')
-        : 'NAV · App';
-      commandBarEl.innerHTML = `
-        <span class="cmd-pill-label">${appLabel}</span>
-        <span><kbd>Alt</kbd>+<kbd>A</kbd>/<kbd>D</kbd> Area</span>
-        <span><kbd>W</kbd>/<kbd>S</kbd> Controls</span>
-        <span><kbd>Space</kbd> Search</span>
-        <span><kbd>F</kbd> Full</span>
-        <span><kbd>T</kbd> Split</span>
-        <span><kbd>Q</kbd> Close</span>
-        <span><kbd>CapsLock</kbd> Exit</span>
+        <span><kbd>Esc</kbd> Back to OS</span>
+        <span><kbd>CapsLock</kbd> App</span>
       `;
     } else {
+      const pairHint = split
+        ? `<span><kbd>A</kbd>/<kbd>D</kbd> ${splitFocusSlot === 'right' ? 'Right' : 'Left'} Half</span><span><kbd>T</kbd> Unpair</span>`
+        : `<span><kbd>T</kbd> Split Pair</span>`;
       commandBarEl.innerHTML = `
-        <span class="cmd-pill-label">NAV · Tasks</span>
-        <span><kbd>Alt</kbd>+<kbd>A</kbd>/<kbd>D</kbd> Area</span>
-        <span><kbd>W</kbd>/<kbd>S</kbd> Browse</span>
-        <span><kbd>Enter</kbd> Open</span>
-        <span><kbd>1</kbd>–<kbd>9</kbd> Task</span>
-        <span><kbd>E</kbd> Alert</span>
-        <span><kbd>R</kbd> Rail</span>
+        <span class="cmd-pill-label">OS Overview</span>
+        <span><kbd>W</kbd>/<kbd>S</kbd> Tasks</span>
+        ${pairHint}
+        <span><kbd>Space</kbd> Search</span>
+        <span><kbd>1</kbd>–<kbd>9</kbd> Jump</span>
+        <span><kbd>F</kbd> Full</span>
         <span><kbd>Q</kbd> Close</span>
-        <span><kbd>CapsLock</kbd> Exit</span>
+        <span><kbd>Esc</kbd> Revert</span>
+        <span><kbd>Enter</kbd>/<kbd>CapsLock</kbd> Zoom In</span>
       `;
     }
   }
@@ -2511,212 +3134,145 @@ window.addEventListener('keydown', (e) => {
     return;
   }
 
-  // Unified Navigation / Command Mode (active after 1x CapsLock)
+  // Level 2: Zoom-Out OS Mode (active after 1x CapsLock — zero region-switching needed!)
   if (navMode) {
-    // Global region switch across all contexts (Status ↔ Search ↔ App/Editor ↔ Tasks): Alt+A / Alt+D
-    if (e.altKey && !e.ctrlKey && !e.metaKey && (k === 'a' || e.code === 'KeyA')) {
-      e.preventDefault();
-      cycleNavRegion(-1);
-      return;
-    }
-    if (e.altKey && !e.ctrlKey && !e.metaKey && (k === 'd' || e.code === 'KeyD')) {
-      e.preventDefault();
-      cycleNavRegion(1);
-      return;
-    }
-
-    // 0) Top-Left Status Bar (A/D or Left/Right steps through icons, Alt+A/D switches desktop region)
-    if (ctx === 'status') {
-      if (e.code === 'Space' && e.repeat) { e.preventDefault(); return; }
-      e.preventDefault();
-      if (k === 'escape') { setNavMode(false); return; }
-      if (e.key === 'Tab') { focusRailNav(); return; }
-      if (e.code === 'Space' || k === '/') { focusSearchNav(); return; }
-      if (k === 'r') { toggleRailWithFocus(); return; }
-      if (e.key === ',') { openSettings(); return; }
-      const btns = statusPillButtons();
-      const curIdx = btns.indexOf(active);
-      if (e.key === 'ArrowLeft' || k === 'a') {
-        if (btns.length > 0) {
-          const nextIdx = curIdx <= 0 ? btns.length - 1 : curIdx - 1;
-          btns[nextIdx].focus();
-        }
-        return;
-      }
-      if (e.key === 'ArrowRight' || k === 'd') {
-        if (btns.length > 0) {
-          const nextIdx = curIdx < 0 || curIdx + 1 >= btns.length ? 0 : curIdx + 1;
-          btns[nextIdx].focus();
-        }
-        return;
-      }
+    // When Intent Search is open inside OS Mode, typing filters live; Esc returns to OS Overview
+    if (state && state.intent_open) {
+      if (e.key === 'ArrowDown') { e.preventDefault(); sendKey('Down'); return; }
+      if (e.key === 'ArrowUp') { e.preventDefault(); sendKey('Up'); return; }
       if (e.key === 'Enter') {
-        if (active && active.tagName === 'BUTTON' && active.closest('.status-pill')) {
-          active.click();
-        } else if (btns.length > 0) {
-          btns[0].click();
-        }
-        return;
-      }
-      if (e.key === '?') { toggleShortcuts(true); return; }
-      return;
-    }
-
-    // 1) Search Field & Suggestions List
-    if (ctx === 'search') {
-      if (e.key === ',') { e.preventDefault(); openSettings(); return; }
-      if (e.key === 'Tab') { e.preventDefault(); focusRailNav(); return; }
-      if (e.key === 'ArrowDown' || k === 's') { e.preventDefault(); sendKey('Down'); return; }
-      if (e.key === 'ArrowUp' || k === 'w') { e.preventDefault(); sendKey('Up'); return; }
-      if (e.key === 'ArrowLeft' || k === 'a') { e.preventDefault(); moveCaret(inputEl, 'left'); return; }
-      if (e.key === 'ArrowRight' || k === 'd') { e.preventDefault(); moveCaret(inputEl, 'right'); return; }
-      if (e.key === 'Enter') { e.preventDefault(); postAction({ key: 'Enter' }).then(() => focusActiveTaskCard()); return; }
-      if (e.key === 'Escape') { e.preventDefault(); escapeFromSearch(); return; }
-      // Prevent stray characters from being typed into the search input while in NAV mode
-      if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.length === 1) {
         e.preventDefault();
+        clearRailPreviewOrigin();
+        navMode = false;
+        postAction({ key: 'Enter' }).then(() => focusActiveTaskCard(true));
+        return;
       }
-      return;
-    }
-
-    // 2) Inside Text Editor / Calculator / Spreadsheet Cell
-    if (ctx === 'editor') {
-      if (e.key === 'Tab') { e.preventDefault(); focusRailNav(); return; }
-      if (e.key === 'Escape') { e.preventDefault(); setNavMode(false); return; }
-      if (e.key === 'ArrowUp' || k === 'w') { e.preventDefault(); moveCaret(active, 'up'); return; }
-      if (e.key === 'ArrowDown' || k === 's') { e.preventDefault(); moveCaret(active, 'down'); return; }
-      if (e.key === 'ArrowLeft' || k === 'a') { e.preventDefault(); moveCaret(active, 'left'); return; }
-      if (e.key === 'ArrowRight' || k === 'd') { e.preventDefault(); moveCaret(active, 'right'); return; }
-      if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.length === 1) {
+      if (e.key === 'Escape') {
         e.preventDefault();
+        postAction({ key: 'Escape' }).then(() => {
+          if (document.activeElement === inputEl) inputEl.blur();
+          updateNavUI();
+        });
+        return;
       }
       return;
     }
 
-    // 3) Focused App Card (non-editor tasks: Background Jobs, Settings, Web Results)
-    if (ctx === 'app') {
-      if (e.code === 'Space' && e.repeat) { e.preventDefault(); return; }
-      e.preventDefault();
-      if (k === 'escape') { setNavMode(false); return; }
-      if (e.key === 'Tab') { focusRailNav(); return; }
-      if (e.code === 'Space' || k === '/') { focusSearchNav(); return; }
-      const card = stageEl.querySelector('.card.focused');
-      const body = card && card.querySelector('.card-body');
-      const btns = card ? Array.from(card.querySelectorAll('.card-body button')) : [];
-      const curIdx = btns.indexOf(active);
-      if (e.key === 'ArrowUp' || k === 'w') {
-        if (btns.length > 0) {
-          const nextIdx = curIdx > 0 ? curIdx - 1 : btns.length - 1;
-          btns[nextIdx].focus();
-        } else if (body) {
-          body.scrollBy({ top: -64, behavior: 'smooth' });
-        }
-        return;
-      }
-      if (e.key === 'ArrowDown' || k === 's') {
-        if (btns.length > 0) {
-          const nextIdx = curIdx >= 0 ? (curIdx + 1) % btns.length : 0;
-          btns[nextIdx].focus();
-        } else if (body) {
-          body.scrollBy({ top: 64, behavior: 'smooth' });
-        }
-        return;
-      }
-      if (e.key === 'Enter') {
-        if (active && active.tagName === 'BUTTON' && active.closest('.stage')) {
-          active.click();
-        } else if (card) {
-          const editable =
-            card.querySelector('.note-area') ||
-            card.querySelector('.calc-input') ||
-            card.querySelector('td[contenteditable="true"]');
-          if (editable) {
-            navMode = false;
-            editable.focus();
-            updateNavUI();
-          } else if (btns.length > 0) {
-            btns[0].click();
-          }
-        }
-        return;
-      }
-      // App-area shortcuts only (Fullscreen, Split, Background step, Close App)
-      if (k === 'f') {
-        if (isSplitActive() && splitFocusSlot === 'right' && state.split_right_id != null) {
-          postAction({ focus: String(state.split_right_id) }).then(() => sendKey('ToggleFullscreen'));
-        } else {
-          sendKey('ToggleFullscreen');
-        }
-        return;
-      }
-      if (k === 't') { sendKey('ToggleSplit'); return; }
-      if (k === 'p') { sendKey('TickBackground'); return; }
-      if (k === 'r') { toggleRailWithFocus(); return; }
-      if (k === 'q') {
-        if (isSplitActive() && splitFocusSlot === 'right' && state.split_right_id != null) {
-          postAction({ close: String(state.split_right_id) });
-        } else {
-          sendKey('CloseTask');
-        }
-        return;
-      }
-      if (e.key === ',') { openSettings(); return; }
-      if (e.key === '?') { toggleShortcuts(true); return; }
-      return;
-    }
-
-    // 4) Right-Side Active Tasks Rail (only rail/task-list shortcuts)
     if (e.code === 'Space' && e.repeat) { e.preventDefault(); return; }
     e.preventDefault();
-    if (e.key === 'Tab') {
-      railNavFocused = false;
-      focusActiveTaskCard();
+
+    // Live Split-Partner Picker (started via T on a single task)
+    if (splitPicker) {
+      if (k === 'escape') { cancelSplitPicker(); return; }
+      if (e.key === 'Enter' || k === 't') { commitSplitPicker(null, true); return; }
+      if (e.key === 'ArrowDown' || k === 's') { stepSplitPicker(1); return; }
+      if (e.key === 'ArrowUp' || k === 'w') { stepSplitPicker(-1); return; }
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && k >= '1' && k <= '9') {
+        const picked = state && state.tasks[Number(k) - 1];
+        if (picked && picked.id !== splitPicker.anchorId) {
+          commitSplitPicker(picked.id, true);
+        }
+        return;
+      }
       return;
     }
-    if (k === 'escape') { setNavMode(false); return; }
-    if (e.code === 'Space' || k === '/') { focusSearchNav(); return; }
+
+    // Revert live preview back to original context (Single or Pair) and zoom back in
+    if (k === 'escape') { cancelRailPreviewAndExit(); return; }
+    // Commit currently previewed context and zoom back into the active app
+    if (e.key === 'Enter') { setNavMode(false); return; }
+    // Open Intent Search directly inside Zoom-Out OS Overview
+    if (e.code === 'Space' || k === '/') {
+      postAction({ key: 'ToggleIntent' }).then(() => {
+        inputEl.focus();
+        updateNavUI();
+      });
+      return;
+    }
+    // Live-preview previous/next Task Context (Single or Paired Split)
+    if (e.key === 'ArrowDown' || k === 's') { previewRailTaskAt(commandRailIdx + 1); return; }
+    if (e.key === 'ArrowUp' || k === 'w') { previewRailTaskAt(commandRailIdx - 1); return; }
+    // Switch active half (Left <-> Right) when on a Split Pair
+    if (e.key === 'ArrowLeft' || k === 'a') { switchPairHalf('left'); return; }
+    if (e.key === 'ArrowRight' || k === 'd') { switchPairHalf('right'); return; }
+    // Direct jump to Context #1–#9 and zoom back in
     if (!e.ctrlKey && !e.metaKey && !e.altKey && k >= '1' && k <= '9') {
       const idx = Number(k) - 1;
-      if (state && state.tasks[idx]) {
-        openTaskFromRail(state.tasks[idx].id);
+      openContextByIndex(idx, true);
+      return;
+    }
+    // Pair / Unpair 50/50 Split Context
+    if (k === 't') { toggleTaskPair(); return; }
+    // Fullscreen active task and zoom back in
+    if (k === 'f') {
+      clearRailPreviewOrigin();
+      navMode = false;
+      const targetId = currentActiveTaskId();
+      if (isSplitActive() && splitFocusSlot === 'right' && targetId != null) {
+        postAction({ focus_single: String(targetId) }).then(() => sendKey('ToggleFullscreen'));
+      } else {
+        sendKey('ToggleFullscreen');
       }
       return;
     }
-    if (e.key === 'ArrowDown' || k === 's') {
-      if (state && state.tasks.length > 0) {
-        railNavFocused = true;
-        if (active && active.closest('.stage')) active.blur();
-        commandRailIdx = (commandRailIdx + 1) % state.tasks.length;
+    // Jump to next Error / PendingInput task
+    if (k === 'e') {
+      clearRailPreviewOrigin();
+      postAction({ key: 'JumpAttention' }).then(() => {
+        const contexts = buildRailContexts();
+        commandRailIdx = currentActiveContextIndex(contexts);
         updateNavUI();
-      }
+      });
       return;
     }
-    if (e.key === 'ArrowUp' || k === 'w') {
-      if (state && state.tasks.length > 0) {
-        railNavFocused = true;
-        if (active && active.closest('.stage')) active.blur();
-        commandRailIdx = (commandRailIdx + state.tasks.length - 1) % state.tasks.length;
-        updateNavUI();
-      }
-      return;
-    }
-    if (e.key === 'Enter') {
-      const target = state && state.tasks[commandRailIdx];
-      if (target) openTaskFromRail(target.id);
-      return;
-    }
-    if (k === 'e') { sendKey('JumpAttention'); return; }
+    // Pin / Unpin full Rail in App Mode
     if (k === 'r') { toggleRailWithFocus(); return; }
-    if (e.key === ',') { openSettings(); return; }
+    // Advance background progress demo
+    if (k === 'p') { sendKey('TickBackground'); return; }
+    // Open System Settings and zoom back in
+    if (e.key === ',') {
+      clearRailPreviewOrigin();
+      navMode = false;
+      openSettings();
+      return;
+    }
+    // Close active task (or active half of a Split Pair; surviving partner becomes single)
     if (k === 'q') {
-      const target = state && state.tasks[commandRailIdx];
-      if (target) {
-        postAction({ close: String(target.id) });
+      const closeId = currentActiveTaskId();
+      if (closeId != null) {
+        if (
+          railPreviewOrigin &&
+          ((railPreviewOrigin.type === 'single' && railPreviewOrigin.id === closeId) ||
+            (railPreviewOrigin.type === 'pair' &&
+              (railPreviewOrigin.leftId === closeId || railPreviewOrigin.rightId === closeId)))
+        ) {
+          clearRailPreviewOrigin();
+        }
+        taskPairs = taskPairs.filter(p => p.left !== closeId && p.right !== closeId);
+        postAction({ close: String(closeId) }).then(() => {
+          const contexts = buildRailContexts();
+          commandRailIdx = currentActiveContextIndex(contexts);
+          updateNavUI();
+        });
       }
       return;
     }
     if (e.key === '?') { toggleShortcuts(true); return; }
     return;
+  }
+
+  // Direct 1-step Split-Half switch in App Mode (no zoom-out needed): Alt+A / Alt+D (or Alt+Left/Right)
+  if (e.altKey && !e.ctrlKey && !e.metaKey && isSplitActive()) {
+    if (k === 'a' || e.code === 'KeyA' || e.key === 'ArrowLeft') {
+      e.preventDefault();
+      switchPairHalf('left', true);
+      return;
+    }
+    if (k === 'd' || e.code === 'KeyD' || e.key === 'ArrowRight') {
+      e.preventDefault();
+      switchPairHalf('right', true);
+      return;
+    }
   }
 
   // Global help & modal dismiss outside Nav Mode (all other actions use CapsLock Nav Mode)

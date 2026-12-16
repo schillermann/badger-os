@@ -122,8 +122,10 @@ impl CardFocus {
 
     const fn for_split_slot(nav: NavFocus, active: SplitSlot, slot: SplitSlot) -> Self {
         match (nav, active, slot) {
-            (NavFocus::NavApp, SplitSlot::Left, SplitSlot::Left)
-            | (NavFocus::NavApp, SplitSlot::Right, SplitSlot::Right) => Self::Focused,
+            (NavFocus::NavApp | NavFocus::Typing, SplitSlot::Left, SplitSlot::Left)
+            | (NavFocus::NavApp | NavFocus::Typing, SplitSlot::Right, SplitSlot::Right) => {
+                Self::Focused
+            }
             _ => Self::Unfocused,
         }
     }

@@ -29,11 +29,15 @@ impl NavFocus {
     #[must_use]
     pub const fn hint_text(self) -> &'static str {
         match self {
-            Self::Typing => "[CAPSLOCK] NAV MODE   [SPACE] SEARCH   [ESC] EXIT",
-            Self::NavStatus => "NAV STATUS  [A/D] PICK  [ENTER] OPEN  [ALT+A/D] REGION  [P] POWER",
+            Self::Typing => {
+                "[ALT+] TAB:TASKS  SPACE:SEARCH  T:SPLIT  A/D:PANE  F:FULL  S:STATUS  ,:SETTINGS  P:POWER  H:THEME  +:TEXT"
+            }
+            Self::NavStatus => {
+                "STATUS  [A/D] PICK  [ENTER] OPEN  [H] THEME  [+] TEXT  [P] POWER  [ESC] BACK"
+            }
             Self::NavSearch => "NAV SEARCH  [W/S] PICK  [ENTER] RUN  [ALT+A/D] REGION  [1-9] TASK",
             Self::NavApp => "NAV APP  [F] FULL  [T] SPLIT  [Q] CLOSE  [R] RAIL  [ALT+A/D] REGION",
-            Self::NavTasks => "NAV TASKS  [W/S] PICK  [ENTER] OPEN  [Q] CLOSE  [ALT+A/D] REGION",
+            Self::NavTasks => "NAV TASKS  [W/S] PREVIEW  [ENTER] FOCUS  [ESC] BACK  [Q] CLOSE",
         }
     }
 }

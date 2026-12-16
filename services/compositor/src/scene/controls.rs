@@ -28,8 +28,14 @@ pub enum InputEvent {
     Escape,
     /// Backspace.
     Backspace,
-    /// Tab.
+    /// Tab (without `Alt`).
     Tab,
+    /// Modeless `Alt+Tab` press (step forward in Active Tasks rail while holding `Alt`).
+    AltTab,
+    /// Modeless `Alt+Shift+Tab` press (step backward in Active Tasks rail while holding `Alt`).
+    AltShiftTab,
+    /// Release of `Alt` after an `Alt+Tab` sequence (commits live rail preview into Typing mode).
+    AltRelease,
     /// Up arrow.
     ArrowUp,
     /// Down arrow.
@@ -49,10 +55,17 @@ pub enum DesktopCommand {
     ToggleNavMode,
     /// Step horizontally across desktop regions (`Alt+A`/`Alt+D`).
     StepRegion(NavDirection),
-    /// Step vertically inside the Active Tasks rail (`W`/`S` or `ArrowUp`/`ArrowDown`).
+    /// Step vertically inside the Active Tasks rail (`W`/`S` or `ArrowUp`/`ArrowDown`),
+    /// live-previewing the picked task on the active stage/split slot without leaving `NavTasks`.
     StepTaskRail(VerticalDirection),
-    /// Open / focus the currently highlighted task in the Active Tasks rail (`Enter`).
+    /// Focus the currently previewed task card in `NavApp` (`Enter` in `NavTasks`).
     OpenPickedTask,
+    /// Revert any live rail preview back to the pre-browse task and exit `NavTasks` (`Escape`).
+    CancelTaskRailPreview,
+    /// Modeless `Alt+Tab` / `Alt+Shift+Tab` step in the Active Tasks rail without entering a sticky mode.
+    AltTabStep(VerticalDirection),
+    /// Commit the live-previewed task upon releasing `Alt` after `Alt+Tab`.
+    AltTabCommit,
     /// Close the currently highlighted task in the Active Tasks rail (`Q` in `NavTasks`).
     ClosePickedTask,
     /// Close the currently focused task in the active app stage (`Q` in `NavApp`).
@@ -83,6 +96,8 @@ pub enum DesktopCommand {
     FocusTaskRail,
     /// Return focus from the Active Tasks rail to the active app card (`Tab` in `NavTasks`).
     FocusApp,
+    /// Focus the top-left Status Pill directly (`Alt+S` outside `NavTasks`).
+    FocusStatusPill,
     /// Open or focus the replaceable System Settings app (`TaskKind::Settings`).
     OpenSettings,
     /// Move the active selection inside the System Settings card (`W`/`S` or `ArrowUp`/`ArrowDown`).
@@ -152,8 +167,58 @@ impl DesktopControls for AbsentControls {
     }
 }
 
-/// [`DesktopControls`] decorator decoding global navigation & mode-toggle bindings (`CapsLock`,
-/// `Escape`, `Alt+A`/`Alt+D`, `F`, `T`, `R`, `E`, `,`, `P`, `1`–`9`, and `Space` in Nav Mode).
+/// [`DesktopControls`] decorator decoding modeless `Alt+...` desktop shortcuts (`Alt+Tab` /
+/// `Alt+Shift+Tab` / `AltRelease`, `Alt+Space`, `Alt+T`, `Alt+A/D`, `Alt+F`, `Alt+Q`, `Alt+S`,
+/// `Alt+1`–`9`, `Alt+,`, `Alt+H`, `Alt++`, `Alt+P`) from any [`NavFocus`].
+#[derive(Clone, Copy, Debug)]
+pub struct AltShortcutControls<C> {
+    origin: C,
+}
+
+impl<C> AltShortcutControls<C> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: C) -> Self {
+        Self { origin }
+    }
+}
+
+impl<C: DesktopControls> DesktopControls for AltShortcutControls<C> {
+    fn command(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
+        match event {
+            InputEvent::AltTab => Some(DesktopCommand::AltTabStep(VerticalDirection::Down)),
+            InputEvent::AltShiftTab => Some(DesktopCommand::AltTabStep(VerticalDirection::Up)),
+            InputEvent::AltRelease => Some(DesktopCommand::AltTabCommit),
+            InputEvent::AltChar(ch) => match ch.to_ascii_lowercase() {
+                'a' => Some(DesktopCommand::StepRegion(NavDirection::Left)),
+                'd' => Some(DesktopCommand::StepRegion(NavDirection::Right)),
+                'w' if focus == NavFocus::NavTasks => {
+                    Some(DesktopCommand::AltTabStep(VerticalDirection::Up))
+                }
+                's' if focus == NavFocus::NavTasks => {
+                    Some(DesktopCommand::AltTabStep(VerticalDirection::Down))
+                }
+                's' => Some(DesktopCommand::FocusStatusPill),
+                ' ' => Some(DesktopCommand::OpenSearch),
+                'f' => Some(DesktopCommand::ToggleFullscreen),
+                't' => Some(DesktopCommand::ToggleSplit),
+                'q' => Some(DesktopCommand::CloseFocusedTask),
+                'r' => Some(DesktopCommand::CycleRailMode),
+                'e' => Some(DesktopCommand::JumpAttention),
+                ',' => Some(DesktopCommand::OpenSettings),
+                'h' => Some(DesktopCommand::CycleTheme),
+                '+' | '=' => Some(DesktopCommand::CycleTextScale),
+                'p' => Some(DesktopCommand::OpenPowerModal),
+                '1'..='9' => Some(DesktopCommand::JumpTaskIndex((ch as u8 - b'1') as usize)),
+                _ => self.origin.command(focus, event),
+            },
+            _ => self.origin.command(focus, event),
+        }
+    }
+}
+
+/// [`DesktopControls`] decorator decoding global navigation-mode & `Ctrl` bindings (`CapsLock`,
+/// `Escape`, `Ctrl+K/,/H/+`, and Nav-Mode single-key actions).
 #[derive(Clone, Copy, Debug)]
 pub struct GlobalNavControls<C> {
     origin: C,
@@ -174,13 +239,10 @@ impl<C: DesktopControls> DesktopControls for GlobalNavControls<C> {
             InputEvent::Escape => Some(DesktopCommand::Dismiss),
             InputEvent::Tab if focus.is_nav_mode() => Some(DesktopCommand::FocusTaskRail),
             InputEvent::CtrlChar(ch) => match ch.to_ascii_lowercase() {
+                'k' => Some(DesktopCommand::OpenSearch),
+                ',' => Some(DesktopCommand::OpenSettings),
                 'h' => Some(DesktopCommand::CycleTheme),
                 '+' | '=' => Some(DesktopCommand::CycleTextScale),
-                _ => self.origin.command(focus, event),
-            },
-            InputEvent::AltChar(ch) => match ch.to_ascii_lowercase() {
-                'a' => Some(DesktopCommand::StepRegion(NavDirection::Left)),
-                'd' => Some(DesktopCommand::StepRegion(NavDirection::Right)),
                 _ => self.origin.command(focus, event),
             },
             InputEvent::KeyChar(ch) if focus.is_nav_mode() => match ch.to_ascii_lowercase() {
@@ -279,6 +341,7 @@ impl<C: DesktopControls> DesktopControls for TaskRailControls<C> {
                 Some(DesktopCommand::StepTaskRail(VerticalDirection::Down))
             }
             InputEvent::Enter => Some(DesktopCommand::OpenPickedTask),
+            InputEvent::Escape => Some(DesktopCommand::CancelTaskRailPreview),
             InputEvent::KeyChar('q' | 'Q') => Some(DesktopCommand::ClosePickedTask),
             InputEvent::Tab => Some(DesktopCommand::FocusApp),
             _ => self.origin.command(focus, event),
@@ -500,11 +563,12 @@ impl<C: DesktopControls> DesktopControls for ResizeControls<C> {
     }
 }
 
-type CoreControls = AppControls<SearchControls<GlobalNavControls<AbsentControls>>>;
+type CoreControls =
+    AppControls<SearchControls<AltShortcutControls<GlobalNavControls<AbsentControls>>>>;
 type StandardControlsChain = ResizeControls<StatusPillControls<TaskRailControls<CoreControls>>>;
 
 /// Immutable facade composing the default Badger OS [`DesktopControls`] decorator stack:
-/// `ResizeControls -> StatusPillControls -> TaskRailControls -> AppControls -> SearchControls -> GlobalNavControls -> AbsentControls`.
+/// `ResizeControls -> StatusPillControls -> TaskRailControls -> AppControls -> SearchControls -> AltShortcutControls -> GlobalNavControls -> AbsentControls`.
 #[derive(Clone, Copy, Debug)]
 pub struct DesktopKeyControls {
     inner: StandardControlsChain,
@@ -517,7 +581,7 @@ impl DesktopKeyControls {
         Self {
             inner: ResizeControls::new(StatusPillControls::new(TaskRailControls::new(
                 AppControls::new(SearchControls::new(
-                    GlobalNavControls::new(AbsentControls::new()),
+                    AltShortcutControls::new(GlobalNavControls::new(AbsentControls::new())),
                     visibility,
                 )),
             ))),

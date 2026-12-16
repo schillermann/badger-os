@@ -16,7 +16,7 @@ use badger_desktop_shell::ui_demo::TaskUiTreeSource;
 use badger_desktop_shell::{DesktopShell, KeyEvent};
 use badger_intent::FakeWebSearch;
 use badger_workspace::{
-    AppSize, RailMode, TaskId, TaskKind, WorkspaceLayout, APP_RESIZE_STEP_PERCENT,
+    AppSize, RailMode, SplitSlot, TaskId, TaskKind, WorkspaceLayout, APP_RESIZE_STEP_PERCENT,
 };
 
 const INDEX_HTML: &str = include_str!("gui_ui.html");
@@ -171,6 +171,21 @@ fn apply_form_action(shell: &mut DesktopShell<FakeWebSearch>, body: &str) {
                     shell.focus_task_by_id(TaskId::new(raw));
                 }
             }
+            "focus_slot" => {
+                if let Some(req) = FocusSlotRequest::parse(&value) {
+                    req.apply(shell);
+                }
+            }
+            "focus_single" => {
+                if let Ok(raw) = value.parse::<u16>() {
+                    shell.focus_single_by_id(TaskId::new(raw));
+                }
+            }
+            "focus_pair" => {
+                if let Some(req) = FocusPairRequest::parse(&value) {
+                    req.apply(shell);
+                }
+            }
             "close" => {
                 if let Ok(raw) = value.parse::<u16>() {
                     shell.close_task_by_id(TaskId::new(raw));
@@ -218,6 +233,68 @@ fn apply_form_action(shell: &mut DesktopShell<FakeWebSearch>, body: &str) {
             }
             _ => {}
         }
+    }
+}
+
+/// Immutable parsed `focus_slot=<left|right>:<task_id>` form command.
+#[derive(Clone, Copy)]
+struct FocusSlotRequest {
+    task_id: TaskId,
+    slot: SplitSlot,
+}
+
+impl FocusSlotRequest {
+    const fn new(task_id: TaskId, slot: SplitSlot) -> Self {
+        Self { task_id, slot }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        let (slot_str, id_str) = raw.split_once(':')?;
+        let slot = match slot_str {
+            "left" => SplitSlot::Left,
+            "right" => SplitSlot::Right,
+            _ => return None,
+        };
+        let id = id_str.parse::<u16>().ok()?;
+        Some(Self::new(TaskId::new(id), slot))
+    }
+
+    fn apply(self, shell: &mut DesktopShell<FakeWebSearch>) {
+        shell.focus_task_in_slot(self.task_id, self.slot);
+    }
+}
+
+/// Immutable parsed `focus_pair=<left>:<right>:<left|right>` form command.
+#[derive(Clone, Copy)]
+struct FocusPairRequest {
+    left: TaskId,
+    right: TaskId,
+    active: SplitSlot,
+}
+
+impl FocusPairRequest {
+    const fn new(left: TaskId, right: TaskId, active: SplitSlot) -> Self {
+        Self {
+            left,
+            right,
+            active,
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        let mut parts = raw.split(':');
+        let left = parts.next()?.parse::<u16>().ok()?;
+        let right = parts.next()?.parse::<u16>().ok()?;
+        let active = match parts.next()? {
+            "right" => SplitSlot::Right,
+            "left" => SplitSlot::Left,
+            _ => return None,
+        };
+        Some(Self::new(TaskId::new(left), TaskId::new(right), active))
+    }
+
+    fn apply(self, shell: &mut DesktopShell<FakeWebSearch>) {
+        shell.focus_pair_by_id(self.left, self.right, self.active);
     }
 }
 

@@ -191,6 +191,11 @@ impl<P: ArtifactProfile, D: DeviceProfile> Task for QemuMachine<'_, P, D> {
                 args.push(OsString::from("-nographic"));
             }
             QemuDisplayMode::Graphical => {
+                #[cfg(target_os = "linux")]
+                {
+                    args.push(OsString::from("-display"));
+                    args.push(OsString::from("gtk,grab-on-hover=on"));
+                }
                 args.push(OsString::from("-serial"));
                 args.push(OsString::from("stdio"));
             }

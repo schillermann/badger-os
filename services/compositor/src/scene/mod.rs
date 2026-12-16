@@ -975,6 +975,39 @@ mod tests {
             closed.command(NavFocus::NavTasks, InputEvent::Tab),
             Some(DesktopCommand::FocusApp)
         );
+        assert_eq!(
+            closed.command(NavFocus::NavTasks, InputEvent::Escape),
+            Some(DesktopCommand::CancelTaskRailPreview)
+        );
+        // Modeless Alt+Tab hold-and-release & Alt OS shortcuts work directly from Typing mode.
+        assert_eq!(
+            closed.command(NavFocus::Typing, InputEvent::AltTab),
+            Some(DesktopCommand::AltTabStep(VerticalDirection::Down))
+        );
+        assert_eq!(
+            closed.command(NavFocus::Typing, InputEvent::AltShiftTab),
+            Some(DesktopCommand::AltTabStep(VerticalDirection::Up))
+        );
+        assert_eq!(
+            closed.command(NavFocus::NavTasks, InputEvent::AltRelease),
+            Some(DesktopCommand::AltTabCommit)
+        );
+        assert_eq!(
+            closed.command(NavFocus::Typing, InputEvent::AltChar(' ')),
+            Some(DesktopCommand::OpenSearch)
+        );
+        assert_eq!(
+            closed.command(NavFocus::Typing, InputEvent::AltChar('t')),
+            Some(DesktopCommand::ToggleSplit)
+        );
+        assert_eq!(
+            closed.command(NavFocus::Typing, InputEvent::AltChar('q')),
+            Some(DesktopCommand::CloseFocusedTask)
+        );
+        assert_eq!(
+            closed.command(NavFocus::Typing, InputEvent::AltChar('3')),
+            Some(DesktopCommand::JumpTaskIndex(2))
+        );
     }
 
     #[test]

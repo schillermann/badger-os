@@ -29,7 +29,8 @@ use badger_intent::{
     MAX_CONFIRMATION_BYTES,
 };
 use badger_workspace::{
-    AppSize, InlineText, RailMode, TaskEntry, TaskId, TaskKind, Workspace, WorkspaceLayout,
+    AppSize, InlineText, RailMode, SplitSlot, TaskEntry, TaskId, TaskKind, Workspace,
+    WorkspaceLayout,
 };
 
 /// Calm visual theme preference toggled by one-shot quick actions without stealing focus.
@@ -607,6 +608,36 @@ impl<B: WebSearch> DesktopShell<B> {
         self.intent_open = false;
         if self.workspace.focus_task(id).is_ok() {
             self.set_focus_notice(id);
+        }
+    }
+
+    /// Focuses `id` into the requested [`SplitSlot`] when 2-Slot Split is active (or focuses
+    /// normally otherwise), keeping the opposite split slot untouched.
+    pub fn focus_task_in_slot(&mut self, id: TaskId, slot: SplitSlot) {
+        self.intent_open = false;
+        let _ = self.workspace.focus_split_slot(slot);
+        if self.workspace.focus_task(id).is_ok() {
+            self.set_focus_notice(id);
+        }
+    }
+
+    /// Focuses `id` in Single-Focus mode (leaving Split/Fullscreen cleanly).
+    pub fn focus_single_by_id(&mut self, id: TaskId) {
+        self.intent_open = false;
+        if self.workspace.focus_single(id).is_ok() {
+            self.set_focus_notice(id);
+        }
+    }
+
+    /// Focuses a paired 2-Slot Split context (`left` | `right`) with `active` focused.
+    pub fn focus_pair_by_id(&mut self, left: TaskId, right: TaskId, active: SplitSlot) {
+        self.intent_open = false;
+        if self.workspace.focus_pair(left, right, active).is_ok() {
+            let focused = match active {
+                SplitSlot::Left => left,
+                SplitSlot::Right => right,
+            };
+            self.set_focus_notice(focused);
         }
     }
 
@@ -1537,5 +1568,43 @@ mod tests {
         assert_eq!(shell.workspace().task_count(), initial_count);
         assert_eq!(shell.system_preferences().volume_percent(), 80);
         assert_eq!(shell.notice(), "Volume: 80%");
+    }
+
+    #[test]
+    fn focus_task_in_slot_swaps_only_the_active_split_slot() {
+        let mut shell = DesktopShell::demo();
+        assert!(shell.handle_key(KeyEvent::ToggleSplit));
+        let (left_id, right_id) = match shell.workspace().layout() {
+            WorkspaceLayout::Split { left, right, .. } => (left, right),
+            other => panic!("expected split layout, got {other:?}"),
+        };
+        let third_id = shell
+            .workspace()
+            .tasks()
+            .map(TaskEntry::id)
+            .find(|&id| id != left_id && id != right_id)
+            .expect("demo workspace has >= 3 tasks");
+
+        // Preview a 3rd task into the right slot: left must remain untouched.
+        shell.focus_task_in_slot(third_id, SplitSlot::Right);
+        assert_eq!(
+            shell.workspace().layout(),
+            WorkspaceLayout::Split {
+                left: left_id,
+                right: third_id,
+                active: SplitSlot::Right,
+            }
+        );
+
+        // Reverting right slot restores the original split layout cleanly.
+        shell.focus_task_in_slot(right_id, SplitSlot::Right);
+        assert_eq!(
+            shell.workspace().layout(),
+            WorkspaceLayout::Split {
+                left: left_id,
+                right: right_id,
+                active: SplitSlot::Right,
+            }
+        );
     }
 }

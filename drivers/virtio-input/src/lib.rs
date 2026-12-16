@@ -676,11 +676,22 @@ struct ModifierKeys {
     shift: DualModifier,
     ctrl: DualModifier,
     alt: DualModifier,
+    alt_tab_latched: bool,
 }
 
 impl ModifierKeys {
-    const fn from_parts(shift: DualModifier, ctrl: DualModifier, alt: DualModifier) -> Self {
-        Self { shift, ctrl, alt }
+    const fn from_parts(
+        shift: DualModifier,
+        ctrl: DualModifier,
+        alt: DualModifier,
+        alt_tab_latched: bool,
+    ) -> Self {
+        Self {
+            shift,
+            ctrl,
+            alt,
+            alt_tab_latched,
+        }
     }
 
     const fn new() -> Self {
@@ -688,40 +699,47 @@ impl ModifierKeys {
             DualModifier::new(),
             DualModifier::new(),
             DualModifier::new(),
+            false,
         )
     }
 
-    const fn absorbed(self, code: u16, pressed: bool) -> Option<Self> {
+    const fn with_alt_tab_latched(self) -> Self {
+        Self::from_parts(self.shift, self.ctrl, self.alt, true)
+    }
+
+    const fn absorbed(self, code: u16, pressed: bool) -> Option<(Self, bool)> {
+        let next_alt = match code {
+            evdev::KEY_LEFTALT => self.alt.with_left(pressed),
+            evdev::KEY_RIGHTALT => self.alt.with_right(pressed),
+            _ => self.alt,
+        };
+        let released_alt_tab =
+            self.alt.is_active() && !next_alt.is_active() && self.alt_tab_latched;
+        let latched = if next_alt.is_active() {
+            self.alt_tab_latched
+        } else {
+            false
+        };
         match code {
-            evdev::KEY_LEFTSHIFT => Some(Self::from_parts(
-                self.shift.with_left(pressed),
-                self.ctrl,
-                self.alt,
+            evdev::KEY_LEFTSHIFT => Some((
+                Self::from_parts(self.shift.with_left(pressed), self.ctrl, self.alt, latched),
+                false,
             )),
-            evdev::KEY_RIGHTSHIFT => Some(Self::from_parts(
-                self.shift.with_right(pressed),
-                self.ctrl,
-                self.alt,
+            evdev::KEY_RIGHTSHIFT => Some((
+                Self::from_parts(self.shift.with_right(pressed), self.ctrl, self.alt, latched),
+                false,
             )),
-            evdev::KEY_LEFTCTRL => Some(Self::from_parts(
-                self.shift,
-                self.ctrl.with_left(pressed),
-                self.alt,
+            evdev::KEY_LEFTCTRL => Some((
+                Self::from_parts(self.shift, self.ctrl.with_left(pressed), self.alt, latched),
+                false,
             )),
-            evdev::KEY_RIGHTCTRL => Some(Self::from_parts(
-                self.shift,
-                self.ctrl.with_right(pressed),
-                self.alt,
+            evdev::KEY_RIGHTCTRL => Some((
+                Self::from_parts(self.shift, self.ctrl.with_right(pressed), self.alt, latched),
+                false,
             )),
-            evdev::KEY_LEFTALT => Some(Self::from_parts(
-                self.shift,
-                self.ctrl,
-                self.alt.with_left(pressed),
-            )),
-            evdev::KEY_RIGHTALT => Some(Self::from_parts(
-                self.shift,
-                self.ctrl,
-                self.alt.with_right(pressed),
+            evdev::KEY_LEFTALT | evdev::KEY_RIGHTALT => Some((
+                Self::from_parts(self.shift, self.ctrl, next_alt, latched),
+                released_alt_tab,
             )),
             _ => None,
         }
@@ -853,9 +871,9 @@ impl<R, K: Keymap> EvdevInputSource<R, K> {
 
     fn absorb_key(&mut self, code: u16, value: u32) -> Option<InputEvent> {
         let pressed = value != evdev::KEY_RELEASE;
-        if let Some(next) = self.modifiers.absorbed(code, pressed) {
+        if let Some((next, released_alt_tab)) = self.modifiers.absorbed(code, pressed) {
             self.modifiers = next;
-            return None;
+            return released_alt_tab.then_some(InputEvent::AltRelease);
         }
         if !pressed {
             return None;
@@ -865,6 +883,14 @@ impl<R, K: Keymap> EvdevInputSource<R, K> {
             evdev::KEY_ENTER | evdev::KEY_KPENTER => Some(InputEvent::Enter),
             evdev::KEY_ESC => Some(InputEvent::Escape),
             evdev::KEY_BACKSPACE => Some(InputEvent::Backspace),
+            evdev::KEY_TAB if self.modifiers.alt_active() => {
+                self.modifiers = self.modifiers.with_alt_tab_latched();
+                Some(if self.modifiers.shift_active() {
+                    InputEvent::AltShiftTab
+                } else {
+                    InputEvent::AltTab
+                })
+            }
             evdev::KEY_TAB => Some(InputEvent::Tab),
             evdev::KEY_UP => Some(InputEvent::ArrowUp),
             evdev::KEY_DOWN => Some(InputEvent::ArrowDown),
@@ -1223,5 +1249,24 @@ mod tests {
             source.poll_event(),
             Ok(Some(InputEvent::PointerClick { x: 1919, y: 1079 }))
         );
+    }
+
+    #[test]
+    fn evdev_decodes_alt_tab_alt_shift_tab_and_alt_release_only_for_alt_tab_sessions() {
+        let mut raw = FakeRawEventSource::<12>::new();
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_LEFTALT)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_TAB)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_LEFTSHIFT)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_TAB)));
+        assert!(raw.push(RawInputEvent::key_release(evdev::KEY_LEFTSHIFT)));
+        assert!(raw.push(RawInputEvent::key_release(evdev::KEY_LEFTALT)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_TAB)));
+
+        let mut source = EvdevInputSource::new(raw, PointerBounds::new(640, 480));
+        assert_eq!(source.poll_event(), Ok(Some(InputEvent::AltTab)));
+        assert_eq!(source.poll_event(), Ok(Some(InputEvent::AltShiftTab)));
+        assert_eq!(source.poll_event(), Ok(Some(InputEvent::AltRelease)));
+        assert_eq!(source.poll_event(), Ok(Some(InputEvent::Tab)));
+        assert_eq!(source.poll_event(), Ok(None));
     }
 }
