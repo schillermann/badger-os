@@ -21,12 +21,13 @@ pub mod ui_demo;
 use core::fmt::{self, Write};
 
 use badger_abi::TaskStatus;
+use badger_calc::{BudgetedEvaluator, CalcInlineAnswer, ParsedEvaluator};
 use badger_intent::{
     ContentKind, DispatchFault, DispatchOutcome, FakeWebSearch, FixedStr, FocusPreservedRoute,
-    FollowUpState, IntentKind, IntentLookup, IntentRequest, IntentRoute, Intents, OpenTaskLookup,
-    OpenTaskRef, ProfileFault, ProfileVault, ProposalList, QuickAction, QuickActionLookup,
-    ResolvedAction, SuggestionList, SystemAction, TargetAppKind, WebSearch, WebSearchResults,
-    MAX_CONFIRMATION_BYTES,
+    FollowUpState, InlineAnswerLookup, IntentKind, IntentLookup, IntentRequest, IntentRoute,
+    Intents, OpenTaskLookup, OpenTaskRef, ProfileFault, ProfileVault, ProposalList, QuickAction,
+    QuickActionLookup, ResolvedAction, SuggestionList, SystemAction, TargetAppKind, WebSearch,
+    WebSearchResults, MAX_CONFIRMATION_BYTES,
 };
 use badger_workspace::{
     AppSize, InlineText, RailMode, SplitSlot, TaskEntry, TaskId, TaskKind, Workspace,
@@ -309,6 +310,27 @@ impl<B: WebSearch> IntentRoute for WorkspaceTaskRoute<'_, B> {
                     follow_up: FollowUpState::Settled,
                 })
             }
+            ResolvedAction::InlineAnswer(answer) => {
+                let id = match answer.intent() {
+                    IntentKind::CalculatorOpen => self
+                        .workspace
+                        .open_task(
+                            TaskKind::Calculator,
+                            "Calculator",
+                            answer.payload(),
+                            TaskStatus::Idle,
+                            true,
+                        )
+                        .map_err(|_| DispatchFault::WorkspaceFull)?,
+                    _ => return Err(DispatchFault::TargetUnavailable),
+                };
+                *self.notice = InlineText::from_str_truncating("Opened Calculator");
+                Ok(DispatchOutcome::AppTaskOpened {
+                    task_id: id.raw(),
+                    target: TargetAppKind::for_intent(answer.intent()),
+                    follow_up: FollowUpState::Settled,
+                })
+            }
             ResolvedAction::BuiltIn(intent) | ResolvedAction::LaunchApp { intent, .. } => {
                 if !query_str.is_empty() {
                     self.intent_engine.record_selection(query_str, intent);
@@ -368,17 +390,12 @@ impl<B: WebSearch> IntentRoute for WorkspaceTaskRoute<'_, B> {
                         id
                     }
                     IntentKind::CalculatorOpen => {
-                        let detail = if query_str.is_empty() {
-                            "Ready for expressions"
-                        } else {
-                            query_str
-                        };
                         let id = self
                             .workspace
                             .open_task(
                                 TaskKind::Calculator,
                                 "Calculator",
-                                detail,
+                                "",
                                 TaskStatus::Idle,
                                 true,
                             )
@@ -689,13 +706,17 @@ impl<B: WebSearch> DesktopShell<B> {
     }
 
     /// Computes live ranked proposals combining open-task switching (`Switch to: …`),
-    /// focus-preserving one-shot quick actions ([`QuickActionLookup`]), and probabilistic
-    /// intent classification via [`OpenTaskLookup`].
+    /// focus-preserving one-shot quick actions ([`QuickActionLookup`]), isolated app inline
+    /// answers ([`InlineAnswerLookup`]), and probabilistic intent classification via
+    /// [`OpenTaskLookup`].
     #[must_use]
     pub fn proposals(&self) -> ProposalList {
-        let mut with_tasks = OpenTaskLookup::<_, { badger_workspace::MAX_WORKSPACE_TASKS }>::new(
+        let with_inline = InlineAnswerLookup::new(
             &self.intent_engine,
+            CalcInlineAnswer::new(BudgetedEvaluator::new(ParsedEvaluator::new(), 1024)),
         );
+        let mut with_tasks =
+            OpenTaskLookup::<_, { badger_workspace::MAX_WORKSPACE_TASKS }>::new(with_inline);
         for task in self.workspace.tasks() {
             with_tasks.add_task(OpenTaskRef::new(
                 task.id().raw(),

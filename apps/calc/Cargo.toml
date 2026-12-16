@@ -7,3 +7,4 @@ license = "MIT"
 
 [dependencies]
 badger-compositor = { path = "../../services/compositor" }
+badger-intent = { path = "../../services/intent" }

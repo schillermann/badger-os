@@ -14,9 +14,7 @@ use badger_compositor::{UiFault, UiNode, UiTree, UiTreeSource, MAX_UI_TEXT_BYTES
 use crate::decimal::Decimal;
 use crate::eval::{AuditedEvaluator, Evaluator, ParsedEvaluator, RingCalcLog};
 use crate::expr::{Expression, MAX_EXPR_BYTES};
-
-/// Default seed expression shown when the calculator opens with an empty query.
-const DEFAULT_EXPRESSION: &str = "42 * 13";
+use crate::inline::{EqualsLabel, ValidExpression};
 
 /// Maximum recent history entries emitted by [`RecentHistoryUi`].
 const MAX_RECENT_ITEMS: usize = 4;
@@ -122,25 +120,23 @@ impl<'a> CalculatorUi<'a, ParsedEvaluator> {
 
 impl Default for CalculatorUi<'static, ParsedEvaluator> {
     fn default() -> Self {
-        Self::parsed(DEFAULT_EXPRESSION)
+        Self::parsed("")
     }
 }
 
 impl<E: Evaluator> UiTreeSource for CalculatorUi<'_, E> {
     fn ui_tree(&mut self) -> Result<UiTree, UiFault> {
-        let raw = if self.expression.trim().is_empty() {
-            DEFAULT_EXPRESSION
-        } else {
-            self.expression
-        };
-        let display_expr = clipped(raw);
+        let trimmed = self.expression.trim();
+        let display_expr = clipped(trimmed);
 
-        let mut out_buf = [0u8; MAX_UI_TEXT_BYTES];
-        let output_node =
-            match Expression::parse(raw).and_then(|expr| self.evaluator.evaluate(&expr)) {
-                Ok(value) => UiNode::heading(format_result(value, &mut out_buf))?,
+        let output_node = if trimmed.is_empty() {
+            UiNode::heading("= 0")?
+        } else {
+            match Expression::parse(trimmed).and_then(|expr| self.evaluator.evaluate(&expr)) {
+                Ok(value) => UiNode::heading(clipped(EqualsLabel::of(value).as_str()))?,
                 Err(fault) => UiNode::text(clipped(fault.label()))?,
-            };
+            }
+        };
 
         let mut tree = UiTree::empty()
             .with(0, UiNode::input(display_expr, 1)?)?
@@ -213,25 +209,28 @@ impl<E: Evaluator + Copy, const N: usize> CalcSession<E, N> {
         }
     }
 
-    /// Secondary constructor seeding the session with an initial expression and immediately
-    /// committing valid expressions to `RECENT` history.
+    /// Secondary constructor seeding the session from a type-verified [`ValidExpression`] and
+    /// recording it into `RECENT` history.
     #[must_use]
-    pub fn seeded(initial: &str, evaluator: E) -> Self {
+    pub fn from_valid(valid: ValidExpression, evaluator: E) -> Self {
         let mut session = Self::new(evaluator);
-        session.set_expression(initial);
-        if session.len > 0 {
-            let _ = session.commit();
-        }
+        let bytes = valid.as_str().as_bytes();
+        let copy_len = bytes.len().min(MAX_EXPR_BYTES);
+        session.buf[..copy_len].copy_from_slice(&bytes[..copy_len]);
+        session.len = copy_len;
+        let _ = session.commit();
         session
     }
 
-    /// Replaces the current expression text (ignoring non-ASCII or overflow bytes).
-    pub fn set_expression(&mut self, text: &str) {
-        self.clear();
-        for ch in text.chars() {
-            if is_calc_char(ch) {
-                self.push_char(ch);
-            }
+    /// Secondary constructor seeding the session only when `initial` parses and evaluates cleanly
+    /// as a [`ValidExpression`]; invalid inputs (e.g. intent trigger words like `"calc"`) open a
+    /// clean empty calculator with no error entries in `RECENT`.
+    #[must_use]
+    pub fn seeded(initial: &str, evaluator: E) -> Self {
+        let mut probe = evaluator;
+        match ValidExpression::evaluate(initial, &mut probe) {
+            Ok(valid) => Self::from_valid(valid, evaluator),
+            Err(_) => Self::new(evaluator),
         }
     }
 
@@ -325,16 +324,6 @@ const fn is_calc_char(ch: char) -> bool {
             | '.'
             | ' '
     )
-}
-
-fn format_result(value: Decimal, buf: &mut [u8; MAX_UI_TEXT_BYTES]) -> &str {
-    buf[0] = b'=';
-    buf[1] = b' ';
-    let Some(formatted) = value.format_into(&mut buf[2..]) else {
-        return "= (overflow)";
-    };
-    let total = 2 + formatted.len();
-    core::str::from_utf8(&buf[..total]).unwrap_or("= ?")
 }
 
 fn format_history_line<'b>(

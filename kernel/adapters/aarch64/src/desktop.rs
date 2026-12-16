@@ -6,7 +6,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use badger_abi::{CapSlot, ChannelHandle, TaskStatus};
-use badger_calc::{BudgetedEvaluator, CalcSession, ParsedEvaluator};
+use badger_calc::{BudgetedEvaluator, CalcInlineAnswer, CalcSession, ParsedEvaluator};
 use badger_compositor::{
     AppHost, AppInput, CardBody, Chrome, ClampedListNav, CyclicListNav, DesktopCommand,
     DesktopCompositor, DesktopControls, DesktopKeyControls, DesktopLayoutMetrics, DesktopScene,
@@ -27,8 +27,8 @@ use badger_core::{
 };
 use badger_dma::CoherentCache;
 use badger_intent::{
-    IntentKind, IntentLookup, Intents, OpenTaskLookup, OpenTaskRef, ProposalList, QuickAction,
-    ResolvedAction, StickyIntentLookup,
+    InlineAnswerLookup, IntentKind, IntentLookup, Intents, OpenTaskLookup, OpenTaskRef,
+    ProposalList, QuickAction, ResolvedAction, StickyIntentLookup,
 };
 use badger_privacy::{
     AuditedConsole, AuthFault, LockoutConsole, OperatorConsole, RingAuditLog, SecureAttentionKey,
@@ -203,10 +203,6 @@ impl IntentBar {
         self.visibility
     }
 
-    const fn is_open(&self) -> bool {
-        matches!(self.visibility, SearchVisibility::Open)
-    }
-
     const fn selected(&self) -> usize {
         self.selected
     }
@@ -284,6 +280,35 @@ impl IntentTaskKind {
     }
 }
 
+/// Derived search-bar visibility: an empty workspace is always ready for intent typing,
+/// eliminating dead empty-screen states without a duplicate `auto_opened: bool` flag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EffectiveSearchVisibility {
+    explicit: SearchVisibility,
+    workspace_empty: bool,
+}
+
+impl EffectiveSearchVisibility {
+    const fn new(explicit: SearchVisibility, workspace_empty: bool) -> Self {
+        Self {
+            explicit,
+            workspace_empty,
+        }
+    }
+
+    const fn resolved(self) -> SearchVisibility {
+        if self.workspace_empty || matches!(self.explicit, SearchVisibility::Open) {
+            SearchVisibility::Open
+        } else {
+            SearchVisibility::Closed
+        }
+    }
+
+    const fn is_open(self) -> bool {
+        matches!(self.resolved(), SearchVisibility::Open)
+    }
+}
+
 /// Immutable command object executing a resolved Intent Search proposal against a [`Workspace`].
 struct ProposalExecution<'a> {
     action: ResolvedAction,
@@ -296,17 +321,26 @@ impl<'a> ProposalExecution<'a> {
     }
 
     fn apply(&self, workspace: &mut Workspace, visual: &mut VisualPreferences) {
-        let detail = if self.query.is_empty() {
-            self.action.category()
-        } else {
-            self.query
-        };
         match self.action {
             ResolvedAction::SwitchTask { task_id, .. } => {
                 let _ = workspace.focus_task(TaskId::new(task_id));
             }
+            ResolvedAction::InlineAnswer(answer) => {
+                let task_kind = IntentTaskKind::new(answer.intent()).as_task_kind();
+                let _ = workspace.open_task(
+                    task_kind,
+                    task_kind.label(),
+                    answer.payload(),
+                    TaskStatus::Idle,
+                    true,
+                );
+            }
             ResolvedAction::BuiltIn(kind) => {
                 let task_kind = IntentTaskKind::new(kind).as_task_kind();
+                let detail = match kind {
+                    IntentKind::WebSearch => self.query,
+                    _ => "",
+                };
                 let _ = workspace.open_task(
                     task_kind,
                     task_kind.label(),
@@ -319,7 +353,7 @@ impl<'a> ProposalExecution<'a> {
                 let _ = workspace.open_task(
                     IntentTaskKind::new(intent).as_task_kind(),
                     label.as_str(),
-                    detail,
+                    "",
                     TaskStatus::Idle,
                     true,
                 );
@@ -328,7 +362,7 @@ impl<'a> ProposalExecution<'a> {
                 let _ = workspace.open_task(
                     TaskKind::Note,
                     title.as_str(),
-                    detail,
+                    title.as_str(),
                     TaskStatus::Idle,
                     true,
                 );
@@ -948,24 +982,26 @@ impl NavCursor {
     }
 }
 
-/// Encapsulated Central Intent Surface pairing a [`StickyIntentLookup`]-decorated `Intents`
-/// engine with `IntentBar` so repeated navigation/render frames avoid redundant scoring.
+/// Memoized desktop intent lookup stacking [`StickyIntentLookup`] over [`InlineAnswerLookup`]
+/// (isolated `badger-calc` previews) over the base probabilistic [`Intents`] engine.
+type DesktopIntentEngine = StickyIntentLookup<
+    InlineAnswerLookup<Intents, CalcInlineAnswer<BudgetedEvaluator<ParsedEvaluator>>>,
+>;
+
+/// Encapsulated Central Intent Surface pairing [`DesktopIntentEngine`] with `IntentBar` so
+/// repeated navigation/render frames avoid redundant scoring and inline evaluation.
 struct IntentSurface {
-    engine: StickyIntentLookup<Intents>,
+    engine: DesktopIntentEngine,
     bar: IntentBar,
 }
 
 impl IntentSurface {
-    const fn new(engine: StickyIntentLookup<Intents>, bar: IntentBar) -> Self {
+    const fn new(engine: DesktopIntentEngine, bar: IntentBar) -> Self {
         Self { engine, bar }
     }
 
     const fn visibility(&self) -> SearchVisibility {
         self.bar.visibility()
-    }
-
-    const fn is_open(&self) -> bool {
-        self.bar.is_open()
     }
 
     fn open_fresh(&mut self) {
@@ -987,6 +1023,10 @@ impl IntentSurface {
     fn step_selection(&mut self, workspace: &Workspace, direction: VerticalDirection) -> bool {
         let count = self.resolve(workspace).len();
         self.bar.step_selection(direction, count)
+    }
+
+    fn close_and_clear(&mut self) {
+        self.bar.close_and_clear();
     }
 
     fn resolve(&self, workspace: &Workspace) -> badger_intent::ProposalList {
@@ -1012,8 +1052,12 @@ impl IntentSurface {
         self.bar.close_and_clear();
     }
 
-    fn overlay_state(&self, workspace: &Workspace) -> IntentOverlay<'_> {
-        let proposals = if self.bar.is_open() {
+    fn overlay_state(
+        &self,
+        workspace: &Workspace,
+        visibility: SearchVisibility,
+    ) -> IntentOverlay<'_> {
+        let proposals = if matches!(visibility, SearchVisibility::Open) {
             self.resolve(workspace)
         } else {
             ProposalList::empty()
@@ -1021,7 +1065,7 @@ impl IntentSurface {
         IntentOverlay::new(
             proposals,
             self.bar.as_str(),
-            self.bar.visibility(),
+            visibility,
             self.bar.selected(),
         )
     }
@@ -1347,7 +1391,13 @@ impl DesktopSession {
             workspace,
             VerifiedAppHost::declarative_default(LocalAppHost::standard()),
             NavCursor::new(focus, 0, rail_peek),
-            IntentSurface::new(StickyIntentLookup::new(Intents::new()), IntentBar::closed()),
+            IntentSurface::new(
+                StickyIntentLookup::new(InlineAnswerLookup::new(
+                    Intents::new(),
+                    CalcInlineAnswer::new(BudgetedEvaluator::new(ParsedEvaluator::new(), 1024)),
+                )),
+                IntentBar::closed(),
+            ),
             PowerModal::closed(),
         )
     }
@@ -1381,7 +1431,7 @@ impl DesktopSession {
     }
 
     fn handle_app_input(&mut self, event: InputEvent, metrics: &DesktopLayoutMetrics) -> bool {
-        if self.intent.is_open() || self.power.state().is_open() {
+        if self.effective_search().is_open() || self.power.state().is_open() {
             return false;
         }
         match event {
@@ -1415,20 +1465,36 @@ impl DesktopSession {
                 }
                 false
             }
-            InputEvent::KeyChar(ch) if self.nav.focus() == NavFocus::Typing => self
-                .workspace
-                .focused_id()
-                .is_some_and(|id| self.apps.deliver(id, AppInput::Char(ch))),
-            InputEvent::Backspace if self.nav.focus() == NavFocus::Typing => self
-                .workspace
-                .focused_id()
-                .is_some_and(|id| self.apps.deliver(id, AppInput::Backspace)),
-            InputEvent::Enter if self.nav.focus() == NavFocus::Typing => self
-                .workspace
-                .focused_id()
-                .is_some_and(|id| self.apps.deliver(id, AppInput::Enter)),
+            InputEvent::KeyChar(ch)
+                if self.nav.focus() == NavFocus::Typing && !self.effective_search().is_open() =>
+            {
+                self.workspace
+                    .focused_id()
+                    .is_some_and(|id| self.apps.deliver(id, AppInput::Char(ch)))
+            }
+            InputEvent::Backspace
+                if self.nav.focus() == NavFocus::Typing && !self.effective_search().is_open() =>
+            {
+                self.workspace
+                    .focused_id()
+                    .is_some_and(|id| self.apps.deliver(id, AppInput::Backspace))
+            }
+            InputEvent::Enter
+                if self.nav.focus() == NavFocus::Typing && !self.effective_search().is_open() =>
+            {
+                self.workspace
+                    .focused_id()
+                    .is_some_and(|id| self.apps.deliver(id, AppInput::Enter))
+            }
             _ => false,
         }
+    }
+
+    fn effective_search(&self) -> EffectiveSearchVisibility {
+        EffectiveSearchVisibility::new(
+            self.intent.visibility(),
+            self.workspace.focused_id().is_none(),
+        )
     }
 
     const fn nav_focus(&self) -> NavFocus {
@@ -1449,17 +1515,18 @@ impl DesktopSession {
         if self.handle_app_input(event, &metrics) {
             return DesktopOutcome::Changed;
         }
+        let search = self.effective_search();
         let controls = PointerControls::new(
             PowerModalControls::new(
                 SettingsControls::new(
-                    DesktopKeyControls::new(self.intent.visibility()),
-                    !self.intent.is_open() && self.is_settings_focused(),
+                    DesktopKeyControls::new(search.resolved()),
+                    !search.is_open() && self.is_settings_focused(),
                 ),
                 self.power.state(),
             ),
             metrics,
             self.power.state(),
-            self.intent.is_open(),
+            search.is_open(),
         );
         let Some(command) = controls.command(self.nav.focus(), event) else {
             return DesktopOutcome::Unchanged;
@@ -1497,12 +1564,8 @@ impl DesktopSession {
             }
             DesktopCommand::OpenSearch => {
                 self.nav.clear_rail_preview();
-                if self.nav.focus().is_nav_mode() {
-                    self.intent.set_visibility(SearchVisibility::Open);
-                    self.nav.set_focus(NavFocus::NavSearch);
-                } else {
-                    self.intent.open_fresh();
-                }
+                self.nav.set_focus(NavFocus::Typing);
+                self.intent.open_fresh();
                 DesktopOutcome::Changed
             }
             DesktopCommand::TypeSearchChar(ch) => {
@@ -1533,22 +1596,24 @@ impl DesktopSession {
                     self.apps.spawn(id, kind, seed_str);
                 }
                 self.nav.sync_rail(&self.workspace);
-                self.nav.set_focus(NavFocus::NavApp);
+                self.nav.set_focus(NavFocus::Typing);
                 DesktopOutcome::Changed
             }
-            DesktopCommand::Dismiss => DesktopOutcome::from_changed(if self.intent.is_open() {
-                self.intent.set_visibility(SearchVisibility::Closed);
-                self.nav.set_focus(NavFocus::Typing);
-                true
-            } else if self.nav.focus() == NavFocus::NavStatus {
-                self.nav.set_focus(NavFocus::Typing);
-                true
-            } else if self.workspace.is_fullscreen() {
-                let _ = self.workspace.toggle_fullscreen();
-                true
-            } else {
-                false
-            }),
+            DesktopCommand::Dismiss => {
+                DesktopOutcome::from_changed(if self.effective_search().is_open() {
+                    self.intent.close_and_clear();
+                    self.nav.set_focus(NavFocus::Typing);
+                    true
+                } else if self.nav.focus() == NavFocus::NavStatus {
+                    self.nav.set_focus(NavFocus::Typing);
+                    true
+                } else if self.workspace.is_fullscreen() {
+                    let _ = self.workspace.toggle_fullscreen();
+                    true
+                } else {
+                    false
+                })
+            }
             DesktopCommand::ToggleFullscreen => {
                 let changed = if self.workspace.toggle_fullscreen().is_ok() {
                     if self.workspace.is_fullscreen() && self.nav.focus() == NavFocus::NavStatus {
@@ -1979,11 +2044,12 @@ impl DesktopSession {
         }
         self.apps.despawn(id);
         let remaining = self.workspace.tasks().count();
-        self.nav.set_rail_selected(if remaining == 0 {
-            0
+        if remaining == 0 {
+            self.nav.set_rail_selected(0);
+            self.nav.set_focus(NavFocus::Typing);
         } else {
-            idx.min(remaining - 1)
-        });
+            self.nav.set_rail_selected(idx.min(remaining - 1));
+        }
         true
     }
 
@@ -1992,6 +2058,9 @@ impl DesktopSession {
             Some(closed) => {
                 self.apps.despawn(closed);
                 self.nav.sync_rail(&self.workspace);
+                if self.workspace.focused_id().is_none() {
+                    self.nav.set_focus(NavFocus::Typing);
+                }
                 true
             }
             None => false,
@@ -2013,7 +2082,8 @@ impl RenderableFrame for DesktopSession {
             .map(|(task_id, outcome)| UiFrame::from_outcome(*task_id, outcome));
         let mut scene = DesktopScene::new(
             &self.workspace,
-            self.intent.overlay_state(&self.workspace),
+            self.intent
+                .overlay_state(&self.workspace, self.effective_search().resolved()),
             Chrome::new(
                 self.nav.focus(),
                 telemetry,

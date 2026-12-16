@@ -403,6 +403,9 @@ impl<D: IntentRoute> IntentRoute for OfflineOnlyRoute<D> {
                     intent: IntentKind::WebSearch,
                     ..
                 }
+        ) || matches!(
+            request.action(),
+            ResolvedAction::InlineAnswer(answer) if answer.intent() == IntentKind::WebSearch
         );
         if is_web {
             return Err(DispatchFault::OfflinePolicyBlocked);
@@ -772,6 +775,15 @@ impl IntentRoute for FakeIntentRoute {
                     task_id,
                     target: TargetAppKind::for_intent(intent),
                     follow_up,
+                })
+            }
+            ResolvedAction::InlineAnswer(answer) => {
+                let task_id = self.next_task_id;
+                self.next_task_id = self.next_task_id.saturating_add(1);
+                Ok(DispatchOutcome::AppTaskOpened {
+                    task_id,
+                    target: TargetAppKind::for_intent(answer.intent()),
+                    follow_up: FollowUpState::Settled,
                 })
             }
             ResolvedAction::OpenContent { kind, .. } => {

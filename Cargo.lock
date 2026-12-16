@@ -102,6 +102,7 @@ name = "badger-calc"
 version = "0.1.0"
 dependencies = [
  "badger-compositor",
+ "badger-intent",
 ]
 
 [[package]]

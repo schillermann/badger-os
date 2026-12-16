@@ -18,6 +18,7 @@
 mod decimal;
 mod eval;
 mod expr;
+mod inline;
 mod ui;
 
 pub use decimal::{Decimal, DECIMAL_SCALE};
@@ -26,6 +27,7 @@ pub use eval::{
     ParsedEvaluator, RingCalcLog, DEFAULT_CALC_LOG_CAP, MAX_PAREN_DEPTH,
 };
 pub use expr::{CalcFault, Expression, MAX_EXPR_BYTES};
+pub use inline::{CalcInlineAnswer, ValidExpression};
 pub use ui::{
     CalcAction, CalcSession, CalculatorUi, RecentHistoryUi, ACTION_BACKSPACE, ACTION_CHAR_BASE,
     ACTION_CLEAR, ACTION_COMMIT,
@@ -231,5 +233,60 @@ mod tests {
             tree.get(1).unwrap().node(),
             UiNode::heading("= 777").unwrap()
         );
+    }
+
+    #[test]
+    fn invalid_seed_like_calc_trigger_opens_clean_empty_session_without_history_errors() {
+        for bad_seed in ["calc", "rechner", "Local Action", ""] {
+            let mut session = CalcSession::<_, 4>::seeded(
+                bad_seed,
+                BudgetedEvaluator::new(ParsedEvaluator::new(), 64),
+            );
+            assert_eq!(session.expression(), "");
+            assert_eq!(session.log().len(), 0);
+            let tree = session.ui_tree().unwrap();
+            assert_eq!(tree.get(0).unwrap().node(), UiNode::input("", 1).unwrap());
+            assert_eq!(tree.get(1).unwrap().node(), UiNode::heading("= 0").unwrap());
+        }
+    }
+
+    #[test]
+    fn calc_inline_answer_decorator_computes_live_preview_and_skips_plain_triggers() {
+        use badger_intent::{
+            InlineAnswerLookup, IntentKind, IntentLookup, Intents, ResolvedAction,
+        };
+
+        let lookup = InlineAnswerLookup::new(
+            Intents::new(),
+            CalcInlineAnswer::new(BudgetedEvaluator::new(ParsedEvaluator::new(), 64)),
+        );
+
+        let expr = lookup.resolve("42 * 13");
+        let top = expr.top().expect("inline answer");
+        assert_eq!(top.label_text().as_str(), "= 546");
+        assert!(matches!(
+            top.action(),
+            ResolvedAction::InlineAnswer(a)
+                if a.intent() == IntentKind::CalculatorOpen && a.payload() == "42 * 13"
+        ));
+
+        let prefixed = lookup.resolve("calc 0xFF + 1");
+        assert_eq!(prefixed.top().unwrap().label_text().as_str(), "= 256");
+        assert!(matches!(
+            prefixed.top().unwrap().action(),
+            ResolvedAction::InlineAnswer(a) if a.payload() == "0xFF + 1"
+        ));
+
+        let trigger_only = lookup.resolve("calc");
+        assert_eq!(
+            trigger_only.top().unwrap().action(),
+            ResolvedAction::BuiltIn(IntentKind::CalculatorOpen)
+        );
+
+        let bare_year = lookup.resolve("2026");
+        assert!(!matches!(
+            bare_year.top().unwrap().action(),
+            ResolvedAction::InlineAnswer(_)
+        ));
     }
 }

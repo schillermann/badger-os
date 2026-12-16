@@ -293,6 +293,150 @@ impl ManifestIntentEntry {
     }
 }
 
+/// Immutable 1-line inline answer produced by an isolated app domain for a user query.
+///
+/// The trusted Intent Surface renders `summary` directly inside the search dropdown without
+/// embedding any app-specific domain logic. If the user confirms (`Enter`), the desktop escalates
+/// to the app bound to `intent` with the app-validated `payload` (never raw untrusted search text).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InlineAnswer {
+    intent: IntentKind,
+    summary: FixedStr<MAX_PROPOSAL_LABEL_BYTES>,
+    payload: FixedStr<MAX_PROPOSAL_TITLE_BYTES>,
+}
+
+impl InlineAnswer {
+    /// Code-free primary constructor from pre-bounded [`FixedStr`] buffers.
+    #[must_use]
+    pub const fn from_fixed(
+        intent: IntentKind,
+        summary: FixedStr<MAX_PROPOSAL_LABEL_BYTES>,
+        payload: FixedStr<MAX_PROPOSAL_TITLE_BYTES>,
+    ) -> Self {
+        Self {
+            intent,
+            summary,
+            payload,
+        }
+    }
+
+    /// Secondary constructor building an [`InlineAnswer`] from string slices (zero-heap).
+    #[must_use]
+    pub fn new(intent: IntentKind, summary: &str, payload: &str) -> Self {
+        Self::from_fixed(
+            intent,
+            FixedStr::from_str_truncating(summary),
+            FixedStr::from_str_truncating(payload),
+        )
+    }
+
+    /// Semantic [`IntentKind`] of the app that produced this answer and handles escalation.
+    #[must_use]
+    pub const fn intent(self) -> IntentKind {
+        self.intent
+    }
+
+    /// Compact 1-line answer text shown directly in the Intent Surface.
+    #[must_use]
+    pub fn summary(&self) -> &str {
+        self.summary.as_str()
+    }
+
+    /// Pre-bounded summary buffer.
+    #[must_use]
+    pub const fn summary_fixed(self) -> FixedStr<MAX_PROPOSAL_LABEL_BYTES> {
+        self.summary
+    }
+
+    /// App-validated escalation payload passed when the user opens the full task.
+    #[must_use]
+    pub fn payload(&self) -> &str {
+        self.payload.as_str()
+    }
+}
+
+/// Polymorphic contract for an isolated app domain offering a compact 1-line [`InlineAnswer`]
+/// without embedding domain logic inside the trusted OS Intent Surface.
+pub trait InlineAnswerSource {
+    /// Returns an [`InlineAnswer`] when this app domain can answer `query` inline.
+    fn answer(&self, query: &str) -> Option<InlineAnswer>;
+}
+
+impl<S: InlineAnswerSource + ?Sized> InlineAnswerSource for &S {
+    fn answer(&self, query: &str) -> Option<InlineAnswer> {
+        (**self).answer(query)
+    }
+}
+
+/// Composable [`InlineAnswerSource`] decorator trying `primary` first and falling back to
+/// `fallback`, enabling multiple isolated app responders to stack without arrays or `Vec`.
+#[derive(Clone, Copy, Debug)]
+pub struct ChainedInlineSource<A, B> {
+    primary: A,
+    fallback: B,
+}
+
+impl<A, B> ChainedInlineSource<A, B> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(primary: A, fallback: B) -> Self {
+        Self { primary, fallback }
+    }
+}
+
+impl<A: InlineAnswerSource, B: InlineAnswerSource> InlineAnswerSource
+    for ChainedInlineSource<A, B>
+{
+    fn answer(&self, query: &str) -> Option<InlineAnswer> {
+        self.primary
+            .answer(query)
+            .or_else(|| self.fallback.answer(query))
+    }
+}
+
+/// Composable [`InlineAnswerSource`] decorator matching a leading case-insensitive trigger word
+/// followed by whitespace or `:` (e.g. `"calc 42"`, `"time: tokyo"`) and delegating the stripped
+/// remainder to `origin`.
+#[derive(Clone, Copy, Debug)]
+pub struct PrefixedInlineSource<S> {
+    origin: S,
+    triggers: &'static [&'static str],
+}
+
+impl<S> PrefixedInlineSource<S> {
+    /// Code-free primary constructor binding `origin` and its static `triggers`.
+    #[must_use]
+    pub const fn new(origin: S, triggers: &'static [&'static str]) -> Self {
+        Self { origin, triggers }
+    }
+
+    fn strip_trigger<'a>(&self, query: &'a str) -> Option<&'a str> {
+        let trimmed = query.trim();
+        let tb = trimmed.as_bytes();
+        for &word in self.triggers {
+            let wb = word.as_bytes();
+            if tb.len() <= wb.len() || !tb[..wb.len()].eq_ignore_ascii_case(wb) {
+                continue;
+            }
+            let sep = tb[wb.len()];
+            if sep.is_ascii_whitespace() || sep == b':' {
+                let rest = trimmed[wb.len() + 1..].trim();
+                if !rest.is_empty() {
+                    return Some(rest);
+                }
+            }
+        }
+        None
+    }
+}
+
+impl<S: InlineAnswerSource> InlineAnswerSource for PrefixedInlineSource<S> {
+    fn answer(&self, query: &str) -> Option<InlineAnswer> {
+        let stripped = self.strip_trigger(query)?;
+        self.origin.answer(stripped)
+    }
+}
+
 /// Action proposed by an [`IntentLookup`] for a user query.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResolvedAction {
@@ -325,6 +469,9 @@ pub enum ResolvedAction {
     },
     /// Trivial one-shot system action executed without stealing focus (ADR-005).
     QuickSystem(QuickAction),
+    /// Compact 1-line inline answer computed by an isolated app domain, optionally escalating
+    /// to that app's full task on confirmation.
+    InlineAnswer(InlineAnswer),
 }
 
 impl ResolvedAction {
@@ -337,13 +484,18 @@ impl ResolvedAction {
             Self::LaunchApp { .. } => "Installed App",
             Self::OpenContent { kind, .. } => kind.label(),
             Self::QuickSystem(_) => "Quick Action",
+            Self::InlineAnswer(_) => "Instant Answer",
         }
     }
 
     /// Returns `true` when this proposal triggers an isolated external web search.
     #[must_use]
     pub const fn is_web(self) -> bool {
-        matches!(self, Self::BuiltIn(IntentKind::WebSearch))
+        match self {
+            Self::BuiltIn(IntentKind::WebSearch) => true,
+            Self::InlineAnswer(answer) => matches!(answer.intent(), IntentKind::WebSearch),
+            _ => false,
+        }
     }
 
     /// Formats the human-readable label into a stack-allocated [`FixedStr`].
@@ -367,6 +519,7 @@ impl ResolvedAction {
                 writer.finish()
             }
             Self::QuickSystem(action) => FixedStr::from_str_truncating(action.label()),
+            Self::InlineAnswer(answer) => answer.summary_fixed(),
         }
     }
 }
@@ -1161,6 +1314,54 @@ impl<R: IntentLookup> IntentLookup for StickyIntentLookup<R> {
     }
 }
 
+/// Composable [`IntentLookup`] decorator enriching proposals with a compact 1-line
+/// [`InlineAnswer`] computed by an isolated [`InlineAnswerSource`] app responder.
+///
+/// When `source` produces an [`InlineAnswer`], it is promoted to rank #0 (replacing any redundant
+/// `BuiltIn(answer.intent())` entry from `origin`) while keeping remaining proposals reachable.
+#[derive(Clone, Copy, Debug)]
+pub struct InlineAnswerLookup<R, S> {
+    origin: R,
+    source: S,
+}
+
+impl<R, S> InlineAnswerLookup<R, S> {
+    /// Code-free primary constructor wrapping `origin` with `source`.
+    #[must_use]
+    pub const fn new(origin: R, source: S) -> Self {
+        Self { origin, source }
+    }
+
+    /// Read-only access to the wrapped [`IntentLookup`].
+    #[must_use]
+    pub const fn origin(&self) -> &R {
+        &self.origin
+    }
+}
+
+impl<R: IntentLookup, S: InlineAnswerSource> IntentLookup for InlineAnswerLookup<R, S> {
+    fn resolve(&self, query: &str) -> ProposalList {
+        let base = self.origin.resolve(query);
+        let Some(answer) = self.source.answer(query) else {
+            return base;
+        };
+
+        let mut out = ProposalList::empty();
+        out.push(RankedProposal::new(
+            ResolvedAction::InlineAnswer(answer),
+            99,
+            120,
+        ));
+        for item in base.iter() {
+            if matches!(item.action(), ResolvedAction::BuiltIn(kind) if kind == answer.intent()) {
+                continue;
+            }
+            out.push(item);
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1331,5 +1532,56 @@ mod tests {
         let after_invalidation = sticky.resolve("tabelle");
         assert_eq!(changed, after_invalidation);
         assert_eq!(sticky.inner().calls(), 3);
+    }
+
+    #[test]
+    fn inline_answer_lookup_and_chained_source_promote_inline_answer_and_deduplicate() {
+        struct FakeInlineSource {
+            trigger: &'static str,
+            answer: InlineAnswer,
+        }
+
+        impl InlineAnswerSource for FakeInlineSource {
+            fn answer(&self, query: &str) -> Option<InlineAnswer> {
+                if query == self.trigger {
+                    Some(self.answer)
+                } else {
+                    None
+                }
+            }
+        }
+
+        let math = FakeInlineSource {
+            trigger: "42 * 13",
+            answer: InlineAnswer::new(IntentKind::CalculatorOpen, "= 546", "42 * 13"),
+        };
+        let clock = FakeInlineSource {
+            trigger: "time tokyo",
+            answer: InlineAnswer::new(IntentKind::SystemSettings, "06:39 JST", ""),
+        };
+        let chained = ChainedInlineSource::new(math, clock);
+        let lookup = InlineAnswerLookup::new(Intents::new(), chained);
+
+        let math_res = lookup.resolve("42 * 13");
+        let top = math_res.top().expect("top inline answer");
+        assert_eq!(top.label_text().as_str(), "= 546");
+        assert_eq!(top.category(), "Instant Answer");
+        assert!(matches!(
+            top.action(),
+            ResolvedAction::InlineAnswer(a)
+                if a.intent() == IntentKind::CalculatorOpen && a.payload() == "42 * 13"
+        ));
+        assert!(!math_res
+            .iter()
+            .any(|p| p.action() == ResolvedAction::BuiltIn(IntentKind::CalculatorOpen)));
+
+        let clock_res = lookup.resolve("time tokyo");
+        assert_eq!(clock_res.top().unwrap().label_text().as_str(), "06:39 JST");
+
+        let plain = lookup.resolve("calc");
+        assert_eq!(
+            plain.top().unwrap().action(),
+            ResolvedAction::BuiltIn(IntentKind::CalculatorOpen)
+        );
     }
 }
