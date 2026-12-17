@@ -27,9 +27,9 @@ This document tracks long-term architectural and platform goals that are **not**
 
 ## Technical Debt
 
-### `UiTree` 4 KiB Page Text Capacity & Inline Document Spans (`badger-compositor`)
-- `services/compositor/src/ui.rs` currently sets `MAX_UI_TEXT_BYTES = 40` (`MAX_UI_NODES = 32`), using only `1,637` of the `4,096` bytes available in a single `FrozenUiPage` (leaving >2.4 KiB unused) and restricting document/text-editor viewports to 40-byte text nodes without inline cursor, selection, or diagnostic underline metadata.
-- Follow-up without breaking ADR-001's single-4-KiB-page invariant: either raise `MAX_UI_TEXT_BYTES` (e.g., up to ~112 bytes) or switch to a variable-length shared text pool inside the 4 KiB page, and add minimal inline cursor/selection/diagnostic span attributes for document apps.
+### Inline Rich Formatting & Diagnostic Underlines (`badger-compositor`, `badger-text`)
+- Completed: `UiTree` v2 shared 2.5 KiB UTF-8 `TextPool` inside the 4 KiB `FrozenUiPage` (`MAX_UI_TEXT_BYTES = 256`), `SoftWrap` + `SoftWrappedLayout` decorator, compositor-native `UiNode::EditableLine` (zero-shift caret, Navigate block cursor, selection highlight), and data-centric `UiNode::HeaderMeta`.
+- Remaining follow-up: optional inline emphasis spans (bold/italic) and per-token diagnostic underlines directly on wrapped `EditableLine` slices while preserving ADR-001's zero-heap 4 KiB page invariant.
 
 ### Remove `CapsLock` References from Navigation Mode (`docs/DESKTOP_UI.md`, `badger-compositor`)
 - `CapsLock` should not exist as a system key in Badger OS. Existing references in `docs/DESKTOP_UI.md` and `services/compositor/src/ui.rs` need to be cleaned up and replaced with an explicit, non-`CapsLock` mode-toggle convention.

@@ -53,7 +53,7 @@ pub use structure::{
     BoundedLens, ClampedLens, CodeLens, FakeStructureLens, ProseLens, StructureLens,
     DEFAULT_LENS_WINDOW,
 };
-pub use ui::{HudState, ModeHudUi, ShortcutHudUi, TextUi, TextViewportUi, DEFAULT_VIEWPORT_LINES};
+pub use ui::{DocumentStats, HudState, ModeHudUi, TextUi, TextViewportUi, DEFAULT_VIEWPORT_LINES};
 
 #[cfg(test)]
 mod tests {
@@ -272,34 +272,168 @@ mod tests {
 
         let viewport = TextViewportUi::new(&session, DEFAULT_VIEWPORT_LINES);
         let hud = session.hud();
-        let with_hud = ShortcutHudUi::new(ModeHudUi::new(viewport, hud), session.mode());
+        let with_hud = ModeHudUi::new(viewport, hud);
         let mut pipeline = CapabilityGatedUiTree::new(
             BoundedUiTree::new(FrozenUiTree::new(with_hud), UiLimits::default()),
             SurfaceGrant::DeclarativeOnly,
         );
         let tree = pipeline.ui_tree().unwrap();
-        // 3 document lines + 2 bottom-pinned StatusBar rows (active diagnostic + shortcuts)
+        // 3 document lines + HeaderMeta (lines/words/err) + StatusBar (active diagnostic only)
         assert_eq!(tree.len(), 5);
-        assert_eq!(tree.get(0).unwrap().node().text_str(), "| Title");
+        assert!(matches!(
+            tree.get(0).unwrap().node(),
+            badger_compositor::UiNode::EditableLine {
+                style: badger_compositor::TextLineStyle::Heading,
+                cursor_start: 0,
+                cursor_end: 0,
+                ..
+            }
+        ));
+        assert_eq!(tree.get(0).unwrap().node().text_str(), "Title");
         assert_eq!(tree.get(1).unwrap().node().text_str(), "item one");
         assert_eq!(tree.get(2).unwrap().node().text_str(), "Body line");
         assert!(matches!(
             tree.get(3).unwrap().node(),
-            badger_compositor::UiNode::StatusBar(_)
+            badger_compositor::UiNode::HeaderMeta(_)
         ));
-        assert_eq!(tree.get(3).unwrap().node().text_str(), "! check title");
+        assert_eq!(
+            tree.get(3).unwrap().node().text_str(),
+            "3 lines | 7 words | 1 err"
+        );
         assert!(matches!(
             tree.get(4).unwrap().node(),
             badger_compositor::UiNode::StatusBar(_)
         ));
-        assert!(tree.get(4).unwrap().node().text_str().contains("[Esc]"));
+        assert_eq!(tree.get(4).unwrap().node().text_str(), "! check title");
         assert_eq!(
             hud.command_hints()[0],
-            badger_compositor::KeyHint::new("ESC", "NAVI")
+            badger_compositor::KeyHint::new("ESC", "NAVIGATE")
         );
         assert_eq!(
             EditorMode::Navigate.command_hints()[0],
             badger_compositor::KeyHint::new("WASD", "MOVE")
+        );
+    }
+
+    #[test]
+    fn inline_caret_and_navigate_selection_are_visible_at_exact_column_and_windowed() {
+        let doc = "Hello world\n\n0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN";
+        let buf = TextBuffer::<256>::parse(doc).unwrap();
+        let mut session = EditorSession::open(
+            buf,
+            DocumentKind::Prose,
+            ProseLens::new(),
+            NullDiagnostics::new(),
+        );
+
+        // Move right 5 columns in Write mode -> unmodified text with compositor caret at col 5
+        for _ in 0..5 {
+            session.apply(EditorAction::Move(Direction::Right)).unwrap();
+        }
+        let tree = TextViewportUi::new(&session, DEFAULT_VIEWPORT_LINES)
+            .ui_tree()
+            .unwrap();
+        assert_eq!(tree.get(0).unwrap().node().text_str(), "Hello world");
+        assert!(matches!(
+            tree.get(0).unwrap().node(),
+            badger_compositor::UiNode::EditableLine {
+                style: badger_compositor::TextLineStyle::Body,
+                cursor_start: 5,
+                cursor_end: 5,
+                ..
+            }
+        ));
+
+        // Move down to empty line -> caret at col 0 with empty unmodified text
+        session.apply(EditorAction::Move(Direction::Down)).unwrap();
+        let tree = TextViewportUi::new(&session, DEFAULT_VIEWPORT_LINES)
+            .ui_tree()
+            .unwrap();
+        assert_eq!(tree.get(1).unwrap().node().text_str(), "");
+        assert!(matches!(
+            tree.get(1).unwrap().node(),
+            badger_compositor::UiNode::EditableLine {
+                cursor_start: 0,
+                cursor_end: 0,
+                ..
+            }
+        ));
+
+        // Move down to long line (> 40 bytes) and advance to column 45 -> horizontal window keeps caret inside slice
+        session.apply(EditorAction::Move(Direction::Down)).unwrap();
+        for _ in 0..45 {
+            session.apply(EditorAction::Move(Direction::Right)).unwrap();
+        }
+        let tree = TextViewportUi::new(&session, DEFAULT_VIEWPORT_LINES)
+            .ui_tree()
+            .unwrap();
+        let long_node = tree.get(2).unwrap().node();
+        let badger_compositor::UiNode::EditableLine {
+            text,
+            cursor_start,
+            cursor_end,
+            ..
+        } = long_node
+        else {
+            panic!("expected EditableLine");
+        };
+        assert_eq!(cursor_start, cursor_end);
+        assert!(usize::from(cursor_start) <= text.as_str().chars().count());
+        assert_eq!(
+            text.as_str().chars().nth(usize::from(cursor_start)),
+            Some('J')
+        );
+
+        // Switch to Navigate mode on first line -> 1-cell block highlight [0..1) without altering text
+        session.apply(EditorAction::Move(Direction::Up)).unwrap();
+        session.apply(EditorAction::Move(Direction::Up)).unwrap();
+        session.apply(EditorAction::ToggleMode).unwrap();
+        let tree = TextViewportUi::new(&session, DEFAULT_VIEWPORT_LINES)
+            .ui_tree()
+            .unwrap();
+        assert_eq!(tree.get(0).unwrap().node().text_str(), "Hello world");
+        assert!(matches!(
+            tree.get(0).unwrap().node(),
+            badger_compositor::UiNode::EditableLine {
+                cursor_start: 0,
+                cursor_end: 1,
+                ..
+            }
+        ));
+
+        // Expand selection to the word "Hello" -> highlight span [0..5) with unmodified text
+        session.apply(EditorAction::ExpandSelection).unwrap();
+        let tree = TextViewportUi::new(&session, DEFAULT_VIEWPORT_LINES)
+            .ui_tree()
+            .unwrap();
+        assert_eq!(tree.get(0).unwrap().node().text_str(), "Hello world");
+        assert!(matches!(
+            tree.get(0).unwrap().node(),
+            badger_compositor::UiNode::EditableLine {
+                cursor_start: 0,
+                cursor_end: 5,
+                ..
+            }
+        ));
+
+        // Progressive-disclosure OS command bar hints adapt to selection state.
+        assert_eq!(
+            session.command_hints()[0],
+            badger_compositor::KeyHint::new("E/Q", "EXPAND/SHRINK")
+        );
+        assert_eq!(
+            session.command_hints()[1],
+            badger_compositor::KeyHint::new("B/K/H/L", "BOLD/ITALIC/HEAD/LIST")
+        );
+        // Moving in Navigate mode collapses selection back to idle Navigate hints.
+        session.apply(EditorAction::Move(Direction::Right)).unwrap();
+        assert_eq!(
+            session.command_hints()[0],
+            badger_compositor::KeyHint::new("WASD", "MOVE")
+        );
+        assert_eq!(
+            session.command_hints()[1],
+            badger_compositor::KeyHint::new("E", "SELECT")
         );
     }
 
@@ -374,15 +508,15 @@ mod tests {
             SurfaceGrant::DeclarativeOnly,
         );
         let prose_tree = prose.ui_tree().unwrap();
-        assert_eq!(prose_tree.len(), 4); // Heading + List + StatusBar + ShortcutBar
+        assert_eq!(prose_tree.len(), 3); // EditableLine (Heading) + List + HeaderMeta (no footer!)
         assert!(matches!(
             prose_tree.get(2).unwrap().node(),
-            badger_compositor::UiNode::StatusBar(_)
+            badger_compositor::UiNode::HeaderMeta(_)
         ));
-        assert!(matches!(
-            prose_tree.get(3).unwrap().node(),
-            badger_compositor::UiNode::StatusBar(_)
-        ));
+        assert_eq!(
+            prose_tree.get(2).unwrap().node().text_str(),
+            "2 lines | 5 words"
+        );
 
         let mut code = CapabilityGatedUiTree::new(
             BoundedUiTree::new(
@@ -392,8 +526,12 @@ mod tests {
             SurfaceGrant::DeclarativeOnly,
         );
         let code_tree = code.ui_tree().unwrap();
-        // 2 code lines + StatusBar reporting diagnostic count + ShortcutBar
-        assert_eq!(code_tree.len(), 4);
+        // 2 code lines + HeaderMeta reporting line & error count (caret not on error -> no footer)
+        assert_eq!(code_tree.len(), 3);
+        assert!(matches!(
+            code_tree.get(2).unwrap().node(),
+            badger_compositor::UiNode::HeaderMeta(_)
+        ));
         assert!(code_tree.get(2).unwrap().node().text_str().contains("err"));
     }
 

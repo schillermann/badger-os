@@ -17,12 +17,12 @@
 
 use core::fmt;
 
-use crate::font::{BitmapFont, GLYPH_HEIGHT};
+use crate::font::{BitmapFont, GLYPH_ADVANCE, GLYPH_HEIGHT};
 use crate::surface::{Color, Rect};
 use crate::theme::TextScale;
 
-/// Supported declarative UI tree wire format version.
-pub const UI_TREE_FORMAT_VERSION: u16 = 1;
+/// Supported declarative UI tree wire format version (v2: shared UTF-8 text pool).
+pub const UI_TREE_FORMAT_VERSION: u16 = 2;
 
 /// Two-byte magic prefix of an encoded [`UiTree`] page (`"UT"`).
 pub const UI_TREE_MAGIC: [u8; 2] = *b"UT";
@@ -30,8 +30,11 @@ pub const UI_TREE_MAGIC: [u8; 2] = *b"UT";
 /// Hard structural capacity of the [`UiTree`] node arena.
 pub const MAX_UI_NODES: usize = 32;
 
-/// Maximum UTF-8 byte length of a single [`UiText`].
-pub const MAX_UI_TEXT_BYTES: usize = 40;
+/// Maximum UTF-8 byte length of a single [`UiText`] (a full wrapped paragraph or code line).
+pub const MAX_UI_TEXT_BYTES: usize = 256;
+
+/// Shared UTF-8 text pool capacity owned by a single [`UiTree`] inside one 4 KiB page.
+pub const MAX_UI_TEXT_POOL_BYTES: usize = 2560;
 
 /// Hard structural nesting limit (root elements live at depth `0`).
 pub const MAX_UI_DEPTH: u8 = 4;
@@ -39,15 +42,16 @@ pub const MAX_UI_DEPTH: u8 = 4;
 /// Maximum number of columns accepted for a [`UiNode::Table`].
 pub const MAX_UI_TABLE_COLUMNS: u8 = 8;
 
-/// Encoded header size: magic (2) + version (2) + node count (1).
-pub const UI_WIRE_HEADER_BYTES: usize = 5;
+/// Encoded header size: magic (2) + version (2) + node count (1) + text pool length (2).
+pub const UI_WIRE_HEADER_BYTES: usize = 7;
 
-/// Fixed encoded bytes per node: tag, depth, `p0: u16`, `p1: u16`, `p2: u32`, text length.
-pub const UI_WIRE_NODE_FIXED_BYTES: usize = 11;
+/// Fixed encoded bytes per node: tag (1), depth (1), `p0: u16`, `p1: u16`, `p2: u32`,
+/// `text_offset: u16`, `text_len: u16`.
+pub const UI_WIRE_NODE_FIXED_BYTES: usize = 14;
 
 /// Worst-case encoded size of a [`UiTree`] (always fits one frozen 4 KiB page).
 pub const MAX_UI_WIRE_BYTES: usize =
-    UI_WIRE_HEADER_BYTES + MAX_UI_NODES * (UI_WIRE_NODE_FIXED_BYTES + MAX_UI_TEXT_BYTES);
+    UI_WIRE_HEADER_BYTES + MAX_UI_NODES * UI_WIRE_NODE_FIXED_BYTES + MAX_UI_TEXT_POOL_BYTES;
 
 const _: () = assert!(MAX_UI_WIRE_BYTES <= 4096);
 
@@ -64,6 +68,8 @@ const TAG_TABLE: u8 = 7;
 const TAG_MEDIA: u8 = 8;
 const TAG_ACTION_GRID: u8 = 9;
 const TAG_STATUS_BAR: u8 = 10;
+const TAG_HEADER_META: u8 = 11;
+const TAG_EDITABLE_LINE: u8 = 12;
 
 /// Typed failure produced while building, decoding, bounding, or gating a [`UiTree`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,17 +162,20 @@ impl fmt::Display for UiFault {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct UiText {
     bytes: [u8; MAX_UI_TEXT_BYTES],
-    len: u8,
+    len: u16,
 }
 
 impl UiText {
+    /// Code-free primary constructor.
+    #[must_use]
+    const fn from_parts(bytes: [u8; MAX_UI_TEXT_BYTES], len: u16) -> Self {
+        Self { bytes, len }
+    }
+
     /// Empty text.
     #[must_use]
     pub const fn empty() -> Self {
-        Self {
-            bytes: [0; MAX_UI_TEXT_BYTES],
-            len: 0,
-        }
+        Self::from_parts([0; MAX_UI_TEXT_BYTES], 0)
     }
 
     /// Copies `text`, rejecting anything longer than [`MAX_UI_TEXT_BYTES`].
@@ -179,11 +188,10 @@ impl UiText {
             return Err(UiFault::TextTooLong { len: raw.len() });
         }
         core::str::from_utf8(raw).map_err(|_| UiFault::InvalidUtf8)?;
-        let mut out = Self::empty();
-        out.bytes[..raw.len()].copy_from_slice(raw);
-        // Bounded by MAX_UI_TEXT_BYTES (< 256) above.
-        out.len = raw.len() as u8;
-        Ok(out)
+        let mut bytes = [0; MAX_UI_TEXT_BYTES];
+        bytes[..raw.len()].copy_from_slice(raw);
+        // Bounded by MAX_UI_TEXT_BYTES (256 <= u16::MAX) above.
+        Ok(Self::from_parts(bytes, raw.len() as u16))
     }
 
     /// Borrowed UTF-8 text.
@@ -217,6 +225,142 @@ impl fmt::Debug for UiText {
     }
 }
 
+/// Immutable byte span `(offset, len)` addressing a UTF-8 slice inside [`TextPool`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TextSpan {
+    offset: u16,
+    len: u16,
+}
+
+impl TextSpan {
+    /// Code-free primary constructor.
+    const fn new(offset: u16, len: u16) -> Self {
+        Self { offset, len }
+    }
+
+    const fn offset(self) -> u16 {
+        self.offset
+    }
+
+    const fn len(self) -> u16 {
+        self.len
+    }
+
+    const fn end(self) -> usize {
+        (self.offset as usize) + (self.len as usize)
+    }
+}
+
+/// Immutable zero-heap UTF-8 arena shared across all nodes inside one [`UiTree`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TextPool {
+    bytes: [u8; MAX_UI_TEXT_POOL_BYTES],
+    len: u16,
+}
+
+impl TextPool {
+    /// Code-free primary constructor.
+    const fn from_parts(bytes: [u8; MAX_UI_TEXT_POOL_BYTES], len: u16) -> Self {
+        Self { bytes, len }
+    }
+
+    /// Empty text pool.
+    const fn empty() -> Self {
+        Self::from_parts([0; MAX_UI_TEXT_POOL_BYTES], 0)
+    }
+
+    /// Constructs a validated UTF-8 pool from a wire slice.
+    fn decode(raw: &[u8]) -> Result<Self, UiFault> {
+        if raw.len() > MAX_UI_TEXT_POOL_BYTES {
+            return Err(UiFault::TextBudgetExceeded {
+                bytes: raw.len(),
+                limit: MAX_UI_TEXT_POOL_BYTES,
+            });
+        }
+        core::str::from_utf8(raw).map_err(|_| UiFault::InvalidUtf8)?;
+        let mut bytes = [0; MAX_UI_TEXT_POOL_BYTES];
+        bytes[..raw.len()].copy_from_slice(raw);
+        Ok(Self::from_parts(bytes, raw.len() as u16))
+    }
+
+    /// Returns a new pool with `text` appended and its [`TextSpan`].
+    fn with_str(self, text: &str) -> Result<(Self, TextSpan), UiFault> {
+        let raw = text.as_bytes();
+        let start = usize::from(self.len);
+        let end = start.saturating_add(raw.len());
+        if end > MAX_UI_TEXT_POOL_BYTES {
+            return Err(UiFault::TextBudgetExceeded {
+                bytes: end,
+                limit: MAX_UI_TEXT_POOL_BYTES,
+            });
+        }
+        let mut bytes = self.bytes;
+        bytes[start..end].copy_from_slice(raw);
+        let span = TextSpan::new(start as u16, raw.len() as u16);
+        Ok((Self::from_parts(bytes, end as u16), span))
+    }
+
+    /// Validated UTF-8 slice for `span`.
+    fn slice(&self, span: TextSpan) -> Result<&str, UiFault> {
+        let start = usize::from(span.offset());
+        let end = span.end();
+        if end > usize::from(self.len) {
+            return Err(UiFault::InvalidPayload);
+        }
+        let full = core::str::from_utf8(self.as_bytes()).map_err(|_| UiFault::InvalidUtf8)?;
+        if !full.is_char_boundary(start) || !full.is_char_boundary(end) {
+            return Err(UiFault::InvalidUtf8);
+        }
+        Ok(&full[start..end])
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.len)]
+    }
+
+    const fn len(&self) -> usize {
+        self.len as usize
+    }
+}
+
+impl fmt::Debug for TextPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TextPool").field("len", &self.len).finish()
+    }
+}
+
+/// Typography style for [`UiNode::EditableLine`], matching the layout metrics of
+/// [`UiNode::Text`], [`UiNode::Heading`], and [`UiNode::List`] so cursor movement never shifts
+/// text vertically or horizontally.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextLineStyle {
+    /// Standard document body text.
+    Body,
+    /// Prominent section heading.
+    Heading,
+    /// List item line.
+    List,
+}
+
+impl TextLineStyle {
+    const fn as_u32(self) -> u32 {
+        match self {
+            Self::Body => 0,
+            Self::Heading => 1,
+            Self::List => 2,
+        }
+    }
+
+    const fn from_u32(raw: u32) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Body),
+            1 => Some(Self::Heading),
+            2 => Some(Self::List),
+            _ => None,
+        }
+    }
+}
+
 /// Semantic, app-agnostic UI node. Apps describe *what* to show; the compositor decides *how*.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiNode {
@@ -244,6 +388,16 @@ pub enum UiNode {
     },
     /// Bottom-pinned app status/chrome footer line visually separated from document content.
     StatusBar(UiText),
+    /// Data-centric document metadata right-aligned inside the card header (zero body height).
+    HeaderMeta(UiText),
+    /// Editable document line with compositor-painted caret (`cursor_start == cursor_end`) or
+    /// selection highlight (`cursor_start < cursor_end`) and zero text shifting.
+    EditableLine {
+        text: UiText,
+        style: TextLineStyle,
+        cursor_start: u16,
+        cursor_end: u16,
+    },
 }
 
 impl UiNode {
@@ -283,6 +437,34 @@ impl UiNode {
         Ok(Self::StatusBar(UiText::parse(text)?))
     }
 
+    /// Secondary constructor for [`UiNode::HeaderMeta`].
+    pub fn header_meta(text: &str) -> Result<Self, UiFault> {
+        Ok(Self::HeaderMeta(UiText::parse(text)?))
+    }
+
+    /// Secondary constructor for [`UiNode::EditableLine`].
+    pub fn editable_line(
+        text: &str,
+        style: TextLineStyle,
+        cursor_start: u16,
+        cursor_end: u16,
+    ) -> Result<Self, UiFault> {
+        let node = Self::EditableLine {
+            text: UiText::parse(text)?,
+            style,
+            cursor_start,
+            cursor_end,
+        };
+        node.validate()?;
+        Ok(node)
+    }
+
+    /// Whether this node is chrome-owned outside the scrolling document flow.
+    #[must_use]
+    pub const fn is_chrome_slot(&self) -> bool {
+        matches!(self, Self::StatusBar(_) | Self::HeaderMeta(_))
+    }
+
     /// Whether this node may own children.
     #[must_use]
     pub const fn is_container(&self) -> bool {
@@ -296,7 +478,12 @@ impl UiNode {
     #[must_use]
     pub fn text_str(&self) -> &str {
         match self {
-            Self::Heading(t) | Self::Text(t) | Self::List(t) | Self::StatusBar(t) => t.as_str(),
+            Self::Heading(t)
+            | Self::Text(t)
+            | Self::List(t)
+            | Self::StatusBar(t)
+            | Self::HeaderMeta(t)
+            | Self::EditableLine { text: t, .. } => t.as_str(),
             Self::Action { label, .. } => label.as_str(),
             Self::Input { placeholder, .. } => placeholder.as_str(),
             Self::Progress { .. }
@@ -318,6 +505,8 @@ impl UiNode {
             Self::ActionGrid { .. } => TAG_ACTION_GRID,
             Self::MediaSurface { .. } => TAG_MEDIA,
             Self::StatusBar(_) => TAG_STATUS_BAR,
+            Self::HeaderMeta(_) => TAG_HEADER_META,
+            Self::EditableLine { .. } => TAG_EDITABLE_LINE,
         }
     }
 
@@ -332,7 +521,17 @@ impl UiNode {
                 width,
                 height,
             } => (width, height, surface_id),
-            Self::Heading(_) | Self::Text(_) | Self::List(_) | Self::StatusBar(_) => (0, 0, 0),
+            Self::EditableLine {
+                style,
+                cursor_start,
+                cursor_end,
+                ..
+            } => (cursor_start, cursor_end, style.as_u32()),
+            Self::Heading(_)
+            | Self::Text(_)
+            | Self::List(_)
+            | Self::StatusBar(_)
+            | Self::HeaderMeta(_) => (0, 0, 0),
         }
     }
 
@@ -343,6 +542,17 @@ impl UiNode {
                 columns > 0 && columns <= MAX_UI_TABLE_COLUMNS
             }
             Self::MediaSurface { width, height, .. } => width > 0 && height > 0,
+            Self::EditableLine {
+                text,
+                cursor_start,
+                cursor_end,
+                ..
+            } => {
+                let chars = text.as_str().chars().count();
+                cursor_start <= cursor_end
+                    && usize::from(cursor_start) <= chars
+                    && usize::from(cursor_end) <= chars.saturating_add(1)
+            }
             _ => true,
         };
         if valid {
@@ -382,7 +592,17 @@ impl UiNode {
                 height: p1,
             },
             TAG_STATUS_BAR if p0 == 0 && p1 == 0 && p2 == 0 => Self::StatusBar(text),
-            TAG_HEADING..=TAG_STATUS_BAR => return Err(UiFault::InvalidPayload),
+            TAG_HEADER_META if p0 == 0 && p1 == 0 && p2 == 0 => Self::HeaderMeta(text),
+            TAG_EDITABLE_LINE => {
+                let style = TextLineStyle::from_u32(p2).ok_or(UiFault::InvalidPayload)?;
+                Self::EditableLine {
+                    text,
+                    style,
+                    cursor_start: p0,
+                    cursor_end: p1,
+                }
+            }
+            TAG_HEADING..=TAG_EDITABLE_LINE => return Err(UiFault::InvalidPayload),
             unknown => return Err(UiFault::UnknownTag(unknown)),
         };
         node.validate()?;
@@ -417,27 +637,77 @@ impl UiElement {
     }
 }
 
-/// Immutable, zero-heap declarative UI tree stored as a validated pre-order arena.
+/// Compact immutable arena record stored inside [`UiTree`], addressing its text in [`TextPool`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StoredElement {
+    tag: u8,
+    depth: u8,
+    p0: u16,
+    p1: u16,
+    p2: u32,
+    text: TextSpan,
+}
+
+impl StoredElement {
+    /// Code-free primary constructor.
+    const fn new(tag: u8, depth: u8, p0: u16, p1: u16, p2: u32, text: TextSpan) -> Self {
+        Self {
+            tag,
+            depth,
+            p0,
+            p1,
+            p2,
+            text,
+        }
+    }
+
+    const fn is_container(self) -> bool {
+        matches!(self.tag, TAG_LIST | TAG_TABLE | TAG_ACTION_GRID)
+    }
+
+    fn materialize(self, pool: &TextPool) -> Option<UiElement> {
+        let raw = pool.slice(self.text).ok()?;
+        let text = UiText::parse(raw).ok()?;
+        let node = UiNode::decode(self.tag, self.p0, self.p1, self.p2, text).ok()?;
+        Some(UiElement::new(node, self.depth))
+    }
+}
+
+/// Immutable, zero-heap declarative UI tree stored as a validated pre-order arena backed by a
+/// shared UTF-8 [`TextPool`] (fits one 4 KiB [`FrozenUiPage`]).
 ///
 /// Every value is structurally valid by construction: each element is either a root
 /// (`depth == 0`) or a child of the nearest preceding container one level up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UiTree {
-    elements: [Option<UiElement>; MAX_UI_NODES],
+    elements: [Option<StoredElement>; MAX_UI_NODES],
     len: usize,
+    pool: TextPool,
 }
 
 impl UiTree {
-    /// Empty tree.
+    /// Code-free primary constructor.
     #[must_use]
-    pub const fn empty() -> Self {
+    const fn from_parts(
+        elements: [Option<StoredElement>; MAX_UI_NODES],
+        len: usize,
+        pool: TextPool,
+    ) -> Self {
         Self {
-            elements: [None; MAX_UI_NODES],
-            len: 0,
+            elements,
+            len,
+            pool,
         }
     }
 
-    /// Returns a new tree with `node` appended at `depth` (pre-order), validating structure.
+    /// Empty tree.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self::from_parts([None; MAX_UI_NODES], 0, TextPool::empty())
+    }
+
+    /// Returns a new tree with `node` appended at `depth` (pre-order), validating structure and
+    /// pooling its UTF-8 text into the shared [`TextPool`].
     pub fn with(self, depth: u8, node: UiNode) -> Result<Self, UiFault> {
         if self.len >= MAX_UI_NODES {
             return Err(UiFault::TooManyNodes {
@@ -453,31 +723,31 @@ impl UiTree {
         }
         node.validate()?;
         if depth > 0 {
-            let parent = self
-                .container_at_tail(depth - 1)
+            let parent_tag = self
+                .container_tag_at_tail(depth - 1)
                 .ok_or(UiFault::MalformedStructure)?;
-            if matches!(parent, UiNode::Table { .. }) && !matches!(node, UiNode::Text(_)) {
+            if parent_tag == TAG_TABLE && !matches!(node, UiNode::Text(_)) {
                 return Err(UiFault::MalformedStructure);
             }
-            if matches!(parent, UiNode::ActionGrid { .. }) && !matches!(node, UiNode::Action { .. })
-            {
+            if parent_tag == TAG_ACTION_GRID && !matches!(node, UiNode::Action { .. }) {
                 return Err(UiFault::MalformedStructure);
             }
         }
-        let mut next = self;
-        next.elements[next.len] = Some(UiElement::new(node, depth));
-        next.len += 1;
-        Ok(next)
+        let (pool, span) = self.pool.with_str(node.text_str())?;
+        let (p0, p1, p2) = node.payload();
+        let mut elements = self.elements;
+        elements[self.len] = Some(StoredElement::new(node.tag(), depth, p0, p1, p2, span));
+        Ok(Self::from_parts(elements, self.len + 1, pool))
     }
 
-    /// Nearest open container at `depth` reachable from the tail without closing it.
-    fn container_at_tail(&self, depth: u8) -> Option<UiNode> {
+    /// Nearest open container tag at `depth` reachable from the tail without closing it.
+    fn container_tag_at_tail(&self, depth: u8) -> Option<u8> {
         for element in self.elements[..self.len].iter().rev().flatten() {
             if element.depth < depth {
                 return None;
             }
             if element.depth == depth {
-                return element.node.is_container().then_some(element.node);
+                return element.is_container().then_some(element.tag);
             }
         }
         None
@@ -498,66 +768,92 @@ impl UiTree {
     /// Element at `index` in pre-order.
     #[must_use]
     pub fn get(&self, index: usize) -> Option<UiElement> {
-        self.elements[..self.len].get(index).copied().flatten()
+        self.elements[..self.len]
+            .get(index)
+            .copied()
+            .flatten()
+            .and_then(|stored| stored.materialize(&self.pool))
+    }
+
+    /// Zero-copy UTF-8 text slice borrowed directly from the shared [`TextPool`] for `index`.
+    #[must_use]
+    pub fn text_of(&self, index: usize) -> &str {
+        self.elements[..self.len]
+            .get(index)
+            .copied()
+            .flatten()
+            .and_then(|stored| self.pool.slice(stored.text).ok())
+            .unwrap_or("")
     }
 
     /// Iterates over all elements in pre-order.
     pub fn elements(&self) -> impl Iterator<Item = UiElement> + '_ {
-        self.elements[..self.len].iter().flatten().copied()
+        self.elements[..self.len]
+            .iter()
+            .flatten()
+            .filter_map(|stored| stored.materialize(&self.pool))
     }
 
     /// Index of the parent container of the element at `index`.
     #[must_use]
     pub fn parent_of(&self, index: usize) -> Option<usize> {
-        let depth = self.get(index)?.depth;
+        let depth = self.elements[..self.len]
+            .get(index)
+            .copied()
+            .flatten()?
+            .depth;
         if depth == 0 {
             return None;
         }
         (0..index)
             .rev()
-            .find(|&i| self.get(i).is_some_and(|e| e.depth == depth - 1))
+            .find(|&i| self.elements[i].is_some_and(|e| e.depth == depth - 1))
     }
 
     /// Deepest nesting level used (`0` for flat or empty trees).
     #[must_use]
     pub fn max_depth(&self) -> u8 {
-        self.elements().map(|e| e.depth).max().unwrap_or(0)
+        self.elements[..self.len]
+            .iter()
+            .flatten()
+            .map(|e| e.depth)
+            .max()
+            .unwrap_or(0)
     }
 
-    /// Total UTF-8 text bytes across all nodes.
+    /// Total UTF-8 text bytes stored in the shared [`TextPool`].
     #[must_use]
-    pub fn text_bytes(&self) -> usize {
-        self.elements().map(|e| e.node.text_str().len()).sum()
+    pub const fn text_bytes(&self) -> usize {
+        self.pool.len()
     }
 
     /// First requested media surface id, if any.
     #[must_use]
     pub fn first_media_surface(&self) -> Option<u32> {
-        self.elements().find_map(|e| match e.node {
-            UiNode::MediaSurface { surface_id, .. } => Some(surface_id),
-            _ => None,
-        })
+        self.elements[..self.len]
+            .iter()
+            .flatten()
+            .find(|e| e.tag == TAG_MEDIA)
+            .map(|e| e.p2)
     }
 
     /// Number of [`UiNode::MediaSurface`] elements.
     #[must_use]
     pub fn media_count(&self) -> usize {
-        self.elements()
-            .filter(|e| matches!(e.node, UiNode::MediaSurface { .. }))
+        self.elements[..self.len]
+            .iter()
+            .flatten()
+            .filter(|e| e.tag == TAG_MEDIA)
             .count()
     }
 
-    /// Exact encoded size in bytes.
+    /// Exact encoded size in bytes (v2 header + node table + shared UTF-8 text pool).
     #[must_use]
-    pub fn encoded_len(&self) -> usize {
-        UI_WIRE_HEADER_BYTES
-            + self
-                .elements()
-                .map(|e| UI_WIRE_NODE_FIXED_BYTES + e.node.text_str().len())
-                .sum::<usize>()
+    pub const fn encoded_len(&self) -> usize {
+        UI_WIRE_HEADER_BYTES + self.len * UI_WIRE_NODE_FIXED_BYTES + self.pool.len()
     }
 
-    /// Encodes this tree (little-endian, versioned) into `out`, returning the bytes written.
+    /// Encodes this tree (v2 little-endian pooled wire format) into `out`.
     pub fn encode_into(&self, out: &mut [u8]) -> Result<usize, UiFault> {
         let required = self.encoded_len();
         if out.len() < required {
@@ -566,29 +862,29 @@ impl UiTree {
                 provided: out.len(),
             });
         }
+        let pool_bytes = self.pool.as_bytes();
         out[..2].copy_from_slice(&UI_TREE_MAGIC);
         out[2..4].copy_from_slice(&UI_TREE_FORMAT_VERSION.to_le_bytes());
-        // Bounded by MAX_UI_NODES (< 256).
+        // Bounded by MAX_UI_NODES (< 256) and MAX_UI_TEXT_POOL_BYTES (<= u16::MAX).
         out[4] = self.len as u8;
+        out[5..7].copy_from_slice(&(pool_bytes.len() as u16).to_le_bytes());
         let mut at = UI_WIRE_HEADER_BYTES;
-        for element in self.elements() {
-            let (p0, p1, p2) = element.node.payload();
-            let text = element.node.text_str().as_bytes();
-            out[at] = element.node.tag();
-            out[at + 1] = element.depth;
-            out[at + 2..at + 4].copy_from_slice(&p0.to_le_bytes());
-            out[at + 4..at + 6].copy_from_slice(&p1.to_le_bytes());
-            out[at + 6..at + 10].copy_from_slice(&p2.to_le_bytes());
-            // Bounded by MAX_UI_TEXT_BYTES (< 256).
-            out[at + 10] = text.len() as u8;
+        for stored in self.elements[..self.len].iter().flatten() {
+            out[at] = stored.tag;
+            out[at + 1] = stored.depth;
+            out[at + 2..at + 4].copy_from_slice(&stored.p0.to_le_bytes());
+            out[at + 4..at + 6].copy_from_slice(&stored.p1.to_le_bytes());
+            out[at + 6..at + 10].copy_from_slice(&stored.p2.to_le_bytes());
+            out[at + 10..at + 12].copy_from_slice(&stored.text.offset().to_le_bytes());
+            out[at + 12..at + 14].copy_from_slice(&stored.text.len().to_le_bytes());
             at += UI_WIRE_NODE_FIXED_BYTES;
-            out[at..at + text.len()].copy_from_slice(text);
-            at += text.len();
         }
+        out[at..at + pool_bytes.len()].copy_from_slice(pool_bytes);
+        at += pool_bytes.len();
         Ok(at)
     }
 
-    /// Strictly decodes and validates an encoded tree (rejects trailing bytes).
+    /// Strictly decodes and validates a v2 pooled wire page (rejects trailing bytes).
     pub fn decode(page: &[u8]) -> Result<Self, UiFault> {
         let header = page.get(..UI_WIRE_HEADER_BYTES).ok_or(UiFault::Truncated)?;
         if header[..2] != UI_TREE_MAGIC {
@@ -605,24 +901,35 @@ impl UiTree {
                 limit: MAX_UI_NODES,
             });
         }
+        let pool_len = usize::from(u16::from_le_bytes([header[5], header[6]]));
+        let nodes_end = UI_WIRE_HEADER_BYTES
+            .checked_add(count * UI_WIRE_NODE_FIXED_BYTES)
+            .ok_or(UiFault::Truncated)?;
+        let pool_end = nodes_end.checked_add(pool_len).ok_or(UiFault::Truncated)?;
+        let raw_pool = page.get(nodes_end..pool_end).ok_or(UiFault::Truncated)?;
+        if pool_end != page.len() {
+            return Err(UiFault::TrailingBytes);
+        }
+        let pool = TextPool::decode(raw_pool)?;
+
         let mut tree = Self::empty();
         let mut at = UI_WIRE_HEADER_BYTES;
         for _ in 0..count {
             let fixed = page
                 .get(at..at + UI_WIRE_NODE_FIXED_BYTES)
                 .ok_or(UiFault::Truncated)?;
+            let tag = fixed[0];
+            let depth = fixed[1];
             let p0 = u16::from_le_bytes([fixed[2], fixed[3]]);
             let p1 = u16::from_le_bytes([fixed[4], fixed[5]]);
             let p2 = u32::from_le_bytes([fixed[6], fixed[7], fixed[8], fixed[9]]);
-            let text_len = usize::from(fixed[10]);
+            let text_offset = u16::from_le_bytes([fixed[10], fixed[11]]);
+            let text_len = u16::from_le_bytes([fixed[12], fixed[13]]);
             at += UI_WIRE_NODE_FIXED_BYTES;
-            let raw_text = page.get(at..at + text_len).ok_or(UiFault::Truncated)?;
-            at += text_len;
-            let node = UiNode::decode(fixed[0], p0, p1, p2, UiText::from_utf8(raw_text)?)?;
-            tree = tree.with(fixed[1], node)?;
-        }
-        if at != page.len() {
-            return Err(UiFault::TrailingBytes);
+
+            let text_str = pool.slice(TextSpan::new(text_offset, text_len))?;
+            let node = UiNode::decode(tag, p0, p1, p2, UiText::parse(text_str)?)?;
+            tree = tree.with(depth, node)?;
         }
         Ok(tree)
     }
@@ -810,10 +1117,10 @@ impl UiLimits {
         }
     }
 
-    /// Default per-card compositor budget (32 nodes, depth 3, 512 text bytes — always <= 4 KiB).
+    /// Default per-card compositor budget (32 nodes, depth 3, full shared text pool <= 4 KiB).
     #[must_use]
     pub const fn compositor_default() -> Self {
-        Self::new(MAX_UI_NODES, 3, 512)
+        Self::new(MAX_UI_NODES, 3, MAX_UI_TEXT_POOL_BYTES)
     }
 
     /// Maximum element count.
@@ -1234,18 +1541,26 @@ impl<'a> UiLayout<'a> {
             let x = left.saturating_add(indent);
             let width = full_w.saturating_sub(indent);
             let node = element.node();
-            if matches!(node, UiNode::StatusBar(_)) {
+            if node.is_chrome_slot() {
                 depth_open = depth;
                 continue;
             }
             let (w, h) = match node {
-                UiNode::Heading(_) => (
+                UiNode::Heading(_)
+                | UiNode::EditableLine {
+                    style: TextLineStyle::Heading,
+                    ..
+                } => (
                     width,
                     GLYPH_HEIGHT
                         .saturating_mul(self.text_scale.heading_scale())
                         .saturating_add(6),
                 ),
-                UiNode::Text(_) => (width, GLYPH_HEIGHT.saturating_mul(scale).saturating_add(4)),
+                UiNode::Text(_)
+                | UiNode::EditableLine {
+                    style: TextLineStyle::Body | TextLineStyle::List,
+                    ..
+                } => (width, GLYPH_HEIGHT.saturating_mul(scale).saturating_add(4)),
                 UiNode::Action { label, .. } => (
                     (font.measure_width(label.as_str(), scale) + 16).min(width),
                     GLYPH_HEIGHT.saturating_mul(scale).saturating_add(13),
@@ -1272,7 +1587,7 @@ impl<'a> UiLayout<'a> {
                     u32::from(mw).min(width),
                     u32::from(mh).min(bottom.saturating_sub(cursor)),
                 ),
-                UiNode::StatusBar(_) => (0, 0),
+                UiNode::StatusBar(_) | UiNode::HeaderMeta(_) => (0, 0),
             };
             rects[i] = Rect::new(x, cursor, w, h).intersect(body);
 
@@ -1456,6 +1771,297 @@ impl<L: UiGeometry> UiGeometry for ResponsiveSplitLayout<'_, L> {
             }
         }
         rects
+    }
+}
+
+/// One immutable visual row produced by [`SoftWrap`], carrying its exact UTF-8 slice and
+/// half-open Unicode scalar range `[char_start..char_end)` in the source string.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WrappedSlice<'a> {
+    text: &'a str,
+    char_start: usize,
+    char_end: usize,
+    row_index: usize,
+    is_last: bool,
+}
+
+impl<'a> WrappedSlice<'a> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(
+        text: &'a str,
+        char_start: usize,
+        char_end: usize,
+        row_index: usize,
+        is_last: bool,
+    ) -> Self {
+        Self {
+            text,
+            char_start,
+            char_end,
+            row_index,
+            is_last,
+        }
+    }
+
+    /// Sub-slice of the original string rendered on this visual row.
+    #[must_use]
+    pub const fn text(self) -> &'a str {
+        self.text
+    }
+
+    /// Inclusive start Unicode scalar index in the original string.
+    #[must_use]
+    pub const fn char_start(self) -> usize {
+        self.char_start
+    }
+
+    /// Exclusive end Unicode scalar index in the original string.
+    #[must_use]
+    pub const fn char_end(self) -> usize {
+        self.char_end
+    }
+
+    /// Zero-based visual row index within the wrapped node.
+    #[must_use]
+    pub const fn row_index(self) -> usize {
+        self.row_index
+    }
+
+    /// Returns `true` when `caret` belongs to this visual row.
+    #[must_use]
+    pub const fn owns_caret(self, caret: usize) -> bool {
+        if self.is_last {
+            caret >= self.char_start && caret <= self.char_end
+        } else {
+            caret >= self.char_start && caret < self.char_end
+        }
+    }
+}
+
+/// Pure immutable word-aware soft-wrapper shared between [`SoftWrappedLayout`] and text painters
+/// so layout geometry and rendered glyphs can never disagree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SoftWrap<'a> {
+    text: &'a str,
+    max_chars: usize,
+}
+
+impl<'a> SoftWrap<'a> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(text: &'a str, max_chars: usize) -> Self {
+        Self { text, max_chars }
+    }
+
+    /// Secondary constructor computing character capacity from a pixel `width` and glyph `scale`.
+    #[must_use]
+    pub const fn for_width(text: &'a str, width: u32, scale: u32) -> Self {
+        let cell = GLYPH_ADVANCE.saturating_mul(scale);
+        let cols = match width.checked_div(cell) {
+            Some(raw) if raw > 0 => raw as usize,
+            _ => 1,
+        };
+        Self::new(text, cols)
+    }
+
+    /// Zero-heap iterator over visual [`WrappedSlice`] rows (always yields at least one row).
+    #[must_use]
+    pub const fn lines(self) -> SoftWrapIter<'a> {
+        SoftWrapIter::new(
+            self.text,
+            if self.max_chars == 0 {
+                1
+            } else {
+                self.max_chars
+            },
+        )
+    }
+
+    /// Total number of visual rows occupied by this text (at least `1`).
+    #[must_use]
+    pub fn line_count(self) -> usize {
+        self.lines().count()
+    }
+}
+
+/// Zero-heap iterator yielding [`WrappedSlice`] rows for [`SoftWrap`].
+#[derive(Clone, Copy, Debug)]
+pub struct SoftWrapIter<'a> {
+    text: &'a str,
+    max_chars: usize,
+    byte_pos: usize,
+    char_pos: usize,
+    row_index: usize,
+    done: bool,
+}
+
+impl<'a> SoftWrapIter<'a> {
+    const fn new(text: &'a str, max_chars: usize) -> Self {
+        Self {
+            text,
+            max_chars,
+            byte_pos: 0,
+            char_pos: 0,
+            row_index: 0,
+            done: false,
+        }
+    }
+}
+
+impl<'a> Iterator for SoftWrapIter<'a> {
+    type Item = WrappedSlice<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let rest = &self.text[self.byte_pos..];
+        if rest.is_empty() {
+            self.done = true;
+            return Some(WrappedSlice::new(
+                "",
+                self.char_pos,
+                self.char_pos,
+                self.row_index,
+                true,
+            ));
+        }
+
+        let mut chars_seen = 0usize;
+        let mut last_space: Option<(usize, usize)> = None;
+        let mut hard_break: Option<(usize, usize)> = None;
+
+        for (rel_byte, ch) in rest.char_indices() {
+            let next_byte = rel_byte + ch.len_utf8();
+            chars_seen += 1;
+            if ch == ' ' {
+                last_space = Some((next_byte, chars_seen));
+            }
+            if chars_seen == self.max_chars {
+                hard_break = Some((next_byte, chars_seen));
+                break;
+            }
+        }
+
+        let (take_bytes, take_chars, is_last) = match hard_break {
+            None => (rest.len(), chars_seen, true),
+            Some((hb_bytes, hb_chars)) => {
+                if hb_bytes >= rest.len() {
+                    (rest.len(), hb_chars, true)
+                } else if let Some((sp_bytes, sp_chars)) = last_space {
+                    (sp_bytes, sp_chars, false)
+                } else {
+                    (hb_bytes, hb_chars, false)
+                }
+            }
+        };
+
+        let slice = &rest[..take_bytes];
+        let start_char = self.char_pos;
+        let end_char = start_char + take_chars;
+        let row = self.row_index;
+
+        self.byte_pos += take_bytes;
+        self.char_pos = end_char;
+        self.row_index += 1;
+        if is_last || self.byte_pos >= self.text.len() {
+            self.done = true;
+        }
+
+        Some(WrappedSlice::new(
+            slice, start_char, end_char, row, self.done,
+        ))
+    }
+}
+
+/// [`UiGeometry`] decorator expanding wrappable text nodes (`Heading`, `Text`, `List`,
+/// `EditableLine`) to their soft-wrapped height and shifting subsequent elements downward without
+/// overlapping.
+#[derive(Clone, Copy, Debug)]
+pub struct SoftWrappedLayout<'a, L> {
+    origin: L,
+    tree: &'a UiTree,
+    body: Rect,
+    text_scale: TextScale,
+}
+
+impl<'a, L> SoftWrappedLayout<'a, L> {
+    /// Code-free primary constructor decorating `origin`.
+    #[must_use]
+    pub const fn new(origin: L, tree: &'a UiTree, body: Rect, text_scale: TextScale) -> Self {
+        Self {
+            origin,
+            tree,
+            body,
+            text_scale,
+        }
+    }
+
+    fn wrap_scale(&self, node: UiNode, parent: Option<UiNode>) -> Option<u32> {
+        if matches!(parent, Some(UiNode::Table { .. })) {
+            return None;
+        }
+        match node {
+            UiNode::Heading(_)
+            | UiNode::EditableLine {
+                style: TextLineStyle::Heading,
+                ..
+            } => Some(self.text_scale.heading_scale()),
+            UiNode::Text(_)
+            | UiNode::List(_)
+            | UiNode::EditableLine {
+                style: TextLineStyle::Body | TextLineStyle::List,
+                ..
+            } => Some(self.text_scale.glyph_scale()),
+            _ => None,
+        }
+    }
+}
+
+impl<L: UiGeometry> UiGeometry for SoftWrappedLayout<'_, L> {
+    fn rects(&self) -> UiRects {
+        let base = self.origin.rects();
+        let mut out = base;
+        let mut dy = 0u32;
+
+        for (i, element) in self.tree.elements().enumerate() {
+            let Some(r) = base.get(i) else {
+                continue;
+            };
+            if r.is_empty() {
+                continue;
+            }
+            let parent = self
+                .tree
+                .parent_of(i)
+                .and_then(|p| self.tree.get(p))
+                .map(|p| p.node());
+            let shifted_y = r.y().saturating_add(dy);
+            let extra_h = if let Some(scale) = self.wrap_scale(element.node(), parent) {
+                let text_w = if matches!(parent, Some(UiNode::List(_))) {
+                    r.width().saturating_sub(10)
+                } else {
+                    r.width()
+                };
+                let rows = SoftWrap::for_width(self.tree.text_of(i), text_w, scale).line_count();
+                let extra_rows = rows.saturating_sub(1) as u32;
+                let row_step = GLYPH_HEIGHT.saturating_mul(scale).saturating_add(4);
+                extra_rows.saturating_mul(row_step)
+            } else {
+                0
+            };
+            let grown = Rect::new(
+                r.x(),
+                shifted_y,
+                r.width(),
+                r.height().saturating_add(extra_h),
+            )
+            .intersect(self.body);
+            out = out.with_rect(i, grown);
+            dy = dy.saturating_add(extra_h);
+        }
+        out
     }
 }
 
@@ -1709,9 +2315,13 @@ mod tests {
                 .unwrap_err(),
             UiFault::InvalidPayload
         );
+        let oversized = [b'a'; MAX_UI_TEXT_BYTES + 1];
+        let oversized_str = core::str::from_utf8(&oversized).unwrap();
         assert_eq!(
-            UiNode::text("this text is far too long to fit into a single ui node").unwrap_err(),
-            UiFault::TextTooLong { len: 54 }
+            UiNode::text(oversized_str).unwrap_err(),
+            UiFault::TextTooLong {
+                len: MAX_UI_TEXT_BYTES + 1
+            }
         );
         assert_eq!(
             UiTree::empty()
@@ -1886,21 +2496,31 @@ mod tests {
     }
 
     #[test]
-    fn status_bar_round_trips_wire_and_pins_below_document_content() {
+    fn status_bar_header_meta_and_editable_line_round_trip_wire_and_pin_footer() {
         let tree = UiTree::empty()
-            .with(0, UiNode::text("| Hello").unwrap())
-            .unwrap()
-            .with(0, UiNode::status_bar("WRITE | Z0 | Ln 1, Col 6").unwrap())
-            .unwrap()
             .with(
                 0,
-                UiNode::status_bar("[Esc] Navi  [Alt+S/A/R] Status/App/Rail").unwrap(),
+                UiNode::editable_line("Hello world", TextLineStyle::Body, 5, 5).unwrap(),
             )
+            .unwrap()
+            .with(0, UiNode::header_meta("3 lines | 18 words").unwrap())
+            .unwrap()
+            .with(0, UiNode::status_bar("! unclosed '{'").unwrap())
             .unwrap();
         let mut page = [0u8; MAX_UI_WIRE_BYTES];
         let written = tree.encode_into(&mut page).unwrap();
         let decoded = UiTree::decode(&page[..written]).unwrap();
         assert_eq!(decoded, tree);
+
+        // Out-of-bounds or inverted cursor ranges are rejected.
+        assert_eq!(
+            UiNode::editable_line("abc", TextLineStyle::Body, 3, 2),
+            Err(UiFault::InvalidPayload)
+        );
+        assert_eq!(
+            UiNode::editable_line("abc", TextLineStyle::Body, 4, 4),
+            Err(UiFault::InvalidPayload)
+        );
 
         let body = Rect::new(20, 40, 400, 260);
         let rects = StatusBarLayout::new(
@@ -1911,13 +2531,78 @@ mod tests {
         )
         .rects();
         let doc = rects.get(0).unwrap();
-        let status = rects.get(1).unwrap();
-        let shortcuts = rects.get(2).unwrap();
-        // Status bar rows are pinned to the bottom of body, far below the document line.
-        assert_eq!(shortcuts.bottom(), body.bottom());
-        assert_eq!(status.bottom(), shortcuts.y());
-        assert!(status.y() > doc.bottom() + 100);
-        assert_eq!(status.x(), body.x());
-        assert_eq!(status.width(), body.width());
+        let header_meta = rects.get(1).unwrap();
+        let diag = rects.get(2).unwrap();
+        // HeaderMeta consumes zero body height; StatusBar is pinned to bottom.
+        assert!(header_meta.is_empty());
+        assert_eq!(diag.bottom(), body.bottom());
+        assert!(diag.y() > doc.bottom() + 100);
+        assert_eq!(diag.x(), body.x());
+        assert_eq!(diag.width(), body.width());
+    }
+
+    #[test]
+    fn soft_wrap_and_soft_wrapped_layout_expand_long_paragraphs_and_shift_siblings() {
+        let paragraph =
+            "Badger OS puts user data first with calm typography and zero legacy chrome.";
+        let wrap = SoftWrap::new(paragraph, 24);
+        let rows: [Option<WrappedSlice<'_>>; 6] = {
+            let mut arr = [None; 6];
+            for (idx, slice) in wrap.lines().take(6).enumerate() {
+                arr[idx] = Some(slice);
+            }
+            arr
+        };
+        let count = wrap.line_count();
+        assert!(count >= 3);
+        // Wrapped slices partition 0..paragraph.chars().count() bijectively without gaps.
+        let mut expected_start = 0usize;
+        for row in rows.iter().flatten() {
+            assert_eq!(row.char_start(), expected_start);
+            expected_start = row.char_end();
+        }
+        assert_eq!(expected_start, paragraph.chars().count());
+
+        // SoftWrappedLayout decorator expands wrapped node height and pushes the next line down.
+        let tree = UiTree::empty()
+            .with(
+                0,
+                UiNode::editable_line(paragraph, TextLineStyle::Body, 40, 40).unwrap(),
+            )
+            .unwrap()
+            .with(0, UiNode::text("Second line").unwrap())
+            .unwrap();
+        let body = Rect::new(0, 0, 160, 240);
+        let base = UiLayout::with_scale(&tree, body, TextScale::Standard).rects();
+        let wrapped = SoftWrappedLayout::new(
+            UiLayout::with_scale(&tree, body, TextScale::Standard),
+            &tree,
+            body,
+            TextScale::Standard,
+        )
+        .rects();
+        let r0_base = base.get(0).unwrap();
+        let r0_wrap = wrapped.get(0).unwrap();
+        let r1_wrap = wrapped.get(1).unwrap();
+        assert!(r0_wrap.height() > r0_base.height());
+        assert!(r1_wrap.y() >= r0_wrap.bottom());
+
+        // Shared TextPool supports large trees up to MAX_UI_TEXT_POOL_BYTES and rejects overflow.
+        let chunk = [b'x'; MAX_UI_TEXT_BYTES];
+        let chunk_str = core::str::from_utf8(&chunk).unwrap();
+        let mut pooled = UiTree::empty();
+        for _ in 0..10 {
+            pooled = pooled.with(0, UiNode::text(chunk_str).unwrap()).unwrap();
+        }
+        assert_eq!(pooled.text_bytes(), 10 * MAX_UI_TEXT_BYTES);
+        assert_eq!(
+            pooled
+                .with(0, UiNode::text("overflow").unwrap())
+                .unwrap_err(),
+            UiFault::TextBudgetExceeded {
+                bytes: 10 * MAX_UI_TEXT_BYTES + 8,
+                limit: MAX_UI_TEXT_POOL_BYTES,
+            }
+        );
     }
 }

@@ -2,14 +2,24 @@
 
 use badger_compositor::KeyHint;
 
-const WRITE_COMMAND_HINTS: [KeyHint; 2] =
-    [KeyHint::new("ESC", "NAVI"), KeyHint::new("ARROWS", "MOVE")];
+const WRITE_COMMAND_HINTS: [KeyHint; 2] = [
+    KeyHint::new("ESC", "NAVIGATE"),
+    KeyHint::new("ARROWS", "MOVE"),
+];
 
-const NAVIGATE_COMMAND_HINTS: [KeyHint; 5] = [
+const NAVIGATE_IDLE_HINTS: [KeyHint; 5] = [
     KeyHint::new("WASD", "MOVE"),
-    KeyHint::new("E/Q", "SEL"),
-    KeyHint::new("B/K/H/L", "FMT"),
-    KeyHint::new("C/X/V", "CLIP"),
+    KeyHint::new("E", "SELECT"),
+    KeyHint::new("I", "WRITE"),
+    KeyHint::new("-/+", "ZOOM"),
+    KeyHint::new("ESC", "WRITE"),
+];
+
+const NAVIGATE_SELECTION_HINTS: [KeyHint; 5] = [
+    KeyHint::new("E/Q", "EXPAND/SHRINK"),
+    KeyHint::new("B/K/H/L", "BOLD/ITALIC/HEAD/LIST"),
+    KeyHint::new("C/X/V", "COPY/CUT/PASTE"),
+    KeyHint::new("R", "REPLACE"),
     KeyHint::new("ESC", "WRITE"),
 ];
 
@@ -42,22 +52,21 @@ impl EditorMode {
         }
     }
 
-    /// Structured context-aware shortcut hints for the desktop bottom command bar.
+    /// Progressive-disclosure shortcut hints for the desktop bottom command bar, adapting to
+    /// whether a selection is currently active.
     #[must_use]
-    pub const fn command_hints(self) -> &'static [KeyHint] {
-        match self {
-            Self::Write => &WRITE_COMMAND_HINTS,
-            Self::Navigate => &NAVIGATE_COMMAND_HINTS,
+    pub const fn command_hints_for(self, has_selection: bool) -> &'static [KeyHint] {
+        match (self, has_selection) {
+            (Self::Write, _) => &WRITE_COMMAND_HINTS,
+            (Self::Navigate, false) => &NAVIGATE_IDLE_HINTS,
+            (Self::Navigate, true) => &NAVIGATE_SELECTION_HINTS,
         }
     }
 
-    /// Compact (`<= 40` bytes) shortcut hint for a card-local status bar row.
+    /// Default shortcut hints for this mode with no active selection.
     #[must_use]
-    pub const fn card_shortcut_hint(self) -> &'static str {
-        match self {
-            Self::Write => "[Esc] Navi  [Alt+S/A/R] Status/App/Rail",
-            Self::Navigate => "[WASD] [E/Q]Sel [B/K/H/L]Fmt [Esc]Write",
-        }
+    pub const fn command_hints(self) -> &'static [KeyHint] {
+        self.command_hints_for(false)
     }
 }
 
@@ -117,6 +126,16 @@ impl ZoomLevel {
     #[must_use]
     pub const fn level(self) -> u8 {
         self.level
+    }
+
+    /// Human-readable zoom label (`None` at full detail so normal editing stays clutter-free).
+    #[must_use]
+    pub const fn label(self) -> Option<&'static str> {
+        match self.level {
+            0 => None,
+            1 => Some("Blocks"),
+            _ => Some("Outline"),
+        }
     }
 
     /// Zooms one step further out, saturating at [`Self::OUTLINE`].

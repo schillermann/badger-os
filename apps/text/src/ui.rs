@@ -3,9 +3,9 @@
 
 use core::fmt::{self, Write as _};
 
-use badger_compositor::{UiFault, UiNode, UiTree, UiTreeSource, MAX_UI_TEXT_BYTES};
+use badger_compositor::{TextLineStyle, UiFault, UiNode, UiTree, UiTreeSource, MAX_UI_TEXT_BYTES};
 
-use crate::buffer::TextBuffer;
+use crate::buffer::{Selection, TextBuffer};
 use crate::diagnostics::{BracketDiagnostics, Diagnostic, DiagnosticSource, NullDiagnostics};
 use crate::mode::{DocumentKind, EditorMode, ZoomLevel};
 use crate::session::EditorSession;
@@ -41,7 +41,8 @@ impl<L: StructureLens, D: DiagnosticSource, const DOC_CAP: usize, const HIST_CAP
     fn ui_tree(&mut self) -> Result<UiTree, UiFault> {
         let buf = self.session.buffer();
         let total = buf.line_count();
-        let (cursor_line, _) = buf.line_col(self.session.selection().start());
+        let selection = self.session.selection().clamped_in(buf.as_str());
+        let (cursor_line, _) = buf.line_col(selection.start());
         let kind = self.session.doc_kind();
         let mode = self.session.mode();
 
@@ -50,12 +51,14 @@ impl<L: StructureLens, D: DiagnosticSource, const DOC_CAP: usize, const HIST_CAP
         let mut tree = UiTree::empty();
         let mut emitted = 0usize;
 
+        let context = LineContext::new(kind, mode, selection);
         let mut idx = start_line;
         while idx < total && emitted < self.max_lines {
             if self.session.is_line_visible(idx) {
                 if let Some((s, e)) = buf.line_range(idx) {
-                    let line = &buf.as_str()[s..e];
-                    let node = project_line(line, kind, mode, idx == cursor_line)?;
+                    let source = SourceLine::new(&buf.as_str()[s..e], s, e);
+                    let node =
+                        ProjectedLine::new(source, context, idx == cursor_line).to_ui_node()?;
                     tree = tree.with(0, node)?;
                     emitted += 1;
                 }
@@ -70,14 +73,72 @@ impl<L: StructureLens, D: DiagnosticSource, const DOC_CAP: usize, const HIST_CAP
     }
 }
 
+/// Immutable data-centric document metrics rendered inside the card header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DocumentStats {
+    doc_kind: DocumentKind,
+    line_count: usize,
+    word_count: usize,
+    diag_count: usize,
+}
+
+impl DocumentStats {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(
+        doc_kind: DocumentKind,
+        line_count: usize,
+        word_count: usize,
+        diag_count: usize,
+    ) -> Self {
+        Self {
+            doc_kind,
+            line_count,
+            word_count,
+            diag_count,
+        }
+    }
+
+    /// Formats data-centric header metadata directly into `out` (tell, don't ask).
+    pub fn write_header_meta(self, zoom: ZoomLevel, out: &mut impl fmt::Write) {
+        let line_unit = if self.line_count == 1 {
+            "line"
+        } else {
+            "lines"
+        };
+        match self.doc_kind {
+            DocumentKind::Prose => {
+                let word_unit = if self.word_count == 1 {
+                    "word"
+                } else {
+                    "words"
+                };
+                let _ = write!(
+                    out,
+                    "{} {} | {} {}",
+                    self.line_count, line_unit, self.word_count, word_unit,
+                );
+            }
+            DocumentKind::Code => {
+                let _ = write!(out, "{} {}", self.line_count, line_unit);
+            }
+        }
+        if self.diag_count > 0 {
+            let _ = write!(out, " | {} err", self.diag_count);
+        }
+        if let Some(zoom_label) = zoom.label() {
+            let _ = write!(out, " | {zoom_label}");
+        }
+    }
+}
+
 /// Immutable HUD metadata rendered by the [`ModeHudUi`] decorator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HudState {
     mode: EditorMode,
     zoom: ZoomLevel,
-    line: usize,
-    col: usize,
-    diag_count: usize,
+    stats: DocumentStats,
+    has_selection: bool,
     active_diag: Option<Diagnostic>,
 }
 
@@ -87,33 +148,29 @@ impl HudState {
     pub const fn new(
         mode: EditorMode,
         zoom: ZoomLevel,
-        line: usize,
-        col: usize,
-        diag_count: usize,
+        stats: DocumentStats,
+        has_selection: bool,
         active_diag: Option<Diagnostic>,
     ) -> Self {
         Self {
             mode,
             zoom,
-            line,
-            col,
-            diag_count,
+            stats,
+            has_selection,
             active_diag,
         }
     }
 
-    /// Structured context-aware shortcut hints for the desktop bottom command bar.
+    /// Progressive-disclosure shortcut hints for the desktop bottom command bar.
     #[must_use]
     pub const fn command_hints(self) -> &'static [badger_compositor::KeyHint] {
-        self.mode.command_hints()
+        self.mode.command_hints_for(self.has_selection)
     }
 }
 
-/// Decorator appending a bottom-pinned [`UiNode::StatusBar`] status/diagnostic strip to any
-/// [`UiTreeSource`], visually separated from document text by the compositor.
-///
-/// When the caret rests on a [`Diagnostic`], the HUD surfaces its message directly in place
-/// without intrusive popups.
+/// Decorator publishing data-centric document metadata into the card header via
+/// [`UiNode::HeaderMeta`] and appending a bottom [`UiNode::StatusBar`] *only* when the caret
+/// rests on an active [`Diagnostic`].
 #[derive(Debug)]
 pub struct ModeHudUi<U> {
     origin: U,
@@ -130,54 +187,17 @@ impl<U> ModeHudUi<U> {
 
 impl<U: UiTreeSource> UiTreeSource for ModeHudUi<U> {
     fn ui_tree(&mut self) -> Result<UiTree, UiFault> {
-        let tree = self.origin.ui_tree()?;
-        let mut line = BoundedLine::empty();
+        let mut tree = self.origin.ui_tree()?;
+        let mut meta = BoundedLine::empty();
+        self.hud.stats.write_header_meta(self.hud.zoom, &mut meta);
+        tree = tree.with(0, UiNode::header_meta(meta.as_str())?)?;
+
         if let Some(diag) = self.hud.active_diag {
-            let _ = write!(line, "! {}", diag.message());
-        } else if self.hud.diag_count > 0 {
-            let _ = write!(
-                line,
-                "{} | Z{} | Ln {}, Col {} | {} err",
-                self.hud.mode.label(),
-                self.hud.zoom.level(),
-                self.hud.line,
-                self.hud.col,
-                self.hud.diag_count,
-            );
-        } else {
-            let _ = write!(
-                line,
-                "{} | Z{} | Ln {}, Col {}",
-                self.hud.mode.label(),
-                self.hud.zoom.level(),
-                self.hud.line,
-                self.hud.col,
-            );
+            let mut diag_line = BoundedLine::empty();
+            let _ = write!(diag_line, "! {}", diag.message());
+            tree = tree.with(0, UiNode::status_bar(diag_line.as_str())?)?;
         }
-        tree.with(0, UiNode::status_bar(line.as_str())?)
-    }
-}
-
-/// Decorator appending a compact, mode-aware shortcut reference [`UiNode::StatusBar`] row to any
-/// [`UiTreeSource`].
-#[derive(Debug)]
-pub struct ShortcutHudUi<U> {
-    origin: U,
-    mode: EditorMode,
-}
-
-impl<U> ShortcutHudUi<U> {
-    /// Code-free primary constructor wrapping `origin`.
-    #[must_use]
-    pub const fn new(origin: U, mode: EditorMode) -> Self {
-        Self { origin, mode }
-    }
-}
-
-impl<U: UiTreeSource> UiTreeSource for ShortcutHudUi<U> {
-    fn ui_tree(&mut self) -> Result<UiTree, UiFault> {
-        let tree = self.origin.ui_tree()?;
-        tree.with(0, UiNode::status_bar(self.mode.card_shortcut_hint())?)
+        Ok(tree)
     }
 }
 
@@ -212,7 +232,7 @@ impl<'a> TextUi<'a> {
 impl UiTreeSource for TextUi<'_> {
     fn ui_tree(&mut self) -> Result<UiTree, UiFault> {
         const SEED_CAP: usize = 512;
-        let clipped = clip_utf8(self.seed, SEED_CAP);
+        let clipped = ProjectedLine::utf8_prefix(self.seed, SEED_CAP);
         let buf = TextBuffer::<SEED_CAP>::parse(clipped).unwrap_or_else(|_| TextBuffer::empty());
         match self.doc_kind {
             DocumentKind::Prose => {
@@ -223,11 +243,7 @@ impl UiTreeSource for TextUi<'_> {
                     NullDiagnostics::new(),
                 );
                 let hud = session.hud();
-                ShortcutHudUi::new(
-                    ModeHudUi::new(TextViewportUi::new(&session, DEFAULT_VIEWPORT_LINES), hud),
-                    session.mode(),
-                )
-                .ui_tree()
+                ModeHudUi::new(TextViewportUi::new(&session, DEFAULT_VIEWPORT_LINES), hud).ui_tree()
             }
             DocumentKind::Code => {
                 let session = EditorSession::open(
@@ -237,70 +253,127 @@ impl UiTreeSource for TextUi<'_> {
                     BracketDiagnostics::new(),
                 );
                 let hud = session.hud();
-                ShortcutHudUi::new(
-                    ModeHudUi::new(TextViewportUi::new(&session, DEFAULT_VIEWPORT_LINES), hud),
-                    session.mode(),
-                )
-                .ui_tree()
+                ModeHudUi::new(TextViewportUi::new(&session, DEFAULT_VIEWPORT_LINES), hud).ui_tree()
             }
         }
     }
 }
 
-fn clip_utf8(text: &str, max_bytes: usize) -> &str {
-    let mut end = text.len().min(max_bytes);
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
+/// Immutable document line slice with its byte range `[start..end)` inside the buffer.
+#[derive(Clone, Copy)]
+struct SourceLine<'a> {
+    text: &'a str,
+    start: usize,
+    end: usize,
 }
 
-fn project_line(
-    line: &str,
+impl<'a> SourceLine<'a> {
+    const fn new(text: &'a str, start: usize, end: usize) -> Self {
+        Self { text, start, end }
+    }
+}
+
+/// Immutable editor projection context shared across all visible lines in a frame.
+#[derive(Clone, Copy)]
+struct LineContext {
     kind: DocumentKind,
     mode: EditorMode,
-    active: bool,
-) -> Result<UiNode, UiFault> {
-    let prefix = if !active {
-        ""
-    } else if mode == EditorMode::Navigate {
-        "> "
-    } else {
-        "| "
-    };
+    selection: Selection,
+}
 
-    if kind == DocumentKind::Prose {
-        let trimmed = line.trim_start();
-        if let Some(rest) = strip_heading_prefix(trimmed) {
-            let mut out = BoundedLine::empty();
-            let _ = write!(out, "{prefix}{rest}");
-            return UiNode::heading(non_empty(out.as_str()));
+impl LineContext {
+    const fn new(kind: DocumentKind, mode: EditorMode, selection: Selection) -> Self {
+        Self {
+            kind,
+            mode,
+            selection,
         }
-        if let Some(rest) = trimmed.strip_prefix("- ") {
-            let mut out = BoundedLine::empty();
-            let _ = write!(out, "{prefix}{rest}");
-            return UiNode::list(non_empty(out.as_str()));
+    }
+}
+
+/// Immutable value object projecting one logical document line (up to [`MAX_UI_TEXT_BYTES`])
+/// into its semantic [`UiNode`], leaving soft-wrapping to the compositor's [`SoftWrappedLayout`].
+#[derive(Clone, Copy)]
+struct ProjectedLine<'a> {
+    source: SourceLine<'a>,
+    context: LineContext,
+    is_cursor_line: bool,
+}
+
+impl<'a> ProjectedLine<'a> {
+    const fn new(source: SourceLine<'a>, context: LineContext, is_cursor_line: bool) -> Self {
+        Self {
+            source,
+            context,
+            is_cursor_line,
         }
     }
 
-    let mut out = BoundedLine::empty();
-    let _ = write!(out, "{prefix}{line}");
-    UiNode::text(non_empty(out.as_str()))
-}
-
-fn strip_heading_prefix(trimmed: &str) -> Option<&str> {
-    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
-    if hashes == 0 || hashes > 3 {
-        return None;
+    fn classify(&self) -> (TextLineStyle, &'a str) {
+        if self.context.kind == DocumentKind::Prose {
+            let trimmed = self.source.text.trim_start();
+            let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+            if (1..=3).contains(&hashes) {
+                if let Some(rest) = trimmed[hashes..].strip_prefix(' ') {
+                    return (TextLineStyle::Heading, rest);
+                }
+            }
+            if let Some(rest) = trimmed.strip_prefix("- ") {
+                return (TextLineStyle::List, rest);
+            }
+        }
+        (TextLineStyle::Body, self.source.text)
     }
-    trimmed[hashes..].strip_prefix(' ')
-}
 
-fn non_empty(text: &str) -> &str {
-    if text.is_empty() {
-        " "
-    } else {
-        text
+    fn utf8_prefix(text: &'a str, max_bytes: usize) -> &'a str {
+        let mut end = text.len().min(max_bytes);
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        &text[..end]
+    }
+
+    fn char_col(slice: &str, byte_offset: usize) -> u16 {
+        let mut clamped = byte_offset.min(slice.len());
+        while clamped > 0 && !slice.is_char_boundary(clamped) {
+            clamped -= 1;
+        }
+        slice[..clamped].chars().count() as u16
+    }
+
+    fn to_ui_node(self) -> Result<UiNode, UiFault> {
+        let (style, display) = self.classify();
+        let prefix_len = self.source.text.len().saturating_sub(display.len());
+        let display_start = self.source.start.saturating_add(prefix_len);
+        let bounded = Self::utf8_prefix(display, MAX_UI_TEXT_BYTES);
+
+        let sel_start = self.context.selection.start().offset();
+        let sel_end = self.context.selection.end().offset();
+
+        if sel_start < sel_end && sel_start < self.source.end && sel_end > self.source.start {
+            let start_col = Self::char_col(bounded, sel_start.saturating_sub(display_start));
+            let end_col = Self::char_col(bounded, sel_end.saturating_sub(display_start));
+            if start_col < end_col {
+                return UiNode::editable_line(bounded, style, start_col, end_col);
+            }
+        }
+
+        if self.is_cursor_line {
+            let col = Self::char_col(bounded, sel_start.saturating_sub(display_start));
+            return match self.context.mode {
+                EditorMode::Write => UiNode::editable_line(bounded, style, col, col),
+                EditorMode::Navigate => {
+                    UiNode::editable_line(bounded, style, col, col.saturating_add(1))
+                }
+            };
+        }
+
+        let visible = if bounded.is_empty() { " " } else { bounded };
+        match style {
+            TextLineStyle::Heading => UiNode::heading(visible),
+            TextLineStyle::List => UiNode::list(visible),
+            TextLineStyle::Body => UiNode::text(visible),
+        }
     }
 }
 

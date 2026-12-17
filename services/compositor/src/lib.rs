@@ -75,7 +75,8 @@ pub use theme::{DesktopTheme, TextScale, ThemeMode, VisualPreferences};
 pub use ui::{
     AuditedUiTree, BoundedUiTree, CapabilityGatedUiTree, FakeMediaSurface, FakeUiTreeSource,
     FrozenUiPage, FrozenUiTree, HeadedUiTree, MediaSurfaceSource, ResponsiveSplitLayout, RingUiLog,
-    StatusBarLayout, SurfaceGrant, UiAuditEvent, UiAuditSink, UiElement, UiFault, UiGeometry,
-    UiLayout, UiLimits, UiNode, UiRects, UiText, UiTree, UiTreeSource, WireUiTreeSource,
-    MAX_UI_DEPTH, MAX_UI_NODES, MAX_UI_TEXT_BYTES, MAX_UI_WIRE_BYTES, UI_TREE_FORMAT_VERSION,
+    SoftWrap, SoftWrappedLayout, StatusBarLayout, SurfaceGrant, TextLineStyle, UiAuditEvent,
+    UiAuditSink, UiElement, UiFault, UiGeometry, UiLayout, UiLimits, UiNode, UiRects, UiText,
+    UiTree, UiTreeSource, WireUiTreeSource, WrappedSlice, MAX_UI_DEPTH, MAX_UI_NODES,
+    MAX_UI_TEXT_BYTES, MAX_UI_TEXT_POOL_BYTES, MAX_UI_WIRE_BYTES, UI_TREE_FORMAT_VERSION,
 };

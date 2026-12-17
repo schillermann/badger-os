@@ -37,7 +37,7 @@ use badger_privacy::{
 use badger_storage::{QuotaLimit, RealmId};
 use badger_text::{
     ClampedLens, DiagnosticList, DocumentKind, DualModeKeymap, EditorSession, Keymap, ModeHudUi,
-    NullDiagnostics, ProseLens, ShortcutHudUi, TextBuffer, TextKey, TextViewportUi, ViewState,
+    NullDiagnostics, ProseLens, TextBuffer, TextKey, TextViewportUi, ViewState,
     DEFAULT_VIEWPORT_LINES,
 };
 use badger_virtio::{LinearOffsetMap, VirtioDeviceKind, VirtioMmioTransport};
@@ -1343,11 +1343,8 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<MAX_SLOTS> {
             LocalApp::Text(session) => {
                 let hud = session.hud();
                 Some(
-                    ShortcutHudUi::new(
-                        ModeHudUi::new(TextViewportUi::new(session, DEFAULT_VIEWPORT_LINES), hud),
-                        session.mode(),
-                    )
-                    .ui_tree(),
+                    ModeHudUi::new(TextViewportUi::new(session, DEFAULT_VIEWPORT_LINES), hud)
+                        .ui_tree(),
                 )
             }
         }
@@ -1358,7 +1355,7 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<MAX_SLOTS> {
             return &[];
         };
         match &slot.app {
-            LocalApp::Text(session) => session.mode().command_hints(),
+            LocalApp::Text(session) => session.command_hints(),
             LocalApp::Calculator(_) | LocalApp::Settings => &[],
         }
     }
