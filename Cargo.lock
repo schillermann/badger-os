@@ -231,6 +231,13 @@ name = "badger-store"
 version = "0.1.0"
 
 [[package]]
+name = "badger-text"
+version = "0.1.0"
+dependencies = [
+ "badger-compositor",
+]
+
+[[package]]
 name = "badger-virtio"
 version = "0.1.0"
 dependencies = [

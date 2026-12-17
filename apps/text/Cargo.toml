@@ -1,0 +1,9 @@
+[package]
+name = "badger-text"
+version = "0.1.0"
+edition = "2021"
+description = "Dual-mode (Write/Navigate), selection-first, semantic-zoom UTF-8 plain-text editor for Badger OS in Elegant Objects style"
+license = "MIT"
+
+[dependencies]
+badger-compositor = { path = "../../services/compositor" }

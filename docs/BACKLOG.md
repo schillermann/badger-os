@@ -22,3 +22,14 @@ This document tracks long-term architectural and platform goals that are **not**
 - **Phase 1 (Cooperative Flush):** Send a typed `LifecycleEvent::SessionClosing` IPC notification with a strict, bounded deadline so well-behaved apps atomically flush pending drafts into their `badger-store` `data/` container and exit cleanly.
 - **Phase 2 (Deterministic Revocation):** Once all apps confirm or the deadline expires, deterministically revoke remaining `CapTable` handles, terminate any stalled tasks, zeroize decrypted realm keys in RAM, and transition cleanly to the Trusted-Path `RealmGate` (or `MachinePower` transition).
 - Optional future **Lock** state (pausing display and input exclusively via the Trusted Compositor while keeping active tasks running) strictly separated from residue-free `Log Out` (per ADR-004).
+
+---
+
+## Technical Debt
+
+### `UiTree` 4 KiB Page Text Capacity & Inline Document Spans (`badger-compositor`)
+- `services/compositor/src/ui.rs` currently sets `MAX_UI_TEXT_BYTES = 40` (`MAX_UI_NODES = 32`), using only `1,637` of the `4,096` bytes available in a single `FrozenUiPage` (leaving >2.4 KiB unused) and restricting document/text-editor viewports to 40-byte text nodes without inline cursor, selection, or diagnostic underline metadata.
+- Follow-up without breaking ADR-001's single-4-KiB-page invariant: either raise `MAX_UI_TEXT_BYTES` (e.g., up to ~112 bytes) or switch to a variable-length shared text pool inside the 4 KiB page, and add minimal inline cursor/selection/diagnostic span attributes for document apps.
+
+### Remove `CapsLock` References from Navigation Mode (`docs/DESKTOP_UI.md`, `badger-compositor`)
+- `CapsLock` should not exist as a system key in Badger OS. Existing references in `docs/DESKTOP_UI.md` and `services/compositor/src/ui.rs` need to be cleaned up and replaced with an explicit, non-`CapsLock` mode-toggle convention.
