@@ -10,4 +10,5 @@ badger-abi = { path = "../../abi" }
 badger-calc = { path = "../calc" }
 badger-compositor = { path = "../../services/compositor" }
 badger-intent = { path = "../../services/intent" }
+badger-text = { path = "../text" }
 badger-workspace = { path = "../../services/workspace" }

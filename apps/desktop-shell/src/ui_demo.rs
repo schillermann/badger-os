@@ -11,6 +11,7 @@ pub use badger_calc::CalculatorUi;
 use badger_compositor::{
     HeadedUiTree, UiFault, UiNode, UiText, UiTree, UiTreeSource, MAX_UI_TEXT_BYTES,
 };
+pub use badger_text::TextUi;
 use badger_workspace::{TaskEntry, TaskKind};
 
 /// Spreadsheet app: editable 2-column budget table.
@@ -33,19 +34,13 @@ impl UiTreeSource for SpreadsheetUi {
     }
 }
 
-/// Note app: title input, body text, and bullet list.
+/// Note app: dual-mode UTF-8 Markdown editor backed by [`TextUi`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoteUi;
 
 impl UiTreeSource for NoteUi {
     fn ui_tree(&mut self) -> Result<UiTree, UiFault> {
-        UiTree::empty()
-            .with(0, UiNode::input("Title", 1)?)?
-            .with(0, UiNode::text("Ideas for the weekend")?)?
-            .with(0, UiNode::list("")?)?
-            .with(1, UiNode::text("Hike the ridge trail")?)?
-            .with(1, UiNode::text("Bake pancakes")?)?
-            .with(0, UiNode::action("+ Bullet", 2)?)
+        TextUi::prose("# Ideas\n- Hike the ridge trail\n- Bake pancakes").ui_tree()
     }
 }
 
@@ -149,7 +144,9 @@ impl UiTreeSource for TaskUiTreeSource<'_> {
             TaskKind::Calculator => {
                 HeadedUiTree::new(CalculatorUi::parsed(self.task.detail()), title).ui_tree()
             }
-            TaskKind::Note => HeadedUiTree::new(NoteUi, title).ui_tree(),
+            TaskKind::Note => {
+                HeadedUiTree::new(TextUi::prose(self.task.detail()), title).ui_tree()
+            }
             TaskKind::Settings => HeadedUiTree::new(SettingsUi, title).ui_tree(),
             TaskKind::WebResults => {
                 HeadedUiTree::new(WebResultsUi::new(self.task.detail()), title).ui_tree()

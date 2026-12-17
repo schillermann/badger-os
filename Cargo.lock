@@ -126,6 +126,7 @@ dependencies = [
  "badger-calc",
  "badger-compositor",
  "badger-intent",
+ "badger-text",
  "badger-workspace",
 ]
 

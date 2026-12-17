@@ -20,6 +20,7 @@
 mod buffer;
 mod diagnostics;
 mod format;
+mod keymap;
 mod mode;
 mod session;
 mod structure;
@@ -39,13 +40,14 @@ pub use format::{
     FormatRule, HeadingCycleRule, ListToggleRule, MarkdownFormat, ProseOnlyFormat, RecordedFormat,
     WrapToggle,
 };
+pub use keymap::{DualModeKeymap, FakeKeymap, Keymap, ReadOnlyKeymap, TextKey};
 pub use mode::{Direction, DocumentKind, EditorAction, EditorMode, InlineFormat, ZoomLevel};
 pub use session::{Clipboard, EditorSession, ViewState, MAX_CLIPBOARD_BYTES};
 pub use structure::{
     BoundedLens, ClampedLens, CodeLens, FakeStructureLens, ProseLens, StructureLens,
     DEFAULT_LENS_WINDOW,
 };
-pub use ui::{HudState, ModeHudUi, TextViewportUi, DEFAULT_VIEWPORT_LINES};
+pub use ui::{HudState, ModeHudUi, TextUi, TextViewportUi, DEFAULT_VIEWPORT_LINES};
 
 #[cfg(test)]
 mod tests {
@@ -295,5 +297,71 @@ mod tests {
         assert_eq!(session.text(), "\nfirst\nthird");
         session.apply(EditorAction::Paste).unwrap();
         assert_eq!(session.text(), "second\nfirst\nthird");
+    }
+
+    #[test]
+    fn dual_mode_keymap_and_read_only_decorator_filter_mutations() {
+        let map = DualModeKeymap::new();
+        assert_eq!(
+            map.translate(EditorMode::Write, TextKey::Escape),
+            Some(EditorAction::ToggleMode)
+        );
+        assert_eq!(
+            map.translate(EditorMode::Write, TextKey::Char('b')),
+            Some(EditorAction::InsertChar('b'))
+        );
+        assert_eq!(
+            map.translate(EditorMode::Navigate, TextKey::Char('b')),
+            Some(EditorAction::Format(InlineFormat::Bold))
+        );
+        assert_eq!(
+            map.translate(EditorMode::Navigate, TextKey::Char('e')),
+            Some(EditorAction::ExpandSelection)
+        );
+
+        let ro = ReadOnlyKeymap::new(map);
+        assert_eq!(
+            ro.translate(EditorMode::Navigate, TextKey::Char('b')),
+            None
+        );
+        assert_eq!(
+            ro.translate(EditorMode::Navigate, TextKey::Char('e')),
+            Some(EditorAction::ExpandSelection)
+        );
+        assert_eq!(
+            ro.translate(EditorMode::Navigate, TextKey::Char('-')),
+            Some(EditorAction::ZoomOut)
+        );
+
+        let fake = FakeKeymap::new(Some(EditorAction::ZoomIn));
+        assert_eq!(
+            fake.translate(EditorMode::Write, TextKey::Enter),
+            Some(EditorAction::ZoomIn)
+        );
+    }
+
+    #[test]
+    fn stateless_text_ui_projects_prose_and_code_through_adr001_pipeline() {
+        let mut prose = CapabilityGatedUiTree::new(
+            BoundedUiTree::new(
+                FrozenUiTree::new(TextUi::prose("# Notes\n- First item")),
+                UiLimits::default(),
+            ),
+            SurfaceGrant::DeclarativeOnly,
+        );
+        let prose_tree = prose.ui_tree().unwrap();
+        assert_eq!(prose_tree.len(), 3); // Heading + List + HUD
+
+        let mut code = CapabilityGatedUiTree::new(
+            BoundedUiTree::new(
+                FrozenUiTree::new(TextUi::code("fn broken(a {\n}")),
+                UiLimits::default(),
+            ),
+            SurfaceGrant::DeclarativeOnly,
+        );
+        let code_tree = code.ui_tree().unwrap();
+        // 2 code lines + 1 HUD reporting the bracket diagnostic count
+        assert_eq!(code_tree.len(), 3);
+        assert!(code_tree.get(2).unwrap().node().text_str().contains("err"));
     }
 }

@@ -29,6 +29,10 @@ use badger_intent::{
     QuickActionLookup, ResolvedAction, SuggestionList, SystemAction, TargetAppKind, WebSearch,
     WebSearchResults, MAX_CONFIRMATION_BYTES,
 };
+use badger_text::{
+    ClampedLens, DocumentKind, DualModeKeymap, EditorMode, EditorSession, Keymap, NullDiagnostics,
+    ProseLens, TextBuffer, TextKey, ViewState,
+};
 use badger_workspace::{
     AppSize, InlineText, RailMode, SplitSlot, TaskEntry, TaskId, TaskKind, Workspace,
     WorkspaceLayout,
@@ -226,6 +230,90 @@ pub enum KeyEvent {
 struct CachedWebView {
     task_id: TaskId,
     results: WebSearchResults,
+}
+
+const MAX_NOTE_EDITORS: usize = 4;
+const NOTE_DOC_CAP: usize = 1024;
+const NOTE_HIST_CAP: usize = 8;
+
+type NoteSession =
+    EditorSession<ClampedLens<ProseLens>, NullDiagnostics, NOTE_DOC_CAP, NOTE_HIST_CAP>;
+
+struct NoteEditorSlot {
+    task_id: TaskId,
+    session: NoteSession,
+}
+
+/// Bounded zero-heap pool of live [`badger_text::EditorSession`] instances keyed by [`TaskId`].
+struct NoteEditorPool {
+    slots: [Option<NoteEditorSlot>; MAX_NOTE_EDITORS],
+    next_evict: usize,
+}
+
+impl NoteEditorPool {
+    const fn empty() -> Self {
+        Self {
+            slots: [const { None }; MAX_NOTE_EDITORS],
+            next_evict: 0,
+        }
+    }
+
+    fn get(&self, task_id: TaskId) -> Option<&NoteSession> {
+        self.slots
+            .iter()
+            .flatten()
+            .find(|s| s.task_id == task_id)
+            .map(|s| &s.session)
+    }
+
+    fn get_or_open(&mut self, task_id: TaskId, seed: &str) -> &mut NoteSession {
+        if let Some(pos) = self
+            .slots
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|s| s.task_id == task_id))
+        {
+            return &mut self.slots[pos].as_mut().unwrap().session;
+        }
+        let idx = self
+            .slots
+            .iter()
+            .position(Option::is_none)
+            .unwrap_or_else(|| {
+                let evict = self.next_evict % MAX_NOTE_EDITORS;
+                self.next_evict = (self.next_evict + 1) % MAX_NOTE_EDITORS;
+                evict
+            });
+        let buf = TextBuffer::<NOTE_DOC_CAP>::parse(seed).unwrap_or_else(|_| TextBuffer::empty());
+        let session = EditorSession::new(
+            buf,
+            ViewState::initial(DocumentKind::Prose),
+            ClampedLens::new(ProseLens::new()),
+            NullDiagnostics::new(),
+            badger_text::DiagnosticList::empty(),
+        );
+        self.slots[idx] = Some(NoteEditorSlot { task_id, session });
+        &mut self.slots[idx].as_mut().unwrap().session
+    }
+
+    fn remove(&mut self, task_id: TaskId) {
+        for slot in &mut self.slots {
+            if slot.as_ref().is_some_and(|s| s.task_id == task_id) {
+                *slot = None;
+            }
+        }
+    }
+}
+
+fn map_shell_key_to_text(key: KeyEvent) -> Option<TextKey> {
+    match key {
+        KeyEvent::Char(ch) => Some(TextKey::Char(ch)),
+        KeyEvent::Backspace => Some(TextKey::Backspace),
+        KeyEvent::Enter => Some(TextKey::Enter),
+        KeyEvent::Escape => Some(TextKey::Escape),
+        KeyEvent::Up => Some(TextKey::Up),
+        KeyEvent::Down => Some(TextKey::Down),
+        _ => None,
+    }
 }
 
 /// Workspace-backed [`IntentRoute`] opening or focusing dedicated least-privilege app tasks
@@ -468,6 +556,7 @@ pub struct DesktopShell<B> {
     notice: InlineText<80>,
     web_cache: [Option<CachedWebView>; MAX_WEB_CACHE],
     web_cache_next: usize,
+    note_editors: NoteEditorPool,
     spreadsheet_counter: u16,
     note_counter: u16,
     preferences: SystemPreferences,
@@ -529,10 +618,41 @@ impl<B: WebSearch> DesktopShell<B> {
             notice: InlineText::empty(),
             web_cache: [None; MAX_WEB_CACHE],
             web_cache_next: 0,
+            note_editors: NoteEditorPool::empty(),
             spreadsheet_counter: 0,
             note_counter: 0,
             preferences: SystemPreferences::new(),
         }
+    }
+
+    /// Current UTF-8 text of the focused note editor session, if a note is focused and active.
+    #[must_use]
+    pub fn focused_note_text(&self) -> Option<&str> {
+        let id = self.workspace.focused_id()?;
+        let task = self.workspace.task(id)?;
+        if task.kind() != TaskKind::Note {
+            return None;
+        }
+        Some(
+            self.note_editors
+                .get(id)
+                .map_or(task.detail(), EditorSession::text),
+        )
+    }
+
+    /// Current [`EditorMode`] of the focused note editor session, if a note is focused.
+    #[must_use]
+    pub fn focused_note_mode(&self) -> Option<EditorMode> {
+        let id = self.workspace.focused_id()?;
+        let task = self.workspace.task(id)?;
+        if task.kind() != TaskKind::Note {
+            return None;
+        }
+        Some(
+            self.note_editors
+                .get(id)
+                .map_or(EditorMode::Write, EditorSession::mode),
+        )
     }
 
     /// Read-only access to the desktop's [`SystemPreferences`].
@@ -834,7 +954,11 @@ impl<B: WebSearch> DesktopShell<B> {
                 return true;
             }
             KeyEvent::CloseTask => {
+                let closing_id = self.workspace.focused_id();
                 if let Some(closed) = self.workspace.close_focused() {
+                    if let Some(id) = closing_id {
+                        self.note_editors.remove(id);
+                    }
                     let mut msg = InlineText::<80>::empty();
                     let _ = write_to_inline(&mut msg, format_args!("Closed {closed}"));
                     self.notice = msg;
@@ -846,13 +970,35 @@ impl<B: WebSearch> DesktopShell<B> {
 
         if self.intent_open {
             self.handle_intent_key(key);
-        } else if key == KeyEvent::Escape {
-            if self.workspace.exit_fullscreen() {
-                self.notice = InlineText::from_str_truncating("Exited Fullscreen mode");
-            }
-        } else if key == KeyEvent::Char('/') {
+        } else if key == KeyEvent::Escape && self.workspace.exit_fullscreen() {
+            self.notice = InlineText::from_str_truncating("Exited Fullscreen mode");
+        } else if !self.handle_focused_note_key(key) && key == KeyEvent::Char('/') {
             self.intent_open = true;
             self.selected_idx = 0;
+        }
+        true
+    }
+
+    fn handle_focused_note_key(&mut self, key: KeyEvent) -> bool {
+        let Some(id) = self.workspace.focused_id() else {
+            return false;
+        };
+        let Some(task) = self.workspace.task(id) else {
+            return false;
+        };
+        if task.kind() != TaskKind::Note {
+            return false;
+        }
+        let seed = InlineText::<80>::from_str_truncating(task.detail());
+        let session = self.note_editors.get_or_open(id, seed.as_str());
+        if key == KeyEvent::Char('/') && session.mode() == EditorMode::Navigate {
+            return false;
+        }
+        let Some(text_key) = map_shell_key_to_text(key) else {
+            return false;
+        };
+        if let Some(action) = DualModeKeymap::new().translate(session.mode(), text_key) {
+            let _ = session.apply(action);
         }
         true
     }
@@ -1259,14 +1405,54 @@ impl<B: WebSearch> DesktopShell<B> {
                 );
             }
             TaskKind::Note => {
-                let _ = write_to_inline(
-                    &mut lines[start_row + 4],
-                    format_args!(" Document ready in encrypted user realm."),
-                );
-                let _ = write_to_inline(
-                    &mut lines[start_row + 6],
-                    format_args!(" Topic: {}", entry.detail()),
-                );
+                if let Some(session) = self.note_editors.get(entry.id()) {
+                    let buf = session.buffer();
+                    let (cur_line, cur_col) = buf.line_col(session.selection().start());
+                    let _ = write_to_inline(
+                        &mut lines[start_row + 4],
+                        format_args!(
+                            " [{}] Z{} L{}:{}  (Esc: Mode | e/q: Sel | +/-: Zoom)",
+                            session.mode().label(),
+                            session.zoom().level(),
+                            cur_line + 1,
+                            cur_col + 1,
+                        ),
+                    );
+                    let mut row = start_row + 5;
+                    for line_idx in 0..buf.line_count() {
+                        if row >= lines.len() {
+                            break;
+                        }
+                        if !session.is_line_visible(line_idx) {
+                            continue;
+                        }
+                        if let Some((s, e)) = buf.line_range(line_idx) {
+                            let marker = if line_idx == cur_line {
+                                if session.mode() == EditorMode::Navigate {
+                                    ">"
+                                } else {
+                                    "|"
+                                }
+                            } else {
+                                " "
+                            };
+                            let _ = write_to_inline(
+                                &mut lines[row],
+                                format_args!(" {marker} {}", &buf.as_str()[s..e]),
+                            );
+                            row += 1;
+                        }
+                    }
+                } else {
+                    let _ = write_to_inline(
+                        &mut lines[start_row + 4],
+                        format_args!(" [WRITE] Z0 L1:1  (Esc: Navigate | Type directly)"),
+                    );
+                    let _ = write_to_inline(
+                        &mut lines[start_row + 5],
+                        format_args!(" | {}", entry.detail()),
+                    );
+                }
             }
             TaskKind::Settings => {
                 let _ = write_to_inline(
@@ -1627,5 +1813,37 @@ mod tests {
                 active: SplitSlot::Right,
             }
         );
+    }
+
+    #[test]
+    fn focused_note_supports_live_dual_mode_editing_formatting_and_intent_reopen() {
+        let mut shell = DesktopShell::new(FakeWebSearch::new());
+        // Open a fresh note task via Intent Surface.
+        shell.set_query("write a note");
+        assert!(shell.handle_key(KeyEvent::Enter));
+        assert!(!shell.is_intent_open());
+        assert_eq!(shell.focused_note_mode(), Some(EditorMode::Write));
+
+        // Type in Write mode (including '/' which must NOT hijack focus in Write mode).
+        for ch in "Hi/".chars() {
+            assert!(shell.handle_key(KeyEvent::Char(ch)));
+        }
+        assert!(!shell.is_intent_open());
+        assert!(shell.focused_note_text().unwrap().starts_with("Hi/"));
+
+        // Press Esc -> Navigate mode, move left onto "Hi", expand word, toggle Bold, then Undo.
+        assert!(shell.handle_key(KeyEvent::Escape));
+        assert_eq!(shell.focused_note_mode(), Some(EditorMode::Navigate));
+        assert!(shell.handle_key(KeyEvent::Char('a')));
+        assert!(shell.handle_key(KeyEvent::Char('a')));
+        assert!(shell.handle_key(KeyEvent::Char('e')));
+        assert!(shell.handle_key(KeyEvent::Char('b')));
+        assert!(shell.focused_note_text().unwrap().starts_with("**Hi**/"));
+        assert!(shell.handle_key(KeyEvent::Char('u')));
+        assert!(shell.focused_note_text().unwrap().starts_with("Hi/"));
+
+        // Pressing '/' in Navigate mode reopens the Central Intent Surface cleanly.
+        assert!(shell.handle_key(KeyEvent::Char('/')));
+        assert!(shell.is_intent_open());
     }
 }

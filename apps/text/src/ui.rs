@@ -5,10 +5,11 @@ use core::fmt::{self, Write as _};
 
 use badger_compositor::{UiFault, UiNode, UiTree, UiTreeSource, MAX_UI_TEXT_BYTES};
 
-use crate::diagnostics::{Diagnostic, DiagnosticSource};
+use crate::buffer::TextBuffer;
+use crate::diagnostics::{BracketDiagnostics, Diagnostic, DiagnosticSource, NullDiagnostics};
 use crate::mode::{DocumentKind, EditorMode, ZoomLevel};
 use crate::session::EditorSession;
-use crate::structure::StructureLens;
+use crate::structure::{ClampedLens, CodeLens, ProseLens, StructureLens};
 
 /// Default maximum visible document lines emitted by [`TextViewportUi`].
 pub const DEFAULT_VIEWPORT_LINES: usize = 10;
@@ -148,6 +149,78 @@ impl<U: UiTreeSource> UiTreeSource for ModeHudUi<U> {
         }
         tree.with(0, UiNode::text(line.as_str())?)
     }
+}
+
+/// Stateless ADR-001 [`UiTreeSource`] projecting a seed text snippet through [`TextViewportUi`]
+/// decorated with [`ModeHudUi`] (mirroring `CalculatorUi` in `badger-calc`).
+#[derive(Clone, Copy, Debug)]
+pub struct TextUi<'a> {
+    seed: &'a str,
+    doc_kind: DocumentKind,
+}
+
+impl<'a> TextUi<'a> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(seed: &'a str, doc_kind: DocumentKind) -> Self {
+        Self { seed, doc_kind }
+    }
+
+    /// Secondary constructor for a Markdown prose document.
+    #[must_use]
+    pub const fn prose(seed: &'a str) -> Self {
+        Self::new(seed, DocumentKind::Prose)
+    }
+
+    /// Secondary constructor for a plain-text source-code document.
+    #[must_use]
+    pub const fn code(seed: &'a str) -> Self {
+        Self::new(seed, DocumentKind::Code)
+    }
+}
+
+impl UiTreeSource for TextUi<'_> {
+    fn ui_tree(&mut self) -> Result<UiTree, UiFault> {
+        const SEED_CAP: usize = 512;
+        let clipped = clip_utf8(self.seed, SEED_CAP);
+        let buf = TextBuffer::<SEED_CAP>::parse(clipped).unwrap_or_else(|_| TextBuffer::empty());
+        match self.doc_kind {
+            DocumentKind::Prose => {
+                let session = EditorSession::open(
+                    buf,
+                    DocumentKind::Prose,
+                    ClampedLens::new(ProseLens::new()),
+                    NullDiagnostics::new(),
+                );
+                ModeHudUi::new(
+                    TextViewportUi::new(&session, DEFAULT_VIEWPORT_LINES),
+                    session.hud(),
+                )
+                .ui_tree()
+            }
+            DocumentKind::Code => {
+                let session = EditorSession::open(
+                    buf,
+                    DocumentKind::Code,
+                    ClampedLens::new(CodeLens::default()),
+                    BracketDiagnostics::new(),
+                );
+                ModeHudUi::new(
+                    TextViewportUi::new(&session, DEFAULT_VIEWPORT_LINES),
+                    session.hud(),
+                )
+                .ui_tree()
+            }
+        }
+    }
+}
+
+fn clip_utf8(text: &str, max_bytes: usize) -> &str {
+    let mut end = text.len().min(max_bytes);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 fn project_line(
