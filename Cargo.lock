@@ -236,6 +236,7 @@ name = "badger-text"
 version = "0.1.0"
 dependencies = [
  "badger-compositor",
+ "badger-storage",
 ]
 
 [[package]]

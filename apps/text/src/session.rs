@@ -1,6 +1,8 @@
 //! Live [`EditorSession`] state machine composing a [`TextBuffer`], immutable [`ViewState`],
 //! [`StructureLens`], [`DiagnosticSource`], [`RingHistory`], and value-object [`Clipboard`].
 
+use badger_storage::ContentHash;
+
 use crate::buffer::{
     EditRecord, RingHistory, Selection, TextBuffer, TextFault, TextPos, DEFAULT_DOC_BYTES,
     DEFAULT_HISTORY_CAP,
@@ -8,6 +10,7 @@ use crate::buffer::{
 use crate::diagnostics::{DiagnosticList, DiagnosticSource};
 use crate::format::{FormatRule, MarkdownFormat, ProseOnlyFormat, RecordedFormat};
 use crate::mode::{Direction, DocumentKind, EditorAction, EditorMode, ZoomLevel};
+use crate::storage::{DocumentStore, DocumentStoreFault};
 use crate::structure::StructureLens;
 use crate::ui::HudState;
 
@@ -296,11 +299,29 @@ impl<L: StructureLens, D: DiagnosticSource, const DOC_CAP: usize>
             diagnostics,
         )
     }
+
+    /// Secondary constructor loading a document directly from any ADR-002 [`DocumentStore`].
+    pub fn load_from<S: DocumentStore>(
+        store: &mut S,
+        lens: L,
+        diag_source: D,
+    ) -> Result<Self, DocumentStoreFault> {
+        let buffer = store.load::<DOC_CAP>()?;
+        Ok(Self::open(buffer, store.doc_kind(), lens, diag_source))
+    }
 }
 
 impl<L: StructureLens, D: DiagnosticSource, const DOC_CAP: usize, const HIST_CAP: usize>
     EditorSession<L, D, DOC_CAP, HIST_CAP>
 {
+    /// Explicitly saves the current UTF-8 buffer to any ADR-002 [`DocumentStore`] (per ADR-004).
+    pub fn save_to<S: DocumentStore>(
+        &self,
+        store: &mut S,
+    ) -> Result<ContentHash, DocumentStoreFault> {
+        store.save(self.buffer.as_str())
+    }
+
     /// Re-runs the configured [`DiagnosticSource`] against the current document text.
     pub fn refresh_diagnostics(&mut self) {
         self.diagnostics = self.diag_source.diagnose(self.buffer.as_str());

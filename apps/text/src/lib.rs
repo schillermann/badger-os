@@ -23,6 +23,7 @@ mod format;
 mod keymap;
 mod mode;
 mod session;
+mod storage;
 mod structure;
 mod ui;
 
@@ -43,6 +44,11 @@ pub use format::{
 pub use keymap::{DualModeKeymap, FakeKeymap, Keymap, ReadOnlyKeymap, TextKey};
 pub use mode::{Direction, DocumentKind, EditorAction, EditorMode, InlineFormat, ZoomLevel};
 pub use session::{Clipboard, EditorSession, ViewState, MAX_CLIPBOARD_BYTES};
+pub use storage::{
+    AuditedDocumentStore, DocumentAuditEvent, DocumentAuditLog, DocumentAuditOp, DocumentStore,
+    DocumentStoreFault, FakeDocumentStore, MaxBytesDocumentStore, PortalFileStore,
+    ReadOnlyDocumentStore, RingDocumentLog, VaultNoteStore, DEFAULT_DOC_AUDIT_CAP,
+};
 pub use structure::{
     BoundedLens, ClampedLens, CodeLens, FakeStructureLens, ProseLens, StructureLens,
     DEFAULT_LENS_WINDOW,
@@ -363,5 +369,88 @@ mod tests {
         // 2 code lines + 1 HUD reporting the bracket diagnostic count
         assert_eq!(code_tree.len(), 3);
         assert!(code_tree.get(2).unwrap().node().text_str().contains("err"));
+    }
+
+    #[test]
+    fn adr002_vault_note_store_and_portal_file_store_round_trip_with_decorators() {
+        use badger_storage::{
+            ContentHash, FakeContentVault, ProjectId, ScopedPath, VaultProjectPortal,
+        };
+
+        // 1. Folder-free prose note saved into ContentVault via VaultNoteStore + Audited + MaxBytes
+        let mut note_store = AuditedDocumentStore::new(
+            MaxBytesDocumentStore::new(
+                VaultNoteStore::new(FakeContentVault::<16, 1024>::new(64), None),
+                64,
+            ),
+            RingDocumentLog::<8>::empty(),
+        );
+        let mut note = EditorSession::<_, _, 256>::load_from(
+            &mut note_store,
+            ClampedLens::new(ProseLens::new()),
+            NullDiagnostics::new(),
+        )
+        .unwrap();
+        assert_eq!(note.doc_kind(), DocumentKind::Prose);
+        for ch in "# Note\nHello".chars() {
+            note.apply(EditorAction::InsertChar(ch)).unwrap();
+        }
+        let saved_hash = note.save_to(&mut note_store).unwrap();
+        assert!(!saved_hash.is_zero());
+        assert_eq!(note_store.log().len(), 2); // 1 Load + 1 Save
+
+        // Reload from the exact same store verifies content-addressed persistence
+        let reloaded = EditorSession::<_, _, 256>::load_from(
+            &mut note_store,
+            ClampedLens::new(ProseLens::new()),
+            NullDiagnostics::new(),
+        )
+        .unwrap();
+        assert_eq!(reloaded.text(), "# Note\nHello");
+
+        // 2. Git-compatible code file via ProjectTreePortal + PortalFileStore
+        let vault = FakeContentVault::<16, 1024>::new(64);
+        let portal = VaultProjectPortal::create_empty(vault, ProjectId::new(1).unwrap()).unwrap();
+        let path = ScopedPath::parse("src/main.rs").unwrap();
+        let mut code_store = PortalFileStore::new(portal, path);
+        assert_eq!(code_store.doc_kind(), DocumentKind::Code);
+
+        let code = EditorSession::open(
+            TextBuffer::<256>::parse("fn main() {\n    let x = 1;\n}").unwrap(),
+            code_store.doc_kind(),
+            ClampedLens::new(CodeLens::new(4)),
+            BracketDiagnostics::new(),
+        );
+        let root_hash = code.save_to(&mut code_store).unwrap();
+        assert!(!root_hash.is_zero());
+
+        let reloaded_code = EditorSession::<_, _, 256>::load_from(
+            &mut code_store,
+            ClampedLens::new(CodeLens::new(4)),
+            BracketDiagnostics::new(),
+        )
+        .unwrap();
+        assert_eq!(reloaded_code.text(), "fn main() {\n    let x = 1;\n}");
+        assert!(reloaded_code.diagnostics().is_empty());
+
+        // 3. ReadOnlyDocumentStore & MaxBytesDocumentStore decorators reject disallowed saves
+        let fake = FakeDocumentStore::<64>::new(
+            TextBuffer::parse("seed").unwrap(),
+            DocumentKind::Prose,
+            ContentHash::of(b"seed"),
+        );
+        let mut ro = ReadOnlyDocumentStore::new(fake.clone());
+        assert_eq!(
+            code.save_to(&mut ro).unwrap_err(),
+            DocumentStoreFault::ReadOnly
+        );
+        let mut capped = MaxBytesDocumentStore::new(fake, 4);
+        assert_eq!(
+            code.save_to(&mut capped).unwrap_err(),
+            DocumentStoreFault::LimitExceeded {
+                bytes: code.text().len(),
+                limit: 4,
+            }
+        );
     }
 }
