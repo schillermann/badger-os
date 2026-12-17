@@ -102,10 +102,10 @@ impl HudState {
         }
     }
 
-    /// Full-width context-aware shortcut hint for the desktop bottom command bar.
+    /// Structured context-aware shortcut hints for the desktop bottom command bar.
     #[must_use]
-    pub const fn shortcut_hint(self) -> &'static str {
-        self.mode.shortcut_hint()
+    pub const fn command_hints(self) -> &'static [badger_compositor::KeyHint] {
+        self.mode.command_hints()
     }
 }
 

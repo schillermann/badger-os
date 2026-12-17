@@ -30,12 +30,6 @@ pub enum InputEvent {
     Backspace,
     /// Tab (without `Alt`).
     Tab,
-    /// Modeless `Alt+Tab` press (step forward in Active Tasks rail while holding `Alt`).
-    AltTab,
-    /// Modeless `Alt+Shift+Tab` press (step backward in Active Tasks rail while holding `Alt`).
-    AltShiftTab,
-    /// Release of `Alt` after an `Alt+Tab` sequence (commits live rail preview into Typing mode).
-    AltRelease,
     /// Up arrow.
     ArrowUp,
     /// Down arrow.
@@ -62,10 +56,6 @@ pub enum DesktopCommand {
     OpenPickedTask,
     /// Revert any live rail preview back to the pre-browse task and exit `NavTasks` (`Escape`).
     CancelTaskRailPreview,
-    /// Modeless `Alt+Tab` / `Alt+Shift+Tab` step in the Active Tasks rail without entering a sticky mode.
-    AltTabStep(VerticalDirection),
-    /// Commit the live-previewed task upon releasing `Alt` after `Alt+Tab`.
-    AltTabCommit,
     /// Close the currently highlighted task in the Active Tasks rail (`Q` in `NavTasks`).
     ClosePickedTask,
     /// Close the currently focused task in the active app stage (`Q` in `NavApp`).
@@ -199,9 +189,9 @@ impl<C: DesktopControls> DesktopControls for DirectRegionControls<C> {
     }
 }
 
-/// [`DesktopControls`] decorator decoding modeless `Alt+...` desktop shortcuts (`Alt+Tab` /
-/// `Alt+Shift+Tab` / `AltRelease`, `Alt+Space`, `Alt+T`, `Alt+F`, `Alt+Q`, `Alt+E`,
-/// `Alt+1`–`9`, `Alt+,`, `Alt+H`, `Alt++`, `Alt+P`) from any [`NavFocus`].
+/// [`DesktopControls`] decorator decoding modeless `Alt+...` desktop shortcuts (`Alt+Space`,
+/// `Alt+T`, `Alt+F`, `Alt+Q`, `Alt+E`, `Alt+1`–`9`, `Alt+,`, `Alt+H`, `Alt++`, `Alt+P`) from any
+/// [`NavFocus`].
 #[derive(Clone, Copy, Debug)]
 pub struct AltShortcutControls<C> {
     origin: C,
@@ -218,9 +208,6 @@ impl<C> AltShortcutControls<C> {
 impl<C: DesktopControls> DesktopControls for AltShortcutControls<C> {
     fn command(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
         match event {
-            InputEvent::AltTab => Some(DesktopCommand::AltTabStep(VerticalDirection::Down)),
-            InputEvent::AltShiftTab => Some(DesktopCommand::AltTabStep(VerticalDirection::Up)),
-            InputEvent::AltRelease => Some(DesktopCommand::AltTabCommit),
             InputEvent::AltChar(ch) => match ch.to_ascii_lowercase() {
                 ' ' => Some(DesktopCommand::OpenSearch),
                 'f' => Some(DesktopCommand::ToggleFullscreen),

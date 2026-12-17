@@ -1,12 +1,14 @@
 //! Composable Elegant Objects [`RenderLayer`] decorator pipeline for the Badger OS Classic PC
-//! desktop split into cohesive submodules (`cards`, `rail`, `pill`, `overlay`).
+//! desktop split into cohesive submodules (`bar`, `cards`, `rail`, `pill`, `overlay`).
 
+pub mod bar;
 pub mod cards;
 pub mod gate;
 pub mod overlay;
 pub mod pill;
 pub mod rail;
 
+pub use bar::CommandBarLayer;
 pub use cards::{CardBody, UiTreeLayer, WorkspaceCardsLayer};
 pub use gate::{
     GateCanvasLayer, GateCardLayer, GateLayer, GatePowerLayer, GateRenderReport,
@@ -16,11 +18,9 @@ pub use overlay::{IntentOverlayLayer, PowerModalLayer, SearchBarLayer};
 pub use pill::StatusPillLayer;
 pub use rail::{RailPeekLayer, StatusRailLayer};
 
-use crate::font::{BitmapFont, DiagonalGradient};
-use crate::scene::{
-    AppScopedHint, CommandHint, DesktopLayoutMetrics, DesktopScene, NavFocusHint, PowerModalHint,
-};
-use crate::surface::{ClippedFramebuffer, DirtyTrackedFramebuffer, Drawable, Framebuffer, Rect};
+use crate::font::DiagonalGradient;
+use crate::scene::{DesktopLayoutMetrics, DesktopScene};
+use crate::surface::{DirtyTrackedFramebuffer, Drawable, Framebuffer, Rect};
 
 /// Polymorphic rendering layer contract composed via Elegant Objects decorators.
 pub trait RenderLayer {
@@ -60,66 +60,6 @@ impl RenderLayer for GradientCanvasLayer {
             theme.canvas_end,
         )
         .draw(fb);
-    }
-}
-
-/// [`RenderLayer`] decorator painting the bottom context-aware `CapsLock` + `WASD` command bar.
-#[derive(Clone, Copy, Debug)]
-pub struct CommandBarLayer<L> {
-    origin: L,
-}
-
-impl<L> CommandBarLayer<L> {
-    /// Code-free primary constructor.
-    #[must_use]
-    pub const fn new(origin: L) -> Self {
-        Self { origin }
-    }
-}
-
-impl<L: RenderLayer> RenderLayer for CommandBarLayer<L> {
-    fn paint<F: Framebuffer>(
-        &self,
-        scene: &DesktopScene<'_>,
-        metrics: &DesktopLayoutMetrics,
-        fb: &mut F,
-    ) {
-        self.origin.paint(scene, metrics, fb);
-        let Some(bar) = metrics.overlays().command_bar() else {
-            return;
-        };
-
-        let theme = scene.theme();
-        let font = BitmapFont::new();
-        let mut clipped = ClippedFramebuffer::new(fb, bar);
-        clipped.fill_rect(bar, theme.pill_bg);
-        clipped.fill_rect(
-            Rect::new(bar.x(), bar.y(), bar.width(), 1),
-            theme.border_soft,
-        );
-
-        let chrome = scene.chrome();
-        let hint = PowerModalHint::new(
-            AppScopedHint::new(
-                NavFocusHint::new(chrome.nav_focus()),
-                chrome.nav_focus(),
-                chrome.app_hint(),
-            ),
-            chrome.power_modal(),
-        );
-        let ink = if chrome.power_modal().is_open() || chrome.nav_focus().is_nav_mode() {
-            theme.accent
-        } else {
-            theme.text_soft
-        };
-        font.draw_text(
-            &mut clipped,
-            bar.x().saturating_add(14),
-            bar.y().saturating_add(8),
-            hint.text(),
-            ink,
-            1,
-        );
     }
 }
 

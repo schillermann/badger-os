@@ -14,6 +14,7 @@
 
 use badger_workspace::{TaskId, TaskKind};
 
+use crate::scene::KeyHint;
 use crate::ui::{
     BoundedUiTree, CapabilityGatedUiTree, FakeUiTreeSource, FrozenUiTree, SurfaceGrant, UiFault,
     UiLimits, UiTree, UiTreeSource,
@@ -59,9 +60,9 @@ pub trait AppHost {
     /// Returns the latest declarative [`UiTree`] published by `task_id`, if hosted.
     fn ui_tree(&self, task_id: TaskId) -> Option<Result<UiTree, UiFault>>;
 
-    /// Optional live single-line shortcut hint published by `task_id` for the bottom command bar.
-    fn command_hint(&self, _task_id: TaskId) -> Option<&'static str> {
-        None
+    /// Contextual shortcut hints published by `task_id` for the bottom command bar (empty when none).
+    fn command_hints(&self, _task_id: TaskId) -> &'static [KeyHint] {
+        &[]
     }
 }
 
@@ -82,8 +83,8 @@ impl<H: AppHost + ?Sized> AppHost for &mut H {
         (**self).ui_tree(task_id)
     }
 
-    fn command_hint(&self, task_id: TaskId) -> Option<&'static str> {
-        (**self).command_hint(task_id)
+    fn command_hints(&self, task_id: TaskId) -> &'static [KeyHint] {
+        (**self).command_hints(task_id)
     }
 }
 
@@ -217,8 +218,8 @@ impl<H: AppHost> AppHost for VerifiedAppHost<H> {
         Some(verified)
     }
 
-    fn command_hint(&self, task_id: TaskId) -> Option<&'static str> {
-        self.origin.command_hint(task_id)
+    fn command_hints(&self, task_id: TaskId) -> &'static [KeyHint] {
+        self.origin.command_hints(task_id)
     }
 }
 
@@ -342,8 +343,8 @@ impl<H: AppHost, L: AppAuditLog> AppHost for AuditedAppHost<H, L> {
         self.origin.ui_tree(task_id)
     }
 
-    fn command_hint(&self, task_id: TaskId) -> Option<&'static str> {
-        self.origin.command_hint(task_id)
+    fn command_hints(&self, task_id: TaskId) -> &'static [KeyHint] {
+        self.origin.command_hints(task_id)
     }
 }
 

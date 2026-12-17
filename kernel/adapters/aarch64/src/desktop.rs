@@ -12,13 +12,13 @@ use badger_compositor::{
     DesktopCompositor, DesktopControls, DesktopKeyControls, DesktopLayoutMetrics, DesktopScene,
     FullscreenAwareNav, GateChrome, GateControls, GateFocus, GateGeometry, GateKeyControls,
     GatePointerControls, GatePowerMenuControls, GatePowerMenuState, GatePowerOption, InputEvent,
-    IntentOverlay, NavDirection, NavFocus, NavStep, Navigation, PixelChecksum, PointerControls,
-    PowerAction, PowerModalControls, PowerModalState, RailAwareNav, RailPeek, RailView,
-    RealmGateCommand, RealmGateCompositor, RealmGateScene, RealmGateStatus, Rect, RegionRingNav,
-    ResponsiveSplitLayout, SearchVisibility, SettingsControls, SliceFramebuffer, SplitAwareNav,
-    StatusPillAction, StatusTelemetry, UiFault, UiFrame, UiGeometry, UiLayout, UiNode, UiTree,
-    UiTreeSource, VerifiedAppHost, VerticalDirection, VerticalStep, VisualPreferences,
-    DEFAULT_RAIL_PEEK_MS,
+    IntentOverlay, KeyHint, NavDirection, NavFocus, NavStep, Navigation, PixelChecksum,
+    PointerControls, PowerAction, PowerModalControls, PowerModalState, RailAwareNav, RailPeek,
+    RailView, RealmGateCommand, RealmGateCompositor, RealmGateScene, RealmGateStatus, Rect,
+    RegionRingNav, ResponsiveSplitLayout, SearchVisibility, SettingsControls, SliceFramebuffer,
+    SplitAwareNav, StatusPillAction, StatusTelemetry, UiFault, UiFrame, UiGeometry, UiLayout,
+    UiNode, UiTree, UiTreeSource, VerifiedAppHost, VerticalDirection, VerticalStep,
+    VisualPreferences, DEFAULT_RAIL_PEEK_MS,
 };
 use badger_core::{
     Console, FakeMachinePower, IrqLine, Kernel, KernelEvent, KernelIntent, LiveKernel,
@@ -774,14 +774,11 @@ struct SplitPickerState {
 }
 
 /// Mutually exclusive transient session active inside the right-side Active Tasks rail,
-/// preventing impossible combinations of live preview, `Alt+Tab` hold, and Live-Split-Picker.
+/// preventing impossible combinations of live preview and Live-Split-Picker.
 #[derive(Clone, Copy)]
 enum RailSession {
     Idle,
-    Preview {
-        origin: RailPreviewOrigin,
-        alt_tab_rail_was_hidden: Option<bool>,
-    },
+    Preview(RailPreviewOrigin),
     SplitPicker(SplitPickerState),
 }
 
@@ -870,13 +867,10 @@ impl NavCursor {
     fn capture_rail_preview(&mut self, workspace: &Workspace) {
         if matches!(self.rail_session, RailSession::Idle) {
             if let Some(task_id) = workspace.focused_id() {
-                self.rail_session = RailSession::Preview {
-                    origin: RailPreviewOrigin {
-                        task_id,
-                        split_slot: workspace.active_split_slot(),
-                    },
-                    alt_tab_rail_was_hidden: None,
-                };
+                self.rail_session = RailSession::Preview(RailPreviewOrigin {
+                    task_id,
+                    split_slot: workspace.active_split_slot(),
+                });
             }
         }
     }
@@ -885,12 +879,9 @@ impl NavCursor {
         self.rail_session = RailSession::Idle;
     }
 
-    fn take_rail_preview(&mut self) -> Option<(RailPreviewOrigin, Option<bool>)> {
+    fn take_rail_preview(&mut self) -> Option<RailPreviewOrigin> {
         match core::mem::replace(&mut self.rail_session, RailSession::Idle) {
-            RailSession::Preview {
-                origin,
-                alt_tab_rail_was_hidden,
-            } => Some((origin, alt_tab_rail_was_hidden)),
+            RailSession::Preview(origin) => Some(origin),
             other => {
                 self.rail_session = other;
                 None
@@ -900,50 +891,15 @@ impl NavCursor {
 
     const fn rail_preview_slot(&self) -> Option<SplitSlot> {
         match self.rail_session {
-            RailSession::Preview { origin, .. } => origin.split_slot,
+            RailSession::Preview(origin) => origin.split_slot,
             RailSession::Idle | RailSession::SplitPicker(_) => None,
         }
     }
 
     const fn rail_preview_task_id(&self) -> Option<TaskId> {
         match self.rail_session {
-            RailSession::Preview { origin, .. } => Some(origin.task_id),
+            RailSession::Preview(origin) => Some(origin.task_id),
             RailSession::Idle | RailSession::SplitPicker(_) => None,
-        }
-    }
-
-    const fn is_alt_tab_active(&self) -> bool {
-        matches!(
-            self.rail_session,
-            RailSession::Preview {
-                alt_tab_rail_was_hidden: Some(_),
-                ..
-            }
-        )
-    }
-
-    fn begin_alt_tab(&mut self, workspace: &Workspace, rail_was_hidden: bool) {
-        if let Some(task_id) = workspace.focused_id() {
-            self.rail_session = RailSession::Preview {
-                origin: RailPreviewOrigin {
-                    task_id,
-                    split_slot: workspace.active_split_slot(),
-                },
-                alt_tab_rail_was_hidden: Some(rail_was_hidden),
-            };
-        }
-    }
-
-    fn take_alt_tab(&mut self) -> Option<bool> {
-        match self.rail_session {
-            RailSession::Preview {
-                alt_tab_rail_was_hidden: Some(was_hidden),
-                ..
-            } => {
-                self.rail_session = RailSession::Idle;
-                Some(was_hidden)
-            }
-            _ => None,
         }
     }
 
@@ -1397,10 +1353,13 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<MAX_SLOTS> {
         }
     }
 
-    fn command_hint(&self, task_id: TaskId) -> Option<&'static str> {
-        match &self.find_slot(task_id)?.app {
-            LocalApp::Text(session) => Some(session.mode().shortcut_hint()),
-            LocalApp::Calculator(_) | LocalApp::Settings => None,
+    fn command_hints(&self, task_id: TaskId) -> &'static [KeyHint] {
+        let Some(slot) = self.find_slot(task_id) else {
+            return &[];
+        };
+        match &slot.app {
+            LocalApp::Text(session) => session.mode().command_hints(),
+            LocalApp::Calculator(_) | LocalApp::Settings => &[],
         }
     }
 }
@@ -1657,10 +1616,6 @@ impl DesktopSession {
             DesktopCommand::StepTaskRail(direction) => {
                 DesktopOutcome::from_changed(self.step_task_rail(direction))
             }
-            DesktopCommand::AltTabStep(direction) => {
-                DesktopOutcome::from_changed(self.alt_tab_step(direction))
-            }
-            DesktopCommand::AltTabCommit => DesktopOutcome::from_changed(self.alt_tab_commit()),
             DesktopCommand::OpenPickedTask => {
                 DesktopOutcome::from_changed(self.focus_task_at(self.nav.rail_selected()))
             }
@@ -1756,6 +1711,9 @@ impl DesktopSession {
                 DesktopOutcome::from_changed(self.focus_task_at(idx))
             }
             DesktopCommand::FocusTaskRail => {
+                if self.workspace.is_fullscreen() {
+                    let _ = self.workspace.toggle_fullscreen();
+                }
                 if self.workspace.rail_mode() == RailMode::Hidden {
                     self.workspace.set_rail_mode(RailMode::Expanded);
                 }
@@ -1775,6 +1733,9 @@ impl DesktopSession {
                 DesktopOutcome::Changed
             }
             DesktopCommand::FocusStatusPill => {
+                if self.workspace.is_fullscreen() {
+                    let _ = self.workspace.toggle_fullscreen();
+                }
                 self.nav.clear_rail_preview();
                 self.nav.reset_pill_action();
                 self.nav.set_focus(NavFocus::NavStatus);
@@ -1937,7 +1898,7 @@ impl DesktopSession {
             return self.commit_split_picker(None);
         }
         // In modeless Typing mode on a single task, Alt+T starts the Live-Split-Picker so the
-        // user can pick ANY partner task (even non-adjacent) with W/S, Alt+Tab, or 1-9.
+        // user can pick ANY partner task (even non-adjacent) with W/S or 1-9.
         if self.nav.focus() == NavFocus::Typing {
             if let WorkspaceLayout::SingleFocus(anchor_id)
             | WorkspaceLayout::Fullscreen(anchor_id) = self.workspace.layout()
@@ -2026,7 +1987,6 @@ impl DesktopSession {
         if picker.rail_was_hidden {
             self.workspace.set_rail_mode(RailMode::Hidden);
         }
-        let _ = self.nav.take_alt_tab();
         self.nav.clear_rail_preview();
         self.nav.sync_rail(&self.workspace);
         self.nav.set_focus(NavFocus::Typing);
@@ -2060,37 +2020,6 @@ impl DesktopSession {
         true
     }
 
-    fn alt_tab_step(&mut self, direction: VerticalDirection) -> bool {
-        if self.nav.is_split_picker_active() {
-            return self.step_split_picker(direction);
-        }
-        if !self.nav.is_alt_tab_active() {
-            let rail_was_hidden = self.workspace.rail_mode() == RailMode::Hidden;
-            if rail_was_hidden {
-                self.workspace.set_rail_mode(RailMode::Expanded);
-            }
-            self.nav.sync_rail(&self.workspace);
-            self.nav.begin_alt_tab(&self.workspace, rail_was_hidden);
-            self.nav.set_focus(NavFocus::NavTasks);
-            self.intent.set_visibility(SearchVisibility::Closed);
-        }
-        self.step_task_rail(direction)
-    }
-
-    fn alt_tab_commit(&mut self) -> bool {
-        if self.nav.is_split_picker_active() {
-            return self.commit_split_picker(None);
-        }
-        let Some(rail_was_hidden) = self.nav.take_alt_tab() else {
-            return false;
-        };
-        if rail_was_hidden {
-            self.workspace.set_rail_mode(RailMode::Hidden);
-        }
-        self.nav.set_focus(NavFocus::Typing);
-        true
-    }
-
     fn cancel_task_rail_preview(&mut self) -> bool {
         if let Some(picker) = self.nav.take_split_picker() {
             let _ = self.workspace.focus_single(picker.anchor_id);
@@ -2102,14 +2031,11 @@ impl DesktopSession {
             self.intent.set_visibility(SearchVisibility::Closed);
             return true;
         }
-        if let Some((origin, alt_tab_hidden)) = self.nav.take_rail_preview() {
+        if let Some(origin) = self.nav.take_rail_preview() {
             if let Some(slot) = origin.split_slot {
                 let _ = self.workspace.focus_split_slot(slot);
             }
             let _ = self.workspace.focus_task(origin.task_id);
-            if alt_tab_hidden == Some(true) {
-                self.workspace.set_rail_mode(RailMode::Hidden);
-            }
         }
         self.nav.sync_rail(&self.workspace);
         self.nav.set_focus(NavFocus::Typing);
@@ -2137,9 +2063,6 @@ impl DesktopSession {
             }
             let _ = self.workspace.focus_task(id);
             self.nav.clear_rail_preview();
-            if self.nav.take_alt_tab() == Some(true) {
-                self.workspace.set_rail_mode(RailMode::Hidden);
-            }
             self.nav.set_rail_selected(idx);
             self.nav.set_focus(if was_typing {
                 NavFocus::Typing
@@ -2205,10 +2128,10 @@ impl DesktopSession {
         let primary_frame = primary_outcome
             .as_ref()
             .map(|(task_id, outcome)| UiFrame::from_outcome(*task_id, outcome));
-        let app_hint = self
+        let app_hints = self
             .workspace
             .focused_id()
-            .and_then(|id| apps.command_hint(id));
+            .map_or(&[][..], |id| apps.command_hints(id));
         let mut scene = DesktopScene::new(
             &self.workspace,
             self.intent
@@ -2220,7 +2143,7 @@ impl DesktopSession {
                 self.power.state(),
             )
             .with_pill_action(self.nav.pill_action())
-            .with_app_hint(app_hint),
+            .with_app_hints(app_hints),
             apps.inner().settings().visual().resolved_theme(),
             primary_frame,
         );
@@ -2538,8 +2461,9 @@ impl<P: DesktopDisplay + PixelSnapshot> DesktopDisplay for ChecksummedDesktopDis
     }
 }
 
-/// Scripted boot-time modeless `Alt+T` Live-Split-Picker + `Alt+A/D` + `Alt+Tab` self-test
-/// exercising the identical evdev decorator stack against a live [`GatedDesktop`].
+/// Scripted boot-time modeless `Alt+T` Live-Split-Picker + `Alt+S/R/A` DirectRegionControls +
+/// Active Tasks Rail preview self-test exercising the identical evdev decorator stack against a
+/// live [`GatedDesktop`].
 struct NavSelfTest;
 
 impl NavSelfTest {
@@ -2565,17 +2489,19 @@ impl NavSelfTest {
         assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_T)));
         assert!(scripted.push(RawInputEvent::key_release(evdev::KEY_LEFTALT)));
         assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_ENTER)));
-        // Alt+D / Alt+A / Alt+D switch active split half directly in Typing mode.
+        // DirectRegionControls: Alt+S -> Status Pill, Alt+R -> Active Tasks Rail.
         assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_LEFTALT)));
-        assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_D)));
+        assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_S)));
+        assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_R)));
+        // Alt+Tab is intentionally disabled and ignored.
+        assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_TAB)));
+        assert!(scripted.push(RawInputEvent::key_release(evdev::KEY_LEFTALT)));
+        // W/S live-previews tasks in Active Tasks Rail; Alt+A returns straight to Active App.
+        assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_S)));
+        assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_S)));
+        assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_W)));
+        assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_LEFTALT)));
         assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_A)));
-        assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_D)));
-        // Alt+Tab / Alt+Tab / Alt+Shift+Tab live-preview rail into right slot; Alt release commits.
-        assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_TAB)));
-        assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_TAB)));
-        assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_LEFTSHIFT)));
-        assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_TAB)));
-        assert!(scripted.push(RawInputEvent::key_release(evdev::KEY_LEFTSHIFT)));
         assert!(scripted.push(RawInputEvent::key_release(evdev::KEY_LEFTALT)));
 
         let mut source = AuditedInputSource::new(
@@ -2605,33 +2531,25 @@ impl NavSelfTest {
                     assert_eq!(session.layout().active_split_slot(), Some(SplitSlot::Left));
                 }
                 3 => {
-                    assert_eq!(session.nav_focus(), NavFocus::Typing);
-                    assert_eq!(session.layout().active_split_slot(), Some(SplitSlot::Right));
+                    assert_eq!(session.nav_focus(), NavFocus::NavStatus);
                 }
                 4 => {
-                    assert_eq!(session.nav_focus(), NavFocus::Typing);
-                    assert_eq!(session.layout().active_split_slot(), Some(SplitSlot::Left));
-                }
-                5 => {
-                    assert_eq!(session.nav_focus(), NavFocus::Typing);
-                    assert_eq!(session.layout().active_split_slot(), Some(SplitSlot::Right));
-                }
-                6 => {
                     assert_eq!(session.nav_focus(), NavFocus::NavTasks);
-                    assert_eq!(session.rail_selected(), 2);
+                    assert_eq!(session.rail_selected(), 0);
                 }
-                7 => assert_eq!(session.rail_selected(), 0),
-                8 => assert_eq!(session.rail_selected(), 2),
-                9 => assert_eq!(session.nav_focus(), NavFocus::Typing),
+                5 => assert_eq!(session.rail_selected(), 1),
+                6 => assert_eq!(session.rail_selected(), 2),
+                7 => assert_eq!(session.rail_selected(), 1),
+                8 => assert_eq!(session.nav_focus(), NavFocus::Typing),
                 _ => {}
             }
         }
         let session = gated
             .active_desktop()
             .expect("desktop must remain active after nav self-test");
-        assert_eq!(source.inner().events(), 9);
+        assert_eq!(source.inner().events(), 8);
         assert_eq!(session.nav_focus(), NavFocus::Typing);
-        assert_eq!(session.rail_selected(), 2);
+        assert_eq!(session.rail_selected(), 1);
         assert!(matches!(
             session.layout(),
             WorkspaceLayout::Split {
@@ -2715,7 +2633,7 @@ impl PowerSelfTest {
         assert!(session.apply(InputEvent::AltChar('d'), geometry));
 
         // Correct passphrase + Tab to SIGN IN button + Enter re-authenticates into a fresh
-        // modeless desktop (NavFocus::Typing) with calm hidden rail (auto-expands on Alt+Tab).
+        // modeless desktop (NavFocus::Typing) with calm hidden rail (expands via Alt+R / Alt+T).
         for ch in "password".chars() {
             assert!(session.apply(InputEvent::KeyChar(ch), geometry));
         }
@@ -2732,31 +2650,7 @@ impl PowerSelfTest {
             Some(RailMode::Hidden)
         );
 
-        // Modeless Alt+Tab expands rail + live-previews next task, AltRelease commits & retracts.
-        assert!(session.apply(InputEvent::AltTab, geometry));
-        assert_eq!(
-            session.active_desktop().map(DesktopSession::nav_focus),
-            Some(NavFocus::NavTasks)
-        );
-        assert_eq!(
-            session.active_desktop().map(|d| d.workspace.rail_mode()),
-            Some(RailMode::Expanded)
-        );
-        assert_eq!(
-            session.active_desktop().map(DesktopSession::rail_selected),
-            Some(1)
-        );
-        assert!(session.apply(InputEvent::AltRelease, geometry));
-        assert_eq!(
-            session.active_desktop().map(DesktopSession::nav_focus),
-            Some(NavFocus::Typing)
-        );
-        assert_eq!(
-            session.active_desktop().map(|d| d.workspace.rail_mode()),
-            Some(RailMode::Hidden)
-        );
-
-        // Live-Split-Picker: Alt+T pins task #1 on left, W/S picks non-adjacent partner, Enter pairs!
+        // Live-Split-Picker: Alt+T expands hidden rail & pins task #0 left, W/S picks partner, Enter pairs & retracts.
         assert!(session.apply(InputEvent::AltChar('t'), geometry));
         assert_eq!(
             session.active_desktop().map(DesktopSession::nav_focus),
@@ -2789,6 +2683,27 @@ impl PowerSelfTest {
             session.active_desktop().map(DesktopSession::layout),
             Some(WorkspaceLayout::SingleFocus(_))
         ));
+
+        // Active Tasks Rail: Alt+R expands hidden rail, S live-previews next task, Alt+A returns to app.
+        assert!(session.apply(InputEvent::AltChar('r'), geometry));
+        assert_eq!(
+            session.active_desktop().map(DesktopSession::nav_focus),
+            Some(NavFocus::NavTasks)
+        );
+        assert_eq!(
+            session.active_desktop().map(|d| d.workspace.rail_mode()),
+            Some(RailMode::Expanded)
+        );
+        assert!(session.apply(InputEvent::KeyChar('s'), geometry));
+        assert_eq!(
+            session.active_desktop().map(DesktopSession::rail_selected),
+            Some(1)
+        );
+        assert!(session.apply(InputEvent::AltChar('a'), geometry));
+        assert_eq!(
+            session.active_desktop().map(DesktopSession::nav_focus),
+            Some(NavFocus::Typing)
+        );
 
         // Immediately after sign-in, Alt+P opens the Trusted-Path Power modal without CapsLock.
         assert!(session.apply(InputEvent::AltChar('p'), geometry));

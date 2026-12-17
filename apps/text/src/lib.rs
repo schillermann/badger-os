@@ -293,9 +293,14 @@ mod tests {
             badger_compositor::UiNode::StatusBar(_)
         ));
         assert!(tree.get(4).unwrap().node().text_str().contains("[Esc]"));
-        assert!(hud.shortcut_hint().contains("[ALT+S]"));
-        assert!(hud.shortcut_hint().contains("[ALT+A]"));
-        assert!(hud.shortcut_hint().contains("[ALT+R]"));
+        assert_eq!(
+            hud.command_hints()[0],
+            badger_compositor::KeyHint::new("ESC", "NAVI")
+        );
+        assert_eq!(
+            EditorMode::Navigate.command_hints()[0],
+            badger_compositor::KeyHint::new("WASD", "MOVE")
+        );
     }
 
     #[test]

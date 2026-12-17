@@ -24,44 +24,159 @@ impl NavFocus {
     pub const fn is_nav_mode(self) -> bool {
         !matches!(self, Self::Typing)
     }
+}
 
-    /// Context-aware command hint line rendered in the bottom bar.
+/// Immutable `(key, action)` shortcut pair rendered as a keycap badge plus muted label in the
+/// bottom command bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct KeyHint {
+    key: &'static str,
+    action: &'static str,
+}
+
+impl KeyHint {
+    /// Code-free primary constructor.
     #[must_use]
-    pub const fn hint_text(self) -> &'static str {
+    pub const fn new(key: &'static str, action: &'static str) -> Self {
+        Self { key, action }
+    }
+
+    /// Keycap legend (e.g. `"ALT+S"`, `"A/D"`, `"ESC"`).
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        self.key
+    }
+
+    /// Short human-readable action label (e.g. `"STATUS"`, `"PICK"`, `"NAVI"`).
+    #[must_use]
+    pub const fn action(self) -> &'static str {
+        self.action
+    }
+}
+
+/// One of the 3 top-level desktop regions pinned on the left side of the bottom command bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RegionTab {
+    /// Top-left Status Pill (`Alt+S`).
+    Status,
+    /// Active workspace application (`Alt+A`).
+    App,
+    /// Right-side Active Tasks Rail (`Alt+R`).
+    Rail,
+}
+
+impl RegionTab {
+    /// Canonical left-to-right order of the desktop region tabs.
+    pub const ALL: [Self; 3] = [Self::Status, Self::App, Self::Rail];
+
+    /// Resolves which region tab is active under `focus`, if any (`NavSearch` highlights none).
+    #[must_use]
+    pub const fn for_focus(focus: NavFocus) -> Option<Self> {
+        match focus {
+            NavFocus::NavStatus => Some(Self::Status),
+            NavFocus::Typing | NavFocus::NavApp => Some(Self::App),
+            NavFocus::NavTasks => Some(Self::Rail),
+            NavFocus::NavSearch => None,
+        }
+    }
+
+    /// Keycap and label describing this region tab.
+    #[must_use]
+    pub const fn hint(self) -> KeyHint {
         match self {
-            Self::Typing => {
-                "APP  [ALT+S] STATUS  [ALT+A] APP  [ALT+R] RAIL  [ALT+SPACE] SEARCH  [ALT+TAB] SWITCH"
-            }
-            Self::NavStatus => {
-                "STATUS  [A/D] PICK  [ENTER] OPEN  [H] THEME  [+] TEXT  [P] POWER  |  [ALT+A] APP  [ALT+R] RAIL"
-            }
-            Self::NavSearch => {
-                "SEARCH  [W/S] PICK  [ENTER] RUN  [ESC] CLOSE  |  [ALT+S] STATUS  [ALT+A] APP  [ALT+R] RAIL"
-            }
-            Self::NavApp => {
-                "APP  [F] FULL  [T] SPLIT  [Q] CLOSE  |  [ALT+S] STATUS  [ALT+A] APP  [ALT+R] RAIL"
-            }
-            Self::NavTasks => {
-                "RAIL  [W/S] PREVIEW  [ENTER] FOCUS  [Q] CLOSE  |  [ALT+S] STATUS  [ALT+A] APP"
-            }
+            Self::Status => KeyHint::new("ALT+S", "STATUS"),
+            Self::App => KeyHint::new("ALT+A", "APP"),
+            Self::Rail => KeyHint::new("ALT+R", "RAIL"),
         }
     }
 }
 
-/// Minimal 1-method contract resolving the context-aware bottom command-bar hint text.
-pub trait CommandHint {
-    /// Returns the single-line command hint shown in the desktop bottom bar.
-    #[must_use]
-    fn text(&self) -> &str;
+/// Visibility and active-tab state of the left-hand region switcher strip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RegionStrip {
+    /// Region switcher hidden under exclusive Trusted-Path modal focus lock.
+    Hidden,
+    /// Region switcher visible with optional active [`RegionTab`] highlight.
+    Visible(Option<RegionTab>),
 }
 
-/// Base [`CommandHint`] projecting the active desktop [`NavFocus`] into its region hint line.
+/// Immutable structured content rendered by the bottom command bar for one frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NavFocusHint {
+pub struct CommandBarContent<'a> {
+    regions: RegionStrip,
+    actions: &'a [KeyHint],
+}
+
+impl<'a> CommandBarContent<'a> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(regions: RegionStrip, actions: &'a [KeyHint]) -> Self {
+        Self { regions, actions }
+    }
+
+    /// Secondary constructor for focus-locked Trusted-Path modals (hides region tabs).
+    #[must_use]
+    pub const fn modal(actions: &'a [KeyHint]) -> Self {
+        Self::new(RegionStrip::Hidden, actions)
+    }
+
+    /// Left-hand region switcher state.
+    #[must_use]
+    pub const fn regions(self) -> RegionStrip {
+        self.regions
+    }
+
+    /// Right-hand contextual shortcut hints for the active region or modal.
+    #[must_use]
+    pub const fn actions(self) -> &'a [KeyHint] {
+        self.actions
+    }
+}
+
+/// Minimal 1-method contract resolving the structured bottom command-bar content.
+pub trait CommandHints {
+    /// Returns the region-strip state and contextual [`KeyHint`]s for the bottom bar.
+    #[must_use]
+    fn content(&self) -> CommandBarContent<'_>;
+}
+
+const TYPING_HINTS: [KeyHint; 1] = [KeyHint::new("ALT+SPACE", "SEARCH")];
+const STATUS_HINTS: [KeyHint; 5] = [
+    KeyHint::new("A/D", "PICK"),
+    KeyHint::new("ENTER", "OPEN"),
+    KeyHint::new("H", "THEME"),
+    KeyHint::new("+", "TEXT"),
+    KeyHint::new("P", "POWER"),
+];
+const SEARCH_HINTS: [KeyHint; 3] = [
+    KeyHint::new("W/S", "PICK"),
+    KeyHint::new("ENTER", "RUN"),
+    KeyHint::new("ESC", "CLOSE"),
+];
+const APP_NAV_HINTS: [KeyHint; 3] = [
+    KeyHint::new("F", "FULL"),
+    KeyHint::new("T", "SPLIT"),
+    KeyHint::new("Q", "CLOSE"),
+];
+const RAIL_HINTS: [KeyHint; 3] = [
+    KeyHint::new("W/S", "PREVIEW"),
+    KeyHint::new("ENTER", "FOCUS"),
+    KeyHint::new("Q", "CLOSE"),
+];
+const POWER_MODAL_HINTS: [KeyHint; 3] = [
+    KeyHint::new("W/S", "PICK"),
+    KeyHint::new("ENTER", "CONFIRM"),
+    KeyHint::new("ESC", "CANCEL"),
+];
+
+/// Base [`CommandHints`] projecting the active desktop [`NavFocus`] into its region tab highlight
+/// and contextual [`KeyHint`] slice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NavFocusHints {
     focus: NavFocus,
 }
 
-impl NavFocusHint {
+impl NavFocusHints {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn new(focus: NavFocus) -> Self {
@@ -69,53 +184,93 @@ impl NavFocusHint {
     }
 }
 
-impl CommandHint for NavFocusHint {
-    fn text(&self) -> &str {
-        self.focus.hint_text()
+impl CommandHints for NavFocusHints {
+    fn content(&self) -> CommandBarContent<'_> {
+        let actions: &'static [KeyHint] = match self.focus {
+            NavFocus::Typing => &TYPING_HINTS,
+            NavFocus::NavStatus => &STATUS_HINTS,
+            NavFocus::NavSearch => &SEARCH_HINTS,
+            NavFocus::NavApp => &APP_NAV_HINTS,
+            NavFocus::NavTasks => &RAIL_HINTS,
+        };
+        CommandBarContent::new(
+            RegionStrip::Visible(RegionTab::for_focus(self.focus)),
+            actions,
+        )
     }
 }
 
-/// [`CommandHint`] decorator surfacing the focused app's live shortcut hint whenever
-/// [`NavFocus::Typing`] is active and the app published a hint; delegates to `origin` otherwise.
+/// [`CommandHints`] decorator surfacing the focused app's live [`KeyHint`]s whenever
+/// [`NavFocus::Typing`] is active and `app_hints` is non-empty; preserves `origin`'s region strip
+/// and delegates otherwise.
 #[derive(Clone, Copy, Debug)]
-pub struct AppScopedHint<'a, H> {
+pub struct AppScopedHints<'a, H> {
     origin: H,
     focus: NavFocus,
-    app_hint: Option<&'a str>,
+    app_hints: &'a [KeyHint],
 }
 
-impl<'a, H> AppScopedHint<'a, H> {
+impl<'a, H> AppScopedHints<'a, H> {
     /// Code-free primary constructor decorating `origin`.
     #[must_use]
-    pub const fn new(origin: H, focus: NavFocus, app_hint: Option<&'a str>) -> Self {
+    pub const fn new(origin: H, focus: NavFocus, app_hints: &'a [KeyHint]) -> Self {
         Self {
             origin,
             focus,
-            app_hint,
+            app_hints,
         }
     }
 }
 
-impl<H: CommandHint> CommandHint for AppScopedHint<'_, H> {
-    fn text(&self) -> &str {
-        if self.focus == NavFocus::Typing {
-            if let Some(hint) = self.app_hint {
-                return hint;
-            }
+impl<H: CommandHints> CommandHints for AppScopedHints<'_, H> {
+    fn content(&self) -> CommandBarContent<'_> {
+        let base = self.origin.content();
+        if self.focus == NavFocus::Typing && !self.app_hints.is_empty() {
+            CommandBarContent::new(base.regions(), self.app_hints)
+        } else {
+            base
         }
-        self.origin.text()
     }
 }
 
-/// [`CommandHint`] decorator overriding the bottom bar with the Trusted-Path Power modal hint
-/// whenever `power_modal` is open; delegates to `origin` otherwise.
+/// [`CommandHints`] decorator enforcing progressive disclosure by capping the number of
+/// contextual action hints displayed to at most `max_actions`.
 #[derive(Clone, Copy, Debug)]
-pub struct PowerModalHint<H> {
+pub struct CappedHints<H> {
+    origin: H,
+    max_actions: usize,
+}
+
+impl<H> CappedHints<H> {
+    /// Code-free primary constructor decorating `origin`.
+    #[must_use]
+    pub const fn new(origin: H, max_actions: usize) -> Self {
+        Self {
+            origin,
+            max_actions,
+        }
+    }
+}
+
+impl<H: CommandHints> CommandHints for CappedHints<H> {
+    fn content(&self) -> CommandBarContent<'_> {
+        let base = self.origin.content();
+        let actions = base.actions();
+        let limit = self.max_actions.min(actions.len());
+        CommandBarContent::new(base.regions(), &actions[..limit])
+    }
+}
+
+/// [`CommandHints`] decorator overriding the bottom bar with the Trusted-Path Power modal hints
+/// (hiding the desktop region strip under exclusive focus lock) whenever `power_modal` is open;
+/// delegates to `origin` otherwise.
+#[derive(Clone, Copy, Debug)]
+pub struct PowerModalHints<H> {
     origin: H,
     power_modal: PowerModalState,
 }
 
-impl<H> PowerModalHint<H> {
+impl<H> PowerModalHints<H> {
     /// Code-free primary constructor decorating `origin`.
     #[must_use]
     pub const fn new(origin: H, power_modal: PowerModalState) -> Self {
@@ -126,12 +281,12 @@ impl<H> PowerModalHint<H> {
     }
 }
 
-impl<H: CommandHint> CommandHint for PowerModalHint<H> {
-    fn text(&self) -> &str {
+impl<H: CommandHints> CommandHints for PowerModalHints<H> {
+    fn content(&self) -> CommandBarContent<'_> {
         if self.power_modal.is_open() {
-            "TRUSTED PATH  [W/S] PICK  [ENTER] CONFIRM  [ESC] CANCEL"
+            CommandBarContent::modal(&POWER_MODAL_HINTS)
         } else {
-            self.origin.text()
+            self.origin.content()
         }
     }
 }

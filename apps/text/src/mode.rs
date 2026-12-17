@@ -1,5 +1,18 @@
 //! Dual-mode state (`Write` / `Navigate`), document kind, semantic zoom levels, and actions.
 
+use badger_compositor::KeyHint;
+
+const WRITE_COMMAND_HINTS: [KeyHint; 2] =
+    [KeyHint::new("ESC", "NAVI"), KeyHint::new("ARROWS", "MOVE")];
+
+const NAVIGATE_COMMAND_HINTS: [KeyHint; 5] = [
+    KeyHint::new("WASD", "MOVE"),
+    KeyHint::new("E/Q", "SEL"),
+    KeyHint::new("B/K/H/L", "FMT"),
+    KeyHint::new("C/X/V", "CLIP"),
+    KeyHint::new("ESC", "WRITE"),
+];
+
 /// Active interaction mode of the editor (decoupled from any physical toggle key).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EditorMode {
@@ -29,16 +42,12 @@ impl EditorMode {
         }
     }
 
-    /// Full-width context-aware shortcut hint for the desktop bottom command bar.
+    /// Structured context-aware shortcut hints for the desktop bottom command bar.
     #[must_use]
-    pub const fn shortcut_hint(self) -> &'static str {
+    pub const fn command_hints(self) -> &'static [KeyHint] {
         match self {
-            Self::Write => {
-                "WRITE  [ESC] NAVI  [ARROWS] MOVE  |  [ALT+S] STATUS  [ALT+A] APP  [ALT+R] RAIL"
-            }
-            Self::Navigate => {
-                "NAVI  [WASD] MOVE  [E/Q] SEL  [B/K/H/L] FMT  [C/X/V] CLIP  [U] UNDO  [+/-] ZOOM  [ESC] WRITE"
-            }
+            Self::Write => &WRITE_COMMAND_HINTS,
+            Self::Navigate => &NAVIGATE_COMMAND_HINTS,
         }
     }
 

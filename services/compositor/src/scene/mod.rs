@@ -25,10 +25,10 @@ pub use metrics::{
     StackedTopBar, StageCardLayout, StageGeometry, TopBarGeometry, TopBarLayout, RESIZE_GRIP_SIZE,
 };
 pub use nav::{
-    AppScopedHint, ClampedListNav, CommandHint, CyclicListNav, FullscreenAwareNav, NavDirection,
-    NavFocus, NavFocusHint, NavStep, Navigation, PowerAction, PowerModalHint, PowerModalState,
-    RailAwareNav, RegionRingNav, SearchVisibility, SplitAwareNav, StatusPillAction,
-    VerticalDirection, VerticalStep,
+    AppScopedHints, CappedHints, ClampedListNav, CommandBarContent, CommandHints, CyclicListNav,
+    FullscreenAwareNav, KeyHint, NavDirection, NavFocus, NavFocusHints, NavStep, Navigation,
+    PowerAction, PowerModalHints, PowerModalState, RailAwareNav, RegionRingNav, RegionStrip,
+    RegionTab, SearchVisibility, SplitAwareNav, StatusPillAction, VerticalDirection, VerticalStep,
 };
 
 use badger_intent::ProposalList;
@@ -201,7 +201,7 @@ pub struct Chrome<'a> {
     rail: RailView,
     power_modal: PowerModalState,
     pill_action: StatusPillAction,
-    app_hint: Option<&'a str>,
+    app_hints: &'a [KeyHint],
 }
 
 impl<'a> Chrome<'a> {
@@ -213,7 +213,7 @@ impl<'a> Chrome<'a> {
         rail: RailView,
         power_modal: PowerModalState,
         pill_action: StatusPillAction,
-        app_hint: Option<&'a str>,
+        app_hints: &'a [KeyHint],
     ) -> Self {
         Self {
             nav_focus,
@@ -221,12 +221,12 @@ impl<'a> Chrome<'a> {
             rail,
             power_modal,
             pill_action,
-            app_hint,
+            app_hints,
         }
     }
 
     /// Secondary constructor defaulting the Status Pill highlight to [`StatusPillAction::initial`]
-    /// and leaving the app-specific bottom-bar hint unset.
+    /// and leaving the app-specific bottom-bar hints empty.
     #[must_use]
     pub const fn new(
         nav_focus: NavFocus,
@@ -240,7 +240,7 @@ impl<'a> Chrome<'a> {
             rail,
             power_modal,
             StatusPillAction::initial(),
-            None,
+            &[],
         )
     }
 
@@ -264,21 +264,21 @@ impl<'a> Chrome<'a> {
             self.rail,
             self.power_modal,
             pill_action,
-            self.app_hint,
+            self.app_hints,
         )
     }
 
-    /// Returns a copy carrying an app-specific shortcut hint rendered in the bottom command bar
+    /// Returns a copy carrying app-specific shortcut hints rendered in the bottom command bar
     /// whenever [`NavFocus::Typing`] is active.
     #[must_use]
-    pub const fn with_app_hint(self, app_hint: Option<&'a str>) -> Self {
+    pub const fn with_app_hints(self, app_hints: &'a [KeyHint]) -> Self {
         Self::from_parts(
             self.nav_focus,
             self.telemetry,
             self.rail,
             self.power_modal,
             self.pill_action,
-            app_hint,
+            app_hints,
         )
     }
 
@@ -312,10 +312,10 @@ impl<'a> Chrome<'a> {
         self.pill_action
     }
 
-    /// Optional focused-app shortcut hint for the bottom command bar.
+    /// Focused-app shortcut hints for the bottom command bar (empty when none are published).
     #[must_use]
-    pub const fn app_hint(self) -> Option<&'a str> {
-        self.app_hint
+    pub const fn app_hints(self) -> &'a [KeyHint] {
+        self.app_hints
     }
 }
 
@@ -1023,19 +1023,7 @@ mod tests {
             closed.command(NavFocus::NavTasks, InputEvent::Escape),
             Some(DesktopCommand::CancelTaskRailPreview)
         );
-        // Modeless Alt+Tab hold-and-release & Alt OS shortcuts work directly from Typing mode.
-        assert_eq!(
-            closed.command(NavFocus::Typing, InputEvent::AltTab),
-            Some(DesktopCommand::AltTabStep(VerticalDirection::Down))
-        );
-        assert_eq!(
-            closed.command(NavFocus::Typing, InputEvent::AltShiftTab),
-            Some(DesktopCommand::AltTabStep(VerticalDirection::Up))
-        );
-        assert_eq!(
-            closed.command(NavFocus::NavTasks, InputEvent::AltRelease),
-            Some(DesktopCommand::AltTabCommit)
-        );
+        // Modeless Alt OS shortcuts work directly from Typing mode.
         assert_eq!(
             closed.command(NavFocus::Typing, InputEvent::AltChar(' ')),
             Some(DesktopCommand::OpenSearch)
@@ -1077,38 +1065,64 @@ mod tests {
                 Some(DesktopCommand::FocusTaskRail)
             );
             assert_eq!(controls.command(focus, InputEvent::AltChar('d')), None);
+            let base = NavFocusHints::new(focus);
+            let content = base.content();
+            assert_eq!(
+                content.regions(),
+                RegionStrip::Visible(RegionTab::for_focus(focus))
+            );
+            assert!(!content.actions().is_empty());
         }
 
-        let app_hint = Some("WRITE  [ESC] NAVI");
-        let in_app = PowerModalHint::new(
-            AppScopedHint::new(
-                NavFocusHint::new(NavFocus::Typing),
-                NavFocus::Typing,
-                app_hint,
+        let app_hints = [
+            KeyHint::new("ESC", "NAVI"),
+            KeyHint::new("ARROWS", "MOVE"),
+            KeyHint::new("B", "BOLD"),
+        ];
+        let in_app_hints = PowerModalHints::new(
+            CappedHints::new(
+                AppScopedHints::new(
+                    NavFocusHints::new(NavFocus::Typing),
+                    NavFocus::Typing,
+                    &app_hints,
+                ),
+                2,
             ),
             PowerModalState::Closed,
         );
-        assert_eq!(in_app.text(), "WRITE  [ESC] NAVI");
+        let in_app = in_app_hints.content();
+        assert_eq!(in_app.regions(), RegionStrip::Visible(Some(RegionTab::App)));
+        assert_eq!(in_app.actions(), &app_hints[..2]);
 
-        let in_status = PowerModalHint::new(
-            AppScopedHint::new(
-                NavFocusHint::new(NavFocus::NavStatus),
+        let in_status_hints = PowerModalHints::new(
+            AppScopedHints::new(
+                NavFocusHints::new(NavFocus::NavStatus),
                 NavFocus::NavStatus,
-                app_hint,
+                &app_hints,
             ),
             PowerModalState::Closed,
         );
-        assert_eq!(in_status.text(), NavFocus::NavStatus.hint_text());
+        let in_status = in_status_hints.content();
+        assert_eq!(
+            in_status.regions(),
+            RegionStrip::Visible(Some(RegionTab::Status))
+        );
+        assert_eq!(
+            in_status.actions(),
+            NavFocusHints::new(NavFocus::NavStatus).content().actions()
+        );
 
-        let power_open = PowerModalHint::new(
-            AppScopedHint::new(
-                NavFocusHint::new(NavFocus::Typing),
+        let power_open_hints = PowerModalHints::new(
+            AppScopedHints::new(
+                NavFocusHints::new(NavFocus::Typing),
                 NavFocus::Typing,
-                app_hint,
+                &app_hints,
             ),
             PowerModalState::Open { selected: 0 },
         );
-        assert!(power_open.text().starts_with("TRUSTED PATH"));
+        let power_open = power_open_hints.content();
+        assert_eq!(power_open.regions(), RegionStrip::Hidden);
+        assert_eq!(power_open.actions()[0], KeyHint::new("W/S", "PICK"));
     }
 
     #[test]
