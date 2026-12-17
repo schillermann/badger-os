@@ -167,6 +167,8 @@ static DESKTOP_FB: OnceDmaSlot<DesktopFramebuffer> = OnceDmaSlot::new(DesktopFra
 static VIRTIO_GPU_MEM: OnceDmaSlot<VirtioGpuMemory> = OnceDmaSlot::new(VirtioGpuMemory::new());
 static VIRTIO_INPUT_MEM: OnceDmaSlot<VirtioInputMemory> =
     OnceDmaSlot::new(VirtioInputMemory::new());
+static LIVE_APP_HOST: OnceDmaSlot<LocalAppHost> = OnceDmaSlot::new(LocalAppHost::standard());
+static VERIFY_APP_HOST: OnceDmaSlot<LocalAppHost> = OnceDmaSlot::new(LocalAppHost::standard());
 
 type LiveGpu = AuditedDisplay<
     CountedDisplay<
@@ -1212,9 +1214,9 @@ impl UiTreeSource for AccessibilitySettingsUi {
     }
 }
 
-/// Compact bare-metal text editor session hosted inside [`LocalAppHost`] without bloating the
-/// per-slot [`LocalApp`] enum on the AArch64 kernel stack.
-type BareMetalTextSession = EditorSession<ClampedLens<ProseLens>, NullDiagnostics, 512, 2>;
+/// Full bare-metal text editor session hosted in `.bss`-backed [`LocalAppHost`] (zero kernel
+/// stack cost regardless of `MAX_SLOTS`).
+type BareMetalTextSession = EditorSession<ClampedLens<ProseLens>, NullDiagnostics, 1024, 8>;
 
 /// One isolated app instance hosted in [`LocalAppHost`].
 #[derive(Clone, Copy)]
@@ -1222,7 +1224,7 @@ type BareMetalTextSession = EditorSession<ClampedLens<ProseLens>, NullDiagnostic
 enum LocalApp {
     Settings,
     Calculator(CalcSession<BudgetedEvaluator<ParsedEvaluator>, 4>),
-    Text,
+    Text(BareMetalTextSession),
 }
 
 /// Fixed-capacity slot binding one [`TaskId`] to its isolated [`LocalApp`] instance.
@@ -1239,50 +1241,33 @@ impl AppSlot {
     }
 }
 
-/// Dedicated slot for the active bare-metal [`BareMetalTextSession`] (kept outside [`LocalApp`]
-/// so `MAX_SLOTS` app entries never multiply the text buffer on the AArch64 kernel stack).
-#[derive(Clone, Copy)]
-struct TextAppSlot {
-    task_id: TaskId,
-    session: BareMetalTextSession,
-}
-
-impl TextAppSlot {
-    const fn new(task_id: TaskId, session: BareMetalTextSession) -> Self {
-        Self { task_id, session }
-    }
-}
-
 /// Replaceable in-process [`AppHost`] isolating one [`LocalApp`] instance per [`TaskId`].
 ///
-/// Always wrapped in [`VerifiedAppHost`] inside [`DesktopSession`] so every published [`UiTree`]
-/// traverses the ADR-001 frozen-page + budget + capability gate. When `EL0` app processes arrive
-/// via `ChannelCap`, this struct is deleted and replaced by an `El0AppHost` without touching
-/// [`DesktopSession`] or the compositor.
+/// Backed by a `.bss` [`OnceDmaSlot`] (zero kernel stack footprint) and always wrapped in
+/// [`VerifiedAppHost`] so every published [`UiTree`] traverses the ADR-001 frozen-page, budget,
+/// and capability gate. When `EL0` app processes arrive via `ChannelCap`, this struct is deleted
+/// and replaced by an `El0AppHost` without touching [`DesktopSession`] or the compositor.
 #[derive(Clone, Copy)]
 struct LocalAppHost<const MAX_SLOTS: usize = 8> {
     settings: SettingsState,
     slots: [Option<AppSlot>; MAX_SLOTS],
-    text_slot: Option<TextAppSlot>,
 }
 
 impl<const MAX_SLOTS: usize> LocalAppHost<MAX_SLOTS> {
     /// Code-free primary constructor.
-    const fn new(
-        settings: SettingsState,
-        slots: [Option<AppSlot>; MAX_SLOTS],
-        text_slot: Option<TextAppSlot>,
-    ) -> Self {
-        Self {
-            settings,
-            slots,
-            text_slot,
-        }
+    const fn new(settings: SettingsState, slots: [Option<AppSlot>; MAX_SLOTS]) -> Self {
+        Self { settings, slots }
     }
 
     /// Secondary constructor initializing standard visual preferences and empty app slots.
     const fn standard() -> Self {
-        Self::new(SettingsState::standard(), [None; MAX_SLOTS], None)
+        Self::new(SettingsState::standard(), [None; MAX_SLOTS])
+    }
+
+    /// Deterministically clears every hosted app slot and resets settings (residue-free logout).
+    fn reset(&mut self) {
+        self.settings = SettingsState::standard();
+        self.slots.fill(None);
     }
 
     const fn settings(&self) -> SettingsState {
@@ -1317,16 +1302,14 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<MAX_SLOTS> {
                 BudgetedEvaluator::new(ParsedEvaluator::new(), 1024),
             )),
             TaskKind::Note => {
-                let buf = TextBuffer::<512>::parse(seed).unwrap_or_else(|_| TextBuffer::empty());
-                let session = EditorSession::new(
+                let buf = TextBuffer::<1024>::parse(seed).unwrap_or_else(|_| TextBuffer::empty());
+                LocalApp::Text(EditorSession::new(
                     buf,
                     ViewState::initial(DocumentKind::Prose),
                     ClampedLens::new(ProseLens::new()),
                     NullDiagnostics::new(),
                     DiagnosticList::empty(),
-                );
-                self.text_slot = Some(TextAppSlot::new(task_id, session));
-                LocalApp::Text
+                ))
             }
             _ => return,
         };
@@ -1345,32 +1328,9 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<MAX_SLOTS> {
                 *slot = None;
             }
         }
-        if self.text_slot.is_some_and(|s| s.task_id == task_id) {
-            self.text_slot = None;
-        }
     }
 
     fn deliver(&mut self, task_id: TaskId, input: AppInput) -> bool {
-        if let Some(text_slot) = self.text_slot.as_mut().filter(|s| s.task_id == task_id) {
-            let text_key = match input {
-                AppInput::Char(ch) => TextKey::Char(ch),
-                AppInput::Backspace => TextKey::Backspace,
-                AppInput::Enter => TextKey::Enter,
-                AppInput::Escape => TextKey::Escape,
-                AppInput::ArrowUp => TextKey::Up,
-                AppInput::ArrowDown => TextKey::Down,
-                AppInput::ArrowLeft => TextKey::Left,
-                AppInput::ArrowRight => TextKey::Right,
-                AppInput::Action(_) => return false,
-            };
-            if let Some(action) =
-                DualModeKeymap::new().translate(text_slot.session.mode(), text_key)
-            {
-                let _ = text_slot.session.apply(action);
-                return true;
-            }
-            return false;
-        }
         let Some(slot) = self.find_slot_mut(task_id) else {
             return false;
         };
@@ -1393,35 +1353,56 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<MAX_SLOTS> {
                 | AppInput::ArrowLeft
                 | AppInput::ArrowRight => false,
             },
-            LocalApp::Text | LocalApp::Settings => false,
+            LocalApp::Text(session) => {
+                let text_key = match input {
+                    AppInput::Char(ch) => TextKey::Char(ch),
+                    AppInput::Backspace => TextKey::Backspace,
+                    AppInput::Enter => TextKey::Enter,
+                    AppInput::Escape => TextKey::Escape,
+                    AppInput::ArrowUp => TextKey::Up,
+                    AppInput::ArrowDown => TextKey::Down,
+                    AppInput::ArrowLeft => TextKey::Left,
+                    AppInput::ArrowRight => TextKey::Right,
+                    AppInput::Action(_) => return false,
+                };
+                if let Some(action) = DualModeKeymap::new().translate(session.mode(), text_key) {
+                    let _ = session.apply(action);
+                    true
+                } else {
+                    false
+                }
+            }
+            LocalApp::Settings => false,
         }
     }
 
     fn ui_tree(&self, task_id: TaskId) -> Option<Result<UiTree, UiFault>> {
         let slot = self.find_slot(task_id)?;
-        match slot.app {
+        match &slot.app {
             LocalApp::Settings => Some(AccessibilitySettingsUi::new(self.settings).ui_tree()),
-            LocalApp::Calculator(mut calc) => Some(calc.ui_tree()),
-            LocalApp::Text => {
-                let text_slot = self.text_slot.filter(|s| s.task_id == task_id)?;
-                Some(
-                    ModeHudUi::new(
-                        TextViewportUi::new(&text_slot.session, DEFAULT_VIEWPORT_LINES),
-                        text_slot.session.hud(),
-                    )
-                    .ui_tree(),
-                )
+            LocalApp::Calculator(calc) => {
+                let mut copy = *calc;
+                Some(copy.ui_tree())
             }
+            LocalApp::Text(session) => Some(
+                ModeHudUi::new(
+                    TextViewportUi::new(session, DEFAULT_VIEWPORT_LINES),
+                    session.hud(),
+                )
+                .ui_tree(),
+            ),
         }
     }
 }
 
+/// ADR-001 verified handle borrowing the `.bss`-resident [`LocalAppHost`] (zero stack copies).
+type HostedApps<'a> = VerifiedAppHost<&'a mut LocalAppHost>;
+
 /// Hardware-blind desktop session combining unmodified `badger-workspace`, `badger-intent`,
-/// `badger-compositor`, and an ADR-001 [`VerifiedAppHost`] under Badger OS's uniform
-/// `1× CapsLock` + `WASD` navigation model (strictly 5 cohesive attributes).
+/// and `badger-compositor` under Badger OS's uniform navigation model (strictly 4 cohesive
+/// attributes; app host storage lives in `.bss` via [`HostedApps`]).
 struct DesktopSession {
     workspace: Workspace,
-    apps: VerifiedAppHost<LocalAppHost>,
     nav: NavCursor,
     intent: IntentSurface,
     power: PowerModal,
@@ -1431,14 +1412,12 @@ impl DesktopSession {
     /// Code-free primary constructor.
     const fn new(
         workspace: Workspace,
-        apps: VerifiedAppHost<LocalAppHost>,
         nav: NavCursor,
         intent: IntentSurface,
         power: PowerModal,
     ) -> Self {
         Self {
             workspace,
-            apps,
             nav,
             intent,
             power,
@@ -1472,7 +1451,6 @@ impl DesktopSession {
         let rail_peek = RailPeek::seeded(&workspace, DEFAULT_RAIL_PEEK_MS);
         Self::new(
             workspace,
-            VerifiedAppHost::declarative_default(LocalAppHost::standard()),
             NavCursor::new(focus, 0, rail_peek),
             IntentSurface::new(
                 StickyIntentLookup::new(InlineAnswerLookup::new(
@@ -1494,10 +1472,6 @@ impl DesktopSession {
         self.nav.observe_peek(&self.workspace, now_ms)
     }
 
-    const fn visual(&self) -> VisualPreferences {
-        self.apps.inner().settings().visual()
-    }
-
     fn is_settings_focused(&self) -> bool {
         self.workspace
             .focused_id()
@@ -1513,13 +1487,18 @@ impl DesktopSession {
         }
     }
 
-    fn handle_app_input(&mut self, event: InputEvent, metrics: &DesktopLayoutMetrics) -> bool {
+    fn handle_app_input(
+        &mut self,
+        event: InputEvent,
+        metrics: &DesktopLayoutMetrics,
+        apps: &mut HostedApps<'_>,
+    ) -> bool {
         if self.effective_search().is_open() || self.power.state().is_open() {
             return false;
         }
         match event {
             InputEvent::PointerClick { x, y } => {
-                let scale = self.visual().text_scale();
+                let scale = apps.inner().settings().visual().text_scale();
                 for task_id in self.visible_stage_ids().into_iter().flatten() {
                     let Some(body) = CardBody::for_task(&self.workspace, metrics, scale, task_id)
                     else {
@@ -1528,7 +1507,7 @@ impl DesktopSession {
                     if !body.contains(x, y) {
                         continue;
                     }
-                    let Some(Ok(tree)) = self.apps.ui_tree(task_id) else {
+                    let Some(Ok(tree)) = apps.ui_tree(task_id) else {
                         continue;
                     };
                     let rects = ResponsiveSplitLayout::new(
@@ -1541,7 +1520,7 @@ impl DesktopSession {
                     for (i, element) in tree.elements().enumerate() {
                         if let UiNode::Action { action, .. } = element.node() {
                             if rects.get(i).is_some_and(|r| r.contains(x, y)) {
-                                return self.apps.deliver(task_id, AppInput::Action(action));
+                                return apps.deliver(task_id, AppInput::Action(action));
                             }
                         }
                     }
@@ -1553,21 +1532,21 @@ impl DesktopSession {
             {
                 self.workspace
                     .focused_id()
-                    .is_some_and(|id| self.apps.deliver(id, AppInput::Char(ch)))
+                    .is_some_and(|id| apps.deliver(id, AppInput::Char(ch)))
             }
             InputEvent::Backspace
                 if self.nav.focus() == NavFocus::Typing && !self.effective_search().is_open() =>
             {
                 self.workspace
                     .focused_id()
-                    .is_some_and(|id| self.apps.deliver(id, AppInput::Backspace))
+                    .is_some_and(|id| apps.deliver(id, AppInput::Backspace))
             }
             InputEvent::Enter
                 if self.nav.focus() == NavFocus::Typing && !self.effective_search().is_open() =>
             {
                 self.workspace
                     .focused_id()
-                    .is_some_and(|id| self.apps.deliver(id, AppInput::Enter))
+                    .is_some_and(|id| apps.deliver(id, AppInput::Enter))
             }
             InputEvent::Escape
                 if self.nav.focus() == NavFocus::Typing
@@ -1576,35 +1555,35 @@ impl DesktopSession {
             {
                 self.workspace
                     .focused_id()
-                    .is_some_and(|id| self.apps.deliver(id, AppInput::Escape))
+                    .is_some_and(|id| apps.deliver(id, AppInput::Escape))
             }
             InputEvent::ArrowUp
                 if self.nav.focus() == NavFocus::Typing && !self.effective_search().is_open() =>
             {
                 self.workspace
                     .focused_id()
-                    .is_some_and(|id| self.apps.deliver(id, AppInput::ArrowUp))
+                    .is_some_and(|id| apps.deliver(id, AppInput::ArrowUp))
             }
             InputEvent::ArrowDown
                 if self.nav.focus() == NavFocus::Typing && !self.effective_search().is_open() =>
             {
                 self.workspace
                     .focused_id()
-                    .is_some_and(|id| self.apps.deliver(id, AppInput::ArrowDown))
+                    .is_some_and(|id| apps.deliver(id, AppInput::ArrowDown))
             }
             InputEvent::ArrowLeft
                 if self.nav.focus() == NavFocus::Typing && !self.effective_search().is_open() =>
             {
                 self.workspace
                     .focused_id()
-                    .is_some_and(|id| self.apps.deliver(id, AppInput::ArrowLeft))
+                    .is_some_and(|id| apps.deliver(id, AppInput::ArrowLeft))
             }
             InputEvent::ArrowRight
                 if self.nav.focus() == NavFocus::Typing && !self.effective_search().is_open() =>
             {
                 self.workspace
                     .focused_id()
-                    .is_some_and(|id| self.apps.deliver(id, AppInput::ArrowRight))
+                    .is_some_and(|id| apps.deliver(id, AppInput::ArrowRight))
             }
             _ => false,
         }
@@ -1629,10 +1608,15 @@ impl DesktopSession {
         self.workspace.layout()
     }
 
-    fn apply(&mut self, event: InputEvent, geometry: DisplayGeometry) -> DesktopOutcome {
+    fn apply(
+        &mut self,
+        event: InputEvent,
+        geometry: DisplayGeometry,
+        apps: &mut HostedApps<'_>,
+    ) -> DesktopOutcome {
         let metrics =
             DesktopLayoutMetrics::compute(geometry.width(), geometry.height(), &self.workspace);
-        if self.handle_app_input(event, &metrics) {
+        if self.handle_app_input(event, &metrics, apps) {
             return DesktopOutcome::Changed;
         }
         let search = self.effective_search();
@@ -1651,10 +1635,10 @@ impl DesktopSession {
         let Some(command) = controls.command(self.nav.focus(), event) else {
             return DesktopOutcome::Unchanged;
         };
-        self.execute(command)
+        self.execute(command, apps)
     }
 
-    fn execute(&mut self, command: DesktopCommand) -> DesktopOutcome {
+    fn execute(&mut self, command: DesktopCommand, apps: &mut HostedApps<'_>) -> DesktopOutcome {
         match command {
             DesktopCommand::ToggleNavMode => DesktopOutcome::Unchanged,
             DesktopCommand::StepRegion(direction) => {
@@ -1674,10 +1658,10 @@ impl DesktopSession {
                 DesktopOutcome::from_changed(self.cancel_task_rail_preview())
             }
             DesktopCommand::ClosePickedTask => {
-                DesktopOutcome::from_changed(self.close_task_at(self.nav.rail_selected()))
+                DesktopOutcome::from_changed(self.close_task_at(self.nav.rail_selected(), apps))
             }
             DesktopCommand::CloseFocusedTask => {
-                DesktopOutcome::from_changed(self.close_focused_task())
+                DesktopOutcome::from_changed(self.close_focused_task(apps))
             }
             DesktopCommand::StepProposal(direction) => {
                 DesktopOutcome::from_changed(self.intent.step_selection(&self.workspace, direction))
@@ -1694,10 +1678,10 @@ impl DesktopSession {
             DesktopCommand::BackspaceSearch => DesktopOutcome::from_changed(self.intent.pop()),
             DesktopCommand::ConfirmSearch => {
                 let before_focused = self.workspace.focused_id();
-                let mut visual = self.visual();
+                let mut visual = apps.inner().settings().visual();
                 self.intent.confirm(&mut self.workspace, &mut visual);
-                let next_settings = self.apps.inner().settings().with_visual(visual);
-                self.apps.inner_mut().set_settings(next_settings);
+                let next_settings = apps.inner().settings().with_visual(visual);
+                apps.inner_mut().set_settings(next_settings);
                 if let Some(task) = self
                     .workspace
                     .focused_id()
@@ -1713,7 +1697,7 @@ impl DesktopSession {
                     let mut seed = [0u8; 64];
                     seed[..end].copy_from_slice(&detail.as_bytes()[..end]);
                     let seed_str = core::str::from_utf8(&seed[..end]).unwrap_or("");
-                    self.apps.spawn(id, kind, seed_str);
+                    apps.spawn(id, kind, seed_str);
                 }
                 self.nav.sync_rail(&self.workspace);
                 self.nav.set_focus(NavFocus::Typing);
@@ -1787,31 +1771,35 @@ impl DesktopSession {
                 self.intent.set_visibility(SearchVisibility::Closed);
                 DesktopOutcome::Changed
             }
-            DesktopCommand::OpenSettings => DesktopOutcome::from_changed(self.open_settings_app()),
+            DesktopCommand::OpenSettings => {
+                DesktopOutcome::from_changed(self.open_settings_app(apps))
+            }
             DesktopCommand::StepSettings => {
-                let next = self.apps.inner().settings().step();
-                self.apps.inner_mut().set_settings(next);
+                let next = apps.inner().settings().step();
+                apps.inner_mut().set_settings(next);
                 DesktopOutcome::Changed
             }
             DesktopCommand::ToggleSelectedSetting => {
-                let next = self.apps.inner().settings().toggle_selected();
-                self.apps.inner_mut().set_settings(next);
+                let next = apps.inner().settings().toggle_selected();
+                apps.inner_mut().set_settings(next);
                 DesktopOutcome::Changed
             }
             DesktopCommand::CycleTheme => {
-                let next = self.apps.inner().settings().cycle_theme();
-                self.apps.inner_mut().set_settings(next);
+                let next = apps.inner().settings().cycle_theme();
+                apps.inner_mut().set_settings(next);
                 DesktopOutcome::Changed
             }
             DesktopCommand::CycleTextScale => {
-                let next = self.apps.inner().settings().cycle_text_scale();
-                self.apps.inner_mut().set_settings(next);
+                let next = apps.inner().settings().cycle_text_scale();
+                apps.inner_mut().set_settings(next);
                 DesktopOutcome::Changed
             }
             DesktopCommand::StepStatusPill(direction) => {
                 DesktopOutcome::from_changed(self.nav.step_pill(direction))
             }
-            DesktopCommand::ConfirmStatusPill => self.execute(self.nav.pill_action().command()),
+            DesktopCommand::ConfirmStatusPill => {
+                self.execute(self.nav.pill_action().command(), apps)
+            }
             DesktopCommand::OpenPowerModal => {
                 self.intent.set_visibility(SearchVisibility::Closed);
                 DesktopOutcome::from_changed(self.power.open())
@@ -1823,12 +1811,12 @@ impl DesktopSession {
                 let Some(action) = self.power.confirm() else {
                     return DesktopOutcome::Unchanged;
                 };
-                self.resolve_power_action(action)
+                self.resolve_power_action(action, apps)
             }
             DesktopCommand::DismissPowerModal => DesktopOutcome::from_changed(self.power.dismiss()),
             DesktopCommand::SelectPowerAction(action) => {
                 self.power.close();
-                self.resolve_power_action(action)
+                self.resolve_power_action(action, apps)
             }
             DesktopCommand::ResizeFocused { dw, dh } => {
                 DesktopOutcome::from_changed(self.workspace.resize_focused(dw, dh))
@@ -1836,12 +1824,16 @@ impl DesktopSession {
         }
     }
 
-    fn resolve_power_action(&mut self, action: PowerAction) -> DesktopOutcome {
+    fn resolve_power_action(
+        &mut self,
+        action: PowerAction,
+        apps: &mut HostedApps<'_>,
+    ) -> DesktopOutcome {
         match action {
             PowerAction::Cancel => DesktopOutcome::Changed,
             PowerAction::LogOut => {
                 while let Some(closed) = self.workspace.close_focused() {
-                    self.apps.despawn(closed);
+                    apps.despawn(closed);
                 }
                 DesktopOutcome::LogOut
             }
@@ -1850,7 +1842,7 @@ impl DesktopSession {
         }
     }
 
-    fn open_settings_app(&mut self) -> bool {
+    fn open_settings_app(&mut self, apps: &mut HostedApps<'_>) -> bool {
         let existing = self
             .workspace
             .tasks()
@@ -1866,7 +1858,7 @@ impl DesktopSession {
                 true,
             ) {
                 Ok(id) => {
-                    self.apps.spawn(id, TaskKind::Settings, "");
+                    apps.spawn(id, TaskKind::Settings, "");
                     true
                 }
                 Err(_) => false,
@@ -2151,7 +2143,7 @@ impl DesktopSession {
         }
     }
 
-    fn close_task_at(&mut self, idx: usize) -> bool {
+    fn close_task_at(&mut self, idx: usize, apps: &mut HostedApps<'_>) -> bool {
         let target = self.workspace.tasks().nth(idx).map(|t| t.id());
         let Some(id) = target else {
             return false;
@@ -2162,7 +2154,7 @@ impl DesktopSession {
         if self.nav.rail_preview_task_id() == Some(id) {
             self.nav.clear_rail_preview();
         }
-        self.apps.despawn(id);
+        apps.despawn(id);
         let remaining = self.workspace.tasks().count();
         if remaining == 0 {
             self.nav.set_rail_selected(0);
@@ -2173,10 +2165,10 @@ impl DesktopSession {
         true
     }
 
-    fn close_focused_task(&mut self) -> bool {
+    fn close_focused_task(&mut self, apps: &mut HostedApps<'_>) -> bool {
         match self.workspace.close_focused() {
             Some(closed) => {
-                self.apps.despawn(closed);
+                apps.despawn(closed);
                 self.nav.sync_rail(&self.workspace);
                 if self.workspace.focused_id().is_none() {
                     self.nav.set_focus(NavFocus::Typing);
@@ -2186,17 +2178,20 @@ impl DesktopSession {
             None => false,
         }
     }
-}
 
-impl RenderableFrame for DesktopSession {
     #[inline(never)]
-    fn render_into(&self, fb: &mut DesktopFramebuffer, geometry: DisplayGeometry) -> Option<Rect> {
+    fn render_into_with_apps(
+        &self,
+        fb: &mut DesktopFramebuffer,
+        geometry: DisplayGeometry,
+        apps: &HostedApps<'_>,
+    ) -> Option<Rect> {
         let telemetry = StatusTelemetry::new("10:00", "WED 09 DEC", true, 100);
         let visible_ids = self.visible_stage_ids();
         let primary_outcome =
-            visible_ids[0].and_then(|id| self.apps.ui_tree(id).map(|outcome| (id, outcome)));
+            visible_ids[0].and_then(|id| apps.ui_tree(id).map(|outcome| (id, outcome)));
         let secondary_outcome =
-            visible_ids[1].and_then(|id| self.apps.ui_tree(id).map(|outcome| (id, outcome)));
+            visible_ids[1].and_then(|id| apps.ui_tree(id).map(|outcome| (id, outcome)));
         let primary_frame = primary_outcome
             .as_ref()
             .map(|(task_id, outcome)| UiFrame::from_outcome(*task_id, outcome));
@@ -2211,7 +2206,7 @@ impl RenderableFrame for DesktopSession {
                 self.power.state(),
             )
             .with_pill_action(self.nav.pill_action()),
-            self.visual().resolved_theme(),
+            apps.inner().settings().visual().resolved_theme(),
             primary_frame,
         );
         if let Some((task_id, outcome)) = secondary_outcome.as_ref() {
@@ -2243,23 +2238,27 @@ enum SessionPhase {
 
 /// Encapsulated desktop runtime gating [`DesktopSession`] behind [`SessionPhase`]
 /// (`Active` ↔ `RealmGate`), consuming linear [`UserSession`] tokens via [`SessionAuthority`],
-/// and delegating hardware power transitions to [`MachinePower`] (strictly 4 cohesive attributes).
-struct GatedDesktop<P, A> {
+/// borrowing the `.bss`-backed [`HostedApps`] without stack copies, and delegating hardware power
+/// transitions to [`MachinePower`] (strictly 5 cohesive attributes).
+struct GatedDesktop<'a, P, A> {
     phase: SessionPhase,
+    apps: HostedApps<'a>,
     authority: A,
     power: P,
     account: DesktopAccount,
 }
 
-impl<P, A> GatedDesktop<P, A> {
+impl<'a, P, A> GatedDesktop<'a, P, A> {
     const fn from_parts(
         phase: SessionPhase,
+        apps: HostedApps<'a>,
         authority: A,
         power: P,
         account: DesktopAccount,
     ) -> Self {
         Self {
             phase,
+            apps,
             authority,
             power,
             account,
@@ -2296,15 +2295,17 @@ impl<P, A> GatedDesktop<P, A> {
     }
 }
 
-impl<P: MachinePower, A: SessionAuthority> GatedDesktop<P, A> {
+impl<'a, P: MachinePower, A: SessionAuthority> GatedDesktop<'a, P, A> {
     /// Secondary constructor authenticating `account` through `authority` into a fresh active
-    /// desktop session.
+    /// desktop session backed by the `.bss` `app_host`.
     fn bootstrap_active(
+        app_host: &'a mut LocalAppHost,
         power: P,
         mut authority: A,
         account: DesktopAccount,
         passphrase: &[u8],
     ) -> Self {
+        app_host.reset();
         let user_session = authority
             .login_user(account.user_id, passphrase, account.channel)
             .expect("initial desktop user login");
@@ -2313,6 +2314,7 @@ impl<P: MachinePower, A: SessionAuthority> GatedDesktop<P, A> {
                 user_session,
                 desktop: DesktopSession::seeded(),
             },
+            VerifiedAppHost::declarative_default(app_host),
             authority,
             power,
             account,
@@ -2329,6 +2331,7 @@ impl<P: MachinePower, A: SessionAuthority> GatedDesktop<P, A> {
                     true
                 }
                 GateOutcome::Unlocked(user_session) => {
+                    self.apps.inner_mut().reset();
                     let mut desktop = DesktopSession::seeded_with_focus(NavFocus::Typing);
                     desktop.workspace.set_rail_mode(RailMode::Hidden);
                     self.phase = SessionPhase::Active {
@@ -2338,39 +2341,44 @@ impl<P: MachinePower, A: SessionAuthority> GatedDesktop<P, A> {
                     true
                 }
             },
-            SessionPhase::Active { desktop, .. } => match desktop.apply(event, geometry) {
-                DesktopOutcome::Unchanged => false,
-                DesktopOutcome::Changed => true,
-                DesktopOutcome::Power(transition) => {
-                    let _ = self.power.transition(transition);
-                    true
-                }
-                DesktopOutcome::LogOut => {
-                    let visual = desktop.visual();
-                    let previous = core::mem::replace(
-                        &mut self.phase,
-                        SessionPhase::Locked(RealmGate::ready(self.account, visual)),
-                    );
-                    if let SessionPhase::Active {
-                        user_session,
-                        desktop: _,
-                    } = previous
-                    {
-                        let _ = self.authority.logout_user(user_session);
+            SessionPhase::Active { desktop, .. } => {
+                match desktop.apply(event, geometry, &mut self.apps) {
+                    DesktopOutcome::Unchanged => false,
+                    DesktopOutcome::Changed => true,
+                    DesktopOutcome::Power(transition) => {
+                        let _ = self.power.transition(transition);
+                        true
                     }
-                    true
+                    DesktopOutcome::LogOut => {
+                        let visual = self.apps.inner().settings().visual();
+                        self.apps.inner_mut().reset();
+                        let previous = core::mem::replace(
+                            &mut self.phase,
+                            SessionPhase::Locked(RealmGate::ready(self.account, visual)),
+                        );
+                        if let SessionPhase::Active {
+                            user_session,
+                            desktop: _,
+                        } = previous
+                        {
+                            let _ = self.authority.logout_user(user_session);
+                        }
+                        true
+                    }
                 }
-            },
+            }
         }
     }
 }
 
-impl<P, A> RenderableFrame for GatedDesktop<P, A> {
+impl<P, A> RenderableFrame for GatedDesktop<'_, P, A> {
     #[inline(never)]
     fn render_into(&self, fb: &mut DesktopFramebuffer, geometry: DisplayGeometry) -> Option<Rect> {
         match &self.phase {
             SessionPhase::Locked(gate) => gate.render_into(fb, geometry),
-            SessionPhase::Active { desktop, .. } => desktop.render_into(fb, geometry),
+            SessionPhase::Active { desktop, .. } => {
+                desktop.render_into_with_apps(fb, geometry, &self.apps)
+            }
         }
     }
 }
@@ -2632,6 +2640,7 @@ impl PowerSelfTest {
 
     fn verify(&self, geometry: DisplayGeometry) {
         let mut session = GatedDesktop::bootstrap_active(
+            VERIFY_APP_HOST.take(),
             FakeMachinePower::new(),
             ProvisionedAuthority::new(0xBADC_0FFE_E000_0001).into_authority(),
             DesktopAccount::mario(),
@@ -2793,7 +2802,7 @@ impl PowerSelfTest {
 struct ActiveDesktop<P> {
     presenter: LiveDesktopDisplay,
     input: LiveInput,
-    session: GatedDesktop<P, LiveSessionAuthority>,
+    session: GatedDesktop<'static, P, LiveSessionAuthority>,
     elapsed_ms: u64,
 }
 
@@ -2894,6 +2903,7 @@ impl<P: MachinePower> QemuDesktop<P> {
 
         // 1. Render initial Calm Light desktop and flush dirty rect to live QEMU VirtIO-GPU.
         let mut session = GatedDesktop::bootstrap_active(
+            LIVE_APP_HOST.take(),
             self.power,
             ProvisionedAuthority::new(0xBADC_0FFE_E000_0000).into_authority(),
             DesktopAccount::mario(),

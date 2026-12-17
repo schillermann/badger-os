@@ -60,6 +60,24 @@ pub trait AppHost {
     fn ui_tree(&self, task_id: TaskId) -> Option<Result<UiTree, UiFault>>;
 }
 
+impl<H: AppHost + ?Sized> AppHost for &mut H {
+    fn spawn(&mut self, task_id: TaskId, kind: TaskKind, seed: &str) {
+        (**self).spawn(task_id, kind, seed);
+    }
+
+    fn despawn(&mut self, task_id: TaskId) {
+        (**self).despawn(task_id);
+    }
+
+    fn deliver(&mut self, task_id: TaskId, input: AppInput) -> bool {
+        (**self).deliver(task_id, input)
+    }
+
+    fn ui_tree(&self, task_id: TaskId) -> Option<Result<UiTree, UiFault>> {
+        (**self).ui_tree(task_id)
+    }
+}
+
 /// Deterministic fake [`AppHost`] for unit tests (Elegant Objects style).
 #[derive(Clone, Copy, Debug)]
 pub struct FakeAppHost {
@@ -155,6 +173,12 @@ impl<H> VerifiedAppHost<H> {
     /// Mutably borrows the wrapped host.
     pub fn inner_mut(&mut self) -> &mut H {
         &mut self.origin
+    }
+
+    /// Consumes the decorator and returns the wrapped host.
+    #[must_use]
+    pub fn into_inner(self) -> H {
+        self.origin
     }
 }
 
