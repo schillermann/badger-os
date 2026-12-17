@@ -101,9 +101,16 @@ impl HudState {
             active_diag,
         }
     }
+
+    /// Full-width context-aware shortcut hint for the desktop bottom command bar.
+    #[must_use]
+    pub const fn shortcut_hint(self) -> &'static str {
+        self.mode.shortcut_hint()
+    }
 }
 
-/// Decorator appending a calm one-line status/diagnostic HUD to any [`UiTreeSource`].
+/// Decorator appending a bottom-pinned [`UiNode::StatusBar`] status/diagnostic strip to any
+/// [`UiTreeSource`], visually separated from document text by the compositor.
 ///
 /// When the caret rests on a [`Diagnostic`], the HUD surfaces its message directly in place
 /// without intrusive popups.
@@ -130,7 +137,7 @@ impl<U: UiTreeSource> UiTreeSource for ModeHudUi<U> {
         } else if self.hud.diag_count > 0 {
             let _ = write!(
                 line,
-                "{} Z{} L{}:{} | {} err",
+                "{} | Z{} | Ln {}, Col {} | {} err",
                 self.hud.mode.label(),
                 self.hud.zoom.level(),
                 self.hud.line,
@@ -140,14 +147,37 @@ impl<U: UiTreeSource> UiTreeSource for ModeHudUi<U> {
         } else {
             let _ = write!(
                 line,
-                "{} Z{} L{}:{}",
+                "{} | Z{} | Ln {}, Col {}",
                 self.hud.mode.label(),
                 self.hud.zoom.level(),
                 self.hud.line,
                 self.hud.col,
             );
         }
-        tree.with(0, UiNode::text(line.as_str())?)
+        tree.with(0, UiNode::status_bar(line.as_str())?)
+    }
+}
+
+/// Decorator appending a compact, mode-aware shortcut reference [`UiNode::StatusBar`] row to any
+/// [`UiTreeSource`].
+#[derive(Debug)]
+pub struct ShortcutHudUi<U> {
+    origin: U,
+    mode: EditorMode,
+}
+
+impl<U> ShortcutHudUi<U> {
+    /// Code-free primary constructor wrapping `origin`.
+    #[must_use]
+    pub const fn new(origin: U, mode: EditorMode) -> Self {
+        Self { origin, mode }
+    }
+}
+
+impl<U: UiTreeSource> UiTreeSource for ShortcutHudUi<U> {
+    fn ui_tree(&mut self) -> Result<UiTree, UiFault> {
+        let tree = self.origin.ui_tree()?;
+        tree.with(0, UiNode::status_bar(self.mode.card_shortcut_hint())?)
     }
 }
 
@@ -192,9 +222,10 @@ impl UiTreeSource for TextUi<'_> {
                     ClampedLens::new(ProseLens::new()),
                     NullDiagnostics::new(),
                 );
-                ModeHudUi::new(
-                    TextViewportUi::new(&session, DEFAULT_VIEWPORT_LINES),
-                    session.hud(),
+                let hud = session.hud();
+                ShortcutHudUi::new(
+                    ModeHudUi::new(TextViewportUi::new(&session, DEFAULT_VIEWPORT_LINES), hud),
+                    session.mode(),
                 )
                 .ui_tree()
             }
@@ -205,9 +236,10 @@ impl UiTreeSource for TextUi<'_> {
                     ClampedLens::new(CodeLens::default()),
                     BracketDiagnostics::new(),
                 );
-                ModeHudUi::new(
-                    TextViewportUi::new(&session, DEFAULT_VIEWPORT_LINES),
-                    session.hud(),
+                let hud = session.hud();
+                ShortcutHudUi::new(
+                    ModeHudUi::new(TextViewportUi::new(&session, DEFAULT_VIEWPORT_LINES), hud),
+                    session.mode(),
                 )
                 .ui_tree()
             }

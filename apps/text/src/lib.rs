@@ -53,7 +53,7 @@ pub use structure::{
     BoundedLens, ClampedLens, CodeLens, FakeStructureLens, ProseLens, StructureLens,
     DEFAULT_LENS_WINDOW,
 };
-pub use ui::{HudState, ModeHudUi, TextUi, TextViewportUi, DEFAULT_VIEWPORT_LINES};
+pub use ui::{HudState, ModeHudUi, ShortcutHudUi, TextUi, TextViewportUi, DEFAULT_VIEWPORT_LINES};
 
 #[cfg(test)]
 mod tests {
@@ -271,18 +271,31 @@ mod tests {
         let session = EditorSession::open(buf, DocumentKind::Prose, ProseLens::new(), fake_diags);
 
         let viewport = TextViewportUi::new(&session, DEFAULT_VIEWPORT_LINES);
-        let with_hud = ModeHudUi::new(viewport, session.hud());
+        let hud = session.hud();
+        let with_hud = ShortcutHudUi::new(ModeHudUi::new(viewport, hud), session.mode());
         let mut pipeline = CapabilityGatedUiTree::new(
             BoundedUiTree::new(FrozenUiTree::new(with_hud), UiLimits::default()),
             SurfaceGrant::DeclarativeOnly,
         );
         let tree = pipeline.ui_tree().unwrap();
-        // 3 document lines + 1 HUD line showing the active diagnostic at pos 0
-        assert_eq!(tree.len(), 4);
+        // 3 document lines + 2 bottom-pinned StatusBar rows (active diagnostic + shortcuts)
+        assert_eq!(tree.len(), 5);
         assert_eq!(tree.get(0).unwrap().node().text_str(), "| Title");
         assert_eq!(tree.get(1).unwrap().node().text_str(), "item one");
         assert_eq!(tree.get(2).unwrap().node().text_str(), "Body line");
+        assert!(matches!(
+            tree.get(3).unwrap().node(),
+            badger_compositor::UiNode::StatusBar(_)
+        ));
         assert_eq!(tree.get(3).unwrap().node().text_str(), "! check title");
+        assert!(matches!(
+            tree.get(4).unwrap().node(),
+            badger_compositor::UiNode::StatusBar(_)
+        ));
+        assert!(tree.get(4).unwrap().node().text_str().contains("[Esc]"));
+        assert!(hud.shortcut_hint().contains("[ALT+S]"));
+        assert!(hud.shortcut_hint().contains("[ALT+A]"));
+        assert!(hud.shortcut_hint().contains("[ALT+R]"));
     }
 
     #[test]
@@ -356,7 +369,15 @@ mod tests {
             SurfaceGrant::DeclarativeOnly,
         );
         let prose_tree = prose.ui_tree().unwrap();
-        assert_eq!(prose_tree.len(), 3); // Heading + List + HUD
+        assert_eq!(prose_tree.len(), 4); // Heading + List + StatusBar + ShortcutBar
+        assert!(matches!(
+            prose_tree.get(2).unwrap().node(),
+            badger_compositor::UiNode::StatusBar(_)
+        ));
+        assert!(matches!(
+            prose_tree.get(3).unwrap().node(),
+            badger_compositor::UiNode::StatusBar(_)
+        ));
 
         let mut code = CapabilityGatedUiTree::new(
             BoundedUiTree::new(
@@ -366,8 +387,8 @@ mod tests {
             SurfaceGrant::DeclarativeOnly,
         );
         let code_tree = code.ui_tree().unwrap();
-        // 2 code lines + 1 HUD reporting the bracket diagnostic count
-        assert_eq!(code_tree.len(), 3);
+        // 2 code lines + StatusBar reporting diagnostic count + ShortcutBar
+        assert_eq!(code_tree.len(), 4);
         assert!(code_tree.get(2).unwrap().node().text_str().contains("err"));
     }
 

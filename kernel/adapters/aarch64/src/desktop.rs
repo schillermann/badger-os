@@ -37,7 +37,7 @@ use badger_privacy::{
 use badger_storage::{QuotaLimit, RealmId};
 use badger_text::{
     ClampedLens, DiagnosticList, DocumentKind, DualModeKeymap, EditorSession, Keymap, ModeHudUi,
-    NullDiagnostics, ProseLens, TextBuffer, TextKey, TextViewportUi, ViewState,
+    NullDiagnostics, ProseLens, ShortcutHudUi, TextBuffer, TextKey, TextViewportUi, ViewState,
     DEFAULT_VIEWPORT_LINES,
 };
 use badger_virtio::{LinearOffsetMap, VirtioDeviceKind, VirtioMmioTransport};
@@ -1384,13 +1384,23 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<MAX_SLOTS> {
                 let mut copy = *calc;
                 Some(copy.ui_tree())
             }
-            LocalApp::Text(session) => Some(
-                ModeHudUi::new(
-                    TextViewportUi::new(session, DEFAULT_VIEWPORT_LINES),
-                    session.hud(),
+            LocalApp::Text(session) => {
+                let hud = session.hud();
+                Some(
+                    ShortcutHudUi::new(
+                        ModeHudUi::new(TextViewportUi::new(session, DEFAULT_VIEWPORT_LINES), hud),
+                        session.mode(),
+                    )
+                    .ui_tree(),
                 )
-                .ui_tree(),
-            ),
+            }
+        }
+    }
+
+    fn command_hint(&self, task_id: TaskId) -> Option<&'static str> {
+        match &self.find_slot(task_id)?.app {
+            LocalApp::Text(session) => Some(session.mode().shortcut_hint()),
+            LocalApp::Calculator(_) | LocalApp::Settings => None,
         }
     }
 }
@@ -1760,7 +1770,7 @@ impl DesktopSession {
                     return DesktopOutcome::from_changed(self.commit_split_picker(None));
                 }
                 self.nav.clear_rail_preview();
-                self.nav.set_focus(NavFocus::NavApp);
+                self.nav.set_focus(NavFocus::Typing);
                 self.intent.set_visibility(SearchVisibility::Closed);
                 DesktopOutcome::Changed
             }
@@ -2195,6 +2205,10 @@ impl DesktopSession {
         let primary_frame = primary_outcome
             .as_ref()
             .map(|(task_id, outcome)| UiFrame::from_outcome(*task_id, outcome));
+        let app_hint = self
+            .workspace
+            .focused_id()
+            .and_then(|id| apps.command_hint(id));
         let mut scene = DesktopScene::new(
             &self.workspace,
             self.intent
@@ -2205,7 +2219,8 @@ impl DesktopSession {
                 self.nav.view_state(),
                 self.power.state(),
             )
-            .with_pill_action(self.nav.pill_action()),
+            .with_pill_action(self.nav.pill_action())
+            .with_app_hint(app_hint),
             apps.inner().settings().visual().resolved_theme(),
             primary_frame,
         );

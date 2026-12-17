@@ -46,19 +46,20 @@ pub use layer::{
     StatusRailLayer, UiTreeLayer, WorkspaceCardsLayer,
 };
 pub use scene::{
-    AbsentControls, AbsentGateControls, AppControls, Chrome, ClampedListNav, CyclicListNav,
-    DesktopCommand, DesktopControls, DesktopKeyControls, DesktopLayoutMetrics, DesktopScene,
+    AbsentControls, AbsentGateControls, AltShortcutControls, AppControls, AppScopedHint, Chrome,
+    ClampedListNav, CommandHint, CyclicListNav, DesktopCommand, DesktopControls,
+    DesktopKeyControls, DesktopLayoutMetrics, DesktopScene, DirectRegionControls,
     FullscreenAwareNav, GateChrome, GateControls, GateFocus, GateGeometry, GateKeyControls,
     GatePassphraseControls, GatePointerControls, GatePowerMenuControls, GatePowerMenuState,
     GatePowerOption, GateRegionControls, GateTriggerControls, GlobalNavControls, HitRegion,
     InputEvent, IntentOverlay, LeftFlushedSearchTopBar, LeftFlushedStatusTopBar, NavDirection,
-    NavFocus, NavStep, Navigation, OverlayGeometry, PillGeometry, PointerControls, PowerAction,
-    PowerModalControls, PowerModalState, RailAwareNav, RailPeek, RailView, RealmGateCommand,
-    RealmGateScene, RealmGateStatus, RegionRingNav, ResizeControls, ResponsiveTopBar,
-    SearchControls, SearchVisibility, SettingsControls, SizedStageLayout, SlotStageLayout,
-    SplitAwareNav, StackedTopBar, StageCardLayout, StageGeometry, StatusPillAction,
-    StatusPillControls, StatusTelemetry, TaskRailControls, TopBarGeometry, TopBarLayout, UiFrame,
-    VerticalDirection, VerticalStep, DEFAULT_RAIL_PEEK_MS, RESIZE_GRIP_SIZE,
+    NavFocus, NavFocusHint, NavStep, Navigation, OverlayGeometry, PillGeometry, PointerControls,
+    PowerAction, PowerModalControls, PowerModalHint, PowerModalState, RailAwareNav, RailPeek,
+    RailView, RealmGateCommand, RealmGateScene, RealmGateStatus, RegionRingNav, ResizeControls,
+    ResponsiveTopBar, SearchControls, SearchVisibility, SettingsControls, SizedStageLayout,
+    SlotStageLayout, SplitAwareNav, StackedTopBar, StageCardLayout, StageGeometry,
+    StatusPillAction, StatusPillControls, StatusTelemetry, TaskRailControls, TopBarGeometry,
+    TopBarLayout, UiFrame, VerticalDirection, VerticalStep, DEFAULT_RAIL_PEEK_MS, RESIZE_GRIP_SIZE,
 };
 pub use shape::{
     AntiAliased, Capsule, Difference, Disc, Intersection, Ring, Rotated45, RoundedRectShape, Shape,
@@ -72,7 +73,7 @@ pub use theme::{DesktopTheme, TextScale, ThemeMode, VisualPreferences};
 pub use ui::{
     AuditedUiTree, BoundedUiTree, CapabilityGatedUiTree, FakeMediaSurface, FakeUiTreeSource,
     FrozenUiPage, FrozenUiTree, HeadedUiTree, MediaSurfaceSource, ResponsiveSplitLayout, RingUiLog,
-    SurfaceGrant, UiAuditEvent, UiAuditSink, UiElement, UiFault, UiGeometry, UiLayout, UiLimits,
-    UiNode, UiRects, UiText, UiTree, UiTreeSource, WireUiTreeSource, MAX_UI_DEPTH, MAX_UI_NODES,
-    MAX_UI_TEXT_BYTES, MAX_UI_WIRE_BYTES, UI_TREE_FORMAT_VERSION,
+    StatusBarLayout, SurfaceGrant, UiAuditEvent, UiAuditSink, UiElement, UiFault, UiGeometry,
+    UiLayout, UiLimits, UiNode, UiRects, UiText, UiTree, UiTreeSource, WireUiTreeSource,
+    MAX_UI_DEPTH, MAX_UI_NODES, MAX_UI_TEXT_BYTES, MAX_UI_WIRE_BYTES, UI_TREE_FORMAT_VERSION,
 };

@@ -11,8 +11,8 @@ use crate::scene::{DesktopLayoutMetrics, DesktopScene, NavFocus, RESIZE_GRIP_SIZ
 use crate::surface::{ClippedFramebuffer, Color, Drawable, Framebuffer, Rect};
 use crate::theme::DesktopTheme;
 use crate::ui::{
-    MediaSurfaceSource, ResponsiveSplitLayout, UiFault, UiGeometry, UiLayout, UiNode, UiTree,
-    UI_BODY_PADDING, UI_TABLE_ROW_HEIGHT,
+    MediaSurfaceSource, ResponsiveSplitLayout, StatusBarLayout, UiFault, UiGeometry, UiLayout,
+    UiNode, UiTree, UI_BODY_PADDING, UI_TABLE_ROW_HEIGHT,
 };
 
 /// Height of the compositor-owned card header (title chrome).
@@ -449,20 +449,95 @@ impl<'a> UiTreeCanvas<'a> {
     }
 }
 
+/// Immutable [`Drawable`] painting one bottom-pinned [`UiNode::StatusBar`] chrome strip so app
+/// status and shortcuts never blend into document text.
+#[derive(Clone, Copy)]
+struct StatusBarStrip<'a> {
+    rect: Rect,
+    text: &'a str,
+    theme: DesktopTheme,
+}
+
+impl<'a> StatusBarStrip<'a> {
+    const fn new(rect: Rect, text: &'a str, theme: DesktopTheme) -> Self {
+        Self { rect, text, theme }
+    }
+}
+
+impl Drawable for StatusBarStrip<'_> {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        let mut clipped = ClippedFramebuffer::new(fb, self.rect);
+        clipped.fill_rect(self.rect, self.theme.card_chrome_bg);
+        let scale = self.theme.text_scale.glyph_scale();
+        let text_h = crate::font::GLYPH_HEIGHT.saturating_mul(scale);
+        let text_y = self
+            .rect
+            .y()
+            .saturating_add(self.rect.height().saturating_sub(text_h) / 2);
+        let ink = if self.text.starts_with("! ") {
+            self.theme.accent
+        } else {
+            self.theme.text_muted
+        };
+        BitmapFont::new().draw_text(
+            &mut clipped,
+            self.rect.x().saturating_add(UI_BODY_PADDING),
+            text_y,
+            self.text,
+            ink,
+            scale,
+        );
+    }
+}
+
+/// [`Drawable`] decorator painting a crisp 1px top separator rule along `rect` after `origin`.
+#[derive(Clone, Copy)]
+struct TopRuled<D> {
+    origin: D,
+    rect: Rect,
+    color: Color,
+}
+
+impl<D> TopRuled<D> {
+    const fn new(origin: D, rect: Rect, color: Color) -> Self {
+        Self {
+            origin,
+            rect,
+            color,
+        }
+    }
+}
+
+impl<D: Drawable> Drawable for TopRuled<D> {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        self.origin.draw(fb);
+        if !self.rect.is_empty() {
+            fb.fill_rect(
+                Rect::new(self.rect.x(), self.rect.y(), self.rect.width(), 1),
+                self.color,
+            );
+        }
+    }
+}
+
 impl Drawable for UiTreeCanvas<'_> {
     fn draw<F: Framebuffer>(&self, fb: &mut F) {
         let scale = self.theme.text_scale.glyph_scale();
         let head_scale = self.theme.text_scale.heading_scale();
         let base_layout = UiLayout::with_scale(self.tree, self.body, self.theme.text_scale);
-        let layout =
+        let split_layout =
             ResponsiveSplitLayout::new(base_layout, self.tree, self.body, self.theme.text_scale);
+        let split_div_x = split_layout.split_divider_x();
+        let layout =
+            StatusBarLayout::new(split_layout, self.tree, self.body, self.theme.text_scale);
         let rects = layout.rects();
-        if let Some(div_x) = layout.split_divider_x() {
+        if let Some(div_x) = split_div_x {
             let div_y = self.body.y().saturating_add(UI_BODY_PADDING);
             let div_h = self.body.height().saturating_sub(UI_BODY_PADDING * 2);
             fb.fill_rect(Rect::new(div_x, div_y, 1, div_h), self.theme.border_soft);
         }
         let font = BitmapFont::new();
+        let mut saw_status_bar = false;
         for (i, element) in self.tree.elements().enumerate() {
             let Some(r) = rects.get(i) else {
                 continue;
@@ -641,6 +716,15 @@ impl Drawable for UiTreeCanvas<'_> {
                                 1,
                             );
                         }
+                    }
+                }
+                UiNode::StatusBar(text) => {
+                    let strip = StatusBarStrip::new(r, text.as_str(), self.theme);
+                    if saw_status_bar {
+                        strip.draw(fb);
+                    } else {
+                        TopRuled::new(strip, r, self.theme.border_soft).draw(fb);
+                        saw_status_bar = true;
                     }
                 }
             }

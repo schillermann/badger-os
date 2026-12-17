@@ -17,7 +17,9 @@ pub use pill::StatusPillLayer;
 pub use rail::{RailPeekLayer, StatusRailLayer};
 
 use crate::font::{BitmapFont, DiagonalGradient};
-use crate::scene::{DesktopLayoutMetrics, DesktopScene};
+use crate::scene::{
+    AppScopedHint, CommandHint, DesktopLayoutMetrics, DesktopScene, NavFocusHint, PowerModalHint,
+};
 use crate::surface::{ClippedFramebuffer, DirtyTrackedFramebuffer, Drawable, Framebuffer, Rect};
 
 /// Polymorphic rendering layer contract composed via Elegant Objects decorators.
@@ -97,24 +99,24 @@ impl<L: RenderLayer> RenderLayer for CommandBarLayer<L> {
         );
 
         let chrome = scene.chrome();
-        let (text, ink) = if chrome.power_modal().is_open() {
-            (
-                "TRUSTED PATH  [W/S] PICK  [ENTER] CONFIRM  [ESC] CANCEL",
-                theme.accent,
-            )
+        let hint = PowerModalHint::new(
+            AppScopedHint::new(
+                NavFocusHint::new(chrome.nav_focus()),
+                chrome.nav_focus(),
+                chrome.app_hint(),
+            ),
+            chrome.power_modal(),
+        );
+        let ink = if chrome.power_modal().is_open() || chrome.nav_focus().is_nav_mode() {
+            theme.accent
         } else {
-            let ink = if chrome.nav_focus().is_nav_mode() {
-                theme.accent
-            } else {
-                theme.text_soft
-            };
-            (chrome.nav_focus().hint_text(), ink)
+            theme.text_soft
         };
         font.draw_text(
             &mut clipped,
             bar.x().saturating_add(14),
             bar.y().saturating_add(8),
-            text,
+            hint.text(),
             ink,
             1,
         );

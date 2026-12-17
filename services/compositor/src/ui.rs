@@ -63,6 +63,7 @@ const TAG_LIST: u8 = 6;
 const TAG_TABLE: u8 = 7;
 const TAG_MEDIA: u8 = 8;
 const TAG_ACTION_GRID: u8 = 9;
+const TAG_STATUS_BAR: u8 = 10;
 
 /// Typed failure produced while building, decoding, bounding, or gating a [`UiTree`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -241,6 +242,8 @@ pub enum UiNode {
         width: u16,
         height: u16,
     },
+    /// Bottom-pinned app status/chrome footer line visually separated from document content.
+    StatusBar(UiText),
 }
 
 impl UiNode {
@@ -275,6 +278,11 @@ impl UiNode {
         Ok(Self::List(UiText::parse(label)?))
     }
 
+    /// Secondary constructor for [`UiNode::StatusBar`].
+    pub fn status_bar(text: &str) -> Result<Self, UiFault> {
+        Ok(Self::StatusBar(UiText::parse(text)?))
+    }
+
     /// Whether this node may own children.
     #[must_use]
     pub const fn is_container(&self) -> bool {
@@ -288,7 +296,7 @@ impl UiNode {
     #[must_use]
     pub fn text_str(&self) -> &str {
         match self {
-            Self::Heading(t) | Self::Text(t) | Self::List(t) => t.as_str(),
+            Self::Heading(t) | Self::Text(t) | Self::List(t) | Self::StatusBar(t) => t.as_str(),
             Self::Action { label, .. } => label.as_str(),
             Self::Input { placeholder, .. } => placeholder.as_str(),
             Self::Progress { .. }
@@ -309,6 +317,7 @@ impl UiNode {
             Self::Table { .. } => TAG_TABLE,
             Self::ActionGrid { .. } => TAG_ACTION_GRID,
             Self::MediaSurface { .. } => TAG_MEDIA,
+            Self::StatusBar(_) => TAG_STATUS_BAR,
         }
     }
 
@@ -323,7 +332,7 @@ impl UiNode {
                 width,
                 height,
             } => (width, height, surface_id),
-            Self::Heading(_) | Self::Text(_) | Self::List(_) => (0, 0, 0),
+            Self::Heading(_) | Self::Text(_) | Self::List(_) | Self::StatusBar(_) => (0, 0, 0),
         }
     }
 
@@ -372,7 +381,8 @@ impl UiNode {
                 width: p0,
                 height: p1,
             },
-            TAG_HEADING..=TAG_ACTION_GRID => return Err(UiFault::InvalidPayload),
+            TAG_STATUS_BAR if p0 == 0 && p1 == 0 && p2 == 0 => Self::StatusBar(text),
+            TAG_HEADING..=TAG_STATUS_BAR => return Err(UiFault::InvalidPayload),
             unknown => return Err(UiFault::UnknownTag(unknown)),
         };
         node.validate()?;
@@ -1224,6 +1234,10 @@ impl<'a> UiLayout<'a> {
             let x = left.saturating_add(indent);
             let width = full_w.saturating_sub(indent);
             let node = element.node();
+            if matches!(node, UiNode::StatusBar(_)) {
+                depth_open = depth;
+                continue;
+            }
             let (w, h) = match node {
                 UiNode::Heading(_) => (
                     width,
@@ -1258,6 +1272,7 @@ impl<'a> UiLayout<'a> {
                     u32::from(mw).min(width),
                     u32::from(mh).min(bottom.saturating_sub(cursor)),
                 ),
+                UiNode::StatusBar(_) => (0, 0),
             };
             rects[i] = Rect::new(x, cursor, w, h).intersect(body);
 
@@ -1444,6 +1459,76 @@ impl<L: UiGeometry> UiGeometry for ResponsiveSplitLayout<'_, L> {
     }
 }
 
+/// [`UiGeometry`] decorator pinning [`UiNode::StatusBar`] elements to a dedicated bottom footer
+/// band of `body` and clipping all document content above it so status chrome never blends into
+/// document lines.
+#[derive(Clone, Copy, Debug)]
+pub struct StatusBarLayout<'a, L> {
+    origin: L,
+    tree: &'a UiTree,
+    body: Rect,
+    text_scale: TextScale,
+}
+
+impl<'a, L> StatusBarLayout<'a, L> {
+    /// Code-free primary constructor decorating `origin`.
+    #[must_use]
+    pub const fn new(origin: L, tree: &'a UiTree, body: Rect, text_scale: TextScale) -> Self {
+        Self {
+            origin,
+            tree,
+            body,
+            text_scale,
+        }
+    }
+
+    /// Height in pixels of one pinned [`UiNode::StatusBar`] footer row.
+    #[must_use]
+    const fn row_height(&self) -> u32 {
+        GLYPH_HEIGHT
+            .saturating_mul(self.text_scale.glyph_scale())
+            .saturating_add(8)
+    }
+}
+
+impl<L: UiGeometry> UiGeometry for StatusBarLayout<'_, L> {
+    fn rects(&self) -> UiRects {
+        let base = self.origin.rects();
+        let count = self
+            .tree
+            .elements()
+            .filter(|e| matches!(e.node(), UiNode::StatusBar(_)))
+            .count() as u32;
+        if count == 0 {
+            return base;
+        }
+
+        let row_h = self.row_height();
+        let footer_h = count.saturating_mul(row_h).min(self.body.height());
+        let footer_top = self.body.bottom().saturating_sub(footer_h);
+        let content_clip = Rect::new(
+            self.body.x(),
+            self.body.y(),
+            self.body.width(),
+            self.body.height().saturating_sub(footer_h),
+        );
+
+        let mut footer_y = footer_top;
+        let mut out = base;
+        for (i, element) in self.tree.elements().enumerate() {
+            if matches!(element.node(), UiNode::StatusBar(_)) {
+                let rect = Rect::new(self.body.x(), footer_y, self.body.width(), row_h)
+                    .intersect(self.body);
+                out = out.with_rect(i, rect);
+                footer_y = footer_y.saturating_add(row_h);
+            } else if let Some(existing) = out.get(i) {
+                out = out.with_rect(i, existing.intersect(content_clip));
+            }
+        }
+        out
+    }
+}
+
 /// Immutable per-element rectangles produced by [`UiLayout::rects`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UiRects {
@@ -1468,6 +1553,15 @@ impl UiRects {
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    /// Returns a copy with element `index` replaced by `rect` (out-of-bounds indices are ignored).
+    #[must_use]
+    pub fn with_rect(mut self, index: usize, rect: Rect) -> Self {
+        if index < self.len {
+            self.rects[index] = rect;
+        }
+        self
     }
 }
 
@@ -1789,5 +1883,41 @@ mod tests {
             .unwrap();
         let media = UiLayout::new(&huge, body).rects().get(0).unwrap();
         assert_eq!(media.intersect(body.inset(UI_BODY_PADDING)), media);
+    }
+
+    #[test]
+    fn status_bar_round_trips_wire_and_pins_below_document_content() {
+        let tree = UiTree::empty()
+            .with(0, UiNode::text("| Hello").unwrap())
+            .unwrap()
+            .with(0, UiNode::status_bar("WRITE | Z0 | Ln 1, Col 6").unwrap())
+            .unwrap()
+            .with(
+                0,
+                UiNode::status_bar("[Esc] Navi  [Alt+S/A/R] Status/App/Rail").unwrap(),
+            )
+            .unwrap();
+        let mut page = [0u8; MAX_UI_WIRE_BYTES];
+        let written = tree.encode_into(&mut page).unwrap();
+        let decoded = UiTree::decode(&page[..written]).unwrap();
+        assert_eq!(decoded, tree);
+
+        let body = Rect::new(20, 40, 400, 260);
+        let rects = StatusBarLayout::new(
+            UiLayout::with_scale(&decoded, body, TextScale::Standard),
+            &decoded,
+            body,
+            TextScale::Standard,
+        )
+        .rects();
+        let doc = rects.get(0).unwrap();
+        let status = rects.get(1).unwrap();
+        let shortcuts = rects.get(2).unwrap();
+        // Status bar rows are pinned to the bottom of body, far below the document line.
+        assert_eq!(shortcuts.bottom(), body.bottom());
+        assert_eq!(status.bottom(), shortcuts.y());
+        assert!(status.y() > doc.bottom() + 100);
+        assert_eq!(status.x(), body.x());
+        assert_eq!(status.width(), body.width());
     }
 }

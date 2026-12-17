@@ -28,6 +28,28 @@ impl EditorMode {
             Self::Navigate => "NAVI",
         }
     }
+
+    /// Full-width context-aware shortcut hint for the desktop bottom command bar.
+    #[must_use]
+    pub const fn shortcut_hint(self) -> &'static str {
+        match self {
+            Self::Write => {
+                "WRITE  [ESC] NAVI  [ARROWS] MOVE  |  [ALT+S] STATUS  [ALT+A] APP  [ALT+R] RAIL"
+            }
+            Self::Navigate => {
+                "NAVI  [WASD] MOVE  [E/Q] SEL  [B/K/H/L] FMT  [C/X/V] CLIP  [U] UNDO  [+/-] ZOOM  [ESC] WRITE"
+            }
+        }
+    }
+
+    /// Compact (`<= 40` bytes) shortcut hint for a card-local status bar row.
+    #[must_use]
+    pub const fn card_shortcut_hint(self) -> &'static str {
+        match self {
+            Self::Write => "[Esc] Navi  [Alt+S/A/R] Status/App/Rail",
+            Self::Navigate => "[WASD] [E/Q]Sel [B/K/H/L]Fmt [Esc]Write",
+        }
+    }
 }
 
 /// Structural profile of the UTF-8 document.

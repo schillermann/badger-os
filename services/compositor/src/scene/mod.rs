@@ -8,9 +8,10 @@ pub mod metrics;
 pub mod nav;
 
 pub use controls::{
-    AbsentControls, AppControls, DesktopCommand, DesktopControls, DesktopKeyControls,
-    GlobalNavControls, InputEvent, PointerControls, PowerModalControls, ResizeControls,
-    SearchControls, SettingsControls, StatusPillControls, TaskRailControls,
+    AbsentControls, AltShortcutControls, AppControls, DesktopCommand, DesktopControls,
+    DesktopKeyControls, DirectRegionControls, GlobalNavControls, InputEvent, PointerControls,
+    PowerModalControls, ResizeControls, SearchControls, SettingsControls, StatusPillControls,
+    TaskRailControls,
 };
 pub use gate::{
     AbsentGateControls, GateChrome, GateControls, GateFocus, GateGeometry, GateKeyControls,
@@ -24,9 +25,10 @@ pub use metrics::{
     StackedTopBar, StageCardLayout, StageGeometry, TopBarGeometry, TopBarLayout, RESIZE_GRIP_SIZE,
 };
 pub use nav::{
-    ClampedListNav, CyclicListNav, FullscreenAwareNav, NavDirection, NavFocus, NavStep, Navigation,
-    PowerAction, PowerModalState, RailAwareNav, RegionRingNav, SearchVisibility, SplitAwareNav,
-    StatusPillAction, VerticalDirection, VerticalStep,
+    AppScopedHint, ClampedListNav, CommandHint, CyclicListNav, FullscreenAwareNav, NavDirection,
+    NavFocus, NavFocusHint, NavStep, Navigation, PowerAction, PowerModalHint, PowerModalState,
+    RailAwareNav, RegionRingNav, SearchVisibility, SplitAwareNav, StatusPillAction,
+    VerticalDirection, VerticalStep,
 };
 
 use badger_intent::ProposalList;
@@ -199,6 +201,7 @@ pub struct Chrome<'a> {
     rail: RailView,
     power_modal: PowerModalState,
     pill_action: StatusPillAction,
+    app_hint: Option<&'a str>,
 }
 
 impl<'a> Chrome<'a> {
@@ -210,6 +213,7 @@ impl<'a> Chrome<'a> {
         rail: RailView,
         power_modal: PowerModalState,
         pill_action: StatusPillAction,
+        app_hint: Option<&'a str>,
     ) -> Self {
         Self {
             nav_focus,
@@ -217,10 +221,12 @@ impl<'a> Chrome<'a> {
             rail,
             power_modal,
             pill_action,
+            app_hint,
         }
     }
 
-    /// Secondary constructor defaulting the Status Pill highlight to [`StatusPillAction::initial`].
+    /// Secondary constructor defaulting the Status Pill highlight to [`StatusPillAction::initial`]
+    /// and leaving the app-specific bottom-bar hint unset.
     #[must_use]
     pub const fn new(
         nav_focus: NavFocus,
@@ -234,6 +240,7 @@ impl<'a> Chrome<'a> {
             rail,
             power_modal,
             StatusPillAction::initial(),
+            None,
         )
     }
 
@@ -257,10 +264,25 @@ impl<'a> Chrome<'a> {
             self.rail,
             self.power_modal,
             pill_action,
+            self.app_hint,
         )
     }
 
-    /// Active `CapsLock` + `WASD` navigation region.
+    /// Returns a copy carrying an app-specific shortcut hint rendered in the bottom command bar
+    /// whenever [`NavFocus::Typing`] is active.
+    #[must_use]
+    pub const fn with_app_hint(self, app_hint: Option<&'a str>) -> Self {
+        Self::from_parts(
+            self.nav_focus,
+            self.telemetry,
+            self.rail,
+            self.power_modal,
+            self.pill_action,
+            app_hint,
+        )
+    }
+
+    /// Active desktop navigation region.
     #[must_use]
     pub const fn nav_focus(self) -> NavFocus {
         self.nav_focus
@@ -288,6 +310,12 @@ impl<'a> Chrome<'a> {
     #[must_use]
     pub const fn pill_action(self) -> StatusPillAction {
         self.pill_action
+    }
+
+    /// Optional focused-app shortcut hint for the bottom command bar.
+    #[must_use]
+    pub const fn app_hint(self) -> Option<&'a str> {
+        self.app_hint
     }
 }
 
@@ -713,11 +741,19 @@ mod tests {
         );
         assert_eq!(
             controls.command(NavFocus::NavStatus, InputEvent::AltChar('a')),
-            Some(DesktopCommand::StepRegion(NavDirection::Left))
+            Some(DesktopCommand::FocusApp)
+        );
+        assert_eq!(
+            controls.command(NavFocus::NavStatus, InputEvent::AltChar('r')),
+            Some(DesktopCommand::FocusTaskRail)
+        );
+        assert_eq!(
+            controls.command(NavFocus::NavStatus, InputEvent::AltChar('s')),
+            Some(DesktopCommand::FocusStatusPill)
         );
         assert_eq!(
             controls.command(NavFocus::NavStatus, InputEvent::AltChar('d')),
-            Some(DesktopCommand::StepRegion(NavDirection::Right))
+            None
         );
         assert_eq!(
             controls.command(NavFocus::NavStatus, InputEvent::KeyChar('w')),
@@ -960,12 +996,20 @@ mod tests {
             Some(DesktopCommand::JumpAttention)
         );
         assert_eq!(
+            closed.command(NavFocus::NavApp, InputEvent::AltChar('s')),
+            Some(DesktopCommand::FocusStatusPill)
+        );
+        assert_eq!(
             closed.command(NavFocus::NavApp, InputEvent::AltChar('a')),
-            Some(DesktopCommand::StepRegion(NavDirection::Left))
+            Some(DesktopCommand::FocusApp)
+        );
+        assert_eq!(
+            closed.command(NavFocus::NavApp, InputEvent::AltChar('r')),
+            Some(DesktopCommand::FocusTaskRail)
         );
         assert_eq!(
             closed.command(NavFocus::NavApp, InputEvent::AltChar('d')),
-            Some(DesktopCommand::StepRegion(NavDirection::Right))
+            None
         );
         assert_eq!(
             closed.command(NavFocus::NavApp, InputEvent::Tab),
@@ -1008,6 +1052,63 @@ mod tests {
             closed.command(NavFocus::Typing, InputEvent::AltChar('3')),
             Some(DesktopCommand::JumpTaskIndex(2))
         );
+    }
+
+    #[test]
+    fn direct_region_controls_and_command_hint_decorators_are_region_scoped() {
+        let controls = DirectRegionControls::new(AbsentControls::new());
+        for focus in [
+            NavFocus::Typing,
+            NavFocus::NavStatus,
+            NavFocus::NavSearch,
+            NavFocus::NavApp,
+            NavFocus::NavTasks,
+        ] {
+            assert_eq!(
+                controls.command(focus, InputEvent::AltChar('s')),
+                Some(DesktopCommand::FocusStatusPill)
+            );
+            assert_eq!(
+                controls.command(focus, InputEvent::AltChar('a')),
+                Some(DesktopCommand::FocusApp)
+            );
+            assert_eq!(
+                controls.command(focus, InputEvent::AltChar('r')),
+                Some(DesktopCommand::FocusTaskRail)
+            );
+            assert_eq!(controls.command(focus, InputEvent::AltChar('d')), None);
+        }
+
+        let app_hint = Some("WRITE  [ESC] NAVI");
+        let in_app = PowerModalHint::new(
+            AppScopedHint::new(
+                NavFocusHint::new(NavFocus::Typing),
+                NavFocus::Typing,
+                app_hint,
+            ),
+            PowerModalState::Closed,
+        );
+        assert_eq!(in_app.text(), "WRITE  [ESC] NAVI");
+
+        let in_status = PowerModalHint::new(
+            AppScopedHint::new(
+                NavFocusHint::new(NavFocus::NavStatus),
+                NavFocus::NavStatus,
+                app_hint,
+            ),
+            PowerModalState::Closed,
+        );
+        assert_eq!(in_status.text(), NavFocus::NavStatus.hint_text());
+
+        let power_open = PowerModalHint::new(
+            AppScopedHint::new(
+                NavFocusHint::new(NavFocus::Typing),
+                NavFocus::Typing,
+                app_hint,
+            ),
+            PowerModalState::Open { selected: 0 },
+        );
+        assert!(power_open.text().starts_with("TRUSTED PATH"));
     }
 
     #[test]

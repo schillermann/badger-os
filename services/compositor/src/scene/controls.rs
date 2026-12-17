@@ -167,8 +167,40 @@ impl DesktopControls for AbsentControls {
     }
 }
 
+/// [`DesktopControls`] decorator mapping the 3 direct desktop-region shortcuts from any
+/// [`NavFocus`] with zero back-and-forth stepping:
+/// - `Alt+S` -> Status Pill ([`DesktopCommand::FocusStatusPill`])
+/// - `Alt+A` -> Active App ([`DesktopCommand::FocusApp`])
+/// - `Alt+R` -> Active Tasks Rail ([`DesktopCommand::FocusTaskRail`])
+#[derive(Clone, Copy, Debug)]
+pub struct DirectRegionControls<C> {
+    origin: C,
+}
+
+impl<C> DirectRegionControls<C> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: C) -> Self {
+        Self { origin }
+    }
+}
+
+impl<C: DesktopControls> DesktopControls for DirectRegionControls<C> {
+    fn command(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
+        match event {
+            InputEvent::AltChar(ch) => match ch.to_ascii_lowercase() {
+                's' => Some(DesktopCommand::FocusStatusPill),
+                'a' => Some(DesktopCommand::FocusApp),
+                'r' => Some(DesktopCommand::FocusTaskRail),
+                _ => self.origin.command(focus, event),
+            },
+            _ => self.origin.command(focus, event),
+        }
+    }
+}
+
 /// [`DesktopControls`] decorator decoding modeless `Alt+...` desktop shortcuts (`Alt+Tab` /
-/// `Alt+Shift+Tab` / `AltRelease`, `Alt+Space`, `Alt+T`, `Alt+A/D`, `Alt+F`, `Alt+Q`, `Alt+S`,
+/// `Alt+Shift+Tab` / `AltRelease`, `Alt+Space`, `Alt+T`, `Alt+F`, `Alt+Q`, `Alt+E`,
 /// `Alt+1`–`9`, `Alt+,`, `Alt+H`, `Alt++`, `Alt+P`) from any [`NavFocus`].
 #[derive(Clone, Copy, Debug)]
 pub struct AltShortcutControls<C> {
@@ -190,20 +222,10 @@ impl<C: DesktopControls> DesktopControls for AltShortcutControls<C> {
             InputEvent::AltShiftTab => Some(DesktopCommand::AltTabStep(VerticalDirection::Up)),
             InputEvent::AltRelease => Some(DesktopCommand::AltTabCommit),
             InputEvent::AltChar(ch) => match ch.to_ascii_lowercase() {
-                'a' => Some(DesktopCommand::StepRegion(NavDirection::Left)),
-                'd' => Some(DesktopCommand::StepRegion(NavDirection::Right)),
-                'w' if focus == NavFocus::NavTasks => {
-                    Some(DesktopCommand::AltTabStep(VerticalDirection::Up))
-                }
-                's' if focus == NavFocus::NavTasks => {
-                    Some(DesktopCommand::AltTabStep(VerticalDirection::Down))
-                }
-                's' => Some(DesktopCommand::FocusStatusPill),
                 ' ' => Some(DesktopCommand::OpenSearch),
                 'f' => Some(DesktopCommand::ToggleFullscreen),
                 't' => Some(DesktopCommand::ToggleSplit),
                 'q' => Some(DesktopCommand::CloseFocusedTask),
-                'r' => Some(DesktopCommand::CycleRailMode),
                 'e' => Some(DesktopCommand::JumpAttention),
                 ',' => Some(DesktopCommand::OpenSettings),
                 'h' => Some(DesktopCommand::CycleTheme),
@@ -563,12 +585,12 @@ impl<C: DesktopControls> DesktopControls for ResizeControls<C> {
     }
 }
 
-type CoreControls =
-    AppControls<SearchControls<AltShortcutControls<GlobalNavControls<AbsentControls>>>>;
+type AltControls = DirectRegionControls<AltShortcutControls<GlobalNavControls<AbsentControls>>>;
+type CoreControls = AppControls<SearchControls<AltControls>>;
 type StandardControlsChain = ResizeControls<StatusPillControls<TaskRailControls<CoreControls>>>;
 
 /// Immutable facade composing the default Badger OS [`DesktopControls`] decorator stack:
-/// `ResizeControls -> StatusPillControls -> TaskRailControls -> AppControls -> SearchControls -> AltShortcutControls -> GlobalNavControls -> AbsentControls`.
+/// `ResizeControls -> StatusPillControls -> TaskRailControls -> AppControls -> SearchControls -> DirectRegionControls -> AltShortcutControls -> GlobalNavControls -> AbsentControls`.
 #[derive(Clone, Copy, Debug)]
 pub struct DesktopKeyControls {
     inner: StandardControlsChain,
@@ -581,7 +603,9 @@ impl DesktopKeyControls {
         Self {
             inner: ResizeControls::new(StatusPillControls::new(TaskRailControls::new(
                 AppControls::new(SearchControls::new(
-                    AltShortcutControls::new(GlobalNavControls::new(AbsentControls::new())),
+                    DirectRegionControls::new(AltShortcutControls::new(GlobalNavControls::new(
+                        AbsentControls::new(),
+                    ))),
                     visibility,
                 )),
             ))),

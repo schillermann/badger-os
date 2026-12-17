@@ -30,14 +30,108 @@ impl NavFocus {
     pub const fn hint_text(self) -> &'static str {
         match self {
             Self::Typing => {
-                "[ALT+] TAB:TASKS  SPACE:SEARCH  T:SPLIT  A/D:PANE  F:FULL  S:STATUS  ,:SETTINGS  P:POWER  H:THEME  +:TEXT"
+                "APP  [ALT+S] STATUS  [ALT+A] APP  [ALT+R] RAIL  [ALT+SPACE] SEARCH  [ALT+TAB] SWITCH"
             }
             Self::NavStatus => {
-                "STATUS  [A/D] PICK  [ENTER] OPEN  [H] THEME  [+] TEXT  [P] POWER  [ESC] BACK"
+                "STATUS  [A/D] PICK  [ENTER] OPEN  [H] THEME  [+] TEXT  [P] POWER  |  [ALT+A] APP  [ALT+R] RAIL"
             }
-            Self::NavSearch => "NAV SEARCH  [W/S] PICK  [ENTER] RUN  [ALT+A/D] REGION  [1-9] TASK",
-            Self::NavApp => "NAV APP  [F] FULL  [T] SPLIT  [Q] CLOSE  [R] RAIL  [ALT+A/D] REGION",
-            Self::NavTasks => "NAV TASKS  [W/S] PREVIEW  [ENTER] FOCUS  [ESC] BACK  [Q] CLOSE",
+            Self::NavSearch => {
+                "SEARCH  [W/S] PICK  [ENTER] RUN  [ESC] CLOSE  |  [ALT+S] STATUS  [ALT+A] APP  [ALT+R] RAIL"
+            }
+            Self::NavApp => {
+                "APP  [F] FULL  [T] SPLIT  [Q] CLOSE  |  [ALT+S] STATUS  [ALT+A] APP  [ALT+R] RAIL"
+            }
+            Self::NavTasks => {
+                "RAIL  [W/S] PREVIEW  [ENTER] FOCUS  [Q] CLOSE  |  [ALT+S] STATUS  [ALT+A] APP"
+            }
+        }
+    }
+}
+
+/// Minimal 1-method contract resolving the context-aware bottom command-bar hint text.
+pub trait CommandHint {
+    /// Returns the single-line command hint shown in the desktop bottom bar.
+    #[must_use]
+    fn text(&self) -> &str;
+}
+
+/// Base [`CommandHint`] projecting the active desktop [`NavFocus`] into its region hint line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NavFocusHint {
+    focus: NavFocus,
+}
+
+impl NavFocusHint {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(focus: NavFocus) -> Self {
+        Self { focus }
+    }
+}
+
+impl CommandHint for NavFocusHint {
+    fn text(&self) -> &str {
+        self.focus.hint_text()
+    }
+}
+
+/// [`CommandHint`] decorator surfacing the focused app's live shortcut hint whenever
+/// [`NavFocus::Typing`] is active and the app published a hint; delegates to `origin` otherwise.
+#[derive(Clone, Copy, Debug)]
+pub struct AppScopedHint<'a, H> {
+    origin: H,
+    focus: NavFocus,
+    app_hint: Option<&'a str>,
+}
+
+impl<'a, H> AppScopedHint<'a, H> {
+    /// Code-free primary constructor decorating `origin`.
+    #[must_use]
+    pub const fn new(origin: H, focus: NavFocus, app_hint: Option<&'a str>) -> Self {
+        Self {
+            origin,
+            focus,
+            app_hint,
+        }
+    }
+}
+
+impl<H: CommandHint> CommandHint for AppScopedHint<'_, H> {
+    fn text(&self) -> &str {
+        if self.focus == NavFocus::Typing {
+            if let Some(hint) = self.app_hint {
+                return hint;
+            }
+        }
+        self.origin.text()
+    }
+}
+
+/// [`CommandHint`] decorator overriding the bottom bar with the Trusted-Path Power modal hint
+/// whenever `power_modal` is open; delegates to `origin` otherwise.
+#[derive(Clone, Copy, Debug)]
+pub struct PowerModalHint<H> {
+    origin: H,
+    power_modal: PowerModalState,
+}
+
+impl<H> PowerModalHint<H> {
+    /// Code-free primary constructor decorating `origin`.
+    #[must_use]
+    pub const fn new(origin: H, power_modal: PowerModalState) -> Self {
+        Self {
+            origin,
+            power_modal,
+        }
+    }
+}
+
+impl<H: CommandHint> CommandHint for PowerModalHint<H> {
+    fn text(&self) -> &str {
+        if self.power_modal.is_open() {
+            "TRUSTED PATH  [W/S] PICK  [ENTER] CONFIRM  [ESC] CANCEL"
+        } else {
+            self.origin.text()
         }
     }
 }
