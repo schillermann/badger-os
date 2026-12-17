@@ -7,11 +7,6 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use badger_abi::{CapSlot, ChannelHandle, TaskStatus};
 use badger_calc::{BudgetedEvaluator, CalcInlineAnswer, CalcSession, ParsedEvaluator};
-use badger_text::{
-    ClampedLens, DiagnosticList, DocumentKind, DualModeKeymap, EditorSession, Keymap, ModeHudUi,
-    NullDiagnostics, ProseLens, TextBuffer, TextKey, TextViewportUi, ViewState,
-    DEFAULT_VIEWPORT_LINES,
-};
 use badger_compositor::{
     AppHost, AppInput, CardBody, Chrome, ClampedListNav, CyclicListNav, DesktopCommand,
     DesktopCompositor, DesktopControls, DesktopKeyControls, DesktopLayoutMetrics, DesktopScene,
@@ -40,6 +35,11 @@ use badger_privacy::{
     SessionAuthority, UserId, UserSession,
 };
 use badger_storage::{QuotaLimit, RealmId};
+use badger_text::{
+    ClampedLens, DiagnosticList, DocumentKind, DualModeKeymap, EditorSession, Keymap, ModeHudUi,
+    NullDiagnostics, ProseLens, TextBuffer, TextKey, TextViewportUi, ViewState,
+    DEFAULT_VIEWPORT_LINES,
+};
 use badger_virtio::{LinearOffsetMap, VirtioDeviceKind, VirtioMmioTransport};
 use badger_virtio_gpu::{
     AuditedDisplay, ClippedDisplay, CountedDisplay, DirectScanout, DisplayGeometry, GpuDisplay,
@@ -1212,13 +1212,17 @@ impl UiTreeSource for AccessibilitySettingsUi {
     }
 }
 
+/// Compact bare-metal text editor session hosted inside [`LocalAppHost`] without bloating the
+/// per-slot [`LocalApp`] enum on the AArch64 kernel stack.
+type BareMetalTextSession = EditorSession<ClampedLens<ProseLens>, NullDiagnostics, 512, 2>;
+
 /// One isolated app instance hosted in [`LocalAppHost`].
 #[derive(Clone, Copy)]
 #[allow(clippy::large_enum_variant)]
 enum LocalApp {
     Settings,
     Calculator(CalcSession<BudgetedEvaluator<ParsedEvaluator>, 4>),
-    Text(EditorSession<ClampedLens<ProseLens>, NullDiagnostics, 512, 8>),
+    Text,
 }
 
 /// Fixed-capacity slot binding one [`TaskId`] to its isolated [`LocalApp`] instance.
@@ -1235,6 +1239,20 @@ impl AppSlot {
     }
 }
 
+/// Dedicated slot for the active bare-metal [`BareMetalTextSession`] (kept outside [`LocalApp`]
+/// so `MAX_SLOTS` app entries never multiply the text buffer on the AArch64 kernel stack).
+#[derive(Clone, Copy)]
+struct TextAppSlot {
+    task_id: TaskId,
+    session: BareMetalTextSession,
+}
+
+impl TextAppSlot {
+    const fn new(task_id: TaskId, session: BareMetalTextSession) -> Self {
+        Self { task_id, session }
+    }
+}
+
 /// Replaceable in-process [`AppHost`] isolating one [`LocalApp`] instance per [`TaskId`].
 ///
 /// Always wrapped in [`VerifiedAppHost`] inside [`DesktopSession`] so every published [`UiTree`]
@@ -1245,17 +1263,26 @@ impl AppSlot {
 struct LocalAppHost<const MAX_SLOTS: usize = 8> {
     settings: SettingsState,
     slots: [Option<AppSlot>; MAX_SLOTS],
+    text_slot: Option<TextAppSlot>,
 }
 
 impl<const MAX_SLOTS: usize> LocalAppHost<MAX_SLOTS> {
     /// Code-free primary constructor.
-    const fn new(settings: SettingsState, slots: [Option<AppSlot>; MAX_SLOTS]) -> Self {
-        Self { settings, slots }
+    const fn new(
+        settings: SettingsState,
+        slots: [Option<AppSlot>; MAX_SLOTS],
+        text_slot: Option<TextAppSlot>,
+    ) -> Self {
+        Self {
+            settings,
+            slots,
+            text_slot,
+        }
     }
 
     /// Secondary constructor initializing standard visual preferences and empty app slots.
     const fn standard() -> Self {
-        Self::new(SettingsState::standard(), [None; MAX_SLOTS])
+        Self::new(SettingsState::standard(), [None; MAX_SLOTS], None)
     }
 
     const fn settings(&self) -> SettingsState {
@@ -1291,13 +1318,15 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<MAX_SLOTS> {
             )),
             TaskKind::Note => {
                 let buf = TextBuffer::<512>::parse(seed).unwrap_or_else(|_| TextBuffer::empty());
-                LocalApp::Text(EditorSession::new(
+                let session = EditorSession::new(
                     buf,
                     ViewState::initial(DocumentKind::Prose),
                     ClampedLens::new(ProseLens::new()),
                     NullDiagnostics::new(),
                     DiagnosticList::empty(),
-                ))
+                );
+                self.text_slot = Some(TextAppSlot::new(task_id, session));
+                LocalApp::Text
             }
             _ => return,
         };
@@ -1316,9 +1345,32 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<MAX_SLOTS> {
                 *slot = None;
             }
         }
+        if self.text_slot.is_some_and(|s| s.task_id == task_id) {
+            self.text_slot = None;
+        }
     }
 
     fn deliver(&mut self, task_id: TaskId, input: AppInput) -> bool {
+        if let Some(text_slot) = self.text_slot.as_mut().filter(|s| s.task_id == task_id) {
+            let text_key = match input {
+                AppInput::Char(ch) => TextKey::Char(ch),
+                AppInput::Backspace => TextKey::Backspace,
+                AppInput::Enter => TextKey::Enter,
+                AppInput::Escape => TextKey::Escape,
+                AppInput::ArrowUp => TextKey::Up,
+                AppInput::ArrowDown => TextKey::Down,
+                AppInput::ArrowLeft => TextKey::Left,
+                AppInput::ArrowRight => TextKey::Right,
+                AppInput::Action(_) => return false,
+            };
+            if let Some(action) =
+                DualModeKeymap::new().translate(text_slot.session.mode(), text_key)
+            {
+                let _ = text_slot.session.apply(action);
+                return true;
+            }
+            return false;
+        }
         let Some(slot) = self.find_slot_mut(task_id) else {
             return false;
         };
@@ -1341,26 +1393,7 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<MAX_SLOTS> {
                 | AppInput::ArrowLeft
                 | AppInput::ArrowRight => false,
             },
-            LocalApp::Text(session) => {
-                let text_key = match input {
-                    AppInput::Char(ch) => TextKey::Char(ch),
-                    AppInput::Backspace => TextKey::Backspace,
-                    AppInput::Enter => TextKey::Enter,
-                    AppInput::Escape => TextKey::Escape,
-                    AppInput::ArrowUp => TextKey::Up,
-                    AppInput::ArrowDown => TextKey::Down,
-                    AppInput::ArrowLeft => TextKey::Left,
-                    AppInput::ArrowRight => TextKey::Right,
-                    AppInput::Action(_) => return false,
-                };
-                if let Some(action) = DualModeKeymap::new().translate(session.mode(), text_key) {
-                    let _ = session.apply(action);
-                    true
-                } else {
-                    false
-                }
-            }
-            LocalApp::Settings => false,
+            LocalApp::Text | LocalApp::Settings => false,
         }
     }
 
@@ -1369,13 +1402,16 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<MAX_SLOTS> {
         match slot.app {
             LocalApp::Settings => Some(AccessibilitySettingsUi::new(self.settings).ui_tree()),
             LocalApp::Calculator(mut calc) => Some(calc.ui_tree()),
-            LocalApp::Text(session) => Some(
-                ModeHudUi::new(
-                    TextViewportUi::new(&session, DEFAULT_VIEWPORT_LINES),
-                    session.hud(),
+            LocalApp::Text => {
+                let text_slot = self.text_slot.filter(|s| s.task_id == task_id)?;
+                Some(
+                    ModeHudUi::new(
+                        TextViewportUi::new(&text_slot.session, DEFAULT_VIEWPORT_LINES),
+                        text_slot.session.hud(),
+                    )
+                    .ui_tree(),
                 )
-                .ui_tree(),
-            ),
+            }
         }
     }
 }

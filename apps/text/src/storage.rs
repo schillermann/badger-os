@@ -403,8 +403,11 @@ impl<S: DocumentStore, L: DocumentAuditLog> DocumentStore for AuditedDocumentSto
     fn load<const CAP: usize>(&mut self) -> Result<TextBuffer<CAP>, DocumentStoreFault> {
         match self.origin.load() {
             Ok(buf) => {
-                self.log
-                    .record(DocumentAuditEvent::new(DocumentAuditOp::Load, buf.len(), true));
+                self.log.record(DocumentAuditEvent::new(
+                    DocumentAuditOp::Load,
+                    buf.len(),
+                    true,
+                ));
                 Ok(buf)
             }
             Err(fault) => {

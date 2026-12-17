@@ -93,7 +93,8 @@ mod tests {
         let doc = "# Intro\nHallo Welt. Zweiter Satz.\n\nNeuer Absatz.\n# Ende\nText.";
         let buf = TextBuffer::<256>::parse(doc).unwrap();
         let lens = ClampedLens::new(BoundedLens::new(ProseLens::new(), DEFAULT_LENS_WINDOW));
-        let mut session = EditorSession::open(buf, DocumentKind::Prose, lens, NullDiagnostics::new());
+        let mut session =
+            EditorSession::open(buf, DocumentKind::Prose, lens, NullDiagnostics::new());
 
         // Move onto "Hallo"
         session.apply(EditorAction::Move(Direction::Down)).unwrap();
@@ -133,7 +134,8 @@ mod tests {
         let code = "fn alpha() {\n    let x = compute(a, b);\n}\nfn beta() {\n    return;\n}";
         let buf = TextBuffer::<256>::parse(code).unwrap();
         let lens = ClampedLens::new(CodeLens::new(4));
-        let mut session = EditorSession::open(buf, DocumentKind::Code, lens, BracketDiagnostics::new());
+        let mut session =
+            EditorSession::open(buf, DocumentKind::Code, lens, BracketDiagnostics::new());
 
         // Zoom out to OUTLINE (indent 0 only: `fn alpha() {`, `}`, `fn beta() {`, `}`)
         session.apply(EditorAction::ToggleMode).unwrap();
@@ -157,7 +159,7 @@ mod tests {
     fn markdown_format_toggles_and_prose_only_guard() {
         let buf = TextBuffer::<256>::parse("Hello world").unwrap();
         let mut prose = EditorSession::open(
-            buf.clone(),
+            buf,
             DocumentKind::Prose,
             ProseLens::new(),
             NullDiagnostics::new(),
@@ -202,7 +204,8 @@ mod tests {
         );
         code.apply(EditorAction::ToggleMode).unwrap();
         code.apply(EditorAction::ExpandSelection).unwrap();
-        code.apply(EditorAction::Format(InlineFormat::Bold)).unwrap();
+        code.apply(EditorAction::Format(InlineFormat::Bold))
+            .unwrap();
         assert_eq!(code.text(), "Hello world");
     }
 
@@ -326,10 +329,7 @@ mod tests {
         );
 
         let ro = ReadOnlyKeymap::new(map);
-        assert_eq!(
-            ro.translate(EditorMode::Navigate, TextKey::Char('b')),
-            None
-        );
+        assert_eq!(ro.translate(EditorMode::Navigate, TextKey::Char('b')), None);
         assert_eq!(
             ro.translate(EditorMode::Navigate, TextKey::Char('e')),
             Some(EditorAction::ExpandSelection)

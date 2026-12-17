@@ -214,11 +214,15 @@ impl<L> ClampedLens<L> {
 
 impl<L: StructureLens> StructureLens for ClampedLens<L> {
     fn expand(&self, text: &str, sel: Selection) -> Selection {
-        self.origin.expand(text, sel.clamped_in(text)).clamped_in(text)
+        self.origin
+            .expand(text, sel.clamped_in(text))
+            .clamped_in(text)
     }
 
     fn shrink(&self, text: &str, sel: Selection) -> Selection {
-        self.origin.shrink(text, sel.clamped_in(text)).clamped_in(text)
+        self.origin
+            .shrink(text, sel.clamped_in(text))
+            .clamped_in(text)
     }
 
     fn line_depth(&self, line: &str, prev_blank: bool) -> ZoomLevel {
@@ -297,8 +301,8 @@ impl<L: StructureLens> StructureLens for BoundedLens<L> {
 
 fn first_strictly_larger(cur: Selection, candidates: &[Selection]) -> Selection {
     for &cand in candidates {
-        let covers =
-            cand.start().offset() <= cur.start().offset() && cand.end().offset() >= cur.end().offset();
+        let covers = cand.start().offset() <= cur.start().offset()
+            && cand.end().offset() >= cur.end().offset();
         if covers && cand.len() > cur.len() {
             return cand;
         }
@@ -308,8 +312,8 @@ fn first_strictly_larger(cur: Selection, candidates: &[Selection]) -> Selection 
 
 fn first_strictly_smaller(cur: Selection, candidates: &[Selection]) -> Selection {
     for &cand in candidates {
-        let inside =
-            cand.start().offset() >= cur.start().offset() && cand.end().offset() <= cur.end().offset();
+        let inside = cand.start().offset() >= cur.start().offset()
+            && cand.end().offset() <= cur.end().offset();
         if inside && cand.len() < cur.len() {
             return cand;
         }
@@ -494,7 +498,9 @@ fn bracket_span(text: &str, pos: TextPos) -> Selection {
 }
 
 fn leading_indent(line: &str) -> usize {
-    line.bytes().take_while(|&b| b == b' ' || b == b'\t').count()
+    line.bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count()
 }
 
 fn indent_block_span(text: &str, pos: TextPos) -> Selection {

@@ -361,7 +361,9 @@ impl<const CAP: usize> TextBuffer<CAP> {
         if first_line == 0 {
             return Ok(sel);
         }
-        let (prev_start, prev_end) = self.line_range(first_line - 1).ok_or(TextFault::OutOfBounds)?;
+        let (prev_start, prev_end) = self
+            .line_range(first_line - 1)
+            .ok_or(TextFault::OutOfBounds)?;
         let (block_start, _) = self.line_range(first_line).ok_or(TextFault::OutOfBounds)?;
         let (_, block_end) = self.line_range(last_line).ok_or(TextFault::OutOfBounds)?;
 
@@ -391,7 +393,9 @@ impl<const CAP: usize> TextBuffer<CAP> {
         }
         let (block_start, _) = self.line_range(first_line).ok_or(TextFault::OutOfBounds)?;
         let (_, block_end) = self.line_range(last_line).ok_or(TextFault::OutOfBounds)?;
-        let (next_start, next_end) = self.line_range(last_line + 1).ok_or(TextFault::OutOfBounds)?;
+        let (next_start, next_end) = self
+            .line_range(last_line + 1)
+            .ok_or(TextFault::OutOfBounds)?;
 
         let block_len = block_end - block_start;
         let next_len = next_end - next_start;
@@ -474,7 +478,10 @@ impl EditRecord {
     }
 
     /// Applies the inverse edit (undo) to `buf` and returns the restored [`Selection`].
-    pub fn undo<const CAP: usize>(&self, buf: &mut TextBuffer<CAP>) -> Result<Selection, TextFault> {
+    pub fn undo<const CAP: usize>(
+        &self,
+        buf: &mut TextBuffer<CAP>,
+    ) -> Result<Selection, TextFault> {
         let before = core::str::from_utf8(&self.before[..self.before_len as usize])
             .map_err(|_| TextFault::InvalidCharBoundary)?;
         let start = TextPos::new(self.offset);
@@ -484,7 +491,10 @@ impl EditRecord {
     }
 
     /// Re-applies the forward edit (redo) to `buf` and returns the restored [`Selection`].
-    pub fn redo<const CAP: usize>(&self, buf: &mut TextBuffer<CAP>) -> Result<Selection, TextFault> {
+    pub fn redo<const CAP: usize>(
+        &self,
+        buf: &mut TextBuffer<CAP>,
+    ) -> Result<Selection, TextFault> {
         let after = core::str::from_utf8(&self.after[..self.after_len as usize])
             .map_err(|_| TextFault::InvalidCharBoundary)?;
         let start = TextPos::new(self.offset);

@@ -81,12 +81,12 @@ SECTIONS
         __stack_guard_end = .;
     } :data
 
-    /* 256 KiB kernel boot stack (grows downwards) + 1 MiB (256-frame) page-table arena */
+    /* 512 KiB kernel boot stack (grows downwards) + 1 MiB (256-frame) page-table arena */
     . = ALIGN(4096);
     .stack (NOLOAD) : AT(ADDR(.stack) - KERNEL_OFFSET) {
         __rw_arena_start = .;
         __stack_bottom = .;
-        . += 0x40000;
+        . += 0x80000;
         __stack_top = .;
     } :data
 

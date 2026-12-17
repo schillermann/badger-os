@@ -510,10 +510,7 @@ impl<L: StructureLens, D: DiagnosticSource, const DOC_CAP: usize, const HIST_CAP
         if !self.view.selection().is_empty() {
             return self.replace_selection_recorded("");
         }
-        let end = TextPos::clamped_in(
-            self.buffer.as_str(),
-            self.view.selection().start().offset(),
-        );
+        let end = TextPos::clamped_in(self.buffer.as_str(), self.view.selection().start().offset());
         let start = end.prev_char_in(self.buffer.as_str());
         if start == end {
             return Ok(());
@@ -539,10 +536,8 @@ impl<L: StructureLens, D: DiagnosticSource, const DOC_CAP: usize, const HIST_CAP
         if !self.view.selection().is_empty() {
             return self.replace_selection_recorded("");
         }
-        let start = TextPos::clamped_in(
-            self.buffer.as_str(),
-            self.view.selection().start().offset(),
-        );
+        let start =
+            TextPos::clamped_in(self.buffer.as_str(), self.view.selection().start().offset());
         let end = start.next_char_in(self.buffer.as_str());
         if start == end {
             return Ok(());
