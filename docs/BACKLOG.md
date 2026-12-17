@@ -33,3 +33,7 @@ This document tracks long-term architectural and platform goals that are **not**
 
 ### Remove `CapsLock` References from Navigation Mode (`docs/DESKTOP_UI.md`, `badger-compositor`)
 - `CapsLock` should not exist as a system key in Badger OS. Existing references in `docs/DESKTOP_UI.md` and `services/compositor/src/ui.rs` need to be cleaned up and replaced with an explicit, non-`CapsLock` mode-toggle convention.
+
+### Code Mode & Live Diagnostics in Graphical Desktop (`badger-text`, `adapter-aarch64`, `badger-intent`)
+- `LocalAppHost` in `kernel/adapters/aarch64/src/desktop.rs` currently spawns `TaskKind::Note` strictly as `DocumentKind::Prose` with `NullDiagnostics`.
+- Follow-up: expose a dedicated code-editing intent / mode switch wiring `DocumentKind::Code`, `CodeLens` (indentation-based semantic zoom), and `BracketDiagnostics` (or an isolated IPC `DiagnosticSource`) live in `run-gui`.
