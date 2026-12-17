@@ -1,37 +1,33 @@
 //! Bottom command-bar [`RenderLayer`] and immutable [`BarElement`] primitives & decorators
-//! (`KeycapBadge`, `RegionChip`, `ActiveChip`, `HairlineDivider`, `BarCursor`) in Elegant Objects
-//! style:
-//! - Left side: 3 fixed-position desktop region segment tabs (`Alt+S Status`, `Alt+A App`,
-//!   `Alt+R Rail`), with the active tab decorated by [`ActiveChip`] (`accent_soft` fill + `2px`
-//!   bottom `accent` underline).
-//! - Center divider: crisp `1px` vertical [`HairlineDivider`] in `theme.border_soft`.
+//! (`ShortcutLabel`, `PaddedElement`, `ActiveChip`, `HairlineDivider`, `BarCursor`) in Elegant
+//! Objects style:
+//! - Left side: 4 fixed-position desktop region segment tabs (`Alt+S Status`, `Alt+Space Search`,
+//!   `Alt+A App`, `Alt+R Rail`), composed from [`PaddedElement`] + [`ShortcutLabel`] and decorated
+//!   by [`ActiveChip`] (`accent_soft` fill + `2px` bottom `accent` underline) when active.
+//! - Center divider: crisp `1px` vertical [`HairlineDivider`] in `theme.text_muted`.
 //! - Right side: progressive-disclosure contextual [`KeyHint`]s (capped at 5 via [`CappedHints`])
-//!   rendered as [`KeycapBadge`]s plus muted labels.
+//!   rendered with blue (`theme.accent`) borderless key legends plus neutral action labels.
 //! - Focus-locked Trusted-Path modals hide the region tabs via [`PowerModalHints`].
 
 use crate::font::BitmapFont;
 use crate::scene::{
     AppScopedHints, CappedHints, CommandHints, DesktopLayoutMetrics, DesktopScene, KeyHint,
-    NavFocusHints, PowerModalHints, RegionStrip, RegionTab,
+    NavFocusHints, PowerModalHints, RegionStrip, RegionTab, SearchOpenHints,
 };
 use crate::surface::{ClippedFramebuffer, Color, Framebuffer, Rect};
 use crate::theme::DesktopTheme;
 
-use super::cards::{FilledBox, SharpBordered};
-use super::{Drawable, RenderLayer};
+use super::RenderLayer;
 
-/// Progressive-disclosure limit for contextual action badges in the bottom bar.
+/// Progressive-disclosure limit for contextual action hints in the bottom bar.
 const MAX_CONTEXT_HINTS: usize = 5;
-const KEYCAP_PAD_X: u32 = 4;
-const KEYCAP_HEIGHT: u32 = 15;
-const KEYCAP_TOP_OFFSET: u32 = 5;
 const TEXT_TOP_OFFSET: u32 = 9;
 const KEY_TO_LABEL_GAP: u32 = 5;
-const CHIP_PAD_X: u32 = 6;
+const CHIP_PAD_X: u32 = 7;
 const CHIP_GAP: u32 = 4;
-const ACTION_GAP: u32 = 12;
+const ACTION_GAP: u32 = 14;
 const DIVIDER_MARGIN: u32 = 10;
-const DIVIDER_HEIGHT: u32 = 12;
+const DIVIDER_HEIGHT: u32 = 14;
 
 /// Minimal polymorphic contract for immutable elements placed horizontally inside the command bar.
 trait BarElement {
@@ -72,63 +68,39 @@ impl BarCursor {
     }
 }
 
-/// Immutable [`BarElement`] rendering one [`KeyHint`] as a crisp keycap box plus action label.
+/// Immutable [`BarElement`] rendering one [`KeyHint`] with a borderless accent-blue key legend
+/// followed by its action label.
 #[derive(Clone, Copy)]
-struct KeycapBadge {
+struct ShortcutLabel {
     hint: KeyHint,
-    theme: DesktopTheme,
+    key_ink: Color,
     label_ink: Color,
 }
 
-impl KeycapBadge {
-    const fn new(hint: KeyHint, theme: DesktopTheme, label_ink: Color) -> Self {
+impl ShortcutLabel {
+    const fn new(hint: KeyHint, key_ink: Color, label_ink: Color) -> Self {
         Self {
             hint,
-            theme,
+            key_ink,
             label_ink,
         }
     }
-
-    fn keycap_width(self, font: &BitmapFont) -> u32 {
-        font.measure_width(self.hint.key(), 1)
-            .saturating_add(KEYCAP_PAD_X.saturating_mul(2))
-    }
 }
 
-impl BarElement for KeycapBadge {
+impl BarElement for ShortcutLabel {
     fn width(&self) -> u32 {
         let font = BitmapFont::new();
-        self.keycap_width(&font)
+        font.measure_width(self.hint.key(), 1)
             .saturating_add(KEY_TO_LABEL_GAP)
             .saturating_add(font.measure_width(self.hint.action(), 1))
     }
 
     fn paint<F: Framebuffer>(&self, fb: &mut F, cursor: BarCursor) {
         let font = BitmapFont::new();
-        let bar = cursor.bar();
         let x = cursor.x();
-        let key_w = self.keycap_width(&font);
-        let key_rect = Rect::new(
-            x,
-            bar.y().saturating_add(KEYCAP_TOP_OFFSET),
-            key_w,
-            KEYCAP_HEIGHT,
-        );
-        SharpBordered::new(
-            FilledBox::new(key_rect, self.theme.card_subtle_bg),
-            key_rect,
-            self.theme.border_soft,
-        )
-        .draw(fb);
-        let text_y = bar.y().saturating_add(TEXT_TOP_OFFSET);
-        font.draw_text(
-            fb,
-            x.saturating_add(KEYCAP_PAD_X),
-            text_y,
-            self.hint.key(),
-            self.theme.text,
-            1,
-        );
+        let text_y = cursor.bar().y().saturating_add(TEXT_TOP_OFFSET);
+        let key_w = font.measure_width(self.hint.key(), 1);
+        font.draw_text(fb, x, text_y, self.hint.key(), self.key_ink, 1);
         font.draw_text(
             fb,
             x.saturating_add(key_w).saturating_add(KEY_TO_LABEL_GAP),
@@ -140,39 +112,33 @@ impl BarElement for KeycapBadge {
     }
 }
 
-/// Immutable [`BarElement`] rendering one padded desktop [`RegionTab`] segment chip.
+/// [`BarElement`] decorator adding symmetric horizontal padding (`pad_x` on left and right) around
+/// any wrapped `origin` element.
 #[derive(Clone, Copy)]
-struct RegionChip {
-    badge: KeycapBadge,
+struct PaddedElement<E> {
+    origin: E,
+    pad_x: u32,
 }
 
-impl RegionChip {
-    const fn new(badge: KeycapBadge) -> Self {
-        Self { badge }
-    }
-
-    const fn inactive(tab: RegionTab, theme: DesktopTheme) -> Self {
-        Self::new(KeycapBadge::new(tab.hint(), theme, theme.text_soft))
-    }
-
-    const fn active_label(tab: RegionTab, theme: DesktopTheme) -> Self {
-        Self::new(KeycapBadge::new(tab.hint(), theme, theme.text))
+impl<E> PaddedElement<E> {
+    const fn new(origin: E, pad_x: u32) -> Self {
+        Self { origin, pad_x }
     }
 }
 
-impl BarElement for RegionChip {
+impl<E: BarElement> BarElement for PaddedElement<E> {
     fn width(&self) -> u32 {
-        self.badge
+        self.origin
             .width()
-            .saturating_add(CHIP_PAD_X.saturating_mul(2))
+            .saturating_add(self.pad_x.saturating_mul(2))
     }
 
     fn paint<F: Framebuffer>(&self, fb: &mut F, cursor: BarCursor) {
-        self.badge.paint(fb, cursor.shifted(CHIP_PAD_X));
+        self.origin.paint(fb, cursor.shifted(self.pad_x));
     }
 }
 
-/// [`BarElement`] decorator highlighting an active [`RegionChip`] with a subtle `accent_soft`
+/// [`BarElement`] decorator highlighting an active region tab with a subtle `accent_soft`
 /// surface fill and a crisp `2px` bottom `accent` underline.
 #[derive(Clone, Copy)]
 struct ActiveChip<E> {
@@ -244,8 +210,9 @@ impl BarElement for HairlineDivider {
     }
 }
 
-/// [`RenderLayer`] decorator painting the bottom command bar (`RegionChip` / `ActiveChip` tabs on
-/// the left, `1px` vertical [`HairlineDivider`], and contextual [`KeycapBadge`]s on the right).
+/// [`RenderLayer`] decorator painting the bottom command bar (`PaddedElement` / `ActiveChip`
+/// region tabs on the left, `1px` vertical [`HairlineDivider`], and borderless accent-key
+/// [`ShortcutLabel`]s on the right).
 #[derive(Clone, Copy, Debug)]
 pub struct CommandBarLayer<L> {
     origin: L,
@@ -282,10 +249,13 @@ impl<L: RenderLayer> RenderLayer for CommandBarLayer<L> {
         let chrome = scene.chrome();
         let hints = PowerModalHints::new(
             CappedHints::new(
-                AppScopedHints::new(
-                    NavFocusHints::new(chrome.nav_focus()),
-                    chrome.nav_focus(),
-                    chrome.app_hints(),
+                SearchOpenHints::new(
+                    AppScopedHints::new(
+                        NavFocusHints::new(chrome.nav_focus()),
+                        chrome.nav_focus(),
+                        chrome.app_hints(),
+                    ),
+                    scene.intent().visibility(),
                 ),
                 MAX_CONTEXT_HINTS,
             ),
@@ -296,14 +266,27 @@ impl<L: RenderLayer> RenderLayer for CommandBarLayer<L> {
         let mut cursor = BarCursor::new(bar.x().saturating_add(10), bar);
         if let RegionStrip::Visible(active_tab) = content.regions() {
             for tab in RegionTab::ALL {
-                cursor = if active_tab == Some(tab) {
+                cursor = if active_tab == tab {
                     cursor.place(
                         &mut clipped,
-                        ActiveChip::new(RegionChip::active_label(tab, theme), theme),
+                        ActiveChip::new(
+                            PaddedElement::new(
+                                ShortcutLabel::new(tab.hint(), theme.accent, theme.text),
+                                CHIP_PAD_X,
+                            ),
+                            theme,
+                        ),
                         CHIP_GAP,
                     )
                 } else {
-                    cursor.place(&mut clipped, RegionChip::inactive(tab, theme), CHIP_GAP)
+                    cursor.place(
+                        &mut clipped,
+                        PaddedElement::new(
+                            ShortcutLabel::new(tab.hint(), theme.accent, theme.text_soft),
+                            CHIP_PAD_X,
+                        ),
+                        CHIP_GAP,
+                    )
                 };
             }
             if !content.actions().is_empty() {
@@ -311,7 +294,7 @@ impl<L: RenderLayer> RenderLayer for CommandBarLayer<L> {
                     .shifted(DIVIDER_MARGIN.saturating_sub(CHIP_GAP))
                     .place(
                         &mut clipped,
-                        HairlineDivider::new(theme.border_soft),
+                        HairlineDivider::new(theme.text_muted),
                         DIVIDER_MARGIN,
                     );
             }
@@ -320,7 +303,7 @@ impl<L: RenderLayer> RenderLayer for CommandBarLayer<L> {
         for &hint in content.actions() {
             cursor = cursor.place(
                 &mut clipped,
-                KeycapBadge::new(hint, theme, theme.text_soft),
+                ShortcutLabel::new(hint, theme.accent, theme.text_soft),
                 ACTION_GAP,
             );
         }
@@ -381,11 +364,13 @@ mod tests {
     fn command_bar_moves_active_region_underline_and_hides_tabs_under_power_modal() {
         let (status_x, status_w) =
             accent_xs_on_bottom_row(NavFocus::NavStatus, PowerModalState::Closed);
+        let (search_x, search_w) =
+            accent_xs_on_bottom_row(NavFocus::NavSearch, PowerModalState::Closed);
         let (app_x, app_w) = accent_xs_on_bottom_row(NavFocus::Typing, PowerModalState::Closed);
         let (rail_x, rail_w) = accent_xs_on_bottom_row(NavFocus::NavTasks, PowerModalState::Closed);
 
-        assert!(status_w > 20 && app_w > 20 && rail_w > 20);
-        assert!(status_x < app_x && app_x < rail_x);
+        assert!(status_w > 20 && search_w > 20 && app_w > 20 && rail_w > 20);
+        assert!(status_x < search_x && search_x < app_x && app_x < rail_x);
 
         let (_, modal_accent_count) =
             accent_xs_on_bottom_row(NavFocus::Typing, PowerModalState::Open { selected: 0 });

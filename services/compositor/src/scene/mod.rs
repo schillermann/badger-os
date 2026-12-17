@@ -28,7 +28,8 @@ pub use nav::{
     AppScopedHints, CappedHints, ClampedListNav, CommandBarContent, CommandHints, CyclicListNav,
     FullscreenAwareNav, KeyHint, NavDirection, NavFocus, NavFocusHints, NavStep, Navigation,
     PowerAction, PowerModalHints, PowerModalState, RailAwareNav, RegionRingNav, RegionStrip,
-    RegionTab, SearchVisibility, SplitAwareNav, StatusPillAction, VerticalDirection, VerticalStep,
+    RegionTab, SearchOpenHints, SearchVisibility, SplitAwareNav, StatusPillAction,
+    VerticalDirection, VerticalStep,
 };
 
 use badger_intent::ProposalList;
@@ -131,6 +132,12 @@ impl<'a> IntentOverlay<'a> {
     #[must_use]
     pub const fn query(&self) -> &'a str {
         self.query
+    }
+
+    /// Typed visibility of the Central Intent Surface.
+    #[must_use]
+    pub const fn visibility(&self) -> SearchVisibility {
+        self.visibility
     }
 
     /// Whether the Central Intent Surface is open.
@@ -1091,8 +1098,26 @@ mod tests {
             PowerModalState::Closed,
         );
         let in_app = in_app_hints.content();
-        assert_eq!(in_app.regions(), RegionStrip::Visible(Some(RegionTab::App)));
+        assert_eq!(in_app.regions(), RegionStrip::Visible(RegionTab::App));
         assert_eq!(in_app.actions(), &app_hints[..2]);
+
+        let in_search_hints = PowerModalHints::new(
+            SearchOpenHints::new(
+                AppScopedHints::new(
+                    NavFocusHints::new(NavFocus::Typing),
+                    NavFocus::Typing,
+                    &app_hints,
+                ),
+                SearchVisibility::Open,
+            ),
+            PowerModalState::Closed,
+        );
+        let in_search = in_search_hints.content();
+        assert_eq!(in_search.regions(), RegionStrip::Visible(RegionTab::Search));
+        assert_eq!(
+            in_search.actions(),
+            NavFocusHints::new(NavFocus::NavSearch).content().actions()
+        );
 
         let in_status_hints = PowerModalHints::new(
             AppScopedHints::new(
@@ -1103,10 +1128,7 @@ mod tests {
             PowerModalState::Closed,
         );
         let in_status = in_status_hints.content();
-        assert_eq!(
-            in_status.regions(),
-            RegionStrip::Visible(Some(RegionTab::Status))
-        );
+        assert_eq!(in_status.regions(), RegionStrip::Visible(RegionTab::Status));
         assert_eq!(
             in_status.actions(),
             NavFocusHints::new(NavFocus::NavStatus).content().actions()

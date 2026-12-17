@@ -54,11 +54,13 @@ impl KeyHint {
     }
 }
 
-/// One of the 3 top-level desktop regions pinned on the left side of the bottom command bar.
+/// One of the 4 top-level desktop regions pinned on the left side of the bottom command bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RegionTab {
     /// Top-left Status Pill (`Alt+S`).
     Status,
+    /// Central Intent Search (`Alt+Space`).
+    Search,
     /// Active workspace application (`Alt+A`).
     App,
     /// Right-side Active Tasks Rail (`Alt+R`).
@@ -67,16 +69,16 @@ pub enum RegionTab {
 
 impl RegionTab {
     /// Canonical left-to-right order of the desktop region tabs.
-    pub const ALL: [Self; 3] = [Self::Status, Self::App, Self::Rail];
+    pub const ALL: [Self; 4] = [Self::Status, Self::Search, Self::App, Self::Rail];
 
-    /// Resolves which region tab is active under `focus`, if any (`NavSearch` highlights none).
+    /// Resolves which region tab is active under `focus`.
     #[must_use]
-    pub const fn for_focus(focus: NavFocus) -> Option<Self> {
+    pub const fn for_focus(focus: NavFocus) -> Self {
         match focus {
-            NavFocus::NavStatus => Some(Self::Status),
-            NavFocus::Typing | NavFocus::NavApp => Some(Self::App),
-            NavFocus::NavTasks => Some(Self::Rail),
-            NavFocus::NavSearch => None,
+            NavFocus::NavStatus => Self::Status,
+            NavFocus::NavSearch => Self::Search,
+            NavFocus::Typing | NavFocus::NavApp => Self::App,
+            NavFocus::NavTasks => Self::Rail,
         }
     }
 
@@ -85,6 +87,7 @@ impl RegionTab {
     pub const fn hint(self) -> KeyHint {
         match self {
             Self::Status => KeyHint::new("ALT+S", "STATUS"),
+            Self::Search => KeyHint::new("ALT+SPACE", "SEARCH"),
             Self::App => KeyHint::new("ALT+A", "APP"),
             Self::Rail => KeyHint::new("ALT+R", "RAIL"),
         }
@@ -96,8 +99,8 @@ impl RegionTab {
 pub enum RegionStrip {
     /// Region switcher hidden under exclusive Trusted-Path modal focus lock.
     Hidden,
-    /// Region switcher visible with optional active [`RegionTab`] highlight.
-    Visible(Option<RegionTab>),
+    /// Region switcher visible with the active [`RegionTab`] highlighted.
+    Visible(RegionTab),
 }
 
 /// Immutable structured content rendered by the bottom command bar for one frame.
@@ -140,7 +143,11 @@ pub trait CommandHints {
     fn content(&self) -> CommandBarContent<'_>;
 }
 
-const TYPING_HINTS: [KeyHint; 1] = [KeyHint::new("ALT+SPACE", "SEARCH")];
+const TYPING_HINTS: [KeyHint; 3] = [
+    KeyHint::new("ALT+T", "SPLIT"),
+    KeyHint::new("ALT+F", "FULL"),
+    KeyHint::new("ALT+Q", "CLOSE"),
+];
 const STATUS_HINTS: [KeyHint; 5] = [
     KeyHint::new("A/D", "PICK"),
     KeyHint::new("ENTER", "OPEN"),
@@ -258,6 +265,34 @@ impl<H: CommandHints> CommandHints for CappedHints<H> {
         let actions = base.actions();
         let limit = self.max_actions.min(actions.len());
         CommandBarContent::new(base.regions(), &actions[..limit])
+    }
+}
+
+/// [`CommandHints`] decorator activating the [`RegionTab::Search`] tab and Search action hints
+/// whenever the Central Intent Search overlay is [`SearchVisibility::Open`] (including while
+/// typing queries in [`NavFocus::Typing`]); delegates to `origin` otherwise.
+#[derive(Clone, Copy, Debug)]
+pub struct SearchOpenHints<H> {
+    origin: H,
+    visibility: SearchVisibility,
+}
+
+impl<H> SearchOpenHints<H> {
+    /// Code-free primary constructor decorating `origin`.
+    #[must_use]
+    pub const fn new(origin: H, visibility: SearchVisibility) -> Self {
+        Self { origin, visibility }
+    }
+}
+
+impl<H: CommandHints> CommandHints for SearchOpenHints<H> {
+    fn content(&self) -> CommandBarContent<'_> {
+        match self.visibility {
+            SearchVisibility::Open => {
+                CommandBarContent::new(RegionStrip::Visible(RegionTab::Search), &SEARCH_HINTS)
+            }
+            SearchVisibility::Closed => self.origin.content(),
+        }
     }
 }
 

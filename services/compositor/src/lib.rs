@@ -57,10 +57,11 @@ pub use scene::{
     OverlayGeometry, PillGeometry, PointerControls, PowerAction, PowerModalControls,
     PowerModalHints, PowerModalState, RailAwareNav, RailPeek, RailView, RealmGateCommand,
     RealmGateScene, RealmGateStatus, RegionRingNav, RegionStrip, RegionTab, ResizeControls,
-    ResponsiveTopBar, SearchControls, SearchVisibility, SettingsControls, SizedStageLayout,
-    SlotStageLayout, SplitAwareNav, StackedTopBar, StageCardLayout, StageGeometry,
-    StatusPillAction, StatusPillControls, StatusTelemetry, TaskRailControls, TopBarGeometry,
-    TopBarLayout, UiFrame, VerticalDirection, VerticalStep, DEFAULT_RAIL_PEEK_MS, RESIZE_GRIP_SIZE,
+    ResponsiveTopBar, SearchControls, SearchOpenHints, SearchVisibility, SettingsControls,
+    SizedStageLayout, SlotStageLayout, SplitAwareNav, StackedTopBar, StageCardLayout,
+    StageGeometry, StatusPillAction, StatusPillControls, StatusTelemetry, TaskRailControls,
+    TopBarGeometry, TopBarLayout, UiFrame, VerticalDirection, VerticalStep, DEFAULT_RAIL_PEEK_MS,
+    RESIZE_GRIP_SIZE,
 };
 pub use shape::{
     AntiAliased, Capsule, Difference, Disc, Intersection, Ring, Rotated45, RoundedRectShape, Shape,
