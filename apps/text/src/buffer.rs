@@ -172,7 +172,7 @@ impl Selection {
 }
 
 /// Zero-heap UTF-8 plain-text buffer backed by a fixed byte array.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TextBuffer<const CAP: usize = DEFAULT_DOC_BYTES> {
     bytes: [u8; CAP],
     len: usize,
@@ -495,7 +495,7 @@ impl EditRecord {
 }
 
 /// Bounded zero-heap undo/redo history ring.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct RingHistory<const CAP: usize = DEFAULT_HISTORY_CAP> {
     slots: [Option<EditRecord>; CAP],
     len: usize,

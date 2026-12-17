@@ -160,7 +160,7 @@ impl ViewState {
 
 /// Interactive editor session parameterized over any [`StructureLens`] and [`DiagnosticSource`]
 /// (including arbitrary decorator stacks).
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct EditorSession<
     L,
     D,

@@ -17,6 +17,7 @@ dependencies = [
  "badger-shell",
  "badger-storage",
  "badger-store",
+ "badger-text",
  "badger-virtio",
  "badger-virtio-gpu",
  "badger-virtio-input",

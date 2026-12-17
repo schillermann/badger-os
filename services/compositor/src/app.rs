@@ -31,6 +31,13 @@ pub enum AppInput {
     Backspace,
     /// Enter / confirm key.
     Enter,
+    /// Escape key (e.g. toggling an app-internal Write/Navigate mode).
+    Escape,
+    /// Directional arrow keys delivered while the app card has typing focus.
+    ArrowUp,
+    ArrowDown,
+    ArrowLeft,
+    ArrowRight,
     /// Triggered [`crate::UiNode::Action`] identifier (e.g. from clicking a tactile button).
     Action(u16),
 }

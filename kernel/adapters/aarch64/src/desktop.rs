@@ -7,6 +7,11 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use badger_abi::{CapSlot, ChannelHandle, TaskStatus};
 use badger_calc::{BudgetedEvaluator, CalcInlineAnswer, CalcSession, ParsedEvaluator};
+use badger_text::{
+    ClampedLens, DiagnosticList, DocumentKind, DualModeKeymap, EditorSession, Keymap, ModeHudUi,
+    NullDiagnostics, ProseLens, TextBuffer, TextKey, TextViewportUi, ViewState,
+    DEFAULT_VIEWPORT_LINES,
+};
 use badger_compositor::{
     AppHost, AppInput, CardBody, Chrome, ClampedListNav, CyclicListNav, DesktopCommand,
     DesktopCompositor, DesktopControls, DesktopKeyControls, DesktopLayoutMetrics, DesktopScene,
@@ -1213,6 +1218,7 @@ impl UiTreeSource for AccessibilitySettingsUi {
 enum LocalApp {
     Settings,
     Calculator(CalcSession<BudgetedEvaluator<ParsedEvaluator>, 4>),
+    Text(EditorSession<ClampedLens<ProseLens>, NullDiagnostics, 512, 8>),
 }
 
 /// Fixed-capacity slot binding one [`TaskId`] to its isolated [`LocalApp`] instance.
@@ -1283,6 +1289,16 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<MAX_SLOTS> {
                 seed,
                 BudgetedEvaluator::new(ParsedEvaluator::new(), 1024),
             )),
+            TaskKind::Note => {
+                let buf = TextBuffer::<512>::parse(seed).unwrap_or_else(|_| TextBuffer::empty());
+                LocalApp::Text(EditorSession::new(
+                    buf,
+                    ViewState::initial(DocumentKind::Prose),
+                    ClampedLens::new(ProseLens::new()),
+                    NullDiagnostics::new(),
+                    DiagnosticList::empty(),
+                ))
+            }
             _ => return,
         };
         if let Some(existing) = self.find_slot_mut(task_id) {
@@ -1319,7 +1335,31 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<MAX_SLOTS> {
                     let _ = calc.commit();
                     true
                 }
+                AppInput::Escape
+                | AppInput::ArrowUp
+                | AppInput::ArrowDown
+                | AppInput::ArrowLeft
+                | AppInput::ArrowRight => false,
             },
+            LocalApp::Text(session) => {
+                let text_key = match input {
+                    AppInput::Char(ch) => TextKey::Char(ch),
+                    AppInput::Backspace => TextKey::Backspace,
+                    AppInput::Enter => TextKey::Enter,
+                    AppInput::Escape => TextKey::Escape,
+                    AppInput::ArrowUp => TextKey::Up,
+                    AppInput::ArrowDown => TextKey::Down,
+                    AppInput::ArrowLeft => TextKey::Left,
+                    AppInput::ArrowRight => TextKey::Right,
+                    AppInput::Action(_) => return false,
+                };
+                if let Some(action) = DualModeKeymap::new().translate(session.mode(), text_key) {
+                    let _ = session.apply(action);
+                    true
+                } else {
+                    false
+                }
+            }
             LocalApp::Settings => false,
         }
     }
@@ -1329,6 +1369,13 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<MAX_SLOTS> {
         match slot.app {
             LocalApp::Settings => Some(AccessibilitySettingsUi::new(self.settings).ui_tree()),
             LocalApp::Calculator(mut calc) => Some(calc.ui_tree()),
+            LocalApp::Text(session) => Some(
+                ModeHudUi::new(
+                    TextViewportUi::new(&session, DEFAULT_VIEWPORT_LINES),
+                    session.hud(),
+                )
+                .ui_tree(),
+            ),
         }
     }
 }
@@ -1485,6 +1532,43 @@ impl DesktopSession {
                 self.workspace
                     .focused_id()
                     .is_some_and(|id| self.apps.deliver(id, AppInput::Enter))
+            }
+            InputEvent::Escape
+                if self.nav.focus() == NavFocus::Typing
+                    && !self.effective_search().is_open()
+                    && !matches!(self.workspace.layout(), WorkspaceLayout::Fullscreen(_)) =>
+            {
+                self.workspace
+                    .focused_id()
+                    .is_some_and(|id| self.apps.deliver(id, AppInput::Escape))
+            }
+            InputEvent::ArrowUp
+                if self.nav.focus() == NavFocus::Typing && !self.effective_search().is_open() =>
+            {
+                self.workspace
+                    .focused_id()
+                    .is_some_and(|id| self.apps.deliver(id, AppInput::ArrowUp))
+            }
+            InputEvent::ArrowDown
+                if self.nav.focus() == NavFocus::Typing && !self.effective_search().is_open() =>
+            {
+                self.workspace
+                    .focused_id()
+                    .is_some_and(|id| self.apps.deliver(id, AppInput::ArrowDown))
+            }
+            InputEvent::ArrowLeft
+                if self.nav.focus() == NavFocus::Typing && !self.effective_search().is_open() =>
+            {
+                self.workspace
+                    .focused_id()
+                    .is_some_and(|id| self.apps.deliver(id, AppInput::ArrowLeft))
+            }
+            InputEvent::ArrowRight
+                if self.nav.focus() == NavFocus::Typing && !self.effective_search().is_open() =>
+            {
+                self.workspace
+                    .focused_id()
+                    .is_some_and(|id| self.apps.deliver(id, AppInput::ArrowRight))
             }
             _ => false,
         }
