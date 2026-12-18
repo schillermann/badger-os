@@ -47,8 +47,8 @@ use badger_virtio_gpu::{
 };
 use badger_virtio_input::{
     evdev, AuditedInputSource, CountedInputSource, EvdevInputSource, FakeRawEventSource,
-    InputSource, NoRepeatRawSource, PointerBounds, RawInputEvent, ResizableInput, RingInputLog,
-    VirtioInput, VirtioInputMemory,
+    InputSource, NoToggleRepeatRawSource, PointerBounds, RawInputEvent, ResizableInput,
+    RingInputLog, VirtioInput, VirtioInputMemory,
 };
 use badger_workspace::{RailMode, SplitSlot, TaskId, TaskKind, Workspace, WorkspaceLayout};
 
@@ -179,7 +179,7 @@ type LiveGpu = AuditedDisplay<
 type LiveInput = AuditedInputSource<
     CountedInputSource<
         EvdevInputSource<
-            NoRepeatRawSource<
+            NoToggleRepeatRawSource<
                 VirtioInput<'static, Aarch64VirtioBus, CoherentCache, LinearOffsetMap>,
             >,
         >,
@@ -691,12 +691,77 @@ impl ProvisionedAuthority {
     }
 }
 
-/// Snapshot of the active task (and split slot, if any) captured before live-previewing
-/// tasks inside `NavTasks`, allowing `Escape` to revert cleanly.
+/// Immutable snapshot of the [`WorkspaceLayout`] captured before live-previewing tasks inside
+/// `NavTasks`, so browsing never corrupts the partner split half and `Escape` reverts cleanly.
 #[derive(Clone, Copy)]
 struct RailPreviewOrigin {
-    task_id: TaskId,
-    split_slot: Option<SplitSlot>,
+    layout: WorkspaceLayout,
+}
+
+impl RailPreviewOrigin {
+    const fn capture(layout: WorkspaceLayout) -> Option<Self> {
+        match layout {
+            WorkspaceLayout::Empty => None,
+            _ => Some(Self { layout }),
+        }
+    }
+
+    fn contains(self, id: TaskId) -> bool {
+        match self.layout {
+            WorkspaceLayout::SingleFocus(t) | WorkspaceLayout::Fullscreen(t) => t == id,
+            WorkspaceLayout::Split { left, right, .. } => left == id || right == id,
+            WorkspaceLayout::Empty => false,
+        }
+    }
+
+    fn preview(self, workspace: &mut Workspace, target: TaskId) {
+        match self.layout {
+            WorkspaceLayout::Split {
+                left,
+                right,
+                active,
+            } => {
+                if target == left {
+                    let _ = workspace.focus_pair(left, right, SplitSlot::Left);
+                } else if target == right {
+                    let _ = workspace.focus_pair(left, right, SplitSlot::Right);
+                } else {
+                    match active {
+                        SplitSlot::Left => {
+                            let _ = workspace.focus_pair(target, right, SplitSlot::Left);
+                        }
+                        SplitSlot::Right => {
+                            let _ = workspace.focus_pair(left, target, SplitSlot::Right);
+                        }
+                    }
+                }
+            }
+            WorkspaceLayout::SingleFocus(_)
+            | WorkspaceLayout::Fullscreen(_)
+            | WorkspaceLayout::Empty => {
+                let _ = workspace.focus_task(target);
+            }
+        }
+    }
+
+    fn restore(self, workspace: &mut Workspace) {
+        match self.layout {
+            WorkspaceLayout::Split {
+                left,
+                right,
+                active,
+            } => {
+                let _ = workspace.focus_pair(left, right, active);
+            }
+            WorkspaceLayout::SingleFocus(id) => {
+                let _ = workspace.focus_single(id);
+            }
+            WorkspaceLayout::Fullscreen(id) => {
+                let _ = workspace.focus_task(id);
+            }
+            WorkspaceLayout::Empty => {}
+        }
+    }
 }
 
 /// Snapshot of an active Live-Split-Picker session (`Alt+T` on a single task in Typing mode):
@@ -876,11 +941,8 @@ impl NavCursor {
     }
 
     fn focus_task_rail(&mut self, workspace: &Workspace) {
-        let session = match workspace.focused_id() {
-            Some(task_id) => RailSession::Preview(RailPreviewOrigin {
-                task_id,
-                split_slot: workspace.active_split_slot(),
-            }),
+        let session = match RailPreviewOrigin::capture(workspace.layout()) {
+            Some(origin) => RailSession::Preview(origin),
             None => RailSession::Idle,
         };
         self.focus = DesktopFocus::TaskRail(session);
@@ -962,11 +1024,8 @@ impl NavCursor {
 
     fn capture_rail_preview(&mut self, workspace: &Workspace) {
         if matches!(self.focus, DesktopFocus::TaskRail(RailSession::Idle)) {
-            if let Some(task_id) = workspace.focused_id() {
-                self.focus = DesktopFocus::TaskRail(RailSession::Preview(RailPreviewOrigin {
-                    task_id,
-                    split_slot: workspace.active_split_slot(),
-                }));
+            if let Some(origin) = RailPreviewOrigin::capture(workspace.layout()) {
+                self.focus = DesktopFocus::TaskRail(RailSession::Preview(origin));
             }
         }
     }
@@ -987,16 +1046,9 @@ impl NavCursor {
         }
     }
 
-    const fn rail_preview_slot(&self) -> Option<SplitSlot> {
+    const fn rail_preview_origin(&self) -> Option<RailPreviewOrigin> {
         match self.focus {
-            DesktopFocus::TaskRail(RailSession::Preview(origin)) => origin.split_slot,
-            _ => None,
-        }
-    }
-
-    const fn rail_preview_task_id(&self) -> Option<TaskId> {
-        match self.focus {
-            DesktopFocus::TaskRail(RailSession::Preview(origin)) => Some(origin.task_id),
+            DesktopFocus::TaskRail(RailSession::Preview(origin)) => Some(origin),
             _ => None,
         }
     }
@@ -1587,14 +1639,10 @@ impl DesktopSession {
                 .workspace
                 .focused_id()
                 .is_some_and(|id| apps.deliver(id, AppInput::Enter)),
-            InputEvent::Escape
-                if app_focused
-                    && !matches!(self.workspace.layout(), WorkspaceLayout::Fullscreen(_)) =>
-            {
-                self.workspace
-                    .focused_id()
-                    .is_some_and(|id| apps.deliver(id, AppInput::Escape))
-            }
+            InputEvent::Escape if app_focused => self
+                .workspace
+                .focused_id()
+                .is_some_and(|id| apps.deliver(id, AppInput::Escape)),
             InputEvent::ArrowUp if app_focused => self
                 .workspace
                 .focused_id()
@@ -2019,14 +2067,12 @@ impl DesktopSession {
             .nth(self.nav.rail_selected())
             .map(|t| t.id());
         if let Some(id) = target {
-            if let Some(slot) = self
-                .nav
-                .rail_preview_slot()
-                .or_else(|| self.workspace.active_split_slot())
-            {
-                let _ = self.workspace.focus_split_slot(slot);
+            match self.nav.rail_preview_origin() {
+                Some(origin) => origin.preview(&mut self.workspace, id),
+                None => {
+                    let _ = self.workspace.focus_task(id);
+                }
             }
-            let _ = self.workspace.focus_task(id);
         }
         true
     }
@@ -2042,10 +2088,7 @@ impl DesktopSession {
             return true;
         }
         if let Some(origin) = self.nav.take_rail_preview() {
-            if let Some(slot) = origin.split_slot {
-                let _ = self.workspace.focus_split_slot(slot);
-            }
-            let _ = self.workspace.focus_task(origin.task_id);
+            origin.restore(&mut self.workspace);
         }
         self.nav.sync_rail(&self.workspace);
         self.nav.focus_app();
@@ -2062,14 +2105,12 @@ impl DesktopSession {
         }
         let target = self.workspace.tasks().nth(idx).map(|t| t.id());
         if let Some(id) = target {
-            if let Some(slot) = self
-                .nav
-                .rail_preview_slot()
-                .or_else(|| self.workspace.active_split_slot())
-            {
-                let _ = self.workspace.focus_split_slot(slot);
+            match self.nav.rail_preview_origin() {
+                Some(origin) => origin.preview(&mut self.workspace, id),
+                None => {
+                    let _ = self.workspace.focus_task(id);
+                }
             }
-            let _ = self.workspace.focus_task(id);
             self.nav.set_rail_selected(idx);
             self.nav.focus_app();
             true
@@ -2086,7 +2127,11 @@ impl DesktopSession {
         if self.workspace.close_task(id).is_err() {
             return false;
         }
-        if self.nav.rail_preview_task_id() == Some(id) || self.nav.split_picker_anchor() == Some(id)
+        if self
+            .nav
+            .rail_preview_origin()
+            .is_some_and(|origin| origin.contains(id))
+            || self.nav.split_picker_anchor() == Some(id)
         {
             self.nav.clear_rail_session();
         }
@@ -2510,7 +2555,7 @@ impl NavSelfTest {
 
         let mut source = AuditedInputSource::new(
             CountedInputSource::new(EvdevInputSource::new(
-                NoRepeatRawSource::new(scripted),
+                NoToggleRepeatRawSource::new(scripted),
                 PointerBounds::new(geometry.width(), geometry.height()),
             )),
             RingInputLog::<16>::new(),
@@ -2569,7 +2614,7 @@ impl NavSelfTest {
             .expect("desktop must remain active after split toggle");
         assert_eq!(session.nav_focus(), NavFocus::Typing);
         assert_eq!(session.layout().active_split_slot(), Some(SplitSlot::Left));
-        assert_eq!(session.rail_selected(), 2);
+        assert_eq!(session.rail_selected(), 0);
 
         // Pressing Alt+A while Intent Search is open returns to the same split half without toggling.
         assert!(gated.apply(InputEvent::AltChar(' '), geometry));
@@ -2850,7 +2895,7 @@ impl<P: MachinePower> QemuDesktop<P> {
         .expect("VirtIO-Input initialization failed");
         let mut input = AuditedInputSource::new(
             CountedInputSource::new(EvdevInputSource::new(
-                NoRepeatRawSource::new(raw_input),
+                NoToggleRepeatRawSource::new(raw_input),
                 PointerBounds::new(geometry.width(), geometry.height()),
             )),
             RingInputLog::<8>::new(),

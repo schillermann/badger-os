@@ -16,30 +16,30 @@ Systematische Tiefenprüfung des grafischen Desktop-Pfads (**VirtIO-Input → Ev
   - **Problem:** `CapsLockToggle` ist ein No-Op, aber `focus_task_at` (bei `Enter` in der Task-Rail) und `open_settings_app` setzen noch `NavFocus::NavApp`. `handle_app_input` liefert Tasteneingaben jedoch nur bei `NavFocus::Typing` an Apps — stattdessen fängt `GlobalNavControls` Einzelbuchstaben (`f`, `t`, `r`, `e`, `q`, `Space`) ab. Im Split wechselt `Alt+A` aus `NavApp` heraus zudem direkt in die andere Hälfte, statt Tippen zu ermöglichen.
   - **Ziel:** Konsequent modeless: App-Fokus ist immer `Typing` (`DesktopFocus::App`). *(Umgesetzt in `DesktopSession`; `NavFocus::NavApp` wird nicht mehr betreten.)*
 
-- [ ] **`Esc`-Kollision im Fullscreen auflösen (blockiert `WRITE ↔ NAVI` im Text-Editor)**
+- [x] **`Esc`-Kollision im Fullscreen auflösen (blockiert `WRITE ↔ NAVI` im Text-Editor)**
   - **Fundstelle:** `kernel/adapters/aarch64/src/desktop.rs` (`handle_app_input`, `InputEvent::Escape`)
   - **Problem:** Im Fullscreen wird `Escape` vor `apps.deliver(...)` abgefangen, um Fullscreen zu verlassen. Dadurch kann man in `badger-text` im Fullscreen nicht mehr per `Esc` zwischen `WRITE` und `NAVI` wechseln.
-  - **Ziel:** Klare Modalitätsgrenze — `Alt+...` gehört exklusiv dem Desktop (Fullscreen rein/raus über `Alt+F`), `Esc` gehört immer der aktuell fokussierten Region (bei App-Fokus immer an die App).
+  - **Ziel:** Klare Modalitätsgrenze — `Alt+...` gehört exklusiv dem Desktop (Fullscreen rein/raus über `Alt+F`), `Esc` gehört immer der aktuell fokussierten Region (bei App-Fokus immer zuerst an die App; nicht-modale Apps fallen weiterhin auf `Dismiss` durch). *(Umgesetzt.)*
 
-- [ ] **`Space`-Durchfall aus Apps in `SearchControls` verhindern**
+- [x] **`Space`-Durchfall aus Apps in `SearchControls` verhindern**
   - **Fundstelle:** `kernel/adapters/aarch64/src/desktop.rs` (`LocalAppHost::deliver`) & `services/compositor/src/scene/controls.rs` (`SearchControls`)
   - **Problem:** Konsumiert eine App `Space` nicht (`badger-text` im `NAVI`-Modus oder `badger-calc`), liefert `deliver()` `false` und `SearchControls` fängt `(Closed, Typing, ' ') => OpenSearch` ab. Ein versehentlicher Druck auf die Leertaste reißt den Nutzer aus der App in die Intent Search (obwohl Search auf `Alt+Space` liegt).
-  - **Ziel:** Bare `Space` bei App-Fokus nicht mehr als `OpenSearch` interpretieren (nur `Alt+Space` / `Ctrl+K`), oder nicht konsumierte Printable-Keys bei App-Fokus nicht in globale Desktop-Controls durchfallen lassen.
+  - **Ziel:** Bare `Space` bei App-Fokus nicht mehr als `OpenSearch` interpretieren (nur `Alt+Space` / `Ctrl+K`). *(Umgesetzt & in `badger-compositor` getestet.)*
 
-- [ ] **Rail-Preview im Split ohne Zerstörung der anderen Split-Hälfte reparieren**
-  - **Fundstelle:** `kernel/adapters/aarch64/src/desktop.rs` (`step_task_rail`, `FocusApp`)
-  - **Problem:** Im Split `(Links = A, Rechts = B)` überschreibt bloßes Durchblättern in der Rail (`Alt+R` → `S` → `S` → `W`) dauerhaft den linken Slot mit `C`, ohne dass `Enter` gedrückt wurde. Verlässt man die Rail per `Alt+A` statt `Esc`, ruft `FocusApp` `clear_rail_preview()` statt `cancel_task_rail_preview()` auf und schreibt den ungewollten Zustand fest.
-  - **Ziel:** Preview darf beim Verlassen ohne `Enter` (auch via `Alt+A`/`Alt+S`) sauber auf den ursprünglichen Split-Zustand `(left, right, active)` zurückrollen, und das Weiterblättern über bereits sichtbare Split-Slots darf den Partner-Slot nicht permanent überschreiben.
+- [x] **Rail-Preview im Split ohne Zerstörung der anderen Split-Hälfte reparieren**
+  - **Fundstelle:** `kernel/adapters/aarch64/src/desktop.rs` (`RailPreviewOrigin`, `step_task_rail`, `cancel_task_rail_preview`, `focus_task_at`)
+  - **Problem:** Im Split `(Links = A, Rechts = B)` überschreibt bloßes Durchblättern in der Rail (`Alt+R` → `S` → `S` → `W`) dauerhaft den linken Slot mit `C`, ohne dass `Enter` gedrückt wurde.
+  - **Ziel:** `RailPreviewOrigin` sichert das vollständige `WorkspaceLayout` und wendet `preview()` / `restore()` so an, dass der Partner-Slot beim Durchblättern immer erhalten bleibt. *(Umgesetzt & im QEMU-`NavSelfTest` verifiziert.)*
 
 - [x] **`Q` / `Alt+Q` während aktivem `SplitPicker` / `RailPreview` absichern**
   - **Fundstelle:** `kernel/adapters/aarch64/src/desktop.rs` (`close_task_at`, `close_focused_task`)
   - **Problem:** `close_task_at` prüft beim Schließen nur `rail_preview_task_id()`, nicht `split_picker_anchor()`. Wird der gepinnte Anchor-Task geschlossen, hält `SplitPickerState` eine tote `TaskId`. `close_focused_task` (`Alt+Q`) räumt `rail_session` gar nicht auf.
   - **Ziel:** Beim Schließen des Anchor-Tasks oder fokussierten Tasks `RailSession` sauber abbrechen/zurücksetzen. *(Umgesetzt in `close_task_at` & `close_focused_task`.)*
 
-- [ ] **Key-Repeat für Eingabe- & Navigationstasten wieder ermöglichen**
-  - **Fundstelle:** `drivers/virtio-input/src/lib.rs` (`NoRepeatRawSource`) & `kernel/adapters/aarch64/src/desktop.rs` (`QemuDesktop::activate`)
+- [x] **Key-Repeat für Eingabe- & Navigationstasten wieder ermöglichen**
+  - **Fundstelle:** `drivers/virtio-input/src/lib.rs` (`NoToggleRepeatRawSource`) & `kernel/adapters/aarch64/src/desktop.rs` (`QemuDesktop::activate`)
   - **Problem:** `NoRepeatRawSource` verwirft pauschal **alle** `KEY_REPEAT`-Events. Gedrückthalten von `Backspace`, Pfeiltasten oder `WASD` im Text-Editor funktioniert nicht.
-  - **Ziel:** Key-Repeat nur für Toggle-/One-Shot-Tasten (`CapsLock`, `Alt+...`-Toggles) unterdrücken, nicht für Backspace, Pfeile und normale Tasten.
+  - **Ziel:** `NoToggleRepeatRawSource`-Decorator unterdrückt `KEY_REPEAT` nur für Toggle-Tasten (`CapsLock`, `Esc`), Modifier und `Alt+...`-Shortcuts, während Editier-/Navigationstasten sauber wiederholen. *(Umgesetzt & in `badger-virtio-input` getestet.)*
 
 ---
 

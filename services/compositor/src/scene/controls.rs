@@ -276,7 +276,8 @@ impl<C: DesktopControls> DesktopControls for GlobalNavControls<C> {
 }
 
 /// [`DesktopControls`] decorator decoding Central Intent Search bindings (`W`/`S`, arrows,
-/// `Enter`, `Backspace`, typing when open, and `Space` to open from Typing mode).
+/// `Enter`, `Backspace`, and typing when open; opening Search is handled modelessly via
+/// `Alt+Space` / `Ctrl+K` so bare `Space` never leaks out of focused apps).
 #[derive(Clone, Copy, Debug)]
 pub struct SearchControls<C> {
     origin: C,
@@ -316,9 +317,6 @@ impl<C: DesktopControls> DesktopControls for SearchControls<C> {
             ) => Some(DesktopCommand::BackspaceSearch),
             (SearchVisibility::Open, NavFocus::Typing, InputEvent::KeyChar(ch)) => {
                 Some(DesktopCommand::TypeSearchChar(ch))
-            }
-            (SearchVisibility::Closed, NavFocus::Typing, InputEvent::KeyChar(' ')) => {
-                Some(DesktopCommand::OpenSearch)
             }
             _ => self.origin.command(focus, event),
         }

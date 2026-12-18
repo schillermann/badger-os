@@ -564,6 +564,70 @@ impl<R: RawEventSource> RawEventSource for NoRepeatRawSource<R> {
     }
 }
 
+/// [`RawEventSource`] decorator filtering out OS auto-repeat (`KEY_REPEAT`) **only** for
+/// one-shot toggle keys (`CapsLock`, `Escape`), modifier keys, and `Alt+...` desktop shortcuts,
+/// while preserving smooth key repeat for editing and navigation (`Backspace`, arrows, `WASD`).
+pub struct NoToggleRepeatRawSource<R> {
+    origin: R,
+    alt_left: bool,
+    alt_right: bool,
+}
+
+impl<R> NoToggleRepeatRawSource<R> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: R) -> Self {
+        Self {
+            origin,
+            alt_left: false,
+            alt_right: false,
+        }
+    }
+
+    /// Releases the inner raw event source.
+    #[must_use]
+    pub fn into_inner(self) -> R {
+        self.origin
+    }
+
+    const fn is_non_repeatable(&self, code: u16) -> bool {
+        self.alt_left
+            || self.alt_right
+            || matches!(
+                code,
+                evdev::KEY_CAPSLOCK
+                    | evdev::KEY_ESC
+                    | evdev::KEY_LEFTSHIFT
+                    | evdev::KEY_RIGHTSHIFT
+                    | evdev::KEY_LEFTCTRL
+                    | evdev::KEY_RIGHTCTRL
+                    | evdev::KEY_LEFTALT
+                    | evdev::KEY_RIGHTALT
+            )
+    }
+}
+
+impl<R: RawEventSource> RawEventSource for NoToggleRepeatRawSource<R> {
+    fn poll_raw(&mut self) -> Result<Option<RawInputEvent>, InputFault> {
+        loop {
+            let Some(raw) = self.origin.poll_raw()? else {
+                return Ok(None);
+            };
+            if raw.ev_type() == evdev::EV_KEY {
+                match raw.code() {
+                    evdev::KEY_LEFTALT => self.alt_left = raw.value() != evdev::KEY_RELEASE,
+                    evdev::KEY_RIGHTALT => self.alt_right = raw.value() != evdev::KEY_RELEASE,
+                    _ => {}
+                }
+                if raw.value() == evdev::KEY_REPEAT && self.is_non_repeatable(raw.code()) {
+                    continue;
+                }
+            }
+            return Ok(Some(raw));
+        }
+    }
+}
+
 /// Polymorphic keymap contract translating Linux evdev keycodes into printable characters.
 pub trait Keymap {
     /// Decodes `code` under `shifted` modifier state into a character, or `None` for non-printable keys.
@@ -1239,6 +1303,39 @@ mod tests {
 
         let mut source = EvdevInputSource::new(raw, PointerBounds::new(640, 480));
         assert_eq!(source.poll_event(), Ok(Some(InputEvent::Tab)));
+        assert_eq!(source.poll_event(), Ok(None));
+    }
+
+    #[test]
+    fn no_toggle_repeat_preserves_editing_repeat_and_blocks_toggle_and_alt_repeat() {
+        let mut raw = FakeRawEventSource::<16>::new();
+        // Editing/nav repeats pass through.
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_BACKSPACE)));
+        assert!(raw.push(RawInputEvent::key_repeat(evdev::KEY_BACKSPACE)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_W)));
+        assert!(raw.push(RawInputEvent::key_repeat(evdev::KEY_W)));
+        // Escape and CapsLock repeats are dropped.
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_ESC)));
+        assert!(raw.push(RawInputEvent::key_repeat(evdev::KEY_ESC)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_CAPSLOCK)));
+        assert!(raw.push(RawInputEvent::key_repeat(evdev::KEY_CAPSLOCK)));
+        // Alt+A repeat is dropped while Alt is held.
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_LEFTALT)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_A)));
+        assert!(raw.push(RawInputEvent::key_repeat(evdev::KEY_A)));
+        assert!(raw.push(RawInputEvent::key_release(evdev::KEY_LEFTALT)));
+
+        let mut source = EvdevInputSource::new(
+            NoToggleRepeatRawSource::new(raw),
+            PointerBounds::new(640, 480),
+        );
+        assert_eq!(source.poll_event(), Ok(Some(InputEvent::Backspace)));
+        assert_eq!(source.poll_event(), Ok(Some(InputEvent::Backspace)));
+        assert_eq!(source.poll_event(), Ok(Some(InputEvent::KeyChar('w'))));
+        assert_eq!(source.poll_event(), Ok(Some(InputEvent::KeyChar('w'))));
+        assert_eq!(source.poll_event(), Ok(Some(InputEvent::Escape)));
+        assert_eq!(source.poll_event(), Ok(Some(InputEvent::CapsLockToggle)));
+        assert_eq!(source.poll_event(), Ok(Some(InputEvent::AltChar('a'))));
         assert_eq!(source.poll_event(), Ok(None));
     }
 }
