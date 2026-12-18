@@ -18,6 +18,7 @@
 #![forbid(unsafe_code)]
 
 mod buffer;
+mod commands;
 mod diagnostics;
 mod format;
 mod keymap;
@@ -31,6 +32,7 @@ pub use buffer::{
     EditRecord, RingHistory, Selection, TextBuffer, TextFault, TextPos, DEFAULT_DOC_BYTES,
     DEFAULT_HISTORY_CAP, MAX_PATCH_BYTES,
 };
+pub use commands::EditorCommands;
 pub use diagnostics::{
     AuditedDiagnostics, BoundedDiagnostics, BracketDiagnostics, Diagnostic, DiagnosticAuditEvent,
     DiagnosticList, DiagnosticLog, DiagnosticSource, FakeDiagnostics, NullDiagnostics,
@@ -44,7 +46,7 @@ pub use format::{
 pub use keymap::{DualModeKeymap, FakeKeymap, Keymap, ReadOnlyKeymap, TextKey};
 pub use mode::{
     ClipboardHints, Direction, DocumentKind, EditorAction, EditorHints, EditorMode, InlineFormat,
-    ModeHints, SelectionHints, ZoomLevel,
+    JumpTarget, ModeHints, SelectionHints, ZoomLevel,
 };
 pub use session::{Clipboard, EditorSession, ViewState, MAX_CLIPBOARD_BYTES};
 pub use storage::{
@@ -152,10 +154,14 @@ mod tests {
         session.apply(EditorAction::Move(Direction::Down)).unwrap();
         assert_eq!(session.buffer().line_col(session.selection().start()).0, 3);
 
-        // Pressing EnterWriteAfter drills back into DETAIL mode at `fn beta() {`
-        session.apply(EditorAction::EnterWriteAfter).unwrap();
+        // Pressing ToggleMode drills back into DETAIL mode at `fn beta() {` without shifting cursor
+        session.apply(EditorAction::ToggleMode).unwrap();
         assert_eq!(session.mode(), EditorMode::Write);
         assert_eq!(session.zoom(), ZoomLevel::DETAIL);
+        assert_eq!(
+            session.buffer().line_col(session.selection().start()),
+            (3, 0)
+        );
     }
 
     #[test]
@@ -538,12 +544,45 @@ mod tests {
             map.translate(EditorMode::Navigate, TextKey::Char('e')),
             Some(EditorAction::ExpandSelection)
         );
+        assert_eq!(
+            map.translate(EditorMode::Navigate, TextKey::Char('Q')),
+            Some(EditorAction::Jump(JumpTarget::PrevWord))
+        );
+        assert_eq!(
+            map.translate(EditorMode::Navigate, TextKey::Char('E')),
+            Some(EditorAction::Jump(JumpTarget::NextWord))
+        );
+        assert_eq!(
+            map.translate(EditorMode::Navigate, TextKey::Char('A')),
+            Some(EditorAction::Jump(JumpTarget::LineStart))
+        );
+        assert_eq!(
+            map.translate(EditorMode::Navigate, TextKey::Char('D')),
+            Some(EditorAction::Jump(JumpTarget::LineEnd))
+        );
+        assert_eq!(
+            map.translate(EditorMode::Navigate, TextKey::Char('g')),
+            Some(EditorAction::Jump(JumpTarget::DocStart))
+        );
+        assert_eq!(
+            map.translate(EditorMode::Navigate, TextKey::Char('G')),
+            Some(EditorAction::Jump(JumpTarget::DocEnd))
+        );
+        assert_eq!(
+            map.translate(EditorMode::Navigate, TextKey::Char('i')),
+            None
+        );
+        assert_eq!(map.translate(EditorMode::Navigate, TextKey::Enter), None);
 
         let ro = ReadOnlyKeymap::new(map);
         assert_eq!(ro.translate(EditorMode::Navigate, TextKey::Char('b')), None);
         assert_eq!(
             ro.translate(EditorMode::Navigate, TextKey::Char('e')),
             Some(EditorAction::ExpandSelection)
+        );
+        assert_eq!(
+            ro.translate(EditorMode::Navigate, TextKey::Char('D')),
+            Some(EditorAction::Jump(JumpTarget::LineEnd))
         );
         assert_eq!(
             ro.translate(EditorMode::Navigate, TextKey::Char('-')),
@@ -555,6 +594,211 @@ mod tests {
             fake.translate(EditorMode::Write, TextKey::Enter),
             Some(EditorAction::ZoomIn)
         );
+    }
+
+    #[test]
+    fn toggle_mode_keeps_cursor_in_place_and_nav_jumps_to_boundaries() {
+        let buf = TextBuffer::<128>::parse("Alpha\nBeta\nGamma").unwrap();
+        let mut session = EditorSession::open(
+            buf,
+            DocumentKind::Prose,
+            ProseLens::new(),
+            NullDiagnostics::new(),
+        );
+
+        // Move to offset 2 ("Al|pha") and toggle Write -> Navigate -> Write: cursor must not drift.
+        session.apply(EditorAction::Move(Direction::Right)).unwrap();
+        session.apply(EditorAction::Move(Direction::Right)).unwrap();
+        assert_eq!(session.selection(), Selection::caret(TextPos::new(2)));
+
+        session.apply(EditorAction::ToggleMode).unwrap();
+        assert_eq!(session.mode(), EditorMode::Navigate);
+        assert_eq!(session.selection().start(), TextPos::new(2));
+
+        session.apply(EditorAction::ToggleMode).unwrap();
+        assert_eq!(session.mode(), EditorMode::Write);
+        assert_eq!(session.selection(), Selection::caret(TextPos::new(2)));
+
+        // In Navigate mode: jump to line end, switch to Write, and append at end of line 0.
+        session.apply(EditorAction::ToggleMode).unwrap();
+        session
+            .apply(EditorAction::Jump(JumpTarget::LineEnd))
+            .unwrap();
+        assert_eq!(session.selection().start(), TextPos::new(5));
+        session.apply(EditorAction::ToggleMode).unwrap();
+        session.apply(EditorAction::InsertChar('!')).unwrap();
+        assert_eq!(session.text(), "Alpha!\nBeta\nGamma");
+
+        // Jump to line start, doc end, and doc start in Navigate mode.
+        session.apply(EditorAction::ToggleMode).unwrap();
+        session
+            .apply(EditorAction::Jump(JumpTarget::LineStart))
+            .unwrap();
+        assert_eq!(session.selection().start(), TextPos::new(0));
+
+        session
+            .apply(EditorAction::Jump(JumpTarget::DocEnd))
+            .unwrap();
+        assert_eq!(
+            session.selection().start(),
+            TextPos::new(session.text().len())
+        );
+        session.apply(EditorAction::ToggleMode).unwrap();
+        session.apply(EditorAction::InsertChar('.')).unwrap();
+        assert_eq!(session.text(), "Alpha!\nBeta\nGamma.");
+
+        session.apply(EditorAction::ToggleMode).unwrap();
+        session
+            .apply(EditorAction::Jump(JumpTarget::DocStart))
+            .unwrap();
+        assert_eq!(session.selection().start(), TextPos::new(0));
+        // Idle Navigate hints must expose only a single WRITE shortcut (ESC).
+        let write_hints = session
+            .command_hints()
+            .iter()
+            .filter(|h| h.action() == "WRITE")
+            .count();
+        assert_eq!(write_hints, 1);
+    }
+
+    #[test]
+    fn nav_word_jumps_handle_utf8_punctuation_and_lines() {
+        let buf = TextBuffer::<128>::parse("Grüß Gott, Welt!\nEnde").unwrap();
+        let mut session = EditorSession::open(
+            buf,
+            DocumentKind::Prose,
+            ProseLens::new(),
+            NullDiagnostics::new(),
+        );
+        session.apply(EditorAction::ToggleMode).unwrap();
+
+        // Forward across UTF-8 word, punctuation, and newline
+        session
+            .apply(EditorAction::Jump(JumpTarget::NextWord))
+            .unwrap();
+        assert_eq!(session.selection().slice_in(session.text()), "G");
+        assert_eq!(session.selection().start(), TextPos::new(7)); // "Gott"
+
+        session
+            .apply(EditorAction::Jump(JumpTarget::NextWord))
+            .unwrap();
+        assert_eq!(session.selection().slice_in(session.text()), "W"); // "Welt"
+
+        session
+            .apply(EditorAction::Jump(JumpTarget::NextWord))
+            .unwrap();
+        assert_eq!(session.selection().slice_in(session.text()), "E"); // "Ende"
+
+        session
+            .apply(EditorAction::Jump(JumpTarget::NextWord))
+            .unwrap();
+        assert_eq!(
+            session.selection().start(),
+            TextPos::new(session.text().len())
+        );
+
+        // Backward from EOF -> "Ende" -> "Welt" -> "Gott" -> "Grüß"
+        session
+            .apply(EditorAction::Jump(JumpTarget::PrevWord))
+            .unwrap();
+        assert_eq!(session.selection().slice_in(session.text()), "E");
+
+        session
+            .apply(EditorAction::Jump(JumpTarget::PrevWord))
+            .unwrap();
+        assert_eq!(session.selection().slice_in(session.text()), "W");
+
+        session
+            .apply(EditorAction::Jump(JumpTarget::PrevWord))
+            .unwrap();
+        assert_eq!(session.selection().slice_in(session.text()), "G");
+        assert_eq!(session.selection().start(), TextPos::new(7));
+
+        session
+            .apply(EditorAction::Jump(JumpTarget::PrevWord))
+            .unwrap();
+        assert_eq!(session.selection().start(), TextPos::new(0));
+    }
+
+    #[test]
+    fn shortcut_sheet_adapts_to_mode_and_document_kind() {
+        let buf = TextBuffer::<64>::parse("hello").unwrap();
+        let mut prose = EditorSession::open(
+            buf,
+            DocumentKind::Prose,
+            ProseLens::new(),
+            NullDiagnostics::new(),
+        );
+        assert_eq!(prose.shortcut_sheet().title(), "TEXT · WRITE");
+        assert!(prose
+            .shortcut_sheet()
+            .entries()
+            .iter()
+            .any(|h| h.key() == "ESC"));
+
+        prose.apply(EditorAction::ToggleMode).unwrap();
+        assert_eq!(prose.shortcut_sheet().title(), "TEXT · NAVI");
+        assert!(prose
+            .shortcut_sheet()
+            .entries()
+            .iter()
+            .any(|h| h.key() == "B / K"));
+
+        let mut code = EditorSession::open(
+            buf,
+            DocumentKind::Code,
+            CodeLens::default(),
+            BracketDiagnostics::new(),
+        );
+        code.apply(EditorAction::ToggleMode).unwrap();
+        assert_eq!(code.shortcut_sheet().title(), "CODE · NAVI");
+        assert!(code
+            .shortcut_sheet()
+            .entries()
+            .iter()
+            .any(|h| h.key() == "N"));
+        assert!(!code
+            .shortcut_sheet()
+            .entries()
+            .iter()
+            .any(|h| h.key() == "B / K"));
+    }
+
+    #[test]
+    fn editor_commands_catalog_and_dispatch_stay_in_sync_for_prose_and_code() {
+        let prose_cmds = EditorCommands::new(DocumentKind::Prose);
+        for &spec in prose_cmds.specs() {
+            assert!(
+                prose_cmds.action_for(spec.action_id()).is_some(),
+                "every prose command spec must map to an EditorAction"
+            );
+        }
+        assert_eq!(prose_cmds.action_for(21), None);
+
+        let code_cmds = EditorCommands::new(DocumentKind::Code);
+        for &spec in code_cmds.specs() {
+            assert!(
+                code_cmds.action_for(spec.action_id()).is_some(),
+                "every code command spec must map to an EditorAction"
+            );
+        }
+        assert_eq!(code_cmds.action_for(17), None);
+
+        // Dispatch Bold (17) and Undo (1) via opaque action IDs on a live session.
+        let buf = TextBuffer::<64>::parse("Hello world").unwrap();
+        let mut session = EditorSession::open(
+            buf,
+            DocumentKind::Prose,
+            ProseLens::new(),
+            NullDiagnostics::new(),
+        );
+        session.apply(EditorAction::ToggleMode).unwrap();
+        session.apply(EditorAction::ExpandSelection).unwrap();
+        assert!(prose_cmds.dispatch(&mut session, 17));
+        assert_eq!(session.text(), "**Hello** world");
+        assert!(prose_cmds.dispatch(&mut session, 1));
+        assert_eq!(session.text(), "Hello world");
+        assert!(!prose_cmds.dispatch(&mut session, 999));
     }
 
     #[test]

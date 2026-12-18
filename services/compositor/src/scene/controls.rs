@@ -115,6 +115,10 @@ pub enum DesktopCommand {
     DismissPowerModal,
     /// Execute a specific [`PowerAction`] directly (e.g. pointer click on a modal option).
     SelectPowerAction(PowerAction),
+    /// Open the centered `?` shortcut reference popup for the active desktop or app mode.
+    OpenShortcutPopup,
+    /// Dismiss the centered `?` shortcut reference popup (`Escape` or `?`).
+    DismissShortcutPopup,
     /// Adjust the focused app card's width/height percentage (`Ctrl + W/A/S/D`).
     ResizeFocused {
         /// Width percentage delta (`-` narrower, `+` wider).
@@ -518,6 +522,40 @@ impl<C: DesktopControls> DesktopControls for PowerModalControls<C> {
             InputEvent::Enter => Some(DesktopCommand::ConfirmPowerModal),
             InputEvent::Escape => Some(DesktopCommand::DismissPowerModal),
             _ => None,
+        }
+    }
+}
+
+/// [`DesktopControls`] decorator handling the centered `Alt+?` shortcut reference popup:
+/// - When open (`popup_open == true`): locks focus so only `Escape` or `Alt+?` dismisses it.
+/// - When closed: maps `Alt+?` to [`DesktopCommand::OpenShortcutPopup`] from any mode.
+#[derive(Clone, Copy, Debug)]
+pub struct ShortcutPopupControls<C> {
+    origin: C,
+    popup_open: bool,
+}
+
+impl<C> ShortcutPopupControls<C> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: C, popup_open: bool) -> Self {
+        Self { origin, popup_open }
+    }
+}
+
+impl<C: DesktopControls> DesktopControls for ShortcutPopupControls<C> {
+    fn command(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
+        if self.popup_open {
+            return match event {
+                InputEvent::Escape | InputEvent::AltChar('?') => {
+                    Some(DesktopCommand::DismissShortcutPopup)
+                }
+                _ => None,
+            };
+        }
+        match event {
+            InputEvent::AltChar('?') => Some(DesktopCommand::OpenShortcutPopup),
+            _ => self.origin.command(focus, event),
         }
     }
 }

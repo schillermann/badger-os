@@ -12,7 +12,7 @@
 use crate::font::BitmapFont;
 use crate::scene::{
     AppScopedHints, CappedHints, CommandHints, DesktopLayoutMetrics, DesktopScene, KeyHint,
-    NavFocusHints, PowerModalHints, RegionStrip, RegionTab, SearchOpenHints,
+    NavFocusHints, PowerModalHints, RegionStrip, RegionTab, SearchOpenHints, ShortcutPopupHints,
 };
 use crate::surface::{ClippedFramebuffer, Color, Framebuffer, Rect};
 use crate::theme::DesktopTheme;
@@ -248,16 +248,19 @@ impl<L: RenderLayer> RenderLayer for CommandBarLayer<L> {
 
         let chrome = scene.chrome();
         let hints = PowerModalHints::new(
-            CappedHints::new(
-                SearchOpenHints::new(
-                    AppScopedHints::new(
-                        NavFocusHints::new(chrome.nav_focus()),
-                        chrome.nav_focus(),
-                        chrome.app_hints(),
+            ShortcutPopupHints::new(
+                CappedHints::new(
+                    SearchOpenHints::new(
+                        AppScopedHints::new(
+                            NavFocusHints::new(chrome.nav_focus()),
+                            chrome.nav_focus(),
+                            chrome.app_hints(),
+                        ),
+                        scene.intent().visibility(),
                     ),
-                    scene.intent().visibility(),
+                    MAX_CONTEXT_HINTS,
                 ),
-                MAX_CONTEXT_HINTS,
+                chrome.shortcut_popup(),
             ),
             chrome.power_modal(),
         );

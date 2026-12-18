@@ -38,11 +38,12 @@ pub use profile_store::{
     PROFILE_MAX_ENCODED_BYTES,
 };
 pub use resolver::{
-    ChainedInlineSource, ContentSearchLookup, InlineAnswer, InlineAnswerLookup, InlineAnswerSource,
-    IntentLookup, ManifestIntentEntry, ManifestLookup, OfflineOnlyLookup, OpenTaskLookup,
-    OpenTaskRef, PrefixedInlineSource, ProposalList, QuickAction, QuickActionLookup,
-    RankedProposal, ResolvedAction, StickyIntentLookup, DEFAULT_MAX_MANIFEST_ENTRIES,
-    DEFAULT_MAX_OPEN_TASKS, MAX_ENTRY_SEEDS, MAX_PROPOSAL_LABEL_BYTES, MAX_PROPOSAL_TITLE_BYTES,
+    AppCommandLookup, AppCommandSpec, ChainedInlineSource, ContentSearchLookup, FakeIntentLookup,
+    InlineAnswer, InlineAnswerLookup, InlineAnswerSource, IntentLookup, ManifestIntentEntry,
+    ManifestLookup, OfflineOnlyLookup, OpenTaskLookup, OpenTaskRef, PrefixedInlineSource,
+    ProposalList, QuickAction, QuickActionLookup, RankedProposal, ResolvedAction,
+    StickyIntentLookup, DEFAULT_MAX_MANIFEST_ENTRIES, DEFAULT_MAX_OPEN_TASKS, MAX_ENTRY_SEEDS,
+    MAX_PROPOSAL_LABEL_BYTES, MAX_PROPOSAL_TITLE_BYTES, MAX_SHORTCUT_BADGE_BYTES,
     MAX_STICKY_QUERY_BYTES,
 };
 pub use web::{FakeWebSearch, FixedStr, WebResult, WebSearch, WebSearchResults, MAX_WEB_RESULTS};

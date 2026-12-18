@@ -10,8 +10,8 @@ pub mod nav;
 pub use controls::{
     AbsentControls, AltShortcutControls, AppControls, DesktopCommand, DesktopControls,
     DesktopKeyControls, DirectRegionControls, GlobalNavControls, InputEvent, PointerControls,
-    PowerModalControls, ResizeControls, SearchControls, SettingsControls, SplitFocusControls,
-    StatusPillControls, TaskRailControls,
+    PowerModalControls, ResizeControls, SearchControls, SettingsControls, ShortcutPopupControls,
+    SplitFocusControls, StatusPillControls, TaskRailControls,
 };
 pub use gate::{
     AbsentGateControls, GateChrome, GateControls, GateFocus, GateGeometry, GateKeyControls,
@@ -28,8 +28,8 @@ pub use nav::{
     AppScopedHints, CappedHints, ClampedListNav, CommandBarContent, CommandHints, CyclicListNav,
     FullscreenAwareNav, KeyHint, NavDirection, NavFocus, NavFocusHints, NavStep, Navigation,
     PowerAction, PowerModalHints, PowerModalState, RailAwareNav, RegionRingNav, RegionStrip,
-    RegionTab, SearchOpenHints, SearchVisibility, SplitAwareNav, StatusPillAction,
-    VerticalDirection, VerticalStep,
+    RegionTab, SearchOpenHints, SearchVisibility, ShortcutPopupHints, ShortcutPopupState,
+    ShortcutSheet, SplitAwareNav, StatusPillAction, VerticalDirection, VerticalStep,
 };
 
 use badger_intent::ProposalList;
@@ -199,14 +199,27 @@ impl RailView {
     }
 }
 
+/// Cohesive modal overlay states carried by [`Chrome`], keeping [`Chrome`] within ≤ 6 attributes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ChromeModals {
+    power: PowerModalState,
+    shortcuts: ShortcutPopupState,
+}
+
+impl ChromeModals {
+    const fn new(power: PowerModalState, shortcuts: ShortcutPopupState) -> Self {
+        Self { power, shortcuts }
+    }
+}
+
 /// Immutable snapshot of desktop chrome state (navigation focus, top-left telemetry, rail view,
-/// and centered Trusted-Path Power modal).
+/// and centered overlay modals).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Chrome<'a> {
     nav_focus: NavFocus,
     telemetry: StatusTelemetry<'a>,
     rail: RailView,
-    power_modal: PowerModalState,
+    modals: ChromeModals,
     pill_action: StatusPillAction,
     app_hints: &'a [KeyHint],
 }
@@ -226,7 +239,7 @@ impl<'a> Chrome<'a> {
             nav_focus,
             telemetry,
             rail,
-            power_modal,
+            modals: ChromeModals::new(power_modal, ShortcutPopupState::Closed),
             pill_action,
             app_hints,
         }
@@ -265,28 +278,26 @@ impl<'a> Chrome<'a> {
     /// Returns a copy with `pill_action` highlighted inside the Status Pill when [`NavFocus::NavStatus`] is active.
     #[must_use]
     pub const fn with_pill_action(self, pill_action: StatusPillAction) -> Self {
-        Self::from_parts(
-            self.nav_focus,
-            self.telemetry,
-            self.rail,
-            self.power_modal,
+        Self {
             pill_action,
-            self.app_hints,
-        )
+            ..self
+        }
     }
 
     /// Returns a copy carrying app-specific shortcut hints rendered in the bottom command bar
     /// whenever [`NavFocus::Typing`] is active.
     #[must_use]
     pub const fn with_app_hints(self, app_hints: &'a [KeyHint]) -> Self {
-        Self::from_parts(
-            self.nav_focus,
-            self.telemetry,
-            self.rail,
-            self.power_modal,
-            self.pill_action,
-            app_hints,
-        )
+        Self { app_hints, ..self }
+    }
+
+    /// Returns a copy carrying the centered `Alt+?` shortcut popup state.
+    #[must_use]
+    pub const fn with_shortcut_popup(self, shortcut_popup: ShortcutPopupState) -> Self {
+        Self {
+            modals: ChromeModals::new(self.modals.power, shortcut_popup),
+            ..self
+        }
     }
 
     /// Active desktop navigation region.
@@ -310,7 +321,7 @@ impl<'a> Chrome<'a> {
     /// Centered Trusted-Path Power modal state.
     #[must_use]
     pub const fn power_modal(self) -> PowerModalState {
-        self.power_modal
+        self.modals.power
     }
 
     /// Currently highlighted trigger inside the top-left Status Pill.
@@ -323,6 +334,12 @@ impl<'a> Chrome<'a> {
     #[must_use]
     pub const fn app_hints(self) -> &'a [KeyHint] {
         self.app_hints
+    }
+
+    /// Centered `Alt+?` shortcut reference popup state.
+    #[must_use]
+    pub const fn shortcut_popup(self) -> ShortcutPopupState {
+        self.modals.shortcuts
     }
 }
 
@@ -1289,6 +1306,61 @@ mod tests {
         assert_eq!(
             inactive.command(NavFocus::Typing, InputEvent::AltChar('a')),
             Some(DesktopCommand::FocusApp)
+        );
+    }
+
+    #[test]
+    fn shortcut_popup_controls_and_hints_open_lock_and_dismiss() {
+        let closed =
+            ShortcutPopupControls::new(DesktopKeyControls::new(SearchVisibility::Closed), false);
+        assert_eq!(
+            closed.command(NavFocus::Typing, InputEvent::AltChar('?')),
+            Some(DesktopCommand::OpenShortcutPopup)
+        );
+        assert_eq!(
+            closed.command(NavFocus::NavStatus, InputEvent::AltChar('?')),
+            Some(DesktopCommand::OpenShortcutPopup)
+        );
+        assert_eq!(
+            closed.command(NavFocus::Typing, InputEvent::KeyChar('?')),
+            None
+        );
+
+        let search_open =
+            ShortcutPopupControls::new(DesktopKeyControls::new(SearchVisibility::Open), false);
+        assert_eq!(
+            search_open.command(NavFocus::Typing, InputEvent::KeyChar('?')),
+            Some(DesktopCommand::TypeSearchChar('?'))
+        );
+        assert_eq!(
+            search_open.command(NavFocus::Typing, InputEvent::AltChar('?')),
+            Some(DesktopCommand::OpenShortcutPopup)
+        );
+
+        let open =
+            ShortcutPopupControls::new(DesktopKeyControls::new(SearchVisibility::Closed), true);
+        assert_eq!(
+            open.command(NavFocus::Typing, InputEvent::Escape),
+            Some(DesktopCommand::DismissShortcutPopup)
+        );
+        assert_eq!(
+            open.command(NavFocus::Typing, InputEvent::AltChar('?')),
+            Some(DesktopCommand::DismissShortcutPopup)
+        );
+        assert_eq!(
+            open.command(NavFocus::Typing, InputEvent::KeyChar('w')),
+            None
+        );
+
+        let sheet = NavFocus::NavStatus.shortcut_sheet();
+        assert!(!sheet.is_empty());
+        let popup_hints = ShortcutPopupHints::new(
+            NavFocusHints::new(NavFocus::NavStatus),
+            ShortcutPopupState::open(sheet),
+        );
+        assert_eq!(
+            popup_hints.content().actions(),
+            &[KeyHint::new("ESC / ALT+?", "CLOSE")]
         );
     }
 }

@@ -5,7 +5,10 @@
 use super::cards::{FilledBox, SharpBordered};
 use super::RenderLayer;
 use crate::font::BitmapFont;
-use crate::scene::{DesktopLayoutMetrics, DesktopScene, PowerAction, PowerModalState};
+use crate::scene::{
+    DesktopLayoutMetrics, DesktopScene, KeyHint, PowerAction, PowerModalState, ShortcutPopupState,
+    ShortcutSheet,
+};
 use crate::surface::{ClippedFramebuffer, Color, Drawable, Framebuffer, Rect};
 use crate::theme::DesktopTheme;
 
@@ -89,6 +92,83 @@ impl<L: RenderLayer> RenderLayer for SearchBarLayer<L> {
 }
 
 /// Immutable [`Drawable`] painting the non-dimming Central Intent proposals card inside `panel`
+/// Immutable [`Drawable`] painting one ranked Intent Search proposal row (highlight + label).
+#[derive(Clone, Copy)]
+struct ProposalRow<'a> {
+    rect: Rect,
+    label: &'a str,
+    selected: bool,
+    theme: DesktopTheme,
+}
+
+impl<'a> ProposalRow<'a> {
+    const fn new(rect: Rect, label: &'a str, selected: bool, theme: DesktopTheme) -> Self {
+        Self {
+            rect,
+            label,
+            selected,
+            theme,
+        }
+    }
+}
+
+impl Drawable for ProposalRow<'_> {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        if self.selected {
+            FilledBox::new(self.rect, self.theme.accent_soft).draw(fb);
+        }
+        BitmapFont::new().draw_text(
+            fb,
+            self.rect.x().saturating_add(8),
+            self.rect.y().saturating_add(8),
+            self.label,
+            self.theme.text,
+            1,
+        );
+    }
+}
+
+/// [`Drawable`] decorator overlaying a right-aligned shortcut legend onto `origin` whenever the
+/// proposal exposes an associated keyboard shortcut.
+#[derive(Clone, Copy)]
+struct WithShortcutBadge<'a, D> {
+    origin: D,
+    rect: Rect,
+    badge: &'a str,
+    theme: DesktopTheme,
+}
+
+impl<'a, D> WithShortcutBadge<'a, D> {
+    const fn new(origin: D, rect: Rect, badge: &'a str, theme: DesktopTheme) -> Self {
+        Self {
+            origin,
+            rect,
+            badge,
+            theme,
+        }
+    }
+}
+
+impl<D: Drawable> Drawable for WithShortcutBadge<'_, D> {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        self.origin.draw(fb);
+        if self.badge.is_empty() {
+            return;
+        }
+        let font = BitmapFont::new();
+        let text_w = font.measure_width(self.badge, 1);
+        let text_x = self.rect.right().saturating_sub(text_w.saturating_add(8));
+        font.draw_text(
+            fb,
+            text_x,
+            self.rect.y().saturating_add(8),
+            self.badge,
+            self.theme.accent,
+            1,
+        );
+    }
+}
+
 /// starting at `list_top`.
 #[derive(Clone, Copy)]
 struct IntentProposalsCard<'a> {
@@ -111,7 +191,6 @@ impl Drawable for IntentProposalsCard<'_> {
     fn draw<F: Framebuffer>(&self, fb: &mut F) {
         let intent = self.scene.intent();
         let theme = self.scene.theme();
-        let font = BitmapFont::new();
 
         let border = if self.scene.is_search_active() {
             theme.accent
@@ -138,18 +217,10 @@ impl Drawable for IntentProposalsCard<'_> {
                 self.panel.width().saturating_sub(20),
                 row_h,
             );
-            if idx == intent.selected() {
-                FilledBox::new(row_rect, theme.accent_soft).draw(&mut clipped);
-            }
             let label = item.label_text();
-            font.draw_text(
-                &mut clipped,
-                row_rect.x().saturating_add(8),
-                row_rect.y().saturating_add(8),
-                label.as_str(),
-                theme.text,
-                1,
-            );
+            let row = ProposalRow::new(row_rect, label.as_str(), idx == intent.selected(), theme);
+            let badge = item.shortcut_badge().unwrap_or("");
+            WithShortcutBadge::new(row, row_rect, badge, theme).draw(&mut clipped);
             row_y = row_y.saturating_add(row_h.saturating_add(2));
         }
     }
@@ -423,6 +494,193 @@ impl<L: RenderLayer> RenderLayer for PowerModalLayer<L> {
         self.origin.paint(scene, metrics, fb);
         if let PowerModalState::Open { selected } = scene.chrome().power_modal() {
             PowerModalCard::new(metrics, selected, scene.theme()).draw(fb);
+        }
+    }
+}
+
+/// Immutable [`Drawable`] painting the header band of [`ShortcutPopupCard`].
+#[derive(Clone, Copy)]
+struct ShortcutPopupHeader<'a> {
+    rect: Rect,
+    title: &'a str,
+    theme: DesktopTheme,
+}
+
+impl<'a> ShortcutPopupHeader<'a> {
+    const fn new(rect: Rect, title: &'a str, theme: DesktopTheme) -> Self {
+        Self { rect, title, theme }
+    }
+}
+
+impl Drawable for ShortcutPopupHeader<'_> {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        FilledBox::new(self.rect, self.theme.accent_soft).draw(fb);
+        let font = BitmapFont::new();
+        let header_y = self.rect.y().saturating_add(13);
+        font.draw_text(
+            fb,
+            self.rect.x().saturating_add(14),
+            header_y,
+            "SHORTCUTS",
+            self.theme.text,
+            1,
+        );
+        if !self.title.is_empty() {
+            let title_w = font.measure_width(self.title, 1);
+            let title_x = self.rect.right().saturating_sub(title_w.saturating_add(14));
+            font.draw_text(fb, title_x, header_y, self.title, self.theme.accent, 1);
+        }
+        FilledBox::new(
+            Rect::new(self.rect.x(), self.rect.bottom(), self.rect.width(), 1),
+            self.theme.border_soft,
+        )
+        .draw(fb);
+    }
+}
+
+/// Immutable [`Drawable`] painting one `(key, action)` row inside [`ShortcutPopupCard`].
+#[derive(Clone, Copy)]
+struct ShortcutPopupRow {
+    rect: Rect,
+    hint: KeyHint,
+    theme: DesktopTheme,
+}
+
+impl ShortcutPopupRow {
+    const fn new(rect: Rect, hint: KeyHint, theme: DesktopTheme) -> Self {
+        Self { rect, hint, theme }
+    }
+}
+
+impl Drawable for ShortcutPopupRow {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        let font = BitmapFont::new();
+        let text_y = self
+            .rect
+            .y()
+            .saturating_add(self.rect.height().saturating_sub(8) / 2);
+        let key_x = self.rect.x().saturating_add(14);
+        let action_x = self.rect.x().saturating_add(168);
+        font.draw_text(fb, key_x, text_y, self.hint.key(), self.theme.accent, 1);
+        font.draw_text(
+            fb,
+            action_x,
+            text_y,
+            self.hint.action(),
+            self.theme.text_soft,
+            1,
+        );
+    }
+}
+
+/// Immutable [`Drawable`] composing the centered `?` shortcut reference popup for the active mode.
+#[derive(Clone, Copy)]
+struct ShortcutPopupCard {
+    sheet: ShortcutSheet,
+    theme: DesktopTheme,
+}
+
+impl ShortcutPopupCard {
+    const ROW_H: u32 = 22;
+    const HEADER_H: u32 = 34;
+    const FOOTER_H: u32 = 24;
+    const PAD_Y: u32 = 12;
+
+    const fn new(sheet: ShortcutSheet, theme: DesktopTheme) -> Self {
+        Self { sheet, theme }
+    }
+
+    fn bounds(&self, screen_w: u32, screen_h: u32) -> Rect {
+        let max_w = screen_w.saturating_sub(40);
+        let max_h = screen_h.saturating_sub(48);
+        let width = 440u32.min(max_w);
+        let rows = self.sheet.entries().len().max(1) as u32;
+        let ideal_h = Self::HEADER_H
+            .saturating_add(Self::PAD_Y * 2)
+            .saturating_add(rows.saturating_mul(Self::ROW_H))
+            .saturating_add(Self::FOOTER_H);
+        let height = ideal_h.min(max_h);
+        let x = screen_w.saturating_sub(width) / 2;
+        let y = screen_h.saturating_sub(height) / 2;
+        Rect::new(x, y, width, height)
+    }
+}
+
+impl Drawable for ShortcutPopupCard {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        let modal = self.bounds(fb.width(), fb.height());
+        SharpBordered::new(
+            SharpBordered::new(
+                FilledBox::new(modal, self.theme.card_bg),
+                modal.inset(1),
+                self.theme.accent,
+            ),
+            modal,
+            self.theme.accent,
+        )
+        .draw(fb);
+
+        let mut clipped = ClippedFramebuffer::new(fb, modal.inset(2));
+        let header = Rect::new(
+            modal.x().saturating_add(2),
+            modal.y().saturating_add(2),
+            modal.width().saturating_sub(4),
+            Self::HEADER_H,
+        );
+        ShortcutPopupHeader::new(header, self.sheet.title(), self.theme).draw(&mut clipped);
+
+        let list_top = header.bottom().saturating_add(Self::PAD_Y);
+        let list_bottom = modal.bottom().saturating_sub(Self::FOOTER_H);
+        for (idx, &hint) in self.sheet.entries().iter().enumerate() {
+            let row_y = list_top.saturating_add((idx as u32).saturating_mul(Self::ROW_H));
+            if row_y.saturating_add(Self::ROW_H) > list_bottom {
+                break;
+            }
+            let row = Rect::new(
+                modal.x().saturating_add(2),
+                row_y,
+                modal.width().saturating_sub(4),
+                Self::ROW_H,
+            );
+            ShortcutPopupRow::new(row, hint, self.theme).draw(&mut clipped);
+        }
+
+        BitmapFont::new().draw_text(
+            &mut clipped,
+            modal.x().saturating_add(16),
+            modal.bottom().saturating_sub(14),
+            "[ESC / ALT+?] CLOSE",
+            self.theme.text_muted,
+            1,
+        );
+    }
+}
+
+/// [`RenderLayer`] decorator painting the centered `?` shortcut reference popup for the active
+/// mode above workspace cards and the command bar (and below [`PowerModalLayer`]).
+#[derive(Clone, Copy, Debug)]
+pub struct ShortcutPopupLayer<L> {
+    origin: L,
+}
+
+impl<L> ShortcutPopupLayer<L> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: L) -> Self {
+        Self { origin }
+    }
+}
+
+impl<L: RenderLayer> RenderLayer for ShortcutPopupLayer<L> {
+    fn paint<F: Framebuffer>(
+        &self,
+        scene: &DesktopScene<'_>,
+        metrics: &DesktopLayoutMetrics,
+        fb: &mut F,
+    ) {
+        self.origin.paint(scene, metrics, fb);
+        if let ShortcutPopupState::Open(sheet) = scene.chrome().shortcut_popup() {
+            ShortcutPopupCard::new(sheet, scene.theme()).draw(fb);
         }
     }
 }

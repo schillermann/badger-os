@@ -8,16 +8,17 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use badger_abi::{CapSlot, ChannelHandle, TaskStatus};
 use badger_calc::{BudgetedEvaluator, CalcInlineAnswer, CalcSession, ParsedEvaluator};
 use badger_compositor::{
-    AppHost, AppInput, CardBody, Chrome, ClampedListNav, CyclicListNav, DesktopCommand,
-    DesktopCompositor, DesktopControls, DesktopKeyControls, DesktopLayoutMetrics, DesktopScene,
-    GateChrome, GateControls, GateFocus, GateGeometry, GateKeyControls, GatePointerControls,
-    GatePowerMenuControls, GatePowerMenuState, GatePowerOption, HitRegion, InputEvent,
-    IntentOverlay, KeyHint, NavDirection, NavFocus, PixelChecksum, PointerControls, PowerAction,
-    PowerModalControls, PowerModalState, RailPeek, RailView, RealmGateCommand, RealmGateCompositor,
-    RealmGateScene, RealmGateStatus, Rect, ResponsiveSplitLayout, SearchVisibility,
-    SettingsControls, SliceFramebuffer, SplitFocusControls, StatusPillAction, StatusTelemetry,
-    UiFault, UiFrame, UiGeometry, UiLayout, UiNode, UiTree, UiTreeSource, VerifiedAppHost,
-    VerticalDirection, VerticalStep, VisualPreferences, DEFAULT_RAIL_PEEK_MS,
+    AppCommandSpec, AppHost, AppInput, CardBody, Chrome, ClampedListNav, CyclicListNav,
+    DesktopCommand, DesktopCompositor, DesktopControls, DesktopKeyControls, DesktopLayoutMetrics,
+    DesktopScene, GateChrome, GateControls, GateFocus, GateGeometry, GateKeyControls,
+    GatePointerControls, GatePowerMenuControls, GatePowerMenuState, GatePowerOption, HitRegion,
+    InputEvent, IntentOverlay, KeyHint, NavDirection, NavFocus, PixelChecksum, PointerControls,
+    PowerAction, PowerModalControls, PowerModalState, RailPeek, RailView, RealmGateCommand,
+    RealmGateCompositor, RealmGateScene, RealmGateStatus, Rect, ResponsiveSplitLayout,
+    SearchVisibility, SettingsControls, ShortcutPopupControls, ShortcutPopupState, ShortcutSheet,
+    SliceFramebuffer, SplitFocusControls, StatusPillAction, StatusTelemetry, UiFault, UiFrame,
+    UiGeometry, UiLayout, UiNode, UiTree, UiTreeSource, VerifiedAppHost, VerticalDirection,
+    VerticalStep, VisualPreferences, DEFAULT_RAIL_PEEK_MS,
 };
 use badger_core::{
     Console, FakeMachinePower, IrqLine, Kernel, KernelEvent, KernelIntent, LiveKernel,
@@ -26,8 +27,8 @@ use badger_core::{
 };
 use badger_dma::CoherentCache;
 use badger_intent::{
-    InlineAnswerLookup, IntentKind, IntentLookup, Intents, OpenTaskLookup, OpenTaskRef,
-    ProposalList, QuickAction, ResolvedAction, StickyIntentLookup,
+    AppCommandLookup, InlineAnswerLookup, IntentKind, IntentLookup, Intents, OpenTaskLookup,
+    OpenTaskRef, ProposalList, QuickAction, ResolvedAction, StickyIntentLookup,
 };
 use badger_privacy::{
     AuditedConsole, AuthFault, LockoutConsole, OperatorConsole, RingAuditLog, SecureAttentionKey,
@@ -35,9 +36,9 @@ use badger_privacy::{
 };
 use badger_storage::{QuotaLimit, RealmId};
 use badger_text::{
-    ClampedLens, Clipboard, DiagnosticList, DocumentKind, DualModeKeymap, EditorSession, Keymap,
-    ModeHudUi, NullDiagnostics, ProseLens, TextBuffer, TextKey, TextViewportUi, ViewState,
-    DEFAULT_VIEWPORT_LINES,
+    ClampedLens, Clipboard, DiagnosticList, DocumentKind, DualModeKeymap, EditorCommands,
+    EditorSession, Keymap, ModeHudUi, NullDiagnostics, ProseLens, TextBuffer, TextKey,
+    TextViewportUi, ViewState, DEFAULT_VIEWPORT_LINES,
 };
 use badger_virtio::{LinearOffsetMap, VirtioDeviceKind, VirtioMmioTransport};
 use badger_virtio_gpu::{
@@ -311,10 +312,22 @@ impl<'a> ProposalExecution<'a> {
         Self { action, query }
     }
 
-    fn apply(&self, workspace: &mut Workspace, visual: &mut VisualPreferences) {
+    fn apply(
+        &self,
+        workspace: &mut Workspace,
+        visual: &mut VisualPreferences,
+        apps: &mut HostedApps<'_>,
+    ) {
         match self.action {
             ResolvedAction::SwitchTask { task_id, .. } => {
                 let _ = workspace.focus_task(TaskId::new(task_id));
+            }
+            ResolvedAction::AppCommand {
+                task_id, action_id, ..
+            } => {
+                let id = TaskId::new(task_id);
+                let _ = workspace.focus_task(id);
+                let _ = apps.deliver(id, AppInput::Action(action_id));
             }
             ResolvedAction::InlineAnswer(answer) => {
                 let task_kind = IntentTaskKind::new(answer.intent()).as_task_kind();
@@ -784,11 +797,12 @@ enum RailSession {
     SplitPicker(SplitPickerState),
 }
 
-/// Non-modal region focus restored when dismissing the Trusted-Path Power modal.
+/// Non-modal region focus restored when dismissing the Trusted-Path Power modal or `?` popup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReturnFocus {
     App,
     StatusPill(StatusPillAction),
+    TaskRail,
 }
 
 impl ReturnFocus {
@@ -796,6 +810,7 @@ impl ReturnFocus {
         match self {
             Self::App => DesktopFocus::App,
             Self::StatusPill(action) => DesktopFocus::StatusPill(action),
+            Self::TaskRail => DesktopFocus::TaskRail(RailSession::Idle),
         }
     }
 }
@@ -830,12 +845,16 @@ enum DesktopFocus {
     TaskRail(RailSession),
     /// Centered, focus-locked Trusted-Path Power modal is open.
     PowerModal(PowerModalSession),
+    /// Centered `?` shortcut reference popup is open for the active mode.
+    ShortcutPopup(ReturnFocus),
 }
 
 impl DesktopFocus {
     const fn nav_focus(self) -> NavFocus {
         match self {
-            Self::App | Self::Search | Self::PowerModal(_) => NavFocus::Typing,
+            Self::App | Self::Search | Self::PowerModal(_) | Self::ShortcutPopup(_) => {
+                NavFocus::Typing
+            }
             Self::StatusPill(_) => NavFocus::NavStatus,
             Self::TaskRail(_) => NavFocus::NavTasks,
         }
@@ -844,35 +863,43 @@ impl DesktopFocus {
     const fn search_visibility(self) -> SearchVisibility {
         match self {
             Self::Search => SearchVisibility::Open,
-            Self::App | Self::StatusPill(_) | Self::TaskRail(_) | Self::PowerModal(_) => {
-                SearchVisibility::Closed
-            }
+            Self::App
+            | Self::StatusPill(_)
+            | Self::TaskRail(_)
+            | Self::PowerModal(_)
+            | Self::ShortcutPopup(_) => SearchVisibility::Closed,
         }
     }
 
     const fn power_modal_state(self) -> PowerModalState {
         match self {
             Self::PowerModal(session) => session.state,
-            Self::App | Self::Search | Self::StatusPill(_) | Self::TaskRail(_) => {
-                PowerModalState::Closed
-            }
+            Self::App
+            | Self::Search
+            | Self::StatusPill(_)
+            | Self::TaskRail(_)
+            | Self::ShortcutPopup(_) => PowerModalState::Closed,
         }
     }
 
     const fn pill_action(self) -> StatusPillAction {
         match self {
             Self::StatusPill(action) => action,
-            Self::App | Self::Search | Self::TaskRail(_) | Self::PowerModal(_) => {
-                StatusPillAction::initial()
-            }
+            Self::App
+            | Self::Search
+            | Self::TaskRail(_)
+            | Self::PowerModal(_)
+            | Self::ShortcutPopup(_) => StatusPillAction::initial(),
         }
     }
 
     const fn return_target(self) -> ReturnFocus {
         match self {
             Self::StatusPill(action) => ReturnFocus::StatusPill(action),
+            Self::TaskRail(_) => ReturnFocus::TaskRail,
             Self::PowerModal(session) => session.return_to,
-            Self::App | Self::Search | Self::TaskRail(_) => ReturnFocus::App,
+            Self::ShortcutPopup(return_to) => return_to,
+            Self::App | Self::Search => ReturnFocus::App,
         }
     }
 }
@@ -1009,6 +1036,27 @@ impl NavCursor {
         }
     }
 
+    const fn shortcut_popup_origin(&self) -> Option<ReturnFocus> {
+        match self.focus {
+            DesktopFocus::ShortcutPopup(return_to) => Some(return_to),
+            _ => None,
+        }
+    }
+
+    fn open_shortcut_popup(&mut self) -> bool {
+        let return_to = self.focus.return_target();
+        self.focus = DesktopFocus::ShortcutPopup(return_to);
+        true
+    }
+
+    fn dismiss_shortcut_popup(&mut self) -> bool {
+        let DesktopFocus::ShortcutPopup(return_to) = self.focus else {
+            return false;
+        };
+        self.focus = return_to.into_focus();
+        true
+    }
+
     fn observe_peek(&mut self, workspace: &Workspace, now_ms: u64) -> bool {
         let next = self.rail_peek.next(workspace, now_ms);
         let changed = next.peek_percent() != self.rail_peek.peek_percent();
@@ -1130,30 +1178,44 @@ impl IntentSurface {
         self.bar.pop()
     }
 
-    fn step_selection(&mut self, workspace: &Workspace, direction: VerticalDirection) -> bool {
-        let count = self.resolve(workspace).len();
+    fn step_selection(
+        &mut self,
+        workspace: &Workspace,
+        apps: &HostedApps<'_>,
+        direction: VerticalDirection,
+    ) -> bool {
+        let count = self.resolve(workspace, apps).len();
         self.bar.step_selection(direction, count)
     }
 
-    fn resolve(&self, workspace: &Workspace) -> badger_intent::ProposalList {
-        let mut resolver = OpenTaskLookup::<_, 8>::new(&self.engine);
+    fn resolve(&self, workspace: &Workspace, apps: &HostedApps<'_>) -> badger_intent::ProposalList {
+        let mut open_tasks = OpenTaskLookup::<_, 8>::new(&self.engine);
         for task in workspace.tasks() {
-            resolver.add_task(OpenTaskRef::new(
+            open_tasks.add_task(OpenTaskRef::new(
                 task.id().raw(),
                 task.title(),
                 task.status().needs_attention(),
             ));
         }
-        resolver.resolve(self.bar.as_str())
+        let (task_id, commands) = workspace
+            .focused_id()
+            .map_or((0, &[][..]), |id| (id.raw(), apps.commands(id)));
+        AppCommandLookup::new(open_tasks, task_id, commands).resolve(self.bar.as_str())
     }
 
-    fn confirm(&mut self, workspace: &mut Workspace, visual: &mut VisualPreferences) {
-        let proposals = self.resolve(workspace);
+    fn confirm(
+        &mut self,
+        workspace: &mut Workspace,
+        visual: &mut VisualPreferences,
+        apps: &mut HostedApps<'_>,
+    ) {
+        let proposals = self.resolve(workspace, apps);
         if let Some(proposal) = proposals
             .get(self.bar.selected())
             .or_else(|| proposals.get(0))
         {
-            ProposalExecution::new(proposal.action(), self.bar.as_str()).apply(workspace, visual);
+            ProposalExecution::new(proposal.action(), self.bar.as_str())
+                .apply(workspace, visual, apps);
         }
         self.bar.clear();
     }
@@ -1161,10 +1223,11 @@ impl IntentSurface {
     fn overlay_state(
         &self,
         workspace: &Workspace,
+        apps: &HostedApps<'_>,
         visibility: SearchVisibility,
     ) -> IntentOverlay<'_> {
         let proposals = if matches!(visibility, SearchVisibility::Open) {
-            self.resolve(workspace)
+            self.resolve(workspace, apps)
         } else {
             ProposalList::empty()
         };
@@ -1487,7 +1550,16 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<MAX_SLOTS> {
                     AppInput::ArrowDown => TextKey::Down,
                     AppInput::ArrowLeft => TextKey::Left,
                     AppInput::ArrowRight => TextKey::Right,
-                    AppInput::Action(_) => return false,
+                    AppInput::Action(action_id) => {
+                        let before_clip = session.clipboard();
+                        let handled =
+                            EditorCommands::new(session.doc_kind()).dispatch(session, action_id);
+                        let after_clip = session.clipboard();
+                        if after_clip != before_clip {
+                            self.broadcast_clipboard(after_clip);
+                        }
+                        return handled;
+                    }
                 };
                 if let Some(action) = DualModeKeymap::new().translate(session.mode(), text_key) {
                     let before_clip = session.clipboard();
@@ -1529,6 +1601,37 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<MAX_SLOTS> {
         };
         match &slot.app {
             LocalApp::Text(session) => session.command_hints(),
+            LocalApp::Calculator(_) | LocalApp::Settings => &[],
+        }
+    }
+
+    fn shortcut_sheet(&self, task_id: TaskId) -> Option<ShortcutSheet> {
+        const CALC_SHEET: [KeyHint; 5] = [
+            KeyHint::new("0 - 9 / .", "ENTER NUMBER"),
+            KeyHint::new("+ - * / ( )", "OPERATORS"),
+            KeyHint::new("ENTER / =", "EVALUATE"),
+            KeyHint::new("BACKSPACE", "DELETE CHAR"),
+            KeyHint::new("C", "CLEAR ALL"),
+        ];
+        const SETTINGS_SHEET: [KeyHint; 3] = [
+            KeyHint::new("W / S", "SELECT SETTING"),
+            KeyHint::new("A / D / ENTER", "CYCLE VALUE"),
+            KeyHint::new("ALT+A / R / S", "SWITCH REGION"),
+        ];
+        let slot = self.find_slot(task_id)?;
+        match &slot.app {
+            LocalApp::Text(session) => Some(session.shortcut_sheet()),
+            LocalApp::Calculator(_) => Some(ShortcutSheet::new("CALCULATOR", &CALC_SHEET)),
+            LocalApp::Settings => Some(ShortcutSheet::new("SETTINGS", &SETTINGS_SHEET)),
+        }
+    }
+
+    fn commands(&self, task_id: TaskId) -> &'static [AppCommandSpec] {
+        let Some(slot) = self.find_slot(task_id) else {
+            return &[];
+        };
+        match &slot.app {
+            LocalApp::Text(session) => EditorCommands::new(session.doc_kind()).specs(),
             LocalApp::Calculator(_) | LocalApp::Settings => &[],
         }
     }
@@ -1747,15 +1850,19 @@ impl DesktopSession {
         }
         let search = self.effective_search();
         let power = self.nav.power_modal_state();
+        let popup_open = self.nav.shortcut_popup_origin().is_some();
         let app_ready = self.nav.is_app_focused() && !search.is_open();
         let controls = PointerControls::new(
             PowerModalControls::new(
-                SettingsControls::new(
-                    SplitFocusControls::new(
-                        DesktopKeyControls::new(search.resolved()),
-                        app_ready && self.workspace.active_split_slot().is_some(),
+                ShortcutPopupControls::new(
+                    SettingsControls::new(
+                        SplitFocusControls::new(
+                            DesktopKeyControls::new(search.resolved()),
+                            app_ready && self.workspace.active_split_slot().is_some(),
+                        ),
+                        app_ready && self.is_settings_focused(),
                     ),
-                    app_ready && self.is_settings_focused(),
+                    popup_open,
                 ),
                 power,
             ),
@@ -1789,9 +1896,9 @@ impl DesktopSession {
             DesktopCommand::CloseFocusedTask => {
                 DesktopOutcome::from_changed(self.close_focused_task(apps))
             }
-            DesktopCommand::StepProposal(direction) => {
-                DesktopOutcome::from_changed(self.intent.step_selection(&self.workspace, direction))
-            }
+            DesktopCommand::StepProposal(direction) => DesktopOutcome::from_changed(
+                self.intent.step_selection(&self.workspace, apps, direction),
+            ),
             DesktopCommand::OpenSearch => {
                 self.intent.clear();
                 self.nav.focus_search();
@@ -1804,7 +1911,7 @@ impl DesktopSession {
             DesktopCommand::ConfirmSearch => {
                 let before_focused = self.workspace.focused_id();
                 let mut visual = apps.inner().settings().visual();
-                self.intent.confirm(&mut self.workspace, &mut visual);
+                self.intent.confirm(&mut self.workspace, &mut visual, apps);
                 let next_settings = apps.inner().settings().with_visual(visual);
                 apps.inner_mut().set_settings(next_settings);
                 if let Some(task) = self
@@ -1943,6 +2050,12 @@ impl DesktopSession {
             DesktopCommand::SelectPowerAction(action) => {
                 self.nav.close_power_modal();
                 self.resolve_power_action(action, apps)
+            }
+            DesktopCommand::OpenShortcutPopup => {
+                DesktopOutcome::from_changed(self.nav.open_shortcut_popup())
+            }
+            DesktopCommand::DismissShortcutPopup => {
+                DesktopOutcome::from_changed(self.nav.dismiss_shortcut_popup())
             }
             DesktopCommand::ResizeFocused { dw, dh } => {
                 DesktopOutcome::from_changed(self.workspace.resize_focused(dw, dh))
@@ -2233,10 +2346,27 @@ impl DesktopSession {
             .workspace
             .focused_id()
             .map_or(&[][..], |id| apps.command_hints(id));
+        let shortcut_popup = match self.nav.shortcut_popup_origin() {
+            None => ShortcutPopupState::Closed,
+            Some(ReturnFocus::App) => {
+                let sheet = self
+                    .workspace
+                    .focused_id()
+                    .and_then(|id| apps.shortcut_sheet(id))
+                    .unwrap_or_else(|| NavFocus::Typing.shortcut_sheet());
+                ShortcutPopupState::open(sheet)
+            }
+            Some(ReturnFocus::StatusPill(_)) => {
+                ShortcutPopupState::open(NavFocus::NavStatus.shortcut_sheet())
+            }
+            Some(ReturnFocus::TaskRail) => {
+                ShortcutPopupState::open(NavFocus::NavTasks.shortcut_sheet())
+            }
+        };
         let mut scene = DesktopScene::new(
             &self.workspace,
             self.intent
-                .overlay_state(&self.workspace, self.effective_search().resolved()),
+                .overlay_state(&self.workspace, apps, self.effective_search().resolved()),
             Chrome::new(
                 self.nav.nav_focus(),
                 telemetry,
@@ -2244,7 +2374,8 @@ impl DesktopSession {
                 self.nav.power_modal_state(),
             )
             .with_pill_action(self.nav.pill_action())
-            .with_app_hints(app_hints),
+            .with_app_hints(app_hints)
+            .with_shortcut_popup(shortcut_popup),
             apps.inner().settings().visual().resolved_theme(),
             primary_frame,
         );

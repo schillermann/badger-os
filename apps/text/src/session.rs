@@ -10,8 +10,8 @@ use crate::buffer::{
 use crate::diagnostics::{DiagnosticList, DiagnosticSource};
 use crate::format::{FormatRule, MarkdownFormat, ProseOnlyFormat, RecordedFormat};
 use crate::mode::{
-    ClipboardHints, Direction, DocumentKind, EditorAction, EditorHints, EditorMode, ModeHints,
-    SelectionHints, ZoomLevel,
+    ClipboardHints, Direction, DocumentKind, EditorAction, EditorHints, EditorMode, JumpTarget,
+    ModeHints, SelectionHints, ZoomLevel,
 };
 use crate::storage::{DocumentStore, DocumentStoreFault};
 use crate::structure::StructureLens;
@@ -297,6 +297,12 @@ impl<L, D, const DOC_CAP: usize, const HIST_CAP: usize> EditorSession<L, D, DOC_
         .hints()
     }
 
+    /// Complete shortcut reference sheet for the `?` popup matching the active mode and document kind.
+    #[must_use]
+    pub const fn shortcut_sheet(&self) -> badger_compositor::ShortcutSheet {
+        self.view.mode().shortcut_sheet(self.view.doc_kind())
+    }
+
     /// Produces an immutable [`HudState`] value object describing live document metadata and
     /// active diagnostics for the card header and optional diagnostic strip.
     #[must_use]
@@ -388,7 +394,7 @@ impl<L: StructureLens, D: DiagnosticSource, const DOC_CAP: usize, const HIST_CAP
         match action {
             EditorAction::ToggleMode => {
                 if self.view.mode() == EditorMode::Navigate {
-                    self.view = self.view.writing_at(self.view.selection().end());
+                    self.view = self.view.writing_at(self.view.selection().start());
                 } else {
                     let sel = if self.view.selection().is_empty() && !self.buffer.is_empty() {
                         let start = TextPos::clamped_in(
@@ -403,14 +409,6 @@ impl<L: StructureLens, D: DiagnosticSource, const DOC_CAP: usize, const HIST_CAP
                 }
                 Ok(())
             }
-            EditorAction::EnterWriteBefore => {
-                self.view = self.view.writing_at(self.view.selection().start());
-                Ok(())
-            }
-            EditorAction::EnterWriteAfter => {
-                self.view = self.view.writing_at(self.view.selection().end());
-                Ok(())
-            }
             EditorAction::ReplaceSelection => {
                 if !self.view.selection().is_empty() {
                     self.replace_selection_recorded("")?;
@@ -420,6 +418,10 @@ impl<L: StructureLens, D: DiagnosticSource, const DOC_CAP: usize, const HIST_CAP
             }
             EditorAction::Move(dir) => {
                 self.move_cursor(dir);
+                Ok(())
+            }
+            EditorAction::Jump(target) => {
+                self.jump_cursor(target);
                 Ok(())
             }
             EditorAction::ExpandSelection => {
@@ -606,12 +608,82 @@ impl<L: StructureLens, D: DiagnosticSource, const DOC_CAP: usize, const HIST_CAP
             Direction::Up => self.next_visible_line_pos(cur, false),
             Direction::Down => self.next_visible_line_pos(cur, true),
         };
-        let next_sel = if self.view.mode() == EditorMode::Navigate && !text.is_empty() {
-            Selection::new(next, next.next_char_in(text))
-        } else {
-            Selection::caret(next)
-        };
+        let next_sel = self.selection_at(next);
         self.view = self.view.with_selection(next_sel);
+    }
+
+    fn jump_cursor(&mut self, target: JumpTarget) {
+        let text = self.buffer.as_str();
+        let cur = TextPos::clamped_in(text, self.view.selection().start().offset());
+        let (line_idx, _) = self.buffer.line_col(cur);
+        let next = match target {
+            JumpTarget::PrevWord => Self::prev_word_pos(text, cur),
+            JumpTarget::NextWord => Self::next_word_pos(text, cur),
+            JumpTarget::LineStart => self
+                .buffer
+                .line_range(line_idx)
+                .map_or(TextPos::new(0), |(start, _)| TextPos::new(start)),
+            JumpTarget::LineEnd => self
+                .buffer
+                .line_range(line_idx)
+                .map_or(TextPos::new(text.len()), |(_, end)| TextPos::new(end)),
+            JumpTarget::DocStart => TextPos::new(0),
+            JumpTarget::DocEnd => TextPos::new(text.len()),
+        };
+        let next_sel = self.selection_at(next);
+        self.view = self.view.with_selection(next_sel);
+    }
+
+    fn is_word_char(ch: char) -> bool {
+        ch.is_alphanumeric() || ch == '_'
+    }
+
+    fn next_word_pos(text: &str, cur: TextPos) -> TextPos {
+        let start = TextPos::clamped_in(text, cur.offset()).offset();
+        let mut iter = text[start..].char_indices().peekable();
+        while let Some(&(_, ch)) = iter.peek() {
+            if !Self::is_word_char(ch) {
+                break;
+            }
+            iter.next();
+        }
+        while let Some(&(rel, ch)) = iter.peek() {
+            if Self::is_word_char(ch) {
+                return TextPos::new(start + rel);
+            }
+            iter.next();
+        }
+        TextPos::new(text.len())
+    }
+
+    fn prev_word_pos(text: &str, cur: TextPos) -> TextPos {
+        let end = TextPos::clamped_in(text, cur.offset()).offset();
+        let mut iter = text[..end].char_indices().rev().peekable();
+        while let Some(&(_, ch)) = iter.peek() {
+            if Self::is_word_char(ch) {
+                break;
+            }
+            iter.next();
+        }
+        let mut word_start = 0usize;
+        while let Some(&(idx, ch)) = iter.peek() {
+            if !Self::is_word_char(ch) {
+                return TextPos::new(word_start);
+            }
+            word_start = idx;
+            iter.next();
+        }
+        TextPos::new(word_start)
+    }
+
+    fn selection_at(&self, pos: TextPos) -> Selection {
+        let text = self.buffer.as_str();
+        let clamped = TextPos::clamped_in(text, pos.offset());
+        if self.view.mode() == EditorMode::Navigate && !text.is_empty() {
+            Selection::new(clamped, clamped.next_char_in(text))
+        } else {
+            Selection::caret(clamped)
+        }
     }
 
     fn next_visible_line_pos(&self, cur: TextPos, downward: bool) -> TextPos {

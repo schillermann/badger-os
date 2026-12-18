@@ -939,9 +939,10 @@ impl<R, K: Keymap> EvdevInputSource<R, K> {
             other if self.modifiers.ctrl_active() => {
                 self.keymap.decode(other, false).map(InputEvent::CtrlChar)
             }
-            other if self.modifiers.alt_active() => {
-                self.keymap.decode(other, false).map(InputEvent::AltChar)
-            }
+            other if self.modifiers.alt_active() => self
+                .keymap
+                .decode(other, self.modifiers.shift_active())
+                .map(InputEvent::AltChar),
             other => self
                 .keymap
                 .decode(other, self.modifiers.shift_active())
@@ -1336,6 +1337,21 @@ mod tests {
         assert_eq!(source.poll_event(), Ok(Some(InputEvent::Escape)));
         assert_eq!(source.poll_event(), Ok(Some(InputEvent::CapsLockToggle)));
         assert_eq!(source.poll_event(), Ok(Some(InputEvent::AltChar('a'))));
+        assert_eq!(source.poll_event(), Ok(None));
+    }
+
+    #[test]
+    fn alt_plus_shift_slash_decodes_as_alt_question_mark() {
+        let mut raw = FakeRawEventSource::<16>::new();
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_LEFTALT)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_LEFTSHIFT)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_SLASH)));
+        assert!(raw.push(RawInputEvent::key_release(evdev::KEY_SLASH)));
+        assert!(raw.push(RawInputEvent::key_release(evdev::KEY_LEFTSHIFT)));
+        assert!(raw.push(RawInputEvent::key_release(evdev::KEY_LEFTALT)));
+
+        let mut source = EvdevInputSource::new(raw, PointerBounds::new(640, 480));
+        assert_eq!(source.poll_event(), Ok(Some(InputEvent::AltChar('?'))));
         assert_eq!(source.poll_event(), Ok(None));
     }
 }

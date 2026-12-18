@@ -761,7 +761,8 @@ impl IntentRoute for FakeIntentRoute {
         self.dispatched_count = self.dispatched_count.saturating_add(1);
         self.last_query = FixedStr::from_str_truncating(request.query());
         match request.action() {
-            ResolvedAction::SwitchTask { task_id, .. } => {
+            ResolvedAction::SwitchTask { task_id, .. }
+            | ResolvedAction::AppCommand { task_id, .. } => {
                 Ok(DispatchOutcome::ExistingTaskFocused { task_id })
             }
             ResolvedAction::BuiltIn(intent) | ResolvedAction::LaunchApp { intent, .. } => {

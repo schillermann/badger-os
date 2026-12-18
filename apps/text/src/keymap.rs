@@ -1,7 +1,7 @@
 //! Polymorphic [`Keymap`] contract mapping normalized [`TextKey`] input events into abstract
 //! [`EditorAction`]s, with [`DualModeKeymap`], [`FakeKeymap`], and [`ReadOnlyKeymap`] decorator.
 
-use crate::mode::{Direction, EditorAction, EditorMode, InlineFormat};
+use crate::mode::{Direction, EditorAction, EditorMode, InlineFormat, JumpTarget};
 
 /// Normalized, hardware-independent key event consumed by [`Keymap`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,10 +26,12 @@ pub trait Keymap {
 /// Default Badger OS dual-mode keymap (no `CapsLock`; `Esc` toggles `Write <-> Navigate`).
 ///
 /// - `Write` mode: direct typing, arrows, `Enter`, `Backspace`, `Esc` -> `Navigate`.
-/// - `Navigate` mode: `W A S D` & arrows move, `Shift+W/S` (`W`/`S`) shift lines, `e`/`q` expand
-///   or shrink selection, `b`/`k`/`h`/`l` toggle Markdown format, `-`/`+` semantic zoom,
-///   `c`/`x`/`v` clipboard, `u`/`U` undo/redo, `r` replace, `i`/`Enter` back to `Write`,
-///   `n` jump to next diagnostic.
+/// - `Navigate` mode: `W A S D` & arrows move, `Shift+Q/E` (`Q`/`E`) jump previous/next word,
+///   `Shift+A/D` (`A`/`D`) jump to line start/end, `g`/`G` jump to document start/end,
+///   `Shift+W/S` (`W`/`S`) shift lines, `e`/`q` expand or shrink selection, `b`/`k`/`h`/`l`
+///   toggle Markdown format, `-`/`+` semantic zoom, `c`/`x`/`v` clipboard, `u`/`U` undo/redo,
+///   `r` replace, `Esc` back to `Write` at the current cursor position, `n` jump to next
+///   diagnostic.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DualModeKeymap;
 
@@ -56,17 +58,22 @@ impl Keymap for DualModeKeymap {
             },
             EditorMode::Navigate => match key {
                 TextKey::Escape => Some(EditorAction::ToggleMode),
-                TextKey::Enter => Some(EditorAction::EnterWriteAfter),
+                TextKey::Enter => None,
                 TextKey::Backspace => Some(EditorAction::Delete),
                 TextKey::Up | TextKey::Char('w') => Some(EditorAction::Move(Direction::Up)),
                 TextKey::Down | TextKey::Char('s') => Some(EditorAction::Move(Direction::Down)),
                 TextKey::Left | TextKey::Char('a') => Some(EditorAction::Move(Direction::Left)),
                 TextKey::Right | TextKey::Char('d') => Some(EditorAction::Move(Direction::Right)),
+                TextKey::Char('Q') => Some(EditorAction::Jump(JumpTarget::PrevWord)),
+                TextKey::Char('E') => Some(EditorAction::Jump(JumpTarget::NextWord)),
+                TextKey::Char('A') => Some(EditorAction::Jump(JumpTarget::LineStart)),
+                TextKey::Char('D') => Some(EditorAction::Jump(JumpTarget::LineEnd)),
+                TextKey::Char('g') => Some(EditorAction::Jump(JumpTarget::DocStart)),
+                TextKey::Char('G') => Some(EditorAction::Jump(JumpTarget::DocEnd)),
                 TextKey::Char('W') => Some(EditorAction::MoveSelectionUp),
                 TextKey::Char('S') => Some(EditorAction::MoveSelectionDown),
                 TextKey::Char('e') => Some(EditorAction::ExpandSelection),
                 TextKey::Char('q') => Some(EditorAction::ShrinkSelection),
-                TextKey::Char('i') => Some(EditorAction::EnterWriteBefore),
                 TextKey::Char('r') => Some(EditorAction::ReplaceSelection),
                 TextKey::Char('c') => Some(EditorAction::Copy),
                 TextKey::Char('x') => Some(EditorAction::Cut),
@@ -125,6 +132,7 @@ impl<K: Keymap> Keymap for ReadOnlyKeymap<K> {
         let action = self.origin.translate(mode, key)?;
         match action {
             EditorAction::Move(_)
+            | EditorAction::Jump(_)
             | EditorAction::ExpandSelection
             | EditorAction::ShrinkSelection
             | EditorAction::Copy

@@ -539,7 +539,9 @@ impl<B: WebSearch> IntentRoute for WorkspaceTaskRoute<'_, B> {
                     follow_up: FollowUpState::Settled,
                 })
             }
-            ResolvedAction::QuickSystem(_) => Err(DispatchFault::TargetUnavailable),
+            ResolvedAction::QuickSystem(_) | ResolvedAction::AppCommand { .. } => {
+                Err(DispatchFault::TargetUnavailable)
+            }
         }
     }
 }

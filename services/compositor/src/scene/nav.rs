@@ -24,6 +24,17 @@ impl NavFocus {
     pub const fn is_nav_mode(self) -> bool {
         !matches!(self, Self::Typing)
     }
+
+    /// Returns the complete [`ShortcutSheet`] for this desktop navigation region.
+    #[must_use]
+    pub const fn shortcut_sheet(self) -> ShortcutSheet {
+        match self {
+            Self::Typing | Self::NavApp => ShortcutSheet::new("DESKTOP", &DESKTOP_TYPING_SHEET),
+            Self::NavStatus => ShortcutSheet::new("STATUS PILL", &DESKTOP_STATUS_SHEET),
+            Self::NavSearch => ShortcutSheet::new("INTENT SEARCH", &DESKTOP_SEARCH_SHEET),
+            Self::NavTasks => ShortcutSheet::new("ACTIVE TASKS", &DESKTOP_RAIL_SHEET),
+        }
+    }
 }
 
 /// Immutable `(key, action)` shortcut pair rendered as a keycap badge plus muted label in the
@@ -175,6 +186,111 @@ const POWER_MODAL_HINTS: [KeyHint; 3] = [
     KeyHint::new("ENTER", "CONFIRM"),
     KeyHint::new("ESC", "CANCEL"),
 ];
+const SHORTCUT_POPUP_HINTS: [KeyHint; 1] = [KeyHint::new("ESC / ALT+?", "CLOSE")];
+
+const DESKTOP_TYPING_SHEET: [KeyHint; 7] = [
+    KeyHint::new("ALT+SPACE", "INTENT SEARCH"),
+    KeyHint::new("ALT+S", "STATUS PILL"),
+    KeyHint::new("ALT+A", "APP / SPLIT FOCUS"),
+    KeyHint::new("ALT+R", "ACTIVE TASKS RAIL"),
+    KeyHint::new("ALT+T", "SPLIT VIEW"),
+    KeyHint::new("ALT+F", "FULLSCREEN"),
+    KeyHint::new("ALT+Q", "CLOSE TASK"),
+];
+const DESKTOP_STATUS_SHEET: [KeyHint; 6] = [
+    KeyHint::new("A / D", "PICK TRIGGER"),
+    KeyHint::new("ENTER", "ACTIVATE TRIGGER"),
+    KeyHint::new("H", "CYCLE THEME"),
+    KeyHint::new("+", "CYCLE TEXT SIZE"),
+    KeyHint::new("P", "POWER MENU"),
+    KeyHint::new("ESC", "RETURN TO APP"),
+];
+const DESKTOP_RAIL_SHEET: [KeyHint; 6] = [
+    KeyHint::new("W / S", "PREVIEW TASK"),
+    KeyHint::new("1 - 9", "JUMP TO TASK"),
+    KeyHint::new("ENTER", "FOCUS TASK"),
+    KeyHint::new("Q", "CLOSE PICKED TASK"),
+    KeyHint::new("TAB", "RETURN TO APP"),
+    KeyHint::new("ESC", "CANCEL PREVIEW"),
+];
+const DESKTOP_SEARCH_SHEET: [KeyHint; 4] = [
+    KeyHint::new("TYPE", "FILTER INTENTS"),
+    KeyHint::new("W / S", "PICK PROPOSAL"),
+    KeyHint::new("ENTER", "EXECUTE INTENT"),
+    KeyHint::new("ESC", "CLOSE SEARCH"),
+];
+
+/// Immutable shortcut reference sheet shown inside the centered `?` popup for the active mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShortcutSheet {
+    title: &'static str,
+    entries: &'static [KeyHint],
+}
+
+impl ShortcutSheet {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(title: &'static str, entries: &'static [KeyHint]) -> Self {
+        Self { title, entries }
+    }
+
+    /// Secondary constructor for an empty sheet.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self::new("", &[])
+    }
+
+    /// Mode heading rendered in the popup title bar (e.g. `"TEXT · NAVI"`).
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        self.title
+    }
+
+    /// Complete list of shortcuts available in the active mode.
+    #[must_use]
+    pub const fn entries(self) -> &'static [KeyHint] {
+        self.entries
+    }
+
+    /// Returns `true` when the sheet contains no shortcut entries.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// Immutable visibility state of the centered `?` shortcut reference popup.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ShortcutPopupState {
+    /// Popup is hidden.
+    #[default]
+    Closed,
+    /// Popup is open and displays `sheet` for the active mode.
+    Open(ShortcutSheet),
+}
+
+impl ShortcutPopupState {
+    /// Secondary constructor opening the popup with `sheet`.
+    #[must_use]
+    pub const fn open(sheet: ShortcutSheet) -> Self {
+        Self::Open(sheet)
+    }
+
+    /// Returns `true` while the shortcut popup is visible.
+    #[must_use]
+    pub const fn is_open(self) -> bool {
+        matches!(self, Self::Open(_))
+    }
+
+    /// Returns the displayed [`ShortcutSheet`] when open.
+    #[must_use]
+    pub const fn sheet(self) -> Option<ShortcutSheet> {
+        match self {
+            Self::Closed => None,
+            Self::Open(sheet) => Some(sheet),
+        }
+    }
+}
 
 /// Base [`CommandHints`] projecting the active desktop [`NavFocus`] into its region tab highlight
 /// and contextual [`KeyHint`] slice.
@@ -320,6 +436,32 @@ impl<H: CommandHints> CommandHints for PowerModalHints<H> {
     fn content(&self) -> CommandBarContent<'_> {
         if self.power_modal.is_open() {
             CommandBarContent::modal(&POWER_MODAL_HINTS)
+        } else {
+            self.origin.content()
+        }
+    }
+}
+
+/// [`CommandHints`] decorator overriding the bottom bar with the `?` shortcut popup dismiss hint
+/// whenever `popup` is open; delegates to `origin` otherwise.
+#[derive(Clone, Copy, Debug)]
+pub struct ShortcutPopupHints<H> {
+    origin: H,
+    popup: ShortcutPopupState,
+}
+
+impl<H> ShortcutPopupHints<H> {
+    /// Code-free primary constructor decorating `origin`.
+    #[must_use]
+    pub const fn new(origin: H, popup: ShortcutPopupState) -> Self {
+        Self { origin, popup }
+    }
+}
+
+impl<H: CommandHints> CommandHints for ShortcutPopupHints<H> {
+    fn content(&self) -> CommandBarContent<'_> {
+        if self.popup.is_open() {
+            CommandBarContent::modal(&SHORTCUT_POPUP_HINTS)
         } else {
             self.origin.content()
         }

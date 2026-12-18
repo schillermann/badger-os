@@ -12,9 +12,10 @@
 //! arrive via `ChannelCap` + `FrozenUiPage`, only the [`AppHost`] implementation is swapped;
 //! desktop and compositor code remain unchanged.
 
+pub use badger_intent::AppCommandSpec;
 use badger_workspace::{TaskId, TaskKind};
 
-use crate::scene::KeyHint;
+use crate::scene::{KeyHint, ShortcutSheet};
 use crate::ui::{
     BoundedUiTree, CapabilityGatedUiTree, FakeUiTreeSource, FrozenUiTree, SurfaceGrant, UiFault,
     UiLimits, UiTree, UiTreeSource,
@@ -64,6 +65,16 @@ pub trait AppHost {
     fn command_hints(&self, _task_id: TaskId) -> &'static [KeyHint] {
         &[]
     }
+
+    /// Complete mode-specific shortcut reference sheet published by `task_id` for the `Alt+?` popup.
+    fn shortcut_sheet(&self, _task_id: TaskId) -> Option<ShortcutSheet> {
+        None
+    }
+
+    /// Executable app commands discoverable through Intent Search for `task_id` (empty when none).
+    fn commands(&self, _task_id: TaskId) -> &'static [AppCommandSpec] {
+        &[]
+    }
 }
 
 impl<H: AppHost + ?Sized> AppHost for &mut H {
@@ -85,6 +96,14 @@ impl<H: AppHost + ?Sized> AppHost for &mut H {
 
     fn command_hints(&self, task_id: TaskId) -> &'static [KeyHint] {
         (**self).command_hints(task_id)
+    }
+
+    fn shortcut_sheet(&self, task_id: TaskId) -> Option<ShortcutSheet> {
+        (**self).shortcut_sheet(task_id)
+    }
+
+    fn commands(&self, task_id: TaskId) -> &'static [AppCommandSpec] {
+        (**self).commands(task_id)
     }
 }
 
@@ -221,6 +240,14 @@ impl<H: AppHost> AppHost for VerifiedAppHost<H> {
     fn command_hints(&self, task_id: TaskId) -> &'static [KeyHint] {
         self.origin.command_hints(task_id)
     }
+
+    fn shortcut_sheet(&self, task_id: TaskId) -> Option<ShortcutSheet> {
+        self.origin.shortcut_sheet(task_id)
+    }
+
+    fn commands(&self, task_id: TaskId) -> &'static [AppCommandSpec] {
+        self.origin.commands(task_id)
+    }
 }
 
 /// Immutable audit event emitted by [`AuditedAppHost`].
@@ -345,6 +372,14 @@ impl<H: AppHost, L: AppAuditLog> AppHost for AuditedAppHost<H, L> {
 
     fn command_hints(&self, task_id: TaskId) -> &'static [KeyHint] {
         self.origin.command_hints(task_id)
+    }
+
+    fn shortcut_sheet(&self, task_id: TaskId) -> Option<ShortcutSheet> {
+        self.origin.shortcut_sheet(task_id)
+    }
+
+    fn commands(&self, task_id: TaskId) -> &'static [AppCommandSpec] {
+        self.origin.commands(task_id)
     }
 }
 

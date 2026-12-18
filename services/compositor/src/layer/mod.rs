@@ -14,7 +14,7 @@ pub use gate::{
     GateCanvasLayer, GateCardLayer, GateLayer, GatePowerLayer, GateRenderReport,
     RealmGateCompositor,
 };
-pub use overlay::{IntentOverlayLayer, PowerModalLayer, SearchBarLayer};
+pub use overlay::{IntentOverlayLayer, PowerModalLayer, SearchBarLayer, ShortcutPopupLayer};
 pub use pill::StatusPillLayer;
 pub use rail::{RailPeekLayer, StatusRailLayer};
 
@@ -106,12 +106,14 @@ impl RenderReport {
 }
 
 type FullDesktopPipeline = PowerModalLayer<
-    CommandBarLayer<
-        IntentOverlayLayer<
-            SearchBarLayer<
-                StatusPillLayer<
-                    RailPeekLayer<
-                        StatusRailLayer<UiTreeLayer<WorkspaceCardsLayer<GradientCanvasLayer>>>,
+    ShortcutPopupLayer<
+        CommandBarLayer<
+            IntentOverlayLayer<
+                SearchBarLayer<
+                    StatusPillLayer<
+                        RailPeekLayer<
+                            StatusRailLayer<UiTreeLayer<WorkspaceCardsLayer<GradientCanvasLayer>>>,
+                        >,
                     >,
                 >,
             >,
@@ -130,10 +132,10 @@ impl DesktopCompositor {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            pipeline: PowerModalLayer::new(CommandBarLayer::new(IntentOverlayLayer::new(
-                SearchBarLayer::new(StatusPillLayer::new(RailPeekLayer::new(
-                    StatusRailLayer::new(UiTreeLayer::new(WorkspaceCardsLayer::new(
-                        GradientCanvasLayer::new(),
+            pipeline: PowerModalLayer::new(ShortcutPopupLayer::new(CommandBarLayer::new(
+                IntentOverlayLayer::new(SearchBarLayer::new(StatusPillLayer::new(
+                    RailPeekLayer::new(StatusRailLayer::new(UiTreeLayer::new(
+                        WorkspaceCardsLayer::new(GradientCanvasLayer::new()),
                     ))),
                 ))),
             ))),
@@ -636,5 +638,74 @@ mod tests {
             fb.get_pixel(panel.right() - 1, panel.bottom() - 1),
             theme.accent
         );
+    }
+
+    #[test]
+    fn shortcut_popup_layer_and_intent_shortcut_badge_paint_distinct_frames() {
+        use badger_intent::{
+            AppCommandLookup, AppCommandSpec, FakeIntentLookup, IntentLookup, ProposalList,
+        };
+
+        let mut ws = Workspace::new();
+        ws.open_task(TaskKind::Note, "Notes", "Hello", TaskStatus::Idle, true)
+            .unwrap();
+        let telemetry = StatusTelemetry::new("10:00", "WED 09 DEC", true, 90);
+        let theme = DesktopTheme::calm_light();
+
+        // 1. ShortcutPopupLayer open vs closed changes rendered pixels.
+        let closed_scene = DesktopScene::new(
+            &ws,
+            IntentOverlay::closed(ProposalList::empty()),
+            Chrome::basic(NavFocus::Typing, telemetry),
+            theme,
+            None,
+        );
+        let open_scene = DesktopScene::new(
+            &ws,
+            IntentOverlay::closed(ProposalList::empty()),
+            Chrome::basic(NavFocus::Typing, telemetry).with_shortcut_popup(
+                crate::scene::ShortcutPopupState::open(NavFocus::NavStatus.shortcut_sheet()),
+            ),
+            theme,
+            None,
+        );
+        let mut buf_a = [0u32; 640 * 360];
+        let mut fb_a = SliceFramebuffer::new(&mut buf_a, 640, 360).unwrap();
+        DesktopCompositor::new().render(&closed_scene, &mut fb_a);
+
+        let mut buf_b = [0u32; 640 * 360];
+        let mut fb_b = SliceFramebuffer::new(&mut buf_b, 640, 360).unwrap();
+        DesktopCompositor::new().render(&open_scene, &mut fb_b);
+        assert_ne!(buf_a, buf_b);
+
+        // 2. IntentOverlayLayer paints right-aligned shortcut badge for AppCommand proposals.
+        const WITH_BADGE: [AppCommandSpec; 1] = [AppCommandSpec::new(1, "Undo", "undo", "U")];
+        const NO_BADGE: [AppCommandSpec; 1] = [AppCommandSpec::new(1, "Undo", "undo", "")];
+        let p_with =
+            AppCommandLookup::new(FakeIntentLookup::new(ProposalList::empty()), 1, &WITH_BADGE)
+                .resolve("undo");
+        let p_without =
+            AppCommandLookup::new(FakeIntentLookup::new(ProposalList::empty()), 1, &NO_BADGE)
+                .resolve("undo");
+
+        let s_with = DesktopScene::new(
+            &ws,
+            IntentOverlay::new(p_with, "undo", SearchVisibility::Open, 0),
+            Chrome::basic(NavFocus::NavSearch, telemetry),
+            theme,
+            None,
+        );
+        let s_without = DesktopScene::new(
+            &ws,
+            IntentOverlay::new(p_without, "undo", SearchVisibility::Open, 0),
+            Chrome::basic(NavFocus::NavSearch, telemetry),
+            theme,
+            None,
+        );
+        let mut fb_c = SliceFramebuffer::new(&mut buf_a, 640, 360).unwrap();
+        DesktopCompositor::new().render(&s_with, &mut fb_c);
+        let mut fb_d = SliceFramebuffer::new(&mut buf_b, 640, 360).unwrap();
+        DesktopCompositor::new().render(&s_without, &mut fb_d);
+        assert_ne!(buf_a, buf_b);
     }
 }

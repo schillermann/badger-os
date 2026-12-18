@@ -437,6 +437,106 @@ impl<S: InlineAnswerSource> InlineAnswerSource for PrefixedInlineSource<S> {
     }
 }
 
+/// Maximum UTF-8 bytes retained for a shortcut badge rendered alongside an app command proposal.
+pub const MAX_SHORTCUT_BADGE_BYTES: usize = 16;
+
+/// Maximum app-command hits buffered per [`AppCommandLookup::resolve`] call.
+const MAX_APP_COMMAND_HITS: usize = 16;
+
+/// Immutable specification of one executable app command discoverable through Intent Search,
+/// pairing an opaque `AppInput::Action` identifier with bilingual search vocabulary and a
+/// right-aligned shortcut legend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppCommandSpec {
+    action_id: u16,
+    label: &'static str,
+    keywords: &'static str,
+    shortcut: &'static str,
+}
+
+impl AppCommandSpec {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(
+        action_id: u16,
+        label: &'static str,
+        keywords: &'static str,
+        shortcut: &'static str,
+    ) -> Self {
+        Self {
+            action_id,
+            label,
+            keywords,
+            shortcut,
+        }
+    }
+
+    /// Opaque app-internal action identifier delivered via `AppInput::Action`.
+    #[must_use]
+    pub const fn action_id(self) -> u16 {
+        self.action_id
+    }
+
+    /// Human-readable command label displayed in Intent Search.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        self.label
+    }
+
+    /// Right-aligned shortcut legend (e.g. `"U"`, `"SHIFT+W"`).
+    #[must_use]
+    pub const fn shortcut(self) -> &'static str {
+        self.shortcut
+    }
+
+    /// Evaluates how well this command matches `query`, returning a [`RankedProposal`] for
+    /// `task_id` when confidence reaches [`CONFIDENCE_THRESHOLD`] (Tell, Don't Ask).
+    #[must_use]
+    pub fn match_proposal(self, task_id: u16, query: &str) -> Option<RankedProposal> {
+        let query_tokens = tokenize_query(query);
+        if query_tokens.len() == 0 {
+            return None;
+        }
+        let label_tokens = tokenize_query(self.label);
+        let keyword_tokens = tokenize_query(self.keywords);
+        let mut evidence = 0u32;
+        let mut matched = 0u32;
+
+        for qtok in query_tokens.iter() {
+            let mut best = 0u32;
+            for ltok in label_tokens.iter() {
+                best = best.max(match_weight(qtok, ltok, 96));
+            }
+            for ktok in keyword_tokens.iter() {
+                best = best.max(match_weight(qtok, ktok, 90));
+            }
+            if best > 0 {
+                evidence = evidence.saturating_add(best);
+                matched += 1;
+            }
+        }
+        if matched == 0 {
+            return None;
+        }
+        let coverage = (matched * 18) / (query_tokens.len() as u32);
+        let score = evidence.saturating_add(coverage);
+        let conf = score_to_confidence(score);
+        if conf < CONFIDENCE_THRESHOLD {
+            return None;
+        }
+        Some(RankedProposal::new(
+            ResolvedAction::AppCommand {
+                task_id,
+                action_id: self.action_id,
+                label: FixedStr::from_str_truncating(self.label),
+                shortcut: FixedStr::from_str_truncating(self.shortcut),
+            },
+            conf,
+            score,
+        ))
+    }
+}
+
 /// Action proposed by an [`IntentLookup`] for a user query.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResolvedAction {
@@ -472,6 +572,17 @@ pub enum ResolvedAction {
     /// Compact 1-line inline answer computed by an isolated app domain, optionally escalating
     /// to that app's full task on confirmation.
     InlineAnswer(InlineAnswer),
+    /// Executable command belonging to a focused app task, carrying its shortcut badge.
+    AppCommand {
+        /// Opaque task identifier (`TaskId::raw()`).
+        task_id: u16,
+        /// Opaque app-internal action identifier delivered via `AppInput::Action`.
+        action_id: u16,
+        /// Human-readable command label (e.g. `"Undo"`).
+        label: FixedStr<MAX_PROPOSAL_TITLE_BYTES>,
+        /// Right-aligned shortcut badge (e.g. `"U"`, `"SHIFT+W"`).
+        shortcut: FixedStr<MAX_SHORTCUT_BADGE_BYTES>,
+    },
 }
 
 impl ResolvedAction {
@@ -485,6 +596,18 @@ impl ResolvedAction {
             Self::OpenContent { kind, .. } => kind.label(),
             Self::QuickSystem(_) => "Quick Action",
             Self::InlineAnswer(_) => "Instant Answer",
+            Self::AppCommand { .. } => "App Command",
+        }
+    }
+
+    /// Optional shortcut badge associated with this proposal (e.g. `"U"` for an app command).
+    #[must_use]
+    pub fn shortcut_badge(&self) -> Option<&str> {
+        match self {
+            Self::AppCommand { shortcut, .. } if !shortcut.as_str().is_empty() => {
+                Some(shortcut.as_str())
+            }
+            _ => None,
         }
     }
 
@@ -520,6 +643,7 @@ impl ResolvedAction {
             }
             Self::QuickSystem(action) => FixedStr::from_str_truncating(action.label()),
             Self::InlineAnswer(answer) => answer.summary_fixed(),
+            Self::AppCommand { label, .. } => FixedStr::from_str_truncating(label.as_str()),
         }
     }
 }
@@ -577,6 +701,12 @@ impl RankedProposal {
     #[must_use]
     pub fn label_text(self) -> FixedStr<MAX_PROPOSAL_LABEL_BYTES> {
         self.action.label_text()
+    }
+
+    /// Optional right-aligned shortcut badge (e.g. `"U"`, `"SHIFT+W"`).
+    #[must_use]
+    pub fn shortcut_badge(&self) -> Option<&str> {
+        self.action.shortcut_badge()
     }
 }
 
@@ -913,6 +1043,72 @@ impl<R: IntentLookup, const MAX_RECORDS: usize> IntentLookup
             return base;
         }
         merge_ranked_proposals(&mut hits[..hit_len], base)
+    }
+}
+
+/// [`IntentLookup`] decorator ranking executable commands published by the focused app task
+/// alongside their shortcut badges, without coupling `badger-intent` to any specific application.
+#[derive(Clone, Copy, Debug)]
+pub struct AppCommandLookup<'a, R> {
+    origin: R,
+    task_id: u16,
+    commands: &'a [AppCommandSpec],
+}
+
+impl<'a, R> AppCommandLookup<'a, R> {
+    /// Code-free primary constructor decorating `origin`.
+    #[must_use]
+    pub const fn new(origin: R, task_id: u16, commands: &'a [AppCommandSpec]) -> Self {
+        Self {
+            origin,
+            task_id,
+            commands,
+        }
+    }
+}
+
+impl<R: IntentLookup> IntentLookup for AppCommandLookup<'_, R> {
+    fn resolve(&self, query: &str) -> ProposalList {
+        let trimmed = query.trim();
+        let base = self.origin.resolve(query);
+        if trimmed.is_empty() || self.commands.is_empty() {
+            return base;
+        }
+
+        let mut hits = [None; MAX_APP_COMMAND_HITS];
+        let mut hit_len = 0usize;
+        for &cmd in self.commands {
+            if let Some(proposal) = cmd.match_proposal(self.task_id, trimmed) {
+                if hit_len < hits.len() {
+                    hits[hit_len] = Some(proposal);
+                    hit_len += 1;
+                }
+            }
+        }
+        if hit_len == 0 {
+            return base;
+        }
+        merge_ranked_proposals(&mut hits[..hit_len], base)
+    }
+}
+
+/// Deterministic fake [`IntentLookup`] returning a fixed [`ProposalList`] for unit tests.
+#[derive(Clone, Copy, Debug)]
+pub struct FakeIntentLookup {
+    proposals: ProposalList,
+}
+
+impl FakeIntentLookup {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(proposals: ProposalList) -> Self {
+        Self { proposals }
+    }
+}
+
+impl IntentLookup for FakeIntentLookup {
+    fn resolve(&self, _query: &str) -> ProposalList {
+        self.proposals
     }
 }
 
@@ -1583,5 +1779,44 @@ mod tests {
             plain.top().unwrap().action(),
             ResolvedAction::BuiltIn(IntentKind::CalculatorOpen)
         );
+    }
+
+    #[test]
+    fn app_command_lookup_matches_bilingual_queries_and_preserves_shortcut_badge() {
+        const COMMANDS: [AppCommandSpec; 2] = [
+            AppCommandSpec::new(1, "Undo", "undo rueckgaengig revert", "U"),
+            AppCommandSpec::new(17, "Bold", "bold fett strong", "B"),
+        ];
+        let lookup =
+            AppCommandLookup::new(FakeIntentLookup::new(ProposalList::empty()), 7, &COMMANDS);
+
+        let de = lookup.resolve("rückgängig");
+        let top = de.top().expect("german undo match");
+        assert_eq!(top.label_text().as_str(), "Undo");
+        assert_eq!(top.category(), "App Command");
+        assert_eq!(top.shortcut_badge(), Some("U"));
+        assert!(matches!(
+            top.action(),
+            ResolvedAction::AppCommand {
+                task_id: 7,
+                action_id: 1,
+                ..
+            }
+        ));
+
+        let bold = lookup.resolve("fett");
+        let bold_top = bold.top().expect("german bold match");
+        assert_eq!(bold_top.shortcut_badge(), Some("B"));
+        assert!(matches!(
+            bold_top.action(),
+            ResolvedAction::AppCommand {
+                task_id: 7,
+                action_id: 17,
+                ..
+            }
+        ));
+
+        // Empty query delegates cleanly to origin without returning commands.
+        assert!(lookup.resolve("   ").is_empty());
     }
 }

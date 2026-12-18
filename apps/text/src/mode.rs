@@ -1,18 +1,57 @@
 //! Dual-mode state (`Write` / `Navigate`), document kind, semantic zoom levels, and actions.
 
-use badger_compositor::KeyHint;
+use badger_compositor::{KeyHint, ShortcutSheet};
 
-const WRITE_COMMAND_HINTS: [KeyHint; 2] = [
+const WRITE_COMMAND_HINTS: [KeyHint; 3] = [
     KeyHint::new("ESC", "NAVIGATE"),
     KeyHint::new("ARROWS", "MOVE"),
+    KeyHint::new("ALT+?", "ALL"),
 ];
 
 const NAVIGATE_IDLE_HINTS: [KeyHint; 5] = [
     KeyHint::new("WASD", "MOVE"),
     KeyHint::new("E", "SELECT"),
-    KeyHint::new("I", "WRITE"),
-    KeyHint::new("-/+", "ZOOM"),
+    KeyHint::new("SHIFT+Q/E A/D G", "JUMP"),
+    KeyHint::new("ALT+?", "ALL"),
     KeyHint::new("ESC", "WRITE"),
+];
+
+const WRITE_ALL_SHORTCUTS: [KeyHint; 4] = [
+    KeyHint::new("ESC", "NAVIGATE MODE"),
+    KeyHint::new("ARROWS", "MOVE CURSOR"),
+    KeyHint::new("ENTER", "NEW LINE"),
+    KeyHint::new("BACKSPACE", "DELETE CHAR"),
+];
+
+const NAVIGATE_PROSE_SHORTCUTS: [KeyHint; 13] = [
+    KeyHint::new("WASD / ARROWS", "MOVE CURSOR"),
+    KeyHint::new("SHIFT+Q / E", "PREV / NEXT WORD"),
+    KeyHint::new("SHIFT+A / D", "LINE START / END"),
+    KeyHint::new("G / SHIFT+G", "DOC START / END"),
+    KeyHint::new("SHIFT+W / S", "MOVE LINE UP / DOWN"),
+    KeyHint::new("E / Q", "EXPAND / SHRINK SEL"),
+    KeyHint::new("B / K", "BOLD / ITALIC"),
+    KeyHint::new("H / L", "HEADING / LIST"),
+    KeyHint::new("C / X / V", "COPY / CUT / PASTE"),
+    KeyHint::new("R / BACKSPACE", "REPLACE / DELETE"),
+    KeyHint::new("U / SHIFT+U", "UNDO / REDO"),
+    KeyHint::new("- / +", "SEMANTIC ZOOM"),
+    KeyHint::new("ESC", "WRITE MODE"),
+];
+
+const NAVIGATE_CODE_SHORTCUTS: [KeyHint; 12] = [
+    KeyHint::new("WASD / ARROWS", "MOVE CURSOR"),
+    KeyHint::new("SHIFT+Q / E", "PREV / NEXT WORD"),
+    KeyHint::new("SHIFT+A / D", "LINE START / END"),
+    KeyHint::new("G / SHIFT+G", "DOC START / END"),
+    KeyHint::new("SHIFT+W / S", "MOVE LINE UP / DOWN"),
+    KeyHint::new("E / Q", "EXPAND / SHRINK SEL"),
+    KeyHint::new("C / X / V", "COPY / CUT / PASTE"),
+    KeyHint::new("R / BACKSPACE", "REPLACE / DELETE"),
+    KeyHint::new("U / SHIFT+U", "UNDO / REDO"),
+    KeyHint::new("- / +", "SEMANTIC ZOOM"),
+    KeyHint::new("N", "NEXT DIAGNOSTIC"),
+    KeyHint::new("ESC", "WRITE MODE"),
 ];
 
 const NAVIGATE_CLIPBOARD_HINTS: [KeyHint; 5] = [
@@ -66,6 +105,20 @@ impl EditorMode {
         match self {
             Self::Write => &WRITE_COMMAND_HINTS,
             Self::Navigate => &NAVIGATE_IDLE_HINTS,
+        }
+    }
+
+    /// Complete shortcut reference sheet for the `?` popup in this mode and `doc_kind`.
+    #[must_use]
+    pub const fn shortcut_sheet(self, doc_kind: DocumentKind) -> ShortcutSheet {
+        match (self, doc_kind) {
+            (Self::Write, _) => ShortcutSheet::new("TEXT · WRITE", &WRITE_ALL_SHORTCUTS),
+            (Self::Navigate, DocumentKind::Prose) => {
+                ShortcutSheet::new("TEXT · NAVI", &NAVIGATE_PROSE_SHORTCUTS)
+            }
+            (Self::Navigate, DocumentKind::Code) => {
+                ShortcutSheet::new("CODE · NAVI", &NAVIGATE_CODE_SHORTCUTS)
+            }
         }
     }
 }
@@ -178,6 +231,23 @@ pub enum Direction {
     Right,
 }
 
+/// Structural anchor target for direct cursor jumps in `Navigate` mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JumpTarget {
+    /// Start of the previous word (or start of the current word if inside one).
+    PrevWord,
+    /// Start of the next word (or EOF after the last word).
+    NextWord,
+    /// Start of the current line.
+    LineStart,
+    /// End of the current line (before `'\n'` or at EOF).
+    LineEnd,
+    /// Start of the document (offset `0`).
+    DocStart,
+    /// End of the document (EOF, ready to append).
+    DocEnd,
+}
+
 /// Lightweight plain-text Markdown formatting toggles (Prose documents).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InlineFormat {
@@ -264,16 +334,14 @@ impl ZoomLevel {
 /// Abstract editor command independent of hardware scancodes or OS shortcuts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditorAction {
-    /// Switch between `Write` and `Navigate` modes.
+    /// Switch between `Write` and `Navigate` modes without moving the cursor.
     ToggleMode,
-    /// Enter `Write` mode collapsed before the current selection.
-    EnterWriteBefore,
-    /// Enter `Write` mode collapsed after the current selection.
-    EnterWriteAfter,
     /// Delete the current selection and immediately enter `Write` mode.
     ReplaceSelection,
     /// Move caret/selection in a cardinal direction.
     Move(Direction),
+    /// Jump cursor directly to a line or document boundary.
+    Jump(JumpTarget),
     /// Expand selection one semantic step (`char -> word -> sentence/bracket -> block -> section`).
     ExpandSelection,
     /// Shrink selection one semantic step.
