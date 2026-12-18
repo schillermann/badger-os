@@ -84,8 +84,11 @@ pub enum DesktopCommand {
     JumpTaskIndex(usize),
     /// Jump focus directly to the Active Tasks rail (`Tab`).
     FocusTaskRail,
-    /// Return focus from the Active Tasks rail to the active app card (`Tab` in `NavTasks`).
+    /// Focus the active app card (`Alt+A`, or `Tab` in `NavTasks`).
     FocusApp,
+    /// Switch focus to the opposite half of an active 2-Slot Split (`Alt+A` when already focused
+    /// in an app).
+    ToggleSplitFocus,
     /// Focus the top-left Status Pill directly (`Alt+S` outside `NavTasks`).
     FocusStatusPill,
     /// Open or focus the replaceable System Settings app (`TaskKind::Settings`).
@@ -381,6 +384,35 @@ impl<C: DesktopControls> DesktopControls for AppControls<C> {
             }
             _ => self.origin.command(focus, event),
         }
+    }
+}
+
+/// [`DesktopControls`] decorator re-routing `Alt+A` to [`DesktopCommand::ToggleSplitFocus`]
+/// whenever `active` is `true` (a 2-Slot Split is active with Intent Search closed) and an app
+/// stage is already focused (`Typing` or `NavApp`), while delegating all other events to `origin`.
+#[derive(Clone, Copy, Debug)]
+pub struct SplitFocusControls<C> {
+    origin: C,
+    active: bool,
+}
+
+impl<C> SplitFocusControls<C> {
+    /// Code-free primary constructor enabling split-half toggling when `active` is `true`.
+    #[must_use]
+    pub const fn new(origin: C, active: bool) -> Self {
+        Self { origin, active }
+    }
+}
+
+impl<C: DesktopControls> DesktopControls for SplitFocusControls<C> {
+    fn command(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
+        if self.active
+            && matches!(focus, NavFocus::Typing | NavFocus::NavApp)
+            && matches!(event, InputEvent::AltChar('a' | 'A'))
+        {
+            return Some(DesktopCommand::ToggleSplitFocus);
+        }
+        self.origin.command(focus, event)
     }
 }
 

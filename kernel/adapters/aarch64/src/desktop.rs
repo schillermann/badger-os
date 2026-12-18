@@ -16,9 +16,9 @@ use badger_compositor::{
     PointerControls, PowerAction, PowerModalControls, PowerModalState, RailAwareNav, RailPeek,
     RailView, RealmGateCommand, RealmGateCompositor, RealmGateScene, RealmGateStatus, Rect,
     RegionRingNav, ResponsiveSplitLayout, SearchVisibility, SettingsControls, SliceFramebuffer,
-    SplitAwareNav, StatusPillAction, StatusTelemetry, UiFault, UiFrame, UiGeometry, UiLayout,
-    UiNode, UiTree, UiTreeSource, VerifiedAppHost, VerticalDirection, VerticalStep,
-    VisualPreferences, DEFAULT_RAIL_PEEK_MS,
+    SplitAwareNav, SplitFocusControls, StatusPillAction, StatusTelemetry, UiFault, UiFrame,
+    UiGeometry, UiLayout, UiNode, UiTree, UiTreeSource, VerifiedAppHost, VerticalDirection,
+    VerticalStep, VisualPreferences, DEFAULT_RAIL_PEEK_MS,
 };
 use badger_core::{
     Console, FakeMachinePower, IrqLine, Kernel, KernelEvent, KernelIntent, LiveKernel,
@@ -1589,7 +1589,10 @@ impl DesktopSession {
         let controls = PointerControls::new(
             PowerModalControls::new(
                 SettingsControls::new(
-                    DesktopKeyControls::new(search.resolved()),
+                    SplitFocusControls::new(
+                        DesktopKeyControls::new(search.resolved()),
+                        !search.is_open() && self.workspace.active_split_slot().is_some(),
+                    ),
                     !search.is_open() && self.is_settings_focused(),
                 ),
                 self.power.state(),
@@ -1728,6 +1731,9 @@ impl DesktopSession {
                 self.nav.set_focus(NavFocus::Typing);
                 self.intent.set_visibility(SearchVisibility::Closed);
                 DesktopOutcome::Changed
+            }
+            DesktopCommand::ToggleSplitFocus => {
+                DesktopOutcome::from_changed(self.toggle_split_focus())
             }
             DesktopCommand::FocusStatusPill => {
                 if self.workspace.is_fullscreen() {
@@ -1888,6 +1894,20 @@ impl DesktopSession {
                 SearchVisibility::Closed
             });
         true
+    }
+
+    fn toggle_split_focus(&mut self) -> bool {
+        let Some(slot) = self.workspace.active_split_slot() else {
+            return false;
+        };
+        let changed = self.workspace.focus_split_slot(slot.opposite());
+        if changed {
+            self.nav.clear_rail_preview();
+            self.nav.sync_rail(&self.workspace);
+            self.nav.set_focus(NavFocus::Typing);
+            self.intent.set_visibility(SearchVisibility::Closed);
+        }
+        changed
     }
 
     fn handle_toggle_split(&mut self) -> bool {
@@ -2554,6 +2574,33 @@ impl NavSelfTest {
                 ..
             }
         ));
+
+        // Pressing Alt+A while already focused in an app toggles the active 50/50 split half.
+        assert!(gated.apply(InputEvent::AltChar('a'), geometry));
+        let session = gated
+            .active_desktop()
+            .expect("desktop must remain active after split toggle");
+        assert_eq!(session.nav_focus(), NavFocus::Typing);
+        assert_eq!(session.layout().active_split_slot(), Some(SplitSlot::Left));
+        assert_eq!(session.rail_selected(), 2);
+
+        // Pressing Alt+A while Intent Search is open returns to the same split half without toggling.
+        assert!(gated.apply(InputEvent::AltChar(' '), geometry));
+        assert!(gated.apply(InputEvent::AltChar('a'), geometry));
+        let session = gated
+            .active_desktop()
+            .expect("desktop must remain active after closing search via Alt+A");
+        assert_eq!(session.nav_focus(), NavFocus::Typing);
+        assert_eq!(session.layout().active_split_slot(), Some(SplitSlot::Left));
+
+        // Toggling once more returns cleanly to SplitSlot::Right.
+        assert!(gated.apply(InputEvent::AltChar('a'), geometry));
+        let session = gated
+            .active_desktop()
+            .expect("desktop must remain active after toggling back to right split");
+        assert_eq!(session.nav_focus(), NavFocus::Typing);
+        assert_eq!(session.layout().active_split_slot(), Some(SplitSlot::Right));
+        assert_eq!(session.rail_selected(), 1);
     }
 }
 

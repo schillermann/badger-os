@@ -10,8 +10,8 @@ pub mod nav;
 pub use controls::{
     AbsentControls, AltShortcutControls, AppControls, DesktopCommand, DesktopControls,
     DesktopKeyControls, DirectRegionControls, GlobalNavControls, InputEvent, PointerControls,
-    PowerModalControls, ResizeControls, SearchControls, SettingsControls, StatusPillControls,
-    TaskRailControls,
+    PowerModalControls, ResizeControls, SearchControls, SettingsControls, SplitFocusControls,
+    StatusPillControls, TaskRailControls,
 };
 pub use gate::{
     AbsentGateControls, GateChrome, GateControls, GateFocus, GateGeometry, GateKeyControls,
@@ -1233,6 +1233,39 @@ mod tests {
         assert_eq!(
             resized.hit_region(card.x() + 10, card.y() + 10, false),
             HitRegion::PrimaryCard
+        );
+    }
+
+    #[test]
+    fn split_focus_controls_toggles_only_when_active_and_app_focused() {
+        let active =
+            SplitFocusControls::new(DesktopKeyControls::new(SearchVisibility::Closed), true);
+        for focus in [NavFocus::Typing, NavFocus::NavApp] {
+            assert_eq!(
+                active.command(focus, InputEvent::AltChar('a')),
+                Some(DesktopCommand::ToggleSplitFocus)
+            );
+            assert_eq!(
+                active.command(focus, InputEvent::AltChar('A')),
+                Some(DesktopCommand::ToggleSplitFocus)
+            );
+            assert_eq!(
+                active.command(focus, InputEvent::AltChar('r')),
+                Some(DesktopCommand::FocusTaskRail)
+            );
+        }
+        for focus in [NavFocus::NavTasks, NavFocus::NavStatus, NavFocus::NavSearch] {
+            assert_eq!(
+                active.command(focus, InputEvent::AltChar('a')),
+                Some(DesktopCommand::FocusApp)
+            );
+        }
+
+        let inactive =
+            SplitFocusControls::new(DesktopKeyControls::new(SearchVisibility::Open), false);
+        assert_eq!(
+            inactive.command(NavFocus::Typing, InputEvent::AltChar('a')),
+            Some(DesktopCommand::FocusApp)
         );
     }
 }
