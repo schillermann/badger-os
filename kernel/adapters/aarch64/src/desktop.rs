@@ -10,13 +10,12 @@ use badger_calc::{BudgetedEvaluator, CalcInlineAnswer, CalcSession, ParsedEvalua
 use badger_compositor::{
     AppHost, AppInput, CardBody, Chrome, ClampedListNav, CyclicListNav, DesktopCommand,
     DesktopCompositor, DesktopControls, DesktopKeyControls, DesktopLayoutMetrics, DesktopScene,
-    FullscreenAwareNav, GateChrome, GateControls, GateFocus, GateGeometry, GateKeyControls,
-    GatePointerControls, GatePowerMenuControls, GatePowerMenuState, GatePowerOption, InputEvent,
-    IntentOverlay, KeyHint, NavDirection, NavFocus, NavStep, Navigation, PixelChecksum,
-    PointerControls, PowerAction, PowerModalControls, PowerModalState, RailAwareNav, RailPeek,
-    RailView, RealmGateCommand, RealmGateCompositor, RealmGateScene, RealmGateStatus, Rect,
-    RegionRingNav, ResponsiveSplitLayout, SearchVisibility, SettingsControls, SliceFramebuffer,
-    SplitAwareNav, SplitFocusControls, StatusPillAction, StatusTelemetry, UiFault, UiFrame,
+    GateChrome, GateControls, GateFocus, GateGeometry, GateKeyControls, GatePointerControls,
+    GatePowerMenuControls, GatePowerMenuState, GatePowerOption, InputEvent, IntentOverlay, KeyHint,
+    NavDirection, NavFocus, PixelChecksum, PointerControls, PowerAction, PowerModalControls,
+    PowerModalState, RailPeek, RailView, RealmGateCommand, RealmGateCompositor, RealmGateScene,
+    RealmGateStatus, Rect, ResponsiveSplitLayout, SearchVisibility, SettingsControls,
+    SliceFramebuffer, SplitFocusControls, StatusPillAction, StatusTelemetry, UiFault, UiFrame,
     UiGeometry, UiLayout, UiNode, UiTree, UiTreeSource, VerifiedAppHost, VerticalDirection,
     VerticalStep, VisualPreferences, DEFAULT_RAIL_PEEK_MS,
 };
@@ -190,24 +189,18 @@ type LiveInput = AuditedInputSource<
 
 /// Encapsulated in-place Intent Search bar state (visibility, query buffer, selected proposal).
 struct IntentBar {
-    visibility: SearchVisibility,
     selected: usize,
     query: [u8; 64],
     len: usize,
 }
 
 impl IntentBar {
-    const fn closed() -> Self {
+    const fn empty() -> Self {
         Self {
-            visibility: SearchVisibility::Closed,
             selected: 0,
             query: [0; 64],
             len: 0,
         }
-    }
-
-    const fn visibility(&self) -> SearchVisibility {
-        self.visibility
     }
 
     const fn selected(&self) -> usize {
@@ -218,18 +211,7 @@ impl IntentBar {
         core::str::from_utf8(&self.query[..self.len]).unwrap_or("")
     }
 
-    fn open_fresh(&mut self) {
-        self.visibility = SearchVisibility::Open;
-        self.len = 0;
-        self.selected = 0;
-    }
-
-    fn set_visibility(&mut self, visibility: SearchVisibility) {
-        self.visibility = visibility;
-    }
-
-    fn close_and_clear(&mut self) {
-        self.visibility = SearchVisibility::Closed;
+    fn clear(&mut self) {
         self.len = 0;
         self.selected = 0;
     }
@@ -399,53 +381,6 @@ impl DesktopOutcome {
         } else {
             Self::Unchanged
         }
-    }
-}
-
-/// Encapsulated Trusted-Path Power & Session modal state machine.
-struct PowerModal {
-    state: PowerModalState,
-}
-
-impl PowerModal {
-    const fn from_state(state: PowerModalState) -> Self {
-        Self { state }
-    }
-
-    const fn closed() -> Self {
-        Self::from_state(PowerModalState::Closed)
-    }
-
-    const fn state(&self) -> PowerModalState {
-        self.state
-    }
-
-    fn open(&mut self) -> bool {
-        self.state = PowerModalState::open();
-        true
-    }
-
-    fn step(&mut self, direction: VerticalDirection) -> bool {
-        let next = self.state.step(direction);
-        let changed = next != self.state;
-        self.state = next;
-        changed
-    }
-
-    fn dismiss(&mut self) -> bool {
-        let was_open = self.state.is_open();
-        self.state = PowerModalState::Closed;
-        was_open
-    }
-
-    fn confirm(&mut self) -> Option<PowerAction> {
-        let action = self.state.selected_action()?;
-        self.state = PowerModalState::Closed;
-        Some(action)
-    }
-
-    fn close(&mut self) {
-        self.state = PowerModalState::Closed;
     }
 }
 
@@ -782,71 +717,232 @@ enum RailSession {
     SplitPicker(SplitPickerState),
 }
 
-/// Encapsulated navigation cursor combining `NavFocus`, picked rail slot, hidden-rail peek,
-/// transient [`RailSession`], and highlighted Status Pill trigger.
+/// Non-modal region focus restored when dismissing the Trusted-Path Power modal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReturnFocus {
+    App,
+    StatusPill(StatusPillAction),
+}
+
+impl ReturnFocus {
+    const fn into_focus(self) -> DesktopFocus {
+        match self {
+            Self::App => DesktopFocus::App,
+            Self::StatusPill(action) => DesktopFocus::StatusPill(action),
+        }
+    }
+}
+
+/// Active Trusted-Path Power modal paired with the region focus to restore on dismiss.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PowerModalSession {
+    state: PowerModalState,
+    return_to: ReturnFocus,
+}
+
+impl PowerModalSession {
+    const fn open(return_to: ReturnFocus) -> Self {
+        Self {
+            state: PowerModalState::open(),
+            return_to,
+        }
+    }
+}
+
+/// Single closed state machine for desktop keyboard & overlay focus, making impossible
+/// combinations (e.g. open Search + active SplitPicker, or stale `NavApp`) unrepresentable.
+#[derive(Clone, Copy)]
+enum DesktopFocus {
+    /// Active workspace app has direct modeless keyboard focus (`NavFocus::Typing`).
+    App,
+    /// Central Intent Search bar is open and owns keyboard focus.
+    Search,
+    /// Top-left Status Pill is focused with its highlighted trigger.
+    StatusPill(StatusPillAction),
+    /// Right-side Active Tasks Rail is focused with its mutually exclusive [`RailSession`].
+    TaskRail(RailSession),
+    /// Centered, focus-locked Trusted-Path Power modal is open.
+    PowerModal(PowerModalSession),
+}
+
+impl DesktopFocus {
+    const fn nav_focus(self) -> NavFocus {
+        match self {
+            Self::App | Self::Search | Self::PowerModal(_) => NavFocus::Typing,
+            Self::StatusPill(_) => NavFocus::NavStatus,
+            Self::TaskRail(_) => NavFocus::NavTasks,
+        }
+    }
+
+    const fn search_visibility(self) -> SearchVisibility {
+        match self {
+            Self::Search => SearchVisibility::Open,
+            Self::App | Self::StatusPill(_) | Self::TaskRail(_) | Self::PowerModal(_) => {
+                SearchVisibility::Closed
+            }
+        }
+    }
+
+    const fn power_modal_state(self) -> PowerModalState {
+        match self {
+            Self::PowerModal(session) => session.state,
+            Self::App | Self::Search | Self::StatusPill(_) | Self::TaskRail(_) => {
+                PowerModalState::Closed
+            }
+        }
+    }
+
+    const fn pill_action(self) -> StatusPillAction {
+        match self {
+            Self::StatusPill(action) => action,
+            Self::App | Self::Search | Self::TaskRail(_) | Self::PowerModal(_) => {
+                StatusPillAction::initial()
+            }
+        }
+    }
+
+    const fn return_target(self) -> ReturnFocus {
+        match self {
+            Self::StatusPill(action) => ReturnFocus::StatusPill(action),
+            Self::PowerModal(session) => session.return_to,
+            Self::App | Self::Search | Self::TaskRail(_) => ReturnFocus::App,
+        }
+    }
+}
+
+/// Encapsulated navigation cursor combining the single [`DesktopFocus`] state machine, picked
+/// rail slot, and hidden-rail peek timer (strictly 3 orthogonal attributes).
 struct NavCursor {
-    focus: NavFocus,
+    focus: DesktopFocus,
     rail_selected: usize,
     rail_peek: RailPeek,
-    rail_session: RailSession,
-    pill_action: StatusPillAction,
 }
 
 impl NavCursor {
-    const fn from_parts(
-        focus: NavFocus,
-        rail_selected: usize,
-        rail_peek: RailPeek,
-        pill_action: StatusPillAction,
-    ) -> Self {
+    const fn new(focus: DesktopFocus, rail_selected: usize, rail_peek: RailPeek) -> Self {
         Self {
             focus,
             rail_selected,
             rail_peek,
-            rail_session: RailSession::Idle,
-            pill_action,
         }
     }
 
-    const fn new(focus: NavFocus, rail_selected: usize, rail_peek: RailPeek) -> Self {
-        Self::from_parts(focus, rail_selected, rail_peek, StatusPillAction::initial())
+    const fn nav_focus(&self) -> NavFocus {
+        self.focus.nav_focus()
     }
 
-    const fn focus(&self) -> NavFocus {
-        self.focus
+    const fn search_visibility(&self) -> SearchVisibility {
+        self.focus.search_visibility()
+    }
+
+    const fn power_modal_state(&self) -> PowerModalState {
+        self.focus.power_modal_state()
+    }
+
+    const fn pill_action(&self) -> StatusPillAction {
+        self.focus.pill_action()
+    }
+
+    const fn is_app_focused(&self) -> bool {
+        matches!(self.focus, DesktopFocus::App)
+    }
+
+    const fn is_status_pill(&self) -> bool {
+        matches!(self.focus, DesktopFocus::StatusPill(_))
+    }
+
+    const fn is_task_rail(&self) -> bool {
+        matches!(self.focus, DesktopFocus::TaskRail(_))
     }
 
     const fn rail_selected(&self) -> usize {
         self.rail_selected
     }
 
-    const fn pill_action(&self) -> StatusPillAction {
-        self.pill_action
-    }
-
     const fn view_state(&self) -> RailView {
         RailView::with_peek_percent(Some(self.rail_selected), self.rail_peek.peek_percent())
     }
 
-    fn set_focus(&mut self, focus: NavFocus) {
-        self.focus = focus;
+    fn focus_app(&mut self) {
+        self.focus = DesktopFocus::App;
+    }
+
+    fn focus_search(&mut self) {
+        self.focus = DesktopFocus::Search;
+    }
+
+    fn focus_status_pill(&mut self) {
+        self.focus = DesktopFocus::StatusPill(StatusPillAction::initial());
+    }
+
+    fn focus_task_rail(&mut self, workspace: &Workspace) {
+        let session = match workspace.focused_id() {
+            Some(task_id) => RailSession::Preview(RailPreviewOrigin {
+                task_id,
+                split_slot: workspace.active_split_slot(),
+            }),
+            None => RailSession::Idle,
+        };
+        self.focus = DesktopFocus::TaskRail(session);
+        self.sync_rail(workspace);
     }
 
     fn set_rail_selected(&mut self, idx: usize) {
         self.rail_selected = idx;
     }
 
-    fn reset_pill_action(&mut self) {
-        self.pill_action = StatusPillAction::initial();
-    }
-
     fn step_pill(&mut self, direction: NavDirection) -> bool {
-        let next = self.pill_action.step(direction);
-        if next == self.pill_action {
+        let DesktopFocus::StatusPill(current) = self.focus else {
+            return false;
+        };
+        let next = current.step(direction);
+        if next == current {
             return false;
         }
-        self.pill_action = next;
+        self.focus = DesktopFocus::StatusPill(next);
         true
+    }
+
+    fn open_power_modal(&mut self) -> bool {
+        let return_to = self.focus.return_target();
+        self.focus = DesktopFocus::PowerModal(PowerModalSession::open(return_to));
+        true
+    }
+
+    fn step_power_modal(&mut self, direction: VerticalDirection) -> bool {
+        let DesktopFocus::PowerModal(mut session) = self.focus else {
+            return false;
+        };
+        let next = session.state.step(direction);
+        if next == session.state {
+            return false;
+        }
+        session.state = next;
+        self.focus = DesktopFocus::PowerModal(session);
+        true
+    }
+
+    fn confirm_power_modal(&mut self) -> Option<PowerAction> {
+        let DesktopFocus::PowerModal(session) = self.focus else {
+            return None;
+        };
+        let action = session.state.selected_action()?;
+        self.focus = session.return_to.into_focus();
+        Some(action)
+    }
+
+    fn dismiss_power_modal(&mut self) -> bool {
+        let DesktopFocus::PowerModal(session) = self.focus else {
+            return false;
+        };
+        self.focus = session.return_to.into_focus();
+        true
+    }
+
+    fn close_power_modal(&mut self) {
+        if let DesktopFocus::PowerModal(session) = self.focus {
+            self.focus = session.return_to.into_focus();
+        }
     }
 
     fn observe_peek(&mut self, workspace: &Workspace, now_ms: u64) -> bool {
@@ -865,69 +961,74 @@ impl NavCursor {
     }
 
     fn capture_rail_preview(&mut self, workspace: &Workspace) {
-        if matches!(self.rail_session, RailSession::Idle) {
+        if matches!(self.focus, DesktopFocus::TaskRail(RailSession::Idle)) {
             if let Some(task_id) = workspace.focused_id() {
-                self.rail_session = RailSession::Preview(RailPreviewOrigin {
+                self.focus = DesktopFocus::TaskRail(RailSession::Preview(RailPreviewOrigin {
                     task_id,
                     split_slot: workspace.active_split_slot(),
-                });
+                }));
             }
         }
     }
 
-    fn clear_rail_preview(&mut self) {
-        self.rail_session = RailSession::Idle;
+    fn clear_rail_session(&mut self) {
+        if matches!(self.focus, DesktopFocus::TaskRail(_)) {
+            self.focus = DesktopFocus::TaskRail(RailSession::Idle);
+        }
     }
 
     fn take_rail_preview(&mut self) -> Option<RailPreviewOrigin> {
-        match core::mem::replace(&mut self.rail_session, RailSession::Idle) {
-            RailSession::Preview(origin) => Some(origin),
-            other => {
-                self.rail_session = other;
-                None
+        match self.focus {
+            DesktopFocus::TaskRail(RailSession::Preview(origin)) => {
+                self.focus = DesktopFocus::TaskRail(RailSession::Idle);
+                Some(origin)
             }
+            _ => None,
         }
     }
 
     const fn rail_preview_slot(&self) -> Option<SplitSlot> {
-        match self.rail_session {
-            RailSession::Preview(origin) => origin.split_slot,
-            RailSession::Idle | RailSession::SplitPicker(_) => None,
+        match self.focus {
+            DesktopFocus::TaskRail(RailSession::Preview(origin)) => origin.split_slot,
+            _ => None,
         }
     }
 
     const fn rail_preview_task_id(&self) -> Option<TaskId> {
-        match self.rail_session {
-            RailSession::Preview(origin) => Some(origin.task_id),
-            RailSession::Idle | RailSession::SplitPicker(_) => None,
+        match self.focus {
+            DesktopFocus::TaskRail(RailSession::Preview(origin)) => Some(origin.task_id),
+            _ => None,
         }
     }
 
     const fn is_split_picker_active(&self) -> bool {
-        matches!(self.rail_session, RailSession::SplitPicker(_))
+        matches!(
+            self.focus,
+            DesktopFocus::TaskRail(RailSession::SplitPicker(_))
+        )
     }
 
     const fn split_picker_anchor(&self) -> Option<TaskId> {
-        match self.rail_session {
-            RailSession::SplitPicker(state) => Some(state.anchor_id),
-            RailSession::Idle | RailSession::Preview { .. } => None,
+        match self.focus {
+            DesktopFocus::TaskRail(RailSession::SplitPicker(state)) => Some(state.anchor_id),
+            _ => None,
         }
     }
 
     fn begin_split_picker(&mut self, anchor_id: TaskId, rail_was_hidden: bool) {
-        self.rail_session = RailSession::SplitPicker(SplitPickerState {
+        self.focus = DesktopFocus::TaskRail(RailSession::SplitPicker(SplitPickerState {
             anchor_id,
             rail_was_hidden,
-        });
+        }));
     }
 
     fn take_split_picker(&mut self) -> Option<SplitPickerState> {
-        match self.rail_session {
-            RailSession::SplitPicker(state) => {
-                self.rail_session = RailSession::Idle;
+        match self.focus {
+            DesktopFocus::TaskRail(RailSession::SplitPicker(state)) => {
+                self.focus = DesktopFocus::TaskRail(RailSession::Idle);
                 Some(state)
             }
-            RailSession::Idle | RailSession::Preview { .. } => None,
+            _ => None,
         }
     }
 
@@ -963,16 +1064,8 @@ impl IntentSurface {
         Self { engine, bar }
     }
 
-    const fn visibility(&self) -> SearchVisibility {
-        self.bar.visibility()
-    }
-
-    fn open_fresh(&mut self) {
-        self.bar.open_fresh();
-    }
-
-    fn set_visibility(&mut self, visibility: SearchVisibility) {
-        self.bar.set_visibility(visibility);
+    fn clear(&mut self) {
+        self.bar.clear();
     }
 
     fn push_ascii(&mut self, ch: char) -> bool {
@@ -986,10 +1079,6 @@ impl IntentSurface {
     fn step_selection(&mut self, workspace: &Workspace, direction: VerticalDirection) -> bool {
         let count = self.resolve(workspace).len();
         self.bar.step_selection(direction, count)
-    }
-
-    fn close_and_clear(&mut self) {
-        self.bar.close_and_clear();
     }
 
     fn resolve(&self, workspace: &Workspace) -> badger_intent::ProposalList {
@@ -1012,7 +1101,7 @@ impl IntentSurface {
         {
             ProposalExecution::new(proposal.action(), self.bar.as_str()).apply(workspace, visual);
         }
-        self.bar.close_and_clear();
+        self.bar.clear();
     }
 
     fn overlay_state(
@@ -1365,33 +1454,26 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<MAX_SLOTS> {
 type HostedApps<'a> = VerifiedAppHost<&'a mut LocalAppHost>;
 
 /// Hardware-blind desktop session combining unmodified `badger-workspace`, `badger-intent`,
-/// and `badger-compositor` under Badger OS's uniform navigation model (strictly 4 cohesive
+/// and `badger-compositor` under Badger OS's uniform navigation model (strictly 3 cohesive
 /// attributes; app host storage lives in `.bss` via [`HostedApps`]).
 struct DesktopSession {
     workspace: Workspace,
     nav: NavCursor,
     intent: IntentSurface,
-    power: PowerModal,
 }
 
 impl DesktopSession {
     /// Code-free primary constructor.
-    const fn new(
-        workspace: Workspace,
-        nav: NavCursor,
-        intent: IntentSurface,
-        power: PowerModal,
-    ) -> Self {
+    const fn new(workspace: Workspace, nav: NavCursor, intent: IntentSurface) -> Self {
         Self {
             workspace,
             nav,
             intent,
-            power,
         }
     }
 
     /// Secondary constructor seeding a Calm Light workspace with live background tasks at `focus`.
-    fn seeded_with_focus(focus: NavFocus) -> Self {
+    fn seeded_with_focus(focus: DesktopFocus) -> Self {
         let mut workspace = Workspace::new();
         let _ = workspace.open_task(
             TaskKind::Spreadsheet,
@@ -1423,15 +1505,14 @@ impl DesktopSession {
                     Intents::new(),
                     CalcInlineAnswer::new(BudgetedEvaluator::new(ParsedEvaluator::new(), 1024)),
                 )),
-                IntentBar::closed(),
+                IntentBar::empty(),
             ),
-            PowerModal::closed(),
         )
     }
 
-    /// Secondary constructor seeding a Calm Light workspace in `Typing` focus for boot self-tests.
+    /// Secondary constructor seeding a Calm Light workspace in [`DesktopFocus::App`] for boot self-tests.
     fn seeded() -> Self {
-        Self::seeded_with_focus(NavFocus::Typing)
+        Self::seeded_with_focus(DesktopFocus::App)
     }
 
     fn observe_peek(&mut self, now_ms: u64) -> bool {
@@ -1459,9 +1540,10 @@ impl DesktopSession {
         metrics: &DesktopLayoutMetrics,
         apps: &mut HostedApps<'_>,
     ) -> bool {
-        if self.effective_search().is_open() || self.power.state().is_open() {
+        if self.effective_search().is_open() || self.nav.power_modal_state().is_open() {
             return false;
         }
+        let app_focused = self.nav.is_app_focused();
         match event {
             InputEvent::PointerClick { x, y } => {
                 let scale = apps.inner().settings().visual().text_scale();
@@ -1493,77 +1575,55 @@ impl DesktopSession {
                 }
                 false
             }
-            InputEvent::KeyChar(ch)
-                if self.nav.focus() == NavFocus::Typing && !self.effective_search().is_open() =>
-            {
-                self.workspace
-                    .focused_id()
-                    .is_some_and(|id| apps.deliver(id, AppInput::Char(ch)))
-            }
-            InputEvent::Backspace
-                if self.nav.focus() == NavFocus::Typing && !self.effective_search().is_open() =>
-            {
-                self.workspace
-                    .focused_id()
-                    .is_some_and(|id| apps.deliver(id, AppInput::Backspace))
-            }
-            InputEvent::Enter
-                if self.nav.focus() == NavFocus::Typing && !self.effective_search().is_open() =>
-            {
-                self.workspace
-                    .focused_id()
-                    .is_some_and(|id| apps.deliver(id, AppInput::Enter))
-            }
+            InputEvent::KeyChar(ch) if app_focused => self
+                .workspace
+                .focused_id()
+                .is_some_and(|id| apps.deliver(id, AppInput::Char(ch))),
+            InputEvent::Backspace if app_focused => self
+                .workspace
+                .focused_id()
+                .is_some_and(|id| apps.deliver(id, AppInput::Backspace)),
+            InputEvent::Enter if app_focused => self
+                .workspace
+                .focused_id()
+                .is_some_and(|id| apps.deliver(id, AppInput::Enter)),
             InputEvent::Escape
-                if self.nav.focus() == NavFocus::Typing
-                    && !self.effective_search().is_open()
+                if app_focused
                     && !matches!(self.workspace.layout(), WorkspaceLayout::Fullscreen(_)) =>
             {
                 self.workspace
                     .focused_id()
                     .is_some_and(|id| apps.deliver(id, AppInput::Escape))
             }
-            InputEvent::ArrowUp
-                if self.nav.focus() == NavFocus::Typing && !self.effective_search().is_open() =>
-            {
-                self.workspace
-                    .focused_id()
-                    .is_some_and(|id| apps.deliver(id, AppInput::ArrowUp))
-            }
-            InputEvent::ArrowDown
-                if self.nav.focus() == NavFocus::Typing && !self.effective_search().is_open() =>
-            {
-                self.workspace
-                    .focused_id()
-                    .is_some_and(|id| apps.deliver(id, AppInput::ArrowDown))
-            }
-            InputEvent::ArrowLeft
-                if self.nav.focus() == NavFocus::Typing && !self.effective_search().is_open() =>
-            {
-                self.workspace
-                    .focused_id()
-                    .is_some_and(|id| apps.deliver(id, AppInput::ArrowLeft))
-            }
-            InputEvent::ArrowRight
-                if self.nav.focus() == NavFocus::Typing && !self.effective_search().is_open() =>
-            {
-                self.workspace
-                    .focused_id()
-                    .is_some_and(|id| apps.deliver(id, AppInput::ArrowRight))
-            }
+            InputEvent::ArrowUp if app_focused => self
+                .workspace
+                .focused_id()
+                .is_some_and(|id| apps.deliver(id, AppInput::ArrowUp)),
+            InputEvent::ArrowDown if app_focused => self
+                .workspace
+                .focused_id()
+                .is_some_and(|id| apps.deliver(id, AppInput::ArrowDown)),
+            InputEvent::ArrowLeft if app_focused => self
+                .workspace
+                .focused_id()
+                .is_some_and(|id| apps.deliver(id, AppInput::ArrowLeft)),
+            InputEvent::ArrowRight if app_focused => self
+                .workspace
+                .focused_id()
+                .is_some_and(|id| apps.deliver(id, AppInput::ArrowRight)),
             _ => false,
         }
     }
 
     fn effective_search(&self) -> EffectiveSearchVisibility {
         EffectiveSearchVisibility::new(
-            self.intent.visibility(),
+            self.nav.search_visibility(),
             self.workspace.focused_id().is_none(),
         )
     }
 
     const fn nav_focus(&self) -> NavFocus {
-        self.nav.focus()
+        self.nav.nav_focus()
     }
 
     const fn rail_selected(&self) -> usize {
@@ -1586,22 +1646,24 @@ impl DesktopSession {
             return DesktopOutcome::Changed;
         }
         let search = self.effective_search();
+        let power = self.nav.power_modal_state();
+        let app_ready = self.nav.is_app_focused() && !search.is_open();
         let controls = PointerControls::new(
             PowerModalControls::new(
                 SettingsControls::new(
                     SplitFocusControls::new(
                         DesktopKeyControls::new(search.resolved()),
-                        !search.is_open() && self.workspace.active_split_slot().is_some(),
+                        app_ready && self.workspace.active_split_slot().is_some(),
                     ),
-                    !search.is_open() && self.is_settings_focused(),
+                    app_ready && self.is_settings_focused(),
                 ),
-                self.power.state(),
+                power,
             ),
             metrics,
-            self.power.state(),
+            power,
             search.is_open(),
         );
-        let Some(command) = controls.command(self.nav.focus(), event) else {
+        let Some(command) = controls.command(self.nav.nav_focus(), event) else {
             return DesktopOutcome::Unchanged;
         };
         self.execute(command, apps)
@@ -1609,9 +1671,8 @@ impl DesktopSession {
 
     fn execute(&mut self, command: DesktopCommand, apps: &mut HostedApps<'_>) -> DesktopOutcome {
         match command {
-            DesktopCommand::ToggleNavMode => DesktopOutcome::Unchanged,
-            DesktopCommand::StepRegion(direction) => {
-                DesktopOutcome::from_changed(self.step_horizontal(direction))
+            DesktopCommand::ToggleNavMode | DesktopCommand::StepRegion(_) => {
+                DesktopOutcome::Unchanged
             }
             DesktopCommand::StepTaskRail(direction) => {
                 DesktopOutcome::from_changed(self.step_task_rail(direction))
@@ -1632,9 +1693,8 @@ impl DesktopSession {
                 DesktopOutcome::from_changed(self.intent.step_selection(&self.workspace, direction))
             }
             DesktopCommand::OpenSearch => {
-                self.nav.clear_rail_preview();
-                self.nav.set_focus(NavFocus::Typing);
-                self.intent.open_fresh();
+                self.intent.clear();
+                self.nav.focus_search();
                 DesktopOutcome::Changed
             }
             DesktopCommand::TypeSearchChar(ch) => {
@@ -1665,16 +1725,16 @@ impl DesktopSession {
                     apps.spawn(id, kind, seed_str);
                 }
                 self.nav.sync_rail(&self.workspace);
-                self.nav.set_focus(NavFocus::Typing);
+                self.nav.focus_app();
                 DesktopOutcome::Changed
             }
             DesktopCommand::Dismiss => {
                 DesktopOutcome::from_changed(if self.effective_search().is_open() {
-                    self.intent.close_and_clear();
-                    self.nav.set_focus(NavFocus::Typing);
+                    self.intent.clear();
+                    self.nav.focus_app();
                     true
-                } else if self.nav.focus() == NavFocus::NavStatus {
-                    self.nav.set_focus(NavFocus::Typing);
+                } else if self.nav.is_status_pill() {
+                    self.nav.focus_app();
                     true
                 } else if self.workspace.is_fullscreen() {
                     let _ = self.workspace.toggle_fullscreen();
@@ -1685,8 +1745,8 @@ impl DesktopSession {
             }
             DesktopCommand::ToggleFullscreen => {
                 let changed = if self.workspace.toggle_fullscreen().is_ok() {
-                    if self.workspace.is_fullscreen() && self.nav.focus() == NavFocus::NavStatus {
-                        self.nav.set_focus(NavFocus::NavApp);
+                    if self.workspace.is_fullscreen() && self.nav.is_status_pill() {
+                        self.nav.focus_app();
                     }
                     true
                 } else {
@@ -1697,14 +1757,13 @@ impl DesktopSession {
             DesktopCommand::ToggleSplit => DesktopOutcome::from_changed(self.handle_toggle_split()),
             DesktopCommand::CycleRailMode => {
                 let next = self.workspace.toggle_rail();
-                if next == RailMode::Hidden && self.nav.focus() == NavFocus::NavTasks {
-                    self.nav.clear_rail_preview();
-                    self.nav.set_focus(NavFocus::NavApp);
+                if next == RailMode::Hidden && self.nav.is_task_rail() {
+                    self.nav.focus_app();
                 }
                 DesktopOutcome::Changed
             }
             DesktopCommand::JumpAttention => {
-                self.nav.clear_rail_preview();
+                self.nav.clear_rail_session();
                 DesktopOutcome::from_changed(self.workspace.jump_next_attention().is_some())
             }
             DesktopCommand::JumpTaskIndex(idx) => {
@@ -1717,19 +1776,14 @@ impl DesktopSession {
                 if self.workspace.rail_mode() == RailMode::Hidden {
                     self.workspace.set_rail_mode(RailMode::Expanded);
                 }
-                self.nav.set_focus(NavFocus::NavTasks);
-                self.nav.sync_rail(&self.workspace);
-                self.nav.capture_rail_preview(&self.workspace);
-                self.intent.set_visibility(SearchVisibility::Closed);
+                self.nav.focus_task_rail(&self.workspace);
                 DesktopOutcome::Changed
             }
             DesktopCommand::FocusApp => {
                 if self.nav.is_split_picker_active() {
                     return DesktopOutcome::from_changed(self.commit_split_picker(None));
                 }
-                self.nav.clear_rail_preview();
-                self.nav.set_focus(NavFocus::Typing);
-                self.intent.set_visibility(SearchVisibility::Closed);
+                self.nav.focus_app();
                 DesktopOutcome::Changed
             }
             DesktopCommand::ToggleSplitFocus => {
@@ -1739,10 +1793,7 @@ impl DesktopSession {
                 if self.workspace.is_fullscreen() {
                     let _ = self.workspace.toggle_fullscreen();
                 }
-                self.nav.clear_rail_preview();
-                self.nav.reset_pill_action();
-                self.nav.set_focus(NavFocus::NavStatus);
-                self.intent.set_visibility(SearchVisibility::Closed);
+                self.nav.focus_status_pill();
                 DesktopOutcome::Changed
             }
             DesktopCommand::OpenSettings => {
@@ -1775,21 +1826,22 @@ impl DesktopSession {
                 self.execute(self.nav.pill_action().command(), apps)
             }
             DesktopCommand::OpenPowerModal => {
-                self.intent.set_visibility(SearchVisibility::Closed);
-                DesktopOutcome::from_changed(self.power.open())
+                DesktopOutcome::from_changed(self.nav.open_power_modal())
             }
             DesktopCommand::StepPowerModal(direction) => {
-                DesktopOutcome::from_changed(self.power.step(direction))
+                DesktopOutcome::from_changed(self.nav.step_power_modal(direction))
             }
             DesktopCommand::ConfirmPowerModal => {
-                let Some(action) = self.power.confirm() else {
+                let Some(action) = self.nav.confirm_power_modal() else {
                     return DesktopOutcome::Unchanged;
                 };
                 self.resolve_power_action(action, apps)
             }
-            DesktopCommand::DismissPowerModal => DesktopOutcome::from_changed(self.power.dismiss()),
+            DesktopCommand::DismissPowerModal => {
+                DesktopOutcome::from_changed(self.nav.dismiss_power_modal())
+            }
             DesktopCommand::SelectPowerAction(action) => {
-                self.power.close();
+                self.nav.close_power_modal();
                 self.resolve_power_action(action, apps)
             }
             DesktopCommand::ResizeFocused { dw, dh } => {
@@ -1840,60 +1892,9 @@ impl DesktopSession {
         };
         if opened {
             self.nav.sync_rail(&self.workspace);
-            self.nav.set_focus(NavFocus::NavApp);
-            self.intent.set_visibility(SearchVisibility::Closed);
+            self.nav.focus_app();
         }
         opened
-    }
-
-    fn step_horizontal(&mut self, direction: NavDirection) -> bool {
-        // Modeless Alt+A / Alt+D in Typing mode directly switches active 50/50 Split half.
-        if self.nav.focus() == NavFocus::Typing {
-            if self.workspace.active_split_slot().is_some() {
-                let slot = match direction {
-                    NavDirection::Left => SplitSlot::Left,
-                    NavDirection::Right => SplitSlot::Right,
-                };
-                return self.workspace.focus_split_slot(slot);
-            }
-            return false;
-        }
-        let nav = FullscreenAwareNav::new(
-            RailAwareNav::new(
-                SplitAwareNav::new(RegionRingNav::new(), self.workspace.layout()),
-                self.workspace.rail_mode(),
-            ),
-            self.workspace.layout(),
-        );
-        let current = Navigation::new(self.nav.focus(), self.workspace.active_split_slot());
-        let next = nav.step(current, direction);
-        let entering_tasks =
-            next.focus() == NavFocus::NavTasks && self.nav.focus() != NavFocus::NavTasks;
-        let leaving_tasks =
-            self.nav.focus() == NavFocus::NavTasks && next.focus() != NavFocus::NavTasks;
-        let entering_status =
-            next.focus() == NavFocus::NavStatus && self.nav.focus() != NavFocus::NavStatus;
-        if leaving_tasks {
-            self.nav.clear_rail_preview();
-        }
-        self.nav.set_focus(next.focus());
-        if let Some(slot) = next.split_slot() {
-            self.workspace.focus_split_slot(slot);
-        }
-        if entering_tasks {
-            self.nav.sync_rail(&self.workspace);
-            self.nav.capture_rail_preview(&self.workspace);
-        }
-        if entering_status {
-            self.nav.reset_pill_action();
-        }
-        self.intent
-            .set_visibility(if self.nav.focus() == NavFocus::NavSearch {
-                SearchVisibility::Open
-            } else {
-                SearchVisibility::Closed
-            });
-        true
     }
 
     fn toggle_split_focus(&mut self) -> bool {
@@ -1902,10 +1903,8 @@ impl DesktopSession {
         };
         let changed = self.workspace.focus_split_slot(slot.opposite());
         if changed {
-            self.nav.clear_rail_preview();
             self.nav.sync_rail(&self.workspace);
-            self.nav.set_focus(NavFocus::Typing);
-            self.intent.set_visibility(SearchVisibility::Closed);
+            self.nav.focus_app();
         }
         changed
     }
@@ -1914,9 +1913,9 @@ impl DesktopSession {
         if self.nav.is_split_picker_active() {
             return self.commit_split_picker(None);
         }
-        // In modeless Typing mode on a single task, Alt+T starts the Live-Split-Picker so the
+        // In modeless App focus on a single task, Alt+T starts the Live-Split-Picker so the
         // user can pick ANY partner task (even non-adjacent) with W/S or 1-9.
-        if self.nav.focus() == NavFocus::Typing {
+        if self.nav.is_app_focused() {
             if let WorkspaceLayout::SingleFocus(anchor_id)
             | WorkspaceLayout::Fullscreen(anchor_id) = self.workspace.layout()
             {
@@ -1944,11 +1943,8 @@ impl DesktopSession {
         if rail_was_hidden {
             self.workspace.set_rail_mode(RailMode::Expanded);
         }
-        self.nav.clear_rail_preview();
         self.nav.begin_split_picker(anchor_id, rail_was_hidden);
         self.nav.set_rail_selected(partner_idx);
-        self.nav.set_focus(NavFocus::NavTasks);
-        self.intent.set_visibility(SearchVisibility::Closed);
         self.workspace
             .focus_pair(anchor_id, partner_id, SplitSlot::Right)
             .is_ok()
@@ -2004,10 +2000,8 @@ impl DesktopSession {
         if picker.rail_was_hidden {
             self.workspace.set_rail_mode(RailMode::Hidden);
         }
-        self.nav.clear_rail_preview();
         self.nav.sync_rail(&self.workspace);
-        self.nav.set_focus(NavFocus::Typing);
-        self.intent.set_visibility(SearchVisibility::Closed);
+        self.nav.focus_app();
         true
     }
 
@@ -2044,8 +2038,7 @@ impl DesktopSession {
                 self.workspace.set_rail_mode(RailMode::Hidden);
             }
             self.nav.sync_rail(&self.workspace);
-            self.nav.set_focus(NavFocus::Typing);
-            self.intent.set_visibility(SearchVisibility::Closed);
+            self.nav.focus_app();
             return true;
         }
         if let Some(origin) = self.nav.take_rail_preview() {
@@ -2055,8 +2048,7 @@ impl DesktopSession {
             let _ = self.workspace.focus_task(origin.task_id);
         }
         self.nav.sync_rail(&self.workspace);
-        self.nav.set_focus(NavFocus::Typing);
-        self.intent.set_visibility(SearchVisibility::Closed);
+        self.nav.focus_app();
         true
     }
 
@@ -2068,7 +2060,6 @@ impl DesktopSession {
             }
             return false;
         }
-        let was_typing = self.nav.focus() == NavFocus::Typing;
         let target = self.workspace.tasks().nth(idx).map(|t| t.id());
         if let Some(id) = target {
             if let Some(slot) = self
@@ -2079,14 +2070,8 @@ impl DesktopSession {
                 let _ = self.workspace.focus_split_slot(slot);
             }
             let _ = self.workspace.focus_task(id);
-            self.nav.clear_rail_preview();
             self.nav.set_rail_selected(idx);
-            self.nav.set_focus(if was_typing {
-                NavFocus::Typing
-            } else {
-                NavFocus::NavApp
-            });
-            self.intent.set_visibility(SearchVisibility::Closed);
+            self.nav.focus_app();
             true
         } else {
             false
@@ -2101,14 +2086,15 @@ impl DesktopSession {
         if self.workspace.close_task(id).is_err() {
             return false;
         }
-        if self.nav.rail_preview_task_id() == Some(id) {
-            self.nav.clear_rail_preview();
+        if self.nav.rail_preview_task_id() == Some(id) || self.nav.split_picker_anchor() == Some(id)
+        {
+            self.nav.clear_rail_session();
         }
         apps.despawn(id);
         let remaining = self.workspace.tasks().count();
         if remaining == 0 {
             self.nav.set_rail_selected(0);
-            self.nav.set_focus(NavFocus::Typing);
+            self.nav.focus_app();
         } else {
             self.nav.set_rail_selected(idx.min(remaining - 1));
         }
@@ -2119,9 +2105,10 @@ impl DesktopSession {
         match self.workspace.close_focused() {
             Some(closed) => {
                 apps.despawn(closed);
+                self.nav.clear_rail_session();
                 self.nav.sync_rail(&self.workspace);
                 if self.workspace.focused_id().is_none() {
-                    self.nav.set_focus(NavFocus::Typing);
+                    self.nav.focus_app();
                 }
                 true
             }
@@ -2154,10 +2141,10 @@ impl DesktopSession {
             self.intent
                 .overlay_state(&self.workspace, self.effective_search().resolved()),
             Chrome::new(
-                self.nav.focus(),
+                self.nav.nav_focus(),
                 telemetry,
                 self.nav.view_state(),
-                self.power.state(),
+                self.nav.power_modal_state(),
             )
             .with_pill_action(self.nav.pill_action())
             .with_app_hints(app_hints),
@@ -2287,7 +2274,7 @@ impl<'a, P: MachinePower, A: SessionAuthority> GatedDesktop<'a, P, A> {
                 }
                 GateOutcome::Unlocked(user_session) => {
                     self.apps.inner_mut().reset();
-                    let mut desktop = DesktopSession::seeded_with_focus(NavFocus::Typing);
+                    let mut desktop = DesktopSession::seeded_with_focus(DesktopFocus::App);
                     desktop.workspace.set_rail_mode(RailMode::Hidden);
                     self.phase = SessionPhase::Active {
                         user_session,
