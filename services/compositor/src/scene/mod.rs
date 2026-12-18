@@ -1197,12 +1197,30 @@ mod tests {
             Some(DesktopCommand::ResizeFocused { dw: 5, dh: 0 })
         );
         assert_eq!(
-            closed.command(NavFocus::NavTasks, InputEvent::CtrlChar('w')),
+            closed.command(NavFocus::Typing, InputEvent::CtrlChar('w')),
             Some(DesktopCommand::ResizeFocused { dw: 0, dh: -5 })
         );
         assert_eq!(
-            closed.command(NavFocus::NavSearch, InputEvent::CtrlChar('s')),
+            closed.command(NavFocus::Typing, InputEvent::CtrlChar('s')),
             Some(DesktopCommand::ResizeFocused { dw: 0, dh: 5 })
+        );
+        // Non-app regions and open Search must not silently resize the background app.
+        assert_eq!(
+            closed.command(NavFocus::NavTasks, InputEvent::CtrlChar('w')),
+            None
+        );
+        assert_eq!(
+            closed.command(NavFocus::NavStatus, InputEvent::CtrlChar('a')),
+            None
+        );
+        assert_eq!(
+            closed.command(NavFocus::NavSearch, InputEvent::CtrlChar('s')),
+            None
+        );
+        let open_search = DesktopKeyControls::new(SearchVisibility::Open);
+        assert_eq!(
+            open_search.command(NavFocus::Typing, InputEvent::CtrlChar('d')),
+            None
         );
 
         let locked = PowerModalControls::new(closed, PowerModalState::open());

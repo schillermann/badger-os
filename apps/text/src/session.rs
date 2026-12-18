@@ -266,6 +266,17 @@ impl<L, D, const DOC_CAP: usize, const HIST_CAP: usize> EditorSession<L, D, DOC_
         self.history.redo_depth()
     }
 
+    /// Snapshot of the session's current [`Clipboard`] value.
+    #[must_use]
+    pub const fn clipboard(&self) -> Clipboard {
+        self.clipboard
+    }
+
+    /// Synchronizes the session's [`Clipboard`] with a shared desktop clipboard broker.
+    pub fn sync_clipboard(&mut self, clipboard: Clipboard) {
+        self.clipboard = clipboard;
+    }
+
     /// Progressive-disclosure shortcut hints for the desktop bottom command bar, composed via the
     /// [`ModeHints`] -> [`ClipboardHints`] -> [`SelectionHints`] decorator chain.
     #[must_use]

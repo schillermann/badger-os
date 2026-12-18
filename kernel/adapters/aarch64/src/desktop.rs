@@ -11,13 +11,13 @@ use badger_compositor::{
     AppHost, AppInput, CardBody, Chrome, ClampedListNav, CyclicListNav, DesktopCommand,
     DesktopCompositor, DesktopControls, DesktopKeyControls, DesktopLayoutMetrics, DesktopScene,
     GateChrome, GateControls, GateFocus, GateGeometry, GateKeyControls, GatePointerControls,
-    GatePowerMenuControls, GatePowerMenuState, GatePowerOption, InputEvent, IntentOverlay, KeyHint,
-    NavDirection, NavFocus, PixelChecksum, PointerControls, PowerAction, PowerModalControls,
-    PowerModalState, RailPeek, RailView, RealmGateCommand, RealmGateCompositor, RealmGateScene,
-    RealmGateStatus, Rect, ResponsiveSplitLayout, SearchVisibility, SettingsControls,
-    SliceFramebuffer, SplitFocusControls, StatusPillAction, StatusTelemetry, UiFault, UiFrame,
-    UiGeometry, UiLayout, UiNode, UiTree, UiTreeSource, VerifiedAppHost, VerticalDirection,
-    VerticalStep, VisualPreferences, DEFAULT_RAIL_PEEK_MS,
+    GatePowerMenuControls, GatePowerMenuState, GatePowerOption, HitRegion, InputEvent,
+    IntentOverlay, KeyHint, NavDirection, NavFocus, PixelChecksum, PointerControls, PowerAction,
+    PowerModalControls, PowerModalState, RailPeek, RailView, RealmGateCommand, RealmGateCompositor,
+    RealmGateScene, RealmGateStatus, Rect, ResponsiveSplitLayout, SearchVisibility,
+    SettingsControls, SliceFramebuffer, SplitFocusControls, StatusPillAction, StatusTelemetry,
+    UiFault, UiFrame, UiGeometry, UiLayout, UiNode, UiTree, UiTreeSource, VerifiedAppHost,
+    VerticalDirection, VerticalStep, VisualPreferences, DEFAULT_RAIL_PEEK_MS,
 };
 use badger_core::{
     Console, FakeMachinePower, IrqLine, Kernel, KernelEvent, KernelIntent, LiveKernel,
@@ -35,8 +35,8 @@ use badger_privacy::{
 };
 use badger_storage::{QuotaLimit, RealmId};
 use badger_text::{
-    ClampedLens, DiagnosticList, DocumentKind, DualModeKeymap, EditorSession, Keymap, ModeHudUi,
-    NullDiagnostics, ProseLens, TextBuffer, TextKey, TextViewportUi, ViewState,
+    ClampedLens, Clipboard, DiagnosticList, DocumentKind, DualModeKeymap, EditorSession, Keymap,
+    ModeHudUi, NullDiagnostics, ProseLens, TextBuffer, TextKey, TextViewportUi, ViewState,
     DEFAULT_VIEWPORT_LINES,
 };
 use badger_virtio::{LinearOffsetMap, VirtioDeviceKind, VirtioMmioTransport};
@@ -50,7 +50,9 @@ use badger_virtio_input::{
     InputSource, NoToggleRepeatRawSource, PointerBounds, RawInputEvent, ResizableInput,
     RingInputLog, VirtioInput, VirtioInputMemory,
 };
-use badger_workspace::{RailMode, SplitSlot, TaskId, TaskKind, Workspace, WorkspaceLayout};
+use badger_workspace::{
+    RailMode, SplitSlot, TaskId, TaskKind, Workspace, WorkspaceLayout, MAX_WORKSPACE_TASKS,
+};
 
 use crate::fdt::VirtioBusDevice;
 use crate::gic::GicSpiGate;
@@ -1345,26 +1347,49 @@ impl AppSlot {
 /// and capability gate. When `EL0` app processes arrive via `ChannelCap`, this struct is deleted
 /// and replaced by an `El0AppHost` without touching [`DesktopSession`] or the compositor.
 #[derive(Clone, Copy)]
-struct LocalAppHost<const MAX_SLOTS: usize = 8> {
+struct LocalAppHost<const MAX_SLOTS: usize = MAX_WORKSPACE_TASKS> {
     settings: SettingsState,
+    clipboard: Clipboard,
     slots: [Option<AppSlot>; MAX_SLOTS],
 }
 
 impl<const MAX_SLOTS: usize> LocalAppHost<MAX_SLOTS> {
     /// Code-free primary constructor.
-    const fn new(settings: SettingsState, slots: [Option<AppSlot>; MAX_SLOTS]) -> Self {
-        Self { settings, slots }
+    const fn new(
+        settings: SettingsState,
+        clipboard: Clipboard,
+        slots: [Option<AppSlot>; MAX_SLOTS],
+    ) -> Self {
+        Self {
+            settings,
+            clipboard,
+            slots,
+        }
     }
 
-    /// Secondary constructor initializing standard visual preferences and empty app slots.
+    /// Secondary constructor initializing standard visual preferences, empty clipboard, and empty app slots.
     const fn standard() -> Self {
-        Self::new(SettingsState::standard(), [None; MAX_SLOTS])
+        Self::new(
+            SettingsState::standard(),
+            Clipboard::empty(),
+            [None; MAX_SLOTS],
+        )
     }
 
-    /// Deterministically clears every hosted app slot and resets settings (residue-free logout).
+    /// Deterministically clears every hosted app slot, clipboard, and settings (residue-free logout).
     fn reset(&mut self) {
         self.settings = SettingsState::standard();
+        self.clipboard = Clipboard::empty();
         self.slots.fill(None);
+    }
+
+    fn broadcast_clipboard(&mut self, clipboard: Clipboard) {
+        self.clipboard = clipboard;
+        for slot in self.slots.iter_mut().flatten() {
+            if let LocalApp::Text(session) = &mut slot.app {
+                session.sync_clipboard(clipboard);
+            }
+        }
     }
 
     const fn settings(&self) -> SettingsState {
@@ -1400,13 +1425,15 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<MAX_SLOTS> {
             )),
             TaskKind::Note => {
                 let buf = TextBuffer::<1024>::parse(seed).unwrap_or_else(|_| TextBuffer::empty());
-                LocalApp::Text(EditorSession::new(
+                let mut session = EditorSession::new(
                     buf,
                     ViewState::initial(DocumentKind::Prose),
                     ClampedLens::new(ProseLens::new()),
                     NullDiagnostics::new(),
                     DiagnosticList::empty(),
-                ))
+                );
+                session.sync_clipboard(self.clipboard);
+                LocalApp::Text(session)
             }
             _ => return,
         };
@@ -1463,7 +1490,12 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<MAX_SLOTS> {
                     AppInput::Action(_) => return false,
                 };
                 if let Some(action) = DualModeKeymap::new().translate(session.mode(), text_key) {
+                    let before_clip = session.clipboard();
                     let _ = session.apply(action);
+                    let after_clip = session.clipboard();
+                    if after_clip != before_clip {
+                        self.broadcast_clipboard(after_clip);
+                    }
                     true
                 } else {
                     false
@@ -1598,6 +1630,25 @@ impl DesktopSession {
         let app_focused = self.nav.is_app_focused();
         match event {
             InputEvent::PointerClick { x, y } => {
+                let mut focused_changed = false;
+                if let Some(target_slot) = match metrics.hit_region(x, y, false) {
+                    HitRegion::PrimaryCard | HitRegion::PrimaryResizeGrip => Some(SplitSlot::Left),
+                    HitRegion::SplitRightCard | HitRegion::SplitRightResizeGrip => {
+                        Some(SplitSlot::Right)
+                    }
+                    _ => None,
+                } {
+                    if self.workspace.active_split_slot().is_some()
+                        && self.workspace.focus_split_slot(target_slot)
+                    {
+                        self.nav.sync_rail(&self.workspace);
+                        focused_changed = true;
+                    }
+                    if !self.nav.is_app_focused() {
+                        self.nav.focus_app();
+                        focused_changed = true;
+                    }
+                }
                 let scale = apps.inner().settings().visual().text_scale();
                 for task_id in self.visible_stage_ids().into_iter().flatten() {
                     let Some(body) = CardBody::for_task(&self.workspace, metrics, scale, task_id)
@@ -1620,12 +1671,13 @@ impl DesktopSession {
                     for (i, element) in tree.elements().enumerate() {
                         if let UiNode::Action { action, .. } = element.node() {
                             if rects.get(i).is_some_and(|r| r.contains(x, y)) {
-                                return apps.deliver(task_id, AppInput::Action(action));
+                                return apps.deliver(task_id, AppInput::Action(action))
+                                    || focused_changed;
                             }
                         }
                     }
                 }
-                false
+                focused_changed
             }
             InputEvent::KeyChar(ch) if app_focused => self
                 .workspace

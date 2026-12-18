@@ -496,7 +496,11 @@ mod tests {
         // Decorator precedence: SelectionHints overrides ClipboardHints in Navigate mode,
         // and Write mode ignores both decorators.
         let nav_selected = SelectionHints::new(
-            ClipboardHints::new(ModeHints::new(EditorMode::Navigate), EditorMode::Navigate, true),
+            ClipboardHints::new(
+                ModeHints::new(EditorMode::Navigate),
+                EditorMode::Navigate,
+                true,
+            ),
             EditorMode::Navigate,
             true,
         );

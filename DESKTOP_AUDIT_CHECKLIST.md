@@ -45,25 +45,25 @@ Systematische Tiefenprüfung des grafischen Desktop-Pfads (**VirtIO-Input → Ev
 
 ## P1 — Wichtige UX-, App- & Split-Lücken
 
-- [ ] **App-übergreifendes Clipboard für Split-Workflows einführen**
-  - **Fundstelle:** `apps/text/src/session.rs` & `kernel/adapters/aarch64/src/desktop.rs` (`LocalAppHost`)
+- [x] **App-übergreifendes Clipboard für Split-Workflows einführen**
+  - **Fundstelle:** `apps/text/src/session.rs` (`clipboard`, `sync_clipboard`) & `kernel/adapters/aarch64/src/desktop.rs` (`LocalAppHost::broadcast_clipboard`)
   - **Problem:** Das Clipboard steckt isoliert in jeder einzelnen `EditorSession`. Kopieren (`c`) in der linken Split-Note und Einfügen (`v`) in der rechten Split-Note funktioniert nicht.
-  - **Ziel:** Gemeinsames Clipboard-Service-Interface (oder Broker im `AppHost`), das per Capability/Decorator injiziert wird.
+  - **Ziel:** Gemeinsames Clipboard im `LocalAppHost`, beim Spawn & nach Copy/Cut auf alle offenen Text-Editoren synchronisiert und bei Logout rückstandsfrei geleert. *(Umgesetzt.)*
 
-- [ ] **Mausklick im Split soll Fokus umschalten (und Editor-Cursor setzen)**
+- [x] **Mausklick im Split soll Fokus umschalten (und Editor-Cursor setzen)**
   - **Fundstelle:** `kernel/adapters/aarch64/src/desktop.rs` (`handle_app_input`, `InputEvent::PointerClick`)
   - **Problem:** Ein Klick auf eine `UiNode::Action` in der zweiten Split-App führt zwar die Aktion aus, schaltet aber den aktiven `SplitSlot` nicht um — Tastatureingaben gehen weiter an die alte Hälfte. Klicks auf den Karten-Body/Header außerhalb von Buttons tun gar nichts.
-  - **Ziel:** Jeder Klick in eine Split-Karte fokussiert zuerst deren `SplitSlot` (und schließt ggf. Search); perspektivisch Cursor-Positionierung bei Klick auf `EditableLine`.
+  - **Ziel:** Jeder Klick in eine Split-Karte (`PrimaryCard`/`SplitRightCard`) fokussiert zuerst deren `SplitSlot` und setzt `DesktopFocus::App`. *(Umgesetzt; Cursor-Positionierung innerhalb von `EditableLine` bleibt als separates Editor-Feature.)*
 
-- [ ] **`ResizeControls` (`Ctrl+W/A/S/D`) auf App-Fokus beschränken**
+- [x] **`ResizeControls` (`Ctrl+W/A/S/D`) auf App-Fokus beschränken**
   - **Fundstelle:** `services/compositor/src/scene/controls.rs` (`ResizeControls`, `StandardControlsChain`)
-  - **Problem:** `ResizeControls` sitzt ganz außen vor `SearchControls`, `TaskRailControls` und `StatusPillControls`. Dadurch skaliert `Ctrl+W/A/S/D` die App im Hintergrund selbst bei geöffneter Intent Search / Task-Rail und blockiert `Ctrl+A`/`Ctrl+S`/`Ctrl+W` dauerhaft für alle Apps.
-  - **Ziel:** Resize nur bei aktivem App-Fokus (und nicht im Fullscreen/Overlay) zulassen — oder auf einen konfliktfreien Modifier legen.
+  - **Problem:** `ResizeControls` sitzt ganz außen vor `SearchControls`, `TaskRailControls` und `StatusPillControls`. Dadurch skaliert `Ctrl+W/A/S/D` die App im Hintergrund selbst bei geöffneter Intent Search / Task-Rail.
+  - **Ziel:** Resize nur bei aktivem App-Fokus (`Typing` / `NavApp`) und geschlossener Intent Search zulassen. *(Umgesetzt & in `badger-compositor` getestet.)*
 
-- [ ] **Kapazitäts-Mismatch `MAX_WORKSPACE_TASKS (16)` vs. `LocalAppHost (8)` beheben**
-  - **Fundstelle:** `services/workspace/src/lib.rs` (`MAX_WORKSPACE_TASKS = 16`) & `kernel/adapters/aarch64/src/desktop.rs` (`LocalAppHost<8>::spawn`)
+- [x] **Kapazitäts-Mismatch `MAX_WORKSPACE_TASKS (16)` vs. `LocalAppHost (8)` beheben**
+  - **Fundstelle:** `services/workspace/src/lib.rs` (`MAX_WORKSPACE_TASKS = 16`) & `kernel/adapters/aarch64/src/desktop.rs` (`LocalAppHost<MAX_WORKSPACE_TASKS>`)
   - **Problem:** Ab Task #9 legt `Workspace` einen neuen Task an, aber `LocalAppHost::spawn` scheitert lautlos — es entsteht eine leere Karte ohne UI und ohne Input.
-  - **Ziel:** Kapazitäten angleichen oder `spawn` fehlbar (`Result`) machen, sodass `Workspace` keinen verwaisten Task anlegt.
+  - **Ziel:** `LocalAppHost` direkt auf `MAX_WORKSPACE_TASKS` ausgerichtet, sodass Kapazitäten nie mehr auseinanderdriften. *(Umgesetzt.)*
 
 - [ ] **`badger-text` im Desktop: Pufferlimit, Persistenz & Code-Modus anbinden**
   - **Fundstelle:** `kernel/adapters/aarch64/src/desktop.rs` (`LocalAppHost::spawn`)
@@ -104,10 +104,10 @@ Systematische Tiefenprüfung des grafischen Desktop-Pfads (**VirtIO-Input → Ev
   - **Problem:** Uhrzeit (`"10:00"`), Datum (`"WED 09 DEC"`), Wi-Fi und Akku sind hardcodiert; der Boot loggt automatisch mit `mario` / `b"password"` ein.
   - **Ziel:** Telemetrie aus echten System-Providern (RTC/Clock, Power/Net-Status) speisen und Boot-Gate im regulären Profil aktiv lassen.
 
-- [ ] **Pre-existing `rustfmt`-Fehler in `apps/text/src/lib.rs` beheben**
+- [x] **Pre-existing `rustfmt`-Fehler in `apps/text/src/lib.rs` beheben**
   - **Fundstelle:** `apps/text/src/lib.rs:496`
   - **Problem:** `cargo xtask test` bricht aktuell im ersten Schritt (`cargo fmt --check`) ab.
-  - **Ziel:** `cargo fmt` ausführen und CI-/xtask-Suite wieder vollständig grün halten.
+  - **Ziel:** `cargo fmt` ausführen und CI-/xtask-Suite wieder vollständig grün halten. *(Umgesetzt.)*
 
 ---
 

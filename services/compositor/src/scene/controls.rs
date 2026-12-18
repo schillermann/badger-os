@@ -571,23 +571,30 @@ impl<C: DesktopControls> DesktopControls for PointerControls<C> {
     }
 }
 
-/// [`DesktopControls`] decorator decoding `Ctrl + W/A/S/D` app-size adjustments in any
-/// non-modal desktop focus (`A`/`D` = width, `W`/`S` = height).
+/// [`DesktopControls`] decorator decoding `Ctrl + W/A/S/D` app-size adjustments only when an
+/// app stage is focused (`Typing` or `NavApp`) with Intent Search closed (`A`/`D` = width,
+/// `W`/`S` = height).
 #[derive(Clone, Copy, Debug)]
 pub struct ResizeControls<C> {
     origin: C,
+    visibility: SearchVisibility,
 }
 
 impl<C> ResizeControls<C> {
     /// Code-free primary constructor.
     #[must_use]
-    pub const fn new(origin: C) -> Self {
-        Self { origin }
+    pub const fn new(origin: C, visibility: SearchVisibility) -> Self {
+        Self { origin, visibility }
     }
 }
 
 impl<C: DesktopControls> DesktopControls for ResizeControls<C> {
     fn command(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
+        if self.visibility != SearchVisibility::Closed
+            || !matches!(focus, NavFocus::Typing | NavFocus::NavApp)
+        {
+            return self.origin.command(focus, event);
+        }
         let InputEvent::CtrlChar(ch) = event else {
             return self.origin.command(focus, event);
         };
@@ -618,14 +625,17 @@ impl DesktopKeyControls {
     #[must_use]
     pub const fn new(visibility: SearchVisibility) -> Self {
         Self {
-            inner: ResizeControls::new(StatusPillControls::new(TaskRailControls::new(
-                AppControls::new(SearchControls::new(
-                    DirectRegionControls::new(AltShortcutControls::new(GlobalNavControls::new(
-                        AbsentControls::new(),
-                    ))),
-                    visibility,
-                )),
-            ))),
+            inner: ResizeControls::new(
+                StatusPillControls::new(TaskRailControls::new(AppControls::new(
+                    SearchControls::new(
+                        DirectRegionControls::new(AltShortcutControls::new(
+                            GlobalNavControls::new(AbsentControls::new()),
+                        )),
+                        visibility,
+                    ),
+                ))),
+                visibility,
+            ),
         }
     }
 }
