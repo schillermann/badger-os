@@ -15,6 +15,14 @@ const NAVIGATE_IDLE_HINTS: [KeyHint; 5] = [
     KeyHint::new("ESC", "WRITE"),
 ];
 
+const NAVIGATE_CLIPBOARD_HINTS: [KeyHint; 5] = [
+    KeyHint::new("WASD", "MOVE"),
+    KeyHint::new("E", "SELECT"),
+    KeyHint::new("V", "PASTE"),
+    KeyHint::new("-/+", "ZOOM"),
+    KeyHint::new("ESC", "WRITE"),
+];
+
 const NAVIGATE_SELECTION_HINTS: [KeyHint; 5] = [
     KeyHint::new("E/Q", "EXPAND/SHRINK"),
     KeyHint::new("B/K/H/L", "BOLD/ITALIC/HEAD/LIST"),
@@ -52,21 +60,102 @@ impl EditorMode {
         }
     }
 
-    /// Progressive-disclosure shortcut hints for the desktop bottom command bar, adapting to
-    /// whether a selection is currently active.
-    #[must_use]
-    pub const fn command_hints_for(self, has_selection: bool) -> &'static [KeyHint] {
-        match (self, has_selection) {
-            (Self::Write, _) => &WRITE_COMMAND_HINTS,
-            (Self::Navigate, false) => &NAVIGATE_IDLE_HINTS,
-            (Self::Navigate, true) => &NAVIGATE_SELECTION_HINTS,
-        }
-    }
-
-    /// Default shortcut hints for this mode with no active selection.
+    /// Default shortcut hints for this mode with no contextual decorator overrides.
     #[must_use]
     pub const fn command_hints(self) -> &'static [KeyHint] {
-        self.command_hints_for(false)
+        match self {
+            Self::Write => &WRITE_COMMAND_HINTS,
+            Self::Navigate => &NAVIGATE_IDLE_HINTS,
+        }
+    }
+}
+
+/// Small polymorphic contract resolving progressive-disclosure [`KeyHint`]s for the desktop
+/// bottom command bar.
+pub trait EditorHints {
+    /// Returns the active shortcut hints for the current editor context.
+    fn hints(&self) -> &'static [KeyHint];
+}
+
+/// Base [`EditorHints`] implementation returning the default hints for an [`EditorMode`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModeHints {
+    mode: EditorMode,
+}
+
+impl ModeHints {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(mode: EditorMode) -> Self {
+        Self { mode }
+    }
+}
+
+impl EditorHints for ModeHints {
+    fn hints(&self) -> &'static [KeyHint] {
+        self.mode.command_hints()
+    }
+}
+
+/// [`EditorHints`] decorator surfacing `V PASTE` in `Navigate` mode whenever the clipboard holds
+/// text, otherwise delegating to `origin`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClipboardHints<H> {
+    origin: H,
+    mode: EditorMode,
+    has_clipboard: bool,
+}
+
+impl<H> ClipboardHints<H> {
+    /// Code-free primary constructor wrapping `origin`.
+    #[must_use]
+    pub const fn new(origin: H, mode: EditorMode, has_clipboard: bool) -> Self {
+        Self {
+            origin,
+            mode,
+            has_clipboard,
+        }
+    }
+}
+
+impl<H: EditorHints> EditorHints for ClipboardHints<H> {
+    fn hints(&self) -> &'static [KeyHint] {
+        if self.mode == EditorMode::Navigate && self.has_clipboard {
+            &NAVIGATE_CLIPBOARD_HINTS
+        } else {
+            self.origin.hints()
+        }
+    }
+}
+
+/// [`EditorHints`] decorator surfacing selection-first editing hints in `Navigate` mode whenever
+/// an expanded selection is active, otherwise delegating to `origin`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelectionHints<H> {
+    origin: H,
+    mode: EditorMode,
+    has_selection: bool,
+}
+
+impl<H> SelectionHints<H> {
+    /// Code-free primary constructor wrapping `origin`.
+    #[must_use]
+    pub const fn new(origin: H, mode: EditorMode, has_selection: bool) -> Self {
+        Self {
+            origin,
+            mode,
+            has_selection,
+        }
+    }
+}
+
+impl<H: EditorHints> EditorHints for SelectionHints<H> {
+    fn hints(&self) -> &'static [KeyHint] {
+        if self.mode == EditorMode::Navigate && self.has_selection {
+            &NAVIGATE_SELECTION_HINTS
+        } else {
+            self.origin.hints()
+        }
     }
 }
 

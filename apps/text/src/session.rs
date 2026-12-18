@@ -9,7 +9,10 @@ use crate::buffer::{
 };
 use crate::diagnostics::{DiagnosticList, DiagnosticSource};
 use crate::format::{FormatRule, MarkdownFormat, ProseOnlyFormat, RecordedFormat};
-use crate::mode::{Direction, DocumentKind, EditorAction, EditorMode, ZoomLevel};
+use crate::mode::{
+    ClipboardHints, Direction, DocumentKind, EditorAction, EditorHints, EditorMode, ModeHints,
+    SelectionHints, ZoomLevel,
+};
 use crate::storage::{DocumentStore, DocumentStoreFault};
 use crate::structure::StructureLens;
 use crate::ui::{DocumentStats, HudState};
@@ -263,9 +266,11 @@ impl<L, D, const DOC_CAP: usize, const HIST_CAP: usize> EditorSession<L, D, DOC_
         self.history.redo_depth()
     }
 
-    /// Progressive-disclosure shortcut hints for the desktop bottom command bar.
+    /// Progressive-disclosure shortcut hints for the desktop bottom command bar, composed via the
+    /// [`ModeHints`] -> [`ClipboardHints`] -> [`SelectionHints`] decorator chain.
     #[must_use]
     pub fn command_hints(&self) -> &'static [badger_compositor::KeyHint] {
+        let mode = self.view.mode();
         let has_expanded = self
             .view
             .selection()
@@ -273,27 +278,29 @@ impl<L, D, const DOC_CAP: usize, const HIST_CAP: usize> EditorSession<L, D, DOC_
             .chars()
             .count()
             > 1;
-        self.view.mode().command_hints_for(has_expanded)
+        SelectionHints::new(
+            ClipboardHints::new(ModeHints::new(mode), mode, !self.clipboard.is_empty()),
+            mode,
+            has_expanded,
+        )
+        .hints()
     }
 
     /// Produces an immutable [`HudState`] value object describing live document metadata and
     /// active diagnostics for the card header and optional diagnostic strip.
     #[must_use]
     pub fn hud(&self) -> HudState {
-        let selection = self.view.selection();
-        let pos = selection.start();
+        let pos = self.view.selection().start();
         let stats = DocumentStats::new(
             self.view.doc_kind(),
             self.buffer.line_count(),
             self.buffer.as_str().split_whitespace().count(),
             self.diagnostics.len(),
         );
-        let has_expanded = selection.slice_in(self.buffer.as_str()).chars().count() > 1;
         HudState::new(
-            self.view.mode(),
             self.view.zoom(),
             stats,
-            has_expanded,
+            self.command_hints(),
             self.diagnostics.at(pos),
         )
     }

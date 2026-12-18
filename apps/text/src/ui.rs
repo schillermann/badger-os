@@ -135,10 +135,9 @@ impl DocumentStats {
 /// Immutable HUD metadata rendered by the [`ModeHudUi`] decorator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HudState {
-    mode: EditorMode,
     zoom: ZoomLevel,
     stats: DocumentStats,
-    has_selection: bool,
+    hints: &'static [badger_compositor::KeyHint],
     active_diag: Option<Diagnostic>,
 }
 
@@ -146,17 +145,15 @@ impl HudState {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn new(
-        mode: EditorMode,
         zoom: ZoomLevel,
         stats: DocumentStats,
-        has_selection: bool,
+        hints: &'static [badger_compositor::KeyHint],
         active_diag: Option<Diagnostic>,
     ) -> Self {
         Self {
-            mode,
             zoom,
             stats,
-            has_selection,
+            hints,
             active_diag,
         }
     }
@@ -164,7 +161,7 @@ impl HudState {
     /// Progressive-disclosure shortcut hints for the desktop bottom command bar.
     #[must_use]
     pub const fn command_hints(self) -> &'static [badger_compositor::KeyHint] {
-        self.mode.command_hints_for(self.has_selection)
+        self.hints
     }
 }
 

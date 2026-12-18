@@ -3,14 +3,14 @@
 //! - Immutable value objects: [`TextPos`], [`Selection`], [`ZoomLevel`], [`Diagnostic`],
 //!   [`DiagnosticList`], [`EditRecord`], [`HudState`].
 //! - Small polymorphic contracts: [`StructureLens`], [`FormatRule`], [`DiagnosticSource`],
-//!   [`DiagnosticLog`], and [`badger_compositor::UiTreeSource`].
+//!   [`DiagnosticLog`], [`EditorHints`], and [`badger_compositor::UiTreeSource`].
 //! - Concrete implementations & fakes: [`ProseLens`], [`CodeLens`], [`FakeStructureLens`],
 //!   [`WrapToggle`], [`HeadingCycleRule`], [`ListToggleRule`], [`MarkdownFormat`],
 //!   [`NullDiagnostics`], [`BracketDiagnostics`], [`FakeDiagnostics`], [`RingDiagnosticLog`],
-//!   [`TextViewportUi`].
+//!   [`ModeHints`], [`TextViewportUi`].
 //! - Composable decorators: [`ClampedLens`], [`BoundedLens`], [`ProseOnlyFormat`],
 //!   [`BoundedDiagnostics`], [`SeverityFilteredDiagnostics`], [`AuditedDiagnostics`],
-//!   [`ModeHudUi`].
+//!   [`ClipboardHints`], [`SelectionHints`], [`ModeHudUi`].
 //!
 //! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap.
 
@@ -42,7 +42,10 @@ pub use format::{
     WrapToggle,
 };
 pub use keymap::{DualModeKeymap, FakeKeymap, Keymap, ReadOnlyKeymap, TextKey};
-pub use mode::{Direction, DocumentKind, EditorAction, EditorMode, InlineFormat, ZoomLevel};
+pub use mode::{
+    ClipboardHints, Direction, DocumentKind, EditorAction, EditorHints, EditorMode, InlineFormat,
+    ModeHints, SelectionHints, ZoomLevel,
+};
 pub use session::{Clipboard, EditorSession, ViewState, MAX_CLIPBOARD_BYTES};
 pub use storage::{
     AuditedDocumentStore, DocumentAuditEvent, DocumentAuditLog, DocumentAuditOp, DocumentStore,
@@ -458,6 +461,58 @@ mod tests {
         assert_eq!(session.text(), "\nfirst\nthird");
         session.apply(EditorAction::Paste).unwrap();
         assert_eq!(session.text(), "second\nfirst\nthird");
+    }
+
+    #[test]
+    fn navigate_hints_surface_paste_when_clipboard_is_non_empty() {
+        let buf = TextBuffer::<128>::parse("alpha beta").unwrap();
+        let mut session = EditorSession::open(
+            buf,
+            DocumentKind::Prose,
+            ProseLens::new(),
+            NullDiagnostics::new(),
+        );
+        session.apply(EditorAction::ToggleMode).unwrap();
+        // Idle Navigate mode with empty clipboard hides Paste.
+        assert!(!session
+            .command_hints()
+            .contains(&badger_compositor::KeyHint::new("V", "PASTE")));
+
+        // Select "alpha", copy it, then navigate away with WASD / arrows.
+        session.apply(EditorAction::ExpandSelection).unwrap();
+        session.apply(EditorAction::Copy).unwrap();
+        session.apply(EditorAction::Move(Direction::Right)).unwrap();
+
+        assert_eq!(session.command_hints().len(), 5);
+        assert_eq!(
+            session.command_hints()[2],
+            badger_compositor::KeyHint::new("V", "PASTE")
+        );
+        assert_eq!(
+            session.hud().command_hints()[2],
+            badger_compositor::KeyHint::new("V", "PASTE")
+        );
+
+        // Decorator precedence: SelectionHints overrides ClipboardHints in Navigate mode,
+        // and Write mode ignores both decorators.
+        let nav_selected = SelectionHints::new(
+            ClipboardHints::new(ModeHints::new(EditorMode::Navigate), EditorMode::Navigate, true),
+            EditorMode::Navigate,
+            true,
+        );
+        assert_eq!(
+            nav_selected.hints()[0],
+            badger_compositor::KeyHint::new("E/Q", "EXPAND/SHRINK")
+        );
+        let write_with_clip = SelectionHints::new(
+            ClipboardHints::new(ModeHints::new(EditorMode::Write), EditorMode::Write, true),
+            EditorMode::Write,
+            true,
+        );
+        assert_eq!(
+            write_with_clip.hints()[0],
+            badger_compositor::KeyHint::new("ESC", "NAVIGATE")
+        );
     }
 
     #[test]
