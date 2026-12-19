@@ -6,6 +6,7 @@ description = "LLM-free probabilistic intent classifier with typo tolerance, onl
 license = "MIT"
 
 [dependencies]
+badger-abi = { path = "../../abi" }
 badger-storage = { path = "../storage" }
 
 [dev-dependencies]

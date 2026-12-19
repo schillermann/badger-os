@@ -253,22 +253,26 @@ impl<L: RenderLayer> RenderLayer for CommandBarLayer<L> {
         );
 
         let chrome = scene.chrome();
-        let hints = PowerModalHints::new(
-            ShortcutPopupHints::new(
+        let strings = chrome.strings();
+        let hints = PowerModalHints::with_strings(
+            ShortcutPopupHints::with_strings(
                 CappedHints::new(
-                    SearchOpenHints::new(
+                    SearchOpenHints::with_strings(
                         AppScopedHints::new(
-                            NavFocusHints::new(chrome.nav_focus()),
+                            NavFocusHints::with_strings(chrome.nav_focus(), strings),
                             chrome.nav_focus(),
                             chrome.app_hints(),
                         ),
                         scene.intent().visibility(),
+                        strings,
                     ),
                     MAX_CONTEXT_HINTS,
                 ),
                 chrome.shortcut_popup(),
+                strings,
             ),
             chrome.power_modal(),
+            strings,
         );
         let content = hints.content();
 
@@ -276,12 +280,13 @@ impl<L: RenderLayer> RenderLayer for CommandBarLayer<L> {
         let mut cursor = BarCursor::new(bar.x().saturating_add(10), bar);
         if let RegionStrip::Visible(active_tab) = content.regions() {
             for tab in RegionTab::ALL {
+                let tab_hint = tab.hint_in(strings);
                 cursor = if active_tab == tab {
                     cursor.place(
                         &mut clipped,
                         ActiveChip::new(
                             PaddedElement::new(
-                                ShortcutLabel::new(tab.hint(), theme.accent, theme.text, font),
+                                ShortcutLabel::new(tab_hint, theme.accent, theme.text, font),
                                 CHIP_PAD_X,
                             ),
                             theme,
@@ -292,7 +297,7 @@ impl<L: RenderLayer> RenderLayer for CommandBarLayer<L> {
                     cursor.place(
                         &mut clipped,
                         PaddedElement::new(
-                            ShortcutLabel::new(tab.hint(), theme.accent, theme.text_soft, font),
+                            ShortcutLabel::new(tab_hint, theme.accent, theme.text_soft, font),
                             CHIP_PAD_X,
                         ),
                         CHIP_GAP,

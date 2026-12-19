@@ -3,6 +3,8 @@
 
 use badger_workspace::{RailMode, SplitSlot, WorkspaceLayout};
 
+use super::strings::DesktopStrings;
+
 /// Active keyboard navigation region under Badger OS's unified `CapsLock` + `WASD` model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NavFocus {
@@ -25,15 +27,16 @@ impl NavFocus {
         !matches!(self, Self::Typing)
     }
 
-    /// Returns the complete [`ShortcutSheet`] for this desktop navigation region.
+    /// Returns the complete [`ShortcutSheet`] for this desktop navigation region in `strings`.
+    #[must_use]
+    pub const fn shortcut_sheet_in(self, strings: DesktopStrings) -> ShortcutSheet {
+        strings.shortcut_sheet(self)
+    }
+
+    /// Returns the complete [`ShortcutSheet`] for this desktop navigation region (English default).
     #[must_use]
     pub const fn shortcut_sheet(self) -> ShortcutSheet {
-        match self {
-            Self::Typing | Self::NavApp => ShortcutSheet::new("DESKTOP", &DESKTOP_TYPING_SHEET),
-            Self::NavStatus => ShortcutSheet::new("STATUS PILL", &DESKTOP_STATUS_SHEET),
-            Self::NavSearch => ShortcutSheet::new("INTENT SEARCH", &DESKTOP_SEARCH_SHEET),
-            Self::NavTasks => ShortcutSheet::new("ACTIVE TASKS", &DESKTOP_RAIL_SHEET),
-        }
+        self.shortcut_sheet_in(DesktopStrings::english())
     }
 }
 
@@ -93,15 +96,16 @@ impl RegionTab {
         }
     }
 
-    /// Keycap and label describing this region tab.
+    /// Keycap and label describing this region tab in `strings`.
+    #[must_use]
+    pub const fn hint_in(self, strings: DesktopStrings) -> KeyHint {
+        strings.region_tab(self)
+    }
+
+    /// Keycap and label describing this region tab (English default).
     #[must_use]
     pub const fn hint(self) -> KeyHint {
-        match self {
-            Self::Status => KeyHint::new("ALT+S", "STATUS"),
-            Self::Search => KeyHint::new("ALT+SPACE", "SEARCH"),
-            Self::App => KeyHint::new("ALT+A", "APP"),
-            Self::Rail => KeyHint::new("ALT+R", "RAIL"),
-        }
+        self.hint_in(DesktopStrings::english())
     }
 }
 
@@ -153,72 +157,6 @@ pub trait CommandHints {
     #[must_use]
     fn content(&self) -> CommandBarContent<'_>;
 }
-
-const TYPING_HINTS: [KeyHint; 3] = [
-    KeyHint::new("ALT+T", "SPLIT"),
-    KeyHint::new("ALT+F", "FULL"),
-    KeyHint::new("ALT+Q", "CLOSE"),
-];
-const STATUS_HINTS: [KeyHint; 5] = [
-    KeyHint::new("A/D", "PICK"),
-    KeyHint::new("ENTER", "OPEN"),
-    KeyHint::new("H", "THEME"),
-    KeyHint::new("+", "TEXT"),
-    KeyHint::new("P", "POWER"),
-];
-const SEARCH_HINTS: [KeyHint; 3] = [
-    KeyHint::new("W/S", "PICK"),
-    KeyHint::new("ENTER", "RUN"),
-    KeyHint::new("ESC", "CLOSE"),
-];
-const APP_NAV_HINTS: [KeyHint; 3] = [
-    KeyHint::new("F", "FULL"),
-    KeyHint::new("T", "SPLIT"),
-    KeyHint::new("Q", "CLOSE"),
-];
-const RAIL_HINTS: [KeyHint; 3] = [
-    KeyHint::new("W/S", "PREVIEW"),
-    KeyHint::new("ENTER", "FOCUS"),
-    KeyHint::new("Q", "CLOSE"),
-];
-const POWER_MODAL_HINTS: [KeyHint; 3] = [
-    KeyHint::new("W/S", "PICK"),
-    KeyHint::new("ENTER", "CONFIRM"),
-    KeyHint::new("ESC", "CANCEL"),
-];
-const SHORTCUT_POPUP_HINTS: [KeyHint; 1] = [KeyHint::new("ESC / ALT+?", "CLOSE")];
-
-const DESKTOP_TYPING_SHEET: [KeyHint; 7] = [
-    KeyHint::new("ALT+SPACE", "INTENT SEARCH"),
-    KeyHint::new("ALT+S", "STATUS PILL"),
-    KeyHint::new("ALT+A", "APP / SPLIT FOCUS"),
-    KeyHint::new("ALT+R", "ACTIVE TASKS RAIL"),
-    KeyHint::new("ALT+T", "SPLIT VIEW"),
-    KeyHint::new("ALT+F", "FULLSCREEN"),
-    KeyHint::new("ALT+Q", "CLOSE TASK"),
-];
-const DESKTOP_STATUS_SHEET: [KeyHint; 6] = [
-    KeyHint::new("A / D", "PICK TRIGGER"),
-    KeyHint::new("ENTER", "ACTIVATE TRIGGER"),
-    KeyHint::new("H", "CYCLE THEME"),
-    KeyHint::new("+", "CYCLE TEXT SIZE"),
-    KeyHint::new("P", "POWER MENU"),
-    KeyHint::new("ESC", "RETURN TO APP"),
-];
-const DESKTOP_RAIL_SHEET: [KeyHint; 6] = [
-    KeyHint::new("W / S", "PREVIEW TASK"),
-    KeyHint::new("1 - 9", "JUMP TO TASK"),
-    KeyHint::new("ENTER", "FOCUS TASK"),
-    KeyHint::new("Q", "CLOSE PICKED TASK"),
-    KeyHint::new("TAB", "RETURN TO APP"),
-    KeyHint::new("ESC", "CANCEL PREVIEW"),
-];
-const DESKTOP_SEARCH_SHEET: [KeyHint; 4] = [
-    KeyHint::new("TYPE", "FILTER INTENTS"),
-    KeyHint::new("W / S", "PICK PROPOSAL"),
-    KeyHint::new("ENTER", "EXECUTE INTENT"),
-    KeyHint::new("ESC", "CLOSE SEARCH"),
-];
 
 /// Immutable shortcut reference sheet shown inside the centered `?` popup for the active mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -293,32 +231,32 @@ impl ShortcutPopupState {
 }
 
 /// Base [`CommandHints`] projecting the active desktop [`NavFocus`] into its region tab highlight
-/// and contextual [`KeyHint`] slice.
+/// and localized [`KeyHint`] slice supplied by [`DesktopStrings`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NavFocusHints {
     focus: NavFocus,
+    strings: DesktopStrings,
 }
 
 impl NavFocusHints {
-    /// Code-free primary constructor.
+    /// Code-free primary constructor binding `focus` and `strings`.
+    #[must_use]
+    pub const fn with_strings(focus: NavFocus, strings: DesktopStrings) -> Self {
+        Self { focus, strings }
+    }
+
+    /// Secondary constructor using the deterministic English default strings.
     #[must_use]
     pub const fn new(focus: NavFocus) -> Self {
-        Self { focus }
+        Self::with_strings(focus, DesktopStrings::english())
     }
 }
 
 impl CommandHints for NavFocusHints {
     fn content(&self) -> CommandBarContent<'_> {
-        let actions: &'static [KeyHint] = match self.focus {
-            NavFocus::Typing => &TYPING_HINTS,
-            NavFocus::NavStatus => &STATUS_HINTS,
-            NavFocus::NavSearch => &SEARCH_HINTS,
-            NavFocus::NavApp => &APP_NAV_HINTS,
-            NavFocus::NavTasks => &RAIL_HINTS,
-        };
         CommandBarContent::new(
             RegionStrip::Visible(RegionTab::for_focus(self.focus)),
-            actions,
+            self.strings.nav_hints(self.focus),
         )
     }
 }
@@ -391,22 +329,38 @@ impl<H: CommandHints> CommandHints for CappedHints<H> {
 pub struct SearchOpenHints<H> {
     origin: H,
     visibility: SearchVisibility,
+    strings: DesktopStrings,
 }
 
 impl<H> SearchOpenHints<H> {
-    /// Code-free primary constructor decorating `origin`.
+    /// Code-free primary constructor decorating `origin` with localized `strings`.
+    #[must_use]
+    pub const fn with_strings(
+        origin: H,
+        visibility: SearchVisibility,
+        strings: DesktopStrings,
+    ) -> Self {
+        Self {
+            origin,
+            visibility,
+            strings,
+        }
+    }
+
+    /// Secondary constructor decorating `origin` with English default strings.
     #[must_use]
     pub const fn new(origin: H, visibility: SearchVisibility) -> Self {
-        Self { origin, visibility }
+        Self::with_strings(origin, visibility, DesktopStrings::english())
     }
 }
 
 impl<H: CommandHints> CommandHints for SearchOpenHints<H> {
     fn content(&self) -> CommandBarContent<'_> {
         match self.visibility {
-            SearchVisibility::Open => {
-                CommandBarContent::new(RegionStrip::Visible(RegionTab::Search), &SEARCH_HINTS)
-            }
+            SearchVisibility::Open => CommandBarContent::new(
+                RegionStrip::Visible(RegionTab::Search),
+                self.strings.search_hints(),
+            ),
             SearchVisibility::Closed => self.origin.content(),
         }
     }
@@ -419,23 +373,35 @@ impl<H: CommandHints> CommandHints for SearchOpenHints<H> {
 pub struct PowerModalHints<H> {
     origin: H,
     power_modal: PowerModalState,
+    strings: DesktopStrings,
 }
 
 impl<H> PowerModalHints<H> {
-    /// Code-free primary constructor decorating `origin`.
+    /// Code-free primary constructor decorating `origin` with localized `strings`.
     #[must_use]
-    pub const fn new(origin: H, power_modal: PowerModalState) -> Self {
+    pub const fn with_strings(
+        origin: H,
+        power_modal: PowerModalState,
+        strings: DesktopStrings,
+    ) -> Self {
         Self {
             origin,
             power_modal,
+            strings,
         }
+    }
+
+    /// Secondary constructor decorating `origin` with English default strings.
+    #[must_use]
+    pub const fn new(origin: H, power_modal: PowerModalState) -> Self {
+        Self::with_strings(origin, power_modal, DesktopStrings::english())
     }
 }
 
 impl<H: CommandHints> CommandHints for PowerModalHints<H> {
     fn content(&self) -> CommandBarContent<'_> {
         if self.power_modal.is_open() {
-            CommandBarContent::modal(&POWER_MODAL_HINTS)
+            CommandBarContent::modal(self.strings.power_modal_hints())
         } else {
             self.origin.content()
         }
@@ -448,20 +414,35 @@ impl<H: CommandHints> CommandHints for PowerModalHints<H> {
 pub struct ShortcutPopupHints<H> {
     origin: H,
     popup: ShortcutPopupState,
+    strings: DesktopStrings,
 }
 
 impl<H> ShortcutPopupHints<H> {
-    /// Code-free primary constructor decorating `origin`.
+    /// Code-free primary constructor decorating `origin` with localized `strings`.
+    #[must_use]
+    pub const fn with_strings(
+        origin: H,
+        popup: ShortcutPopupState,
+        strings: DesktopStrings,
+    ) -> Self {
+        Self {
+            origin,
+            popup,
+            strings,
+        }
+    }
+
+    /// Secondary constructor decorating `origin` with English default strings.
     #[must_use]
     pub const fn new(origin: H, popup: ShortcutPopupState) -> Self {
-        Self { origin, popup }
+        Self::with_strings(origin, popup, DesktopStrings::english())
     }
 }
 
 impl<H: CommandHints> CommandHints for ShortcutPopupHints<H> {
     fn content(&self) -> CommandBarContent<'_> {
         if self.popup.is_open() {
-            CommandBarContent::modal(&SHORTCUT_POPUP_HINTS)
+            CommandBarContent::modal(self.strings.shortcut_popup_hints())
         } else {
             self.origin.content()
         }
@@ -791,15 +772,16 @@ impl PowerAction {
     /// Canonical vertical display order inside the centered Trusted-Path Power modal.
     pub const ALL: [Self; 4] = [Self::LogOut, Self::Restart, Self::ShutDown, Self::Cancel];
 
-    /// Human-readable label rendered for this action.
+    /// Localized human-readable label rendered for this action using `strings`.
+    #[must_use]
+    pub const fn label_in(self, strings: DesktopStrings) -> &'static str {
+        strings.power_action_label(self)
+    }
+
+    /// Human-readable label rendered for this action (English default).
     #[must_use]
     pub const fn label(self) -> &'static str {
-        match self {
-            Self::LogOut => "LOG OUT",
-            Self::Restart => "RESTART",
-            Self::ShutDown => "SHUT DOWN",
-            Self::Cancel => "CANCEL",
-        }
+        self.label_in(DesktopStrings::english())
     }
 
     /// Returns `true` when confirming this action powers down the machine.

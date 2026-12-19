@@ -6,8 +6,8 @@ use super::cards::{FilledBox, SharpBordered};
 use super::RenderLayer;
 use crate::font::Font;
 use crate::scene::{
-    DesktopLayoutMetrics, DesktopScene, KeyHint, PowerAction, PowerModalState, ShortcutPopupState,
-    ShortcutSheet,
+    DesktopLayoutMetrics, DesktopScene, DesktopStrings, KeyHint, PowerAction, PowerModalState,
+    ShortcutPopupState, ShortcutSheet,
 };
 use crate::surface::{ClippedFramebuffer, Color, Drawable, Framebuffer, Rect};
 use crate::theme::DesktopTheme;
@@ -34,7 +34,10 @@ impl Drawable for SearchPromptBox<'_> {
         FilledBox::new(self.rect, self.bg).draw(fb);
         let mut clipped = ClippedFramebuffer::new(fb, self.rect.inset(2));
         let (prompt, color) = if intent.query().is_empty() {
-            ("WHAT WOULD YOU LIKE TO DO?", theme.text_muted)
+            (
+                self.scene.chrome().strings().search_placeholder(),
+                theme.text_muted,
+            )
         } else {
             (intent.query(), theme.text)
         };
@@ -208,6 +211,7 @@ impl Drawable for IntentProposalsCard<'_> {
         let mut clipped = ClippedFramebuffer::new(fb, self.panel.inset(2));
         let mut row_y = self.list_top;
         let row_h = 24u32;
+        let pack = self.scene.chrome().strings().language_pack();
         for (idx, item) in intent.proposals().iter().enumerate() {
             if row_y.saturating_add(row_h) > self.panel.bottom().saturating_sub(6) {
                 break;
@@ -218,7 +222,7 @@ impl Drawable for IntentProposalsCard<'_> {
                 self.panel.width().saturating_sub(20),
                 row_h,
             );
-            let label = item.label_text();
+            let label = item.label_for(&pack);
             let row = ProposalRow::new(row_rect, label.as_str(), idx == intent.selected(), theme);
             let badge = item.shortcut_badge().unwrap_or("");
             WithShortcutBadge::new(row, row_rect, badge, theme).draw(&mut clipped);
@@ -306,12 +310,17 @@ impl<L: RenderLayer> RenderLayer for IntentOverlayLayer<L> {
 #[derive(Clone, Copy)]
 struct PowerModalHeader {
     rect: Rect,
+    strings: DesktopStrings,
     theme: DesktopTheme,
 }
 
 impl PowerModalHeader {
-    const fn new(rect: Rect, theme: DesktopTheme) -> Self {
-        Self { rect, theme }
+    const fn new(rect: Rect, strings: DesktopStrings, theme: DesktopTheme) -> Self {
+        Self {
+            rect,
+            strings,
+            theme,
+        }
     }
 }
 
@@ -332,14 +341,14 @@ impl Drawable for PowerModalHeader {
             fb,
             self.rect.x().saturating_add(12),
             self.rect.y().saturating_add(7),
-            "TRUSTED PATH",
+            self.strings.power_header_tag(),
             self.theme.accent,
         );
         font.paint_text(
             fb,
             self.rect.x().saturating_add(12),
             self.rect.y().saturating_add(21),
-            "POWER & SESSION",
+            self.strings.power_header_title(),
             self.theme.text,
         );
     }
@@ -351,15 +360,23 @@ struct PowerModalOptionRow {
     rect: Rect,
     action: PowerAction,
     selected: bool,
+    strings: DesktopStrings,
     theme: DesktopTheme,
 }
 
 impl PowerModalOptionRow {
-    const fn new(rect: Rect, action: PowerAction, selected: bool, theme: DesktopTheme) -> Self {
+    const fn new(
+        rect: Rect,
+        action: PowerAction,
+        selected: bool,
+        strings: DesktopStrings,
+        theme: DesktopTheme,
+    ) -> Self {
         Self {
             rect,
             action,
             selected,
+            strings,
             theme,
         }
     }
@@ -399,7 +416,7 @@ impl Drawable for PowerModalOptionRow {
             fb,
             self.rect.x().saturating_add(20),
             text_y,
-            self.action.label(),
+            self.action.label_in(self.strings),
             ink,
         );
     }
@@ -410,14 +427,21 @@ impl Drawable for PowerModalOptionRow {
 struct PowerModalCard<'a> {
     metrics: &'a DesktopLayoutMetrics,
     selected: usize,
+    strings: DesktopStrings,
     theme: DesktopTheme,
 }
 
 impl<'a> PowerModalCard<'a> {
-    const fn new(metrics: &'a DesktopLayoutMetrics, selected: usize, theme: DesktopTheme) -> Self {
+    const fn new(
+        metrics: &'a DesktopLayoutMetrics,
+        selected: usize,
+        strings: DesktopStrings,
+        theme: DesktopTheme,
+    ) -> Self {
         Self {
             metrics,
             selected,
+            strings,
             theme,
         }
     }
@@ -444,12 +468,18 @@ impl Drawable for PowerModalCard<'_> {
             modal.width().saturating_sub(4),
             36,
         );
-        PowerModalHeader::new(header, self.theme).draw(&mut clipped);
+        PowerModalHeader::new(header, self.strings, self.theme).draw(&mut clipped);
 
         for (idx, action) in PowerAction::ALL.iter().copied().enumerate() {
             if let Some(row) = self.metrics.power_modal_option_rect(idx) {
-                PowerModalOptionRow::new(row, action, idx == self.selected, self.theme)
-                    .draw(&mut clipped);
+                PowerModalOptionRow::new(
+                    row,
+                    action,
+                    idx == self.selected,
+                    self.strings,
+                    self.theme,
+                )
+                .draw(&mut clipped);
             }
         }
 
@@ -457,7 +487,7 @@ impl Drawable for PowerModalCard<'_> {
             &mut clipped,
             modal.x().saturating_add(14),
             modal.bottom().saturating_sub(14),
-            "[W/S] PICK [ENTER] OK [ESC]",
+            self.strings.power_footer(),
             self.theme.text_muted,
         );
     }
@@ -487,7 +517,8 @@ impl<L: RenderLayer> RenderLayer for PowerModalLayer<L> {
     ) {
         self.origin.paint(scene, metrics, fb);
         if let PowerModalState::Open { selected } = scene.chrome().power_modal() {
-            PowerModalCard::new(metrics, selected, scene.theme()).draw(fb);
+            PowerModalCard::new(metrics, selected, scene.chrome().strings(), scene.theme())
+                .draw(fb);
         }
     }
 }
@@ -496,13 +527,19 @@ impl<L: RenderLayer> RenderLayer for PowerModalLayer<L> {
 #[derive(Clone, Copy)]
 struct ShortcutPopupHeader<'a> {
     rect: Rect,
+    heading: &'a str,
     title: &'a str,
     theme: DesktopTheme,
 }
 
 impl<'a> ShortcutPopupHeader<'a> {
-    const fn new(rect: Rect, title: &'a str, theme: DesktopTheme) -> Self {
-        Self { rect, title, theme }
+    const fn new(rect: Rect, heading: &'a str, title: &'a str, theme: DesktopTheme) -> Self {
+        Self {
+            rect,
+            heading,
+            title,
+            theme,
+        }
     }
 }
 
@@ -518,7 +555,7 @@ impl Drawable for ShortcutPopupHeader<'_> {
             fb,
             self.rect.x().saturating_add(14),
             header_y,
-            "SHORTCUTS",
+            self.heading,
             self.theme.text,
         );
         if !self.title.is_empty() {
@@ -572,6 +609,7 @@ impl Drawable for ShortcutPopupRow {
 #[derive(Clone, Copy)]
 struct ShortcutPopupCard {
     sheet: ShortcutSheet,
+    strings: DesktopStrings,
     theme: DesktopTheme,
 }
 
@@ -581,8 +619,12 @@ impl ShortcutPopupCard {
     const FOOTER_H: u32 = 24;
     const PAD_Y: u32 = 12;
 
-    const fn new(sheet: ShortcutSheet, theme: DesktopTheme) -> Self {
-        Self { sheet, theme }
+    const fn new(sheet: ShortcutSheet, strings: DesktopStrings, theme: DesktopTheme) -> Self {
+        Self {
+            sheet,
+            strings,
+            theme,
+        }
     }
 
     fn bounds(&self, screen_w: u32, screen_h: u32) -> Rect {
@@ -622,7 +664,13 @@ impl Drawable for ShortcutPopupCard {
             modal.width().saturating_sub(4),
             Self::HEADER_H,
         );
-        ShortcutPopupHeader::new(header, self.sheet.title(), self.theme).draw(&mut clipped);
+        ShortcutPopupHeader::new(
+            header,
+            self.strings.shortcuts_header(),
+            self.sheet.title(),
+            self.theme,
+        )
+        .draw(&mut clipped);
 
         let list_top = header.bottom().saturating_add(Self::PAD_Y);
         let list_bottom = modal.bottom().saturating_sub(Self::FOOTER_H);
@@ -644,7 +692,7 @@ impl Drawable for ShortcutPopupCard {
             &mut clipped,
             modal.x().saturating_add(16),
             modal.bottom().saturating_sub(14),
-            "[ESC / ALT+?] CLOSE",
+            self.strings.shortcuts_footer(),
             self.theme.text_muted,
         );
     }
@@ -674,7 +722,7 @@ impl<L: RenderLayer> RenderLayer for ShortcutPopupLayer<L> {
     ) {
         self.origin.paint(scene, metrics, fb);
         if let ShortcutPopupState::Open(sheet) = scene.chrome().shortcut_popup() {
-            ShortcutPopupCard::new(sheet, scene.theme()).draw(fb);
+            ShortcutPopupCard::new(sheet, scene.chrome().strings(), scene.theme()).draw(fb);
         }
     }
 }

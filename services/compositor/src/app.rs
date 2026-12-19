@@ -12,7 +12,8 @@
 //! arrive via `ChannelCap` + `FrozenUiPage`, only the [`AppHost`] implementation is swapped;
 //! desktop and compositor code remain unchanged.
 
-pub use badger_intent::AppCommandSpec;
+pub use badger_abi::{DefaultLocalized, FallbackLocalized, LanguageEntry, LanguageTag, Localized};
+pub use badger_intent::{AppCommandSpec, CommandText, StandardVerb};
 use badger_workspace::{TaskId, TaskKind};
 
 use crate::scene::{KeyHint, ShortcutSheet};
@@ -75,6 +76,10 @@ pub trait AppHost {
     fn commands(&self, _task_id: TaskId) -> &'static [AppCommandSpec] {
         &[]
     }
+
+    /// Notifies hosted apps of the active OS BCP-47 [`LanguageTag`] so UI trees and shortcut
+    /// sheets update live without restarting tasks.
+    fn set_language(&mut self, _language: LanguageTag) {}
 }
 
 impl<H: AppHost + ?Sized> AppHost for &mut H {
@@ -105,6 +110,10 @@ impl<H: AppHost + ?Sized> AppHost for &mut H {
     fn commands(&self, task_id: TaskId) -> &'static [AppCommandSpec] {
         (**self).commands(task_id)
     }
+
+    fn set_language(&mut self, language: LanguageTag) {
+        (**self).set_language(language);
+    }
 }
 
 /// Deterministic fake [`AppHost`] for unit tests (Elegant Objects style).
@@ -114,6 +123,7 @@ pub struct FakeAppHost {
     accept_input: bool,
     spawns: u32,
     despawns: u32,
+    language: LanguageTag,
 }
 
 impl FakeAppHost {
@@ -125,6 +135,7 @@ impl FakeAppHost {
             accept_input,
             spawns: 0,
             despawns: 0,
+            language: LanguageTag::EN,
         }
     }
 
@@ -138,6 +149,12 @@ impl FakeAppHost {
     #[must_use]
     pub const fn despawns(&self) -> u32 {
         self.despawns
+    }
+
+    /// Most recently propagated [`LanguageTag`].
+    #[must_use]
+    pub const fn language(&self) -> LanguageTag {
+        self.language
     }
 }
 
@@ -156,6 +173,10 @@ impl AppHost for FakeAppHost {
 
     fn ui_tree(&self, _task_id: TaskId) -> Option<Result<UiTree, UiFault>> {
         self.tree
+    }
+
+    fn set_language(&mut self, language: LanguageTag) {
+        self.language = language;
     }
 }
 
@@ -248,6 +269,10 @@ impl<H: AppHost> AppHost for VerifiedAppHost<H> {
     fn commands(&self, task_id: TaskId) -> &'static [AppCommandSpec] {
         self.origin.commands(task_id)
     }
+
+    fn set_language(&mut self, language: LanguageTag) {
+        self.origin.set_language(language);
+    }
 }
 
 /// Immutable audit event emitted by [`AuditedAppHost`].
@@ -263,6 +288,8 @@ pub enum AppAuditEvent {
         input: AppInput,
         changed: bool,
     },
+    /// Active OS language propagated to hosted apps.
+    LanguageChanged { language: LanguageTag },
 }
 
 /// Sink contract recording [`AppAuditEvent`]s.
@@ -381,6 +408,11 @@ impl<H: AppHost, L: AppAuditLog> AppHost for AuditedAppHost<H, L> {
     fn commands(&self, task_id: TaskId) -> &'static [AppCommandSpec] {
         self.origin.commands(task_id)
     }
+
+    fn set_language(&mut self, language: LanguageTag) {
+        self.origin.set_language(language);
+        self.log.record(AppAuditEvent::LanguageChanged { language });
+    }
 }
 
 #[cfg(test)]
@@ -434,10 +466,11 @@ mod tests {
         );
         let id = TaskId::new(5);
         host.spawn(id, TaskKind::Calculator, "42 * 13");
+        host.set_language(LanguageTag::DE_DE);
         assert!(host.deliver(id, AppInput::Enter));
         host.despawn(id);
 
-        assert_eq!(host.log().total(), 3);
+        assert_eq!(host.log().total(), 4);
         assert_eq!(
             host.log().latest(),
             Some(AppAuditEvent::Despawned { task_id: id })

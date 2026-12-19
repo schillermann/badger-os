@@ -20,7 +20,7 @@ pub mod ui_demo;
 
 use core::fmt::{self, Write};
 
-use badger_abi::TaskStatus;
+use badger_abi::{LanguageTag, TaskStatus};
 use badger_calc::{BudgetedEvaluator, CalcInlineAnswer, ParsedEvaluator};
 use badger_intent::{
     ContentKind, DispatchFault, DispatchOutcome, FakeWebSearch, FixedStr, FocusPreservedRoute,
@@ -675,6 +675,14 @@ impl<B: WebSearch> DesktopShell<B> {
         &self.intent_engine
     }
 
+    /// Switches the active OS language pack for intent resolution and hosted note editors.
+    pub fn set_language(&mut self, language: LanguageTag) {
+        self.intent_engine.set_language(language);
+        for slot in self.note_editors.slots.iter_mut().flatten() {
+            slot.session.set_language(language);
+        }
+    }
+
     /// Returns `true` while the Central Intent Surface overlay is open.
     #[must_use]
     pub const fn is_intent_open(&self) -> bool {
@@ -846,7 +854,8 @@ impl<B: WebSearch> DesktopShell<B> {
                 task.status().needs_attention(),
             ));
         }
-        QuickActionLookup::new(with_tasks).resolve(self.query())
+        QuickActionLookup::for_language(with_tasks, *self.intent_engine.language_pack())
+            .resolve(self.query())
     }
 
     /// Processes a single [`KeyEvent`]. Returns `false` when the user requests to quit.
@@ -1609,6 +1618,7 @@ mod tests {
     #[test]
     fn typing_german_spreadsheet_intent_creates_spreadsheet_task() {
         let mut shell = DesktopShell::demo();
+        shell.set_language(LanguageTag::DE);
         type_text(&mut shell, "möchte neue tabelle erstellen");
         assert_eq!(
             shell.suggestions().top().unwrap().intent(),
@@ -1770,7 +1780,8 @@ mod tests {
         );
         assert_eq!(shell.notice(), "Dark mode enabled");
 
-        // Execute German one-shot quick action ("lauter") — still preserves focus.
+        // Switch to German and execute German one-shot quick action ("lauter") — still preserves focus.
+        shell.set_language(LanguageTag::DE);
         shell.set_query("lauter");
         assert!(shell.handle_key(KeyEvent::Enter));
         assert_eq!(shell.workspace().focused_id(), Some(initial_focused));

@@ -2,7 +2,7 @@
 //! Intent Search (`AppCommandSpec` + `AppInput::Action(u16)`) without leaking editor internals
 //! across crate or EL0-IPC boundaries.
 
-use badger_compositor::AppCommandSpec;
+use badger_compositor::{AppCommandSpec, StandardVerb};
 
 use crate::diagnostics::DiagnosticSource;
 use crate::mode::{DocumentKind, EditorAction, InlineFormat, JumpTarget};
@@ -31,83 +31,38 @@ const CMD_HEADING: u16 = 19;
 const CMD_LIST: u16 = 20;
 const CMD_NEXT_DIAGNOSTIC: u16 = 21;
 
-const SPEC_UNDO: AppCommandSpec =
-    AppCommandSpec::new(CMD_UNDO, "Undo", "undo rueckgaengig revert", "U");
-const SPEC_REDO: AppCommandSpec =
-    AppCommandSpec::new(CMD_REDO, "Redo", "redo wiederherstellen", "SHIFT+U");
-const SPEC_COPY: AppCommandSpec = AppCommandSpec::new(CMD_COPY, "Copy", "copy kopieren", "C");
-const SPEC_CUT: AppCommandSpec = AppCommandSpec::new(CMD_CUT, "Cut", "cut ausschneiden", "X");
-const SPEC_PASTE: AppCommandSpec = AppCommandSpec::new(CMD_PASTE, "Paste", "paste einfuegen", "V");
-const SPEC_LINE_START: AppCommandSpec = AppCommandSpec::new(
-    CMD_LINE_START,
-    "Line Start",
-    "line start zeilenanfang anfang",
-    "SHIFT+A",
-);
-const SPEC_LINE_END: AppCommandSpec = AppCommandSpec::new(
-    CMD_LINE_END,
-    "Line End",
-    "line end zeilenende ende",
-    "SHIFT+D",
-);
-const SPEC_DOC_START: AppCommandSpec = AppCommandSpec::new(
-    CMD_DOC_START,
-    "Document Start",
-    "document doc start dokumentanfang top",
-    "G",
-);
-const SPEC_DOC_END: AppCommandSpec = AppCommandSpec::new(
-    CMD_DOC_END,
-    "Document End",
-    "document doc end dokumentende bottom",
-    "SHIFT+G",
-);
-const SPEC_PREV_WORD: AppCommandSpec = AppCommandSpec::new(
-    CMD_PREV_WORD,
-    "Previous Word",
-    "previous prev word vorheriges wort",
-    "SHIFT+Q",
-);
-const SPEC_NEXT_WORD: AppCommandSpec = AppCommandSpec::new(
-    CMD_NEXT_WORD,
-    "Next Word",
-    "next word naechstes wort",
-    "SHIFT+E",
-);
-const SPEC_MOVE_LINE_UP: AppCommandSpec = AppCommandSpec::new(
-    CMD_MOVE_LINE_UP,
-    "Move Line Up",
-    "move line up zeile hoch oben",
-    "SHIFT+W",
-);
-const SPEC_MOVE_LINE_DOWN: AppCommandSpec = AppCommandSpec::new(
-    CMD_MOVE_LINE_DOWN,
-    "Move Line Down",
-    "move line down zeile runter unten",
-    "SHIFT+S",
-);
+const SPEC_UNDO: AppCommandSpec = AppCommandSpec::verb(CMD_UNDO, StandardVerb::Undo, "U");
+const SPEC_REDO: AppCommandSpec = AppCommandSpec::verb(CMD_REDO, StandardVerb::Redo, "SHIFT+U");
+const SPEC_COPY: AppCommandSpec = AppCommandSpec::verb(CMD_COPY, StandardVerb::Copy, "C");
+const SPEC_CUT: AppCommandSpec = AppCommandSpec::verb(CMD_CUT, StandardVerb::Cut, "X");
+const SPEC_PASTE: AppCommandSpec = AppCommandSpec::verb(CMD_PASTE, StandardVerb::Paste, "V");
+const SPEC_LINE_START: AppCommandSpec =
+    AppCommandSpec::verb(CMD_LINE_START, StandardVerb::LineStart, "SHIFT+A");
+const SPEC_LINE_END: AppCommandSpec =
+    AppCommandSpec::verb(CMD_LINE_END, StandardVerb::LineEnd, "SHIFT+D");
+const SPEC_DOC_START: AppCommandSpec =
+    AppCommandSpec::verb(CMD_DOC_START, StandardVerb::DocStart, "G");
+const SPEC_DOC_END: AppCommandSpec =
+    AppCommandSpec::verb(CMD_DOC_END, StandardVerb::DocEnd, "SHIFT+G");
+const SPEC_PREV_WORD: AppCommandSpec =
+    AppCommandSpec::verb(CMD_PREV_WORD, StandardVerb::PrevWord, "SHIFT+Q");
+const SPEC_NEXT_WORD: AppCommandSpec =
+    AppCommandSpec::verb(CMD_NEXT_WORD, StandardVerb::NextWord, "SHIFT+E");
+const SPEC_MOVE_LINE_UP: AppCommandSpec =
+    AppCommandSpec::verb(CMD_MOVE_LINE_UP, StandardVerb::MoveLineUp, "SHIFT+W");
+const SPEC_MOVE_LINE_DOWN: AppCommandSpec =
+    AppCommandSpec::verb(CMD_MOVE_LINE_DOWN, StandardVerb::MoveLineDown, "SHIFT+S");
 const SPEC_ZOOM_OUT: AppCommandSpec =
-    AppCommandSpec::new(CMD_ZOOM_OUT, "Zoom Out", "zoom out outline uebersicht", "-");
-const SPEC_ZOOM_IN: AppCommandSpec =
-    AppCommandSpec::new(CMD_ZOOM_IN, "Zoom In", "zoom in detail", "+");
-const SPEC_TOGGLE_MODE: AppCommandSpec = AppCommandSpec::new(
-    CMD_TOGGLE_MODE,
-    "Toggle Write / Navigate",
-    "toggle mode write navigate schreiben navigieren",
-    "ESC",
-);
-const SPEC_BOLD: AppCommandSpec = AppCommandSpec::new(CMD_BOLD, "Bold", "bold fett strong", "B");
-const SPEC_ITALIC: AppCommandSpec = AppCommandSpec::new(CMD_ITALIC, "Italic", "italic kursiv", "K");
-const SPEC_HEADING: AppCommandSpec =
-    AppCommandSpec::new(CMD_HEADING, "Heading", "heading ueberschrift titel", "H");
-const SPEC_LIST: AppCommandSpec =
-    AppCommandSpec::new(CMD_LIST, "List", "list liste aufzaehlung", "L");
-const SPEC_NEXT_DIAGNOSTIC: AppCommandSpec = AppCommandSpec::new(
-    CMD_NEXT_DIAGNOSTIC,
-    "Next Diagnostic",
-    "next diagnostic error fehler warnung",
-    "N",
-);
+    AppCommandSpec::verb(CMD_ZOOM_OUT, StandardVerb::ZoomOut, "-");
+const SPEC_ZOOM_IN: AppCommandSpec = AppCommandSpec::verb(CMD_ZOOM_IN, StandardVerb::ZoomIn, "+");
+const SPEC_TOGGLE_MODE: AppCommandSpec =
+    AppCommandSpec::verb(CMD_TOGGLE_MODE, StandardVerb::ToggleMode, "ESC");
+const SPEC_BOLD: AppCommandSpec = AppCommandSpec::verb(CMD_BOLD, StandardVerb::Bold, "B");
+const SPEC_ITALIC: AppCommandSpec = AppCommandSpec::verb(CMD_ITALIC, StandardVerb::Italic, "K");
+const SPEC_HEADING: AppCommandSpec = AppCommandSpec::verb(CMD_HEADING, StandardVerb::Heading, "H");
+const SPEC_LIST: AppCommandSpec = AppCommandSpec::verb(CMD_LIST, StandardVerb::List, "L");
+const SPEC_NEXT_DIAGNOSTIC: AppCommandSpec =
+    AppCommandSpec::verb(CMD_NEXT_DIAGNOSTIC, StandardVerb::NextDiagnostic, "N");
 
 const PROSE_COMMANDS: [AppCommandSpec; 20] = [
     SPEC_UNDO,

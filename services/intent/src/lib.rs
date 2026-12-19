@@ -2,12 +2,14 @@
 //!
 //! LLM-free probabilistic intent resolution engine for Badger OS, pure `#![no_std]`,
 //! `#![forbid(unsafe_code)]`, and zero-heap:
-//! - **Bilingual Seed Vocabulary (DE + EN):** Immediate Day-1 accuracy for beginners without
-//!   requiring prior user history.
-//! - **Typo Tolerance:** Normalization (including German umlaut folding), stop-word filtering,
+//! - **Language-Pure Seed Vocabularies ([`LanguagePack`]):** Exactly one language pack active per
+//!   context (zero cross-language false friends), with composable tokenization decorators
+//!   ([`AsciiTokens`], [`UmlautFoldedTokens`], [`StopwordFilteredTokens`]).
+//! - **Typo Tolerance:** Language-aware normalization, stop-word filtering,
 //!   prefix matching, and bounded Levenshtein edit distance.
 //! - **Fixed-Point Probabilistic Scoring & Online Learning:** Combines seed evidence with
-//!   per-user learned token associations and bounded *frecency* weights (`UserIntentProfile`).
+//!   per-user, per-[`LanguageTag`] learned token associations and bounded *frecency* weights
+//!   (`UserIntentProfile`).
 //! - **Confidence Threshold & Web Fallback:** Promotes [`IntentKind::WebSearch`] to Rank #1
 //!   whenever no local intent reaches [`CONFIDENCE_THRESHOLD`].
 //! - **Strict `Offline` vs. `Internet-Only` Boundary:** Classification runs completely offline;
@@ -17,12 +19,14 @@
 #![forbid(unsafe_code)]
 
 pub mod dispatch;
+pub mod language;
 pub mod profile_store;
 pub mod resolver;
 pub mod web;
 
 use core::fmt;
 
+pub use badger_abi::{LanguageTag, LanguageTagFault};
 pub use badger_storage::ContentKind;
 pub use dispatch::{
     AuditedRoute, DispatchAuditEvent, DispatchAuditSink, DispatchFault, DispatchOutcome,
@@ -31,6 +35,12 @@ pub use dispatch::{
     RingDispatchLog, StatelessIntentSurface, SystemAction, TargetAppKind,
     DEFAULT_DISPATCH_AUDIT_CAP, DEFAULT_MAX_ISOLATED_APPS, MAX_CONFIRMATION_BYTES,
 };
+pub use language::{
+    AsciiTokens, EnglishPack, FakeLanguagePack, FallbackLanguagePack, GermanPack, LanguagePack,
+    PackTokens, ProposalPrefixes, QueryTokens, QuickActionVocab, SeedEntry, StopwordFilteredTokens,
+    SystemLanguagePack, UmlautFoldedTokens, VerbText, DE_SEEDS, DE_STOPWORDS, EN_SEEDS,
+    EN_STOPWORDS,
+};
 pub use profile_store::{
     AuditedProfileVault, CachedProfileVault, FakeProfileVault, ProfileAuditEvent, ProfileAuditSink,
     ProfileFault, ProfileVault, ReadOnlyProfileVault, RealmProfileVault, RingProfileLog,
@@ -38,13 +48,13 @@ pub use profile_store::{
     PROFILE_MAX_ENCODED_BYTES,
 };
 pub use resolver::{
-    AppCommandLookup, AppCommandSpec, ChainedInlineSource, ContentSearchLookup, FakeIntentLookup,
-    InlineAnswer, InlineAnswerLookup, InlineAnswerSource, IntentLookup, ManifestIntentEntry,
-    ManifestLookup, OfflineOnlyLookup, OpenTaskLookup, OpenTaskRef, PrefixedInlineSource,
-    ProposalList, QuickAction, QuickActionLookup, RankedProposal, ResolvedAction,
-    StickyIntentLookup, DEFAULT_MAX_MANIFEST_ENTRIES, DEFAULT_MAX_OPEN_TASKS, MAX_ENTRY_SEEDS,
-    MAX_PROPOSAL_LABEL_BYTES, MAX_PROPOSAL_TITLE_BYTES, MAX_SHORTCUT_BADGE_BYTES,
-    MAX_STICKY_QUERY_BYTES,
+    AppCommandLookup, AppCommandSpec, ChainedInlineSource, CommandText, ContentSearchLookup,
+    FakeIntentLookup, InlineAnswer, InlineAnswerLookup, InlineAnswerSource, IntentLookup,
+    ManifestIntentEntry, ManifestLookup, OfflineOnlyLookup, OpenTaskLookup, OpenTaskRef,
+    PrefixedInlineSource, ProposalList, QuickAction, QuickActionLookup, RankedProposal,
+    ResolvedAction, StandardVerb, StickyIntentLookup, DEFAULT_MAX_MANIFEST_ENTRIES,
+    DEFAULT_MAX_OPEN_TASKS, MAX_ENTRY_SEEDS, MAX_PROPOSAL_LABEL_BYTES, MAX_PROPOSAL_TITLE_BYTES,
+    MAX_SHORTCUT_BADGE_BYTES, MAX_STICKY_QUERY_BYTES,
 };
 pub use web::{FakeWebSearch, FixedStr, WebResult, WebSearch, WebSearchResults, MAX_WEB_RESULTS};
 
@@ -279,6 +289,7 @@ impl SuggestionList {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LearnedAssociation {
+    pub(crate) language: LanguageTag,
     pub(crate) token_hash: u64,
     pub(crate) intent: IntentKind,
     pub(crate) count: u16,
@@ -286,8 +297,8 @@ pub(crate) struct LearnedAssociation {
 
 /// Per-user local probabilistic learning state (stored encrypted inside the user's realm).
 ///
-/// Tracks learned `(token -> intent)` selection counts and bounded per-intent *frecency*
-/// without ever transmitting queries off-device.
+/// Tracks learned `(language, token -> intent)` selection counts and bounded per-intent *frecency*
+/// without ever transmitting queries off-device or leaking synonyms across languages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UserIntentProfile {
     pub(crate) associations: [Option<LearnedAssociation>; MAX_LEARNED_ASSOCIATIONS],
@@ -317,14 +328,40 @@ impl UserIntentProfile {
         self.total_selections
     }
 
-    /// Number of distinct learned `(token, intent)` associations.
+    /// Number of distinct learned `(language, token, intent)` associations.
     #[must_use]
     pub const fn learned_count(&self) -> usize {
         self.len
     }
 
-    /// Records a user's selection for `query`, updating token associations and frecency.
+    /// Number of learned associations belonging to `language`'s primary language subtag.
+    #[must_use]
+    pub fn associations_for(&self, language: LanguageTag) -> usize {
+        self.associations[..self.len]
+            .iter()
+            .flatten()
+            .filter(|assoc| assoc.language.matches_base(language))
+            .count()
+    }
+
+    /// Records a user's selection under the deterministic English default pack.
     pub fn record_selection(&mut self, query: &str, chosen: IntentKind) {
+        self.record_selection_with(&EnglishPack::new(), query, chosen);
+    }
+
+    /// Records a user's selection partitioned under `language`.
+    pub fn record_selection_for(&mut self, language: LanguageTag, query: &str, chosen: IntentKind) {
+        let pack = SystemLanguagePack::for_language(language);
+        self.record_selection_with(&pack, query, chosen);
+    }
+
+    /// Records a user's selection using `pack`'s tokenization rules, partitioned by `pack.tag()`.
+    pub fn record_selection_with<P: LanguagePack>(
+        &mut self,
+        pack: &P,
+        query: &str,
+        chosen: IntentKind,
+    ) {
         self.total_selections = self.total_selections.saturating_add(1);
 
         if let Some(idx) = chosen.local_index() {
@@ -338,22 +375,32 @@ impl UserIntentProfile {
             }
         }
 
-        let tokens = tokenize_query(query);
+        let language = pack.tag().base_tag();
+        let tokens = pack.tokenize(query);
         for token in tokens.iter() {
             let hash = fnv1a_64(token.as_bytes());
-            self.increment_association(hash, chosen);
+            self.increment_association(language, hash, chosen);
         }
     }
 
-    fn increment_association(&mut self, token_hash: u64, intent: IntentKind) {
+    fn increment_association(
+        &mut self,
+        language: LanguageTag,
+        token_hash: u64,
+        intent: IntentKind,
+    ) {
         for slot in self.associations[..self.len].iter_mut().flatten() {
-            if slot.token_hash == token_hash && slot.intent == intent {
+            if slot.language.matches_base(language)
+                && slot.token_hash == token_hash
+                && slot.intent == intent
+            {
                 slot.count = slot.count.saturating_add(1).min(Self::MAX_TOKEN_COUNT);
                 return;
             }
         }
         if self.len < MAX_LEARNED_ASSOCIATIONS {
             self.associations[self.len] = Some(LearnedAssociation {
+                language,
                 token_hash,
                 intent,
                 count: 1,
@@ -369,6 +416,7 @@ impl UserIntentProfile {
             .min_by_key(|(_, slot)| slot.map_or(0, |a| a.count))
         {
             self.associations[min_idx] = Some(LearnedAssociation {
+                language,
                 token_hash,
                 intent,
                 count: 1,
@@ -376,10 +424,13 @@ impl UserIntentProfile {
         }
     }
 
-    fn learned_boost(&self, token_hash: u64, intent: IntentKind) -> u32 {
+    fn learned_boost(&self, language: LanguageTag, token_hash: u64, intent: IntentKind) -> u32 {
         let mut total = 0u32;
         for assoc in self.associations[..self.len].iter().flatten() {
-            if assoc.token_hash == token_hash && assoc.intent == intent {
+            if assoc.language.matches_base(language)
+                && assoc.token_hash == token_hash
+                && assoc.intent == intent
+            {
                 // Concave scaling: first selection gives strong lift, saturates smoothly.
                 total = total.saturating_add(28 + u32::from(assoc.count.min(10)) * 8);
             }
@@ -400,298 +451,56 @@ impl Default for UserIntentProfile {
     }
 }
 
-struct SeedKeyword {
-    word: &'static str,
-    weight: u32,
-}
-
-const SPREADSHEET_SEEDS: &[SeedKeyword] = &[
-    SeedKeyword {
-        word: "tabelle",
-        weight: 70,
-    },
-    SeedKeyword {
-        word: "tabellen",
-        weight: 70,
-    },
-    SeedKeyword {
-        word: "spreadsheet",
-        weight: 70,
-    },
-    SeedKeyword {
-        word: "table",
-        weight: 62,
-    },
-    SeedKeyword {
-        word: "excel",
-        weight: 68,
-    },
-    SeedKeyword {
-        word: "calc",
-        weight: 40,
-    },
-    SeedKeyword {
-        word: "sheet",
-        weight: 58,
-    },
-    SeedKeyword {
-        word: "spalten",
-        weight: 55,
-    },
-    SeedKeyword {
-        word: "zeilen",
-        weight: 55,
-    },
-    SeedKeyword {
-        word: "budget",
-        weight: 55,
-    },
-    SeedKeyword {
-        word: "haushaltsbuch",
-        weight: 65,
-    },
-    SeedKeyword {
-        word: "ausgaben",
-        weight: 50,
-    },
-    SeedKeyword {
-        word: "erstellen",
-        weight: 18,
-    },
-    SeedKeyword {
-        word: "neue",
-        weight: 14,
-    },
-    SeedKeyword {
-        word: "neu",
-        weight: 14,
-    },
-    SeedKeyword {
-        word: "new",
-        weight: 14,
-    },
-    SeedKeyword {
-        word: "create",
-        weight: 18,
-    },
-];
-
-const NOTE_SEEDS: &[SeedKeyword] = &[
-    SeedKeyword {
-        word: "notiz",
-        weight: 70,
-    },
-    SeedKeyword {
-        word: "notizen",
-        weight: 70,
-    },
-    SeedKeyword {
-        word: "note",
-        weight: 68,
-    },
-    SeedKeyword {
-        word: "notes",
-        weight: 68,
-    },
-    SeedKeyword {
-        word: "brief",
-        weight: 65,
-    },
-    SeedKeyword {
-        word: "letter",
-        weight: 65,
-    },
-    SeedKeyword {
-        word: "text",
-        weight: 58,
-    },
-    SeedKeyword {
-        word: "dokument",
-        weight: 65,
-    },
-    SeedKeyword {
-        word: "document",
-        weight: 65,
-    },
-    SeedKeyword {
-        word: "schreiben",
-        weight: 45,
-    },
-    SeedKeyword {
-        word: "write",
-        weight: 45,
-    },
-    SeedKeyword {
-        word: "aufschreiben",
-        weight: 60,
-    },
-    SeedKeyword {
-        word: "memo",
-        weight: 60,
-    },
-    SeedKeyword {
-        word: "erstellen",
-        weight: 16,
-    },
-    SeedKeyword {
-        word: "neue",
-        weight: 12,
-    },
-    SeedKeyword {
-        word: "new",
-        weight: 12,
-    },
-];
-
-const CALCULATOR_SEEDS: &[SeedKeyword] = &[
-    SeedKeyword {
-        word: "rechner",
-        weight: 72,
-    },
-    SeedKeyword {
-        word: "taschenrechner",
-        weight: 75,
-    },
-    SeedKeyword {
-        word: "calculator",
-        weight: 72,
-    },
-    SeedKeyword {
-        word: "calc",
-        weight: 62,
-    },
-    SeedKeyword {
-        word: "rechnen",
-        weight: 60,
-    },
-    SeedKeyword {
-        word: "berechnen",
-        weight: 60,
-    },
-    SeedKeyword {
-        word: "calculate",
-        weight: 62,
-    },
-    SeedKeyword {
-        word: "mathe",
-        weight: 55,
-    },
-    SeedKeyword {
-        word: "math",
-        weight: 55,
-    },
-    SeedKeyword {
-        word: "prozent",
-        weight: 48,
-    },
-    SeedKeyword {
-        word: "plus",
-        weight: 35,
-    },
-    SeedKeyword {
-        word: "summe",
-        weight: 42,
-    },
-];
-
-const SETTINGS_SEEDS: &[SeedKeyword] = &[
-    SeedKeyword {
-        word: "einstellungen",
-        weight: 75,
-    },
-    SeedKeyword {
-        word: "einstellung",
-        weight: 72,
-    },
-    SeedKeyword {
-        word: "settings",
-        weight: 75,
-    },
-    SeedKeyword {
-        word: "konfiguration",
-        weight: 65,
-    },
-    SeedKeyword {
-        word: "wlan",
-        weight: 68,
-    },
-    SeedKeyword {
-        word: "wifi",
-        weight: 68,
-    },
-    SeedKeyword {
-        word: "helligkeit",
-        weight: 68,
-    },
-    SeedKeyword {
-        word: "brightness",
-        weight: 68,
-    },
-    SeedKeyword {
-        word: "lautstaerke",
-        weight: 68,
-    },
-    SeedKeyword {
-        word: "volume",
-        weight: 68,
-    },
-    SeedKeyword {
-        word: "ton",
-        weight: 52,
-    },
-    SeedKeyword {
-        word: "darkmode",
-        weight: 65,
-    },
-    SeedKeyword {
-        word: "theme",
-        weight: 60,
-    },
-    SeedKeyword {
-        word: "sprache",
-        weight: 58,
-    },
-    SeedKeyword {
-        word: "language",
-        weight: 58,
-    },
-];
-
-const fn seeds_for(intent: IntentKind) -> &'static [SeedKeyword] {
-    match intent {
-        IntentKind::SpreadsheetCreate => SPREADSHEET_SEEDS,
-        IntentKind::NoteCreate => NOTE_SEEDS,
-        IntentKind::CalculatorOpen => CALCULATOR_SEEDS,
-        IntentKind::SystemSettings => SETTINGS_SEEDS,
-        IntentKind::WebSearch => &[],
-    }
-}
-
-const STOP_WORDS: &[&str] = &[
-    "ich", "moechte", "will", "brauche", "bitte", "eine", "einen", "ein", "der", "die", "das",
-    "fuer", "mit", "und", "oder", "auf", "im", "in", "zu", "mir", "mal", "gerne", "oeffnen", "i",
-    "want", "would", "like", "to", "a", "an", "the", "please", "for", "with", "and", "or", "open",
-    "my",
-];
-
-/// LLM-free probabilistic intent engine combining curated seeds and per-user learning.
-pub struct Intents {
+/// LLM-free probabilistic intent engine combining one language-pure [`LanguagePack`] with
+/// per-user, per-[`LanguageTag`] online learning.
+#[derive(Clone, Copy, Debug)]
+pub struct Intents<P = SystemLanguagePack> {
+    pack: P,
     profile: UserIntentProfile,
 }
 
-impl Intents {
-    /// Creates a new [`Intents`] with a fresh cold-start [`UserIntentProfile`].
+impl Intents<SystemLanguagePack> {
+    /// Creates a new [`Intents`] with a fresh cold-start [`UserIntentProfile`] in the
+    /// deterministic English default language pack.
     #[must_use]
     pub const fn new() -> Self {
-        Self {
-            profile: UserIntentProfile::new(),
-        }
+        Self::for_language_with_profile(SystemLanguagePack::english(), UserIntentProfile::new())
     }
 
-    /// Creates an [`Intents`] initialized with an existing [`UserIntentProfile`].
+    /// Creates an [`Intents`] initialized with an existing [`UserIntentProfile`] in English.
     #[must_use]
     pub const fn with_profile(profile: UserIntentProfile) -> Self {
-        Self { profile }
+        Self::for_language_with_profile(SystemLanguagePack::english(), profile)
+    }
+
+    /// Switches the active OS language pack live without discarding learned user history.
+    pub fn set_language(&mut self, language: LanguageTag) {
+        self.pack = SystemLanguagePack::for_language(language);
+    }
+}
+
+impl<P> Intents<P> {
+    /// Code-free primary constructor binding a [`LanguagePack`] and [`UserIntentProfile`].
+    #[must_use]
+    pub const fn for_language_with_profile(pack: P, profile: UserIntentProfile) -> Self {
+        Self { pack, profile }
+    }
+
+    /// Secondary constructor creating a cold-start [`Intents`] engine for `pack`.
+    #[must_use]
+    pub const fn for_language(pack: P) -> Self {
+        Self::for_language_with_profile(pack, UserIntentProfile::new())
+    }
+
+    /// Read-only view of the active [`LanguagePack`].
+    #[must_use]
+    pub const fn language_pack(&self) -> &P {
+        &self.pack
+    }
+
+    /// Replaces the active [`LanguagePack`] while preserving the user's partitioned profile.
+    pub fn set_language_pack(&mut self, pack: P) {
+        self.pack = pack;
     }
 
     /// Read-only view of the current [`UserIntentProfile`].
@@ -699,10 +508,19 @@ impl Intents {
     pub const fn profile(&self) -> &UserIntentProfile {
         &self.profile
     }
+}
 
-    /// Records the user's confirmed selection to refine future rankings.
+impl<P: LanguagePack> Intents<P> {
+    /// Active canonical [`LanguageTag`].
+    #[must_use]
+    pub fn language(&self) -> LanguageTag {
+        self.pack.tag()
+    }
+
+    /// Records the user's confirmed selection under the active [`LanguagePack`]'s partition.
     pub fn record_selection(&mut self, query: &str, chosen: IntentKind) {
-        self.profile.record_selection(query, chosen);
+        self.profile
+            .record_selection_with(&self.pack, query, chosen);
     }
 
     /// Classifies `query` and returns up to [`MAX_SUGGESTIONS`] ranked suggestions.
@@ -747,7 +565,8 @@ impl Intents {
             return out;
         }
 
-        let tokens = tokenize_query(trimmed);
+        let language = self.pack.tag();
+        let tokens = self.pack.tokenize(trimmed);
         let mut local_scores =
             [IntentSuggestion::new(IntentKind::WebSearch, 0, 0); LOCAL_INTENT_COUNT];
 
@@ -758,13 +577,14 @@ impl Intents {
         }
         sort_suggestions_desc(&mut local_scores);
 
-        // Also check whether the user explicitly trained tokens toward WebSearch.
+        // Also check whether the user explicitly trained tokens toward WebSearch in this language.
         let mut web_learned = 0u32;
         for token in tokens.iter() {
-            web_learned = web_learned.saturating_add(
-                self.profile
-                    .learned_boost(fnv1a_64(token.as_bytes()), IntentKind::WebSearch),
-            );
+            web_learned = web_learned.saturating_add(self.profile.learned_boost(
+                language,
+                fnv1a_64(token.as_bytes()),
+                IntentKind::WebSearch,
+            ));
         }
 
         let best_local = local_scores[0];
@@ -799,7 +619,8 @@ impl Intents {
     }
 
     fn score_local_intent(&self, intent: IntentKind, tokens: &TokenList, raw_query: &str) -> u32 {
-        let seeds = seeds_for(intent);
+        let language = self.pack.tag();
+        let seeds = self.pack.intent_seeds();
         let mut evidence = 0u32;
         let mut matched_tokens = 0u32;
 
@@ -812,7 +633,10 @@ impl Intents {
         for token in tokens.iter() {
             let mut best_seed_hit = 0u32;
             for seed in seeds {
-                let hit = match_weight(token, seed.word, seed.weight);
+                if seed.intent() != intent {
+                    continue;
+                }
+                let hit = match_weight(token, seed.word(), seed.weight());
                 if hit > best_seed_hit {
                     best_seed_hit = hit;
                 }
@@ -820,7 +644,7 @@ impl Intents {
 
             let learned = self
                 .profile
-                .learned_boost(fnv1a_64(token.as_bytes()), intent);
+                .learned_boost(language, fnv1a_64(token.as_bytes()), intent);
             let token_total = best_seed_hit.saturating_add(learned);
 
             if token_total > 0 {
@@ -835,7 +659,7 @@ impl Intents {
 
         // Mild coverage bonus when multiple query tokens agree on the same intent,
         // plus bounded frecency boost.
-        let coverage_bonus = if tokens.len() > 0 {
+        let coverage_bonus = if !tokens.is_empty() {
             (matched_tokens * 12) / (tokens.len() as u32)
         } else {
             0
@@ -846,7 +670,7 @@ impl Intents {
     }
 }
 
-impl Default for Intents {
+impl Default for Intents<SystemLanguagePack> {
     fn default() -> Self {
         Self::new()
     }
@@ -954,105 +778,72 @@ fn levenshtein_bounded(a: &[u8], b: &[u8], max_dist: usize) -> usize {
 }
 
 #[derive(Clone, Copy)]
-struct TokenBuf {
+pub(crate) struct TokenBuf {
     bytes: [u8; MAX_TOKEN_BYTES],
-    len: usize,
+    pub(crate) len: usize,
 }
 
 impl TokenBuf {
-    const fn empty() -> Self {
+    pub(crate) const fn empty() -> Self {
         Self {
             bytes: [0; MAX_TOKEN_BYTES],
             len: 0,
         }
     }
 
-    fn push_byte(&mut self, b: u8) {
+    pub(crate) fn push_byte(&mut self, b: u8) {
         if self.len < MAX_TOKEN_BYTES {
             self.bytes[self.len] = b;
             self.len += 1;
         }
     }
 
-    fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
     }
 }
 
-pub(crate) struct TokenList {
+/// Bounded zero-heap sequence of normalized query tokens produced by a [`QueryTokens`] stack.
+pub struct TokenList {
     items: [TokenBuf; MAX_QUERY_TOKENS],
     len: usize,
 }
 
 impl TokenList {
-    const fn empty() -> Self {
+    pub(crate) const fn empty() -> Self {
         Self {
             items: [TokenBuf::empty(); MAX_QUERY_TOKENS],
             len: 0,
         }
     }
 
-    fn push(&mut self, tok: TokenBuf) {
+    pub(crate) fn push(&mut self, tok: TokenBuf) {
         if self.len < MAX_QUERY_TOKENS && tok.len > 0 {
             self.items[self.len] = tok;
             self.len += 1;
         }
     }
 
-    pub(crate) const fn len(&self) -> usize {
+    /// Number of tokens in this list.
+    #[must_use]
+    pub const fn len(&self) -> usize {
         self.len
     }
 
-    pub(crate) fn iter(&self) -> impl Iterator<Item = &str> {
+    /// Returns `true` when zero tokens were extracted.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Iterates over normalized token string slices.
+    pub fn iter(&self) -> impl Iterator<Item = &str> {
         self.items[..self.len].iter().map(TokenBuf::as_str)
     }
-}
 
-pub(crate) fn tokenize_query(query: &str) -> TokenList {
-    let mut list = TokenList::empty();
-    let mut current = TokenBuf::empty();
-
-    for ch in query.chars() {
-        match ch {
-            'a'..='z' | '0'..='9' => current.push_byte(ch as u8),
-            'A'..='Z' => current.push_byte((ch as u8).to_ascii_lowercase()),
-            'ä' | 'Ä' => {
-                current.push_byte(b'a');
-                current.push_byte(b'e');
-            }
-            'ö' | 'Ö' => {
-                current.push_byte(b'o');
-                current.push_byte(b'e');
-            }
-            'ü' | 'Ü' => {
-                current.push_byte(b'u');
-                current.push_byte(b'e');
-            }
-            'ß' => {
-                current.push_byte(b's');
-                current.push_byte(b's');
-            }
-            _ => {
-                flush_token(&mut list, &mut current);
-            }
-        }
+    pub(crate) fn raw_items(&self) -> impl Iterator<Item = TokenBuf> + '_ {
+        self.items[..self.len].iter().copied()
     }
-    flush_token(&mut list, &mut current);
-    list
-}
-
-fn flush_token(list: &mut TokenList, current: &mut TokenBuf) {
-    if current.len > 0 {
-        let word = current.as_str();
-        if !is_stop_word(word) {
-            list.push(*current);
-        }
-        *current = TokenBuf::empty();
-    }
-}
-
-fn is_stop_word(word: &str) -> bool {
-    STOP_WORDS.contains(&word)
 }
 
 const fn fnv1a_64(bytes: &[u8]) -> u64 {
@@ -1071,37 +862,107 @@ mod tests {
     use super::*;
 
     #[test]
-    fn classifies_german_and_english_spreadsheet_queries_on_day_one() {
-        let engine = Intents::new();
-
-        let de = engine.rank("möchte neue tabelle erstellen");
-        assert_eq!(de.top().unwrap().intent(), IntentKind::SpreadsheetCreate);
-        assert!(de.top().unwrap().confidence() >= CONFIDENCE_THRESHOLD);
-
-        let en = engine.rank("create a new spreadsheet");
+    fn classifies_language_pure_english_and_german_spreadsheet_queries_on_day_one() {
+        let en_engine = Intents::new();
+        let en = en_engine.rank("create a new spreadsheet");
         assert_eq!(en.top().unwrap().intent(), IntentKind::SpreadsheetCreate);
         assert!(en.top().unwrap().confidence() >= CONFIDENCE_THRESHOLD);
+
+        let de_engine = Intents::for_language(GermanPack::new());
+        let de = de_engine.rank("möchte neue tabelle erstellen");
+        assert_eq!(de.top().unwrap().intent(), IntentKind::SpreadsheetCreate);
+        assert!(de.top().unwrap().confidence() >= CONFIDENCE_THRESHOLD);
     }
 
     #[test]
     fn falls_back_to_web_search_for_pancake_recipe() {
-        let engine = Intents::new();
+        let engine = Intents::for_language(GermanPack::new());
         let results = engine.rank("Rezept Pfannkuchen");
         assert_eq!(results.top().unwrap().intent(), IntentKind::WebSearch);
     }
 
     #[test]
-    fn tolerates_beginner_typos_and_prefixes() {
-        let engine = Intents::new();
-
-        let typo = engine.rank("neue tabele erstelen");
+    fn tolerates_beginner_typos_and_prefixes_in_active_language() {
+        let de_engine = Intents::for_language(GermanPack::new());
+        let typo = de_engine.rank("neue tabele erstelen");
         assert_eq!(typo.top().unwrap().intent(), IntentKind::SpreadsheetCreate);
 
-        let prefix = engine.rank("spread");
+        let en_engine = Intents::new();
+        let prefix = en_engine.rank("spread");
         assert_eq!(
             prefix.top().unwrap().intent(),
             IntentKind::SpreadsheetCreate
         );
+    }
+
+    #[test]
+    fn eliminates_cross_language_false_friends_and_partitions_learned_synonyms() {
+        // False friend: "brief history" in EN must NOT trigger NoteCreate (German "Brief").
+        let en_engine = Intents::new();
+        assert_eq!(
+            en_engine.rank("brief history").top().unwrap().intent(),
+            IntentKind::WebSearch
+        );
+
+        // Meanwhile in DE, "brief schreiben" triggers NoteCreate.
+        let de_engine = Intents::for_language(GermanPack::new());
+        assert_eq!(
+            de_engine.rank("brief schreiben").top().unwrap().intent(),
+            IntentKind::NoteCreate
+        );
+
+        // Stopwords are strictly language-pure: "die" is preserved in EN, filtered in DE.
+        let en_tokens = PackTokens::new(&EnglishPack::new()).tokens("the die cast");
+        assert!(en_tokens.iter().any(|t| t == "die"));
+        assert!(!en_tokens.iter().any(|t| t == "the"));
+
+        let de_tokens = PackTokens::new(&GermanPack::new()).tokens("die the kiste");
+        assert!(!de_tokens.iter().any(|t| t == "die"));
+        assert!(de_tokens.iter().any(|t| t == "the"));
+
+        // Learned synonym in DE does not poison EN after a live language switch.
+        let mut engine = Intents::for_language(SystemLanguagePack::german());
+        engine.record_selection("monatsabrechnung", IntentKind::SpreadsheetCreate);
+        engine.record_selection("monatsabrechnung", IntentKind::SpreadsheetCreate);
+        assert_eq!(
+            engine.rank("monatsabrechnung").top().unwrap().intent(),
+            IntentKind::SpreadsheetCreate
+        );
+
+        engine.set_language(LanguageTag::EN);
+        assert_eq!(
+            engine.rank("monatsabrechnung").top().unwrap().intent(),
+            IntentKind::WebSearch
+        );
+        // Switching back to DE restores the German learned synonym immediately.
+        engine.set_language(LanguageTag::DE_DE);
+        assert_eq!(
+            engine.rank("monatsabrechnung").top().unwrap().intent(),
+            IntentKind::SpreadsheetCreate
+        );
+    }
+
+    #[test]
+    fn fallback_language_pack_and_fake_pack_compose_cleanly_in_eo_style() {
+        const FR_SEEDS: &[SeedEntry] = &[SeedEntry::new(IntentKind::NoteCreate, "cahier", 72)];
+        let fake_fr = FakeLanguagePack::new(
+            LanguageTag::FR,
+            FR_SEEDS,
+            &["le", "la"],
+            false,
+            Some((StandardVerb::Undo, VerbText::new("Annuler", "annuler"))),
+        );
+        let composed = FallbackLanguagePack::new(fake_fr, EnglishPack::new());
+
+        // French custom seed and verb override take precedence.
+        let engine = Intents::for_language(composed);
+        assert_eq!(
+            engine.rank("le cahier").top().unwrap().intent(),
+            IntentKind::NoteCreate
+        );
+        assert_eq!(composed.verb_text(StandardVerb::Undo).label(), "Annuler");
+        // Missing verb falls back deterministically to EnglishPack.
+        assert_eq!(composed.verb_text(StandardVerb::Redo).label(), "Redo");
     }
 
     #[test]
@@ -1110,16 +971,16 @@ mod tests {
 
         // Unknown personal word initially falls back to Web Search.
         assert_eq!(
-            engine.rank("monatsabrechnung").top().unwrap().intent(),
+            engine.rank("quarterlyledger").top().unwrap().intent(),
             IntentKind::WebSearch
         );
 
         // User selects SpreadsheetCreate twice for their personal term.
-        engine.record_selection("monatsabrechnung", IntentKind::SpreadsheetCreate);
-        engine.record_selection("monatsabrechnung", IntentKind::SpreadsheetCreate);
+        engine.record_selection("quarterlyledger", IntentKind::SpreadsheetCreate);
+        engine.record_selection("quarterlyledger", IntentKind::SpreadsheetCreate);
 
         // Now the probabilistic engine predicts SpreadsheetCreate directly.
-        let after = engine.rank("monatsabrechnung");
+        let after = engine.rank("quarterlyledger");
         assert_eq!(after.top().unwrap().intent(), IntentKind::SpreadsheetCreate);
     }
 

@@ -1,0 +1,393 @@
+//! Immutable localized desktop UI chrome strings ([`DesktopStrings`]) resolved once at the
+//! OS language boundary so compositor layers and hint decorators remain 100% language-agnostic
+//! (zero `match locale` inside `badger-compositor` rendering or navigation code).
+
+use badger_abi::{DefaultLocalized, LanguageEntry, LanguageTag};
+use badger_intent::SystemLanguagePack;
+
+use crate::scene::nav::{KeyHint, NavFocus, PowerAction, RegionTab, ShortcutSheet};
+
+/// Static catalog of localized command-bar hints and desktop shortcut sheets for one language.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DesktopHintCatalog {
+    region_tabs: [KeyHint; 4],
+    typing_hints: &'static [KeyHint],
+    status_hints: &'static [KeyHint],
+    search_hints: &'static [KeyHint],
+    app_nav_hints: &'static [KeyHint],
+    rail_hints: &'static [KeyHint],
+    power_modal_hints: &'static [KeyHint],
+    shortcut_popup_hints: &'static [KeyHint],
+    typing_sheet: ShortcutSheet,
+    status_sheet: ShortcutSheet,
+    search_sheet: ShortcutSheet,
+    rail_sheet: ShortcutSheet,
+}
+
+/// Static catalog of localized overlay chrome strings for one language.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OverlayText {
+    search_placeholder: &'static str,
+    power_header_tag: &'static str,
+    power_header_title: &'static str,
+    power_actions: [&'static str; 4],
+    power_footer: &'static str,
+    shortcuts_header: &'static str,
+    shortcuts_footer: &'static str,
+}
+
+const EN_TYPING_HINTS: [KeyHint; 3] = [
+    KeyHint::new("ALT+T", "SPLIT"),
+    KeyHint::new("ALT+F", "FULL"),
+    KeyHint::new("ALT+Q", "CLOSE"),
+];
+const EN_STATUS_HINTS: [KeyHint; 5] = [
+    KeyHint::new("A/D", "PICK"),
+    KeyHint::new("ENTER", "OPEN"),
+    KeyHint::new("H", "THEME"),
+    KeyHint::new("+", "TEXT"),
+    KeyHint::new("P", "POWER"),
+];
+const EN_SEARCH_HINTS: [KeyHint; 3] = [
+    KeyHint::new("W/S", "PICK"),
+    KeyHint::new("ENTER", "RUN"),
+    KeyHint::new("ESC", "CLOSE"),
+];
+const EN_APP_NAV_HINTS: [KeyHint; 3] = [
+    KeyHint::new("F", "FULL"),
+    KeyHint::new("T", "SPLIT"),
+    KeyHint::new("Q", "CLOSE"),
+];
+const EN_RAIL_HINTS: [KeyHint; 3] = [
+    KeyHint::new("W/S", "PREVIEW"),
+    KeyHint::new("ENTER", "FOCUS"),
+    KeyHint::new("Q", "CLOSE"),
+];
+const EN_POWER_MODAL_HINTS: [KeyHint; 3] = [
+    KeyHint::new("W/S", "PICK"),
+    KeyHint::new("ENTER", "CONFIRM"),
+    KeyHint::new("ESC", "CANCEL"),
+];
+const EN_SHORTCUT_POPUP_HINTS: [KeyHint; 1] = [KeyHint::new("ESC / ALT+?", "CLOSE")];
+
+const EN_TYPING_SHEET: [KeyHint; 7] = [
+    KeyHint::new("ALT+SPACE", "INTENT SEARCH"),
+    KeyHint::new("ALT+S", "STATUS PILL"),
+    KeyHint::new("ALT+A", "APP / SPLIT FOCUS"),
+    KeyHint::new("ALT+R", "ACTIVE TASKS RAIL"),
+    KeyHint::new("ALT+T", "SPLIT VIEW"),
+    KeyHint::new("ALT+F", "FULLSCREEN"),
+    KeyHint::new("ALT+Q", "CLOSE TASK"),
+];
+const EN_STATUS_SHEET: [KeyHint; 6] = [
+    KeyHint::new("A / D", "PICK TRIGGER"),
+    KeyHint::new("ENTER", "ACTIVATE TRIGGER"),
+    KeyHint::new("H", "CYCLE THEME"),
+    KeyHint::new("+", "CYCLE TEXT SIZE"),
+    KeyHint::new("P", "POWER MENU"),
+    KeyHint::new("ESC", "RETURN TO APP"),
+];
+const EN_RAIL_SHEET: [KeyHint; 6] = [
+    KeyHint::new("W / S", "PREVIEW TASK"),
+    KeyHint::new("1 - 9", "JUMP TO TASK"),
+    KeyHint::new("ENTER", "FOCUS TASK"),
+    KeyHint::new("Q", "CLOSE PICKED TASK"),
+    KeyHint::new("TAB", "RETURN TO APP"),
+    KeyHint::new("ESC", "CANCEL PREVIEW"),
+];
+const EN_SEARCH_SHEET: [KeyHint; 4] = [
+    KeyHint::new("TYPE", "FILTER INTENTS"),
+    KeyHint::new("W / S", "PICK PROPOSAL"),
+    KeyHint::new("ENTER", "EXECUTE INTENT"),
+    KeyHint::new("ESC", "CLOSE SEARCH"),
+];
+
+const EN_HINTS: DesktopHintCatalog = DesktopHintCatalog {
+    region_tabs: [
+        KeyHint::new("ALT+S", "STATUS"),
+        KeyHint::new("ALT+SPACE", "SEARCH"),
+        KeyHint::new("ALT+A", "APP"),
+        KeyHint::new("ALT+R", "RAIL"),
+    ],
+    typing_hints: &EN_TYPING_HINTS,
+    status_hints: &EN_STATUS_HINTS,
+    search_hints: &EN_SEARCH_HINTS,
+    app_nav_hints: &EN_APP_NAV_HINTS,
+    rail_hints: &EN_RAIL_HINTS,
+    power_modal_hints: &EN_POWER_MODAL_HINTS,
+    shortcut_popup_hints: &EN_SHORTCUT_POPUP_HINTS,
+    typing_sheet: ShortcutSheet::new("DESKTOP", &EN_TYPING_SHEET),
+    status_sheet: ShortcutSheet::new("STATUS PILL", &EN_STATUS_SHEET),
+    search_sheet: ShortcutSheet::new("INTENT SEARCH", &EN_SEARCH_SHEET),
+    rail_sheet: ShortcutSheet::new("ACTIVE TASKS", &EN_RAIL_SHEET),
+};
+
+const EN_OVERLAY: OverlayText = OverlayText {
+    search_placeholder: "WHAT WOULD YOU LIKE TO DO?",
+    power_header_tag: "TRUSTED PATH",
+    power_header_title: "POWER & SESSION",
+    power_actions: ["LOG OUT", "RESTART", "SHUT DOWN", "CANCEL"],
+    power_footer: "[W/S] PICK [ENTER] OK [ESC]",
+    shortcuts_header: "SHORTCUTS",
+    shortcuts_footer: "[ESC / ALT+?] CLOSE",
+};
+
+const DE_TYPING_HINTS: [KeyHint; 3] = [
+    KeyHint::new("ALT+T", "TEILEN"),
+    KeyHint::new("ALT+F", "VOLLBILD"),
+    KeyHint::new("ALT+Q", "SCHLIESSEN"),
+];
+const DE_STATUS_HINTS: [KeyHint; 5] = [
+    KeyHint::new("A/D", "WÄHLEN"),
+    KeyHint::new("ENTER", "ÖFFNEN"),
+    KeyHint::new("H", "DESIGN"),
+    KeyHint::new("+", "TEXT"),
+    KeyHint::new("P", "ENERGIE"),
+];
+const DE_SEARCH_HINTS: [KeyHint; 3] = [
+    KeyHint::new("W/S", "WÄHLEN"),
+    KeyHint::new("ENTER", "STARTEN"),
+    KeyHint::new("ESC", "SCHLIESSEN"),
+];
+const DE_APP_NAV_HINTS: [KeyHint; 3] = [
+    KeyHint::new("F", "VOLLBILD"),
+    KeyHint::new("T", "TEILEN"),
+    KeyHint::new("Q", "SCHLIESSEN"),
+];
+const DE_RAIL_HINTS: [KeyHint; 3] = [
+    KeyHint::new("W/S", "VORSCHAU"),
+    KeyHint::new("ENTER", "FOKUS"),
+    KeyHint::new("Q", "SCHLIESSEN"),
+];
+const DE_POWER_MODAL_HINTS: [KeyHint; 3] = [
+    KeyHint::new("W/S", "WÄHLEN"),
+    KeyHint::new("ENTER", "BESTÄTIGEN"),
+    KeyHint::new("ESC", "ABBRECHEN"),
+];
+const DE_SHORTCUT_POPUP_HINTS: [KeyHint; 1] = [KeyHint::new("ESC / ALT+?", "SCHLIESSEN")];
+
+const DE_TYPING_SHEET: [KeyHint; 7] = [
+    KeyHint::new("ALT+SPACE", "INTENT-SUCHE"),
+    KeyHint::new("ALT+S", "STATUSLEISTE"),
+    KeyHint::new("ALT+A", "APP / SPLIT-FOKUS"),
+    KeyHint::new("ALT+R", "AKTIVE AUFGABEN"),
+    KeyHint::new("ALT+T", "GETEILTE ANSICHT"),
+    KeyHint::new("ALT+F", "VOLLBILD"),
+    KeyHint::new("ALT+Q", "AUFGABE SCHLIESSEN"),
+];
+const DE_STATUS_SHEET: [KeyHint; 6] = [
+    KeyHint::new("A / D", "AUSLÖSER WÄHLEN"),
+    KeyHint::new("ENTER", "AUSLÖSER ÖFFNEN"),
+    KeyHint::new("H", "DESIGN WECHSELN"),
+    KeyHint::new("+", "TEXTGRÖSSE"),
+    KeyHint::new("P", "ENERGIEMENÜ"),
+    KeyHint::new("ESC", "ZURÜCK ZUR APP"),
+];
+const DE_RAIL_SHEET: [KeyHint; 6] = [
+    KeyHint::new("W / S", "AUFGABE ANSEHEN"),
+    KeyHint::new("1 - 9", "DIREKT SPRINGEN"),
+    KeyHint::new("ENTER", "AUFGABE FOKUSSIEREN"),
+    KeyHint::new("Q", "AUFGABE SCHLIESSEN"),
+    KeyHint::new("TAB", "ZURÜCK ZUR APP"),
+    KeyHint::new("ESC", "VORSCHAU ABBRECHEN"),
+];
+const DE_SEARCH_SHEET: [KeyHint; 4] = [
+    KeyHint::new("TIPPEN", "INTENTS FILTERN"),
+    KeyHint::new("W / S", "VORSCHLAG WÄHLEN"),
+    KeyHint::new("ENTER", "AUSFÜHREN"),
+    KeyHint::new("ESC", "SUCHE SCHLIESSEN"),
+];
+
+const DE_HINTS: DesktopHintCatalog = DesktopHintCatalog {
+    region_tabs: [
+        KeyHint::new("ALT+S", "STATUS"),
+        KeyHint::new("ALT+SPACE", "SUCHE"),
+        KeyHint::new("ALT+A", "APP"),
+        KeyHint::new("ALT+R", "TASKS"),
+    ],
+    typing_hints: &DE_TYPING_HINTS,
+    status_hints: &DE_STATUS_HINTS,
+    search_hints: &DE_SEARCH_HINTS,
+    app_nav_hints: &DE_APP_NAV_HINTS,
+    rail_hints: &DE_RAIL_HINTS,
+    power_modal_hints: &DE_POWER_MODAL_HINTS,
+    shortcut_popup_hints: &DE_SHORTCUT_POPUP_HINTS,
+    typing_sheet: ShortcutSheet::new("DESKTOP", &DE_TYPING_SHEET),
+    status_sheet: ShortcutSheet::new("STATUSLEISTE", &DE_STATUS_SHEET),
+    search_sheet: ShortcutSheet::new("INTENT-SUCHE", &DE_SEARCH_SHEET),
+    rail_sheet: ShortcutSheet::new("AKTIVE AUFGABEN", &DE_RAIL_SHEET),
+};
+
+const DE_OVERLAY: OverlayText = OverlayText {
+    search_placeholder: "WAS MÖCHTEST DU TUN?",
+    power_header_tag: "TRUSTED PATH",
+    power_header_title: "ENERGIE & SITZUNG",
+    power_actions: ["ABMELDEN", "NEU STARTEN", "HERUNTERFAHREN", "ABBRECHEN"],
+    power_footer: "[W/S] WÄHLEN [ENTER] OK [ESC]",
+    shortcuts_header: "TASTENKÜRZEL",
+    shortcuts_footer: "[ESC / ALT+?] SCHLIESSEN",
+};
+
+/// Immutable desktop chrome localization value object injected into [`crate::scene::Chrome`].
+///
+/// Selected once at the language boundary via [`Self::for_language`] so rendering layers and hint
+/// decorators remain completely language-agnostic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DesktopStrings {
+    language: LanguageTag,
+    hints: &'static DesktopHintCatalog,
+    overlay: &'static OverlayText,
+}
+
+impl DesktopStrings {
+    const fn from_parts(
+        language: LanguageTag,
+        hints: &'static DesktopHintCatalog,
+        overlay: &'static OverlayText,
+    ) -> Self {
+        Self {
+            language,
+            hints,
+            overlay,
+        }
+    }
+
+    /// Deterministic English desktop strings.
+    #[must_use]
+    pub const fn english() -> Self {
+        Self::from_parts(LanguageTag::EN, &EN_HINTS, &EN_OVERLAY)
+    }
+
+    /// Built-in German desktop strings.
+    #[must_use]
+    pub const fn german() -> Self {
+        Self::from_parts(LanguageTag::DE, &DE_HINTS, &DE_OVERLAY)
+    }
+
+    /// Resolves `tag` through the open [`DefaultLocalized`] decorator chain (`exact → base → EN`).
+    #[must_use]
+    pub fn for_language(tag: LanguageTag) -> Self {
+        DefaultLocalized::new(
+            LanguageEntry::new(LanguageTag::DE, Self::german()),
+            Self::english(),
+        )
+        .resolve(tag)
+    }
+
+    /// Active canonical [`LanguageTag`].
+    #[must_use]
+    pub const fn language(self) -> LanguageTag {
+        self.language
+    }
+
+    /// Matching OS [`SystemLanguagePack`] for formatting Intent proposals.
+    #[must_use]
+    pub fn language_pack(self) -> SystemLanguagePack {
+        SystemLanguagePack::for_language(self.language)
+    }
+
+    /// Localized keycap & label for a desktop [`RegionTab`].
+    #[must_use]
+    pub const fn region_tab(self, tab: RegionTab) -> KeyHint {
+        match tab {
+            RegionTab::Status => self.hints.region_tabs[0],
+            RegionTab::Search => self.hints.region_tabs[1],
+            RegionTab::App => self.hints.region_tabs[2],
+            RegionTab::Rail => self.hints.region_tabs[3],
+        }
+    }
+
+    /// Localized bottom command-bar hints for a [`NavFocus`] region.
+    #[must_use]
+    pub const fn nav_hints(self, focus: NavFocus) -> &'static [KeyHint] {
+        match focus {
+            NavFocus::Typing => self.hints.typing_hints,
+            NavFocus::NavStatus => self.hints.status_hints,
+            NavFocus::NavSearch => self.hints.search_hints,
+            NavFocus::NavApp => self.hints.app_nav_hints,
+            NavFocus::NavTasks => self.hints.rail_hints,
+        }
+    }
+
+    /// Localized command-bar hints while Intent Search is open.
+    #[must_use]
+    pub const fn search_hints(self) -> &'static [KeyHint] {
+        self.hints.search_hints
+    }
+
+    /// Localized command-bar hints while the Trusted-Path Power modal is open.
+    #[must_use]
+    pub const fn power_modal_hints(self) -> &'static [KeyHint] {
+        self.hints.power_modal_hints
+    }
+
+    /// Localized command-bar hints while the `Alt+?` shortcut popup is open.
+    #[must_use]
+    pub const fn shortcut_popup_hints(self) -> &'static [KeyHint] {
+        self.hints.shortcut_popup_hints
+    }
+
+    /// Localized [`ShortcutSheet`] for a desktop [`NavFocus`] region.
+    #[must_use]
+    pub const fn shortcut_sheet(self, focus: NavFocus) -> ShortcutSheet {
+        match focus {
+            NavFocus::Typing | NavFocus::NavApp => self.hints.typing_sheet,
+            NavFocus::NavStatus => self.hints.status_sheet,
+            NavFocus::NavSearch => self.hints.search_sheet,
+            NavFocus::NavTasks => self.hints.rail_sheet,
+        }
+    }
+
+    /// Placeholder text rendered inside an empty Central Intent Search prompt.
+    #[must_use]
+    pub const fn search_placeholder(self) -> &'static str {
+        self.overlay.search_placeholder
+    }
+
+    /// Upper badge line rendered in the Trusted-Path Power modal header.
+    #[must_use]
+    pub const fn power_header_tag(self) -> &'static str {
+        self.overlay.power_header_tag
+    }
+
+    /// Main heading rendered in the Trusted-Path Power modal header.
+    #[must_use]
+    pub const fn power_header_title(self) -> &'static str {
+        self.overlay.power_header_title
+    }
+
+    /// Localized label for one [`PowerAction`] option row.
+    #[must_use]
+    pub const fn power_action_label(self, action: PowerAction) -> &'static str {
+        match action {
+            PowerAction::LogOut => self.overlay.power_actions[0],
+            PowerAction::Restart => self.overlay.power_actions[1],
+            PowerAction::ShutDown => self.overlay.power_actions[2],
+            PowerAction::Cancel => self.overlay.power_actions[3],
+        }
+    }
+
+    /// Footer legend rendered at the bottom of the Power modal.
+    #[must_use]
+    pub const fn power_footer(self) -> &'static str {
+        self.overlay.power_footer
+    }
+
+    /// Heading rendered in the `Alt+?` shortcut popup title band.
+    #[must_use]
+    pub const fn shortcuts_header(self) -> &'static str {
+        self.overlay.shortcuts_header
+    }
+
+    /// Footer legend rendered at the bottom of the `Alt+?` shortcut popup.
+    #[must_use]
+    pub const fn shortcuts_footer(self) -> &'static str {
+        self.overlay.shortcuts_footer
+    }
+}
+
+impl Default for DesktopStrings {
+    fn default() -> Self {
+        Self::english()
+    }
+}

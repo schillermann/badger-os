@@ -7,7 +7,7 @@ use badger_compositor::{TextLineStyle, UiFault, UiNode, UiTree, UiTreeSource, MA
 
 use crate::buffer::{Selection, TextBuffer};
 use crate::diagnostics::{BracketDiagnostics, Diagnostic, DiagnosticSource, NullDiagnostics};
-use crate::mode::{DocumentKind, EditorMode, ZoomLevel};
+use crate::mode::{DocumentKind, EditorMode, EditorStrings, ZoomLevel};
 use crate::session::EditorSession;
 use crate::structure::{ClampedLens, CodeLens, ProseLens, StructureLens};
 
@@ -67,7 +67,7 @@ impl<L: StructureLens, D: DiagnosticSource, const DOC_CAP: usize, const HIST_CAP
         }
 
         if emitted == 0 {
-            tree = tree.with(0, UiNode::text("(empty)")?)?;
+            tree = tree.with(0, UiNode::text(self.session.strings().empty_placeholder())?)?;
         }
         Ok(tree)
     }
@@ -99,20 +99,17 @@ impl DocumentStats {
         }
     }
 
-    /// Formats data-centric header metadata directly into `out` (tell, don't ask).
-    pub fn write_header_meta(self, zoom: ZoomLevel, out: &mut impl fmt::Write) {
-        let line_unit = if self.line_count == 1 {
-            "line"
-        } else {
-            "lines"
-        };
+    /// Formats localized data-centric header metadata directly into `out` (tell, don't ask).
+    pub fn write_header_meta_in(
+        self,
+        zoom: ZoomLevel,
+        strings: EditorStrings,
+        out: &mut impl fmt::Write,
+    ) {
+        let line_unit = strings.line_unit(self.line_count);
         match self.doc_kind {
             DocumentKind::Prose => {
-                let word_unit = if self.word_count == 1 {
-                    "word"
-                } else {
-                    "words"
-                };
+                let word_unit = strings.word_unit(self.word_count);
                 let _ = write!(
                     out,
                     "{} {} | {} {}",
@@ -124,11 +121,16 @@ impl DocumentStats {
             }
         }
         if self.diag_count > 0 {
-            let _ = write!(out, " | {} err", self.diag_count);
+            let _ = write!(out, " | {} {}", self.diag_count, strings.err_label());
         }
-        if let Some(zoom_label) = zoom.label() {
+        if let Some(zoom_label) = zoom.label_in(strings) {
             let _ = write!(out, " | {zoom_label}");
         }
+    }
+
+    /// Formats data-centric header metadata directly into `out` (English default).
+    pub fn write_header_meta(self, zoom: ZoomLevel, out: &mut impl fmt::Write) {
+        self.write_header_meta_in(zoom, EditorStrings::english(), out);
     }
 }
 
@@ -139,10 +141,29 @@ pub struct HudState {
     stats: DocumentStats,
     hints: &'static [badger_compositor::KeyHint],
     active_diag: Option<Diagnostic>,
+    strings: EditorStrings,
 }
 
 impl HudState {
-    /// Code-free primary constructor.
+    /// Code-free primary constructor binding localized `strings`.
+    #[must_use]
+    pub const fn with_strings(
+        zoom: ZoomLevel,
+        stats: DocumentStats,
+        hints: &'static [badger_compositor::KeyHint],
+        active_diag: Option<Diagnostic>,
+        strings: EditorStrings,
+    ) -> Self {
+        Self {
+            zoom,
+            stats,
+            hints,
+            active_diag,
+            strings,
+        }
+    }
+
+    /// Secondary constructor using the English default strings.
     #[must_use]
     pub const fn new(
         zoom: ZoomLevel,
@@ -150,12 +171,7 @@ impl HudState {
         hints: &'static [badger_compositor::KeyHint],
         active_diag: Option<Diagnostic>,
     ) -> Self {
-        Self {
-            zoom,
-            stats,
-            hints,
-            active_diag,
-        }
+        Self::with_strings(zoom, stats, hints, active_diag, EditorStrings::english())
     }
 
     /// Progressive-disclosure shortcut hints for the desktop bottom command bar.
@@ -186,7 +202,9 @@ impl<U: UiTreeSource> UiTreeSource for ModeHudUi<U> {
     fn ui_tree(&mut self) -> Result<UiTree, UiFault> {
         let mut tree = self.origin.ui_tree()?;
         let mut meta = BoundedLine::empty();
-        self.hud.stats.write_header_meta(self.hud.zoom, &mut meta);
+        self.hud
+            .stats
+            .write_header_meta_in(self.hud.zoom, self.hud.strings, &mut meta);
         tree = tree.with(0, UiNode::header_meta(meta.as_str())?)?;
 
         if let Some(diag) = self.hud.active_diag {

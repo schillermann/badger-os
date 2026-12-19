@@ -17,6 +17,7 @@
 use core::fmt;
 use core::sync::atomic::{fence, Ordering};
 
+use badger_abi::{DefaultLocalized, LanguageEntry, LanguageTag};
 use badger_compositor::InputEvent;
 use badger_dma::{CacheCoherency, DmaAddress, DmaDirection};
 use badger_virtio::{
@@ -90,8 +91,12 @@ pub mod evdev {
     pub const KEY_L: u16 = 38;
     pub const KEY_SEMICOLON: u16 = 39;
     pub const KEY_APOSTROPHE: u16 = 40;
+    /// Grave / circumflex key (`KEY_GRAVE`).
+    pub const KEY_GRAVE: u16 = 41;
     /// Left Shift.
     pub const KEY_LEFTSHIFT: u16 = 42;
+    /// Backslash / ISO hash key (`KEY_BACKSLASH`).
+    pub const KEY_BACKSLASH: u16 = 43;
     /// Bottom QWERTY row.
     pub const KEY_Z: u16 = 44;
     pub const KEY_X: u16 = 45;
@@ -111,6 +116,8 @@ pub mod evdev {
     pub const KEY_SPACE: u16 = 57;
     /// `KEY_CAPSLOCK` — Badger OS uniform 1× Navigation Mode toggle.
     pub const KEY_CAPSLOCK: u16 = 58;
+    /// ISO 102nd key next to Left Shift (`<` / `>` / `|` on DE-QWERTZ).
+    pub const KEY_102ND: u16 = 86;
     /// Right Control.
     pub const KEY_RIGHTCTRL: u16 = 97;
     /// Right Alt.
@@ -305,6 +312,19 @@ pub trait ResizableInput {
 impl<S: ResizableInput + ?Sized> ResizableInput for &mut S {
     fn resize(&mut self, bounds: PointerBounds) {
         (**self).resize(bounds);
+    }
+}
+
+/// Minimal 1-method contract switching keyboard layout language through composable
+/// [`InputSource`] decorators after a live OS language change.
+pub trait LocalizedInput {
+    /// Selects the active keyboard layout for `language`.
+    fn set_language(&mut self, language: LanguageTag);
+}
+
+impl<S: LocalizedInput + ?Sized> LocalizedInput for &mut S {
+    fn set_language(&mut self, language: LanguageTag) {
+        (**self).set_language(language);
     }
 }
 
@@ -628,10 +648,30 @@ impl<R: RawEventSource> RawEventSource for NoToggleRepeatRawSource<R> {
     }
 }
 
+/// Immutable modifier layer selector for [`Keymap::decode_layer`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum KeyLayer {
+    /// Unshifted base level.
+    Base,
+    /// Shifted level (`LeftShift` or `RightShift`).
+    Shift,
+    /// Third-level alternate graphic (`RightAlt` / `AltGr`).
+    AltGr,
+}
+
 /// Polymorphic keymap contract translating Linux evdev keycodes into printable characters.
 pub trait Keymap {
     /// Decodes `code` under `shifted` modifier state into a character, or `None` for non-printable keys.
     fn decode(&self, code: u16, shifted: bool) -> Option<char>;
+
+    /// Decodes `code` under a semantic [`KeyLayer`] (`Base`, `Shift`, or `AltGr`).
+    fn decode_layer(&self, code: u16, layer: KeyLayer) -> Option<char> {
+        match layer {
+            KeyLayer::Base => self.decode(code, false),
+            KeyLayer::Shift => self.decode(code, true),
+            KeyLayer::AltGr => None,
+        }
+    }
 }
 
 /// Standard US-QWERTY [`Keymap`] supporting Badger OS's `WASD` + `1–9` and intent typing.
@@ -684,6 +724,8 @@ impl Keymap for UsQwertyKeymap {
             evdev::KEY_L => ('l', 'L'),
             evdev::KEY_SEMICOLON => (';', ':'),
             evdev::KEY_APOSTROPHE => ('\'', '"'),
+            evdev::KEY_GRAVE => ('`', '~'),
+            evdev::KEY_BACKSLASH => ('\\', '|'),
             evdev::KEY_Z => ('z', 'Z'),
             evdev::KEY_X => ('x', 'X'),
             evdev::KEY_C => ('c', 'C'),
@@ -698,6 +740,219 @@ impl Keymap for UsQwertyKeymap {
             _ => return None,
         };
         Some(if shifted { pair.1 } else { pair.0 })
+    }
+}
+
+/// Composable [`Keymap`] decorator adding a third-level `AltGr` (`RightAlt`) character table
+/// atop any base 2-layer [`Keymap`] (reusable across DE-QWERTZ, FR-AZERTY, ES, IT, etc.).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AltGrKeymap<K> {
+    origin: K,
+    table: &'static [(u16, char)],
+}
+
+impl<K> AltGrKeymap<K> {
+    /// Code-free primary constructor decorating `origin` with a static `(evdev_code, char)` table.
+    #[must_use]
+    pub const fn new(origin: K, table: &'static [(u16, char)]) -> Self {
+        Self { origin, table }
+    }
+}
+
+impl<K: Keymap> Keymap for AltGrKeymap<K> {
+    fn decode(&self, code: u16, shifted: bool) -> Option<char> {
+        self.origin.decode(code, shifted)
+    }
+
+    fn decode_layer(&self, code: u16, layer: KeyLayer) -> Option<char> {
+        match layer {
+            KeyLayer::AltGr => self
+                .table
+                .iter()
+                .find_map(|&(k, ch)| (k == code).then_some(ch))
+                .or_else(|| self.origin.decode_layer(code, layer)),
+            KeyLayer::Base | KeyLayer::Shift => self.origin.decode_layer(code, layer),
+        }
+    }
+}
+
+const DE_ALTGR_TABLE: &[(u16, char)] = &[
+    (evdev::KEY_Q, '@'),
+    (evdev::KEY_E, '€'),
+    (evdev::KEY_M, 'µ'),
+    (evdev::KEY_2, '²'),
+    (evdev::KEY_3, '³'),
+    (evdev::KEY_7, '{'),
+    (evdev::KEY_8, '['),
+    (evdev::KEY_9, ']'),
+    (evdev::KEY_0, '}'),
+    (evdev::KEY_MINUS, '\\'),
+    (evdev::KEY_RIGHTBRACE, '~'),
+    (evdev::KEY_102ND, '|'),
+];
+
+/// Base 2-layer DIN 2137 DE-QWERTZ keymap (Base + Shift) decorated by [`AltGrKeymap`] inside
+/// [`DeQwertzKeymap`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DeQwertzBase;
+
+impl DeQwertzBase {
+    const fn new() -> Self {
+        Self
+    }
+}
+
+impl Keymap for DeQwertzBase {
+    fn decode(&self, code: u16, shifted: bool) -> Option<char> {
+        let pair = match code {
+            evdev::KEY_GRAVE => ('^', '°'),
+            evdev::KEY_1 => ('1', '!'),
+            evdev::KEY_2 => ('2', '"'),
+            evdev::KEY_3 => ('3', '§'),
+            evdev::KEY_4 => ('4', '$'),
+            evdev::KEY_5 => ('5', '%'),
+            evdev::KEY_6 => ('6', '&'),
+            evdev::KEY_7 => ('7', '/'),
+            evdev::KEY_8 => ('8', '('),
+            evdev::KEY_9 => ('9', ')'),
+            evdev::KEY_0 => ('0', '='),
+            evdev::KEY_MINUS => ('ß', '?'),
+            evdev::KEY_EQUAL => ('´', '`'),
+            evdev::KEY_Q => ('q', 'Q'),
+            evdev::KEY_W => ('w', 'W'),
+            evdev::KEY_E => ('e', 'E'),
+            evdev::KEY_R => ('r', 'R'),
+            evdev::KEY_T => ('t', 'T'),
+            evdev::KEY_Y => ('z', 'Z'),
+            evdev::KEY_U => ('u', 'U'),
+            evdev::KEY_I => ('i', 'I'),
+            evdev::KEY_O => ('o', 'O'),
+            evdev::KEY_P => ('p', 'P'),
+            evdev::KEY_LEFTBRACE => ('ü', 'Ü'),
+            evdev::KEY_RIGHTBRACE => ('+', '*'),
+            evdev::KEY_A => ('a', 'A'),
+            evdev::KEY_S => ('s', 'S'),
+            evdev::KEY_D => ('d', 'D'),
+            evdev::KEY_F => ('f', 'F'),
+            evdev::KEY_G => ('g', 'G'),
+            evdev::KEY_H => ('h', 'H'),
+            evdev::KEY_J => ('j', 'J'),
+            evdev::KEY_K => ('k', 'K'),
+            evdev::KEY_L => ('l', 'L'),
+            evdev::KEY_SEMICOLON => ('ö', 'Ö'),
+            evdev::KEY_APOSTROPHE => ('ä', 'Ä'),
+            evdev::KEY_BACKSLASH => ('#', '\''),
+            evdev::KEY_102ND => ('<', '>'),
+            evdev::KEY_Z => ('y', 'Y'),
+            evdev::KEY_X => ('x', 'X'),
+            evdev::KEY_C => ('c', 'C'),
+            evdev::KEY_V => ('v', 'V'),
+            evdev::KEY_B => ('b', 'B'),
+            evdev::KEY_N => ('n', 'N'),
+            evdev::KEY_M => ('m', 'M'),
+            evdev::KEY_COMMA => (',', ';'),
+            evdev::KEY_DOT => ('.', ':'),
+            evdev::KEY_SLASH => ('-', '_'),
+            evdev::KEY_SPACE => (' ', ' '),
+            _ => return None,
+        };
+        Some(if shifted { pair.1 } else { pair.0 })
+    }
+}
+
+/// German DIN 2137 DE-QWERTZ [`Keymap`] facade composing [`AltGrKeymap`] over [`DeQwertzBase`]
+/// (`y`/`z` swapped, `ä ö ü ß`, German Shift punctuation, and `AltGr` `@ € { [ ] } \ ~ | ² ³ µ`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeQwertzKeymap {
+    inner: AltGrKeymap<DeQwertzBase>,
+}
+
+impl DeQwertzKeymap {
+    /// Code-free primary constructor assembling the DE-QWERTZ + `AltGr` decorator stack.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            inner: AltGrKeymap::new(DeQwertzBase::new(), DE_ALTGR_TABLE),
+        }
+    }
+}
+
+impl Default for DeQwertzKeymap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Keymap for DeQwertzKeymap {
+    fn decode(&self, code: u16, shifted: bool) -> Option<char> {
+        self.inner.decode(code, shifted)
+    }
+
+    fn decode_layer(&self, code: u16, layer: KeyLayer) -> Option<char> {
+        self.inner.decode_layer(code, layer)
+    }
+}
+
+/// Single OS keymap boundary resolving an open BCP-47 [`LanguageTag`] into [`UsQwertyKeymap`] or
+/// [`DeQwertzKeymap`] via the open [`DefaultLocalized`] decorator chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalizedKeymap {
+    UsQwerty(UsQwertyKeymap),
+    DeQwertz(DeQwertzKeymap),
+}
+
+impl LocalizedKeymap {
+    /// Deterministic English US-QWERTY default layout.
+    #[must_use]
+    pub const fn us_qwerty() -> Self {
+        Self::UsQwerty(UsQwertyKeymap::new())
+    }
+
+    /// German DE-QWERTZ layout.
+    #[must_use]
+    pub const fn de_qwertz() -> Self {
+        Self::DeQwertz(DeQwertzKeymap::new())
+    }
+
+    /// Resolves `language` through the open [`DefaultLocalized`] decorator chain (`exact → base → EN`).
+    #[must_use]
+    pub fn for_language(language: LanguageTag) -> Self {
+        DefaultLocalized::new(
+            LanguageEntry::new(LanguageTag::DE, Self::de_qwertz()),
+            Self::us_qwerty(),
+        )
+        .resolve(language)
+    }
+
+    /// Active canonical [`LanguageTag`] corresponding to this layout.
+    #[must_use]
+    pub const fn language(self) -> LanguageTag {
+        match self {
+            Self::UsQwerty(_) => LanguageTag::EN,
+            Self::DeQwertz(_) => LanguageTag::DE,
+        }
+    }
+}
+
+impl Default for LocalizedKeymap {
+    fn default() -> Self {
+        Self::us_qwerty()
+    }
+}
+
+impl Keymap for LocalizedKeymap {
+    fn decode(&self, code: u16, shifted: bool) -> Option<char> {
+        match self {
+            Self::UsQwerty(map) => map.decode(code, shifted),
+            Self::DeQwertz(map) => map.decode(code, shifted),
+        }
+    }
+
+    fn decode_layer(&self, code: u16, layer: KeyLayer) -> Option<char> {
+        match self {
+            Self::UsQwerty(map) => map.decode_layer(code, layer),
+            Self::DeQwertz(map) => map.decode_layer(code, layer),
+        }
     }
 }
 
@@ -801,6 +1056,10 @@ impl ModifierKeys {
 
     const fn alt_active(self) -> bool {
         self.alt.is_active()
+    }
+
+    const fn alt_gr_active(self) -> bool {
+        self.alt.right && !self.alt.left
     }
 }
 
@@ -939,6 +1198,15 @@ impl<R, K: Keymap> EvdevInputSource<R, K> {
             other if self.modifiers.ctrl_active() => {
                 self.keymap.decode(other, false).map(InputEvent::CtrlChar)
             }
+            other if self.modifiers.alt_gr_active() => self
+                .keymap
+                .decode_layer(other, KeyLayer::AltGr)
+                .map(InputEvent::KeyChar)
+                .or_else(|| {
+                    self.keymap
+                        .decode(other, self.modifiers.shift_active())
+                        .map(InputEvent::AltChar)
+                }),
             other if self.modifiers.alt_active() => self
                 .keymap
                 .decode(other, self.modifiers.shift_active())
@@ -954,6 +1222,12 @@ impl<R, K: Keymap> EvdevInputSource<R, K> {
 impl<R, K> ResizableInput for EvdevInputSource<R, K> {
     fn resize(&mut self, bounds: PointerBounds) {
         self.cursor.resize(bounds);
+    }
+}
+
+impl<R> LocalizedInput for EvdevInputSource<R, LocalizedKeymap> {
+    fn set_language(&mut self, language: LanguageTag) {
+        self.keymap = LocalizedKeymap::for_language(language);
     }
 }
 
@@ -1019,6 +1293,12 @@ impl<S: ResizableInput> ResizableInput for CountedInputSource<S> {
     }
 }
 
+impl<S: LocalizedInput> LocalizedInput for CountedInputSource<S> {
+    fn set_language(&mut self, language: LanguageTag) {
+        self.origin.set_language(language);
+    }
+}
+
 impl<S: InputSource> InputSource for CountedInputSource<S> {
     fn poll_event(&mut self) -> Result<Option<InputEvent>, InputFault> {
         let Some(event) = self.origin.poll_event()? else {
@@ -1067,6 +1347,12 @@ impl<S, L> AuditedInputSource<S, L> {
 impl<S: ResizableInput, L> ResizableInput for AuditedInputSource<S, L> {
     fn resize(&mut self, bounds: PointerBounds) {
         self.origin.resize(bounds);
+    }
+}
+
+impl<S: LocalizedInput, L> LocalizedInput for AuditedInputSource<S, L> {
+    fn set_language(&mut self, language: LanguageTag) {
+        self.origin.set_language(language);
     }
 }
 
@@ -1352,6 +1638,67 @@ mod tests {
 
         let mut source = EvdevInputSource::new(raw, PointerBounds::new(640, 480));
         assert_eq!(source.poll_event(), Ok(Some(InputEvent::AltChar('?'))));
+        assert_eq!(source.poll_event(), Ok(None));
+    }
+
+    #[test]
+    fn de_qwertz_keymap_decodes_yz_swap_umlauts_altgr_and_live_language_switch() {
+        let mut raw = FakeRawEventSource::<24>::new();
+        // Initial EN (US-QWERTY): KEY_Y -> 'y', KEY_Z -> 'z', KEY_SEMICOLON -> ';'
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_Y)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_Z)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_SEMICOLON)));
+        // After switching to DE-QWERTZ:
+        // KEY_Y -> 'z', KEY_Z -> 'y', KEY_APOSTROPHE -> 'ä', KEY_SEMICOLON -> 'ö',
+        // KEY_LEFTBRACE -> 'ü', KEY_MINUS -> 'ß', Shift+KEY_MINUS -> '?'
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_Y)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_Z)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_APOSTROPHE)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_SEMICOLON)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_LEFTBRACE)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_MINUS)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_LEFTSHIFT)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_MINUS)));
+        assert!(raw.push(RawInputEvent::key_release(evdev::KEY_LEFTSHIFT)));
+        // AltGr (RightAlt): Q -> '@', 7 -> '{', E -> '€', 102ND -> '|'
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_RIGHTALT)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_Q)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_7)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_E)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_102ND)));
+        assert!(raw.push(RawInputEvent::key_release(evdev::KEY_RIGHTALT)));
+        // Switch back to EN: KEY_Y -> 'y' again
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_Y)));
+
+        let mut source = AuditedInputSource::new(
+            CountedInputSource::new(EvdevInputSource::with_keymap(
+                raw,
+                LocalizedKeymap::us_qwerty(),
+                PointerBounds::new(640, 480),
+            )),
+            RingInputLog::<8>::new(),
+        );
+
+        assert_eq!(source.poll_event(), Ok(Some(InputEvent::KeyChar('y'))));
+        assert_eq!(source.poll_event(), Ok(Some(InputEvent::KeyChar('z'))));
+        assert_eq!(source.poll_event(), Ok(Some(InputEvent::KeyChar(';'))));
+
+        // Live switch via LocalizedInput through Audited + Counted decorator stack!
+        source.set_language(LanguageTag::DE_DE);
+        assert_eq!(source.poll_event(), Ok(Some(InputEvent::KeyChar('z'))));
+        assert_eq!(source.poll_event(), Ok(Some(InputEvent::KeyChar('y'))));
+        assert_eq!(source.poll_event(), Ok(Some(InputEvent::KeyChar('ä'))));
+        assert_eq!(source.poll_event(), Ok(Some(InputEvent::KeyChar('ö'))));
+        assert_eq!(source.poll_event(), Ok(Some(InputEvent::KeyChar('ü'))));
+        assert_eq!(source.poll_event(), Ok(Some(InputEvent::KeyChar('ß'))));
+        assert_eq!(source.poll_event(), Ok(Some(InputEvent::KeyChar('?'))));
+        assert_eq!(source.poll_event(), Ok(Some(InputEvent::KeyChar('@'))));
+        assert_eq!(source.poll_event(), Ok(Some(InputEvent::KeyChar('{'))));
+        assert_eq!(source.poll_event(), Ok(Some(InputEvent::KeyChar('€'))));
+        assert_eq!(source.poll_event(), Ok(Some(InputEvent::KeyChar('|'))));
+
+        source.set_language(LanguageTag::EN);
+        assert_eq!(source.poll_event(), Ok(Some(InputEvent::KeyChar('y'))));
         assert_eq!(source.poll_event(), Ok(None));
     }
 }

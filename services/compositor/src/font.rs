@@ -414,11 +414,14 @@ impl Font for FakeFont {
     }
 }
 
-type DefaultGlyphStack =
-    FallbackGlyph<LatinExtrasGlyphs<PunctuationGlyphs<LowercaseAsciiGlyphs<UppercaseAsciiGlyphs>>>>;
+type DefaultGlyphStack = FallbackGlyph<
+    Latin1GlyphMap<
+        LatinExtrasGlyphs<PunctuationGlyphs<LowercaseAsciiGlyphs<UppercaseAsciiGlyphs>>>,
+    >,
+>;
 
 /// Facade envelope composing Badger OS's complete default [`Font`] decorator stack
-/// (`ScaledFont<BitmapFont<FallbackGlyph<LatinExtrasGlyphs<PunctuationGlyphs<LowercaseAsciiGlyphs<UppercaseAsciiGlyphs>>>>>>`).
+/// (`ScaledFont<BitmapFont<FallbackGlyph<Latin1GlyphMap<LatinExtrasGlyphs<PunctuationGlyphs<LowercaseAsciiGlyphs<UppercaseAsciiGlyphs>>>>>>>`).
 #[derive(Clone, Copy, Debug)]
 pub struct SystemFont {
     inner: ScaledFont<BitmapFont<DefaultGlyphStack>>,
@@ -431,8 +434,8 @@ impl SystemFont {
         Self {
             inner: ScaledFont::new(
                 BitmapFont::new(FallbackGlyph::new(
-                    LatinExtrasGlyphs::new(PunctuationGlyphs::new(LowercaseAsciiGlyphs::new(
-                        UppercaseAsciiGlyphs::new(),
+                    Latin1GlyphMap::new(LatinExtrasGlyphs::new(PunctuationGlyphs::new(
+                        LowercaseAsciiGlyphs::new(UppercaseAsciiGlyphs::new()),
                     ))),
                     '?',
                 )),
@@ -1157,6 +1160,63 @@ impl<G: GlyphMap> GlyphMap for LatinExtrasGlyphs<G> {
     }
 }
 
+/// [`GlyphMap`] decorator adding Western European Latin-1 accented characters (`é`, `è`, `ê`,
+/// `ë`, `à`, `â`, `ç`, `ñ`, `ó`, `ò`, `ô`, `ú`, `ù`, `û`, `î`, `ï`, `É`, `È`, `À`, `Ç`, `Ñ`) and
+/// European keyboard symbols (`§`, `°`, `²`, `³`, `€`, `µ`, `´`) atop `origin`.
+#[derive(Clone, Copy, Debug)]
+pub struct Latin1GlyphMap<G> {
+    origin: G,
+}
+
+impl<G> Latin1GlyphMap<G> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: G) -> Self {
+        Self { origin }
+    }
+}
+
+impl<G: GlyphMap> GlyphMap for Latin1GlyphMap<G> {
+    fn line_height(&self) -> u32 {
+        self.origin.line_height()
+    }
+
+    fn glyph(&self, ch: char) -> Option<BitmapGlyph> {
+        let rows = match ch {
+            'é' => [0x02, 0x04, 0x0E, 0x11, 0x1F, 0x10, 0x0E, 0x00, 0x00],
+            'è' => [0x08, 0x04, 0x0E, 0x11, 0x1F, 0x10, 0x0E, 0x00, 0x00],
+            'ê' => [0x04, 0x0A, 0x0E, 0x11, 0x1F, 0x10, 0x0E, 0x00, 0x00],
+            'ë' => [0x0A, 0x00, 0x0E, 0x11, 0x1F, 0x10, 0x0E, 0x00, 0x00],
+            'à' => [0x08, 0x04, 0x0E, 0x01, 0x0F, 0x11, 0x0F, 0x00, 0x00],
+            'â' => [0x04, 0x0A, 0x0E, 0x01, 0x0F, 0x11, 0x0F, 0x00, 0x00],
+            'ç' => [0x00, 0x00, 0x0E, 0x10, 0x10, 0x11, 0x0E, 0x04, 0x08],
+            'ñ' => [0x0D, 0x12, 0x1E, 0x11, 0x11, 0x11, 0x11, 0x00, 0x00],
+            'ó' => [0x02, 0x04, 0x0E, 0x11, 0x11, 0x11, 0x0E, 0x00, 0x00],
+            'ò' => [0x08, 0x04, 0x0E, 0x11, 0x11, 0x11, 0x0E, 0x00, 0x00],
+            'ô' => [0x04, 0x0A, 0x0E, 0x11, 0x11, 0x11, 0x0E, 0x00, 0x00],
+            'ú' => [0x02, 0x04, 0x11, 0x11, 0x11, 0x11, 0x0F, 0x00, 0x00],
+            'ù' => [0x08, 0x04, 0x11, 0x11, 0x11, 0x11, 0x0F, 0x00, 0x00],
+            'û' => [0x04, 0x0A, 0x11, 0x11, 0x11, 0x11, 0x0F, 0x00, 0x00],
+            'î' => [0x04, 0x0A, 0x0C, 0x04, 0x04, 0x04, 0x0E, 0x00, 0x00],
+            'ï' => [0x0A, 0x00, 0x0C, 0x04, 0x04, 0x04, 0x0E, 0x00, 0x00],
+            'É' => [0x02, 0x04, 0x1F, 0x10, 0x1E, 0x10, 0x1F, 0x00, 0x00],
+            'È' => [0x08, 0x04, 0x1F, 0x10, 0x1E, 0x10, 0x1F, 0x00, 0x00],
+            'À' => [0x08, 0x04, 0x0E, 0x11, 0x1F, 0x11, 0x11, 0x00, 0x00],
+            'Ç' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E, 0x04, 0x08],
+            'Ñ' => [0x0D, 0x12, 0x11, 0x19, 0x15, 0x13, 0x11, 0x00, 0x00],
+            '§' => [0x0E, 0x10, 0x0E, 0x11, 0x0E, 0x01, 0x0E, 0x00, 0x00],
+            '°' => [0x06, 0x09, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+            '²' => [0x0C, 0x02, 0x04, 0x0E, 0x00, 0x00, 0x00, 0x00, 0x00],
+            '³' => [0x0C, 0x02, 0x06, 0x02, 0x0C, 0x00, 0x00, 0x00, 0x00],
+            '€' => [0x06, 0x09, 0x1E, 0x08, 0x1E, 0x09, 0x06, 0x00, 0x00],
+            'µ' => [0x00, 0x00, 0x11, 0x11, 0x11, 0x19, 0x16, 0x10, 0x10],
+            '´' => [0x02, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+            _ => return self.origin.glyph(ch),
+        };
+        Some(BitmapGlyph::from_5x9(rows))
+    }
+}
+
 /// [`GlyphMap`] decorator substituting `fallback` whenever `origin` does not map a scalar.
 #[derive(Clone, Copy, Debug)]
 pub struct FallbackGlyph<G> {
@@ -1388,5 +1448,25 @@ mod tests {
         assert_eq!(clamped.height(), MAX_GLYPH_ROWS as u32);
         assert!(clamped.is_lit(7, (MAX_GLYPH_ROWS - 1) as u32));
         assert!(!clamped.is_lit(8, 0));
+    }
+
+    #[test]
+    fn latin1_glyph_map_decorator_supplies_western_european_accents_and_symbols() {
+        let base = LowercaseAsciiGlyphs::new(UppercaseAsciiGlyphs::new());
+        assert!(base.glyph('é').is_none());
+        assert!(base.glyph('ç').is_none());
+        assert!(base.glyph('€').is_none());
+
+        let latin1 = Latin1GlyphMap::new(base);
+        for ch in ['é', 'è', 'ç', 'ñ', 'à', 'É', 'Ç', 'Ñ', '§', '°', '€', 'µ'] {
+            assert!(
+                latin1.glyph(ch).is_some(),
+                "Latin1GlyphMap must supply glyph for '{ch}'"
+            );
+        }
+        assert_ne!(latin1.glyph('é'), latin1.glyph('è'));
+        assert_ne!(latin1.glyph('é'), latin1.glyph('e'));
+        // Delegates unknown ASCII to origin cleanly.
+        assert_eq!(latin1.glyph('a'), base.glyph('a'));
     }
 }

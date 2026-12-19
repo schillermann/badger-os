@@ -94,7 +94,7 @@ pub enum DesktopCommand {
     /// Open or focus the replaceable System Settings app (`TaskKind::Settings`).
     OpenSettings,
     /// Move the active selection inside the System Settings card (`W`/`S` or `ArrowUp`/`ArrowDown`).
-    StepSettings,
+    StepSettings(VerticalDirection),
     /// Toggle/cycle the currently selected System Settings entry (`Enter` or `A`/`D`/`ArrowLeft`/`ArrowRight`).
     ToggleSelectedSetting,
     /// Cycle the visual color theme (`Calm Light -> Calm Dark -> High Contrast`).
@@ -439,10 +439,11 @@ impl<C: DesktopControls> DesktopControls for SettingsControls<C> {
     fn command(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
         if self.active && matches!(focus, NavFocus::NavApp | NavFocus::Typing) {
             match event {
-                InputEvent::ArrowUp
-                | InputEvent::ArrowDown
-                | InputEvent::KeyChar('w' | 'W' | 's' | 'S') => {
-                    return Some(DesktopCommand::StepSettings);
+                InputEvent::ArrowUp | InputEvent::KeyChar('w' | 'W') => {
+                    return Some(DesktopCommand::StepSettings(VerticalDirection::Up));
+                }
+                InputEvent::ArrowDown | InputEvent::KeyChar('s' | 'S') => {
+                    return Some(DesktopCommand::StepSettings(VerticalDirection::Down));
                 }
                 InputEvent::Enter
                 | InputEvent::ArrowLeft

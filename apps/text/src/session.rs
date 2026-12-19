@@ -1,6 +1,7 @@
 //! Live [`EditorSession`] state machine composing a [`TextBuffer`], immutable [`ViewState`],
 //! [`StructureLens`], [`DiagnosticSource`], [`RingHistory`], and value-object [`Clipboard`].
 
+use badger_compositor::LanguageTag;
 use badger_storage::ContentHash;
 
 use crate::buffer::{
@@ -10,8 +11,8 @@ use crate::buffer::{
 use crate::diagnostics::{DiagnosticList, DiagnosticSource};
 use crate::format::{FormatRule, MarkdownFormat, ProseOnlyFormat, RecordedFormat};
 use crate::mode::{
-    ClipboardHints, Direction, DocumentKind, EditorAction, EditorHints, EditorMode, JumpTarget,
-    ModeHints, SelectionHints, ZoomLevel,
+    ClipboardHints, Direction, DocumentKind, EditorAction, EditorHints, EditorMode, EditorStrings,
+    JumpTarget, ModeHints, SelectionHints, ZoomLevel,
 };
 use crate::storage::{DocumentStore, DocumentStoreFault};
 use crate::structure::StructureLens;
@@ -177,6 +178,7 @@ pub struct EditorSession<
     diagnostics: DiagnosticList,
     history: RingHistory<HIST_CAP>,
     clipboard: Clipboard,
+    strings: EditorStrings,
 }
 
 impl<L, D, const DOC_CAP: usize, const HIST_CAP: usize> EditorSession<L, D, DOC_CAP, HIST_CAP> {
@@ -197,6 +199,7 @@ impl<L, D, const DOC_CAP: usize, const HIST_CAP: usize> EditorSession<L, D, DOC_
             diagnostics,
             history: RingHistory::empty(),
             clipboard: Clipboard::empty(),
+            strings: EditorStrings::english(),
         }
     }
 
@@ -277,6 +280,23 @@ impl<L, D, const DOC_CAP: usize, const HIST_CAP: usize> EditorSession<L, D, DOC_
         self.clipboard = clipboard;
     }
 
+    /// Active localized [`EditorStrings`] catalog resolved for this session.
+    #[must_use]
+    pub const fn strings(&self) -> EditorStrings {
+        self.strings
+    }
+
+    /// Active canonical [`LanguageTag`] resolved for this session.
+    #[must_use]
+    pub const fn language(&self) -> LanguageTag {
+        self.strings.language()
+    }
+
+    /// Switches the editor's active UI language live without disturbing document state.
+    pub fn set_language(&mut self, language: LanguageTag) {
+        self.strings = EditorStrings::for_language(language);
+    }
+
     /// Progressive-disclosure shortcut hints for the desktop bottom command bar, composed via the
     /// [`ModeHints`] -> [`ClipboardHints`] -> [`SelectionHints`] decorator chain.
     #[must_use]
@@ -289,18 +309,27 @@ impl<L, D, const DOC_CAP: usize, const HIST_CAP: usize> EditorSession<L, D, DOC_
             .chars()
             .count()
             > 1;
-        SelectionHints::new(
-            ClipboardHints::new(ModeHints::new(mode), mode, !self.clipboard.is_empty()),
+        SelectionHints::with_strings(
+            ClipboardHints::with_strings(
+                ModeHints::with_strings(mode, self.strings),
+                mode,
+                !self.clipboard.is_empty(),
+                self.strings,
+            ),
             mode,
             has_expanded,
+            self.strings,
         )
         .hints()
     }
 
-    /// Complete shortcut reference sheet for the `?` popup matching the active mode and document kind.
+    /// Complete shortcut reference sheet for the `?` popup matching the active mode, document kind,
+    /// and language.
     #[must_use]
     pub const fn shortcut_sheet(&self) -> badger_compositor::ShortcutSheet {
-        self.view.mode().shortcut_sheet(self.view.doc_kind())
+        self.view
+            .mode()
+            .shortcut_sheet_in(self.view.doc_kind(), self.strings)
     }
 
     /// Produces an immutable [`HudState`] value object describing live document metadata and
@@ -314,11 +343,12 @@ impl<L, D, const DOC_CAP: usize, const HIST_CAP: usize> EditorSession<L, D, DOC_
             self.buffer.as_str().split_whitespace().count(),
             self.diagnostics.len(),
         );
-        HudState::new(
+        HudState::with_strings(
             self.view.zoom(),
             stats,
             self.command_hints(),
             self.diagnostics.at(pos),
+            self.strings,
         )
     }
 }

@@ -11,6 +11,7 @@
 
 use core::fmt;
 
+use badger_abi::{LanguageTag, MAX_LANGUAGE_TAG_BYTES};
 use badger_storage::{ArchiveFault, DataCap, ScopedPath, Storage, StorageFault};
 
 use crate::{
@@ -20,8 +21,8 @@ use crate::{
 /// 4-byte magic prefix identifying a serialized [`UserIntentProfile`].
 pub const PROFILE_MAGIC: &[u8; 4] = b"BGIP";
 
-/// Wire format version for [`UserIntentProfile`] encoding.
-pub const PROFILE_FORMAT_VERSION: u16 = 1;
+/// Wire format version for [`UserIntentProfile`] encoding (v2 includes per-entry [`LanguageTag`]).
+pub const PROFILE_FORMAT_VERSION: u16 = 2;
 
 /// Default relative path inside the desktop-shell's confined `data/` container.
 pub const DEFAULT_PROFILE_PATH: &str = "intent/profile.bin";
@@ -29,10 +30,10 @@ pub const DEFAULT_PROFILE_PATH: &str = "intent/profile.bin";
 /// Header size: `magic(4) + version(2) + reserved(2) + total_selections(4) + frecency(8) + len(2)`.
 const HEADER_BYTES: usize = 4 + 2 + 2 + 4 + (LOCAL_INTENT_COUNT * 2) + 2;
 
-/// Encoded size of a single `(token_hash: u64, intent_tag: u8, count: u16)` association.
-const ENTRY_BYTES: usize = 8 + 1 + 2;
+/// Encoded size of a single `(language_len: u8, language_bytes: [u8; 8], token_hash: u64, intent_tag: u8, count: u16)` association.
+const ENTRY_BYTES: usize = 1 + MAX_LANGUAGE_TAG_BYTES + 8 + 1 + 2;
 
-/// Maximum serialized byte length of a [`UserIntentProfile`] (`726` bytes).
+/// Maximum serialized byte length of a [`UserIntentProfile`].
 pub const PROFILE_MAX_ENCODED_BYTES: usize =
     HEADER_BYTES + (MAX_LEARNED_ASSOCIATIONS * ENTRY_BYTES);
 
@@ -54,6 +55,8 @@ pub enum ProfileFault {
     AssociationCountExceeded(usize),
     /// Encoded intent tag did not map to a valid [`IntentKind`].
     UnknownIntentTag(u8),
+    /// Encoded [`LanguageTag`] was malformed or corrupted.
+    InvalidLanguageTag,
     /// Mutation was rejected by [`ReadOnlyProfileVault`].
     ReadOnly,
     /// Underlying `badger-storage` service failed (including `RealmLocked` / `RealmShredded`).
@@ -87,6 +90,7 @@ impl fmt::Display for ProfileFault {
                 write!(f, "profile association count {n} exceeds limit")
             }
             Self::UnknownIntentTag(tag) => write!(f, "unknown intent tag {tag}"),
+            Self::InvalidLanguageTag => f.write_str("invalid language tag in UserIntentProfile"),
             Self::ReadOnly => f.write_str("profile vault is read-only"),
             Self::Storage(err) => write!(f, "profile storage fault: {err}"),
         }
@@ -121,6 +125,11 @@ impl UserIntentProfile {
         offset += 2;
 
         for assoc in self.associations[..self.len].iter().flatten() {
+            let (lang_bytes, lang_len) = assoc.language.to_wire();
+            out[offset] = lang_len;
+            offset += 1;
+            out[offset..offset + MAX_LANGUAGE_TAG_BYTES].copy_from_slice(&lang_bytes);
+            offset += MAX_LANGUAGE_TAG_BYTES;
             out[offset..offset + 8].copy_from_slice(&assoc.token_hash.to_le_bytes());
             offset += 8;
             out[offset] = assoc.intent.to_tag();
@@ -177,6 +186,13 @@ impl UserIntentProfile {
 
         let mut associations = [None; MAX_LEARNED_ASSOCIATIONS];
         for slot in associations.iter_mut().take(len) {
+            let lang_len = bytes[offset];
+            offset += 1;
+            let mut lang_bytes = [0u8; MAX_LANGUAGE_TAG_BYTES];
+            lang_bytes.copy_from_slice(&bytes[offset..offset + MAX_LANGUAGE_TAG_BYTES]);
+            offset += MAX_LANGUAGE_TAG_BYTES;
+            let language = LanguageTag::from_wire(lang_bytes, lang_len)
+                .map_err(|_| ProfileFault::InvalidLanguageTag)?;
             let token_hash = u64::from_le_bytes([
                 bytes[offset],
                 bytes[offset + 1],
@@ -201,6 +217,7 @@ impl UserIntentProfile {
             let count = raw_count.min(Self::MAX_TOKEN_COUNT);
             offset += 2;
             *slot = Some(LearnedAssociation {
+                language,
                 token_hash,
                 intent,
                 count,
@@ -650,14 +667,32 @@ mod tests {
     #[test]
     fn binary_codec_roundtrips_and_rejects_corrupted_payloads() {
         let mut profile = UserIntentProfile::new();
-        profile.record_selection("monatsabrechnung", IntentKind::SpreadsheetCreate);
-        profile.record_selection("monatsabrechnung", IntentKind::SpreadsheetCreate);
-        profile.record_selection("tagebuch", IntentKind::NoteCreate);
+        profile.record_selection_for(
+            LanguageTag::DE,
+            "monatsabrechnung",
+            IntentKind::SpreadsheetCreate,
+        );
+        profile.record_selection_for(
+            LanguageTag::DE,
+            "monatsabrechnung",
+            IntentKind::SpreadsheetCreate,
+        );
+        profile.record_selection_for(LanguageTag::EN, "journal", IntentKind::NoteCreate);
+        assert_eq!(profile.associations_for(LanguageTag::DE), 1);
+        assert_eq!(profile.associations_for(LanguageTag::EN), 1);
 
         let mut buf = [0u8; PROFILE_MAX_ENCODED_BYTES];
         let len = profile.encode(&mut buf).expect("encode");
         let decoded = UserIntentProfile::decode(&buf[..len]).expect("decode");
         assert_eq!(decoded, profile);
+
+        // Corrupt language tag length byte -> InvalidLanguageTag
+        let mut bad_lang = buf;
+        bad_lang[HEADER_BYTES] = 99;
+        assert_eq!(
+            UserIntentProfile::decode(&bad_lang[..len]).unwrap_err(),
+            ProfileFault::InvalidLanguageTag
+        );
 
         // Corrupt magic
         let mut bad_magic = buf;

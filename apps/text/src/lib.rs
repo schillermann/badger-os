@@ -45,8 +45,8 @@ pub use format::{
 };
 pub use keymap::{DualModeKeymap, FakeKeymap, Keymap, ReadOnlyKeymap, TextKey};
 pub use mode::{
-    ClipboardHints, Direction, DocumentKind, EditorAction, EditorHints, EditorMode, InlineFormat,
-    JumpTarget, ModeHints, SelectionHints, ZoomLevel,
+    ClipboardHints, Direction, DocumentKind, EditorAction, EditorHints, EditorMode, EditorStrings,
+    InlineFormat, JumpTarget, ModeHints, SelectionHints, ZoomLevel,
 };
 pub use session::{Clipboard, EditorSession, ViewState, MAX_CLIPBOARD_BYTES};
 pub use storage::{
@@ -919,5 +919,55 @@ mod tests {
                 limit: 4,
             }
         );
+    }
+
+    #[test]
+    fn editor_hints_shortcut_sheet_hud_and_standard_verbs_switch_live_between_languages() {
+        use badger_compositor::{CommandText, KeyHint, LanguageTag, StandardVerb};
+
+        // Every EditorCommands spec binds to an OS StandardVerb (zero mixed keyword strings).
+        for &spec in EditorCommands::new(DocumentKind::Prose).specs() {
+            assert!(matches!(spec.text(), CommandText::Verb(_)));
+        }
+        assert_eq!(
+            EditorCommands::new(DocumentKind::Prose).specs()[0].text(),
+            CommandText::Verb(StandardVerb::Undo)
+        );
+
+        let buf = TextBuffer::<128>::parse("Hello world\nSecond line").unwrap();
+        let mut session = EditorSession::open(
+            buf,
+            DocumentKind::Prose,
+            ProseLens::new(),
+            NullDiagnostics::new(),
+        );
+
+        // English default
+        assert_eq!(session.language(), LanguageTag::EN);
+        assert_eq!(session.command_hints()[0], KeyHint::new("ESC", "NAVIGATE"));
+        assert_eq!(session.shortcut_sheet().title(), "TEXT · WRITE");
+
+        // Switch live to German via regional tag (de-DE -> DE fallback)
+        session.set_language(LanguageTag::DE_DE);
+        assert_eq!(session.language(), LanguageTag::DE);
+        assert_eq!(
+            session.command_hints()[0],
+            KeyHint::new("ESC", "NAVIGIEREN")
+        );
+        assert_eq!(session.shortcut_sheet().title(), "TEXT · SCHREIBEN");
+
+        let hud = session.hud();
+        let tree = ModeHudUi::new(TextViewportUi::new(&session, DEFAULT_VIEWPORT_LINES), hud)
+            .ui_tree()
+            .unwrap();
+        assert_eq!(
+            tree.get(tree.len() - 1).unwrap().node().text_str(),
+            "2 Zeilen | 4 Wörter"
+        );
+
+        // Unsupported language ("fr") falls back deterministically to English
+        session.set_language(LanguageTag::FR);
+        assert_eq!(session.language(), LanguageTag::EN);
+        assert_eq!(session.command_hints()[0], KeyHint::new("ESC", "NAVIGATE"));
     }
 }

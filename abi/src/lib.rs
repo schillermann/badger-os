@@ -19,6 +19,7 @@ pub mod driver;
 pub mod envelope;
 pub mod gate;
 pub mod handle;
+pub mod language;
 pub mod status;
 pub mod wire;
 
@@ -48,6 +49,10 @@ pub use gate::{
 };
 pub use handle::{
     ChannelHandle, DmaHandle, ExclusivePage, FrozenPage, IrqHandle, MmioHandle, TimerHandle,
+};
+pub use language::{
+    DefaultLocalized, FallbackLocalized, LanguageEntry, LanguageTag, LanguageTagFault, Localized,
+    MAX_LANGUAGE_TAG_BYTES,
 };
 pub use status::TaskStatus;
 pub use wire::{CapSlot, CapTransfer, IpcStatus, IpcVerb, WireFrame};

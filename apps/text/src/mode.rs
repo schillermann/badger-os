@@ -1,14 +1,14 @@
 //! Dual-mode state (`Write` / `Navigate`), document kind, semantic zoom levels, and actions.
 
-use badger_compositor::{KeyHint, ShortcutSheet};
+use badger_compositor::{DefaultLocalized, KeyHint, LanguageEntry, LanguageTag, ShortcutSheet};
 
-const WRITE_COMMAND_HINTS: [KeyHint; 3] = [
+const EN_WRITE_COMMAND_HINTS: [KeyHint; 3] = [
     KeyHint::new("ESC", "NAVIGATE"),
     KeyHint::new("ARROWS", "MOVE"),
     KeyHint::new("ALT+?", "ALL"),
 ];
 
-const NAVIGATE_IDLE_HINTS: [KeyHint; 5] = [
+const EN_NAVIGATE_IDLE_HINTS: [KeyHint; 5] = [
     KeyHint::new("WASD", "MOVE"),
     KeyHint::new("E", "SELECT"),
     KeyHint::new("SHIFT+Q/E A/D G", "JUMP"),
@@ -16,14 +16,14 @@ const NAVIGATE_IDLE_HINTS: [KeyHint; 5] = [
     KeyHint::new("ESC", "WRITE"),
 ];
 
-const WRITE_ALL_SHORTCUTS: [KeyHint; 4] = [
+const EN_WRITE_ALL_SHORTCUTS: [KeyHint; 4] = [
     KeyHint::new("ESC", "NAVIGATE MODE"),
     KeyHint::new("ARROWS", "MOVE CURSOR"),
     KeyHint::new("ENTER", "NEW LINE"),
     KeyHint::new("BACKSPACE", "DELETE CHAR"),
 ];
 
-const NAVIGATE_PROSE_SHORTCUTS: [KeyHint; 13] = [
+const EN_NAVIGATE_PROSE_SHORTCUTS: [KeyHint; 13] = [
     KeyHint::new("WASD / ARROWS", "MOVE CURSOR"),
     KeyHint::new("SHIFT+Q / E", "PREV / NEXT WORD"),
     KeyHint::new("SHIFT+A / D", "LINE START / END"),
@@ -39,7 +39,7 @@ const NAVIGATE_PROSE_SHORTCUTS: [KeyHint; 13] = [
     KeyHint::new("ESC", "WRITE MODE"),
 ];
 
-const NAVIGATE_CODE_SHORTCUTS: [KeyHint; 12] = [
+const EN_NAVIGATE_CODE_SHORTCUTS: [KeyHint; 12] = [
     KeyHint::new("WASD / ARROWS", "MOVE CURSOR"),
     KeyHint::new("SHIFT+Q / E", "PREV / NEXT WORD"),
     KeyHint::new("SHIFT+A / D", "LINE START / END"),
@@ -54,7 +54,7 @@ const NAVIGATE_CODE_SHORTCUTS: [KeyHint; 12] = [
     KeyHint::new("ESC", "WRITE MODE"),
 ];
 
-const NAVIGATE_CLIPBOARD_HINTS: [KeyHint; 5] = [
+const EN_NAVIGATE_CLIPBOARD_HINTS: [KeyHint; 5] = [
     KeyHint::new("WASD", "MOVE"),
     KeyHint::new("E", "SELECT"),
     KeyHint::new("V", "PASTE"),
@@ -62,13 +62,222 @@ const NAVIGATE_CLIPBOARD_HINTS: [KeyHint; 5] = [
     KeyHint::new("ESC", "WRITE"),
 ];
 
-const NAVIGATE_SELECTION_HINTS: [KeyHint; 5] = [
+const EN_NAVIGATE_SELECTION_HINTS: [KeyHint; 5] = [
     KeyHint::new("E/Q", "EXPAND/SHRINK"),
     KeyHint::new("B/K/H/L", "BOLD/ITALIC/HEAD/LIST"),
     KeyHint::new("C/X/V", "COPY/CUT/PASTE"),
     KeyHint::new("R", "REPLACE"),
     KeyHint::new("ESC", "WRITE"),
 ];
+
+const DE_WRITE_COMMAND_HINTS: [KeyHint; 3] = [
+    KeyHint::new("ESC", "NAVIGIEREN"),
+    KeyHint::new("PFEILE", "BEWEGEN"),
+    KeyHint::new("ALT+?", "ALLE"),
+];
+
+const DE_NAVIGATE_IDLE_HINTS: [KeyHint; 5] = [
+    KeyHint::new("WASD", "BEWEGEN"),
+    KeyHint::new("E", "MARKIEREN"),
+    KeyHint::new("SHIFT+Q/E A/D G", "SPRINGEN"),
+    KeyHint::new("ALT+?", "ALLE"),
+    KeyHint::new("ESC", "SCHREIBEN"),
+];
+
+const DE_WRITE_ALL_SHORTCUTS: [KeyHint; 4] = [
+    KeyHint::new("ESC", "NAVIGATIONSMODUS"),
+    KeyHint::new("PFEILE", "CURSOR BEWEGEN"),
+    KeyHint::new("ENTER", "NEUE ZEILE"),
+    KeyHint::new("BACKSPACE", "ZEICHEN LÖSCHEN"),
+];
+
+const DE_NAVIGATE_PROSE_SHORTCUTS: [KeyHint; 13] = [
+    KeyHint::new("WASD / PFEILE", "CURSOR BEWEGEN"),
+    KeyHint::new("SHIFT+Q / E", "VORH. / NÄCHSTES WORT"),
+    KeyHint::new("SHIFT+A / D", "ZEILENANFANG / -ENDE"),
+    KeyHint::new("G / SHIFT+G", "DOK.-ANFANG / -ENDE"),
+    KeyHint::new("SHIFT+W / S", "ZEILE HOCH / RUNTER"),
+    KeyHint::new("E / Q", "AUSWAHL GRÖSSER / KLEINER"),
+    KeyHint::new("B / K", "FETT / KURSIV"),
+    KeyHint::new("H / L", "ÜBERSCHRIFT / LISTE"),
+    KeyHint::new("C / X / V", "KOPIEREN / AUSSCHN. / EINF."),
+    KeyHint::new("R / BACKSPACE", "ERSETZEN / LÖSCHEN"),
+    KeyHint::new("U / SHIFT+U", "RÜCKGÄNGIG / WIEDERHERST."),
+    KeyHint::new("- / +", "SEMANTISCHER ZOOM"),
+    KeyHint::new("ESC", "SCHREIBMODUS"),
+];
+
+const DE_NAVIGATE_CODE_SHORTCUTS: [KeyHint; 12] = [
+    KeyHint::new("WASD / PFEILE", "CURSOR BEWEGEN"),
+    KeyHint::new("SHIFT+Q / E", "VORH. / NÄCHSTES WORT"),
+    KeyHint::new("SHIFT+A / D", "ZEILENANFANG / -ENDE"),
+    KeyHint::new("G / SHIFT+G", "DOK.-ANFANG / -ENDE"),
+    KeyHint::new("SHIFT+W / S", "ZEILE HOCH / RUNTER"),
+    KeyHint::new("E / Q", "AUSWAHL GRÖSSER / KLEINER"),
+    KeyHint::new("C / X / V", "KOPIEREN / AUSSCHN. / EINF."),
+    KeyHint::new("R / BACKSPACE", "ERSETZEN / LÖSCHEN"),
+    KeyHint::new("U / SHIFT+U", "RÜCKGÄNGIG / WIEDERHERST."),
+    KeyHint::new("- / +", "SEMANTISCHER ZOOM"),
+    KeyHint::new("N", "NÄCHSTE DIAGNOSE"),
+    KeyHint::new("ESC", "SCHREIBMODUS"),
+];
+
+const DE_NAVIGATE_CLIPBOARD_HINTS: [KeyHint; 5] = [
+    KeyHint::new("WASD", "BEWEGEN"),
+    KeyHint::new("E", "MARKIEREN"),
+    KeyHint::new("V", "EINFÜGEN"),
+    KeyHint::new("-/+", "ZOOM"),
+    KeyHint::new("ESC", "SCHREIBEN"),
+];
+
+const DE_NAVIGATE_SELECTION_HINTS: [KeyHint; 5] = [
+    KeyHint::new("E/Q", "GRÖSSER/KLEINER"),
+    KeyHint::new("B/K/H/L", "FETT/KURSIV/TITEL/LISTE"),
+    KeyHint::new("C/X/V", "KOP./AUSSCHN./EINF."),
+    KeyHint::new("R", "ERSETZEN"),
+    KeyHint::new("ESC", "SCHREIBEN"),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EditorCatalog {
+    write_hints: &'static [KeyHint],
+    navigate_idle_hints: &'static [KeyHint],
+    navigate_clipboard_hints: &'static [KeyHint],
+    navigate_selection_hints: &'static [KeyHint],
+    write_sheet: ShortcutSheet,
+    navigate_prose_sheet: ShortcutSheet,
+    navigate_code_sheet: ShortcutSheet,
+    mode_write: &'static str,
+    mode_navigate: &'static str,
+    zoom_blocks: &'static str,
+    zoom_outline: &'static str,
+    line_singular: &'static str,
+    line_plural: &'static str,
+    word_singular: &'static str,
+    word_plural: &'static str,
+    err_label: &'static str,
+    empty_placeholder: &'static str,
+}
+
+const EN_CATALOG: EditorCatalog = EditorCatalog {
+    write_hints: &EN_WRITE_COMMAND_HINTS,
+    navigate_idle_hints: &EN_NAVIGATE_IDLE_HINTS,
+    navigate_clipboard_hints: &EN_NAVIGATE_CLIPBOARD_HINTS,
+    navigate_selection_hints: &EN_NAVIGATE_SELECTION_HINTS,
+    write_sheet: ShortcutSheet::new("TEXT · WRITE", &EN_WRITE_ALL_SHORTCUTS),
+    navigate_prose_sheet: ShortcutSheet::new("TEXT · NAVI", &EN_NAVIGATE_PROSE_SHORTCUTS),
+    navigate_code_sheet: ShortcutSheet::new("CODE · NAVI", &EN_NAVIGATE_CODE_SHORTCUTS),
+    mode_write: "WRITE",
+    mode_navigate: "NAVI",
+    zoom_blocks: "Blocks",
+    zoom_outline: "Outline",
+    line_singular: "line",
+    line_plural: "lines",
+    word_singular: "word",
+    word_plural: "words",
+    err_label: "err",
+    empty_placeholder: "(empty)",
+};
+
+const DE_CATALOG: EditorCatalog = EditorCatalog {
+    write_hints: &DE_WRITE_COMMAND_HINTS,
+    navigate_idle_hints: &DE_NAVIGATE_IDLE_HINTS,
+    navigate_clipboard_hints: &DE_NAVIGATE_CLIPBOARD_HINTS,
+    navigate_selection_hints: &DE_NAVIGATE_SELECTION_HINTS,
+    write_sheet: ShortcutSheet::new("TEXT · SCHREIBEN", &DE_WRITE_ALL_SHORTCUTS),
+    navigate_prose_sheet: ShortcutSheet::new("TEXT · NAVI", &DE_NAVIGATE_PROSE_SHORTCUTS),
+    navigate_code_sheet: ShortcutSheet::new("CODE · NAVI", &DE_NAVIGATE_CODE_SHORTCUTS),
+    mode_write: "SCHREIBEN",
+    mode_navigate: "NAVI",
+    zoom_blocks: "Blöcke",
+    zoom_outline: "Gliederung",
+    line_singular: "Zeile",
+    line_plural: "Zeilen",
+    word_singular: "Wort",
+    word_plural: "Wörter",
+    err_label: "Fehler",
+    empty_placeholder: "(leer)",
+};
+
+/// Immutable localized UI string catalog for `badger-text`, resolved once per [`LanguageTag`]
+/// through the deterministic fallback chain (`exact → base → EN`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EditorStrings {
+    language: LanguageTag,
+    catalog: &'static EditorCatalog,
+}
+
+impl EditorStrings {
+    const fn from_parts(language: LanguageTag, catalog: &'static EditorCatalog) -> Self {
+        Self { language, catalog }
+    }
+
+    /// Deterministic English editor strings.
+    #[must_use]
+    pub const fn english() -> Self {
+        Self::from_parts(LanguageTag::EN, &EN_CATALOG)
+    }
+
+    /// Built-in German editor strings.
+    #[must_use]
+    pub const fn german() -> Self {
+        Self::from_parts(LanguageTag::DE, &DE_CATALOG)
+    }
+
+    /// Resolves `tag` through the open [`DefaultLocalized`] decorator chain (`exact → base → EN`).
+    #[must_use]
+    pub fn for_language(tag: LanguageTag) -> Self {
+        DefaultLocalized::new(
+            LanguageEntry::new(LanguageTag::DE, Self::german()),
+            Self::english(),
+        )
+        .resolve(tag)
+    }
+
+    /// Active canonical [`LanguageTag`].
+    #[must_use]
+    pub const fn language(self) -> LanguageTag {
+        self.language
+    }
+
+    /// Singular or plural unit word for document line counts.
+    #[must_use]
+    pub const fn line_unit(self, count: usize) -> &'static str {
+        if count == 1 {
+            self.catalog.line_singular
+        } else {
+            self.catalog.line_plural
+        }
+    }
+
+    /// Singular or plural unit word for document word counts.
+    #[must_use]
+    pub const fn word_unit(self, count: usize) -> &'static str {
+        if count == 1 {
+            self.catalog.word_singular
+        } else {
+            self.catalog.word_plural
+        }
+    }
+
+    /// Diagnostic count suffix label (e.g. `"err"` / `"Fehler"`).
+    #[must_use]
+    pub const fn err_label(self) -> &'static str {
+        self.catalog.err_label
+    }
+
+    /// Placeholder emitted when a zoomed viewport has zero visible lines.
+    #[must_use]
+    pub const fn empty_placeholder(self) -> &'static str {
+        self.catalog.empty_placeholder
+    }
+}
+
+impl Default for EditorStrings {
+    fn default() -> Self {
+        Self::english()
+    }
+}
 
 /// Active interaction mode of the editor (decoupled from any physical toggle key).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -90,36 +299,54 @@ impl EditorMode {
         }
     }
 
-    /// Short uppercase label for the one-line HUD.
+    /// Short uppercase label for the one-line HUD in `strings`.
+    #[must_use]
+    pub const fn label_in(self, strings: EditorStrings) -> &'static str {
+        match self {
+            Self::Write => strings.catalog.mode_write,
+            Self::Navigate => strings.catalog.mode_navigate,
+        }
+    }
+
+    /// Short uppercase label for the one-line HUD (English default).
     #[must_use]
     pub const fn label(self) -> &'static str {
+        self.label_in(EditorStrings::english())
+    }
+
+    /// Default shortcut hints for this mode in `strings` with no contextual decorator overrides.
+    #[must_use]
+    pub const fn command_hints_in(self, strings: EditorStrings) -> &'static [KeyHint] {
         match self {
-            Self::Write => "WRITE",
-            Self::Navigate => "NAVI",
+            Self::Write => strings.catalog.write_hints,
+            Self::Navigate => strings.catalog.navigate_idle_hints,
         }
     }
 
-    /// Default shortcut hints for this mode with no contextual decorator overrides.
+    /// Default shortcut hints for this mode with no contextual decorator overrides (English default).
     #[must_use]
     pub const fn command_hints(self) -> &'static [KeyHint] {
-        match self {
-            Self::Write => &WRITE_COMMAND_HINTS,
-            Self::Navigate => &NAVIGATE_IDLE_HINTS,
+        self.command_hints_in(EditorStrings::english())
+    }
+
+    /// Complete shortcut reference sheet for the `?` popup in `strings`.
+    #[must_use]
+    pub const fn shortcut_sheet_in(
+        self,
+        doc_kind: DocumentKind,
+        strings: EditorStrings,
+    ) -> ShortcutSheet {
+        match (self, doc_kind) {
+            (Self::Write, _) => strings.catalog.write_sheet,
+            (Self::Navigate, DocumentKind::Prose) => strings.catalog.navigate_prose_sheet,
+            (Self::Navigate, DocumentKind::Code) => strings.catalog.navigate_code_sheet,
         }
     }
 
-    /// Complete shortcut reference sheet for the `?` popup in this mode and `doc_kind`.
+    /// Complete shortcut reference sheet for the `?` popup in this mode and `doc_kind` (English default).
     #[must_use]
     pub const fn shortcut_sheet(self, doc_kind: DocumentKind) -> ShortcutSheet {
-        match (self, doc_kind) {
-            (Self::Write, _) => ShortcutSheet::new("TEXT · WRITE", &WRITE_ALL_SHORTCUTS),
-            (Self::Navigate, DocumentKind::Prose) => {
-                ShortcutSheet::new("TEXT · NAVI", &NAVIGATE_PROSE_SHORTCUTS)
-            }
-            (Self::Navigate, DocumentKind::Code) => {
-                ShortcutSheet::new("CODE · NAVI", &NAVIGATE_CODE_SHORTCUTS)
-            }
-        }
+        self.shortcut_sheet_in(doc_kind, EditorStrings::english())
     }
 }
 
@@ -134,19 +361,26 @@ pub trait EditorHints {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ModeHints {
     mode: EditorMode,
+    strings: EditorStrings,
 }
 
 impl ModeHints {
-    /// Code-free primary constructor.
+    /// Code-free primary constructor binding `mode` and localized `strings`.
+    #[must_use]
+    pub const fn with_strings(mode: EditorMode, strings: EditorStrings) -> Self {
+        Self { mode, strings }
+    }
+
+    /// Secondary constructor using the deterministic English default strings.
     #[must_use]
     pub const fn new(mode: EditorMode) -> Self {
-        Self { mode }
+        Self::with_strings(mode, EditorStrings::english())
     }
 }
 
 impl EditorHints for ModeHints {
     fn hints(&self) -> &'static [KeyHint] {
-        self.mode.command_hints()
+        self.mode.command_hints_in(self.strings)
     }
 }
 
@@ -157,24 +391,37 @@ pub struct ClipboardHints<H> {
     origin: H,
     mode: EditorMode,
     has_clipboard: bool,
+    strings: EditorStrings,
 }
 
 impl<H> ClipboardHints<H> {
-    /// Code-free primary constructor wrapping `origin`.
+    /// Code-free primary constructor wrapping `origin` with localized `strings`.
     #[must_use]
-    pub const fn new(origin: H, mode: EditorMode, has_clipboard: bool) -> Self {
+    pub const fn with_strings(
+        origin: H,
+        mode: EditorMode,
+        has_clipboard: bool,
+        strings: EditorStrings,
+    ) -> Self {
         Self {
             origin,
             mode,
             has_clipboard,
+            strings,
         }
+    }
+
+    /// Secondary constructor wrapping `origin` with English default strings.
+    #[must_use]
+    pub const fn new(origin: H, mode: EditorMode, has_clipboard: bool) -> Self {
+        Self::with_strings(origin, mode, has_clipboard, EditorStrings::english())
     }
 }
 
 impl<H: EditorHints> EditorHints for ClipboardHints<H> {
     fn hints(&self) -> &'static [KeyHint] {
         if self.mode == EditorMode::Navigate && self.has_clipboard {
-            &NAVIGATE_CLIPBOARD_HINTS
+            self.strings.catalog.navigate_clipboard_hints
         } else {
             self.origin.hints()
         }
@@ -188,24 +435,37 @@ pub struct SelectionHints<H> {
     origin: H,
     mode: EditorMode,
     has_selection: bool,
+    strings: EditorStrings,
 }
 
 impl<H> SelectionHints<H> {
-    /// Code-free primary constructor wrapping `origin`.
+    /// Code-free primary constructor wrapping `origin` with localized `strings`.
     #[must_use]
-    pub const fn new(origin: H, mode: EditorMode, has_selection: bool) -> Self {
+    pub const fn with_strings(
+        origin: H,
+        mode: EditorMode,
+        has_selection: bool,
+        strings: EditorStrings,
+    ) -> Self {
         Self {
             origin,
             mode,
             has_selection,
+            strings,
         }
+    }
+
+    /// Secondary constructor wrapping `origin` with English default strings.
+    #[must_use]
+    pub const fn new(origin: H, mode: EditorMode, has_selection: bool) -> Self {
+        Self::with_strings(origin, mode, has_selection, EditorStrings::english())
     }
 }
 
 impl<H: EditorHints> EditorHints for SelectionHints<H> {
     fn hints(&self) -> &'static [KeyHint] {
         if self.mode == EditorMode::Navigate && self.has_selection {
-            &NAVIGATE_SELECTION_HINTS
+            self.strings.catalog.navigate_selection_hints
         } else {
             self.origin.hints()
         }
@@ -287,14 +547,20 @@ impl ZoomLevel {
         self.level
     }
 
+    /// Localized zoom label (`None` at full detail so normal editing stays clutter-free).
+    #[must_use]
+    pub const fn label_in(self, strings: EditorStrings) -> Option<&'static str> {
+        match self.level {
+            0 => None,
+            1 => Some(strings.catalog.zoom_blocks),
+            _ => Some(strings.catalog.zoom_outline),
+        }
+    }
+
     /// Human-readable zoom label (`None` at full detail so normal editing stays clutter-free).
     #[must_use]
     pub const fn label(self) -> Option<&'static str> {
-        match self.level {
-            0 => None,
-            1 => Some("Blocks"),
-            _ => Some("Outline"),
-        }
+        self.label_in(EditorStrings::english())
     }
 
     /// Zooms one step further out, saturating at [`Self::OUTLINE`].

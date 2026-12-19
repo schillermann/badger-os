@@ -6,6 +6,7 @@ pub mod controls;
 pub mod gate;
 pub mod metrics;
 pub mod nav;
+pub mod strings;
 
 pub use controls::{
     AbsentControls, AltShortcutControls, AppControls, DesktopCommand, DesktopControls,
@@ -31,6 +32,7 @@ pub use nav::{
     RegionTab, SearchOpenHints, SearchVisibility, ShortcutPopupHints, ShortcutPopupState,
     ShortcutSheet, SplitAwareNav, StatusPillAction, VerticalDirection, VerticalStep,
 };
+pub use strings::DesktopStrings;
 
 use badger_intent::ProposalList;
 use badger_workspace::{RailMode, TaskId, Workspace, MAX_WORKSPACE_TASKS};
@@ -199,16 +201,26 @@ impl RailView {
     }
 }
 
-/// Cohesive modal overlay states carried by [`Chrome`], keeping [`Chrome`] within ≤ 6 attributes.
+/// Cohesive modal overlay and chrome text presentation carried by [`Chrome`], keeping [`Chrome`]
+/// within ≤ 6 attributes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct ChromeModals {
+struct ChromePresentation {
     power: PowerModalState,
     shortcuts: ShortcutPopupState,
+    strings: DesktopStrings,
 }
 
-impl ChromeModals {
-    const fn new(power: PowerModalState, shortcuts: ShortcutPopupState) -> Self {
-        Self { power, shortcuts }
+impl ChromePresentation {
+    const fn new(
+        power: PowerModalState,
+        shortcuts: ShortcutPopupState,
+        strings: DesktopStrings,
+    ) -> Self {
+        Self {
+            power,
+            shortcuts,
+            strings,
+        }
     }
 }
 
@@ -219,7 +231,7 @@ pub struct Chrome<'a> {
     nav_focus: NavFocus,
     telemetry: StatusTelemetry<'a>,
     rail: RailView,
-    modals: ChromeModals,
+    presentation: ChromePresentation,
     pill_action: StatusPillAction,
     app_hints: &'a [KeyHint],
 }
@@ -239,7 +251,11 @@ impl<'a> Chrome<'a> {
             nav_focus,
             telemetry,
             rail,
-            modals: ChromeModals::new(power_modal, ShortcutPopupState::Closed),
+            presentation: ChromePresentation::new(
+                power_modal,
+                ShortcutPopupState::Closed,
+                DesktopStrings::english(),
+            ),
             pill_action,
             app_hints,
         }
@@ -295,7 +311,24 @@ impl<'a> Chrome<'a> {
     #[must_use]
     pub const fn with_shortcut_popup(self, shortcut_popup: ShortcutPopupState) -> Self {
         Self {
-            modals: ChromeModals::new(self.modals.power, shortcut_popup),
+            presentation: ChromePresentation::new(
+                self.presentation.power,
+                shortcut_popup,
+                self.presentation.strings,
+            ),
+            ..self
+        }
+    }
+
+    /// Returns a copy carrying localized desktop UI chrome strings ([`DesktopStrings`]).
+    #[must_use]
+    pub const fn with_strings(self, strings: DesktopStrings) -> Self {
+        Self {
+            presentation: ChromePresentation::new(
+                self.presentation.power,
+                self.presentation.shortcuts,
+                strings,
+            ),
             ..self
         }
     }
@@ -321,7 +354,7 @@ impl<'a> Chrome<'a> {
     /// Centered Trusted-Path Power modal state.
     #[must_use]
     pub const fn power_modal(self) -> PowerModalState {
-        self.modals.power
+        self.presentation.power
     }
 
     /// Currently highlighted trigger inside the top-left Status Pill.
@@ -339,7 +372,13 @@ impl<'a> Chrome<'a> {
     /// Centered `Alt+?` shortcut reference popup state.
     #[must_use]
     pub const fn shortcut_popup(self) -> ShortcutPopupState {
-        self.modals.shortcuts
+        self.presentation.shortcuts
+    }
+
+    /// Localized desktop chrome strings injected at the OS language boundary.
+    #[must_use]
+    pub const fn strings(self) -> DesktopStrings {
+        self.presentation.strings
     }
 }
 

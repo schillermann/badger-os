@@ -4182,7 +4182,7 @@ mod tests {
         );
 
         // 3. Settings intent signals follow-up input via FollowUpState::PendingInput.
-        let settings = surface.submit("einstellungen", 0).unwrap();
+        let settings = surface.submit("settings", 0).unwrap();
         assert_eq!(
             settings,
             DispatchOutcome::AppTaskOpened {
@@ -4885,5 +4885,174 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn linux_sim_i18n_live_language_switch_end_to_end() {
+        use badger_abi::{CapSlot, FrozenPage, LanguageTag, TaskStatus};
+        use badger_compositor::{
+            Chrome, DesktopCompositor, DesktopScene, DesktopStrings, InputEvent, IntentOverlay,
+            NavFocus, PixelChecksum, SearchVisibility, ShortcutPopupState, SliceFramebuffer,
+            StatusTelemetry, ThemeMode,
+        };
+        use badger_intent::{
+            AppCommandLookup, IntentKind, IntentLookup, Intents, ResolvedAction,
+            StickyIntentLookup, SystemLanguagePack,
+        };
+        use badger_privacy::{
+            SecureAttentionKey, SettingKey, SettingValue, SettingsCatalog, SettingsVault,
+        };
+        use badger_storage::AppId;
+        use badger_text::{
+            DocumentKind, EditorCommands, EditorSession, NullDiagnostics, ProseLens, TextBuffer,
+        };
+        use badger_virtio_input::{
+            evdev, AuditedInputSource, CountedInputSource, EvdevInputSource, FakeRawEventSource,
+            InputSource, LocalizedInput, LocalizedKeymap, PointerBounds, RawInputEvent,
+            RingInputLog,
+        };
+        use badger_workspace::{TaskKind, Workspace};
+
+        let mut sak = SecureAttentionKey::new(0x1188);
+        let mut settings: SettingsVault =
+            SettingsVault::new(0x1188, FrozenPage::new(CapSlot::new(9)));
+        let app = AppId::new(1).unwrap();
+
+        let mut engine = StickyIntentLookup::new(Intents::new());
+        let mut editor = EditorSession::open(
+            TextBuffer::<128>::parse("Hello world").unwrap(),
+            DocumentKind::Prose,
+            ProseLens::new(),
+            NullDiagnostics::new(),
+        );
+        let cmds = EditorCommands::new(DocumentKind::Prose);
+
+        let mut raw = FakeRawEventSource::<12>::new();
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_Y)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_Y)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_APOSTROPHE)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_RIGHTALT)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_Q)));
+        assert!(raw.push(RawInputEvent::key_release(evdev::KEY_RIGHTALT)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_Y)));
+        let mut input = AuditedInputSource::new(
+            CountedInputSource::new(EvdevInputSource::with_keymap(
+                raw,
+                LocalizedKeymap::for_language(settings.snapshot().locale()),
+                PointerBounds::new(640, 480),
+            )),
+            RingInputLog::<8>::new(),
+        );
+
+        let mut ws = Workspace::new();
+        ws.open_task(TaskKind::Note, "Draft", "Body", TaskStatus::Idle, true)
+            .unwrap();
+        let compositor = DesktopCompositor::new();
+        let render_checksum = |lang: LanguageTag, proposals, sheet| {
+            let strings = DesktopStrings::for_language(lang);
+            let scene = DesktopScene::new(
+                &ws,
+                IntentOverlay::new(proposals, "", SearchVisibility::Open, 0),
+                Chrome::basic(
+                    NavFocus::Typing,
+                    StatusTelemetry::new("10:00", "SAT 19 DEC", true, 95),
+                )
+                .with_shortcut_popup(ShortcutPopupState::open(sheet))
+                .with_strings(strings),
+                badger_compositor::DesktopTheme::for_mode(ThemeMode::Light),
+                None,
+            );
+            let mut pixels = vec![0u32; 640 * 360];
+            let mut fb = SliceFramebuffer::new(&mut pixels, 640, 360).unwrap();
+            compositor.render(&scene, &mut fb);
+            PixelChecksum::new(&pixels).value()
+        };
+
+        // 1. Initial EN state
+        assert_eq!(settings.snapshot().locale(), LanguageTag::EN_US);
+        assert_eq!(
+            engine.resolve("brief history").top().unwrap().action(),
+            ResolvedAction::BuiltIn(IntentKind::WebSearch)
+        );
+        assert_eq!(editor.shortcut_sheet().title(), "TEXT · WRITE");
+        assert_eq!(input.poll_event(), Ok(Some(InputEvent::KeyChar('y'))));
+        let en_hash = render_checksum(
+            settings.snapshot().locale(),
+            engine.resolve(""),
+            editor.shortcut_sheet(),
+        );
+
+        // 2. Trusted-Path live switch EN -> DE (via de-DE regional tag)
+        let pid_de = settings
+            .propose(
+                app,
+                SettingKey::Locale,
+                SettingValue::Locale(LanguageTag::DE_DE),
+            )
+            .unwrap();
+        let snap_de = settings.confirm(sak.press(), pid_de).unwrap();
+        let de_lang = snap_de.locale();
+        engine.inner_mut().set_language(de_lang);
+        engine.invalidate();
+        editor.set_language(de_lang);
+        input.set_language(de_lang);
+
+        let de_pack = SystemLanguagePack::for_language(de_lang);
+        assert_eq!(
+            engine.resolve("neue tabelle").top().unwrap().action(),
+            ResolvedAction::BuiltIn(IntentKind::SpreadsheetCreate)
+        );
+        let de_cmd_lookup = AppCommandLookup::for_language(&engine, 1, cmds.specs(), de_pack);
+        assert_eq!(
+            de_cmd_lookup
+                .resolve("rückgängig")
+                .top()
+                .unwrap()
+                .label_for(&de_pack)
+                .as_str(),
+            "Rückgängig"
+        );
+        // False-friend regression: "bald" in DE must NOT trigger Bold.
+        assert_eq!(
+            de_cmd_lookup.resolve("bald").top().unwrap().action(),
+            ResolvedAction::BuiltIn(IntentKind::WebSearch)
+        );
+        assert_eq!(editor.shortcut_sheet().title(), "TEXT · SCHREIBEN");
+        assert_eq!(input.poll_event(), Ok(Some(InputEvent::KeyChar('z'))));
+        assert_eq!(input.poll_event(), Ok(Some(InputEvent::KeyChar('ä'))));
+        assert_eq!(input.poll_event(), Ok(Some(InputEvent::KeyChar('@'))));
+        let de_hash = render_checksum(de_lang, engine.resolve(""), editor.shortcut_sheet());
+        assert_ne!(
+            en_hash, de_hash,
+            "EN and DE rendered desktop frames must differ"
+        );
+
+        // 3. Trusted-Path live switch DE -> EN
+        let pid_en = settings
+            .propose(
+                app,
+                SettingKey::Locale,
+                SettingValue::Locale(LanguageTag::EN_US),
+            )
+            .unwrap();
+        let snap_en = settings.confirm(sak.press(), pid_en).unwrap();
+        let en_lang = snap_en.locale();
+        engine.inner_mut().set_language(en_lang);
+        engine.invalidate();
+        editor.set_language(en_lang);
+        input.set_language(en_lang);
+
+        assert_eq!(
+            engine.resolve("brief history").top().unwrap().action(),
+            ResolvedAction::BuiltIn(IntentKind::WebSearch)
+        );
+        assert_eq!(editor.shortcut_sheet().title(), "TEXT · WRITE");
+        assert_eq!(input.poll_event(), Ok(Some(InputEvent::KeyChar('y'))));
+        let restored_en_hash =
+            render_checksum(en_lang, engine.resolve(""), editor.shortcut_sheet());
+        assert_eq!(
+            en_hash, restored_en_hash,
+            "EN -> DE -> EN round-trip must restore identical pixel snapshot"
+        );
     }
 }

@@ -25,6 +25,7 @@ pub mod settings;
 pub mod trusted_path;
 
 pub use audit::{AuditEvent, AuditSink, RingAuditLog, DEFAULT_AUDIT_CAPACITY};
+pub use badger_abi::{LanguageTag, LanguageTagFault};
 pub use clipboard::{
     AuditedClipboard, ClipboardChannel, ClipboardDelivery, ClipboardFault, ClipboardReceipt,
     CompositorInput, GestureClipboard, GestureKind, HardwareGesture, SameRealmClipboard,

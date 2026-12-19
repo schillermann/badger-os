@@ -6,6 +6,7 @@ description = "Pure no_std, forbid(unsafe_code) VirtIO 1.2 Input driver, Linux e
 license = "MIT"
 
 [dependencies]
+badger-abi = { path = "../../abi" }
 badger-compositor = { path = "../../services/compositor" }
 badger-dma = { path = "../../dma" }
 badger-virtio = { path = "../virtio" }

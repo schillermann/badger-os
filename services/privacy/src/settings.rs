@@ -9,7 +9,7 @@
 
 use core::fmt;
 
-use badger_abi::FrozenPage;
+use badger_abi::{FrozenPage, LanguageTag};
 use badger_storage::AppId;
 
 use crate::audit::{AuditEvent, AuditSink};
@@ -61,14 +61,11 @@ pub enum Theme {
     HighContrast,
 }
 
-/// Locale preference exposed in [`FrozenSettingsSnapshot`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Locale {
-    EnUs,
-    DeDe,
-    FrFr,
-    JaJp,
-}
+/// Open BCP-47 locale preference exposed in [`FrozenSettingsSnapshot`].
+///
+/// Thin alias to [`LanguageTag`] so third-party apps can ship arbitrary languages without ever
+/// changing the OS settings ABI.
+pub type Locale = LanguageTag;
 
 /// Clock display preference exposed in [`FrozenSettingsSnapshot`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -224,7 +221,7 @@ impl FrozenSettingsSnapshot {
             1,
             page,
             Theme::Light,
-            Locale::EnUs,
+            LanguageTag::EN_US,
             TimeFormat::Hour24,
             100,
             false,
@@ -699,10 +696,30 @@ mod tests {
         let app = AppId::new(4).unwrap();
         let mut locked = PolicyLockedSettings::new(SettingsVault::<4>::new(1, page), true);
 
-        assert_eq!(locked.snapshot().locale(), Locale::EnUs);
+        assert_eq!(locked.snapshot().locale(), LanguageTag::EN_US);
         assert_eq!(
-            locked.propose(app, SettingKey::Locale, SettingValue::Locale(Locale::DeDe)),
+            locked.propose(
+                app,
+                SettingKey::Locale,
+                SettingValue::Locale(LanguageTag::DE_DE)
+            ),
             Err(SettingsFault::PolicyLocked)
         );
+    }
+
+    #[test]
+    fn settings_vault_accepts_arbitrary_third_party_bcp47_language_tags() {
+        let page = FrozenPage::new(CapSlot::new(14));
+        let mut sak = SecureAttentionKey::new(0x1188);
+        let app = AppId::new(7).unwrap();
+        let mut vault: SettingsVault = SettingsVault::new(0x1188, page);
+
+        let pt_br = LanguageTag::parse("pt-BR").unwrap();
+        let pid = vault
+            .propose(app, SettingKey::Locale, SettingValue::Locale(pt_br))
+            .unwrap();
+        let snap = vault.confirm(sak.press(), pid).unwrap();
+        assert_eq!(snap.locale(), pt_br);
+        assert_eq!(snap.locale().base_language(), "pt");
     }
 }

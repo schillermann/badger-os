@@ -40,7 +40,9 @@ dependencies = [
  "badger-shell",
  "badger-storage",
  "badger-store",
+ "badger-text",
  "badger-virtio",
+ "badger-virtio-input",
  "badger-workspace",
  "badger-x86_64",
 ]
@@ -175,6 +177,7 @@ dependencies = [
 name = "badger-intent"
 version = "0.1.0"
 dependencies = [
+ "badger-abi",
  "badger-storage",
  "badger-store",
 ]
@@ -260,6 +263,7 @@ dependencies = [
 name = "badger-virtio-input"
 version = "0.1.0"
 dependencies = [
+ "badger-abi",
  "badger-compositor",
  "badger-dma",
  "badger-virtio",

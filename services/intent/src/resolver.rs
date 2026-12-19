@@ -13,10 +13,14 @@ use badger_storage::{
     ContentCatalog, ContentHash, ContentKind, ContentRecord, DEFAULT_MAX_CATALOG_RECORDS,
 };
 
+use crate::language::{
+    AsciiTokens, EnglishPack, LanguagePack, QueryTokens, SystemLanguagePack, UmlautFoldedTokens,
+    VerbText,
+};
 use crate::web::FixedStr;
 use crate::{
-    match_weight, score_to_confidence, tokenize_query, IntentKind, Intents, CONFIDENCE_THRESHOLD,
-    MAX_SUGGESTIONS, MAX_TOKEN_BYTES,
+    match_weight, score_to_confidence, IntentKind, Intents, CONFIDENCE_THRESHOLD, MAX_SUGGESTIONS,
+    MAX_TOKEN_BYTES,
 };
 
 /// Maximum UTF-8 byte length of an open task title or manifest app label.
@@ -69,75 +73,36 @@ impl QuickAction {
         Self::BrightnessDown,
     ];
 
-    /// Human-readable label shown in the Central Intent Surface.
+    /// Human-readable label shown in the Central Intent Surface (English default).
     #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::ToggleDarkMode => "Toggle Dark / Light Mode (Dunkelmodus)",
-            Self::VolumeUp => "Volume Up (Lauter)",
-            Self::VolumeDown => "Volume Down (Leiser)",
-            Self::ToggleMute => "Toggle Mute (Stumm)",
-            Self::BrightnessUp => "Brightness Up (Heller)",
-            Self::BrightnessDown => "Brightness Down (Dunkler)",
-        }
+    pub fn label(self) -> &'static str {
+        self.label_for(&EnglishPack::new())
     }
 
-    /// Brief non-intrusive default confirmation shown without stealing focus.
+    /// Localized action label supplied by `pack`.
     #[must_use]
-    pub const fn default_confirmation(self) -> &'static str {
-        match self {
-            Self::ToggleDarkMode => "Toggled appearance theme",
-            Self::VolumeUp => "Volume increased",
-            Self::VolumeDown => "Volume decreased",
-            Self::ToggleMute => "Toggled mute",
-            Self::BrightnessUp => "Brightness increased",
-            Self::BrightnessDown => "Brightness decreased",
-        }
+    pub fn label_for<P: LanguagePack>(self, pack: &P) -> &'static str {
+        pack.quick_action_vocab(self).label()
     }
 
-    /// Bilingual DE + EN seed tokens for probabilistic typo-tolerant matching.
+    /// Brief non-intrusive default confirmation shown without stealing focus (English default).
     #[must_use]
-    const fn seeds(self) -> &'static [&'static str] {
-        match self {
-            Self::ToggleDarkMode => &[
-                "dark",
-                "darkmode",
-                "dunkelmodus",
-                "hellmodus",
-                "lightmode",
-                "nachtmodus",
-                "theme",
-            ],
-            Self::VolumeUp => &["lauter", "louder", "volup"],
-            Self::VolumeDown => &["leiser", "quieter", "voldown"],
-            Self::ToggleMute => &["mute", "stumm", "tonaus", "lautlos"],
-            Self::BrightnessUp => &["heller", "brighter"],
-            Self::BrightnessDown => &["dunkler", "dimmer"],
-        }
+    pub fn default_confirmation(self) -> &'static str {
+        self.confirmation_for(&EnglishPack::new())
     }
 
-    /// Multi-word bilingual phrase boost for two-token commands (e.g. `"volume up"`, `"dark mode"`).
+    /// Localized brief confirmation supplied by `pack`.
     #[must_use]
-    const fn phrase_pairs(self) -> &'static [(&'static str, &'static str)] {
-        match self {
-            Self::ToggleDarkMode => &[("dark", "mode"), ("light", "mode"), ("dunkel", "modus")],
-            Self::VolumeUp => &[("volume", "up"), ("ton", "lauter"), ("lautstaerke", "hoch")],
-            Self::VolumeDown => &[
-                ("volume", "down"),
-                ("ton", "leiser"),
-                ("lautstaerke", "runter"),
-            ],
-            Self::ToggleMute => &[("ton", "aus"), ("volume", "mute"), ("audio", "mute")],
-            Self::BrightnessUp => &[("brightness", "up"), ("helligkeit", "hoch")],
-            Self::BrightnessDown => &[("brightness", "down"), ("helligkeit", "runter")],
-        }
+    pub fn confirmation_for<P: LanguagePack>(self, pack: &P) -> &'static str {
+        pack.quick_action_vocab(self).confirmation()
     }
 
-    /// Scores how well `tokens` match this quick action's bilingual phrases and seeds.
+    /// Scores how well `tokens` match this quick action's language-pure phrases and seeds from `pack`.
     #[must_use]
-    fn score(self, tokens: &crate::TokenList) -> u32 {
+    fn score_in<P: LanguagePack>(self, tokens: &crate::TokenList, pack: &P) -> u32 {
+        let vocab = pack.quick_action_vocab(self);
         let mut total = 0u32;
-        for &(first, second) in self.phrase_pairs() {
+        for &(first, second) in vocab.phrases() {
             let has_first = tokens.iter().any(|tok| match_weight(tok, first, 80) >= 40);
             let has_second = tokens.iter().any(|tok| match_weight(tok, second, 80) >= 40);
             if has_first && has_second {
@@ -146,7 +111,7 @@ impl QuickAction {
         }
         for tok in tokens.iter() {
             let mut best = 0u32;
-            for &seed in self.seeds() {
+            for &seed in vocab.seeds() {
                 let w = match_weight(tok, seed, 80);
                 if w > best {
                     best = w;
@@ -443,19 +408,85 @@ pub const MAX_SHORTCUT_BADGE_BYTES: usize = 16;
 /// Maximum app-command hits buffered per [`AppCommandLookup::resolve`] call.
 const MAX_APP_COMMAND_HITS: usize = 16;
 
+/// Semantic OS-standard desktop & editor action verbs whose localized labels and search
+/// vocabularies are provided centrally by the active [`LanguagePack`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StandardVerb {
+    Undo,
+    Redo,
+    Copy,
+    Cut,
+    Paste,
+    Bold,
+    Italic,
+    Heading,
+    List,
+    ZoomIn,
+    ZoomOut,
+    LineStart,
+    LineEnd,
+    DocStart,
+    DocEnd,
+    PrevWord,
+    NextWord,
+    MoveLineUp,
+    MoveLineDown,
+    NextDiagnostic,
+    ToggleMode,
+}
+
+/// Text source for an [`AppCommandSpec`]: either a semantic OS [`StandardVerb`] resolved through
+/// the active [`LanguagePack`], or app-specific custom text for domain-unique commands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandText {
+    /// OS-standard verb localized automatically by the active [`LanguagePack`].
+    Verb(StandardVerb),
+    /// App-specific custom command label and search keywords.
+    Custom {
+        label: &'static str,
+        keywords: &'static str,
+    },
+}
+
 /// Immutable specification of one executable app command discoverable through Intent Search,
-/// pairing an opaque `AppInput::Action` identifier with bilingual search vocabulary and a
-/// right-aligned shortcut legend.
+/// pairing an opaque `AppInput::Action` identifier with either an OS [`StandardVerb`] or custom
+/// search vocabulary and a right-aligned shortcut legend.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AppCommandSpec {
     action_id: u16,
-    label: &'static str,
-    keywords: &'static str,
+    text: CommandText,
     shortcut: &'static str,
 }
 
 impl AppCommandSpec {
     /// Code-free primary constructor.
+    #[must_use]
+    pub const fn from_parts(action_id: u16, text: CommandText, shortcut: &'static str) -> Self {
+        Self {
+            action_id,
+            text,
+            shortcut,
+        }
+    }
+
+    /// Secondary constructor binding an opaque `action_id` to an OS [`StandardVerb`].
+    #[must_use]
+    pub const fn verb(action_id: u16, verb: StandardVerb, shortcut: &'static str) -> Self {
+        Self::from_parts(action_id, CommandText::Verb(verb), shortcut)
+    }
+
+    /// Secondary constructor binding an opaque `action_id` to app-specific custom text.
+    #[must_use]
+    pub const fn custom(
+        action_id: u16,
+        label: &'static str,
+        keywords: &'static str,
+        shortcut: &'static str,
+    ) -> Self {
+        Self::from_parts(action_id, CommandText::Custom { label, keywords }, shortcut)
+    }
+
+    /// Secondary constructor alias for custom app commands.
     #[must_use]
     pub const fn new(
         action_id: u16,
@@ -463,12 +494,7 @@ impl AppCommandSpec {
         keywords: &'static str,
         shortcut: &'static str,
     ) -> Self {
-        Self {
-            action_id,
-            label,
-            keywords,
-            shortcut,
-        }
+        Self::custom(action_id, label, keywords, shortcut)
     }
 
     /// Opaque app-internal action identifier delivered via `AppInput::Action`.
@@ -477,10 +503,25 @@ impl AppCommandSpec {
         self.action_id
     }
 
-    /// Human-readable command label displayed in Intent Search.
+    /// Declarative text specification (`StandardVerb` or custom text).
     #[must_use]
-    pub const fn label(self) -> &'static str {
-        self.label
+    pub const fn text(self) -> CommandText {
+        self.text
+    }
+
+    /// Resolves localized `(label, keywords)` using `pack`.
+    #[must_use]
+    pub fn resolve_text<P: LanguagePack>(self, pack: &P) -> VerbText {
+        match self.text {
+            CommandText::Verb(verb) => pack.verb_text(verb),
+            CommandText::Custom { label, keywords } => VerbText::new(label, keywords),
+        }
+    }
+
+    /// Human-readable command label in the English default language pack.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        self.resolve_text(&EnglishPack::new()).label()
     }
 
     /// Right-aligned shortcut legend (e.g. `"U"`, `"SHIFT+W"`).
@@ -489,16 +530,23 @@ impl AppCommandSpec {
         self.shortcut
     }
 
-    /// Evaluates how well this command matches `query`, returning a [`RankedProposal`] for
-    /// `task_id` when confidence reaches [`CONFIDENCE_THRESHOLD`] (Tell, Don't Ask).
+    /// Evaluates how well this command matches `query` under `pack`, returning a localized
+    /// [`RankedProposal`] for `task_id` when confidence reaches [`CONFIDENCE_THRESHOLD`]
+    /// (Tell, Don't Ask).
     #[must_use]
-    pub fn match_proposal(self, task_id: u16, query: &str) -> Option<RankedProposal> {
-        let query_tokens = tokenize_query(query);
-        if query_tokens.len() == 0 {
+    pub fn match_proposal_in<P: LanguagePack>(
+        self,
+        task_id: u16,
+        query: &str,
+        pack: &P,
+    ) -> Option<RankedProposal> {
+        let query_tokens = pack.tokenize(query);
+        if query_tokens.is_empty() {
             return None;
         }
-        let label_tokens = tokenize_query(self.label);
-        let keyword_tokens = tokenize_query(self.keywords);
+        let resolved = self.resolve_text(pack);
+        let label_tokens = pack.tokenize(resolved.label());
+        let keyword_tokens = pack.tokenize(resolved.keywords());
         let mut evidence = 0u32;
         let mut matched = 0u32;
 
@@ -528,12 +576,18 @@ impl AppCommandSpec {
             ResolvedAction::AppCommand {
                 task_id,
                 action_id: self.action_id,
-                label: FixedStr::from_str_truncating(self.label),
+                label: FixedStr::from_str_truncating(resolved.label()),
                 shortcut: FixedStr::from_str_truncating(self.shortcut),
             },
             conf,
             score,
         ))
+    }
+
+    /// Evaluates how well this command matches `query` in the English default language pack.
+    #[must_use]
+    pub fn match_proposal(self, task_id: u16, query: &str) -> Option<RankedProposal> {
+        self.match_proposal_in(task_id, query, &EnglishPack::new())
     }
 }
 
@@ -621,30 +675,37 @@ impl ResolvedAction {
         }
     }
 
-    /// Formats the human-readable label into a stack-allocated [`FixedStr`].
+    /// Formats the localized human-readable label using `pack` into a stack-allocated [`FixedStr`].
     #[must_use]
-    pub fn label_text(self) -> FixedStr<MAX_PROPOSAL_LABEL_BYTES> {
+    pub fn label_for<P: LanguagePack>(self, pack: &P) -> FixedStr<MAX_PROPOSAL_LABEL_BYTES> {
+        let prefixes = pack.proposal_prefixes();
         match self {
-            Self::BuiltIn(kind) => FixedStr::from_str_truncating(kind.label()),
+            Self::BuiltIn(kind) => FixedStr::from_str_truncating(pack.intent_label(kind)),
             Self::SwitchTask { title, .. } => {
                 let mut writer = FixedOutput::<MAX_PROPOSAL_LABEL_BYTES>::new();
-                let _ = write!(writer, "Switch to: {}", title.as_str());
+                let _ = write!(writer, "{}: {}", prefixes.switch_to(), title.as_str());
                 writer.finish()
             }
             Self::LaunchApp { label, .. } => {
                 let mut writer = FixedOutput::<MAX_PROPOSAL_LABEL_BYTES>::new();
-                let _ = write!(writer, "Launch: {}", label.as_str());
+                let _ = write!(writer, "{}: {}", prefixes.launch(), label.as_str());
                 writer.finish()
             }
             Self::OpenContent { title, .. } => {
                 let mut writer = FixedOutput::<MAX_PROPOSAL_LABEL_BYTES>::new();
-                let _ = write!(writer, "Open: {}", title.as_str());
+                let _ = write!(writer, "{}: {}", prefixes.open(), title.as_str());
                 writer.finish()
             }
-            Self::QuickSystem(action) => FixedStr::from_str_truncating(action.label()),
+            Self::QuickSystem(action) => FixedStr::from_str_truncating(action.label_for(pack)),
             Self::InlineAnswer(answer) => answer.summary_fixed(),
             Self::AppCommand { label, .. } => FixedStr::from_str_truncating(label.as_str()),
         }
+    }
+
+    /// Formats the human-readable label in the English default language pack.
+    #[must_use]
+    pub fn label_text(self) -> FixedStr<MAX_PROPOSAL_LABEL_BYTES> {
+        self.label_for(&EnglishPack::new())
     }
 }
 
@@ -695,6 +756,12 @@ impl RankedProposal {
     #[must_use]
     pub const fn is_web(self) -> bool {
         self.action.is_web()
+    }
+
+    /// Formatted display label localized with `pack`.
+    #[must_use]
+    pub fn label_for<P: LanguagePack>(self, pack: &P) -> FixedStr<MAX_PROPOSAL_LABEL_BYTES> {
+        self.action.label_for(pack)
     }
 
     /// Formatted display label (e.g., `"Switch to: Build Badger OS"`).
@@ -781,7 +848,7 @@ impl<R: IntentLookup + ?Sized> IntentLookup for &R {
     }
 }
 
-impl IntentLookup for Intents {
+impl<P: LanguagePack> IntentLookup for Intents<P> {
     fn resolve(&self, query: &str) -> ProposalList {
         let mut out = ProposalList::empty();
         for suggestion in self.rank(query).iter() {
@@ -851,12 +918,13 @@ impl<R: IntentLookup, const MAX_TASKS: usize> IntentLookup for OpenTaskLookup<R,
             return base;
         }
 
-        let query_tokens = tokenize_query(trimmed);
+        let tokenizer = UmlautFoldedTokens::new(AsciiTokens::new());
+        let query_tokens = tokenizer.tokens(trimmed);
         let mut matched = [None; MAX_TASKS];
         let mut matched_len = 0usize;
 
         for task in self.tasks[..self.len].iter().flatten().copied() {
-            let score = score_open_task(task, &query_tokens);
+            let score = score_open_task(task, &query_tokens, &tokenizer);
             if score >= OPEN_TASK_MIN_SCORE {
                 let conf = score_to_confidence(score).max(75);
                 matched[matched_len] = Some(RankedProposal::new(
@@ -951,12 +1019,13 @@ impl<R: IntentLookup, const MAX_ENTRIES: usize> IntentLookup for ManifestLookup<
             return base;
         }
 
-        let query_tokens = tokenize_query(trimmed);
+        let tokenizer = UmlautFoldedTokens::new(AsciiTokens::new());
+        let query_tokens = tokenizer.tokens(trimmed);
         let mut manifest_hits = [None; MAX_ENTRIES];
         let mut hit_len = 0usize;
 
         for entry in self.entries[..self.len].iter().flatten().copied() {
-            let score = score_manifest_entry(&entry, &query_tokens);
+            let score = score_manifest_entry(&entry, &query_tokens, &tokenizer);
             let conf = score_to_confidence(score);
             if conf >= CONFIDENCE_THRESHOLD {
                 manifest_hits[hit_len] = Some(RankedProposal::new(
@@ -1018,12 +1087,13 @@ impl<R: IntentLookup, const MAX_RECORDS: usize> IntentLookup
             return base;
         }
 
-        let query_tokens = tokenize_query(trimmed);
+        let tokenizer = UmlautFoldedTokens::new(AsciiTokens::new());
+        let query_tokens = tokenizer.tokens(trimmed);
         let mut hits = [None; MAX_RECORDS];
         let mut hit_len = 0usize;
 
         for record in self.catalog.records() {
-            let score = score_content_record(record, &query_tokens);
+            let score = score_content_record(record, &query_tokens, &tokenizer);
             let conf = score_to_confidence(score);
             if conf >= CONFIDENCE_THRESHOLD && hit_len < hits.len() {
                 hits[hit_len] = Some(RankedProposal::new(
@@ -1047,27 +1117,43 @@ impl<R: IntentLookup, const MAX_RECORDS: usize> IntentLookup
 }
 
 /// [`IntentLookup`] decorator ranking executable commands published by the focused app task
-/// alongside their shortcut badges, without coupling `badger-intent` to any specific application.
+/// alongside their shortcut badges using a language-pure [`LanguagePack`], without coupling
+/// `badger-intent` to any specific application.
 #[derive(Clone, Copy, Debug)]
-pub struct AppCommandLookup<'a, R> {
+pub struct AppCommandLookup<'a, R, P = SystemLanguagePack> {
     origin: R,
     task_id: u16,
     commands: &'a [AppCommandSpec],
+    pack: P,
 }
 
-impl<'a, R> AppCommandLookup<'a, R> {
-    /// Code-free primary constructor decorating `origin`.
+impl<'a, R> AppCommandLookup<'a, R, SystemLanguagePack> {
+    /// Secondary constructor decorating `origin` with the deterministic English default pack.
     #[must_use]
     pub const fn new(origin: R, task_id: u16, commands: &'a [AppCommandSpec]) -> Self {
+        Self::for_language(origin, task_id, commands, SystemLanguagePack::english())
+    }
+}
+
+impl<'a, R, P> AppCommandLookup<'a, R, P> {
+    /// Code-free primary constructor decorating `origin` with `pack`.
+    #[must_use]
+    pub const fn for_language(
+        origin: R,
+        task_id: u16,
+        commands: &'a [AppCommandSpec],
+        pack: P,
+    ) -> Self {
         Self {
             origin,
             task_id,
             commands,
+            pack,
         }
     }
 }
 
-impl<R: IntentLookup> IntentLookup for AppCommandLookup<'_, R> {
+impl<R: IntentLookup, P: LanguagePack> IntentLookup for AppCommandLookup<'_, R, P> {
     fn resolve(&self, query: &str) -> ProposalList {
         let trimmed = query.trim();
         let base = self.origin.resolve(query);
@@ -1078,7 +1164,7 @@ impl<R: IntentLookup> IntentLookup for AppCommandLookup<'_, R> {
         let mut hits = [None; MAX_APP_COMMAND_HITS];
         let mut hit_len = 0usize;
         for &cmd in self.commands {
-            if let Some(proposal) = cmd.match_proposal(self.task_id, trimmed) {
+            if let Some(proposal) = cmd.match_proposal_in(self.task_id, trimmed, &self.pack) {
                 if hit_len < hits.len() {
                     hits[hit_len] = Some(proposal);
                     hit_len += 1;
@@ -1155,13 +1241,17 @@ fn merge_ranked_proposals(hits: &mut [Option<RankedProposal>], base: ProposalLis
     out
 }
 
-fn score_content_record(record: &ContentRecord, query_tokens: &crate::TokenList) -> u32 {
-    if query_tokens.len() == 0 {
+fn score_content_record<T: QueryTokens>(
+    record: &ContentRecord,
+    query_tokens: &crate::TokenList,
+    tokenizer: &T,
+) -> u32 {
+    if query_tokens.is_empty() {
         return 0;
     }
 
-    let title_tokens = tokenize_query(record.title().as_str());
-    let kind_tokens = tokenize_query(record.kind().label());
+    let title_tokens = tokenizer.tokens(record.title().as_str());
+    let kind_tokens = tokenizer.tokens(record.kind().label());
     let mut evidence = 0u32;
     let mut matched = 0u32;
 
@@ -1171,7 +1261,7 @@ fn score_content_record(record: &ContentRecord, query_tokens: &crate::TokenList)
             best = best.max(match_weight(qtok, ttok, 90));
         }
         for tag in record.tags() {
-            for tag_tok in tokenize_query(tag.as_str()).iter() {
+            for tag_tok in tokenizer.tokens(tag.as_str()).iter() {
                 best = best.max(match_weight(qtok, tag_tok, 86));
             }
         }
@@ -1224,12 +1314,16 @@ impl<R: IntentLookup> IntentLookup for OfflineOnlyLookup<R> {
     }
 }
 
-fn score_open_task(task: OpenTaskRef, query_tokens: &crate::TokenList) -> u32 {
-    if query_tokens.len() == 0 {
+fn score_open_task<T: QueryTokens>(
+    task: OpenTaskRef,
+    query_tokens: &crate::TokenList,
+    tokenizer: &T,
+) -> u32 {
+    if query_tokens.is_empty() {
         return 0;
     }
-    let title_tokens = tokenize_query(task.title());
-    if title_tokens.len() == 0 {
+    let title_tokens = tokenizer.tokens(task.title());
+    if title_tokens.is_empty() {
         return 0;
     }
 
@@ -1259,8 +1353,12 @@ fn score_open_task(task: OpenTaskRef, query_tokens: &crate::TokenList) -> u32 {
         .saturating_add(attention_bonus)
 }
 
-fn score_manifest_entry(entry: &ManifestIntentEntry, query_tokens: &crate::TokenList) -> u32 {
-    if query_tokens.len() == 0 {
+fn score_manifest_entry<T: QueryTokens>(
+    entry: &ManifestIntentEntry,
+    query_tokens: &crate::TokenList,
+    tokenizer: &T,
+) -> u32 {
+    if query_tokens.is_empty() {
         return 0;
     }
     let mut evidence = 0u32;
@@ -1269,7 +1367,7 @@ fn score_manifest_entry(entry: &ManifestIntentEntry, query_tokens: &crate::Token
     for qtok in query_tokens.iter() {
         let mut best = 0u32;
         for seed in entry.seeds() {
-            let seed_tokens = tokenize_query(seed);
+            let seed_tokens = tokenizer.tokens(seed);
             for stok in seed_tokens.iter() {
                 let hit = match_weight(qtok, stok, 74);
                 if hit > best {
@@ -1278,7 +1376,7 @@ fn score_manifest_entry(entry: &ManifestIntentEntry, query_tokens: &crate::Token
             }
         }
         // Also match against the app's own label words.
-        let label_tokens = tokenize_query(entry.label());
+        let label_tokens = tokenizer.tokens(entry.label());
         for ltok in label_tokens.iter() {
             let hit = match_weight(qtok, ltok, 76);
             if hit > best {
@@ -1348,17 +1446,27 @@ impl<const N: usize> fmt::Write for FixedOutput<N> {
 }
 
 /// [`IntentLookup`] decorator surfacing trivial one-shot [`QuickAction`]s (ADR-005
-/// focus-preservation exception: dark mode, volume, brightness) when the query matches them.
+/// focus-preservation exception: dark mode, volume, brightness) in a single language-pure
+/// [`LanguagePack`].
 #[derive(Clone, Copy, Debug)]
-pub struct QuickActionLookup<R> {
+pub struct QuickActionLookup<R, P = SystemLanguagePack> {
     origin: R,
+    pack: P,
 }
 
-impl<R> QuickActionLookup<R> {
-    /// Code-free primary constructor wrapping `origin`.
+impl<R> QuickActionLookup<R, SystemLanguagePack> {
+    /// Secondary constructor wrapping `origin` with the deterministic English default pack.
     #[must_use]
     pub const fn new(origin: R) -> Self {
-        Self { origin }
+        Self::for_language(origin, SystemLanguagePack::english())
+    }
+}
+
+impl<R, P> QuickActionLookup<R, P> {
+    /// Code-free primary constructor wrapping `origin` with `pack`.
+    #[must_use]
+    pub const fn for_language(origin: R, pack: P) -> Self {
+        Self { origin, pack }
     }
 
     /// Read-only access to the wrapped resolver.
@@ -1368,11 +1476,11 @@ impl<R> QuickActionLookup<R> {
     }
 }
 
-impl<R: IntentLookup> IntentLookup for QuickActionLookup<R> {
+impl<R: IntentLookup, P: LanguagePack> IntentLookup for QuickActionLookup<R, P> {
     fn resolve(&self, query: &str) -> ProposalList {
         let base = self.origin.resolve(query);
-        let tokens = tokenize_query(query);
-        if tokens.len() == 0 {
+        let tokens = self.pack.tokenize(query);
+        if tokens.is_empty() {
             return base;
         }
 
@@ -1380,7 +1488,7 @@ impl<R: IntentLookup> IntentLookup for QuickActionLookup<R> {
         let mut match_count = 0usize;
 
         for action in QuickAction::ALL {
-            let score = action.score(&tokens);
+            let score = action.score_in(&tokens, &self.pack);
             if score >= QUICK_ACTION_MIN_SCORE {
                 let proposal = RankedProposal::new(
                     ResolvedAction::QuickSystem(action),
@@ -1532,6 +1640,11 @@ impl<R, S> InlineAnswerLookup<R, S> {
     #[must_use]
     pub const fn origin(&self) -> &R {
         &self.origin
+    }
+
+    /// Mutable access to the wrapped [`IntentLookup`].
+    pub fn origin_mut(&mut self) -> &mut R {
+        &mut self.origin
     }
 }
 
@@ -1715,17 +1828,17 @@ mod tests {
         }
 
         let sticky = StickyIntentLookup::new(CountingLookup::new(Intents::new()));
-        let first = sticky.resolve("rechner");
-        let second = sticky.resolve("rechner");
+        let first = sticky.resolve("calculator");
+        let second = sticky.resolve("calculator");
         assert_eq!(first, second);
         assert_eq!(sticky.inner().calls(), 1);
 
-        let changed = sticky.resolve("tabelle");
+        let changed = sticky.resolve("spreadsheet");
         assert_ne!(first, changed);
         assert_eq!(sticky.inner().calls(), 2);
 
         sticky.invalidate();
-        let after_invalidation = sticky.resolve("tabelle");
+        let after_invalidation = sticky.resolve("spreadsheet");
         assert_eq!(changed, after_invalidation);
         assert_eq!(sticky.inner().calls(), 3);
     }
@@ -1782,17 +1895,25 @@ mod tests {
     }
 
     #[test]
-    fn app_command_lookup_matches_bilingual_queries_and_preserves_shortcut_badge() {
-        const COMMANDS: [AppCommandSpec; 2] = [
-            AppCommandSpec::new(1, "Undo", "undo rueckgaengig revert", "U"),
-            AppCommandSpec::new(17, "Bold", "bold fett strong", "B"),
-        ];
-        let lookup =
-            AppCommandLookup::new(FakeIntentLookup::new(ProposalList::empty()), 7, &COMMANDS);
+    fn app_command_lookup_resolves_standard_verbs_per_language_without_false_friends() {
+        use crate::language::GermanPack;
 
-        let de = lookup.resolve("rückgängig");
-        let top = de.top().expect("german undo match");
-        assert_eq!(top.label_text().as_str(), "Undo");
+        const COMMANDS: [AppCommandSpec; 2] = [
+            AppCommandSpec::verb(1, StandardVerb::Undo, "U"),
+            AppCommandSpec::verb(17, StandardVerb::Bold, "B"),
+        ];
+
+        // German language pack: "rückgängig" -> "Rückgängig", "fett" -> "Fett",
+        // and German word "bald" MUST NOT trigger Bold!
+        let de_lookup = AppCommandLookup::for_language(
+            FakeIntentLookup::new(ProposalList::empty()),
+            7,
+            &COMMANDS,
+            GermanPack::new(),
+        );
+        let de_undo = de_lookup.resolve("rückgängig");
+        let top = de_undo.top().expect("german undo match");
+        assert_eq!(top.label_text().as_str(), "Rückgängig");
         assert_eq!(top.category(), "App Command");
         assert_eq!(top.shortcut_badge(), Some("U"));
         assert!(matches!(
@@ -1804,19 +1925,49 @@ mod tests {
             }
         ));
 
-        let bold = lookup.resolve("fett");
-        let bold_top = bold.top().expect("german bold match");
+        let de_bold = de_lookup.resolve("fett");
+        let bold_top = de_bold.top().expect("german bold match");
+        assert_eq!(bold_top.label_text().as_str(), "Fett");
         assert_eq!(bold_top.shortcut_badge(), Some("B"));
-        assert!(matches!(
-            bold_top.action(),
-            ResolvedAction::AppCommand {
-                task_id: 7,
-                action_id: 17,
-                ..
-            }
-        ));
+
+        // False-friend regression: "bald" (German "soon") must NOT match Bold!
+        assert!(de_lookup.resolve("bald").is_empty());
+
+        // English language pack: "undo" -> "Undo", "bold" -> "Bold".
+        let en_lookup =
+            AppCommandLookup::new(FakeIntentLookup::new(ProposalList::empty()), 7, &COMMANDS);
+        let en_undo = en_lookup.resolve("undo");
+        assert_eq!(en_undo.top().unwrap().label_text().as_str(), "Undo");
+        let en_bold = en_lookup.resolve("bold");
+        assert_eq!(en_bold.top().unwrap().label_text().as_str(), "Bold");
+        assert!(en_lookup.resolve("fett").is_empty());
+
+        // QuickActionLookup is also strictly language-pure ("heller" does not fire in EN).
+        let en_quick = QuickActionLookup::new(FakeIntentLookup::new(ProposalList::empty()));
+        assert!(en_quick.resolve("heller").is_empty());
+        assert_eq!(
+            en_quick.resolve("brighter").top().unwrap().action(),
+            ResolvedAction::QuickSystem(QuickAction::BrightnessUp)
+        );
+        let de_quick = QuickActionLookup::for_language(
+            FakeIntentLookup::new(ProposalList::empty()),
+            GermanPack::new(),
+        );
+        assert_eq!(
+            de_quick.resolve("heller").top().unwrap().action(),
+            ResolvedAction::QuickSystem(QuickAction::BrightnessUp)
+        );
+        assert_eq!(
+            de_quick
+                .resolve("heller")
+                .top()
+                .unwrap()
+                .label_for(&GermanPack::new())
+                .as_str(),
+            "Heller"
+        );
 
         // Empty query delegates cleanly to origin without returning commands.
-        assert!(lookup.resolve("   ").is_empty());
+        assert!(en_lookup.resolve("   ").is_empty());
     }
 }

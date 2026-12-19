@@ -5,20 +5,22 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use badger_abi::{CapSlot, ChannelHandle, TaskStatus};
+use badger_abi::{
+    CapSlot, ChannelHandle, DefaultLocalized, LanguageEntry, LanguageTag, TaskStatus,
+};
 use badger_calc::{BudgetedEvaluator, CalcInlineAnswer, CalcSession, ParsedEvaluator};
 use badger_compositor::{
     AppCommandSpec, AppHost, AppInput, CardBody, Chrome, ClampedListNav, CyclicListNav,
     DesktopCommand, DesktopCompositor, DesktopControls, DesktopKeyControls, DesktopLayoutMetrics,
-    DesktopScene, GateChrome, GateControls, GateFocus, GateGeometry, GateKeyControls,
-    GatePointerControls, GatePowerMenuControls, GatePowerMenuState, GatePowerOption, HitRegion,
-    InputEvent, IntentOverlay, KeyHint, NavDirection, NavFocus, PixelChecksum, PointerControls,
-    PowerAction, PowerModalControls, PowerModalState, RailPeek, RailView, RealmGateCommand,
-    RealmGateCompositor, RealmGateScene, RealmGateStatus, Rect, ResponsiveSplitLayout,
-    SearchVisibility, SettingsControls, ShortcutPopupControls, ShortcutPopupState, ShortcutSheet,
-    SliceFramebuffer, SplitFocusControls, StatusPillAction, StatusTelemetry, UiFault, UiFrame,
-    UiGeometry, UiLayout, UiNode, UiTree, UiTreeSource, VerifiedAppHost, VerticalDirection,
-    VerticalStep, VisualPreferences, DEFAULT_RAIL_PEEK_MS,
+    DesktopScene, DesktopStrings, GateChrome, GateControls, GateFocus, GateGeometry,
+    GateKeyControls, GatePointerControls, GatePowerMenuControls, GatePowerMenuState,
+    GatePowerOption, HitRegion, InputEvent, IntentOverlay, KeyHint, NavDirection, NavFocus,
+    PixelChecksum, PointerControls, PowerAction, PowerModalControls, PowerModalState, RailPeek,
+    RailView, RealmGateCommand, RealmGateCompositor, RealmGateScene, RealmGateStatus, Rect,
+    ResponsiveSplitLayout, SearchVisibility, SettingsControls, ShortcutPopupControls,
+    ShortcutPopupState, ShortcutSheet, SliceFramebuffer, SplitFocusControls, StatusPillAction,
+    StatusTelemetry, UiFault, UiFrame, UiGeometry, UiLayout, UiNode, UiTree, UiTreeSource,
+    VerifiedAppHost, VerticalDirection, VerticalStep, VisualPreferences, DEFAULT_RAIL_PEEK_MS,
 };
 use badger_core::{
     Console, FakeMachinePower, IrqLine, Kernel, KernelEvent, KernelIntent, LiveKernel,
@@ -28,7 +30,7 @@ use badger_core::{
 use badger_dma::CoherentCache;
 use badger_intent::{
     AppCommandLookup, InlineAnswerLookup, IntentKind, IntentLookup, Intents, OpenTaskLookup,
-    OpenTaskRef, ProposalList, QuickAction, ResolvedAction, StickyIntentLookup,
+    OpenTaskRef, ProposalList, QuickAction, ResolvedAction, StickyIntentLookup, SystemLanguagePack,
 };
 use badger_privacy::{
     AuditedConsole, AuthFault, LockoutConsole, OperatorConsole, RingAuditLog, SecureAttentionKey,
@@ -48,8 +50,8 @@ use badger_virtio_gpu::{
 };
 use badger_virtio_input::{
     evdev, AuditedInputSource, CountedInputSource, EvdevInputSource, FakeRawEventSource,
-    InputSource, NoToggleRepeatRawSource, PointerBounds, RawInputEvent, ResizableInput,
-    RingInputLog, VirtioInput, VirtioInputMemory,
+    InputSource, LocalizedInput, LocalizedKeymap, NoToggleRepeatRawSource, PointerBounds,
+    RawInputEvent, ResizableInput, RingInputLog, VirtioInput, VirtioInputMemory,
 };
 use badger_workspace::{
     RailMode, SplitSlot, TaskId, TaskKind, Workspace, WorkspaceLayout, MAX_WORKSPACE_TASKS,
@@ -185,6 +187,7 @@ type LiveInput = AuditedInputSource<
             NoToggleRepeatRawSource<
                 VirtioInput<'static, Aarch64VirtioBus, CoherentCache, LinearOffsetMap>,
             >,
+            LocalizedKeymap,
         >,
     >,
     RingInputLog<8>,
@@ -231,12 +234,17 @@ impl IntentBar {
         true
     }
 
-    fn push_ascii(&mut self, ch: char) -> bool {
-        if !ch.is_ascii() || self.len >= self.query.len() {
+    fn push_char(&mut self, ch: char) -> bool {
+        if ch.is_control() {
             return false;
         }
-        self.query[self.len] = ch as u8;
-        self.len += 1;
+        let mut encoded = [0u8; 4];
+        let bytes = ch.encode_utf8(&mut encoded).as_bytes();
+        if self.len + bytes.len() > self.query.len() {
+            return false;
+        }
+        self.query[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
         self.selected = 0;
         true
     }
@@ -245,7 +253,11 @@ impl IntentBar {
         if self.len == 0 {
             return false;
         }
-        self.len -= 1;
+        let mut next = self.len - 1;
+        while next > 0 && (self.query[next] & 0xC0) == 0x80 {
+            next -= 1;
+        }
+        self.len = next;
         true
     }
 }
@@ -1166,12 +1178,21 @@ impl IntentSurface {
         Self { engine, bar }
     }
 
+    fn language_pack(&self) -> SystemLanguagePack {
+        *self.engine.inner().origin().language_pack()
+    }
+
+    fn set_language(&mut self, language: LanguageTag) {
+        self.engine.inner_mut().origin_mut().set_language(language);
+        self.engine.invalidate();
+    }
+
     fn clear(&mut self) {
         self.bar.clear();
     }
 
-    fn push_ascii(&mut self, ch: char) -> bool {
-        self.bar.push_ascii(ch)
+    fn push_char(&mut self, ch: char) -> bool {
+        self.bar.push_char(ch)
     }
 
     fn pop(&mut self) -> bool {
@@ -1200,7 +1221,8 @@ impl IntentSurface {
         let (task_id, commands) = workspace
             .focused_id()
             .map_or((0, &[][..]), |id| (id.raw(), apps.commands(id)));
-        AppCommandLookup::new(open_tasks, task_id, commands).resolve(self.bar.as_str())
+        AppCommandLookup::for_language(open_tasks, task_id, commands, self.language_pack())
+            .resolve(self.bar.as_str())
     }
 
     fn confirm(
@@ -1240,19 +1262,116 @@ impl IntentSurface {
     }
 }
 
-/// Selectable accessibility setting row inside the live System Settings card.
+/// Selectable setting row inside the live System Settings card (`Theme`, `TextSize`, `Language`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingsItem {
     Theme,
     TextSize,
+    Language,
 }
 
 impl SettingsItem {
-    const fn toggle(self) -> Self {
+    const ALL: [Self; 3] = [Self::Theme, Self::TextSize, Self::Language];
+
+    const fn index(self) -> usize {
         match self {
-            Self::Theme => Self::TextSize,
-            Self::TextSize => Self::Theme,
+            Self::Theme => 0,
+            Self::TextSize => 1,
+            Self::Language => 2,
         }
+    }
+
+    const fn from_index(idx: usize) -> Self {
+        match idx {
+            0 => Self::Theme,
+            1 => Self::TextSize,
+            _ => Self::Language,
+        }
+    }
+
+    fn step(self, direction: VerticalDirection) -> Self {
+        let nav = CyclicListNav::new(ClampedListNav::new());
+        let next = nav
+            .step(self.index(), direction, Self::ALL.len())
+            .unwrap_or(self.index());
+        Self::from_index(next)
+    }
+}
+
+/// Immutable localized strings for the System Settings card and hosted app shortcut sheets,
+/// resolved once at the language boundary.
+#[derive(Clone, Copy)]
+struct HostUiStrings {
+    settings_heading: &'static str,
+    theme_prefix: &'static str,
+    scale_prefix: &'static str,
+    language_prefix: &'static str,
+    language_value: &'static str,
+    keyboard_heading: &'static str,
+    key_select: &'static str,
+    key_change: &'static str,
+    key_shortcuts: &'static str,
+    calc_sheet: ShortcutSheet,
+    settings_sheet: ShortcutSheet,
+}
+
+const EN_CALC_SHEET: [KeyHint; 5] = [
+    KeyHint::new("0 - 9 / .", "ENTER NUMBER"),
+    KeyHint::new("+ - * / ( )", "OPERATORS"),
+    KeyHint::new("ENTER / =", "EVALUATE"),
+    KeyHint::new("BACKSPACE", "DELETE CHAR"),
+    KeyHint::new("C", "CLEAR ALL"),
+];
+const EN_SETTINGS_SHEET: [KeyHint; 3] = [
+    KeyHint::new("W / S", "SELECT SETTING"),
+    KeyHint::new("A / D / ENTER", "CYCLE VALUE"),
+    KeyHint::new("ALT+A / R / S", "SWITCH REGION"),
+];
+const DE_CALC_SHEET: [KeyHint; 5] = [
+    KeyHint::new("0 - 9 / .", "ZAHL EINGEBEN"),
+    KeyHint::new("+ - * / ( )", "OPERATOREN"),
+    KeyHint::new("ENTER / =", "BERECHNEN"),
+    KeyHint::new("BACKSPACE", "ZEICHEN LÖSCHEN"),
+    KeyHint::new("C", "ALLES LÖSCHEN"),
+];
+const DE_SETTINGS_SHEET: [KeyHint; 3] = [
+    KeyHint::new("W / S", "EINSTELLUNG WÄHLEN"),
+    KeyHint::new("A / D / ENTER", "WERT WECHSELN"),
+    KeyHint::new("ALT+A / R / S", "BEREICH WECHSELN"),
+];
+
+impl HostUiStrings {
+    const EN: Self = Self {
+        settings_heading: "ACCESSIBILITY & DISPLAY",
+        theme_prefix: "THEME: ",
+        scale_prefix: "TEXT SIZE: ",
+        language_prefix: "LANGUAGE: ",
+        language_value: "ENGLISH (US)",
+        keyboard_heading: "KEYBOARD",
+        key_select: "W/S OR ARROWS: SELECT",
+        key_change: "ENTER OR A/D: CHANGE",
+        key_shortcuts: "CTRL+H: THEME | CTRL+=: SIZE",
+        calc_sheet: ShortcutSheet::new("CALCULATOR", &EN_CALC_SHEET),
+        settings_sheet: ShortcutSheet::new("SETTINGS", &EN_SETTINGS_SHEET),
+    };
+
+    const DE: Self = Self {
+        settings_heading: "BARRIEREFREIHEIT & ANZEIGE",
+        theme_prefix: "DESIGN: ",
+        scale_prefix: "TEXTGRÖSSE: ",
+        language_prefix: "SPRACHE: ",
+        language_value: "DEUTSCH (DE)",
+        keyboard_heading: "TASTATUR",
+        key_select: "W/S ODER PFEILE: WÄHLEN",
+        key_change: "ENTER ODER A/D: ÄNDERN",
+        key_shortcuts: "CTRL+H: DESIGN | CTRL+=: GRÖSSE",
+        calc_sheet: ShortcutSheet::new("RECHNER", &DE_CALC_SHEET),
+        settings_sheet: ShortcutSheet::new("EINSTELLUNGEN", &DE_SETTINGS_SHEET),
+    };
+
+    fn for_language(language: LanguageTag) -> Self {
+        DefaultLocalized::new(LanguageEntry::new(LanguageTag::DE, Self::DE), Self::EN)
+            .resolve(language)
     }
 }
 
@@ -1283,25 +1402,42 @@ impl<const N: usize> PrefixedLabel<N> {
     }
 }
 
-/// Immutable System Settings state pairing active [`VisualPreferences`] with the highlighted
-/// [`SettingsItem`] for keyboard navigation inside `TaskKind::Settings`.
+/// Immutable System Settings state pairing active [`VisualPreferences`], active OS
+/// [`LanguageTag`], and the highlighted [`SettingsItem`] inside `TaskKind::Settings`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SettingsState {
     visual: VisualPreferences,
+    language: LanguageTag,
     selected: SettingsItem,
 }
 
 impl SettingsState {
-    const fn from_parts(visual: VisualPreferences, selected: SettingsItem) -> Self {
-        Self { visual, selected }
+    const fn from_parts(
+        visual: VisualPreferences,
+        language: LanguageTag,
+        selected: SettingsItem,
+    ) -> Self {
+        Self {
+            visual,
+            language,
+            selected,
+        }
     }
 
     const fn standard() -> Self {
-        Self::from_parts(VisualPreferences::standard(), SettingsItem::Theme)
+        Self::from_parts(
+            VisualPreferences::standard(),
+            LanguageTag::EN,
+            SettingsItem::Theme,
+        )
     }
 
     const fn visual(self) -> VisualPreferences {
         self.visual
+    }
+
+    const fn language(self) -> LanguageTag {
+        self.language
     }
 
     const fn selected(self) -> SettingsItem {
@@ -1309,31 +1445,49 @@ impl SettingsState {
     }
 
     const fn with_visual(self, visual: VisualPreferences) -> Self {
-        Self::from_parts(visual, self.selected)
+        Self::from_parts(visual, self.language, self.selected)
     }
 
-    const fn step(self) -> Self {
-        Self::from_parts(self.visual, self.selected.toggle())
+    const fn with_language(self, language: LanguageTag) -> Self {
+        Self::from_parts(self.visual, language, self.selected)
+    }
+
+    fn step(self, direction: VerticalDirection) -> Self {
+        Self::from_parts(self.visual, self.language, self.selected.step(direction))
     }
 
     const fn cycle_theme(self) -> Self {
-        Self::from_parts(self.visual.cycle_theme(), self.selected)
+        Self::from_parts(self.visual.cycle_theme(), self.language, self.selected)
     }
 
     const fn cycle_text_scale(self) -> Self {
-        Self::from_parts(self.visual.cycle_text_scale(), self.selected)
+        Self::from_parts(self.visual.cycle_text_scale(), self.language, self.selected)
     }
 
-    const fn toggle_selected(self) -> Self {
+    fn cycle_language(self) -> Self {
+        let supported = SystemLanguagePack::SUPPORTED;
+        let current = supported
+            .iter()
+            .position(|tag| tag.matches_base(self.language))
+            .unwrap_or(0);
+        let nav = CyclicListNav::new(ClampedListNav::new());
+        let next_idx = nav
+            .step(current, VerticalDirection::Down, supported.len())
+            .unwrap_or(0);
+        Self::from_parts(self.visual, supported[next_idx], self.selected)
+    }
+
+    fn toggle_selected(self) -> Self {
         match self.selected {
             SettingsItem::Theme => self.cycle_theme(),
             SettingsItem::TextSize => self.cycle_text_scale(),
+            SettingsItem::Language => self.cycle_language(),
         }
     }
 }
 
-/// Immutable ADR-001 [`UiTreeSource`] presenting live visual & accessibility preferences inside
-/// the System Settings card (`TaskKind::Settings`).
+/// Immutable ADR-001 [`UiTreeSource`] presenting live visual, accessibility, and language
+/// preferences inside the System Settings card (`TaskKind::Settings`).
 #[derive(Clone, Copy)]
 struct AccessibilitySettingsUi {
     settings: SettingsState,
@@ -1356,22 +1510,34 @@ impl AccessibilitySettingsUi {
 impl UiTreeSource for AccessibilitySettingsUi {
     fn ui_tree(&mut self) -> Result<UiTree, UiFault> {
         let visual = self.settings.visual();
-        let theme_label = PrefixedLabel::<40>::new("THEME: ", visual.theme().label());
-        let scale_label = PrefixedLabel::<40>::new("TEXT SIZE: ", visual.text_scale().label());
-        let tree = UiTree::empty()
-            .with(0, UiNode::heading("ACCESSIBILITY & DISPLAY")?)?
-            .with(
+        let strings = HostUiStrings::for_language(self.settings.language());
+        let theme_label = PrefixedLabel::<48>::new(strings.theme_prefix, visual.theme().label());
+        let scale_label =
+            PrefixedLabel::<48>::new(strings.scale_prefix, visual.text_scale().label());
+        let lang_label = PrefixedLabel::<48>::new(strings.language_prefix, strings.language_value);
+        let entries = [
+            (0, UiNode::heading(strings.settings_heading)?),
+            (
                 0,
                 self.row_node(SettingsItem::Theme, theme_label.as_str(), 1)?,
-            )?
-            .with(
+            ),
+            (
                 0,
                 self.row_node(SettingsItem::TextSize, scale_label.as_str(), 2)?,
-            )?
-            .with(0, UiNode::list("KEYBOARD")?)?
-            .with(1, UiNode::text("W/S OR ARROWS: SELECT")?)?
-            .with(1, UiNode::text("ENTER OR A/D: CHANGE")?)?
-            .with(1, UiNode::text("CTRL+H: THEME | CTRL+=: SIZE")?)?;
+            ),
+            (
+                0,
+                self.row_node(SettingsItem::Language, lang_label.as_str(), 3)?,
+            ),
+            (0, UiNode::list(strings.keyboard_heading)?),
+            (1, UiNode::text(strings.key_select)?),
+            (1, UiNode::text(strings.key_change)?),
+            (1, UiNode::text(strings.key_shortcuts)?),
+        ];
+        let mut tree = UiTree::empty();
+        for (depth, node) in entries {
+            tree = tree.with(depth, node)?;
+        }
         Ok(tree)
     }
 }
@@ -1496,6 +1662,7 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<MAX_SLOTS> {
                     DiagnosticList::empty(),
                 );
                 session.sync_clipboard(self.clipboard);
+                session.set_language(self.settings.language());
                 LocalApp::Text(session)
             }
             _ => return,
@@ -1573,7 +1740,22 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<MAX_SLOTS> {
                     false
                 }
             }
-            LocalApp::Settings => false,
+            LocalApp::Settings => match input {
+                AppInput::Action(1) => {
+                    self.settings = self.settings.cycle_theme();
+                    true
+                }
+                AppInput::Action(2) => {
+                    self.settings = self.settings.cycle_text_scale();
+                    true
+                }
+                AppInput::Action(3) => {
+                    let next = self.settings.cycle_language();
+                    self.set_language(next.language());
+                    true
+                }
+                _ => false,
+            },
         }
     }
 
@@ -1606,23 +1788,12 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<MAX_SLOTS> {
     }
 
     fn shortcut_sheet(&self, task_id: TaskId) -> Option<ShortcutSheet> {
-        const CALC_SHEET: [KeyHint; 5] = [
-            KeyHint::new("0 - 9 / .", "ENTER NUMBER"),
-            KeyHint::new("+ - * / ( )", "OPERATORS"),
-            KeyHint::new("ENTER / =", "EVALUATE"),
-            KeyHint::new("BACKSPACE", "DELETE CHAR"),
-            KeyHint::new("C", "CLEAR ALL"),
-        ];
-        const SETTINGS_SHEET: [KeyHint; 3] = [
-            KeyHint::new("W / S", "SELECT SETTING"),
-            KeyHint::new("A / D / ENTER", "CYCLE VALUE"),
-            KeyHint::new("ALT+A / R / S", "SWITCH REGION"),
-        ];
+        let strings = HostUiStrings::for_language(self.settings.language());
         let slot = self.find_slot(task_id)?;
         match &slot.app {
             LocalApp::Text(session) => Some(session.shortcut_sheet()),
-            LocalApp::Calculator(_) => Some(ShortcutSheet::new("CALCULATOR", &CALC_SHEET)),
-            LocalApp::Settings => Some(ShortcutSheet::new("SETTINGS", &SETTINGS_SHEET)),
+            LocalApp::Calculator(_) => Some(strings.calc_sheet),
+            LocalApp::Settings => Some(strings.settings_sheet),
         }
     }
 
@@ -1633,6 +1804,15 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<MAX_SLOTS> {
         match &slot.app {
             LocalApp::Text(session) => EditorCommands::new(session.doc_kind()).specs(),
             LocalApp::Calculator(_) | LocalApp::Settings => &[],
+        }
+    }
+
+    fn set_language(&mut self, language: LanguageTag) {
+        self.settings = self.settings.with_language(language);
+        for slot in self.slots.iter_mut().flatten() {
+            if let LocalApp::Text(session) = &mut slot.app {
+                session.set_language(language);
+            }
         }
     }
 }
@@ -1845,7 +2025,12 @@ impl DesktopSession {
     ) -> DesktopOutcome {
         let metrics =
             DesktopLayoutMetrics::compute(geometry.width(), geometry.height(), &self.workspace);
+        let before_lang = apps.inner().settings().language();
         if self.handle_app_input(event, &metrics, apps) {
+            let after_lang = apps.inner().settings().language();
+            if after_lang != before_lang {
+                self.sync_language(after_lang, apps);
+            }
             return DesktopOutcome::Changed;
         }
         let search = self.effective_search();
@@ -1874,6 +2059,11 @@ impl DesktopSession {
             return DesktopOutcome::Unchanged;
         };
         self.execute(command, apps)
+    }
+
+    fn sync_language(&mut self, language: LanguageTag, apps: &mut HostedApps<'_>) {
+        self.intent.set_language(language);
+        apps.set_language(language);
     }
 
     fn execute(&mut self, command: DesktopCommand, apps: &mut HostedApps<'_>) -> DesktopOutcome {
@@ -1905,7 +2095,7 @@ impl DesktopSession {
                 DesktopOutcome::Changed
             }
             DesktopCommand::TypeSearchChar(ch) => {
-                DesktopOutcome::from_changed(self.intent.push_ascii(ch))
+                DesktopOutcome::from_changed(self.intent.push_char(ch))
             }
             DesktopCommand::BackspaceSearch => DesktopOutcome::from_changed(self.intent.pop()),
             DesktopCommand::ConfirmSearch => {
@@ -2006,14 +2196,18 @@ impl DesktopSession {
             DesktopCommand::OpenSettings => {
                 DesktopOutcome::from_changed(self.open_settings_app(apps))
             }
-            DesktopCommand::StepSettings => {
-                let next = apps.inner().settings().step();
+            DesktopCommand::StepSettings(direction) => {
+                let next = apps.inner().settings().step(direction);
                 apps.inner_mut().set_settings(next);
                 DesktopOutcome::Changed
             }
             DesktopCommand::ToggleSelectedSetting => {
+                let before_lang = apps.inner().settings().language();
                 let next = apps.inner().settings().toggle_selected();
                 apps.inner_mut().set_settings(next);
+                if next.language() != before_lang {
+                    self.sync_language(next.language(), apps);
+                }
                 DesktopOutcome::Changed
             }
             DesktopCommand::CycleTheme => {
@@ -2342,6 +2536,7 @@ impl DesktopSession {
         let primary_frame = primary_outcome
             .as_ref()
             .map(|(task_id, outcome)| UiFrame::from_outcome(*task_id, outcome));
+        let strings = DesktopStrings::for_language(apps.inner().settings().language());
         let app_hints = self
             .workspace
             .focused_id()
@@ -2353,14 +2548,14 @@ impl DesktopSession {
                     .workspace
                     .focused_id()
                     .and_then(|id| apps.shortcut_sheet(id))
-                    .unwrap_or_else(|| NavFocus::Typing.shortcut_sheet());
+                    .unwrap_or_else(|| NavFocus::Typing.shortcut_sheet_in(strings));
                 ShortcutPopupState::open(sheet)
             }
             Some(ReturnFocus::StatusPill(_)) => {
-                ShortcutPopupState::open(NavFocus::NavStatus.shortcut_sheet())
+                ShortcutPopupState::open(NavFocus::NavStatus.shortcut_sheet_in(strings))
             }
             Some(ReturnFocus::TaskRail) => {
-                ShortcutPopupState::open(NavFocus::NavTasks.shortcut_sheet())
+                ShortcutPopupState::open(NavFocus::NavTasks.shortcut_sheet_in(strings))
             }
         };
         let mut scene = DesktopScene::new(
@@ -2375,7 +2570,8 @@ impl DesktopSession {
             )
             .with_pill_action(self.nav.pill_action())
             .with_app_hints(app_hints)
-            .with_shortcut_popup(shortcut_popup),
+            .with_shortcut_popup(shortcut_popup)
+            .with_strings(strings),
             apps.inner().settings().visual().resolved_theme(),
             primary_frame,
         );
@@ -2455,6 +2651,10 @@ impl<'a, P, A> GatedDesktop<'a, P, A> {
 
     const fn power_machine(&self) -> &P {
         &self.power
+    }
+
+    const fn active_language(&self) -> LanguageTag {
+        self.apps.inner().settings().language()
     }
 
     fn observe_peek(&mut self, now_ms: u64) -> bool {
@@ -2964,6 +3164,9 @@ impl PowerSelfTest {
             Some(NavFocus::Typing)
         );
 
+        // Immediately after sign-in, verify live EN -> DE -> EN language switching without restart.
+        LanguageSelfTest::new().verify(&mut session, geometry);
+
         // Immediately after sign-in, Alt+P opens the Trusted-Path Power modal without CapsLock.
         assert!(session.apply(InputEvent::AltChar('p'), geometry));
         assert!(session.apply(InputEvent::KeyChar('s'), geometry));
@@ -2987,11 +3190,148 @@ impl PowerSelfTest {
     }
 }
 
+/// Scripted boot-time integration test verifying live `EN -> DE -> EN` language switching across
+/// Settings UI, Intent proposals, Shortcut popup, and DE-QWERTZ / US-QWERTY keymaps without
+/// restarting any task.
+struct LanguageSelfTest;
+
+impl LanguageSelfTest {
+    const fn new() -> Self {
+        Self
+    }
+
+    #[inline(never)]
+    fn assert_settings_ui(
+        apps: &mut HostedApps<'_>,
+        settings_id: TaskId,
+        expected_heading: &str,
+        expected_lang_row: &str,
+    ) {
+        let tree = apps
+            .ui_tree(settings_id)
+            .expect("settings tree")
+            .expect("verified settings tree");
+        assert_eq!(tree.get(0).unwrap().node().text_str(), expected_heading);
+        assert_eq!(tree.get(3).unwrap().node().text_str(), expected_lang_row);
+    }
+
+    #[inline(never)]
+    fn verify<P: MachinePower, A: SessionAuthority>(
+        &self,
+        session: &mut GatedDesktop<P, A>,
+        geometry: DisplayGeometry,
+    ) {
+        let mut raw = FakeRawEventSource::<6>::new();
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_Y)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_Y)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_APOSTROPHE)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_Y)));
+        let mut input = AuditedInputSource::new(
+            CountedInputSource::new(EvdevInputSource::with_keymap(
+                raw,
+                LocalizedKeymap::for_language(session.active_language()),
+                PointerBounds::new(geometry.width(), geometry.height()),
+            )),
+            RingInputLog::<8>::new(),
+        );
+
+        // 1. Start in EN: US-QWERTY maps KEY_Y -> 'y'.
+        assert_eq!(session.active_language(), LanguageTag::EN);
+        assert_eq!(input.poll_event(), Ok(Some(InputEvent::KeyChar('y'))));
+
+        // Open Settings via Alt+, and navigate down twice (Theme -> TextSize -> Language).
+        assert!(session.apply(InputEvent::AltChar(','), geometry));
+        let settings_id = session
+            .active_desktop()
+            .and_then(|d| d.workspace.focused_id())
+            .expect("settings task focused");
+        assert_eq!(
+            session
+                .apps
+                .shortcut_sheet(settings_id)
+                .map(ShortcutSheet::title),
+            Some("SETTINGS")
+        );
+        assert!(session.apply(InputEvent::KeyChar('s'), geometry));
+        assert!(session.apply(InputEvent::KeyChar('s'), geometry));
+        // Toggle Language: EN -> DE live!
+        assert!(session.apply(InputEvent::Enter, geometry));
+        assert_eq!(session.active_language(), LanguageTag::DE);
+        input.set_language(session.active_language());
+
+        // 2. Verify live DE updates: Settings UI, Shortcut popup, Intent proposals, and DE-QWERTZ!
+        Self::assert_settings_ui(
+            &mut session.apps,
+            settings_id,
+            "BARRIEREFREIHEIT & ANZEIGE",
+            "SPRACHE: DEUTSCH (DE)",
+        );
+        assert_eq!(
+            session
+                .apps
+                .shortcut_sheet(settings_id)
+                .map(ShortcutSheet::title),
+            Some("EINSTELLUNGEN")
+        );
+        {
+            let desktop = session.active_desktop().expect("active desktop in DE");
+            let de_pack = SystemLanguagePack::for_language(LanguageTag::DE);
+            let props = desktop.intent.engine.resolve("neue tabelle");
+            let top = props.top().expect("german spreadsheet proposal");
+            assert_eq!(
+                top.action(),
+                ResolvedAction::BuiltIn(IntentKind::SpreadsheetCreate)
+            );
+            assert_eq!(top.label_for(&de_pack).as_str(), "Neue Tabelle erstellen");
+        }
+        assert_eq!(input.poll_event(), Ok(Some(InputEvent::KeyChar('z'))));
+        assert_eq!(input.poll_event(), Ok(Some(InputEvent::KeyChar('ä'))));
+
+        // 3. Toggle Language again: DE -> EN live without restart!
+        assert!(session.apply(InputEvent::Enter, geometry));
+        assert_eq!(session.active_language(), LanguageTag::EN);
+        input.set_language(session.active_language());
+
+        Self::assert_settings_ui(
+            &mut session.apps,
+            settings_id,
+            "ACCESSIBILITY & DISPLAY",
+            "LANGUAGE: ENGLISH (US)",
+        );
+        assert_eq!(
+            session
+                .apps
+                .shortcut_sheet(settings_id)
+                .map(ShortcutSheet::title),
+            Some("SETTINGS")
+        );
+        {
+            let desktop = session.active_desktop().expect("active desktop in EN");
+            let en_pack = SystemLanguagePack::for_language(LanguageTag::EN);
+            let props = desktop.intent.engine.resolve("brief history");
+            assert_eq!(
+                props.top().unwrap().action(),
+                ResolvedAction::BuiltIn(IntentKind::WebSearch)
+            );
+            let sheet_props = desktop.intent.engine.resolve("new spreadsheet");
+            assert_eq!(
+                sheet_props.top().unwrap().label_for(&en_pack).as_str(),
+                "Create new spreadsheet"
+            );
+        }
+        assert_eq!(input.poll_event(), Ok(Some(InputEvent::KeyChar('y'))));
+
+        // Close Settings cleanly so subsequent self-tests observe original task layout.
+        assert!(session.apply(InputEvent::AltChar('q'), geometry));
+    }
+}
+
 /// Active graphical runtime held by [`DesktopLive`] when VirtIO-GPU & VirtIO-Input are present.
 struct ActiveDesktop<P> {
     presenter: LiveDesktopDisplay,
     input: LiveInput,
     session: GatedDesktop<'static, P, LiveSessionAuthority>,
+    active_language: LanguageTag,
     elapsed_ms: u64,
 }
 
@@ -3008,6 +3348,11 @@ impl<P: MachinePower> ActiveDesktop<P> {
         while let Ok(Some(event)) = self.input.poll_event() {
             if self.session.apply(event, geometry) {
                 changed = true;
+                let next_lang = self.session.active_language();
+                if next_lang != self.active_language {
+                    self.active_language = next_lang;
+                    self.input.set_language(next_lang);
+                }
             }
         }
         if self.session.observe_peek(self.elapsed_ms) {
@@ -3077,8 +3422,9 @@ impl<P: MachinePower> QemuDesktop<P> {
         )
         .expect("VirtIO-Input initialization failed");
         let mut input = AuditedInputSource::new(
-            CountedInputSource::new(EvdevInputSource::new(
+            CountedInputSource::new(EvdevInputSource::with_keymap(
                 NoToggleRepeatRawSource::new(raw_input),
+                LocalizedKeymap::us_qwerty(),
                 PointerBounds::new(geometry.width(), geometry.height()),
             )),
             RingInputLog::<8>::new(),
@@ -3139,10 +3485,12 @@ impl<P: MachinePower> QemuDesktop<P> {
             verified.inner().gpu().inner().flushes(),
         ));
 
+        let active_language = session.active_language();
         ActiveDesktop {
             presenter: verified.into_inner(),
             input,
             session,
+            active_language,
             elapsed_ms: 0,
         }
     }

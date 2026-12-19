@@ -35,13 +35,14 @@ pub mod theme;
 pub mod ui;
 
 pub use app::{
-    AppAuditEvent, AppAuditLog, AppCommandSpec, AppHost, AppInput, AuditedAppHost, FakeAppHost,
-    RingAppAuditLog, VerifiedAppHost, DEFAULT_APP_AUDIT_CAP,
+    AppAuditEvent, AppAuditLog, AppCommandSpec, AppHost, AppInput, AuditedAppHost, CommandText,
+    DefaultLocalized, FakeAppHost, FallbackLocalized, LanguageEntry, LanguageTag, Localized,
+    RingAppAuditLog, StandardVerb, VerifiedAppHost, DEFAULT_APP_AUDIT_CAP,
 };
 pub use font::{
     BitmapFont, BitmapGlyph, DiagonalGradient, FakeFont, FallbackGlyph, FilledDisc, Font, GlyphMap,
-    LatinExtrasGlyphs, LowercaseAsciiGlyphs, ProgressDots, PunctuationGlyphs, RoundedBox,
-    RoundedOutline, ScaledFont, SystemFont, TextRun, UppercaseAsciiGlyphs,
+    Latin1GlyphMap, LatinExtrasGlyphs, LowercaseAsciiGlyphs, ProgressDots, PunctuationGlyphs,
+    RoundedBox, RoundedOutline, ScaledFont, SystemFont, TextRun, UppercaseAsciiGlyphs,
 };
 pub use layer::{
     CardBody, CommandBarLayer, DesktopCompositor, GateCanvasLayer, GateCardLayer, GateLayer,
@@ -53,20 +54,20 @@ pub use scene::{
     AbsentControls, AbsentGateControls, AltShortcutControls, AppControls, AppScopedHints,
     CappedHints, Chrome, ClampedListNav, CommandBarContent, CommandHints, CyclicListNav,
     DesktopCommand, DesktopControls, DesktopKeyControls, DesktopLayoutMetrics, DesktopScene,
-    DirectRegionControls, FullscreenAwareNav, GateChrome, GateControls, GateFocus, GateGeometry,
-    GateKeyControls, GatePassphraseControls, GatePointerControls, GatePowerMenuControls,
-    GatePowerMenuState, GatePowerOption, GateRegionControls, GateTriggerControls,
-    GlobalNavControls, HitRegion, InputEvent, IntentOverlay, KeyHint, LeftFlushedSearchTopBar,
-    LeftFlushedStatusTopBar, NavDirection, NavFocus, NavFocusHints, NavStep, Navigation,
-    OverlayGeometry, PillGeometry, PointerControls, PowerAction, PowerModalControls,
-    PowerModalHints, PowerModalState, RailAwareNav, RailPeek, RailView, RealmGateCommand,
-    RealmGateScene, RealmGateStatus, RegionRingNav, RegionStrip, RegionTab, ResizeControls,
-    ResponsiveTopBar, SearchControls, SearchOpenHints, SearchVisibility, SettingsControls,
-    ShortcutPopupControls, ShortcutPopupHints, ShortcutPopupState, ShortcutSheet, SizedStageLayout,
-    SlotStageLayout, SplitAwareNav, SplitFocusControls, StackedTopBar, StageCardLayout,
-    StageGeometry, StatusPillAction, StatusPillControls, StatusTelemetry, TaskRailControls,
-    TopBarGeometry, TopBarLayout, UiFrame, VerticalDirection, VerticalStep, DEFAULT_RAIL_PEEK_MS,
-    RESIZE_GRIP_SIZE,
+    DesktopStrings, DirectRegionControls, FullscreenAwareNav, GateChrome, GateControls, GateFocus,
+    GateGeometry, GateKeyControls, GatePassphraseControls, GatePointerControls,
+    GatePowerMenuControls, GatePowerMenuState, GatePowerOption, GateRegionControls,
+    GateTriggerControls, GlobalNavControls, HitRegion, InputEvent, IntentOverlay, KeyHint,
+    LeftFlushedSearchTopBar, LeftFlushedStatusTopBar, NavDirection, NavFocus, NavFocusHints,
+    NavStep, Navigation, OverlayGeometry, PillGeometry, PointerControls, PowerAction,
+    PowerModalControls, PowerModalHints, PowerModalState, RailAwareNav, RailPeek, RailView,
+    RealmGateCommand, RealmGateScene, RealmGateStatus, RegionRingNav, RegionStrip, RegionTab,
+    ResizeControls, ResponsiveTopBar, SearchControls, SearchOpenHints, SearchVisibility,
+    SettingsControls, ShortcutPopupControls, ShortcutPopupHints, ShortcutPopupState, ShortcutSheet,
+    SizedStageLayout, SlotStageLayout, SplitAwareNav, SplitFocusControls, StackedTopBar,
+    StageCardLayout, StageGeometry, StatusPillAction, StatusPillControls, StatusTelemetry,
+    TaskRailControls, TopBarGeometry, TopBarLayout, UiFrame, VerticalDirection, VerticalStep,
+    DEFAULT_RAIL_PEEK_MS, RESIZE_GRIP_SIZE,
 };
 pub use shape::{
     AntiAliased, Capsule, Difference, Disc, Intersection, Ring, Rotated45, RoundedRectShape, Shape,
