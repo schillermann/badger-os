@@ -30,12 +30,18 @@ pub const DEFAULT_APP_AUDIT_CAP: usize = 16;
 pub enum AppInput {
     /// Printable character typed while the app card has typing focus.
     Char(char),
-    /// Backspace key.
+    /// Backspace key (delete backward).
     Backspace,
+    /// Delete key (delete forward).
+    Delete,
     /// Enter / confirm key.
     Enter,
     /// Escape key (e.g. toggling an app-internal Write/Navigate mode).
     Escape,
+    /// Home key (jump to line start).
+    Home,
+    /// End key (jump to line end).
+    End,
     /// Directional arrow keys delivered while the app card has typing focus.
     ArrowUp,
     ArrowDown,

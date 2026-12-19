@@ -19,14 +19,22 @@ struct ScratchVirtioDisk {
 }
 
 impl ScratchVirtioDisk {
-    fn prepare(workspace: &Path) -> Result<Self, String> {
+    fn prepare_named(workspace: &Path, filename: &str) -> Result<Self, String> {
         let target_dir = workspace.join("target");
         fs::create_dir_all(&target_dir)
             .map_err(|err| format!("failed to prepare target directory: {err}"))?;
-        let path = target_dir.join("qemu-virt-blk.img");
+        let path = target_dir.join(filename);
         fs::write(&path, [0_u8; VIRTIO_BLK_IMAGE_BYTES])
             .map_err(|err| format!("failed to initialize scratch VirtIO disk image: {err}"))?;
         Ok(Self { path })
+    }
+
+    fn prepare(workspace: &Path) -> Result<Self, String> {
+        Self::prepare_named(workspace, "qemu-virt-blk.img")
+    }
+
+    fn prepare_probe(workspace: &Path) -> Result<Self, String> {
+        Self::prepare_named(workspace, "qemu-virt-blk-smoke.img")
     }
 
     fn drive_arg(&self) -> OsString {
@@ -330,7 +338,7 @@ impl PipedQemu {
         image: &Path,
         device: &D,
     ) -> Result<Self, String> {
-        let disk = ScratchVirtioDisk::prepare(workspace)?;
+        let disk = ScratchVirtioDisk::prepare_probe(workspace)?;
         let mut child = Command::new("qemu-system-aarch64")
             .current_dir(workspace)
             .args(["-M", board, "-cpu", "cortex-a72", "-smp", "4", "-m", "128M"])

@@ -10,9 +10,10 @@ pub mod strings;
 
 pub use controls::{
     AbsentControls, AltShortcutControls, AppControls, DesktopCommand, DesktopControls,
-    DesktopKeyControls, DirectRegionControls, GlobalNavControls, InputEvent, PointerControls,
-    PowerModalControls, ResizeControls, SearchControls, SettingsControls, ShortcutPopupControls,
-    SplitFocusControls, StatusPillControls, TaskRailControls,
+    DesktopKeyControls, DirectRegionControls, GlobalNavControls, InputEvent, KeyCap, KeyCode,
+    KeyStroke, Modifiers, PointerControls, PowerModalControls, PowerModalPointerControls,
+    ResizeControls, SearchControls, SettingsControls, ShortcutPopupControls, SplitFocusControls,
+    StatusPillControls, TaskRailControls,
 };
 pub use gate::{
     AbsentGateControls, GateChrome, GateControls, GateFocus, GateGeometry, GateKeyControls,
@@ -783,58 +784,61 @@ mod tests {
     fn status_pill_controls_use_ad_for_icons_and_alt_ad_for_regions_only_in_nav_status() {
         let controls = DesktopKeyControls::new(SearchVisibility::Closed);
         assert_eq!(
-            controls.command(NavFocus::NavStatus, InputEvent::KeyChar('a')),
+            controls.command(NavFocus::NavStatus, InputEvent::typed('a')),
             Some(DesktopCommand::StepStatusPill(NavDirection::Left))
         );
         assert_eq!(
-            controls.command(NavFocus::NavStatus, InputEvent::KeyChar('d')),
+            controls.command(NavFocus::NavStatus, InputEvent::typed('d')),
             Some(DesktopCommand::StepStatusPill(NavDirection::Right))
         );
         assert_eq!(
-            controls.command(NavFocus::NavStatus, InputEvent::ArrowLeft),
+            controls.command(NavFocus::NavStatus, InputEvent::plain(KeyCode::ArrowLeft)),
             Some(DesktopCommand::StepStatusPill(NavDirection::Left))
         );
         assert_eq!(
-            controls.command(NavFocus::NavStatus, InputEvent::ArrowRight),
+            controls.command(NavFocus::NavStatus, InputEvent::plain(KeyCode::ArrowRight)),
             Some(DesktopCommand::StepStatusPill(NavDirection::Right))
         );
         assert_eq!(
-            controls.command(NavFocus::NavStatus, InputEvent::Enter),
+            controls.command(NavFocus::NavStatus, InputEvent::plain(KeyCode::Enter)),
             Some(DesktopCommand::ConfirmStatusPill)
         );
         assert_eq!(
-            controls.command(NavFocus::NavStatus, InputEvent::AltChar('a')),
+            controls.command(NavFocus::NavStatus, InputEvent::alt('a')),
             Some(DesktopCommand::FocusApp)
         );
         assert_eq!(
-            controls.command(NavFocus::NavStatus, InputEvent::AltChar('r')),
+            controls.command(NavFocus::NavStatus, InputEvent::alt('r')),
             Some(DesktopCommand::FocusTaskRail)
         );
         assert_eq!(
-            controls.command(NavFocus::NavStatus, InputEvent::AltChar('s')),
+            controls.command(NavFocus::NavStatus, InputEvent::alt('s')),
             Some(DesktopCommand::FocusStatusPill)
         );
         assert_eq!(
-            controls.command(NavFocus::NavStatus, InputEvent::AltChar('d')),
+            controls.command(NavFocus::NavStatus, InputEvent::alt('d')),
             None
         );
         assert_eq!(
-            controls.command(NavFocus::NavStatus, InputEvent::KeyChar('w')),
+            controls.command(NavFocus::NavStatus, InputEvent::typed('w')),
             None
         );
         assert_eq!(
-            controls.command(NavFocus::NavStatus, InputEvent::KeyChar('s')),
+            controls.command(NavFocus::NavStatus, InputEvent::typed('s')),
             None
         );
         assert_eq!(
-            controls.command(NavFocus::NavStatus, InputEvent::ArrowUp),
+            controls.command(NavFocus::NavStatus, InputEvent::plain(KeyCode::ArrowUp)),
             None
         );
         assert_eq!(
-            controls.command(NavFocus::NavStatus, InputEvent::ArrowDown),
+            controls.command(NavFocus::NavStatus, InputEvent::plain(KeyCode::ArrowDown)),
             None
         );
-        assert_eq!(controls.command(NavFocus::NavApp, InputEvent::Enter), None);
+        assert_eq!(
+            controls.command(NavFocus::NavApp, InputEvent::plain(KeyCode::Enter)),
+            None
+        );
         assert_eq!(StatusPillAction::default(), StatusPillAction::Power);
         assert_eq!(
             StatusPillAction::Settings.step(NavDirection::Right),
@@ -933,7 +937,7 @@ mod tests {
             PowerModalState::Closed,
         );
         assert_eq!(
-            closed.command(NavFocus::NavApp, InputEvent::KeyChar('t')),
+            closed.command(NavFocus::NavApp, InputEvent::typed('t')),
             Some(DesktopCommand::ToggleSplit)
         );
 
@@ -942,89 +946,117 @@ mod tests {
             PowerModalState::open(),
         );
         assert_eq!(
-            locked.command(NavFocus::NavApp, InputEvent::KeyChar('s')),
+            locked.command(NavFocus::NavApp, InputEvent::typed('s')),
             Some(DesktopCommand::StepPowerModal(VerticalDirection::Down))
         );
         assert_eq!(
-            locked.command(NavFocus::Typing, InputEvent::KeyChar('W')),
+            locked.command(NavFocus::Typing, InputEvent::typed('W')),
             Some(DesktopCommand::StepPowerModal(VerticalDirection::Up))
         );
         assert_eq!(
-            locked.command(NavFocus::NavApp, InputEvent::Enter),
+            locked.command(NavFocus::NavApp, InputEvent::plain(KeyCode::Enter)),
             Some(DesktopCommand::ConfirmPowerModal)
         );
         assert_eq!(
-            locked.command(NavFocus::NavApp, InputEvent::Escape),
+            locked.command(NavFocus::NavApp, InputEvent::plain(KeyCode::Escape)),
             Some(DesktopCommand::DismissPowerModal)
         );
         for blocked in [
-            InputEvent::CapsLockToggle,
-            InputEvent::Tab,
-            InputEvent::KeyChar('1'),
-            InputEvent::KeyChar('a'),
-            InputEvent::KeyChar('d'),
-            InputEvent::KeyChar('f'),
-            InputEvent::KeyChar('q'),
-            InputEvent::KeyChar(' '),
+            InputEvent::alt('?'),
+            InputEvent::plain(KeyCode::Tab),
+            InputEvent::typed('1'),
+            InputEvent::typed('a'),
+            InputEvent::typed('d'),
+            InputEvent::typed('f'),
+            InputEvent::typed('q'),
+            InputEvent::typed(' '),
         ] {
             assert_eq!(locked.command(NavFocus::NavApp, blocked), None);
         }
     }
 
     #[test]
-    fn pointer_controls_dispatch_pill_buttons_and_lock_clicks_to_power_modal() {
+    fn pointer_controls_dispatch_pill_buttons_and_modals_lock_clicks_without_state_duplication() {
         let ws = Workspace::new();
         let metrics = DesktopLayoutMetrics::compute(640, 480, &ws);
         let pill = metrics.pill().expect("pill visible");
         let settings_btn = pill.settings_button().expect("settings button visible");
         let power_btn = pill.power_button().expect("power button visible");
 
-        let closed_controls = PointerControls::new(
+        let closed_controls = PowerModalPointerControls::new(
             PowerModalControls::new(
-                DesktopKeyControls::new(SearchVisibility::Closed),
+                ShortcutPopupControls::new(
+                    PointerControls::new(
+                        DesktopKeyControls::new(SearchVisibility::Closed),
+                        metrics,
+                        false,
+                    ),
+                    false,
+                ),
                 PowerModalState::Closed,
             ),
-            metrics,
             PowerModalState::Closed,
-            false,
+            metrics,
         );
         assert_eq!(
             closed_controls.command(
                 NavFocus::Typing,
-                InputEvent::PointerClick {
-                    x: settings_btn.x() + 4,
-                    y: settings_btn.y() + 4,
-                },
+                InputEvent::click(settings_btn.x() + 4, settings_btn.y() + 4),
             ),
             Some(DesktopCommand::OpenSettings)
         );
         assert_eq!(
             closed_controls.command(
                 NavFocus::Typing,
-                InputEvent::PointerClick {
-                    x: power_btn.x() + 4,
-                    y: power_btn.y() + 4,
-                },
+                InputEvent::click(power_btn.x() + 4, power_btn.y() + 4),
             ),
             Some(DesktopCommand::OpenPowerModal)
         );
 
-        let open_controls = PointerControls::new(
+        // Shortcut popup blocks pointer clicks to chrome underneath.
+        let popup_locked = PowerModalPointerControls::new(
             PowerModalControls::new(
-                DesktopKeyControls::new(SearchVisibility::Closed),
+                ShortcutPopupControls::new(
+                    PointerControls::new(
+                        DesktopKeyControls::new(SearchVisibility::Closed),
+                        metrics,
+                        false,
+                    ),
+                    true,
+                ),
+                PowerModalState::Closed,
+            ),
+            PowerModalState::Closed,
+            metrics,
+        );
+        assert_eq!(
+            popup_locked.command(
+                NavFocus::Typing,
+                InputEvent::click(settings_btn.x() + 4, settings_btn.y() + 4),
+            ),
+            None
+        );
+
+        // Power modal locks clicks exclusively to its own options.
+        let open_controls = PowerModalPointerControls::new(
+            PowerModalControls::new(
+                ShortcutPopupControls::new(
+                    PointerControls::new(
+                        DesktopKeyControls::new(SearchVisibility::Closed),
+                        metrics,
+                        false,
+                    ),
+                    false,
+                ),
                 PowerModalState::open(),
             ),
-            metrics,
             PowerModalState::open(),
-            false,
+            metrics,
         );
         assert_eq!(
             open_controls.command(
                 NavFocus::NavApp,
-                InputEvent::PointerClick {
-                    x: settings_btn.x() + 4,
-                    y: settings_btn.y() + 4,
-                },
+                InputEvent::click(settings_btn.x() + 4, settings_btn.y() + 4),
             ),
             None
         );
@@ -1033,10 +1065,7 @@ mod tests {
             assert_eq!(
                 open_controls.command(
                     NavFocus::NavApp,
-                    InputEvent::PointerClick {
-                        x: rect.x() + 6,
-                        y: rect.y() + 6,
-                    },
+                    InputEvent::click(rect.x() + 6, rect.y() + 6),
                 ),
                 Some(DesktopCommand::SelectPowerAction(expected))
             );
@@ -1047,66 +1076,84 @@ mod tests {
     fn standard_controls_decode_q_e_alt_ad_and_tab_by_active_nav_focus() {
         let closed = DesktopKeyControls::new(SearchVisibility::Closed);
         assert_eq!(
-            closed.command(NavFocus::NavApp, InputEvent::KeyChar('q')),
+            closed.command(NavFocus::NavApp, InputEvent::typed('q')),
             Some(DesktopCommand::CloseFocusedTask)
         );
         assert_eq!(
-            closed.command(NavFocus::NavTasks, InputEvent::KeyChar('q')),
+            closed.command(NavFocus::NavTasks, InputEvent::typed('q')),
             Some(DesktopCommand::ClosePickedTask)
         );
         assert_eq!(
-            closed.command(NavFocus::NavTasks, InputEvent::KeyChar('e')),
+            closed.command(NavFocus::NavTasks, InputEvent::typed('e')),
             Some(DesktopCommand::JumpAttention)
         );
         assert_eq!(
-            closed.command(NavFocus::NavApp, InputEvent::AltChar('s')),
+            closed.command(NavFocus::NavApp, InputEvent::alt('s')),
             Some(DesktopCommand::FocusStatusPill)
         );
         assert_eq!(
-            closed.command(NavFocus::NavApp, InputEvent::AltChar('a')),
+            closed.command(NavFocus::NavApp, InputEvent::alt('a')),
             Some(DesktopCommand::FocusApp)
         );
         assert_eq!(
-            closed.command(NavFocus::NavApp, InputEvent::AltChar('r')),
+            closed.command(NavFocus::NavApp, InputEvent::alt('r')),
+            Some(DesktopCommand::FocusTaskRail)
+        );
+        assert_eq!(closed.command(NavFocus::NavApp, InputEvent::alt('d')), None);
+        assert_eq!(
+            closed.command(NavFocus::NavApp, InputEvent::plain(KeyCode::Tab)),
             Some(DesktopCommand::FocusTaskRail)
         );
         assert_eq!(
-            closed.command(NavFocus::NavApp, InputEvent::AltChar('d')),
-            None
-        );
-        assert_eq!(
-            closed.command(NavFocus::NavApp, InputEvent::Tab),
-            Some(DesktopCommand::FocusTaskRail)
-        );
-        assert_eq!(
-            closed.command(NavFocus::NavTasks, InputEvent::Tab),
+            closed.command(NavFocus::NavTasks, InputEvent::plain(KeyCode::Tab)),
             Some(DesktopCommand::FocusApp)
         );
         assert_eq!(
-            closed.command(NavFocus::NavTasks, InputEvent::Escape),
+            closed.command(NavFocus::NavTasks, InputEvent::plain(KeyCode::Escape)),
             Some(DesktopCommand::CancelTaskRailPreview)
         );
         // Bare Space must never leak out of focused apps into Intent Search (only Alt+Space).
         assert_eq!(
-            closed.command(NavFocus::Typing, InputEvent::KeyChar(' ')),
+            closed.command(NavFocus::Typing, InputEvent::typed(' ')),
             None
         );
         // Modeless Alt OS shortcuts work directly from Typing mode.
         assert_eq!(
-            closed.command(NavFocus::Typing, InputEvent::AltChar(' ')),
+            closed.command(NavFocus::Typing, InputEvent::alt(' ')),
             Some(DesktopCommand::OpenSearch)
         );
         assert_eq!(
-            closed.command(NavFocus::Typing, InputEvent::AltChar('t')),
+            closed.command(NavFocus::Typing, InputEvent::alt('t')),
             Some(DesktopCommand::ToggleSplit)
         );
         assert_eq!(
-            closed.command(NavFocus::Typing, InputEvent::AltChar('q')),
+            closed.command(NavFocus::Typing, InputEvent::alt('q')),
             Some(DesktopCommand::CloseFocusedTask)
         );
         assert_eq!(
-            closed.command(NavFocus::Typing, InputEvent::AltChar('3')),
+            closed.command(NavFocus::Typing, InputEvent::alt('3')),
             Some(DesktopCommand::JumpTaskIndex(2))
+        );
+        // Layout-aware Ctrl+= / Ctrl++ works across US ('=', '+') and DE ('+', '*') / Shift+('0', '='),
+        // without misfiring on unshifted Ctrl+0.
+        let us_equal = KeyCap::new('=', '+');
+        let de_plus = KeyCap::new('+', '*');
+        let de_zero = KeyCap::new('0', '=');
+        assert_eq!(
+            closed.command(NavFocus::Typing, InputEvent::ctrl_keycap(us_equal, false)),
+            Some(DesktopCommand::CycleTextScale)
+        );
+        assert_eq!(
+            closed.command(NavFocus::Typing, InputEvent::ctrl_keycap(de_plus, false)),
+            Some(DesktopCommand::CycleTextScale)
+        );
+        assert_eq!(
+            closed.command(NavFocus::Typing, InputEvent::ctrl_keycap(de_zero, true)),
+            Some(DesktopCommand::CycleTextScale)
+        );
+        assert_eq!(
+            closed.command(NavFocus::Typing, InputEvent::ctrl_keycap(de_zero, false)),
+            None
         );
     }
 
@@ -1121,18 +1168,18 @@ mod tests {
             NavFocus::NavTasks,
         ] {
             assert_eq!(
-                controls.command(focus, InputEvent::AltChar('s')),
+                controls.command(focus, InputEvent::alt('s')),
                 Some(DesktopCommand::FocusStatusPill)
             );
             assert_eq!(
-                controls.command(focus, InputEvent::AltChar('a')),
+                controls.command(focus, InputEvent::alt('a')),
                 Some(DesktopCommand::FocusApp)
             );
             assert_eq!(
-                controls.command(focus, InputEvent::AltChar('r')),
+                controls.command(focus, InputEvent::alt('r')),
                 Some(DesktopCommand::FocusTaskRail)
             );
-            assert_eq!(controls.command(focus, InputEvent::AltChar('d')), None);
+            assert_eq!(controls.command(focus, InputEvent::alt('d')), None);
             let base = NavFocusHints::new(focus);
             let content = base.content();
             assert_eq!(
@@ -1245,43 +1292,43 @@ mod tests {
     fn standard_controls_decode_ctrl_wasd_into_resize_focused_unless_modal_open() {
         let closed = DesktopKeyControls::new(SearchVisibility::Closed);
         assert_eq!(
-            closed.command(NavFocus::Typing, InputEvent::CtrlChar('a')),
+            closed.command(NavFocus::Typing, InputEvent::ctrl('a')),
             Some(DesktopCommand::ResizeFocused { dw: -5, dh: 0 })
         );
         assert_eq!(
-            closed.command(NavFocus::NavApp, InputEvent::CtrlChar('d')),
+            closed.command(NavFocus::NavApp, InputEvent::ctrl('d')),
             Some(DesktopCommand::ResizeFocused { dw: 5, dh: 0 })
         );
         assert_eq!(
-            closed.command(NavFocus::Typing, InputEvent::CtrlChar('w')),
+            closed.command(NavFocus::Typing, InputEvent::ctrl('w')),
             Some(DesktopCommand::ResizeFocused { dw: 0, dh: -5 })
         );
         assert_eq!(
-            closed.command(NavFocus::Typing, InputEvent::CtrlChar('s')),
+            closed.command(NavFocus::Typing, InputEvent::ctrl('s')),
             Some(DesktopCommand::ResizeFocused { dw: 0, dh: 5 })
         );
         // Non-app regions and open Search must not silently resize the background app.
         assert_eq!(
-            closed.command(NavFocus::NavTasks, InputEvent::CtrlChar('w')),
+            closed.command(NavFocus::NavTasks, InputEvent::ctrl('w')),
             None
         );
         assert_eq!(
-            closed.command(NavFocus::NavStatus, InputEvent::CtrlChar('a')),
+            closed.command(NavFocus::NavStatus, InputEvent::ctrl('a')),
             None
         );
         assert_eq!(
-            closed.command(NavFocus::NavSearch, InputEvent::CtrlChar('s')),
+            closed.command(NavFocus::NavSearch, InputEvent::ctrl('s')),
             None
         );
         let open_search = DesktopKeyControls::new(SearchVisibility::Open);
         assert_eq!(
-            open_search.command(NavFocus::Typing, InputEvent::CtrlChar('d')),
+            open_search.command(NavFocus::Typing, InputEvent::ctrl('d')),
             None
         );
 
         let locked = PowerModalControls::new(closed, PowerModalState::open());
         assert_eq!(
-            locked.command(NavFocus::NavApp, InputEvent::CtrlChar('d')),
+            locked.command(NavFocus::NavApp, InputEvent::ctrl('d')),
             None
         );
     }
@@ -1321,21 +1368,21 @@ mod tests {
             SplitFocusControls::new(DesktopKeyControls::new(SearchVisibility::Closed), true);
         for focus in [NavFocus::Typing, NavFocus::NavApp] {
             assert_eq!(
-                active.command(focus, InputEvent::AltChar('a')),
+                active.command(focus, InputEvent::alt('a')),
                 Some(DesktopCommand::ToggleSplitFocus)
             );
             assert_eq!(
-                active.command(focus, InputEvent::AltChar('A')),
+                active.command(focus, InputEvent::alt('A')),
                 Some(DesktopCommand::ToggleSplitFocus)
             );
             assert_eq!(
-                active.command(focus, InputEvent::AltChar('r')),
+                active.command(focus, InputEvent::alt('r')),
                 Some(DesktopCommand::FocusTaskRail)
             );
         }
         for focus in [NavFocus::NavTasks, NavFocus::NavStatus, NavFocus::NavSearch] {
             assert_eq!(
-                active.command(focus, InputEvent::AltChar('a')),
+                active.command(focus, InputEvent::alt('a')),
                 Some(DesktopCommand::FocusApp)
             );
         }
@@ -1343,51 +1390,68 @@ mod tests {
         let inactive =
             SplitFocusControls::new(DesktopKeyControls::new(SearchVisibility::Open), false);
         assert_eq!(
-            inactive.command(NavFocus::Typing, InputEvent::AltChar('a')),
+            inactive.command(NavFocus::Typing, InputEvent::alt('a')),
             Some(DesktopCommand::FocusApp)
         );
     }
 
     #[test]
-    fn shortcut_popup_controls_and_hints_open_lock_and_dismiss() {
+    fn shortcut_popup_controls_and_hints_open_lock_and_dismiss_layout_independently() {
+        let us_question = KeyCap::new('/', '?');
+        let de_question = KeyCap::new('ß', '?');
+        let fr_question = KeyCap::new(',', '?');
+
         let closed =
             ShortcutPopupControls::new(DesktopKeyControls::new(SearchVisibility::Closed), false);
+        for (cap, shifted) in [
+            (us_question, true),
+            (us_question, false),
+            (de_question, true),
+            (de_question, false),
+            (fr_question, false),
+        ] {
+            assert_eq!(
+                closed.command(NavFocus::Typing, InputEvent::alt_keycap(cap, shifted)),
+                Some(DesktopCommand::OpenShortcutPopup)
+            );
+        }
         assert_eq!(
-            closed.command(NavFocus::Typing, InputEvent::AltChar('?')),
+            closed.command(NavFocus::NavStatus, InputEvent::alt('?')),
             Some(DesktopCommand::OpenShortcutPopup)
         );
         assert_eq!(
-            closed.command(NavFocus::NavStatus, InputEvent::AltChar('?')),
-            Some(DesktopCommand::OpenShortcutPopup)
-        );
-        assert_eq!(
-            closed.command(NavFocus::Typing, InputEvent::KeyChar('?')),
+            closed.command(NavFocus::Typing, InputEvent::typed('?')),
             None
         );
 
         let search_open =
             ShortcutPopupControls::new(DesktopKeyControls::new(SearchVisibility::Open), false);
         assert_eq!(
-            search_open.command(NavFocus::Typing, InputEvent::KeyChar('?')),
+            search_open.command(NavFocus::Typing, InputEvent::typed('?')),
             Some(DesktopCommand::TypeSearchChar('?'))
         );
         assert_eq!(
-            search_open.command(NavFocus::Typing, InputEvent::AltChar('?')),
+            search_open.command(NavFocus::Typing, InputEvent::alt_keycap(de_question, false)),
             Some(DesktopCommand::OpenShortcutPopup)
         );
 
         let open =
             ShortcutPopupControls::new(DesktopKeyControls::new(SearchVisibility::Closed), true);
         assert_eq!(
-            open.command(NavFocus::Typing, InputEvent::Escape),
+            open.command(NavFocus::Typing, InputEvent::plain(KeyCode::Escape)),
             Some(DesktopCommand::DismissShortcutPopup)
         );
         assert_eq!(
-            open.command(NavFocus::Typing, InputEvent::AltChar('?')),
+            open.command(NavFocus::Typing, InputEvent::alt_keycap(us_question, false)),
             Some(DesktopCommand::DismissShortcutPopup)
         );
         assert_eq!(
-            open.command(NavFocus::Typing, InputEvent::KeyChar('w')),
+            open.command(NavFocus::Typing, InputEvent::alt_keycap(de_question, true)),
+            Some(DesktopCommand::DismissShortcutPopup)
+        );
+        assert_eq!(open.command(NavFocus::Typing, InputEvent::typed('w')), None);
+        assert_eq!(
+            open.command(NavFocus::Typing, InputEvent::click(20, 20)),
             None
         );
 

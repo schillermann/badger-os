@@ -707,5 +707,28 @@ mod tests {
         let mut fb_d = SliceFramebuffer::new(&mut buf_b, 640, 360).unwrap();
         DesktopCompositor::new().render(&s_without, &mut fb_d);
         assert_ne!(buf_a, buf_b);
+
+        // 3. Font-measured ShortcutPopupCard scales cleanly at ExtraLarge with German labels.
+        let de_strings = crate::scene::DesktopStrings::german();
+        let xl_theme = crate::theme::VisualPreferences::new(
+            ThemeMode::Light,
+            crate::theme::TextScale::ExtraLarge,
+        )
+        .resolved_theme();
+        let xl_scene = DesktopScene::new(
+            &ws,
+            IntentOverlay::closed(ProposalList::empty()),
+            Chrome::basic(NavFocus::Typing, telemetry)
+                .with_shortcut_popup(crate::scene::ShortcutPopupState::open(
+                    NavFocus::NavStatus.shortcut_sheet_in(de_strings),
+                ))
+                .with_strings(de_strings),
+            xl_theme,
+            None,
+        );
+        let mut fb_xl = SliceFramebuffer::new(&mut buf_b, 640, 360).unwrap();
+        let xl_report = DesktopCompositor::new().render(&xl_scene, &mut fb_xl);
+        assert!(xl_report.dirty().is_some());
+        assert_ne!(buf_a, buf_b);
     }
 }

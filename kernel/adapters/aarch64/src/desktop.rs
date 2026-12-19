@@ -1,7 +1,7 @@
 //! Bare-metal AArch64 QEMU graphical bring-up wiring the unmodified `badger-compositor`,
 //! `badger-workspace`, and `badger-intent` crates onto live QEMU `virtio-gpu-device` (dirty-rect
-//! scanout) and `virtio-keyboard-device` (`1× CapsLock` + `WASD` semantic input) via composable
-//! Elegant Objects decorators.
+//! scanout) and `virtio-keyboard-device` (layout-aware modeless `Alt+...` semantic input) via
+//! composable Elegant Objects decorators.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -10,17 +10,18 @@ use badger_abi::{
 };
 use badger_calc::{BudgetedEvaluator, CalcInlineAnswer, CalcSession, ParsedEvaluator};
 use badger_compositor::{
-    AppCommandSpec, AppHost, AppInput, CardBody, Chrome, ClampedListNav, CyclicListNav,
-    DesktopCommand, DesktopCompositor, DesktopControls, DesktopKeyControls, DesktopLayoutMetrics,
-    DesktopScene, DesktopStrings, GateChrome, GateControls, GateFocus, GateGeometry,
-    GateKeyControls, GatePointerControls, GatePowerMenuControls, GatePowerMenuState,
-    GatePowerOption, HitRegion, InputEvent, IntentOverlay, KeyHint, NavDirection, NavFocus,
-    PixelChecksum, PointerControls, PowerAction, PowerModalControls, PowerModalState, RailPeek,
-    RailView, RealmGateCommand, RealmGateCompositor, RealmGateScene, RealmGateStatus, Rect,
-    ResponsiveSplitLayout, SearchVisibility, SettingsControls, ShortcutPopupControls,
-    ShortcutPopupState, ShortcutSheet, SliceFramebuffer, SplitFocusControls, StatusPillAction,
-    StatusTelemetry, UiFault, UiFrame, UiGeometry, UiLayout, UiNode, UiTree, UiTreeSource,
-    VerifiedAppHost, VerticalDirection, VerticalStep, VisualPreferences, DEFAULT_RAIL_PEEK_MS,
+    AbsentControls, AppCommandSpec, AppHost, AppInput, CardBody, Chrome, ClampedListNav,
+    CyclicListNav, DesktopCommand, DesktopCompositor, DesktopControls, DesktopKeyControls,
+    DesktopLayoutMetrics, DesktopScene, DesktopStrings, GateChrome, GateControls, GateFocus,
+    GateGeometry, GateKeyControls, GatePointerControls, GatePowerMenuControls, GatePowerMenuState,
+    GatePowerOption, HitRegion, InputEvent, IntentOverlay, KeyCode, KeyHint, NavDirection,
+    NavFocus, PixelChecksum, PointerControls, PowerAction, PowerModalControls,
+    PowerModalPointerControls, PowerModalState, RailPeek, RailView, RealmGateCommand,
+    RealmGateCompositor, RealmGateScene, RealmGateStatus, Rect, ResponsiveSplitLayout,
+    SearchVisibility, SettingsControls, ShortcutPopupControls, ShortcutPopupState, ShortcutSheet,
+    SliceFramebuffer, SplitFocusControls, StatusPillAction, StatusTelemetry, UiFault, UiFrame,
+    UiGeometry, UiLayout, UiNode, UiTree, UiTreeSource, VerifiedAppHost, VerticalDirection,
+    VerticalStep, VisualPreferences, DEFAULT_RAIL_PEEK_MS,
 };
 use badger_core::{
     Console, FakeMachinePower, IrqLine, Kernel, KernelEvent, KernelIntent, LiveKernel,
@@ -50,8 +51,8 @@ use badger_virtio_gpu::{
 };
 use badger_virtio_input::{
     evdev, AuditedInputSource, CountedInputSource, EvdevInputSource, FakeRawEventSource,
-    InputSource, LocalizedInput, LocalizedKeymap, NoToggleRepeatRawSource, PointerBounds,
-    RawInputEvent, ResizableInput, RingInputLog, VirtioInput, VirtioInputMemory,
+    InputSource, KeyboardLayout, LayoutInput, LocalizedKeymap, NoToggleRepeatRawSource,
+    PointerBounds, RawInputEvent, ResizableInput, RingInputLog, VirtioInput, VirtioInputMemory,
 };
 use badger_workspace::{
     RailMode, SplitSlot, TaskId, TaskKind, Workspace, WorkspaceLayout, MAX_WORKSPACE_TASKS,
@@ -1262,22 +1263,25 @@ impl IntentSurface {
     }
 }
 
-/// Selectable setting row inside the live System Settings card (`Theme`, `TextSize`, `Language`).
+/// Selectable setting row inside the live System Settings card (`Theme`, `TextSize`, `Language`,
+/// `Keyboard`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingsItem {
     Theme,
     TextSize,
     Language,
+    Keyboard,
 }
 
 impl SettingsItem {
-    const ALL: [Self; 3] = [Self::Theme, Self::TextSize, Self::Language];
+    const ALL: [Self; 4] = [Self::Theme, Self::TextSize, Self::Language, Self::Keyboard];
 
     const fn index(self) -> usize {
         match self {
             Self::Theme => 0,
             Self::TextSize => 1,
             Self::Language => 2,
+            Self::Keyboard => 3,
         }
     }
 
@@ -1285,7 +1289,8 @@ impl SettingsItem {
         match idx {
             0 => Self::Theme,
             1 => Self::TextSize,
-            _ => Self::Language,
+            2 => Self::Language,
+            _ => Self::Keyboard,
         }
     }
 
@@ -1307,6 +1312,7 @@ struct HostUiStrings {
     scale_prefix: &'static str,
     language_prefix: &'static str,
     language_value: &'static str,
+    keyboard_layout_prefix: &'static str,
     keyboard_heading: &'static str,
     key_select: &'static str,
     key_change: &'static str,
@@ -1347,7 +1353,8 @@ impl HostUiStrings {
         scale_prefix: "TEXT SIZE: ",
         language_prefix: "LANGUAGE: ",
         language_value: "ENGLISH (US)",
-        keyboard_heading: "KEYBOARD",
+        keyboard_layout_prefix: "KEYBOARD: ",
+        keyboard_heading: "SHORTCUTS",
         key_select: "W/S OR ARROWS: SELECT",
         key_change: "ENTER OR A/D: CHANGE",
         key_shortcuts: "CTRL+H: THEME | CTRL+=: SIZE",
@@ -1361,10 +1368,11 @@ impl HostUiStrings {
         scale_prefix: "TEXTGRÖSSE: ",
         language_prefix: "SPRACHE: ",
         language_value: "DEUTSCH (DE)",
-        keyboard_heading: "TASTATUR",
+        keyboard_layout_prefix: "TASTATUR: ",
+        keyboard_heading: "TASTENKÜRZEL",
         key_select: "W/S ODER PFEILE: WÄHLEN",
         key_change: "ENTER ODER A/D: ÄNDERN",
-        key_shortcuts: "CTRL+H: DESIGN | CTRL+=: GRÖSSE",
+        key_shortcuts: "CTRL+H: DESIGN | CTRL++: GRÖSSE",
         calc_sheet: ShortcutSheet::new("RECHNER", &DE_CALC_SHEET),
         settings_sheet: ShortcutSheet::new("EINSTELLUNGEN", &DE_SETTINGS_SHEET),
     };
@@ -1402,12 +1410,14 @@ impl<const N: usize> PrefixedLabel<N> {
     }
 }
 
-/// Immutable System Settings state pairing active [`VisualPreferences`], active OS
-/// [`LanguageTag`], and the highlighted [`SettingsItem`] inside `TaskKind::Settings`.
+/// Immutable System Settings state pairing active [`VisualPreferences`], UI [`LanguageTag`],
+/// independent physical [`KeyboardLayout`], and the highlighted [`SettingsItem`] (strictly 4
+/// cohesive attributes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SettingsState {
     visual: VisualPreferences,
     language: LanguageTag,
+    keyboard: KeyboardLayout,
     selected: SettingsItem,
 }
 
@@ -1415,11 +1425,13 @@ impl SettingsState {
     const fn from_parts(
         visual: VisualPreferences,
         language: LanguageTag,
+        keyboard: KeyboardLayout,
         selected: SettingsItem,
     ) -> Self {
         Self {
             visual,
             language,
+            keyboard,
             selected,
         }
     }
@@ -1428,6 +1440,7 @@ impl SettingsState {
         Self::from_parts(
             VisualPreferences::standard(),
             LanguageTag::EN,
+            KeyboardLayout::UsQwerty,
             SettingsItem::Theme,
         )
     }
@@ -1440,28 +1453,51 @@ impl SettingsState {
         self.language
     }
 
+    const fn keyboard(self) -> KeyboardLayout {
+        self.keyboard
+    }
+
     const fn selected(self) -> SettingsItem {
         self.selected
     }
 
     const fn with_visual(self, visual: VisualPreferences) -> Self {
-        Self::from_parts(visual, self.language, self.selected)
+        Self::from_parts(visual, self.language, self.keyboard, self.selected)
     }
 
     const fn with_language(self, language: LanguageTag) -> Self {
-        Self::from_parts(self.visual, language, self.selected)
+        Self::from_parts(self.visual, language, self.keyboard, self.selected)
+    }
+
+    const fn with_keyboard(self, keyboard: KeyboardLayout) -> Self {
+        Self::from_parts(self.visual, self.language, keyboard, self.selected)
     }
 
     fn step(self, direction: VerticalDirection) -> Self {
-        Self::from_parts(self.visual, self.language, self.selected.step(direction))
+        Self::from_parts(
+            self.visual,
+            self.language,
+            self.keyboard,
+            self.selected.step(direction),
+        )
     }
 
     const fn cycle_theme(self) -> Self {
-        Self::from_parts(self.visual.cycle_theme(), self.language, self.selected)
+        Self::from_parts(
+            self.visual.cycle_theme(),
+            self.language,
+            self.keyboard,
+            self.selected,
+        )
     }
 
     const fn cycle_text_scale(self) -> Self {
-        Self::from_parts(self.visual.cycle_text_scale(), self.language, self.selected)
+        Self::from_parts(
+            self.visual.cycle_text_scale(),
+            self.language,
+            self.keyboard,
+            self.selected,
+        )
     }
 
     fn cycle_language(self) -> Self {
@@ -1474,7 +1510,17 @@ impl SettingsState {
         let next_idx = nav
             .step(current, VerticalDirection::Down, supported.len())
             .unwrap_or(0);
-        Self::from_parts(self.visual, supported[next_idx], self.selected)
+        let next_lang = supported[next_idx];
+        Self::from_parts(
+            self.visual,
+            next_lang,
+            KeyboardLayout::for_language(next_lang),
+            self.selected,
+        )
+    }
+
+    const fn cycle_keyboard(self) -> Self {
+        self.with_keyboard(self.keyboard.cycle())
     }
 
     fn toggle_selected(self) -> Self {
@@ -1482,12 +1528,13 @@ impl SettingsState {
             SettingsItem::Theme => self.cycle_theme(),
             SettingsItem::TextSize => self.cycle_text_scale(),
             SettingsItem::Language => self.cycle_language(),
+            SettingsItem::Keyboard => self.cycle_keyboard(),
         }
     }
 }
 
-/// Immutable ADR-001 [`UiTreeSource`] presenting live visual, accessibility, and language
-/// preferences inside the System Settings card (`TaskKind::Settings`).
+/// Immutable ADR-001 [`UiTreeSource`] presenting live visual, accessibility, language, and
+/// physical keyboard preferences inside the System Settings card (`TaskKind::Settings`).
 #[derive(Clone, Copy)]
 struct AccessibilitySettingsUi {
     settings: SettingsState,
@@ -1515,6 +1562,10 @@ impl UiTreeSource for AccessibilitySettingsUi {
         let scale_label =
             PrefixedLabel::<48>::new(strings.scale_prefix, visual.text_scale().label());
         let lang_label = PrefixedLabel::<48>::new(strings.language_prefix, strings.language_value);
+        let kb_label = PrefixedLabel::<48>::new(
+            strings.keyboard_layout_prefix,
+            self.settings.keyboard().label(),
+        );
         let entries = [
             (0, UiNode::heading(strings.settings_heading)?),
             (
@@ -1528,6 +1579,10 @@ impl UiTreeSource for AccessibilitySettingsUi {
             (
                 0,
                 self.row_node(SettingsItem::Language, lang_label.as_str(), 3)?,
+            ),
+            (
+                0,
+                self.row_node(SettingsItem::Keyboard, kb_label.as_str(), 4)?,
             ),
             (0, UiNode::list(strings.keyboard_heading)?),
             (1, UiNode::text(strings.key_select)?),
@@ -1696,12 +1751,14 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<MAX_SLOTS> {
                     true
                 }
                 AppInput::Char(ch) => calc.push_char(ch),
-                AppInput::Backspace => calc.backspace(),
+                AppInput::Backspace | AppInput::Delete => calc.backspace(),
                 AppInput::Enter => {
                     let _ = calc.commit();
                     true
                 }
                 AppInput::Escape
+                | AppInput::Home
+                | AppInput::End
                 | AppInput::ArrowUp
                 | AppInput::ArrowDown
                 | AppInput::ArrowLeft
@@ -1711,8 +1768,11 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<MAX_SLOTS> {
                 let text_key = match input {
                     AppInput::Char(ch) => TextKey::Char(ch),
                     AppInput::Backspace => TextKey::Backspace,
+                    AppInput::Delete => TextKey::Delete,
                     AppInput::Enter => TextKey::Enter,
                     AppInput::Escape => TextKey::Escape,
+                    AppInput::Home => TextKey::Home,
+                    AppInput::End => TextKey::End,
                     AppInput::ArrowUp => TextKey::Up,
                     AppInput::ArrowDown => TextKey::Down,
                     AppInput::ArrowLeft => TextKey::Left,
@@ -1730,12 +1790,12 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<MAX_SLOTS> {
                 };
                 if let Some(action) = DualModeKeymap::new().translate(session.mode(), text_key) {
                     let before_clip = session.clipboard();
-                    let _ = session.apply(action);
+                    let applied = session.apply(action).is_ok();
                     let after_clip = session.clipboard();
                     if after_clip != before_clip {
                         self.broadcast_clipboard(after_clip);
                     }
-                    true
+                    applied
                 } else {
                     false
                 }
@@ -1751,7 +1811,12 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<MAX_SLOTS> {
                 }
                 AppInput::Action(3) => {
                     let next = self.settings.cycle_language();
+                    self.settings = next;
                     self.set_language(next.language());
+                    true
+                }
+                AppInput::Action(4) => {
+                    self.settings = self.settings.cycle_keyboard();
                     true
                 }
                 _ => false,
@@ -1907,7 +1972,7 @@ impl DesktopSession {
         metrics: &DesktopLayoutMetrics,
         apps: &mut HostedApps<'_>,
     ) -> bool {
-        if self.effective_search().is_open() || self.nav.power_modal_state().is_open() {
+        if self.effective_search().is_open() {
             return false;
         }
         let app_focused = self.nav.is_app_focused();
@@ -1962,38 +2027,28 @@ impl DesktopSession {
                 }
                 focused_changed
             }
-            InputEvent::KeyChar(ch) if app_focused => self
-                .workspace
-                .focused_id()
-                .is_some_and(|id| apps.deliver(id, AppInput::Char(ch))),
-            InputEvent::Backspace if app_focused => self
-                .workspace
-                .focused_id()
-                .is_some_and(|id| apps.deliver(id, AppInput::Backspace)),
-            InputEvent::Enter if app_focused => self
-                .workspace
-                .focused_id()
-                .is_some_and(|id| apps.deliver(id, AppInput::Enter)),
-            InputEvent::Escape if app_focused => self
-                .workspace
-                .focused_id()
-                .is_some_and(|id| apps.deliver(id, AppInput::Escape)),
-            InputEvent::ArrowUp if app_focused => self
-                .workspace
-                .focused_id()
-                .is_some_and(|id| apps.deliver(id, AppInput::ArrowUp)),
-            InputEvent::ArrowDown if app_focused => self
-                .workspace
-                .focused_id()
-                .is_some_and(|id| apps.deliver(id, AppInput::ArrowDown)),
-            InputEvent::ArrowLeft if app_focused => self
-                .workspace
-                .focused_id()
-                .is_some_and(|id| apps.deliver(id, AppInput::ArrowLeft)),
-            InputEvent::ArrowRight if app_focused => self
-                .workspace
-                .focused_id()
-                .is_some_and(|id| apps.deliver(id, AppInput::ArrowRight)),
+            InputEvent::Key(stroke) if app_focused && stroke.modifiers().is_plain() => {
+                let Some(id) = self.workspace.focused_id() else {
+                    return false;
+                };
+                if let Some(ch) = stroke.text() {
+                    return apps.deliver(id, AppInput::Char(ch));
+                }
+                let app_key = match stroke.code() {
+                    KeyCode::Backspace => Some(AppInput::Backspace),
+                    KeyCode::Delete => Some(AppInput::Delete),
+                    KeyCode::Enter => Some(AppInput::Enter),
+                    KeyCode::Escape => Some(AppInput::Escape),
+                    KeyCode::Home => Some(AppInput::Home),
+                    KeyCode::End => Some(AppInput::End),
+                    KeyCode::ArrowUp => Some(AppInput::ArrowUp),
+                    KeyCode::ArrowDown => Some(AppInput::ArrowDown),
+                    KeyCode::ArrowLeft => Some(AppInput::ArrowLeft),
+                    KeyCode::ArrowRight => Some(AppInput::ArrowRight),
+                    _ => None,
+                };
+                app_key.is_some_and(|key| apps.deliver(id, key))
+            }
             _ => false,
         }
     }
@@ -2025,6 +2080,23 @@ impl DesktopSession {
     ) -> DesktopOutcome {
         let metrics =
             DesktopLayoutMetrics::compute(geometry.width(), geometry.height(), &self.workspace);
+        let power = self.nav.power_modal_state();
+        let popup_open = self.nav.shortcut_popup_origin().is_some();
+        if power.is_open() || popup_open {
+            let modal_controls = PowerModalPointerControls::new(
+                PowerModalControls::new(
+                    ShortcutPopupControls::new(AbsentControls::new(), popup_open),
+                    power,
+                ),
+                power,
+                metrics,
+            );
+            let Some(command) = modal_controls.command(self.nav.nav_focus(), event) else {
+                return DesktopOutcome::Unchanged;
+            };
+            return self.execute(command, apps);
+        }
+
         let before_lang = apps.inner().settings().language();
         if self.handle_app_input(event, &metrics, apps) {
             let after_lang = apps.inner().settings().language();
@@ -2033,27 +2105,22 @@ impl DesktopSession {
             }
             return DesktopOutcome::Changed;
         }
+
         let search = self.effective_search();
-        let power = self.nav.power_modal_state();
-        let popup_open = self.nav.shortcut_popup_origin().is_some();
         let app_ready = self.nav.is_app_focused() && !search.is_open();
-        let controls = PointerControls::new(
-            PowerModalControls::new(
-                ShortcutPopupControls::new(
-                    SettingsControls::new(
-                        SplitFocusControls::new(
-                            DesktopKeyControls::new(search.resolved()),
-                            app_ready && self.workspace.active_split_slot().is_some(),
-                        ),
-                        app_ready && self.is_settings_focused(),
+        let controls = ShortcutPopupControls::new(
+            PointerControls::new(
+                SettingsControls::new(
+                    SplitFocusControls::new(
+                        DesktopKeyControls::new(search.resolved()),
+                        app_ready && self.workspace.active_split_slot().is_some(),
                     ),
-                    popup_open,
+                    app_ready && self.is_settings_focused(),
                 ),
-                power,
+                metrics,
+                search.is_open(),
             ),
-            metrics,
-            power,
-            search.is_open(),
+            false,
         );
         let Some(command) = controls.command(self.nav.nav_focus(), event) else {
             return DesktopOutcome::Unchanged;
@@ -2068,9 +2135,6 @@ impl DesktopSession {
 
     fn execute(&mut self, command: DesktopCommand, apps: &mut HostedApps<'_>) -> DesktopOutcome {
         match command {
-            DesktopCommand::ToggleNavMode | DesktopCommand::StepRegion(_) => {
-                DesktopOutcome::Unchanged
-            }
             DesktopCommand::StepTaskRail(direction) => {
                 DesktopOutcome::from_changed(self.step_task_rail(direction))
             }
@@ -2657,6 +2721,10 @@ impl<'a, P, A> GatedDesktop<'a, P, A> {
         self.apps.inner().settings().language()
     }
 
+    const fn active_keyboard(&self) -> KeyboardLayout {
+        self.apps.inner().settings().keyboard()
+    }
+
     fn observe_peek(&mut self, now_ms: u64) -> bool {
         match &mut self.phase {
             SessionPhase::Active { desktop, .. } => desktop.observe_peek(now_ms),
@@ -2908,8 +2976,6 @@ impl NavSelfTest {
         gated: &mut GatedDesktop<P, A>,
         geometry: DisplayGeometry,
     ) {
-        // CapsLock no longer enters a sticky nav mode in QEMU.
-        assert!(!gated.apply(InputEvent::CapsLockToggle, geometry));
         assert_eq!(
             gated.active_desktop().map(DesktopSession::nav_focus),
             Some(NavFocus::Typing)
@@ -2991,7 +3057,7 @@ impl NavSelfTest {
         ));
 
         // Pressing Alt+A while already focused in an app toggles the active 50/50 split half.
-        assert!(gated.apply(InputEvent::AltChar('a'), geometry));
+        assert!(gated.apply(InputEvent::alt('a'), geometry));
         let session = gated
             .active_desktop()
             .expect("desktop must remain active after split toggle");
@@ -3000,8 +3066,8 @@ impl NavSelfTest {
         assert_eq!(session.rail_selected(), 0);
 
         // Pressing Alt+A while Intent Search is open returns to the same split half without toggling.
-        assert!(gated.apply(InputEvent::AltChar(' '), geometry));
-        assert!(gated.apply(InputEvent::AltChar('a'), geometry));
+        assert!(gated.apply(InputEvent::alt(' '), geometry));
+        assert!(gated.apply(InputEvent::alt('a'), geometry));
         let session = gated
             .active_desktop()
             .expect("desktop must remain active after closing search via Alt+A");
@@ -3009,7 +3075,7 @@ impl NavSelfTest {
         assert_eq!(session.layout().active_split_slot(), Some(SplitSlot::Left));
 
         // Toggling once more returns cleanly to SplitSlot::Right.
-        assert!(gated.apply(InputEvent::AltChar('a'), geometry));
+        assert!(gated.apply(InputEvent::alt('a'), geometry));
         let session = gated
             .active_desktop()
             .expect("desktop must remain active after toggling back to right split");
@@ -3039,65 +3105,65 @@ impl PowerSelfTest {
             b"password",
         );
         // Modeless Alt+S focuses Status Pill -> Enter opens Power modal -> Cancel (no transition).
-        assert!(session.apply(InputEvent::AltChar('s'), geometry));
+        assert!(session.apply(InputEvent::alt('s'), geometry));
         assert_eq!(
             session.active_desktop().map(DesktopSession::nav_focus),
             Some(NavFocus::NavStatus)
         );
-        assert!(session.apply(InputEvent::Enter, geometry));
-        assert!(session.apply(InputEvent::KeyChar('s'), geometry));
-        assert!(session.apply(InputEvent::KeyChar('s'), geometry));
-        assert!(session.apply(InputEvent::KeyChar('s'), geometry));
-        assert!(session.apply(InputEvent::Enter, geometry));
+        assert!(session.apply(InputEvent::plain(KeyCode::Enter), geometry));
+        assert!(session.apply(InputEvent::typed('s'), geometry));
+        assert!(session.apply(InputEvent::typed('s'), geometry));
+        assert!(session.apply(InputEvent::typed('s'), geometry));
+        assert!(session.apply(InputEvent::plain(KeyCode::Enter), geometry));
         assert!(!session.is_locked());
         assert_eq!(session.power_machine().count(), 0);
 
         // Re-open Power modal -> Log Out (first entry) -> consumes UserSession & enters RealmGate.
-        assert!(session.apply(InputEvent::Enter, geometry));
-        assert!(session.apply(InputEvent::Enter, geometry));
+        assert!(session.apply(InputEvent::plain(KeyCode::Enter), geometry));
+        assert!(session.apply(InputEvent::plain(KeyCode::Enter), geometry));
         assert!(session.is_locked());
         assert_eq!(session.gate_status(), Some(RealmGateStatus::Ready));
         assert_eq!(session.power_machine().count(), 0);
 
         // Desktop-only shortcuts must be ignored while locked behind Sign-In gate.
-        assert!(!session.apply(InputEvent::CapsLockToggle, geometry));
-        assert!(!session.apply(InputEvent::CtrlChar('d'), geometry));
+        assert!(!session.apply(InputEvent::alt('?'), geometry));
+        assert!(!session.apply(InputEvent::ctrl('d'), geometry));
         assert!(session.is_locked());
 
         // Wrong passphrase must be rejected by SessionAuthority without unlocking.
         for ch in "wrong".chars() {
-            assert!(session.apply(InputEvent::KeyChar(ch), geometry));
+            assert!(session.apply(InputEvent::typed(ch), geometry));
         }
-        assert!(session.apply(InputEvent::Enter, geometry));
+        assert!(session.apply(InputEvent::plain(KeyCode::Enter), geometry));
         assert!(session.is_locked());
         assert_eq!(session.gate_status(), Some(RealmGateStatus::Rejected));
 
         // OS-wide Alt+A switches straight to the top-left POWER pill -> Restart & Shut Down.
-        assert!(session.apply(InputEvent::AltChar('a'), geometry));
-        assert!(session.apply(InputEvent::Enter, geometry));
-        assert!(session.apply(InputEvent::Enter, geometry));
+        assert!(session.apply(InputEvent::alt('a'), geometry));
+        assert!(session.apply(InputEvent::plain(KeyCode::Enter), geometry));
+        assert!(session.apply(InputEvent::plain(KeyCode::Enter), geometry));
         assert_eq!(
             session.power_machine().last_transition(),
             Some(PowerTransition::Restart)
         );
-        assert!(session.apply(InputEvent::Enter, geometry));
-        assert!(session.apply(InputEvent::KeyChar('s'), geometry));
-        assert!(session.apply(InputEvent::Enter, geometry));
+        assert!(session.apply(InputEvent::plain(KeyCode::Enter), geometry));
+        assert!(session.apply(InputEvent::typed('s'), geometry));
+        assert!(session.apply(InputEvent::plain(KeyCode::Enter), geometry));
         assert_eq!(
             session.power_machine().last_transition(),
             Some(PowerTransition::PowerOff)
         );
         assert_eq!(session.power_machine().count(), 2);
         // Alt+D switches cleanly back to the Sign-In card password box.
-        assert!(session.apply(InputEvent::AltChar('d'), geometry));
+        assert!(session.apply(InputEvent::alt('d'), geometry));
 
         // Correct passphrase + Tab to SIGN IN button + Enter re-authenticates into a fresh
         // modeless desktop (NavFocus::Typing) with calm hidden rail (expands via Alt+R / Alt+T).
         for ch in "password".chars() {
-            assert!(session.apply(InputEvent::KeyChar(ch), geometry));
+            assert!(session.apply(InputEvent::typed(ch), geometry));
         }
-        assert!(session.apply(InputEvent::Tab, geometry));
-        assert!(session.apply(InputEvent::Enter, geometry));
+        assert!(session.apply(InputEvent::plain(KeyCode::Tab), geometry));
+        assert!(session.apply(InputEvent::plain(KeyCode::Enter), geometry));
         assert!(!session.is_locked());
         assert_eq!(session.gate_status(), None);
         assert_eq!(
@@ -3110,7 +3176,7 @@ impl PowerSelfTest {
         );
 
         // Live-Split-Picker: Alt+T expands hidden rail & pins task #0 left, W/S picks partner, Enter pairs & retracts.
-        assert!(session.apply(InputEvent::AltChar('t'), geometry));
+        assert!(session.apply(InputEvent::alt('t'), geometry));
         assert_eq!(
             session.active_desktop().map(DesktopSession::nav_focus),
             Some(NavFocus::NavTasks)
@@ -3119,8 +3185,8 @@ impl PowerSelfTest {
             session.active_desktop().map(|d| d.workspace.rail_mode()),
             Some(RailMode::Expanded)
         );
-        assert!(session.apply(InputEvent::KeyChar('s'), geometry));
-        assert!(session.apply(InputEvent::Enter, geometry));
+        assert!(session.apply(InputEvent::typed('s'), geometry));
+        assert!(session.apply(InputEvent::plain(KeyCode::Enter), geometry));
         assert_eq!(
             session.active_desktop().map(DesktopSession::nav_focus),
             Some(NavFocus::Typing)
@@ -3137,14 +3203,14 @@ impl PowerSelfTest {
             })
         ));
         // Alt+T on an active Split unpairs back to SingleFocus.
-        assert!(session.apply(InputEvent::AltChar('t'), geometry));
+        assert!(session.apply(InputEvent::alt('t'), geometry));
         assert!(matches!(
             session.active_desktop().map(DesktopSession::layout),
             Some(WorkspaceLayout::SingleFocus(_))
         ));
 
         // Active Tasks Rail: Alt+R expands hidden rail, S live-previews next task, Alt+A returns to app.
-        assert!(session.apply(InputEvent::AltChar('r'), geometry));
+        assert!(session.apply(InputEvent::alt('r'), geometry));
         assert_eq!(
             session.active_desktop().map(DesktopSession::nav_focus),
             Some(NavFocus::NavTasks)
@@ -3153,24 +3219,24 @@ impl PowerSelfTest {
             session.active_desktop().map(|d| d.workspace.rail_mode()),
             Some(RailMode::Expanded)
         );
-        assert!(session.apply(InputEvent::KeyChar('s'), geometry));
+        assert!(session.apply(InputEvent::typed('s'), geometry));
         assert_eq!(
             session.active_desktop().map(DesktopSession::rail_selected),
             Some(1)
         );
-        assert!(session.apply(InputEvent::AltChar('a'), geometry));
+        assert!(session.apply(InputEvent::alt('a'), geometry));
         assert_eq!(
             session.active_desktop().map(DesktopSession::nav_focus),
             Some(NavFocus::Typing)
         );
 
-        // Immediately after sign-in, verify live EN -> DE -> EN language switching without restart.
+        // Verify live EN <-> DE switching, independent KeyboardLayout, and Text Editor Alt+? popup.
         LanguageSelfTest::new().verify(&mut session, geometry);
 
         // Immediately after sign-in, Alt+P opens the Trusted-Path Power modal without CapsLock.
-        assert!(session.apply(InputEvent::AltChar('p'), geometry));
-        assert!(session.apply(InputEvent::KeyChar('s'), geometry));
-        assert!(session.apply(InputEvent::Enter, geometry));
+        assert!(session.apply(InputEvent::alt('p'), geometry));
+        assert!(session.apply(InputEvent::typed('s'), geometry));
+        assert!(session.apply(InputEvent::plain(KeyCode::Enter), geometry));
         assert_eq!(
             session.power_machine().last_transition(),
             Some(PowerTransition::Restart)
@@ -3178,10 +3244,10 @@ impl PowerSelfTest {
         assert_eq!(session.power_machine().count(), 3);
 
         // Re-open Power modal -> Shut Down -> PowerTransition::PowerOff.
-        assert!(session.apply(InputEvent::AltChar('p'), geometry));
-        assert!(session.apply(InputEvent::KeyChar('s'), geometry));
-        assert!(session.apply(InputEvent::KeyChar('s'), geometry));
-        assert!(session.apply(InputEvent::Enter, geometry));
+        assert!(session.apply(InputEvent::alt('p'), geometry));
+        assert!(session.apply(InputEvent::typed('s'), geometry));
+        assert!(session.apply(InputEvent::typed('s'), geometry));
+        assert!(session.apply(InputEvent::plain(KeyCode::Enter), geometry));
         assert_eq!(
             session.power_machine().last_transition(),
             Some(PowerTransition::PowerOff)
@@ -3190,9 +3256,9 @@ impl PowerSelfTest {
     }
 }
 
-/// Scripted boot-time integration test verifying live `EN -> DE -> EN` language switching across
-/// Settings UI, Intent proposals, Shortcut popup, and DE-QWERTZ / US-QWERTY keymaps without
-/// restarting any task.
+/// Scripted boot-time integration test verifying live `EN -> DE -> EN` language switching,
+/// independent physical [`KeyboardLayout`] selection (EN UI + DE-QWERTZ), and real `LocalApp::Text`
+/// editing + layout-independent `Alt+?` shortcut popup without restarting any task.
 struct LanguageSelfTest;
 
 impl LanguageSelfTest {
@@ -3206,6 +3272,7 @@ impl LanguageSelfTest {
         settings_id: TaskId,
         expected_heading: &str,
         expected_lang_row: &str,
+        expected_kb_row: &str,
     ) {
         let tree = apps
             .ui_tree(settings_id)
@@ -3213,6 +3280,7 @@ impl LanguageSelfTest {
             .expect("verified settings tree");
         assert_eq!(tree.get(0).unwrap().node().text_str(), expected_heading);
         assert_eq!(tree.get(3).unwrap().node().text_str(), expected_lang_row);
+        assert_eq!(tree.get(4).unwrap().node().text_str(), expected_kb_row);
     }
 
     #[inline(never)]
@@ -3221,26 +3289,75 @@ impl LanguageSelfTest {
         session: &mut GatedDesktop<P, A>,
         geometry: DisplayGeometry,
     ) {
-        let mut raw = FakeRawEventSource::<6>::new();
+        let mut raw = FakeRawEventSource::<32>::new();
+        // 1. EN + US-QWERTY: KEY_Y -> 'y'
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_Y)));
+        // 2. DE + DE-QWERTZ: KEY_Y -> 'z', KEY_APOSTROPHE -> 'ä',
+        //    LeftAlt + ß (unshifted) opens Text Editor popup, RightAlt + Shift + ß dismisses it.
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_Y)));
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_APOSTROPHE)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_LEFTALT)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_MINUS)));
+        assert!(raw.push(RawInputEvent::key_release(evdev::KEY_LEFTALT)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_RIGHTALT)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_LEFTSHIFT)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_MINUS)));
+        assert!(raw.push(RawInputEvent::key_release(evdev::KEY_LEFTSHIFT)));
+        assert!(raw.push(RawInputEvent::key_release(evdev::KEY_RIGHTALT)));
+        // 3. EN UI + independent DE-QWERTZ keyboard: KEY_APOSTROPHE -> 'ä', LeftAlt + ß -> Alt+?.
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_APOSTROPHE)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_LEFTALT)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_MINUS)));
+        assert!(raw.push(RawInputEvent::key_release(evdev::KEY_LEFTALT)));
+        // 4. EN + US-QWERTY: KEY_Y -> 'y', LeftAlt + / -> Alt+?
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_Y)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_LEFTALT)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_SLASH)));
+        assert!(raw.push(RawInputEvent::key_release(evdev::KEY_LEFTALT)));
+
         let mut input = AuditedInputSource::new(
             CountedInputSource::new(EvdevInputSource::with_keymap(
                 raw,
-                LocalizedKeymap::for_language(session.active_language()),
+                LocalizedKeymap::for_layout(session.active_keyboard()),
                 PointerBounds::new(geometry.width(), geometry.height()),
             )),
             RingInputLog::<8>::new(),
         );
 
-        // 1. Start in EN: US-QWERTY maps KEY_Y -> 'y'.
+        // 1. Start in EN + US-QWERTY: KEY_Y -> 'y'.
         assert_eq!(session.active_language(), LanguageTag::EN);
-        assert_eq!(input.poll_event(), Ok(Some(InputEvent::KeyChar('y'))));
+        assert_eq!(session.active_keyboard(), KeyboardLayout::UsQwerty);
+        assert_eq!(
+            input
+                .poll_event()
+                .unwrap()
+                .unwrap()
+                .as_key()
+                .unwrap()
+                .text(),
+            Some('y')
+        );
+
+        // Spawn a real LocalApp::Text (Note) via Intent Search to verify live editor Alt+? & i18n.
+        assert!(session.apply(InputEvent::alt(' '), geometry));
+        for ch in "note".chars() {
+            assert!(session.apply(InputEvent::typed(ch), geometry));
+        }
+        assert!(session.apply(InputEvent::plain(KeyCode::Enter), geometry));
+        let note_id = session
+            .active_desktop()
+            .and_then(|d| d.workspace.focused_id())
+            .expect("note task focused");
+        assert_eq!(
+            session
+                .apps
+                .shortcut_sheet(note_id)
+                .map(ShortcutSheet::title),
+            Some("TEXT · WRITE")
+        );
 
         // Open Settings via Alt+, and navigate down twice (Theme -> TextSize -> Language).
-        assert!(session.apply(InputEvent::AltChar(','), geometry));
+        assert!(session.apply(InputEvent::alt(','), geometry));
         let settings_id = session
             .active_desktop()
             .and_then(|d| d.workspace.focused_id())
@@ -3252,26 +3369,28 @@ impl LanguageSelfTest {
                 .map(ShortcutSheet::title),
             Some("SETTINGS")
         );
-        assert!(session.apply(InputEvent::KeyChar('s'), geometry));
-        assert!(session.apply(InputEvent::KeyChar('s'), geometry));
-        // Toggle Language: EN -> DE live!
-        assert!(session.apply(InputEvent::Enter, geometry));
+        assert!(session.apply(InputEvent::typed('s'), geometry));
+        assert!(session.apply(InputEvent::typed('s'), geometry));
+        // Toggle Language: EN -> DE live (defaults KeyboardLayout to DE-QWERTZ)!
+        assert!(session.apply(InputEvent::plain(KeyCode::Enter), geometry));
         assert_eq!(session.active_language(), LanguageTag::DE);
-        input.set_language(session.active_language());
+        assert_eq!(session.active_keyboard(), KeyboardLayout::DeQwertz);
+        input.set_layout(session.active_keyboard());
 
-        // 2. Verify live DE updates: Settings UI, Shortcut popup, Intent proposals, and DE-QWERTZ!
+        // 2. Verify live DE updates across Settings UI, Text Editor sheet, Intent proposals & DE-QWERTZ!
         Self::assert_settings_ui(
             &mut session.apps,
             settings_id,
             "BARRIEREFREIHEIT & ANZEIGE",
             "SPRACHE: DEUTSCH (DE)",
+            "TASTATUR: DE-QWERTZ",
         );
         assert_eq!(
             session
                 .apps
-                .shortcut_sheet(settings_id)
+                .shortcut_sheet(note_id)
                 .map(ShortcutSheet::title),
-            Some("EINSTELLUNGEN")
+            Some("TEXT · SCHREIBEN")
         );
         {
             let desktop = session.active_desktop().expect("active desktop in DE");
@@ -3284,45 +3403,115 @@ impl LanguageSelfTest {
             );
             assert_eq!(top.label_for(&de_pack).as_str(), "Neue Tabelle erstellen");
         }
-        assert_eq!(input.poll_event(), Ok(Some(InputEvent::KeyChar('z'))));
-        assert_eq!(input.poll_event(), Ok(Some(InputEvent::KeyChar('ä'))));
+        assert_eq!(
+            input
+                .poll_event()
+                .unwrap()
+                .unwrap()
+                .as_key()
+                .unwrap()
+                .text(),
+            Some('z')
+        );
+        // Focus the Note editor via Alt+R -> W/S or direct Alt+Q? Keep Settings open and switch via
+        // closing Settings later; focus Note now via Alt+R / TaskRail? Even simpler: focus Note via
+        // Alt+Space -> "notiz" would open a 2nd note, so close Settings after checking EN+DE!
+        // First test DE typing + Alt+ß / RightAlt+Shift+ß directly on the focused Settings/Note:
+        let de_umlaut = input.poll_event().unwrap().unwrap();
+        assert_eq!(de_umlaut.as_key().unwrap().text(), Some('ä'));
+        let de_open = input.poll_event().unwrap().unwrap();
+        assert!(session.apply(de_open, geometry));
+        assert!(session
+            .active_desktop()
+            .is_some_and(|d| d.nav.shortcut_popup_origin().is_some()));
+        // Pointer clicks must be blocked while ShortcutPopup is open!
+        assert!(!session.apply(InputEvent::click(12, 12), geometry));
+        let de_close = input.poll_event().unwrap().unwrap();
+        assert!(session.apply(de_close, geometry));
+        assert!(session
+            .active_desktop()
+            .is_some_and(|d| d.nav.shortcut_popup_origin().is_none()));
 
-        // 3. Toggle Language again: DE -> EN live without restart!
-        assert!(session.apply(InputEvent::Enter, geometry));
+        // 3. Toggle Language back to EN, then step to Keyboard row and select DE-QWERTZ independently!
+        assert!(session.apply(InputEvent::plain(KeyCode::Enter), geometry));
         assert_eq!(session.active_language(), LanguageTag::EN);
-        input.set_language(session.active_language());
-
+        assert_eq!(session.active_keyboard(), KeyboardLayout::UsQwerty);
+        assert!(session.apply(InputEvent::typed('s'), geometry));
+        assert!(session.apply(InputEvent::plain(KeyCode::Enter), geometry));
+        assert_eq!(session.active_language(), LanguageTag::EN);
+        assert_eq!(session.active_keyboard(), KeyboardLayout::DeQwertz);
+        input.set_layout(session.active_keyboard());
         Self::assert_settings_ui(
             &mut session.apps,
             settings_id,
             "ACCESSIBILITY & DISPLAY",
             "LANGUAGE: ENGLISH (US)",
+            "KEYBOARD: DE-QWERTZ",
         );
+
+        // Close Settings to return focus directly to the live Note text editor!
+        assert!(session.apply(InputEvent::alt('q'), geometry));
+        assert_eq!(
+            session
+                .active_desktop()
+                .and_then(|d| d.workspace.focused_id()),
+            Some(note_id)
+        );
+        // EN UI + DE-QWERTZ keyboard inside live LocalApp::Text:
+        // Typing KEY_APOSTROPHE inserts 'ä', Home/End/Delete edit cleanly, and LeftAlt+ß opens
+        // the English "TEXT · WRITE" shortcut popup!
+        let mixed_umlaut = input.poll_event().unwrap().unwrap();
+        assert!(session.apply(mixed_umlaut, geometry));
+        assert!(session.apply(InputEvent::plain(KeyCode::Home), geometry));
+        assert!(session.apply(InputEvent::plain(KeyCode::End), geometry));
+        assert!(session.apply(InputEvent::plain(KeyCode::Home), geometry));
+        assert!(session.apply(InputEvent::plain(KeyCode::Delete), geometry));
+        let mixed_open = input.poll_event().unwrap().unwrap();
+        assert!(session.apply(mixed_open, geometry));
+        assert!(session
+            .active_desktop()
+            .is_some_and(|d| d.nav.shortcut_popup_origin().is_some()));
         assert_eq!(
             session
                 .apps
-                .shortcut_sheet(settings_id)
+                .shortcut_sheet(note_id)
                 .map(ShortcutSheet::title),
-            Some("SETTINGS")
+            Some("TEXT · WRITE")
         );
-        {
-            let desktop = session.active_desktop().expect("active desktop in EN");
-            let en_pack = SystemLanguagePack::for_language(LanguageTag::EN);
-            let props = desktop.intent.engine.resolve("brief history");
-            assert_eq!(
-                props.top().unwrap().action(),
-                ResolvedAction::BuiltIn(IntentKind::WebSearch)
-            );
-            let sheet_props = desktop.intent.engine.resolve("new spreadsheet");
-            assert_eq!(
-                sheet_props.top().unwrap().label_for(&en_pack).as_str(),
-                "Create new spreadsheet"
-            );
-        }
-        assert_eq!(input.poll_event(), Ok(Some(InputEvent::KeyChar('y'))));
+        assert!(session.apply(InputEvent::plain(KeyCode::Escape), geometry));
+        assert!(session
+            .active_desktop()
+            .is_some_and(|d| d.nav.shortcut_popup_origin().is_none()));
 
-        // Close Settings cleanly so subsequent self-tests observe original task layout.
-        assert!(session.apply(InputEvent::AltChar('q'), geometry));
+        // 4. Restore US-QWERTY via Alt+, -> Keyboard row and verify EN Alt+/ on Note!
+        assert!(session.apply(InputEvent::alt(','), geometry));
+        assert!(session.apply(InputEvent::plain(KeyCode::Enter), geometry));
+        assert_eq!(session.active_keyboard(), KeyboardLayout::UsQwerty);
+        input.set_layout(session.active_keyboard());
+        assert!(session.apply(InputEvent::alt('q'), geometry));
+
+        assert_eq!(
+            input
+                .poll_event()
+                .unwrap()
+                .unwrap()
+                .as_key()
+                .unwrap()
+                .text(),
+            Some('y')
+        );
+        let en_open = input.poll_event().unwrap().unwrap();
+        assert!(session.apply(en_open, geometry));
+        assert!(session
+            .active_desktop()
+            .is_some_and(|d| d.nav.shortcut_popup_origin().is_some()));
+        assert!(session.apply(InputEvent::plain(KeyCode::Escape), geometry));
+        assert!(session
+            .active_desktop()
+            .is_some_and(|d| d.nav.shortcut_popup_origin().is_none()));
+
+        // Close Note cleanly so subsequent self-tests observe original task layout.
+        assert!(session.apply(InputEvent::alt('q'), geometry));
     }
 }
 
@@ -3331,7 +3520,7 @@ struct ActiveDesktop<P> {
     presenter: LiveDesktopDisplay,
     input: LiveInput,
     session: GatedDesktop<'static, P, LiveSessionAuthority>,
-    active_language: LanguageTag,
+    active_keyboard: KeyboardLayout,
     elapsed_ms: u64,
 }
 
@@ -3348,10 +3537,10 @@ impl<P: MachinePower> ActiveDesktop<P> {
         while let Ok(Some(event)) = self.input.poll_event() {
             if self.session.apply(event, geometry) {
                 changed = true;
-                let next_lang = self.session.active_language();
-                if next_lang != self.active_language {
-                    self.active_language = next_lang;
-                    self.input.set_language(next_lang);
+                let next_kb = self.session.active_keyboard();
+                if next_kb != self.active_keyboard {
+                    self.active_keyboard = next_kb;
+                    self.input.set_layout(next_kb);
                 }
             }
         }
@@ -3485,12 +3674,12 @@ impl<P: MachinePower> QemuDesktop<P> {
             verified.inner().gpu().inner().flushes(),
         ));
 
-        let active_language = session.active_language();
+        let active_keyboard = session.active_keyboard();
         ActiveDesktop {
             presenter: verified.into_inner(),
             input,
             session,
-            active_language,
+            active_keyboard,
             elapsed_ms: 0,
         }
     }

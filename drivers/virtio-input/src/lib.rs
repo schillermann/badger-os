@@ -1,8 +1,8 @@
 //! # `badger-virtio-input`
 //!
 //! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap VirtIO 1.2 Input driver (Section 5.8),
-//! Linux evdev-to-semantic [`InputEvent`] translator (Badger OS uniform `1× CapsLock` with `WASD`
-//! and `1–9` navigation), composable Elegant Objects decorators, and deterministic fakes.
+//! Linux evdev-to-semantic [`InputEvent`] translator (layout-aware [`KeyCap`]s, [`Modifiers`],
+//! real `CapsLock`, `AltGr`, and composable keymap decorators), and deterministic fakes.
 //!
 //! - Immutable value objects: [`RawInputEvent`], [`PointerBounds`], [`InputFault`].
 //! - Polymorphic contracts: [`RawEventSource`], [`InputSource`], [`InputAuditSink`].
@@ -18,7 +18,7 @@ use core::fmt;
 use core::sync::atomic::{fence, Ordering};
 
 use badger_abi::{DefaultLocalized, LanguageEntry, LanguageTag};
-use badger_compositor::InputEvent;
+use badger_compositor::{InputEvent, KeyCap, KeyCode, KeyStroke, Modifiers};
 use badger_dma::{CacheCoherency, DmaAddress, DmaDirection};
 use badger_virtio::{
     AddressMap, DescEntry, MmioRegisterBus, SplitVirtqueue, VirtioDeviceKind, VirtioFault,
@@ -110,23 +110,46 @@ pub mod evdev {
     pub const KEY_SLASH: u16 = 53;
     /// Right Shift.
     pub const KEY_RIGHTSHIFT: u16 = 54;
+    /// Numeric keypad `*`.
+    pub const KEY_KPASTERISK: u16 = 55;
     /// Left Alt.
     pub const KEY_LEFTALT: u16 = 56;
     /// `KEY_SPACE`.
     pub const KEY_SPACE: u16 = 57;
-    /// `KEY_CAPSLOCK` — Badger OS uniform 1× Navigation Mode toggle.
+    /// `KEY_CAPSLOCK` — uppercase letter lock.
     pub const KEY_CAPSLOCK: u16 = 58;
+    /// Numeric keypad digits and operators.
+    pub const KEY_KP7: u16 = 71;
+    pub const KEY_KP8: u16 = 72;
+    pub const KEY_KP9: u16 = 73;
+    pub const KEY_KPMINUS: u16 = 74;
+    pub const KEY_KP4: u16 = 75;
+    pub const KEY_KP5: u16 = 76;
+    pub const KEY_KP6: u16 = 77;
+    pub const KEY_KPPLUS: u16 = 78;
+    pub const KEY_KP1: u16 = 79;
+    pub const KEY_KP2: u16 = 80;
+    pub const KEY_KP3: u16 = 81;
+    pub const KEY_KP0: u16 = 82;
+    pub const KEY_KPDOT: u16 = 83;
     /// ISO 102nd key next to Left Shift (`<` / `>` / `|` on DE-QWERTZ).
     pub const KEY_102ND: u16 = 86;
     /// Right Control.
     pub const KEY_RIGHTCTRL: u16 = 97;
-    /// Right Alt.
+    /// Numeric keypad `/`.
+    pub const KEY_KPSLASH: u16 = 98;
+    /// Right Alt / `AltGr`.
     pub const KEY_RIGHTALT: u16 = 100;
-    /// Arrow keys.
+    /// Navigation & forward-delete cluster.
+    pub const KEY_HOME: u16 = 102;
     pub const KEY_UP: u16 = 103;
+    pub const KEY_PAGEUP: u16 = 104;
     pub const KEY_LEFT: u16 = 105;
     pub const KEY_RIGHT: u16 = 106;
+    pub const KEY_END: u16 = 107;
     pub const KEY_DOWN: u16 = 108;
+    pub const KEY_PAGEDOWN: u16 = 109;
+    pub const KEY_DELETE: u16 = 111;
 
     /// Absolute X axis (`ABS_X`, `0..=32767` on QEMU `virtio-tablet-device`).
     pub const ABS_X: u16 = 0x00;
@@ -139,7 +162,7 @@ pub mod evdev {
 }
 
 const EVENT_QUEUE_INDEX: u16 = 0;
-const EVENT_QUEUE_SIZE: usize = 16;
+const EVENT_QUEUE_SIZE: usize = 64;
 const RAW_EVENT_BYTES: usize = 8;
 
 /// Immutable 8-byte VirtIO 1.2 Input event (`struct virtio_input_event`).
@@ -318,13 +341,26 @@ impl<S: ResizableInput + ?Sized> ResizableInput for &mut S {
 /// Minimal 1-method contract switching keyboard layout language through composable
 /// [`InputSource`] decorators after a live OS language change.
 pub trait LocalizedInput {
-    /// Selects the active keyboard layout for `language`.
+    /// Selects the default keyboard layout for `language`.
     fn set_language(&mut self, language: LanguageTag);
 }
 
 impl<S: LocalizedInput + ?Sized> LocalizedInput for &mut S {
     fn set_language(&mut self, language: LanguageTag) {
         (**self).set_language(language);
+    }
+}
+
+/// Minimal 1-method contract switching the active physical [`KeyboardLayout`] independently of
+/// the UI language (e.g. English UI with a German DE-QWERTZ keyboard).
+pub trait LayoutInput {
+    /// Selects `layout` as the active keyboard layout.
+    fn set_layout(&mut self, layout: KeyboardLayout);
+}
+
+impl<S: LayoutInput + ?Sized> LayoutInput for &mut S {
+    fn set_layout(&mut self, layout: KeyboardLayout) {
+        (**self).set_layout(layout);
     }
 }
 
@@ -648,47 +684,74 @@ impl<R: RawEventSource> RawEventSource for NoToggleRepeatRawSource<R> {
     }
 }
 
-/// Immutable modifier layer selector for [`Keymap::decode_layer`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum KeyLayer {
-    /// Unshifted base level.
-    Base,
-    /// Shifted level (`LeftShift` or `RightShift`).
-    Shift,
-    /// Third-level alternate graphic (`RightAlt` / `AltGr`).
-    AltGr,
-}
-
-/// Polymorphic keymap contract translating Linux evdev keycodes into printable characters.
+/// Polymorphic keymap contract translating Linux evdev keycodes into layout-aware [`KeyCap`]s
+/// and optional third-level `AltGr` characters (zero boolean flag arguments).
 pub trait Keymap {
-    /// Decodes `code` under `shifted` modifier state into a character, or `None` for non-printable keys.
-    fn decode(&self, code: u16, shifted: bool) -> Option<char>;
+    /// Returns the [`KeyCap`] (`base`, `shifted`) printed on `code`, or `None` for non-printable keys.
+    fn keycap(&self, code: u16) -> Option<KeyCap>;
 
-    /// Decodes `code` under a semantic [`KeyLayer`] (`Base`, `Shift`, or `AltGr`).
-    fn decode_layer(&self, code: u16, layer: KeyLayer) -> Option<char> {
-        match layer {
-            KeyLayer::Base => self.decode(code, false),
-            KeyLayer::Shift => self.decode(code, true),
-            KeyLayer::AltGr => None,
-        }
+    /// Decodes the third-level `AltGr` character for `code`, if defined by this layout.
+    fn decode_alt_gr(&self, _code: u16) -> Option<char> {
+        None
     }
 }
 
-/// Standard US-QWERTY [`Keymap`] supporting Badger OS's `WASD` + `1–9` and intent typing.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct UsQwertyKeymap;
+/// Composable [`Keymap`] decorator adding standard numeric keypad keys (`0`–`9`, `+`, `-`, `*`,
+/// `/`, `.`) atop any base [`Keymap`] without duplicating numpad tables per layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NumpadKeymap<K> {
+    origin: K,
+}
 
-impl UsQwertyKeymap {
-    /// Code-free primary constructor.
+impl<K> NumpadKeymap<K> {
+    /// Code-free primary constructor decorating `origin` with numeric keypad support.
     #[must_use]
-    pub const fn new() -> Self {
+    pub const fn new(origin: K) -> Self {
+        Self { origin }
+    }
+}
+
+impl<K: Keymap> Keymap for NumpadKeymap<K> {
+    fn keycap(&self, code: u16) -> Option<KeyCap> {
+        let kp = match code {
+            evdev::KEY_KP0 => '0',
+            evdev::KEY_KP1 => '1',
+            evdev::KEY_KP2 => '2',
+            evdev::KEY_KP3 => '3',
+            evdev::KEY_KP4 => '4',
+            evdev::KEY_KP5 => '5',
+            evdev::KEY_KP6 => '6',
+            evdev::KEY_KP7 => '7',
+            evdev::KEY_KP8 => '8',
+            evdev::KEY_KP9 => '9',
+            evdev::KEY_KPPLUS => '+',
+            evdev::KEY_KPMINUS => '-',
+            evdev::KEY_KPASTERISK => '*',
+            evdev::KEY_KPSLASH => '/',
+            evdev::KEY_KPDOT => '.',
+            _ => return self.origin.keycap(code),
+        };
+        Some(KeyCap::uniform(kp))
+    }
+
+    fn decode_alt_gr(&self, code: u16) -> Option<char> {
+        self.origin.decode_alt_gr(code)
+    }
+}
+
+/// Base 2-layer US-QWERTY [`Keymap`] decorated by [`NumpadKeymap`] inside [`UsQwertyKeymap`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct UsQwertyBase;
+
+impl UsQwertyBase {
+    const fn new() -> Self {
         Self
     }
 }
 
-impl Keymap for UsQwertyKeymap {
-    fn decode(&self, code: u16, shifted: bool) -> Option<char> {
-        let pair = match code {
+impl Keymap for UsQwertyBase {
+    fn keycap(&self, code: u16) -> Option<KeyCap> {
+        let (base, shifted) = match code {
             evdev::KEY_1 => ('1', '!'),
             evdev::KEY_2 => ('2', '@'),
             evdev::KEY_3 => ('3', '#'),
@@ -739,7 +802,39 @@ impl Keymap for UsQwertyKeymap {
             evdev::KEY_SPACE => (' ', ' '),
             _ => return None,
         };
-        Some(if shifted { pair.1 } else { pair.0 })
+        Some(KeyCap::new(base, shifted))
+    }
+}
+
+/// Standard US-QWERTY [`Keymap`] facade composing [`NumpadKeymap`] over [`UsQwertyBase`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UsQwertyKeymap {
+    inner: NumpadKeymap<UsQwertyBase>,
+}
+
+impl UsQwertyKeymap {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            inner: NumpadKeymap::new(UsQwertyBase::new()),
+        }
+    }
+}
+
+impl Default for UsQwertyKeymap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Keymap for UsQwertyKeymap {
+    fn keycap(&self, code: u16) -> Option<KeyCap> {
+        self.inner.keycap(code)
+    }
+
+    fn decode_alt_gr(&self, code: u16) -> Option<char> {
+        self.inner.decode_alt_gr(code)
     }
 }
 
@@ -760,19 +855,15 @@ impl<K> AltGrKeymap<K> {
 }
 
 impl<K: Keymap> Keymap for AltGrKeymap<K> {
-    fn decode(&self, code: u16, shifted: bool) -> Option<char> {
-        self.origin.decode(code, shifted)
+    fn keycap(&self, code: u16) -> Option<KeyCap> {
+        self.origin.keycap(code)
     }
 
-    fn decode_layer(&self, code: u16, layer: KeyLayer) -> Option<char> {
-        match layer {
-            KeyLayer::AltGr => self
-                .table
-                .iter()
-                .find_map(|&(k, ch)| (k == code).then_some(ch))
-                .or_else(|| self.origin.decode_layer(code, layer)),
-            KeyLayer::Base | KeyLayer::Shift => self.origin.decode_layer(code, layer),
-        }
+    fn decode_alt_gr(&self, code: u16) -> Option<char> {
+        self.table
+            .iter()
+            .find_map(|&(k, ch)| (k == code).then_some(ch))
+            .or_else(|| self.origin.decode_alt_gr(code))
     }
 }
 
@@ -791,8 +882,8 @@ const DE_ALTGR_TABLE: &[(u16, char)] = &[
     (evdev::KEY_102ND, '|'),
 ];
 
-/// Base 2-layer DIN 2137 DE-QWERTZ keymap (Base + Shift) decorated by [`AltGrKeymap`] inside
-/// [`DeQwertzKeymap`].
+/// Base 2-layer DIN 2137 DE-QWERTZ keymap (Base + Shift) decorated by [`AltGrKeymap`] and
+/// [`NumpadKeymap`] inside [`DeQwertzKeymap`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct DeQwertzBase;
 
@@ -803,8 +894,8 @@ impl DeQwertzBase {
 }
 
 impl Keymap for DeQwertzBase {
-    fn decode(&self, code: u16, shifted: bool) -> Option<char> {
-        let pair = match code {
+    fn keycap(&self, code: u16) -> Option<KeyCap> {
+        let (base, shifted) = match code {
             evdev::KEY_GRAVE => ('^', '°'),
             evdev::KEY_1 => ('1', '!'),
             evdev::KEY_2 => ('2', '"'),
@@ -856,23 +947,24 @@ impl Keymap for DeQwertzBase {
             evdev::KEY_SPACE => (' ', ' '),
             _ => return None,
         };
-        Some(if shifted { pair.1 } else { pair.0 })
+        Some(KeyCap::new(base, shifted))
     }
 }
 
-/// German DIN 2137 DE-QWERTZ [`Keymap`] facade composing [`AltGrKeymap`] over [`DeQwertzBase`]
-/// (`y`/`z` swapped, `ä ö ü ß`, German Shift punctuation, and `AltGr` `@ € { [ ] } \ ~ | ² ³ µ`).
+/// German DIN 2137 DE-QWERTZ [`Keymap`] facade composing [`NumpadKeymap`] over [`AltGrKeymap`]
+/// over [`DeQwertzBase`] (`y`/`z` swapped, `ä ö ü ß`, German Shift punctuation, numpad, and
+/// `AltGr` `@ € { [ ] } \ ~ | ² ³ µ`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeQwertzKeymap {
-    inner: AltGrKeymap<DeQwertzBase>,
+    inner: NumpadKeymap<AltGrKeymap<DeQwertzBase>>,
 }
 
 impl DeQwertzKeymap {
-    /// Code-free primary constructor assembling the DE-QWERTZ + `AltGr` decorator stack.
+    /// Code-free primary constructor assembling the DE-QWERTZ + `AltGr` + Numpad decorator stack.
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            inner: AltGrKeymap::new(DeQwertzBase::new(), DE_ALTGR_TABLE),
+            inner: NumpadKeymap::new(AltGrKeymap::new(DeQwertzBase::new(), DE_ALTGR_TABLE)),
         }
     }
 }
@@ -884,17 +976,58 @@ impl Default for DeQwertzKeymap {
 }
 
 impl Keymap for DeQwertzKeymap {
-    fn decode(&self, code: u16, shifted: bool) -> Option<char> {
-        self.inner.decode(code, shifted)
+    fn keycap(&self, code: u16) -> Option<KeyCap> {
+        self.inner.keycap(code)
     }
 
-    fn decode_layer(&self, code: u16, layer: KeyLayer) -> Option<char> {
-        self.inner.decode_layer(code, layer)
+    fn decode_alt_gr(&self, code: u16) -> Option<char> {
+        self.inner.decode_alt_gr(code)
     }
 }
 
-/// Single OS keymap boundary resolving an open BCP-47 [`LanguageTag`] into [`UsQwertyKeymap`] or
-/// [`DeQwertzKeymap`] via the open [`DefaultLocalized`] decorator chain.
+/// Immutable physical keyboard layout identifier decoupled from UI display language so users can
+/// freely combine e.g. English UI with a German DE-QWERTZ keyboard.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum KeyboardLayout {
+    /// Standard ANSI US-QWERTY layout.
+    #[default]
+    UsQwerty,
+    /// German DIN 2137 DE-QWERTZ layout.
+    DeQwertz,
+}
+
+impl KeyboardLayout {
+    /// Default physical [`KeyboardLayout`] derived from a BCP-47 [`LanguageTag`].
+    #[must_use]
+    pub fn for_language(language: LanguageTag) -> Self {
+        DefaultLocalized::new(
+            LanguageEntry::new(LanguageTag::DE, Self::DeQwertz),
+            Self::UsQwerty,
+        )
+        .resolve(language)
+    }
+
+    /// Cycles to the next supported physical keyboard layout.
+    #[must_use]
+    pub const fn cycle(self) -> Self {
+        match self {
+            Self::UsQwerty => Self::DeQwertz,
+            Self::DeQwertz => Self::UsQwerty,
+        }
+    }
+
+    /// Short canonical UI label (`"US-QWERTY"` / `"DE-QWERTZ"`).
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::UsQwerty => "US-QWERTY",
+            Self::DeQwertz => "DE-QWERTZ",
+        }
+    }
+}
+
+/// Single OS keymap boundary resolving a [`KeyboardLayout`] (or BCP-47 [`LanguageTag`]) into
+/// [`UsQwertyKeymap`] or [`DeQwertzKeymap`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LocalizedKeymap {
     UsQwerty(UsQwertyKeymap),
@@ -914,14 +1047,28 @@ impl LocalizedKeymap {
         Self::DeQwertz(DeQwertzKeymap::new())
     }
 
+    /// Selects the concrete [`Keymap`] for an explicit [`KeyboardLayout`].
+    #[must_use]
+    pub const fn for_layout(layout: KeyboardLayout) -> Self {
+        match layout {
+            KeyboardLayout::UsQwerty => Self::us_qwerty(),
+            KeyboardLayout::DeQwertz => Self::de_qwertz(),
+        }
+    }
+
     /// Resolves `language` through the open [`DefaultLocalized`] decorator chain (`exact → base → EN`).
     #[must_use]
     pub fn for_language(language: LanguageTag) -> Self {
-        DefaultLocalized::new(
-            LanguageEntry::new(LanguageTag::DE, Self::de_qwertz()),
-            Self::us_qwerty(),
-        )
-        .resolve(language)
+        Self::for_layout(KeyboardLayout::for_language(language))
+    }
+
+    /// Active [`KeyboardLayout`] represented by this keymap.
+    #[must_use]
+    pub const fn layout(self) -> KeyboardLayout {
+        match self {
+            Self::UsQwerty(_) => KeyboardLayout::UsQwerty,
+            Self::DeQwertz(_) => KeyboardLayout::DeQwertz,
+        }
     }
 
     /// Active canonical [`LanguageTag`] corresponding to this layout.
@@ -941,17 +1088,17 @@ impl Default for LocalizedKeymap {
 }
 
 impl Keymap for LocalizedKeymap {
-    fn decode(&self, code: u16, shifted: bool) -> Option<char> {
+    fn keycap(&self, code: u16) -> Option<KeyCap> {
         match self {
-            Self::UsQwerty(map) => map.decode(code, shifted),
-            Self::DeQwertz(map) => map.decode(code, shifted),
+            Self::UsQwerty(map) => map.keycap(code),
+            Self::DeQwertz(map) => map.keycap(code),
         }
     }
 
-    fn decode_layer(&self, code: u16, layer: KeyLayer) -> Option<char> {
+    fn decode_alt_gr(&self, code: u16) -> Option<char> {
         match self {
-            Self::UsQwerty(map) => map.decode_layer(code, layer),
-            Self::DeQwertz(map) => map.decode_layer(code, layer),
+            Self::UsQwerty(map) => map.decode_alt_gr(code),
+            Self::DeQwertz(map) => map.decode_alt_gr(code),
         }
     }
 }
@@ -995,11 +1142,22 @@ struct ModifierKeys {
     shift: DualModifier,
     ctrl: DualModifier,
     alt: DualModifier,
+    caps_lock: bool,
 }
 
 impl ModifierKeys {
-    const fn from_parts(shift: DualModifier, ctrl: DualModifier, alt: DualModifier) -> Self {
-        Self { shift, ctrl, alt }
+    const fn from_parts(
+        shift: DualModifier,
+        ctrl: DualModifier,
+        alt: DualModifier,
+        caps_lock: bool,
+    ) -> Self {
+        Self {
+            shift,
+            ctrl,
+            alt,
+            caps_lock,
+        }
     }
 
     const fn new() -> Self {
@@ -1007,41 +1165,57 @@ impl ModifierKeys {
             DualModifier::new(),
             DualModifier::new(),
             DualModifier::new(),
+            false,
         )
     }
 
-    const fn absorbed(self, code: u16, pressed: bool) -> Option<Self> {
+    const fn absorbed(self, code: u16, value: u32) -> Option<Self> {
+        let pressed = value != evdev::KEY_RELEASE;
         match code {
             evdev::KEY_LEFTSHIFT => Some(Self::from_parts(
                 self.shift.with_left(pressed),
                 self.ctrl,
                 self.alt,
+                self.caps_lock,
             )),
             evdev::KEY_RIGHTSHIFT => Some(Self::from_parts(
                 self.shift.with_right(pressed),
                 self.ctrl,
                 self.alt,
+                self.caps_lock,
             )),
             evdev::KEY_LEFTCTRL => Some(Self::from_parts(
                 self.shift,
                 self.ctrl.with_left(pressed),
                 self.alt,
+                self.caps_lock,
             )),
             evdev::KEY_RIGHTCTRL => Some(Self::from_parts(
                 self.shift,
                 self.ctrl.with_right(pressed),
                 self.alt,
+                self.caps_lock,
             )),
             evdev::KEY_LEFTALT => Some(Self::from_parts(
                 self.shift,
                 self.ctrl,
                 self.alt.with_left(pressed),
+                self.caps_lock,
             )),
             evdev::KEY_RIGHTALT => Some(Self::from_parts(
                 self.shift,
                 self.ctrl,
                 self.alt.with_right(pressed),
+                self.caps_lock,
             )),
+            evdev::KEY_CAPSLOCK => {
+                let next_caps = if value == evdev::KEY_PRESS {
+                    !self.caps_lock
+                } else {
+                    self.caps_lock
+                };
+                Some(Self::from_parts(self.shift, self.ctrl, self.alt, next_caps))
+            }
             _ => None,
         }
     }
@@ -1058,8 +1232,52 @@ impl ModifierKeys {
         self.alt.is_active()
     }
 
-    const fn alt_gr_active(self) -> bool {
-        self.alt.right && !self.alt.left
+    const fn caps_lock_active(self) -> bool {
+        self.caps_lock
+    }
+
+    /// True when third-level `AltGr` composition should be attempted: standard Linux `RightAlt`
+    /// OR Windows/WSLg/RDP `LeftCtrl + RightAlt`, never when `Shift`, `LeftAlt`, or `RightCtrl`
+    /// is held.
+    const fn alt_gr_chord(self) -> bool {
+        self.alt.right && !self.alt.left && !self.shift.is_active() && !self.ctrl.right
+    }
+
+    const fn semantic(self) -> Modifiers {
+        Modifiers::new(
+            self.shift_active(),
+            self.ctrl_active(),
+            self.alt_active(),
+            false,
+        )
+    }
+
+    fn keystroke(self, cap: KeyCap, alt_gr_char: Option<char>) -> KeyStroke {
+        if self.alt_gr_chord() {
+            if let Some(ch) = alt_gr_char {
+                return KeyStroke::new(KeyCode::Char(cap), Modifiers::ALT_GR, Some(ch));
+            }
+        }
+        if self.ctrl_active() {
+            return KeyStroke::new(
+                KeyCode::Char(cap),
+                Modifiers::CTRL.with_shift(self.shift_active()),
+                None,
+            );
+        }
+        if self.alt_active() {
+            return KeyStroke::new(
+                KeyCode::Char(cap),
+                Modifiers::ALT.with_shift(self.shift_active()),
+                None,
+            );
+        }
+        let ch = cap.resolve_with_caps(self.shift_active(), self.caps_lock);
+        KeyStroke::new(
+            KeyCode::Char(cap),
+            Modifiers::NONE.with_shift(self.shift_active()),
+            Some(ch),
+        )
     }
 }
 
@@ -1137,6 +1355,12 @@ impl<R, K> EvdevInputSource<R, K> {
         self.modifiers.alt_active()
     }
 
+    /// Returns `true` if `CapsLock` uppercase lock is currently toggled on.
+    #[must_use]
+    pub const fn caps_lock_active(&self) -> bool {
+        self.modifiers.caps_lock_active()
+    }
+
     /// Updates the display coordinate bounds used to scale absolute pointer events after a live
     /// display resize.
     pub fn resize(&mut self, bounds: PointerBounds) {
@@ -1175,47 +1399,45 @@ impl<R, K: Keymap> EvdevInputSource<R, K> {
     }
 
     fn absorb_key(&mut self, code: u16, value: u32) -> Option<InputEvent> {
-        let pressed = value != evdev::KEY_RELEASE;
-        if let Some(next) = self.modifiers.absorbed(code, pressed) {
+        if let Some(next) = self.modifiers.absorbed(code, value) {
             self.modifiers = next;
             return None;
         }
-        if !pressed {
+        if value == evdev::KEY_RELEASE {
             return None;
         }
-        match code {
-            evdev::KEY_CAPSLOCK => Some(InputEvent::CapsLockToggle),
-            evdev::KEY_ENTER | evdev::KEY_KPENTER => Some(InputEvent::Enter),
-            evdev::KEY_ESC => Some(InputEvent::Escape),
-            evdev::KEY_BACKSPACE => Some(InputEvent::Backspace),
-            evdev::KEY_TAB if self.modifiers.alt_active() => None,
-            evdev::KEY_TAB => Some(InputEvent::Tab),
-            evdev::KEY_UP => Some(InputEvent::ArrowUp),
-            evdev::KEY_DOWN => Some(InputEvent::ArrowDown),
-            evdev::KEY_LEFT => Some(InputEvent::ArrowLeft),
-            evdev::KEY_RIGHT => Some(InputEvent::ArrowRight),
-            evdev::BTN_LEFT => Some(self.cursor.click()),
-            other if self.modifiers.ctrl_active() => {
-                self.keymap.decode(other, false).map(InputEvent::CtrlChar)
-            }
-            other if self.modifiers.alt_gr_active() => self
-                .keymap
-                .decode_layer(other, KeyLayer::AltGr)
-                .map(InputEvent::KeyChar)
-                .or_else(|| {
-                    self.keymap
-                        .decode(other, self.modifiers.shift_active())
-                        .map(InputEvent::AltChar)
-                }),
-            other if self.modifiers.alt_active() => self
-                .keymap
-                .decode(other, self.modifiers.shift_active())
-                .map(InputEvent::AltChar),
-            other => self
-                .keymap
-                .decode(other, self.modifiers.shift_active())
-                .map(InputEvent::KeyChar),
+        if code == evdev::BTN_LEFT {
+            return Some(self.cursor.click());
         }
+        if code == evdev::KEY_TAB && self.modifiers.alt_active() {
+            return None;
+        }
+        let non_char = match code {
+            evdev::KEY_ENTER | evdev::KEY_KPENTER => Some(KeyCode::Enter),
+            evdev::KEY_ESC => Some(KeyCode::Escape),
+            evdev::KEY_BACKSPACE => Some(KeyCode::Backspace),
+            evdev::KEY_DELETE => Some(KeyCode::Delete),
+            evdev::KEY_TAB => Some(KeyCode::Tab),
+            evdev::KEY_HOME => Some(KeyCode::Home),
+            evdev::KEY_END => Some(KeyCode::End),
+            evdev::KEY_PAGEUP => Some(KeyCode::PageUp),
+            evdev::KEY_PAGEDOWN => Some(KeyCode::PageDown),
+            evdev::KEY_UP => Some(KeyCode::ArrowUp),
+            evdev::KEY_DOWN => Some(KeyCode::ArrowDown),
+            evdev::KEY_LEFT => Some(KeyCode::ArrowLeft),
+            evdev::KEY_RIGHT => Some(KeyCode::ArrowRight),
+            _ => None,
+        };
+        if let Some(key_code) = non_char {
+            return Some(InputEvent::key(KeyStroke::new(
+                key_code,
+                self.modifiers.semantic(),
+                None,
+            )));
+        }
+        let cap = self.keymap.keycap(code)?;
+        let alt_gr = self.keymap.decode_alt_gr(code);
+        Some(InputEvent::key(self.modifiers.keystroke(cap, alt_gr)))
     }
 }
 
@@ -1228,6 +1450,12 @@ impl<R, K> ResizableInput for EvdevInputSource<R, K> {
 impl<R> LocalizedInput for EvdevInputSource<R, LocalizedKeymap> {
     fn set_language(&mut self, language: LanguageTag) {
         self.keymap = LocalizedKeymap::for_language(language);
+    }
+}
+
+impl<R> LayoutInput for EvdevInputSource<R, LocalizedKeymap> {
+    fn set_layout(&mut self, layout: KeyboardLayout) {
+        self.keymap = LocalizedKeymap::for_layout(layout);
     }
 }
 
@@ -1244,34 +1472,23 @@ impl<R: RawEventSource, K: Keymap> InputSource for EvdevInputSource<R, K> {
     }
 }
 
-/// [`InputSource`] decorator counting polled semantic events and `CapsLock` navigation toggles.
+/// [`InputSource`] decorator counting polled semantic [`InputEvent`]s.
 pub struct CountedInputSource<S> {
     origin: S,
     events: u64,
-    capslock_toggles: u64,
 }
 
 impl<S> CountedInputSource<S> {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn new(origin: S) -> Self {
-        Self {
-            origin,
-            events: 0,
-            capslock_toggles: 0,
-        }
+        Self { origin, events: 0 }
     }
 
     /// Total semantic [`InputEvent`]s returned.
     #[must_use]
     pub const fn events(&self) -> u64 {
         self.events
-    }
-
-    /// Total `CapsLock` navigation toggles observed.
-    #[must_use]
-    pub const fn capslock_toggles(&self) -> u64 {
-        self.capslock_toggles
     }
 
     /// Borrows the inner input source.
@@ -1299,15 +1516,18 @@ impl<S: LocalizedInput> LocalizedInput for CountedInputSource<S> {
     }
 }
 
+impl<S: LayoutInput> LayoutInput for CountedInputSource<S> {
+    fn set_layout(&mut self, layout: KeyboardLayout) {
+        self.origin.set_layout(layout);
+    }
+}
+
 impl<S: InputSource> InputSource for CountedInputSource<S> {
     fn poll_event(&mut self) -> Result<Option<InputEvent>, InputFault> {
         let Some(event) = self.origin.poll_event()? else {
             return Ok(None);
         };
         self.events = self.events.saturating_add(1);
-        if event == InputEvent::CapsLockToggle {
-            self.capslock_toggles = self.capslock_toggles.saturating_add(1);
-        }
         Ok(Some(event))
     }
 }
@@ -1353,6 +1573,12 @@ impl<S: ResizableInput, L> ResizableInput for AuditedInputSource<S, L> {
 impl<S: LocalizedInput, L> LocalizedInput for AuditedInputSource<S, L> {
     fn set_language(&mut self, language: LanguageTag) {
         self.origin.set_language(language);
+    }
+}
+
+impl<S: LayoutInput, L> LayoutInput for AuditedInputSource<S, L> {
+    fn set_layout(&mut self, layout: KeyboardLayout) {
+        self.origin.set_layout(layout);
     }
 }
 
@@ -1462,16 +1688,29 @@ impl<const N: usize> InputSource for FakeInputSource<N> {
 mod tests {
     use super::*;
 
+    fn next_key<S: InputSource>(source: &mut S) -> KeyStroke {
+        source
+            .poll_event()
+            .expect("poll ok")
+            .expect("expected event")
+            .as_key()
+            .expect("expected key event")
+    }
+
     #[test]
-    fn evdev_translates_capslock_wasd_and_shift_through_decorator_stack() {
-        let mut raw = FakeRawEventSource::<12>::new();
+    fn evdev_translates_real_capslock_shift_and_enter_through_decorator_stack() {
+        let mut raw = FakeRawEventSource::<16>::new();
+        // CapsLock press + repeat + release toggles uppercase lock ONCE.
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_CAPSLOCK)));
         assert!(raw.push(RawInputEvent::key_repeat(evdev::KEY_CAPSLOCK)));
         assert!(raw.push(RawInputEvent::key_release(evdev::KEY_CAPSLOCK)));
-        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_D)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_D))); // -> 'D'
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_1))); // digits stay '1'
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_LEFTSHIFT)));
-        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_A)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_A))); // Shift inverts CapsLock -> 'a'
         assert!(raw.push(RawInputEvent::key_release(evdev::KEY_LEFTSHIFT)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_CAPSLOCK))); // toggle off
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_D))); // -> 'd'
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_ENTER)));
 
         let mut source = AuditedInputSource::new(
@@ -1482,16 +1721,24 @@ mod tests {
             RingInputLog::<8>::new(),
         );
 
-        assert_eq!(source.poll_event(), Ok(Some(InputEvent::CapsLockToggle)));
-        assert_eq!(source.poll_event(), Ok(Some(InputEvent::KeyChar('d'))));
-        assert_eq!(source.poll_event(), Ok(Some(InputEvent::KeyChar('A'))));
-        assert_eq!(source.poll_event(), Ok(Some(InputEvent::Enter)));
+        assert_eq!(next_key(&mut source).text(), Some('D'));
+        assert!(source.inner().inner().caps_lock_active());
+        assert_eq!(next_key(&mut source).text(), Some('1'));
+        assert_eq!(next_key(&mut source).text(), Some('a'));
+        assert_eq!(next_key(&mut source).text(), Some('d'));
+        assert!(!source.inner().inner().caps_lock_active());
+        assert_eq!(
+            source.poll_event(),
+            Ok(Some(InputEvent::plain(KeyCode::Enter)))
+        );
         assert_eq!(source.poll_event(), Ok(None));
 
-        assert_eq!(source.inner().events(), 4);
-        assert_eq!(source.inner().capslock_toggles(), 1);
-        assert_eq!(source.sink().total(), 4);
-        assert_eq!(source.sink().latest(), Some(InputEvent::Enter));
+        assert_eq!(source.inner().events(), 5);
+        assert_eq!(source.sink().total(), 5);
+        assert_eq!(
+            source.sink().latest(),
+            Some(InputEvent::plain(KeyCode::Enter))
+        );
     }
 
     #[test]
@@ -1516,41 +1763,66 @@ mod tests {
     }
 
     #[test]
-    fn evdev_translates_ctrl_wasd_into_ctrl_char_events() {
-        let mut raw = FakeRawEventSource::<12>::new();
+    fn evdev_translates_ctrl_wasd_and_preserves_shift_for_ctrl_scale_chords() {
+        let mut raw = FakeRawEventSource::<16>::new();
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_LEFTCTRL)));
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_W)));
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_A)));
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_S)));
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_D)));
+        // DE-QWERTZ Ctrl+Shift+0 ('=') preserves Shift; unshifted Ctrl+0 stays '0'.
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_LEFTSHIFT)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_0)));
+        assert!(raw.push(RawInputEvent::key_release(evdev::KEY_LEFTSHIFT)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_0)));
         assert!(raw.push(RawInputEvent::key_release(evdev::KEY_LEFTCTRL)));
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_D)));
 
-        let mut source = EvdevInputSource::new(raw, PointerBounds::new(640, 480));
-        assert_eq!(source.poll_event(), Ok(Some(InputEvent::CtrlChar('w'))));
+        let mut source = EvdevInputSource::with_keymap(
+            raw,
+            LocalizedKeymap::de_qwertz(),
+            PointerBounds::new(640, 480),
+        );
+        assert!(next_key(&mut source).is_ctrl_symbol('w'));
         assert!(source.ctrl_held());
-        assert_eq!(source.poll_event(), Ok(Some(InputEvent::CtrlChar('a'))));
-        assert_eq!(source.poll_event(), Ok(Some(InputEvent::CtrlChar('s'))));
-        assert_eq!(source.poll_event(), Ok(Some(InputEvent::CtrlChar('d'))));
-        assert_eq!(source.poll_event(), Ok(Some(InputEvent::KeyChar('d'))));
+        assert!(next_key(&mut source).is_ctrl_symbol('a'));
+        assert!(next_key(&mut source).is_ctrl_symbol('s'));
+        assert!(next_key(&mut source).is_ctrl_symbol('d'));
+
+        let ctrl_shift_zero = next_key(&mut source);
+        assert!(ctrl_shift_zero.is_ctrl_resolved('='));
+        assert_eq!(ctrl_shift_zero.text(), None);
+
+        let ctrl_zero = next_key(&mut source);
+        assert!(!ctrl_zero.is_ctrl_resolved('='));
+        assert_eq!(ctrl_zero.resolved_char(), Some('0'));
+
+        assert_eq!(next_key(&mut source).text(), Some('d'));
         assert!(!source.ctrl_held());
         assert_eq!(source.poll_event(), Ok(None));
     }
 
     #[test]
-    fn evdev_translates_alt_ad_into_alt_char_events() {
-        let mut raw = FakeRawEventSource::<8>::new();
+    fn evdev_translates_alt_ad_and_us_alt_question_mark_chords() {
+        let mut raw = FakeRawEventSource::<16>::new();
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_LEFTALT)));
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_A)));
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_D)));
+        // Both unshifted Alt+/ and shifted Alt+Shift+/ carry KeyCap('/', '?').
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_SLASH)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_LEFTSHIFT)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_SLASH)));
+        assert!(raw.push(RawInputEvent::key_release(evdev::KEY_LEFTSHIFT)));
         assert!(raw.push(RawInputEvent::key_release(evdev::KEY_LEFTALT)));
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_A)));
 
         let mut source = EvdevInputSource::new(raw, PointerBounds::new(640, 480));
-        assert_eq!(source.poll_event(), Ok(Some(InputEvent::AltChar('a'))));
+        assert!(next_key(&mut source).is_alt_symbol('a'));
         assert!(source.alt_held());
-        assert_eq!(source.poll_event(), Ok(Some(InputEvent::AltChar('d'))));
-        assert_eq!(source.poll_event(), Ok(Some(InputEvent::KeyChar('a'))));
+        assert!(next_key(&mut source).is_alt_symbol('d'));
+        assert!(next_key(&mut source).is_alt_symbol('?'));
+        assert!(next_key(&mut source).is_alt_symbol('?'));
+        assert_eq!(next_key(&mut source).text(), Some('a'));
         assert!(!source.alt_held());
         assert_eq!(source.poll_event(), Ok(None));
     }
@@ -1578,35 +1850,61 @@ mod tests {
     }
 
     #[test]
-    fn evdev_ignores_alt_tab_while_preserving_plain_tab() {
-        let mut raw = FakeRawEventSource::<12>::new();
+    fn evdev_ignores_alt_tab_while_preserving_plain_tab_delete_home_end_and_numpad() {
+        let mut raw = FakeRawEventSource::<16>::new();
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_LEFTALT)));
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_TAB)));
-        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_LEFTSHIFT)));
-        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_TAB)));
-        assert!(raw.push(RawInputEvent::key_release(evdev::KEY_LEFTSHIFT)));
         assert!(raw.push(RawInputEvent::key_release(evdev::KEY_LEFTALT)));
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_TAB)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_DELETE)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_HOME)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_END)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_PAGEUP)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_PAGEDOWN)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_KP7)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_KPPLUS)));
 
         let mut source = EvdevInputSource::new(raw, PointerBounds::new(640, 480));
-        assert_eq!(source.poll_event(), Ok(Some(InputEvent::Tab)));
+        assert_eq!(
+            source.poll_event(),
+            Ok(Some(InputEvent::plain(KeyCode::Tab)))
+        );
+        assert_eq!(
+            source.poll_event(),
+            Ok(Some(InputEvent::plain(KeyCode::Delete)))
+        );
+        assert_eq!(
+            source.poll_event(),
+            Ok(Some(InputEvent::plain(KeyCode::Home)))
+        );
+        assert_eq!(
+            source.poll_event(),
+            Ok(Some(InputEvent::plain(KeyCode::End)))
+        );
+        assert_eq!(
+            source.poll_event(),
+            Ok(Some(InputEvent::plain(KeyCode::PageUp)))
+        );
+        assert_eq!(
+            source.poll_event(),
+            Ok(Some(InputEvent::plain(KeyCode::PageDown)))
+        );
+        assert_eq!(next_key(&mut source).text(), Some('7'));
+        assert_eq!(next_key(&mut source).text(), Some('+'));
         assert_eq!(source.poll_event(), Ok(None));
     }
 
     #[test]
     fn no_toggle_repeat_preserves_editing_repeat_and_blocks_toggle_and_alt_repeat() {
         let mut raw = FakeRawEventSource::<16>::new();
-        // Editing/nav repeats pass through.
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_BACKSPACE)));
         assert!(raw.push(RawInputEvent::key_repeat(evdev::KEY_BACKSPACE)));
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_W)));
         assert!(raw.push(RawInputEvent::key_repeat(evdev::KEY_W)));
-        // Escape and CapsLock repeats are dropped.
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_ESC)));
         assert!(raw.push(RawInputEvent::key_repeat(evdev::KEY_ESC)));
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_CAPSLOCK)));
         assert!(raw.push(RawInputEvent::key_repeat(evdev::KEY_CAPSLOCK)));
-        // Alt+A repeat is dropped while Alt is held.
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_LEFTALT)));
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_A)));
         assert!(raw.push(RawInputEvent::key_repeat(evdev::KEY_A)));
@@ -1616,41 +1914,34 @@ mod tests {
             NoToggleRepeatRawSource::new(raw),
             PointerBounds::new(640, 480),
         );
-        assert_eq!(source.poll_event(), Ok(Some(InputEvent::Backspace)));
-        assert_eq!(source.poll_event(), Ok(Some(InputEvent::Backspace)));
-        assert_eq!(source.poll_event(), Ok(Some(InputEvent::KeyChar('w'))));
-        assert_eq!(source.poll_event(), Ok(Some(InputEvent::KeyChar('w'))));
-        assert_eq!(source.poll_event(), Ok(Some(InputEvent::Escape)));
-        assert_eq!(source.poll_event(), Ok(Some(InputEvent::CapsLockToggle)));
-        assert_eq!(source.poll_event(), Ok(Some(InputEvent::AltChar('a'))));
+        assert_eq!(
+            source.poll_event(),
+            Ok(Some(InputEvent::plain(KeyCode::Backspace)))
+        );
+        assert_eq!(
+            source.poll_event(),
+            Ok(Some(InputEvent::plain(KeyCode::Backspace)))
+        );
+        assert_eq!(next_key(&mut source).text(), Some('w'));
+        assert_eq!(next_key(&mut source).text(), Some('w'));
+        assert_eq!(
+            source.poll_event(),
+            Ok(Some(InputEvent::plain(KeyCode::Escape)))
+        );
+        assert!(next_key(&mut source).is_alt_symbol('a'));
+        assert!(source.caps_lock_active());
         assert_eq!(source.poll_event(), Ok(None));
     }
 
     #[test]
-    fn alt_plus_shift_slash_decodes_as_alt_question_mark() {
-        let mut raw = FakeRawEventSource::<16>::new();
-        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_LEFTALT)));
-        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_LEFTSHIFT)));
-        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_SLASH)));
-        assert!(raw.push(RawInputEvent::key_release(evdev::KEY_SLASH)));
-        assert!(raw.push(RawInputEvent::key_release(evdev::KEY_LEFTSHIFT)));
-        assert!(raw.push(RawInputEvent::key_release(evdev::KEY_LEFTALT)));
-
-        let mut source = EvdevInputSource::new(raw, PointerBounds::new(640, 480));
-        assert_eq!(source.poll_event(), Ok(Some(InputEvent::AltChar('?'))));
-        assert_eq!(source.poll_event(), Ok(None));
-    }
-
-    #[test]
-    fn de_qwertz_keymap_decodes_yz_swap_umlauts_altgr_and_live_language_switch() {
-        let mut raw = FakeRawEventSource::<24>::new();
-        // Initial EN (US-QWERTY): KEY_Y -> 'y', KEY_Z -> 'z', KEY_SEMICOLON -> ';'
+    fn de_qwertz_keymap_handles_umlauts_linux_and_windows_altgr_alt_question_and_live_layout_switch(
+    ) {
+        let mut raw = FakeRawEventSource::<40>::new();
+        // Initial EN (US-QWERTY)
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_Y)));
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_Z)));
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_SEMICOLON)));
         // After switching to DE-QWERTZ:
-        // KEY_Y -> 'z', KEY_Z -> 'y', KEY_APOSTROPHE -> 'ä', KEY_SEMICOLON -> 'ö',
-        // KEY_LEFTBRACE -> 'ü', KEY_MINUS -> 'ß', Shift+KEY_MINUS -> '?'
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_Y)));
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_Z)));
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_APOSTROPHE)));
@@ -1660,14 +1951,29 @@ mod tests {
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_LEFTSHIFT)));
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_MINUS)));
         assert!(raw.push(RawInputEvent::key_release(evdev::KEY_LEFTSHIFT)));
-        // AltGr (RightAlt): Q -> '@', 7 -> '{', E -> '€', 102ND -> '|'
+        // Linux AltGr (RightAlt): Q -> '@', 7 -> '{', E -> '€', MINUS -> '\', 102ND -> '|'
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_RIGHTALT)));
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_Q)));
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_7)));
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_E)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_MINUS)));
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_102ND)));
+        // RightAlt + Shift + ß -> Alt+? shortcut (Shift disables AltGr backslash!)
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_LEFTSHIFT)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_MINUS)));
+        assert!(raw.push(RawInputEvent::key_release(evdev::KEY_LEFTSHIFT)));
         assert!(raw.push(RawInputEvent::key_release(evdev::KEY_RIGHTALT)));
-        // Switch back to EN: KEY_Y -> 'y' again
+        // Windows / WSLg / RDP AltGr emulation: LeftCtrl + RightAlt + Q -> '@'
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_LEFTCTRL)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_RIGHTALT)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_Q)));
+        assert!(raw.push(RawInputEvent::key_release(evdev::KEY_RIGHTALT)));
+        assert!(raw.push(RawInputEvent::key_release(evdev::KEY_LEFTCTRL)));
+        // LeftAlt + ß (without Shift) -> Alt+? shortcut via KeyCap('ß', '?')!
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_LEFTALT)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_MINUS)));
+        assert!(raw.push(RawInputEvent::key_release(evdev::KEY_LEFTALT)));
+        // Switch back to US-QWERTY via LayoutInput
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_Y)));
 
         let mut source = AuditedInputSource::new(
@@ -1679,26 +1985,62 @@ mod tests {
             RingInputLog::<8>::new(),
         );
 
-        assert_eq!(source.poll_event(), Ok(Some(InputEvent::KeyChar('y'))));
-        assert_eq!(source.poll_event(), Ok(Some(InputEvent::KeyChar('z'))));
-        assert_eq!(source.poll_event(), Ok(Some(InputEvent::KeyChar(';'))));
+        assert_eq!(next_key(&mut source).text(), Some('y'));
+        assert_eq!(next_key(&mut source).text(), Some('z'));
+        assert_eq!(next_key(&mut source).text(), Some(';'));
 
         // Live switch via LocalizedInput through Audited + Counted decorator stack!
         source.set_language(LanguageTag::DE_DE);
-        assert_eq!(source.poll_event(), Ok(Some(InputEvent::KeyChar('z'))));
-        assert_eq!(source.poll_event(), Ok(Some(InputEvent::KeyChar('y'))));
-        assert_eq!(source.poll_event(), Ok(Some(InputEvent::KeyChar('ä'))));
-        assert_eq!(source.poll_event(), Ok(Some(InputEvent::KeyChar('ö'))));
-        assert_eq!(source.poll_event(), Ok(Some(InputEvent::KeyChar('ü'))));
-        assert_eq!(source.poll_event(), Ok(Some(InputEvent::KeyChar('ß'))));
-        assert_eq!(source.poll_event(), Ok(Some(InputEvent::KeyChar('?'))));
-        assert_eq!(source.poll_event(), Ok(Some(InputEvent::KeyChar('@'))));
-        assert_eq!(source.poll_event(), Ok(Some(InputEvent::KeyChar('{'))));
-        assert_eq!(source.poll_event(), Ok(Some(InputEvent::KeyChar('€'))));
-        assert_eq!(source.poll_event(), Ok(Some(InputEvent::KeyChar('|'))));
+        assert_eq!(next_key(&mut source).text(), Some('z'));
+        assert_eq!(next_key(&mut source).text(), Some('y'));
+        assert_eq!(next_key(&mut source).text(), Some('ä'));
+        assert_eq!(next_key(&mut source).text(), Some('ö'));
+        assert_eq!(next_key(&mut source).text(), Some('ü'));
+        assert_eq!(next_key(&mut source).text(), Some('ß'));
+        assert_eq!(next_key(&mut source).text(), Some('?'));
+        assert_eq!(next_key(&mut source).text(), Some('@'));
+        assert_eq!(next_key(&mut source).text(), Some('{'));
+        assert_eq!(next_key(&mut source).text(), Some('€'));
+        assert_eq!(next_key(&mut source).text(), Some('\\'));
+        assert_eq!(next_key(&mut source).text(), Some('|'));
+        // RightAlt + Shift + ß -> Alt+?
+        let right_alt_q = next_key(&mut source);
+        assert!(right_alt_q.is_alt_symbol('?'));
+        assert_eq!(right_alt_q.text(), None);
+        // Windows / WSLg LeftCtrl + RightAlt + Q -> '@'
+        let wslg_at = next_key(&mut source);
+        assert_eq!(wslg_at.text(), Some('@'));
+        assert!(wslg_at.modifiers().alt_gr());
+        // LeftAlt + ß (no Shift) -> Alt+?
+        let left_alt_ss = next_key(&mut source);
+        assert!(left_alt_ss.is_alt_symbol('?'));
+        assert_eq!(left_alt_ss.text(), None);
 
-        source.set_language(LanguageTag::EN);
-        assert_eq!(source.poll_event(), Ok(Some(InputEvent::KeyChar('y'))));
+        // Live independent layout switch via LayoutInput
+        source.set_layout(KeyboardLayout::UsQwerty);
+        assert_eq!(next_key(&mut source).text(), Some('y'));
+        assert_eq!(source.poll_event(), Ok(None));
+    }
+
+    #[test]
+    fn capslock_honors_unicode_case_pairs_without_corrupting_eszett_punctuation() {
+        let mut raw = FakeRawEventSource::<10>::new();
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_CAPSLOCK)));
+        assert!(raw.push(RawInputEvent::key_release(evdev::KEY_CAPSLOCK)));
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_APOSTROPHE))); // ä -> Ä
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_SEMICOLON))); // ö -> Ö
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_LEFTBRACE))); // ü -> Ü
+        assert!(raw.push(RawInputEvent::key_press(evdev::KEY_MINUS))); // ß stays ß (NOT ?)
+
+        let mut source = EvdevInputSource::with_keymap(
+            raw,
+            LocalizedKeymap::de_qwertz(),
+            PointerBounds::new(640, 480),
+        );
+        assert_eq!(next_key(&mut source).text(), Some('Ä'));
+        assert_eq!(next_key(&mut source).text(), Some('Ö'));
+        assert_eq!(next_key(&mut source).text(), Some('Ü'));
+        assert_eq!(next_key(&mut source).text(), Some('ß'));
         assert_eq!(source.poll_event(), Ok(None));
     }
 }

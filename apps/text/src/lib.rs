@@ -970,4 +970,45 @@ mod tests {
         assert_eq!(session.language(), LanguageTag::EN);
         assert_eq!(session.command_hints()[0], KeyHint::new("ESC", "NAVIGATE"));
     }
+
+    #[test]
+    fn delete_home_and_end_keys_work_in_write_and_navigate_modes() {
+        let km = DualModeKeymap::new();
+        let buf = TextBuffer::<64>::parse("hello\nworld").unwrap();
+        let mut session = EditorSession::open(
+            buf,
+            DocumentKind::Prose,
+            ProseLens::new(),
+            NullDiagnostics::new(),
+        );
+
+        // Write mode: End jumps to line end, Home to line start, Delete removes 'h'.
+        session
+            .apply(km.translate(session.mode(), TextKey::End).unwrap())
+            .unwrap();
+        assert_eq!(session.view().selection().start().offset(), 5);
+        session
+            .apply(km.translate(session.mode(), TextKey::Home).unwrap())
+            .unwrap();
+        assert_eq!(session.view().selection().start().offset(), 0);
+        session
+            .apply(km.translate(session.mode(), TextKey::Delete).unwrap())
+            .unwrap();
+        assert_eq!(session.text(), "ello\nworld");
+
+        // Navigate mode: Home/End jump line boundaries and Delete removes selected char.
+        session.apply(EditorAction::ToggleMode).unwrap();
+        session
+            .apply(km.translate(session.mode(), TextKey::End).unwrap())
+            .unwrap();
+        assert_eq!(session.view().selection().start().offset(), 4);
+        session
+            .apply(km.translate(session.mode(), TextKey::Home).unwrap())
+            .unwrap();
+        assert_eq!(session.view().selection().start().offset(), 0);
+        session
+            .apply(km.translate(session.mode(), TextKey::Delete).unwrap())
+            .unwrap();
+        assert_eq!(session.text(), "llo\nworld");
+    }
 }

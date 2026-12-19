@@ -575,13 +575,19 @@ impl Drawable for ShortcutPopupHeader<'_> {
 #[derive(Clone, Copy)]
 struct ShortcutPopupRow {
     rect: Rect,
+    action_offset_x: u32,
     hint: KeyHint,
     theme: DesktopTheme,
 }
 
 impl ShortcutPopupRow {
-    const fn new(rect: Rect, hint: KeyHint, theme: DesktopTheme) -> Self {
-        Self { rect, hint, theme }
+    const fn new(rect: Rect, action_offset_x: u32, hint: KeyHint, theme: DesktopTheme) -> Self {
+        Self {
+            rect,
+            action_offset_x,
+            hint,
+            theme,
+        }
     }
 }
 
@@ -593,7 +599,7 @@ impl Drawable for ShortcutPopupRow {
             .y()
             .saturating_add(self.rect.height().saturating_sub(font.line_height()) / 2);
         let key_x = self.rect.x().saturating_add(14);
-        let action_x = self.rect.x().saturating_add(168);
+        let action_x = self.rect.x().saturating_add(self.action_offset_x);
         font.paint_text(fb, key_x, text_y, self.hint.key(), self.theme.accent);
         font.paint_text(
             fb,
@@ -605,7 +611,72 @@ impl Drawable for ShortcutPopupRow {
     }
 }
 
-/// Immutable [`Drawable`] composing the centered `?` shortcut reference popup for the active mode.
+/// Immutable font-measured layout geometry for [`ShortcutPopupCard`], preventing column overlap or
+/// text clipping across text scales and localized labels.
+#[derive(Clone, Copy)]
+struct ShortcutPopupMetrics {
+    modal: Rect,
+    header_h: u32,
+    row_h: u32,
+    footer_h: u32,
+    action_offset_x: u32,
+}
+
+impl ShortcutPopupMetrics {
+    const PAD_Y: u32 = 10;
+
+    fn compute(
+        sheet: ShortcutSheet,
+        strings: DesktopStrings,
+        theme: DesktopTheme,
+        screen_w: u32,
+        screen_h: u32,
+    ) -> Self {
+        let font = theme.chrome_font();
+        let line_h = font.line_height();
+        let row_h = line_h.saturating_add(10).max(22);
+        let header_h = line_h.saturating_add(20).max(34);
+        let footer_h = line_h.saturating_add(14).max(24);
+
+        let mut max_key_w = 0u32;
+        let mut max_action_w = 0u32;
+        for &hint in sheet.entries() {
+            max_key_w = max_key_w.max(font.measure_width(hint.key()));
+            max_action_w = max_action_w.max(font.measure_width(hint.action()));
+        }
+        let action_offset_x = max_key_w.saturating_add(34).max(140);
+        let rows_w = action_offset_x
+            .saturating_add(max_action_w)
+            .saturating_add(20);
+        let header_w = font
+            .measure_width(strings.shortcuts_header())
+            .saturating_add(font.measure_width(sheet.title()))
+            .saturating_add(56);
+        let footer_w = font
+            .measure_width(strings.shortcuts_footer())
+            .saturating_add(36);
+        let max_w = screen_w.saturating_sub(40);
+        let max_h = screen_h.saturating_sub(48);
+        let width = rows_w.max(header_w).max(footer_w).max(360).min(max_w);
+        let rows = sheet.entries().len().max(1) as u32;
+        let ideal_h = header_h
+            .saturating_add(Self::PAD_Y * 2)
+            .saturating_add(rows.saturating_mul(row_h))
+            .saturating_add(footer_h);
+        let height = ideal_h.min(max_h);
+        let x = screen_w.saturating_sub(width) / 2;
+        let y = screen_h.saturating_sub(height) / 2;
+        Self {
+            modal: Rect::new(x, y, width, height),
+            header_h,
+            row_h,
+            footer_h,
+            action_offset_x,
+        }
+    }
+}
+
+/// Immutable [`Drawable`] composing the centered `Alt+?` shortcut reference popup for the active mode.
 #[derive(Clone, Copy)]
 struct ShortcutPopupCard {
     sheet: ShortcutSheet,
@@ -614,11 +685,6 @@ struct ShortcutPopupCard {
 }
 
 impl ShortcutPopupCard {
-    const ROW_H: u32 = 22;
-    const HEADER_H: u32 = 34;
-    const FOOTER_H: u32 = 24;
-    const PAD_Y: u32 = 12;
-
     const fn new(sheet: ShortcutSheet, strings: DesktopStrings, theme: DesktopTheme) -> Self {
         Self {
             sheet,
@@ -626,26 +692,18 @@ impl ShortcutPopupCard {
             theme,
         }
     }
-
-    fn bounds(&self, screen_w: u32, screen_h: u32) -> Rect {
-        let max_w = screen_w.saturating_sub(40);
-        let max_h = screen_h.saturating_sub(48);
-        let width = 440u32.min(max_w);
-        let rows = self.sheet.entries().len().max(1) as u32;
-        let ideal_h = Self::HEADER_H
-            .saturating_add(Self::PAD_Y * 2)
-            .saturating_add(rows.saturating_mul(Self::ROW_H))
-            .saturating_add(Self::FOOTER_H);
-        let height = ideal_h.min(max_h);
-        let x = screen_w.saturating_sub(width) / 2;
-        let y = screen_h.saturating_sub(height) / 2;
-        Rect::new(x, y, width, height)
-    }
 }
 
 impl Drawable for ShortcutPopupCard {
     fn draw<F: Framebuffer>(&self, fb: &mut F) {
-        let modal = self.bounds(fb.width(), fb.height());
+        let layout = ShortcutPopupMetrics::compute(
+            self.sheet,
+            self.strings,
+            self.theme,
+            fb.width(),
+            fb.height(),
+        );
+        let modal = layout.modal;
         SharpBordered::new(
             SharpBordered::new(
                 FilledBox::new(modal, self.theme.card_bg),
@@ -662,7 +720,7 @@ impl Drawable for ShortcutPopupCard {
             modal.x().saturating_add(2),
             modal.y().saturating_add(2),
             modal.width().saturating_sub(4),
-            Self::HEADER_H,
+            layout.header_h,
         );
         ShortcutPopupHeader::new(
             header,
@@ -672,26 +730,31 @@ impl Drawable for ShortcutPopupCard {
         )
         .draw(&mut clipped);
 
-        let list_top = header.bottom().saturating_add(Self::PAD_Y);
-        let list_bottom = modal.bottom().saturating_sub(Self::FOOTER_H);
+        let list_top = header.bottom().saturating_add(ShortcutPopupMetrics::PAD_Y);
+        let list_bottom = modal.bottom().saturating_sub(layout.footer_h);
         for (idx, &hint) in self.sheet.entries().iter().enumerate() {
-            let row_y = list_top.saturating_add((idx as u32).saturating_mul(Self::ROW_H));
-            if row_y.saturating_add(Self::ROW_H) > list_bottom {
+            let row_y = list_top.saturating_add((idx as u32).saturating_mul(layout.row_h));
+            if row_y.saturating_add(layout.row_h) > list_bottom {
                 break;
             }
             let row = Rect::new(
                 modal.x().saturating_add(2),
                 row_y,
                 modal.width().saturating_sub(4),
-                Self::ROW_H,
+                layout.row_h,
             );
-            ShortcutPopupRow::new(row, hint, self.theme).draw(&mut clipped);
+            ShortcutPopupRow::new(row, layout.action_offset_x, hint, self.theme).draw(&mut clipped);
         }
 
-        self.theme.chrome_font().paint_text(
+        let font = self.theme.chrome_font();
+        let footer_y = modal
+            .bottom()
+            .saturating_sub(layout.footer_h)
+            .saturating_add(layout.footer_h.saturating_sub(font.line_height()) / 2);
+        font.paint_text(
             &mut clipped,
             modal.x().saturating_add(16),
-            modal.bottom().saturating_sub(14),
+            footer_y,
             self.strings.shortcuts_footer(),
             self.theme.text_muted,
         );

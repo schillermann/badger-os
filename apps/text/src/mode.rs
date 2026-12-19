@@ -16,11 +16,13 @@ const EN_NAVIGATE_IDLE_HINTS: [KeyHint; 5] = [
     KeyHint::new("ESC", "WRITE"),
 ];
 
-const EN_WRITE_ALL_SHORTCUTS: [KeyHint; 4] = [
+const EN_WRITE_ALL_SHORTCUTS: [KeyHint; 6] = [
     KeyHint::new("ESC", "NAVIGATE MODE"),
     KeyHint::new("ARROWS", "MOVE CURSOR"),
+    KeyHint::new("HOME / END", "LINE START / END"),
     KeyHint::new("ENTER", "NEW LINE"),
-    KeyHint::new("BACKSPACE", "DELETE CHAR"),
+    KeyHint::new("BACKSPACE", "DELETE BACK"),
+    KeyHint::new("DELETE", "DELETE FORWARD"),
 ];
 
 const EN_NAVIGATE_PROSE_SHORTCUTS: [KeyHint; 13] = [
@@ -58,7 +60,7 @@ const EN_NAVIGATE_CLIPBOARD_HINTS: [KeyHint; 5] = [
     KeyHint::new("WASD", "MOVE"),
     KeyHint::new("E", "SELECT"),
     KeyHint::new("V", "PASTE"),
-    KeyHint::new("-/+", "ZOOM"),
+    KeyHint::new("ALT+?", "ALL"),
     KeyHint::new("ESC", "WRITE"),
 ];
 
@@ -84,11 +86,13 @@ const DE_NAVIGATE_IDLE_HINTS: [KeyHint; 5] = [
     KeyHint::new("ESC", "SCHREIBEN"),
 ];
 
-const DE_WRITE_ALL_SHORTCUTS: [KeyHint; 4] = [
+const DE_WRITE_ALL_SHORTCUTS: [KeyHint; 6] = [
     KeyHint::new("ESC", "NAVIGATIONSMODUS"),
     KeyHint::new("PFEILE", "CURSOR BEWEGEN"),
+    KeyHint::new("POS1 / ENDE", "ZEILENANFANG / -ENDE"),
     KeyHint::new("ENTER", "NEUE ZEILE"),
-    KeyHint::new("BACKSPACE", "ZEICHEN LÖSCHEN"),
+    KeyHint::new("BACKSPACE", "RÜCKWÄRTS LÖSCHEN"),
+    KeyHint::new("ENTF", "VORWÄRTS LÖSCHEN"),
 ];
 
 const DE_NAVIGATE_PROSE_SHORTCUTS: [KeyHint; 13] = [
@@ -126,7 +130,7 @@ const DE_NAVIGATE_CLIPBOARD_HINTS: [KeyHint; 5] = [
     KeyHint::new("WASD", "BEWEGEN"),
     KeyHint::new("E", "MARKIEREN"),
     KeyHint::new("V", "EINFÜGEN"),
-    KeyHint::new("-/+", "ZOOM"),
+    KeyHint::new("ALT+?", "ALLE"),
     KeyHint::new("ESC", "SCHREIBEN"),
 ];
 

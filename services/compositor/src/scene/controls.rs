@@ -1,5 +1,7 @@
-//! Hardware-blind input events, semantic desktop commands, and composable [`DesktopControls`]
-//! decorators (no `-er` naming; strict Trusted-Path focus lock for the centered Power modal).
+//! Hardware-blind input value objects ([`KeyCap`], [`Modifiers`], [`KeyCode`], [`KeyStroke`],
+//! [`InputEvent`]), semantic desktop commands, and composable [`DesktopControls`] decorators
+//! (no `-er` naming, no legacy CapsLock baggage, no layout-character hacks; strict Trusted-Path
+//! focus locks for centered modals).
 
 use badger_workspace::APP_RESIZE_STEP_PERCENT;
 
@@ -9,27 +11,229 @@ use super::nav::{
     VerticalDirection,
 };
 
-/// Hardware-blind input events consumed by the desktop compositor & shell.
-///
-/// Identical across host simulation, QEMU `virtio-input`, and USB/PS2/touch hardware.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InputEvent {
-    /// Printable character typed by the user.
-    KeyChar(char),
-    /// Character pressed while `Ctrl` is held (e.g. `Ctrl+W/A/S/D` app resize).
-    CtrlChar(char),
-    /// Character pressed while `Alt` is held (e.g. `Alt+A`/`Alt+D` desktop region switching).
-    AltChar(char),
-    /// Uniform `CapsLock` navigation mode toggle.
-    CapsLockToggle,
-    /// Enter / Confirm.
+/// Immutable pair of base and shifted symbols printed on one physical keycap under the active
+/// keyboard layout (e.g. `('/', '?')` on US-QWERTY, `('ß', '?')` on DE-QWERTZ).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct KeyCap {
+    base: char,
+    shifted: char,
+}
+
+impl KeyCap {
+    /// Code-free primary constructor pairing the unshifted (`base`) and shifted (`shifted`) faces.
+    #[must_use]
+    pub const fn new(base: char, shifted: char) -> Self {
+        Self { base, shifted }
+    }
+
+    /// Secondary constructor for a key whose unshifted and shifted faces carry the same character.
+    #[must_use]
+    pub const fn uniform(ch: char) -> Self {
+        Self::new(ch, ch)
+    }
+
+    /// Secondary constructor for an ASCII alphabetic key (`'a'` -> `('a', 'A')`).
+    #[must_use]
+    pub const fn ascii_letter(letter: char) -> Self {
+        Self::new(letter.to_ascii_lowercase(), letter.to_ascii_uppercase())
+    }
+
+    /// Secondary constructor building a keycap for `ch` (ASCII letters pair lower/upper; other
+    /// characters use a uniform keycap).
+    #[must_use]
+    pub const fn for_char(ch: char) -> Self {
+        if ch.is_ascii_alphabetic() {
+            Self::ascii_letter(ch)
+        } else {
+            Self::uniform(ch)
+        }
+    }
+
+    /// Unshifted character printed on this keycap.
+    #[must_use]
+    pub const fn base(self) -> char {
+        self.base
+    }
+
+    /// Shifted character printed on this keycap.
+    #[must_use]
+    pub const fn shifted(self) -> char {
+        self.shifted
+    }
+
+    /// Resolves the character for this keycap given `shifted` state.
+    #[must_use]
+    pub const fn resolve(self, shifted: bool) -> char {
+        if shifted {
+            self.shifted
+        } else {
+            self.base
+        }
+    }
+
+    /// Returns `true` if this keycap is a genuine lowercase/uppercase letter pair (e.g. `('a', 'A')`
+    /// or `('ä', 'Ä')`, but NOT `('ß', '?')` or `('1', '!')`), so `CapsLock` applies cleanly across
+    /// all Unicode alphabets without layout-specific hacks.
+    #[must_use]
+    pub fn is_case_pair(self) -> bool {
+        self.base.is_alphabetic() && self.shifted.is_alphabetic() && self.base != self.shifted
+    }
+
+    /// Resolves the typed character for this keycap honoring both `Shift` and `CapsLock`
+    /// (`CapsLock` inverts `Shift` strictly for [`Self::is_case_pair`] keys).
+    #[must_use]
+    pub fn resolve_with_caps(self, shifted: bool, caps_lock: bool) -> char {
+        let effective_shift = if self.is_case_pair() {
+            shifted ^ caps_lock
+        } else {
+            shifted
+        };
+        self.resolve(effective_shift)
+    }
+
+    /// Returns `true` if `symbol` appears on either face of this keycap (case-insensitively for
+    /// ASCII letters), enabling layout-independent shortcut matching (`Alt+?` matches `Alt+/` on
+    /// US-QWERTY and `Alt+ß` on DE-QWERTZ without leaking layout tables into controls).
+    #[must_use]
+    pub const fn matches_symbol(self, symbol: char) -> bool {
+        self.base.eq_ignore_ascii_case(&symbol) || self.shifted.eq_ignore_ascii_case(&symbol)
+    }
+
+    /// Returns the `0..9` task index if this keycap's base face is an ASCII digit `'1'..='9'`.
+    #[must_use]
+    pub const fn digit_index(self) -> Option<usize> {
+        match self.base {
+            '1'..='9' => Some((self.base as u8 - b'1') as usize),
+            _ => None,
+        }
+    }
+}
+
+/// Immutable modifier state carried by every [`KeyStroke`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Modifiers {
+    shift: bool,
+    ctrl: bool,
+    alt: bool,
+    alt_gr: bool,
+}
+
+impl Modifiers {
+    /// No modifiers active.
+    pub const NONE: Self = Self::new(false, false, false, false);
+    /// Only `Shift` active.
+    pub const SHIFT: Self = Self::new(true, false, false, false);
+    /// Only `Ctrl` active.
+    pub const CTRL: Self = Self::new(false, true, false, false);
+    /// Only `Alt` active (desktop shortcut layer).
+    pub const ALT: Self = Self::new(false, false, true, false);
+    /// Only `AltGr` active (third-level character composition).
+    pub const ALT_GR: Self = Self::new(false, false, false, true);
+
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(shift: bool, ctrl: bool, alt: bool, alt_gr: bool) -> Self {
+        Self {
+            shift,
+            ctrl,
+            alt,
+            alt_gr,
+        }
+    }
+
+    /// Returns a copy with `shift` updated.
+    #[must_use]
+    pub const fn with_shift(self, shift: bool) -> Self {
+        Self::new(shift, self.ctrl, self.alt, self.alt_gr)
+    }
+
+    /// Returns a copy with `ctrl` updated.
+    #[must_use]
+    pub const fn with_ctrl(self, ctrl: bool) -> Self {
+        Self::new(self.shift, ctrl, self.alt, self.alt_gr)
+    }
+
+    /// Returns a copy with `alt` updated.
+    #[must_use]
+    pub const fn with_alt(self, alt: bool) -> Self {
+        Self::new(self.shift, self.ctrl, alt, self.alt_gr)
+    }
+
+    /// Returns a copy with `alt_gr` updated.
+    #[must_use]
+    pub const fn with_alt_gr(self, alt_gr: bool) -> Self {
+        Self::new(self.shift, self.ctrl, self.alt, alt_gr)
+    }
+
+    /// Whether `Shift` was held.
+    #[must_use]
+    pub const fn shift(self) -> bool {
+        self.shift
+    }
+
+    /// Whether `Ctrl` was held.
+    #[must_use]
+    pub const fn ctrl(self) -> bool {
+        self.ctrl
+    }
+
+    /// Whether `Alt` (shortcut modifier) was held.
+    #[must_use]
+    pub const fn alt(self) -> bool {
+        self.alt
+    }
+
+    /// Whether `AltGr` (third-level character layer) produced this keystroke.
+    #[must_use]
+    pub const fn alt_gr(self) -> bool {
+        self.alt_gr
+    }
+
+    /// Returns `true` when no shortcut modifier (`Ctrl` or `Alt`) is held (`Shift` and `AltGr`
+    /// are text-composition layers, not desktop shortcut modifiers).
+    #[must_use]
+    pub const fn is_plain(self) -> bool {
+        !self.ctrl && !self.alt
+    }
+
+    /// Returns `true` when this keystroke targets the `Alt+...` desktop shortcut layer (`Shift`
+    /// may or may not be held).
+    #[must_use]
+    pub const fn is_alt_shortcut(self) -> bool {
+        self.alt && !self.ctrl && !self.alt_gr
+    }
+
+    /// Returns `true` when this keystroke targets the `Ctrl+...` shortcut layer (`Shift` may or
+    /// may not be held, preserving `Ctrl+Shift+0` for `=` on DE-QWERTZ).
+    #[must_use]
+    pub const fn is_ctrl_shortcut(self) -> bool {
+        self.ctrl && !self.alt && !self.alt_gr
+    }
+}
+
+/// Hardware-independent semantic key identity (zero function keys, zero OS scancodes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum KeyCode {
+    /// Printable key carrying its layout-resolved [`KeyCap`].
+    Char(KeyCap),
+    /// Enter / Return (main or numpad).
     Enter,
-    /// Escape / Cancel / Exit Fullscreen.
+    /// Escape.
     Escape,
-    /// Backspace.
+    /// Backspace (delete backward).
     Backspace,
-    /// Tab (without `Alt`).
+    /// Delete (delete forward).
+    Delete,
+    /// Tab.
     Tab,
+    /// Home (jump to line start).
+    Home,
+    /// End (jump to line end).
+    End,
+    /// Page Up.
+    PageUp,
+    /// Page Down.
+    PageDown,
     /// Up arrow.
     ArrowUp,
     /// Down arrow.
@@ -38,17 +242,235 @@ pub enum InputEvent {
     ArrowLeft,
     /// Right arrow.
     ArrowRight,
+}
+
+/// Immutable semantic keyboard press pairing [`KeyCode`], active [`Modifiers`], and the decoded
+/// printable character (`Some(ch)` only when the press produces text, never for `Ctrl`/`Alt`
+/// shortcuts).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct KeyStroke {
+    code: KeyCode,
+    modifiers: Modifiers,
+    text: Option<char>,
+}
+
+impl KeyStroke {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(code: KeyCode, modifiers: Modifiers, text: Option<char>) -> Self {
+        Self {
+            code,
+            modifiers,
+            text,
+        }
+    }
+
+    /// Secondary constructor for a plain non-character key (e.g. [`KeyCode::Enter`]).
+    #[must_use]
+    pub const fn plain(code: KeyCode) -> Self {
+        Self::new(code, Modifiers::NONE, None)
+    }
+
+    /// Secondary constructor for a typed printable character with no shortcut modifiers.
+    #[must_use]
+    pub const fn typed(ch: char) -> Self {
+        let modifiers = if ch.is_ascii_uppercase() {
+            Modifiers::SHIFT
+        } else {
+            Modifiers::NONE
+        };
+        Self::new(KeyCode::Char(KeyCap::for_char(ch)), modifiers, Some(ch))
+    }
+
+    /// Secondary constructor for an `Alt` shortcut carrying a keycap for `ch`.
+    #[must_use]
+    pub const fn alt(ch: char) -> Self {
+        Self::alt_keycap(KeyCap::for_char(ch), false)
+    }
+
+    /// Secondary constructor for an `Alt` shortcut carrying an explicit layout [`KeyCap`].
+    #[must_use]
+    pub const fn alt_keycap(cap: KeyCap, shifted: bool) -> Self {
+        Self::new(KeyCode::Char(cap), Modifiers::ALT.with_shift(shifted), None)
+    }
+
+    /// Secondary constructor for a `Ctrl` shortcut carrying a keycap for `ch`.
+    #[must_use]
+    pub const fn ctrl(ch: char) -> Self {
+        Self::ctrl_keycap(KeyCap::for_char(ch), false)
+    }
+
+    /// Secondary constructor for a `Ctrl` shortcut carrying an explicit layout [`KeyCap`].
+    #[must_use]
+    pub const fn ctrl_keycap(cap: KeyCap, shifted: bool) -> Self {
+        Self::new(
+            KeyCode::Char(cap),
+            Modifiers::CTRL.with_shift(shifted),
+            None,
+        )
+    }
+
+    /// Semantic [`KeyCode`] of this press.
+    #[must_use]
+    pub const fn code(self) -> KeyCode {
+        self.code
+    }
+
+    /// Active [`Modifiers`] during this press.
+    #[must_use]
+    pub const fn modifiers(self) -> Modifiers {
+        self.modifiers
+    }
+
+    /// Printable text produced by this press (`None` for navigation keys and `Ctrl`/`Alt` chords).
+    #[must_use]
+    pub const fn text(self) -> Option<char> {
+        self.text
+    }
+
+    /// Character resolved on this key's [`KeyCap`] for the active `Shift` state, even when `Ctrl`
+    /// or `Alt` suppressed text insertion.
+    #[must_use]
+    pub const fn resolved_char(self) -> Option<char> {
+        match self.code {
+            KeyCode::Char(cap) => Some(cap.resolve(self.modifiers.shift())),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if this press is `code` with no `Ctrl`/`Alt` shortcut modifiers.
+    #[must_use]
+    pub fn is_plain_code(self, code: KeyCode) -> bool {
+        self.modifiers.is_plain() && self.code == code
+    }
+
+    /// Returns `true` if this plain keystroke typed `ch` (ASCII case-insensitive).
+    #[must_use]
+    pub const fn is_plain_ascii(self, ch: char) -> bool {
+        match self.text {
+            Some(typed) if self.modifiers.is_plain() => typed.eq_ignore_ascii_case(&ch),
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if this keystroke is an `Alt` chord whose physical keycap carries `symbol`
+    /// on either its base or shifted face.
+    #[must_use]
+    pub const fn is_alt_symbol(self, symbol: char) -> bool {
+        match self.code {
+            KeyCode::Char(cap) if self.modifiers.is_alt_shortcut() => cap.matches_symbol(symbol),
+            _ => false,
+        }
+    }
+
+    /// Returns `Some(0..9)` if this keystroke is an unshifted `Alt+1`..`Alt+9` task-jump chord.
+    #[must_use]
+    pub const fn alt_digit_index(self) -> Option<usize> {
+        match self.code {
+            KeyCode::Char(cap) if self.modifiers.is_alt_shortcut() && !self.modifiers.shift() => {
+                cap.digit_index()
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if this keystroke is a `Ctrl` chord whose physical keycap carries `symbol`
+    /// on either its base or shifted face.
+    #[must_use]
+    pub const fn is_ctrl_symbol(self, symbol: char) -> bool {
+        match self.code {
+            KeyCode::Char(cap) if self.modifiers.is_ctrl_shortcut() => cap.matches_symbol(symbol),
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if this keystroke is a `Ctrl` chord whose resolved character for the active
+    /// `Shift` state equals `symbol` (e.g. `Ctrl+Shift+0` -> `'='` on DE-QWERTZ without matching
+    /// unshifted `Ctrl+0`).
+    #[must_use]
+    pub const fn is_ctrl_resolved(self, symbol: char) -> bool {
+        match self.code {
+            KeyCode::Char(cap) if self.modifiers.is_ctrl_shortcut() => {
+                cap.resolve(self.modifiers.shift()) == symbol
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Hardware-blind input events consumed by the desktop compositor & shell.
+///
+/// Identical across host simulation, QEMU `virtio-input`, and USB/PS2/touch hardware.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputEvent {
+    /// Semantic keyboard press carrying [`KeyCode`], [`Modifiers`], and optional decoded text.
+    Key(KeyStroke),
     /// Pointer or touch tap at framebuffer coordinates `(x, y)`.
     PointerClick { x: u32, y: u32 },
+}
+
+impl InputEvent {
+    /// Wraps a [`KeyStroke`] in [`Self::Key`].
+    #[must_use]
+    pub const fn key(stroke: KeyStroke) -> Self {
+        Self::Key(stroke)
+    }
+
+    /// Secondary constructor for a plain non-character key (e.g. [`KeyCode::Enter`]).
+    #[must_use]
+    pub const fn plain(code: KeyCode) -> Self {
+        Self::Key(KeyStroke::plain(code))
+    }
+
+    /// Secondary constructor for a typed printable character.
+    #[must_use]
+    pub const fn typed(ch: char) -> Self {
+        Self::Key(KeyStroke::typed(ch))
+    }
+
+    /// Secondary constructor for an `Alt` chord on a uniform keycap.
+    #[must_use]
+    pub const fn alt(ch: char) -> Self {
+        Self::Key(KeyStroke::alt(ch))
+    }
+
+    /// Secondary constructor for an `Alt` chord on an explicit layout [`KeyCap`].
+    #[must_use]
+    pub const fn alt_keycap(cap: KeyCap, shifted: bool) -> Self {
+        Self::Key(KeyStroke::alt_keycap(cap, shifted))
+    }
+
+    /// Secondary constructor for a `Ctrl` chord on a uniform keycap.
+    #[must_use]
+    pub const fn ctrl(ch: char) -> Self {
+        Self::Key(KeyStroke::ctrl(ch))
+    }
+
+    /// Secondary constructor for a `Ctrl` chord on an explicit layout [`KeyCap`].
+    #[must_use]
+    pub const fn ctrl_keycap(cap: KeyCap, shifted: bool) -> Self {
+        Self::Key(KeyStroke::ctrl_keycap(cap, shifted))
+    }
+
+    /// Secondary constructor for a pointer click at `(x, y)`.
+    #[must_use]
+    pub const fn click(x: u32, y: u32) -> Self {
+        Self::PointerClick { x, y }
+    }
+
+    /// Extracts the inner [`KeyStroke`] if this event came from the keyboard.
+    #[must_use]
+    pub const fn as_key(self) -> Option<KeyStroke> {
+        match self {
+            Self::Key(stroke) => Some(stroke),
+            Self::PointerClick { .. } => None,
+        }
+    }
 }
 
 /// Semantic desktop command decoded from a raw [`InputEvent`] under the active [`NavFocus`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DesktopCommand {
-    /// Toggle `CapsLock` Navigation / Command Mode.
-    ToggleNavMode,
-    /// Step horizontally across desktop regions (`Alt+A`/`Alt+D`).
-    StepRegion(NavDirection),
     /// Step vertically inside the Active Tasks rail (`W`/`S` or `ArrowUp`/`ArrowDown`),
     /// live-previewing the picked task on the active stage/split slot without leaving `NavTasks`.
     StepTaskRail(VerticalDirection),
@@ -58,11 +480,11 @@ pub enum DesktopCommand {
     CancelTaskRailPreview,
     /// Close the currently highlighted task in the Active Tasks rail (`Q` in `NavTasks`).
     ClosePickedTask,
-    /// Close the currently focused task in the active app stage (`Q` in `NavApp`).
+    /// Close the currently focused task in the active app stage (`Q` in `NavApp` / `Alt+Q`).
     CloseFocusedTask,
     /// Step vertically inside Intent Search proposals (`W`/`S` or `ArrowUp`/`ArrowDown`).
     StepProposal(VerticalDirection),
-    /// Open the Central Intent Search surface (`Space`).
+    /// Open the Central Intent Search surface (`Alt+Space` / `Ctrl+K`).
     OpenSearch,
     /// Append a typed character to the Intent Search query.
     TypeSearchChar(char),
@@ -72,24 +494,24 @@ pub enum DesktopCommand {
     ConfirmSearch,
     /// Dismiss search overlay or exit fullscreen (`Escape`).
     Dismiss,
-    /// Toggle Fullscreen mode (`F`).
+    /// Toggle Fullscreen mode (`Alt+F`).
     ToggleFullscreen,
-    /// Toggle 2-Slot Split mode (`T`).
+    /// Toggle 2-Slot Split mode (`Alt+T`).
     ToggleSplit,
-    /// Cycle the Active Tasks rail mode (`R`).
+    /// Cycle the Active Tasks rail mode (`R` in nav mode).
     CycleRailMode,
-    /// Jump to the next task needing attention (`E`).
+    /// Jump to the next task needing attention (`Alt+E`).
     JumpAttention,
-    /// Jump directly to task slot `0..9` (`1`–`9`).
+    /// Jump directly to task slot `0..9` (`Alt+1`–`9`).
     JumpTaskIndex(usize),
-    /// Jump focus directly to the Active Tasks rail (`Tab`).
+    /// Jump focus directly to the Active Tasks rail (`Alt+R` / `Tab`).
     FocusTaskRail,
     /// Focus the active app card (`Alt+A`, or `Tab` in `NavTasks`).
     FocusApp,
     /// Switch focus to the opposite half of an active 2-Slot Split (`Alt+A` when already focused
     /// in an app).
     ToggleSplitFocus,
-    /// Focus the top-left Status Pill directly (`Alt+S` outside `NavTasks`).
+    /// Focus the top-left Status Pill directly (`Alt+S`).
     FocusStatusPill,
     /// Open or focus the replaceable System Settings app (`TaskKind::Settings`).
     OpenSettings,
@@ -115,9 +537,9 @@ pub enum DesktopCommand {
     DismissPowerModal,
     /// Execute a specific [`PowerAction`] directly (e.g. pointer click on a modal option).
     SelectPowerAction(PowerAction),
-    /// Open the centered `?` shortcut reference popup for the active desktop or app mode.
+    /// Open the centered `Alt+?` shortcut reference popup for the active desktop or app mode.
     OpenShortcutPopup,
-    /// Dismiss the centered `?` shortcut reference popup (`Escape` or `?`).
+    /// Dismiss the centered `Alt+?` shortcut reference popup (`Escape` or `Alt+?`).
     DismissShortcutPopup,
     /// Adjust the focused app card's width/height percentage (`Ctrl + W/A/S/D`).
     ResizeFocused {
@@ -184,21 +606,24 @@ impl<C> DirectRegionControls<C> {
 
 impl<C: DesktopControls> DesktopControls for DirectRegionControls<C> {
     fn command(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
-        match event {
-            InputEvent::AltChar(ch) => match ch.to_ascii_lowercase() {
-                's' => Some(DesktopCommand::FocusStatusPill),
-                'a' => Some(DesktopCommand::FocusApp),
-                'r' => Some(DesktopCommand::FocusTaskRail),
-                _ => self.origin.command(focus, event),
-            },
-            _ => self.origin.command(focus, event),
+        if let Some(stroke) = event.as_key() {
+            if stroke.is_alt_symbol('s') {
+                return Some(DesktopCommand::FocusStatusPill);
+            }
+            if stroke.is_alt_symbol('a') {
+                return Some(DesktopCommand::FocusApp);
+            }
+            if stroke.is_alt_symbol('r') {
+                return Some(DesktopCommand::FocusTaskRail);
+            }
         }
+        self.origin.command(focus, event)
     }
 }
 
 /// [`DesktopControls`] decorator decoding modeless `Alt+...` desktop shortcuts (`Alt+Space`,
 /// `Alt+T`, `Alt+F`, `Alt+Q`, `Alt+E`, `Alt+1`–`9`, `Alt+,`, `Alt+H`, `Alt++`, `Alt+P`) from any
-/// [`NavFocus`].
+/// [`NavFocus`] using layout-aware [`KeyCap`] matching.
 #[derive(Clone, Copy, Debug)]
 pub struct AltShortcutControls<C> {
     origin: C,
@@ -214,27 +639,44 @@ impl<C> AltShortcutControls<C> {
 
 impl<C: DesktopControls> DesktopControls for AltShortcutControls<C> {
     fn command(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
-        match event {
-            InputEvent::AltChar(ch) => match ch.to_ascii_lowercase() {
-                ' ' => Some(DesktopCommand::OpenSearch),
-                'f' => Some(DesktopCommand::ToggleFullscreen),
-                't' => Some(DesktopCommand::ToggleSplit),
-                'q' => Some(DesktopCommand::CloseFocusedTask),
-                'e' => Some(DesktopCommand::JumpAttention),
-                ',' => Some(DesktopCommand::OpenSettings),
-                'h' => Some(DesktopCommand::CycleTheme),
-                '+' | '=' => Some(DesktopCommand::CycleTextScale),
-                'p' => Some(DesktopCommand::OpenPowerModal),
-                '1'..='9' => Some(DesktopCommand::JumpTaskIndex((ch as u8 - b'1') as usize)),
-                _ => self.origin.command(focus, event),
-            },
-            _ => self.origin.command(focus, event),
+        if let Some(stroke) = event.as_key() {
+            if stroke.is_alt_symbol(' ') {
+                return Some(DesktopCommand::OpenSearch);
+            }
+            if stroke.is_alt_symbol('f') {
+                return Some(DesktopCommand::ToggleFullscreen);
+            }
+            if stroke.is_alt_symbol('t') {
+                return Some(DesktopCommand::ToggleSplit);
+            }
+            if stroke.is_alt_symbol('q') {
+                return Some(DesktopCommand::CloseFocusedTask);
+            }
+            if stroke.is_alt_symbol('e') {
+                return Some(DesktopCommand::JumpAttention);
+            }
+            if stroke.is_alt_symbol(',') {
+                return Some(DesktopCommand::OpenSettings);
+            }
+            if stroke.is_alt_symbol('h') {
+                return Some(DesktopCommand::CycleTheme);
+            }
+            if stroke.is_alt_symbol('+') {
+                return Some(DesktopCommand::CycleTextScale);
+            }
+            if stroke.is_alt_symbol('p') {
+                return Some(DesktopCommand::OpenPowerModal);
+            }
+            if let Some(idx) = stroke.alt_digit_index() {
+                return Some(DesktopCommand::JumpTaskIndex(idx));
+            }
         }
+        self.origin.command(focus, event)
     }
 }
 
-/// [`DesktopControls`] decorator decoding global navigation-mode & `Ctrl` bindings (`CapsLock`,
-/// `Escape`, `Ctrl+K/,/H/+`, and Nav-Mode single-key actions).
+/// [`DesktopControls`] decorator decoding global `Escape`, `Ctrl+K/,/H/+/=` shortcuts, and
+/// non-typing region single-key actions (`Status Pill` / `Task Rail` / `NavApp`).
 #[derive(Clone, Copy, Debug)]
 pub struct GlobalNavControls<C> {
     origin: C,
@@ -250,32 +692,45 @@ impl<C> GlobalNavControls<C> {
 
 impl<C: DesktopControls> DesktopControls for GlobalNavControls<C> {
     fn command(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
-        match event {
-            InputEvent::CapsLockToggle => Some(DesktopCommand::ToggleNavMode),
-            InputEvent::Escape => Some(DesktopCommand::Dismiss),
-            InputEvent::Tab if focus.is_nav_mode() => Some(DesktopCommand::FocusTaskRail),
-            InputEvent::CtrlChar(ch) => match ch.to_ascii_lowercase() {
-                'k' => Some(DesktopCommand::OpenSearch),
-                ',' => Some(DesktopCommand::OpenSettings),
-                'h' => Some(DesktopCommand::CycleTheme),
-                '+' | '=' => Some(DesktopCommand::CycleTextScale),
-                _ => self.origin.command(focus, event),
-            },
-            InputEvent::KeyChar(ch) if focus.is_nav_mode() => match ch.to_ascii_lowercase() {
-                'f' => Some(DesktopCommand::ToggleFullscreen),
-                't' => Some(DesktopCommand::ToggleSplit),
-                'r' => Some(DesktopCommand::CycleRailMode),
-                'e' => Some(DesktopCommand::JumpAttention),
-                ',' => Some(DesktopCommand::OpenSettings),
-                'h' => Some(DesktopCommand::CycleTheme),
-                '+' | '=' => Some(DesktopCommand::CycleTextScale),
-                'p' => Some(DesktopCommand::OpenPowerModal),
-                '1'..='9' => Some(DesktopCommand::JumpTaskIndex((ch as u8 - b'1') as usize)),
-                ' ' => Some(DesktopCommand::OpenSearch),
-                _ => self.origin.command(focus, event),
-            },
-            _ => self.origin.command(focus, event),
+        let Some(stroke) = event.as_key() else {
+            return self.origin.command(focus, event);
+        };
+        if stroke.is_plain_code(KeyCode::Escape) {
+            return Some(DesktopCommand::Dismiss);
         }
+        if focus.is_nav_mode() && stroke.is_plain_code(KeyCode::Tab) {
+            return Some(DesktopCommand::FocusTaskRail);
+        }
+        if stroke.is_ctrl_symbol('k') {
+            return Some(DesktopCommand::OpenSearch);
+        }
+        if stroke.is_ctrl_symbol(',') {
+            return Some(DesktopCommand::OpenSettings);
+        }
+        if stroke.is_ctrl_symbol('h') {
+            return Some(DesktopCommand::CycleTheme);
+        }
+        if stroke.is_ctrl_symbol('+') || stroke.is_ctrl_resolved('=') {
+            return Some(DesktopCommand::CycleTextScale);
+        }
+        if focus.is_nav_mode() && stroke.modifiers().is_plain() {
+            if let Some(ch) = stroke.text() {
+                return match ch.to_ascii_lowercase() {
+                    'f' => Some(DesktopCommand::ToggleFullscreen),
+                    't' => Some(DesktopCommand::ToggleSplit),
+                    'r' => Some(DesktopCommand::CycleRailMode),
+                    'e' => Some(DesktopCommand::JumpAttention),
+                    ',' => Some(DesktopCommand::OpenSettings),
+                    'h' => Some(DesktopCommand::CycleTheme),
+                    '+' | '=' => Some(DesktopCommand::CycleTextScale),
+                    'p' => Some(DesktopCommand::OpenPowerModal),
+                    '1'..='9' => Some(DesktopCommand::JumpTaskIndex((ch as u8 - b'1') as usize)),
+                    ' ' => Some(DesktopCommand::OpenSearch),
+                    _ => self.origin.command(focus, event),
+                };
+            }
+        }
+        self.origin.command(focus, event)
     }
 }
 
@@ -298,32 +753,36 @@ impl<C> SearchControls<C> {
 
 impl<C: DesktopControls> DesktopControls for SearchControls<C> {
     fn command(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
-        match (self.visibility, focus, event) {
-            (SearchVisibility::Open, NavFocus::NavSearch, InputEvent::KeyChar('w' | 'W'))
-            | (
-                SearchVisibility::Open,
-                NavFocus::NavSearch | NavFocus::Typing,
-                InputEvent::ArrowUp,
-            ) => Some(DesktopCommand::StepProposal(VerticalDirection::Up)),
-            (SearchVisibility::Open, NavFocus::NavSearch, InputEvent::KeyChar('s' | 'S'))
-            | (
-                SearchVisibility::Open,
-                NavFocus::NavSearch | NavFocus::Typing,
-                InputEvent::ArrowDown,
-            ) => Some(DesktopCommand::StepProposal(VerticalDirection::Down)),
-            (SearchVisibility::Open, NavFocus::NavSearch | NavFocus::Typing, InputEvent::Enter) => {
-                Some(DesktopCommand::ConfirmSearch)
-            }
-            (
-                SearchVisibility::Open,
-                NavFocus::NavSearch | NavFocus::Typing,
-                InputEvent::Backspace,
-            ) => Some(DesktopCommand::BackspaceSearch),
-            (SearchVisibility::Open, NavFocus::Typing, InputEvent::KeyChar(ch)) => {
-                Some(DesktopCommand::TypeSearchChar(ch))
-            }
-            _ => self.origin.command(focus, event),
+        if self.visibility != SearchVisibility::Open
+            || !matches!(focus, NavFocus::NavSearch | NavFocus::Typing)
+        {
+            return self.origin.command(focus, event);
         }
+        let Some(stroke) = event.as_key() else {
+            return self.origin.command(focus, event);
+        };
+        if stroke.is_plain_code(KeyCode::ArrowUp)
+            || (focus == NavFocus::NavSearch && stroke.is_plain_ascii('w'))
+        {
+            return Some(DesktopCommand::StepProposal(VerticalDirection::Up));
+        }
+        if stroke.is_plain_code(KeyCode::ArrowDown)
+            || (focus == NavFocus::NavSearch && stroke.is_plain_ascii('s'))
+        {
+            return Some(DesktopCommand::StepProposal(VerticalDirection::Down));
+        }
+        if stroke.is_plain_code(KeyCode::Enter) {
+            return Some(DesktopCommand::ConfirmSearch);
+        }
+        if stroke.is_plain_code(KeyCode::Backspace) {
+            return Some(DesktopCommand::BackspaceSearch);
+        }
+        if focus == NavFocus::Typing && stroke.modifiers().is_plain() {
+            if let Some(ch) = stroke.text() {
+                return Some(DesktopCommand::TypeSearchChar(ch));
+            }
+        }
+        self.origin.command(focus, event)
     }
 }
 
@@ -347,19 +806,28 @@ impl<C: DesktopControls> DesktopControls for TaskRailControls<C> {
         if focus != NavFocus::NavTasks {
             return self.origin.command(focus, event);
         }
-        match event {
-            InputEvent::KeyChar('w' | 'W') | InputEvent::ArrowUp => {
-                Some(DesktopCommand::StepTaskRail(VerticalDirection::Up))
-            }
-            InputEvent::KeyChar('s' | 'S') | InputEvent::ArrowDown => {
-                Some(DesktopCommand::StepTaskRail(VerticalDirection::Down))
-            }
-            InputEvent::Enter => Some(DesktopCommand::OpenPickedTask),
-            InputEvent::Escape => Some(DesktopCommand::CancelTaskRailPreview),
-            InputEvent::KeyChar('q' | 'Q') => Some(DesktopCommand::ClosePickedTask),
-            InputEvent::Tab => Some(DesktopCommand::FocusApp),
-            _ => self.origin.command(focus, event),
+        let Some(stroke) = event.as_key() else {
+            return self.origin.command(focus, event);
+        };
+        if stroke.is_plain_ascii('w') || stroke.is_plain_code(KeyCode::ArrowUp) {
+            return Some(DesktopCommand::StepTaskRail(VerticalDirection::Up));
         }
+        if stroke.is_plain_ascii('s') || stroke.is_plain_code(KeyCode::ArrowDown) {
+            return Some(DesktopCommand::StepTaskRail(VerticalDirection::Down));
+        }
+        if stroke.is_plain_code(KeyCode::Enter) {
+            return Some(DesktopCommand::OpenPickedTask);
+        }
+        if stroke.is_plain_code(KeyCode::Escape) {
+            return Some(DesktopCommand::CancelTaskRailPreview);
+        }
+        if stroke.is_plain_ascii('q') {
+            return Some(DesktopCommand::ClosePickedTask);
+        }
+        if stroke.is_plain_code(KeyCode::Tab) {
+            return Some(DesktopCommand::FocusApp);
+        }
+        self.origin.command(focus, event)
     }
 }
 
@@ -380,12 +848,10 @@ impl<C> AppControls<C> {
 
 impl<C: DesktopControls> DesktopControls for AppControls<C> {
     fn command(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
-        match (focus, event) {
-            (NavFocus::NavApp, InputEvent::KeyChar('q' | 'Q')) => {
-                Some(DesktopCommand::CloseFocusedTask)
-            }
-            _ => self.origin.command(focus, event),
+        if focus == NavFocus::NavApp && event.as_key().is_some_and(|s| s.is_plain_ascii('q')) {
+            return Some(DesktopCommand::CloseFocusedTask);
         }
+        self.origin.command(focus, event)
     }
 }
 
@@ -410,7 +876,7 @@ impl<C: DesktopControls> DesktopControls for SplitFocusControls<C> {
     fn command(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
         if self.active
             && matches!(focus, NavFocus::Typing | NavFocus::NavApp)
-            && matches!(event, InputEvent::AltChar('a' | 'A'))
+            && event.as_key().is_some_and(|s| s.is_alt_symbol('a'))
         {
             return Some(DesktopCommand::ToggleSplitFocus);
         }
@@ -438,20 +904,21 @@ impl<C> SettingsControls<C> {
 impl<C: DesktopControls> DesktopControls for SettingsControls<C> {
     fn command(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
         if self.active && matches!(focus, NavFocus::NavApp | NavFocus::Typing) {
-            match event {
-                InputEvent::ArrowUp | InputEvent::KeyChar('w' | 'W') => {
+            if let Some(stroke) = event.as_key() {
+                if stroke.is_plain_code(KeyCode::ArrowUp) || stroke.is_plain_ascii('w') {
                     return Some(DesktopCommand::StepSettings(VerticalDirection::Up));
                 }
-                InputEvent::ArrowDown | InputEvent::KeyChar('s' | 'S') => {
+                if stroke.is_plain_code(KeyCode::ArrowDown) || stroke.is_plain_ascii('s') {
                     return Some(DesktopCommand::StepSettings(VerticalDirection::Down));
                 }
-                InputEvent::Enter
-                | InputEvent::ArrowLeft
-                | InputEvent::ArrowRight
-                | InputEvent::KeyChar('a' | 'A' | 'd' | 'D') => {
+                if stroke.is_plain_code(KeyCode::Enter)
+                    || stroke.is_plain_code(KeyCode::ArrowLeft)
+                    || stroke.is_plain_code(KeyCode::ArrowRight)
+                    || stroke.is_plain_ascii('a')
+                    || stroke.is_plain_ascii('d')
+                {
                     return Some(DesktopCommand::ToggleSelectedSetting);
                 }
-                _ => {}
             }
         }
         self.origin.command(focus, event)
@@ -459,8 +926,7 @@ impl<C: DesktopControls> DesktopControls for SettingsControls<C> {
 }
 
 /// [`DesktopControls`] decorator decoding Status Pill bindings (`A`/`D`, `ArrowLeft`/`ArrowRight`,
-/// `Enter`) when [`NavFocus::NavStatus`] is active (`Alt+A`/`Alt+D` delegate to [`GlobalNavControls`]
-/// for horizontal desktop region stepping).
+/// `Enter`) when [`NavFocus::NavStatus`] is active.
 #[derive(Clone, Copy, Debug)]
 pub struct StatusPillControls<C> {
     origin: C,
@@ -479,21 +945,25 @@ impl<C: DesktopControls> DesktopControls for StatusPillControls<C> {
         if focus != NavFocus::NavStatus {
             return self.origin.command(focus, event);
         }
-        match event {
-            InputEvent::KeyChar('a' | 'A') | InputEvent::ArrowLeft => {
-                Some(DesktopCommand::StepStatusPill(NavDirection::Left))
-            }
-            InputEvent::KeyChar('d' | 'D') | InputEvent::ArrowRight => {
-                Some(DesktopCommand::StepStatusPill(NavDirection::Right))
-            }
-            InputEvent::Enter => Some(DesktopCommand::ConfirmStatusPill),
-            _ => self.origin.command(focus, event),
+        let Some(stroke) = event.as_key() else {
+            return self.origin.command(focus, event);
+        };
+        if stroke.is_plain_ascii('a') || stroke.is_plain_code(KeyCode::ArrowLeft) {
+            return Some(DesktopCommand::StepStatusPill(NavDirection::Left));
         }
+        if stroke.is_plain_ascii('d') || stroke.is_plain_code(KeyCode::ArrowRight) {
+            return Some(DesktopCommand::StepStatusPill(NavDirection::Right));
+        }
+        if stroke.is_plain_code(KeyCode::Enter) {
+            return Some(DesktopCommand::ConfirmStatusPill);
+        }
+        self.origin.command(focus, event)
     }
 }
 
-/// [`DesktopControls`] decorator enforcing exclusive Trusted-Path focus lock while the centered
-/// Power modal is open: only `W`/`S`/arrows, `Enter`, and `Escape` are accepted.
+/// [`DesktopControls`] decorator enforcing exclusive Trusted-Path keyboard & click lock while the
+/// centered Power modal is open: only `W`/`S`/arrows, `Enter`, and `Escape` are accepted (pair
+/// with [`PowerModalPointerControls`] to allow direct clicks on modal options).
 #[derive(Clone, Copy, Debug)]
 pub struct PowerModalControls<C> {
     origin: C,
@@ -513,23 +983,62 @@ impl<C: DesktopControls> DesktopControls for PowerModalControls<C> {
         if !self.modal.is_open() {
             return self.origin.command(focus, event);
         }
-        match event {
-            InputEvent::KeyChar('w' | 'W') | InputEvent::ArrowUp => {
-                Some(DesktopCommand::StepPowerModal(VerticalDirection::Up))
-            }
-            InputEvent::KeyChar('s' | 'S') | InputEvent::ArrowDown => {
-                Some(DesktopCommand::StepPowerModal(VerticalDirection::Down))
-            }
-            InputEvent::Enter => Some(DesktopCommand::ConfirmPowerModal),
-            InputEvent::Escape => Some(DesktopCommand::DismissPowerModal),
-            _ => None,
+        let stroke = event.as_key()?;
+        if stroke.is_plain_ascii('w') || stroke.is_plain_code(KeyCode::ArrowUp) {
+            Some(DesktopCommand::StepPowerModal(VerticalDirection::Up))
+        } else if stroke.is_plain_ascii('s') || stroke.is_plain_code(KeyCode::ArrowDown) {
+            Some(DesktopCommand::StepPowerModal(VerticalDirection::Down))
+        } else if stroke.is_plain_code(KeyCode::Enter) {
+            Some(DesktopCommand::ConfirmPowerModal)
+        } else if stroke.is_plain_code(KeyCode::Escape) {
+            Some(DesktopCommand::DismissPowerModal)
+        } else {
+            None
         }
     }
 }
 
+/// [`DesktopControls`] decorator mapping [`InputEvent::PointerClick`] coordinates onto options
+/// inside an open Trusted-Path Power modal via [`DesktopLayoutMetrics`] (zero nullable fields;
+/// wrap around [`PowerModalControls`] so background clicks remain strictly locked).
+#[derive(Clone, Copy, Debug)]
+pub struct PowerModalPointerControls<C> {
+    origin: C,
+    modal: PowerModalState,
+    metrics: DesktopLayoutMetrics,
+}
+
+impl<C> PowerModalPointerControls<C> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: C, modal: PowerModalState, metrics: DesktopLayoutMetrics) -> Self {
+        Self {
+            origin,
+            modal,
+            metrics,
+        }
+    }
+}
+
+impl<C: DesktopControls> DesktopControls for PowerModalPointerControls<C> {
+    fn command(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
+        if self.modal.is_open() {
+            if let InputEvent::PointerClick { x, y } = event {
+                return self
+                    .metrics
+                    .power_modal_action_at(x, y)
+                    .map(DesktopCommand::SelectPowerAction);
+            }
+        }
+        self.origin.command(focus, event)
+    }
+}
+
 /// [`DesktopControls`] decorator handling the centered `Alt+?` shortcut reference popup:
-/// - When open (`popup_open == true`): locks focus so only `Escape` or `Alt+?` dismisses it.
-/// - When closed: maps `Alt+?` to [`DesktopCommand::OpenShortcutPopup`] from any mode.
+/// - When open (`popup_open == true`): locks BOTH keyboard and pointer focus so only `Escape` or
+///   `Alt+?` dismisses it.
+/// - When closed: maps `Alt+?` (layout-independently via [`KeyCap::matches_symbol`]) to
+///   [`DesktopCommand::OpenShortcutPopup`] from any mode.
 #[derive(Clone, Copy, Debug)]
 pub struct ShortcutPopupControls<C> {
     origin: C,
@@ -547,44 +1056,42 @@ impl<C> ShortcutPopupControls<C> {
 impl<C: DesktopControls> DesktopControls for ShortcutPopupControls<C> {
     fn command(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
         if self.popup_open {
-            return match event {
-                InputEvent::Escape | InputEvent::AltChar('?') => {
+            return match event.as_key() {
+                Some(stroke)
+                    if stroke.is_plain_code(KeyCode::Escape) || stroke.is_alt_symbol('?') =>
+                {
                     Some(DesktopCommand::DismissShortcutPopup)
                 }
                 _ => None,
             };
         }
-        match event {
-            InputEvent::AltChar('?') => Some(DesktopCommand::OpenShortcutPopup),
-            _ => self.origin.command(focus, event),
+        if event.as_key().is_some_and(|s| s.is_alt_symbol('?')) {
+            return Some(DesktopCommand::OpenShortcutPopup);
         }
+        self.origin.command(focus, event)
     }
 }
 
-/// [`DesktopControls`] decorator mapping [`InputEvent::PointerClick`] coordinates via
-/// [`DesktopLayoutMetrics`] onto status-pill actions (`⚙` Settings, `⏻` Power) and focus-locked
-/// Power modal options while delegating all other events to `origin`.
+/// [`DesktopControls`] decorator mapping non-modal [`InputEvent::PointerClick`] coordinates via
+/// [`DesktopLayoutMetrics`] onto desktop chrome triggers (`⚙` Settings, `⏻` Power, Intent Search)
+/// while delegating all other events to `origin`.
+///
+/// Must be wrapped inside [`PowerModalControls`] and [`ShortcutPopupControls`] so modal locks
+/// govern clicks without duplicating modal state here.
 #[derive(Clone, Copy, Debug)]
 pub struct PointerControls<C> {
     origin: C,
     metrics: DesktopLayoutMetrics,
-    modal: PowerModalState,
     intent_open: bool,
 }
 
 impl<C> PointerControls<C> {
     /// Code-free primary constructor.
     #[must_use]
-    pub const fn new(
-        origin: C,
-        metrics: DesktopLayoutMetrics,
-        modal: PowerModalState,
-        intent_open: bool,
-    ) -> Self {
+    pub const fn new(origin: C, metrics: DesktopLayoutMetrics, intent_open: bool) -> Self {
         Self {
             origin,
             metrics,
-            modal,
             intent_open,
         }
     }
@@ -595,12 +1102,6 @@ impl<C: DesktopControls> DesktopControls for PointerControls<C> {
         let InputEvent::PointerClick { x, y } = event else {
             return self.origin.command(focus, event);
         };
-        if self.modal.is_open() {
-            return self
-                .metrics
-                .power_modal_action_at(x, y)
-                .map(DesktopCommand::SelectPowerAction);
-        }
         match self.metrics.hit_region(x, y, self.intent_open) {
             HitRegion::SettingsButton => Some(DesktopCommand::OpenSettings),
             HitRegion::PowerButton => Some(DesktopCommand::OpenPowerModal),
@@ -634,17 +1135,23 @@ impl<C: DesktopControls> DesktopControls for ResizeControls<C> {
         {
             return self.origin.command(focus, event);
         }
-        let InputEvent::CtrlChar(ch) = event else {
+        let Some(stroke) = event.as_key() else {
             return self.origin.command(focus, event);
         };
         let step = APP_RESIZE_STEP_PERCENT;
-        match ch.to_ascii_lowercase() {
-            'a' => Some(DesktopCommand::ResizeFocused { dw: -step, dh: 0 }),
-            'd' => Some(DesktopCommand::ResizeFocused { dw: step, dh: 0 }),
-            'w' => Some(DesktopCommand::ResizeFocused { dw: 0, dh: -step }),
-            's' => Some(DesktopCommand::ResizeFocused { dw: 0, dh: step }),
-            _ => self.origin.command(focus, event),
+        if stroke.is_ctrl_symbol('a') {
+            return Some(DesktopCommand::ResizeFocused { dw: -step, dh: 0 });
         }
+        if stroke.is_ctrl_symbol('d') {
+            return Some(DesktopCommand::ResizeFocused { dw: step, dh: 0 });
+        }
+        if stroke.is_ctrl_symbol('w') {
+            return Some(DesktopCommand::ResizeFocused { dw: 0, dh: -step });
+        }
+        if stroke.is_ctrl_symbol('s') {
+            return Some(DesktopCommand::ResizeFocused { dw: 0, dh: step });
+        }
+        self.origin.command(focus, event)
     }
 }
 

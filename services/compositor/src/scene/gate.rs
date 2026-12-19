@@ -5,7 +5,9 @@
 //! a calm top-left `⏻ POWER` corner trigger and popover menu — matching the desktop Status Pill
 //! corner for consistent muscle memory without cluttering the login card.
 
-use crate::scene::{ClampedListNav, CyclicListNav, InputEvent, VerticalDirection, VerticalStep};
+use crate::scene::{
+    ClampedListNav, CyclicListNav, InputEvent, KeyCode, VerticalDirection, VerticalStep,
+};
 use crate::surface::Rect;
 use crate::theme::DesktopTheme;
 
@@ -533,19 +535,23 @@ impl<C> GateRegionControls<C> {
 
 impl<C: GateControls> GateControls for GateRegionControls<C> {
     fn command(&self, focus: GateFocus, event: InputEvent) -> Option<RealmGateCommand> {
-        match event {
-            InputEvent::Tab => Some(RealmGateCommand::CycleFocus),
-            InputEvent::AltChar(ch) if matches!(ch.to_ascii_lowercase(), 'a' | 'd') => {
-                Some(RealmGateCommand::ToggleRegion)
+        if let Some(stroke) = event.as_key() {
+            if stroke.is_plain_code(KeyCode::Tab) {
+                return Some(RealmGateCommand::CycleFocus);
             }
-            InputEvent::AltChar(_) => None,
-            _ => self.origin.command(focus, event),
+            if stroke.is_alt_symbol('a') || stroke.is_alt_symbol('d') {
+                return Some(RealmGateCommand::ToggleRegion);
+            }
+            if stroke.modifiers().is_alt_shortcut() {
+                return None;
+            }
         }
+        self.origin.command(focus, event)
     }
 }
 
-/// [`GateControls`] decorator decoding password input (`KeyChar`, `Backspace`, `Enter`, `Escape`)
-/// when [`GateFocus::Passphrase`] is active.
+/// [`GateControls`] decorator decoding password input (printable characters, `Backspace`, `Enter`,
+/// `Escape`) when [`GateFocus::Passphrase`] is active.
 #[derive(Clone, Copy, Debug)]
 pub struct GatePassphraseControls<C> {
     origin: C,
@@ -564,15 +570,24 @@ impl<C: GateControls> GateControls for GatePassphraseControls<C> {
         if focus != GateFocus::Passphrase {
             return self.origin.command(focus, event);
         }
-        match event {
-            InputEvent::KeyChar(ch) if ch.is_ascii_graphic() || ch == ' ' => {
-                Some(RealmGateCommand::TypeChar(ch))
+        let Some(stroke) = event.as_key() else {
+            return self.origin.command(focus, event);
+        };
+        if stroke.modifiers().is_plain() {
+            if let Some(ch) = stroke.text().filter(|c| c.is_ascii_graphic() || *c == ' ') {
+                return Some(RealmGateCommand::TypeChar(ch));
             }
-            InputEvent::Backspace => Some(RealmGateCommand::Backspace),
-            InputEvent::Enter => Some(RealmGateCommand::Submit),
-            InputEvent::Escape => Some(RealmGateCommand::Clear),
-            _ => self.origin.command(focus, event),
         }
+        if stroke.is_plain_code(KeyCode::Backspace) {
+            return Some(RealmGateCommand::Backspace);
+        }
+        if stroke.is_plain_code(KeyCode::Enter) {
+            return Some(RealmGateCommand::Submit);
+        }
+        if stroke.is_plain_code(KeyCode::Escape) {
+            return Some(RealmGateCommand::Clear);
+        }
+        self.origin.command(focus, event)
     }
 }
 
@@ -593,14 +608,21 @@ impl<C> GateTriggerControls<C> {
 
 impl<C: GateControls> GateControls for GateTriggerControls<C> {
     fn command(&self, focus: GateFocus, event: InputEvent) -> Option<RealmGateCommand> {
-        match (focus, event) {
-            (GateFocus::SignIn, InputEvent::Enter) => Some(RealmGateCommand::Submit),
-            (GateFocus::PowerTrigger, InputEvent::Enter) => Some(RealmGateCommand::OpenPowerMenu),
-            (GateFocus::SignIn | GateFocus::PowerTrigger, InputEvent::Escape) => {
-                Some(RealmGateCommand::FocusPassphrase)
+        if let Some(stroke) = event.as_key() {
+            if stroke.is_plain_code(KeyCode::Enter) {
+                return match focus {
+                    GateFocus::SignIn => Some(RealmGateCommand::Submit),
+                    GateFocus::PowerTrigger => Some(RealmGateCommand::OpenPowerMenu),
+                    GateFocus::Passphrase => self.origin.command(focus, event),
+                };
             }
-            _ => self.origin.command(focus, event),
+            if stroke.is_plain_code(KeyCode::Escape)
+                && matches!(focus, GateFocus::SignIn | GateFocus::PowerTrigger)
+            {
+                return Some(RealmGateCommand::FocusPassphrase);
+            }
         }
+        self.origin.command(focus, event)
     }
 }
 
@@ -660,16 +682,17 @@ impl<C: GateControls> GateControls for GatePowerMenuControls<C> {
         if !self.menu.is_open() {
             return self.origin.command(focus, event);
         }
-        match event {
-            InputEvent::KeyChar('w' | 'W') | InputEvent::ArrowUp => {
-                Some(RealmGateCommand::StepPowerMenu(VerticalDirection::Up))
-            }
-            InputEvent::KeyChar('s' | 'S') | InputEvent::ArrowDown => {
-                Some(RealmGateCommand::StepPowerMenu(VerticalDirection::Down))
-            }
-            InputEvent::Enter => Some(RealmGateCommand::ConfirmPowerMenu),
-            InputEvent::Escape => Some(RealmGateCommand::DismissPowerMenu),
-            _ => None,
+        let stroke = event.as_key()?;
+        if stroke.is_plain_ascii('w') || stroke.is_plain_code(KeyCode::ArrowUp) {
+            Some(RealmGateCommand::StepPowerMenu(VerticalDirection::Up))
+        } else if stroke.is_plain_ascii('s') || stroke.is_plain_code(KeyCode::ArrowDown) {
+            Some(RealmGateCommand::StepPowerMenu(VerticalDirection::Down))
+        } else if stroke.is_plain_code(KeyCode::Enter) {
+            Some(RealmGateCommand::ConfirmPowerMenu)
+        } else if stroke.is_plain_code(KeyCode::Escape) {
+            Some(RealmGateCommand::DismissPowerMenu)
+        } else {
+            None
         }
     }
 }
@@ -733,33 +756,33 @@ mod tests {
         );
 
         assert_eq!(
-            closed.command(GateFocus::Passphrase, InputEvent::KeyChar('p')),
+            closed.command(GateFocus::Passphrase, InputEvent::typed('p')),
             Some(RealmGateCommand::TypeChar('p'))
         );
         assert_eq!(
-            closed.command(GateFocus::SignIn, InputEvent::Enter),
+            closed.command(GateFocus::SignIn, InputEvent::plain(KeyCode::Enter)),
             Some(RealmGateCommand::Submit)
         );
         assert_eq!(
-            closed.command(GateFocus::PowerTrigger, InputEvent::Enter),
+            closed.command(GateFocus::PowerTrigger, InputEvent::plain(KeyCode::Enter)),
             Some(RealmGateCommand::OpenPowerMenu)
         );
         // OS-wide Alt+A / Alt+D switches between Sign-In card and top-left POWER pill.
         assert_eq!(
-            closed.command(GateFocus::Passphrase, InputEvent::AltChar('a')),
+            closed.command(GateFocus::Passphrase, InputEvent::alt('a')),
             Some(RealmGateCommand::ToggleRegion)
         );
         assert_eq!(
-            closed.command(GateFocus::PowerTrigger, InputEvent::AltChar('d')),
+            closed.command(GateFocus::PowerTrigger, InputEvent::alt('d')),
             Some(RealmGateCommand::ToggleRegion)
         );
         // Desktop-only shortcuts never leak through.
         assert_eq!(
-            closed.command(GateFocus::Passphrase, InputEvent::CapsLockToggle),
+            closed.command(GateFocus::Passphrase, InputEvent::alt('?')),
             None
         );
         assert_eq!(
-            closed.command(GateFocus::Passphrase, InputEvent::CtrlChar('d')),
+            closed.command(GateFocus::Passphrase, InputEvent::ctrl('d')),
             None
         );
 
@@ -768,10 +791,7 @@ mod tests {
         assert_eq!(
             closed.command(
                 GateFocus::Passphrase,
-                InputEvent::PointerClick {
-                    x: signin.x() + 6,
-                    y: signin.y() + 6,
-                },
+                InputEvent::click(signin.x() + 6, signin.y() + 6),
             ),
             Some(RealmGateCommand::Submit)
         );
@@ -779,10 +799,7 @@ mod tests {
         assert_eq!(
             closed.command(
                 GateFocus::Passphrase,
-                InputEvent::PointerClick {
-                    x: power.x() + 6,
-                    y: power.y() + 6,
-                },
+                InputEvent::click(power.x() + 6, power.y() + 6),
             ),
             Some(RealmGateCommand::OpenPowerMenu)
         );
@@ -794,25 +811,22 @@ mod tests {
             GatePowerMenuState::open(),
         );
         assert_eq!(
-            open.command(GateFocus::PowerTrigger, InputEvent::KeyChar('s')),
+            open.command(GateFocus::PowerTrigger, InputEvent::typed('s')),
             Some(RealmGateCommand::StepPowerMenu(VerticalDirection::Down))
         );
         assert_eq!(
-            open.command(GateFocus::PowerTrigger, InputEvent::Enter),
+            open.command(GateFocus::PowerTrigger, InputEvent::plain(KeyCode::Enter)),
             Some(RealmGateCommand::ConfirmPowerMenu)
         );
         assert_eq!(
-            open.command(GateFocus::PowerTrigger, InputEvent::Escape),
+            open.command(GateFocus::PowerTrigger, InputEvent::plain(KeyCode::Escape)),
             Some(RealmGateCommand::DismissPowerMenu)
         );
         let shutdown_row = geom.power_option_rect(1).expect("shutdown row");
         assert_eq!(
             open.command(
                 GateFocus::PowerTrigger,
-                InputEvent::PointerClick {
-                    x: shutdown_row.x() + 4,
-                    y: shutdown_row.y() + 4,
-                },
+                InputEvent::click(shutdown_row.x() + 4, shutdown_row.y() + 4),
             ),
             Some(RealmGateCommand::SelectPowerOption(
                 GatePowerOption::ShutDown
@@ -820,10 +834,7 @@ mod tests {
         );
         // Clicking outside dismisses the open Power menu.
         assert_eq!(
-            open.command(
-                GateFocus::PowerTrigger,
-                InputEvent::PointerClick { x: 600, y: 400 },
-            ),
+            open.command(GateFocus::PowerTrigger, InputEvent::click(600, 400)),
             Some(RealmGateCommand::DismissPowerMenu)
         );
     }

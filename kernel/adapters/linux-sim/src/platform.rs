@@ -4891,9 +4891,9 @@ mod tests {
     fn linux_sim_i18n_live_language_switch_end_to_end() {
         use badger_abi::{CapSlot, FrozenPage, LanguageTag, TaskStatus};
         use badger_compositor::{
-            Chrome, DesktopCompositor, DesktopScene, DesktopStrings, InputEvent, IntentOverlay,
-            NavFocus, PixelChecksum, SearchVisibility, ShortcutPopupState, SliceFramebuffer,
-            StatusTelemetry, ThemeMode,
+            Chrome, DesktopCompositor, DesktopScene, DesktopStrings, IntentOverlay, NavFocus,
+            PixelChecksum, SearchVisibility, ShortcutPopupState, SliceFramebuffer, StatusTelemetry,
+            ThemeMode,
         };
         use badger_intent::{
             AppCommandLookup, IntentKind, IntentLookup, Intents, ResolvedAction,
@@ -4975,7 +4975,16 @@ mod tests {
             ResolvedAction::BuiltIn(IntentKind::WebSearch)
         );
         assert_eq!(editor.shortcut_sheet().title(), "TEXT · WRITE");
-        assert_eq!(input.poll_event(), Ok(Some(InputEvent::KeyChar('y'))));
+        assert_eq!(
+            input
+                .poll_event()
+                .unwrap()
+                .unwrap()
+                .as_key()
+                .unwrap()
+                .text(),
+            Some('y')
+        );
         let en_hash = render_checksum(
             settings.snapshot().locale(),
             engine.resolve(""),
@@ -5018,9 +5027,36 @@ mod tests {
             ResolvedAction::BuiltIn(IntentKind::WebSearch)
         );
         assert_eq!(editor.shortcut_sheet().title(), "TEXT · SCHREIBEN");
-        assert_eq!(input.poll_event(), Ok(Some(InputEvent::KeyChar('z'))));
-        assert_eq!(input.poll_event(), Ok(Some(InputEvent::KeyChar('ä'))));
-        assert_eq!(input.poll_event(), Ok(Some(InputEvent::KeyChar('@'))));
+        assert_eq!(
+            input
+                .poll_event()
+                .unwrap()
+                .unwrap()
+                .as_key()
+                .unwrap()
+                .text(),
+            Some('z')
+        );
+        assert_eq!(
+            input
+                .poll_event()
+                .unwrap()
+                .unwrap()
+                .as_key()
+                .unwrap()
+                .text(),
+            Some('ä')
+        );
+        assert_eq!(
+            input
+                .poll_event()
+                .unwrap()
+                .unwrap()
+                .as_key()
+                .unwrap()
+                .text(),
+            Some('@')
+        );
         let de_hash = render_checksum(de_lang, engine.resolve(""), editor.shortcut_sheet());
         assert_ne!(
             en_hash, de_hash,
@@ -5047,7 +5083,16 @@ mod tests {
             ResolvedAction::BuiltIn(IntentKind::WebSearch)
         );
         assert_eq!(editor.shortcut_sheet().title(), "TEXT · WRITE");
-        assert_eq!(input.poll_event(), Ok(Some(InputEvent::KeyChar('y'))));
+        assert_eq!(
+            input
+                .poll_event()
+                .unwrap()
+                .unwrap()
+                .as_key()
+                .unwrap()
+                .text(),
+            Some('y')
+        );
         let restored_en_hash =
             render_checksum(en_lang, engine.resolve(""), editor.shortcut_sheet());
         assert_eq!(
