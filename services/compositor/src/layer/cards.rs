@@ -6,9 +6,7 @@ use badger_abi::TaskStatus;
 use badger_workspace::{SplitSlot, TaskEntry, WorkspaceLayout};
 
 use super::RenderLayer;
-use crate::font::{
-    BitmapFont, FilledDisc, ProgressDots, RoundedBox, RoundedOutline, GLYPH_ADVANCE, GLYPH_HEIGHT,
-};
+use crate::font::{FilledDisc, Font, ProgressDots, RoundedBox, RoundedOutline, TextRun};
 use crate::scene::{DesktopLayoutMetrics, DesktopScene, NavFocus, RESIZE_GRIP_SIZE};
 use crate::surface::{ClippedFramebuffer, Color, Drawable, Framebuffer, Rect};
 use crate::theme::DesktopTheme;
@@ -194,29 +192,26 @@ impl<D: Drawable> Drawable for TaskCardBody<'_, D> {
             self.theme.border_soft,
         );
 
-        let font = BitmapFont::new();
-        let scale = self.theme.text_scale.glyph_scale();
+        let font = self.theme.body_font();
         let title_y = self
             .rect
             .y()
-            .saturating_add(header_h.saturating_sub(7 * scale) / 2);
-        font.draw_text(
+            .saturating_add(header_h.saturating_sub(font.line_height()) / 2);
+        font.paint_text(
             &mut clipped,
             self.rect.x().saturating_add(12),
             title_y,
             self.task.title(),
             self.theme.text,
-            scale,
         );
 
         if !self.task.detail().is_empty() && self.rect.height() > header_h.saturating_add(24) {
-            font.draw_text(
+            font.paint_text(
                 &mut clipped,
                 self.rect.x().saturating_add(12),
                 header.bottom().saturating_add(14),
                 self.task.detail(),
                 self.theme.text_soft,
-                scale,
             );
         }
 
@@ -490,24 +485,22 @@ impl Drawable for StatusBarStrip<'_> {
     fn draw<F: Framebuffer>(&self, fb: &mut F) {
         let mut clipped = ClippedFramebuffer::new(fb, self.rect);
         clipped.fill_rect(self.rect, self.theme.card_chrome_bg);
-        let scale = self.theme.text_scale.glyph_scale();
-        let text_h = crate::font::GLYPH_HEIGHT.saturating_mul(scale);
+        let font = self.theme.body_font();
         let text_y = self
             .rect
             .y()
-            .saturating_add(self.rect.height().saturating_sub(text_h) / 2);
+            .saturating_add(self.rect.height().saturating_sub(font.line_height()) / 2);
         let ink = if self.text.starts_with("! ") {
             self.theme.accent
         } else {
             self.theme.text_muted
         };
-        BitmapFont::new().draw_text(
+        font.paint_text(
             &mut clipped,
             self.rect.x().saturating_add(UI_BODY_PADDING),
             text_y,
             self.text,
             ink,
-            scale,
         );
     }
 }
@@ -538,14 +531,13 @@ impl Drawable for CardHeaderMeta<'_> {
         if self.meta.is_empty() {
             return;
         }
-        let font = BitmapFont::new();
-        let scale = self.theme.text_scale.glyph_scale();
-        let meta_w = font.measure_width(self.meta, scale);
+        let font = self.theme.body_font();
+        let meta_w = font.measure_width(self.meta);
         let title_end = self
             .header
             .x()
             .saturating_add(12)
-            .saturating_add(font.measure_width(self.title, scale))
+            .saturating_add(font.measure_width(self.title))
             .saturating_add(12);
         let right_edge = self.header.right().saturating_sub(12);
         if right_edge <= title_end || right_edge - title_end < meta_w {
@@ -555,59 +547,51 @@ impl Drawable for CardHeaderMeta<'_> {
         let text_y = self
             .header
             .y()
-            .saturating_add(self.header.height().saturating_sub(GLYPH_HEIGHT * scale) / 2);
+            .saturating_add(self.header.height().saturating_sub(font.line_height()) / 2);
         let mut clipped = ClippedFramebuffer::new(fb, self.header);
-        font.draw_text(
+        font.paint_text(
             &mut clipped,
             meta_x,
             text_y,
             self.meta,
             self.theme.text_muted,
-            scale,
         );
     }
 }
 
 /// Immutable [`Drawable`] painting soft-wrapped text inside `rect` using the shared [`SoftWrap`]
-/// rules of [`SoftWrappedLayout`].
+/// rules of [`SoftWrappedLayout`] and an injected [`Font`].
 #[derive(Clone, Copy)]
-struct WrappedTextPainter<'a> {
+struct WrappedTextPainter<'a, T> {
     rect: Rect,
     text: &'a str,
     ink: Color,
-    scale: u32,
+    font: T,
 }
 
-impl<'a> WrappedTextPainter<'a> {
-    const fn new(rect: Rect, text: &'a str, ink: Color, scale: u32) -> Self {
+impl<'a, T> WrappedTextPainter<'a, T> {
+    const fn new(rect: Rect, text: &'a str, ink: Color, font: T) -> Self {
         Self {
             rect,
             text,
             ink,
-            scale,
+            font,
         }
     }
 }
 
-impl Drawable for WrappedTextPainter<'_> {
+impl<T: Font + Copy> Drawable for WrappedTextPainter<'_, T> {
     fn draw<F: Framebuffer>(&self, fb: &mut F) {
-        let font = BitmapFont::new();
-        let row_step = GLYPH_HEIGHT.saturating_mul(self.scale).saturating_add(4);
+        let row_step = self.font.line_height().saturating_add(4);
         let mut clipped = ClippedFramebuffer::new(fb, self.rect);
-        for slice in SoftWrap::for_width(self.text, self.rect.width(), self.scale).lines() {
+        for slice in SoftWrap::for_font(self.text, self.rect.width(), self.font).lines() {
             let y = self
                 .rect
                 .y()
                 .saturating_add(2)
                 .saturating_add((slice.row_index() as u32).saturating_mul(row_step));
-            font.draw_text(
-                &mut clipped,
-                self.rect.x(),
-                y,
-                slice.text(),
-                self.ink,
-                self.scale,
-            );
+            self.font
+                .paint_text(&mut clipped, self.rect.x(), y, slice.text(), self.ink);
         }
     }
 }
@@ -640,21 +624,23 @@ impl LineCursor {
     }
 }
 
-/// Immutable [`Drawable`] painting a `2px` vertical accent caret bar without displacing glyphs.
+/// Immutable [`Drawable`] painting a crisp vertical accent caret bar without displacing glyphs.
 #[derive(Clone, Copy)]
 struct CaretBar {
     row: Rect,
-    col: u32,
-    scale: u32,
+    offset_x: u32,
+    width: u32,
+    height: u32,
     color: Color,
 }
 
 impl CaretBar {
-    const fn new(row: Rect, col: u32, scale: u32, color: Color) -> Self {
+    const fn new(row: Rect, offset_x: u32, width: u32, height: u32, color: Color) -> Self {
         Self {
             row,
-            col,
-            scale,
+            offset_x,
+            width,
+            height,
             color,
         }
     }
@@ -662,66 +648,63 @@ impl CaretBar {
 
 impl Drawable for CaretBar {
     fn draw<F: Framebuffer>(&self, fb: &mut F) {
-        let adv = GLYPH_ADVANCE.saturating_mul(self.scale);
-        let glyph_h = GLYPH_HEIGHT.saturating_mul(self.scale);
-        let raw_x = self.row.x().saturating_add(self.col.saturating_mul(adv));
+        let raw_x = self.row.x().saturating_add(self.offset_x);
         let caret_x = raw_x.saturating_sub(1).max(self.row.x());
-        let caret_w = 2_u32.saturating_mul(self.scale).min(adv);
         let caret_rect = Rect::new(
             caret_x,
             self.row.y().saturating_add(1),
-            caret_w,
-            glyph_h.saturating_add(2),
+            self.width,
+            self.height.saturating_add(2),
         )
         .intersect(self.row);
         fb.fill_rect(caret_rect, self.color);
     }
 }
 
-/// Immutable [`Drawable`] painting a solid accent block cursor cell with an inverted glyph.
+/// Immutable [`Drawable`] painting a solid accent block cursor cell with an inverted glyph
+/// through an injected [`Font`].
 #[derive(Clone, Copy)]
-struct BlockCursorCell {
+struct BlockCursorCell<T> {
     row: Rect,
-    col: u32,
+    offset_x: u32,
     glyph: Option<char>,
-    scale: u32,
+    font: T,
     theme: DesktopTheme,
 }
 
-impl BlockCursorCell {
+impl<T> BlockCursorCell<T> {
     const fn new(
         row: Rect,
-        col: u32,
+        offset_x: u32,
         glyph: Option<char>,
-        scale: u32,
+        font: T,
         theme: DesktopTheme,
     ) -> Self {
         Self {
             row,
-            col,
+            offset_x,
             glyph,
-            scale,
+            font,
             theme,
         }
     }
 }
 
-impl Drawable for BlockCursorCell {
+impl<T: Font> Drawable for BlockCursorCell<T> {
     fn draw<F: Framebuffer>(&self, fb: &mut F) {
-        let adv = GLYPH_ADVANCE.saturating_mul(self.scale);
-        let x = self.row.x().saturating_add(self.col.saturating_mul(adv));
+        let adv = self.font.char_advance(self.glyph.unwrap_or(' '));
+        let x = self.row.x().saturating_add(self.offset_x);
         let cell = Rect::new(x, self.row.y(), adv, self.row.height()).intersect(self.row);
         fb.fill_rect(cell, self.theme.accent);
         if let Some(ch) = self.glyph {
             let mut buf = [0u8; 4];
             let ch_str = ch.encode_utf8(&mut buf);
-            BitmapFont::new().draw_text(
+            self.font.paint_text(
                 fb,
                 x,
                 self.row.y().saturating_add(2),
                 ch_str,
                 self.theme.card_bg,
-                self.scale,
             );
         }
     }
@@ -731,25 +714,17 @@ impl Drawable for BlockCursorCell {
 #[derive(Clone, Copy)]
 struct SelectionHighlight {
     row: Rect,
-    start_col: u32,
-    len_cols: u32,
-    scale: u32,
+    offset_x: u32,
+    span_w: u32,
     theme: DesktopTheme,
 }
 
 impl SelectionHighlight {
-    const fn new(
-        row: Rect,
-        start_col: u32,
-        len_cols: u32,
-        scale: u32,
-        theme: DesktopTheme,
-    ) -> Self {
+    const fn new(row: Rect, offset_x: u32, span_w: u32, theme: DesktopTheme) -> Self {
         Self {
             row,
-            start_col,
-            len_cols,
-            scale,
+            offset_x,
+            span_w,
             theme,
         }
     }
@@ -757,13 +732,9 @@ impl SelectionHighlight {
 
 impl Drawable for SelectionHighlight {
     fn draw<F: Framebuffer>(&self, fb: &mut F) {
-        let adv = GLYPH_ADVANCE.saturating_mul(self.scale);
-        let x = self
-            .row
-            .x()
-            .saturating_add(self.start_col.saturating_mul(adv));
-        let w = self.len_cols.saturating_mul(adv);
-        let sel_rect = Rect::new(x, self.row.y(), w, self.row.height()).intersect(self.row);
+        let x = self.row.x().saturating_add(self.offset_x);
+        let sel_rect =
+            Rect::new(x, self.row.y(), self.span_w, self.row.height()).intersect(self.row);
         fb.fill_rect(sel_rect, self.theme.accent_soft);
         if sel_rect.height() >= 2 {
             let underline = Rect::new(
@@ -808,18 +779,19 @@ impl<'a> EditableLinePainter<'a> {
 
 impl Drawable for EditableLinePainter<'_> {
     fn draw<F: Framebuffer>(&self, fb: &mut F) {
-        let font = BitmapFont::new();
-        let (line_scale, ink) = match self.style {
-            TextLineStyle::Heading => (self.theme.text_scale.heading_scale(), self.theme.text),
-            TextLineStyle::List => (self.theme.text_scale.glyph_scale(), self.theme.text_muted),
-            TextLineStyle::Body => (self.theme.text_scale.glyph_scale(), self.theme.text_soft),
+        let (font, ink) = match self.style {
+            TextLineStyle::Heading => (self.theme.heading_font(), self.theme.text),
+            TextLineStyle::List => (self.theme.body_font(), self.theme.text_muted),
+            TextLineStyle::Body => (self.theme.body_font(), self.theme.text_soft),
         };
-        let row_step = GLYPH_HEIGHT.saturating_mul(line_scale).saturating_add(4);
+        let line_h = font.line_height();
+        let row_step = line_h.saturating_add(4);
+        let caret_w = (font.char_advance(' ') / 3).max(2);
 
         fb.fill_rect(self.rect, self.theme.card_subtle_bg);
         let mut clipped = ClippedFramebuffer::new(fb, self.rect);
 
-        for slice in SoftWrap::for_width(self.text, self.rect.width(), line_scale).lines() {
+        for slice in SoftWrap::for_font(self.text, self.rect.width(), font).lines() {
             let row_top = self
                 .rect
                 .y()
@@ -827,44 +799,38 @@ impl Drawable for EditableLinePainter<'_> {
             let row_rect =
                 Rect::new(self.rect.x(), row_top, self.rect.width(), row_step).intersect(self.rect);
             let text_y = row_top.saturating_add(2);
+            let run = TextRun::new(slice.text(), font);
 
             if self.cursor.is_span() {
                 let inter_start = self.cursor.start.max(slice.char_start());
                 let inter_end = self.cursor.end.min(slice.char_end());
                 if inter_start < inter_end {
-                    SelectionHighlight::new(
-                        row_rect,
-                        inter_start.saturating_sub(slice.char_start()) as u32,
-                        inter_end.saturating_sub(inter_start) as u32,
-                        line_scale,
-                        self.theme,
-                    )
-                    .draw(&mut clipped);
+                    let local_start = inter_start.saturating_sub(slice.char_start());
+                    let local_len = inter_end.saturating_sub(inter_start);
+                    let start_x = run.advance_range(0, local_start);
+                    let span_w = run.advance_range(local_start, local_len);
+                    SelectionHighlight::new(row_rect, start_x, span_w, self.theme)
+                        .draw(&mut clipped);
                 }
             }
 
-            font.draw_text(
-                &mut clipped,
-                self.rect.x(),
-                text_y,
-                slice.text(),
-                ink,
-                line_scale,
-            );
+            font.paint_text(&mut clipped, self.rect.x(), text_y, slice.text(), ink);
 
             if self.cursor.is_block() && slice.owns_caret(self.cursor.start) {
                 let local_col = self.cursor.start.saturating_sub(slice.char_start());
+                let offset_x = run.advance_range(0, local_col);
                 BlockCursorCell::new(
                     row_rect,
-                    local_col as u32,
+                    offset_x,
                     slice.text().chars().nth(local_col),
-                    line_scale,
+                    font,
                     self.theme,
                 )
                 .draw(&mut clipped);
             } else if self.cursor.is_caret() && slice.owns_caret(self.cursor.start) {
-                let local_col = self.cursor.start.saturating_sub(slice.char_start()) as u32;
-                CaretBar::new(row_rect, local_col, line_scale, self.theme.accent)
+                let local_col = self.cursor.start.saturating_sub(slice.char_start());
+                let offset_x = run.advance_range(0, local_col);
+                CaretBar::new(row_rect, offset_x, caret_w, line_h, self.theme.accent)
                     .draw(&mut clipped);
             }
         }
@@ -903,8 +869,9 @@ impl<D: Drawable> Drawable for TopRuled<D> {
 
 impl Drawable for UiTreeCanvas<'_> {
     fn draw<F: Framebuffer>(&self, fb: &mut F) {
-        let scale = self.theme.text_scale.glyph_scale();
-        let head_scale = self.theme.text_scale.heading_scale();
+        let body_font = self.theme.body_font();
+        let heading_font = self.theme.heading_font();
+        let chrome_font = self.theme.chrome_font();
         let base_layout = UiLayout::with_scale(self.tree, self.body, self.theme.text_scale);
         let wrapped_layout =
             SoftWrappedLayout::new(base_layout, self.tree, self.body, self.theme.text_scale);
@@ -919,7 +886,6 @@ impl Drawable for UiTreeCanvas<'_> {
             let div_h = self.body.height().saturating_sub(UI_BODY_PADDING * 2);
             fb.fill_rect(Rect::new(div_x, div_y, 1, div_h), self.theme.border_soft);
         }
-        let font = BitmapFont::new();
         let mut saw_status_bar = false;
         for (i, element) in self.tree.elements().enumerate() {
             let Some(r) = rects.get(i) else {
@@ -935,7 +901,8 @@ impl Drawable for UiTreeCanvas<'_> {
                 .map(|p| p.node());
             match element.node() {
                 UiNode::Heading(text) => {
-                    WrappedTextPainter::new(r, text.as_str(), self.theme.text, head_scale).draw(fb);
+                    WrappedTextPainter::new(r, text.as_str(), self.theme.text, heading_font)
+                        .draw(fb);
                 }
                 UiNode::Text(text) => match parent {
                     Some(UiNode::Table { columns }) => {
@@ -948,17 +915,16 @@ impl Drawable for UiTreeCanvas<'_> {
                             self.theme.border_soft,
                         );
                         let mut cell = ClippedFramebuffer::new(&mut *fb, r);
-                        font.draw_text(
+                        body_font.paint_text(
                             &mut cell,
                             r.x().saturating_add(4),
-                            r.y().saturating_add(5),
+                            r.y().saturating_add(4),
                             text.as_str(),
                             if header_row {
                                 self.theme.text
                             } else {
                                 self.theme.text_soft
                             },
-                            scale,
                         );
                     }
                     Some(UiNode::List(_)) => {
@@ -979,12 +945,12 @@ impl Drawable for UiTreeCanvas<'_> {
                             text_rect,
                             text.as_str(),
                             self.theme.text_soft,
-                            scale,
+                            body_font,
                         )
                         .draw(fb);
                     }
                     _ => {
-                        WrappedTextPainter::new(r, text.as_str(), self.theme.text_soft, scale)
+                        WrappedTextPainter::new(r, text.as_str(), self.theme.text_soft, body_font)
                             .draw(fb);
                     }
                 },
@@ -1011,34 +977,38 @@ impl Drawable for UiTreeCanvas<'_> {
                         };
                         RoundedBox::new(r, 6, fill).draw(fb);
                         RoundedOutline::new(r, 6, outline).draw(fb);
-                        let tw = font.measure_width(text, scale);
-                        let th = crate::font::GLYPH_HEIGHT.saturating_mul(scale);
+                        let tw = body_font.measure_width(text);
+                        let th = body_font.line_height();
                         let tx = r.x().saturating_add(r.width().saturating_sub(tw) / 2);
                         let ty = r.y().saturating_add(r.height().saturating_sub(th) / 2);
-                        font.draw_text(fb, tx, ty, text, fg, scale);
+                        body_font.paint_text(fb, tx, ty, text, fg);
                     }
                     _ => {
                         RoundedBox::new(r, 6, self.theme.accent_soft).draw(fb);
-                        font.draw_text(
+                        let ty = r
+                            .y()
+                            .saturating_add(r.height().saturating_sub(body_font.line_height()) / 2);
+                        body_font.paint_text(
                             fb,
                             r.x().saturating_add(8),
-                            r.y().saturating_add(7),
+                            ty,
                             label.as_str(),
                             self.theme.accent,
-                            scale,
                         );
                     }
                 },
                 UiNode::Input { placeholder, .. } => {
                     RoundedBox::new(r, 6, self.theme.card_subtle_bg).draw(fb);
                     RoundedOutline::new(r, 6, self.theme.border_soft).draw(fb);
-                    font.draw_text(
+                    let ty = r
+                        .y()
+                        .saturating_add(r.height().saturating_sub(body_font.line_height()) / 2);
+                    body_font.paint_text(
                         fb,
                         r.x().saturating_add(8),
-                        r.y().saturating_add(8),
+                        ty,
                         placeholder.as_str(),
                         self.theme.text_muted,
-                        scale,
                     );
                 }
                 UiNode::Progress { done, total } => {
@@ -1053,7 +1023,7 @@ impl Drawable for UiTreeCanvas<'_> {
                     .draw(fb);
                 }
                 UiNode::List(label) => {
-                    WrappedTextPainter::new(r, label.as_str(), self.theme.text_muted, scale)
+                    WrappedTextPainter::new(r, label.as_str(), self.theme.text_muted, body_font)
                         .draw(fb);
                 }
                 UiNode::Table { .. } => {
@@ -1076,13 +1046,12 @@ impl Drawable for UiTreeCanvas<'_> {
                         }
                         None => {
                             region.fill_rect(r, self.theme.card_subtle_bg);
-                            font.draw_text(
+                            chrome_font.paint_text(
                                 &mut region,
                                 r.x().saturating_add(6),
                                 r.y().saturating_add(6),
                                 "MEDIA",
                                 self.theme.text_muted,
-                                1,
                             );
                         }
                     }
@@ -1143,23 +1112,21 @@ impl Drawable for UiRejectionNotice {
         .intersect(self.body);
         RoundedBox::new(notice, 8, self.theme.err_bg).draw(fb);
         RoundedOutline::new(notice, 8, self.theme.err_border).draw(fb);
-        let font = BitmapFont::new();
+        let font = self.theme.chrome_font();
         let mut inner = ClippedFramebuffer::new(fb, notice.inset(2));
-        font.draw_text(
+        font.paint_text(
             &mut inner,
             notice.x().saturating_add(10),
             notice.y().saturating_add(9),
             "UI REJECTED BY COMPOSITOR",
             self.theme.err,
-            1,
         );
-        font.draw_text(
+        font.paint_text(
             &mut inner,
             notice.x().saturating_add(10),
             notice.y().saturating_add(23),
             self.fault.label(),
             self.theme.text_soft,
-            1,
         );
     }
 }
@@ -1308,7 +1275,7 @@ mod tests {
         assert!(inverted_px > 5);
         assert!(accent_cell_px > 20);
 
-        // Soft-wrapped EditableLine paints caret on the 2nd wrapped visual row (y >= 11).
+        // Soft-wrapped EditableLine paints caret on the 2nd wrapped visual row (y >= 13).
         let narrow = Rect::new(0, 0, 72, 30); // 72 / 6 = 12 chars per row
         let mut fb_wrap = FakeFramebuffer::<{ 72 * 30 }>::new(72, 30).unwrap();
         fb_wrap.fill_rect(narrow, theme.card_bg);
@@ -1321,7 +1288,7 @@ mod tests {
         )
         .draw(&mut fb_wrap);
         let mut second_row_caret = 0u32;
-        for y in 11..24 {
+        for y in 13..28 {
             for x in 0..72 {
                 if fb_wrap.get_pixel(x, y) == theme.accent {
                     second_row_caret += 1;
@@ -1329,5 +1296,29 @@ mod tests {
             }
         }
         assert!(second_row_caret >= 10);
+
+        // EditableLinePainter renders genuinely distinct pixels for lowercase vs uppercase text.
+        let mut fb_lo = FakeFramebuffer::<{ 120 * 20 }>::new(120, 20).unwrap();
+        let mut fb_hi = FakeFramebuffer::<{ 120 * 20 }>::new(120, 20).unwrap();
+        let line_box = Rect::new(0, 0, 120, 20);
+        fb_lo.fill_rect(line_box, theme.card_bg);
+        fb_hi.fill_rect(line_box, theme.card_bg);
+        EditableLinePainter::new(
+            line_box,
+            "hallo welt",
+            TextLineStyle::Body,
+            LineCursor::new(0, 0),
+            theme,
+        )
+        .draw(&mut fb_lo);
+        EditableLinePainter::new(
+            line_box,
+            "HALLO WELT",
+            TextLineStyle::Body,
+            LineCursor::new(0, 0),
+            theme,
+        )
+        .draw(&mut fb_hi);
+        assert_ne!(fb_lo.pixels(), fb_hi.pixels());
     }
 }

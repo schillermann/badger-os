@@ -4,7 +4,7 @@
 
 use super::cards::{FilledBox, SharpBordered};
 use super::RenderLayer;
-use crate::font::BitmapFont;
+use crate::font::Font;
 use crate::scene::{
     DesktopLayoutMetrics, DesktopScene, KeyHint, PowerAction, PowerModalState, ShortcutPopupState,
     ShortcutSheet,
@@ -38,17 +38,17 @@ impl Drawable for SearchPromptBox<'_> {
         } else {
             (intent.query(), theme.text)
         };
+        let font = theme.chrome_font();
         let text_y = self
             .rect
             .y()
-            .saturating_add(self.rect.height().saturating_sub(7) / 2);
-        BitmapFont::new().draw_text(
+            .saturating_add(self.rect.height().saturating_sub(font.line_height()) / 2);
+        font.paint_text(
             &mut clipped,
             self.rect.x().saturating_add(10),
             text_y,
             prompt,
             color,
-            1,
         );
     }
 }
@@ -117,13 +117,17 @@ impl Drawable for ProposalRow<'_> {
         if self.selected {
             FilledBox::new(self.rect, self.theme.accent_soft).draw(fb);
         }
-        BitmapFont::new().draw_text(
+        let font = self.theme.chrome_font();
+        let text_y = self
+            .rect
+            .y()
+            .saturating_add(self.rect.height().saturating_sub(font.line_height()) / 2);
+        font.paint_text(
             fb,
             self.rect.x().saturating_add(8),
-            self.rect.y().saturating_add(8),
+            text_y,
             self.label,
             self.theme.text,
-            1,
         );
     }
 }
@@ -155,17 +159,14 @@ impl<D: Drawable> Drawable for WithShortcutBadge<'_, D> {
         if self.badge.is_empty() {
             return;
         }
-        let font = BitmapFont::new();
-        let text_w = font.measure_width(self.badge, 1);
+        let font = self.theme.chrome_font();
+        let text_w = font.measure_width(self.badge);
         let text_x = self.rect.right().saturating_sub(text_w.saturating_add(8));
-        font.draw_text(
-            fb,
-            text_x,
-            self.rect.y().saturating_add(8),
-            self.badge,
-            self.theme.accent,
-            1,
-        );
+        let text_y = self
+            .rect
+            .y()
+            .saturating_add(self.rect.height().saturating_sub(font.line_height()) / 2);
+        font.paint_text(fb, text_x, text_y, self.badge, self.theme.accent);
     }
 }
 
@@ -316,7 +317,7 @@ impl PowerModalHeader {
 
 impl Drawable for PowerModalHeader {
     fn draw<F: Framebuffer>(&self, fb: &mut F) {
-        let font = BitmapFont::new();
+        let font = self.theme.chrome_font();
         fb.fill_rect(self.rect, self.theme.accent_soft);
         fb.fill_rect(
             Rect::new(
@@ -327,21 +328,19 @@ impl Drawable for PowerModalHeader {
             ),
             self.theme.border_soft,
         );
-        font.draw_text(
+        font.paint_text(
             fb,
             self.rect.x().saturating_add(12),
             self.rect.y().saturating_add(7),
             "TRUSTED PATH",
             self.theme.accent,
-            1,
         );
-        font.draw_text(
+        font.paint_text(
             fb,
             self.rect.x().saturating_add(12),
             self.rect.y().saturating_add(21),
             "POWER & SESSION",
             self.theme.text,
-            1,
         );
     }
 }
@@ -387,25 +386,21 @@ impl PowerModalOptionRow {
 
 impl Drawable for PowerModalOptionRow {
     fn draw<F: Framebuffer>(&self, fb: &mut F) {
-        let font = BitmapFont::new();
+        let font = self.theme.chrome_font();
         let (bg, border, ink) = self.palette();
         SharpBordered::new(FilledBox::new(self.rect, bg), self.rect, border).draw(fb);
+        let text_y = self
+            .rect
+            .y()
+            .saturating_add(self.rect.height().saturating_sub(font.line_height()) / 2);
         let marker = if self.selected { ">" } else { " " };
-        font.draw_text(
-            fb,
-            self.rect.x().saturating_add(8),
-            self.rect.y().saturating_add(9),
-            marker,
-            ink,
-            1,
-        );
-        font.draw_text(
+        font.paint_text(fb, self.rect.x().saturating_add(8), text_y, marker, ink);
+        font.paint_text(
             fb,
             self.rect.x().saturating_add(20),
-            self.rect.y().saturating_add(9),
+            text_y,
             self.action.label(),
             ink,
-            1,
         );
     }
 }
@@ -458,13 +453,12 @@ impl Drawable for PowerModalCard<'_> {
             }
         }
 
-        BitmapFont::new().draw_text(
+        self.theme.chrome_font().paint_text(
             &mut clipped,
             modal.x().saturating_add(14),
             modal.bottom().saturating_sub(14),
             "[W/S] PICK [ENTER] OK [ESC]",
             self.theme.text_muted,
-            1,
         );
     }
 }
@@ -515,20 +509,22 @@ impl<'a> ShortcutPopupHeader<'a> {
 impl Drawable for ShortcutPopupHeader<'_> {
     fn draw<F: Framebuffer>(&self, fb: &mut F) {
         FilledBox::new(self.rect, self.theme.accent_soft).draw(fb);
-        let font = BitmapFont::new();
-        let header_y = self.rect.y().saturating_add(13);
-        font.draw_text(
+        let font = self.theme.chrome_font();
+        let header_y = self
+            .rect
+            .y()
+            .saturating_add(self.rect.height().saturating_sub(font.line_height()) / 2);
+        font.paint_text(
             fb,
             self.rect.x().saturating_add(14),
             header_y,
             "SHORTCUTS",
             self.theme.text,
-            1,
         );
         if !self.title.is_empty() {
-            let title_w = font.measure_width(self.title, 1);
+            let title_w = font.measure_width(self.title);
             let title_x = self.rect.right().saturating_sub(title_w.saturating_add(14));
-            font.draw_text(fb, title_x, header_y, self.title, self.theme.accent, 1);
+            font.paint_text(fb, title_x, header_y, self.title, self.theme.accent);
         }
         FilledBox::new(
             Rect::new(self.rect.x(), self.rect.bottom(), self.rect.width(), 1),
@@ -554,21 +550,20 @@ impl ShortcutPopupRow {
 
 impl Drawable for ShortcutPopupRow {
     fn draw<F: Framebuffer>(&self, fb: &mut F) {
-        let font = BitmapFont::new();
+        let font = self.theme.chrome_font();
         let text_y = self
             .rect
             .y()
-            .saturating_add(self.rect.height().saturating_sub(8) / 2);
+            .saturating_add(self.rect.height().saturating_sub(font.line_height()) / 2);
         let key_x = self.rect.x().saturating_add(14);
         let action_x = self.rect.x().saturating_add(168);
-        font.draw_text(fb, key_x, text_y, self.hint.key(), self.theme.accent, 1);
-        font.draw_text(
+        font.paint_text(fb, key_x, text_y, self.hint.key(), self.theme.accent);
+        font.paint_text(
             fb,
             action_x,
             text_y,
             self.hint.action(),
             self.theme.text_soft,
-            1,
         );
     }
 }
@@ -645,13 +640,12 @@ impl Drawable for ShortcutPopupCard {
             ShortcutPopupRow::new(row, hint, self.theme).draw(&mut clipped);
         }
 
-        BitmapFont::new().draw_text(
+        self.theme.chrome_font().paint_text(
             &mut clipped,
             modal.x().saturating_add(16),
             modal.bottom().saturating_sub(14),
             "[ESC / ALT+?] CLOSE",
             self.theme.text_muted,
-            1,
         );
     }
 }

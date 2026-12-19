@@ -6,7 +6,7 @@ use badger_workspace::{RailMode, TaskEntry};
 
 use super::cards::SharpBordered;
 use super::RenderLayer;
-use crate::font::{BitmapFont, FilledDisc, ProgressDots};
+use crate::font::{FilledDisc, Font, ProgressDots};
 use crate::scene::{DesktopLayoutMetrics, DesktopScene, NavFocus};
 use crate::surface::{ClippedFramebuffer, Color, Drawable, Framebuffer, Rect};
 use crate::theme::DesktopTheme;
@@ -100,27 +100,25 @@ impl Drawable for RailTile<'_> {
             self.theme.rail_border,
         );
 
-        let font = BitmapFont::new();
+        let font = self.theme.chrome_font();
         if self.idx < 9 {
             let badge_char = [b'1' + (self.idx as u8)];
             let badge_str = core::str::from_utf8(&badge_char).unwrap_or("1");
-            font.draw_text(
+            font.paint_text(
                 fb,
                 self.rect.x().saturating_add(6),
                 self.rect.y().saturating_add(6),
                 badge_str,
                 self.badge.ink(self.theme),
-                1,
             );
         }
 
-        font.draw_text(
+        font.paint_text(
             fb,
             self.rect.x().saturating_add(18),
             self.rect.y().saturating_add(10),
             self.task.title(),
             self.theme.text,
-            1,
         );
 
         match self.task.status() {
@@ -231,7 +229,7 @@ impl<'a> ExpandedRailPanel<'a> {
 impl Drawable for ExpandedRailPanel<'_> {
     fn draw<F: Framebuffer>(&self, fb: &mut F) {
         let theme = self.scene.theme();
-        let font = BitmapFont::new();
+        let font = theme.chrome_font();
         let ws = self.scene.workspace();
         let mut clipped = ClippedFramebuffer::new(fb, self.rect);
 
@@ -240,13 +238,12 @@ impl Drawable for ExpandedRailPanel<'_> {
             Rect::new(self.rect.x(), self.rect.y(), 1, self.rect.height()),
             self.divider_color,
         );
-        font.draw_text(
+        font.paint_text(
             &mut clipped,
             self.rect.x().saturating_add(12),
             self.rect.y().saturating_add(14),
             "ACTIVE TASKS",
             self.heading_color,
-            1,
         );
 
         let mut tile_y = self.rect.y().saturating_add(32);

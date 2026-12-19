@@ -3,7 +3,7 @@
 
 use super::cards::{FilledBox, SharpBordered};
 use super::RenderLayer;
-use crate::font::BitmapFont;
+use crate::font::Font;
 use crate::scene::{DesktopLayoutMetrics, DesktopScene, NavFocus, PillGeometry, StatusPillAction};
 use crate::shape::{
     AntiAliased, Capsule, Difference, Disc, Intersection, Ring, Rotated45, RoundedRectShape, Shape,
@@ -371,7 +371,7 @@ impl<L: RenderLayer> RenderLayer for StatusPillLayer<L> {
         let pill = pill_geom.bounds();
 
         let theme = scene.theme();
-        let font = BitmapFont::new();
+        let font = theme.chrome_font();
         let chrome = scene.chrome();
         let telemetry = chrome.telemetry();
 
@@ -383,23 +383,23 @@ impl<L: RenderLayer> RenderLayer for StatusPillLayer<L> {
         };
         SharpBordered::new(FilledBox::new(pill, theme.pill_bg), pill, pill_border).draw(fb);
 
-        let text_y = pill.y().saturating_add(11);
+        let text_y = pill
+            .y()
+            .saturating_add(pill.height().saturating_sub(font.line_height()) / 2);
         let mut clipped = ClippedFramebuffer::new(fb, pill.inset(2));
-        font.draw_text(
+        font.paint_text(
             &mut clipped,
             pill.x().saturating_add(10),
             text_y,
             telemetry.clock(),
             theme.text,
-            1,
         );
-        font.draw_text(
+        font.paint_text(
             &mut clipped,
             pill.x().saturating_add(46),
             text_y,
             telemetry.date(),
             theme.text_soft,
-            1,
         );
 
         PillTelemetryCluster::new(pill_geom, telemetry, theme).draw(&mut clipped);

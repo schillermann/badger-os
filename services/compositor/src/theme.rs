@@ -1,6 +1,7 @@
 //! Calm Light, Calm Dark, and High Contrast [`DesktopTheme`] palettes plus semantic [`TextScale`]
 //! & [`VisualPreferences`] for hardware-blind, native-resolution accessibility.
 
+use crate::font::SystemFont;
 use crate::surface::Color;
 
 /// Active color theme of the Badger OS desktop.
@@ -37,24 +38,22 @@ impl ThemeMode {
     }
 }
 
-/// Semantic readability preset rendered natively at crisp integer glyph scales without blurry
-/// fractional bitmap scaling or legacy monitor resolution lists.
+/// Semantic readability preset rendered natively via composed [`SystemFont`] objects without
+/// blurry fractional scaling or legacy monitor resolution lists.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum TextScale {
-    /// Default crisp 1× glyph rendering (`5×7` body, `2×` headings, `1px` focus ring).
+    /// Default crisp 1× glyph rendering (`5×9` body, `2×` headings, `1px` focus ring).
     #[default]
     Standard,
-    /// Large 2× glyph rendering (`10×14` body, `3×` headings, `2px` focus ring).
+    /// Large 2× glyph rendering (`10×18` body, `3×` headings, `2px` focus ring).
     Large,
-    /// Extra-large 3× glyph rendering (`15×21` body, `4×` headings, `3px` focus ring) for low
+    /// Extra-large 3× glyph rendering (`15×27` body, `4×` headings, `3px` focus ring) for low
     /// vision and older users.
     ExtraLarge,
 }
 
 impl TextScale {
-    /// Integer bitmap glyph scale for body text (`1`, `2`, or `3`).
-    #[must_use]
-    pub const fn glyph_scale(self) -> u32 {
+    const fn body_factor(self) -> u32 {
         match self {
             Self::Standard => 1,
             Self::Large => 2,
@@ -62,17 +61,29 @@ impl TextScale {
         }
     }
 
-    /// Integer bitmap glyph scale for headings (`2`, `3`, or `4`).
+    /// Composed body [`SystemFont`] scaled for this readability preset.
     #[must_use]
-    pub const fn heading_scale(self) -> u32 {
-        self.glyph_scale() + 1
+    pub const fn body_font(self) -> SystemFont {
+        SystemFont::scaled(self.body_factor())
+    }
+
+    /// Composed heading [`SystemFont`] one step larger than body text.
+    #[must_use]
+    pub const fn heading_font(self) -> SystemFont {
+        SystemFont::scaled(self.body_factor() + 1)
+    }
+
+    /// Composed compact `1×` chrome [`SystemFont`] for top/bottom bars, rail tiles, and modals.
+    #[must_use]
+    pub const fn chrome_font(self) -> SystemFont {
+        SystemFont::new()
     }
 
     /// Focus-ring stroke thickness in pixels (`1`, `2`, or `3`) for unmistakable keyboard/pointer
     /// focus visibility.
     #[must_use]
     pub const fn focus_ring_width(self) -> u32 {
-        self.glyph_scale()
+        self.body_factor()
     }
 
     /// Cycles through readability presets (`Standard -> Large -> ExtraLarge -> Standard`).
@@ -256,6 +267,24 @@ impl DesktopTheme {
         self
     }
 
+    /// Composed body [`SystemFont`] for document/card content under this theme's [`TextScale`].
+    #[must_use]
+    pub const fn body_font(self) -> SystemFont {
+        self.text_scale.body_font()
+    }
+
+    /// Composed heading [`SystemFont`] for section/card headings under this theme's [`TextScale`].
+    #[must_use]
+    pub const fn heading_font(self) -> SystemFont {
+        self.text_scale.heading_font()
+    }
+
+    /// Composed compact chrome [`SystemFont`] for top/bottom bars, rail tiles, and modals.
+    #[must_use]
+    pub const fn chrome_font(self) -> SystemFont {
+        self.text_scale.chrome_font()
+    }
+
     /// Default Calm Light theme matching `gui_ui.html` (`data-theme="light"`).
     #[must_use]
     pub const fn calm_light() -> Self {
@@ -366,6 +395,7 @@ impl DesktopTheme {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::font::Font;
 
     #[test]
     fn theme_mode_and_text_scale_cycle_deterministically() {
@@ -377,9 +407,10 @@ mod tests {
         assert_eq!(TextScale::Large.next(), TextScale::ExtraLarge);
         assert_eq!(TextScale::ExtraLarge.next(), TextScale::Standard);
 
-        assert_eq!(TextScale::Standard.glyph_scale(), 1);
-        assert_eq!(TextScale::Large.glyph_scale(), 2);
-        assert_eq!(TextScale::ExtraLarge.glyph_scale(), 3);
+        let base_h = TextScale::Standard.body_font().line_height();
+        assert_eq!(TextScale::Large.body_font().line_height(), base_h * 2);
+        assert_eq!(TextScale::ExtraLarge.body_font().line_height(), base_h * 3);
+        assert_eq!(TextScale::Standard.heading_font().line_height(), base_h * 2);
         assert_eq!(TextScale::ExtraLarge.focus_ring_width(), 3);
     }
 

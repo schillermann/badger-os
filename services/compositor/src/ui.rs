@@ -17,7 +17,7 @@
 
 use core::fmt;
 
-use crate::font::{BitmapFont, GLYPH_ADVANCE, GLYPH_HEIGHT};
+use crate::font::{FakeFont, Font, SystemFont};
 use crate::surface::{Color, Rect};
 use crate::theme::TextScale;
 
@@ -1486,13 +1486,14 @@ impl<'a> UiLayout<'a> {
     #[must_use]
     pub fn rects(&self) -> UiRects {
         let (tree, body) = (self.tree, self.body);
-        let scale = self.text_scale.glyph_scale();
-        let table_row_h = GLYPH_HEIGHT
-            .saturating_mul(scale)
-            .saturating_add(UI_TABLE_ROW_HEIGHT.saturating_sub(GLYPH_HEIGHT));
-        let key_row_h = GLYPH_HEIGHT
-            .saturating_mul(scale)
-            .saturating_add(UI_KEY_HEIGHT.saturating_sub(GLYPH_HEIGHT));
+        let body_font = self.text_scale.body_font();
+        let heading_font = self.text_scale.heading_font();
+        let chrome_font = self.text_scale.chrome_font();
+        let body_h = body_font.line_height();
+        let table_row_h =
+            body_h.saturating_add(UI_TABLE_ROW_HEIGHT.saturating_sub(chrome_font.line_height()));
+        let key_row_h =
+            body_h.saturating_add(UI_KEY_HEIGHT.saturating_sub(chrome_font.line_height()));
         let mut rects = [Rect::new(0, 0, 0, 0); MAX_UI_NODES];
         let mut stack: [Option<OpenContainer>; MAX_UI_DEPTH as usize + 1] =
             [None; MAX_UI_DEPTH as usize + 1];
@@ -1501,7 +1502,6 @@ impl<'a> UiLayout<'a> {
         let full_w = body.width().saturating_sub(UI_BODY_PADDING * 2);
         let bottom = body.bottom().saturating_sub(UI_BODY_PADDING);
         let mut cursor = body.y().saturating_add(UI_BODY_PADDING);
-        let font = BitmapFont::new();
 
         for (i, element) in tree.elements().enumerate() {
             let depth = usize::from(element.depth());
@@ -1550,31 +1550,24 @@ impl<'a> UiLayout<'a> {
                 | UiNode::EditableLine {
                     style: TextLineStyle::Heading,
                     ..
-                } => (
-                    width,
-                    GLYPH_HEIGHT
-                        .saturating_mul(self.text_scale.heading_scale())
-                        .saturating_add(6),
-                ),
+                } => (width, heading_font.line_height().saturating_add(6)),
                 UiNode::Text(_)
                 | UiNode::EditableLine {
                     style: TextLineStyle::Body | TextLineStyle::List,
                     ..
-                } => (width, GLYPH_HEIGHT.saturating_mul(scale).saturating_add(4)),
+                } => (width, body_h.saturating_add(4)),
                 UiNode::Action { label, .. } => (
-                    (font.measure_width(label.as_str(), scale) + 16).min(width),
-                    GLYPH_HEIGHT.saturating_mul(scale).saturating_add(13),
+                    (body_font.measure_width(label.as_str()) + 16).min(width),
+                    body_h.saturating_add(13),
                 ),
-                UiNode::Input { .. } => {
-                    (width, GLYPH_HEIGHT.saturating_mul(scale).saturating_add(15))
-                }
+                UiNode::Input { .. } => (width, body_h.saturating_add(15)),
                 UiNode::Progress { .. } => (width, 12),
                 UiNode::List(label) => (
                     width,
                     if label.is_empty() {
                         0
                     } else {
-                        GLYPH_HEIGHT.saturating_mul(scale).saturating_add(4)
+                        body_h.saturating_add(4)
                     },
                 ),
                 UiNode::Table { .. } => (width, 0),
@@ -1743,8 +1736,8 @@ impl<L: UiGeometry> UiGeometry for ResponsiveSplitLayout<'_, L> {
             .saturating_sub(UI_BODY_PADDING);
 
         let mut rects = UiLayout::with_scale(self.tree, left_body, self.text_scale).rects();
-        let scale = self.text_scale.glyph_scale();
-        let row_h = GLYPH_HEIGHT.saturating_mul(scale).saturating_add(4);
+        let body_h = self.text_scale.body_font().line_height();
+        let row_h = body_h.saturating_add(4);
         let mut cursor = self.body.y().saturating_add(UI_BODY_PADDING);
 
         for (i, slot) in rects
@@ -1762,7 +1755,7 @@ impl<L: UiGeometry> UiGeometry for ResponsiveSplitLayout<'_, L> {
             let w = right_w.saturating_sub(indent);
             let h = match element.node() {
                 UiNode::List(label) if label.is_empty() => 0,
-                UiNode::Action { .. } => GLYPH_HEIGHT.saturating_mul(scale).saturating_add(13),
+                UiNode::Action { .. } => body_h.saturating_add(13),
                 _ => row_h,
             };
             *slot = Rect::new(x, cursor, w, h).intersect(self.body);
@@ -1839,43 +1832,46 @@ impl<'a> WrappedSlice<'a> {
     }
 }
 
-/// Pure immutable word-aware soft-wrapper shared between [`SoftWrappedLayout`] and text painters
-/// so layout geometry and rendered glyphs can never disagree.
+/// Pure immutable word-aware soft-wrapper measuring characters through an injected [`Font`] so
+/// layout geometry and rendered glyphs can never disagree (works for both monospace and
+/// proportional fonts).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SoftWrap<'a> {
+pub struct SoftWrap<'a, F = FakeFont> {
     text: &'a str,
-    max_chars: usize,
+    max_width: u32,
+    font: F,
 }
 
-impl<'a> SoftWrap<'a> {
-    /// Code-free primary constructor.
+impl<'a, F> SoftWrap<'a, F> {
+    /// Code-free primary constructor wrapping `text` into pixel budget `max_width` using `font`.
+    #[must_use]
+    pub const fn for_font(text: &'a str, max_width: u32, font: F) -> Self {
+        Self {
+            text,
+            max_width,
+            font,
+        }
+    }
+}
+
+impl<'a> SoftWrap<'a, FakeFont> {
+    /// Secondary constructor wrapping by exact character count (`1px` per character cell).
     #[must_use]
     pub const fn new(text: &'a str, max_chars: usize) -> Self {
-        Self { text, max_chars }
-    }
-
-    /// Secondary constructor computing character capacity from a pixel `width` and glyph `scale`.
-    #[must_use]
-    pub const fn for_width(text: &'a str, width: u32, scale: u32) -> Self {
-        let cell = GLYPH_ADVANCE.saturating_mul(scale);
-        let cols = match width.checked_div(cell) {
-            Some(raw) if raw > 0 => raw as usize,
-            _ => 1,
+        let cap = if max_chars > u32::MAX as usize {
+            u32::MAX
+        } else {
+            max_chars as u32
         };
-        Self::new(text, cols)
+        Self::for_font(text, cap, FakeFont::new(1, 1))
     }
+}
 
+impl<'a, F: Font + Copy> SoftWrap<'a, F> {
     /// Zero-heap iterator over visual [`WrappedSlice`] rows (always yields at least one row).
     #[must_use]
-    pub const fn lines(self) -> SoftWrapIter<'a> {
-        SoftWrapIter::new(
-            self.text,
-            if self.max_chars == 0 {
-                1
-            } else {
-                self.max_chars
-            },
-        )
+    pub const fn lines(self) -> SoftWrapIter<'a, F> {
+        SoftWrapIter::new(self.text, self.max_width, self.font)
     }
 
     /// Total number of visual rows occupied by this text (at least `1`).
@@ -1887,20 +1883,22 @@ impl<'a> SoftWrap<'a> {
 
 /// Zero-heap iterator yielding [`WrappedSlice`] rows for [`SoftWrap`].
 #[derive(Clone, Copy, Debug)]
-pub struct SoftWrapIter<'a> {
+pub struct SoftWrapIter<'a, F = FakeFont> {
     text: &'a str,
-    max_chars: usize,
+    max_width: u32,
+    font: F,
     byte_pos: usize,
     char_pos: usize,
     row_index: usize,
     done: bool,
 }
 
-impl<'a> SoftWrapIter<'a> {
-    const fn new(text: &'a str, max_chars: usize) -> Self {
+impl<'a, F> SoftWrapIter<'a, F> {
+    const fn new(text: &'a str, max_width: u32, font: F) -> Self {
         Self {
             text,
-            max_chars,
+            max_width,
+            font,
             byte_pos: 0,
             char_pos: 0,
             row_index: 0,
@@ -1909,7 +1907,7 @@ impl<'a> SoftWrapIter<'a> {
     }
 }
 
-impl<'a> Iterator for SoftWrapIter<'a> {
+impl<'a, F: Font> Iterator for SoftWrapIter<'a, F> {
     type Item = WrappedSlice<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -1928,33 +1926,34 @@ impl<'a> Iterator for SoftWrapIter<'a> {
             ));
         }
 
-        let mut chars_seen = 0usize;
+        let mut fit_bytes = 0usize;
+        let mut fit_chars = 0usize;
+        let mut line_w = 0u32;
         let mut last_space: Option<(usize, usize)> = None;
-        let mut hard_break: Option<(usize, usize)> = None;
+        let mut overflowed = false;
 
         for (rel_byte, ch) in rest.char_indices() {
             let next_byte = rel_byte + ch.len_utf8();
-            chars_seen += 1;
-            if ch == ' ' {
-                last_space = Some((next_byte, chars_seen));
-            }
-            if chars_seen == self.max_chars {
-                hard_break = Some((next_byte, chars_seen));
+            let adv = self.font.char_advance(ch);
+            let next_w = line_w.saturating_add(adv);
+            if fit_chars > 0 && next_w > self.max_width {
+                overflowed = true;
                 break;
+            }
+            line_w = next_w;
+            fit_bytes = next_byte;
+            fit_chars += 1;
+            if ch == ' ' {
+                last_space = Some((fit_bytes, fit_chars));
             }
         }
 
-        let (take_bytes, take_chars, is_last) = match hard_break {
-            None => (rest.len(), chars_seen, true),
-            Some((hb_bytes, hb_chars)) => {
-                if hb_bytes >= rest.len() {
-                    (rest.len(), hb_chars, true)
-                } else if let Some((sp_bytes, sp_chars)) = last_space {
-                    (sp_bytes, sp_chars, false)
-                } else {
-                    (hb_bytes, hb_chars, false)
-                }
-            }
+        let (take_bytes, take_chars, is_last) = if !overflowed {
+            (rest.len(), fit_chars, true)
+        } else if let Some((sp_bytes, sp_chars)) = last_space {
+            (sp_bytes, sp_chars, false)
+        } else {
+            (fit_bytes, fit_chars, false)
         };
 
         let slice = &rest[..take_bytes];
@@ -1998,7 +1997,7 @@ impl<'a, L> SoftWrappedLayout<'a, L> {
         }
     }
 
-    fn wrap_scale(&self, node: UiNode, parent: Option<UiNode>) -> Option<u32> {
+    const fn wrap_font(&self, node: UiNode, parent: Option<UiNode>) -> Option<SystemFont> {
         if matches!(parent, Some(UiNode::Table { .. })) {
             return None;
         }
@@ -2007,13 +2006,13 @@ impl<'a, L> SoftWrappedLayout<'a, L> {
             | UiNode::EditableLine {
                 style: TextLineStyle::Heading,
                 ..
-            } => Some(self.text_scale.heading_scale()),
+            } => Some(self.text_scale.heading_font()),
             UiNode::Text(_)
             | UiNode::List(_)
             | UiNode::EditableLine {
                 style: TextLineStyle::Body | TextLineStyle::List,
                 ..
-            } => Some(self.text_scale.glyph_scale()),
+            } => Some(self.text_scale.body_font()),
             _ => None,
         }
     }
@@ -2038,15 +2037,15 @@ impl<L: UiGeometry> UiGeometry for SoftWrappedLayout<'_, L> {
                 .and_then(|p| self.tree.get(p))
                 .map(|p| p.node());
             let shifted_y = r.y().saturating_add(dy);
-            let extra_h = if let Some(scale) = self.wrap_scale(element.node(), parent) {
+            let extra_h = if let Some(font) = self.wrap_font(element.node(), parent) {
                 let text_w = if matches!(parent, Some(UiNode::List(_))) {
                     r.width().saturating_sub(10)
                 } else {
                     r.width()
                 };
-                let rows = SoftWrap::for_width(self.tree.text_of(i), text_w, scale).line_count();
+                let rows = SoftWrap::for_font(self.tree.text_of(i), text_w, font).line_count();
                 let extra_rows = rows.saturating_sub(1) as u32;
-                let row_step = GLYPH_HEIGHT.saturating_mul(scale).saturating_add(4);
+                let row_step = font.line_height().saturating_add(4);
                 extra_rows.saturating_mul(row_step)
             } else {
                 0
@@ -2090,10 +2089,8 @@ impl<'a, L> StatusBarLayout<'a, L> {
 
     /// Height in pixels of one pinned [`UiNode::StatusBar`] footer row.
     #[must_use]
-    const fn row_height(&self) -> u32 {
-        GLYPH_HEIGHT
-            .saturating_mul(self.text_scale.glyph_scale())
-            .saturating_add(8)
+    fn row_height(&self) -> u32 {
+        self.text_scale.body_font().line_height().saturating_add(8)
     }
 }
 
@@ -2603,6 +2600,47 @@ mod tests {
                 bytes: 10 * MAX_UI_TEXT_BYTES + 8,
                 limit: MAX_UI_TEXT_POOL_BYTES,
             }
+        );
+    }
+
+    #[test]
+    fn soft_wrap_for_font_respects_proportional_character_advances() {
+        #[derive(Clone, Copy)]
+        struct ProportionalFakeFont;
+        impl Font for ProportionalFakeFont {
+            fn line_height(&self) -> u32 {
+                10
+            }
+            fn char_advance(&self, ch: char) -> u32 {
+                match ch {
+                    'i' => 2,
+                    'W' => 10,
+                    _ => 5,
+                }
+            }
+            fn measure_width(&self, text: &str) -> u32 {
+                text.chars().map(|ch| self.char_advance(ch)).sum()
+            }
+            fn paint_text<F: crate::surface::Framebuffer>(
+                &self,
+                _fb: &mut F,
+                _x: u32,
+                _y: u32,
+                _text: &str,
+                _color: crate::surface::Color,
+            ) {
+            }
+        }
+
+        // Ten narrow 'i' glyphs (20px) fit on 1 row inside 20px, while four wide 'W' glyphs (40px)
+        // wrap across 2 rows of 2 glyphs each.
+        assert_eq!(
+            SoftWrap::for_font("iiiiiiiiii", 20, ProportionalFakeFont).line_count(),
+            1
+        );
+        assert_eq!(
+            SoftWrap::for_font("WWWW", 20, ProportionalFakeFont).line_count(),
+            2
         );
     }
 }

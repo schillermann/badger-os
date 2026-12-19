@@ -9,7 +9,7 @@
 //!   rendered with blue (`theme.accent`) borderless key legends plus neutral action labels.
 //! - Focus-locked Trusted-Path modals hide the region tabs via [`PowerModalHints`].
 
-use crate::font::BitmapFont;
+use crate::font::Font;
 use crate::scene::{
     AppScopedHints, CappedHints, CommandHints, DesktopLayoutMetrics, DesktopScene, KeyHint,
     NavFocusHints, PowerModalHints, RegionStrip, RegionTab, SearchOpenHints, ShortcutPopupHints,
@@ -21,7 +21,6 @@ use super::RenderLayer;
 
 /// Progressive-disclosure limit for contextual action hints in the bottom bar.
 const MAX_CONTEXT_HINTS: usize = 5;
-const TEXT_TOP_OFFSET: u32 = 9;
 const KEY_TO_LABEL_GAP: u32 = 5;
 const CHIP_PAD_X: u32 = 7;
 const CHIP_GAP: u32 = 4;
@@ -69,45 +68,52 @@ impl BarCursor {
 }
 
 /// Immutable [`BarElement`] rendering one [`KeyHint`] with a borderless accent-blue key legend
-/// followed by its action label.
+/// followed by its action label through an injected [`Font`].
 #[derive(Clone, Copy)]
-struct ShortcutLabel {
+struct ShortcutLabel<T> {
     hint: KeyHint,
     key_ink: Color,
     label_ink: Color,
+    font: T,
 }
 
-impl ShortcutLabel {
-    const fn new(hint: KeyHint, key_ink: Color, label_ink: Color) -> Self {
+impl<T> ShortcutLabel<T> {
+    const fn new(hint: KeyHint, key_ink: Color, label_ink: Color, font: T) -> Self {
         Self {
             hint,
             key_ink,
             label_ink,
+            font,
         }
     }
 }
 
-impl BarElement for ShortcutLabel {
+impl<T: Font> BarElement for ShortcutLabel<T> {
     fn width(&self) -> u32 {
-        let font = BitmapFont::new();
-        font.measure_width(self.hint.key(), 1)
+        self.font
+            .measure_width(self.hint.key())
             .saturating_add(KEY_TO_LABEL_GAP)
-            .saturating_add(font.measure_width(self.hint.action(), 1))
+            .saturating_add(self.font.measure_width(self.hint.action()))
     }
 
     fn paint<F: Framebuffer>(&self, fb: &mut F, cursor: BarCursor) {
-        let font = BitmapFont::new();
         let x = cursor.x();
-        let text_y = cursor.bar().y().saturating_add(TEXT_TOP_OFFSET);
-        let key_w = font.measure_width(self.hint.key(), 1);
-        font.draw_text(fb, x, text_y, self.hint.key(), self.key_ink, 1);
-        font.draw_text(
+        let text_y = cursor.bar().y().saturating_add(
+            cursor
+                .bar()
+                .height()
+                .saturating_sub(self.font.line_height())
+                / 2,
+        );
+        let key_w = self.font.measure_width(self.hint.key());
+        self.font
+            .paint_text(fb, x, text_y, self.hint.key(), self.key_ink);
+        self.font.paint_text(
             fb,
             x.saturating_add(key_w).saturating_add(KEY_TO_LABEL_GAP),
             text_y,
             self.hint.action(),
             self.label_ink,
-            1,
         );
     }
 }
@@ -266,6 +272,7 @@ impl<L: RenderLayer> RenderLayer for CommandBarLayer<L> {
         );
         let content = hints.content();
 
+        let font = theme.chrome_font();
         let mut cursor = BarCursor::new(bar.x().saturating_add(10), bar);
         if let RegionStrip::Visible(active_tab) = content.regions() {
             for tab in RegionTab::ALL {
@@ -274,7 +281,7 @@ impl<L: RenderLayer> RenderLayer for CommandBarLayer<L> {
                         &mut clipped,
                         ActiveChip::new(
                             PaddedElement::new(
-                                ShortcutLabel::new(tab.hint(), theme.accent, theme.text),
+                                ShortcutLabel::new(tab.hint(), theme.accent, theme.text, font),
                                 CHIP_PAD_X,
                             ),
                             theme,
@@ -285,7 +292,7 @@ impl<L: RenderLayer> RenderLayer for CommandBarLayer<L> {
                     cursor.place(
                         &mut clipped,
                         PaddedElement::new(
-                            ShortcutLabel::new(tab.hint(), theme.accent, theme.text_soft),
+                            ShortcutLabel::new(tab.hint(), theme.accent, theme.text_soft, font),
                             CHIP_PAD_X,
                         ),
                         CHIP_GAP,
@@ -306,7 +313,7 @@ impl<L: RenderLayer> RenderLayer for CommandBarLayer<L> {
         for &hint in content.actions() {
             cursor = cursor.place(
                 &mut clipped,
-                ShortcutLabel::new(hint, theme.accent, theme.text_soft),
+                ShortcutLabel::new(hint, theme.accent, theme.text_soft, font),
                 ACTION_GAP,
             );
         }

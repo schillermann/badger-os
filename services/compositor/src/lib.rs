@@ -6,8 +6,11 @@
 //!   [`SliceFramebuffer`], [`FakeFramebuffer`], [`ClippedFramebuffer`],
 //!   [`DirtyTrackedFramebuffer`], [`CountedFramebuffer`]).
 //! - **Calm Light & Calm Dark Themes** ([`DesktopTheme`], [`ThemeMode`]).
-//! - **Pure `no_std` 5×7 Bitmap Font & 2D [`Drawable`] Primitives** ([`BitmapFont`],
-//!   [`DiagonalGradient`], [`RoundedBox`], [`RoundedOutline`], [`FilledDisc`], [`ProgressDots`]).
+//! - **Pure `no_std` Polymorphic [`Font`] & [`GlyphMap`] Subsystem + 2D [`Drawable`] Primitives**
+//!   ([`Font`], [`GlyphMap`], [`BitmapGlyph`], [`BitmapFont`], [`ScaledFont`], [`SystemFont`],
+//!   [`FakeFont`], [`UppercaseAsciiGlyphs`], [`LowercaseAsciiGlyphs`], [`PunctuationGlyphs`],
+//!   [`LatinExtrasGlyphs`], [`FallbackGlyph`], [`DiagonalGradient`], [`RoundedBox`],
+//!   [`RoundedOutline`], [`FilledDisc`], [`ProgressDots`]).
 //! - **Composable `RenderLayer` Decorator Stack** ([`GradientCanvasLayer`],
 //!   [`WorkspaceCardsLayer`], [`UiTreeLayer`], [`StatusRailLayer`], [`RailPeekLayer`],
 //!   [`StatusPillLayer`], [`IntentOverlayLayer`], [`CommandBarLayer`], [`PowerModalLayer`], and
@@ -36,8 +39,9 @@ pub use app::{
     RingAppAuditLog, VerifiedAppHost, DEFAULT_APP_AUDIT_CAP,
 };
 pub use font::{
-    BitmapFont, DiagonalGradient, FilledDisc, ProgressDots, RoundedBox, RoundedOutline,
-    GLYPH_ADVANCE, GLYPH_HEIGHT, GLYPH_WIDTH,
+    BitmapFont, BitmapGlyph, DiagonalGradient, FakeFont, FallbackGlyph, FilledDisc, Font, GlyphMap,
+    LatinExtrasGlyphs, LowercaseAsciiGlyphs, ProgressDots, PunctuationGlyphs, RoundedBox,
+    RoundedOutline, ScaledFont, SystemFont, TextRun, UppercaseAsciiGlyphs,
 };
 pub use layer::{
     CardBody, CommandBarLayer, DesktopCompositor, GateCanvasLayer, GateCardLayer, GateLayer,

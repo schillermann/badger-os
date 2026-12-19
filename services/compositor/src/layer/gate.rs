@@ -4,7 +4,7 @@
 
 use super::cards::{FilledBox, SharpBordered};
 use super::pill::PowerShape;
-use crate::font::{BitmapFont, DiagonalGradient};
+use crate::font::{DiagonalGradient, Font};
 use crate::scene::{
     GateFocus, GateGeometry, GatePowerMenuState, GatePowerOption, RealmGateScene, RealmGateStatus,
 };
@@ -68,22 +68,20 @@ impl Drawable for GateCardHeader {
             ),
             self.theme.border_soft,
         );
-        let font = BitmapFont::new();
-        font.draw_text(
+        let font = self.theme.chrome_font();
+        font.paint_text(
             fb,
             self.rect.x().saturating_add(12),
             self.rect.y().saturating_add(6),
             "BADGER OS",
             self.theme.accent,
-            1,
         );
-        font.draw_text(
+        font.paint_text(
             fb,
             self.rect.x().saturating_add(12),
             self.rect.y().saturating_add(20),
             "SIGN IN",
             self.theme.text,
-            1,
         );
     }
 }
@@ -136,17 +134,17 @@ impl Drawable for MaskedPassphraseBox {
             stars
         };
         let display = core::str::from_utf8(&buf[..end]).unwrap_or("");
+        let font = self.theme.chrome_font();
         let text_y = self
             .rect
             .y()
-            .saturating_add(self.rect.height().saturating_sub(8) / 2);
-        BitmapFont::new().draw_text(
+            .saturating_add(self.rect.height().saturating_sub(font.line_height()) / 2);
+        font.paint_text(
             &mut clipped,
             self.rect.x().saturating_add(10),
             text_y,
             display,
             self.theme.text,
-            1,
         );
     }
 }
@@ -178,8 +176,9 @@ impl Drawable for SignInButton {
         };
         SharpBordered::new(FilledBox::new(self.rect, bg), self.rect, border).draw(fb);
         let mut clipped = ClippedFramebuffer::new(fb, self.rect.inset(2));
+        let font = self.theme.chrome_font();
         let label = "SIGN IN";
-        let text_w = (label.len() as u32).saturating_mul(6);
+        let text_w = font.measure_width(label);
         let text_x = self
             .rect
             .x()
@@ -187,8 +186,8 @@ impl Drawable for SignInButton {
         let text_y = self
             .rect
             .y()
-            .saturating_add(self.rect.height().saturating_sub(7) / 2);
-        BitmapFont::new().draw_text(&mut clipped, text_x, text_y, label, ink, 1);
+            .saturating_add(self.rect.height().saturating_sub(font.line_height()) / 2);
+        font.paint_text(&mut clipped, text_x, text_y, label, ink);
     }
 }
 
@@ -229,24 +228,22 @@ impl Drawable for RealmGateCard<'_> {
         );
         GateCardHeader::new(header, theme).draw(&mut clipped);
 
-        let font = BitmapFont::new();
+        let font = theme.chrome_font();
         let inner_x = card.x().saturating_add(16);
 
-        font.draw_text(
+        font.paint_text(
             &mut clipped,
             inner_x,
             card.y().saturating_add(50),
             "USER:",
             theme.text_muted,
-            1,
         );
-        font.draw_text(
+        font.paint_text(
             &mut clipped,
             inner_x.saturating_add(44),
             card.y().saturating_add(50),
             self.scene.user_label(),
             theme.text,
-            1,
         );
 
         let chrome = self.scene.chrome();
@@ -274,13 +271,12 @@ impl Drawable for RealmGateCard<'_> {
         } else {
             theme.text_soft
         };
-        font.draw_text(
+        font.paint_text(
             &mut clipped,
             inner_x,
             card.y().saturating_add(152),
             status.label(),
             status_ink,
-            1,
         );
 
         let hint = match status {
@@ -289,13 +285,12 @@ impl Drawable for RealmGateCard<'_> {
                 "[ENTER] SIGN IN  [ALT+A/D] POWER"
             }
         };
-        font.draw_text(
+        font.paint_text(
             &mut clipped,
             inner_x,
             card.bottom().saturating_sub(16),
             hint,
             theme.text_muted,
-            1,
         );
     }
 }
@@ -342,18 +337,12 @@ impl Drawable for GatePowerTriggerPill {
             14,
         );
         AntiAliased::new(PowerShape::new(), glyph_rect, ink).draw(fb);
+        let font = self.theme.chrome_font();
         let text_y = self
             .rect
             .y()
-            .saturating_add(self.rect.height().saturating_sub(7) / 2);
-        BitmapFont::new().draw_text(
-            fb,
-            self.rect.x().saturating_add(28),
-            text_y,
-            "POWER",
-            ink,
-            1,
-        );
+            .saturating_add(self.rect.height().saturating_sub(font.line_height()) / 2);
+        font.paint_text(fb, self.rect.x().saturating_add(28), text_y, "POWER", ink);
     }
 }
 
@@ -392,17 +381,17 @@ impl Drawable for GatePowerMenuRow {
         };
         SharpBordered::new(FilledBox::new(self.rect, bg), self.rect, border).draw(fb);
         let mut clipped = ClippedFramebuffer::new(fb, self.rect.inset(2));
+        let font = self.theme.chrome_font();
         let text_y = self
             .rect
             .y()
-            .saturating_add(self.rect.height().saturating_sub(7) / 2);
-        BitmapFont::new().draw_text(
+            .saturating_add(self.rect.height().saturating_sub(font.line_height()) / 2);
+        font.paint_text(
             &mut clipped,
             self.rect.x().saturating_add(10),
             text_y,
             self.option.label(),
             ink,
-            1,
         );
     }
 }

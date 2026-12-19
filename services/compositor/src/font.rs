@@ -1,74 +1,474 @@
-//! Pure `#![no_std]`, zero-heap 5×7 bitmap font and 2D primitive painters operating strictly
-//! through the hardware-blind [`Framebuffer`] trait.
+//! Pure `#![no_std]`, zero-heap polymorphic [`Font`] & [`GlyphMap`] subsystem (with composable
+//! Elegant Objects decorators) plus 2D primitive painters operating strictly through the
+//! hardware-blind [`Framebuffer`] trait.
 
 use crate::shape::{AntiAliased, Disc, SHAPE_UNIT};
 use crate::surface::{Color, Drawable, Framebuffer, Rect};
 
-/// Glyph width in pixels at scale `1`.
-pub const GLYPH_WIDTH: u32 = 5;
+/// Maximum bitmap raster rows carried by one immutable [`BitmapGlyph`].
+const MAX_GLYPH_ROWS: usize = 16;
 
-/// Glyph height in pixels at scale `1`.
-pub const GLYPH_HEIGHT: u32 = 7;
+/// Immutable raster bitmap for a single glyph, encapsulating its own dimensions, advance, and
+/// self-painting behavior (Tell, don't ask) so [`GlyphMap`] contracts never leak fixed array sizes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BitmapGlyph {
+    width: u8,
+    height: u8,
+    advance: u8,
+    rows: [u8; MAX_GLYPH_ROWS],
+}
 
-/// Horizontal advance per character (`5` glyph + `1` kerning) at scale `1`.
-pub const GLYPH_ADVANCE: u32 = 6;
-
-/// Stateless 5×7 uppercase/lowercase/digit/punctuation ASCII bitmap font.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct BitmapFont;
-
-impl BitmapFont {
+impl BitmapGlyph {
     /// Code-free primary constructor.
     #[must_use]
-    pub const fn new() -> Self {
-        Self
-    }
-
-    /// Computes the pixel width of `text` rendered at integer `scale`.
-    #[must_use]
-    pub fn measure_width(&self, text: &str, scale: u32) -> u32 {
-        let count = text.chars().count() as u32;
-        if count == 0 || scale == 0 {
-            return 0;
+    pub const fn new(width: u8, height: u8, advance: u8, rows: [u8; MAX_GLYPH_ROWS]) -> Self {
+        Self {
+            width,
+            height,
+            advance,
+            rows,
         }
-        count
-            .saturating_mul(GLYPH_ADVANCE)
-            .saturating_sub(1)
-            .saturating_mul(scale)
     }
 
-    /// Draws `text` starting at `(x, y)` with integer `scale` (`>= 1`).
-    pub fn draw_text<F: Framebuffer>(
-        &self,
-        fb: &mut F,
-        x: u32,
-        y: u32,
-        text: &str,
-        color: Color,
-        scale: u32,
-    ) {
-        if scale == 0 || color.alpha() == 0 {
+    /// Secondary constructor for crisp 5×9 bitmap glyphs (`7px` cap height + `2px` descender,
+    /// `6px` horizontal pen advance).
+    #[must_use]
+    pub const fn from_5x9(src: [u8; 9]) -> Self {
+        Self::new(
+            5,
+            9,
+            6,
+            [
+                src[0], src[1], src[2], src[3], src[4], src[5], src[6], src[7], src[8], 0, 0, 0, 0,
+                0, 0, 0,
+            ],
+        )
+    }
+
+    /// Secondary constructor lifting a 7-row cap-height glyph onto the 9-row baseline grid.
+    #[must_use]
+    const fn from_5x7_cap(src: [u8; 7]) -> Self {
+        Self::from_5x9([src[0], src[1], src[2], src[3], src[4], src[5], src[6], 0, 0])
+    }
+
+    /// Raster ink width in pixels (clamped to `8`, the bit width of each row mask).
+    #[must_use]
+    pub const fn width(self) -> u32 {
+        let raw = self.width as u32;
+        if raw > 8 {
+            8
+        } else {
+            raw
+        }
+    }
+
+    /// Full cell height in pixels (clamped to [`MAX_GLYPH_ROWS`]).
+    #[must_use]
+    pub const fn height(self) -> u32 {
+        let raw = self.height as u32;
+        if raw > MAX_GLYPH_ROWS as u32 {
+            MAX_GLYPH_ROWS as u32
+        } else {
+            raw
+        }
+    }
+
+    /// Horizontal pen advance in pixels.
+    #[must_use]
+    pub const fn advance(self) -> u32 {
+        self.advance as u32
+    }
+
+    /// Returns `true` when pixel `(col, row)` inside this glyph's raster is lit.
+    #[must_use]
+    pub const fn is_lit(self, col: u32, row: u32) -> bool {
+        let w = self.width();
+        let h = self.height();
+        if col >= w || row >= h {
+            return false;
+        }
+        let bits = self.rows[row as usize];
+        let shift = (w - 1) - col;
+        (bits & (1u8 << shift)) != 0
+    }
+
+    /// Paints this glyph at 1:1 pixel scale with its top-left corner at `(x, y)`.
+    pub fn paint<F: Framebuffer>(self, fb: &mut F, x: u32, y: u32, color: Color) {
+        if color.alpha() == 0 {
             return;
         }
-        let glyphs = FallbackGlyph::new(LatinExtrasGlyphs::new(AsciiGlyphs::new()), '?');
-        let mut cursor_x = x;
-        for ch in text.chars() {
-            let rows = glyphs.rows(ch).unwrap_or([0; 7]);
-            for (row_idx, &bits) in rows.iter().enumerate() {
-                for col in 0..GLYPH_WIDTH {
-                    if (bits & (1 << (GLYPH_WIDTH - 1 - col))) != 0 {
-                        let px = cursor_x.saturating_add(col.saturating_mul(scale));
-                        let py = y.saturating_add((row_idx as u32).saturating_mul(scale));
-                        if scale == 1 {
-                            fb.blend_pixel(px, py, color);
-                        } else {
-                            fb.fill_rect(Rect::new(px, py, scale, scale), color);
-                        }
-                    }
+        let h = self.height();
+        let w = self.width();
+        for row in 0..h {
+            let bits = self.rows[row as usize];
+            if bits == 0 {
+                continue;
+            }
+            let py = y.saturating_add(row);
+            for col in 0..w {
+                if (bits & (1u8 << (w - 1 - col))) != 0 {
+                    fb.blend_pixel(x.saturating_add(col), py, color);
                 }
             }
-            cursor_x = cursor_x.saturating_add(GLYPH_ADVANCE.saturating_mul(scale));
         }
+    }
+}
+
+/// Polymorphic contract resolving [`BitmapGlyph`] rasters for Unicode scalars without leaking
+/// fixed pixel dimensions.
+pub trait GlyphMap {
+    /// Nominal line height in pixels for glyphs produced by this map.
+    fn line_height(&self) -> u32;
+
+    /// Resolves `ch` to its [`BitmapGlyph`], or `None` when unsupported by this map.
+    fn glyph(&self, ch: char) -> Option<BitmapGlyph>;
+}
+
+/// Hardware-blind polymorphic text typeface contract encapsulating glyph metrics, rasterization,
+/// and scaling behind a uniform measuring and painting API.
+pub trait Font {
+    /// Full vertical cell height of one rendered line in pixels.
+    fn line_height(&self) -> u32;
+
+    /// Horizontal pen advance in pixels occupied by a single scalar `ch`.
+    fn char_advance(&self, ch: char) -> u32;
+
+    /// Visual horizontal width of `text` in pixels (`0` when empty).
+    fn measure_width(&self, text: &str) -> u32;
+
+    /// Paints `text` with its top-left corner at `(x, y)` in `color` onto `fb`.
+    fn paint_text<F: Framebuffer>(&self, fb: &mut F, x: u32, y: u32, text: &str, color: Color);
+}
+
+/// Immutable [`Font`] painting 1:1 bitmap glyphs resolved through an injected [`GlyphMap`].
+#[derive(Clone, Copy, Debug)]
+pub struct BitmapFont<G> {
+    glyphs: G,
+}
+
+impl<G> BitmapFont<G> {
+    /// Code-free primary constructor injecting the [`GlyphMap`] source.
+    #[must_use]
+    pub const fn new(glyphs: G) -> Self {
+        Self { glyphs }
+    }
+}
+
+impl<G: GlyphMap> Font for BitmapFont<G> {
+    fn line_height(&self) -> u32 {
+        self.glyphs.line_height()
+    }
+
+    fn char_advance(&self, ch: char) -> u32 {
+        self.glyphs.glyph(ch).map_or(0, BitmapGlyph::advance)
+    }
+
+    fn measure_width(&self, text: &str) -> u32 {
+        let mut cursor = 0u32;
+        let mut width = 0u32;
+        for ch in text.chars() {
+            if let Some(glyph) = self.glyphs.glyph(ch) {
+                width = cursor.saturating_add(glyph.width());
+                cursor = cursor.saturating_add(glyph.advance());
+            }
+        }
+        width
+    }
+
+    fn paint_text<F: Framebuffer>(&self, fb: &mut F, x: u32, y: u32, text: &str, color: Color) {
+        if color.alpha() == 0 {
+            return;
+        }
+        let mut cursor_x = x;
+        for ch in text.chars() {
+            if let Some(glyph) = self.glyphs.glyph(ch) {
+                glyph.paint(fb, cursor_x, y, color);
+                cursor_x = cursor_x.saturating_add(glyph.advance());
+            }
+        }
+    }
+}
+
+/// Private [`Framebuffer`] decorator magnifying 1:1 pixel writes by an integer `factor` anchored
+/// at `(anchor_x, anchor_y)`, enabling [`ScaledFont`] to decorate any [`Font`] polymorphically.
+struct MagnifiedFramebuffer<'a, F> {
+    origin: &'a mut F,
+    anchor_x: u32,
+    anchor_y: u32,
+    factor: u32,
+}
+
+impl<'a, F> MagnifiedFramebuffer<'a, F> {
+    const fn new(origin: &'a mut F, anchor_x: u32, anchor_y: u32, factor: u32) -> Self {
+        Self {
+            origin,
+            anchor_x,
+            anchor_y,
+            factor,
+        }
+    }
+}
+
+impl<F: Framebuffer> Framebuffer for MagnifiedFramebuffer<'_, F> {
+    fn width(&self) -> u32 {
+        if self.factor == 0 {
+            return 0;
+        }
+        self.origin
+            .width()
+            .saturating_sub(self.anchor_x)
+            .div_ceil(self.factor)
+    }
+
+    fn height(&self) -> u32 {
+        if self.factor == 0 {
+            return 0;
+        }
+        self.origin
+            .height()
+            .saturating_sub(self.anchor_y)
+            .div_ceil(self.factor)
+    }
+
+    fn put_pixel(&mut self, x: u32, y: u32, color: Color) {
+        if self.factor == 0 {
+            return;
+        }
+        let px = self.anchor_x.saturating_add(x.saturating_mul(self.factor));
+        let py = self.anchor_y.saturating_add(y.saturating_mul(self.factor));
+        for dy in 0..self.factor {
+            for dx in 0..self.factor {
+                self.origin
+                    .put_pixel(px.saturating_add(dx), py.saturating_add(dy), color);
+            }
+        }
+    }
+
+    fn get_pixel(&self, x: u32, y: u32) -> Color {
+        self.origin.get_pixel(
+            self.anchor_x.saturating_add(x.saturating_mul(self.factor)),
+            self.anchor_y.saturating_add(y.saturating_mul(self.factor)),
+        )
+    }
+
+    fn blend_pixel(&mut self, x: u32, y: u32, color: Color) {
+        if self.factor == 0 || color.alpha() == 0 {
+            return;
+        }
+        let px = self.anchor_x.saturating_add(x.saturating_mul(self.factor));
+        let py = self.anchor_y.saturating_add(y.saturating_mul(self.factor));
+        if self.factor == 1 {
+            self.origin.blend_pixel(px, py, color);
+        } else {
+            self.origin
+                .fill_rect(Rect::new(px, py, self.factor, self.factor), color);
+        }
+    }
+
+    fn fill_rect(&mut self, rect: Rect, color: Color) {
+        if self.factor == 0 || rect.is_empty() || color.alpha() == 0 {
+            return;
+        }
+        let scaled = Rect::new(
+            self.anchor_x
+                .saturating_add(rect.x().saturating_mul(self.factor)),
+            self.anchor_y
+                .saturating_add(rect.y().saturating_mul(self.factor)),
+            rect.width().saturating_mul(self.factor),
+            rect.height().saturating_mul(self.factor),
+        );
+        self.origin.fill_rect(scaled, color);
+    }
+}
+
+/// [`Font`] decorator magnifying any wrapped [`Font`] by an integer pixel `factor` (`>= 1`).
+#[derive(Clone, Copy, Debug)]
+pub struct ScaledFont<T> {
+    origin: T,
+    factor: u32,
+}
+
+impl<T> ScaledFont<T> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: T, factor: u32) -> Self {
+        Self { origin, factor }
+    }
+}
+
+impl<T: Font> Font for ScaledFont<T> {
+    fn line_height(&self) -> u32 {
+        self.origin.line_height().saturating_mul(self.factor)
+    }
+
+    fn char_advance(&self, ch: char) -> u32 {
+        self.origin.char_advance(ch).saturating_mul(self.factor)
+    }
+
+    fn measure_width(&self, text: &str) -> u32 {
+        self.origin.measure_width(text).saturating_mul(self.factor)
+    }
+
+    fn paint_text<F: Framebuffer>(&self, fb: &mut F, x: u32, y: u32, text: &str, color: Color) {
+        if self.factor == 0 || color.alpha() == 0 {
+            return;
+        }
+        if self.factor == 1 {
+            self.origin.paint_text(fb, x, y, text, color);
+        } else {
+            let mut magnified = MagnifiedFramebuffer::new(fb, x, y, self.factor);
+            self.origin.paint_text(&mut magnified, 0, 0, text, color);
+        }
+    }
+}
+
+/// Immutable value object pairing a UTF-8 slice with an injected [`Font`] to measure visual
+/// widths and sub-range pen advances without procedural helpers or monospace assumptions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextRun<'a, T> {
+    text: &'a str,
+    font: T,
+}
+
+impl<'a, T> TextRun<'a, T> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(text: &'a str, font: T) -> Self {
+        Self { text, font }
+    }
+}
+
+impl<T: Font> TextRun<'_, T> {
+    /// Visual ink width of the full text run in pixels.
+    #[must_use]
+    pub fn width(&self) -> u32 {
+        self.font.measure_width(self.text)
+    }
+
+    /// Total horizontal pen advance of the full text run in pixels.
+    #[must_use]
+    pub fn advance(&self) -> u32 {
+        self.text.chars().fold(0u32, |acc, ch| {
+            acc.saturating_add(self.font.char_advance(ch))
+        })
+    }
+
+    /// Horizontal pen advance of `char_len` Unicode scalars starting at `char_start`.
+    #[must_use]
+    pub fn advance_range(&self, char_start: usize, char_len: usize) -> u32 {
+        self.text
+            .chars()
+            .skip(char_start)
+            .take(char_len)
+            .fold(0u32, |acc, ch| {
+                acc.saturating_add(self.font.char_advance(ch))
+            })
+    }
+}
+
+/// Deterministic [`Font`] fake for isolated unit testing of layout, wrapping, and decorators.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FakeFont {
+    line_height: u32,
+    char_advance: u32,
+}
+
+impl FakeFont {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(line_height: u32, char_advance: u32) -> Self {
+        Self {
+            line_height,
+            char_advance,
+        }
+    }
+}
+
+impl Font for FakeFont {
+    fn line_height(&self) -> u32 {
+        self.line_height
+    }
+
+    fn char_advance(&self, _ch: char) -> u32 {
+        self.char_advance
+    }
+
+    fn measure_width(&self, text: &str) -> u32 {
+        (text.chars().count() as u32).saturating_mul(self.char_advance)
+    }
+
+    fn paint_text<F: Framebuffer>(&self, fb: &mut F, x: u32, y: u32, text: &str, color: Color) {
+        if color.alpha() == 0 {
+            return;
+        }
+        let mut cursor_x = x;
+        for ch in text.chars() {
+            if ch != ' ' {
+                fb.fill_rect(
+                    Rect::new(cursor_x, y, self.char_advance, self.line_height),
+                    color,
+                );
+            }
+            cursor_x = cursor_x.saturating_add(self.char_advance);
+        }
+    }
+}
+
+type DefaultGlyphStack =
+    FallbackGlyph<LatinExtrasGlyphs<PunctuationGlyphs<LowercaseAsciiGlyphs<UppercaseAsciiGlyphs>>>>;
+
+/// Facade envelope composing Badger OS's complete default [`Font`] decorator stack
+/// (`ScaledFont<BitmapFont<FallbackGlyph<LatinExtrasGlyphs<PunctuationGlyphs<LowercaseAsciiGlyphs<UppercaseAsciiGlyphs>>>>>>`).
+#[derive(Clone, Copy, Debug)]
+pub struct SystemFont {
+    inner: ScaledFont<BitmapFont<DefaultGlyphStack>>,
+}
+
+impl SystemFont {
+    /// Primary code-free constructor at integer scale `factor`.
+    #[must_use]
+    pub const fn scaled(factor: u32) -> Self {
+        Self {
+            inner: ScaledFont::new(
+                BitmapFont::new(FallbackGlyph::new(
+                    LatinExtrasGlyphs::new(PunctuationGlyphs::new(LowercaseAsciiGlyphs::new(
+                        UppercaseAsciiGlyphs::new(),
+                    ))),
+                    '?',
+                )),
+                factor,
+            ),
+        }
+    }
+
+    /// Secondary constructor at crisp `1×` native scale.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self::scaled(1)
+    }
+}
+
+impl Default for SystemFont {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Font for SystemFont {
+    fn line_height(&self) -> u32 {
+        self.inner.line_height()
+    }
+
+    fn char_advance(&self, ch: char) -> u32 {
+        self.inner.char_advance(ch)
+    }
+
+    fn measure_width(&self, text: &str) -> u32 {
+        self.inner.measure_width(text)
+    }
+
+    fn paint_text<F: Framebuffer>(&self, fb: &mut F, x: u32, y: u32, text: &str, color: Color) {
+        self.inner.paint_text(fb, x, y, text, color);
     }
 }
 
@@ -537,47 +937,31 @@ impl Drawable for ProgressDots {
     }
 }
 
-/// Minimal 1-method contract resolving a 5×7 bitmap raster for a Unicode scalar.
-trait GlyphMap {
-    /// Returns the 7-row bitmap mask for `ch`, or `None` when unsupported by this map.
-    fn rows(&self, ch: char) -> Option<[u8; 7]>;
-}
+/// Base [`GlyphMap`] covering space, digits `0`–`9`, and uppercase ASCII letters `A`–`Z` on a
+/// crisp 5×9 baseline grid (cap height `7px`, `2px` descender reserve).
+///
+/// Honest contract: returns `None` for lowercase letters and punctuation so dedicated decorators
+/// ([`LowercaseAsciiGlyphs`], [`PunctuationGlyphs`], [`LatinExtrasGlyphs`], [`FallbackGlyph`])
+/// compose cleanly atop it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UppercaseAsciiGlyphs;
 
-/// Base [`GlyphMap`] covering uppercase/lowercase ASCII letters, digits, and core punctuation.
-#[derive(Clone, Copy)]
-struct AsciiGlyphs;
-
-impl AsciiGlyphs {
-    const fn new() -> Self {
+impl UppercaseAsciiGlyphs {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new() -> Self {
         Self
     }
 }
 
-impl GlyphMap for AsciiGlyphs {
-    fn rows(&self, ch: char) -> Option<[u8; 7]> {
-        Some(match ch.to_ascii_uppercase() {
+impl GlyphMap for UppercaseAsciiGlyphs {
+    fn line_height(&self) -> u32 {
+        9
+    }
+
+    fn glyph(&self, ch: char) -> Option<BitmapGlyph> {
+        let cap = match ch {
             ' ' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
-            '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
-            '#' => [0x0A, 0x1F, 0x0A, 0x0A, 0x1F, 0x0A, 0x00],
-            '%' => [0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03],
-            '&' => [0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D],
-            '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
-            ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
-            '*' => [0x00, 0x0A, 0x04, 0x1F, 0x04, 0x0A, 0x00],
-            '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
-            ',' => [0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08],
-            '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
-            '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x06],
-            '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
-            ':' => [0x00, 0x06, 0x06, 0x00, 0x06, 0x06, 0x00],
-            '=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
-            '>' => [0x10, 0x08, 0x04, 0x02, 0x04, 0x08, 0x10],
-            '?' => [0x0E, 0x11, 0x02, 0x04, 0x04, 0x00, 0x04],
-            '[' => [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E],
-            ']' => [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E],
-            '^' => [0x04, 0x0A, 0x11, 0x00, 0x00, 0x00, 0x00],
-            '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
-            '|' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
             '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
             '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
             '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
@@ -615,54 +999,188 @@ impl GlyphMap for AsciiGlyphs {
             'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
             'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
             _ => return None,
-        })
+        };
+        Some(BitmapGlyph::from_5x7_cap(cap))
     }
 }
 
-/// [`GlyphMap`] decorator adding German umlauts and typographic punctuation atop `origin`.
-#[derive(Clone, Copy)]
-struct LatinExtrasGlyphs<G> {
+/// [`GlyphMap`] decorator adding genuine lowercase ASCII letters `a`–`z` with true x-height
+/// (`5px`), ascenders (`b`, `d`, `f`, `h`, `i`, `k`, `l`, `t`), and `2px` descenders
+/// (`g`, `j`, `p`, `q`, `y`) atop `origin`.
+#[derive(Clone, Copy, Debug)]
+pub struct LowercaseAsciiGlyphs<G> {
+    origin: G,
+}
+
+impl<G> LowercaseAsciiGlyphs<G> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: G) -> Self {
+        Self { origin }
+    }
+}
+
+impl<G: GlyphMap> GlyphMap for LowercaseAsciiGlyphs<G> {
+    fn line_height(&self) -> u32 {
+        self.origin.line_height()
+    }
+
+    fn glyph(&self, ch: char) -> Option<BitmapGlyph> {
+        let rows = match ch {
+            'a' => [0x00, 0x00, 0x0E, 0x01, 0x0F, 0x11, 0x0F, 0x00, 0x00],
+            'b' => [0x10, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x1E, 0x00, 0x00],
+            'c' => [0x00, 0x00, 0x0E, 0x11, 0x10, 0x11, 0x0E, 0x00, 0x00],
+            'd' => [0x01, 0x01, 0x0F, 0x11, 0x11, 0x11, 0x0F, 0x00, 0x00],
+            'e' => [0x00, 0x00, 0x0E, 0x11, 0x1F, 0x10, 0x0E, 0x00, 0x00],
+            'f' => [0x06, 0x08, 0x1E, 0x08, 0x08, 0x08, 0x08, 0x00, 0x00],
+            'g' => [0x00, 0x00, 0x0F, 0x11, 0x11, 0x11, 0x0F, 0x01, 0x0E],
+            'h' => [0x10, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x11, 0x00, 0x00],
+            'i' => [0x04, 0x00, 0x0C, 0x04, 0x04, 0x04, 0x0E, 0x00, 0x00],
+            'j' => [0x02, 0x00, 0x06, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C],
+            'k' => [0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12, 0x00, 0x00],
+            'l' => [0x0C, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E, 0x00, 0x00],
+            'm' => [0x00, 0x00, 0x1A, 0x15, 0x15, 0x15, 0x15, 0x00, 0x00],
+            'n' => [0x00, 0x00, 0x1E, 0x11, 0x11, 0x11, 0x11, 0x00, 0x00],
+            'o' => [0x00, 0x00, 0x0E, 0x11, 0x11, 0x11, 0x0E, 0x00, 0x00],
+            'p' => [0x00, 0x00, 0x1E, 0x11, 0x11, 0x11, 0x1E, 0x10, 0x10],
+            'q' => [0x00, 0x00, 0x0F, 0x11, 0x11, 0x11, 0x0F, 0x01, 0x01],
+            'r' => [0x00, 0x00, 0x16, 0x19, 0x10, 0x10, 0x10, 0x00, 0x00],
+            's' => [0x00, 0x00, 0x0F, 0x10, 0x0E, 0x01, 0x1E, 0x00, 0x00],
+            't' => [0x08, 0x08, 0x1E, 0x08, 0x08, 0x09, 0x06, 0x00, 0x00],
+            'u' => [0x00, 0x00, 0x11, 0x11, 0x11, 0x11, 0x0F, 0x00, 0x00],
+            'v' => [0x00, 0x00, 0x11, 0x11, 0x11, 0x0A, 0x04, 0x00, 0x00],
+            'w' => [0x00, 0x00, 0x11, 0x15, 0x15, 0x15, 0x0A, 0x00, 0x00],
+            'x' => [0x00, 0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x00, 0x00],
+            'y' => [0x00, 0x00, 0x11, 0x11, 0x11, 0x11, 0x0F, 0x01, 0x0E],
+            'z' => [0x00, 0x00, 0x1F, 0x02, 0x04, 0x08, 0x1F, 0x00, 0x00],
+            _ => return self.origin.glyph(ch),
+        };
+        Some(BitmapGlyph::from_5x9(rows))
+    }
+}
+
+/// [`GlyphMap`] decorator adding the complete printable ASCII punctuation and symbol set
+/// (`!`, `"`, `#`, `$`, `%`, `&`, `'`, `(`, `)`, `*`, `+`, `,`, `-`, `.`, `/`, `:`, `;`, `<`, `=`,
+/// `>`, `?`, `@`, `[`, `\`, `]`, `^`, `_`, `` ` ``, `{`, `|`, `}`, `~`) atop `origin`.
+#[derive(Clone, Copy, Debug)]
+pub struct PunctuationGlyphs<G> {
+    origin: G,
+}
+
+impl<G> PunctuationGlyphs<G> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: G) -> Self {
+        Self { origin }
+    }
+}
+
+impl<G: GlyphMap> GlyphMap for PunctuationGlyphs<G> {
+    fn line_height(&self) -> u32 {
+        self.origin.line_height()
+    }
+
+    fn glyph(&self, ch: char) -> Option<BitmapGlyph> {
+        let rows = match ch {
+            '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04, 0x00, 0x00],
+            '"' => [0x0A, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+            '#' => [0x0A, 0x1F, 0x0A, 0x0A, 0x1F, 0x0A, 0x00, 0x00, 0x00],
+            '$' => [0x04, 0x0F, 0x14, 0x0E, 0x05, 0x1E, 0x04, 0x00, 0x00],
+            '%' => [0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03, 0x00, 0x00],
+            '&' => [0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D, 0x00, 0x00],
+            '\'' => [0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+            '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02, 0x00, 0x00],
+            ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08, 0x00, 0x00],
+            '*' => [0x00, 0x0A, 0x04, 0x1F, 0x04, 0x0A, 0x00, 0x00, 0x00],
+            '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00, 0x00, 0x00],
+            ',' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x06, 0x04, 0x08],
+            '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00, 0x00, 0x00],
+            '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x06, 0x00, 0x00],
+            '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10, 0x00, 0x00],
+            ':' => [0x00, 0x06, 0x06, 0x00, 0x06, 0x06, 0x00, 0x00, 0x00],
+            ';' => [0x00, 0x00, 0x06, 0x06, 0x00, 0x06, 0x06, 0x04, 0x08],
+            '<' => [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02, 0x00, 0x00],
+            '=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00, 0x00, 0x00],
+            '>' => [0x10, 0x08, 0x04, 0x02, 0x04, 0x08, 0x10, 0x00, 0x00],
+            '?' => [0x0E, 0x11, 0x02, 0x04, 0x04, 0x00, 0x04, 0x00, 0x00],
+            '@' => [0x0E, 0x11, 0x17, 0x15, 0x17, 0x10, 0x0E, 0x00, 0x00],
+            '[' => [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E, 0x00, 0x00],
+            '\\' => [0x10, 0x08, 0x08, 0x04, 0x02, 0x02, 0x01, 0x00, 0x00],
+            ']' => [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E, 0x00, 0x00],
+            '^' => [0x04, 0x0A, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+            '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F, 0x00],
+            '`' => [0x08, 0x04, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+            '{' => [0x02, 0x04, 0x04, 0x08, 0x04, 0x04, 0x02, 0x00, 0x00],
+            '|' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x00],
+            '}' => [0x08, 0x04, 0x04, 0x02, 0x04, 0x04, 0x08, 0x00, 0x00],
+            '~' => [0x00, 0x00, 0x08, 0x15, 0x02, 0x00, 0x00, 0x00, 0x00],
+            _ => return self.origin.glyph(ch),
+        };
+        Some(BitmapGlyph::from_5x9(rows))
+    }
+}
+
+/// [`GlyphMap`] decorator adding distinct uppercase/lowercase German umlauts (`Ä`/`ä`, `Ö`/`ö`,
+/// `Ü`/`ü`, `ß`) and typographic punctuation (`·`, `•`, `–`, `—`) atop `origin`.
+#[derive(Clone, Copy, Debug)]
+pub struct LatinExtrasGlyphs<G> {
     origin: G,
 }
 
 impl<G> LatinExtrasGlyphs<G> {
-    const fn new(origin: G) -> Self {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: G) -> Self {
         Self { origin }
     }
 }
 
 impl<G: GlyphMap> GlyphMap for LatinExtrasGlyphs<G> {
-    fn rows(&self, ch: char) -> Option<[u8; 7]> {
-        match ch {
-            'ä' | 'Ä' => Some([0x0A, 0x00, 0x0E, 0x11, 0x1F, 0x11, 0x11]),
-            'ö' | 'Ö' => Some([0x0A, 0x00, 0x0E, 0x11, 0x11, 0x11, 0x0E]),
-            'ü' | 'Ü' => Some([0x0A, 0x00, 0x11, 0x11, 0x11, 0x11, 0x0E]),
-            'ß' => Some([0x0E, 0x11, 0x12, 0x1C, 0x12, 0x11, 0x1E]),
-            '·' | '•' => Some([0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00]),
-            '–' | '—' => Some([0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00]),
-            _ => self.origin.rows(ch),
-        }
+    fn line_height(&self) -> u32 {
+        self.origin.line_height()
+    }
+
+    fn glyph(&self, ch: char) -> Option<BitmapGlyph> {
+        let rows = match ch {
+            'Ä' => [0x0A, 0x00, 0x0E, 0x11, 0x1F, 0x11, 0x11, 0x00, 0x00],
+            'Ö' => [0x0A, 0x00, 0x0E, 0x11, 0x11, 0x11, 0x0E, 0x00, 0x00],
+            'Ü' => [0x0A, 0x00, 0x11, 0x11, 0x11, 0x11, 0x0E, 0x00, 0x00],
+            'ä' => [0x0A, 0x00, 0x0E, 0x01, 0x0F, 0x11, 0x0F, 0x00, 0x00],
+            'ö' => [0x00, 0x0A, 0x00, 0x0E, 0x11, 0x11, 0x0E, 0x00, 0x00],
+            'ü' => [0x0A, 0x00, 0x11, 0x11, 0x11, 0x11, 0x0F, 0x00, 0x00],
+            'ß' => [0x0E, 0x11, 0x12, 0x1C, 0x12, 0x11, 0x1E, 0x00, 0x00],
+            '·' | '•' => [0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00],
+            '–' | '—' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00, 0x00, 0x00],
+            _ => return self.origin.glyph(ch),
+        };
+        Some(BitmapGlyph::from_5x9(rows))
     }
 }
 
 /// [`GlyphMap`] decorator substituting `fallback` whenever `origin` does not map a scalar.
-#[derive(Clone, Copy)]
-struct FallbackGlyph<G> {
+#[derive(Clone, Copy, Debug)]
+pub struct FallbackGlyph<G> {
     origin: G,
     fallback: char,
 }
 
 impl<G> FallbackGlyph<G> {
-    const fn new(origin: G, fallback: char) -> Self {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: G, fallback: char) -> Self {
         Self { origin, fallback }
     }
 }
 
 impl<G: GlyphMap> GlyphMap for FallbackGlyph<G> {
-    fn rows(&self, ch: char) -> Option<[u8; 7]> {
+    fn line_height(&self) -> u32 {
+        self.origin.line_height()
+    }
+
+    fn glyph(&self, ch: char) -> Option<BitmapGlyph> {
         self.origin
-            .rows(ch)
-            .or_else(|| self.origin.rows(self.fallback))
+            .glyph(ch)
+            .or_else(|| self.origin.glyph(self.fallback))
     }
 }
 
@@ -753,16 +1271,122 @@ mod tests {
     }
 
     #[test]
-    fn glyph_map_decorators_resolve_ampersand_latin_extras_and_fallback() {
-        let base = AsciiGlyphs::new();
-        assert!(base.rows('&').is_some());
-        assert!(base.rows('ä').is_none());
-        assert!(base.rows('\u{FFFD}').is_none());
+    fn glyph_map_decorators_are_honest_complete_and_distinct_for_lowercase_and_umlauts() {
+        let base = UppercaseAsciiGlyphs::new();
+        assert!(base.glyph('A').is_some());
+        assert!(base.glyph('a').is_none());
+        assert!(base.glyph('&').is_none());
+        assert!(base.glyph('ä').is_none());
+        assert!(base.glyph('\u{FFFD}').is_none());
 
-        let composed = FallbackGlyph::new(LatinExtrasGlyphs::new(base), '?');
-        assert_ne!(composed.rows('&'), composed.rows('?'));
-        assert_ne!(composed.rows('|'), composed.rows('?'));
-        assert!(composed.rows('ä').is_some());
-        assert_eq!(composed.rows('\u{FFFD}'), composed.rows('?'));
+        let with_lower = LowercaseAsciiGlyphs::new(base);
+        let with_punct = PunctuationGlyphs::new(with_lower);
+        let with_latin = LatinExtrasGlyphs::new(with_punct);
+        let composed = FallbackGlyph::new(with_latin, '?');
+
+        // Every printable ASCII character (0x20..=0x7E) is mapped natively without fallback.
+        for code in 0x20u8..=0x7Eu8 {
+            let ch = code as char;
+            assert!(
+                with_punct.glyph(ch).is_some(),
+                "printable ASCII '{ch}' must be natively mapped"
+            );
+        }
+
+        // Every lowercase letter 'a'..'z' has a genuinely distinct glyph from 'A'..'Z'.
+        for lower in 'a'..='z' {
+            let upper = lower.to_ascii_uppercase();
+            assert_ne!(
+                with_lower.glyph(lower),
+                with_lower.glyph(upper),
+                "lowercase '{lower}' must differ from uppercase '{upper}'"
+            );
+        }
+
+        // True descenders paint ink below row 6 (rows 7..=8).
+        for ch in ['g', 'j', 'p', 'q', 'y'] {
+            let glyph = with_lower.glyph(ch).unwrap();
+            let has_descender = (7..9).any(|r| (0..5).any(|c| glyph.is_lit(c, r)));
+            assert!(has_descender, "'{ch}' must render a true descender");
+        }
+
+        // Distinct uppercase & lowercase German umlauts + Eszett + fallback.
+        for (lo, hi) in [('ä', 'Ä'), ('ö', 'Ö'), ('ü', 'Ü')] {
+            assert!(with_latin.glyph(lo).is_some());
+            assert!(with_latin.glyph(hi).is_some());
+            assert_ne!(with_latin.glyph(lo), with_latin.glyph(hi));
+        }
+        assert!(with_latin.glyph('ß').is_some());
+        assert_ne!(composed.glyph('{'), composed.glyph('?'));
+        assert_ne!(composed.glyph(';'), composed.glyph('?'));
+        assert_eq!(composed.glyph('\u{FFFD}'), composed.glyph('?'));
+    }
+
+    #[test]
+    fn scaled_font_decorator_magnifies_metrics_and_pixels_polymorphically() {
+        let fake = FakeFont::new(9, 6);
+        let scaled_fake = ScaledFont::new(fake, 2);
+        assert_eq!(scaled_fake.line_height(), 18);
+        assert_eq!(scaled_fake.char_advance('a'), 12);
+        assert_eq!(scaled_fake.measure_width("ab"), 24);
+
+        // BitmapFont + ScaledFont renders distinct pixel footprints for "abc" vs "ABC".
+        let ink = Color::rgb(0x11, 0x22, 0x33);
+        let font_1x = SystemFont::new();
+        let font_2x = SystemFont::scaled(2);
+        assert_eq!(font_2x.line_height(), font_1x.line_height() * 2);
+        assert_eq!(
+            font_2x.measure_width("Hello"),
+            font_1x.measure_width("Hello") * 2
+        );
+
+        let mut fb_lo = FakeFramebuffer::<{ 48 * 24 }>::new(48, 24).unwrap();
+        let mut fb_hi = FakeFramebuffer::<{ 48 * 24 }>::new(48, 24).unwrap();
+        font_1x.paint_text(&mut fb_lo, 2, 2, "abc", ink);
+        font_1x.paint_text(&mut fb_hi, 2, 2, "ABC", ink);
+        assert_ne!(fb_lo.pixels(), fb_hi.pixels());
+
+        let mut fb_2x = FakeFramebuffer::<{ 64 * 32 }>::new(64, 32).unwrap();
+        font_2x.paint_text(&mut fb_2x, 4, 4, "g", ink);
+        // Every 2×2 magnified pixel block of 'g' (including its descender) paints solid ink.
+        let mut lit_2x = 0u32;
+        for y in 4..22 {
+            for x in 4..14 {
+                if fb_2x.get_pixel(x, y) == ink {
+                    lit_2x += 1;
+                }
+            }
+        }
+        let mut fb_1x = FakeFramebuffer::<{ 64 * 32 }>::new(64, 32).unwrap();
+        font_1x.paint_text(&mut fb_1x, 4, 4, "g", ink);
+        let mut lit_1x = 0u32;
+        for y in 4..13 {
+            for x in 4..9 {
+                if fb_1x.get_pixel(x, y) == ink {
+                    lit_1x += 1;
+                }
+            }
+        }
+        assert!(lit_1x > 0);
+        assert_eq!(lit_2x, lit_1x * 4);
+
+        // ScaledFont<FakeFont> magnifies fill_rect calls cleanly and TextRun measures sub-ranges.
+        let mut fb_fake = FakeFramebuffer::<{ 64 * 32 }>::new(64, 32).unwrap();
+        scaled_fake.paint_text(&mut fb_fake, 2, 2, "a", ink);
+        assert_eq!(fb_fake.get_pixel(2, 2), ink);
+        assert_eq!(fb_fake.get_pixel(13, 19), ink);
+        assert_eq!(fb_fake.get_pixel(14, 2), Color::TRANSPARENT);
+
+        let run = TextRun::new("hello", font_1x);
+        assert_eq!(run.advance(), 30);
+        assert_eq!(run.advance_range(1, 3), 18);
+        assert_eq!(run.width(), 29);
+
+        // BitmapGlyph clamps oversized dimensions safely without panicking.
+        let clamped = BitmapGlyph::new(25, 40, 8, [0xFF; MAX_GLYPH_ROWS]);
+        assert_eq!(clamped.width(), 8);
+        assert_eq!(clamped.height(), MAX_GLYPH_ROWS as u32);
+        assert!(clamped.is_lit(7, (MAX_GLYPH_ROWS - 1) as u32));
+        assert!(!clamped.is_lit(8, 0));
     }
 }
