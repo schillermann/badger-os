@@ -68,6 +68,35 @@ Konsolidierte Checkliste aller noch offenen Aufgaben aus [`DESKTOP_AUDIT_CHECKLI
 - [ ] **Sprache & Tastaturlayout pro Task / Dokument**
   - Optionales `Task::language: Option<LanguageTag>` (z. B. linker Split `DE` + DE-QWERTZ, rechter Split `EN` + US-QWERTY mit automatischem Wechsel beim Fokus).
 
+### E. Fundamentale Architektur-, Skalierungs- & Sicherheitslücken (`Grundprobleme`)
+
+- [ ] **EL1-Boot-Stack-Flaschenhals auflösen (256-KiB-Kernel-Stack trägt aktuell das gesamte OS)**
+  - Solange Boot-Bring-up, Treiber, `LogStore`, `badger-storage`, Compositor, Intent, Apps und Self-Tests gemeinsam auf dem einen 256-KiB-EL1-Stack laufen, erzeugen Value-Rückgaben großer `no_std`-Typen (`UiTree`, `ContentCatalog`, `VersionRegistry`, `LogStore`) Debug-Stack-Overflows (`__stack_guard_start`) und erzwingen `.bss`-Workarounds sowie `opt-level`-Overrides in `Cargo.toml`.
+  - Ziel: Durch Extraktion in `services/desktop` + EL0-Prozesse (eigener Stack & Adressraum pro Service/App) und Ausgabepuffer (`&mut ...`) an heißen Grenzen dauerhaft beseitigen.
+- [ ] **Zero-Heap-Grenze sauber zwischen Kernel und Userspace ziehen (Skalierung über Mini-Limits hinaus)**
+  - Kernel (`badger-core`, Treiber, `badger-abi`) bleibt 100 % Zero-Heap; in EL0-Apps und Storage-Indizes sprengen feste Compile-Time-Arrays (`TextBuffer::<1024>`, `DEFAULT_MAX_CATALOG_RECORDS = 16`, `VersionRegistry = 16 × 8`, 1-Chunk-`RootCatalog` mit 472 Bytes / ~12 gepinnten Blobs) aber die Alltagstauglichkeit.
+  - Ziel: Quota-begrenzte dynamische EL0-Speicher-/Seitenverwaltung für Apps sowie mehrstufige/paginierte Indizes (z. B. B-Tree/HAMT) über `badger-store` für tausende Objekte und lange Dokumente.
+- [ ] **„Sicherheits-Inseln“ im echten Boot-Pfad scharf schalten (keine Demo-Umgehungen)**
+  - Bestehende getestete Sicherheitsbausteine wirklich aktiv im Live-Desktop verdrahten: `RealmStorage` (AEAD-Verschlüsselung + Crypto-Shredding) statt unverschlüsseltem `LogStore`, `El0AppHost` statt EL1-`LocalAppHost`, echtes Login über `RealmGate` statt Demo-Auto-Login (`mario` / `password`), sowie persistente Benutzerkonten, `UserIntentProfile` und `SettingsState` im verschlüsselten User-Realm.
+- [ ] **Echte Hardware-Entropie, CSPRNG & Memory-Hard-KDF einführen**
+  - Aktuell nutzen `ProvisionedAuthority` (`0xBADC_0FFE_E000_0000`) und `SlidingAslrBias` (ASLR) konstante/deterministische Seeds ohne Hardware-Entropie; `RealmKey::derive_from_passphrase` nutzt iteriertes SHA-256 statt einer memory-hard KDF.
+  - Ziel: Hardware-Entropiequelle (`virtio-rng`, ARM `RNDR`, x86 `RDRAND`/`RDSEED`) + CSPRNG für ASLR, Session-Tokens, AEAD-Nonces und Salze; Upgrade der Passphrase-KDF auf Argon2id (oder scrypt) mit einstellbarem Memory-Budget.
+- [ ] **Statische Generik-Türme an Subsystem-Grenzen aufbrechen**
+  - Tief geschachtelte generische Typen (`GatedDesktop<..., AuditedNoteArchive<MaxBytesNoteArchive<VersionedNoteArchive<RetainedObjects<DeduplicatedObjects<StoreVersionedObjects<...>>>>>>>`) blähen Compile-Zeiten, Binary-Größe (Monomorphisierung) und Stack-Frames auf und machen Fehlermeldungen schwer lesbar.
+  - Ziel: Generische Decorators innerhalb von Crates behalten, aber an Subsystem-Grenzen konsequent über EL0-IPC oder dünne Trait-Objekte (wie `StoreLedger<'a>(&mut dyn ObjectStore)`) entkoppeln.
+- [ ] **Echtes Multicore (SMP) statt Single-Core-Bring-up**
+  - Core 1–3 werden aktuell geparkt; statische Helfer wie `OnceDmaSlot` (`unsafe impl Sync`) beruhen auf Single-Core-Annahmen.
+  - Ziel: Sekundär-Core-Bring-up (PSCI / APIC), IPIs, TLB-Shootdowns, echte Synchronisationsprimitive und mehrkernfähiger Scheduler.
+- [ ] **Reale Hardware-Treiber jenseits der QEMU-VirtIO-Blase**
+  - Für echte Classic PCs und Raspberry Pi fehlen noch echte Peripherietreiber: USB-HID / xHCI (Tastatur & Maus ohne VirtIO), NVMe/AHCI, reales ACPI-Power-Management und perspektivisch WLAN/Ethernet-NICs.
+- [ ] **Vollständiger Netzwerk-Stack (IP / DHCP / DNS / TCP / UDP / TLS 1.3)**
+  - `virtio-net` und die 3-Tier-`NetCap`-Policy (`Offline` / `LAN-Only` / `Internet-Only`) arbeiten bislang nur auf Ethernet-Frame-Ebene; für isolierte `WebSearch`, Updates oder Netzwerk-Apps fehlt ein sicherer, isolierter EL0-Netzwerk-Stack inklusive TLS 1.3.
+- [ ] **Kryptografische App-Signaturen & A/B-OS-Updates mit Rollback**
+  - `badger-loader` prüft aktuell SHA-256-Digests; für echte Software-Installation fehlen asymmetrische Signaturen (z. B. Ed25519) für App-Bundles sowie atomare A/B-System-Updates.
+- [ ] **Grafik-, Font- & Audio-Fundament für echten Desktop-Alltag**
+  - Aktuell rendert `badger-compositor` per CPU mit einer 5×9-Latin-1-Bitmap-Font und ohne Audio-Subsystem.
+  - Ziel: Vollständige Unicode-Vektor-/Anti-Aliasing-Font-Rasterisierung, Widget-basiertes Damage-Clipping für 1080p/4K sowie ein capability-geschütztes Audio-Subsystem (`virtio-sound` / HDA / I2S) angebunden an `badger-privacy::MediaBroker`.
+
 ---
 
 ## 2. Was ich tun würde, wenn ich komplett freie Hand hätte
