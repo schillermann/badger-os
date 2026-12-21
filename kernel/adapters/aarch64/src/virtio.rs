@@ -169,18 +169,20 @@ impl VirtioSelfTest {
         let total_sectors = blk_driver.sector_count();
         assert!(total_sectors >= 16, "VirtIO-Blk disk too small");
 
-        // Exercise BoundedBlock + CountedBlock on real DMA write -> flush -> read round-trip.
-        let mut blk = CountedBlock::new(BoundedBlock::new(blk_driver, 0, total_sectors));
+        // Exercise BoundedBlock + CountedBlock on the final scratch sector so sectors
+        // `0..total_sectors - 1` remain untouched for durable `badger-store::LogStore` persistence.
+        let scratch_sector = total_sectors - 1;
+        let mut blk = CountedBlock::new(BoundedBlock::new(blk_driver, scratch_sector, 1));
         let mut tx_sector = [0_u8; SECTOR_SIZE];
         tx_sector[..16].copy_from_slice(b"BADGER-VIRTIO-OK");
         tx_sector[504..512].copy_from_slice(&0xbad6_e205_cafe_babe_u64.to_le_bytes());
         blk.write_sector(SectorId::new(0), &tx_sector)
-            .expect("VirtIO-Blk sector 0 write failed");
+            .expect("VirtIO-Blk scratch sector write failed");
         blk.flush().expect("VirtIO-Blk flush failed");
 
         let mut rx_sector = [0_u8; SECTOR_SIZE];
         blk.read_sector(SectorId::new(0), &mut rx_sector)
-            .expect("VirtIO-Blk sector 0 read failed");
+            .expect("VirtIO-Blk scratch sector read failed");
         assert_eq!(rx_sector, tx_sector, "VirtIO-Blk DMA read-back mismatch");
         assert_eq!(blk.writes(), 1);
         assert_eq!(blk.reads(), 1);

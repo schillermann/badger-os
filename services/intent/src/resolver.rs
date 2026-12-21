@@ -433,6 +433,8 @@ pub enum StandardVerb {
     MoveLineDown,
     NextDiagnostic,
     ToggleMode,
+    Save,
+    PreviousVersion,
 }
 
 /// Text source for an [`AppCommandSpec`]: either a semantic OS [`StandardVerb`] resolved through
@@ -1898,9 +1900,11 @@ mod tests {
     fn app_command_lookup_resolves_standard_verbs_per_language_without_false_friends() {
         use crate::language::GermanPack;
 
-        const COMMANDS: [AppCommandSpec; 2] = [
+        const COMMANDS: [AppCommandSpec; 4] = [
             AppCommandSpec::verb(1, StandardVerb::Undo, "U"),
             AppCommandSpec::verb(17, StandardVerb::Bold, "B"),
+            AppCommandSpec::verb(22, StandardVerb::Save, "CTRL+ENTER"),
+            AppCommandSpec::verb(23, StandardVerb::PreviousVersion, ""),
         ];
 
         // German language pack: "rückgängig" -> "Rückgängig", "fett" -> "Fett",
@@ -1930,16 +1934,44 @@ mod tests {
         assert_eq!(bold_top.label_text().as_str(), "Fett");
         assert_eq!(bold_top.shortcut_badge(), Some("B"));
 
+        let de_save = de_lookup.resolve("speichern");
+        let save_top = de_save.top().expect("german save match");
+        assert_eq!(save_top.label_text().as_str(), "Speichern");
+        assert_eq!(save_top.shortcut_badge(), Some("CTRL+ENTER"));
+
+        let de_prev = de_lookup.resolve("vorherige version");
+        assert_eq!(
+            de_prev
+                .top()
+                .expect("german previous version")
+                .label_text()
+                .as_str(),
+            "Vorherige Version"
+        );
+
         // False-friend regression: "bald" (German "soon") must NOT match Bold!
         assert!(de_lookup.resolve("bald").is_empty());
 
-        // English language pack: "undo" -> "Undo", "bold" -> "Bold".
+        // English language pack: "undo" -> "Undo", "bold" -> "Bold", "save" -> "Save".
         let en_lookup =
             AppCommandLookup::new(FakeIntentLookup::new(ProposalList::empty()), 7, &COMMANDS);
         let en_undo = en_lookup.resolve("undo");
         assert_eq!(en_undo.top().unwrap().label_text().as_str(), "Undo");
         let en_bold = en_lookup.resolve("bold");
         assert_eq!(en_bold.top().unwrap().label_text().as_str(), "Bold");
+        let en_save = en_lookup.resolve("save");
+        assert_eq!(en_save.top().unwrap().label_text().as_str(), "Save");
+        assert_eq!(en_save.top().unwrap().shortcut_badge(), Some("CTRL+ENTER"));
+        let en_prev = en_lookup.resolve("previous version");
+        assert_eq!(
+            en_prev
+                .top()
+                .expect("english previous version")
+                .label_text()
+                .as_str(),
+            "Previous Version"
+        );
+        assert!(en_lookup.resolve("speichern").is_empty());
         assert!(en_lookup.resolve("fett").is_empty());
 
         // QuickActionLookup is also strictly language-pure ("heller" does not fire in EN).

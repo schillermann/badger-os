@@ -9,6 +9,7 @@ use crate::buffer::{Selection, TextBuffer};
 use crate::diagnostics::{BracketDiagnostics, Diagnostic, DiagnosticSource, NullDiagnostics};
 use crate::mode::{DocumentKind, EditorMode, EditorStrings, ZoomLevel};
 use crate::session::EditorSession;
+use crate::storage::SaveStatus;
 use crate::structure::{ClampedLens, CodeLens, ProseLens, StructureLens};
 
 /// Default maximum visible document lines emitted by [`TextViewportUi`].
@@ -198,9 +199,23 @@ impl<U> ModeHudUi<U> {
     }
 }
 
-impl<U: UiTreeSource> UiTreeSource for ModeHudUi<U> {
-    fn ui_tree(&mut self) -> Result<UiTree, UiFault> {
-        let mut tree = self.origin.ui_tree()?;
+/// Non-generic value object applying [`HudState`] header/diagnostic chrome to a [`UiTree`]
+/// (compiled once in `badger-text` to keep bare-metal stack frames minimal).
+#[derive(Clone, Copy, Debug)]
+pub struct AppliedModeHud {
+    hud: HudState,
+}
+
+impl AppliedModeHud {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(hud: HudState) -> Self {
+        Self { hud }
+    }
+
+    /// Appends [`HudState`] metadata and active diagnostic bar onto `tree`.
+    #[inline(never)]
+    pub fn apply(self, mut tree: UiTree) -> Result<UiTree, UiFault> {
         let mut meta = BoundedLine::empty();
         self.hud
             .stats
@@ -213,6 +228,104 @@ impl<U: UiTreeSource> UiTreeSource for ModeHudUi<U> {
             tree = tree.with(0, UiNode::status_bar(diag_line.as_str())?)?;
         }
         Ok(tree)
+    }
+}
+
+impl<U: UiTreeSource> UiTreeSource for ModeHudUi<U> {
+    fn ui_tree(&mut self) -> Result<UiTree, UiFault> {
+        let tree = self.origin.ui_tree()?;
+        AppliedModeHud::new(self.hud).apply(tree)
+    }
+}
+
+/// [`UiTreeSource`] decorator enriching `origin`'s [`UiNode::HeaderMeta`] with the localized
+/// [`SaveStatus`] (`"saved"` / `"gespeichert"`, `"unsaved"` / `"ungespeichert"`) and appending a
+/// bottom [`UiNode::StatusBar`] notice whenever the most recent save failed.
+#[derive(Debug)]
+pub struct SavedHudUi<U> {
+    origin: U,
+    status: SaveStatus,
+    strings: EditorStrings,
+}
+
+impl<U> SavedHudUi<U> {
+    /// Code-free primary constructor wrapping `origin` with `status` and localized `strings`.
+    #[must_use]
+    pub const fn with_strings(origin: U, status: SaveStatus, strings: EditorStrings) -> Self {
+        Self {
+            origin,
+            status,
+            strings,
+        }
+    }
+
+    /// Secondary constructor wrapping `origin` using English default strings.
+    #[must_use]
+    pub const fn new(origin: U, status: SaveStatus) -> Self {
+        Self::with_strings(origin, status, EditorStrings::english())
+    }
+}
+
+/// Non-generic value object applying localized [`SaveStatus`] chrome to an existing [`UiTree`]
+/// (compiled once in `badger-text` to keep bare-metal stack frames tiny).
+#[derive(Clone, Copy, Debug)]
+pub struct AppliedSaveHud {
+    status: SaveStatus,
+    strings: EditorStrings,
+}
+
+impl AppliedSaveHud {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(status: SaveStatus, strings: EditorStrings) -> Self {
+        Self { status, strings }
+    }
+
+    /// Enriches `source` with localized save-status header metadata and failure notice.
+    #[inline(never)]
+    pub fn apply(self, source: UiTree) -> Result<UiTree, UiFault> {
+        let badge = self.status.label_in(self.strings);
+        let mut enriched = UiTree::empty();
+        let mut had_header = false;
+        let mut had_status_bar = false;
+
+        for element in source.elements() {
+            let depth = element.depth();
+            let node = match element.node() {
+                UiNode::HeaderMeta(_) => {
+                    had_header = true;
+                    let mut line = BoundedLine::empty();
+                    let _ = write!(line, "{} | {}", element.node().text_str(), badge);
+                    UiNode::header_meta(line.as_str())?
+                }
+                UiNode::StatusBar(_) => {
+                    had_status_bar = true;
+                    element.node()
+                }
+                other => other,
+            };
+            enriched = enriched.with(depth, node)?;
+        }
+
+        if !had_header {
+            enriched = enriched.with(0, UiNode::header_meta(badge)?)?;
+        }
+
+        if let Some(err_label) = self.status.failure_label_in(self.strings) {
+            if !had_status_bar {
+                let mut err_line = BoundedLine::empty();
+                let _ = write!(err_line, "! {err_label}");
+                enriched = enriched.with(0, UiNode::status_bar(err_line.as_str())?)?;
+            }
+        }
+        Ok(enriched)
+    }
+}
+
+impl<U: UiTreeSource> UiTreeSource for SavedHudUi<U> {
+    fn ui_tree(&mut self) -> Result<UiTree, UiFault> {
+        let source = self.origin.ui_tree()?;
+        AppliedSaveHud::new(self.status, self.strings).apply(source)
     }
 }
 

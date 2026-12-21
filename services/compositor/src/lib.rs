@@ -35,9 +35,11 @@ pub mod theme;
 pub mod ui;
 
 pub use app::{
-    AppAuditEvent, AppAuditLog, AppCommandSpec, AppHost, AppInput, AuditedAppHost, CommandText,
-    DefaultLocalized, FakeAppHost, FallbackLocalized, LanguageEntry, LanguageTag, Localized,
-    RingAppAuditLog, StandardVerb, VerifiedAppHost, DEFAULT_APP_AUDIT_CAP,
+    AppAuditEvent, AppAuditLog, AppCommandSpec, AppHost, AppInput, AuditedAppHost, AutoSaveHost,
+    CommandText, DefaultLocalized, FakeAppHost, FallbackLocalized, FixedClock, HostClock,
+    LanguageEntry, LanguageTag, Localized, RingAppAuditLog, SharedClock, StandardVerb, TaskId,
+    TaskKind, VerifiedAppHost, DEFAULT_APP_AUDIT_CAP, DEFAULT_AUTO_SAVE_IDLE_MS,
+    DEFAULT_AUTO_SAVE_SLOTS,
 };
 pub use font::{
     BitmapFont, BitmapGlyph, DiagonalGradient, FakeFont, FallbackGlyph, FilledDisc, Font, GlyphMap,

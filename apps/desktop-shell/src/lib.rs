@@ -30,8 +30,9 @@ use badger_intent::{
     WebSearchResults, MAX_CONFIRMATION_BYTES,
 };
 use badger_text::{
-    ClampedLens, DocumentKind, DualModeKeymap, EditorMode, EditorSession, Keymap, NullDiagnostics,
-    ProseLens, TextBuffer, TextKey, ViewState,
+    ClampedLens, ContentHash, DocumentKind, DocumentStoreFault, DualModeKeymap, EditorMode,
+    EditorSession, EditorStrings, Keymap, NoteArchive, NoteTarget, NullDiagnostics, ObjectId,
+    ProseLens, SaveStatus, SavedNote, TextBuffer, TextKey, VersionKind, ViewState,
 };
 use badger_workspace::{
     AppSize, InlineText, RailMode, SplitSlot, TaskEntry, TaskId, TaskKind, Workspace,
@@ -241,7 +242,9 @@ type NoteSession =
 
 struct NoteEditorSlot {
     task_id: TaskId,
+    object_id: Option<ObjectId>,
     session: NoteSession,
+    save_status: SaveStatus,
 }
 
 /// Bounded zero-heap pool of live [`badger_text::EditorSession`] instances keyed by [`TaskId`].
@@ -291,8 +294,46 @@ impl NoteEditorPool {
             NullDiagnostics::new(),
             badger_text::DiagnosticList::empty(),
         );
-        self.slots[idx] = Some(NoteEditorSlot { task_id, session });
+        self.slots[idx] = Some(NoteEditorSlot {
+            task_id,
+            object_id: None,
+            session,
+            save_status: SaveStatus::Unsaved,
+        });
         &mut self.slots[idx].as_mut().unwrap().session
+    }
+
+    fn slot_mut(&mut self, task_id: TaskId) -> Option<&mut NoteEditorSlot> {
+        self.slots
+            .iter_mut()
+            .flatten()
+            .find(|s| s.task_id == task_id)
+    }
+
+    fn open_saved(
+        &mut self,
+        task_id: TaskId,
+        object_id: Option<ObjectId>,
+        text: &str,
+        hash: ContentHash,
+        revision: u32,
+        language: LanguageTag,
+    ) {
+        let session = self.get_or_open(task_id, text);
+        let buf = TextBuffer::<NOTE_DOC_CAP>::parse(text).unwrap_or_else(|_| TextBuffer::empty());
+        let mut loaded = EditorSession::new(
+            buf,
+            ViewState::initial(DocumentKind::Prose),
+            ClampedLens::new(ProseLens::new()),
+            NullDiagnostics::new(),
+            badger_text::DiagnosticList::empty(),
+        );
+        loaded.set_language(language);
+        *session = loaded;
+        if let Some(slot) = self.slot_mut(task_id) {
+            slot.object_id = object_id;
+            slot.save_status = SaveStatus::Saved { hash, revision };
+        }
     }
 
     fn remove(&mut self, task_id: TaskId) {
@@ -740,6 +781,82 @@ impl<B: WebSearch> DesktopShell<B> {
     /// a [`ProfileVault`].
     pub fn save_intent_profile<V: ProfileVault>(&self, vault: &mut V) -> Result<(), ProfileFault> {
         vault.save(self.intent_engine.profile())
+    }
+
+    /// Explicitly saves the currently focused note editor session into any ADR-002 [`NoteArchive`]
+    /// (per ADR-004), returning the content-addressed [`SavedNote`] receipt or `Ok(None)` when no
+    /// note task is focused.
+    pub fn save_focused_note<A: NoteArchive>(
+        &mut self,
+        archive: &mut A,
+    ) -> Result<Option<SavedNote>, DocumentStoreFault> {
+        let Some(id) = self.workspace.focused_id() else {
+            return Ok(None);
+        };
+        let Some(task) = self.workspace.task(id) else {
+            return Ok(None);
+        };
+        if task.kind() != TaskKind::Note {
+            return Ok(None);
+        }
+        let seed = InlineText::<80>::from_str_truncating(task.detail());
+        let fallback_title =
+            EditorStrings::for_language(self.intent_engine.language()).default_note_title();
+        let _ = self.note_editors.get_or_open(id, seed.as_str());
+        let Some(slot) = self.note_editors.slot_mut(id) else {
+            return Ok(None);
+        };
+        let target = match slot.object_id {
+            Some(id) => NoteTarget::Existing(id),
+            None => NoteTarget::New,
+        };
+        let saved = archive.save_note(
+            target,
+            VersionKind::Checkpoint,
+            0,
+            fallback_title,
+            slot.session.text(),
+        )?;
+        slot.object_id = Some(saved.object_id());
+        slot.save_status = SaveStatus::Saved {
+            hash: saved.hash(),
+            revision: saved.revision(),
+        };
+        let mut msg = InlineText::<80>::empty();
+        let _ = write_to_inline(
+            &mut msg,
+            format_args!(
+                "Saved note '{}' (rev {})",
+                saved.title().as_str(),
+                saved.revision()
+            ),
+        );
+        self.notice = msg;
+        Ok(Some(saved))
+    }
+
+    /// Reopens a saved note from any ADR-002 [`NoteArchive`] by [`ContentHash`] into a fresh
+    /// focused workspace task.
+    pub fn open_saved_note<A: NoteArchive>(
+        &mut self,
+        archive: &mut A,
+        hash: ContentHash,
+    ) -> Result<TaskId, DocumentStoreFault> {
+        let buffer = archive.load_note::<NOTE_DOC_CAP>(hash)?;
+        let object_id = archive.object_id_for(hash);
+        let (title, revision) = archive.catalog().get(hash).map_or(("Note", 1), |rec| {
+            (rec.title().as_str(), rec.revision().max(1))
+        });
+        let id = self
+            .workspace
+            .open_task(TaskKind::Note, title, "", TaskStatus::Idle, true)
+            .map_err(|_| DocumentStoreFault::InvalidUtf8)?;
+        let lang = self.intent_engine.language();
+        self.note_editors
+            .open_saved(id, object_id, buffer.as_str(), hash, revision, lang);
+        self.intent_open = false;
+        self.set_focus_notice(id);
+        Ok(id)
     }
 
     /// Selects and executes a specific proposal by index (open-task switch or intent).
@@ -1858,5 +1975,49 @@ mod tests {
         // Pressing '/' in Navigate mode reopens the Central Intent Surface cleanly.
         assert!(shell.handle_key(KeyEvent::Char('/')));
         assert!(shell.is_intent_open());
+    }
+
+    #[test]
+    fn focused_note_saves_and_reopens_through_note_archive_decorator_stack() {
+        use badger_text::{
+            AuditedNoteArchive, FakeNoteArchive, MaxBytesNoteArchive, NoteArchive,
+            ReadOnlyNoteArchive, RingDocumentLog,
+        };
+
+        let mut archive = AuditedNoteArchive::new(
+            MaxBytesNoteArchive::new(FakeNoteArchive::<8, 1024>::new(), 256),
+            RingDocumentLog::<8>::empty(),
+        );
+        let mut shell = DesktopShell::new(FakeWebSearch::new());
+        shell.set_query("write a note");
+        assert!(shell.handle_key(KeyEvent::Enter));
+        for ch in "# Rezept\nPfannkuchen".chars() {
+            assert!(shell.handle_key(KeyEvent::Char(ch)));
+        }
+        let saved = shell.save_focused_note(&mut archive).unwrap().unwrap();
+        assert_eq!(saved.title().as_str(), "Rezept");
+        assert_eq!(saved.revision(), 1);
+        assert_eq!(archive.log().len(), 1);
+        assert_eq!(archive.catalog().len(), 1);
+        let expected_text = InlineText::<80>::from_str_truncating(
+            shell.focused_note_text().expect("focused note text"),
+        );
+
+        // Close note and reopen from archive -> exact content restored!
+        assert!(shell.handle_key(KeyEvent::CloseTask));
+        let reopened = shell.open_saved_note(&mut archive, saved.hash()).unwrap();
+        assert_eq!(shell.workspace().focused_id(), Some(reopened));
+        assert_eq!(shell.focused_note_text(), Some(expected_text.as_str()));
+        assert!(shell
+            .focused_note_text()
+            .unwrap()
+            .starts_with("# Rezept\nPfannkuchen"));
+
+        // ReadOnlyNoteArchive decorator rejects save cleanly.
+        let mut ro = ReadOnlyNoteArchive::new(FakeNoteArchive::<4, 256>::new());
+        assert_eq!(
+            shell.save_focused_note(&mut ro).unwrap_err(),
+            DocumentStoreFault::ReadOnly
+        );
     }
 }

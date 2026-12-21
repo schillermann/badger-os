@@ -30,6 +30,10 @@ const CMD_ITALIC: u16 = 18;
 const CMD_HEADING: u16 = 19;
 const CMD_LIST: u16 = 20;
 const CMD_NEXT_DIAGNOSTIC: u16 = 21;
+/// Opaque `AppInput::Action` identifier for explicit ADR-004 document saving (checkpoint).
+pub const CMD_SAVE: u16 = 22;
+/// Opaque `AppInput::Action` identifier for non-destructive restoration of the previous version.
+pub const CMD_PREVIOUS_VERSION: u16 = 23;
 
 const SPEC_UNDO: AppCommandSpec = AppCommandSpec::verb(CMD_UNDO, StandardVerb::Undo, "U");
 const SPEC_REDO: AppCommandSpec = AppCommandSpec::verb(CMD_REDO, StandardVerb::Redo, "SHIFT+U");
@@ -63,6 +67,9 @@ const SPEC_HEADING: AppCommandSpec = AppCommandSpec::verb(CMD_HEADING, StandardV
 const SPEC_LIST: AppCommandSpec = AppCommandSpec::verb(CMD_LIST, StandardVerb::List, "L");
 const SPEC_NEXT_DIAGNOSTIC: AppCommandSpec =
     AppCommandSpec::verb(CMD_NEXT_DIAGNOSTIC, StandardVerb::NextDiagnostic, "N");
+const SPEC_SAVE: AppCommandSpec = AppCommandSpec::verb(CMD_SAVE, StandardVerb::Save, "CTRL+ENTER");
+const SPEC_PREVIOUS_VERSION: AppCommandSpec =
+    AppCommandSpec::verb(CMD_PREVIOUS_VERSION, StandardVerb::PreviousVersion, "");
 
 const PROSE_COMMANDS: [AppCommandSpec; 20] = [
     SPEC_UNDO,
@@ -107,6 +114,53 @@ const CODE_COMMANDS: [AppCommandSpec; 17] = [
     SPEC_NEXT_DIAGNOSTIC,
 ];
 
+const PROSE_PERSISTED_COMMANDS: [AppCommandSpec; 22] = [
+    SPEC_UNDO,
+    SPEC_REDO,
+    SPEC_COPY,
+    SPEC_CUT,
+    SPEC_PASTE,
+    SPEC_LINE_START,
+    SPEC_LINE_END,
+    SPEC_DOC_START,
+    SPEC_DOC_END,
+    SPEC_PREV_WORD,
+    SPEC_NEXT_WORD,
+    SPEC_MOVE_LINE_UP,
+    SPEC_MOVE_LINE_DOWN,
+    SPEC_ZOOM_OUT,
+    SPEC_ZOOM_IN,
+    SPEC_TOGGLE_MODE,
+    SPEC_BOLD,
+    SPEC_ITALIC,
+    SPEC_HEADING,
+    SPEC_LIST,
+    SPEC_SAVE,
+    SPEC_PREVIOUS_VERSION,
+];
+
+const CODE_PERSISTED_COMMANDS: [AppCommandSpec; 19] = [
+    SPEC_UNDO,
+    SPEC_REDO,
+    SPEC_COPY,
+    SPEC_CUT,
+    SPEC_PASTE,
+    SPEC_LINE_START,
+    SPEC_LINE_END,
+    SPEC_DOC_START,
+    SPEC_DOC_END,
+    SPEC_PREV_WORD,
+    SPEC_NEXT_WORD,
+    SPEC_MOVE_LINE_UP,
+    SPEC_MOVE_LINE_DOWN,
+    SPEC_ZOOM_OUT,
+    SPEC_ZOOM_IN,
+    SPEC_TOGGLE_MODE,
+    SPEC_NEXT_DIAGNOSTIC,
+    SPEC_SAVE,
+    SPEC_PREVIOUS_VERSION,
+];
+
 /// Immutable command catalog and opaque-ID dispatcher for [`EditorSession`] (single source of
 /// truth pairing Intent Search [`AppCommandSpec`]s with [`EditorAction`]s).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,18 +169,34 @@ pub struct EditorCommands {
 }
 
 impl EditorCommands {
+    /// Opaque `AppInput::Action` identifier for explicit ADR-004 document saving (checkpoint).
+    pub const SAVE_ACTION_ID: u16 = CMD_SAVE;
+
+    /// Opaque `AppInput::Action` identifier for restoring the previous document version.
+    pub const PREVIOUS_VERSION_ACTION_ID: u16 = CMD_PREVIOUS_VERSION;
+
     /// Code-free primary constructor scoped to `doc_kind`.
     #[must_use]
     pub const fn new(doc_kind: DocumentKind) -> Self {
         Self { doc_kind }
     }
 
-    /// Returns all executable [`AppCommandSpec`]s available for this document kind.
+    /// Returns all executable [`AppCommandSpec`]s available for this document kind (in-memory only).
     #[must_use]
     pub const fn specs(self) -> &'static [AppCommandSpec] {
         match self.doc_kind {
             DocumentKind::Prose => &PROSE_COMMANDS,
             DocumentKind::Code => &CODE_COMMANDS,
+        }
+    }
+
+    /// Returns all executable [`AppCommandSpec`]s including [`StandardVerb::Save`] for persisted
+    /// documents decorated by [`crate::PersistedNotesHost`].
+    #[must_use]
+    pub const fn persisted_specs(self) -> &'static [AppCommandSpec] {
+        match self.doc_kind {
+            DocumentKind::Prose => &PROSE_PERSISTED_COMMANDS,
+            DocumentKind::Code => &CODE_PERSISTED_COMMANDS,
         }
     }
 

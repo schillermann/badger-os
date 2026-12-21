@@ -3,7 +3,7 @@
 
 use core::fmt;
 
-use badger_store::ContentHash;
+use badger_store::{ContentHash, ObjectStore, RootId, StoreFault};
 
 use crate::container::ArchiveFault;
 use crate::path::ScopedPath;
@@ -641,6 +641,94 @@ impl<S: Storage> ContentIndex for RealmContentIndex<S> {
         let len = updated.encode(&mut buf)?;
         self.storage
             .write_data_entry(&self.data_cap, &self.path, &buf[..len])?;
+        Ok(true)
+    }
+}
+
+/// Non-generic crash-safe catalog page object backed by any `badger-store` [`ObjectStore`],
+/// compiled once inside `badger-storage` (`opt-level = 2`) so callers keep minimal stack frames.
+struct StoreCatalogPage<'a> {
+    store: &'a mut dyn ObjectStore,
+    root: RootId,
+}
+
+impl<'a> StoreCatalogPage<'a> {
+    const fn new(store: &'a mut dyn ObjectStore, root: RootId) -> Self {
+        Self { store, root }
+    }
+
+    #[inline(never)]
+    fn load(&mut self) -> Result<ContentCatalog, CatalogFault> {
+        match self.store.resolve_root(self.root) {
+            Some(hash) => {
+                let mut raw = [0u8; CATALOG_MAX_ENCODED_BYTES];
+                let len = self
+                    .store
+                    .read_object(hash, &mut raw)
+                    .map_err(|err| CatalogFault::Storage(StorageFault::Store(err)))?;
+                ContentCatalog::decode(&raw[..len])
+            }
+            None => Ok(ContentCatalog::empty()),
+        }
+    }
+
+    #[inline(never)]
+    fn save(&mut self, catalog: &ContentCatalog) -> Result<(), CatalogFault> {
+        let mut encoded = [0u8; CATALOG_MAX_ENCODED_BYTES];
+        let len = catalog.encode(&mut encoded)?;
+        if self.store.stats().writable_free_blocks() <= 12 {
+            let _ = self.store.collect_garbage();
+        }
+        let write = self.commit_bytes(&encoded[..len]);
+        if let Err(err) = write {
+            self.store.discard_batch();
+            return Err(CatalogFault::Storage(StorageFault::Store(err)));
+        }
+        Ok(())
+    }
+
+    fn commit_bytes(&mut self, bytes: &[u8]) -> Result<(), StoreFault> {
+        let hash = self.store.put_object(bytes)?;
+        self.store.set_root(self.root, hash)?;
+        let _ = self.store.commit()?;
+        Ok(())
+    }
+}
+
+/// Crash-safe [`ContentIndex`] persisted directly under a `badger-store` [`RootId`] with atomic
+/// A/B superblock commits (composable with [`CachedContentIndex`], [`ReadOnlyContentIndex`], and
+/// [`AuditedContentIndex`]).
+pub struct StoreContentIndex<S> {
+    store: S,
+    root: RootId,
+}
+
+impl<S> StoreContentIndex<S> {
+    /// Code-free primary constructor binding `store` and `root`.
+    #[must_use]
+    pub const fn new(store: S, root: RootId) -> Self {
+        Self { store, root }
+    }
+}
+
+impl<S: ObjectStore> ContentIndex for StoreContentIndex<S> {
+    fn load(&mut self) -> Result<ContentCatalog, CatalogFault> {
+        StoreCatalogPage::new(&mut self.store, self.root).load()
+    }
+
+    fn upsert(&mut self, record: ContentRecord) -> Result<(), CatalogFault> {
+        let mut page = StoreCatalogPage::new(&mut self.store, self.root);
+        let updated = page.load()?.with_record(record)?;
+        page.save(&updated)
+    }
+
+    fn remove(&mut self, hash: ContentHash) -> Result<bool, CatalogFault> {
+        let mut page = StoreCatalogPage::new(&mut self.store, self.root);
+        let (updated, existed) = page.load()?.without_record(hash);
+        if !existed {
+            return Ok(false);
+        }
+        page.save(&updated)?;
         Ok(true)
     }
 }

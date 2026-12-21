@@ -300,6 +300,12 @@ impl KeyStroke {
         Self::ctrl_keycap(KeyCap::for_char(ch), false)
     }
 
+    /// Secondary constructor for a `Ctrl` chord on a non-character key (e.g. `Ctrl+Enter`).
+    #[must_use]
+    pub const fn ctrl_code(code: KeyCode) -> Self {
+        Self::new(code, Modifiers::CTRL, None)
+    }
+
     /// Secondary constructor for a `Ctrl` shortcut carrying an explicit layout [`KeyCap`].
     #[must_use]
     pub const fn ctrl_keycap(cap: KeyCap, shifted: bool) -> Self {
@@ -342,6 +348,12 @@ impl KeyStroke {
     #[must_use]
     pub fn is_plain_code(self, code: KeyCode) -> bool {
         self.modifiers.is_plain() && self.code == code
+    }
+
+    /// Returns `true` if this press is a `Ctrl` chord on non-character `code` (e.g. `Ctrl+Enter`).
+    #[must_use]
+    pub fn is_ctrl_code(self, code: KeyCode) -> bool {
+        self.modifiers.is_ctrl_shortcut() && !self.modifiers.shift() && self.code == code
     }
 
     /// Returns `true` if this plain keystroke typed `ch` (ASCII case-insensitive).
@@ -444,6 +456,12 @@ impl InputEvent {
     #[must_use]
     pub const fn ctrl(ch: char) -> Self {
         Self::Key(KeyStroke::ctrl(ch))
+    }
+
+    /// Secondary constructor for a `Ctrl` chord on a non-character key (e.g. `Ctrl+Enter`).
+    #[must_use]
+    pub const fn ctrl_code(code: KeyCode) -> Self {
+        Self::Key(KeyStroke::ctrl_code(code))
     }
 
     /// Secondary constructor for a `Ctrl` chord on an explicit layout [`KeyCap`].

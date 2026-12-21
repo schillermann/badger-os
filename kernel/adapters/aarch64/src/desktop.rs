@@ -3,6 +3,7 @@
 //! scanout) and `virtio-keyboard-device` (layout-aware modeless `Alt+...` semantic input) via
 //! composable Elegant Objects decorators.
 
+use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use badger_abi::{
@@ -10,18 +11,19 @@ use badger_abi::{
 };
 use badger_calc::{BudgetedEvaluator, CalcInlineAnswer, CalcSession, ParsedEvaluator};
 use badger_compositor::{
-    AbsentControls, AppCommandSpec, AppHost, AppInput, CardBody, Chrome, ClampedListNav,
-    CyclicListNav, DesktopCommand, DesktopCompositor, DesktopControls, DesktopKeyControls,
-    DesktopLayoutMetrics, DesktopScene, DesktopStrings, GateChrome, GateControls, GateFocus,
-    GateGeometry, GateKeyControls, GatePointerControls, GatePowerMenuControls, GatePowerMenuState,
-    GatePowerOption, HitRegion, InputEvent, IntentOverlay, KeyCode, KeyHint, NavDirection,
-    NavFocus, PixelChecksum, PointerControls, PowerAction, PowerModalControls,
-    PowerModalPointerControls, PowerModalState, RailPeek, RailView, RealmGateCommand,
-    RealmGateCompositor, RealmGateScene, RealmGateStatus, Rect, ResponsiveSplitLayout,
-    SearchVisibility, SettingsControls, ShortcutPopupControls, ShortcutPopupState, ShortcutSheet,
-    SliceFramebuffer, SplitFocusControls, StatusPillAction, StatusTelemetry, UiFault, UiFrame,
-    UiGeometry, UiLayout, UiNode, UiTree, UiTreeSource, VerifiedAppHost, VerticalDirection,
-    VerticalStep, VisualPreferences, DEFAULT_RAIL_PEEK_MS,
+    AbsentControls, AppCommandSpec, AppHost, AppInput, AutoSaveHost, CardBody, Chrome,
+    ClampedListNav, CommandText, CyclicListNav, DesktopCommand, DesktopCompositor, DesktopControls,
+    DesktopKeyControls, DesktopLayoutMetrics, DesktopScene, DesktopStrings, GateChrome,
+    GateControls, GateFocus, GateGeometry, GateKeyControls, GatePointerControls,
+    GatePowerMenuControls, GatePowerMenuState, GatePowerOption, HitRegion, InputEvent,
+    IntentOverlay, KeyCode, KeyHint, NavDirection, NavFocus, PixelChecksum, PointerControls,
+    PowerAction, PowerModalControls, PowerModalPointerControls, PowerModalState, RailPeek,
+    RailView, RealmGateCommand, RealmGateCompositor, RealmGateScene, RealmGateStatus, Rect,
+    ResponsiveSplitLayout, SearchVisibility, SettingsControls, SharedClock, ShortcutPopupControls,
+    ShortcutPopupState, ShortcutSheet, SliceFramebuffer, SplitFocusControls, StandardVerb,
+    StatusPillAction, StatusTelemetry, UiFault, UiFrame, UiGeometry, UiLayout, UiNode, UiTree,
+    UiTreeSource, VerifiedAppHost, VerticalDirection, VerticalStep, VisualPreferences,
+    DEFAULT_RAIL_PEEK_MS,
 };
 use badger_core::{
     Console, FakeMachinePower, IrqLine, Kernel, KernelEvent, KernelIntent, LiveKernel,
@@ -30,20 +32,34 @@ use badger_core::{
 };
 use badger_dma::CoherentCache;
 use badger_intent::{
-    AppCommandLookup, InlineAnswerLookup, IntentKind, IntentLookup, Intents, OpenTaskLookup,
-    OpenTaskRef, ProposalList, QuickAction, ResolvedAction, StickyIntentLookup, SystemLanguagePack,
+    AppCommandLookup, ContentSearchLookup, InlineAnswerLookup, IntentKind, IntentLookup, Intents,
+    OpenTaskLookup, OpenTaskRef, ProposalList, QuickAction, ResolvedAction, StickyIntentLookup,
+    SystemLanguagePack,
 };
 use badger_privacy::{
     AuditedConsole, AuthFault, LockoutConsole, OperatorConsole, RingAuditLog, SecureAttentionKey,
     SessionAuthority, UserId, UserSession,
 };
-use badger_storage::{QuotaLimit, RealmId};
-use badger_text::{
-    ClampedLens, Clipboard, DiagnosticList, DocumentKind, DualModeKeymap, EditorCommands,
-    EditorSession, Keymap, ModeHudUi, NullDiagnostics, ProseLens, TextBuffer, TextKey,
-    TextViewportUi, ViewState, DEFAULT_VIEWPORT_LINES,
+use badger_storage::{
+    ContentCatalog, ContentHash, ContentKind, DeduplicatedObjects, QuotaLimit, RealmId,
+    RetainedObjects, RootId, SharedObjectStore, StoreContentIndex, StoreVersionedObjects,
+    VersionHistory, VersionKind,
 };
-use badger_virtio::{LinearOffsetMap, VirtioDeviceKind, VirtioMmioTransport};
+use badger_store::{
+    BlockDevice as StoreBlockDevice, BlockId, DeviceFault, FakeRamDisk, LogStore, SuperblockPair,
+    BLOCK_SIZE as STORE_BLOCK_SIZE,
+};
+use badger_text::{
+    AuditedNoteArchive, ClampedLens, Clipboard, DiagnosticList, DocumentKind, DocumentStoreFault,
+    DualModeKeymap, EditorCommands, EditorSession, Keymap, MaxBytesNoteArchive, ModeHudUi,
+    NoteArchive, NoteSnapshot, NullDiagnostics, PersistedNotesHost, ProseLens, RingDocumentLog,
+    SaveChromeHost, SaveStatus, TextBuffer, TextDocumentHost, TextKey, TextViewportUi,
+    VersionedNoteArchive, ViewState, DEFAULT_NOTE_AUTOSAVE_RETENTION, DEFAULT_VIEWPORT_LINES,
+};
+use badger_virtio::{
+    BlockDevice as VirtioBlockDevice, BlockFault, BoundedBlock, LinearOffsetMap, SectorId,
+    VirtioBlkMemory, VirtioBlock, VirtioDeviceKind, VirtioMmioTransport,
+};
 use badger_virtio_gpu::{
     AuditedDisplay, ClippedDisplay, CountedDisplay, DirectScanout, DisplayGeometry, GpuDisplay,
     GpuFault, PixelScanout, ResizableDisplay, RingGpuLog, RowDiffScanout, VirtioGpu,
@@ -168,12 +184,294 @@ impl DesktopFramebuffer {
     }
 }
 
+/// Thin Elegant Objects adapter bridging any 512-byte [`VirtioBlockDevice`] into
+/// `badger-store`'s [`StoreBlockDevice`] contract.
+struct VirtioStoreBlock<B> {
+    origin: B,
+}
+
+impl<B> VirtioStoreBlock<B> {
+    const fn new(origin: B) -> Self {
+        Self { origin }
+    }
+}
+
+impl<B: VirtioBlockDevice> StoreBlockDevice for VirtioStoreBlock<B> {
+    fn block_count(&self) -> u64 {
+        self.origin.sector_count()
+    }
+
+    fn read_block(
+        &mut self,
+        id: BlockId,
+        buf: &mut [u8; STORE_BLOCK_SIZE],
+    ) -> Result<(), DeviceFault> {
+        self.origin
+            .read_sector(SectorId::new(id.raw()), buf)
+            .map_err(|err| match err {
+                BlockFault::OutOfBounds { limit, .. } => {
+                    DeviceFault::OutOfBounds { block: id, limit }
+                }
+                BlockFault::ReadOnly => DeviceFault::ReadOnly,
+                _ => DeviceFault::IoError,
+            })
+    }
+
+    fn write_block(
+        &mut self,
+        id: BlockId,
+        buf: &[u8; STORE_BLOCK_SIZE],
+    ) -> Result<(), DeviceFault> {
+        self.origin
+            .write_sector(SectorId::new(id.raw()), buf)
+            .map_err(|err| match err {
+                BlockFault::OutOfBounds { limit, .. } => {
+                    DeviceFault::OutOfBounds { block: id, limit }
+                }
+                BlockFault::ReadOnly => DeviceFault::ReadOnly,
+                _ => DeviceFault::IoError,
+            })
+    }
+
+    fn flush(&mut self) -> Result<(), DeviceFault> {
+        self.origin.flush().map_err(|err| match err {
+            BlockFault::ReadOnly => DeviceFault::ReadOnly,
+            _ => DeviceFault::IoError,
+        })
+    }
+}
+
+/// Deterministic `badger-store` catalog root ID for user notes persisted across reboots.
+const NOTE_CATALOG_ROOT: RootId = RootId::new(0x0002_0001);
+/// Deterministic `badger-store` OS-wide version registry root ID persisted across reboots.
+const NOTE_VERSION_ROOT: RootId = RootId::new(0x0002_0002);
+
+type LiveVirtioBlock = VirtioStoreBlock<
+    BoundedBlock<VirtioBlock<'static, Aarch64VirtioBus, CoherentCache, LinearOffsetMap>>,
+>;
+type LiveLogStore = LogStore<&'static mut LiveVirtioBlock, 128, 8, 4, 16>;
+type LiveSharedStore = SharedObjectStore<'static, LiveLogStore>;
+type LiveVersionStore =
+    RetainedObjects<DeduplicatedObjects<StoreVersionedObjects<LiveSharedStore>>>;
+type LiveVersionedArchive =
+    VersionedNoteArchive<&'static mut LiveVersionStore, StoreContentIndex<LiveSharedStore>>;
+type LiveNoteArchive =
+    AuditedNoteArchive<MaxBytesNoteArchive<&'static mut LiveVersionedArchive>, RingDocumentLog<16>>;
+type LivePersistedHost = AutoSavedHost<&'static mut LiveNoteArchive>;
+
+type VerifyRamDisk = FakeRamDisk<64>;
+type VerifyLogStore = LogStore<&'static mut VerifyRamDisk, 64, 8, 4, 16>;
+type VerifySharedStore = SharedObjectStore<'static, VerifyLogStore>;
+type VerifyVersionStore =
+    RetainedObjects<DeduplicatedObjects<StoreVersionedObjects<VerifySharedStore>>>;
+type VerifyVersionedArchive =
+    VersionedNoteArchive<&'static mut VerifyVersionStore, StoreContentIndex<VerifySharedStore>>;
+type VerifyNoteArchive = AuditedNoteArchive<
+    MaxBytesNoteArchive<&'static mut VerifyVersionedArchive>,
+    RingDocumentLog<16>,
+>;
+type VerifyPersistedHost = AutoSavedHost<&'static mut VerifyNoteArchive>;
+
+/// Mounted bare-metal desktop host paired with its injected monotonic clock and shared settings.
+struct MountedDesktop<N: 'static> {
+    host: &'static mut AutoSavedHost<N>,
+    clock: &'static SharedClock,
+    settings: &'static SharedSettings,
+}
+
+impl<N: 'static> MountedDesktop<N> {
+    const fn new(
+        host: &'static mut AutoSavedHost<N>,
+        clock: &'static SharedClock,
+        settings: &'static SharedSettings,
+    ) -> Self {
+        Self {
+            host,
+            clock,
+            settings,
+        }
+    }
+}
+
+/// Mounted verification desktop exposing the underlying `RefCell<VerifyLogStore>` for direct
+/// cold-reboot simulation without digging through decorator chains.
+struct MountedVerifyDesktop {
+    desktop: MountedDesktop<&'static mut VerifyNoteArchive>,
+    store: &'static RefCell<VerifyLogStore>,
+}
+
+impl MountedVerifyDesktop {
+    const fn new(
+        desktop: MountedDesktop<&'static mut VerifyNoteArchive>,
+        store: &'static RefCell<VerifyLogStore>,
+    ) -> Self {
+        Self { desktop, store }
+    }
+}
+
 static DESKTOP_FB: OnceDmaSlot<DesktopFramebuffer> = OnceDmaSlot::new(DesktopFramebuffer::new());
 static VIRTIO_GPU_MEM: OnceDmaSlot<VirtioGpuMemory> = OnceDmaSlot::new(VirtioGpuMemory::new());
 static VIRTIO_INPUT_MEM: OnceDmaSlot<VirtioInputMemory> =
     OnceDmaSlot::new(VirtioInputMemory::new());
-static LIVE_APP_HOST: OnceDmaSlot<LocalAppHost> = OnceDmaSlot::new(LocalAppHost::standard());
-static VERIFY_APP_HOST: OnceDmaSlot<LocalAppHost> = OnceDmaSlot::new(LocalAppHost::standard());
+static DESKTOP_BLK_MEM: OnceDmaSlot<VirtioBlkMemory> = OnceDmaSlot::new(VirtioBlkMemory::new());
+static LIVE_BLK_DEV: OnceDmaSlot<Option<LiveVirtioBlock>> = OnceDmaSlot::new(None);
+static LIVE_LOG_STORE: OnceDmaSlot<Option<RefCell<LiveLogStore>>> = OnceDmaSlot::new(None);
+static LIVE_VERSION_STORE: OnceDmaSlot<Option<LiveVersionStore>> = OnceDmaSlot::new(None);
+static LIVE_VERSIONED_ARCHIVE: OnceDmaSlot<Option<LiveVersionedArchive>> = OnceDmaSlot::new(None);
+static LIVE_NOTE_ARCHIVE: OnceDmaSlot<Option<LiveNoteArchive>> = OnceDmaSlot::new(None);
+static LIVE_SETTINGS: OnceDmaSlot<SharedSettings> = OnceDmaSlot::new(SharedSettings::standard());
+static LIVE_CLOCK: OnceDmaSlot<SharedClock> = OnceDmaSlot::new(SharedClock::new(0));
+static LIVE_APP_SLOTS: OnceDmaSlot<[Option<AppSlot>; MAX_WORKSPACE_TASKS]> =
+    OnceDmaSlot::new([None; MAX_WORKSPACE_TASKS]);
+static LIVE_PERSISTED_HOST: OnceDmaSlot<Option<LivePersistedHost>> = OnceDmaSlot::new(None);
+
+static VERIFY_RAM_DISK: OnceDmaSlot<VerifyRamDisk> = OnceDmaSlot::new(FakeRamDisk::new());
+static VERIFY_LOG_STORE: OnceDmaSlot<Option<RefCell<VerifyLogStore>>> = OnceDmaSlot::new(None);
+static VERIFY_VERSION_STORE: OnceDmaSlot<Option<VerifyVersionStore>> = OnceDmaSlot::new(None);
+static VERIFY_VERSIONED_ARCHIVE: OnceDmaSlot<Option<VerifyVersionedArchive>> =
+    OnceDmaSlot::new(None);
+static VERIFY_NOTE_ARCHIVE: OnceDmaSlot<Option<VerifyNoteArchive>> = OnceDmaSlot::new(None);
+static VERIFY_SETTINGS: OnceDmaSlot<SharedSettings> = OnceDmaSlot::new(SharedSettings::standard());
+static VERIFY_CLOCK: OnceDmaSlot<SharedClock> = OnceDmaSlot::new(SharedClock::new(0));
+static VERIFY_APP_SLOTS: OnceDmaSlot<[Option<AppSlot>; MAX_WORKSPACE_TASKS]> =
+    OnceDmaSlot::new([None; MAX_WORKSPACE_TASKS]);
+static VERIFY_PERSISTED_HOST: OnceDmaSlot<Option<VerifyPersistedHost>> = OnceDmaSlot::new(None);
+
+#[inline(never)]
+fn mount_live_log_store(bus: &FdtVirtioBus) -> &'static RefCell<LiveLogStore> {
+    let blk_slot = bus
+        .find_slot(VirtioDeviceKind::Block)
+        .expect("no VirtIO-Blk MMIO v2 device found for durable desktop storage");
+    let raw_blk = VirtioBlock::initialize(
+        VirtioMmioTransport::new(bus.slot(blk_slot)),
+        DESKTOP_BLK_MEM.take(),
+        CoherentCache::new(),
+        LinearOffsetMap::new(KERNEL_VA_OFFSET),
+    )
+    .expect("desktop VirtIO-Blk initialization failed");
+    // Reserve the final sector for `VirtioSelfTest` so boot probes never touch `LogStore`.
+    let usable_sectors = raw_blk.sector_count().saturating_sub(1).min(128);
+    let blk_dev = LIVE_BLK_DEV
+        .take()
+        .insert(VirtioStoreBlock::new(BoundedBlock::new(
+            raw_blk,
+            0,
+            usable_sectors,
+        )));
+    let has_store = SuperblockPair::new(&mut *blk_dev).load().is_ok();
+    let store = if has_store {
+        LiveLogStore::mount(blk_dev).expect("mount desktop badger-store")
+    } else {
+        LiveLogStore::format(blk_dev, 8).expect("format desktop badger-store")
+    };
+    LIVE_LOG_STORE.take().insert(RefCell::new(store))
+}
+
+#[inline(never)]
+fn mount_live_version_store(
+    store: &'static RefCell<LiveLogStore>,
+) -> &'static mut LiveVersionStore {
+    let raw = StoreVersionedObjects::open(SharedObjectStore::new(store), NOTE_VERSION_ROOT)
+        .expect("open desktop StoreVersionedObjects");
+    let versions = RetainedObjects::new(
+        DeduplicatedObjects::new(raw),
+        DEFAULT_NOTE_AUTOSAVE_RETENTION,
+    );
+    LIVE_VERSION_STORE.take().insert(versions)
+}
+
+#[inline(never)]
+fn mount_live_versioned_archive(
+    store: &'static RefCell<LiveLogStore>,
+    versions: &'static mut LiveVersionStore,
+) -> &'static mut LiveVersionedArchive {
+    let index = StoreContentIndex::new(SharedObjectStore::new(store), NOTE_CATALOG_ROOT);
+    let archive =
+        VersionedNoteArchive::open(versions, index).expect("open desktop VersionedNoteArchive");
+    LIVE_VERSIONED_ARCHIVE.take().insert(archive)
+}
+
+#[inline(never)]
+fn mount_live_note_archive(raw: &'static mut LiveVersionedArchive) -> &'static mut LiveNoteArchive {
+    let archive = AuditedNoteArchive::new(
+        MaxBytesNoteArchive::new(raw, 1024),
+        RingDocumentLog::empty(),
+    );
+    LIVE_NOTE_ARCHIVE.take().insert(archive)
+}
+
+#[inline(never)]
+fn mount_live_persisted_host(bus: &FdtVirtioBus) -> MountedDesktop<&'static mut LiveNoteArchive> {
+    let store = mount_live_log_store(bus);
+    let versions = mount_live_version_store(store);
+    let versioned = mount_live_versioned_archive(store, versions);
+    let archive = mount_live_note_archive(versioned);
+    let settings: &'static SharedSettings = LIVE_SETTINGS.take();
+    let clock: &'static SharedClock = LIVE_CLOCK.take();
+    let local = LocalAppHost::standard(settings, LIVE_APP_SLOTS.take());
+    let persisted = PersistedNotesHost::with_clock(local, archive, clock);
+    let host = LIVE_PERSISTED_HOST
+        .take()
+        .insert(AutoSaveHost::new(SaveChromeHost::new(persisted), clock));
+    MountedDesktop::new(host, clock, settings)
+}
+
+#[inline(never)]
+fn mount_verify_log_store(disk: &'static mut VerifyRamDisk) -> &'static RefCell<VerifyLogStore> {
+    let store = VerifyLogStore::format(disk, 6).expect("format verify badger-store");
+    VERIFY_LOG_STORE.take().insert(RefCell::new(store))
+}
+
+#[inline(never)]
+fn mount_verify_version_store(
+    store: &'static RefCell<VerifyLogStore>,
+) -> &'static mut VerifyVersionStore {
+    let raw = StoreVersionedObjects::open(SharedObjectStore::new(store), NOTE_VERSION_ROOT)
+        .expect("open verify StoreVersionedObjects");
+    let versions = RetainedObjects::new(
+        DeduplicatedObjects::new(raw),
+        DEFAULT_NOTE_AUTOSAVE_RETENTION,
+    );
+    VERIFY_VERSION_STORE.take().insert(versions)
+}
+
+#[inline(never)]
+fn mount_verify_versioned_archive(
+    store: &'static RefCell<VerifyLogStore>,
+    versions: &'static mut VerifyVersionStore,
+) -> &'static mut VerifyVersionedArchive {
+    let index = StoreContentIndex::new(SharedObjectStore::new(store), NOTE_CATALOG_ROOT);
+    let archive =
+        VersionedNoteArchive::open(versions, index).expect("open verify VersionedNoteArchive");
+    VERIFY_VERSIONED_ARCHIVE.take().insert(archive)
+}
+
+#[inline(never)]
+fn mount_verify_note_archive(
+    raw: &'static mut VerifyVersionedArchive,
+) -> &'static mut VerifyNoteArchive {
+    let archive = AuditedNoteArchive::new(
+        MaxBytesNoteArchive::new(raw, 1024),
+        RingDocumentLog::empty(),
+    );
+    VERIFY_NOTE_ARCHIVE.take().insert(archive)
+}
+
+#[inline(never)]
+fn mount_verify_persisted_host(disk: &'static mut VerifyRamDisk) -> MountedVerifyDesktop {
+    let store = mount_verify_log_store(disk);
+    let versions = mount_verify_version_store(store);
+    let versioned = mount_verify_versioned_archive(store, versions);
+    let archive = mount_verify_note_archive(versioned);
+    let settings: &'static SharedSettings = VERIFY_SETTINGS.take();
+    let clock: &'static SharedClock = VERIFY_CLOCK.take();
+    let local = LocalAppHost::standard(settings, VERIFY_APP_SLOTS.take());
+    let persisted = PersistedNotesHost::with_clock(local, archive, clock);
+    let host = VERIFY_PERSISTED_HOST
+        .take()
+        .insert(AutoSaveHost::new(SaveChromeHost::new(persisted), clock));
+    MountedVerifyDesktop::new(MountedDesktop::new(host, clock, settings), store)
+}
 
 type LiveGpu = AuditedDisplay<
     CountedDisplay<
@@ -325,15 +623,16 @@ impl<'a> ProposalExecution<'a> {
         Self { action, query }
     }
 
-    fn apply(
+    fn apply<N: NoteArchive>(
         &self,
         workspace: &mut Workspace,
         visual: &mut VisualPreferences,
-        apps: &mut HostedApps<'_>,
-    ) {
+        apps: &mut HostedApps<'_, N>,
+    ) -> Option<ContentHash> {
         match self.action {
             ResolvedAction::SwitchTask { task_id, .. } => {
                 let _ = workspace.focus_task(TaskId::new(task_id));
+                None
             }
             ResolvedAction::AppCommand {
                 task_id, action_id, ..
@@ -341,6 +640,7 @@ impl<'a> ProposalExecution<'a> {
                 let id = TaskId::new(task_id);
                 let _ = workspace.focus_task(id);
                 let _ = apps.deliver(id, AppInput::Action(action_id));
+                None
             }
             ResolvedAction::InlineAnswer(answer) => {
                 let task_kind = IntentTaskKind::new(answer.intent()).as_task_kind();
@@ -351,6 +651,7 @@ impl<'a> ProposalExecution<'a> {
                     TaskStatus::Idle,
                     true,
                 );
+                None
             }
             ResolvedAction::BuiltIn(kind) => {
                 let task_kind = IntentTaskKind::new(kind).as_task_kind();
@@ -365,6 +666,7 @@ impl<'a> ProposalExecution<'a> {
                     TaskStatus::Idle,
                     true,
                 );
+                None
             }
             ResolvedAction::LaunchApp { intent, label, .. } => {
                 let _ = workspace.open_task(
@@ -374,20 +676,21 @@ impl<'a> ProposalExecution<'a> {
                     TaskStatus::Idle,
                     true,
                 );
+                None
             }
-            ResolvedAction::OpenContent { title, .. } => {
-                let _ = workspace.open_task(
-                    TaskKind::Note,
-                    title.as_str(),
-                    title.as_str(),
-                    TaskStatus::Idle,
-                    true,
-                );
+            ResolvedAction::OpenContent { hash, kind, title } => {
+                let task_kind = match kind {
+                    ContentKind::Spreadsheet => TaskKind::Spreadsheet,
+                    _ => TaskKind::Note,
+                };
+                let _ = workspace.open_task(task_kind, title.as_str(), "", TaskStatus::Idle, true);
+                (task_kind == TaskKind::Note).then_some(hash)
             }
             ResolvedAction::QuickSystem(QuickAction::ToggleDarkMode) => {
                 *visual = visual.cycle_theme();
+                None
             }
-            ResolvedAction::QuickSystem(_) => {}
+            ResolvedAction::QuickSystem(_) => None,
         }
     }
 }
@@ -1200,17 +1503,21 @@ impl IntentSurface {
         self.bar.pop()
     }
 
-    fn step_selection(
+    fn step_selection<N: NoteArchive>(
         &mut self,
         workspace: &Workspace,
-        apps: &HostedApps<'_>,
+        apps: &HostedApps<'_, N>,
         direction: VerticalDirection,
     ) -> bool {
         let count = self.resolve(workspace, apps).len();
         self.bar.step_selection(direction, count)
     }
 
-    fn resolve(&self, workspace: &Workspace, apps: &HostedApps<'_>) -> badger_intent::ProposalList {
+    fn resolve<N: NoteArchive>(
+        &self,
+        workspace: &Workspace,
+        apps: &HostedApps<'_, N>,
+    ) -> badger_intent::ProposalList {
         let mut open_tasks = OpenTaskLookup::<_, 8>::new(&self.engine);
         for task in workspace.tasks() {
             open_tasks.add_task(OpenTaskRef::new(
@@ -1219,34 +1526,36 @@ impl IntentSurface {
                 task.status().needs_attention(),
             ));
         }
+        let with_content = ContentSearchLookup::new(open_tasks, apps.catalog());
         let (task_id, commands) = workspace
             .focused_id()
             .map_or((0, &[][..]), |id| (id.raw(), apps.commands(id)));
-        AppCommandLookup::for_language(open_tasks, task_id, commands, self.language_pack())
+        AppCommandLookup::for_language(with_content, task_id, commands, self.language_pack())
             .resolve(self.bar.as_str())
     }
 
-    fn confirm(
+    fn confirm<N: NoteArchive>(
         &mut self,
         workspace: &mut Workspace,
         visual: &mut VisualPreferences,
-        apps: &mut HostedApps<'_>,
-    ) {
+        apps: &mut HostedApps<'_, N>,
+    ) -> Option<ContentHash> {
         let proposals = self.resolve(workspace, apps);
-        if let Some(proposal) = proposals
+        let opened_content = proposals
             .get(self.bar.selected())
             .or_else(|| proposals.get(0))
-        {
-            ProposalExecution::new(proposal.action(), self.bar.as_str())
-                .apply(workspace, visual, apps);
-        }
+            .and_then(|proposal| {
+                ProposalExecution::new(proposal.action(), self.bar.as_str())
+                    .apply(workspace, visual, apps)
+            });
         self.bar.clear();
+        opened_content
     }
 
-    fn overlay_state(
+    fn overlay_state<N: NoteArchive>(
         &self,
         workspace: &Workspace,
-        apps: &HostedApps<'_>,
+        apps: &HostedApps<'_, N>,
         visibility: SearchVisibility,
     ) -> IntentOverlay<'_> {
         let proposals = if matches!(visibility, SearchVisibility::Open) {
@@ -1533,6 +1842,36 @@ impl SettingsState {
     }
 }
 
+/// Interior-mutable shared [`SettingsState`] injected into [`LocalAppHost`], [`DesktopSession`],
+/// and [`GatedDesktop`] so layers never dig through nested decorator `.inner()` chains.
+struct SharedSettings {
+    state: Cell<SettingsState>,
+}
+
+impl SharedSettings {
+    const fn new(initial: SettingsState) -> Self {
+        Self {
+            state: Cell::new(initial),
+        }
+    }
+
+    const fn standard() -> Self {
+        Self::new(SettingsState::standard())
+    }
+
+    fn get(&self) -> SettingsState {
+        self.state.get()
+    }
+
+    fn set(&self, next: SettingsState) {
+        self.state.set(next);
+    }
+
+    fn reset(&self) {
+        self.state.set(SettingsState::standard());
+    }
+}
+
 /// Immutable ADR-001 [`UiTreeSource`] presenting live visual, accessibility, language, and
 /// physical keyboard preferences inside the System Settings card (`TaskKind::Settings`).
 #[derive(Clone, Copy)]
@@ -1626,23 +1965,23 @@ impl AppSlot {
 
 /// Replaceable in-process [`AppHost`] isolating one [`LocalApp`] instance per [`TaskId`].
 ///
-/// Backed by a `.bss` [`OnceDmaSlot`] (zero kernel stack footprint) and always wrapped in
-/// [`VerifiedAppHost`] so every published [`UiTree`] traverses the ADR-001 frozen-page, budget,
-/// and capability gate. When `EL0` app processes arrive via `ChannelCap`, this struct is deleted
-/// and replaced by an `El0AppHost` without touching [`DesktopSession`] or the compositor.
-#[derive(Clone, Copy)]
-struct LocalAppHost<const MAX_SLOTS: usize = MAX_WORKSPACE_TASKS> {
-    settings: SettingsState,
+/// Borrows its slot storage from a `.bss` [`OnceDmaSlot`] (zero kernel stack footprint) and is
+/// always wrapped in [`VerifiedAppHost`] so every published [`UiTree`] traverses the ADR-001
+/// frozen-page, budget, and capability gate. When `EL0` app processes arrive via `ChannelCap`,
+/// this struct is deleted and replaced by an `El0AppHost` without touching [`DesktopSession`] or
+/// the compositor.
+struct LocalAppHost<'a, const MAX_SLOTS: usize = MAX_WORKSPACE_TASKS> {
+    settings: &'a SharedSettings,
     clipboard: Clipboard,
-    slots: [Option<AppSlot>; MAX_SLOTS],
+    slots: &'a mut [Option<AppSlot>; MAX_SLOTS],
 }
 
-impl<const MAX_SLOTS: usize> LocalAppHost<MAX_SLOTS> {
+impl<'a, const MAX_SLOTS: usize> LocalAppHost<'a, MAX_SLOTS> {
     /// Code-free primary constructor.
     const fn new(
-        settings: SettingsState,
+        settings: &'a SharedSettings,
         clipboard: Clipboard,
-        slots: [Option<AppSlot>; MAX_SLOTS],
+        slots: &'a mut [Option<AppSlot>; MAX_SLOTS],
     ) -> Self {
         Self {
             settings,
@@ -1651,18 +1990,17 @@ impl<const MAX_SLOTS: usize> LocalAppHost<MAX_SLOTS> {
         }
     }
 
-    /// Secondary constructor initializing standard visual preferences, empty clipboard, and empty app slots.
-    const fn standard() -> Self {
-        Self::new(
-            SettingsState::standard(),
-            Clipboard::empty(),
-            [None; MAX_SLOTS],
-        )
+    /// Secondary constructor initializing empty clipboard over `.bss`-backed `slots`.
+    const fn standard(
+        settings: &'a SharedSettings,
+        slots: &'a mut [Option<AppSlot>; MAX_SLOTS],
+    ) -> Self {
+        Self::new(settings, Clipboard::empty(), slots)
     }
 
     /// Deterministically clears every hosted app slot, clipboard, and settings (residue-free logout).
     fn reset(&mut self) {
-        self.settings = SettingsState::standard();
+        self.settings.reset();
         self.clipboard = Clipboard::empty();
         self.slots.fill(None);
     }
@@ -1674,14 +2012,6 @@ impl<const MAX_SLOTS: usize> LocalAppHost<MAX_SLOTS> {
                 session.sync_clipboard(clipboard);
             }
         }
-    }
-
-    const fn settings(&self) -> SettingsState {
-        self.settings
-    }
-
-    fn set_settings(&mut self, settings: SettingsState) {
-        self.settings = settings;
     }
 
     fn find_slot(&self, task_id: TaskId) -> Option<&AppSlot> {
@@ -1699,7 +2029,7 @@ impl<const MAX_SLOTS: usize> LocalAppHost<MAX_SLOTS> {
     }
 }
 
-impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<MAX_SLOTS> {
+impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<'_, MAX_SLOTS> {
     fn spawn(&mut self, task_id: TaskId, kind: TaskKind, seed: &str) {
         let app = match kind {
             TaskKind::Settings => LocalApp::Settings,
@@ -1717,7 +2047,7 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<MAX_SLOTS> {
                     DiagnosticList::empty(),
                 );
                 session.sync_clipboard(self.clipboard);
-                session.set_language(self.settings.language());
+                session.set_language(self.settings.get().language());
                 LocalApp::Text(session)
             }
             _ => return,
@@ -1732,7 +2062,7 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<MAX_SLOTS> {
     }
 
     fn despawn(&mut self, task_id: TaskId) {
-        for slot in &mut self.slots {
+        for slot in self.slots.iter_mut() {
             if slot.is_some_and(|s| s.task_id == task_id) {
                 *slot = None;
             }
@@ -1802,21 +2132,21 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<MAX_SLOTS> {
             }
             LocalApp::Settings => match input {
                 AppInput::Action(1) => {
-                    self.settings = self.settings.cycle_theme();
+                    self.settings.set(self.settings.get().cycle_theme());
                     true
                 }
                 AppInput::Action(2) => {
-                    self.settings = self.settings.cycle_text_scale();
+                    self.settings.set(self.settings.get().cycle_text_scale());
                     true
                 }
                 AppInput::Action(3) => {
-                    let next = self.settings.cycle_language();
-                    self.settings = next;
+                    let next = self.settings.get().cycle_language();
+                    self.settings.set(next);
                     self.set_language(next.language());
                     true
                 }
                 AppInput::Action(4) => {
-                    self.settings = self.settings.cycle_keyboard();
+                    self.settings.set(self.settings.get().cycle_keyboard());
                     true
                 }
                 _ => false,
@@ -1827,7 +2157,7 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<MAX_SLOTS> {
     fn ui_tree(&self, task_id: TaskId) -> Option<Result<UiTree, UiFault>> {
         let slot = self.find_slot(task_id)?;
         match &slot.app {
-            LocalApp::Settings => Some(AccessibilitySettingsUi::new(self.settings).ui_tree()),
+            LocalApp::Settings => Some(AccessibilitySettingsUi::new(self.settings.get()).ui_tree()),
             LocalApp::Calculator(calc) => {
                 let mut copy = *calc;
                 Some(copy.ui_tree())
@@ -1853,7 +2183,7 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<MAX_SLOTS> {
     }
 
     fn shortcut_sheet(&self, task_id: TaskId) -> Option<ShortcutSheet> {
-        let strings = HostUiStrings::for_language(self.settings.language());
+        let strings = HostUiStrings::for_language(self.settings.get().language());
         let slot = self.find_slot(task_id)?;
         match &slot.app {
             LocalApp::Text(session) => Some(session.shortcut_sheet()),
@@ -1873,7 +2203,8 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<MAX_SLOTS> {
     }
 
     fn set_language(&mut self, language: LanguageTag) {
-        self.settings = self.settings.with_language(language);
+        self.settings
+            .set(self.settings.get().with_language(language));
         for slot in self.slots.iter_mut().flatten() {
             if let LocalApp::Text(session) = &mut slot.app {
                 session.set_language(language);
@@ -1882,30 +2213,179 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<MAX_SLOTS> {
     }
 }
 
-/// ADR-001 verified handle borrowing the `.bss`-resident [`LocalAppHost`] (zero stack copies).
-type HostedApps<'a> = VerifiedAppHost<&'a mut LocalAppHost>;
+impl<const MAX_SLOTS: usize> TextDocumentHost for LocalAppHost<'_, MAX_SLOTS> {
+    fn note_snapshot(&self, task_id: TaskId) -> Option<NoteSnapshot<'_>> {
+        let slot = self.find_slot(task_id)?;
+        match &slot.app {
+            LocalApp::Text(session) => Some(NoteSnapshot::new(
+                session.text(),
+                session.mode(),
+                session.doc_kind(),
+                session.strings(),
+            )),
+            LocalApp::Calculator(_) | LocalApp::Settings => None,
+        }
+    }
+
+    fn load_text(&mut self, task_id: TaskId, text: &str) -> bool {
+        if !self
+            .find_slot(task_id)
+            .is_some_and(|slot| matches!(slot.app, LocalApp::Text(_)))
+        {
+            return false;
+        }
+        self.spawn(task_id, TaskKind::Note, text);
+        true
+    }
+}
+
+/// ADR-001 verified, auto-saved, ADR-002 versioned app-host decorator stack borrowing
+/// `.bss`-resident `AutoSaveHost<SaveChromeHost<PersistedNotesHost<...>>>` over any durable
+/// [`NoteArchive`] (zero kernel stack copies).
+type PersistedNoteHost<N> =
+    PersistedNotesHost<LocalAppHost<'static>, N, &'static SharedClock, MAX_WORKSPACE_TASKS>;
+type AutoSavedHost<N> =
+    AutoSaveHost<SaveChromeHost<PersistedNoteHost<N>>, &'static SharedClock, MAX_WORKSPACE_TASKS>;
+
+/// Encapsulated desktop app-host facade hiding the concrete decorator nesting behind domain
+/// operations while always enforcing [`VerifiedAppHost`] on every [`AppHost`] call.
+struct HostedApps<'a, N> {
+    verified: VerifiedAppHost<&'a mut AutoSavedHost<N>>,
+}
+
+impl<'a, N> HostedApps<'a, N> {
+    const fn new(verified: VerifiedAppHost<&'a mut AutoSavedHost<N>>) -> Self {
+        Self { verified }
+    }
+
+    fn declarative_default(host: &'a mut AutoSavedHost<N>) -> Self {
+        Self::new(VerifiedAppHost::declarative_default(host))
+    }
+
+    fn persisted(&self) -> &PersistedNoteHost<N> {
+        self.verified.inner().inner().inner()
+    }
+
+    fn persisted_mut(&mut self) -> &mut PersistedNoteHost<N> {
+        self.verified.inner_mut().inner_mut().inner_mut()
+    }
+
+    fn save_status(&self, task_id: TaskId) -> Option<SaveStatus> {
+        self.persisted().save_status(task_id)
+    }
+
+    fn note_text(&self, task_id: TaskId) -> Option<&str> {
+        self.persisted()
+            .inner()
+            .note_snapshot(task_id)
+            .map(NoteSnapshot::text)
+    }
+
+    fn reset_session(&mut self) {
+        let auto = self.verified.inner_mut();
+        auto.clear_pending();
+        let persisted = auto.inner_mut().inner_mut();
+        persisted.clear_bindings();
+        persisted.inner_mut().reset();
+    }
+}
+
+impl<N: NoteArchive> HostedApps<'_, N> {
+    fn catalog(&self) -> &ContentCatalog {
+        self.persisted().catalog()
+    }
+
+    fn history(&self, task_id: TaskId) -> VersionHistory {
+        self.persisted().history(task_id)
+    }
+
+    fn open_saved_note<const CAP: usize>(
+        &mut self,
+        task_id: TaskId,
+        hash: ContentHash,
+    ) -> Result<(), DocumentStoreFault> {
+        self.persisted_mut().open_saved_note::<CAP>(task_id, hash)
+    }
+
+    fn flush_task(&mut self, task_id: TaskId) -> bool {
+        self.verified.inner_mut().flush_task(task_id)
+    }
+
+    fn flush_all(&mut self) -> bool {
+        self.verified.inner_mut().flush_all()
+    }
+
+    fn tick(&mut self) -> bool {
+        self.verified.inner_mut().tick()
+    }
+}
+
+impl<N: NoteArchive> AppHost for HostedApps<'_, N> {
+    fn spawn(&mut self, task_id: TaskId, kind: TaskKind, seed: &str) {
+        self.verified.spawn(task_id, kind, seed);
+    }
+
+    fn despawn(&mut self, task_id: TaskId) {
+        self.verified.despawn(task_id);
+    }
+
+    fn deliver(&mut self, task_id: TaskId, input: AppInput) -> bool {
+        self.verified.deliver(task_id, input)
+    }
+
+    fn ui_tree(&self, task_id: TaskId) -> Option<Result<UiTree, UiFault>> {
+        self.verified.ui_tree(task_id)
+    }
+
+    fn command_hints(&self, task_id: TaskId) -> &'static [KeyHint] {
+        self.verified.command_hints(task_id)
+    }
+
+    fn shortcut_sheet(&self, task_id: TaskId) -> Option<ShortcutSheet> {
+        self.verified.shortcut_sheet(task_id)
+    }
+
+    fn commands(&self, task_id: TaskId) -> &'static [AppCommandSpec] {
+        self.verified.commands(task_id)
+    }
+
+    fn set_language(&mut self, language: LanguageTag) {
+        self.verified.set_language(language);
+    }
+
+    fn auto_save(&mut self, task_id: TaskId, now_ms: u64) -> bool {
+        self.verified.auto_save(task_id, now_ms)
+    }
+}
 
 /// Hardware-blind desktop session combining unmodified `badger-workspace`, `badger-intent`,
-/// and `badger-compositor` under Badger OS's uniform navigation model (strictly 3 cohesive
+/// and `badger-compositor` under Badger OS's uniform navigation model (strictly 4 cohesive
 /// attributes; app host storage lives in `.bss` via [`HostedApps`]).
 struct DesktopSession {
     workspace: Workspace,
     nav: NavCursor,
     intent: IntentSurface,
+    settings: &'static SharedSettings,
 }
 
 impl DesktopSession {
     /// Code-free primary constructor.
-    const fn new(workspace: Workspace, nav: NavCursor, intent: IntentSurface) -> Self {
+    const fn new(
+        workspace: Workspace,
+        nav: NavCursor,
+        intent: IntentSurface,
+        settings: &'static SharedSettings,
+    ) -> Self {
         Self {
             workspace,
             nav,
             intent,
+            settings,
         }
     }
 
     /// Secondary constructor seeding a Calm Light workspace with live background tasks at `focus`.
-    fn seeded_with_focus(focus: DesktopFocus) -> Self {
+    fn seeded_with_focus(focus: DesktopFocus, settings: &'static SharedSettings) -> Self {
         let mut workspace = Workspace::new();
         let _ = workspace.open_task(
             TaskKind::Spreadsheet,
@@ -1939,12 +2419,13 @@ impl DesktopSession {
                 )),
                 IntentBar::empty(),
             ),
+            settings,
         )
     }
 
     /// Secondary constructor seeding a Calm Light workspace in [`DesktopFocus::App`] for boot self-tests.
-    fn seeded() -> Self {
-        Self::seeded_with_focus(DesktopFocus::App)
+    fn seeded(settings: &'static SharedSettings) -> Self {
+        Self::seeded_with_focus(DesktopFocus::App, settings)
     }
 
     fn observe_peek(&mut self, now_ms: u64) -> bool {
@@ -1966,11 +2447,11 @@ impl DesktopSession {
         }
     }
 
-    fn handle_app_input(
+    fn handle_app_input<N: NoteArchive>(
         &mut self,
         event: InputEvent,
         metrics: &DesktopLayoutMetrics,
-        apps: &mut HostedApps<'_>,
+        apps: &mut HostedApps<'_, N>,
     ) -> bool {
         if self.effective_search().is_open() {
             return false;
@@ -1997,7 +2478,7 @@ impl DesktopSession {
                         focused_changed = true;
                     }
                 }
-                let scale = apps.inner().settings().visual().text_scale();
+                let scale = self.settings.get().visual().text_scale();
                 for task_id in self.visible_stage_ids().into_iter().flatten() {
                     let Some(body) = CardBody::for_task(&self.workspace, metrics, scale, task_id)
                     else {
@@ -2026,6 +2507,20 @@ impl DesktopSession {
                     }
                 }
                 focused_changed
+            }
+            InputEvent::Key(stroke) if app_focused && stroke.is_ctrl_code(KeyCode::Enter) => {
+                let Some(id) = self.workspace.focused_id() else {
+                    return false;
+                };
+                let Some(save_action_id) = apps
+                    .commands(id)
+                    .iter()
+                    .find(|spec| spec.text() == CommandText::Verb(StandardVerb::Save))
+                    .map(|spec| spec.action_id())
+                else {
+                    return false;
+                };
+                apps.deliver(id, AppInput::Action(save_action_id))
             }
             InputEvent::Key(stroke) if app_focused && stroke.modifiers().is_plain() => {
                 let Some(id) = self.workspace.focused_id() else {
@@ -2072,11 +2567,11 @@ impl DesktopSession {
         self.workspace.layout()
     }
 
-    fn apply(
+    fn apply<N: NoteArchive>(
         &mut self,
         event: InputEvent,
         geometry: DisplayGeometry,
-        apps: &mut HostedApps<'_>,
+        apps: &mut HostedApps<'_, N>,
     ) -> DesktopOutcome {
         let metrics =
             DesktopLayoutMetrics::compute(geometry.width(), geometry.height(), &self.workspace);
@@ -2097,9 +2592,9 @@ impl DesktopSession {
             return self.execute(command, apps);
         }
 
-        let before_lang = apps.inner().settings().language();
+        let before_lang = self.settings.get().language();
         if self.handle_app_input(event, &metrics, apps) {
-            let after_lang = apps.inner().settings().language();
+            let after_lang = self.settings.get().language();
             if after_lang != before_lang {
                 self.sync_language(after_lang, apps);
             }
@@ -2128,13 +2623,22 @@ impl DesktopSession {
         self.execute(command, apps)
     }
 
-    fn sync_language(&mut self, language: LanguageTag, apps: &mut HostedApps<'_>) {
+    fn sync_language<N: NoteArchive>(
+        &mut self,
+        language: LanguageTag,
+        apps: &mut HostedApps<'_, N>,
+    ) {
         self.intent.set_language(language);
         apps.set_language(language);
     }
 
-    fn execute(&mut self, command: DesktopCommand, apps: &mut HostedApps<'_>) -> DesktopOutcome {
-        match command {
+    fn execute<N: NoteArchive>(
+        &mut self,
+        command: DesktopCommand,
+        apps: &mut HostedApps<'_, N>,
+    ) -> DesktopOutcome {
+        let before_focused = self.workspace.focused_id();
+        let outcome = match command {
             DesktopCommand::StepTaskRail(direction) => {
                 DesktopOutcome::from_changed(self.step_task_rail(direction))
             }
@@ -2163,11 +2667,9 @@ impl DesktopSession {
             }
             DesktopCommand::BackspaceSearch => DesktopOutcome::from_changed(self.intent.pop()),
             DesktopCommand::ConfirmSearch => {
-                let before_focused = self.workspace.focused_id();
-                let mut visual = apps.inner().settings().visual();
-                self.intent.confirm(&mut self.workspace, &mut visual, apps);
-                let next_settings = apps.inner().settings().with_visual(visual);
-                apps.inner_mut().set_settings(next_settings);
+                let mut visual = self.settings.get().visual();
+                let opened_content = self.intent.confirm(&mut self.workspace, &mut visual, apps);
+                self.settings.set(self.settings.get().with_visual(visual));
                 if let Some(task) = self
                     .workspace
                     .focused_id()
@@ -2184,6 +2686,9 @@ impl DesktopSession {
                     seed[..end].copy_from_slice(&detail.as_bytes()[..end]);
                     let seed_str = core::str::from_utf8(&seed[..end]).unwrap_or("");
                     apps.spawn(id, kind, seed_str);
+                    if let Some(hash) = opened_content {
+                        let _ = apps.open_saved_note::<1024>(id, hash);
+                    }
                 }
                 self.nav.sync_rail(&self.workspace);
                 self.nav.focus_app();
@@ -2261,27 +2766,24 @@ impl DesktopSession {
                 DesktopOutcome::from_changed(self.open_settings_app(apps))
             }
             DesktopCommand::StepSettings(direction) => {
-                let next = apps.inner().settings().step(direction);
-                apps.inner_mut().set_settings(next);
+                self.settings.set(self.settings.get().step(direction));
                 DesktopOutcome::Changed
             }
             DesktopCommand::ToggleSelectedSetting => {
-                let before_lang = apps.inner().settings().language();
-                let next = apps.inner().settings().toggle_selected();
-                apps.inner_mut().set_settings(next);
+                let before_lang = self.settings.get().language();
+                let next = self.settings.get().toggle_selected();
+                self.settings.set(next);
                 if next.language() != before_lang {
                     self.sync_language(next.language(), apps);
                 }
                 DesktopOutcome::Changed
             }
             DesktopCommand::CycleTheme => {
-                let next = apps.inner().settings().cycle_theme();
-                apps.inner_mut().set_settings(next);
+                self.settings.set(self.settings.get().cycle_theme());
                 DesktopOutcome::Changed
             }
             DesktopCommand::CycleTextScale => {
-                let next = apps.inner().settings().cycle_text_scale();
-                apps.inner_mut().set_settings(next);
+                self.settings.set(self.settings.get().cycle_text_scale());
                 DesktopOutcome::Changed
             }
             DesktopCommand::StepStatusPill(direction) => {
@@ -2318,28 +2820,41 @@ impl DesktopSession {
             DesktopCommand::ResizeFocused { dw, dh } => {
                 DesktopOutcome::from_changed(self.workspace.resize_focused(dw, dh))
             }
+        };
+        if let Some(prev) = before_focused {
+            if self.workspace.focused_id() != Some(prev) {
+                let _ = apps.flush_task(prev);
+            }
         }
+        outcome
     }
 
-    fn resolve_power_action(
+    fn resolve_power_action<N: NoteArchive>(
         &mut self,
         action: PowerAction,
-        apps: &mut HostedApps<'_>,
+        apps: &mut HostedApps<'_, N>,
     ) -> DesktopOutcome {
         match action {
             PowerAction::Cancel => DesktopOutcome::Changed,
             PowerAction::LogOut => {
+                let _ = apps.flush_all();
                 while let Some(closed) = self.workspace.close_focused() {
                     apps.despawn(closed);
                 }
                 DesktopOutcome::LogOut
             }
-            PowerAction::Restart => DesktopOutcome::Power(PowerTransition::Restart),
-            PowerAction::ShutDown => DesktopOutcome::Power(PowerTransition::PowerOff),
+            PowerAction::Restart => {
+                let _ = apps.flush_all();
+                DesktopOutcome::Power(PowerTransition::Restart)
+            }
+            PowerAction::ShutDown => {
+                let _ = apps.flush_all();
+                DesktopOutcome::Power(PowerTransition::PowerOff)
+            }
         }
     }
 
-    fn open_settings_app(&mut self, apps: &mut HostedApps<'_>) -> bool {
+    fn open_settings_app<N: NoteArchive>(&mut self, apps: &mut HostedApps<'_, N>) -> bool {
         let existing = self
             .workspace
             .tasks()
@@ -2542,7 +3057,7 @@ impl DesktopSession {
         }
     }
 
-    fn close_task_at(&mut self, idx: usize, apps: &mut HostedApps<'_>) -> bool {
+    fn close_task_at<N: NoteArchive>(&mut self, idx: usize, apps: &mut HostedApps<'_, N>) -> bool {
         let target = self.workspace.tasks().nth(idx).map(|t| t.id());
         let Some(id) = target else {
             return false;
@@ -2569,7 +3084,7 @@ impl DesktopSession {
         true
     }
 
-    fn close_focused_task(&mut self, apps: &mut HostedApps<'_>) -> bool {
+    fn close_focused_task<N: NoteArchive>(&mut self, apps: &mut HostedApps<'_, N>) -> bool {
         match self.workspace.close_focused() {
             Some(closed) => {
                 apps.despawn(closed);
@@ -2585,11 +3100,11 @@ impl DesktopSession {
     }
 
     #[inline(never)]
-    fn render_into_with_apps(
+    fn render_into_with_apps<N: NoteArchive>(
         &self,
         fb: &mut DesktopFramebuffer,
         geometry: DisplayGeometry,
-        apps: &HostedApps<'_>,
+        apps: &HostedApps<'_, N>,
     ) -> Option<Rect> {
         let telemetry = StatusTelemetry::new("10:00", "WED 09 DEC", true, 100);
         let visible_ids = self.visible_stage_ids();
@@ -2600,7 +3115,7 @@ impl DesktopSession {
         let primary_frame = primary_outcome
             .as_ref()
             .map(|(task_id, outcome)| UiFrame::from_outcome(*task_id, outcome));
-        let strings = DesktopStrings::for_language(apps.inner().settings().language());
+        let strings = DesktopStrings::for_language(self.settings.get().language());
         let app_hints = self
             .workspace
             .focused_id()
@@ -2636,7 +3151,7 @@ impl DesktopSession {
             .with_app_hints(app_hints)
             .with_shortcut_popup(shortcut_popup)
             .with_strings(strings),
-            apps.inner().settings().visual().resolved_theme(),
+            self.settings.get().visual().resolved_theme(),
             primary_frame,
         );
         if let Some((task_id, outcome)) = secondary_outcome.as_ref() {
@@ -2666,32 +3181,56 @@ enum SessionPhase {
     },
 }
 
+/// Cohesive desktop environment value object pairing the active account identity with the
+/// injected monotonic clock and shared accessibility/language settings (keeping [`GatedDesktop`]
+/// strictly at 5 fields).
+#[derive(Clone, Copy)]
+struct DesktopEnvironment {
+    account: DesktopAccount,
+    clock: &'static SharedClock,
+    settings: &'static SharedSettings,
+}
+
+impl DesktopEnvironment {
+    const fn new(
+        account: DesktopAccount,
+        clock: &'static SharedClock,
+        settings: &'static SharedSettings,
+    ) -> Self {
+        Self {
+            account,
+            clock,
+            settings,
+        }
+    }
+}
+
 /// Encapsulated desktop runtime gating [`DesktopSession`] behind [`SessionPhase`]
 /// (`Active` ↔ `RealmGate`), consuming linear [`UserSession`] tokens via [`SessionAuthority`],
 /// borrowing the `.bss`-backed [`HostedApps`] without stack copies, and delegating hardware power
 /// transitions to [`MachinePower`] (strictly 5 cohesive attributes).
-struct GatedDesktop<'a, P, A> {
+struct GatedDesktop<'a, P, A, N> {
     phase: SessionPhase,
-    apps: HostedApps<'a>,
+    apps: HostedApps<'a, N>,
     authority: A,
     power: P,
-    account: DesktopAccount,
+    env: DesktopEnvironment,
 }
 
-impl<'a, P, A> GatedDesktop<'a, P, A> {
+impl<'a, P, A, N> GatedDesktop<'a, P, A, N> {
     const fn from_parts(
         phase: SessionPhase,
-        apps: HostedApps<'a>,
+        apps: HostedApps<'a, N>,
         authority: A,
         power: P,
-        account: DesktopAccount,
+        env: DesktopEnvironment,
     ) -> Self {
         Self {
             phase,
             apps,
             authority,
             power,
-            account,
+            env,
         }
     }
 
@@ -2717,45 +3256,56 @@ impl<'a, P, A> GatedDesktop<'a, P, A> {
         &self.power
     }
 
-    const fn active_language(&self) -> LanguageTag {
-        self.apps.inner().settings().language()
+    fn active_language(&self) -> LanguageTag {
+        self.env.settings.get().language()
     }
 
-    const fn active_keyboard(&self) -> KeyboardLayout {
-        self.apps.inner().settings().keyboard()
-    }
-
-    fn observe_peek(&mut self, now_ms: u64) -> bool {
-        match &mut self.phase {
-            SessionPhase::Active { desktop, .. } => desktop.observe_peek(now_ms),
-            SessionPhase::Locked(_) => false,
-        }
+    fn active_keyboard(&self) -> KeyboardLayout {
+        self.env.settings.get().keyboard()
     }
 }
 
-impl<'a, P: MachinePower, A: SessionAuthority> GatedDesktop<'a, P, A> {
+impl<'a, P: MachinePower, A: SessionAuthority, N: NoteArchive> GatedDesktop<'a, P, A, N> {
+    fn observe_tick(&mut self, now_ms: u64) -> bool {
+        self.env.clock.advance(now_ms);
+        match &mut self.phase {
+            SessionPhase::Active { desktop, .. } => {
+                let peek_changed = desktop.observe_peek(now_ms);
+                let saved = self.apps.tick();
+                peek_changed || saved
+            }
+            SessionPhase::Locked(_) => false,
+        }
+    }
+
     /// Secondary constructor authenticating `account` through `authority` into a fresh active
-    /// desktop session backed by the `.bss` `app_host`.
+    /// desktop session backed by `mounted`.
     fn bootstrap_active(
-        app_host: &'a mut LocalAppHost,
+        mounted: MountedDesktop<N>,
         power: P,
         mut authority: A,
         account: DesktopAccount,
         passphrase: &[u8],
-    ) -> Self {
-        app_host.reset();
+    ) -> Self
+    where
+        N: 'static,
+        'a: 'static,
+    {
+        let mut apps = HostedApps::declarative_default(mounted.host);
+        apps.reset_session();
+        let env = DesktopEnvironment::new(account, mounted.clock, mounted.settings);
         let user_session = authority
             .login_user(account.user_id, passphrase, account.channel)
             .expect("initial desktop user login");
         Self::from_parts(
             SessionPhase::Active {
                 user_session,
-                desktop: DesktopSession::seeded(),
+                desktop: DesktopSession::seeded(env.settings),
             },
-            VerifiedAppHost::declarative_default(app_host),
+            apps,
             authority,
             power,
-            account,
+            env,
         )
     }
 
@@ -2769,8 +3319,9 @@ impl<'a, P: MachinePower, A: SessionAuthority> GatedDesktop<'a, P, A> {
                     true
                 }
                 GateOutcome::Unlocked(user_session) => {
-                    self.apps.inner_mut().reset();
-                    let mut desktop = DesktopSession::seeded_with_focus(DesktopFocus::App);
+                    self.apps.reset_session();
+                    let mut desktop =
+                        DesktopSession::seeded_with_focus(DesktopFocus::App, self.env.settings);
                     desktop.workspace.set_rail_mode(RailMode::Hidden);
                     self.phase = SessionPhase::Active {
                         user_session,
@@ -2788,11 +3339,11 @@ impl<'a, P: MachinePower, A: SessionAuthority> GatedDesktop<'a, P, A> {
                         true
                     }
                     DesktopOutcome::LogOut => {
-                        let visual = self.apps.inner().settings().visual();
-                        self.apps.inner_mut().reset();
+                        let visual = self.env.settings.get().visual();
+                        self.apps.reset_session();
                         let previous = core::mem::replace(
                             &mut self.phase,
-                            SessionPhase::Locked(RealmGate::ready(self.account, visual)),
+                            SessionPhase::Locked(RealmGate::ready(self.env.account, visual)),
                         );
                         if let SessionPhase::Active {
                             user_session,
@@ -2809,7 +3360,7 @@ impl<'a, P: MachinePower, A: SessionAuthority> GatedDesktop<'a, P, A> {
     }
 }
 
-impl<P, A> RenderableFrame for GatedDesktop<'_, P, A> {
+impl<P, A, N: NoteArchive> RenderableFrame for GatedDesktop<'_, P, A, N> {
     #[inline(never)]
     fn render_into(&self, fb: &mut DesktopFramebuffer, geometry: DisplayGeometry) -> Option<Rect> {
         match &self.phase {
@@ -2971,9 +3522,9 @@ impl NavSelfTest {
         Self
     }
 
-    fn verify<P: MachinePower, A: SessionAuthority>(
+    fn verify<P: MachinePower, A: SessionAuthority, N: NoteArchive>(
         &self,
-        gated: &mut GatedDesktop<P, A>,
+        gated: &mut GatedDesktop<P, A, N>,
         geometry: DisplayGeometry,
     ) {
         assert_eq!(
@@ -3097,8 +3648,11 @@ impl PowerSelfTest {
     }
 
     fn verify(&self, geometry: DisplayGeometry) {
+        let verify_disk = VERIFY_RAM_DISK.take();
+        let mounted = mount_verify_persisted_host(verify_disk);
+        let verify_store = mounted.store;
         let mut session = GatedDesktop::bootstrap_active(
-            VERIFY_APP_HOST.take(),
+            mounted.desktop,
             FakeMachinePower::new(),
             ProvisionedAuthority::new(0xBADC_0FFE_E000_0001).into_authority(),
             DesktopAccount::mario(),
@@ -3233,6 +3787,10 @@ impl PowerSelfTest {
         // Verify live EN <-> DE switching, independent KeyboardLayout, and Text Editor Alt+? popup.
         LanguageSelfTest::new().verify(&mut session, geometry);
 
+        // Verify ADR-002/ADR-004 Text Editor saving (Ctrl+Enter + Intent Search "save") and
+        // reopening via ContentSearchLookup through the PersistedNotesHost decorator stack.
+        SaveNoteSelfTest::new().verify(&mut session, geometry);
+
         // Immediately after sign-in, Alt+P opens the Trusted-Path Power modal without CapsLock.
         assert!(session.apply(InputEvent::alt('p'), geometry));
         assert!(session.apply(InputEvent::typed('s'), geometry));
@@ -3253,6 +3811,53 @@ impl PowerSelfTest {
             Some(PowerTransition::PowerOff)
         );
         assert_eq!(session.power_machine().count(), 4);
+
+        // Simulate full cold reboot: drop active session, remount `LogStore` directly from the
+        // raw `VerifyRamDisk` blocks, open `StoreVersionedObjects` + `VersionedNoteArchive`, and
+        // verify the saved note AND its full version history survived intact without RAM state.
+        drop(session);
+        let mut store_guard = verify_store.borrow_mut();
+        Self::verify_reboot_persistence(store_guard.device_mut());
+    }
+
+    #[inline(never)]
+    fn verify_reboot_persistence(disk: &mut VerifyRamDisk) {
+        let remounted = RefCell::new(
+            LogStore::<&mut VerifyRamDisk, 64, 8, 4, 16>::mount(disk)
+                .expect("remount badger-store after simulated reboot"),
+        );
+        let objects =
+            StoreVersionedObjects::open(SharedObjectStore::new(&remounted), NOTE_VERSION_ROOT)
+                .expect("open StoreVersionedObjects after simulated reboot");
+        let index = StoreContentIndex::new(SharedObjectStore::new(&remounted), NOTE_CATALOG_ROOT);
+        let mut archive = VersionedNoteArchive::open(objects, index)
+            .expect("open VersionedNoteArchive after simulated reboot");
+        assert_eq!(archive.catalog().len(), 1);
+        let record = archive
+            .catalog()
+            .records()
+            .next()
+            .expect("persisted note record");
+        assert_eq!(record.title().as_str(), "Einkaufsliste 2026");
+        assert_eq!(record.revision(), 5);
+        let head_hash = record.hash();
+        let loaded = archive
+            .load_note::<1024>(head_hash)
+            .expect("load persisted note blob after reboot");
+        assert_eq!(loaded.as_str(), "# Einkaufsliste 2026\n- Milch\n- Brot");
+
+        // Verify OS-wide version history survived the cold reboot intact (including earlier v1!).
+        let object_id = archive
+            .object_id_for(head_hash)
+            .expect("object id for persisted note");
+        let history = archive.history(object_id);
+        assert!(history.len() >= 3);
+        let first_version = history.get(0).expect("initial checkpoint preserved");
+        assert_eq!(first_version.kind(), VersionKind::Checkpoint);
+        let first_text = archive
+            .load_note::<1024>(first_version.hash())
+            .expect("load historical checkpoint after reboot");
+        assert_eq!(first_text.as_str(), "# Einkaufsliste\n- Milch");
     }
 }
 
@@ -3267,8 +3872,8 @@ impl LanguageSelfTest {
     }
 
     #[inline(never)]
-    fn assert_settings_ui(
-        apps: &mut HostedApps<'_>,
+    fn assert_settings_ui<N: NoteArchive>(
+        apps: &mut HostedApps<'_, N>,
         settings_id: TaskId,
         expected_heading: &str,
         expected_lang_row: &str,
@@ -3284,9 +3889,9 @@ impl LanguageSelfTest {
     }
 
     #[inline(never)]
-    fn verify<P: MachinePower, A: SessionAuthority>(
+    fn verify<P: MachinePower, A: SessionAuthority, N: NoteArchive>(
         &self,
-        session: &mut GatedDesktop<P, A>,
+        session: &mut GatedDesktop<P, A, N>,
         geometry: DisplayGeometry,
     ) {
         let mut raw = FakeRawEventSource::<32>::new();
@@ -3515,11 +4120,180 @@ impl LanguageSelfTest {
     }
 }
 
+/// Scripted boot-time integration test verifying explicit ADR-004 text-editor saving via
+/// `Ctrl+Enter` and Intent Search (`StandardVerb::Save`), `SavedHudUi` header status updates,
+/// `SaveHints` progressive disclosure, closing, and reopening saved notes via
+/// `ContentSearchLookup` through the full `VerifiedAppHost(PersistedNotesHost(...))` stack.
+struct SaveNoteSelfTest;
+
+impl SaveNoteSelfTest {
+    const fn new() -> Self {
+        Self
+    }
+
+    #[inline(never)]
+    fn assert_header_ends_with<N: NoteArchive>(
+        apps: &HostedApps<'_, N>,
+        note_id: TaskId,
+        suffix: &str,
+    ) {
+        let saved_tree = apps
+            .ui_tree(note_id)
+            .expect("note ui tree")
+            .expect("verified note ui tree");
+        let saved_header = saved_tree
+            .elements()
+            .find(|el| matches!(el.node(), UiNode::HeaderMeta(_)))
+            .expect("header meta")
+            .node();
+        assert!(saved_header.text_str().ends_with(suffix));
+    }
+
+    #[inline(never)]
+    fn verify<P: MachinePower, A: SessionAuthority, N: NoteArchive>(
+        &self,
+        session: &mut GatedDesktop<P, A, N>,
+        geometry: DisplayGeometry,
+    ) {
+        // 1. Open a new Note via Intent Search.
+        assert!(session.apply(InputEvent::alt(' '), geometry));
+        for ch in "note".chars() {
+            assert!(session.apply(InputEvent::typed(ch), geometry));
+        }
+        assert!(session.apply(InputEvent::plain(KeyCode::Enter), geometry));
+        let note_id = session
+            .active_desktop()
+            .and_then(|d| d.workspace.focused_id())
+            .expect("note task focused");
+        assert_eq!(session.apps.save_status(note_id), Some(SaveStatus::Unsaved));
+        assert!(session
+            .apps
+            .command_hints(note_id)
+            .contains(&KeyHint::new("CTRL+ENTER", "SAVE")));
+
+        // 2. Write a titled note -> 3000 ms idle tick auto-saves rev 1 without Ctrl+Enter!
+        for ch in "# Einkaufsliste".chars() {
+            assert!(session.apply(InputEvent::typed(ch), geometry));
+        }
+        assert!(session.apply(InputEvent::plain(KeyCode::Enter), geometry));
+        for ch in "- Milch".chars() {
+            assert!(session.apply(InputEvent::typed(ch), geometry));
+        }
+        assert!(session.observe_tick(3_000));
+        let Some(SaveStatus::Saved {
+            hash: hash_1,
+            revision: 1,
+        }) = session.apps.save_status(note_id)
+        else {
+            panic!("expected note auto-saved at revision 1");
+        };
+        assert_eq!(
+            session.apps.history(note_id).head().map(|v| v.kind()),
+            Some(VersionKind::AutoSave)
+        );
+        // Second idle tick on unchanged text is a no-op (zero duplicate revisions).
+        assert!(!session.observe_tick(6_000));
+        assert_eq!(session.apps.catalog().len(), 1);
+        assert_eq!(
+            session
+                .apps
+                .catalog()
+                .get(hash_1)
+                .map(|r| r.title().as_str()),
+            Some("Einkaufsliste")
+        );
+        Self::assert_header_ends_with(&session.apps, note_id, "| saved");
+
+        // 3. Explicit Ctrl+Enter promotes rev 1 to a user-pinned Checkpoint!
+        assert!(session.apply(InputEvent::ctrl_code(KeyCode::Enter), geometry));
+        assert_eq!(
+            session.apps.history(note_id).head().map(|v| v.kind()),
+            Some(VersionKind::Checkpoint)
+        );
+
+        // 4. Edit and save via Intent Search ("save" -> StandardVerb::Save -> rev 2).
+        assert!(session.apply(InputEvent::plain(KeyCode::Enter), geometry));
+        for ch in "- Brot".chars() {
+            assert!(session.apply(InputEvent::typed(ch), geometry));
+        }
+        assert_eq!(session.apps.save_status(note_id), Some(SaveStatus::Unsaved));
+        assert!(session.apply(InputEvent::alt(' '), geometry));
+        for ch in "save".chars() {
+            assert!(session.apply(InputEvent::typed(ch), geometry));
+        }
+        assert!(session.apply(InputEvent::plain(KeyCode::Enter), geometry));
+        assert!(matches!(
+            session.apps.save_status(note_id),
+            Some(SaveStatus::Saved { revision: 2, .. })
+        ));
+
+        // 5. Non-destructive time-travel via Intent Search ("previous version") restores rev 1 as rev 3!
+        assert!(session.apply(InputEvent::alt(' '), geometry));
+        for ch in "previous version".chars() {
+            assert!(session.apply(InputEvent::typed(ch), geometry));
+        }
+        assert!(session.apply(InputEvent::plain(KeyCode::Enter), geometry));
+        assert_eq!(
+            session.apps.note_text(note_id),
+            Some("# Einkaufsliste\n- Milch")
+        );
+        assert!(matches!(
+            session.apps.save_status(note_id),
+            Some(SaveStatus::Saved { revision: 3, .. })
+        ));
+
+        // Triggering "previous version" again brings back "- Brot" as rev 4 (nothing lost!).
+        assert!(session.apply(InputEvent::alt(' '), geometry));
+        for ch in "previous version".chars() {
+            assert!(session.apply(InputEvent::typed(ch), geometry));
+        }
+        assert!(session.apply(InputEvent::plain(KeyCode::Enter), geometry));
+        assert_eq!(
+            session.apps.note_text(note_id),
+            Some("# Einkaufsliste\n- Milch\n- Brot")
+        );
+        assert!(matches!(
+            session.apps.save_status(note_id),
+            Some(SaveStatus::Saved { revision: 4, .. })
+        ));
+
+        // 6. Edit title without saving manually and close (Alt+Q) -> AutoSaveHost saves on close (rev 5)!
+        assert!(session.apply(InputEvent::plain(KeyCode::End), geometry));
+        for ch in " 2026".chars() {
+            assert!(session.apply(InputEvent::typed(ch), geometry));
+        }
+        assert!(session.apply(InputEvent::alt('q'), geometry));
+
+        // 7. Reopen via Intent Search ("Einkaufsliste" -> ContentSearchLookup) -> rev 5 + history intact!
+        assert!(session.apply(InputEvent::alt(' '), geometry));
+        for ch in "Einkaufsliste".chars() {
+            assert!(session.apply(InputEvent::typed(ch), geometry));
+        }
+        assert!(session.apply(InputEvent::plain(KeyCode::Enter), geometry));
+        let reopened_id = session
+            .active_desktop()
+            .and_then(|d| d.workspace.focused_id())
+            .expect("reopened note focused");
+        assert_eq!(
+            session.apps.note_text(reopened_id),
+            Some("# Einkaufsliste 2026\n- Milch\n- Brot")
+        );
+        assert!(matches!(
+            session.apps.save_status(reopened_id),
+            Some(SaveStatus::Saved { revision: 5, .. })
+        ));
+        assert!(session.apps.history(reopened_id).len() >= 3);
+
+        // Close reopened note cleanly to preserve original task layout.
+        assert!(session.apply(InputEvent::alt('q'), geometry));
+    }
+}
+
 /// Active graphical runtime held by [`DesktopLive`] when VirtIO-GPU & VirtIO-Input are present.
 struct ActiveDesktop<P> {
     presenter: LiveDesktopDisplay,
     input: LiveInput,
-    session: GatedDesktop<'static, P, LiveSessionAuthority>,
+    session: GatedDesktop<'static, P, LiveSessionAuthority, &'static mut LiveNoteArchive>,
     active_keyboard: KeyboardLayout,
     elapsed_ms: u64,
 }
@@ -3544,7 +4318,7 @@ impl<P: MachinePower> ActiveDesktop<P> {
                 }
             }
         }
-        if self.session.observe_peek(self.elapsed_ms) {
+        if self.session.observe_tick(self.elapsed_ms) {
             changed = true;
         }
         if changed {
@@ -3625,9 +4399,10 @@ impl<P: MachinePower> QemuDesktop<P> {
         let mut verified =
             ChecksummedDesktopDisplay::new(LiveDesktopDisplay::from_gpu(fb, gpu, resize_gate));
 
-        // 1. Render initial Calm Light desktop and flush dirty rect to live QEMU VirtIO-GPU.
+        // 1. Mount durable VirtIO-Blk badger-store + VersionedNoteArchive, render Calm Light desktop.
+        let mounted = mount_live_persisted_host(&bus);
         let mut session = GatedDesktop::bootstrap_active(
-            LIVE_APP_HOST.take(),
+            mounted,
             self.power,
             ProvisionedAuthority::new(0xBADC_0FFE_E000_0000).into_authority(),
             DesktopAccount::mario(),

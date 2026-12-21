@@ -1,37 +1,64 @@
 //! ADR-002 content-addressed & project-portal storage adapters for [`badger-text`](crate) in
 //! Elegant Objects style:
-//! - Small polymorphic contract [`DocumentStore`] + [`DocumentAuditLog`].
-//! - Concrete adapters: [`VaultNoteStore`] (folder-free notes in [`ContentVault`]),
+//! - Immutable value objects: [`NoteTitle`], [`NoteTarget`], [`SavedNote`], [`SaveStatus`],
+//!   [`DocumentAuditEvent`].
+//! - Small polymorphic contracts: [`DocumentStore`], [`NoteArchive`], and [`DocumentAuditLog`].
+//! - Concrete adapters & fakes: [`VaultNoteStore`] (folder-free notes in [`ContentVault`]),
 //!   [`PortalFileStore`] (Git-compatible project files via [`ProjectTreePortal`]),
-//!   [`FakeDocumentStore`] (deterministic test fake), [`RingDocumentLog`].
-//! - Composable decorators: [`ReadOnlyDocumentStore`], [`MaxBytesDocumentStore`],
-//!   [`AuditedDocumentStore`].
+//!   [`VersionedNoteArchive`] (multi-note [`VersionedObjects`] + [`ContentIndex`] catalog),
+//!   [`FakeDocumentStore`], [`FakeNoteArchive`], [`RingDocumentLog`].
+//! - Composable decorators: [`CommittedVault`], [`IndexedNoteStore`], [`ReadOnlyDocumentStore`],
+//!   [`MaxBytesDocumentStore`], [`AuditedDocumentStore`], [`ReadOnlyNoteArchive`],
+//!   [`MaxBytesNoteArchive`], [`AuditedNoteArchive`].
 
 use badger_storage::{
-    ContentHash, ContentVault, EntryKind, ProjectFault, ProjectTreePortal, ScopedPath, TreeFault,
+    CatalogFault, ContentCatalog, ContentHash, ContentIndex, ContentKind, ContentRecord,
+    ContentTag, ContentTitle, ContentVault, DeduplicatedObjects, EntryKind, FakeContentIndex,
+    FakeVersionedObjects, GcReport, ObjectId, PathTree, ProjectFault, ProjectTreePortal,
+    RetainedObjects, ScopedPath, TreeFault, VersionFault, VersionHistory, VersionKind,
+    VersionedObjects, MAX_CONTENT_TITLE_LEN,
 };
 
 use crate::buffer::{TextBuffer, TextFault, DEFAULT_DOC_BYTES};
-use crate::mode::DocumentKind;
+use crate::mode::{DocumentKind, EditorStrings};
 
 /// Default capacity of [`RingDocumentLog`].
 pub const DEFAULT_DOC_AUDIT_CAP: usize = 16;
 
-/// Typed failure produced by [`DocumentStore`] implementations and decorators.
+/// Default maximum non-head rolling [`VersionKind::AutoSave`] snapshots retained per note
+/// alongside user-pinned [`VersionKind::Checkpoint`] milestones (`2`).
+pub const DEFAULT_NOTE_AUTOSAVE_RETENTION: usize = 2;
+
+/// Typed failure produced by [`DocumentStore`] / [`NoteArchive`] implementations and decorators.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DocumentStoreFault {
     /// Underlying [`ContentVault`] returned a tree/blob error.
     Vault(TreeFault),
     /// Underlying [`ProjectTreePortal`] returned a portal/capability error.
     Portal(ProjectFault),
+    /// Underlying [`ContentIndex`] returned a catalog error.
+    Catalog(CatalogFault),
+    /// Underlying [`VersionedObjects`] returned a versioning error.
+    Version(VersionFault),
     /// Stored bytes were not valid UTF-8.
     InvalidUtf8,
     /// Document exceeded [`TextBuffer`] capacity.
     Buffer(TextFault),
-    /// Save was rejected by [`ReadOnlyDocumentStore`].
+    /// Save was rejected by [`ReadOnlyDocumentStore`] or [`ReadOnlyNoteArchive`].
     ReadOnly,
-    /// Save exceeded the byte budget enforced by [`MaxBytesDocumentStore`].
+    /// Save exceeded the byte budget enforced by [`MaxBytesDocumentStore`] or
+    /// [`MaxBytesNoteArchive`].
     LimitExceeded { bytes: usize, limit: usize },
+}
+
+impl From<VersionFault> for DocumentStoreFault {
+    fn from(fault: VersionFault) -> Self {
+        match fault {
+            VersionFault::ReadOnly => Self::ReadOnly,
+            VersionFault::LimitExceeded { bytes, limit } => Self::LimitExceeded { bytes, limit },
+            other => Self::Version(other),
+        }
+    }
 }
 
 /// Small polymorphic contract loading and saving one UTF-8 document without ambient authority.
@@ -449,5 +476,929 @@ fn classify_path(path: &str) -> DocumentKind {
         DocumentKind::Prose
     } else {
         DocumentKind::Code
+    }
+}
+
+/// Immutable value object deriving a validated [`ContentTitle`] (`1..=32` UTF-8 bytes, no control
+/// characters) from the first non-empty line of a note, stripping leading Markdown heading/list
+/// prefixes and falling back to a default title when the note is blank.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NoteTitle {
+    title: ContentTitle,
+}
+
+impl NoteTitle {
+    /// Code-free primary constructor from an already-validated [`ContentTitle`].
+    #[must_use]
+    pub const fn new(title: ContentTitle) -> Self {
+        Self { title }
+    }
+
+    /// Secondary constructor extracting a clean [`ContentTitle`] from `text`, falling back to
+    /// `fallback` (or `"Note"`) when `text` has no printable title line.
+    #[must_use]
+    pub fn from_text(text: &str, fallback: &str) -> Self {
+        let candidate = text
+            .lines()
+            .map(Self::strip_markdown_prefix)
+            .find(|line| !line.is_empty())
+            .unwrap_or(fallback);
+        let title = Self::parse_sanitized(candidate)
+            .or_else(|| Self::parse_sanitized(fallback))
+            .unwrap_or_else(|| ContentTitle::parse("Note").expect("static fallback title valid"));
+        Self::new(title)
+    }
+
+    /// Validated [`ContentTitle`] value.
+    #[must_use]
+    pub const fn title(self) -> ContentTitle {
+        self.title
+    }
+
+    /// Title text slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.title.as_str()
+    }
+
+    /// Builds a tagged `ContentKind::Note` [`ContentRecord`] at `hash` and `revision`.
+    pub fn to_catalog_record(
+        self,
+        hash: ContentHash,
+        revision: u32,
+    ) -> Result<ContentRecord, DocumentStoreFault> {
+        let note_tag = ContentTag::parse("note").map_err(DocumentStoreFault::Catalog)?;
+        ContentRecord::new(hash, ContentKind::Note, self.title)
+            .with_tag(note_tag)
+            .map_err(DocumentStoreFault::Catalog)
+            .map(|rec| rec.with_revision(revision))
+    }
+
+    fn strip_markdown_prefix(line: &str) -> &str {
+        let trimmed = line.trim();
+        let after_hashes = trimmed.trim_start_matches('#').trim_start();
+        after_hashes
+            .strip_prefix("- ")
+            .or_else(|| after_hashes.strip_prefix("* "))
+            .unwrap_or(after_hashes)
+            .trim()
+    }
+
+    fn parse_sanitized(raw: &str) -> Option<ContentTitle> {
+        let mut buf = [0u8; MAX_CONTENT_TITLE_LEN];
+        let mut len = 0usize;
+        for ch in raw.trim().chars() {
+            if ch.is_control() {
+                continue;
+            }
+            let need = ch.len_utf8();
+            if len + need > MAX_CONTENT_TITLE_LEN {
+                break;
+            }
+            ch.encode_utf8(&mut buf[len..len + need]);
+            len += need;
+        }
+        let slice = core::str::from_utf8(&buf[..len]).ok()?.trim();
+        ContentTitle::parse(slice).ok()
+    }
+}
+
+/// Immutable receipt returned when a note is persisted or restored through [`NoteArchive`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SavedNote {
+    object_id: ObjectId,
+    hash: ContentHash,
+    title: ContentTitle,
+    revision: u32,
+    kind: VersionKind,
+}
+
+impl SavedNote {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(
+        object_id: ObjectId,
+        hash: ContentHash,
+        title: ContentTitle,
+        revision: u32,
+        kind: VersionKind,
+    ) -> Self {
+        Self {
+            object_id,
+            hash,
+            title,
+            revision,
+            kind,
+        }
+    }
+
+    /// Stable logical [`ObjectId`] preserved across all versions of this note.
+    #[must_use]
+    pub const fn object_id(self) -> ObjectId {
+        self.object_id
+    }
+
+    /// Content-addressed SHA-256 hash of the persisted UTF-8 blob.
+    #[must_use]
+    pub const fn hash(self) -> ContentHash {
+        self.hash
+    }
+
+    /// Cataloged display title derived from the saved note.
+    #[must_use]
+    pub const fn title(self) -> ContentTitle {
+        self.title
+    }
+
+    /// Monotonic save revision number (`1`, `2`, …).
+    #[must_use]
+    pub const fn revision(self) -> u32 {
+        self.revision
+    }
+
+    /// Durability class of this version ([`VersionKind::AutoSave`] or [`VersionKind::Checkpoint`]).
+    #[must_use]
+    pub const fn kind(self) -> VersionKind {
+        self.kind
+    }
+}
+
+/// Immutable persistence status of an open editor document rendered by [`crate::SavedHudUi`] and
+/// [`crate::SaveHints`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveStatus {
+    /// Document has never been saved or was edited since its last save.
+    Unsaved,
+    /// Document matches the explicitly persisted blob at `hash` and `revision`.
+    Saved { hash: ContentHash, revision: u32 },
+    /// Most recent explicit save attempt failed with `fault`.
+    Failed(DocumentStoreFault),
+}
+
+impl SaveStatus {
+    /// Returns `true` whenever the document has unsaved edits or a failed save attempt.
+    #[must_use]
+    pub const fn is_unsaved(self) -> bool {
+        !matches!(self, Self::Saved { .. })
+    }
+
+    /// Localized concise status badge for the card header (`"saved"` / `"gespeichert"`,
+    /// `"unsaved"` / `"ungespeichert"`, or localized failure label).
+    #[must_use]
+    pub const fn label_in(self, strings: EditorStrings) -> &'static str {
+        match self {
+            Self::Unsaved => strings.status_unsaved(),
+            Self::Saved { .. } => strings.status_saved(),
+            Self::Failed(DocumentStoreFault::ReadOnly) => strings.status_read_only(),
+            Self::Failed(DocumentStoreFault::LimitExceeded { .. }) => strings.status_too_large(),
+            Self::Failed(_) => strings.status_save_error(),
+        }
+    }
+
+    /// Localized failure message for the bottom status bar (`None` unless [`Self::Failed`]).
+    #[must_use]
+    pub const fn failure_label_in(self, strings: EditorStrings) -> Option<&'static str> {
+        match self {
+            Self::Failed(_) => Some(self.label_in(strings)),
+            Self::Unsaved | Self::Saved { .. } => None,
+        }
+    }
+}
+
+/// [`ContentVault`] decorator atomically committing the underlying vault whenever a root hash is
+/// pinned (separating crash-safe commit policy from [`VaultNoteStore`]).
+#[derive(Clone, Debug)]
+pub struct CommittedVault<V> {
+    origin: V,
+}
+
+impl<V> CommittedVault<V> {
+    /// Code-free primary constructor wrapping `origin`.
+    #[must_use]
+    pub const fn new(origin: V) -> Self {
+        Self { origin }
+    }
+
+    /// Borrows the wrapped [`ContentVault`].
+    #[must_use]
+    pub const fn inner(&self) -> &V {
+        &self.origin
+    }
+
+    /// Mutably borrows the wrapped [`ContentVault`].
+    #[must_use]
+    pub fn inner_mut(&mut self) -> &mut V {
+        &mut self.origin
+    }
+}
+
+impl<V: ContentVault> ContentVault for CommittedVault<V> {
+    fn put_blob(&mut self, data: &[u8]) -> Result<ContentHash, TreeFault> {
+        self.origin.put_blob(data)
+    }
+
+    fn get_blob(&mut self, hash: ContentHash, out: &mut [u8]) -> Result<usize, TreeFault> {
+        self.origin.get_blob(hash, out)
+    }
+
+    fn put_tree(&mut self, tree: &PathTree) -> Result<ContentHash, TreeFault> {
+        self.origin.put_tree(tree)
+    }
+
+    fn get_tree(&mut self, hash: ContentHash) -> Result<PathTree, TreeFault> {
+        self.origin.get_tree(hash)
+    }
+
+    fn pin(&mut self, hash: ContentHash) -> Result<(), TreeFault> {
+        self.origin.pin(hash)?;
+        self.origin.commit()
+    }
+
+    fn unpin(&mut self, hash: ContentHash) -> Result<(), TreeFault> {
+        self.origin.unpin(hash)
+    }
+
+    fn writable_free_blocks(&self) -> u64 {
+        self.origin.writable_free_blocks()
+    }
+
+    fn collect_garbage(&mut self) -> Result<GcReport, TreeFault> {
+        self.origin.collect_garbage()
+    }
+
+    fn commit(&mut self) -> Result<(), TreeFault> {
+        self.origin.commit()
+    }
+}
+
+/// [`DocumentStore`] decorator automatically indexing every saved note in a [`ContentIndex`]
+/// (ADR-002 folder-free Intent Search discovery) and replacing prior hash entries in place.
+#[derive(Clone, Debug)]
+pub struct IndexedNoteStore<'a, S, I> {
+    origin: S,
+    index: I,
+    last_hash: Option<ContentHash>,
+    revision: u32,
+    fallback_title: &'a str,
+}
+
+impl<'a, S, I> IndexedNoteStore<'a, S, I> {
+    /// Code-free primary constructor wrapping `origin`, `index`, and localized `fallback_title`.
+    #[must_use]
+    pub const fn from_parts(
+        origin: S,
+        index: I,
+        last_hash: Option<ContentHash>,
+        revision: u32,
+        fallback_title: &'a str,
+    ) -> Self {
+        Self {
+            origin,
+            index,
+            last_hash,
+            revision,
+            fallback_title,
+        }
+    }
+
+    /// Secondary constructor for a new note with no prior saved hash.
+    #[must_use]
+    pub const fn new(origin: S, index: I, fallback_title: &'a str) -> Self {
+        Self::from_parts(origin, index, None, 0, fallback_title)
+    }
+
+    /// Most recently indexed [`ContentHash`].
+    #[must_use]
+    pub const fn last_hash(&self) -> Option<ContentHash> {
+        self.last_hash
+    }
+
+    /// Current revision count.
+    #[must_use]
+    pub const fn revision(&self) -> u32 {
+        self.revision
+    }
+
+    /// Borrows the underlying [`ContentIndex`].
+    #[must_use]
+    pub const fn index(&self) -> &I {
+        &self.index
+    }
+}
+
+impl<S: DocumentStore, I: ContentIndex> DocumentStore for IndexedNoteStore<'_, S, I> {
+    fn load<const CAP: usize>(&mut self) -> Result<TextBuffer<CAP>, DocumentStoreFault> {
+        self.origin.load()
+    }
+
+    fn save(&mut self, text: &str) -> Result<ContentHash, DocumentStoreFault> {
+        let hash = self.origin.save(text)?;
+        let title = NoteTitle::from_text(text, self.fallback_title).title();
+        let next_rev = self.revision.saturating_add(1);
+        let note_tag = ContentTag::parse("note").map_err(DocumentStoreFault::Catalog)?;
+        let record = ContentRecord::new(hash, ContentKind::Note, title)
+            .with_tag(note_tag)
+            .map_err(DocumentStoreFault::Catalog)?
+            .with_revision(next_rev);
+        if let Some(prev) = self.last_hash {
+            if prev != hash {
+                let _ = self.index.remove(prev);
+            }
+        }
+        self.index
+            .upsert(record)
+            .map_err(DocumentStoreFault::Catalog)?;
+        self.last_hash = Some(hash);
+        self.revision = next_rev;
+        Ok(hash)
+    }
+
+    fn doc_kind(&self) -> DocumentKind {
+        self.origin.doc_kind()
+    }
+}
+
+/// Immutable save target passed to [`NoteArchive::save_note`] (eliminating nullable
+/// `Option<ObjectId>` mode-switching arguments).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoteTarget {
+    /// Allocate a brand-new logical note with a fresh [`ObjectId`].
+    New,
+    /// Append a new version to an existing logical note identified by [`ObjectId`].
+    Existing(ObjectId),
+}
+
+/// Immutable UTF-8 byte slice validated into a bounded [`TextBuffer`].
+#[derive(Clone, Copy)]
+struct Utf8NoteBytes<'a> {
+    raw: &'a [u8],
+}
+
+impl<'a> Utf8NoteBytes<'a> {
+    const fn new(raw: &'a [u8]) -> Self {
+        Self { raw }
+    }
+
+    fn parse_buffer<const CAP: usize>(self) -> Result<TextBuffer<CAP>, DocumentStoreFault> {
+        let text = core::str::from_utf8(self.raw).map_err(|_| DocumentStoreFault::InvalidUtf8)?;
+        TextBuffer::parse(text).map_err(DocumentStoreFault::Buffer)
+    }
+}
+
+/// Small polymorphic contract persisting, time-traveling, and reopening folder-free UTF-8 notes
+/// backed by OS-wide [`VersionedObjects`] alongside a live [`ContentCatalog`] for Intent Search.
+pub trait NoteArchive {
+    /// Saves `text` for `target` ([`NoteTarget::New`] or [`NoteTarget::Existing`]), recording a
+    /// rolling [`VersionKind::AutoSave`] or pinned [`VersionKind::Checkpoint`] at `timestamp_ms`.
+    fn save_note(
+        &mut self,
+        target: NoteTarget,
+        kind: VersionKind,
+        timestamp_ms: u64,
+        fallback_title: &str,
+        text: &str,
+    ) -> Result<SavedNote, DocumentStoreFault>;
+
+    /// Non-destructively restores the previous distinct version of `object_id` as a new head
+    /// revision at `timestamp_ms`, updating the discovery catalog and returning [`SavedNote`].
+    fn restore_previous(
+        &mut self,
+        object_id: ObjectId,
+        timestamp_ms: u64,
+        fallback_title: &str,
+    ) -> Result<SavedNote, DocumentStoreFault>;
+
+    /// Loads a previously saved UTF-8 note by its [`ContentHash`].
+    fn load_note<const CAP: usize>(
+        &mut self,
+        hash: ContentHash,
+    ) -> Result<TextBuffer<CAP>, DocumentStoreFault>;
+
+    /// Resolves the stable [`ObjectId`] whose current head matches `hash`, if any.
+    fn object_id_for(&self, hash: ContentHash) -> Option<ObjectId>;
+
+    /// Returns the retained [`VersionHistory`] for `object_id`.
+    fn history(&self, object_id: ObjectId) -> VersionHistory;
+
+    /// Snapshot of all indexed notes for `ContentSearchLookup`.
+    fn catalog(&self) -> &ContentCatalog;
+}
+
+impl<A: NoteArchive + ?Sized> NoteArchive for &mut A {
+    fn save_note(
+        &mut self,
+        target: NoteTarget,
+        kind: VersionKind,
+        timestamp_ms: u64,
+        fallback_title: &str,
+        text: &str,
+    ) -> Result<SavedNote, DocumentStoreFault> {
+        (**self).save_note(target, kind, timestamp_ms, fallback_title, text)
+    }
+
+    fn restore_previous(
+        &mut self,
+        object_id: ObjectId,
+        timestamp_ms: u64,
+        fallback_title: &str,
+    ) -> Result<SavedNote, DocumentStoreFault> {
+        (**self).restore_previous(object_id, timestamp_ms, fallback_title)
+    }
+
+    fn load_note<const CAP: usize>(
+        &mut self,
+        hash: ContentHash,
+    ) -> Result<TextBuffer<CAP>, DocumentStoreFault> {
+        (**self).load_note(hash)
+    }
+
+    fn object_id_for(&self, hash: ContentHash) -> Option<ObjectId> {
+        (**self).object_id_for(hash)
+    }
+
+    fn history(&self, object_id: ObjectId) -> VersionHistory {
+        (**self).history(object_id)
+    }
+
+    fn catalog(&self) -> &ContentCatalog {
+        (**self).catalog()
+    }
+}
+
+/// Concrete [`NoteArchive`] composing any OS-wide [`VersionedObjects`] decorator stack with any
+/// [`ContentIndex`] (such as `CachedContentIndex<StoreContentIndex<...>>` or `FakeContentIndex`),
+/// keeping a synchronized [`ContentCatalog`] snapshot for zero-I/O Intent Search.
+pub struct VersionedNoteArchive<V, I> {
+    objects: V,
+    index: I,
+    catalog: ContentCatalog,
+}
+
+impl<V, I> VersionedNoteArchive<V, I> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn from_parts(objects: V, index: I, catalog: ContentCatalog) -> Self {
+        Self {
+            objects,
+            index,
+            catalog,
+        }
+    }
+
+    /// Secondary constructor initializing with an empty catalog snapshot.
+    #[must_use]
+    pub const fn new(objects: V, index: I) -> Self {
+        Self::from_parts(objects, index, ContentCatalog::empty())
+    }
+
+    /// Borrows the underlying [`VersionedObjects`].
+    #[must_use]
+    pub const fn objects(&self) -> &V {
+        &self.objects
+    }
+}
+
+impl<V, I: ContentIndex> VersionedNoteArchive<V, I> {
+    /// Secondary constructor hydrating the initial [`ContentCatalog`] snapshot from `index` so
+    /// persisted notes are immediately discoverable after a cold reboot.
+    pub fn open(objects: V, mut index: I) -> Result<Self, DocumentStoreFault> {
+        let catalog = index.load().map_err(DocumentStoreFault::Catalog)?;
+        Ok(Self::from_parts(objects, index, catalog))
+    }
+}
+
+impl<V: VersionedObjects, I: ContentIndex> VersionedNoteArchive<V, I> {
+    fn sync_index(
+        &mut self,
+        prev_head: Option<ContentHash>,
+        hash: ContentHash,
+        note_title: NoteTitle,
+        revision: u32,
+    ) -> Result<(), DocumentStoreFault> {
+        let already_current = self.catalog.get(hash).is_some_and(|rec| {
+            *rec.title() == note_title.title()
+                && rec.revision() == revision
+                && prev_head == Some(hash)
+        });
+        if already_current {
+            return Ok(());
+        }
+        if let Some(prev) = prev_head {
+            if prev != hash {
+                let _ = self.index.remove(prev);
+            }
+        }
+        let record = note_title.to_catalog_record(hash, revision)?;
+        self.index
+            .upsert(record)
+            .map_err(DocumentStoreFault::Catalog)?;
+        self.catalog = self.index.load().map_err(DocumentStoreFault::Catalog)?;
+        Ok(())
+    }
+}
+
+impl<V: VersionedObjects, I: ContentIndex> NoteArchive for VersionedNoteArchive<V, I> {
+    #[inline(never)]
+    fn save_note(
+        &mut self,
+        target: NoteTarget,
+        kind: VersionKind,
+        timestamp_ms: u64,
+        fallback_title: &str,
+        text: &str,
+    ) -> Result<SavedNote, DocumentStoreFault> {
+        let id = match target {
+            NoteTarget::New => self.objects.allocate_id()?,
+            NoteTarget::Existing(existing) => existing,
+        };
+        let prev_head = self.objects.history(id).head().map(|v| v.hash());
+        let version = self
+            .objects
+            .commit(id, text.as_bytes(), kind, timestamp_ms)?;
+        let note_title = NoteTitle::from_text(text, fallback_title);
+        self.sync_index(prev_head, version.hash(), note_title, version.revision())?;
+        Ok(SavedNote::new(
+            id,
+            version.hash(),
+            note_title.title(),
+            version.revision(),
+            version.kind(),
+        ))
+    }
+
+    #[inline(never)]
+    fn restore_previous(
+        &mut self,
+        object_id: ObjectId,
+        timestamp_ms: u64,
+        fallback_title: &str,
+    ) -> Result<SavedNote, DocumentStoreFault> {
+        let hist = self.objects.history(object_id);
+        let prev_head = hist.head().map(|v| v.hash());
+        let target = hist
+            .previous_distinct()
+            .ok_or(VersionFault::NoPreviousVersion)?;
+        let restored = self.objects.restore(
+            object_id,
+            target.hash(),
+            VersionKind::Checkpoint,
+            timestamp_ms,
+        )?;
+        let buf = self.load_note::<DEFAULT_DOC_BYTES>(restored.hash())?;
+        let note_title = NoteTitle::from_text(buf.as_str(), fallback_title);
+        self.sync_index(prev_head, restored.hash(), note_title, restored.revision())?;
+        Ok(SavedNote::new(
+            object_id,
+            restored.hash(),
+            note_title.title(),
+            restored.revision(),
+            restored.kind(),
+        ))
+    }
+
+    #[inline(never)]
+    fn load_note<const CAP: usize>(
+        &mut self,
+        hash: ContentHash,
+    ) -> Result<TextBuffer<CAP>, DocumentStoreFault> {
+        let mut raw = [0u8; CAP];
+        let len = self.objects.load(hash, &mut raw)?;
+        Utf8NoteBytes::new(&raw[..len]).parse_buffer()
+    }
+
+    fn object_id_for(&self, hash: ContentHash) -> Option<ObjectId> {
+        self.objects.find_by_head(hash)
+    }
+
+    fn history(&self, object_id: ObjectId) -> VersionHistory {
+        self.objects.history(object_id)
+    }
+
+    fn catalog(&self) -> &ContentCatalog {
+        &self.catalog
+    }
+}
+
+/// Deterministic zero-heap fake [`NoteArchive`] composing `RetainedObjects(DeduplicatedObjects(
+/// FakeVersionedObjects))` + [`FakeContentIndex`] for isolated unit tests.
+pub struct FakeNoteArchive<const CAP: usize = 16, const OBJ_BYTES: usize = DEFAULT_DOC_BYTES> {
+    inner: VersionedNoteArchive<
+        RetainedObjects<DeduplicatedObjects<FakeVersionedObjects<CAP, OBJ_BYTES>>>,
+        FakeContentIndex,
+    >,
+}
+
+impl<const CAP: usize, const OBJ_BYTES: usize> FakeNoteArchive<CAP, OBJ_BYTES> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            inner: VersionedNoteArchive::new(
+                RetainedObjects::new(
+                    DeduplicatedObjects::new(FakeVersionedObjects::new()),
+                    DEFAULT_NOTE_AUTOSAVE_RETENTION,
+                ),
+                FakeContentIndex::new(),
+            ),
+        }
+    }
+
+    /// Number of underlying version commits recorded.
+    #[must_use]
+    pub const fn commits(&self) -> u64 {
+        self.inner.objects().inner().inner().commits()
+    }
+}
+
+impl<const CAP: usize, const OBJ_BYTES: usize> Default for FakeNoteArchive<CAP, OBJ_BYTES> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const CAP: usize, const OBJ_BYTES: usize> NoteArchive for FakeNoteArchive<CAP, OBJ_BYTES> {
+    fn save_note(
+        &mut self,
+        target: NoteTarget,
+        kind: VersionKind,
+        timestamp_ms: u64,
+        fallback_title: &str,
+        text: &str,
+    ) -> Result<SavedNote, DocumentStoreFault> {
+        self.inner
+            .save_note(target, kind, timestamp_ms, fallback_title, text)
+    }
+
+    fn restore_previous(
+        &mut self,
+        object_id: ObjectId,
+        timestamp_ms: u64,
+        fallback_title: &str,
+    ) -> Result<SavedNote, DocumentStoreFault> {
+        self.inner
+            .restore_previous(object_id, timestamp_ms, fallback_title)
+    }
+
+    fn load_note<const OUT: usize>(
+        &mut self,
+        hash: ContentHash,
+    ) -> Result<TextBuffer<OUT>, DocumentStoreFault> {
+        self.inner.load_note(hash)
+    }
+
+    fn object_id_for(&self, hash: ContentHash) -> Option<ObjectId> {
+        self.inner.object_id_for(hash)
+    }
+
+    fn history(&self, object_id: ObjectId) -> VersionHistory {
+        self.inner.history(object_id)
+    }
+
+    fn catalog(&self) -> &ContentCatalog {
+        self.inner.catalog()
+    }
+}
+
+/// [`NoteArchive`] decorator rejecting every mutating call with [`DocumentStoreFault::ReadOnly`]
+/// while still permitting loads, history inspection, and catalog discovery.
+#[derive(Clone, Debug)]
+pub struct ReadOnlyNoteArchive<A> {
+    origin: A,
+}
+
+impl<A> ReadOnlyNoteArchive<A> {
+    /// Code-free primary constructor wrapping `origin`.
+    #[must_use]
+    pub const fn new(origin: A) -> Self {
+        Self { origin }
+    }
+}
+
+impl<A: NoteArchive> NoteArchive for ReadOnlyNoteArchive<A> {
+    fn save_note(
+        &mut self,
+        _target: NoteTarget,
+        _kind: VersionKind,
+        _timestamp_ms: u64,
+        _fallback_title: &str,
+        _text: &str,
+    ) -> Result<SavedNote, DocumentStoreFault> {
+        Err(DocumentStoreFault::ReadOnly)
+    }
+
+    fn restore_previous(
+        &mut self,
+        _object_id: ObjectId,
+        _timestamp_ms: u64,
+        _fallback_title: &str,
+    ) -> Result<SavedNote, DocumentStoreFault> {
+        Err(DocumentStoreFault::ReadOnly)
+    }
+
+    fn load_note<const CAP: usize>(
+        &mut self,
+        hash: ContentHash,
+    ) -> Result<TextBuffer<CAP>, DocumentStoreFault> {
+        self.origin.load_note(hash)
+    }
+
+    fn object_id_for(&self, hash: ContentHash) -> Option<ObjectId> {
+        self.origin.object_id_for(hash)
+    }
+
+    fn history(&self, object_id: ObjectId) -> VersionHistory {
+        self.origin.history(object_id)
+    }
+
+    fn catalog(&self) -> &ContentCatalog {
+        self.origin.catalog()
+    }
+}
+
+/// [`NoteArchive`] decorator enforcing a strict UTF-8 byte ceiling on [`NoteArchive::save_note`].
+#[derive(Clone, Debug)]
+pub struct MaxBytesNoteArchive<A> {
+    origin: A,
+    max_bytes: usize,
+}
+
+impl<A> MaxBytesNoteArchive<A> {
+    /// Code-free primary constructor wrapping `origin` with a fixed `max_bytes` limit.
+    #[must_use]
+    pub const fn new(origin: A, max_bytes: usize) -> Self {
+        Self { origin, max_bytes }
+    }
+
+    /// Borrows the wrapped [`NoteArchive`].
+    #[must_use]
+    pub const fn inner(&self) -> &A {
+        &self.origin
+    }
+}
+
+impl<A: NoteArchive> NoteArchive for MaxBytesNoteArchive<A> {
+    fn save_note(
+        &mut self,
+        target: NoteTarget,
+        kind: VersionKind,
+        timestamp_ms: u64,
+        fallback_title: &str,
+        text: &str,
+    ) -> Result<SavedNote, DocumentStoreFault> {
+        if text.len() > self.max_bytes {
+            return Err(DocumentStoreFault::LimitExceeded {
+                bytes: text.len(),
+                limit: self.max_bytes,
+            });
+        }
+        self.origin
+            .save_note(target, kind, timestamp_ms, fallback_title, text)
+    }
+
+    fn restore_previous(
+        &mut self,
+        object_id: ObjectId,
+        timestamp_ms: u64,
+        fallback_title: &str,
+    ) -> Result<SavedNote, DocumentStoreFault> {
+        self.origin
+            .restore_previous(object_id, timestamp_ms, fallback_title)
+    }
+
+    fn load_note<const CAP: usize>(
+        &mut self,
+        hash: ContentHash,
+    ) -> Result<TextBuffer<CAP>, DocumentStoreFault> {
+        self.origin.load_note(hash)
+    }
+
+    fn object_id_for(&self, hash: ContentHash) -> Option<ObjectId> {
+        self.origin.object_id_for(hash)
+    }
+
+    fn history(&self, object_id: ObjectId) -> VersionHistory {
+        self.origin.history(object_id)
+    }
+
+    fn catalog(&self) -> &ContentCatalog {
+        self.origin.catalog()
+    }
+}
+
+/// [`NoteArchive`] decorator auditing every [`NoteArchive::save_note`],
+/// [`NoteArchive::restore_previous`], and [`NoteArchive::load_note`] call into a
+/// [`DocumentAuditLog`].
+#[derive(Clone, Debug)]
+pub struct AuditedNoteArchive<A, L> {
+    origin: A,
+    log: L,
+}
+
+impl<A, L> AuditedNoteArchive<A, L> {
+    /// Code-free primary constructor wrapping `origin` and `log`.
+    #[must_use]
+    pub const fn new(origin: A, log: L) -> Self {
+        Self { origin, log }
+    }
+
+    /// Borrows the wrapped [`NoteArchive`].
+    #[must_use]
+    pub const fn inner(&self) -> &A {
+        &self.origin
+    }
+
+    /// Borrows the underlying [`DocumentAuditLog`].
+    #[must_use]
+    pub const fn log(&self) -> &L {
+        &self.log
+    }
+}
+
+impl<A: NoteArchive, L: DocumentAuditLog> NoteArchive for AuditedNoteArchive<A, L> {
+    fn save_note(
+        &mut self,
+        target: NoteTarget,
+        kind: VersionKind,
+        timestamp_ms: u64,
+        fallback_title: &str,
+        text: &str,
+    ) -> Result<SavedNote, DocumentStoreFault> {
+        match self
+            .origin
+            .save_note(target, kind, timestamp_ms, fallback_title, text)
+        {
+            Ok(saved) => {
+                self.log.record(DocumentAuditEvent::new(
+                    DocumentAuditOp::Save,
+                    text.len(),
+                    true,
+                ));
+                Ok(saved)
+            }
+            Err(fault) => {
+                self.log.record(DocumentAuditEvent::new(
+                    DocumentAuditOp::Save,
+                    text.len(),
+                    false,
+                ));
+                Err(fault)
+            }
+        }
+    }
+
+    fn restore_previous(
+        &mut self,
+        object_id: ObjectId,
+        timestamp_ms: u64,
+        fallback_title: &str,
+    ) -> Result<SavedNote, DocumentStoreFault> {
+        match self
+            .origin
+            .restore_previous(object_id, timestamp_ms, fallback_title)
+        {
+            Ok(saved) => {
+                self.log
+                    .record(DocumentAuditEvent::new(DocumentAuditOp::Save, 0, true));
+                Ok(saved)
+            }
+            Err(fault) => {
+                self.log
+                    .record(DocumentAuditEvent::new(DocumentAuditOp::Save, 0, false));
+                Err(fault)
+            }
+        }
+    }
+
+    fn load_note<const CAP: usize>(
+        &mut self,
+        hash: ContentHash,
+    ) -> Result<TextBuffer<CAP>, DocumentStoreFault> {
+        match self.origin.load_note(hash) {
+            Ok(buf) => {
+                self.log.record(DocumentAuditEvent::new(
+                    DocumentAuditOp::Load,
+                    buf.len(),
+                    true,
+                ));
+                Ok(buf)
+            }
+            Err(fault) => {
+                self.log
+                    .record(DocumentAuditEvent::new(DocumentAuditOp::Load, 0, false));
+                Err(fault)
+            }
+        }
+    }
+
+    fn object_id_for(&self, hash: ContentHash) -> Option<ObjectId> {
+        self.origin.object_id_for(hash)
+    }
+
+    fn history(&self, object_id: ObjectId) -> VersionHistory {
+        self.origin.history(object_id)
+    }
+
+    fn catalog(&self) -> &ContentCatalog {
+        self.origin.catalog()
     }
 }

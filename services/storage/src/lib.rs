@@ -25,15 +25,16 @@ pub mod projection;
 pub mod quota;
 pub mod service;
 pub mod tree;
+pub mod version;
 
-pub use badger_store::ContentHash;
+pub use badger_store::{ContentHash, GcReport, ObjectStore, RootId, SharedObjectStore, StoreFault};
 pub use catalog::{
     AuditedContentIndex, CachedContentIndex, CatalogAuditEvent, CatalogFault, ContentCatalog,
     ContentIndex, ContentKind, ContentRecord, ContentTag, ContentTitle, FakeContentIndex,
-    ReadOnlyContentIndex, RealmContentIndex, RingCatalogLog, CATALOG_FORMAT_VERSION,
-    CATALOG_HEADER_LEN, CATALOG_MAGIC, CATALOG_MAX_ENCODED_BYTES, DEFAULT_CATALOG_AUDIT_CAP,
-    DEFAULT_CATALOG_PATH, DEFAULT_MAX_CATALOG_RECORDS, MAX_CONTENT_TAG_LEN, MAX_CONTENT_TITLE_LEN,
-    MAX_RECORD_TAGS,
+    ReadOnlyContentIndex, RealmContentIndex, RingCatalogLog, StoreContentIndex,
+    CATALOG_FORMAT_VERSION, CATALOG_HEADER_LEN, CATALOG_MAGIC, CATALOG_MAX_ENCODED_BYTES,
+    DEFAULT_CATALOG_AUDIT_CAP, DEFAULT_CATALOG_PATH, DEFAULT_MAX_CATALOG_RECORDS,
+    MAX_CONTENT_TAG_LEN, MAX_CONTENT_TITLE_LEN, MAX_RECORD_TAGS,
 };
 pub use container::{
     ArchiveFault, ContainerArchive, ARCHIVE_HEADER_LEN, ARCHIVE_MAGIC, DEFAULT_MAX_ARCHIVE_BYTES,
@@ -70,4 +71,12 @@ pub use tree::{
     ReadOnlyContentVault, RingAuditLog, RingContentLog, StoreContentVault, TreeEntry, TreeFault,
     DEFAULT_CONTENT_AUDIT_CAP, DEFAULT_MAX_TREE_ENTRIES, DEFAULT_TREE_WIRE_BYTES,
     MAX_ENTRY_NAME_LEN, TREE_ENTRY_WIRE_OVERHEAD, TREE_HEADER_LEN, TREE_MAGIC,
+};
+pub use version::{
+    AuditedObjects, DeduplicatedObjects, FakeVersionedObjects, MaxBytesObjects, ObjectId,
+    ObjectVersion, ReadOnlyObjects, RetainedObjects, RingVersionLog, StoreVersionedObjects,
+    VersionAuditEvent, VersionFault, VersionHistory, VersionKind, VersionedObjects,
+    DEFAULT_MAX_VERSIONED_OBJECTS, DEFAULT_MAX_VERSIONS, DEFAULT_VERSION_AUDIT_CAP,
+    VERSION_REGISTRY_FORMAT_VERSION, VERSION_REGISTRY_HEADER_LEN, VERSION_REGISTRY_MAGIC,
+    VERSION_REGISTRY_MAX_ENCODED_BYTES,
 };

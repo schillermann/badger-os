@@ -1,6 +1,7 @@
 //! Hardware-blind, crash-safe, copy-on-write Merkle log store ([`LogStore`]), [`ObjectStore`]
 //! contract, and composable [`CountedStore`] decorator.
 
+use core::cell::RefCell;
 use core::fmt;
 
 use crate::catalog::{CatalogFault, RootCatalog, RootId, DEFAULT_MAX_PINS, DEFAULT_MAX_ROOTS};
@@ -289,6 +290,154 @@ pub trait ObjectStore {
 
     /// Returns current store capacity and occupancy statistics.
     fn stats(&self) -> StoreStats;
+}
+
+impl<S: ObjectStore + ?Sized> ObjectStore for &mut S {
+    fn put_object(&mut self, data: &[u8]) -> Result<ContentHash, StoreFault> {
+        (**self).put_object(data)
+    }
+
+    fn read_object(&mut self, root: ContentHash, out: &mut [u8]) -> Result<usize, StoreFault> {
+        (**self).read_object(root, out)
+    }
+
+    fn set_root(&mut self, id: RootId, root: ContentHash) -> Result<(), StoreFault> {
+        (**self).set_root(id, root)
+    }
+
+    fn remove_root(&mut self, id: RootId) -> Result<ContentHash, StoreFault> {
+        (**self).remove_root(id)
+    }
+
+    fn resolve_root(&self, id: RootId) -> Option<ContentHash> {
+        (**self).resolve_root(id)
+    }
+
+    fn pin_root(&mut self, root: ContentHash) -> Result<(), StoreFault> {
+        (**self).pin_root(root)
+    }
+
+    fn unpin_root(&mut self, root: ContentHash) -> Result<(), StoreFault> {
+        (**self).unpin_root(root)
+    }
+
+    fn stage_system_root(&mut self, root: ContentHash) -> Result<(), StoreFault> {
+        (**self).stage_system_root(root)
+    }
+
+    fn confirm_system_root(&mut self) -> Result<(), StoreFault> {
+        (**self).confirm_system_root()
+    }
+
+    fn rollback_system_root(&mut self) -> Result<(), StoreFault> {
+        (**self).rollback_system_root()
+    }
+
+    fn begin_boot(&mut self) -> Result<BootTarget, StoreFault> {
+        (**self).begin_boot()
+    }
+
+    fn commit(&mut self) -> Result<CommitReceipt, StoreFault> {
+        (**self).commit()
+    }
+
+    fn discard_batch(&mut self) {
+        (**self).discard_batch();
+    }
+
+    fn collect_garbage(&mut self) -> Result<GcReport, StoreFault> {
+        (**self).collect_garbage()
+    }
+
+    fn stats(&self) -> StoreStats {
+        (**self).stats()
+    }
+}
+
+/// Safe `#![no_std]` interior-mutable handle sharing one [`ObjectStore`] across multiple
+/// independent services (e.g. `StoreVersionedObjects` and `StoreContentIndex`) without duplicating
+/// storage adapters or breaking encapsulation.
+#[derive(Debug)]
+pub struct SharedObjectStore<'a, S> {
+    cell: &'a RefCell<S>,
+}
+
+impl<'a, S> Clone for SharedObjectStore<'a, S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<'a, S> Copy for SharedObjectStore<'a, S> {}
+
+impl<'a, S> SharedObjectStore<'a, S> {
+    /// Code-free primary constructor wrapping a shared `RefCell<S>`.
+    #[must_use]
+    pub const fn new(cell: &'a RefCell<S>) -> Self {
+        Self { cell }
+    }
+}
+
+impl<S: ObjectStore> ObjectStore for SharedObjectStore<'_, S> {
+    fn put_object(&mut self, data: &[u8]) -> Result<ContentHash, StoreFault> {
+        self.cell.borrow_mut().put_object(data)
+    }
+
+    fn read_object(&mut self, root: ContentHash, out: &mut [u8]) -> Result<usize, StoreFault> {
+        self.cell.borrow_mut().read_object(root, out)
+    }
+
+    fn set_root(&mut self, id: RootId, root: ContentHash) -> Result<(), StoreFault> {
+        self.cell.borrow_mut().set_root(id, root)
+    }
+
+    fn remove_root(&mut self, id: RootId) -> Result<ContentHash, StoreFault> {
+        self.cell.borrow_mut().remove_root(id)
+    }
+
+    fn resolve_root(&self, id: RootId) -> Option<ContentHash> {
+        self.cell.borrow().resolve_root(id)
+    }
+
+    fn pin_root(&mut self, root: ContentHash) -> Result<(), StoreFault> {
+        self.cell.borrow_mut().pin_root(root)
+    }
+
+    fn unpin_root(&mut self, root: ContentHash) -> Result<(), StoreFault> {
+        self.cell.borrow_mut().unpin_root(root)
+    }
+
+    fn stage_system_root(&mut self, root: ContentHash) -> Result<(), StoreFault> {
+        self.cell.borrow_mut().stage_system_root(root)
+    }
+
+    fn confirm_system_root(&mut self) -> Result<(), StoreFault> {
+        self.cell.borrow_mut().confirm_system_root()
+    }
+
+    fn rollback_system_root(&mut self) -> Result<(), StoreFault> {
+        self.cell.borrow_mut().rollback_system_root()
+    }
+
+    fn begin_boot(&mut self) -> Result<BootTarget, StoreFault> {
+        self.cell.borrow_mut().begin_boot()
+    }
+
+    fn commit(&mut self) -> Result<CommitReceipt, StoreFault> {
+        self.cell.borrow_mut().commit()
+    }
+
+    fn discard_batch(&mut self) {
+        self.cell.borrow_mut().discard_batch();
+    }
+
+    fn collect_garbage(&mut self) -> Result<GcReport, StoreFault> {
+        self.cell.borrow_mut().collect_garbage()
+    }
+
+    fn stats(&self) -> StoreStats {
+        self.cell.borrow().stats()
+    }
 }
 
 /// Hardware-blind, copy-on-write, append-only Merkle log store over any [`BlockDevice`].

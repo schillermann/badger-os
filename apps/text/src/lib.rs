@@ -21,6 +21,7 @@ mod buffer;
 mod commands;
 mod diagnostics;
 mod format;
+mod host;
 mod keymap;
 mod mode;
 mod session;
@@ -28,11 +29,12 @@ mod storage;
 mod structure;
 mod ui;
 
+pub use badger_storage::{ContentHash, ObjectId, VersionHistory, VersionKind};
 pub use buffer::{
     EditRecord, RingHistory, Selection, TextBuffer, TextFault, TextPos, DEFAULT_DOC_BYTES,
     DEFAULT_HISTORY_CAP, MAX_PATCH_BYTES,
 };
-pub use commands::EditorCommands;
+pub use commands::{EditorCommands, CMD_PREVIOUS_VERSION, CMD_SAVE};
 pub use diagnostics::{
     AuditedDiagnostics, BoundedDiagnostics, BracketDiagnostics, Diagnostic, DiagnosticAuditEvent,
     DiagnosticList, DiagnosticLog, DiagnosticSource, FakeDiagnostics, NullDiagnostics,
@@ -43,22 +45,32 @@ pub use format::{
     FormatRule, HeadingCycleRule, ListToggleRule, MarkdownFormat, ProseOnlyFormat, RecordedFormat,
     WrapToggle,
 };
+pub use host::{
+    FakeTextHost, NoteSnapshot, PersistedNotesHost, SaveChromeHost, SaveStatusHost,
+    TextDocumentHost, DEFAULT_HOSTED_NOTES,
+};
 pub use keymap::{DualModeKeymap, FakeKeymap, Keymap, ReadOnlyKeymap, TextKey};
 pub use mode::{
     ClipboardHints, Direction, DocumentKind, EditorAction, EditorHints, EditorMode, EditorStrings,
-    InlineFormat, JumpTarget, ModeHints, SelectionHints, ZoomLevel,
+    InlineFormat, JumpTarget, ModeHints, SaveHints, SelectionHints, StaticHints, ZoomLevel,
 };
 pub use session::{Clipboard, EditorSession, ViewState, MAX_CLIPBOARD_BYTES};
 pub use storage::{
-    AuditedDocumentStore, DocumentAuditEvent, DocumentAuditLog, DocumentAuditOp, DocumentStore,
-    DocumentStoreFault, FakeDocumentStore, MaxBytesDocumentStore, PortalFileStore,
-    ReadOnlyDocumentStore, RingDocumentLog, VaultNoteStore, DEFAULT_DOC_AUDIT_CAP,
+    AuditedDocumentStore, AuditedNoteArchive, CommittedVault, DocumentAuditEvent, DocumentAuditLog,
+    DocumentAuditOp, DocumentStore, DocumentStoreFault, FakeDocumentStore, FakeNoteArchive,
+    IndexedNoteStore, MaxBytesDocumentStore, MaxBytesNoteArchive, NoteArchive, NoteTarget,
+    NoteTitle, PortalFileStore, ReadOnlyDocumentStore, ReadOnlyNoteArchive, RingDocumentLog,
+    SaveStatus, SavedNote, VaultNoteStore, VersionedNoteArchive, DEFAULT_DOC_AUDIT_CAP,
+    DEFAULT_NOTE_AUTOSAVE_RETENTION,
 };
 pub use structure::{
     BoundedLens, ClampedLens, CodeLens, FakeStructureLens, ProseLens, StructureLens,
     DEFAULT_LENS_WINDOW,
 };
-pub use ui::{DocumentStats, HudState, ModeHudUi, TextUi, TextViewportUi, DEFAULT_VIEWPORT_LINES};
+pub use ui::{
+    AppliedModeHud, AppliedSaveHud, DocumentStats, HudState, ModeHudUi, SavedHudUi, TextUi,
+    TextViewportUi, DEFAULT_VIEWPORT_LINES,
+};
 
 #[cfg(test)]
 mod tests {
@@ -1010,5 +1022,362 @@ mod tests {
             .apply(km.translate(session.mode(), TextKey::Delete).unwrap())
             .unwrap();
         assert_eq!(session.text(), "llo\nworld");
+    }
+
+    #[test]
+    fn committed_indexed_note_archive_and_persisted_notes_host_compose_decorators() {
+        use badger_compositor::{
+            AppHost, AppInput, AutoSaveHost, KeyHint, LanguageTag, StandardVerb, TaskId, TaskKind,
+            VerifiedAppHost,
+        };
+        use badger_storage::{
+            DeduplicatedObjects, FakeContentIndex, FakeVersionedObjects, RetainedObjects,
+        };
+
+        // 1. Stack full storage + host decorators:
+        //    VerifiedAppHost -> AutoSaveHost -> PersistedNotesHost ->
+        //    AuditedNoteArchive -> MaxBytesNoteArchive -> VersionedNoteArchive ->
+        //    RetainedObjects -> DeduplicatedObjects -> FakeVersionedObjects + FakeContentIndex.
+        let clock = badger_compositor::SharedClock::new(0);
+        let archive = AuditedNoteArchive::new(
+            MaxBytesNoteArchive::new(
+                VersionedNoteArchive::new(
+                    RetainedObjects::new(
+                        DeduplicatedObjects::new(FakeVersionedObjects::<16, 256>::new()),
+                        2,
+                    ),
+                    FakeContentIndex::new(),
+                ),
+                128,
+            ),
+            RingDocumentLog::<16>::empty(),
+        );
+        let mut host = VerifiedAppHost::declarative_default(AutoSaveHost::<_, _, 4>::new(
+            SaveChromeHost::new(PersistedNotesHost::<_, _, _, 4>::with_clock(
+                FakeTextHost::<4, 256>::new(),
+                archive,
+                &clock,
+            )),
+            &clock,
+        ));
+
+        let id_1 = TaskId::new(1);
+        host.spawn(id_1, TaskKind::Note, "");
+        assert_eq!(
+            host.inner().inner().inner().save_status(id_1),
+            Some(SaveStatus::Unsaved)
+        );
+        // Unsaved Write mode surfaces CTRL+ENTER SAVE via SaveChromeHost -> SaveHints.
+        assert_eq!(
+            host.command_hints(id_1)[1],
+            KeyHint::new("CTRL+ENTER", "SAVE")
+        );
+
+        // Type a Markdown note with a heading -> AutoSaveHost schedules idle save!
+        for ch in "# Einkaufsliste\n- Milch".chars() {
+            assert!(host.deliver(id_1, AppInput::Char(ch)));
+        }
+        assert!(host.inner().has_pending(id_1));
+        let unsaved_tree = host.ui_tree(id_1).unwrap().unwrap();
+        let unsaved_node = unsaved_tree
+            .elements()
+            .find(|el| matches!(el.node(), badger_compositor::UiNode::HeaderMeta(_)))
+            .unwrap()
+            .node();
+        assert!(
+            unsaved_node.text_str().ends_with("| unsaved"),
+            "got: {}",
+            unsaved_node.text_str()
+        );
+
+        // Pure in-memory host does NOT advertise StandardVerb::Save; PersistedNotesHost adds
+        // both StandardVerb::Save and StandardVerb::PreviousVersion!
+        assert!(!host
+            .inner()
+            .inner()
+            .inner()
+            .inner()
+            .commands(id_1)
+            .iter()
+            .any(|spec| spec.text() == badger_compositor::CommandText::Verb(StandardVerb::Save)));
+        let save_action_id = host
+            .commands(id_1)
+            .iter()
+            .find(|spec| spec.text() == badger_compositor::CommandText::Verb(StandardVerb::Save))
+            .expect("PersistedNotesHost must publish StandardVerb::Save")
+            .action_id();
+        let prev_version_action_id = host
+            .commands(id_1)
+            .iter()
+            .find(|spec| {
+                spec.text() == badger_compositor::CommandText::Verb(StandardVerb::PreviousVersion)
+            })
+            .expect("PersistedNotesHost must publish StandardVerb::PreviousVersion")
+            .action_id();
+
+        // Advance clock 3000 ms -> AutoSaveHost persists rev 1 as rolling AutoSave!
+        clock.advance(3_000);
+        assert!(host.inner_mut().tick());
+        let Some(SaveStatus::Saved {
+            hash: hash_1,
+            revision: 1,
+        }) = host.inner().inner().inner().save_status(id_1)
+        else {
+            panic!("expected revision 1 auto-saved status");
+        };
+        assert_eq!(
+            host.inner()
+                .inner()
+                .inner()
+                .history(id_1)
+                .head()
+                .unwrap()
+                .kind(),
+            VersionKind::AutoSave
+        );
+        assert_eq!(host.inner().inner().inner().archive().log().len(), 1);
+        assert_eq!(
+            host.inner()
+                .inner()
+                .inner()
+                .archive()
+                .inner()
+                .inner()
+                .objects()
+                .inner()
+                .inner()
+                .commits(),
+            1
+        );
+        assert_eq!(host.inner().inner().inner().catalog().len(), 1);
+        assert_eq!(
+            host.inner()
+                .inner()
+                .inner()
+                .catalog()
+                .get(hash_1)
+                .unwrap()
+                .title()
+                .as_str(),
+            "Einkaufsliste"
+        );
+        // Once saved, SaveHints recedes back to minimal Write hints and HeaderMeta shows "saved".
+        assert!(!host
+            .command_hints(id_1)
+            .contains(&KeyHint::new("CTRL+ENTER", "SAVE")));
+        let saved_tree = host.ui_tree(id_1).unwrap().unwrap();
+        let saved_node = saved_tree
+            .elements()
+            .find(|el| matches!(el.node(), badger_compositor::UiNode::HeaderMeta(_)))
+            .unwrap()
+            .node();
+        assert!(
+            saved_node.text_str().ends_with("| saved"),
+            "got: {}",
+            saved_node.text_str()
+        );
+
+        // Explicit Ctrl+Enter on identical text promotes rev 1 to a pinned Checkpoint!
+        assert!(host.deliver(id_1, AppInput::Action(save_action_id)));
+        assert_eq!(
+            host.inner()
+                .inner()
+                .inner()
+                .history(id_1)
+                .head()
+                .unwrap()
+                .kind(),
+            VersionKind::Checkpoint
+        );
+        assert_eq!(host.inner().inner().inner().history(id_1).len(), 1);
+
+        // Switch live to German -> HeaderMeta and SaveHints localize cleanly!
+        host.set_language(LanguageTag::DE);
+        let saved_de_tree = host.ui_tree(id_1).unwrap().unwrap();
+        let saved_de_node = saved_de_tree
+            .elements()
+            .find(|el| matches!(el.node(), badger_compositor::UiNode::HeaderMeta(_)))
+            .unwrap()
+            .node();
+        assert!(
+            saved_de_node.text_str().ends_with("| gespeichert"),
+            "got: {}",
+            saved_de_node.text_str()
+        );
+
+        // Editing marks unsaved again (DE hint: CTRL+ENTER SPEICHERN); undoing back to exact
+        // saved text restores SaveStatus::Saved automatically!
+        assert!(host.deliver(id_1, AppInput::Char('!')));
+        assert_eq!(
+            host.inner().inner().inner().save_status(id_1),
+            Some(SaveStatus::Unsaved)
+        );
+        assert_eq!(
+            host.command_hints(id_1)[1],
+            KeyHint::new("CTRL+ENTER", "SPEICHERN")
+        );
+        assert!(host.deliver(id_1, AppInput::Action(1))); // CMD_UNDO
+        assert_eq!(
+            host.inner().inner().inner().save_status(id_1),
+            Some(SaveStatus::Saved {
+                hash: hash_1,
+                revision: 1,
+            })
+        );
+
+        // Edit and save via Intent Search AppInput::Action(CMD_SAVE) -> revision 2 replaces old catalog entry.
+        assert!(host.deliver(id_1, AppInput::Char('\n')));
+        for ch in "- Brot".chars() {
+            assert!(host.deliver(id_1, AppInput::Char(ch)));
+        }
+        assert!(host.deliver(id_1, AppInput::Action(EditorCommands::SAVE_ACTION_ID)));
+        let Some(SaveStatus::Saved {
+            hash: hash_2,
+            revision: 2,
+        }) = host.inner().inner().inner().save_status(id_1)
+        else {
+            panic!("expected revision 2 saved status");
+        };
+        assert_ne!(hash_1, hash_2);
+        assert_eq!(host.inner().inner().inner().catalog().len(), 1);
+        assert!(host.inner().inner().inner().catalog().get(hash_1).is_none());
+        assert_eq!(
+            host.inner()
+                .inner()
+                .inner()
+                .catalog()
+                .get(hash_2)
+                .unwrap()
+                .revision(),
+            2
+        );
+
+        // Non-destructive time-travel via StandardVerb::PreviousVersion restores rev 1 as rev 3!
+        assert!(host.deliver(id_1, AppInput::Action(prev_version_action_id)));
+        assert_eq!(
+            host.inner()
+                .inner()
+                .inner()
+                .inner()
+                .note_snapshot(id_1)
+                .map(NoteSnapshot::text),
+            Some("# Einkaufsliste\n- Milch")
+        );
+        assert_eq!(
+            host.inner().inner().inner().save_status(id_1),
+            Some(SaveStatus::Saved {
+                hash: hash_1,
+                revision: 3,
+            })
+        );
+        // Triggering PreviousVersion again restores rev 2 ("- Brot") as rev 4 (nothing lost!).
+        assert!(host.deliver(id_1, AppInput::Action(prev_version_action_id)));
+        assert_eq!(
+            host.inner()
+                .inner()
+                .inner()
+                .inner()
+                .note_snapshot(id_1)
+                .map(NoteSnapshot::text),
+            Some("# Einkaufsliste\n- Milch\n- Brot")
+        );
+        assert_eq!(
+            host.inner().inner().inner().save_status(id_1),
+            Some(SaveStatus::Saved {
+                hash: hash_2,
+                revision: 4,
+            })
+        );
+
+        // Edit without explicit save and close -> AutoSaveHost saves on despawn!
+        assert!(host.deliver(id_1, AppInput::Action(9))); // CMD_DOC_END
+        assert!(host.deliver(id_1, AppInput::Char('\n')));
+        for ch in "- Eier".chars() {
+            assert!(host.deliver(id_1, AppInput::Char(ch)));
+        }
+        host.despawn(id_1);
+        let head_after_close = host
+            .inner()
+            .inner()
+            .inner()
+            .catalog()
+            .records()
+            .next()
+            .expect("catalog record after close-autosave")
+            .hash();
+
+        // Reopen into task #2 -> exact text, stable ObjectId, & full history preserved!
+        let id_2 = TaskId::new(2);
+        host.spawn(id_2, TaskKind::Note, "");
+        host.inner_mut()
+            .inner_mut()
+            .inner_mut()
+            .open_saved_note::<256>(id_2, head_after_close)
+            .unwrap();
+        assert_eq!(
+            host.inner()
+                .inner()
+                .inner()
+                .inner()
+                .note_snapshot(id_2)
+                .map(NoteSnapshot::text),
+            Some("# Einkaufsliste\n- Milch\n- Brot\n- Eier")
+        );
+        assert_eq!(
+            host.inner().inner().inner().save_status(id_2),
+            Some(SaveStatus::Saved {
+                hash: head_after_close,
+                revision: 5,
+            })
+        );
+        assert!(host.inner().inner().inner().history(id_2).len() >= 3);
+
+        // 2. Blank note uses localized fallback title ("Notiz" in DE, "Note" in EN).
+        let id_blank = TaskId::new(3);
+        host.spawn(id_blank, TaskKind::Note, "");
+        assert!(host.deliver(id_blank, AppInput::Action(save_action_id)));
+        let Some(SaveStatus::Saved {
+            hash: blank_hash, ..
+        }) = host.inner().inner().inner().save_status(id_blank)
+        else {
+            panic!("expected blank note saved");
+        };
+        assert_eq!(
+            host.inner()
+                .inner()
+                .inner()
+                .catalog()
+                .get(blank_hash)
+                .unwrap()
+                .title()
+                .as_str(),
+            "Notiz"
+        );
+
+        // 3. ReadOnlyNoteArchive surfaces failure cleanly in SaveChromeHost -> AppliedSaveHud StatusBar.
+        let mut ro_host =
+            VerifiedAppHost::declarative_default(SaveChromeHost::new(PersistedNotesHost::<
+                _,
+                _,
+                _,
+                2,
+            >::new(
+                FakeTextHost::<2, 128>::new(),
+                ReadOnlyNoteArchive::new(FakeNoteArchive::<4, 128>::new()),
+            )));
+        let ro_id = TaskId::new(9);
+        ro_host.spawn(ro_id, TaskKind::Note, "Locked");
+        assert!(ro_host.deliver(ro_id, AppInput::Action(EditorCommands::SAVE_ACTION_ID)));
+        assert_eq!(
+            ro_host.inner().inner().save_status(ro_id),
+            Some(SaveStatus::Failed(DocumentStoreFault::ReadOnly))
+        );
+        let ro_tree = ro_host.ui_tree(ro_id).unwrap().unwrap();
+        let ro_bar = ro_tree
+            .elements()
+            .find(|el| matches!(el.node(), badger_compositor::UiNode::StatusBar(_)))
+            .unwrap()
+            .node();
+        assert_eq!(ro_bar.text_str(), "! read-only");
     }
 }

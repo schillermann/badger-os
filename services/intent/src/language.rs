@@ -572,6 +572,11 @@ impl LanguagePack for EnglishPack {
             StandardVerb::ToggleMode => {
                 VerbText::new("Toggle Write / Navigate", "toggle mode write navigate")
             }
+            StandardVerb::Save => VerbText::new("Save", "save store persist write checkpoint"),
+            StandardVerb::PreviousVersion => VerbText::new(
+                "Previous Version",
+                "previous version history snapshot earlier",
+            ),
         }
     }
 
@@ -698,6 +703,13 @@ impl LanguagePack for GermanPack {
             StandardVerb::ToggleMode => VerbText::new(
                 "Schreiben / Navigieren",
                 "modus wechseln schreiben navigieren",
+            ),
+            StandardVerb::Save => {
+                VerbText::new("Speichern", "speichern sichern ablegen meilenstein")
+            }
+            StandardVerb::PreviousVersion => VerbText::new(
+                "Vorherige Version",
+                "vorherige version verlauf schnappschuss frueher",
             ),
         }
     }

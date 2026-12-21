@@ -19,22 +19,32 @@ struct ScratchVirtioDisk {
 }
 
 impl ScratchVirtioDisk {
-    fn prepare_named(workspace: &Path, filename: &str) -> Result<Self, String> {
+    fn prepare_named(
+        workspace: &Path,
+        filename: &str,
+        preserve_existing: bool,
+    ) -> Result<Self, String> {
         let target_dir = workspace.join("target");
         fs::create_dir_all(&target_dir)
             .map_err(|err| format!("failed to prepare target directory: {err}"))?;
         let path = target_dir.join(filename);
-        fs::write(&path, [0_u8; VIRTIO_BLK_IMAGE_BYTES])
-            .map_err(|err| format!("failed to initialize scratch VirtIO disk image: {err}"))?;
+        let already_sized = preserve_existing
+            && fs::metadata(&path)
+                .map(|m| m.len() >= VIRTIO_BLK_IMAGE_BYTES as u64)
+                .unwrap_or(false);
+        if !already_sized {
+            fs::write(&path, [0_u8; VIRTIO_BLK_IMAGE_BYTES])
+                .map_err(|err| format!("failed to initialize VirtIO disk image: {err}"))?;
+        }
         Ok(Self { path })
     }
 
     fn prepare(workspace: &Path) -> Result<Self, String> {
-        Self::prepare_named(workspace, "qemu-virt-blk.img")
+        Self::prepare_named(workspace, "qemu-virt-blk.img", true)
     }
 
     fn prepare_probe(workspace: &Path) -> Result<Self, String> {
-        Self::prepare_named(workspace, "qemu-virt-blk-smoke.img")
+        Self::prepare_named(workspace, "qemu-virt-blk-smoke.img", false)
     }
 
     fn drive_arg(&self) -> OsString {

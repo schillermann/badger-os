@@ -8,6 +8,13 @@ const EN_WRITE_COMMAND_HINTS: [KeyHint; 3] = [
     KeyHint::new("ALT+?", "ALL"),
 ];
 
+const EN_WRITE_UNSAVED_HINTS: [KeyHint; 4] = [
+    KeyHint::new("ESC", "NAVIGATE"),
+    KeyHint::new("CTRL+ENTER", "SAVE"),
+    KeyHint::new("ARROWS", "MOVE"),
+    KeyHint::new("ALT+?", "ALL"),
+];
+
 const EN_NAVIGATE_IDLE_HINTS: [KeyHint; 5] = [
     KeyHint::new("WASD", "MOVE"),
     KeyHint::new("E", "SELECT"),
@@ -16,8 +23,9 @@ const EN_NAVIGATE_IDLE_HINTS: [KeyHint; 5] = [
     KeyHint::new("ESC", "WRITE"),
 ];
 
-const EN_WRITE_ALL_SHORTCUTS: [KeyHint; 6] = [
+const EN_WRITE_ALL_SHORTCUTS: [KeyHint; 7] = [
     KeyHint::new("ESC", "NAVIGATE MODE"),
+    KeyHint::new("CTRL+ENTER", "SAVE DOCUMENT"),
     KeyHint::new("ARROWS", "MOVE CURSOR"),
     KeyHint::new("HOME / END", "LINE START / END"),
     KeyHint::new("ENTER", "NEW LINE"),
@@ -25,7 +33,7 @@ const EN_WRITE_ALL_SHORTCUTS: [KeyHint; 6] = [
     KeyHint::new("DELETE", "DELETE FORWARD"),
 ];
 
-const EN_NAVIGATE_PROSE_SHORTCUTS: [KeyHint; 13] = [
+const EN_NAVIGATE_PROSE_SHORTCUTS: [KeyHint; 14] = [
     KeyHint::new("WASD / ARROWS", "MOVE CURSOR"),
     KeyHint::new("SHIFT+Q / E", "PREV / NEXT WORD"),
     KeyHint::new("SHIFT+A / D", "LINE START / END"),
@@ -38,10 +46,11 @@ const EN_NAVIGATE_PROSE_SHORTCUTS: [KeyHint; 13] = [
     KeyHint::new("R / BACKSPACE", "REPLACE / DELETE"),
     KeyHint::new("U / SHIFT+U", "UNDO / REDO"),
     KeyHint::new("- / +", "SEMANTIC ZOOM"),
+    KeyHint::new("CTRL+ENTER", "SAVE DOCUMENT"),
     KeyHint::new("ESC", "WRITE MODE"),
 ];
 
-const EN_NAVIGATE_CODE_SHORTCUTS: [KeyHint; 12] = [
+const EN_NAVIGATE_CODE_SHORTCUTS: [KeyHint; 13] = [
     KeyHint::new("WASD / ARROWS", "MOVE CURSOR"),
     KeyHint::new("SHIFT+Q / E", "PREV / NEXT WORD"),
     KeyHint::new("SHIFT+A / D", "LINE START / END"),
@@ -53,6 +62,7 @@ const EN_NAVIGATE_CODE_SHORTCUTS: [KeyHint; 12] = [
     KeyHint::new("U / SHIFT+U", "UNDO / REDO"),
     KeyHint::new("- / +", "SEMANTIC ZOOM"),
     KeyHint::new("N", "NEXT DIAGNOSTIC"),
+    KeyHint::new("CTRL+ENTER", "SAVE DOCUMENT"),
     KeyHint::new("ESC", "WRITE MODE"),
 ];
 
@@ -78,6 +88,13 @@ const DE_WRITE_COMMAND_HINTS: [KeyHint; 3] = [
     KeyHint::new("ALT+?", "ALLE"),
 ];
 
+const DE_WRITE_UNSAVED_HINTS: [KeyHint; 4] = [
+    KeyHint::new("ESC", "NAVIGIEREN"),
+    KeyHint::new("CTRL+ENTER", "SPEICHERN"),
+    KeyHint::new("PFEILE", "BEWEGEN"),
+    KeyHint::new("ALT+?", "ALLE"),
+];
+
 const DE_NAVIGATE_IDLE_HINTS: [KeyHint; 5] = [
     KeyHint::new("WASD", "BEWEGEN"),
     KeyHint::new("E", "MARKIEREN"),
@@ -86,8 +103,9 @@ const DE_NAVIGATE_IDLE_HINTS: [KeyHint; 5] = [
     KeyHint::new("ESC", "SCHREIBEN"),
 ];
 
-const DE_WRITE_ALL_SHORTCUTS: [KeyHint; 6] = [
+const DE_WRITE_ALL_SHORTCUTS: [KeyHint; 7] = [
     KeyHint::new("ESC", "NAVIGATIONSMODUS"),
+    KeyHint::new("CTRL+ENTER", "DOKUMENT SPEICHERN"),
     KeyHint::new("PFEILE", "CURSOR BEWEGEN"),
     KeyHint::new("POS1 / ENDE", "ZEILENANFANG / -ENDE"),
     KeyHint::new("ENTER", "NEUE ZEILE"),
@@ -95,7 +113,7 @@ const DE_WRITE_ALL_SHORTCUTS: [KeyHint; 6] = [
     KeyHint::new("ENTF", "VORWÄRTS LÖSCHEN"),
 ];
 
-const DE_NAVIGATE_PROSE_SHORTCUTS: [KeyHint; 13] = [
+const DE_NAVIGATE_PROSE_SHORTCUTS: [KeyHint; 14] = [
     KeyHint::new("WASD / PFEILE", "CURSOR BEWEGEN"),
     KeyHint::new("SHIFT+Q / E", "VORH. / NÄCHSTES WORT"),
     KeyHint::new("SHIFT+A / D", "ZEILENANFANG / -ENDE"),
@@ -108,10 +126,11 @@ const DE_NAVIGATE_PROSE_SHORTCUTS: [KeyHint; 13] = [
     KeyHint::new("R / BACKSPACE", "ERSETZEN / LÖSCHEN"),
     KeyHint::new("U / SHIFT+U", "RÜCKGÄNGIG / WIEDERHERST."),
     KeyHint::new("- / +", "SEMANTISCHER ZOOM"),
+    KeyHint::new("CTRL+ENTER", "DOKUMENT SPEICHERN"),
     KeyHint::new("ESC", "SCHREIBMODUS"),
 ];
 
-const DE_NAVIGATE_CODE_SHORTCUTS: [KeyHint; 12] = [
+const DE_NAVIGATE_CODE_SHORTCUTS: [KeyHint; 13] = [
     KeyHint::new("WASD / PFEILE", "CURSOR BEWEGEN"),
     KeyHint::new("SHIFT+Q / E", "VORH. / NÄCHSTES WORT"),
     KeyHint::new("SHIFT+A / D", "ZEILENANFANG / -ENDE"),
@@ -123,6 +142,7 @@ const DE_NAVIGATE_CODE_SHORTCUTS: [KeyHint; 12] = [
     KeyHint::new("U / SHIFT+U", "RÜCKGÄNGIG / WIEDERHERST."),
     KeyHint::new("- / +", "SEMANTISCHER ZOOM"),
     KeyHint::new("N", "NÄCHSTE DIAGNOSE"),
+    KeyHint::new("CTRL+ENTER", "DOKUMENT SPEICHERN"),
     KeyHint::new("ESC", "SCHREIBMODUS"),
 ];
 
@@ -145,6 +165,7 @@ const DE_NAVIGATE_SELECTION_HINTS: [KeyHint; 5] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct EditorCatalog {
     write_hints: &'static [KeyHint],
+    write_unsaved_hints: &'static [KeyHint],
     navigate_idle_hints: &'static [KeyHint],
     navigate_clipboard_hints: &'static [KeyHint],
     navigate_selection_hints: &'static [KeyHint],
@@ -161,10 +182,17 @@ struct EditorCatalog {
     word_plural: &'static str,
     err_label: &'static str,
     empty_placeholder: &'static str,
+    status_unsaved: &'static str,
+    status_saved: &'static str,
+    status_save_error: &'static str,
+    status_read_only: &'static str,
+    status_too_large: &'static str,
+    default_note_title: &'static str,
 }
 
 const EN_CATALOG: EditorCatalog = EditorCatalog {
     write_hints: &EN_WRITE_COMMAND_HINTS,
+    write_unsaved_hints: &EN_WRITE_UNSAVED_HINTS,
     navigate_idle_hints: &EN_NAVIGATE_IDLE_HINTS,
     navigate_clipboard_hints: &EN_NAVIGATE_CLIPBOARD_HINTS,
     navigate_selection_hints: &EN_NAVIGATE_SELECTION_HINTS,
@@ -181,10 +209,17 @@ const EN_CATALOG: EditorCatalog = EditorCatalog {
     word_plural: "words",
     err_label: "err",
     empty_placeholder: "(empty)",
+    status_unsaved: "unsaved",
+    status_saved: "saved",
+    status_save_error: "save error",
+    status_read_only: "read-only",
+    status_too_large: "too large",
+    default_note_title: "Note",
 };
 
 const DE_CATALOG: EditorCatalog = EditorCatalog {
     write_hints: &DE_WRITE_COMMAND_HINTS,
+    write_unsaved_hints: &DE_WRITE_UNSAVED_HINTS,
     navigate_idle_hints: &DE_NAVIGATE_IDLE_HINTS,
     navigate_clipboard_hints: &DE_NAVIGATE_CLIPBOARD_HINTS,
     navigate_selection_hints: &DE_NAVIGATE_SELECTION_HINTS,
@@ -201,6 +236,12 @@ const DE_CATALOG: EditorCatalog = EditorCatalog {
     word_plural: "Wörter",
     err_label: "Fehler",
     empty_placeholder: "(leer)",
+    status_unsaved: "ungespeichert",
+    status_saved: "gespeichert",
+    status_save_error: "Speicherfehler",
+    status_read_only: "schreibgeschützt",
+    status_too_large: "zu groß",
+    default_note_title: "Notiz",
 };
 
 /// Immutable localized UI string catalog for `badger-text`, resolved once per [`LanguageTag`]
@@ -274,6 +315,42 @@ impl EditorStrings {
     #[must_use]
     pub const fn empty_placeholder(self) -> &'static str {
         self.catalog.empty_placeholder
+    }
+
+    /// Localized label for an unsaved / dirty document (e.g. `"unsaved"` / `"ungespeichert"`).
+    #[must_use]
+    pub const fn status_unsaved(self) -> &'static str {
+        self.catalog.status_unsaved
+    }
+
+    /// Localized label for a persisted document (e.g. `"saved"` / `"gespeichert"`).
+    #[must_use]
+    pub const fn status_saved(self) -> &'static str {
+        self.catalog.status_saved
+    }
+
+    /// Localized label for a generic save failure (e.g. `"save error"` / `"Speicherfehler"`).
+    #[must_use]
+    pub const fn status_save_error(self) -> &'static str {
+        self.catalog.status_save_error
+    }
+
+    /// Localized label when saving to a read-only store is rejected.
+    #[must_use]
+    pub const fn status_read_only(self) -> &'static str {
+        self.catalog.status_read_only
+    }
+
+    /// Localized label when saving exceeds the configured byte budget.
+    #[must_use]
+    pub const fn status_too_large(self) -> &'static str {
+        self.catalog.status_too_large
+    }
+
+    /// Localized fallback title for a blank note (e.g. `"Note"` / `"Notiz"`).
+    #[must_use]
+    pub const fn default_note_title(self) -> &'static str {
+        self.catalog.default_note_title
     }
 }
 
@@ -470,6 +547,71 @@ impl<H: EditorHints> EditorHints for SelectionHints<H> {
     fn hints(&self) -> &'static [KeyHint] {
         if self.mode == EditorMode::Navigate && self.has_selection {
             self.strings.catalog.navigate_selection_hints
+        } else {
+            self.origin.hints()
+        }
+    }
+}
+
+/// Base [`EditorHints`] adapter exposing a precomputed `&'static [KeyHint]` slice for decorator
+/// composition across crate or host boundaries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StaticHints {
+    entries: &'static [KeyHint],
+}
+
+impl StaticHints {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(entries: &'static [KeyHint]) -> Self {
+        Self { entries }
+    }
+}
+
+impl EditorHints for StaticHints {
+    fn hints(&self) -> &'static [KeyHint] {
+        self.entries
+    }
+}
+
+/// [`EditorHints`] decorator surfacing `CTRL+ENTER SAVE` / `CTRL+ENTER SPEICHERN` in `Write` mode
+/// whenever the document has unsaved edits, otherwise delegating cleanly to `origin`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SaveHints<H> {
+    origin: H,
+    mode: EditorMode,
+    unsaved: bool,
+    strings: EditorStrings,
+}
+
+impl<H> SaveHints<H> {
+    /// Code-free primary constructor wrapping `origin` with localized `strings`.
+    #[must_use]
+    pub const fn with_strings(
+        origin: H,
+        mode: EditorMode,
+        unsaved: bool,
+        strings: EditorStrings,
+    ) -> Self {
+        Self {
+            origin,
+            mode,
+            unsaved,
+            strings,
+        }
+    }
+
+    /// Secondary constructor wrapping `origin` with English default strings.
+    #[must_use]
+    pub const fn new(origin: H, mode: EditorMode, unsaved: bool) -> Self {
+        Self::with_strings(origin, mode, unsaved, EditorStrings::english())
+    }
+}
+
+impl<H: EditorHints> EditorHints for SaveHints<H> {
+    fn hints(&self) -> &'static [KeyHint] {
+        if self.mode == EditorMode::Write && self.unsaved {
+            self.strings.catalog.write_unsaved_hints
         } else {
             self.origin.hints()
         }

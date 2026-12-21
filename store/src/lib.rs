@@ -29,8 +29,8 @@ pub use device::{
 };
 pub use hash::{ContentHash, Sha256, HASH_LEN};
 pub use store::{
-    CommitReceipt, CountedStore, GcReport, LogStore, ObjectStore, StoreFault, StoreStats,
-    DEFAULT_BATCH_CAP, MAX_TREE_DEPTH,
+    CommitReceipt, CountedStore, GcReport, LogStore, ObjectStore, SharedObjectStore, StoreFault,
+    StoreStats, DEFAULT_BATCH_CAP, MAX_TREE_DEPTH,
 };
 pub use superblock::{
     BootSlotState, BootTarget, LogCursor, Superblock, SuperblockFault, SuperblockPair,

@@ -61,7 +61,16 @@ default-members = [
 ]
 resolver = "2"
 
+[profile.dev.package.adapter-aarch64]
+opt-level = 1
+
 [profile.dev.package.badger-compositor]
+opt-level = 2
+
+[profile.dev.package.badger-storage]
+opt-level = 2
+
+[profile.dev.package.badger-store]
 opt-level = 2
 
 [profile.dev.package.badger-text]
