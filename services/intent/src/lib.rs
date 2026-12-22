@@ -52,9 +52,10 @@ pub use resolver::{
     FakeIntentLookup, InlineAnswer, InlineAnswerLookup, InlineAnswerSource, IntentLookup,
     ManifestIntentEntry, ManifestLookup, OfflineOnlyLookup, OpenTaskLookup, OpenTaskRef,
     PrefixedInlineSource, ProposalList, QuickAction, QuickActionLookup, RankedProposal,
-    ResolvedAction, StandardVerb, StickyIntentLookup, DEFAULT_MAX_MANIFEST_ENTRIES,
-    DEFAULT_MAX_OPEN_TASKS, MAX_ENTRY_SEEDS, MAX_PROPOSAL_LABEL_BYTES, MAX_PROPOSAL_TITLE_BYTES,
-    MAX_SHORTCUT_BADGE_BYTES, MAX_STICKY_QUERY_BYTES,
+    ResolvedAction, StandardVerb, StickyIntentLookup, TagContentLookup,
+    DEFAULT_MAX_MANIFEST_ENTRIES, DEFAULT_MAX_OPEN_TASKS, MAX_ENTRY_SEEDS,
+    MAX_PROPOSAL_LABEL_BYTES, MAX_PROPOSAL_TITLE_BYTES, MAX_SHORTCUT_BADGE_BYTES,
+    MAX_STICKY_QUERY_BYTES,
 };
 pub use web::{FakeWebSearch, FixedStr, WebResult, WebSearch, WebSearchResults, MAX_WEB_RESULTS};
 
@@ -74,7 +75,7 @@ pub const MAX_LEARNED_ASSOCIATIONS: usize = 64;
 pub const CONFIDENCE_THRESHOLD: u8 = 45;
 
 /// Number of distinct local (non-web) intents.
-pub(crate) const LOCAL_INTENT_COUNT: usize = 4;
+pub(crate) const LOCAL_INTENT_COUNT: usize = 5;
 
 /// Supported high-level user intents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -87,6 +88,8 @@ pub enum IntentKind {
     CalculatorOpen,
     /// Open or adjust system settings (`"einstellungen"`, `"brightness"`).
     SystemSettings,
+    /// Browse and filter all saved content-addressed files & categories (`"dateien"`, `"files"`).
+    ContentLibrary,
     /// Search the internet via the isolated `Internet-Only` broker (`"Rezept Pfannkuchen"`).
     WebSearch,
 }
@@ -98,6 +101,7 @@ impl IntentKind {
         Self::NoteCreate,
         Self::CalculatorOpen,
         Self::SystemSettings,
+        Self::ContentLibrary,
     ];
 
     /// Numeric index for local intents (`0..LOCAL_INTENT_COUNT`).
@@ -108,6 +112,7 @@ impl IntentKind {
             Self::NoteCreate => Some(1),
             Self::CalculatorOpen => Some(2),
             Self::SystemSettings => Some(3),
+            Self::ContentLibrary => Some(4),
             Self::WebSearch => None,
         }
     }
@@ -120,6 +125,7 @@ impl IntentKind {
             Self::NoteCreate => "Create new note / document",
             Self::CalculatorOpen => "Open calculator",
             Self::SystemSettings => "Open system settings",
+            Self::ContentLibrary => "Browse all files & tags",
             Self::WebSearch => "Search the web",
         }
     }
@@ -128,7 +134,10 @@ impl IntentKind {
     #[must_use]
     pub const fn category(self) -> &'static str {
         match self {
-            Self::SpreadsheetCreate | Self::NoteCreate | Self::CalculatorOpen => "Local Action",
+            Self::SpreadsheetCreate
+            | Self::NoteCreate
+            | Self::CalculatorOpen
+            | Self::ContentLibrary => "Local Action",
             Self::SystemSettings => "System",
             Self::WebSearch => "Web Search",
         }
@@ -143,6 +152,7 @@ impl IntentKind {
             Self::CalculatorOpen => 2,
             Self::SystemSettings => 3,
             Self::WebSearch => 4,
+            Self::ContentLibrary => 5,
         }
     }
 
@@ -155,6 +165,7 @@ impl IntentKind {
             2 => Some(Self::CalculatorOpen),
             3 => Some(Self::SystemSettings),
             4 => Some(Self::WebSearch),
+            5 => Some(Self::ContentLibrary),
             _ => None,
         }
     }
@@ -167,6 +178,7 @@ impl IntentKind {
             Self::NoteCreate => "note.create",
             Self::CalculatorOpen => "calc.open",
             Self::SystemSettings => "system.settings",
+            Self::ContentLibrary => "content.library",
             Self::WebSearch => "web.search",
         }
     }
@@ -179,6 +191,7 @@ impl IntentKind {
             "note.create" => Some(Self::NoteCreate),
             "calc.open" => Some(Self::CalculatorOpen),
             "system.settings" => Some(Self::SystemSettings),
+            "content.library" => Some(Self::ContentLibrary),
             "web.search" => Some(Self::WebSearch),
             _ => None,
         }

@@ -9,6 +9,7 @@ use crate::container::ArchiveFault;
 use crate::path::ScopedPath;
 use crate::service::{DataCap, Storage, StorageFault};
 use crate::tree::{AuditSink, RingAuditLog};
+use crate::version::ObjectId;
 
 /// Maximum UTF-8 byte length of a cataloged object's display title (`32`).
 pub const MAX_CONTENT_TITLE_LEN: usize = 32;
@@ -16,8 +17,8 @@ pub const MAX_CONTENT_TITLE_LEN: usize = 32;
 /// Maximum ASCII byte length of a single discovery tag (`16`).
 pub const MAX_CONTENT_TAG_LEN: usize = 16;
 
-/// Maximum tags attached to a single [`ContentRecord`] (`4`).
-pub const MAX_RECORD_TAGS: usize = 4;
+/// Maximum user-assigned tags attached to a single [`ContentRecord`] (`8`).
+pub const MAX_RECORD_TAGS: usize = 8;
 
 /// Default maximum records in a [`ContentCatalog`] (`16`).
 pub const DEFAULT_MAX_CATALOG_RECORDS: usize = 16;
@@ -25,11 +26,11 @@ pub const DEFAULT_MAX_CATALOG_RECORDS: usize = 16;
 /// Default relative path inside the desktop/storage app's confined `data/` container.
 pub const DEFAULT_CATALOG_PATH: &str = "content/catalog.bin";
 
-/// Wire magic identifying a serialized [`ContentCatalog`] (`v1`).
+/// Wire magic identifying a serialized [`ContentCatalog`].
 pub const CATALOG_MAGIC: [u8; 8] = *b"BDGRCT1\0";
 
-/// Wire format version for [`ContentCatalog`].
-pub const CATALOG_FORMAT_VERSION: u16 = 1;
+/// Wire format version for [`ContentCatalog`] (`v2` includes optional stable [`ObjectId`]).
+pub const CATALOG_FORMAT_VERSION: u16 = 2;
 
 /// Fixed catalog header size (`8` magic + `2` version + `2` count = `12` bytes).
 pub const CATALOG_HEADER_LEN: usize = 12;
@@ -38,6 +39,7 @@ pub const CATALOG_HEADER_LEN: usize = 12;
 pub const CATALOG_MAX_ENCODED_BYTES: usize = CATALOG_HEADER_LEN
     + DEFAULT_MAX_CATALOG_RECORDS
         * (32
+            + 8
             + 1
             + 1
             + MAX_CONTENT_TITLE_LEN
@@ -65,6 +67,8 @@ pub enum CatalogFault {
     CorruptCatalog,
     /// Mutation rejected by [`ReadOnlyContentIndex`].
     ReadOnly,
+    /// Target [`ContentHash`] does not exist in the catalog.
+    NotFound,
     /// Underlying `badger-storage` fault.
     Storage(StorageFault),
 }
@@ -90,6 +94,7 @@ impl fmt::Display for CatalogFault {
             }
             Self::CorruptCatalog => f.write_str("corrupt content catalog encoding"),
             Self::ReadOnly => f.write_str("content index is read-only"),
+            Self::NotFound => f.write_str("content record not found"),
             Self::Storage(err) => write!(f, "content index storage error: {err}"),
         }
     }
@@ -111,6 +116,15 @@ pub enum ContentKind {
 }
 
 impl ContentKind {
+    /// All semantic content kinds in canonical display order.
+    pub const ALL: [Self; 5] = [
+        Self::Note,
+        Self::Spreadsheet,
+        Self::Photo,
+        Self::Project,
+        Self::Document,
+    ];
+
     /// Binary wire tag.
     #[must_use]
     pub const fn to_tag(self) -> u8 {
@@ -145,6 +159,18 @@ impl ContentKind {
             Self::Photo => "Photo",
             Self::Project => "Project",
             Self::Document => "Document",
+        }
+    }
+
+    /// Multilingual search terms matching this semantic kind without consuming a user tag slot.
+    #[must_use]
+    pub const fn search_terms(self) -> &'static [&'static str] {
+        match self {
+            Self::Note => &["note", "notes", "notiz", "notizen", "text"],
+            Self::Spreadsheet => &["spreadsheet", "sheet", "tabelle", "tabellen"],
+            Self::Photo => &["photo", "image", "foto", "bild", "bilder"],
+            Self::Project => &["project", "repo", "projekt", "code"],
+            Self::Document => &["document", "doc", "dokument", "dokumente"],
         }
     }
 }
@@ -184,10 +210,67 @@ impl ContentTag {
         Ok(Self::from_parts(bytes, src.len() as u8))
     }
 
+    /// Secondary constructor normalizing human-entered tags (strips optional leading `#`, folds
+    /// German umlauts `ä/ö/ü/ß` to `ae/oe/ue/ss`, and lowercases ASCII `[a-z0-9_-]`).
+    pub fn parse_normalized(raw: &str) -> Result<Self, CatalogFault> {
+        let trimmed = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+        if trimmed.is_empty() {
+            return Err(CatalogFault::InvalidTag);
+        }
+        let mut bytes = [0u8; MAX_CONTENT_TAG_LEN];
+        let mut len = 0usize;
+        for ch in trimmed.chars() {
+            let folded: &[u8] = match ch {
+                'ä' | 'Ä' => b"ae",
+                'ö' | 'Ö' => b"oe",
+                'ü' | 'Ü' => b"ue",
+                'ß' => b"ss",
+                c if c.is_ascii() => {
+                    let lower = (c as u8).to_ascii_lowercase();
+                    if !(lower.is_ascii_lowercase()
+                        || lower.is_ascii_digit()
+                        || lower == b'-'
+                        || lower == b'_')
+                    {
+                        return Err(CatalogFault::InvalidTag);
+                    }
+                    if len >= MAX_CONTENT_TAG_LEN {
+                        return Err(CatalogFault::InvalidTag);
+                    }
+                    bytes[len] = lower;
+                    len += 1;
+                    continue;
+                }
+                _ => return Err(CatalogFault::InvalidTag),
+            };
+            if len + folded.len() > MAX_CONTENT_TAG_LEN {
+                return Err(CatalogFault::InvalidTag);
+            }
+            bytes[len..len + folded.len()].copy_from_slice(folded);
+            len += folded.len();
+        }
+        if len == 0 {
+            return Err(CatalogFault::InvalidTag);
+        }
+        Ok(Self::from_parts(bytes, len as u8))
+    }
+
     /// Validated tag string slice.
     #[must_use]
     pub fn as_str(&self) -> &str {
         core::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or("")
+    }
+}
+
+impl Ord for ContentTag {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        self.as_str().cmp(other.as_str())
+    }
+}
+
+impl PartialOrd for ContentTag {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
     }
 }
 
@@ -238,10 +321,12 @@ impl fmt::Debug for ContentTitle {
     }
 }
 
-/// Immutable metadata entry binding a SHA-256 [`ContentHash`] to a title, kind, and tags.
+/// Immutable metadata entry binding a SHA-256 [`ContentHash`] (and optional stable [`ObjectId`])
+/// to a title, kind, and user tags.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ContentRecord {
     hash: ContentHash,
+    object_id: Option<ObjectId>,
     kind: ContentKind,
     title: ContentTitle,
     tags: [Option<ContentTag>; MAX_RECORD_TAGS],
@@ -260,8 +345,23 @@ impl ContentRecord {
         tag_count: usize,
         revision: u32,
     ) -> Self {
+        Self::from_parts_with_id(hash, None, kind, title, tags, tag_count, revision)
+    }
+
+    /// Secondary constructor preserving an optional stable [`ObjectId`].
+    #[must_use]
+    pub const fn from_parts_with_id(
+        hash: ContentHash,
+        object_id: Option<ObjectId>,
+        kind: ContentKind,
+        title: ContentTitle,
+        tags: [Option<ContentTag>; MAX_RECORD_TAGS],
+        tag_count: usize,
+        revision: u32,
+    ) -> Self {
         Self {
             hash,
+            object_id,
             kind,
             title,
             tags,
@@ -276,6 +376,20 @@ impl ContentRecord {
         Self::from_parts(hash, kind, title, [None; MAX_RECORD_TAGS], 0, 1)
     }
 
+    /// Returns a new immutable [`ContentRecord`] bound to stable logical `object_id`.
+    #[must_use]
+    pub const fn with_object_id(&self, object_id: ObjectId) -> Self {
+        Self::from_parts_with_id(
+            self.hash,
+            Some(object_id),
+            self.kind,
+            self.title,
+            self.tags,
+            self.tag_count,
+            self.revision,
+        )
+    }
+
     /// Returns a new immutable [`ContentRecord`] with an additional tag attached.
     pub fn with_tag(&self, tag: ContentTag) -> Result<Self, CatalogFault> {
         if self.tags().any(|existing| existing == tag) {
@@ -286,8 +400,9 @@ impl ContentRecord {
         }
         let mut tags = self.tags;
         tags[self.tag_count] = Some(tag);
-        Ok(Self::from_parts(
+        Ok(Self::from_parts_with_id(
             self.hash,
+            self.object_id,
             self.kind,
             self.title,
             tags,
@@ -296,11 +411,52 @@ impl ContentRecord {
         ))
     }
 
+    /// Returns `(updated_record, removed)` with `tag` detached when present.
+    #[must_use]
+    pub fn without_tag(&self, tag: ContentTag) -> (Self, bool) {
+        let mut tags = [None; MAX_RECORD_TAGS];
+        let mut count = 0usize;
+        let mut removed = false;
+        for existing in self.tags() {
+            if existing == tag {
+                removed = true;
+                continue;
+            }
+            tags[count] = Some(existing);
+            count += 1;
+        }
+        (
+            Self::from_parts_with_id(
+                self.hash,
+                self.object_id,
+                self.kind,
+                self.title,
+                tags,
+                count,
+                self.revision,
+            ),
+            removed,
+        )
+    }
+
+    /// Returns `true` when `tag` is attached to this record.
+    #[must_use]
+    pub fn has_tag(&self, tag: ContentTag) -> bool {
+        self.tags().any(|existing| existing == tag)
+    }
+
+    /// Number of tags currently attached to this record.
+    #[must_use]
+    pub const fn tag_count(&self) -> usize {
+        self.tag_count
+    }
+
     /// Returns a new immutable [`ContentRecord`] at `revision`.
     #[must_use]
     pub const fn with_revision(&self, revision: u32) -> Self {
-        Self::from_parts(
+        Self::from_parts_with_id(
             self.hash,
+            self.object_id,
             self.kind,
             self.title,
             self.tags,
@@ -313,6 +469,12 @@ impl ContentRecord {
     #[must_use]
     pub const fn hash(&self) -> ContentHash {
         self.hash
+    }
+
+    /// Optional stable logical [`ObjectId`] linking all revisions of this object.
+    #[must_use]
+    pub const fn object_id(&self) -> Option<ObjectId> {
+        self.object_id
     }
 
     /// Semantic object category.
@@ -336,6 +498,71 @@ impl ContentRecord {
     /// Iterates over attached discovery tags.
     pub fn tags(&self) -> impl Iterator<Item = ContentTag> + '_ {
         self.tags[..self.tag_count].iter().flatten().copied()
+    }
+}
+
+/// Immutable filetype-agnostic query predicate over [`ContentCatalog`] records.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CatalogFilter {
+    kind: Option<ContentKind>,
+    tag: Option<ContentTag>,
+}
+
+impl CatalogFilter {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(kind: Option<ContentKind>, tag: Option<ContentTag>) -> Self {
+        Self { kind, tag }
+    }
+
+    /// Secondary constructor matching all records regardless of kind or tag.
+    #[must_use]
+    pub const fn all() -> Self {
+        Self::new(None, None)
+    }
+
+    /// Secondary constructor matching records of `kind`.
+    #[must_use]
+    pub const fn by_kind(kind: ContentKind) -> Self {
+        Self::new(Some(kind), None)
+    }
+
+    /// Secondary constructor matching records carrying `tag` across all file types.
+    #[must_use]
+    pub const fn by_tag(tag: ContentTag) -> Self {
+        Self::new(None, Some(tag))
+    }
+
+    /// Optional semantic [`ContentKind`] filter.
+    #[must_use]
+    pub const fn kind(self) -> Option<ContentKind> {
+        self.kind
+    }
+
+    /// Optional [`ContentTag`] filter.
+    #[must_use]
+    pub const fn tag(self) -> Option<ContentTag> {
+        self.tag
+    }
+
+    /// Returns a new immutable filter with `kind` updated.
+    #[must_use]
+    pub const fn with_kind(self, kind: Option<ContentKind>) -> Self {
+        Self::new(kind, self.tag)
+    }
+
+    /// Returns a new immutable filter with `tag` updated.
+    #[must_use]
+    pub const fn with_tag(self, tag: Option<ContentTag>) -> Self {
+        Self::new(self.kind, tag)
+    }
+
+    /// Returns `true` when `record` satisfies both optional predicates.
+    #[must_use]
+    pub fn matches(&self, record: &ContentRecord) -> bool {
+        let kind_ok = self.kind.is_none_or(|k| record.kind() == k);
+        let tag_ok = self.tag.is_none_or(|t| record.has_tag(t));
+        kind_ok && tag_ok
     }
 }
 
@@ -376,17 +603,71 @@ impl<const MAX_RECORDS: usize> ContentCatalog<MAX_RECORDS> {
         self.records[..self.len].iter().flatten()
     }
 
+    /// Iterates over indexed [`ContentRecord`]s matching `filter`.
+    pub fn records_matching(&self, filter: CatalogFilter) -> impl Iterator<Item = &ContentRecord> {
+        self.records().filter(move |rec| filter.matches(rec))
+    }
+
+    /// Collects deduplicated, lexicographically sorted [`ContentTag`]s present across all records
+    /// matching optional `kind` (`None` spans every file type).
+    #[must_use]
+    pub fn distinct_tags<const CAP: usize>(
+        &self,
+        kind: Option<ContentKind>,
+    ) -> ([Option<ContentTag>; CAP], usize) {
+        let mut out = [None; CAP];
+        let mut len = 0usize;
+        for rec in self.records_matching(CatalogFilter::new(kind, None)) {
+            for tag in rec.tags() {
+                if out[..len].iter().flatten().any(|&existing| existing == tag) {
+                    continue;
+                }
+                if len >= CAP {
+                    break;
+                }
+                let mut pos = len;
+                while pos > 0 {
+                    if let Some(prev) = out[pos - 1] {
+                        if prev > tag {
+                            out[pos] = Some(prev);
+                            pos -= 1;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                out[pos] = Some(tag);
+                len += 1;
+            }
+        }
+        (out, len)
+    }
+
     /// Looks up a record by [`ContentHash`].
     #[must_use]
     pub fn get(&self, hash: ContentHash) -> Option<&ContentRecord> {
         self.records().find(|r| r.hash() == hash)
     }
 
-    /// Inserts or replaces a record by [`ContentHash`], returning an updated immutable catalog.
+    /// Looks up a record by its stable logical [`ObjectId`].
+    #[must_use]
+    pub fn get_by_object_id(&self, object_id: ObjectId) -> Option<&ContentRecord> {
+        self.records().find(|r| r.object_id() == Some(object_id))
+    }
+
+    /// Inserts or replaces a record by stable [`ObjectId`] (when present) or [`ContentHash`],
+    /// returning an updated immutable catalog without colliding distinct objects that share bytes.
     pub fn with_record(&self, record: ContentRecord) -> Result<Self, CatalogFault> {
         let mut next = self.records;
         for slot in next[..self.len].iter_mut() {
-            if matches!(slot, Some(existing) if existing.hash() == record.hash()) {
+            let same = match (slot.as_ref(), record.object_id()) {
+                (Some(existing), Some(id)) => existing.object_id() == Some(id),
+                (Some(existing), None) => {
+                    existing.object_id().is_none() && existing.hash() == record.hash()
+                }
+                (None, _) => false,
+            };
+            if same {
                 *slot = Some(record);
                 return Ok(Self::from_parts(next, self.len));
             }
@@ -415,12 +696,12 @@ impl<const MAX_RECORDS: usize> ContentCatalog<MAX_RECORDS> {
         (Self::from_parts(next, count), removed)
     }
 
-    /// Exact encoded byte length of this catalog.
+    /// Exact encoded byte length of this catalog (`v2`).
     #[must_use]
     pub fn encoded_len(&self) -> usize {
         let mut total = CATALOG_HEADER_LEN;
         for rec in self.records() {
-            total += 32 + 1 + 1 + rec.title().as_str().len() + 1 + 4;
+            total += 32 + 8 + 1 + 1 + rec.title().as_str().len() + 1 + 4;
             for tag in rec.tags() {
                 total += 1 + tag.as_str().len();
             }
@@ -428,7 +709,7 @@ impl<const MAX_RECORDS: usize> ContentCatalog<MAX_RECORDS> {
         total
     }
 
-    /// Deterministically serializes this catalog into `out`.
+    /// Deterministically serializes this catalog (`v2`) into `out`.
     pub fn encode(&self, out: &mut [u8]) -> Result<usize, CatalogFault> {
         let required = self.encoded_len();
         if out.len() < required {
@@ -445,6 +726,9 @@ impl<const MAX_RECORDS: usize> ContentCatalog<MAX_RECORDS> {
         for rec in self.records() {
             out[cursor..cursor + 32].copy_from_slice(rec.hash().as_bytes());
             cursor += 32;
+            let raw_id = rec.object_id().map_or(0u64, ObjectId::raw);
+            out[cursor..cursor + 8].copy_from_slice(&raw_id.to_le_bytes());
+            cursor += 8;
             out[cursor] = rec.kind().to_tag();
             cursor += 1;
             let title_bytes = rec.title().as_str().as_bytes();
@@ -467,13 +751,13 @@ impl<const MAX_RECORDS: usize> ContentCatalog<MAX_RECORDS> {
         Ok(cursor)
     }
 
-    /// Decodes a deterministically serialized [`ContentCatalog`].
+    /// Decodes a deterministically serialized [`ContentCatalog`] (`v1` or `v2`).
     pub fn decode(raw: &[u8]) -> Result<Self, CatalogFault> {
         if raw.len() < CATALOG_HEADER_LEN || raw[0..8] != CATALOG_MAGIC {
             return Err(CatalogFault::CorruptCatalog);
         }
         let version = u16::from_le_bytes([raw[8], raw[9]]);
-        if version != CATALOG_FORMAT_VERSION {
+        if version != 1 && version != CATALOG_FORMAT_VERSION {
             return Err(CatalogFault::CorruptCatalog);
         }
         let count = usize::from(u16::from_le_bytes([raw[10], raw[11]]));
@@ -483,13 +767,30 @@ impl<const MAX_RECORDS: usize> ContentCatalog<MAX_RECORDS> {
 
         let mut catalog = Self::empty();
         let mut cursor = CATALOG_HEADER_LEN;
+        let fixed_prefix = if version >= 2 { 42 } else { 34 };
         for _ in 0..count {
-            if cursor + 34 > raw.len() {
+            if cursor + fixed_prefix > raw.len() {
                 return Err(CatalogFault::CorruptCatalog);
             }
             let hash = ContentHash::from_slice(&raw[cursor..cursor + 32])
                 .ok_or(CatalogFault::CorruptCatalog)?;
             cursor += 32;
+            let object_id = if version >= 2 {
+                let raw_id = u64::from_le_bytes([
+                    raw[cursor],
+                    raw[cursor + 1],
+                    raw[cursor + 2],
+                    raw[cursor + 3],
+                    raw[cursor + 4],
+                    raw[cursor + 5],
+                    raw[cursor + 6],
+                    raw[cursor + 7],
+                ]);
+                cursor += 8;
+                ObjectId::new(raw_id)
+            } else {
+                None
+            };
             let kind = ContentKind::from_tag(raw[cursor]).ok_or(CatalogFault::CorruptCatalog)?;
             cursor += 1;
             let title_len = usize::from(raw[cursor]);
@@ -508,6 +809,9 @@ impl<const MAX_RECORDS: usize> ContentCatalog<MAX_RECORDS> {
                 return Err(CatalogFault::TooManyTags);
             }
             let mut rec = ContentRecord::new(hash, kind, title);
+            if let Some(id) = object_id {
+                rec = rec.with_object_id(id);
+            }
             for _ in 0..tag_count {
                 if cursor >= raw.len() {
                     return Err(CatalogFault::CorruptCatalog);
@@ -573,6 +877,71 @@ impl<I: ContentIndex + ?Sized> ContentIndex for &mut I {
 
     fn remove(&mut self, hash: ContentHash) -> Result<bool, CatalogFault> {
         (**self).remove(hash)
+    }
+}
+
+/// Small 2-method OS-wide contract mutating [`ContentTag`] metadata on any cataloged object
+/// (`Note`, `Spreadsheet`, `Photo`, `Project`, `Document`) without altering object bytes.
+pub trait ContentTagStore {
+    /// Attaches `tag` to the cataloged object at `hash` (idempotent).
+    fn add_tag(&mut self, hash: ContentHash, tag: ContentTag) -> Result<(), CatalogFault>;
+
+    /// Detaches `tag` from the cataloged object at `hash`, returning `true` if it was present.
+    fn remove_tag(&mut self, hash: ContentHash, tag: ContentTag) -> Result<bool, CatalogFault>;
+}
+
+impl<T: ContentTagStore + ?Sized> ContentTagStore for &mut T {
+    fn add_tag(&mut self, hash: ContentHash, tag: ContentTag) -> Result<(), CatalogFault> {
+        (**self).add_tag(hash, tag)
+    }
+
+    fn remove_tag(&mut self, hash: ContentHash, tag: ContentTag) -> Result<bool, CatalogFault> {
+        (**self).remove_tag(hash, tag)
+    }
+}
+
+/// Filetype-agnostic [`ContentTagStore`] adapter operating over any [`ContentIndex`].
+#[derive(Clone, Debug)]
+pub struct IndexedTagStore<I> {
+    index: I,
+}
+
+impl<I> IndexedTagStore<I> {
+    /// Code-free primary constructor wrapping `index`.
+    #[must_use]
+    pub const fn new(index: I) -> Self {
+        Self { index }
+    }
+
+    /// Borrows the wrapped [`ContentIndex`].
+    #[must_use]
+    pub const fn inner(&self) -> &I {
+        &self.index
+    }
+
+    /// Mutably borrows the wrapped [`ContentIndex`].
+    #[must_use]
+    pub fn inner_mut(&mut self) -> &mut I {
+        &mut self.index
+    }
+}
+
+impl<I: ContentIndex> ContentTagStore for IndexedTagStore<I> {
+    fn add_tag(&mut self, hash: ContentHash, tag: ContentTag) -> Result<(), CatalogFault> {
+        let catalog = self.index.load()?;
+        let rec = catalog.get(hash).ok_or(CatalogFault::NotFound)?;
+        let updated = rec.with_tag(tag)?;
+        self.index.upsert(updated)
+    }
+
+    fn remove_tag(&mut self, hash: ContentHash, tag: ContentTag) -> Result<bool, CatalogFault> {
+        let catalog = self.index.load()?;
+        let rec = catalog.get(hash).ok_or(CatalogFault::NotFound)?;
+        let (updated, removed) = rec.without_tag(tag);
+        if removed {
+            self.index.upsert(updated)?;
+        }
+        Ok(removed)
     }
 }
 
@@ -1017,5 +1386,84 @@ mod tests {
         assert_eq!(ro.load().unwrap().len(), 1);
         assert_eq!(ro.upsert(rec), Err(CatalogFault::ReadOnly));
         assert_eq!(ro.remove(rec.hash()), Err(CatalogFault::ReadOnly));
+    }
+
+    #[test]
+    fn normalized_tags_and_filetype_agnostic_tag_store_filter_all_kinds() {
+        assert_eq!(
+            ContentTag::parse_normalized("#Bücher").unwrap().as_str(),
+            "buecher"
+        );
+        assert_eq!(
+            ContentTag::parse_normalized("  Straße_2026 ")
+                .unwrap()
+                .as_str(),
+            "strasse_2026"
+        );
+        assert_eq!(
+            ContentTag::parse_normalized("#with space"),
+            Err(CatalogFault::InvalidTag)
+        );
+
+        let mut idx = FakeContentIndex::new();
+        let note = ContentRecord::new(
+            ContentHash::of(b"note-bytes"),
+            ContentKind::Note,
+            ContentTitle::parse("Rezept").unwrap(),
+        );
+        let sheet = ContentRecord::new(
+            ContentHash::of(b"sheet-bytes"),
+            ContentKind::Spreadsheet,
+            ContentTitle::parse("Budget").unwrap(),
+        );
+        let photo = ContentRecord::new(
+            ContentHash::of(b"photo-bytes"),
+            ContentKind::Photo,
+            ContentTitle::parse("Urlaub").unwrap(),
+        );
+        idx.upsert(note).unwrap();
+        idx.upsert(sheet).unwrap();
+        idx.upsert(photo).unwrap();
+
+        let privat = ContentTag::parse("privat").unwrap();
+        let arbeit = ContentTag::parse("arbeit").unwrap();
+        let mut store = IndexedTagStore::new(&mut idx);
+        store.add_tag(note.hash(), privat).unwrap();
+        store.add_tag(photo.hash(), privat).unwrap();
+        store.add_tag(sheet.hash(), arbeit).unwrap();
+        assert_eq!(
+            store.add_tag(ContentHash::of(b"missing"), privat),
+            Err(CatalogFault::NotFound)
+        );
+
+        let catalog = idx.load().unwrap();
+        // Cross-filetype filter by tag #privat returns both Note and Photo without touching bytes.
+        let privat_count = catalog
+            .records_matching(CatalogFilter::by_tag(privat))
+            .count();
+        assert_eq!(privat_count, 2);
+        // Combined filter (Photo + #privat) returns only Photo.
+        let photo_privat = catalog
+            .records_matching(CatalogFilter::new(Some(ContentKind::Photo), Some(privat)))
+            .count();
+        assert_eq!(photo_privat, 1);
+
+        let (tags, len) = catalog.distinct_tags::<8>(None);
+        assert_eq!(len, 2);
+        assert_eq!(tags[0], Some(arbeit));
+        assert_eq!(tags[1], Some(privat));
+
+        // Remove tag cleanly without modifying hash or title.
+        let mut store = IndexedTagStore::new(&mut idx);
+        assert!(store.remove_tag(photo.hash(), privat).unwrap());
+        assert!(!store.remove_tag(photo.hash(), privat).unwrap());
+        let after = idx.load().unwrap();
+        assert!(!after.get(photo.hash()).unwrap().has_tag(privat));
+        assert_eq!(
+            after
+                .records_matching(CatalogFilter::by_tag(privat))
+                .count(),
+            1
+        );
     }
 }

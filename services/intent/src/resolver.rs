@@ -10,7 +10,8 @@ use core::cell::Cell;
 use core::fmt::{self, Write as _};
 
 use badger_storage::{
-    ContentCatalog, ContentHash, ContentKind, ContentRecord, DEFAULT_MAX_CATALOG_RECORDS,
+    ContentCatalog, ContentHash, ContentKind, ContentRecord, ContentTag,
+    DEFAULT_MAX_CATALOG_RECORDS,
 };
 
 use crate::language::{
@@ -639,6 +640,16 @@ pub enum ResolvedAction {
         /// Right-aligned shortcut badge (e.g. `"U"`, `"SHIFT+W"`).
         shortcut: FixedStr<MAX_SHORTCUT_BADGE_BYTES>,
     },
+    /// OS-wide filetype-agnostic tag mutation on a cataloged content-addressed object
+    /// (`Note`, `Spreadsheet`, `Photo`, `Project`, `Document`) without stealing focus.
+    TagContent {
+        /// Content-addressed target object in [`ContentCatalog`].
+        hash: ContentHash,
+        /// Validated discovery tag to attach or detach.
+        tag: ContentTag,
+        /// `true` to attach `tag`, `false` to detach `tag`.
+        add: bool,
+    },
 }
 
 impl ResolvedAction {
@@ -653,6 +664,7 @@ impl ResolvedAction {
             Self::QuickSystem(_) => "Quick Action",
             Self::InlineAnswer(_) => "Instant Answer",
             Self::AppCommand { .. } => "App Command",
+            Self::TagContent { .. } => "Tag",
         }
     }
 
@@ -701,6 +713,16 @@ impl ResolvedAction {
             Self::QuickSystem(action) => FixedStr::from_str_truncating(action.label_for(pack)),
             Self::InlineAnswer(answer) => answer.summary_fixed(),
             Self::AppCommand { label, .. } => FixedStr::from_str_truncating(label.as_str()),
+            Self::TagContent { tag, add, .. } => {
+                let prefix = if add {
+                    prefixes.tag_add()
+                } else {
+                    prefixes.tag_remove()
+                };
+                let mut writer = FixedOutput::<MAX_PROPOSAL_LABEL_BYTES>::new();
+                let _ = write!(writer, "{prefix}: #{}", tag.as_str());
+                writer.finish()
+            }
         }
     }
 
@@ -1089,13 +1111,42 @@ impl<R: IntentLookup, const MAX_RECORDS: usize> IntentLookup
             return base;
         }
 
+        // Extract optional strict `#tag` filters (work across all ContentKinds!).
+        let mut required_tags = [None; 4];
+        let mut required_len = 0usize;
+        let mut has_non_tag_word = false;
+        for word in trimmed.split_whitespace() {
+            if let Some(raw_tag) = word.strip_prefix('#') {
+                if let Ok(tag) = ContentTag::parse_normalized(raw_tag) {
+                    if required_len < required_tags.len() {
+                        required_tags[required_len] = Some(tag);
+                        required_len += 1;
+                    }
+                    continue;
+                }
+            }
+            has_non_tag_word = true;
+        }
+
         let tokenizer = UmlautFoldedTokens::new(AsciiTokens::new());
         let query_tokens = tokenizer.tokens(trimmed);
         let mut hits = [None; MAX_RECORDS];
         let mut hit_len = 0usize;
 
         for record in self.catalog.records() {
-            let score = score_content_record(record, &query_tokens, &tokenizer);
+            if required_len > 0
+                && !required_tags[..required_len]
+                    .iter()
+                    .flatten()
+                    .all(|&req| record.has_tag(req))
+            {
+                continue;
+            }
+            let score = if required_len > 0 && !has_non_tag_word {
+                120
+            } else {
+                score_content_record(record, &query_tokens, &tokenizer)
+            };
             let conf = score_to_confidence(score);
             if conf >= CONFIDENCE_THRESHOLD && hit_len < hits.len() {
                 hits[hit_len] = Some(RankedProposal::new(
@@ -1115,6 +1166,69 @@ impl<R: IntentLookup, const MAX_RECORDS: usize> IntentLookup
             return base;
         }
         merge_ranked_proposals(&mut hits[..hit_len], base)
+    }
+}
+
+/// [`IntentLookup`] decorator parsing the single OS-wide, filetype-agnostic tagging command
+/// (`tag <name>`) targeting the currently focused saved content object (Note, Spreadsheet, Photo,
+/// Project, or Document): attaches `#<name>` when absent and removes it when already present.
+#[derive(Debug)]
+pub struct TagContentLookup<'a, R, const MAX_RECORDS: usize = DEFAULT_MAX_CATALOG_RECORDS> {
+    origin: R,
+    target_hash: Option<ContentHash>,
+    catalog: &'a ContentCatalog<MAX_RECORDS>,
+}
+
+impl<'a, R, const MAX_RECORDS: usize> TagContentLookup<'a, R, MAX_RECORDS> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(
+        origin: R,
+        target_hash: Option<ContentHash>,
+        catalog: &'a ContentCatalog<MAX_RECORDS>,
+    ) -> Self {
+        Self {
+            origin,
+            target_hash,
+            catalog,
+        }
+    }
+
+    fn parse_tag_command(trimmed: &str) -> Option<ContentTag> {
+        let mut parts = trimmed.split_whitespace();
+        let first = parts.next()?;
+        if !first.eq_ignore_ascii_case("tag") {
+            return None;
+        }
+        let arg = parts.next()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        ContentTag::parse_normalized(arg).ok()
+    }
+}
+
+impl<R: IntentLookup, const MAX_RECORDS: usize> IntentLookup
+    for TagContentLookup<'_, R, MAX_RECORDS>
+{
+    fn resolve(&self, query: &str) -> ProposalList {
+        let base = self.origin.resolve(query);
+        let Some(hash) = self.target_hash else {
+            return base;
+        };
+        let Some(record) = self.catalog.get(hash) else {
+            return base;
+        };
+        let Some(tag) = Self::parse_tag_command(query.trim()) else {
+            return base;
+        };
+        let add = !record.has_tag(tag);
+        let mut hit = [Some(RankedProposal::new(
+            ResolvedAction::TagContent { hash, tag, add },
+            98,
+            145,
+        ))];
+        merge_ranked_proposals(&mut hit, base)
     }
 }
 
@@ -1253,7 +1367,6 @@ fn score_content_record<T: QueryTokens>(
     }
 
     let title_tokens = tokenizer.tokens(record.title().as_str());
-    let kind_tokens = tokenizer.tokens(record.kind().label());
     let mut evidence = 0u32;
     let mut matched = 0u32;
 
@@ -1267,8 +1380,8 @@ fn score_content_record<T: QueryTokens>(
                 best = best.max(match_weight(qtok, tag_tok, 86));
             }
         }
-        for ktok in kind_tokens.iter() {
-            best = best.max(match_weight(qtok, ktok, 64));
+        for term in record.kind().search_terms() {
+            best = best.max(match_weight(qtok, term, 72));
         }
         if best > 0 {
             evidence = evidence.saturating_add(best);
@@ -2001,5 +2114,130 @@ mod tests {
 
         // Empty query delegates cleanly to origin without returning commands.
         assert!(en_lookup.resolve("   ").is_empty());
+    }
+
+    #[test]
+    fn os_wide_tagging_strict_hashtag_filter_and_content_library_work_across_all_kinds() {
+        use crate::language::GermanPack;
+        use badger_storage::{
+            ContentCatalog, ContentHash, ContentKind, ContentRecord, ContentTag, ContentTitle,
+        };
+
+        let mut catalog = ContentCatalog::<8>::empty();
+        let note_hash = ContentHash::of(b"einkauf");
+        let photo_hash = ContentHash::of(b"strand-jpg");
+        let sheet_hash = ContentHash::of(b"budget-2026");
+
+        let privat = ContentTag::parse("privat").unwrap();
+        let arbeit = ContentTag::parse("arbeit").unwrap();
+
+        let note_rec = ContentRecord::new(
+            note_hash,
+            ContentKind::Note,
+            ContentTitle::parse("Einkaufsliste").unwrap(),
+        )
+        .with_tag(privat)
+        .unwrap();
+        let photo_rec = ContentRecord::new(
+            photo_hash,
+            ContentKind::Photo,
+            ContentTitle::parse("Urlaubsfoto").unwrap(),
+        )
+        .with_tag(privat)
+        .unwrap();
+        let sheet_rec = ContentRecord::new(
+            sheet_hash,
+            ContentKind::Spreadsheet,
+            ContentTitle::parse("Steuer").unwrap(),
+        )
+        .with_tag(arbeit)
+        .unwrap();
+
+        catalog = catalog.with_record(note_rec).unwrap();
+        catalog = catalog.with_record(photo_rec).unwrap();
+        catalog = catalog.with_record(sheet_rec).unwrap();
+
+        let engine = Intents::for_language(GermanPack::new());
+        let search = ContentSearchLookup::new(&engine, &catalog);
+
+        // 1. Strict `#tag` filter returns ONLY matching items across ALL file types (Note + Photo).
+        let privat_hits = search.resolve("#privat");
+        let opened: [Option<ContentHash>; 4] = [
+            privat_hits.get(0).and_then(|p| match p.action() {
+                ResolvedAction::OpenContent { hash, .. } => Some(hash),
+                _ => None,
+            }),
+            privat_hits.get(1).and_then(|p| match p.action() {
+                ResolvedAction::OpenContent { hash, .. } => Some(hash),
+                _ => None,
+            }),
+            privat_hits.get(2).and_then(|p| match p.action() {
+                ResolvedAction::OpenContent { hash, .. } => Some(hash),
+                _ => None,
+            }),
+            privat_hits.get(3).and_then(|p| match p.action() {
+                ResolvedAction::OpenContent { hash, .. } => Some(hash),
+                _ => None,
+            }),
+        ];
+        assert!(opened.contains(&Some(note_hash)));
+        assert!(opened.contains(&Some(photo_hash)));
+        assert!(!opened.contains(&Some(sheet_hash)));
+
+        // 2. Multilingual ContentKind search matches "notiz" and "foto" without redundant tags!
+        let foto_hits = search.resolve("foto");
+        assert!(matches!(
+            foto_hits.top().unwrap().action(),
+            ResolvedAction::OpenContent { hash, kind: ContentKind::Photo, .. } if hash == photo_hash
+        ));
+
+        // 3. ContentLibrary built-in intent resolves in both DE ("dateien") and EN ("files").
+        assert_eq!(
+            engine.resolve("dateien").top().unwrap().action(),
+            ResolvedAction::BuiltIn(IntentKind::ContentLibrary)
+        );
+        let en_engine = Intents::new();
+        assert_eq!(
+            en_engine.resolve("files").top().unwrap().action(),
+            ResolvedAction::BuiltIn(IntentKind::ContentLibrary)
+        );
+
+        // 4. TagContentLookup works identically on ANY ContentKind (here: Photo!).
+        let tagger = TagContentLookup::new(search, Some(photo_hash), &catalog);
+        let add_hit = tagger.resolve("tag bücher");
+        assert_eq!(
+            add_hit.top().unwrap().action(),
+            ResolvedAction::TagContent {
+                hash: photo_hash,
+                tag: ContentTag::parse("buecher").unwrap(),
+                add: true,
+            }
+        );
+        assert_eq!(
+            add_hit
+                .top()
+                .unwrap()
+                .label_for(&GermanPack::new())
+                .as_str(),
+            "Tag hinzufügen: #buecher"
+        );
+        // Existing tag toggles to Remove via the same single `tag <name>` command.
+        let toggle_hit = tagger.resolve("tag privat");
+        assert_eq!(
+            toggle_hit.top().unwrap().action(),
+            ResolvedAction::TagContent {
+                hash: photo_hash,
+                tag: privat,
+                add: false,
+            }
+        );
+        assert_eq!(
+            toggle_hit
+                .top()
+                .unwrap()
+                .label_for(&GermanPack::new())
+                .as_str(),
+            "Tag entfernen: #privat"
+        );
     }
 }

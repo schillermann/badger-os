@@ -19,6 +19,8 @@ mod desktop;
 mod fdt;
 mod gic;
 mod init;
+#[cfg(feature = "profile-desktop")]
+mod library;
 mod mmio;
 mod mmu;
 mod pl011;

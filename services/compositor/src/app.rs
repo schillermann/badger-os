@@ -316,6 +316,12 @@ impl<H> VerifiedAppHost<H> {
     pub fn into_inner(self) -> H {
         self.origin
     }
+
+    /// Verifies a standalone [`UiTree`] outcome through this host's ADR-001 frozen-page, budget,
+    /// and capability gate.
+    pub fn verify_tree(&self, raw: Result<UiTree, UiFault>) -> Result<UiTree, UiFault> {
+        verify_ui_tree(raw, self.limits, self.grant)
+    }
 }
 
 #[inline(never)]

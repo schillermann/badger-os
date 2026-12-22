@@ -546,6 +546,20 @@ impl<B: WebSearch> IntentRoute for WorkspaceTaskRoute<'_, B> {
                         *self.notice = InlineText::from_str_truncating("Opened System Settings");
                         id
                     }
+                    IntentKind::ContentLibrary => {
+                        let id = self
+                            .workspace
+                            .open_task(
+                                TaskKind::Library,
+                                "Files & Tags",
+                                "Content-Addressed Catalog & Categories",
+                                TaskStatus::Idle,
+                                true,
+                            )
+                            .map_err(|_| DispatchFault::WorkspaceFull)?;
+                        *self.notice = InlineText::from_str_truncating("Opened Files & Tags");
+                        id
+                    }
                     IntentKind::WebSearch => {
                         let search_term = if query_str.is_empty() {
                             "Badger OS"
@@ -580,9 +594,9 @@ impl<B: WebSearch> IntentRoute for WorkspaceTaskRoute<'_, B> {
                     follow_up: FollowUpState::Settled,
                 })
             }
-            ResolvedAction::QuickSystem(_) | ResolvedAction::AppCommand { .. } => {
-                Err(DispatchFault::TargetUnavailable)
-            }
+            ResolvedAction::QuickSystem(_)
+            | ResolvedAction::AppCommand { .. }
+            | ResolvedAction::TagContent { .. } => Err(DispatchFault::TargetUnavailable),
         }
     }
 }
@@ -1581,6 +1595,16 @@ impl<B: WebSearch> DesktopShell<B> {
                         format_args!(" | {}", entry.detail()),
                     );
                 }
+            }
+            TaskKind::Library => {
+                let _ = write_to_inline(
+                    &mut lines[start_row + 4],
+                    format_args!(" Files & Tags  |  Content-Addressed Catalog (ADR-002)"),
+                );
+                let _ = write_to_inline(
+                    &mut lines[start_row + 5],
+                    format_args!(" Filter by type or #category across all file kinds."),
+                );
             }
             TaskKind::Settings => {
                 let _ = write_to_inline(

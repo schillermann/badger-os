@@ -1370,7 +1370,7 @@
       <div class="shortcut-row"><span>Pair / Unpair 50/50 Split Context</span><span><kbd>T</kbd></span></div>
       <div class="shortcut-row"><span>Commit Preview &amp; Zoom In / Revert Preview</span><span><kbd>Enter</kbd> · <kbd>Esc</kbd></span></div>
       <div class="shortcut-row"><span>Jump Directly to Context #1–9</span><span><kbd>1</kbd>–<kbd>9</kbd></span></div>
-      <div class="shortcut-row"><span>Open Intent Search</span><span><kbd>Space</kbd> · <kbd>Ctrl+K</kbd></span></div>
+      <div class="shortcut-row"><span>Open Intent Search</span><span><kbd>Alt+Space</kbd> · <kbd>Space</kbd></span></div>
       <div class="shortcut-row"><span>Fullscreen / Jump to Alert / Close Task</span><span><kbd>F</kbd> · <kbd>E</kbd> · <kbd>Q</kbd></span></div>
       <div class="shortcut-row"><span>Pin/Unpin Rail · Open Settings</span><span><kbd>R</kbd> · <kbd>,</kbd></span></div>
       <div class="shortcut-row"><span>Resize Focused App (or drag bottom-right ◢)</span><span><kbd>Ctrl</kbd>+<kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd></span></div>
@@ -3275,8 +3275,8 @@ window.addEventListener('keydown', (e) => {
     }
   }
 
-  // Global help & modal dismiss outside Nav Mode (all other actions use CapsLock Nav Mode)
-  if (e.ctrlKey && !e.altKey && k === 'k') {
+  // Global Intent Search (Alt+Space) & help modal dismiss outside Nav Mode
+  if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === ' ' || e.code === 'Space')) {
     e.preventDefault(); toggleShortcuts(false); toggleIntentAndFocus(); return;
   }
   if (e.key === '?' && !isEditing) {

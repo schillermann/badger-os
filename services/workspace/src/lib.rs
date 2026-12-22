@@ -168,6 +168,8 @@ pub enum TaskKind {
     Calculator,
     /// Note or document editor (`note.create`).
     Note,
+    /// OS-wide content library & category browser (`content.library`).
+    Library,
     /// System settings panel (`system.settings`).
     Settings,
     /// Isolated web search results (`web.search`).
@@ -184,6 +186,7 @@ impl TaskKind {
             Self::Spreadsheet => "Spreadsheet",
             Self::Calculator => "Calculator",
             Self::Note => "Note",
+            Self::Library => "Files & Tags",
             Self::Settings => "Settings",
             Self::WebResults => "Web Search",
             Self::BackgroundJob => "Background Task",

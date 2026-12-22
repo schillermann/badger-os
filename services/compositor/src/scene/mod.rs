@@ -1112,9 +1112,17 @@ mod tests {
             closed.command(NavFocus::NavTasks, InputEvent::plain(KeyCode::Escape)),
             Some(DesktopCommand::CancelTaskRailPreview)
         );
-        // Bare Space must never leak out of focused apps into Intent Search (only Alt+Space).
+        // Bare Space and Ctrl+K must never open Intent Search (only Alt+Space).
         assert_eq!(
             closed.command(NavFocus::Typing, InputEvent::typed(' ')),
+            None
+        );
+        assert_eq!(
+            closed.command(NavFocus::Typing, InputEvent::ctrl('k')),
+            None
+        );
+        assert_eq!(
+            closed.command(NavFocus::NavApp, InputEvent::ctrl('k')),
             None
         );
         // Modeless Alt OS shortcuts work directly from Typing mode.

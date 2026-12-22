@@ -502,7 +502,7 @@ pub enum DesktopCommand {
     CloseFocusedTask,
     /// Step vertically inside Intent Search proposals (`W`/`S` or `ArrowUp`/`ArrowDown`).
     StepProposal(VerticalDirection),
-    /// Open the Central Intent Search surface (`Alt+Space` / `Ctrl+K`).
+    /// Open the Central Intent Search surface (`Alt+Space`).
     OpenSearch,
     /// Append a typed character to the Intent Search query.
     TypeSearchChar(char),
@@ -693,7 +693,7 @@ impl<C: DesktopControls> DesktopControls for AltShortcutControls<C> {
     }
 }
 
-/// [`DesktopControls`] decorator decoding global `Escape`, `Ctrl+K/,/H/+/=` shortcuts, and
+/// [`DesktopControls`] decorator decoding global `Escape`, `Ctrl+,/H/+/=` shortcuts, and
 /// non-typing region single-key actions (`Status Pill` / `Task Rail` / `NavApp`).
 #[derive(Clone, Copy, Debug)]
 pub struct GlobalNavControls<C> {
@@ -718,9 +718,6 @@ impl<C: DesktopControls> DesktopControls for GlobalNavControls<C> {
         }
         if focus.is_nav_mode() && stroke.is_plain_code(KeyCode::Tab) {
             return Some(DesktopCommand::FocusTaskRail);
-        }
-        if stroke.is_ctrl_symbol('k') {
-            return Some(DesktopCommand::OpenSearch);
         }
         if stroke.is_ctrl_symbol(',') {
             return Some(DesktopCommand::OpenSettings);
@@ -754,7 +751,7 @@ impl<C: DesktopControls> DesktopControls for GlobalNavControls<C> {
 
 /// [`DesktopControls`] decorator decoding Central Intent Search bindings (`W`/`S`, arrows,
 /// `Enter`, `Backspace`, and typing when open; opening Search is handled modelessly via
-/// `Alt+Space` / `Ctrl+K` so bare `Space` never leaks out of focused apps).
+/// `Alt+Space` so bare `Space` never leaks out of focused apps).
 #[derive(Clone, Copy, Debug)]
 pub struct SearchControls<C> {
     origin: C,

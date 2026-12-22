@@ -13,6 +13,10 @@
 - [ ] **Multi-level Merkle index (B-Tree / HAMT):** Replace fixed single-chunk limits (`DEFAULT_MAX_CATALOG_RECORDS = 16`, `VersionRegistry = 16 × 8`, 472-byte `RootCatalog` pinning ~12 blobs) with a chunked, content-addressed Merkle B-Tree or HAMT stored directly in `badger-store`.
 - [ ] **Scale & crash-safety verification:** Test with thousands of objects, hundreds of revisions per object, garbage collection under near-full disk reserve, and deterministic crash injection in `adapter-linux-sim`.
 - [ ] **Unified OS object store:** Route `Note`, `Calc`, `Settings`, `UserIntentProfile`, and future apps through the same encrypted `VersionedObjects` + `ContentIndex` service instead of app-specific storage silos.
+- [ ] **Flat OS-wide `Tags` polish & Smart Views (ADR-002):**
+  - [ ] Add an inverted tag index inside the Merkle catalog so `#tag` filters across `>= 10,000` objects stay sub-5 ms without scanning all records.
+  - [ ] Preserve UTF-8 display spelling on `ContentTag` (e.g. display `Bücher`, match folded `buecher`) and add live tag autocomplete when typing `tag …` in Intent Search.
+  - [ ] Support pinned **Smart Views** (saved live `CatalogFilter` queries such as `#steuer & #2026`) discoverable directly from Intent Search, keeping user objects strictly path-free (zero stored folder/export path fields).
 
 ## 2. Daily-Driver `badger-text` Editor — `R8`, `R11`
 

@@ -43,6 +43,8 @@ pub enum TargetAppKind {
     Calculator,
     /// Dedicated System Settings broker.
     Settings,
+    /// OS-wide Content Library & Tag Browser (`content.library`).
+    ContentLibrary,
     /// Isolated `Internet-Only` Web Search results viewer.
     WebSearch,
     /// Dedicated Content-Addressed item / project viewer.
@@ -58,6 +60,7 @@ impl TargetAppKind {
             IntentKind::NoteCreate => Self::Note,
             IntentKind::CalculatorOpen => Self::Calculator,
             IntentKind::SystemSettings => Self::Settings,
+            IntentKind::ContentLibrary => Self::ContentLibrary,
             IntentKind::WebSearch => Self::WebSearch,
         }
     }
@@ -80,6 +83,7 @@ impl TargetAppKind {
             Self::Note => "Note",
             Self::Calculator => "Calculator",
             Self::Settings => "System Settings",
+            Self::ContentLibrary => "Files & Tags",
             Self::WebSearch => "Web Search",
             Self::ContentViewer => "Content Viewer",
         }
@@ -796,7 +800,9 @@ impl IntentRoute for FakeIntentRoute {
                     follow_up: FollowUpState::Settled,
                 })
             }
-            ResolvedAction::QuickSystem(_) => Err(DispatchFault::TargetUnavailable),
+            ResolvedAction::QuickSystem(_) | ResolvedAction::TagContent { .. } => {
+                Err(DispatchFault::TargetUnavailable)
+            }
         }
     }
 }

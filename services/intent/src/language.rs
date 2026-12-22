@@ -141,17 +141,39 @@ pub struct ProposalPrefixes {
     switch_to: &'static str,
     launch: &'static str,
     open: &'static str,
+    tag_add: &'static str,
+    tag_remove: &'static str,
 }
 
 impl ProposalPrefixes {
     /// Code-free primary constructor.
     #[must_use]
-    pub const fn new(switch_to: &'static str, launch: &'static str, open: &'static str) -> Self {
+    pub const fn from_parts(
+        switch_to: &'static str,
+        launch: &'static str,
+        open: &'static str,
+        tag_add: &'static str,
+        tag_remove: &'static str,
+    ) -> Self {
         Self {
             switch_to,
             launch,
             open,
+            tag_add,
+            tag_remove,
         }
+    }
+
+    /// Secondary constructor using English default tag prefixes.
+    #[must_use]
+    pub const fn new(switch_to: &'static str, launch: &'static str, open: &'static str) -> Self {
+        Self::from_parts(switch_to, launch, open, "Add tag", "Remove tag")
+    }
+
+    /// Returns a new immutable [`ProposalPrefixes`] with localized tag prefixes.
+    #[must_use]
+    pub const fn with_tag_prefixes(self, tag_add: &'static str, tag_remove: &'static str) -> Self {
+        Self::from_parts(self.switch_to, self.launch, self.open, tag_add, tag_remove)
     }
 
     /// Prefix for `ResolvedAction::SwitchTask` (e.g. `"Switch to"` / `"Wechseln zu"`).
@@ -170,6 +192,18 @@ impl ProposalPrefixes {
     #[must_use]
     pub const fn open(self) -> &'static str {
         self.open
+    }
+
+    /// Prefix for attaching a content tag (e.g. `"Add tag"` / `"Tag hinzufügen"`).
+    #[must_use]
+    pub const fn tag_add(self) -> &'static str {
+        self.tag_add
+    }
+
+    /// Prefix for detaching a content tag (e.g. `"Remove tag"` / `"Tag entfernen"`).
+    #[must_use]
+    pub const fn tag_remove(self) -> &'static str {
+        self.tag_remove
     }
 }
 
@@ -437,6 +471,19 @@ pub const EN_SEEDS: &[SeedEntry] = &[
     SeedEntry::new(IntentKind::SystemSettings, "theme", 60),
     SeedEntry::new(IntentKind::SystemSettings, "language", 62),
     SeedEntry::new(IntentKind::SystemSettings, "display", 54),
+    // ContentLibrary
+    SeedEntry::new(IntentKind::ContentLibrary, "files", 78),
+    SeedEntry::new(IntentKind::ContentLibrary, "file", 70),
+    SeedEntry::new(IntentKind::ContentLibrary, "library", 78),
+    SeedEntry::new(IntentKind::ContentLibrary, "catalog", 74),
+    SeedEntry::new(IntentKind::ContentLibrary, "browse", 72),
+    SeedEntry::new(IntentKind::ContentLibrary, "tags", 74),
+    SeedEntry::new(IntentKind::ContentLibrary, "categories", 74),
+    SeedEntry::new(IntentKind::ContentLibrary, "category", 68),
+    SeedEntry::new(IntentKind::ContentLibrary, "list", 68),
+    SeedEntry::new(IntentKind::ContentLibrary, "saved", 66),
+    SeedEntry::new(IntentKind::ContentLibrary, "all", 54),
+    SeedEntry::new(IntentKind::ContentLibrary, "notes", 56),
 ];
 
 /// Language-pure English stopwords (`"the"` filtered, `"die"` preserved).
@@ -493,6 +540,20 @@ pub const DE_SEEDS: &[SeedEntry] = &[
     SeedEntry::new(IntentKind::SystemSettings, "design", 58),
     SeedEntry::new(IntentKind::SystemSettings, "sprache", 62),
     SeedEntry::new(IntentKind::SystemSettings, "anzeige", 54),
+    // ContentLibrary
+    SeedEntry::new(IntentKind::ContentLibrary, "dateien", 78),
+    SeedEntry::new(IntentKind::ContentLibrary, "datei", 72),
+    SeedEntry::new(IntentKind::ContentLibrary, "bibliothek", 78),
+    SeedEntry::new(IntentKind::ContentLibrary, "katalog", 74),
+    SeedEntry::new(IntentKind::ContentLibrary, "uebersicht", 74),
+    SeedEntry::new(IntentKind::ContentLibrary, "auflisten", 74),
+    SeedEntry::new(IntentKind::ContentLibrary, "liste", 70),
+    SeedEntry::new(IntentKind::ContentLibrary, "kategorien", 74),
+    SeedEntry::new(IntentKind::ContentLibrary, "kategorie", 68),
+    SeedEntry::new(IntentKind::ContentLibrary, "tags", 74),
+    SeedEntry::new(IntentKind::ContentLibrary, "gespeichert", 66),
+    SeedEntry::new(IntentKind::ContentLibrary, "alle", 54),
+    SeedEntry::new(IntentKind::ContentLibrary, "notizen", 56),
 ];
 
 /// Language-pure German stopwords (`"die"` filtered, `"the"` preserved).
@@ -529,6 +590,7 @@ impl LanguagePack for EnglishPack {
             IntentKind::NoteCreate => "Create new note / document",
             IntentKind::CalculatorOpen => "Open calculator",
             IntentKind::SystemSettings => "Open system settings",
+            IntentKind::ContentLibrary => "Browse all files & tags",
             IntentKind::WebSearch => "Search the web",
         }
     }
@@ -653,6 +715,7 @@ impl LanguagePack for GermanPack {
             IntentKind::NoteCreate => "Neue Notiz / Dokument erstellen",
             IntentKind::CalculatorOpen => "Rechner öffnen",
             IntentKind::SystemSettings => "Systemeinstellungen öffnen",
+            IntentKind::ContentLibrary => "Alle Dateien & Tags",
             IntentKind::WebSearch => "Im Web suchen",
         }
     }
@@ -757,6 +820,7 @@ impl LanguagePack for GermanPack {
 
     fn proposal_prefixes(&self) -> ProposalPrefixes {
         ProposalPrefixes::new("Wechseln zu", "Starten", "Öffnen")
+            .with_tag_prefixes("Tag hinzufügen", "Tag entfernen")
     }
 }
 

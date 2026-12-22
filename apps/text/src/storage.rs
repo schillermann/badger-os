@@ -13,10 +13,10 @@
 
 use badger_storage::{
     CatalogFault, ContentCatalog, ContentHash, ContentIndex, ContentKind, ContentRecord,
-    ContentTag, ContentTitle, ContentVault, DeduplicatedObjects, EntryKind, FakeContentIndex,
-    FakeVersionedObjects, GcReport, ObjectId, PathTree, ProjectFault, ProjectTreePortal,
-    RetainedObjects, ScopedPath, TreeFault, VersionFault, VersionHistory, VersionKind,
-    VersionedObjects, MAX_CONTENT_TITLE_LEN,
+    ContentTag, ContentTagStore, ContentTitle, ContentVault, DeduplicatedObjects, EntryKind,
+    FakeContentIndex, FakeVersionedObjects, GcReport, ObjectId, PathTree, ProjectFault,
+    ProjectTreePortal, RetainedObjects, ScopedPath, TreeFault, VersionFault, VersionHistory,
+    VersionKind, VersionedObjects, MAX_CONTENT_TITLE_LEN,
 };
 
 use crate::buffer::{TextBuffer, TextFault, DEFAULT_DOC_BYTES};
@@ -521,17 +521,11 @@ impl NoteTitle {
         self.title.as_str()
     }
 
-    /// Builds a tagged `ContentKind::Note` [`ContentRecord`] at `hash` and `revision`.
-    pub fn to_catalog_record(
-        self,
-        hash: ContentHash,
-        revision: u32,
-    ) -> Result<ContentRecord, DocumentStoreFault> {
-        let note_tag = ContentTag::parse("note").map_err(DocumentStoreFault::Catalog)?;
-        ContentRecord::new(hash, ContentKind::Note, self.title)
-            .with_tag(note_tag)
-            .map_err(DocumentStoreFault::Catalog)
-            .map(|rec| rec.with_revision(revision))
+    /// Builds a `ContentKind::Note` [`ContentRecord`] at `hash` and `revision` without wasting a
+    /// user tag slot on the redundant `"note"` kind label.
+    #[must_use]
+    pub const fn to_catalog_record(self, hash: ContentHash, revision: u32) -> ContentRecord {
+        ContentRecord::new(hash, ContentKind::Note, self.title).with_revision(revision)
     }
 
     fn strip_markdown_prefix(line: &str) -> &str {
@@ -795,11 +789,7 @@ impl<S: DocumentStore, I: ContentIndex> DocumentStore for IndexedNoteStore<'_, S
         let hash = self.origin.save(text)?;
         let title = NoteTitle::from_text(text, self.fallback_title).title();
         let next_rev = self.revision.saturating_add(1);
-        let note_tag = ContentTag::parse("note").map_err(DocumentStoreFault::Catalog)?;
-        let record = ContentRecord::new(hash, ContentKind::Note, title)
-            .with_tag(note_tag)
-            .map_err(DocumentStoreFault::Catalog)?
-            .with_revision(next_rev);
+        let record = ContentRecord::new(hash, ContentKind::Note, title).with_revision(next_rev);
         if let Some(prev) = self.last_hash {
             if prev != hash {
                 let _ = self.index.remove(prev);
@@ -970,25 +960,48 @@ impl<V, I: ContentIndex> VersionedNoteArchive<V, I> {
 impl<V: VersionedObjects, I: ContentIndex> VersionedNoteArchive<V, I> {
     fn sync_index(
         &mut self,
+        object_id: ObjectId,
         prev_head: Option<ContentHash>,
         hash: ContentHash,
         note_title: NoteTitle,
         revision: u32,
     ) -> Result<(), DocumentStoreFault> {
-        let already_current = self.catalog.get(hash).is_some_and(|rec| {
-            *rec.title() == note_title.title()
+        let existing_record = self
+            .catalog
+            .get_by_object_id(object_id)
+            .or_else(|| prev_head.and_then(|prev| self.catalog.get(prev)))
+            .or_else(|| self.catalog.get(hash))
+            .copied();
+        let already_current = existing_record.is_some_and(|rec| {
+            rec.object_id() == Some(object_id)
+                && rec.hash() == hash
+                && *rec.title() == note_title.title()
                 && rec.revision() == revision
-                && prev_head == Some(hash)
         });
         if already_current {
             return Ok(());
         }
+        // Clean up legacy v1 hash-only record if it lacked an `ObjectId`.
         if let Some(prev) = prev_head {
-            if prev != hash {
+            if prev != hash
+                && self
+                    .catalog
+                    .get(prev)
+                    .is_some_and(|rec| rec.object_id().is_none())
+            {
                 let _ = self.index.remove(prev);
             }
         }
-        let record = note_title.to_catalog_record(hash, revision)?;
+        let mut record = note_title
+            .to_catalog_record(hash, revision)
+            .with_object_id(object_id);
+        if let Some(prev_rec) = existing_record {
+            for tag in prev_rec.tags() {
+                if let Ok(tagged) = record.with_tag(tag) {
+                    record = tagged;
+                }
+            }
+        }
         self.index
             .upsert(record)
             .map_err(DocumentStoreFault::Catalog)?;
@@ -1016,7 +1029,13 @@ impl<V: VersionedObjects, I: ContentIndex> NoteArchive for VersionedNoteArchive<
             .objects
             .commit(id, text.as_bytes(), kind, timestamp_ms)?;
         let note_title = NoteTitle::from_text(text, fallback_title);
-        self.sync_index(prev_head, version.hash(), note_title, version.revision())?;
+        self.sync_index(
+            id,
+            prev_head,
+            version.hash(),
+            note_title,
+            version.revision(),
+        )?;
         Ok(SavedNote::new(
             id,
             version.hash(),
@@ -1046,7 +1065,13 @@ impl<V: VersionedObjects, I: ContentIndex> NoteArchive for VersionedNoteArchive<
         )?;
         let buf = self.load_note::<DEFAULT_DOC_BYTES>(restored.hash())?;
         let note_title = NoteTitle::from_text(buf.as_str(), fallback_title);
-        self.sync_index(prev_head, restored.hash(), note_title, restored.revision())?;
+        self.sync_index(
+            object_id,
+            prev_head,
+            restored.hash(),
+            note_title,
+            restored.revision(),
+        )?;
         Ok(SavedNote::new(
             object_id,
             restored.hash(),
@@ -1076,6 +1101,26 @@ impl<V: VersionedObjects, I: ContentIndex> NoteArchive for VersionedNoteArchive<
 
     fn catalog(&self) -> &ContentCatalog {
         &self.catalog
+    }
+}
+
+impl<V, I: ContentIndex> ContentTagStore for VersionedNoteArchive<V, I> {
+    fn add_tag(&mut self, hash: ContentHash, tag: ContentTag) -> Result<(), CatalogFault> {
+        let rec = self.catalog.get(hash).ok_or(CatalogFault::NotFound)?;
+        let updated = rec.with_tag(tag)?;
+        self.index.upsert(updated)?;
+        self.catalog = self.index.load()?;
+        Ok(())
+    }
+
+    fn remove_tag(&mut self, hash: ContentHash, tag: ContentTag) -> Result<bool, CatalogFault> {
+        let rec = self.catalog.get(hash).ok_or(CatalogFault::NotFound)?;
+        let (updated, removed) = rec.without_tag(tag);
+        if removed {
+            self.index.upsert(updated)?;
+            self.catalog = self.index.load()?;
+        }
+        Ok(removed)
     }
 }
 
@@ -1159,6 +1204,16 @@ impl<const CAP: usize, const OBJ_BYTES: usize> NoteArchive for FakeNoteArchive<C
     }
 }
 
+impl<const CAP: usize, const OBJ_BYTES: usize> ContentTagStore for FakeNoteArchive<CAP, OBJ_BYTES> {
+    fn add_tag(&mut self, hash: ContentHash, tag: ContentTag) -> Result<(), CatalogFault> {
+        self.inner.add_tag(hash, tag)
+    }
+
+    fn remove_tag(&mut self, hash: ContentHash, tag: ContentTag) -> Result<bool, CatalogFault> {
+        self.inner.remove_tag(hash, tag)
+    }
+}
+
 /// [`NoteArchive`] decorator rejecting every mutating call with [`DocumentStoreFault::ReadOnly`]
 /// while still permitting loads, history inspection, and catalog discovery.
 #[derive(Clone, Debug)]
@@ -1212,6 +1267,16 @@ impl<A: NoteArchive> NoteArchive for ReadOnlyNoteArchive<A> {
 
     fn catalog(&self) -> &ContentCatalog {
         self.origin.catalog()
+    }
+}
+
+impl<A: ContentTagStore> ContentTagStore for ReadOnlyNoteArchive<A> {
+    fn add_tag(&mut self, _hash: ContentHash, _tag: ContentTag) -> Result<(), CatalogFault> {
+        Err(CatalogFault::ReadOnly)
+    }
+
+    fn remove_tag(&mut self, _hash: ContentHash, _tag: ContentTag) -> Result<bool, CatalogFault> {
+        Err(CatalogFault::ReadOnly)
     }
 }
 
@@ -1282,6 +1347,16 @@ impl<A: NoteArchive> NoteArchive for MaxBytesNoteArchive<A> {
 
     fn catalog(&self) -> &ContentCatalog {
         self.origin.catalog()
+    }
+}
+
+impl<A: ContentTagStore> ContentTagStore for MaxBytesNoteArchive<A> {
+    fn add_tag(&mut self, hash: ContentHash, tag: ContentTag) -> Result<(), CatalogFault> {
+        self.origin.add_tag(hash, tag)
+    }
+
+    fn remove_tag(&mut self, hash: ContentHash, tag: ContentTag) -> Result<bool, CatalogFault> {
+        self.origin.remove_tag(hash, tag)
     }
 }
 
@@ -1400,5 +1475,15 @@ impl<A: NoteArchive, L: DocumentAuditLog> NoteArchive for AuditedNoteArchive<A, 
 
     fn catalog(&self) -> &ContentCatalog {
         self.origin.catalog()
+    }
+}
+
+impl<A: ContentTagStore, L> ContentTagStore for AuditedNoteArchive<A, L> {
+    fn add_tag(&mut self, hash: ContentHash, tag: ContentTag) -> Result<(), CatalogFault> {
+        self.origin.add_tag(hash, tag)
+    }
+
+    fn remove_tag(&mut self, hash: ContentHash, tag: ContentTag) -> Result<bool, CatalogFault> {
+        self.origin.remove_tag(hash, tag)
     }
 }

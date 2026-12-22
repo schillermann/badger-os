@@ -78,9 +78,12 @@ Hierarchical paths (`/home/user/Documents/final_v2.xlsx`) are hard for beginners
 
 ### Decision
 - **Internally**, everything is stored content-addressed in `badger-store` (Merkle tree, A/B root commits, dedup, integrity).
-- **For end users**, everyday content (notes, sheets, photos) is found via `badger-intent` search, tags, and tasks — not folders.
+- **For end users**, everyday content (notes, sheets, photos, documents) is organized with **flat `Tags`** — one canonical concept and one clear path everywhere (no competing terms like *Categories*/*Labels*/*Folders*, no tag hierarchies, no extra tag-reordering UI, and **no stored folder/export path field** on user objects). Tags are displayed in the user's insertion order for natural reading flow (e.g. `#urlaub #deutschland #berlin`) while remaining order-independent for search and filtering.
+  - Metadata (`kind`, `title`, `tags`, `revision`) binds to a stable logical `ObjectId` so tags survive edits, auto-saves, and time travel across every `ContentKind` without mutating file bytes.
+  - `ContentKind` is searched directly (EN/DE) without consuming a user tag slot.
+  - Tags are **always visible** in the trusted compositor card header for every open saved file, and edited via one uniform OS command (`Alt+Space` → `tag <name>`, toggling add/remove) or the OS-wide `Files & Tags` library (`#tag` filters strictly across all file types).
 - **For projects and exchange**, a *project object* exposes a deterministic **path-tree projection** (`name → content hash`, exactly like a Git *tree* object). Developer tools receive it through a portal/capability scoped to that one project; inside it, `src/main.rs`, `Cargo.toml`, `.git/` work normally.
-- Import/export projections cover USB/FAT32, ZIP, and web uploads.
+- Import/export projections cover USB/FAT32, ZIP, and web uploads (any export folder layout is computed strictly at export time, never stored as a legacy path field on user objects).
 
 ### Answer to "Can I still collaborate on GitHub?"
 **Yes, without restriction.** Git itself is a content-addressed Merkle DAG where paths are just a view; Badger OS mirrors that model. Required pieces: project path-tree portal, `Internet-Only` `NetCap` for `git push`/`fetch`, SSH keys stored in the encrypted user realm.
@@ -96,7 +99,7 @@ Hierarchical paths (`/home/user/Documents/final_v2.xlsx`) are hard for beginners
 | Content trees & Git framing | [`tree.rs`](../services/storage/src/tree.rs) | Immutable `EntryName`, `EntryKind` (`Blob`/`Executable`/`Tree`), `TreeEntry` (Git canonical `cmp_git`), `PathTree`, `GitTreeObject` (`"tree <len>\0..."` SHA-256 object format), `ContentVault` (`StoreContentVault`, `FakeContentVault`), decorators `ReadOnlyContentVault`, `CachedTreeVault`, `AutoGcContentVault`, `AuditedContentVault` + generic `AuditSink`/`RingAuditLog`. |
 | Project portals & time travel | [`project.rs`](../services/storage/src/project.rs) | `ProjectId`, `ProjectRights`, `ProjectCap`, `ProjectSnapshot`, `ProjectPortalRegistry` (`ProjectGate`), `ProjectTreePortal` (`VaultProjectPortal`, `FakeProjectPortal`), decorators `GatedProjectPortal`, `SubtreeScopedPortal` (confines a tool to e.g. `src/`), `AuditedProjectPortal`. |
 | Import/export projections | [`projection.rs`](../services/storage/src/projection.rs) | `ProjectionSource` / `ProjectionSink` contracts, `PortalProjectionSource/Sink`, `ArchiveProjectionSource/Sink`, Store-mode PKZIP with IEEE CRC-32 (`ZipProjectionSource/Sink` blocking Zip-Slip), `FakeVolume`, decorators `Fat32SafeProjectionSink`, `MaxSizeBoundedSink`, `PrefixFilteredSink`, `AuditedProjectionSink`. |
-| Tag/intent index & search | [`catalog.rs`](../services/storage/src/catalog.rs), [`resolver.rs`](../services/intent/src/resolver.rs) | `ContentCatalog` (`RealmContentIndex` encrypted in user realms, `FakeContentIndex`, `CachedContentIndex`, `ReadOnlyContentIndex`, `AuditedContentIndex`), `ResolvedAction::OpenContent`, and `ContentSearchLookup` decorator for folder-free discovery via `badger-intent` (`desktop-shell` integrated). |
+| Tag/intent index & search | [`catalog.rs`](../services/storage/src/catalog.rs), [`resolver.rs`](../services/intent/src/resolver.rs), [`library.rs`](../kernel/adapters/aarch64/src/library.rs) | `ContentCatalog` v2 (`ObjectId`-linked records, `MAX_RECORD_TAGS = 8`, `CatalogFilter`, `ContentTagStore` / `IndexedTagStore`), `ResolvedAction::OpenContent` & `ResolvedAction::TagContent`, `ContentSearchLookup` (`#tag` strict filter + localized `ContentKind` terms), `TagContentLookup` (`tag <name>`), always-visible tag header chrome, and OS-wide `Files & Tags` library (`TaskKind::Library`). |
 
 ---
 

@@ -16,7 +16,10 @@ use badger_compositor::{
     AppCommandSpec, AppHost, AppInput, FixedClock, HostClock, KeyHint, LanguageTag, ShortcutSheet,
     TaskId, TaskKind, UiFault, UiTree, UiTreeSource,
 };
-use badger_storage::{ContentCatalog, ContentHash, ObjectId, VersionHistory, VersionKind};
+use badger_storage::{
+    CatalogFault, ContentCatalog, ContentHash, ContentTag, ContentTagStore, ObjectId,
+    VersionHistory, VersionKind,
+};
 
 use crate::buffer::{TextBuffer, DEFAULT_DOC_BYTES, DEFAULT_HISTORY_CAP};
 use crate::commands::EditorCommands;
@@ -274,6 +277,14 @@ impl<H, A, C, const SLOTS: usize> PersistedNotesHost<H, A, C, SLOTS> {
     #[must_use]
     pub fn object_id(&self, task_id: TaskId) -> Option<ObjectId> {
         self.find_binding(task_id).and_then(|b| b.object_id)
+    }
+
+    /// Most recently persisted [`ContentHash`] bound to `task_id` (if saved or reopened).
+    #[must_use]
+    pub fn content_hash(&self, task_id: TaskId) -> Option<ContentHash> {
+        self.find_binding(task_id)
+            .and_then(|b| b.last_saved)
+            .map(|snap| snap.hash)
     }
 
     fn find_binding(&self, task_id: TaskId) -> Option<&NoteBinding> {
@@ -535,6 +546,18 @@ impl<H: TextDocumentHost, A: NoteArchive, C: HostClock, const SLOTS: usize> Save
         let status = self.save_status(task_id)?;
         let snap = self.origin.note_snapshot(task_id)?;
         Some((status, snap.mode(), snap.strings()))
+    }
+}
+
+impl<H, A: ContentTagStore, C, const SLOTS: usize> ContentTagStore
+    for PersistedNotesHost<H, A, C, SLOTS>
+{
+    fn add_tag(&mut self, hash: ContentHash, tag: ContentTag) -> Result<(), CatalogFault> {
+        self.archive.add_tag(hash, tag)
+    }
+
+    fn remove_tag(&mut self, hash: ContentHash, tag: ContentTag) -> Result<bool, CatalogFault> {
+        self.archive.remove_tag(hash, tag)
     }
 }
 

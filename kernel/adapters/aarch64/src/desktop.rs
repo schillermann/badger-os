@@ -33,16 +33,16 @@ use badger_dma::CoherentCache;
 use badger_intent::{
     AppCommandLookup, ContentSearchLookup, InlineAnswerLookup, IntentKind, IntentLookup, Intents,
     OpenTaskLookup, OpenTaskRef, ProposalList, QuickAction, ResolvedAction, StickyIntentLookup,
-    SystemLanguagePack,
+    SystemLanguagePack, TagContentLookup,
 };
 use badger_privacy::{
     AuditedConsole, AuthFault, LockoutConsole, OperatorConsole, RingAuditLog, SecureAttentionKey,
     SessionAuthority, UserId, UserSession,
 };
 use badger_storage::{
-    ContentCatalog, ContentHash, ContentKind, DeduplicatedObjects, QuotaLimit, RealmId,
-    RetainedObjects, RootId, SharedObjectStore, StoreContentIndex, StoreVersionedObjects,
-    VersionHistory, VersionKind,
+    CatalogFault, ContentCatalog, ContentHash, ContentKind, ContentTag, ContentTagStore,
+    DeduplicatedObjects, QuotaLimit, RealmId, RetainedObjects, RootId, SharedObjectStore,
+    StoreContentIndex, StoreVersionedObjects, VersionHistory, VersionKind,
 };
 use badger_store::{
     BlockDevice as StoreBlockDevice, BlockId, DeviceFault, FakeRamDisk, LogStore, SuperblockPair,
@@ -76,6 +76,10 @@ use badger_workspace::{
 
 use crate::fdt::VirtioBusDevice;
 use crate::gic::GicSpiGate;
+use crate::library::{
+    AppliedTagHeader, ContentLibraryUi, ContentOpenRequest, LibraryAction, LibraryBrowser,
+    LibraryNotice, LibraryUiStrings,
+};
 use crate::mmio::MmioRegion;
 use crate::virtio::{Aarch64VirtioBus, FdtVirtioBus, OnceDmaSlot, KERNEL_VA_OFFSET};
 
@@ -240,6 +244,11 @@ impl<B: VirtioBlockDevice> StoreBlockDevice for VirtioStoreBlock<B> {
         })
     }
 }
+
+/// Combined archive capability for the bare-metal desktop (versioned notes + OS-wide tag store).
+trait DesktopArchive: NoteArchive + ContentTagStore {}
+
+impl<T: NoteArchive + ContentTagStore> DesktopArchive for T {}
 
 /// Deterministic `badger-store` catalog root ID for user notes persisted across reboots.
 const NOTE_CATALOG_ROOT: RootId = RootId::new(0x0002_0001);
@@ -578,6 +587,7 @@ impl IntentTaskKind {
             IntentKind::NoteCreate => TaskKind::Note,
             IntentKind::CalculatorOpen => TaskKind::Calculator,
             IntentKind::SystemSettings => TaskKind::Settings,
+            IntentKind::ContentLibrary => TaskKind::Library,
             IntentKind::WebSearch => TaskKind::WebResults,
         }
     }
@@ -623,7 +633,7 @@ impl<'a> ProposalExecution<'a> {
         Self { action, query }
     }
 
-    fn apply<N: NoteArchive>(
+    fn apply<N: DesktopArchive>(
         &self,
         workspace: &mut Workspace,
         visual: &mut VisualPreferences,
@@ -642,6 +652,14 @@ impl<'a> ProposalExecution<'a> {
                 let _ = apps.deliver(id, AppInput::Action(action_id));
                 None
             }
+            ResolvedAction::TagContent { hash, tag, add } => {
+                if add {
+                    let _ = apps.add_tag(hash, tag);
+                } else {
+                    let _ = apps.remove_tag(hash, tag);
+                }
+                None
+            }
             ResolvedAction::InlineAnswer(answer) => {
                 let task_kind = IntentTaskKind::new(answer.intent()).as_task_kind();
                 let _ = workspace.open_task(
@@ -655,6 +673,16 @@ impl<'a> ProposalExecution<'a> {
             }
             ResolvedAction::BuiltIn(kind) => {
                 let task_kind = IntentTaskKind::new(kind).as_task_kind();
+                if matches!(task_kind, TaskKind::Library | TaskKind::Settings) {
+                    let existing = workspace
+                        .tasks()
+                        .find(|task| task.kind() == task_kind)
+                        .map(|task| task.id());
+                    if let Some(existing) = existing {
+                        let _ = workspace.focus_task(existing);
+                        return None;
+                    }
+                }
                 let detail = match kind {
                     IntentKind::WebSearch => self.query,
                     _ => "",
@@ -1503,7 +1531,7 @@ impl IntentSurface {
         self.bar.pop()
     }
 
-    fn step_selection<N: NoteArchive>(
+    fn step_selection<N: DesktopArchive>(
         &mut self,
         workspace: &Workspace,
         apps: &HostedApps<'_, N>,
@@ -1513,7 +1541,7 @@ impl IntentSurface {
         self.bar.step_selection(direction, count)
     }
 
-    fn resolve<N: NoteArchive>(
+    fn resolve<N: DesktopArchive>(
         &self,
         workspace: &Workspace,
         apps: &HostedApps<'_, N>,
@@ -1527,14 +1555,16 @@ impl IntentSurface {
             ));
         }
         let with_content = ContentSearchLookup::new(open_tasks, apps.catalog());
+        let focused_hash = workspace.focused_id().and_then(|id| apps.content_hash(id));
+        let with_tags = TagContentLookup::new(with_content, focused_hash, apps.catalog());
         let (task_id, commands) = workspace
             .focused_id()
             .map_or((0, &[][..]), |id| (id.raw(), apps.commands(id)));
-        AppCommandLookup::for_language(with_content, task_id, commands, self.language_pack())
+        AppCommandLookup::for_language(with_tags, task_id, commands, self.language_pack())
             .resolve(self.bar.as_str())
     }
 
-    fn confirm<N: NoteArchive>(
+    fn confirm<N: DesktopArchive>(
         &mut self,
         workspace: &mut Workspace,
         visual: &mut VisualPreferences,
@@ -1552,7 +1582,7 @@ impl IntentSurface {
         opened_content
     }
 
-    fn overlay_state<N: NoteArchive>(
+    fn overlay_state<N: DesktopArchive>(
         &self,
         workspace: &Workspace,
         apps: &HostedApps<'_, N>,
@@ -2256,11 +2286,15 @@ type AutoSavedHost<N> =
 /// operations while always enforcing [`VerifiedAppHost`] on every [`AppHost`] call.
 struct HostedApps<'a, N> {
     verified: VerifiedAppHost<&'a mut AutoSavedHost<N>>,
+    library: LibraryBrowser,
 }
 
 impl<'a, N> HostedApps<'a, N> {
     const fn new(verified: VerifiedAppHost<&'a mut AutoSavedHost<N>>) -> Self {
-        Self { verified }
+        Self {
+            verified,
+            library: LibraryBrowser::empty(),
+        }
     }
 
     fn declarative_default(host: &'a mut AutoSavedHost<N>) -> Self {
@@ -2275,8 +2309,16 @@ impl<'a, N> HostedApps<'a, N> {
         self.verified.inner_mut().inner_mut().inner_mut()
     }
 
+    fn language(&self) -> LanguageTag {
+        self.persisted().inner().settings.get().language()
+    }
+
     fn save_status(&self, task_id: TaskId) -> Option<SaveStatus> {
         self.persisted().save_status(task_id)
+    }
+
+    fn content_hash(&self, task_id: TaskId) -> Option<ContentHash> {
+        self.persisted().content_hash(task_id)
     }
 
     fn note_text(&self, task_id: TaskId) -> Option<&str> {
@@ -2286,7 +2328,12 @@ impl<'a, N> HostedApps<'a, N> {
             .map(NoteSnapshot::text)
     }
 
+    fn take_pending_open(&mut self) -> Option<ContentOpenRequest> {
+        self.library.take_pending_open()
+    }
+
     fn reset_session(&mut self) {
+        self.library = LibraryBrowser::empty();
         let auto = self.verified.inner_mut();
         auto.clear_pending();
         let persisted = auto.inner_mut().inner_mut();
@@ -2295,13 +2342,21 @@ impl<'a, N> HostedApps<'a, N> {
     }
 }
 
-impl<N: NoteArchive> HostedApps<'_, N> {
+impl<N: DesktopArchive> HostedApps<'_, N> {
     fn catalog(&self) -> &ContentCatalog {
         self.persisted().catalog()
     }
 
     fn history(&self, task_id: TaskId) -> VersionHistory {
         self.persisted().history(task_id)
+    }
+
+    fn add_tag(&mut self, hash: ContentHash, tag: ContentTag) -> Result<(), CatalogFault> {
+        self.persisted_mut().add_tag(hash, tag)
+    }
+
+    fn remove_tag(&mut self, hash: ContentHash, tag: ContentTag) -> Result<bool, CatalogFault> {
+        self.persisted_mut().remove_tag(hash, tag)
     }
 
     fn open_saved_note<const CAP: usize>(
@@ -2325,32 +2380,93 @@ impl<N: NoteArchive> HostedApps<'_, N> {
     }
 }
 
-impl<N: NoteArchive> AppHost for HostedApps<'_, N> {
+impl<N: DesktopArchive> AppHost for HostedApps<'_, N> {
     fn spawn(&mut self, task_id: TaskId, kind: TaskKind, seed: &str) {
+        if kind == TaskKind::Library {
+            self.library.attach(task_id);
+            return;
+        }
         self.verified.spawn(task_id, kind, seed);
     }
 
     fn despawn(&mut self, task_id: TaskId) {
+        if self.library.owns(task_id) {
+            self.library.detach(task_id);
+            return;
+        }
         self.verified.despawn(task_id);
     }
 
     fn deliver(&mut self, task_id: TaskId, input: AppInput) -> bool {
+        if self.library.owns(task_id) {
+            let action = self
+                .library
+                .handle_input(input, self.verified.inner().inner().inner().catalog());
+            return match action {
+                LibraryAction::Unchanged => false,
+                LibraryAction::Changed => true,
+                LibraryAction::AddTag(hash, tag) => {
+                    let notice = match self.add_tag(hash, tag) {
+                        Ok(()) => LibraryNotice::TagAdded,
+                        Err(CatalogFault::TooManyTags) => LibraryNotice::TagsFull,
+                        Err(CatalogFault::ReadOnly) => LibraryNotice::ReadOnly,
+                        Err(_) => LibraryNotice::TagInvalid,
+                    };
+                    self.library.set_notice(notice);
+                    true
+                }
+                LibraryAction::RemoveTag(hash, tag) => {
+                    let notice = match self.remove_tag(hash, tag) {
+                        Ok(true) => LibraryNotice::TagRemoved,
+                        Ok(false) => LibraryNotice::None,
+                        Err(CatalogFault::ReadOnly) => LibraryNotice::ReadOnly,
+                        Err(_) => LibraryNotice::None,
+                    };
+                    self.library.set_notice(notice);
+                    true
+                }
+            };
+        }
         self.verified.deliver(task_id, input)
     }
 
     fn ui_tree(&self, task_id: TaskId) -> Option<Result<UiTree, UiFault>> {
-        self.verified.ui_tree(task_id)
+        if self.library.owns(task_id) {
+            let mut source = ContentLibraryUi::new(self.catalog(), &self.library, self.language());
+            return Some(self.verified.verify_tree(source.ui_tree()));
+        }
+        let outcome = self.verified.ui_tree(task_id)?;
+        let Some(rec) = self
+            .content_hash(task_id)
+            .and_then(|hash| self.catalog().get(hash))
+            .filter(|rec| rec.tag_count() > 0)
+        else {
+            return Some(outcome);
+        };
+        let decorated = outcome.and_then(|tree| AppliedTagHeader::new(rec).apply(tree));
+        Some(self.verified.verify_tree(decorated))
     }
 
     fn command_hints(&self, task_id: TaskId) -> &'static [KeyHint] {
+        if self.library.owns(task_id) {
+            return LibraryUiStrings::for_language(self.language())
+                .sheet
+                .entries();
+        }
         self.verified.command_hints(task_id)
     }
 
     fn shortcut_sheet(&self, task_id: TaskId) -> Option<ShortcutSheet> {
+        if self.library.owns(task_id) {
+            return Some(LibraryUiStrings::for_language(self.language()).sheet);
+        }
         self.verified.shortcut_sheet(task_id)
     }
 
     fn commands(&self, task_id: TaskId) -> &'static [AppCommandSpec] {
+        if self.library.owns(task_id) {
+            return &[];
+        }
         self.verified.commands(task_id)
     }
 
@@ -2359,6 +2475,9 @@ impl<N: NoteArchive> AppHost for HostedApps<'_, N> {
     }
 
     fn auto_save(&mut self, task_id: TaskId, now_ms: u64) -> bool {
+        if self.library.owns(task_id) {
+            return false;
+        }
         self.verified.auto_save(task_id, now_ms)
     }
 }
@@ -2452,7 +2571,7 @@ impl DesktopSession {
         }
     }
 
-    fn handle_app_input<N: NoteArchive>(
+    fn handle_app_input<N: DesktopArchive>(
         &mut self,
         event: InputEvent,
         metrics: &DesktopLayoutMetrics,
@@ -2558,7 +2677,7 @@ impl DesktopSession {
         self.workspace.layout()
     }
 
-    fn apply<N: NoteArchive>(
+    fn apply<N: DesktopArchive>(
         &mut self,
         event: InputEvent,
         geometry: DisplayGeometry,
@@ -2589,6 +2708,9 @@ impl DesktopSession {
             if after_lang != before_lang {
                 self.sync_language(after_lang, apps);
             }
+            if let Some(req) = apps.take_pending_open() {
+                self.open_content_request(req, apps);
+            }
             return DesktopOutcome::Changed;
         }
 
@@ -2614,7 +2736,29 @@ impl DesktopSession {
         self.execute(command, apps)
     }
 
-    fn sync_language<N: NoteArchive>(
+    fn open_content_request<N: DesktopArchive>(
+        &mut self,
+        req: ContentOpenRequest,
+        apps: &mut HostedApps<'_, N>,
+    ) {
+        let task_kind = match req.kind {
+            ContentKind::Spreadsheet => TaskKind::Spreadsheet,
+            _ => TaskKind::Note,
+        };
+        if let Ok(id) =
+            self.workspace
+                .open_task(task_kind, req.title.as_str(), "", TaskStatus::Idle, true)
+        {
+            apps.spawn(id, task_kind, "");
+            if task_kind == TaskKind::Note {
+                let _ = apps.open_saved_note::<1024>(id, req.hash);
+            }
+            self.nav.sync_rail(&self.workspace);
+            self.nav.focus_app();
+        }
+    }
+
+    fn sync_language<N: DesktopArchive>(
         &mut self,
         language: LanguageTag,
         apps: &mut HostedApps<'_, N>,
@@ -2623,7 +2767,7 @@ impl DesktopSession {
         apps.set_language(language);
     }
 
-    fn execute<N: NoteArchive>(
+    fn execute<N: DesktopArchive>(
         &mut self,
         command: DesktopCommand,
         apps: &mut HostedApps<'_, N>,
@@ -2820,7 +2964,7 @@ impl DesktopSession {
         outcome
     }
 
-    fn resolve_power_action<N: NoteArchive>(
+    fn resolve_power_action<N: DesktopArchive>(
         &mut self,
         action: PowerAction,
         apps: &mut HostedApps<'_, N>,
@@ -2845,7 +2989,7 @@ impl DesktopSession {
         }
     }
 
-    fn open_settings_app<N: NoteArchive>(&mut self, apps: &mut HostedApps<'_, N>) -> bool {
+    fn open_settings_app<N: DesktopArchive>(&mut self, apps: &mut HostedApps<'_, N>) -> bool {
         let existing = self
             .workspace
             .tasks()
@@ -3048,7 +3192,11 @@ impl DesktopSession {
         }
     }
 
-    fn close_task_at<N: NoteArchive>(&mut self, idx: usize, apps: &mut HostedApps<'_, N>) -> bool {
+    fn close_task_at<N: DesktopArchive>(
+        &mut self,
+        idx: usize,
+        apps: &mut HostedApps<'_, N>,
+    ) -> bool {
         let target = self.workspace.tasks().nth(idx).map(|t| t.id());
         let Some(id) = target else {
             return false;
@@ -3075,7 +3223,7 @@ impl DesktopSession {
         true
     }
 
-    fn close_focused_task<N: NoteArchive>(&mut self, apps: &mut HostedApps<'_, N>) -> bool {
+    fn close_focused_task<N: DesktopArchive>(&mut self, apps: &mut HostedApps<'_, N>) -> bool {
         match self.workspace.close_focused() {
             Some(closed) => {
                 apps.despawn(closed);
@@ -3091,7 +3239,7 @@ impl DesktopSession {
     }
 
     #[inline(never)]
-    fn render_into_with_apps<N: NoteArchive>(
+    fn render_into_with_apps<N: DesktopArchive>(
         &self,
         fb: &mut DesktopFramebuffer,
         geometry: DisplayGeometry,
@@ -3256,7 +3404,7 @@ impl<'a, P, A, N> GatedDesktop<'a, P, A, N> {
     }
 }
 
-impl<'a, P: MachinePower, A: SessionAuthority, N: NoteArchive> GatedDesktop<'a, P, A, N> {
+impl<'a, P: MachinePower, A: SessionAuthority, N: DesktopArchive> GatedDesktop<'a, P, A, N> {
     fn observe_tick(&mut self, now_ms: u64) -> bool {
         self.env.clock.advance(now_ms);
         match &mut self.phase {
@@ -3351,7 +3499,7 @@ impl<'a, P: MachinePower, A: SessionAuthority, N: NoteArchive> GatedDesktop<'a, 
     }
 }
 
-impl<P, A, N: NoteArchive> RenderableFrame for GatedDesktop<'_, P, A, N> {
+impl<P, A, N: DesktopArchive> RenderableFrame for GatedDesktop<'_, P, A, N> {
     #[inline(never)]
     fn render_into(&self, fb: &mut DesktopFramebuffer, geometry: DisplayGeometry) -> Option<Rect> {
         match &self.phase {
@@ -3513,7 +3661,7 @@ impl NavSelfTest {
         Self
     }
 
-    fn verify<P: MachinePower, A: SessionAuthority, N: NoteArchive>(
+    fn verify<P: MachinePower, A: SessionAuthority, N: DesktopArchive>(
         &self,
         gated: &mut GatedDesktop<P, A, N>,
         geometry: DisplayGeometry,
@@ -3863,7 +4011,7 @@ impl LanguageSelfTest {
     }
 
     #[inline(never)]
-    fn assert_settings_ui<N: NoteArchive>(
+    fn assert_settings_ui<N: DesktopArchive>(
         apps: &mut HostedApps<'_, N>,
         settings_id: TaskId,
         expected_heading: &str,
@@ -3880,7 +4028,7 @@ impl LanguageSelfTest {
     }
 
     #[inline(never)]
-    fn verify<P: MachinePower, A: SessionAuthority, N: NoteArchive>(
+    fn verify<P: MachinePower, A: SessionAuthority, N: DesktopArchive>(
         &self,
         session: &mut GatedDesktop<P, A, N>,
         geometry: DisplayGeometry,
@@ -4123,7 +4271,7 @@ impl SaveNoteSelfTest {
     }
 
     #[inline(never)]
-    fn assert_header_ends_with<N: NoteArchive>(
+    fn assert_header_ends_with<N: DesktopArchive>(
         apps: &HostedApps<'_, N>,
         note_id: TaskId,
         suffix: &str,
@@ -4141,7 +4289,7 @@ impl SaveNoteSelfTest {
     }
 
     #[inline(never)]
-    fn verify<P: MachinePower, A: SessionAuthority, N: NoteArchive>(
+    fn verify<P: MachinePower, A: SessionAuthority, N: DesktopArchive>(
         &self,
         session: &mut GatedDesktop<P, A, N>,
         geometry: DisplayGeometry,
@@ -4281,7 +4429,68 @@ impl SaveNoteSelfTest {
         ));
         assert!(session.apps.history(reopened_id).len() >= 3);
 
-        // Close reopened note cleanly to preserve original task layout.
+        // 8. OS-wide tagging via Intent Search (`Alt+Space` -> "tag arbeit") attaches #arbeit
+        //    without stealing focus, then opening Content Library ("files") lists & filters it!
+        assert!(session.apply(InputEvent::alt(' '), geometry));
+        for ch in "tag arbeit".chars() {
+            assert!(session.apply(InputEvent::typed(ch), geometry));
+        }
+        assert!(session.apply(InputEvent::plain(KeyCode::Enter), geometry));
+        let arbeit_tag = ContentTag::parse("arbeit").expect("valid arbeit tag");
+        let tagged_hash = session
+            .apps
+            .content_hash(reopened_id)
+            .expect("reopened note has saved hash");
+        assert!(session
+            .apps
+            .catalog()
+            .get(tagged_hash)
+            .is_some_and(|rec| rec.has_tag(arbeit_tag)));
+        // Tags are always visible directly inside the trusted card header!
+        let tagged_tree = session
+            .apps
+            .ui_tree(reopened_id)
+            .expect("tagged note ui tree")
+            .expect("tagged note valid");
+        let header_meta = tagged_tree
+            .elements()
+            .find_map(|el| match el.node() {
+                UiNode::HeaderMeta(meta) => Some(meta),
+                _ => None,
+            })
+            .expect("tagged note header meta");
+        assert!(header_meta.as_str().starts_with("#arbeit | "));
+
+        // Close reopened note, open Content Library ("files"), filter to #arbeit (D), open (Enter)!
+        assert!(session.apply(InputEvent::alt('q'), geometry));
+        assert!(session.apply(InputEvent::alt(' '), geometry));
+        for ch in "files".chars() {
+            assert!(session.apply(InputEvent::typed(ch), geometry));
+        }
+        assert!(session.apply(InputEvent::plain(KeyCode::Enter), geometry));
+        let lib_id = session
+            .active_desktop()
+            .and_then(|d| d.workspace.focused_id())
+            .expect("library focused");
+        assert!(session
+            .apps
+            .ui_tree(lib_id)
+            .expect("library ui tree present")
+            .is_ok());
+        // Step tag filter right (`D`) to `#arbeit`, then confirm (`Enter`) to reopen the note!
+        assert!(session.apply(InputEvent::typed('d'), geometry));
+        assert!(session.apply(InputEvent::plain(KeyCode::Enter), geometry));
+        let lib_opened_id = session
+            .active_desktop()
+            .and_then(|d| d.workspace.focused_id())
+            .expect("note opened from library");
+        assert_eq!(
+            session.apps.note_text(lib_opened_id),
+            Some("# Einkaufsliste 2026\n- Milch\n- Brot")
+        );
+
+        // Close note and library cleanly to preserve original task layout.
+        assert!(session.apply(InputEvent::alt('q'), geometry));
         assert!(session.apply(InputEvent::alt('q'), geometry));
     }
 }

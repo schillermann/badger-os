@@ -1439,4 +1439,72 @@ mod tests {
             SaveHints::new(ModeHints::new(EditorMode::Write), EditorMode::Write, true);
         assert!(!write_unsaved.hints().contains(&KeyHint::new("F", "SAVE")));
     }
+
+    #[test]
+    fn object_id_bound_user_tags_survive_edits_and_time_travel_without_redundant_note_tag() {
+        use badger_storage::{ContentTag, ContentTagStore};
+
+        let mut archive = FakeNoteArchive::<8, 256>::new();
+        let rev1 = archive
+            .save_note(
+                NoteTarget::New,
+                VersionKind::Checkpoint,
+                100,
+                "Notiz",
+                "# Projektplan\n- Schritt 1",
+            )
+            .unwrap();
+        let rec1 = archive
+            .catalog()
+            .get_by_object_id(rev1.object_id())
+            .unwrap();
+        // Zero redundant `"note"` tag consuming a user tag slot!
+        assert_eq!(rec1.tag_count(), 0);
+
+        let arbeit = ContentTag::parse("arbeit").unwrap();
+        let wichtig = ContentTag::parse("wichtig").unwrap();
+        archive.add_tag(rev1.hash(), arbeit).unwrap();
+        archive.add_tag(rev1.hash(), wichtig).unwrap();
+
+        // Save rev 2 with different content -> different ContentHash, same ObjectId, tags intact!
+        let rev2 = archive
+            .save_note(
+                NoteTarget::Existing(rev1.object_id()),
+                VersionKind::Checkpoint,
+                200,
+                "Notiz",
+                "# Projektplan 2026\n- Schritt 1\n- Schritt 2",
+            )
+            .unwrap();
+        assert_ne!(rev2.hash(), rev1.hash());
+        let rec2 = archive
+            .catalog()
+            .get_by_object_id(rev1.object_id())
+            .unwrap();
+        assert_eq!(rec2.hash(), rev2.hash());
+        assert!(rec2.has_tag(arbeit));
+        assert!(rec2.has_tag(wichtig));
+        assert_eq!(archive.catalog().len(), 1);
+
+        // Non-destructive time-travel also preserves tags!
+        let rev3 = archive
+            .restore_previous(rev1.object_id(), 300, "Notiz")
+            .unwrap();
+        let rec3 = archive
+            .catalog()
+            .get_by_object_id(rev1.object_id())
+            .unwrap();
+        assert_eq!(rec3.hash(), rev3.hash());
+        assert!(rec3.has_tag(arbeit));
+        assert!(rec3.has_tag(wichtig));
+
+        // Removing a tag updates catalog without touching content hash.
+        assert!(archive.remove_tag(rev3.hash(), wichtig).unwrap());
+        let rec_after = archive
+            .catalog()
+            .get_by_object_id(rev1.object_id())
+            .unwrap();
+        assert!(rec_after.has_tag(arbeit));
+        assert!(!rec_after.has_tag(wichtig));
+    }
 }
