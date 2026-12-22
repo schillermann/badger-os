@@ -7,6 +7,8 @@ Short, binding records of architectural decisions, including the **rejected** al
 
 ## Core Engineering Principles
 
+> Full core principles (`G1`–`G5`) and their traceable derived rules (`R1`–`R16`) are documented in [**PRINCIPLES.md**](PRINCIPLES.md); coding guidelines for avoiding generic decorator towers live in [**AGENTS.md**](../AGENTS.md).
+
 Every design and implementation change in Badger OS is bound by two guiding principles:
 
 1. **Avoid historical baggage wherever possible:** Do not inherit legacy OS protocols, redundant compatibility layers, or prototype/self-test leftovers in live runtime paths. Only bridge legacy formats at explicit external boundaries (e.g., UEFI, FAT32, Git, hardware MMIO specs).

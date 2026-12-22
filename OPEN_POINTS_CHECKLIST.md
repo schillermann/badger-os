@@ -1,5 +1,7 @@
 # Badger OS – Offene Punkte & Architektur-Vision
 
+> **Hinweis:** Die aktiven, nach Abhängigkeiten geordneten Umsetzungs-Checklisten liegen jetzt unter [**docs/plans/README.md**](docs/plans/README.md) (`01`–`05`), abgeleitet aus [**docs/PRINCIPLES.md**](docs/PRINCIPLES.md). Diese Datei dient als ursprüngliche Sammel-Übersicht.
+
 Konsolidierte Checkliste aller noch offenen Aufgaben aus [`DESKTOP_AUDIT_CHECKLIST.md`](DESKTOP_AUDIT_CHECKLIST.md), [`docs/BACKLOG.md`](docs/BACKLOG.md) und [`docs/I18N_PLAN.md`](docs/I18N_PLAN.md) – bereinigt um bereits umgesetzte Bausteine (OS-weite Versionierung in `badger-storage::version`, app-agnostisches `AutoSaveHost`, `SaveChromeHost`, nicht-destruktives Time-Travel `PreviousVersion`, `DeQwertzKeymap` & `Home`/`End`/`Delete`) – plus eine ehrliche Einschätzung, wie ich Badger OS weiterbauen würde, wenn ich komplett freie Hand hätte.
 
 ---

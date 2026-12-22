@@ -42,6 +42,8 @@ Inside the interactive shell (`badger[alice]> `), try:
 
 ## Documentation
 
+* [**Principles & Derived Rules**](docs/PRINCIPLES.md) — Core architectural principles (`G1`–`G5`) and concrete rules (`R1`–`R16`) derived from them.
+* [**Implementation Plans**](docs/plans/README.md) — Dependency-ordered execution plans (`01`–`05`) with actionable checklists for all open milestones.
 * [**Development & Setup Guide**](docs/DEVELOPMENT.md) — Detailed architecture overview, project structure, toolchain setup, QEMU/Raspberry Pi emulation, tests, and GDB debugging.
 * [**Architecture Specification**](docs/ARCHITECTURE.md) — In-depth design principles, memory ownership rules, IPC, and driver isolation model.
 * [**Classic PC Desktop UI & Intent Shell**](docs/DESKTOP_UI.md) — Beginner-friendly, keyboard-first, intent-driven desktop concept with LLM-free probabilistic search.
