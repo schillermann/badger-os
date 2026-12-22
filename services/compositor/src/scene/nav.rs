@@ -123,19 +123,40 @@ pub enum RegionStrip {
 pub struct CommandBarContent<'a> {
     regions: RegionStrip,
     actions: &'a [KeyHint],
+    trailing: Option<KeyHint>,
 }
 
 impl<'a> CommandBarContent<'a> {
     /// Code-free primary constructor.
     #[must_use]
+    pub const fn from_parts(
+        regions: RegionStrip,
+        actions: &'a [KeyHint],
+        trailing: Option<KeyHint>,
+    ) -> Self {
+        Self {
+            regions,
+            actions,
+            trailing,
+        }
+    }
+
+    /// Secondary constructor without a trailing shortcut hint.
+    #[must_use]
     pub const fn new(regions: RegionStrip, actions: &'a [KeyHint]) -> Self {
-        Self { regions, actions }
+        Self::from_parts(regions, actions, None)
     }
 
     /// Secondary constructor for focus-locked Trusted-Path modals (hides region tabs).
     #[must_use]
     pub const fn modal(actions: &'a [KeyHint]) -> Self {
-        Self::new(RegionStrip::Hidden, actions)
+        Self::from_parts(RegionStrip::Hidden, actions, None)
+    }
+
+    /// Returns a copy carrying `trailing` at the end of all contextual shortcut hints.
+    #[must_use]
+    pub const fn with_trailing(self, trailing: Option<KeyHint>) -> Self {
+        Self::from_parts(self.regions, self.actions, trailing)
     }
 
     /// Left-hand region switcher state.
@@ -148,6 +169,13 @@ impl<'a> CommandBarContent<'a> {
     #[must_use]
     pub const fn actions(self) -> &'a [KeyHint] {
         self.actions
+    }
+
+    /// Optional trailing shortcut hint rendered after all contextual [`Self::actions`] (e.g.
+    /// `ALT+? ALL` / `ALT+? ALLE`).
+    #[must_use]
+    pub const fn trailing(self) -> Option<KeyHint> {
+        self.trailing
     }
 }
 
@@ -318,7 +346,7 @@ impl<H: CommandHints> CommandHints for CappedHints<H> {
         let base = self.origin.content();
         let actions = base.actions();
         let limit = self.max_actions.min(actions.len());
-        CommandBarContent::new(base.regions(), &actions[..limit])
+        CommandBarContent::from_parts(base.regions(), &actions[..limit], base.trailing())
     }
 }
 
@@ -408,8 +436,10 @@ impl<H: CommandHints> CommandHints for PowerModalHints<H> {
     }
 }
 
-/// [`CommandHints`] decorator overriding the bottom bar with the `?` shortcut popup dismiss hint
-/// whenever `popup` is open; delegates to `origin` otherwise.
+/// [`CommandHints`] decorator owning the `Alt+?` shortcut reference entry in the bottom bar:
+/// - When `popup` is open: overrides the bar with the modal `ESC / ALT+?` dismiss hint.
+/// - When `popup` is closed: appends the localized `ALT+? ALL` / `ALT+? ALLE` hint at the very
+///   end of all contextual shortcuts whenever the non-modal region strip is visible.
 #[derive(Clone, Copy, Debug)]
 pub struct ShortcutPopupHints<H> {
     origin: H,
@@ -444,7 +474,17 @@ impl<H: CommandHints> CommandHints for ShortcutPopupHints<H> {
         if self.popup.is_open() {
             CommandBarContent::modal(self.strings.shortcut_popup_hints())
         } else {
-            self.origin.content()
+            let base = self.origin.content();
+            let all_hint = self.strings.all_shortcuts_hint();
+            let already_listed = base
+                .actions()
+                .iter()
+                .any(|hint| hint.key() == all_hint.key());
+            if matches!(base.regions(), RegionStrip::Visible(_)) && !already_listed {
+                base.with_trailing(Some(all_hint))
+            } else {
+                base
+            }
         }
     }
 }

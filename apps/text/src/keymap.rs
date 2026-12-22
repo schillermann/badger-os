@@ -33,8 +33,8 @@ pub trait Keymap {
 ///   `Shift+A/D` (`A`/`D`) jump to line start/end, `g`/`G` jump to document start/end,
 ///   `Shift+W/S` (`W`/`S`) shift lines, `e`/`q` expand or shrink selection, `b`/`k`/`h`/`l`
 ///   toggle Markdown format, `-`/`+` semantic zoom, `c`/`x`/`v` clipboard, `u`/`U` undo/redo,
-///   `r` replace, `Esc` back to `Write` at the current cursor position, `n` jump to next
-///   diagnostic.
+///   `r` replace, `f` save document, `Esc` back to `Write` at the current cursor position, `n`
+///   jump to next diagnostic.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DualModeKeymap;
 
@@ -95,6 +95,7 @@ impl Keymap for DualModeKeymap {
                 TextKey::Char('-') => Some(EditorAction::ZoomOut),
                 TextKey::Char('+') | TextKey::Char('=') => Some(EditorAction::ZoomIn),
                 TextKey::Char('n') => Some(EditorAction::JumpToNextDiagnostic),
+                TextKey::Char('f') => Some(EditorAction::Save),
                 TextKey::Char(_) => None,
             },
         }

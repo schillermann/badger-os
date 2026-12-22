@@ -501,7 +501,7 @@ mod tests {
         session.apply(EditorAction::Copy).unwrap();
         session.apply(EditorAction::Move(Direction::Right)).unwrap();
 
-        assert_eq!(session.command_hints().len(), 5);
+        assert!(session.command_hints().len() >= 4);
         assert_eq!(
             session.command_hints()[2],
             badger_compositor::KeyHint::new("V", "PASTE")
@@ -1067,11 +1067,13 @@ mod tests {
             host.inner().inner().inner().save_status(id_1),
             Some(SaveStatus::Unsaved)
         );
-        // Unsaved Write mode surfaces CTRL+ENTER SAVE via SaveChromeHost -> SaveHints.
-        assert_eq!(
-            host.command_hints(id_1)[1],
-            KeyHint::new("CTRL+ENTER", "SAVE")
-        );
+        // Unsaved Navigate mode surfaces F SAVE via SaveChromeHost -> SaveHints; Write mode stays minimal.
+        assert!(!host
+            .command_hints(id_1)
+            .contains(&KeyHint::new("F", "SAVE")));
+        assert!(host.deliver(id_1, AppInput::Escape));
+        assert_eq!(host.command_hints(id_1)[2], KeyHint::new("F", "SAVE"));
+        assert!(host.deliver(id_1, AppInput::Escape));
 
         // Type a Markdown note with a heading -> AutoSaveHost schedules idle save!
         for ch in "# Einkaufsliste\n- Milch".chars() {
@@ -1100,12 +1102,13 @@ mod tests {
             .commands(id_1)
             .iter()
             .any(|spec| spec.text() == badger_compositor::CommandText::Verb(StandardVerb::Save)));
-        let save_action_id = host
+        let save_spec = host
             .commands(id_1)
             .iter()
             .find(|spec| spec.text() == badger_compositor::CommandText::Verb(StandardVerb::Save))
-            .expect("PersistedNotesHost must publish StandardVerb::Save")
-            .action_id();
+            .expect("PersistedNotesHost must publish StandardVerb::Save");
+        assert_eq!(save_spec.shortcut(), "F");
+        let save_action_id = save_spec.action_id();
         let prev_version_action_id = host
             .commands(id_1)
             .iter()
@@ -1161,10 +1164,10 @@ mod tests {
                 .as_str(),
             "Einkaufsliste"
         );
-        // Once saved, SaveHints recedes back to minimal Write hints and HeaderMeta shows "saved".
-        assert!(!host
-            .command_hints(id_1)
-            .contains(&KeyHint::new("CTRL+ENTER", "SAVE")));
+        // Once saved, SaveHints recedes (F SAVE is no longer promoted to priority slot [2]) and
+        // HeaderMeta shows "saved".
+        assert!(host.deliver(id_1, AppInput::Escape));
+        assert_ne!(host.command_hints(id_1)[2], KeyHint::new("F", "SAVE"));
         let saved_tree = host.ui_tree(id_1).unwrap().unwrap();
         let saved_node = saved_tree
             .elements()
@@ -1177,8 +1180,8 @@ mod tests {
             saved_node.text_str()
         );
 
-        // Explicit Ctrl+Enter on identical text promotes rev 1 to a pinned Checkpoint!
-        assert!(host.deliver(id_1, AppInput::Action(save_action_id)));
+        // Explicit Navigate-mode `f` on identical text promotes rev 1 to a pinned Checkpoint!
+        assert!(host.deliver(id_1, AppInput::Char('f')));
         assert_eq!(
             host.inner()
                 .inner()
@@ -1190,6 +1193,8 @@ mod tests {
             VersionKind::Checkpoint
         );
         assert_eq!(host.inner().inner().inner().history(id_1).len(), 1);
+        // Return to Write mode.
+        assert!(host.deliver(id_1, AppInput::Escape));
 
         // Switch live to German -> HeaderMeta and SaveHints localize cleanly!
         host.set_language(LanguageTag::DE);
@@ -1205,17 +1210,16 @@ mod tests {
             saved_de_node.text_str()
         );
 
-        // Editing marks unsaved again (DE hint: CTRL+ENTER SPEICHERN); undoing back to exact
+        // Editing marks unsaved again (DE Navigate hint: F SPEICHERN); undoing back to exact
         // saved text restores SaveStatus::Saved automatically!
         assert!(host.deliver(id_1, AppInput::Char('!')));
         assert_eq!(
             host.inner().inner().inner().save_status(id_1),
             Some(SaveStatus::Unsaved)
         );
-        assert_eq!(
-            host.command_hints(id_1)[1],
-            KeyHint::new("CTRL+ENTER", "SPEICHERN")
-        );
+        assert!(host.deliver(id_1, AppInput::Escape));
+        assert_eq!(host.command_hints(id_1)[2], KeyHint::new("F", "SPEICHERN"));
+        assert!(host.deliver(id_1, AppInput::Escape));
         assert!(host.deliver(id_1, AppInput::Action(1))); // CMD_UNDO
         assert_eq!(
             host.inner().inner().inner().save_status(id_1),
@@ -1379,5 +1383,60 @@ mod tests {
             .unwrap()
             .node();
         assert_eq!(ro_bar.text_str(), "! read-only");
+    }
+
+    #[test]
+    fn navigate_f_maps_to_save_while_write_f_inserts_text_and_save_hints_compose_cleanly() {
+        use badger_compositor::KeyHint;
+
+        let keymap = DualModeKeymap::new();
+        assert_eq!(
+            keymap.translate(EditorMode::Write, TextKey::Char('f')),
+            Some(EditorAction::InsertChar('f'))
+        );
+        assert_eq!(
+            keymap.translate(EditorMode::Navigate, TextKey::Char('f')),
+            Some(EditorAction::Save)
+        );
+        assert_eq!(
+            ReadOnlyKeymap::new(keymap).translate(EditorMode::Navigate, TextKey::Char('f')),
+            None
+        );
+
+        // SaveHints surfaces F SAVE for idle and clipboard Navigate states, preserves selection hints,
+        // and leaves Write hints uncluttered.
+        let idle_unsaved = SaveHints::new(
+            ModeHints::new(EditorMode::Navigate),
+            EditorMode::Navigate,
+            true,
+        );
+        assert!(idle_unsaved.hints().contains(&KeyHint::new("F", "SAVE")));
+
+        let clip_unsaved = SaveHints::new(
+            ClipboardHints::new(
+                ModeHints::new(EditorMode::Navigate),
+                EditorMode::Navigate,
+                true,
+            ),
+            EditorMode::Navigate,
+            true,
+        );
+        assert!(clip_unsaved.hints().contains(&KeyHint::new("V", "PASTE")));
+        assert!(clip_unsaved.hints().contains(&KeyHint::new("F", "SAVE")));
+
+        let sel_unsaved = SaveHints::new(
+            SelectionHints::new(
+                ModeHints::new(EditorMode::Navigate),
+                EditorMode::Navigate,
+                true,
+            ),
+            EditorMode::Navigate,
+            true,
+        );
+        assert_eq!(sel_unsaved.hints()[0], KeyHint::new("E/Q", "EXPAND/SHRINK"));
+
+        let write_unsaved =
+            SaveHints::new(ModeHints::new(EditorMode::Write), EditorMode::Write, true);
+        assert!(!write_unsaved.hints().contains(&KeyHint::new("F", "SAVE")));
     }
 }

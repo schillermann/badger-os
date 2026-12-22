@@ -1457,6 +1457,23 @@ mod tests {
 
         let sheet = NavFocus::NavStatus.shortcut_sheet();
         assert!(!sheet.is_empty());
+        let closed_hints = ShortcutPopupHints::new(
+            NavFocusHints::new(NavFocus::NavStatus),
+            ShortcutPopupState::Closed,
+        );
+        assert_eq!(
+            closed_hints.content().trailing(),
+            Some(KeyHint::new("ALT+?", "ALL"))
+        );
+        let closed_de_hints = ShortcutPopupHints::with_strings(
+            NavFocusHints::with_strings(NavFocus::NavTasks, DesktopStrings::german()),
+            ShortcutPopupState::Closed,
+            DesktopStrings::german(),
+        );
+        assert_eq!(
+            closed_de_hints.content().trailing(),
+            Some(KeyHint::new("ALT+?", "ALLE"))
+        );
         let popup_hints = ShortcutPopupHints::new(
             NavFocusHints::new(NavFocus::NavStatus),
             ShortcutPopupState::open(sheet),
@@ -1465,5 +1482,8 @@ mod tests {
             popup_hints.content().actions(),
             &[KeyHint::new("ESC / ALT+?", "CLOSE")]
         );
+        assert_eq!(popup_hints.content().trailing(), None);
+        let power_hints = PowerModalHints::new(closed_hints, PowerModalState::Open { selected: 0 });
+        assert_eq!(power_hints.content().trailing(), None);
     }
 }

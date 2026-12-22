@@ -12,7 +12,7 @@ use badger_abi::{
 use badger_calc::{BudgetedEvaluator, CalcInlineAnswer, CalcSession, ParsedEvaluator};
 use badger_compositor::{
     AbsentControls, AppCommandSpec, AppHost, AppInput, AutoSaveHost, CardBody, Chrome,
-    ClampedListNav, CommandText, CyclicListNav, DesktopCommand, DesktopCompositor, DesktopControls,
+    ClampedListNav, CyclicListNav, DesktopCommand, DesktopCompositor, DesktopControls,
     DesktopKeyControls, DesktopLayoutMetrics, DesktopScene, DesktopStrings, GateChrome,
     GateControls, GateFocus, GateGeometry, GateKeyControls, GatePointerControls,
     GatePowerMenuControls, GatePowerMenuState, GatePowerOption, HitRegion, InputEvent,
@@ -20,10 +20,9 @@ use badger_compositor::{
     PowerAction, PowerModalControls, PowerModalPointerControls, PowerModalState, RailPeek,
     RailView, RealmGateCommand, RealmGateCompositor, RealmGateScene, RealmGateStatus, Rect,
     ResponsiveSplitLayout, SearchVisibility, SettingsControls, SharedClock, ShortcutPopupControls,
-    ShortcutPopupState, ShortcutSheet, SliceFramebuffer, SplitFocusControls, StandardVerb,
-    StatusPillAction, StatusTelemetry, UiFault, UiFrame, UiGeometry, UiLayout, UiNode, UiTree,
-    UiTreeSource, VerifiedAppHost, VerticalDirection, VerticalStep, VisualPreferences,
-    DEFAULT_RAIL_PEEK_MS,
+    ShortcutPopupState, ShortcutSheet, SliceFramebuffer, SplitFocusControls, StatusPillAction,
+    StatusTelemetry, UiFault, UiFrame, UiGeometry, UiLayout, UiNode, UiTree, UiTreeSource,
+    VerifiedAppHost, VerticalDirection, VerticalStep, VisualPreferences, DEFAULT_RAIL_PEEK_MS,
 };
 use badger_core::{
     Console, FakeMachinePower, IrqLine, Kernel, KernelEvent, KernelIntent, LiveKernel,
@@ -51,10 +50,11 @@ use badger_store::{
 };
 use badger_text::{
     AuditedNoteArchive, ClampedLens, Clipboard, DiagnosticList, DocumentKind, DocumentStoreFault,
-    DualModeKeymap, EditorCommands, EditorSession, Keymap, MaxBytesNoteArchive, ModeHudUi,
-    NoteArchive, NoteSnapshot, NullDiagnostics, PersistedNotesHost, ProseLens, RingDocumentLog,
-    SaveChromeHost, SaveStatus, TextBuffer, TextDocumentHost, TextKey, TextViewportUi,
-    VersionedNoteArchive, ViewState, DEFAULT_NOTE_AUTOSAVE_RETENTION, DEFAULT_VIEWPORT_LINES,
+    DualModeKeymap, EditorAction, EditorCommands, EditorSession, Keymap, MaxBytesNoteArchive,
+    ModeHudUi, NoteArchive, NoteSnapshot, NullDiagnostics, PersistedNotesHost, ProseLens,
+    RingDocumentLog, SaveChromeHost, SaveStatus, TextBuffer, TextDocumentHost, TextKey,
+    TextViewportUi, VersionedNoteArchive, ViewState, DEFAULT_NOTE_AUTOSAVE_RETENTION,
+    DEFAULT_VIEWPORT_LINES,
 };
 use badger_virtio::{
     BlockDevice as VirtioBlockDevice, BlockFault, BoundedBlock, LinearOffsetMap, SectorId,
@@ -2119,6 +2119,9 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<'_, MAX_SLOTS> {
                     }
                 };
                 if let Some(action) = DualModeKeymap::new().translate(session.mode(), text_key) {
+                    if matches!(action, EditorAction::Save) {
+                        return false;
+                    }
                     let before_clip = session.clipboard();
                     let applied = session.apply(action).is_ok();
                     let after_clip = session.clipboard();
@@ -2176,9 +2179,11 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<'_, MAX_SLOTS> {
         let Some(slot) = self.find_slot(task_id) else {
             return &[];
         };
+        let strings = HostUiStrings::for_language(self.settings.get().language());
         match &slot.app {
             LocalApp::Text(session) => session.command_hints(),
-            LocalApp::Calculator(_) | LocalApp::Settings => &[],
+            LocalApp::Calculator(_) => strings.calc_sheet.entries(),
+            LocalApp::Settings => strings.settings_sheet.entries(),
         }
     }
 
@@ -2507,20 +2512,6 @@ impl DesktopSession {
                     }
                 }
                 focused_changed
-            }
-            InputEvent::Key(stroke) if app_focused && stroke.is_ctrl_code(KeyCode::Enter) => {
-                let Some(id) = self.workspace.focused_id() else {
-                    return false;
-                };
-                let Some(save_action_id) = apps
-                    .commands(id)
-                    .iter()
-                    .find(|spec| spec.text() == CommandText::Verb(StandardVerb::Save))
-                    .map(|spec| spec.action_id())
-                else {
-                    return false;
-                };
-                apps.deliver(id, AppInput::Action(save_action_id))
             }
             InputEvent::Key(stroke) if app_focused && stroke.modifiers().is_plain() => {
                 let Some(id) = self.workspace.focused_id() else {
@@ -3787,7 +3778,7 @@ impl PowerSelfTest {
         // Verify live EN <-> DE switching, independent KeyboardLayout, and Text Editor Alt+? popup.
         LanguageSelfTest::new().verify(&mut session, geometry);
 
-        // Verify ADR-002/ADR-004 Text Editor saving (Ctrl+Enter + Intent Search "save") and
+        // Verify ADR-002/ADR-004 Text Editor saving (Navigate `F` + Intent Search "save") and
         // reopening via ContentSearchLookup through the PersistedNotesHost decorator stack.
         SaveNoteSelfTest::new().verify(&mut session, geometry);
 
@@ -4121,7 +4112,7 @@ impl LanguageSelfTest {
 }
 
 /// Scripted boot-time integration test verifying explicit ADR-004 text-editor saving via
-/// `Ctrl+Enter` and Intent Search (`StandardVerb::Save`), `SavedHudUi` header status updates,
+/// Navigate-mode `F` and Intent Search (`StandardVerb::Save`), `SavedHudUi` header status updates,
 /// `SaveHints` progressive disclosure, closing, and reopening saved notes via
 /// `ContentSearchLookup` through the full `VerifiedAppHost(PersistedNotesHost(...))` stack.
 struct SaveNoteSelfTest;
@@ -4166,12 +4157,15 @@ impl SaveNoteSelfTest {
             .and_then(|d| d.workspace.focused_id())
             .expect("note task focused");
         assert_eq!(session.apps.save_status(note_id), Some(SaveStatus::Unsaved));
+        // Switch to Navigate mode -> SaveHints surfaces F SAVE; Esc returns to Write mode.
+        assert!(session.apply(InputEvent::plain(KeyCode::Escape), geometry));
         assert!(session
             .apps
             .command_hints(note_id)
-            .contains(&KeyHint::new("CTRL+ENTER", "SAVE")));
+            .contains(&KeyHint::new("F", "SAVE")));
+        assert!(session.apply(InputEvent::plain(KeyCode::Escape), geometry));
 
-        // 2. Write a titled note -> 3000 ms idle tick auto-saves rev 1 without Ctrl+Enter!
+        // 2. Write a titled note -> 3000 ms idle tick auto-saves rev 1 automatically!
         for ch in "# Einkaufsliste".chars() {
             assert!(session.apply(InputEvent::typed(ch), geometry));
         }
@@ -4204,12 +4198,15 @@ impl SaveNoteSelfTest {
         );
         Self::assert_header_ends_with(&session.apps, note_id, "| saved");
 
-        // 3. Explicit Ctrl+Enter promotes rev 1 to a user-pinned Checkpoint!
-        assert!(session.apply(InputEvent::ctrl_code(KeyCode::Enter), geometry));
+        // 3. Explicit Navigate-mode `f` promotes rev 1 to a user-pinned Checkpoint!
+        assert!(session.apply(InputEvent::plain(KeyCode::Escape), geometry));
+        assert!(session.apply(InputEvent::typed('f'), geometry));
         assert_eq!(
             session.apps.history(note_id).head().map(|v| v.kind()),
             Some(VersionKind::Checkpoint)
         );
+        // Return to Write mode at cursor end before continuing to edit.
+        assert!(session.apply(InputEvent::plain(KeyCode::Escape), geometry));
 
         // 4. Edit and save via Intent Search ("save" -> StandardVerb::Save -> rev 2).
         assert!(session.apply(InputEvent::plain(KeyCode::Enter), geometry));

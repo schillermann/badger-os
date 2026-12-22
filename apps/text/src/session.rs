@@ -553,6 +553,7 @@ impl<L: StructureLens, D: DiagnosticSource, const DOC_CAP: usize, const HIST_CAP
                 }
                 Ok(())
             }
+            EditorAction::Save => Ok(()),
         }
     }
 

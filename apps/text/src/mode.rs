@@ -2,30 +2,44 @@
 
 use badger_compositor::{DefaultLocalized, KeyHint, LanguageEntry, LanguageTag, ShortcutSheet};
 
-const EN_WRITE_COMMAND_HINTS: [KeyHint; 3] = [
+const EN_WRITE_COMMAND_HINTS: [KeyHint; 5] = [
     KeyHint::new("ESC", "NAVIGATE"),
     KeyHint::new("ARROWS", "MOVE"),
-    KeyHint::new("ALT+?", "ALL"),
+    KeyHint::new("HOME/END", "LINE"),
+    KeyHint::new("ENTER", "NEW LINE"),
+    KeyHint::new("BACKSPACE/DEL", "DELETE"),
 ];
 
-const EN_WRITE_UNSAVED_HINTS: [KeyHint; 4] = [
-    KeyHint::new("ESC", "NAVIGATE"),
-    KeyHint::new("CTRL+ENTER", "SAVE"),
-    KeyHint::new("ARROWS", "MOVE"),
-    KeyHint::new("ALT+?", "ALL"),
-];
-
-const EN_NAVIGATE_IDLE_HINTS: [KeyHint; 5] = [
+const EN_NAVIGATE_IDLE_HINTS: [KeyHint; 11] = [
     KeyHint::new("WASD", "MOVE"),
     KeyHint::new("E", "SELECT"),
     KeyHint::new("SHIFT+Q/E A/D G", "JUMP"),
-    KeyHint::new("ALT+?", "ALL"),
     KeyHint::new("ESC", "WRITE"),
+    KeyHint::new("B/K/H/L", "FORMAT"),
+    KeyHint::new("C/X", "COPY/CUT"),
+    KeyHint::new("R", "REPLACE"),
+    KeyHint::new("U/SHIFT+U", "UNDO/REDO"),
+    KeyHint::new("SHIFT+W/S", "LINE"),
+    KeyHint::new("-/+", "ZOOM"),
+    KeyHint::new("F", "SAVE"),
 ];
 
-const EN_WRITE_ALL_SHORTCUTS: [KeyHint; 7] = [
+const EN_NAVIGATE_UNSAVED_HINTS: [KeyHint; 11] = [
+    KeyHint::new("WASD", "MOVE"),
+    KeyHint::new("E", "SELECT"),
+    KeyHint::new("F", "SAVE"),
+    KeyHint::new("SHIFT+Q/E A/D G", "JUMP"),
+    KeyHint::new("ESC", "WRITE"),
+    KeyHint::new("B/K/H/L", "FORMAT"),
+    KeyHint::new("C/X", "COPY/CUT"),
+    KeyHint::new("R", "REPLACE"),
+    KeyHint::new("U/SHIFT+U", "UNDO/REDO"),
+    KeyHint::new("SHIFT+W/S", "LINE"),
+    KeyHint::new("-/+", "ZOOM"),
+];
+
+const EN_WRITE_ALL_SHORTCUTS: [KeyHint; 6] = [
     KeyHint::new("ESC", "NAVIGATE MODE"),
-    KeyHint::new("CTRL+ENTER", "SAVE DOCUMENT"),
     KeyHint::new("ARROWS", "MOVE CURSOR"),
     KeyHint::new("HOME / END", "LINE START / END"),
     KeyHint::new("ENTER", "NEW LINE"),
@@ -46,7 +60,7 @@ const EN_NAVIGATE_PROSE_SHORTCUTS: [KeyHint; 14] = [
     KeyHint::new("R / BACKSPACE", "REPLACE / DELETE"),
     KeyHint::new("U / SHIFT+U", "UNDO / REDO"),
     KeyHint::new("- / +", "SEMANTIC ZOOM"),
-    KeyHint::new("CTRL+ENTER", "SAVE DOCUMENT"),
+    KeyHint::new("F", "SAVE DOCUMENT"),
     KeyHint::new("ESC", "WRITE MODE"),
 ];
 
@@ -62,50 +76,90 @@ const EN_NAVIGATE_CODE_SHORTCUTS: [KeyHint; 13] = [
     KeyHint::new("U / SHIFT+U", "UNDO / REDO"),
     KeyHint::new("- / +", "SEMANTIC ZOOM"),
     KeyHint::new("N", "NEXT DIAGNOSTIC"),
-    KeyHint::new("CTRL+ENTER", "SAVE DOCUMENT"),
+    KeyHint::new("F", "SAVE DOCUMENT"),
     KeyHint::new("ESC", "WRITE MODE"),
 ];
 
-const EN_NAVIGATE_CLIPBOARD_HINTS: [KeyHint; 5] = [
+const EN_NAVIGATE_CLIPBOARD_HINTS: [KeyHint; 12] = [
     KeyHint::new("WASD", "MOVE"),
     KeyHint::new("E", "SELECT"),
     KeyHint::new("V", "PASTE"),
-    KeyHint::new("ALT+?", "ALL"),
     KeyHint::new("ESC", "WRITE"),
+    KeyHint::new("SHIFT+Q/E A/D G", "JUMP"),
+    KeyHint::new("B/K/H/L", "FORMAT"),
+    KeyHint::new("C/X", "COPY/CUT"),
+    KeyHint::new("R", "REPLACE"),
+    KeyHint::new("U/SHIFT+U", "UNDO/REDO"),
+    KeyHint::new("SHIFT+W/S", "LINE"),
+    KeyHint::new("-/+", "ZOOM"),
+    KeyHint::new("F", "SAVE"),
 ];
 
-const EN_NAVIGATE_SELECTION_HINTS: [KeyHint; 5] = [
+const EN_NAVIGATE_CLIPBOARD_UNSAVED_HINTS: [KeyHint; 12] = [
+    KeyHint::new("WASD", "MOVE"),
+    KeyHint::new("E", "SELECT"),
+    KeyHint::new("V", "PASTE"),
+    KeyHint::new("F", "SAVE"),
+    KeyHint::new("ESC", "WRITE"),
+    KeyHint::new("SHIFT+Q/E A/D G", "JUMP"),
+    KeyHint::new("B/K/H/L", "FORMAT"),
+    KeyHint::new("C/X", "COPY/CUT"),
+    KeyHint::new("R", "REPLACE"),
+    KeyHint::new("U/SHIFT+U", "UNDO/REDO"),
+    KeyHint::new("SHIFT+W/S", "LINE"),
+    KeyHint::new("-/+", "ZOOM"),
+];
+
+const EN_NAVIGATE_SELECTION_HINTS: [KeyHint; 9] = [
     KeyHint::new("E/Q", "EXPAND/SHRINK"),
     KeyHint::new("B/K/H/L", "BOLD/ITALIC/HEAD/LIST"),
     KeyHint::new("C/X/V", "COPY/CUT/PASTE"),
     KeyHint::new("R", "REPLACE"),
     KeyHint::new("ESC", "WRITE"),
+    KeyHint::new("SHIFT+W/S", "LINE"),
+    KeyHint::new("U/SHIFT+U", "UNDO/REDO"),
+    KeyHint::new("-/+", "ZOOM"),
+    KeyHint::new("F", "SAVE"),
 ];
 
-const DE_WRITE_COMMAND_HINTS: [KeyHint; 3] = [
+const DE_WRITE_COMMAND_HINTS: [KeyHint; 5] = [
     KeyHint::new("ESC", "NAVIGIEREN"),
     KeyHint::new("PFEILE", "BEWEGEN"),
-    KeyHint::new("ALT+?", "ALLE"),
+    KeyHint::new("POS1/ENDE", "ZEILE"),
+    KeyHint::new("ENTER", "NEUE ZEILE"),
+    KeyHint::new("BACKSPACE/ENTF", "LÖSCHEN"),
 ];
 
-const DE_WRITE_UNSAVED_HINTS: [KeyHint; 4] = [
-    KeyHint::new("ESC", "NAVIGIEREN"),
-    KeyHint::new("CTRL+ENTER", "SPEICHERN"),
-    KeyHint::new("PFEILE", "BEWEGEN"),
-    KeyHint::new("ALT+?", "ALLE"),
-];
-
-const DE_NAVIGATE_IDLE_HINTS: [KeyHint; 5] = [
+const DE_NAVIGATE_IDLE_HINTS: [KeyHint; 11] = [
     KeyHint::new("WASD", "BEWEGEN"),
     KeyHint::new("E", "MARKIEREN"),
     KeyHint::new("SHIFT+Q/E A/D G", "SPRINGEN"),
-    KeyHint::new("ALT+?", "ALLE"),
     KeyHint::new("ESC", "SCHREIBEN"),
+    KeyHint::new("B/K/H/L", "FORMAT"),
+    KeyHint::new("C/X", "KOP./AUSSCHN."),
+    KeyHint::new("R", "ERSETZEN"),
+    KeyHint::new("U/SHIFT+U", "RÜCKG./WIEDERH."),
+    KeyHint::new("SHIFT+W/S", "ZEILE"),
+    KeyHint::new("-/+", "ZOOM"),
+    KeyHint::new("F", "SPEICHERN"),
 ];
 
-const DE_WRITE_ALL_SHORTCUTS: [KeyHint; 7] = [
+const DE_NAVIGATE_UNSAVED_HINTS: [KeyHint; 11] = [
+    KeyHint::new("WASD", "BEWEGEN"),
+    KeyHint::new("E", "MARKIEREN"),
+    KeyHint::new("F", "SPEICHERN"),
+    KeyHint::new("SHIFT+Q/E A/D G", "SPRINGEN"),
+    KeyHint::new("ESC", "SCHREIBEN"),
+    KeyHint::new("B/K/H/L", "FORMAT"),
+    KeyHint::new("C/X", "KOP./AUSSCHN."),
+    KeyHint::new("R", "ERSETZEN"),
+    KeyHint::new("U/SHIFT+U", "RÜCKG./WIEDERH."),
+    KeyHint::new("SHIFT+W/S", "ZEILE"),
+    KeyHint::new("-/+", "ZOOM"),
+];
+
+const DE_WRITE_ALL_SHORTCUTS: [KeyHint; 6] = [
     KeyHint::new("ESC", "NAVIGATIONSMODUS"),
-    KeyHint::new("CTRL+ENTER", "DOKUMENT SPEICHERN"),
     KeyHint::new("PFEILE", "CURSOR BEWEGEN"),
     KeyHint::new("POS1 / ENDE", "ZEILENANFANG / -ENDE"),
     KeyHint::new("ENTER", "NEUE ZEILE"),
@@ -126,7 +180,7 @@ const DE_NAVIGATE_PROSE_SHORTCUTS: [KeyHint; 14] = [
     KeyHint::new("R / BACKSPACE", "ERSETZEN / LÖSCHEN"),
     KeyHint::new("U / SHIFT+U", "RÜCKGÄNGIG / WIEDERHERST."),
     KeyHint::new("- / +", "SEMANTISCHER ZOOM"),
-    KeyHint::new("CTRL+ENTER", "DOKUMENT SPEICHERN"),
+    KeyHint::new("F", "DOKUMENT SPEICHERN"),
     KeyHint::new("ESC", "SCHREIBMODUS"),
 ];
 
@@ -142,32 +196,59 @@ const DE_NAVIGATE_CODE_SHORTCUTS: [KeyHint; 13] = [
     KeyHint::new("U / SHIFT+U", "RÜCKGÄNGIG / WIEDERHERST."),
     KeyHint::new("- / +", "SEMANTISCHER ZOOM"),
     KeyHint::new("N", "NÄCHSTE DIAGNOSE"),
-    KeyHint::new("CTRL+ENTER", "DOKUMENT SPEICHERN"),
+    KeyHint::new("F", "DOKUMENT SPEICHERN"),
     KeyHint::new("ESC", "SCHREIBMODUS"),
 ];
 
-const DE_NAVIGATE_CLIPBOARD_HINTS: [KeyHint; 5] = [
+const DE_NAVIGATE_CLIPBOARD_HINTS: [KeyHint; 12] = [
     KeyHint::new("WASD", "BEWEGEN"),
     KeyHint::new("E", "MARKIEREN"),
     KeyHint::new("V", "EINFÜGEN"),
-    KeyHint::new("ALT+?", "ALLE"),
     KeyHint::new("ESC", "SCHREIBEN"),
+    KeyHint::new("SHIFT+Q/E A/D G", "SPRINGEN"),
+    KeyHint::new("B/K/H/L", "FORMAT"),
+    KeyHint::new("C/X", "KOP./AUSSCHN."),
+    KeyHint::new("R", "ERSETZEN"),
+    KeyHint::new("U/SHIFT+U", "RÜCKG./WIEDERH."),
+    KeyHint::new("SHIFT+W/S", "ZEILE"),
+    KeyHint::new("-/+", "ZOOM"),
+    KeyHint::new("F", "SPEICHERN"),
 ];
 
-const DE_NAVIGATE_SELECTION_HINTS: [KeyHint; 5] = [
+const DE_NAVIGATE_CLIPBOARD_UNSAVED_HINTS: [KeyHint; 12] = [
+    KeyHint::new("WASD", "BEWEGEN"),
+    KeyHint::new("E", "MARKIEREN"),
+    KeyHint::new("V", "EINFÜGEN"),
+    KeyHint::new("F", "SPEICHERN"),
+    KeyHint::new("ESC", "SCHREIBEN"),
+    KeyHint::new("SHIFT+Q/E A/D G", "SPRINGEN"),
+    KeyHint::new("B/K/H/L", "FORMAT"),
+    KeyHint::new("C/X", "KOP./AUSSCHN."),
+    KeyHint::new("R", "ERSETZEN"),
+    KeyHint::new("U/SHIFT+U", "RÜCKG./WIEDERH."),
+    KeyHint::new("SHIFT+W/S", "ZEILE"),
+    KeyHint::new("-/+", "ZOOM"),
+];
+
+const DE_NAVIGATE_SELECTION_HINTS: [KeyHint; 9] = [
     KeyHint::new("E/Q", "GRÖSSER/KLEINER"),
     KeyHint::new("B/K/H/L", "FETT/KURSIV/TITEL/LISTE"),
     KeyHint::new("C/X/V", "KOP./AUSSCHN./EINF."),
     KeyHint::new("R", "ERSETZEN"),
     KeyHint::new("ESC", "SCHREIBEN"),
+    KeyHint::new("SHIFT+W/S", "ZEILE"),
+    KeyHint::new("U/SHIFT+U", "RÜCKG./WIEDERH."),
+    KeyHint::new("-/+", "ZOOM"),
+    KeyHint::new("F", "SPEICHERN"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct EditorCatalog {
     write_hints: &'static [KeyHint],
-    write_unsaved_hints: &'static [KeyHint],
     navigate_idle_hints: &'static [KeyHint],
+    navigate_unsaved_hints: &'static [KeyHint],
     navigate_clipboard_hints: &'static [KeyHint],
+    navigate_clipboard_unsaved_hints: &'static [KeyHint],
     navigate_selection_hints: &'static [KeyHint],
     write_sheet: ShortcutSheet,
     navigate_prose_sheet: ShortcutSheet,
@@ -192,9 +273,10 @@ struct EditorCatalog {
 
 const EN_CATALOG: EditorCatalog = EditorCatalog {
     write_hints: &EN_WRITE_COMMAND_HINTS,
-    write_unsaved_hints: &EN_WRITE_UNSAVED_HINTS,
     navigate_idle_hints: &EN_NAVIGATE_IDLE_HINTS,
+    navigate_unsaved_hints: &EN_NAVIGATE_UNSAVED_HINTS,
     navigate_clipboard_hints: &EN_NAVIGATE_CLIPBOARD_HINTS,
+    navigate_clipboard_unsaved_hints: &EN_NAVIGATE_CLIPBOARD_UNSAVED_HINTS,
     navigate_selection_hints: &EN_NAVIGATE_SELECTION_HINTS,
     write_sheet: ShortcutSheet::new("TEXT · WRITE", &EN_WRITE_ALL_SHORTCUTS),
     navigate_prose_sheet: ShortcutSheet::new("TEXT · NAVI", &EN_NAVIGATE_PROSE_SHORTCUTS),
@@ -219,9 +301,10 @@ const EN_CATALOG: EditorCatalog = EditorCatalog {
 
 const DE_CATALOG: EditorCatalog = EditorCatalog {
     write_hints: &DE_WRITE_COMMAND_HINTS,
-    write_unsaved_hints: &DE_WRITE_UNSAVED_HINTS,
     navigate_idle_hints: &DE_NAVIGATE_IDLE_HINTS,
+    navigate_unsaved_hints: &DE_NAVIGATE_UNSAVED_HINTS,
     navigate_clipboard_hints: &DE_NAVIGATE_CLIPBOARD_HINTS,
+    navigate_clipboard_unsaved_hints: &DE_NAVIGATE_CLIPBOARD_UNSAVED_HINTS,
     navigate_selection_hints: &DE_NAVIGATE_SELECTION_HINTS,
     write_sheet: ShortcutSheet::new("TEXT · SCHREIBEN", &DE_WRITE_ALL_SHORTCUTS),
     navigate_prose_sheet: ShortcutSheet::new("TEXT · NAVI", &DE_NAVIGATE_PROSE_SHORTCUTS),
@@ -574,8 +657,9 @@ impl EditorHints for StaticHints {
     }
 }
 
-/// [`EditorHints`] decorator surfacing `CTRL+ENTER SAVE` / `CTRL+ENTER SPEICHERN` in `Write` mode
-/// whenever the document has unsaved edits, otherwise delegating cleanly to `origin`.
+/// [`EditorHints`] decorator surfacing `F SAVE` / `F SPEICHERN` in `Navigate` mode whenever the
+/// document has unsaved edits (while preserving active selection hints), otherwise delegating
+/// cleanly to `origin`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SaveHints<H> {
     origin: H,
@@ -610,10 +694,16 @@ impl<H> SaveHints<H> {
 
 impl<H: EditorHints> EditorHints for SaveHints<H> {
     fn hints(&self) -> &'static [KeyHint] {
-        if self.mode == EditorMode::Write && self.unsaved {
-            self.strings.catalog.write_unsaved_hints
+        let base = self.origin.hints();
+        if self.mode != EditorMode::Navigate || !self.unsaved {
+            return base;
+        }
+        if base == self.strings.catalog.navigate_selection_hints {
+            base
+        } else if base == self.strings.catalog.navigate_clipboard_hints {
+            self.strings.catalog.navigate_clipboard_unsaved_hints
         } else {
-            self.origin.hints()
+            self.strings.catalog.navigate_unsaved_hints
         }
     }
 }
@@ -788,4 +878,6 @@ pub enum EditorAction {
     ZoomIn,
     /// Jump selection directly to the next diagnostic (code error or spelling issue).
     JumpToNextDiagnostic,
+    /// Request an explicit checkpoint save from the hosting persistence layer (`F` in Navigate mode).
+    Save,
 }

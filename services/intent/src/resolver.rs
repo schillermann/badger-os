@@ -1903,7 +1903,7 @@ mod tests {
         const COMMANDS: [AppCommandSpec; 4] = [
             AppCommandSpec::verb(1, StandardVerb::Undo, "U"),
             AppCommandSpec::verb(17, StandardVerb::Bold, "B"),
-            AppCommandSpec::verb(22, StandardVerb::Save, "CTRL+ENTER"),
+            AppCommandSpec::verb(22, StandardVerb::Save, "F"),
             AppCommandSpec::verb(23, StandardVerb::PreviousVersion, ""),
         ];
 
@@ -1937,7 +1937,7 @@ mod tests {
         let de_save = de_lookup.resolve("speichern");
         let save_top = de_save.top().expect("german save match");
         assert_eq!(save_top.label_text().as_str(), "Speichern");
-        assert_eq!(save_top.shortcut_badge(), Some("CTRL+ENTER"));
+        assert_eq!(save_top.shortcut_badge(), Some("F"));
 
         let de_prev = de_lookup.resolve("vorherige version");
         assert_eq!(
@@ -1961,7 +1961,7 @@ mod tests {
         assert_eq!(en_bold.top().unwrap().label_text().as_str(), "Bold");
         let en_save = en_lookup.resolve("save");
         assert_eq!(en_save.top().unwrap().label_text().as_str(), "Save");
-        assert_eq!(en_save.top().unwrap().shortcut_badge(), Some("CTRL+ENTER"));
+        assert_eq!(en_save.top().unwrap().shortcut_badge(), Some("F"));
         let en_prev = en_lookup.resolve("previous version");
         assert_eq!(
             en_prev

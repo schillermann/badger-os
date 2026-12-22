@@ -5,28 +5,57 @@
 //!   `Alt+A App`, `Alt+R Rail`), composed from [`PaddedElement`] + [`ShortcutLabel`] and decorated
 //!   by [`ActiveChip`] (`accent_soft` fill + `2px` bottom `accent` underline) when active.
 //! - Center divider: crisp `1px` vertical [`HairlineDivider`] in `theme.text_muted`.
-//! - Right side: progressive-disclosure contextual [`KeyHint`]s (capped at 5 via [`CappedHints`])
-//!   rendered with blue (`theme.accent`) borderless key legends plus neutral action labels.
+//! - Right side: priority-ordered contextual [`KeyHint`]s fitted dynamically to the remaining
+//!   horizontal width via [`HintFitBudget`], followed by any trailing hint (e.g. `ALT+? ALL` /
+//!   `ALT+? ALLE`) rendered with blue (`theme.accent`) borderless key legends plus neutral action
+//!   labels.
 //! - Focus-locked Trusted-Path modals hide the region tabs via [`PowerModalHints`].
 
 use crate::font::Font;
 use crate::scene::{
-    AppScopedHints, CappedHints, CommandHints, DesktopLayoutMetrics, DesktopScene, KeyHint,
-    NavFocusHints, PowerModalHints, RegionStrip, RegionTab, SearchOpenHints, ShortcutPopupHints,
+    AppScopedHints, CommandHints, DesktopLayoutMetrics, DesktopScene, KeyHint, NavFocusHints,
+    PowerModalHints, RegionStrip, RegionTab, SearchOpenHints, ShortcutPopupHints,
 };
 use crate::surface::{ClippedFramebuffer, Color, Framebuffer, Rect};
 use crate::theme::DesktopTheme;
 
 use super::RenderLayer;
 
-/// Progressive-disclosure limit for contextual action hints in the bottom bar.
-const MAX_CONTEXT_HINTS: usize = 5;
+const BAR_PAD_X: u32 = 10;
 const KEY_TO_LABEL_GAP: u32 = 5;
 const CHIP_PAD_X: u32 = 7;
 const CHIP_GAP: u32 = 4;
 const ACTION_GAP: u32 = 14;
 const DIVIDER_MARGIN: u32 = 10;
 const DIVIDER_HEIGHT: u32 = 14;
+
+/// Immutable horizontal space budget determining how many contextual [`KeyHint`]s fit inside
+/// the remaining command-bar width while preserving room for any trailing hint (e.g. `ALT+?`).
+#[derive(Clone, Copy, Debug)]
+struct HintFitBudget {
+    right_edge: u32,
+    trailing_reserve: u32,
+}
+
+impl HintFitBudget {
+    const fn new(bar: Rect, trailing_width: Option<u32>) -> Self {
+        let right_edge = bar.right().saturating_sub(BAR_PAD_X);
+        let trailing_reserve = match trailing_width {
+            Some(width) => ACTION_GAP.saturating_add(width),
+            None => 0,
+        };
+        Self {
+            right_edge,
+            trailing_reserve,
+        }
+    }
+
+    const fn fits(&self, x: u32, hint_width: u32) -> bool {
+        x.saturating_add(hint_width)
+            .saturating_add(self.trailing_reserve)
+            <= self.right_edge
+    }
+}
 
 /// Minimal polymorphic contract for immutable elements placed horizontally inside the command bar.
 trait BarElement {
@@ -256,17 +285,14 @@ impl<L: RenderLayer> RenderLayer for CommandBarLayer<L> {
         let strings = chrome.strings();
         let hints = PowerModalHints::with_strings(
             ShortcutPopupHints::with_strings(
-                CappedHints::new(
-                    SearchOpenHints::with_strings(
-                        AppScopedHints::new(
-                            NavFocusHints::with_strings(chrome.nav_focus(), strings),
-                            chrome.nav_focus(),
-                            chrome.app_hints(),
-                        ),
-                        scene.intent().visibility(),
-                        strings,
+                SearchOpenHints::with_strings(
+                    AppScopedHints::new(
+                        NavFocusHints::with_strings(chrome.nav_focus(), strings),
+                        chrome.nav_focus(),
+                        chrome.app_hints(),
                     ),
-                    MAX_CONTEXT_HINTS,
+                    scene.intent().visibility(),
+                    strings,
                 ),
                 chrome.shortcut_popup(),
                 strings,
@@ -277,7 +303,7 @@ impl<L: RenderLayer> RenderLayer for CommandBarLayer<L> {
         let content = hints.content();
 
         let font = theme.chrome_font();
-        let mut cursor = BarCursor::new(bar.x().saturating_add(10), bar);
+        let mut cursor = BarCursor::new(bar.x().saturating_add(BAR_PAD_X), bar);
         if let RegionStrip::Visible(active_tab) = content.regions() {
             for tab in RegionTab::ALL {
                 let tab_hint = tab.hint_in(strings);
@@ -304,7 +330,7 @@ impl<L: RenderLayer> RenderLayer for CommandBarLayer<L> {
                     )
                 };
             }
-            if !content.actions().is_empty() {
+            if !content.actions().is_empty() || content.trailing().is_some() {
                 cursor = cursor
                     .shifted(DIVIDER_MARGIN.saturating_sub(CHIP_GAP))
                     .place(
@@ -315,12 +341,19 @@ impl<L: RenderLayer> RenderLayer for CommandBarLayer<L> {
             }
         }
 
+        let trailing_label = content
+            .trailing()
+            .map(|hint| ShortcutLabel::new(hint, theme.accent, theme.text_soft, font));
+        let budget = HintFitBudget::new(bar, trailing_label.as_ref().map(BarElement::width));
         for &hint in content.actions() {
-            cursor = cursor.place(
-                &mut clipped,
-                ShortcutLabel::new(hint, theme.accent, theme.text_soft, font),
-                ACTION_GAP,
-            );
+            let label = ShortcutLabel::new(hint, theme.accent, theme.text_soft, font);
+            if !budget.fits(cursor.x(), label.width()) {
+                break;
+            }
+            cursor = cursor.place(&mut clipped, label, ACTION_GAP);
+        }
+        if let Some(trailing) = trailing_label {
+            let _ = cursor.place(&mut clipped, trailing, ACTION_GAP);
         }
     }
 }
@@ -390,5 +423,55 @@ mod tests {
         let (_, modal_accent_count) =
             accent_xs_on_bottom_row(NavFocus::Typing, PowerModalState::Open { selected: 0 });
         assert_eq!(modal_accent_count, 0);
+    }
+
+    #[test]
+    fn hint_fit_budget_fills_available_width_while_reserving_trailing_alt_help() {
+        let wide_bar = Rect::new(0, 0, 1280, 28);
+        let narrow_bar = Rect::new(0, 0, 640, 28);
+        let theme = DesktopTheme::calm_light();
+        let font = theme.chrome_font();
+        let trailing = ShortcutLabel::new(
+            KeyHint::new("ALT+?", "ALL"),
+            theme.accent,
+            theme.text_soft,
+            font,
+        );
+        let sample_hints = [
+            KeyHint::new("WASD", "MOVE"),
+            KeyHint::new("E", "SELECT"),
+            KeyHint::new("F", "SAVE"),
+            KeyHint::new("SHIFT+Q/E A/D G", "JUMP"),
+            KeyHint::new("ESC", "WRITE"),
+            KeyHint::new("B/K/H/L", "FORMAT"),
+            KeyHint::new("C/X", "COPY/CUT"),
+            KeyHint::new("R", "REPLACE"),
+            KeyHint::new("U/SHIFT+U", "UNDO/REDO"),
+        ];
+
+        let count_fitted = |bar: Rect, start_x: u32| -> (usize, u32) {
+            let budget = HintFitBudget::new(bar, Some(trailing.width()));
+            let mut x = start_x;
+            let mut fitted = 0;
+            for hint in sample_hints {
+                let w = ShortcutLabel::new(hint, theme.accent, theme.text_soft, font).width();
+                if !budget.fits(x, w) {
+                    break;
+                }
+                x += w + ACTION_GAP;
+                fitted += 1;
+            }
+            (fitted, x + trailing.width())
+        };
+
+        let (wide_count, wide_end) = count_fitted(wide_bar, 410);
+        let (narrow_count, narrow_end) = count_fitted(narrow_bar, 410);
+        assert!(
+            wide_count > 5,
+            "wide bar should show >5 hints, got {wide_count}"
+        );
+        assert!(narrow_count < wide_count);
+        assert!(wide_end <= wide_bar.right() - BAR_PAD_X);
+        assert!(narrow_end <= narrow_bar.right() - BAR_PAD_X);
     }
 }

@@ -18,6 +18,7 @@ struct DesktopHintCatalog {
     rail_hints: &'static [KeyHint],
     power_modal_hints: &'static [KeyHint],
     shortcut_popup_hints: &'static [KeyHint],
+    all_shortcuts_hint: KeyHint,
     typing_sheet: ShortcutSheet,
     status_sheet: ShortcutSheet,
     search_sheet: ShortcutSheet,
@@ -36,32 +37,44 @@ struct OverlayText {
     shortcuts_footer: &'static str,
 }
 
-const EN_TYPING_HINTS: [KeyHint; 3] = [
+const EN_TYPING_HINTS: [KeyHint; 8] = [
     KeyHint::new("ALT+T", "SPLIT"),
     KeyHint::new("ALT+F", "FULL"),
     KeyHint::new("ALT+Q", "CLOSE"),
+    KeyHint::new("ALT+1-9", "JUMP"),
+    KeyHint::new("ALT+H", "THEME"),
+    KeyHint::new("ALT++", "TEXT"),
+    KeyHint::new("ALT+P", "POWER"),
+    KeyHint::new("CTRL+WASD", "RESIZE"),
 ];
-const EN_STATUS_HINTS: [KeyHint; 5] = [
+const EN_STATUS_HINTS: [KeyHint; 6] = [
     KeyHint::new("A/D", "PICK"),
     KeyHint::new("ENTER", "OPEN"),
     KeyHint::new("H", "THEME"),
     KeyHint::new("+", "TEXT"),
     KeyHint::new("P", "POWER"),
+    KeyHint::new("ESC", "APP"),
 ];
-const EN_SEARCH_HINTS: [KeyHint; 3] = [
+const EN_SEARCH_HINTS: [KeyHint; 4] = [
     KeyHint::new("W/S", "PICK"),
     KeyHint::new("ENTER", "RUN"),
     KeyHint::new("ESC", "CLOSE"),
+    KeyHint::new("TYPE", "FILTER"),
 ];
-const EN_APP_NAV_HINTS: [KeyHint; 3] = [
+const EN_APP_NAV_HINTS: [KeyHint; 5] = [
     KeyHint::new("F", "FULL"),
     KeyHint::new("T", "SPLIT"),
     KeyHint::new("Q", "CLOSE"),
+    KeyHint::new("CTRL+WASD", "RESIZE"),
+    KeyHint::new("ESC", "APP"),
 ];
-const EN_RAIL_HINTS: [KeyHint; 3] = [
+const EN_RAIL_HINTS: [KeyHint; 6] = [
     KeyHint::new("W/S", "PREVIEW"),
     KeyHint::new("ENTER", "FOCUS"),
     KeyHint::new("Q", "CLOSE"),
+    KeyHint::new("1-9", "JUMP"),
+    KeyHint::new("TAB", "APP"),
+    KeyHint::new("ESC", "CANCEL"),
 ];
 const EN_POWER_MODAL_HINTS: [KeyHint; 3] = [
     KeyHint::new("W/S", "PICK"),
@@ -116,6 +129,7 @@ const EN_HINTS: DesktopHintCatalog = DesktopHintCatalog {
     rail_hints: &EN_RAIL_HINTS,
     power_modal_hints: &EN_POWER_MODAL_HINTS,
     shortcut_popup_hints: &EN_SHORTCUT_POPUP_HINTS,
+    all_shortcuts_hint: KeyHint::new("ALT+?", "ALL"),
     typing_sheet: ShortcutSheet::new("DESKTOP", &EN_TYPING_SHEET),
     status_sheet: ShortcutSheet::new("STATUS PILL", &EN_STATUS_SHEET),
     search_sheet: ShortcutSheet::new("INTENT SEARCH", &EN_SEARCH_SHEET),
@@ -132,32 +146,44 @@ const EN_OVERLAY: OverlayText = OverlayText {
     shortcuts_footer: "[ESC / ALT+?] CLOSE",
 };
 
-const DE_TYPING_HINTS: [KeyHint; 3] = [
+const DE_TYPING_HINTS: [KeyHint; 8] = [
     KeyHint::new("ALT+T", "TEILEN"),
     KeyHint::new("ALT+F", "VOLLBILD"),
     KeyHint::new("ALT+Q", "SCHLIESSEN"),
+    KeyHint::new("ALT+1-9", "SPRINGEN"),
+    KeyHint::new("ALT+H", "DESIGN"),
+    KeyHint::new("ALT++", "TEXT"),
+    KeyHint::new("ALT+P", "ENERGIE"),
+    KeyHint::new("CTRL+WASD", "GRÖSSE"),
 ];
-const DE_STATUS_HINTS: [KeyHint; 5] = [
+const DE_STATUS_HINTS: [KeyHint; 6] = [
     KeyHint::new("A/D", "WÄHLEN"),
     KeyHint::new("ENTER", "ÖFFNEN"),
     KeyHint::new("H", "DESIGN"),
     KeyHint::new("+", "TEXT"),
     KeyHint::new("P", "ENERGIE"),
+    KeyHint::new("ESC", "APP"),
 ];
-const DE_SEARCH_HINTS: [KeyHint; 3] = [
+const DE_SEARCH_HINTS: [KeyHint; 4] = [
     KeyHint::new("W/S", "WÄHLEN"),
     KeyHint::new("ENTER", "STARTEN"),
     KeyHint::new("ESC", "SCHLIESSEN"),
+    KeyHint::new("TIPPEN", "FILTERN"),
 ];
-const DE_APP_NAV_HINTS: [KeyHint; 3] = [
+const DE_APP_NAV_HINTS: [KeyHint; 5] = [
     KeyHint::new("F", "VOLLBILD"),
     KeyHint::new("T", "TEILEN"),
     KeyHint::new("Q", "SCHLIESSEN"),
+    KeyHint::new("CTRL+WASD", "GRÖSSE"),
+    KeyHint::new("ESC", "APP"),
 ];
-const DE_RAIL_HINTS: [KeyHint; 3] = [
+const DE_RAIL_HINTS: [KeyHint; 6] = [
     KeyHint::new("W/S", "VORSCHAU"),
     KeyHint::new("ENTER", "FOKUS"),
     KeyHint::new("Q", "SCHLIESSEN"),
+    KeyHint::new("1-9", "SPRINGEN"),
+    KeyHint::new("TAB", "APP"),
+    KeyHint::new("ESC", "ABBRUCH"),
 ];
 const DE_POWER_MODAL_HINTS: [KeyHint; 3] = [
     KeyHint::new("W/S", "WÄHLEN"),
@@ -212,6 +238,7 @@ const DE_HINTS: DesktopHintCatalog = DesktopHintCatalog {
     rail_hints: &DE_RAIL_HINTS,
     power_modal_hints: &DE_POWER_MODAL_HINTS,
     shortcut_popup_hints: &DE_SHORTCUT_POPUP_HINTS,
+    all_shortcuts_hint: KeyHint::new("ALT+?", "ALLE"),
     typing_sheet: ShortcutSheet::new("DESKTOP", &DE_TYPING_SHEET),
     status_sheet: ShortcutSheet::new("STATUSLEISTE", &DE_STATUS_SHEET),
     search_sheet: ShortcutSheet::new("INTENT-SUCHE", &DE_SEARCH_SHEET),
@@ -325,6 +352,12 @@ impl DesktopStrings {
     #[must_use]
     pub const fn shortcut_popup_hints(self) -> &'static [KeyHint] {
         self.hints.shortcut_popup_hints
+    }
+
+    /// Localized trailing command-bar hint advertising the `Alt+?` shortcut reference popup.
+    #[must_use]
+    pub const fn all_shortcuts_hint(self) -> KeyHint {
+        self.hints.all_shortcuts_hint
     }
 
     /// Localized [`ShortcutSheet`] for a desktop [`NavFocus`] region.

@@ -813,8 +813,7 @@ mod tests {
 
     #[test]
     fn auto_save_host_debounces_idle_saves_cancels_on_explicit_save_and_flushes_on_despawn() {
-        const SAVE_CMDS: [AppCommandSpec; 1] =
-            [AppCommandSpec::verb(42, StandardVerb::Save, "CTRL+ENTER")];
+        const SAVE_CMDS: [AppCommandSpec; 1] = [AppCommandSpec::verb(42, StandardVerb::Save, "F")];
 
         struct SaveableFakeHost {
             auto_saves: u32,

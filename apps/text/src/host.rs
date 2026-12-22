@@ -22,7 +22,9 @@ use crate::buffer::{TextBuffer, DEFAULT_DOC_BYTES, DEFAULT_HISTORY_CAP};
 use crate::commands::EditorCommands;
 use crate::diagnostics::NullDiagnostics;
 use crate::keymap::{DualModeKeymap, Keymap, TextKey};
-use crate::mode::{DocumentKind, EditorHints, EditorMode, EditorStrings, SaveHints, StaticHints};
+use crate::mode::{
+    DocumentKind, EditorAction, EditorHints, EditorMode, EditorStrings, SaveHints, StaticHints,
+};
 use crate::session::EditorSession;
 use crate::storage::{DocumentStoreFault, NoteArchive, NoteTarget, SaveStatus};
 use crate::structure::{ClampedLens, ProseLens};
@@ -457,15 +459,20 @@ impl<H: TextDocumentHost, A: NoteArchive, C: HostClock, const SLOTS: usize> AppH
     }
 
     fn deliver(&mut self, task_id: TaskId, input: AppInput) -> bool {
-        if input == AppInput::Action(EditorCommands::SAVE_ACTION_ID)
-            && self.origin.note_snapshot(task_id).is_some()
-        {
-            return self.save_bound_note(task_id, VersionKind::Checkpoint, self.clock.now_ms());
-        }
-        if input == AppInput::Action(EditorCommands::PREVIOUS_VERSION_ACTION_ID)
-            && self.origin.note_snapshot(task_id).is_some()
-        {
-            return self.restore_previous_bound_note(task_id, self.clock.now_ms());
+        if let Some(snap) = self.origin.note_snapshot(task_id) {
+            let is_save = input == AppInput::Action(EditorCommands::SAVE_ACTION_ID)
+                || matches!(
+                    input,
+                    AppInput::Char(ch)
+                        if DualModeKeymap::new().translate(snap.mode(), TextKey::Char(ch))
+                            == Some(EditorAction::Save)
+                );
+            if is_save {
+                return self.save_bound_note(task_id, VersionKind::Checkpoint, self.clock.now_ms());
+            }
+            if input == AppInput::Action(EditorCommands::PREVIOUS_VERSION_ACTION_ID) {
+                return self.restore_previous_bound_note(task_id, self.clock.now_ms());
+            }
         }
         let changed = self.origin.deliver(task_id, input);
         if changed {
@@ -705,7 +712,9 @@ impl<const SLOTS: usize, const DOC_CAP: usize> AppHost for FakeTextHost<SLOTS, D
         };
         DualModeKeymap::new()
             .translate(session.mode(), key)
-            .is_some_and(|action| session.apply(action).is_ok())
+            .is_some_and(|action| {
+                !matches!(action, EditorAction::Save) && session.apply(action).is_ok()
+            })
     }
 
     fn ui_tree(&self, task_id: TaskId) -> Option<Result<UiTree, UiFault>> {

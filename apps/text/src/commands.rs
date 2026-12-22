@@ -67,7 +67,7 @@ const SPEC_HEADING: AppCommandSpec = AppCommandSpec::verb(CMD_HEADING, StandardV
 const SPEC_LIST: AppCommandSpec = AppCommandSpec::verb(CMD_LIST, StandardVerb::List, "L");
 const SPEC_NEXT_DIAGNOSTIC: AppCommandSpec =
     AppCommandSpec::verb(CMD_NEXT_DIAGNOSTIC, StandardVerb::NextDiagnostic, "N");
-const SPEC_SAVE: AppCommandSpec = AppCommandSpec::verb(CMD_SAVE, StandardVerb::Save, "CTRL+ENTER");
+const SPEC_SAVE: AppCommandSpec = AppCommandSpec::verb(CMD_SAVE, StandardVerb::Save, "F");
 const SPEC_PREVIOUS_VERSION: AppCommandSpec =
     AppCommandSpec::verb(CMD_PREVIOUS_VERSION, StandardVerb::PreviousVersion, "");
 
