@@ -19,6 +19,10 @@ pub const MAX_TREE_DEPTH: usize = 5;
 /// Default maximum staged chunks per RAM group-commit batch (`32`).
 pub const DEFAULT_BATCH_CAP: usize = 32;
 
+/// Maximum serialized byte size of a multi-chunk [`RootCatalog`] Merkle object (`4096` bytes,
+/// sufficient for `> 120` pinned roots without heap allocation).
+const MAX_ROOT_CATALOG_OBJECT_BYTES: usize = 4096;
+
 /// Typed failure raised by [`LogStore`] and [`ObjectStore`] operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoreFault {
@@ -246,6 +250,15 @@ pub trait ObjectStore {
     /// Stages an opaque byte slice as a content-addressed Merkle tree in RAM.
     fn put_object(&mut self, data: &[u8]) -> Result<ContentHash, StoreFault>;
 
+    /// Stages `data` anchored together with existing child object hashes `refs` in a Merkle
+    /// [`ChunkKind::RefNode`] tree so GC traces all referenced objects under a single root
+    /// without per-object pins (`read_object` transparently reads `data`).
+    fn put_linked_object(
+        &mut self,
+        data: &[u8],
+        refs: &[ContentHash],
+    ) -> Result<ContentHash, StoreFault>;
+
     /// Reads and cryptographically verifies the Merkle object rooted at `root` into `out`.
     fn read_object(&mut self, root: ContentHash, out: &mut [u8]) -> Result<usize, StoreFault>;
 
@@ -295,6 +308,14 @@ pub trait ObjectStore {
 impl<S: ObjectStore + ?Sized> ObjectStore for &mut S {
     fn put_object(&mut self, data: &[u8]) -> Result<ContentHash, StoreFault> {
         (**self).put_object(data)
+    }
+
+    fn put_linked_object(
+        &mut self,
+        data: &[u8],
+        refs: &[ContentHash],
+    ) -> Result<ContentHash, StoreFault> {
+        (**self).put_linked_object(data, refs)
     }
 
     fn read_object(&mut self, root: ContentHash, out: &mut [u8]) -> Result<usize, StoreFault> {
@@ -381,6 +402,14 @@ impl<'a, S: ?Sized> SharedObjectStore<'a, S> {
 impl<S: ObjectStore + ?Sized> ObjectStore for SharedObjectStore<'_, S> {
     fn put_object(&mut self, data: &[u8]) -> Result<ContentHash, StoreFault> {
         self.cell.borrow_mut().put_object(data)
+    }
+
+    fn put_linked_object(
+        &mut self,
+        data: &[u8],
+        refs: &[ContentHash],
+    ) -> Result<ContentHash, StoreFault> {
+        self.cell.borrow_mut().put_linked_object(data, refs)
     }
 
     fn read_object(&mut self, root: ContentHash, out: &mut [u8]) -> Result<usize, StoreFault> {
@@ -542,7 +571,13 @@ impl<
 
         if !sb.catalog_root().is_zero() {
             let cat_chunk = store.load_committed_chunk(sb.catalog_root())?;
-            let catalog = RootCatalog::decode_chunk(&cat_chunk)?;
+            let catalog = if cat_chunk.kind() == ChunkKind::Catalog {
+                RootCatalog::decode_chunk(&cat_chunk)?
+            } else {
+                let mut raw = [0u8; MAX_ROOT_CATALOG_OBJECT_BYTES];
+                let len = store.read_object(sb.catalog_root(), &mut raw)?;
+                RootCatalog::decode_bytes(&raw[..len])?
+            };
             store.committed_catalog = catalog.clone();
             store.staged_catalog = catalog;
         }
@@ -651,6 +686,68 @@ impl<
             || self.staged_pending_sys != self.superblock.pending_system_root()
     }
 
+    fn rollback_staged_to(&mut self, checkpoint_len: usize) {
+        for slot in &mut self.staged_chunks[checkpoint_len..self.staged_len] {
+            *slot = None;
+        }
+        self.staged_len = checkpoint_len;
+    }
+
+    fn stage_ref_tree(
+        &mut self,
+        payload_root: ContentHash,
+        refs: &[ContentHash],
+    ) -> Result<ContentHash, StoreFault> {
+        const MAX_REF_LEVEL_NODES: usize = 64;
+        let mut level = [ContentHash::ZERO; MAX_REF_LEVEL_NODES];
+        let mut level_len = 0usize;
+
+        let mut group = [ContentHash::ZERO; BRANCH_FANOUT];
+        let mut group_len = 1usize;
+        group[0] = payload_root;
+
+        for &child in refs {
+            if group_len == BRANCH_FANOUT {
+                if level_len >= MAX_REF_LEVEL_NODES {
+                    return Err(StoreFault::TreeDepthExceeded);
+                }
+                level[level_len] = self.stage_chunk(ChunkBlock::ref_node(&group[..group_len])?)?;
+                level_len += 1;
+                group_len = 0;
+            }
+            group[group_len] = child;
+            group_len += 1;
+        }
+        if group_len > 0 {
+            if level_len >= MAX_REF_LEVEL_NODES {
+                return Err(StoreFault::TreeDepthExceeded);
+            }
+            level[level_len] = self.stage_chunk(ChunkBlock::ref_node(&group[..group_len])?)?;
+            level_len += 1;
+        }
+
+        let mut depth = 1usize;
+        while level_len > 1 {
+            if depth >= MAX_TREE_DEPTH {
+                return Err(StoreFault::TreeDepthExceeded);
+            }
+            let mut next = [ContentHash::ZERO; MAX_REF_LEVEL_NODES];
+            let mut next_len = 0usize;
+            let mut idx = 0usize;
+            while idx < level_len {
+                let end = (idx + BRANCH_FANOUT).min(level_len);
+                next[next_len] = self.stage_chunk(ChunkBlock::ref_node(&level[idx..end])?)?;
+                next_len += 1;
+                idx = end;
+            }
+            level = next;
+            level_len = next_len;
+            depth += 1;
+        }
+
+        Ok(level[0])
+    }
+
     fn mark_tree_live(
         &mut self,
         root: ContentHash,
@@ -659,7 +756,8 @@ impl<
         if root.is_zero() {
             return Ok(());
         }
-        let mut stack = [(ContentHash::ZERO, 0usize); MAX_TREE_DEPTH];
+        const MAX_TRAVERSAL_DEPTH: usize = MAX_TREE_DEPTH * 2;
+        let mut stack = [(ContentHash::ZERO, 0usize); MAX_TRAVERSAL_DEPTH];
 
         let root_offset = self
             .find_committed_offset(root)
@@ -670,23 +768,31 @@ impl<
         live_slots[root_offset as usize] = true;
 
         let root_chunk = self.load_committed_chunk(root)?;
-        if root_chunk.kind() != ChunkKind::Branch {
+        if !matches!(root_chunk.kind(), ChunkKind::Branch | ChunkKind::RefNode) {
             return Ok(());
         }
         stack[0] = (root, 0);
         let mut depth = 1usize;
 
         while depth > 0 {
-            let (branch_hash, child_idx) = stack[depth - 1];
-            let branch = self.load_committed_chunk(branch_hash)?;
-            let child_count = branch.branch_child_count()?;
+            let (node_hash, child_idx) = stack[depth - 1];
+            let node = self.load_committed_chunk(node_hash)?;
+            let child_count = match node.kind() {
+                ChunkKind::Branch => node.branch_child_count()?,
+                ChunkKind::RefNode => node.ref_child_count()?,
+                _ => 0,
+            };
             if child_idx >= child_count {
                 depth -= 1;
                 continue;
             }
             stack[depth - 1].1 += 1;
 
-            let child_hash = branch.branch_child(child_idx)?;
+            let child_hash = match node.kind() {
+                ChunkKind::Branch => node.branch_child(child_idx)?,
+                ChunkKind::RefNode => node.ref_child(child_idx)?,
+                _ => continue,
+            };
             let child_offset = self
                 .find_committed_offset(child_hash)
                 .ok_or(StoreFault::MissingChunk(child_hash))?;
@@ -696,8 +802,8 @@ impl<
             live_slots[child_offset as usize] = true;
 
             let child = self.load_committed_chunk(child_hash)?;
-            if child.kind() == ChunkKind::Branch {
-                if depth >= MAX_TREE_DEPTH {
+            if matches!(child.kind(), ChunkKind::Branch | ChunkKind::RefNode) {
+                if depth >= MAX_TRAVERSAL_DEPTH {
                     return Err(StoreFault::TreeDepthExceeded);
                 }
                 stack[depth] = (child_hash, 0);
@@ -805,10 +911,32 @@ impl<
         })();
 
         if result.is_err() {
-            for slot in &mut self.staged_chunks[checkpoint_len..self.staged_len] {
-                *slot = None;
+            self.rollback_staged_to(checkpoint_len);
+        }
+        result
+    }
+
+    fn put_linked_object(
+        &mut self,
+        data: &[u8],
+        refs: &[ContentHash],
+    ) -> Result<ContentHash, StoreFault> {
+        let checkpoint_len = self.staged_len;
+        let result = (|| -> Result<ContentHash, StoreFault> {
+            let payload_root = self.put_object(data)?;
+            if refs.is_empty() {
+                return Ok(payload_root);
             }
-            self.staged_len = checkpoint_len;
+            for &child in refs {
+                if child.is_zero() || !self.chunk_exists(child) {
+                    return Err(StoreFault::MissingChunk(child));
+                }
+            }
+            self.stage_ref_tree(payload_root, refs)
+        })();
+
+        if result.is_err() {
+            self.rollback_staged_to(checkpoint_len);
         }
         result
     }
@@ -817,7 +945,17 @@ impl<
         if root.is_zero() {
             return Err(StoreFault::InvalidObjectRoot);
         }
-        let root_chunk = self.load_chunk(root)?;
+        let mut current = root;
+        let mut root_chunk = self.load_chunk(current)?;
+        let mut hops = 0usize;
+        while root_chunk.kind() == ChunkKind::RefNode {
+            if hops >= MAX_TREE_DEPTH {
+                return Err(StoreFault::TreeDepthExceeded);
+            }
+            current = root_chunk.ref_child(0)?;
+            root_chunk = self.load_chunk(current)?;
+            hops += 1;
+        }
         match root_chunk.kind() {
             ChunkKind::Leaf => {
                 let payload = root_chunk.payload();
@@ -841,7 +979,7 @@ impl<
                 }
 
                 let mut stack = [(ContentHash::ZERO, 0usize); MAX_TREE_DEPTH];
-                stack[0] = (root, 0);
+                stack[0] = (current, 0);
                 let mut depth = 1usize;
                 let mut written = 0usize;
 
@@ -873,7 +1011,7 @@ impl<
                             stack[depth] = (child_hash, 0);
                             depth += 1;
                         }
-                        ChunkKind::Catalog => {
+                        ChunkKind::Catalog | ChunkKind::RefNode => {
                             return Err(StoreFault::Chunk(ChunkFault::InvalidKind));
                         }
                     }
@@ -884,7 +1022,7 @@ impl<
                 }
                 Ok(written)
             }
-            ChunkKind::Catalog => Err(StoreFault::InvalidObjectRoot),
+            ChunkKind::Catalog | ChunkKind::RefNode => Err(StoreFault::InvalidObjectRoot),
         }
     }
 
@@ -1001,13 +1139,16 @@ impl<
             return Ok(CommitReceipt::new(self.superblock.generation(), 0, false));
         }
 
-        // Encode the optional catalog chunk locally so a full BATCH_CAP never triggers BatchFull.
+        // Encode single-chunk catalogs locally so a full BATCH_CAP never triggers BatchFull, while
+        // seamlessly spilling large catalogs (> 472 bytes, e.g. > 12 pins) into a multi-chunk
+        // Merkle object so root/pin tables scale cleanly without a 1-block ceiling.
+        let prev_staged_len = self.staged_len;
         let (new_catalog_root, extra_catalog_chunk) =
             if self.staged_catalog == self.committed_catalog {
                 (self.superblock.catalog_root(), None)
             } else if self.staged_catalog.is_empty() {
                 (ContentHash::ZERO, None)
-            } else {
+            } else if self.staged_catalog.encoded_len() <= MAX_LEAF_PAYLOAD {
                 let cat_chunk = self.staged_catalog.encode_chunk()?;
                 let hash = cat_chunk.hash();
                 if self.chunk_exists(hash) {
@@ -1015,6 +1156,17 @@ impl<
                 } else {
                     (hash, Some(cat_chunk))
                 }
+            } else {
+                let mut raw = [0u8; MAX_ROOT_CATALOG_OBJECT_BYTES];
+                let len = self.staged_catalog.encode_bytes(&mut raw)?;
+                let hash = match self.put_object(&raw[..len]) {
+                    Ok(h) => h,
+                    Err(err) => {
+                        self.rollback_staged_to(prev_staged_len);
+                        return Err(err);
+                    }
+                };
+                (hash, None)
             };
 
         let log_cap = self.superblock.log_capacity();
@@ -1025,13 +1177,11 @@ impl<
         let needed = total_to_write as u64;
         let reserve = u64::from(self.superblock.free_reserve_blocks());
 
-        let allow_reserve_dip = self.staged_reclaim_commit && self.staged_len == 0;
-        if allow_reserve_dip {
-            // Always keep at least 1 free slot so copy-forward GC can make progress
-            if needed >= free_slots {
-                return Err(StoreFault::ReserveExhausted);
-            }
-        } else if needed.saturating_add(reserve) > free_slots {
+        let allow_reserve_dip = self.staged_reclaim_commit && prev_staged_len == 0;
+        if (allow_reserve_dip && needed >= free_slots)
+            || (!allow_reserve_dip && needed.saturating_add(reserve) > free_slots)
+        {
+            self.rollback_staged_to(prev_staged_len);
             return Err(StoreFault::ReserveExhausted);
         }
 
@@ -1119,12 +1269,7 @@ impl<
         self.mark_tree_live(self.superblock.previous_system_root(), &mut live_slots)?;
         self.mark_tree_live(self.superblock.pending_system_root(), &mut live_slots)?;
 
-        if !self.superblock.catalog_root().is_zero() {
-            let cat_off = self
-                .find_committed_offset(self.superblock.catalog_root())
-                .ok_or(StoreFault::MissingChunk(self.superblock.catalog_root()))?;
-            live_slots[cat_off as usize] = true;
-        }
+        self.mark_tree_live(self.superblock.catalog_root(), &mut live_slots)?;
 
         let mut root_hashes = [ContentHash::ZERO; MAX_ROOTS];
         let mut root_count = 0usize;
@@ -1316,6 +1461,15 @@ impl<S: ObjectStore> ObjectStore for CountedStore<S> {
     fn put_object(&mut self, data: &[u8]) -> Result<ContentHash, StoreFault> {
         self.puts = self.puts.saturating_add(1);
         self.inner.put_object(data)
+    }
+
+    fn put_linked_object(
+        &mut self,
+        data: &[u8],
+        refs: &[ContentHash],
+    ) -> Result<ContentHash, StoreFault> {
+        self.puts = self.puts.saturating_add(1);
+        self.inner.put_linked_object(data, refs)
     }
 
     fn read_object(&mut self, root: ContentHash, out: &mut [u8]) -> Result<usize, StoreFault> {
@@ -1647,5 +1801,77 @@ mod tests {
         let receipt = store.commit().unwrap();
         assert_eq!(receipt.chunks_written(), 3); // 2 data chunks + 1 catalog chunk
         assert!(receipt.superblock_flipped());
+    }
+
+    #[test]
+    fn multi_chunk_root_catalog_persists_remounts_and_survives_gc() {
+        let mut disk = FakeRamDisk::<128>::new();
+        let mut store = LogStore::<_, 126, 32, 4, 32>::format(&mut disk, 8).unwrap();
+        let mut hashes = [ContentHash::ZERO; 20];
+        for (i, slot) in hashes.iter_mut().enumerate() {
+            let payload = [b'A' + (i as u8); 12];
+            let h = store.put_object(&payload).unwrap();
+            store.pin_root(h).unwrap();
+            *slot = h;
+        }
+        // 20 pins * 32 bytes = 644 bytes > 472-byte single ChunkKind::Catalog payload!
+        store.commit().unwrap();
+
+        // Write an unpinned garbage chunk, commit, then run GC -> multi-chunk catalog & all 20
+        // pinned objects must survive intact across GC and cold remount!
+        let _garbage = store.put_object(b"ephemeral-garbage").unwrap();
+        store.commit().unwrap();
+        let gc = store.collect_garbage().unwrap();
+        assert!(gc.reclaimed_blocks() >= 1);
+
+        let mut remounted = LogStore::<_, 126, 32, 4, 32>::mount(&mut disk).unwrap();
+        let mut out = [0u8; 32];
+        for (i, &h) in hashes.iter().enumerate() {
+            let n = remounted.read_object(h, &mut out).unwrap();
+            assert_eq!(&out[..n], &[b'A' + (i as u8); 12]);
+        }
+    }
+
+    #[test]
+    fn linked_object_anchors_many_children_without_pins_and_gc_reclaims_unlinked() {
+        let mut disk = FakeRamDisk::<128>::new();
+        // Zero pins needed (MAX_PINS = 2): 25 blobs anchored solely via one RootId + RefNode tree!
+        let mut store = LogStore::<_, 126, 64, 4, 2>::format(&mut disk, 8).unwrap();
+        let mut blobs = [ContentHash::ZERO; 25];
+        for (i, slot) in blobs.iter_mut().enumerate() {
+            let payload = [b'a' + (i as u8); 16];
+            *slot = store.put_object(&payload).unwrap();
+        }
+        let manifest_root = store.put_linked_object(b"manifest-v1", &blobs).unwrap();
+        store.set_root(RootId::new(9), manifest_root).unwrap();
+        store.commit().unwrap();
+
+        // Reading manifest_root transparently returns the payload bytes.
+        let mut out = [0u8; 32];
+        let n = store.read_object(manifest_root, &mut out).unwrap();
+        assert_eq!(&out[..n], b"manifest-v1");
+
+        // GC retains all 25 blobs even with zero pins!
+        let gc0 = store.collect_garbage().unwrap();
+        assert_eq!(gc0.reclaimed_blocks(), 0);
+
+        // Replace root referencing only the first 15 blobs -> GC reclaims the 10 dropped blobs!
+        let manifest_v2 = store
+            .put_linked_object(b"manifest-v2", &blobs[..15])
+            .unwrap();
+        store.set_root(RootId::new(9), manifest_v2).unwrap();
+        store.commit().unwrap();
+        let gc1 = store.collect_garbage().unwrap();
+        assert!(gc1.reclaimed_blocks() >= 10);
+
+        // Cold remount verifies manifest-v2 and all 15 retained blobs survived intact.
+        let mut remounted = LogStore::<_, 126, 64, 4, 2>::mount(&mut disk).unwrap();
+        let root_after = remounted.resolve_root(RootId::new(9)).unwrap();
+        let n2 = remounted.read_object(root_after, &mut out).unwrap();
+        assert_eq!(&out[..n2], b"manifest-v2");
+        for (i, &h) in blobs[..15].iter().enumerate() {
+            let len = remounted.read_object(h, &mut out).unwrap();
+            assert_eq!(&out[..len], &[b'a' + (i as u8); 16]);
+        }
     }
 }

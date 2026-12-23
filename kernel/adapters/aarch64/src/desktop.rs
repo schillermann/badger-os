@@ -14,12 +14,13 @@ use badger_compositor::{
     AbsentControls, AppCommandSpec, AppHost, AppInput, AutoSaveHost, CardBody,
     CardHeaderPointerControls, CardTags, Chrome, ClampedListNav, CyclicListNav, DesktopCommand,
     DesktopCompositor, DesktopControls, DesktopKeyControls, DesktopLayoutMetrics, DesktopScene,
-    DesktopStrings, Font, GateChrome, GateControls, GateFocus, GateGeometry, GateKeyControls,
-    GatePointerControls, GatePowerMenuControls, GatePowerMenuState, GatePowerOption, HeaderItem,
-    HeaderLayout, HitRegion, InputEvent, IntentOverlay, KeyCode, KeyHint, NavDirection, NavFocus,
-    PixelChecksum, PointerControls, PowerAction, PowerModalControls, PowerModalPointerControls,
-    PowerModalState, RailPeek, RailView, RealmGateCommand, RealmGateCompositor, RealmGateScene,
-    RealmGateStatus, Rect, ResponsiveSplitLayout, SearchVisibility, SettingsControls, SharedClock,
+    DesktopStrings, ErrorModalControls, ErrorModalState, ErrorNoticeKind, Font, GateChrome,
+    GateControls, GateFocus, GateGeometry, GateKeyControls, GatePointerControls,
+    GatePowerMenuControls, GatePowerMenuState, GatePowerOption, HeaderItem, HeaderLayout,
+    HitRegion, InputEvent, IntentOverlay, KeyCode, KeyHint, NavDirection, NavFocus, PixelChecksum,
+    PointerControls, PowerAction, PowerModalControls, PowerModalPointerControls, PowerModalState,
+    RailPeek, RailView, RealmGateCommand, RealmGateCompositor, RealmGateScene, RealmGateStatus,
+    Rect, ResponsiveSplitLayout, SearchVisibility, SettingsControls, SharedClock,
     ShortcutPopupControls, ShortcutPopupState, ShortcutSheet, SliceFramebuffer, SplitFocusControls,
     StatusPillAction, StatusTelemetry, UiFault, UiFrame, UiGeometry, UiLayout, UiNode, UiTree,
     UiTreeSource, VerifiedAppHost, VerticalDirection, VerticalStep, VisualPreferences,
@@ -32,9 +33,11 @@ use badger_core::{
 };
 use badger_dma::CoherentCache;
 use badger_intent::{
-    AppCommandLookup, ContentSearchLookup, InlineAnswerLookup, IntentKind, IntentLookup, Intents,
-    LanguagePack, OpenTaskLookup, OpenTaskRef, ProposalList, QuickAction, RenameContentLookup,
-    ResolvedAction, StickyIntentLookup, SystemLanguagePack, TagContentLookup, TagEdit,
+    AppCommandLookup, CommandText, ContentCommands, ContentSearchLookup, ContentTarget,
+    InlineAnswerLookup, IntentKind, IntentLookup, IntentPrompt, Intents, LanguagePack, NoCommands,
+    OpenTaskLookup, OpenTaskRef, PromptGrammar, ProposalList, QuickAction, RenameContentLookup,
+    ResolvedAction, StandardVerb, StickyIntentLookup, SystemLanguagePack, TagContentLookup,
+    TagEdit,
 };
 use badger_privacy::{
     AuditedConsole, AuthFault, LockoutConsole, OperatorConsole, RingAuditLog, SecureAttentionKey,
@@ -43,12 +46,13 @@ use badger_privacy::{
 use badger_storage::{
     CatalogFault, ContentCatalog, ContentHash, ContentIndex, ContentKind, ContentTag,
     ContentTagStore, ContentTitle, ContentTitleStore, ObjectStore, QuotaLimit, RealmId,
-    RetainedVersionStore, RootId, SharedObjectStore, StoreContentIndex, StoreVersionedObjects,
-    TitleBinding, VersionHistory, VersionKind, VersionedObjects,
+    RetainedVersionStore, RootId, SharedObjectStore, StorageFault, StoreContentIndex,
+    StoreVersionedObjects, TitleBinding, VersionFault, VersionHistory, VersionKind,
+    VersionedObjects,
 };
 use badger_store::{
-    BlockDevice as StoreBlockDevice, BlockId, DeviceFault, FakeRamDisk, LogStore, SuperblockPair,
-    BLOCK_SIZE as STORE_BLOCK_SIZE,
+    BlockDevice as StoreBlockDevice, BlockId, DeviceFault, FakeRamDisk, LogStore, StoreFault,
+    SuperblockPair, BLOCK_SIZE as STORE_BLOCK_SIZE,
 };
 use badger_text::{
     ClampedLens, Clipboard, DiagnosticList, DocumentKind, DocumentStoreFault, DualModeKeymap,
@@ -297,9 +301,9 @@ impl StoreBlockDevice for LiveVirtioBlock {
     }
 }
 
-type LiveLogStore = LogStore<&'static mut dyn StoreBlockDevice, 128, 8, 4, 16>;
+type LiveLogStore = LogStore<&'static mut dyn StoreBlockDevice, 512, 64, 4, 8>;
 type VerifyRamDisk = FakeRamDisk<64>;
-type VerifyLogStore = LogStore<&'static mut dyn StoreBlockDevice, 64, 8, 4, 16>;
+type VerifyLogStore = LogStore<&'static mut dyn StoreBlockDevice, 64, 32, 4, 8>;
 type SharedStore = SharedObjectStore<'static, dyn ObjectStore>;
 type DesktopVersionStore = RetainedVersionStore<StoreVersionedObjects<SharedStore>>;
 type DesktopContentIndex = StoreContentIndex<SharedStore>;
@@ -425,7 +429,7 @@ fn mount_live_log_store(bus: &FdtVirtioBus) -> &'static RefCell<LiveLogStore> {
     )
     .expect("desktop VirtIO-Blk initialization failed");
     // Reserve the final sector for `VirtioSelfTest` so boot probes never touch `LogStore`.
-    let usable_sectors = raw_blk.sector_count().saturating_sub(1).min(128);
+    let usable_sectors = raw_blk.sector_count().saturating_sub(1).min(512);
     let blk_dev: &'static mut dyn StoreBlockDevice = LIVE_BLK_DEV
         .take()
         .insert(LiveVirtioBlock::new(raw_blk, usable_sectors));
@@ -817,6 +821,58 @@ impl SearchOrigin {
     }
 }
 
+/// Algebraic outcome emitted by executing a confirmed Intent Search proposal (eliminating
+/// silent `let _ = ...` failure swallowing on `Save`, `Rename`, `Tag`, and `Open`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProposalOutcome {
+    Done,
+    OpenedContent(ContentHash),
+    Failed(ErrorNoticeKind),
+}
+
+/// Immutable value object translating storage & catalog faults into a typed compositor
+/// [`ErrorNoticeKind`] without free utility functions (`R14`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StorageErrorNotice {
+    kind: ErrorNoticeKind,
+}
+
+impl StorageErrorNotice {
+    const fn new(kind: ErrorNoticeKind) -> Self {
+        Self { kind }
+    }
+
+    const fn from_catalog(fault: CatalogFault, fallback: ErrorNoticeKind) -> Self {
+        let kind = match fault {
+            CatalogFault::CatalogFull => ErrorNoticeKind::RegistryFull,
+            CatalogFault::Storage(StorageFault::Store(StoreFault::ReserveExhausted)) => {
+                ErrorNoticeKind::StorageFull
+            }
+            _ => fallback,
+        };
+        Self::new(kind)
+    }
+
+    const fn from_document(fault: DocumentStoreFault, fallback: ErrorNoticeKind) -> Self {
+        let kind = match fault {
+            DocumentStoreFault::Version(VersionFault::RegistryFull)
+            | DocumentStoreFault::Catalog(CatalogFault::CatalogFull) => {
+                ErrorNoticeKind::RegistryFull
+            }
+            DocumentStoreFault::Version(VersionFault::Store(StoreFault::ReserveExhausted))
+            | DocumentStoreFault::Catalog(CatalogFault::Storage(StorageFault::Store(
+                StoreFault::ReserveExhausted,
+            ))) => ErrorNoticeKind::StorageFull,
+            _ => fallback,
+        };
+        Self::new(kind)
+    }
+
+    const fn kind(self) -> ErrorNoticeKind {
+        self.kind
+    }
+}
+
 /// Immutable command object executing a resolved Intent Search proposal against a [`Workspace`].
 struct ProposalExecution<'a> {
     action: ResolvedAction,
@@ -833,11 +889,11 @@ impl<'a> ProposalExecution<'a> {
         workspace: &mut Workspace,
         visual: &mut VisualPreferences,
         apps: &mut HostedApps<'_>,
-    ) -> Option<ContentHash> {
+    ) -> ProposalOutcome {
         match self.action {
             ResolvedAction::SwitchTask { task_id, .. } => {
                 let _ = workspace.focus_task(TaskId::new(task_id));
-                None
+                ProposalOutcome::Done
             }
             ResolvedAction::AppCommand {
                 task_id, action_id, ..
@@ -845,32 +901,50 @@ impl<'a> ProposalExecution<'a> {
                 let id = TaskId::new(task_id);
                 let _ = workspace.focus_task(id);
                 let _ = apps.deliver(id, AppInput::Action(action_id));
-                None
-            }
-            ResolvedAction::TagContent { hash, edit } => {
-                match edit {
-                    TagEdit::Attach(tag) => {
-                        let _ = apps.add_tag(hash, tag);
-                    }
-                    TagEdit::Detach(tag) => {
-                        let _ = apps.remove_tag(hash, tag);
-                    }
-                    TagEdit::Replace { from, to } => {
-                        let _ = apps.replace_tag(hash, from, to);
-                    }
+                if let Some(SaveStatus::Failed(fault)) = apps.save_status(id) {
+                    return ProposalOutcome::Failed(
+                        StorageErrorNotice::from_document(fault, ErrorNoticeKind::SaveFailed)
+                            .kind(),
+                    );
                 }
-                None
+                ProposalOutcome::Done
             }
-            ResolvedAction::RenameContent { hash, title } => {
-                if apps.rename(hash, title).is_ok() {
-                    if let Some(id) = workspace
-                        .focused_id()
-                        .filter(|&id| apps.content_hash(id) == Some(hash))
-                    {
-                        workspace.rename_task(id, title.as_str());
-                    }
+            ResolvedAction::TagContent { target, edit } => {
+                let hash = match apps.resolve_target_hash(target, ErrorNoticeKind::TagFailed) {
+                    Ok(h) => h,
+                    Err(kind) => return ProposalOutcome::Failed(kind),
+                };
+                let res = match edit {
+                    TagEdit::Attach(tag) => apps.add_tag(hash, tag),
+                    TagEdit::Detach(tag) => apps.remove_tag(hash, tag).map(|_| ()),
+                    TagEdit::Replace { from, to } => apps.replace_tag(hash, from, to),
+                };
+                match res {
+                    Ok(()) => ProposalOutcome::Done,
+                    Err(err) => ProposalOutcome::Failed(
+                        StorageErrorNotice::from_catalog(err, ErrorNoticeKind::TagFailed).kind(),
+                    ),
                 }
-                None
+            }
+            ResolvedAction::RenameContent { target, title } => {
+                let hash = match apps.resolve_target_hash(target, ErrorNoticeKind::RenameFailed) {
+                    Ok(h) => h,
+                    Err(kind) => return ProposalOutcome::Failed(kind),
+                };
+                match apps.rename(hash, title) {
+                    Ok(()) => {
+                        if let Some(id) = workspace
+                            .focused_id()
+                            .filter(|&id| apps.content_hash(id) == Some(hash))
+                        {
+                            workspace.rename_task(id, title.as_str());
+                        }
+                        ProposalOutcome::Done
+                    }
+                    Err(err) => ProposalOutcome::Failed(
+                        StorageErrorNotice::from_catalog(err, ErrorNoticeKind::RenameFailed).kind(),
+                    ),
+                }
             }
             ResolvedAction::InlineAnswer(answer) => {
                 let task_kind = IntentTaskKind::new(answer.intent()).as_task_kind();
@@ -881,7 +955,7 @@ impl<'a> ProposalExecution<'a> {
                     TaskStatus::Idle,
                     true,
                 );
-                None
+                ProposalOutcome::Done
             }
             ResolvedAction::BuiltIn(kind) => {
                 let task_kind = IntentTaskKind::new(kind).as_task_kind();
@@ -892,7 +966,7 @@ impl<'a> ProposalExecution<'a> {
                         .map(|task| task.id());
                     if let Some(existing) = existing {
                         let _ = workspace.focus_task(existing);
-                        return None;
+                        return ProposalOutcome::Done;
                     }
                 }
                 let detail = match kind {
@@ -906,7 +980,7 @@ impl<'a> ProposalExecution<'a> {
                     TaskStatus::Idle,
                     true,
                 );
-                None
+                ProposalOutcome::Done
             }
             ResolvedAction::LaunchApp { intent, label, .. } => {
                 let _ = workspace.open_task(
@@ -916,7 +990,7 @@ impl<'a> ProposalExecution<'a> {
                     TaskStatus::Idle,
                     true,
                 );
-                None
+                ProposalOutcome::Done
             }
             ResolvedAction::OpenContent { hash, kind, title } => {
                 let task_kind = match kind {
@@ -924,13 +998,17 @@ impl<'a> ProposalExecution<'a> {
                     _ => TaskKind::Note,
                 };
                 let _ = workspace.open_task(task_kind, title.as_str(), "", TaskStatus::Idle, true);
-                (task_kind == TaskKind::Note).then_some(hash)
+                if task_kind == TaskKind::Note {
+                    ProposalOutcome::OpenedContent(hash)
+                } else {
+                    ProposalOutcome::Done
+                }
             }
             ResolvedAction::QuickSystem(QuickAction::ToggleDarkMode) => {
                 *visual = visual.cycle_theme();
-                None
+                ProposalOutcome::Done
             }
-            ResolvedAction::QuickSystem(_) => None,
+            ResolvedAction::QuickSystem(_) => ProposalOutcome::Done,
         }
     }
 }
@@ -1820,23 +1898,25 @@ impl IntentSurface {
         }
         let with_content =
             ContentSearchLookup::new(&open_tasks as &dyn IntentLookup, apps.catalog());
-        let focused_hash = workspace.focused_id().and_then(|id| apps.content_hash(id));
+        let focused_target = workspace
+            .focused_id()
+            .and_then(|id| apps.content_target(id));
         let with_tags = match self.origin.replacing_tag() {
             Some(from) => TagContentLookup::replacing(
                 &with_content as &dyn IntentLookup,
-                focused_hash,
+                focused_target,
                 from,
                 apps.catalog(),
             ),
             None => TagContentLookup::new(
                 &with_content as &dyn IntentLookup,
-                focused_hash,
+                focused_target,
                 apps.catalog(),
             ),
         };
         let with_rename = RenameContentLookup::new(
             &with_tags as &dyn IntentLookup,
-            focused_hash,
+            focused_target,
             apps.catalog(),
         );
         let (task_id, commands) = workspace
@@ -1856,17 +1936,17 @@ impl IntentSurface {
         workspace: &mut Workspace,
         visual: &mut VisualPreferences,
         apps: &mut HostedApps<'_>,
-    ) -> Option<ContentHash> {
+    ) -> ProposalOutcome {
         let proposals = self.resolve(workspace, apps);
-        let opened_content = proposals
+        let outcome = proposals
             .get(self.bar.selected())
             .or_else(|| proposals.get(0))
-            .and_then(|proposal| {
+            .map_or(ProposalOutcome::Done, |proposal| {
                 ProposalExecution::new(proposal.action(), self.bar.as_str())
                     .apply(workspace, visual, apps)
             });
         self.clear();
-        opened_content
+        outcome
     }
 
     fn overlay_state(
@@ -1880,12 +1960,18 @@ impl IntentSurface {
         } else {
             ProposalList::empty()
         };
-        IntentOverlay::new(
-            proposals,
-            self.bar.as_str(),
-            visibility,
-            self.bar.selected(),
-        )
+        let has_content_target = workspace
+            .focused_id()
+            .and_then(|id| apps.content_target(id))
+            .is_some();
+        let content_commands = ContentCommands::new();
+        let grammar: &dyn PromptGrammar = if has_content_target {
+            &content_commands
+        } else {
+            &NoCommands
+        };
+        let prompt = IntentPrompt::recognize(self.bar.as_str(), grammar);
+        IntentOverlay::with_prompt(proposals, prompt, visibility, self.bar.selected())
     }
 }
 
@@ -2773,14 +2859,60 @@ impl<'a> HostedApps<'a> {
         self.host.inner_mut().rename(hash, title)
     }
 
+    fn content_target(&self, task_id: TaskId) -> Option<ContentTarget> {
+        if let Some(hash) = self
+            .content_hash(task_id)
+            .filter(|&hash| self.catalog().get(hash).is_some())
+        {
+            return Some(ContentTarget::Saved(hash));
+        }
+        self.save_status(task_id)
+            .map(|_| ContentTarget::Draft(task_id.raw()))
+    }
+
+    fn resolve_target_hash(
+        &mut self,
+        target: ContentTarget,
+        fallback: ErrorNoticeKind,
+    ) -> Result<ContentHash, ErrorNoticeKind> {
+        match target {
+            ContentTarget::Saved(hash) => Ok(hash),
+            ContentTarget::Draft(raw_id) => {
+                let id = TaskId::new(raw_id);
+                if let Some(hash) = self.content_hash(id) {
+                    return Ok(hash);
+                }
+                let save_action = self
+                    .commands(id)
+                    .iter()
+                    .find_map(|spec| {
+                        matches!(spec.text(), CommandText::Verb(StandardVerb::Save))
+                            .then_some(spec.action_id())
+                    })
+                    .ok_or(fallback)?;
+                let _ = self.deliver(id, AppInput::Action(save_action));
+                if let Some(hash) = self.content_hash(id) {
+                    return Ok(hash);
+                }
+                if let Some(SaveStatus::Failed(fault)) = self.save_status(id) {
+                    return Err(StorageErrorNotice::from_document(fault, fallback).kind());
+                }
+                Err(fallback)
+            }
+        }
+    }
+
     fn card_tags(&self, task_id: TaskId) -> CardTags {
-        let Some(rec) = self
+        if let Some(rec) = self
             .content_hash(task_id)
             .and_then(|hash| self.catalog().get(hash))
-        else {
-            return CardTags::transient();
-        };
-        CardTags::saved(rec.tags())
+        {
+            return CardTags::saved(rec.tags());
+        }
+        if self.save_status(task_id).is_some() {
+            return CardTags::saved(core::iter::empty());
+        }
+        CardTags::transient()
     }
 
     fn saved_title(&self, task_id: TaskId) -> Option<&str> {
@@ -2904,12 +3036,13 @@ impl AppHost for HostedApps<'_> {
 }
 
 /// Hardware-blind desktop session combining unmodified `badger-workspace`, `badger-intent`,
-/// and `badger-compositor` under Badger OS's uniform navigation model (strictly 4 cohesive
+/// and `badger-compositor` under Badger OS's uniform navigation model (strictly 5 cohesive
 /// attributes; app host storage lives in `.bss` via [`HostedApps`]).
 struct DesktopSession {
     workspace: Workspace,
     nav: NavCursor,
     intent: IntentSurface,
+    error_modal: ErrorModalState,
     settings: &'static SharedSettings,
 }
 
@@ -2925,7 +3058,25 @@ impl DesktopSession {
             workspace,
             nav,
             intent,
+            error_modal: ErrorModalState::Closed,
             settings,
+        }
+    }
+
+    const fn error_modal(&self) -> ErrorModalState {
+        self.error_modal
+    }
+
+    fn show_error(&mut self, kind: ErrorNoticeKind) {
+        self.error_modal = ErrorModalState::open(kind);
+    }
+
+    fn dismiss_error(&mut self) -> bool {
+        if self.error_modal.is_open() {
+            self.error_modal = ErrorModalState::Closed;
+            true
+        } else {
+            false
         }
     }
 
@@ -3174,10 +3325,12 @@ impl DesktopSession {
         let metrics =
             DesktopLayoutMetrics::compute(geometry.width(), geometry.height(), &self.workspace);
         let power = self.nav.power_modal_state();
+        let error_modal = self.error_modal;
         let popup_open = self.nav.shortcut_popup_origin().is_some();
-        if power.is_open() || popup_open {
+        if power.is_open() || error_modal.is_open() || popup_open {
             let popup = ShortcutPopupControls::new(AbsentControls::new(), popup_open);
-            let modal = PowerModalControls::new(&popup as &dyn DesktopControls, power);
+            let error = ErrorModalControls::new(&popup as &dyn DesktopControls, error_modal);
+            let modal = PowerModalControls::new(&error as &dyn DesktopControls, power);
             let modal_controls =
                 PowerModalPointerControls::new(&modal as &dyn DesktopControls, power, metrics);
             let Some(command) = modal_controls.command(self.nav.nav_focus(), event) else {
@@ -3187,10 +3340,27 @@ impl DesktopSession {
         }
 
         let before_lang = self.settings.get().language();
+        let before_failed = self
+            .workspace
+            .focused_id()
+            .and_then(|id| apps.save_status(id))
+            .is_some_and(|st| matches!(st, SaveStatus::Failed(_)));
         if self.handle_app_input(event, &metrics, apps) {
             let after_lang = self.settings.get().language();
             if after_lang != before_lang {
                 self.sync_language(after_lang, apps);
+            }
+            if !before_failed {
+                if let Some(SaveStatus::Failed(fault)) = self
+                    .workspace
+                    .focused_id()
+                    .and_then(|id| apps.save_status(id))
+                {
+                    self.show_error(
+                        StorageErrorNotice::from_document(fault, ErrorNoticeKind::SaveFailed)
+                            .kind(),
+                    );
+                }
             }
             self.sync_focused_title(apps);
             if let Some(req) = apps.take_pending_open() {
@@ -3243,7 +3413,12 @@ impl DesktopSession {
         {
             apps.spawn(id, task_kind, "");
             if task_kind == TaskKind::Note {
-                let _ = apps.open_saved_note::<1024>(id, req.hash);
+                if let Err(fault) = apps.open_saved_note::<1024>(id, req.hash) {
+                    self.show_error(
+                        StorageErrorNotice::from_document(fault, ErrorNoticeKind::OpenFailed)
+                            .kind(),
+                    );
+                }
             }
             self.nav.sync_rail(&self.workspace);
             self.nav.focus_app();
@@ -3287,8 +3462,16 @@ impl DesktopSession {
             DesktopCommand::BackspaceSearch => DesktopOutcome::from_changed(self.intent.pop()),
             DesktopCommand::ConfirmSearch => {
                 let mut visual = self.settings.get().visual();
-                let opened_content = self.intent.confirm(&mut self.workspace, &mut visual, apps);
+                let outcome = self.intent.confirm(&mut self.workspace, &mut visual, apps);
                 self.settings.set(self.settings.get().with_visual(visual));
+                let opened_content = match outcome {
+                    ProposalOutcome::OpenedContent(hash) => Some(hash),
+                    ProposalOutcome::Failed(kind) => {
+                        self.show_error(kind);
+                        None
+                    }
+                    ProposalOutcome::Done => None,
+                };
                 if let Some(task) = self
                     .workspace
                     .focused_id()
@@ -3306,7 +3489,15 @@ impl DesktopSession {
                     let seed_str = core::str::from_utf8(&seed[..end]).unwrap_or("");
                     apps.spawn(id, kind, seed_str);
                     if let Some(hash) = opened_content {
-                        let _ = apps.open_saved_note::<1024>(id, hash);
+                        if let Err(fault) = apps.open_saved_note::<1024>(id, hash) {
+                            self.show_error(
+                                StorageErrorNotice::from_document(
+                                    fault,
+                                    ErrorNoticeKind::OpenFailed,
+                                )
+                                .kind(),
+                            );
+                        }
                     }
                 }
                 self.sync_focused_title(apps);
@@ -3437,6 +3628,7 @@ impl DesktopSession {
             DesktopCommand::DismissShortcutPopup => {
                 DesktopOutcome::from_changed(self.nav.dismiss_shortcut_popup())
             }
+            DesktopCommand::DismissErrorModal => DesktopOutcome::from_changed(self.dismiss_error()),
             DesktopCommand::FocusCardHeader => {
                 let can_focus = self
                     .workspace
@@ -3799,6 +3991,7 @@ impl DesktopSession {
             .with_header_item(self.nav.header_item())
             .with_app_hints(app_hints)
             .with_shortcut_popup(shortcut_popup)
+            .with_error_modal(self.error_modal)
             .with_strings(strings),
             self.settings.get().visual().resolved_theme(),
             primary_frame,
@@ -3922,8 +4115,28 @@ impl<'a, P: MachinePower, A: SessionAuthority> GatedDesktop<'a, P, A> {
         match &mut self.phase {
             SessionPhase::Active { desktop, .. } => {
                 let peek_changed = desktop.observe_peek(now_ms);
+                let before_failed = desktop
+                    .workspace
+                    .focused_id()
+                    .and_then(|id| self.apps.save_status(id))
+                    .is_some_and(|st| matches!(st, SaveStatus::Failed(_)));
                 let saved = self.apps.tick();
                 if saved {
+                    if !before_failed {
+                        if let Some(SaveStatus::Failed(fault)) = desktop
+                            .workspace
+                            .focused_id()
+                            .and_then(|id| self.apps.save_status(id))
+                        {
+                            desktop.show_error(
+                                StorageErrorNotice::from_document(
+                                    fault,
+                                    ErrorNoticeKind::SaveFailed,
+                                )
+                                .kind(),
+                            );
+                        }
+                    }
                     desktop.sync_focused_title(&self.apps);
                 }
                 peek_changed || saved
@@ -4195,8 +4408,6 @@ impl NavSelfTest {
         assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_LEFTALT)));
         assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_S)));
         assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_R)));
-        // Alt+Tab is intentionally disabled and ignored.
-        assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_TAB)));
         assert!(scripted.push(RawInputEvent::key_release(evdev::KEY_LEFTALT)));
         // W/S live-previews tasks in Active Tasks Rail; Alt+A returns straight to Active App.
         assert!(scripted.push(RawInputEvent::key_press(evdev::KEY_S)));
@@ -4258,8 +4469,17 @@ impl NavSelfTest {
             }
         ));
 
-        // Pressing Alt+A while already focused in an app toggles the active 50/50 split half.
+        // Alt+A stays pure FocusApp (does not toggle split); Alt+Tab toggles the active 50/50 split half.
         assert!(gated.apply(InputEvent::alt('a'), geometry));
+        assert_eq!(
+            gated
+                .active_desktop()
+                .expect("desktop active")
+                .layout()
+                .active_split_slot(),
+            Some(SplitSlot::Right)
+        );
+        assert!(gated.apply(InputEvent::alt_code(KeyCode::Tab), geometry));
         let session = gated
             .active_desktop()
             .expect("desktop must remain active after split toggle");
@@ -4267,8 +4487,9 @@ impl NavSelfTest {
         assert_eq!(session.layout().active_split_slot(), Some(SplitSlot::Left));
         assert_eq!(session.rail_selected(), 0);
 
-        // Pressing Alt+A while Intent Search is open returns to the same split half without toggling.
+        // While Intent Search is open, Alt+Tab is ignored and Alt+A returns to the same split half.
         assert!(gated.apply(InputEvent::alt(' '), geometry));
+        assert!(!gated.apply(InputEvent::alt_code(KeyCode::Tab), geometry));
         assert!(gated.apply(InputEvent::alt('a'), geometry));
         let session = gated
             .active_desktop()
@@ -4276,14 +4497,27 @@ impl NavSelfTest {
         assert_eq!(session.nav_focus(), NavFocus::Typing);
         assert_eq!(session.layout().active_split_slot(), Some(SplitSlot::Left));
 
-        // Toggling once more returns cleanly to SplitSlot::Right.
-        assert!(gated.apply(InputEvent::alt('a'), geometry));
+        // Alt+Tab toggles cleanly back to SplitSlot::Right.
+        assert!(gated.apply(InputEvent::alt_code(KeyCode::Tab), geometry));
         let session = gated
             .active_desktop()
             .expect("desktop must remain active after toggling back to right split");
         assert_eq!(session.nav_focus(), NavFocus::Typing);
         assert_eq!(session.layout().active_split_slot(), Some(SplitSlot::Right));
         assert_eq!(session.rail_selected(), 1);
+
+        // Outside app focus (e.g. Task Rail), Alt+Tab is ignored; Alt+A returns cleanly.
+        assert!(gated.apply(InputEvent::alt('r'), geometry));
+        assert!(!gated.apply(InputEvent::alt_code(KeyCode::Tab), geometry));
+        assert!(gated.apply(InputEvent::alt('a'), geometry));
+        assert_eq!(
+            gated
+                .active_desktop()
+                .expect("desktop active")
+                .layout()
+                .active_split_slot(),
+            Some(SplitSlot::Right)
+        );
     }
 }
 
@@ -4474,7 +4708,7 @@ impl PowerSelfTest {
     #[inline(never)]
     fn verify_reboot_persistence(disk: &mut dyn StoreBlockDevice) {
         let remounted = RefCell::new(
-            LogStore::<&mut dyn StoreBlockDevice, 64, 8, 4, 16>::mount(disk)
+            LogStore::<&mut dyn StoreBlockDevice, 64, 32, 4, 8>::mount(disk)
                 .expect("remount badger-store after simulated reboot"),
         );
         let objects =
@@ -4483,16 +4717,22 @@ impl PowerSelfTest {
         let index = StoreContentIndex::new(SharedObjectStore::new(&remounted), NOTE_CATALOG_ROOT);
         let mut archive = VersionedNoteArchive::open(objects, index)
             .expect("open VersionedNoteArchive after simulated reboot");
-        assert_eq!(archive.catalog().len(), 1);
+        assert_eq!(archive.catalog().len(), 2);
         let record = archive
             .catalog()
             .records()
-            .next()
-            .expect("persisted note record");
-        assert_eq!(record.title().as_str(), "Jahresplan");
+            .find(|rec| rec.title().as_str() == "Jahresplan")
+            .expect("persisted Jahresplan note record");
         assert_eq!(record.title_binding(), TitleBinding::Pinned);
         assert!(record.has_tag(ContentTag::parse("buero").expect("valid buero tag")));
         assert_eq!(record.revision(), 5);
+        let draft_record = archive
+            .catalog()
+            .records()
+            .find(|rec| rec.title().as_str() == "foo")
+            .expect("materialized draft note persisted with pinned title `foo`");
+        assert_eq!(draft_record.title_binding(), TitleBinding::Pinned);
+        assert_eq!(draft_record.revision(), 1);
         let head_hash = record.hash();
         let loaded = archive
             .load_note::<1024>(head_hash)
@@ -4997,14 +5237,66 @@ impl SaveNoteSelfTest {
             .is_some_and(|rec| rec.has_tag(buero_tag) && !rec.has_tag(arbeit_tag)));
         assert_eq!(session.apps.card_tags(reopened_id).get(0), Some(buero_tag));
 
-        // `Alt+I` -> `Enter` on `Title` prefills `"titel ..."`; renaming pins the title!
+        // `Alt+I` -> `Enter` on `Title` prefills `"titel ..."` and surfaces a Rename command badge;
+        // clearing past `"titel "` cleanly dissolves the badge back to plain text, and manually
+        // typing `"titel Jahresplan"` snaps the badge back and pins the title!
         assert!(session.apply(InputEvent::alt('i'), geometry));
         assert!(session.apply(InputEvent::plain(KeyCode::Enter), geometry));
-        for _ in 0..32 {
+        {
+            let d = session.active_desktop().expect("desktop active");
+            let overlay =
+                d.intent
+                    .overlay_state(&d.workspace, &session.apps, SearchVisibility::Open);
+            let cmd = overlay
+                .prompt()
+                .command()
+                .expect("prefilled rename prompt recognized as command badge");
+            assert_eq!(cmd.kind(), badger_intent::PromptCommandKind::Rename);
+            assert_eq!(cmd.token(), "title");
+            assert_eq!(cmd.argument(), "Einkaufsliste 2026");
+        }
+        // Delete only the parameter -> command badge stays active with empty argument.
+        for _ in 0.."Einkaufsliste 2026".len() {
+            assert!(session.apply(InputEvent::plain(KeyCode::Backspace), geometry));
+        }
+        {
+            let d = session.active_desktop().expect("desktop active");
+            let overlay =
+                d.intent
+                    .overlay_state(&d.workspace, &session.apps, SearchVisibility::Open);
+            let cmd = overlay
+                .prompt()
+                .command()
+                .expect("empty-argument rename command still shows badge");
+            assert_eq!(cmd.token(), "title");
+            assert_eq!(cmd.argument(), "");
+        }
+        // One more Backspace deletes the separator space -> cleanly dissolves back to plain text.
+        assert!(session.apply(InputEvent::plain(KeyCode::Backspace), geometry));
+        {
+            let d = session.active_desktop().expect("desktop active");
+            let overlay =
+                d.intent
+                    .overlay_state(&d.workspace, &session.apps, SearchVisibility::Open);
+            assert_eq!(overlay.prompt(), IntentPrompt::Plain("title"));
+        }
+        for _ in 0..16 {
             let _ = session.apply(InputEvent::plain(KeyCode::Backspace), geometry);
         }
         for ch in "titel Jahresplan".chars() {
             assert!(session.apply(InputEvent::typed(ch), geometry));
+        }
+        {
+            let d = session.active_desktop().expect("desktop active");
+            let overlay =
+                d.intent
+                    .overlay_state(&d.workspace, &session.apps, SearchVisibility::Open);
+            let cmd = overlay
+                .prompt()
+                .command()
+                .expect("manually typed rename command snaps into badge");
+            assert_eq!(cmd.token(), "titel");
+            assert_eq!(cmd.argument(), "Jahresplan");
         }
         assert!(session.apply(InputEvent::plain(KeyCode::Enter), geometry));
         assert_eq!(session.apps.saved_title(reopened_id), Some("Jahresplan"));
@@ -5016,8 +5308,22 @@ impl SaveNoteSelfTest {
             Some("Jahresplan")
         );
 
-        // Close reopened note, open Content Library ("files"), filter to #buero (D), open (Enter)!
+        // Close reopened note -> with no saved object focused, `"title song"` stays Plain text!
         assert!(session.apply(InputEvent::alt('q'), geometry));
+        assert!(session.apply(InputEvent::alt(' '), geometry));
+        for ch in "title song".chars() {
+            assert!(session.apply(InputEvent::typed(ch), geometry));
+        }
+        {
+            let d = session.active_desktop().expect("desktop active");
+            let overlay =
+                d.intent
+                    .overlay_state(&d.workspace, &session.apps, SearchVisibility::Open);
+            assert_eq!(overlay.prompt(), IntentPrompt::Plain("title song"));
+        }
+        assert!(session.apply(InputEvent::plain(KeyCode::Escape), geometry));
+
+        // Open Content Library ("files"), filter to #buero (D), open (Enter)!
         assert!(session.apply(InputEvent::alt(' '), geometry));
         for ch in "files".chars() {
             assert!(session.apply(InputEvent::typed(ch), geometry));
@@ -5044,8 +5350,63 @@ impl SaveNoteSelfTest {
             Some("# Einkaufsliste 2026\n- Milch\n- Brot")
         );
 
-        // Close note and library cleanly to preserve original task layout.
+        // Close note and library cleanly, then verify renaming a brand-new UNSAVED draft note
+        // via `title foo` atomically saves & pins `"foo"` (never hijacked by `Heading`!).
         assert!(session.apply(InputEvent::alt('q'), geometry));
+        assert!(session.apply(InputEvent::alt('q'), geometry));
+        assert!(session.apply(InputEvent::alt(' '), geometry));
+        for ch in "new note".chars() {
+            assert!(session.apply(InputEvent::typed(ch), geometry));
+        }
+        assert!(session.apply(InputEvent::plain(KeyCode::Enter), geometry));
+        let draft_id = session
+            .active_desktop()
+            .and_then(|d| d.workspace.focused_id())
+            .expect("fresh draft note focused");
+        assert_eq!(session.apps.content_hash(draft_id), None);
+        assert!(session.apply(InputEvent::alt(' '), geometry));
+        for ch in "title foo".chars() {
+            assert!(session.apply(InputEvent::typed(ch), geometry));
+        }
+        {
+            let d = session.active_desktop().expect("desktop active");
+            let overlay =
+                d.intent
+                    .overlay_state(&d.workspace, &session.apps, SearchVisibility::Open);
+            let cmd = overlay
+                .prompt()
+                .command()
+                .expect("unsaved draft shows rename command badge");
+            assert_eq!(cmd.token(), "title");
+            assert_eq!(cmd.argument(), "foo");
+        }
+        assert!(session.apply(InputEvent::plain(KeyCode::Enter), geometry));
+        assert_eq!(session.apps.saved_title(draft_id), Some("foo"));
+        assert_eq!(
+            session
+                .active_desktop()
+                .and_then(|d| d.workspace.task(draft_id))
+                .map(|t| t.title()),
+            Some("foo")
+        );
+        assert_eq!(
+            session.active_desktop().map(DesktopSession::error_modal),
+            Some(ErrorModalState::Closed)
+        );
+        // Verify compositor ErrorModal locks focus and dismisses cleanly via Enter/Escape.
+        if let SessionPhase::Active { desktop, .. } = &mut session.phase {
+            desktop.show_error(ErrorNoticeKind::StorageFull);
+        }
+        assert_eq!(
+            session.active_desktop().map(DesktopSession::error_modal),
+            Some(ErrorModalState::open(ErrorNoticeKind::StorageFull))
+        );
+        assert!(!session.apply(InputEvent::alt('r'), geometry));
+        assert!(session.apply(InputEvent::plain(KeyCode::Enter), geometry));
+        assert_eq!(
+            session.active_desktop().map(DesktopSession::error_modal),
+            Some(ErrorModalState::Closed)
+        );
         assert!(session.apply(InputEvent::alt('q'), geometry));
     }
 }

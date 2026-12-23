@@ -18,6 +18,7 @@ use crate::language::{
     AsciiTokens, EnglishPack, LanguagePack, QueryTokens, SystemLanguagePack, UmlautFoldedTokens,
     VerbText,
 };
+use crate::prompt::{PromptGrammar, RenameCommand, TagCommand};
 use crate::web::FixedStr;
 use crate::{
     match_weight, score_to_confidence, IntentKind, Intents, CONFIDENCE_THRESHOLD, MAX_SUGGESTIONS,
@@ -594,6 +595,33 @@ impl AppCommandSpec {
     }
 }
 
+/// Algebraic target of an OS-wide content metadata command (`title` / `tag`): either an already
+/// persisted catalog object or an open unsaved document draft materialized atomically upon
+/// confirmation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ContentTarget {
+    /// Persisted content-addressed object present in [`ContentCatalog`].
+    Saved(ContentHash),
+    /// Open unsaved document task (`TaskId::raw()`) saved atomically before applying metadata.
+    Draft(u16),
+}
+
+impl ContentTarget {
+    /// Resolves this target against `catalog`: returns `None` when a [`Self::Saved`] hash is
+    /// absent from `catalog`, `Some(Some(record))` when cataloged, or `Some(None)` for an unsaved
+    /// [`Self::Draft`] (Tell, Don't Ask).
+    #[must_use]
+    pub fn resolve_record<const MAX_RECORDS: usize>(
+        self,
+        catalog: &ContentCatalog<MAX_RECORDS>,
+    ) -> Option<Option<&ContentRecord>> {
+        match self {
+            Self::Saved(hash) => catalog.get(hash).map(Some),
+            Self::Draft(_) => Some(None),
+        }
+    }
+}
+
 /// Immutable algebraic description of a tag mutation on a cataloged content object
 /// (eliminating `add: bool` flags while supporting atomic in-place tag replacement).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -652,19 +680,20 @@ pub enum ResolvedAction {
         /// Right-aligned shortcut badge (e.g. `"U"`, `"SHIFT+W"`).
         shortcut: FixedStr<MAX_SHORTCUT_BADGE_BYTES>,
     },
-    /// OS-wide filetype-agnostic tag mutation on a cataloged content-addressed object
-    /// (`Note`, `Spreadsheet`, `Photo`, `Project`, `Document`) without stealing focus.
+    /// OS-wide filetype-agnostic tag mutation on a saved content-addressed object or unsaved
+    /// focused document draft (`Note`, `Spreadsheet`, `Photo`, `Project`, `Document`) without
+    /// stealing focus.
     TagContent {
-        /// Content-addressed target object in [`ContentCatalog`].
-        hash: ContentHash,
+        /// Persisted object or unsaved focused draft target.
+        target: ContentTarget,
         /// Validated tag edit (`Attach`, `Detach`, or atomic `Replace`).
         edit: TagEdit,
     },
-    /// OS-wide filetype-agnostic display title pinning on a cataloged content-addressed object
-    /// without stealing focus.
+    /// OS-wide filetype-agnostic display title pinning on a saved content-addressed object or
+    /// unsaved focused document draft without stealing focus.
     RenameContent {
-        /// Content-addressed target object in [`ContentCatalog`].
-        hash: ContentHash,
+        /// Persisted object or unsaved focused draft target.
+        target: ContentTarget,
         /// Validated user-chosen [`ContentTitle`] to pin on the object.
         title: ContentTitle,
     },
@@ -1214,26 +1243,12 @@ enum TagCommandMode {
     Replace(ContentTag),
 }
 
-/// Parses `"tag"` or `"tag <arg>"` into `Some(optional_arg)` when the query starts with `"tag"`.
-fn parse_tag_query(trimmed: &str) -> Option<Option<&str>> {
-    let mut parts = trimmed.split_whitespace();
-    let first = parts.next()?;
-    if !first.eq_ignore_ascii_case("tag") {
-        return None;
-    }
-    let arg = parts.next();
-    if parts.next().is_some() {
-        return None;
-    }
-    Some(arg)
-}
-
 /// Internal [`IntentLookup`] decorator suggesting existing catalog tags not yet attached to the
-/// focused object when the user types `"tag"` or `"tag <prefix>"`.
+/// focused object (or draft) when the user types `"tag "` or `"tag <prefix>"`.
 #[derive(Debug)]
 struct TagSuggestionsLookup<'a, R, const MAX_RECORDS: usize = DEFAULT_MAX_CATALOG_RECORDS> {
     origin: R,
-    target_hash: Option<ContentHash>,
+    target: Option<ContentTarget>,
     mode: TagCommandMode,
     catalog: &'a ContentCatalog<MAX_RECORDS>,
 }
@@ -1241,13 +1256,13 @@ struct TagSuggestionsLookup<'a, R, const MAX_RECORDS: usize = DEFAULT_MAX_CATALO
 impl<'a, R, const MAX_RECORDS: usize> TagSuggestionsLookup<'a, R, MAX_RECORDS> {
     const fn new(
         origin: R,
-        target_hash: Option<ContentHash>,
+        target: Option<ContentTarget>,
         mode: TagCommandMode,
         catalog: &'a ContentCatalog<MAX_RECORDS>,
     ) -> Self {
         Self {
             origin,
-            target_hash,
+            target,
             mode,
             catalog,
         }
@@ -1259,27 +1274,29 @@ impl<R: IntentLookup, const MAX_RECORDS: usize> IntentLookup
 {
     fn resolve(&self, query: &str) -> ProposalList {
         let base = self.origin.resolve(query);
-        let Some(hash) = self.target_hash else {
+        let Some(target) = self.target else {
             return base;
         };
-        let Some(record) = self.catalog.get(hash) else {
+        let Some(record) = target.resolve_record(self.catalog) else {
             return base;
         };
-        let Some(arg) = parse_tag_query(query.trim()) else {
+        let Some(invocation) = TagCommand.recognize(query) else {
             return base;
         };
-        let prefix = match arg {
-            Some(raw) => match ContentTag::parse_normalized(raw) {
+        let arg = invocation.argument().trim();
+        let prefix = if arg.is_empty() {
+            None
+        } else {
+            match ContentTag::parse_normalized(arg) {
                 Ok(parsed) => Some(parsed),
                 Err(_) => return base,
-            },
-            None => None,
+            }
         };
         let (all_tags, tag_len) = self.catalog.distinct_tags::<16>(None);
         let mut hits = [None; MAX_SUGGESTIONS];
         let mut hit_len = 0usize;
         for tag in all_tags[..tag_len].iter().flatten().copied() {
-            if record.has_tag(tag) {
+            if record.is_some_and(|rec| rec.has_tag(tag)) {
                 continue;
             }
             if let Some(pref) = prefix {
@@ -1295,7 +1312,7 @@ impl<R: IntentLookup, const MAX_RECORDS: usize> IntentLookup
                 TagCommandMode::Replace(from) => TagEdit::Replace { from, to: tag },
             };
             hits[hit_len] = Some(RankedProposal::new(
-                ResolvedAction::TagContent { hash, edit },
+                ResolvedAction::TagContent { target, edit },
                 90,
                 132u32.saturating_sub(hit_len as u32),
             ));
@@ -1313,7 +1330,7 @@ impl<R: IntentLookup, const MAX_RECORDS: usize> IntentLookup
 #[derive(Debug)]
 struct TagCommandLookup<'a, R, const MAX_RECORDS: usize = DEFAULT_MAX_CATALOG_RECORDS> {
     origin: R,
-    target_hash: Option<ContentHash>,
+    target: Option<ContentTarget>,
     mode: TagCommandMode,
     catalog: &'a ContentCatalog<MAX_RECORDS>,
 }
@@ -1321,13 +1338,13 @@ struct TagCommandLookup<'a, R, const MAX_RECORDS: usize = DEFAULT_MAX_CATALOG_RE
 impl<'a, R, const MAX_RECORDS: usize> TagCommandLookup<'a, R, MAX_RECORDS> {
     const fn new(
         origin: R,
-        target_hash: Option<ContentHash>,
+        target: Option<ContentTarget>,
         mode: TagCommandMode,
         catalog: &'a ContentCatalog<MAX_RECORDS>,
     ) -> Self {
         Self {
             origin,
-            target_hash,
+            target,
             mode,
             catalog,
         }
@@ -1339,15 +1356,16 @@ impl<R: IntentLookup, const MAX_RECORDS: usize> IntentLookup
 {
     fn resolve(&self, query: &str) -> ProposalList {
         let base = self.origin.resolve(query);
-        let Some(hash) = self.target_hash else {
+        let Some(target) = self.target else {
             return base;
         };
-        let Some(record) = self.catalog.get(hash) else {
+        let Some(record) = target.resolve_record(self.catalog) else {
             return base;
         };
-        let Some(Some(arg)) = parse_tag_query(query.trim()) else {
+        let Some(invocation) = TagCommand.recognize(query) else {
             return base;
         };
+        let arg = invocation.argument().trim();
         let Ok(tag) = ContentTag::parse_normalized(arg) else {
             return base;
         };
@@ -1355,12 +1373,14 @@ impl<R: IntentLookup, const MAX_RECORDS: usize> IntentLookup
             TagCommandMode::Replace(from) if tag != from => {
                 (TagEdit::Replace { from, to: tag }, 150)
             }
-            TagCommandMode::Replace(from) if record.has_tag(from) => (TagEdit::Detach(from), 145),
-            _ if record.has_tag(tag) => (TagEdit::Detach(tag), 145),
+            TagCommandMode::Replace(from) if record.is_some_and(|rec| rec.has_tag(from)) => {
+                (TagEdit::Detach(from), 145)
+            }
+            _ if record.is_some_and(|rec| rec.has_tag(tag)) => (TagEdit::Detach(tag), 145),
             _ => (TagEdit::Attach(tag), 145),
         };
         let mut hit = [Some(RankedProposal::new(
-            ResolvedAction::TagContent { hash, edit },
+            ResolvedAction::TagContent { target, edit },
             98,
             score,
         ))];
@@ -1370,7 +1390,8 @@ impl<R: IntentLookup, const MAX_RECORDS: usize> IntentLookup
 
 /// Named [`IntentLookup`] envelope (per R15) composing [`TagSuggestionsLookup`] (catalog tag
 /// autocomplete on `"tag "` / `"tag <prefix>"`) and [`TagCommandLookup`] (`"tag <name>"` toggle
-/// or atomic in-place replacement) for any saved content object across every file type.
+/// or atomic in-place replacement) for any saved content object or unsaved focused draft across
+/// every file type.
 #[derive(Debug)]
 pub struct TagContentLookup<'a, R, const MAX_RECORDS: usize = DEFAULT_MAX_CATALOG_RECORDS> {
     inner: TagCommandLookup<'a, TagSuggestionsLookup<'a, R, MAX_RECORDS>, MAX_RECORDS>,
@@ -1381,10 +1402,10 @@ impl<'a, R, const MAX_RECORDS: usize> TagContentLookup<'a, R, MAX_RECORDS> {
     #[must_use]
     pub const fn new(
         origin: R,
-        target_hash: Option<ContentHash>,
+        target: Option<ContentTarget>,
         catalog: &'a ContentCatalog<MAX_RECORDS>,
     ) -> Self {
-        Self::with_mode(origin, target_hash, TagCommandMode::Toggle, catalog)
+        Self::with_mode(origin, target, TagCommandMode::Toggle, catalog)
     }
 
     /// Secondary constructor scoped to editing an existing tag chip `from` (proposing atomic
@@ -1392,23 +1413,23 @@ impl<'a, R, const MAX_RECORDS: usize> TagContentLookup<'a, R, MAX_RECORDS> {
     #[must_use]
     pub const fn replacing(
         origin: R,
-        target_hash: Option<ContentHash>,
+        target: Option<ContentTarget>,
         from: ContentTag,
         catalog: &'a ContentCatalog<MAX_RECORDS>,
     ) -> Self {
-        Self::with_mode(origin, target_hash, TagCommandMode::Replace(from), catalog)
+        Self::with_mode(origin, target, TagCommandMode::Replace(from), catalog)
     }
 
     const fn with_mode(
         origin: R,
-        target_hash: Option<ContentHash>,
+        target: Option<ContentTarget>,
         mode: TagCommandMode,
         catalog: &'a ContentCatalog<MAX_RECORDS>,
     ) -> Self {
         Self {
             inner: TagCommandLookup::new(
-                TagSuggestionsLookup::new(origin, target_hash, mode, catalog),
-                target_hash,
+                TagSuggestionsLookup::new(origin, target, mode, catalog),
+                target,
                 mode,
                 catalog,
             ),
@@ -1426,11 +1447,11 @@ impl<R: IntentLookup, const MAX_RECORDS: usize> IntentLookup
 
 /// [`IntentLookup`] decorator parsing the OS-wide filetype-agnostic rename command
 /// (`title <name>` / `titel <name>` / `rename <name>` / `umbenennen <name>`) targeting the
-/// currently focused saved content object.
+/// currently focused saved content object or unsaved document draft.
 #[derive(Debug)]
 pub struct RenameContentLookup<'a, R, const MAX_RECORDS: usize = DEFAULT_MAX_CATALOG_RECORDS> {
     origin: R,
-    target_hash: Option<ContentHash>,
+    target: Option<ContentTarget>,
     catalog: &'a ContentCatalog<MAX_RECORDS>,
 }
 
@@ -1439,28 +1460,14 @@ impl<'a, R, const MAX_RECORDS: usize> RenameContentLookup<'a, R, MAX_RECORDS> {
     #[must_use]
     pub const fn new(
         origin: R,
-        target_hash: Option<ContentHash>,
+        target: Option<ContentTarget>,
         catalog: &'a ContentCatalog<MAX_RECORDS>,
     ) -> Self {
         Self {
             origin,
-            target_hash,
+            target,
             catalog,
         }
-    }
-
-    fn parse_rename_command(trimmed: &str) -> Option<ContentTitle> {
-        let split_pos = trimmed.find(char::is_whitespace)?;
-        let cmd = &trimmed[..split_pos];
-        let is_rename = cmd.eq_ignore_ascii_case("title")
-            || cmd.eq_ignore_ascii_case("titel")
-            || cmd.eq_ignore_ascii_case("rename")
-            || cmd.eq_ignore_ascii_case("umbenennen");
-        if !is_rename {
-            return None;
-        }
-        let rest = trimmed[split_pos..].trim();
-        ContentTitle::parse(rest).ok()
     }
 }
 
@@ -1469,17 +1476,20 @@ impl<R: IntentLookup, const MAX_RECORDS: usize> IntentLookup
 {
     fn resolve(&self, query: &str) -> ProposalList {
         let base = self.origin.resolve(query);
-        let Some(hash) = self.target_hash else {
+        let Some(target) = self.target else {
             return base;
         };
-        if self.catalog.get(hash).is_none() {
+        if target.resolve_record(self.catalog).is_none() {
             return base;
         }
-        let Some(title) = Self::parse_rename_command(query.trim()) else {
+        let Some(invocation) = RenameCommand.recognize(query) else {
+            return base;
+        };
+        let Ok(title) = ContentTitle::parse(invocation.argument().trim()) else {
             return base;
         };
         let mut hit = [Some(RankedProposal::new(
-            ResolvedAction::RenameContent { hash, title },
+            ResolvedAction::RenameContent { target, title },
             98,
             148,
         ))];
@@ -2458,13 +2468,14 @@ mod tests {
         );
 
         // 4. TagContentLookup works identically on ANY ContentKind (here: Photo!).
-        let tagger = TagContentLookup::new(search, Some(photo_hash), &catalog);
+        let saved_photo = ContentTarget::Saved(photo_hash);
+        let tagger = TagContentLookup::new(search, Some(saved_photo), &catalog);
         // Bare `"tag "` suggests existing unattached catalog tags (`#arbeit`).
         let suggested = tagger.resolve("tag ");
         assert_eq!(
             suggested.top().unwrap().action(),
             ResolvedAction::TagContent {
-                hash: photo_hash,
+                target: saved_photo,
                 edit: TagEdit::Attach(arbeit),
             }
         );
@@ -2473,7 +2484,7 @@ mod tests {
         assert_eq!(
             add_hit.top().unwrap().action(),
             ResolvedAction::TagContent {
-                hash: photo_hash,
+                target: saved_photo,
                 edit: TagEdit::Attach(ContentTag::parse("buecher").unwrap()),
             }
         );
@@ -2490,7 +2501,7 @@ mod tests {
         assert_eq!(
             toggle_hit.top().unwrap().action(),
             ResolvedAction::TagContent {
-                hash: photo_hash,
+                target: saved_photo,
                 edit: TagEdit::Detach(privat),
             }
         );
@@ -2506,7 +2517,7 @@ mod tests {
         // 5. Replacing mode (entered by selecting an existing tag chip) proposes atomic Replace!
         let replacer = TagContentLookup::replacing(
             ContentSearchLookup::new(engine, &catalog),
-            Some(photo_hash),
+            Some(saved_photo),
             privat,
             &catalog,
         );
@@ -2515,7 +2526,7 @@ mod tests {
         assert_eq!(
             replace_hit.top().unwrap().action(),
             ResolvedAction::TagContent {
-                hash: photo_hash,
+                target: saved_photo,
                 edit: TagEdit::Replace {
                     from: privat,
                     to: urlaub,
@@ -2534,7 +2545,7 @@ mod tests {
         assert_eq!(
             replacer.resolve("tag privat").top().unwrap().action(),
             ResolvedAction::TagContent {
-                hash: photo_hash,
+                target: saved_photo,
                 edit: TagEdit::Detach(privat),
             }
         );
@@ -2542,14 +2553,14 @@ mod tests {
         // 6. RenameContentLookup pins a user-chosen title in DE (`titel ...`) and EN (`title ...`).
         let renamer = RenameContentLookup::new(
             ContentSearchLookup::new(engine, &catalog),
-            Some(photo_hash),
+            Some(saved_photo),
             &catalog,
         );
         let renamed = renamer.resolve("titel Sommerurlaub 2026");
         assert_eq!(
             renamed.top().unwrap().action(),
             ResolvedAction::RenameContent {
-                hash: photo_hash,
+                target: saved_photo,
                 title: ContentTitle::parse("Sommerurlaub 2026").unwrap(),
             }
         );
@@ -2560,6 +2571,30 @@ mod tests {
                 .label_for(&GermanPack::new())
                 .as_str(),
             "Umbenennen: Sommerurlaub 2026"
+        );
+
+        // 7. Unsaved document drafts (`ContentTarget::Draft`) also resolve rename & tag commands
+        //    immediately so users never hit a "ghost file" wall before first save.
+        let draft = ContentTarget::Draft(7);
+        let draft_tagger = TagContentLookup::new(
+            ContentSearchLookup::new(engine, &catalog),
+            Some(draft),
+            &catalog,
+        );
+        assert_eq!(
+            draft_tagger.resolve("tag arbeit").top().unwrap().action(),
+            ResolvedAction::TagContent {
+                target: draft,
+                edit: TagEdit::Attach(arbeit),
+            }
+        );
+        let draft_renamer = RenameContentLookup::new(draft_tagger, Some(draft), &catalog);
+        assert_eq!(
+            draft_renamer.resolve("title foo").top().unwrap().action(),
+            ResolvedAction::RenameContent {
+                target: draft,
+                title: ContentTitle::parse("foo").unwrap(),
+            }
         );
     }
 }

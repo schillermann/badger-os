@@ -23,6 +23,9 @@ pub enum ChunkKind {
     Branch,
     /// Serialized container-root and pin catalog snapshot.
     Catalog,
+    /// Merkle reference node anchoring `1..=14` child [`ContentHash`] references so GC traces
+    /// linked object graphs under a single root without per-object pins.
+    RefNode,
 }
 
 impl ChunkKind {
@@ -31,6 +34,7 @@ impl ChunkKind {
             Self::Leaf => 1,
             Self::Branch => 2,
             Self::Catalog => 3,
+            Self::RefNode => 4,
         }
     }
 
@@ -39,6 +43,7 @@ impl ChunkKind {
             1 => Some(Self::Leaf),
             2 => Some(Self::Branch),
             3 => Some(Self::Catalog),
+            4 => Some(Self::RefNode),
             _ => None,
         }
     }
@@ -101,6 +106,20 @@ impl ChunkBlock {
         }
         let len = 8 + children.len() * HASH_LEN;
         Self::from_raw(ChunkKind::Branch, &payload[..len])
+    }
+
+    /// Constructs a [`ChunkKind::RefNode`] anchoring `children` (`1..=14` hashes).
+    pub fn ref_node(children: &[ContentHash]) -> Result<Self, ChunkFault> {
+        if children.is_empty() || children.len() > BRANCH_FANOUT {
+            return Err(ChunkFault::InvalidPayloadLength);
+        }
+        let mut payload = [0u8; MAX_LEAF_PAYLOAD];
+        for (idx, child) in children.iter().enumerate() {
+            let start = idx * HASH_LEN;
+            payload[start..start + HASH_LEN].copy_from_slice(child.as_bytes());
+        }
+        let len = children.len() * HASH_LEN;
+        Self::from_raw(ChunkKind::RefNode, &payload[..len])
     }
 
     fn from_raw(kind: ChunkKind, data: &[u8]) -> Result<Self, ChunkFault> {
@@ -175,6 +194,29 @@ impl ChunkBlock {
             .ok_or(ChunkFault::InvalidPayloadLength)
     }
 
+    /// Returns the number of child hashes stored in a `RefNode`.
+    pub fn ref_child_count(&self) -> Result<usize, ChunkFault> {
+        if self.kind != ChunkKind::RefNode {
+            return Err(ChunkFault::InvalidKind);
+        }
+        let payload = self.payload();
+        if payload.is_empty() || !payload.len().is_multiple_of(HASH_LEN) {
+            return Err(ChunkFault::InvalidPayloadLength);
+        }
+        Ok(payload.len() / HASH_LEN)
+    }
+
+    /// Returns the `index`-th child [`ContentHash`] of a `RefNode`.
+    pub fn ref_child(&self, index: usize) -> Result<ContentHash, ChunkFault> {
+        let count = self.ref_child_count()?;
+        if index >= count {
+            return Err(ChunkFault::InvalidPayloadLength);
+        }
+        let start = index * HASH_LEN;
+        ContentHash::from_slice(&self.payload()[start..start + HASH_LEN])
+            .ok_or(ChunkFault::InvalidPayloadLength)
+    }
+
     /// Serializes this chunk into a 512-byte on-disk block.
     #[must_use]
     pub fn encode(&self) -> [u8; BLOCK_SIZE] {
@@ -209,6 +251,11 @@ impl ChunkBlock {
         if kind == ChunkKind::Branch {
             let plen = usize::from(payload_len);
             if plen < 8 + HASH_LEN || !(plen - 8).is_multiple_of(HASH_LEN) {
+                return Err(ChunkFault::InvalidPayloadLength);
+            }
+        } else if kind == ChunkKind::RefNode {
+            let plen = usize::from(payload_len);
+            if plen == 0 || !plen.is_multiple_of(HASH_LEN) {
                 return Err(ChunkFault::InvalidPayloadLength);
             }
         }

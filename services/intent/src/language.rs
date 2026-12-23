@@ -213,17 +213,76 @@ impl MetadataPrefixes {
     }
 }
 
-/// Immutable localized action prefixes used when formatting proposal rows (4 cohesive fields).
+/// Immutable localized parameter placeholders for parameterized Intent commands (2 cohesive
+/// fields).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommandPlaceholders {
+    rename: &'static str,
+    tag: &'static str,
+}
+
+impl CommandPlaceholders {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(rename: &'static str, tag: &'static str) -> Self {
+        Self { rename, tag }
+    }
+
+    /// English default command parameter placeholders.
+    #[must_use]
+    pub const fn english() -> Self {
+        Self::new("New title", "Tag name")
+    }
+
+    /// German command parameter placeholders.
+    #[must_use]
+    pub const fn german() -> Self {
+        Self::new("Neuer Titel", "Tag-Name")
+    }
+
+    /// Placeholder shown after a rename command while no title has been typed yet.
+    #[must_use]
+    pub const fn rename(self) -> &'static str {
+        self.rename
+    }
+
+    /// Placeholder shown after a tag command while no tag name has been typed yet.
+    #[must_use]
+    pub const fn tag(self) -> &'static str {
+        self.tag
+    }
+}
+
+/// Immutable localized action prefixes used when formatting proposal rows (5 cohesive fields).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProposalPrefixes {
     switch_to: &'static str,
     launch: &'static str,
     open: &'static str,
     metadata: MetadataPrefixes,
+    placeholders: CommandPlaceholders,
 }
 
 impl ProposalPrefixes {
     /// Code-free primary constructor.
+    #[must_use]
+    pub const fn from_all(
+        switch_to: &'static str,
+        launch: &'static str,
+        open: &'static str,
+        metadata: MetadataPrefixes,
+        placeholders: CommandPlaceholders,
+    ) -> Self {
+        Self {
+            switch_to,
+            launch,
+            open,
+            metadata,
+            placeholders,
+        }
+    }
+
+    /// Secondary constructor using English default command parameter placeholders.
     #[must_use]
     pub const fn from_parts(
         switch_to: &'static str,
@@ -231,30 +290,55 @@ impl ProposalPrefixes {
         open: &'static str,
         metadata: MetadataPrefixes,
     ) -> Self {
-        Self {
+        Self::from_all(
             switch_to,
             launch,
             open,
             metadata,
-        }
+            CommandPlaceholders::english(),
+        )
     }
 
-    /// Secondary constructor using English default metadata prefixes.
+    /// Secondary constructor using English default metadata prefixes and command placeholders.
     #[must_use]
     pub const fn new(switch_to: &'static str, launch: &'static str, open: &'static str) -> Self {
-        Self::from_parts(switch_to, launch, open, MetadataPrefixes::english())
+        Self::from_all(
+            switch_to,
+            launch,
+            open,
+            MetadataPrefixes::english(),
+            CommandPlaceholders::english(),
+        )
     }
 
     /// Returns a new immutable [`ProposalPrefixes`] carrying `metadata`.
     #[must_use]
     pub const fn with_metadata(self, metadata: MetadataPrefixes) -> Self {
-        Self::from_parts(self.switch_to, self.launch, self.open, metadata)
+        Self::from_all(
+            self.switch_to,
+            self.launch,
+            self.open,
+            metadata,
+            self.placeholders,
+        )
+    }
+
+    /// Returns a new immutable [`ProposalPrefixes`] carrying `placeholders`.
+    #[must_use]
+    pub const fn with_placeholders(self, placeholders: CommandPlaceholders) -> Self {
+        Self::from_all(
+            self.switch_to,
+            self.launch,
+            self.open,
+            self.metadata,
+            placeholders,
+        )
     }
 
     /// Returns a new immutable [`ProposalPrefixes`] with localized tag prefixes.
     #[must_use]
     pub const fn with_tag_prefixes(self, tag_add: &'static str, tag_remove: &'static str) -> Self {
-        Self::from_parts(
+        Self::from_all(
             self.switch_to,
             self.launch,
             self.open,
@@ -265,6 +349,7 @@ impl ProposalPrefixes {
                 self.metadata.rename,
                 self.metadata.rename_command,
             ),
+            self.placeholders,
         )
     }
 
@@ -314,6 +399,18 @@ impl ProposalPrefixes {
     #[must_use]
     pub const fn rename_command(self) -> &'static str {
         self.metadata.rename_command()
+    }
+
+    /// Localized parameter placeholder shown after a rename command (`"New title"` / `"Neuer Titel"`).
+    #[must_use]
+    pub const fn rename_placeholder(self) -> &'static str {
+        self.placeholders.rename()
+    }
+
+    /// Localized parameter placeholder shown after a tag command (`"Tag name"` / `"Tag-Name"`).
+    #[must_use]
+    pub const fn tag_placeholder(self) -> &'static str {
+        self.placeholders.tag()
     }
 }
 
@@ -729,7 +826,7 @@ impl LanguagePack for EnglishPack {
             StandardVerb::Paste => VerbText::new("Paste", "paste insert"),
             StandardVerb::Bold => VerbText::new("Bold", "bold strong"),
             StandardVerb::Italic => VerbText::new("Italic", "italic emphasis"),
-            StandardVerb::Heading => VerbText::new("Heading", "heading title header"),
+            StandardVerb::Heading => VerbText::new("Heading", "heading header"),
             StandardVerb::List => VerbText::new("List", "list bullet item"),
             StandardVerb::ZoomIn => VerbText::new("Zoom In", "zoom in detail"),
             StandardVerb::ZoomOut => VerbText::new("Zoom Out", "zoom out outline"),
@@ -855,7 +952,7 @@ impl LanguagePack for GermanPack {
             StandardVerb::Paste => VerbText::new("Einfügen", "einfuegen"),
             StandardVerb::Bold => VerbText::new("Fett", "fett stark"),
             StandardVerb::Italic => VerbText::new("Kursiv", "kursiv schraeg"),
-            StandardVerb::Heading => VerbText::new("Überschrift", "ueberschrift titel"),
+            StandardVerb::Heading => VerbText::new("Überschrift", "ueberschrift"),
             StandardVerb::List => VerbText::new("Liste", "liste aufzaehlung"),
             StandardVerb::ZoomIn => VerbText::new("Vergrößern", "vergroessern detail reinzoomen"),
             StandardVerb::ZoomOut => {
@@ -934,6 +1031,7 @@ impl LanguagePack for GermanPack {
     fn proposal_prefixes(&self) -> ProposalPrefixes {
         ProposalPrefixes::new("Wechseln zu", "Starten", "Öffnen")
             .with_metadata(MetadataPrefixes::german())
+            .with_placeholders(CommandPlaceholders::german())
     }
 }
 

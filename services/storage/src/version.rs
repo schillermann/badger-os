@@ -16,8 +16,8 @@ use badger_store::{ContentHash, ObjectStore, RootId, StoreFault};
 
 use crate::tree::{AuditSink, RingAuditLog};
 
-/// Default maximum logical versioned objects tracked by [`StoreVersionedObjects`] (`8`).
-pub const DEFAULT_MAX_VERSIONED_OBJECTS: usize = 8;
+/// Default maximum logical versioned objects tracked by [`StoreVersionedObjects`] (`32`).
+pub const DEFAULT_MAX_VERSIONED_OBJECTS: usize = 32;
 
 /// Default maximum retained versions per logical object (`6`).
 pub const DEFAULT_MAX_VERSIONS: usize = 6;
@@ -547,6 +547,23 @@ impl VersionRegistry {
             .any(|entry| entry.history.contains_hash(hash))
     }
 
+    fn collect_unique_hashes(&self, out: &mut [ContentHash]) -> usize {
+        let mut count = 0usize;
+        for entry in self.entries[..self.len].iter().flatten() {
+            for version in entry.history.iter() {
+                let hash = version.hash();
+                if hash.is_zero() || out[..count].contains(&hash) {
+                    continue;
+                }
+                if count < out.len() {
+                    out[count] = hash;
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
     fn with_updated(&self, id: ObjectId, history: VersionHistory) -> Result<Self, VersionFault> {
         let mut next = self.entries;
         let next_id = self.next_id.max(id.raw().saturating_add(1));
@@ -773,7 +790,11 @@ impl<'a> StoreLedger<'a> {
     ) -> Result<(), VersionFault> {
         let mut encoded = [0u8; VERSION_REGISTRY_MAX_ENCODED_BYTES];
         let encoded_len = updated.encode(&mut encoded)?;
-        let reg_hash = self.store.put_object(&encoded[..encoded_len])?;
+        let mut refs = [ContentHash::ZERO; DEFAULT_MAX_VERSIONED_OBJECTS * DEFAULT_MAX_VERSIONS];
+        let ref_len = updated.collect_unique_hashes(&mut refs);
+        let reg_hash = self
+            .store
+            .put_linked_object(&encoded[..encoded_len], &refs[..ref_len])?;
         self.store.set_root(self.root, reg_hash)?;
         let _ = self.store.commit()?;
         *registry = updated;
@@ -824,12 +845,6 @@ impl<'a> StoreLedger<'a> {
         let next_history = existing.with_appended(next_version)?;
         let updated = registry.with_updated(id, next_history)?;
 
-        if !registry.references_hash(stored_hash) {
-            if let Err(err) = self.store.pin_root(stored_hash) {
-                self.store.discard_batch();
-                return Err(VersionFault::Store(err));
-            }
-        }
         if let Err(err) = self.persist_registry(registry, updated) {
             self.store.discard_batch();
             return Err(err);
@@ -877,14 +892,12 @@ impl<'a> StoreLedger<'a> {
         max_autosaves: usize,
     ) -> Result<usize, VersionFault> {
         let mut current = registry.history(id);
-        let mut evicted = [None; DEFAULT_MAX_VERSIONS];
         let mut pruned = 0usize;
         while current.prunable_autosaves() > max_autosaves {
             let (next, removed) = current.without_oldest_autosave();
-            let Some(version) = removed else {
+            if removed.is_none() {
                 break;
-            };
-            evicted[pruned] = Some(version.hash());
+            }
             pruned += 1;
             current = next;
         }
@@ -892,11 +905,6 @@ impl<'a> StoreLedger<'a> {
             return Ok(0);
         }
         let updated = registry.with_updated(id, current)?;
-        for hash in evicted[..pruned].iter().flatten().copied() {
-            if !updated.references_hash(hash) {
-                let _ = self.store.unpin_root(hash);
-            }
-        }
         if let Err(err) = self.persist_registry(registry, updated) {
             self.store.discard_batch();
             return Err(err);

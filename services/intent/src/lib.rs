@@ -21,6 +21,7 @@
 pub mod dispatch;
 pub mod language;
 pub mod profile_store;
+pub mod prompt;
 pub mod resolver;
 pub mod web;
 
@@ -36,10 +37,10 @@ pub use dispatch::{
     DEFAULT_DISPATCH_AUDIT_CAP, DEFAULT_MAX_ISOLATED_APPS, MAX_CONFIRMATION_BYTES,
 };
 pub use language::{
-    AsciiTokens, EnglishPack, FakeLanguagePack, FallbackLanguagePack, GermanPack, LanguagePack,
-    MetadataPrefixes, PackTokens, ProposalPrefixes, QueryTokens, QuickActionVocab, SeedEntry,
-    StopwordFilteredTokens, SystemLanguagePack, UmlautFoldedTokens, VerbText, DE_SEEDS,
-    DE_STOPWORDS, EN_SEEDS, EN_STOPWORDS,
+    AsciiTokens, CommandPlaceholders, EnglishPack, FakeLanguagePack, FallbackLanguagePack,
+    GermanPack, LanguagePack, MetadataPrefixes, PackTokens, ProposalPrefixes, QueryTokens,
+    QuickActionVocab, SeedEntry, StopwordFilteredTokens, SystemLanguagePack, UmlautFoldedTokens,
+    VerbText, DE_SEEDS, DE_STOPWORDS, EN_SEEDS, EN_STOPWORDS,
 };
 pub use profile_store::{
     AuditedProfileVault, CachedProfileVault, FakeProfileVault, ProfileAuditEvent, ProfileAuditSink,
@@ -47,14 +48,18 @@ pub use profile_store::{
     DEFAULT_PROFILE_AUDIT_CAP, DEFAULT_PROFILE_PATH, PROFILE_FORMAT_VERSION, PROFILE_MAGIC,
     PROFILE_MAX_ENCODED_BYTES,
 };
+pub use prompt::{
+    CommandInvocation, ContentCommands, FakePromptGrammar, IntentPrompt, NoCommands,
+    PromptCommandKind, PromptGrammar, RenameCommand, TagCommand,
+};
 pub use resolver::{
     AppCommandLookup, AppCommandSpec, ChainedInlineSource, CommandText, ContentSearchLookup,
-    FakeIntentLookup, InlineAnswer, InlineAnswerLookup, InlineAnswerSource, IntentLookup,
-    ManifestIntentEntry, ManifestLookup, OfflineOnlyLookup, OpenTaskLookup, OpenTaskRef,
-    PrefixedInlineSource, ProposalList, QuickAction, QuickActionLookup, RankedProposal,
-    RenameContentLookup, ResolvedAction, StandardVerb, StickyIntentLookup, TagContentLookup,
-    TagEdit, DEFAULT_MAX_MANIFEST_ENTRIES, DEFAULT_MAX_OPEN_TASKS, MAX_ENTRY_SEEDS,
-    MAX_PROPOSAL_LABEL_BYTES, MAX_PROPOSAL_TITLE_BYTES, MAX_SHORTCUT_BADGE_BYTES,
+    ContentTarget, FakeIntentLookup, InlineAnswer, InlineAnswerLookup, InlineAnswerSource,
+    IntentLookup, ManifestIntentEntry, ManifestLookup, OfflineOnlyLookup, OpenTaskLookup,
+    OpenTaskRef, PrefixedInlineSource, ProposalList, QuickAction, QuickActionLookup,
+    RankedProposal, RenameContentLookup, ResolvedAction, StandardVerb, StickyIntentLookup,
+    TagContentLookup, TagEdit, DEFAULT_MAX_MANIFEST_ENTRIES, DEFAULT_MAX_OPEN_TASKS,
+    MAX_ENTRY_SEEDS, MAX_PROPOSAL_LABEL_BYTES, MAX_PROPOSAL_TITLE_BYTES, MAX_SHORTCUT_BADGE_BYTES,
     MAX_STICKY_QUERY_BYTES,
 };
 pub use web::{FakeWebSearch, FixedStr, WebResult, WebSearch, WebSearchResults, MAX_WEB_RESULTS};

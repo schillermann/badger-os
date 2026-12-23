@@ -10,10 +10,10 @@ use std::time::{Duration, Instant};
 use crate::cargo::{ArtifactProfile, DesktopDeviceProfile, DeviceProfile, HeadlessDeviceProfile};
 use crate::task::{AnnouncedTask, DynamicProcess, Task, TaskPipeline};
 
-const VIRTIO_BLK_IMAGE_BYTES: usize = 64 * 1024;
+const VIRTIO_BLK_IMAGE_BYTES: usize = 256 * 1024;
 const VIRTIO_NET_MAC: &str = "52:54:00:12:34:56";
 
-/// Scratch 64 KiB raw block image backing QEMU `virt`'s `virtio-blk-device`.
+/// Scratch 256 KiB raw block image backing QEMU `virt`'s `virtio-blk-device`.
 struct ScratchVirtioDisk {
     path: PathBuf,
 }
@@ -257,7 +257,7 @@ impl<'a, D: DeviceProfile> BootTranscript<'a, D> {
             return BootVerdict::Panicked;
         }
         let core_ready = text.contains(
-            "[VIRTIO] Self-test ok: VirtIO-Blk (128 sectors R/W) & VirtIO-Net (52:54:00:12:34:56) + 3-tier NetCap verified\r\n",
+            "[VIRTIO] Self-test ok: VirtIO-Blk (512 sectors R/W) & VirtIO-Net (52:54:00:12:34:56) + 3-tier NetCap verified\r\n",
         ) && text.contains(
             "[INIT ] Root Capability Authority verified (3 services from declarative manifest, sealed)\r\n",
         ) && text.contains("[FDT  ] Board 'linux,dummy-virt'")
@@ -1080,10 +1080,10 @@ mod tests {
             b"[FDT  ] Board 'linux,dummy-virt' (CPUs=4, RAM=0x40000000..0x48000000 (128 MiB), reserved=1, devs=8, virtio=32)\r\n",
         );
         transcript.append(
-            b"[VIRTIO] Self-test ok: VirtIO-Blk (128 sectors R/W) & VirtIO-Net (52:54:00:12:34:56) + 3-tier NetCap verified\r\n",
+            b"[VIRTIO] Self-test ok: VirtIO-Blk (512 sectors R/W) & VirtIO-Net (52:54:00:12:34:56) + 3-tier NetCap verified\r\n",
         );
         transcript.append(
-            b"[GFX  ] Self-test ok: VirtIO-GPU (1280x800, dirty-rect scanout, 2 flushes) & VirtIO-Input (1x CapsLock+WASD) verified\r\n",
+            b"[GFX  ] Self-test ok: VirtIO-GPU (1280x800, dirty-rect scanout, 2 flushes) & VirtIO-Input (Alt shortcuts) verified\r\n",
         );
         transcript.append(
             b"[INIT ] Root Capability Authority verified (3 services from declarative manifest, sealed)\r\n",

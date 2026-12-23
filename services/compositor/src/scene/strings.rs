@@ -5,7 +5,61 @@
 use badger_abi::{DefaultLocalized, LanguageEntry, LanguageTag};
 use badger_intent::SystemLanguagePack;
 
-use crate::scene::nav::{KeyHint, NavFocus, PowerAction, RegionTab, ShortcutSheet};
+use crate::scene::nav::{
+    ErrorNoticeKind, KeyHint, NavFocus, PowerAction, RegionTab, ShortcutSheet,
+};
+
+/// Immutable localized text bundle rendered inside the centered [`crate::layer::ErrorModalLayer`]
+/// (4 cohesive fields, code-free primary constructor).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ErrorModalText {
+    tag: &'static str,
+    title: &'static str,
+    detail: &'static str,
+    footer: &'static str,
+}
+
+impl ErrorModalText {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(
+        tag: &'static str,
+        title: &'static str,
+        detail: &'static str,
+        footer: &'static str,
+    ) -> Self {
+        Self {
+            tag,
+            title,
+            detail,
+            footer,
+        }
+    }
+
+    /// Upper category tag rendered in `theme.err` (e.g. `"ERROR"` / `"FEHLER"`).
+    #[must_use]
+    pub const fn tag(self) -> &'static str {
+        self.tag
+    }
+
+    /// Primary error heading.
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        self.title
+    }
+
+    /// Concise human-readable explanation of why the action failed.
+    #[must_use]
+    pub const fn detail(self) -> &'static str {
+        self.detail
+    }
+
+    /// Dismissal legend rendered in the modal footer.
+    #[must_use]
+    pub const fn footer(self) -> &'static str {
+        self.footer
+    }
+}
 
 /// Static catalog of localized command-bar hints and desktop shortcut sheets for one language.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,6 +73,7 @@ struct DesktopHintCatalog {
     header_hints: &'static [KeyHint],
     power_modal_hints: &'static [KeyHint],
     shortcut_popup_hints: &'static [KeyHint],
+    error_modal_hints: &'static [KeyHint],
     all_shortcuts_hint: KeyHint,
     typing_sheet: ShortcutSheet,
     status_sheet: ShortcutSheet,
@@ -38,6 +93,7 @@ struct OverlayText {
     power_footer: &'static str,
     shortcuts_header: &'static str,
     shortcuts_footer: &'static str,
+    error_notices: [ErrorModalText; 6],
 }
 
 const EN_TYPING_HINTS: [KeyHint; 9] = [
@@ -91,14 +147,16 @@ const EN_POWER_MODAL_HINTS: [KeyHint; 3] = [
     KeyHint::new("ESC", "CANCEL"),
 ];
 const EN_SHORTCUT_POPUP_HINTS: [KeyHint; 1] = [KeyHint::new("ESC / ALT+?", "CLOSE")];
+const EN_ERROR_MODAL_HINTS: [KeyHint; 1] = [KeyHint::new("ENTER / ESC", "CLOSE")];
 
-const EN_TYPING_SHEET: [KeyHint; 8] = [
+const EN_TYPING_SHEET: [KeyHint; 9] = [
     KeyHint::new("ALT+SPACE", "INTENT SEARCH"),
     KeyHint::new("ALT+I", "TITLE & TAGS"),
     KeyHint::new("ALT+S", "STATUS PILL"),
-    KeyHint::new("ALT+A", "APP / SPLIT FOCUS"),
+    KeyHint::new("ALT+A", "ACTIVE APP"),
     KeyHint::new("ALT+R", "ACTIVE TASKS RAIL"),
     KeyHint::new("ALT+T", "SPLIT VIEW"),
+    KeyHint::new("ALT+TAB", "SWITCH SPLIT"),
     KeyHint::new("ALT+F", "FULLSCREEN"),
     KeyHint::new("ALT+Q", "CLOSE TASK"),
 ];
@@ -147,6 +205,7 @@ const EN_HINTS: DesktopHintCatalog = DesktopHintCatalog {
     header_hints: &EN_HEADER_HINTS,
     power_modal_hints: &EN_POWER_MODAL_HINTS,
     shortcut_popup_hints: &EN_SHORTCUT_POPUP_HINTS,
+    error_modal_hints: &EN_ERROR_MODAL_HINTS,
     all_shortcuts_hint: KeyHint::new("ALT+?", "ALL"),
     typing_sheet: ShortcutSheet::new("DESKTOP", &EN_TYPING_SHEET),
     status_sheet: ShortcutSheet::new("STATUS PILL", &EN_STATUS_SHEET),
@@ -164,6 +223,44 @@ const EN_OVERLAY: OverlayText = OverlayText {
     power_footer: "[W/S] PICK [ENTER] OK [ESC]",
     shortcuts_header: "SHORTCUTS",
     shortcuts_footer: "[ESC / ALT+?] CLOSE",
+    error_notices: [
+        ErrorModalText::new(
+            "STORAGE ERROR",
+            "STORAGE FULL",
+            "No free blocks remain on the disk volume.",
+            "[ENTER / ESC] CLOSE",
+        ),
+        ErrorModalText::new(
+            "STORAGE ERROR",
+            "CATALOG LIMIT REACHED",
+            "Maximum number of stored documents reached.",
+            "[ENTER / ESC] CLOSE",
+        ),
+        ErrorModalText::new(
+            "STORAGE ERROR",
+            "SAVE FAILED",
+            "The document could not be written to storage.",
+            "[ENTER / ESC] CLOSE",
+        ),
+        ErrorModalText::new(
+            "INTENT ERROR",
+            "RENAME FAILED",
+            "The new document title could not be saved.",
+            "[ENTER / ESC] CLOSE",
+        ),
+        ErrorModalText::new(
+            "INTENT ERROR",
+            "TAG UPDATE FAILED",
+            "The document tag change could not be saved.",
+            "[ENTER / ESC] CLOSE",
+        ),
+        ErrorModalText::new(
+            "STORAGE ERROR",
+            "OPEN FAILED",
+            "The selected document could not be loaded.",
+            "[ENTER / ESC] CLOSE",
+        ),
+    ],
 };
 
 const DE_TYPING_HINTS: [KeyHint; 9] = [
@@ -217,14 +314,16 @@ const DE_POWER_MODAL_HINTS: [KeyHint; 3] = [
     KeyHint::new("ESC", "ABBRECHEN"),
 ];
 const DE_SHORTCUT_POPUP_HINTS: [KeyHint; 1] = [KeyHint::new("ESC / ALT+?", "SCHLIESSEN")];
+const DE_ERROR_MODAL_HINTS: [KeyHint; 1] = [KeyHint::new("ENTER / ESC", "SCHLIESSEN")];
 
-const DE_TYPING_SHEET: [KeyHint; 8] = [
+const DE_TYPING_SHEET: [KeyHint; 9] = [
     KeyHint::new("ALT+SPACE", "INTENT-SUCHE"),
     KeyHint::new("ALT+I", "TITEL & TAGS"),
     KeyHint::new("ALT+S", "STATUSLEISTE"),
-    KeyHint::new("ALT+A", "APP / SPLIT-FOKUS"),
+    KeyHint::new("ALT+A", "AKTIVE APP"),
     KeyHint::new("ALT+R", "AKTIVE AUFGABEN"),
     KeyHint::new("ALT+T", "GETEILTE ANSICHT"),
+    KeyHint::new("ALT+TAB", "SPLIT WECHSELN"),
     KeyHint::new("ALT+F", "VOLLBILD"),
     KeyHint::new("ALT+Q", "AUFGABE SCHLIESSEN"),
 ];
@@ -273,6 +372,7 @@ const DE_HINTS: DesktopHintCatalog = DesktopHintCatalog {
     header_hints: &DE_HEADER_HINTS,
     power_modal_hints: &DE_POWER_MODAL_HINTS,
     shortcut_popup_hints: &DE_SHORTCUT_POPUP_HINTS,
+    error_modal_hints: &DE_ERROR_MODAL_HINTS,
     all_shortcuts_hint: KeyHint::new("ALT+?", "ALLE"),
     typing_sheet: ShortcutSheet::new("DESKTOP", &DE_TYPING_SHEET),
     status_sheet: ShortcutSheet::new("STATUSLEISTE", &DE_STATUS_SHEET),
@@ -290,6 +390,44 @@ const DE_OVERLAY: OverlayText = OverlayText {
     power_footer: "[W/S] WÄHLEN [ENTER] OK [ESC]",
     shortcuts_header: "TASTENKÜRZEL",
     shortcuts_footer: "[ESC / ALT+?] SCHLIESSEN",
+    error_notices: [
+        ErrorModalText::new(
+            "SPEICHERFEHLER",
+            "SPEICHER VOLL",
+            "Kein freier Speicherplatz auf dem Laufwerk.",
+            "[ENTER / ESC] SCHLIESSEN",
+        ),
+        ErrorModalText::new(
+            "SPEICHERFEHLER",
+            "DOKUMENT-LIMIT ERREICHT",
+            "Maximale Anzahl gespeicherter Dokumente erreicht.",
+            "[ENTER / ESC] SCHLIESSEN",
+        ),
+        ErrorModalText::new(
+            "SPEICHERFEHLER",
+            "SPEICHERN FEHLGESCHLAGEN",
+            "Das Dokument konnte nicht gespeichert werden.",
+            "[ENTER / ESC] SCHLIESSEN",
+        ),
+        ErrorModalText::new(
+            "INTENT-FEHLER",
+            "UMBENENNEN FEHLGESCHLAGEN",
+            "Der neue Dateititel konnte nicht gespeichert werden.",
+            "[ENTER / ESC] SCHLIESSEN",
+        ),
+        ErrorModalText::new(
+            "INTENT-FEHLER",
+            "TAG-ÄNDERUNG FEHLGESCHLAGEN",
+            "Das Tag konnte nicht gespeichert werden.",
+            "[ENTER / ESC] SCHLIESSEN",
+        ),
+        ErrorModalText::new(
+            "SPEICHERFEHLER",
+            "ÖFFNEN FEHLGESCHLAGEN",
+            "Das ausgewählte Dokument konnte nicht geladen werden.",
+            "[ENTER / ESC] SCHLIESSEN",
+        ),
+    ],
 };
 
 /// Immutable desktop chrome localization value object injected into [`crate::scene::Chrome`].
@@ -390,6 +528,25 @@ impl DesktopStrings {
     #[must_use]
     pub const fn shortcut_popup_hints(self) -> &'static [KeyHint] {
         self.hints.shortcut_popup_hints
+    }
+
+    /// Localized command-bar hints while the centered Error modal is open.
+    #[must_use]
+    pub const fn error_modal_hints(self) -> &'static [KeyHint] {
+        self.hints.error_modal_hints
+    }
+
+    /// Localized [`ErrorModalText`] for a typed [`ErrorNoticeKind`].
+    #[must_use]
+    pub const fn error_modal_text(self, kind: ErrorNoticeKind) -> ErrorModalText {
+        match kind {
+            ErrorNoticeKind::StorageFull => self.overlay.error_notices[0],
+            ErrorNoticeKind::RegistryFull => self.overlay.error_notices[1],
+            ErrorNoticeKind::SaveFailed => self.overlay.error_notices[2],
+            ErrorNoticeKind::RenameFailed => self.overlay.error_notices[3],
+            ErrorNoticeKind::TagFailed => self.overlay.error_notices[4],
+            ErrorNoticeKind::OpenFailed => self.overlay.error_notices[5],
+        }
     }
 
     /// Localized trailing command-bar hint advertising the `Alt+?` shortcut reference popup.

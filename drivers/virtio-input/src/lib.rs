@@ -1409,9 +1409,6 @@ impl<R, K: Keymap> EvdevInputSource<R, K> {
         if code == evdev::BTN_LEFT {
             return Some(self.cursor.click());
         }
-        if code == evdev::KEY_TAB && self.modifiers.alt_active() {
-            return None;
-        }
         let non_char = match code {
             evdev::KEY_ENTER | evdev::KEY_KPENTER => Some(KeyCode::Enter),
             evdev::KEY_ESC => Some(KeyCode::Escape),
@@ -1913,7 +1910,7 @@ mod tests {
     }
 
     #[test]
-    fn evdev_ignores_alt_tab_while_preserving_plain_tab_delete_home_end_and_numpad() {
+    fn evdev_decodes_alt_tab_while_preserving_plain_tab_delete_home_end_and_numpad() {
         let mut raw = FakeRawEventSource::<16>::new();
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_LEFTALT)));
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_TAB)));
@@ -1928,6 +1925,10 @@ mod tests {
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_KPPLUS)));
 
         let mut source = EvdevInputSource::new(raw, PointerBounds::new(640, 480));
+        assert_eq!(
+            source.poll_event(),
+            Ok(Some(InputEvent::alt_code(KeyCode::Tab)))
+        );
         assert_eq!(
             source.poll_event(),
             Ok(Some(InputEvent::plain(KeyCode::Tab)))

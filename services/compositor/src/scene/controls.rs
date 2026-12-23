@@ -7,8 +7,8 @@ use badger_workspace::APP_RESIZE_STEP_PERCENT;
 
 use super::metrics::{DesktopLayoutMetrics, HeaderLayout, HitRegion};
 use super::nav::{
-    HeaderItem, NavDirection, NavFocus, PowerAction, PowerModalState, SearchVisibility,
-    StatusPillAction, VerticalDirection,
+    ErrorModalState, HeaderItem, NavDirection, NavFocus, PowerAction, PowerModalState,
+    SearchVisibility, StatusPillAction, VerticalDirection,
 };
 
 /// Immutable pair of base and shifted symbols printed on one physical keycap under the active
@@ -288,6 +288,12 @@ impl KeyStroke {
         Self::alt_keycap(KeyCap::for_char(ch), false)
     }
 
+    /// Secondary constructor for an `Alt` chord on a non-character key (e.g. `Alt+Tab`).
+    #[must_use]
+    pub const fn alt_code(code: KeyCode) -> Self {
+        Self::new(code, Modifiers::ALT, None)
+    }
+
     /// Secondary constructor for an `Alt` shortcut carrying an explicit layout [`KeyCap`].
     #[must_use]
     pub const fn alt_keycap(cap: KeyCap, shifted: bool) -> Self {
@@ -354,6 +360,12 @@ impl KeyStroke {
     #[must_use]
     pub fn is_ctrl_code(self, code: KeyCode) -> bool {
         self.modifiers.is_ctrl_shortcut() && !self.modifiers.shift() && self.code == code
+    }
+
+    /// Returns `true` if this press is an `Alt` chord on non-character `code` (e.g. `Alt+Tab`).
+    #[must_use]
+    pub fn is_alt_code(self, code: KeyCode) -> bool {
+        self.modifiers.is_alt_shortcut() && !self.modifiers.shift() && self.code == code
     }
 
     /// Returns `true` if this plain keystroke typed `ch` (ASCII case-insensitive).
@@ -446,6 +458,12 @@ impl InputEvent {
         Self::Key(KeyStroke::alt(ch))
     }
 
+    /// Secondary constructor for an `Alt` chord on a non-character key (e.g. `Alt+Tab`).
+    #[must_use]
+    pub const fn alt_code(code: KeyCode) -> Self {
+        Self::Key(KeyStroke::alt_code(code))
+    }
+
     /// Secondary constructor for an `Alt` chord on an explicit layout [`KeyCap`].
     #[must_use]
     pub const fn alt_keycap(cap: KeyCap, shifted: bool) -> Self {
@@ -526,8 +544,8 @@ pub enum DesktopCommand {
     FocusTaskRail,
     /// Focus the active app card (`Alt+A`, or `Tab` in `NavTasks`).
     FocusApp,
-    /// Switch focus to the opposite half of an active 2-Slot Split (`Alt+A` when already focused
-    /// in an app).
+    /// Switch focus to the opposite half of an active 2-Slot Split (`Alt+Tab` when focused in an
+    /// active split app).
     ToggleSplitFocus,
     /// Focus the top-left Status Pill directly (`Alt+S`).
     FocusStatusPill,
@@ -559,6 +577,8 @@ pub enum DesktopCommand {
     OpenShortcutPopup,
     /// Dismiss the centered `Alt+?` shortcut reference popup (`Escape` or `Alt+?`).
     DismissShortcutPopup,
+    /// Dismiss the centered compositor Error modal (`Enter`, `Escape`, or pointer click).
+    DismissErrorModal,
     /// Focus the active saved card's interactive title/tag header (`Alt+I`).
     FocusCardHeader,
     /// Step horizontally across `[Title, #tag..., + Tag]` inside the card header (`A`/`D` or arrows).
@@ -910,7 +930,7 @@ impl<C: DesktopControls> DesktopControls for AppControls<C> {
     }
 }
 
-/// [`DesktopControls`] decorator re-routing `Alt+A` to [`DesktopCommand::ToggleSplitFocus`]
+/// [`DesktopControls`] decorator routing `Alt+Tab` to [`DesktopCommand::ToggleSplitFocus`]
 /// whenever `active` is `true` (a 2-Slot Split is active with Intent Search closed) and an app
 /// stage is already focused (`Typing` or `NavApp`), while delegating all other events to `origin`.
 #[derive(Clone, Copy, Debug)]
@@ -931,7 +951,7 @@ impl<C: DesktopControls> DesktopControls for SplitFocusControls<C> {
     fn command(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
         if self.active
             && matches!(focus, NavFocus::Typing | NavFocus::NavApp)
-            && event.as_key().is_some_and(|s| s.is_alt_symbol('a'))
+            && event.as_key().is_some_and(|s| s.is_alt_code(KeyCode::Tab))
         {
             return Some(DesktopCommand::ToggleSplitFocus);
         }
@@ -1084,6 +1104,41 @@ impl<C: DesktopControls> DesktopControls for PowerModalPointerControls<C> {
                     .power_modal_action_at(x, y)
                     .map(DesktopCommand::SelectPowerAction);
             }
+        }
+        self.origin.command(focus, event)
+    }
+}
+
+/// [`DesktopControls`] decorator locking keyboard and pointer input while the centered
+/// [`ErrorModalState`] is open so only `Enter`, `Escape`, or a click dismisses it (must be
+/// wrapped inside [`PowerModalControls`] so Trusted-Path Power always retains top priority).
+#[derive(Clone, Copy, Debug)]
+pub struct ErrorModalControls<C> {
+    origin: C,
+    modal: ErrorModalState,
+}
+
+impl<C> ErrorModalControls<C> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: C, modal: ErrorModalState) -> Self {
+        Self { origin, modal }
+    }
+}
+
+impl<C: DesktopControls> DesktopControls for ErrorModalControls<C> {
+    fn command(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
+        if self.modal.is_open() {
+            return match event {
+                InputEvent::PointerClick { .. } => Some(DesktopCommand::DismissErrorModal),
+                InputEvent::Key(stroke)
+                    if stroke.is_plain_code(KeyCode::Escape)
+                        || stroke.is_plain_code(KeyCode::Enter) =>
+                {
+                    Some(DesktopCommand::DismissErrorModal)
+                }
+                _ => None,
+            };
         }
         self.origin.command(focus, event)
     }

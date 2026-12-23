@@ -47,9 +47,9 @@ pub use font::{
     RoundedBox, RoundedOutline, ScaledFont, SystemFont, TextRun, UppercaseAsciiGlyphs,
 };
 pub use layer::{
-    CardBody, CommandBarLayer, DesktopCompositor, GateCanvasLayer, GateCardLayer, GateLayer,
-    GatePowerLayer, GateRenderReport, GradientCanvasLayer, IntentOverlayLayer, PowerModalLayer,
-    RailPeekLayer, RealmGateCompositor, RenderLayer, RenderReport, SearchBarLayer,
+    CardBody, CommandBarLayer, DesktopCompositor, ErrorModalLayer, GateCanvasLayer, GateCardLayer,
+    GateLayer, GatePowerLayer, GateRenderReport, GradientCanvasLayer, IntentOverlayLayer,
+    PowerModalLayer, RailPeekLayer, RealmGateCompositor, RenderLayer, RenderReport, SearchBarLayer,
     ShortcutPopupLayer, StatusPillLayer, StatusRailLayer, UiTreeLayer, WorkspaceCardsLayer,
 };
 pub use scene::{
@@ -57,6 +57,7 @@ pub use scene::{
     CappedHints, CardHeaderControls, CardHeaderPointerControls, CardTags, Chrome, ClampedListNav,
     CommandBarContent, CommandHints, ControlsChain, CyclicListNav, DesktopCommand, DesktopControls,
     DesktopKeyControls, DesktopLayoutMetrics, DesktopScene, DesktopStrings, DirectRegionControls,
+    ErrorModalControls, ErrorModalHints, ErrorModalState, ErrorModalText, ErrorNoticeKind,
     FullscreenAwareNav, GateChrome, GateControls, GateFocus, GateGeometry, GateKeyControls,
     GatePassphraseControls, GatePointerControls, GatePowerMenuControls, GatePowerMenuState,
     GatePowerOption, GateRegionControls, GateTriggerControls, GlobalNavControls, HeaderItem,

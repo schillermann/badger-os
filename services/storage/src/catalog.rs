@@ -20,8 +20,8 @@ pub const MAX_CONTENT_TAG_LEN: usize = 16;
 /// Maximum user-assigned tags attached to a single [`ContentRecord`] (`8`).
 pub const MAX_RECORD_TAGS: usize = 8;
 
-/// Default maximum records in a [`ContentCatalog`] (`16`).
-pub const DEFAULT_MAX_CATALOG_RECORDS: usize = 16;
+/// Default maximum records in a [`ContentCatalog`] (`32`).
+pub const DEFAULT_MAX_CATALOG_RECORDS: usize = 32;
 
 /// Default relative path inside the desktop/storage app's confined `data/` container.
 pub const DEFAULT_CATALOG_PATH: &str = "content/catalog.bin";

@@ -14,7 +14,9 @@ pub use gate::{
     GateCanvasLayer, GateCardLayer, GateLayer, GatePowerLayer, GateRenderReport,
     RealmGateCompositor,
 };
-pub use overlay::{IntentOverlayLayer, PowerModalLayer, SearchBarLayer, ShortcutPopupLayer};
+pub use overlay::{
+    ErrorModalLayer, IntentOverlayLayer, PowerModalLayer, SearchBarLayer, ShortcutPopupLayer,
+};
 pub use pill::StatusPillLayer;
 pub use rail::{RailPeekLayer, StatusRailLayer};
 
@@ -152,9 +154,10 @@ static SEARCH_BAR_PASS: SearchBarLayer<BlankLayer> = SearchBarLayer::new(BlankLa
 static INTENT_OVERLAY_PASS: IntentOverlayLayer<BlankLayer> = IntentOverlayLayer::new(BlankLayer);
 static COMMAND_BAR_PASS: CommandBarLayer<BlankLayer> = CommandBarLayer::new(BlankLayer);
 static SHORTCUT_POPUP_PASS: ShortcutPopupLayer<BlankLayer> = ShortcutPopupLayer::new(BlankLayer);
+static ERROR_MODAL_PASS: ErrorModalLayer<BlankLayer> = ErrorModalLayer::new(BlankLayer);
 static POWER_MODAL_PASS: PowerModalLayer<BlankLayer> = PowerModalLayer::new(BlankLayer);
 
-static FULL_DESKTOP_PASSES: [&'static dyn RenderPass; 11] = [
+static FULL_DESKTOP_PASSES: [&'static dyn RenderPass; 12] = [
     &GRADIENT_PASS,
     &CARDS_PASS,
     &UI_TREE_PASS,
@@ -165,6 +168,7 @@ static FULL_DESKTOP_PASSES: [&'static dyn RenderPass; 11] = [
     &INTENT_OVERLAY_PASS,
     &COMMAND_BAR_PASS,
     &SHORTCUT_POPUP_PASS,
+    &ERROR_MODAL_PASS,
     &POWER_MODAL_PASS,
 ];
 
@@ -781,6 +785,164 @@ mod tests {
         let mut fb_xl = SliceFramebuffer::new(&mut buf_b, 640, 360).unwrap();
         let xl_report = DesktopCompositor::new().render(&xl_scene, &mut fb_xl);
         assert!(xl_report.dirty().is_some());
+        assert_ne!(buf_a, buf_b);
+    }
+
+    #[test]
+    fn search_bar_renders_distinct_command_badge_and_localized_placeholder() {
+        use badger_intent::{
+            ContentCommands, FakePromptGrammar, IntentPrompt, NoCommands, PromptCommandKind,
+            ProposalList,
+        };
+
+        let ws = Workspace::new();
+        let telemetry = StatusTelemetry::new("14:32", "TUE 08 DEC", true, 92);
+        let theme = DesktopTheme::calm_light();
+
+        // 1. Same raw input renders differently when recognized as a command badge vs plain text.
+        let commands = ContentCommands::new();
+        let command_prompt = IntentPrompt::recognize("title Einkaufsliste", &commands);
+        let plain_prompt = IntentPrompt::recognize("title Einkaufsliste", &NoCommands);
+        assert!(command_prompt.command().is_some());
+        assert!(plain_prompt.command().is_none());
+
+        let cmd_scene = DesktopScene::new(
+            &ws,
+            IntentOverlay::with_prompt(
+                ProposalList::empty(),
+                command_prompt,
+                SearchVisibility::Open,
+                0,
+            ),
+            Chrome::basic(NavFocus::NavSearch, telemetry),
+            theme,
+            None,
+        );
+        let plain_scene = DesktopScene::new(
+            &ws,
+            IntentOverlay::with_prompt(
+                ProposalList::empty(),
+                plain_prompt,
+                SearchVisibility::Open,
+                0,
+            ),
+            Chrome::basic(NavFocus::NavSearch, telemetry),
+            theme,
+            None,
+        );
+
+        let mut buf_cmd = [0u32; 640 * 360];
+        let mut fb_cmd = SliceFramebuffer::new(&mut buf_cmd, 640, 360).unwrap();
+        let report = DesktopCompositor::new().render(&cmd_scene, &mut fb_cmd);
+        let bar = report.metrics().search_bar().expect("search bar visible");
+
+        let mut buf_plain = [0u32; 640 * 360];
+        let mut fb_plain = SliceFramebuffer::new(&mut buf_plain, 640, 360).unwrap();
+        DesktopCompositor::new().render(&plain_scene, &mut fb_plain);
+
+        // Command badge draws accented border/fill inside the search bar, distinct from plain text.
+        assert_ne!(buf_cmd, buf_plain);
+        let accent_px = theme.accent.raw();
+        let mut interior_accent_pixels = 0usize;
+        for y in (bar.y() + 2)..bar.bottom().saturating_sub(2) {
+            for x in (bar.x() + 2)..(bar.x() + 64).min(bar.right().saturating_sub(2)) {
+                if buf_cmd[(y * 640 + x) as usize] == accent_px {
+                    interior_accent_pixels += 1;
+                }
+            }
+        }
+        assert!(
+            interior_accent_pixels > 20,
+            "expected accented command badge pixels inside search bar, got {interior_accent_pixels}"
+        );
+
+        // 2. Empty argument after a recognized command paints a localized parameter placeholder
+        //    (verified via FakePromptGrammar so compositor stays decoupled from command names).
+        let fake = FakePromptGrammar::new(PromptCommandKind::Rename, "export");
+        let empty_arg_prompt = IntentPrompt::recognize("export ", &fake);
+        let de_scene = DesktopScene::new(
+            &ws,
+            IntentOverlay::with_prompt(
+                ProposalList::empty(),
+                empty_arg_prompt,
+                SearchVisibility::Open,
+                0,
+            ),
+            Chrome::basic(NavFocus::NavSearch, telemetry)
+                .with_strings(crate::scene::DesktopStrings::german()),
+            theme,
+            None,
+        );
+        let en_scene = DesktopScene::new(
+            &ws,
+            IntentOverlay::with_prompt(
+                ProposalList::empty(),
+                empty_arg_prompt,
+                SearchVisibility::Open,
+                0,
+            ),
+            Chrome::basic(NavFocus::NavSearch, telemetry),
+            theme,
+            None,
+        );
+        let mut fb_de = SliceFramebuffer::new(&mut buf_cmd, 640, 360).unwrap();
+        DesktopCompositor::new().render(&de_scene, &mut fb_de);
+        let mut fb_en = SliceFramebuffer::new(&mut buf_plain, 640, 360).unwrap();
+        DesktopCompositor::new().render(&en_scene, &mut fb_en);
+        assert_ne!(buf_cmd, buf_plain);
+    }
+
+    #[test]
+    fn error_modal_layer_paints_centered_err_bordered_card_in_en_and_de() {
+        use crate::scene::{DesktopStrings, ErrorModalState, ErrorNoticeKind};
+
+        let ws = Workspace::new();
+        let telemetry = StatusTelemetry::new("14:32", "TUE 08 DEC", true, 92);
+        let theme = DesktopTheme::calm_light();
+
+        let closed_scene = DesktopScene::new(
+            &ws,
+            IntentOverlay::closed(badger_intent::ProposalList::empty()),
+            Chrome::basic(NavFocus::Typing, telemetry),
+            theme,
+            None,
+        );
+        let en_error = DesktopScene::new(
+            &ws,
+            IntentOverlay::closed(badger_intent::ProposalList::empty()),
+            Chrome::basic(NavFocus::Typing, telemetry)
+                .with_error_modal(ErrorModalState::open(ErrorNoticeKind::StorageFull)),
+            theme,
+            None,
+        );
+        let de_error = DesktopScene::new(
+            &ws,
+            IntentOverlay::closed(badger_intent::ProposalList::empty()),
+            Chrome::basic(NavFocus::Typing, telemetry)
+                .with_error_modal(ErrorModalState::open(ErrorNoticeKind::StorageFull))
+                .with_strings(DesktopStrings::german()),
+            theme,
+            None,
+        );
+
+        let mut buf_a = [0u32; 480 * 320];
+        let mut fb_closed = SliceFramebuffer::new(&mut buf_a, 480, 320).unwrap();
+        DesktopCompositor::new().render(&closed_scene, &mut fb_closed);
+
+        let mut buf_b = [0u32; 480 * 320];
+        let mut fb_en = SliceFramebuffer::new(&mut buf_b, 480, 320).unwrap();
+        DesktopCompositor::new().render(&en_error, &mut fb_en);
+
+        assert_ne!(buf_a, buf_b);
+        let err_px = theme.err.raw();
+        assert!(
+            buf_b.iter().filter(|&&px| px == err_px).count() > 200,
+            "expected centered ErrorModalCard red border and tag pixels"
+        );
+
+        // Re-render German error modal into `buf_a` and assert localized pixels differ from EN.
+        let mut fb_de = SliceFramebuffer::new(&mut buf_a, 480, 320).unwrap();
+        DesktopCompositor::new().render(&de_error, &mut fb_de);
         assert_ne!(buf_a, buf_b);
     }
 }

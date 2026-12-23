@@ -13,8 +13,8 @@
 
 use crate::font::Font;
 use crate::scene::{
-    AppScopedHints, CommandHints, DesktopLayoutMetrics, DesktopScene, KeyHint, NavFocusHints,
-    PowerModalHints, RegionStrip, RegionTab, SearchOpenHints, ShortcutPopupHints,
+    AppScopedHints, CommandHints, DesktopLayoutMetrics, DesktopScene, ErrorModalHints, KeyHint,
+    NavFocusHints, PowerModalHints, RegionStrip, RegionTab, SearchOpenHints, ShortcutPopupHints,
 };
 use crate::surface::{ClippedFramebuffer, Color, Framebuffer, Rect};
 use crate::theme::DesktopTheme;
@@ -299,8 +299,13 @@ impl<L: RenderLayer> RenderLayer for CommandBarLayer<L> {
             chrome.shortcut_popup(),
             strings,
         );
-        let power_hints = PowerModalHints::with_strings(
+        let error_hints = ErrorModalHints::with_strings(
             &popup_hints as &dyn CommandHints,
+            chrome.error_modal(),
+            strings,
+        );
+        let power_hints = PowerModalHints::with_strings(
+            &error_hints as &dyn CommandHints,
             chrome.power_modal(),
             strings,
         );

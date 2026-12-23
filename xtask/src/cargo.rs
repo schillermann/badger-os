@@ -203,7 +203,7 @@ impl DeviceProfile for DesktopDeviceProfile {
         transcript.contains("Badger OS - AArch64 Desktop Profile")
             && transcript.contains("[GFX  ] Self-test ok: VirtIO-GPU (")
             && transcript.contains(
-                ", dirty-rect scanout, 2 flushes) & VirtIO-Input (1x CapsLock+WASD) verified\r\n",
+                ", dirty-rect scanout, 2 flushes) & VirtIO-Input (Alt shortcuts) verified\r\n",
             )
             && !transcript.contains("Badger OS Interactive Shell")
     }

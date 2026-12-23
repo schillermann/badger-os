@@ -234,6 +234,56 @@ impl ShortcutSheet {
     }
 }
 
+/// Typed domain error surfaced to the user via the trusted compositor [`ErrorModalState`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ErrorNoticeKind {
+    /// Persistent disk / log store has no writable space left.
+    StorageFull,
+    /// Document catalog or version registry reached its capacity ceiling.
+    RegistryFull,
+    /// Document save failed.
+    SaveFailed,
+    /// Document rename command failed to persist.
+    RenameFailed,
+    /// Document tag command failed to persist.
+    TagFailed,
+    /// Opening a saved document from the catalog failed.
+    OpenFailed,
+}
+
+/// Immutable visibility state of the centered compositor Error modal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ErrorModalState {
+    /// Error modal is hidden.
+    #[default]
+    Closed,
+    /// Error modal is visible and explains `kind` in the active desktop language.
+    Open(ErrorNoticeKind),
+}
+
+impl ErrorModalState {
+    /// Secondary constructor opening the modal for `kind`.
+    #[must_use]
+    pub const fn open(kind: ErrorNoticeKind) -> Self {
+        Self::Open(kind)
+    }
+
+    /// Returns `true` while the error modal is visible.
+    #[must_use]
+    pub const fn is_open(self) -> bool {
+        matches!(self, Self::Open(_))
+    }
+
+    /// Returns the displayed [`ErrorNoticeKind`] when open.
+    #[must_use]
+    pub const fn kind(self) -> Option<ErrorNoticeKind> {
+        match self {
+            Self::Closed => None,
+            Self::Open(kind) => Some(kind),
+        }
+    }
+}
+
 /// Immutable visibility state of the centered `?` shortcut reference popup.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ShortcutPopupState {
@@ -494,6 +544,43 @@ impl<H: CommandHints> CommandHints for ShortcutPopupHints<H> {
             } else {
                 base
             }
+        }
+    }
+}
+
+/// [`CommandHints`] decorator replacing the bottom bar with modal dismissal hints while the
+/// centered [`ErrorModalState`] is open.
+#[derive(Clone, Copy, Debug)]
+pub struct ErrorModalHints<H> {
+    origin: H,
+    modal: ErrorModalState,
+    strings: DesktopStrings,
+}
+
+impl<H> ErrorModalHints<H> {
+    /// Code-free primary constructor decorating `origin` with localized `strings`.
+    #[must_use]
+    pub const fn with_strings(origin: H, modal: ErrorModalState, strings: DesktopStrings) -> Self {
+        Self {
+            origin,
+            modal,
+            strings,
+        }
+    }
+
+    /// Secondary constructor decorating `origin` with English default strings.
+    #[must_use]
+    pub const fn new(origin: H, modal: ErrorModalState) -> Self {
+        Self::with_strings(origin, modal, DesktopStrings::english())
+    }
+}
+
+impl<H: CommandHints> CommandHints for ErrorModalHints<H> {
+    fn content(&self) -> CommandBarContent<'_> {
+        if self.modal.is_open() {
+            CommandBarContent::modal(self.strings.error_modal_hints())
+        } else {
+            self.origin.content()
         }
     }
 }

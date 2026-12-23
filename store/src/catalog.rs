@@ -226,39 +226,48 @@ impl<const MAX_ROOTS: usize, const MAX_PINS: usize> RootCatalog<MAX_ROOTS, MAX_P
         self.pins.iter().copied().flatten()
     }
 
-    /// Serializes this catalog into a content-hashed [`ChunkKind::Catalog`] block.
-    pub fn encode_chunk(&self) -> Result<ChunkBlock, CatalogFault> {
+    /// Exact serialized byte length of this catalog (`4 + roots*40 + pins*32`).
+    #[must_use]
+    pub fn encoded_len(&self) -> usize {
+        CATALOG_HEADER_LEN + self.root_count() * ROOT_ENTRY_BYTES + self.pin_count() * HASH_LEN
+    }
+
+    /// Serializes this catalog into `out`, returning the number of bytes written.
+    pub fn encode_bytes(&self, out: &mut [u8]) -> Result<usize, CatalogFault> {
         let rc = self.root_count();
         let pc = self.pin_count();
         let total = CATALOG_HEADER_LEN + rc * ROOT_ENTRY_BYTES + pc * HASH_LEN;
-        if total > MAX_LEAF_PAYLOAD {
+        if total > out.len() {
             return Err(CatalogFault::SerializedOverflow);
         }
 
-        let mut buf = [0u8; MAX_LEAF_PAYLOAD];
-        buf[0..2].copy_from_slice(&(rc as u16).to_le_bytes());
-        buf[2..4].copy_from_slice(&(pc as u16).to_le_bytes());
+        out[0..2].copy_from_slice(&(rc as u16).to_le_bytes());
+        out[2..4].copy_from_slice(&(pc as u16).to_le_bytes());
 
         let mut cursor = CATALOG_HEADER_LEN;
         for (id, hash) in self.roots() {
-            buf[cursor..cursor + 8].copy_from_slice(&id.raw().to_le_bytes());
-            buf[cursor + 8..cursor + ROOT_ENTRY_BYTES].copy_from_slice(hash.as_bytes());
+            out[cursor..cursor + 8].copy_from_slice(&id.raw().to_le_bytes());
+            out[cursor + 8..cursor + ROOT_ENTRY_BYTES].copy_from_slice(hash.as_bytes());
             cursor += ROOT_ENTRY_BYTES;
         }
         for hash in self.pins() {
-            buf[cursor..cursor + HASH_LEN].copy_from_slice(hash.as_bytes());
+            out[cursor..cursor + HASH_LEN].copy_from_slice(hash.as_bytes());
             cursor += HASH_LEN;
         }
 
-        Ok(ChunkBlock::catalog(&buf[..cursor])?)
+        Ok(cursor)
     }
 
-    /// Deserializes a verified [`ChunkKind::Catalog`] block back into a [`RootCatalog`].
-    pub fn decode_chunk(chunk: &ChunkBlock) -> Result<Self, CatalogFault> {
-        if chunk.kind() != ChunkKind::Catalog {
-            return Err(CatalogFault::CorruptCatalog);
-        }
-        let data = chunk.payload();
+    /// Serializes this catalog into a single content-hashed [`ChunkKind::Catalog`] block
+    /// (succeeds whenever [`Self::encoded_len`] `<= MAX_LEAF_PAYLOAD`).
+    pub fn encode_chunk(&self) -> Result<ChunkBlock, CatalogFault> {
+        let mut buf = [0u8; MAX_LEAF_PAYLOAD];
+        let len = self.encode_bytes(&mut buf)?;
+        Ok(ChunkBlock::catalog(&buf[..len])?)
+    }
+
+    /// Deserializes raw catalog bytes back into a [`RootCatalog`].
+    pub fn decode_bytes(data: &[u8]) -> Result<Self, CatalogFault> {
         if data.len() < CATALOG_HEADER_LEN {
             return Err(CatalogFault::CorruptCatalog);
         }
@@ -295,6 +304,14 @@ impl<const MAX_ROOTS: usize, const MAX_PINS: usize> RootCatalog<MAX_ROOTS, MAX_P
         }
 
         Ok(catalog)
+    }
+
+    /// Deserializes a verified [`ChunkKind::Catalog`] block back into a [`RootCatalog`].
+    pub fn decode_chunk(chunk: &ChunkBlock) -> Result<Self, CatalogFault> {
+        if chunk.kind() != ChunkKind::Catalog {
+            return Err(CatalogFault::CorruptCatalog);
+        }
+        Self::decode_bytes(chunk.payload())
     }
 }
 

@@ -2,15 +2,157 @@
 //! proposals dropdown ([`IntentOverlayLayer`]), and centered, focus-locked Trusted-Path Power
 //! modal ([`PowerModalLayer`]).
 
+use badger_intent::{CommandInvocation, IntentPrompt};
+
 use super::cards::{FilledBox, SharpBordered};
 use super::RenderLayer;
 use crate::font::Font;
 use crate::scene::{
-    DesktopLayoutMetrics, DesktopScene, DesktopStrings, KeyHint, PowerAction, PowerModalState,
-    ShortcutPopupState, ShortcutSheet,
+    DesktopLayoutMetrics, DesktopScene, DesktopStrings, ErrorModalState, ErrorModalText, KeyHint,
+    PowerAction, PowerModalState, ShortcutPopupState, ShortcutSheet,
 };
 use crate::surface::{ClippedFramebuffer, Color, Drawable, Framebuffer, Rect};
 use crate::theme::DesktopTheme;
+
+/// Immutable [`Drawable`] painting plain free-text or placeholder prompt content inside `rect`.
+#[derive(Clone, Copy)]
+struct PlainPrompt<'a> {
+    rect: Rect,
+    text: &'a str,
+    placeholder: &'a str,
+    theme: DesktopTheme,
+}
+
+impl<'a> PlainPrompt<'a> {
+    const fn new(rect: Rect, text: &'a str, placeholder: &'a str, theme: DesktopTheme) -> Self {
+        Self {
+            rect,
+            text,
+            placeholder,
+            theme,
+        }
+    }
+}
+
+impl Drawable for PlainPrompt<'_> {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        let (label, color) = if self.text.is_empty() {
+            (self.placeholder, self.theme.text_muted)
+        } else {
+            (self.text, self.theme.text)
+        };
+        let font = self.theme.chrome_font();
+        let text_y = self
+            .rect
+            .y()
+            .saturating_add(self.rect.height().saturating_sub(font.line_height()) / 2);
+        font.paint_text(fb, self.rect.x().saturating_add(10), text_y, label, color);
+    }
+}
+
+/// Immutable [`Drawable`] painting a crisp accented badge for a recognized Intent command token
+/// (e.g. `[ title ]`, `[ titel ]`, `[ tag ]`).
+#[derive(Clone, Copy)]
+struct CommandBadge<'a> {
+    rect: Rect,
+    token: &'a str,
+    theme: DesktopTheme,
+}
+
+impl<'a> CommandBadge<'a> {
+    const PAD_X: u32 = 6;
+    const PAD_Y: u32 = 3;
+
+    const fn new(rect: Rect, token: &'a str, theme: DesktopTheme) -> Self {
+        Self { rect, token, theme }
+    }
+
+    fn bounds(&self) -> Rect {
+        let font = self.theme.chrome_font();
+        let max_h = self.rect.height().saturating_sub(6);
+        let badge_h = font
+            .line_height()
+            .saturating_add(Self::PAD_Y * 2)
+            .min(max_h);
+        let badge_y = self
+            .rect
+            .y()
+            .saturating_add(self.rect.height().saturating_sub(badge_h) / 2);
+        let badge_w = font
+            .measure_width(self.token)
+            .saturating_add(Self::PAD_X * 2);
+        Rect::new(self.rect.x().saturating_add(6), badge_y, badge_w, badge_h)
+    }
+
+    fn right(&self) -> u32 {
+        self.bounds().right()
+    }
+}
+
+impl Drawable for CommandBadge<'_> {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        let badge = self.bounds();
+        if badge.is_empty() {
+            return;
+        }
+        SharpBordered::new(
+            FilledBox::new(badge, self.theme.accent_soft),
+            badge,
+            self.theme.accent,
+        )
+        .draw(fb);
+        let font = self.theme.chrome_font();
+        let text_x = badge.x().saturating_add(Self::PAD_X);
+        let text_y = badge
+            .y()
+            .saturating_add(badge.height().saturating_sub(font.line_height()) / 2);
+        font.paint_text(fb, text_x, text_y, self.token, self.theme.accent);
+    }
+}
+
+/// Immutable [`Drawable`] composing a [`CommandBadge`] with its parameter slice (or localized
+/// parameter placeholder while empty).
+#[derive(Clone, Copy)]
+struct CommandPrompt<'a> {
+    rect: Rect,
+    invocation: CommandInvocation<'a>,
+    placeholder: &'a str,
+    theme: DesktopTheme,
+}
+
+impl<'a> CommandPrompt<'a> {
+    const fn new(
+        rect: Rect,
+        invocation: CommandInvocation<'a>,
+        placeholder: &'a str,
+        theme: DesktopTheme,
+    ) -> Self {
+        Self {
+            rect,
+            invocation,
+            placeholder,
+            theme,
+        }
+    }
+}
+
+impl Drawable for CommandPrompt<'_> {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        let badge = CommandBadge::new(self.rect, self.invocation.token(), self.theme);
+        badge.draw(fb);
+        let (label, color) = if self.invocation.argument().is_empty() {
+            (self.placeholder, self.theme.text_muted)
+        } else {
+            (self.invocation.argument(), self.theme.text)
+        };
+        let font = self.theme.chrome_font();
+        let text_y = self
+            .rect
+            .y()
+            .saturating_add(self.rect.height().saturating_sub(font.line_height()) / 2);
+        font.paint_text(fb, badge.right().saturating_add(8), text_y, label, color);
+    }
+}
 
 /// Immutable [`Drawable`] painting a sharp-cornered query/placeholder input box inside `rect`
 /// (compose with [`SharpBordered`] when an outer frame is required).
@@ -31,28 +173,25 @@ impl Drawable for SearchPromptBox<'_> {
     fn draw<F: Framebuffer>(&self, fb: &mut F) {
         let intent = self.scene.intent();
         let theme = self.scene.theme();
+        let strings = self.scene.chrome().strings();
         FilledBox::new(self.rect, self.bg).draw(fb);
         let mut clipped = ClippedFramebuffer::new(fb, self.rect.inset(2));
-        let (prompt, color) = if intent.query().is_empty() {
-            (
-                self.scene.chrome().strings().search_placeholder(),
-                theme.text_muted,
-            )
-        } else {
-            (intent.query(), theme.text)
-        };
-        let font = theme.chrome_font();
-        let text_y = self
-            .rect
-            .y()
-            .saturating_add(self.rect.height().saturating_sub(font.line_height()) / 2);
-        font.paint_text(
-            &mut clipped,
-            self.rect.x().saturating_add(10),
-            text_y,
-            prompt,
-            color,
-        );
+        match intent.prompt() {
+            IntentPrompt::Plain(text) => {
+                PlainPrompt::new(self.rect, text, strings.search_placeholder(), theme)
+                    .draw(&mut clipped);
+            }
+            IntentPrompt::Command(invocation) => {
+                let pack = strings.language_pack();
+                CommandPrompt::new(
+                    self.rect,
+                    invocation,
+                    invocation.placeholder_for(&pack),
+                    theme,
+                )
+                .draw(&mut clipped);
+            }
+        }
     }
 }
 
@@ -786,6 +925,185 @@ impl<L: RenderLayer> RenderLayer for ShortcutPopupLayer<L> {
         self.origin.paint(scene, metrics, fb);
         if let ShortcutPopupState::Open(sheet) = scene.chrome().shortcut_popup() {
             ShortcutPopupCard::new(sheet, scene.chrome().strings(), scene.theme()).draw(fb);
+        }
+    }
+}
+
+/// Immutable layout snapshot computed for the centered compositor Error modal.
+#[derive(Clone, Copy)]
+struct ErrorModalMetrics {
+    modal: Rect,
+    header_h: u32,
+    footer_h: u32,
+}
+
+impl ErrorModalMetrics {
+    const PAD_X: u32 = 18;
+    const PAD_Y: u32 = 14;
+
+    fn compute(text: ErrorModalText, theme: DesktopTheme, screen_w: u32, screen_h: u32) -> Self {
+        let chrome_font = theme.chrome_font();
+        let body_font = theme.body_font();
+        let max_text_w = chrome_font
+            .measure_width(text.tag())
+            .max(body_font.measure_width(text.title()))
+            .max(body_font.measure_width(text.detail()))
+            .max(chrome_font.measure_width(text.footer()));
+
+        let width = max_text_w
+            .saturating_add(Self::PAD_X * 2 + 8)
+            .max(320)
+            .min(screen_w.saturating_sub(40));
+        let header_h = chrome_font
+            .line_height()
+            .saturating_add(body_font.line_height())
+            .saturating_add(22);
+        let detail_h = body_font.line_height().saturating_add(Self::PAD_Y * 2);
+        let footer_h = chrome_font.line_height().saturating_add(18);
+        let height = header_h
+            .saturating_add(detail_h)
+            .saturating_add(footer_h)
+            .min(screen_h.saturating_sub(40));
+        let modal = Rect::new(
+            screen_w.saturating_sub(width) / 2,
+            screen_h.saturating_sub(height) / 2,
+            width,
+            height,
+        );
+        Self {
+            modal,
+            header_h,
+            footer_h,
+        }
+    }
+}
+
+/// Immutable [`Drawable`] painting the tinted error header band (`tag` + `title` + hairline).
+#[derive(Clone, Copy)]
+struct ErrorModalHeader {
+    rect: Rect,
+    text: ErrorModalText,
+    theme: DesktopTheme,
+}
+
+impl ErrorModalHeader {
+    const fn new(rect: Rect, text: ErrorModalText, theme: DesktopTheme) -> Self {
+        Self { rect, text, theme }
+    }
+}
+
+impl Drawable for ErrorModalHeader {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        FilledBox::new(self.rect, self.theme.err_bg).draw(fb);
+        FilledBox::new(
+            Rect::new(
+                self.rect.x(),
+                self.rect.bottom().saturating_sub(1),
+                self.rect.width(),
+                1,
+            ),
+            self.theme.err_border,
+        )
+        .draw(fb);
+
+        let chrome_font = self.theme.chrome_font();
+        let body_font = self.theme.body_font();
+        let text_x = self.rect.x().saturating_add(ErrorModalMetrics::PAD_X - 2);
+        let tag_y = self.rect.y().saturating_add(8);
+        chrome_font.paint_text(fb, text_x, tag_y, self.text.tag(), self.theme.err);
+        let title_y = tag_y
+            .saturating_add(chrome_font.line_height())
+            .saturating_add(6);
+        body_font.paint_text(fb, text_x, title_y, self.text.title(), self.theme.text);
+    }
+}
+
+/// Immutable [`Drawable`] composing the centered compositor Error modal card from
+/// [`ErrorModalMetrics`], [`SharpBordered`], [`FilledBox`], and [`ErrorModalHeader`].
+#[derive(Clone, Copy)]
+struct ErrorModalCard {
+    text: ErrorModalText,
+    theme: DesktopTheme,
+}
+
+impl ErrorModalCard {
+    const fn new(text: ErrorModalText, theme: DesktopTheme) -> Self {
+        Self { text, theme }
+    }
+}
+
+impl Drawable for ErrorModalCard {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        let layout = ErrorModalMetrics::compute(self.text, self.theme, fb.width(), fb.height());
+        let modal = layout.modal;
+        SharpBordered::with_thickness(
+            FilledBox::new(modal, self.theme.card_bg),
+            modal,
+            self.theme.err,
+            2,
+        )
+        .draw(fb);
+
+        let mut clipped = ClippedFramebuffer::new(fb, modal.inset(2));
+        let header = Rect::new(
+            modal.x().saturating_add(2),
+            modal.y().saturating_add(2),
+            modal.width().saturating_sub(4),
+            layout.header_h,
+        );
+        ErrorModalHeader::new(header, self.text, self.theme).draw(&mut clipped);
+
+        let text_x = modal.x().saturating_add(ErrorModalMetrics::PAD_X);
+        let body_font = self.theme.body_font();
+        let chrome_font = self.theme.chrome_font();
+        body_font.paint_text(
+            &mut clipped,
+            text_x,
+            header.bottom().saturating_add(ErrorModalMetrics::PAD_Y),
+            self.text.detail(),
+            self.theme.text_soft,
+        );
+        let footer_y = modal
+            .bottom()
+            .saturating_sub(layout.footer_h)
+            .saturating_add(layout.footer_h.saturating_sub(chrome_font.line_height()) / 2);
+        chrome_font.paint_text(
+            &mut clipped,
+            text_x,
+            footer_y,
+            self.text.footer(),
+            self.theme.text_muted,
+        );
+    }
+}
+
+/// [`RenderLayer`] decorator painting the centered compositor Error modal whenever
+/// [`ErrorModalState::Open`] is active (above workspace cards & shortcut popup, below
+/// [`PowerModalLayer`]).
+#[derive(Clone, Copy, Debug)]
+pub struct ErrorModalLayer<L> {
+    origin: L,
+}
+
+impl<L> ErrorModalLayer<L> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: L) -> Self {
+        Self { origin }
+    }
+}
+
+impl<L: RenderLayer> RenderLayer for ErrorModalLayer<L> {
+    fn paint<F: Framebuffer>(
+        &self,
+        scene: &DesktopScene<'_>,
+        metrics: &DesktopLayoutMetrics,
+        fb: &mut F,
+    ) {
+        self.origin.paint(scene, metrics, fb);
+        if let ErrorModalState::Open(kind) = scene.chrome().error_modal() {
+            let text = scene.chrome().strings().error_modal_text(kind);
+            ErrorModalCard::new(text, scene.theme()).draw(fb);
         }
     }
 }

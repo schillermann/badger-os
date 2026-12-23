@@ -11,10 +11,10 @@ pub mod strings;
 pub use controls::{
     AbsentControls, AltShortcutControls, AppControls, CardHeaderControls,
     CardHeaderPointerControls, ControlsChain, DesktopCommand, DesktopControls, DesktopKeyControls,
-    DirectRegionControls, GlobalNavControls, InputEvent, KeyCap, KeyCode, KeyStroke, Modifiers,
-    PointerControls, PowerModalControls, PowerModalPointerControls, ResizeControls, SearchControls,
-    SettingsControls, ShortcutPopupControls, SplitFocusControls, StatusPillControls,
-    TaskRailControls,
+    DirectRegionControls, ErrorModalControls, GlobalNavControls, InputEvent, KeyCap, KeyCode,
+    KeyStroke, Modifiers, PointerControls, PowerModalControls, PowerModalPointerControls,
+    ResizeControls, SearchControls, SettingsControls, ShortcutPopupControls, SplitFocusControls,
+    StatusPillControls, TaskRailControls,
 };
 pub use gate::{
     AbsentGateControls, GateChrome, GateControls, GateFocus, GateGeometry, GateKeyControls,
@@ -30,15 +30,15 @@ pub use metrics::{
 };
 pub use nav::{
     AppScopedHints, CappedHints, CardTags, ClampedListNav, CommandBarContent, CommandHints,
-    CyclicListNav, FullscreenAwareNav, HeaderItem, KeyHint, NavDirection, NavFocus, NavFocusHints,
-    NavStep, Navigation, PowerAction, PowerModalHints, PowerModalState, RailAwareNav,
-    RegionRingNav, RegionStrip, RegionTab, SearchOpenHints, SearchVisibility, ShortcutPopupHints,
-    ShortcutPopupState, ShortcutSheet, SplitAwareNav, StatusPillAction, VerticalDirection,
-    VerticalStep,
+    CyclicListNav, ErrorModalHints, ErrorModalState, ErrorNoticeKind, FullscreenAwareNav,
+    HeaderItem, KeyHint, NavDirection, NavFocus, NavFocusHints, NavStep, Navigation, PowerAction,
+    PowerModalHints, PowerModalState, RailAwareNav, RegionRingNav, RegionStrip, RegionTab,
+    SearchOpenHints, SearchVisibility, ShortcutPopupHints, ShortcutPopupState, ShortcutSheet,
+    SplitAwareNav, StatusPillAction, VerticalDirection, VerticalStep,
 };
-pub use strings::DesktopStrings;
+pub use strings::{DesktopStrings, ErrorModalText};
 
-use badger_intent::ProposalList;
+use badger_intent::{IntentPrompt, ProposalList};
 use badger_workspace::{RailMode, TaskId, Workspace, MAX_WORKSPACE_TASKS};
 
 use crate::theme::DesktopTheme;
@@ -95,18 +95,34 @@ impl<'a> StatusTelemetry<'a> {
     }
 }
 
-/// Immutable snapshot of the in-place Central Intent Surface (query, proposals, visibility,
-/// and highlighted row).
+/// Immutable snapshot of the in-place Central Intent Surface (structured [`IntentPrompt`],
+/// proposals, visibility, and highlighted row).
 #[derive(Clone, Copy)]
 pub struct IntentOverlay<'a> {
     proposals: ProposalList,
-    query: &'a str,
+    prompt: IntentPrompt<'a>,
     visibility: SearchVisibility,
     selected: usize,
 }
 
 impl<'a> IntentOverlay<'a> {
-    /// Code-free primary constructor.
+    /// Code-free primary constructor accepting a structured [`IntentPrompt`].
+    #[must_use]
+    pub const fn with_prompt(
+        proposals: ProposalList,
+        prompt: IntentPrompt<'a>,
+        visibility: SearchVisibility,
+        selected: usize,
+    ) -> Self {
+        Self {
+            proposals,
+            prompt,
+            visibility,
+            selected,
+        }
+    }
+
+    /// Secondary constructor for a plain-text Intent query without active command tokens.
     #[must_use]
     pub const fn new(
         proposals: ProposalList,
@@ -114,18 +130,18 @@ impl<'a> IntentOverlay<'a> {
         visibility: SearchVisibility,
         selected: usize,
     ) -> Self {
-        Self {
-            proposals,
-            query,
-            visibility,
-            selected,
-        }
+        Self::with_prompt(proposals, IntentPrompt::Plain(query), visibility, selected)
     }
 
     /// Secondary constructor for a closed, empty Intent Surface.
     #[must_use]
     pub const fn closed(proposals: ProposalList) -> Self {
-        Self::new(proposals, "", SearchVisibility::Closed, 0)
+        Self::with_prompt(
+            proposals,
+            IntentPrompt::Plain(""),
+            SearchVisibility::Closed,
+            0,
+        )
     }
 
     /// Live ranked proposals.
@@ -134,10 +150,10 @@ impl<'a> IntentOverlay<'a> {
         self.proposals
     }
 
-    /// Live query string typed into the Intent Surface.
+    /// Structured prompt rendered inside the Central Intent Surface.
     #[must_use]
-    pub const fn query(&self) -> &'a str {
-        self.query
+    pub const fn prompt(&self) -> IntentPrompt<'a> {
+        self.prompt
     }
 
     /// Typed visibility of the Central Intent Surface.
@@ -211,6 +227,7 @@ impl RailView {
 struct ChromePresentation {
     power: PowerModalState,
     shortcuts: ShortcutPopupState,
+    error_modal: ErrorModalState,
     strings: DesktopStrings,
     header_item: HeaderItem,
 }
@@ -219,12 +236,14 @@ impl ChromePresentation {
     const fn new(
         power: PowerModalState,
         shortcuts: ShortcutPopupState,
+        error_modal: ErrorModalState,
         strings: DesktopStrings,
         header_item: HeaderItem,
     ) -> Self {
         Self {
             power,
             shortcuts,
+            error_modal,
             strings,
             header_item,
         }
@@ -261,6 +280,7 @@ impl<'a> Chrome<'a> {
             presentation: ChromePresentation::new(
                 power_modal,
                 ShortcutPopupState::Closed,
+                ErrorModalState::Closed,
                 DesktopStrings::english(),
                 HeaderItem::initial(),
             ),
@@ -316,6 +336,7 @@ impl<'a> Chrome<'a> {
             presentation: ChromePresentation::new(
                 self.presentation.power,
                 self.presentation.shortcuts,
+                self.presentation.error_modal,
                 self.presentation.strings,
                 header_item,
             ),
@@ -337,6 +358,22 @@ impl<'a> Chrome<'a> {
             presentation: ChromePresentation::new(
                 self.presentation.power,
                 shortcut_popup,
+                self.presentation.error_modal,
+                self.presentation.strings,
+                self.presentation.header_item,
+            ),
+            ..self
+        }
+    }
+
+    /// Returns a copy carrying the centered compositor Error modal state.
+    #[must_use]
+    pub const fn with_error_modal(self, error_modal: ErrorModalState) -> Self {
+        Self {
+            presentation: ChromePresentation::new(
+                self.presentation.power,
+                self.presentation.shortcuts,
+                error_modal,
                 self.presentation.strings,
                 self.presentation.header_item,
             ),
@@ -351,6 +388,7 @@ impl<'a> Chrome<'a> {
             presentation: ChromePresentation::new(
                 self.presentation.power,
                 self.presentation.shortcuts,
+                self.presentation.error_modal,
                 strings,
                 self.presentation.header_item,
             ),
@@ -404,6 +442,12 @@ impl<'a> Chrome<'a> {
     #[must_use]
     pub const fn shortcut_popup(self) -> ShortcutPopupState {
         self.presentation.shortcuts
+    }
+
+    /// Centered compositor Error modal state.
+    #[must_use]
+    pub const fn error_modal(self) -> ErrorModalState {
+        self.presentation.error_modal
     }
 
     /// Localized desktop chrome strings injected at the OS language boundary.
@@ -1389,17 +1433,18 @@ mod tests {
     }
 
     #[test]
-    fn split_focus_controls_toggles_only_when_active_and_app_focused() {
+    fn split_focus_controls_toggles_only_with_alt_tab_when_active_and_app_focused() {
         let active =
             SplitFocusControls::new(DesktopKeyControls::new(SearchVisibility::Closed), true);
         for focus in [NavFocus::Typing, NavFocus::NavApp] {
             assert_eq!(
-                active.command(focus, InputEvent::alt('a')),
+                active.command(focus, InputEvent::alt_code(KeyCode::Tab)),
                 Some(DesktopCommand::ToggleSplitFocus)
             );
+            // `Alt+A` stays pure `FocusApp` (never hijacked as a split toggle).
             assert_eq!(
-                active.command(focus, InputEvent::alt('A')),
-                Some(DesktopCommand::ToggleSplitFocus)
+                active.command(focus, InputEvent::alt('a')),
+                Some(DesktopCommand::FocusApp)
             );
             assert_eq!(
                 active.command(focus, InputEvent::alt('r')),
@@ -1407,6 +1452,10 @@ mod tests {
             );
         }
         for focus in [NavFocus::NavTasks, NavFocus::NavStatus, NavFocus::NavSearch] {
+            assert_eq!(
+                active.command(focus, InputEvent::alt_code(KeyCode::Tab)),
+                None
+            );
             assert_eq!(
                 active.command(focus, InputEvent::alt('a')),
                 Some(DesktopCommand::FocusApp)
@@ -1416,8 +1465,8 @@ mod tests {
         let inactive =
             SplitFocusControls::new(DesktopKeyControls::new(SearchVisibility::Open), false);
         assert_eq!(
-            inactive.command(NavFocus::Typing, InputEvent::alt('a')),
-            Some(DesktopCommand::FocusApp)
+            inactive.command(NavFocus::Typing, InputEvent::alt_code(KeyCode::Tab)),
+            None
         );
     }
 
@@ -1600,5 +1649,51 @@ mod tests {
         );
         let ptr_open = CardHeaderPointerControls::new(keys, layout, true);
         assert_eq!(ptr_open.command(NavFocus::Typing, click), None);
+    }
+
+    #[test]
+    fn error_modal_controls_and_hints_lock_input_and_dismiss_on_enter_esc_or_click() {
+        let base = DesktopKeyControls::new(SearchVisibility::Closed);
+        let closed = ErrorModalControls::new(base, ErrorModalState::Closed);
+        assert_eq!(
+            closed.command(NavFocus::Typing, InputEvent::alt('r')),
+            Some(DesktopCommand::FocusTaskRail)
+        );
+
+        let open =
+            ErrorModalControls::new(base, ErrorModalState::open(ErrorNoticeKind::StorageFull));
+        // Blocks unrelated shortcuts/typing behind the modal while allowing Enter/Escape/Click.
+        assert_eq!(open.command(NavFocus::Typing, InputEvent::alt('r')), None);
+        assert_eq!(open.command(NavFocus::Typing, InputEvent::typed('x')), None);
+        assert_eq!(
+            open.command(NavFocus::Typing, InputEvent::plain(KeyCode::Enter)),
+            Some(DesktopCommand::DismissErrorModal)
+        );
+        assert_eq!(
+            open.command(NavFocus::Typing, InputEvent::plain(KeyCode::Escape)),
+            Some(DesktopCommand::DismissErrorModal)
+        );
+        assert_eq!(
+            open.command(NavFocus::Typing, InputEvent::click(100, 100)),
+            Some(DesktopCommand::DismissErrorModal)
+        );
+
+        // PowerModalControls wrapped outside still takes top Trusted-Path priority.
+        let power_over_error = PowerModalControls::new(open, PowerModalState::open());
+        assert_eq!(
+            power_over_error.command(NavFocus::Typing, InputEvent::plain(KeyCode::Escape)),
+            Some(DesktopCommand::DismissPowerModal)
+        );
+
+        // ErrorModalHints switches bottom bar to modal dismissal hints in EN & DE.
+        let nav_hints = NavFocusHints::with_strings(NavFocus::Typing, DesktopStrings::german());
+        let modal_hints = ErrorModalHints::with_strings(
+            nav_hints,
+            ErrorModalState::open(ErrorNoticeKind::RegistryFull),
+            DesktopStrings::german(),
+        );
+        let content = modal_hints.content();
+        assert_eq!(content.regions(), RegionStrip::Hidden);
+        assert_eq!(content.actions()[0].action(), "SCHLIESSEN");
     }
 }
