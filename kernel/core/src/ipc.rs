@@ -1611,10 +1611,10 @@ impl<R: ProcessSpace, B: EndpointBank, Next> IpcReaction<R, B, Next> {
 }
 
 impl<R: ProcessSpace, B: EndpointBank, Next: Reaction> Reaction for IpcReaction<R, B, Next> {
-    fn react<P: Platform>(&mut self, event: KernelEvent, platform: &mut P) {
+    fn react(&mut self, event: KernelEvent, mut platform: &mut dyn Platform) {
         self.origin.react(event, platform);
         event.deliver(
-            platform,
+            &mut platform,
             &mut IpcDispatch {
                 portal: IpcPortal::new(&mut self.processes, &mut self.endpoints),
                 active: &mut self.active,
@@ -1669,14 +1669,11 @@ mod tests {
         let mut epochs = EpochRegistry::<4>::new();
 
         {
-            let mut bank = SafeEndpointBank::new(
-                8,
-                2,
-                CountedEndpointBank::new(
-                    &mut deliveries,
-                    TracedEndpointBank::new(RendezvousEndpointBank::<4, 4>::new(), &mut log),
-                ),
-            );
+            let mut traced =
+                TracedEndpointBank::new(RendezvousEndpointBank::<4, 4>::new(), &mut log);
+            let mut counted =
+                CountedEndpointBank::new(&mut deliveries, &mut traced as &mut dyn EndpointBank);
+            let mut bank = SafeEndpointBank::new(8, 2, &mut counted as &mut dyn EndpointBank);
 
             // Out-of-bounds EndpointId (8 >= 8) rejected by BoundedEndpointBank:
             assert_eq!(

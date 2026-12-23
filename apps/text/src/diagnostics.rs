@@ -188,6 +188,12 @@ pub trait DiagnosticSource {
     fn diagnose(&mut self, text: &str) -> DiagnosticList;
 }
 
+impl<D: DiagnosticSource + ?Sized> DiagnosticSource for &mut D {
+    fn diagnose(&mut self, text: &str) -> DiagnosticList {
+        (**self).diagnose(text)
+    }
+}
+
 /// Concrete [`DiagnosticSource`] reporting zero diagnostics (e.g. offline pure writing).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NullDiagnostics;

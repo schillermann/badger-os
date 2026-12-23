@@ -1207,19 +1207,22 @@ seed=notiz
             bundle_manifests
                 .register_bundle(receipt.bundle_cap())
                 .unwrap();
-            let bounded_manifests =
+            let mut bounded_manifests =
                 NetBoundedManifests::new(bundle_manifests, NetworkTier::Offline);
 
             // Fetch ELF from fake (or another storage handle) and load through PieOnlyLaunch
             let mut elves = FakeElfSource::<4, 0x600>::new();
             elves.insert(sheet_app, &elf_bytes[..elf_len]).unwrap();
-            let loader = PieOnlyLaunch::new(DynamicAppLaunch::<_, _, 4>::new(
+            let mut loader = PieOnlyLaunch::new(DynamicAppLaunch::<_, _, 4>::new(
                 SlidingAslrBias::default_user_window(7),
                 FakePageCanvas::<16>::new(),
             ));
 
-            let core_broker =
-                ManifestIntentGate::<_, _, _, 4, 0x600>::new(bounded_manifests, elves, loader);
+            let core_broker = ManifestIntentGate::<_, _, _, 4, 0x600>::new(
+                &mut bounded_manifests as &mut dyn ManifestSource,
+                &mut elves as &mut dyn ElfSource,
+                &mut loader as &mut dyn AppLaunch,
+            );
             let local_only = LocalOnlyIntentGate::new(core_broker);
             let mut broker = AuditedIntentGate::new(local_only, RingBrokerLog::<8>::new());
 

@@ -214,18 +214,18 @@ mod tests {
 
     #[test]
     fn console_decorators_compose_prefix_crlf_and_byte_line_counting() {
-        let mut console = CountedConsole::new(PrefixedConsole::new(
-            "[rv64] ",
-            CrlfConsole::new(FakeConsole::<64>::new()),
-        ));
-        for &b in b"boot\nok\n" {
-            console.put(b);
-        }
-        assert_eq!(console.bytes(), 8);
-        assert_eq!(console.lines(), 2);
-        assert_eq!(
-            console.inner().inner().inner().text().unwrap(),
-            "[rv64] boot\r\n[rv64] ok\r\n"
-        );
+        let mut raw = FakeConsole::<64>::new();
+        let (bytes, lines) = {
+            let mut crlf = CrlfConsole::new(&mut raw as &mut dyn Console);
+            let mut prefixed = PrefixedConsole::new("[rv64] ", &mut crlf as &mut dyn Console);
+            let mut console = CountedConsole::new(&mut prefixed as &mut dyn Console);
+            for &b in b"boot\nok\n" {
+                console.put(b);
+            }
+            (console.bytes(), console.lines())
+        };
+        assert_eq!(bytes, 8);
+        assert_eq!(lines, 2);
+        assert_eq!(raw.text().unwrap(), "[rv64] boot\r\n[rv64] ok\r\n");
     }
 }

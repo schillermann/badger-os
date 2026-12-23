@@ -50,6 +50,12 @@ pub trait MachinePower {
     fn transition(&mut self, request: PowerTransition) -> Result<(), PowerFault>;
 }
 
+impl<P: MachinePower + ?Sized> MachinePower for &mut P {
+    fn transition(&mut self, request: PowerTransition) -> Result<(), PowerFault> {
+        (**self).transition(request)
+    }
+}
+
 /// Null-object [`MachinePower`] representing a platform without firmware power control.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AbsentMachinePower;
@@ -297,15 +303,18 @@ mod tests {
 
     #[test]
     fn fk_and_traced_machine_power_decorators_compose() {
-        let mut power = TracedMachinePower::new(
-            CountedMachinePower::new(AvailableMachinePower::new(Some(FakeMachinePower::new()))),
-            FakeConsole::<128>::new(),
-        );
-        assert_eq!(power.transition(PowerTransition::PowerOff), Ok(()));
-        assert_eq!(power.transition(PowerTransition::Restart), Ok(()));
-        assert_eq!(power.inner().transitions(), 2);
+        let mut available = AvailableMachinePower::new(Some(FakeMachinePower::new()));
+        let mut counted = CountedMachinePower::new(&mut available as &mut dyn MachinePower);
+        let mut console = FakeConsole::<128>::new();
+        {
+            let mut power =
+                TracedMachinePower::new(&mut counted as &mut dyn MachinePower, &mut console);
+            assert_eq!(power.transition(PowerTransition::PowerOff), Ok(()));
+            assert_eq!(power.transition(PowerTransition::Restart), Ok(()));
+        }
+        assert_eq!(counted.transitions(), 2);
         assert_eq!(
-            power.console().text(),
+            console.text(),
             Ok("[POWER] transition(power-off)\n[POWER] transition(restart)\n")
         );
     }

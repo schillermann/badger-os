@@ -626,38 +626,33 @@ impl<C: GateControls> GateControls for GateTriggerControls<C> {
     }
 }
 
-type FullGateControls =
-    GateRegionControls<GatePassphraseControls<GateTriggerControls<AbsentGateControls>>>;
-
-/// Facade envelope composing the complete Sign-In keyboard [`GateControls`] decorator stack
-/// (`GateRegionControls` -> `GatePassphraseControls` -> `GateTriggerControls` ->
-/// `AbsentGateControls`).
-#[derive(Clone, Copy, Debug)]
-pub struct GateKeyControls {
-    inner: FullGateControls,
-}
+/// Facade envelope composing the Sign-In keyboard [`GateControls`] priority chain over a flat
+/// `#![no_std]` slice of `&dyn GateControls` (`R15`, zero generic tower):
+/// `GateRegionControls` -> `GatePassphraseControls` -> `GateTriggerControls`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GateKeyControls;
 
 impl GateKeyControls {
-    /// Code-free primary constructor assembling the keyboard Sign-In decorator pipeline.
+    /// Code-free primary constructor.
     #[must_use]
     pub const fn new() -> Self {
-        Self {
-            inner: GateRegionControls::new(GatePassphraseControls::new(GateTriggerControls::new(
-                AbsentGateControls::new(),
-            ))),
-        }
-    }
-}
-
-impl Default for GateKeyControls {
-    fn default() -> Self {
-        Self::new()
+        Self
     }
 }
 
 impl GateControls for GateKeyControls {
     fn command(&self, focus: GateFocus, event: InputEvent) -> Option<RealmGateCommand> {
-        self.inner.command(focus, event)
+        let absent = AbsentGateControls::new();
+        let region = GateRegionControls::new(absent);
+        let pass = GatePassphraseControls::new(absent);
+        let trigger = GateTriggerControls::new(absent);
+        let chain: [&dyn GateControls; 3] = [&region, &pass, &trigger];
+        for control in chain {
+            if let Some(cmd) = control.command(focus, event) {
+                return Some(cmd);
+            }
+        }
+        None
     }
 }
 

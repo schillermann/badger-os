@@ -279,26 +279,43 @@ impl<D: Drawable> Drawable for ResizeGripCorner<D> {
     }
 }
 
+/// Named envelope encapsulating the filled card body (`TaskCardBody<FilledBox>`, `R15`).
+#[derive(Clone, Copy)]
+struct TaskCardSurface<'a> {
+    inner: TaskCardBody<'a, FilledBox>,
+}
+
+impl<'a> TaskCardSurface<'a> {
+    const fn new(rect: Rect, task: &'a TaskEntry, theme: DesktopTheme) -> Self {
+        Self {
+            inner: TaskCardBody::new(FilledBox::new(rect, theme.card_bg), rect, task, theme),
+        }
+    }
+}
+
+impl Drawable for TaskCardSurface<'_> {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        self.inner.draw(fb);
+    }
+}
+
 /// Immutable facade composing a sharp-framed app task card with a bottom-right resize triangle
-/// via [`Drawable`] decorators.
+/// via [`Drawable`] decorators (depth 2, `R15`).
 #[derive(Clone, Copy)]
 struct TaskCard<'a> {
-    inner: ResizeGripCorner<SharpBordered<TaskCardBody<'a, FilledBox>>>,
+    inner: ResizeGripCorner<SharpBordered<TaskCardSurface<'a>>>,
 }
 
 impl<'a> TaskCard<'a> {
     const fn new(rect: Rect, task: &'a TaskEntry, theme: DesktopTheme, focus: CardFocus) -> Self {
+        let bordered = SharpBordered::with_thickness(
+            TaskCardSurface::new(rect, task, theme),
+            rect,
+            focus.border_color(theme),
+            focus.border_width(theme),
+        );
         Self {
-            inner: ResizeGripCorner::new(
-                SharpBordered::with_thickness(
-                    TaskCardBody::new(FilledBox::new(rect, theme.card_bg), rect, task, theme),
-                    rect,
-                    focus.border_color(theme),
-                    focus.border_width(theme),
-                ),
-                rect,
-                focus.grip_color(theme),
-            ),
+            inner: ResizeGripCorner::new(bordered, rect, focus.grip_color(theme)),
         }
     }
 }

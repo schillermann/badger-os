@@ -358,19 +358,19 @@ impl<S: ObjectStore + ?Sized> ObjectStore for &mut S {
 /// independent services (e.g. `StoreVersionedObjects` and `StoreContentIndex`) without duplicating
 /// storage adapters or breaking encapsulation.
 #[derive(Debug)]
-pub struct SharedObjectStore<'a, S> {
+pub struct SharedObjectStore<'a, S: ?Sized> {
     cell: &'a RefCell<S>,
 }
 
-impl<'a, S> Clone for SharedObjectStore<'a, S> {
+impl<'a, S: ?Sized> Clone for SharedObjectStore<'a, S> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<'a, S> Copy for SharedObjectStore<'a, S> {}
+impl<'a, S: ?Sized> Copy for SharedObjectStore<'a, S> {}
 
-impl<'a, S> SharedObjectStore<'a, S> {
+impl<'a, S: ?Sized> SharedObjectStore<'a, S> {
     /// Code-free primary constructor wrapping a shared `RefCell<S>`.
     #[must_use]
     pub const fn new(cell: &'a RefCell<S>) -> Self {
@@ -378,7 +378,7 @@ impl<'a, S> SharedObjectStore<'a, S> {
     }
 }
 
-impl<S: ObjectStore> ObjectStore for SharedObjectStore<'_, S> {
+impl<S: ObjectStore + ?Sized> ObjectStore for SharedObjectStore<'_, S> {
     fn put_object(&mut self, data: &[u8]) -> Result<ContentHash, StoreFault> {
         self.cell.borrow_mut().put_object(data)
     }

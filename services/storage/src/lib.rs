@@ -75,9 +75,9 @@ pub use tree::{
 };
 pub use version::{
     AuditedObjects, DeduplicatedObjects, FakeVersionedObjects, MaxBytesObjects, ObjectId,
-    ObjectVersion, ReadOnlyObjects, RetainedObjects, RingVersionLog, StoreVersionedObjects,
-    VersionAuditEvent, VersionFault, VersionHistory, VersionKind, VersionedObjects,
-    DEFAULT_MAX_VERSIONED_OBJECTS, DEFAULT_MAX_VERSIONS, DEFAULT_VERSION_AUDIT_CAP,
-    VERSION_REGISTRY_FORMAT_VERSION, VERSION_REGISTRY_HEADER_LEN, VERSION_REGISTRY_MAGIC,
-    VERSION_REGISTRY_MAX_ENCODED_BYTES,
+    ObjectVersion, ReadOnlyObjects, RetainedObjects, RetainedVersionStore, RingVersionLog,
+    StoreVersionedObjects, VersionAuditEvent, VersionFault, VersionHistory, VersionKind,
+    VersionedObjects, DEFAULT_MAX_VERSIONED_OBJECTS, DEFAULT_MAX_VERSIONS,
+    DEFAULT_VERSION_AUDIT_CAP, VERSION_REGISTRY_FORMAT_VERSION, VERSION_REGISTRY_HEADER_LEN,
+    VERSION_REGISTRY_MAGIC, VERSION_REGISTRY_MAX_ENCODED_BYTES,
 };

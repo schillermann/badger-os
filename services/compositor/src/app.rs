@@ -20,8 +20,7 @@ pub use badger_workspace::{TaskId, TaskKind};
 
 use crate::scene::{KeyHint, ShortcutSheet};
 use crate::ui::{
-    BoundedUiTree, CapabilityGatedUiTree, FakeUiTreeSource, FrozenUiTree, SurfaceGrant, UiFault,
-    UiLimits, UiTree, UiTreeSource,
+    FakeUiTreeSource, SurfaceGrant, UiFault, UiLimits, UiTree, UiTreeSource, ValidatedUiTree,
 };
 
 /// Default fixed capacity of [`RingAppAuditLog`].
@@ -331,11 +330,7 @@ fn verify_ui_tree(
     grant: SurfaceGrant,
 ) -> Result<UiTree, UiFault> {
     match raw {
-        Ok(tree) => CapabilityGatedUiTree::new(
-            BoundedUiTree::new(FrozenUiTree::new(FakeUiTreeSource::new(tree)), limits),
-            grant,
-        )
-        .ui_tree(),
+        Ok(tree) => ValidatedUiTree::new(FakeUiTreeSource::new(tree), limits, grant).ui_tree(),
         Err(fault) => Err(fault),
     }
 }

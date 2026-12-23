@@ -26,7 +26,7 @@ pub use command::{
 pub use shell::{InteractiveShell, RealmShellEnv, DEFAULT_ELF_STAGING_BYTES};
 pub use terminal::{
     BannerTerminal, BufferedTerminal, ByteSink, ByteSource, CrLfByteSink, FakeByteSink,
-    FakeByteSource, InlineOutput, KeystrokeEcho, LineInput, LineOutput, LivePromptTerminal,
-    PromptedTerminal, SerialTerminal, SilentEcho, Terminal, TerminalFault, TranscriptTerminal,
-    Vt100Echo, DEFAULT_LINE_WIDTH, DEFAULT_TERMINAL_LINES,
+    FakeByteSource, InlineOutput, InlineTerminal, KeystrokeEcho, LineInput, LineOutput,
+    LivePromptTerminal, PromptedTerminal, SerialTerminal, SilentEcho, Terminal, TerminalFault,
+    TranscriptTerminal, Vt100Echo, DEFAULT_LINE_WIDTH, DEFAULT_TERMINAL_LINES,
 };

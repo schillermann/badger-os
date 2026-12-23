@@ -227,6 +227,36 @@ pub trait BuildRule {
     fn audit(&self, snapshot: &CrateSnapshot) -> Result<(), PolicyFailure>;
 }
 
+impl<R: BuildRule + ?Sized> BuildRule for &R {
+    fn audit(&self, snapshot: &CrateSnapshot) -> Result<(), PolicyFailure> {
+        (**self).audit(snapshot)
+    }
+}
+
+/// Ordered flat [`BuildRule`] composition auditing a slice of `&dyn BuildRule` trait objects
+/// sequentially without deep generic rule towers (`R15`).
+#[derive(Clone, Copy)]
+pub struct RuleSet<'a> {
+    rules: &'a [&'a dyn BuildRule],
+}
+
+impl<'a> RuleSet<'a> {
+    /// Code-free primary constructor binding the ordered build rules.
+    #[must_use]
+    pub const fn new(rules: &'a [&'a dyn BuildRule]) -> Self {
+        Self { rules }
+    }
+}
+
+impl BuildRule for RuleSet<'_> {
+    fn audit(&self, snapshot: &CrateSnapshot) -> Result<(), PolicyFailure> {
+        for rule in self.rules {
+            rule.audit(snapshot)?;
+        }
+        Ok(())
+    }
+}
+
 /// Neutral base [`BuildRule`] accepting any crate so decorators can compose cleanly on top of it.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PassRule;
@@ -374,75 +404,48 @@ impl<R: BuildRule> BuildRule for RequiredDependencyRule<R> {
 /// Policy envelope for IOMMU-less bus-master / DMA driver crates:
 /// requires `#![no_std]`, `#![forbid(unsafe_code)]`, zero `unsafe` keywords/allowances,
 /// and a verified `badger-dma` dependency.
-#[derive(Clone, Copy, Debug)]
-pub struct VerifiedBusMasterCrateRule {
-    inner: ForbidUnsafeRootRule<
-        NoUnsafeAllowanceRule<RequiredDependencyRule<NoStdRootRule<PassRule>>>,
-    >,
-}
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VerifiedBusMasterCrateRule;
 
 impl VerifiedBusMasterCrateRule {
-    const fn from_inner(
-        inner: ForbidUnsafeRootRule<
-            NoUnsafeAllowanceRule<RequiredDependencyRule<NoStdRootRule<PassRule>>>,
-        >,
-    ) -> Self {
-        Self { inner }
-    }
-
-    /// Secondary constructor composing the full bus-master driver build-policy decorator stack.
+    /// Code-free primary constructor.
     #[must_use]
     pub const fn new() -> Self {
-        Self::from_inner(ForbidUnsafeRootRule::new(NoUnsafeAllowanceRule::new(
-            RequiredDependencyRule::new(NoStdRootRule::new(PassRule::new()), "badger-dma"),
-        )))
-    }
-}
-
-impl Default for VerifiedBusMasterCrateRule {
-    fn default() -> Self {
-        Self::new()
+        Self
     }
 }
 
 impl BuildRule for VerifiedBusMasterCrateRule {
     fn audit(&self, snapshot: &CrateSnapshot) -> Result<(), PolicyFailure> {
-        self.inner.audit(snapshot)
+        let pass = PassRule::new();
+        let forbid = ForbidUnsafeRootRule::new(pass);
+        let no_allow = NoUnsafeAllowanceRule::new(pass);
+        let dma = RequiredDependencyRule::new(pass, "badger-dma");
+        let no_std = NoStdRootRule::new(pass);
+        RuleSet::new(&[&forbid, &no_allow, &dma, &no_std]).audit(snapshot)
     }
 }
 
 /// Policy envelope for pure safe `no_std` core, HAL, storage, service, and shell crates:
 /// requires `#![no_std]`, `#![forbid(unsafe_code)]`, and zero `unsafe` keywords/allowances.
-#[derive(Clone, Copy, Debug)]
-pub struct VerifiedSafeNoStdCrateRule {
-    inner: ForbidUnsafeRootRule<NoUnsafeAllowanceRule<NoStdRootRule<PassRule>>>,
-}
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VerifiedSafeNoStdCrateRule;
 
 impl VerifiedSafeNoStdCrateRule {
-    const fn from_inner(
-        inner: ForbidUnsafeRootRule<NoUnsafeAllowanceRule<NoStdRootRule<PassRule>>>,
-    ) -> Self {
-        Self { inner }
-    }
-
-    /// Secondary constructor composing the pure safe `no_std` build-policy decorator stack.
+    /// Code-free primary constructor.
     #[must_use]
     pub const fn new() -> Self {
-        Self::from_inner(ForbidUnsafeRootRule::new(NoUnsafeAllowanceRule::new(
-            NoStdRootRule::new(PassRule::new()),
-        )))
-    }
-}
-
-impl Default for VerifiedSafeNoStdCrateRule {
-    fn default() -> Self {
-        Self::new()
+        Self
     }
 }
 
 impl BuildRule for VerifiedSafeNoStdCrateRule {
     fn audit(&self, snapshot: &CrateSnapshot) -> Result<(), PolicyFailure> {
-        self.inner.audit(snapshot)
+        let pass = PassRule::new();
+        let forbid = ForbidUnsafeRootRule::new(pass);
+        let no_allow = NoUnsafeAllowanceRule::new(pass);
+        let no_std = NoStdRootRule::new(pass);
+        RuleSet::new(&[&forbid, &no_allow, &no_std]).audit(snapshot)
     }
 }
 
@@ -494,6 +497,7 @@ const BUS_MASTER_DRIVER_CRATES: &[&str] = &[
 ];
 
 const SAFE_NO_STD_CRATES: &[&str] = &[
+    "dma",
     "kernel/core",
     "kernel/adapters/riscv64-hal",
     "kernel/adapters/x86_64-hal",
@@ -505,7 +509,9 @@ const SAFE_NO_STD_CRATES: &[&str] = &[
     "services/workspace",
     "services/loader",
     "apps/calc",
+    "apps/desktop-shell",
     "apps/shell",
+    "apps/text",
 ];
 
 /// [`BuildRule`] decorator enforcing that `dependency` is declared strictly as `optional = true`
@@ -544,48 +550,26 @@ impl<R: BuildRule> BuildRule for OptionalDependencyRule<R> {
 
 /// Composed ADR-005 profile-isolation rule verifying that `badger-shell` and graphics crates
 /// remain optional, feature-gated dependencies in `adapter-aarch64`.
-#[derive(Clone, Copy, Debug)]
-pub struct DeviceProfileIsolationRule {
-    inner: OptionalDependencyRule<
-        OptionalDependencyRule<OptionalDependencyRule<OptionalDependencyRule<PassRule>>>,
-    >,
-}
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DeviceProfileIsolationRule;
 
 impl DeviceProfileIsolationRule {
-    const fn from_inner(
-        inner: OptionalDependencyRule<
-            OptionalDependencyRule<OptionalDependencyRule<OptionalDependencyRule<PassRule>>>,
-        >,
-    ) -> Self {
-        Self { inner }
-    }
-
-    /// Secondary constructor enforcing optional gating for `badger-shell`, `badger-compositor`,
-    /// `badger-virtio-gpu`, and `badger-virtio-input`.
+    /// Code-free primary constructor enforcing optional gating for `badger-shell`,
+    /// `badger-compositor`, `badger-virtio-gpu`, and `badger-virtio-input`.
     #[must_use]
     pub const fn new() -> Self {
-        Self::from_inner(OptionalDependencyRule::new(
-            OptionalDependencyRule::new(
-                OptionalDependencyRule::new(
-                    OptionalDependencyRule::new(PassRule::new(), "badger-shell"),
-                    "badger-compositor",
-                ),
-                "badger-virtio-gpu",
-            ),
-            "badger-virtio-input",
-        ))
-    }
-}
-
-impl Default for DeviceProfileIsolationRule {
-    fn default() -> Self {
-        Self::new()
+        Self
     }
 }
 
 impl BuildRule for DeviceProfileIsolationRule {
     fn audit(&self, snapshot: &CrateSnapshot) -> Result<(), PolicyFailure> {
-        self.inner.audit(snapshot)
+        let pass = PassRule::new();
+        let input = OptionalDependencyRule::new(pass, "badger-virtio-input");
+        let gpu = OptionalDependencyRule::new(pass, "badger-virtio-gpu");
+        let comp = OptionalDependencyRule::new(pass, "badger-compositor");
+        let shell = OptionalDependencyRule::new(pass, "badger-shell");
+        RuleSet::new(&[&input, &gpu, &comp, &shell]).audit(snapshot)
     }
 }
 
@@ -611,22 +595,22 @@ impl Task for WorkspacePolicyAudit<'_> {
         .perform()?;
 
         let x86_64_dir = self.workspace.join("kernel/adapters/x86_64");
+        let pass = PassRule::new();
+        let opt_shell = OptionalDependencyRule::new(pass, "badger-shell");
+        let opt_comp = OptionalDependencyRule::new(pass, "badger-compositor");
         CratePolicyAudit::new(
             FsCrateSource::new(&x86_64_dir, "kernel/adapters/x86_64"),
-            OptionalDependencyRule::new(
-                OptionalDependencyRule::new(PassRule::new(), "badger-shell"),
-                "badger-compositor",
-            ),
+            RuleSet::new(&[&opt_comp, &opt_shell]),
         )
         .perform()?;
 
         let uefi_stub_dir = self.workspace.join("boot/uefi-x86_64");
+        let no_std = NoStdRootRule::new(pass);
+        let req_hal = RequiredDependencyRule::new(pass, "badger-x86_64");
+        let req_adapter = RequiredDependencyRule::new(pass, "adapter-x86_64");
         CratePolicyAudit::new(
             FsCrateSource::new(&uefi_stub_dir, "boot/uefi-x86_64"),
-            NoStdRootRule::new(RequiredDependencyRule::new(
-                RequiredDependencyRule::new(PassRule::new(), "badger-x86_64"),
-                "adapter-x86_64",
-            )),
+            RuleSet::new(&[&no_std, &req_adapter, &req_hal]),
         )
         .perform()?;
 

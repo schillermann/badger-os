@@ -469,6 +469,85 @@ pub trait SessionAuthority {
     fn confirm_os_update(&mut self, admin: &UserAdminCap) -> Result<u64, AuthFault>;
 }
 
+impl<A: SessionAuthority + ?Sized> SessionAuthority for &mut A {
+    fn login_user(
+        &mut self,
+        user: UserId,
+        passphrase: &[u8],
+        channel: ChannelHandle,
+    ) -> Result<UserSession, AuthFault> {
+        (**self).login_user(user, passphrase, channel)
+    }
+
+    fn logout_user(&mut self, session: UserSession) -> Result<(), AuthFault> {
+        (**self).logout_user(session)
+    }
+
+    fn share_container(
+        &mut self,
+        session: &UserSession,
+        recipient: RealmId,
+        app: AppId,
+        mode: AccessMode,
+        channel: ChannelHandle,
+    ) -> Result<LocalShareGrant, AuthFault> {
+        (**self).share_container(session, recipient, app, mode, channel)
+    }
+
+    fn revoke_share(&mut self, session: &UserSession, share_id: u64) -> Result<(), AuthFault> {
+        (**self).revoke_share(session, share_id)
+    }
+
+    fn enter_operator_console(
+        &mut self,
+        sak: TrustedPathSeal,
+        owner_passphrase: &[u8],
+    ) -> Result<UserAdminCap, AuthFault> {
+        (**self).enter_operator_console(sak, owner_passphrase)
+    }
+
+    fn exit_operator_console(&mut self, admin: UserAdminCap) -> Result<(), AuthFault> {
+        (**self).exit_operator_console(admin)
+    }
+
+    fn create_user(
+        &mut self,
+        admin: &UserAdminCap,
+        user: UserId,
+        realm: RealmId,
+        passphrase: &[u8],
+        quota: QuotaLimit,
+    ) -> Result<(), AuthFault> {
+        (**self).create_user(admin, user, realm, passphrase, quota)
+    }
+
+    fn delete_user(&mut self, admin: &UserAdminCap, user: UserId) -> Result<RealmId, AuthFault> {
+        (**self).delete_user(admin, user)
+    }
+
+    fn set_realm_quota(
+        &mut self,
+        admin: &UserAdminCap,
+        realm: RealmId,
+        quota: QuotaLimit,
+    ) -> Result<(), AuthFault> {
+        (**self).set_realm_quota(admin, realm, quota)
+    }
+
+    fn stage_os_update(
+        &mut self,
+        admin: &UserAdminCap,
+        version: u64,
+        root_hash: ContentHash,
+    ) -> Result<(), AuthFault> {
+        (**self).stage_os_update(admin, version, root_hash)
+    }
+
+    fn confirm_os_update(&mut self, admin: &UserAdminCap) -> Result<u64, AuthFault> {
+        (**self).confirm_os_update(admin)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct UserRecord {
     user: UserId,

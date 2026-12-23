@@ -219,6 +219,12 @@ pub trait IntentRoute {
     fn dispatch(&mut self, request: IntentRequest<'_>) -> Result<DispatchOutcome, DispatchFault>;
 }
 
+impl<R: IntentRoute + ?Sized> IntentRoute for &mut R {
+    fn dispatch(&mut self, request: IntentRequest<'_>) -> Result<DispatchOutcome, DispatchFault> {
+        (**self).dispatch(request)
+    }
+}
+
 /// Polymorphic contract executing trivial one-shot [`QuickAction`]s without workspace focus change.
 pub trait SystemAction {
     /// Applies `action` and returns a brief non-intrusive confirmation string.
@@ -264,6 +270,12 @@ impl DispatchAuditEvent {
 pub trait DispatchAuditSink {
     /// Records one dispatch audit event.
     fn record(&mut self, event: DispatchAuditEvent);
+}
+
+impl<S: DispatchAuditSink + ?Sized> DispatchAuditSink for &mut S {
+    fn record(&mut self, event: DispatchAuditEvent) {
+        (**self).record(event);
+    }
 }
 
 /// Fixed-capacity zero-heap ring buffer storing the most recent [`DispatchAuditEvent`]s.
@@ -817,13 +829,18 @@ mod tests {
     fn quick_action_preserves_focus_without_touching_app_dispatcher() {
         let engine = Intents::new();
         let resolver = QuickActionLookup::new(&engine);
-        let dispatcher = AuditedRoute::new(
-            FocusPreservedRoute::new(FakeIntentRoute::new(), FakeSystemAction::new()),
-            RingDispatchLog::<8>::new(),
-        );
-        let mut surface = StatelessIntentSurface::new(resolver, dispatcher);
-
-        let outcome = surface.submit("dark mode", 0).unwrap();
+        let mut fake_route = FakeIntentRoute::new();
+        let mut quick_executor = FakeSystemAction::new();
+        let mut audit_log = RingDispatchLog::<8>::new();
+        let outcome = {
+            let mut focus = FocusPreservedRoute::new(
+                &mut fake_route as &mut dyn IntentRoute,
+                &mut quick_executor,
+            );
+            let dispatcher = AuditedRoute::new(&mut focus as &mut dyn IntentRoute, &mut audit_log);
+            let mut surface = StatelessIntentSurface::new(resolver, dispatcher);
+            surface.submit("dark mode", 0).unwrap()
+        };
         assert_eq!(outcome.focus_disposition(), FocusDisposition::PreserveFocus);
         assert!(matches!(
             outcome,
@@ -833,12 +850,9 @@ mod tests {
             }
         ));
         // App dispatcher was never called — active task focus was never stolen!
-        assert_eq!(surface.dispatcher().inner().inner().dispatched_count(), 0);
-        assert_eq!(
-            surface.dispatcher().inner().quick_executor().theme(),
-            FakeTheme::Dark
-        );
-        assert_eq!(surface.dispatcher().sink().total(), 1);
+        assert_eq!(fake_route.dispatched_count(), 0);
+        assert_eq!(quick_executor.theme(), FakeTheme::Dark);
+        assert_eq!(audit_log.total(), 1);
     }
 
     #[test]

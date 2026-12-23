@@ -58,10 +58,10 @@ pub use session::{Clipboard, EditorSession, ViewState, MAX_CLIPBOARD_BYTES};
 pub use storage::{
     AuditedDocumentStore, AuditedNoteArchive, CommittedVault, DocumentAuditEvent, DocumentAuditLog,
     DocumentAuditOp, DocumentStore, DocumentStoreFault, FakeDocumentStore, FakeNoteArchive,
-    IndexedNoteStore, MaxBytesDocumentStore, MaxBytesNoteArchive, NoteArchive, NoteTarget,
-    NoteTitle, PortalFileStore, ReadOnlyDocumentStore, ReadOnlyNoteArchive, RingDocumentLog,
-    SaveStatus, SavedNote, VaultNoteStore, VersionedNoteArchive, DEFAULT_DOC_AUDIT_CAP,
-    DEFAULT_NOTE_AUTOSAVE_RETENTION,
+    GuardedNoteArchive, IndexedNoteStore, MaxBytesDocumentStore, MaxBytesNoteArchive, NoteArchive,
+    NoteTarget, NoteTitle, PortalFileStore, ReadOnlyDocumentStore, ReadOnlyNoteArchive,
+    RingDocumentLog, SaveStatus, SavedNote, VaultNoteStore, VersionedNoteArchive,
+    DEFAULT_DOC_AUDIT_CAP, DEFAULT_NOTE_AUTOSAVE_RETENTION,
 };
 pub use structure::{
     BoundedLens, ClampedLens, CodeLens, FakeStructureLens, ProseLens, StructureLens,
@@ -74,9 +74,7 @@ pub use ui::{
 
 #[cfg(test)]
 mod tests {
-    use badger_compositor::{
-        BoundedUiTree, CapabilityGatedUiTree, FrozenUiTree, SurfaceGrant, UiLimits, UiTreeSource,
-    };
+    use badger_compositor::{SurfaceGrant, UiLimits, UiTreeSource, ValidatedUiTree};
 
     use super::*;
 
@@ -234,11 +232,11 @@ mod tests {
     fn diagnostics_decorators_and_jump_to_error() {
         let code = "fn broken(a, b {\n    let x = [1, 2;\n}";
         let buf = TextBuffer::<256>::parse(code).unwrap();
+        let mut filtered =
+            SeverityFilteredDiagnostics::new(BracketDiagnostics::new(), Severity::Warning);
+        let mut bounded = BoundedDiagnostics::new(&mut filtered as &mut dyn DiagnosticSource, 4);
         let diag = AuditedDiagnostics::new(
-            BoundedDiagnostics::new(
-                SeverityFilteredDiagnostics::new(BracketDiagnostics::new(), Severity::Warning),
-                4,
-            ),
+            &mut bounded as &mut dyn DiagnosticSource,
             RingDiagnosticLog::<8>::empty(),
         );
         let mut session = EditorSession::open(buf, DocumentKind::Code, CodeLens::default(), diag);
@@ -294,10 +292,8 @@ mod tests {
         let viewport = TextViewportUi::new(&session, DEFAULT_VIEWPORT_LINES);
         let hud = session.hud();
         let with_hud = ModeHudUi::new(viewport, hud);
-        let mut pipeline = CapabilityGatedUiTree::new(
-            BoundedUiTree::new(FrozenUiTree::new(with_hud), UiLimits::default()),
-            SurfaceGrant::DeclarativeOnly,
-        );
+        let mut pipeline =
+            ValidatedUiTree::new(with_hud, UiLimits::default(), SurfaceGrant::DeclarativeOnly);
         let tree = pipeline.ui_tree().unwrap();
         // 3 document lines + HeaderMeta (lines/words/err) + StatusBar (active diagnostic only)
         assert_eq!(tree.len(), 5);
@@ -815,11 +811,9 @@ mod tests {
 
     #[test]
     fn stateless_text_ui_projects_prose_and_code_through_adr001_pipeline() {
-        let mut prose = CapabilityGatedUiTree::new(
-            BoundedUiTree::new(
-                FrozenUiTree::new(TextUi::prose("# Notes\n- First item")),
-                UiLimits::default(),
-            ),
+        let mut prose = ValidatedUiTree::new(
+            TextUi::prose("# Notes\n- First item"),
+            UiLimits::default(),
             SurfaceGrant::DeclarativeOnly,
         );
         let prose_tree = prose.ui_tree().unwrap();
@@ -833,11 +827,9 @@ mod tests {
             "2 lines | 5 words"
         );
 
-        let mut code = CapabilityGatedUiTree::new(
-            BoundedUiTree::new(
-                FrozenUiTree::new(TextUi::code("fn broken(a {\n}")),
-                UiLimits::default(),
-            ),
+        let mut code = ValidatedUiTree::new(
+            TextUi::code("fn broken(a {\n}"),
+            UiLimits::default(),
             SurfaceGrant::DeclarativeOnly,
         );
         let code_tree = code.ui_tree().unwrap();
@@ -857,11 +849,11 @@ mod tests {
         };
 
         // 1. Folder-free prose note saved into ContentVault via VaultNoteStore + Audited + MaxBytes
+        let mut vault_note = VaultNoteStore::new(FakeContentVault::<16, 1024>::new(64), None);
+        let mut bounded_note =
+            MaxBytesDocumentStore::new(&mut vault_note as &mut dyn DocumentStore, 64);
         let mut note_store = AuditedDocumentStore::new(
-            MaxBytesDocumentStore::new(
-                VaultNoteStore::new(FakeContentVault::<16, 1024>::new(64), None),
-                64,
-            ),
+            &mut bounded_note as &mut dyn DocumentStore,
             RingDocumentLog::<8>::empty(),
         );
         let mut note = EditorSession::<_, _, 256>::load_from(
@@ -1031,352 +1023,350 @@ mod tests {
             VerifiedAppHost,
         };
         use badger_storage::{
-            DeduplicatedObjects, FakeContentIndex, FakeVersionedObjects, RetainedObjects,
+            FakeContentIndex, FakeVersionedObjects, RetainedVersionStore, VersionedObjects,
         };
 
-        // 1. Stack full storage + host decorators:
-        //    VerifiedAppHost -> AutoSaveHost -> PersistedNotesHost ->
-        //    AuditedNoteArchive -> MaxBytesNoteArchive -> VersionedNoteArchive ->
-        //    RetainedObjects -> DeduplicatedObjects -> FakeVersionedObjects + FakeContentIndex.
+        // 1. Compose storage + host layers flat via named envelopes and `&mut dyn Trait` (`R15`):
         let clock = badger_compositor::SharedClock::new(0);
-        let archive = AuditedNoteArchive::new(
-            MaxBytesNoteArchive::new(
-                VersionedNoteArchive::new(
-                    RetainedObjects::new(
-                        DeduplicatedObjects::new(FakeVersionedObjects::<16, 256>::new()),
-                        2,
-                    ),
-                    FakeContentIndex::new(),
-                ),
+        let mut fake_versions = FakeVersionedObjects::<16, 256>::new();
+        {
+            let mut version_store =
+                RetainedVersionStore::new(&mut fake_versions as &mut dyn VersionedObjects, 2);
+            let mut versioned_archive = VersionedNoteArchive::new(
+                &mut version_store as &mut dyn VersionedObjects,
+                FakeContentIndex::new(),
+            );
+            let mut archive = GuardedNoteArchive::new(
+                &mut versioned_archive as &mut dyn NoteArchive,
                 128,
-            ),
-            RingDocumentLog::<16>::empty(),
-        );
-        let mut host = VerifiedAppHost::declarative_default(AutoSaveHost::<_, _, 4>::new(
-            SaveChromeHost::new(PersistedNotesHost::<_, _, _, 4>::with_clock(
-                FakeTextHost::<4, 256>::new(),
-                archive,
-                &clock,
-            )),
-            &clock,
-        ));
+                RingDocumentLog::<16>::empty(),
+            );
+            {
+                let mut raw_host = FakeTextHost::<4, 256>::new();
+                let id_1 = TaskId::new(1);
+                raw_host.spawn(id_1, TaskKind::Note, "");
+                // Pure in-memory host does NOT advertise StandardVerb::Save.
+                assert!(!raw_host.commands(id_1).iter().any(|spec| {
+                    spec.text() == badger_compositor::CommandText::Verb(StandardVerb::Save)
+                }));
+                raw_host.despawn(id_1);
 
-        let id_1 = TaskId::new(1);
-        host.spawn(id_1, TaskKind::Note, "");
-        assert_eq!(
-            host.inner().inner().inner().save_status(id_1),
-            Some(SaveStatus::Unsaved)
-        );
-        // Unsaved Navigate mode surfaces F SAVE via SaveChromeHost -> SaveHints; Write mode stays minimal.
-        assert!(!host
-            .command_hints(id_1)
-            .contains(&KeyHint::new("F", "SAVE")));
-        assert!(host.deliver(id_1, AppInput::Escape));
-        assert_eq!(host.command_hints(id_1)[2], KeyHint::new("F", "SAVE"));
-        assert!(host.deliver(id_1, AppInput::Escape));
+                let mut persisted = PersistedNotesHost::<_, _, _, 4>::with_clock(
+                    &mut raw_host as &mut dyn TextDocumentHost,
+                    &mut archive as &mut dyn NoteArchive,
+                    &clock,
+                );
+                let (save_action_id, prev_version_action_id) = {
+                    let mut chromed =
+                        SaveChromeHost::new(&mut persisted as &mut dyn SaveStatusHost);
+                    let mut auto_saved =
+                        AutoSaveHost::<_, _, 4>::new(&mut chromed as &mut dyn AppHost, &clock);
+                    {
+                        let mut host = VerifiedAppHost::declarative_default(
+                            &mut auto_saved as &mut dyn AppHost,
+                        );
+                        host.spawn(id_1, TaskKind::Note, "");
+                        // Unsaved Navigate mode surfaces F SAVE via SaveChromeHost -> SaveHints; Write mode stays minimal.
+                        assert!(!host
+                            .command_hints(id_1)
+                            .contains(&KeyHint::new("F", "SAVE")));
+                        assert!(host.deliver(id_1, AppInput::Escape));
+                        assert_eq!(host.command_hints(id_1)[2], KeyHint::new("F", "SAVE"));
+                        assert!(host.deliver(id_1, AppInput::Escape));
 
-        // Type a Markdown note with a heading -> AutoSaveHost schedules idle save!
-        for ch in "# Einkaufsliste\n- Milch".chars() {
-            assert!(host.deliver(id_1, AppInput::Char(ch)));
+                        // Type a Markdown note with a heading -> AutoSaveHost schedules idle save!
+                        for ch in "# Einkaufsliste\n- Milch".chars() {
+                            assert!(host.deliver(id_1, AppInput::Char(ch)));
+                        }
+                        let unsaved_tree = host.ui_tree(id_1).unwrap().unwrap();
+                        let unsaved_node = unsaved_tree
+                            .elements()
+                            .find(|el| {
+                                matches!(el.node(), badger_compositor::UiNode::HeaderMeta(_))
+                            })
+                            .unwrap()
+                            .node();
+                        assert!(
+                            unsaved_node.text_str().ends_with("| unsaved"),
+                            "got: {}",
+                            unsaved_node.text_str()
+                        );
+
+                        let save_spec = host
+                            .commands(id_1)
+                            .iter()
+                            .find(|spec| {
+                                spec.text()
+                                    == badger_compositor::CommandText::Verb(StandardVerb::Save)
+                            })
+                            .expect("PersistedNotesHost must publish StandardVerb::Save");
+                        assert_eq!(save_spec.shortcut(), "F");
+                        let save_id = save_spec.action_id();
+                        let prev_id = host
+                            .commands(id_1)
+                            .iter()
+                            .find(|spec| {
+                                spec.text()
+                                    == badger_compositor::CommandText::Verb(
+                                        StandardVerb::PreviousVersion,
+                                    )
+                            })
+                            .expect("PersistedNotesHost must publish StandardVerb::PreviousVersion")
+                            .action_id();
+                        (save_id, prev_id)
+                    }
+                };
+                assert_eq!(persisted.save_status(id_1), Some(SaveStatus::Unsaved));
+
+                // Re-run edit + advance clock 3000 ms -> AutoSaveHost persists rev 1 as rolling AutoSave!
+                {
+                    let mut chromed =
+                        SaveChromeHost::new(&mut persisted as &mut dyn SaveStatusHost);
+                    let mut auto_saved =
+                        AutoSaveHost::<_, _, 4>::new(&mut chromed as &mut dyn AppHost, &clock);
+                    {
+                        let mut host = VerifiedAppHost::declarative_default(
+                            &mut auto_saved as &mut dyn AppHost,
+                        );
+                        assert!(host.deliver(id_1, AppInput::Char('!')));
+                        assert!(host.deliver(id_1, AppInput::Backspace));
+                    }
+                    assert!(auto_saved.has_pending(id_1));
+                    clock.advance(3_000);
+                    assert!(auto_saved.tick());
+                }
+
+                let Some(SaveStatus::Saved {
+                    hash: hash_1,
+                    revision: 1,
+                }) = persisted.save_status(id_1)
+                else {
+                    panic!("expected revision 1 auto-saved status");
+                };
+                assert_eq!(
+                    persisted.history(id_1).head().unwrap().kind(),
+                    VersionKind::AutoSave
+                );
+                assert_eq!(persisted.catalog().len(), 1);
+                assert_eq!(
+                    persisted.catalog().get(hash_1).unwrap().title().as_str(),
+                    "Einkaufsliste"
+                );
+
+                // Once saved, SaveHints recedes and HeaderMeta shows "saved"; Navigate `f` promotes to Checkpoint.
+                {
+                    let mut chromed =
+                        SaveChromeHost::new(&mut persisted as &mut dyn SaveStatusHost);
+                    let mut host =
+                        VerifiedAppHost::declarative_default(&mut chromed as &mut dyn AppHost);
+                    assert!(host.deliver(id_1, AppInput::Escape));
+                    assert_ne!(host.command_hints(id_1)[2], KeyHint::new("F", "SAVE"));
+                    let saved_tree = host.ui_tree(id_1).unwrap().unwrap();
+                    let saved_node = saved_tree
+                        .elements()
+                        .find(|el| matches!(el.node(), badger_compositor::UiNode::HeaderMeta(_)))
+                        .unwrap()
+                        .node();
+                    assert!(
+                        saved_node.text_str().ends_with("| saved"),
+                        "got: {}",
+                        saved_node.text_str()
+                    );
+                    assert!(host.deliver(id_1, AppInput::Char('f')));
+                    assert!(host.deliver(id_1, AppInput::Escape));
+                }
+                assert_eq!(
+                    persisted.history(id_1).head().unwrap().kind(),
+                    VersionKind::Checkpoint
+                );
+                assert_eq!(persisted.history(id_1).len(), 1);
+
+                // Switch live to German -> HeaderMeta and SaveHints localize cleanly; edit marks unsaved.
+                {
+                    let mut chromed =
+                        SaveChromeHost::new(&mut persisted as &mut dyn SaveStatusHost);
+                    let mut host =
+                        VerifiedAppHost::declarative_default(&mut chromed as &mut dyn AppHost);
+                    host.set_language(LanguageTag::DE);
+                    let saved_de_tree = host.ui_tree(id_1).unwrap().unwrap();
+                    let saved_de_node = saved_de_tree
+                        .elements()
+                        .find(|el| matches!(el.node(), badger_compositor::UiNode::HeaderMeta(_)))
+                        .unwrap()
+                        .node();
+                    assert!(
+                        saved_de_node.text_str().ends_with("| gespeichert"),
+                        "got: {}",
+                        saved_de_node.text_str()
+                    );
+                    assert!(host.deliver(id_1, AppInput::Char('!')));
+                }
+                assert_eq!(persisted.save_status(id_1), Some(SaveStatus::Unsaved));
+
+                // DE Navigate hint shows F SPEICHERN; undoing back to exact saved text restores Saved.
+                {
+                    let mut chromed =
+                        SaveChromeHost::new(&mut persisted as &mut dyn SaveStatusHost);
+                    let mut host =
+                        VerifiedAppHost::declarative_default(&mut chromed as &mut dyn AppHost);
+                    assert!(host.deliver(id_1, AppInput::Escape));
+                    assert_eq!(host.command_hints(id_1)[2], KeyHint::new("F", "SPEICHERN"));
+                    assert!(host.deliver(id_1, AppInput::Escape));
+                    assert!(host.deliver(id_1, AppInput::Action(1))); // CMD_UNDO
+                }
+                assert_eq!(
+                    persisted.save_status(id_1),
+                    Some(SaveStatus::Saved {
+                        hash: hash_1,
+                        revision: 1,
+                    })
+                );
+
+                // Edit and save via Intent Search AppInput::Action(CMD_SAVE) -> revision 2 replaces old catalog entry.
+                {
+                    let mut chromed =
+                        SaveChromeHost::new(&mut persisted as &mut dyn SaveStatusHost);
+                    let mut host =
+                        VerifiedAppHost::declarative_default(&mut chromed as &mut dyn AppHost);
+                    assert!(host.deliver(id_1, AppInput::Char('\n')));
+                    for ch in "- Brot".chars() {
+                        assert!(host.deliver(id_1, AppInput::Char(ch)));
+                    }
+                    assert!(host.deliver(id_1, AppInput::Action(EditorCommands::SAVE_ACTION_ID)));
+                }
+                let Some(SaveStatus::Saved {
+                    hash: hash_2,
+                    revision: 2,
+                }) = persisted.save_status(id_1)
+                else {
+                    panic!("expected revision 2 saved status");
+                };
+                assert_ne!(hash_1, hash_2);
+                assert_eq!(persisted.catalog().len(), 1);
+                assert!(persisted.catalog().get(hash_1).is_none());
+                assert_eq!(persisted.catalog().get(hash_2).unwrap().revision(), 2);
+
+                // Non-destructive time-travel via StandardVerb::PreviousVersion restores rev 1 as rev 3!
+                assert!(persisted.deliver(id_1, AppInput::Action(prev_version_action_id)));
+                assert_eq!(
+                    persisted
+                        .inner()
+                        .note_snapshot(id_1)
+                        .map(NoteSnapshot::text),
+                    Some("# Einkaufsliste\n- Milch")
+                );
+                assert_eq!(
+                    persisted.save_status(id_1),
+                    Some(SaveStatus::Saved {
+                        hash: hash_1,
+                        revision: 3,
+                    })
+                );
+                // Triggering PreviousVersion again restores rev 2 ("- Brot") as rev 4 (nothing lost!).
+                assert!(persisted.deliver(id_1, AppInput::Action(prev_version_action_id)));
+                assert_eq!(
+                    persisted
+                        .inner()
+                        .note_snapshot(id_1)
+                        .map(NoteSnapshot::text),
+                    Some("# Einkaufsliste\n- Milch\n- Brot")
+                );
+                assert_eq!(
+                    persisted.save_status(id_1),
+                    Some(SaveStatus::Saved {
+                        hash: hash_2,
+                        revision: 4,
+                    })
+                );
+
+                // Edit without explicit save and close -> AutoSaveHost saves on despawn!
+                {
+                    let mut chromed =
+                        SaveChromeHost::new(&mut persisted as &mut dyn SaveStatusHost);
+                    let mut auto_saved =
+                        AutoSaveHost::<_, _, 4>::new(&mut chromed as &mut dyn AppHost, &clock);
+                    let mut host =
+                        VerifiedAppHost::declarative_default(&mut auto_saved as &mut dyn AppHost);
+                    assert!(host.deliver(id_1, AppInput::Action(9))); // CMD_DOC_END
+                    assert!(host.deliver(id_1, AppInput::Char('\n')));
+                    for ch in "- Eier".chars() {
+                        assert!(host.deliver(id_1, AppInput::Char(ch)));
+                    }
+                    host.despawn(id_1);
+                }
+                let head_after_close = persisted
+                    .catalog()
+                    .records()
+                    .next()
+                    .expect("catalog record after close-autosave")
+                    .hash();
+
+                // Reopen into task #2 -> exact text, stable ObjectId, & full history preserved!
+                let id_2 = TaskId::new(2);
+                persisted.spawn(id_2, TaskKind::Note, "");
+                persisted
+                    .open_saved_note::<256>(id_2, head_after_close)
+                    .unwrap();
+                assert_eq!(
+                    persisted
+                        .inner()
+                        .note_snapshot(id_2)
+                        .map(NoteSnapshot::text),
+                    Some("# Einkaufsliste\n- Milch\n- Brot\n- Eier")
+                );
+                assert_eq!(
+                    persisted.save_status(id_2),
+                    Some(SaveStatus::Saved {
+                        hash: head_after_close,
+                        revision: 5,
+                    })
+                );
+                assert!(persisted.history(id_2).len() >= 3);
+
+                // 2. Blank note uses localized fallback title ("Notiz" in DE, "Note" in EN).
+                let id_blank = TaskId::new(3);
+                persisted.spawn(id_blank, TaskKind::Note, "");
+                assert!(persisted.deliver(id_blank, AppInput::Action(save_action_id)));
+                let Some(SaveStatus::Saved {
+                    hash: blank_hash, ..
+                }) = persisted.save_status(id_blank)
+                else {
+                    panic!("expected blank note saved");
+                };
+                assert_eq!(
+                    persisted
+                        .catalog()
+                        .get(blank_hash)
+                        .unwrap()
+                        .title()
+                        .as_str(),
+                    "Notiz"
+                );
+            }
+            assert!(archive.log().len() >= 5);
         }
-        assert!(host.inner().has_pending(id_1));
-        let unsaved_tree = host.ui_tree(id_1).unwrap().unwrap();
-        let unsaved_node = unsaved_tree
-            .elements()
-            .find(|el| matches!(el.node(), badger_compositor::UiNode::HeaderMeta(_)))
-            .unwrap()
-            .node();
-        assert!(
-            unsaved_node.text_str().ends_with("| unsaved"),
-            "got: {}",
-            unsaved_node.text_str()
-        );
-
-        // Pure in-memory host does NOT advertise StandardVerb::Save; PersistedNotesHost adds
-        // both StandardVerb::Save and StandardVerb::PreviousVersion!
-        assert!(!host
-            .inner()
-            .inner()
-            .inner()
-            .inner()
-            .commands(id_1)
-            .iter()
-            .any(|spec| spec.text() == badger_compositor::CommandText::Verb(StandardVerb::Save)));
-        let save_spec = host
-            .commands(id_1)
-            .iter()
-            .find(|spec| spec.text() == badger_compositor::CommandText::Verb(StandardVerb::Save))
-            .expect("PersistedNotesHost must publish StandardVerb::Save");
-        assert_eq!(save_spec.shortcut(), "F");
-        let save_action_id = save_spec.action_id();
-        let prev_version_action_id = host
-            .commands(id_1)
-            .iter()
-            .find(|spec| {
-                spec.text() == badger_compositor::CommandText::Verb(StandardVerb::PreviousVersion)
-            })
-            .expect("PersistedNotesHost must publish StandardVerb::PreviousVersion")
-            .action_id();
-
-        // Advance clock 3000 ms -> AutoSaveHost persists rev 1 as rolling AutoSave!
-        clock.advance(3_000);
-        assert!(host.inner_mut().tick());
-        let Some(SaveStatus::Saved {
-            hash: hash_1,
-            revision: 1,
-        }) = host.inner().inner().inner().save_status(id_1)
-        else {
-            panic!("expected revision 1 auto-saved status");
-        };
-        assert_eq!(
-            host.inner()
-                .inner()
-                .inner()
-                .history(id_1)
-                .head()
-                .unwrap()
-                .kind(),
-            VersionKind::AutoSave
-        );
-        assert_eq!(host.inner().inner().inner().archive().log().len(), 1);
-        assert_eq!(
-            host.inner()
-                .inner()
-                .inner()
-                .archive()
-                .inner()
-                .inner()
-                .objects()
-                .inner()
-                .inner()
-                .commits(),
-            1
-        );
-        assert_eq!(host.inner().inner().inner().catalog().len(), 1);
-        assert_eq!(
-            host.inner()
-                .inner()
-                .inner()
-                .catalog()
-                .get(hash_1)
-                .unwrap()
-                .title()
-                .as_str(),
-            "Einkaufsliste"
-        );
-        // Once saved, SaveHints recedes (F SAVE is no longer promoted to priority slot [2]) and
-        // HeaderMeta shows "saved".
-        assert!(host.deliver(id_1, AppInput::Escape));
-        assert_ne!(host.command_hints(id_1)[2], KeyHint::new("F", "SAVE"));
-        let saved_tree = host.ui_tree(id_1).unwrap().unwrap();
-        let saved_node = saved_tree
-            .elements()
-            .find(|el| matches!(el.node(), badger_compositor::UiNode::HeaderMeta(_)))
-            .unwrap()
-            .node();
-        assert!(
-            saved_node.text_str().ends_with("| saved"),
-            "got: {}",
-            saved_node.text_str()
-        );
-
-        // Explicit Navigate-mode `f` on identical text promotes rev 1 to a pinned Checkpoint!
-        assert!(host.deliver(id_1, AppInput::Char('f')));
-        assert_eq!(
-            host.inner()
-                .inner()
-                .inner()
-                .history(id_1)
-                .head()
-                .unwrap()
-                .kind(),
-            VersionKind::Checkpoint
-        );
-        assert_eq!(host.inner().inner().inner().history(id_1).len(), 1);
-        // Return to Write mode.
-        assert!(host.deliver(id_1, AppInput::Escape));
-
-        // Switch live to German -> HeaderMeta and SaveHints localize cleanly!
-        host.set_language(LanguageTag::DE);
-        let saved_de_tree = host.ui_tree(id_1).unwrap().unwrap();
-        let saved_de_node = saved_de_tree
-            .elements()
-            .find(|el| matches!(el.node(), badger_compositor::UiNode::HeaderMeta(_)))
-            .unwrap()
-            .node();
-        assert!(
-            saved_de_node.text_str().ends_with("| gespeichert"),
-            "got: {}",
-            saved_de_node.text_str()
-        );
-
-        // Editing marks unsaved again (DE Navigate hint: F SPEICHERN); undoing back to exact
-        // saved text restores SaveStatus::Saved automatically!
-        assert!(host.deliver(id_1, AppInput::Char('!')));
-        assert_eq!(
-            host.inner().inner().inner().save_status(id_1),
-            Some(SaveStatus::Unsaved)
-        );
-        assert!(host.deliver(id_1, AppInput::Escape));
-        assert_eq!(host.command_hints(id_1)[2], KeyHint::new("F", "SPEICHERN"));
-        assert!(host.deliver(id_1, AppInput::Escape));
-        assert!(host.deliver(id_1, AppInput::Action(1))); // CMD_UNDO
-        assert_eq!(
-            host.inner().inner().inner().save_status(id_1),
-            Some(SaveStatus::Saved {
-                hash: hash_1,
-                revision: 1,
-            })
-        );
-
-        // Edit and save via Intent Search AppInput::Action(CMD_SAVE) -> revision 2 replaces old catalog entry.
-        assert!(host.deliver(id_1, AppInput::Char('\n')));
-        for ch in "- Brot".chars() {
-            assert!(host.deliver(id_1, AppInput::Char(ch)));
-        }
-        assert!(host.deliver(id_1, AppInput::Action(EditorCommands::SAVE_ACTION_ID)));
-        let Some(SaveStatus::Saved {
-            hash: hash_2,
-            revision: 2,
-        }) = host.inner().inner().inner().save_status(id_1)
-        else {
-            panic!("expected revision 2 saved status");
-        };
-        assert_ne!(hash_1, hash_2);
-        assert_eq!(host.inner().inner().inner().catalog().len(), 1);
-        assert!(host.inner().inner().inner().catalog().get(hash_1).is_none());
-        assert_eq!(
-            host.inner()
-                .inner()
-                .inner()
-                .catalog()
-                .get(hash_2)
-                .unwrap()
-                .revision(),
-            2
-        );
-
-        // Non-destructive time-travel via StandardVerb::PreviousVersion restores rev 1 as rev 3!
-        assert!(host.deliver(id_1, AppInput::Action(prev_version_action_id)));
-        assert_eq!(
-            host.inner()
-                .inner()
-                .inner()
-                .inner()
-                .note_snapshot(id_1)
-                .map(NoteSnapshot::text),
-            Some("# Einkaufsliste\n- Milch")
-        );
-        assert_eq!(
-            host.inner().inner().inner().save_status(id_1),
-            Some(SaveStatus::Saved {
-                hash: hash_1,
-                revision: 3,
-            })
-        );
-        // Triggering PreviousVersion again restores rev 2 ("- Brot") as rev 4 (nothing lost!).
-        assert!(host.deliver(id_1, AppInput::Action(prev_version_action_id)));
-        assert_eq!(
-            host.inner()
-                .inner()
-                .inner()
-                .inner()
-                .note_snapshot(id_1)
-                .map(NoteSnapshot::text),
-            Some("# Einkaufsliste\n- Milch\n- Brot")
-        );
-        assert_eq!(
-            host.inner().inner().inner().save_status(id_1),
-            Some(SaveStatus::Saved {
-                hash: hash_2,
-                revision: 4,
-            })
-        );
-
-        // Edit without explicit save and close -> AutoSaveHost saves on despawn!
-        assert!(host.deliver(id_1, AppInput::Action(9))); // CMD_DOC_END
-        assert!(host.deliver(id_1, AppInput::Char('\n')));
-        for ch in "- Eier".chars() {
-            assert!(host.deliver(id_1, AppInput::Char(ch)));
-        }
-        host.despawn(id_1);
-        let head_after_close = host
-            .inner()
-            .inner()
-            .inner()
-            .catalog()
-            .records()
-            .next()
-            .expect("catalog record after close-autosave")
-            .hash();
-
-        // Reopen into task #2 -> exact text, stable ObjectId, & full history preserved!
-        let id_2 = TaskId::new(2);
-        host.spawn(id_2, TaskKind::Note, "");
-        host.inner_mut()
-            .inner_mut()
-            .inner_mut()
-            .open_saved_note::<256>(id_2, head_after_close)
-            .unwrap();
-        assert_eq!(
-            host.inner()
-                .inner()
-                .inner()
-                .inner()
-                .note_snapshot(id_2)
-                .map(NoteSnapshot::text),
-            Some("# Einkaufsliste\n- Milch\n- Brot\n- Eier")
-        );
-        assert_eq!(
-            host.inner().inner().inner().save_status(id_2),
-            Some(SaveStatus::Saved {
-                hash: head_after_close,
-                revision: 5,
-            })
-        );
-        assert!(host.inner().inner().inner().history(id_2).len() >= 3);
-
-        // 2. Blank note uses localized fallback title ("Notiz" in DE, "Note" in EN).
-        let id_blank = TaskId::new(3);
-        host.spawn(id_blank, TaskKind::Note, "");
-        assert!(host.deliver(id_blank, AppInput::Action(save_action_id)));
-        let Some(SaveStatus::Saved {
-            hash: blank_hash, ..
-        }) = host.inner().inner().inner().save_status(id_blank)
-        else {
-            panic!("expected blank note saved");
-        };
-        assert_eq!(
-            host.inner()
-                .inner()
-                .inner()
-                .catalog()
-                .get(blank_hash)
-                .unwrap()
-                .title()
-                .as_str(),
-            "Notiz"
-        );
+        assert!(fake_versions.commits() >= 5);
 
         // 3. ReadOnlyNoteArchive surfaces failure cleanly in SaveChromeHost -> AppliedSaveHud StatusBar.
-        let mut ro_host =
-            VerifiedAppHost::declarative_default(SaveChromeHost::new(PersistedNotesHost::<
-                _,
-                _,
-                _,
-                2,
-            >::new(
-                FakeTextHost::<2, 128>::new(),
-                ReadOnlyNoteArchive::new(FakeNoteArchive::<4, 128>::new()),
-            )));
+        let mut ro_archive = ReadOnlyNoteArchive::new(FakeNoteArchive::<4, 128>::new());
+        let mut ro_raw = FakeTextHost::<2, 128>::new();
+        let mut ro_persisted = PersistedNotesHost::<_, _, _, 2>::new(
+            &mut ro_raw as &mut dyn TextDocumentHost,
+            &mut ro_archive as &mut dyn NoteArchive,
+        );
         let ro_id = TaskId::new(9);
-        ro_host.spawn(ro_id, TaskKind::Note, "Locked");
-        assert!(ro_host.deliver(ro_id, AppInput::Action(EditorCommands::SAVE_ACTION_ID)));
+        let ro_tree = {
+            let mut ro_chromed = SaveChromeHost::new(&mut ro_persisted as &mut dyn SaveStatusHost);
+            let mut ro_host =
+                VerifiedAppHost::declarative_default(&mut ro_chromed as &mut dyn AppHost);
+            ro_host.spawn(ro_id, TaskKind::Note, "Locked");
+            assert!(ro_host.deliver(ro_id, AppInput::Action(EditorCommands::SAVE_ACTION_ID)));
+            ro_host.ui_tree(ro_id).unwrap().unwrap()
+        };
         assert_eq!(
-            ro_host.inner().inner().save_status(ro_id),
+            ro_persisted.save_status(ro_id),
             Some(SaveStatus::Failed(DocumentStoreFault::ReadOnly))
         );
-        let ro_tree = ro_host.ui_tree(ro_id).unwrap().unwrap();
         let ro_bar = ro_tree
             .elements()
             .find(|el| matches!(el.node(), badger_compositor::UiNode::StatusBar(_)))

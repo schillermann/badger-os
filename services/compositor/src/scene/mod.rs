@@ -10,7 +10,7 @@ pub mod strings;
 
 pub use controls::{
     AbsentControls, AltShortcutControls, AppControls, CardHeaderControls,
-    CardHeaderPointerControls, DesktopCommand, DesktopControls, DesktopKeyControls,
+    CardHeaderPointerControls, ControlsChain, DesktopCommand, DesktopControls, DesktopKeyControls,
     DirectRegionControls, GlobalNavControls, InputEvent, KeyCap, KeyCode, KeyStroke, Modifiers,
     PointerControls, PowerModalControls, PowerModalPointerControls, ResizeControls, SearchControls,
     SettingsControls, ShortcutPopupControls, SplitFocusControls, StatusPillControls,
@@ -1026,18 +1026,15 @@ mod tests {
         let settings_btn = pill.settings_button().expect("settings button visible");
         let power_btn = pill.power_button().expect("power button visible");
 
+        let base = DesktopKeyControls::new(SearchVisibility::Closed);
+        let pointer = PointerControls::new(&base as &dyn DesktopControls, metrics, false);
+        let closed_popup = ShortcutPopupControls::new(&pointer as &dyn DesktopControls, false);
+        let closed_modal = PowerModalControls::new(
+            &closed_popup as &dyn DesktopControls,
+            PowerModalState::Closed,
+        );
         let closed_controls = PowerModalPointerControls::new(
-            PowerModalControls::new(
-                ShortcutPopupControls::new(
-                    PointerControls::new(
-                        DesktopKeyControls::new(SearchVisibility::Closed),
-                        metrics,
-                        false,
-                    ),
-                    false,
-                ),
-                PowerModalState::Closed,
-            ),
+            &closed_modal as &dyn DesktopControls,
             PowerModalState::Closed,
             metrics,
         );
@@ -1057,18 +1054,11 @@ mod tests {
         );
 
         // Shortcut popup blocks pointer clicks to chrome underneath.
+        let open_popup = ShortcutPopupControls::new(&pointer as &dyn DesktopControls, true);
+        let popup_modal =
+            PowerModalControls::new(&open_popup as &dyn DesktopControls, PowerModalState::Closed);
         let popup_locked = PowerModalPointerControls::new(
-            PowerModalControls::new(
-                ShortcutPopupControls::new(
-                    PointerControls::new(
-                        DesktopKeyControls::new(SearchVisibility::Closed),
-                        metrics,
-                        false,
-                    ),
-                    true,
-                ),
-                PowerModalState::Closed,
-            ),
+            &popup_modal as &dyn DesktopControls,
             PowerModalState::Closed,
             metrics,
         );
@@ -1081,18 +1071,12 @@ mod tests {
         );
 
         // Power modal locks clicks exclusively to its own options.
+        let open_modal = PowerModalControls::new(
+            &closed_popup as &dyn DesktopControls,
+            PowerModalState::open(),
+        );
         let open_controls = PowerModalPointerControls::new(
-            PowerModalControls::new(
-                ShortcutPopupControls::new(
-                    PointerControls::new(
-                        DesktopKeyControls::new(SearchVisibility::Closed),
-                        metrics,
-                        false,
-                    ),
-                    false,
-                ),
-                PowerModalState::open(),
-            ),
+            &open_modal as &dyn DesktopControls,
             PowerModalState::open(),
             metrics,
         );
@@ -1245,32 +1229,23 @@ mod tests {
             KeyHint::new("ARROWS", "MOVE"),
             KeyHint::new("B", "BOLD"),
         ];
-        let in_app_hints = PowerModalHints::new(
-            CappedHints::new(
-                AppScopedHints::new(
-                    NavFocusHints::new(NavFocus::Typing),
-                    NavFocus::Typing,
-                    &app_hints,
-                ),
-                2,
-            ),
-            PowerModalState::Closed,
+        let typing_hints = NavFocusHints::new(NavFocus::Typing);
+        let scoped_typing = AppScopedHints::new(
+            &typing_hints as &dyn CommandHints,
+            NavFocus::Typing,
+            &app_hints,
         );
+        let capped_typing = CappedHints::new(&scoped_typing as &dyn CommandHints, 2);
+        let in_app_hints =
+            PowerModalHints::new(&capped_typing as &dyn CommandHints, PowerModalState::Closed);
         let in_app = in_app_hints.content();
         assert_eq!(in_app.regions(), RegionStrip::Visible(RegionTab::App));
         assert_eq!(in_app.actions(), &app_hints[..2]);
 
-        let in_search_hints = PowerModalHints::new(
-            SearchOpenHints::new(
-                AppScopedHints::new(
-                    NavFocusHints::new(NavFocus::Typing),
-                    NavFocus::Typing,
-                    &app_hints,
-                ),
-                SearchVisibility::Open,
-            ),
-            PowerModalState::Closed,
-        );
+        let search_open =
+            SearchOpenHints::new(&scoped_typing as &dyn CommandHints, SearchVisibility::Open);
+        let in_search_hints =
+            PowerModalHints::new(&search_open as &dyn CommandHints, PowerModalState::Closed);
         let in_search = in_search_hints.content();
         assert_eq!(in_search.regions(), RegionStrip::Visible(RegionTab::Search));
         assert_eq!(

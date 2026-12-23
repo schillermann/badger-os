@@ -307,122 +307,141 @@ impl<'a> Pl011DriverProbe<'a> {
         let probe_span = FreeRamWindow::new(16).span();
         let mut pool = ContiguousFramePool::<1>::new(probe_span);
 
-        {
-            let mut platform = self
-                .interrupts
-                .probe_platform::<32>(cpu, self.traps, self.mmu, self.el0);
-            let schedule = SafeSchedule::new(
-                MAX_KERNEL_DOMAINS,
-                4,
-                SLICE_WINDOW,
-                PROBE_TICK_CLAMP,
-                MinBudgetSchedule::new(MIN_SLICE, RoundRobinSchedule::<4>::new()),
-            );
-            let mut processes = SafeProcessSpace::new(
-                MAX_KERNEL_DOMAINS,
-                4,
-                ProcessTable::<_, _, 4, 12>::new(schedule, OwnedPageSpace::<_, 16>::new(&mut pool)),
-            );
-            let mut endpoints = SafeEndpointBank::new(8, 4, RendezvousEndpointBank::<4, 4>::new());
-            let irqs = SafeIrqLines::new(1020, 4, TableIrqLines::<4>::new());
+        self.interrupts.with_probe_platform::<32, _>(
+            cpu,
+            self.traps,
+            self.mmu,
+            self.el0,
+            |mut platform| {
+                let mut rr = RoundRobinSchedule::<4>::new();
+                let mut min_sched =
+                    MinBudgetSchedule::new(MIN_SLICE, &mut rr as &mut dyn badger_core::Schedule);
+                let mut schedule = SafeSchedule::new(
+                    MAX_KERNEL_DOMAINS,
+                    4,
+                    SLICE_WINDOW,
+                    PROBE_TICK_CLAMP,
+                    &mut min_sched as &mut dyn badger_core::Schedule,
+                );
+                let mut pages = OwnedPageSpace::<_, 16>::new(&mut pool);
+                let mut table = ProcessTable::<_, _, 4, 12>::new(
+                    &mut schedule as &mut dyn badger_core::Schedule,
+                    &mut pages as &mut dyn badger_core::PageSpace,
+                );
+                let mut processes = SafeProcessSpace::new(MAX_KERNEL_DOMAINS, 4, &mut table);
+                let mut raw_endpoints = RendezvousEndpointBank::<4, 4>::new();
+                let mut endpoints = SafeEndpointBank::new(
+                    8,
+                    4,
+                    &mut raw_endpoints as &mut dyn badger_core::EndpointBank,
+                );
+                let mut raw_irqs = TableIrqLines::<4>::new();
+                let irqs =
+                    SafeIrqLines::new(1020, 4, &mut raw_irqs as &mut dyn badger_core::IrqLines);
 
-            let endpoint = EndpointId::new(1);
-            let epoch0 = endpoints
-                .open_endpoint(endpoint)
-                .expect("failed to open PL011 driver IPC endpoint");
+                let endpoint = EndpointId::new(1);
+                let epoch0 = endpoints
+                    .open_endpoint(endpoint)
+                    .expect("failed to open PL011 driver IPC endpoint");
 
-            let dom1 = DomainId::new(1);
-            let quota = ProcessQuota::new(
-                PROBE_SLICE,
-                CpuQuota::unbounded(PROBE_CPU_PERIOD),
-                RamQuota::from_pages(8).expect("8-page RamQuota"),
-            )
-            .expect("valid ProcessQuota");
-
-            let slots = DriverSlotPlan::from_image(driver_elf);
-            let arg0 = DriverBootstrapArg::new(
-                slots.channel_slot(),
-                slots.mmio_slot(),
-                slots.irq_slot(),
-                mmio_vpage,
-            )
-            .encode();
-
-            assert_eq!(
-                ElfProcessSeed::with_profile(
-                    dom1,
-                    driver_elf,
-                    SandboxProfile::MMIO_DRIVER,
-                    12,
-                    quota,
-                    stack_vpage,
-                    arg0,
+                let dom1 = DomainId::new(1);
+                let quota = ProcessQuota::new(
+                    PROBE_SLICE,
+                    CpuQuota::unbounded(PROBE_CPU_PERIOD),
+                    RamQuota::from_pages(8).expect("8-page RamQuota"),
                 )
-                .spawn_and_load(&mut processes, &mut platform),
-                ScheduleDecision::SwitchTo(dom1)
-            );
+                .expect("valid ProcessQuota");
 
-            let mut reaction =
-                DriverReaction::with_active(processes, endpoints, irqs, dom1, CoreReaction::new());
+                let slots = DriverSlotPlan::from_image(driver_elf);
+                let arg0 = DriverBootstrapArg::new(
+                    slots.channel_slot(),
+                    slots.mmio_slot(),
+                    slots.irq_slot(),
+                    mmio_vpage,
+                )
+                .encode();
 
-            assert_eq!(
-                reaction.apply_capability(
-                    ProcessCapOp::Grant {
-                        domain: dom1,
-                        cap: Capability::Channel(ChannelCap::with_epoch(
-                            endpoint,
-                            ChannelRights::Bidirectional,
-                            epoch0,
-                        )),
-                    },
-                    &mut platform,
-                ),
-                Ok(ProcessCapOutcome::Granted(slots.channel_slot()))
-            );
-            let mmio_cap = MmioCap::new(mmio_span).expect("valid FDT PL011 MmioCap");
-            assert_eq!(
-                reaction.apply_capability(
-                    ProcessCapOp::Grant {
-                        domain: dom1,
-                        cap: Capability::Mmio(mmio_cap),
-                    },
-                    &mut platform,
-                ),
-                Ok(ProcessCapOutcome::Granted(slots.mmio_slot()))
-            );
-            assert_eq!(
-                reaction.bind_driver_irq(dom1, uart_irq, &mut platform),
-                Ok(slots.irq_slot())
-            );
+                assert_eq!(
+                    ElfProcessSeed::with_profile(
+                        dom1,
+                        driver_elf,
+                        SandboxProfile::MMIO_DRIVER,
+                        12,
+                        quota,
+                        stack_vpage,
+                        arg0,
+                    )
+                    .spawn_and_load(&mut processes, &mut platform),
+                    ScheduleDecision::SwitchTo(dom1)
+                );
 
-            platform
-                .apply(KernelIntent::ActivateDomain(dom1))
-                .expect("failed to activate dom1 before entering EL0 PL011 driver");
+                let mut reaction = DriverReaction::with_active(
+                    processes,
+                    endpoints,
+                    irqs,
+                    dom1,
+                    CoreReaction::new(),
+                );
 
-            let mut target = Pl011DriverTarget::new(
-                &mut reaction,
-                dom1,
-                mmio_vpage,
-                pl011_frame,
-                uart_irq,
-                endpoint,
-            );
-            for _ in 0..32 {
-                platform.next_event().deliver(&mut platform, &mut target);
-                if target.stage == DriverProbeStage::Verified {
-                    break;
+                assert_eq!(
+                    reaction.apply_capability(
+                        ProcessCapOp::Grant {
+                            domain: dom1,
+                            cap: Capability::Channel(ChannelCap::with_epoch(
+                                endpoint,
+                                ChannelRights::Bidirectional,
+                                epoch0,
+                            )),
+                        },
+                        &mut platform,
+                    ),
+                    Ok(ProcessCapOutcome::Granted(slots.channel_slot()))
+                );
+                let mmio_cap = MmioCap::new(mmio_span).expect("valid FDT PL011 MmioCap");
+                assert_eq!(
+                    reaction.apply_capability(
+                        ProcessCapOp::Grant {
+                            domain: dom1,
+                            cap: Capability::Mmio(mmio_cap),
+                        },
+                        &mut platform,
+                    ),
+                    Ok(ProcessCapOutcome::Granted(slots.mmio_slot()))
+                );
+                assert_eq!(
+                    reaction.bind_driver_irq(dom1, uart_irq, &mut platform),
+                    Ok(slots.irq_slot())
+                );
+
+                platform
+                    .apply(KernelIntent::ActivateDomain(dom1))
+                    .expect("failed to activate dom1 before entering EL0 PL011 driver");
+
+                let mut target = Pl011DriverTarget::new(
+                    &mut reaction,
+                    dom1,
+                    mmio_vpage,
+                    pl011_frame,
+                    uart_irq,
+                    endpoint,
+                );
+                for _ in 0..32 {
+                    platform.next_event().deliver(&mut platform, &mut target);
+                    if target.stage == DriverProbeStage::Verified {
+                        break;
+                    }
                 }
-            }
-            assert_eq!(
-                target.stage,
-                DriverProbeStage::Verified,
-                "EL0 PL011 driver did not complete MmioCap + SPI 33 IrqCap verification"
-            );
+                assert_eq!(
+                    target.stage,
+                    DriverProbeStage::Verified,
+                    "EL0 PL011 driver did not complete MmioCap + SPI 33 IrqCap verification"
+                );
 
-            platform
-                .apply(KernelIntent::ActivateDomain(DomainId::KERNEL))
-                .expect("failed to restore KERNEL domain after EL0 PL011 driver probe");
-        }
+                platform
+                    .apply(KernelIntent::ActivateDomain(DomainId::KERNEL))
+                    .expect("failed to restore KERNEL domain after EL0 PL011 driver probe");
+            },
+        );
 
         assert_eq!(
             pool.available(),

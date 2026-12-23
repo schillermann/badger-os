@@ -1219,7 +1219,7 @@ impl<R: ProcessSpace, B: EndpointBank, Q: IrqLines, Next> DriverReaction<R, B, Q
 impl<R: ProcessSpace, B: EndpointBank, Q: IrqLines, Next: Reaction> Reaction
     for DriverReaction<R, B, Q, Next>
 {
-    fn react<P: Platform>(&mut self, event: KernelEvent, platform: &mut P) {
+    fn react(&mut self, event: KernelEvent, mut platform: &mut dyn Platform) {
         let mut dispatch = DriverDispatch {
             processes: &mut self.processes,
             endpoints: &mut self.endpoints,
@@ -1227,7 +1227,7 @@ impl<R: ProcessSpace, B: EndpointBank, Q: IrqLines, Next: Reaction> Reaction
             active: &mut self.active,
             forward_to_origin: true,
         };
-        event.deliver(platform, &mut dispatch);
+        event.deliver(&mut platform, &mut dispatch);
         if dispatch.forward_to_origin {
             self.origin.react(event, platform);
         }
@@ -1327,89 +1327,94 @@ mod tests {
 
     #[test]
     fn safe_sealed_counted_and_traced_irq_router_decorators_compose() {
-        let raw = TableIrqLines::<4>::new();
-        let safe = SafeIrqLines::new(64, 2, raw);
-        let sealed = SealedIrqLines::new(safe);
-        let counted = CountedIrqLines::new(sealed);
-        let mut traced = TracedIrqLines::new(counted, FakeConsole::<1024>::new());
+        let mut safe = SafeIrqLines::new(64, 2, TableIrqLines::<4>::new());
+        let mut sealed = SealedIrqLines::new(&mut safe as &mut dyn IrqLines);
+        let mut log = FakeConsole::<1024>::new();
 
         let dom1 = DomainId::new(1);
         let dom2 = DomainId::new(2);
         let uart_irq = IrqLine::new(33);
 
-        // Out-of-range line rejected by BoundedIrqLines inside SafeIrqLines
-        assert_eq!(
-            traced.bind(dom1, IrqLine::new(64)),
-            Err(IrqRouteFault::LineOutOfRange)
-        );
-        assert!(traced.bind(dom1, uart_irq).is_ok());
-        assert_eq!(
-            traced.bind(dom2, uart_irq),
-            Err(IrqRouteFault::LineAlreadyBound)
-        );
-        assert!(traced.bind(dom2, IrqLine::new(34)).is_ok());
-        // Quota ceiling = 2
-        assert_eq!(
-            traced.bind(dom2, IrqLine::new(35)),
-            Err(IrqRouteFault::QuotaExceeded)
-        );
+        {
+            let mut counted = CountedIrqLines::new(&mut sealed as &mut dyn IrqLines);
+            {
+                let mut traced = TracedIrqLines::new(&mut counted as &mut dyn IrqLines, &mut log);
 
-        // First Wait unmasks hardware; HardwareAssert wakes waiter; Ack rearms
-        assert_eq!(
-            traced.handle(IrqOrder::Wait {
-                domain: dom1,
-                irq: uart_irq
-            }),
-            Ok(IrqDirective::ParkWaiter {
-                irq: uart_irq,
-                unmask: true
-            })
-        );
-        assert_eq!(
-            traced.handle(IrqOrder::HardwareAssert { irq: uart_irq }),
-            Ok(IrqDirective::WakeWaiter {
-                domain: dom1,
-                irq: uart_irq
-            })
-        );
-        // Second Wait before Ack is rejected fail-fast
-        assert_eq!(
-            traced.handle(IrqOrder::Wait {
-                domain: dom1,
-                irq: uart_irq
-            }),
-            Err(IrqRouteFault::AckRequired)
-        );
-        assert_eq!(
-            traced.handle(IrqOrder::Ack {
-                domain: dom1,
-                irq: uart_irq
-            }),
-            Ok(IrqDirective::Rearmed { irq: uart_irq })
-        );
+                // Out-of-range line rejected by BoundedIrqLines inside SafeIrqLines
+                assert_eq!(
+                    traced.bind(dom1, IrqLine::new(64)),
+                    Err(IrqRouteFault::LineOutOfRange)
+                );
+                assert!(traced.bind(dom1, uart_irq).is_ok());
+                assert_eq!(
+                    traced.bind(dom2, uart_irq),
+                    Err(IrqRouteFault::LineAlreadyBound)
+                );
+                assert!(traced.bind(dom2, IrqLine::new(34)).is_ok());
+                // Quota ceiling = 2
+                assert_eq!(
+                    traced.bind(dom2, IrqLine::new(35)),
+                    Err(IrqRouteFault::QuotaExceeded)
+                );
 
-        // HardwareAssert while driver isn't waiting latches and delivers immediately on next Wait
-        assert_eq!(
-            traced.handle(IrqOrder::HardwareAssert { irq: uart_irq }),
-            Ok(IrqDirective::Latched { irq: uart_irq })
-        );
-        assert_eq!(
-            traced.handle(IrqOrder::Wait {
-                domain: dom1,
-                irq: uart_irq
-            }),
-            Ok(IrqDirective::DeliverImmediately { irq: uart_irq })
-        );
+                // First Wait unmasks hardware; HardwareAssert wakes waiter; Ack rearms
+                assert_eq!(
+                    traced.handle(IrqOrder::Wait {
+                        domain: dom1,
+                        irq: uart_irq
+                    }),
+                    Ok(IrqDirective::ParkWaiter {
+                        irq: uart_irq,
+                        unmask: true
+                    })
+                );
+                assert_eq!(
+                    traced.handle(IrqOrder::HardwareAssert { irq: uart_irq }),
+                    Ok(IrqDirective::WakeWaiter {
+                        domain: dom1,
+                        irq: uart_irq
+                    })
+                );
+                // Second Wait before Ack is rejected fail-fast
+                assert_eq!(
+                    traced.handle(IrqOrder::Wait {
+                        domain: dom1,
+                        irq: uart_irq
+                    }),
+                    Err(IrqRouteFault::AckRequired)
+                );
+                assert_eq!(
+                    traced.handle(IrqOrder::Ack {
+                        domain: dom1,
+                        irq: uart_irq
+                    }),
+                    Ok(IrqDirective::Rearmed { irq: uart_irq })
+                );
 
-        let purged = traced.purge_domain(dom1);
-        assert_eq!(purged.lines(), &[uart_irq]);
-        assert_eq!(traced.origin.delivery_count(), 2);
-        assert_eq!(traced.origin.ack_count(), 1);
-        assert_eq!(traced.origin.purge_count(), 1);
+                // HardwareAssert while driver isn't waiting latches and delivers immediately on next Wait
+                assert_eq!(
+                    traced.handle(IrqOrder::HardwareAssert { irq: uart_irq }),
+                    Ok(IrqDirective::Latched { irq: uart_irq })
+                );
+                assert_eq!(
+                    traced.handle(IrqOrder::Wait {
+                        domain: dom1,
+                        irq: uart_irq
+                    }),
+                    Ok(IrqDirective::DeliverImmediately { irq: uart_irq })
+                );
 
-        traced.origin.origin.seal();
+                let purged = traced.purge_domain(dom1);
+                assert_eq!(purged.lines(), &[uart_irq]);
+            }
+            assert_eq!(counted.delivery_count(), 2);
+            assert_eq!(counted.ack_count(), 1);
+            assert_eq!(counted.purge_count(), 1);
+        }
+
+        sealed.seal();
         assert_eq!(
-            traced.bind(dom1, IrqLine::new(33)),
+            sealed.bind(dom1, IrqLine::new(33)),
             Err(IrqRouteFault::RouterSealed)
         );
     }

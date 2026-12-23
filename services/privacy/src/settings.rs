@@ -578,11 +578,6 @@ impl<S> PolicyLockedSettings<S> {
         self.locked
     }
 
-    /// Toggles the policy lock state.
-    pub fn set_locked(&mut self, locked: bool) {
-        self.locked = locked;
-    }
-
     /// Borrows the underlying decorated settings catalog.
     #[must_use]
     pub const fn inner(&self) -> &S {

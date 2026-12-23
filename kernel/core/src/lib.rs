@@ -172,8 +172,8 @@ pub use irq::{
     StormGuardedIrqChip, TracedIrqChip,
 };
 pub use kernel::{
-    ActiveMicrokernel, BannerKernel, BoundedSystem, CountedKernel, CountedLiveKernel,
-    EternalSystem, Kernel, LiveKernel, LoggedKernel, Microkernel,
+    ActiveMicrokernel, BannerKernel, BootedKernel, BoundedSystem, CountedKernel, CountedLiveKernel,
+    EternalSystem, IdleLiveKernel, Kernel, LiveKernel, LoggedKernel, Microkernel,
 };
 pub use mmu::{
     AliasGuardedMmu, AsidElidedMmu, BoundedDomainMmu, FakeMmu, Mmu, OwnedMmu, PageMapping, SafeMmu,

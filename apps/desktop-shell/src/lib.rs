@@ -21,7 +21,7 @@ pub mod ui_demo;
 use core::fmt::{self, Write};
 
 use badger_abi::{LanguageTag, TaskStatus};
-use badger_calc::{BudgetedEvaluator, CalcInlineAnswer, ParsedEvaluator};
+use badger_calc::BudgetedCalcAnswer;
 use badger_intent::{
     ContentKind, DispatchFault, DispatchOutcome, FakeWebSearch, FixedStr, FocusPreservedRoute,
     FollowUpState, InlineAnswerLookup, IntentKind, IntentLookup, IntentRequest, IntentRoute,
@@ -973,10 +973,8 @@ impl<B: WebSearch> DesktopShell<B> {
     /// [`OpenTaskLookup`].
     #[must_use]
     pub fn proposals(&self) -> ProposalList {
-        let with_inline = InlineAnswerLookup::new(
-            &self.intent_engine,
-            CalcInlineAnswer::new(BudgetedEvaluator::new(ParsedEvaluator::new(), 1024)),
-        );
+        let with_inline =
+            InlineAnswerLookup::new(&self.intent_engine, BudgetedCalcAnswer::new(1024));
         let mut with_tasks =
             OpenTaskLookup::<_, { badger_workspace::MAX_WORKSPACE_TASKS }>::new(with_inline);
         for task in self.workspace.tasks() {

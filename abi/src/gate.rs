@@ -460,11 +460,11 @@ mod tests {
         fk.enqueue(WireFrame::status_only(IpcStatus::WouldBlock));
         fk.enqueue(WireFrame::delivery([1, 2, 3, 4, 5, 6], CapTransfer::None));
 
-        let traced = TracedGate::new(fk, RingTrace::<4>::new());
-        let retried = RetriedGate::new(2, traced);
-        let capped = CappedGate::new(2, retried);
-        let counted = CountedGate::new(capped);
-        let mut gate = SafeGate::new(counted);
+        let mut traced = TracedGate::new(fk, RingTrace::<4>::new());
+        let mut retried = RetriedGate::new(2, &mut traced as &mut dyn SyscallGate);
+        let mut capped = CappedGate::new(2, &mut retried as &mut dyn SyscallGate);
+        let mut counted = CountedGate::new(&mut capped as &mut dyn SyscallGate);
+        let mut gate = SafeGate::new(&mut counted as &mut dyn SyscallGate);
 
         // Unknown verb rejected locally by ValidatedGate inside SafeGate without spending budget.
         let bad = WireFrame::request(

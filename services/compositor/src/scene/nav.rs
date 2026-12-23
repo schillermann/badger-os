@@ -189,6 +189,12 @@ pub trait CommandHints {
     fn content(&self) -> CommandBarContent<'_>;
 }
 
+impl<H: CommandHints + ?Sized> CommandHints for &H {
+    fn content(&self) -> CommandBarContent<'_> {
+        (**self).content()
+    }
+}
+
 /// Immutable shortcut reference sheet shown inside the centered `?` popup for the active mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShortcutSheet {

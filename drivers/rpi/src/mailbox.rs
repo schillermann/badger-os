@@ -249,6 +249,12 @@ pub trait PropertyMailbox {
     fn call(&mut self, phys_addr: u64, msg: &mut MailboxMessage) -> Result<(), MailboxFault>;
 }
 
+impl<M: PropertyMailbox + ?Sized> PropertyMailbox for &mut M {
+    fn call(&mut self, phys_addr: u64, msg: &mut MailboxMessage) -> Result<(), MailboxFault> {
+        (**self).call(phys_addr, msg)
+    }
+}
+
 /// Concrete VideoCore Property Mailbox driver over [`RpiMmioBus`], [`BusAddressMap`], and
 /// [`CacheCoherency`].
 pub struct VideoCoreMailbox<B, M, C> {
@@ -697,7 +703,7 @@ mod tests {
     #[test]
     fn mailbox_decorators_enforce_tag_allowlist_retries_and_telemetry() {
         let fk = FakeMailbox::new(0x00c0_3114, 0x3b40_0000, 200_000_000, 49_000, 1);
-        let filtered = TagFilteredMailbox::new(
+        let mut filtered = TagFilteredMailbox::new(
             fk,
             [
                 PropertyTag::GetBoardRevision,
@@ -705,8 +711,8 @@ mod tests {
                 PropertyTag::GetClockRate,
             ],
         );
-        let retried = RetriedMailbox::new(filtered, 2);
-        let counted = CountedMailbox::new(retried);
+        let mut retried = RetriedMailbox::new(&mut filtered as &mut dyn PropertyMailbox, 2);
+        let counted = CountedMailbox::new(&mut retried as &mut dyn PropertyMailbox);
         let mut queries = FirmwareQueries::new(counted, 0x0010_0000);
 
         // First call recovers transparently from 1 transient timeout via RetriedMailbox

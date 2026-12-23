@@ -10,6 +10,34 @@ pub trait Task {
     fn perform(&self) -> Result<(), String>;
 }
 
+impl<T: Task + ?Sized> Task for &T {
+    fn perform(&self) -> Result<(), String> {
+        (**self).perform()
+    }
+}
+
+/// Ordered flat [`Task`] pipeline executing a slice of `&dyn Task` trait objects sequentially,
+/// short-circuiting on the first failure without nested `Sequence<Sequence<...>>` towers (`R15`).
+pub struct TaskPipeline<'a> {
+    steps: &'a [&'a dyn Task],
+}
+
+impl<'a> TaskPipeline<'a> {
+    /// Code-free primary constructor binding the ordered task steps.
+    pub const fn new(steps: &'a [&'a dyn Task]) -> Self {
+        Self { steps }
+    }
+}
+
+impl Task for TaskPipeline<'_> {
+    fn perform(&self) -> Result<(), String> {
+        for step in self.steps {
+            step.perform()?;
+        }
+        Ok(())
+    }
+}
+
 /// Scripted execution result for [`FakeTask`], avoiding naked boolean constructor flags.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TaskOutcome {
@@ -226,13 +254,10 @@ mod tests {
         let first_calls = Cell::new(0);
         let second_calls = Cell::new(0);
 
-        let pipeline = TimedTask::new(
-            "full pipeline",
-            Sequence::new(
-                AnnouncedTask::new("step 1", FakeTask::succeeding(&first_calls)),
-                AnnouncedTask::new("step 2", FakeTask::succeeding(&second_calls)),
-            ),
-        );
+        let step_1 = AnnouncedTask::new("step 1", FakeTask::succeeding(&first_calls));
+        let step_2 = AnnouncedTask::new("step 2", FakeTask::succeeding(&second_calls));
+        let seq = Sequence::new(&step_1 as &dyn Task, &step_2 as &dyn Task);
+        let pipeline = TimedTask::new("full pipeline", &seq as &dyn Task);
 
         assert!(pipeline.perform().is_ok());
         assert_eq!(first_calls.get(), 1);
@@ -244,13 +269,10 @@ mod tests {
         let first_calls = Cell::new(0);
         let second_calls = Cell::new(0);
 
-        let pipeline = TimedTask::new(
-            "failing pipeline",
-            Sequence::new(
-                AnnouncedTask::new("step 1", FakeTask::failing(&first_calls)),
-                AnnouncedTask::new("step 2", FakeTask::succeeding(&second_calls)),
-            ),
-        );
+        let step_1 = AnnouncedTask::new("step 1", FakeTask::failing(&first_calls));
+        let step_2 = AnnouncedTask::new("step 2", FakeTask::succeeding(&second_calls));
+        let seq = Sequence::new(&step_1 as &dyn Task, &step_2 as &dyn Task);
+        let pipeline = TimedTask::new("failing pipeline", &seq as &dyn Task);
 
         assert!(pipeline.perform().is_err());
         assert_eq!(first_calls.get(), 1);

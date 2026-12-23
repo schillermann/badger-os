@@ -13,9 +13,9 @@ use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use badger_core::{
-    BannerKernel, Console, DomainId, EternalSystem, HardwareSubstrate, Kernel, KernelIntent,
-    Microkernel, Mmu, PageAccess, PageMapping, Platform, PlatformFault, Scribe, TimerQuantum,
-    VirtualPage,
+    BannerKernel, Console, DomainId, EternalSystem, HardwareSubstrate, IrqChip, Kernel,
+    KernelIntent, Microkernel, Mmu, PageAccess, PageMapping, Platform, PlatformFault, Scribe,
+    Timer, TimerQuantum, VirtualPage,
 };
 use badger_riscv64::{
     AuditedPlatform, CanonicalContextBank, CountedConsole, CountedMmu, CountedPlic, CrlfConsole,
@@ -288,32 +288,35 @@ pub extern "C" fn kernel_main(dtb_phys: u64) -> ! {
 
     let mut uart = Ns16550Uart::new(RawMmioBus::new(uart_virt));
     uart.initialize();
-    let console = CountedConsole::new(PrefixedConsole::new("[badger] ", CrlfConsole::new(uart)));
+    let mut crlf = CrlfConsole::new(&mut uart as &mut dyn Console);
+    let mut prefixed = PrefixedConsole::new("[badger] ", &mut crlf as &mut dyn Console);
+    let console = CountedConsole::new(&mut prefixed as &mut dyn Console);
 
     let mut plic = PlicChip::virt_hart0(RawMmioBus::new(plic_virt));
     plic.initialize();
-    let irq = CountedPlic::new(plic);
+    let mut irq = CountedPlic::new(&mut plic as &mut dyn IrqChip);
 
-    let mmu = CountedMmu::new(SafeSv39Mmu::new(KERNEL_MMU_POOL.claim_once(), 15));
+    let mut safe_mmu = SafeSv39Mmu::new(KERNEL_MMU_POOL.claim_once(), 15);
+    let mut mmu = CountedMmu::new(&mut safe_mmu as &mut dyn Mmu);
 
-    let timer = RiscvTimer::virt(MonotonicTimebase::new(SbiTimebase::new()));
+    let mut timer = RiscvTimer::virt(MonotonicTimebase::new(SbiTimebase::new()));
     let contexts = CanonicalContextBank::new(RiscvContextBank::<16>::new());
-    let substrate = HardwareSubstrate::with_contexts(mmu, irq, timer, contexts);
+    let substrate = HardwareSubstrate::with_contexts(
+        &mut mmu as &mut dyn Mmu,
+        &mut irq as &mut dyn IrqChip,
+        &mut timer as &mut dyn Timer,
+        contexts,
+    );
 
-    let platform = AuditedPlatform::new(Riscv64Platform::new(
+    let mut raw_platform = Riscv64Platform::new(
         Riscv64Cpu::qemu_virt(SModeCpuControl::new()),
         RingTrapQueue::<16>::new(),
         substrate,
-    ));
-
-    EternalSystem::new(
-        BannerKernel::new(
-            "Badger OS - RISC-V 64 Microkernel",
-            RiscvBootKernel::new(platform, topology, dtb_phys),
-        ),
-        console,
-    )
-    .run()
+    );
+    let mut platform = AuditedPlatform::new(&mut raw_platform as &mut dyn Platform);
+    let boot = RiscvBootKernel::new(&mut platform as &mut dyn Platform, topology, dtb_phys);
+    let banner = BannerKernel::new("Badger OS - RISC-V 64 Microkernel", boot);
+    EternalSystem::new(banner, console).run()
 }
 
 #[panic_handler]

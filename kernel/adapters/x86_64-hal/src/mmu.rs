@@ -647,30 +647,37 @@ mod tests {
     #[test]
     fn x86_4level_mmu_maps_translates_unmaps_and_tags_cr3_with_pcid() {
         let mut pool = [X86PageTable::empty(); 16];
-        let mmu = X86Mmu::<FakeTlbFence, 8>::new(FakeTlbFence::new(), 0x0010_0000, &mut pool);
-        let mut safe = CountedMmu::new(SafeX86Mmu::new(mmu));
+        let mut raw = X86Mmu::<FakeTlbFence, 8>::new(FakeTlbFence::new(), 0x0010_0000, &mut pool);
         let dom = DomainId::new(3);
         let page = VirtualPage::from_aligned(0x0040_1000).unwrap();
         let frame = FrameAddress::from_aligned(0x0080_2000).unwrap();
 
-        safe.activate(dom).unwrap();
-        safe.activate(dom).unwrap(); // elided by PcidScopedMmu
-        safe.map(PageMapping::new(dom, page, frame, PageAccess::ReadWrite))
-            .unwrap();
+        {
+            let mut guarded = SafeX86Mmu::new(&mut raw as &mut dyn Mmu);
+            let mut safe = CountedMmu::new(&mut guarded as &mut dyn Mmu);
+            safe.activate(dom).unwrap();
+            safe.activate(dom).unwrap(); // elided by PcidScopedMmu
+            safe.map(PageMapping::new(dom, page, frame, PageAccess::ReadWrite))
+                .unwrap();
+        }
 
-        let pte = safe.inner().mmu().lookup(dom, page).unwrap();
+        let pte = raw.lookup(dom, page).unwrap();
         assert_eq!(pte.frame(), Some(frame));
         assert!(pte.is_writable() && !pte.is_executable() && pte.is_user());
 
-        let cr3 = safe.inner().mmu().fence().last_cr3().unwrap();
+        let cr3 = raw.fence().last_cr3().unwrap();
         assert_eq!(cr3.pcid(), 3);
         assert!(cr3.preserves_tlb());
-        assert_eq!(safe.inner().mmu().fence().cr3_loads(), 1);
+        assert_eq!(raw.fence().cr3_loads(), 1);
 
-        safe.unmap(dom, page).unwrap();
-        assert!(safe.inner().mmu().lookup(dom, page).is_none());
-        safe.flush_tlb().unwrap();
-        assert_eq!(safe.inner().mmu().fence().pcid_flushes(), 1);
+        {
+            let mut guarded = SafeX86Mmu::new(&mut raw as &mut dyn Mmu);
+            let mut safe = CountedMmu::new(&mut guarded as &mut dyn Mmu);
+            safe.unmap(dom, page).unwrap();
+            safe.flush_tlb().unwrap();
+        }
+        assert!(raw.lookup(dom, page).is_none());
+        assert_eq!(raw.fence().pcid_flushes(), 1);
     }
 
     #[test]

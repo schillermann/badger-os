@@ -795,13 +795,10 @@ mod tests {
         let mut log = FakeConsole::<256>::new();
 
         {
-            let mut timer = TracedTimer::new(
-                CountedTimer::new(
-                    &mut ticks,
-                    ClampedDeltaTimer::new(cap_q, SafeTimer::new(min_q, max_q, &mut raw)),
-                ),
-                &mut log,
-            );
+            let mut safe_timer = SafeTimer::new(min_q, max_q, &mut raw);
+            let mut clamped = ClampedDeltaTimer::new(cap_q, &mut safe_timer as &mut dyn Timer);
+            let mut counted = CountedTimer::new(&mut ticks, &mut clamped as &mut dyn Timer);
+            let mut timer = TracedTimer::new(&mut counted as &mut dyn Timer, &mut log);
 
             // Rejects sub-minimum 10 us quantum before touching hardware:
             let too_small = TimerQuantum::from_micros(10).unwrap();

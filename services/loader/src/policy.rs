@@ -607,34 +607,19 @@ impl<P: VerificationPolicy> VerificationPolicy for RelroRequiredPolicy<P> {
     }
 }
 
-/// Envelope composing the complete board-derived loader verification decorator stack:
+/// Envelope composing the complete board-derived loader verification policy over a flat
+/// `#![no_std]` slice of [`VerificationPolicy`] trait objects (`R15`, zero generic tower):
 /// `DigestBoundPolicy` -> `IommuBusMasterPolicy` -> `PacFallbackPolicy` -> `RelroRequiredPolicy`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BoardSecurityPolicy {
-    inner: DigestBoundPolicy<
-        IommuBusMasterPolicy<PacFallbackPolicy<RelroRequiredPolicy<AllowAllPolicy>>>,
-    >,
+    profile: BoardSecurityProfile,
 }
 
 impl BoardSecurityPolicy {
-    const fn from_inner(
-        inner: DigestBoundPolicy<
-            IommuBusMasterPolicy<PacFallbackPolicy<RelroRequiredPolicy<AllowAllPolicy>>>,
-        >,
-    ) -> Self {
-        Self { inner }
-    }
-
-    /// Secondary constructor deriving the full loader verification stack from `profile`.
+    /// Code-free primary constructor deriving the full loader verification policy from `profile`.
     #[must_use]
     pub const fn from_profile(profile: BoardSecurityProfile) -> Self {
-        Self::from_inner(DigestBoundPolicy::new(IommuBusMasterPolicy::new(
-            PacFallbackPolicy::new(
-                RelroRequiredPolicy::new(AllowAllPolicy::new()),
-                profile.pac(),
-            ),
-            profile.iommu(),
-        )))
+        Self { profile }
     }
 }
 
@@ -645,7 +630,16 @@ impl VerificationPolicy for BoardSecurityPolicy {
         elf_bytes: &[u8],
         attestation: Option<&BuildAttestation>,
     ) -> Result<(), PolicyViolation> {
-        self.inner.verify(request, elf_bytes, attestation)
+        let allow = AllowAllPolicy::new();
+        let digest = DigestBoundPolicy::new(allow);
+        let iommu = IommuBusMasterPolicy::new(allow, self.profile.iommu());
+        let pac = PacFallbackPolicy::new(allow, self.profile.pac());
+        let relro = RelroRequiredPolicy::new(allow);
+        let checks: [&dyn VerificationPolicy; 4] = [&digest, &iommu, &pac, &relro];
+        for check in checks {
+            check.verify(request, elf_bytes, attestation)?;
+        }
+        Ok(())
     }
 }
 
@@ -737,10 +731,7 @@ mod tests {
 
     use super::*;
     use crate::elf::{ElfArch, ElfKind, FakePageCanvas, SlidingAslrBias, SyntheticElf};
-    use crate::loader::{
-        ArchPinnedLaunch, AuditedLaunch, DynamicAppLaunch, LoaderAuditEvent, PieOnlyLaunch,
-        QuotaLimitedLaunch, RingLoaderLog,
-    };
+    use crate::loader::{AuditedLaunch, DynamicAppLaunch, LoaderAuditEvent, RingLoaderLog};
 
     fn build_pie_elf(with_relro: bool) -> ([u8; 0x600], usize) {
         let mut buf = [0u8; 0x600];
@@ -809,17 +800,23 @@ mod tests {
             )
             .expect("register verified");
 
-        let core = DynamicAppLaunch::<_, _, 8>::new(
+        let mut core = DynamicAppLaunch::<_, _, 8>::new(
             SlidingAslrBias::default_user_window(7),
             FakePageCanvas::<16>::new(),
         );
-        let policy_loader = PolicyGatedLaunch::new(
-            PieOnlyLaunch::new(ArchPinnedLaunch::new(core, ElfArch::Aarch64)),
+        let mut hardened = crate::loader::HardenedAppLaunch::new(
+            &mut core as &mut dyn AppLaunch,
+            ElfArch::Aarch64,
+            4,
+            16,
+        );
+        let mut policy_loader = PolicyGatedLaunch::new(
+            &mut hardened as &mut dyn AppLaunch,
             BoardSecurityPolicy::from_profile(BoardSecurityProfile::iommu_less()),
             provenance,
         );
         let mut loader = AuditedLaunch::new(
-            QuotaLimitedLaunch::new(policy_loader, 4, 16),
+            &mut policy_loader as &mut dyn AppLaunch,
             RingLoaderLog::<16>::new(),
         );
 

@@ -12,11 +12,11 @@ use crate::timer::TimerQuantum;
 /// [`CoreReaction`] envelope.
 pub trait Reaction {
     /// Reacts to `event` against `platform`.
-    fn react<P: Platform>(&mut self, event: KernelEvent, platform: &mut P);
+    fn react(&mut self, event: KernelEvent, platform: &mut dyn Platform);
 }
 
-impl<R: Reaction> Reaction for &mut R {
-    fn react<P: Platform>(&mut self, event: KernelEvent, platform: &mut P) {
+impl<R: Reaction + ?Sized> Reaction for &mut R {
+    fn react(&mut self, event: KernelEvent, platform: &mut dyn Platform) {
         (**self).react(event, platform);
     }
 }
@@ -58,7 +58,7 @@ impl IdleReaction {
 }
 
 impl Reaction for IdleReaction {
-    fn react<P: Platform>(&mut self, _event: KernelEvent, _platform: &mut P) {}
+    fn react(&mut self, _event: KernelEvent, _platform: &mut dyn Platform) {}
 }
 
 impl TimeSource for IdleReaction {
@@ -94,8 +94,8 @@ impl<R> ClockedReaction<R> {
 }
 
 impl<R: Reaction> Reaction for ClockedReaction<R> {
-    fn react<P: Platform>(&mut self, event: KernelEvent, platform: &mut P) {
-        event.deliver(platform, &mut ClockAdvance(&mut self.clock));
+    fn react(&mut self, event: KernelEvent, mut platform: &mut dyn Platform) {
+        event.deliver(&mut platform, &mut ClockAdvance(&mut self.clock));
         self.origin.react(event, platform);
     }
 }
@@ -144,8 +144,11 @@ impl<R> AcknowledgedIrqReaction<R> {
 }
 
 impl<R: Reaction> Reaction for AcknowledgedIrqReaction<R> {
-    fn react<P: Platform>(&mut self, event: KernelEvent, platform: &mut P) {
-        event.deliver(platform, &mut IrqAcknowledgement(&mut self.acknowledged));
+    fn react(&mut self, event: KernelEvent, mut platform: &mut dyn Platform) {
+        event.deliver(
+            &mut platform,
+            &mut IrqAcknowledgement(&mut self.acknowledged),
+        );
         self.origin.react(event, platform);
     }
 }
@@ -179,8 +182,8 @@ impl<C, R> LoggedFaultReaction<C, R> {
 }
 
 impl<C: Console, R: Reaction> Reaction for LoggedFaultReaction<C, R> {
-    fn react<P: Platform>(&mut self, event: KernelEvent, platform: &mut P) {
-        event.deliver(platform, &mut FaultReport(&mut self.console));
+    fn react(&mut self, event: KernelEvent, mut platform: &mut dyn Platform) {
+        event.deliver(&mut platform, &mut FaultReport(&mut self.console));
         self.origin.react(event, platform);
     }
 }
@@ -235,9 +238,9 @@ impl<C, R> TracedReaction<C, R> {
 }
 
 impl<C: Console, R: Reaction> Reaction for TracedReaction<C, R> {
-    fn react<P: Platform>(&mut self, event: KernelEvent, platform: &mut P) {
+    fn react(&mut self, event: KernelEvent, mut platform: &mut dyn Platform) {
         event.deliver(
-            platform,
+            &mut platform,
             &mut ActiveEventTrace {
                 console: &mut self.console,
                 event,
@@ -293,8 +296,8 @@ impl<'a, R> CountedReaction<'a, R> {
 }
 
 impl<R: Reaction> Reaction for CountedReaction<'_, R> {
-    fn react<P: Platform>(&mut self, event: KernelEvent, platform: &mut P) {
-        event.deliver(platform, &mut TrapTally(self.tally));
+    fn react(&mut self, event: KernelEvent, mut platform: &mut dyn Platform) {
+        event.deliver(&mut platform, &mut TrapTally(self.tally));
         self.origin.react(event, platform);
     }
 }
@@ -334,12 +337,12 @@ impl<R> ClampedTickReaction<R> {
 }
 
 impl<R: Reaction> Reaction for ClampedTickReaction<R> {
-    fn react<P: Platform>(&mut self, event: KernelEvent, platform: &mut P) {
+    fn react(&mut self, event: KernelEvent, mut platform: &mut dyn Platform) {
         let mut filter = ClampedTickEvent {
             ceiling: self.ceiling,
             normalized: event,
         };
-        event.deliver(platform, &mut filter);
+        event.deliver(&mut platform, &mut filter);
         self.origin.react(filter.normalized, platform);
     }
 }
@@ -386,7 +389,7 @@ impl<C, R> HeartbeatReaction<C, R> {
 }
 
 impl<C: Console, R: Reaction + TimeSource> Reaction for HeartbeatReaction<C, R> {
-    fn react<P: Platform>(&mut self, event: KernelEvent, platform: &mut P) {
+    fn react(&mut self, event: KernelEvent, platform: &mut dyn Platform) {
         self.origin.react(event, platform);
         let now = self.origin.uptime();
         if now.has_reached(self.next_milestone) {
@@ -432,7 +435,7 @@ impl Default for CoreReaction {
 }
 
 impl Reaction for CoreReaction {
-    fn react<P: Platform>(&mut self, event: KernelEvent, platform: &mut P) {
+    fn react(&mut self, event: KernelEvent, platform: &mut dyn Platform) {
         self.inner.react(event, platform);
     }
 }
@@ -464,27 +467,31 @@ mod tests {
         let mut non_idle_events = 0;
 
         {
-            let mut reaction = CountedReaction::new(
-                &mut non_idle_events,
-                TracedReaction::new(
-                    &mut event_log,
-                    LoggedFaultReaction::new(&mut fault_log, CoreReaction::new()),
-                ),
-            );
+            let mut core_reaction = CoreReaction::new();
+            {
+                let mut logged = LoggedFaultReaction::new(
+                    &mut fault_log,
+                    &mut core_reaction as &mut dyn Reaction,
+                );
+                let mut traced =
+                    TracedReaction::new(&mut event_log, &mut logged as &mut dyn Reaction);
+                let mut reaction =
+                    CountedReaction::new(&mut non_idle_events, &mut traced as &mut dyn Reaction);
 
-            reaction.react(KernelEvent::IdleWake, &mut platform);
-            reaction.react(KernelEvent::TimerTick { delta_ns: 500_000 }, &mut platform);
-            reaction.react(KernelEvent::Interrupt(IrqLine::new(33)), &mut platform);
-            reaction.react(
-                KernelEvent::PageFault(PageFaultRecord::new(
-                    0xdead_0000,
-                    AccessAttempt::Write,
-                    FaultKind::PermissionDenied,
-                )),
-                &mut platform,
-            );
+                reaction.react(KernelEvent::IdleWake, &mut platform);
+                reaction.react(KernelEvent::TimerTick { delta_ns: 500_000 }, &mut platform);
+                reaction.react(KernelEvent::Interrupt(IrqLine::new(33)), &mut platform);
+                reaction.react(
+                    KernelEvent::PageFault(PageFaultRecord::new(
+                        0xdead_0000,
+                        AccessAttempt::Write,
+                        FaultKind::PermissionDenied,
+                    )),
+                    &mut platform,
+                );
+            }
 
-            assert_eq!(reaction.uptime().nanos(), 500_000);
+            assert_eq!(core_reaction.uptime().nanos(), 500_000);
         }
 
         assert_eq!(non_idle_events, 3);

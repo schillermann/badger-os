@@ -124,6 +124,16 @@ pub trait GlyphMap {
     fn glyph(&self, ch: char) -> Option<BitmapGlyph>;
 }
 
+impl<G: GlyphMap + ?Sized> GlyphMap for &G {
+    fn line_height(&self) -> u32 {
+        (**self).line_height()
+    }
+
+    fn glyph(&self, ch: char) -> Option<BitmapGlyph> {
+        (**self).glyph(ch)
+    }
+}
+
 /// Hardware-blind polymorphic text typeface contract encapsulating glyph metrics, rasterization,
 /// and scaling behind a uniform measuring and painting API.
 pub trait Font {
@@ -414,17 +424,81 @@ impl Font for FakeFont {
     }
 }
 
-type DefaultGlyphStack = FallbackGlyph<
-    Latin1GlyphMap<
-        LatinExtrasGlyphs<PunctuationGlyphs<LowercaseAsciiGlyphs<UppercaseAsciiGlyphs>>>,
-    >,
->;
+/// Terminal empty [`GlyphMap`] returning `None` for every scalar so individual glyph-map
+/// decorators can compose cleanly inside a flat [`GlyphMapChain`] without generic towers (`R15`).
+#[derive(Clone, Copy, Debug, Default)]
+struct AbsentGlyphs;
 
-/// Facade envelope composing Badger OS's complete default [`Font`] decorator stack
-/// (`ScaledFont<BitmapFont<FallbackGlyph<Latin1GlyphMap<LatinExtrasGlyphs<PunctuationGlyphs<LowercaseAsciiGlyphs<UppercaseAsciiGlyphs>>>>>>>`).
+impl GlyphMap for AbsentGlyphs {
+    fn line_height(&self) -> u32 {
+        9
+    }
+
+    fn glyph(&self, _ch: char) -> Option<BitmapGlyph> {
+        None
+    }
+}
+
+/// Flat `#![no_std]` zero-heap [`GlyphMap`] querying an ordered slice of trait objects.
+#[derive(Clone, Copy)]
+struct GlyphMapChain<'a> {
+    maps: &'a [&'a (dyn GlyphMap + Sync)],
+}
+
+impl<'a> GlyphMapChain<'a> {
+    const fn new(maps: &'a [&'a (dyn GlyphMap + Sync)]) -> Self {
+        Self { maps }
+    }
+}
+
+impl GlyphMap for GlyphMapChain<'_> {
+    fn line_height(&self) -> u32 {
+        self.maps.first().map_or(9, |m| m.line_height())
+    }
+
+    fn glyph(&self, ch: char) -> Option<BitmapGlyph> {
+        for map in self.maps {
+            if let Some(glyph) = map.glyph(ch) {
+                return Some(glyph);
+            }
+        }
+        None
+    }
+}
+
+static LATIN1_MAP: Latin1GlyphMap<AbsentGlyphs> = Latin1GlyphMap::new(AbsentGlyphs);
+static LATIN_EXTRAS_MAP: LatinExtrasGlyphs<AbsentGlyphs> = LatinExtrasGlyphs::new(AbsentGlyphs);
+static PUNCTUATION_MAP: PunctuationGlyphs<AbsentGlyphs> = PunctuationGlyphs::new(AbsentGlyphs);
+static LOWERCASE_MAP: LowercaseAsciiGlyphs<AbsentGlyphs> = LowercaseAsciiGlyphs::new(AbsentGlyphs);
+static UPPERCASE_MAP: UppercaseAsciiGlyphs = UppercaseAsciiGlyphs::new();
+
+static DEFAULT_GLYPH_MAPS: [&'static (dyn GlyphMap + Sync); 5] = [
+    &LATIN1_MAP,
+    &LATIN_EXTRAS_MAP,
+    &PUNCTUATION_MAP,
+    &LOWERCASE_MAP,
+    &UPPERCASE_MAP,
+];
+
+/// Encapsulated default [`GlyphMap`] combining all built-in Badger OS glyph tables with `'?'`
+/// fallback behind a flat trait-object chain (`R15`, zero generic tower).
+#[derive(Clone, Copy, Debug, Default)]
+struct DefaultGlyphs;
+
+impl GlyphMap for DefaultGlyphs {
+    fn line_height(&self) -> u32 {
+        FallbackGlyph::new(GlyphMapChain::new(&DEFAULT_GLYPH_MAPS), '?').line_height()
+    }
+
+    fn glyph(&self, ch: char) -> Option<BitmapGlyph> {
+        FallbackGlyph::new(GlyphMapChain::new(&DEFAULT_GLYPH_MAPS), '?').glyph(ch)
+    }
+}
+
+/// Facade envelope composing Badger OS's complete default [`Font`] stack (`ScaledFont<BitmapFont<DefaultGlyphs>>`).
 #[derive(Clone, Copy, Debug)]
 pub struct SystemFont {
-    inner: ScaledFont<BitmapFont<DefaultGlyphStack>>,
+    inner: ScaledFont<BitmapFont<DefaultGlyphs>>,
 }
 
 impl SystemFont {
@@ -432,15 +506,7 @@ impl SystemFont {
     #[must_use]
     pub const fn scaled(factor: u32) -> Self {
         Self {
-            inner: ScaledFont::new(
-                BitmapFont::new(FallbackGlyph::new(
-                    Latin1GlyphMap::new(LatinExtrasGlyphs::new(PunctuationGlyphs::new(
-                        LowercaseAsciiGlyphs::new(UppercaseAsciiGlyphs::new()),
-                    ))),
-                    '?',
-                )),
-                factor,
-            ),
+            inner: ScaledFont::new(BitmapFont::new(DefaultGlyphs), factor),
         }
     }
 
@@ -1339,10 +1405,10 @@ mod tests {
         assert!(base.glyph('ä').is_none());
         assert!(base.glyph('\u{FFFD}').is_none());
 
-        let with_lower = LowercaseAsciiGlyphs::new(base);
-        let with_punct = PunctuationGlyphs::new(with_lower);
-        let with_latin = LatinExtrasGlyphs::new(with_punct);
-        let composed = FallbackGlyph::new(with_latin, '?');
+        let with_lower = LowercaseAsciiGlyphs::new(&base as &dyn GlyphMap);
+        let with_punct = PunctuationGlyphs::new(&with_lower as &dyn GlyphMap);
+        let with_latin = LatinExtrasGlyphs::new(&with_punct as &dyn GlyphMap);
+        let composed = FallbackGlyph::new(&with_latin as &dyn GlyphMap, '?');
 
         // Every printable ASCII character (0x20..=0x7E) is mapped natively without fallback.
         for code in 0x20u8..=0x7Eu8 {

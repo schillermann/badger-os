@@ -1265,10 +1265,10 @@ impl<S: Schedule, R> ScheduledReaction<S, R> {
 }
 
 impl<S: Schedule, R: Reaction> Reaction for ScheduledReaction<S, R> {
-    fn react<P: Platform>(&mut self, event: KernelEvent, platform: &mut P) {
+    fn react(&mut self, event: KernelEvent, mut platform: &mut dyn Platform) {
         self.origin.react(event, platform);
         event.deliver(
-            platform,
+            &mut platform,
             &mut ScheduleDispatch {
                 schedule: &mut self.schedule,
             },
@@ -1384,19 +1384,11 @@ mod tests {
         let mut switches = 0;
 
         {
-            let mut safe = MinBudgetSchedule::new(
-                budget_floor,
-                SafeSchedule::new(
-                    8,
-                    2,
-                    window,
-                    spike_cap,
-                    CountedSchedule::new(
-                        &mut switches,
-                        TracedSchedule::new(RoundRobinSchedule::<4>::new(), &mut log),
-                    ),
-                ),
-            );
+            let mut traced = TracedSchedule::new(RoundRobinSchedule::<4>::new(), &mut log);
+            let mut counted = CountedSchedule::new(&mut switches, &mut traced as &mut dyn Schedule);
+            let mut guarded =
+                SafeSchedule::new(8, 2, window, spike_cap, &mut counted as &mut dyn Schedule);
+            let mut safe = MinBudgetSchedule::new(budget_floor, &mut guarded as &mut dyn Schedule);
 
             // Out-of-bounds domain (9 >= 8), sub-floor CPU budget (2ms < 5ms), and excessive slice rejected:
             assert_eq!(

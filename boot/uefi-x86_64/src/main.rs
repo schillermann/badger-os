@@ -27,7 +27,7 @@ use adapter_x86_64::{badger_uefi_entry, CpuHalt, HardwarePortBus};
 use badger_core::Console;
 use badger_x86_64::{
     AuditedUefiBoot, BoundedAcpiMemory, BoundedPortBus, Com1Serial, UefiBoot, UefiBootSequence,
-    UefiBootStage, ValidatedAcpiHandoff, COM1_BASE_PORT, COM1_PORT_SPAN,
+    UefiBootStage, UefiFirmware, ValidatedAcpiHandoff, COM1_BASE_PORT, COM1_PORT_SPAN,
 };
 
 use ffi::{EfiSystemTable, IdentityAcpiMemory, RawUefiFirmware, EFI_LOAD_ERROR};
@@ -50,25 +50,26 @@ impl UefiStubEntry {
     }
 
     fn launch(self) -> usize {
-        let raw_fw = RawUefiFirmware::new(self.image_handle, self.system_table);
+        let mut raw_fw = RawUefiFirmware::new(self.image_handle, self.system_table);
         let bounded_acpi =
             BoundedAcpiMemory::new(IdentityAcpiMemory::new(), 0x1000, ACPI_IDENTITY_LIMIT);
 
         #[cfg(feature = "profile-desktop")]
         let handoff: Result<UefiBoot, _> = {
             use badger_x86_64::NativeResolutionGop;
-            let decorated = AuditedUefiBoot::<_, 16>::new(ValidatedAcpiHandoff::new(
-                NativeResolutionGop::new(raw_fw),
-                bounded_acpi,
-            ));
-            UefiBootStage::desktop(decorated).prepare_handoff()
+            let mut gop_fw = NativeResolutionGop::new(&mut raw_fw as &mut dyn UefiFirmware);
+            let mut acpi_fw =
+                ValidatedAcpiHandoff::new(&mut gop_fw as &mut dyn UefiFirmware, bounded_acpi);
+            let mut audited = AuditedUefiBoot::<_, 16>::new(&mut acpi_fw as &mut dyn UefiFirmware);
+            UefiBootStage::desktop(&mut audited as &mut dyn UefiFirmware).prepare_handoff()
         };
 
         #[cfg(feature = "profile-headless")]
         let handoff: Result<UefiBoot, _> = {
-            let decorated =
-                AuditedUefiBoot::<_, 16>::new(ValidatedAcpiHandoff::new(raw_fw, bounded_acpi));
-            UefiBootStage::headless(decorated).prepare_handoff()
+            let mut acpi_fw =
+                ValidatedAcpiHandoff::new(&mut raw_fw as &mut dyn UefiFirmware, bounded_acpi);
+            let mut audited = AuditedUefiBoot::<_, 16>::new(&mut acpi_fw as &mut dyn UefiFirmware);
+            UefiBootStage::headless(&mut audited as &mut dyn UefiFirmware).prepare_handoff()
         };
 
         match handoff {

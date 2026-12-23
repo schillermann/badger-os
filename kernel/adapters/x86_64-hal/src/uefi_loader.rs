@@ -432,6 +432,33 @@ pub trait UefiFirmware {
     ) -> Result<ExitBootServicesStatus, UefiLoaderFault>;
 }
 
+impl<F: UefiFirmware + ?Sized> UefiFirmware for &mut F {
+    fn acpi_rsdp_phys(&mut self) -> Result<u64, UefiLoaderFault> {
+        (**self).acpi_rsdp_phys()
+    }
+
+    fn query_gop_modes(&mut self) -> Result<GopModeList<MAX_GOP_MODES>, UefiLoaderFault> {
+        (**self).query_gop_modes()
+    }
+
+    fn select_gop_mode(&mut self, mode_id: u32) -> Result<UefiFramebuffer, UefiLoaderFault> {
+        (**self).select_gop_mode(mode_id)
+    }
+
+    fn memory_map(
+        &mut self,
+    ) -> Result<UefiMemoryMap<MAX_UEFI_MEMORY_DESCRIPTORS>, UefiLoaderFault> {
+        (**self).memory_map()
+    }
+
+    fn exit_boot_services(
+        &mut self,
+        map_key: UefiMapKey,
+    ) -> Result<ExitBootServicesStatus, UefiLoaderFault> {
+        (**self).exit_boot_services(map_key)
+    }
+}
+
 /// Polymorphic UEFI boot sequence contract producing an immutable [`UefiBoot`] handoff.
 pub trait UefiBootSequence<const MAX_REGIONS: usize = 16> {
     /// Executes RSDP lookup, optional GOP setup, memory map normalization, and `ExitBootServices`.

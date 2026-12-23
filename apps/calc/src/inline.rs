@@ -10,7 +10,7 @@ use badger_intent::{
 };
 
 use crate::decimal::Decimal;
-use crate::eval::Evaluator;
+use crate::eval::{BudgetedEvaluator, Evaluator, ParsedEvaluator};
 use crate::expr::{CalcFault, Expression};
 
 /// Leading bilingual calculator trigger words handled by [`PrefixedInlineSource`].
@@ -183,5 +183,33 @@ impl<E: Evaluator + Copy> InlineAnswerSource for CalcInlineAnswer<E> {
             MathSyntaxGate::new(direct),
         );
         composed.answer(query)
+    }
+}
+
+/// Named envelope encapsulating a step-budgeted [`CalcInlineAnswer`] over [`ParsedEvaluator`] so
+/// intent surfaces avoid stacking `CalcInlineAnswer<BudgetedEvaluator<ParsedEvaluator>>` (`R15`).
+#[derive(Clone, Copy, Debug)]
+pub struct BudgetedCalcAnswer {
+    inner: CalcInlineAnswer<BudgetedEvaluator<ParsedEvaluator>>,
+}
+
+impl BudgetedCalcAnswer {
+    const fn from_inner(inner: CalcInlineAnswer<BudgetedEvaluator<ParsedEvaluator>>) -> Self {
+        Self { inner }
+    }
+
+    /// Secondary constructor bounding evaluation of [`ParsedEvaluator`] to `budget` operations.
+    #[must_use]
+    pub const fn new(budget: u32) -> Self {
+        Self::from_inner(CalcInlineAnswer::new(BudgetedEvaluator::new(
+            ParsedEvaluator::new(),
+            budget,
+        )))
+    }
+}
+
+impl InlineAnswerSource for BudgetedCalcAnswer {
+    fn answer(&self, query: &str) -> Option<InlineAnswer> {
+        self.inner.answer(query)
     }
 }

@@ -485,140 +485,153 @@ impl<'a> RustUserIpcProbe<'a> {
             VirtualPage::from_aligned(USER_ENVELOPE_VPAGE).expect("aligned envelope VA");
         let mut pool = ContiguousFramePool::<1>::new(FreeRamWindow::new(16).span());
 
-        {
-            let mut platform = self
-                .interrupts
-                .probe_platform::<16>(cpu, self.traps, self.mmu, self.el0);
-
-            let schedule = MinBudgetSchedule::new(
-                MIN_SLICE,
-                SafeSchedule::new(
+        self.interrupts.with_probe_platform::<16, _>(
+            cpu,
+            self.traps,
+            self.mmu,
+            self.el0,
+            |mut platform| {
+                let mut rr = RoundRobinSchedule::<4>::new();
+                let mut safe_sched = SafeSchedule::new(
                     MAX_KERNEL_DOMAINS,
                     4,
                     SLICE_WINDOW,
                     PROBE_TICK_CLAMP,
-                    RoundRobinSchedule::<4>::new(),
-                ),
-            );
-            let mut processes = SafeProcessSpace::new(
-                MAX_KERNEL_DOMAINS,
-                4,
-                ProcessTable::<_, _, 4, 8>::new(schedule, OwnedPageSpace::<_, 16>::new(&mut pool)),
-            );
-            let mut endpoints = SafeEndpointBank::new(8, 4, RendezvousEndpointBank::<4, 4>::new());
+                    &mut rr as &mut dyn badger_core::Schedule,
+                );
+                let mut schedule = MinBudgetSchedule::new(
+                    MIN_SLICE,
+                    &mut safe_sched as &mut dyn badger_core::Schedule,
+                );
+                let mut pages = OwnedPageSpace::<_, 16>::new(&mut pool);
+                let mut table = ProcessTable::<_, _, 4, 8>::new(
+                    &mut schedule as &mut dyn badger_core::Schedule,
+                    &mut pages as &mut dyn badger_core::PageSpace,
+                );
+                let mut processes = SafeProcessSpace::new(MAX_KERNEL_DOMAINS, 4, &mut table);
+                let mut raw_endpoints = RendezvousEndpointBank::<4, 4>::new();
+                let mut endpoints = SafeEndpointBank::new(
+                    8,
+                    4,
+                    &mut raw_endpoints as &mut dyn badger_core::EndpointBank,
+                );
 
-            let endpoint = EndpointId::new(1);
-            let epoch0 = endpoints
-                .open_endpoint(endpoint)
-                .expect("failed to open Rust user IPC endpoint");
+                let endpoint = EndpointId::new(1);
+                let epoch0 = endpoints
+                    .open_endpoint(endpoint)
+                    .expect("failed to open Rust user IPC endpoint");
 
-            let dom1 = DomainId::new(1);
-            let dom2 = DomainId::new(2);
-            let quota = ProcessQuota::new(
-                PROBE_SLICE,
-                CpuQuota::unbounded(PROBE_CPU_PERIOD),
-                RamQuota::from_pages(8).expect("8-page RamQuota"),
-            )
-            .expect("valid ProcessQuota");
-
-            let client_slots = UserSlotPlan::from_image(client_elf);
-            let server_slots = UserSlotPlan::from_image(server_elf);
-
-            let client_arg0 = UserBootstrapArg::new(
-                client_slots.channel_slot(),
-                client_slots.envelope_slot(),
-                envelope_vpage,
-            )
-            .encode();
-            let server_arg0 =
-                UserBootstrapArg::new(server_slots.channel_slot(), CapSlot::new(0), envelope_vpage)
-                    .encode();
-
-            assert_eq!(
-                ElfProcessSeed::new(dom1, client_elf, quota, stack_vpage, client_arg0)
-                    .spawn_and_load(&mut processes, &mut platform),
-                ScheduleDecision::SwitchTo(dom1)
-            );
-            assert_eq!(
-                ElfProcessSeed::new(dom2, server_elf, quota, stack_vpage, server_arg0)
-                    .spawn_and_load(&mut processes, &mut platform),
-                ScheduleDecision::Unchanged(dom1)
-            );
-
-            let mut reaction =
-                IpcReaction::with_active(processes, endpoints, dom1, CoreReaction::new());
-
-            assert_eq!(
-                reaction.apply_capability(
-                    ProcessCapOp::Grant {
-                        domain: dom1,
-                        cap: Capability::Channel(ChannelCap::with_epoch(
-                            endpoint,
-                            ChannelRights::Bidirectional,
-                            epoch0,
-                        )),
-                    },
-                    &mut platform,
-                ),
-                Ok(ProcessCapOutcome::Granted(client_slots.channel_slot()))
-            );
-            assert_eq!(
-                reaction.apply_capability(
-                    ProcessCapOp::Grant {
-                        domain: dom2,
-                        cap: Capability::Channel(ChannelCap::with_epoch(
-                            endpoint,
-                            ChannelRights::Bidirectional,
-                            epoch0,
-                        )),
-                    },
-                    &mut platform,
-                ),
-                Ok(ProcessCapOutcome::Granted(server_slots.channel_slot()))
-            );
-
-            let ProcessMemoryOutcome::Allocated(env_alloc) = reaction
-                .apply_memory(
-                    dom1,
-                    ProcessMemoryOp::AllocateAndMap {
-                        vpage: envelope_vpage,
-                        access: PageAccess::ReadWrite,
-                    },
-                    &mut platform,
+                let dom1 = DomainId::new(1);
+                let dom2 = DomainId::new(2);
+                let quota = ProcessQuota::new(
+                    PROBE_SLICE,
+                    CpuQuota::unbounded(PROBE_CPU_PERIOD),
+                    RamQuota::from_pages(8).expect("8-page RamQuota"),
                 )
-                .expect("failed to allocate client Exclusive envelope page")
-            else {
-                unreachable!("AllocateAndMap yields Allocated");
-            };
-            assert_eq!(env_alloc.slot(), client_slots.envelope_slot());
+                .expect("valid ProcessQuota");
 
-            platform
-                .apply(KernelIntent::ActivateDomain(dom1))
-                .expect("failed to activate dom1 before entering EL0 Rust client");
+                let client_slots = UserSlotPlan::from_image(client_elf);
+                let server_slots = UserSlotPlan::from_image(server_elf);
 
-            let layout = UserIpcLayout {
-                envelope_vpage,
-                envelope_frame: env_alloc.frame(),
-                client_envelope_slot: client_slots.envelope_slot(),
-                server_envelope_slot: server_slots.envelope_slot(),
-            };
-            let mut target = RustUserIpcTarget::new(&mut reaction, layout, endpoint);
-            for _ in 0..32 {
-                platform.next_event().deliver(&mut platform, &mut target);
-                if target.stage == UserIpcStage::Verified {
-                    break;
+                let client_arg0 = UserBootstrapArg::new(
+                    client_slots.channel_slot(),
+                    client_slots.envelope_slot(),
+                    envelope_vpage,
+                )
+                .encode();
+                let server_arg0 = UserBootstrapArg::new(
+                    server_slots.channel_slot(),
+                    CapSlot::new(0),
+                    envelope_vpage,
+                )
+                .encode();
+
+                assert_eq!(
+                    ElfProcessSeed::new(dom1, client_elf, quota, stack_vpage, client_arg0)
+                        .spawn_and_load(&mut processes, &mut platform),
+                    ScheduleDecision::SwitchTo(dom1)
+                );
+                assert_eq!(
+                    ElfProcessSeed::new(dom2, server_elf, quota, stack_vpage, server_arg0)
+                        .spawn_and_load(&mut processes, &mut platform),
+                    ScheduleDecision::Unchanged(dom1)
+                );
+
+                let mut reaction =
+                    IpcReaction::with_active(processes, endpoints, dom1, CoreReaction::new());
+
+                assert_eq!(
+                    reaction.apply_capability(
+                        ProcessCapOp::Grant {
+                            domain: dom1,
+                            cap: Capability::Channel(ChannelCap::with_epoch(
+                                endpoint,
+                                ChannelRights::Bidirectional,
+                                epoch0,
+                            )),
+                        },
+                        &mut platform,
+                    ),
+                    Ok(ProcessCapOutcome::Granted(client_slots.channel_slot()))
+                );
+                assert_eq!(
+                    reaction.apply_capability(
+                        ProcessCapOp::Grant {
+                            domain: dom2,
+                            cap: Capability::Channel(ChannelCap::with_epoch(
+                                endpoint,
+                                ChannelRights::Bidirectional,
+                                epoch0,
+                            )),
+                        },
+                        &mut platform,
+                    ),
+                    Ok(ProcessCapOutcome::Granted(server_slots.channel_slot()))
+                );
+
+                let ProcessMemoryOutcome::Allocated(env_alloc) = reaction
+                    .apply_memory(
+                        dom1,
+                        ProcessMemoryOp::AllocateAndMap {
+                            vpage: envelope_vpage,
+                            access: PageAccess::ReadWrite,
+                        },
+                        &mut platform,
+                    )
+                    .expect("failed to allocate client Exclusive envelope page")
+                else {
+                    unreachable!("AllocateAndMap yields Allocated");
+                };
+                assert_eq!(env_alloc.slot(), client_slots.envelope_slot());
+
+                platform
+                    .apply(KernelIntent::ActivateDomain(dom1))
+                    .expect("failed to activate dom1 before entering EL0 Rust client");
+
+                let layout = UserIpcLayout {
+                    envelope_vpage,
+                    envelope_frame: env_alloc.frame(),
+                    client_envelope_slot: client_slots.envelope_slot(),
+                    server_envelope_slot: server_slots.envelope_slot(),
+                };
+                let mut target = RustUserIpcTarget::new(&mut reaction, layout, endpoint);
+                for _ in 0..32 {
+                    platform.next_event().deliver(&mut platform, &mut target);
+                    if target.stage == UserIpcStage::Verified {
+                        break;
+                    }
                 }
-            }
-            assert_eq!(
-                target.stage,
-                UserIpcStage::Verified,
-                "two isolated EL0 Rust processes did not complete IPC milestone"
-            );
+                assert_eq!(
+                    target.stage,
+                    UserIpcStage::Verified,
+                    "two isolated EL0 Rust processes did not complete IPC milestone"
+                );
 
-            platform
-                .apply(KernelIntent::ActivateDomain(DomainId::KERNEL))
-                .expect("failed to restore KERNEL domain after Rust user IPC milestone");
-        }
+                platform
+                    .apply(KernelIntent::ActivateDomain(DomainId::KERNEL))
+                    .expect("failed to restore KERNEL domain after Rust user IPC milestone");
+            },
+        );
 
         assert_eq!(
             pool.available(),

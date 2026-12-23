@@ -1592,6 +1592,63 @@ impl<S: InputSource, L: InputAuditSink> InputSource for AuditedInputSource<S, L>
     }
 }
 
+/// Named domain envelope composing [`AuditedInputSource`] and [`CountedInputSource`] around any
+/// [`InputSource`] so callers avoid deep generic towers (`R15`).
+pub struct ObservedInputSource<S, L> {
+    inner: AuditedInputSource<CountedInputSource<S>, L>,
+}
+
+impl<S, L> ObservedInputSource<S, L> {
+    const fn from_inner(inner: AuditedInputSource<CountedInputSource<S>, L>) -> Self {
+        Self { inner }
+    }
+
+    /// Secondary constructor layering event counting and audit logging over `origin`.
+    #[must_use]
+    pub const fn new(origin: S, sink: L) -> Self {
+        Self::from_inner(AuditedInputSource::new(
+            CountedInputSource::new(origin),
+            sink,
+        ))
+    }
+
+    /// Borrows the underlying audit sink.
+    #[must_use]
+    pub const fn sink(&self) -> &L {
+        self.inner.sink()
+    }
+
+    /// Total decoded events counted.
+    #[must_use]
+    pub const fn events_polled(&self) -> u64 {
+        self.inner.inner().events()
+    }
+}
+
+impl<S: ResizableInput, L> ResizableInput for ObservedInputSource<S, L> {
+    fn resize(&mut self, bounds: PointerBounds) {
+        self.inner.resize(bounds);
+    }
+}
+
+impl<S: LocalizedInput, L> LocalizedInput for ObservedInputSource<S, L> {
+    fn set_language(&mut self, language: LanguageTag) {
+        self.inner.set_language(language);
+    }
+}
+
+impl<S: LayoutInput, L> LayoutInput for ObservedInputSource<S, L> {
+    fn set_layout(&mut self, layout: KeyboardLayout) {
+        self.inner.set_layout(layout);
+    }
+}
+
+impl<S: InputSource, L: InputAuditSink> InputSource for ObservedInputSource<S, L> {
+    fn poll_event(&mut self) -> Result<Option<InputEvent>, InputFault> {
+        self.inner.poll_event()
+    }
+}
+
 /// Deterministic scripted [`RawEventSource`] fake for zero-hardware tests.
 pub struct FakeRawEventSource<const N: usize> {
     events: [Option<RawInputEvent>; N],
@@ -1713,32 +1770,38 @@ mod tests {
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_D))); // -> 'd'
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_ENTER)));
 
-        let mut source = AuditedInputSource::new(
-            CountedInputSource::new(EvdevInputSource::new(
-                NoRepeatRawSource::new(raw),
-                PointerBounds::new(640, 480),
-            )),
-            RingInputLog::<8>::new(),
-        );
+        let mut evdev =
+            EvdevInputSource::new(NoRepeatRawSource::new(raw), PointerBounds::new(640, 480));
+        {
+            let mut source = ObservedInputSource::new(
+                &mut evdev as &mut dyn InputSource,
+                RingInputLog::<8>::new(),
+            );
+            assert_eq!(next_key(&mut source).text(), Some('D'));
+        }
+        assert!(evdev.caps_lock_active());
+        {
+            let mut source = ObservedInputSource::new(
+                &mut evdev as &mut dyn InputSource,
+                RingInputLog::<8>::new(),
+            );
+            assert_eq!(next_key(&mut source).text(), Some('1'));
+            assert_eq!(next_key(&mut source).text(), Some('a'));
+            assert_eq!(next_key(&mut source).text(), Some('d'));
+            assert_eq!(
+                source.poll_event(),
+                Ok(Some(InputEvent::plain(KeyCode::Enter)))
+            );
+            assert_eq!(source.poll_event(), Ok(None));
 
-        assert_eq!(next_key(&mut source).text(), Some('D'));
-        assert!(source.inner().inner().caps_lock_active());
-        assert_eq!(next_key(&mut source).text(), Some('1'));
-        assert_eq!(next_key(&mut source).text(), Some('a'));
-        assert_eq!(next_key(&mut source).text(), Some('d'));
-        assert!(!source.inner().inner().caps_lock_active());
-        assert_eq!(
-            source.poll_event(),
-            Ok(Some(InputEvent::plain(KeyCode::Enter)))
-        );
-        assert_eq!(source.poll_event(), Ok(None));
-
-        assert_eq!(source.inner().events(), 5);
-        assert_eq!(source.sink().total(), 5);
-        assert_eq!(
-            source.sink().latest(),
-            Some(InputEvent::plain(KeyCode::Enter))
-        );
+            assert_eq!(source.events_polled(), 4);
+            assert_eq!(source.sink().total(), 4);
+            assert_eq!(
+                source.sink().latest(),
+                Some(InputEvent::plain(KeyCode::Enter))
+            );
+        }
+        assert!(!evdev.caps_lock_active());
     }
 
     #[test]
@@ -1976,14 +2039,12 @@ mod tests {
         // Switch back to US-QWERTY via LayoutInput
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_Y)));
 
-        let mut source = AuditedInputSource::new(
-            CountedInputSource::new(EvdevInputSource::with_keymap(
-                raw,
-                LocalizedKeymap::us_qwerty(),
-                PointerBounds::new(640, 480),
-            )),
-            RingInputLog::<8>::new(),
+        let evdev = EvdevInputSource::with_keymap(
+            raw,
+            LocalizedKeymap::us_qwerty(),
+            PointerBounds::new(640, 480),
         );
+        let mut source = ObservedInputSource::new(evdev, RingInputLog::<8>::new());
 
         assert_eq!(next_key(&mut source).text(), Some('y'));
         assert_eq!(next_key(&mut source).text(), Some('z'));

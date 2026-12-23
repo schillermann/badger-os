@@ -39,9 +39,9 @@ pub use intent::{
     MANIFEST_FORMAT_VERSION, MAX_MANIFEST_BYTES,
 };
 pub use loader::{
-    AppLaunch, ArchPinnedLaunch, AuditedLaunch, DynamicAppLaunch, InstanceId, LaunchRequest,
-    LoadedApp, LoaderAuditEvent, LoaderAuditSink, LoaderFault, PieOnlyLaunch, QuotaLimitedLaunch,
-    RingLoaderLog, DEFAULT_LOADER_AUDIT_CAP, DEFAULT_MAX_LOADED_APPS,
+    AppLaunch, ArchPinnedLaunch, AuditedLaunch, DynamicAppLaunch, HardenedAppLaunch, InstanceId,
+    LaunchRequest, LoadedApp, LoaderAuditEvent, LoaderAuditSink, LoaderFault, PieOnlyLaunch,
+    QuotaLimitedLaunch, RingLoaderLog, DEFAULT_LOADER_AUDIT_CAP, DEFAULT_MAX_LOADED_APPS,
 };
 pub use policy::{
     AllowAllPolicy, AttestationRequiredPolicy, BoardSecurityPolicy, BoardSecurityProfile,
@@ -52,5 +52,6 @@ pub use policy::{
 };
 pub use source::{
     BundleElfSource, DigestVerifiedSource, ElfSource, FakeElfSource, SizeBoundedSource,
-    SourceFault, DEFAULT_BUNDLE_ELF_PATH, DEFAULT_FAKE_ELF_BYTES, DEFAULT_MAX_SOURCE_APPS,
+    SourceFault, VerifiedElfSource, DEFAULT_BUNDLE_ELF_PATH, DEFAULT_FAKE_ELF_BYTES,
+    DEFAULT_MAX_SOURCE_APPS,
 };

@@ -105,40 +105,90 @@ impl RenderReport {
     }
 }
 
-type FullDesktopPipeline = PowerModalLayer<
-    ShortcutPopupLayer<
-        CommandBarLayer<
-            IntentOverlayLayer<
-                SearchBarLayer<
-                    StatusPillLayer<
-                        RailPeekLayer<
-                            StatusRailLayer<UiTreeLayer<WorkspaceCardsLayer<GradientCanvasLayer>>>,
-                        >,
-                    >,
-                >,
-            >,
-        >,
-    >,
->;
+/// Terminal no-op [`RenderLayer`] allowing individual layer decorators to run as standalone
+/// passes inside a flat [`RenderPass`] slice without deep generic nesting (`R15`).
+#[derive(Clone, Copy, Debug, Default)]
+struct BlankLayer;
 
-/// Facade envelope composing the full Badger OS Classic PC [`RenderLayer`] decorator pipeline.
-#[derive(Clone, Copy, Debug)]
+impl RenderLayer for BlankLayer {
+    fn paint<F: Framebuffer>(
+        &self,
+        _scene: &DesktopScene<'_>,
+        _metrics: &DesktopLayoutMetrics,
+        _fb: &mut F,
+    ) {
+    }
+}
+
+/// Dyn-compatible render pass contract keeping [`DesktopCompositor`] free of deep generic
+/// decorator towers while preserving 100% `#![no_std]`, zero-heap execution.
+trait RenderPass: Sync {
+    fn paint(
+        &self,
+        scene: &DesktopScene<'_>,
+        metrics: &DesktopLayoutMetrics,
+        fb: &mut dyn Framebuffer,
+    );
+}
+
+impl<L: RenderLayer + Sync> RenderPass for L {
+    fn paint(
+        &self,
+        scene: &DesktopScene<'_>,
+        metrics: &DesktopLayoutMetrics,
+        fb: &mut dyn Framebuffer,
+    ) {
+        RenderLayer::paint(self, scene, metrics, &mut &mut *fb);
+    }
+}
+
+static GRADIENT_PASS: GradientCanvasLayer = GradientCanvasLayer::new();
+static CARDS_PASS: WorkspaceCardsLayer<BlankLayer> = WorkspaceCardsLayer::new(BlankLayer);
+static UI_TREE_PASS: UiTreeLayer<BlankLayer> = UiTreeLayer::new(BlankLayer);
+static STATUS_RAIL_PASS: StatusRailLayer<BlankLayer> = StatusRailLayer::new(BlankLayer);
+static RAIL_PEEK_PASS: RailPeekLayer<BlankLayer> = RailPeekLayer::new(BlankLayer);
+static STATUS_PILL_PASS: StatusPillLayer<BlankLayer> = StatusPillLayer::new(BlankLayer);
+static SEARCH_BAR_PASS: SearchBarLayer<BlankLayer> = SearchBarLayer::new(BlankLayer);
+static INTENT_OVERLAY_PASS: IntentOverlayLayer<BlankLayer> = IntentOverlayLayer::new(BlankLayer);
+static COMMAND_BAR_PASS: CommandBarLayer<BlankLayer> = CommandBarLayer::new(BlankLayer);
+static SHORTCUT_POPUP_PASS: ShortcutPopupLayer<BlankLayer> = ShortcutPopupLayer::new(BlankLayer);
+static POWER_MODAL_PASS: PowerModalLayer<BlankLayer> = PowerModalLayer::new(BlankLayer);
+
+static FULL_DESKTOP_PASSES: [&'static dyn RenderPass; 11] = [
+    &GRADIENT_PASS,
+    &CARDS_PASS,
+    &UI_TREE_PASS,
+    &STATUS_RAIL_PASS,
+    &RAIL_PEEK_PASS,
+    &STATUS_PILL_PASS,
+    &SEARCH_BAR_PASS,
+    &INTENT_OVERLAY_PASS,
+    &COMMAND_BAR_PASS,
+    &SHORTCUT_POPUP_PASS,
+    &POWER_MODAL_PASS,
+];
+
+/// Facade envelope composing the full Badger OS Classic PC [`RenderLayer`] pipeline over a flat
+/// `#![no_std]` slice of [`RenderPass`] trait objects (depth 1, zero heap).
+#[derive(Clone, Copy)]
 pub struct DesktopCompositor {
-    pipeline: FullDesktopPipeline,
+    passes: &'static [&'static dyn RenderPass],
+}
+
+impl core::fmt::Debug for DesktopCompositor {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DesktopCompositor")
+            .field("passes", &self.passes.len())
+            .finish()
+    }
 }
 
 impl DesktopCompositor {
-    /// Primary code-free constructor assembling the complete decorator stack.
+    /// Primary code-free constructor binding the ordered desktop pass pipeline.
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            pipeline: PowerModalLayer::new(ShortcutPopupLayer::new(CommandBarLayer::new(
-                IntentOverlayLayer::new(SearchBarLayer::new(StatusPillLayer::new(
-                    RailPeekLayer::new(StatusRailLayer::new(UiTreeLayer::new(
-                        WorkspaceCardsLayer::new(GradientCanvasLayer::new()),
-                    ))),
-                ))),
-            ))),
+            passes: &FULL_DESKTOP_PASSES,
         }
     }
 
@@ -147,7 +197,9 @@ impl DesktopCompositor {
     pub fn render<F: Framebuffer>(&self, scene: &DesktopScene<'_>, fb: &mut F) -> RenderReport {
         let metrics = DesktopLayoutMetrics::compute(fb.width(), fb.height(), scene.workspace());
         let mut tracked = DirtyTrackedFramebuffer::new(fb);
-        self.pipeline.paint(scene, &metrics, &mut tracked);
+        for pass in self.passes {
+            pass.paint(scene, &metrics, &mut tracked);
+        }
         RenderReport::new(metrics, tracked.dirty_rect(), tracked.pixels_written())
     }
 }

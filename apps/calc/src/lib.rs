@@ -27,7 +27,7 @@ pub use eval::{
     ParsedEvaluator, RingCalcLog, DEFAULT_CALC_LOG_CAP, MAX_PAREN_DEPTH,
 };
 pub use expr::{CalcFault, Expression, MAX_EXPR_BYTES};
-pub use inline::{CalcInlineAnswer, ValidExpression};
+pub use inline::{BudgetedCalcAnswer, CalcInlineAnswer, ValidExpression};
 pub use ui::{
     CalcAction, CalcSession, CalculatorUi, RecentHistoryUi, ACTION_BACKSPACE, ACTION_CHAR_BASE,
     ACTION_CLEAR, ACTION_COMMIT,
@@ -36,9 +36,8 @@ pub use ui::{
 #[cfg(test)]
 mod tests {
     use badger_compositor::{
-        BoundedUiTree, CapabilityGatedUiTree, FrozenUiTree, HeadedUiTree, Rect,
-        ResponsiveSplitLayout, SurfaceGrant, TextScale, UiGeometry, UiLayout, UiLimits, UiNode,
-        UiText, UiTreeSource,
+        HeadedUiTree, Rect, ResponsiveSplitLayout, TextScale, UiGeometry, UiLayout, UiNode, UiText,
+        UiTreeSource, ValidatedUiTree,
     };
 
     use super::*;
@@ -119,15 +118,10 @@ mod tests {
     fn calculator_ui_passes_compositor_stack_for_valid_and_invalid_expressions() {
         let title = UiText::parse("Calculator").unwrap();
 
-        let ok_tree = CapabilityGatedUiTree::new(
-            BoundedUiTree::new(
-                FrozenUiTree::new(HeadedUiTree::new(CalculatorUi::parsed("42 * 13"), title)),
-                UiLimits::compositor_default(),
-            ),
-            SurfaceGrant::DeclarativeOnly,
-        )
-        .ui_tree()
-        .unwrap();
+        let ok_tree =
+            ValidatedUiTree::declarative(HeadedUiTree::new(CalculatorUi::parsed("42 * 13"), title))
+                .ui_tree()
+                .unwrap();
         assert_eq!(
             ok_tree.get(0).unwrap().node(),
             UiNode::heading("Calculator").unwrap()
@@ -146,15 +140,10 @@ mod tests {
         );
         assert_eq!(ok_tree.media_count(), 0);
 
-        let err_tree = CapabilityGatedUiTree::new(
-            BoundedUiTree::new(
-                FrozenUiTree::new(HeadedUiTree::new(CalculatorUi::parsed("1 / 0"), title)),
-                UiLimits::compositor_default(),
-            ),
-            SurfaceGrant::DeclarativeOnly,
-        )
-        .ui_tree()
-        .unwrap();
+        let err_tree =
+            ValidatedUiTree::declarative(HeadedUiTree::new(CalculatorUi::parsed("1 / 0"), title))
+                .ui_tree()
+                .unwrap();
         assert_eq!(
             err_tree.get(2).unwrap().node(),
             UiNode::text("Division by zero").unwrap()
@@ -173,12 +162,7 @@ mod tests {
         assert!(session.apply_action(CalcAction::char_id(b'8')));
         assert_eq!(session.commit(), Ok(Decimal::from_i64(256)));
 
-        let tree = CapabilityGatedUiTree::new(
-            BoundedUiTree::new(FrozenUiTree::new(session), UiLimits::compositor_default()),
-            SurfaceGrant::DeclarativeOnly,
-        )
-        .ui_tree()
-        .unwrap();
+        let tree = ValidatedUiTree::declarative(session).ui_tree().unwrap();
 
         let recent_idx = tree
             .elements()
@@ -256,10 +240,7 @@ mod tests {
             InlineAnswerLookup, IntentKind, IntentLookup, Intents, ResolvedAction,
         };
 
-        let lookup = InlineAnswerLookup::new(
-            Intents::new(),
-            CalcInlineAnswer::new(BudgetedEvaluator::new(ParsedEvaluator::new(), 64)),
-        );
+        let lookup = InlineAnswerLookup::new(Intents::new(), BudgetedCalcAnswer::new(64));
 
         let expr = lookup.resolve("42 * 13");
         let top = expr.top().expect("inline answer");

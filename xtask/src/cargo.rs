@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use badger_x86_64::{BootableUefiDisk, EspImageFault, EspImageSource, SECTOR_BYTES};
 
 use crate::policy::WorkspacePolicyAudit;
-use crate::task::{AnnouncedTask, DynamicProcess, Sequence, StaticProcess, Task, TimedTask};
+use crate::task::{AnnouncedTask, DynamicProcess, StaticProcess, Task, TaskPipeline, TimedTask};
 
 /// Polymorphic Cargo artifact profile contract replacing boolean/enum flag branching.
 pub trait ArtifactProfile {
@@ -274,229 +274,190 @@ impl Task for FormatAudit<'_> {
 /// Envelope enforcing zero Clippy warnings (`-D warnings`) across host and bare-metal targets
 /// (`aarch64-unknown-none` desktop + headless profiles, and `riscv64gc-unknown-none-elf`).
 pub struct ClippyAudit<'a> {
-    inner: Sequence<
-        StaticProcess<'a>,
-        Sequence<StaticProcess<'a>, Sequence<StaticProcess<'a>, StaticProcess<'a>>>,
-    >,
+    workspace: &'a Path,
 }
 
 impl<'a> ClippyAudit<'a> {
-    const fn from_inner(
-        inner: Sequence<
-            StaticProcess<'a>,
-            Sequence<StaticProcess<'a>, Sequence<StaticProcess<'a>, StaticProcess<'a>>>,
-        >,
-    ) -> Self {
-        Self { inner }
-    }
-
-    /// Secondary constructor auditing host workspace crates, `adapter-aarch64` (both
-    /// `profile-desktop` and `profile-headless`), and `adapter-riscv64`.
+    /// Code-free primary constructor binding `workspace`.
     pub const fn new(workspace: &'a Path) -> Self {
-        Self::from_inner(Sequence::new(
-            StaticProcess::new(
-                workspace,
-                "cargo",
-                &[
-                    "clippy",
-                    "--workspace",
-                    "--exclude",
-                    "adapter-aarch64",
-                    "--exclude",
-                    "adapter-riscv64",
-                    "--exclude",
-                    "adapter-x86_64",
-                    "--exclude",
-                    "boot-uefi-x86_64",
-                    "--exclude",
-                    "badger-app-demo-calc",
-                    "--exclude",
-                    "badger-app-demo-echo",
-                    "--exclude",
-                    "badger-app-ipc-client",
-                    "--exclude",
-                    "badger-app-ipc-server",
-                    "--exclude",
-                    "badger-driver-pl011",
-                    "--exclude",
-                    "badger-driver-rpi-sd",
-                    "--exclude",
-                    "badger-driver-virtio-blk",
-                    "--exclude",
-                    "badger-driver-virtio-net",
-                    "--all-targets",
-                    "--",
-                    "-D",
-                    "warnings",
-                ],
-            ),
-            Sequence::new(
-                StaticProcess::new(
-                    workspace,
-                    "cargo",
-                    &[
-                        "clippy",
-                        "--package",
-                        "adapter-aarch64",
-                        "--no-default-features",
-                        "--features",
-                        "profile-desktop",
-                        "--target",
-                        "aarch64-unknown-none",
-                        "--",
-                        "-D",
-                        "warnings",
-                    ],
-                ),
-                Sequence::new(
-                    StaticProcess::new(
-                        workspace,
-                        "cargo",
-                        &[
-                            "clippy",
-                            "--package",
-                            "adapter-aarch64",
-                            "--no-default-features",
-                            "--features",
-                            "profile-headless",
-                            "--package",
-                            "badger-abi",
-                            "--package",
-                            "badger-dma",
-                            "--package",
-                            "badger-app-demo-calc",
-                            "--package",
-                            "badger-app-demo-echo",
-                            "--package",
-                            "badger-app-ipc-client",
-                            "--package",
-                            "badger-app-ipc-server",
-                            "--package",
-                            "badger-shell",
-                            "--package",
-                            "badger-driver-pl011",
-                            "--package",
-                            "badger-rpi",
-                            "--package",
-                            "badger-driver-rpi-sd",
-                            "--package",
-                            "badger-virtio",
-                            "--package",
-                            "badger-driver-virtio-blk",
-                            "--package",
-                            "badger-driver-virtio-net",
-                            "--package",
-                            "badger-store",
-                            "--package",
-                            "badger-storage",
-                            "--package",
-                            "badger-privacy",
-                            "--package",
-                            "badger-loader",
-                            "--target",
-                            "aarch64-unknown-none",
-                            "--",
-                            "-D",
-                            "warnings",
-                        ],
-                    ),
-                    StaticProcess::new(
-                        workspace,
-                        "cargo",
-                        &[
-                            "clippy",
-                            "--package",
-                            "adapter-riscv64",
-                            "--package",
-                            "badger-riscv64",
-                            "--package",
-                            "badger-core",
-                            "--package",
-                            "badger-abi",
-                            "--package",
-                            "badger-dma",
-                            "--package",
-                            "badger-app-demo-calc",
-                            "--package",
-                            "badger-app-demo-echo",
-                            "--package",
-                            "badger-app-ipc-client",
-                            "--package",
-                            "badger-app-ipc-server",
-                            "--package",
-                            "badger-virtio",
-                            "--package",
-                            "badger-driver-virtio-blk",
-                            "--package",
-                            "badger-driver-virtio-net",
-                            "--target",
-                            "riscv64gc-unknown-none-elf",
-                            "--",
-                            "-D",
-                            "warnings",
-                        ],
-                    ),
-                ),
-            ),
-        ))
+        Self { workspace }
     }
 }
 
 impl Task for ClippyAudit<'_> {
     fn perform(&self) -> Result<(), String> {
-        self.inner.perform()
+        let host = StaticProcess::new(
+            self.workspace,
+            "cargo",
+            &[
+                "clippy",
+                "--workspace",
+                "--exclude",
+                "adapter-aarch64",
+                "--exclude",
+                "adapter-riscv64",
+                "--exclude",
+                "adapter-x86_64",
+                "--exclude",
+                "boot-uefi-x86_64",
+                "--exclude",
+                "badger-app-demo-calc",
+                "--exclude",
+                "badger-app-demo-echo",
+                "--exclude",
+                "badger-app-ipc-client",
+                "--exclude",
+                "badger-app-ipc-server",
+                "--exclude",
+                "badger-driver-pl011",
+                "--exclude",
+                "badger-driver-rpi-sd",
+                "--exclude",
+                "badger-driver-virtio-blk",
+                "--exclude",
+                "badger-driver-virtio-net",
+                "--all-targets",
+                "--",
+                "-D",
+                "warnings",
+            ],
+        );
+        let aarch64_desktop = StaticProcess::new(
+            self.workspace,
+            "cargo",
+            &[
+                "clippy",
+                "--package",
+                "adapter-aarch64",
+                "--no-default-features",
+                "--features",
+                "profile-desktop",
+                "--target",
+                "aarch64-unknown-none",
+                "--",
+                "-D",
+                "warnings",
+            ],
+        );
+        let aarch64_headless = StaticProcess::new(
+            self.workspace,
+            "cargo",
+            &[
+                "clippy",
+                "--package",
+                "adapter-aarch64",
+                "--no-default-features",
+                "--features",
+                "profile-headless",
+                "--package",
+                "badger-abi",
+                "--package",
+                "badger-dma",
+                "--package",
+                "badger-app-demo-calc",
+                "--package",
+                "badger-app-demo-echo",
+                "--package",
+                "badger-app-ipc-client",
+                "--package",
+                "badger-app-ipc-server",
+                "--package",
+                "badger-shell",
+                "--package",
+                "badger-driver-pl011",
+                "--package",
+                "badger-rpi",
+                "--package",
+                "badger-driver-rpi-sd",
+                "--package",
+                "badger-virtio",
+                "--package",
+                "badger-driver-virtio-blk",
+                "--package",
+                "badger-driver-virtio-net",
+                "--package",
+                "badger-store",
+                "--package",
+                "badger-storage",
+                "--package",
+                "badger-privacy",
+                "--package",
+                "badger-loader",
+                "--target",
+                "aarch64-unknown-none",
+                "--",
+                "-D",
+                "warnings",
+            ],
+        );
+        let riscv64 = StaticProcess::new(
+            self.workspace,
+            "cargo",
+            &[
+                "clippy",
+                "--package",
+                "adapter-riscv64",
+                "--package",
+                "badger-riscv64",
+                "--package",
+                "badger-core",
+                "--package",
+                "badger-abi",
+                "--package",
+                "badger-dma",
+                "--package",
+                "badger-app-demo-calc",
+                "--package",
+                "badger-app-demo-echo",
+                "--package",
+                "badger-app-ipc-client",
+                "--package",
+                "badger-app-ipc-server",
+                "--package",
+                "badger-virtio",
+                "--package",
+                "badger-driver-virtio-blk",
+                "--package",
+                "badger-driver-virtio-net",
+                "--target",
+                "riscv64gc-unknown-none-elf",
+                "--",
+                "-D",
+                "warnings",
+            ],
+        );
+        TaskPipeline::new(&[&host, &aarch64_desktop, &aarch64_headless, &riscv64]).perform()
     }
 }
 
 /// Envelope guarding code style, static analysis, and build verification policies
 /// (`FormatAudit` + `ClippyAudit` + `WorkspacePolicyAudit`).
 pub struct QualityGate<'a> {
-    inner: Sequence<
-        AnnouncedTask<'static, FormatAudit<'a>>,
-        Sequence<
-            AnnouncedTask<'static, ClippyAudit<'a>>,
-            AnnouncedTask<'static, WorkspacePolicyAudit<'a>>,
-        >,
-    >,
+    workspace: &'a Path,
 }
 
 impl<'a> QualityGate<'a> {
-    const fn from_inner(
-        inner: Sequence<
-            AnnouncedTask<'static, FormatAudit<'a>>,
-            Sequence<
-                AnnouncedTask<'static, ClippyAudit<'a>>,
-                AnnouncedTask<'static, WorkspacePolicyAudit<'a>>,
-            >,
-        >,
-    ) -> Self {
-        Self { inner }
-    }
-
-    /// Secondary constructor combining formatting, Clippy lints, and build policy verification.
+    /// Code-free primary constructor binding `workspace`.
     pub const fn new(workspace: &'a Path) -> Self {
-        Self::from_inner(Sequence::new(
-            AnnouncedTask::new(
-                "Checking formatting (cargo fmt --check)",
-                FormatAudit::new(workspace),
-            ),
-            Sequence::new(
-                AnnouncedTask::new(
-                    "Auditing lints (cargo clippy -D warnings)",
-                    ClippyAudit::new(workspace),
-                ),
-                AnnouncedTask::new(
-                    "Verifying build security policies (forbid(unsafe_code) & badger-dma)",
-                    WorkspacePolicyAudit::new(workspace),
-                ),
-            ),
-        ))
+        Self { workspace }
     }
 }
 
 impl Task for QualityGate<'_> {
     fn perform(&self) -> Result<(), String> {
-        self.inner.perform()
+        let fmt = AnnouncedTask::new(
+            "Checking formatting (cargo fmt --check)",
+            FormatAudit::new(self.workspace),
+        );
+        let clippy = AnnouncedTask::new(
+            "Auditing lints (cargo clippy -D warnings)",
+            ClippyAudit::new(self.workspace),
+        );
+        let policy = AnnouncedTask::new(
+            "Verifying build security policies (forbid(unsafe_code) & badger-dma)",
+            WorkspacePolicyAudit::new(self.workspace),
+        );
+        TaskPipeline::new(&[&fmt, &clippy, &policy]).perform()
     }
 }
 
@@ -955,6 +916,41 @@ impl<S: Bootx64PayloadSource> Bootx64PayloadSource for FilePreferredPayload<S> {
     }
 }
 
+impl<S: Bootx64PayloadSource + ?Sized> Bootx64PayloadSource for &S {
+    fn load_bytes(&self) -> Vec<u8> {
+        (**self).load_bytes()
+    }
+}
+
+/// [`Bootx64PayloadSource`] returning the first non-empty file from `candidates` or falling back
+/// to `fallback` without nested `FilePreferredPayload<FilePreferredPayload<...>>` chains (`R15`).
+struct FirstExistingPayload<'a, F> {
+    candidates: &'a [PathBuf],
+    fallback: F,
+}
+
+impl<'a, F> FirstExistingPayload<'a, F> {
+    const fn new(candidates: &'a [PathBuf], fallback: F) -> Self {
+        Self {
+            candidates,
+            fallback,
+        }
+    }
+}
+
+impl<F: Bootx64PayloadSource> Bootx64PayloadSource for FirstExistingPayload<'_, F> {
+    fn load_bytes(&self) -> Vec<u8> {
+        for path in self.candidates {
+            if let Ok(bytes) = fs::read(path) {
+                if !bytes.is_empty() {
+                    return bytes;
+                }
+            }
+        }
+        self.fallback.load_bytes()
+    }
+}
+
 /// Encapsulated UEFI `BOOTX64.EFI` payload loader & disk image emitter shared by
 /// [`UefiEspImageTask`] and [`VirtualBoxImageTask`].
 struct UefiDiskImage<'a, P> {
@@ -970,17 +966,13 @@ impl<'a, P> UefiDiskImage<'a, P> {
 
 impl<P: ArtifactProfile> UefiDiskImage<'_, P> {
     fn load_bootx64_payload(&self) -> Vec<u8> {
-        let uefi_stub_path =
+        let candidates = [
             self.profile
-                .binary_path(self.workspace, "x86_64-unknown-uefi", "bootx64.efi");
-        let kernel_path =
+                .binary_path(self.workspace, "x86_64-unknown-uefi", "bootx64.efi"),
             self.profile
-                .binary_path(self.workspace, "x86_64-unknown-none", "adapter-x86_64");
-        FilePreferredPayload::new(
-            uefi_stub_path,
-            FilePreferredPayload::new(kernel_path, FallbackPeStubPayload::new()),
-        )
-        .load_bytes()
+                .binary_path(self.workspace, "x86_64-unknown-none", "adapter-x86_64"),
+        ];
+        FirstExistingPayload::new(&candidates, FallbackPeStubPayload::new()).load_bytes()
     }
 
     fn emit<S: EspImageSource>(
@@ -1158,138 +1150,129 @@ impl<P: ArtifactProfile + Copy> Task for VirtualBoxImageTask<'_, P> {
 
 /// Envelope type-checking host crates, `adapter-aarch64`, and `adapter-riscv64`.
 pub struct WorkspaceCheck<'a> {
-    inner: Sequence<StaticProcess<'a>, Sequence<StaticProcess<'a>, StaticProcess<'a>>>,
+    workspace: &'a Path,
 }
 
 impl<'a> WorkspaceCheck<'a> {
-    const fn from_inner(
-        inner: Sequence<StaticProcess<'a>, Sequence<StaticProcess<'a>, StaticProcess<'a>>>,
-    ) -> Self {
-        Self { inner }
-    }
-
-    /// Secondary constructor checking all host crates plus `adapter-aarch64` and `adapter-riscv64`.
+    /// Code-free primary constructor binding `workspace`.
     pub const fn new(workspace: &'a Path) -> Self {
-        Self::from_inner(Sequence::new(
-            StaticProcess::new(
-                workspace,
-                "cargo",
-                &[
-                    "check",
-                    "--workspace",
-                    "--exclude",
-                    "adapter-aarch64",
-                    "--exclude",
-                    "adapter-riscv64",
-                    "--exclude",
-                    "adapter-x86_64",
-                    "--exclude",
-                    "boot-uefi-x86_64",
-                    "--exclude",
-                    "badger-app-demo-calc",
-                    "--exclude",
-                    "badger-app-demo-echo",
-                    "--exclude",
-                    "badger-app-ipc-client",
-                    "--exclude",
-                    "badger-app-ipc-server",
-                    "--exclude",
-                    "badger-driver-pl011",
-                    "--exclude",
-                    "badger-driver-rpi-sd",
-                    "--exclude",
-                    "badger-driver-virtio-blk",
-                    "--exclude",
-                    "badger-driver-virtio-net",
-                ],
-            ),
-            Sequence::new(
-                StaticProcess::new(
-                    workspace,
-                    "cargo",
-                    &[
-                        "check",
-                        "--package",
-                        "adapter-aarch64",
-                        "--package",
-                        "badger-abi",
-                        "--package",
-                        "badger-dma",
-                        "--package",
-                        "badger-app-demo-calc",
-                        "--package",
-                        "badger-app-demo-echo",
-                        "--package",
-                        "badger-app-ipc-client",
-                        "--package",
-                        "badger-app-ipc-server",
-                        "--package",
-                        "badger-shell",
-                        "--package",
-                        "badger-driver-pl011",
-                        "--package",
-                        "badger-rpi",
-                        "--package",
-                        "badger-driver-rpi-sd",
-                        "--package",
-                        "badger-virtio",
-                        "--package",
-                        "badger-driver-virtio-blk",
-                        "--package",
-                        "badger-driver-virtio-net",
-                        "--package",
-                        "badger-store",
-                        "--package",
-                        "badger-storage",
-                        "--package",
-                        "badger-privacy",
-                        "--package",
-                        "badger-loader",
-                        "--target",
-                        "aarch64-unknown-none",
-                    ],
-                ),
-                StaticProcess::new(
-                    workspace,
-                    "cargo",
-                    &[
-                        "check",
-                        "--package",
-                        "adapter-riscv64",
-                        "--package",
-                        "badger-riscv64",
-                        "--package",
-                        "badger-core",
-                        "--package",
-                        "badger-abi",
-                        "--package",
-                        "badger-dma",
-                        "--package",
-                        "badger-app-demo-calc",
-                        "--package",
-                        "badger-app-demo-echo",
-                        "--package",
-                        "badger-app-ipc-client",
-                        "--package",
-                        "badger-app-ipc-server",
-                        "--package",
-                        "badger-virtio",
-                        "--package",
-                        "badger-driver-virtio-blk",
-                        "--package",
-                        "badger-driver-virtio-net",
-                        "--target",
-                        "riscv64gc-unknown-none-elf",
-                    ],
-                ),
-            ),
-        ))
+        Self { workspace }
     }
 }
 
 impl Task for WorkspaceCheck<'_> {
     fn perform(&self) -> Result<(), String> {
-        self.inner.perform()
+        let host = StaticProcess::new(
+            self.workspace,
+            "cargo",
+            &[
+                "check",
+                "--workspace",
+                "--exclude",
+                "adapter-aarch64",
+                "--exclude",
+                "adapter-riscv64",
+                "--exclude",
+                "adapter-x86_64",
+                "--exclude",
+                "boot-uefi-x86_64",
+                "--exclude",
+                "badger-app-demo-calc",
+                "--exclude",
+                "badger-app-demo-echo",
+                "--exclude",
+                "badger-app-ipc-client",
+                "--exclude",
+                "badger-app-ipc-server",
+                "--exclude",
+                "badger-driver-pl011",
+                "--exclude",
+                "badger-driver-rpi-sd",
+                "--exclude",
+                "badger-driver-virtio-blk",
+                "--exclude",
+                "badger-driver-virtio-net",
+            ],
+        );
+        let aarch64 = StaticProcess::new(
+            self.workspace,
+            "cargo",
+            &[
+                "check",
+                "--package",
+                "adapter-aarch64",
+                "--package",
+                "badger-abi",
+                "--package",
+                "badger-dma",
+                "--package",
+                "badger-app-demo-calc",
+                "--package",
+                "badger-app-demo-echo",
+                "--package",
+                "badger-app-ipc-client",
+                "--package",
+                "badger-app-ipc-server",
+                "--package",
+                "badger-shell",
+                "--package",
+                "badger-driver-pl011",
+                "--package",
+                "badger-rpi",
+                "--package",
+                "badger-driver-rpi-sd",
+                "--package",
+                "badger-virtio",
+                "--package",
+                "badger-driver-virtio-blk",
+                "--package",
+                "badger-driver-virtio-net",
+                "--package",
+                "badger-store",
+                "--package",
+                "badger-storage",
+                "--package",
+                "badger-privacy",
+                "--package",
+                "badger-loader",
+                "--target",
+                "aarch64-unknown-none",
+            ],
+        );
+        let riscv64 = StaticProcess::new(
+            self.workspace,
+            "cargo",
+            &[
+                "check",
+                "--package",
+                "adapter-riscv64",
+                "--package",
+                "badger-riscv64",
+                "--package",
+                "badger-core",
+                "--package",
+                "badger-abi",
+                "--package",
+                "badger-dma",
+                "--package",
+                "badger-app-demo-calc",
+                "--package",
+                "badger-app-demo-echo",
+                "--package",
+                "badger-app-ipc-client",
+                "--package",
+                "badger-app-ipc-server",
+                "--package",
+                "badger-virtio",
+                "--package",
+                "badger-driver-virtio-blk",
+                "--package",
+                "badger-driver-virtio-net",
+                "--target",
+                "riscv64gc-unknown-none-elf",
+            ],
+        );
+        TaskPipeline::new(&[&host, &aarch64, &riscv64]).perform()
     }
 }
 

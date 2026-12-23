@@ -574,12 +574,14 @@ pub struct SafeSv39Mmu<M> {
 }
 
 impl<M> SafeSv39Mmu<M> {
-    /// Composes `WxGuardedMmu` over `AsidScopedMmu` for `max_asid`.
+    const fn from_inner(inner: WxGuardedMmu<AsidScopedMmu<M>>) -> Self {
+        Self { inner }
+    }
+
+    /// Secondary constructor composing `WxGuardedMmu` over `AsidScopedMmu` for `max_asid`.
     #[must_use]
     pub const fn new(origin: M, max_asid: u16) -> Self {
-        Self {
-            inner: WxGuardedMmu::new(AsidScopedMmu::new(origin, max_asid)),
-        }
+        Self::from_inner(WxGuardedMmu::new(AsidScopedMmu::new(origin, max_asid)))
     }
 
     /// Borrows the innermost concrete MMU.
@@ -620,32 +622,40 @@ mod tests {
 
     #[test]
     fn sv39_mmu_maps_translates_activates_and_unmaps_with_decorators() {
-        let raw = Sv39Mmu::<FakeTlbFence, 8, 16>::new(FakeTlbFence::new(), 0x8040_0000);
-        let mut mmu = CountedMmu::new(SafeSv39Mmu::new(raw, 7));
-
+        let mut raw = Sv39Mmu::<FakeTlbFence, 8, 16>::new(FakeTlbFence::new(), 0x8040_0000);
         let domain = DomainId::new(2);
         let page = VirtualPage::from_aligned(0x0040_0000).unwrap();
         let frame = FrameAddress::from_aligned(0x8050_0000).unwrap();
 
-        mmu.map(PageMapping::new(
-            domain,
-            page,
-            frame,
-            PageAccess::ReadExecute,
-        ))
-        .unwrap();
-        mmu.activate(domain).unwrap();
+        let (maps, activations) = {
+            let mut safe = SafeSv39Mmu::new(&mut raw as &mut dyn Mmu, 7);
+            let mut mmu = CountedMmu::new(&mut safe as &mut dyn Mmu);
+            mmu.map(PageMapping::new(
+                domain,
+                page,
+                frame,
+                PageAccess::ReadExecute,
+            ))
+            .unwrap();
+            mmu.activate(domain).unwrap();
+            (mmu.maps(), mmu.activations())
+        };
 
-        let pte = mmu.inner().inner().translate(domain, page).unwrap();
+        let pte = raw.translate(domain, page).unwrap();
         assert_eq!(pte.frame(), Some(frame));
         assert!(!pte.violates_wx());
-        assert_eq!(mmu.maps(), 1);
-        assert_eq!(mmu.activations(), 1);
-        assert_eq!(mmu.inner().inner().fence().last_satp().asid(), 2);
+        assert_eq!(maps, 1);
+        assert_eq!(activations, 1);
+        assert_eq!(raw.fence().last_satp().asid(), 2);
 
-        mmu.unmap(domain, page).unwrap();
-        assert!(mmu.inner().inner().translate(domain, page).is_none());
-        assert_eq!(mmu.unmaps(), 1);
+        let unmaps = {
+            let mut safe = SafeSv39Mmu::new(&mut raw as &mut dyn Mmu, 7);
+            let mut mmu = CountedMmu::new(&mut safe as &mut dyn Mmu);
+            mmu.unmap(domain, page).unwrap();
+            mmu.unmaps()
+        };
+        assert!(raw.translate(domain, page).is_none());
+        assert_eq!(unmaps, 1);
     }
 
     #[test]

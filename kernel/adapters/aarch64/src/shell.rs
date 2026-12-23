@@ -4,17 +4,17 @@
 use badger_abi::{CapSlot, ChannelHandle, FrozenPage};
 use badger_core::{Console, Kernel, LiveKernel, Scribe, TaggedConsole};
 use badger_loader::{
-    ArchPinnedLaunch, AuditedLaunch, DigestVerifiedSource, DynamicAppLaunch, ElfArch,
-    FakeElfSource, FakePageCanvas, PieOnlyLaunch, QuotaLimitedLaunch, RingLoaderLog,
-    SizeBoundedSource, SlidingAslrBias, SyntheticElf,
+    AppLaunch, AuditedLaunch, DynamicAppLaunch, ElfArch, FakeElfSource, FakePageCanvas,
+    HardenedAppLaunch, InstanceId, LaunchRequest, LoadedApp, LoaderFault, RingLoaderLog,
+    SlidingAslrBias, SyntheticElf, VerifiedElfSource,
 };
 use badger_privacy::{
     OperatorConsole, SecureAttentionKey, SessionAuthority, SettingsCatalog, SettingsVault, UserId,
     UserSession,
 };
 use badger_shell::{
-    BannerTerminal, CrLfByteSink, InteractiveShell, LivePromptTerminal, RealmShellEnv,
-    SerialTerminal,
+    BannerTerminal, CrLfByteSink, InlineTerminal, InteractiveShell, LivePromptTerminal,
+    RealmShellEnv, SerialTerminal, Terminal,
 };
 use badger_storage::{AppId, QuotaLimit, RealmId};
 use badger_store::Sha256;
@@ -28,13 +28,52 @@ const UART_SHELL_BANNER: [&str; 3] = [
     "Type 'help' for commands, 'apps' to list bundles, 'run demo-calc', or 'exit' for idle loop.",
 ];
 
-type BareMetalSource = DigestVerifiedSource<SizeBoundedSource<FakeElfSource<2, 1536>>, 2>;
-type BareMetalLoader = AuditedLaunch<
-    QuotaLimitedLaunch<
-        ArchPinnedLaunch<PieOnlyLaunch<DynamicAppLaunch<SlidingAslrBias, FakePageCanvas<4>, 2>>>,
-    >,
-    RingLoaderLog<8>,
->;
+/// Named envelope encapsulating the ASLR-biased dynamic loader canvas (`R15`).
+struct BareMetalDynamicLaunch {
+    inner: DynamicAppLaunch<SlidingAslrBias, FakePageCanvas<4>, 2>,
+}
+
+impl BareMetalDynamicLaunch {
+    const fn from_inner(inner: DynamicAppLaunch<SlidingAslrBias, FakePageCanvas<4>, 2>) -> Self {
+        Self { inner }
+    }
+
+    const fn new(aslr_seed: u64) -> Self {
+        Self::from_inner(DynamicAppLaunch::new(
+            SlidingAslrBias::default_user_window(aslr_seed),
+            FakePageCanvas::new(),
+        ))
+    }
+}
+
+impl AppLaunch for BareMetalDynamicLaunch {
+    fn load(&mut self, request: LaunchRequest, elf_bytes: &[u8]) -> Result<LoadedApp, LoaderFault> {
+        self.inner.load(request, elf_bytes)
+    }
+
+    fn unload(&mut self, instance: InstanceId) -> Result<(), LoaderFault> {
+        self.inner.unload(instance)
+    }
+
+    fn instance(&self, instance: InstanceId) -> Option<LoadedApp> {
+        self.inner.instance(instance)
+    }
+
+    fn list_instances(&self, out: &mut [Option<LoadedApp>]) -> usize {
+        self.inner.list_instances(out)
+    }
+
+    fn active_count(&self) -> usize {
+        self.inner.active_count()
+    }
+
+    fn total_mapped_pages(&self) -> usize {
+        self.inner.total_mapped_pages()
+    }
+}
+
+type BareMetalSource = VerifiedElfSource<FakeElfSource<2, 1536>, 2>;
+type BareMetalLoader = AuditedLaunch<HardenedAppLaunch<BareMetalDynamicLaunch>, RingLoaderLog<8>>;
 
 /// Immutable descriptor of the built-in bare-metal PIE demo bundles (`demo-calc`, `demo-echo`).
 struct DemoBundleCatalog {
@@ -75,7 +114,7 @@ impl DemoBundleCatalog {
             .insert(self.demo_echo, &elf_buf[..echo_len])
             .expect("insert demo-echo");
 
-        let mut verified = DigestVerifiedSource::<_, 2>::new(SizeBoundedSource::new(source, 1536));
+        let mut verified = VerifiedElfSource::<_, 2>::new(source, 1536);
         verified
             .pin(self.demo_calc, calc_digest)
             .expect("pin demo-calc");
@@ -98,20 +137,13 @@ impl Aarch64LoaderStack {
 
     #[inline(never)]
     fn assemble(&self) -> BareMetalLoader {
-        AuditedLaunch::new(
-            QuotaLimitedLaunch::new(
-                ArchPinnedLaunch::new(
-                    PieOnlyLaunch::new(DynamicAppLaunch::<_, _, 2>::new(
-                        SlidingAslrBias::default_user_window(self.aslr_seed),
-                        FakePageCanvas::<4>::new(),
-                    )),
-                    ElfArch::Aarch64,
-                ),
-                2,
-                4,
-            ),
-            RingLoaderLog::<8>::new(),
-        )
+        let hardened = HardenedAppLaunch::new(
+            BareMetalDynamicLaunch::new(self.aslr_seed),
+            ElfArch::Aarch64,
+            2,
+            4,
+        );
+        AuditedLaunch::new(hardened, RingLoaderLog::<8>::new())
     }
 }
 
@@ -165,45 +197,6 @@ impl AliceRealmAccount {
     }
 }
 
-/// Composed bare-metal shell environment binding Alice's session, verified bundles, and loader.
-struct UartRealmEnv {
-    catalog: DemoBundleCatalog,
-    loader: Aarch64LoaderStack,
-    account: AliceRealmAccount,
-}
-
-impl UartRealmEnv {
-    const fn new(
-        catalog: DemoBundleCatalog,
-        loader: Aarch64LoaderStack,
-        account: AliceRealmAccount,
-    ) -> Self {
-        Self {
-            catalog,
-            loader,
-            account,
-        }
-    }
-
-    #[inline(never)]
-    fn open(&self) -> RealmShellEnv<BareMetalSource, BareMetalLoader, 1536> {
-        let settings = SettingsVault::<4>::new(
-            self.account.authority_seed,
-            FrozenPage::new(CapSlot::new(2)),
-        )
-        .snapshot();
-        let mut env = RealmShellEnv::<_, _, 1536>::new(
-            Some(self.account.authenticate()),
-            self.catalog.materialize(),
-            self.loader.assemble(),
-            settings,
-        );
-        let _ = env.register_alias("demo-calc", self.catalog.demo_calc);
-        let _ = env.register_alias("demo-echo", self.catalog.demo_echo);
-        env
-    }
-}
-
 /// [`Kernel`] decorator that boots `origin` completely and returns a [`ShellLive`] handle
 /// attaching an interactive `badger-shell` session to `uart`.
 pub struct ShellKernel<K> {
@@ -253,26 +246,33 @@ impl<L> ShellLive<L> {
 
     #[inline(never)]
     fn run_interactive_session(&self) {
-        let env = UartRealmEnv::new(
-            DemoBundleCatalog::new(
-                AppId::new(100).expect("valid demo-calc app id"),
-                AppId::new(101).expect("valid demo-echo app id"),
-            ),
-            Aarch64LoaderStack::new(0xbad6_e205),
-            AliceRealmAccount::new(RealmId::new(2).expect("valid alice realm id"), 0x8002),
-        )
-        .open();
-
-        let terminal = BannerTerminal::new(
-            LivePromptTerminal::new(
-                SerialTerminal::echoing(
-                    Pl011::new(self.uart),
-                    CrLfByteSink::new(Pl011::new(self.uart)),
-                ),
-                "badger[alice]> ",
-            ),
-            &UART_SHELL_BANNER,
+        let catalog = DemoBundleCatalog::new(
+            AppId::new(100).expect("valid demo-calc app id"),
+            AppId::new(101).expect("valid demo-echo app id"),
         );
+        let account =
+            AliceRealmAccount::new(RealmId::new(2).expect("valid alice realm id"), 0x8002);
+        let mut source = catalog.materialize();
+        let mut loader = Aarch64LoaderStack::new(0xbad6_e205).assemble();
+        let settings =
+            SettingsVault::<4>::new(account.authority_seed, FrozenPage::new(CapSlot::new(2)))
+                .snapshot();
+        let mut env = RealmShellEnv::<_, _, 1536>::new(
+            Some(account.authenticate()),
+            &mut source as &mut dyn badger_loader::ElfSource,
+            &mut loader as &mut dyn AppLaunch,
+            settings,
+        );
+        let _ = env.register_alias("demo-calc", catalog.demo_calc);
+        let _ = env.register_alias("demo-echo", catalog.demo_echo);
+
+        let mut serial = SerialTerminal::echoing(
+            Pl011::new(self.uart),
+            CrLfByteSink::new(Pl011::new(self.uart)),
+        );
+        let mut prompted =
+            LivePromptTerminal::new(&mut serial as &mut dyn InlineTerminal, "badger[alice]> ");
+        let terminal = BannerTerminal::new(&mut prompted as &mut dyn Terminal, &UART_SHELL_BANNER);
 
         let _ = InteractiveShell::new(env, terminal).run_until_exit();
 

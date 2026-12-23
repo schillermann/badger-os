@@ -283,24 +283,28 @@ impl<L: RenderLayer> RenderLayer for CommandBarLayer<L> {
 
         let chrome = scene.chrome();
         let strings = chrome.strings();
-        let hints = PowerModalHints::with_strings(
-            ShortcutPopupHints::with_strings(
-                SearchOpenHints::with_strings(
-                    AppScopedHints::new(
-                        NavFocusHints::with_strings(chrome.nav_focus(), strings),
-                        chrome.nav_focus(),
-                        chrome.app_hints(),
-                    ),
-                    scene.intent().visibility(),
-                    strings,
-                ),
-                chrome.shortcut_popup(),
-                strings,
-            ),
+        let nav_hints = NavFocusHints::with_strings(chrome.nav_focus(), strings);
+        let app_hints = AppScopedHints::new(
+            &nav_hints as &dyn CommandHints,
+            chrome.nav_focus(),
+            chrome.app_hints(),
+        );
+        let search_hints = SearchOpenHints::with_strings(
+            &app_hints as &dyn CommandHints,
+            scene.intent().visibility(),
+            strings,
+        );
+        let popup_hints = ShortcutPopupHints::with_strings(
+            &search_hints as &dyn CommandHints,
+            chrome.shortcut_popup(),
+            strings,
+        );
+        let power_hints = PowerModalHints::with_strings(
+            &popup_hints as &dyn CommandHints,
             chrome.power_modal(),
             strings,
         );
-        let content = hints.content();
+        let content = power_hints.content();
 
         let font = theme.chrome_font();
         let mut cursor = BarCursor::new(bar.x().saturating_add(BAR_PAD_X), bar);

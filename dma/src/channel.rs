@@ -834,11 +834,15 @@ mod tests {
     #[test]
     fn safe_capped_coherent_counted_and_traced_dma_decorators_compose() {
         let base = FakeDma::<4>::with_latency(1);
-        let safe = SafeDma::new(base);
-        let capped = CappedDma::new(safe, 2, 3);
-        let coherent = CoherentDma::<_, _, 4>::new(capped, FakeCache::<8>::new());
-        let counted = CountedDma::new(coherent);
-        let mut traced = TracedDma::new(counted, DmaRingTrace::<8>::new());
+        let mut safe = SafeDma::new(base);
+        let mut capped = CappedDma::new(&mut safe as &mut dyn DmaChannel, 2, 3);
+        let mut coherent =
+            CoherentDma::<_, _, 4>::new(&mut capped as &mut dyn DmaChannel, FakeCache::<8>::new());
+        let mut counted = CountedDma::new(&mut coherent as &mut dyn DmaChannel);
+        let mut traced = TracedDma::new(
+            &mut counted as &mut dyn DmaChannel,
+            DmaRingTrace::<8>::new(),
+        );
 
         // Misaligned bus address rejected by ValidatedDma inside SafeDma:
         assert_eq!(
@@ -862,11 +866,12 @@ mod tests {
             })
         );
 
-        let (counted, trace) = traced.into_parts();
-        assert_eq!(counted.stats().submitted(), 1);
-        assert_eq!(counted.stats().completed(), 1);
-        assert_eq!(counted.stats().rejected(), 1);
-        assert_eq!(counted.stats().bytes_transferred(), 128);
+        let (_, trace) = traced.into_parts();
+        let stats = counted.stats();
+        assert_eq!(stats.submitted(), 1);
+        assert_eq!(stats.completed(), 1);
+        assert_eq!(stats.rejected(), 1);
+        assert_eq!(stats.bytes_transferred(), 128);
         assert_eq!(trace.len(), 3);
         assert_eq!(
             trace.get(0),
@@ -890,7 +895,7 @@ mod tests {
             })
         );
 
-        let (capped, cache) = counted.into_inner().into_parts();
+        let (_, cache) = coherent.into_parts();
         assert_eq!(cache.len(), 2);
         assert_eq!(
             cache.get(0),

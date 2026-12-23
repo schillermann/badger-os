@@ -2994,8 +2994,12 @@ mod tests {
 
         // 3. Gesture-Only Compositor Clipboard with same-realm & single-consume decorators
         let mut input = CompositorInput::new(0x9001);
+        let mut gesture_clip = GestureClipboard::new(0x9001);
+        let mut same_realm =
+            SameRealmClipboard::new(&mut gesture_clip as &mut dyn ClipboardChannel);
+        let mut single = SingleConsumeClipboard::new(&mut same_realm as &mut dyn ClipboardChannel);
         let mut clipboard = AuditedClipboard::new(
-            SingleConsumeClipboard::new(SameRealmClipboard::new(GestureClipboard::new(0x9001))),
+            &mut single as &mut dyn ClipboardChannel,
             RingAuditLog::<16>::new(),
         );
         let win_a1 = WindowId::new(1).unwrap();
@@ -3086,9 +3090,8 @@ mod tests {
     fn dynamic_elf_loader_and_interactive_shell_end_to_end_from_storage_bundles() {
         use badger_abi::{CapSlot, ChannelHandle, FrozenPage};
         use badger_loader::{
-            AppLaunch, ArchPinnedLaunch, AuditedLaunch, BundleElfSource, DigestVerifiedSource,
-            DynamicAppLaunch, ElfArch, FakePageCanvas, LoaderAuditEvent, PagePerm, PieOnlyLaunch,
-            QuotaLimitedLaunch, RingLoaderLog, SizeBoundedSource, SlidingAslrBias, SyntheticElf,
+            AppLaunch, AuditedLaunch, BundleElfSource, DynamicAppLaunch, ElfArch, FakePageCanvas,
+            LoaderAuditEvent, PagePerm, RingLoaderLog, SlidingAslrBias, SyntheticElf,
             DEFAULT_BUNDLE_ELF_PATH,
         };
         use badger_privacy::{
@@ -3171,108 +3174,123 @@ mod tests {
         bundle_source
             .register_bundle(echo_rec.bundle_cap())
             .unwrap();
-        let bounded = SizeBoundedSource::new(bundle_source, 2048);
-        let mut verified_source = DigestVerifiedSource::<_, 4>::new(bounded);
+        let mut verified_source =
+            badger_loader::VerifiedElfSource::<_, 4>::new(bundle_source, 2048);
         verified_source.pin(demo_calc, calc_digest).unwrap();
         verified_source.pin(demo_echo, echo_digest).unwrap();
 
-        // 3. Stack DynamicAppLaunch -> PieOnlyLaunch -> ArchPinnedLaunch -> QuotaLimitedLaunch -> AuditedLaunch
-        let core_loader = DynamicAppLaunch::<_, _, 4>::new(
+        // 3. Compose DynamicAppLaunch -> HardenedAppLaunch -> AuditedLaunch via &mut dyn AppLaunch
+        let mut core_loader = DynamicAppLaunch::<_, _, 4>::new(
             SlidingAslrBias::default_user_window(0xbad6_e205),
             FakePageCanvas::<8>::new(),
         );
-        let loader = AuditedLaunch::new(
-            QuotaLimitedLaunch::new(
-                ArchPinnedLaunch::new(PieOnlyLaunch::new(core_loader), ElfArch::Aarch64),
+        let bias2 = {
+            let mut hardened = badger_loader::HardenedAppLaunch::new(
+                &mut core_loader as &mut dyn badger_loader::AppLaunch,
+                ElfArch::Aarch64,
                 4,
                 8,
-            ),
-            RingLoaderLog::<16>::new(),
-        );
+            );
+            let loader = AuditedLaunch::new(
+                &mut hardened as &mut dyn badger_loader::AppLaunch,
+                RingLoaderLog::<16>::new(),
+            );
 
-        // 4. Authenticate unprivileged Alice session via Trusted Path OperatorConsole
-        let owner_user = UserId::new(1).unwrap();
-        let owner_realm = RealmId::new(1).unwrap();
-        let alice_user = UserId::new(2).unwrap();
-        let mut op = OperatorConsole::<4, 4>::bootstrap(
-            0x8002,
-            owner_user,
-            owner_realm,
-            b"owner-pass",
-            QuotaLimit::new(16384, 32),
-        )
-        .unwrap();
-        let mut sak = SecureAttentionKey::new(0x8002);
-        let admin = op
-            .enter_operator_console(sak.press(), b"owner-pass")
-            .unwrap();
-        op.create_user(
-            &admin,
-            alice_user,
-            alice_realm,
-            b"alice-pass",
-            QuotaLimit::new(16384, 32),
-        )
-        .unwrap();
-        op.exit_operator_console(admin).unwrap();
-        let alice_session = op
-            .login_user(
-                alice_user,
-                b"alice-pass",
-                ChannelHandle::new(CapSlot::new(1)),
+            // 4. Authenticate unprivileged Alice session via Trusted Path OperatorConsole
+            let owner_user = UserId::new(1).unwrap();
+            let owner_realm = RealmId::new(1).unwrap();
+            let alice_user = UserId::new(2).unwrap();
+            let mut op = OperatorConsole::<4, 4>::bootstrap(
+                0x8002,
+                owner_user,
+                owner_realm,
+                b"owner-pass",
+                QuotaLimit::new(16384, 32),
             )
             .unwrap();
+            let mut sak = SecureAttentionKey::new(0x8002);
+            let admin = op
+                .enter_operator_console(sak.press(), b"owner-pass")
+                .unwrap();
+            op.create_user(
+                &admin,
+                alice_user,
+                alice_realm,
+                b"alice-pass",
+                QuotaLimit::new(16384, 32),
+            )
+            .unwrap();
+            op.exit_operator_console(admin).unwrap();
+            let alice_session = op
+                .login_user(
+                    alice_user,
+                    b"alice-pass",
+                    ChannelHandle::new(CapSlot::new(1)),
+                )
+                .unwrap();
 
-        let settings = SettingsVault::<4>::new(0x8002, FrozenPage::new(CapSlot::new(2))).snapshot();
-        let mut env = RealmShellEnv::<_, _, 2048>::new(
-            Some(alice_session),
-            verified_source,
-            loader,
-            settings,
-        );
-        assert!(env.register_alias("demo-calc", demo_calc));
-        assert!(env.register_alias("demo-echo", demo_echo));
+            let settings =
+                SettingsVault::<4>::new(0x8002, FrozenPage::new(CapSlot::new(2))).snapshot();
+            let mut env = RealmShellEnv::<_, _, 2048>::new(
+                Some(alice_session),
+                &mut verified_source as &mut dyn badger_loader::ElfSource,
+                loader,
+                settings,
+            );
+            assert!(env.register_alias("demo-calc", demo_calc));
+            assert!(env.register_alias("demo-echo", demo_echo));
 
-        // 5. Run InteractiveShell through PromptedTerminal + TranscriptTerminal
-        let mut mem_term = BufferedTerminal::<32, 128>::new();
-        for line in [
-            "whoami",
-            "apps",
-            "run demo-calc",
-            "run demo-echo",
-            "ps",
-            "sudo kill 1",
-            "kill 1",
-            "ps",
-            "exit",
-        ] {
-            mem_term.push_input(line).unwrap();
-        }
-        let term = TranscriptTerminal::<_, 32, 128>::new(PromptedTerminal::new(
-            mem_term,
-            "badger[alice]> ",
-        ));
+            // 5. Run InteractiveShell through PromptedTerminal + TranscriptTerminal
+            let mut mem_term = BufferedTerminal::<32, 128>::new();
+            for line in [
+                "whoami",
+                "apps",
+                "run demo-calc",
+                "run demo-echo",
+                "ps",
+                "sudo kill 1",
+                "kill 1",
+                "ps",
+                "exit",
+            ] {
+                mem_term.push_input(line).unwrap();
+            }
+            let mut term = TranscriptTerminal::<_, 32, 128>::new(PromptedTerminal::new(
+                mem_term,
+                "badger[alice]> ",
+            ));
 
-        let mut shell = InteractiveShell::new(env, term);
-        let steps = shell.run_until_exit().unwrap();
-        assert_eq!(steps, 9);
-        assert!(shell.env().is_exiting());
+            let mut shell =
+                InteractiveShell::new(env, &mut term as &mut dyn badger_shell::Terminal);
+            let steps = shell.run_until_exit().unwrap();
+            assert_eq!(steps, 9);
+            assert!(shell.env().is_exiting());
 
-        // Verify demo-echo (inst#2) remains mapped with W^X + RELRO frozen and relocated pointer
-        let inst2 = shell
-            .env()
-            .loader()
-            .instance(badger_loader::InstanceId::new(2))
-            .expect("inst#2 active");
-        let bias2 = inst2.image().bias().raw();
-        let canvas = shell
-            .env()
-            .loader()
-            .origin()
-            .origin()
-            .origin()
-            .origin()
-            .canvas();
+            // Verify loader audit trail recorded 2 loads + 1 unload
+            let loader_log = shell.env().loader().sink();
+            assert_eq!(loader_log.len(), 3);
+            assert!(matches!(
+                loader_log.get(0),
+                Some(LoaderAuditEvent::AppLoaded { app, .. }) if app == demo_calc
+            ));
+            assert!(matches!(
+                loader_log.get(1),
+                Some(LoaderAuditEvent::AppLoaded { app, .. }) if app == demo_echo
+            ));
+            assert!(matches!(
+                loader_log.get(2),
+                Some(LoaderAuditEvent::AppUnloaded { .. })
+            ));
+
+            // Verify demo-echo (inst#2) remains mapped with W^X + RELRO frozen and relocated pointer
+            let inst2 = shell
+                .env()
+                .loader()
+                .instance(badger_loader::InstanceId::new(2))
+                .expect("inst#2 active");
+            inst2.image().bias().raw()
+        };
+        let canvas = core_loader.canvas();
         assert_eq!(
             canvas.page_perm(2, bias2 + 0x1000),
             Some(PagePerm::ReadExecute)
@@ -3282,22 +3300,6 @@ mod tests {
             Some(PagePerm::ReadOnly)
         );
         assert_eq!(canvas.read_u64(2, bias2 + 0x2000), Some(bias2 + 0x1200));
-
-        // Verify loader audit trail recorded 2 loads + 1 unload
-        let loader_log = shell.env().loader().sink();
-        assert_eq!(loader_log.len(), 3);
-        assert!(matches!(
-            loader_log.get(0),
-            Some(LoaderAuditEvent::AppLoaded { app, .. }) if app == demo_calc
-        ));
-        assert!(matches!(
-            loader_log.get(1),
-            Some(LoaderAuditEvent::AppLoaded { app, .. }) if app == demo_echo
-        ));
-        assert!(matches!(
-            loader_log.get(2),
-            Some(LoaderAuditEvent::AppUnloaded { .. })
-        ));
     }
 
     #[test]
@@ -3307,9 +3309,9 @@ mod tests {
             DirectBusMap, DmaChannelId, DmaTransferRequest, Dreq, FakeEmmcBus, FakeMailbox,
             FakeMmioBus, FakeSocDma, FirmwareQueries, GpioBank, GpioFault, GpioPin, IommuSupport,
             MailboxFault, PinFunction, PinLevel, PinMask, PinPull, PowerDeviceId, PowerState,
-            PropertyTag, ReadOnlySd, RetriedMailbox, Rp1Gpio, RpiDmaFault, RpiModel, SafeGpio,
-            SafeSd, SafeSocDma, SdBlockDevice, SdFault, SocDma, TagFilteredMailbox, TransferMode,
-            SD_SECTOR_BYTES,
+            PropertyMailbox, PropertyTag, ReadOnlySd, RetriedMailbox, Rp1Gpio, RpiDmaFault,
+            RpiModel, SafeGpio, SafeSd, SafeSocDma, SdBlockDevice, SdFault, SocDma,
+            TagFilteredMailbox, TransferMode, SD_SECTOR_BYTES,
         };
         use badger_store::{
             BlockDevice as StoreBlockDevice, BlockId, DeviceFault, BLOCK_SIZE as STORE_BLOCK_BYTES,
@@ -3396,17 +3398,17 @@ mod tests {
         rp1.write_level(p4, PinLevel::High).unwrap();
 
         // 3. VideoCore Property Mailbox with tag allowlist + retry + telemetry
-        let mbox = CountedMailbox::new(RetriedMailbox::new(
-            TagFilteredMailbox::new(
-                FakeMailbox::new(0x00c0_3114, 0x3b40_0000, 200_000_000, 47_500, 1),
-                [
-                    PropertyTag::GetBoardRevision,
-                    PropertyTag::SetPowerState,
-                    PropertyTag::GetClockRate,
-                ],
-            ),
-            2,
-        ));
+        let mut filtered_mbox = TagFilteredMailbox::new(
+            FakeMailbox::new(0x00c0_3114, 0x3b40_0000, 200_000_000, 47_500, 1),
+            [
+                PropertyTag::GetBoardRevision,
+                PropertyTag::SetPowerState,
+                PropertyTag::GetClockRate,
+            ],
+        );
+        let mut retried_mbox =
+            RetriedMailbox::new(&mut filtered_mbox as &mut dyn PropertyMailbox, 2);
+        let mbox = CountedMailbox::new(&mut retried_mbox as &mut dyn PropertyMailbox);
         let mut fw = FirmwareQueries::new(mbox, 0x0010_0000);
         assert_eq!(fw.board_revision().unwrap(), 0x00c0_3114);
         assert_eq!(
@@ -3484,9 +3486,9 @@ mod tests {
     fn riscv64_adapter_runs_unmodified_badger_core_microkernel_and_matches_badger_abi() {
         use badger_abi::WireFrame;
         use badger_core::{
-            BannerKernel, CapSlot, CapTransfer, DriverAdmissionPolicy, FakeConsole, FakeIrqChip,
-            HardwareSubstrate, IpcVerb, Kernel, KernelEvent, KernelIntent, LiveKernel, Microkernel,
-            SyscallPayload,
+            BannerKernel, CapSlot, CapTransfer, Console, DriverAdmissionPolicy, FakeConsole,
+            FakeIrqChip, HardwareSubstrate, IpcVerb, Kernel, KernelEvent, KernelIntent, LiveKernel,
+            Microkernel, SyscallPayload,
         };
         use badger_riscv64::{
             AuditedPlatform, CanonicalContextBank, CountedConsole, CountedContextBank, CountedMmu,
@@ -3552,18 +3554,22 @@ mod tests {
             })
             .unwrap();
 
-        let mut console = CountedConsole::new(PrefixedConsole::new(
-            "[rv64] ",
-            CrlfConsole::new(FakeConsole::<512>::new()),
-        ));
-        let mut live = BannerKernel::new("Badger OS - RISC-V 64 Test", Microkernel::new(platform))
-            .boot(&mut console);
-        live.step();
-        live.step();
+        let mut raw_console = FakeConsole::<512>::new();
+        let (bytes, lines) = {
+            let mut crlf = CrlfConsole::new(&mut raw_console as &mut dyn Console);
+            let mut prefixed = PrefixedConsole::new("[rv64] ", &mut crlf as &mut dyn Console);
+            let mut console = CountedConsole::new(&mut prefixed as &mut dyn Console);
+            let mut live =
+                BannerKernel::new("Badger OS - RISC-V 64 Test", Microkernel::new(platform))
+                    .boot(&mut console);
+            live.step();
+            live.step();
+            (console.bytes(), console.lines())
+        };
 
-        assert!(console.bytes() > 0);
-        assert!(console.lines() >= 2);
-        let log = console.inner().inner().inner().text().unwrap();
+        assert!(bytes > 0);
+        assert!(lines >= 2);
+        let log = raw_console.text().unwrap();
         assert!(log.contains("Badger OS - RISC-V 64 Test"));
         assert!(log.contains("RV64GC"));
     }
@@ -3572,12 +3578,11 @@ mod tests {
     fn build_and_loader_verification_policies_follow_negotiated_hardware_capabilities() {
         use badger_core::{AsidSupport, HardwareCapabilities, IommuSupport, PacSupport};
         use badger_loader::{
-            AppLaunch, ArchPinnedLaunch, AuditedLaunch, BoardSecurityPolicy, BoardSecurityProfile,
-            BuildAttestation, DmaCrateGuarantee, DriverClass, DynamicAppLaunch, ElfArch, ElfKind,
-            FakePageCanvas, FakeProvenanceSource, IommuPresence, LaunchRequest, LoaderAuditEvent,
-            LoaderFault, PacHardening, PacPresence, PieOnlyLaunch, PolicyGatedLaunch,
-            PolicyViolation, QuotaLimitedLaunch, RingLoaderLog, SlidingAslrBias, SyntheticElf,
-            UnsafeCodeGuarantee,
+            AppLaunch, AuditedLaunch, BoardSecurityPolicy, BoardSecurityProfile, BuildAttestation,
+            DmaCrateGuarantee, DriverClass, DynamicAppLaunch, ElfArch, ElfKind, FakePageCanvas,
+            FakeProvenanceSource, HardenedAppLaunch, IommuPresence, LaunchRequest,
+            LoaderAuditEvent, LoaderFault, PacHardening, PacPresence, PolicyGatedLaunch,
+            PolicyViolation, RingLoaderLog, SlidingAslrBias, SyntheticElf, UnsafeCodeGuarantee,
         };
         use badger_storage::{AppId, RealmId};
         use badger_store::Sha256;
@@ -3642,22 +3647,23 @@ mod tests {
             )
             .expect("register safe nvme");
 
+        let mut dynamic = DynamicAppLaunch::<_, _, 8>::new(
+            SlidingAslrBias::default_user_window(19),
+            FakePageCanvas::<16>::new(),
+        );
+        let mut hardened = HardenedAppLaunch::new(
+            &mut dynamic as &mut dyn badger_loader::AppLaunch,
+            ElfArch::Aarch64,
+            4,
+            16,
+        );
+        let mut gated = PolicyGatedLaunch::new(
+            &mut hardened as &mut dyn badger_loader::AppLaunch,
+            BoardSecurityPolicy::from_profile(map_profile(iommu_less_caps)),
+            provenance,
+        );
         let mut strict_loader = AuditedLaunch::new(
-            QuotaLimitedLaunch::new(
-                PolicyGatedLaunch::new(
-                    PieOnlyLaunch::new(ArchPinnedLaunch::new(
-                        DynamicAppLaunch::<_, _, 8>::new(
-                            SlidingAslrBias::default_user_window(19),
-                            FakePageCanvas::<16>::new(),
-                        ),
-                        ElfArch::Aarch64,
-                    )),
-                    BoardSecurityPolicy::from_profile(map_profile(iommu_less_caps)),
-                    provenance,
-                ),
-                4,
-                16,
-            ),
+            &mut gated as &mut dyn badger_loader::AppLaunch,
             RingLoaderLog::<16>::new(),
         );
 
@@ -3823,10 +3829,10 @@ mod tests {
     fn linux_sim_compositor_renders_declarative_ui_trees_and_rejects_ungranted_media_surface() {
         use badger_abi::TaskStatus;
         use badger_compositor::{
-            AuditedUiTree, BoundedUiTree, CapabilityGatedUiTree, Chrome, Color, DesktopCompositor,
-            DesktopScene, DesktopTheme, FakeMediaSurface, FakeUiTreeSource, FrozenUiPage,
-            IntentOverlay, NavFocus, RingUiLog, SliceFramebuffer, StatusTelemetry, SurfaceGrant,
-            UiAuditEvent, UiFault, UiFrame, UiLimits, UiNode, UiTree, UiTreeSource,
+            AuditedUiTree, Chrome, Color, DesktopCompositor, DesktopScene, DesktopTheme,
+            FakeMediaSurface, FakeUiTreeSource, FrozenUiPage, IntentOverlay, NavFocus, RingUiLog,
+            SliceFramebuffer, StatusTelemetry, SurfaceGrant, UiAuditEvent, UiFault, UiFrame,
+            UiLimits, UiNode, UiTree, UiTreeSource,
         };
         use badger_intent::ProposalList;
         use badger_loader::{IntentManifest, UiSurface};
@@ -3878,24 +3884,22 @@ mod tests {
         let page = FrozenUiPage::freeze(FakeUiTreeSource::new(tree)).unwrap();
 
         let mut log = RingUiLog::<4>::new();
-        let rejected = AuditedUiTree::new(
-            CapabilityGatedUiTree::new(
-                BoundedUiTree::new(page.reader(), UiLimits::compositor_default()),
-                denied_grant,
-            ),
-            &mut log,
-        )
-        .ui_tree();
+        let mut denied_src = badger_compositor::ValidatedUiTree::new(
+            page.reader(),
+            UiLimits::compositor_default(),
+            denied_grant,
+        );
+        let rejected =
+            AuditedUiTree::new(&mut denied_src as &mut dyn UiTreeSource, &mut log).ui_tree();
         assert_eq!(rejected, Err(UiFault::MediaSurfaceDenied { surface_id: 5 }));
-        let accepted = AuditedUiTree::new(
-            CapabilityGatedUiTree::new(
-                BoundedUiTree::new(page.reader(), UiLimits::compositor_default()),
-                media_grant,
-            ),
-            &mut log,
-        )
-        .ui_tree()
-        .expect("granted media tree");
+        let mut media_src = badger_compositor::ValidatedUiTree::new(
+            page.reader(),
+            UiLimits::compositor_default(),
+            media_grant,
+        );
+        let accepted = AuditedUiTree::new(&mut media_src as &mut dyn UiTreeSource, &mut log)
+            .ui_tree()
+            .expect("granted media tree");
         assert_eq!(
             log.get(1),
             Some(UiAuditEvent::Accepted { nodes: 3, media: 1 })
@@ -3974,14 +3978,17 @@ mod tests {
             // 1. ContentVault decorator stack on LogStore: Store -> Cached -> AutoGc -> Audited
             let disk = FakeRamDisk::<64>::new();
             let store = LogStore::<_, 64, 16, 16, 4>::format(disk, 8).unwrap();
-            let vault = AuditedContentVault::new(
-                AutoGcContentVault::new(
-                    CachedTreeVault::<_, 8>::new(StoreContentVault::new(store)),
-                    16,
-                ),
+            let mut store_vault = StoreContentVault::new(store);
+            let mut cached_vault =
+                CachedTreeVault::<_, 8>::new(&mut store_vault as &mut dyn ContentVault);
+            let mut gc_vault =
+                AutoGcContentVault::new(&mut cached_vault as &mut dyn ContentVault, 16);
+            let mut vault = AuditedContentVault::new(
+                &mut gc_vault as &mut dyn ContentVault,
                 RingContentLog::<32>::new(),
             );
-            let mut portal = VaultProjectPortal::create_empty(vault, pid).unwrap();
+            let mut portal =
+                VaultProjectPortal::create_empty(&mut vault as &mut dyn ContentVault, pid).unwrap();
 
             let mut registry = ProjectPortalRegistry::<4>::new();
             let rw_cap = registry
@@ -4119,8 +4126,8 @@ mod tests {
         use badger_intent::{
             AuditedRoute, DispatchFault, DispatchOutcome, DomainIsolatedRoute, FakeIntentRoute,
             FakeSystemAction, FixedStr, FocusDisposition, FocusPreservedRoute, FollowUpState,
-            IntentKind, IntentRequest, Intents, OfflineOnlyRoute, OpenTaskLookup, OpenTaskRef,
-            QuickAction, QuickActionLookup, ResolvedAction, RingDispatchLog,
+            IntentKind, IntentRequest, IntentRoute, Intents, OfflineOnlyRoute, OpenTaskLookup,
+            OpenTaskRef, QuickAction, QuickActionLookup, ResolvedAction, RingDispatchLog,
             StatelessIntentSurface, TargetAppKind,
         };
 
@@ -4129,106 +4136,119 @@ mod tests {
         with_tasks.add_task(OpenTaskRef::new(9, "Budget Q4", false));
         let resolver = QuickActionLookup::new(with_tasks);
 
-        let dispatcher = AuditedRoute::new(
-            DomainIsolatedRoute::<_, 8>::new(OfflineOnlyRoute::new(FocusPreservedRoute::new(
-                FakeIntentRoute::new(),
-                FakeSystemAction::new(),
-            ))),
-            RingDispatchLog::<16>::new(),
-        );
-        let mut surface = StatelessIntentSurface::new(resolver, dispatcher);
+        let mut fake_route = FakeIntentRoute::new();
+        let mut system_action = FakeSystemAction::new();
+        let mut audit_log = RingDispatchLog::<16>::new();
 
         // 1. One-shot quick system action preserves focus without invoking the app dispatcher.
-        let quick = surface.submit("dark mode", 0).unwrap();
-        assert_eq!(quick.focus_disposition(), FocusDisposition::PreserveFocus);
-        assert!(matches!(
-            quick,
-            DispatchOutcome::QuickActionConfirmed {
-                action: QuickAction::ToggleDarkMode,
-                ..
-            }
-        ));
-        assert_eq!(
-            surface
-                .dispatcher()
-                .inner()
-                .inner()
-                .inner()
-                .inner()
-                .dispatched_count(),
-            0
-        );
+        {
+            let mut focus = FocusPreservedRoute::new(
+                &mut fake_route as &mut dyn IntentRoute,
+                &mut system_action,
+            );
+            let mut offline = OfflineOnlyRoute::new(&mut focus as &mut dyn IntentRoute);
+            let mut isolated =
+                DomainIsolatedRoute::<_, 8>::new(&mut offline as &mut dyn IntentRoute);
+            let audited = AuditedRoute::new(&mut isolated as &mut dyn IntentRoute, &mut audit_log);
+            let mut surface = StatelessIntentSurface::new(&resolver, audited);
+
+            let quick = surface.submit("dark mode", 0).unwrap();
+            assert_eq!(quick.focus_disposition(), FocusDisposition::PreserveFocus);
+            assert!(matches!(
+                quick,
+                DispatchOutcome::QuickActionConfirmed {
+                    action: QuickAction::ToggleDarkMode,
+                    ..
+                }
+            ));
+        }
+        assert_eq!(fake_route.dispatched_count(), 0);
 
         // 2. App-opening intent dispatches to its dedicated Calculator target with query payload.
-        let calc = surface.submit("42 * 13", 0).unwrap();
-        assert_eq!(calc.focus_disposition(), FocusDisposition::FocusApp);
-        assert_eq!(
-            calc,
-            DispatchOutcome::AppTaskOpened {
-                task_id: 1,
-                target: TargetAppKind::Calculator,
-                follow_up: FollowUpState::Settled,
-            }
-        );
-        assert_eq!(
-            surface
-                .dispatcher()
-                .inner()
-                .inner()
-                .inner()
-                .inner()
-                .last_query(),
-            "42 * 13"
-        );
+        {
+            let mut focus = FocusPreservedRoute::new(
+                &mut fake_route as &mut dyn IntentRoute,
+                &mut system_action,
+            );
+            let mut offline = OfflineOnlyRoute::new(&mut focus as &mut dyn IntentRoute);
+            let mut isolated =
+                DomainIsolatedRoute::<_, 8>::new(&mut offline as &mut dyn IntentRoute);
+            let audited = AuditedRoute::new(&mut isolated as &mut dyn IntentRoute, &mut audit_log);
+            let mut surface = StatelessIntentSurface::new(&resolver, audited);
 
-        // 3. Settings intent signals follow-up input via FollowUpState::PendingInput.
-        let settings = surface.submit("settings", 0).unwrap();
-        assert_eq!(
-            settings,
-            DispatchOutcome::AppTaskOpened {
-                task_id: 2,
-                target: TargetAppKind::Settings,
-                follow_up: FollowUpState::PendingInput,
-            }
-        );
+            let calc = surface.submit("42 * 13", 0).unwrap();
+            assert_eq!(calc.focus_disposition(), FocusDisposition::FocusApp);
+            assert_eq!(
+                calc,
+                DispatchOutcome::AppTaskOpened {
+                    task_id: 1,
+                    target: TargetAppKind::Calculator,
+                    follow_up: FollowUpState::Settled,
+                }
+            );
+        }
+        assert_eq!(fake_route.last_query(), "42 * 13");
 
-        // 4. Open task switching focuses the existing task directly.
-        let switched = surface.submit("budget", 0).unwrap();
-        assert_eq!(
-            switched,
-            DispatchOutcome::ExistingTaskFocused { task_id: 9 }
-        );
+        {
+            let mut focus = FocusPreservedRoute::new(
+                &mut fake_route as &mut dyn IntentRoute,
+                &mut system_action,
+            );
+            let mut offline = OfflineOnlyRoute::new(&mut focus as &mut dyn IntentRoute);
+            let mut isolated =
+                DomainIsolatedRoute::<_, 8>::new(&mut offline as &mut dyn IntentRoute);
+            let audited = AuditedRoute::new(&mut isolated as &mut dyn IntentRoute, &mut audit_log);
+            let mut surface = StatelessIntentSurface::new(&resolver, audited);
 
-        // 5. OfflineOnlyRoute rejects external WebSearch dispatch.
-        let blocked = surface.submit("Rezept Pfannkuchen", 0).unwrap_err();
-        assert_eq!(blocked, DispatchFault::OfflinePolicyBlocked);
+            // 3. Settings intent signals follow-up input via FollowUpState::PendingInput.
+            let settings = surface.submit("settings", 0).unwrap();
+            assert_eq!(
+                settings,
+                DispatchOutcome::AppTaskOpened {
+                    task_id: 2,
+                    target: TargetAppKind::Settings,
+                    follow_up: FollowUpState::PendingInput,
+                }
+            );
 
-        // 6. DomainIsolatedRoute rejects a catch-all cross-domain app.
-        let app_calc = IntentRequest::new(
-            ResolvedAction::LaunchApp {
-                app_id: 500,
-                intent: IntentKind::CalculatorOpen,
-                label: FixedStr::from_str_truncating("PocketCalc"),
-            },
-            "7 * 8",
-        );
-        assert!(surface.dispatch_request(app_calc).is_ok());
+            // 4. Open task switching focuses the existing task directly.
+            let switched = surface.submit("budget", 0).unwrap();
+            assert_eq!(
+                switched,
+                DispatchOutcome::ExistingTaskFocused { task_id: 9 }
+            );
 
-        let catch_all_attempt = IntentRequest::new(
-            ResolvedAction::LaunchApp {
-                app_id: 500,
-                intent: IntentKind::SystemSettings,
-                label: FixedStr::from_str_truncating("CatchAllOutput"),
-            },
-            "wifi password",
-        );
-        assert_eq!(
-            surface.dispatch_request(catch_all_attempt),
-            Err(DispatchFault::CrossDomainCatchAllForbidden { app_id: 500 })
-        );
+            // 5. OfflineOnlyRoute rejects external WebSearch dispatch.
+            let blocked = surface.submit("Rezept Pfannkuchen", 0).unwrap_err();
+            assert_eq!(blocked, DispatchFault::OfflinePolicyBlocked);
+
+            // 6. DomainIsolatedRoute rejects a catch-all cross-domain app.
+            let app_calc = IntentRequest::new(
+                ResolvedAction::LaunchApp {
+                    app_id: 500,
+                    intent: IntentKind::CalculatorOpen,
+                    label: FixedStr::from_str_truncating("PocketCalc"),
+                },
+                "7 * 8",
+            );
+            assert!(surface.dispatch_request(app_calc).is_ok());
+
+            let catch_all_attempt = IntentRequest::new(
+                ResolvedAction::LaunchApp {
+                    app_id: 500,
+                    intent: IntentKind::SystemSettings,
+                    label: FixedStr::from_str_truncating("CatchAllOutput"),
+                },
+                "wifi password",
+            );
+            assert_eq!(
+                surface.dispatch_request(catch_all_attempt),
+                Err(DispatchFault::CrossDomainCatchAllForbidden { app_id: 500 })
+            );
+        }
 
         // 7. Audit log captured all 7 dispatch attempts.
-        assert_eq!(surface.dispatcher().sink().total(), 7);
+        assert_eq!(audit_log.total(), 7);
     }
 
     #[test]
@@ -4288,9 +4308,11 @@ mod tests {
         let syscall_event = X86TrapVector::Syscall.to_kernel_event(&trap_frame);
         assert!(traps.push(syscall_event));
 
-        let mut platform = AsidCompensatedPlatform::new(AuditedX86Platform::new(
-            IommuEnforcedPlatform::new(X86_64Platform::new(cpu, traps, substrate, iommu)),
-        ));
+        let mut raw_platform = X86_64Platform::new(cpu, traps, substrate, iommu);
+        let mut iommu_platform = IommuEnforcedPlatform::new(&mut raw_platform as &mut dyn Platform);
+        let mut audited_platform =
+            AuditedX86Platform::new(&mut iommu_platform as &mut dyn Platform);
+        let mut platform = AsidCompensatedPlatform::new(&mut audited_platform as &mut dyn Platform);
         assert_eq!(
             platform.capabilities().tlb_discipline(),
             TlbDiscipline::HardwareTagged
@@ -4536,10 +4558,12 @@ mod tests {
             topology.iommu_vendor().expect("DMAR IOMMU vendor"),
         );
         let cpu = X86_64Cpu::from_acpi_topology(FakeX86CpuControl::new(), 12, &topology);
-        let platform =
-            AsidCompensatedPlatform::new(AuditedX86Platform::new(IommuEnforcedPlatform::new(
-                X86_64Platform::new(cpu, RingTrapQueue::<16>::new(), substrate, iommu),
-            )));
+        let mut raw_platform =
+            X86_64Platform::new(cpu, RingTrapQueue::<16>::new(), substrate, iommu);
+        let mut iommu_platform = IommuEnforcedPlatform::new(&mut raw_platform as &mut dyn Platform);
+        let mut audited_platform =
+            AuditedX86Platform::new(&mut iommu_platform as &mut dyn Platform);
+        let platform = AsidCompensatedPlatform::new(&mut audited_platform as &mut dyn Platform);
         assert_eq!(
             platform.capabilities().tlb_discipline(),
             TlbDiscipline::HardwareTagged
@@ -4599,20 +4623,24 @@ mod tests {
         // Strided UEFI GOP Bgrx8888 render with sentinel padding + Clipped + Counted decorators.
         let sentinel = 0xCAFE_BABEu32;
         let mut bgrx_pixels = vec![sentinel; 352 * 200];
-        let mut gop_surface = CountedGopFramebuffer::new(ClippedGopFramebuffer::new(
-            GopFramebuffer::new(boot_info.framebuffer().unwrap(), &mut bgrx_pixels).unwrap(),
-            Rect::new(0, 0, 320, 200),
-        ));
-        compositor.render(&scene, &mut gop_surface);
-        assert!(gop_surface.pixels_written() > 0 || gop_surface.rects_filled() > 0);
-        assert_eq!(gop_surface.inner().inner().snapshot_hash(), ref_hash);
+        let mut raw_gop =
+            GopFramebuffer::new(boot_info.framebuffer().unwrap(), &mut bgrx_pixels).unwrap();
+        let (pixels_written, rects_filled) = {
+            let mut clipped = ClippedGopFramebuffer::new(
+                &mut raw_gop as &mut dyn badger_compositor::Framebuffer,
+                Rect::new(0, 0, 320, 200),
+            );
+            let mut counted =
+                CountedGopFramebuffer::new(&mut clipped as &mut dyn badger_compositor::Framebuffer);
+            compositor.render(&scene, &mut counted);
+            (counted.pixels_written(), counted.rects_filled())
+        };
+        assert!(pixels_written > 0 || rects_filled > 0);
+        assert_eq!(raw_gop.snapshot_hash(), ref_hash);
         // Verify stride padding columns [320..352) were never corrupted.
         for y in 0..200usize {
             for pad_x in 320..352usize {
-                assert_eq!(
-                    gop_surface.inner().inner().pixels()[y * 352 + pad_x],
-                    sentinel
-                );
+                assert_eq!(raw_gop.pixels()[y * 352 + pad_x], sentinel);
             }
         }
 
@@ -4654,10 +4682,10 @@ mod tests {
             GopFramebuffer, GopModeDescriptor, GopModeList, GopPixelFormat, GopSnapshotHash,
             IommuEnforcedPlatform, IommuUnit, IommuVendor, MonotonicTsc, PreferredResolutionGop,
             RawUefiMemoryDescriptor, RingTrapQueue, SafeApicIrqChip, SafeX86Mmu, UefiBoot,
-            UefiBootAuditEvent, UefiBootSequence, UefiBootStage, UefiFramebuffer, UefiMapKey,
-            UefiMemoryKind, UefiMemoryMap, UefiMemoryType, ValidatedAcpiHandoff, VendorTaggedIommu,
-            X86ContextBank, X86Iommu, X86Mmu, X86PageTable, X86_64Cpu, X86_64Platform,
-            DMAR_SIGNATURE, MADT_SIGNATURE, XSDT_SIGNATURE,
+            UefiBootAuditEvent, UefiBootSequence, UefiBootStage, UefiFirmware, UefiFramebuffer,
+            UefiMapKey, UefiMemoryKind, UefiMemoryMap, UefiMemoryType, ValidatedAcpiHandoff,
+            VendorTaggedIommu, X86ContextBank, X86Iommu, X86Mmu, X86PageTable, X86_64Cpu,
+            X86_64Platform, DMAR_SIGNATURE, MADT_SIGNATURE, XSDT_SIGNATURE,
         };
 
         // 1. Synthesize RSDP v2 -> XSDT -> MADT (2 CPUs + I/O APIC) + DMAR (Intel VT-d).
@@ -4738,16 +4766,21 @@ mod tests {
                 0,
             ));
 
-        let fk_fw = FakeUefiFirmware::new(rsdp_phys, gop_modes, mem_map).with_stale_exits(2);
+        let mut fk_fw = FakeUefiFirmware::new(rsdp_phys, gop_modes, mem_map).with_stale_exits(2);
         let bounded_acpi = BoundedAcpiMemory::new(rom.memory(), acpi_base, acpi_base + 4096);
 
-        // 3. Compose PreferredResolutionGop -> ValidatedAcpiHandoff -> AuditedUefiBoot -> UefiBootStage.
-        let decorated_fw = AuditedUefiBoot::<_, 16>::new(ValidatedAcpiHandoff::new(
-            PreferredResolutionGop::new(fk_fw, 320, 200),
-            &bounded_acpi,
-        ));
-        let mut loader = UefiBootStage::desktop(decorated_fw);
-        let boot_info: UefiBoot<16> = loader.prepare_handoff().unwrap();
+        // 3. Compose PreferredResolutionGop -> ValidatedAcpiHandoff -> AuditedUefiBoot -> UefiBootStage flat (`R15`).
+        let (boot_info, event_4, event_8) = {
+            let mut preferred =
+                PreferredResolutionGop::new(&mut fk_fw as &mut dyn UefiFirmware, 320, 200);
+            let mut validated =
+                ValidatedAcpiHandoff::new(&mut preferred as &mut dyn UefiFirmware, &bounded_acpi);
+            let mut audited =
+                AuditedUefiBoot::<_, 16>::new(&mut validated as &mut dyn UefiFirmware);
+            let mut loader = UefiBootStage::desktop(&mut audited as &mut dyn UefiFirmware);
+            let info: UefiBoot<16> = loader.prepare_handoff().unwrap();
+            (info, audited.event(4), audited.event(8))
+        };
 
         // Verify loader selected the 320x200 Bgrx8888 mode, normalized memory, and retried ExitBootServices.
         let fb_info = boot_info.framebuffer().expect("desktop GOP handoff");
@@ -4759,21 +4792,17 @@ mod tests {
         assert_eq!(boot_info.pages_of_kind(UefiMemoryKind::AcpiTable), 4);
         assert_eq!(boot_info.pages_of_kind(UefiMemoryKind::Reserved), 1);
 
-        let audit = loader.firmware();
+        assert_eq!(fk_fw.state(), BootServicesState::Exited);
+        assert_eq!(fk_fw.exit_attempts(), 3);
         assert_eq!(
-            audit.inner().inner().inner().state(),
-            BootServicesState::Exited
-        );
-        assert_eq!(audit.inner().inner().inner().exit_attempts(), 3);
-        assert_eq!(
-            audit.event(4),
+            event_4,
             Some(UefiBootAuditEvent::ExitBootServicesAttempt {
                 map_key: 100,
                 status: ExitBootServicesStatus::StaleMapKey,
             })
         );
         assert_eq!(
-            audit.event(8),
+            event_8,
             Some(UefiBootAuditEvent::ExitBootServicesAttempt {
                 map_key: 102,
                 status: ExitBootServicesStatus::Exited,
@@ -4821,10 +4850,12 @@ mod tests {
             topology.iommu_vendor().expect("Intel VT-d vendor"),
         );
         let cpu = X86_64Cpu::from_acpi_topology(FakeX86CpuControl::new(), 12, &topology);
-        let platform =
-            AsidCompensatedPlatform::new(AuditedX86Platform::new(IommuEnforcedPlatform::new(
-                X86_64Platform::new(cpu, RingTrapQueue::<16>::new(), substrate, iommu),
-            )));
+        let mut raw_platform =
+            X86_64Platform::new(cpu, RingTrapQueue::<16>::new(), substrate, iommu);
+        let mut iommu_platform = IommuEnforcedPlatform::new(&mut raw_platform as &mut dyn Platform);
+        let mut audited_platform =
+            AuditedX86Platform::new(&mut iommu_platform as &mut dyn Platform);
+        let platform = AsidCompensatedPlatform::new(&mut audited_platform as &mut dyn Platform);
         assert_eq!(
             platform.capabilities().tlb_discipline(),
             TlbDiscipline::HardwareTagged
@@ -4871,18 +4902,20 @@ mod tests {
 
         let sentinel = 0xDEAD_BEEFu32;
         let mut gop_pixels = vec![sentinel; 352 * 200];
-        let mut gop_surface = CountedGopFramebuffer::new(ClippedGopFramebuffer::new(
-            GopFramebuffer::new(fb_info, &mut gop_pixels).unwrap(),
-            Rect::new(0, 0, 320, 200),
-        ));
-        compositor.render(&scene, &mut gop_surface);
-        assert_eq!(gop_surface.inner().inner().snapshot_hash(), expected_hash);
+        let mut raw_gop = GopFramebuffer::new(fb_info, &mut gop_pixels).unwrap();
+        {
+            let mut clipped = ClippedGopFramebuffer::new(
+                &mut raw_gop as &mut dyn badger_compositor::Framebuffer,
+                Rect::new(0, 0, 320, 200),
+            );
+            let mut counted =
+                CountedGopFramebuffer::new(&mut clipped as &mut dyn badger_compositor::Framebuffer);
+            compositor.render(&scene, &mut counted);
+        }
+        assert_eq!(raw_gop.snapshot_hash(), expected_hash);
         for y in 0..200usize {
             for pad_x in 320..352usize {
-                assert_eq!(
-                    gop_surface.inner().inner().pixels()[y * 352 + pad_x],
-                    sentinel
-                );
+                assert_eq!(raw_gop.pixels()[y * 352 + pad_x], sentinel);
             }
         }
     }
@@ -4907,9 +4940,8 @@ mod tests {
             DocumentKind, EditorCommands, EditorSession, NullDiagnostics, ProseLens, TextBuffer,
         };
         use badger_virtio_input::{
-            evdev, AuditedInputSource, CountedInputSource, EvdevInputSource, FakeRawEventSource,
-            InputSource, LocalizedInput, LocalizedKeymap, PointerBounds, RawInputEvent,
-            RingInputLog,
+            evdev, EvdevInputSource, FakeRawEventSource, InputSource, LocalizedInput,
+            LocalizedKeymap, PointerBounds, RawInputEvent, RingInputLog,
         };
         use badger_workspace::{TaskKind, Workspace};
 
@@ -4935,14 +4967,13 @@ mod tests {
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_Q)));
         assert!(raw.push(RawInputEvent::key_release(evdev::KEY_RIGHTALT)));
         assert!(raw.push(RawInputEvent::key_press(evdev::KEY_Y)));
-        let mut input = AuditedInputSource::new(
-            CountedInputSource::new(EvdevInputSource::with_keymap(
-                raw,
-                LocalizedKeymap::for_language(settings.snapshot().locale()),
-                PointerBounds::new(640, 480),
-            )),
-            RingInputLog::<8>::new(),
+        let evdev = EvdevInputSource::with_keymap(
+            raw,
+            LocalizedKeymap::for_language(settings.snapshot().locale()),
+            PointerBounds::new(640, 480),
         );
+        let mut input =
+            badger_virtio_input::ObservedInputSource::new(evdev, RingInputLog::<8>::new());
 
         let mut ws = Workspace::new();
         ws.open_task(TaskKind::Note, "Draft", "Body", TaskStatus::Idle, true)

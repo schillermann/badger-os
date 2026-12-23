@@ -342,6 +342,29 @@ pub trait ClipboardChannel {
     fn has_staged(&self) -> bool;
 }
 
+impl<C: ClipboardChannel + ?Sized> ClipboardChannel for &mut C {
+    fn stage(
+        &mut self,
+        gesture: HardwareGesture,
+        page: FrozenPage,
+        payload_len: usize,
+    ) -> Result<ClipboardReceipt, ClipboardFault> {
+        (**self).stage(gesture, page, payload_len)
+    }
+
+    fn transfer(&mut self, gesture: HardwareGesture) -> Result<ClipboardDelivery, ClipboardFault> {
+        (**self).transfer(gesture)
+    }
+
+    fn clear(&mut self) {
+        (**self).clear();
+    }
+
+    fn has_staged(&self) -> bool {
+        (**self).has_staged()
+    }
+}
+
 /// Core gesture-only Compositor clipboard implementing [`ClipboardChannel`].
 #[derive(Debug)]
 pub struct GestureClipboard {
@@ -629,8 +652,12 @@ mod tests {
         let mut input = CompositorInput::new(0xC0DE);
         let mut rogue_input = CompositorInput::new(0xBAD);
 
+        let mut gesture_clip = GestureClipboard::new(0xC0DE);
+        let mut same_realm =
+            SameRealmClipboard::new(&mut gesture_clip as &mut dyn ClipboardChannel);
+        let mut single = SingleConsumeClipboard::new(&mut same_realm as &mut dyn ClipboardChannel);
         let mut clip = AuditedClipboard::new(
-            SingleConsumeClipboard::new(SameRealmClipboard::new(GestureClipboard::new(0xC0DE))),
+            &mut single as &mut dyn ClipboardChannel,
             RingAuditLog::<8>::new(),
         );
 

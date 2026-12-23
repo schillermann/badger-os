@@ -400,16 +400,13 @@ mod tests {
 
         let mut log = FakeConsole::<256>::new();
         {
-            let mut source = TracedEventSource::new(
-                CappedEventSource::new(
-                    2,
-                    PrioritizedEventSource::new(
-                        &mut sync_queue,
-                        IrqEventSource::new(&mut irq_chip),
-                    ),
-                ),
-                &mut log,
+            let mut irq_events = IrqEventSource::new(&mut irq_chip);
+            let mut prioritized = PrioritizedEventSource::new(
+                &mut sync_queue as &mut dyn EventSource,
+                &mut irq_events as &mut dyn EventSource,
             );
+            let mut capped = CappedEventSource::new(2, &mut prioritized as &mut dyn EventSource);
+            let mut source = TracedEventSource::new(&mut capped as &mut dyn EventSource, &mut log);
 
             // Primary queue drained before secondary IRQ chip:
             assert_eq!(

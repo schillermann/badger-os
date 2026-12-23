@@ -1446,33 +1446,40 @@ mod tests {
     fn stacked_content_vault_decorators_cache_enforce_readonly_auto_gc_and_audit() {
         let disk = FakeRamDisk::<128>::new();
         let store = LogStore::<_, 128, 32, 16, 4>::format(disk, 8).unwrap();
-        let vault = StoreContentVault::new(store);
-        let cached = CachedTreeVault::<_, 4>::new(vault);
-        let auto_gc = AutoGcContentVault::new(cached, 100);
-        let mut audited = AuditedContentVault::new(auto_gc, RingContentLog::<16>::new());
+        let mut vault = StoreContentVault::new(store);
+        let mut cached = CachedTreeVault::<_, 4>::new(&mut vault as &mut dyn ContentVault);
+        let blob_hash = {
+            let mut auto_gc = AutoGcContentVault::new(&mut cached as &mut dyn ContentVault, 100);
+            let mut audited = AuditedContentVault::new(
+                &mut auto_gc as &mut dyn ContentVault,
+                RingContentLog::<16>::new(),
+            );
 
-        let blob_hash = audited.put_blob(b"fn main() {}").unwrap();
-        let tree = PathTree::empty()
-            .with_entry(TreeEntry::new(
-                EntryName::parse("main.rs").unwrap(),
-                EntryKind::Blob,
-                blob_hash,
-            ))
-            .unwrap();
-        let tree_hash = audited.put_tree(&tree).unwrap();
-        audited.pin(tree_hash).unwrap();
-        audited.commit().unwrap();
+            let blob_hash = audited.put_blob(b"fn main() {}").unwrap();
+            let tree = PathTree::empty()
+                .with_entry(TreeEntry::new(
+                    EntryName::parse("main.rs").unwrap(),
+                    EntryKind::Blob,
+                    blob_hash,
+                ))
+                .unwrap();
+            let tree_hash = audited.put_tree(&tree).unwrap();
+            audited.pin(tree_hash).unwrap();
+            audited.commit().unwrap();
 
-        // Cache hit on get_tree after put_tree
-        assert_eq!(audited.get_tree(tree_hash).unwrap(), tree);
-        assert_eq!(audited.inner().inner().hits(), 1);
-        assert!(audited.sink().total() >= 4);
+            // Cache hit on get_tree after put_tree
+            assert_eq!(audited.get_tree(tree_hash).unwrap(), tree);
+            assert!(audited.sink().total() >= 4);
 
-        // ReadOnly decorator blocks mutation
-        let mut ro = ReadOnlyContentVault::new(audited);
-        assert_eq!(ro.put_blob(b"nope"), Err(TreeFault::ReadOnly));
-        let mut buf = [0u8; 32];
-        let n = ro.get_blob(blob_hash, &mut buf).unwrap();
-        assert_eq!(&buf[..n], b"fn main() {}");
+            // ReadOnly decorator blocks mutation
+            let mut ro = ReadOnlyContentVault::new(&mut audited as &mut dyn ContentVault);
+            assert_eq!(ro.put_blob(b"nope"), Err(TreeFault::ReadOnly));
+            let mut buf = [0u8; 32];
+            let n = ro.get_blob(blob_hash, &mut buf).unwrap();
+            assert_eq!(&buf[..n], b"fn main() {}");
+            blob_hash
+        };
+        assert_eq!(cached.hits(), 1);
+        let _ = blob_hash;
     }
 }

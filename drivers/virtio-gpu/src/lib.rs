@@ -1193,6 +1193,56 @@ impl<D: ResizableDisplay, S> ResizableDisplay for AuditedDisplay<D, S> {
     }
 }
 
+/// Named domain envelope composing [`AuditedDisplay`] and [`CountedDisplay`] around any
+/// [`GpuDisplay`] so callers avoid deep generic towers (`R15`).
+pub struct ObservedDisplay<D, S> {
+    inner: AuditedDisplay<CountedDisplay<D>, S>,
+}
+
+impl<D, S> ObservedDisplay<D, S> {
+    const fn from_inner(inner: AuditedDisplay<CountedDisplay<D>, S>) -> Self {
+        Self { inner }
+    }
+
+    /// Secondary constructor layering flush counting and audit logging over `origin`.
+    #[must_use]
+    pub const fn new(origin: D, sink: S) -> Self {
+        Self::from_inner(AuditedDisplay::new(CountedDisplay::new(origin), sink))
+    }
+
+    /// Borrows the underlying audit sink.
+    #[must_use]
+    pub const fn sink(&self) -> &S {
+        self.inner.sink()
+    }
+
+    /// Total flush requests counted.
+    #[must_use]
+    pub const fn flush_count(&self) -> u64 {
+        self.inner.inner().flushes()
+    }
+}
+
+impl<D: GpuDisplay, S: GpuAuditSink> GpuDisplay for ObservedDisplay<D, S> {
+    fn geometry(&self) -> DisplayGeometry {
+        self.inner.geometry()
+    }
+
+    fn flush_rect(&mut self, dirty: Rect) -> Result<(), GpuFault> {
+        self.inner.flush_rect(dirty)
+    }
+}
+
+impl<D: ResizableDisplay, S> ResizableDisplay for ObservedDisplay<D, S> {
+    fn handle_resize(
+        &mut self,
+        fallback: DisplayGeometry,
+        framebuffer: &[u32],
+    ) -> Result<Option<DisplayGeometry>, GpuFault> {
+        self.inner.handle_resize(fallback, framebuffer)
+    }
+}
+
 /// [`GpuDisplay`] decorator coalescing multiple dirty rectangles into a single bounding-box flush.
 pub struct CoalescedDisplay<D> {
     origin: D,

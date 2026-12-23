@@ -855,18 +855,44 @@ impl<S: EspImageSource> EspImageSource for VerifiedMbrDisk<S> {
     }
 }
 
-/// Canonical bootable `x86_64` UEFI disk envelope composing the full decorator stack:
-/// `VerifiedMbrDisk(MbrPartitionedEsp(VerifiedEspImage(Fat32EspImage)))`.
+/// Named envelope encapsulating a self-verified FAT32 UEFI ESP (`VerifiedEspImage<Fat32EspImage>`)
+/// so outer disk envelopes stay within the `R15` generic nesting budget.
+struct VerifiedFat32Esp<'a> {
+    inner: VerifiedEspImage<Fat32EspImage<'a>>,
+}
+
+impl<'a> VerifiedFat32Esp<'a> {
+    const fn new(bootx64_payload: &'a [u8]) -> Self {
+        Self {
+            inner: VerifiedEspImage::new(Fat32EspImage::new(bootx64_payload)),
+        }
+    }
+
+    const fn compact(bootx64_payload: &'a [u8]) -> Self {
+        Self {
+            inner: VerifiedEspImage::new(Fat32EspImage::compact(bootx64_payload)),
+        }
+    }
+}
+
+impl EspImageSource for VerifiedFat32Esp<'_> {
+    fn image_bytes(&self) -> usize {
+        self.inner.image_bytes()
+    }
+
+    fn write_into(&self, dst: &mut [u8]) -> Result<usize, EspImageFault> {
+        self.inner.write_into(dst)
+    }
+}
+
+/// Canonical bootable `x86_64` UEFI disk envelope composing:
+/// `VerifiedMbrDisk(MbrPartitionedEsp(VerifiedFat32Esp))` (depth 2, `R15`).
 pub struct BootableUefiDisk<'a> {
-    inner: VerifiedMbrDisk<MbrPartitionedEsp<VerifiedEspImage<Fat32EspImage<'a>>>>,
+    inner: VerifiedMbrDisk<MbrPartitionedEsp<VerifiedFat32Esp<'a>>>,
 }
 
 impl<'a> BootableUefiDisk<'a> {
-    /// Primary code-free constructor wrapping a pre-composed MBR+FAT32 ESP stack.
-    #[must_use]
-    pub const fn from_inner(
-        inner: VerifiedMbrDisk<MbrPartitionedEsp<VerifiedEspImage<Fat32EspImage<'a>>>>,
-    ) -> Self {
+    const fn from_inner(inner: VerifiedMbrDisk<MbrPartitionedEsp<VerifiedFat32Esp<'a>>>) -> Self {
         Self { inner }
     }
 
@@ -875,7 +901,7 @@ impl<'a> BootableUefiDisk<'a> {
     #[must_use]
     pub const fn new(bootx64_payload: &'a [u8]) -> Self {
         Self::from_inner(VerifiedMbrDisk::new(MbrPartitionedEsp::new(
-            VerifiedEspImage::new(Fat32EspImage::new(bootx64_payload)),
+            VerifiedFat32Esp::new(bootx64_payload),
         )))
     }
 
@@ -883,7 +909,7 @@ impl<'a> BootableUefiDisk<'a> {
     #[must_use]
     pub const fn compact(bootx64_payload: &'a [u8]) -> Self {
         Self::from_inner(VerifiedMbrDisk::new(MbrPartitionedEsp::tight(
-            VerifiedEspImage::new(Fat32EspImage::compact(bootx64_payload)),
+            VerifiedFat32Esp::compact(bootx64_payload),
         )))
     }
 }

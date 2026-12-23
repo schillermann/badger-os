@@ -594,6 +594,38 @@ pub trait DesktopControls {
     fn command(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand>;
 }
 
+impl<C: DesktopControls + ?Sized> DesktopControls for &C {
+    fn command(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
+        (**self).command(focus, event)
+    }
+}
+
+/// Immutable `#![no_std]` zero-heap [`DesktopControls`] composition querying an ordered slice of
+/// trait objects and returning the first matched [`DesktopCommand`] without generic nesting (`R15`).
+#[derive(Clone, Copy)]
+pub struct ControlsChain<'a> {
+    controls: &'a [&'a dyn DesktopControls],
+}
+
+impl<'a> ControlsChain<'a> {
+    /// Code-free primary constructor binding the priority-ordered control slices.
+    #[must_use]
+    pub const fn new(controls: &'a [&'a dyn DesktopControls]) -> Self {
+        Self { controls }
+    }
+}
+
+impl DesktopControls for ControlsChain<'_> {
+    fn command(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
+        for control in self.controls {
+            if let Some(cmd) = control.command(focus, event) {
+                return Some(cmd);
+            }
+        }
+        None
+    }
+}
+
 /// Terminal [`DesktopControls`] returning `None` for every event.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AbsentControls;
@@ -1253,40 +1285,45 @@ impl<C: DesktopControls> DesktopControls for CardHeaderPointerControls<C> {
     }
 }
 
-type AltControls = DirectRegionControls<AltShortcutControls<GlobalNavControls<AbsentControls>>>;
-type CoreControls = AppControls<SearchControls<AltControls>>;
-type RegionControls = CardHeaderControls<StatusPillControls<TaskRailControls<CoreControls>>>;
-type StandardControlsChain = ResizeControls<RegionControls>;
-
-/// Immutable facade composing the default Badger OS [`DesktopControls`] decorator stack:
-/// `ResizeControls -> CardHeaderControls -> StatusPillControls -> TaskRailControls -> AppControls -> SearchControls -> DirectRegionControls -> AltShortcutControls -> GlobalNavControls -> AbsentControls`.
+/// Immutable facade composing the default Badger OS [`DesktopControls`] priority chain over a
+/// flat `#![no_std]` [`ControlsChain`] (zero generic nesting, `R15`):
+/// `ResizeControls -> CardHeaderControls -> StatusPillControls -> TaskRailControls -> AppControls -> SearchControls -> DirectRegionControls -> AltShortcutControls -> GlobalNavControls`.
 #[derive(Clone, Copy, Debug)]
 pub struct DesktopKeyControls {
-    inner: StandardControlsChain,
+    visibility: SearchVisibility,
 }
 
 impl DesktopKeyControls {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn new(visibility: SearchVisibility) -> Self {
-        Self {
-            inner: ResizeControls::new(
-                CardHeaderControls::new(StatusPillControls::new(TaskRailControls::new(
-                    AppControls::new(SearchControls::new(
-                        DirectRegionControls::new(AltShortcutControls::new(
-                            GlobalNavControls::new(AbsentControls::new()),
-                        )),
-                        visibility,
-                    )),
-                ))),
-                visibility,
-            ),
-        }
+        Self { visibility }
     }
 }
 
 impl DesktopControls for DesktopKeyControls {
     fn command(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
-        self.inner.command(focus, event)
+        let absent = AbsentControls::new();
+        let resize = ResizeControls::new(absent, self.visibility);
+        let card_header = CardHeaderControls::new(absent);
+        let status_pill = StatusPillControls::new(absent);
+        let task_rail = TaskRailControls::new(absent);
+        let app = AppControls::new(absent);
+        let search = SearchControls::new(absent, self.visibility);
+        let direct_region = DirectRegionControls::new(absent);
+        let alt_shortcut = AltShortcutControls::new(absent);
+        let global_nav = GlobalNavControls::new(absent);
+        let chain: [&dyn DesktopControls; 9] = [
+            &resize,
+            &card_header,
+            &status_pill,
+            &task_rail,
+            &app,
+            &search,
+            &direct_region,
+            &alt_shortcut,
+            &global_nav,
+        ];
+        ControlsChain::new(&chain).command(focus, event)
     }
 }

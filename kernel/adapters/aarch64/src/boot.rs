@@ -33,6 +33,7 @@ use crate::platform::Aarch64Platform;
 use crate::syndrome::TrapSyndrome;
 use crate::timer::{LiveGenericTimer, SafeGenericTimer, TimerBlueprint};
 use crate::vectors::{LiveTrapChannel, SvcProbe, VectorBlueprint};
+use crate::virtio::OnceDmaSlot;
 
 /// Maximum consecutive back-to-back claims of one IRQ line before [`StormGuardedIrqChip`] masks it.
 const IRQ_STORM_STREAK_LIMIT: u32 = 64;
@@ -221,12 +222,8 @@ impl<'a> UserDomainProbe<'a> {
         let slot = MappedWordSlot::new(user_page);
         let probe = AddressProbe::new(user_page.raw());
 
-        let mut stack = OwnedMmu::new(
-            space,
-            SealedKernelMmu::new(AliasGuardedMmu::<_, 16>::new(SafeAarch64Mmu::new(
-                &mut *self.live,
-            ))),
-        );
+        let mut guarded_mmu = GuardedMmu::<_, 16>::new(&mut *self.live);
+        let mut stack = OwnedMmu::new(space, &mut guarded_mmu as &mut dyn Mmu);
 
         // SealedKernelMmu blocks post-boot TTBR1_EL1 kernel unmaps:
         assert_eq!(
@@ -527,29 +524,100 @@ impl<T: TimerBlueprint> TimerBlueprint for VerifiedTimer<T> {
     }
 }
 
-/// Decorated runtime AArch64 [`badger_core::Platform`] stack assembled by [`LiveInterrupts`].
-type GuardedAarch64Platform<S = LiveTrapChannel> = PeriodicTimerPlatform<
-    AsidCompensatedPlatform<
-        Aarch64Platform<
-            S,
-            SealedKernelMmu<AliasGuardedMmu<SafeAarch64Mmu<LiveAarch64Mmu>, 64>>,
-            StormGuardedIrqChip<SafeGicV2<LiveGicV2, 16>>,
-            SafeGenericTimer<LiveGenericTimer>,
-            SafeAarch64ContextBank<LiveEl0Bank>,
-        >,
-    >,
+/// Named domain envelope encapsulating the sealed, alias-guarded AArch64 MMU stack (`R15`).
+struct GuardedMmu<M, const ALIAS_CAP: usize> {
+    inner: SealedKernelMmu<AliasGuardedMmu<SafeAarch64Mmu<M>, ALIAS_CAP>>,
+}
+
+impl<M, const ALIAS_CAP: usize> GuardedMmu<M, ALIAS_CAP> {
+    const fn from_inner(
+        inner: SealedKernelMmu<AliasGuardedMmu<SafeAarch64Mmu<M>, ALIAS_CAP>>,
+    ) -> Self {
+        Self { inner }
+    }
+
+    const fn new(mmu: M) -> Self {
+        Self::from_inner(SealedKernelMmu::new(AliasGuardedMmu::new(
+            SafeAarch64Mmu::new(mmu),
+        )))
+    }
+}
+
+impl<M: Mmu, const ALIAS_CAP: usize> Mmu for GuardedMmu<M, ALIAS_CAP> {
+    fn activate(&mut self, domain: DomainId) -> Result<(), PlatformFault> {
+        self.inner.activate(domain)
+    }
+
+    fn map(&mut self, mapping: badger_core::PageMapping) -> Result<(), PlatformFault> {
+        self.inner.map(mapping)
+    }
+
+    fn unmap(&mut self, domain: DomainId, page: VirtualPage) -> Result<(), PlatformFault> {
+        self.inner.unmap(domain, page)
+    }
+
+    fn flush_tlb(&mut self) -> Result<(), PlatformFault> {
+        self.inner.flush_tlb()
+    }
+}
+
+/// Named domain envelope encapsulating the storm-guarded GICv2 interrupt controller (`R15`).
+struct GuardedGic<G> {
+    inner: StormGuardedIrqChip<SafeGicV2<G, 16>>,
+}
+
+impl<G> GuardedGic<G> {
+    const fn from_inner(inner: StormGuardedIrqChip<SafeGicV2<G, 16>>) -> Self {
+        Self { inner }
+    }
+
+    const fn new(gic: G) -> Self {
+        Self::from_inner(StormGuardedIrqChip::new(
+            IRQ_STORM_STREAK_LIMIT,
+            SafeGicV2::new(gic),
+        ))
+    }
+}
+
+impl<G: IrqChip> IrqChip for GuardedGic<G> {
+    fn unmask(&mut self, irq: IrqLine) -> Result<(), badger_core::IrqFault> {
+        self.inner.unmask(irq)
+    }
+
+    fn mask(&mut self, irq: IrqLine) -> Result<(), badger_core::IrqFault> {
+        self.inner.mask(irq)
+    }
+
+    fn claim_pending(&mut self) -> Option<IrqLine> {
+        self.inner.claim_pending()
+    }
+
+    fn complete(&mut self, irq: IrqLine) -> Result<(), badger_core::IrqFault> {
+        self.inner.complete(irq)
+    }
+}
+
+type RuntimeHardwarePlatform = Aarch64Platform<
+    LiveTrapChannel,
+    &'static mut dyn Mmu,
+    &'static mut dyn IrqChip,
+    &'static mut dyn Timer,
+    SafeAarch64ContextBank<LiveEl0Bank>,
 >;
 
-/// Borrowed hardware probe [`badger_core::Platform`] stack assembled by [`LiveInterrupts::probe_platform`].
-pub(crate) type ProbeAarch64Platform<'a, const ALIAS_CAP: usize> = AsidCompensatedPlatform<
-    Aarch64Platform<
-        &'a mut LiveTrapChannel,
-        SealedKernelMmu<AliasGuardedMmu<SafeAarch64Mmu<&'a mut LiveAarch64Mmu>, ALIAS_CAP>>,
-        StormGuardedIrqChip<SafeGicV2<&'a mut LiveGicV2, 16>>,
-        SafeGenericTimer<&'a mut LiveGenericTimer>,
-        SafeAarch64ContextBank<&'a mut LiveEl0Bank>,
-    >,
->;
+static RUNTIME_MMU: OnceDmaSlot<Option<GuardedMmu<LiveAarch64Mmu, 64>>> = OnceDmaSlot::new(None);
+static RUNTIME_GIC: OnceDmaSlot<Option<GuardedGic<LiveGicV2>>> = OnceDmaSlot::new(None);
+static RUNTIME_TIMER: OnceDmaSlot<Option<SafeGenericTimer<LiveGenericTimer>>> =
+    OnceDmaSlot::new(None);
+static RUNTIME_PLATFORM: OnceDmaSlot<Option<RuntimeHardwarePlatform>> = OnceDmaSlot::new(None);
+static RUNTIME_COMPENSATED: OnceDmaSlot<
+    Option<AsidCompensatedPlatform<&'static mut dyn Platform>>,
+> = OnceDmaSlot::new(None);
+static RUNTIME_SCHEDULE: OnceDmaSlot<Option<GuardedSchedule>> = OnceDmaSlot::new(None);
+
+/// Flat runtime AArch64 [`Platform`] erasing hardware decorators across `&'static mut dyn`
+/// boundaries so the kernel carries zero nested generic platform towers (`R15`).
+pub type GuardedAarch64Platform = PeriodicTimerPlatform<&'static mut dyn Platform>;
 
 /// Initialized interrupt-and-timer hardware pair encapsulating [`LiveGicV2`],
 /// [`LiveGenericTimer`], and the steady-state [`TimerQuantum`] without anonymous tuples.
@@ -560,57 +628,55 @@ pub struct LiveInterrupts {
 }
 
 impl LiveInterrupts {
-    /// Assembles a borrowed, fully guarded [`Platform`] stack for boot-time hardware probes
-    /// without exposing internal GIC or Timer fields.
-    pub(crate) fn probe_platform<'a, const ALIAS_CAP: usize>(
-        &'a mut self,
+    /// Runs `action` against a flat, stack-erased `&mut dyn Platform` for boot-time hardware
+    /// probes without nesting generic platform towers (`R15`).
+    pub(crate) fn with_probe_platform<const ALIAS_CAP: usize, R>(
+        &mut self,
         cpu: Aarch64Cpu,
-        traps: &'a mut LiveTrapChannel,
-        mmu: &'a mut LiveAarch64Mmu,
-        el0: &'a mut LiveEl0Bank,
-    ) -> ProbeAarch64Platform<'a, ALIAS_CAP> {
-        AsidCompensatedPlatform::new(Aarch64Platform::new(
-            cpu,
-            traps,
-            HardwareSubstrate::with_contexts(
-                SealedKernelMmu::new(AliasGuardedMmu::<_, ALIAS_CAP>::new(SafeAarch64Mmu::new(
-                    mmu,
-                ))),
-                StormGuardedIrqChip::new(
-                    IRQ_STORM_STREAK_LIMIT,
-                    SafeGicV2::<_, 16>::new(&mut self.gic),
-                ),
-                SafeGenericTimer::new(&mut self.timer),
-                SafeAarch64ContextBank::new(el0),
-            ),
-        ))
+        traps: &mut LiveTrapChannel,
+        mmu: &mut LiveAarch64Mmu,
+        el0: &mut LiveEl0Bank,
+        action: impl FnOnce(&mut dyn Platform) -> R,
+    ) -> R {
+        let mut guarded_mmu = GuardedMmu::<_, ALIAS_CAP>::new(mmu);
+        let mut guarded_gic = GuardedGic::new(&mut self.gic);
+        let mut safe_timer = SafeGenericTimer::new(&mut self.timer);
+        let substrate = HardwareSubstrate::with_contexts(
+            &mut guarded_mmu as &mut dyn Mmu,
+            &mut guarded_gic as &mut dyn IrqChip,
+            &mut safe_timer as &mut dyn Timer,
+            SafeAarch64ContextBank::new(el0),
+        );
+        let mut raw = Aarch64Platform::new(cpu, traps, substrate);
+        let mut compensated = AsidCompensatedPlatform::new(&mut raw as &mut dyn Platform);
+        action(&mut compensated as &mut dyn Platform)
     }
-    fn into_periodic_platform<S>(
+
+    fn into_periodic_platform(
         self,
         cpu: Aarch64Cpu,
-        traps: S,
+        traps: LiveTrapChannel,
         live_mmu: LiveAarch64Mmu,
         live_el0: LiveEl0Bank,
-    ) -> GuardedAarch64Platform<S> {
-        let guarded_mmu = SealedKernelMmu::new(AliasGuardedMmu::new(SafeAarch64Mmu::new(live_mmu)));
-        let guarded_gic =
-            StormGuardedIrqChip::new(IRQ_STORM_STREAK_LIMIT, SafeGicV2::<_, 16>::new(self.gic));
-        let guarded_timer = SafeGenericTimer::new(self.timer);
-        let guarded_el0 = SafeAarch64ContextBank::new(live_el0);
-
-        PeriodicTimerPlatform::new(
-            self.quantum,
-            AsidCompensatedPlatform::new(Aarch64Platform::new(
-                cpu,
-                traps,
-                HardwareSubstrate::with_contexts(
-                    guarded_mmu,
-                    guarded_gic,
-                    guarded_timer,
-                    guarded_el0,
-                ),
-            )),
-        )
+    ) -> GuardedAarch64Platform {
+        let mmu: &'static mut dyn Mmu = RUNTIME_MMU.take().insert(GuardedMmu::new(live_mmu));
+        let gic: &'static mut dyn IrqChip = RUNTIME_GIC.take().insert(GuardedGic::new(self.gic));
+        let timer: &'static mut dyn Timer = RUNTIME_TIMER
+            .take()
+            .insert(SafeGenericTimer::new(self.timer));
+        let substrate = HardwareSubstrate::with_contexts(
+            mmu,
+            gic,
+            timer,
+            SafeAarch64ContextBank::new(live_el0),
+        );
+        let raw: &'static mut dyn Platform = RUNTIME_PLATFORM
+            .take()
+            .insert(Aarch64Platform::new(cpu, traps, substrate));
+        let compensated: &'static mut dyn Platform = RUNTIME_COMPENSATED
+            .take()
+            .insert(AsidCompensatedPlatform::new(raw));
+        PeriodicTimerPlatform::new(self.quantum, compensated)
     }
 }
 
@@ -950,236 +1016,229 @@ impl<'a> El0PreemptionProbe<'a> {
             VirtualPage::from_aligned(PROBE_OVER_QUOTA_VPAGE).expect("aligned extra VA");
         let mut pool = ContiguousFramePool::<1>::new(FreeRamWindow::new(16).span());
 
-        {
-            let mut platform = AsidCompensatedPlatform::new(Aarch64Platform::new(
-                cpu,
-                &mut *self.traps,
-                HardwareSubstrate::with_contexts(
-                    SealedKernelMmu::new(AliasGuardedMmu::<_, 32>::new(SafeAarch64Mmu::new(
-                        &mut *self.mmu,
-                    ))),
-                    StormGuardedIrqChip::new(
-                        IRQ_STORM_STREAK_LIMIT,
-                        SafeGicV2::<_, 16>::new(&mut self.interrupts.gic),
-                    ),
-                    SafeGenericTimer::new(&mut self.interrupts.timer),
-                    SafeAarch64ContextBank::new(&mut *self.el0),
-                ),
-            ));
-
-            let schedule = MinBudgetSchedule::new(
-                MIN_SCHED_SLICE,
-                SafeSchedule::new(
+        self.interrupts.with_probe_platform::<32, _>(
+            cpu,
+            self.traps,
+            self.mmu,
+            self.el0,
+            |mut platform| {
+                let mut rr = RoundRobinSchedule::<8>::new();
+                let mut safe_schedule = SafeSchedule::new(
                     MAX_KERNEL_DOMAINS,
                     8,
                     RUNTIME_SLICE_WINDOW,
                     PROBE_TICK_CLAMP,
-                    RoundRobinSchedule::<8>::new(),
-                ),
-            );
-            let mut space = SafeProcessSpace::new(
-                MAX_KERNEL_DOMAINS,
-                8,
-                ProcessTable::<_, _, 8, 8>::new(schedule, OwnedPageSpace::<_, 16>::new(&mut pool)),
-            );
+                    &mut rr as &mut dyn badger_core::Schedule,
+                );
+                let mut schedule = MinBudgetSchedule::new(
+                    MIN_SCHED_SLICE,
+                    &mut safe_schedule as &mut dyn badger_core::Schedule,
+                );
+                let mut page_space = OwnedPageSpace::<_, 16>::new(&mut pool);
+                let mut table = ProcessTable::<_, _, 8, 8>::new(
+                    &mut schedule as &mut dyn badger_core::Schedule,
+                    &mut page_space as &mut dyn badger_core::PageSpace,
+                );
+                let mut space = SafeProcessSpace::new(MAX_KERNEL_DOMAINS, 8, &mut table);
 
-            let dom1 = DomainId::new(1);
-            let dom2 = DomainId::new(2);
-            let dom3 = DomainId::new(3);
-            let two_pages = RamQuota::from_pages(2).expect("2-page RamQuota");
+                let dom1 = DomainId::new(1);
+                let dom2 = DomainId::new(2);
+                let dom3 = DomainId::new(3);
+                let two_pages = RamQuota::from_pages(2).expect("2-page RamQuota");
 
-            // 1. Spawn Process 1 (RamQuota = 1 Exclusive page after code freeze -> 2-page cap tested):
-            let bp1 = ProcessBlueprint::new(
-                SandboxProfile::APPLICATION,
-                8,
-                ProcessSpec::new(
-                    TaskBootstrap::new(
+                // 1. Spawn Process 1 (RamQuota = 1 Exclusive page after code freeze -> 2-page cap tested):
+                let bp1 = ProcessBlueprint::new(
+                    SandboxProfile::APPLICATION,
+                    8,
+                    ProcessSpec::new(
+                        TaskBootstrap::new(
+                            dom1,
+                            code_vpage.raw(),
+                            PROBE_USER_STACK_TOP,
+                            data_vpage.raw(),
+                        )
+                        .expect("valid dom1 TaskBootstrap"),
+                        ProcessQuota::new(
+                            PROBE_EL0_SLICE,
+                            CpuQuota::new(PROBE_CPU_BUDGET, PROBE_CPU_PERIOD)
+                                .expect("valid dom1 CpuQuota"),
+                            RamQuota::from_pages(1).expect("1-page Exclusive RamQuota"),
+                        )
+                        .expect("valid dom1 ProcessQuota"),
+                    ),
+                );
+                assert_eq!(
+                    space.spawn(bp1, &mut platform),
+                    Ok(ScheduleDecision::SwitchTo(dom1))
+                );
+                let ProcessMemoryOutcome::Allocated(code1) = space
+                    .apply_memory(
                         dom1,
-                        code_vpage.raw(),
-                        PROBE_USER_STACK_TOP,
-                        data_vpage.raw(),
+                        ProcessMemoryOp::AllocateAndMap {
+                            vpage: code_vpage,
+                            access: PageAccess::ReadWrite,
+                        },
+                        &mut platform,
                     )
-                    .expect("valid dom1 TaskBootstrap"),
-                    ProcessQuota::new(
-                        PROBE_EL0_SLICE,
-                        CpuQuota::new(PROBE_CPU_BUDGET, PROBE_CPU_PERIOD)
-                            .expect("valid dom1 CpuQuota"),
-                        RamQuota::from_pages(1).expect("1-page Exclusive RamQuota"),
+                    .expect("failed to allocate dom1 code page")
+                else {
+                    unreachable!("AllocateAndMap yields Allocated");
+                };
+                // 2nd Exclusive allocation before freezing code1 exceeds 1-page RamQuota:
+                assert_eq!(
+                    space.apply_memory(
+                        dom1,
+                        ProcessMemoryOp::AllocateAndMap {
+                            vpage: over_vpage,
+                            access: PageAccess::ReadWrite,
+                        },
+                        &mut platform,
+                    ),
+                    Err(ProcessFault::Capability(CapFault::Memory(
+                        MemoryFault::Pool(FrameFault::QuotaExceeded)
+                    ))),
+                    "SafeProcessSpace failed to enforce 1-page Exclusive RamQuota on Domain 1"
+                );
+                El0Program::ComputeLoop.install_into(code_vpage);
+                space
+                    .apply_memory(
+                        dom1,
+                        ProcessMemoryOp::FreezeAndRemap {
+                            slot: code1.slot(),
+                            vpage: code_vpage,
+                            access: PageAccess::ReadExecute,
+                        },
+                        &mut platform,
                     )
-                    .expect("valid dom1 ProcessQuota"),
-                ),
-            );
-            assert_eq!(
-                space.spawn(bp1, &mut platform),
-                Ok(ScheduleDecision::SwitchTo(dom1))
-            );
-            let ProcessMemoryOutcome::Allocated(code1) = space
-                .apply_memory(
-                    dom1,
-                    ProcessMemoryOp::AllocateAndMap {
-                        vpage: code_vpage,
-                        access: PageAccess::ReadWrite,
-                    },
-                    &mut platform,
-                )
-                .expect("failed to allocate dom1 code page")
-            else {
-                unreachable!("AllocateAndMap yields Allocated");
-            };
-            // 2nd Exclusive allocation before freezing code1 exceeds 1-page RamQuota:
-            assert_eq!(
-                space.apply_memory(
-                    dom1,
-                    ProcessMemoryOp::AllocateAndMap {
-                        vpage: over_vpage,
-                        access: PageAccess::ReadWrite,
-                    },
-                    &mut platform,
-                ),
-                Err(ProcessFault::Capability(CapFault::Memory(
-                    MemoryFault::Pool(FrameFault::QuotaExceeded)
-                ))),
-                "SafeProcessSpace failed to enforce 1-page Exclusive RamQuota on Domain 1"
-            );
-            El0Program::ComputeLoop.install_into(code_vpage);
-            space
-                .apply_memory(
-                    dom1,
-                    ProcessMemoryOp::FreezeAndRemap {
-                        slot: code1.slot(),
-                        vpage: code_vpage,
-                        access: PageAccess::ReadExecute,
-                    },
-                    &mut platform,
-                )
-                .expect("failed to freeze dom1 code page");
-            // Freezing code1 credited Domain 1's Exclusive quota back to 0/1 -> data_vpage now succeeds:
-            space
-                .apply_memory(
-                    dom1,
-                    ProcessMemoryOp::AllocateAndMap {
-                        vpage: data_vpage,
-                        access: PageAccess::ReadWrite,
-                    },
-                    &mut platform,
-                )
-                .expect("failed to allocate dom1 data/stack page after code freeze");
-            MappedWordSlot::at_offset(data_vpage, 0).store(0);
-            MappedWordSlot::at_offset(data_vpage, 1).store(0);
+                    .expect("failed to freeze dom1 code page");
+                // Freezing code1 credited Domain 1's Exclusive quota back to 0/1 -> data_vpage now succeeds:
+                space
+                    .apply_memory(
+                        dom1,
+                        ProcessMemoryOp::AllocateAndMap {
+                            vpage: data_vpage,
+                            access: PageAccess::ReadWrite,
+                        },
+                        &mut platform,
+                    )
+                    .expect("failed to allocate dom1 data/stack page after code freeze");
+                MappedWordSlot::at_offset(data_vpage, 0).store(0);
+                MappedWordSlot::at_offset(data_vpage, 1).store(0);
 
-            // 2. Spawn Process 2 via El0ProcessSeed at identical VAs in ASID 2:
-            let bp2 = ProcessBlueprint::new(
-                SandboxProfile::APPLICATION,
-                8,
-                ProcessSpec::new(
-                    TaskBootstrap::new(
-                        dom2,
-                        code_vpage.raw(),
-                        PROBE_USER_STACK_TOP,
-                        data_vpage.raw(),
-                    )
-                    .expect("valid dom2 TaskBootstrap"),
-                    ProcessQuota::new(
-                        PROBE_EL0_SLICE,
-                        CpuQuota::unbounded(PROBE_CPU_PERIOD),
-                        two_pages,
-                    )
-                    .expect("valid dom2 ProcessQuota"),
-                ),
-            );
-            assert_eq!(
-                El0ProcessSeed::new(bp2, El0Program::SyscallTask, code_vpage, data_vpage)
-                    .spawn_and_load(&mut space, &mut platform),
-                ScheduleDecision::Unchanged(dom1)
-            );
-            platform
-                .apply(KernelIntent::ActivateDomain(dom1))
-                .expect("failed to restore dom1 before entering EL0");
-            platform
-                .apply(KernelIntent::ArmTimer(PROBE_EL0_SLICE))
-                .expect("failed to arm 1ms preemption timer for EL0 probe");
-
-            // 3. Drive real hardware EL0 preemption, ASID switches, and CpuQuota throttling via EventTarget:
-            let mut trial = PreemptionProbeTarget::new(&mut space, data_vpage);
-            for _ in 0..64 {
-                platform.next_event().deliver(&mut platform, &mut trial);
-                if trial.milestone == PreemptionMilestone::Verified {
-                    break;
-                }
-            }
-            assert_eq!(
-                trial.milestone,
-                PreemptionMilestone::Verified,
-                "EL0 preemption + CpuQuota throttle/replenish cycle did not complete"
-            );
-
-            // Confirm resumed Domain 1 advances its counter with intact GPR/SIMD/TPIDR_EL0 state:
-            for _ in 0..8 {
-                let _ = platform.next_event();
+                // 2. Spawn Process 2 via El0ProcessSeed at identical VAs in ASID 2:
+                let bp2 = ProcessBlueprint::new(
+                    SandboxProfile::APPLICATION,
+                    8,
+                    ProcessSpec::new(
+                        TaskBootstrap::new(
+                            dom2,
+                            code_vpage.raw(),
+                            PROBE_USER_STACK_TOP,
+                            data_vpage.raw(),
+                        )
+                        .expect("valid dom2 TaskBootstrap"),
+                        ProcessQuota::new(
+                            PROBE_EL0_SLICE,
+                            CpuQuota::unbounded(PROBE_CPU_PERIOD),
+                            two_pages,
+                        )
+                        .expect("valid dom2 ProcessQuota"),
+                    ),
+                );
+                assert_eq!(
+                    El0ProcessSeed::new(bp2, El0Program::SyscallTask, code_vpage, data_vpage)
+                        .spawn_and_load(&mut space, &mut platform),
+                    ScheduleDecision::Unchanged(dom1)
+                );
                 platform
                     .apply(KernelIntent::ActivateDomain(dom1))
-                    .expect("failed to inspect dom1 memory");
-                if MappedWordSlot::at_offset(data_vpage, 0).load() > 0 {
-                    break;
+                    .expect("failed to restore dom1 before entering EL0");
+                platform
+                    .apply(KernelIntent::ArmTimer(PROBE_EL0_SLICE))
+                    .expect("failed to arm 1ms preemption timer for EL0 probe");
+
+                // 3. Drive real hardware EL0 preemption, ASID switches, and CpuQuota throttling via EventTarget:
+                let mut trial = PreemptionProbeTarget::new(&mut space, data_vpage);
+                for _ in 0..64 {
+                    platform.next_event().deliver(&mut platform, &mut trial);
+                    if trial.milestone == PreemptionMilestone::Verified {
+                        break;
+                    }
                 }
-            }
-            assert!(
-                MappedWordSlot::at_offset(data_vpage, 0).load() > 0,
-                "Domain 1 EL0 compute loop never advanced its iteration counter"
-            );
-            assert_eq!(
+                assert_eq!(
+                    trial.milestone,
+                    PreemptionMilestone::Verified,
+                    "EL0 preemption + CpuQuota throttle/replenish cycle did not complete"
+                );
+
+                // Confirm resumed Domain 1 advances its counter with intact GPR/SIMD/TPIDR_EL0 state:
+                for _ in 0..8 {
+                    let _ = platform.next_event();
+                    platform
+                        .apply(KernelIntent::ActivateDomain(dom1))
+                        .expect("failed to inspect dom1 memory");
+                    if MappedWordSlot::at_offset(data_vpage, 0).load() > 0 {
+                        break;
+                    }
+                }
+                assert!(
+                    MappedWordSlot::at_offset(data_vpage, 0).load() > 0,
+                    "Domain 1 EL0 compute loop never advanced its iteration counter"
+                );
+                assert_eq!(
                 MappedWordSlot::at_offset(data_vpage, 1).load(),
                 EL0_INTACT_SENTINEL,
                 "Domain 1 GPR/SIMD/TPIDR_EL0 registers were corrupted across EL0 context switches"
             );
-            space
-                .advance(
-                    ProcessStep::Transition {
-                        domain: dom1,
-                        action: TaskTransition::Terminate(ExitReason::Normal(0)),
-                    },
-                    &mut platform,
-                )
-                .expect("failed to terminate dom1");
-
-            // 4. Spawn Domain 3 (PURE_COMPUTATION) attempting direct `mrs x0, cntpct_el0`:
-            let bp3 = ProcessBlueprint::new(
-                SandboxProfile::PURE_COMPUTATION,
-                4,
-                ProcessSpec::new(
-                    TaskBootstrap::new(dom3, code_vpage.raw(), PROBE_USER_STACK_TOP, 0)
-                        .expect("valid dom3 TaskBootstrap"),
-                    ProcessQuota::new(
-                        PROBE_EL0_SLICE,
-                        CpuQuota::unbounded(PROBE_CPU_PERIOD),
-                        two_pages,
+                space
+                    .advance(
+                        ProcessStep::Transition {
+                            domain: dom1,
+                            action: TaskTransition::Terminate(ExitReason::Normal(0)),
+                        },
+                        &mut platform,
                     )
-                    .expect("valid dom3 ProcessQuota"),
-                ),
-            );
-            El0ProcessSeed::new(bp3, El0Program::TimerTrapProbe, code_vpage, data_vpage)
-                .spawn_and_load(&mut space, &mut platform);
+                    .expect("failed to terminate dom1");
 
-            let mut lockdown = TimerLockdownTarget::new(&mut space, code_vpage.raw());
-            for _ in 0..8 {
-                platform.next_event().deliver(&mut platform, &mut lockdown);
-                if lockdown.contained.is_some() {
-                    break;
+                // 4. Spawn Domain 3 (PURE_COMPUTATION) attempting direct `mrs x0, cntpct_el0`:
+                let bp3 = ProcessBlueprint::new(
+                    SandboxProfile::PURE_COMPUTATION,
+                    4,
+                    ProcessSpec::new(
+                        TaskBootstrap::new(dom3, code_vpage.raw(), PROBE_USER_STACK_TOP, 0)
+                            .expect("valid dom3 TaskBootstrap"),
+                        ProcessQuota::new(
+                            PROBE_EL0_SLICE,
+                            CpuQuota::unbounded(PROBE_CPU_PERIOD),
+                            two_pages,
+                        )
+                        .expect("valid dom3 ProcessQuota"),
+                    ),
+                );
+                El0ProcessSeed::new(bp3, El0Program::TimerTrapProbe, code_vpage, data_vpage)
+                    .spawn_and_load(&mut space, &mut platform);
+
+                let mut lockdown = TimerLockdownTarget::new(&mut space, code_vpage.raw());
+                for _ in 0..8 {
+                    platform.next_event().deliver(&mut platform, &mut lockdown);
+                    if lockdown.contained.is_some() {
+                        break;
+                    }
                 }
-            }
-            assert_eq!(
-                lockdown.contained,
-                Some(dom3),
-                "CNTKCTL_EL1 failed to trap unauthorized EL0 CNTPCT_EL0 read"
-            );
+                assert_eq!(
+                    lockdown.contained,
+                    Some(dom3),
+                    "CNTKCTL_EL1 failed to trap unauthorized EL0 CNTPCT_EL0 read"
+                );
 
-            platform
-                .apply(KernelIntent::DisarmTimer)
-                .expect("failed to disarm timer after EL0 self-test");
-            platform
-                .apply(KernelIntent::ActivateDomain(DomainId::KERNEL))
-                .expect("failed to restore KERNEL domain after EL0 self-test");
-        }
+                platform
+                    .apply(KernelIntent::DisarmTimer)
+                    .expect("failed to disarm timer after EL0 self-test");
+                platform
+                    .apply(KernelIntent::ActivateDomain(DomainId::KERNEL))
+                    .expect("failed to restore KERNEL domain after EL0 self-test");
+            },
+        );
 
         assert_eq!(
             pool.available(),
@@ -1438,170 +1497,165 @@ impl<'a> El0IpcProbe<'a> {
             VirtualPage::from_aligned(PROBE_OVER_QUOTA_VPAGE).expect("aligned envelope VA");
         let mut pool = ContiguousFramePool::<1>::new(FreeRamWindow::new(16).span());
 
-        {
-            let mut platform = AsidCompensatedPlatform::new(Aarch64Platform::new(
-                cpu,
-                &mut *self.traps,
-                HardwareSubstrate::with_contexts(
-                    SealedKernelMmu::new(AliasGuardedMmu::<_, 32>::new(SafeAarch64Mmu::new(
-                        &mut *self.mmu,
-                    ))),
-                    StormGuardedIrqChip::new(
-                        IRQ_STORM_STREAK_LIMIT,
-                        SafeGicV2::<_, 16>::new(&mut self.interrupts.gic),
-                    ),
-                    SafeGenericTimer::new(&mut self.interrupts.timer),
-                    SafeAarch64ContextBank::new(&mut *self.el0),
-                ),
-            ));
-
-            let schedule = MinBudgetSchedule::new(
-                MIN_SCHED_SLICE,
-                SafeSchedule::new(
+        self.interrupts.with_probe_platform::<32, _>(
+            cpu,
+            self.traps,
+            self.mmu,
+            self.el0,
+            |mut platform| {
+                let mut rr = RoundRobinSchedule::<8>::new();
+                let mut safe_schedule = SafeSchedule::new(
                     MAX_KERNEL_DOMAINS,
                     8,
                     RUNTIME_SLICE_WINDOW,
                     PROBE_TICK_CLAMP,
-                    RoundRobinSchedule::<8>::new(),
-                ),
-            );
-            let mut processes = SafeProcessSpace::new(
-                MAX_KERNEL_DOMAINS,
-                8,
-                ProcessTable::<_, _, 8, 8>::new(schedule, OwnedPageSpace::<_, 16>::new(&mut pool)),
-            );
-            let mut endpoints = SafeEndpointBank::new(16, 8, RendezvousEndpointBank::<8, 4>::new());
+                    &mut rr as &mut dyn badger_core::Schedule,
+                );
+                let mut schedule = MinBudgetSchedule::new(
+                    MIN_SCHED_SLICE,
+                    &mut safe_schedule as &mut dyn badger_core::Schedule,
+                );
+                let mut page_space = OwnedPageSpace::<_, 16>::new(&mut pool);
+                let mut table = ProcessTable::<_, _, 8, 8>::new(
+                    &mut schedule as &mut dyn badger_core::Schedule,
+                    &mut page_space as &mut dyn badger_core::PageSpace,
+                );
+                let mut processes = SafeProcessSpace::new(MAX_KERNEL_DOMAINS, 8, &mut table);
+                let mut raw_endpoints = RendezvousEndpointBank::<8, 4>::new();
+                let mut endpoints =
+                    SafeEndpointBank::new(16, 8, &mut raw_endpoints as &mut dyn EndpointBank);
 
-            let endpoint = EndpointId::new(1);
-            let epoch0 = endpoints
-                .open_endpoint(endpoint)
-                .expect("failed to open IPC endpoint 1");
+                let endpoint = EndpointId::new(1);
+                let epoch0 = endpoints
+                    .open_endpoint(endpoint)
+                    .expect("failed to open IPC endpoint 1");
 
-            let dom1 = DomainId::new(1);
-            let dom2 = DomainId::new(2);
-            let quota = ProcessQuota::new(
-                PROBE_EL0_SLICE,
-                CpuQuota::unbounded(PROBE_CPU_PERIOD),
-                RamQuota::from_pages(4).expect("4-page RamQuota"),
-            )
-            .expect("valid IPC ProcessQuota");
-
-            let bp1 = ProcessBlueprint::new(
-                SandboxProfile::APPLICATION,
-                8,
-                ProcessSpec::new(
-                    TaskBootstrap::new(
-                        dom1,
-                        code_vpage.raw(),
-                        PROBE_USER_STACK_TOP,
-                        data_vpage.raw(),
-                    )
-                    .expect("valid dom1 bootstrap"),
-                    quota,
-                ),
-            );
-            let bp2 = ProcessBlueprint::new(
-                SandboxProfile::APPLICATION,
-                8,
-                ProcessSpec::new(
-                    TaskBootstrap::new(
-                        dom2,
-                        code_vpage.raw(),
-                        PROBE_USER_STACK_TOP,
-                        data_vpage.raw(),
-                    )
-                    .expect("valid dom2 bootstrap"),
-                    quota,
-                ),
-            );
-
-            // Spawn & load EL0 Client (dom1, slots 0..1) and EL0 Server (dom2, slots 0..1):
-            assert_eq!(
-                El0ProcessSeed::new(bp1, El0Program::IpcClient, code_vpage, data_vpage)
-                    .spawn_and_load(&mut processes, &mut platform),
-                ScheduleDecision::SwitchTo(dom1)
-            );
-            assert_eq!(
-                El0ProcessSeed::new(bp2, El0Program::IpcServer, code_vpage, data_vpage)
-                    .spawn_and_load(&mut processes, &mut platform),
-                ScheduleDecision::Unchanged(dom1)
-            );
-
-            let mut reaction =
-                IpcReaction::with_active(processes, endpoints, dom1, CoreReaction::new());
-
-            // Grant Bidirectional ChannelCaps at slot 2 in both dom1 and dom2:
-            assert_eq!(
-                reaction.apply_capability(
-                    ProcessCapOp::Grant {
-                        domain: dom1,
-                        cap: Capability::Channel(ChannelCap::with_epoch(
-                            endpoint,
-                            ChannelRights::Bidirectional,
-                            epoch0,
-                        )),
-                    },
-                    &mut platform,
-                ),
-                Ok(ProcessCapOutcome::Granted(CapSlot::new(2)))
-            );
-            assert_eq!(
-                reaction.apply_capability(
-                    ProcessCapOp::Grant {
-                        domain: dom2,
-                        cap: Capability::Channel(ChannelCap::with_epoch(
-                            endpoint,
-                            ChannelRights::Bidirectional,
-                            epoch0,
-                        )),
-                    },
-                    &mut platform,
-                ),
-                Ok(ProcessCapOutcome::Granted(CapSlot::new(2)))
-            );
-
-            // Allocate 4 KiB Exclusive envelope page at slot 3 in dom1:
-            let ProcessMemoryOutcome::Allocated(env_alloc) = reaction
-                .apply_memory(
-                    dom1,
-                    ProcessMemoryOp::AllocateAndMap {
-                        vpage: envelope_vpage,
-                        access: PageAccess::ReadWrite,
-                    },
-                    &mut platform,
+                let dom1 = DomainId::new(1);
+                let dom2 = DomainId::new(2);
+                let quota = ProcessQuota::new(
+                    PROBE_EL0_SLICE,
+                    CpuQuota::unbounded(PROBE_CPU_PERIOD),
+                    RamQuota::from_pages(4).expect("4-page RamQuota"),
                 )
-                .expect("failed to allocate IPC envelope page in dom1")
-            else {
-                unreachable!("AllocateAndMap yields Allocated");
-            };
-            assert_eq!(env_alloc.slot(), CapSlot::new(3));
+                .expect("valid IPC ProcessQuota");
 
-            platform
-                .apply(KernelIntent::ActivateDomain(dom1))
-                .expect("failed to activate dom1 before EL0 IPC trial");
+                let bp1 = ProcessBlueprint::new(
+                    SandboxProfile::APPLICATION,
+                    8,
+                    ProcessSpec::new(
+                        TaskBootstrap::new(
+                            dom1,
+                            code_vpage.raw(),
+                            PROBE_USER_STACK_TOP,
+                            data_vpage.raw(),
+                        )
+                        .expect("valid dom1 bootstrap"),
+                        quota,
+                    ),
+                );
+                let bp2 = ProcessBlueprint::new(
+                    SandboxProfile::APPLICATION,
+                    8,
+                    ProcessSpec::new(
+                        TaskBootstrap::new(
+                            dom2,
+                            code_vpage.raw(),
+                            PROBE_USER_STACK_TOP,
+                            data_vpage.raw(),
+                        )
+                        .expect("valid dom2 bootstrap"),
+                        quota,
+                    ),
+                );
 
-            let layout = IpcProbeLayout {
-                data_vpage,
-                envelope_vpage,
-                envelope_frame: env_alloc.frame(),
-            };
-            let mut target = IpcProbeTarget::new(&mut reaction, layout, endpoint);
-            for _ in 0..16 {
-                platform.next_event().deliver(&mut platform, &mut target);
-                if target.stage == IpcProbeStage::Verified {
-                    break;
+                // Spawn & load EL0 Client (dom1, slots 0..1) and EL0 Server (dom2, slots 0..1):
+                assert_eq!(
+                    El0ProcessSeed::new(bp1, El0Program::IpcClient, code_vpage, data_vpage)
+                        .spawn_and_load(&mut processes, &mut platform),
+                    ScheduleDecision::SwitchTo(dom1)
+                );
+                assert_eq!(
+                    El0ProcessSeed::new(bp2, El0Program::IpcServer, code_vpage, data_vpage)
+                        .spawn_and_load(&mut processes, &mut platform),
+                    ScheduleDecision::Unchanged(dom1)
+                );
+
+                let mut reaction =
+                    IpcReaction::with_active(processes, endpoints, dom1, CoreReaction::new());
+
+                // Grant Bidirectional ChannelCaps at slot 2 in both dom1 and dom2:
+                assert_eq!(
+                    reaction.apply_capability(
+                        ProcessCapOp::Grant {
+                            domain: dom1,
+                            cap: Capability::Channel(ChannelCap::with_epoch(
+                                endpoint,
+                                ChannelRights::Bidirectional,
+                                epoch0,
+                            )),
+                        },
+                        &mut platform,
+                    ),
+                    Ok(ProcessCapOutcome::Granted(CapSlot::new(2)))
+                );
+                assert_eq!(
+                    reaction.apply_capability(
+                        ProcessCapOp::Grant {
+                            domain: dom2,
+                            cap: Capability::Channel(ChannelCap::with_epoch(
+                                endpoint,
+                                ChannelRights::Bidirectional,
+                                epoch0,
+                            )),
+                        },
+                        &mut platform,
+                    ),
+                    Ok(ProcessCapOutcome::Granted(CapSlot::new(2)))
+                );
+
+                // Allocate 4 KiB Exclusive envelope page at slot 3 in dom1:
+                let ProcessMemoryOutcome::Allocated(env_alloc) = reaction
+                    .apply_memory(
+                        dom1,
+                        ProcessMemoryOp::AllocateAndMap {
+                            vpage: envelope_vpage,
+                            access: PageAccess::ReadWrite,
+                        },
+                        &mut platform,
+                    )
+                    .expect("failed to allocate IPC envelope page in dom1")
+                else {
+                    unreachable!("AllocateAndMap yields Allocated");
+                };
+                assert_eq!(env_alloc.slot(), CapSlot::new(3));
+
+                platform
+                    .apply(KernelIntent::ActivateDomain(dom1))
+                    .expect("failed to activate dom1 before EL0 IPC trial");
+
+                let layout = IpcProbeLayout {
+                    data_vpage,
+                    envelope_vpage,
+                    envelope_frame: env_alloc.frame(),
+                };
+                let mut target = IpcProbeTarget::new(&mut reaction, layout, endpoint);
+                for _ in 0..16 {
+                    platform.next_event().deliver(&mut platform, &mut target);
+                    if target.stage == IpcProbeStage::Verified {
+                        break;
+                    }
                 }
-            }
-            assert_eq!(
-                target.stage,
-                IpcProbeStage::Verified,
-                "EL0 <-> EL0 unified IPC hardware probe did not reach Verified stage"
-            );
+                assert_eq!(
+                    target.stage,
+                    IpcProbeStage::Verified,
+                    "EL0 <-> EL0 unified IPC hardware probe did not reach Verified stage"
+                );
 
-            platform
-                .apply(KernelIntent::ActivateDomain(DomainId::KERNEL))
-                .expect("failed to restore KERNEL domain after IPC probe");
-        }
+                platform
+                    .apply(KernelIntent::ActivateDomain(DomainId::KERNEL))
+                    .expect("failed to restore KERNEL domain after IPC probe");
+            },
+        );
 
         assert_eq!(
             pool.available(),
@@ -1681,10 +1735,89 @@ type BaseReaction = crate::desktop::DisplayIrqReaction<CoreReaction>;
 #[cfg(not(feature = "profile-desktop"))]
 type BaseReaction = CoreReaction;
 
-/// Decorated runtime `badger-core` reaction pipeline driving preemptive scheduling and timekeeping.
-type RuntimeReaction = ClampedTickReaction<
-    ScheduledReaction<MinBudgetSchedule<SafeSchedule<RoundRobinSchedule<32>>>, BaseReaction>,
->;
+/// Named envelope encapsulating the runtime preemptive scheduler stack (`R15`).
+struct GuardedSchedule {
+    inner: MinBudgetSchedule<SafeSchedule<RoundRobinSchedule<32>>>,
+}
+
+impl GuardedSchedule {
+    const fn from_inner(inner: MinBudgetSchedule<SafeSchedule<RoundRobinSchedule<32>>>) -> Self {
+        Self { inner }
+    }
+
+    fn runtime() -> Self {
+        Self::from_inner(MinBudgetSchedule::new(
+            MIN_SCHED_SLICE,
+            SafeSchedule::new(
+                MAX_KERNEL_DOMAINS,
+                MAX_SCHEDULED_TASKS,
+                RUNTIME_SLICE_WINDOW,
+                REACTION_TICK_CEILING,
+                RoundRobinSchedule::new(),
+            ),
+        ))
+    }
+}
+
+impl badger_core::Schedule for GuardedSchedule {
+    fn admit(&mut self, spec: ProcessSpec) -> Result<ScheduleDecision, badger_core::ScheduleFault> {
+        self.inner.admit(spec)
+    }
+
+    fn on_tick(&mut self, delta_ns: u64) -> ScheduleDecision {
+        self.inner.on_tick(delta_ns)
+    }
+
+    fn transition_task(
+        &mut self,
+        domain: DomainId,
+        action: TaskTransition,
+    ) -> Result<ScheduleDecision, badger_core::ScheduleFault> {
+        self.inner.transition_task(domain, action)
+    }
+
+    fn fault_active(&mut self, kind: FaultKind) -> Option<badger_core::FaultOutcome> {
+        self.inner.fault_active(kind)
+    }
+}
+
+/// Named envelope encapsulating the decorated runtime `badger-core` reaction pipeline (`R15`).
+pub struct RuntimeReaction {
+    inner: ClampedTickReaction<
+        ScheduledReaction<&'static mut dyn badger_core::Schedule, BaseReaction>,
+    >,
+}
+
+impl RuntimeReaction {
+    const fn from_inner(
+        inner: ClampedTickReaction<
+            ScheduledReaction<&'static mut dyn badger_core::Schedule, BaseReaction>,
+        >,
+    ) -> Self {
+        Self { inner }
+    }
+
+    fn new(base: BaseReaction) -> Self {
+        let schedule: &'static mut dyn badger_core::Schedule =
+            RUNTIME_SCHEDULE.take().insert(GuardedSchedule::runtime());
+        Self::from_inner(ClampedTickReaction::new(
+            REACTION_TICK_CEILING,
+            ScheduledReaction::new(schedule, base),
+        ))
+    }
+}
+
+impl Reaction for RuntimeReaction {
+    fn react(&mut self, event: KernelEvent, platform: &mut dyn Platform) {
+        self.inner.react(event, platform);
+    }
+}
+
+impl TimeSource for RuntimeReaction {
+    fn uptime(&self) -> badger_core::MonotonicClock {
+        self.inner.uptime()
+    }
+}
 
 /// Concrete [`badger_core::LiveKernel`] type produced by [`Aarch64HardwareKernel`].
 pub type LiveAarch64Microkernel = ActiveMicrokernel<GuardedAarch64Platform, RuntimeReaction>;
@@ -1728,30 +1861,15 @@ impl<V: VectorBlueprint, M: MmuBlueprint, G: GicBlueprint, T: TimerBlueprint, E:
             self.execution
                 .initialize(console, &mut live_mmu, &mut live_interrupts, &mut traps);
 
-        let runtime_schedule = MinBudgetSchedule::new(
-            MIN_SCHED_SLICE,
-            SafeSchedule::new(
-                MAX_KERNEL_DOMAINS,
-                MAX_SCHEDULED_TASKS,
-                RUNTIME_SLICE_WINDOW,
-                REACTION_TICK_CEILING,
-                RoundRobinSchedule::new(),
-            ),
-        );
-
         #[cfg(feature = "profile-desktop")]
         let base_reaction = crate::desktop::DisplayIrqReaction::new(CoreReaction::new());
         #[cfg(not(feature = "profile-desktop"))]
         let base_reaction = CoreReaction::new();
 
-        LoggedKernel::new(Microkernel::with_reaction(
-            live_interrupts.into_periodic_platform(live_exec.cpu, traps, live_mmu, live_exec.el0),
-            ClampedTickReaction::new(
-                REACTION_TICK_CEILING,
-                ScheduledReaction::new(runtime_schedule, base_reaction),
-            ),
-        ))
-        .boot(console)
+        let platform =
+            live_interrupts.into_periodic_platform(live_exec.cpu, traps, live_mmu, live_exec.el0);
+        let reaction = RuntimeReaction::new(base_reaction);
+        LoggedKernel::new(Microkernel::with_reaction(platform, reaction)).boot(console)
     }
 }
 

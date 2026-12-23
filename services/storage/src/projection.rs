@@ -966,10 +966,15 @@ mod tests {
         let dst_vault = FakeContentVault::<64, 2122>::new(64);
         let mut dst_portal = VaultProjectPortal::create_empty(dst_vault, pid).unwrap();
         {
-            let p_sink = PortalProjectionSink::new(&mut dst_portal, true);
-            let bounded = MaxSizeBoundedSink::new(p_sink, 8, 1024);
-            let fat_safe = Fat32SafeProjectionSink::new(bounded);
-            let mut audited = AuditedProjectionSink::new(fat_safe, RingProjectionLog::<8>::new());
+            let mut p_sink = PortalProjectionSink::new(&mut dst_portal, true);
+            let mut bounded =
+                MaxSizeBoundedSink::new(&mut p_sink as &mut dyn ProjectionSink, 8, 1024);
+            let mut fat_safe =
+                Fat32SafeProjectionSink::new(&mut bounded as &mut dyn ProjectionSink);
+            let mut audited = AuditedProjectionSink::new(
+                &mut fat_safe as &mut dyn ProjectionSink,
+                RingProjectionLog::<8>::new(),
+            );
             let transferred = ZipProjectionSource::new(&zip_buf[..zip_len])
                 .drive(&mut audited)
                 .unwrap();

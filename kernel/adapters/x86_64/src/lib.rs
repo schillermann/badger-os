@@ -21,8 +21,8 @@ compile_error!(
 use core::arch::asm;
 
 use badger_core::{
-    AsidCompensatedPlatform, Console, CounterFrequency, HardwareSubstrate, Kernel, LoggedKernel,
-    Microkernel, Scribe,
+    AsidCompensatedPlatform, Console, CounterFrequency, HardwareSubstrate, IrqChip, Kernel,
+    LoggedKernel, Microkernel, Mmu, Platform, Scribe, Timer,
 };
 use badger_x86_64::{
     AcpiBoardTopology, AcpiDiscovery, AcpiFault, AcpiMemory, AcpiTables, ApicIrqChip, ApicTimer,
@@ -275,31 +275,38 @@ impl<'a> UefiBootHandoff<'a> {
             .map_or(IOAPIC_DEFAULT_PHYS, |desc| desc.phys_base());
 
         let mut page_table_pool = [X86PageTable::empty(); 16];
-        let mmu = SafeX86Mmu::new(X86Mmu::<HardwareCr3TlbFence, 8>::new(
+        let mut mmu = SafeX86Mmu::new(X86Mmu::<HardwareCr3TlbFence, 8>::new(
             HardwareCr3TlbFence::new(),
             0x0010_0000,
             &mut page_table_pool,
         ));
-        let irq_chip = CountedIrqChip::new(SafeApicIrqChip::new(ApicIrqChip::new(
-            BoundedMmio::new(HardwareMmioBus::new(lapic_phys), APIC_MMIO_SPAN),
-            BoundedMmio::new(HardwareMmioBus::new(ioapic_phys), APIC_MMIO_SPAN),
-        )));
+        let lapic_mmio = BoundedMmio::new(HardwareMmioBus::new(lapic_phys), APIC_MMIO_SPAN);
+        let ioapic_mmio = BoundedMmio::new(HardwareMmioBus::new(ioapic_phys), APIC_MMIO_SPAN);
+        let mut safe_irq = SafeApicIrqChip::new(ApicIrqChip::new(lapic_mmio, ioapic_mmio));
+        let mut irq_chip = CountedIrqChip::new(&mut safe_irq as &mut dyn IrqChip);
         let freq = CounterFrequency::new(1_000_000).expect("non-zero frequency");
-        let timer = ApicTimer::new(
+        let mut timer = ApicTimer::new(
             BoundedMmio::new(HardwareMmioBus::new(lapic_phys), APIC_MMIO_SPAN),
             MonotonicTsc::new(HardwareRdtsc::new(), 0),
             freq,
             0,
         );
         let contexts = X86ContextBank::<16>::new();
-        let substrate = HardwareSubstrate::with_contexts(mmu, irq_chip, timer, contexts);
+        let substrate = HardwareSubstrate::with_contexts(
+            &mut mmu as &mut dyn Mmu,
+            &mut irq_chip as &mut dyn IrqChip,
+            &mut timer as &mut dyn Timer,
+            contexts,
+        );
         let iommu = VendorTaggedIommu::new(X86Iommu::<64>::new(), iommu_vendor);
         let cpu = X86_64Cpu::from_acpi_topology(HardwareX86CpuControl, 12, &topology);
 
-        let platform =
-            AsidCompensatedPlatform::new(AuditedX86Platform::new(IommuEnforcedPlatform::new(
-                X86_64Platform::new(cpu, RingTrapQueue::<32>::new(), substrate, iommu),
-            )));
+        let mut raw_platform =
+            X86_64Platform::new(cpu, RingTrapQueue::<32>::new(), substrate, iommu);
+        let mut iommu_platform = IommuEnforcedPlatform::new(&mut raw_platform as &mut dyn Platform);
+        let mut audited_platform =
+            AuditedX86Platform::new(&mut iommu_platform as &mut dyn Platform);
+        let platform = AsidCompensatedPlatform::new(&mut audited_platform as &mut dyn Platform);
 
         let kernel = LoggedKernel::new(Microkernel::new(platform));
         let _live = kernel.boot(console);
@@ -403,20 +410,28 @@ mod desktop_boot {
             );
             let clip = Rect::new(0, 0, fb_info.width(), fb_info.height());
             let compositor = DesktopCompositor::new();
-            let Ok(base) = GopFramebuffer::new(fb_info, pixels) else {
+            let Ok(mut base) = GopFramebuffer::new(fb_info, pixels) else {
                 return;
             };
             match fb_info.format() {
                 GopPixelFormat::Bgrx8888 => {
-                    let mut surface =
-                        CountedGopFramebuffer::new(ClippedGopFramebuffer::new(base, clip));
+                    let mut clipped = ClippedGopFramebuffer::new(base, clip);
+                    let mut surface = CountedGopFramebuffer::new(
+                        &mut clipped as &mut dyn badger_compositor::Framebuffer,
+                    );
                     let _ = compositor.render(&scene, &mut surface);
                 }
                 GopPixelFormat::Rgbx8888 => {
-                    let mut surface = CountedGopFramebuffer::new(ClippedGopFramebuffer::new(
-                        BgrSwizzledFramebuffer::new(base),
+                    let mut swizzled = BgrSwizzledFramebuffer::new(
+                        &mut base as &mut dyn badger_compositor::Framebuffer,
+                    );
+                    let mut clipped = ClippedGopFramebuffer::new(
+                        &mut swizzled as &mut dyn badger_compositor::Framebuffer,
                         clip,
-                    ));
+                    );
+                    let mut surface = CountedGopFramebuffer::new(
+                        &mut clipped as &mut dyn badger_compositor::Framebuffer,
+                    );
                     let _ = compositor.render(&scene, &mut surface);
                 }
             }

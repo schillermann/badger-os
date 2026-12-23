@@ -2533,12 +2533,7 @@ mod tests {
         ));
         let mut platform = FakePlatform::<8, 64>::new("sim", "EL1", caps);
 
-        let raw = FakeRootAuthority::<4>::new();
-        let safe = SafeRootAuthority::new(1, raw);
-        let filtered = RoleFilteredRootAuthority::apps_only(safe);
-        let counted = CountedRootAuthority::new(filtered);
-        let mut traced = TracedRootAuthority::new(counted, FakeConsole::<256>::new());
-
+        let mut safe = SafeRootAuthority::new(1, FakeRootAuthority::<4>::new());
         let slice = TimerQuantum::from_millis(5).unwrap();
         let driver = ServiceManifest::new(
             ServiceLabel::new("blk-drv").unwrap(),
@@ -2559,12 +2554,6 @@ mod tests {
         })
         .unwrap();
 
-        // Apps-only realm blocks hardware driver admission.
-        assert_eq!(
-            traced.admit(&driver, &mut processes, &mut platform),
-            Err(InitFault::RoleForbidden)
-        );
-
         let app = ServiceManifest::new(
             ServiceLabel::new("editor").unwrap(),
             ServiceRole::Application,
@@ -2579,20 +2568,41 @@ mod tests {
         )
         .unwrap();
 
-        let receipt = traced
-            .admit(&app, &mut processes, &mut platform)
-            .expect("app admitted");
-        // Second app hits CappedRootAuthority ceiling of 1.
-        assert_eq!(
-            traced.admit(&app, &mut processes, &mut platform),
-            Err(InitFault::QuotaExceeded)
-        );
+        {
+            let filtered = RoleFilteredRootAuthority::apps_only(&mut safe);
+            let mut traced = TracedRootAuthority::new(filtered, FakeConsole::<256>::new());
 
-        // Seal post-boot: even after revoking, no new admissions are allowed.
-        traced
+            // Apps-only realm blocks hardware driver admission.
+            assert_eq!(
+                traced.admit(&driver, &mut processes, &mut platform),
+                Err(InitFault::RoleForbidden)
+            );
+
+            let receipt = traced
+                .admit(&app, &mut processes, &mut platform)
+                .expect("app admitted");
+            // Second app hits CappedRootAuthority ceiling of 1.
+            assert_eq!(
+                traced.admit(&app, &mut processes, &mut platform),
+                Err(InitFault::QuotaExceeded)
+            );
+
+            traced
+                .revoke(receipt.domain(), &mut processes, &mut platform)
+                .expect("revoke app");
+            assert!(traced.console().text().unwrap().contains("[INIT] "));
+        }
+
+        // CountedRootAuthority observes admission and revocation counts over SafeRootAuthority.
+        let mut counted = CountedRootAuthority::new(&mut safe);
+        let receipt = counted
+            .admit(&app, &mut processes, &mut platform)
+            .expect("app re-admitted after revoke");
+        counted
             .revoke(receipt.domain(), &mut processes, &mut platform)
-            .expect("revoke app");
-        assert!(traced.console().text().unwrap().contains("[INIT] "));
+            .expect("revoke counted app");
+        assert_eq!(counted.counts().admitted(), 1);
+        assert_eq!(counted.counts().revoked(), 1);
     }
 
     #[test]

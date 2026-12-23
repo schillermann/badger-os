@@ -8,7 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::cargo::{ArtifactProfile, DesktopDeviceProfile, DeviceProfile, HeadlessDeviceProfile};
-use crate::task::{AnnouncedTask, DynamicProcess, Sequence, Task};
+use crate::task::{AnnouncedTask, DynamicProcess, Task, TaskPipeline};
 
 const VIRTIO_BLK_IMAGE_BYTES: usize = 64 * 1024;
 const VIRTIO_NET_MAC: &str = "52:54:00:12:34:56";
@@ -469,46 +469,35 @@ impl<P: ArtifactProfile, D: DeviceProfile> Task for QemuBootProbe<'_, P, D> {
     }
 }
 
-type DesktopProbe<'a, P> = AnnouncedTask<'static, QemuBootProbe<'a, P, DesktopDeviceProfile>>;
-type HeadlessProbe<'a, P> = AnnouncedTask<'static, QemuBootProbe<'a, P, HeadlessDeviceProfile>>;
-type SmokePipeline<'a, P> =
-    Sequence<DesktopProbe<'a, P>, Sequence<DesktopProbe<'a, P>, HeadlessProbe<'a, P>>>;
-
 /// Envelope executing QEMU boot smoke tests across both `EL1` (`virt`) and `EL2 -> EL1`
 /// (`virt,virtualization=on`) for the desktop profile plus `EL1` for the headless profile.
 pub struct QemuSmokeTest<'a, P> {
-    inner: SmokePipeline<'a, P>,
+    workspace: &'a Path,
+    profile: P,
 }
 
 impl<'a, P: Copy> QemuSmokeTest<'a, P> {
-    const fn from_inner(inner: SmokePipeline<'a, P>) -> Self {
-        Self { inner }
-    }
-
-    /// Secondary constructor probing desktop (`EL1` + `EL2 -> EL1`) and headless (`EL1`) profiles.
+    /// Code-free primary constructor probing desktop (`EL1` + `EL2 -> EL1`) and headless (`EL1`) profiles.
     pub const fn new(workspace: &'a Path, profile: P) -> Self {
-        Self::from_inner(Sequence::new(
-            AnnouncedTask::new(
-                "Probing QEMU desktop boot in direct EL1 mode (-M virt)",
-                QemuBootProbe::new(workspace, "virt", profile),
-            ),
-            Sequence::new(
-                AnnouncedTask::new(
-                    "Probing QEMU desktop boot via EL2 -> EL1 transition (-M virt,virtualization=on)",
-                    QemuBootProbe::new(workspace, "virt,virtualization=on", profile),
-                ),
-                AnnouncedTask::new(
-                    "Probing QEMU headless profile boot in direct EL1 mode (-M virt, no GPU)",
-                    QemuBootProbe::headless(workspace, "virt", profile),
-                ),
-            ),
-        ))
+        Self { workspace, profile }
     }
 }
 
-impl<P: ArtifactProfile> Task for QemuSmokeTest<'_, P> {
+impl<P: ArtifactProfile + Copy> Task for QemuSmokeTest<'_, P> {
     fn perform(&self) -> Result<(), String> {
-        self.inner.perform()
+        let el1 = AnnouncedTask::new(
+            "Probing QEMU desktop boot in direct EL1 mode (-M virt)",
+            QemuBootProbe::new(self.workspace, "virt", self.profile),
+        );
+        let el2 = AnnouncedTask::new(
+            "Probing QEMU desktop boot via EL2 -> EL1 transition (-M virt,virtualization=on)",
+            QemuBootProbe::new(self.workspace, "virt,virtualization=on", self.profile),
+        );
+        let headless = AnnouncedTask::new(
+            "Probing QEMU headless profile boot in direct EL1 mode (-M virt, no GPU)",
+            QemuBootProbe::headless(self.workspace, "virt", self.profile),
+        );
+        TaskPipeline::new(&[&el1, &el2, &headless]).perform()
     }
 }
 

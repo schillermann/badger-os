@@ -468,6 +468,12 @@ pub trait TopBarLayout {
     fn resolve(&self, canvas: Rect) -> TopBarGeometry;
 }
 
+impl<T: TopBarLayout + ?Sized> TopBarLayout for &T {
+    fn resolve(&self, canvas: Rect) -> TopBarGeometry {
+        (**self).resolve(canvas)
+    }
+}
+
 /// Base [`TopBarLayout`] stacking the top-left status pill cleanly above the centered persistent
 /// search bar (used whenever horizontal width cannot symmetrically host both side-by-side).
 #[derive(Clone, Copy, Debug, Default)]
@@ -949,10 +955,11 @@ impl DesktopLayoutMetrics {
             None
         };
 
-        let top_bar = LeftFlushedStatusTopBar::new(ResponsiveTopBar::new(
-            LeftFlushedSearchTopBar::new(StackedTopBar::new()),
-        ))
-        .resolve(canvas);
+        let stacked = StackedTopBar::new();
+        let search_left = LeftFlushedSearchTopBar::new(&stacked as &dyn TopBarLayout);
+        let responsive = ResponsiveTopBar::new(&search_left as &dyn TopBarLayout);
+        let top_bar =
+            LeftFlushedStatusTopBar::new(&responsive as &dyn TopBarLayout).resolve(canvas);
 
         let cmd_h = if height >= 160 { 24 } else { 0 };
         let command_bar = if cmd_h > 0 {

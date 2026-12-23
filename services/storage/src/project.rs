@@ -1323,9 +1323,20 @@ mod tests {
 
         // SubtreeScopedPortal(src/) + CapabilityGated(rw) + Audited
         {
-            let gated = GatedProjectPortal::new(&mut raw_portal, &registry, rw_cap, pid);
-            let scoped = SubtreeScopedPortal::new(gated, ScopedPath::parse("src").unwrap());
-            let mut audited = AuditedProjectPortal::new(scoped, RingProjectLog::<8>::new());
+            let mut gated = GatedProjectPortal::new(
+                &mut raw_portal as &mut dyn ProjectTreePortal,
+                &registry,
+                rw_cap,
+                pid,
+            );
+            let mut scoped = SubtreeScopedPortal::new(
+                &mut gated as &mut dyn ProjectTreePortal,
+                ScopedPath::parse("src").unwrap(),
+            );
+            let mut audited = AuditedProjectPortal::new(
+                &mut scoped as &mut dyn ProjectTreePortal,
+                RingProjectLog::<8>::new(),
+            );
 
             let mut entries = [None; 4];
             let n = audited.list_entries(&mut entries).unwrap();

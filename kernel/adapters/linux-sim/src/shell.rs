@@ -6,23 +6,24 @@ use std::io::{self, Read, Write};
 
 use badger_abi::{CapSlot, ChannelHandle, FrozenPage};
 use badger_loader::{
-    ArchPinnedLaunch, AuditedLaunch, BundleElfSource, DigestVerifiedSource, DynamicAppLaunch,
-    ElfArch, FakePageCanvas, PieOnlyLaunch, QuotaLimitedLaunch, RingLoaderLog, SizeBoundedSource,
-    SlidingAslrBias, SyntheticElf, DEFAULT_BUNDLE_ELF_PATH,
+    AppLaunch, AuditedLaunch, BundleElfSource, DynamicAppLaunch, ElfArch, ElfSource,
+    FakePageCanvas, HardenedAppLaunch, InstanceId, LaunchRequest, LoadedApp, LoaderFault,
+    RingLoaderLog, SlidingAslrBias, SourceFault, SyntheticElf, VerifiedElfSource,
+    DEFAULT_BUNDLE_ELF_PATH,
 };
 use badger_privacy::{
     OperatorConsole, SecureAttentionKey, SessionAuthority, SettingsCatalog, SettingsVault, UserId,
     UserSession,
 };
 use badger_shell::{
-    BannerTerminal, ByteSink, ByteSource, InteractiveShell, LivePromptTerminal, RealmShellEnv,
-    SerialTerminal, ShellFault,
+    BannerTerminal, ByteSink, ByteSource, InlineTerminal, InteractiveShell, LivePromptTerminal,
+    RealmShellEnv, SerialTerminal, ShellFault, Terminal,
 };
 use badger_storage::{
     AppId, ChaCha20Poly1305, ContainerArchive, QuotaLimit, RealmId, RealmKey, RealmStorage,
     ScopedPath,
 };
-use badger_store::{FakeRamDisk, LogStore, Sha256};
+use badger_store::{ContentHash, FakeRamDisk, LogStore, Sha256};
 
 const SHELL_BANNER: [&str; 3] = [
     "",
@@ -32,14 +33,84 @@ const SHELL_BANNER: [&str; 3] = [
 
 type HostedStorage =
     RealmStorage<LogStore<FakeRamDisk<32>, 32, 16, 8, 4>, ChaCha20Poly1305, 2, 4, 4, 4, 1536, 2048>;
-type HostedElfSource =
-    DigestVerifiedSource<SizeBoundedSource<BundleElfSource<HostedStorage, 4>>, 4>;
-type HostedLoader = AuditedLaunch<
-    QuotaLimitedLaunch<
-        ArchPinnedLaunch<PieOnlyLaunch<DynamicAppLaunch<SlidingAslrBias, FakePageCanvas<8>, 4>>>,
-    >,
-    RingLoaderLog<16>,
->;
+
+/// Named envelope encapsulating the bundle-backed ELF source (`R15`).
+struct HostedBundleSource {
+    inner: BundleElfSource<HostedStorage, 4>,
+}
+
+impl HostedBundleSource {
+    const fn new(inner: BundleElfSource<HostedStorage, 4>) -> Self {
+        Self { inner }
+    }
+}
+
+impl ElfSource for HostedBundleSource {
+    fn fetch_elf(&mut self, app: AppId, out: &mut [u8]) -> Result<usize, SourceFault> {
+        self.inner.fetch_elf(app, out)
+    }
+
+    fn list_apps(&self, out: &mut [Option<AppId>]) -> usize {
+        self.inner.list_apps(out)
+    }
+}
+
+/// Named envelope encapsulating the ASLR-biased dynamic loader canvas (`R15`).
+struct HostedDynamicLaunch {
+    inner: DynamicAppLaunch<SlidingAslrBias, FakePageCanvas<8>, 4>,
+}
+
+impl HostedDynamicLaunch {
+    const fn from_inner(inner: DynamicAppLaunch<SlidingAslrBias, FakePageCanvas<8>, 4>) -> Self {
+        Self { inner }
+    }
+
+    const fn new(aslr_seed: u64) -> Self {
+        Self::from_inner(DynamicAppLaunch::new(
+            SlidingAslrBias::default_user_window(aslr_seed),
+            FakePageCanvas::new(),
+        ))
+    }
+}
+
+impl AppLaunch for HostedDynamicLaunch {
+    fn load(&mut self, request: LaunchRequest, elf_bytes: &[u8]) -> Result<LoadedApp, LoaderFault> {
+        self.inner.load(request, elf_bytes)
+    }
+
+    fn unload(&mut self, instance: InstanceId) -> Result<(), LoaderFault> {
+        self.inner.unload(instance)
+    }
+
+    fn instance(&self, instance: InstanceId) -> Option<LoadedApp> {
+        self.inner.instance(instance)
+    }
+
+    fn list_instances(&self, out: &mut [Option<LoadedApp>]) -> usize {
+        self.inner.list_instances(out)
+    }
+
+    fn active_count(&self) -> usize {
+        self.inner.active_count()
+    }
+
+    fn total_mapped_pages(&self) -> usize {
+        self.inner.total_mapped_pages()
+    }
+}
+
+/// Provisioned bundle source paired with its SHA-256 digest pins so `HostedShell::run` can
+/// compose `VerifiedElfSource` over `&mut dyn ElfSource` without nesting generic towers (`R15`).
+struct ProvisionedBundles {
+    source: HostedBundleSource,
+    pins: [(AppId, ContentHash); 2],
+}
+
+impl ProvisionedBundles {
+    const fn new(source: HostedBundleSource, pins: [(AppId, ContentHash); 2]) -> Self {
+        Self { source, pins }
+    }
+}
 
 /// Adapter bridging any [`io::Read`] stream into `badger-shell`'s [`ByteSource`] contract.
 pub struct StreamByteSource<R> {
@@ -111,7 +182,7 @@ impl HostedBundleStore {
         }
     }
 
-    fn open_verified_source(&self) -> HostedElfSource {
+    fn provision(&self) -> ProvisionedBundles {
         let disk = FakeRamDisk::<32>::new();
         let store = LogStore::<_, 32, 16, 8, 4>::format(disk, 4)
             .expect("host simulator storage format must succeed");
@@ -181,42 +252,9 @@ impl HostedBundleStore {
             .register_bundle(echo_rec.bundle_cap())
             .expect("register demo-echo");
 
-        let mut verified =
-            DigestVerifiedSource::<_, 4>::new(SizeBoundedSource::new(bundle_source, 2048));
-        verified
-            .pin(self.demo_calc, calc_digest)
-            .expect("pin demo-calc digest");
-        verified
-            .pin(self.demo_echo, echo_digest)
-            .expect("pin demo-echo digest");
-        verified
-    }
-}
-
-/// Composed PIE/ASLR/quota/audit loader stack for the hosted Linux shell.
-struct HostedLoaderStack {
-    aslr_seed: u64,
-}
-
-impl HostedLoaderStack {
-    const fn new(aslr_seed: u64) -> Self {
-        Self { aslr_seed }
-    }
-
-    fn assemble(&self) -> HostedLoader {
-        AuditedLaunch::new(
-            QuotaLimitedLaunch::new(
-                ArchPinnedLaunch::new(
-                    PieOnlyLaunch::new(DynamicAppLaunch::<_, _, 4>::new(
-                        SlidingAslrBias::default_user_window(self.aslr_seed),
-                        FakePageCanvas::<8>::new(),
-                    )),
-                    ElfArch::Aarch64,
-                ),
-                4,
-                8,
-            ),
-            RingLoaderLog::<16>::new(),
+        ProvisionedBundles::new(
+            HostedBundleSource::new(bundle_source),
+            [(self.demo_calc, calc_digest), (self.demo_echo, echo_digest)],
         )
     }
 }
@@ -300,26 +338,43 @@ impl<R: Read, W: Write> HostedShell<R, W> {
         let demo_calc = AppId::new(100).expect("valid app id");
         let demo_echo = AppId::new(101).expect("valid app id");
 
-        let source = HostedBundleStore::new(alice_realm, demo_calc, demo_echo, 0x8001)
-            .open_verified_source();
-        let loader = HostedLoaderStack::new(0xbad6_e205).assemble();
+        let mut provisioned =
+            HostedBundleStore::new(alice_realm, demo_calc, demo_echo, 0x8001).provision();
+        let mut source =
+            VerifiedElfSource::<_, 4>::new(&mut provisioned.source as &mut dyn ElfSource, 2048);
+        for (app, digest) in provisioned.pins {
+            source.pin(app, digest).expect("pin app digest");
+        }
+        let mut core_loader = HostedDynamicLaunch::new(0xbad6_e205);
+        let mut hardened = HardenedAppLaunch::new(
+            &mut core_loader as &mut dyn AppLaunch,
+            ElfArch::Aarch64,
+            4,
+            8,
+        );
+        let mut loader = AuditedLaunch::new(
+            &mut hardened as &mut dyn AppLaunch,
+            RingLoaderLog::<16>::new(),
+        );
         let session = HostedAliceAccount::new(alice_realm, 0x8002).authenticate();
         let settings = SettingsVault::<4>::new(0x8002, FrozenPage::new(CapSlot::new(2))).snapshot();
 
-        let mut env = RealmShellEnv::<_, _, 2048>::new(Some(session), source, loader, settings);
+        let mut env = RealmShellEnv::<_, _, 2048>::new(
+            Some(session),
+            &mut source as &mut dyn ElfSource,
+            &mut loader as &mut dyn AppLaunch,
+            settings,
+        );
         let _ = env.register_alias("demo-calc", demo_calc);
         let _ = env.register_alias("demo-echo", demo_echo);
 
-        let terminal = BannerTerminal::new(
-            LivePromptTerminal::new(
-                SerialTerminal::new(
-                    StreamByteSource::new(self.reader),
-                    StreamByteSink::new(self.writer),
-                ),
-                "badger[alice]> ",
-            ),
-            &SHELL_BANNER,
+        let mut serial = SerialTerminal::new(
+            StreamByteSource::new(self.reader),
+            StreamByteSink::new(self.writer),
         );
+        let mut prompted =
+            LivePromptTerminal::new(&mut serial as &mut dyn InlineTerminal, "badger[alice]> ");
+        let terminal = BannerTerminal::new(&mut prompted as &mut dyn Terminal, &SHELL_BANNER);
 
         InteractiveShell::new(env, terminal).run_until_exit()
     }

@@ -1899,13 +1899,12 @@ mod tests {
         let mut granted_count = 0_usize;
 
         let session_slot = {
-            let mut safe = CountedCapTable::new(
-                &mut granted_count,
-                FrozenOnlyCapTable::new(TracedCapTable::new(
-                    SafeCapTable::new(SandboxProfile::PURE_COMPUTATION, 2, 4, &mut raw),
-                    &mut log,
-                )),
-            );
+            let mut safe_table =
+                SafeCapTable::new(SandboxProfile::PURE_COMPUTATION, 2, 4, &mut raw);
+            let mut traced = TracedCapTable::new(&mut safe_table as &mut dyn CapTable, &mut log);
+            let mut frozen_only = FrozenOnlyCapTable::new(&mut traced as &mut dyn CapTable);
+            let mut safe =
+                CountedCapTable::new(&mut granted_count, &mut frozen_only as &mut dyn CapTable);
 
             // PURE_COMPUTATION profile rejects TimerCap at the CapTable boundary:
             let timer_cap = Capability::Timer(TimerCap::new(

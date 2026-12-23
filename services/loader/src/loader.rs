@@ -188,6 +188,93 @@ pub trait AppLaunch {
     fn total_mapped_pages(&self) -> usize;
 }
 
+impl<L: AppLaunch + ?Sized> AppLaunch for &mut L {
+    fn load(&mut self, request: LaunchRequest, elf_bytes: &[u8]) -> Result<LoadedApp, LoaderFault> {
+        (**self).load(request, elf_bytes)
+    }
+
+    fn unload(&mut self, instance: InstanceId) -> Result<(), LoaderFault> {
+        (**self).unload(instance)
+    }
+
+    fn instance(&self, instance: InstanceId) -> Option<LoadedApp> {
+        (**self).instance(instance)
+    }
+
+    fn list_instances(&self, out: &mut [Option<LoadedApp>]) -> usize {
+        (**self).list_instances(out)
+    }
+
+    fn active_count(&self) -> usize {
+        (**self).active_count()
+    }
+
+    fn total_mapped_pages(&self) -> usize {
+        (**self).total_mapped_pages()
+    }
+}
+
+/// Named domain envelope composing [`QuotaLimitedLaunch`], [`ArchPinnedLaunch`], and
+/// [`PieOnlyLaunch`] flat via `&mut dyn AppLaunch` without generic decorator towers (`R15`).
+#[derive(Debug)]
+pub struct HardenedAppLaunch<L> {
+    origin: L,
+    arch: ElfArch,
+    max_instances: usize,
+    max_total_pages: usize,
+}
+
+impl<L> HardenedAppLaunch<L> {
+    /// Code-free primary constructor binding `origin`, pinned `arch`, and instance/page quotas.
+    #[must_use]
+    pub const fn new(
+        origin: L,
+        arch: ElfArch,
+        max_instances: usize,
+        max_total_pages: usize,
+    ) -> Self {
+        Self {
+            origin,
+            arch,
+            max_instances,
+            max_total_pages,
+        }
+    }
+}
+
+impl<L: AppLaunch> AppLaunch for HardenedAppLaunch<L> {
+    fn load(&mut self, request: LaunchRequest, elf_bytes: &[u8]) -> Result<LoadedApp, LoaderFault> {
+        let mut pie = PieOnlyLaunch::new(&mut self.origin as &mut dyn AppLaunch);
+        let mut arch = ArchPinnedLaunch::new(&mut pie as &mut dyn AppLaunch, self.arch);
+        let mut quota = QuotaLimitedLaunch::new(
+            &mut arch as &mut dyn AppLaunch,
+            self.max_instances,
+            self.max_total_pages,
+        );
+        quota.load(request, elf_bytes)
+    }
+
+    fn unload(&mut self, instance: InstanceId) -> Result<(), LoaderFault> {
+        self.origin.unload(instance)
+    }
+
+    fn instance(&self, instance: InstanceId) -> Option<LoadedApp> {
+        self.origin.instance(instance)
+    }
+
+    fn list_instances(&self, out: &mut [Option<LoadedApp>]) -> usize {
+        self.origin.list_instances(out)
+    }
+
+    fn active_count(&self) -> usize {
+        self.origin.active_count()
+    }
+
+    fn total_mapped_pages(&self) -> usize {
+        self.origin.total_mapped_pages()
+    }
+}
+
 /// Core zero-heap dynamic ELF application loader.
 pub struct DynamicAppLaunch<B, C, const MAX_APPS: usize = DEFAULT_MAX_LOADED_APPS> {
     bias_source: B,
@@ -647,14 +734,16 @@ mod tests {
 
     #[test]
     fn stacked_loader_decorators_enforce_pie_arch_quota_and_emit_audit_trail() {
-        let core = DynamicAppLaunch::<_, _, 8>::new(
+        let mut core = DynamicAppLaunch::<_, _, 8>::new(
             SlidingAslrBias::default_user_window(42),
             FakePageCanvas::<16>::new(),
         );
-        let pie_only = PieOnlyLaunch::new(core);
-        let arch_pinned = ArchPinnedLaunch::new(pie_only, ElfArch::Aarch64);
-        let quota_limited = QuotaLimitedLaunch::new(arch_pinned, 2, 4);
-        let mut loader = AuditedLaunch::new(quota_limited, RingLoaderLog::<16>::new());
+        let mut hardened =
+            HardenedAppLaunch::new(&mut core as &mut dyn AppLaunch, ElfArch::Aarch64, 2, 4);
+        let mut loader = AuditedLaunch::new(
+            &mut hardened as &mut dyn AppLaunch,
+            RingLoaderLog::<16>::new(),
+        );
 
         let realm = RealmId::new(1).expect("realm");
         let calc = AppId::new(10).expect("app");

@@ -282,6 +282,42 @@ impl<S: ElfSource, const MAX_PINS: usize> ElfSource for DigestVerifiedSource<S, 
     }
 }
 
+/// Named domain envelope encapsulating size-bounded, SHA-256 digest-verified ELF fetching
+/// (`DigestVerifiedSource<SizeBoundedSource<S>, MAX_PINS>`) so callers avoid deep generic towers
+/// (`R15`).
+pub struct VerifiedElfSource<S, const MAX_PINS: usize = DEFAULT_MAX_SOURCE_APPS> {
+    inner: DigestVerifiedSource<SizeBoundedSource<S>, MAX_PINS>,
+}
+
+impl<S, const MAX_PINS: usize> VerifiedElfSource<S, MAX_PINS> {
+    const fn from_inner(inner: DigestVerifiedSource<SizeBoundedSource<S>, MAX_PINS>) -> Self {
+        Self { inner }
+    }
+
+    /// Secondary constructor layering `max_bytes` and SHA-256 digest pinning over `origin`.
+    #[must_use]
+    pub const fn new(origin: S, max_bytes: usize) -> Self {
+        Self::from_inner(DigestVerifiedSource::new(SizeBoundedSource::new(
+            origin, max_bytes,
+        )))
+    }
+
+    /// Pins the expected SHA-256 `digest` for `app`.
+    pub fn pin(&mut self, app: AppId, digest: ContentHash) -> Result<(), SourceFault> {
+        self.inner.pin(app, digest)
+    }
+}
+
+impl<S: ElfSource, const MAX_PINS: usize> ElfSource for VerifiedElfSource<S, MAX_PINS> {
+    fn fetch_elf(&mut self, app: AppId, out: &mut [u8]) -> Result<usize, SourceFault> {
+        self.inner.fetch_elf(app, out)
+    }
+
+    fn list_apps(&self, out: &mut [Option<AppId>]) -> usize {
+        self.inner.list_apps(out)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct StoredAppBinary<const BUF: usize> {
     app: AppId,

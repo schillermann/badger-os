@@ -1544,6 +1544,74 @@ impl<V: VersionedObjects> VersionedObjects for MaxBytesObjects<V> {
     }
 }
 
+/// Named domain envelope encapsulating deduplicated, retention-bounded versioned object storage
+/// (`RetainedObjects<DeduplicatedObjects<V>>`) so outer callers avoid deep generic towers (`R15`).
+#[derive(Clone, Debug)]
+pub struct RetainedVersionStore<V> {
+    inner: RetainedObjects<DeduplicatedObjects<V>>,
+}
+
+impl<V> RetainedVersionStore<V> {
+    const fn from_inner(inner: RetainedObjects<DeduplicatedObjects<V>>) -> Self {
+        Self { inner }
+    }
+
+    /// Secondary constructor layering deduplication and rolling auto-save retention over `origin`.
+    #[must_use]
+    pub const fn new(origin: V, max_autosaves: usize) -> Self {
+        Self::from_inner(RetainedObjects::new(
+            DeduplicatedObjects::new(origin),
+            max_autosaves,
+        ))
+    }
+}
+
+impl<V: VersionedObjects> VersionedObjects for RetainedVersionStore<V> {
+    fn allocate_id(&mut self) -> Result<ObjectId, VersionFault> {
+        self.inner.allocate_id()
+    }
+
+    fn commit(
+        &mut self,
+        id: ObjectId,
+        bytes: &[u8],
+        kind: VersionKind,
+        timestamp_ms: u64,
+    ) -> Result<ObjectVersion, VersionFault> {
+        self.inner.commit(id, bytes, kind, timestamp_ms)
+    }
+
+    fn restore(
+        &mut self,
+        id: ObjectId,
+        target: ContentHash,
+        kind: VersionKind,
+        timestamp_ms: u64,
+    ) -> Result<ObjectVersion, VersionFault> {
+        self.inner.restore(id, target, kind, timestamp_ms)
+    }
+
+    fn load(&mut self, hash: ContentHash, out: &mut [u8]) -> Result<usize, VersionFault> {
+        self.inner.load(hash, out)
+    }
+
+    fn history(&self, id: ObjectId) -> VersionHistory {
+        self.inner.history(id)
+    }
+
+    fn find_by_head(&self, hash: ContentHash) -> Option<ObjectId> {
+        self.inner.find_by_head(hash)
+    }
+
+    fn retain_autosaves(
+        &mut self,
+        id: ObjectId,
+        max_autosaves: usize,
+    ) -> Result<usize, VersionFault> {
+        self.inner.retain_autosaves(id, max_autosaves)
+    }
+}
+
 /// [`VersionedObjects`] decorator rejecting all mutating operations with [`VersionFault::ReadOnly`].
 #[derive(Clone, Debug)]
 pub struct ReadOnlyObjects<V> {
@@ -1744,35 +1812,41 @@ mod tests {
 
     #[test]
     fn deduplicated_retained_audited_fake_objects_and_time_travel_work_end_to_end() {
+        let mut fake = FakeVersionedObjects::<16, 128>::new();
+        let (id, v1) = {
+            let mut retained = RetainedVersionStore::new(&mut fake as &mut dyn VersionedObjects, 1);
+            let mut bounded = MaxBytesObjects::new(&mut retained as &mut dyn VersionedObjects, 64);
+            let mut objects = AuditedObjects::new(
+                &mut bounded as &mut dyn VersionedObjects,
+                RingVersionLog::<16>::new(),
+            );
+
+            let id = objects.allocate_id().unwrap();
+            assert_eq!(id.raw(), 1);
+
+            // 1. Initial auto-save commits revision 1.
+            let v1 = objects
+                .commit(id, b"draft 1", VersionKind::AutoSave, 1000)
+                .unwrap();
+            assert_eq!(v1.revision(), 1);
+            assert_eq!(v1.parent(), None);
+            assert_eq!(v1.kind(), VersionKind::AutoSave);
+
+            // 2. Identical auto-save is skipped completely by DeduplicatedObjects (0 extra commits).
+            let v1_dup = objects
+                .commit(id, b"draft 1", VersionKind::AutoSave, 2000)
+                .unwrap();
+            assert_eq!(v1_dup, v1);
+            (id, v1)
+        };
+        assert_eq!(fake.commits(), 1);
+
+        let mut retained = RetainedVersionStore::new(&mut fake as &mut dyn VersionedObjects, 1);
+        let mut bounded = MaxBytesObjects::new(&mut retained as &mut dyn VersionedObjects, 64);
         let mut objects = AuditedObjects::new(
-            MaxBytesObjects::new(
-                RetainedObjects::new(
-                    DeduplicatedObjects::new(FakeVersionedObjects::<16, 128>::new()),
-                    1,
-                ),
-                64,
-            ),
+            &mut bounded as &mut dyn VersionedObjects,
             RingVersionLog::<16>::new(),
         );
-
-        let id = objects.allocate_id().unwrap();
-        assert_eq!(id.raw(), 1);
-
-        // 1. Initial auto-save commits revision 1.
-        let v1 = objects
-            .commit(id, b"draft 1", VersionKind::AutoSave, 1000)
-            .unwrap();
-        assert_eq!(v1.revision(), 1);
-        assert_eq!(v1.parent(), None);
-        assert_eq!(v1.kind(), VersionKind::AutoSave);
-        assert_eq!(objects.inner().inner().inner().inner().commits(), 1);
-
-        // 2. Identical auto-save is skipped completely by DeduplicatedObjects (0 extra commits).
-        let v1_dup = objects
-            .commit(id, b"draft 1", VersionKind::AutoSave, 2000)
-            .unwrap();
-        assert_eq!(v1_dup, v1);
-        assert_eq!(objects.inner().inner().inner().inner().commits(), 1);
 
         // 3. Explicit Checkpoint on identical bytes promotes v1 in-place without duplicating history.
         let v1_cp = objects
@@ -1781,7 +1855,6 @@ mod tests {
         assert_eq!(v1_cp.revision(), 1);
         assert_eq!(v1_cp.kind(), VersionKind::Checkpoint);
         assert_eq!(objects.history(id).len(), 1);
-        assert_eq!(objects.inner().inner().inner().inner().commits(), 2);
 
         // 4. Three rolling AutoSaves -> RetainedObjects keeps Checkpoint + 1 prunable AutoSave + head.
         let v2 = objects

@@ -1245,6 +1245,48 @@ impl<S: UiTreeSource> UiTreeSource for CapabilityGatedUiTree<S> {
     }
 }
 
+/// Named ADR-001 validation envelope composing [`FrozenUiTree`], [`BoundedUiTree`], and
+/// [`CapabilityGatedUiTree`] flat via `&mut dyn UiTreeSource` without generic decorator towers
+/// (`R15`).
+#[derive(Clone, Copy, Debug)]
+pub struct ValidatedUiTree<S> {
+    origin: S,
+    limits: UiLimits,
+    grant: SurfaceGrant,
+}
+
+impl<S> ValidatedUiTree<S> {
+    /// Code-free primary constructor binding `origin`, `limits`, and `grant`.
+    #[must_use]
+    pub const fn new(origin: S, limits: UiLimits, grant: SurfaceGrant) -> Self {
+        Self {
+            origin,
+            limits,
+            grant,
+        }
+    }
+
+    /// Secondary constructor using [`UiLimits::compositor_default`] and [`SurfaceGrant::DeclarativeOnly`].
+    #[must_use]
+    pub const fn declarative(origin: S) -> Self {
+        Self::new(
+            origin,
+            UiLimits::compositor_default(),
+            SurfaceGrant::DeclarativeOnly,
+        )
+    }
+}
+
+impl<S: UiTreeSource> UiTreeSource for ValidatedUiTree<S> {
+    fn ui_tree(&mut self) -> Result<UiTree, UiFault> {
+        let mut frozen = FrozenUiTree::new(&mut self.origin as &mut dyn UiTreeSource);
+        let mut bounded = BoundedUiTree::new(&mut frozen as &mut dyn UiTreeSource, self.limits);
+        let mut gated =
+            CapabilityGatedUiTree::new(&mut bounded as &mut dyn UiTreeSource, self.grant);
+        gated.ui_tree()
+    }
+}
+
 /// Immutable audit record emitted by [`AuditedUiTree`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiAuditEvent {
@@ -2347,13 +2389,12 @@ mod tests {
 
         // Declarative-only grant: MediaSurface rejected and audited
         {
-            let mut source = AuditedUiTree::new(
-                CapabilityGatedUiTree::new(
-                    BoundedUiTree::new(WireUiTreeSource::new(&page[..len]), UiLimits::default()),
-                    SurfaceGrant::DeclarativeOnly,
-                ),
-                &mut log,
+            let mut validated = ValidatedUiTree::new(
+                WireUiTreeSource::new(&page[..len]),
+                UiLimits::default(),
+                SurfaceGrant::DeclarativeOnly,
             );
+            let mut source = AuditedUiTree::new(&mut validated as &mut dyn UiTreeSource, &mut log);
             assert_eq!(
                 source.ui_tree().unwrap_err(),
                 UiFault::MediaSurfaceDenied { surface_id: 42 }

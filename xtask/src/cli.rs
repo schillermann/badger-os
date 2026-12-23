@@ -11,7 +11,7 @@ use crate::cargo::{
 };
 use crate::policy::WorkspacePolicyAudit;
 use crate::qemu::{QemuMachine, QemuRiscvMachine, QemuSmokeTest, QemuX86Machine, QemuX86SmokeTest};
-use crate::task::{AnnouncedTask, Sequence, Task, TimedTask};
+use crate::task::{AnnouncedTask, Sequence, Task, TaskPipeline, TimedTask};
 
 const MANUAL_TEXT: &str = "\
 Badger OS xtask automation
@@ -178,28 +178,24 @@ impl<'a> CliTask<'a> {
                 ),
             )
             .perform(),
-            "run-x86_64" => Sequence::new(
-                WatchedX86Build::new(self.workspace, profile),
-                Sequence::new(
-                    UefiEspImageTask::new(self.workspace, profile),
-                    AnnouncedTask::new(
-                        "Booting Badger OS x86_64 [profile-desktop] in QEMU q35 + OVMF (UEFI GOP)",
-                        QemuX86Machine::new(self.workspace, profile),
-                    ),
-                ),
-            )
-            .perform(),
-            "run-x86_64-headless" => Sequence::new(
-                WatchedX86Build::headless(self.workspace, profile),
-                Sequence::new(
-                    UefiEspImageTask::new(self.workspace, profile),
-                    AnnouncedTask::new(
-                        "Booting Badger OS x86_64 [profile-headless] in QEMU q35 + OVMF (serial-only)",
-                        QemuX86Machine::headless(self.workspace, profile),
-                    ),
-                ),
-            )
-            .perform(),
+            "run-x86_64" => {
+                let build = WatchedX86Build::new(self.workspace, profile);
+                let esp = UefiEspImageTask::new(self.workspace, profile);
+                let qemu = AnnouncedTask::new(
+                    "Booting Badger OS x86_64 [profile-desktop] in QEMU q35 + OVMF (UEFI GOP)",
+                    QemuX86Machine::new(self.workspace, profile),
+                );
+                TaskPipeline::new(&[&build, &esp, &qemu]).perform()
+            }
+            "run-x86_64-headless" => {
+                let build = WatchedX86Build::headless(self.workspace, profile);
+                let esp = UefiEspImageTask::new(self.workspace, profile);
+                let qemu = AnnouncedTask::new(
+                    "Booting Badger OS x86_64 [profile-headless] in QEMU q35 + OVMF (serial-only)",
+                    QemuX86Machine::headless(self.workspace, profile),
+                );
+                TaskPipeline::new(&[&build, &esp, &qemu]).perform()
+            }
             "smoke-x86_64" => Sequence::new(
                 UefiEspImageTask::new(self.workspace, profile),
                 QemuX86SmokeTest::new(self.workspace, profile),
@@ -247,44 +243,40 @@ impl<'a> CliTask<'a> {
                 LinuxDesktop::new(self.workspace, profile),
             )
             .perform(),
-            "test" => TimedTask::new(
-                "verification suite",
-                Sequence::new(
-                    QualityGate::new(self.workspace),
-                    Sequence::new(
-                        AnnouncedTask::new(
-                            "Running host unit tests (badger-abi, badger-dma, badger-core, adapter-linux-sim & xtask)",
-                            HostSuite::new(self.workspace),
-                        ),
-                        Sequence::new(
-                            AnnouncedTask::new(
-                                "Verifying hosted Linux simulation (adapter-linux-sim)",
-                                LinuxSimulation::new(self.workspace, profile),
-                            ),
-                            Sequence::new(
-                                AnnouncedTask::new(
-                                    "Compiling bare-metal adapter-aarch64 [profile-desktop]",
-                                    KernelCompilation::new(self.workspace, profile),
-                                ),
-                                Sequence::new(
-                                    AnnouncedTask::new(
-                                        "Compiling bare-metal adapter-aarch64 [profile-headless]",
-                                        KernelCompilation::headless(self.workspace, profile),
-                                    ),
-                                    Sequence::new(
-                                        AnnouncedTask::new(
-                                            "Compiling bare-metal adapter-riscv64",
-                                            RiscvKernelCompilation::new(self.workspace, profile),
-                                        ),
-                                        QemuSmokeTest::new(self.workspace, profile),
-                                    ),
-                                ),
-                            ),
-                        ),
-                    ),
-                ),
-            )
-            .perform(),
+            "test" => {
+                let gate = QualityGate::new(self.workspace);
+                let host = AnnouncedTask::new(
+                    "Running host unit tests (badger-abi, badger-dma, badger-core, adapter-linux-sim & xtask)",
+                    HostSuite::new(self.workspace),
+                );
+                let sim = AnnouncedTask::new(
+                    "Verifying hosted Linux simulation (adapter-linux-sim)",
+                    LinuxSimulation::new(self.workspace, profile),
+                );
+                let aarch64_desktop = AnnouncedTask::new(
+                    "Compiling bare-metal adapter-aarch64 [profile-desktop]",
+                    KernelCompilation::new(self.workspace, profile),
+                );
+                let aarch64_headless = AnnouncedTask::new(
+                    "Compiling bare-metal adapter-aarch64 [profile-headless]",
+                    KernelCompilation::headless(self.workspace, profile),
+                );
+                let riscv64 = AnnouncedTask::new(
+                    "Compiling bare-metal adapter-riscv64",
+                    RiscvKernelCompilation::new(self.workspace, profile),
+                );
+                let smoke = QemuSmokeTest::new(self.workspace, profile);
+                let steps: [&dyn Task; 7] = [
+                    &gate,
+                    &host,
+                    &sim,
+                    &aarch64_desktop,
+                    &aarch64_headless,
+                    &riscv64,
+                    &smoke,
+                ];
+                TimedTask::new("verification suite", TaskPipeline::new(&steps)).perform()
+            }
             "lint" => TimedTask::new("quality gate", QualityGate::new(self.workspace)).perform(),
             "policy" => TimedTask::new(
                 "build policy verification",

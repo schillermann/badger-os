@@ -1,8 +1,8 @@
 use badger_core::{
-    AsidCompensatedPlatform, BannerKernel, BoundedSystem, CheckedMmuPlatform, ClampedTickReaction,
-    Console, CoreReaction, CountedKernel, Kernel, LoggedKernel, Microkernel, MinBudgetSchedule,
-    PeriodicTimerPlatform, QuantumWindow, RoundRobinSchedule, SafeSchedule, ScheduledReaction,
-    Scribe, TaggedConsole, TimerQuantum,
+    ActiveMicrokernel, AsidCompensatedPlatform, BannerKernel, BoundedSystem, CheckedMmuPlatform,
+    ClampedTickReaction, Console, CoreReaction, CountedKernel, CountedLiveKernel, Kernel,
+    LoggedKernel, Microkernel, MinBudgetSchedule, PeriodicTimerPlatform, QuantumWindow,
+    RoundRobinSchedule, SafeSchedule, ScheduledReaction, Scribe, TaggedConsole, TimerQuantum,
 };
 
 use crate::platform::LinuxSimPlatform;
@@ -55,6 +55,60 @@ impl<K: Kernel> Kernel for SimBootKernel<K> {
     }
 }
 
+/// Named envelope encapsulating counted + logged microkernel execution (`R15`).
+struct ObservedSimKernel<'a, P, R> {
+    inner: CountedKernel<'a, LoggedKernel<Microkernel<P, R>>>,
+}
+
+impl<'a, P, R> ObservedSimKernel<'a, P, R> {
+    const fn from_inner(inner: CountedKernel<'a, LoggedKernel<Microkernel<P, R>>>) -> Self {
+        Self { inner }
+    }
+
+    const fn new(tally: &'a mut usize, platform: P, reaction: R) -> Self {
+        Self::from_inner(CountedKernel::new(
+            tally,
+            LoggedKernel::new(Microkernel::with_reaction(platform, reaction)),
+        ))
+    }
+}
+
+impl<'a, P: badger_core::Platform, R: badger_core::Reaction> Kernel
+    for ObservedSimKernel<'a, P, R>
+{
+    type Live = CountedLiveKernel<'a, ActiveMicrokernel<P, R>>;
+
+    fn boot(self, console: &mut dyn Console) -> Self::Live {
+        self.inner.boot(console)
+    }
+}
+
+/// Named envelope encapsulating banner + boot verification over a simulated kernel (`R15`).
+struct HostedSimKernel<K> {
+    inner: BannerKernel<SimBootKernel<K>>,
+}
+
+impl<K> HostedSimKernel<K> {
+    const fn from_inner(inner: BannerKernel<SimBootKernel<K>>) -> Self {
+        Self { inner }
+    }
+
+    const fn new(banner: &'static str, cycles: usize, origin: K) -> Self {
+        Self::from_inner(BannerKernel::new(
+            banner,
+            SimBootKernel::new(cycles, origin),
+        ))
+    }
+}
+
+impl<K: Kernel> Kernel for HostedSimKernel<K> {
+    type Live = <BannerKernel<SimBootKernel<K>> as Kernel>::Live;
+
+    fn boot(self, console: &mut dyn Console) -> Self::Live {
+        self.inner.boot(console)
+    }
+}
+
 /// Composed host simulation appliance driving unmodified `badger-core` inside a Linux process.
 pub struct HostedSimulation<C> {
     console: C,
@@ -72,44 +126,42 @@ impl<C: Console> HostedSimulation<C> {
     /// Boots the decorated microkernel, executes `cycles` steps, and logs completion.
     pub fn run(self) {
         let mut completed_steps = 0;
-        let schedule = MinBudgetSchedule::new(
-            MIN_SIM_SLICE,
-            SafeSchedule::new(
-                MAX_SIM_DOMAINS,
-                MAX_SIM_TASKS,
-                SIM_SLICE_WINDOW,
-                MAX_SIM_SLICE,
-                RoundRobinSchedule::<32>::new(),
-            ),
-        );
-        let reaction = ClampedTickReaction::new(
+        let mut rr = RoundRobinSchedule::<32>::new();
+        let mut safe_schedule = SafeSchedule::new(
+            MAX_SIM_DOMAINS,
+            MAX_SIM_TASKS,
+            SIM_SLICE_WINDOW,
             MAX_SIM_SLICE,
-            ScheduledReaction::new(schedule, CoreReaction::new()),
+            &mut rr as &mut dyn badger_core::Schedule,
+        );
+        let mut schedule = MinBudgetSchedule::new(
+            MIN_SIM_SLICE,
+            &mut safe_schedule as &mut dyn badger_core::Schedule,
+        );
+        let mut scheduled = ScheduledReaction::new(
+            &mut schedule as &mut dyn badger_core::Schedule,
+            CoreReaction::new(),
+        );
+        let mut clamped = ClampedTickReaction::new(
+            MAX_SIM_SLICE,
+            &mut scheduled as &mut dyn badger_core::Reaction,
+        );
+        let reaction: &mut dyn badger_core::Reaction = &mut clamped;
+
+        let mut raw_platform = LinuxSimPlatform::new();
+        let mut asid_platform =
+            AsidCompensatedPlatform::new(&mut raw_platform as &mut dyn badger_core::Platform);
+        let mut mmu_platform =
+            CheckedMmuPlatform::<_, 64>::new(&mut asid_platform as &mut dyn badger_core::Platform);
+        let platform = PeriodicTimerPlatform::new(
+            SIM_TICK_QUANTUM,
+            &mut mmu_platform as &mut dyn badger_core::Platform,
         );
 
-        let mut console = BoundedSystem::new(
-            BannerKernel::new(
-                "Badger OS - Linux Host Simulator",
-                SimBootKernel::new(
-                    self.cycles,
-                    CountedKernel::new(
-                        &mut completed_steps,
-                        LoggedKernel::new(Microkernel::with_reaction(
-                            PeriodicTimerPlatform::new(
-                                SIM_TICK_QUANTUM,
-                                CheckedMmuPlatform::<_, 64>::new(AsidCompensatedPlatform::new(
-                                    LinuxSimPlatform::new(),
-                                )),
-                            ),
-                            reaction,
-                        )),
-                    ),
-                ),
-            ),
-            self.console,
-            self.cycles,
-        )
-        .run();
+        let observed = ObservedSimKernel::new(&mut completed_steps, platform, reaction);
+        let hosted =
+            HostedSimKernel::new("Badger OS - Linux Host Simulator", self.cycles, observed);
+        let mut console = BoundedSystem::new(hosted, self.console, self.cycles).run();
 
         Scribe::new(TaggedConsole::new(&mut console, "[SIM ] ")).inscribe_line(format_args!(
             "Completed {completed_steps} simulated idle cycles; exiting cleanly."

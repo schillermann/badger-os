@@ -7,10 +7,9 @@ use std::time::Instant;
 
 use badger_abi::TaskStatus;
 use badger_compositor::{
-    BoundedUiTree, CapabilityGatedUiTree, Chrome, DesktopCompositor, DesktopScene, DesktopTheme,
-    FrozenUiTree, IntentOverlay, NavFocus, PowerModalState, RailPeek, RailView, SearchVisibility,
-    SliceFramebuffer, StatusTelemetry, SurfaceGrant, UiFrame, UiLimits, UiTreeSource,
-    DEFAULT_RAIL_PEEK_MS,
+    Chrome, DesktopCompositor, DesktopScene, DesktopTheme, IntentOverlay, NavFocus,
+    PowerModalState, RailPeek, RailView, SearchVisibility, SliceFramebuffer, StatusTelemetry,
+    UiFrame, UiTreeSource, ValidatedUiTree, DEFAULT_RAIL_PEEK_MS,
 };
 use badger_desktop_shell::ui_demo::TaskUiTreeSource;
 use badger_desktop_shell::{DesktopShell, KeyEvent};
@@ -663,14 +662,7 @@ fn render_compositor_rgba(
             .focused_id()
             .and_then(|id| shell.workspace().task(id));
         let accepted = focused.map(|task| {
-            let outcome = CapabilityGatedUiTree::new(
-                BoundedUiTree::new(
-                    FrozenUiTree::new(TaskUiTreeSource::new(task)),
-                    UiLimits::compositor_default(),
-                ),
-                SurfaceGrant::DeclarativeOnly,
-            )
-            .ui_tree();
+            let outcome = ValidatedUiTree::declarative(TaskUiTreeSource::new(task)).ui_tree();
             (task.id(), outcome)
         });
         let scene = match &accepted {

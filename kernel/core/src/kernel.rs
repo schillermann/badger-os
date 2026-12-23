@@ -190,6 +190,45 @@ impl<K: Kernel> Kernel for LoggedKernel<K> {
     }
 }
 
+/// Zero-sized [`LiveKernel`] performing no work on [`LiveKernel::step`], enabling pre-boot
+/// [`Kernel`] decorators to run as standalone stages without nesting deep generic towers (`R15`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IdleLiveKernel;
+
+impl IdleLiveKernel {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl LiveKernel for IdleLiveKernel {
+    fn step(&mut self) {}
+}
+
+/// [`Kernel`] adapter bridging an already-booted [`LiveKernel`] (such as `&mut dyn LiveKernel`)
+/// into subsequent post-boot [`Kernel`] stages so multi-stage boot pipelines compose flat (`R15`).
+pub struct BootedKernel<L> {
+    live: L,
+}
+
+impl<L> BootedKernel<L> {
+    /// Code-free primary constructor wrapping an already-booted `live` kernel.
+    #[must_use]
+    pub const fn new(live: L) -> Self {
+        Self { live }
+    }
+}
+
+impl<L: LiveKernel> Kernel for BootedKernel<L> {
+    type Live = L;
+
+    fn boot(self, _console: &mut dyn Console) -> Self::Live {
+        self.live
+    }
+}
+
 /// Bare-metal operating-system appliance running [`Kernel`] in an eternal loop.
 pub struct EternalSystem<K, C> {
     kernel: K,
@@ -268,17 +307,17 @@ mod tests {
 
         let mut observed_steps = 0;
 
+        let mut console = SafeSerialConsole::new(&mut output);
+        let mut compensated = AsidCompensatedPlatform::new(&mut platform as &mut dyn Platform);
+        let micro = Microkernel::new(&mut compensated as &mut dyn Platform);
+        let mut live = BannerKernel::new("Badger OS - Phase 1 Test", LoggedKernel::new(micro))
+            .boot(&mut console);
         BoundedSystem::new(
-            BannerKernel::new(
-                "Badger OS - Phase 1 Test",
-                CountedKernel::new(
-                    &mut observed_steps,
-                    LoggedKernel::new(Microkernel::new(AsidCompensatedPlatform::new(
-                        &mut platform,
-                    ))),
-                ),
+            CountedKernel::new(
+                &mut observed_steps,
+                BootedKernel::new(&mut live as &mut dyn LiveKernel),
             ),
-            SafeSerialConsole::new(&mut output),
+            console,
             3,
         )
         .run();

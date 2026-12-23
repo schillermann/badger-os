@@ -2233,20 +2233,15 @@ mod tests {
         let dom2 = DomainId::new(2);
 
         {
-            let mut space = SafeProcessSpace::new(
-                8,
-                2,
-                CountedProcessSpace::new(
-                    &mut spawns,
-                    TracedProcessSpace::new(
-                        ProcessTable::<_, _, 4, 8>::new(
-                            RoundRobinSchedule::<4>::new(),
-                            OwnedPageSpace::<_, 6>::new(&mut pool),
-                        ),
-                        &mut log,
-                    ),
-                ),
+            let mut sched = RoundRobinSchedule::<4>::new();
+            let mut pages = OwnedPageSpace::<_, 6>::new(&mut pool);
+            let table = ProcessTable::<_, _, 4, 8>::new(
+                &mut sched as &mut dyn Schedule,
+                &mut pages as &mut dyn PageSpace,
             );
+            let traced = TracedProcessSpace::new(table, &mut log);
+            let counted = CountedProcessSpace::new(&mut spawns, traced);
+            let mut space = SafeProcessSpace::new(8, 2, counted);
 
             // Out-of-bounds domain (8 >= 8) rejected by BoundedProcessSpace:
             assert_eq!(

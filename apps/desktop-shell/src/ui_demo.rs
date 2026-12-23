@@ -168,20 +168,13 @@ fn clipped(text: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use badger_compositor::{
-        BoundedUiTree, CapabilityGatedUiTree, FakeUiTreeSource, FrozenUiTree, SurfaceGrant,
-        UiLimits,
-    };
+    use badger_compositor::{FakeUiTreeSource, SurfaceGrant, UiLimits, ValidatedUiTree};
     use badger_workspace::TaskId;
 
     use super::*;
 
     fn compositor_side<S: UiTreeSource>(app: S, grant: SurfaceGrant) -> Result<UiTree, UiFault> {
-        CapabilityGatedUiTree::new(
-            BoundedUiTree::new(FrozenUiTree::new(app), UiLimits::compositor_default()),
-            grant,
-        )
-        .ui_tree()
+        ValidatedUiTree::new(app, UiLimits::compositor_default(), grant).ui_tree()
     }
 
     #[test]

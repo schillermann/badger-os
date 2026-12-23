@@ -542,10 +542,10 @@ mod tests {
         let reserved = FrameSpan::new(base, 2);
         let mut log = FakeConsole::<512>::new();
 
-        let mut pool = QuarantinedFramePool::<_, 4>::new(QuotaFramePool::new(
-            2,
-            ReservedFramePool::new(reserved, TracedFramePool::new(raw, &mut log)),
-        ));
+        let mut traced = TracedFramePool::new(raw, &mut log);
+        let mut reserved_pool = ReservedFramePool::new(reserved, &mut traced as &mut dyn FramePool);
+        let mut quota = QuotaFramePool::new(2, &mut reserved_pool as &mut dyn FramePool);
+        let mut pool = QuarantinedFramePool::<_, 4>::new(&mut quota as &mut dyn FramePool);
 
         // Skips reserved 0x8000_0000 & 0x8000_1000 transparently:
         let f0 = pool.acquire().unwrap();

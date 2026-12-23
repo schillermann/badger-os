@@ -13,10 +13,10 @@
 
 use badger_storage::{
     CatalogFault, ContentCatalog, ContentHash, ContentIndex, ContentKind, ContentRecord,
-    ContentTag, ContentTagStore, ContentTitle, ContentTitleStore, ContentVault,
-    DeduplicatedObjects, EntryKind, FakeContentIndex, FakeVersionedObjects, GcReport, ObjectId,
-    PathTree, ProjectFault, ProjectTreePortal, RetainedObjects, ScopedPath, TitleBinding,
-    TreeFault, VersionFault, VersionHistory, VersionKind, VersionedObjects, MAX_CONTENT_TITLE_LEN,
+    ContentTag, ContentTagStore, ContentTitle, ContentTitleStore, ContentVault, EntryKind,
+    FakeContentIndex, FakeVersionedObjects, GcReport, ObjectId, PathTree, ProjectFault,
+    ProjectTreePortal, RetainedVersionStore, ScopedPath, TitleBinding, TreeFault, VersionFault,
+    VersionHistory, VersionKind, VersionedObjects, MAX_CONTENT_TITLE_LEN,
 };
 
 use crate::buffer::{TextBuffer, TextFault, DEFAULT_DOC_BYTES};
@@ -63,14 +63,40 @@ impl From<VersionFault> for DocumentStoreFault {
 
 /// Small polymorphic contract loading and saving one UTF-8 document without ambient authority.
 pub trait DocumentStore {
+    /// Loads the verified UTF-8 document bytes into `out`, returning the byte length written.
+    fn load_bytes(&mut self, out: &mut [u8]) -> Result<usize, DocumentStoreFault>;
+
     /// Loads the UTF-8 document into a bounded [`TextBuffer`].
-    fn load<const CAP: usize>(&mut self) -> Result<TextBuffer<CAP>, DocumentStoreFault>;
+    fn load<const CAP: usize>(&mut self) -> Result<TextBuffer<CAP>, DocumentStoreFault>
+    where
+        Self: Sized,
+    {
+        let mut raw = [0u8; CAP];
+        let len = self.load_bytes(&mut raw)?;
+        let text =
+            core::str::from_utf8(&raw[..len]).map_err(|_| DocumentStoreFault::InvalidUtf8)?;
+        TextBuffer::parse(text).map_err(DocumentStoreFault::Buffer)
+    }
 
     /// Saves `text` and returns the resulting content-addressed [`ContentHash`].
     fn save(&mut self, text: &str) -> Result<ContentHash, DocumentStoreFault>;
 
     /// Structural [`DocumentKind`] (`Prose` or `Code`) associated with this store target.
     fn doc_kind(&self) -> DocumentKind;
+}
+
+impl<S: DocumentStore + ?Sized> DocumentStore for &mut S {
+    fn load_bytes(&mut self, out: &mut [u8]) -> Result<usize, DocumentStoreFault> {
+        (**self).load_bytes(out)
+    }
+
+    fn save(&mut self, text: &str) -> Result<ContentHash, DocumentStoreFault> {
+        (**self).save(text)
+    }
+
+    fn doc_kind(&self) -> DocumentKind {
+        (**self).doc_kind()
+    }
 }
 
 /// Concrete [`DocumentStore`] for folder-free prose notes backed by any [`ContentVault`]
@@ -105,18 +131,16 @@ impl<V> VaultNoteStore<V> {
 }
 
 impl<V: ContentVault> DocumentStore for VaultNoteStore<V> {
-    fn load<const CAP: usize>(&mut self) -> Result<TextBuffer<CAP>, DocumentStoreFault> {
+    fn load_bytes(&mut self, out: &mut [u8]) -> Result<usize, DocumentStoreFault> {
         let Some(hash) = self.current_hash else {
-            return Ok(TextBuffer::empty());
+            return Ok(0);
         };
-        let mut raw = [0u8; CAP];
         let len = self
             .vault
-            .get_blob(hash, &mut raw)
+            .get_blob(hash, out)
             .map_err(DocumentStoreFault::Vault)?;
-        let text =
-            core::str::from_utf8(&raw[..len]).map_err(|_| DocumentStoreFault::InvalidUtf8)?;
-        TextBuffer::parse(text).map_err(DocumentStoreFault::Buffer)
+        core::str::from_utf8(&out[..len]).map_err(|_| DocumentStoreFault::InvalidUtf8)?;
+        Ok(len)
     }
 
     fn save(&mut self, text: &str) -> Result<ContentHash, DocumentStoreFault> {
@@ -168,15 +192,13 @@ impl<P> PortalFileStore<P> {
 }
 
 impl<P: ProjectTreePortal> DocumentStore for PortalFileStore<P> {
-    fn load<const CAP: usize>(&mut self) -> Result<TextBuffer<CAP>, DocumentStoreFault> {
-        let mut raw = [0u8; CAP];
+    fn load_bytes(&mut self, out: &mut [u8]) -> Result<usize, DocumentStoreFault> {
         let len = self
             .portal
-            .read_file(&self.path, &mut raw)
+            .read_file(&self.path, out)
             .map_err(DocumentStoreFault::Portal)?;
-        let text =
-            core::str::from_utf8(&raw[..len]).map_err(|_| DocumentStoreFault::InvalidUtf8)?;
-        TextBuffer::parse(text).map_err(DocumentStoreFault::Buffer)
+        core::str::from_utf8(&out[..len]).map_err(|_| DocumentStoreFault::InvalidUtf8)?;
+        Ok(len)
     }
 
     fn save(&mut self, text: &str) -> Result<ContentHash, DocumentStoreFault> {
@@ -217,8 +239,13 @@ impl<const CAP: usize> FakeDocumentStore<CAP> {
 }
 
 impl<const CAP: usize> DocumentStore for FakeDocumentStore<CAP> {
-    fn load<const OUT: usize>(&mut self) -> Result<TextBuffer<OUT>, DocumentStoreFault> {
-        TextBuffer::parse(self.buffer.as_str()).map_err(DocumentStoreFault::Buffer)
+    fn load_bytes(&mut self, out: &mut [u8]) -> Result<usize, DocumentStoreFault> {
+        let bytes = self.buffer.as_str().as_bytes();
+        if bytes.len() > out.len() {
+            return Err(DocumentStoreFault::Buffer(TextFault::CapacityExceeded));
+        }
+        out[..bytes.len()].copy_from_slice(bytes);
+        Ok(bytes.len())
     }
 
     fn save(&mut self, text: &str) -> Result<ContentHash, DocumentStoreFault> {
@@ -246,8 +273,8 @@ impl<S> ReadOnlyDocumentStore<S> {
 }
 
 impl<S: DocumentStore> DocumentStore for ReadOnlyDocumentStore<S> {
-    fn load<const CAP: usize>(&mut self) -> Result<TextBuffer<CAP>, DocumentStoreFault> {
-        self.origin.load()
+    fn load_bytes(&mut self, out: &mut [u8]) -> Result<usize, DocumentStoreFault> {
+        self.origin.load_bytes(out)
     }
 
     fn save(&mut self, _text: &str) -> Result<ContentHash, DocumentStoreFault> {
@@ -275,8 +302,8 @@ impl<S> MaxBytesDocumentStore<S> {
 }
 
 impl<S: DocumentStore> DocumentStore for MaxBytesDocumentStore<S> {
-    fn load<const CAP: usize>(&mut self) -> Result<TextBuffer<CAP>, DocumentStoreFault> {
-        self.origin.load()
+    fn load_bytes(&mut self, out: &mut [u8]) -> Result<usize, DocumentStoreFault> {
+        self.origin.load_bytes(out)
     }
 
     fn save(&mut self, text: &str) -> Result<ContentHash, DocumentStoreFault> {
@@ -427,15 +454,12 @@ impl<S, L> AuditedDocumentStore<S, L> {
 }
 
 impl<S: DocumentStore, L: DocumentAuditLog> DocumentStore for AuditedDocumentStore<S, L> {
-    fn load<const CAP: usize>(&mut self) -> Result<TextBuffer<CAP>, DocumentStoreFault> {
-        match self.origin.load() {
-            Ok(buf) => {
-                self.log.record(DocumentAuditEvent::new(
-                    DocumentAuditOp::Load,
-                    buf.len(),
-                    true,
-                ));
-                Ok(buf)
+    fn load_bytes(&mut self, out: &mut [u8]) -> Result<usize, DocumentStoreFault> {
+        match self.origin.load_bytes(out) {
+            Ok(len) => {
+                self.log
+                    .record(DocumentAuditEvent::new(DocumentAuditOp::Load, len, true));
+                Ok(len)
             }
             Err(fault) => {
                 self.log
@@ -781,8 +805,8 @@ impl<'a, S, I> IndexedNoteStore<'a, S, I> {
 }
 
 impl<S: DocumentStore, I: ContentIndex> DocumentStore for IndexedNoteStore<'_, S, I> {
-    fn load<const CAP: usize>(&mut self) -> Result<TextBuffer<CAP>, DocumentStoreFault> {
-        self.origin.load()
+    fn load_bytes(&mut self, out: &mut [u8]) -> Result<usize, DocumentStoreFault> {
+        self.origin.load_bytes(out)
     }
 
     fn save(&mut self, text: &str) -> Result<ContentHash, DocumentStoreFault> {
@@ -858,11 +882,25 @@ pub trait NoteArchive {
         fallback_title: &str,
     ) -> Result<SavedNote, DocumentStoreFault>;
 
-    /// Loads a previously saved UTF-8 note by its [`ContentHash`].
+    /// Loads a previously saved UTF-8 note's verified bytes by its [`ContentHash`] into `out`.
+    fn load_note_bytes(
+        &mut self,
+        hash: ContentHash,
+        out: &mut [u8],
+    ) -> Result<usize, DocumentStoreFault>;
+
+    /// Loads a previously saved UTF-8 note by its [`ContentHash`] into a [`TextBuffer`].
     fn load_note<const CAP: usize>(
         &mut self,
         hash: ContentHash,
-    ) -> Result<TextBuffer<CAP>, DocumentStoreFault>;
+    ) -> Result<TextBuffer<CAP>, DocumentStoreFault>
+    where
+        Self: Sized,
+    {
+        let mut raw = [0u8; CAP];
+        let len = self.load_note_bytes(hash, &mut raw)?;
+        Utf8NoteBytes::new(&raw[..len]).parse_buffer()
+    }
 
     /// Resolves the stable [`ObjectId`] whose current head matches `hash`, if any.
     fn object_id_for(&self, hash: ContentHash) -> Option<ObjectId>;
@@ -895,11 +933,12 @@ impl<A: NoteArchive + ?Sized> NoteArchive for &mut A {
         (**self).restore_previous(object_id, timestamp_ms, fallback_title)
     }
 
-    fn load_note<const CAP: usize>(
+    fn load_note_bytes(
         &mut self,
         hash: ContentHash,
-    ) -> Result<TextBuffer<CAP>, DocumentStoreFault> {
-        (**self).load_note(hash)
+        out: &mut [u8],
+    ) -> Result<usize, DocumentStoreFault> {
+        (**self).load_note_bytes(hash, out)
     }
 
     fn object_id_for(&self, hash: ContentHash) -> Option<ObjectId> {
@@ -1092,13 +1131,14 @@ impl<V: VersionedObjects, I: ContentIndex> NoteArchive for VersionedNoteArchive<
     }
 
     #[inline(never)]
-    fn load_note<const CAP: usize>(
+    fn load_note_bytes(
         &mut self,
         hash: ContentHash,
-    ) -> Result<TextBuffer<CAP>, DocumentStoreFault> {
-        let mut raw = [0u8; CAP];
-        let len = self.objects.load(hash, &mut raw)?;
-        Utf8NoteBytes::new(&raw[..len]).parse_buffer()
+        out: &mut [u8],
+    ) -> Result<usize, DocumentStoreFault> {
+        let len = self.objects.load(hash, out)?;
+        core::str::from_utf8(&out[..len]).map_err(|_| DocumentStoreFault::InvalidUtf8)?;
+        Ok(len)
     }
 
     fn object_id_for(&self, hash: ContentHash) -> Option<ObjectId> {
@@ -1157,11 +1197,11 @@ impl<V, I: ContentIndex> ContentTitleStore for VersionedNoteArchive<V, I> {
     }
 }
 
-/// Deterministic zero-heap fake [`NoteArchive`] composing `RetainedObjects(DeduplicatedObjects(
-/// FakeVersionedObjects))` + [`FakeContentIndex`] for isolated unit tests.
+/// Deterministic zero-heap fake [`NoteArchive`] composing [`RetainedVersionStore`] over
+/// [`FakeVersionedObjects`] + [`FakeContentIndex`] for isolated unit tests.
 pub struct FakeNoteArchive<const CAP: usize = 16, const OBJ_BYTES: usize = DEFAULT_DOC_BYTES> {
     inner: VersionedNoteArchive<
-        RetainedObjects<DeduplicatedObjects<FakeVersionedObjects<CAP, OBJ_BYTES>>>,
+        RetainedVersionStore<FakeVersionedObjects<CAP, OBJ_BYTES>>,
         FakeContentIndex,
     >,
 }
@@ -1172,19 +1212,13 @@ impl<const CAP: usize, const OBJ_BYTES: usize> FakeNoteArchive<CAP, OBJ_BYTES> {
     pub const fn new() -> Self {
         Self {
             inner: VersionedNoteArchive::new(
-                RetainedObjects::new(
-                    DeduplicatedObjects::new(FakeVersionedObjects::new()),
+                RetainedVersionStore::new(
+                    FakeVersionedObjects::new(),
                     DEFAULT_NOTE_AUTOSAVE_RETENTION,
                 ),
                 FakeContentIndex::new(),
             ),
         }
-    }
-
-    /// Number of underlying version commits recorded.
-    #[must_use]
-    pub const fn commits(&self) -> u64 {
-        self.inner.objects().inner().inner().commits()
     }
 }
 
@@ -1217,11 +1251,12 @@ impl<const CAP: usize, const OBJ_BYTES: usize> NoteArchive for FakeNoteArchive<C
             .restore_previous(object_id, timestamp_ms, fallback_title)
     }
 
-    fn load_note<const OUT: usize>(
+    fn load_note_bytes(
         &mut self,
         hash: ContentHash,
-    ) -> Result<TextBuffer<OUT>, DocumentStoreFault> {
-        self.inner.load_note(hash)
+        out: &mut [u8],
+    ) -> Result<usize, DocumentStoreFault> {
+        self.inner.load_note_bytes(hash, out)
     }
 
     fn object_id_for(&self, hash: ContentHash) -> Option<ObjectId> {
@@ -1300,11 +1335,12 @@ impl<A: NoteArchive> NoteArchive for ReadOnlyNoteArchive<A> {
         Err(DocumentStoreFault::ReadOnly)
     }
 
-    fn load_note<const CAP: usize>(
+    fn load_note_bytes(
         &mut self,
         hash: ContentHash,
-    ) -> Result<TextBuffer<CAP>, DocumentStoreFault> {
-        self.origin.load_note(hash)
+        out: &mut [u8],
+    ) -> Result<usize, DocumentStoreFault> {
+        self.origin.load_note_bytes(hash, out)
     }
 
     fn object_id_for(&self, hash: ContentHash) -> Option<ObjectId> {
@@ -1395,11 +1431,12 @@ impl<A: NoteArchive> NoteArchive for MaxBytesNoteArchive<A> {
             .restore_previous(object_id, timestamp_ms, fallback_title)
     }
 
-    fn load_note<const CAP: usize>(
+    fn load_note_bytes(
         &mut self,
         hash: ContentHash,
-    ) -> Result<TextBuffer<CAP>, DocumentStoreFault> {
-        self.origin.load_note(hash)
+        out: &mut [u8],
+    ) -> Result<usize, DocumentStoreFault> {
+        self.origin.load_note_bytes(hash, out)
     }
 
     fn object_id_for(&self, hash: ContentHash) -> Option<ObjectId> {
@@ -1524,18 +1561,16 @@ impl<A: NoteArchive, L: DocumentAuditLog> NoteArchive for AuditedNoteArchive<A, 
         }
     }
 
-    fn load_note<const CAP: usize>(
+    fn load_note_bytes(
         &mut self,
         hash: ContentHash,
-    ) -> Result<TextBuffer<CAP>, DocumentStoreFault> {
-        match self.origin.load_note(hash) {
-            Ok(buf) => {
-                self.log.record(DocumentAuditEvent::new(
-                    DocumentAuditOp::Load,
-                    buf.len(),
-                    true,
-                ));
-                Ok(buf)
+        out: &mut [u8],
+    ) -> Result<usize, DocumentStoreFault> {
+        match self.origin.load_note_bytes(hash, out) {
+            Ok(len) => {
+                self.log
+                    .record(DocumentAuditEvent::new(DocumentAuditOp::Load, len, true));
+                Ok(len)
             }
             Err(fault) => {
                 self.log
@@ -1580,5 +1615,102 @@ impl<A: ContentTagStore, L> ContentTagStore for AuditedNoteArchive<A, L> {
 impl<A: ContentTitleStore, L> ContentTitleStore for AuditedNoteArchive<A, L> {
     fn rename(&mut self, hash: ContentHash, title: ContentTitle) -> Result<(), CatalogFault> {
         self.origin.rename(hash, title)
+    }
+}
+
+/// Named domain envelope encapsulating size-bounded and audited note persistence
+/// (`AuditedNoteArchive<MaxBytesNoteArchive<A>, L>`) so callers avoid deep generic towers (`R15`).
+#[derive(Clone, Debug)]
+pub struct GuardedNoteArchive<A, L> {
+    inner: AuditedNoteArchive<MaxBytesNoteArchive<A>, L>,
+}
+
+impl<A, L> GuardedNoteArchive<A, L> {
+    const fn from_inner(inner: AuditedNoteArchive<MaxBytesNoteArchive<A>, L>) -> Self {
+        Self { inner }
+    }
+
+    /// Secondary constructor enforcing `max_bytes` and auditing operations into `log`.
+    #[must_use]
+    pub const fn new(origin: A, max_bytes: usize, log: L) -> Self {
+        Self::from_inner(AuditedNoteArchive::new(
+            MaxBytesNoteArchive::new(origin, max_bytes),
+            log,
+        ))
+    }
+
+    /// Borrows the underlying [`DocumentAuditLog`].
+    #[must_use]
+    pub const fn log(&self) -> &L {
+        self.inner.log()
+    }
+}
+
+impl<A: NoteArchive, L: DocumentAuditLog> NoteArchive for GuardedNoteArchive<A, L> {
+    fn save_note(
+        &mut self,
+        target: NoteTarget,
+        kind: VersionKind,
+        timestamp_ms: u64,
+        fallback_title: &str,
+        text: &str,
+    ) -> Result<SavedNote, DocumentStoreFault> {
+        self.inner
+            .save_note(target, kind, timestamp_ms, fallback_title, text)
+    }
+
+    fn restore_previous(
+        &mut self,
+        object_id: ObjectId,
+        timestamp_ms: u64,
+        fallback_title: &str,
+    ) -> Result<SavedNote, DocumentStoreFault> {
+        self.inner
+            .restore_previous(object_id, timestamp_ms, fallback_title)
+    }
+
+    fn load_note_bytes(
+        &mut self,
+        hash: ContentHash,
+        out: &mut [u8],
+    ) -> Result<usize, DocumentStoreFault> {
+        self.inner.load_note_bytes(hash, out)
+    }
+
+    fn object_id_for(&self, hash: ContentHash) -> Option<ObjectId> {
+        self.inner.object_id_for(hash)
+    }
+
+    fn history(&self, object_id: ObjectId) -> VersionHistory {
+        self.inner.history(object_id)
+    }
+
+    fn catalog(&self) -> &ContentCatalog {
+        self.inner.catalog()
+    }
+}
+
+impl<A: ContentTagStore, L> ContentTagStore for GuardedNoteArchive<A, L> {
+    fn add_tag(&mut self, hash: ContentHash, tag: ContentTag) -> Result<(), CatalogFault> {
+        self.inner.add_tag(hash, tag)
+    }
+
+    fn remove_tag(&mut self, hash: ContentHash, tag: ContentTag) -> Result<bool, CatalogFault> {
+        self.inner.remove_tag(hash, tag)
+    }
+
+    fn replace_tag(
+        &mut self,
+        hash: ContentHash,
+        from: ContentTag,
+        to: ContentTag,
+    ) -> Result<(), CatalogFault> {
+        self.inner.replace_tag(hash, from, to)
+    }
+}
+
+impl<A: ContentTitleStore, L> ContentTitleStore for GuardedNoteArchive<A, L> {
+    fn rename(&mut self, hash: ContentHash, title: ContentTitle) -> Result<(), CatalogFault> {
+        self.inner.rename(hash, title)
     }
 }

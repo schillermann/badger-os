@@ -55,7 +55,7 @@ pub use layer::{
 pub use scene::{
     AbsentControls, AbsentGateControls, AltShortcutControls, AppControls, AppScopedHints,
     CappedHints, CardHeaderControls, CardHeaderPointerControls, CardTags, Chrome, ClampedListNav,
-    CommandBarContent, CommandHints, CyclicListNav, DesktopCommand, DesktopControls,
+    CommandBarContent, CommandHints, ControlsChain, CyclicListNav, DesktopCommand, DesktopControls,
     DesktopKeyControls, DesktopLayoutMetrics, DesktopScene, DesktopStrings, DirectRegionControls,
     FullscreenAwareNav, GateChrome, GateControls, GateFocus, GateGeometry, GateKeyControls,
     GatePassphraseControls, GatePointerControls, GatePowerMenuControls, GatePowerMenuState,
@@ -86,6 +86,7 @@ pub use ui::{
     FrozenUiPage, FrozenUiTree, HeadedUiTree, MediaSurfaceSource, ResponsiveSplitLayout, RingUiLog,
     SoftWrap, SoftWrappedLayout, StatusBarLayout, SurfaceGrant, TextLineStyle, UiAuditEvent,
     UiAuditSink, UiElement, UiFault, UiGeometry, UiLayout, UiLimits, UiNode, UiRects, UiText,
-    UiTree, UiTreeSource, WireUiTreeSource, WrappedSlice, MAX_UI_DEPTH, MAX_UI_NODES,
-    MAX_UI_TEXT_BYTES, MAX_UI_TEXT_POOL_BYTES, MAX_UI_WIRE_BYTES, UI_TREE_FORMAT_VERSION,
+    UiTree, UiTreeSource, ValidatedUiTree, WireUiTreeSource, WrappedSlice, MAX_UI_DEPTH,
+    MAX_UI_NODES, MAX_UI_TEXT_BYTES, MAX_UI_TEXT_POOL_BYTES, MAX_UI_WIRE_BYTES,
+    UI_TREE_FORMAT_VERSION,
 };

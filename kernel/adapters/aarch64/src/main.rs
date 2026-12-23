@@ -40,23 +40,31 @@ use core::arch::global_asm;
 use core::panic::PanicInfo;
 
 #[cfg(feature = "profile-desktop")]
-use badger_core::{AvailableMachinePower, TracedMachinePower};
-use badger_core::{BannerKernel, EternalSystem, TimerQuantum};
+use badger_core::{
+    AvailableMachinePower, MachinePower, PowerFault, PowerTransition, PsciConduit,
+    TracedMachinePower,
+};
+use badger_core::{
+    BannerKernel, BootedKernel, Console, EternalSystem, IdleLiveKernel, Kernel, LiveKernel,
+    TimerQuantum,
+};
 
 use crate::boot::{
-    Aarch64BootKernel, Aarch64HardwareKernel, ExecutionStage, InterruptStage, PanicHalt,
-    VerifiedEl0, VerifiedGic, VerifiedIpc, VerifiedMmu, VerifiedTimer, VerifiedVectors,
+    Aarch64BootKernel, Aarch64HardwareKernel, ExecutionStage, InterruptStage, LiveInterrupts,
+    PanicHalt, VerifiedEl0, VerifiedGic, VerifiedIpc, VerifiedMmu, VerifiedTimer, VerifiedVectors,
 };
-use crate::context::UnarmedEl0Bank;
+use crate::context::{El0Blueprint, LiveEl0Bank, UnarmedEl0Bank};
 use crate::cpu::Aarch64Cpu;
 #[cfg(feature = "profile-desktop")]
 use crate::cpu::PsciMachinePower;
 #[cfg(feature = "profile-desktop")]
 use crate::desktop::VerifiedDesktop;
-use crate::fdt::{BootFdt, PanicUartSlot};
+use crate::fdt::{BootFdt, PanicUartSlot, UartDevice};
 use crate::gic::UnarmedGicV2;
 use crate::init::VerifiedInit;
-use crate::mmu::{MappedApertureMmu, UnarmedMmu};
+#[cfg(feature = "profile-desktop")]
+use crate::mmio::MmioRegion;
+use crate::mmu::{LiveAarch64Mmu, MappedApertureMmu, UnarmedMmu};
 use crate::pl011::VirtConsole;
 #[cfg(feature = "profile-headless")]
 use crate::shell::ShellKernel;
@@ -64,8 +72,93 @@ use crate::smmu::VerifiedSmmu;
 use crate::timer::UnarmedGenericTimer;
 use crate::user_driver::VerifiedUserImage;
 use crate::user_ipc::VerifiedUserIpc;
-use crate::vectors::UnarmedVectors;
+use crate::vectors::{LiveTrapChannel, UnarmedVectors};
 use crate::virtio::VerifiedVirtio;
+
+/// Zero-overhead adapter bridging an already-initialized [`LiveEl0Bank`] into the next
+/// [`El0Blueprint`] verification stage so `EL0` self-tests compose flat (`R15`).
+struct ReadyEl0Bank {
+    bank: LiveEl0Bank,
+}
+
+impl ReadyEl0Bank {
+    const fn new(bank: LiveEl0Bank) -> Self {
+        Self { bank }
+    }
+}
+
+impl El0Blueprint for ReadyEl0Bank {
+    fn initialize(
+        self,
+        _console: &mut dyn Console,
+        _cpu: Aarch64Cpu,
+        _mmu: &mut LiveAarch64Mmu,
+        _interrupts: &mut LiveInterrupts,
+        _traps: &mut LiveTrapChannel,
+    ) -> LiveEl0Bank {
+        self.bank
+    }
+}
+
+/// Composed `EL0` verification pipeline executing preemption, IPC, two-process Rust RPC,
+/// and `EL0` PL011 driver self-tests sequentially with generic depth `<= 2` (`R15`).
+struct VerifiedUserSpace {
+    uart: UartDevice,
+}
+
+impl VerifiedUserSpace {
+    const fn new(uart: UartDevice) -> Self {
+        Self { uart }
+    }
+}
+
+impl El0Blueprint for VerifiedUserSpace {
+    fn initialize(
+        self,
+        console: &mut dyn Console,
+        cpu: Aarch64Cpu,
+        mmu: &mut LiveAarch64Mmu,
+        interrupts: &mut LiveInterrupts,
+        traps: &mut LiveTrapChannel,
+    ) -> LiveEl0Bank {
+        let bank = VerifiedIpc::new(VerifiedEl0::new(UnarmedEl0Bank::new()))
+            .initialize(console, cpu, mmu, interrupts, traps);
+        let bank = VerifiedUserIpc::new(ReadyEl0Bank::new(bank))
+            .initialize(console, cpu, mmu, interrupts, traps);
+        VerifiedUserImage::new(self.uart, ReadyEl0Bank::new(bank))
+            .initialize(console, cpu, mmu, interrupts, traps)
+    }
+}
+
+/// Named envelope encapsulating traced PSCI machine power control (`R15`).
+#[cfg(feature = "profile-desktop")]
+struct DesktopMachinePower {
+    inner: TracedMachinePower<AvailableMachinePower<PsciMachinePower>, VirtConsole>,
+}
+
+#[cfg(feature = "profile-desktop")]
+impl DesktopMachinePower {
+    const fn from_inner(
+        inner: TracedMachinePower<AvailableMachinePower<PsciMachinePower>, VirtConsole>,
+    ) -> Self {
+        Self { inner }
+    }
+
+    fn new(psci_conduit: Option<PsciConduit>, uart_region: MmioRegion) -> Self {
+        let psci = psci_conduit.map(|conduit| PsciMachinePower::new(Aarch64Cpu::new(), conduit));
+        Self::from_inner(TracedMachinePower::new(
+            AvailableMachinePower::new(psci),
+            VirtConsole::new(uart_region),
+        ))
+    }
+}
+
+#[cfg(feature = "profile-desktop")]
+impl MachinePower for DesktopMachinePower {
+    fn transition(&mut self, request: PowerTransition) -> Result<(), PowerFault> {
+        self.inner.transition(request)
+    }
+}
 
 /// Steady-state 100 Hz (`10 ms`) hardware timer tick quantum driving kernel timekeeping.
 const KERNEL_TICK_QUANTUM: TimerQuantum = match TimerQuantum::from_millis(10) {
@@ -242,67 +335,79 @@ pub extern "C" fn kernel_main(dtb_phys: u64) -> ! {
     #[cfg(feature = "profile-desktop")]
     let psci_conduit = board.psci_conduit();
 
-    let core_kernel = VerifiedVirtio::new(
-        virtio_bus,
-        VerifiedInit::new(
-            *board.inventory(),
-            VerifiedSmmu::new(Aarch64BootKernel::new(
-                board,
-                Aarch64HardwareKernel::new(
-                    VerifiedVectors::new(UnarmedVectors::new()),
-                    VerifiedMmu::new(MappedApertureMmu::new(
-                        virtio_bus.higher_half(),
-                        UnarmedMmu::new(uart_region, gicd_region, gicc_region),
-                    )),
-                    InterruptStage::new(
-                        VerifiedGic::new(UnarmedGicV2::new(gicd_region, gicc_region)),
-                        VerifiedTimer::new(UnarmedGenericTimer::with_ppi(board.timer_ppi())),
-                        KERNEL_TICK_QUANTUM,
-                    ),
-                    ExecutionStage::new(
-                        Aarch64Cpu::new(),
-                        VerifiedUserImage::new(
-                            board.uart(),
-                            VerifiedUserIpc::new(VerifiedIpc::new(VerifiedEl0::new(
-                                UnarmedEl0Bank::new(),
-                            ))),
-                        ),
-                    ),
-                ),
-            )),
-        ),
-    );
+    let inventory = *board.inventory();
+    let uart_device = board.uart();
+    let mut console = VirtConsole::new(uart_region);
 
     #[cfg(feature = "profile-desktop")]
-    EternalSystem::new(
-        BannerKernel::new(
-            "Badger OS - AArch64 Desktop Profile",
-            VerifiedDesktop::new(
-                virtio_bus,
-                gicd_region,
-                TracedMachinePower::new(
-                    AvailableMachinePower::new(
-                        psci_conduit
-                            .map(|conduit| PsciMachinePower::new(Aarch64Cpu::new(), conduit)),
-                    ),
-                    VirtConsole::new(uart_region),
-                ),
-                core_kernel,
-            ),
-        ),
-        VirtConsole::new(uart_region),
+    const PROFILE_BANNER: &str = "Badger OS - AArch64 Desktop Profile";
+    #[cfg(feature = "profile-headless")]
+    const PROFILE_BANNER: &str = "Badger OS - AArch64 Headless Profile";
+
+    // Stage 1: Banner + pre-boot init & SMMU verification (depth <= 3, flat across `BootedKernel`).
+    let _ = BannerKernel::new(
+        PROFILE_BANNER,
+        VerifiedInit::new(inventory, BootedKernel::new(IdleLiveKernel::new())),
     )
-    .run();
+    .boot(&mut console);
+    let _ = VerifiedSmmu::new(BootedKernel::new(IdleLiveKernel::new())).boot(&mut console);
+
+    // Stage 2: Hardware microkernel bootstrap.
+    let mmu_stage = VerifiedMmu::new(MappedApertureMmu::new(
+        virtio_bus.higher_half(),
+        UnarmedMmu::new(uart_region, gicd_region, gicc_region),
+    ));
+    let irq_stage = InterruptStage::new(
+        VerifiedGic::new(UnarmedGicV2::new(gicd_region, gicc_region)),
+        VerifiedTimer::new(UnarmedGenericTimer::with_ppi(board.timer_ppi())),
+        KERNEL_TICK_QUANTUM,
+    );
+    let exec_stage = ExecutionStage::new(Aarch64Cpu::new(), VerifiedUserSpace::new(uart_device));
+    let hw_kernel = Aarch64HardwareKernel::new(
+        VerifiedVectors::new(UnarmedVectors::new()),
+        mmu_stage,
+        irq_stage,
+        exec_stage,
+    );
+    let mut core_live = Aarch64BootKernel::new(board, hw_kernel).boot(&mut console);
+
+    // Stage 3: Post-MMU VirtIO self-test + active profile runtime over `&mut dyn LiveKernel`.
+    let mut virtio_live = VerifiedVirtio::new(
+        virtio_bus,
+        BootedKernel::new(&mut core_live as &mut dyn LiveKernel),
+    )
+    .boot(&mut console);
+
+    #[cfg(feature = "profile-desktop")]
+    {
+        let power = DesktopMachinePower::new(psci_conduit, uart_region);
+        let mut desktop_live = VerifiedDesktop::new(
+            virtio_bus,
+            gicd_region,
+            power,
+            BootedKernel::new(&mut virtio_live as &mut dyn LiveKernel),
+        )
+        .boot(&mut console);
+        EternalSystem::new(
+            BootedKernel::new(&mut desktop_live as &mut dyn LiveKernel),
+            console,
+        )
+        .run();
+    }
 
     #[cfg(feature = "profile-headless")]
-    EternalSystem::new(
-        BannerKernel::new(
-            "Badger OS - AArch64 Headless Profile",
-            ShellKernel::new(uart_region, core_kernel),
-        ),
-        VirtConsole::new(uart_region),
-    )
-    .run()
+    {
+        let mut shell_live = ShellKernel::new(
+            uart_region,
+            BootedKernel::new(&mut virtio_live as &mut dyn LiveKernel),
+        )
+        .boot(&mut console);
+        EternalSystem::new(
+            BootedKernel::new(&mut shell_live as &mut dyn LiveKernel),
+            console,
+        )
+        .run()
+    }
 }
 
 #[panic_handler]

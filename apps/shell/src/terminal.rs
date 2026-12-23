@@ -37,16 +37,28 @@ pub trait LineOutput {
     fn write_line(&mut self, line: &str) -> Result<(), TerminalFault>;
 }
 
+impl<T: LineOutput + ?Sized> LineOutput for &mut T {
+    fn write_line(&mut self, line: &str) -> Result<(), TerminalFault> {
+        (**self).write_line(line)
+    }
+}
+
 /// Source contract for reading complete command lines from an interactive terminal.
 pub trait LineInput {
     /// Reads the next input line into `buf`, returning `Ok(None)` at EOF.
     fn read_line<'a>(&mut self, buf: &'a mut [u8]) -> Result<Option<&'a str>, TerminalFault>;
 }
 
+impl<T: LineInput + ?Sized> LineInput for &mut T {
+    fn read_line<'a>(&mut self, buf: &'a mut [u8]) -> Result<Option<&'a str>, TerminalFault> {
+        (**self).read_line(buf)
+    }
+}
+
 /// Combined interactive terminal contract.
 pub trait Terminal: LineInput + LineOutput {}
 
-impl<T: LineInput + LineOutput> Terminal for T {}
+impl<T: LineInput + LineOutput + ?Sized> Terminal for T {}
 
 /// Fixed-capacity stack-resident UTF-8 line value object.
 #[derive(Clone, Copy, Debug)]
@@ -306,6 +318,17 @@ pub trait InlineOutput {
     fn write_inline(&mut self, text: &str) -> Result<(), TerminalFault>;
 }
 
+impl<T: InlineOutput + ?Sized> InlineOutput for &mut T {
+    fn write_inline(&mut self, text: &str) -> Result<(), TerminalFault> {
+        (**self).write_inline(text)
+    }
+}
+
+/// Combined interactive terminal supporting both line I/O and inline prompt writes (`R15`).
+pub trait InlineTerminal: Terminal + InlineOutput {}
+
+impl<T: Terminal + InlineOutput + ?Sized> InlineTerminal for T {}
+
 /// Byte-oriented input source driving an interactive [`SerialTerminal`].
 pub trait ByteSource {
     /// Reads the next raw byte, returning `None` at end-of-stream (EOF).
@@ -319,6 +342,16 @@ pub trait ByteSink {
 
     /// Flushes any buffered output bytes to the peer terminal.
     fn flush(&mut self);
+}
+
+impl<S: ByteSink + ?Sized> ByteSink for &mut S {
+    fn write_byte(&mut self, byte: u8) {
+        (**self).write_byte(byte);
+    }
+
+    fn flush(&mut self) {
+        (**self).flush();
+    }
 }
 
 /// Composable Decorator around any [`ByteSink`] translating `\n` into `\r\n` for raw serial UARTs.
@@ -809,23 +842,30 @@ mod tests {
     #[test]
     fn serial_terminal_with_banner_live_prompt_and_crlf_echo_composes() {
         let src = FakeByteSource::<64>::from_bytes(b"helx\x7fp\r\n\x04");
-        let sink = CrLfByteSink::new(FakeByteSink::<256>::new());
-        let serial = SerialTerminal::echoing(src, sink);
-        let prompted = LivePromptTerminal::new(serial, "badger> ");
-        let mut term = BannerTerminal::new(prompted, &["Welcome to Badger OS"]);
+        let mut raw_sink = FakeByteSink::<256>::new();
+        {
+            let sink = CrLfByteSink::new(&mut raw_sink as &mut dyn ByteSink);
+            let mut serial = SerialTerminal::echoing(src, sink);
+            let mut prompted =
+                LivePromptTerminal::new(&mut serial as &mut dyn InlineTerminal, "badger> ");
+            let mut term = BannerTerminal::new(
+                &mut prompted as &mut dyn Terminal,
+                &["Welcome to Badger OS"],
+            );
 
-        let mut buf = [0u8; 64];
-        let first = term.read_line(&mut buf).expect("read").expect("line");
-        assert_eq!(first, "help");
-        term.write_line("ok").expect("write");
+            let mut buf = [0u8; 64];
+            let first = term.read_line(&mut buf).expect("read").expect("line");
+            assert_eq!(first, "help");
+            term.write_line("ok").expect("write");
 
-        // Ctrl+D on empty line signals clean EOF
-        assert_eq!(term.read_line(&mut buf).expect("eof"), None);
+            // Ctrl+D on empty line signals clean EOF
+            assert_eq!(term.read_line(&mut buf).expect("eof"), None);
+        }
 
-        let captured = term.origin().origin().writer().origin().as_str();
+        let captured = raw_sink.as_str();
         assert!(captured.starts_with("Welcome to Badger OS\r\nbadger> "));
         assert!(captured.contains("helx\x08 \x08p\r\nok\r\nbadger> "));
-        assert!(term.origin().origin().writer().origin().flushes() > 0);
+        assert!(raw_sink.flushes() > 0);
     }
 
     #[test]
