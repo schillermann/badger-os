@@ -1507,4 +1507,53 @@ mod tests {
         assert!(rec_after.has_tag(arbeit));
         assert!(!rec_after.has_tag(wichtig));
     }
+
+    #[test]
+    fn pinned_title_and_replaced_tags_survive_later_saves_and_autosaves() {
+        use badger_storage::{
+            ContentTag, ContentTagStore, ContentTitle, ContentTitleStore, TitleBinding,
+        };
+
+        let mut archive = FakeNoteArchive::<8, 256>::new();
+        let rev1 = archive
+            .save_note(
+                NoteTarget::New,
+                VersionKind::Checkpoint,
+                100,
+                "Notiz",
+                "# Erster Entwurf\nText",
+            )
+            .unwrap();
+        assert_eq!(rev1.title().as_str(), "Erster Entwurf");
+
+        let urlaub = ContentTag::parse("urlaub").unwrap();
+        let arbeit = ContentTag::parse("arbeit").unwrap();
+        let buero = ContentTag::parse("buero").unwrap();
+        archive.add_tag(rev1.hash(), urlaub).unwrap();
+        archive.add_tag(rev1.hash(), arbeit).unwrap();
+        archive.replace_tag(rev1.hash(), arbeit, buero).unwrap();
+
+        let custom = ContentTitle::parse("Jahresplanung 2026").unwrap();
+        archive.rename(rev1.hash(), custom).unwrap();
+
+        // Subsequent AutoSave editing line 1 must keep the pinned title and replaced tag order!
+        let rev2 = archive
+            .save_note(
+                NoteTarget::Existing(rev1.object_id()),
+                VersionKind::AutoSave,
+                200,
+                "Notiz",
+                "# Andere erste Zeile\nMehr Text",
+            )
+            .unwrap();
+        assert_eq!(rev2.title().as_str(), "Jahresplanung 2026");
+        let rec = archive
+            .catalog()
+            .get_by_object_id(rev1.object_id())
+            .unwrap();
+        assert_eq!(rec.title().as_str(), "Jahresplanung 2026");
+        assert_eq!(rec.title_binding(), TitleBinding::Pinned);
+        assert_eq!(rec.tag_at(0), Some(urlaub));
+        assert_eq!(rec.tag_at(1), Some(buero));
+    }
 }

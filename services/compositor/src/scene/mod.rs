@@ -9,11 +9,12 @@ pub mod nav;
 pub mod strings;
 
 pub use controls::{
-    AbsentControls, AltShortcutControls, AppControls, DesktopCommand, DesktopControls,
-    DesktopKeyControls, DirectRegionControls, GlobalNavControls, InputEvent, KeyCap, KeyCode,
-    KeyStroke, Modifiers, PointerControls, PowerModalControls, PowerModalPointerControls,
-    ResizeControls, SearchControls, SettingsControls, ShortcutPopupControls, SplitFocusControls,
-    StatusPillControls, TaskRailControls,
+    AbsentControls, AltShortcutControls, AppControls, CardHeaderControls,
+    CardHeaderPointerControls, DesktopCommand, DesktopControls, DesktopKeyControls,
+    DirectRegionControls, GlobalNavControls, InputEvent, KeyCap, KeyCode, KeyStroke, Modifiers,
+    PointerControls, PowerModalControls, PowerModalPointerControls, ResizeControls, SearchControls,
+    SettingsControls, ShortcutPopupControls, SplitFocusControls, StatusPillControls,
+    TaskRailControls,
 };
 pub use gate::{
     AbsentGateControls, GateChrome, GateControls, GateFocus, GateGeometry, GateKeyControls,
@@ -22,16 +23,18 @@ pub use gate::{
     RealmGateStatus,
 };
 pub use metrics::{
-    DesktopLayoutMetrics, HitRegion, LeftFlushedSearchTopBar, LeftFlushedStatusTopBar,
-    OverlayGeometry, PillGeometry, ResponsiveTopBar, SizedStageLayout, SlotStageLayout,
-    StackedTopBar, StageCardLayout, StageGeometry, TopBarGeometry, TopBarLayout, RESIZE_GRIP_SIZE,
+    DesktopLayoutMetrics, HeaderLayout, HeaderSlot, HitRegion, LeftFlushedSearchTopBar,
+    LeftFlushedStatusTopBar, OverlayGeometry, PillGeometry, ResponsiveTopBar, SizedStageLayout,
+    SlotStageLayout, StackedTopBar, StageCardLayout, StageGeometry, TopBarGeometry, TopBarLayout,
+    MAX_HEADER_SLOTS, RESIZE_GRIP_SIZE,
 };
 pub use nav::{
-    AppScopedHints, CappedHints, ClampedListNav, CommandBarContent, CommandHints, CyclicListNav,
-    FullscreenAwareNav, KeyHint, NavDirection, NavFocus, NavFocusHints, NavStep, Navigation,
-    PowerAction, PowerModalHints, PowerModalState, RailAwareNav, RegionRingNav, RegionStrip,
-    RegionTab, SearchOpenHints, SearchVisibility, ShortcutPopupHints, ShortcutPopupState,
-    ShortcutSheet, SplitAwareNav, StatusPillAction, VerticalDirection, VerticalStep,
+    AppScopedHints, CappedHints, CardTags, ClampedListNav, CommandBarContent, CommandHints,
+    CyclicListNav, FullscreenAwareNav, HeaderItem, KeyHint, NavDirection, NavFocus, NavFocusHints,
+    NavStep, Navigation, PowerAction, PowerModalHints, PowerModalState, RailAwareNav,
+    RegionRingNav, RegionStrip, RegionTab, SearchOpenHints, SearchVisibility, ShortcutPopupHints,
+    ShortcutPopupState, ShortcutSheet, SplitAwareNav, StatusPillAction, VerticalDirection,
+    VerticalStep,
 };
 pub use strings::DesktopStrings;
 
@@ -209,6 +212,7 @@ struct ChromePresentation {
     power: PowerModalState,
     shortcuts: ShortcutPopupState,
     strings: DesktopStrings,
+    header_item: HeaderItem,
 }
 
 impl ChromePresentation {
@@ -216,11 +220,13 @@ impl ChromePresentation {
         power: PowerModalState,
         shortcuts: ShortcutPopupState,
         strings: DesktopStrings,
+        header_item: HeaderItem,
     ) -> Self {
         Self {
             power,
             shortcuts,
             strings,
+            header_item,
         }
     }
 }
@@ -256,6 +262,7 @@ impl<'a> Chrome<'a> {
                 power_modal,
                 ShortcutPopupState::Closed,
                 DesktopStrings::english(),
+                HeaderItem::initial(),
             ),
             pill_action,
             app_hints,
@@ -301,6 +308,21 @@ impl<'a> Chrome<'a> {
         }
     }
 
+    /// Returns a copy highlighting `header_item` inside the focused card's title/tag header when
+    /// [`NavFocus::NavHeader`] is active.
+    #[must_use]
+    pub const fn with_header_item(self, header_item: HeaderItem) -> Self {
+        Self {
+            presentation: ChromePresentation::new(
+                self.presentation.power,
+                self.presentation.shortcuts,
+                self.presentation.strings,
+                header_item,
+            ),
+            ..self
+        }
+    }
+
     /// Returns a copy carrying app-specific shortcut hints rendered in the bottom command bar
     /// whenever [`NavFocus::Typing`] is active.
     #[must_use]
@@ -316,6 +338,7 @@ impl<'a> Chrome<'a> {
                 self.presentation.power,
                 shortcut_popup,
                 self.presentation.strings,
+                self.presentation.header_item,
             ),
             ..self
         }
@@ -329,6 +352,7 @@ impl<'a> Chrome<'a> {
                 self.presentation.power,
                 self.presentation.shortcuts,
                 strings,
+                self.presentation.header_item,
             ),
             ..self
         }
@@ -364,6 +388,12 @@ impl<'a> Chrome<'a> {
         self.pill_action
     }
 
+    /// Currently highlighted interactive slot inside the focused card's title/tag header.
+    #[must_use]
+    pub const fn header_item(self) -> HeaderItem {
+        self.presentation.header_item
+    }
+
     /// Focused-app shortcut hints for the bottom command bar (empty when none are published).
     #[must_use]
     pub const fn app_hints(self) -> &'a [KeyHint] {
@@ -383,23 +413,25 @@ impl<'a> Chrome<'a> {
     }
 }
 
-/// Immutable per-frame binding of one task's declarative UI (ADR-001) for
-/// [`crate::layer::UiTreeLayer`].
+/// Immutable per-frame binding of one task's declarative UI (ADR-001) and compositor-owned
+/// [`CardTags`] for [`crate::layer::UiTreeLayer`].
 #[derive(Clone, Copy)]
 pub struct UiFrame<'a> {
     task: TaskId,
     content: Result<&'a UiTree, UiFault>,
     media: Option<&'a dyn MediaSurfaceSource>,
+    tags: CardTags,
 }
 
 impl<'a> UiFrame<'a> {
-    /// Code-free primary constructor (no media pixels attached).
+    /// Code-free primary constructor (no media pixels, [`CardTags::Transient`]).
     #[must_use]
     pub const fn new(task: TaskId, content: Result<&'a UiTree, UiFault>) -> Self {
         Self {
             task,
             content,
             media: None,
+            tags: CardTags::Transient,
         }
     }
 
@@ -413,10 +445,15 @@ impl<'a> UiFrame<'a> {
     #[must_use]
     pub const fn with_media(self, media: &'a dyn MediaSurfaceSource) -> Self {
         Self {
-            task: self.task,
-            content: self.content,
             media: Some(media),
+            ..self
         }
+    }
+
+    /// Returns a copy attaching compositor-owned [`CardTags`] rendered as interactive header chips.
+    #[must_use]
+    pub const fn with_tags(self, tags: CardTags) -> Self {
+        Self { tags, ..self }
     }
 
     /// Task whose card body is replaced by this UI.
@@ -434,6 +471,12 @@ impl<'a> UiFrame<'a> {
     #[must_use]
     pub const fn media(&self) -> Option<&'a dyn MediaSurfaceSource> {
         self.media
+    }
+
+    /// Compositor-owned [`CardTags`] rendered as interactive chips in the trusted card header.
+    #[must_use]
+    pub const fn tags(&self) -> CardTags {
+        self.tags
     }
 }
 
@@ -1493,5 +1536,94 @@ mod tests {
         assert_eq!(popup_hints.content().trailing(), None);
         let power_hints = PowerModalHints::new(closed_hints, PowerModalState::Open { selected: 0 });
         assert_eq!(power_hints.content().trailing(), None);
+    }
+
+    #[test]
+    fn card_header_layout_and_controls_keep_keyboard_and_pointer_in_sync() {
+        use badger_intent::ContentTag;
+
+        let font = DesktopTheme::calm_light().body_font();
+        let header = crate::Rect::new(0, 0, 520, 30);
+
+        // Transient card exposes zero interactive slots.
+        let transient =
+            HeaderLayout::compute(header, "Draft", CardTags::transient(), 0, "+ Tag", font);
+        assert!(transient.is_empty());
+
+        // Saved card with 0 tags exposes [Title, + Tag].
+        let saved_empty = HeaderLayout::compute(
+            header,
+            "Einkaufsliste",
+            CardTags::saved(core::iter::empty()),
+            100,
+            "+ Tag",
+            font,
+        );
+        assert_eq!(saved_empty.len(), 2);
+        let add_rect = saved_empty.rect_of(HeaderItem::AddTag).unwrap();
+        assert_eq!(
+            saved_empty.item_at(add_rect.x() + 2, add_rect.y() + 2),
+            Some(HeaderItem::AddTag)
+        );
+
+        // Saved card with 2 tags exposes [Title, #arbeit, #urlaub, +] with exact hit-testing.
+        let arbeit = ContentTag::parse("arbeit").unwrap();
+        let urlaub = ContentTag::parse("urlaub").unwrap();
+        let tags = CardTags::saved([arbeit, urlaub]);
+        let layout = HeaderLayout::compute(header, "Plan", tags, 80, "+ Tag", font);
+        assert_eq!(layout.len(), 4);
+        for slot in layout.slots() {
+            let cx = slot.rect().x() + slot.rect().width() / 2;
+            let cy = slot.rect().y() + slot.rect().height() / 2;
+            assert_eq!(layout.item_at(cx, cy), Some(slot.item()));
+        }
+
+        // Cyclic keyboard stepping across [Title, Tag(0), Tag(1), AddTag].
+        let i0 = HeaderItem::initial();
+        let i1 = i0.step(NavDirection::Right, 2);
+        let i2 = i1.step(NavDirection::Right, 2);
+        let i3 = i2.step(NavDirection::Right, 2);
+        let i4 = i3.step(NavDirection::Right, 2);
+        assert_eq!(i0, HeaderItem::Title);
+        assert_eq!(i1, HeaderItem::Tag(0));
+        assert_eq!(i2, HeaderItem::Tag(1));
+        assert_eq!(i3, HeaderItem::AddTag);
+        assert_eq!(i4, HeaderItem::Title);
+        assert_eq!(i0.step(NavDirection::Left, 2), HeaderItem::AddTag);
+        assert_eq!(HeaderItem::Tag(2).clamped(1), HeaderItem::AddTag);
+
+        // CardHeaderControls decodes Alt+I, A/D, Enter, and Escape.
+        let keys = DesktopKeyControls::new(SearchVisibility::Closed);
+        assert_eq!(
+            keys.command(NavFocus::Typing, InputEvent::alt('i')),
+            Some(DesktopCommand::FocusCardHeader)
+        );
+        assert_eq!(
+            keys.command(NavFocus::NavHeader, InputEvent::typed('d')),
+            Some(DesktopCommand::StepCardHeader(NavDirection::Right))
+        );
+        assert_eq!(
+            keys.command(NavFocus::NavHeader, InputEvent::plain(KeyCode::ArrowLeft)),
+            Some(DesktopCommand::StepCardHeader(NavDirection::Left))
+        );
+        assert_eq!(
+            keys.command(NavFocus::NavHeader, InputEvent::plain(KeyCode::Enter)),
+            Some(DesktopCommand::ConfirmCardHeader)
+        );
+        assert_eq!(
+            keys.command(NavFocus::NavHeader, InputEvent::plain(KeyCode::Escape)),
+            Some(DesktopCommand::Dismiss)
+        );
+
+        // CardHeaderPointerControls activates clicked tag chip when Search is closed, not when open.
+        let tag_rect = layout.rect_of(HeaderItem::Tag(1)).unwrap();
+        let click = InputEvent::click(tag_rect.x() + 2, tag_rect.y() + 2);
+        let ptr_closed = CardHeaderPointerControls::new(keys, layout, false);
+        assert_eq!(
+            ptr_closed.command(NavFocus::Typing, click),
+            Some(DesktopCommand::ActivateHeaderItem(HeaderItem::Tag(1)))
+        );
+        let ptr_open = CardHeaderPointerControls::new(keys, layout, true);
+        assert_eq!(ptr_open.command(NavFocus::Typing, click), None);
     }
 }

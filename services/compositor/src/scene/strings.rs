@@ -16,6 +16,7 @@ struct DesktopHintCatalog {
     search_hints: &'static [KeyHint],
     app_nav_hints: &'static [KeyHint],
     rail_hints: &'static [KeyHint],
+    header_hints: &'static [KeyHint],
     power_modal_hints: &'static [KeyHint],
     shortcut_popup_hints: &'static [KeyHint],
     all_shortcuts_hint: KeyHint,
@@ -23,12 +24,14 @@ struct DesktopHintCatalog {
     status_sheet: ShortcutSheet,
     search_sheet: ShortcutSheet,
     rail_sheet: ShortcutSheet,
+    header_sheet: ShortcutSheet,
 }
 
 /// Static catalog of localized overlay chrome strings for one language.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct OverlayText {
     search_placeholder: &'static str,
+    add_tag_label: &'static str,
     power_header_tag: &'static str,
     power_header_title: &'static str,
     power_actions: [&'static str; 4],
@@ -37,7 +40,8 @@ struct OverlayText {
     shortcuts_footer: &'static str,
 }
 
-const EN_TYPING_HINTS: [KeyHint; 8] = [
+const EN_TYPING_HINTS: [KeyHint; 9] = [
+    KeyHint::new("ALT+I", "TAGS"),
     KeyHint::new("ALT+T", "SPLIT"),
     KeyHint::new("ALT+F", "FULL"),
     KeyHint::new("ALT+Q", "CLOSE"),
@@ -76,6 +80,11 @@ const EN_RAIL_HINTS: [KeyHint; 6] = [
     KeyHint::new("TAB", "APP"),
     KeyHint::new("ESC", "CANCEL"),
 ];
+const EN_HEADER_HINTS: [KeyHint; 3] = [
+    KeyHint::new("A/D", "PICK"),
+    KeyHint::new("ENTER", "EDIT"),
+    KeyHint::new("ESC", "APP"),
+];
 const EN_POWER_MODAL_HINTS: [KeyHint; 3] = [
     KeyHint::new("W/S", "PICK"),
     KeyHint::new("ENTER", "CONFIRM"),
@@ -83,8 +92,9 @@ const EN_POWER_MODAL_HINTS: [KeyHint; 3] = [
 ];
 const EN_SHORTCUT_POPUP_HINTS: [KeyHint; 1] = [KeyHint::new("ESC / ALT+?", "CLOSE")];
 
-const EN_TYPING_SHEET: [KeyHint; 7] = [
+const EN_TYPING_SHEET: [KeyHint; 8] = [
     KeyHint::new("ALT+SPACE", "INTENT SEARCH"),
+    KeyHint::new("ALT+I", "TITLE & TAGS"),
     KeyHint::new("ALT+S", "STATUS PILL"),
     KeyHint::new("ALT+A", "APP / SPLIT FOCUS"),
     KeyHint::new("ALT+R", "ACTIVE TASKS RAIL"),
@@ -108,8 +118,15 @@ const EN_RAIL_SHEET: [KeyHint; 6] = [
     KeyHint::new("TAB", "RETURN TO APP"),
     KeyHint::new("ESC", "CANCEL PREVIEW"),
 ];
-const EN_SEARCH_SHEET: [KeyHint; 4] = [
+const EN_HEADER_SHEET: [KeyHint; 3] = [
+    KeyHint::new("A / D", "PICK TITLE OR TAG"),
+    KeyHint::new("ENTER", "EDIT IN SEARCH"),
+    KeyHint::new("ESC", "RETURN TO APP"),
+];
+const EN_SEARCH_SHEET: [KeyHint; 6] = [
     KeyHint::new("TYPE", "FILTER INTENTS"),
+    KeyHint::new("TAG <NAME>", "ADD / REMOVE TAG"),
+    KeyHint::new("TITLE <NAME>", "RENAME FILE"),
     KeyHint::new("W / S", "PICK PROPOSAL"),
     KeyHint::new("ENTER", "EXECUTE INTENT"),
     KeyHint::new("ESC", "CLOSE SEARCH"),
@@ -127,6 +144,7 @@ const EN_HINTS: DesktopHintCatalog = DesktopHintCatalog {
     search_hints: &EN_SEARCH_HINTS,
     app_nav_hints: &EN_APP_NAV_HINTS,
     rail_hints: &EN_RAIL_HINTS,
+    header_hints: &EN_HEADER_HINTS,
     power_modal_hints: &EN_POWER_MODAL_HINTS,
     shortcut_popup_hints: &EN_SHORTCUT_POPUP_HINTS,
     all_shortcuts_hint: KeyHint::new("ALT+?", "ALL"),
@@ -134,10 +152,12 @@ const EN_HINTS: DesktopHintCatalog = DesktopHintCatalog {
     status_sheet: ShortcutSheet::new("STATUS PILL", &EN_STATUS_SHEET),
     search_sheet: ShortcutSheet::new("INTENT SEARCH", &EN_SEARCH_SHEET),
     rail_sheet: ShortcutSheet::new("ACTIVE TASKS", &EN_RAIL_SHEET),
+    header_sheet: ShortcutSheet::new("TITLE & TAGS", &EN_HEADER_SHEET),
 };
 
 const EN_OVERLAY: OverlayText = OverlayText {
     search_placeholder: "WHAT WOULD YOU LIKE TO DO?",
+    add_tag_label: "+ Tag",
     power_header_tag: "TRUSTED PATH",
     power_header_title: "POWER & SESSION",
     power_actions: ["LOG OUT", "RESTART", "SHUT DOWN", "CANCEL"],
@@ -146,7 +166,8 @@ const EN_OVERLAY: OverlayText = OverlayText {
     shortcuts_footer: "[ESC / ALT+?] CLOSE",
 };
 
-const DE_TYPING_HINTS: [KeyHint; 8] = [
+const DE_TYPING_HINTS: [KeyHint; 9] = [
+    KeyHint::new("ALT+I", "TAGS"),
     KeyHint::new("ALT+T", "TEILEN"),
     KeyHint::new("ALT+F", "VOLLBILD"),
     KeyHint::new("ALT+Q", "SCHLIESSEN"),
@@ -185,6 +206,11 @@ const DE_RAIL_HINTS: [KeyHint; 6] = [
     KeyHint::new("TAB", "APP"),
     KeyHint::new("ESC", "ABBRUCH"),
 ];
+const DE_HEADER_HINTS: [KeyHint; 3] = [
+    KeyHint::new("A/D", "WÄHLEN"),
+    KeyHint::new("ENTER", "ÄNDERN"),
+    KeyHint::new("ESC", "APP"),
+];
 const DE_POWER_MODAL_HINTS: [KeyHint; 3] = [
     KeyHint::new("W/S", "WÄHLEN"),
     KeyHint::new("ENTER", "BESTÄTIGEN"),
@@ -192,8 +218,9 @@ const DE_POWER_MODAL_HINTS: [KeyHint; 3] = [
 ];
 const DE_SHORTCUT_POPUP_HINTS: [KeyHint; 1] = [KeyHint::new("ESC / ALT+?", "SCHLIESSEN")];
 
-const DE_TYPING_SHEET: [KeyHint; 7] = [
+const DE_TYPING_SHEET: [KeyHint; 8] = [
     KeyHint::new("ALT+SPACE", "INTENT-SUCHE"),
+    KeyHint::new("ALT+I", "TITEL & TAGS"),
     KeyHint::new("ALT+S", "STATUSLEISTE"),
     KeyHint::new("ALT+A", "APP / SPLIT-FOKUS"),
     KeyHint::new("ALT+R", "AKTIVE AUFGABEN"),
@@ -217,8 +244,15 @@ const DE_RAIL_SHEET: [KeyHint; 6] = [
     KeyHint::new("TAB", "ZURÜCK ZUR APP"),
     KeyHint::new("ESC", "VORSCHAU ABBRECHEN"),
 ];
-const DE_SEARCH_SHEET: [KeyHint; 4] = [
+const DE_HEADER_SHEET: [KeyHint; 3] = [
+    KeyHint::new("A / D", "TITEL / TAG WÄHLEN"),
+    KeyHint::new("ENTER", "IN SUCHE ÄNDERN"),
+    KeyHint::new("ESC", "ZURÜCK ZUR APP"),
+];
+const DE_SEARCH_SHEET: [KeyHint; 6] = [
     KeyHint::new("TIPPEN", "INTENTS FILTERN"),
+    KeyHint::new("TAG <NAME>", "TAG SETZEN / LÖSCHEN"),
+    KeyHint::new("TITEL <NAME>", "DATEI UMBENENNEN"),
     KeyHint::new("W / S", "VORSCHLAG WÄHLEN"),
     KeyHint::new("ENTER", "AUSFÜHREN"),
     KeyHint::new("ESC", "SUCHE SCHLIESSEN"),
@@ -236,6 +270,7 @@ const DE_HINTS: DesktopHintCatalog = DesktopHintCatalog {
     search_hints: &DE_SEARCH_HINTS,
     app_nav_hints: &DE_APP_NAV_HINTS,
     rail_hints: &DE_RAIL_HINTS,
+    header_hints: &DE_HEADER_HINTS,
     power_modal_hints: &DE_POWER_MODAL_HINTS,
     shortcut_popup_hints: &DE_SHORTCUT_POPUP_HINTS,
     all_shortcuts_hint: KeyHint::new("ALT+?", "ALLE"),
@@ -243,10 +278,12 @@ const DE_HINTS: DesktopHintCatalog = DesktopHintCatalog {
     status_sheet: ShortcutSheet::new("STATUSLEISTE", &DE_STATUS_SHEET),
     search_sheet: ShortcutSheet::new("INTENT-SUCHE", &DE_SEARCH_SHEET),
     rail_sheet: ShortcutSheet::new("AKTIVE AUFGABEN", &DE_RAIL_SHEET),
+    header_sheet: ShortcutSheet::new("TITEL & TAGS", &DE_HEADER_SHEET),
 };
 
 const DE_OVERLAY: OverlayText = OverlayText {
     search_placeholder: "WAS MÖCHTEST DU TUN?",
+    add_tag_label: "+ Tag",
     power_header_tag: "TRUSTED PATH",
     power_header_title: "ENERGIE & SITZUNG",
     power_actions: ["ABMELDEN", "NEU STARTEN", "HERUNTERFAHREN", "ABBRECHEN"],
@@ -333,6 +370,7 @@ impl DesktopStrings {
             NavFocus::NavSearch => self.hints.search_hints,
             NavFocus::NavApp => self.hints.app_nav_hints,
             NavFocus::NavTasks => self.hints.rail_hints,
+            NavFocus::NavHeader => self.hints.header_hints,
         }
     }
 
@@ -368,6 +406,7 @@ impl DesktopStrings {
             NavFocus::NavStatus => self.hints.status_sheet,
             NavFocus::NavSearch => self.hints.search_sheet,
             NavFocus::NavTasks => self.hints.rail_sheet,
+            NavFocus::NavHeader => self.hints.header_sheet,
         }
     }
 
@@ -375,6 +414,12 @@ impl DesktopStrings {
     #[must_use]
     pub const fn search_placeholder(self) -> &'static str {
         self.overlay.search_placeholder
+    }
+
+    /// Label rendered for the add-tag header chip when a saved document has zero tags (`"+ Tag"`).
+    #[must_use]
+    pub const fn add_tag_label(self) -> &'static str {
+        self.overlay.add_tag_label
     }
 
     /// Upper badge line rendered in the Trusted-Path Power modal header.

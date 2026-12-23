@@ -5,10 +5,10 @@
 
 use badger_workspace::APP_RESIZE_STEP_PERCENT;
 
-use super::metrics::{DesktopLayoutMetrics, HitRegion};
+use super::metrics::{DesktopLayoutMetrics, HeaderLayout, HitRegion};
 use super::nav::{
-    NavDirection, NavFocus, PowerAction, PowerModalState, SearchVisibility, StatusPillAction,
-    VerticalDirection,
+    HeaderItem, NavDirection, NavFocus, PowerAction, PowerModalState, SearchVisibility,
+    StatusPillAction, VerticalDirection,
 };
 
 /// Immutable pair of base and shifted symbols printed on one physical keycap under the active
@@ -559,6 +559,14 @@ pub enum DesktopCommand {
     OpenShortcutPopup,
     /// Dismiss the centered `Alt+?` shortcut reference popup (`Escape` or `Alt+?`).
     DismissShortcutPopup,
+    /// Focus the active saved card's interactive title/tag header (`Alt+I`).
+    FocusCardHeader,
+    /// Step horizontally across `[Title, #tag..., + Tag]` inside the card header (`A`/`D` or arrows).
+    StepCardHeader(NavDirection),
+    /// Activate the currently highlighted header item in Intent Search (`Enter`).
+    ConfirmCardHeader,
+    /// Directly activate one interactive [`HeaderItem`] (e.g. pointer/touch click on a chip).
+    ActivateHeaderItem(HeaderItem),
     /// Adjust the focused app card's width/height percentage (`Ctrl + W/A/S/D`).
     ResizeFocused {
         /// Width percentage delta (`-` narrower, `+` wider).
@@ -1170,12 +1178,88 @@ impl<C: DesktopControls> DesktopControls for ResizeControls<C> {
     }
 }
 
+/// [`DesktopControls`] decorator decoding keyboard navigation inside a saved card's interactive
+/// title/tag header (`Alt+I` to enter, `A`/`D` or `ArrowLeft`/`ArrowRight` to pick, `Enter` to
+/// edit via Intent Search).
+#[derive(Clone, Copy, Debug)]
+pub struct CardHeaderControls<C> {
+    origin: C,
+}
+
+impl<C> CardHeaderControls<C> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: C) -> Self {
+        Self { origin }
+    }
+}
+
+impl<C: DesktopControls> DesktopControls for CardHeaderControls<C> {
+    fn command(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
+        let Some(stroke) = event.as_key() else {
+            return self.origin.command(focus, event);
+        };
+        if stroke.is_alt_symbol('i') {
+            return Some(DesktopCommand::FocusCardHeader);
+        }
+        if focus != NavFocus::NavHeader {
+            return self.origin.command(focus, event);
+        }
+        if stroke.is_plain_ascii('a') || stroke.is_plain_code(KeyCode::ArrowLeft) {
+            return Some(DesktopCommand::StepCardHeader(NavDirection::Left));
+        }
+        if stroke.is_plain_ascii('d') || stroke.is_plain_code(KeyCode::ArrowRight) {
+            return Some(DesktopCommand::StepCardHeader(NavDirection::Right));
+        }
+        if stroke.is_plain_code(KeyCode::Enter) {
+            return Some(DesktopCommand::ConfirmCardHeader);
+        }
+        self.origin.command(focus, event)
+    }
+}
+
+/// [`DesktopControls`] decorator mapping non-modal [`InputEvent::PointerClick`] coordinates onto
+/// interactive card-header slots (`Title`, `#tag`, `+ Tag`) via [`HeaderLayout`] — zero pixel
+/// arithmetic in desktop session code.
+#[derive(Clone, Copy, Debug)]
+pub struct CardHeaderPointerControls<C> {
+    origin: C,
+    layout: HeaderLayout,
+    intent_open: bool,
+}
+
+impl<C> CardHeaderPointerControls<C> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: C, layout: HeaderLayout, intent_open: bool) -> Self {
+        Self {
+            origin,
+            layout,
+            intent_open,
+        }
+    }
+}
+
+impl<C: DesktopControls> DesktopControls for CardHeaderPointerControls<C> {
+    fn command(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
+        if !self.intent_open {
+            if let InputEvent::PointerClick { x, y } = event {
+                if let Some(item) = self.layout.item_at(x, y) {
+                    return Some(DesktopCommand::ActivateHeaderItem(item));
+                }
+            }
+        }
+        self.origin.command(focus, event)
+    }
+}
+
 type AltControls = DirectRegionControls<AltShortcutControls<GlobalNavControls<AbsentControls>>>;
 type CoreControls = AppControls<SearchControls<AltControls>>;
-type StandardControlsChain = ResizeControls<StatusPillControls<TaskRailControls<CoreControls>>>;
+type RegionControls = CardHeaderControls<StatusPillControls<TaskRailControls<CoreControls>>>;
+type StandardControlsChain = ResizeControls<RegionControls>;
 
 /// Immutable facade composing the default Badger OS [`DesktopControls`] decorator stack:
-/// `ResizeControls -> StatusPillControls -> TaskRailControls -> AppControls -> SearchControls -> DirectRegionControls -> AltShortcutControls -> GlobalNavControls -> AbsentControls`.
+/// `ResizeControls -> CardHeaderControls -> StatusPillControls -> TaskRailControls -> AppControls -> SearchControls -> DirectRegionControls -> AltShortcutControls -> GlobalNavControls -> AbsentControls`.
 #[derive(Clone, Copy, Debug)]
 pub struct DesktopKeyControls {
     inner: StandardControlsChain,
@@ -1187,13 +1271,13 @@ impl DesktopKeyControls {
     pub const fn new(visibility: SearchVisibility) -> Self {
         Self {
             inner: ResizeControls::new(
-                StatusPillControls::new(TaskRailControls::new(AppControls::new(
-                    SearchControls::new(
+                CardHeaderControls::new(StatusPillControls::new(TaskRailControls::new(
+                    AppControls::new(SearchControls::new(
                         DirectRegionControls::new(AltShortcutControls::new(
                             GlobalNavControls::new(AbsentControls::new()),
                         )),
                         visibility,
-                    ),
+                    )),
                 ))),
                 visibility,
             ),

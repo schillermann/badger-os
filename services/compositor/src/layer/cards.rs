@@ -7,7 +7,10 @@ use badger_workspace::{SplitSlot, TaskEntry, WorkspaceLayout};
 
 use super::RenderLayer;
 use crate::font::{FilledDisc, Font, ProgressDots, RoundedBox, RoundedOutline, TextRun};
-use crate::scene::{DesktopLayoutMetrics, DesktopScene, NavFocus, RESIZE_GRIP_SIZE};
+use crate::scene::{
+    CardTags, DesktopLayoutMetrics, DesktopScene, HeaderItem, HeaderLayout, NavFocus,
+    RESIZE_GRIP_SIZE,
+};
 use crate::surface::{ClippedFramebuffer, Color, Drawable, Framebuffer, Rect};
 use crate::theme::DesktopTheme;
 use crate::ui::{
@@ -115,18 +118,26 @@ impl CardFocus {
     const fn from_nav(nav: NavFocus) -> Self {
         match nav {
             NavFocus::NavApp => Self::Focused,
-            NavFocus::Typing | NavFocus::NavStatus | NavFocus::NavSearch | NavFocus::NavTasks => {
-                Self::Unfocused
-            }
+            NavFocus::Typing
+            | NavFocus::NavStatus
+            | NavFocus::NavSearch
+            | NavFocus::NavTasks
+            | NavFocus::NavHeader => Self::Unfocused,
         }
     }
 
     const fn for_split_slot(nav: NavFocus, active: SplitSlot, slot: SplitSlot) -> Self {
         match (nav, active, slot) {
-            (NavFocus::NavApp | NavFocus::Typing, SplitSlot::Left, SplitSlot::Left)
-            | (NavFocus::NavApp | NavFocus::Typing, SplitSlot::Right, SplitSlot::Right) => {
-                Self::Focused
-            }
+            (
+                NavFocus::NavApp | NavFocus::Typing | NavFocus::NavHeader,
+                SplitSlot::Left,
+                SplitSlot::Left,
+            )
+            | (
+                NavFocus::NavApp | NavFocus::Typing | NavFocus::NavHeader,
+                SplitSlot::Right,
+                SplitSlot::Right,
+            ) => Self::Focused,
             _ => Self::Unfocused,
         }
     }
@@ -421,7 +432,9 @@ impl<'s> CardBody<'s> {
         (!body.is_empty()).then_some(body)
     }
 
-    fn header_for_task(
+    /// Returns the visible header [`Rect`] of `task_id`'s workspace card, if rendered on stage.
+    #[must_use]
+    pub fn header_for_task(
         workspace: &badger_workspace::Workspace,
         metrics: &DesktopLayoutMetrics,
         task_id: badger_workspace::TaskId,
@@ -505,24 +518,218 @@ impl Drawable for StatusBarStrip<'_> {
     }
 }
 
+/// Immutable [`Drawable`] painting one interactive tag or `+ Tag` chip inside a card header.
+#[derive(Clone, Copy)]
+struct HeaderChip<'a> {
+    rect: Rect,
+    label: &'a str,
+    fill: Color,
+    ink: Color,
+    theme: DesktopTheme,
+}
+
+impl<'a> HeaderChip<'a> {
+    const fn new(rect: Rect, label: &'a str, fill: Color, ink: Color, theme: DesktopTheme) -> Self {
+        Self {
+            rect,
+            label,
+            fill,
+            ink,
+            theme,
+        }
+    }
+}
+
+impl Drawable for HeaderChip<'_> {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        if self.rect.is_empty() {
+            return;
+        }
+        SharpBordered::new(
+            FilledBox::new(self.rect, self.fill),
+            self.rect,
+            self.theme.border_soft,
+        )
+        .draw(fb);
+        let font = self.theme.body_font();
+        let text_w = font.measure_width(self.label);
+        let text_x = self
+            .rect
+            .x()
+            .saturating_add(self.rect.width().saturating_sub(text_w) / 2);
+        let text_y = self
+            .rect
+            .y()
+            .saturating_add(self.rect.height().saturating_sub(font.line_height()) / 2);
+        let mut clipped = ClippedFramebuffer::new(fb, self.rect.inset(1));
+        font.paint_text(&mut clipped, text_x, text_y, self.label, self.ink);
+    }
+}
+
+/// [`Drawable`] decorator painting a crisp keyboard focus frame around any header slot (`Title`,
+/// `#tag`, or `+ Tag`), mirroring `FocusedPillTrigger` in `pill.rs`.
+#[derive(Clone, Copy)]
+struct FocusedChip<D> {
+    origin: D,
+    rect: Rect,
+    theme: DesktopTheme,
+}
+
+impl<D> FocusedChip<D> {
+    const fn new(origin: D, rect: Rect, theme: DesktopTheme) -> Self {
+        Self {
+            origin,
+            rect,
+            theme,
+        }
+    }
+}
+
+impl<D: Drawable> Drawable for FocusedChip<D> {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        self.origin.draw(fb);
+        if self.rect.is_empty() {
+            return;
+        }
+        SharpBordered::with_thickness(
+            NoopDrawable,
+            self.rect,
+            self.theme.accent,
+            self.theme.text_scale.focus_ring_width(),
+        )
+        .draw(fb);
+    }
+}
+
+/// Zero-size [`Drawable`] base so [`FocusedChip`] can frame already-painted chrome (e.g. `Title`).
+#[derive(Clone, Copy)]
+struct NoopDrawable;
+
+impl Drawable for NoopDrawable {
+    fn draw<F: Framebuffer>(&self, _fb: &mut F) {}
+}
+
+/// Immutable [`Drawable`] painting compositor-owned interactive tag chips (`#tag`), `+ Tag`/`+`,
+/// and keyboard focus ring from the Single-Source-of-Truth [`HeaderLayout`].
+#[derive(Clone, Copy)]
+struct CardHeaderStrip<'a> {
+    header: Rect,
+    layout: HeaderLayout,
+    tags: CardTags,
+    focused: Option<HeaderItem>,
+    add_label: &'a str,
+    theme: DesktopTheme,
+}
+
+impl<'a> CardHeaderStrip<'a> {
+    const fn new(
+        header: Rect,
+        layout: HeaderLayout,
+        tags: CardTags,
+        focused: Option<HeaderItem>,
+        add_label: &'a str,
+        theme: DesktopTheme,
+    ) -> Self {
+        Self {
+            header,
+            layout,
+            tags,
+            focused,
+            add_label,
+            theme,
+        }
+    }
+}
+
+impl Drawable for CardHeaderStrip<'_> {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        if self.layout.is_empty() {
+            return;
+        }
+        let mut clipped = ClippedFramebuffer::new(fb, self.header);
+        for slot in self.layout.slots() {
+            let is_focused = self.focused == Some(slot.item());
+            match slot.item() {
+                HeaderItem::Title => {
+                    if is_focused {
+                        FocusedChip::new(NoopDrawable, slot.rect(), self.theme).draw(&mut clipped);
+                    }
+                }
+                HeaderItem::Tag(idx) => {
+                    let Some(tag) = self.tags.get(idx) else {
+                        continue;
+                    };
+                    let mut buf = [0u8; 20];
+                    buf[0] = b'#';
+                    let tb = tag.as_str().as_bytes();
+                    let copy_len = tb.len().min(buf.len() - 1);
+                    buf[1..1 + copy_len].copy_from_slice(&tb[..copy_len]);
+                    let label = core::str::from_utf8(&buf[..1 + copy_len]).unwrap_or("#");
+                    let chip = HeaderChip::new(
+                        slot.rect(),
+                        label,
+                        self.theme.accent_soft,
+                        self.theme.accent,
+                        self.theme,
+                    );
+                    if is_focused {
+                        FocusedChip::new(chip, slot.rect(), self.theme).draw(&mut clipped);
+                    } else {
+                        chip.draw(&mut clipped);
+                    }
+                }
+                HeaderItem::AddTag => {
+                    let label = if self.tags.is_empty() {
+                        self.add_label
+                    } else {
+                        "+"
+                    };
+                    let chip = HeaderChip::new(
+                        slot.rect(),
+                        label,
+                        self.theme.card_bg,
+                        self.theme.text_muted,
+                        self.theme,
+                    );
+                    if is_focused {
+                        FocusedChip::new(chip, slot.rect(), self.theme).draw(&mut clipped);
+                    } else {
+                        chip.draw(&mut clipped);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Immutable [`Drawable`] painting data-centric [`UiNode::HeaderMeta`] right-aligned inside the
-/// card header chrome without colliding with the left-aligned title.
+/// card header chrome without colliding with the left-aligned title or tag chips.
 #[derive(Clone, Copy)]
 struct CardHeaderMeta<'a> {
     header: Rect,
-    title: &'a str,
+    min_x: u32,
     meta: &'a str,
     theme: DesktopTheme,
 }
 
 impl<'a> CardHeaderMeta<'a> {
-    const fn new(header: Rect, title: &'a str, meta: &'a str, theme: DesktopTheme) -> Self {
+    const fn with_min_x(header: Rect, min_x: u32, meta: &'a str, theme: DesktopTheme) -> Self {
         Self {
             header,
-            title,
+            min_x,
             meta,
             theme,
         }
+    }
+
+    #[cfg(test)]
+    fn new(header: Rect, title: &'a str, meta: &'a str, theme: DesktopTheme) -> Self {
+        let min_x = header
+            .x()
+            .saturating_add(12)
+            .saturating_add(theme.body_font().measure_width(title))
+            .saturating_add(12);
+        Self::with_min_x(header, min_x, meta, theme)
     }
 }
 
@@ -533,14 +740,8 @@ impl Drawable for CardHeaderMeta<'_> {
         }
         let font = self.theme.body_font();
         let meta_w = font.measure_width(self.meta);
-        let title_end = self
-            .header
-            .x()
-            .saturating_add(12)
-            .saturating_add(font.measure_width(self.title))
-            .saturating_add(12);
         let right_edge = self.header.right().saturating_sub(12);
-        if right_edge <= title_end || right_edge - title_end < meta_w {
+        if right_edge <= self.min_x || right_edge - self.min_x < meta_w {
             return;
         }
         let meta_x = right_edge.saturating_sub(meta_w);
@@ -1169,13 +1370,45 @@ impl<L: RenderLayer> RenderLayer for UiTreeLayer<L> {
                         CardBody::header_for_task(scene.workspace(), metrics, frame.task()),
                         scene.workspace().task(frame.task()),
                     ) {
-                        for element in tree.elements() {
-                            if let UiNode::HeaderMeta(meta) = element.node() {
-                                CardHeaderMeta::new(header, task.title(), meta.as_str(), theme)
-                                    .draw(&mut *fb);
-                                break;
-                            }
-                        }
+                        let meta_node = tree.elements().find_map(|el| match el.node() {
+                            UiNode::HeaderMeta(meta) => Some(meta),
+                            _ => None,
+                        });
+                        let meta_str = meta_node.as_ref().map_or("", |meta| meta.as_str());
+                        let font = theme.body_font();
+                        let meta_w = if meta_str.is_empty() {
+                            0
+                        } else {
+                            font.measure_width(meta_str)
+                        };
+                        let add_label = scene.chrome().strings().add_tag_label();
+                        let header_layout = HeaderLayout::compute(
+                            header,
+                            task.title(),
+                            frame.tags(),
+                            meta_w,
+                            add_label,
+                            font,
+                        );
+                        let focused_item = (scene.chrome().nav_focus() == NavFocus::NavHeader
+                            && scene.workspace().focused_id() == Some(frame.task()))
+                        .then(|| scene.chrome().header_item().clamped(frame.tags().len()));
+                        CardHeaderStrip::new(
+                            header,
+                            header_layout,
+                            frame.tags(),
+                            focused_item,
+                            add_label,
+                            theme,
+                        )
+                        .draw(&mut *fb);
+                        CardHeaderMeta::with_min_x(
+                            header,
+                            header_layout.content_right().saturating_add(12),
+                            meta_str,
+                            theme,
+                        )
+                        .draw(&mut *fb);
                     }
                 }
                 Err(fault) => UiRejectionNotice::new(body, fault, theme).draw(&mut clipped),
@@ -1320,5 +1553,35 @@ mod tests {
         )
         .draw(&mut fb_hi);
         assert_ne!(fb_lo.pixels(), fb_hi.pixels());
+    }
+
+    #[test]
+    fn card_header_strip_paints_tag_chips_and_focus_ring_distinctly() {
+        use badger_intent::ContentTag;
+
+        let theme = DesktopTheme::calm_light();
+        let header = Rect::new(0, 0, 320, 30);
+        let tags = CardTags::saved([ContentTag::parse("arbeit").unwrap()]);
+        let layout = HeaderLayout::compute(header, "Notiz", tags, 40, "+ Tag", theme.body_font());
+
+        let mut fb_idle = FakeFramebuffer::<{ 320 * 30 }>::new(320, 30).unwrap();
+        let mut fb_focus = FakeFramebuffer::<{ 320 * 30 }>::new(320, 30).unwrap();
+        fb_idle.fill_rect(header, theme.card_chrome_bg);
+        fb_focus.fill_rect(header, theme.card_chrome_bg);
+
+        CardHeaderStrip::new(header, layout, tags, None, "+ Tag", theme).draw(&mut fb_idle);
+        CardHeaderStrip::new(
+            header,
+            layout,
+            tags,
+            Some(HeaderItem::Tag(0)),
+            "+ Tag",
+            theme,
+        )
+        .draw(&mut fb_focus);
+
+        assert_ne!(fb_idle.pixels(), fb_focus.pixels());
+        let tag_rect = layout.rect_of(HeaderItem::Tag(0)).unwrap();
+        assert_eq!(fb_focus.get_pixel(tag_rect.x(), tag_rect.y()), theme.accent);
     }
 }

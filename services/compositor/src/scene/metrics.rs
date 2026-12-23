@@ -4,13 +4,211 @@
 //! [`TopBarLayout`] decorators ([`StackedTopBar`], [`LeftFlushedSearchTopBar`],
 //! [`ResponsiveTopBar`], [`LeftFlushedStatusTopBar`]).
 
+use badger_intent::MAX_RECORD_TAGS;
 use badger_workspace::{AppSize, RailMode, Workspace, WorkspaceLayout};
 
-use super::nav::PowerAction;
+use super::nav::{CardTags, HeaderItem, PowerAction};
+use crate::font::Font;
 use crate::surface::Rect;
 
 /// Side length in pixels of the bottom-right resize triangle grip on every workspace app card.
 pub const RESIZE_GRIP_SIZE: u32 = 14;
+
+/// Maximum interactive slots laid out inside one saved card header (`Title` + tags + `AddTag`).
+pub const MAX_HEADER_SLOTS: usize = MAX_RECORD_TAGS + 2;
+
+/// One measured interactive header slot pairing a [`HeaderItem`] with its pixel [`Rect`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeaderSlot {
+    item: HeaderItem,
+    rect: Rect,
+}
+
+impl HeaderSlot {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(item: HeaderItem, rect: Rect) -> Self {
+        Self { item, rect }
+    }
+
+    /// Logical [`HeaderItem`] represented by this slot.
+    #[must_use]
+    pub const fn item(self) -> HeaderItem {
+        self.item
+    }
+
+    /// Pixel bounds of this slot inside the card header.
+    #[must_use]
+    pub const fn rect(self) -> Rect {
+        self.rect
+    }
+}
+
+/// Immutable Single-Source-of-Truth layout for a card header's interactive title, tag chips,
+/// and add-tag button — shared identically between rendering and pointer hit-testing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HeaderLayout {
+    slots: [Option<HeaderSlot>; MAX_HEADER_SLOTS],
+    len: usize,
+    content_right: u32,
+}
+
+impl HeaderLayout {
+    const PAD_LEFT: u32 = 12;
+    const PAD_RIGHT: u32 = 12;
+    const TITLE_PAD_X: u32 = 4;
+    const CHIP_PAD_X: u32 = 6;
+    const CHIP_GAP: u32 = 6;
+    const TITLE_TO_CHIPS_GAP: u32 = 10;
+    const META_GAP: u32 = 12;
+    const CHIP_INSET_Y: u32 = 4;
+
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn from_parts(
+        slots: [Option<HeaderSlot>; MAX_HEADER_SLOTS],
+        len: usize,
+        content_right: u32,
+    ) -> Self {
+        Self {
+            slots,
+            len,
+            content_right,
+        }
+    }
+
+    /// Secondary constructor for an empty header layout (no interactive slots).
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self::from_parts([None; MAX_HEADER_SLOTS], 0, 0)
+    }
+
+    /// Computes exact interactive slot rectangles inside `header` using `font`.
+    ///
+    /// For [`CardTags::Transient`], returns an empty layout (`content_right` still tracks the
+    /// painted title width so right-aligned metadata never overlaps it).
+    #[must_use]
+    pub fn compute<F: Font>(
+        header: Rect,
+        title: &str,
+        tags: CardTags,
+        meta_width: u32,
+        add_label: &str,
+        font: F,
+    ) -> Self {
+        let title_x = header.x().saturating_add(Self::PAD_LEFT);
+        let title_w = font.measure_width(title);
+        let title_end = title_x.saturating_add(title_w);
+        if !tags.is_saved() || header.width() < 48 || header.height() < 12 {
+            return Self::from_parts([None; MAX_HEADER_SLOTS], 0, title_end);
+        }
+
+        let chip_y = header.y().saturating_add(Self::CHIP_INSET_Y);
+        let chip_h = header
+            .height()
+            .saturating_sub(Self::CHIP_INSET_Y.saturating_mul(2))
+            .max(font.line_height().saturating_add(2))
+            .min(header.height());
+
+        let meta_reserve = if meta_width > 0 {
+            meta_width.saturating_add(Self::META_GAP)
+        } else {
+            0
+        };
+        let right_limit = header
+            .right()
+            .saturating_sub(Self::PAD_RIGHT)
+            .saturating_sub(meta_reserve);
+
+        let mut slots = [None; MAX_HEADER_SLOTS];
+        let mut len = 0usize;
+
+        let title_rect_x = title_x
+            .saturating_sub(Self::TITLE_PAD_X)
+            .max(header.x().saturating_add(2));
+        let title_rect_w = title_w
+            .saturating_add(Self::TITLE_PAD_X.saturating_mul(2))
+            .min(header.right().saturating_sub(title_rect_x));
+        let title_rect = Rect::new(title_rect_x, chip_y, title_rect_w, chip_h);
+        slots[len] = Some(HeaderSlot::new(HeaderItem::Title, title_rect));
+        len += 1;
+
+        let mut cursor = title_rect.right().saturating_add(Self::TITLE_TO_CHIPS_GAP);
+        let mut content_right = title_rect.right();
+
+        let add_text = if tags.is_empty() { add_label } else { "+" };
+        let add_w = font
+            .measure_width(add_text)
+            .saturating_add(Self::CHIP_PAD_X.saturating_mul(2));
+        let hash_w = font.measure_width("#");
+
+        for (idx, tag) in tags.iter().enumerate() {
+            if len + 1 >= MAX_HEADER_SLOTS {
+                break;
+            }
+            let chip_w = hash_w
+                .saturating_add(font.measure_width(tag.as_str()))
+                .saturating_add(Self::CHIP_PAD_X.saturating_mul(2));
+            let needed = chip_w.saturating_add(Self::CHIP_GAP).saturating_add(add_w);
+            if cursor.saturating_add(needed) > right_limit {
+                break;
+            }
+            let rect = Rect::new(cursor, chip_y, chip_w, chip_h);
+            slots[len] = Some(HeaderSlot::new(HeaderItem::Tag(idx), rect));
+            len += 1;
+            content_right = rect.right();
+            cursor = rect.right().saturating_add(Self::CHIP_GAP);
+        }
+
+        if len < MAX_HEADER_SLOTS && cursor.saturating_add(add_w) <= right_limit {
+            let rect = Rect::new(cursor, chip_y, add_w, chip_h);
+            slots[len] = Some(HeaderSlot::new(HeaderItem::AddTag, rect));
+            len += 1;
+            content_right = rect.right();
+        }
+
+        Self::from_parts(slots, len, content_right)
+    }
+
+    /// Number of interactive slots currently laid out.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns `true` when zero interactive slots are available.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Rightmost X coordinate occupied by the title and visible tag chips.
+    #[must_use]
+    pub const fn content_right(&self) -> u32 {
+        self.content_right
+    }
+
+    /// Iterates over all laid-out [`HeaderSlot`]s in left-to-right visual order.
+    pub fn slots(&self) -> impl Iterator<Item = HeaderSlot> + '_ {
+        self.slots[..self.len].iter().flatten().copied()
+    }
+
+    /// Looks up the pixel [`Rect`] for `item`, if visible.
+    #[must_use]
+    pub fn rect_of(&self, item: HeaderItem) -> Option<Rect> {
+        self.slots()
+            .find(|slot| slot.item() == item)
+            .map(HeaderSlot::rect)
+    }
+
+    /// Hit-tests pointer/touch coordinate `(x, y)` against every visible header slot.
+    #[must_use]
+    pub fn item_at(&self, x: u32, y: u32) -> Option<HeaderItem> {
+        self.slots()
+            .find(|slot| slot.rect().contains(x, y))
+            .map(HeaderSlot::item)
+    }
+}
 
 /// Encapsulated stage geometry (canvas, primary card, optional split card, optional task rail).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

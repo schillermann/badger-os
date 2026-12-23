@@ -27,7 +27,7 @@ pub mod web;
 use core::fmt;
 
 pub use badger_abi::{LanguageTag, LanguageTagFault};
-pub use badger_storage::ContentKind;
+pub use badger_storage::{ContentKind, ContentTag, ContentTitle, MAX_RECORD_TAGS};
 pub use dispatch::{
     AuditedRoute, DispatchAuditEvent, DispatchAuditSink, DispatchFault, DispatchOutcome,
     DomainIsolatedRoute, FakeAudio, FakeIntentRoute, FakeSystemAction, FakeTheme, FocusDisposition,
@@ -37,9 +37,9 @@ pub use dispatch::{
 };
 pub use language::{
     AsciiTokens, EnglishPack, FakeLanguagePack, FallbackLanguagePack, GermanPack, LanguagePack,
-    PackTokens, ProposalPrefixes, QueryTokens, QuickActionVocab, SeedEntry, StopwordFilteredTokens,
-    SystemLanguagePack, UmlautFoldedTokens, VerbText, DE_SEEDS, DE_STOPWORDS, EN_SEEDS,
-    EN_STOPWORDS,
+    MetadataPrefixes, PackTokens, ProposalPrefixes, QueryTokens, QuickActionVocab, SeedEntry,
+    StopwordFilteredTokens, SystemLanguagePack, UmlautFoldedTokens, VerbText, DE_SEEDS,
+    DE_STOPWORDS, EN_SEEDS, EN_STOPWORDS,
 };
 pub use profile_store::{
     AuditedProfileVault, CachedProfileVault, FakeProfileVault, ProfileAuditEvent, ProfileAuditSink,
@@ -52,8 +52,8 @@ pub use resolver::{
     FakeIntentLookup, InlineAnswer, InlineAnswerLookup, InlineAnswerSource, IntentLookup,
     ManifestIntentEntry, ManifestLookup, OfflineOnlyLookup, OpenTaskLookup, OpenTaskRef,
     PrefixedInlineSource, ProposalList, QuickAction, QuickActionLookup, RankedProposal,
-    ResolvedAction, StandardVerb, StickyIntentLookup, TagContentLookup,
-    DEFAULT_MAX_MANIFEST_ENTRIES, DEFAULT_MAX_OPEN_TASKS, MAX_ENTRY_SEEDS,
+    RenameContentLookup, ResolvedAction, StandardVerb, StickyIntentLookup, TagContentLookup,
+    TagEdit, DEFAULT_MAX_MANIFEST_ENTRIES, DEFAULT_MAX_OPEN_TASKS, MAX_ENTRY_SEEDS,
     MAX_PROPOSAL_LABEL_BYTES, MAX_PROPOSAL_TITLE_BYTES, MAX_SHORTCUT_BADGE_BYTES,
     MAX_STICKY_QUERY_BYTES,
 };

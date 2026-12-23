@@ -1,23 +1,26 @@
 //! Keyboard navigation focus, horizontal/vertical stepping contracts & decorators, search
 //! visibility, and Trusted-Path Power modal state.
 
+use badger_intent::{ContentTag, MAX_RECORD_TAGS};
 use badger_workspace::{RailMode, SplitSlot, WorkspaceLayout};
 
 use super::strings::DesktopStrings;
 
-/// Active keyboard navigation region under Badger OS's unified `CapsLock` + `WASD` model.
+/// Active keyboard navigation region under Badger OS's unified `Alt+...` + `WASD` model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NavFocus {
-    /// Normal typing mode (`CapsLock` off).
+    /// Normal typing mode inside the focused app.
     Typing,
-    /// Navigation mode focused on the top-left Status Pill (`NAV · Status`).
+    /// Navigation mode focused on the top-left Status Pill (`Alt+S`).
     NavStatus,
-    /// Navigation mode focused on the Central Intent Surface (`NAV · Search`).
+    /// Navigation mode focused on the Central Intent Surface (`Alt+Space`).
     NavSearch,
-    /// Navigation mode focused on the active workspace app card (`NAV · App`).
+    /// Navigation mode focused on the active workspace app card (`Alt+A`).
     NavApp,
-    /// Navigation mode focused on the right-side Live Task Status Rail (`NAV · Tasks`).
+    /// Navigation mode focused on the right-side Live Task Status Rail (`Alt+R`).
     NavTasks,
+    /// Navigation mode focused on the active saved card's interactive title/tag header (`Alt+I`).
+    NavHeader,
 }
 
 impl NavFocus {
@@ -91,7 +94,7 @@ impl RegionTab {
         match focus {
             NavFocus::NavStatus => Self::Status,
             NavFocus::NavSearch => Self::Search,
-            NavFocus::Typing | NavFocus::NavApp => Self::App,
+            NavFocus::Typing | NavFocus::NavApp | NavFocus::NavHeader => Self::App,
             NavFocus::NavTasks => Self::Rail,
         }
     }
@@ -549,11 +552,11 @@ impl NavStep for RegionRingNav {
         let next_focus = match (direction, current.focus()) {
             (NavDirection::Right, NavFocus::NavStatus) => NavFocus::NavSearch,
             (NavDirection::Right, NavFocus::NavSearch) => NavFocus::NavApp,
-            (NavDirection::Right, NavFocus::NavApp) => NavFocus::NavTasks,
+            (NavDirection::Right, NavFocus::NavApp | NavFocus::NavHeader) => NavFocus::NavTasks,
             (NavDirection::Right, NavFocus::NavTasks | NavFocus::Typing) => NavFocus::NavStatus,
             (NavDirection::Left, NavFocus::NavStatus) => NavFocus::NavTasks,
             (NavDirection::Left, NavFocus::NavSearch) => NavFocus::NavStatus,
-            (NavDirection::Left, NavFocus::NavApp) => NavFocus::NavSearch,
+            (NavDirection::Left, NavFocus::NavApp | NavFocus::NavHeader) => NavFocus::NavSearch,
             (NavDirection::Left, NavFocus::NavTasks | NavFocus::Typing) => NavFocus::NavApp,
         };
         Navigation::new(next_focus, current.split_slot())
@@ -738,6 +741,154 @@ pub enum SearchVisibility {
     Closed,
     /// Search bar is open and accepting queries/selection.
     Open,
+}
+
+/// Immutable tag-strip state carried by a focused workspace card header (zero `is_saved: bool`
+/// flags: unsaved/non-document tasks cannot display tag chips or `+ Tag`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CardTags {
+    /// Unsaved or non-document task: header shows title only.
+    #[default]
+    Transient,
+    /// Saved content-addressed object carrying `0..=MAX_RECORD_TAGS` user tags in insertion order.
+    Saved {
+        tags: [Option<ContentTag>; MAX_RECORD_TAGS],
+        len: usize,
+    },
+}
+
+impl CardTags {
+    /// Secondary constructor for a transient (unsaved or non-document) card.
+    #[must_use]
+    pub const fn transient() -> Self {
+        Self::Transient
+    }
+
+    /// Secondary constructor for a saved document with `tags` in user insertion order.
+    #[must_use]
+    pub fn saved<I: IntoIterator<Item = ContentTag>>(tags: I) -> Self {
+        let mut slots = [None; MAX_RECORD_TAGS];
+        let mut len = 0usize;
+        for tag in tags {
+            if len >= MAX_RECORD_TAGS {
+                break;
+            }
+            slots[len] = Some(tag);
+            len += 1;
+        }
+        Self::Saved { tags: slots, len }
+    }
+
+    /// Returns `true` when this card represents a persisted cataloged object.
+    #[must_use]
+    pub const fn is_saved(self) -> bool {
+        matches!(self, Self::Saved { .. })
+    }
+
+    /// Number of user tags attached (`0` for [`Self::Transient`]).
+    #[must_use]
+    pub const fn len(self) -> usize {
+        match self {
+            Self::Transient => 0,
+            Self::Saved { len, .. } => len,
+        }
+    }
+
+    /// Returns `true` when zero tags are attached.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns the `index`-th attached tag in insertion order, if any.
+    #[must_use]
+    pub const fn get(self, index: usize) -> Option<ContentTag> {
+        match self {
+            Self::Saved { tags, len } if index < len => tags[index],
+            _ => None,
+        }
+    }
+
+    /// Iterates over attached tags in insertion order.
+    pub fn iter(&self) -> impl Iterator<Item = ContentTag> + '_ {
+        let slice = match self {
+            Self::Transient => &[][..],
+            Self::Saved { tags, len } => &tags[..*len],
+        };
+        slice.iter().flatten().copied()
+    }
+}
+
+/// Interactive element inside a saved document's trusted card header (`Alt+I` → `A/D` → `Enter`
+/// or direct pointer/touch click).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum HeaderItem {
+    /// Document display title (`[ Einkaufsliste ]`).
+    #[default]
+    Title,
+    /// Existing user tag chip at insertion index `0..tag_count` (`[ #arbeit ]`).
+    Tag(usize),
+    /// Add-tag trigger (`[ + Tag ]` when 0 tags, `[ + ]` when ≥ 1 tag).
+    AddTag,
+}
+
+impl HeaderItem {
+    /// Initial item highlighted when entering [`NavFocus::NavHeader`].
+    #[must_use]
+    pub const fn initial() -> Self {
+        Self::Title
+    }
+
+    /// Total interactive items for a saved header carrying `tag_count` tags (`Title` + tags + `AddTag`).
+    #[must_use]
+    pub const fn total(tag_count: usize) -> usize {
+        tag_count + 2
+    }
+
+    /// Zero-based linear index inside `[Title, Tag(0)..Tag(n-1), AddTag]`.
+    #[must_use]
+    pub const fn index(self, tag_count: usize) -> usize {
+        match self {
+            Self::Title => 0,
+            Self::Tag(i) if i < tag_count => i + 1,
+            Self::Tag(_) | Self::AddTag => tag_count + 1,
+        }
+    }
+
+    /// Maps a 0-based linear index back to [`HeaderItem`].
+    #[must_use]
+    pub const fn from_index(index: usize, tag_count: usize) -> Self {
+        if index == 0 {
+            Self::Title
+        } else if index <= tag_count {
+            Self::Tag(index - 1)
+        } else {
+            Self::AddTag
+        }
+    }
+
+    /// Clamps this item cleanly when the underlying tag count shrinks.
+    #[must_use]
+    pub const fn clamped(self, tag_count: usize) -> Self {
+        match self {
+            Self::Tag(i) if i >= tag_count => Self::AddTag,
+            other => other,
+        }
+    }
+
+    /// Steps horizontally across `[Title, Tag(0)..Tag(n-1), AddTag]` with wrap-around.
+    #[must_use]
+    pub fn step(self, direction: NavDirection, tag_count: usize) -> Self {
+        let step_dir = match direction {
+            NavDirection::Left => VerticalDirection::Up,
+            NavDirection::Right => VerticalDirection::Down,
+        };
+        let total = Self::total(tag_count);
+        let nav = CyclicListNav::new(ClampedListNav::new());
+        let current = self.index(tag_count);
+        let next = nav.step(current, step_dir, total).unwrap_or(current);
+        Self::from_index(next, tag_count)
+    }
 }
 
 /// Action selectable horizontally via keyboard (`A`/`D` or `ArrowLeft`/`ArrowRight` + `Enter`)

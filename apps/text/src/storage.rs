@@ -13,10 +13,10 @@
 
 use badger_storage::{
     CatalogFault, ContentCatalog, ContentHash, ContentIndex, ContentKind, ContentRecord,
-    ContentTag, ContentTagStore, ContentTitle, ContentVault, DeduplicatedObjects, EntryKind,
-    FakeContentIndex, FakeVersionedObjects, GcReport, ObjectId, PathTree, ProjectFault,
-    ProjectTreePortal, RetainedObjects, ScopedPath, TreeFault, VersionFault, VersionHistory,
-    VersionKind, VersionedObjects, MAX_CONTENT_TITLE_LEN,
+    ContentTag, ContentTagStore, ContentTitle, ContentTitleStore, ContentVault,
+    DeduplicatedObjects, EntryKind, FakeContentIndex, FakeVersionedObjects, GcReport, ObjectId,
+    PathTree, ProjectFault, ProjectTreePortal, RetainedObjects, ScopedPath, TitleBinding,
+    TreeFault, VersionFault, VersionHistory, VersionKind, VersionedObjects, MAX_CONTENT_TITLE_LEN,
 };
 
 use crate::buffer::{TextBuffer, TextFault, DEFAULT_DOC_BYTES};
@@ -965,21 +965,28 @@ impl<V: VersionedObjects, I: ContentIndex> VersionedNoteArchive<V, I> {
         hash: ContentHash,
         note_title: NoteTitle,
         revision: u32,
-    ) -> Result<(), DocumentStoreFault> {
+    ) -> Result<ContentTitle, DocumentStoreFault> {
         let existing_record = self
             .catalog
             .get_by_object_id(object_id)
             .or_else(|| prev_head.and_then(|prev| self.catalog.get(prev)))
             .or_else(|| self.catalog.get(hash))
             .copied();
+        let (effective_title, binding) = match existing_record {
+            Some(prev_rec) if prev_rec.title_binding() == TitleBinding::Pinned => {
+                (*prev_rec.title(), TitleBinding::Pinned)
+            }
+            _ => (note_title.title(), TitleBinding::Derived),
+        };
         let already_current = existing_record.is_some_and(|rec| {
             rec.object_id() == Some(object_id)
                 && rec.hash() == hash
-                && *rec.title() == note_title.title()
+                && *rec.title() == effective_title
+                && rec.title_binding() == binding
                 && rec.revision() == revision
         });
         if already_current {
-            return Ok(());
+            return Ok(effective_title);
         }
         // Clean up legacy v1 hash-only record if it lacked an `ObjectId`.
         if let Some(prev) = prev_head {
@@ -992,9 +999,12 @@ impl<V: VersionedObjects, I: ContentIndex> VersionedNoteArchive<V, I> {
                 let _ = self.index.remove(prev);
             }
         }
-        let mut record = note_title
+        let mut record = NoteTitle::new(effective_title)
             .to_catalog_record(hash, revision)
             .with_object_id(object_id);
+        if binding == TitleBinding::Pinned {
+            record = record.with_pinned_title(effective_title);
+        }
         if let Some(prev_rec) = existing_record {
             for tag in prev_rec.tags() {
                 if let Ok(tagged) = record.with_tag(tag) {
@@ -1006,7 +1016,7 @@ impl<V: VersionedObjects, I: ContentIndex> VersionedNoteArchive<V, I> {
             .upsert(record)
             .map_err(DocumentStoreFault::Catalog)?;
         self.catalog = self.index.load().map_err(DocumentStoreFault::Catalog)?;
-        Ok(())
+        Ok(effective_title)
     }
 }
 
@@ -1029,7 +1039,7 @@ impl<V: VersionedObjects, I: ContentIndex> NoteArchive for VersionedNoteArchive<
             .objects
             .commit(id, text.as_bytes(), kind, timestamp_ms)?;
         let note_title = NoteTitle::from_text(text, fallback_title);
-        self.sync_index(
+        let title = self.sync_index(
             id,
             prev_head,
             version.hash(),
@@ -1039,7 +1049,7 @@ impl<V: VersionedObjects, I: ContentIndex> NoteArchive for VersionedNoteArchive<
         Ok(SavedNote::new(
             id,
             version.hash(),
-            note_title.title(),
+            title,
             version.revision(),
             version.kind(),
         ))
@@ -1065,7 +1075,7 @@ impl<V: VersionedObjects, I: ContentIndex> NoteArchive for VersionedNoteArchive<
         )?;
         let buf = self.load_note::<DEFAULT_DOC_BYTES>(restored.hash())?;
         let note_title = NoteTitle::from_text(buf.as_str(), fallback_title);
-        self.sync_index(
+        let title = self.sync_index(
             object_id,
             prev_head,
             restored.hash(),
@@ -1075,7 +1085,7 @@ impl<V: VersionedObjects, I: ContentIndex> NoteArchive for VersionedNoteArchive<
         Ok(SavedNote::new(
             object_id,
             restored.hash(),
-            note_title.title(),
+            title,
             restored.revision(),
             restored.kind(),
         ))
@@ -1121,6 +1131,29 @@ impl<V, I: ContentIndex> ContentTagStore for VersionedNoteArchive<V, I> {
             self.catalog = self.index.load()?;
         }
         Ok(removed)
+    }
+
+    fn replace_tag(
+        &mut self,
+        hash: ContentHash,
+        from: ContentTag,
+        to: ContentTag,
+    ) -> Result<(), CatalogFault> {
+        let rec = self.catalog.get(hash).ok_or(CatalogFault::NotFound)?;
+        let updated = rec.with_replaced_tag(from, to)?;
+        self.index.upsert(updated)?;
+        self.catalog = self.index.load()?;
+        Ok(())
+    }
+}
+
+impl<V, I: ContentIndex> ContentTitleStore for VersionedNoteArchive<V, I> {
+    fn rename(&mut self, hash: ContentHash, title: ContentTitle) -> Result<(), CatalogFault> {
+        let rec = self.catalog.get(hash).ok_or(CatalogFault::NotFound)?;
+        let updated = rec.with_pinned_title(title);
+        self.index.upsert(updated)?;
+        self.catalog = self.index.load()?;
+        Ok(())
     }
 }
 
@@ -1212,6 +1245,23 @@ impl<const CAP: usize, const OBJ_BYTES: usize> ContentTagStore for FakeNoteArchi
     fn remove_tag(&mut self, hash: ContentHash, tag: ContentTag) -> Result<bool, CatalogFault> {
         self.inner.remove_tag(hash, tag)
     }
+
+    fn replace_tag(
+        &mut self,
+        hash: ContentHash,
+        from: ContentTag,
+        to: ContentTag,
+    ) -> Result<(), CatalogFault> {
+        self.inner.replace_tag(hash, from, to)
+    }
+}
+
+impl<const CAP: usize, const OBJ_BYTES: usize> ContentTitleStore
+    for FakeNoteArchive<CAP, OBJ_BYTES>
+{
+    fn rename(&mut self, hash: ContentHash, title: ContentTitle) -> Result<(), CatalogFault> {
+        self.inner.rename(hash, title)
+    }
 }
 
 /// [`NoteArchive`] decorator rejecting every mutating call with [`DocumentStoreFault::ReadOnly`]
@@ -1276,6 +1326,21 @@ impl<A: ContentTagStore> ContentTagStore for ReadOnlyNoteArchive<A> {
     }
 
     fn remove_tag(&mut self, _hash: ContentHash, _tag: ContentTag) -> Result<bool, CatalogFault> {
+        Err(CatalogFault::ReadOnly)
+    }
+
+    fn replace_tag(
+        &mut self,
+        _hash: ContentHash,
+        _from: ContentTag,
+        _to: ContentTag,
+    ) -> Result<(), CatalogFault> {
+        Err(CatalogFault::ReadOnly)
+    }
+}
+
+impl<A: ContentTitleStore> ContentTitleStore for ReadOnlyNoteArchive<A> {
+    fn rename(&mut self, _hash: ContentHash, _title: ContentTitle) -> Result<(), CatalogFault> {
         Err(CatalogFault::ReadOnly)
     }
 }
@@ -1357,6 +1422,21 @@ impl<A: ContentTagStore> ContentTagStore for MaxBytesNoteArchive<A> {
 
     fn remove_tag(&mut self, hash: ContentHash, tag: ContentTag) -> Result<bool, CatalogFault> {
         self.origin.remove_tag(hash, tag)
+    }
+
+    fn replace_tag(
+        &mut self,
+        hash: ContentHash,
+        from: ContentTag,
+        to: ContentTag,
+    ) -> Result<(), CatalogFault> {
+        self.origin.replace_tag(hash, from, to)
+    }
+}
+
+impl<A: ContentTitleStore> ContentTitleStore for MaxBytesNoteArchive<A> {
+    fn rename(&mut self, hash: ContentHash, title: ContentTitle) -> Result<(), CatalogFault> {
+        self.origin.rename(hash, title)
     }
 }
 
@@ -1485,5 +1565,20 @@ impl<A: ContentTagStore, L> ContentTagStore for AuditedNoteArchive<A, L> {
 
     fn remove_tag(&mut self, hash: ContentHash, tag: ContentTag) -> Result<bool, CatalogFault> {
         self.origin.remove_tag(hash, tag)
+    }
+
+    fn replace_tag(
+        &mut self,
+        hash: ContentHash,
+        from: ContentTag,
+        to: ContentTag,
+    ) -> Result<(), CatalogFault> {
+        self.origin.replace_tag(hash, from, to)
+    }
+}
+
+impl<A: ContentTitleStore, L> ContentTitleStore for AuditedNoteArchive<A, L> {
+    fn rename(&mut self, hash: ContentHash, title: ContentTitle) -> Result<(), CatalogFault> {
+        self.origin.rename(hash, title)
     }
 }

@@ -596,7 +596,8 @@ impl<B: WebSearch> IntentRoute for WorkspaceTaskRoute<'_, B> {
             }
             ResolvedAction::QuickSystem(_)
             | ResolvedAction::AppCommand { .. }
-            | ResolvedAction::TagContent { .. } => Err(DispatchFault::TargetUnavailable),
+            | ResolvedAction::TagContent { .. }
+            | ResolvedAction::RenameContent { .. } => Err(DispatchFault::TargetUnavailable),
         }
     }
 }

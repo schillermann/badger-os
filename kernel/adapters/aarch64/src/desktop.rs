@@ -11,18 +11,19 @@ use badger_abi::{
 };
 use badger_calc::{BudgetedEvaluator, CalcInlineAnswer, CalcSession, ParsedEvaluator};
 use badger_compositor::{
-    AbsentControls, AppCommandSpec, AppHost, AppInput, AutoSaveHost, CardBody, Chrome,
-    ClampedListNav, CyclicListNav, DesktopCommand, DesktopCompositor, DesktopControls,
-    DesktopKeyControls, DesktopLayoutMetrics, DesktopScene, DesktopStrings, GateChrome,
-    GateControls, GateFocus, GateGeometry, GateKeyControls, GatePointerControls,
-    GatePowerMenuControls, GatePowerMenuState, GatePowerOption, HitRegion, InputEvent,
-    IntentOverlay, KeyCode, KeyHint, NavDirection, NavFocus, PixelChecksum, PointerControls,
-    PowerAction, PowerModalControls, PowerModalPointerControls, PowerModalState, RailPeek,
-    RailView, RealmGateCommand, RealmGateCompositor, RealmGateScene, RealmGateStatus, Rect,
-    ResponsiveSplitLayout, SearchVisibility, SettingsControls, SharedClock, ShortcutPopupControls,
-    ShortcutPopupState, ShortcutSheet, SliceFramebuffer, SplitFocusControls, StatusPillAction,
-    StatusTelemetry, UiFault, UiFrame, UiGeometry, UiLayout, UiNode, UiTree, UiTreeSource,
-    VerifiedAppHost, VerticalDirection, VerticalStep, VisualPreferences, DEFAULT_RAIL_PEEK_MS,
+    AbsentControls, AppCommandSpec, AppHost, AppInput, AutoSaveHost, CardBody,
+    CardHeaderPointerControls, CardTags, Chrome, ClampedListNav, CyclicListNav, DesktopCommand,
+    DesktopCompositor, DesktopControls, DesktopKeyControls, DesktopLayoutMetrics, DesktopScene,
+    DesktopStrings, Font, GateChrome, GateControls, GateFocus, GateGeometry, GateKeyControls,
+    GatePointerControls, GatePowerMenuControls, GatePowerMenuState, GatePowerOption, HeaderItem,
+    HeaderLayout, HitRegion, InputEvent, IntentOverlay, KeyCode, KeyHint, NavDirection, NavFocus,
+    PixelChecksum, PointerControls, PowerAction, PowerModalControls, PowerModalPointerControls,
+    PowerModalState, RailPeek, RailView, RealmGateCommand, RealmGateCompositor, RealmGateScene,
+    RealmGateStatus, Rect, ResponsiveSplitLayout, SearchVisibility, SettingsControls, SharedClock,
+    ShortcutPopupControls, ShortcutPopupState, ShortcutSheet, SliceFramebuffer, SplitFocusControls,
+    StatusPillAction, StatusTelemetry, UiFault, UiFrame, UiGeometry, UiLayout, UiNode, UiTree,
+    UiTreeSource, VerifiedAppHost, VerticalDirection, VerticalStep, VisualPreferences,
+    DEFAULT_RAIL_PEEK_MS,
 };
 use badger_core::{
     Console, FakeMachinePower, IrqLine, Kernel, KernelEvent, KernelIntent, LiveKernel,
@@ -32,8 +33,8 @@ use badger_core::{
 use badger_dma::CoherentCache;
 use badger_intent::{
     AppCommandLookup, ContentSearchLookup, InlineAnswerLookup, IntentKind, IntentLookup, Intents,
-    OpenTaskLookup, OpenTaskRef, ProposalList, QuickAction, ResolvedAction, StickyIntentLookup,
-    SystemLanguagePack, TagContentLookup,
+    LanguagePack, OpenTaskLookup, OpenTaskRef, ProposalList, QuickAction, RenameContentLookup,
+    ResolvedAction, StickyIntentLookup, SystemLanguagePack, TagContentLookup, TagEdit,
 };
 use badger_privacy::{
     AuditedConsole, AuthFault, LockoutConsole, OperatorConsole, RingAuditLog, SecureAttentionKey,
@@ -41,8 +42,9 @@ use badger_privacy::{
 };
 use badger_storage::{
     CatalogFault, ContentCatalog, ContentHash, ContentKind, ContentTag, ContentTagStore,
-    DeduplicatedObjects, QuotaLimit, RealmId, RetainedObjects, RootId, SharedObjectStore,
-    StoreContentIndex, StoreVersionedObjects, VersionHistory, VersionKind,
+    ContentTitle, ContentTitleStore, DeduplicatedObjects, QuotaLimit, RealmId, RetainedObjects,
+    RootId, SharedObjectStore, StoreContentIndex, StoreVersionedObjects, TitleBinding,
+    VersionHistory, VersionKind,
 };
 use badger_store::{
     BlockDevice as StoreBlockDevice, BlockId, DeviceFault, FakeRamDisk, LogStore, SuperblockPair,
@@ -77,8 +79,8 @@ use badger_workspace::{
 use crate::fdt::VirtioBusDevice;
 use crate::gic::GicSpiGate;
 use crate::library::{
-    AppliedTagHeader, ContentLibraryUi, ContentOpenRequest, LibraryAction, LibraryBrowser,
-    LibraryNotice, LibraryUiStrings,
+    ContentLibraryUi, ContentOpenRequest, LibraryAction, LibraryBrowser, LibraryNotice,
+    LibraryUiStrings,
 };
 use crate::mmio::MmioRegion;
 use crate::virtio::{Aarch64VirtioBus, FdtVirtioBus, OnceDmaSlot, KERNEL_VA_OFFSET};
@@ -245,10 +247,10 @@ impl<B: VirtioBlockDevice> StoreBlockDevice for VirtioStoreBlock<B> {
     }
 }
 
-/// Combined archive capability for the bare-metal desktop (versioned notes + OS-wide tag store).
-trait DesktopArchive: NoteArchive + ContentTagStore {}
+/// Combined archive capability for the bare-metal desktop (versioned notes + OS-wide tag/title stores).
+trait DesktopArchive: NoteArchive + ContentTagStore + ContentTitleStore {}
 
-impl<T: NoteArchive + ContentTagStore> DesktopArchive for T {}
+impl<T: NoteArchive + ContentTagStore + ContentTitleStore> DesktopArchive for T {}
 
 /// Deterministic `badger-store` catalog root ID for user notes persisted across reboots.
 const NOTE_CATALOG_ROOT: RootId = RootId::new(0x0002_0001);
@@ -530,6 +532,15 @@ impl IntentBar {
         self.selected = 0;
     }
 
+    fn set_str(&mut self, text: &str) {
+        self.clear();
+        for ch in text.chars() {
+            if !self.push_char(ch) {
+                break;
+            }
+        }
+    }
+
     fn step_selection(&mut self, direction: VerticalDirection, count: usize) -> bool {
         let nav = CyclicListNav::new(ClampedListNav::new());
         let Some(next) = nav.step(self.selected, direction, count) else {
@@ -622,6 +633,64 @@ impl EffectiveSearchVisibility {
     }
 }
 
+/// Algebraic origin describing how Intent Search was opened (eliminating loose `Option` context
+/// flags and keeping prefill text + tag-replacement semantics self-contained).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SearchOrigin {
+    /// Opened directly via `Alt+Space` or clicking the search bar.
+    #[default]
+    Fresh,
+    /// Opened by activating `+ Tag` / `+` in a saved card header (prefills `"tag "`).
+    AddingTag,
+    /// Opened by activating an existing `#tag` chip (prefills `"tag <name>"` and enables atomic
+    /// `#old -> #new` replacement).
+    EditingTag(ContentTag),
+    /// Opened by activating the saved card's title (prefills `"titel <title>"` / `"title <title>"`).
+    RenamingTitle,
+}
+
+impl SearchOrigin {
+    const fn for_header_item(item: HeaderItem, tags: CardTags) -> Self {
+        match item {
+            HeaderItem::Title => Self::RenamingTitle,
+            HeaderItem::Tag(idx) => match tags.get(idx) {
+                Some(tag) => Self::EditingTag(tag),
+                None => Self::AddingTag,
+            },
+            HeaderItem::AddTag => Self::AddingTag,
+        }
+    }
+
+    const fn replacing_tag(self) -> Option<ContentTag> {
+        match self {
+            Self::EditingTag(tag) => Some(tag),
+            Self::Fresh | Self::AddingTag | Self::RenamingTitle => None,
+        }
+    }
+
+    fn prefill(self, title: &str, pack: SystemLanguagePack, bar: &mut IntentBar) {
+        bar.clear();
+        match self {
+            Self::Fresh => {}
+            Self::AddingTag => bar.set_str("tag "),
+            Self::EditingTag(tag) => {
+                bar.set_str("tag ");
+                for ch in tag.as_str().chars() {
+                    let _ = bar.push_char(ch);
+                }
+            }
+            Self::RenamingTitle => {
+                let cmd = pack.proposal_prefixes().rename_command();
+                bar.set_str(cmd);
+                let _ = bar.push_char(' ');
+                for ch in title.chars() {
+                    let _ = bar.push_char(ch);
+                }
+            }
+        }
+    }
+}
+
 /// Immutable command object executing a resolved Intent Search proposal against a [`Workspace`].
 struct ProposalExecution<'a> {
     action: ResolvedAction,
@@ -652,11 +721,28 @@ impl<'a> ProposalExecution<'a> {
                 let _ = apps.deliver(id, AppInput::Action(action_id));
                 None
             }
-            ResolvedAction::TagContent { hash, tag, add } => {
-                if add {
-                    let _ = apps.add_tag(hash, tag);
-                } else {
-                    let _ = apps.remove_tag(hash, tag);
+            ResolvedAction::TagContent { hash, edit } => {
+                match edit {
+                    TagEdit::Attach(tag) => {
+                        let _ = apps.add_tag(hash, tag);
+                    }
+                    TagEdit::Detach(tag) => {
+                        let _ = apps.remove_tag(hash, tag);
+                    }
+                    TagEdit::Replace { from, to } => {
+                        let _ = apps.replace_tag(hash, from, to);
+                    }
+                }
+                None
+            }
+            ResolvedAction::RenameContent { hash, title } => {
+                if apps.rename(hash, title).is_ok() {
+                    if let Some(id) = workspace
+                        .focused_id()
+                        .filter(|&id| apps.content_hash(id) == Some(hash))
+                    {
+                        workspace.rename_task(id, title.as_str());
+                    }
                 }
                 None
             }
@@ -1146,6 +1232,7 @@ enum RailSession {
 enum ReturnFocus {
     App,
     StatusPill(StatusPillAction),
+    CardHeader(HeaderItem),
     TaskRail,
 }
 
@@ -1154,6 +1241,7 @@ impl ReturnFocus {
         match self {
             Self::App => DesktopFocus::App,
             Self::StatusPill(action) => DesktopFocus::StatusPill(action),
+            Self::CardHeader(item) => DesktopFocus::CardHeader(item),
             Self::TaskRail => DesktopFocus::TaskRail(RailSession::Idle),
         }
     }
@@ -1185,6 +1273,8 @@ enum DesktopFocus {
     Search,
     /// Top-left Status Pill is focused with its highlighted trigger.
     StatusPill(StatusPillAction),
+    /// Active saved card's interactive title/tag header is focused (`Alt+I`).
+    CardHeader(HeaderItem),
     /// Right-side Active Tasks Rail is focused with its mutually exclusive [`RailSession`].
     TaskRail(RailSession),
     /// Centered, focus-locked Trusted-Path Power modal is open.
@@ -1200,6 +1290,7 @@ impl DesktopFocus {
                 NavFocus::Typing
             }
             Self::StatusPill(_) => NavFocus::NavStatus,
+            Self::CardHeader(_) => NavFocus::NavHeader,
             Self::TaskRail(_) => NavFocus::NavTasks,
         }
     }
@@ -1209,6 +1300,7 @@ impl DesktopFocus {
             Self::Search => SearchVisibility::Open,
             Self::App
             | Self::StatusPill(_)
+            | Self::CardHeader(_)
             | Self::TaskRail(_)
             | Self::PowerModal(_)
             | Self::ShortcutPopup(_) => SearchVisibility::Closed,
@@ -1221,6 +1313,7 @@ impl DesktopFocus {
             Self::App
             | Self::Search
             | Self::StatusPill(_)
+            | Self::CardHeader(_)
             | Self::TaskRail(_)
             | Self::ShortcutPopup(_) => PowerModalState::Closed,
         }
@@ -1231,15 +1324,29 @@ impl DesktopFocus {
             Self::StatusPill(action) => action,
             Self::App
             | Self::Search
+            | Self::CardHeader(_)
             | Self::TaskRail(_)
             | Self::PowerModal(_)
             | Self::ShortcutPopup(_) => StatusPillAction::initial(),
         }
     }
 
+    const fn header_item(self) -> HeaderItem {
+        match self {
+            Self::CardHeader(item) => item,
+            Self::App
+            | Self::Search
+            | Self::StatusPill(_)
+            | Self::TaskRail(_)
+            | Self::PowerModal(_)
+            | Self::ShortcutPopup(_) => HeaderItem::initial(),
+        }
+    }
+
     const fn return_target(self) -> ReturnFocus {
         match self {
             Self::StatusPill(action) => ReturnFocus::StatusPill(action),
+            Self::CardHeader(item) => ReturnFocus::CardHeader(item),
             Self::TaskRail(_) => ReturnFocus::TaskRail,
             Self::PowerModal(session) => session.return_to,
             Self::ShortcutPopup(return_to) => return_to,
@@ -1281,12 +1388,20 @@ impl NavCursor {
         self.focus.pill_action()
     }
 
+    const fn header_item(&self) -> HeaderItem {
+        self.focus.header_item()
+    }
+
     const fn is_app_focused(&self) -> bool {
         matches!(self.focus, DesktopFocus::App)
     }
 
     const fn is_status_pill(&self) -> bool {
         matches!(self.focus, DesktopFocus::StatusPill(_))
+    }
+
+    const fn is_card_header(&self) -> bool {
+        matches!(self.focus, DesktopFocus::CardHeader(_))
     }
 
     const fn is_task_rail(&self) -> bool {
@@ -1311,6 +1426,22 @@ impl NavCursor {
 
     fn focus_status_pill(&mut self) {
         self.focus = DesktopFocus::StatusPill(StatusPillAction::initial());
+    }
+
+    fn focus_card_header(&mut self) {
+        self.focus = DesktopFocus::CardHeader(HeaderItem::initial());
+    }
+
+    fn step_card_header(&mut self, direction: NavDirection, tag_count: usize) -> bool {
+        let DesktopFocus::CardHeader(current) = self.focus else {
+            return false;
+        };
+        let next = current.clamped(tag_count).step(direction, tag_count);
+        if next == current {
+            return false;
+        }
+        self.focus = DesktopFocus::CardHeader(next);
+        true
     }
 
     fn focus_task_rail(&mut self, workspace: &Workspace) {
@@ -1498,16 +1629,22 @@ type DesktopIntentEngine = StickyIntentLookup<
     InlineAnswerLookup<Intents, CalcInlineAnswer<BudgetedEvaluator<ParsedEvaluator>>>,
 >;
 
-/// Encapsulated Central Intent Surface pairing [`DesktopIntentEngine`] with `IntentBar` so
-/// repeated navigation/render frames avoid redundant scoring and inline evaluation.
+/// Encapsulated Central Intent Surface pairing [`DesktopIntentEngine`], `IntentBar`, and
+/// [`SearchOrigin`] so repeated navigation/render frames avoid redundant scoring while
+/// preserving interactive tag-chip replacement context.
 struct IntentSurface {
     engine: DesktopIntentEngine,
     bar: IntentBar,
+    origin: SearchOrigin,
 }
 
 impl IntentSurface {
     const fn new(engine: DesktopIntentEngine, bar: IntentBar) -> Self {
-        Self { engine, bar }
+        Self {
+            engine,
+            bar,
+            origin: SearchOrigin::Fresh,
+        }
     }
 
     fn language_pack(&self) -> SystemLanguagePack {
@@ -1521,6 +1658,13 @@ impl IntentSurface {
 
     fn clear(&mut self) {
         self.bar.clear();
+        self.origin = SearchOrigin::Fresh;
+    }
+
+    fn open_with(&mut self, origin: SearchOrigin, title: &str) {
+        self.origin = origin;
+        let pack = self.language_pack();
+        origin.prefill(title, pack, &mut self.bar);
     }
 
     fn push_char(&mut self, ch: char) -> bool {
@@ -1556,11 +1700,17 @@ impl IntentSurface {
         }
         let with_content = ContentSearchLookup::new(open_tasks, apps.catalog());
         let focused_hash = workspace.focused_id().and_then(|id| apps.content_hash(id));
-        let with_tags = TagContentLookup::new(with_content, focused_hash, apps.catalog());
+        let with_tags = match self.origin.replacing_tag() {
+            Some(from) => {
+                TagContentLookup::replacing(with_content, focused_hash, from, apps.catalog())
+            }
+            None => TagContentLookup::new(with_content, focused_hash, apps.catalog()),
+        };
+        let with_rename = RenameContentLookup::new(with_tags, focused_hash, apps.catalog());
         let (task_id, commands) = workspace
             .focused_id()
             .map_or((0, &[][..]), |id| (id.raw(), apps.commands(id)));
-        AppCommandLookup::for_language(with_tags, task_id, commands, self.language_pack())
+        AppCommandLookup::for_language(with_rename, task_id, commands, self.language_pack())
             .resolve(self.bar.as_str())
     }
 
@@ -1578,7 +1728,7 @@ impl IntentSurface {
                 ProposalExecution::new(proposal.action(), self.bar.as_str())
                     .apply(workspace, visual, apps)
             });
-        self.bar.clear();
+        self.clear();
         opened_content
     }
 
@@ -2359,6 +2509,35 @@ impl<N: DesktopArchive> HostedApps<'_, N> {
         self.persisted_mut().remove_tag(hash, tag)
     }
 
+    fn replace_tag(
+        &mut self,
+        hash: ContentHash,
+        from: ContentTag,
+        to: ContentTag,
+    ) -> Result<(), CatalogFault> {
+        self.persisted_mut().replace_tag(hash, from, to)
+    }
+
+    fn rename(&mut self, hash: ContentHash, title: ContentTitle) -> Result<(), CatalogFault> {
+        self.persisted_mut().rename(hash, title)
+    }
+
+    fn card_tags(&self, task_id: TaskId) -> CardTags {
+        let Some(rec) = self
+            .content_hash(task_id)
+            .and_then(|hash| self.catalog().get(hash))
+        else {
+            return CardTags::transient();
+        };
+        CardTags::saved(rec.tags())
+    }
+
+    fn saved_title(&self, task_id: TaskId) -> Option<&str> {
+        self.content_hash(task_id)
+            .and_then(|hash| self.catalog().get(hash))
+            .map(|rec| rec.title().as_str())
+    }
+
     fn open_saved_note<const CAP: usize>(
         &mut self,
         task_id: TaskId,
@@ -2435,16 +2614,7 @@ impl<N: DesktopArchive> AppHost for HostedApps<'_, N> {
             let mut source = ContentLibraryUi::new(self.catalog(), &self.library, self.language());
             return Some(self.verified.verify_tree(source.ui_tree()));
         }
-        let outcome = self.verified.ui_tree(task_id)?;
-        let Some(rec) = self
-            .content_hash(task_id)
-            .and_then(|hash| self.catalog().get(hash))
-            .filter(|rec| rec.tag_count() > 0)
-        else {
-            return Some(outcome);
-        };
-        let decorated = outcome.and_then(|tree| AppliedTagHeader::new(rec).apply(tree));
-        Some(self.verified.verify_tree(decorated))
+        self.verified.ui_tree(task_id)
     }
 
     fn command_hints(&self, task_id: TaskId) -> &'static [KeyHint] {
@@ -2571,6 +2741,74 @@ impl DesktopSession {
         }
     }
 
+    fn focused_header_layout<N: DesktopArchive>(
+        &self,
+        metrics: &DesktopLayoutMetrics,
+        apps: &HostedApps<'_, N>,
+    ) -> HeaderLayout {
+        let Some(id) = self.workspace.focused_id() else {
+            return HeaderLayout::empty();
+        };
+        let Some(header) = CardBody::header_for_task(&self.workspace, metrics, id) else {
+            return HeaderLayout::empty();
+        };
+        let Some(task) = self.workspace.task(id) else {
+            return HeaderLayout::empty();
+        };
+        let tags = apps.card_tags(id);
+        if !tags.is_saved() {
+            return HeaderLayout::empty();
+        }
+        let theme = self.settings.get().visual().resolved_theme();
+        let font = theme.body_font();
+        let meta_w = apps
+            .ui_tree(id)
+            .and_then(Result::ok)
+            .and_then(|tree| {
+                tree.elements().find_map(|el| match el.node() {
+                    UiNode::HeaderMeta(meta) => Some(font.measure_width(meta.as_str())),
+                    _ => None,
+                })
+            })
+            .unwrap_or(0);
+        let strings = DesktopStrings::for_language(self.settings.get().language());
+        HeaderLayout::compute(
+            header,
+            task.title(),
+            tags,
+            meta_w,
+            strings.add_tag_label(),
+            font,
+        )
+    }
+
+    fn sync_focused_title<N: DesktopArchive>(&mut self, apps: &HostedApps<'_, N>) {
+        if let Some(id) = self.workspace.focused_id() {
+            if let Some(saved_title) = apps.saved_title(id) {
+                self.workspace.rename_task(id, saved_title);
+            }
+        }
+    }
+
+    fn activate_header_item<N: DesktopArchive>(
+        &mut self,
+        item: HeaderItem,
+        apps: &HostedApps<'_, N>,
+    ) -> bool {
+        let Some(id) = self.workspace.focused_id() else {
+            return false;
+        };
+        let tags = apps.card_tags(id);
+        if !tags.is_saved() {
+            return false;
+        }
+        let title = self.workspace.task(id).map_or("", |task| task.title());
+        let origin = SearchOrigin::for_header_item(item.clamped(tags.len()), tags);
+        self.intent.open_with(origin, title);
+        self.nav.focus_search();
+        true
+    }
+
     fn handle_app_input<N: DesktopArchive>(
         &mut self,
         event: InputEvent,
@@ -2596,6 +2834,14 @@ impl DesktopSession {
                     {
                         self.nav.sync_rail(&self.workspace);
                         focused_changed = true;
+                    }
+                    // Let CardHeaderPointerControls handle clicks on interactive header slots.
+                    if self
+                        .focused_header_layout(metrics, apps)
+                        .item_at(x, y)
+                        .is_some()
+                    {
+                        return false;
                     }
                     if !self.nav.is_app_focused() {
                         self.nav.focus_app();
@@ -2708,6 +2954,7 @@ impl DesktopSession {
             if after_lang != before_lang {
                 self.sync_language(after_lang, apps);
             }
+            self.sync_focused_title(apps);
             if let Some(req) = apps.take_pending_open() {
                 self.open_content_request(req, apps);
             }
@@ -2715,17 +2962,26 @@ impl DesktopSession {
         }
 
         let search = self.effective_search();
+        let header_layout = if search.is_open() {
+            HeaderLayout::empty()
+        } else {
+            self.focused_header_layout(&metrics, apps)
+        };
         let app_ready = self.nav.is_app_focused() && !search.is_open();
         let controls = ShortcutPopupControls::new(
-            PointerControls::new(
-                SettingsControls::new(
-                    SplitFocusControls::new(
-                        DesktopKeyControls::new(search.resolved()),
-                        app_ready && self.workspace.active_split_slot().is_some(),
+            CardHeaderPointerControls::new(
+                PointerControls::new(
+                    SettingsControls::new(
+                        SplitFocusControls::new(
+                            DesktopKeyControls::new(search.resolved()),
+                            app_ready && self.workspace.active_split_slot().is_some(),
+                        ),
+                        app_ready && self.is_settings_focused(),
                     ),
-                    app_ready && self.is_settings_focused(),
+                    metrics,
+                    search.is_open(),
                 ),
-                metrics,
+                header_layout,
                 search.is_open(),
             ),
             false,
@@ -2825,6 +3081,7 @@ impl DesktopSession {
                         let _ = apps.open_saved_note::<1024>(id, hash);
                     }
                 }
+                self.sync_focused_title(apps);
                 self.nav.sync_rail(&self.workspace);
                 self.nav.focus_app();
                 DesktopOutcome::Changed
@@ -2834,7 +3091,7 @@ impl DesktopSession {
                     self.intent.clear();
                     self.nav.focus_app();
                     true
-                } else if self.nav.is_status_pill() {
+                } else if self.nav.is_status_pill() || self.nav.is_card_header() {
                     self.nav.focus_app();
                     true
                 } else if self.workspace.is_fullscreen() {
@@ -2951,6 +3208,31 @@ impl DesktopSession {
             }
             DesktopCommand::DismissShortcutPopup => {
                 DesktopOutcome::from_changed(self.nav.dismiss_shortcut_popup())
+            }
+            DesktopCommand::FocusCardHeader => {
+                let can_focus = self
+                    .workspace
+                    .focused_id()
+                    .is_some_and(|id| apps.card_tags(id).is_saved());
+                if can_focus {
+                    self.nav.focus_card_header();
+                    DesktopOutcome::Changed
+                } else {
+                    DesktopOutcome::Unchanged
+                }
+            }
+            DesktopCommand::StepCardHeader(direction) => {
+                let tag_count = self
+                    .workspace
+                    .focused_id()
+                    .map_or(0, |id| apps.card_tags(id).len());
+                DesktopOutcome::from_changed(self.nav.step_card_header(direction, tag_count))
+            }
+            DesktopCommand::ConfirmCardHeader => DesktopOutcome::from_changed(
+                self.activate_header_item(self.nav.header_item(), apps),
+            ),
+            DesktopCommand::ActivateHeaderItem(item) => {
+                DesktopOutcome::from_changed(self.activate_header_item(item, apps))
             }
             DesktopCommand::ResizeFocused { dw, dh } => {
                 DesktopOutcome::from_changed(self.workspace.resize_focused(dw, dh))
@@ -3251,9 +3533,9 @@ impl DesktopSession {
             visible_ids[0].and_then(|id| apps.ui_tree(id).map(|outcome| (id, outcome)));
         let secondary_outcome =
             visible_ids[1].and_then(|id| apps.ui_tree(id).map(|outcome| (id, outcome)));
-        let primary_frame = primary_outcome
-            .as_ref()
-            .map(|(task_id, outcome)| UiFrame::from_outcome(*task_id, outcome));
+        let primary_frame = primary_outcome.as_ref().map(|(task_id, outcome)| {
+            UiFrame::from_outcome(*task_id, outcome).with_tags(apps.card_tags(*task_id))
+        });
         let strings = DesktopStrings::for_language(self.settings.get().language());
         let app_hints = self
             .workspace
@@ -3272,6 +3554,9 @@ impl DesktopSession {
             Some(ReturnFocus::StatusPill(_)) => {
                 ShortcutPopupState::open(NavFocus::NavStatus.shortcut_sheet_in(strings))
             }
+            Some(ReturnFocus::CardHeader(_)) => {
+                ShortcutPopupState::open(NavFocus::NavHeader.shortcut_sheet_in(strings))
+            }
             Some(ReturnFocus::TaskRail) => {
                 ShortcutPopupState::open(NavFocus::NavTasks.shortcut_sheet_in(strings))
             }
@@ -3287,6 +3572,7 @@ impl DesktopSession {
                 self.nav.power_modal_state(),
             )
             .with_pill_action(self.nav.pill_action())
+            .with_header_item(self.nav.header_item())
             .with_app_hints(app_hints)
             .with_shortcut_popup(shortcut_popup)
             .with_strings(strings),
@@ -3294,7 +3580,9 @@ impl DesktopSession {
             primary_frame,
         );
         if let Some((task_id, outcome)) = secondary_outcome.as_ref() {
-            scene = scene.with_secondary_ui(UiFrame::from_outcome(*task_id, outcome));
+            scene = scene.with_secondary_ui(
+                UiFrame::from_outcome(*task_id, outcome).with_tags(apps.card_tags(*task_id)),
+            );
         }
         let mut surface = SliceFramebuffer::new(
             fb.active_pixels_mut(geometry),
@@ -3411,6 +3699,9 @@ impl<'a, P: MachinePower, A: SessionAuthority, N: DesktopArchive> GatedDesktop<'
             SessionPhase::Active { desktop, .. } => {
                 let peek_changed = desktop.observe_peek(now_ms);
                 let saved = self.apps.tick();
+                if saved {
+                    desktop.sync_focused_title(&self.apps);
+                }
                 peek_changed || saved
             }
             SessionPhase::Locked(_) => false,
@@ -3977,7 +4268,9 @@ impl PowerSelfTest {
             .records()
             .next()
             .expect("persisted note record");
-        assert_eq!(record.title().as_str(), "Einkaufsliste 2026");
+        assert_eq!(record.title().as_str(), "Jahresplan");
+        assert_eq!(record.title_binding(), TitleBinding::Pinned);
+        assert!(record.has_tag(ContentTag::parse("buero").expect("valid buero tag")));
         assert_eq!(record.revision(), 5);
         let head_hash = record.hash();
         let loaded = archive
@@ -4429,10 +4722,18 @@ impl SaveNoteSelfTest {
         ));
         assert!(session.apps.history(reopened_id).len() >= 3);
 
-        // 8. OS-wide tagging via Intent Search (`Alt+Space` -> "tag arbeit") attaches #arbeit
-        //    without stealing focus, then opening Content Library ("files") lists & filters it!
-        assert!(session.apply(InputEvent::alt(' '), geometry));
-        for ch in "tag arbeit".chars() {
+        // 8. Interactive trusted card header: `Alt+I` -> `D` (`+ Tag`) -> `Enter` prefills `"tag "`
+        //    in Intent Search; typing `"arbeit"` + `Enter` attaches `#arbeit` as a compositor chip!
+        assert!(session.apps.card_tags(reopened_id).is_saved());
+        assert!(session.apps.card_tags(reopened_id).is_empty());
+        assert!(session.apply(InputEvent::alt('i'), geometry));
+        assert_eq!(
+            session.active_desktop().map(DesktopSession::nav_focus),
+            Some(NavFocus::NavHeader)
+        );
+        assert!(session.apply(InputEvent::typed('d'), geometry));
+        assert!(session.apply(InputEvent::plain(KeyCode::Enter), geometry));
+        for ch in "arbeit".chars() {
             assert!(session.apply(InputEvent::typed(ch), geometry));
         }
         assert!(session.apply(InputEvent::plain(KeyCode::Enter), geometry));
@@ -4446,22 +4747,61 @@ impl SaveNoteSelfTest {
             .catalog()
             .get(tagged_hash)
             .is_some_and(|rec| rec.has_tag(arbeit_tag)));
-        // Tags are always visible directly inside the trusted card header!
-        let tagged_tree = session
-            .apps
-            .ui_tree(reopened_id)
-            .expect("tagged note ui tree")
-            .expect("tagged note valid");
-        let header_meta = tagged_tree
-            .elements()
-            .find_map(|el| match el.node() {
-                UiNode::HeaderMeta(meta) => Some(meta),
-                _ => None,
-            })
-            .expect("tagged note header meta");
-        assert!(header_meta.as_str().starts_with("#arbeit | "));
+        assert_eq!(session.apps.card_tags(reopened_id).get(0), Some(arbeit_tag));
 
-        // Close reopened note, open Content Library ("files"), filter to #arbeit (D), open (Enter)!
+        // Clicking the `#arbeit` header chip prefills `"tag arbeit"` in replacement mode;
+        // editing to `"tag buero"` + `Enter` atomically replaces `#arbeit` -> `#buero`!
+        let metrics = DesktopLayoutMetrics::compute(
+            geometry.width(),
+            geometry.height(),
+            &session.active_desktop().expect("desktop active").workspace,
+        );
+        let header_layout = session
+            .active_desktop()
+            .expect("desktop active")
+            .focused_header_layout(&metrics, &session.apps);
+        let chip_rect = header_layout
+            .rect_of(HeaderItem::Tag(0))
+            .expect("tag chip rect laid out");
+        assert!(session.apply(
+            InputEvent::click(chip_rect.x() + 2, chip_rect.y() + 2),
+            geometry
+        ));
+        for _ in 0.."arbeit".len() {
+            assert!(session.apply(InputEvent::plain(KeyCode::Backspace), geometry));
+        }
+        for ch in "buero".chars() {
+            assert!(session.apply(InputEvent::typed(ch), geometry));
+        }
+        assert!(session.apply(InputEvent::plain(KeyCode::Enter), geometry));
+        let buero_tag = ContentTag::parse("buero").expect("valid buero tag");
+        assert!(session
+            .apps
+            .catalog()
+            .get(tagged_hash)
+            .is_some_and(|rec| rec.has_tag(buero_tag) && !rec.has_tag(arbeit_tag)));
+        assert_eq!(session.apps.card_tags(reopened_id).get(0), Some(buero_tag));
+
+        // `Alt+I` -> `Enter` on `Title` prefills `"titel ..."`; renaming pins the title!
+        assert!(session.apply(InputEvent::alt('i'), geometry));
+        assert!(session.apply(InputEvent::plain(KeyCode::Enter), geometry));
+        for _ in 0..32 {
+            let _ = session.apply(InputEvent::plain(KeyCode::Backspace), geometry);
+        }
+        for ch in "titel Jahresplan".chars() {
+            assert!(session.apply(InputEvent::typed(ch), geometry));
+        }
+        assert!(session.apply(InputEvent::plain(KeyCode::Enter), geometry));
+        assert_eq!(session.apps.saved_title(reopened_id), Some("Jahresplan"));
+        assert_eq!(
+            session
+                .active_desktop()
+                .and_then(|d| d.workspace.task(reopened_id))
+                .map(|t| t.title()),
+            Some("Jahresplan")
+        );
+
+        // Close reopened note, open Content Library ("files"), filter to #buero (D), open (Enter)!
         assert!(session.apply(InputEvent::alt('q'), geometry));
         assert!(session.apply(InputEvent::alt(' '), geometry));
         for ch in "files".chars() {
@@ -4477,7 +4817,7 @@ impl SaveNoteSelfTest {
             .ui_tree(lib_id)
             .expect("library ui tree present")
             .is_ok());
-        // Step tag filter right (`D`) to `#arbeit`, then confirm (`Enter`) to reopen the note!
+        // Step tag filter right (`D`) to `#buero`, then confirm (`Enter`) to reopen the note!
         assert!(session.apply(InputEvent::typed('d'), geometry));
         assert!(session.apply(InputEvent::plain(KeyCode::Enter), geometry));
         let lib_opened_id = session

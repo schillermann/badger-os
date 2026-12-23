@@ -31,10 +31,11 @@ pub use badger_store::{ContentHash, GcReport, ObjectStore, RootId, SharedObjectS
 pub use catalog::{
     AuditedContentIndex, CachedContentIndex, CatalogAuditEvent, CatalogFault, CatalogFilter,
     ContentCatalog, ContentIndex, ContentKind, ContentRecord, ContentTag, ContentTagStore,
-    ContentTitle, FakeContentIndex, IndexedTagStore, ReadOnlyContentIndex, RealmContentIndex,
-    RingCatalogLog, StoreContentIndex, CATALOG_FORMAT_VERSION, CATALOG_HEADER_LEN, CATALOG_MAGIC,
-    CATALOG_MAX_ENCODED_BYTES, DEFAULT_CATALOG_AUDIT_CAP, DEFAULT_CATALOG_PATH,
-    DEFAULT_MAX_CATALOG_RECORDS, MAX_CONTENT_TAG_LEN, MAX_CONTENT_TITLE_LEN, MAX_RECORD_TAGS,
+    ContentTitle, ContentTitleStore, FakeContentIndex, IndexedTagStore, IndexedTitleStore,
+    ReadOnlyContentIndex, RealmContentIndex, RingCatalogLog, StoreContentIndex, TitleBinding,
+    CATALOG_FORMAT_VERSION, CATALOG_HEADER_LEN, CATALOG_MAGIC, CATALOG_MAX_ENCODED_BYTES,
+    DEFAULT_CATALOG_AUDIT_CAP, DEFAULT_CATALOG_PATH, DEFAULT_MAX_CATALOG_RECORDS,
+    MAX_CONTENT_TAG_LEN, MAX_CONTENT_TITLE_LEN, MAX_RECORD_TAGS,
 };
 pub use container::{
     ArchiveFault, ContainerArchive, ARCHIVE_HEADER_LEN, ARCHIVE_MAGIC, DEFAULT_MAX_ARCHIVE_BYTES,

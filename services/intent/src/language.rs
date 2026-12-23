@@ -135,14 +135,91 @@ impl QuickActionVocab {
     }
 }
 
-/// Immutable localized action prefixes used when formatting proposal rows.
+/// Immutable localized prefixes for OS-wide tag and title metadata proposals (5 cohesive fields).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MetadataPrefixes {
+    tag_add: &'static str,
+    tag_remove: &'static str,
+    tag_replace: &'static str,
+    rename: &'static str,
+    rename_command: &'static str,
+}
+
+impl MetadataPrefixes {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(
+        tag_add: &'static str,
+        tag_remove: &'static str,
+        tag_replace: &'static str,
+        rename: &'static str,
+        rename_command: &'static str,
+    ) -> Self {
+        Self {
+            tag_add,
+            tag_remove,
+            tag_replace,
+            rename,
+            rename_command,
+        }
+    }
+
+    /// English default metadata prefixes.
+    #[must_use]
+    pub const fn english() -> Self {
+        Self::new("Add tag", "Remove tag", "Change tag", "Rename", "title")
+    }
+
+    /// German metadata prefixes.
+    #[must_use]
+    pub const fn german() -> Self {
+        Self::new(
+            "Tag hinzufügen",
+            "Tag entfernen",
+            "Tag ändern",
+            "Umbenennen",
+            "titel",
+        )
+    }
+
+    /// Prefix for attaching a content tag (e.g. `"Add tag"` / `"Tag hinzufügen"`).
+    #[must_use]
+    pub const fn tag_add(self) -> &'static str {
+        self.tag_add
+    }
+
+    /// Prefix for detaching a content tag (e.g. `"Remove tag"` / `"Tag entfernen"`).
+    #[must_use]
+    pub const fn tag_remove(self) -> &'static str {
+        self.tag_remove
+    }
+
+    /// Prefix for replacing an existing tag (e.g. `"Change tag"` / `"Tag ändern"`).
+    #[must_use]
+    pub const fn tag_replace(self) -> &'static str {
+        self.tag_replace
+    }
+
+    /// Prefix for renaming a content object (e.g. `"Rename"` / `"Umbenennen"`).
+    #[must_use]
+    pub const fn rename(self) -> &'static str {
+        self.rename
+    }
+
+    /// Localized command prefix prefilled into Intent Search when renaming (e.g. `"title"` / `"titel"`).
+    #[must_use]
+    pub const fn rename_command(self) -> &'static str {
+        self.rename_command
+    }
+}
+
+/// Immutable localized action prefixes used when formatting proposal rows (4 cohesive fields).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProposalPrefixes {
     switch_to: &'static str,
     launch: &'static str,
     open: &'static str,
-    tag_add: &'static str,
-    tag_remove: &'static str,
+    metadata: MetadataPrefixes,
 }
 
 impl ProposalPrefixes {
@@ -152,28 +229,43 @@ impl ProposalPrefixes {
         switch_to: &'static str,
         launch: &'static str,
         open: &'static str,
-        tag_add: &'static str,
-        tag_remove: &'static str,
+        metadata: MetadataPrefixes,
     ) -> Self {
         Self {
             switch_to,
             launch,
             open,
-            tag_add,
-            tag_remove,
+            metadata,
         }
     }
 
-    /// Secondary constructor using English default tag prefixes.
+    /// Secondary constructor using English default metadata prefixes.
     #[must_use]
     pub const fn new(switch_to: &'static str, launch: &'static str, open: &'static str) -> Self {
-        Self::from_parts(switch_to, launch, open, "Add tag", "Remove tag")
+        Self::from_parts(switch_to, launch, open, MetadataPrefixes::english())
+    }
+
+    /// Returns a new immutable [`ProposalPrefixes`] carrying `metadata`.
+    #[must_use]
+    pub const fn with_metadata(self, metadata: MetadataPrefixes) -> Self {
+        Self::from_parts(self.switch_to, self.launch, self.open, metadata)
     }
 
     /// Returns a new immutable [`ProposalPrefixes`] with localized tag prefixes.
     #[must_use]
     pub const fn with_tag_prefixes(self, tag_add: &'static str, tag_remove: &'static str) -> Self {
-        Self::from_parts(self.switch_to, self.launch, self.open, tag_add, tag_remove)
+        Self::from_parts(
+            self.switch_to,
+            self.launch,
+            self.open,
+            MetadataPrefixes::new(
+                tag_add,
+                tag_remove,
+                self.metadata.tag_replace,
+                self.metadata.rename,
+                self.metadata.rename_command,
+            ),
+        )
     }
 
     /// Prefix for `ResolvedAction::SwitchTask` (e.g. `"Switch to"` / `"Wechseln zu"`).
@@ -197,13 +289,31 @@ impl ProposalPrefixes {
     /// Prefix for attaching a content tag (e.g. `"Add tag"` / `"Tag hinzufügen"`).
     #[must_use]
     pub const fn tag_add(self) -> &'static str {
-        self.tag_add
+        self.metadata.tag_add()
     }
 
     /// Prefix for detaching a content tag (e.g. `"Remove tag"` / `"Tag entfernen"`).
     #[must_use]
     pub const fn tag_remove(self) -> &'static str {
-        self.tag_remove
+        self.metadata.tag_remove()
+    }
+
+    /// Prefix for replacing an existing content tag (e.g. `"Change tag"` / `"Tag ändern"`).
+    #[must_use]
+    pub const fn tag_replace(self) -> &'static str {
+        self.metadata.tag_replace()
+    }
+
+    /// Prefix for renaming a content object (e.g. `"Rename"` / `"Umbenennen"`).
+    #[must_use]
+    pub const fn rename(self) -> &'static str {
+        self.metadata.rename()
+    }
+
+    /// Localized command prefix prefilled into Intent Search when renaming (e.g. `"title"` / `"titel"`).
+    #[must_use]
+    pub const fn rename_command(self) -> &'static str {
+        self.metadata.rename_command()
     }
 }
 
@@ -474,6 +584,8 @@ pub const EN_SEEDS: &[SeedEntry] = &[
     // ContentLibrary
     SeedEntry::new(IntentKind::ContentLibrary, "files", 78),
     SeedEntry::new(IntentKind::ContentLibrary, "file", 70),
+    SeedEntry::new(IntentKind::ContentLibrary, "folder", 70),
+    SeedEntry::new(IntentKind::ContentLibrary, "folders", 72),
     SeedEntry::new(IntentKind::ContentLibrary, "library", 78),
     SeedEntry::new(IntentKind::ContentLibrary, "catalog", 74),
     SeedEntry::new(IntentKind::ContentLibrary, "browse", 72),
@@ -543,6 +655,7 @@ pub const DE_SEEDS: &[SeedEntry] = &[
     // ContentLibrary
     SeedEntry::new(IntentKind::ContentLibrary, "dateien", 78),
     SeedEntry::new(IntentKind::ContentLibrary, "datei", 72),
+    SeedEntry::new(IntentKind::ContentLibrary, "ordner", 72),
     SeedEntry::new(IntentKind::ContentLibrary, "bibliothek", 78),
     SeedEntry::new(IntentKind::ContentLibrary, "katalog", 74),
     SeedEntry::new(IntentKind::ContentLibrary, "uebersicht", 74),
@@ -820,7 +933,7 @@ impl LanguagePack for GermanPack {
 
     fn proposal_prefixes(&self) -> ProposalPrefixes {
         ProposalPrefixes::new("Wechseln zu", "Starten", "Öffnen")
-            .with_tag_prefixes("Tag hinzufügen", "Tag entfernen")
+            .with_metadata(MetadataPrefixes::german())
     }
 }
 

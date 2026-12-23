@@ -17,8 +17,8 @@ use badger_compositor::{
     TaskId, TaskKind, UiFault, UiTree, UiTreeSource,
 };
 use badger_storage::{
-    CatalogFault, ContentCatalog, ContentHash, ContentTag, ContentTagStore, ObjectId,
-    VersionHistory, VersionKind,
+    CatalogFault, ContentCatalog, ContentHash, ContentTag, ContentTagStore, ContentTitle,
+    ContentTitleStore, ObjectId, VersionHistory, VersionKind,
 };
 
 use crate::buffer::{TextBuffer, DEFAULT_DOC_BYTES, DEFAULT_HISTORY_CAP};
@@ -558,6 +558,23 @@ impl<H, A: ContentTagStore, C, const SLOTS: usize> ContentTagStore
 
     fn remove_tag(&mut self, hash: ContentHash, tag: ContentTag) -> Result<bool, CatalogFault> {
         self.archive.remove_tag(hash, tag)
+    }
+
+    fn replace_tag(
+        &mut self,
+        hash: ContentHash,
+        from: ContentTag,
+        to: ContentTag,
+    ) -> Result<(), CatalogFault> {
+        self.archive.replace_tag(hash, from, to)
+    }
+}
+
+impl<H, A: ContentTitleStore, C, const SLOTS: usize> ContentTitleStore
+    for PersistedNotesHost<H, A, C, SLOTS>
+{
+    fn rename(&mut self, hash: ContentHash, title: ContentTitle) -> Result<(), CatalogFault> {
+        self.archive.rename(hash, title)
     }
 }
 

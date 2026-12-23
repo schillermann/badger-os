@@ -800,9 +800,9 @@ impl IntentRoute for FakeIntentRoute {
                     follow_up: FollowUpState::Settled,
                 })
             }
-            ResolvedAction::QuickSystem(_) | ResolvedAction::TagContent { .. } => {
-                Err(DispatchFault::TargetUnavailable)
-            }
+            ResolvedAction::QuickSystem(_)
+            | ResolvedAction::TagContent { .. }
+            | ResolvedAction::RenameContent { .. } => Err(DispatchFault::TargetUnavailable),
         }
     }
 }

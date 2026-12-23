@@ -326,6 +326,18 @@ impl TaskEntry {
     pub const fn size(&self) -> AppSize {
         self.size
     }
+
+    /// Returns a copy carrying an updated display `title`.
+    #[must_use]
+    pub fn with_title(self, title: &str) -> Self {
+        Self {
+            caption: TaskCaption::from_inline(
+                InlineText::from_str_truncating(title),
+                self.caption.detail,
+            ),
+            ..self
+        }
+    }
 }
 
 /// Active side in a 50/50 2-Slot Split layout.
@@ -660,6 +672,23 @@ impl Workspace {
             return false;
         };
         self.set_task_size(id, AppSize::full()).unwrap_or(false)
+    }
+
+    /// Updates the display title of an open task (shown in the card header and Active Tasks rail),
+    /// returning `true` when the title changed.
+    pub fn rename_task(&mut self, id: TaskId, title: &str) -> bool {
+        let Some(entry) = self.tasks[..self.len]
+            .iter_mut()
+            .flatten()
+            .find(|entry| entry.id == id)
+        else {
+            return false;
+        };
+        if entry.title() == title {
+            return false;
+        }
+        *entry = entry.with_title(title);
+        true
     }
 
     /// Focuses the requested task directly without swapping split slot positions.

@@ -54,14 +54,15 @@ pub use layer::{
 };
 pub use scene::{
     AbsentControls, AbsentGateControls, AltShortcutControls, AppControls, AppScopedHints,
-    CappedHints, Chrome, ClampedListNav, CommandBarContent, CommandHints, CyclicListNav,
-    DesktopCommand, DesktopControls, DesktopKeyControls, DesktopLayoutMetrics, DesktopScene,
-    DesktopStrings, DirectRegionControls, FullscreenAwareNav, GateChrome, GateControls, GateFocus,
-    GateGeometry, GateKeyControls, GatePassphraseControls, GatePointerControls,
-    GatePowerMenuControls, GatePowerMenuState, GatePowerOption, GateRegionControls,
-    GateTriggerControls, GlobalNavControls, HitRegion, InputEvent, IntentOverlay, KeyCap, KeyCode,
-    KeyHint, KeyStroke, LeftFlushedSearchTopBar, LeftFlushedStatusTopBar, Modifiers, NavDirection,
-    NavFocus, NavFocusHints, NavStep, Navigation, OverlayGeometry, PillGeometry, PointerControls,
+    CappedHints, CardHeaderControls, CardHeaderPointerControls, CardTags, Chrome, ClampedListNav,
+    CommandBarContent, CommandHints, CyclicListNav, DesktopCommand, DesktopControls,
+    DesktopKeyControls, DesktopLayoutMetrics, DesktopScene, DesktopStrings, DirectRegionControls,
+    FullscreenAwareNav, GateChrome, GateControls, GateFocus, GateGeometry, GateKeyControls,
+    GatePassphraseControls, GatePointerControls, GatePowerMenuControls, GatePowerMenuState,
+    GatePowerOption, GateRegionControls, GateTriggerControls, GlobalNavControls, HeaderItem,
+    HeaderLayout, HeaderSlot, HitRegion, InputEvent, IntentOverlay, KeyCap, KeyCode, KeyHint,
+    KeyStroke, LeftFlushedSearchTopBar, LeftFlushedStatusTopBar, Modifiers, NavDirection, NavFocus,
+    NavFocusHints, NavStep, Navigation, OverlayGeometry, PillGeometry, PointerControls,
     PowerAction, PowerModalControls, PowerModalHints, PowerModalPointerControls, PowerModalState,
     RailAwareNav, RailPeek, RailView, RealmGateCommand, RealmGateScene, RealmGateStatus,
     RegionRingNav, RegionStrip, RegionTab, ResizeControls, ResponsiveTopBar, SearchControls,
@@ -69,7 +70,7 @@ pub use scene::{
     ShortcutPopupState, ShortcutSheet, SizedStageLayout, SlotStageLayout, SplitAwareNav,
     SplitFocusControls, StackedTopBar, StageCardLayout, StageGeometry, StatusPillAction,
     StatusPillControls, StatusTelemetry, TaskRailControls, TopBarGeometry, TopBarLayout, UiFrame,
-    VerticalDirection, VerticalStep, DEFAULT_RAIL_PEEK_MS, RESIZE_GRIP_SIZE,
+    VerticalDirection, VerticalStep, DEFAULT_RAIL_PEEK_MS, MAX_HEADER_SLOTS, RESIZE_GRIP_SIZE,
 };
 pub use shape::{
     AntiAliased, Capsule, Difference, Disc, Intersection, Ring, Rotated45, RoundedRectShape, Shape,

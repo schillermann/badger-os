@@ -29,8 +29,9 @@ pub const DEFAULT_CATALOG_PATH: &str = "content/catalog.bin";
 /// Wire magic identifying a serialized [`ContentCatalog`].
 pub const CATALOG_MAGIC: [u8; 8] = *b"BDGRCT1\0";
 
-/// Wire format version for [`ContentCatalog`] (`v2` includes optional stable [`ObjectId`]).
-pub const CATALOG_FORMAT_VERSION: u16 = 2;
+/// Wire format version for [`ContentCatalog`] (`v3` includes [`TitleBinding`] alongside optional
+/// stable [`ObjectId`]; decoder remains compatible with `v1` and `v2`).
+pub const CATALOG_FORMAT_VERSION: u16 = 3;
 
 /// Fixed catalog header size (`8` magic + `2` version + `2` count = `12` bytes).
 pub const CATALOG_HEADER_LEN: usize = 12;
@@ -40,6 +41,7 @@ pub const CATALOG_MAX_ENCODED_BYTES: usize = CATALOG_HEADER_LEN
     + DEFAULT_MAX_CATALOG_RECORDS
         * (32
             + 8
+            + 1
             + 1
             + 1
             + MAX_CONTENT_TITLE_LEN
@@ -321,14 +323,48 @@ impl fmt::Debug for ContentTitle {
     }
 }
 
+/// Ownership policy for a [`ContentRecord`]'s display title (eliminating `custom_title: bool`
+/// flags): derived titles may track content edits (e.g. line 1 of a note), while pinned titles
+/// chosen explicitly by the user survive later saves and auto-saves.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TitleBinding {
+    /// Derived automatically from document content (e.g. first line of a note).
+    #[default]
+    Derived,
+    /// Explicitly chosen by the user and preserved across subsequent saves.
+    Pinned,
+}
+
+impl TitleBinding {
+    /// Binary wire tag (`0` = `Derived`, `1` = `Pinned`).
+    #[must_use]
+    pub const fn to_tag(self) -> u8 {
+        match self {
+            Self::Derived => 0,
+            Self::Pinned => 1,
+        }
+    }
+
+    /// Decodes a binary wire tag.
+    #[must_use]
+    pub const fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Self::Derived),
+            1 => Some(Self::Pinned),
+            _ => None,
+        }
+    }
+}
+
 /// Immutable metadata entry binding a SHA-256 [`ContentHash`] (and optional stable [`ObjectId`])
-/// to a title, kind, and user tags.
+/// to a title, [`TitleBinding`], kind, and user tags.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ContentRecord {
     hash: ContentHash,
     object_id: Option<ObjectId>,
     kind: ContentKind,
     title: ContentTitle,
+    title_binding: TitleBinding,
     tags: [Option<ContentTag>; MAX_RECORD_TAGS],
     tag_count: usize,
     revision: u32,
@@ -348,7 +384,7 @@ impl ContentRecord {
         Self::from_parts_with_id(hash, None, kind, title, tags, tag_count, revision)
     }
 
-    /// Secondary constructor preserving an optional stable [`ObjectId`].
+    /// Secondary constructor preserving an optional stable [`ObjectId`] with [`TitleBinding::Derived`].
     #[must_use]
     pub const fn from_parts_with_id(
         hash: ContentHash,
@@ -359,11 +395,37 @@ impl ContentRecord {
         tag_count: usize,
         revision: u32,
     ) -> Self {
+        Self::from_full_parts(
+            hash,
+            object_id,
+            kind,
+            title,
+            TitleBinding::Derived,
+            tags,
+            tag_count,
+            revision,
+        )
+    }
+
+    /// Complete code-free constructor preserving explicit [`TitleBinding`].
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub const fn from_full_parts(
+        hash: ContentHash,
+        object_id: Option<ObjectId>,
+        kind: ContentKind,
+        title: ContentTitle,
+        title_binding: TitleBinding,
+        tags: [Option<ContentTag>; MAX_RECORD_TAGS],
+        tag_count: usize,
+        revision: u32,
+    ) -> Self {
         Self {
             hash,
             object_id,
             kind,
             title,
+            title_binding,
             tags,
             tag_count,
             revision,
@@ -379,11 +441,27 @@ impl ContentRecord {
     /// Returns a new immutable [`ContentRecord`] bound to stable logical `object_id`.
     #[must_use]
     pub const fn with_object_id(&self, object_id: ObjectId) -> Self {
-        Self::from_parts_with_id(
+        Self::from_full_parts(
             self.hash,
             Some(object_id),
             self.kind,
             self.title,
+            self.title_binding,
+            self.tags,
+            self.tag_count,
+            self.revision,
+        )
+    }
+
+    /// Returns a new immutable [`ContentRecord`] with a user-pinned display `title`.
+    #[must_use]
+    pub const fn with_pinned_title(&self, title: ContentTitle) -> Self {
+        Self::from_full_parts(
+            self.hash,
+            self.object_id,
+            self.kind,
+            title,
+            TitleBinding::Pinned,
             self.tags,
             self.tag_count,
             self.revision,
@@ -400,13 +478,50 @@ impl ContentRecord {
         }
         let mut tags = self.tags;
         tags[self.tag_count] = Some(tag);
-        Ok(Self::from_parts_with_id(
+        Ok(Self::from_full_parts(
             self.hash,
             self.object_id,
             self.kind,
             self.title,
+            self.title_binding,
             tags,
             self.tag_count + 1,
+            self.revision,
+        ))
+    }
+
+    /// Atomically replaces `from` with `to` while preserving the user's insertion order
+    /// (deduplicating cleanly if `to` is already present, or attaching `to` if `from` was absent).
+    pub fn with_replaced_tag(
+        &self,
+        from: ContentTag,
+        to: ContentTag,
+    ) -> Result<Self, CatalogFault> {
+        if from == to {
+            return Ok(*self);
+        }
+        if !self.has_tag(from) {
+            return self.with_tag(to);
+        }
+        if self.has_tag(to) {
+            let (deduped, _) = self.without_tag(from);
+            return Ok(deduped);
+        }
+        let mut tags = self.tags;
+        for slot in tags[..self.tag_count].iter_mut() {
+            if *slot == Some(from) {
+                *slot = Some(to);
+                break;
+            }
+        }
+        Ok(Self::from_full_parts(
+            self.hash,
+            self.object_id,
+            self.kind,
+            self.title,
+            self.title_binding,
+            tags,
+            self.tag_count,
             self.revision,
         ))
     }
@@ -426,11 +541,12 @@ impl ContentRecord {
             count += 1;
         }
         (
-            Self::from_parts_with_id(
+            Self::from_full_parts(
                 self.hash,
                 self.object_id,
                 self.kind,
                 self.title,
+                self.title_binding,
                 tags,
                 count,
                 self.revision,
@@ -451,14 +567,25 @@ impl ContentRecord {
         self.tag_count
     }
 
+    /// Returns the `index`-th attached [`ContentTag`] in insertion order, if any.
+    #[must_use]
+    pub const fn tag_at(&self, index: usize) -> Option<ContentTag> {
+        if index < self.tag_count {
+            self.tags[index]
+        } else {
+            None
+        }
+    }
+
     /// Returns a new immutable [`ContentRecord`] at `revision`.
     #[must_use]
     pub const fn with_revision(&self, revision: u32) -> Self {
-        Self::from_parts_with_id(
+        Self::from_full_parts(
             self.hash,
             self.object_id,
             self.kind,
             self.title,
+            self.title_binding,
             self.tags,
             self.tag_count,
             revision,
@@ -487,6 +614,12 @@ impl ContentRecord {
     #[must_use]
     pub const fn title(&self) -> &ContentTitle {
         &self.title
+    }
+
+    /// Whether the display title is content-derived or explicitly user-pinned.
+    #[must_use]
+    pub const fn title_binding(&self) -> TitleBinding {
+        self.title_binding
     }
 
     /// Monotonic revision number.
@@ -696,12 +829,12 @@ impl<const MAX_RECORDS: usize> ContentCatalog<MAX_RECORDS> {
         (Self::from_parts(next, count), removed)
     }
 
-    /// Exact encoded byte length of this catalog (`v2`).
+    /// Exact encoded byte length of this catalog (`v3`).
     #[must_use]
     pub fn encoded_len(&self) -> usize {
         let mut total = CATALOG_HEADER_LEN;
         for rec in self.records() {
-            total += 32 + 8 + 1 + 1 + rec.title().as_str().len() + 1 + 4;
+            total += 32 + 8 + 1 + 1 + 1 + rec.title().as_str().len() + 1 + 4;
             for tag in rec.tags() {
                 total += 1 + tag.as_str().len();
             }
@@ -709,7 +842,7 @@ impl<const MAX_RECORDS: usize> ContentCatalog<MAX_RECORDS> {
         total
     }
 
-    /// Deterministically serializes this catalog (`v2`) into `out`.
+    /// Deterministically serializes this catalog (`v3`) into `out`.
     pub fn encode(&self, out: &mut [u8]) -> Result<usize, CatalogFault> {
         let required = self.encoded_len();
         if out.len() < required {
@@ -731,6 +864,8 @@ impl<const MAX_RECORDS: usize> ContentCatalog<MAX_RECORDS> {
             cursor += 8;
             out[cursor] = rec.kind().to_tag();
             cursor += 1;
+            out[cursor] = rec.title_binding().to_tag();
+            cursor += 1;
             let title_bytes = rec.title().as_str().as_bytes();
             out[cursor] = title_bytes.len() as u8;
             cursor += 1;
@@ -751,13 +886,13 @@ impl<const MAX_RECORDS: usize> ContentCatalog<MAX_RECORDS> {
         Ok(cursor)
     }
 
-    /// Decodes a deterministically serialized [`ContentCatalog`] (`v1` or `v2`).
+    /// Decodes a deterministically serialized [`ContentCatalog`] (`v1`, `v2`, or `v3`).
     pub fn decode(raw: &[u8]) -> Result<Self, CatalogFault> {
         if raw.len() < CATALOG_HEADER_LEN || raw[0..8] != CATALOG_MAGIC {
             return Err(CatalogFault::CorruptCatalog);
         }
         let version = u16::from_le_bytes([raw[8], raw[9]]);
-        if version != 1 && version != CATALOG_FORMAT_VERSION {
+        if !(1..=CATALOG_FORMAT_VERSION).contains(&version) {
             return Err(CatalogFault::CorruptCatalog);
         }
         let count = usize::from(u16::from_le_bytes([raw[10], raw[11]]));
@@ -767,7 +902,11 @@ impl<const MAX_RECORDS: usize> ContentCatalog<MAX_RECORDS> {
 
         let mut catalog = Self::empty();
         let mut cursor = CATALOG_HEADER_LEN;
-        let fixed_prefix = if version >= 2 { 42 } else { 34 };
+        let fixed_prefix = match version {
+            1 => 34,
+            2 => 42,
+            _ => 43,
+        };
         for _ in 0..count {
             if cursor + fixed_prefix > raw.len() {
                 return Err(CatalogFault::CorruptCatalog);
@@ -793,6 +932,14 @@ impl<const MAX_RECORDS: usize> ContentCatalog<MAX_RECORDS> {
             };
             let kind = ContentKind::from_tag(raw[cursor]).ok_or(CatalogFault::CorruptCatalog)?;
             cursor += 1;
+            let title_binding = if version >= 3 {
+                let binding =
+                    TitleBinding::from_tag(raw[cursor]).ok_or(CatalogFault::CorruptCatalog)?;
+                cursor += 1;
+                binding
+            } else {
+                TitleBinding::Derived
+            };
             let title_len = usize::from(raw[cursor]);
             cursor += 1;
             if cursor + title_len + 1 > raw.len() {
@@ -809,6 +956,9 @@ impl<const MAX_RECORDS: usize> ContentCatalog<MAX_RECORDS> {
                 return Err(CatalogFault::TooManyTags);
             }
             let mut rec = ContentRecord::new(hash, kind, title);
+            if title_binding == TitleBinding::Pinned {
+                rec = rec.with_pinned_title(title);
+            }
             if let Some(id) = object_id {
                 rec = rec.with_object_id(id);
             }
@@ -880,7 +1030,7 @@ impl<I: ContentIndex + ?Sized> ContentIndex for &mut I {
     }
 }
 
-/// Small 2-method OS-wide contract mutating [`ContentTag`] metadata on any cataloged object
+/// Small 3-method OS-wide contract mutating [`ContentTag`] metadata on any cataloged object
 /// (`Note`, `Spreadsheet`, `Photo`, `Project`, `Document`) without altering object bytes.
 pub trait ContentTagStore {
     /// Attaches `tag` to the cataloged object at `hash` (idempotent).
@@ -888,6 +1038,14 @@ pub trait ContentTagStore {
 
     /// Detaches `tag` from the cataloged object at `hash`, returning `true` if it was present.
     fn remove_tag(&mut self, hash: ContentHash, tag: ContentTag) -> Result<bool, CatalogFault>;
+
+    /// Atomically replaces `from` with `to` in insertion order on the cataloged object at `hash`.
+    fn replace_tag(
+        &mut self,
+        hash: ContentHash,
+        from: ContentTag,
+        to: ContentTag,
+    ) -> Result<(), CatalogFault>;
 }
 
 impl<T: ContentTagStore + ?Sized> ContentTagStore for &mut T {
@@ -897,6 +1055,28 @@ impl<T: ContentTagStore + ?Sized> ContentTagStore for &mut T {
 
     fn remove_tag(&mut self, hash: ContentHash, tag: ContentTag) -> Result<bool, CatalogFault> {
         (**self).remove_tag(hash, tag)
+    }
+
+    fn replace_tag(
+        &mut self,
+        hash: ContentHash,
+        from: ContentTag,
+        to: ContentTag,
+    ) -> Result<(), CatalogFault> {
+        (**self).replace_tag(hash, from, to)
+    }
+}
+
+/// Small 1-method OS-wide contract pinning a user-chosen [`ContentTitle`] on any cataloged
+/// object (`Note`, `Spreadsheet`, `Photo`, `Project`, `Document`) without altering object bytes.
+pub trait ContentTitleStore {
+    /// Pins `title` as the explicit display title for the cataloged object at `hash`.
+    fn rename(&mut self, hash: ContentHash, title: ContentTitle) -> Result<(), CatalogFault>;
+}
+
+impl<T: ContentTitleStore + ?Sized> ContentTitleStore for &mut T {
+    fn rename(&mut self, hash: ContentHash, title: ContentTitle) -> Result<(), CatalogFault> {
+        (**self).rename(hash, title)
     }
 }
 
@@ -942,6 +1122,53 @@ impl<I: ContentIndex> ContentTagStore for IndexedTagStore<I> {
             self.index.upsert(updated)?;
         }
         Ok(removed)
+    }
+
+    fn replace_tag(
+        &mut self,
+        hash: ContentHash,
+        from: ContentTag,
+        to: ContentTag,
+    ) -> Result<(), CatalogFault> {
+        let catalog = self.index.load()?;
+        let rec = catalog.get(hash).ok_or(CatalogFault::NotFound)?;
+        let updated = rec.with_replaced_tag(from, to)?;
+        self.index.upsert(updated)
+    }
+}
+
+/// Filetype-agnostic [`ContentTitleStore`] adapter operating over any [`ContentIndex`].
+#[derive(Clone, Debug)]
+pub struct IndexedTitleStore<I> {
+    index: I,
+}
+
+impl<I> IndexedTitleStore<I> {
+    /// Code-free primary constructor wrapping `index`.
+    #[must_use]
+    pub const fn new(index: I) -> Self {
+        Self { index }
+    }
+
+    /// Borrows the wrapped [`ContentIndex`].
+    #[must_use]
+    pub const fn inner(&self) -> &I {
+        &self.index
+    }
+
+    /// Mutably borrows the wrapped [`ContentIndex`].
+    #[must_use]
+    pub fn inner_mut(&mut self) -> &mut I {
+        &mut self.index
+    }
+}
+
+impl<I: ContentIndex> ContentTitleStore for IndexedTitleStore<I> {
+    fn rename(&mut self, hash: ContentHash, title: ContentTitle) -> Result<(), CatalogFault> {
+        let catalog = self.index.load()?;
+        let rec = catalog.get(hash).ok_or(CatalogFault::NotFound)?;
+        let updated = rec.with_pinned_title(title);
+        self.index.upsert(updated)
     }
 }
 
@@ -1465,5 +1692,57 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn replace_tag_preserves_insertion_order_and_pinned_title_round_trips() {
+        let mut idx = FakeContentIndex::new();
+        let hash = ContentHash::of(b"trip-notes");
+        let rec = ContentRecord::new(
+            hash,
+            ContentKind::Note,
+            ContentTitle::parse("Draft").unwrap(),
+        );
+        idx.upsert(rec).unwrap();
+
+        let urlaub = ContentTag::parse("urlaub").unwrap();
+        let arbeit = ContentTag::parse("arbeit").unwrap();
+        let berlin = ContentTag::parse("berlin").unwrap();
+        let buero = ContentTag::parse("buero").unwrap();
+
+        let mut tag_store = IndexedTagStore::new(&mut idx);
+        tag_store.add_tag(hash, urlaub).unwrap();
+        tag_store.add_tag(hash, arbeit).unwrap();
+        tag_store.add_tag(hash, berlin).unwrap();
+        // Replace #arbeit -> #buero in place: insertion order stays [#urlaub, #buero, #berlin].
+        tag_store.replace_tag(hash, arbeit, buero).unwrap();
+        let loaded = idx.load().unwrap();
+        let saved = loaded.get(hash).unwrap();
+        assert_eq!(saved.tag_count(), 3);
+        assert_eq!(saved.tag_at(0), Some(urlaub));
+        assert_eq!(saved.tag_at(1), Some(buero));
+        assert_eq!(saved.tag_at(2), Some(berlin));
+
+        // Replacing #buero with already-present #berlin deduplicates cleanly.
+        let mut tag_store = IndexedTagStore::new(&mut idx);
+        tag_store.replace_tag(hash, buero, berlin).unwrap();
+        let loaded = idx.load().unwrap();
+        let saved = loaded.get(hash).unwrap();
+        assert_eq!(saved.tag_count(), 2);
+        assert_eq!(saved.tag_at(0), Some(urlaub));
+        assert_eq!(saved.tag_at(1), Some(berlin));
+
+        // Explicit rename pins the title and round-trips through binary v3 encoding.
+        let mut title_store = IndexedTitleStore::new(&mut idx);
+        let pinned = ContentTitle::parse("Berlin Reise").unwrap();
+        title_store.rename(hash, pinned).unwrap();
+
+        let catalog = idx.load().unwrap();
+        let mut encoded = [0u8; CATALOG_MAX_ENCODED_BYTES];
+        let len = catalog.encode(&mut encoded).unwrap();
+        let decoded: ContentCatalog = ContentCatalog::decode(&encoded[..len]).unwrap();
+        let round_tripped = decoded.get(hash).unwrap();
+        assert_eq!(round_tripped.title().as_str(), "Berlin Reise");
+        assert_eq!(round_tripped.title_binding(), TitleBinding::Pinned);
     }
 }
