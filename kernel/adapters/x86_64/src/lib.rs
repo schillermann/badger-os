@@ -71,6 +71,14 @@ impl PortBus for HardwarePortBus {
         Ok(())
     }
 
+    fn write_u16(&mut self, port: u16, value: u16) -> Result<(), BusFault> {
+        // SAFETY: 16-bit port output (`outw`) used for ACPI `PM1a_CNT`/`PM1b_CNT` S5 transitions.
+        unsafe {
+            asm!("out dx, ax", in("dx") port, in("ax") value, options(nomem, nostack, preserves_flags));
+        }
+        Ok(())
+    }
+
     fn read_u32(&mut self, port: u16) -> Result<u32, BusFault> {
         let value: u32;
         // SAFETY: Port access is confined by `BoundedPortBus`.
@@ -473,7 +481,7 @@ impl<'a> X86BootHandoff<'a> {
         let _live = kernel.boot(console);
 
         #[cfg(feature = "profile-desktop")]
-        desktop_boot::launch_interactive_session(self.boot_info, self.phys_offset);
+        desktop_boot::launch_interactive_session(self.boot_info, self.phys_offset, topology.fadt());
 
         CpuHalt::new().forever()
     }
@@ -553,8 +561,8 @@ mod desktop_boot {
     use badger_intent::ProposalList;
     use badger_workspace::{TaskKind, Workspace};
     use badger_x86_64::{
-        BgrSwizzledFramebuffer, ClippedGopFramebuffer, CountedGopFramebuffer, FramebufferConsole,
-        GopFramebuffer, GopPixelFormat, UefiBoot, UefiFramebuffer,
+        BgrSwizzledFramebuffer, ClippedGopFramebuffer, CountedGopFramebuffer, FadtPowerDescriptor,
+        FramebufferConsole, GopFramebuffer, GopPixelFormat, UefiBoot, UefiFramebuffer,
     };
 
     const PANIC_BANNER_HEIGHT_PX: u32 = 72;
@@ -681,14 +689,18 @@ mod desktop_boot {
     }
 
     /// Launches the live PS/2 interactive desktop loop if a valid linear framebuffer is mapped.
-    pub fn launch_interactive_session(boot_info: &UefiBoot, phys_offset: u64) {
+    pub fn launch_interactive_session(
+        boot_info: &UefiBoot,
+        phys_offset: u64,
+        fadt: Option<FadtPowerDescriptor>,
+    ) {
         let Some(fb_info) = boot_info.framebuffer() else {
             return;
         };
         let Some(pixels) = map_framebuffer_slice(fb_info, phys_offset) else {
             return;
         };
-        crate::desktop::run_interactive_desktop(fb_info, pixels)
+        crate::desktop::run_interactive_desktop(fb_info, pixels, fadt)
     }
 
     /// Encapsulated UEFI GOP / Limine linear desktop presenter rendering the initial

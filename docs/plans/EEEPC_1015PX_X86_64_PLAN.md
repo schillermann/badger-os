@@ -145,11 +145,11 @@ Da der 1015PX bereits im echten **64-bit-AHCI-Modus (`AHCI 1.1`)** läuft und AC
 
 ## Phase 6: 1015PX-Alltagstauglichkeit & optionale Hardware-Ausbaustufen
 
-- [ ] **Echte Uhrzeit & Power-Management:**
-  - [ ] Uhrzeit aus RTC in die Status-Leiste einspeisen.
-  - [ ] Sauberes Herunterfahren über ACPI `FACP` (`PM1a_CNT` + `_S5`) und sauberer Neustart über ACPI-Reset / `0xCF9`.
-- [ ] **Policy- & CI-Integration (`xtask/src/policy.rs`):**
-  - [ ] `boot/limine-x86_64`, `drivers/ps2` und `drivers/ahci` in `cargo xtask policy` (`#![no_std]`, `#![forbid(unsafe_code)]`, `badger-dma`) aufnehmen.
+- [x] **Echte Uhrzeit & Power-Management:**
+  - [x] Uhrzeit aus RTC (`CmosRtc` Ports `0x70`/`0x71`, `HH:MM`) in die Status-Leiste einspeisen.
+  - [x] Sauberes Herunterfahren über ACPI `FACP` (`PM1a_CNT` + DSDT `_S5_`) und sauberer Neustart über ACPI-Reset (`RESET_REG`) / `0xCF9` (`AcpiPowerController`, `Ctrl+Alt+P`/`R` sowie Intent `poweroff`/`reboot`).
+- [x] **Policy- & CI-Integration (`xtask/src/policy.rs`, `xtask/src/cargo.rs`):**
+  - [x] `boot/limine-x86_64`, `drivers/ps2` und `drivers/ahci` in `cargo xtask policy` (`#![no_std]`, `#![forbid(unsafe_code)]`, `badger-dma`) und `x86_64-unknown-none`-Clippy/Check-Gates aufgenommen.
 - [ ] **Optionale spätere Ausbaustufen auf demselben 1015PX (zahlen alle direkt auf [Plan 05](05_HARDWARE_SMP_NETWORK_MEDIA.md) ein):**
   - [ ] **SMP (2 Kerne / 4 Threads):** APIC INIT/SIPI für die 4 logischen Atom-N570-CPUs aus `MADT`.
   - [ ] **Netzwerk:** Isolierter EL0-Treiber für `Qualcomm Atheros AR8152` Ethernet (`1969:2062`) oder `AR9285` Wi-Fi (`168c:002b`) unter 3-Tier-`NetCap`.
@@ -159,9 +159,9 @@ Da der 1015PX bereits im echten **64-bit-AHCI-Modus (`AHCI 1.1`)** läuft und AC
 
 ## Definition of Done (Abnahme-Checkliste)
 
-- [ ] `cargo xtask policy`, `cargo test` und `cargo clippy --workspace --all-targets -- -D warnings` bestehen ohne Warnungen.
-- [ ] `cargo xtask smoke-x86_64` (UEFI) **und** `cargo xtask smoke-limine-x86_64` (Legacy BIOS → 64-bit) bestehen in QEMU.
-- [ ] `badger-core` und `badger-abi` bleiben 100 % 64-bit-nativ und frei von 32-bit-Altlasten.
+- [x] `cargo xtask policy`, `cargo test` und `cargo clippy --workspace --all-targets -- -D warnings` (inkl. `x86_64-unknown-none`) bestehen ohne Warnungen.
+- [ ] `cargo xtask smoke-x86_64` (UEFI) **und** `cargo xtask smoke-limine-x86_64` (Legacy BIOS → 64-bit) bestehen in QEMU (auf Host mit `qemu-system-x86_64` + `OVMF` + `xorriso` ausführen).
+- [x] `badger-core` und `badger-abi` bleiben 100 % 64-bit-nativ und frei von 32-bit-Altlasten.
 - [ ] **Live-Abnahme auf dem Asus Eee PC 1015PX (ohne Linux):**
   - [ ] Bootet vom USB-Stick über Legacy BIOS → Limine direkt in 64-bit Long Mode (`adapter-x86_64`).
   - [ ] Liest reales ACPI v2 (`RSDP 0xFBE90` → `XSDT` → `MADT`) und nutzt `IOAPIC` (`0xFEC00000`) + `ApicTimer`.

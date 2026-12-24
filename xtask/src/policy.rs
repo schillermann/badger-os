@@ -1019,6 +1019,8 @@ mod tests {
 
     #[test]
     fn workspace_policy_audit_passes_on_real_badger_os_workspace() {
+        assert!(BUS_MASTER_DRIVER_CRATES.contains(&"drivers/ahci"));
+        assert!(SAFE_NO_STD_CRATES.contains(&"drivers/ps2"));
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let workspace = manifest_dir.parent().expect("workspace root");
         WorkspacePolicyAudit::new(workspace)

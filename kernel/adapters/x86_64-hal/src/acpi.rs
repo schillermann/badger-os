@@ -30,6 +30,8 @@ pub const IVRS_SIGNATURE: [u8; 4] = *b"IVRS";
 pub const HPET_SIGNATURE: [u8; 4] = *b"HPET";
 /// ACPI PCI Express Memory-Mapped Configuration (MCFG) 4-byte signature.
 pub const MCFG_SIGNATURE: [u8; 4] = *b"MCFG";
+/// ACPI Fixed ACPI Description Table (FADT / `"FACP"`) 4-byte signature.
+pub const FACP_SIGNATURE: [u8; 4] = *b"FACP";
 
 /// Typed fault emitted during ACPI memory access or table discovery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -673,7 +675,120 @@ impl McfgSegment {
     }
 }
 
-/// Immutable x86_64 board hardware topology discovered from ACPI (`MADT` + `DMAR`/`IVRS` + `HPET` + `MCFG`).
+/// Immutable ACPI `FACP` (FADT) power-management & reset descriptor (`PM1a_CNT`, `_S5`, `RESET_REG`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FadtPowerDescriptor {
+    pm1a_cnt_port: u16,
+    pm1b_cnt_port: u16,
+    s5_slp_typa: Option<u8>,
+    s5_slp_typb: Option<u8>,
+    reset_reg_io_port: Option<u16>,
+    reset_value: u8,
+}
+
+impl FadtPowerDescriptor {
+    /// Primary code-free constructor.
+    #[must_use]
+    pub const fn new(
+        pm1a_cnt_port: u16,
+        pm1b_cnt_port: u16,
+        s5_slp_typa: Option<u8>,
+        s5_slp_typb: Option<u8>,
+        reset_reg_io_port: Option<u16>,
+        reset_value: u8,
+    ) -> Self {
+        Self {
+            pm1a_cnt_port,
+            pm1b_cnt_port,
+            s5_slp_typa,
+            s5_slp_typb,
+            reset_reg_io_port,
+            reset_value,
+        }
+    }
+
+    /// 16-bit I/O port address of `PM1a_CNT_BLK`.
+    #[must_use]
+    pub const fn pm1a_cnt_port(self) -> u16 {
+        self.pm1a_cnt_port
+    }
+
+    /// Optional 16-bit I/O port address of `PM1b_CNT_BLK` (`0` if absent).
+    #[must_use]
+    pub const fn pm1b_cnt_port(self) -> u16 {
+        self.pm1b_cnt_port
+    }
+
+    /// `_S5_` sleep type value for `PM1a_CNT`, if extracted from the DSDT AML package.
+    #[must_use]
+    pub const fn s5_slp_typa(self) -> Option<u8> {
+        self.s5_slp_typa
+    }
+
+    /// Optional `_S5_` sleep type value for `PM1b_CNT`.
+    #[must_use]
+    pub const fn s5_slp_typb(self) -> Option<u8> {
+        self.s5_slp_typb
+    }
+
+    /// ACPI `RESET_REG` System I/O port, if advertised (`Flags.RESET_REG_SUP` & I/O space).
+    #[must_use]
+    pub const fn reset_reg_io_port(self) -> Option<u16> {
+        self.reset_reg_io_port
+    }
+
+    /// Value to write to `RESET_REG` to trigger a clean ACPI reset.
+    #[must_use]
+    pub const fn reset_value(self) -> u8 {
+        self.reset_value
+    }
+}
+
+/// Pure `#![forbid(unsafe_code)]` AML `_S5_` package value extractor over a slice of DSDT bytes.
+///
+/// Locates `_S5_` followed by `PackageOp (0x12)` and decodes `(SLP_TYPa, Option<SLP_TYPb>)`.
+#[must_use]
+pub fn extract_s5_sleep_types(aml: &[u8]) -> Option<(u8, Option<u8>)> {
+    fn decode_aml_byte(slice: &[u8]) -> Option<(u8, usize)> {
+        let first = *slice.first()?;
+        match first {
+            0x00 => Some((0, 1)),              // ZeroOp
+            0x01 => Some((1, 1)),              // OneOp
+            0x0A => Some((*slice.get(1)?, 2)), // BytePrefix
+            0x0B => Some((*slice.get(1)?, 3)), // WordPrefix
+            0x0C => Some((*slice.get(1)?, 5)), // DWordPrefix
+            _ => None,
+        }
+    }
+
+    if aml.len() < 8 {
+        return None;
+    }
+    let mut i = 0usize;
+    while i + 7 < aml.len() {
+        if &aml[i..i + 4] == b"_S5_" && aml[i + 4] == 0x12 {
+            let pkg_lead = *aml.get(i + 5)?;
+            let pkg_len_bytes = 1 + ((pkg_lead >> 6) as usize);
+            let num_elements_idx = i + 5 + pkg_len_bytes;
+            let num_elements = *aml.get(num_elements_idx)?;
+            if num_elements >= 1 {
+                let elem0_start = num_elements_idx + 1;
+                if let Some((typa, used0)) = decode_aml_byte(aml.get(elem0_start..)?) {
+                    let typb = if num_elements >= 2 {
+                        decode_aml_byte(aml.get(elem0_start + used0..)?).map(|(v, _)| v)
+                    } else {
+                        None
+                    };
+                    return Some((typa & 0x07, typb.map(|v| v & 0x07)));
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Immutable x86_64 board hardware topology discovered from ACPI (`MADT` + `DMAR`/`IVRS` + `HPET` + `MCFG` + `FACP`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AcpiBoardTopology<
     const MAX_IOAPICS: usize = 4,
@@ -690,6 +805,7 @@ pub struct AcpiBoardTopology<
     iommu_count: usize,
     hpet: Option<HpetDescriptor>,
     mcfg: Option<McfgSegment>,
+    fadt: Option<FadtPowerDescriptor>,
 }
 
 impl<const MAX_IOAPICS: usize, const MAX_OVERRIDES: usize, const MAX_IOMMUS: usize>
@@ -709,6 +825,7 @@ impl<const MAX_IOAPICS: usize, const MAX_OVERRIDES: usize, const MAX_IOMMUS: usi
             iommu_count: 0,
             hpet: None,
             mcfg: None,
+            fadt: None,
         }
     }
 
@@ -736,6 +853,19 @@ impl<const MAX_IOAPICS: usize, const MAX_OVERRIDES: usize, const MAX_IOMMUS: usi
     #[must_use]
     pub const fn mcfg(&self) -> Option<McfgSegment> {
         self.mcfg
+    }
+
+    /// Returns a new topology with the discovered ACPI [`FadtPowerDescriptor`] attached.
+    #[must_use]
+    pub const fn with_fadt(mut self, fadt: FadtPowerDescriptor) -> Self {
+        self.fadt = Some(fadt);
+        self
+    }
+
+    /// Returns the discovered ACPI FADT power/reset descriptor, if `FACP` was present.
+    #[must_use]
+    pub const fn fadt(&self) -> Option<FadtPowerDescriptor> {
+        self.fadt
     }
 
     /// Returns a new topology with the 64-bit Local APIC base address updated.
@@ -1105,6 +1235,98 @@ impl<M: AcpiMemory> AcpiTables<M> {
             Ok(topology)
         }
     }
+
+    fn scan_dsdt_s5(&self, dsdt_phys: u64) -> Option<(u8, Option<u8>)> {
+        if dsdt_phys == 0 {
+            return None;
+        }
+        let cursor = AcpiCursor::new(&self.memory);
+        let hdr = cursor.sdt_header(dsdt_phys).ok()?;
+        let total = hdr.length().min(128 * 1024);
+        if total <= SDT_HEADER_LEN {
+            return None;
+        }
+        // Scan in overlapping 64-byte sliding windows (zero-heap, overlap 16 bytes for _S5_ boundary).
+        let mut buf = [0u8; 64];
+        let mut offset = SDT_HEADER_LEN;
+        while offset < total {
+            let chunk = (total - offset).min(buf.len());
+            if self
+                .memory
+                .read_bytes(dsdt_phys + offset as u64, &mut buf[..chunk])
+                .is_err()
+            {
+                return None;
+            }
+            if let Some(found) = extract_s5_sleep_types(&buf[..chunk]) {
+                return Some(found);
+            }
+            if offset + chunk >= total {
+                break;
+            }
+            offset += chunk.saturating_sub(16).max(1);
+        }
+        None
+    }
+
+    fn parse_fadt(
+        &self,
+        phys: u64,
+        len: usize,
+        topology: AcpiBoardTopology,
+    ) -> Result<AcpiBoardTopology, AcpiFault> {
+        const FADT_MIN_LEN: usize = 72;
+        if len < FADT_MIN_LEN {
+            return Err(AcpiFault::TableTooShort { phys, len });
+        }
+        let cursor = AcpiCursor::new(&self.memory);
+        let dsdt32 = cursor.u32_at(phys + 40)? as u64;
+        let pm1a_cnt = cursor.u32_at(phys + 64)? as u16;
+        let pm1b_cnt = cursor.u32_at(phys + 68)? as u16;
+
+        let mut reset_reg_io_port = None;
+        let mut reset_value = 0u8;
+        if len >= 129 {
+            let flags = cursor.u32_at(phys + 112)?;
+            let reset_supported = (flags & (1 << 10)) != 0;
+            let addr_space = cursor.u8_at(phys + 116)?;
+            let reset_addr = cursor.u64_at(phys + 120)?;
+            reset_value = cursor.u8_at(phys + 128)?;
+            // Address Space ID 1 = System I/O port
+            if reset_supported
+                && addr_space == 1
+                && reset_addr != 0
+                && reset_addr <= u64::from(u16::MAX)
+            {
+                reset_reg_io_port = Some(reset_addr as u16);
+            }
+        }
+
+        let dsdt_phys = if len >= 148 {
+            let x_dsdt = cursor.u64_at(phys + 140)?;
+            if x_dsdt != 0 {
+                x_dsdt
+            } else {
+                dsdt32
+            }
+        } else {
+            dsdt32
+        };
+
+        let (s5_slp_typa, s5_slp_typb) = match self.scan_dsdt_s5(dsdt_phys) {
+            Some((a, b)) => (Some(a), b),
+            None => (None, None),
+        };
+
+        Ok(topology.with_fadt(FadtPowerDescriptor::new(
+            pm1a_cnt,
+            pm1b_cnt,
+            s5_slp_typa,
+            s5_slp_typb,
+            reset_reg_io_port,
+            reset_value,
+        )))
+    }
 }
 
 /// Immutable validated `RSDP v2 -> XSDT` directory shared by [`AcpiTables`] and
@@ -1157,6 +1379,7 @@ impl<M: AcpiMemory> AcpiDiscovery for AcpiTables<M> {
         let mut ivrs_location: Option<(u64, usize)> = None;
         let mut hpet_location: Option<(u64, usize)> = None;
         let mut mcfg_location: Option<(u64, usize)> = None;
+        let mut fadt_location: Option<(u64, usize)> = None;
 
         for idx in 0..dir.entry_count() {
             let table_phys = dir.table_phys(&self.memory, idx)?;
@@ -1167,6 +1390,7 @@ impl<M: AcpiMemory> AcpiDiscovery for AcpiTables<M> {
                 IVRS_SIGNATURE => ivrs_location = Some((table_phys, hdr.length())),
                 HPET_SIGNATURE => hpet_location = Some((table_phys, hdr.length())),
                 MCFG_SIGNATURE => mcfg_location = Some((table_phys, hdr.length())),
+                FACP_SIGNATURE => fadt_location = Some((table_phys, hdr.length())),
                 _ => {}
             }
         }
@@ -1184,6 +1408,9 @@ impl<M: AcpiMemory> AcpiDiscovery for AcpiTables<M> {
         }
         if let Some((mcfg_phys, mcfg_len)) = mcfg_location {
             topology = self.parse_mcfg(mcfg_phys, mcfg_len, topology)?;
+        }
+        if let Some((fadt_phys, fadt_len)) = fadt_location {
+            topology = self.parse_fadt(fadt_phys, fadt_len, topology)?;
         }
         Ok(topology)
     }
@@ -1614,5 +1841,57 @@ mod tests {
         assert_eq!(mcfg.start_bus(), 0);
         assert_eq!(mcfg.end_bus(), 63);
         assert_eq!(mcfg.mmio_span(), 64 * 1024 * 1024);
+    }
+
+    #[test]
+    fn acpi_discovers_facp_pm1a_cnt_reset_reg_and_dsdt_s5_sleep_types() {
+        let base = 0x000E_0000u64;
+        let rsdp_phys = base;
+        let xsdt_phys = base + 0x100;
+        let madt_phys = base + 0x200;
+        let facp_phys = base + 0x300;
+        let dsdt_phys = base + 0x500;
+
+        let mut fixture = AcpiFixture::<2048>::new(base);
+        fixture.install_rsdp(rsdp_phys, xsdt_phys);
+        let mut xsdt_payload = [0u8; 16];
+        xsdt_payload[0..8].copy_from_slice(&madt_phys.to_le_bytes());
+        xsdt_payload[8..16].copy_from_slice(&facp_phys.to_le_bytes());
+        fixture.install_sdt(xsdt_phys, XSDT_SIGNATURE, 1, &xsdt_payload);
+        fixture.install_sdt(madt_phys, MADT_SIGNATURE, 4, &[0u8; 8]);
+
+        // DSDT containing AML Name(_S5_, Package(4) { 0x05, 0x05, 0, 0 })
+        let dsdt_aml: [u8; 16] = [
+            0x08, b'_', b'S', b'5', b'_', 0x12, 0x0A, 0x04, 0x0A, 0x05, 0x0A, 0x05, 0x00, 0x00,
+            0x00, 0x00,
+        ];
+        fixture.install_sdt(dsdt_phys, *b"DSDT", 2, &dsdt_aml);
+
+        // FADT payload: 148 - 36 = 112 bytes after 36-byte SDT header.
+        let mut fadt_payload = [0u8; 112];
+        // DSDT @ table+40 -> payload+4
+        fadt_payload[4..8].copy_from_slice(&(dsdt_phys as u32).to_le_bytes());
+        // PM1a_CNT_BLK @ table+64 -> payload+28 (0x0804 typical ICH7-M)
+        fadt_payload[28..32].copy_from_slice(&0x0804u32.to_le_bytes());
+        // Flags @ table+112 -> payload+76: RESET_REG_SUP (bit 10)
+        fadt_payload[76..80].copy_from_slice(&(1u32 << 10).to_le_bytes());
+        // RESET_REG GAS @ table+116 -> payload+80: space=1 (System I/O), addr=0x0CF9
+        fadt_payload[80] = 1;
+        fadt_payload[84..92].copy_from_slice(&0x0CF9u64.to_le_bytes());
+        // RESET_VALUE @ table+128 -> payload+92
+        fadt_payload[92] = 0x06;
+        // X_DSDT @ table+140 -> payload+104
+        fadt_payload[104..112].copy_from_slice(&dsdt_phys.to_le_bytes());
+        fixture.install_sdt(facp_phys, FACP_SIGNATURE, 4, &fadt_payload);
+
+        let mut acpi = ChecksumVerifiedAcpi::new(AcpiTables::new(&fixture.memory), &fixture.memory);
+        let topology = acpi.discover(rsdp_phys).unwrap();
+        let fadt = topology.fadt().expect("discovered FADT power descriptor");
+        assert_eq!(fadt.pm1a_cnt_port(), 0x0804);
+        assert_eq!(fadt.pm1b_cnt_port(), 0);
+        assert_eq!(fadt.s5_slp_typa(), Some(5));
+        assert_eq!(fadt.s5_slp_typb(), Some(5));
+        assert_eq!(fadt.reset_reg_io_port(), Some(0x0CF9));
+        assert_eq!(fadt.reset_value(), 0x06);
     }
 }

@@ -20,6 +20,7 @@ pub mod limine;
 pub mod mmu;
 pub mod pci;
 pub mod platform;
+pub mod power;
 pub mod pte;
 pub mod ring3;
 #[cfg(feature = "gop")]
@@ -29,11 +30,12 @@ pub mod uefi;
 pub mod uefi_loader;
 
 pub use acpi::{
-    AcpiAuditEvent, AcpiBoardTopology, AcpiChecksum, AcpiDiscovery, AcpiFault, AcpiMemory,
-    AcpiSdtHeader, AcpiTables, AuditedAcpi, BoundedAcpiMemory, ChecksumVerifiedAcpi,
-    FakeAcpiMemory, HpetDescriptor, IoApicDescriptor, IommuUnit, IrqPolarity, IrqSourceOverride,
-    IrqTriggerMode, McfgSegment, DMAR_SIGNATURE, HPET_SIGNATURE, IVRS_SIGNATURE, MADT_SIGNATURE,
-    MCFG_SIGNATURE, RSDP_SIGNATURE, RSDP_V1_LEN, RSDP_V2_LEN, SDT_HEADER_LEN, XSDT_SIGNATURE,
+    extract_s5_sleep_types, AcpiAuditEvent, AcpiBoardTopology, AcpiChecksum, AcpiDiscovery,
+    AcpiFault, AcpiMemory, AcpiSdtHeader, AcpiTables, AuditedAcpi, BoundedAcpiMemory,
+    ChecksumVerifiedAcpi, FadtPowerDescriptor, FakeAcpiMemory, HpetDescriptor, IoApicDescriptor,
+    IommuUnit, IrqPolarity, IrqSourceOverride, IrqTriggerMode, McfgSegment, DMAR_SIGNATURE,
+    FACP_SIGNATURE, HPET_SIGNATURE, IVRS_SIGNATURE, MADT_SIGNATURE, MCFG_SIGNATURE, RSDP_SIGNATURE,
+    RSDP_V1_LEN, RSDP_V2_LEN, SDT_HEADER_LEN, XSDT_SIGNATURE,
 };
 pub use apic::{
     ApicIrqChip, ApicTimer, ApicTimerCalibrator, CalibratedApicClock, CountedIrqChip, FakeTsc,
@@ -80,6 +82,12 @@ pub use platform::{
     AuditedX86Platform, CpuidLeaf, CpuidSource, FakeCpuid, FakeX86CpuControl,
     IommuEnforcedPlatform, X86CpuControl, X86_64Cpu, X86_64Platform, CPUID_ECX_PCID_BIT,
     CPUID_LEAF_FEATURES,
+};
+pub use power::{
+    encode_s5_pm1_cnt, AcpiPowerController, CmosRtc, PowerFault, RtcTime, ACPI_PM1_CNT_SLP_EN,
+    ACPI_PM1_CNT_SLP_TYP_SHIFT, PCI_RESET_CTRL_PORT, PCI_RESET_FULL, PCI_RESET_PREPARE,
+    RTC_DATA_PORT, RTC_INDEX_PORT, RTC_PORT_SPAN, RTC_REG_HOURS, RTC_REG_MINUTES, RTC_REG_SECONDS,
+    RTC_REG_STATUS_A, RTC_REG_STATUS_B,
 };
 pub use pte::{
     Cr3TlbAction, Cr3Value, PrivilegeRing, X86Pte, X86Va, CR3_NO_FLUSH, ENTRIES_PER_TABLE,

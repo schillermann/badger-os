@@ -26,10 +26,84 @@ use badger_text::{
 };
 use badger_workspace::{TaskId, TaskKind, Workspace};
 use badger_x86_64::{
-    BgrSwizzledFramebuffer, BoundedPortBus, GopFramebuffer, GopPixelFormat, UefiFramebuffer,
+    AcpiPowerController, BgrSwizzledFramebuffer, BoundedPortBus, CmosRtc, FadtPowerDescriptor,
+    GopFramebuffer, GopPixelFormat, UefiFramebuffer, RTC_INDEX_PORT, RTC_PORT_SPAN,
 };
 
-use crate::{trap, HardwarePortBus};
+use crate::{trap, CpuHalt, HardwarePortBus};
+
+/// APIC timer ticks between CMOS RTC status-bar polls (`100 Hz` -> once per second).
+const RTC_POLL_INTERVAL_TICKS: u64 = 100;
+
+/// Cached CMOS RTC `HH:MM` wall-clock formatter refreshing from ports `0x70`/`0x71`.
+struct LiveRtcClock {
+    buf: [u8; 5],
+    last_poll_tick: u64,
+}
+
+impl LiveRtcClock {
+    fn new() -> Self {
+        let mut clock = Self {
+            buf: *b"00:00",
+            last_poll_tick: 0,
+        };
+        let _ = clock.refresh_now();
+        clock
+    }
+
+    fn refresh_now(&mut self) -> bool {
+        let mut rtc = CmosRtc::new(BoundedPortBus::new(
+            HardwarePortBus,
+            RTC_INDEX_PORT,
+            RTC_PORT_SPAN,
+        ));
+        let Ok(time) = rtc.read_time() else {
+            return false;
+        };
+        let mut next = [0u8; 5];
+        let _ = time.format_hh_mm(&mut next);
+        if next != self.buf {
+            self.buf = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn poll_if_due(&mut self, current_tick: u64) -> bool {
+        if current_tick.saturating_sub(self.last_poll_tick) < RTC_POLL_INTERVAL_TICKS {
+            return false;
+        }
+        self.last_poll_tick = current_tick;
+        self.refresh_now()
+    }
+
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf).unwrap_or("00:00")
+    }
+}
+
+/// Requested hardware power transition triggered from desktop shortcut or Intent overlay.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PowerAction {
+    ShutdownS5,
+    Reboot,
+}
+
+impl PowerAction {
+    fn execute(self, fadt: Option<FadtPowerDescriptor>) -> ! {
+        let mut power = AcpiPowerController::new(HardwarePortBus, fadt);
+        match self {
+            Self::ShutdownS5 => {
+                let _ = power.shutdown_s5();
+            }
+            Self::Reboot => {
+                let _ = power.reboot();
+            }
+        }
+        CpuHalt::new().forever()
+    }
+}
 
 /// Maximum characters accepted in the Intent Search query bar.
 const QUERY_CAP: usize = 64;
@@ -230,7 +304,19 @@ impl X86DesktopState {
         fb_width: u32,
         fb_height: u32,
         ps2: &mut Ps2InputDevice<D, C>,
+        fadt: Option<FadtPowerDescriptor>,
     ) -> bool {
+        if let InputEvent::Key(stroke) = event {
+            let mods = stroke.modifiers();
+            if mods.ctrl() && mods.alt() {
+                match stroke.resolved_char() {
+                    Some('p' | 'P') => PowerAction::ShutdownS5.execute(fadt),
+                    Some('r' | 'R') => PowerAction::Reboot.execute(fadt),
+                    _ => {}
+                }
+            }
+        }
+
         let visibility = if self.search_open {
             SearchVisibility::Open
         } else {
@@ -244,6 +330,15 @@ impl X86DesktopState {
         );
 
         if let Some(cmd) = controls.command(self.nav_focus, event) {
+            if matches!(cmd, DesktopCommand::ConfirmSearch) {
+                match self.query_str().trim() {
+                    "poweroff" | "shutdown" | "herunterfahren" => {
+                        PowerAction::ShutdownS5.execute(fadt)
+                    }
+                    "reboot" | "restart" | "neustart" => PowerAction::Reboot.execute(fadt),
+                    _ => {}
+                }
+            }
             return self.apply_command(cmd, ps2);
         }
 
@@ -446,7 +541,7 @@ impl X86DesktopState {
         }
     }
 
-    fn render(&mut self, fb: &mut dyn Framebuffer, layout_label: &'static str) {
+    fn render(&mut self, fb: &mut dyn Framebuffer, clock_label: &str, layout_label: &'static str) {
         let calc_tree = self.calc.ui_tree();
         let hud = self.editor.hud();
         let note_tree = ModeHudUi::new(TextViewportUi::new(&self.editor, 16), hud).ui_tree();
@@ -468,7 +563,7 @@ impl X86DesktopState {
         let strings = DesktopStrings::for_language(self.language);
         let chrome = Chrome::basic(
             self.nav_focus,
-            StatusTelemetry::new("1015PX", layout_label, false, 100),
+            StatusTelemetry::new(clock_label, layout_label, false, 100),
         )
         .with_strings(strings);
 
@@ -492,8 +587,12 @@ impl X86DesktopState {
 }
 
 /// Runs the live interactive desktop loop over `fb_info` + `pixels` using PS/2 keyboard &
-/// Elantech touchpad input (both IRQ 1/12 ISR ring and direct i8042 polling).
-pub fn run_interactive_desktop(fb_info: UefiFramebuffer, pixels: &mut [u32]) -> ! {
+/// Elantech touchpad input, live CMOS RTC wall-clock updates, and ACPI `FACP` power controls.
+pub fn run_interactive_desktop(
+    fb_info: UefiFramebuffer,
+    pixels: &mut [u32],
+    fadt: Option<FadtPowerDescriptor>,
+) -> ! {
     let Ok(mut base) = GopFramebuffer::new(fb_info, pixels) else {
         crate::CpuHalt::new().forever()
     };
@@ -516,10 +615,11 @@ pub fn run_interactive_desktop(fb_info: UefiFramebuffer, pixels: &mut [u32]) -> 
     let _ = ps2.initialize();
 
     let mut state = X86DesktopState::new();
+    let mut rtc_clock = LiveRtcClock::new();
     let (cx, cy) = ps2.cursor();
     let mut cursor = CursorOverlay::new(cx, cy);
 
-    state.render(fb, ps2.layout().label());
+    state.render(fb, rtc_clock.as_str(), ps2.layout().label());
     cursor.paint_at(fb, cx, cy);
 
     loop {
@@ -536,7 +636,13 @@ pub fn run_interactive_desktop(fb_info: UefiFramebuffer, pixels: &mut [u32]) -> 
             if let Some(ev) = ps2.feed_packet(packet) {
                 match ev {
                     Ps2Event::Input(input) => {
-                        if state.handle_event(input, fb_info.width(), fb_info.height(), &mut ps2) {
+                        if state.handle_event(
+                            input,
+                            fb_info.width(),
+                            fb_info.height(),
+                            &mut ps2,
+                            fadt,
+                        ) {
                             frame_dirty = true;
                         }
                         cursor_moved = true;
@@ -552,7 +658,8 @@ pub fn run_interactive_desktop(fb_info: UefiFramebuffer, pixels: &mut [u32]) -> 
         while let Ok(Some(ev)) = ps2.poll_next() {
             match ev {
                 Ps2Event::Input(input) => {
-                    if state.handle_event(input, fb_info.width(), fb_info.height(), &mut ps2) {
+                    if state.handle_event(input, fb_info.width(), fb_info.height(), &mut ps2, fadt)
+                    {
                         frame_dirty = true;
                     }
                     cursor_moved = true;
@@ -563,16 +670,20 @@ pub fn run_interactive_desktop(fb_info: UefiFramebuffer, pixels: &mut [u32]) -> 
             }
         }
 
+        // 3. Refresh CMOS RTC wall-clock once per second; repaint only when `HH:MM` changes.
+        if rtc_clock.poll_if_due(trap::timer_ticks()) {
+            frame_dirty = true;
+        }
+
         let (nx, ny) = ps2.cursor();
         if frame_dirty {
             cursor.restore(fb);
-            state.render(fb, ps2.layout().label());
+            state.render(fb, rtc_clock.as_str(), ps2.layout().label());
             cursor.paint_at(fb, nx, ny);
         } else if cursor_moved {
             cursor.paint_at(fb, nx, ny);
         } else {
             let _ = trap::take_pending_irq_mask();
-            let _ = trap::timer_ticks();
             // SAFETY: Ring-0 low-power sleep until next APIC timer / PS/2 IRQ wakes the CPU.
             unsafe {
                 asm!("sti", "hlt", options(nomem, nostack));

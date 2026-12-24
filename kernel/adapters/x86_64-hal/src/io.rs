@@ -28,13 +28,22 @@ impl fmt::Display for BusFault {
     }
 }
 
-/// x86_64 I/O port bus contract (`inb`/`outb`/`inl`/`outl`, strictly 4 methods).
+/// x86_64 I/O port bus contract (`inb`/`outb`/`outw`/`inl`/`outl`, strictly 5 methods).
 pub trait PortBus {
     /// Reads one byte from I/O `port`.
     fn read_u8(&mut self, port: u16) -> Result<u8, BusFault>;
 
     /// Writes one byte to I/O `port`.
     fn write_u8(&mut self, port: u16, value: u8) -> Result<(), BusFault>;
+
+    /// Writes a 16-bit word to I/O `port` (`outw`, e.g. ACPI `PM1a_CNT`).
+    fn write_u16(&mut self, port: u16, value: u16) -> Result<(), BusFault> {
+        self.write_u8(port, value as u8)?;
+        self.write_u8(
+            port.checked_add(1).ok_or(BusFault::OutOfRange)?,
+            (value >> 8) as u8,
+        )
+    }
 
     /// Reads a 32-bit word from I/O `port`.
     fn read_u32(&mut self, port: u16) -> Result<u32, BusFault>;
@@ -50,6 +59,10 @@ impl<P: PortBus + ?Sized> PortBus for &mut P {
 
     fn write_u8(&mut self, port: u16, value: u8) -> Result<(), BusFault> {
         (**self).write_u8(port, value)
+    }
+
+    fn write_u16(&mut self, port: u16, value: u16) -> Result<(), BusFault> {
+        (**self).write_u16(port, value)
     }
 
     fn read_u32(&mut self, port: u16) -> Result<u32, BusFault> {
@@ -154,6 +167,11 @@ impl<const SLOTS: usize> PortBus for FakePortBus<SLOTS> {
         Ok(())
     }
 
+    fn write_u16(&mut self, port: u16, value: u16) -> Result<(), BusFault> {
+        self.preload(port, u32::from(value));
+        Ok(())
+    }
+
     fn read_u32(&mut self, port: u16) -> Result<u32, BusFault> {
         Ok(self.find(port).unwrap_or(0))
     }
@@ -199,6 +217,11 @@ impl<B: PortBus> PortBus for BoundedPortBus<B> {
     fn write_u8(&mut self, port: u16, value: u8) -> Result<(), BusFault> {
         self.check_port(port, 1)?;
         self.origin.write_u8(port, value)
+    }
+
+    fn write_u16(&mut self, port: u16, value: u16) -> Result<(), BusFault> {
+        self.check_port(port, 2)?;
+        self.origin.write_u16(port, value)
     }
 
     fn read_u32(&mut self, port: u16) -> Result<u32, BusFault> {
@@ -258,6 +281,12 @@ impl<B: PortBus> PortBus for CountedPortBus<B> {
 
     fn write_u8(&mut self, port: u16, value: u8) -> Result<(), BusFault> {
         self.origin.write_u8(port, value)?;
+        self.writes = self.writes.saturating_add(1);
+        Ok(())
+    }
+
+    fn write_u16(&mut self, port: u16, value: u16) -> Result<(), BusFault> {
+        self.origin.write_u16(port, value)?;
         self.writes = self.writes.saturating_add(1);
         Ok(())
     }

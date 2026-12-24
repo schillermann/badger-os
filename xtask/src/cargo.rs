@@ -429,7 +429,57 @@ impl Task for ClippyAudit<'_> {
                 "warnings",
             ],
         );
-        TaskPipeline::new(&[&host, &aarch64_desktop, &aarch64_headless, &riscv64]).perform()
+        let x86_64_desktop = StaticProcess::new(
+            self.workspace,
+            "cargo",
+            &[
+                "clippy",
+                "--package",
+                "boot-limine-x86_64",
+                "--no-default-features",
+                "--features",
+                "profile-desktop",
+                "--package",
+                "badger-ahci",
+                "--package",
+                "badger-ps2",
+                "--package",
+                "badger-app-ipc-client",
+                "--package",
+                "badger-app-ipc-server",
+                "--target",
+                "x86_64-unknown-none",
+                "--",
+                "-D",
+                "warnings",
+            ],
+        );
+        let x86_64_headless = StaticProcess::new(
+            self.workspace,
+            "cargo",
+            &[
+                "clippy",
+                "--package",
+                "boot-limine-x86_64",
+                "--no-default-features",
+                "--features",
+                "profile-headless",
+                "--target",
+                "x86_64-unknown-none",
+                "--",
+                "-D",
+                "warnings",
+            ],
+        );
+        TaskPipeline::new(&[
+            &host,
+            &aarch64_desktop,
+            &aarch64_headless,
+            &riscv64,
+            &x86_64_desktop,
+            &x86_64_headless,
+        ])
+        .perform()
     }
 }
 
@@ -1277,7 +1327,26 @@ impl Task for WorkspaceCheck<'_> {
                 "riscv64gc-unknown-none-elf",
             ],
         );
-        TaskPipeline::new(&[&host, &aarch64, &riscv64]).perform()
+        let x86_64 = StaticProcess::new(
+            self.workspace,
+            "cargo",
+            &[
+                "check",
+                "--package",
+                "boot-limine-x86_64",
+                "--package",
+                "badger-ahci",
+                "--package",
+                "badger-ps2",
+                "--package",
+                "badger-app-ipc-client",
+                "--package",
+                "badger-app-ipc-server",
+                "--target",
+                "x86_64-unknown-none",
+            ],
+        );
+        TaskPipeline::new(&[&host, &aarch64, &riscv64, &x86_64]).perform()
     }
 }
 
