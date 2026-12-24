@@ -5,7 +5,18 @@ edition = "2021"
 description = "Pure no_std, forbid(unsafe_code) i8042 PS/2 keyboard (AT Set-1, EN/DE, zero CapsLock) and 3-byte PS/2 mouse/Elantech touchpad driver for Badger OS"
 license = "MIT"
 
+[features]
+default = []
+el0-bin = []
+
 [dependencies]
 badger-abi = { path = "../../abi" }
 badger-compositor = { path = "../../services/compositor" }
 badger-x86_64 = { path = "../../kernel/adapters/x86_64-hal", default-features = false }
+
+[[bin]]
+name = "badger-ps2-el0"
+path = "src/bin/el0.rs"
+required-features = ["el0-bin"]
+test = false
+bench = false

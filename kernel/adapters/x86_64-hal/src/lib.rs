@@ -20,6 +20,7 @@ pub mod limine;
 pub mod mmu;
 pub mod platform;
 pub mod pte;
+pub mod ring3;
 #[cfg(feature = "gop")]
 pub mod screen_console;
 pub mod serial;
@@ -76,6 +77,13 @@ pub use pte::{
     Cr3TlbAction, Cr3Value, PrivilegeRing, X86Pte, X86Va, CR3_NO_FLUSH, ENTRIES_PER_TABLE,
     KERNEL_HIGHER_HALF_OFFSET, MAX_PCID, PAGE_BYTES, PTE_ACCESSED, PTE_DIRTY, PTE_GLOBAL,
     PTE_NO_EXECUTE, PTE_PCD, PTE_PRESENT, PTE_PWT, PTE_USER, PTE_WRITABLE, X86_USER_VA_LIMIT,
+};
+pub use ring3::{
+    is_safe_sysret_rip, ring3_selectors_match_star, GdtTable, GdtrDescriptor, SyscallCpuState,
+    SyscallMsrConfig, TaskStateSegment, EFER_NXE, EFER_SCE, GDT_SLOTS, KERNEL_DS_SELECTOR,
+    MSR_IA32_EFER, MSR_IA32_FMASK, MSR_IA32_GS_BASE, MSR_IA32_KERNEL_GS_BASE, MSR_IA32_LSTAR,
+    MSR_IA32_STAR, RFLAGS_AC, RFLAGS_DF, RFLAGS_IF, RFLAGS_IOPL_MASK, RFLAGS_RESERVED_ONE,
+    RFLAGS_TF, SYSCALL_FMASK_DEFAULT, TSS_SELECTOR, TSS_SIZE_BYTES,
 };
 #[cfg(feature = "gop")]
 pub use screen_console::{FramebufferConsole, ScreenPalette};

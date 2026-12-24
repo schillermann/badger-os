@@ -107,6 +107,7 @@ dependencies = [
 name = "badger-calc"
 version = "0.1.0"
 dependencies = [
+ "badger-abi",
  "badger-compositor",
  "badger-intent",
 ]
@@ -251,6 +252,7 @@ version = "0.1.0"
 name = "badger-text"
 version = "0.1.0"
 dependencies = [
+ "badger-abi",
  "badger-compositor",
  "badger-storage",
 ]
@@ -318,5 +320,6 @@ dependencies = [
 name = "xtask"
 version = "0.1.0"
 dependencies = [
+ "badger-core",
  "badger-x86_64",
 ]

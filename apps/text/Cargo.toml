@@ -5,6 +5,18 @@ edition = "2021"
 description = "Dual-mode (Write/Navigate), selection-first, semantic-zoom UTF-8 plain-text editor for Badger OS in Elegant Objects style"
 license = "MIT"
 
+[features]
+default = []
+el0-bin = ["dep:badger-abi"]
+
 [dependencies]
+badger-abi = { path = "../../abi", optional = true }
 badger-compositor = { path = "../../services/compositor" }
 badger-storage = { path = "../../services/storage" }
+
+[[bin]]
+name = "badger-text-el0"
+path = "src/bin/el0.rs"
+required-features = ["el0-bin"]
+test = false
+bench = false

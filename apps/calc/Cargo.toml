@@ -5,6 +5,18 @@ edition = "2021"
 description = "Mode-free, exact-decimal, declarative-UI calculator app for Badger OS in Elegant Objects style"
 license = "MIT"
 
+[features]
+default = []
+el0-bin = ["dep:badger-abi"]
+
 [dependencies]
+badger-abi = { path = "../../abi", optional = true }
 badger-compositor = { path = "../../services/compositor" }
 badger-intent = { path = "../../services/intent" }
+
+[[bin]]
+name = "badger-calc-el0"
+path = "src/bin/el0.rs"
+required-features = ["el0-bin"]
+test = false
+bench = false

@@ -6,6 +6,7 @@ fn main() {
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let script_name = match target_arch.as_str() {
         "riscv64" => "../../targets/user-riscv64.ld",
+        "x86_64" => "../../targets/user-x86_64.ld",
         _ => "../../targets/user-aarch64.ld",
     };
     let linker_script = manifest_dir.join(script_name);

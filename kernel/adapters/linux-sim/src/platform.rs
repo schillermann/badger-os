@@ -5274,4 +5274,326 @@ mod tests {
         let after = gop.snapshot_hash();
         assert_ne!(before, after);
     }
+
+    #[test]
+    fn x86_64_ring3_elf64_ipc_move_freeze_and_page_fault_isolation() {
+        use badger_core::{
+            AccessAttempt, CapTransfer, Capability, ChannelCap, ChannelRights, CoreReaction,
+            ElfFault, ElfImage, ElfMachine, EndpointId, FakeProcessSpace, FaultKind, IpcReaction,
+            IpcVerb, PageFaultRecord, PageMapping, ProcessCapOp, ProcessCapOutcome,
+            ProcessMemoryOutcome, Reaction, RendezvousEndpointBank, SafeEndpointBank,
+            SyscallPayload,
+        };
+        use badger_x86_64::{
+            ring3_selectors_match_star, CanonicalContextBank, GdtTable, PcidMode, SyscallMsrConfig,
+            TaskStateSegment, X86ContextBank, X86Mmu, X86PageTable, X86SyscallAbi, X86TrapFrame,
+            X86TrapVector, EFER_NXE, EFER_SCE, PTE_NO_EXECUTE, PTE_USER, PTE_WRITABLE,
+        };
+
+        fn build_x86_64_elf(text_flags: u32) -> Vec<u8> {
+            let mut img = vec![0u8; 0x3000];
+            // ELF64 little-endian ET_EXEC EM_X86_64 (62) header
+            img[0..4].copy_from_slice(b"\x7fELF");
+            img[4] = 2; // ELFCLASS64
+            img[5] = 1; // ELFDATA2LSB
+            img[6] = 1; // EV_CURRENT
+            img[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+            img[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+            img[20..24].copy_from_slice(&1u32.to_le_bytes());
+            img[24..32].copy_from_slice(&0x0040_0000u64.to_le_bytes()); // e_entry
+            img[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+            img[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+            img[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+            img[56..58].copy_from_slice(&3u16.to_le_bytes()); // e_phnum
+
+            let write_phdr = |buf: &mut [u8], idx: usize, flags: u32, off: u64, va: u64| {
+                let p = 64 + idx * 56;
+                buf[p..p + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+                buf[p + 4..p + 8].copy_from_slice(&flags.to_le_bytes());
+                buf[p + 8..p + 16].copy_from_slice(&off.to_le_bytes());
+                buf[p + 16..p + 24].copy_from_slice(&va.to_le_bytes());
+                buf[p + 24..p + 32].copy_from_slice(&va.to_le_bytes());
+                buf[p + 32..p + 40].copy_from_slice(&0x100u64.to_le_bytes());
+                buf[p + 40..p + 48].copy_from_slice(&0x100u64.to_le_bytes());
+                buf[p + 48..p + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+            };
+            write_phdr(&mut img, 0, text_flags, 0x1000, 0x0040_0000); // .text
+            write_phdr(&mut img, 1, 4, 0x2000, 0x0040_1000); // .rodata (R--)
+            write_phdr(&mut img, 2, 6, 0x2100, 0x0040_2000); // .data   (RW-)
+            img
+        }
+
+        // 1. Verify W^X rejection on W+X ELF64 and clean acceptance of strict x86_64 ELF64.
+        let wx_bad = build_x86_64_elf(7); // PF_R | PF_W | PF_X
+        assert_eq!(
+            ElfImage::parse(&wx_bad, ElfMachine::X86_64).err(),
+            Some(ElfFault::WriteExecuteViolation)
+        );
+        let valid_elf = build_x86_64_elf(5); // PF_R | PF_X
+        let parsed = ElfImage::parse(&valid_elf, ElfMachine::X86_64).unwrap();
+        assert_eq!(parsed.entry_point(), 0x0040_0000);
+        assert_eq!(parsed.total_pages(), 3);
+
+        // 2. Verify GDT + TSS.RSP0 + syscall/sysret MSR invariants match X86TrapFrame selectors.
+        let tss = TaskStateSegment::new(0xFFFF_FFFF_8020_0000);
+        let gdt = GdtTable::for_tss_address(0xFFFF_FFFF_8010_0000);
+        let msrs = SyscallMsrConfig::new(0xFFFF_FFFF_8000_4000).unwrap();
+        assert_eq!(tss.iomap_base(), 104);
+        assert_eq!(gdt.tss_base(), 0xFFFF_FFFF_8010_0000);
+        assert!(ring3_selectors_match_star(msrs));
+        assert_eq!(msrs.efer_bits(), EFER_SCE | EFER_NXE);
+
+        // 3. Map ELF64 segments into real 4-level X86Mmu (PCID disabled, Atom N570) and verify
+        //    strict hardware W^X (NX on .rodata/.data, RO on .text/.rodata, User bit on all).
+        let mut pool = [X86PageTable::empty(); 16];
+        let mut mmu = X86Mmu::<badger_x86_64::FakeTlbFence, 8>::with_pcid(
+            badger_x86_64::FakeTlbFence::new(),
+            0x0010_0000,
+            PcidMode::Disabled,
+            &mut pool,
+        );
+        let dom1 = DomainId::new(1);
+        let dom2 = DomainId::new(2);
+        let mut next_frame = 0x2000_0000u64;
+        for dom in [dom1, dom2] {
+            for seg in parsed.segments() {
+                for page in seg.pages() {
+                    let frame = FrameAddress::from_aligned(next_frame).unwrap();
+                    next_frame += 4096;
+                    mmu.map(PageMapping::new(dom, page.vpage(), frame, seg.access()))
+                        .unwrap();
+                }
+            }
+        }
+        let text_pte = mmu
+            .lookup(dom1, VirtualPage::from_aligned(0x0040_0000).unwrap())
+            .unwrap();
+        let ro_pte = mmu
+            .lookup(dom1, VirtualPage::from_aligned(0x0040_1000).unwrap())
+            .unwrap();
+        let rw_pte = mmu
+            .lookup(dom1, VirtualPage::from_aligned(0x0040_2000).unwrap())
+            .unwrap();
+        assert_ne!(text_pte.raw() & PTE_USER, 0);
+        assert_eq!(text_pte.raw() & PTE_WRITABLE, 0);
+        assert_eq!(text_pte.raw() & PTE_NO_EXECUTE, 0);
+        assert_eq!(ro_pte.raw() & PTE_WRITABLE, 0);
+        assert_ne!(ro_pte.raw() & PTE_NO_EXECUTE, 0);
+        assert_ne!(rw_pte.raw() & PTE_WRITABLE, 0);
+        assert_ne!(rw_pte.raw() & PTE_NO_EXECUTE, 0);
+
+        // 4. Boot two isolated Ring-3 domains over LinuxSimPlatform + badger-core IpcReaction
+        //    and drive 8-register X86SyscallAbi RPC + zero-copy Move + zero-copy Freeze.
+        let mut sim = LinuxSimPlatform::new();
+        let mut contexts = CanonicalContextBank::new(X86ContextBank::<16>::new());
+        let ten_ms = TimerQuantum::from_millis(10).unwrap();
+        let fifty_ms = TimerQuantum::from_millis(50).unwrap();
+        let quota = ProcessQuota::new(
+            ten_ms,
+            CpuQuota::unbounded(fifty_ms),
+            RamQuota::from_pages(8).unwrap(),
+        )
+        .unwrap();
+        let span = FrameSpan::new(FrameAddress::from_aligned(0x7100_0000).unwrap(), 16);
+        let processes = SafeProcessSpace::new(16, 4, FakeProcessSpace::<4, 8, 16>::new(span));
+        let endpoints = SafeEndpointBank::new(8, 4, RendezvousEndpointBank::<4, 4>::new());
+        let mut ipc = IpcReaction::new(processes, endpoints, CoreReaction::new());
+        let ep = EndpointId::new(1);
+        let epoch = ipc.open_endpoint(ep).unwrap();
+
+        for (dom, arg) in [(dom1, 1u64), (dom2, 2u64)] {
+            let boot = TaskBootstrap::new(dom, parsed.entry_point(), 0x0080_0000, arg).unwrap();
+            contexts.spawn(boot).unwrap();
+            ipc.spawn(
+                ProcessBlueprint::new(
+                    SandboxProfile::APPLICATION,
+                    8,
+                    ProcessSpec::new(boot, quota),
+                ),
+                &mut sim,
+            )
+            .unwrap();
+        }
+        let ProcessCapOutcome::Granted(ch1) = ipc
+            .apply_capability(
+                ProcessCapOp::Grant {
+                    domain: dom1,
+                    cap: Capability::Channel(ChannelCap::with_epoch(
+                        ep,
+                        ChannelRights::Bidirectional,
+                        epoch,
+                    )),
+                },
+                &mut sim,
+            )
+            .unwrap()
+        else {
+            panic!("expected Granted ch1");
+        };
+        let ProcessCapOutcome::Granted(ch2) = ipc
+            .apply_capability(
+                ProcessCapOp::Grant {
+                    domain: dom2,
+                    cap: Capability::Channel(ChannelCap::with_epoch(
+                        ep,
+                        ChannelRights::Bidirectional,
+                        epoch,
+                    )),
+                },
+                &mut sim,
+            )
+            .unwrap()
+        else {
+            panic!("expected Granted ch2");
+        };
+
+        let move_va = VirtualPage::from_aligned(0x0090_0000).unwrap();
+        let freeze_va = VirtualPage::from_aligned(0x0090_1000).unwrap();
+        let ProcessMemoryOutcome::Allocated(move_page) = ipc
+            .apply_memory(
+                dom1,
+                ProcessMemoryOp::AllocateAndMap {
+                    vpage: move_va,
+                    access: PageAccess::ReadWrite,
+                },
+                &mut sim,
+            )
+            .unwrap()
+        else {
+            panic!("expected Allocated move_page");
+        };
+        let ProcessMemoryOutcome::Allocated(freeze_page) = ipc
+            .apply_memory(
+                dom1,
+                ProcessMemoryOp::AllocateAndMap {
+                    vpage: freeze_va,
+                    access: PageAccess::ReadWrite,
+                },
+                &mut sim,
+            )
+            .unwrap()
+        else {
+            panic!("expected Allocated freeze_page");
+        };
+
+        // Round-trip 6-word + 2-meta IPC through X86TrapFrame / X86SyscallAbi (zero memory copy).
+        let mut call_frame = *contexts.inner().frame(dom1).unwrap();
+        X86SyscallAbi::from_payload(SyscallPayload::ipc_request(
+            IpcVerb::Call,
+            ch1,
+            [0x100, 11, 22, 33, 44, 55],
+            CapTransfer::Move(move_page.slot()),
+        ))
+        .write_into(&mut call_frame);
+        let call_event = X86TrapVector::Syscall.to_kernel_event(&call_frame);
+
+        let mut recv_frame = *contexts.inner().frame(dom2).unwrap();
+        X86SyscallAbi::from_payload(SyscallPayload::ipc_request(
+            IpcVerb::Receive,
+            ch2,
+            [0; 6],
+            CapTransfer::None,
+        ))
+        .write_into(&mut recv_frame);
+        let recv_event = X86TrapVector::Syscall.to_kernel_event(&recv_frame);
+
+        sim.enqueue_domain_trap(dom1, call_event);
+        sim.enqueue_domain_trap(dom2, recv_event);
+
+        // dom1 Calls + Moves `move_page` -> blocks and switches to dom2; dom2 Receives.
+        let ev1 = sim.next_event();
+        ipc.react(ev1, &mut sim);
+        assert_eq!(sim.active_domain(), dom2);
+        let ev2 = sim.next_event();
+        ipc.react(ev2, &mut sim);
+        assert!(
+            sim.mapping_at(dom1, move_va).is_none(),
+            "zero-copy Move unmapped sender's Exclusive page"
+        );
+
+        // dom2 Replies back so dom1 resumes cleanly, then dom1 sends Freeze(freeze_page).
+        let mut reply_frame = X86TrapFrame::user_initial(0x40_0020, 0x80_0000);
+        X86SyscallAbi::from_payload(SyscallPayload::ipc_request(
+            IpcVerb::Reply,
+            ch2,
+            [0x101, 165, 39, 5, 0, 0],
+            CapTransfer::None,
+        ))
+        .write_into(&mut reply_frame);
+        sim.enqueue_domain_trap(dom2, X86TrapVector::Syscall.to_kernel_event(&reply_frame));
+        let ev3 = sim.next_event();
+        ipc.react(ev3, &mut sim);
+
+        let mut freeze_frame = X86TrapFrame::user_initial(0x40_0040, 0x80_0000);
+        X86SyscallAbi::from_payload(SyscallPayload::ipc_request(
+            IpcVerb::Send,
+            ch1,
+            [0x200, 4096, 0, 0, 0, 0],
+            CapTransfer::Freeze(freeze_page.slot()),
+        ))
+        .write_into(&mut freeze_frame);
+        sim.enqueue_domain_trap(dom1, X86TrapVector::Syscall.to_kernel_event(&freeze_frame));
+        sim.enqueue_domain_trap(dom2, recv_event);
+        let ev4 = sim.next_event();
+        ipc.react(ev4, &mut sim);
+        let ev5 = sim.next_event();
+        ipc.react(ev5, &mut sim);
+        assert_eq!(
+            sim.mapping_at(dom1, freeze_va).map(|(_, acc)| acc),
+            Some(PageAccess::ReadOnly),
+            "zero-copy Freeze downgraded sender's page to immutable ReadOnly"
+        );
+
+        // 5. Verify hardware #PF decoding for both W^X NX fetch and Frozen write violations,
+        //    and prove Fault isolation terminates ONLY dom1 while healthy dom2 survives.
+        let nx_pf = X86TrapVector::decode(14, (1 << 4) | (1 << 2) | 1, 0x0040_2000)
+            .to_kernel_event(&call_frame);
+        assert_eq!(
+            nx_pf,
+            KernelEvent::PageFault(PageFaultRecord::new(
+                0x0040_2000,
+                AccessAttempt::InstructionFetch,
+                FaultKind::PermissionDenied,
+            ))
+        );
+
+        let frozen_write_pf = X86TrapVector::decode(14, (1 << 2) | (1 << 1) | 1, freeze_va.raw())
+            .to_kernel_event(&call_frame);
+        assert_eq!(
+            frozen_write_pf,
+            KernelEvent::PageFault(PageFaultRecord::new(
+                freeze_va.raw(),
+                AccessAttempt::Write,
+                FaultKind::PermissionDenied,
+            ))
+        );
+
+        // Deliver dom1's Frozen-page write #PF to badger-core -> dom1 is terminated & cleaned up,
+        // while dom2 remains active and healthy!
+        ipc.apply_memory(
+            dom2,
+            ProcessMemoryOp::AllocateAndMap {
+                vpage: VirtualPage::from_aligned(0x0091_0000).unwrap(),
+                access: PageAccess::ReadWrite,
+            },
+            &mut sim,
+        )
+        .unwrap();
+        sim.enqueue_domain_trap(dom1, frozen_write_pf);
+        // Ensure dom1 is active when its #PF fires
+        sim.apply(KernelIntent::ActivateDomain(dom1)).unwrap();
+        let fault_ev = sim.next_event();
+        ipc.react(fault_ev, &mut sim);
+
+        assert!(
+            sim.mapping_at(dom1, freeze_va).is_none(),
+            "faulting Ring-3 domain dom1 had all mappings purged on #PF isolation"
+        );
+        assert!(
+            sim.mapping_at(dom2, VirtualPage::from_aligned(0x0091_0000).unwrap())
+                .is_some(),
+            "healthy peer domain dom2 remained completely isolated and unaffected"
+        );
+        assert_eq!(sim.active_domain(), dom2);
+    }
 }

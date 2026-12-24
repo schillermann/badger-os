@@ -6,10 +6,12 @@
 
 use core::arch::{asm, global_asm};
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+use badger_core::{EventSource, KernelEvent};
 use badger_x86_64::{
-    IdtEntry, IdtTable, APIC_TIMER_IRQ_LINE, IDT_INTERRUPT_GATE, IRQ_VECTOR_BASE, LAPIC_REG_EOI,
+    IdtEntry, IdtTable, PageFaultCode, RingTrapQueue, X86TrapFrame, X86TrapVector,
+    APIC_TIMER_IRQ_LINE, IDT_INTERRUPT_GATE, IRQ_VECTOR_BASE, LAPIC_REG_EOI,
 };
 
 /// Exception vectors installed in the live IDT.
@@ -93,6 +95,76 @@ impl Ps2IrqRing {
 
 static PS2_IRQ_RING: Ps2IrqRing = Ps2IrqRing::new();
 
+/// Interrupt-safe kernel trap queue delivering Ring-3 `KernelEvent::Syscall` and
+/// `KernelEvent::PageFault` events directly to `badger-core::Microkernel`.
+struct LiveTrapQueue {
+    lock: AtomicBool,
+    queue: UnsafeCell<RingTrapQueue<32>>,
+}
+
+// SAFETY: Access to `queue` is serialized by `lock` (compare_exchange spin) with interrupts masked.
+unsafe impl Sync for LiveTrapQueue {}
+
+impl LiveTrapQueue {
+    const fn new() -> Self {
+        Self {
+            lock: AtomicBool::new(false),
+            queue: UnsafeCell::new(RingTrapQueue::<32>::new()),
+        }
+    }
+
+    fn with_locked<R>(&self, f: impl FnOnce(&mut RingTrapQueue<32>) -> R) -> R {
+        while self
+            .lock
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        // SAFETY: Mutual exclusion is held via `self.lock`.
+        let result = f(unsafe { &mut *self.queue.get() });
+        self.lock.store(false, Ordering::Release);
+        result
+    }
+}
+
+static LIVE_TRAP_QUEUE: LiveTrapQueue = LiveTrapQueue::new();
+
+/// Optional Ring-3 fault continuation hook invoked after delivering `KernelEvent::PageFault`
+/// to `badger-core` so a live scheduler can pivot to a healthy domain instead of halting.
+pub type Ring3FaultHook = fn(&mut LiveTrapFrame, KernelEvent) -> bool;
+
+static RING3_FAULT_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Enqueues a normalized [`KernelEvent`] (`Syscall`, `PageFault`, etc.) for `badger-core`.
+pub(crate) fn enqueue_kernel_event(event: KernelEvent) -> bool {
+    LIVE_TRAP_QUEUE.with_locked(|queue| queue.push(event))
+}
+
+/// Registers a Ring-3 fault recovery hook invoked on user-mode `#PF`/`#UD`/`#GP`/`#DE` traps.
+#[allow(dead_code)]
+pub fn register_ring3_fault_hook(hook: Ring3FaultHook) {
+    RING3_FAULT_HOOK.store(hook as usize, Ordering::Release);
+}
+
+/// Hardware [`EventSource`] draining live Ring-3 `syscall` and `#PF` traps into `X86_64Platform`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LiveTrapEventSource;
+
+impl LiveTrapEventSource {
+    /// Primary code-free constructor.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl EventSource for LiveTrapEventSource {
+    fn poll_event(&mut self) -> Option<KernelEvent> {
+        LIVE_TRAP_QUEUE.with_locked(EventSource::poll_event)
+    }
+}
+
 /// Register snapshot pushed on the stack by `badger_x86_trap_common`.
 #[repr(C)]
 pub struct LiveTrapFrame {
@@ -116,6 +188,37 @@ pub struct LiveTrapFrame {
     pub rip: u64,
     pub cs: u64,
     pub rflags: u64,
+    pub rsp: u64,
+    pub ss: u64,
+}
+
+impl LiveTrapFrame {
+    const fn is_ring3(&self) -> bool {
+        (self.cs & 3) == 3
+    }
+
+    const fn to_x86_trap_frame(&self) -> X86TrapFrame {
+        X86TrapFrame {
+            rax: self.rax,
+            rdi: self.rdi,
+            rsi: self.rsi,
+            rdx: self.rdx,
+            r8: self.r8,
+            r9: self.r9,
+            r10: self.r10,
+            r12: self.r12,
+            rbx: self.rbx,
+            rbp: self.rbp,
+            r13: self.r13,
+            r14: self.r14,
+            r15: self.r15,
+            rip: self.rip,
+            cs: self.cs,
+            rflags: self.rflags,
+            rsp: self.rsp,
+            ss: self.ss,
+        }
+    }
 }
 
 global_asm!(
@@ -186,11 +289,19 @@ global_asm!(
     "    push r13",
     "    push r14",
     "    push r15",
+    "    test qword ptr [rsp + 0x90], 3",
+    "    jz 1f",
+    "    swapgs",
+    "1:",
     "    mov rdi, rsp",
     "    mov rbp, rsp",
     "    and rsp, -16",
     "    call badger_x86_trap_dispatch",
     "    mov rsp, rbp",
+    "    test qword ptr [rsp + 0x90], 3",
+    "    jz 2f",
+    "    swapgs",
+    "2:",
     "    pop r15",
     "    pop r14",
     "    pop r13",
@@ -300,12 +411,12 @@ fn send_lapic_eoi() {
 
 /// Rust interrupt & exception dispatcher invoked by `badger_x86_trap_common`.
 #[no_mangle]
-pub extern "sysv64" fn badger_x86_trap_dispatch(frame_ptr: *const LiveTrapFrame) {
+pub extern "sysv64" fn badger_x86_trap_dispatch(frame_ptr: *mut LiveTrapFrame) {
     if frame_ptr.is_null() {
         return;
     }
     // SAFETY: `badger_x86_trap_common` pushed a complete `LiveTrapFrame` at `frame_ptr`.
-    let frame = unsafe { &*frame_ptr };
+    let frame = unsafe { &mut *frame_ptr };
     let vector = frame.vector as u8;
 
     if vector >= IRQ_VECTOR_BASE {
@@ -327,6 +438,29 @@ pub extern "sysv64" fn badger_x86_trap_dispatch(frame_ptr: *const LiveTrapFrame)
     } else {
         0
     };
+
+    // Ring-3 exceptions (`#PF` with `U=1` or `CS.RPL=3`) translate directly into
+    // `KernelEvent::PageFault` (preserving CR2 + access/permission error code) for `badger-core`
+    // so only the offending user domain is isolated rather than panicking the kernel.
+    let from_ring3 = frame.is_ring3()
+        || (vector == VEC_PAGE_FAULT && PageFaultCode::new(frame.error_code).is_user());
+    if from_ring3 {
+        let x86_frame = frame.to_x86_trap_frame();
+        let event =
+            X86TrapVector::decode(vector, frame.error_code, cr2).to_kernel_event(&x86_frame);
+        let _ = enqueue_kernel_event(event);
+
+        let raw_hook = RING3_FAULT_HOOK.load(Ordering::Acquire);
+        if raw_hook != 0 {
+            // SAFETY: `RING3_FAULT_HOOK` is written exclusively with valid `Ring3FaultHook`
+            // function pointers via `register_ring3_fault_hook`.
+            let hook: Ring3FaultHook = unsafe { core::mem::transmute(raw_hook) };
+            if hook(frame, event) {
+                return;
+            }
+        }
+    }
+
     crate::report_exception(vector, frame.error_code, frame.rip, cr2);
 }
 

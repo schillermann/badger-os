@@ -7,7 +7,7 @@ use crate::cargo::{
     ArtifactProfile, DebugProfile, EeepcUsbImageTask, HostSuite, KernelCompilation, LinuxDesktop,
     LinuxShell, LinuxSimulation, QualityGate, ReleaseProfile, RiscvKernelCompilation,
     UefiEspImageTask, VirtualBoxImageTask, WatchedBuild, WatchedLimineBuild, WatchedRiscvBuild,
-    WatchedUefiStubBuild, WatchedX86Build, WorkspaceCheck,
+    WatchedUefiStubBuild, WatchedUserX86Build, WatchedX86Build, WorkspaceCheck,
 };
 use crate::policy::WorkspacePolicyAudit;
 use crate::qemu::{
@@ -32,6 +32,7 @@ SUBCOMMANDS:
     build-uefi-stub-headless Compile `boot-uefi-x86_64` [profile-headless] PE32+ stub (`x86_64-unknown-uefi` -> `bootx64.efi`)
     build-limine-x86_64 Compile `boot-limine-x86_64` [profile-desktop] higher-half ELF64 (`x86_64-unknown-none`)
     build-limine-x86_64-headless Compile `boot-limine-x86_64` [profile-headless] higher-half ELF64 (`x86_64-unknown-none`)
+    build-user-x86_64 Compile & W^X-verify Ring-3 `x86_64` ELF64 apps (`ipc-client`, `ipc-server`, `calc`, `text`, `ps2`)
     eeepc-usb-image Build hybrid Legacy BIOS + UEFI Limine ISO (`target/badger-eeepc-1015px.iso`, `1024x600x32`)
     esp-image     Generate a verified UEFI FAT32 ESP disk image (`badger-uefi-esp.img`) for VirtualBox/QEMU x86_64
     vbox-image    Export a verified VirtualBox VDI 1.1 UEFI disk image (`badger-uefi-esp.vdi`)
@@ -174,6 +175,7 @@ impl<'a> CliTask<'a> {
             "build-limine-x86_64-headless" => {
                 WatchedLimineBuild::headless(self.workspace, profile).perform()
             }
+            "build-user-x86_64" => WatchedUserX86Build::new(self.workspace, profile).perform(),
             "eeepc-usb-image" => TimedTask::new(
                 "Asus Eee PC 1015PX hybrid Limine ISO",
                 AnnouncedTask::new(
@@ -394,6 +396,7 @@ mod tests {
         assert!(text.contains("build-uefi-stub"));
         assert!(text.contains("smoke-x86_64"));
         assert!(text.contains("build-limine-x86_64"));
+        assert!(text.contains("build-user-x86_64"));
         assert!(text.contains("eeepc-usb-image"));
         assert!(text.contains("run-limine-x86_64"));
         assert!(text.contains("smoke-limine-x86_64"));

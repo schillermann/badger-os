@@ -112,13 +112,13 @@ Mit **Limine** bootet dasselbe 64-bit-ELF direkt aus dem Legacy BIOS des 1015PX 
 
 Vollständige Aktivierung des Microkernel-Sicherheitsmodells (`R1`, `R2`, `R4`, `R5`) auf `x86_64` mit unverändertem [`badger-abi::X86_64Gate`](../../abi/src/gate.rs) (reine 64-bit-Register-IPC!).
 
-- [ ] **`syscall` / `sysret` MSR-Setup (`LSTAR`, `STAR`, `SFMASK`, `EFER.SCE`) & Ring-3-TSS (`RSP0`) in `adapter-x86_64`:**
-  - [ ] 64-bit-Register-IPC (6×64-bit Payload + 2×64-bit Meta) direkt an `badger-core::Microkernel` ohne Speicher-Kopie.
-  - [ ] `#PF`-Handler liefert `KernelEvent::PageFault` (mit `CR2` & Error-Code) an `badger-core`.
-- [ ] **User-Space-`ELF64`-Apps für `x86_64-unknown-none`:**
-  - [ ] `targets/user-x86_64.ld` anlegen (`W^X`-getrennte `RX`/`R`/`RW`-Segmente).
-  - [ ] `apps/ipc-client`, `apps/ipc-server`, `apps/calc`, `apps/text` und `drivers/ps2` als isolierte Ring-3-`ELF64`-Binaries bauen und über `badger_core::elf` (`ElfMachine::X86_64`) laden.
-- [ ] **Verifikation Phase 4 (QEMU + 1015PX):**
+- [x] **`syscall` / `sysret` MSR-Setup (`LSTAR`, `STAR`, `SFMASK`, `EFER.SCE`) & Ring-3-TSS (`RSP0`) in `adapter-x86_64`:**
+  - [x] 64-bit-Register-IPC (6×64-bit Payload + 2×64-bit Meta) direkt an `badger-core::Microkernel` ohne Speicher-Kopie.
+  - [x] `#PF`-Handler liefert `KernelEvent::PageFault` (mit `CR2` & Error-Code) an `badger-core`.
+- [x] **User-Space-`ELF64`-Apps für `x86_64-unknown-none`:**
+  - [x] `targets/user-x86_64.ld` anlegen (`W^X`-getrennte `RX`/`R`/`RW`-Segmente).
+  - [x] `apps/ipc-client`, `apps/ipc-server`, `apps/calc`, `apps/text` und `drivers/ps2` als isolierte Ring-3-`ELF64`-Binaries bauen und über `badger_core::elf` (`ElfMachine::X86_64`) laden (`cargo xtask build-user-x86_64 --release`).
+- [ ] **Verifikation Phase 4 (QEMU + 1015PX; deterministische Host-Verifikation in `adapter-linux-sim` grün):**
   - [ ] Zwei isolierte Ring-3-Prozesse tauschen erfolgreich Register-IPC + Zero-Copy `Move`/`Freeze`-Pages aus.
   - [ ] `W^X`- / `Frozen`-Verletzungen lösen zuverlässig `#PF` aus und isolieren den Fehler auf den betroffenen Prozess.
 

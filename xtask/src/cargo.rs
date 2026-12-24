@@ -2,6 +2,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use badger_core::{ElfImage, ElfMachine};
 use badger_x86_64::{BootableUefiDisk, EspImageFault, EspImageSource, SECTOR_BYTES};
 
 use crate::policy::WorkspacePolicyAudit;
@@ -1726,6 +1727,137 @@ impl<P: ArtifactProfile + Copy> Task for EeepcUsbImageTask<'_, P> {
             EEEPC_ISO_REL_PATH
         );
         Ok(())
+    }
+}
+
+/// Compiles all isolated Ring-3 `x86_64-unknown-none` `ELF64` user-space apps & drivers
+/// (`ipc-client`, `ipc-server`, `badger-calc-el0`, `badger-text-el0`, `badger-ps2-el0`) using
+/// `targets/user-x86_64.ld` and verifies every output image through `badger_core::Elf64Image`
+/// (`ElfMachine::X86_64`, strict `W^X`).
+pub struct UserX86AppsCompilation<'a, P> {
+    workspace: &'a Path,
+    profile: P,
+}
+
+impl<'a, P> UserX86AppsCompilation<'a, P> {
+    const STATIC_RUSTFLAGS: &'static str =
+        "target.x86_64-unknown-none.rustflags=[\"-C\", \"relocation-model=static\"]";
+
+    /// Primary code-free constructor.
+    pub const fn new(workspace: &'a Path, profile: P) -> Self {
+        Self { workspace, profile }
+    }
+
+    fn verify_elf64(path: &Path, label: &str) -> Result<(), String> {
+        let bytes = fs::read(path).map_err(|err| {
+            format!(
+                "failed to read built Ring-3 ELF `{}`: {err}",
+                path.display()
+            )
+        })?;
+        let image = ElfImage::parse(&bytes, ElfMachine::X86_64).map_err(|fault| {
+            format!(
+                "Ring-3 ELF `{label}` ({}) failed badger-core W^X validation: {fault}",
+                path.display()
+            )
+        })?;
+        println!(
+            "[xtask] verified Ring-3 ELF64 `{label}`: entry={:#x}, segments={}, pages={}",
+            image.entry_point(),
+            image.segments().count(),
+            image.total_pages(),
+        );
+        Ok(())
+    }
+}
+
+impl<P: ArtifactProfile> Task for UserX86AppsCompilation<'_, P> {
+    fn perform(&self) -> Result<(), String> {
+        let ipc_args = [
+            "build",
+            "--package",
+            "badger-app-ipc-client",
+            "--package",
+            "badger-app-ipc-server",
+            "--target",
+            "x86_64-unknown-none",
+            "--config",
+            Self::STATIC_RUSTFLAGS,
+        ]
+        .iter()
+        .chain(self.profile.cargo_flags())
+        .map(OsString::from)
+        .collect();
+        DynamicProcess::new(self.workspace, "cargo", ipc_args).perform()?;
+
+        for (pkg, bin) in [
+            ("badger-calc", "badger-calc-el0"),
+            ("badger-text", "badger-text-el0"),
+            ("badger-ps2", "badger-ps2-el0"),
+        ] {
+            let args = [
+                "build",
+                "--package",
+                pkg,
+                "--bin",
+                bin,
+                "--features",
+                "el0-bin",
+                "--target",
+                "x86_64-unknown-none",
+                "--config",
+                Self::STATIC_RUSTFLAGS,
+            ]
+            .iter()
+            .chain(self.profile.cargo_flags())
+            .map(OsString::from)
+            .collect();
+            DynamicProcess::new(self.workspace, "cargo", args).perform()?;
+        }
+
+        for bin in [
+            "badger-app-ipc-client",
+            "badger-app-ipc-server",
+            "badger-calc-el0",
+            "badger-text-el0",
+            "badger-ps2-el0",
+        ] {
+            let path = self
+                .profile
+                .binary_path(self.workspace, "x86_64-unknown-none", bin);
+            Self::verify_elf64(&path, bin)?;
+        }
+        Ok(())
+    }
+}
+
+/// Envelope encapsulating the timed, announced `x86_64` Ring-3 user-space ELF64 build & audit.
+pub struct WatchedUserX86Build<'a, P> {
+    inner: TimedTask<'static, AnnouncedTask<'static, UserX86AppsCompilation<'a, P>>>,
+}
+
+impl<'a, P> WatchedUserX86Build<'a, P> {
+    const fn from_inner(
+        inner: TimedTask<'static, AnnouncedTask<'static, UserX86AppsCompilation<'a, P>>>,
+    ) -> Self {
+        Self { inner }
+    }
+
+    /// Secondary constructor wrapping `UserX86AppsCompilation` in timing and announcements.
+    pub const fn new(workspace: &'a Path, profile: P) -> Self {
+        Self::from_inner(TimedTask::new(
+            "x86_64 Ring-3 ELF64 apps build",
+            AnnouncedTask::new(
+                "Compiling & verifying x86_64 Ring-3 ELF64 apps (ipc-client, ipc-server, calc, text, ps2)",
+                UserX86AppsCompilation::new(workspace, profile),
+            ),
+        ))
+    }
+}
+
+impl<P: ArtifactProfile> Task for WatchedUserX86Build<'_, P> {
+    fn perform(&self) -> Result<(), String> {
+        self.inner.perform()
     }
 }
 

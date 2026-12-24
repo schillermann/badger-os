@@ -23,6 +23,7 @@ compile_error!(
 
 #[cfg(feature = "profile-desktop")]
 mod desktop;
+mod syscall;
 mod trap;
 
 use core::arch::asm;
@@ -39,11 +40,10 @@ use badger_x86_64::{
     ApicTimerCalibrator, AuditedAcpi, AuditedX86Platform, BoundedAcpiMemory, BoundedMmio,
     BoundedPortBus, BusFault, ChecksumVerifiedAcpi, Com1Serial, CountedIrqChip, CpuidLeaf,
     CpuidSource, Cr3Value, CrlfConsole, HpetClock, IommuEnforcedPlatform, LegacyPicSilencer,
-    MmioBus, MonotonicTsc, PortBus, PrefixedConsole, RingTrapQueue, SafeApicIrqChip, SafeX86Mmu,
-    TscSource, UefiBoot, VendorTaggedIommu, X86ContextBank, X86CpuControl, X86Iommu, X86Mmu,
-    X86PageTable, X86TlbFence, X86Va, X86_64Cpu, X86_64Platform, APIC_MMIO_SPAN, COM1_BASE_PORT,
-    COM1_PORT_SPAN, HPET_MMIO_SPAN, IOAPIC_DEFAULT_PHYS, LAPIC_DEFAULT_PHYS, PIC1_DATA_PORT,
-    PIC2_DATA_PORT,
+    MmioBus, MonotonicTsc, PortBus, PrefixedConsole, SafeApicIrqChip, SafeX86Mmu, TscSource,
+    UefiBoot, VendorTaggedIommu, X86ContextBank, X86CpuControl, X86Iommu, X86Mmu, X86PageTable,
+    X86TlbFence, X86Va, X86_64Cpu, X86_64Platform, APIC_MMIO_SPAN, COM1_BASE_PORT, COM1_PORT_SPAN,
+    HPET_MMIO_SPAN, IOAPIC_DEFAULT_PHYS, LAPIC_DEFAULT_PHYS, PIC1_DATA_PORT, PIC2_DATA_PORT,
 };
 
 /// Upper physical address bound for firmware ACPI table discovery (4 GiB).
@@ -346,6 +346,11 @@ impl<'a> X86BootHandoff<'a> {
             .primary_io_apic()
             .map_or(IOAPIC_DEFAULT_PHYS, |desc| desc.phys_base());
 
+        // Install flat 64-bit Ring-0/Ring-3 GDT (`0x08`/`0x10`/`0x1B`/`0x23`), TSS (`RSP0`), and
+        // `syscall`/`sysret` MSRs (`EFER.SCE|NXE`, `STAR`, `LSTAR`, `FMASK`, `KERNEL_GS_BASE`)
+        // before installing the live IDT so all interrupt gates capture `KERNEL_CS_SELECTOR` (`0x08`).
+        syscall::Ring3Hardware::install();
+
         // Install live x86_64 IDT (CPU exceptions + IOAPIC GSI 0..23 + APIC timer vector 56).
         if let Some(lapic_virt) = lapic_phys.checked_add(self.phys_offset) {
             trap::LiveIdt::install(lapic_virt);
@@ -428,7 +433,7 @@ impl<'a> X86BootHandoff<'a> {
         };
 
         let mut raw_platform =
-            X86_64Platform::new(cpu, RingTrapQueue::<32>::new(), substrate, iommu);
+            X86_64Platform::new(cpu, trap::LiveTrapEventSource::new(), substrate, iommu);
         let mut iommu_platform = IommuEnforcedPlatform::new(&mut raw_platform as &mut dyn Platform);
         let mut audited_platform =
             AuditedX86Platform::new(&mut iommu_platform as &mut dyn Platform);
