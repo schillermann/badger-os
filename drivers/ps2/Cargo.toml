@@ -1,0 +1,11 @@
+[package]
+name = "badger-ps2"
+version = "0.1.0"
+edition = "2021"
+description = "Pure no_std, forbid(unsafe_code) i8042 PS/2 keyboard (AT Set-1, EN/DE, zero CapsLock) and 3-byte PS/2 mouse/Elantech touchpad driver for Badger OS"
+license = "MIT"
+
+[dependencies]
+badger-abi = { path = "../../abi" }
+badger-compositor = { path = "../../services/compositor" }
+badger-x86_64 = { path = "../../kernel/adapters/x86_64-hal", default-features = false }

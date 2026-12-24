@@ -29,14 +29,15 @@ pub mod uefi_loader;
 pub use acpi::{
     AcpiAuditEvent, AcpiBoardTopology, AcpiChecksum, AcpiDiscovery, AcpiFault, AcpiMemory,
     AcpiSdtHeader, AcpiTables, AuditedAcpi, BoundedAcpiMemory, ChecksumVerifiedAcpi,
-    FakeAcpiMemory, IoApicDescriptor, IommuUnit, IrqPolarity, IrqSourceOverride, IrqTriggerMode,
-    DMAR_SIGNATURE, IVRS_SIGNATURE, MADT_SIGNATURE, RSDP_SIGNATURE, RSDP_V1_LEN, RSDP_V2_LEN,
-    SDT_HEADER_LEN, XSDT_SIGNATURE,
+    FakeAcpiMemory, HpetDescriptor, IoApicDescriptor, IommuUnit, IrqPolarity, IrqSourceOverride,
+    IrqTriggerMode, DMAR_SIGNATURE, HPET_SIGNATURE, IVRS_SIGNATURE, MADT_SIGNATURE, RSDP_SIGNATURE,
+    RSDP_V1_LEN, RSDP_V2_LEN, SDT_HEADER_LEN, XSDT_SIGNATURE,
 };
 pub use apic::{
-    ApicIrqChip, ApicTimer, CountedIrqChip, FakeTsc, LegacyPicSilencer, MonotonicTsc,
-    SafeApicIrqChip, TscSource, APIC_MAX_LINES, APIC_MMIO_SPAN, APIC_TIMER_IRQ_LINE,
-    IOAPIC_DEFAULT_PHYS, IRQ_VECTOR_BASE, LAPIC_DEFAULT_PHYS, PIC1_DATA_PORT, PIC2_DATA_PORT,
+    ApicIrqChip, ApicTimer, ApicTimerCalibrator, CalibratedApicClock, CountedIrqChip, FakeTsc,
+    HpetClock, LegacyPicSilencer, MonotonicTsc, SafeApicIrqChip, TscSource, APIC_MAX_LINES,
+    APIC_MMIO_SPAN, APIC_TIMER_IRQ_LINE, HPET_DEFAULT_PHYS, HPET_MMIO_SPAN, IOAPIC_DEFAULT_PHYS,
+    IRQ_VECTOR_BASE, LAPIC_DEFAULT_PHYS, LAPIC_REG_EOI, PIC1_DATA_PORT, PIC2_DATA_PORT,
     PIC_MASK_ALL,
 };
 pub use context::{CanonicalContextBank, CountedContextBank, X86ContextBank};

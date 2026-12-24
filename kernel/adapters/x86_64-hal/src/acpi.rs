@@ -26,6 +26,8 @@ pub const MADT_SIGNATURE: [u8; 4] = *b"APIC";
 pub const DMAR_SIGNATURE: [u8; 4] = *b"DMAR";
 /// ACPI AMD-Vi IVRS 4-byte signature.
 pub const IVRS_SIGNATURE: [u8; 4] = *b"IVRS";
+/// ACPI High Precision Event Timer (HPET) 4-byte signature.
+pub const HPET_SIGNATURE: [u8; 4] = *b"HPET";
 
 /// Typed fault emitted during ACPI memory access or table discovery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -562,7 +564,58 @@ impl IommuUnit {
     }
 }
 
-/// Immutable x86_64 board hardware topology discovered from ACPI (`MADT` + `DMAR`/`IVRS`).
+/// Immutable High Precision Event Timer (HPET) hardware descriptor discovered from ACPI `HPET`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HpetDescriptor {
+    phys_base: u64,
+    comparator_count: u8,
+    counter_64bit: bool,
+    minimum_tick: u16,
+}
+
+impl HpetDescriptor {
+    /// Primary code-free constructor.
+    #[must_use]
+    pub const fn new(
+        phys_base: u64,
+        comparator_count: u8,
+        counter_64bit: bool,
+        minimum_tick: u16,
+    ) -> Self {
+        Self {
+            phys_base,
+            comparator_count,
+            counter_64bit,
+            minimum_tick,
+        }
+    }
+
+    /// Physical MMIO register base address (typically `0xFED0_0000`).
+    #[must_use]
+    pub const fn phys_base(self) -> u64 {
+        self.phys_base
+    }
+
+    /// Number of hardware timer comparators advertised in the Event Timer Block ID.
+    #[must_use]
+    pub const fn comparator_count(self) -> u8 {
+        self.comparator_count
+    }
+
+    /// Returns `true` if the HPET main counter is 64-bit wide (`COUNT_SIZE_CAP`).
+    #[must_use]
+    pub const fn is_counter_64bit(self) -> bool {
+        self.counter_64bit
+    }
+
+    /// Minimum periodic clock ticks without losing interrupts.
+    #[must_use]
+    pub const fn minimum_tick(self) -> u16 {
+        self.minimum_tick
+    }
+}
+
+/// Immutable x86_64 board hardware topology discovered from ACPI (`MADT` + `DMAR`/`IVRS` + `HPET`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AcpiBoardTopology<
     const MAX_IOAPICS: usize = 4,
@@ -577,6 +630,7 @@ pub struct AcpiBoardTopology<
     override_count: usize,
     iommus: [Option<IommuUnit>; MAX_IOMMUS],
     iommu_count: usize,
+    hpet: Option<HpetDescriptor>,
 }
 
 impl<const MAX_IOAPICS: usize, const MAX_OVERRIDES: usize, const MAX_IOMMUS: usize>
@@ -594,7 +648,21 @@ impl<const MAX_IOAPICS: usize, const MAX_OVERRIDES: usize, const MAX_IOMMUS: usi
             override_count: 0,
             iommus: [None; MAX_IOMMUS],
             iommu_count: 0,
+            hpet: None,
         }
+    }
+
+    /// Returns a new topology with the discovered ACPI [`HpetDescriptor`] attached.
+    #[must_use]
+    pub const fn with_hpet(mut self, hpet: HpetDescriptor) -> Self {
+        self.hpet = Some(hpet);
+        self
+    }
+
+    /// Returns the discovered HPET hardware descriptor, if ACPI published an `HPET` table.
+    #[must_use]
+    pub const fn hpet(&self) -> Option<HpetDescriptor> {
+        self.hpet
     }
 
     /// Returns a new topology with the 64-bit Local APIC base address updated.
@@ -904,6 +972,36 @@ impl<M: AcpiMemory> AcpiTables<M> {
         }
         Ok(topology)
     }
+
+    fn parse_hpet(
+        &self,
+        phys: u64,
+        len: usize,
+        topology: AcpiBoardTopology,
+    ) -> Result<AcpiBoardTopology, AcpiFault> {
+        const HPET_TABLE_MIN_LEN: usize = 56;
+        if len < HPET_TABLE_MIN_LEN {
+            return Err(AcpiFault::TableTooShort { phys, len });
+        }
+        let cursor = AcpiCursor::new(&self.memory);
+        let block_id = cursor.u32_at(phys + 36)?;
+        let addr_space = cursor.u8_at(phys + 40)?;
+        let base_phys = cursor.u64_at(phys + 44)?;
+        let minimum_tick = cursor.u16_at(phys + 53)?;
+        // Only admit System Memory MMIO HPET blocks (`addr_space == 0`) with a non-zero base.
+        if addr_space == 0 && base_phys != 0 {
+            let comparators = (((block_id >> 8) & 0x1F) as u8).saturating_add(1);
+            let counter_64bit = (block_id & (1 << 13)) != 0;
+            Ok(topology.with_hpet(HpetDescriptor::new(
+                base_phys,
+                comparators,
+                counter_64bit,
+                minimum_tick,
+            )))
+        } else {
+            Ok(topology)
+        }
+    }
 }
 
 /// Immutable validated `RSDP v2 -> XSDT` directory shared by [`AcpiTables`] and
@@ -954,6 +1052,7 @@ impl<M: AcpiMemory> AcpiDiscovery for AcpiTables<M> {
         let mut madt_location: Option<(u64, usize)> = None;
         let mut dmar_location: Option<(u64, usize)> = None;
         let mut ivrs_location: Option<(u64, usize)> = None;
+        let mut hpet_location: Option<(u64, usize)> = None;
 
         for idx in 0..dir.entry_count() {
             let table_phys = dir.table_phys(&self.memory, idx)?;
@@ -962,6 +1061,7 @@ impl<M: AcpiMemory> AcpiDiscovery for AcpiTables<M> {
                 MADT_SIGNATURE => madt_location = Some((table_phys, hdr.length())),
                 DMAR_SIGNATURE => dmar_location = Some((table_phys, hdr.length())),
                 IVRS_SIGNATURE => ivrs_location = Some((table_phys, hdr.length())),
+                HPET_SIGNATURE => hpet_location = Some((table_phys, hdr.length())),
                 _ => {}
             }
         }
@@ -973,6 +1073,9 @@ impl<M: AcpiMemory> AcpiDiscovery for AcpiTables<M> {
         }
         if let Some((ivrs_phys, ivrs_len)) = ivrs_location {
             topology = self.parse_ivrs(ivrs_phys, ivrs_len, topology)?;
+        }
+        if let Some((hpet_phys, hpet_len)) = hpet_location {
+            topology = self.parse_hpet(hpet_phys, hpet_len, topology)?;
         }
         Ok(topology)
     }
@@ -1335,5 +1438,39 @@ mod tests {
                 len: 16
             })
         );
+    }
+
+    #[test]
+    fn acpi_discovers_hpet_mmio_base_and_counter_width() {
+        let base = 0x000E_0000u64;
+        let rsdp_phys = base;
+        let xsdt_phys = base + 0x100;
+        let madt_phys = base + 0x200;
+        let hpet_phys = base + 0x300;
+
+        let mut fixture = AcpiFixture::<2048>::new(base);
+        fixture.install_rsdp(rsdp_phys, xsdt_phys);
+        let mut xsdt_payload = [0u8; 16];
+        xsdt_payload[0..8].copy_from_slice(&madt_phys.to_le_bytes());
+        xsdt_payload[8..16].copy_from_slice(&hpet_phys.to_le_bytes());
+        fixture.install_sdt(xsdt_phys, XSDT_SIGNATURE, 1, &xsdt_payload);
+        fixture.install_sdt(madt_phys, MADT_SIGNATURE, 4, &[0u8; 8]);
+
+        // HPET payload (20 bytes after 36-byte SDT header = 56 bytes total).
+        let mut hpet_payload = [0u8; 20];
+        let block_id: u32 = (2 << 8) | (1 << 13); // 3 comparators, 64-bit counter
+        hpet_payload[0..4].copy_from_slice(&block_id.to_le_bytes());
+        hpet_payload[4] = 0; // System Memory MMIO
+        hpet_payload[8..16].copy_from_slice(&0xFED0_0000u64.to_le_bytes());
+        hpet_payload[17..19].copy_from_slice(&128u16.to_le_bytes());
+        fixture.install_sdt(hpet_phys, HPET_SIGNATURE, 1, &hpet_payload);
+
+        let mut acpi = ChecksumVerifiedAcpi::new(AcpiTables::new(&fixture.memory), &fixture.memory);
+        let topology = acpi.discover(rsdp_phys).unwrap();
+        let hpet = topology.hpet().expect("discovered HPET descriptor");
+        assert_eq!(hpet.phys_base(), 0xFED0_0000);
+        assert_eq!(hpet.comparator_count(), 3);
+        assert!(hpet.is_counter_64bit());
+        assert_eq!(hpet.minimum_tick(), 128);
     }
 }

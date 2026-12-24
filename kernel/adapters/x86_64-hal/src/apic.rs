@@ -515,10 +515,272 @@ impl<B: MmioBus, T: TscSource> Timer for ApicTimer<B, T> {
     }
 }
 
+/// Default HPET MMIO physical base (`0xFED0_0000`).
+pub const HPET_DEFAULT_PHYS: u64 = 0xFED0_0000;
+/// Standard HPET MMIO register window size (1 KiB).
+pub const HPET_MMIO_SPAN: usize = 0x0400;
+/// HPET General Capabilities & ID register offset (`[63:32]` = clock period in femtoseconds).
+pub const HPET_REG_GCAP_ID: usize = 0x000;
+/// HPET General Configuration register offset (bit 0 = `ENABLE_CNF`).
+pub const HPET_REG_GEN_CONF: usize = 0x010;
+/// HPET Main Counter Value register offset.
+pub const HPET_REG_MAIN_CNT: usize = 0x0F0;
+/// HPET General Configuration `ENABLE_CNF` bit (starts the main counter).
+pub const HPET_CONF_ENABLE: u64 = 1 << 0;
+/// Femtoseconds per microsecond (`10^9`).
+const FEMTOS_PER_MICROSECOND: u128 = 1_000_000_000;
+/// Femtoseconds per second (`10^15`).
+const FEMTOS_PER_SECOND: u128 = 1_000_000_000_000_000;
+/// Maximum poll iterations while waiting for an HPET calibration window.
+const MAX_CALIBRATION_SPINS: u32 = 20_000_000;
+
+/// Hardware-blind HPET reference clock over an injected [`MmioBus`] (no legacy 8254 PIT needed).
+pub struct HpetClock<B> {
+    mmio: B,
+    counter_64bit: bool,
+}
+
+impl<B> HpetClock<B> {
+    /// Primary code-free constructor binding `mmio` and counter width (`64-bit` vs `32-bit`).
+    #[must_use]
+    pub const fn new(mmio: B, counter_64bit: bool) -> Self {
+        Self {
+            mmio,
+            counter_64bit,
+        }
+    }
+
+    /// Borrows the underlying HPET [`MmioBus`].
+    #[must_use]
+    pub const fn mmio(&self) -> &B {
+        &self.mmio
+    }
+}
+
+impl<B: MmioBus> HpetClock<B> {
+    /// Enables the HPET main counter (`GEN_CONF.ENABLE_CNF = 1`).
+    pub fn enable(&mut self) -> Result<(), BusFault> {
+        let current = self.mmio.read_u64(HPET_REG_GEN_CONF)?;
+        self.mmio
+            .write_u64(HPET_REG_GEN_CONF, current | HPET_CONF_ENABLE)
+    }
+
+    /// Reads the advertised HPET clock tick period in femtoseconds (`GCAP_ID[63:32]`).
+    pub fn period_fs(&self) -> Result<u32, BusFault> {
+        let caps = self.mmio.read_u64(HPET_REG_GCAP_ID)?;
+        let period = (caps >> 32) as u32;
+        if period == 0 {
+            Err(BusFault::OutOfRange)
+        } else {
+            Ok(period)
+        }
+    }
+
+    /// Derives the HPET main counter frequency in Hz.
+    pub fn frequency_hz(&self) -> Result<u64, BusFault> {
+        let period = u128::from(self.period_fs()?);
+        Ok((FEMTOS_PER_SECOND / period) as u64)
+    }
+
+    /// Computes how many HPET counter ticks correspond to `micros` microseconds.
+    pub fn ticks_for_micros(&self, micros: u64) -> Result<u64, BusFault> {
+        let period = u128::from(self.period_fs()?);
+        let ticks = (u128::from(micros) * FEMTOS_PER_MICROSECOND) / period;
+        Ok((ticks as u64).max(1))
+    }
+
+    /// Reads the current HPET main counter (32-bit or 64-bit per `counter_64bit`).
+    pub fn counter(&self) -> Result<u64, BusFault> {
+        if self.counter_64bit {
+            self.mmio.read_u64(HPET_REG_MAIN_CNT)
+        } else {
+            Ok(u64::from(self.mmio.read_u32(HPET_REG_MAIN_CNT)?))
+        }
+    }
+
+    /// Computes elapsed counter ticks from `start` to `now` honoring 32-bit or 64-bit wraparound.
+    #[must_use]
+    pub const fn elapsed(&self, start: u64, now: u64) -> u64 {
+        if self.counter_64bit {
+            now.wrapping_sub(start)
+        } else {
+            (now as u32).wrapping_sub(start as u32) as u64
+        }
+    }
+}
+
+/// Immutable result of calibrating the Local APIC periodic timer against a reference [`HpetClock`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CalibratedApicClock {
+    apic_hz: u64,
+    ticks_per_100hz: u32,
+}
+
+impl CalibratedApicClock {
+    /// Primary code-free constructor.
+    #[must_use]
+    pub const fn new(apic_hz: u64, ticks_per_100hz: u32) -> Self {
+        Self {
+            apic_hz,
+            ticks_per_100hz,
+        }
+    }
+
+    /// Calibrated Local APIC timer tick rate (after divide-by-16) in Hz.
+    #[must_use]
+    pub const fn apic_hz(self) -> u64 {
+        self.apic_hz
+    }
+
+    /// Exact `LAPIC_REG_TIMER_INIT` reload count for a 100 Hz (10 ms) periodic tick.
+    #[must_use]
+    pub const fn ticks_per_100hz(self) -> u32 {
+        self.ticks_per_100hz
+    }
+
+    /// Converts the calibrated rate into a `badger-core::CounterFrequency`.
+    #[must_use]
+    pub const fn counter_frequency(self) -> Option<CounterFrequency> {
+        CounterFrequency::new(self.apic_hz)
+    }
+}
+
+/// Calibrates the Local APIC timer against an ACPI [`HpetClock`] for accurate 100 Hz ticks
+/// without any legacy 8254 PIT dependency.
+pub struct ApicTimerCalibrator<L, H> {
+    lapic: L,
+    hpet: HpetClock<H>,
+}
+
+impl<L, H> ApicTimerCalibrator<L, H> {
+    /// Primary code-free constructor.
+    #[must_use]
+    pub const fn new(lapic: L, hpet: HpetClock<H>) -> Self {
+        Self { lapic, hpet }
+    }
+}
+
+impl<L: MmioBus, H: MmioBus> ApicTimerCalibrator<L, H> {
+    /// Measures the Local APIC timer countdown across `window_us` microseconds on HPET
+    /// (e.g. `10_000` µs = 10 ms) and returns a [`CalibratedApicClock`].
+    pub fn calibrate_micros(&mut self, window_us: u64) -> Result<CalibratedApicClock, BusFault> {
+        if window_us == 0 {
+            return Err(BusFault::OutOfRange);
+        }
+        self.hpet.enable()?;
+        let target_hpet_ticks = self.hpet.ticks_for_micros(window_us)?;
+
+        self.lapic
+            .write_u32(LAPIC_REG_TIMER_DIV, LAPIC_TIMER_DIV_16)?;
+        self.lapic.write_u32(LAPIC_REG_LVT_TIMER, LVT_MASKED)?;
+        let start = self.hpet.counter()?;
+        self.lapic.write_u32(LAPIC_REG_TIMER_INIT, u32::MAX)?;
+
+        let mut spins = 0u32;
+        while spins < MAX_CALIBRATION_SPINS {
+            let now = self.hpet.counter()?;
+            if self.hpet.elapsed(start, now) >= target_hpet_ticks {
+                break;
+            }
+            spins += 1;
+        }
+        let remaining = self.lapic.read_u32(LAPIC_REG_TIMER_CURR)?;
+        self.lapic.write_u32(LAPIC_REG_TIMER_INIT, 0)?;
+
+        let elapsed_apic = u32::MAX.saturating_sub(remaining);
+        if elapsed_apic == 0 || spins >= MAX_CALIBRATION_SPINS {
+            return Err(BusFault::OutOfRange);
+        }
+        let apic_hz = ((u128::from(elapsed_apic) * 1_000_000u128) / u128::from(window_us)) as u64;
+        let ticks_100hz = ((u128::from(apic_hz) / 100u128).clamp(1, u128::from(u32::MAX))) as u32;
+        Ok(CalibratedApicClock::new(apic_hz.max(100), ticks_100hz))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use core::cell::Cell;
+
     use super::*;
     use crate::io::{BoundedMmio, BoundedPortBus, FakeMmioBus, FakePortBus};
+
+    struct SteppingHpetBus {
+        period_fs: u32,
+        step_per_read: u64,
+        counter: Cell<u64>,
+        conf: u64,
+    }
+
+    impl SteppingHpetBus {
+        const fn new(period_fs: u32, step_per_read: u64) -> Self {
+            Self {
+                period_fs,
+                step_per_read,
+                counter: Cell::new(0),
+                conf: 0,
+            }
+        }
+    }
+
+    impl MmioBus for SteppingHpetBus {
+        fn read_u32(&self, offset: usize) -> Result<u32, BusFault> {
+            match offset {
+                HPET_REG_MAIN_CNT => {
+                    let cur = self.counter.get();
+                    self.counter.set(cur.wrapping_add(self.step_per_read));
+                    Ok(cur as u32)
+                }
+                _ => Ok(0),
+            }
+        }
+
+        fn write_u32(&mut self, _offset: usize, _value: u32) -> Result<(), BusFault> {
+            Ok(())
+        }
+
+        fn read_u64(&self, offset: usize) -> Result<u64, BusFault> {
+            match offset {
+                HPET_REG_GCAP_ID => Ok(u64::from(self.period_fs) << 32),
+                HPET_REG_GEN_CONF => Ok(self.conf),
+                HPET_REG_MAIN_CNT => {
+                    let cur = self.counter.get();
+                    self.counter.set(cur.wrapping_add(self.step_per_read));
+                    Ok(cur)
+                }
+                _ => Ok(0),
+            }
+        }
+
+        fn write_u64(&mut self, offset: usize, value: u64) -> Result<(), BusFault> {
+            if offset == HPET_REG_GEN_CONF {
+                self.conf = value;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn hpet_calibrator_derives_exact_100hz_apic_timer_reload_without_pit() {
+        // Intel NM10/ICH7 HPET period (~14.31818 MHz => 69_841_279 fs/tick).
+        let hpet_bus = SteppingHpetBus::new(69_841_279, 50_000);
+        let hpet = HpetClock::new(hpet_bus, false);
+        assert_eq!(hpet.frequency_hz().unwrap(), 14_318_179);
+
+        // Simulate 100_000 APIC ticks elapsed during a 10 ms calibration window -> 10 MHz APIC.
+        let mut lapic = FakeMmioBus::<256>::new();
+        lapic
+            .write_u32(LAPIC_REG_TIMER_CURR, u32::MAX - 100_000)
+            .unwrap();
+        let mut calibrator = ApicTimerCalibrator::new(lapic, hpet);
+        let calibrated = calibrator.calibrate_micros(10_000).unwrap();
+
+        assert_eq!(calibrated.apic_hz(), 10_000_000);
+        assert_eq!(calibrated.ticks_per_100hz(), 100_000);
+        assert_eq!(
+            calibrated.counter_frequency(),
+            CounterFrequency::new(10_000_000)
+        );
+    }
 
     #[test]
     fn legacy_pic_silencer_masks_master_and_slave_imr_ports_to_0xff() {

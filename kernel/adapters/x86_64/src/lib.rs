@@ -21,22 +21,29 @@ compile_error!(
     "ADR-005: enable exactly one of `profile-desktop` or `profile-headless` on `adapter-x86_64`."
 );
 
+#[cfg(feature = "profile-desktop")]
+mod desktop;
+mod trap;
+
 use core::arch::asm;
 use core::panic::PanicInfo;
 
+#[cfg(feature = "profile-desktop")]
+use badger_core::IrqLine;
 use badger_core::{
     AbsentIommu, AsidCompensatedPlatform, Console, CounterFrequency, HardwareSubstrate, Iommu,
-    IrqChip, Kernel, LoggedKernel, Microkernel, Mmu, Platform, Scribe, Timer,
+    IrqChip, Kernel, LoggedKernel, Microkernel, Mmu, Platform, Scribe, Timer, TimerQuantum,
 };
 use badger_x86_64::{
     AcpiBoardTopology, AcpiDiscovery, AcpiFault, AcpiMemory, AcpiTables, ApicIrqChip, ApicTimer,
-    AuditedAcpi, AuditedX86Platform, BoundedAcpiMemory, BoundedMmio, BoundedPortBus, BusFault,
-    ChecksumVerifiedAcpi, Com1Serial, CountedIrqChip, CpuidLeaf, CpuidSource, Cr3Value,
-    CrlfConsole, IommuEnforcedPlatform, LegacyPicSilencer, MmioBus, MonotonicTsc, PortBus,
-    PrefixedConsole, RingTrapQueue, SafeApicIrqChip, SafeX86Mmu, TscSource, UefiBoot,
-    VendorTaggedIommu, X86ContextBank, X86CpuControl, X86Iommu, X86Mmu, X86PageTable, X86TlbFence,
-    X86Va, X86_64Cpu, X86_64Platform, APIC_MMIO_SPAN, COM1_BASE_PORT, COM1_PORT_SPAN,
-    IOAPIC_DEFAULT_PHYS, LAPIC_DEFAULT_PHYS, PIC1_DATA_PORT, PIC2_DATA_PORT,
+    ApicTimerCalibrator, AuditedAcpi, AuditedX86Platform, BoundedAcpiMemory, BoundedMmio,
+    BoundedPortBus, BusFault, ChecksumVerifiedAcpi, Com1Serial, CountedIrqChip, CpuidLeaf,
+    CpuidSource, Cr3Value, CrlfConsole, HpetClock, IommuEnforcedPlatform, LegacyPicSilencer,
+    MmioBus, MonotonicTsc, PortBus, PrefixedConsole, RingTrapQueue, SafeApicIrqChip, SafeX86Mmu,
+    TscSource, UefiBoot, VendorTaggedIommu, X86ContextBank, X86CpuControl, X86Iommu, X86Mmu,
+    X86PageTable, X86TlbFence, X86Va, X86_64Cpu, X86_64Platform, APIC_MMIO_SPAN, COM1_BASE_PORT,
+    COM1_PORT_SPAN, HPET_MMIO_SPAN, IOAPIC_DEFAULT_PHYS, LAPIC_DEFAULT_PHYS, PIC1_DATA_PORT,
+    PIC2_DATA_PORT,
 };
 
 /// Upper physical address bound for firmware ACPI table discovery (4 GiB).
@@ -339,6 +346,33 @@ impl<'a> X86BootHandoff<'a> {
             .primary_io_apic()
             .map_or(IOAPIC_DEFAULT_PHYS, |desc| desc.phys_base());
 
+        // Install live x86_64 IDT (CPU exceptions + IOAPIC GSI 0..23 + APIC timer vector 56).
+        if let Some(lapic_virt) = lapic_phys.checked_add(self.phys_offset) {
+            trap::LiveIdt::install(lapic_virt);
+        }
+
+        // Calibrate Local APIC timer against ACPI HPET (10 ms window -> exact 100 Hz ticks)
+        // with graceful fallback when HPET is absent.
+        let calibrated_freq = topology
+            .hpet()
+            .and_then(|hpet_desc| {
+                let lapic_cal = BoundedMmio::new(
+                    HardwareMmioBus::with_phys_offset(lapic_phys, self.phys_offset),
+                    APIC_MMIO_SPAN,
+                );
+                let hpet_mmio = BoundedMmio::new(
+                    HardwareMmioBus::with_phys_offset(hpet_desc.phys_base(), self.phys_offset),
+                    HPET_MMIO_SPAN,
+                );
+                let hpet = HpetClock::new(hpet_mmio, hpet_desc.is_counter_64bit());
+                let mut calibrator = ApicTimerCalibrator::new(lapic_cal, hpet);
+                calibrator
+                    .calibrate_micros(10_000)
+                    .ok()
+                    .and_then(|c| c.counter_frequency())
+            })
+            .unwrap_or_else(|| CounterFrequency::new(1_000_000).expect("non-zero frequency"));
+
         let mut page_table_pool = [X86PageTable::empty(); 16];
         let mut mmu = SafeX86Mmu::new(X86Mmu::<HardwareCr3TlbFence, 8>::with_pcid(
             HardwareCr3TlbFence::new(),
@@ -354,18 +388,28 @@ impl<'a> X86BootHandoff<'a> {
             HardwareMmioBus::with_phys_offset(ioapic_phys, self.phys_offset),
             APIC_MMIO_SPAN,
         );
-        let mut safe_irq = SafeApicIrqChip::new(ApicIrqChip::new(lapic_mmio, ioapic_mmio));
+        let mut raw_apic = ApicIrqChip::new(lapic_mmio, ioapic_mmio);
+        raw_apic.initialize();
+        #[cfg(feature = "profile-desktop")]
+        {
+            // Unmask i8042 keyboard (GSI 1) and auxiliary touchpad (GSI 12) on the I/O APIC.
+            let _ = raw_apic.unmask(IrqLine::new(1));
+            let _ = raw_apic.unmask(IrqLine::new(12));
+        }
+        let mut safe_irq = SafeApicIrqChip::new(raw_apic);
         let mut irq_chip = CountedIrqChip::new(&mut safe_irq as &mut dyn IrqChip);
-        let freq = CounterFrequency::new(1_000_000).expect("non-zero frequency");
         let mut timer = ApicTimer::new(
             BoundedMmio::new(
                 HardwareMmioBus::with_phys_offset(lapic_phys, self.phys_offset),
                 APIC_MMIO_SPAN,
             ),
             MonotonicTsc::new(HardwareRdtsc::new(), 0),
-            freq,
+            calibrated_freq,
             0,
         );
+        if let Some(quantum) = TimerQuantum::from_millis(10) {
+            let _ = timer.arm(quantum);
+        }
         let contexts = X86ContextBank::<16>::new();
         let substrate = HardwareSubstrate::with_contexts(
             &mut mmu as &mut dyn Mmu,
@@ -392,6 +436,9 @@ impl<'a> X86BootHandoff<'a> {
 
         let kernel = LoggedKernel::new(Microkernel::new(platform));
         let _live = kernel.boot(console);
+
+        #[cfg(feature = "profile-desktop")]
+        desktop_boot::launch_interactive_session(self.boot_info, self.phys_offset);
 
         CpuHalt::new().forever()
     }
@@ -432,12 +479,34 @@ pub fn report_panic(info: &PanicInfo<'_>) {
     Scribe::new(&mut serial).inscribe_line(format_args!("[PANIC] {info}"));
 
     #[cfg(feature = "profile-desktop")]
-    desktop_boot::paint_panic_banner(info);
+    desktop_boot::paint_panic_args(format_args!("[PANIC] {info}"));
+}
+
+/// Emits a structured CPU exception diagnostic (`#DE`, `#UD`, `#DF`, `#GP`, `#PF`) over COM1 and
+/// the crimson framebuffer banner before halting cleanly.
+pub(crate) fn report_exception(vector: u8, error_code: u64, rip: u64, cr2: u64) -> ! {
+    let mut com1 = Com1Serial::new(BoundedPortBus::new(
+        HardwarePortBus,
+        COM1_BASE_PORT,
+        COM1_PORT_SPAN,
+    ));
+    com1.initialize();
+    let mut serial = CrlfConsole::new(com1);
+    Scribe::new(&mut serial).inscribe_line(format_args!(
+        "[PANIC] x86_64 exception vec={vector} err={error_code:#x} rip={rip:#x} cr2={cr2:#x}"
+    ));
+
+    #[cfg(feature = "profile-desktop")]
+    desktop_boot::paint_panic_args(format_args!(
+        "[PANIC] x86_64 exception vec={vector} err={error_code:#x} rip={rip:#x} cr2={cr2:#x}"
+    ));
+
+    CpuHalt::new().forever()
 }
 
 #[cfg(feature = "profile-desktop")]
 mod desktop_boot {
-    use core::panic::PanicInfo;
+    use core::fmt;
     use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 
     use badger_abi::TaskStatus;
@@ -534,8 +603,8 @@ mod desktop_boot {
         }
     }
 
-    /// Paints a crimson panic strip across the top of the active framebuffer if registered.
-    pub fn paint_panic_banner(info: &PanicInfo<'_>) {
+    /// Paints a crimson panic/exception strip across the top of the active framebuffer if registered.
+    pub fn paint_panic_args(args: fmt::Arguments<'_>) {
         let virt = PANIC_FB_VIRT.load(Ordering::Acquire);
         if virt == 0 {
             return;
@@ -562,7 +631,7 @@ mod desktop_boot {
                     PANIC_BANNER_HEIGHT_PX,
                 );
                 banner.clear();
-                Scribe::new(&mut banner).inscribe_line(format_args!("[PANIC] {info}"));
+                Scribe::new(&mut banner).inscribe_line(args);
             }
             GopPixelFormat::Rgbx8888 => {
                 let mut swizzled = BgrSwizzledFramebuffer::new(&mut base as &mut dyn Framebuffer);
@@ -571,9 +640,20 @@ mod desktop_boot {
                     PANIC_BANNER_HEIGHT_PX,
                 );
                 banner.clear();
-                Scribe::new(&mut banner).inscribe_line(format_args!("[PANIC] {info}"));
+                Scribe::new(&mut banner).inscribe_line(args);
             }
         }
+    }
+
+    /// Launches the live PS/2 interactive desktop loop if a valid linear framebuffer is mapped.
+    pub fn launch_interactive_session(boot_info: &UefiBoot, phys_offset: u64) {
+        let Some(fb_info) = boot_info.framebuffer() else {
+            return;
+        };
+        let Some(pixels) = map_framebuffer_slice(fb_info, phys_offset) else {
+            return;
+        };
+        crate::desktop::run_interactive_desktop(fb_info, pixels)
     }
 
     /// Encapsulated UEFI GOP / Limine linear desktop presenter rendering the initial

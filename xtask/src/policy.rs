@@ -498,6 +498,7 @@ const BUS_MASTER_DRIVER_CRATES: &[&str] = &[
 
 const SAFE_NO_STD_CRATES: &[&str] = &[
     "dma",
+    "drivers/ps2",
     "kernel/core",
     "kernel/adapters/riscv64-hal",
     "kernel/adapters/x86_64-hal",

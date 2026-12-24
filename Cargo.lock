@@ -60,10 +60,13 @@ name = "adapter-x86_64"
 version = "0.1.0"
 dependencies = [
  "badger-abi",
+ "badger-calc",
  "badger-compositor",
  "badger-core",
  "badger-intent",
+ "badger-ps2",
  "badger-shell",
+ "badger-text",
  "badger-workspace",
  "badger-x86_64",
 ]
@@ -198,6 +201,15 @@ dependencies = [
  "badger-abi",
  "badger-storage",
  "badger-store",
+]
+
+[[package]]
+name = "badger-ps2"
+version = "0.1.0"
+dependencies = [
+ "badger-abi",
+ "badger-compositor",
+ "badger-x86_64",
 ]
 
 [[package]]

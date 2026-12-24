@@ -93,15 +93,15 @@ Mit **Limine** bootet dasselbe 64-bit-ELF direkt aus dem Legacy BIOS des 1015PX 
 
 ## Phase 3: Live-IDT, APIC-Timer-Kalibrierung & `drivers/ps2` (Meilenstein 2: Interaktiver Desktop am 1015PX!)
 
-- [ ] **Live-x86_64-IDT & Interrupt-Dispatcher in `adapter-x86_64`:**
-  - [ ] Assembly-Trap-Stubs für CPU-Exceptions (`#PF`, `#GP`, `#DF`, `#UD`) und IOAPIC-IRQs (`32..56`) mit sauberem `iretq` und EOI an `ApicIrqChip`.
-  - [ ] **APIC-Timer-Kalibrierung** gegen das vorhandene **HPET** (aus ACPI `HPET`-Tabelle) oder **ACPI PM Timer** (aus `FACP`) für exakte 100-Hz-Ticks (ohne PIT-Altlast!).
-- [ ] **`drivers/ps2` (`#![no_std]`, `#![forbid(unsafe_code)]`, wiederverwendbar auf allen Classic PCs):**
-  - [ ] `I8042Controller` über `PortBus` (Ports `0x60`/`0x64`), vollständig mit `FakePortBus`-Unit-Tests geprüft.
-  - [ ] **Tastatur (IRQ 1 / GSI 1):** AT-Set-1/2-Scancodes (inkl. `0xE0`-Extended-Keys, Pfeile, Modifier) → semantische Badger-OS-Events, DE/EN-Layout, ohne `CapsLock`-Altlast (`G5`).
-  - [ ] **Touchpad (IRQ 12 / GSI 12):** Standard-3-Byte-PS/2-Mauspakete für das `ETPS/2 Elantech Touchpad` (funktioniert im Standard-Reset-Modus ohne proprietären Treiber!) → Mauszeiger & Klicks.
-- [ ] **Interaktiver Desktop-Event-Loop in `adapter-x86_64`:**
-  - [ ] Anbindung an `badger-workspace`, `badger-intent`, `badger-text`, `badger-calc` und `badger-compositor` (idealerweise auf Basis des extrahierten `services/desktop` aus [Plan 02](02_DESKTOP_EXTRACTION_AND_HYGIENE.md), mit Dirty-Rect-Redraw für hohe Framerate).
+- [x] **Live-x86_64-IDT & Interrupt-Dispatcher in `adapter-x86_64`:**
+  - [x] Assembly-Trap-Stubs für CPU-Exceptions (`#DE`, `#UD`, `#DF`, `#GP`, `#PF`) und IOAPIC-IRQs (`32..56`) mit sauberem `iretq`, Lock-free PS/2-ISR-Ring und EOI an Local APIC (`trap.rs`).
+  - [x] **APIC-Timer-Kalibrierung** gegen das vorhandene **HPET** (aus ACPI `HPET`-Tabelle, `HpetClock` + `ApicTimerCalibrator`) für exakte 100-Hz-Ticks (ohne PIT-Altlast!).
+- [x] **`drivers/ps2` (`#![no_std]`, `#![forbid(unsafe_code)]`, wiederverwendbar auf allen Classic PCs):**
+  - [x] `I8042Controller` über `PortBus` (Ports `0x60`/`0x64`), vollständig mit `FakePortBus`-Unit-Tests geprüft.
+  - [x] **Tastatur (IRQ 1 / GSI 1):** AT-Set-1-Scancodes (inkl. `0xE0`-Extended-Keys, Pfeile, Modifier) → semantische Badger-OS-Events, DE/EN-Layout, ohne `CapsLock`-Altlast (`G5`).
+  - [x] **Touchpad (IRQ 12 / GSI 12):** Standard-3-Byte-PS/2-Mauspakete für das `ETPS/2 Elantech Touchpad` (funktioniert im Standard-Reset-Modus ohne proprietären Treiber!) → Mauszeiger & Klicks.
+- [x] **Interaktiver Desktop-Event-Loop in `adapter-x86_64`:**
+  - [x] Anbindung an `badger-workspace`, `badger-intent`, `badger-text`, `badger-calc`, `badger-ps2` und `badger-compositor` (`desktop.rs`, mit `DirtyTrackedFramebuffer` + 12×12-Saved-Patch-Cursor-Sprite für flüssige Framerate).
 - [ ] **Echter Hardware-Test #2 (Asus Eee PC 1015PX):**
   - [ ] Tastatur reagiert flüssig (Tippen, Intent-Overlay, Split-View, Rechner, Notizen).
   - [ ] Elantech-Touchpad bewegt Cursor und klickt zuverlässig.
