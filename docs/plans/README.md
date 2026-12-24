@@ -12,6 +12,12 @@ Actionable, dependency-ordered execution plans consolidating all open architectu
 | **04** | [**Storage Scale & Daily-Driver Apps**](04_STORAGE_SCALE_AND_APPS.md) | `R8`, `R11`, `R12`, `R14` | Remove fixed toy limits with paginated `badger-store` indexes, make `badger-text` daily-driver ready (large docs, smooth scrolling, Code Mode + diagnostics, inline formatting), add OS-wide History/Diff time-travel, persist realm settings/profiles, and finish open i18n items. |
 | **05** | [**Hardware, SMP, Network & Media**](05_HARDWARE_SMP_NETWORK_MEDIA.md) | `R2`, `R3`, `R10`, `R11`, `R16` | True multicore SMP, isolated EL0 TCP/IP + TLS 1.3 stack under 3-tier `NetCap`, real hardware drivers beyond QEMU VirtIO (USB-HID/xHCI, NVMe/AHCI, real ACPI/RTC/power), Ed25519 app signatures & A/B OS updates, vector Unicode fonts, capability-gated audio, and live `x86_64` UEFI CI. |
 
+## Optional / Independent Hardware Port Plans
+
+| Plan | Primary Rules | Purpose |
+| :--- | :--- | :--- |
+| [**Asus Eee PC 1015PX (`x86_64`, Legacy BIOS) Bare-Metal Bring-Up**](EEEPC_1015PX_X86_64_PLAN.md) | `G3`, `G5`, `R3`, `R10`, `R13`, `R16` | Hardware-verified 64-bit `x86_64` bare-metal bring-up (without Linux) for the Atom N570 Eee PC 1015PX via a thin Limine boot shim (`boot/limine-x86_64`), reusing `adapter-x86_64`, ACPI v2 + APIC, `drivers/ps2`, and `drivers/ahci` with zero 32-bit legacy baggage. |
+
 ## How to Use These Plans
 
 1. Work **top-down by dependency order** (`01` → `05`) unless a task is explicitly independent.
