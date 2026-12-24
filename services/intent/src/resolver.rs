@@ -1137,8 +1137,14 @@ impl<R: IntentLookup, const MAX_ENTRIES: usize> IntentLookup for ManifestLookup<
     }
 }
 
+/// Maximum number of recently saved catalog items surfaced at the top of an empty Intent Search.
+const MAX_RECENT_EMPTY_SUGGESTIONS: usize = 2;
+
 /// [`IntentLookup`] decorator surfacing content-addressed objects (notes, sheets, photos,
 /// Git projects) indexed by title and tags in [`ContentCatalog`] — zero folder paths (ADR-002).
+///
+/// On an empty query, surfaces up to two recently saved items ahead of the starter actions so
+/// beginners can reopen their own files without having to remember titles or search keywords.
 #[derive(Debug)]
 pub struct ContentSearchLookup<'a, R, const MAX_RECORDS: usize = DEFAULT_MAX_CATALOG_RECORDS> {
     origin: R,
@@ -1163,6 +1169,54 @@ impl<'a, R, const MAX_RECORDS: usize> ContentSearchLookup<'a, R, MAX_RECORDS> {
     pub const fn catalog(&self) -> &ContentCatalog<MAX_RECORDS> {
         self.catalog
     }
+
+    fn recent_proposals(&self, base: ProposalList) -> ProposalList {
+        let mut out = ProposalList::empty();
+        for (idx, record) in self
+            .catalog
+            .records()
+            .rev()
+            .take(MAX_RECENT_EMPTY_SUGGESTIONS)
+            .enumerate()
+        {
+            out.push(RankedProposal::new(
+                ResolvedAction::OpenContent {
+                    hash: record.hash(),
+                    kind: record.kind(),
+                    title: FixedStr::from_str_truncating(record.title().as_str()),
+                },
+                55,
+                25u32.saturating_sub(idx as u32),
+            ));
+        }
+
+        let library_entry = (self.catalog.len() > MAX_RECENT_EMPTY_SUGGESTIONS)
+            .then(|| {
+                base.iter()
+                    .find(|p| p.action() == ResolvedAction::BuiltIn(IntentKind::ContentLibrary))
+            })
+            .flatten();
+        let mut library_included = false;
+
+        for item in base.iter() {
+            if out.len() >= MAX_SUGGESTIONS {
+                break;
+            }
+            let is_library = item.action() == ResolvedAction::BuiltIn(IntentKind::ContentLibrary);
+            if out.len() + 1 == MAX_SUGGESTIONS && !library_included && !is_library {
+                if let Some(lib) = library_entry {
+                    out.push(lib);
+                    break;
+                }
+            }
+            if is_library {
+                library_included = true;
+            }
+            out.push(item);
+        }
+
+        out
+    }
 }
 
 impl<R: IntentLookup, const MAX_RECORDS: usize> IntentLookup
@@ -1171,8 +1225,11 @@ impl<R: IntentLookup, const MAX_RECORDS: usize> IntentLookup
     fn resolve(&self, query: &str) -> ProposalList {
         let trimmed = query.trim();
         let base = self.origin.resolve(query);
-        if trimmed.is_empty() || self.catalog.is_empty() {
+        if self.catalog.is_empty() {
             return base;
+        }
+        if trimmed.is_empty() {
+            return self.recent_proposals(base);
         }
 
         // Extract optional strict `#tag` filters (work across all ContentKinds!).
@@ -2596,5 +2653,108 @@ mod tests {
                 title: ContentTitle::parse("foo").unwrap(),
             }
         );
+    }
+
+    #[test]
+    fn empty_query_surfaces_recent_saved_files_and_keeps_content_library_reachable() {
+        use crate::language::GermanPack;
+        use badger_storage::{ContentCatalog, ContentHash, ContentKind, ContentRecord, ContentTitle};
+
+        // 1. Empty catalog falls through directly to starter defaults (including ContentLibrary).
+        let mut engine = Intents::for_language(GermanPack::new());
+        let empty_catalog = ContentCatalog::<8>::empty();
+        let empty_search = ContentSearchLookup::new(&engine, &empty_catalog);
+        let cold = empty_search.resolve("");
+        assert_eq!(
+            cold.get(0).unwrap().action(),
+            ResolvedAction::BuiltIn(IntentKind::NoteCreate)
+        );
+        assert_eq!(
+            cold.get(1).unwrap().action(),
+            ResolvedAction::BuiltIn(IntentKind::ContentLibrary)
+        );
+
+        // 2. One saved text note surfaces immediately at rank #1 with localized German label.
+        let note1_hash = ContentHash::of(b"einkaufsliste");
+        let note2_hash = ContentHash::of(b"reiseplan");
+        let note3_hash = ContentHash::of(b"tagebuch");
+        let mut catalog = ContentCatalog::<8>::empty()
+            .with_record(ContentRecord::new(
+                note1_hash,
+                ContentKind::Note,
+                ContentTitle::parse("Einkaufsliste").unwrap(),
+            ))
+            .unwrap();
+
+        let one_file = ContentSearchLookup::new(&engine, &catalog).resolve("");
+        assert_eq!(one_file.len(), MAX_SUGGESTIONS);
+        assert!(matches!(
+            one_file.get(0).unwrap().action(),
+            ResolvedAction::OpenContent { hash, kind: ContentKind::Note, .. } if hash == note1_hash
+        ));
+        assert_eq!(
+            one_file
+                .get(0)
+                .unwrap()
+                .label_for(&GermanPack::new())
+                .as_str(),
+            "Öffnen: Einkaufsliste"
+        );
+        assert_eq!(
+            one_file.get(1).unwrap().action(),
+            ResolvedAction::BuiltIn(IntentKind::NoteCreate)
+        );
+        assert_eq!(
+            one_file.get(2).unwrap().action(),
+            ResolvedAction::BuiltIn(IntentKind::ContentLibrary)
+        );
+
+        // 3. With 3 saved files and heavy frecency on Spreadsheet/Calc, the 2 newest files stay at
+        //    #1/#2 and ContentLibrary ("Alle Dateien & Tags") stays reachable at #4 for older files.
+        catalog = catalog
+            .with_record(ContentRecord::new(
+                note2_hash,
+                ContentKind::Note,
+                ContentTitle::parse("Reiseplan").unwrap(),
+            ))
+            .unwrap()
+            .with_record(ContentRecord::new(
+                note3_hash,
+                ContentKind::Note,
+                ContentTitle::parse("Tagebuch").unwrap(),
+            ))
+            .unwrap();
+        for _ in 0..3 {
+            engine.record_selection("tabelle", IntentKind::SpreadsheetCreate);
+            engine.record_selection("rechner", IntentKind::CalculatorOpen);
+        }
+
+        let many = ContentSearchLookup::new(&engine, &catalog).resolve("   ");
+        assert_eq!(many.len(), MAX_SUGGESTIONS);
+        assert!(matches!(
+            many.get(0).unwrap().action(),
+            ResolvedAction::OpenContent { hash, .. } if hash == note3_hash
+        ));
+        assert!(matches!(
+            many.get(1).unwrap().action(),
+            ResolvedAction::OpenContent { hash, .. } if hash == note2_hash
+        ));
+        assert_eq!(
+            many.get(2).unwrap().action(),
+            ResolvedAction::BuiltIn(IntentKind::SpreadsheetCreate)
+        );
+        assert_eq!(
+            many.get(3).unwrap().action(),
+            ResolvedAction::BuiltIn(IntentKind::ContentLibrary)
+        );
+
+        // 4. Wrapping an empty FakeIntentLookup surfaces only recent saved files without inventing built-ins.
+        let bare = ContentSearchLookup::new(FakeIntentLookup::new(ProposalList::empty()), &catalog)
+            .resolve("");
+        assert_eq!(bare.len(), 2);
+        assert!(matches!(
+            bare.get(0).unwrap().action(),
+            ResolvedAction::OpenContent { hash, .. } if hash == note3_hash
+        ));
     }
 }

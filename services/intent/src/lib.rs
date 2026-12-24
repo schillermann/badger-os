@@ -556,14 +556,19 @@ impl<P: LanguagePack> Intents<P> {
         if trimmed.is_empty() {
             let mut defaults = [
                 IntentSuggestion::new(
-                    IntentKind::SpreadsheetCreate,
-                    50,
-                    20 + self.profile.frecency_boost(IntentKind::SpreadsheetCreate),
-                ),
-                IntentSuggestion::new(
                     IntentKind::NoteCreate,
                     50,
-                    18 + self.profile.frecency_boost(IntentKind::NoteCreate),
+                    20 + self.profile.frecency_boost(IntentKind::NoteCreate),
+                ),
+                IntentSuggestion::new(
+                    IntentKind::ContentLibrary,
+                    50,
+                    19 + self.profile.frecency_boost(IntentKind::ContentLibrary),
+                ),
+                IntentSuggestion::new(
+                    IntentKind::SpreadsheetCreate,
+                    50,
+                    18 + self.profile.frecency_boost(IntentKind::SpreadsheetCreate),
                 ),
                 IntentSuggestion::new(
                     IntentKind::CalculatorOpen,
@@ -577,7 +582,7 @@ impl<P: LanguagePack> Intents<P> {
                 ),
             ];
             sort_suggestions_desc(&mut defaults);
-            for item in defaults {
+            for item in defaults.into_iter().take(MAX_SUGGESTIONS) {
                 out.push(item);
             }
             return out;
@@ -1007,6 +1012,24 @@ mod tests {
         let engine = Intents::new();
         let res = engine.rank("42 * 13");
         assert_eq!(res.top().unwrap().intent(), IntentKind::CalculatorOpen);
+    }
+
+    #[test]
+    fn empty_query_includes_content_library_and_respects_frecency() {
+        let mut engine = Intents::for_language(GermanPack::new());
+        let cold = engine.rank("");
+        assert_eq!(cold.len(), MAX_SUGGESTIONS);
+        assert_eq!(cold.get(0).unwrap().intent(), IntentKind::NoteCreate);
+        assert_eq!(cold.get(1).unwrap().intent(), IntentKind::ContentLibrary);
+        assert_eq!(cold.get(2).unwrap().intent(), IntentKind::SpreadsheetCreate);
+        assert_eq!(cold.get(3).unwrap().intent(), IntentKind::CalculatorOpen);
+
+        // Frequently selecting SystemSettings promotes it into the top 4 starter suggestions.
+        for _ in 0..4 {
+            engine.record_selection("einstellungen", IntentKind::SystemSettings);
+        }
+        let warm = engine.rank("");
+        assert!(warm.iter().any(|s| s.intent() == IntentKind::SystemSettings));
     }
 
     #[test]

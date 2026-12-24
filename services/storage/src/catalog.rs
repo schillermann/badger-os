@@ -731,8 +731,8 @@ impl<const MAX_RECORDS: usize> ContentCatalog<MAX_RECORDS> {
         self.len == 0
     }
 
-    /// Iterates over indexed [`ContentRecord`]s.
-    pub fn records(&self) -> impl Iterator<Item = &ContentRecord> {
+    /// Iterates over indexed [`ContentRecord`]s in insertion order (supports `.rev()` for newest first).
+    pub fn records(&self) -> impl DoubleEndedIterator<Item = &ContentRecord> {
         self.records[..self.len].iter().flatten()
     }
 
