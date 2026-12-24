@@ -1143,19 +1143,35 @@ const MAX_RECENT_EMPTY_SUGGESTIONS: usize = 2;
 /// [`IntentLookup`] decorator surfacing content-addressed objects (notes, sheets, photos,
 /// Git projects) indexed by title and tags in [`ContentCatalog`] — zero folder paths (ADR-002).
 ///
-/// On an empty query, surfaces up to two recently saved items ahead of the starter actions so
-/// beginners can reopen their own files without having to remember titles or search keywords.
+/// On an empty query, surfaces up to two recently saved **unopened** items ahead of the starter
+/// actions so beginners can reopen closed files without remembering titles or search keywords,
+/// while never suggesting files already open in the workspace.
 #[derive(Debug)]
 pub struct ContentSearchLookup<'a, R, const MAX_RECORDS: usize = DEFAULT_MAX_CATALOG_RECORDS> {
     origin: R,
     catalog: &'a ContentCatalog<MAX_RECORDS>,
+    open_hashes: &'a [ContentHash],
 }
 
 impl<'a, R, const MAX_RECORDS: usize> ContentSearchLookup<'a, R, MAX_RECORDS> {
-    /// Code-free primary constructor.
+    /// Code-free primary constructor excluding `open_hashes` from empty-query recent suggestions.
+    #[must_use]
+    pub const fn with_open_hashes(
+        origin: R,
+        catalog: &'a ContentCatalog<MAX_RECORDS>,
+        open_hashes: &'a [ContentHash],
+    ) -> Self {
+        Self {
+            origin,
+            catalog,
+            open_hashes,
+        }
+    }
+
+    /// Secondary constructor without open-file filtering.
     #[must_use]
     pub const fn new(origin: R, catalog: &'a ContentCatalog<MAX_RECORDS>) -> Self {
-        Self { origin, catalog }
+        Self::with_open_hashes(origin, catalog, &[])
     }
 
     /// Borrows the wrapped [`IntentLookup`].
@@ -1172,30 +1188,38 @@ impl<'a, R, const MAX_RECORDS: usize> ContentSearchLookup<'a, R, MAX_RECORDS> {
 
     fn recent_proposals(&self, base: ProposalList) -> ProposalList {
         let mut out = ProposalList::empty();
-        for (idx, record) in self
+        let mut unopened_count = 0usize;
+        for record in self
             .catalog
             .records()
             .rev()
-            .take(MAX_RECENT_EMPTY_SUGGESTIONS)
-            .enumerate()
+            .filter(|rec| !self.open_hashes.contains(&rec.hash()))
         {
-            out.push(RankedProposal::new(
-                ResolvedAction::OpenContent {
-                    hash: record.hash(),
-                    kind: record.kind(),
-                    title: FixedStr::from_str_truncating(record.title().as_str()),
-                },
-                55,
-                25u32.saturating_sub(idx as u32),
-            ));
+            if unopened_count < MAX_RECENT_EMPTY_SUGGESTIONS {
+                out.push(RankedProposal::new(
+                    ResolvedAction::OpenContent {
+                        hash: record.hash(),
+                        kind: record.kind(),
+                        title: FixedStr::from_str_truncating(record.title().as_str()),
+                    },
+                    55,
+                    25u32.saturating_sub(unopened_count as u32),
+                ));
+            }
+            unopened_count += 1;
+        }
+        if unopened_count == 0 {
+            return base;
         }
 
-        let library_entry = (self.catalog.len() > MAX_RECENT_EMPTY_SUGGESTIONS)
+        let library_entry = (unopened_count > MAX_RECENT_EMPTY_SUGGESTIONS && !base.is_empty())
             .then(|| {
                 base.iter()
                     .find(|p| p.action() == ResolvedAction::BuiltIn(IntentKind::ContentLibrary))
-            })
-            .flatten();
+                    .unwrap_or_else(|| {
+                        RankedProposal::new(ResolvedAction::BuiltIn(IntentKind::ContentLibrary), 50, 19)
+                    })
+            });
         let mut library_included = false;
 
         for item in base.iter() {
@@ -2748,7 +2772,53 @@ mod tests {
             ResolvedAction::BuiltIn(IntentKind::ContentLibrary)
         );
 
-        // 4. Wrapping an empty FakeIntentLookup surfaces only recent saved files without inventing built-ins.
+        // 4. Even when ALL 4 other local intents have high frecency (pushing ContentLibrary out
+        //    of `base`), having > 2 unopened saved files STILL guarantees ContentLibrary at slot #4.
+        for _ in 0..4 {
+            engine.record_selection("notiz", IntentKind::NoteCreate);
+            engine.record_selection("einstellungen", IntentKind::SystemSettings);
+        }
+        assert!(engine
+            .rank("")
+            .iter()
+            .all(|s| s.intent() != IntentKind::ContentLibrary));
+        let guaranteed = ContentSearchLookup::new(&engine, &catalog).resolve("");
+        assert_eq!(
+            guaranteed.get(3).unwrap().action(),
+            ResolvedAction::BuiltIn(IntentKind::ContentLibrary)
+        );
+
+        // 5. Currently open files are excluded from empty-query recent suggestions (never
+        //    proposing to reopen a file already open in the workspace), while still searchable
+        //    by explicit query.
+        let open = [note3_hash];
+        let with_newest_open = ContentSearchLookup::with_open_hashes(&engine, &catalog, &open);
+        let filtered = with_newest_open.resolve("");
+        assert!(matches!(
+            filtered.get(0).unwrap().action(),
+            ResolvedAction::OpenContent { hash, .. } if hash == note2_hash
+        ));
+        assert!(matches!(
+            filtered.get(1).unwrap().action(),
+            ResolvedAction::OpenContent { hash, .. } if hash == note1_hash
+        ));
+        // Explicit query still finds the open file cleanly.
+        assert!(matches!(
+            with_newest_open.resolve("tagebuch").top().unwrap().action(),
+            ResolvedAction::OpenContent { hash, .. } if hash == note3_hash
+        ));
+        // When every saved file is already open, empty query falls back directly to `base`.
+        let all_open = ContentSearchLookup::with_open_hashes(
+            &engine,
+            &catalog,
+            &[note1_hash, note2_hash, note3_hash],
+        )
+        .resolve("");
+        assert!(all_open
+            .iter()
+            .all(|p| !matches!(p.action(), ResolvedAction::OpenContent { .. })));
+
+        // 6. Wrapping an empty FakeIntentLookup surfaces only recent saved files without inventing built-ins.
         let bare = ContentSearchLookup::new(FakeIntentLookup::new(ProposalList::empty()), &catalog)
             .resolve("");
         assert_eq!(bare.len(), 2);

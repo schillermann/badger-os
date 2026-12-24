@@ -824,11 +824,13 @@ impl SearchOrigin {
 }
 
 /// Algebraic outcome emitted by executing a confirmed Intent Search proposal (eliminating
-/// silent `let _ = ...` failure swallowing on `Save`, `Rename`, `Tag`, and `Open`).
+/// silent `let _ = ...` failure swallowing on `Save`, `Rename`, `Tag`, and `Open`, and
+/// distinguishing newly spawned tasks from focusing an already-open task).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProposalOutcome {
     Done,
-    OpenedContent(ContentHash),
+    Spawned(TaskId),
+    OpenedContent(TaskId, ContentHash),
     Failed(ErrorNoticeKind),
 }
 
@@ -956,14 +958,16 @@ impl<'a> ProposalExecution<'a> {
             }
             ResolvedAction::InlineAnswer(answer) => {
                 let task_kind = IntentTaskKind::new(answer.intent()).as_task_kind();
-                let _ = workspace.open_task(
+                match workspace.open_task(
                     task_kind,
                     task_kind.label(),
                     answer.payload(),
                     TaskStatus::Idle,
                     true,
-                );
-                ProposalOutcome::Done
+                ) {
+                    Ok(id) => ProposalOutcome::Spawned(id),
+                    Err(_) => ProposalOutcome::Done,
+                }
             }
             ResolvedAction::BuiltIn(kind) => {
                 let task_kind = IntentTaskKind::new(kind).as_task_kind();
@@ -981,35 +985,44 @@ impl<'a> ProposalExecution<'a> {
                     IntentKind::WebSearch => self.query,
                     _ => "",
                 };
-                let _ = workspace.open_task(
+                match workspace.open_task(
                     task_kind,
                     task_kind.label(),
                     detail,
                     TaskStatus::Idle,
                     true,
-                );
-                ProposalOutcome::Done
+                ) {
+                    Ok(id) => ProposalOutcome::Spawned(id),
+                    Err(_) => ProposalOutcome::Done,
+                }
             }
             ResolvedAction::LaunchApp { intent, label, .. } => {
-                let _ = workspace.open_task(
+                match workspace.open_task(
                     IntentTaskKind::new(intent).as_task_kind(),
                     label.as_str(),
                     "",
                     TaskStatus::Idle,
                     true,
-                );
-                ProposalOutcome::Done
+                ) {
+                    Ok(id) => ProposalOutcome::Spawned(id),
+                    Err(_) => ProposalOutcome::Done,
+                }
             }
             ResolvedAction::OpenContent { hash, kind, title } => {
+                if let Some(existing) = apps.open_task_for_hash(workspace, hash) {
+                    let _ = workspace.focus_task(existing);
+                    return ProposalOutcome::Done;
+                }
                 let task_kind = match kind {
                     ContentKind::Spreadsheet => TaskKind::Spreadsheet,
                     _ => TaskKind::Note,
                 };
-                let _ = workspace.open_task(task_kind, title.as_str(), "", TaskStatus::Idle, true);
-                if task_kind == TaskKind::Note {
-                    ProposalOutcome::OpenedContent(hash)
-                } else {
-                    ProposalOutcome::Done
+                match workspace.open_task(task_kind, title.as_str(), "", TaskStatus::Idle, true) {
+                    Ok(id) if task_kind == TaskKind::Note => {
+                        ProposalOutcome::OpenedContent(id, hash)
+                    }
+                    Ok(id) => ProposalOutcome::Spawned(id),
+                    Err(_) => ProposalOutcome::Done,
                 }
             }
             ResolvedAction::QuickSystem(QuickAction::ToggleDarkMode) => {
@@ -1897,15 +1910,26 @@ impl IntentSurface {
 
     fn resolve(&self, workspace: &Workspace, apps: &HostedApps<'_>) -> badger_intent::ProposalList {
         let mut open_tasks = OpenTaskLookup::<_, 8>::new(&self.engine as &dyn IntentLookup);
+        let mut open_hashes = [ContentHash::ZERO; MAX_WORKSPACE_TASKS];
+        let mut open_hash_len = 0usize;
         for task in workspace.tasks() {
             open_tasks.add_task(OpenTaskRef::new(
                 task.id().raw(),
                 task.title(),
                 task.status().needs_attention(),
             ));
+            if let Some(hash) = apps.content_hash(task.id()) {
+                if open_hash_len < open_hashes.len() {
+                    open_hashes[open_hash_len] = hash;
+                    open_hash_len += 1;
+                }
+            }
         }
-        let with_content =
-            ContentSearchLookup::new(&open_tasks as &dyn IntentLookup, apps.catalog());
+        let with_content = ContentSearchLookup::with_open_hashes(
+            &open_tasks as &dyn IntentLookup,
+            apps.catalog(),
+            &open_hashes[..open_hash_len],
+        );
         let focused_target = workspace
             .focused_id()
             .and_then(|id| apps.content_target(id));
@@ -2824,6 +2848,13 @@ impl<'a> HostedApps<'a> {
         self.host.inner().content_hash(task_id)
     }
 
+    fn open_task_for_hash(&self, workspace: &Workspace, hash: ContentHash) -> Option<TaskId> {
+        workspace
+            .tasks()
+            .map(|task| task.id())
+            .find(|&id| self.content_hash(id) == Some(hash))
+    }
+
     fn note_text(&self, task_id: TaskId) -> Option<&str> {
         self.host.inner().note_text(task_id)
     }
@@ -3403,6 +3434,12 @@ impl DesktopSession {
     }
 
     fn open_content_request(&mut self, req: ContentOpenRequest, apps: &mut HostedApps<'_>) {
+        if let Some(existing) = apps.open_task_for_hash(&self.workspace, req.hash) {
+            let _ = self.workspace.focus_task(existing);
+            self.nav.sync_rail(&self.workspace);
+            self.nav.focus_app();
+            return;
+        }
         let task_kind = match req.kind {
             ContentKind::Spreadsheet => TaskKind::Spreadsheet,
             _ => TaskKind::Note,
@@ -3464,39 +3501,43 @@ impl DesktopSession {
                 let mut visual = self.settings.get().visual();
                 let outcome = self.intent.confirm(&mut self.workspace, &mut visual, apps);
                 self.settings.set(self.settings.get().with_visual(visual));
-                let opened_content = match outcome {
-                    ProposalOutcome::OpenedContent(hash) => Some(hash),
+                let spawned = match outcome {
+                    ProposalOutcome::Spawned(id) => Some((id, None)),
+                    ProposalOutcome::OpenedContent(id, hash) => Some((id, Some(hash))),
                     ProposalOutcome::Failed(kind) => {
                         self.show_error(kind);
                         None
                     }
                     ProposalOutcome::Done => None,
                 };
-                if let Some(task) = self
-                    .workspace
-                    .focused_id()
-                    .filter(|&id| Some(id) != before_focused)
-                    .and_then(|id| self.workspace.tasks().find(|t| t.id() == id))
-                {
-                    let (id, kind) = (task.id(), task.kind());
-                    let detail = task.detail();
-                    let mut end = detail.len().min(64);
-                    while !detail.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    let mut seed = [0u8; 64];
-                    seed[..end].copy_from_slice(&detail.as_bytes()[..end]);
-                    let seed_str = core::str::from_utf8(&seed[..end]).unwrap_or("");
-                    apps.spawn(id, kind, seed_str);
-                    if let Some(hash) = opened_content {
-                        if let Err(fault) = apps.open_saved_note::<1024>(id, hash) {
-                            self.show_error(
-                                StorageErrorNotice::from_document(
-                                    fault,
-                                    ErrorNoticeKind::OpenFailed,
-                                )
-                                .kind(),
-                            );
+                if let Some((spawn_id, opened_content)) = spawned {
+                    let task_spawn =
+                        self.workspace
+                            .tasks()
+                            .find(|t| t.id() == spawn_id)
+                            .map(|task| {
+                                let detail = task.detail();
+                                let mut end = detail.len().min(64);
+                                while !detail.is_char_boundary(end) {
+                                    end -= 1;
+                                }
+                                let mut seed = [0u8; 64];
+                                seed[..end].copy_from_slice(&detail.as_bytes()[..end]);
+                                (task.id(), task.kind(), seed, end)
+                            });
+                    if let Some((id, kind, seed, end)) = task_spawn {
+                        let seed_str = core::str::from_utf8(&seed[..end]).unwrap_or("");
+                        apps.spawn(id, kind, seed_str);
+                        if let Some(hash) = opened_content {
+                            if let Err(fault) = apps.open_saved_note::<1024>(id, hash) {
+                                self.show_error(
+                                    StorageErrorNotice::from_document(
+                                        fault,
+                                        ErrorNoticeKind::OpenFailed,
+                                    )
+                                    .kind(),
+                                );
+                            }
                         }
                     }
                 }
