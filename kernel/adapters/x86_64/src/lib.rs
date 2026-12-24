@@ -39,11 +39,12 @@ use badger_x86_64::{
     AcpiBoardTopology, AcpiDiscovery, AcpiFault, AcpiMemory, AcpiTables, ApicIrqChip, ApicTimer,
     ApicTimerCalibrator, AuditedAcpi, AuditedX86Platform, BoundedAcpiMemory, BoundedMmio,
     BoundedPortBus, BusFault, ChecksumVerifiedAcpi, Com1Serial, CountedIrqChip, CpuidLeaf,
-    CpuidSource, Cr3Value, CrlfConsole, HpetClock, IommuEnforcedPlatform, LegacyPicSilencer,
-    MmioBus, MonotonicTsc, PortBus, PrefixedConsole, SafeApicIrqChip, SafeX86Mmu, TscSource,
-    UefiBoot, VendorTaggedIommu, X86ContextBank, X86CpuControl, X86Iommu, X86Mmu, X86PageTable,
-    X86TlbFence, X86Va, X86_64Cpu, X86_64Platform, APIC_MMIO_SPAN, COM1_BASE_PORT, COM1_PORT_SPAN,
-    HPET_MMIO_SPAN, IOAPIC_DEFAULT_PHYS, LAPIC_DEFAULT_PHYS, PIC1_DATA_PORT, PIC2_DATA_PORT,
+    CpuidSource, Cr3Value, CrlfConsole, EcamConfigSpace, HpetClock, IommuEnforcedPlatform,
+    LegacyPicSilencer, MmioBus, MonotonicTsc, PciEcamScanner, PortBus, PrefixedConsole,
+    SafeApicIrqChip, SafeX86Mmu, TscSource, UefiBoot, VendorTaggedIommu, X86ContextBank,
+    X86CpuControl, X86Iommu, X86Mmu, X86PageTable, X86TlbFence, X86Va, X86_64Cpu, X86_64Platform,
+    APIC_MMIO_SPAN, COM1_BASE_PORT, COM1_PORT_SPAN, HPET_MMIO_SPAN, IOAPIC_DEFAULT_PHYS,
+    LAPIC_DEFAULT_PHYS, PIC1_DATA_PORT, PIC2_DATA_PORT,
 };
 
 /// Upper physical address bound for firmware ACPI table discovery (4 GiB).
@@ -331,6 +332,35 @@ impl<'a> X86BootHandoff<'a> {
 
         #[cfg(feature = "profile-headless")]
         headless_boot::HeadlessBootBanner::new().announce(console);
+
+        // Read-only PCIe ECAM scan of bus 0 via ACPI `MCFG` to report AHCI SATA HBA (`01:06:01`)
+        // without issuing any destructive disk writes during boot.
+        if let Some(mcfg) = topology.mcfg() {
+            let bus0_span = mcfg.mmio_span().min(1024 * 1024);
+            if bus0_span >= 4096 {
+                let ecam_mmio = BoundedMmio::new(
+                    HardwareMmioBus::with_phys_offset(mcfg.base_phys(), self.phys_offset),
+                    bus0_span,
+                );
+                let scanner = PciEcamScanner::new(
+                    EcamConfigSpace::new(mcfg, ecam_mmio),
+                    mcfg.start_bus(),
+                    mcfg.start_bus(),
+                );
+                if let Ok(Some(ahci)) = scanner.find_ahci_controller() {
+                    let bdf = ahci.bdf();
+                    Scribe::new(&mut *console).inscribe_line(format_args!(
+                        "[x86_64] PCIe AHCI {:02x}:{:02x}.{} ({:04x}:{:04x}) BAR5={:#x}",
+                        bdf.bus(),
+                        bdf.device(),
+                        bdf.function(),
+                        ahci.vendor_id(),
+                        ahci.device_id(),
+                        ahci.bar5_phys(),
+                    ));
+                }
+            }
+        }
 
         // Silence legacy 8259A dual-PIC lines once before Local/I/O APIC bring-up so legacy
         // BIOS interrupts cannot interfere with I/O APIC delivery.

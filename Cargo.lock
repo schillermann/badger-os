@@ -29,6 +29,7 @@ name = "adapter-linux-sim"
 version = "0.1.0"
 dependencies = [
  "badger-abi",
+ "badger-ahci",
  "badger-compositor",
  "badger-core",
  "badger-dma",
@@ -74,6 +75,16 @@ dependencies = [
 [[package]]
 name = "badger-abi"
 version = "0.1.0"
+
+[[package]]
+name = "badger-ahci"
+version = "0.1.0"
+dependencies = [
+ "badger-abi",
+ "badger-dma",
+ "badger-store",
+ "badger-x86_64",
+]
 
 [[package]]
 name = "badger-app-demo-calc"

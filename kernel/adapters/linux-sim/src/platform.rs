@@ -5596,4 +5596,192 @@ mod tests {
         );
         assert_eq!(sim.active_domain(), dom2);
     }
+
+    #[test]
+    fn eeepc_1015px_mcfg_ahci_badger_store_encrypted_realm_power_loss_and_dma_quarantine() {
+        use badger_abi::{CapSlot, DmaHandle, ExclusivePage};
+        use badger_ahci::{
+            AhciFault, AhciPort, AhciPortDmaLayout, FakeAhciDescriptors, FakeAhciMmio,
+            PartitionedBlockDevice, PX_CMD_FRE, PX_CMD_ST,
+        };
+        use badger_dma::{DeviceResetProof, DmaAddress, DmaBuf, DmaPage, FakeDma, SafeDma};
+        use badger_storage::{
+            AppId, ChaCha20Poly1305, ContainerArchive, QuotaLimit, RealmId, RealmKey, RealmStorage,
+            ScopedPath, Storage,
+        };
+        use badger_store::{
+            BlockDevice, BlockId, CrashInjectedDevice, CrashPolicy, DeviceFault, FakeRamDisk,
+            LogStore, ObjectStore, BLOCK_SIZE,
+        };
+        use badger_x86_64::{
+            FakePciConfigSpace, McfgSegment, PciBdf, PciEcamScanner, PCI_CLASS_MASS_STORAGE,
+            PCI_CMD_BUS_MASTER, PCI_CMD_MEMORY_SPACE, PCI_DEVICE_ICH7M_AHCI, PCI_PROGIF_AHCI,
+            PCI_SUBCLASS_SATA, PCI_VENDOR_INTEL,
+        };
+
+        // 1. PCIe ECAM scan (from ACPI MCFG) finds Asus Eee PC 1015PX ICH7-M AHCI at 00:1f.2 (8086:27c1)
+        let mcfg = McfgSegment::new(0xE000_0000, 0, 0, 63);
+        let mut pci = FakePciConfigSpace::<8>::new();
+        assert!(pci.insert_device(
+            PciBdf::new(0, 0x1f, 0).unwrap(),
+            PCI_VENDOR_INTEL,
+            0x27BC,
+            0x06,
+            0x01,
+            0x00,
+            0x02,
+            true,
+            0,
+        ));
+        assert!(pci.insert_device(
+            PciBdf::new(0, 0x1f, 2).unwrap(),
+            PCI_VENDOR_INTEL,
+            PCI_DEVICE_ICH7M_AHCI,
+            PCI_CLASS_MASS_STORAGE,
+            PCI_SUBCLASS_SATA,
+            PCI_PROGIF_AHCI,
+            0x02,
+            false,
+            0xF7EB_C000,
+        ));
+        let mut scanner = PciEcamScanner::new(pci, mcfg.start_bus(), mcfg.start_bus());
+        let ahci_dev = scanner.find_ahci_controller().unwrap().unwrap();
+        assert!(ahci_dev.is_ich7m_ahci());
+        assert_eq!(ahci_dev.bar5_phys(), 0xF7EB_C000);
+        let cmd = scanner.enable_bus_master_mmio(ahci_dev.bdf()).unwrap();
+        assert_ne!(cmd & (PCI_CMD_MEMORY_SPACE | PCI_CMD_BUS_MASTER), 0);
+
+        // 2. Initialize pure forbid(unsafe_code) AHCI 1.1 driver over badger-dma and verify R3 quarantine
+        let layout = AhciPortDmaLayout::new(
+            DmaAddress::new(0x0010_0000),
+            DmaAddress::new(0x0010_0400),
+            DmaAddress::new(0x0010_0800),
+        )
+        .unwrap();
+        let buf = DmaBuf::new(
+            DmaPage::zeroed(),
+            ExclusivePage::new(CapSlot::new(1)),
+            DmaAddress::new(0x0020_0000),
+        );
+        let dma_handle = DmaHandle::new(CapSlot::new(2));
+        let mut ahci_mmio = FakeAhciMmio::with_active_sata_port(0);
+        ahci_mmio.inject_command_hang(true);
+        let mut ahci_port = AhciPort::probe_and_init(
+            ahci_mmio,
+            FakeAhciDescriptors::new(),
+            SafeDma::new(FakeDma::<16>::new()),
+            dma_handle,
+            layout,
+            buf,
+            256,
+        )
+        .unwrap()
+        .with_poll_budget(4);
+
+        assert_eq!(
+            ahci_port.write_block(BlockId::new(1), &[0x77u8; BLOCK_SIZE]),
+            Err(DeviceFault::Timeout)
+        );
+        assert!(ahci_port.is_quarantined());
+        assert_eq!(ahci_port.mmio().px_cmd() & (PX_CMD_ST | PX_CMD_FRE), 0);
+        let wrong_proof = DeviceResetProof::new(DmaHandle::new(CapSlot::new(99)), 1);
+        assert_eq!(
+            ahci_port.recover_after_reset(&wrong_proof),
+            Err(AhciFault::Quarantined)
+        );
+
+        // 3. Confine badger-store strictly to a dedicated partition slice (start LBA 8, 64 blocks)
+        //    so host Linux sectors 0..8 remain untouched, then verify CoW Merkle + A/B Superblock +
+        //    ChaCha20-Poly1305 encrypted User-Realm + sudden power-loss recovery without fsck.
+        let mut physical_disk = FakeRamDisk::<72>::new();
+        let host_linux_mbr = [0xAAu8; BLOCK_SIZE];
+        physical_disk
+            .write_block(BlockId::new(0), &host_linux_mbr)
+            .unwrap();
+
+        let user_realm = RealmId::new(1).unwrap();
+        let notes_app = AppId::new(10).unwrap();
+        let key =
+            RealmKey::derive_from_passphrase(b"eeepc-1015px-secret", b"badger-salt", 8).unwrap();
+        let note_path = ScopedPath::parse("eeepc_note.txt").unwrap();
+
+        let (mut recovered_part, committed_root) = {
+            let partition = PartitionedBlockDevice::new(physical_disk, 8, 64).unwrap();
+            let crash_dev = CrashInjectedDevice::<_, 16>::new(partition, CrashPolicy::Healthy);
+            let store = LogStore::<_, 64, 16, 8, 4>::format(crash_dev, 8).unwrap();
+            let (mut storage, owner) = RealmStorage::<_, _, 2, 4, 4, 4, 256, 512>::bootstrap(
+                store,
+                ChaCha20Poly1305::new(),
+                0x1015_BEEF_0000_0001,
+            );
+            storage
+                .create_realm(&owner, user_realm, QuotaLimit::new(256, 8))
+                .unwrap();
+            let realm_cap = storage.unlock_realm(user_realm, key).unwrap();
+
+            let mut bundle = ContainerArchive::<4, 256>::new();
+            bundle
+                .put(ScopedPath::parse("manifest").unwrap(), b"app=notes")
+                .unwrap();
+            let installed = storage
+                .install_package(&realm_cap, notes_app, 1, &bundle, QuotaLimit::new(128, 4))
+                .unwrap();
+
+            storage
+                .write_data_entry(&installed.data_cap(), &note_path, b"Badger OS 1015PX ok!")
+                .unwrap();
+            let root = storage
+                .store()
+                .resolve_root(badger_storage::root_id_for(
+                    user_realm,
+                    notes_app,
+                    badger_storage::ContainerSpace::Data,
+                ))
+                .expect("committed encrypted data root");
+
+            // Inject sudden power loss during a second write -> uncommitted write fails, disk stays consistent!
+            storage
+                .store_mut()
+                .device_mut()
+                .arm(CrashPolicy::FailOnFlush { flush_number: 1 });
+            assert!(storage
+                .write_data_entry(&installed.data_cap(), &note_path, b"partial-uncommitted")
+                .is_err());
+
+            (storage.into_store().into_device().into_durable(), root)
+        };
+
+        // Verify PartitionedBlockDevice protected host LBA 0 from all Badger OS writes.
+        let mut check_mbr = [0u8; BLOCK_SIZE];
+        recovered_part
+            .inner_mut()
+            .read_block(BlockId::new(0), &mut check_mbr)
+            .unwrap();
+        assert_eq!(
+            check_mbr, host_linux_mbr,
+            "PartitionedBlockDevice protected host LBA 0 from all Badger OS writes"
+        );
+
+        // Cold-boot remount from the raw physical disk partition with zero fsck:
+        let mut remounted_store = LogStore::<_, 64, 16, 8, 4>::mount(recovered_part).unwrap();
+        assert_eq!(
+            remounted_store.resolve_root(badger_storage::root_id_for(
+                user_realm,
+                notes_app,
+                badger_storage::ContainerSpace::Data,
+            )),
+            Some(committed_root),
+            "CoW Merkle A/B superblock recovered exact committed encrypted realm root without fsck"
+        );
+        // Verify the ciphertext blob on disk is non-empty and encrypted (ChaCha20-Poly1305 AEAD).
+        let mut ciphertext = [0u8; 512];
+        let ct_len = remounted_store
+            .read_object(committed_root, &mut ciphertext)
+            .unwrap();
+        assert!(ct_len > 0);
+        // Plaintext note must NOT appear in cleartext on disk (ChaCha20-Poly1305 AEAD enforced).
+        assert!(!ciphertext[..ct_len]
+            .windows(b"Badger OS 1015PX ok!".len())
+            .any(|w| w == b"Badger OS 1015PX ok!"));
+    }
 }

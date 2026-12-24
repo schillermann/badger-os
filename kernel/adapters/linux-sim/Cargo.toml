@@ -15,6 +15,7 @@ badger-storage = { path = "../../../services/storage" }
 badger-store = { path = "../../../store" }
 
 [dev-dependencies]
+badger-ahci = { path = "../../../drivers/ahci" }
 badger-compositor = { path = "../../../services/compositor" }
 badger-dma = { path = "../../../dma" }
 badger-intent = { path = "../../../services/intent" }

@@ -490,6 +490,7 @@ impl<'a> WorkspacePolicyAudit<'a> {
 }
 
 const BUS_MASTER_DRIVER_CRATES: &[&str] = &[
+    "drivers/ahci",
     "drivers/virtio",
     "drivers/virtio-gpu",
     "drivers/virtio-input",

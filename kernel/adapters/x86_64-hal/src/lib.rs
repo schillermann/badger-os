@@ -18,6 +18,7 @@ pub mod io;
 pub mod iommu;
 pub mod limine;
 pub mod mmu;
+pub mod pci;
 pub mod platform;
 pub mod pte;
 pub mod ring3;
@@ -31,8 +32,8 @@ pub use acpi::{
     AcpiAuditEvent, AcpiBoardTopology, AcpiChecksum, AcpiDiscovery, AcpiFault, AcpiMemory,
     AcpiSdtHeader, AcpiTables, AuditedAcpi, BoundedAcpiMemory, ChecksumVerifiedAcpi,
     FakeAcpiMemory, HpetDescriptor, IoApicDescriptor, IommuUnit, IrqPolarity, IrqSourceOverride,
-    IrqTriggerMode, DMAR_SIGNATURE, HPET_SIGNATURE, IVRS_SIGNATURE, MADT_SIGNATURE, RSDP_SIGNATURE,
-    RSDP_V1_LEN, RSDP_V2_LEN, SDT_HEADER_LEN, XSDT_SIGNATURE,
+    IrqTriggerMode, McfgSegment, DMAR_SIGNATURE, HPET_SIGNATURE, IVRS_SIGNATURE, MADT_SIGNATURE,
+    MCFG_SIGNATURE, RSDP_SIGNATURE, RSDP_V1_LEN, RSDP_V2_LEN, SDT_HEADER_LEN, XSDT_SIGNATURE,
 };
 pub use apic::{
     ApicIrqChip, ApicTimer, ApicTimerCalibrator, CalibratedApicClock, CountedIrqChip, FakeTsc,
@@ -67,6 +68,13 @@ pub use limine::{
 pub use mmu::{
     CountedMmu, FakeTlbFence, PcidMode, PcidScopedMmu, SafeX86Mmu, WxGuardedMmu, X86Mmu,
     X86PageTable, X86TlbFence,
+};
+pub use pci::{
+    EcamConfigSpace, FakePciConfigSpace, PciBdf, PciConfigSpace, PciDeviceDescriptor,
+    PciEcamScanner, PCI_CLASS_MASS_STORAGE, PCI_CMD_BUS_MASTER, PCI_CMD_INTX_DISABLE,
+    PCI_CMD_MEMORY_SPACE, PCI_DEVICE_ICH7M_AHCI, PCI_PROGIF_AHCI, PCI_REG_BAR5,
+    PCI_REG_CLASS_REVISION, PCI_REG_COMMAND_STATUS, PCI_REG_HEADER_TYPE, PCI_REG_VENDOR_DEVICE,
+    PCI_SUBCLASS_SATA, PCI_VENDOR_INTEL,
 };
 pub use platform::{
     AuditedX86Platform, CpuidLeaf, CpuidSource, FakeCpuid, FakeX86CpuControl,

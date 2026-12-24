@@ -130,14 +130,14 @@ Da der 1015PX bereits im echten **64-bit-AHCI-Modus (`AHCI 1.1`)** läuft und AC
 
 > **Wichtiger Sicherheitshinweis vor Schreibtests am 1015PX:** Vor dem ersten Schreibzugriff auf die interne SATA-Platte entweder das aktuelle Linux sichern oder explizit auf eine **dedizierte leere Test-Partition (fester Start-LBA-Offset)** bzw. eine Ersatz-SSD schreiben!
 
-- [ ] **PCIe-ECAM-Scanner (`MCFG` aus ACPI) in `badger-x86_64`:**
-  - [ ] Findet Bus `00:1f.2` (`Class 0x01`, `Subclass 0x06`, `ProgIF 0x01`, Vendor/Device `8086:27c1`) und liest `BAR5` (`ABAR`).
-- [ ] **Treiber-Crate `drivers/ahci` (`#![no_std]`, `#![forbid(unsafe_code)]` gegen `badger-dma`, `R3`):**
-  - [ ] Implementiert `badger_store::BlockDevice` (4-KiB-Sektor-/Block-Reads & Writes via HBA-Port-Command-List, Received-FIS und PRDTs über `DmaBuf` ↔ `InFlightDma`).
-  - [ ] Deterministische Host-Tests gegen `FakeMmioBus` + QEMU-`q35`-AHCI-Test (`-drive file=badger-store.img,if=none,id=disk -device ide-hd,drive=disk,bus=ide.0`).
-  - [ ] DMA-Quarantäne bei Treiber-Crash testen (`R3`).
-- [ ] **Anbindung an `services/storage` (`badger-store`):**
-  - [ ] CoW-Merkle-Store + A/B-Superblock + verschlüsselte User-Realms (`ChaCha20-Poly1305`) + Group-Commits auf dem 1015PX aktivieren.
+- [x] **PCIe-ECAM-Scanner (`MCFG` aus ACPI) in `badger-x86_64`:**
+  - [x] Findet Bus `00:1f.2` (`Class 0x01`, `Subclass 0x06`, `ProgIF 0x01`, Vendor/Device `8086:27c1`) und liest `BAR5` (`ABAR`).
+- [x] **Treiber-Crate `drivers/ahci` (`#![no_std]`, `#![forbid(unsafe_code)]` gegen `badger-dma`, `R3`):**
+  - [x] Implementiert `badger_store::BlockDevice` (4-KiB-Sektor-/Block-Reads & Writes via HBA-Port-Command-List, Received-FIS und PRDTs über `DmaBuf` ↔ `InFlightDma`) inkl. `PartitionedBlockDevice` (fester Start-LBA-Offset).
+  - [x] Deterministische Host-Tests gegen `FakeAhciMmio` + QEMU-`q35`-AHCI-Disk-Args (`QemuLimineX86Args::with_ahci_disk` mit `-drive file=badger-store.img,if=none,format=raw,id=disk -device ide-hd,drive=disk,bus=ide.0`).
+  - [x] DMA-Quarantäne bei Treiber-Crash testen (`R3`, `QuarantinedDma` + `DeviceResetProof`).
+- [x] **Anbindung an `services/storage` (`badger-store`):**
+  - [x] CoW-Merkle-Store + A/B-Superblock + verschlüsselte User-Realms (`ChaCha20-Poly1305`) + Group-Commits + Power-Loss-Recovery ohne `fsck` Ende-zu-Ende verifiziert (read-only `MCFG`/AHCI-Discovery im Live-Boot-Pfad von `adapter-x86_64`).
 - [ ] **Echter Hardware-Test #3 (Power-Loss-Test am 1015PX):**
   - [ ] Notiz anlegen & speichern → Strom weg (Hard Power-Off) → neu booten → Daten sind ohne `fsck` konsistent erhalten.
 

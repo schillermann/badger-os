@@ -1,0 +1,12 @@
+[package]
+name = "badger-ahci"
+version = "0.1.0"
+edition = "2021"
+description = "Pure no_std, forbid(unsafe_code) 64-bit AHCI 1.1+ SATA block driver over badger-dma and badger-store::BlockDevice"
+license = "MIT"
+
+[dependencies]
+badger-abi = { path = "../../abi" }
+badger-dma = { path = "../../dma" }
+badger-store = { path = "../../store" }
+badger-x86_64 = { path = "../../kernel/adapters/x86_64-hal", default-features = false }

@@ -28,6 +28,8 @@ pub const DMAR_SIGNATURE: [u8; 4] = *b"DMAR";
 pub const IVRS_SIGNATURE: [u8; 4] = *b"IVRS";
 /// ACPI High Precision Event Timer (HPET) 4-byte signature.
 pub const HPET_SIGNATURE: [u8; 4] = *b"HPET";
+/// ACPI PCI Express Memory-Mapped Configuration (MCFG) 4-byte signature.
+pub const MCFG_SIGNATURE: [u8; 4] = *b"MCFG";
 
 /// Typed fault emitted during ACPI memory access or table discovery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -615,7 +617,63 @@ impl HpetDescriptor {
     }
 }
 
-/// Immutable x86_64 board hardware topology discovered from ACPI (`MADT` + `DMAR`/`IVRS` + `HPET`).
+/// Immutable PCI Express Enhanced Configuration Access Mechanism (ECAM) segment descriptor
+/// discovered from ACPI `MCFG`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct McfgSegment {
+    base_phys: u64,
+    segment_group: u16,
+    start_bus: u8,
+    end_bus: u8,
+}
+
+impl McfgSegment {
+    /// Primary code-free constructor.
+    #[must_use]
+    pub const fn new(base_phys: u64, segment_group: u16, start_bus: u8, end_bus: u8) -> Self {
+        Self {
+            base_phys,
+            segment_group,
+            start_bus,
+            end_bus,
+        }
+    }
+
+    /// Physical ECAM MMIO base address (typically `0xE000_0000` or `0xB000_0000`).
+    #[must_use]
+    pub const fn base_phys(self) -> u64 {
+        self.base_phys
+    }
+
+    /// PCI segment group number (`0` on single-root PCs such as the Asus Eee PC 1015PX).
+    #[must_use]
+    pub const fn segment_group(self) -> u16 {
+        self.segment_group
+    }
+
+    /// First PCI bus number covered by this ECAM window.
+    #[must_use]
+    pub const fn start_bus(self) -> u8 {
+        self.start_bus
+    }
+
+    /// Last PCI bus number covered by this ECAM window (inclusive).
+    #[must_use]
+    pub const fn end_bus(self) -> u8 {
+        self.end_bus
+    }
+
+    /// Total MMIO byte span covered by this ECAM window (`(end_bus - start_bus + 1) * 1 MiB`).
+    #[must_use]
+    pub const fn mmio_span(self) -> usize {
+        if self.end_bus < self.start_bus {
+            return 0;
+        }
+        ((self.end_bus - self.start_bus) as usize + 1) * (1024 * 1024)
+    }
+}
+
+/// Immutable x86_64 board hardware topology discovered from ACPI (`MADT` + `DMAR`/`IVRS` + `HPET` + `MCFG`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AcpiBoardTopology<
     const MAX_IOAPICS: usize = 4,
@@ -631,6 +689,7 @@ pub struct AcpiBoardTopology<
     iommus: [Option<IommuUnit>; MAX_IOMMUS],
     iommu_count: usize,
     hpet: Option<HpetDescriptor>,
+    mcfg: Option<McfgSegment>,
 }
 
 impl<const MAX_IOAPICS: usize, const MAX_OVERRIDES: usize, const MAX_IOMMUS: usize>
@@ -649,6 +708,7 @@ impl<const MAX_IOAPICS: usize, const MAX_OVERRIDES: usize, const MAX_IOMMUS: usi
             iommus: [None; MAX_IOMMUS],
             iommu_count: 0,
             hpet: None,
+            mcfg: None,
         }
     }
 
@@ -663,6 +723,19 @@ impl<const MAX_IOAPICS: usize, const MAX_OVERRIDES: usize, const MAX_IOMMUS: usi
     #[must_use]
     pub const fn hpet(&self) -> Option<HpetDescriptor> {
         self.hpet
+    }
+
+    /// Returns a new topology with the discovered PCIe ECAM [`McfgSegment`] attached.
+    #[must_use]
+    pub const fn with_mcfg(mut self, mcfg: McfgSegment) -> Self {
+        self.mcfg = Some(mcfg);
+        self
+    }
+
+    /// Returns the primary discovered PCIe ECAM [`McfgSegment`], if ACPI published an `MCFG` table.
+    #[must_use]
+    pub const fn mcfg(&self) -> Option<McfgSegment> {
+        self.mcfg
     }
 
     /// Returns a new topology with the 64-bit Local APIC base address updated.
@@ -1002,6 +1075,36 @@ impl<M: AcpiMemory> AcpiTables<M> {
             Ok(topology)
         }
     }
+
+    fn parse_mcfg(
+        &self,
+        phys: u64,
+        len: usize,
+        topology: AcpiBoardTopology,
+    ) -> Result<AcpiBoardTopology, AcpiFault> {
+        // MCFG header = 36-byte SDT header + 8 reserved bytes = 44 bytes, followed by 16-byte entries.
+        const MCFG_HEADER_LEN: usize = SDT_HEADER_LEN + 8;
+        const MCFG_ENTRY_LEN: usize = 16;
+        if len < MCFG_HEADER_LEN + MCFG_ENTRY_LEN {
+            return Err(AcpiFault::TableTooShort { phys, len });
+        }
+        let cursor = AcpiCursor::new(&self.memory);
+        let entry_phys = phys + MCFG_HEADER_LEN as u64;
+        let base_phys = cursor.u64_at(entry_phys)?;
+        let segment_group = cursor.u16_at(entry_phys + 8)?;
+        let start_bus = cursor.u8_at(entry_phys + 10)?;
+        let end_bus = cursor.u8_at(entry_phys + 11)?;
+        if base_phys != 0 && end_bus >= start_bus {
+            Ok(topology.with_mcfg(McfgSegment::new(
+                base_phys,
+                segment_group,
+                start_bus,
+                end_bus,
+            )))
+        } else {
+            Ok(topology)
+        }
+    }
 }
 
 /// Immutable validated `RSDP v2 -> XSDT` directory shared by [`AcpiTables`] and
@@ -1053,6 +1156,7 @@ impl<M: AcpiMemory> AcpiDiscovery for AcpiTables<M> {
         let mut dmar_location: Option<(u64, usize)> = None;
         let mut ivrs_location: Option<(u64, usize)> = None;
         let mut hpet_location: Option<(u64, usize)> = None;
+        let mut mcfg_location: Option<(u64, usize)> = None;
 
         for idx in 0..dir.entry_count() {
             let table_phys = dir.table_phys(&self.memory, idx)?;
@@ -1062,6 +1166,7 @@ impl<M: AcpiMemory> AcpiDiscovery for AcpiTables<M> {
                 DMAR_SIGNATURE => dmar_location = Some((table_phys, hdr.length())),
                 IVRS_SIGNATURE => ivrs_location = Some((table_phys, hdr.length())),
                 HPET_SIGNATURE => hpet_location = Some((table_phys, hdr.length())),
+                MCFG_SIGNATURE => mcfg_location = Some((table_phys, hdr.length())),
                 _ => {}
             }
         }
@@ -1076,6 +1181,9 @@ impl<M: AcpiMemory> AcpiDiscovery for AcpiTables<M> {
         }
         if let Some((hpet_phys, hpet_len)) = hpet_location {
             topology = self.parse_hpet(hpet_phys, hpet_len, topology)?;
+        }
+        if let Some((mcfg_phys, mcfg_len)) = mcfg_location {
+            topology = self.parse_mcfg(mcfg_phys, mcfg_len, topology)?;
         }
         Ok(topology)
     }
@@ -1472,5 +1580,39 @@ mod tests {
         assert_eq!(hpet.comparator_count(), 3);
         assert!(hpet.is_counter_64bit());
         assert_eq!(hpet.minimum_tick(), 128);
+    }
+
+    #[test]
+    fn acpi_discovers_mcfg_pcie_ecam_segment() {
+        let base = 0x000E_0000u64;
+        let rsdp_phys = base;
+        let xsdt_phys = base + 0x100;
+        let madt_phys = base + 0x200;
+        let mcfg_phys = base + 0x300;
+
+        let mut fixture = AcpiFixture::<2048>::new(base);
+        fixture.install_rsdp(rsdp_phys, xsdt_phys);
+        let mut xsdt_payload = [0u8; 16];
+        xsdt_payload[0..8].copy_from_slice(&madt_phys.to_le_bytes());
+        xsdt_payload[8..16].copy_from_slice(&mcfg_phys.to_le_bytes());
+        fixture.install_sdt(xsdt_phys, XSDT_SIGNATURE, 1, &xsdt_payload);
+        fixture.install_sdt(madt_phys, MADT_SIGNATURE, 4, &[0u8; 8]);
+
+        // MCFG payload = 8 reserved bytes + 16-byte allocation entry (total 60 bytes with header).
+        let mut mcfg_payload = [0u8; 24];
+        mcfg_payload[8..16].copy_from_slice(&0xE000_0000u64.to_le_bytes());
+        mcfg_payload[16..18].copy_from_slice(&0u16.to_le_bytes());
+        mcfg_payload[18] = 0; // start_bus
+        mcfg_payload[19] = 63; // end_bus
+        fixture.install_sdt(mcfg_phys, MCFG_SIGNATURE, 1, &mcfg_payload);
+
+        let mut acpi = ChecksumVerifiedAcpi::new(AcpiTables::new(&fixture.memory), &fixture.memory);
+        let topology = acpi.discover(rsdp_phys).unwrap();
+        let mcfg = topology.mcfg().expect("discovered MCFG segment");
+        assert_eq!(mcfg.base_phys(), 0xE000_0000);
+        assert_eq!(mcfg.segment_group(), 0);
+        assert_eq!(mcfg.start_bus(), 0);
+        assert_eq!(mcfg.end_bus(), 63);
+        assert_eq!(mcfg.mmio_span(), 64 * 1024 * 1024);
     }
 }

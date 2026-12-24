@@ -1027,10 +1027,11 @@ impl<P: ArtifactProfile> Task for QemuX86SmokeTest<'_, P> {
 }
 
 /// Immutable `qemu-system-x86_64` Legacy-BIOS (no OVMF, no PCID, no VT-d) command-line builder
-/// mirroring the Asus Eee PC 1015PX hardware profile for Limine ISO boot.
+/// mirroring the Asus Eee PC 1015PX hardware profile for Limine ISO boot, with optional AHCI disk.
 pub struct QemuLimineX86Args<'a> {
     iso_path: &'a Path,
     execution: QemuX86ExecutionMode,
+    ahci_disk: Option<&'a Path>,
 }
 
 impl<'a> QemuLimineX86Args<'a> {
@@ -1040,6 +1041,7 @@ impl<'a> QemuLimineX86Args<'a> {
         Self {
             iso_path,
             execution,
+            ahci_disk: None,
         }
     }
 
@@ -1053,6 +1055,13 @@ impl<'a> QemuLimineX86Args<'a> {
     #[must_use]
     pub const fn for_probe(iso_path: &'a Path) -> Self {
         Self::with_execution(iso_path, QemuX86ExecutionMode::AutomatedProbe)
+    }
+
+    /// Attaches a raw AHCI SATA disk image (`-drive file=...,if=none,format=raw,id=disk -device ide-hd,drive=disk,bus=ide.0`).
+    #[must_use]
+    pub const fn with_ahci_disk(mut self, disk_path: &'a Path) -> Self {
+        self.ahci_disk = Some(disk_path);
+        self
     }
 
     /// Renders the complete Legacy-BIOS `qemu-system-x86_64` argument vector.
@@ -1072,6 +1081,15 @@ impl<'a> QemuLimineX86Args<'a> {
             OsString::from("-cdrom"),
             self.iso_path.as_os_str().to_os_string(),
         ];
+        if let Some(disk) = self.ahci_disk {
+            let mut drive_arg = OsString::from("file=");
+            drive_arg.push(disk.as_os_str());
+            drive_arg.push(",if=none,format=raw,id=disk");
+            args.push(OsString::from("-drive"));
+            args.push(drive_arg);
+            args.push(OsString::from("-device"));
+            args.push(OsString::from("ide-hd,drive=disk,bus=ide.0"));
+        }
         if self.execution == QemuX86ExecutionMode::AutomatedProbe {
             args.push(OsString::from("-display"));
             args.push(OsString::from("none"));
@@ -1415,12 +1433,17 @@ mod tests {
         assert!(!interactive.contains(&String::from("-display")));
 
         let probe: Vec<String> = QemuLimineX86Args::for_probe(iso)
+            .with_ahci_disk(Path::new("/workspace/target/badger-store.img"))
             .as_args()
             .into_iter()
             .map(|s| s.to_string_lossy().into_owned())
             .collect();
         assert!(probe.contains(&String::from("-display")));
         assert!(probe.contains(&String::from("none")));
+        assert!(probe.contains(&String::from(
+            "file=/workspace/target/badger-store.img,if=none,format=raw,id=disk"
+        )));
+        assert!(probe.contains(&String::from("ide-hd,drive=disk,bus=ide.0")));
 
         let profile = X86LimineDesktopProfile::new();
         let mut transcript = X86BootTranscript::new(&profile);
