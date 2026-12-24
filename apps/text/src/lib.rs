@@ -57,11 +57,11 @@ pub use mode::{
 pub use session::{Clipboard, EditorSession, ViewState, MAX_CLIPBOARD_BYTES};
 pub use storage::{
     AuditedDocumentStore, AuditedNoteArchive, CommittedVault, DocumentAuditEvent, DocumentAuditLog,
-    DocumentAuditOp, DocumentStore, DocumentStoreFault, FakeDocumentStore, FakeNoteArchive,
-    GuardedNoteArchive, IndexedNoteStore, MaxBytesDocumentStore, MaxBytesNoteArchive, NoteArchive,
-    NoteTarget, NoteTitle, PortalFileStore, ReadOnlyDocumentStore, ReadOnlyNoteArchive,
-    RingDocumentLog, SaveStatus, SavedNote, VaultNoteStore, VersionedNoteArchive,
-    DEFAULT_DOC_AUDIT_CAP, DEFAULT_NOTE_AUTOSAVE_RETENTION,
+    DocumentAuditOp, DocumentFaultKind, DocumentStore, DocumentStoreFault, FakeDocumentStore,
+    FakeNoteArchive, GuardedNoteArchive, IndexedNoteStore, MaxBytesDocumentStore,
+    MaxBytesNoteArchive, NoteArchive, NoteTarget, NoteTitle, PortalFileStore,
+    ReadOnlyDocumentStore, ReadOnlyNoteArchive, RingDocumentLog, SaveStatus, SavedNote,
+    VaultNoteStore, VersionedNoteArchive, DEFAULT_DOC_AUDIT_CAP, DEFAULT_NOTE_AUTOSAVE_RETENTION,
 };
 pub use structure::{
     BoundedLens, ClampedLens, CodeLens, FakeStructureLens, ProseLens, StructureLens,
@@ -1545,5 +1545,39 @@ mod tests {
         assert_eq!(rec.title_binding(), TitleBinding::Pinned);
         assert_eq!(rec.tag_at(0), Some(urlaub));
         assert_eq!(rec.tag_at(1), Some(buero));
+    }
+
+    #[test]
+    fn document_fault_kind_projects_specific_storage_errors_for_en_and_de_status_chrome() {
+        use badger_storage::{CatalogFault, DeviceFault, StorageFault, StoreFault, VersionFault};
+
+        let en = EditorStrings::english();
+        let de = EditorStrings::german();
+
+        let timeout = DocumentStoreFault::Version(VersionFault::Store(StoreFault::Device(
+            DeviceFault::Timeout,
+        )));
+        assert_eq!(timeout.kind(), DocumentFaultKind::DiskTimeout);
+        assert_eq!(SaveStatus::Failed(timeout).label_in(en), "disk timeout");
+        assert_eq!(SaveStatus::Failed(timeout).label_in(de), "Laufwerk-Timeout");
+
+        let full = DocumentStoreFault::Catalog(CatalogFault::Storage(StorageFault::Store(
+            StoreFault::ReserveExhausted,
+        )));
+        assert_eq!(full.kind(), DocumentFaultKind::StorageFull);
+        assert_eq!(SaveStatus::Failed(full).label_in(en), "storage full");
+        assert_eq!(SaveStatus::Failed(full).label_in(de), "Speicher voll");
+
+        let reg_full = DocumentStoreFault::Version(VersionFault::RegistryFull);
+        assert_eq!(reg_full.kind(), DocumentFaultKind::RegistryFull);
+        assert_eq!(SaveStatus::Failed(reg_full).label_in(en), "catalog full");
+        assert_eq!(SaveStatus::Failed(reg_full).label_in(de), "Katalog voll");
+
+        let io = DocumentStoreFault::Version(VersionFault::Store(StoreFault::Device(
+            DeviceFault::IoError,
+        )));
+        assert_eq!(io.kind(), DocumentFaultKind::IoError);
+        assert_eq!(SaveStatus::Failed(io).label_in(en), "disk I/O error");
+        assert_eq!(SaveStatus::Failed(io).label_in(de), "Laufwerksfehler");
     }
 }

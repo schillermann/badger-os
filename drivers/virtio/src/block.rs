@@ -26,6 +26,55 @@ const VIRTIO_BLK_S_IOERR: u8 = 1;
 const VIRTIO_BLK_S_UNSUPP: u8 = 2;
 
 const DEFAULT_POLL_BUDGET: u32 = 1_000_000;
+const FLUSH_POLL_MULTIPLIER: u32 = 100;
+
+/// Immutable block I/O command encapsulating its VirtIO request type, target sector, DMA
+/// direction, and poll budget without boolean flag parameters (`R14`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockRequest<'a> {
+    Read(SectorId),
+    Write(SectorId, &'a [u8; SECTOR_SIZE]),
+    Flush,
+}
+
+impl<'a> BlockRequest<'a> {
+    const fn req_type(self) -> u32 {
+        match self {
+            Self::Read(_) => VIRTIO_BLK_T_IN,
+            Self::Write(_, _) => VIRTIO_BLK_T_OUT,
+            Self::Flush => VIRTIO_BLK_T_FLUSH,
+        }
+    }
+
+    const fn sector(self) -> SectorId {
+        match self {
+            Self::Read(sector) | Self::Write(sector, _) => sector,
+            Self::Flush => SectorId::new(0),
+        }
+    }
+
+    const fn data_direction(self) -> Option<DmaDirection> {
+        match self {
+            Self::Read(_) => Some(DmaDirection::FromDevice),
+            Self::Write(_, _) => Some(DmaDirection::ToDevice),
+            Self::Flush => None,
+        }
+    }
+
+    const fn write_payload(self) -> Option<&'a [u8; SECTOR_SIZE]> {
+        match self {
+            Self::Write(_, buf) => Some(buf),
+            Self::Read(_) | Self::Flush => None,
+        }
+    }
+
+    const fn poll_budget(self, base: u32) -> u32 {
+        match self {
+            Self::Read(_) | Self::Write(_, _) => base,
+            Self::Flush => base.saturating_mul(FLUSH_POLL_MULTIPLIER),
+        }
+    }
+}
 
 /// Hardware-inversion contract translating driver virtual buffer pointers to DMA physical addresses.
 pub trait AddressMap {
@@ -298,16 +347,31 @@ impl<'a, B: MmioRegisterBus, C: CacheCoherency, T: AddressMap> VirtioBlock<'a, B
         &self.transport
     }
 
-    fn execute_io(
-        &mut self,
-        req_type: u32,
-        sector: SectorId,
-        device_writes_data: bool,
-        include_data: bool,
-    ) -> Result<(), BlockFault> {
-        self.memory.header.req_type = req_type;
+    #[cfg(test)]
+    const fn with_poll_budget(mut self, poll_budget: u32) -> Self {
+        self.poll_budget = poll_budget;
+        self
+    }
+
+    fn execute_io(&mut self, request: BlockRequest<'_>) -> Result<(), BlockFault> {
+        // Never mutate DMA bounce buffers or submit overlapping chains while a previously
+        // timed-out request is still owned by the device (`G2`, prevents stale completions).
+        if self.memory.queue.in_flight_descriptors() > 0 {
+            if self.memory.queue.pop_used().is_some() {
+                let _ = self.transport.acknowledge_interrupt();
+                fence(Ordering::SeqCst);
+            }
+            if self.memory.queue.in_flight_descriptors() > 0 {
+                return Err(BlockFault::Transport(VirtioFault::DeviceTimeout));
+            }
+        }
+
+        if let Some(payload) = request.write_payload() {
+            self.memory.sector.bytes.copy_from_slice(payload);
+        }
+        self.memory.header.req_type = request.req_type();
         self.memory.header.reserved = 0;
-        self.memory.header.sector = sector.raw();
+        self.memory.header.sector = request.sector().raw();
         self.memory.status.byte.store(0xff, Ordering::Release);
 
         let hdr_phys = self
@@ -323,12 +387,7 @@ impl<'a, B: MmioRegisterBus, C: CacheCoherency, T: AddressMap> VirtioBlock<'a, B
         self.cache
             .prepare(DmaAddress::new(hdr_phys), 16, DmaDirection::ToDevice)
             .map_err(|e| BlockFault::Transport(VirtioFault::Cache(e)))?;
-        if include_data {
-            let dir = if device_writes_data {
-                DmaDirection::FromDevice
-            } else {
-                DmaDirection::ToDevice
-            };
+        if let Some(dir) = request.data_direction() {
             self.cache
                 .prepare(DmaAddress::new(data_phys), SECTOR_SIZE, dir)
                 .map_err(|e| BlockFault::Transport(VirtioFault::Cache(e)))?;
@@ -337,31 +396,36 @@ impl<'a, B: MmioRegisterBus, C: CacheCoherency, T: AddressMap> VirtioBlock<'a, B
             .prepare(DmaAddress::new(status_phys), 1, DmaDirection::FromDevice)
             .map_err(|e| BlockFault::Transport(VirtioFault::Cache(e)))?;
 
-        let push_result = if include_data {
-            let data_desc = if device_writes_data {
-                DescEntry::device_write(data_phys, SECTOR_SIZE as u32)
-            } else {
-                DescEntry::device_read(data_phys, SECTOR_SIZE as u32)
-            };
-            self.memory.queue.push_chain(&[
+        let push_result = match request.data_direction() {
+            Some(DmaDirection::FromDevice) => self.memory.queue.push_chain(&[
                 DescEntry::device_read(hdr_phys, 16),
-                data_desc,
+                DescEntry::device_write(data_phys, SECTOR_SIZE as u32),
                 DescEntry::device_write(status_phys, 1),
-            ])
-        } else {
-            self.memory.queue.push_chain(&[
+            ]),
+            Some(DmaDirection::ToDevice) => self.memory.queue.push_chain(&[
+                DescEntry::device_read(hdr_phys, 16),
+                DescEntry::device_read(data_phys, SECTOR_SIZE as u32),
+                DescEntry::device_write(status_phys, 1),
+            ]),
+            Some(DmaDirection::Bidirectional) => self.memory.queue.push_chain(&[
+                DescEntry::device_read(hdr_phys, 16),
+                DescEntry::device_write(data_phys, SECTOR_SIZE as u32),
+                DescEntry::device_write(status_phys, 1),
+            ]),
+            None => self.memory.queue.push_chain(&[
                 DescEntry::device_read(hdr_phys, 16),
                 DescEntry::device_write(status_phys, 1),
-            ])
+            ]),
         };
 
         push_result.map_err(|e| BlockFault::Transport(VirtioFault::Queue(e)))?;
         self.transport.notify_queue(0);
 
+        let budget = request.poll_budget(self.poll_budget);
         let mut spins = 0_u32;
         while self.memory.queue.pop_used().is_none() {
             spins += 1;
-            if spins >= self.poll_budget {
+            if spins >= budget {
                 return Err(BlockFault::Transport(VirtioFault::DeviceTimeout));
             }
             core::hint::spin_loop();
@@ -369,7 +433,7 @@ impl<'a, B: MmioRegisterBus, C: CacheCoherency, T: AddressMap> VirtioBlock<'a, B
         let _ = self.transport.acknowledge_interrupt();
         fence(Ordering::SeqCst);
 
-        if include_data && device_writes_data {
+        if request.data_direction() == Some(DmaDirection::FromDevice) {
             self.cache
                 .finish(
                     DmaAddress::new(data_phys),
@@ -409,7 +473,7 @@ impl<B: MmioRegisterBus, C: CacheCoherency, T: AddressMap> BlockDevice
                 limit: self.sectors,
             });
         }
-        self.execute_io(VIRTIO_BLK_T_IN, sector, true, true)?;
+        self.execute_io(BlockRequest::Read(sector))?;
         buf.copy_from_slice(&self.memory.sector.bytes);
         Ok(())
     }
@@ -428,15 +492,14 @@ impl<B: MmioRegisterBus, C: CacheCoherency, T: AddressMap> BlockDevice
                 limit: self.sectors,
             });
         }
-        self.memory.sector.bytes.copy_from_slice(buf);
-        self.execute_io(VIRTIO_BLK_T_OUT, sector, false, true)
+        self.execute_io(BlockRequest::Write(sector, buf))
     }
 
     fn flush(&mut self) -> Result<(), BlockFault> {
         if !self.supports_flush {
             return Ok(());
         }
-        self.execute_io(VIRTIO_BLK_T_FLUSH, SectorId::new(0), false, false)
+        self.execute_io(BlockRequest::Flush)
     }
 }
 
@@ -761,5 +824,63 @@ mod tests {
             Err(BlockFault::ReadOnly)
         );
         assert_eq!(ro.flush(), Err(BlockFault::ReadOnly));
+    }
+
+    #[test]
+    fn virtio_block_refuses_overlap_after_timeout_and_reclaims_late_completion() {
+        use badger_dma::CoherentCache;
+
+        use crate::transport::FakeVirtioBus;
+
+        let mut bus = FakeVirtioBus::new(VirtioDeviceKind::Block, VIRTIO_BLK_F_FLUSH);
+        bus.set_config_u64(0, 16);
+        let mut mem = VirtioBlkMemory::new();
+        let mut blk = VirtioBlock::initialize(
+            VirtioMmioTransport::new(bus),
+            &mut mem,
+            CoherentCache::new(),
+            IdentityMap::new(),
+        )
+        .expect("init virtio block")
+        .with_poll_budget(4);
+
+        assert_eq!(
+            BlockRequest::Flush.poll_budget(DEFAULT_POLL_BUDGET),
+            DEFAULT_POLL_BUDGET * FLUSH_POLL_MULTIPLIER
+        );
+
+        // First flush times out with 2 descriptors still owned by the device.
+        assert_eq!(
+            blk.flush(),
+            Err(BlockFault::Transport(VirtioFault::DeviceTimeout))
+        );
+        assert_eq!(blk.transport().bus().notify_count(), 1);
+        assert_eq!(blk.memory.queue.in_flight_descriptors(), 2);
+
+        // Overlapping write must fail immediately without touching DMA sector buffer or ringing
+        // the queue doorbell again.
+        let payload = [0xA5_u8; SECTOR_SIZE];
+        assert_eq!(
+            blk.write_sector(SectorId::new(1), &payload),
+            Err(BlockFault::Transport(VirtioFault::DeviceTimeout))
+        );
+        assert_eq!(blk.transport().bus().notify_count(), 1);
+        assert_eq!(blk.memory.sector.bytes, [0_u8; SECTOR_SIZE]);
+
+        // Device finishes the late flush; next call reclaims the stale completion BEFORE
+        // submitting its own request (never mistaking the late completion for its own).
+        blk.memory
+            .status
+            .byte
+            .store(VIRTIO_BLK_S_OK, Ordering::Release);
+        blk.memory.queue.complete_simulated(0, 1);
+
+        assert_eq!(
+            blk.write_sector(SectorId::new(1), &payload),
+            Err(BlockFault::Transport(VirtioFault::DeviceTimeout))
+        );
+        assert_eq!(blk.transport().bus().notify_count(), 2);
+        assert_eq!(blk.memory.sector.bytes, payload);
+        assert_eq!(blk.memory.queue.in_flight_descriptors(), 3);
     }
 }

@@ -241,6 +241,10 @@ pub enum ErrorNoticeKind {
     StorageFull,
     /// Document catalog or version registry reached its capacity ceiling.
     RegistryFull,
+    /// Storage device did not finish writing or flushing within its wait budget.
+    DiskTimeout,
+    /// Storage device reported a hardware I/O error.
+    DiskIoError,
     /// Document save failed.
     SaveFailed,
     /// Document rename command failed to persist.

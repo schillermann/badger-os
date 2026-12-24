@@ -93,7 +93,7 @@ struct OverlayText {
     power_footer: &'static str,
     shortcuts_header: &'static str,
     shortcuts_footer: &'static str,
-    error_notices: [ErrorModalText; 6],
+    error_notices: [ErrorModalText; 8],
 }
 
 const EN_TYPING_HINTS: [KeyHint; 9] = [
@@ -258,6 +258,18 @@ const EN_OVERLAY: OverlayText = OverlayText {
             "STORAGE ERROR",
             "OPEN FAILED",
             "The selected document could not be loaded.",
+            "[ENTER / ESC] CLOSE",
+        ),
+        ErrorModalText::new(
+            "STORAGE ERROR",
+            "DISK TIMEOUT",
+            "The storage device did not finish writing in time.",
+            "[ENTER / ESC] CLOSE",
+        ),
+        ErrorModalText::new(
+            "STORAGE ERROR",
+            "DISK I/O ERROR",
+            "The storage device reported a hardware I/O error.",
             "[ENTER / ESC] CLOSE",
         ),
     ],
@@ -427,6 +439,18 @@ const DE_OVERLAY: OverlayText = OverlayText {
             "Das ausgewählte Dokument konnte nicht geladen werden.",
             "[ENTER / ESC] SCHLIESSEN",
         ),
+        ErrorModalText::new(
+            "SPEICHERFEHLER",
+            "LAUFWERK-TIMEOUT",
+            "Das Laufwerk hat den Schreibvorgang nicht rechtzeitig beendet.",
+            "[ENTER / ESC] SCHLIESSEN",
+        ),
+        ErrorModalText::new(
+            "SPEICHERFEHLER",
+            "LAUFWERKSFEHLER",
+            "Das Laufwerk hat einen Hardware-I/O-Fehler gemeldet.",
+            "[ENTER / ESC] SCHLIESSEN",
+        ),
     ],
 };
 
@@ -546,6 +570,8 @@ impl DesktopStrings {
             ErrorNoticeKind::RenameFailed => self.overlay.error_notices[3],
             ErrorNoticeKind::TagFailed => self.overlay.error_notices[4],
             ErrorNoticeKind::OpenFailed => self.overlay.error_notices[5],
+            ErrorNoticeKind::DiskTimeout => self.overlay.error_notices[6],
+            ErrorNoticeKind::DiskIoError => self.overlay.error_notices[7],
         }
     }
 

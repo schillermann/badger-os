@@ -1695,5 +1695,31 @@ mod tests {
         let content = modal_hints.content();
         assert_eq!(content.regions(), RegionStrip::Hidden);
         assert_eq!(content.actions()[0].action(), "SCHLIESSEN");
+
+        // Specific disk timeout & I/O notices localize cleanly in EN and DE.
+        assert_eq!(
+            DesktopStrings::english()
+                .error_modal_text(ErrorNoticeKind::DiskTimeout)
+                .title(),
+            "DISK TIMEOUT"
+        );
+        assert_eq!(
+            DesktopStrings::german()
+                .error_modal_text(ErrorNoticeKind::DiskTimeout)
+                .title(),
+            "LAUFWERK-TIMEOUT"
+        );
+        assert_eq!(
+            DesktopStrings::english()
+                .error_modal_text(ErrorNoticeKind::DiskIoError)
+                .title(),
+            "DISK I/O ERROR"
+        );
+        assert_eq!(
+            DesktopStrings::german()
+                .error_modal_text(ErrorNoticeKind::DiskIoError)
+                .title(),
+            "LAUFWERKSFEHLER"
+        );
     }
 }

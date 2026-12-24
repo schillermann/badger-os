@@ -54,6 +54,18 @@ pub enum StoreFault {
     UncommittedChanges,
 }
 
+impl StoreFault {
+    /// Extracts the underlying [`DeviceFault`] whether raised directly on log I/O or via A/B
+    /// superblock persistence (`G4`).
+    #[must_use]
+    pub const fn device_fault(self) -> Option<DeviceFault> {
+        match self {
+            Self::Device(fault) | Self::Superblock(SuperblockFault::Device(fault)) => Some(fault),
+            _ => None,
+        }
+    }
+}
+
 impl From<DeviceFault> for StoreFault {
     fn from(fault: DeviceFault) -> Self {
         Self::Device(fault)

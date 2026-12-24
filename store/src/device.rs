@@ -51,6 +51,8 @@ pub enum DeviceFault {
     PowerLoss,
     /// Underlying hardware I/O error.
     IoError,
+    /// Block device did not complete I/O within its wait budget.
+    Timeout,
     /// Volatile write-back cache capacity exceeded before flush.
     CacheFull,
 }
@@ -64,6 +66,7 @@ impl fmt::Display for DeviceFault {
             Self::ReadOnly => write!(f, "block device is read-only"),
             Self::PowerLoss => write!(f, "power loss interrupted block I/O"),
             Self::IoError => write!(f, "block device I/O error"),
+            Self::Timeout => write!(f, "block device I/O timed out"),
             Self::CacheFull => write!(f, "volatile write-back cache exhausted before flush"),
         }
     }

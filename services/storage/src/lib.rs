@@ -27,7 +27,9 @@ pub mod service;
 pub mod tree;
 pub mod version;
 
-pub use badger_store::{ContentHash, GcReport, ObjectStore, RootId, SharedObjectStore, StoreFault};
+pub use badger_store::{
+    ContentHash, DeviceFault, GcReport, ObjectStore, RootId, SharedObjectStore, StoreFault,
+};
 pub use catalog::{
     AuditedContentIndex, CachedContentIndex, CatalogAuditEvent, CatalogFault, CatalogFilter,
     ContentCatalog, ContentIndex, ContentKind, ContentRecord, ContentTag, ContentTagStore,

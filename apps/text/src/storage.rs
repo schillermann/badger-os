@@ -13,10 +13,10 @@
 
 use badger_storage::{
     CatalogFault, ContentCatalog, ContentHash, ContentIndex, ContentKind, ContentRecord,
-    ContentTag, ContentTagStore, ContentTitle, ContentTitleStore, ContentVault, EntryKind,
-    FakeContentIndex, FakeVersionedObjects, GcReport, ObjectId, PathTree, ProjectFault,
-    ProjectTreePortal, RetainedVersionStore, ScopedPath, TitleBinding, TreeFault, VersionFault,
-    VersionHistory, VersionKind, VersionedObjects, MAX_CONTENT_TITLE_LEN,
+    ContentTag, ContentTagStore, ContentTitle, ContentTitleStore, ContentVault, DeviceFault,
+    EntryKind, FakeContentIndex, FakeVersionedObjects, GcReport, ObjectId, PathTree, ProjectFault,
+    ProjectTreePortal, RetainedVersionStore, ScopedPath, StorageFault, StoreFault, TitleBinding,
+    TreeFault, VersionFault, VersionHistory, VersionKind, VersionedObjects, MAX_CONTENT_TITLE_LEN,
 };
 
 use crate::buffer::{TextBuffer, TextFault, DEFAULT_DOC_BYTES};
@@ -49,6 +49,65 @@ pub enum DocumentStoreFault {
     /// Save exceeded the byte budget enforced by [`MaxBytesDocumentStore`] or
     /// [`MaxBytesNoteArchive`].
     LimitExceeded { bytes: usize, limit: usize },
+}
+
+/// Flat domain classification of a [`DocumentStoreFault`] so UI chrome and compositor error
+/// notices never dissect deeply nested storage/version/device fault variants (`G4`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DocumentFaultKind {
+    /// Save rejected because the target store is read-only.
+    ReadOnly,
+    /// Document exceeded configured byte capacity.
+    TooLarge,
+    /// Persistent log store has no writable blocks left.
+    StorageFull,
+    /// Document catalog or version registry reached its object limit.
+    RegistryFull,
+    /// Block device did not complete write or flush within its wait budget.
+    DiskTimeout,
+    /// Block device reported a hardware I/O or power-loss fault.
+    IoError,
+    /// Any other storage, portal, or encoding failure.
+    Other,
+}
+
+impl DocumentStoreFault {
+    const fn classify_store(fault: StoreFault) -> DocumentFaultKind {
+        match fault {
+            StoreFault::ReserveExhausted => DocumentFaultKind::StorageFull,
+            other => match other.device_fault() {
+                Some(DeviceFault::Timeout) => DocumentFaultKind::DiskTimeout,
+                Some(DeviceFault::ReadOnly) => DocumentFaultKind::ReadOnly,
+                Some(
+                    DeviceFault::IoError
+                    | DeviceFault::PowerLoss
+                    | DeviceFault::OutOfBounds { .. }
+                    | DeviceFault::CacheFull,
+                ) => DocumentFaultKind::IoError,
+                None => DocumentFaultKind::Other,
+            },
+        }
+    }
+
+    /// Projects this nested fault onto its flat [`DocumentFaultKind`] (`G4`).
+    #[must_use]
+    pub const fn kind(self) -> DocumentFaultKind {
+        match self {
+            Self::ReadOnly
+            | Self::Version(VersionFault::ReadOnly)
+            | Self::Catalog(CatalogFault::ReadOnly) => DocumentFaultKind::ReadOnly,
+            Self::LimitExceeded { .. } | Self::Version(VersionFault::LimitExceeded { .. }) => {
+                DocumentFaultKind::TooLarge
+            }
+            Self::Version(VersionFault::RegistryFull)
+            | Self::Catalog(CatalogFault::CatalogFull) => DocumentFaultKind::RegistryFull,
+            Self::Version(VersionFault::Store(store))
+            | Self::Catalog(CatalogFault::Storage(StorageFault::Store(store))) => {
+                Self::classify_store(store)
+            }
+            _ => DocumentFaultKind::Other,
+        }
+    }
 }
 
 impl From<VersionFault> for DocumentStoreFault {
@@ -667,9 +726,15 @@ impl SaveStatus {
         match self {
             Self::Unsaved => strings.status_unsaved(),
             Self::Saved { .. } => strings.status_saved(),
-            Self::Failed(DocumentStoreFault::ReadOnly) => strings.status_read_only(),
-            Self::Failed(DocumentStoreFault::LimitExceeded { .. }) => strings.status_too_large(),
-            Self::Failed(_) => strings.status_save_error(),
+            Self::Failed(fault) => match fault.kind() {
+                DocumentFaultKind::ReadOnly => strings.status_read_only(),
+                DocumentFaultKind::TooLarge => strings.status_too_large(),
+                DocumentFaultKind::StorageFull => strings.status_storage_full(),
+                DocumentFaultKind::RegistryFull => strings.status_catalog_full(),
+                DocumentFaultKind::DiskTimeout => strings.status_disk_timeout(),
+                DocumentFaultKind::IoError => strings.status_io_error(),
+                DocumentFaultKind::Other => strings.status_save_error(),
+            },
         }
     }
 

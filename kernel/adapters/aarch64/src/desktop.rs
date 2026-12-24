@@ -47,23 +47,23 @@ use badger_storage::{
     CatalogFault, ContentCatalog, ContentHash, ContentIndex, ContentKind, ContentTag,
     ContentTagStore, ContentTitle, ContentTitleStore, ObjectStore, QuotaLimit, RealmId,
     RetainedVersionStore, RootId, SharedObjectStore, StorageFault, StoreContentIndex,
-    StoreVersionedObjects, TitleBinding, VersionFault, VersionHistory, VersionKind,
-    VersionedObjects,
+    StoreVersionedObjects, TitleBinding, VersionHistory, VersionKind, VersionedObjects,
 };
 use badger_store::{
     BlockDevice as StoreBlockDevice, BlockId, DeviceFault, FakeRamDisk, LogStore, StoreFault,
     SuperblockPair, BLOCK_SIZE as STORE_BLOCK_SIZE,
 };
 use badger_text::{
-    ClampedLens, Clipboard, DiagnosticList, DocumentKind, DocumentStoreFault, DualModeKeymap,
-    EditorAction, EditorCommands, EditorSession, GuardedNoteArchive, Keymap, ModeHudUi,
-    NoteArchive, NoteSnapshot, NullDiagnostics, PersistedNotesHost, ProseLens, RingDocumentLog,
-    SaveChromeHost, SaveStatus, TextBuffer, TextDocumentHost, TextKey, TextViewportUi,
-    VersionedNoteArchive, ViewState, DEFAULT_NOTE_AUTOSAVE_RETENTION, DEFAULT_VIEWPORT_LINES,
+    ClampedLens, Clipboard, DiagnosticList, DocumentFaultKind, DocumentKind, DocumentStoreFault,
+    DualModeKeymap, EditorAction, EditorCommands, EditorSession, GuardedNoteArchive, Keymap,
+    ModeHudUi, NoteArchive, NoteSnapshot, NullDiagnostics, PersistedNotesHost, ProseLens,
+    RingDocumentLog, SaveChromeHost, SaveStatus, TextBuffer, TextDocumentHost, TextKey,
+    TextViewportUi, VersionedNoteArchive, ViewState, DEFAULT_NOTE_AUTOSAVE_RETENTION,
+    DEFAULT_VIEWPORT_LINES,
 };
 use badger_virtio::{
     BlockDevice as VirtioBlockDevice, BlockFault, BoundedBlock, LinearOffsetMap, SectorId,
-    VirtioBlkMemory, VirtioBlock, VirtioDeviceKind, VirtioMmioTransport,
+    VirtioBlkMemory, VirtioBlock, VirtioDeviceKind, VirtioFault, VirtioMmioTransport,
 };
 use badger_virtio_gpu::{
     ClippedDisplay, DirectScanout, DisplayGeometry, GpuDisplay, GpuFault, ObservedDisplay,
@@ -203,6 +203,21 @@ impl<B> VirtioStoreBlock<B> {
     const fn new(origin: B) -> Self {
         Self { origin }
     }
+
+    const fn map_fault(err: BlockFault, block: Option<BlockId>) -> DeviceFault {
+        match err {
+            BlockFault::OutOfBounds { sector, limit } => DeviceFault::OutOfBounds {
+                block: match block {
+                    Some(id) => id,
+                    None => BlockId::new(sector.raw()),
+                },
+                limit,
+            },
+            BlockFault::ReadOnly => DeviceFault::ReadOnly,
+            BlockFault::Transport(VirtioFault::DeviceTimeout) => DeviceFault::Timeout,
+            _ => DeviceFault::IoError,
+        }
+    }
 }
 
 impl<B: VirtioBlockDevice> StoreBlockDevice for VirtioStoreBlock<B> {
@@ -217,13 +232,7 @@ impl<B: VirtioBlockDevice> StoreBlockDevice for VirtioStoreBlock<B> {
     ) -> Result<(), DeviceFault> {
         self.origin
             .read_sector(SectorId::new(id.raw()), buf)
-            .map_err(|err| match err {
-                BlockFault::OutOfBounds { limit, .. } => {
-                    DeviceFault::OutOfBounds { block: id, limit }
-                }
-                BlockFault::ReadOnly => DeviceFault::ReadOnly,
-                _ => DeviceFault::IoError,
-            })
+            .map_err(|err| Self::map_fault(err, Some(id)))
     }
 
     fn write_block(
@@ -233,20 +242,13 @@ impl<B: VirtioBlockDevice> StoreBlockDevice for VirtioStoreBlock<B> {
     ) -> Result<(), DeviceFault> {
         self.origin
             .write_sector(SectorId::new(id.raw()), buf)
-            .map_err(|err| match err {
-                BlockFault::OutOfBounds { limit, .. } => {
-                    DeviceFault::OutOfBounds { block: id, limit }
-                }
-                BlockFault::ReadOnly => DeviceFault::ReadOnly,
-                _ => DeviceFault::IoError,
-            })
+            .map_err(|err| Self::map_fault(err, Some(id)))
     }
 
     fn flush(&mut self) -> Result<(), DeviceFault> {
-        self.origin.flush().map_err(|err| match err {
-            BlockFault::ReadOnly => DeviceFault::ReadOnly,
-            _ => DeviceFault::IoError,
-        })
+        self.origin
+            .flush()
+            .map_err(|err| Self::map_fault(err, None))
     }
 }
 
@@ -848,21 +850,27 @@ impl StorageErrorNotice {
             CatalogFault::Storage(StorageFault::Store(StoreFault::ReserveExhausted)) => {
                 ErrorNoticeKind::StorageFull
             }
+            CatalogFault::Storage(StorageFault::Store(store)) => match store.device_fault() {
+                Some(DeviceFault::Timeout) => ErrorNoticeKind::DiskTimeout,
+                Some(
+                    DeviceFault::IoError
+                    | DeviceFault::PowerLoss
+                    | DeviceFault::OutOfBounds { .. }
+                    | DeviceFault::CacheFull,
+                ) => ErrorNoticeKind::DiskIoError,
+                _ => fallback,
+            },
             _ => fallback,
         };
         Self::new(kind)
     }
 
     const fn from_document(fault: DocumentStoreFault, fallback: ErrorNoticeKind) -> Self {
-        let kind = match fault {
-            DocumentStoreFault::Version(VersionFault::RegistryFull)
-            | DocumentStoreFault::Catalog(CatalogFault::CatalogFull) => {
-                ErrorNoticeKind::RegistryFull
-            }
-            DocumentStoreFault::Version(VersionFault::Store(StoreFault::ReserveExhausted))
-            | DocumentStoreFault::Catalog(CatalogFault::Storage(StorageFault::Store(
-                StoreFault::ReserveExhausted,
-            ))) => ErrorNoticeKind::StorageFull,
+        let kind = match fault.kind() {
+            DocumentFaultKind::RegistryFull => ErrorNoticeKind::RegistryFull,
+            DocumentFaultKind::StorageFull => ErrorNoticeKind::StorageFull,
+            DocumentFaultKind::DiskTimeout => ErrorNoticeKind::DiskTimeout,
+            DocumentFaultKind::IoError => ErrorNoticeKind::DiskIoError,
             _ => fallback,
         };
         Self::new(kind)
@@ -3340,27 +3348,19 @@ impl DesktopSession {
         }
 
         let before_lang = self.settings.get().language();
-        let before_failed = self
-            .workspace
-            .focused_id()
-            .and_then(|id| apps.save_status(id))
-            .is_some_and(|st| matches!(st, SaveStatus::Failed(_)));
         if self.handle_app_input(event, &metrics, apps) {
             let after_lang = self.settings.get().language();
             if after_lang != before_lang {
                 self.sync_language(after_lang, apps);
             }
-            if !before_failed {
-                if let Some(SaveStatus::Failed(fault)) = self
-                    .workspace
-                    .focused_id()
-                    .and_then(|id| apps.save_status(id))
-                {
-                    self.show_error(
-                        StorageErrorNotice::from_document(fault, ErrorNoticeKind::SaveFailed)
-                            .kind(),
-                    );
-                }
+            if let Some(SaveStatus::Failed(fault)) = self
+                .workspace
+                .focused_id()
+                .and_then(|id| apps.save_status(id))
+            {
+                self.show_error(
+                    StorageErrorNotice::from_document(fault, ErrorNoticeKind::SaveFailed).kind(),
+                );
             }
             self.sync_focused_title(apps);
             if let Some(req) = apps.take_pending_open() {
@@ -4115,28 +4115,8 @@ impl<'a, P: MachinePower, A: SessionAuthority> GatedDesktop<'a, P, A> {
         match &mut self.phase {
             SessionPhase::Active { desktop, .. } => {
                 let peek_changed = desktop.observe_peek(now_ms);
-                let before_failed = desktop
-                    .workspace
-                    .focused_id()
-                    .and_then(|id| self.apps.save_status(id))
-                    .is_some_and(|st| matches!(st, SaveStatus::Failed(_)));
                 let saved = self.apps.tick();
                 if saved {
-                    if !before_failed {
-                        if let Some(SaveStatus::Failed(fault)) = desktop
-                            .workspace
-                            .focused_id()
-                            .and_then(|id| self.apps.save_status(id))
-                        {
-                            desktop.show_error(
-                                StorageErrorNotice::from_document(
-                                    fault,
-                                    ErrorNoticeKind::SaveFailed,
-                                )
-                                .kind(),
-                            );
-                        }
-                    }
                     desktop.sync_focused_title(&self.apps);
                 }
                 peek_changed || saved

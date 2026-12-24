@@ -268,6 +268,10 @@ struct EditorCatalog {
     status_save_error: &'static str,
     status_read_only: &'static str,
     status_too_large: &'static str,
+    status_storage_full: &'static str,
+    status_catalog_full: &'static str,
+    status_disk_timeout: &'static str,
+    status_io_error: &'static str,
     default_note_title: &'static str,
 }
 
@@ -296,6 +300,10 @@ const EN_CATALOG: EditorCatalog = EditorCatalog {
     status_save_error: "save error",
     status_read_only: "read-only",
     status_too_large: "too large",
+    status_storage_full: "storage full",
+    status_catalog_full: "catalog full",
+    status_disk_timeout: "disk timeout",
+    status_io_error: "disk I/O error",
     default_note_title: "Note",
 };
 
@@ -324,6 +332,10 @@ const DE_CATALOG: EditorCatalog = EditorCatalog {
     status_save_error: "Speicherfehler",
     status_read_only: "schreibgeschützt",
     status_too_large: "zu groß",
+    status_storage_full: "Speicher voll",
+    status_catalog_full: "Katalog voll",
+    status_disk_timeout: "Laufwerk-Timeout",
+    status_io_error: "Laufwerksfehler",
     default_note_title: "Notiz",
 };
 
@@ -428,6 +440,30 @@ impl EditorStrings {
     #[must_use]
     pub const fn status_too_large(self) -> &'static str {
         self.catalog.status_too_large
+    }
+
+    /// Localized label when persistent storage has no writable space left.
+    #[must_use]
+    pub const fn status_storage_full(self) -> &'static str {
+        self.catalog.status_storage_full
+    }
+
+    /// Localized label when the document catalog or version registry is full.
+    #[must_use]
+    pub const fn status_catalog_full(self) -> &'static str {
+        self.catalog.status_catalog_full
+    }
+
+    /// Localized label when the storage device timed out during write or flush.
+    #[must_use]
+    pub const fn status_disk_timeout(self) -> &'static str {
+        self.catalog.status_disk_timeout
+    }
+
+    /// Localized label when the storage device reported a hardware I/O error.
+    #[must_use]
+    pub const fn status_io_error(self) -> &'static str {
+        self.catalog.status_io_error
     }
 
     /// Localized fallback title for a blank note (e.g. `"Note"` / `"Notiz"`).
