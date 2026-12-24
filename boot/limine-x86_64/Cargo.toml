@@ -1,0 +1,22 @@
+[package]
+name = "boot-limine-x86_64"
+version = "0.1.0"
+edition = "2021"
+description = "Dedicated x86_64 Limine Boot Protocol higher-half boot shim (Legacy BIOS + UEFI hybrid) for Badger OS"
+license = "MIT"
+
+[features]
+default = ["profile-desktop"]
+profile-desktop = ["adapter-x86_64/profile-desktop", "badger-x86_64/gop"]
+profile-headless = ["adapter-x86_64/profile-headless"]
+
+[dependencies]
+adapter-x86_64 = { path = "../../kernel/adapters/x86_64", default-features = false }
+badger-core = { path = "../../kernel/core" }
+badger-x86_64 = { path = "../../kernel/adapters/x86_64-hal", default-features = false }
+
+[[bin]]
+name = "badger-limine-x86_64"
+path = "src/main.rs"
+test = false
+bench = false

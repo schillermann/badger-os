@@ -285,6 +285,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "boot-limine-x86_64"
+version = "0.1.0"
+dependencies = [
+ "adapter-x86_64",
+ "badger-core",
+ "badger-x86_64",
+]
+
+[[package]]
 name = "boot-uefi-x86_64"
 version = "0.1.0"
 dependencies = [

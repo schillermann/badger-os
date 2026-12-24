@@ -7,7 +7,9 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::cargo::{ArtifactProfile, DesktopDeviceProfile, DeviceProfile, HeadlessDeviceProfile};
+use crate::cargo::{
+    ArtifactProfile, DesktopDeviceProfile, DeviceProfile, HeadlessDeviceProfile, EEEPC_ISO_REL_PATH,
+};
 use crate::task::{AnnouncedTask, DynamicProcess, Task, TaskPipeline};
 
 const VIRTIO_BLK_IMAGE_BYTES: usize = 256 * 1024;
@@ -862,13 +864,7 @@ struct PipedQemuX86 {
 }
 
 impl PipedQemuX86 {
-    fn spawn<D: X86BootProfile>(
-        workspace: &Path,
-        ovmf: &Path,
-        esp: &Path,
-        profile: &D,
-    ) -> Result<Self, String> {
-        let args = QemuX86Args::for_probe(ovmf, esp, profile.display_mode()).as_args();
+    fn spawn_args(workspace: &Path, args: Vec<OsString>, label: &str) -> Result<Self, String> {
         let mut child = Command::new("qemu-system-x86_64")
             .current_dir(workspace)
             .args(args)
@@ -876,12 +872,7 @@ impl PipedQemuX86 {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|err| {
-                format!(
-                    "unable to spawn qemu-system-x86_64 ({}): {err}",
-                    profile.label()
-                )
-            })?;
+            .map_err(|err| format!("unable to spawn qemu-system-x86_64 ({label}): {err}"))?;
 
         let stdout = child
             .stdout
@@ -892,6 +883,16 @@ impl PipedQemuX86 {
         thread::spawn(move || SerialPump::new(stdout, tx).run());
 
         Ok(Self { child, serial_rx })
+    }
+
+    fn spawn<D: X86BootProfile>(
+        workspace: &Path,
+        ovmf: &Path,
+        esp: &Path,
+        profile: &D,
+    ) -> Result<Self, String> {
+        let args = QemuX86Args::for_probe(ovmf, esp, profile.display_mode()).as_args();
+        Self::spawn_args(workspace, args, profile.label())
     }
 
     fn await_ready<D: X86BootProfile>(&self, profile: &D, timeout: Duration) -> Result<(), String> {
@@ -1020,6 +1021,190 @@ impl<'a, P> QemuX86SmokeTest<'a, P> {
 }
 
 impl<P: ArtifactProfile> Task for QemuX86SmokeTest<'_, P> {
+    fn perform(&self) -> Result<(), String> {
+        self.inner.perform()
+    }
+}
+
+/// Immutable `qemu-system-x86_64` Legacy-BIOS (no OVMF, no PCID, no VT-d) command-line builder
+/// mirroring the Asus Eee PC 1015PX hardware profile for Limine ISO boot.
+pub struct QemuLimineX86Args<'a> {
+    iso_path: &'a Path,
+    execution: QemuX86ExecutionMode,
+}
+
+impl<'a> QemuLimineX86Args<'a> {
+    /// Primary code-free constructor.
+    #[must_use]
+    pub const fn with_execution(iso_path: &'a Path, execution: QemuX86ExecutionMode) -> Self {
+        Self {
+            iso_path,
+            execution,
+        }
+    }
+
+    /// Secondary constructor for interactive Legacy-BIOS QEMU sessions.
+    #[must_use]
+    pub const fn new(iso_path: &'a Path) -> Self {
+        Self::with_execution(iso_path, QemuX86ExecutionMode::Interactive)
+    }
+
+    /// Secondary constructor for automated headless serial smoke probes (`-display none`).
+    #[must_use]
+    pub const fn for_probe(iso_path: &'a Path) -> Self {
+        Self::with_execution(iso_path, QemuX86ExecutionMode::AutomatedProbe)
+    }
+
+    /// Renders the complete Legacy-BIOS `qemu-system-x86_64` argument vector.
+    #[must_use]
+    pub fn as_args(&self) -> Vec<OsString> {
+        let mut args = vec![
+            OsString::from("-M"),
+            OsString::from("q35"),
+            OsString::from("-cpu"),
+            OsString::from("qemu64"),
+            OsString::from("-smp"),
+            OsString::from("2"),
+            OsString::from("-m"),
+            OsString::from("1G"),
+            OsString::from("-net"),
+            OsString::from("none"),
+            OsString::from("-cdrom"),
+            self.iso_path.as_os_str().to_os_string(),
+        ];
+        if self.execution == QemuX86ExecutionMode::AutomatedProbe {
+            args.push(OsString::from("-display"));
+            args.push(OsString::from("none"));
+        }
+        args.push(OsString::from("-serial"));
+        args.push(OsString::from("stdio"));
+        args
+    }
+}
+
+/// Legacy-BIOS Limine desktop `x86_64` boot profile modelling the Asus Eee PC 1015PX
+/// (no PCID -> software TLB flush, no VT-d IOMMU -> `forbid(unsafe_code)` DMA policy, linear FB).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct X86LimineDesktopProfile;
+
+impl X86LimineDesktopProfile {
+    /// Primary code-free constructor.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl X86BootProfile for X86LimineDesktopProfile {
+    fn label(&self) -> &'static str {
+        "x86_64-limine-bios-desktop"
+    }
+
+    fn display_mode(&self) -> QemuDisplayMode {
+        QemuDisplayMode::Graphical
+    }
+
+    fn matches_x86_transcript(&self, transcript: &str) -> bool {
+        transcript.contains("[x86_64] Profile: profile-desktop (UEFI GOP + badger-compositor)")
+            && transcript.contains("[x86_64] UEFI GOP initial desktop frame rendered")
+            && transcript.contains("[x86_64] IOMMU: absent")
+            && transcript.contains("ASID: absent (software flush)")
+            && !transcript.contains("profile-headless")
+    }
+}
+
+/// Launches the hybrid BIOS+UEFI Limine ISO (`target/badger-eeepc-1015px.iso`) interactively
+/// inside Legacy-BIOS `qemu-system-x86_64` (`-M q35 -m 1G`, without OVMF).
+pub struct QemuLimineX86Machine<'a> {
+    workspace: &'a Path,
+}
+
+impl<'a> QemuLimineX86Machine<'a> {
+    /// Primary code-free constructor.
+    #[must_use]
+    pub const fn new(workspace: &'a Path) -> Self {
+        Self { workspace }
+    }
+}
+
+impl Task for QemuLimineX86Machine<'_> {
+    fn perform(&self) -> Result<(), String> {
+        let iso = self.workspace.join(EEEPC_ISO_REL_PATH);
+        if !iso.exists() {
+            return Err(format!(
+                "missing Limine ISO `{}` (run `cargo xtask eeepc-usb-image` first)",
+                iso.display()
+            ));
+        }
+        let args = QemuLimineX86Args::new(&iso).as_args();
+        DynamicProcess::new(self.workspace, "qemu-system-x86_64", args).perform()
+    }
+}
+
+/// Automated Legacy-BIOS QEMU `q35` boot probe verifying Limine -> `boot-limine-x86_64` ->
+/// `adapter-x86_64` bring-up (ACPI v2 + IOAPIC + PCID/IOMMU-less capabilities + desktop frame).
+pub struct QemuLimineX86BootProbe<'a, D = X86LimineDesktopProfile> {
+    workspace: &'a Path,
+    boot_profile: D,
+}
+
+impl<'a, D> QemuLimineX86BootProbe<'a, D> {
+    /// Primary code-free constructor.
+    #[must_use]
+    pub const fn with_profile(workspace: &'a Path, boot_profile: D) -> Self {
+        Self {
+            workspace,
+            boot_profile,
+        }
+    }
+}
+
+impl<'a> QemuLimineX86BootProbe<'a, X86LimineDesktopProfile> {
+    /// Secondary constructor probing the 1015PX Legacy-BIOS desktop profile.
+    #[must_use]
+    pub const fn new(workspace: &'a Path) -> Self {
+        Self::with_profile(workspace, X86LimineDesktopProfile::new())
+    }
+}
+
+impl<D: X86BootProfile> Task for QemuLimineX86BootProbe<'_, D> {
+    fn perform(&self) -> Result<(), String> {
+        let iso = self.workspace.join(EEEPC_ISO_REL_PATH);
+        if !iso.exists() {
+            return Err(format!(
+                "missing Limine ISO `{}` (run `cargo xtask eeepc-usb-image` first)",
+                iso.display()
+            ));
+        }
+        let args = QemuLimineX86Args::for_probe(&iso).as_args();
+        let qemu = PipedQemuX86::spawn_args(self.workspace, args, self.boot_profile.label())?;
+        qemu.await_ready(&self.boot_profile, Duration::from_secs(15))
+    }
+}
+
+/// Envelope executing automated Legacy-BIOS QEMU `q35` smoke probes for the Limine ISO.
+pub struct QemuLimineX86SmokeTest<'a> {
+    inner: AnnouncedTask<'static, QemuLimineX86BootProbe<'a, X86LimineDesktopProfile>>,
+}
+
+impl<'a> QemuLimineX86SmokeTest<'a> {
+    const fn from_inner(
+        inner: AnnouncedTask<'static, QemuLimineX86BootProbe<'a, X86LimineDesktopProfile>>,
+    ) -> Self {
+        Self { inner }
+    }
+
+    /// Secondary constructor probing Legacy-BIOS Limine -> 64-bit Long Mode bring-up.
+    #[must_use]
+    pub const fn new(workspace: &'a Path) -> Self {
+        Self::from_inner(AnnouncedTask::new(
+            "Probing QEMU q35 Legacy-BIOS Limine boot (ACPI v2 + IOAPIC + 1024x600 desktop)",
+            QemuLimineX86BootProbe::new(workspace),
+        ))
+    }
+}
+
+impl Task for QemuLimineX86SmokeTest<'_> {
     fn perform(&self) -> Result<(), String> {
         self.inner.perform()
     }
@@ -1210,5 +1395,46 @@ mod tests {
         assert!(!headless_probe.contains(&String::from("-vga")));
         assert!(headless_probe.contains(&String::from("-display")));
         assert!(headless_probe.contains(&String::from("none")));
+    }
+
+    #[test]
+    fn qemu_limine_args_boot_legacy_bios_q35_without_ovmf_or_vtd_and_transcript_matches() {
+        let iso = Path::new("/workspace/target/badger-eeepc-1015px.iso");
+        let interactive: Vec<String> = QemuLimineX86Args::new(iso)
+            .as_args()
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(interactive.contains(&String::from("-M")));
+        assert!(interactive.contains(&String::from("q35")));
+        assert!(interactive.contains(&String::from("1G")));
+        assert!(interactive.contains(&String::from("-cdrom")));
+        assert!(interactive.contains(&String::from("/workspace/target/badger-eeepc-1015px.iso")));
+        assert!(!interactive.iter().any(|arg| arg.contains("pflash")));
+        assert!(!interactive.iter().any(|arg| arg.contains("intel-iommu")));
+        assert!(!interactive.contains(&String::from("-display")));
+
+        let probe: Vec<String> = QemuLimineX86Args::for_probe(iso)
+            .as_args()
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(probe.contains(&String::from("-display")));
+        assert!(probe.contains(&String::from("none")));
+
+        let profile = X86LimineDesktopProfile::new();
+        let mut transcript = X86BootTranscript::new(&profile);
+        transcript.append(b"[badger-x86_64] Booting Badger OS x86_64 Long-Mode adapter...\r\n");
+        transcript.append(
+            b"[badger-x86_64] [x86_64] Profile: profile-desktop (UEFI GOP + badger-compositor)\r\n",
+        );
+        transcript.append(b"[badger-x86_64] [x86_64] UEFI GOP initial desktop frame rendered\r\n");
+        transcript.append(b"[badger-x86_64] [x86_64] Architecture: x86_64 Long Mode\r\n");
+        transcript.append(
+            b"[badger-x86_64] [x86_64] IOMMU: absent (enforcing forbid(unsafe_code) DMA)\r\n",
+        );
+        transcript.append(b"[badger-x86_64] ASID: absent (software flush) | IOMMU: absent\r\n");
+        transcript.append(b"[badger-x86_64] [OK  ] Kernel up and running (idle loop).\r\n");
+        assert_eq!(transcript.verdict(), BootVerdict::Ready);
     }
 }

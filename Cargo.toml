@@ -9,6 +9,7 @@ members = [
     "apps/ipc-server",
     "apps/shell",
     "apps/text",
+    "boot/limine-x86_64",
     "boot/uefi-x86_64",
     "dma",
     "drivers/pl011",

@@ -61,24 +61,24 @@ Mit **Limine** bootet dasselbe 64-bit-ELF direkt aus dem Legacy BIOS des 1015PX 
   sudo apt update
   sudo apt install qemu-system-x86 xorriso mtools git
   ```
-- [ ] **Boot-Crate anlegen (`boot/limine-x86_64`, analog zu [`boot/uefi-x86_64`](../../boot/uefi-x86_64)):**
-  - [ ] Limine-Protokoll-Requests definieren (Base Revision, `FramebufferRequest`, `RsdpRequest`, `MemmapRequest`, `HhdmRequest`).
-  - [ ] Dünner `ffi.rs`-Adapter übersetzt die Limine-Responses in das bestehende immutable `badger_x86_64::UefiBoot` (bzw. ein boot-neutrales `X86BootHandoff` mit `rsdp_phys`, `UefiFramebuffer` und normalisierter `MemoryMap`) und ruft direkt `adapter_x86_64::badger_uefi_entry` (bzw. `badger_x86_entry`) auf.
-  - [ ] ADR-005 Profil-Isolation beibehalten (`profile-desktop` vs. `profile-headless`, `R13`).
-- [ ] **Linker-Skript (`targets/x86_64-limine.ld`):**
-  - [ ] Higher-Half-Kernel-Layout (`-2 GiB`, `0xFFFFFFFF80000000`), 4-KiB-Ausrichtung für `.text` (`RX`), `.rodata` (`R`), `.data`/`.bss` (`RW`).
-- [ ] **`xtask`-Automation (`xtask/src/`):**
-  - [ ] `cargo xtask build-limine-x86_64`
-  - [ ] `cargo xtask eeepc-usb-image`: Baut ein bootfähiges Limine-Hybrid-ISO (`target/badger-eeepc-1015px.iso`, BIOS + UEFI) mit `limine.conf`:
+- [x] **Boot-Crate anlegen (`boot/limine-x86_64`, analog zu [`boot/uefi-x86_64`](../../boot/uefi-x86_64)):**
+  - [x] Limine-Protokoll-Requests definieren (Base Revision, `StackSizeRequest` 256 KiB, `FramebufferRequest`, `RsdpRequest`, `MemmapRequest`, `HhdmRequest`).
+  - [x] Dünner `ffi.rs`-Adapter übersetzt die Limine-Responses über `#![forbid(unsafe_code)]` `badger_x86_64::LimineBootSnapshot` in das bestehende immutable `badger_x86_64::UefiBoot` + `phys_offset` und ruft direkt `adapter_x86_64::badger_x86_entry` auf.
+  - [x] ADR-005 Profil-Isolation beibehalten (`profile-desktop` vs. `profile-headless`, `R13`).
+- [x] **Linker-Skript (`targets/x86_64-limine.ld`):**
+  - [x] Higher-Half-Kernel-Layout (`-2 GiB`, `0xFFFFFFFF80000000`), 4-KiB-Ausrichtung und explizite `PT_LOAD`-`PHDRS` für `.limine_requests` (`RW`), `.text` (`RX`), `.rodata` (`R`), `.data`/`.bss` (`RW`).
+- [x] **`xtask`-Automation (`xtask/src/`):**
+  - [x] `cargo xtask build-limine-x86_64` (und `build-limine-x86_64-headless`)
+  - [x] `cargo xtask eeepc-usb-image`: Baut ein bootfähiges Limine-Hybrid-ISO (`target/badger-eeepc-1015px.iso`, BIOS + UEFI) mit `limine.conf`:
     ```ini
     timeout: 2
 
     /Badger OS (Asus Eee PC 1015PX - x86_64)
         protocol: limine
-        kernel_path: boot():/boot/badger-limine-x86_64.elf
+        path: boot():/boot/badger-limine-x86_64.elf
         resolution: 1024x600x32
     ```
-  - [ ] `cargo xtask run-limine-x86_64` (`qemu-system-x86_64 -M q35 -m 1G -serial stdio -cdrom ...` im Legacy-BIOS-Modus ohne OVMF) + `cargo xtask smoke-limine-x86_64`.
+  - [x] `cargo xtask run-limine-x86_64` (`qemu-system-x86_64 -M q35 -m 1G -serial stdio -cdrom ...` im Legacy-BIOS-Modus ohne OVMF) + `cargo xtask smoke-limine-x86_64`.
 - [ ] **QEMU-Vorabprüfung (Legacy BIOS → 64-bit Long Mode):**
   - [ ] `cargo xtask smoke-limine-x86_64` bestätigt: ACPI v2 `RSDP -> XSDT -> MADT` geparst, IOAPIC gefunden, `Microkernel` gebootet, `1024×600`-Compositor-Frame gerendert.
 - [ ] **Echter Hardware-Test #1 (Asus Eee PC 1015PX):**

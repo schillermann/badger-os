@@ -16,6 +16,7 @@ pub mod gop;
 pub mod idt;
 pub mod io;
 pub mod iommu;
+pub mod limine;
 pub mod mmu;
 pub mod platform;
 pub mod pte;
@@ -56,6 +57,10 @@ pub use io::{
 pub use iommu::{
     AuditedX86Iommu, DmaRemapEntry, IommuAuditEvent, IommuVendor, RingIommuLog, VendorTaggedIommu,
     X86Iommu, DMA_PTE_READ, DMA_PTE_WRITE,
+};
+pub use limine::{
+    strip_hhdm_offset, LimineBootFault, LimineBootSnapshot, LimineMemoryKind, RawLimineFramebuffer,
+    RawLimineMemoryEntry,
 };
 pub use mmu::{
     CountedMmu, FakeTlbFence, PcidMode, PcidScopedMmu, SafeX86Mmu, WxGuardedMmu, X86Mmu,

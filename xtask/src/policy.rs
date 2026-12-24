@@ -608,9 +608,18 @@ impl Task for WorkspacePolicyAudit<'_> {
         let no_std = NoStdRootRule::new(pass);
         let req_hal = RequiredDependencyRule::new(pass, "badger-x86_64");
         let req_adapter = RequiredDependencyRule::new(pass, "adapter-x86_64");
+        let boot_shim_list: [&dyn BuildRule; 3] = [&no_std, &req_adapter, &req_hal];
+        let boot_shim_rules = RuleSet::new(&boot_shim_list);
         CratePolicyAudit::new(
             FsCrateSource::new(&uefi_stub_dir, "boot/uefi-x86_64"),
-            RuleSet::new(&[&no_std, &req_adapter, &req_hal]),
+            boot_shim_rules,
+        )
+        .perform()?;
+
+        let limine_stub_dir = self.workspace.join("boot/limine-x86_64");
+        CratePolicyAudit::new(
+            FsCrateSource::new(&limine_stub_dir, "boot/limine-x86_64"),
+            boot_shim_rules,
         )
         .perform()?;
 

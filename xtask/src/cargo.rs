@@ -299,6 +299,8 @@ impl Task for ClippyAudit<'_> {
                 "--exclude",
                 "adapter-x86_64",
                 "--exclude",
+                "boot-limine-x86_64",
+                "--exclude",
                 "boot-uefi-x86_64",
                 "--exclude",
                 "badger-app-demo-calc",
@@ -1175,6 +1177,8 @@ impl Task for WorkspaceCheck<'_> {
                 "--exclude",
                 "adapter-x86_64",
                 "--exclude",
+                "boot-limine-x86_64",
+                "--exclude",
                 "boot-uefi-x86_64",
                 "--exclude",
                 "badger-app-demo-calc",
@@ -1301,6 +1305,8 @@ impl<'a> HostSuite<'a> {
                 "--exclude",
                 "adapter-x86_64",
                 "--exclude",
+                "boot-limine-x86_64",
+                "--exclude",
                 "boot-uefi-x86_64",
                 "--exclude",
                 "badger-app-demo-calc",
@@ -1374,6 +1380,352 @@ impl<P: ArtifactProfile> Task for LinuxShell<'_, P> {
             .map(OsString::from)
             .collect();
         DynamicProcess::new(self.workspace, "cargo", args).perform()
+    }
+}
+
+/// Relative path of the hybrid BIOS+UEFI Limine USB/CD ISO image produced for the Asus Eee PC 1015PX.
+pub const EEEPC_ISO_REL_PATH: &str = "target/badger-eeepc-1015px.iso";
+
+/// Compiles `boot-limine-x86_64` for `x86_64-unknown-none` in the canonical `-2 GiB` higher half
+/// (`-C code-model=kernel`) under an ADR-005 [`DeviceProfile`].
+pub struct LimineKernelCompilation<'a, P, D = DesktopDeviceProfile> {
+    workspace: &'a Path,
+    profile: P,
+    device: D,
+}
+
+impl<'a, P, D> LimineKernelCompilation<'a, P, D> {
+    /// Primary code-free constructor.
+    pub const fn with_device(workspace: &'a Path, profile: P, device: D) -> Self {
+        Self {
+            workspace,
+            profile,
+            device,
+        }
+    }
+}
+
+impl<'a, P> LimineKernelCompilation<'a, P, DesktopDeviceProfile> {
+    /// Secondary constructor targeting the Classic PC graphical desktop profile (`profile-desktop`).
+    pub const fn new(workspace: &'a Path, profile: P) -> Self {
+        Self::with_device(workspace, profile, DesktopDeviceProfile::new())
+    }
+}
+
+impl<'a, P> LimineKernelCompilation<'a, P, HeadlessDeviceProfile> {
+    /// Secondary constructor targeting the ADR-005 headless serial-only profile (`profile-headless`).
+    pub const fn headless(workspace: &'a Path, profile: P) -> Self {
+        Self::with_device(workspace, profile, HeadlessDeviceProfile::new())
+    }
+}
+
+impl<P: ArtifactProfile, D: DeviceProfile> Task for LimineKernelCompilation<'_, P, D> {
+    fn perform(&self) -> Result<(), String> {
+        let args = [
+            "build",
+            "--package",
+            "boot-limine-x86_64",
+            "--target",
+            "x86_64-unknown-none",
+            "--config",
+            "target.x86_64-unknown-none.rustflags=[\"-C\", \"code-model=kernel\", \"-C\", \"relocation-model=static\"]",
+        ]
+        .iter()
+        .chain(self.device.cargo_feature_flags())
+        .chain(self.profile.cargo_flags())
+        .map(OsString::from)
+        .collect();
+        DynamicProcess::new(self.workspace, "cargo", args).perform()
+    }
+}
+
+/// Envelope encapsulating the timed, announced `boot-limine-x86_64` compilation pipeline.
+pub struct WatchedLimineBuild<'a, P, D = DesktopDeviceProfile> {
+    inner: TimedTask<'static, AnnouncedTask<'static, LimineKernelCompilation<'a, P, D>>>,
+}
+
+impl<'a, P, D> WatchedLimineBuild<'a, P, D> {
+    const fn from_inner(
+        inner: TimedTask<'static, AnnouncedTask<'static, LimineKernelCompilation<'a, P, D>>>,
+    ) -> Self {
+        Self { inner }
+    }
+}
+
+impl<'a, P> WatchedLimineBuild<'a, P, DesktopDeviceProfile> {
+    /// Secondary constructor wrapping desktop `LimineKernelCompilation` in timing and announcements.
+    pub const fn new(workspace: &'a Path, profile: P) -> Self {
+        Self::from_inner(TimedTask::new(
+            "boot-limine-x86_64 desktop build",
+            AnnouncedTask::new(
+                "Compiling boot-limine-x86_64 [profile-desktop] (x86_64-unknown-none, higher-half)",
+                LimineKernelCompilation::new(workspace, profile),
+            ),
+        ))
+    }
+}
+
+impl<'a, P> WatchedLimineBuild<'a, P, HeadlessDeviceProfile> {
+    /// Secondary constructor wrapping headless `LimineKernelCompilation` in timing and announcements.
+    pub const fn headless(workspace: &'a Path, profile: P) -> Self {
+        Self::from_inner(TimedTask::new(
+            "boot-limine-x86_64 headless build",
+            AnnouncedTask::new(
+                "Compiling boot-limine-x86_64 [profile-headless] (x86_64-unknown-none, higher-half)",
+                LimineKernelCompilation::headless(workspace, profile),
+            ),
+        ))
+    }
+}
+
+impl<P: ArtifactProfile, D: DeviceProfile> Task for WatchedLimineBuild<'_, P, D> {
+    fn perform(&self) -> Result<(), String> {
+        self.inner.perform()
+    }
+}
+
+/// Immutable `limine.conf` descriptor for hybrid BIOS+UEFI Badger OS boot images.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LimineConfig<'a> {
+    entry_title: &'a str,
+    kernel_path: &'a str,
+    resolution: &'a str,
+    timeout_secs: u32,
+}
+
+impl<'a> LimineConfig<'a> {
+    /// Primary code-free constructor.
+    #[must_use]
+    pub const fn new(
+        entry_title: &'a str,
+        kernel_path: &'a str,
+        resolution: &'a str,
+        timeout_secs: u32,
+    ) -> Self {
+        Self {
+            entry_title,
+            kernel_path,
+            resolution,
+            timeout_secs,
+        }
+    }
+
+    /// Secondary constructor targeting the Asus Eee PC 1015PX (`1024x600x32`).
+    #[must_use]
+    pub const fn eeepc_1015px() -> Self {
+        Self::new(
+            "Badger OS (Asus Eee PC 1015PX - x86_64)",
+            "boot():/boot/badger-limine-x86_64.elf",
+            "1024x600x32",
+            2,
+        )
+    }
+
+    /// Renders a Limine v8/v9/v10-compatible `limine.conf` text body.
+    #[must_use]
+    pub fn render(&self) -> String {
+        format!(
+            "timeout: {}\n\n/{}\n    protocol: limine\n    path: {}\n    resolution: {}\n",
+            self.timeout_secs, self.entry_title, self.kernel_path, self.resolution
+        )
+    }
+}
+
+/// Immutable `xorriso -as mkisofs` command-line builder producing a hybrid Legacy BIOS + UEFI
+/// El Torito bootable ISO image compatible with `limine bios-install` and `dd` to USB sticks.
+pub struct XorrisoIsoArgs<'a> {
+    iso_root: &'a Path,
+    output_iso: &'a Path,
+}
+
+impl<'a> XorrisoIsoArgs<'a> {
+    /// Primary code-free constructor.
+    #[must_use]
+    pub const fn new(iso_root: &'a Path, output_iso: &'a Path) -> Self {
+        Self {
+            iso_root,
+            output_iso,
+        }
+    }
+
+    /// Renders the complete `xorriso` argument vector.
+    #[must_use]
+    pub fn as_args(&self) -> Vec<OsString> {
+        vec![
+            OsString::from("-as"),
+            OsString::from("mkisofs"),
+            OsString::from("-R"),
+            OsString::from("-r"),
+            OsString::from("-J"),
+            OsString::from("-b"),
+            OsString::from("boot/limine/limine-bios-cd.bin"),
+            OsString::from("-no-emul-boot"),
+            OsString::from("-boot-load-size"),
+            OsString::from("4"),
+            OsString::from("-boot-info-table"),
+            OsString::from("--efi-boot"),
+            OsString::from("boot/limine/limine-uefi-cd.bin"),
+            OsString::from("-efi-boot-part"),
+            OsString::from("--efi-boot-image"),
+            OsString::from("--protective-msdos-label"),
+            self.iso_root.as_os_str().to_os_string(),
+            OsString::from("-o"),
+            self.output_iso.as_os_str().to_os_string(),
+        ]
+    }
+}
+
+/// Locates or bootstraps Limine `v8.x-binary` bootloader assets (`limine-bios.sys`,
+/// `limine-bios-cd.bin`, `limine-uefi-cd.bin`, `BOOTX64.EFI`, and the `limine` CLI).
+struct LimineAssetDir<'a> {
+    workspace: &'a Path,
+}
+
+impl<'a> LimineAssetDir<'a> {
+    const LIMINE_REPO: &'static str = "https://github.com/limine-bootloader/limine.git";
+    const LIMINE_BRANCH: &'static str = "v8.x-binary";
+
+    const fn new(workspace: &'a Path) -> Self {
+        Self { workspace }
+    }
+
+    fn resolve(&self) -> Result<PathBuf, String> {
+        if let Ok(env_dir) = std::env::var("LIMINE_DIR") {
+            let path = PathBuf::from(&env_dir);
+            if path.join("limine-bios.sys").exists() {
+                return Ok(path);
+            }
+            return Err(format!(
+                "LIMINE_DIR=`{env_dir}` is missing `limine-bios.sys`"
+            ));
+        }
+        let system_dir = Path::new("/usr/share/limine");
+        if system_dir.join("limine-bios.sys").exists() {
+            return Ok(system_dir.to_path_buf());
+        }
+        let cached = self.workspace.join("target").join("limine");
+        if !cached.join("limine-bios.sys").exists() {
+            let args = vec![
+                OsString::from("clone"),
+                OsString::from(Self::LIMINE_REPO),
+                OsString::from("--branch"),
+                OsString::from(Self::LIMINE_BRANCH),
+                OsString::from("--depth=1"),
+                cached.as_os_str().to_os_string(),
+            ];
+            DynamicProcess::new(self.workspace, "git", args).perform()?;
+        }
+        if !cached.join("limine").exists() {
+            let args = vec![
+                OsString::from("-C"),
+                cached.as_os_str().to_os_string(),
+                OsString::from("limine"),
+            ];
+            DynamicProcess::new(self.workspace, "make", args).perform()?;
+        }
+        Ok(cached)
+    }
+
+    fn limine_cli(asset_dir: &Path) -> PathBuf {
+        let local = asset_dir.join("limine");
+        if local.exists() {
+            local
+        } else {
+            PathBuf::from("limine")
+        }
+    }
+}
+
+/// Builds a hybrid Legacy BIOS + UEFI bootable Limine ISO (`target/badger-eeepc-1015px.iso`)
+/// embedding `boot-limine-x86_64` (`profile-desktop`) and `limine.conf` (`1024x600x32`).
+pub struct EeepcUsbImageTask<'a, P> {
+    workspace: &'a Path,
+    profile: P,
+}
+
+impl<'a, P> EeepcUsbImageTask<'a, P> {
+    /// Primary code-free constructor.
+    pub const fn new(workspace: &'a Path, profile: P) -> Self {
+        Self { workspace, profile }
+    }
+}
+
+impl<P: ArtifactProfile + Copy> Task for EeepcUsbImageTask<'_, P> {
+    fn perform(&self) -> Result<(), String> {
+        LimineKernelCompilation::new(self.workspace, self.profile).perform()?;
+
+        let kernel_elf = self.profile.binary_path(
+            self.workspace,
+            "x86_64-unknown-none",
+            "badger-limine-x86_64",
+        );
+        if !kernel_elf.exists() {
+            return Err(format!(
+                "missing compiled Limine kernel ELF `{}`",
+                kernel_elf.display()
+            ));
+        }
+
+        let limine_dir = LimineAssetDir::new(self.workspace).resolve()?;
+        let iso_root = self.workspace.join("target").join("eeepc-iso-root");
+        let boot_dir = iso_root.join("boot");
+        let limine_boot_dir = boot_dir.join("limine");
+        let efi_boot_dir = iso_root.join("EFI").join("BOOT");
+        if iso_root.exists() {
+            fs::remove_dir_all(&iso_root)
+                .map_err(|err| format!("failed to clean ISO staging directory: {err}"))?;
+        }
+        fs::create_dir_all(&limine_boot_dir)
+            .map_err(|err| format!("failed to create ISO boot/limine dir: {err}"))?;
+        fs::create_dir_all(&efi_boot_dir)
+            .map_err(|err| format!("failed to create ISO EFI/BOOT dir: {err}"))?;
+
+        fs::copy(&kernel_elf, boot_dir.join("badger-limine-x86_64.elf"))
+            .map_err(|err| format!("failed to stage kernel ELF into ISO root: {err}"))?;
+
+        let conf = LimineConfig::eeepc_1015px().render();
+        fs::write(limine_boot_dir.join("limine.conf"), &conf)
+            .map_err(|err| format!("failed to write boot/limine/limine.conf: {err}"))?;
+        fs::write(iso_root.join("limine.conf"), &conf)
+            .map_err(|err| format!("failed to write root limine.conf: {err}"))?;
+
+        for asset in [
+            "limine-bios.sys",
+            "limine-bios-cd.bin",
+            "limine-uefi-cd.bin",
+        ] {
+            let src = limine_dir.join(asset);
+            fs::copy(&src, limine_boot_dir.join(asset)).map_err(|err| {
+                format!("failed to stage Limine asset `{}`: {err}", src.display())
+            })?;
+        }
+        let uefi_loader = limine_dir.join("BOOTX64.EFI");
+        if uefi_loader.exists() {
+            fs::copy(&uefi_loader, efi_boot_dir.join("BOOTX64.EFI"))
+                .map_err(|err| format!("failed to stage Limine BOOTX64.EFI: {err}"))?;
+        }
+
+        let output_iso = self.workspace.join(EEEPC_ISO_REL_PATH);
+        let xorriso_args = XorrisoIsoArgs::new(&iso_root, &output_iso).as_args();
+        DynamicProcess::new(self.workspace, "xorriso", xorriso_args).perform()?;
+
+        let limine_cli = LimineAssetDir::limine_cli(&limine_dir);
+        let cli_program = limine_cli.to_string_lossy().into_owned();
+        let install_args = vec![
+            OsString::from("bios-install"),
+            output_iso.as_os_str().to_os_string(),
+        ];
+        DynamicProcess::new(self.workspace, &cli_program, install_args).perform()?;
+
+        println!(
+            "[xtask] wrote hybrid BIOS+UEFI Limine ISO -> {}",
+            output_iso.display()
+        );
+        println!(
+            "[xtask] USB flash hint: sudo dd if={} of=/dev/sdX bs=4M status=progress oflag=sync",
+            EEEPC_ISO_REL_PATH
+        );
+        Ok(())
     }
 }
 
@@ -1474,5 +1826,32 @@ mod tests {
         assert_eq!(preferred.load_bytes(), custom_pe);
         let _ = fs::remove_file(&efi_path);
         let _ = fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn limine_config_renders_eeepc_1015px_entry_with_1024x600_resolution() {
+        let conf = LimineConfig::eeepc_1015px().render();
+        assert!(conf.contains("timeout: 2"));
+        assert!(conf.contains("/Badger OS (Asus Eee PC 1015PX - x86_64)"));
+        assert!(conf.contains("protocol: limine"));
+        assert!(conf.contains("path: boot():/boot/badger-limine-x86_64.elf"));
+        assert!(conf.contains("resolution: 1024x600x32"));
+    }
+
+    #[test]
+    fn xorriso_iso_args_configure_hybrid_bios_and_uefi_el_torito_boot() {
+        let args: Vec<String> = XorrisoIsoArgs::new(
+            Path::new("/workspace/target/eeepc-iso-root"),
+            Path::new("/workspace/target/badger-eeepc-1015px.iso"),
+        )
+        .as_args()
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        assert!(args.contains(&String::from("mkisofs")));
+        assert!(args.contains(&String::from("boot/limine/limine-bios-cd.bin")));
+        assert!(args.contains(&String::from("boot/limine/limine-uefi-cd.bin")));
+        assert!(args.contains(&String::from("--protective-msdos-label")));
+        assert!(args.contains(&String::from("/workspace/target/badger-eeepc-1015px.iso")));
     }
 }
