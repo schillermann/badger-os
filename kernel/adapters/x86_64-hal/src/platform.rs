@@ -14,6 +14,128 @@ use badger_core::{
 
 use crate::acpi::AcpiBoardTopology;
 use crate::iommu::{IommuVendor, X86Iommu};
+use crate::mmu::PcidMode;
+
+/// Architectural `CPUID` feature-information leaf (`EAX = 1`).
+pub const CPUID_LEAF_FEATURES: u32 = 0x0000_0001;
+/// `CPUID.01H:ECX[17]` feature flag indicating 12-bit hardware PCID support.
+pub const CPUID_ECX_PCID_BIT: u32 = 1 << 17;
+
+/// Immutable 4-register snapshot returned by a single `CPUID` query leaf.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CpuidLeaf {
+    eax: u32,
+    ebx: u32,
+    ecx: u32,
+    edx: u32,
+}
+
+impl CpuidLeaf {
+    /// Primary code-free constructor.
+    #[must_use]
+    pub const fn new(eax: u32, ebx: u32, ecx: u32, edx: u32) -> Self {
+        Self { eax, ebx, ecx, edx }
+    }
+
+    /// Raw `EAX` register output.
+    #[must_use]
+    pub const fn eax(self) -> u32 {
+        self.eax
+    }
+
+    /// Raw `EBX` register output.
+    #[must_use]
+    pub const fn ebx(self) -> u32 {
+        self.ebx
+    }
+
+    /// Raw `ECX` register output.
+    #[must_use]
+    pub const fn ecx(self) -> u32 {
+        self.ecx
+    }
+
+    /// Raw `EDX` register output.
+    #[must_use]
+    pub const fn edx(self) -> u32 {
+        self.edx
+    }
+
+    /// Returns `true` when `CPUID.01H:ECX[17]` advertises 12-bit hardware PCIDs.
+    #[must_use]
+    pub const fn has_pcid(self) -> bool {
+        (self.ecx & CPUID_ECX_PCID_BIT) != 0
+    }
+
+    /// Derives the architectural PCID bit width (`12` when supported, `0` otherwise).
+    #[must_use]
+    pub const fn pcid_bits(self) -> u8 {
+        if self.has_pcid() {
+            12
+        } else {
+            0
+        }
+    }
+
+    /// Derives the [`PcidMode`] matching this leaf's PCID feature bit.
+    #[must_use]
+    pub const fn pcid_mode(self) -> PcidMode {
+        if self.has_pcid() {
+            PcidMode::Enabled
+        } else {
+            PcidMode::Disabled
+        }
+    }
+}
+
+/// Hardware-blind x86_64 `CPUID` query contract (1 method, dyn-compatible).
+pub trait CpuidSource {
+    /// Queries `CPUID` for `leaf` (with sub-leaf `0`).
+    fn leaf(&self, leaf: u32) -> CpuidLeaf;
+}
+
+impl<C: CpuidSource + ?Sized> CpuidSource for &C {
+    fn leaf(&self, leaf: u32) -> CpuidLeaf {
+        (**self).leaf(leaf)
+    }
+}
+
+/// Deterministic fake [`CpuidSource`] for host verification of PCID-capable and PCID-less CPUs
+/// (e.g. Intel Atom N570).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FakeCpuid {
+    leaf1: CpuidLeaf,
+}
+
+impl FakeCpuid {
+    /// Primary code-free constructor binding the `CPUID.01H` feature leaf.
+    #[must_use]
+    pub const fn new(leaf1: CpuidLeaf) -> Self {
+        Self { leaf1 }
+    }
+
+    /// Secondary constructor modelling a modern x86_64 CPU advertising 12-bit PCIDs.
+    #[must_use]
+    pub const fn with_pcid() -> Self {
+        Self::new(CpuidLeaf::new(0, 0, CPUID_ECX_PCID_BIT, 0))
+    }
+
+    /// Secondary constructor modelling a PCID-less x86_64 CPU (such as Intel Atom N570).
+    #[must_use]
+    pub const fn without_pcid() -> Self {
+        Self::new(CpuidLeaf::new(0, 0, 0, 0))
+    }
+}
+
+impl CpuidSource for FakeCpuid {
+    fn leaf(&self, leaf: u32) -> CpuidLeaf {
+        if leaf == CPUID_LEAF_FEATURES {
+            self.leaf1
+        } else {
+            CpuidLeaf::new(0, 0, 0, 0)
+        }
+    }
+}
 
 /// Hardware-blind x86_64 Ring-0 CPU idle/IRQ-window control contract (`<= 2` methods).
 pub trait X86CpuControl {
@@ -120,6 +242,39 @@ impl<C> X86_64Cpu<C> {
         Self::new(control, pcid_bits, topology.iommu_vendor())
     }
 
+    /// Secondary constructor dynamically probing PCID support via [`CpuidSource`] (`CPUID.01H:ECX[17]`)
+    /// and hardware IOMMU presence from [`AcpiBoardTopology`] (`DMAR`/`IVRS`).
+    #[must_use]
+    pub fn from_hardware_probe<
+        P: CpuidSource + ?Sized,
+        const MAX_IOAPICS: usize,
+        const MAX_OVERRIDES: usize,
+        const MAX_IOMMUS: usize,
+    >(
+        control: C,
+        cpuid: &P,
+        topology: &AcpiBoardTopology<MAX_IOAPICS, MAX_OVERRIDES, MAX_IOMMUS>,
+    ) -> Self {
+        let features = cpuid.leaf(CPUID_LEAF_FEATURES);
+        Self::from_acpi_topology(control, features.pcid_bits(), topology)
+    }
+
+    /// Returns the architectural [`PcidMode`] negotiated for this CPU.
+    #[must_use]
+    pub const fn pcid_mode(&self) -> PcidMode {
+        if self.pcid_bits == 0 {
+            PcidMode::Disabled
+        } else {
+            PcidMode::Enabled
+        }
+    }
+
+    /// Returns the discovered hardware [`IommuVendor`], or `None` when no DMAR/IVRS is present.
+    #[must_use]
+    pub const fn iommu_vendor(&self) -> Option<IommuVendor> {
+        self.iommu_vendor
+    }
+
     /// Reports x86_64 Long-Mode architecture and capabilities onto `console`.
     pub fn announce(&self, console: &mut dyn Console) {
         let mut scribe = Scribe::new(&mut *console);
@@ -129,6 +284,8 @@ impl<C> X86_64Cpu<C> {
         if let Some(vendor) = self.iommu_vendor {
             scribe.print("[x86_64] IOMMU: ");
             scribe.println(vendor.label());
+        } else {
+            scribe.println("[x86_64] IOMMU: absent (enforcing forbid(unsafe_code) DMA)");
         }
         self.capabilities().announce(console);
     }
@@ -408,5 +565,132 @@ impl<P: Platform> Platform for IommuEnforcedPlatform<P> {
             self.iommu_ops = self.iommu_ops.saturating_add(1);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use badger_core::{
+        AbsentIommu, AsidCompensatedPlatform, CounterFrequency, DmaAccess, DmaStreamId, DomainId,
+        FakeConsole, FrameAddress, IoVirtualPage, IommuFault, IommuMapping, TaskBootstrap,
+        TlbDiscipline,
+    };
+
+    use super::*;
+    use crate::acpi::IommuUnit;
+    use crate::apic::{ApicIrqChip, ApicTimer, FakeTsc, LAPIC_DEFAULT_PHYS};
+    use crate::context::X86ContextBank;
+    use crate::idt::RingTrapQueue;
+    use crate::io::FakeMmioBus;
+    use crate::mmu::{FakeTlbFence, X86Mmu, X86PageTable};
+
+    #[test]
+    fn hardware_probe_detects_pcid_less_iommu_less_consumer_cpu_and_activates_compensations() {
+        let topology = AcpiBoardTopology::<4, 4, 4>::new(LAPIC_DEFAULT_PHYS);
+        let cpuid = FakeCpuid::without_pcid();
+        let cpu = X86_64Cpu::from_hardware_probe(FakeX86CpuControl::new(), &cpuid, &topology);
+
+        assert_eq!(cpu.pcid_mode(), PcidMode::Disabled);
+        assert_eq!(cpu.iommu_vendor(), None);
+        assert_eq!(
+            cpu.capabilities().tlb_discipline(),
+            TlbDiscipline::FlushOnDomainSwitch
+        );
+        assert_eq!(
+            cpu.capabilities().bus_master_policy(),
+            DriverAdmissionPolicy::RequireVerifiedSafeRust
+        );
+
+        let mut log = FakeConsole::<512>::new();
+        cpu.announce(&mut log);
+        let text = log.text().unwrap();
+        assert!(text.contains("[x86_64] IOMMU: absent"));
+        assert!(text.contains("ASID: absent (software flush)"));
+        assert!(text.contains("DMA policy: forbid(unsafe_code)"));
+
+        let mut pool = [X86PageTable::empty(); 8];
+        let mut mmu = X86Mmu::<FakeTlbFence, 8>::with_pcid(
+            FakeTlbFence::new(),
+            0x0010_0000,
+            cpu.pcid_mode(),
+            &mut pool,
+        );
+        let mut irq = ApicIrqChip::new(FakeMmioBus::<256>::new(), FakeMmioBus::<64>::new());
+        let freq = CounterFrequency::new(1_000_000).unwrap();
+        let mut timer = ApicTimer::new(FakeMmioBus::<256>::new(), FakeTsc::new(0), freq, 0);
+        let substrate = HardwareSubstrate::with_contexts(
+            &mut mmu as &mut dyn Mmu,
+            &mut irq as &mut dyn IrqChip,
+            &mut timer as &mut dyn Timer,
+            X86ContextBank::<8>::new(),
+        );
+        let mut raw = X86_64Platform::new(
+            cpu,
+            RingTrapQueue::<8>::new(),
+            substrate,
+            AbsentIommu::new(),
+        );
+        let mut enforced = IommuEnforcedPlatform::new(&mut raw as &mut dyn Platform);
+        let mut compensated = AsidCompensatedPlatform::new(&mut enforced as &mut dyn Platform);
+
+        // IOMMU operations must be rejected when no hardware IOMMU is present.
+        let mapping = IommuMapping::new(
+            DmaStreamId::new(1),
+            IoVirtualPage::from_aligned(0x1000).unwrap(),
+            FrameAddress::from_aligned(0x2000).unwrap(),
+            DmaAccess::DeviceReadWrite,
+        );
+        assert_eq!(
+            compensated.apply(KernelIntent::MapIommu(mapping)),
+            Err(PlatformFault::Iommu(IommuFault::NotPresent))
+        );
+
+        // Switching domains with PCID absent must trigger a software TLB flush and keep CR3 PCID=0.
+        let dom1 = DomainId::new(1);
+        let dom2 = DomainId::new(2);
+        compensated
+            .apply(KernelIntent::SpawnTask(
+                TaskBootstrap::new(dom1, 0x0040_0000, 0x0080_0000, 0).unwrap(),
+            ))
+            .unwrap();
+        compensated
+            .apply(KernelIntent::SpawnTask(
+                TaskBootstrap::new(dom2, 0x0040_0000, 0x0080_0000, 0).unwrap(),
+            ))
+            .unwrap();
+        compensated
+            .apply(KernelIntent::ActivateDomain(dom1))
+            .unwrap();
+        compensated
+            .apply(KernelIntent::ActivateDomain(dom2))
+            .unwrap();
+        assert_eq!(mmu.fence().last_cr3().unwrap().pcid(), 0);
+        assert!(mmu.fence().full_flushes() >= 2);
+    }
+
+    #[test]
+    fn hardware_probe_detects_pcid_and_intel_vtd_when_advertised_by_cpuid_and_acpi() {
+        let topology = AcpiBoardTopology::<4, 4, 4>::new(LAPIC_DEFAULT_PHYS)
+            .with_iommu(IommuUnit::new(IommuVendor::IntelVtd, 0xFED9_0000, 0))
+            .unwrap();
+        let cpuid = FakeCpuid::with_pcid();
+        let cpu = X86_64Cpu::from_hardware_probe(FakeX86CpuControl::new(), &cpuid, &topology);
+
+        assert_eq!(cpu.pcid_mode(), PcidMode::Enabled);
+        assert_eq!(cpu.iommu_vendor(), Some(IommuVendor::IntelVtd));
+        assert_eq!(
+            cpu.capabilities().tlb_discipline(),
+            TlbDiscipline::HardwareTagged
+        );
+        assert_eq!(
+            cpu.capabilities().bus_master_policy(),
+            DriverAdmissionPolicy::UntrustedBinariesIsolatedByIommu
+        );
+
+        let mut log = FakeConsole::<512>::new();
+        cpu.announce(&mut log);
+        let text = log.text().unwrap();
+        assert!(text.contains("Intel VT-d (DMAR)"));
+        assert!(text.contains("ASID: 12-bit hardware"));
     }
 }

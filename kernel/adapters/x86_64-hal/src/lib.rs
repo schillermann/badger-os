@@ -19,6 +19,8 @@ pub mod iommu;
 pub mod mmu;
 pub mod platform;
 pub mod pte;
+#[cfg(feature = "gop")]
+pub mod screen_console;
 pub mod serial;
 pub mod uefi;
 pub mod uefi_loader;
@@ -31,9 +33,10 @@ pub use acpi::{
     SDT_HEADER_LEN, XSDT_SIGNATURE,
 };
 pub use apic::{
-    ApicIrqChip, ApicTimer, CountedIrqChip, FakeTsc, MonotonicTsc, SafeApicIrqChip, TscSource,
-    APIC_MAX_LINES, APIC_MMIO_SPAN, APIC_TIMER_IRQ_LINE, IOAPIC_DEFAULT_PHYS, IRQ_VECTOR_BASE,
-    LAPIC_DEFAULT_PHYS,
+    ApicIrqChip, ApicTimer, CountedIrqChip, FakeTsc, LegacyPicSilencer, MonotonicTsc,
+    SafeApicIrqChip, TscSource, APIC_MAX_LINES, APIC_MMIO_SPAN, APIC_TIMER_IRQ_LINE,
+    IOAPIC_DEFAULT_PHYS, IRQ_VECTOR_BASE, LAPIC_DEFAULT_PHYS, PIC1_DATA_PORT, PIC2_DATA_PORT,
+    PIC_MASK_ALL,
 };
 pub use context::{CanonicalContextBank, CountedContextBank, X86ContextBank};
 #[cfg(feature = "gop")]
@@ -59,14 +62,17 @@ pub use mmu::{
     X86PageTable, X86TlbFence,
 };
 pub use platform::{
-    AuditedX86Platform, FakeX86CpuControl, IommuEnforcedPlatform, X86CpuControl, X86_64Cpu,
-    X86_64Platform,
+    AuditedX86Platform, CpuidLeaf, CpuidSource, FakeCpuid, FakeX86CpuControl,
+    IommuEnforcedPlatform, X86CpuControl, X86_64Cpu, X86_64Platform, CPUID_ECX_PCID_BIT,
+    CPUID_LEAF_FEATURES,
 };
 pub use pte::{
     Cr3TlbAction, Cr3Value, PrivilegeRing, X86Pte, X86Va, CR3_NO_FLUSH, ENTRIES_PER_TABLE,
     KERNEL_HIGHER_HALF_OFFSET, MAX_PCID, PAGE_BYTES, PTE_ACCESSED, PTE_DIRTY, PTE_GLOBAL,
     PTE_NO_EXECUTE, PTE_PCD, PTE_PRESENT, PTE_PWT, PTE_USER, PTE_WRITABLE, X86_USER_VA_LIMIT,
 };
+#[cfg(feature = "gop")]
+pub use screen_console::{FramebufferConsole, ScreenPalette};
 pub use serial::{
     Com1Serial, CountedConsole, CrlfConsole, PrefixedConsole, COM1_BASE_PORT, COM1_PORT_SPAN,
     LSR_THRE, UART_LSR_OFFSET,

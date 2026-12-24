@@ -23,11 +23,10 @@ mod ffi;
 
 use core::panic::PanicInfo;
 
-use adapter_x86_64::{badger_uefi_entry, CpuHalt, HardwarePortBus};
-use badger_core::Console;
+use adapter_x86_64::{badger_uefi_entry, report_panic, CpuHalt};
 use badger_x86_64::{
-    AuditedUefiBoot, BoundedAcpiMemory, BoundedPortBus, Com1Serial, UefiBoot, UefiBootSequence,
-    UefiBootStage, UefiFirmware, ValidatedAcpiHandoff, COM1_BASE_PORT, COM1_PORT_SPAN,
+    AuditedUefiBoot, BoundedAcpiMemory, UefiBoot, UefiBootSequence, UefiBootStage, UefiFirmware,
+    ValidatedAcpiHandoff,
 };
 
 use ffi::{EfiSystemTable, IdentityAcpiMemory, RawUefiFirmware, EFI_LOAD_ERROR};
@@ -86,13 +85,7 @@ pub extern "efiapi" fn efi_main(image_handle: usize, system_table: *mut EfiSyste
 }
 
 #[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
-    let mut com1 = Com1Serial::new(BoundedPortBus::new(
-        HardwarePortBus,
-        COM1_BASE_PORT,
-        COM1_PORT_SPAN,
-    ));
-    com1.initialize();
-    com1.put(b'!');
+fn panic(info: &PanicInfo) -> ! {
+    report_panic(info);
     CpuHalt::new().forever()
 }

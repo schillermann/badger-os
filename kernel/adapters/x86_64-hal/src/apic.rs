@@ -12,7 +12,53 @@ use badger_core::{
     TimerFault, TimerQuantum,
 };
 
-use crate::io::MmioBus;
+use crate::io::{BusFault, MmioBus, PortBus};
+
+/// Legacy 8259A Master PIC Interrupt Mask Register (IMR) I/O port (`0x21`).
+pub const PIC1_DATA_PORT: u16 = 0x0021;
+/// Legacy 8259A Slave PIC Interrupt Mask Register (IMR) I/O port (`0xA1`).
+pub const PIC2_DATA_PORT: u16 = 0x00A1;
+/// Mask byte disabling all 8 IRQ inputs on an 8259A PIC (`0xFF`).
+pub const PIC_MASK_ALL: u8 = 0xFF;
+
+/// One-shot legacy 8259A dual-PIC silencer masking all master (`0x21`) and slave (`0xA1`)
+/// IRQ lines during Local/I/O APIC bring-up so legacy BIOS interrupts cannot interfere with
+/// I/O APIC delivery.
+pub struct LegacyPicSilencer<M, S> {
+    master_data: M,
+    slave_data: S,
+}
+
+impl<M, S> LegacyPicSilencer<M, S> {
+    /// Primary code-free constructor binding confined master (`0x21`) and slave (`0xA1`) port buses.
+    #[must_use]
+    pub const fn new(master_data: M, slave_data: S) -> Self {
+        Self {
+            master_data,
+            slave_data,
+        }
+    }
+
+    /// Borrows the master PIC data port bus.
+    #[must_use]
+    pub const fn master(&self) -> &M {
+        &self.master_data
+    }
+
+    /// Borrows the slave PIC data port bus.
+    #[must_use]
+    pub const fn slave(&self) -> &S {
+        &self.slave_data
+    }
+}
+
+impl<M: PortBus, S: PortBus> LegacyPicSilencer<M, S> {
+    /// Masks all 16 legacy 8259A IRQ lines by writing `0xFF` to ports `0x21` and `0xA1`.
+    pub fn mask_all(&mut self) -> Result<(), BusFault> {
+        self.master_data.write_u8(PIC1_DATA_PORT, PIC_MASK_ALL)?;
+        self.slave_data.write_u8(PIC2_DATA_PORT, PIC_MASK_ALL)
+    }
+}
 
 /// Default Local APIC MMIO physical base (`0xFEE0_0000`).
 pub const LAPIC_DEFAULT_PHYS: u64 = 0xFEE0_0000;
@@ -472,7 +518,31 @@ impl<B: MmioBus, T: TscSource> Timer for ApicTimer<B, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::io::{BoundedMmio, FakeMmioBus};
+    use crate::io::{BoundedMmio, BoundedPortBus, FakeMmioBus, FakePortBus};
+
+    #[test]
+    fn legacy_pic_silencer_masks_master_and_slave_imr_ports_to_0xff() {
+        let mut master = FakePortBus::<4>::new();
+        let mut slave = FakePortBus::<4>::new();
+        {
+            let master_bus = BoundedPortBus::new(&mut master, PIC1_DATA_PORT, 1);
+            let slave_bus = BoundedPortBus::new(&mut slave, PIC2_DATA_PORT, 1);
+            let mut silencer = LegacyPicSilencer::new(master_bus, slave_bus);
+            silencer.mask_all().unwrap();
+        }
+        assert_eq!(master.read_u8(PIC1_DATA_PORT).unwrap(), PIC_MASK_ALL);
+        assert_eq!(slave.read_u8(PIC2_DATA_PORT).unwrap(), PIC_MASK_ALL);
+        assert_eq!(master.written_bytes(), &[PIC_MASK_ALL]);
+        assert_eq!(slave.written_bytes(), &[PIC_MASK_ALL]);
+    }
+
+    #[test]
+    fn legacy_pic_silencer_propagates_out_of_range_port_fault() {
+        let master = BoundedPortBus::new(FakePortBus::<4>::new(), 0x3F8, 8);
+        let slave = BoundedPortBus::new(FakePortBus::<4>::new(), PIC2_DATA_PORT, 1);
+        let mut silencer = LegacyPicSilencer::new(master, slave);
+        assert_eq!(silencer.mask_all(), Err(BusFault::OutOfRange));
+    }
 
     #[test]
     fn decorated_apic_irq_chip_routes_ioapic_and_writes_lapic_eoi() {

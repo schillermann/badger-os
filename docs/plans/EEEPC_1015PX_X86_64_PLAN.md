@@ -38,17 +38,17 @@ Die ausgelesenen Live-Daten vom **Asus Eee PC 1015PX** zeigen, dass **kein 32-bi
 
 Bevor der Boot-Shim entsteht, bereiten wir den bestehenden [`adapter-x86_64`](../../kernel/adapters/x86_64/src/lib.rs) sauber auf echte Hardware vor (nützt allen realen `x86_64`-PCs, nicht nur dem 1015PX).
 
-- [ ] **Dynamische CPUID- & ACPI-Fähigkeitserkennung in `adapter-x86_64`:**
-  - [ ] **PCID (`CPUID.01H:ECX[17]`):** Statt fest `12`-bit PCID (`X86_64Cpu::from_acpi_topology(..., 12, ...)`), `pcid_bits` per CPUID lesen → `0` auf Atom N570 ergibt automatisch `AsidSupport::Absent` und aktiviert `AsidCompensatedPlatform` (TLB-Flush bei Domain-Wechsel).
-  - [ ] **IOMMU (`DMAR`/`IVRS`):** Wenn `topology.iommu_vendor()` `None` liefert (kein Intel VT-d auf NM10), sauber `IommuSupport::Absent` an `HardwareCapabilities` melden (erzwingt `DriverAdmissionPolicy::RequireVerifiedSafeRust`), statt pauschal `IommuVendor::IntelVtd` anzunehmen.
-- [ ] **Legacy-8259-PIC einmalig maskieren:**
-  - [ ] Kleiner einmaliger Init-Schritt im APIC-Bring-up (Ports `0x21` & `0xA1` auf `0xFF` maskieren), damit Legacy-BIOS-IRQs den I/O APIC (`0xFEC00000`) nicht stören.
-- [ ] **HHDM-fähiger Adresszugriff (für Limine & UEFI gleichermaßen):**
-  - [ ] `AcpiMemory` und `MmioBus` in `adapter-x86_64` um einen konfigurierbaren `phys_offset: u64` ergänzen (`0` für 1:1-UEFI-Identity-Mapping, HHDM-Offset für Limine) – reine Parameterübergabe, keine Sonderpfade in `badger-core` oder `badger-x86_64`.
-- [ ] **COM1-freie Diagnose auf dem Framebuffer (`ScreenConsole`):**
-  - [ ] Kleines `FramebufferConsole` (`badger_core::Console`) in `badger-x86_64` (nutzt bestehenden 5×9-Font aus `badger-compositor`), um bei Panics oder im Boot-Diagnosemodus Statuszeilen sichtbar aufs `1024×600`-Display zu schreiben.
+- [x] **Dynamische CPUID- & ACPI-Fähigkeitserkennung in `adapter-x86_64`:**
+  - [x] **PCID (`CPUID.01H:ECX[17]`):** Statt fest `12`-bit PCID (`X86_64Cpu::from_acpi_topology(..., 12, ...)`), `pcid_bits` per CPUID lesen → `0` auf Atom N570 ergibt automatisch `AsidSupport::Absent` und aktiviert `AsidCompensatedPlatform` (TLB-Flush bei Domain-Wechsel).
+  - [x] **IOMMU (`DMAR`/`IVRS`):** Wenn `topology.iommu_vendor()` `None` liefert (kein Intel VT-d auf NM10), sauber `IommuSupport::Absent` an `HardwareCapabilities` melden (erzwingt `DriverAdmissionPolicy::RequireVerifiedSafeRust`), statt pauschal `IommuVendor::IntelVtd` anzunehmen.
+- [x] **Legacy-8259-PIC einmalig maskieren:**
+  - [x] Kleiner einmaliger Init-Schritt im APIC-Bring-up (Ports `0x21` & `0xA1` auf `0xFF` maskieren), damit Legacy-BIOS-IRQs den I/O APIC (`0xFEC00000`) nicht stören.
+- [x] **HHDM-fähiger Adresszugriff (für Limine & UEFI gleichermaßen):**
+  - [x] `AcpiMemory` und `MmioBus` in `adapter-x86_64` um einen konfigurierbaren `phys_offset: u64` ergänzen (`0` für 1:1-UEFI-Identity-Mapping, HHDM-Offset für Limine) – reine Parameterübergabe, keine Sonderpfade in `badger-core` oder `badger-x86_64`.
+- [x] **COM1-freie Diagnose auf dem Framebuffer (`ScreenConsole`):**
+  - [x] Kleines `FramebufferConsole` (`badger_core::Console`) in `badger-x86_64` (nutzt bestehenden 5×9-Font aus `badger-compositor`), um bei Panics oder im Boot-Diagnosemodus Statuszeilen sichtbar aufs `1024×600`-Display zu schreiben.
 - [ ] **Verifikation Phase 1:**
-  - [ ] `cargo test`, `cargo xtask policy` und `cargo xtask smoke-x86_64` (QEMU `q35` + OVMF) bleiben 100 % grün.
+  - [ ] `cargo test`, `cargo xtask policy` und `cargo xtask smoke-x86_64` (QEMU `q35` + OVMF) bleiben 100 % grün. *(Host-Suite, `cargo xtask policy` & `cargo xtask lint` grün; `smoke-x86_64` ausstehend auf Host mit `qemu-system-x86_64` + `ovmf`)*
 
 ---
 

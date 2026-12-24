@@ -5131,4 +5131,147 @@ mod tests {
             "EN -> DE -> EN round-trip must restore identical pixel snapshot"
         );
     }
+
+    #[test]
+    fn x86_64_consumer_hardware_without_pcid_iommu_or_com1_boots_microkernel_on_1024x600() {
+        use badger_abi::TaskStatus;
+        use badger_compositor::{
+            Chrome, DesktopCompositor, DesktopScene, DesktopTheme, Framebuffer, IntentOverlay,
+            NavFocus, StatusTelemetry, ThemeMode,
+        };
+        use badger_core::{
+            AbsentIommu, AsidCompensatedPlatform, CounterFrequency, DriverAdmissionPolicy,
+            FakeConsole, HardwareSubstrate, Iommu, IrqChip, Kernel, LoggedKernel, Microkernel,
+            MirroredConsole, Mmu, Platform, Timer, TlbDiscipline,
+        };
+        use badger_intent::ProposalList;
+        use badger_workspace::{TaskKind, Workspace};
+        use badger_x86_64::{
+            AcpiBoardTopology, ApicIrqChip, ApicTimer, AuditedX86Platform, BoundedMmio,
+            BoundedPortBus, CountedIrqChip, FakeCpuid, FakeMmioBus, FakePortBus, FakeTsc,
+            FakeX86CpuControl, FramebufferConsole, GopFramebuffer, IoApicDescriptor,
+            IommuEnforcedPlatform, LegacyPicSilencer, MonotonicTsc, PcidMode, PortBus,
+            RingTrapQueue, SafeApicIrqChip, SafeX86Mmu, UefiFramebuffer, X86ContextBank, X86Mmu,
+            X86PageTable, X86_64Cpu, X86_64Platform, APIC_MMIO_SPAN, IOAPIC_DEFAULT_PHYS,
+            LAPIC_DEFAULT_PHYS, PIC1_DATA_PORT, PIC2_DATA_PORT, PIC_MASK_ALL,
+        };
+
+        // 1. Model Asus Eee PC 1015PX (Atom N570: no PCID, no DMAR/IVRS IOMMU, 4 logical CPUs,
+        //    IOAPIC @ 0xFEC00000, 1024x600 linear framebuffer, no COM1).
+        let topology = AcpiBoardTopology::<4, 4, 4>::new(LAPIC_DEFAULT_PHYS)
+            .with_processor()
+            .with_processor()
+            .with_processor()
+            .with_processor()
+            .with_io_apic(IoApicDescriptor::new(0, IOAPIC_DEFAULT_PHYS, 0))
+            .unwrap();
+        let cpuid = FakeCpuid::without_pcid();
+        let cpu = X86_64Cpu::from_hardware_probe(FakeX86CpuControl::new(), &cpuid, &topology);
+        assert_eq!(cpu.pcid_mode(), PcidMode::Disabled);
+        assert_eq!(
+            cpu.capabilities().tlb_discipline(),
+            TlbDiscipline::FlushOnDomainSwitch
+        );
+        assert_eq!(
+            cpu.capabilities().bus_master_policy(),
+            DriverAdmissionPolicy::RequireVerifiedSafeRust
+        );
+
+        // 2. One-shot legacy 8259A PIC masking before APIC bring-up.
+        let mut pic1_ports = FakePortBus::<4>::new();
+        let mut pic2_ports = FakePortBus::<4>::new();
+        {
+            let mut silencer = LegacyPicSilencer::new(
+                BoundedPortBus::new(&mut pic1_ports, PIC1_DATA_PORT, 1),
+                BoundedPortBus::new(&mut pic2_ports, PIC2_DATA_PORT, 1),
+            );
+            silencer.mask_all().unwrap();
+        }
+        assert_eq!(pic1_ports.read_u8(PIC1_DATA_PORT).unwrap(), PIC_MASK_ALL);
+        assert_eq!(pic2_ports.read_u8(PIC2_DATA_PORT).unwrap(), PIC_MASK_ALL);
+
+        // 3. Boot unmodified Microkernel with AbsentIommu + PCID-disabled X86Mmu, mirroring
+        //    boot diagnostics directly onto the 1024x600 FramebufferConsole.
+        let fb_info = UefiFramebuffer::new(0xE000_0000, 1024, 600, 1024);
+        let mut pixels = vec![0u32; 1024 * 600];
+
+        let mut log = FakeConsole::<1024>::new();
+        let lines_painted = {
+            let mut gop = GopFramebuffer::new(fb_info, &mut pixels).unwrap();
+            let mut screen = FramebufferConsole::new(&mut gop as &mut dyn Framebuffer);
+            screen.clear();
+
+            let mut pool = [X86PageTable::empty(); 16];
+            let mut mmu = SafeX86Mmu::new(X86Mmu::<badger_x86_64::FakeTlbFence, 8>::with_pcid(
+                badger_x86_64::FakeTlbFence::new(),
+                0x0010_0000,
+                cpu.pcid_mode(),
+                &mut pool,
+            ));
+            let lapic = BoundedMmio::new(FakeMmioBus::<256>::new(), APIC_MMIO_SPAN);
+            let ioapic = BoundedMmio::new(FakeMmioBus::<64>::new(), 256);
+            let mut safe_irq = SafeApicIrqChip::new(ApicIrqChip::new(lapic, ioapic));
+            let mut irq_chip = CountedIrqChip::new(&mut safe_irq as &mut dyn IrqChip);
+            let freq = CounterFrequency::new(1_000_000).unwrap();
+            let mut timer = ApicTimer::new(
+                BoundedMmio::new(FakeMmioBus::<256>::new(), APIC_MMIO_SPAN),
+                MonotonicTsc::new(FakeTsc::new(0), 0),
+                freq,
+                0,
+            );
+            let substrate = HardwareSubstrate::with_contexts(
+                &mut mmu as &mut dyn Mmu,
+                &mut irq_chip as &mut dyn IrqChip,
+                &mut timer as &mut dyn Timer,
+                X86ContextBank::<16>::new(),
+            );
+            let mut absent = AbsentIommu::new();
+            let mut raw = X86_64Platform::new(
+                cpu,
+                RingTrapQueue::<16>::new(),
+                substrate,
+                &mut absent as &mut dyn Iommu,
+            );
+            let mut iommu_guard = IommuEnforcedPlatform::new(&mut raw as &mut dyn Platform);
+            let mut audited = AuditedX86Platform::new(&mut iommu_guard as &mut dyn Platform);
+            let platform = AsidCompensatedPlatform::new(&mut audited as &mut dyn Platform);
+
+            let mut mirrored = MirroredConsole::new(&mut log, &mut screen);
+            let _live = LoggedKernel::new(Microkernel::new(platform)).boot(&mut mirrored);
+            screen.lines_written()
+        };
+
+        let boot_text = log.text().unwrap();
+        assert!(boot_text.contains("[x86_64] IOMMU: absent"));
+        assert!(boot_text.contains("ASID: absent (software flush)"));
+        assert!(boot_text.contains("DMA policy: forbid(unsafe_code)"));
+        assert!(boot_text.contains("[OK  ] Kernel up and running"));
+        assert!(lines_painted >= 4);
+
+        // 4. Render the 1024x600 Intent-First Desktop frame cleanly onto the same framebuffer.
+        let mut ws = Workspace::new();
+        ws.open_task(
+            TaskKind::Note,
+            "Welcome to Badger OS",
+            "Offline",
+            TaskStatus::Idle,
+            true,
+        )
+        .unwrap();
+        let scene = DesktopScene::new(
+            &ws,
+            IntentOverlay::closed(ProposalList::empty()),
+            Chrome::basic(
+                NavFocus::NavApp,
+                StatusTelemetry::new("12:00", "1015PX", false, 100),
+            ),
+            DesktopTheme::for_mode(ThemeMode::Light),
+            None,
+        );
+        let mut gop = GopFramebuffer::new(fb_info, &mut pixels).unwrap();
+        let before = gop.snapshot_hash();
+        let _ = DesktopCompositor::new().render(&scene, &mut gop);
+        let after = gop.snapshot_hash();
+        assert_ne!(before, after);
+    }
 }

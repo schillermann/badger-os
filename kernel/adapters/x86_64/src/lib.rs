@@ -1,8 +1,11 @@
-//! Bare-metal `x86_64` Long-Mode hardware adapter library for Badger OS (`UEFI` / `QEMU q35` / `VirtualBox`).
+//! Bare-metal `x86_64` Long-Mode hardware adapter library for Badger OS (`UEFI` / `Limine` /
+//! `QEMU q35` / `VirtualBox` / real `x86_64` PCs).
 //!
 //! Enforces ADR-005 mutually exclusive boot profiles (`profile-desktop` vs. `profile-headless`),
-//! discovers hardware topology from live UEFI ACPI tables (`RSDP v2 -> XSDT -> MADT / DMAR / IVRS`),
-//! binds UEFI GOP linear framebuffers in `profile-desktop` (while keeping `profile-headless`
+//! probes CPUID (`PCID`) and live ACPI tables (`RSDP v2 -> XSDT -> MADT / DMAR / IVRS`) through
+//! a configurable direct-map `phys_offset` (`0` for 1:1 UEFI identity mapping, HHDM offset for
+//! Limine), masks legacy 8259A PIC lines before APIC bring-up, binds linear framebuffers and
+//! COM1-free panic/boot diagnostics in `profile-desktop` (while keeping `profile-headless`
 //! strictly graphics-free), and delegates all policy, memory ownership, capability, and
 //! scheduling logic to unmodified `badger-core` through `badger-x86_64`.
 
@@ -19,23 +22,25 @@ compile_error!(
 );
 
 use core::arch::asm;
+use core::panic::PanicInfo;
 
 use badger_core::{
-    AsidCompensatedPlatform, Console, CounterFrequency, HardwareSubstrate, IrqChip, Kernel,
-    LoggedKernel, Microkernel, Mmu, Platform, Scribe, Timer,
+    AbsentIommu, AsidCompensatedPlatform, Console, CounterFrequency, HardwareSubstrate, Iommu,
+    IrqChip, Kernel, LoggedKernel, Microkernel, Mmu, Platform, Scribe, Timer,
 };
 use badger_x86_64::{
     AcpiBoardTopology, AcpiDiscovery, AcpiFault, AcpiMemory, AcpiTables, ApicIrqChip, ApicTimer,
     AuditedAcpi, AuditedX86Platform, BoundedAcpiMemory, BoundedMmio, BoundedPortBus, BusFault,
-    ChecksumVerifiedAcpi, Com1Serial, CountedIrqChip, Cr3Value, CrlfConsole, IommuEnforcedPlatform,
-    IommuVendor, MmioBus, MonotonicTsc, PortBus, PrefixedConsole, RingTrapQueue, SafeApicIrqChip,
-    SafeX86Mmu, TscSource, UefiBoot, VendorTaggedIommu, X86ContextBank, X86CpuControl, X86Iommu,
-    X86Mmu, X86PageTable, X86TlbFence, X86Va, X86_64Cpu, X86_64Platform, APIC_MMIO_SPAN,
-    COM1_BASE_PORT, COM1_PORT_SPAN, IOAPIC_DEFAULT_PHYS, LAPIC_DEFAULT_PHYS,
+    ChecksumVerifiedAcpi, Com1Serial, CountedIrqChip, CpuidLeaf, CpuidSource, Cr3Value,
+    CrlfConsole, IommuEnforcedPlatform, LegacyPicSilencer, MmioBus, MonotonicTsc, PortBus,
+    PrefixedConsole, RingTrapQueue, SafeApicIrqChip, SafeX86Mmu, TscSource, UefiBoot,
+    VendorTaggedIommu, X86ContextBank, X86CpuControl, X86Iommu, X86Mmu, X86PageTable, X86TlbFence,
+    X86Va, X86_64Cpu, X86_64Platform, APIC_MMIO_SPAN, COM1_BASE_PORT, COM1_PORT_SPAN,
+    IOAPIC_DEFAULT_PHYS, LAPIC_DEFAULT_PHYS, PIC1_DATA_PORT, PIC2_DATA_PORT,
 };
 
-/// Upper physical address bound for identity-mapped UEFI ACPI table discovery (4 GiB).
-const ACPI_IDENTITY_LIMIT: u64 = 0x0001_0000_0000;
+/// Upper physical address bound for firmware ACPI table discovery (4 GiB).
+const ACPI_PHYS_LIMIT: u64 = 0x0001_0000_0000;
 
 /// Live x86_64 `in`/`out` I/O port bus adapter confined by `BoundedPortBus`.
 pub struct HardwarePortBus;
@@ -43,7 +48,7 @@ pub struct HardwarePortBus;
 impl PortBus for HardwarePortBus {
     fn read_u8(&mut self, port: u16) -> Result<u8, BusFault> {
         let value: u8;
-        // SAFETY: Port access is bounded by `BoundedPortBus` to COM1 (`0x3F8..0x400`).
+        // SAFETY: Port access is confined by `BoundedPortBus` to the caller's authorized I/O range.
         unsafe {
             asm!("in al, dx", out("al") value, in("dx") port, options(nomem, nostack, preserves_flags));
         }
@@ -51,7 +56,7 @@ impl PortBus for HardwarePortBus {
     }
 
     fn write_u8(&mut self, port: u16, value: u8) -> Result<(), BusFault> {
-        // SAFETY: Port access is bounded by `BoundedPortBus` to COM1 (`0x3F8..0x400`).
+        // SAFETY: Port access is confined by `BoundedPortBus` to the caller's authorized I/O range.
         unsafe {
             asm!("out dx, al", in("dx") port, in("al") value, options(nomem, nostack, preserves_flags));
         }
@@ -60,7 +65,7 @@ impl PortBus for HardwarePortBus {
 
     fn read_u32(&mut self, port: u16) -> Result<u32, BusFault> {
         let value: u32;
-        // SAFETY: Port access is bounded by `BoundedPortBus`.
+        // SAFETY: Port access is confined by `BoundedPortBus`.
         unsafe {
             asm!("in eax, dx", out("eax") value, in("dx") port, options(nomem, nostack, preserves_flags));
         }
@@ -68,11 +73,21 @@ impl PortBus for HardwarePortBus {
     }
 
     fn write_u32(&mut self, port: u16, value: u32) -> Result<(), BusFault> {
-        // SAFETY: Port access is bounded by `BoundedPortBus`.
+        // SAFETY: Port access is confined by `BoundedPortBus`.
         unsafe {
             asm!("out dx, eax", in("dx") port, in("eax") value, options(nomem, nostack, preserves_flags));
         }
         Ok(())
+    }
+}
+
+/// Live x86_64 `CPUID` feature-query adapter implementing [`CpuidSource`].
+struct HardwareCpuid;
+
+impl CpuidSource for HardwareCpuid {
+    fn leaf(&self, leaf: u32) -> CpuidLeaf {
+        let result = core::arch::x86_64::__cpuid(leaf);
+        CpuidLeaf::new(result.eax, result.ebx, result.ecx, result.edx)
     }
 }
 
@@ -95,22 +110,31 @@ impl X86CpuControl for HardwareX86CpuControl {
     }
 }
 
-/// Live identity-mapped x86_64 MMIO register aperture always confined by [`BoundedMmio`].
+/// Live x86_64 MMIO register aperture translated through a configurable `phys_offset`
+/// (`0` for 1:1 UEFI identity mapping, HHDM offset for higher-half Limine boot), always
+/// confined by [`BoundedMmio`].
 struct HardwareMmioBus {
     base_phys: u64,
+    phys_offset: u64,
 }
 
 impl HardwareMmioBus {
-    const fn new(base_phys: u64) -> Self {
-        Self { base_phys }
+    const fn with_phys_offset(base_phys: u64, phys_offset: u64) -> Self {
+        Self {
+            base_phys,
+            phys_offset,
+        }
     }
 
     fn ptr_at(&self, offset: usize) -> Result<usize, BusFault> {
-        let addr = self
+        let phys = self
             .base_phys
             .checked_add(offset as u64)
             .ok_or(BusFault::OutOfRange)?;
-        usize::try_from(addr).map_err(|_| BusFault::OutOfRange)
+        let virt = phys
+            .checked_add(self.phys_offset)
+            .ok_or(BusFault::OutOfRange)?;
+        usize::try_from(virt).map_err(|_| BusFault::OutOfRange)
     }
 }
 
@@ -215,33 +239,52 @@ impl TscSource for HardwareRdtsc {
     }
 }
 
-/// Identity-mapped physical memory reader for UEFI ACPI firmware tables confined by
+/// Direct-mapped physical memory reader for firmware ACPI tables translated by `phys_offset`
+/// (`0` for 1:1 UEFI identity mapping, HHDM offset for Limine) and confined by
 /// [`BoundedAcpiMemory`].
-struct IdentityAcpiMemory;
+struct OffsetAcpiMemory {
+    phys_offset: u64,
+}
 
-impl AcpiMemory for IdentityAcpiMemory {
+impl OffsetAcpiMemory {
+    const fn new(phys_offset: u64) -> Self {
+        Self { phys_offset }
+    }
+}
+
+impl AcpiMemory for OffsetAcpiMemory {
     fn read_bytes(&self, phys: u64, dst: &mut [u8]) -> Result<(), AcpiFault> {
-        let base = usize::try_from(phys).map_err(|_| AcpiFault::OutOfBounds {
+        let virt = phys
+            .checked_add(self.phys_offset)
+            .ok_or(AcpiFault::OutOfBounds {
+                phys,
+                len: dst.len(),
+            })?;
+        let base = usize::try_from(virt).map_err(|_| AcpiFault::OutOfBounds {
             phys,
             len: dst.len(),
         })?;
-        // SAFETY: Caller confines `phys..phys+dst.len()` to identity-mapped UEFI ACPI RAM
-        // via `BoundedAcpiMemory`.
+        // SAFETY: Caller confines `phys..phys+dst.len()` to mapped firmware ACPI RAM
+        // via `BoundedAcpiMemory` and provides the active direct-map `phys_offset`.
         let src = unsafe { core::slice::from_raw_parts(base as *const u8, dst.len()) };
         dst.copy_from_slice(src);
         Ok(())
     }
 }
 
-/// Encapsulated UEFI firmware handoff driving ACPI discovery, profile-specific bring-up,
-/// and unmodified `badger-core::Microkernel` boot.
-struct UefiBootHandoff<'a> {
+/// Encapsulated x86_64 firmware handoff driving CPUID/ACPI discovery, legacy PIC silencing,
+/// profile-specific bring-up, and unmodified `badger-core::Microkernel` boot.
+struct X86BootHandoff<'a> {
     boot_info: &'a UefiBoot,
+    phys_offset: u64,
 }
 
-impl<'a> UefiBootHandoff<'a> {
-    const fn new(boot_info: &'a UefiBoot) -> Self {
-        Self { boot_info }
+impl<'a> X86BootHandoff<'a> {
+    const fn with_phys_offset(boot_info: &'a UefiBoot, phys_offset: u64) -> Self {
+        Self {
+            boot_info,
+            phys_offset,
+        }
     }
 
     fn discover_topology(&self) -> Option<AcpiBoardTopology> {
@@ -249,44 +292,76 @@ impl<'a> UefiBootHandoff<'a> {
         if rsdp == 0 {
             return None;
         }
-        let bounded = BoundedAcpiMemory::new(IdentityAcpiMemory, 0x1000, ACPI_IDENTITY_LIMIT);
+        let bounded = BoundedAcpiMemory::new(
+            OffsetAcpiMemory::new(self.phys_offset),
+            0x1000,
+            ACPI_PHYS_LIMIT,
+        );
         let verified = ChecksumVerifiedAcpi::new(AcpiTables::new(&bounded), &bounded);
         let mut audited = AuditedAcpi::<_, 4>::new(verified);
         audited.discover(rsdp).ok()
     }
 
     fn boot(self, console: &mut dyn Console) -> ! {
-        Scribe::new(&mut *console).println("Booting Badger OS x86_64 Long-Mode adapter...");
+        #[cfg(feature = "profile-desktop")]
+        desktop_boot::register_panic_framebuffer(self.boot_info, self.phys_offset);
 
-        let topology = self
-            .discover_topology()
-            .unwrap_or_else(|| AcpiBoardTopology::new(LAPIC_DEFAULT_PHYS));
-        let iommu_vendor = topology.iommu_vendor().unwrap_or(IommuVendor::IntelVtd);
+        let topology = {
+            #[cfg(feature = "profile-desktop")]
+            {
+                desktop_boot::announce_early_boot(self.boot_info, self.phys_offset, console);
+            }
+            #[cfg(feature = "profile-headless")]
+            {
+                Scribe::new(&mut *console).println("Booting Badger OS x86_64 Long-Mode adapter...");
+            }
+            self.discover_topology()
+                .unwrap_or_else(|| AcpiBoardTopology::new(LAPIC_DEFAULT_PHYS))
+        };
 
         #[cfg(feature = "profile-desktop")]
-        desktop_boot::DesktopBootSurface::new(self.boot_info).present(console);
+        desktop_boot::DesktopBootSurface::new(self.boot_info, self.phys_offset).present(console);
 
         #[cfg(feature = "profile-headless")]
         headless_boot::HeadlessBootBanner::new().announce(console);
 
+        // Silence legacy 8259A dual-PIC lines once before Local/I/O APIC bring-up so legacy
+        // BIOS interrupts cannot interfere with I/O APIC delivery.
+        let mut legacy_pic = LegacyPicSilencer::new(
+            BoundedPortBus::new(HardwarePortBus, PIC1_DATA_PORT, 1),
+            BoundedPortBus::new(HardwarePortBus, PIC2_DATA_PORT, 1),
+        );
+        let _ = legacy_pic.mask_all();
+
+        let cpu = X86_64Cpu::from_hardware_probe(HardwareX86CpuControl, &HardwareCpuid, &topology);
         let lapic_phys = topology.local_apic_phys();
         let ioapic_phys = topology
             .primary_io_apic()
             .map_or(IOAPIC_DEFAULT_PHYS, |desc| desc.phys_base());
 
         let mut page_table_pool = [X86PageTable::empty(); 16];
-        let mut mmu = SafeX86Mmu::new(X86Mmu::<HardwareCr3TlbFence, 8>::new(
+        let mut mmu = SafeX86Mmu::new(X86Mmu::<HardwareCr3TlbFence, 8>::with_pcid(
             HardwareCr3TlbFence::new(),
             0x0010_0000,
+            cpu.pcid_mode(),
             &mut page_table_pool,
         ));
-        let lapic_mmio = BoundedMmio::new(HardwareMmioBus::new(lapic_phys), APIC_MMIO_SPAN);
-        let ioapic_mmio = BoundedMmio::new(HardwareMmioBus::new(ioapic_phys), APIC_MMIO_SPAN);
+        let lapic_mmio = BoundedMmio::new(
+            HardwareMmioBus::with_phys_offset(lapic_phys, self.phys_offset),
+            APIC_MMIO_SPAN,
+        );
+        let ioapic_mmio = BoundedMmio::new(
+            HardwareMmioBus::with_phys_offset(ioapic_phys, self.phys_offset),
+            APIC_MMIO_SPAN,
+        );
         let mut safe_irq = SafeApicIrqChip::new(ApicIrqChip::new(lapic_mmio, ioapic_mmio));
         let mut irq_chip = CountedIrqChip::new(&mut safe_irq as &mut dyn IrqChip);
         let freq = CounterFrequency::new(1_000_000).expect("non-zero frequency");
         let mut timer = ApicTimer::new(
-            BoundedMmio::new(HardwareMmioBus::new(lapic_phys), APIC_MMIO_SPAN),
+            BoundedMmio::new(
+                HardwareMmioBus::with_phys_offset(lapic_phys, self.phys_offset),
+                APIC_MMIO_SPAN,
+            ),
             MonotonicTsc::new(HardwareRdtsc::new(), 0),
             freq,
             0,
@@ -298,8 +373,15 @@ impl<'a> UefiBootHandoff<'a> {
             &mut timer as &mut dyn Timer,
             contexts,
         );
-        let iommu = VendorTaggedIommu::new(X86Iommu::<64>::new(), iommu_vendor);
-        let cpu = X86_64Cpu::from_acpi_topology(HardwareX86CpuControl, 12, &topology);
+
+        let mut hw_iommu = topology
+            .iommu_vendor()
+            .map(|vendor| VendorTaggedIommu::new(X86Iommu::<64>::new(), vendor));
+        let mut absent_iommu = AbsentIommu::new();
+        let iommu: &mut dyn Iommu = match hw_iommu.as_mut() {
+            Some(present) => present,
+            None => &mut absent_iommu,
+        };
 
         let mut raw_platform =
             X86_64Platform::new(cpu, RingTrapQueue::<32>::new(), substrate, iommu);
@@ -337,33 +419,180 @@ impl CpuHalt {
     }
 }
 
+/// Emits a structured `[PANIC]` diagnostic over COM1 and, in `profile-desktop`, onto the active
+/// linear framebuffer banner (`FramebufferConsole`) for COM1-less PCs.
+pub fn report_panic(info: &PanicInfo<'_>) {
+    let mut com1 = Com1Serial::new(BoundedPortBus::new(
+        HardwarePortBus,
+        COM1_BASE_PORT,
+        COM1_PORT_SPAN,
+    ));
+    com1.initialize();
+    let mut serial = CrlfConsole::new(com1);
+    Scribe::new(&mut serial).inscribe_line(format_args!("[PANIC] {info}"));
+
+    #[cfg(feature = "profile-desktop")]
+    desktop_boot::paint_panic_banner(info);
+}
+
 #[cfg(feature = "profile-desktop")]
 mod desktop_boot {
+    use core::panic::PanicInfo;
+    use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
+
     use badger_abi::TaskStatus;
     use badger_compositor::{
-        Chrome, DesktopCompositor, DesktopScene, DesktopTheme, IntentOverlay, NavFocus, Rect,
-        StatusTelemetry, ThemeMode,
+        Chrome, DesktopCompositor, DesktopScene, DesktopTheme, Framebuffer, IntentOverlay,
+        NavFocus, Rect, StatusTelemetry, ThemeMode,
     };
-    use badger_core::{Console, Scribe};
+    use badger_core::{Console, MirroredConsole, Scribe};
     use badger_intent::ProposalList;
     use badger_workspace::{TaskKind, Workspace};
     use badger_x86_64::{
-        BgrSwizzledFramebuffer, ClippedGopFramebuffer, CountedGopFramebuffer, GopFramebuffer,
-        GopPixelFormat, UefiBoot, UefiFramebuffer,
+        BgrSwizzledFramebuffer, ClippedGopFramebuffer, CountedGopFramebuffer, FramebufferConsole,
+        GopFramebuffer, GopPixelFormat, UefiBoot, UefiFramebuffer,
     };
 
-    /// Encapsulated UEFI GOP desktop presenter rendering the initial Intent-First Desktop frame.
+    const PANIC_BANNER_HEIGHT_PX: u32 = 72;
+    const FORMAT_BGRX: u8 = 0;
+    const FORMAT_RGBX: u8 = 1;
+
+    /// Atomic snapshot of the active linear framebuffer for COM1-free panic banners.
+    static PANIC_FB_VIRT: AtomicU64 = AtomicU64::new(0);
+    static PANIC_FB_WIDTH: AtomicU32 = AtomicU32::new(0);
+    static PANIC_FB_HEIGHT: AtomicU32 = AtomicU32::new(0);
+    static PANIC_FB_STRIDE: AtomicU32 = AtomicU32::new(0);
+    static PANIC_FB_FORMAT: AtomicU8 = AtomicU8::new(FORMAT_BGRX);
+
+    fn map_framebuffer_slice<'a>(
+        fb_info: UefiFramebuffer,
+        phys_offset: u64,
+    ) -> Option<&'a mut [u32]> {
+        let byte_len = fb_info.byte_len()?;
+        let pixel_count = usize::try_from(byte_len / 4).ok()?;
+        if fb_info.phys_base() == 0 || pixel_count == 0 {
+            return None;
+        }
+        let virt = fb_info.phys_base().checked_add(phys_offset)?;
+        let ptr = usize::try_from(virt).ok()? as *mut u32;
+        // SAFETY: Firmware/bootloader guarantees `fb_info.phys_base() + phys_offset` points to a
+        // valid mapped 32-bit linear framebuffer of `pixel_count` u32 pixels, and callers ensure
+        // exclusive non-overlapping borrows across boot stages.
+        Some(unsafe { core::slice::from_raw_parts_mut(ptr, pixel_count) })
+    }
+
+    /// Publishes the mapped linear framebuffer descriptor for [`paint_panic_banner`].
+    pub fn register_panic_framebuffer(boot_info: &UefiBoot, phys_offset: u64) {
+        let Some(fb_info) = boot_info.framebuffer() else {
+            return;
+        };
+        if fb_info.phys_base() == 0 || fb_info.byte_len().is_none() {
+            return;
+        }
+        let Some(virt) = fb_info.phys_base().checked_add(phys_offset) else {
+            return;
+        };
+        let format_tag = match fb_info.format() {
+            GopPixelFormat::Bgrx8888 => FORMAT_BGRX,
+            GopPixelFormat::Rgbx8888 => FORMAT_RGBX,
+        };
+        PANIC_FB_WIDTH.store(fb_info.width(), Ordering::Relaxed);
+        PANIC_FB_HEIGHT.store(fb_info.height(), Ordering::Relaxed);
+        PANIC_FB_STRIDE.store(fb_info.stride_pixels(), Ordering::Relaxed);
+        PANIC_FB_FORMAT.store(format_tag, Ordering::Relaxed);
+        PANIC_FB_VIRT.store(virt, Ordering::Release);
+    }
+
+    /// Mirrors early boot status onto COM1 and the linear framebuffer (before the desktop paints).
+    pub fn announce_early_boot(boot_info: &UefiBoot, phys_offset: u64, console: &mut dyn Console) {
+        let Some(fb_info) = boot_info.framebuffer() else {
+            Scribe::new(console).println("Booting Badger OS x86_64 Long-Mode adapter...");
+            return;
+        };
+        let Some(pixels) = map_framebuffer_slice(fb_info, phys_offset) else {
+            Scribe::new(console).println("Booting Badger OS x86_64 Long-Mode adapter...");
+            return;
+        };
+        let Ok(mut base) = GopFramebuffer::new(fb_info, pixels) else {
+            Scribe::new(console).println("Booting Badger OS x86_64 Long-Mode adapter...");
+            return;
+        };
+        match fb_info.format() {
+            GopPixelFormat::Bgrx8888 => {
+                let mut screen = FramebufferConsole::new(&mut base as &mut dyn Framebuffer);
+                screen.clear();
+                let mut mirrored = MirroredConsole::new(console, &mut screen);
+                Scribe::new(&mut mirrored).println("Booting Badger OS x86_64 Long-Mode adapter...");
+            }
+            GopPixelFormat::Rgbx8888 => {
+                let mut swizzled = BgrSwizzledFramebuffer::new(&mut base as &mut dyn Framebuffer);
+                let mut screen = FramebufferConsole::new(&mut swizzled as &mut dyn Framebuffer);
+                screen.clear();
+                let mut mirrored = MirroredConsole::new(console, &mut screen);
+                Scribe::new(&mut mirrored).println("Booting Badger OS x86_64 Long-Mode adapter...");
+            }
+        }
+    }
+
+    /// Paints a crimson panic strip across the top of the active framebuffer if registered.
+    pub fn paint_panic_banner(info: &PanicInfo<'_>) {
+        let virt = PANIC_FB_VIRT.load(Ordering::Acquire);
+        if virt == 0 {
+            return;
+        }
+        let width = PANIC_FB_WIDTH.load(Ordering::Relaxed);
+        let height = PANIC_FB_HEIGHT.load(Ordering::Relaxed);
+        let stride = PANIC_FB_STRIDE.load(Ordering::Relaxed);
+        let format = if PANIC_FB_FORMAT.load(Ordering::Relaxed) == FORMAT_RGBX {
+            GopPixelFormat::Rgbx8888
+        } else {
+            GopPixelFormat::Bgrx8888
+        };
+        let fb_info = UefiFramebuffer::with_format(virt, width, height, stride, format);
+        let Some(pixels) = map_framebuffer_slice(fb_info, 0) else {
+            return;
+        };
+        let Ok(mut base) = GopFramebuffer::new(fb_info, pixels) else {
+            return;
+        };
+        match format {
+            GopPixelFormat::Bgrx8888 => {
+                let mut banner = FramebufferConsole::panic_banner(
+                    &mut base as &mut dyn Framebuffer,
+                    PANIC_BANNER_HEIGHT_PX,
+                );
+                banner.clear();
+                Scribe::new(&mut banner).inscribe_line(format_args!("[PANIC] {info}"));
+            }
+            GopPixelFormat::Rgbx8888 => {
+                let mut swizzled = BgrSwizzledFramebuffer::new(&mut base as &mut dyn Framebuffer);
+                let mut banner = FramebufferConsole::panic_banner(
+                    &mut swizzled as &mut dyn Framebuffer,
+                    PANIC_BANNER_HEIGHT_PX,
+                );
+                banner.clear();
+                Scribe::new(&mut banner).inscribe_line(format_args!("[PANIC] {info}"));
+            }
+        }
+    }
+
+    /// Encapsulated UEFI GOP / Limine linear desktop presenter rendering the initial
+    /// Intent-First Desktop frame.
     pub struct DesktopBootSurface<'a> {
         boot_info: &'a UefiBoot,
+        phys_offset: u64,
     }
 
     impl<'a> DesktopBootSurface<'a> {
         /// Primary code-free constructor.
-        pub const fn new(boot_info: &'a UefiBoot) -> Self {
-            Self { boot_info }
+        pub const fn new(boot_info: &'a UefiBoot, phys_offset: u64) -> Self {
+            Self {
+                boot_info,
+                phys_offset,
+            }
         }
 
-        /// Presents the initial desktop frame onto the UEFI GOP linear framebuffer.
+        /// Presents the initial desktop frame onto the linear framebuffer.
         pub fn present(&self, console: &mut dyn Console) {
             let mut scribe = Scribe::new(&mut *console);
             scribe.println("[x86_64] Profile: profile-desktop (UEFI GOP + badger-compositor)");
@@ -373,17 +602,8 @@ mod desktop_boot {
                 );
                 return;
             };
-            let Some(byte_len) = fb_info.byte_len() else {
+            let Some(pixels) = map_framebuffer_slice(fb_info, self.phys_offset) else {
                 return;
-            };
-            let pixel_count = (byte_len / 4) as usize;
-            if fb_info.phys_base() == 0 || pixel_count == 0 {
-                return;
-            }
-            // SAFETY: UEFI firmware guarantees `fb_info.phys_base()` points to a valid
-            // identity-mapped 32-bit linear GOP framebuffer of `pixel_count` u32 pixels.
-            let pixels = unsafe {
-                core::slice::from_raw_parts_mut(fb_info.phys_base() as *mut u32, pixel_count)
             };
             self.render_into(fb_info, pixels);
             scribe.println("[x86_64] UEFI GOP initial desktop frame rendered");
@@ -416,22 +636,17 @@ mod desktop_boot {
             match fb_info.format() {
                 GopPixelFormat::Bgrx8888 => {
                     let mut clipped = ClippedGopFramebuffer::new(base, clip);
-                    let mut surface = CountedGopFramebuffer::new(
-                        &mut clipped as &mut dyn badger_compositor::Framebuffer,
-                    );
+                    let mut surface =
+                        CountedGopFramebuffer::new(&mut clipped as &mut dyn Framebuffer);
                     let _ = compositor.render(&scene, &mut surface);
                 }
                 GopPixelFormat::Rgbx8888 => {
-                    let mut swizzled = BgrSwizzledFramebuffer::new(
-                        &mut base as &mut dyn badger_compositor::Framebuffer,
-                    );
-                    let mut clipped = ClippedGopFramebuffer::new(
-                        &mut swizzled as &mut dyn badger_compositor::Framebuffer,
-                        clip,
-                    );
-                    let mut surface = CountedGopFramebuffer::new(
-                        &mut clipped as &mut dyn badger_compositor::Framebuffer,
-                    );
+                    let mut swizzled =
+                        BgrSwizzledFramebuffer::new(&mut base as &mut dyn Framebuffer);
+                    let mut clipped =
+                        ClippedGopFramebuffer::new(&mut swizzled as &mut dyn Framebuffer, clip);
+                    let mut surface =
+                        CountedGopFramebuffer::new(&mut clipped as &mut dyn Framebuffer);
                     let _ = compositor.render(&scene, &mut surface);
                 }
             }
@@ -460,9 +675,10 @@ mod headless_boot {
     }
 }
 
-/// Direct UEFI bootloader handoff entry point (`EFI/BOOT/BOOTX64.EFI -> adapter-x86_64`).
+/// Boot-protocol-neutral `x86_64` entry point supporting both 1:1 identity mapping
+/// (`phys_offset == 0`, UEFI) and higher-half direct maps (`phys_offset == HHDM`, Limine).
 #[no_mangle]
-pub extern "C" fn badger_uefi_entry(boot_info: &UefiBoot) -> ! {
+pub extern "C" fn badger_x86_entry(boot_info: &UefiBoot, phys_offset: u64) -> ! {
     let mut com1 = Com1Serial::new(BoundedPortBus::new(
         HardwarePortBus,
         COM1_BASE_PORT,
@@ -470,5 +686,12 @@ pub extern "C" fn badger_uefi_entry(boot_info: &UefiBoot) -> ! {
     ));
     com1.initialize();
     let mut console = PrefixedConsole::new(CrlfConsole::new(com1), b"[badger-x86_64] ");
-    UefiBootHandoff::new(boot_info).boot(&mut console)
+    X86BootHandoff::with_phys_offset(boot_info, phys_offset).boot(&mut console)
+}
+
+/// Direct UEFI bootloader handoff entry point (`EFI/BOOT/BOOTX64.EFI -> adapter-x86_64`,
+/// 1:1 identity-mapped `phys_offset = 0`).
+#[no_mangle]
+pub extern "C" fn badger_uefi_entry(boot_info: &UefiBoot) -> ! {
+    badger_x86_entry(boot_info, 0)
 }
