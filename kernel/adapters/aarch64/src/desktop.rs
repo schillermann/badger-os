@@ -33,11 +33,12 @@ use badger_core::{
 };
 use badger_dma::CoherentCache;
 use badger_intent::{
-    AppCommandLookup, CommandText, ContentCommands, ContentSearchLookup, ContentTarget,
-    InlineAnswerLookup, IntentKind, IntentLookup, IntentPrompt, Intents, LanguagePack, NoCommands,
-    OpenTaskLookup, OpenTaskRef, PromptGrammar, ProposalList, QuickAction, RenameContentLookup,
+    text_matches_needle, AppCommandLookup, CommandText, ContentBodySearch, ContentSearchLookup,
+    ContentTarget, DesktopCommands, FixedStr, InlineAnswerLookup, IntentCommandLookup, IntentKind,
+    IntentLookup, IntentPrompt, Intents, LanguagePack, OpenTaskLookup, OpenTaskRef,
+    PromptCommandKind, ProposalList, QuickAction, RenameContentLookup,
     ResolvedAction, StandardVerb, StickyIntentLookup, SystemLanguagePack, TagContentLookup,
-    TagEdit,
+    TagEdit, MAX_PROPOSAL_TITLE_BYTES,
 };
 use badger_privacy::{
     AuditedConsole, AuthFault, LockoutConsole, OperatorConsole, RingAuditLog, SecureAttentionKey,
@@ -313,11 +314,39 @@ type DesktopVersionedArchive =
     VersionedNoteArchive<&'static mut dyn VersionedObjects, &'static mut dyn ContentIndex>;
 type DesktopNoteArchive = GuardedNoteArchive<&'static mut dyn DesktopArchive, RingDocumentLog<16>>;
 
-/// Mounted bare-metal desktop host paired with its injected monotonic clock and shared settings.
+/// Zero-heap [`ContentBodySearch`] scanning persisted UTF-8 note objects in `badger-store`
+/// strictly on explicit `search <text>` / `suche <text>` queries (100% offline).
+#[derive(Clone, Copy)]
+struct StoreBodySearch {
+    store: SharedStore,
+}
+
+impl StoreBodySearch {
+    const fn new(store: &'static RefCell<dyn ObjectStore>) -> Self {
+        Self {
+            store: SharedObjectStore::new(store),
+        }
+    }
+}
+
+impl ContentBodySearch for StoreBodySearch {
+    fn body_matches(&self, hash: ContentHash, needle: &str) -> bool {
+        let mut store = self.store;
+        let mut buf = [0u8; 1024];
+        let Ok(len) = store.read_object(hash, &mut buf) else {
+            return false;
+        };
+        core::str::from_utf8(&buf[..len]).is_ok_and(|text| text_matches_needle(text, needle))
+    }
+}
+
+/// Mounted bare-metal desktop host paired with its injected monotonic clock, shared settings, and
+/// offline full-text body search handle.
 struct MountedDesktop {
     host: &'static mut AutoSavedHost,
     clock: &'static SharedClock,
     settings: &'static SharedSettings,
+    body_search: StoreBodySearch,
 }
 
 impl MountedDesktop {
@@ -325,11 +354,13 @@ impl MountedDesktop {
         host: &'static mut AutoSavedHost,
         clock: &'static SharedClock,
         settings: &'static SharedSettings,
+        body_search: StoreBodySearch,
     ) -> Self {
         Self {
             host,
             clock,
             settings,
+            body_search,
         }
     }
 }
@@ -399,7 +430,7 @@ impl DesktopRuntimeSlots {
             .persisted_host
             .take()
             .insert(AutoSaveHost::new(ChromedNoteHost::new(persisted), clock));
-        MountedDesktop::new(host, clock, settings)
+        MountedDesktop::new(host, clock, settings, StoreBodySearch::new(store))
     }
 }
 
@@ -831,6 +862,7 @@ enum ProposalOutcome {
     Done,
     Spawned(TaskId),
     OpenedContent(TaskId, ContentHash),
+    PrefillSearch(FixedStr<MAX_PROPOSAL_TITLE_BYTES>),
     Failed(ErrorNoticeKind),
 }
 
@@ -1025,6 +1057,24 @@ impl<'a> ProposalExecution<'a> {
                     Err(_) => ProposalOutcome::Done,
                 }
             }
+            ResolvedAction::WebQuery(query) => {
+                let detail = if query.as_str().is_empty() {
+                    self.query
+                } else {
+                    query.as_str()
+                };
+                match workspace.open_task(
+                    TaskKind::WebResults,
+                    TaskKind::WebResults.label(),
+                    detail,
+                    TaskStatus::Idle,
+                    true,
+                ) {
+                    Ok(id) => ProposalOutcome::Spawned(id),
+                    Err(_) => ProposalOutcome::Done,
+                }
+            }
+            ResolvedAction::SearchFiles(query) => ProposalOutcome::PrefillSearch(query),
             ResolvedAction::QuickSystem(QuickAction::ToggleDarkMode) => {
                 *visual = visual.cycle_theme();
                 ProposalOutcome::Done
@@ -1946,19 +1996,27 @@ impl IntentSurface {
                 apps.catalog(),
             ),
         };
-        let with_rename = RenameContentLookup::new(
+        let pack = self.language_pack();
+        let with_rename = RenameContentLookup::for_language(
             &with_tags as &dyn IntentLookup,
             focused_target,
             apps.catalog(),
+            &pack,
         );
         let (task_id, commands) = workspace
             .focused_id()
             .map_or((0, &[][..]), |id| (id.raw(), apps.commands(id)));
-        AppCommandLookup::for_language(
+        let with_app_cmds = AppCommandLookup::for_language(
             &with_rename as &dyn IntentLookup,
             task_id,
             commands,
-            self.language_pack(),
+            pack,
+        );
+        IntentCommandLookup::for_language(
+            &with_app_cmds as &dyn IntentLookup,
+            apps.catalog(),
+            apps.body_search(),
+            &pack,
         )
         .resolve(self.bar.as_str())
     }
@@ -1977,6 +2035,22 @@ impl IntentSurface {
                 ProposalExecution::new(proposal.action(), self.bar.as_str())
                     .apply(workspace, visual, apps)
             });
+        if let ProposalOutcome::PrefillSearch(query) = outcome {
+            let cmd = self
+                .language_pack()
+                .command_vocabulary()
+                .display_token(PromptCommandKind::Search);
+            self.bar.clear();
+            self.origin = SearchOrigin::Fresh;
+            for ch in cmd.chars() {
+                let _ = self.bar.push_char(ch);
+            }
+            let _ = self.bar.push_char(' ');
+            for ch in query.as_str().chars() {
+                let _ = self.bar.push_char(ch);
+            }
+            return outcome;
+        }
         self.clear();
         outcome
     }
@@ -1996,13 +2070,13 @@ impl IntentSurface {
             .focused_id()
             .and_then(|id| apps.content_target(id))
             .is_some();
-        let content_commands = ContentCommands::new();
-        let grammar: &dyn PromptGrammar = if has_content_target {
-            &content_commands
+        let pack = self.language_pack();
+        let desktop_commands = if has_content_target {
+            DesktopCommands::with_content(&pack)
         } else {
-            &NoCommands
+            DesktopCommands::global_only(&pack)
         };
-        let prompt = IntentPrompt::recognize(self.bar.as_str(), grammar);
+        let prompt = IntentPrompt::recognize(self.bar.as_str(), &desktop_commands);
         IntentOverlay::with_prompt(proposals, prompt, visibility, self.bar.selected())
     }
 }
@@ -2810,6 +2884,7 @@ struct HostedApps<'a> {
     host: &'a mut AutoSavedHost,
     settings: &'static SharedSettings,
     library: LibraryBrowser,
+    body_search: StoreBodySearch,
 }
 
 impl<'a> HostedApps<'a> {
@@ -2817,19 +2892,26 @@ impl<'a> HostedApps<'a> {
         host: &'a mut AutoSavedHost,
         settings: &'static SharedSettings,
         library: LibraryBrowser,
+        body_search: StoreBodySearch,
     ) -> Self {
         Self {
             host,
             settings,
             library,
+            body_search,
         }
     }
 
     const fn declarative_default(
         host: &'a mut AutoSavedHost,
         settings: &'static SharedSettings,
+        body_search: StoreBodySearch,
     ) -> Self {
-        Self::new(host, settings, LibraryBrowser::empty())
+        Self::new(host, settings, LibraryBrowser::empty(), body_search)
+    }
+
+    fn body_search(&self) -> &dyn ContentBodySearch {
+        &self.body_search
     }
 
     fn verify_tree(raw: Result<UiTree, UiFault>) -> Result<UiTree, UiFault> {
@@ -3501,9 +3583,14 @@ impl DesktopSession {
                 let mut visual = self.settings.get().visual();
                 let outcome = self.intent.confirm(&mut self.workspace, &mut visual, apps);
                 self.settings.set(self.settings.get().with_visual(visual));
+                let mut keep_search_open = false;
                 let spawned = match outcome {
                     ProposalOutcome::Spawned(id) => Some((id, None)),
                     ProposalOutcome::OpenedContent(id, hash) => Some((id, Some(hash))),
+                    ProposalOutcome::PrefillSearch(_) => {
+                        keep_search_open = true;
+                        None
+                    }
                     ProposalOutcome::Failed(kind) => {
                         self.show_error(kind);
                         None
@@ -3543,7 +3630,11 @@ impl DesktopSession {
                 }
                 self.sync_focused_title(apps);
                 self.nav.sync_rail(&self.workspace);
-                self.nav.focus_app();
+                if keep_search_open {
+                    self.nav.focus_search();
+                } else {
+                    self.nav.focus_app();
+                }
                 DesktopOutcome::Changed
             }
             DesktopCommand::Dismiss => {
@@ -3636,6 +3727,12 @@ impl DesktopSession {
             }
             DesktopCommand::CycleTextScale => {
                 self.settings.set(self.settings.get().cycle_text_scale());
+                DesktopOutcome::Changed
+            }
+            DesktopCommand::CycleLanguage => {
+                let next = self.settings.get().cycle_language();
+                self.settings.set(next);
+                self.sync_language(next.language(), apps);
                 DesktopOutcome::Changed
             }
             DesktopCommand::StepStatusPill(direction) => {
@@ -4178,7 +4275,11 @@ impl<'a, P: MachinePower, A: SessionAuthority> GatedDesktop<'a, P, A> {
     where
         'a: 'static,
     {
-        let mut apps = HostedApps::declarative_default(mounted.host, mounted.settings);
+        let mut apps = HostedApps::declarative_default(
+            mounted.host,
+            mounted.settings,
+            mounted.body_search,
+        );
         apps.reset_session();
         let env = DesktopEnvironment::new(account, mounted.clock, mounted.settings);
         let user_session = authority
@@ -5304,7 +5405,7 @@ impl SaveNoteSelfTest {
         for _ in 0..16 {
             let _ = session.apply(InputEvent::plain(KeyCode::Backspace), geometry);
         }
-        for ch in "titel Jahresplan".chars() {
+        for ch in "title Jahresplan".chars() {
             assert!(session.apply(InputEvent::typed(ch), geometry));
         }
         {
@@ -5316,7 +5417,7 @@ impl SaveNoteSelfTest {
                 .prompt()
                 .command()
                 .expect("manually typed rename command snaps into badge");
-            assert_eq!(cmd.token(), "titel");
+            assert_eq!(cmd.token(), "title");
             assert_eq!(cmd.argument(), "Jahresplan");
         }
         assert!(session.apply(InputEvent::plain(KeyCode::Enter), geometry));

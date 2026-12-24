@@ -415,6 +415,7 @@ impl<D: IntentRoute> IntentRoute for OfflineOnlyRoute<D> {
         let is_web = matches!(
             request.action(),
             ResolvedAction::BuiltIn(IntentKind::WebSearch)
+                | ResolvedAction::WebQuery(_)
                 | ResolvedAction::LaunchApp {
                     intent: IntentKind::WebSearch,
                     ..
@@ -812,9 +813,19 @@ impl IntentRoute for FakeIntentRoute {
                     follow_up: FollowUpState::Settled,
                 })
             }
+            ResolvedAction::WebQuery(_) => {
+                let task_id = self.next_task_id;
+                self.next_task_id = self.next_task_id.saturating_add(1);
+                Ok(DispatchOutcome::AppTaskOpened {
+                    task_id,
+                    target: TargetAppKind::for_intent(IntentKind::WebSearch),
+                    follow_up: FollowUpState::Settled,
+                })
+            }
             ResolvedAction::QuickSystem(_)
             | ResolvedAction::TagContent { .. }
-            | ResolvedAction::RenameContent { .. } => Err(DispatchFault::TargetUnavailable),
+            | ResolvedAction::RenameContent { .. }
+            | ResolvedAction::SearchFiles(_) => Err(DispatchFault::TargetUnavailable),
         }
     }
 }

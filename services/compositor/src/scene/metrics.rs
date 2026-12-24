@@ -261,33 +261,53 @@ impl StageGeometry {
     }
 }
 
-/// Encapsulated top-left floating status pill geometry (pill bounds + `⚙` Settings & `⏻` Power).
+/// Encapsulated top-left floating status pill geometry (pill bounds + `EN`/`DE` Language,
+/// `⚙` Settings & `⏻` Power triggers).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PillGeometry {
     bounds: Rect,
+    language_button: Option<Rect>,
     settings_button: Option<Rect>,
     power_button: Option<Rect>,
 }
 
 impl PillGeometry {
-    /// Code-free primary constructor.
+    /// Code-free primary constructor including all pill trigger rects.
+    #[must_use]
+    pub const fn from_parts(
+        bounds: Rect,
+        language_button: Option<Rect>,
+        settings_button: Option<Rect>,
+        power_button: Option<Rect>,
+    ) -> Self {
+        Self {
+            bounds,
+            language_button,
+            settings_button,
+            power_button,
+        }
+    }
+
+    /// Secondary constructor without a language toggle trigger.
     #[must_use]
     pub const fn new(
         bounds: Rect,
         settings_button: Option<Rect>,
         power_button: Option<Rect>,
     ) -> Self {
-        Self {
-            bounds,
-            settings_button,
-            power_button,
-        }
+        Self::from_parts(bounds, None, settings_button, power_button)
     }
 
     /// Outer frosted pill bounds.
     #[must_use]
     pub const fn bounds(self) -> Rect {
         self.bounds
+    }
+
+    /// Language (`EN`/`DE`) toggle button bounds inside the pill.
+    #[must_use]
+    pub const fn language_button(self) -> Option<Rect> {
+        self.language_button
     }
 
     /// Settings (`⚙`) button bounds inside the pill.
@@ -306,8 +326,9 @@ impl PillGeometry {
     /// and action buttons anchored in place.
     #[must_use]
     pub const fn extended_left_to(self, left_x: u32) -> Self {
-        Self::new(
+        Self::from_parts(
             self.bounds.extended_left_to(left_x),
+            self.language_button,
             self.settings_button,
             self.power_button,
         )
@@ -316,6 +337,11 @@ impl PillGeometry {
     /// Hit-tests pointer `(x, y)` against the pill's triggers and body.
     #[must_use]
     pub const fn hit_region(self, x: u32, y: u32) -> Option<HitRegion> {
+        if let Some(btn) = self.language_button {
+            if btn.contains(x, y) {
+                return Some(HitRegion::LanguageButton);
+            }
+        }
         if let Some(btn) = self.settings_button {
             if btn.contains(x, y) {
                 return Some(HitRegion::SettingsButton);
@@ -347,7 +373,7 @@ impl TopLeftPill {
 
     fn geometry(self) -> Option<PillGeometry> {
         let side_pad = (self.canvas.width() / 18).clamp(12, 32);
-        let pill_w = 248u32.min(
+        let pill_w = 274u32.min(
             self.canvas
                 .width()
                 .saturating_sub(side_pad.saturating_mul(2)),
@@ -356,10 +382,34 @@ impl TopLeftPill {
             return None;
         }
         let bounds = Rect::new(self.canvas.x().saturating_add(side_pad), 12, pill_w, 30);
-        let (settings_btn, power_btn) = if bounds.width() >= 140 {
+        let (language_btn, settings_btn, power_btn) = if bounds.width() >= 170 {
             let btn_y = bounds.y().saturating_add(3);
             let btn_h = bounds.height().saturating_sub(6);
             (
+                Some(Rect::new(
+                    bounds.right().saturating_sub(76),
+                    btn_y,
+                    26,
+                    btn_h,
+                )),
+                Some(Rect::new(
+                    bounds.right().saturating_sub(48),
+                    btn_y,
+                    22,
+                    btn_h,
+                )),
+                Some(Rect::new(
+                    bounds.right().saturating_sub(24),
+                    btn_y,
+                    22,
+                    btn_h,
+                )),
+            )
+        } else if bounds.width() >= 140 {
+            let btn_y = bounds.y().saturating_add(3);
+            let btn_h = bounds.height().saturating_sub(6);
+            (
+                None,
                 Some(Rect::new(
                     bounds.right().saturating_sub(48),
                     btn_y,
@@ -374,9 +424,14 @@ impl TopLeftPill {
                 )),
             )
         } else {
-            (None, None)
+            (None, None, None)
         };
-        Some(PillGeometry::new(bounds, settings_btn, power_btn))
+        Some(PillGeometry::from_parts(
+            bounds,
+            language_btn,
+            settings_btn,
+            power_btn,
+        ))
     }
 }
 
@@ -769,6 +824,8 @@ impl<L: StageCardLayout> StageCardLayout for SizedStageLayout<L> {
 /// Logical desktop region identified by pointer/touch hit-testing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum HitRegion {
+    /// Language (`EN`/`DE`) toggle button inside the floating top-left status pill.
+    LanguageButton,
     /// Settings (`⚙`) button inside the floating top-left status pill.
     SettingsButton,
     /// Power (`⏻`) button inside the floating top-left status pill.

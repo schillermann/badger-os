@@ -559,6 +559,8 @@ pub enum DesktopCommand {
     CycleTheme,
     /// Cycle the semantic readability text & focus-ring scale (`Standard -> Large -> Extra Large`).
     CycleTextScale,
+    /// Toggle the active OS language (`EN <-> DE`) directly from the top-left Status Pill.
+    CycleLanguage,
     /// Step horizontally between triggers inside the Status Pill (`A`/`D` or `ArrowLeft`/`ArrowRight`).
     StepStatusPill(NavDirection),
     /// Activate the currently highlighted trigger inside the Status Pill (`Enter`).
@@ -601,6 +603,7 @@ impl StatusPillAction {
     #[must_use]
     pub const fn command(self) -> DesktopCommand {
         match self {
+            Self::Language => DesktopCommand::CycleLanguage,
             Self::Settings => DesktopCommand::OpenSettings,
             Self::Power => DesktopCommand::OpenPowerModal,
         }
@@ -797,6 +800,7 @@ impl<C: DesktopControls> DesktopControls for GlobalNavControls<C> {
                     'e' => Some(DesktopCommand::JumpAttention),
                     ',' => Some(DesktopCommand::OpenSettings),
                     'h' => Some(DesktopCommand::CycleTheme),
+                    'l' if focus == NavFocus::NavStatus => Some(DesktopCommand::CycleLanguage),
                     '+' | '=' => Some(DesktopCommand::CycleTextScale),
                     'p' => Some(DesktopCommand::OpenPowerModal),
                     '1'..='9' => Some(DesktopCommand::JumpTaskIndex((ch as u8 - b'1') as usize)),
@@ -1213,6 +1217,7 @@ impl<C: DesktopControls> DesktopControls for PointerControls<C> {
             return self.origin.command(focus, event);
         };
         match self.metrics.hit_region(x, y, self.intent_open) {
+            HitRegion::LanguageButton => Some(DesktopCommand::CycleLanguage),
             HitRegion::SettingsButton => Some(DesktopCommand::OpenSettings),
             HitRegion::PowerButton => Some(DesktopCommand::OpenPowerModal),
             HitRegion::SearchBar => Some(DesktopCommand::OpenSearch),

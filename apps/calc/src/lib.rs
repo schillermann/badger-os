@@ -244,7 +244,7 @@ mod tests {
 
         let expr = lookup.resolve("42 * 13");
         let top = expr.top().expect("inline answer");
-        assert_eq!(top.label_text().as_str(), "= 546");
+        assert_eq!(top.label_text().as_str(), "calc 42 * 13 = 546");
         assert!(matches!(
             top.action(),
             ResolvedAction::InlineAnswer(a)
@@ -252,7 +252,10 @@ mod tests {
         ));
 
         let prefixed = lookup.resolve("calc 0xFF + 1");
-        assert_eq!(prefixed.top().unwrap().label_text().as_str(), "= 256");
+        assert_eq!(
+            prefixed.top().unwrap().label_text().as_str(),
+            "calc 0xFF + 1 = 256"
+        );
         assert!(matches!(
             prefixed.top().unwrap().action(),
             ResolvedAction::InlineAnswer(a) if a.payload() == "0xFF + 1"

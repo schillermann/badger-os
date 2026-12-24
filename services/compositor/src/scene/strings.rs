@@ -160,9 +160,10 @@ const EN_TYPING_SHEET: [KeyHint; 9] = [
     KeyHint::new("ALT+F", "FULLSCREEN"),
     KeyHint::new("ALT+Q", "CLOSE TASK"),
 ];
-const EN_STATUS_SHEET: [KeyHint; 6] = [
+const EN_STATUS_SHEET: [KeyHint; 7] = [
     KeyHint::new("A / D", "PICK TRIGGER"),
     KeyHint::new("ENTER", "ACTIVATE TRIGGER"),
+    KeyHint::new("L", "LANGUAGE EN / DE"),
     KeyHint::new("H", "CYCLE THEME"),
     KeyHint::new("+", "CYCLE TEXT SIZE"),
     KeyHint::new("P", "POWER MENU"),
@@ -182,12 +183,12 @@ const EN_HEADER_SHEET: [KeyHint; 3] = [
     KeyHint::new("ESC", "RETURN TO APP"),
 ];
 const EN_SEARCH_SHEET: [KeyHint; 6] = [
-    KeyHint::new("TYPE", "FILTER INTENTS"),
-    KeyHint::new("TAG <NAME>", "ADD / REMOVE TAG"),
-    KeyHint::new("TITLE <NAME>", "RENAME FILE"),
+    KeyHint::new("SEARCH <TEXT>", "FIND IN FILES"),
+    KeyHint::new("WEB <TEXT>", "SEARCH THE WEB"),
+    KeyHint::new("CALC <EXPR>", "CALCULATE"),
+    KeyHint::new("TAG / TITLE", "EDIT FILE META"),
     KeyHint::new("W / S", "PICK PROPOSAL"),
-    KeyHint::new("ENTER", "EXECUTE INTENT"),
-    KeyHint::new("ESC", "CLOSE SEARCH"),
+    KeyHint::new("ENTER / ESC", "RUN / CLOSE"),
 ];
 
 const EN_HINTS: DesktopHintCatalog = DesktopHintCatalog {
@@ -339,9 +340,10 @@ const DE_TYPING_SHEET: [KeyHint; 9] = [
     KeyHint::new("ALT+F", "VOLLBILD"),
     KeyHint::new("ALT+Q", "AUFGABE SCHLIESSEN"),
 ];
-const DE_STATUS_SHEET: [KeyHint; 6] = [
+const DE_STATUS_SHEET: [KeyHint; 7] = [
     KeyHint::new("A / D", "AUSLÖSER WÄHLEN"),
     KeyHint::new("ENTER", "AUSLÖSER ÖFFNEN"),
+    KeyHint::new("L", "SPRACHE DE / EN"),
     KeyHint::new("H", "DESIGN WECHSELN"),
     KeyHint::new("+", "TEXTGRÖSSE"),
     KeyHint::new("P", "ENERGIEMENÜ"),
@@ -361,12 +363,12 @@ const DE_HEADER_SHEET: [KeyHint; 3] = [
     KeyHint::new("ESC", "ZURÜCK ZUR APP"),
 ];
 const DE_SEARCH_SHEET: [KeyHint; 6] = [
-    KeyHint::new("TIPPEN", "INTENTS FILTERN"),
-    KeyHint::new("TAG <NAME>", "TAG SETZEN / LÖSCHEN"),
-    KeyHint::new("TITEL <NAME>", "DATEI UMBENENNEN"),
+    KeyHint::new("SUCHE <TEXT>", "IN DATEIEN SUCHEN"),
+    KeyHint::new("WEB <TEXT>", "IM WEB SUCHEN"),
+    KeyHint::new("RECHNER <...>", "RECHNEN"),
+    KeyHint::new("TAG / TITEL", "DATEI-METADATEN"),
     KeyHint::new("W / S", "VORSCHLAG WÄHLEN"),
-    KeyHint::new("ENTER", "AUSFÜHREN"),
-    KeyHint::new("ESC", "SUCHE SCHLIESSEN"),
+    KeyHint::new("ENTER / ESC", "OK / SCHLIESSEN"),
 ];
 
 const DE_HINTS: DesktopHintCatalog = DesktopHintCatalog {

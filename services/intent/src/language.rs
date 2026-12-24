@@ -213,31 +213,65 @@ impl MetadataPrefixes {
     }
 }
 
-/// Immutable localized parameter placeholders for parameterized Intent commands (2 cohesive
+/// Immutable localized parameter placeholders for parameterized Intent commands (5 cohesive
 /// fields).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CommandPlaceholders {
     rename: &'static str,
     tag: &'static str,
+    search: &'static str,
+    web: &'static str,
+    calc: &'static str,
 }
 
 impl CommandPlaceholders {
-    /// Code-free primary constructor.
+    /// Code-free primary constructor for all parameterized Intent commands.
+    #[must_use]
+    pub const fn from_parts(
+        rename: &'static str,
+        tag: &'static str,
+        search: &'static str,
+        web: &'static str,
+        calc: &'static str,
+    ) -> Self {
+        Self {
+            rename,
+            tag,
+            search,
+            web,
+            calc,
+        }
+    }
+
+    /// Secondary constructor specifying rename & tag placeholders with English defaults for
+    /// global commands.
     #[must_use]
     pub const fn new(rename: &'static str, tag: &'static str) -> Self {
-        Self { rename, tag }
+        Self::from_parts(rename, tag, "Text in files", "Search the web", "Expression")
     }
 
     /// English default command parameter placeholders.
     #[must_use]
     pub const fn english() -> Self {
-        Self::new("New title", "Tag name")
+        Self::from_parts(
+            "New title",
+            "Tag name",
+            "Text in files",
+            "Search the web",
+            "Expression",
+        )
     }
 
     /// German command parameter placeholders.
     #[must_use]
     pub const fn german() -> Self {
-        Self::new("Neuer Titel", "Tag-Name")
+        Self::from_parts(
+            "Neuer Titel",
+            "Tag-Name",
+            "Text in Dateien",
+            "Im Web suchen",
+            "Rechnung",
+        )
     }
 
     /// Placeholder shown after a rename command while no title has been typed yet.
@@ -250,6 +284,111 @@ impl CommandPlaceholders {
     #[must_use]
     pub const fn tag(self) -> &'static str {
         self.tag
+    }
+
+    /// Placeholder shown after a full-text file search command while no query has been typed yet.
+    #[must_use]
+    pub const fn search(self) -> &'static str {
+        self.search
+    }
+
+    /// Placeholder shown after a web search command while no query has been typed yet.
+    #[must_use]
+    pub const fn web(self) -> &'static str {
+        self.web
+    }
+
+    /// Placeholder shown after a calculator command while no expression has been typed yet.
+    #[must_use]
+    pub const fn calc(self) -> &'static str {
+        self.calc
+    }
+}
+
+/// Immutable per-language command alias vocabulary paired with universal English defaults.
+///
+/// English commands (`web`, `search`, `calc`, `tag`, `title`/`rename`) are always recognized in
+/// every language; language-specific aliases (e.g. German `suche`, `rechner`, `titel`,
+/// `umbenennen`) are active strictly when that [`LanguagePack`] is selected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommandVocabulary {
+    rename_aliases: &'static [&'static str],
+    tag_aliases: &'static [&'static str],
+    search_aliases: &'static [&'static str],
+    web_aliases: &'static [&'static str],
+    calc_aliases: &'static [&'static str],
+}
+
+impl CommandVocabulary {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(
+        rename_aliases: &'static [&'static str],
+        tag_aliases: &'static [&'static str],
+        search_aliases: &'static [&'static str],
+        web_aliases: &'static [&'static str],
+        calc_aliases: &'static [&'static str],
+    ) -> Self {
+        Self {
+            rename_aliases,
+            tag_aliases,
+            search_aliases,
+            web_aliases,
+            calc_aliases,
+        }
+    }
+
+    /// English default vocabulary (universal English commands only, zero foreign-language aliases).
+    #[must_use]
+    pub const fn english() -> Self {
+        Self::new(&[], &[], &[], &[], &[])
+    }
+
+    /// German alias vocabulary (`titel`/`umbenennen`, `suche`, `rechner`) layered on top of the
+    /// universal English defaults.
+    #[must_use]
+    pub const fn german() -> Self {
+        Self::new(
+            &["titel", "umbenennen"],
+            &[],
+            &["suche"],
+            &[],
+            &["rechner"],
+        )
+    }
+
+    /// Active-language aliases for `kind` (empty when only English defaults apply).
+    #[must_use]
+    pub const fn aliases(self, kind: crate::PromptCommandKind) -> &'static [&'static str] {
+        match kind {
+            crate::PromptCommandKind::Rename => self.rename_aliases,
+            crate::PromptCommandKind::Tag => self.tag_aliases,
+            crate::PromptCommandKind::Search => self.search_aliases,
+            crate::PromptCommandKind::Web => self.web_aliases,
+            crate::PromptCommandKind::Calc => self.calc_aliases,
+        }
+    }
+
+    /// Returns `true` when `token` matches either the universal English default command or an
+    /// active-language alias for `kind` (ASCII case-insensitive).
+    #[must_use]
+    pub fn matches(self, kind: crate::PromptCommandKind, token: &str) -> bool {
+        kind.default_tokens()
+            .iter()
+            .chain(self.aliases(kind).iter())
+            .any(|candidate| token.eq_ignore_ascii_case(candidate))
+    }
+
+    /// Canonical command token displayed in self-teaching proposals for this language (prefers the
+    /// primary localized alias when present, otherwise falls back to the English default).
+    #[must_use]
+    pub const fn display_token(self, kind: crate::PromptCommandKind) -> &'static str {
+        let aliases = self.aliases(kind);
+        if aliases.is_empty() {
+            kind.default_token()
+        } else {
+            aliases[0]
+        }
     }
 }
 
@@ -411,6 +550,24 @@ impl ProposalPrefixes {
     #[must_use]
     pub const fn tag_placeholder(self) -> &'static str {
         self.placeholders.tag()
+    }
+
+    /// Localized parameter placeholder shown after a file search command.
+    #[must_use]
+    pub const fn search_placeholder(self) -> &'static str {
+        self.placeholders.search()
+    }
+
+    /// Localized parameter placeholder shown after a web search command.
+    #[must_use]
+    pub const fn web_placeholder(self) -> &'static str {
+        self.placeholders.web()
+    }
+
+    /// Localized parameter placeholder shown after a calculator command.
+    #[must_use]
+    pub const fn calc_placeholder(self) -> &'static str {
+        self.placeholders.calc()
     }
 }
 
@@ -592,6 +749,11 @@ pub trait LanguagePack {
     fn proposal_prefixes(&self) -> ProposalPrefixes {
         ProposalPrefixes::new("Switch to", "Launch", "Open")
     }
+
+    /// Active-language command aliases layered on top of universal English command defaults.
+    fn command_vocabulary(&self) -> CommandVocabulary {
+        CommandVocabulary::english()
+    }
 }
 
 impl<P: LanguagePack + ?Sized> LanguagePack for &P {
@@ -629,6 +791,10 @@ impl<P: LanguagePack + ?Sized> LanguagePack for &P {
 
     fn proposal_prefixes(&self) -> ProposalPrefixes {
         (**self).proposal_prefixes()
+    }
+
+    fn command_vocabulary(&self) -> CommandVocabulary {
+        (**self).command_vocabulary()
     }
 }
 
@@ -1033,6 +1199,10 @@ impl LanguagePack for GermanPack {
             .with_metadata(MetadataPrefixes::german())
             .with_placeholders(CommandPlaceholders::german())
     }
+
+    fn command_vocabulary(&self) -> CommandVocabulary {
+        CommandVocabulary::german()
+    }
 }
 
 /// Single OS boundary resolving an open BCP-47 [`LanguageTag`] into one built-in
@@ -1139,6 +1309,13 @@ impl LanguagePack for SystemLanguagePack {
             Self::German(p) => p.proposal_prefixes(),
         }
     }
+
+    fn command_vocabulary(&self) -> CommandVocabulary {
+        match self {
+            Self::English(p) => p.command_vocabulary(),
+            Self::German(p) => p.command_vocabulary(),
+        }
+    }
 }
 
 /// [`LanguagePack`] decorator composing a `primary` pack with a `fallback` pack so partial
@@ -1218,6 +1395,15 @@ impl<P: LanguagePack, F: LanguagePack> LanguagePack for FallbackLanguagePack<P, 
             self.fallback.proposal_prefixes()
         } else {
             p
+        }
+    }
+
+    fn command_vocabulary(&self) -> CommandVocabulary {
+        let vocab = self.primary.command_vocabulary();
+        if vocab == CommandVocabulary::english() {
+            self.fallback.command_vocabulary()
+        } else {
+            vocab
         }
     }
 }

@@ -455,15 +455,20 @@ mod tests {
             let report = compositor.render(&focused_settings_scene, &mut fb);
             let pill_geom = report.metrics().pill().expect("pill");
             let pill = pill_geom.bounds();
+            let lang_rect = pill_geom.language_button().expect("language button");
             let settings_rect = pill_geom.settings_button().expect("settings button");
             let power_rect = pill_geom.power_button().expect("power button");
             let wifi_region =
-                Rect::new(pill.right().saturating_sub(96), pill.y(), 16, pill.height());
+                Rect::new(pill.right().saturating_sub(124), pill.y(), 16, pill.height());
             let bat_region =
-                Rect::new(pill.right().saturating_sub(76), pill.y(), 20, pill.height());
+                Rect::new(pill.right().saturating_sub(104), pill.y(), 20, pill.height());
             let has_color = |r: Rect, color: crate::surface::Color| {
                 (r.y()..r.bottom()).any(|y| (r.x()..r.right()).any(|x| fb.get_pixel(x, y) == color))
             };
+            assert!(
+                has_color(lang_rect, theme.text_soft),
+                "Language trigger must paint EN/DE ink"
+            );
             (
                 has_color(wifi_region, theme.ok),
                 has_color(bat_region, theme.err),

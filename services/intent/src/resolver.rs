@@ -15,10 +15,13 @@ use badger_storage::{
 };
 
 use crate::language::{
-    AsciiTokens, EnglishPack, LanguagePack, QueryTokens, SystemLanguagePack, UmlautFoldedTokens,
-    VerbText,
+    AsciiTokens, CommandVocabulary, EnglishPack, LanguagePack, QueryTokens, SystemLanguagePack,
+    UmlautFoldedTokens, VerbText,
 };
-use crate::prompt::{PromptGrammar, RenameCommand, TagCommand};
+use crate::prompt::{
+    CalcCommand, PromptCommandKind, PromptGrammar, RenameCommand, SearchCommand, TagCommand,
+    WebCommand,
+};
 use crate::web::FixedStr;
 use crate::{
     match_weight, score_to_confidence, IntentKind, Intents, CONFIDENCE_THRESHOLD, MAX_SUGGESTIONS,
@@ -697,6 +700,11 @@ pub enum ResolvedAction {
         /// Validated user-chosen [`ContentTitle`] to pin on the object.
         title: ContentTitle,
     },
+    /// Explicit or self-teaching isolated web search carrying the cleaned query string
+    /// (displayed as `web <query>`).
+    WebQuery(FixedStr<MAX_PROPOSAL_TITLE_BYTES>),
+    /// Self-teaching local full-text search proposal prefilling `search <query>` / `suche <query>`.
+    SearchFiles(FixedStr<MAX_PROPOSAL_TITLE_BYTES>),
 }
 
 impl ResolvedAction {
@@ -713,6 +721,8 @@ impl ResolvedAction {
             Self::AppCommand { .. } => "App Command",
             Self::TagContent { .. } => "Tag",
             Self::RenameContent { .. } => "Title",
+            Self::WebQuery(_) => "Web Search",
+            Self::SearchFiles(_) => "Local Files",
         }
     }
 
@@ -731,7 +741,7 @@ impl ResolvedAction {
     #[must_use]
     pub const fn is_web(self) -> bool {
         match self {
-            Self::BuiltIn(IntentKind::WebSearch) => true,
+            Self::BuiltIn(IntentKind::WebSearch) | Self::WebQuery(_) => true,
             Self::InlineAnswer(answer) => matches!(answer.intent(), IntentKind::WebSearch),
             _ => false,
         }
@@ -741,6 +751,7 @@ impl ResolvedAction {
     #[must_use]
     pub fn label_for<P: LanguagePack>(self, pack: &P) -> FixedStr<MAX_PROPOSAL_LABEL_BYTES> {
         let prefixes = pack.proposal_prefixes();
+        let vocab = pack.command_vocabulary();
         match self {
             Self::BuiltIn(kind) => FixedStr::from_str_truncating(pack.intent_label(kind)),
             Self::SwitchTask { title, .. } => {
@@ -759,7 +770,21 @@ impl ResolvedAction {
                 writer.finish()
             }
             Self::QuickSystem(action) => FixedStr::from_str_truncating(action.label_for(pack)),
-            Self::InlineAnswer(answer) => answer.summary_fixed(),
+            Self::InlineAnswer(answer) => {
+                if answer.intent() == IntentKind::CalculatorOpen && !answer.payload().is_empty() {
+                    let mut writer = FixedOutput::<MAX_PROPOSAL_LABEL_BYTES>::new();
+                    let _ = write!(
+                        writer,
+                        "{} {} {}",
+                        vocab.display_token(PromptCommandKind::Calc),
+                        answer.payload(),
+                        answer.summary()
+                    );
+                    writer.finish()
+                } else {
+                    answer.summary_fixed()
+                }
+            }
             Self::AppCommand { label, .. } => FixedStr::from_str_truncating(label.as_str()),
             Self::TagContent { edit, .. } => {
                 let mut writer = FixedOutput::<MAX_PROPOSAL_LABEL_BYTES>::new();
@@ -785,6 +810,30 @@ impl ResolvedAction {
             Self::RenameContent { title, .. } => {
                 let mut writer = FixedOutput::<MAX_PROPOSAL_LABEL_BYTES>::new();
                 let _ = write!(writer, "{}: {}", prefixes.rename(), title.as_str());
+                writer.finish()
+            }
+            Self::WebQuery(query) => {
+                if query.as_str().is_empty() {
+                    FixedStr::from_str_truncating(pack.intent_label(IntentKind::WebSearch))
+                } else {
+                    let mut writer = FixedOutput::<MAX_PROPOSAL_LABEL_BYTES>::new();
+                    let _ = write!(
+                        writer,
+                        "{} {}",
+                        vocab.display_token(PromptCommandKind::Web),
+                        query.as_str()
+                    );
+                    writer.finish()
+                }
+            }
+            Self::SearchFiles(query) => {
+                let mut writer = FixedOutput::<MAX_PROPOSAL_LABEL_BYTES>::new();
+                let _ = write!(
+                    writer,
+                    "{} {}",
+                    vocab.display_token(PromptCommandKind::Search),
+                    query.as_str()
+                );
                 writer.finish()
             }
         }
@@ -1361,7 +1410,7 @@ impl<R: IntentLookup, const MAX_RECORDS: usize> IntentLookup
         let Some(record) = target.resolve_record(self.catalog) else {
             return base;
         };
-        let Some(invocation) = TagCommand.recognize(query) else {
+        let Some(invocation) = TagCommand::new().recognize(query) else {
             return base;
         };
         let arg = invocation.argument().trim();
@@ -1443,7 +1492,7 @@ impl<R: IntentLookup, const MAX_RECORDS: usize> IntentLookup
         let Some(record) = target.resolve_record(self.catalog) else {
             return base;
         };
-        let Some(invocation) = TagCommand.recognize(query) else {
+        let Some(invocation) = TagCommand::new().recognize(query) else {
             return base;
         };
         let arg = invocation.argument().trim();
@@ -1527,28 +1576,52 @@ impl<R: IntentLookup, const MAX_RECORDS: usize> IntentLookup
 }
 
 /// [`IntentLookup`] decorator parsing the OS-wide filetype-agnostic rename command
-/// (`title <name>` / `titel <name>` / `rename <name>` / `umbenennen <name>`) targeting the
-/// currently focused saved content object or unsaved document draft.
+/// (`title <name>` / `rename <name>` + active-language aliases such as German `titel`/`umbenennen`)
+/// targeting the currently focused saved content object or unsaved document draft.
 #[derive(Debug)]
 pub struct RenameContentLookup<'a, R, const MAX_RECORDS: usize = DEFAULT_MAX_CATALOG_RECORDS> {
     origin: R,
     target: Option<ContentTarget>,
     catalog: &'a ContentCatalog<MAX_RECORDS>,
+    vocab: CommandVocabulary,
 }
 
 impl<'a, R, const MAX_RECORDS: usize> RenameContentLookup<'a, R, MAX_RECORDS> {
-    /// Code-free primary constructor.
+    /// Code-free primary constructor using `vocab`.
+    #[must_use]
+    pub const fn with_vocabulary(
+        origin: R,
+        target: Option<ContentTarget>,
+        catalog: &'a ContentCatalog<MAX_RECORDS>,
+        vocab: CommandVocabulary,
+    ) -> Self {
+        Self {
+            origin,
+            target,
+            catalog,
+            vocab,
+        }
+    }
+
+    /// Secondary constructor using English default rename commands only.
     #[must_use]
     pub const fn new(
         origin: R,
         target: Option<ContentTarget>,
         catalog: &'a ContentCatalog<MAX_RECORDS>,
     ) -> Self {
-        Self {
-            origin,
-            target,
-            catalog,
-        }
+        Self::with_vocabulary(origin, target, catalog, CommandVocabulary::english())
+    }
+
+    /// Secondary constructor bound to `pack`'s active command vocabulary.
+    #[must_use]
+    pub fn for_language<P: LanguagePack>(
+        origin: R,
+        target: Option<ContentTarget>,
+        catalog: &'a ContentCatalog<MAX_RECORDS>,
+        pack: &P,
+    ) -> Self {
+        Self::with_vocabulary(origin, target, catalog, pack.command_vocabulary())
     }
 }
 
@@ -1563,7 +1636,7 @@ impl<R: IntentLookup, const MAX_RECORDS: usize> IntentLookup
         if target.resolve_record(self.catalog).is_none() {
             return base;
         }
-        let Some(invocation) = RenameCommand.recognize(query) else {
+        let Some(invocation) = RenameCommand::with_vocabulary(self.vocab).recognize(query) else {
             return base;
         };
         let Ok(title) = ContentTitle::parse(invocation.argument().trim()) else {
@@ -1575,6 +1648,343 @@ impl<R: IntentLookup, const MAX_RECORDS: usize> IntentLookup
             148,
         ))];
         merge_ranked_proposals(&mut hit, base)
+    }
+}
+
+/// Zero-heap ASCII case-insensitive + German umlaut-folded substring matcher for full-text file
+/// search (`search //headline`, `search steuerberater`, `suche buero` ↔ `"Büro"`).
+#[must_use]
+pub fn text_matches_needle(haystack: &str, needle: &str) -> bool {
+    let needle_trimmed = needle.trim();
+    if needle_trimmed.is_empty() {
+        return false;
+    }
+    if contains_ascii_ci(haystack.as_bytes(), needle_trimmed.as_bytes()) {
+        return true;
+    }
+    contains_folded(haystack, needle_trimmed)
+}
+
+fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+fn fold_into<const N: usize>(input: &str, out: &mut [u8; N]) -> usize {
+    let mut len = 0usize;
+    for ch in input.chars() {
+        let slice: &[u8] = match ch {
+            'ä' | 'Ä' => b"ae",
+            'ö' | 'Ö' => b"oe",
+            'ü' | 'Ü' => b"ue",
+            'ß' => b"ss",
+            c if c.is_ascii() => {
+                if len < N {
+                    out[len] = (c as u8).to_ascii_lowercase();
+                    len += 1;
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        if len + slice.len() > N {
+            break;
+        }
+        out[len..len + slice.len()].copy_from_slice(slice);
+        len += slice.len();
+    }
+    len
+}
+
+fn contains_folded(haystack: &str, needle: &str) -> bool {
+    let mut nbuf = [0u8; 64];
+    let nlen = fold_into(needle, &mut nbuf);
+    if nlen == 0 {
+        return false;
+    }
+    let mut hbuf = [0u8; 1024];
+    let hlen = fold_into(haystack, &mut hbuf);
+    if nlen > hlen {
+        return false;
+    }
+    hbuf[..hlen].windows(nlen).any(|w| w == &nbuf[..nlen])
+}
+
+/// Minimal 1-method, `dyn`-compatible (`R14`/`R15`) contract checking whether a cataloged object's
+/// persisted body matches a full-text search needle.
+pub trait ContentBodySearch {
+    /// Returns `true` when the persisted body at `hash` matches `needle`.
+    fn body_matches(&self, hash: ContentHash, needle: &str) -> bool;
+}
+
+impl<B: ContentBodySearch + ?Sized> ContentBodySearch for &B {
+    fn body_matches(&self, hash: ContentHash, needle: &str) -> bool {
+        (**self).body_matches(hash, needle)
+    }
+}
+
+/// Null-object [`ContentBodySearch`] matching no bodies (used when only catalog metadata is wired).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NoBodySearch;
+
+impl ContentBodySearch for NoBodySearch {
+    fn body_matches(&self, _hash: ContentHash, _needle: &str) -> bool {
+        false
+    }
+}
+
+/// Deterministic zero-heap fake [`ContentBodySearch`] for host unit tests (`R16`).
+#[derive(Clone, Copy, Debug)]
+pub struct FakeBodySearch<const N: usize> {
+    entries: [Option<(ContentHash, &'static str)>; N],
+    len: usize,
+}
+
+impl<const N: usize> FakeBodySearch<N> {
+    /// Code-free primary constructor starting empty.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            entries: [None; N],
+            len: 0,
+        }
+    }
+
+    /// Registers a persisted `(hash, body)` pair for deterministic matching.
+    pub fn insert(&mut self, hash: ContentHash, body: &'static str) -> bool {
+        if self.len >= N {
+            return false;
+        }
+        self.entries[self.len] = Some((hash, body));
+        self.len += 1;
+        true
+    }
+}
+
+impl<const N: usize> Default for FakeBodySearch<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> ContentBodySearch for FakeBodySearch<N> {
+    fn body_matches(&self, hash: ContentHash, needle: &str) -> bool {
+        self.entries[..self.len]
+            .iter()
+            .flatten()
+            .find(|(h, _)| *h == hash)
+            .is_some_and(|(_, body)| text_matches_needle(body, needle))
+    }
+}
+
+/// Named [`IntentLookup`] envelope (`R15`) handling explicit first-word global commands
+/// (`web <query>`, `search <query>` / DE `suche <query>`, `calc <expr>` / DE `rechner <expr>`)
+/// and upgrading plain-query proposals with self-teaching command labels (`web <query>`,
+/// `search <query>` / `suche <query>`).
+pub struct IntentCommandLookup<'a, R, const MAX_RECORDS: usize = DEFAULT_MAX_CATALOG_RECORDS> {
+    origin: R,
+    catalog: &'a ContentCatalog<MAX_RECORDS>,
+    body: &'a dyn ContentBodySearch,
+    vocab: CommandVocabulary,
+}
+
+impl<'a, R, const MAX_RECORDS: usize> IntentCommandLookup<'a, R, MAX_RECORDS> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn with_vocabulary(
+        origin: R,
+        catalog: &'a ContentCatalog<MAX_RECORDS>,
+        body: &'a dyn ContentBodySearch,
+        vocab: CommandVocabulary,
+    ) -> Self {
+        Self {
+            origin,
+            catalog,
+            body,
+            vocab,
+        }
+    }
+
+    /// Secondary constructor bound to `pack`'s active command vocabulary.
+    #[must_use]
+    pub fn for_language<P: LanguagePack>(
+        origin: R,
+        catalog: &'a ContentCatalog<MAX_RECORDS>,
+        body: &'a dyn ContentBodySearch,
+        pack: &P,
+    ) -> Self {
+        Self::with_vocabulary(origin, catalog, body, pack.command_vocabulary())
+    }
+
+    fn resolve_file_search(&self, needle: &str) -> ProposalList {
+        let mut out = ProposalList::empty();
+        if needle.is_empty() {
+            for (idx, record) in self
+                .catalog
+                .records()
+                .rev()
+                .take(MAX_RECENT_EMPTY_SUGGESTIONS)
+                .enumerate()
+            {
+                out.push(RankedProposal::new(
+                    ResolvedAction::OpenContent {
+                        hash: record.hash(),
+                        kind: record.kind(),
+                        title: FixedStr::from_str_truncating(record.title().as_str()),
+                    },
+                    60,
+                    30u32.saturating_sub(idx as u32),
+                ));
+            }
+            out.push(RankedProposal::new(
+                ResolvedAction::BuiltIn(IntentKind::ContentLibrary),
+                55,
+                20,
+            ));
+            return out;
+        }
+
+        let mut hits = [None; MAX_RECORDS];
+        let mut hit_len = 0usize;
+        for record in self.catalog.records() {
+            let score = if text_matches_needle(record.title().as_str(), needle) {
+                140
+            } else if record.tags().any(|tag| text_matches_needle(tag.as_str(), needle)) {
+                130
+            } else if self.body.body_matches(record.hash(), needle) {
+                115
+            } else {
+                0
+            };
+            if score > 0 && hit_len < hits.len() {
+                hits[hit_len] = Some(RankedProposal::new(
+                    ResolvedAction::OpenContent {
+                        hash: record.hash(),
+                        kind: record.kind(),
+                        title: FixedStr::from_str_truncating(record.title().as_str()),
+                    },
+                    score_to_confidence(score),
+                    score,
+                ));
+                hit_len += 1;
+            }
+        }
+        if hit_len == 0 {
+            out.push(RankedProposal::new(
+                ResolvedAction::BuiltIn(IntentKind::ContentLibrary),
+                50,
+                20,
+            ));
+            return out;
+        }
+        sort_proposals_desc(&mut hits[..hit_len]);
+        for item in hits[..hit_len].iter().flatten().take(MAX_SUGGESTIONS) {
+            out.push(*item);
+        }
+        out
+    }
+
+    fn decorate_plain(&self, trimmed: &str, base: ProposalList) -> ProposalList {
+        let mut out = ProposalList::empty();
+        let has_content = base
+            .iter()
+            .any(|p| matches!(p.action(), ResolvedAction::OpenContent { .. }));
+        let top_is_command_or_answer = base.top().is_some_and(|p| {
+            matches!(
+                p.action(),
+                ResolvedAction::TagContent { .. }
+                    | ResolvedAction::RenameContent { .. }
+                    | ResolvedAction::AppCommand { .. }
+                    | ResolvedAction::QuickSystem(_)
+                    | ResolvedAction::InlineAnswer(_)
+            )
+        });
+        let suggest_file_search =
+            !has_content && !self.catalog.is_empty() && !top_is_command_or_answer;
+        let mut search_inserted = false;
+
+        for (idx, item) in base.iter().enumerate() {
+            if out.len() >= MAX_SUGGESTIONS {
+                break;
+            }
+            let upgraded = match item.action() {
+                ResolvedAction::BuiltIn(IntentKind::WebSearch) => RankedProposal::new(
+                    ResolvedAction::WebQuery(FixedStr::from_str_truncating(trimmed)),
+                    item.confidence(),
+                    item.score(),
+                ),
+                _ => item,
+            };
+            out.push(upgraded);
+            if idx == 0 && suggest_file_search && out.len() < MAX_SUGGESTIONS {
+                out.push(RankedProposal::new(
+                    ResolvedAction::SearchFiles(FixedStr::from_str_truncating(trimmed)),
+                    60,
+                    item.score().saturating_sub(1),
+                ));
+                search_inserted = true;
+            }
+        }
+        if suggest_file_search && !search_inserted && out.len() < MAX_SUGGESTIONS {
+            out.push(RankedProposal::new(
+                ResolvedAction::SearchFiles(FixedStr::from_str_truncating(trimmed)),
+                60,
+                40,
+            ));
+        }
+        out
+    }
+}
+
+impl<R: IntentLookup, const MAX_RECORDS: usize> IntentLookup
+    for IntentCommandLookup<'_, R, MAX_RECORDS>
+{
+    fn resolve(&self, query: &str) -> ProposalList {
+        if let Some(invocation) = WebCommand::with_vocabulary(self.vocab).recognize(query) {
+            let mut out = ProposalList::empty();
+            out.push(RankedProposal::new(
+                ResolvedAction::WebQuery(FixedStr::from_str_truncating(invocation.argument().trim())),
+                99,
+                160,
+            ));
+            return out;
+        }
+        if let Some(invocation) = SearchCommand::with_vocabulary(self.vocab).recognize(query) {
+            return self.resolve_file_search(invocation.argument().trim());
+        }
+        if let Some(invocation) = CalcCommand::with_vocabulary(self.vocab).recognize(query) {
+            let arg = invocation.argument().trim();
+            let mut out = ProposalList::empty();
+            if !arg.is_empty() {
+                for item in self.origin.resolve(arg).iter() {
+                    if matches!(
+                        item.action(),
+                        ResolvedAction::InlineAnswer(ans)
+                            if ans.intent() == IntentKind::CalculatorOpen
+                    ) {
+                        out.push(item);
+                        return out;
+                    }
+                }
+            }
+            out.push(RankedProposal::new(
+                ResolvedAction::BuiltIn(IntentKind::CalculatorOpen),
+                90,
+                140,
+            ));
+            return out;
+        }
+
+        let trimmed = query.trim();
+        let base = self.origin.resolve(query);
+        if trimmed.is_empty() {
+            return base;
+        }
+        self.decorate_plain(trimmed, base)
     }
 }
 
@@ -2334,7 +2744,11 @@ mod tests {
 
         let math_res = lookup.resolve("42 * 13");
         let top = math_res.top().expect("top inline answer");
-        assert_eq!(top.label_text().as_str(), "= 546");
+        assert_eq!(top.label_text().as_str(), "calc 42 * 13 = 546");
+        assert_eq!(
+            top.label_for(&crate::language::GermanPack::new()).as_str(),
+            "rechner 42 * 13 = 546"
+        );
         assert_eq!(top.category(), "Instant Answer");
         assert!(matches!(
             top.action(),
@@ -2631,11 +3045,14 @@ mod tests {
             }
         );
 
-        // 6. RenameContentLookup pins a user-chosen title in DE (`titel ...`) and EN (`title ...`).
-        let renamer = RenameContentLookup::new(
+        // 6. RenameContentLookup pins a user-chosen title in DE (`titel ...`) and EN (`title ...`),
+        //    while rejecting German `titel` in English mode.
+        let de_pack = GermanPack::new();
+        let renamer = RenameContentLookup::for_language(
             ContentSearchLookup::new(engine, &catalog),
             Some(saved_photo),
             &catalog,
+            &de_pack,
         );
         let renamed = renamer.resolve("titel Sommerurlaub 2026");
         assert_eq!(
@@ -2653,6 +3070,15 @@ mod tests {
                 .as_str(),
             "Umbenennen: Sommerurlaub 2026"
         );
+        let en_renamer = RenameContentLookup::new(
+            ContentSearchLookup::new(Intents::new(), &catalog),
+            Some(saved_photo),
+            &catalog,
+        );
+        assert!(!matches!(
+            en_renamer.resolve("titel Sommerurlaub").top().unwrap().action(),
+            ResolvedAction::RenameContent { .. }
+        ));
 
         // 7. Unsaved document drafts (`ContentTarget::Draft`) also resolve rename & tag commands
         //    immediately so users never hit a "ghost file" wall before first save.
@@ -2826,5 +3252,126 @@ mod tests {
             bare.get(0).unwrap().action(),
             ResolvedAction::OpenContent { hash, .. } if hash == note3_hash
         ));
+    }
+
+    #[test]
+    fn intent_command_lookup_handles_web_fulltext_search_calc_and_self_teaching_proposals() {
+        use crate::language::{EnglishPack, GermanPack};
+        use badger_storage::{ContentCatalog, ContentHash, ContentKind, ContentRecord, ContentTitle};
+
+        struct FakeCalc;
+        impl InlineAnswerSource for FakeCalc {
+            fn answer(&self, query: &str) -> Option<InlineAnswer> {
+                if query.trim() == "42 * 13" {
+                    Some(InlineAnswer::new(
+                        IntentKind::CalculatorOpen,
+                        "= 546",
+                        "42 * 13",
+                    ))
+                } else {
+                    None
+                }
+            }
+        }
+
+        let code_hash = ContentHash::of(b"//headline\nfn main() {}");
+        let letter_hash = ContentHash::of(b"Hallo Max,\nTermin beim Steuerberater im Buero");
+        let catalog = ContentCatalog::<8>::empty()
+            .with_record(ContentRecord::new(
+                code_hash,
+                ContentKind::Note,
+                ContentTitle::parse("Rust Snippet").unwrap(),
+            ))
+            .unwrap()
+            .with_record(ContentRecord::new(
+                letter_hash,
+                ContentKind::Note,
+                ContentTitle::parse("Hallo Max").unwrap(),
+            ))
+            .unwrap();
+
+        let mut bodies = FakeBodySearch::<4>::new();
+        bodies.insert(code_hash, "//headline\nfn main() {}");
+        bodies.insert(letter_hash, "Hallo Max,\nTermin beim Steuerberater im Büro");
+
+        // German mode: English defaults (`search`, `web`, `calc`) AND German aliases (`suche`, `rechner`) work.
+        let de_pack = GermanPack::new();
+        let de_engine = InlineAnswerLookup::new(Intents::for_language(de_pack), FakeCalc);
+        let de_content = ContentSearchLookup::new(&de_engine, &catalog);
+        let de_cmds = IntentCommandLookup::for_language(&de_content, &catalog, &bodies, &de_pack);
+
+        // 1. `search //headline` finds exact punctuation in file body with zero command collisions!
+        let headline = de_cmds.resolve("search //headline");
+        assert!(matches!(
+            headline.top().unwrap().action(),
+            ResolvedAction::OpenContent { hash, .. } if hash == code_hash
+        ));
+        // 2. German alias `suche buero` matches umlaut `"Büro"` inside body offline (never WebSearch).
+        let umlaut = de_cmds.resolve("suche buero");
+        assert!(matches!(
+            umlaut.top().unwrap().action(),
+            ResolvedAction::OpenContent { hash, .. } if hash == letter_hash
+        ));
+        assert!(umlaut.iter().all(|p| !p.is_web()));
+        // 3. `web notiz` explicitly forces WebQuery("notiz") even though "notiz" is a local intent.
+        let explicit_web = de_cmds.resolve("web notiz");
+        assert_eq!(
+            explicit_web.top().unwrap().action(),
+            ResolvedAction::WebQuery(FixedStr::from_str_truncating("notiz"))
+        );
+        assert_eq!(
+            explicit_web.top().unwrap().label_for(&de_pack).as_str(),
+            "web notiz"
+        );
+        // 4. `rechner 42 * 13` and `calc 42 * 13` both evaluate in DE and display `rechner 42 * 13 = 546`.
+        let de_calc_alias = de_cmds.resolve("rechner 42 * 13");
+        assert_eq!(
+            de_calc_alias.top().unwrap().label_for(&de_pack).as_str(),
+            "rechner 42 * 13 = 546"
+        );
+        let de_calc_default = de_cmds.resolve("calc 42 * 13");
+        assert_eq!(
+            de_calc_default.top().unwrap().label_for(&de_pack).as_str(),
+            "rechner 42 * 13 = 546"
+        );
+        // 5. Plain query `"Steuerberater"` (not in title) offers self-teaching `web Steuerberater`
+        //    at #1 and `suche Steuerberater` at #2!
+        let plain = de_cmds.resolve("Steuerberater");
+        assert_eq!(
+            plain.get(0).unwrap().label_for(&de_pack).as_str(),
+            "web Steuerberater"
+        );
+        assert_eq!(
+            plain.get(1).unwrap().action(),
+            ResolvedAction::SearchFiles(FixedStr::from_str_truncating("Steuerberater"))
+        );
+        assert_eq!(
+            plain.get(1).unwrap().label_for(&de_pack).as_str(),
+            "suche Steuerberater"
+        );
+
+        // 6. Language purity in English mode: `suche` and `rechner` are NOT active commands in EN,
+        //    while English defaults `search`, `web`, `calc` work and display English canonical names.
+        let en_pack = EnglishPack::new();
+        let en_engine = InlineAnswerLookup::new(Intents::for_language(en_pack), FakeCalc);
+        let en_content = ContentSearchLookup::new(&en_engine, &catalog);
+        let en_cmds = IntentCommandLookup::for_language(&en_content, &catalog, &bodies, &en_pack);
+
+        assert!(matches!(
+            en_cmds.resolve("search //headline").top().unwrap().action(),
+            ResolvedAction::OpenContent { hash, .. } if hash == code_hash
+        ));
+        assert!(matches!(
+            en_cmds.resolve("suche buero").top().unwrap().action(),
+            ResolvedAction::WebQuery(_)
+        ));
+        assert_eq!(
+            en_cmds.resolve("42 * 13").top().unwrap().label_for(&en_pack).as_str(),
+            "calc 42 * 13 = 546"
+        );
+        assert_eq!(
+            en_cmds.resolve("Steuerberater").get(1).unwrap().label_for(&en_pack).as_str(),
+            "search Steuerberater"
+        );
     }
 }

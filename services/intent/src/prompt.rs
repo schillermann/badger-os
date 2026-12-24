@@ -1,20 +1,53 @@
 //! Polymorphic Intent Search prompt grammar (`R14`/`R15`): recognizes active parameterized
-//! commands (`title `, `titel `, `rename `, `umbenennen `, `tag `) without static parser utils,
-//! boolean target flags, or duplicated command lists across crates.
+//! commands with universal English defaults (`web`, `search`, `calc`, `tag`, `title`/`rename`)
+//! and per-language aliases supplied by [`CommandVocabulary`] (e.g. German `suche`, `rechner`,
+//! `titel`, `umbenennen`).
 
-use crate::language::LanguagePack;
+use badger_storage::ContentTag;
+
+use crate::language::{CommandVocabulary, LanguagePack};
 
 /// Semantic category of a recognized parameterized Intent command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PromptCommandKind {
-    /// Pin or change the display title of the focused saved object (`title `, `titel `, `rename `,
-    /// `umbenennen `).
+    /// Pin or change the display title of the focused saved object (`title`, `rename`; DE `titel`,
+    /// `umbenennen`).
     Rename,
-    /// Attach, detach, or replace a flat tag on the focused saved object (`tag `).
+    /// Attach, detach, or replace a flat tag on the focused saved object (`tag`).
     Tag,
+    /// Full-text + metadata search strictly across local saved files (`search`; DE `suche`).
+    Search,
+    /// Explicit isolated external web search (`web`).
+    Web,
+    /// Explicit inline calculator evaluation (`calc`; DE `rechner`).
+    Calc,
 }
 
 impl PromptCommandKind {
+    /// Canonical English default command token (always recognized in every language).
+    #[must_use]
+    pub const fn default_token(self) -> &'static str {
+        match self {
+            Self::Rename => "title",
+            Self::Tag => "tag",
+            Self::Search => "search",
+            Self::Web => "web",
+            Self::Calc => "calc",
+        }
+    }
+
+    /// Universal English default tokens accepted in every language regardless of active locale.
+    #[must_use]
+    pub const fn default_tokens(self) -> &'static [&'static str] {
+        match self {
+            Self::Rename => &["title", "rename"],
+            Self::Tag => &["tag"],
+            Self::Search => &["search"],
+            Self::Web => &["web"],
+            Self::Calc => &["calc"],
+        }
+    }
+
     /// Localized parameter placeholder displayed while the argument following the command token
     /// is still empty.
     #[must_use]
@@ -23,6 +56,9 @@ impl PromptCommandKind {
         match self {
             Self::Rename => prefixes.rename_placeholder(),
             Self::Tag => prefixes.tag_placeholder(),
+            Self::Search => prefixes.search_placeholder(),
+            Self::Web => prefixes.web_placeholder(),
+            Self::Calc => prefixes.calc_placeholder(),
         }
     }
 }
@@ -156,30 +192,24 @@ impl<'a> SplitCommand<'a> {
     }
 }
 
-/// Internal immutable [`PromptGrammar`] matching any ASCII-case-insensitive keyword from `aliases`
-/// followed by whitespace.
+/// Internal immutable [`PromptGrammar`] matching universal English defaults plus active-language
+/// aliases from [`CommandVocabulary`] followed by separator whitespace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct KeywordCommand {
+struct VocabularyCommand {
     kind: PromptCommandKind,
-    aliases: &'static [&'static str],
+    vocab: CommandVocabulary,
 }
 
-impl KeywordCommand {
-    const fn new(kind: PromptCommandKind, aliases: &'static [&'static str]) -> Self {
-        Self { kind, aliases }
-    }
-
-    fn matches_token(self, token: &str) -> bool {
-        self.aliases
-            .iter()
-            .any(|alias| token.eq_ignore_ascii_case(alias))
+impl VocabularyCommand {
+    const fn new(kind: PromptCommandKind, vocab: CommandVocabulary) -> Self {
+        Self { kind, vocab }
     }
 }
 
-impl PromptGrammar for KeywordCommand {
+impl PromptGrammar for VocabularyCommand {
     fn recognize<'a>(&self, query: &'a str) -> Option<CommandInvocation<'a>> {
         let split = SplitCommand::parse(query)?;
-        if !self.matches_token(split.token) {
+        if !self.vocab.matches(self.kind, split.token) {
             return None;
         }
         Some(CommandInvocation::new(
@@ -190,83 +220,275 @@ impl PromptGrammar for KeywordCommand {
     }
 }
 
-/// Internal [`PromptGrammar`] decorator composing `primary` with `fallback` (encapsulated inside
-/// named domain envelopes such as [`ContentCommands`] per `R15`).
+/// Immutable [`PromptGrammar`] for OS-wide content title pinning (`title`/`rename` + active-language
+/// aliases).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ChainedGrammar<A, B> {
-    primary: A,
-    fallback: B,
+pub struct RenameCommand {
+    vocab: CommandVocabulary,
 }
-
-impl<A, B> ChainedGrammar<A, B> {
-    const fn new(primary: A, fallback: B) -> Self {
-        Self { primary, fallback }
-    }
-}
-
-impl<A: PromptGrammar, B: PromptGrammar> PromptGrammar for ChainedGrammar<A, B> {
-    fn recognize<'a>(&self, query: &'a str) -> Option<CommandInvocation<'a>> {
-        self.primary
-            .recognize(query)
-            .or_else(|| self.fallback.recognize(query))
-    }
-}
-
-const RENAME_ALIASES: [&str; 4] = ["title", "titel", "rename", "umbenennen"];
-const TAG_ALIASES: [&str; 1] = ["tag"];
-
-/// Immutable [`PromptGrammar`] for OS-wide content title pinning (`title `, `titel `, `rename `,
-/// `umbenennen `).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct RenameCommand;
 
 impl RenameCommand {
-    /// Code-free primary constructor.
+    /// Code-free primary constructor using `vocab`.
+    #[must_use]
+    pub const fn with_vocabulary(vocab: CommandVocabulary) -> Self {
+        Self { vocab }
+    }
+
+    /// Secondary constructor using English default commands only.
     #[must_use]
     pub const fn new() -> Self {
-        Self
+        Self::with_vocabulary(CommandVocabulary::english())
+    }
+
+    /// Secondary constructor bound to `pack`'s active command vocabulary.
+    #[must_use]
+    pub fn for_language<P: LanguagePack>(pack: &P) -> Self {
+        Self::with_vocabulary(pack.command_vocabulary())
+    }
+}
+
+impl Default for RenameCommand {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
 impl PromptGrammar for RenameCommand {
     fn recognize<'a>(&self, query: &'a str) -> Option<CommandInvocation<'a>> {
-        KeywordCommand::new(PromptCommandKind::Rename, &RENAME_ALIASES).recognize(query)
+        VocabularyCommand::new(PromptCommandKind::Rename, self.vocab).recognize(query)
     }
 }
 
-/// Immutable [`PromptGrammar`] for OS-wide content tagging (`tag `).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct TagCommand;
+/// Immutable [`PromptGrammar`] for OS-wide content tagging (`tag` + active-language aliases).
+///
+/// Rejects multi-word non-tag phrases (such as German `"tag am meer"`) so natural-language queries
+/// beginning with `"tag"` never trigger a bogus `[TAG]` command badge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TagCommand {
+    vocab: CommandVocabulary,
+}
 
 impl TagCommand {
-    /// Code-free primary constructor.
+    /// Code-free primary constructor using `vocab`.
+    #[must_use]
+    pub const fn with_vocabulary(vocab: CommandVocabulary) -> Self {
+        Self { vocab }
+    }
+
+    /// Secondary constructor using English default commands only.
     #[must_use]
     pub const fn new() -> Self {
-        Self
+        Self::with_vocabulary(CommandVocabulary::english())
+    }
+
+    /// Secondary constructor bound to `pack`'s active command vocabulary.
+    #[must_use]
+    pub fn for_language<P: LanguagePack>(pack: &P) -> Self {
+        Self::with_vocabulary(pack.command_vocabulary())
+    }
+}
+
+impl Default for TagCommand {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
 impl PromptGrammar for TagCommand {
     fn recognize<'a>(&self, query: &'a str) -> Option<CommandInvocation<'a>> {
-        KeywordCommand::new(PromptCommandKind::Tag, &TAG_ALIASES).recognize(query)
+        let invocation =
+            VocabularyCommand::new(PromptCommandKind::Tag, self.vocab).recognize(query)?;
+        let arg = invocation.argument().trim();
+        if !arg.is_empty() && ContentTag::parse_normalized(arg).is_err() {
+            return None;
+        }
+        Some(invocation)
     }
 }
 
-/// Named [`PromptGrammar`] envelope (`R15`) encapsulating the composed
-/// `ChainedGrammar<RenameCommand, TagCommand>` decorator chain active whenever a document target
-/// is focused.
+/// Immutable [`PromptGrammar`] for offline full-text + metadata file search (`search` + active
+/// language aliases such as German `suche`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SearchCommand {
+    vocab: CommandVocabulary,
+}
+
+impl SearchCommand {
+    /// Code-free primary constructor using `vocab`.
+    #[must_use]
+    pub const fn with_vocabulary(vocab: CommandVocabulary) -> Self {
+        Self { vocab }
+    }
+
+    /// Secondary constructor using English default commands only.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self::with_vocabulary(CommandVocabulary::english())
+    }
+
+    /// Secondary constructor bound to `pack`'s active command vocabulary.
+    #[must_use]
+    pub fn for_language<P: LanguagePack>(pack: &P) -> Self {
+        Self::with_vocabulary(pack.command_vocabulary())
+    }
+}
+
+impl Default for SearchCommand {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PromptGrammar for SearchCommand {
+    fn recognize<'a>(&self, query: &'a str) -> Option<CommandInvocation<'a>> {
+        VocabularyCommand::new(PromptCommandKind::Search, self.vocab).recognize(query)
+    }
+}
+
+/// Immutable [`PromptGrammar`] for explicit isolated external web search (`web` + active-language
+/// aliases).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WebCommand {
+    vocab: CommandVocabulary,
+}
+
+impl WebCommand {
+    /// Code-free primary constructor using `vocab`.
+    #[must_use]
+    pub const fn with_vocabulary(vocab: CommandVocabulary) -> Self {
+        Self { vocab }
+    }
+
+    /// Secondary constructor using English default commands only.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self::with_vocabulary(CommandVocabulary::english())
+    }
+
+    /// Secondary constructor bound to `pack`'s active command vocabulary.
+    #[must_use]
+    pub fn for_language<P: LanguagePack>(pack: &P) -> Self {
+        Self::with_vocabulary(pack.command_vocabulary())
+    }
+}
+
+impl Default for WebCommand {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PromptGrammar for WebCommand {
+    fn recognize<'a>(&self, query: &'a str) -> Option<CommandInvocation<'a>> {
+        VocabularyCommand::new(PromptCommandKind::Web, self.vocab).recognize(query)
+    }
+}
+
+/// Immutable [`PromptGrammar`] for explicit inline calculator evaluation (`calc` + active-language
+/// aliases such as German `rechner`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CalcCommand {
+    vocab: CommandVocabulary,
+}
+
+impl CalcCommand {
+    /// Code-free primary constructor using `vocab`.
+    #[must_use]
+    pub const fn with_vocabulary(vocab: CommandVocabulary) -> Self {
+        Self { vocab }
+    }
+
+    /// Secondary constructor using English default commands only.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self::with_vocabulary(CommandVocabulary::english())
+    }
+
+    /// Secondary constructor bound to `pack`'s active command vocabulary.
+    #[must_use]
+    pub fn for_language<P: LanguagePack>(pack: &P) -> Self {
+        Self::with_vocabulary(pack.command_vocabulary())
+    }
+}
+
+impl Default for CalcCommand {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PromptGrammar for CalcCommand {
+    fn recognize<'a>(&self, query: &'a str) -> Option<CommandInvocation<'a>> {
+        VocabularyCommand::new(PromptCommandKind::Calc, self.vocab).recognize(query)
+    }
+}
+
+/// Named [`PromptGrammar`] envelope (`R15`) recognizing global Intent commands (`search`, `web`,
+/// `calc` + active-language aliases) regardless of focused app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GlobalCommands {
+    vocab: CommandVocabulary,
+}
+
+impl GlobalCommands {
+    /// Code-free primary constructor using `vocab`.
+    #[must_use]
+    pub const fn with_vocabulary(vocab: CommandVocabulary) -> Self {
+        Self { vocab }
+    }
+
+    /// Secondary constructor using English default commands only.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self::with_vocabulary(CommandVocabulary::english())
+    }
+
+    /// Secondary constructor bound to `pack`'s active command vocabulary.
+    #[must_use]
+    pub fn for_language<P: LanguagePack>(pack: &P) -> Self {
+        Self::with_vocabulary(pack.command_vocabulary())
+    }
+}
+
+impl Default for GlobalCommands {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PromptGrammar for GlobalCommands {
+    fn recognize<'a>(&self, query: &'a str) -> Option<CommandInvocation<'a>> {
+        SearchCommand::with_vocabulary(self.vocab)
+            .recognize(query)
+            .or_else(|| WebCommand::with_vocabulary(self.vocab).recognize(query))
+            .or_else(|| CalcCommand::with_vocabulary(self.vocab).recognize(query))
+    }
+}
+
+/// Named [`PromptGrammar`] envelope (`R15`) recognizing focused-document commands (`title`/`rename`
+/// and `tag` + active-language aliases).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ContentCommands {
-    inner: ChainedGrammar<RenameCommand, TagCommand>,
+    vocab: CommandVocabulary,
 }
 
 impl ContentCommands {
-    /// Code-free primary constructor.
+    /// Code-free primary constructor using `vocab`.
+    #[must_use]
+    pub const fn with_vocabulary(vocab: CommandVocabulary) -> Self {
+        Self { vocab }
+    }
+
+    /// Secondary constructor using English default commands only.
     #[must_use]
     pub const fn new() -> Self {
-        Self {
-            inner: ChainedGrammar::new(RenameCommand::new(), TagCommand::new()),
-        }
+        Self::with_vocabulary(CommandVocabulary::english())
+    }
+
+    /// Secondary constructor bound to `pack`'s active command vocabulary.
+    #[must_use]
+    pub fn for_language<P: LanguagePack>(pack: &P) -> Self {
+        Self::with_vocabulary(pack.command_vocabulary())
     }
 }
 
@@ -278,7 +500,54 @@ impl Default for ContentCommands {
 
 impl PromptGrammar for ContentCommands {
     fn recognize<'a>(&self, query: &'a str) -> Option<CommandInvocation<'a>> {
-        self.inner.recognize(query)
+        RenameCommand::with_vocabulary(self.vocab)
+            .recognize(query)
+            .or_else(|| TagCommand::with_vocabulary(self.vocab).recognize(query))
+    }
+}
+
+/// Named [`PromptGrammar`] envelope (`R15`) composing global Intent commands with optional
+/// focused-document commands for the active [`LanguagePack`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DesktopCommands {
+    vocab: CommandVocabulary,
+    allow_content: bool,
+}
+
+impl DesktopCommands {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(vocab: CommandVocabulary, allow_content: bool) -> Self {
+        Self {
+            vocab,
+            allow_content,
+        }
+    }
+
+    /// Secondary constructor recognizing only global commands (`search`, `web`, `calc`).
+    #[must_use]
+    pub fn global_only<P: LanguagePack>(pack: &P) -> Self {
+        Self::new(pack.command_vocabulary(), false)
+    }
+
+    /// Secondary constructor recognizing global commands plus focused-document commands (`title`, `tag`).
+    #[must_use]
+    pub fn with_content<P: LanguagePack>(pack: &P) -> Self {
+        Self::new(pack.command_vocabulary(), true)
+    }
+}
+
+impl PromptGrammar for DesktopCommands {
+    fn recognize<'a>(&self, query: &'a str) -> Option<CommandInvocation<'a>> {
+        GlobalCommands::with_vocabulary(self.vocab)
+            .recognize(query)
+            .or_else(|| {
+                if self.allow_content {
+                    ContentCommands::with_vocabulary(self.vocab).recognize(query)
+                } else {
+                    None
+                }
+            })
     }
 }
 
@@ -318,35 +587,78 @@ mod tests {
     use crate::language::{EnglishPack, GermanPack};
 
     #[test]
-    fn recognizes_rename_and_tag_commands_only_after_separator_whitespace() {
-        let commands = ContentCommands::new();
-        let grammar: &dyn PromptGrammar = &commands;
+    fn recognizes_language_scoped_commands_with_english_defaults_and_rejects_false_friends() {
+        let en = DesktopCommands::with_content(&EnglishPack::new());
+        let de = DesktopCommands::with_content(&GermanPack::new());
 
         // Without trailing separator whitespace, partial or full words remain Plain text.
-        assert_eq!(
-            IntentPrompt::recognize("title", grammar),
-            IntentPrompt::Plain("title")
-        );
-        assert_eq!(
-            IntentPrompt::recognize("tag", grammar),
-            IntentPrompt::Plain("tag")
-        );
-        assert_eq!(
-            IntentPrompt::recognize("Einkaufsliste", grammar),
-            IntentPrompt::Plain("Einkaufsliste")
-        );
+        assert_eq!(IntentPrompt::recognize("title", &en), IntentPrompt::Plain("title"));
+        assert_eq!(IntentPrompt::recognize("search", &en), IntentPrompt::Plain("search"));
+        assert_eq!(IntentPrompt::recognize("web", &en), IntentPrompt::Plain("web"));
+        assert_eq!(IntentPrompt::recognize("calc", &en), IntentPrompt::Plain("calc"));
+        assert_eq!(IntentPrompt::recognize("tag", &en), IntentPrompt::Plain("tag"));
 
-        // With trailing space, command snaps into CommandInvocation with empty argument.
+        // English defaults work in BOTH English and German packs.
         assert_eq!(
-            IntentPrompt::recognize("title ", grammar),
+            IntentPrompt::recognize("search //headline", &en),
             IntentPrompt::Command(CommandInvocation::new(
-                PromptCommandKind::Rename,
-                "title",
-                ""
+                PromptCommandKind::Search,
+                "search",
+                "//headline"
             ))
         );
         assert_eq!(
-            IntentPrompt::recognize("titel Sommerurlaub ", grammar),
+            IntentPrompt::recognize("search //headline", &de),
+            IntentPrompt::Command(CommandInvocation::new(
+                PromptCommandKind::Search,
+                "search",
+                "//headline"
+            ))
+        );
+        assert_eq!(
+            IntentPrompt::recognize("web pfannkuchen", &de),
+            IntentPrompt::Command(CommandInvocation::new(
+                PromptCommandKind::Web,
+                "web",
+                "pfannkuchen"
+            ))
+        );
+        assert_eq!(
+            IntentPrompt::recognize("calc 42 * 13", &de),
+            IntentPrompt::Command(CommandInvocation::new(
+                PromptCommandKind::Calc,
+                "calc",
+                "42 * 13"
+            ))
+        );
+
+        // German aliases work strictly in GermanPack and NEVER fire in EnglishPack.
+        assert_eq!(
+            IntentPrompt::recognize("suche steuerberater", &de),
+            IntentPrompt::Command(CommandInvocation::new(
+                PromptCommandKind::Search,
+                "suche",
+                "steuerberater"
+            ))
+        );
+        assert_eq!(
+            IntentPrompt::recognize("suche steuerberater", &en),
+            IntentPrompt::Plain("suche steuerberater")
+        );
+        assert_eq!(
+            IntentPrompt::recognize("rechner 42 * 13", &de),
+            IntentPrompt::Command(CommandInvocation::new(
+                PromptCommandKind::Calc,
+                "rechner",
+                "42 * 13"
+            ))
+        );
+        assert_eq!(
+            IntentPrompt::recognize("rechner 42 * 13", &en),
+            IntentPrompt::Plain("rechner 42 * 13")
+        );
+        assert_eq!(
+            IntentPrompt::recognize("titel Sommerurlaub ", &de),
             IntentPrompt::Command(CommandInvocation::new(
                 PromptCommandKind::Rename,
                 "titel",
@@ -354,27 +666,50 @@ mod tests {
             ))
         );
         assert_eq!(
-            IntentPrompt::recognize("Rename Project Alpha", grammar),
-            IntentPrompt::Command(CommandInvocation::new(
-                PromptCommandKind::Rename,
-                "Rename",
-                "Project Alpha"
-            ))
+            IntentPrompt::recognize("titel Sommerurlaub", &en),
+            IntentPrompt::Plain("titel Sommerurlaub")
         );
         assert_eq!(
-            IntentPrompt::recognize("umbenennen Entwurf", grammar),
+            IntentPrompt::recognize("umbenennen Entwurf", &de),
             IntentPrompt::Command(CommandInvocation::new(
                 PromptCommandKind::Rename,
                 "umbenennen",
                 "Entwurf"
             ))
         );
+
+        // Tag command accepts empty arg (autocomplete) and valid single-word tags, but rejects
+        // multi-word phrases like German `"tag am meer"` so no bogus `[TAG]` badge appears.
         assert_eq!(
-            IntentPrompt::recognize("tag arbeit", grammar),
+            IntentPrompt::recognize("tag ", &de),
+            IntentPrompt::Command(CommandInvocation::new(PromptCommandKind::Tag, "tag", ""))
+        );
+        assert_eq!(
+            IntentPrompt::recognize("tag arbeit", &de),
             IntentPrompt::Command(CommandInvocation::new(
                 PromptCommandKind::Tag,
                 "tag",
                 "arbeit"
+            ))
+        );
+        assert_eq!(
+            IntentPrompt::recognize("tag am meer", &de),
+            IntentPrompt::Plain("tag am meer")
+        );
+
+        // Global-only grammar (no document focused) recognizes `search`/`web`/`calc` but keeps
+        // `"title song"` and `"tag heuer"` as plain text.
+        let global_en = DesktopCommands::global_only(&EnglishPack::new());
+        assert_eq!(
+            IntentPrompt::recognize("title song", &global_en),
+            IntentPrompt::Plain("title song")
+        );
+        assert_eq!(
+            IntentPrompt::recognize("search title song", &global_en),
+            IntentPrompt::Command(CommandInvocation::new(
+                PromptCommandKind::Search,
+                "search",
+                "title song"
             ))
         );
     }

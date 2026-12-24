@@ -928,16 +928,47 @@ mod tests {
         );
         assert_eq!(StatusPillAction::default(), StatusPillAction::Power);
         assert_eq!(
+            StatusPillAction::Language.step(NavDirection::Right),
+            StatusPillAction::Settings
+        );
+        assert_eq!(
             StatusPillAction::Settings.step(NavDirection::Right),
             StatusPillAction::Power
         );
         assert_eq!(
             StatusPillAction::Power.step(NavDirection::Right),
-            StatusPillAction::Settings
+            StatusPillAction::Language
         );
         assert_eq!(
             StatusPillAction::Settings.step(NavDirection::Left),
+            StatusPillAction::Language
+        );
+        assert_eq!(
+            StatusPillAction::Language.step(NavDirection::Left),
             StatusPillAction::Power
+        );
+        assert_eq!(
+            StatusPillAction::Language.command(),
+            DesktopCommand::CycleLanguage
+        );
+
+        let ws = Workspace::new();
+        let metrics = DesktopLayoutMetrics::compute(1280, 720, &ws);
+        let lang_btn = metrics
+            .pill()
+            .and_then(|p| p.language_button())
+            .expect("language button laid out inside status pill");
+        assert_eq!(
+            metrics.hit_region(lang_btn.x() + 2, lang_btn.y() + 2, false),
+            HitRegion::LanguageButton
+        );
+        let pointer = PointerControls::new(AbsentControls::new(), metrics, false);
+        assert_eq!(
+            pointer.command(
+                NavFocus::Typing,
+                InputEvent::click(lang_btn.x() + 2, lang_btn.y() + 2)
+            ),
+            Some(DesktopCommand::CycleLanguage)
         );
     }
 

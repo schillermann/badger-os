@@ -37,10 +37,10 @@ pub use dispatch::{
     DEFAULT_DISPATCH_AUDIT_CAP, DEFAULT_MAX_ISOLATED_APPS, MAX_CONFIRMATION_BYTES,
 };
 pub use language::{
-    AsciiTokens, CommandPlaceholders, EnglishPack, FakeLanguagePack, FallbackLanguagePack,
-    GermanPack, LanguagePack, MetadataPrefixes, PackTokens, ProposalPrefixes, QueryTokens,
-    QuickActionVocab, SeedEntry, StopwordFilteredTokens, SystemLanguagePack, UmlautFoldedTokens,
-    VerbText, DE_SEEDS, DE_STOPWORDS, EN_SEEDS, EN_STOPWORDS,
+    AsciiTokens, CommandPlaceholders, CommandVocabulary, EnglishPack, FakeLanguagePack,
+    FallbackLanguagePack, GermanPack, LanguagePack, MetadataPrefixes, PackTokens, ProposalPrefixes,
+    QueryTokens, QuickActionVocab, SeedEntry, StopwordFilteredTokens, SystemLanguagePack,
+    UmlautFoldedTokens, VerbText, DE_SEEDS, DE_STOPWORDS, EN_SEEDS, EN_STOPWORDS,
 };
 pub use profile_store::{
     AuditedProfileVault, CachedProfileVault, FakeProfileVault, ProfileAuditEvent, ProfileAuditSink,
@@ -49,13 +49,15 @@ pub use profile_store::{
     PROFILE_MAX_ENCODED_BYTES,
 };
 pub use prompt::{
-    CommandInvocation, ContentCommands, FakePromptGrammar, IntentPrompt, NoCommands,
-    PromptCommandKind, PromptGrammar, RenameCommand, TagCommand,
+    CalcCommand, CommandInvocation, ContentCommands, DesktopCommands, FakePromptGrammar,
+    GlobalCommands, IntentPrompt, NoCommands, PromptCommandKind, PromptGrammar, RenameCommand,
+    SearchCommand, TagCommand, WebCommand,
 };
 pub use resolver::{
-    AppCommandLookup, AppCommandSpec, ChainedInlineSource, CommandText, ContentSearchLookup,
-    ContentTarget, FakeIntentLookup, InlineAnswer, InlineAnswerLookup, InlineAnswerSource,
-    IntentLookup, ManifestIntentEntry, ManifestLookup, OfflineOnlyLookup, OpenTaskLookup,
+    text_matches_needle, AppCommandLookup, AppCommandSpec, ChainedInlineSource, CommandText,
+    ContentBodySearch, ContentSearchLookup, ContentTarget, FakeBodySearch, FakeIntentLookup,
+    InlineAnswer, InlineAnswerLookup, InlineAnswerSource, IntentCommandLookup, IntentLookup,
+    ManifestIntentEntry, ManifestLookup, NoBodySearch, OfflineOnlyLookup, OpenTaskLookup,
     OpenTaskRef, PrefixedInlineSource, ProposalList, QuickAction, QuickActionLookup,
     RankedProposal, RenameContentLookup, ResolvedAction, StandardVerb, StickyIntentLookup,
     TagContentLookup, TagEdit, DEFAULT_MAX_MANIFEST_ENTRIES, DEFAULT_MAX_OPEN_TASKS,

@@ -594,10 +594,39 @@ impl<B: WebSearch> IntentRoute for WorkspaceTaskRoute<'_, B> {
                     follow_up: FollowUpState::Settled,
                 })
             }
+            ResolvedAction::WebQuery(q) => {
+                let effective = if q.as_str().is_empty() {
+                    query_str
+                } else {
+                    q.as_str()
+                };
+                let results = self.web_broker.search(effective);
+                let task_id = self
+                    .workspace
+                    .open_task(
+                        TaskKind::WebResults,
+                        effective,
+                        "Isolated Internet-Only results",
+                        TaskStatus::Done,
+                        true,
+                    )
+                    .map_err(|_| DispatchFault::WorkspaceFull)?;
+                self.web_cache[*self.web_cache_next] = Some(CachedWebView { task_id, results });
+                *self.web_cache_next = (*self.web_cache_next + 1) % MAX_WEB_CACHE;
+                *self.notice = InlineText::from_str_truncating(
+                    "Fetched web results via isolated Internet-Only broker",
+                );
+                Ok(DispatchOutcome::AppTaskOpened {
+                    task_id: task_id.raw(),
+                    target: TargetAppKind::for_intent(IntentKind::WebSearch),
+                    follow_up: FollowUpState::Settled,
+                })
+            }
             ResolvedAction::QuickSystem(_)
             | ResolvedAction::AppCommand { .. }
             | ResolvedAction::TagContent { .. }
-            | ResolvedAction::RenameContent { .. } => Err(DispatchFault::TargetUnavailable),
+            | ResolvedAction::RenameContent { .. }
+            | ResolvedAction::SearchFiles(_) => Err(DispatchFault::TargetUnavailable),
         }
     }
 }
