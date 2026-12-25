@@ -6,6 +6,7 @@ pub mod controls;
 pub mod gate;
 pub mod metrics;
 pub mod nav;
+pub mod setup;
 pub mod strings;
 
 pub use controls::{
@@ -18,8 +19,8 @@ pub use controls::{
 pub use gate::{
     AbsentGateControls, GateChrome, GateControls, GateFocus, GateGeometry, GateKeyControls,
     GatePassphraseControls, GatePointerControls, GatePowerMenuControls, GatePowerMenuState,
-    GatePowerOption, GateRegionControls, GateTriggerControls, RealmGateCommand, RealmGateScene,
-    RealmGateStatus,
+    GatePowerOption, GateRegionControls, GateTriggerControls, GateUserHeader, RealmGateCommand,
+    RealmGateScene, RealmGateStatus,
 };
 pub use metrics::{
     DesktopLayoutMetrics, HeaderLayout, HeaderSlot, HitRegion, LeftFlushedSearchTopBar,
@@ -33,6 +34,10 @@ pub use nav::{
     NavDirection, NavFocus, NavFocusHints, PowerAction, PowerModalHints, PowerModalState,
     RegionStrip, RegionTab, SearchOpenHints, SearchVisibility, ShortcutPopupHints,
     ShortcutPopupState, ShortcutSheet, StatusPillAction, VerticalDirection, VerticalStep,
+};
+pub use setup::{
+    FirstBootScene, SetupChrome, SetupCommand, SetupFields, SetupFocus, SetupGeometry,
+    SetupInputControls, SetupStatus,
 };
 pub use strings::{DesktopStrings, ErrorModalText};
 

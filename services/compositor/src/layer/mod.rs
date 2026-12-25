@@ -7,6 +7,7 @@ pub mod gate;
 pub mod overlay;
 pub mod pill;
 pub mod rail;
+pub mod setup;
 
 pub use bar::CommandBarLayer;
 pub use cards::{CardBody, UiTreeLayer, WorkspaceCardsLayer};
@@ -19,6 +20,7 @@ pub use overlay::{
 };
 pub use pill::StatusPillLayer;
 pub use rail::{RailPeekLayer, StatusRailLayer};
+pub use setup::FirstBootCompositor;
 
 use crate::font::DiagonalGradient;
 use crate::scene::{DesktopLayoutMetrics, DesktopScene};

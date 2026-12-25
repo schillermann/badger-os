@@ -21,6 +21,7 @@ compile_error!(
     "ADR-005: enable exactly one of `profile-desktop` or `profile-headless` on `adapter-x86_64`."
 );
 
+mod ahci_hw;
 #[cfg(feature = "profile-desktop")]
 mod desktop;
 mod syscall;
@@ -501,7 +502,7 @@ impl<'a> X86BootHandoff<'a> {
         }
 
         #[cfg(feature = "profile-desktop")]
-        desktop_boot::launch_interactive_session(self.boot_info, self.phys_offset, topology.fadt());
+        desktop_boot::launch_interactive_session(self.boot_info, self.phys_offset, &topology);
 
         CpuHalt::new().forever()
     }
@@ -581,7 +582,7 @@ mod desktop_boot {
     use badger_intent::ProposalList;
     use badger_workspace::{TaskKind, Workspace};
     use badger_x86_64::{
-        BgrSwizzledFramebuffer, ClippedGopFramebuffer, CountedGopFramebuffer, FadtPowerDescriptor,
+        AcpiBoardTopology, BgrSwizzledFramebuffer, ClippedGopFramebuffer, CountedGopFramebuffer,
         FramebufferConsole, GopFramebuffer, GopPixelFormat, UefiBoot, UefiFramebuffer,
     };
 
@@ -712,7 +713,7 @@ mod desktop_boot {
     pub fn launch_interactive_session(
         boot_info: &UefiBoot,
         phys_offset: u64,
-        fadt: Option<FadtPowerDescriptor>,
+        topology: &AcpiBoardTopology,
     ) {
         let Some(fb_info) = boot_info.framebuffer() else {
             return;
@@ -720,7 +721,7 @@ mod desktop_boot {
         let Some(pixels) = map_framebuffer_slice(fb_info, phys_offset) else {
             return;
         };
-        crate::desktop::run_interactive_desktop(fb_info, pixels, fadt)
+        crate::desktop::run_interactive_desktop(fb_info, pixels, boot_info, phys_offset, topology)
     }
 
     /// Encapsulated UEFI GOP / Limine linear desktop presenter rendering the initial

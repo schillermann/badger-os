@@ -4,14 +4,19 @@
 
 use core::fmt;
 
-use badger_store::{ContentHash, GcReport, ObjectStore, RootId, StoreFault};
+use badger_store::{
+    BootTarget, CommitReceipt, ContentHash, GcReport, ObjectStore, RootId, StoreFault, StoreStats,
+};
 
 use crate::container::{ArchiveFault, ContainerArchive};
 use crate::crypto::{
     AeadCipher, AeadNonce, CryptoFault, RealmKey, RealmKeyRing, RealmKeyState, ENVELOPE_OVERHEAD,
     NONCE_LEN,
 };
-use crate::path::{root_id_for, AppId, ContainerSpace, PathFault, RealmId, ScopedPath};
+use crate::path::{
+    realm_object_root, root_id_for, AppId, ContainerSpace, DeviceRoot, PathFault, RealmId,
+    ScopedPath,
+};
 use crate::portal::{PortalCap, PortalFault, PortalId, PortalRegistry, PortalRights, PortalTarget};
 use crate::quota::{QuotaFault, QuotaLedger, QuotaLimit, QuotaUsage};
 
@@ -26,6 +31,12 @@ pub const DEFAULT_BUF_CAP: usize = 3584;
 
 const AAD_PREFIX: &[u8; 17] = b"badger-storage-v1";
 const AAD_LEN: usize = 17 + 2 + 4 + 1; // 24 bytes
+const REALM_OBJ_AAD_PREFIX: &[u8; 17] = b"badger-realm-obj1";
+const REALM_OBJ_AAD_LEN: usize = 17 + 2; // 19 bytes
+
+/// Dedicated scratch buffer capacity (`12 KiB`) for AEAD-sealing realm-scoped `ObjectStore`
+/// payloads (large enough for version registries, content catalogs, and notes without stack bloat).
+pub const REALM_OBJECT_SCRATCH_CAP: usize = 12 * 1024;
 
 /// Access mode for a container-scoped [`DataCap`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -782,6 +793,167 @@ impl<
         Ok(())
     }
 
+    const fn build_realm_object_aad(realm: RealmId) -> [u8; REALM_OBJ_AAD_LEN] {
+        let r = realm.raw().to_le_bytes();
+        [
+            REALM_OBJ_AAD_PREFIX[0],
+            REALM_OBJ_AAD_PREFIX[1],
+            REALM_OBJ_AAD_PREFIX[2],
+            REALM_OBJ_AAD_PREFIX[3],
+            REALM_OBJ_AAD_PREFIX[4],
+            REALM_OBJ_AAD_PREFIX[5],
+            REALM_OBJ_AAD_PREFIX[6],
+            REALM_OBJ_AAD_PREFIX[7],
+            REALM_OBJ_AAD_PREFIX[8],
+            REALM_OBJ_AAD_PREFIX[9],
+            REALM_OBJ_AAD_PREFIX[10],
+            REALM_OBJ_AAD_PREFIX[11],
+            REALM_OBJ_AAD_PREFIX[12],
+            REALM_OBJ_AAD_PREFIX[13],
+            REALM_OBJ_AAD_PREFIX[14],
+            REALM_OBJ_AAD_PREFIX[15],
+            REALM_OBJ_AAD_PREFIX[16],
+            r[0],
+            r[1],
+        ]
+    }
+
+    /// AEAD-seals `plaintext` under the unlocked realm's active 256-bit key and monotonic
+    /// `mount_epoch` nonce, persisting the ciphertext envelope into `badger-store` (optionally
+    /// keeping `refs` GC-reachable when non-empty).
+    pub fn seal_realm_object(
+        &mut self,
+        cap: &RealmCap,
+        plaintext: &[u8],
+        refs: &[ContentHash],
+        scratch: &mut [u8],
+    ) -> Result<ContentHash, StorageFault> {
+        let _ = self.verify_realm_cap(cap)?;
+        let required = plaintext
+            .len()
+            .checked_add(ENVELOPE_OVERHEAD)
+            .ok_or(StorageFault::CorruptEnvelope)?;
+        if required > scratch.len() {
+            return Err(StorageFault::BufferTooSmall {
+                required,
+                provided: scratch.len(),
+            });
+        }
+        let nonce = self
+            .keys
+            .next_nonce_in_epoch(cap.realm.raw(), self.mount_epoch)?;
+        let key = *self.keys.active_key(cap.realm.raw())?;
+        let aad = Self::build_realm_object_aad(cap.realm);
+        scratch[..NONCE_LEN].copy_from_slice(nonce.as_bytes());
+        let sealed_len = self.cipher.seal(
+            &key,
+            nonce,
+            &aad,
+            plaintext,
+            &mut scratch[NONCE_LEN..required],
+        )?;
+        let total = NONCE_LEN + sealed_len;
+        let hash = if refs.is_empty() {
+            self.store.put_object(&scratch[..total])?
+        } else {
+            self.store.put_linked_object(&scratch[..total], refs)?
+        };
+        scratch[..total].fill(0);
+        Ok(hash)
+    }
+
+    /// Reads and AEAD-decrypts an encrypted realm object addressed by `hash` into `out`.
+    pub fn open_realm_object(
+        &mut self,
+        cap: &RealmCap,
+        hash: ContentHash,
+        out: &mut [u8],
+        scratch: &mut [u8],
+    ) -> Result<usize, StorageFault> {
+        let _ = self.verify_realm_cap(cap)?;
+        let key = *self.keys.active_key(cap.realm.raw())?;
+        let env_len = self.store.read_object(hash, scratch)?;
+        if env_len < ENVELOPE_OVERHEAD {
+            scratch[..env_len].fill(0);
+            return Err(StorageFault::CorruptEnvelope);
+        }
+        let mut nonce_bytes = [0u8; NONCE_LEN];
+        nonce_bytes.copy_from_slice(&scratch[..NONCE_LEN]);
+        let nonce = AeadNonce::from_bytes(nonce_bytes);
+        let aad = Self::build_realm_object_aad(cap.realm);
+        let res = self
+            .cipher
+            .open(&key, nonce, &aad, &scratch[NONCE_LEN..env_len], out);
+        scratch[..env_len].fill(0);
+        Ok(res?)
+    }
+
+    /// Binds a realm-scoped logical root `local_root` to encrypted object `hash`.
+    pub fn set_realm_root(
+        &mut self,
+        cap: &RealmCap,
+        local_root: RootId,
+        hash: ContentHash,
+    ) -> Result<(), StorageFault> {
+        let _ = self.verify_realm_cap(cap)?;
+        self.store
+            .set_root(realm_object_root(cap.realm, local_root), hash)?;
+        Ok(())
+    }
+
+    /// Resolves a realm-scoped logical root `local_root` for the unlocked realm.
+    pub fn resolve_realm_root(
+        &self,
+        cap: &RealmCap,
+        local_root: RootId,
+    ) -> Result<Option<ContentHash>, StorageFault> {
+        let _ = self.verify_realm_cap(cap)?;
+        Ok(self
+            .store
+            .resolve_root(realm_object_root(cap.realm, local_root)))
+    }
+
+    /// Removes a realm-scoped logical root `local_root` for the unlocked realm.
+    pub fn remove_realm_root(
+        &mut self,
+        cap: &RealmCap,
+        local_root: RootId,
+    ) -> Result<ContentHash, StorageFault> {
+        let _ = self.verify_realm_cap(cap)?;
+        Ok(self
+            .store
+            .remove_root(realm_object_root(cap.realm, local_root))?)
+    }
+
+    /// Flushes and commits staged encrypted writes for the unlocked realm.
+    pub fn commit_realm(&mut self, cap: &RealmCap) -> Result<CommitReceipt, StorageFault> {
+        let _ = self.verify_realm_cap(cap)?;
+        Ok(self.store.commit()?)
+    }
+
+    /// Purges a user realm's containers AND any additional realm-scoped desktop roots
+    /// (e.g. `NOTE_CATALOG_ROOT`, `NOTE_VERSION_ROOT`) before crypto-shredding the realm key.
+    pub fn purge_realm_roots(
+        &mut self,
+        admin: &OwnerAdminCap,
+        realm: RealmId,
+        local_roots: &[RootId],
+    ) -> Result<(), StorageFault> {
+        self.verify_owner(admin)?;
+        let mut dropped = false;
+        for &local in local_roots {
+            let scoped = realm_object_root(realm, local);
+            if self.store.resolve_root(scoped).is_some() {
+                self.store.remove_root(scoped)?;
+                dropped = true;
+            }
+        }
+        if dropped {
+            self.store.commit()?;
+        }
+        self.destroy_realm_internal(realm)
+    }
+
     /// Deletes an entire user realm's encrypted containers to reclaim disk space without
     /// needing or decrypting the user's private key.
     pub fn purge_realm(
@@ -1428,6 +1600,374 @@ impl<T: Storage> Storage for CountedStorage<T> {
         self.inner.write_portal(cap, data)?;
         self.portal_writes += 1;
         Ok(())
+    }
+}
+
+/// Narrow 4-method contract governing encrypted per-user realm lifecycle without inheriting
+/// `ObjectStore` or mixing in device metadata I/O (`R14`, `R15`).
+pub trait RealmVault {
+    /// Registers a new encrypted realm with `quota` (initially locked).
+    fn create_realm(&mut self, realm: RealmId, quota: QuotaLimit) -> Result<(), StorageFault>;
+
+    /// Purges and permanently crypto-shreds `realm` plus its realm-scoped `local_roots`.
+    fn purge_realm(&mut self, realm: RealmId, local_roots: &[RootId]) -> Result<(), StorageFault>;
+
+    /// Unlocks `realm` with `key` as the sole active encrypted context.
+    fn unlock_realm(&mut self, realm: RealmId, key: RealmKey) -> Result<(), StorageFault>;
+
+    /// Locks the active realm, erasing its 256-bit key and clearing scratch buffers in RAM.
+    fn lock_active_realm(&mut self);
+}
+
+/// Narrow 2-method contract persisting non-user device metadata (e.g. salted account directory)
+/// strictly under validated [`DeviceRoot`] identifiers (`R14`).
+pub trait DeviceRootStore {
+    /// Persists non-user device metadata under `root` and commits atomically.
+    fn store_device_root(
+        &mut self,
+        root: DeviceRoot,
+        bytes: &[u8],
+    ) -> Result<ContentHash, StorageFault>;
+
+    /// Loads non-user device metadata from `root`, returning `Ok(None)` when absent.
+    fn load_device_root(
+        &mut self,
+        root: DeviceRoot,
+        out: &mut [u8],
+    ) -> Result<Option<usize>, StorageFault>;
+}
+
+/// Zero-method composition marker uniting [`RealmVault`] and [`DeviceRootStore`] for single
+/// trait-object handles (`&RefCell<dyn PersistentRealmVault>`) without inflating either contract.
+pub trait PersistentRealmVault: RealmVault + DeviceRootStore {}
+
+impl<T: RealmVault + DeviceRootStore + ?Sized> PersistentRealmVault for T {}
+
+impl StorageFault {
+    /// Maps a [`StorageFault`] onto the closest [`StoreFault`] at the [`ObjectStore`] boundary.
+    #[must_use]
+    pub const fn into_store_fault(self) -> StoreFault {
+        match self {
+            Self::Store(sf) => sf,
+            Self::BufferTooSmall { required, provided }
+            | Self::Crypto(CryptoFault::BufferTooSmall { required, provided }) => {
+                StoreFault::BufferTooSmall { required, provided }
+            }
+            _ => StoreFault::InvalidObjectRoot,
+        }
+    }
+}
+
+/// Named envelope encapsulating [`RealmStorage`], its linear [`OwnerAdminCap`], the active user's
+/// linear [`RealmCap`], and an in-struct scratch buffer (`R8`, `R15`) so callers see only
+/// `&dyn ObjectStore` / `&dyn PersistentRealmVault`.
+pub struct EncryptedRealmVault<
+    S,
+    C,
+    const MAX_REALMS: usize = 8,
+    const MAX_APPS: usize = 8,
+    const MAX_PORTALS: usize = 8,
+    const MAX_ENTRIES: usize = 8,
+    const MAX_ARCHIVE: usize = 1024,
+    const BUF_CAP: usize = 1536,
+> {
+    storage:
+        RealmStorage<S, C, MAX_REALMS, MAX_APPS, MAX_PORTALS, MAX_ENTRIES, MAX_ARCHIVE, BUF_CAP>,
+    owner_cap: OwnerAdminCap,
+    active_realm: Option<RealmCap>,
+    scratch: [u8; REALM_OBJECT_SCRATCH_CAP],
+}
+
+impl<
+        S: ObjectStore,
+        C: AeadCipher,
+        const MAX_REALMS: usize,
+        const MAX_APPS: usize,
+        const MAX_PORTALS: usize,
+        const MAX_ENTRIES: usize,
+        const MAX_ARCHIVE: usize,
+        const BUF_CAP: usize,
+    >
+    EncryptedRealmVault<S, C, MAX_REALMS, MAX_APPS, MAX_PORTALS, MAX_ENTRIES, MAX_ARCHIVE, BUF_CAP>
+{
+    /// Code-free primary constructor.
+    const fn from_parts(
+        storage: RealmStorage<
+            S,
+            C,
+            MAX_REALMS,
+            MAX_APPS,
+            MAX_PORTALS,
+            MAX_ENTRIES,
+            MAX_ARCHIVE,
+            BUF_CAP,
+        >,
+        owner_cap: OwnerAdminCap,
+        active_realm: Option<RealmCap>,
+        scratch: [u8; REALM_OBJECT_SCRATCH_CAP],
+    ) -> Self {
+        Self {
+            storage,
+            owner_cap,
+            active_realm,
+            scratch,
+        }
+    }
+
+    /// Secondary constructor bootstrapping an encrypted [`EncryptedRealmVault`] over `store` with
+    /// all realms initially locked.
+    #[must_use]
+    pub fn open(store: S, cipher: C, service_token: u64) -> Self {
+        let (storage, owner_cap) = RealmStorage::bootstrap(store, cipher, service_token);
+        Self::from_parts(storage, owner_cap, None, [0u8; REALM_OBJECT_SCRATCH_CAP])
+    }
+
+    /// Borrows the underlying [`RealmStorage`] immutably for diagnostics or tests.
+    #[must_use]
+    pub const fn storage(
+        &self,
+    ) -> &RealmStorage<S, C, MAX_REALMS, MAX_APPS, MAX_PORTALS, MAX_ENTRIES, MAX_ARCHIVE, BUF_CAP>
+    {
+        &self.storage
+    }
+
+    /// Currently unlocked [`RealmId`], or `None` while locked.
+    #[must_use]
+    pub fn active_realm(&self) -> Option<RealmId> {
+        self.active_realm.as_ref().map(RealmCap::realm)
+    }
+}
+
+impl<
+        S: ObjectStore,
+        C: AeadCipher,
+        const MAX_REALMS: usize,
+        const MAX_APPS: usize,
+        const MAX_PORTALS: usize,
+        const MAX_ENTRIES: usize,
+        const MAX_ARCHIVE: usize,
+        const BUF_CAP: usize,
+    > ObjectStore
+    for EncryptedRealmVault<
+        S,
+        C,
+        MAX_REALMS,
+        MAX_APPS,
+        MAX_PORTALS,
+        MAX_ENTRIES,
+        MAX_ARCHIVE,
+        BUF_CAP,
+    >
+{
+    fn put_object(&mut self, data: &[u8]) -> Result<ContentHash, StoreFault> {
+        let cap = self
+            .active_realm
+            .as_ref()
+            .ok_or(StoreFault::InvalidObjectRoot)?;
+        self.storage
+            .seal_realm_object(cap, data, &[], &mut self.scratch)
+            .map_err(StorageFault::into_store_fault)
+    }
+
+    fn put_linked_object(
+        &mut self,
+        data: &[u8],
+        refs: &[ContentHash],
+    ) -> Result<ContentHash, StoreFault> {
+        let cap = self
+            .active_realm
+            .as_ref()
+            .ok_or(StoreFault::InvalidObjectRoot)?;
+        self.storage
+            .seal_realm_object(cap, data, refs, &mut self.scratch)
+            .map_err(StorageFault::into_store_fault)
+    }
+
+    fn read_object(&mut self, root: ContentHash, out: &mut [u8]) -> Result<usize, StoreFault> {
+        let cap = self
+            .active_realm
+            .as_ref()
+            .ok_or(StoreFault::InvalidObjectRoot)?;
+        self.storage
+            .open_realm_object(cap, root, out, &mut self.scratch)
+            .map_err(StorageFault::into_store_fault)
+    }
+
+    fn set_root(&mut self, id: RootId, root: ContentHash) -> Result<(), StoreFault> {
+        let cap = self
+            .active_realm
+            .as_ref()
+            .ok_or(StoreFault::InvalidObjectRoot)?;
+        self.storage
+            .set_realm_root(cap, id, root)
+            .map_err(StorageFault::into_store_fault)
+    }
+
+    fn remove_root(&mut self, id: RootId) -> Result<ContentHash, StoreFault> {
+        let cap = self
+            .active_realm
+            .as_ref()
+            .ok_or(StoreFault::InvalidObjectRoot)?;
+        self.storage
+            .remove_realm_root(cap, id)
+            .map_err(StorageFault::into_store_fault)
+    }
+
+    fn resolve_root(&self, id: RootId) -> Option<ContentHash> {
+        let cap = self.active_realm.as_ref()?;
+        self.storage.resolve_realm_root(cap, id).ok().flatten()
+    }
+
+    fn pin_root(&mut self, root: ContentHash) -> Result<(), StoreFault> {
+        if self.active_realm.is_none() {
+            return Err(StoreFault::InvalidObjectRoot);
+        }
+        self.storage.store_mut().pin_root(root)
+    }
+
+    fn unpin_root(&mut self, root: ContentHash) -> Result<(), StoreFault> {
+        if self.active_realm.is_none() {
+            return Err(StoreFault::InvalidObjectRoot);
+        }
+        self.storage.store_mut().unpin_root(root)
+    }
+
+    fn stage_system_root(&mut self, _root: ContentHash) -> Result<(), StoreFault> {
+        Err(StoreFault::InvalidObjectRoot)
+    }
+
+    fn confirm_system_root(&mut self) -> Result<(), StoreFault> {
+        Err(StoreFault::NoPendingSystemRoot)
+    }
+
+    fn rollback_system_root(&mut self) -> Result<(), StoreFault> {
+        Err(StoreFault::NoPendingSystemRoot)
+    }
+
+    fn begin_boot(&mut self) -> Result<BootTarget, StoreFault> {
+        self.storage.store_mut().begin_boot()
+    }
+
+    fn commit(&mut self) -> Result<CommitReceipt, StoreFault> {
+        let cap = self
+            .active_realm
+            .as_ref()
+            .ok_or(StoreFault::InvalidObjectRoot)?;
+        self.storage
+            .commit_realm(cap)
+            .map_err(StorageFault::into_store_fault)
+    }
+
+    fn discard_batch(&mut self) {
+        self.storage.store_mut().discard_batch();
+    }
+
+    fn collect_garbage(&mut self) -> Result<GcReport, StoreFault> {
+        self.storage.store_mut().collect_garbage()
+    }
+
+    fn stats(&self) -> StoreStats {
+        self.storage.store().stats()
+    }
+}
+
+impl<
+        S: ObjectStore,
+        C: AeadCipher,
+        const MAX_REALMS: usize,
+        const MAX_APPS: usize,
+        const MAX_PORTALS: usize,
+        const MAX_ENTRIES: usize,
+        const MAX_ARCHIVE: usize,
+        const BUF_CAP: usize,
+    > RealmVault
+    for EncryptedRealmVault<
+        S,
+        C,
+        MAX_REALMS,
+        MAX_APPS,
+        MAX_PORTALS,
+        MAX_ENTRIES,
+        MAX_ARCHIVE,
+        BUF_CAP,
+    >
+{
+    fn create_realm(&mut self, realm: RealmId, quota: QuotaLimit) -> Result<(), StorageFault> {
+        self.storage.create_realm(&self.owner_cap, realm, quota)
+    }
+
+    fn purge_realm(&mut self, realm: RealmId, local_roots: &[RootId]) -> Result<(), StorageFault> {
+        if self
+            .active_realm
+            .as_ref()
+            .is_some_and(|cap| cap.realm() == realm)
+        {
+            self.lock_active_realm();
+        }
+        self.storage
+            .purge_realm_roots(&self.owner_cap, realm, local_roots)?;
+        let _ = self.storage.collect_garbage();
+        Ok(())
+    }
+
+    fn unlock_realm(&mut self, realm: RealmId, key: RealmKey) -> Result<(), StorageFault> {
+        self.lock_active_realm();
+        let cap = self.storage.unlock_realm(realm, key)?;
+        self.active_realm = Some(cap);
+        Ok(())
+    }
+
+    fn lock_active_realm(&mut self) {
+        if let Some(cap) = self.active_realm.take() {
+            let _ = self.storage.lock_realm(cap);
+        }
+        self.scratch.fill(0);
+    }
+}
+
+impl<
+        S: ObjectStore,
+        C: AeadCipher,
+        const MAX_REALMS: usize,
+        const MAX_APPS: usize,
+        const MAX_PORTALS: usize,
+        const MAX_ENTRIES: usize,
+        const MAX_ARCHIVE: usize,
+        const BUF_CAP: usize,
+    > DeviceRootStore
+    for EncryptedRealmVault<
+        S,
+        C,
+        MAX_REALMS,
+        MAX_APPS,
+        MAX_PORTALS,
+        MAX_ENTRIES,
+        MAX_ARCHIVE,
+        BUF_CAP,
+    >
+{
+    fn store_device_root(
+        &mut self,
+        root: DeviceRoot,
+        bytes: &[u8],
+    ) -> Result<ContentHash, StorageFault> {
+        let store = self.storage.store_mut();
+        let hash = store.put_object(bytes)?;
+        store.set_root(root.root_id(), hash)?;
+        store.commit()?;
+        Ok(hash)
+    }
+
+    fn load_device_root(
+        &mut self,
+        root: DeviceRoot,
+        out: &mut [u8],
+    ) -> Result<Option<usize>, StorageFault> {
+        let Some(hash) = self.storage.store().resolve_root(root.root_id()) else {
+            return Ok(None);
+        };
+        let len = self.storage.store_mut().read_object(hash, out)?;
+        Ok(Some(len))
     }
 }
 

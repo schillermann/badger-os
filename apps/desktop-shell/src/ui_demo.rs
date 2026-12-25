@@ -147,6 +147,7 @@ impl UiTreeSource for TaskUiTreeSource<'_> {
             TaskKind::Note => HeadedUiTree::new(TextUi::prose(self.task.detail()), title).ui_tree(),
             TaskKind::Library => HeadedUiTree::new(SettingsUi, title).ui_tree(),
             TaskKind::Settings => HeadedUiTree::new(SettingsUi, title).ui_tree(),
+            TaskKind::OperatorConsole => HeadedUiTree::new(SettingsUi, title).ui_tree(),
             TaskKind::WebResults => {
                 HeadedUiTree::new(WebResultsUi::new(self.task.detail()), title).ui_tree()
             }

@@ -106,6 +106,8 @@ pub enum AppInput {
     Delete,
     /// Enter / confirm key.
     Enter,
+    /// Tab key (cycle form fields inside focused app).
+    Tab,
     /// Escape key (e.g. toggling an app-internal Write/Navigate mode).
     Escape,
     /// Home key (jump to line start).

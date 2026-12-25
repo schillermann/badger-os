@@ -43,6 +43,6 @@ pub use settings::{
 };
 pub use trusted_path::{
     AuditedConsole, AuthFault, LocalShareGrant, LockoutConsole, OperatorConsole, OsUpdateState,
-    PassphraseDigest, SecureAttentionKey, SessionAuthority, TrustedPathSeal, UserAdminCap, UserId,
-    UserSession, DEFAULT_MAX_SHARES, DEFAULT_MAX_USERS,
+    PassphraseDigest, PersistedUserRecord, SecureAttentionKey, SessionAuthority, TrustedPathSeal,
+    UserAdminCap, UserId, UserSession, DEFAULT_MAX_SHARES, DEFAULT_MAX_USERS,
 };

@@ -1,49 +1,65 @@
 //! Thin Classic PC hardware adapter (`profile-desktop`) for `adapter-x86_64`.
 //!
-//! Wires `badger-ps2` (i8042 keyboard + Elantech touchpad), CMOS RTC wall clock, ACPI `FACP`
-//! power management, APIC 100 Hz ticks, and a double-buffered diff-presenting UEFI GOP / Limine
-//! linear framebuffer (+ 12×12 saved-patch software cursor sprite) directly into the unified
-//! hardware-blind [`badger_desktop::GatedDesktop`] engine (`R10`, Plan 02).
+//! Wires persistent SATA AHCI Partition 4 (`badger-ahci` + `PartitionedBlockDevice` → `badger-store`
+//! → encrypted `EncryptedRealmVault`), `badger-ps2` (i8042 keyboard + Elantech touchpad), CMOS RTC
+//! wall clock, ACPI `FACP` power management, APIC 100 Hz ticks, and a double-buffered diff-presenting
+//! UEFI GOP / Limine linear framebuffer (+ 12×12 saved-patch software cursor sprite) directly into
+//! the unified hardware-blind [`badger_desktop::FirstBootGate`] and [`badger_desktop::GatedDesktop`]
+//! engines (`R10`, `R12`, Plan 02 / Eee PC 1015PX Phase 5).
 
 use core::arch::asm;
 use core::cell::{RefCell, UnsafeCell};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use badger_compositor::{Color, Framebuffer, InputEvent, Rect, StatusTelemetry};
+use badger_ahci::PartitionedBlockDevice;
+use badger_compositor::{Color, Framebuffer, InputEvent, Rect, StatusTelemetry, VisualPreferences};
 use badger_core::{MachinePower, PowerFault, PowerTransition};
 use badger_desktop::{
-    DesktopAccount, DesktopHostSlot, DesktopStorageSlots, GatedDesktop, KeyboardLayout,
-    MountedDesktop, ProvisionedAuthority, ScreenSize,
+    AccountRegistry, AccountVault, DesktopAuthority, DesktopHostSlot, DesktopStorageSlots,
+    FirstBootCredentials, FirstBootGate, FirstBootOutcome, GatedDesktop, KeyboardLayout,
+    MountedDesktop, ScreenSize, WelcomeNote,
 };
 use badger_ps2::{
     I8042Controller, Ps2Event, Ps2InputDevice, Ps2Layout, Ps2PacketByte, PS2_DATA_PORT,
     PS2_STATUS_CMD_PORT,
 };
-use badger_storage::ObjectStore;
-use badger_store::{BlockDevice as StoreBlockDevice, FakeRamDisk, LogStore};
+use badger_storage::{ChaCha20Poly1305, EncryptedRealmVault, ObjectStore, PersistentRealmVault};
+use badger_store::{
+    BlockDevice as StoreBlockDevice, FakeRamDisk, LogStore, SuperblockPair, LOG_START_BLOCK,
+};
 use badger_x86_64::{
-    AcpiPowerController, BgrSwizzledFramebuffer, BoundedPortBus, CmosRtc,
-    DoubleBufferedFramebuffer, FadtPowerDescriptor, GopFramebuffer, GopPixelFormat,
-    UefiFramebuffer, RTC_INDEX_PORT, RTC_PORT_SPAN,
+    AcpiBoardTopology, AcpiPowerController, BgrSwizzledFramebuffer, BoundedPortBus, CmosRtc,
+    DoubleBufferedFramebuffer, FadtPowerDescriptor, GopFramebuffer, GopPixelFormat, GptTableCodec,
+    UefiBoot, UefiFramebuffer, RTC_INDEX_PORT, RTC_PORT_SPAN,
 };
 
+use crate::ahci_hw::{HardwareAhciPort, SataAhciProbe};
 use crate::{trap, CpuHalt, HardwarePortBus};
 
 /// APIC timer ticks between CMOS RTC status-bar polls (`100 Hz` -> once per second).
 const RTC_POLL_INTERVAL_TICKS: u64 = 100;
 /// Milliseconds per APIC timer tick (`100 Hz`).
 const MS_PER_APIC_TICK: u64 = 10;
-/// Deterministic initial seed for the local Trusted-Path [`ProvisionedAuthority`].
+/// Deterministic initial seed for the local Trusted-Path [`badger_privacy::OperatorConsole`].
 const X86_AUTHORITY_SEED: u64 = 0x5838_365F_4241_4447;
-/// Initial welcome note content rendered on live Classic PC boot.
+/// Service capability token binding [`EncryptedRealmVault`] to its internal owner admin cap.
+const X86_REALM_SERVICE_TOKEN: u64 = 0xBAD6_E250_5341_5441;
+/// Log capacity in 512-byte blocks (`4096` blocks = 2 MiB persistent CoW Merkle log on Partition 4,
+/// keeping `.bss` index lean at ~144 KiB and cold-boot mount scan instant on SATA HDD/SSD).
+const LIVE_STORE_MAX_BLOCKS: usize = 4096;
+/// Free-space reserve blocks for crash-safe A/B commits and garbage collection.
+const LIVE_STORE_RESERVE_BLOCKS: u32 = 8;
+
+/// Initial welcome note content shown strictly once right after First-Boot Device Owner setup.
 const WELCOME_NOTE_BODY: &str = "\
 # Badger OS (x86_64)
 
-Native 64-bit bare-metal desktop (badger-desktop).
+Persistent encrypted SATA Partition 4 is active.
 - Press Alt+Space for Intent Search
+- Press Alt+O for Operator Console (Add / Delete Users)
 - Press Alt+T for Split View
 - Press Alt+, for Settings (Theme / Language / Keyboard)
-- Press Alt+P for Power & Session Menu
+- Press Alt+P for Power & Logout (Multi-User Login)
 - Press Alt+? for all shortcuts";
 
 /// One-shot `.bss` storage cell guaranteeing exclusive mutable ownership on bare metal (`G2`).
@@ -75,8 +91,10 @@ impl<T> OnceSlot<T> {
     }
 }
 
-type LiveRamDisk = FakeRamDisk<64>;
-type LiveLogStore = LogStore<&'static mut dyn StoreBlockDevice, 64, 32, 4, 8>;
+type SataPartition = PartitionedBlockDevice<HardwareAhciPort>;
+type FallbackRamDisk = FakeRamDisk<256>;
+type LiveLogStore = LogStore<&'static mut dyn StoreBlockDevice, LIVE_STORE_MAX_BLOCKS, 32, 64, 16>;
+type LiveRealmVault = EncryptedRealmVault<LiveLogStore, ChaCha20Poly1305, 8, 8, 4, 8, 1024, 1536>;
 
 /// Maximum resolution backed by `.bss` double-buffered shadow planes (`1920×1080` ≈ 7.9 MiB/plane).
 const MAX_SHADOW_WIDTH: u32 = 1920;
@@ -104,41 +122,252 @@ impl ShadowBuffers {
     }
 }
 
-/// Composition-root `.bss` arena holding all single-ownership desktop backing storage behind one
-/// [`OnceSlot`] (`G2`: claimed once at boot; zero `static` globals inside domain objects).
-struct DesktopArena {
-    ram_disk: LiveRamDisk,
-    log_store: Option<RefCell<LiveLogStore>>,
-    storage_slots: DesktopStorageSlots,
-    host_slot: DesktopHostSlot<'static>,
-    shadows: ShadowBuffers,
+/// Separate `.bss` slot for the double-buffered shadow planes so storage provisioning can take
+/// exclusive ownership of `DesktopStorageArena` while `DoubleBufferedFramebuffer` borrows shadows.
+static X86_SHADOW_BUFFERS: OnceSlot<ShadowBuffers> = OnceSlot::new(ShadowBuffers::new());
+
+/// Persistent boot storage state discovered on SATA Partition 4 (or volatile RAM fallback).
+#[allow(clippy::large_enum_variant)]
+enum StorageBootState {
+    /// Partition 4 is formatted and holds a valid persisted [`AccountRegistry`] -> boot directly
+    /// into the real Multi-User Login Screen (`RealmGate`) with all realms locked.
+    ReadyForLogin {
+        mounted: MountedDesktop<'static>,
+        authority: DesktopAuthority,
+        accounts: AccountRegistry,
+        vault: &'static RefCell<dyn PersistentRealmVault + 'static>,
+    },
+    /// Partition 4 is empty / unformatted (or has no owner account yet) -> display First-Boot
+    /// Setup once to create the Device Owner and format `badger-store` + encrypted `RealmStorage`.
+    NeedsFirstBoot {
+        storage_label: &'static str,
+        resources: FirstBootResources,
+    },
 }
 
-impl DesktopArena {
-    const fn new() -> Self {
+enum UnprovisionedTarget {
+    UnformattedDisk {
+        disk: &'static mut dyn StoreBlockDevice,
+        vault_slot: &'static mut Option<RefCell<LiveRealmVault>>,
+    },
+    FormattedVault(&'static RefCell<LiveRealmVault>),
+}
+
+struct FirstBootResources {
+    target: UnprovisionedTarget,
+    storage_slots: &'static mut DesktopStorageSlots,
+    host_slot: &'static mut DesktopHostSlot<'static>,
+}
+
+impl FirstBootResources {
+    const fn new(
+        target: UnprovisionedTarget,
+        storage_slots: &'static mut DesktopStorageSlots,
+        host_slot: &'static mut DesktopHostSlot<'static>,
+    ) -> Self {
         Self {
-            ram_disk: FakeRamDisk::new(),
-            log_store: None,
-            storage_slots: DesktopStorageSlots::new(),
-            host_slot: DesktopHostSlot::new(),
-            shadows: ShadowBuffers::new(),
+            target,
+            storage_slots,
+            host_slot,
         }
     }
 
+    /// Formats Partition 4 (when still unformatted), initializes encrypted [`LiveRealmVault`],
+    /// creates & persists the Device Owner account, unlocks the Owner's encrypted realm, and mounts
+    /// the live [`GatedDesktop`].
+    ///
+    /// On recoverable failure after the vault is initialized, returns `Err(Some(Self))` so the
+    /// operator can retry without losing the formatted vault handle.
     #[inline(never)]
-    fn mount_desktop(&'static mut self) -> (MountedDesktop<'static>, &'static mut ShadowBuffers) {
-        let disk: &'static mut dyn StoreBlockDevice = &mut self.ram_disk;
-        let store = LiveLogStore::format(disk, 6).expect("format x86_64 desktop badger-store");
-        let store_ref: &'static RefCell<dyn ObjectStore> =
-            self.log_store.insert(RefCell::new(store));
-        let mounted =
-            MountedDesktop::mount(store_ref, &mut self.storage_slots, &mut self.host_slot)
-                .expect("mount x86_64 badger-desktop");
-        (mounted, &mut self.shadows)
+    fn provision(
+        self,
+        creds: &FirstBootCredentials,
+        power: AcpiPowerMachine,
+    ) -> Result<GatedDesktop<'static, AcpiPowerMachine>, Option<Self>> {
+        let Self {
+            target,
+            storage_slots,
+            host_slot,
+        } = self;
+
+        let vault_cell: &'static RefCell<LiveRealmVault> = match target {
+            UnprovisionedTarget::UnformattedDisk { disk, vault_slot } => {
+                let Ok(store) = LiveLogStore::format(disk, LIVE_STORE_RESERVE_BLOCKS) else {
+                    return Err(None);
+                };
+                let live_vault =
+                    LiveRealmVault::open(store, ChaCha20Poly1305::new(), X86_REALM_SERVICE_TOKEN);
+                vault_slot.insert(RefCell::new(live_vault))
+            }
+            UnprovisionedTarget::FormattedVault(cell) => cell,
+        };
+
+        let provisioned = {
+            let mut guard = vault_cell.borrow_mut();
+            AccountVault::new(&mut *guard).provision(
+                X86_AUTHORITY_SEED,
+                creds.owner_name(),
+                creds.passphrase(),
+            )
+        };
+        let Ok((accounts, authority, owner_session)) = provisioned else {
+            return Err(Some(Self::new(
+                UnprovisionedTarget::FormattedVault(vault_cell),
+                storage_slots,
+                host_slot,
+            )));
+        };
+
+        let Some(owner) = accounts.get(0) else {
+            return Err(Some(Self::new(
+                UnprovisionedTarget::FormattedVault(vault_cell),
+                storage_slots,
+                host_slot,
+            )));
+        };
+        let owner_label = owner.label();
+        let obj_store: &'static RefCell<dyn ObjectStore> = vault_cell;
+        let realm_vault: &'static RefCell<dyn PersistentRealmVault> = vault_cell;
+        let Ok(mounted) = MountedDesktop::mount(obj_store, storage_slots, host_slot) else {
+            return Err(None);
+        };
+
+        Ok(GatedDesktop::unlocked_owner_welcome(
+            mounted,
+            power,
+            authority,
+            accounts,
+            realm_vault,
+            owner_session,
+            WelcomeNote::new("Welcome to Badger OS", owner_label, WELCOME_NOTE_BODY),
+        ))
     }
 }
 
-static X86_DESKTOP_ARENA: OnceSlot<DesktopArena> = OnceSlot::new(DesktopArena::new());
+/// Composition-root `.bss` arena holding single-ownership persistent SATA Partition 4 storage,
+/// encrypted [`LiveRealmVault`], and zero-heap desktop app slots (`G2`).
+struct DesktopStorageArena {
+    sata_partition: Option<SataPartition>,
+    fallback_ram_disk: FallbackRamDisk,
+    vault: Option<RefCell<LiveRealmVault>>,
+    storage_slots: DesktopStorageSlots,
+    host_slot: DesktopHostSlot<'static>,
+}
+
+impl DesktopStorageArena {
+    const fn new() -> Self {
+        Self {
+            sata_partition: None,
+            fallback_ram_disk: FakeRamDisk::new(),
+            vault: None,
+            storage_slots: DesktopStorageSlots::new(),
+            host_slot: DesktopHostSlot::new(),
+        }
+    }
+
+    fn select_block_device(
+        sata_partition: &'static mut Option<SataPartition>,
+        fallback_ram_disk: &'static mut FallbackRamDisk,
+        boot_info: &UefiBoot,
+        phys_offset: u64,
+        topology: &AcpiBoardTopology,
+    ) -> (&'static mut dyn StoreBlockDevice, &'static str) {
+        let mut found_part: Option<SataPartition> = None;
+        if let Ok((mut port, _sectors)) =
+            SataAhciProbe::new(boot_info, phys_offset, topology).probe()
+        {
+            if let Ok(Some((_slot, layout))) = GptTableCodec::detect_installed(&mut port) {
+                let max_usable =
+                    (LIVE_STORE_MAX_BLOCKS as u64).saturating_add(LOG_START_BLOCK.raw());
+                let usable = layout.store_sectors().min(max_usable);
+                found_part = PartitionedBlockDevice::new(port, layout.store_start(), usable);
+            }
+        }
+        if let Some(part) = found_part {
+            let part_ref: &'static mut SataPartition = sata_partition.insert(part);
+            (part_ref, "STORAGE: SATA AHCI PARTITION 4 (PERSISTENT)")
+        } else {
+            (
+                fallback_ram_disk,
+                "STORAGE: VOLATILE RAM DISK (NO GPT PART 4)",
+            )
+        }
+    }
+
+    /// Inspects Partition 4 read-only to decide between First-Boot Setup and Multi-User Login.
+    #[inline(never)]
+    fn probe_boot_state(
+        &'static mut self,
+        boot_info: &UefiBoot,
+        phys_offset: u64,
+        topology: &AcpiBoardTopology,
+    ) -> StorageBootState {
+        let DesktopStorageArena {
+            sata_partition,
+            fallback_ram_disk,
+            vault,
+            storage_slots,
+            host_slot,
+        } = self;
+
+        let (disk, storage_label) = Self::select_block_device(
+            sata_partition,
+            fallback_ram_disk,
+            boot_info,
+            phys_offset,
+            topology,
+        );
+
+        let has_superblock = SuperblockPair::new(&mut *disk).load().is_ok();
+        if !has_superblock {
+            return StorageBootState::NeedsFirstBoot {
+                storage_label,
+                resources: FirstBootResources::new(
+                    UnprovisionedTarget::UnformattedDisk {
+                        disk,
+                        vault_slot: vault,
+                    },
+                    storage_slots,
+                    host_slot,
+                ),
+            };
+        }
+
+        let store = LiveLogStore::mount(disk).expect("mount existing x86_64 badger-store");
+        let live_vault =
+            LiveRealmVault::open(store, ChaCha20Poly1305::new(), X86_REALM_SERVICE_TOKEN);
+        let vault_cell: &'static RefCell<LiveRealmVault> = vault.insert(RefCell::new(live_vault));
+
+        let restored = {
+            let mut guard = vault_cell.borrow_mut();
+            AccountVault::new(&mut *guard).restore().ok().flatten()
+        };
+
+        if let Some((accounts, authority)) = restored {
+            let obj_store: &'static RefCell<dyn ObjectStore> = vault_cell;
+            let realm_vault: &'static RefCell<dyn PersistentRealmVault> = vault_cell;
+            let mounted = MountedDesktop::mount(obj_store, storage_slots, host_slot)
+                .expect("mount locked x86_64 badger-desktop");
+            return StorageBootState::ReadyForLogin {
+                mounted,
+                authority,
+                accounts,
+                vault: realm_vault,
+            };
+        }
+
+        StorageBootState::NeedsFirstBoot {
+            storage_label,
+            resources: FirstBootResources::new(
+                UnprovisionedTarget::FormattedVault(vault_cell),
+                storage_slots,
+                host_slot,
+            ),
+        }
+    }
+}
+
+static X86_STORAGE_ARENA: OnceSlot<DesktopStorageArena> = OnceSlot::new(DesktopStorageArena::new());
 
 /// Narrow 3-method polymorphic presentation contract decoupling desktop rendering from double-
 /// buffered vs. direct scanout implementations (`R14`, `R15`, zero enum type-switching).
@@ -243,11 +472,15 @@ struct LiveRtcClock {
 }
 
 impl LiveRtcClock {
-    fn new() -> Self {
-        let mut clock = Self {
-            buf: *b"00:00",
-            last_poll_tick: 0,
-        };
+    const fn from_parts(buf: [u8; 5], last_poll_tick: u64) -> Self {
+        Self {
+            buf,
+            last_poll_tick,
+        }
+    }
+
+    fn live() -> Self {
+        let mut clock = Self::from_parts(*b"00:00", 0);
         let _ = clock.refresh_now();
         clock
     }
@@ -307,6 +540,19 @@ impl AcpiPowerMachine {
             }
         }
         CpuHalt::new().forever()
+    }
+
+    fn handle_emergency_shortcut(self, input: InputEvent) {
+        if let InputEvent::Key(stroke) = input {
+            let mods = stroke.modifiers();
+            if mods.ctrl() && mods.alt() {
+                match stroke.resolved_char() {
+                    Some('p' | 'P') => self.execute_now(PowerTransition::PowerOff),
+                    Some('r' | 'R') => self.execute_now(PowerTransition::Restart),
+                    _ => {}
+                }
+            }
+        }
     }
 }
 
@@ -440,49 +686,227 @@ impl CursorOverlay {
     }
 }
 
-/// Immutable mapping between desktop [`KeyboardLayout`] and hardware [`Ps2Layout`].
-#[derive(Clone, Copy)]
-struct Ps2LayoutMapping {
-    layout: KeyboardLayout,
-}
+/// Low-power Ring-0 CPU sleep waiting until the next APIC timer or PS/2 interrupt wakes the core.
+struct IrqIdleSleep;
 
-impl Ps2LayoutMapping {
-    const fn new(layout: KeyboardLayout) -> Self {
-        Self { layout }
-    }
-
-    const fn into_ps2(self) -> Ps2Layout {
-        match self.layout {
-            KeyboardLayout::UsQwerty => Ps2Layout::EnUs,
-            KeyboardLayout::DeQwertz => Ps2Layout::DeQwertz,
+impl IrqIdleSleep {
+    fn wait() {
+        let _ = trap::take_pending_irq_mask();
+        // SAFETY: Ring-0 low-power sleep until next APIC timer / PS/2 IRQ wakes the CPU.
+        unsafe {
+            asm!("sti", "hlt", options(nomem, nostack));
         }
     }
 }
 
-/// Encapsulated live x86_64 interactive desktop session coordinating input, clocks, rendering,
-/// and low-power idle sleeps with strictly 5 cohesive attributes and zero static references (`R14`).
-struct InteractiveDesktop<'s, 'g, D, C> {
+/// IRQ-buffered PS/2 input source draining ISR ring bytes before falling back to critical-section
+/// controller polling, and synchronizing hardware scancode layout with [`KeyboardLayout`].
+struct IrqPs2Input<D, C> {
+    device: Ps2InputDevice<D, C>,
+}
+
+impl<D, C> IrqPs2Input<D, C> {
+    const fn new(device: Ps2InputDevice<D, C>) -> Self {
+        Self { device }
+    }
+
+    const fn cursor(&self) -> (u32, u32) {
+        self.device.cursor()
+    }
+
+    fn sync_layout(&mut self, layout: KeyboardLayout) {
+        let desired = match layout {
+            KeyboardLayout::UsQwerty => Ps2Layout::EnUs,
+            KeyboardLayout::DeQwertz => Ps2Layout::DeQwertz,
+        };
+        if self.device.layout() != desired {
+            self.device.set_layout(desired);
+        }
+    }
+}
+
+impl<D: badger_x86_64::PortBus, C: badger_x86_64::PortBus> IrqPs2Input<D, C> {
+    fn next_event(&mut self) -> Option<Ps2Event> {
+        while let Some((is_aux, byte)) = trap::pop_ps2_irq_byte() {
+            let packet = if is_aux {
+                Ps2PacketByte::AuxMouse(byte)
+            } else {
+                Ps2PacketByte::Keyboard(byte)
+            };
+            if let Some(ev) = self.device.feed_packet(packet) {
+                return Some(ev);
+            }
+        }
+        let _irq_guard = IrqGuard::enter();
+        self.device.poll_next().ok().flatten()
+    }
+}
+
+/// Cohesive 3-field hardware console bundling framebuffer scanout, IRQ-backed PS/2 input, and the
+/// saved-patch software cursor sprite so First-Boot Setup and [`InteractiveDesktop`] share one
+/// frame-presentation and idle-sleep path (`R14`).
+struct HardwareConsole<'s, D, C> {
     surface: &'s mut dyn PresentableSurface,
-    gated: GatedDesktop<'g, AcpiPowerMachine>,
-    ps2: Ps2InputDevice<D, C>,
-    clock: LiveRtcClock,
+    ps2: IrqPs2Input<D, C>,
     cursor: CursorOverlay,
 }
 
-impl<'s, 'g, D, C> InteractiveDesktop<'s, 'g, D, C> {
+impl<'s, D, C> HardwareConsole<'s, D, C> {
     const fn new(
         surface: &'s mut dyn PresentableSurface,
-        gated: GatedDesktop<'g, AcpiPowerMachine>,
-        ps2: Ps2InputDevice<D, C>,
-        clock: LiveRtcClock,
+        ps2: IrqPs2Input<D, C>,
         cursor: CursorOverlay,
     ) -> Self {
         Self {
             surface,
-            gated,
             ps2,
-            clock,
             cursor,
+        }
+    }
+
+    fn screen(&mut self) -> ScreenSize {
+        let fb = self.surface.canvas();
+        ScreenSize::new(fb.width(), fb.height())
+    }
+
+    fn cursor_moved(&self) -> bool {
+        let (cx, cy) = self.ps2.cursor();
+        self.cursor.has_moved_to(cx, cy)
+    }
+
+    fn sync_layout(&mut self, layout: KeyboardLayout) {
+        self.ps2.sync_layout(layout);
+    }
+
+    fn present_full<F: FnOnce(&mut dyn Framebuffer)>(&mut self, paint: F) {
+        let (nx, ny) = self.ps2.cursor();
+        self.cursor.restore(self.surface.canvas());
+        paint(self.surface.canvas());
+        self.cursor.present_over(self.surface, nx, ny);
+    }
+
+    fn apply_demand<F: FnOnce(&mut dyn Framebuffer)>(&mut self, demand: FrameDemand, paint: F) {
+        let (nx, ny) = self.ps2.cursor();
+        match demand {
+            FrameDemand::FullFrame => self.present_full(paint),
+            FrameDemand::CursorOnly => {
+                if !self.cursor.move_and_present(self.surface, nx, ny) {
+                    IrqIdleSleep::wait();
+                }
+            }
+            FrameDemand::Idle => IrqIdleSleep::wait(),
+        }
+    }
+}
+
+impl<D: badger_x86_64::PortBus, C: badger_x86_64::PortBus> HardwareConsole<'_, D, C> {
+    fn next_event(&mut self) -> Option<Ps2Event> {
+        self.ps2.next_event()
+    }
+}
+
+/// Interactive First-Boot Device Owner Setup runner over [`HardwareConsole`], looping until the
+/// operator either powers off or successfully formats Partition 4 & creates the owner account.
+struct FirstBootRunner<'c, 's, D, C> {
+    console: &'c mut HardwareConsole<'s, D, C>,
+    gate: FirstBootGate,
+    power: AcpiPowerMachine,
+    resources: Option<FirstBootResources>,
+}
+
+impl<'c, 's, D, C> FirstBootRunner<'c, 's, D, C> {
+    fn new(
+        console: &'c mut HardwareConsole<'s, D, C>,
+        storage_label: &'static str,
+        power: AcpiPowerMachine,
+        resources: FirstBootResources,
+    ) -> Self {
+        Self {
+            console,
+            gate: FirstBootGate::new(storage_label, VisualPreferences::standard()),
+            power,
+            resources: Some(resources),
+        }
+    }
+}
+
+impl<D: badger_x86_64::PortBus, C: badger_x86_64::PortBus> FirstBootRunner<'_, '_, D, C> {
+    fn run(mut self) -> GatedDesktop<'static, AcpiPowerMachine> {
+        let gate = &self.gate;
+        self.console.present_full(|fb| {
+            let _ = gate.render_into(fb);
+        });
+        loop {
+            let mut demand = FrameDemand::Idle;
+            while let Some(ev) = self.console.next_event() {
+                match ev {
+                    Ps2Event::PointerMoved { .. } => {
+                        demand = demand.merge(FrameDemand::CursorOnly);
+                    }
+                    Ps2Event::Input(input) => {
+                        if let Some(gated) = self.handle_input(input, &mut demand) {
+                            return gated;
+                        }
+                        if self.console.cursor_moved() {
+                            demand = demand.merge(FrameDemand::CursorOnly);
+                        }
+                    }
+                }
+            }
+            let gate = &self.gate;
+            self.console.apply_demand(demand, |fb| {
+                let _ = gate.render_into(fb);
+            });
+        }
+    }
+
+    fn handle_input(
+        &mut self,
+        input: InputEvent,
+        demand: &mut FrameDemand,
+    ) -> Option<GatedDesktop<'static, AcpiPowerMachine>> {
+        self.power.handle_emergency_shortcut(input);
+        let screen = self.console.screen();
+        match self.gate.apply(input, screen) {
+            FirstBootOutcome::Unchanged => None,
+            FirstBootOutcome::Changed => {
+                *demand = demand.merge(FrameDemand::FullFrame);
+                None
+            }
+            FirstBootOutcome::Power(transition) => self.power.execute_now(transition),
+            FirstBootOutcome::Submitted(creds) => {
+                if let Some(res) = self.resources.take() {
+                    match res.provision(&creds, self.power) {
+                        Ok(gated) => return Some(gated),
+                        Err(recoverable) => self.resources = recoverable,
+                    }
+                }
+                self.gate.report_storage_error();
+                *demand = demand.merge(FrameDemand::FullFrame);
+                None
+            }
+        }
+    }
+}
+
+/// Encapsulated live x86_64 interactive desktop session coordinating [`HardwareConsole`],
+/// [`GatedDesktop`], and [`LiveRtcClock`] with strictly 3 cohesive attributes (`R14`).
+struct InteractiveDesktop<'s, 'g, D, C> {
+    console: HardwareConsole<'s, D, C>,
+    gated: GatedDesktop<'g, AcpiPowerMachine>,
+    clock: LiveRtcClock,
+}
+
+impl<'s, 'g, D, C> InteractiveDesktop<'s, 'g, D, C> {
+    const fn new(
+        console: HardwareConsole<'s, D, C>,
+        gated: GatedDesktop<'g, AcpiPowerMachine>,
+        clock: LiveRtcClock,
+    ) -> Self {
+        Self {
+            console,
+            gated,
+            clock,
         }
     }
 }
@@ -492,43 +916,21 @@ impl<D: badger_x86_64::PortBus, C: badger_x86_64::PortBus> InteractiveDesktop<'_
         self.present_full_frame();
         loop {
             let demand = self.poll_demand();
-            self.apply_demand(demand);
+            let gated = &self.gated;
+            let clock_str = self.clock.as_str();
+            self.console.apply_demand(demand, |fb| {
+                let _ = gated.render_into(fb, StatusTelemetry::without_date(clock_str, false, 100));
+            });
         }
-    }
-
-    fn screen(&mut self) -> ScreenSize {
-        let fb = self.surface.canvas();
-        ScreenSize::new(fb.width(), fb.height())
     }
 
     fn poll_demand(&mut self) -> FrameDemand {
         let mut demand = FrameDemand::Idle;
-
-        // 1. Drain PS/2 bytes captured asynchronously by IRQ 1 / IRQ 12 ISR.
-        while let Some((is_aux, byte)) = trap::pop_ps2_irq_byte() {
-            let packet = if is_aux {
-                Ps2PacketByte::AuxMouse(byte)
-            } else {
-                Ps2PacketByte::Keyboard(byte)
-            };
-            if let Some(ev) = self.ps2.feed_packet(packet) {
-                demand = self.absorb_ps2(demand, ev);
-            }
-        }
-
-        // 2. Fallback non-blocking i8042 poll (IRQs briefly masked to avoid racing IRQ 1/12 ISR).
-        loop {
-            let polled = {
-                let _irq_guard = IrqGuard::enter();
-                self.ps2.poll_next()
-            };
-            let Ok(Some(ev)) = polled else {
-                break;
-            };
+        while let Some(ev) = self.console.next_event() {
             demand = self.absorb_ps2(demand, ev);
         }
 
-        // 3. Drive real monotonic APIC ticks (AutoSave + rail peek) and CMOS RTC wall clock.
+        // Drive real monotonic APIC ticks (AutoSave + rail peek) and CMOS RTC wall clock.
         let ticks = trap::timer_ticks();
         let now_ms = ticks.saturating_mul(MS_PER_APIC_TICK);
         if self.gated.observe_tick(now_ms) || self.clock.poll_if_due(ticks) {
@@ -545,8 +947,7 @@ impl<D: badger_x86_64::PortBus, C: badger_x86_64::PortBus> InteractiveDesktop<'_
                 if self.dispatch_input(input) {
                     next = next.merge(FrameDemand::FullFrame);
                 }
-                let (cx, cy) = self.ps2.cursor();
-                if self.cursor.has_moved_to(cx, cy) {
+                if self.console.cursor_moved() {
                     next = next.merge(FrameDemand::CursorOnly);
                 }
                 next
@@ -556,66 +957,35 @@ impl<D: badger_x86_64::PortBus, C: badger_x86_64::PortBus> InteractiveDesktop<'_
     }
 
     fn dispatch_input(&mut self, input: InputEvent) -> bool {
-        if let InputEvent::Key(stroke) = input {
-            let mods = stroke.modifiers();
-            if mods.ctrl() && mods.alt() {
-                let power = *self.gated.power_machine();
-                match stroke.resolved_char() {
-                    Some('p' | 'P') => power.execute_now(PowerTransition::PowerOff),
-                    Some('r' | 'R') => power.execute_now(PowerTransition::Restart),
-                    _ => {}
-                }
-            }
-        }
-        let screen = self.screen();
+        self.gated.power_machine().handle_emergency_shortcut(input);
+        let screen = self.console.screen();
         let changed = self.gated.apply(input, screen);
         if changed {
-            let desired = Ps2LayoutMapping::new(self.gated.active_keyboard()).into_ps2();
-            if self.ps2.layout() != desired {
-                self.ps2.set_layout(desired);
-            }
+            self.console.sync_layout(self.gated.active_keyboard());
         }
         changed
     }
 
-    fn apply_demand(&mut self, demand: FrameDemand) {
-        let (nx, ny) = self.ps2.cursor();
-        match demand {
-            FrameDemand::FullFrame => self.present_full_frame(),
-            FrameDemand::CursorOnly => {
-                if !self.cursor.move_and_present(self.surface, nx, ny) {
-                    Self::sleep_until_irq();
-                }
-            }
-            FrameDemand::Idle => Self::sleep_until_irq(),
-        }
-    }
-
     fn present_full_frame(&mut self) {
-        let (nx, ny) = self.ps2.cursor();
-        self.cursor.restore(self.surface.canvas());
-        let _ = self.gated.render_into(
-            self.surface.canvas(),
-            StatusTelemetry::without_date(self.clock.as_str(), false, 100),
-        );
-        self.cursor.present_over(self.surface, nx, ny);
-    }
-
-    fn sleep_until_irq() {
-        let _ = trap::take_pending_irq_mask();
-        // SAFETY: Ring-0 low-power sleep until next APIC timer / PS/2 IRQ wakes the CPU.
-        unsafe {
-            asm!("sti", "hlt", options(nomem, nostack));
-        }
+        let gated = &self.gated;
+        let clock_str = self.clock.as_str();
+        self.console.present_full(|fb| {
+            let _ = gated.render_into(fb, StatusTelemetry::without_date(clock_str, false, 100));
+        });
     }
 }
 
-/// Composition-root entry point wiring the linear GOP/Limine framebuffer, `.bss` shadow buffers,
-/// PS/2 keyboard & touchpad, CMOS RTC, and ACPI `FACP` power controls into [`InteractiveDesktop`].
+/// Composition-root entry point wiring persistent SATA AHCI Partition 4 (`badger-ahci` →
+/// `badger-store` → encrypted `RealmStorage`), the linear GOP/Limine framebuffer, `.bss` shadow
+/// buffers, PS/2 keyboard & touchpad, CMOS RTC, and ACPI `FACP` power controls into First-Boot
+/// Setup (when Partition 4 is empty) and [`InteractiveDesktop`] (multi-user Login Screen +
+/// Operator Console).
 pub fn run_interactive_desktop(
     fb_info: UefiFramebuffer,
     pixels: &mut [u32],
-    fadt: Option<FadtPowerDescriptor>,
+    boot_info: &UefiBoot,
+    phys_offset: u64,
+    topology: &AcpiBoardTopology,
 ) -> ! {
     let Ok(mut base) = GopFramebuffer::new(fb_info, pixels) else {
         crate::CpuHalt::new().forever()
@@ -626,7 +996,7 @@ pub fn run_interactive_desktop(
         GopPixelFormat::Rgbx8888 => &mut swizzled,
     };
 
-    let (mounted, shadows) = X86_DESKTOP_ARENA.take().mount_desktop();
+    let shadows = X86_SHADOW_BUFFERS.take();
     let (back, presented) = shadows.planes_mut();
     let required = (front.width() as usize).saturating_mul(front.height() as usize);
     let (mut buffered_slot, mut direct_slot) = if front.width() > 0
@@ -653,31 +1023,38 @@ pub fn run_interactive_desktop(
         BoundedPortBus::new(HardwarePortBus, PS2_DATA_PORT, 1),
         BoundedPortBus::new(HardwarePortBus, PS2_STATUS_CMD_PORT, 1),
     );
-    let mut ps2 = Ps2InputDevice::new(
+    let mut ps2_dev = Ps2InputDevice::new(
         controller,
         Ps2Layout::EnUs,
         fb_info.width(),
         fb_info.height(),
     );
-    let _ = ps2.initialize();
+    let _ = ps2_dev.initialize();
 
-    let gated = GatedDesktop::bootstrap_welcome(
-        mounted,
-        AcpiPowerMachine::new(fadt),
-        ProvisionedAuthority::new(X86_AUTHORITY_SEED).into_authority(),
-        DesktopAccount::mario(),
-        b"password",
-        "Welcome to Badger OS",
-        "Asus Eee PC 1015PX",
-        WELCOME_NOTE_BODY,
-    );
-    let (cx, cy) = ps2.cursor();
-    InteractiveDesktop::new(
+    let (cx, cy) = ps2_dev.cursor();
+    let mut console = HardwareConsole::new(
         surface,
-        gated,
-        ps2,
-        LiveRtcClock::new(),
+        IrqPs2Input::new(ps2_dev),
         CursorOverlay::new(cx, cy),
-    )
-    .run()
+    );
+    let power = AcpiPowerMachine::new(topology.fadt());
+
+    let boot_state = X86_STORAGE_ARENA
+        .take()
+        .probe_boot_state(boot_info, phys_offset, topology);
+
+    let gated = match boot_state {
+        StorageBootState::ReadyForLogin {
+            mounted,
+            authority,
+            accounts,
+            vault,
+        } => GatedDesktop::locked(mounted, power, authority, accounts, vault),
+        StorageBootState::NeedsFirstBoot {
+            storage_label,
+            resources,
+        } => FirstBootRunner::new(&mut console, storage_label, power, resources).run(),
+    };
+
+    InteractiveDesktop::new(console, gated, LiveRtcClock::live()).run()
 }

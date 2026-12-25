@@ -140,7 +140,8 @@ pub struct PassphraseDigest {
 
 impl PassphraseDigest {
     /// Code-free primary constructor.
-    const fn from_bytes(bytes: [u8; HASH_LEN]) -> Self {
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; HASH_LEN]) -> Self {
         Self { bytes }
     }
 
@@ -154,6 +155,12 @@ impl PassphraseDigest {
         h.update(&salt.to_le_bytes());
         h.update(passphrase);
         Ok(Self::from_bytes(*h.finalize().as_bytes()))
+    }
+
+    /// Raw 32-byte salted SHA-256 digest bytes for persistent account serialization.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; HASH_LEN] {
+        &self.bytes
     }
 
     /// Constant-time verification against a candidate passphrase.
@@ -628,6 +635,66 @@ impl OsUpdateLedger {
     }
 }
 
+/// Immutable persisted user credential record (strictly salted digest, zero plaintext).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PersistedUserRecord {
+    user: UserId,
+    realm: RealmId,
+    salt: u64,
+    digest: PassphraseDigest,
+    quota: QuotaLimit,
+}
+
+impl PersistedUserRecord {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(
+        user: UserId,
+        realm: RealmId,
+        salt: u64,
+        digest: PassphraseDigest,
+        quota: QuotaLimit,
+    ) -> Self {
+        Self {
+            user,
+            realm,
+            salt,
+            digest,
+            quota,
+        }
+    }
+
+    /// Non-zero user identifier.
+    #[must_use]
+    pub const fn user(self) -> UserId {
+        self.user
+    }
+
+    /// Isolated user realm identifier.
+    #[must_use]
+    pub const fn realm(self) -> RealmId {
+        self.realm
+    }
+
+    /// Per-user credential salt.
+    #[must_use]
+    pub const fn salt(self) -> u64 {
+        self.salt
+    }
+
+    /// Salted SHA-256 passphrase digest.
+    #[must_use]
+    pub const fn digest(self) -> PassphraseDigest {
+        self.digest
+    }
+
+    /// Configured storage quota for this user's realm.
+    #[must_use]
+    pub const fn quota(self) -> QuotaLimit {
+        self.quota
+    }
+}
+
 /// Zero-heap `sudo`-free Multi-User Login & System Operator Console implementing
 /// [`SessionAuthority`].
 #[derive(Debug)]
@@ -693,6 +760,82 @@ impl<const MAX_USERS: usize, const MAX_SHARES: usize> OperatorConsole<MAX_USERS,
             users,
             [None; MAX_SHARES],
         ))
+    }
+
+    /// Secondary constructor restoring an [`OperatorConsole`] from persisted [`PersistedUserRecord`]s
+    /// loaded from durable storage across cold boots (zero plaintext passphrases).
+    pub fn restore_persisted(
+        console_id: u64,
+        owner: UserId,
+        records: &[PersistedUserRecord],
+    ) -> Result<Self, AuthFault> {
+        if records.is_empty() || records.len() > MAX_USERS {
+            return Err(AuthFault::UserTableFull);
+        }
+        let mut users = [None; MAX_USERS];
+        let mut saw_owner = false;
+        for (idx, rec) in records.iter().copied().enumerate() {
+            if users
+                .iter()
+                .take(idx)
+                .flatten()
+                .any(|existing: &UserRecord| existing.user == rec.user)
+            {
+                return Err(AuthFault::DuplicateUser(rec.user));
+            }
+            if users
+                .iter()
+                .take(idx)
+                .flatten()
+                .any(|existing: &UserRecord| existing.realm == rec.realm)
+            {
+                return Err(AuthFault::DuplicateRealm(rec.realm));
+            }
+            if rec.user == owner {
+                saw_owner = true;
+            }
+            users[idx] = Some(UserRecord {
+                user: rec.user,
+                realm: rec.realm,
+                salt: rec.salt,
+                digest: rec.digest,
+                quota: rec.quota,
+                active_session_gen: None,
+            });
+        }
+        if !saw_owner {
+            return Err(AuthFault::UserNotFound(owner));
+        }
+        Ok(Self::from_parts(
+            console_id,
+            owner,
+            ConsoleCounters::new(),
+            OsUpdateLedger::new(),
+            users,
+            [None; MAX_SHARES],
+        ))
+    }
+
+    /// Hardware Trusted-Path console identifier bound to this instance.
+    #[must_use]
+    pub const fn console_id(&self) -> u64 {
+        self.console_id
+    }
+
+    /// Immutable device owner identifier.
+    #[must_use]
+    pub const fn owner(&self) -> UserId {
+        self.owner
+    }
+
+    /// Exports the persisted salted credential record for `user`, if registered.
+    #[must_use]
+    pub fn persisted_record(&self, user: UserId) -> Option<PersistedUserRecord> {
+        self.users.iter().flatten().find_map(|rec| {
+            (rec.user == user).then_some(PersistedUserRecord::new(
+                rec.user, rec.realm, rec.salt, rec.digest, rec.quota,
+            ))
+        })
     }
 
     /// Current OS update state (`Idle`, `Pending`, or `Confirmed`).

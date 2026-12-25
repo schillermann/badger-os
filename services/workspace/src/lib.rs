@@ -172,6 +172,8 @@ pub enum TaskKind {
     Library,
     /// System settings panel (`system.settings`).
     Settings,
+    /// Trusted-Path System Operator Console for multi-user administration (`system.operator`).
+    OperatorConsole,
     /// Isolated web search results (`web.search`).
     WebResults,
     /// Background / terminal job reporting structured progress.
@@ -188,6 +190,7 @@ impl TaskKind {
             Self::Note => "Note",
             Self::Library => "Files & Tags",
             Self::Settings => "Settings",
+            Self::OperatorConsole => "Operator Console",
             Self::WebResults => "Web Search",
             Self::BackgroundJob => "Background Task",
         }

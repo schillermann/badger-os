@@ -122,6 +122,22 @@ impl<'a> DesktopSession<'a> {
         Self::seeded_with_focus(DesktopFocus::App, settings)
     }
 
+    /// Secondary constructor starting a clean, empty live workspace with Intent Search ready and
+    /// zero demo placeholder tasks (`G5`: live multi-user sessions never leak prototype tasks).
+    #[must_use]
+    pub fn clean(settings: &'a SharedSettings) -> Self {
+        let mut workspace = Workspace::new();
+        workspace.set_rail_mode(RailMode::Hidden);
+        let rail_peek = RailPeek::seeded(&workspace, DEFAULT_RAIL_PEEK_MS);
+        let inline = InlineAnswerLookup::new(Intents::new(), BudgetedCalcAnswer::new(1024));
+        Self::new(
+            workspace,
+            NavCursor::new(DesktopFocus::App, 0, rail_peek),
+            IntentSurface::new(StickyIntentLookup::new(inline), IntentBar::empty()),
+            settings,
+        )
+    }
+
     /// Secondary constructor booting into a clean live workspace with a single interactive Note
     /// card spawned inside `apps` (ideal for Classic PC / live USB sessions).
     #[must_use]
@@ -350,11 +366,20 @@ impl<'a> DesktopSession<'a> {
                     )
                     .rects();
                     for (i, element) in tree.elements().enumerate() {
-                        if let UiNode::Action { action, .. } = element.node() {
-                            if rects.get(i).is_some_and(|r| r.contains(x, y)) {
+                        match element.node() {
+                            UiNode::Action { action, .. }
+                                if rects.get(i).is_some_and(|r| r.contains(x, y)) =>
+                            {
                                 return apps.deliver(task_id, AppInput::Action(action))
                                     || focused_changed;
                             }
+                            UiNode::Input { field, .. }
+                                if rects.get(i).is_some_and(|r| r.contains(x, y)) =>
+                            {
+                                return apps.deliver(task_id, AppInput::Action(field))
+                                    || focused_changed;
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -371,6 +396,7 @@ impl<'a> DesktopSession<'a> {
                     KeyCode::Backspace => Some(AppInput::Backspace),
                     KeyCode::Delete => Some(AppInput::Delete),
                     KeyCode::Enter => Some(AppInput::Enter),
+                    KeyCode::Tab => Some(AppInput::Tab),
                     KeyCode::Escape => Some(AppInput::Escape),
                     KeyCode::Home => Some(AppInput::Home),
                     KeyCode::End => Some(AppInput::End),
@@ -656,6 +682,9 @@ impl<'a> DesktopSession<'a> {
             DesktopCommand::OpenSettings => {
                 DesktopOutcome::from_changed(self.open_settings_app(apps))
             }
+            DesktopCommand::OpenOperatorConsole => {
+                DesktopOutcome::from_changed(self.open_operator_console_app(apps))
+            }
             DesktopCommand::CycleTheme => {
                 self.settings.set(self.settings.get().cycle_theme());
                 DesktopOutcome::Changed
@@ -781,6 +810,35 @@ impl<'a> DesktopSession<'a> {
             ) {
                 Ok(id) => {
                     apps.spawn(id, TaskKind::Settings, "");
+                    true
+                }
+                Err(_) => false,
+            },
+        };
+        if opened {
+            self.nav.sync_rail(&self.workspace);
+            self.nav.focus_app();
+        }
+        opened
+    }
+
+    fn open_operator_console_app(&mut self, apps: &mut HostedApps<'_>) -> bool {
+        let existing = self
+            .workspace
+            .tasks()
+            .find(|task| task.kind() == TaskKind::OperatorConsole)
+            .map(|task| task.id());
+        let opened = match existing {
+            Some(id) => self.workspace.focus_task(id).is_ok(),
+            None => match self.workspace.open_task(
+                TaskKind::OperatorConsole,
+                "Operator Console",
+                "Trusted-Path User Administration",
+                TaskStatus::Idle,
+                true,
+            ) {
+                Ok(id) => {
+                    apps.spawn(id, TaskKind::OperatorConsole, "");
                     true
                 }
                 Err(_) => false,

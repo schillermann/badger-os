@@ -261,6 +261,11 @@ impl<H, A, C, const SLOTS: usize> PersistedNotesHost<H, A, C, SLOTS> {
         &self.archive
     }
 
+    /// Mutably borrows the underlying [`NoteArchive`] (e.g. to reload across encrypted realms).
+    pub fn archive_mut(&mut self) -> &mut A {
+        &mut self.archive
+    }
+
     /// Clears all per-task persistence bindings without discarding saved notes in `archive`
     /// (used on residue-free logout when live RAM tasks are torn down).
     pub fn clear_bindings(&mut self) {
@@ -739,6 +744,7 @@ impl<const SLOTS: usize, const DOC_CAP: usize> AppHost for FakeTextHost<SLOTS, D
             AppInput::Backspace => TextKey::Backspace,
             AppInput::Delete => TextKey::Delete,
             AppInput::Enter => TextKey::Enter,
+            AppInput::Tab => return false,
             AppInput::Escape => TextKey::Escape,
             AppInput::Home => TextKey::Home,
             AppInput::End => TextKey::End,

@@ -551,6 +551,8 @@ pub enum DesktopCommand {
     FocusStatusPill,
     /// Open or focus the replaceable System Settings app (`TaskKind::Settings`).
     OpenSettings,
+    /// Open or focus the Trusted-Path Operator Console app (`TaskKind::OperatorConsole`, `Alt+O`).
+    OpenOperatorConsole,
     /// Cycle the visual color theme (`Calm Light -> Calm Dark -> High Contrast`).
     CycleTheme,
     /// Cycle the semantic readability text & focus-ring scale (`Standard -> Large -> Extra Large`).
@@ -734,6 +736,9 @@ impl<C: DesktopControls> DesktopControls for AltShortcutControls<C> {
             }
             if stroke.is_alt_symbol(',') {
                 return Some(DesktopCommand::OpenSettings);
+            }
+            if stroke.is_alt_symbol('o') {
+                return Some(DesktopCommand::OpenOperatorConsole);
             }
             if stroke.is_alt_symbol('h') {
                 return Some(DesktopCommand::CycleTheme);

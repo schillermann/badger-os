@@ -112,6 +112,44 @@ pub const fn root_id_for(realm: RealmId, app: AppId, space: ContainerSpace) -> R
     RootId::new(raw)
 }
 
+/// Deterministically derives a unique, namespace-disjoint `badger-store` [`RootId`] for a
+/// realm-scoped encrypted object root (bit 63 set so it never collides with container roots
+/// or device-level metadata roots).
+#[must_use]
+pub const fn realm_object_root(realm: RealmId, local_root: RootId) -> RootId {
+    let raw =
+        (0x80u64 << 56) | ((realm.raw() as u64) << 40) | (local_root.raw() & 0x0000_00FF_FFFF_FFFF);
+    RootId::new(raw)
+}
+
+/// Validated non-user device metadata [`RootId`] guaranteed disjoint from encrypted realm roots
+/// (bit 63 = 0, validated once at construction so callers never duplicate bit checks).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DeviceRoot(RootId);
+
+impl DeviceRoot {
+    /// Code-free primary constructor from a pre-validated [`RootId`].
+    const fn from_root(root: RootId) -> Self {
+        Self(root)
+    }
+
+    /// Validating secondary constructor rejecting realm-namespaced roots (bit 63 set).
+    #[must_use]
+    pub const fn new(root: RootId) -> Option<Self> {
+        if (root.raw() >> 63) != 0 {
+            None
+        } else {
+            Some(Self::from_root(root))
+        }
+    }
+
+    /// Underlying validated [`RootId`].
+    #[must_use]
+    pub const fn root_id(self) -> RootId {
+        self.0
+    }
+}
+
 /// Typed failure raised when validating a [`ScopedPath`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PathFault {

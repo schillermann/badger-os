@@ -82,7 +82,7 @@ pub const MAX_LEARNED_ASSOCIATIONS: usize = 64;
 pub const CONFIDENCE_THRESHOLD: u8 = 45;
 
 /// Number of distinct local (non-web) intents.
-pub(crate) const LOCAL_INTENT_COUNT: usize = 5;
+pub(crate) const LOCAL_INTENT_COUNT: usize = 6;
 
 /// Supported high-level user intents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -97,6 +97,8 @@ pub enum IntentKind {
     SystemSettings,
     /// Browse and filter all saved content-addressed files & categories (`"dateien"`, `"files"`).
     ContentLibrary,
+    /// Open the Trusted-Path System Operator Console (`"operator"`, `"benutzer"`, `"users"`).
+    OperatorConsole,
     /// Search the internet via the isolated `Internet-Only` broker (`"Rezept Pfannkuchen"`).
     WebSearch,
 }
@@ -109,6 +111,7 @@ impl IntentKind {
         Self::CalculatorOpen,
         Self::SystemSettings,
         Self::ContentLibrary,
+        Self::OperatorConsole,
     ];
 
     /// Numeric index for local intents (`0..LOCAL_INTENT_COUNT`).
@@ -120,6 +123,7 @@ impl IntentKind {
             Self::CalculatorOpen => Some(2),
             Self::SystemSettings => Some(3),
             Self::ContentLibrary => Some(4),
+            Self::OperatorConsole => Some(5),
             Self::WebSearch => None,
         }
     }
@@ -133,6 +137,7 @@ impl IntentKind {
             Self::CalculatorOpen => "Open calculator",
             Self::SystemSettings => "Open system settings",
             Self::ContentLibrary => "Browse all files & tags",
+            Self::OperatorConsole => "Open Operator Console (Users)",
             Self::WebSearch => "Search the web",
         }
     }
@@ -145,7 +150,7 @@ impl IntentKind {
             | Self::NoteCreate
             | Self::CalculatorOpen
             | Self::ContentLibrary => "Local Action",
-            Self::SystemSettings => "System",
+            Self::SystemSettings | Self::OperatorConsole => "System",
             Self::WebSearch => "Web Search",
         }
     }
@@ -160,6 +165,7 @@ impl IntentKind {
             Self::SystemSettings => 3,
             Self::WebSearch => 4,
             Self::ContentLibrary => 5,
+            Self::OperatorConsole => 6,
         }
     }
 
@@ -173,6 +179,7 @@ impl IntentKind {
             3 => Some(Self::SystemSettings),
             4 => Some(Self::WebSearch),
             5 => Some(Self::ContentLibrary),
+            6 => Some(Self::OperatorConsole),
             _ => None,
         }
     }
@@ -186,6 +193,7 @@ impl IntentKind {
             Self::CalculatorOpen => "calc.open",
             Self::SystemSettings => "system.settings",
             Self::ContentLibrary => "content.library",
+            Self::OperatorConsole => "system.operator",
             Self::WebSearch => "web.search",
         }
     }
@@ -199,6 +207,7 @@ impl IntentKind {
             "calc.open" => Some(Self::CalculatorOpen),
             "system.settings" => Some(Self::SystemSettings),
             "content.library" => Some(Self::ContentLibrary),
+            "system.operator" => Some(Self::OperatorConsole),
             "web.search" => Some(Self::WebSearch),
             _ => None,
         }

@@ -853,6 +853,14 @@ pub const EN_SEEDS: &[SeedEntry] = &[
     SeedEntry::new(IntentKind::ContentLibrary, "saved", 66),
     SeedEntry::new(IntentKind::ContentLibrary, "all", 54),
     SeedEntry::new(IntentKind::ContentLibrary, "notes", 56),
+    // OperatorConsole
+    SeedEntry::new(IntentKind::OperatorConsole, "operator", 82),
+    SeedEntry::new(IntentKind::OperatorConsole, "users", 80),
+    SeedEntry::new(IntentKind::OperatorConsole, "user", 74),
+    SeedEntry::new(IntentKind::OperatorConsole, "accounts", 78),
+    SeedEntry::new(IntentKind::OperatorConsole, "account", 72),
+    SeedEntry::new(IntentKind::OperatorConsole, "admin", 74),
+    SeedEntry::new(IntentKind::OperatorConsole, "console", 68),
 ];
 
 /// Language-pure English stopwords (`"the"` filtered, `"die"` preserved).
@@ -924,6 +932,14 @@ pub const DE_SEEDS: &[SeedEntry] = &[
     SeedEntry::new(IntentKind::ContentLibrary, "gespeichert", 66),
     SeedEntry::new(IntentKind::ContentLibrary, "alle", 54),
     SeedEntry::new(IntentKind::ContentLibrary, "notizen", 56),
+    // OperatorConsole
+    SeedEntry::new(IntentKind::OperatorConsole, "operator", 82),
+    SeedEntry::new(IntentKind::OperatorConsole, "benutzer", 82),
+    SeedEntry::new(IntentKind::OperatorConsole, "nutzer", 76),
+    SeedEntry::new(IntentKind::OperatorConsole, "konten", 78),
+    SeedEntry::new(IntentKind::OperatorConsole, "konto", 72),
+    SeedEntry::new(IntentKind::OperatorConsole, "konsole", 72),
+    SeedEntry::new(IntentKind::OperatorConsole, "verwaltung", 70),
 ];
 
 /// Language-pure German stopwords (`"die"` filtered, `"the"` preserved).
@@ -961,6 +977,7 @@ impl LanguagePack for EnglishPack {
             IntentKind::CalculatorOpen => "Open calculator",
             IntentKind::SystemSettings => "Open system settings",
             IntentKind::ContentLibrary => "Browse all files & tags",
+            IntentKind::OperatorConsole => "Open Operator Console (Users)",
             IntentKind::WebSearch => "Search the web",
         }
     }
@@ -1086,6 +1103,7 @@ impl LanguagePack for GermanPack {
             IntentKind::CalculatorOpen => "Rechner öffnen",
             IntentKind::SystemSettings => "Systemeinstellungen öffnen",
             IntentKind::ContentLibrary => "Alle Dateien & Tags",
+            IntentKind::OperatorConsole => "Operator-Konsole (Benutzer)",
             IntentKind::WebSearch => "Im Web suchen",
         }
     }

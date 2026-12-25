@@ -322,6 +322,18 @@ impl GateGeometry {
         self.card
     }
 
+    /// Interactive user selector row inside [`Self::card`] (clickable to switch users when
+    /// multiple accounts exist).
+    #[must_use]
+    pub const fn user_rect(self) -> Rect {
+        Rect::new(
+            self.card.x().saturating_add(16),
+            self.card.y().saturating_add(44),
+            self.card.width().saturating_sub(32),
+            22,
+        )
+    }
+
     /// Masked password input box rectangle inside [`Self::card`].
     #[must_use]
     pub const fn input_rect(self) -> Rect {
@@ -386,12 +398,57 @@ impl GateGeometry {
     }
 }
 
+/// Immutable user header descriptor rendered on the Sign-In screen (supports single- and
+/// multi-user account cycling without expanding [`RealmGateScene`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GateUserHeader<'a> {
+    label: &'a str,
+    index: usize,
+    total: usize,
+}
+
+impl<'a> GateUserHeader<'a> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(label: &'a str, index: usize, total: usize) -> Self {
+        Self {
+            label,
+            index,
+            total,
+        }
+    }
+
+    /// Single-account descriptor (`index = 0, total = 1`).
+    #[must_use]
+    pub const fn single(label: &'a str) -> Self {
+        Self::new(label, 0, 1)
+    }
+
+    /// Display label of the selected user account.
+    #[must_use]
+    pub const fn label(self) -> &'a str {
+        self.label
+    }
+
+    /// Zero-based index of the selected user account.
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self.index
+    }
+
+    /// Total number of registered user accounts.
+    #[must_use]
+    pub const fn total(self) -> usize {
+        self.total
+    }
+}
+
 /// Immutable per-frame snapshot of the Sign-In / Realm Gate (strictly 5 cohesive fields).
 ///
 /// Raw password bytes never enter this scene; only `masked_len` is exposed for bullet rendering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RealmGateScene<'a> {
-    user_label: &'a str,
+    user: GateUserHeader<'a>,
     masked_len: usize,
     status: RealmGateStatus,
     chrome: GateChrome,
@@ -409,7 +466,7 @@ impl<'a> RealmGateScene<'a> {
         theme: DesktopTheme,
     ) -> Self {
         Self {
-            user_label,
+            user: GateUserHeader::single(user_label),
             masked_len,
             status,
             chrome,
@@ -434,10 +491,23 @@ impl<'a> RealmGateScene<'a> {
         )
     }
 
+    /// Returns a copy carrying multi-user position metadata (`index` out of `total`).
+    #[must_use]
+    pub const fn with_user_position(mut self, index: usize, total: usize) -> Self {
+        self.user = GateUserHeader::new(self.user.label(), index, total);
+        self
+    }
+
     /// Display label of the target user account (e.g. `"MARIO"`).
     #[must_use]
     pub const fn user_label(&self) -> &'a str {
-        self.user_label
+        self.user.label()
+    }
+
+    /// Full user header descriptor (label + multi-user selection index/total).
+    #[must_use]
+    pub const fn user_header(&self) -> GateUserHeader<'a> {
+        self.user
     }
 
     /// Number of entered password characters rendered as masked bullets.
@@ -476,6 +546,10 @@ pub enum RealmGateCommand {
     Submit,
     /// Zeroize and clear the buffered password.
     Clear,
+    /// Select the previous registered user account (when multiple accounts exist).
+    PrevUser,
+    /// Select the next registered user account (when multiple accounts exist).
+    NextUser,
     /// Advance keyboard focus across `Passphrase -> SignIn -> PowerTrigger`.
     CycleFocus,
     /// Toggle between the Sign-In card and the top-left `⏻ POWER` corner (`Alt+A` / `Alt+D`).
@@ -586,6 +660,12 @@ impl<C: GateControls> GateControls for GatePassphraseControls<C> {
         }
         if stroke.is_plain_code(KeyCode::Escape) {
             return Some(RealmGateCommand::Clear);
+        }
+        if stroke.is_plain_code(KeyCode::ArrowUp) || stroke.is_plain_code(KeyCode::ArrowLeft) {
+            return Some(RealmGateCommand::PrevUser);
+        }
+        if stroke.is_plain_code(KeyCode::ArrowDown) || stroke.is_plain_code(KeyCode::ArrowRight) {
+            return Some(RealmGateCommand::NextUser);
         }
         self.origin.command(focus, event)
     }
@@ -729,6 +809,8 @@ impl<C: GateControls> GateControls for GatePointerControls<C> {
             Some(RealmGateCommand::Submit)
         } else if self.geometry.input_rect().contains(x, y) {
             Some(RealmGateCommand::FocusPassphrase)
+        } else if self.geometry.user_rect().contains(x, y) {
+            Some(RealmGateCommand::NextUser)
         } else if self.geometry.power_trigger().contains(x, y) {
             Some(RealmGateCommand::OpenPowerMenu)
         } else {

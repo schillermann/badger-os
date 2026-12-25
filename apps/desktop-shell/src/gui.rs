@@ -437,6 +437,7 @@ fn render_state_json(shell: &DesktopShell<FakeWebSearch>) -> String {
             TaskKind::Note => "Note",
             TaskKind::Library => "Library",
             TaskKind::Settings => "Settings",
+            TaskKind::OperatorConsole => "OperatorConsole",
             TaskKind::WebResults => "WebResults",
             TaskKind::BackgroundJob => "BackgroundJob",
         };

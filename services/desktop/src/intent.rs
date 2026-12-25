@@ -117,6 +117,7 @@ impl IntentTaskKind {
             IntentKind::CalculatorOpen => TaskKind::Calculator,
             IntentKind::SystemSettings => TaskKind::Settings,
             IntentKind::ContentLibrary => TaskKind::Library,
+            IntentKind::OperatorConsole => TaskKind::OperatorConsole,
             IntentKind::WebSearch => TaskKind::WebResults,
         }
     }
@@ -359,7 +360,10 @@ impl<'a> ProposalExecution<'a> {
             }
             ResolvedAction::BuiltIn(kind) => {
                 let task_kind = IntentTaskKind::new(kind).as_task_kind();
-                if matches!(task_kind, TaskKind::Library | TaskKind::Settings) {
+                if matches!(
+                    task_kind,
+                    TaskKind::Library | TaskKind::Settings | TaskKind::OperatorConsole
+                ) {
                     let existing = workspace
                         .tasks()
                         .find(|task| task.kind() == task_kind)

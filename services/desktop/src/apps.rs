@@ -32,6 +32,7 @@ use crate::library::{
     ContentLibraryUi, ContentOpenRequest, LibraryAction, LibraryBrowser, LibraryNotice,
     LibraryUiStrings,
 };
+use crate::operator::{OperatorConsoleApp, OperatorNotice, OperatorRequest, OperatorUserList};
 use crate::settings::{AccessibilitySettingsUi, HostUiStrings, SharedSettings};
 
 /// Deterministic `badger-store` catalog root ID for user notes persisted across reboots.
@@ -47,20 +48,37 @@ type RawArchive<'a> = VersionedNoteArchive<
 
 /// Single named envelope encapsulating the ADR-002 versioned + guarded note archive (`R15`).
 pub struct DesktopNoteArchive<'a> {
+    store: &'a RefCell<dyn ObjectStore + 'a>,
     inner: GuardedNoteArchive<RawArchive<'a>, RingDocumentLog<16>>,
 }
 
 impl<'a> DesktopNoteArchive<'a> {
-    fn open(store: &'a RefCell<dyn ObjectStore + 'a>) -> Result<Self, DocumentStoreFault> {
+    #[inline(never)]
+    fn build_inner(
+        store: &'a RefCell<dyn ObjectStore + 'a>,
+    ) -> Result<GuardedNoteArchive<RawArchive<'a>, RingDocumentLog<16>>, DocumentStoreFault> {
         let raw_versions =
             StoreVersionedObjects::open(SharedObjectStore::new(store), NOTE_VERSION_ROOT)
                 .map_err(DocumentStoreFault::Version)?;
         let versions = RetainedVersionStore::new(raw_versions, DEFAULT_NOTE_AUTOSAVE_RETENTION);
         let index = StoreContentIndex::new(SharedObjectStore::new(store), NOTE_CATALOG_ROOT);
         let versioned = VersionedNoteArchive::open(versions, index)?;
-        Ok(Self {
-            inner: GuardedNoteArchive::new(versioned, 1024, RingDocumentLog::empty()),
-        })
+        Ok(GuardedNoteArchive::new(
+            versioned,
+            1024,
+            RingDocumentLog::empty(),
+        ))
+    }
+
+    fn open(store: &'a RefCell<dyn ObjectStore + 'a>) -> Result<Self, DocumentStoreFault> {
+        let inner = Self::build_inner(store)?;
+        Ok(Self { store, inner })
+    }
+
+    #[inline(never)]
+    fn reload(&mut self) -> Result<(), DocumentStoreFault> {
+        self.inner = Self::build_inner(self.store)?;
+        Ok(())
     }
 }
 
@@ -301,6 +319,7 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<'_, MAX_SLOTS> {
                     true
                 }
                 AppInput::Escape
+                | AppInput::Tab
                 | AppInput::Home
                 | AppInput::End
                 | AppInput::ArrowUp
@@ -314,6 +333,7 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<'_, MAX_SLOTS> {
                     AppInput::Backspace => TextKey::Backspace,
                     AppInput::Delete => TextKey::Delete,
                     AppInput::Enter => TextKey::Enter,
+                    AppInput::Tab => return false,
                     AppInput::Escape => TextKey::Escape,
                     AppInput::Home => TextKey::Home,
                     AppInput::End => TextKey::End,
@@ -560,6 +580,10 @@ impl<'a> ChromedNoteHost<'a> {
         persisted.clear_bindings();
         persisted.inner_mut().reset();
     }
+
+    fn reload_archive(&mut self) -> Result<(), DocumentStoreFault> {
+        self.inner.inner_mut().archive_mut().reload()
+    }
 }
 
 impl AppHost for ChromedNoteHost<'_> {
@@ -691,11 +715,13 @@ impl<'a> MountedDesktop<'a> {
 }
 
 /// Encapsulated desktop app-host facade hiding persistence and UI verification behind domain
-/// operations while always enforcing [`VerifiedAppHost`] on every published [`UiTree`].
+/// operations while always enforcing [`VerifiedAppHost`] on every published [`UiTree`] (strictly
+/// 5 cohesive attributes).
 pub struct HostedApps<'a> {
     host: &'a mut AutoSavedHost<'a>,
     settings: &'a SharedSettings,
     library: LibraryBrowser,
+    operator: OperatorConsoleApp,
     body_search: StoreBodySearch<'a>,
 }
 
@@ -704,12 +730,14 @@ impl<'a> HostedApps<'a> {
         host: &'a mut AutoSavedHost<'a>,
         settings: &'a SharedSettings,
         library: LibraryBrowser,
+        operator: OperatorConsoleApp,
         body_search: StoreBodySearch<'a>,
     ) -> Self {
         Self {
             host,
             settings,
             library,
+            operator,
             body_search,
         }
     }
@@ -719,7 +747,13 @@ impl<'a> HostedApps<'a> {
         settings: &'a SharedSettings,
         body_search: StoreBodySearch<'a>,
     ) -> Self {
-        Self::new(host, settings, LibraryBrowser::empty(), body_search)
+        Self::new(
+            host,
+            settings,
+            LibraryBrowser::empty(),
+            OperatorConsoleApp::empty(),
+            body_search,
+        )
     }
 
     pub(crate) fn body_search(&self) -> &dyn ContentBodySearch {
@@ -769,8 +803,43 @@ impl<'a> HostedApps<'a> {
 
     pub(crate) fn reset_session(&mut self) {
         self.library = LibraryBrowser::empty();
+        self.operator.reset();
         self.host.clear_pending();
         self.host.inner_mut().reset_notes();
+    }
+
+    pub(crate) fn reload_archive(&mut self) -> Result<(), DocumentStoreFault> {
+        self.host.inner_mut().reload_archive()
+    }
+
+    /// Explicitly resets the in-RAM note catalog & version cache while the encrypted realm is
+    /// locked so zero metadata from the logged-out user remains in memory.
+    pub(crate) fn clear_cached_archive(&mut self) {
+        let _ = self.host.inner_mut().reload_archive();
+    }
+
+    pub(crate) const fn is_operator_open(&self) -> bool {
+        self.operator.is_open()
+    }
+
+    pub(crate) fn sync_operator_users(&mut self, users: OperatorUserList) {
+        self.operator.sync_users(users);
+    }
+
+    pub(crate) fn take_pending_operator_request(&mut self) -> Option<OperatorRequest> {
+        self.operator.take_pending()
+    }
+
+    pub(crate) fn apply_operator_unlock(&mut self, res: Result<(), badger_privacy::AuthFault>) {
+        self.operator.apply_unlock_result(res);
+    }
+
+    pub(crate) fn apply_operator_notice(&mut self, notice: OperatorNotice, return_to_list: bool) {
+        self.operator.apply_operation_notice(notice, return_to_list);
+    }
+
+    pub(crate) fn lock_operator_ui(&mut self) {
+        self.operator.lock_ui();
     }
 
     /// Snapshot of the persisted ADR-002 [`ContentCatalog`].
@@ -907,6 +976,10 @@ impl AppHost for HostedApps<'_> {
             self.library.attach(task_id);
             return;
         }
+        if kind == TaskKind::OperatorConsole {
+            self.operator.attach(task_id);
+            return;
+        }
         self.host.spawn(task_id, kind, seed);
     }
 
@@ -915,10 +988,17 @@ impl AppHost for HostedApps<'_> {
             self.library.detach(task_id);
             return;
         }
+        if self.operator.owns(task_id) {
+            self.operator.detach(task_id);
+            return;
+        }
         self.host.despawn(task_id);
     }
 
     fn deliver(&mut self, task_id: TaskId, input: AppInput) -> bool {
+        if self.operator.owns(task_id) {
+            return self.operator.handle_input(input);
+        }
         if self.library.owns(task_id) {
             let action = self
                 .library
@@ -952,6 +1032,9 @@ impl AppHost for HostedApps<'_> {
     }
 
     fn ui_tree(&self, task_id: TaskId) -> Option<Result<UiTree, UiFault>> {
+        if self.operator.owns(task_id) {
+            return Some(Self::verify_tree(self.operator.ui_tree(self.language())));
+        }
         if self.library.owns(task_id) {
             let mut source = ContentLibraryUi::new(self.catalog(), &self.library, self.language());
             return Some(Self::verify_tree(source.ui_tree()));
@@ -960,6 +1043,9 @@ impl AppHost for HostedApps<'_> {
     }
 
     fn command_hints(&self, task_id: TaskId) -> &'static [KeyHint] {
+        if self.operator.owns(task_id) {
+            return self.operator.shortcut_sheet(self.language()).entries();
+        }
         if self.library.owns(task_id) {
             return LibraryUiStrings::for_language(self.language())
                 .sheet
@@ -969,6 +1055,9 @@ impl AppHost for HostedApps<'_> {
     }
 
     fn shortcut_sheet(&self, task_id: TaskId) -> Option<ShortcutSheet> {
+        if self.operator.owns(task_id) {
+            return Some(self.operator.shortcut_sheet(self.language()));
+        }
         if self.library.owns(task_id) {
             return Some(LibraryUiStrings::for_language(self.language()).sheet);
         }
@@ -976,7 +1065,7 @@ impl AppHost for HostedApps<'_> {
     }
 
     fn commands(&self, task_id: TaskId) -> &'static [AppCommandSpec] {
-        if self.library.owns(task_id) {
+        if self.operator.owns(task_id) || self.library.owns(task_id) {
             return &[];
         }
         self.host.commands(task_id)
@@ -987,7 +1076,7 @@ impl AppHost for HostedApps<'_> {
     }
 
     fn auto_save(&mut self, task_id: TaskId, now_ms: u64) -> bool {
-        if self.library.owns(task_id) {
+        if self.operator.owns(task_id) || self.library.owns(task_id) {
             return false;
         }
         self.host.auto_save(task_id, now_ms)

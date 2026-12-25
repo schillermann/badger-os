@@ -1,7 +1,9 @@
-//! Trusted-Path [`RealmGate`], [`DesktopAuthority`] envelope (`R15`), and [`GatedDesktop`]
-//! lifecycle state machine (`Active` ↔ `Locked`).
+//! Trusted-Path multi-user [`RealmGate`], [`DesktopAuthority`] envelope (`R15`), and encrypted
+//! [`GatedDesktop`] lifecycle state machine (`Active` ↔ `Locked`).
 
-use badger_abi::{CapSlot, ChannelHandle, LanguageTag};
+use core::cell::RefCell;
+
+use badger_abi::{ChannelHandle, LanguageTag};
 use badger_compositor::{
     Framebuffer, GateChrome, GateControls, GateFocus, GateGeometry, GateKeyControls,
     GatePointerControls, GatePowerMenuControls, GatePowerMenuState, GatePowerOption, InputEvent,
@@ -10,99 +12,56 @@ use badger_compositor::{
 };
 use badger_core::{MachinePower, PowerTransition};
 use badger_privacy::{
-    AuditedConsole, AuthFault, LockoutConsole, OperatorConsole, RingAuditLog, SecureAttentionKey,
-    SessionAuthority, UserId, UserSession,
+    AuditedConsole, AuthFault, LockoutConsole, OperatorConsole, PersistedUserRecord, RingAuditLog,
+    SecureAttentionKey, SessionAuthority, TrustedPathSeal, UserAdminCap, UserId, UserSession,
 };
-use badger_storage::{QuotaLimit, RealmId};
-use badger_workspace::RailMode;
+use badger_storage::{PersistentRealmVault, QuotaLimit, RealmId, RealmKey};
 
-use crate::apps::{HostedApps, MountedDesktop};
-use crate::focus::DesktopFocus;
+use crate::accounts::{
+    AccountEntry, AccountFault, AccountName, AccountRegistry, AccountVault, PassphraseBuffer,
+    DEFAULT_REALM_QUOTA, MAX_DESKTOP_ACCOUNTS,
+};
+use crate::apps::{HostedApps, MountedDesktop, NOTE_CATALOG_ROOT, NOTE_VERSION_ROOT};
+use crate::operator::{OperatorNotice, OperatorRequest, OperatorUserList};
 use crate::session::{DesktopOutcome, DesktopSession};
 use crate::settings::{KeyboardLayout, SharedSettings};
 use crate::ScreenSize;
 
-/// Encapsulated fixed-capacity passphrase buffer that zeroizes its memory on clear and [`Drop`].
-struct PassphraseBuffer {
-    bytes: [u8; 64],
-    len: usize,
+/// Immutable welcome note specification opened once right after First-Boot Setup (`R14`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WelcomeNote<'a> {
+    title: &'a str,
+    detail: &'a str,
+    body: &'a str,
 }
 
-impl PassphraseBuffer {
-    const fn empty() -> Self {
-        Self {
-            bytes: [0; 64],
-            len: 0,
-        }
-    }
-
-    const fn len(&self) -> usize {
-        self.len
-    }
-
-    fn as_bytes(&self) -> &[u8] {
-        &self.bytes[..self.len]
-    }
-
-    fn push_ascii(&mut self, ch: char) -> bool {
-        if ch.is_ascii() && !ch.is_ascii_control() && self.len < self.bytes.len() {
-            self.bytes[self.len] = ch as u8;
-            self.len += 1;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn pop(&mut self) -> bool {
-        if self.len > 0 {
-            self.len -= 1;
-            self.bytes[self.len] = 0;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn zeroize(&mut self) {
-        self.bytes.fill(0);
-        self.len = 0;
-    }
-}
-
-impl Drop for PassphraseBuffer {
-    fn drop(&mut self) {
-        self.zeroize();
-    }
-}
-
-/// Immutable descriptor binding a user account to its display label and session IPC channel.
-#[derive(Clone, Copy)]
-pub struct DesktopAccount {
-    user_id: UserId,
-    label: &'static str,
-    channel: ChannelHandle,
-}
-
-impl DesktopAccount {
+impl<'a> WelcomeNote<'a> {
     /// Code-free primary constructor.
     #[must_use]
-    pub const fn new(user_id: UserId, label: &'static str, channel: ChannelHandle) -> Self {
+    pub const fn new(title: &'a str, detail: &'a str, body: &'a str) -> Self {
         Self {
-            user_id,
-            label,
-            channel,
+            title,
+            detail,
+            body,
         }
     }
 
-    /// Default pre-provisioned interactive desktop user account (`MARIO`, user ID 2).
+    /// Note card title.
     #[must_use]
-    pub fn mario() -> Self {
-        Self::new(
-            UserId::new(2).expect("mario user id"),
-            "MARIO",
-            ChannelHandle::new(CapSlot::new(1)),
-        )
+    pub const fn title(self) -> &'a str {
+        self.title
+    }
+
+    /// Note card subtitle / detail.
+    #[must_use]
+    pub const fn detail(self) -> &'a str {
+        self.detail
+    }
+
+    /// Initial plain-text note body.
+    #[must_use]
+    pub const fn body(self) -> &'a str {
+        self.body
     }
 }
 
@@ -110,15 +69,67 @@ impl DesktopAccount {
 enum GateOutcome {
     Unchanged,
     Changed,
-    Unlocked(UserSession),
+    Unlocked {
+        session: UserSession,
+        realm_key: RealmKey,
+    },
     Power(PowerTransition),
 }
 
-/// Encapsulated Sign-In / Realm Gate state held while no user session is active: zero
-/// workspace, zero applications, and zero ambient capabilities exist in this state (strictly 5
-/// cohesive attributes).
+/// Multi-user account roster selected inside [`RealmGate`].
+#[derive(Clone, Copy)]
+struct GateAccountSelection {
+    registry: AccountRegistry,
+    selected: usize,
+}
+
+impl GateAccountSelection {
+    const fn new(registry: AccountRegistry) -> Self {
+        Self {
+            registry,
+            selected: 0,
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.registry.len()
+    }
+
+    const fn selected_index(&self) -> usize {
+        self.selected
+    }
+
+    fn selected_entry(&self) -> Option<AccountEntry> {
+        self.registry.get(self.selected).copied()
+    }
+
+    fn selected_label(&self) -> &str {
+        self.registry
+            .get(self.selected)
+            .map_or("USER", AccountEntry::label)
+    }
+
+    fn step(&mut self, forward: bool) -> bool {
+        let count = self.registry.len();
+        if count <= 1 {
+            return false;
+        }
+        self.selected = if forward {
+            (self.selected + 1) % count
+        } else if self.selected == 0 {
+            count - 1
+        } else {
+            self.selected - 1
+        };
+        true
+    }
+}
+
+/// Encapsulated Sign-In / Realm Gate state held while no user session is active: zero workspace,
+/// zero applications, zero unlocked realm keys, and zero ambient capabilities exist in this state
+/// (strictly 5 cohesive attributes).
 pub struct RealmGate {
-    account: DesktopAccount,
+    accounts: GateAccountSelection,
     passphrase: PassphraseBuffer,
     status: RealmGateStatus,
     chrome: GateChrome,
@@ -127,14 +138,14 @@ pub struct RealmGate {
 
 impl RealmGate {
     const fn from_parts(
-        account: DesktopAccount,
+        accounts: GateAccountSelection,
         passphrase: PassphraseBuffer,
         status: RealmGateStatus,
         chrome: GateChrome,
         visual: VisualPreferences,
     ) -> Self {
         Self {
-            account,
+            accounts,
             passphrase,
             status,
             chrome,
@@ -142,9 +153,9 @@ impl RealmGate {
         }
     }
 
-    const fn ready(account: DesktopAccount, visual: VisualPreferences) -> Self {
+    const fn for_registry(registry: AccountRegistry, visual: VisualPreferences) -> Self {
         Self::from_parts(
-            account,
+            GateAccountSelection::new(registry),
             PassphraseBuffer::empty(),
             RealmGateStatus::Ready,
             GateChrome::new(GateFocus::Passphrase, GatePowerMenuState::Closed),
@@ -156,7 +167,11 @@ impl RealmGate {
         self.status
     }
 
-    fn apply<A: DesktopAuth>(
+    fn selected_user_label(&self) -> &str {
+        self.accounts.selected_label()
+    }
+
+    fn apply<A: SessionAuth>(
         &mut self,
         event: InputEvent,
         authority: &mut A,
@@ -190,7 +205,7 @@ impl RealmGate {
                 }
             }
             RealmGateCommand::Clear => {
-                let had_input = self.passphrase.len() > 0;
+                let had_input = !self.passphrase.is_empty();
                 self.passphrase.zeroize();
                 let reset_status = self.status == RealmGateStatus::Rejected;
                 if reset_status {
@@ -202,6 +217,8 @@ impl RealmGate {
                     GateOutcome::Unchanged
                 }
             }
+            RealmGateCommand::PrevUser => self.switch_user(false),
+            RealmGateCommand::NextUser => self.switch_user(true),
             RealmGateCommand::CycleFocus => self.update_chrome(self.chrome.next_focus()),
             RealmGateCommand::ToggleRegion => self.update_chrome(self.chrome.toggle_region()),
             RealmGateCommand::FocusPassphrase => self.update_chrome(self.chrome.focus_passphrase()),
@@ -223,6 +240,18 @@ impl RealmGate {
         }
     }
 
+    fn switch_user(&mut self, forward: bool) -> GateOutcome {
+        if self.accounts.step(forward) {
+            self.passphrase.zeroize();
+            if self.status == RealmGateStatus::Rejected {
+                self.status = RealmGateStatus::Ready;
+            }
+            GateOutcome::Changed
+        } else {
+            GateOutcome::Unchanged
+        }
+    }
+
     fn update_chrome(&mut self, next: GateChrome) -> GateOutcome {
         let changed = next != self.chrome;
         self.chrome = next;
@@ -233,20 +262,31 @@ impl RealmGate {
         }
     }
 
-    fn submit<A: DesktopAuth>(&mut self, authority: &mut A) -> GateOutcome {
-        let outcome = authority.login(
-            self.account.user_id,
-            self.passphrase.as_bytes(),
-            self.account.channel,
-        );
+    fn submit<A: SessionAuth>(&mut self, authority: &mut A) -> GateOutcome {
+        let Some(entry) = self.accounts.selected_entry() else {
+            self.passphrase.zeroize();
+            self.status = RealmGateStatus::Rejected;
+            return GateOutcome::Changed;
+        };
+        let outcome = authority.login(entry.user(), self.passphrase.as_bytes(), entry.channel());
+        let realm_key = if outcome.is_ok() {
+            entry.derive_realm_key(self.passphrase.as_bytes()).ok()
+        } else {
+            None
+        };
         self.passphrase.zeroize();
-        match outcome {
-            Ok(session) => GateOutcome::Unlocked(session),
-            Err(AuthFault::AuthenticationLocked { .. }) => {
+        match (outcome, realm_key) {
+            (Ok(session), Some(realm_key)) => GateOutcome::Unlocked { session, realm_key },
+            (Ok(session), None) => {
+                let _ = authority.logout(session);
+                self.status = RealmGateStatus::Rejected;
+                GateOutcome::Changed
+            }
+            (Err(AuthFault::AuthenticationLocked { .. }), _) => {
                 self.status = RealmGateStatus::LockedOut;
                 GateOutcome::Changed
             }
-            Err(_) => {
+            (Err(_), _) => {
                 self.status = RealmGateStatus::Rejected;
                 GateOutcome::Changed
             }
@@ -265,12 +305,13 @@ impl RealmGate {
     #[inline(never)]
     fn render_into(&self, fb: &mut dyn Framebuffer) -> Option<Rect> {
         let scene = RealmGateScene::from_parts(
-            self.account.label,
+            self.accounts.selected_label(),
             self.passphrase.len(),
             self.status,
             self.chrome,
             self.visual.resolved_theme(),
-        );
+        )
+        .with_user_position(self.accounts.selected_index(), self.accounts.count());
         let mut surface = fb;
         RealmGateCompositor::new()
             .render(&scene, &mut surface)
@@ -278,9 +319,8 @@ impl RealmGate {
     }
 }
 
-/// Narrow 2-method authentication contract required by [`RealmGate`] and [`GatedDesktop`]
-/// (`R14`, `G4` — avoids forwarding 9 unused operator/admin methods from [`SessionAuthority`]).
-pub trait DesktopAuth {
+/// Narrow 2-method user session authentication contract required by [`RealmGate`] (`R14`).
+pub trait SessionAuth {
     /// Authenticates `user` with `passphrase`, returning a linear [`UserSession`] token.
     fn login(
         &mut self,
@@ -293,14 +333,70 @@ pub trait DesktopAuth {
     fn logout(&mut self, session: UserSession) -> Result<(), AuthFault>;
 }
 
+/// Narrow 4-method Trusted-Path Operator Console administration contract (`R14`).
+pub trait OperatorAuth {
+    /// Enters the Trusted-Path Operator Console using a linear hardware [`TrustedPathSeal`] and
+    /// the Device Owner's passphrase.
+    fn enter_operator_console(
+        &mut self,
+        seal: TrustedPathSeal,
+        owner_passphrase: &[u8],
+    ) -> Result<UserAdminCap, AuthFault>;
+
+    /// Exits the Operator Console, consuming the linear [`UserAdminCap`].
+    fn exit_operator_console(&mut self, admin: UserAdminCap) -> Result<(), AuthFault>;
+
+    /// Creates a new user account under `admin`, returning its salted [`PersistedUserRecord`].
+    fn create_user(
+        &mut self,
+        admin: &UserAdminCap,
+        user: UserId,
+        realm: RealmId,
+        passphrase: &[u8],
+        quota: QuotaLimit,
+    ) -> Result<PersistedUserRecord, AuthFault>;
+
+    /// Deletes non-owner account `user` under `admin`.
+    fn delete_user(&mut self, admin: &UserAdminCap, user: UserId) -> Result<(), AuthFault>;
+}
+
+/// Zero-method marker trait uniting [`SessionAuth`] and [`OperatorAuth`] for [`GatedDesktop`].
+pub trait DesktopAuth: SessionAuth + OperatorAuth {}
+
+impl<T: SessionAuth + OperatorAuth + ?Sized> DesktopAuth for T {}
+
 /// Named envelope encapsulating the composed Trusted-Path authentication stack
 /// (`LockoutConsole -> AuditedConsole -> OperatorConsole`) so generic decorator chains never leak
 /// into desktop signatures (`R15`).
 pub struct DesktopAuthority {
-    inner: LockoutConsole<AuditedConsole<OperatorConsole<2, 2>, RingAuditLog<8>>>,
+    inner: LockoutConsole<
+        AuditedConsole<
+            OperatorConsole<MAX_DESKTOP_ACCOUNTS, MAX_DESKTOP_ACCOUNTS>,
+            RingAuditLog<16>,
+        >,
+    >,
 }
 
-impl DesktopAuth for DesktopAuthority {
+impl DesktopAuthority {
+    /// Wraps a constructed [`OperatorConsole`] in the standard audit + brute-force lockout stack.
+    #[must_use]
+    pub fn from_operator_console(
+        op: OperatorConsole<MAX_DESKTOP_ACCOUNTS, MAX_DESKTOP_ACCOUNTS>,
+    ) -> Self {
+        Self {
+            inner: LockoutConsole::new(AuditedConsole::new(op, RingAuditLog::<16>::new()), 3),
+        }
+    }
+
+    /// Restores a live [`DesktopAuthority`] from a persisted [`AccountRegistry`].
+    pub fn from_registry(registry: &AccountRegistry) -> Result<Self, AuthFault> {
+        Ok(Self::from_operator_console(
+            registry.into_operator_console()?,
+        ))
+    }
+}
+
+impl SessionAuth for DesktopAuthority {
     fn login(
         &mut self,
         user: UserId,
@@ -315,57 +411,44 @@ impl DesktopAuth for DesktopAuthority {
     }
 }
 
-/// Pre-provisioned multi-user desktop [`DesktopAuthority`] (Owner + Mario) consuming itself
-/// into the encapsulated lockout + audit + operator console stack.
-pub struct ProvisionedAuthority {
-    authority_seed: u64,
-}
-
-impl ProvisionedAuthority {
-    /// Code-free primary constructor binding the deterministic authentication seed.
-    #[must_use]
-    pub const fn new(authority_seed: u64) -> Self {
-        Self { authority_seed }
+impl OperatorAuth for DesktopAuthority {
+    fn enter_operator_console(
+        &mut self,
+        seal: TrustedPathSeal,
+        owner_passphrase: &[u8],
+    ) -> Result<UserAdminCap, AuthFault> {
+        self.inner.enter_operator_console(seal, owner_passphrase)
     }
 
-    /// Consumes this descriptor and returns a provisioned [`DesktopAuthority`].
-    #[inline(never)]
-    #[must_use]
-    pub fn into_authority(self) -> DesktopAuthority {
-        let owner_user = UserId::new(1).expect("owner user id");
-        let owner_realm = RealmId::new(1).expect("owner realm id");
-        let mario_user = UserId::new(2).expect("mario user id");
-        let mario_realm = RealmId::new(2).expect("mario realm id");
-        let mut op = OperatorConsole::<2, 2>::bootstrap(
-            self.authority_seed,
-            owner_user,
-            owner_realm,
-            b"owner-pass",
-            QuotaLimit::new(16384, 32),
-        )
-        .expect("bootstrap operator console");
-        let mut sak = SecureAttentionKey::new(self.authority_seed);
-        let admin = op
-            .enter_operator_console(sak.press(), b"owner-pass")
-            .expect("enter operator console");
-        op.create_user(
-            &admin,
-            mario_user,
-            mario_realm,
-            b"password",
-            QuotaLimit::new(16384, 32),
-        )
-        .expect("create mario");
-        op.exit_operator_console(admin)
-            .expect("exit operator console");
-        DesktopAuthority {
-            inner: LockoutConsole::new(AuditedConsole::new(op, RingAuditLog::<8>::new()), 3),
-        }
+    fn exit_operator_console(&mut self, admin: UserAdminCap) -> Result<(), AuthFault> {
+        self.inner.exit_operator_console(admin)
+    }
+
+    fn create_user(
+        &mut self,
+        admin: &UserAdminCap,
+        user: UserId,
+        realm: RealmId,
+        passphrase: &[u8],
+        quota: QuotaLimit,
+    ) -> Result<PersistedUserRecord, AuthFault> {
+        self.inner
+            .create_user(admin, user, realm, passphrase, quota)?;
+        self.inner
+            .inner()
+            .inner()
+            .persisted_record(user)
+            .ok_or(AuthFault::UserNotFound(user))
+    }
+
+    fn delete_user(&mut self, admin: &UserAdminCap, user: UserId) -> Result<(), AuthFault> {
+        let _ = self.inner.delete_user(admin, user)?;
+        Ok(())
     }
 }
 
 /// Typestate lifecycle of the desktop runtime: either locked behind the Trusted-Path
-/// [`RealmGate`] (zero workspace, zero apps, zero session capability) or actively holding a
+/// [`RealmGate`] (zero workspace, zero apps, zero unlocked realm keys) or actively holding a
 /// linear [`UserSession`] paired with a [`DesktopSession`].
 #[allow(clippy::large_enum_variant)]
 enum SessionPhase<'a> {
@@ -376,33 +459,184 @@ enum SessionPhase<'a> {
     },
 }
 
-/// Cohesive desktop environment value object pairing the active account identity with the
-/// injected monotonic clock and shared accessibility/language settings.
-#[derive(Clone, Copy)]
+/// Cohesive Trusted-Path multi-user administration domain object linking persistent
+/// [`AccountRegistry`], encrypted [`PersistentRealmVault`], hardware [`SecureAttentionKey`], and
+/// linear [`UserAdminCap`].
+struct RealmSessionContext<'a> {
+    accounts: AccountRegistry,
+    vault: &'a RefCell<dyn PersistentRealmVault + 'a>,
+    sak: SecureAttentionKey,
+    admin_cap: Option<UserAdminCap>,
+}
+
+impl<'a> RealmSessionContext<'a> {
+    const fn from_parts(
+        accounts: AccountRegistry,
+        vault: &'a RefCell<dyn PersistentRealmVault + 'a>,
+        sak: SecureAttentionKey,
+        admin_cap: Option<UserAdminCap>,
+    ) -> Self {
+        Self {
+            accounts,
+            vault,
+            sak,
+            admin_cap,
+        }
+    }
+
+    fn new(accounts: AccountRegistry, vault: &'a RefCell<dyn PersistentRealmVault + 'a>) -> Self {
+        let sak = SecureAttentionKey::new(accounts.console_id());
+        Self::from_parts(accounts, vault, sak, None)
+    }
+
+    fn unlock_operator<A: OperatorAuth>(
+        &mut self,
+        authority: &mut A,
+        owner_passphrase: PassphraseBuffer,
+    ) -> Result<(), AuthFault> {
+        self.lock_operator(authority);
+        let seal = self.sak.press();
+        let res = authority.enter_operator_console(seal, owner_passphrase.as_bytes());
+        drop(owner_passphrase);
+        self.admin_cap = Some(res?);
+        Ok(())
+    }
+
+    fn lock_operator<A: OperatorAuth>(&mut self, authority: &mut A) {
+        if let Some(admin) = self.admin_cap.take() {
+            let _ = authority.exit_operator_console(admin);
+        }
+    }
+
+    fn create_user<A: OperatorAuth>(
+        &mut self,
+        authority: &mut A,
+        name: AccountName,
+        passphrase: PassphraseBuffer,
+    ) -> Result<OperatorNotice, ()> {
+        let Some(admin) = self.admin_cap.as_ref() else {
+            return Err(());
+        };
+        if self.accounts.contains_name(&name) {
+            return Ok(OperatorNotice::DuplicateName);
+        }
+        if self.accounts.len() >= MAX_DESKTOP_ACCOUNTS {
+            return Ok(OperatorNotice::TableFull);
+        }
+        let Some((user_id, realm_id)) = self.accounts.allocate_next_ids() else {
+            return Ok(OperatorNotice::TableFull);
+        };
+        let created = authority.create_user(
+            admin,
+            user_id,
+            realm_id,
+            passphrase.as_bytes(),
+            DEFAULT_REALM_QUOTA,
+        );
+        drop(passphrase);
+        let record = match created {
+            Ok(rec) => rec,
+            Err(AuthFault::UserTableFull) => return Ok(OperatorNotice::TableFull),
+            Err(_) => return Ok(OperatorNotice::StorageError),
+        };
+        let entry = AccountEntry::new(name, record);
+        let persisted = {
+            let mut vault = self.vault.borrow_mut();
+            vault
+                .create_realm(realm_id, DEFAULT_REALM_QUOTA)
+                .and_then(|()| {
+                    self.accounts
+                        .insert(entry)
+                        .map_err(|_| badger_storage::StorageFault::TableFull)
+                })
+                .and_then(|()| AccountVault::new(&mut *vault).save(&self.accounts))
+        };
+        if persisted.is_ok() {
+            Ok(OperatorNotice::UserCreated)
+        } else {
+            let _ = authority.delete_user(admin, user_id);
+            let _ = self.accounts.remove(user_id);
+            Ok(OperatorNotice::StorageError)
+        }
+    }
+
+    fn delete_user<A: OperatorAuth>(
+        &mut self,
+        authority: &mut A,
+        active_user: UserId,
+        target_user: UserId,
+    ) -> Result<OperatorNotice, ()> {
+        let Some(admin) = self.admin_cap.as_ref() else {
+            return Err(());
+        };
+        if self.accounts.is_owner(target_user) {
+            return Ok(OperatorNotice::CannotDeleteOwner);
+        }
+        if target_user == active_user {
+            return Ok(OperatorNotice::CannotDeleteActiveUser);
+        }
+        let Some(target_realm) = self
+            .accounts
+            .find_by_user(target_user)
+            .map(AccountEntry::realm)
+        else {
+            return Ok(OperatorNotice::None);
+        };
+        if let Err(err) = authority.delete_user(admin, target_user) {
+            return Ok(match err {
+                AuthFault::CannotDeleteOwner => OperatorNotice::CannotDeleteOwner,
+                _ => OperatorNotice::StorageError,
+            });
+        }
+        let persisted = match self.accounts.remove(target_user) {
+            Ok(_) => {
+                let mut vault = self.vault.borrow_mut();
+                let _ = vault.purge_realm(target_realm, &[NOTE_CATALOG_ROOT, NOTE_VERSION_ROOT]);
+                AccountVault::new(&mut *vault).save(&self.accounts)
+            }
+            Err(AccountFault::CannotDeleteOwner) => return Ok(OperatorNotice::CannotDeleteOwner),
+            Err(_) => Err(badger_storage::StorageFault::CorruptEnvelope),
+        };
+        Ok(if persisted.is_ok() {
+            OperatorNotice::UserDeleted
+        } else {
+            OperatorNotice::StorageError
+        })
+    }
+}
+
+/// Cohesive desktop environment pairing the unified encrypted realm context with the injected
+/// monotonic clock and shared accessibility/language settings (strictly 3 attributes).
 struct DesktopEnvironment<'a> {
-    account: DesktopAccount,
+    realm: RealmSessionContext<'a>,
     clock: &'a SharedClock,
     settings: &'a SharedSettings,
 }
 
 impl<'a> DesktopEnvironment<'a> {
-    const fn new(
-        account: DesktopAccount,
+    fn new(
+        accounts: AccountRegistry,
+        vault: &'a RefCell<dyn PersistentRealmVault + 'a>,
         clock: &'a SharedClock,
         settings: &'a SharedSettings,
     ) -> Self {
         Self {
-            account,
+            realm: RealmSessionContext::new(accounts, vault),
             clock,
             settings,
         }
     }
+
+    fn make_locked_gate(&self, visual: VisualPreferences) -> RealmGate {
+        RealmGate::for_registry(self.realm.accounts, visual)
+    }
 }
 
-/// Encapsulated desktop runtime gating [`DesktopSession`] behind [`SessionPhase`]
-/// (`Active` ↔ `RealmGate`), consuming linear [`UserSession`] tokens via [`SessionAuthority`],
-/// borrowing caller-owned [`HostedApps`] without stack copies, and delegating hardware power
-/// transitions to [`MachinePower`] (strictly 5 cohesive attributes).
+/// Unified encrypted multi-user desktop runtime gating [`DesktopSession`] behind [`SessionPhase`]
+/// (`Active` ↔ `RealmGate`), consuming linear [`UserSession`] tokens via [`DesktopAuth`],
+/// coordinating encrypted [`PersistentRealmVault`] unlock/lock/shred and Trusted-Path Operator
+/// Console user administration, borrowing caller-owned [`HostedApps`] without stack copies, and
+/// delegating hardware power transitions to [`MachinePower`] (strictly 5 cohesive attributes).
 pub struct GatedDesktop<'a, P, A = DesktopAuthority> {
     phase: SessionPhase<'a>,
     apps: HostedApps<'a>,
@@ -443,6 +677,30 @@ impl<'a, P, A> GatedDesktop<'a, P, A> {
         }
     }
 
+    /// Currently highlighted user label on the Login Screen, or `None` when unlocked.
+    #[must_use]
+    pub fn gate_user_label(&self) -> Option<&str> {
+        match &self.phase {
+            SessionPhase::Locked(gate) => Some(gate.selected_user_label()),
+            SessionPhase::Active { .. } => None,
+        }
+    }
+
+    /// Active signed-in [`UserId`], or `None` when locked behind [`RealmGate`].
+    #[must_use]
+    pub const fn active_user(&self) -> Option<UserId> {
+        match &self.phase {
+            SessionPhase::Active { user_session, .. } => Some(user_session.user()),
+            SessionPhase::Locked(_) => None,
+        }
+    }
+
+    /// Persistent multi-user [`AccountRegistry`].
+    #[must_use]
+    pub const fn accounts(&self) -> &AccountRegistry {
+        &self.env.realm.accounts
+    }
+
     /// Active [`DesktopSession`] when unlocked, or `None` when locked behind [`RealmGate`].
     #[must_use]
     pub const fn active_desktop(&self) -> Option<&DesktopSession<'a>> {
@@ -475,6 +733,14 @@ impl<'a, P, A> GatedDesktop<'a, P, A> {
     pub fn active_keyboard(&self) -> KeyboardLayout {
         self.env.settings.get().keyboard()
     }
+
+    fn sync_operator_users(&mut self, active: UserId) {
+        self.apps
+            .sync_operator_users(OperatorUserList::from_registry(
+                &self.env.realm.accounts,
+                Some(active),
+            ));
+    }
 }
 
 impl<'a, P: MachinePower, A: DesktopAuth> GatedDesktop<'a, P, A> {
@@ -495,59 +761,84 @@ impl<'a, P: MachinePower, A: DesktopAuth> GatedDesktop<'a, P, A> {
         }
     }
 
-    /// Secondary constructor authenticating `account` through `authority` into a fresh active
-    /// seeded desktop session backed by `mounted`.
+    /// Boots directly into the real multi-user Login Screen ([`SessionPhase::Locked`]) backed by
+    /// persistent encrypted [`PersistentRealmVault`] storage — zero auto-login and zero unlocked
+    /// realm keys.
     #[must_use]
-    pub fn bootstrap_active(
+    pub fn locked(
         mounted: MountedDesktop<'a>,
         power: P,
-        mut authority: A,
-        account: DesktopAccount,
-        passphrase: &[u8],
+        authority: A,
+        accounts: AccountRegistry,
+        vault: &'a RefCell<dyn PersistentRealmVault + 'a>,
     ) -> Self {
         let mut apps =
             HostedApps::declarative_default(mounted.host, mounted.settings, mounted.body_search);
         apps.reset_session();
-        let env = DesktopEnvironment::new(account, mounted.clock, mounted.settings);
-        let user_session = authority
-            .login(account.user_id, passphrase, account.channel)
-            .expect("initial desktop user login");
-        Self::from_parts(
+        let visual = mounted.settings.get().visual();
+        let env = DesktopEnvironment::new(accounts, vault, mounted.clock, mounted.settings);
+        let gate = env.make_locked_gate(visual);
+        Self::from_parts(SessionPhase::Locked(gate), apps, authority, power, env)
+    }
+
+    /// Enters the newly provisioned Device Owner session strictly after First-Boot Setup formats
+    /// persistent storage and unlocks the Owner's encrypted realm.
+    #[must_use]
+    pub fn unlocked_owner_welcome(
+        mounted: MountedDesktop<'a>,
+        power: P,
+        authority: A,
+        accounts: AccountRegistry,
+        vault: &'a RefCell<dyn PersistentRealmVault + 'a>,
+        owner_session: UserSession,
+        welcome: WelcomeNote<'_>,
+    ) -> Self {
+        let mut apps =
+            HostedApps::declarative_default(mounted.host, mounted.settings, mounted.body_search);
+        apps.reset_session();
+        let _ = apps.reload_archive();
+        let env = DesktopEnvironment::new(accounts, vault, mounted.clock, mounted.settings);
+        let desktop = DesktopSession::welcome_note(
+            env.settings,
+            &mut apps,
+            welcome.title(),
+            welcome.detail(),
+            welcome.body(),
+        );
+        let active = owner_session.user();
+        let mut gated = Self::from_parts(
             SessionPhase::Active {
-                user_session,
-                desktop: DesktopSession::seeded(env.settings),
+                user_session: owner_session,
+                desktop,
             },
             apps,
             authority,
             power,
             env,
-        )
+        );
+        gated.sync_operator_users(active);
+        gated
     }
 
-    /// Secondary constructor authenticating `account` through `authority` into a clean live
-    /// desktop session opening an interactive welcome Note card.
+    /// Enters an unlocked session with seeded sample workspace tasks (for deterministic compositor
+    /// layout & navigation verification).
     #[must_use]
-    #[allow(clippy::too_many_arguments)]
-    pub fn bootstrap_welcome(
+    pub fn unlocked_seeded(
         mounted: MountedDesktop<'a>,
         power: P,
-        mut authority: A,
-        account: DesktopAccount,
-        passphrase: &[u8],
-        title: &str,
-        detail: &str,
-        seed_text: &str,
+        authority: A,
+        accounts: AccountRegistry,
+        vault: &'a RefCell<dyn PersistentRealmVault + 'a>,
+        user_session: UserSession,
     ) -> Self {
         let mut apps =
             HostedApps::declarative_default(mounted.host, mounted.settings, mounted.body_search);
         apps.reset_session();
-        let env = DesktopEnvironment::new(account, mounted.clock, mounted.settings);
-        let user_session = authority
-            .login(account.user_id, passphrase, account.channel)
-            .expect("initial desktop user login");
-        let desktop =
-            DesktopSession::welcome_note(env.settings, &mut apps, title, detail, seed_text);
-        Self::from_parts(
+        let _ = apps.reload_archive();
+        let env = DesktopEnvironment::new(accounts, vault, mounted.clock, mounted.settings);
+        let desktop = DesktopSession::seeded(env.settings);
+        let active = user_session.user();
+        let mut gated = Self::from_parts(
             SessionPhase::Active {
                 user_session,
                 desktop,
@@ -556,7 +847,64 @@ impl<'a, P: MachinePower, A: DesktopAuth> GatedDesktop<'a, P, A> {
             authority,
             power,
             env,
-        )
+        );
+        gated.sync_operator_users(active);
+        gated
+    }
+
+    fn process_operator_requests(&mut self, active_user: UserId) {
+        if !self.apps.is_operator_open() {
+            self.env.realm.lock_operator(&mut self.authority);
+            return;
+        }
+        let Some(request) = self.apps.take_pending_operator_request() else {
+            return;
+        };
+        match request {
+            OperatorRequest::Unlock(owner_passphrase) => {
+                let res = self
+                    .env
+                    .realm
+                    .unlock_operator(&mut self.authority, owner_passphrase);
+                if res.is_ok() {
+                    self.sync_operator_users(active_user);
+                }
+                self.apps.apply_operator_unlock(res);
+            }
+            OperatorRequest::Lock => {
+                self.env.realm.lock_operator(&mut self.authority);
+                self.apps.lock_operator_ui();
+            }
+            OperatorRequest::CreateUser { name, passphrase } => {
+                match self
+                    .env
+                    .realm
+                    .create_user(&mut self.authority, name, passphrase)
+                {
+                    Ok(notice) => {
+                        let created = notice == OperatorNotice::UserCreated;
+                        if created {
+                            self.sync_operator_users(active_user);
+                        }
+                        self.apps.apply_operator_notice(notice, created);
+                    }
+                    Err(()) => self.apps.lock_operator_ui(),
+                }
+            }
+            OperatorRequest::DeleteUser(target_user) => {
+                match self
+                    .env
+                    .realm
+                    .delete_user(&mut self.authority, active_user, target_user)
+                {
+                    Ok(notice) => {
+                        self.sync_operator_users(active_user);
+                        self.apps.apply_operator_notice(notice, false);
+                    }
+                    Err(()) => self.apps.lock_operator_ui(),
+                }
+            }
+        }
     }
 
     /// Processes one semantic [`InputEvent`] against either the locked [`RealmGate`] or the active
@@ -570,33 +918,58 @@ impl<'a, P: MachinePower, A: DesktopAuth> GatedDesktop<'a, P, A> {
                     let _ = self.power.transition(transition);
                     true
                 }
-                GateOutcome::Unlocked(user_session) => {
+                GateOutcome::Unlocked {
+                    session: user_session,
+                    realm_key,
+                } => {
                     self.apps.reset_session();
-                    let mut desktop =
-                        DesktopSession::seeded_with_focus(DesktopFocus::App, self.env.settings);
-                    desktop.workspace.set_rail_mode(RailMode::Hidden);
+                    let unlock_ok = self
+                        .env
+                        .realm
+                        .vault
+                        .borrow_mut()
+                        .unlock_realm(user_session.realm(), realm_key)
+                        .is_ok();
+                    if !unlock_ok {
+                        let _ = self.authority.logout(user_session);
+                        return true;
+                    }
+                    let _ = self.apps.reload_archive();
+                    let active = user_session.user();
                     self.phase = SessionPhase::Active {
                         user_session,
-                        desktop,
+                        desktop: DesktopSession::clean(self.env.settings),
                     };
+                    self.sync_operator_users(active);
                     true
                 }
             },
-            SessionPhase::Active { desktop, .. } => {
+            SessionPhase::Active {
+                user_session,
+                desktop,
+            } => {
+                let active_user = user_session.user();
                 match desktop.apply(event, screen, &mut self.apps) {
                     DesktopOutcome::Unchanged => false,
-                    DesktopOutcome::Changed => true,
+                    DesktopOutcome::Changed => {
+                        self.process_operator_requests(active_user);
+                        true
+                    }
                     DesktopOutcome::Power(transition) => {
+                        self.env.realm.lock_operator(&mut self.authority);
+                        self.env.realm.vault.borrow_mut().lock_active_realm();
                         let _ = self.power.transition(transition);
                         true
                     }
                     DesktopOutcome::LogOut => {
+                        self.env.realm.lock_operator(&mut self.authority);
                         let visual = self.env.settings.get().visual();
                         self.apps.reset_session();
-                        let previous = core::mem::replace(
-                            &mut self.phase,
-                            SessionPhase::Locked(RealmGate::ready(self.env.account, visual)),
-                        );
+                        self.env.realm.vault.borrow_mut().lock_active_realm();
+                        self.apps.clear_cached_archive();
+                        let next_gate = self.env.make_locked_gate(visual);
+                        let previous =
+                            core::mem::replace(&mut self.phase, SessionPhase::Locked(next_gate));
                         if let SessionPhase::Active {
                             user_session,
                             desktop: _,

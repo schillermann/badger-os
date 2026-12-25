@@ -10,28 +10,38 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod accounts;
 pub mod apps;
 pub mod focus;
 pub mod gate;
 pub mod intent;
 pub mod library;
+pub mod operator;
 pub mod session;
 pub mod settings;
+pub mod setup;
 #[cfg(test)]
 mod tests;
 
 use badger_compositor::Rect;
 
+pub use accounts::{
+    AccountEntry, AccountFault, AccountName, AccountRegistry, AccountVault,
+    ACCOUNTS_MAX_WIRE_BYTES, DEFAULT_REALM_QUOTA, DEVICE_ACCOUNTS_ROOT, MAX_ACCOUNT_NAME_LEN,
+    MAX_DESKTOP_ACCOUNTS, REALM_KDF_ROUNDS,
+};
 pub use apps::{
     AppSlot, AutoSavedHost, ChromedNoteHost, DesktopHostSlot, DesktopNoteArchive,
     DesktopStorageSlots, HostedApps, LocalAppHost, MountedDesktop, StoreBodySearch,
     NOTE_CATALOG_ROOT, NOTE_VERSION_ROOT,
 };
 pub use gate::{
-    DesktopAccount, DesktopAuth, DesktopAuthority, GatedDesktop, ProvisionedAuthority, RealmGate,
+    DesktopAuth, DesktopAuthority, GatedDesktop, OperatorAuth, RealmGate, SessionAuth, WelcomeNote,
 };
+pub use operator::OperatorNotice;
 pub use session::{DesktopOutcome, DesktopSession};
 pub use settings::{KeyboardLayout, SettingsItem, SettingsState, SharedSettings};
+pub use setup::{FirstBootCredentials, FirstBootGate, FirstBootOutcome};
 
 /// Immutable hardware-blind display dimensions in pixels (`width × height`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

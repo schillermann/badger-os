@@ -673,10 +673,12 @@ fn linux_sim_x86_double_buffered_intent_typing_eliminates_frontbuffer_flicker() 
     };
     use badger_core::FakeMachinePower;
     use badger_desktop::{
-        DesktopAccount, DesktopHostSlot, DesktopStorageSlots, GatedDesktop, MountedDesktop,
-        ProvisionedAuthority, ScreenSize,
+        AccountName, AccountVault, DesktopHostSlot, DesktopStorageSlots, GatedDesktop,
+        MountedDesktop, ScreenSize, WelcomeNote,
     };
-    use badger_storage::ObjectStore;
+    use badger_storage::{
+        ChaCha20Poly1305, EncryptedRealmVault, ObjectStore, PersistentRealmVault,
+    };
     use badger_store::{BlockDevice as StoreBlockDevice, FakeRamDisk, LogStore};
     use badger_x86_64::{
         DoubleBufferedFramebuffer, GopFramebuffer, GopPixelFormat, GopSnapshotHash, UefiFramebuffer,
@@ -738,25 +740,37 @@ fn linux_sim_x86_double_buffered_intent_typing_eliminates_frontbuffer_flicker() 
     let fb_info =
         UefiFramebuffer::with_format(0xD000_0000, width, height, width, GopPixelFormat::Bgrx8888);
 
-    let mut ram_disk = FakeRamDisk::<64>::new();
+    let mut ram_disk = FakeRamDisk::<128>::new();
     let disk_ref: &mut dyn StoreBlockDevice = &mut ram_disk;
-    let store = LogStore::<&mut dyn StoreBlockDevice, 64, 32, 4, 8>::format(disk_ref, 6)
+    let store = LogStore::<&mut dyn StoreBlockDevice, 128, 32, 32, 8>::format(disk_ref, 6)
         .expect("format ram store");
-    let store_cell = RefCell::new(store);
-    let store_ref: &RefCell<dyn ObjectStore> = &store_cell;
+    let vault_cell = RefCell::new(EncryptedRealmVault::<_, _, 8, 8, 4, 8, 1024, 1536>::open(
+        store,
+        ChaCha20Poly1305::new(),
+        0x1015_0001,
+    ));
+    let owner_name = AccountName::parse("Owner").expect("owner name");
+    let (accounts, authority, session) = AccountVault::new(&mut *vault_cell.borrow_mut())
+        .provision(0x1015_0001, owner_name, b"password")
+        .expect("provision owner");
+    let store_ref: &RefCell<dyn ObjectStore> = &vault_cell;
+    let vault_ref: &RefCell<dyn PersistentRealmVault> = &vault_cell;
     let mut storage_slots = DesktopStorageSlots::new();
     let mut host_slot = DesktopHostSlot::new();
     let mounted = MountedDesktop::mount(store_ref, &mut storage_slots, &mut host_slot)
         .expect("mount desktop");
-    let mut gated = GatedDesktop::bootstrap_welcome(
+    let mut gated = GatedDesktop::unlocked_owner_welcome(
         mounted,
         FakeMachinePower::new(),
-        ProvisionedAuthority::new(0x1015_0001).into_authority(),
-        DesktopAccount::mario(),
-        b"password",
-        "Welcome to Badger OS",
-        "Asus Eee PC 1015PX",
-        "# Badger OS (x86_64)\nNative desktop",
+        authority,
+        accounts,
+        vault_ref,
+        session,
+        WelcomeNote::new(
+            "Welcome to Badger OS",
+            "Asus Eee PC 1015PX",
+            "# Badger OS (x86_64)\nNative desktop",
+        ),
     );
 
     let mut vram = vec![0u32; total_pixels as usize];
@@ -1475,32 +1489,41 @@ fn eeepc_1015px_ps2_alt_space_intent_typing_over_shared_badger_desktop() {
     use badger_compositor::{NavFocus, SearchVisibility, ThemeMode};
     use badger_core::FakeMachinePower;
     use badger_desktop::{
-        DesktopAccount, DesktopHostSlot, DesktopStorageSlots, GatedDesktop, MountedDesktop,
-        ProvisionedAuthority, ScreenSize,
+        AccountName, AccountVault, DesktopHostSlot, DesktopStorageSlots, GatedDesktop,
+        MountedDesktop, ScreenSize, WelcomeNote,
     };
     use badger_ps2::Ps2Keyboard;
-    use badger_storage::ObjectStore;
+    use badger_storage::{
+        ChaCha20Poly1305, EncryptedRealmVault, ObjectStore, PersistentRealmVault,
+    };
     use badger_store::{BlockDevice as StoreBlockDevice, FakeRamDisk, LogStore};
 
-    let mut disk = FakeRamDisk::<64>::new();
+    let mut disk = FakeRamDisk::<128>::new();
     let dyn_disk: &mut dyn StoreBlockDevice = &mut disk;
-    let store = RefCell::new(
-        LogStore::<&mut dyn StoreBlockDevice, 64, 32, 4, 8>::format(dyn_disk, 6).unwrap(),
-    );
-    let dyn_store: &RefCell<dyn ObjectStore + '_> = &store;
+    let store = LogStore::<&mut dyn StoreBlockDevice, 128, 32, 32, 8>::format(dyn_disk, 6).unwrap();
+    let vault_cell = RefCell::new(EncryptedRealmVault::<_, _, 8, 8, 4, 8, 1024, 1536>::open(
+        store,
+        ChaCha20Poly1305::new(),
+        0x1015_00FF,
+    ));
+    let owner_name = AccountName::parse("Owner").unwrap();
+    let (accounts, authority, session) = AccountVault::new(&mut *vault_cell.borrow_mut())
+        .provision(0x1015_00FF, owner_name, b"password")
+        .unwrap();
+    let dyn_store: &RefCell<dyn ObjectStore + '_> = &vault_cell;
+    let dyn_vault: &RefCell<dyn PersistentRealmVault + '_> = &vault_cell;
     let mut storage = DesktopStorageSlots::new();
     let mut host_slot = DesktopHostSlot::new();
     let mounted = MountedDesktop::mount(dyn_store, &mut storage, &mut host_slot).unwrap();
 
-    let mut gated = GatedDesktop::bootstrap_welcome(
+    let mut gated = GatedDesktop::unlocked_owner_welcome(
         mounted,
         FakeMachinePower::new(),
-        ProvisionedAuthority::new(0x1015_00FF).into_authority(),
-        DesktopAccount::mario(),
-        b"password",
-        "Welcome to Badger OS",
-        "Asus Eee PC 1015PX",
-        "Hello",
+        authority,
+        accounts,
+        dyn_vault,
+        session,
+        WelcomeNote::new("Welcome to Badger OS", "Asus Eee PC 1015PX", "Hello"),
     );
 
     let screen = ScreenSize::new(1024, 600);
@@ -1632,4 +1655,175 @@ fn eeepc_1015px_usb_limine_module_installs_and_updates_gpt_ab_without_touching_b
         &read_buf[..n],
         b"Eee PC 1015PX user note survives USB A/B OS update!"
     );
+}
+
+#[test]
+fn eeepc_1015px_partition4_first_boot_setup_encrypted_realms_and_operator_console() {
+    use core::cell::RefCell;
+
+    use badger_ahci::PartitionedBlockDevice;
+    use badger_compositor::{InputEvent, KeyCode, VisualPreferences};
+    use badger_core::FakeMachinePower;
+    use badger_desktop::{
+        AccountVault, DesktopHostSlot, DesktopStorageSlots, FirstBootGate, FirstBootOutcome,
+        GatedDesktop, MountedDesktop, ScreenSize, WelcomeNote,
+    };
+    use badger_storage::{
+        ChaCha20Poly1305, EncryptedRealmVault, ObjectStore, PersistentRealmVault,
+    };
+    use badger_store::{
+        BlockDevice as StoreBlockDevice, BlockId, FakeRamDisk, LogStore, SuperblockPair, BLOCK_SIZE,
+    };
+    use badger_x86_64::{
+        BootSlot, DiskUpdater, GptDiskLayout, GptTableCodec, NullUpdateProgress, OsVersion,
+        UpdatePackage, UpdatePackageEncoder, MBR_BOOTCODE_BYTES,
+    };
+
+    const SCREEN: ScreenSize = ScreenSize::new(1024, 600);
+    type PartStore<'a> = LogStore<PartitionedBlockDevice<&'a mut FakeRamDisk<320>>, 256, 32, 32, 8>;
+    type PartVault<'a> =
+        EncryptedRealmVault<PartStore<'a>, ChaCha20Poly1305, 8, 8, 4, 8, 1024, 1536>;
+
+    // 1. Fresh GPT A/B disk with Partition 1 (BIOS), Partition 2 (Slot A), Partition 3 (Slot B),
+    //    and an empty Partition 4 (`badger-store`).
+    let layout = GptDiskLayout::compact(320, 4, 8).unwrap();
+    let mut disk = FakeRamDisk::<320>::new();
+    let mbr = [0x90u8; MBR_BOOTCODE_BYTES];
+    let stage2 = [0x5Au8; 1024];
+    let slot_img = [0xA1u8; 4 * BLOCK_SIZE];
+    let enc = UpdatePackageEncoder::new(OsVersion::new(0, 1, 0), &mbr, &stage2, &slot_img);
+    let mut raw_pkg = vec![0u8; enc.encoded_bytes()];
+    enc.encode_into(&mut raw_pkg).unwrap();
+    let pkg = UpdatePackage::parse_and_verify(&raw_pkg).unwrap();
+    let mut progress = NullUpdateProgress::new();
+    DiskUpdater::with_fresh_layout(layout)
+        .apply(&mut disk, &pkg, &mut progress)
+        .unwrap();
+
+    // 2. Detect GPT Partition 4 and confirm it is unformatted -> First-Boot Setup runs once.
+    let (active_slot, detected) = GptTableCodec::detect_installed(&mut disk)
+        .unwrap()
+        .expect("installed Badger GPT");
+    assert_eq!(active_slot, BootSlot::SlotA);
+    assert_eq!(detected.store_start(), layout.store_start());
+    assert_eq!(detected.store_sectors(), layout.store_sectors());
+
+    {
+        let mut p4 = PartitionedBlockDevice::new(
+            &mut disk,
+            detected.store_start(),
+            detected.store_sectors(),
+        )
+        .unwrap();
+        assert!(SuperblockPair::new(&mut p4).load().is_err());
+    }
+
+    let mut setup = FirstBootGate::new("SATA AHCI PARTITION 4", VisualPreferences::standard());
+    for ch in "EeeOwner".chars() {
+        let _ = setup.apply(InputEvent::typed(ch), SCREEN);
+    }
+    let _ = setup.apply(InputEvent::plain(KeyCode::Enter), SCREEN);
+    for ch in "eeepc-secret".chars() {
+        let _ = setup.apply(InputEvent::typed(ch), SCREEN);
+    }
+    let _ = setup.apply(InputEvent::plain(KeyCode::Enter), SCREEN);
+    for ch in "eeepc-secret".chars() {
+        let _ = setup.apply(InputEvent::typed(ch), SCREEN);
+    }
+    let creds = match setup.apply(InputEvent::plain(KeyCode::Enter), SCREEN) {
+        FirstBootOutcome::Submitted(c) => c,
+        _ => panic!("expected FirstBootOutcome::Submitted"),
+    };
+
+    // 3. Format Partition 4, initialize encrypted RealmStorage, persist Owner + create user Bob.
+    {
+        let p4 = PartitionedBlockDevice::new(
+            &mut disk,
+            detected.store_start(),
+            detected.store_sectors(),
+        )
+        .unwrap();
+        let store = PartStore::format(p4, 8).unwrap();
+        let vault_cell = RefCell::new(PartVault::open(store, ChaCha20Poly1305::new(), 0x1015_0001));
+        let (accounts, authority, session) = AccountVault::new(&mut *vault_cell.borrow_mut())
+            .provision(0x1015_5EED, creds.owner_name(), creds.passphrase())
+            .unwrap();
+        let owner = *accounts.get(0).unwrap();
+        let obj_ref: &RefCell<dyn ObjectStore + '_> = &vault_cell;
+        let vault_ref: &RefCell<dyn PersistentRealmVault + '_> = &vault_cell;
+        let mut storage = DesktopStorageSlots::new();
+        let mut host_slot = DesktopHostSlot::new();
+        let mounted = MountedDesktop::mount(obj_ref, &mut storage, &mut host_slot).unwrap();
+        let mut gated = GatedDesktop::unlocked_owner_welcome(
+            mounted,
+            FakeMachinePower::new(),
+            authority,
+            accounts,
+            vault_ref,
+            session,
+            WelcomeNote::new("Welcome", owner.label(), "EncryptedPartition4Data"),
+        );
+        assert!(gated.apply(InputEvent::typed('!'), SCREEN));
+        assert!(gated.observe_tick(4_000));
+
+        // Open Operator Console via Alt+O, unlock, add user "Bob".
+        assert!(gated.apply(InputEvent::alt('o'), SCREEN));
+        for ch in "eeepc-secret".chars() {
+            assert!(gated.apply(InputEvent::typed(ch), SCREEN));
+        }
+        assert!(gated.apply(InputEvent::plain(KeyCode::Enter), SCREEN));
+        assert!(gated.apply(InputEvent::typed('n'), SCREEN));
+        for ch in "Bob".chars() {
+            assert!(gated.apply(InputEvent::typed(ch), SCREEN));
+        }
+        assert!(gated.apply(InputEvent::plain(KeyCode::Tab), SCREEN));
+        for ch in "bob-pass".chars() {
+            assert!(gated.apply(InputEvent::typed(ch), SCREEN));
+        }
+        assert!(gated.apply(InputEvent::plain(KeyCode::Enter), SCREEN));
+        assert_eq!(gated.accounts().len(), 2);
+    }
+
+    // 4. Verify Partition 1..3 (GPT + Boot Slot A) were NEVER overwritten by Partition 4 writes.
+    assert_eq!(
+        GptTableCodec::detect_installed(&mut disk).unwrap(),
+        Some((BootSlot::SlotA, layout))
+    );
+    let mut sec = [0u8; BLOCK_SIZE];
+    disk.read_block(BlockId::new(layout.slot_start(BootSlot::SlotA)), &mut sec)
+        .unwrap();
+    assert_eq!(sec, [0xA1u8; BLOCK_SIZE]);
+
+    // 5. Cold reboot -> Partition 4 mounts directly into Multi-User Login Screen (EeeOwner & Bob).
+    let p4 =
+        PartitionedBlockDevice::new(&mut disk, detected.store_start(), detected.store_sectors())
+            .unwrap();
+    let store = PartStore::mount(p4).unwrap();
+    let vault_cell = RefCell::new(PartVault::open(store, ChaCha20Poly1305::new(), 0x1015_0002));
+    let (accounts, authority) = AccountVault::new(&mut *vault_cell.borrow_mut())
+        .restore()
+        .unwrap()
+        .unwrap();
+    let obj_ref: &RefCell<dyn ObjectStore + '_> = &vault_cell;
+    let vault_ref: &RefCell<dyn PersistentRealmVault + '_> = &vault_cell;
+    let mut storage = DesktopStorageSlots::new();
+    let mut host_slot = DesktopHostSlot::new();
+    let mounted = MountedDesktop::mount(obj_ref, &mut storage, &mut host_slot).unwrap();
+    let mut gated = GatedDesktop::locked(
+        mounted,
+        FakeMachinePower::new(),
+        authority,
+        accounts,
+        vault_ref,
+    );
+    assert!(gated.is_locked());
+    assert_eq!(gated.gate_user_label(), Some("EeeOwner"));
+    assert!(gated.apply(InputEvent::plain(KeyCode::ArrowDown), SCREEN));
+    assert_eq!(gated.gate_user_label(), Some("Bob"));
+    for ch in "bob-pass".chars() {
+        assert!(gated.apply(InputEvent::typed(ch), SCREEN));
+    }
+    assert!(gated.apply(InputEvent::plain(KeyCode::Enter), SCREEN));
+    assert!(!gated.is_locked());
+    assert_eq!(gated.apps().catalog().len(), 0);
 }

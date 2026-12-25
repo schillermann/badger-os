@@ -45,6 +45,8 @@ pub enum TargetAppKind {
     Settings,
     /// OS-wide Content Library & Tag Browser (`content.library`).
     ContentLibrary,
+    /// Trusted-Path System Operator Console (`system.operator`).
+    OperatorConsole,
     /// Isolated `Internet-Only` Web Search results viewer.
     WebSearch,
     /// Dedicated Content-Addressed item / project viewer.
@@ -61,6 +63,7 @@ impl TargetAppKind {
             IntentKind::CalculatorOpen => Self::Calculator,
             IntentKind::SystemSettings => Self::Settings,
             IntentKind::ContentLibrary => Self::ContentLibrary,
+            IntentKind::OperatorConsole => Self::OperatorConsole,
             IntentKind::WebSearch => Self::WebSearch,
         }
     }
@@ -84,6 +87,7 @@ impl TargetAppKind {
             Self::Calculator => "Calculator",
             Self::Settings => "System Settings",
             Self::ContentLibrary => "Files & Tags",
+            Self::OperatorConsole => "Operator Console",
             Self::WebSearch => "Web Search",
             Self::ContentViewer => "Content Viewer",
         }

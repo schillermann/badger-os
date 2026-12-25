@@ -47,7 +47,10 @@ pub use crypto::{
     AeadCipher, AeadNonce, AuthTag, ChaCha20Poly1305, CryptoFault, RealmKey, RealmKeyRing,
     RealmKeyState, ENVELOPE_OVERHEAD, KEY_LEN, NONCE_LEN, TAG_LEN,
 };
-pub use path::{root_id_for, AppId, ContainerSpace, PathFault, RealmId, ScopedPath, MAX_PATH_LEN};
+pub use path::{
+    realm_object_root, root_id_for, AppId, ContainerSpace, DeviceRoot, PathFault, RealmId,
+    ScopedPath, MAX_PATH_LEN,
+};
 pub use portal::{PortalCap, PortalFault, PortalId, PortalRegistry, PortalRights, PortalTarget};
 pub use project::{
     AuditedProjectPortal, FakeProjectPortal, GatedProjectPortal, ProjectAuditEvent, ProjectCap,
@@ -64,9 +67,10 @@ pub use projection::{
 };
 pub use quota::{QuotaFault, QuotaLedger, QuotaLimit, QuotaUsage};
 pub use service::{
-    AccessMode, BundleCap, CountedStorage, DataCap, InstallReceipt, OwnerAdminCap, RealmCap,
-    RealmStorage, Storage, StorageFault, DEFAULT_BUF_CAP, DEFAULT_MAX_APPS, DEFAULT_MAX_PORTALS,
-    DEFAULT_MAX_REALMS,
+    AccessMode, BundleCap, CountedStorage, DataCap, DeviceRootStore, EncryptedRealmVault,
+    InstallReceipt, OwnerAdminCap, PersistentRealmVault, RealmCap, RealmStorage, RealmVault,
+    Storage, StorageFault, DEFAULT_BUF_CAP, DEFAULT_MAX_APPS, DEFAULT_MAX_PORTALS,
+    DEFAULT_MAX_REALMS, REALM_OBJECT_SCRATCH_CAP,
 };
 pub use tree::{
     AuditSink, AuditedContentVault, AutoGcContentVault, CachedTreeVault, ContentAuditEvent,

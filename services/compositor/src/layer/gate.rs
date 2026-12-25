@@ -238,13 +238,47 @@ impl Drawable for RealmGateCard<'_> {
             "USER:",
             theme.text_muted,
         );
-        font.paint_text(
-            &mut clipped,
-            inner_x.saturating_add(44),
-            card.y().saturating_add(50),
-            self.scene.user_label(),
-            theme.text,
-        );
+        let user_header = self.scene.user_header();
+        if user_header.total() > 1 {
+            let mut label_buf = [0u8; 40];
+            let mut pos = 0usize;
+            for &b in b"< " {
+                label_buf[pos] = b;
+                pos += 1;
+            }
+            for &b in user_header.label().as_bytes() {
+                if pos + 8 >= label_buf.len() {
+                    break;
+                }
+                label_buf[pos] = b;
+                pos += 1;
+            }
+            let idx_char = b'1'.saturating_add((user_header.index() as u8).min(8));
+            let tot_char =
+                b'1'.saturating_add((user_header.total().saturating_sub(1) as u8).min(8));
+            for &b in &[b' ', b'(', idx_char, b'/', tot_char, b')', b' ', b'>'] {
+                if pos < label_buf.len() {
+                    label_buf[pos] = b;
+                    pos += 1;
+                }
+            }
+            let text = core::str::from_utf8(&label_buf[..pos]).unwrap_or(user_header.label());
+            font.paint_text(
+                &mut clipped,
+                inner_x.saturating_add(44),
+                card.y().saturating_add(50),
+                text,
+                theme.accent,
+            );
+        } else {
+            font.paint_text(
+                &mut clipped,
+                inner_x.saturating_add(44),
+                card.y().saturating_add(50),
+                user_header.label(),
+                theme.text,
+            );
+        }
 
         let chrome = self.scene.chrome();
         let focus = chrome.focus();
@@ -282,7 +316,11 @@ impl Drawable for RealmGateCard<'_> {
         let hint = match status {
             RealmGateStatus::LockedOut => "[ALT+A/D] POWER  [ESC] CLEAR",
             RealmGateStatus::Ready | RealmGateStatus::Rejected => {
-                "[ENTER] SIGN IN  [ALT+A/D] POWER"
+                if user_header.total() > 1 {
+                    "[UP/DN] USER  [ENTER] SIGN IN  [ALT+A/D] POWER"
+                } else {
+                    "[ENTER] SIGN IN  [ALT+A/D] POWER"
+                }
             }
         };
         font.paint_text(
@@ -298,7 +336,7 @@ impl Drawable for RealmGateCard<'_> {
 /// Immutable [`Drawable`] painting the top-left corner `⏻ POWER` trigger pill (matching the
 /// desktop Status Pill corner).
 #[derive(Clone, Copy)]
-struct GatePowerTriggerPill {
+pub(super) struct GatePowerTriggerPill {
     rect: Rect,
     focused: bool,
     open: bool,
@@ -306,7 +344,7 @@ struct GatePowerTriggerPill {
 }
 
 impl GatePowerTriggerPill {
-    const fn new(rect: Rect, focused: bool, open: bool, theme: DesktopTheme) -> Self {
+    pub(super) const fn new(rect: Rect, focused: bool, open: bool, theme: DesktopTheme) -> Self {
         Self {
             rect,
             focused,
@@ -399,14 +437,14 @@ impl Drawable for GatePowerMenuRow {
 /// Immutable [`Drawable`] composing the corner Power menu popover (`RESTART`, `SHUT DOWN`,
 /// `CANCEL`) anchored below the top-left `⏻ POWER` pill.
 #[derive(Clone, Copy)]
-struct GatePowerMenuPopover {
+pub(super) struct GatePowerMenuPopover {
     geometry: GateGeometry,
     selected: usize,
     theme: DesktopTheme,
 }
 
 impl GatePowerMenuPopover {
-    const fn new(geometry: GateGeometry, selected: usize, theme: DesktopTheme) -> Self {
+    pub(super) const fn new(geometry: GateGeometry, selected: usize, theme: DesktopTheme) -> Self {
         Self {
             geometry,
             selected,
