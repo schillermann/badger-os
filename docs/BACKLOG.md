@@ -37,3 +37,7 @@ This document tracks long-term architectural and platform goals that are **not**
 ### Code Mode & Live Diagnostics in Graphical Desktop (`badger-text`, `adapter-aarch64`, `badger-intent`)
 - `LocalAppHost` in `kernel/adapters/aarch64/src/desktop.rs` currently spawns `TaskKind::Note` strictly as `DocumentKind::Prose` with `NullDiagnostics`.
 - Follow-up: expose a dedicated code-editing intent / mode switch wiring `DocumentKind::Code`, `CodeLens` (indentation-based semantic zoom), and `BracketDiagnostics` (or an isolated IPC `DiagnosticSource`) live in `run-gui`.
+
+### IRQ-Driven & Ring-3 / EL0 Isolation for `badger-ahci` (`drivers/ahci`, `adapter-x86_64`, `services/storage`)
+- `AhciPort` currently runs synchronously in kernel Ring 0 using bounded polling (`GHC.IE = 0`, `PxIE = 0`). This is fine for the single-task USB installer (`updater.rs`), but consumes CPU/battery and blocks the desktop loop during slow HDD seeks/flushes on Partition 4 (`badger-store`).
+- Follow-up (deferred until the general `x86_64` Ring-3 service bootstrap): wire AHCI IOAPIC/MSI interrupts (`GHC.IE = 1`, `PxIE` enabled), migrate `badger-ahci` into an isolated EL0/Ring-3 driver service holding only `MmioCap(BAR5)` + `IrqCap` + `DmaCap`, and connect `badger-store` via typed `ChannelCap` zero-copy page transfers (`R2`, `R3`, `R6`, `R15`).
