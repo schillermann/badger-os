@@ -16,8 +16,8 @@ pub mod fis;
 pub mod regs;
 
 pub use driver::{
-    AhciDescriptorSink, AhciFault, AhciPort, AhciPortDmaLayout, FakeAhciDescriptors, FakeAhciMmio,
-    PartitionedBlockDevice, PAGE_BLOCK_BYTES, SECTORS_PER_PAGE,
+    parse_identify_sectors, AhciDescriptorSink, AhciFault, AhciPort, AhciPortDmaLayout,
+    FakeAhciDescriptors, FakeAhciMmio, PartitionedBlockDevice, PAGE_BLOCK_BYTES, SECTORS_PER_PAGE,
 };
 pub use fis::{
     AhciCommandHeader, AhciCommandTable, AhciPrdtEntry, FisRegH2D, ATA_CMD_FLUSH_CACHE_EXT,

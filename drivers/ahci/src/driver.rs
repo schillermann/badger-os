@@ -9,7 +9,7 @@ use core::fmt;
 use badger_abi::DmaHandle;
 use badger_dma::{
     DeviceResetProof, DmaAddress, DmaBuf, DmaChannel, DmaDirection, DmaFault, DmaPage, DmaRange,
-    InFlightDma, PollOutcome, QuarantinedDma,
+    DmaStorage, InFlightDma, PollOutcome, QuarantinedDma,
 };
 use badger_store::{BlockDevice, BlockId, DeviceFault, BLOCK_SIZE};
 use badger_x86_64::{BusFault, MmioBus};
@@ -179,15 +179,15 @@ impl<S: AhciDescriptorSink + ?Sized> AhciDescriptorSink for &mut S {
 
 /// Linear DMA payload slot state inside [`AhciPort`] guaranteeing compile-time exclusion between
 /// CPU-owned [`DmaBuf`], hardware-owned [`InFlightDma`], and crash-quarantined [`QuarantinedDma`].
-enum DmaSlotState {
-    Idle(DmaBuf<DmaPage>),
-    Quarantined(QuarantinedDma<DmaPage>),
+enum DmaSlotState<B> {
+    Idle(DmaBuf<B>),
+    Quarantined(QuarantinedDma<B>),
     Empty,
 }
 
 /// Active AHCI 1.1+ SATA port driver implementing [`BlockDevice`] with `badger-dma` typestate
 /// safety and crash quarantine (`R3`).
-pub struct AhciPort<M, S, D> {
+pub struct AhciPort<M, S, D, B = DmaPage> {
     mmio: M,
     descriptors: S,
     dma: D,
@@ -196,12 +196,12 @@ pub struct AhciPort<M, S, D> {
     port_index: usize,
     sector_count: u64,
     supports_64bit: bool,
-    slot_state: DmaSlotState,
+    slot_state: DmaSlotState<B>,
     poll_budget: usize,
     completed_ops: u64,
 }
 
-impl<M: MmioBus, S: AhciDescriptorSink, D: DmaChannel> AhciPort<M, S, D> {
+impl<M: MmioBus, S: AhciDescriptorSink, D: DmaChannel, B: DmaStorage> AhciPort<M, S, D, B> {
     /// Probes the AHCI HBA over `mmio`, enables AHCI mode (`GHC.AE`), locates the first active
     /// SATA ATA disk (`DET=3, IPM=1, PxSIG=0x0000_0101`), quiesces and programs `PxCLB`/`PxFB`,
     /// and starts the port command engine (`FRE | ST`).
@@ -212,7 +212,7 @@ impl<M: MmioBus, S: AhciDescriptorSink, D: DmaChannel> AhciPort<M, S, D> {
         dma: D,
         dma_handle: DmaHandle,
         layout: AhciPortDmaLayout,
-        data_buf: DmaBuf<DmaPage>,
+        data_buf: DmaBuf<B>,
         sector_count: u64,
     ) -> Result<Self, AhciFault> {
         let cap = mmio.read_u32(HBA_REG_CAP).map_err(AhciFault::Bus)?;
@@ -409,7 +409,7 @@ impl<M: MmioBus, S: AhciDescriptorSink, D: DmaChannel> AhciPort<M, S, D> {
         Err(AhciFault::Timeout)
     }
 
-    fn quarantine_in_flight(&mut self, in_flight: InFlightDma<DmaPage>) {
+    fn quarantine_in_flight(&mut self, in_flight: InFlightDma<B>) {
         let _ = self.quiesce_port();
         match in_flight.abort(&mut self.dma) {
             Ok(quarantined) => {
@@ -422,7 +422,7 @@ impl<M: MmioBus, S: AhciDescriptorSink, D: DmaChannel> AhciPort<M, S, D> {
         }
     }
 
-    fn take_idle_buf(&mut self) -> Result<DmaBuf<DmaPage>, AhciFault> {
+    fn take_idle_buf(&mut self) -> Result<DmaBuf<B>, AhciFault> {
         let state = core::mem::replace(&mut self.slot_state, DmaSlotState::Empty);
         match state {
             DmaSlotState::Idle(buf) => Ok(buf),
@@ -568,6 +568,86 @@ impl<M: MmioBus, S: AhciDescriptorSink, D: DmaChannel> AhciPort<M, S, D> {
         )
     }
 
+    /// Issues an ATA `IDENTIFY DEVICE` (`0xEC`) inquiry, decodes the drive's total 512-byte sector
+    /// capacity (preferring 48-bit LBA words `100..=103` over 28-bit LBA words `60..=61`), and
+    /// updates `self.sector_count` on success.
+    pub fn identify_sectors(&mut self) -> Result<u64, AhciFault> {
+        let buf = self.take_idle_buf()?;
+        let fis = FisRegH2D::identify();
+        let Some(prdt) = AhciPrdtEntry::new(buf.bus_addr(), BLOCK_SIZE, true) else {
+            self.slot_state = DmaSlotState::Idle(buf);
+            return Err(AhciFault::Dma(DmaFault::OutOfBounds));
+        };
+        let table = AhciCommandTable::new(fis, Some(prdt)).to_bytes();
+        let header = AhciCommandHeader::new(5, false, 1, self.layout.command_table()).to_bytes();
+
+        if let Err(err) = self.descriptors.write_command_table(0, &table) {
+            self.slot_state = DmaSlotState::Idle(buf);
+            return Err(AhciFault::Bus(err));
+        }
+        if let Err(err) = self.descriptors.write_command_header(0, &header) {
+            self.slot_state = DmaSlotState::Idle(buf);
+            return Err(AhciFault::Bus(err));
+        }
+        if let Err(err) = self.wait_port_ready() {
+            self.slot_state = DmaSlotState::Idle(buf);
+            return Err(err);
+        }
+
+        let range = DmaRange::new(0, BLOCK_SIZE);
+        let in_flight = match buf.submit(
+            &mut self.dma,
+            self.dma_handle,
+            range,
+            DmaDirection::FromDevice,
+        ) {
+            Ok(active) => active,
+            Err(submit_fault) => {
+                let (fault, returned) = submit_fault.into_parts();
+                self.slot_state = DmaSlotState::Idle(returned);
+                return Err(AhciFault::Dma(fault));
+            }
+        };
+
+        if let Err(err) = self
+            .write_port(PX_REG_IS, 0xFFFF_FFFF)
+            .and_then(|()| self.write_port(PX_REG_CI, 1))
+            .and_then(|()| self.wait_slot0_completion())
+        {
+            self.quarantine_in_flight(in_flight);
+            return Err(err);
+        }
+
+        let mut active = in_flight;
+        for _ in 0..self.poll_budget {
+            match active.poll(&mut self.dma) {
+                PollOutcome::Pending(still) => active = still,
+                PollOutcome::Completed(done) => {
+                    let bytes = done.transferred_bytes();
+                    if bytes.len() < BLOCK_SIZE {
+                        self.slot_state = DmaSlotState::Idle(done.into_buf());
+                        return Err(AhciFault::Dma(DmaFault::OutOfBounds));
+                    }
+                    let mut identify_block = [0u8; BLOCK_SIZE];
+                    identify_block.copy_from_slice(&bytes[..BLOCK_SIZE]);
+                    self.slot_state = DmaSlotState::Idle(done.into_buf());
+                    self.completed_ops = self.completed_ops.saturating_add(1);
+                    let sectors = parse_identify_sectors(&identify_block)
+                        .ok_or(AhciFault::OutOfBounds { lba: 0, limit: 0 })?;
+                    self.sector_count = sectors;
+                    return Ok(sectors);
+                }
+                PollOutcome::Faulted(faulted) => {
+                    let (fault, stuck) = faulted.into_parts();
+                    self.quarantine_in_flight(stuck);
+                    return Err(AhciFault::Dma(fault));
+                }
+            }
+        }
+        self.quarantine_in_flight(active);
+        Err(AhciFault::Timeout)
+    }
+
     /// Issues an ATA `FLUSH CACHE EXT` (`0xEA`) barrier to ensure all prior writes are durable.
     pub fn flush_cache(&mut self) -> Result<(), AhciFault> {
         if self.is_quarantined() {
@@ -590,7 +670,9 @@ impl<M: MmioBus, S: AhciDescriptorSink, D: DmaChannel> AhciPort<M, S, D> {
     }
 }
 
-impl<M: MmioBus, S: AhciDescriptorSink, D: DmaChannel> BlockDevice for AhciPort<M, S, D> {
+impl<M: MmioBus, S: AhciDescriptorSink, D: DmaChannel, B: DmaStorage> BlockDevice
+    for AhciPort<M, S, D, B>
+{
     fn block_count(&self) -> u64 {
         self.sector_count
     }
@@ -619,6 +701,39 @@ impl<M: MmioBus, S: AhciDescriptorSink, D: DmaChannel> BlockDevice for AhciPort<
 
     fn flush(&mut self) -> Result<(), DeviceFault> {
         self.flush_cache().map_err(DeviceFault::from)
+    }
+}
+
+/// Decodes the total addressable 512-byte sector count from an ATA `IDENTIFY DEVICE` (512-byte)
+/// payload, preferring 48-bit LBA words `100..=103` when supported (word 83 bit 10) and falling
+/// back to 28-bit LBA words `60..=61`.
+#[must_use]
+pub const fn parse_identify_sectors(identify_block: &[u8; BLOCK_SIZE]) -> Option<u64> {
+    let word83 = u16::from_le_bytes([identify_block[166], identify_block[167]]);
+    let lba48_supported = (word83 & (1 << 10)) != 0;
+    let lba48 = u64::from_le_bytes([
+        identify_block[200],
+        identify_block[201],
+        identify_block[202],
+        identify_block[203],
+        identify_block[204],
+        identify_block[205],
+        identify_block[206],
+        identify_block[207],
+    ]);
+    if lba48_supported && lba48 > 0 {
+        return Some(lba48);
+    }
+    let lba28 = u32::from_le_bytes([
+        identify_block[120],
+        identify_block[121],
+        identify_block[122],
+        identify_block[123],
+    ]) as u64;
+    if lba28 > 0 {
+        Some(lba28)
+    } else {
+        None
     }
 }
 
@@ -1121,5 +1236,20 @@ mod tests {
             .unwrap();
         assert_eq!(check_lba0, [0xEEu8; BLOCK_SIZE]);
         assert_eq!(check_lba8, [0x42u8; BLOCK_SIZE]);
+    }
+
+    #[test]
+    fn parse_identify_sectors_decodes_lba48_and_lba28_fallback() {
+        let mut blk = [0u8; BLOCK_SIZE];
+        assert_eq!(parse_identify_sectors(&blk), None);
+
+        // LBA28-only disk (100 MiB = 204_800 sectors).
+        blk[120..124].copy_from_slice(&204_800u32.to_le_bytes());
+        assert_eq!(parse_identify_sectors(&blk), Some(204_800));
+
+        // LBA48-capable 250 GB disk (488_397_168 sectors, Eee PC 1015PX class).
+        blk[166..168].copy_from_slice(&(1u16 << 10).to_le_bytes());
+        blk[200..208].copy_from_slice(&488_397_168u64.to_le_bytes());
+        assert_eq!(parse_identify_sectors(&blk), Some(488_397_168));
     }
 }

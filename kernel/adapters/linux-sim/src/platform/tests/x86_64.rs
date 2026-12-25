@@ -1524,3 +1524,112 @@ fn eeepc_1015px_ps2_alt_space_intent_typing_over_shared_badger_desktop() {
         "typing 'h' in Intent Search must type 'h' and never toggle theme"
     );
 }
+
+#[test]
+fn eeepc_1015px_usb_limine_module_installs_and_updates_gpt_ab_without_touching_badger_store() {
+    use badger_ahci::PartitionedBlockDevice;
+    use badger_storage::ObjectStore;
+    use badger_store::{
+        BlockDevice as StoreBlockDevice, BlockId, CrashInjectedDevice, CrashPolicy, FakeRamDisk,
+        LogStore, RootId, BLOCK_SIZE,
+    };
+    use badger_x86_64::{
+        BootSlot, DiskUpdater, GptDiskLayout, GptTableCodec, LimineBootSnapshot,
+        NullUpdateProgress, OsVersion, RawLimineModule, UpdateMode, UpdatePackage,
+        UpdatePackageEncoder, MBR_BOOTCODE_BYTES,
+    };
+
+    fn make_pkg(ver: OsVersion, slot_fill: u8) -> Vec<u8> {
+        let mbr = [0x90u8; MBR_BOOTCODE_BYTES];
+        let stage2 = [0x5Au8; 1024];
+        let slot = [slot_fill; 4 * BLOCK_SIZE];
+        let enc = UpdatePackageEncoder::new(ver, &mbr, &stage2, &slot);
+        let mut out = vec![0u8; enc.encoded_bytes()];
+        enc.encode_into(&mut out).unwrap();
+        out
+    }
+
+    // 1. Limine handoff carries the USB update package module cleanly.
+    let raw_v1 = make_pkg(OsVersion::new(0, 1, 0), 0xA1);
+    let snap = LimineBootSnapshot::<8>::new(0xFFFF_8000_0000_0000).with_update_module(
+        RawLimineModule::new(0xFFFF_8000_0400_0000, raw_v1.len() as u64),
+    );
+    assert_eq!(
+        snap.update_module().map(RawLimineModule::size),
+        Some(raw_v1.len() as u64)
+    );
+
+    // 2. Fresh GPT A/B installation onto an empty 160-sector disk -> Slot A active,
+    //    Partition 4 reserved for badger-store.
+    let layout = GptDiskLayout::compact(160, 4, 8).unwrap();
+    let updater = DiskUpdater::with_fresh_layout(layout);
+    let mut disk = FakeRamDisk::<160>::new();
+    let mut progress = NullUpdateProgress::new();
+
+    let pkg_v1 = UpdatePackage::parse_and_verify(&raw_v1).unwrap();
+    let out1 = updater.apply(&mut disk, &pkg_v1, &mut progress).unwrap();
+    assert_eq!(out1.mode(), UpdateMode::FreshInstall);
+    assert_eq!(out1.active_slot(), BootSlot::SlotA);
+
+    // 3. Format and persist real user data inside Partition 4 (`badger-store`) via PartitionedBlockDevice.
+    let store_start = layout.store_start();
+    let store_sectors = layout.store_sectors();
+    let note_root_id = RootId::new(42);
+    let note_hash = {
+        let part = PartitionedBlockDevice::new(&mut disk, store_start, store_sectors).unwrap();
+        let mut store = LogStore::<_, 128, 16, 8, 4>::format(part, 6).unwrap();
+        let hash = store
+            .put_object(b"Eee PC 1015PX user note survives USB A/B OS update!")
+            .unwrap();
+        store.set_root(note_root_id, hash).unwrap();
+        store.commit().unwrap();
+        hash
+    };
+
+    // 4. Boot newer USB stick (v0.2.0) -> updates standby Slot B and flips GPT active slot A -> B.
+    let raw_v2 = make_pkg(OsVersion::new(0, 2, 0), 0xB2);
+    let pkg_v2 = UpdatePackage::parse_and_verify(&raw_v2).unwrap();
+    let out2 = updater.apply(&mut disk, &pkg_v2, &mut progress).unwrap();
+    assert_eq!(
+        out2.mode(),
+        UpdateMode::SlotUpdate {
+            from: BootSlot::SlotA,
+            to: BootSlot::SlotB,
+        }
+    );
+    assert_eq!(out2.active_slot(), BootSlot::SlotB);
+
+    // Verify Slot A still holds v1 (manual Limine fallback), Slot B holds v2.
+    let mut sec = [0u8; BLOCK_SIZE];
+    disk.read_block(BlockId::new(layout.slot_start(BootSlot::SlotA)), &mut sec)
+        .unwrap();
+    assert_eq!(sec, [0xA1u8; BLOCK_SIZE]);
+    disk.read_block(BlockId::new(layout.slot_start(BootSlot::SlotB)), &mut sec)
+        .unwrap();
+    assert_eq!(sec, [0xB2u8; BLOCK_SIZE]);
+
+    // 5. Simulate sudden power loss during a v0.3.0 update (Slot B -> Slot A): active slot MUST stay Slot B!
+    let raw_v3 = make_pkg(OsVersion::new(0, 3, 0), 0xC3);
+    let pkg_v3 = UpdatePackage::parse_and_verify(&raw_v3).unwrap();
+    let mut crash_disk =
+        CrashInjectedDevice::<_, 16>::new(disk, CrashPolicy::FailOnFlush { flush_number: 1 });
+    assert!(updater
+        .apply(&mut crash_disk, &pkg_v3, &mut progress)
+        .is_err());
+    let mut recovered_disk = crash_disk.into_durable();
+    assert_eq!(
+        GptTableCodec::detect_installed(&mut recovered_disk).unwrap(),
+        Some((BootSlot::SlotB, layout))
+    );
+
+    // 6. Cold-remount Partition 4 (`badger-store`) after both OS updates -> user data intact!
+    let part = PartitionedBlockDevice::new(recovered_disk, store_start, store_sectors).unwrap();
+    let mut remounted = LogStore::<_, 128, 16, 8, 4>::mount(part).unwrap();
+    assert_eq!(remounted.resolve_root(note_root_id), Some(note_hash));
+    let mut read_buf = [0u8; 128];
+    let n = remounted.read_object(note_hash, &mut read_buf).unwrap();
+    assert_eq!(
+        &read_buf[..n],
+        b"Eee PC 1015PX user note survives USB A/B OS update!"
+    );
+}

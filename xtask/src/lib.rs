@@ -2,6 +2,7 @@
 
 //! Object-oriented build, verification, and emulation tasks for Badger OS.
 
+pub mod boot_slot;
 pub mod cargo;
 pub mod cli;
 pub mod policy;

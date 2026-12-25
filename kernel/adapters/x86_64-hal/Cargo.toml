@@ -12,3 +12,4 @@ gop = ["dep:badger-compositor"]
 [dependencies]
 badger-compositor = { path = "../../../services/compositor", optional = true }
 badger-core = { path = "../../core" }
+badger-store = { path = "../../../store" }

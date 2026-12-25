@@ -5,6 +5,10 @@ use std::path::{Path, PathBuf};
 use badger_core::{ElfImage, ElfMachine};
 use badger_x86_64::{BootableUefiDisk, EspImageFault, EspImageSource, SECTOR_BYTES};
 
+use crate::boot_slot::{
+    build_verified_update_package, render_installed_limine_conf, Fat32BootSlotBuilder,
+    LimineBiosStageExtractor, EEEPC_UPDATE_PKG_REL_PATH,
+};
 use crate::policy::WorkspacePolicyAudit;
 use crate::task::{AnnouncedTask, DynamicProcess, StaticProcess, Task, TaskPipeline, TimedTask};
 
@@ -1686,6 +1690,7 @@ pub struct LimineConfig<'a> {
     kernel_path: &'a str,
     resolution: &'a str,
     timeout_secs: u32,
+    updater_entry: Option<(&'a str, &'a str)>,
 }
 
 impl<'a> LimineConfig<'a> {
@@ -1702,10 +1707,20 @@ impl<'a> LimineConfig<'a> {
             kernel_path,
             resolution,
             timeout_secs,
+            updater_entry: None,
         }
     }
 
-    /// Secondary constructor targeting the Asus Eee PC 1015PX (`1024x600x32`).
+    /// Attaches a second Limine menu entry passing an update module (`module_path`) into RAM
+    /// to run Badger OS's native GPT A/B SATA installer/updater directly from the USB stick.
+    #[must_use]
+    pub const fn with_updater_entry(mut self, title: &'a str, module_path: &'a str) -> Self {
+        self.updater_entry = Some((title, module_path));
+        self
+    }
+
+    /// Secondary constructor targeting the Asus Eee PC 1015PX (`1024x600x32`) with both a Live
+    /// session entry (default) and a native GPT A/B SATA install/update entry.
     #[must_use]
     pub const fn eeepc_1015px() -> Self {
         Self::new(
@@ -1714,15 +1729,26 @@ impl<'a> LimineConfig<'a> {
             "1024x600x32",
             2,
         )
+        .with_updater_entry(
+            "Badger OS installieren / aktualisieren (interne SATA-Platte)",
+            "boot():/boot/badger-update.bin",
+        )
     }
 
     /// Renders a Limine v8/v9/v10-compatible `limine.conf` text body.
     #[must_use]
     pub fn render(&self) -> String {
-        format!(
+        let mut text = format!(
             "timeout: {}\n\n/{}\n    protocol: limine\n    path: {}\n    resolution: {}\n",
             self.timeout_secs, self.entry_title, self.kernel_path, self.resolution
-        )
+        );
+        if let Some((updater_title, module_path)) = self.updater_entry {
+            text.push_str(&format!(
+                "\n/{}\n    protocol: limine\n    path: {}\n    module_path: {}\n    resolution: {}\n",
+                updater_title, self.kernel_path, module_path, self.resolution
+            ));
+        }
+        text
     }
 }
 
@@ -1907,10 +1933,43 @@ impl<P: ArtifactProfile + Copy> Task for EeepcUsbImageTask<'_, P> {
             })?;
         }
         let uefi_loader = limine_dir.join("BOOTX64.EFI");
-        if uefi_loader.exists() {
+        let uefi_bytes = if uefi_loader.exists() {
             fs::copy(&uefi_loader, efi_boot_dir.join("BOOTX64.EFI"))
                 .map_err(|err| format!("failed to stage Limine BOOTX64.EFI: {err}"))?;
-        }
+            Some(
+                fs::read(&uefi_loader)
+                    .map_err(|err| format!("failed to read Limine BOOTX64.EFI: {err}"))?,
+            )
+        } else {
+            None
+        };
+
+        // Build self-verifying GPT A/B SATA update package (`badger-update.bin`) for the USB
+        // stick's native installer/updater entry.
+        let limine_cli = LimineAssetDir::limine_cli(&limine_dir);
+        let stages = LimineBiosStageExtractor::new(self.workspace, &limine_cli).extract()?;
+        let kernel_bytes = fs::read(&kernel_elf)
+            .map_err(|err| format!("failed to read compiled Limine kernel ELF: {err}"))?;
+        let limine_sys_bytes = fs::read(limine_dir.join("limine-bios.sys"))
+            .map_err(|err| format!("failed to read limine-bios.sys: {err}"))?;
+        let installed_conf = render_installed_limine_conf();
+        let boot_slot_img = Fat32BootSlotBuilder::new(
+            &kernel_bytes,
+            &limine_sys_bytes,
+            installed_conf.as_bytes(),
+            uefi_bytes.as_deref(),
+        )
+        .build()?;
+        let update_pkg_bytes = build_verified_update_package(
+            badger_x86_64::OsVersion::new(0, 1, 0),
+            &stages,
+            &boot_slot_img,
+        )?;
+        let update_pkg_out = self.workspace.join(EEEPC_UPDATE_PKG_REL_PATH);
+        fs::write(&update_pkg_out, &update_pkg_bytes)
+            .map_err(|err| format!("failed to write {}: {err}", update_pkg_out.display()))?;
+        fs::write(boot_dir.join("badger-update.bin"), &update_pkg_bytes)
+            .map_err(|err| format!("failed to stage boot/badger-update.bin into ISO: {err}"))?;
 
         let output_iso = self.workspace.join(EEEPC_ISO_REL_PATH);
         let xorriso_args = XorrisoIsoArgs::new(&iso_root, &output_iso).as_args();
@@ -1922,7 +1981,6 @@ impl<P: ArtifactProfile + Copy> Task for EeepcUsbImageTask<'_, P> {
         )
         .perform()?;
 
-        let limine_cli = LimineAssetDir::limine_cli(&limine_dir);
         let cli_program = limine_cli.to_string_lossy().into_owned();
         let install_args = vec![
             OsString::from("bios-install"),
@@ -1930,6 +1988,11 @@ impl<P: ArtifactProfile + Copy> Task for EeepcUsbImageTask<'_, P> {
         ];
         DynamicProcess::new(self.workspace, &cli_program, install_args).perform()?;
 
+        println!(
+            "[xtask] wrote verified GPT A/B update package -> {} ({} KiB)",
+            update_pkg_out.display(),
+            update_pkg_bytes.len() / 1024
+        );
         println!(
             "[xtask] wrote hybrid BIOS+UEFI Limine ISO -> {}",
             output_iso.display()
@@ -2180,6 +2243,8 @@ mod tests {
         assert!(conf.contains("protocol: limine"));
         assert!(conf.contains("path: boot():/boot/badger-limine-x86_64.elf"));
         assert!(conf.contains("resolution: 1024x600x32"));
+        assert!(conf.contains("/Badger OS installieren / aktualisieren (interne SATA-Platte)"));
+        assert!(conf.contains("module_path: boot():/boot/badger-update.bin"));
     }
 
     #[test]

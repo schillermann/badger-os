@@ -209,7 +209,14 @@ Badger OS can build a hybrid Legacy BIOS + UEFI Limine ISO (`target/badger-eeepc
 5. **What to expect in the live session:**
    * **Interactive Desktop:** `badger-text` welcome note, `Alt+Space` Intent overlay (with inline calculator), `Alt+T` Split View, `badger-calc`, light/dark/high-contrast themes, `EN/DE` keyboard layout pill, and live CMOS RTC clock (`HH:MM`).
    * **Power Control (ACPI):** `Ctrl+Alt+P` (or Intent `poweroff` / `shutdown` / `herunterfahren`) powers off cleanly; `Ctrl+Alt+R` (or `reboot` / `restart` / `neustart`) reboots.
-   * **Current Hardware Scope:** Pure **RAM live session**—the internal SATA/AHCI disk is probed read-only and never modified, so any existing OS remains untouched (and notes are not persisted across reboots yet). Input uses **PS/2 (`i8042`)** keyboard and touchpad; USB-HID, networking, audio, and multicore SMP are not enabled on bare-metal `x86_64` yet.
+   * **Current Hardware Scope:** The default Live entry runs a pure **RAM live session**—the internal SATA/AHCI disk is probed read-only and never modified. Input uses **PS/2 (`i8042`)** keyboard and touchpad; USB-HID, networking, audio, and multicore SMP are not enabled on bare-metal `x86_64` yet.
+
+6. **Permanent GPT A/B Installation & USB Updates (100% Native, Without Linux):**
+   * `cargo xtask eeepc-usb-image --release` embeds a SHA-256-verified update package (`/boot/badger-update.bin`) and adds a second Limine menu entry: **`Badger OS installieren / aktualisieren (interne SATA-Platte)`**.
+   * Limine loads `/boot/badger-update.bin` into RAM via `LIMINE_MODULE_REQUEST`, and Badger OS writes directly to the internal SATA AHCI disk (`drivers/ahci`) using a 4-partition **GPT A/B layout** (Partition 1 = `1 MiB` BIOS Boot / Limine Stage 2, Partition 2 & 3 = `64 MiB` A/B Boot Slots, Partition 4 = remaining space reserved for `badger-store`):
+     * **First install (blank/non-Badger disk):** Formats the GPT A/B layout and installs into Slot A after explicit `[J]`/`[Y]` confirmation.
+     * **Subsequent updates (existing Badger OS disk):** Automatically writes the new version exclusively into the **inactive standby slot** (`A -> B` or `B -> A`), verifies SHA-256 readback, and atomically switches the active GPT entry—leaving both the previous slot (selectable as Limine fallback) and Partition 4 (`badger-store`) untouched.
+   * After completion, remove the USB stick and press `R` (ACPI reboot) or `P` (ACPI shutdown).
 
 ## Verification & Quality Gate
 

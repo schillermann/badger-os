@@ -68,6 +68,12 @@ impl FisRegH2D {
         Self::new(ATA_CMD_FLUSH_CACHE_EXT, 0, 0, ATA_DEV_LBA)
     }
 
+    /// Secondary constructor for an ATA `IDENTIFY DEVICE` (`0xEC`) 512-byte inquiry.
+    #[must_use]
+    pub const fn identify() -> Self {
+        Self::new(ATA_CMD_IDENTIFY, 0, 0, 0)
+    }
+
     /// ATA command opcode byte.
     #[must_use]
     pub const fn command(self) -> u8 {

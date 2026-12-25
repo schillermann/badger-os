@@ -8,4 +8,5 @@ publish = false
 
 [dependencies]
 badger-core = { path = "../kernel/core" }
+badger-store = { path = "../store" }
 badger-x86_64 = { path = "../kernel/adapters/x86_64-hal" }

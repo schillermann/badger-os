@@ -10,7 +10,9 @@ use core::ptr;
 
 #[cfg(feature = "profile-desktop")]
 use badger_x86_64::RawLimineFramebuffer;
-use badger_x86_64::{LimineBootFault, LimineBootSnapshot, LimineMemoryKind, RawLimineMemoryEntry};
+use badger_x86_64::{
+    LimineBootFault, LimineBootSnapshot, LimineMemoryKind, RawLimineMemoryEntry, RawLimineModule,
+};
 
 /// Shared 128-bit Limine Boot Protocol request prefix (`LIMINE_COMMON_MAGIC`).
 const LIMINE_COMMON_MAGIC_0: u64 = 0xc7b1_dd30_df4c_8b88;
@@ -99,6 +101,29 @@ struct LimineMemmapRequest {
     id: [u64; 4],
     revision: u64,
     response: *const LimineMemmapResponse,
+}
+
+#[repr(C)]
+struct LimineFile {
+    revision: u64,
+    address: *const u8,
+    size: u64,
+    path: *const u8,
+    cmdline: *const u8,
+}
+
+#[repr(C)]
+struct LimineModuleResponse {
+    revision: u64,
+    module_count: u64,
+    modules: *const *const LimineFile,
+}
+
+#[repr(C)]
+struct LimineModuleRequest {
+    id: [u64; 4],
+    revision: u64,
+    response: *const LimineModuleResponse,
 }
 
 #[cfg(feature = "profile-desktop")]
@@ -227,6 +252,21 @@ static FRAMEBUFFER_REQUEST: LimineCell<LimineFramebufferRequest> =
         response: ptr::null(),
     });
 
+/// Limine boot module request (`LIMINE_MODULE_REQUEST`) used by the USB installer/updater
+/// entry to hand `badger-update.bin` directly in RAM without requiring a USB mass-storage driver.
+#[used]
+#[link_section = ".limine_requests"]
+static MODULE_REQUEST: LimineCell<LimineModuleRequest> = LimineCell::new(LimineModuleRequest {
+    id: [
+        LIMINE_COMMON_MAGIC_0,
+        LIMINE_COMMON_MAGIC_1,
+        0x3e7e_2797_02be_32af,
+        0xca1c_4f3b_d128_0cee,
+    ],
+    revision: 0,
+    response: ptr::null(),
+});
+
 /// End delimiter scanned by Limine (`LIMINE_REQUESTS_END_MARKER`).
 #[used]
 #[link_section = ".limine_requests_end"]
@@ -264,8 +304,39 @@ impl LimineBootReader {
             snapshot = snapshot.with_framebuffer(fb);
         }
 
+        if let Some(module) = self.read_update_module() {
+            snapshot = snapshot.with_update_module(module);
+        }
+
         snapshot = self.populate_memmap(snapshot);
         Ok(snapshot)
+    }
+
+    fn read_update_module(&self) -> Option<RawLimineModule> {
+        // SAFETY: Volatile read of bootloader-patched module response pointer.
+        let resp_ptr = unsafe { ptr::read_volatile(&(*MODULE_REQUEST.as_ptr()).response) };
+        if resp_ptr.is_null() {
+            return None;
+        }
+        // SAFETY: Non-null Limine module response; verify count > 0 and non-null array/entry.
+        unsafe {
+            let resp = &*resp_ptr;
+            if resp.module_count == 0 || resp.modules.is_null() {
+                return None;
+            }
+            let file_ptr = *resp.modules;
+            if file_ptr.is_null() {
+                return None;
+            }
+            let file = &*file_ptr;
+            let addr = file.address as usize as u64;
+            let module = RawLimineModule::new(addr, file.size);
+            if module.is_valid() {
+                Some(module)
+            } else {
+                None
+            }
+        }
     }
 
     fn read_hhdm_offset(&self) -> Result<u64, LimineBootFault> {

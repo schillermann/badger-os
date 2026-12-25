@@ -13,6 +13,7 @@ pub mod apic;
 pub mod context;
 #[cfg(feature = "gop")]
 pub mod gop;
+pub mod gpt_updater;
 pub mod idt;
 pub mod io;
 pub mod iommu;
@@ -51,6 +52,18 @@ pub use gop::{
     DoubleBufferedFramebuffer, FakeGopFramebuffer, GopFault, GopFramebuffer, GopSnapshotHash,
     PresentReport, SwizzledColor,
 };
+pub use gpt_updater::{
+    BootSlot, Crc32, DiskUpdater, GptDiskLayout, GptGuid, GptTableCodec, NullUpdateProgress,
+    OsVersion, UpdateFault, UpdateMode, UpdateOutcome, UpdatePackage, UpdatePackageEncoder,
+    UpdatePackageHeader, UpdatePlan, UpdateProgress, UpdateStage, BADGER_DISK_GUID,
+    BIOS_BOOT_PART_GUID, GPT_ENTRY_ARRAY_SECTORS, GPT_ENTRY_COUNT, GPT_ENTRY_SIZE, GPT_HEADER_SIZE,
+    GPT_REVISION_1_0, GPT_SECTOR_BYTES, GPT_SIGNATURE, GUID_BADGER_STANDBY_BOOT, GUID_BADGER_STORE,
+    GUID_BIOS_BOOT, GUID_EFI_SYSTEM, MBR_BOOTCODE_BYTES, MIN_STANDARD_STORE_SECTORS,
+    SLOT_A_PART_GUID, SLOT_A_UUID_STR, SLOT_B_PART_GUID, SLOT_B_UUID_STR,
+    STANDARD_BIOS_BOOT_SECTORS, STANDARD_BIOS_BOOT_START_LBA, STANDARD_BOOT_SLOT_SECTORS,
+    STORE_PART_GUID, UPDATE_PACKAGE_FORMAT_VERSION, UPDATE_PACKAGE_HEADER_BYTES,
+    UPDATE_PACKAGE_MAGIC,
+};
 pub use idt::{
     IdtEntry, IdtTable, IdtrDescriptor, PageFaultCode, RingTrapQueue, X86SyscallAbi, X86TrapFrame,
     X86TrapVector, IDT_ENTRIES, IDT_INTERRUPT_GATE, IDT_TRAP_GATE, KERNEL_CS_SELECTOR,
@@ -66,7 +79,7 @@ pub use iommu::{
 };
 pub use limine::{
     strip_hhdm_offset, LimineBootFault, LimineBootSnapshot, LimineMemoryKind, RawLimineFramebuffer,
-    RawLimineMemoryEntry,
+    RawLimineMemoryEntry, RawLimineModule,
 };
 pub use mmu::{
     CountedMmu, FakeTlbFence, PcidMode, PcidScopedMmu, SafeX86Mmu, WxGuardedMmu, X86Mmu,

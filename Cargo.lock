@@ -60,9 +60,11 @@ name = "adapter-x86_64"
 version = "0.1.0"
 dependencies = [
  "badger-abi",
+ "badger-ahci",
  "badger-compositor",
  "badger-core",
  "badger-desktop",
+ "badger-dma",
  "badger-intent",
  "badger-ps2",
  "badger-shell",
@@ -323,6 +325,7 @@ version = "0.1.0"
 dependencies = [
  "badger-compositor",
  "badger-core",
+ "badger-store",
 ]
 
 [[package]]
@@ -348,5 +351,6 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "badger-core",
+ "badger-store",
  "badger-x86_64",
 ]

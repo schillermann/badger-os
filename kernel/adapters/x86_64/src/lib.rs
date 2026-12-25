@@ -25,6 +25,7 @@ compile_error!(
 mod desktop;
 mod syscall;
 mod trap;
+mod updater;
 
 use core::arch::asm;
 use core::panic::PanicInfo;
@@ -41,10 +42,10 @@ use badger_x86_64::{
     BoundedPortBus, BusFault, ChecksumVerifiedAcpi, Com1Serial, CountedIrqChip, CpuidLeaf,
     CpuidSource, Cr3Value, CrlfConsole, EcamConfigSpace, HpetClock, IommuEnforcedPlatform,
     LegacyPicSilencer, MmioBus, MonotonicTsc, PciEcamScanner, PortBus, PrefixedConsole,
-    SafeApicIrqChip, SafeX86Mmu, TscSource, UefiBoot, VendorTaggedIommu, X86ContextBank,
-    X86CpuControl, X86Iommu, X86Mmu, X86PageTable, X86TlbFence, X86Va, X86_64Cpu, X86_64Platform,
-    APIC_MMIO_SPAN, COM1_BASE_PORT, COM1_PORT_SPAN, HPET_MMIO_SPAN, IOAPIC_DEFAULT_PHYS,
-    LAPIC_DEFAULT_PHYS, PIC1_DATA_PORT, PIC2_DATA_PORT,
+    RawLimineModule, SafeApicIrqChip, SafeX86Mmu, TscSource, UefiBoot, VendorTaggedIommu,
+    X86ContextBank, X86CpuControl, X86Iommu, X86Mmu, X86PageTable, X86TlbFence, X86Va, X86_64Cpu,
+    X86_64Platform, APIC_MMIO_SPAN, COM1_BASE_PORT, COM1_PORT_SPAN, HPET_MMIO_SPAN,
+    IOAPIC_DEFAULT_PHYS, LAPIC_DEFAULT_PHYS, PIC1_DATA_PORT, PIC2_DATA_PORT,
 };
 
 /// Upper physical address bound for firmware ACPI table discovery (4 GiB).
@@ -293,13 +294,19 @@ impl AcpiMemory for OffsetAcpiMemory {
 struct X86BootHandoff<'a> {
     boot_info: &'a UefiBoot,
     phys_offset: u64,
+    update_module: Option<RawLimineModule>,
 }
 
 impl<'a> X86BootHandoff<'a> {
-    const fn with_phys_offset(boot_info: &'a UefiBoot, phys_offset: u64) -> Self {
+    const fn with_phys_offset(
+        boot_info: &'a UefiBoot,
+        phys_offset: u64,
+        update_module: Option<RawLimineModule>,
+    ) -> Self {
         Self {
             boot_info,
             phys_offset,
+            update_module,
         }
     }
 
@@ -336,7 +343,10 @@ impl<'a> X86BootHandoff<'a> {
         };
 
         #[cfg(feature = "profile-desktop")]
-        desktop_boot::DesktopBootSurface::new(self.boot_info, self.phys_offset).present(console);
+        if self.update_module.is_none() {
+            desktop_boot::DesktopBootSurface::new(self.boot_info, self.phys_offset)
+                .present(console);
+        }
 
         #[cfg(feature = "profile-headless")]
         headless_boot::HeadlessBootBanner::new().announce(console);
@@ -479,6 +489,16 @@ impl<'a> X86BootHandoff<'a> {
 
         let kernel = LoggedKernel::new(Microkernel::new(platform));
         let _live = kernel.boot(console);
+
+        if let Some(raw_module) = self.update_module {
+            updater::run_usb_disk_updater(
+                self.boot_info,
+                self.phys_offset,
+                &topology,
+                raw_module,
+                console,
+            );
+        }
 
         #[cfg(feature = "profile-desktop")]
         desktop_boot::launch_interactive_session(self.boot_info, self.phys_offset, topology.fadt());
@@ -803,9 +823,13 @@ mod headless_boot {
 }
 
 /// Boot-protocol-neutral `x86_64` entry point supporting both 1:1 identity mapping
-/// (`phys_offset == 0`, UEFI) and higher-half direct maps (`phys_offset == HHDM`, Limine).
-#[no_mangle]
-pub extern "C" fn badger_x86_entry(boot_info: &UefiBoot, phys_offset: u64) -> ! {
+/// (`phys_offset == 0`, UEFI) and higher-half direct maps (`phys_offset == HHDM`, Limine),
+/// with an optional USB-loaded [`RawLimineModule`] launching the native GPT A/B disk updater.
+pub fn badger_x86_entry_with_update(
+    boot_info: &UefiBoot,
+    phys_offset: u64,
+    update_module: Option<RawLimineModule>,
+) -> ! {
     let mut com1 = Com1Serial::new(BoundedPortBus::new(
         HardwarePortBus,
         COM1_BASE_PORT,
@@ -813,7 +837,14 @@ pub extern "C" fn badger_x86_entry(boot_info: &UefiBoot, phys_offset: u64) -> ! 
     ));
     com1.initialize();
     let mut console = PrefixedConsole::new(CrlfConsole::new(com1), b"[badger-x86_64] ");
-    X86BootHandoff::with_phys_offset(boot_info, phys_offset).boot(&mut console)
+    X86BootHandoff::with_phys_offset(boot_info, phys_offset, update_module).boot(&mut console)
+}
+
+/// Boot-protocol-neutral `x86_64` entry point supporting both 1:1 identity mapping
+/// (`phys_offset == 0`, UEFI) and higher-half direct maps (`phys_offset == HHDM`, Limine).
+#[no_mangle]
+pub extern "C" fn badger_x86_entry(boot_info: &UefiBoot, phys_offset: u64) -> ! {
+    badger_x86_entry_with_update(boot_info, phys_offset, None)
 }
 
 /// Direct UEFI bootloader handoff entry point (`EFI/BOOT/BOOTX64.EFI -> adapter-x86_64`,

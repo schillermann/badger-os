@@ -257,6 +257,40 @@ pub const fn strip_hhdm_offset(addr: u64, hhdm_offset: u64) -> u64 {
     }
 }
 
+/// Immutable value object describing an optional Limine boot module (e.g. USB update package
+/// loaded into memory by Limine via `LIMINE_MODULE_REQUEST`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RawLimineModule {
+    address: u64,
+    size: u64,
+}
+
+impl RawLimineModule {
+    /// Primary code-free constructor.
+    #[must_use]
+    pub const fn new(address: u64, size: u64) -> Self {
+        Self { address, size }
+    }
+
+    /// Virtual address of the module bytes mapped by Limine.
+    #[must_use]
+    pub const fn address(self) -> u64 {
+        self.address
+    }
+
+    /// Byte length of the loaded module.
+    #[must_use]
+    pub const fn size(self) -> u64 {
+        self.size
+    }
+
+    /// Returns `true` when both `address` and `size` are non-zero.
+    #[must_use]
+    pub const fn is_valid(self) -> bool {
+        self.address != 0 && self.size > 0
+    }
+}
+
 /// Immutable, validated snapshot of Limine bootloader responses ready to produce an
 /// ADR-005 profile-isolated [`UefiBoot`] handoff and HHDM `phys_offset`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -264,6 +298,7 @@ pub struct LimineBootSnapshot<const MAX_REGIONS: usize = 16> {
     hhdm_offset: u64,
     rsdp_addr: Option<u64>,
     framebuffer: Option<RawLimineFramebuffer>,
+    update_module: Option<RawLimineModule>,
     entries: [Option<RawLimineMemoryEntry>; MAX_REGIONS],
     entry_count: usize,
 }
@@ -276,6 +311,7 @@ impl<const MAX_REGIONS: usize> LimineBootSnapshot<MAX_REGIONS> {
             hhdm_offset,
             rsdp_addr: None,
             framebuffer: None,
+            update_module: None,
             entries: [None; MAX_REGIONS],
             entry_count: 0,
         }
@@ -293,6 +329,23 @@ impl<const MAX_REGIONS: usize> LimineBootSnapshot<MAX_REGIONS> {
     pub const fn with_framebuffer(mut self, fb: RawLimineFramebuffer) -> Self {
         self.framebuffer = Some(fb);
         self
+    }
+
+    /// Returns a new snapshot recording an optional Limine boot module (e.g. USB update package).
+    #[must_use]
+    pub const fn with_update_module(mut self, module: RawLimineModule) -> Self {
+        self.update_module = if module.is_valid() {
+            Some(module)
+        } else {
+            None
+        };
+        self
+    }
+
+    /// Returns the optional validated Limine boot module if supplied by the bootloader.
+    #[must_use]
+    pub const fn update_module(&self) -> Option<RawLimineModule> {
+        self.update_module
     }
 
     /// Returns a new snapshot with `entry` appended (ignoring entries beyond `MAX_REGIONS`).
@@ -441,5 +494,16 @@ mod tests {
             bad_pitch.to_uefi_framebuffer(HHDM),
             Err(LimineBootFault::InvalidFramebuffer)
         );
+    }
+
+    #[test]
+    fn limine_snapshot_preserves_valid_update_module_and_ignores_empty_module() {
+        let valid = RawLimineModule::new(HHDM + 0x0400_0000, 4 * 1024 * 1024);
+        let snap = LimineBootSnapshot::<8>::new(HHDM).with_update_module(valid);
+        assert_eq!(snap.update_module(), Some(valid));
+
+        let empty = RawLimineModule::new(HHDM + 0x0400_0000, 0);
+        let snap_empty = LimineBootSnapshot::<8>::new(HHDM).with_update_module(empty);
+        assert_eq!(snap_empty.update_module(), None);
     }
 }
