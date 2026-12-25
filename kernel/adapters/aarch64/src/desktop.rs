@@ -502,7 +502,7 @@ impl<P: MachinePower> RenderableFrame for GatedDesktop<'_, P, DesktopAuthority> 
             geometry.height(),
         )
         .expect("desktop framebuffer dimensions valid");
-        let telemetry = StatusTelemetry::new("10:00", self.active_keyboard().code(), true, 100);
+        let telemetry = StatusTelemetry::without_date("10:00", true, 100);
         self.render_into(&mut surface, telemetry)
     }
 }

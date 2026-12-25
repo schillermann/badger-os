@@ -68,6 +68,12 @@ impl<'a> StatusTelemetry<'a> {
         }
     }
 
+    /// Secondary constructor displaying only the clock without a secondary label next to it.
+    #[must_use]
+    pub const fn without_date(clock: &'a str, wifi_connected: bool, battery_percent: u8) -> Self {
+        Self::new(clock, "", wifi_connected, battery_percent)
+    }
+
     /// Formatted clock label (e.g. `"14:32"`).
     #[must_use]
     pub const fn clock(self) -> &'a str {

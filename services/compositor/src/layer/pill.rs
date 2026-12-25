@@ -469,13 +469,15 @@ impl<L: RenderLayer> RenderLayer for StatusPillLayer<L> {
             telemetry.clock(),
             theme.text,
         );
-        font.paint_text(
-            &mut clipped,
-            pill.x().saturating_add(46),
-            text_y,
-            telemetry.date(),
-            theme.text_soft,
-        );
+        if !telemetry.date().is_empty() {
+            font.paint_text(
+                &mut clipped,
+                pill.x().saturating_add(46),
+                text_y,
+                telemetry.date(),
+                theme.text_soft,
+            );
+        }
 
         PillTelemetryCluster::new(pill_geom, telemetry, theme).draw(&mut clipped);
 

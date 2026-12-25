@@ -596,7 +596,7 @@ impl<D: badger_x86_64::PortBus, C: badger_x86_64::PortBus> InteractiveDesktop<'_
         self.cursor.restore(self.surface.canvas());
         let _ = self.gated.render_into(
             self.surface.canvas(),
-            StatusTelemetry::new(self.clock.as_str(), self.ps2.layout().label(), false, 100),
+            StatusTelemetry::without_date(self.clock.as_str(), false, 100),
         );
         self.cursor.present_over(self.surface, nx, ny);
     }

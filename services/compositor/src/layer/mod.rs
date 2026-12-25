@@ -958,4 +958,45 @@ mod tests {
         DesktopCompositor::new().render(&de_error, &mut fb_de);
         assert_ne!(buf_a, buf_b);
     }
+
+    #[test]
+    fn status_pill_without_date_leaves_slot_next_to_clock_clear_and_keeps_language_trigger() {
+        use crate::scene::DesktopStrings;
+
+        let ws = Workspace::new();
+        let theme = DesktopTheme::for_mode(ThemeMode::Light);
+        let telemetry = StatusTelemetry::without_date("14:32", true, 90);
+        let scene = DesktopScene::new(
+            &ws,
+            IntentOverlay::closed(badger_intent::ProposalList::empty()),
+            Chrome::basic(NavFocus::Typing, telemetry).with_strings(DesktopStrings::german()),
+            theme,
+            None,
+        );
+        let mut buf = [0u32; 640 * 360];
+        let mut fb = SliceFramebuffer::new(&mut buf, 640, 360).unwrap();
+        let report = DesktopCompositor::new().render(&scene, &mut fb);
+        let pill_geom = report.metrics().pill().expect("status pill");
+        let pill = pill_geom.bounds();
+        let lang_rect = pill_geom.language_button().expect("language button");
+
+        let has_color = |r: Rect, color: crate::surface::Color| {
+            (r.y()..r.bottom()).any(|y| (r.x()..r.right()).any(|x| fb.get_pixel(x, y) == color))
+        };
+        let clock_slot = Rect::new(pill.x() + 10, pill.y() + 4, 34, pill.height() - 8);
+        let next_to_clock_slot = Rect::new(pill.x() + 46, pill.y() + 4, 60, pill.height() - 8);
+
+        assert!(
+            has_color(clock_slot, theme.text),
+            "clock ink must render on the left of the status bar"
+        );
+        assert!(
+            !has_color(next_to_clock_slot, theme.text_soft),
+            "no duplicate language/date ink should render next to the clock"
+        );
+        assert!(
+            has_color(lang_rect, theme.text_soft),
+            "single interactive language trigger must remain visible in action cluster"
+        );
+    }
 }
