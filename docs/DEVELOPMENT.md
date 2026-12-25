@@ -187,15 +187,19 @@ Badger OS can build a hybrid Legacy BIOS + UEFI Limine ISO (`target/badger-eeepc
 
    *(Optional: verify the ISO in Legacy-BIOS QEMU before flashing with `cargo xtask run-limine-x86_64` or `cargo xtask smoke-limine-x86_64`.)*
 
-3. **Identify your USB stick and flash the raw image:**
+3. **Identify, unmount, and flash your USB stick:**
 
    ```bash
    # Inspect connected block devices carefully BEFORE running dd!
    lsblk
 
+   # Unmount any auto-mounted partitions (do NOT click "Eject" in your file manager)
+   sudo umount /dev/sdX* 2>/dev/null || true
+
    # Replace /dev/sdX with the whole USB device (e.g. /dev/sdb — NOT /dev/sdb1).
    # WARNING: This permanently overwrites all data on /dev/sdX.
    sudo dd if=target/badger-eeepc-1015px.iso of=/dev/sdX bs=4M status=progress oflag=sync
+   sync
    ```
 
 4. **Boot from the USB stick:**
@@ -226,3 +230,10 @@ Append `-S -s` to your QEMU command to pause execution at startup and open a GDB
 ```bash
 gdb-multiarch target/aarch64-unknown-none/debug/adapter-aarch64 -ex "target remote :1234"
 ```
+
+## FAQ
+
+* **`dd: failed to open '/dev/sdX': No medium found` (and `lsblk` shows `0B`):**
+  This usually happens after clicking **Eject / Safely Remove** in a desktop file manager, which sends a SCSI eject/power-off command to the USB stick. Unplug and replug the stick, re-check its device name with `lsblk`, unmount partitions only via `sudo umount /dev/sdX1` (never Eject), and re-run `dd`.
+* **Why `oflag=sync` and `sync` when flashing?**
+  Linux buffers writes to USB drives in RAM; `oflag=sync` flushes each written block immediately and `sync` ensures all remaining kernel buffers are committed before unplugging.
