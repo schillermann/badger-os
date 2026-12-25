@@ -65,8 +65,24 @@ pub struct Desktop<'a> {
 
 ---
 
-## 3. Verification Checklist Before Finishing Code Changes
+## 3. Fast Subsystem Navigation Map
 
-- `cargo xtask policy`
-- `cargo test`
-- `cargo clippy --workspace --all-targets -- -D warnings` (or target-appropriate clippy checks for bare-metal adapters)
+Jump straight to the owning module before scanning the workspace:
+
+- **x86_64 Desktop Display / Cursor / Event Loop:** `kernel/adapters/x86_64/src/desktop.rs` + `kernel/adapters/x86_64-hal/src/gop.rs` (`GopFramebuffer`, `DoubleBufferedFramebuffer`, `BgrSwizzledFramebuffer`)
+- **x86_64 Boot / ACPI / IDT / Syscalls:** `boot/limine-x86_64/`, `boot/uefi-x86_64/`, `kernel/adapters/x86_64/src/{lib.rs,trap.rs,syscall.rs}`, `kernel/adapters/x86_64-hal/src/{acpi.rs,apic.rs,limine.rs,uefi.rs}`
+- **PS/2 Keyboard & Touchpad (i8042):** `drivers/ps2/src/{lib.rs,controller.rs,keyboard.rs,mouse.rs}`
+- **AHCI SATA & Storage:** `drivers/ahci/`, `store/`, `services/storage/`
+- **AArch64 Desktop / VirtIO-GPU / Input:** `kernel/adapters/aarch64/src/desktop.rs`, `drivers/virtio-gpu/`, `drivers/virtio-input/`
+- **Desktop Session / Focus / Intent / Apps:** `services/desktop/src/{gate.rs,session.rs,intent.rs,apps.rs}`, `services/intent/`, `services/workspace/`
+- **Compositor Rendering Layers & Surfaces:** `services/compositor/src/{surface.rs,font.rs,theme.rs,layer/,scene/}`
+- **Host Integration Tests (`adapter-linux-sim`):** `kernel/adapters/linux-sim/src/platform/tests/{core_ipc.rs,drivers_dma.rs,storage_services.rs,desktop_ui.rs,x86_64.rs}`
+- **Build & Policy Automation:** `xtask/src/{cli.rs,cargo.rs,policy.rs,qemu.rs}`
+
+---
+
+## 4. Verification Checklist Before Finishing Code Changes
+
+- **Fast all-in-one host check (recommended during iteration):** `cargo xtask verify-host` *(runs `cargo fmt --check`, `cargo xtask policy`, host `cargo test`, and host + `adapter-x86_64` `cargo clippy -D warnings`)*
+- **Full cross-target lint (when bare-metal targets are installed):** `cargo xtask lint`
+- **Limine x86_64 ELF64 / USB ISO build:** `cargo xtask build-limine-x86_64 --release` / `cargo xtask eeepc-usb-image --release`

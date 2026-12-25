@@ -1,15 +1,15 @@
 //! Thin Classic PC hardware adapter (`profile-desktop`) for `adapter-x86_64`.
 //!
 //! Wires `badger-ps2` (i8042 keyboard + Elantech touchpad), CMOS RTC wall clock, ACPI `FACP`
-//! power management, APIC 100 Hz ticks, and a dirty-tracked UEFI GOP / Limine linear framebuffer
-//! (+ 12×12 saved-patch software cursor sprite) directly into the unified hardware-blind
-//! [`badger_desktop::GatedDesktop`] engine (`R10`, Plan 02).
+//! power management, APIC 100 Hz ticks, and a double-buffered diff-presenting UEFI GOP / Limine
+//! linear framebuffer (+ 12×12 saved-patch software cursor sprite) directly into the unified
+//! hardware-blind [`badger_desktop::GatedDesktop`] engine (`R10`, Plan 02).
 
 use core::arch::asm;
 use core::cell::{RefCell, UnsafeCell};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use badger_compositor::{Color, DirtyTrackedFramebuffer, Framebuffer, InputEvent, StatusTelemetry};
+use badger_compositor::{Color, Framebuffer, InputEvent, Rect, StatusTelemetry};
 use badger_core::{MachinePower, PowerFault, PowerTransition};
 use badger_desktop::{
     DesktopAccount, DesktopHostSlot, DesktopStorageSlots, GatedDesktop, KeyboardLayout,
@@ -22,8 +22,9 @@ use badger_ps2::{
 use badger_storage::ObjectStore;
 use badger_store::{BlockDevice as StoreBlockDevice, FakeRamDisk, LogStore};
 use badger_x86_64::{
-    AcpiPowerController, BgrSwizzledFramebuffer, BoundedPortBus, CmosRtc, FadtPowerDescriptor,
-    GopFramebuffer, GopPixelFormat, UefiFramebuffer, RTC_INDEX_PORT, RTC_PORT_SPAN,
+    AcpiPowerController, BgrSwizzledFramebuffer, BoundedPortBus, CmosRtc,
+    DoubleBufferedFramebuffer, FadtPowerDescriptor, GopFramebuffer, GopPixelFormat,
+    UefiFramebuffer, RTC_INDEX_PORT, RTC_PORT_SPAN,
 };
 
 use crate::{trap, CpuHalt, HardwarePortBus};
@@ -77,10 +78,163 @@ impl<T> OnceSlot<T> {
 type LiveRamDisk = FakeRamDisk<64>;
 type LiveLogStore = LogStore<&'static mut dyn StoreBlockDevice, 64, 32, 4, 8>;
 
-static X86_RAM_DISK: OnceSlot<LiveRamDisk> = OnceSlot::new(FakeRamDisk::new());
-static X86_LOG_STORE: OnceSlot<Option<RefCell<LiveLogStore>>> = OnceSlot::new(None);
-static X86_STORAGE_SLOTS: OnceSlot<DesktopStorageSlots> = OnceSlot::new(DesktopStorageSlots::new());
-static X86_HOST_SLOT: OnceSlot<DesktopHostSlot<'static>> = OnceSlot::new(DesktopHostSlot::new());
+/// Maximum resolution backed by `.bss` double-buffered shadow planes (`1920×1080` ≈ 7.9 MiB/plane).
+const MAX_SHADOW_WIDTH: u32 = 1920;
+const MAX_SHADOW_HEIGHT: u32 = 1080;
+const MAX_SHADOW_PIXELS: usize = (MAX_SHADOW_WIDTH as usize) * (MAX_SHADOW_HEIGHT as usize);
+
+/// Page-aligned `.bss` double-buffer pair backing flicker-free offscreen rendering & span-diff
+/// presentation (`1920×1080` ≈ 7.9 MiB/plane).
+#[repr(C, align(4096))]
+struct ShadowBuffers {
+    back: [u32; MAX_SHADOW_PIXELS],
+    presented: [u32; MAX_SHADOW_PIXELS],
+}
+
+impl ShadowBuffers {
+    const fn new() -> Self {
+        Self {
+            back: [0; MAX_SHADOW_PIXELS],
+            presented: [0; MAX_SHADOW_PIXELS],
+        }
+    }
+
+    fn planes_mut(&mut self) -> (&mut [u32], &mut [u32]) {
+        (&mut self.back, &mut self.presented)
+    }
+}
+
+/// Composition-root `.bss` arena holding all single-ownership desktop backing storage behind one
+/// [`OnceSlot`] (`G2`: claimed once at boot; zero `static` globals inside domain objects).
+struct DesktopArena {
+    ram_disk: LiveRamDisk,
+    log_store: Option<RefCell<LiveLogStore>>,
+    storage_slots: DesktopStorageSlots,
+    host_slot: DesktopHostSlot<'static>,
+    shadows: ShadowBuffers,
+}
+
+impl DesktopArena {
+    const fn new() -> Self {
+        Self {
+            ram_disk: FakeRamDisk::new(),
+            log_store: None,
+            storage_slots: DesktopStorageSlots::new(),
+            host_slot: DesktopHostSlot::new(),
+            shadows: ShadowBuffers::new(),
+        }
+    }
+
+    #[inline(never)]
+    fn mount_desktop(&'static mut self) -> (MountedDesktop<'static>, &'static mut ShadowBuffers) {
+        let disk: &'static mut dyn StoreBlockDevice = &mut self.ram_disk;
+        let store = LiveLogStore::format(disk, 6).expect("format x86_64 desktop badger-store");
+        let store_ref: &'static RefCell<dyn ObjectStore> =
+            self.log_store.insert(RefCell::new(store));
+        let mounted =
+            MountedDesktop::mount(store_ref, &mut self.storage_slots, &mut self.host_slot)
+                .expect("mount x86_64 badger-desktop");
+        (mounted, &mut self.shadows)
+    }
+}
+
+static X86_DESKTOP_ARENA: OnceSlot<DesktopArena> = OnceSlot::new(DesktopArena::new());
+
+/// Narrow 3-method polymorphic presentation contract decoupling desktop rendering from double-
+/// buffered vs. direct scanout implementations (`R14`, `R15`, zero enum type-switching).
+trait PresentableSurface {
+    fn canvas(&mut self) -> &mut dyn Framebuffer;
+    fn present_all(&mut self);
+    fn present_region(&mut self, region: Rect);
+}
+
+impl<F: Framebuffer> PresentableSurface for DoubleBufferedFramebuffer<'_, F> {
+    fn canvas(&mut self) -> &mut dyn Framebuffer {
+        self
+    }
+
+    fn present_all(&mut self) {
+        let _ = self.present();
+    }
+
+    fn present_region(&mut self, region: Rect) {
+        let _ = self.present_region(region);
+    }
+}
+
+/// Direct hardware scanout fallback implementing [`PresentableSurface`] when display dimensions
+/// exceed the `.bss` double-buffer capacity (`> 1920×1080`).
+struct DirectSurface<'a> {
+    front: &'a mut dyn Framebuffer,
+}
+
+impl<'a> DirectSurface<'a> {
+    const fn new(front: &'a mut dyn Framebuffer) -> Self {
+        Self { front }
+    }
+}
+
+impl PresentableSurface for DirectSurface<'_> {
+    fn canvas(&mut self) -> &mut dyn Framebuffer {
+        self.front
+    }
+
+    fn present_all(&mut self) {}
+
+    fn present_region(&mut self, _region: Rect) {}
+}
+
+/// RAII critical-section guard masking CPU interrupts on entry and restoring the prior
+/// `RFLAGS.IF` bit on [`Drop`], preventing fallback i8042 port polls from racing IRQ 1 / IRQ 12.
+struct IrqGuard {
+    restore_if: bool,
+}
+
+impl IrqGuard {
+    const RFLAGS_IF: u64 = 1 << 9;
+
+    #[inline]
+    fn enter() -> Self {
+        let rflags: u64;
+        // SAFETY: Ring-0 read of RFLAGS and masking of maskable IRQs preserves stack/memory safety.
+        unsafe {
+            asm!("pushfq", "pop {}", "cli", out(reg) rflags, options(preserves_flags));
+        }
+        Self {
+            restore_if: (rflags & Self::RFLAGS_IF) != 0,
+        }
+    }
+}
+
+impl Drop for IrqGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if self.restore_if {
+            // SAFETY: Re-enables IRQs strictly when they were already enabled prior to `enter()`.
+            unsafe {
+                asm!("sti", options(nomem, nostack));
+            }
+        }
+    }
+}
+
+/// Typed per-iteration update state replacing loose `(frame_dirty, cursor_moved)` booleans.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrameDemand {
+    Idle,
+    CursorOnly,
+    FullFrame,
+}
+
+impl FrameDemand {
+    const fn merge(self, next: Self) -> Self {
+        match (self, next) {
+            (Self::FullFrame, _) | (_, Self::FullFrame) => Self::FullFrame,
+            (Self::CursorOnly, _) | (_, Self::CursorOnly) => Self::CursorOnly,
+            (Self::Idle, Self::Idle) => Self::Idle,
+        }
+    }
+}
 
 /// Cached CMOS RTC `HH:MM` wall-clock formatter refreshing from ports `0x70`/`0x71`.
 struct LiveRtcClock {
@@ -199,6 +353,23 @@ impl CursorOverlay {
         }
     }
 
+    const fn has_moved_to(&self, x: u32, y: u32) -> bool {
+        self.x != x || self.y != y
+    }
+
+    const fn drawn_rect(&self) -> Option<Rect> {
+        if self.drawn {
+            Some(Rect::new(
+                self.x,
+                self.y,
+                CURSOR_SIZE as u32,
+                CURSOR_SIZE as u32,
+            ))
+        } else {
+            None
+        }
+    }
+
     fn restore(&mut self, fb: &mut dyn Framebuffer) {
         if !self.drawn {
             return;
@@ -244,55 +415,203 @@ impl CursorOverlay {
         }
         self.drawn = true;
     }
-}
 
-const fn to_ps2_layout(layout: KeyboardLayout) -> Ps2Layout {
-    match layout {
-        KeyboardLayout::UsQwerty => Ps2Layout::EnUs,
-        KeyboardLayout::DeQwertz => Ps2Layout::DeQwertz,
+    /// Paints the sprite onto `surface` and flushes the full frame (`Tell, don't ask`).
+    fn present_over(&mut self, surface: &mut dyn PresentableSurface, x: u32, y: u32) {
+        self.paint_at(surface.canvas(), x, y);
+        surface.present_all();
+    }
+
+    /// Moves the sprite when `(x, y)` changed and flushes strictly the old and new `12×12`
+    /// cursor rects, returning `true` when any scanout region was presented.
+    fn move_and_present(&mut self, surface: &mut dyn PresentableSurface, x: u32, y: u32) -> bool {
+        if !self.has_moved_to(x, y) {
+            return false;
+        }
+        let prev_rect = self.drawn_rect();
+        self.paint_at(surface.canvas(), x, y);
+        if let Some(prev) = prev_rect {
+            surface.present_region(prev);
+        }
+        if let Some(next) = self.drawn_rect() {
+            surface.present_region(next);
+        }
+        true
     }
 }
 
-#[inline(never)]
-fn mount_x86_desktop() -> MountedDesktop<'static> {
-    let disk: &'static mut dyn StoreBlockDevice = X86_RAM_DISK.take();
-    let store = LiveLogStore::format(disk, 6).expect("format x86_64 desktop badger-store");
-    let store_ref: &'static RefCell<dyn ObjectStore> =
-        X86_LOG_STORE.take().insert(RefCell::new(store));
-    MountedDesktop::mount(store_ref, X86_STORAGE_SLOTS.take(), X86_HOST_SLOT.take())
-        .expect("mount x86_64 badger-desktop")
+/// Immutable mapping between desktop [`KeyboardLayout`] and hardware [`Ps2Layout`].
+#[derive(Clone, Copy)]
+struct Ps2LayoutMapping {
+    layout: KeyboardLayout,
 }
 
-fn dispatch_input<D, C>(
-    gated: &mut GatedDesktop<'_, AcpiPowerMachine>,
-    input: InputEvent,
-    screen: ScreenSize,
-    ps2: &mut Ps2InputDevice<D, C>,
-    power: AcpiPowerMachine,
-) -> bool {
-    if let InputEvent::Key(stroke) = input {
-        let mods = stroke.modifiers();
-        if mods.ctrl() && mods.alt() {
-            match stroke.resolved_char() {
-                Some('p' | 'P') => power.execute_now(PowerTransition::PowerOff),
-                Some('r' | 'R') => power.execute_now(PowerTransition::Restart),
-                _ => {}
+impl Ps2LayoutMapping {
+    const fn new(layout: KeyboardLayout) -> Self {
+        Self { layout }
+    }
+
+    const fn into_ps2(self) -> Ps2Layout {
+        match self.layout {
+            KeyboardLayout::UsQwerty => Ps2Layout::EnUs,
+            KeyboardLayout::DeQwertz => Ps2Layout::DeQwertz,
+        }
+    }
+}
+
+/// Encapsulated live x86_64 interactive desktop session coordinating input, clocks, rendering,
+/// and low-power idle sleeps with strictly 5 cohesive attributes and zero static references (`R14`).
+struct InteractiveDesktop<'s, 'g, D, C> {
+    surface: &'s mut dyn PresentableSurface,
+    gated: GatedDesktop<'g, AcpiPowerMachine>,
+    ps2: Ps2InputDevice<D, C>,
+    clock: LiveRtcClock,
+    cursor: CursorOverlay,
+}
+
+impl<'s, 'g, D, C> InteractiveDesktop<'s, 'g, D, C> {
+    const fn new(
+        surface: &'s mut dyn PresentableSurface,
+        gated: GatedDesktop<'g, AcpiPowerMachine>,
+        ps2: Ps2InputDevice<D, C>,
+        clock: LiveRtcClock,
+        cursor: CursorOverlay,
+    ) -> Self {
+        Self {
+            surface,
+            gated,
+            ps2,
+            clock,
+            cursor,
+        }
+    }
+}
+
+impl<D: badger_x86_64::PortBus, C: badger_x86_64::PortBus> InteractiveDesktop<'_, '_, D, C> {
+    fn run(mut self) -> ! {
+        self.present_full_frame();
+        loop {
+            let demand = self.poll_demand();
+            self.apply_demand(demand);
+        }
+    }
+
+    fn screen(&mut self) -> ScreenSize {
+        let fb = self.surface.canvas();
+        ScreenSize::new(fb.width(), fb.height())
+    }
+
+    fn poll_demand(&mut self) -> FrameDemand {
+        let mut demand = FrameDemand::Idle;
+
+        // 1. Drain PS/2 bytes captured asynchronously by IRQ 1 / IRQ 12 ISR.
+        while let Some((is_aux, byte)) = trap::pop_ps2_irq_byte() {
+            let packet = if is_aux {
+                Ps2PacketByte::AuxMouse(byte)
+            } else {
+                Ps2PacketByte::Keyboard(byte)
+            };
+            if let Some(ev) = self.ps2.feed_packet(packet) {
+                demand = self.absorb_ps2(demand, ev);
             }
         }
+
+        // 2. Fallback non-blocking i8042 poll (IRQs briefly masked to avoid racing IRQ 1/12 ISR).
+        loop {
+            let polled = {
+                let _irq_guard = IrqGuard::enter();
+                self.ps2.poll_next()
+            };
+            let Ok(Some(ev)) = polled else {
+                break;
+            };
+            demand = self.absorb_ps2(demand, ev);
+        }
+
+        // 3. Drive real monotonic APIC ticks (AutoSave + rail peek) and CMOS RTC wall clock.
+        let ticks = trap::timer_ticks();
+        let now_ms = ticks.saturating_mul(MS_PER_APIC_TICK);
+        if self.gated.observe_tick(now_ms) || self.clock.poll_if_due(ticks) {
+            demand = demand.merge(FrameDemand::FullFrame);
+        }
+
+        demand
     }
-    let changed = gated.apply(input, screen);
-    if changed {
-        let desired = to_ps2_layout(gated.active_keyboard());
-        if ps2.layout() != desired {
-            ps2.set_layout(desired);
+
+    fn absorb_ps2(&mut self, demand: FrameDemand, ev: Ps2Event) -> FrameDemand {
+        match ev {
+            Ps2Event::Input(input) => {
+                let mut next = demand;
+                if self.dispatch_input(input) {
+                    next = next.merge(FrameDemand::FullFrame);
+                }
+                let (cx, cy) = self.ps2.cursor();
+                if self.cursor.has_moved_to(cx, cy) {
+                    next = next.merge(FrameDemand::CursorOnly);
+                }
+                next
+            }
+            Ps2Event::PointerMoved { .. } => demand.merge(FrameDemand::CursorOnly),
         }
     }
-    changed
+
+    fn dispatch_input(&mut self, input: InputEvent) -> bool {
+        if let InputEvent::Key(stroke) = input {
+            let mods = stroke.modifiers();
+            if mods.ctrl() && mods.alt() {
+                let power = *self.gated.power_machine();
+                match stroke.resolved_char() {
+                    Some('p' | 'P') => power.execute_now(PowerTransition::PowerOff),
+                    Some('r' | 'R') => power.execute_now(PowerTransition::Restart),
+                    _ => {}
+                }
+            }
+        }
+        let screen = self.screen();
+        let changed = self.gated.apply(input, screen);
+        if changed {
+            let desired = Ps2LayoutMapping::new(self.gated.active_keyboard()).into_ps2();
+            if self.ps2.layout() != desired {
+                self.ps2.set_layout(desired);
+            }
+        }
+        changed
+    }
+
+    fn apply_demand(&mut self, demand: FrameDemand) {
+        let (nx, ny) = self.ps2.cursor();
+        match demand {
+            FrameDemand::FullFrame => self.present_full_frame(),
+            FrameDemand::CursorOnly => {
+                if !self.cursor.move_and_present(self.surface, nx, ny) {
+                    Self::sleep_until_irq();
+                }
+            }
+            FrameDemand::Idle => Self::sleep_until_irq(),
+        }
+    }
+
+    fn present_full_frame(&mut self) {
+        let (nx, ny) = self.ps2.cursor();
+        self.cursor.restore(self.surface.canvas());
+        let _ = self.gated.render_into(
+            self.surface.canvas(),
+            StatusTelemetry::new(self.clock.as_str(), self.ps2.layout().label(), false, 100),
+        );
+        self.cursor.present_over(self.surface, nx, ny);
+    }
+
+    fn sleep_until_irq() {
+        let _ = trap::take_pending_irq_mask();
+        // SAFETY: Ring-0 low-power sleep until next APIC timer / PS/2 IRQ wakes the CPU.
+        unsafe {
+            asm!("sti", "hlt", options(nomem, nostack));
+        }
+    }
 }
 
-/// Runs the live interactive desktop loop over `fb_info` + `pixels` using PS/2 keyboard &
-/// Elantech touchpad input, live CMOS RTC wall-clock updates, APIC 100 Hz timer ticks, and ACPI
-/// `FACP` power controls over the unified hardware-blind `badger-desktop` engine.
+/// Composition-root entry point wiring the linear GOP/Limine framebuffer, `.bss` shadow buffers,
+/// PS/2 keyboard & touchpad, CMOS RTC, and ACPI `FACP` power controls into [`InteractiveDesktop`].
 pub fn run_interactive_desktop(
     fb_info: UefiFramebuffer,
     pixels: &mut [u32],
@@ -302,9 +621,32 @@ pub fn run_interactive_desktop(
         crate::CpuHalt::new().forever()
     };
     let mut swizzled = BgrSwizzledFramebuffer::new(&mut base as &mut dyn Framebuffer);
-    let fb: &mut dyn Framebuffer = match fb_info.format() {
+    let front: &mut dyn Framebuffer = match fb_info.format() {
         GopPixelFormat::Bgrx8888 => swizzled.inner_mut(),
         GopPixelFormat::Rgbx8888 => &mut swizzled,
+    };
+
+    let (mounted, shadows) = X86_DESKTOP_ARENA.take().mount_desktop();
+    let (back, presented) = shadows.planes_mut();
+    let required = (front.width() as usize).saturating_mul(front.height() as usize);
+    let (mut buffered_slot, mut direct_slot) = if front.width() > 0
+        && front.height() > 0
+        && required <= back.len()
+        && required <= presented.len()
+    {
+        (
+            Some(
+                DoubleBufferedFramebuffer::new(front, back, presented)
+                    .expect("validated double-buffer dimensions"),
+            ),
+            None,
+        )
+    } else {
+        (None, Some(DirectSurface::new(front)))
+    };
+    let surface: &mut dyn PresentableSurface = match buffered_slot.as_mut() {
+        Some(buffered) => buffered,
+        None => direct_slot.as_mut().expect("fallback direct surface"),
     };
 
     let controller = I8042Controller::new(
@@ -319,11 +661,9 @@ pub fn run_interactive_desktop(
     );
     let _ = ps2.initialize();
 
-    let power = AcpiPowerMachine::new(fadt);
-    let mounted = mount_x86_desktop();
-    let mut gated = GatedDesktop::bootstrap_welcome(
+    let gated = GatedDesktop::bootstrap_welcome(
         mounted,
-        power,
+        AcpiPowerMachine::new(fadt),
         ProvisionedAuthority::new(X86_AUTHORITY_SEED).into_authority(),
         DesktopAccount::mario(),
         b"password",
@@ -331,90 +671,13 @@ pub fn run_interactive_desktop(
         "Asus Eee PC 1015PX",
         WELCOME_NOTE_BODY,
     );
-    let screen = ScreenSize::new(fb_info.width(), fb_info.height());
-    let mut rtc_clock = LiveRtcClock::new();
     let (cx, cy) = ps2.cursor();
-    let mut cursor = CursorOverlay::new(cx, cy);
-
-    {
-        let mut tracked = DirtyTrackedFramebuffer::new(&mut *fb);
-        let _ = gated.render_into(
-            &mut tracked,
-            StatusTelemetry::new(rtc_clock.as_str(), ps2.layout().label(), false, 100),
-        );
-    }
-    cursor.paint_at(fb, cx, cy);
-
-    loop {
-        let mut frame_dirty = false;
-        let mut cursor_moved = false;
-
-        // 1. Drain any PS/2 bytes captured asynchronously by IRQ 1 / IRQ 12 ISR.
-        while let Some((is_aux, byte)) = trap::pop_ps2_irq_byte() {
-            let packet = if is_aux {
-                Ps2PacketByte::AuxMouse(byte)
-            } else {
-                Ps2PacketByte::Keyboard(byte)
-            };
-            if let Some(ev) = ps2.feed_packet(packet) {
-                match ev {
-                    Ps2Event::Input(input) => {
-                        if dispatch_input(&mut gated, input, screen, &mut ps2, power) {
-                            frame_dirty = true;
-                        }
-                        cursor_moved = true;
-                    }
-                    Ps2Event::PointerMoved { .. } => {
-                        cursor_moved = true;
-                    }
-                }
-            }
-        }
-
-        // 2. Also poll i8042 directly in case firmware routed IRQ 1/12 through an alternate GSI.
-        while let Ok(Some(ev)) = ps2.poll_next() {
-            match ev {
-                Ps2Event::Input(input) => {
-                    if dispatch_input(&mut gated, input, screen, &mut ps2, power) {
-                        frame_dirty = true;
-                    }
-                    cursor_moved = true;
-                }
-                Ps2Event::PointerMoved { .. } => {
-                    cursor_moved = true;
-                }
-            }
-        }
-
-        // 3. Drive real monotonic clock ticks (AutoSave + rail peek) and CMOS RTC wall clock.
-        let ticks = trap::timer_ticks();
-        let now_ms = ticks.saturating_mul(MS_PER_APIC_TICK);
-        if gated.observe_tick(now_ms) {
-            frame_dirty = true;
-        }
-        if rtc_clock.poll_if_due(ticks) {
-            frame_dirty = true;
-        }
-
-        let (nx, ny) = ps2.cursor();
-        if frame_dirty {
-            cursor.restore(fb);
-            {
-                let mut tracked = DirtyTrackedFramebuffer::new(&mut *fb);
-                let _ = gated.render_into(
-                    &mut tracked,
-                    StatusTelemetry::new(rtc_clock.as_str(), ps2.layout().label(), false, 100),
-                );
-            }
-            cursor.paint_at(fb, nx, ny);
-        } else if cursor_moved {
-            cursor.paint_at(fb, nx, ny);
-        } else {
-            let _ = trap::take_pending_irq_mask();
-            // SAFETY: Ring-0 low-power sleep until next APIC timer / PS/2 IRQ wakes the CPU.
-            unsafe {
-                asm!("sti", "hlt", options(nomem, nostack));
-            }
-        }
-    }
+    InteractiveDesktop::new(
+        surface,
+        gated,
+        ps2,
+        LiveRtcClock::new(),
+        CursorOverlay::new(cx, cy),
+    )
+    .run()
 }

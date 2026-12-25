@@ -1031,7 +1031,9 @@ mod tests {
             engine.record_selection("einstellungen", IntentKind::SystemSettings);
         }
         let warm = engine.rank("");
-        assert!(warm.iter().any(|s| s.intent() == IntentKind::SystemSettings));
+        assert!(warm
+            .iter()
+            .any(|s| s.intent() == IntentKind::SystemSettings));
     }
 
     #[test]

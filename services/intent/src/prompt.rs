@@ -592,11 +592,26 @@ mod tests {
         let de = DesktopCommands::with_content(&GermanPack::new());
 
         // Without trailing separator whitespace, partial or full words remain Plain text.
-        assert_eq!(IntentPrompt::recognize("title", &en), IntentPrompt::Plain("title"));
-        assert_eq!(IntentPrompt::recognize("search", &en), IntentPrompt::Plain("search"));
-        assert_eq!(IntentPrompt::recognize("web", &en), IntentPrompt::Plain("web"));
-        assert_eq!(IntentPrompt::recognize("calc", &en), IntentPrompt::Plain("calc"));
-        assert_eq!(IntentPrompt::recognize("tag", &en), IntentPrompt::Plain("tag"));
+        assert_eq!(
+            IntentPrompt::recognize("title", &en),
+            IntentPrompt::Plain("title")
+        );
+        assert_eq!(
+            IntentPrompt::recognize("search", &en),
+            IntentPrompt::Plain("search")
+        );
+        assert_eq!(
+            IntentPrompt::recognize("web", &en),
+            IntentPrompt::Plain("web")
+        );
+        assert_eq!(
+            IntentPrompt::recognize("calc", &en),
+            IntentPrompt::Plain("calc")
+        );
+        assert_eq!(
+            IntentPrompt::recognize("tag", &en),
+            IntentPrompt::Plain("tag")
+        );
 
         // English defaults work in BOTH English and German packs.
         assert_eq!(

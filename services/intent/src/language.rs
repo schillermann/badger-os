@@ -348,13 +348,7 @@ impl CommandVocabulary {
     /// universal English defaults.
     #[must_use]
     pub const fn german() -> Self {
-        Self::new(
-            &["titel", "umbenennen"],
-            &[],
-            &["suche"],
-            &[],
-            &["rechner"],
-        )
+        Self::new(&["titel", "umbenennen"], &[], &["suche"], &[], &["rechner"])
     }
 
     /// Active-language aliases for `kind` (empty when only English defaults apply).

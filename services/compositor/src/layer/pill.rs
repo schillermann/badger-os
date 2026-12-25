@@ -361,7 +361,12 @@ impl Drawable for PillActionCluster<'_> {
         if let Some(lang_rect) = self.geom.language_button() {
             if self.focused_action == Some(StatusPillAction::Language) {
                 FocusedPillTrigger::new(
-                    LanguageBadge::new(lang_rect, self.language_label, self.theme.accent, self.theme),
+                    LanguageBadge::new(
+                        lang_rect,
+                        self.language_label,
+                        self.theme.accent,
+                        self.theme,
+                    ),
                     lang_rect,
                     self.theme,
                 )

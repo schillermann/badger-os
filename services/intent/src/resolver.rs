@@ -1266,7 +1266,11 @@ impl<'a, R, const MAX_RECORDS: usize> ContentSearchLookup<'a, R, MAX_RECORDS> {
                 base.iter()
                     .find(|p| p.action() == ResolvedAction::BuiltIn(IntentKind::ContentLibrary))
                     .unwrap_or_else(|| {
-                        RankedProposal::new(ResolvedAction::BuiltIn(IntentKind::ContentLibrary), 50, 19)
+                        RankedProposal::new(
+                            ResolvedAction::BuiltIn(IntentKind::ContentLibrary),
+                            50,
+                            19,
+                        )
                     })
             });
         let mut library_included = false;
@@ -1853,7 +1857,10 @@ impl<'a, R, const MAX_RECORDS: usize> IntentCommandLookup<'a, R, MAX_RECORDS> {
         for record in self.catalog.records() {
             let score = if text_matches_needle(record.title().as_str(), needle) {
                 140
-            } else if record.tags().any(|tag| text_matches_needle(tag.as_str(), needle)) {
+            } else if record
+                .tags()
+                .any(|tag| text_matches_needle(tag.as_str(), needle))
+            {
                 130
             } else if self.body.body_matches(record.hash(), needle) {
                 115
@@ -1947,7 +1954,9 @@ impl<R: IntentLookup, const MAX_RECORDS: usize> IntentLookup
         if let Some(invocation) = WebCommand::with_vocabulary(self.vocab).recognize(query) {
             let mut out = ProposalList::empty();
             out.push(RankedProposal::new(
-                ResolvedAction::WebQuery(FixedStr::from_str_truncating(invocation.argument().trim())),
+                ResolvedAction::WebQuery(FixedStr::from_str_truncating(
+                    invocation.argument().trim(),
+                )),
                 99,
                 160,
             ));
@@ -3076,7 +3085,11 @@ mod tests {
             &catalog,
         );
         assert!(!matches!(
-            en_renamer.resolve("titel Sommerurlaub").top().unwrap().action(),
+            en_renamer
+                .resolve("titel Sommerurlaub")
+                .top()
+                .unwrap()
+                .action(),
             ResolvedAction::RenameContent { .. }
         ));
 
@@ -3108,7 +3121,9 @@ mod tests {
     #[test]
     fn empty_query_surfaces_recent_saved_files_and_keeps_content_library_reachable() {
         use crate::language::GermanPack;
-        use badger_storage::{ContentCatalog, ContentHash, ContentKind, ContentRecord, ContentTitle};
+        use badger_storage::{
+            ContentCatalog, ContentHash, ContentKind, ContentRecord, ContentTitle,
+        };
 
         // 1. Empty catalog falls through directly to starter defaults (including ContentLibrary).
         let mut engine = Intents::for_language(GermanPack::new());
@@ -3257,7 +3272,9 @@ mod tests {
     #[test]
     fn intent_command_lookup_handles_web_fulltext_search_calc_and_self_teaching_proposals() {
         use crate::language::{EnglishPack, GermanPack};
-        use badger_storage::{ContentCatalog, ContentHash, ContentKind, ContentRecord, ContentTitle};
+        use badger_storage::{
+            ContentCatalog, ContentHash, ContentKind, ContentRecord, ContentTitle,
+        };
 
         struct FakeCalc;
         impl InlineAnswerSource for FakeCalc {
@@ -3366,11 +3383,21 @@ mod tests {
             ResolvedAction::WebQuery(_)
         ));
         assert_eq!(
-            en_cmds.resolve("42 * 13").top().unwrap().label_for(&en_pack).as_str(),
+            en_cmds
+                .resolve("42 * 13")
+                .top()
+                .unwrap()
+                .label_for(&en_pack)
+                .as_str(),
             "calc 42 * 13 = 546"
         );
         assert_eq!(
-            en_cmds.resolve("Steuerberater").get(1).unwrap().label_for(&en_pack).as_str(),
+            en_cmds
+                .resolve("Steuerberater")
+                .get(1)
+                .unwrap()
+                .label_for(&en_pack)
+                .as_str(),
             "search Steuerberater"
         );
     }

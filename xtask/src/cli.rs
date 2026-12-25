@@ -4,8 +4,8 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use crate::cargo::{
-    ArtifactProfile, DebugProfile, EeepcUsbImageTask, HostSuite, KernelCompilation, LinuxDesktop,
-    LinuxShell, LinuxSimulation, QualityGate, ReleaseProfile, RiscvKernelCompilation,
+    ArtifactProfile, DebugProfile, EeepcUsbImageTask, HostSuite, HostVerifyGate, KernelCompilation,
+    LinuxDesktop, LinuxShell, LinuxSimulation, QualityGate, ReleaseProfile, RiscvKernelCompilation,
     UefiEspImageTask, VirtualBoxImageTask, WatchedBuild, WatchedLimineBuild, WatchedRiscvBuild,
     WatchedUefiStubBuild, WatchedUserX86Build, WatchedX86Build, WorkspaceCheck,
 };
@@ -48,6 +48,7 @@ SUBCOMMANDS:
     shell         Launch the interactive Badger OS shell natively on Linux via `adapter-linux-sim`
     desktop       Launch the keyboard-first Classic PC desktop prototype (`badger-desktop-shell`)
     test          Run fmt, clippy, build policies, host tests, Linux sim, AArch64/RISC-V builds & QEMU smoke tests
+    verify-host   Fast host verification (fmt, policy, host tests, host + adapter-x86_64 clippy)
     lint          Run formatting (`cargo fmt --check`), Clippy (`-D warnings`) & build policy audits
     policy        Verify build-time security policies (`#![forbid(unsafe_code)]`, `badger-dma`, `#![no_std]`)
     check         Type-check all host crates, `adapter-aarch64`, and `adapter-riscv64`
@@ -312,6 +313,11 @@ impl<'a> CliTask<'a> {
                 ];
                 TimedTask::new("verification suite", TaskPipeline::new(&steps)).perform()
             }
+            "verify-host" => TimedTask::new(
+                "host verification",
+                HostVerifyGate::new(self.workspace),
+            )
+            .perform(),
             "lint" => TimedTask::new("quality gate", QualityGate::new(self.workspace)).perform(),
             "policy" => TimedTask::new(
                 "build policy verification",
@@ -400,6 +406,7 @@ mod tests {
         assert!(text.contains("eeepc-usb-image"));
         assert!(text.contains("run-limine-x86_64"));
         assert!(text.contains("smoke-limine-x86_64"));
+        assert!(text.contains("verify-host"));
     }
 
     #[test]

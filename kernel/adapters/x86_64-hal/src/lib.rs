@@ -47,8 +47,9 @@ pub use apic::{
 pub use context::{CanonicalContextBank, CountedContextBank, X86ContextBank};
 #[cfg(feature = "gop")]
 pub use gop::{
-    BgrSwizzledFramebuffer, ClippedGopFramebuffer, CountedGopFramebuffer, FakeGopFramebuffer,
-    GopFault, GopFramebuffer, GopSnapshotHash, SwizzledColor,
+    BgrSwizzledFramebuffer, ClippedGopFramebuffer, CountedGopFramebuffer,
+    DoubleBufferedFramebuffer, FakeGopFramebuffer, GopFault, GopFramebuffer, GopSnapshotHash,
+    PresentReport, SwizzledColor,
 };
 pub use idt::{
     IdtEntry, IdtTable, IdtrDescriptor, PageFaultCode, RingTrapQueue, X86SyscallAbi, X86TrapFrame,

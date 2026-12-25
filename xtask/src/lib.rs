@@ -10,9 +10,9 @@ pub mod task;
 
 pub use cargo::{
     ArtifactProfile, Bootx64PayloadSource, ClippyAudit, DebugProfile, FallbackPeStubPayload,
-    FilePreferredPayload, FormatAudit, HostSuite, KernelCompilation, LinuxDesktop, LinuxSimulation,
-    QualityGate, ReleaseProfile, UefiStubCompilation, WatchedBuild, WatchedUefiStubBuild,
-    WorkspaceCheck,
+    FilePreferredPayload, FormatAudit, HostClippyAudit, HostSuite, HostVerifyGate,
+    KernelCompilation, LinuxDesktop, LinuxSimulation, QualityGate, ReleaseProfile,
+    UefiStubCompilation, WatchedBuild, WatchedUefiStubBuild, WorkspaceCheck,
 };
 pub use cli::{CliTask, ExitStatus, UsageManual};
 pub use policy::{

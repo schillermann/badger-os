@@ -483,6 +483,131 @@ impl Task for ClippyAudit<'_> {
     }
 }
 
+/// Envelope enforcing zero Clippy warnings (`-D warnings`) strictly on host-compilable crates
+/// plus `adapter-x86_64` (`profile-desktop` + `profile-headless`, `--lib`), requiring no cross
+/// targets for rapid edit-verify loops (`cargo xtask verify-host`).
+pub struct HostClippyAudit<'a> {
+    workspace: &'a Path,
+}
+
+impl<'a> HostClippyAudit<'a> {
+    /// Code-free primary constructor binding `workspace`.
+    pub const fn new(workspace: &'a Path) -> Self {
+        Self { workspace }
+    }
+}
+
+impl Task for HostClippyAudit<'_> {
+    fn perform(&self) -> Result<(), String> {
+        let host = StaticProcess::new(
+            self.workspace,
+            "cargo",
+            &[
+                "clippy",
+                "--workspace",
+                "--exclude",
+                "adapter-aarch64",
+                "--exclude",
+                "adapter-riscv64",
+                "--exclude",
+                "adapter-x86_64",
+                "--exclude",
+                "boot-limine-x86_64",
+                "--exclude",
+                "boot-uefi-x86_64",
+                "--exclude",
+                "badger-app-demo-calc",
+                "--exclude",
+                "badger-app-demo-echo",
+                "--exclude",
+                "badger-app-ipc-client",
+                "--exclude",
+                "badger-app-ipc-server",
+                "--exclude",
+                "badger-driver-pl011",
+                "--exclude",
+                "badger-driver-rpi-sd",
+                "--exclude",
+                "badger-driver-virtio-blk",
+                "--exclude",
+                "badger-driver-virtio-net",
+                "--all-targets",
+                "--",
+                "-D",
+                "warnings",
+            ],
+        );
+        let x86_desktop = StaticProcess::new(
+            self.workspace,
+            "cargo",
+            &[
+                "clippy",
+                "--package",
+                "adapter-x86_64",
+                "--lib",
+                "--no-default-features",
+                "--features",
+                "profile-desktop",
+                "--",
+                "-D",
+                "warnings",
+            ],
+        );
+        let x86_headless = StaticProcess::new(
+            self.workspace,
+            "cargo",
+            &[
+                "clippy",
+                "--package",
+                "adapter-x86_64",
+                "--lib",
+                "--no-default-features",
+                "--features",
+                "profile-headless",
+                "--",
+                "-D",
+                "warnings",
+            ],
+        );
+        TaskPipeline::new(&[&host, &x86_desktop, &x86_headless]).perform()
+    }
+}
+
+/// Fast single-command host verification gate (`FormatAudit` + `WorkspacePolicyAudit` +
+/// `HostSuite` + `HostClippyAudit`) for rapid iteration without QEMU or cross-target overhead.
+pub struct HostVerifyGate<'a> {
+    workspace: &'a Path,
+}
+
+impl<'a> HostVerifyGate<'a> {
+    /// Code-free primary constructor binding `workspace`.
+    pub const fn new(workspace: &'a Path) -> Self {
+        Self { workspace }
+    }
+}
+
+impl Task for HostVerifyGate<'_> {
+    fn perform(&self) -> Result<(), String> {
+        let fmt = AnnouncedTask::new(
+            "Checking formatting (cargo fmt --check)",
+            FormatAudit::new(self.workspace),
+        );
+        let policy = AnnouncedTask::new(
+            "Verifying build security policies (forbid(unsafe_code) & badger-dma)",
+            WorkspacePolicyAudit::new(self.workspace),
+        );
+        let tests = AnnouncedTask::new(
+            "Running host unit & simulation tests",
+            HostSuite::new(self.workspace),
+        );
+        let clippy = AnnouncedTask::new(
+            "Auditing host & adapter-x86_64 lints (cargo clippy -D warnings)",
+            HostClippyAudit::new(self.workspace),
+        );
+        TaskPipeline::new(&[&fmt, &policy, &tests, &clippy]).perform()
+    }
+}
+
 /// Envelope guarding code style, static analysis, and build verification policies
 /// (`FormatAudit` + `ClippyAudit` + `WorkspacePolicyAudit`).
 pub struct QualityGate<'a> {
