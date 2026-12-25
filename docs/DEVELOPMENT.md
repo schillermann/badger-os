@@ -167,6 +167,46 @@ qemu-system-aarch64 \
   -kernel kernel8.img
 ```
 
+### D. Bootable USB Stick on Real `x86_64` Hardware (Legacy BIOS + UEFI)
+
+Badger OS can build a hybrid Legacy BIOS + UEFI Limine ISO (`target/badger-eeepc-1015px.iso`) to boot directly on bare-metal 64-bit `x86_64` PCs such as the **Asus Eee PC 1015PX**—without Linux.
+
+1. **Install prerequisites** (if not already installed from [Setup & Prerequisites](#setup--prerequisites)):
+
+   ```bash
+   sudo apt update
+   sudo apt install xorriso build-essential git
+   rustup target add x86_64-unknown-none
+   ```
+
+2. **Build the hybrid ISO image** (`1024×600×32`, `profile-desktop`):
+
+   ```bash
+   cargo xtask eeepc-usb-image --release
+   ```
+
+   *(Optional: verify the ISO in Legacy-BIOS QEMU before flashing with `cargo xtask run-limine-x86_64` or `cargo xtask smoke-limine-x86_64`.)*
+
+3. **Identify your USB stick and flash the raw image:**
+
+   ```bash
+   # Inspect connected block devices carefully BEFORE running dd!
+   lsblk
+
+   # Replace /dev/sdX with the whole USB device (e.g. /dev/sdb — NOT /dev/sdb1).
+   # WARNING: This permanently overwrites all data on /dev/sdX.
+   sudo dd if=target/badger-eeepc-1015px.iso of=/dev/sdX bs=4M status=progress oflag=sync
+   ```
+
+4. **Boot from the USB stick:**
+   * Insert the stick into the target PC and open the firmware boot menu (on the **Asus Eee PC 1015PX**, press `ESC` immediately after power-on and select the USB stick).
+   * Limine automatically boots `Badger OS (Asus Eee PC 1015PX - x86_64)` after 2 seconds into 64-bit Long Mode.
+
+5. **What to expect in the live session:**
+   * **Interactive Desktop:** `badger-text` welcome note, `Alt+Space` Intent overlay (with inline calculator), `Alt+T` Split View, `badger-calc`, light/dark/high-contrast themes, `EN/DE` keyboard layout pill, and live CMOS RTC clock (`HH:MM`).
+   * **Power Control (ACPI):** `Ctrl+Alt+P` (or Intent `poweroff` / `shutdown` / `herunterfahren`) powers off cleanly; `Ctrl+Alt+R` (or `reboot` / `restart` / `neustart`) reboots.
+   * **Current Hardware Scope:** Pure **RAM live session**—the internal SATA/AHCI disk is probed read-only and never modified, so any existing OS remains untouched (and notes are not persisted across reboots yet). Input uses **PS/2 (`i8042`)** keyboard and touchpad; USB-HID, networking, audio, and multicore SMP are not enabled on bare-metal `x86_64` yet.
+
 ## Verification & Quality Gate
 
 ```bash
