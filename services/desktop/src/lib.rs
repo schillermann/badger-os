@@ -24,11 +24,12 @@ pub mod setup;
 mod tests;
 
 use badger_compositor::Rect;
+pub use badger_privacy::UserSession;
 
 pub use accounts::{
     AccountEntry, AccountFault, AccountName, AccountRegistry, AccountVault,
-    ACCOUNTS_MAX_WIRE_BYTES, DEFAULT_REALM_QUOTA, DEVICE_ACCOUNTS_ROOT, MAX_ACCOUNT_NAME_LEN,
-    MAX_DESKTOP_ACCOUNTS, REALM_KDF_ROUNDS,
+    ACCOUNTS_MAX_WIRE_BYTES, DEFAULT_REALM_QUOTA, DEVICE_ACCOUNTS_ROOT, LIVE_DEMO_OWNER_NAME,
+    LIVE_DEMO_PASSPHRASE, MAX_ACCOUNT_NAME_LEN, MAX_DESKTOP_ACCOUNTS, REALM_KDF_ROUNDS,
 };
 pub use apps::{
     AppSlot, AutoSavedHost, ChromedNoteHost, DesktopHostSlot, DesktopNoteArchive,

@@ -443,6 +443,32 @@ impl<'a> GateUserHeader<'a> {
     }
 }
 
+/// Immutable Sign-In status feedback pairing semantic [`RealmGateStatus`] with an optional
+/// caller-supplied override hint (e.g. a Live-Demo password reminder) without hardcoding demo
+/// credentials inside the compositor (`G4`, `R14`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GateFeedback<'a> {
+    status: RealmGateStatus,
+    hint: Option<&'a str>,
+}
+
+impl<'a> GateFeedback<'a> {
+    const fn new(status: RealmGateStatus, hint: Option<&'a str>) -> Self {
+        Self { status, hint }
+    }
+
+    const fn status(self) -> RealmGateStatus {
+        self.status
+    }
+
+    const fn text(self) -> &'a str {
+        match self.hint {
+            Some(hint) => hint,
+            None => self.status.label(),
+        }
+    }
+}
+
 /// Immutable per-frame snapshot of the Sign-In / Realm Gate (strictly 5 cohesive fields).
 ///
 /// Raw password bytes never enter this scene; only `masked_len` is exposed for bullet rendering.
@@ -450,7 +476,7 @@ impl<'a> GateUserHeader<'a> {
 pub struct RealmGateScene<'a> {
     user: GateUserHeader<'a>,
     masked_len: usize,
-    status: RealmGateStatus,
+    feedback: GateFeedback<'a>,
     chrome: GateChrome,
     theme: DesktopTheme,
 }
@@ -468,7 +494,7 @@ impl<'a> RealmGateScene<'a> {
         Self {
             user: GateUserHeader::single(user_label),
             masked_len,
-            status,
+            feedback: GateFeedback::new(status, None),
             chrome,
             theme,
         }
@@ -498,6 +524,14 @@ impl<'a> RealmGateScene<'a> {
         self
     }
 
+    /// Returns a copy overriding the rendered status line text while preserving semantic
+    /// [`RealmGateStatus`] coloring and error semantics.
+    #[must_use]
+    pub const fn with_status_hint(mut self, hint: &'a str) -> Self {
+        self.feedback = GateFeedback::new(self.feedback.status(), Some(hint));
+        self
+    }
+
     /// Display label of the target user account (e.g. `"MARIO"`).
     #[must_use]
     pub const fn user_label(&self) -> &'a str {
@@ -519,7 +553,13 @@ impl<'a> RealmGateScene<'a> {
     /// Current authentication feedback status.
     #[must_use]
     pub const fn status(&self) -> RealmGateStatus {
-        self.status
+        self.feedback.status()
+    }
+
+    /// Human-readable status text rendered below the Sign-In button.
+    #[must_use]
+    pub const fn status_text(&self) -> &'a str {
+        self.feedback.text()
     }
 
     /// Sign-In chrome state (keyboard focus and corner Power menu popover).

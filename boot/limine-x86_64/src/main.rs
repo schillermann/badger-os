@@ -23,7 +23,7 @@ mod ffi;
 
 use core::panic::PanicInfo;
 
-use adapter_x86_64::{badger_x86_entry_with_update, report_panic, CpuHalt, HardwarePortBus};
+use adapter_x86_64::{badger_x86_entry_with_options, report_panic, CpuHalt, HardwarePortBus};
 use badger_core::Scribe;
 use badger_x86_64::{
     BoundedPortBus, Com1Serial, CrlfConsole, LimineBootFault, COM1_BASE_PORT, COM1_PORT_SPAN,
@@ -42,16 +42,17 @@ impl LimineStubEntry {
     fn launch(self) -> ! {
         let handoff = LimineBootReader::new().read_snapshot().and_then(|snap| {
             let update_module = snap.update_module();
+            let boot_mode = snap.boot_mode();
             #[cfg(feature = "profile-desktop")]
             let base = snap.into_desktop_handoff();
             #[cfg(feature = "profile-headless")]
             let base = snap.into_headless_handoff();
-            base.map(|(boot_info, phys_offset)| (boot_info, phys_offset, update_module))
+            base.map(|(boot_info, phys_offset)| (boot_info, phys_offset, update_module, boot_mode))
         });
 
         match handoff {
-            Ok((boot_info, phys_offset, update_module)) => {
-                badger_x86_entry_with_update(&boot_info, phys_offset, update_module)
+            Ok((boot_info, phys_offset, update_module, boot_mode)) => {
+                badger_x86_entry_with_options(&boot_info, phys_offset, update_module, boot_mode)
             }
             Err(fault) => Self::halt_on_fault(fault),
         }

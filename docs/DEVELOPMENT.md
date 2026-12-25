@@ -204,12 +204,13 @@ Badger OS can build a hybrid Legacy BIOS + UEFI Limine ISO (`target/badger-eeepc
 
 4. **Boot from the USB stick:**
    * Insert the stick into the target PC and open the firmware boot menu (on the **Asus Eee PC 1015PX**, press `ESC` immediately after power-on and select the USB stick).
-   * Limine automatically boots `Badger OS (Asus Eee PC 1015PX - x86_64)` after 2 seconds into 64-bit Long Mode.
+   * Limine automatically boots `Badger OS Live-Demo (RAM - ohne Installation)` (`cmdline: badger.mode=live-demo`) after 2 seconds into 64-bit Long Mode.
 
 5. **What to expect in the live session:**
+   * **Live-Demo Default Account (`Demo` / `demo`):** Boots directly onto the interactive desktop without a startup login prompt. Choosing **Log Out** (`Alt+P`) locks the volatile RAM realm and displays the real `RealmGate` Lockscreen (with a visible `LIVE-DEMO - PASSWORD: demo` reminder and no hard lockout), and `Alt+O` opens the Trusted-Path Operator Console (`demo`) so multi-user accounts and realm isolation can be explored without installing.
    * **Interactive Desktop:** `badger-text` welcome note, `Alt+Space` Intent overlay (with inline calculator), `Alt+T` Split View, `badger-calc`, light/dark/high-contrast themes, `EN/DE` keyboard layout pill, and live CMOS RTC clock (`HH:MM`).
    * **Power Control (ACPI):** `Ctrl+Alt+P` (or Intent `poweroff` / `shutdown` / `herunterfahren`) powers off cleanly; `Ctrl+Alt+R` (or `reboot` / `restart` / `neustart`) reboots.
-   * **Current Hardware Scope:** The default Live entry runs a pure **RAM live session**—the internal SATA/AHCI disk is probed read-only and never modified. Input uses **PS/2 (`i8042`)** keyboard and touchpad; USB-HID, networking, audio, and multicore SMP are not enabled on bare-metal `x86_64` yet.
+   * **Current Hardware Scope:** The default Live-Demo entry runs purely in **volatile RAM**—the internal SATA/AHCI disk is never mounted or modified. Input uses **PS/2 (`i8042`)** keyboard and touchpad; USB-HID, networking, audio, and multicore SMP are not enabled on bare-metal `x86_64` yet.
 
 6. **Permanent GPT A/B Installation & USB Updates (100% Native, Without Linux):**
    * `cargo xtask eeepc-usb-image --release` embeds a SHA-256-verified update package (`/boot/badger-update.bin`) and adds a second Limine menu entry: **`Badger OS installieren / aktualisieren (interne SATA-Platte)`**.

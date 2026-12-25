@@ -603,6 +603,10 @@ mod tests {
         assert!(conf.contains(&format!(
             "uuid({SLOT_B_UUID_STR}):/boot/badger-limine-x86_64.elf"
         )));
+        assert!(
+            !conf.contains("live-demo"),
+            "installed GPT boot slots must boot in persistent mode, never live-demo"
+        );
     }
 
     #[test]

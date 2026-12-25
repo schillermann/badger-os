@@ -204,6 +204,7 @@ pub(crate) struct OperatorUserList {
     rows: [Option<OperatorUserRow>; MAX_DESKTOP_ACCOUNTS],
     len: usize,
     active_user: Option<UserId>,
+    live_demo: bool,
 }
 
 impl OperatorUserList {
@@ -212,10 +213,15 @@ impl OperatorUserList {
             rows: [None; MAX_DESKTOP_ACCOUNTS],
             len: 0,
             active_user: None,
+            live_demo: false,
         }
     }
 
-    pub(crate) fn from_registry(registry: &AccountRegistry, active_user: Option<UserId>) -> Self {
+    pub(crate) fn from_registry(
+        registry: &AccountRegistry,
+        active_user: Option<UserId>,
+        live_demo: bool,
+    ) -> Self {
         let mut rows = [None; MAX_DESKTOP_ACCOUNTS];
         let mut len = 0usize;
         for idx in 0..registry.len() {
@@ -232,11 +238,16 @@ impl OperatorUserList {
             rows,
             len,
             active_user,
+            live_demo,
         }
     }
 
     const fn len(&self) -> usize {
         self.len
+    }
+
+    const fn is_live_demo(&self) -> bool {
+        self.live_demo
     }
 
     fn get(&self, idx: usize) -> Option<OperatorUserRow> {
@@ -370,6 +381,14 @@ impl OperatorLocale {
     fn for_language(language: LanguageTag) -> Self {
         DefaultLocalized::new(LanguageEntry::new(LanguageTag::DE, Self::DE), Self::EN)
             .resolve(language)
+    }
+
+    fn live_demo_prompt(language: LanguageTag) -> &'static str {
+        DefaultLocalized::new(
+            LanguageEntry::new(LanguageTag::DE, "LIVE-DEMO OWNER-PASSWORT (demo):"),
+            "LIVE-DEMO OWNER PASSWORD (demo):",
+        )
+        .resolve(language)
     }
 }
 
@@ -671,8 +690,13 @@ impl OperatorConsoleApp {
         match &self.mode {
             OperatorMode::Locked { passphrase } => {
                 let c = loc.locked;
+                let prompt = if self.users.is_live_demo() {
+                    OperatorLocale::live_demo_prompt(lang)
+                } else {
+                    c.prompt
+                };
                 tree = tree.with(0, UiNode::heading(c.heading)?)?;
-                tree = tree.with(0, UiNode::text(c.prompt)?)?;
+                tree = tree.with(0, UiNode::text(prompt)?)?;
                 let masked = FieldPreview::masked(passphrase.len(), true).into_ui_text();
                 tree = tree.with(0, UiNode::input(masked.as_str(), ACTION_UNLOCK)?)?;
                 tree = tree.with(0, UiNode::ActionGrid { columns: 2 })?;

@@ -11,7 +11,8 @@ use core::ptr;
 #[cfg(feature = "profile-desktop")]
 use badger_x86_64::RawLimineFramebuffer;
 use badger_x86_64::{
-    LimineBootFault, LimineBootSnapshot, LimineMemoryKind, RawLimineMemoryEntry, RawLimineModule,
+    BootSessionMode, LimineBootFault, LimineBootSnapshot, LimineMemoryKind, RawLimineMemoryEntry,
+    RawLimineModule,
 };
 
 /// Shared 128-bit Limine Boot Protocol request prefix (`LIMINE_COMMON_MAGIC`).
@@ -124,6 +125,19 @@ struct LimineModuleRequest {
     id: [u64; 4],
     revision: u64,
     response: *const LimineModuleResponse,
+}
+
+#[repr(C)]
+struct LimineKernelFileResponse {
+    revision: u64,
+    kernel_file: *const LimineFile,
+}
+
+#[repr(C)]
+struct LimineKernelFileRequest {
+    id: [u64; 4],
+    revision: u64,
+    response: *const LimineKernelFileResponse,
 }
 
 #[cfg(feature = "profile-desktop")]
@@ -267,6 +281,22 @@ static MODULE_REQUEST: LimineCell<LimineModuleRequest> = LimineCell::new(LimineM
     response: ptr::null(),
 });
 
+/// Limine kernel/executable file request (`LIMINE_KERNEL_FILE_REQUEST`) used to read the entry's
+/// `cmdline:` string (e.g. `badger.mode=live-demo` for volatile USB Live-Demo boots).
+#[used]
+#[link_section = ".limine_requests"]
+static KERNEL_FILE_REQUEST: LimineCell<LimineKernelFileRequest> =
+    LimineCell::new(LimineKernelFileRequest {
+        id: [
+            LIMINE_COMMON_MAGIC_0,
+            LIMINE_COMMON_MAGIC_1,
+            0xad97_e90e_83f1_ed67,
+            0x31eb_5d1c_5ff2_3b69,
+        ],
+        revision: 0,
+        response: ptr::null(),
+    });
+
 /// End delimiter scanned by Limine (`LIMINE_REQUESTS_END_MARKER`).
 #[used]
 #[link_section = ".limine_requests_end"]
@@ -308,8 +338,40 @@ impl LimineBootReader {
             snapshot = snapshot.with_update_module(module);
         }
 
+        snapshot = snapshot.with_boot_mode(self.read_boot_mode());
         snapshot = self.populate_memmap(snapshot);
         Ok(snapshot)
+    }
+
+    fn read_boot_mode(&self) -> BootSessionMode {
+        /// Strict upper bound on bootloader command-line bytes scanned before NUL termination.
+        const MAX_CMDLINE_BYTES: usize = 256;
+
+        // SAFETY: Volatile read of bootloader-patched kernel file response pointer.
+        let resp_ptr = unsafe { ptr::read_volatile(&(*KERNEL_FILE_REQUEST.as_ptr()).response) };
+        if resp_ptr.is_null() {
+            return BootSessionMode::Persistent;
+        }
+        // SAFETY: Non-null Limine kernel file response; verify non-null file and cmdline pointers
+        // before scanning a bounded NUL-terminated ASCII/UTF-8 C string.
+        unsafe {
+            let file_ptr = (*resp_ptr).kernel_file;
+            if file_ptr.is_null() {
+                return BootSessionMode::Persistent;
+            }
+            let cmdline_ptr = (*file_ptr).cmdline;
+            if cmdline_ptr.is_null() {
+                return BootSessionMode::Persistent;
+            }
+            let mut len = 0usize;
+            while len < MAX_CMDLINE_BYTES && *cmdline_ptr.add(len) != 0 {
+                len += 1;
+            }
+            let bytes = core::slice::from_raw_parts(cmdline_ptr, len);
+            core::str::from_utf8(bytes)
+                .map(BootSessionMode::from_cmdline)
+                .unwrap_or(BootSessionMode::Persistent)
+        }
     }
 
     fn read_update_module(&self) -> Option<RawLimineModule> {

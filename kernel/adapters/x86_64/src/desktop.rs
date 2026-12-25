@@ -17,7 +17,7 @@ use badger_core::{MachinePower, PowerFault, PowerTransition};
 use badger_desktop::{
     AccountRegistry, AccountVault, DesktopAuthority, DesktopHostSlot, DesktopStorageSlots,
     FirstBootCredentials, FirstBootGate, FirstBootOutcome, GatedDesktop, KeyboardLayout,
-    MountedDesktop, ScreenSize, WelcomeNote,
+    MountedDesktop, ScreenSize, UserSession, WelcomeNote,
 };
 use badger_ps2::{
     I8042Controller, Ps2Event, Ps2InputDevice, Ps2Layout, Ps2PacketByte, PS2_DATA_PORT,
@@ -28,9 +28,9 @@ use badger_store::{
     BlockDevice as StoreBlockDevice, FakeRamDisk, LogStore, SuperblockPair, LOG_START_BLOCK,
 };
 use badger_x86_64::{
-    AcpiBoardTopology, AcpiPowerController, BgrSwizzledFramebuffer, BoundedPortBus, CmosRtc,
-    DoubleBufferedFramebuffer, FadtPowerDescriptor, GopFramebuffer, GopPixelFormat, GptTableCodec,
-    UefiBoot, UefiFramebuffer, RTC_INDEX_PORT, RTC_PORT_SPAN,
+    AcpiBoardTopology, AcpiPowerController, BgrSwizzledFramebuffer, BootSessionMode,
+    BoundedPortBus, CmosRtc, DoubleBufferedFramebuffer, FadtPowerDescriptor, GopFramebuffer,
+    GopPixelFormat, GptTableCodec, UefiBoot, UefiFramebuffer, RTC_INDEX_PORT, RTC_PORT_SPAN,
 };
 
 use crate::ahci_hw::{HardwareAhciPort, SataAhciProbe};
@@ -60,6 +60,19 @@ Persistent encrypted SATA Partition 4 is active.
 - Press Alt+T for Split View
 - Press Alt+, for Settings (Theme / Language / Keyboard)
 - Press Alt+P for Power & Logout (Multi-User Login)
+- Press Alt+? for all shortcuts";
+
+/// Initial welcome note shown in volatile RAM Live-Demo sessions (zero SATA writes).
+const LIVE_DEMO_WELCOME_BODY: &str = "\
+# Badger OS Live-Demo (x86_64)
+
+Running purely in volatile RAM - your internal disk is untouched.
+Default account: Demo (password: demo) - discarded on power off.
+- Press Alt+Space for Intent Search (e.g. calc 12*8, note, files)
+- Press Alt+O for Operator Console (Add / Delete Users, password: demo)
+- Press Alt+T for Split View
+- Press Alt+, for Settings (Theme / Language / Keyboard)
+- Press Alt+P for Log Out (Lockscreen) / Restart / Shut Down
 - Press Alt+? for all shortcuts";
 
 /// One-shot `.bss` storage cell guaranteeing exclusive mutable ownership on bare metal (`G2`).
@@ -92,7 +105,7 @@ impl<T> OnceSlot<T> {
 }
 
 type SataPartition = PartitionedBlockDevice<HardwareAhciPort>;
-type FallbackRamDisk = FakeRamDisk<256>;
+type FallbackRamDisk = FakeRamDisk<512>;
 type LiveLogStore = LogStore<&'static mut dyn StoreBlockDevice, LIVE_STORE_MAX_BLOCKS, 32, 64, 16>;
 type LiveRealmVault = EncryptedRealmVault<LiveLogStore, ChaCha20Poly1305, 8, 8, 4, 8, 1024, 1536>;
 
@@ -126,9 +139,19 @@ impl ShadowBuffers {
 /// exclusive ownership of `DesktopStorageArena` while `DoubleBufferedFramebuffer` borrows shadows.
 static X86_SHADOW_BUFFERS: OnceSlot<ShadowBuffers> = OnceSlot::new(ShadowBuffers::new());
 
-/// Persistent boot storage state discovered on SATA Partition 4 (or volatile RAM fallback).
+/// Persistent boot storage state discovered on SATA Partition 4 (or volatile RAM Live-Demo).
 #[allow(clippy::large_enum_variant)]
 enum StorageBootState {
+    /// Volatile RAM Live-Demo (explicit `cmdline: badger.mode=live-demo` or no Badger OS GPT
+    /// Partition 4 present): boots directly into the interactive desktop with default account
+    /// `Demo` (password `demo`, no hard lockout) and zero writes to internal SATA storage.
+    LiveDemoReady {
+        mounted: MountedDesktop<'static>,
+        authority: DesktopAuthority,
+        accounts: AccountRegistry,
+        vault: &'static RefCell<dyn PersistentRealmVault + 'static>,
+        demo_session: UserSession,
+    },
     /// Partition 4 is formatted and holds a valid persisted [`AccountRegistry`] -> boot directly
     /// into the real Multi-User Login Screen (`RealmGate`) with all realms locked.
     ReadyForLogin {
@@ -265,42 +288,64 @@ impl DesktopStorageArena {
         }
     }
 
-    fn select_block_device(
+    fn probe_sata_partition(
         sata_partition: &'static mut Option<SataPartition>,
-        fallback_ram_disk: &'static mut FallbackRamDisk,
         boot_info: &UefiBoot,
         phys_offset: u64,
         topology: &AcpiBoardTopology,
-    ) -> (&'static mut dyn StoreBlockDevice, &'static str) {
-        let mut found_part: Option<SataPartition> = None;
-        if let Ok((mut port, _sectors)) =
-            SataAhciProbe::new(boot_info, phys_offset, topology).probe()
-        {
-            if let Ok(Some((_slot, layout))) = GptTableCodec::detect_installed(&mut port) {
-                let max_usable =
-                    (LIVE_STORE_MAX_BLOCKS as u64).saturating_add(LOG_START_BLOCK.raw());
-                let usable = layout.store_sectors().min(max_usable);
-                found_part = PartitionedBlockDevice::new(port, layout.store_start(), usable);
-            }
-        }
-        if let Some(part) = found_part {
-            let part_ref: &'static mut SataPartition = sata_partition.insert(part);
-            (part_ref, "STORAGE: SATA AHCI PARTITION 4 (PERSISTENT)")
-        } else {
-            (
-                fallback_ram_disk,
-                "STORAGE: VOLATILE RAM DISK (NO GPT PART 4)",
-            )
+    ) -> Option<&'static mut dyn StoreBlockDevice> {
+        let (mut port, _sectors) = SataAhciProbe::new(boot_info, phys_offset, topology)
+            .probe()
+            .ok()?;
+        let (_slot, layout) = GptTableCodec::detect_installed(&mut port).ok()??;
+        let max_usable = (LIVE_STORE_MAX_BLOCKS as u64).saturating_add(LOG_START_BLOCK.raw());
+        let usable = layout.store_sectors().min(max_usable);
+        let part = PartitionedBlockDevice::new(port, layout.store_start(), usable)?;
+        let part_ref: &'static mut SataPartition = sata_partition.insert(part);
+        Some(part_ref)
+    }
+
+    #[inline(never)]
+    fn provision_live_demo(
+        fallback_ram_disk: &'static mut FallbackRamDisk,
+        vault: &'static mut Option<RefCell<LiveRealmVault>>,
+        storage_slots: &'static mut DesktopStorageSlots,
+        host_slot: &'static mut DesktopHostSlot<'static>,
+    ) -> StorageBootState {
+        let disk: &'static mut dyn StoreBlockDevice = fallback_ram_disk;
+        let store = LiveLogStore::format(disk, LIVE_STORE_RESERVE_BLOCKS)
+            .expect("format live-demo RAM badger-store");
+        let live_vault =
+            LiveRealmVault::open(store, ChaCha20Poly1305::new(), X86_REALM_SERVICE_TOKEN);
+        let vault_cell: &'static RefCell<LiveRealmVault> = vault.insert(RefCell::new(live_vault));
+        let (accounts, authority, demo_session) = {
+            let mut guard = vault_cell.borrow_mut();
+            AccountVault::new(&mut *guard)
+                .provision_live_demo(X86_AUTHORITY_SEED)
+                .expect("provision ephemeral live-demo realm")
+        };
+        let obj_store: &'static RefCell<dyn ObjectStore> = vault_cell;
+        let realm_vault: &'static RefCell<dyn PersistentRealmVault> = vault_cell;
+        let mounted = MountedDesktop::mount(obj_store, storage_slots, host_slot)
+            .expect("mount live-demo x86_64 badger-desktop");
+        StorageBootState::LiveDemoReady {
+            mounted,
+            authority,
+            accounts,
+            vault: realm_vault,
+            demo_session,
         }
     }
 
-    /// Inspects Partition 4 read-only to decide between First-Boot Setup and Multi-User Login.
+    /// Inspects [`BootSessionMode`] and (in persistent mode) Partition 4 read-only to choose
+    /// between volatile RAM Live-Demo, First-Boot Setup, and Multi-User Login.
     #[inline(never)]
     fn probe_boot_state(
         &'static mut self,
         boot_info: &UefiBoot,
         phys_offset: u64,
         topology: &AcpiBoardTopology,
+        boot_mode: BootSessionMode,
     ) -> StorageBootState {
         let DesktopStorageArena {
             sata_partition,
@@ -310,13 +355,16 @@ impl DesktopStorageArena {
             host_slot,
         } = self;
 
-        let (disk, storage_label) = Self::select_block_device(
-            sata_partition,
-            fallback_ram_disk,
-            boot_info,
-            phys_offset,
-            topology,
-        );
+        if boot_mode.is_live_demo() {
+            return Self::provision_live_demo(fallback_ram_disk, vault, storage_slots, host_slot);
+        }
+
+        let Some(disk) =
+            Self::probe_sata_partition(sata_partition, boot_info, phys_offset, topology)
+        else {
+            return Self::provision_live_demo(fallback_ram_disk, vault, storage_slots, host_slot);
+        };
+        let storage_label = "STORAGE: SATA AHCI PARTITION 4 (PERSISTENT)";
 
         let has_superblock = SuperblockPair::new(&mut *disk).load().is_ok();
         if !has_superblock {
@@ -986,6 +1034,7 @@ pub fn run_interactive_desktop(
     boot_info: &UefiBoot,
     phys_offset: u64,
     topology: &AcpiBoardTopology,
+    boot_mode: BootSessionMode,
 ) -> ! {
     let Ok(mut base) = GopFramebuffer::new(fb_info, pixels) else {
         crate::CpuHalt::new().forever()
@@ -1039,11 +1088,31 @@ pub fn run_interactive_desktop(
     );
     let power = AcpiPowerMachine::new(topology.fadt());
 
-    let boot_state = X86_STORAGE_ARENA
-        .take()
-        .probe_boot_state(boot_info, phys_offset, topology);
+    let boot_state =
+        X86_STORAGE_ARENA
+            .take()
+            .probe_boot_state(boot_info, phys_offset, topology, boot_mode);
 
     let gated = match boot_state {
+        StorageBootState::LiveDemoReady {
+            mounted,
+            authority,
+            accounts,
+            vault,
+            demo_session,
+        } => GatedDesktop::live_demo_welcome(
+            mounted,
+            power,
+            authority,
+            accounts,
+            vault,
+            demo_session,
+            WelcomeNote::new(
+                "Badger OS Live-Demo",
+                "RAM (ohne Installation)",
+                LIVE_DEMO_WELCOME_BODY,
+            ),
+        ),
         StorageBootState::ReadyForLogin {
             mounted,
             authority,

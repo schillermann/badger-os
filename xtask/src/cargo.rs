@@ -3,7 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use badger_core::{ElfImage, ElfMachine};
-use badger_x86_64::{BootableUefiDisk, EspImageFault, EspImageSource, SECTOR_BYTES};
+use badger_x86_64::{
+    BootableUefiDisk, EspImageFault, EspImageSource, LIVE_DEMO_CMDLINE_ARG, SECTOR_BYTES,
+};
 
 use crate::boot_slot::{
     build_verified_update_package, render_installed_limine_conf, Fat32BootSlotBuilder,
@@ -1688,6 +1690,7 @@ impl<P: ArtifactProfile, D: DeviceProfile> Task for WatchedLimineBuild<'_, P, D>
 pub struct LimineConfig<'a> {
     entry_title: &'a str,
     kernel_path: &'a str,
+    cmdline: Option<&'a str>,
     resolution: &'a str,
     timeout_secs: u32,
     updater_entry: Option<(&'a str, &'a str)>,
@@ -1705,10 +1708,18 @@ impl<'a> LimineConfig<'a> {
         Self {
             entry_title,
             kernel_path,
+            cmdline: None,
             resolution,
             timeout_secs,
             updater_entry: None,
         }
+    }
+
+    /// Attaches a kernel command-line string (`cmdline: ...`) to the primary menu entry.
+    #[must_use]
+    pub const fn with_cmdline(mut self, cmdline: &'a str) -> Self {
+        self.cmdline = Some(cmdline);
+        self
     }
 
     /// Attaches a second Limine menu entry passing an update module (`module_path`) into RAM
@@ -1719,16 +1730,17 @@ impl<'a> LimineConfig<'a> {
         self
     }
 
-    /// Secondary constructor targeting the Asus Eee PC 1015PX (`1024x600x32`) with both a Live
-    /// session entry (default) and a native GPT A/B SATA install/update entry.
+    /// Secondary constructor targeting the Asus Eee PC 1015PX (`1024x600x32`) with both a
+    /// volatile RAM Live-Demo entry (default) and a native GPT A/B SATA install/update entry.
     #[must_use]
     pub const fn eeepc_1015px() -> Self {
         Self::new(
-            "Badger OS (Asus Eee PC 1015PX - x86_64)",
+            "Badger OS Live-Demo (RAM - ohne Installation)",
             "boot():/boot/badger-limine-x86_64.elf",
             "1024x600x32",
             2,
         )
+        .with_cmdline(LIVE_DEMO_CMDLINE_ARG)
         .with_updater_entry(
             "Badger OS installieren / aktualisieren (interne SATA-Platte)",
             "boot():/boot/badger-update.bin",
@@ -1739,9 +1751,13 @@ impl<'a> LimineConfig<'a> {
     #[must_use]
     pub fn render(&self) -> String {
         let mut text = format!(
-            "timeout: {}\n\n/{}\n    protocol: limine\n    path: {}\n    resolution: {}\n",
-            self.timeout_secs, self.entry_title, self.kernel_path, self.resolution
+            "timeout: {}\n\n/{}\n    protocol: limine\n    path: {}\n",
+            self.timeout_secs, self.entry_title, self.kernel_path
         );
+        if let Some(cmdline) = self.cmdline {
+            text.push_str(&format!("    cmdline: {cmdline}\n"));
+        }
+        text.push_str(&format!("    resolution: {}\n", self.resolution));
         if let Some((updater_title, module_path)) = self.updater_entry {
             text.push_str(&format!(
                 "\n/{}\n    protocol: limine\n    path: {}\n    module_path: {}\n    resolution: {}\n",
@@ -2239,9 +2255,10 @@ mod tests {
     fn limine_config_renders_eeepc_1015px_entry_with_1024x600_resolution() {
         let conf = LimineConfig::eeepc_1015px().render();
         assert!(conf.contains("timeout: 2"));
-        assert!(conf.contains("/Badger OS (Asus Eee PC 1015PX - x86_64)"));
+        assert!(conf.contains("/Badger OS Live-Demo (RAM - ohne Installation)"));
         assert!(conf.contains("protocol: limine"));
         assert!(conf.contains("path: boot():/boot/badger-limine-x86_64.elf"));
+        assert!(conf.contains("cmdline: badger.mode=live-demo"));
         assert!(conf.contains("resolution: 1024x600x32"));
         assert!(conf.contains("/Badger OS installieren / aktualisieren (interne SATA-Platte)"));
         assert!(conf.contains("module_path: boot():/boot/badger-update.bin"));

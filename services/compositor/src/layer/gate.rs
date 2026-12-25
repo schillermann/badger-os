@@ -309,7 +309,7 @@ impl Drawable for RealmGateCard<'_> {
             &mut clipped,
             inner_x,
             card.y().saturating_add(152),
-            status.label(),
+            self.scene.status_text(),
             status_ink,
         );
 
@@ -653,6 +653,16 @@ mod tests {
         };
         let hash_d = PixelChecksum::new(&pixels).value();
 
+        let demo_scene = RealmGateScene::new("Demo", 0, RealmGateStatus::Ready, theme)
+            .with_status_hint("LIVE-DEMO - PASSWORD: demo");
+        assert_eq!(demo_scene.status(), RealmGateStatus::Ready);
+        assert_eq!(demo_scene.status_text(), "LIVE-DEMO - PASSWORD: demo");
+        let report_e = {
+            let mut fb = SliceFramebuffer::new(&mut pixels, 480, 320).unwrap();
+            compositor.render(&demo_scene, &mut fb)
+        };
+        let hash_e = PixelChecksum::new(&pixels).value();
+
         assert!(report_a.dirty().is_some());
         assert!(report_a.pixels_written() > 0);
         assert_ne!(hash_a, hash_b, "focusing SIGN IN button must update pixels");
@@ -661,7 +671,9 @@ mod tests {
             "opening corner Power popover must update pixels"
         );
         assert_ne!(hash_a, hash_d, "rejected status must update pixels");
+        assert_ne!(hash_a, hash_e, "custom status hint must update pixels");
         assert_eq!(report_b.dirty(), report_c.dirty());
         assert_eq!(report_b.dirty(), report_d.dirty());
+        assert_eq!(report_b.dirty(), report_e.dirty());
     }
 }

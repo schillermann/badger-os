@@ -32,6 +32,13 @@ pub const DEFAULT_REALM_QUOTA: QuotaLimit = QuotaLimit::new(16 * 1024 * 1024, 25
 /// passphrase and per-user salt (fast on Atom N570 while resisting casual offline guessing).
 pub const REALM_KDF_ROUNDS: u32 = 1024;
 
+/// Default volatile-RAM Device Owner account name provisioned strictly in Live-Demo sessions.
+pub const LIVE_DEMO_OWNER_NAME: &str = "Demo";
+
+/// Default volatile-RAM password provisioned strictly in Live-Demo sessions so users can explore
+/// the real Lockscreen (`RealmGate`) and Operator Console (`Alt+O`) without getting locked out.
+pub const LIVE_DEMO_PASSPHRASE: &str = "demo";
+
 /// Fixed 8-byte wire magic identifying a serialized [`AccountRegistry`] (`v1`).
 const ACCOUNTS_MAGIC: [u8; 8] = *b"BDGRACC1";
 const ACCOUNTS_FORMAT_VERSION: u16 = 1;
@@ -686,14 +693,14 @@ impl<'a> AccountVault<'a> {
         Ok(Some(registry))
     }
 
-    /// Provisions a freshly formatted vault with the Device Owner account & encrypted realm,
-    /// persists [`AccountRegistry`], unlocks the Owner's encrypted realm, and authenticates the
-    /// initial linear [`UserSession`].
-    pub fn provision(
+    fn provision_with_authority(
         &mut self,
         console_id: u64,
         owner_name: AccountName,
         owner_passphrase: &[u8],
+        build_authority: fn(
+            OperatorConsole<MAX_DESKTOP_ACCOUNTS, MAX_DESKTOP_ACCOUNTS>,
+        ) -> crate::DesktopAuthority,
     ) -> Result<(AccountRegistry, crate::DesktopAuthority, UserSession), StorageFault> {
         use crate::SessionAuth;
 
@@ -708,7 +715,7 @@ impl<'a> AccountVault<'a> {
             .create_realm(owner.realm(), DEFAULT_REALM_QUOTA)?;
         self.save(&accounts)?;
         self.vault.unlock_realm(owner.realm(), realm_key)?;
-        let mut authority = crate::DesktopAuthority::from_operator_console(op);
+        let mut authority = build_authority(op);
         let session = authority
             .login(owner.user(), owner_passphrase, owner.channel())
             .map_err(|_| {
@@ -716,6 +723,42 @@ impl<'a> AccountVault<'a> {
                 StorageFault::UnauthorizedOwner
             })?;
         Ok((accounts, authority, session))
+    }
+
+    /// Provisions a freshly formatted persistent vault with the Device Owner account & encrypted
+    /// realm, enforces the standard 3-attempt brute-force lockout on [`crate::DesktopAuthority`],
+    /// persists [`AccountRegistry`], unlocks the Owner's encrypted realm, and authenticates the
+    /// initial linear [`UserSession`].
+    pub fn provision(
+        &mut self,
+        console_id: u64,
+        owner_name: AccountName,
+        owner_passphrase: &[u8],
+    ) -> Result<(AccountRegistry, crate::DesktopAuthority, UserSession), StorageFault> {
+        self.provision_with_authority(
+            console_id,
+            owner_name,
+            owner_passphrase,
+            crate::DesktopAuthority::from_operator_console,
+        )
+    }
+
+    /// Provisions a volatile RAM Live-Demo vault with the default [`LIVE_DEMO_OWNER_NAME`] /
+    /// [`LIVE_DEMO_PASSPHRASE`] account and an unlocked [`crate::DesktopAuthority`] without hard
+    /// lockout, so users can log out to inspect `RealmGate` and unlock the Operator Console
+    /// (`Alt+O`) freely without ever needing to reboot.
+    pub fn provision_live_demo(
+        &mut self,
+        console_id: u64,
+    ) -> Result<(AccountRegistry, crate::DesktopAuthority, UserSession), StorageFault> {
+        let demo_name = AccountName::parse(LIVE_DEMO_OWNER_NAME)
+            .map_err(|_| StorageFault::UnauthorizedOwner)?;
+        self.provision_with_authority(
+            console_id,
+            demo_name,
+            LIVE_DEMO_PASSPHRASE.as_bytes(),
+            crate::DesktopAuthority::unlimited_from_operator_console,
+        )
     }
 
     /// Restores persisted user accounts, registers all locked encrypted realms into the vault,

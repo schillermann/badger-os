@@ -109,6 +109,11 @@ impl GateAccountSelection {
             .map_or("USER", AccountEntry::label)
     }
 
+    fn is_owner_selected(&self) -> bool {
+        self.selected_entry()
+            .is_some_and(|entry| self.registry.is_owner(entry.user()))
+    }
+
     fn step(&mut self, forward: bool) -> bool {
         let count = self.registry.len();
         if count <= 1 {
@@ -303,8 +308,8 @@ impl RealmGate {
     }
 
     #[inline(never)]
-    fn render_into(&self, fb: &mut dyn Framebuffer) -> Option<Rect> {
-        let scene = RealmGateScene::from_parts(
+    fn render_into(&self, fb: &mut dyn Framebuffer, mode: SessionMode) -> Option<Rect> {
+        let mut scene = RealmGateScene::from_parts(
             self.accounts.selected_label(),
             self.passphrase.len(),
             self.status,
@@ -312,6 +317,17 @@ impl RealmGate {
             self.visual.resolved_theme(),
         )
         .with_user_position(self.accounts.selected_index(), self.accounts.count());
+        if mode == SessionMode::LiveDemo && self.accounts.is_owner_selected() {
+            match self.status {
+                RealmGateStatus::Ready => {
+                    scene = scene.with_status_hint("LIVE-DEMO - PASSWORD: demo");
+                }
+                RealmGateStatus::Rejected => {
+                    scene = scene.with_status_hint("WRONG PASSWORD - DEMO: demo");
+                }
+                RealmGateStatus::LockedOut => {}
+            }
+        }
         let mut surface = fb;
         RealmGateCompositor::new()
             .render(&scene, &mut surface)
@@ -378,13 +394,26 @@ pub struct DesktopAuthority {
 }
 
 impl DesktopAuthority {
-    /// Wraps a constructed [`OperatorConsole`] in the standard audit + brute-force lockout stack.
+    /// Wraps a constructed [`OperatorConsole`] in the standard audit + 3-attempt brute-force
+    /// lockout stack used by persistent installations.
     #[must_use]
     pub fn from_operator_console(
         op: OperatorConsole<MAX_DESKTOP_ACCOUNTS, MAX_DESKTOP_ACCOUNTS>,
     ) -> Self {
         Self {
             inner: LockoutConsole::new(AuditedConsole::new(op, RingAuditLog::<16>::new()), 3),
+        }
+    }
+
+    /// Wraps a constructed [`OperatorConsole`] in the audit stack with brute-force lockout
+    /// disabled (`max_failures = 0`), strictly for volatile RAM Live-Demo sessions so testers can
+    /// explore wrong passwords on `RealmGate` / Operator Console without getting locked out.
+    #[must_use]
+    pub fn unlimited_from_operator_console(
+        op: OperatorConsole<MAX_DESKTOP_ACCOUNTS, MAX_DESKTOP_ACCOUNTS>,
+    ) -> Self {
+        Self {
+            inner: LockoutConsole::new(AuditedConsole::new(op, RingAuditLog::<16>::new()), 0),
         }
     }
 
@@ -605,26 +634,59 @@ impl<'a> RealmSessionContext<'a> {
     }
 }
 
+/// Lifecycle policy separating persistent multi-user installations from volatile RAM Live-Demo
+/// sessions (`R14`, `G5`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionMode {
+    /// Persistent installation: strict 3-attempt lockout, standard password prompts.
+    Persistent,
+    /// Volatile RAM Live-Demo: boots directly onto the desktop with default account `Demo`
+    /// (password `demo`, no hard lockout) and displays the live password reminder on both
+    /// [`RealmGate`] and the locked Operator Console (`Alt+O`).
+    LiveDemo,
+}
+
 /// Cohesive desktop environment pairing the unified encrypted realm context with the injected
-/// monotonic clock and shared accessibility/language settings (strictly 3 attributes).
+/// monotonic clock, shared accessibility/language settings, and [`SessionMode`] (4 attributes).
 struct DesktopEnvironment<'a> {
     realm: RealmSessionContext<'a>,
     clock: &'a SharedClock,
     settings: &'a SharedSettings,
+    mode: SessionMode,
 }
 
 impl<'a> DesktopEnvironment<'a> {
+    fn with_mode(
+        accounts: AccountRegistry,
+        vault: &'a RefCell<dyn PersistentRealmVault + 'a>,
+        clock: &'a SharedClock,
+        settings: &'a SharedSettings,
+        mode: SessionMode,
+    ) -> Self {
+        Self {
+            realm: RealmSessionContext::new(accounts, vault),
+            clock,
+            settings,
+            mode,
+        }
+    }
+
     fn new(
         accounts: AccountRegistry,
         vault: &'a RefCell<dyn PersistentRealmVault + 'a>,
         clock: &'a SharedClock,
         settings: &'a SharedSettings,
     ) -> Self {
-        Self {
-            realm: RealmSessionContext::new(accounts, vault),
-            clock,
-            settings,
-        }
+        Self::with_mode(accounts, vault, clock, settings, SessionMode::Persistent)
+    }
+
+    fn live_demo(
+        accounts: AccountRegistry,
+        vault: &'a RefCell<dyn PersistentRealmVault + 'a>,
+        clock: &'a SharedClock,
+        settings: &'a SharedSettings,
+    ) -> Self {
+        Self::with_mode(accounts, vault, clock, settings, SessionMode::LiveDemo)
     }
 
     fn make_locked_gate(&self, visual: VisualPreferences) -> RealmGate {
@@ -666,6 +728,12 @@ impl<'a, P, A> GatedDesktop<'a, P, A> {
     #[must_use]
     pub const fn is_locked(&self) -> bool {
         matches!(self.phase, SessionPhase::Locked(_))
+    }
+
+    /// Returns `true` when running as a volatile RAM Live-Demo session.
+    #[must_use]
+    pub const fn is_live_demo(&self) -> bool {
+        matches!(self.env.mode, SessionMode::LiveDemo)
     }
 
     /// Current [`RealmGateStatus`] when locked, or `None` while an active session is running.
@@ -735,10 +803,12 @@ impl<'a, P, A> GatedDesktop<'a, P, A> {
     }
 
     fn sync_operator_users(&mut self, active: UserId) {
+        let live_demo = self.is_live_demo();
         self.apps
             .sync_operator_users(OperatorUserList::from_registry(
                 &self.env.realm.accounts,
                 Some(active),
+                live_demo,
             ));
     }
 }
@@ -781,6 +851,40 @@ impl<'a, P: MachinePower, A: DesktopAuth> GatedDesktop<'a, P, A> {
         Self::from_parts(SessionPhase::Locked(gate), apps, authority, power, env)
     }
 
+    fn start_welcome(
+        mounted: MountedDesktop<'a>,
+        power: P,
+        authority: A,
+        env: DesktopEnvironment<'a>,
+        session: UserSession,
+        welcome: WelcomeNote<'_>,
+    ) -> Self {
+        let mut apps =
+            HostedApps::declarative_default(mounted.host, mounted.settings, mounted.body_search);
+        apps.reset_session();
+        let _ = apps.reload_archive();
+        let desktop = DesktopSession::welcome_note(
+            env.settings,
+            &mut apps,
+            welcome.title(),
+            welcome.detail(),
+            welcome.body(),
+        );
+        let active = session.user();
+        let mut gated = Self::from_parts(
+            SessionPhase::Active {
+                user_session: session,
+                desktop,
+            },
+            apps,
+            authority,
+            power,
+            env,
+        );
+        gated.sync_operator_users(active);
+        gated
+    }
+
     /// Enters the newly provisioned Device Owner session strictly after First-Boot Setup formats
     /// persistent storage and unlocks the Owner's encrypted realm.
     #[must_use]
@@ -793,31 +897,26 @@ impl<'a, P: MachinePower, A: DesktopAuth> GatedDesktop<'a, P, A> {
         owner_session: UserSession,
         welcome: WelcomeNote<'_>,
     ) -> Self {
-        let mut apps =
-            HostedApps::declarative_default(mounted.host, mounted.settings, mounted.body_search);
-        apps.reset_session();
-        let _ = apps.reload_archive();
         let env = DesktopEnvironment::new(accounts, vault, mounted.clock, mounted.settings);
-        let desktop = DesktopSession::welcome_note(
-            env.settings,
-            &mut apps,
-            welcome.title(),
-            welcome.detail(),
-            welcome.body(),
-        );
-        let active = owner_session.user();
-        let mut gated = Self::from_parts(
-            SessionPhase::Active {
-                user_session: owner_session,
-                desktop,
-            },
-            apps,
-            authority,
-            power,
-            env,
-        );
-        gated.sync_operator_users(active);
-        gated
+        Self::start_welcome(mounted, power, authority, env, owner_session, welcome)
+    }
+
+    /// Enters a volatile RAM-only Live-Demo session directly on the desktop (zero writes to
+    /// persistent disk). Selecting Log Out (`Alt+P`) locks the volatile realm and opens the real
+    /// [`RealmGate`] Lockscreen with a visible default-password hint (`demo`) so users can explore
+    /// locking, signing back in, and multi-user switching without ever restarting.
+    #[must_use]
+    pub fn live_demo_welcome(
+        mounted: MountedDesktop<'a>,
+        power: P,
+        authority: A,
+        accounts: AccountRegistry,
+        vault: &'a RefCell<dyn PersistentRealmVault + 'a>,
+        demo_session: UserSession,
+        welcome: WelcomeNote<'_>,
+    ) -> Self {
+        let env = DesktopEnvironment::live_demo(accounts, vault, mounted.clock, mounted.settings);
+        Self::start_welcome(mounted, power, authority, env, demo_session, welcome)
     }
 
     /// Enters an unlocked session with seeded sample workspace tasks (for deterministic compositor
@@ -993,7 +1092,7 @@ impl<'a, P: MachinePower, A: DesktopAuth> GatedDesktop<'a, P, A> {
         telemetry: StatusTelemetry<'_>,
     ) -> Option<Rect> {
         match &self.phase {
-            SessionPhase::Locked(gate) => gate.render_into(fb),
+            SessionPhase::Locked(gate) => gate.render_into(fb, self.env.mode),
             SessionPhase::Active { desktop, .. } => {
                 desktop.render_into_with_apps(fb, telemetry, &self.apps)
             }

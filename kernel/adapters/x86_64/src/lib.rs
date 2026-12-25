@@ -39,14 +39,14 @@ use badger_core::{
 };
 use badger_x86_64::{
     AcpiBoardTopology, AcpiDiscovery, AcpiFault, AcpiMemory, AcpiTables, ApicIrqChip, ApicTimer,
-    ApicTimerCalibrator, AuditedAcpi, AuditedX86Platform, BoundedAcpiMemory, BoundedMmio,
-    BoundedPortBus, BusFault, ChecksumVerifiedAcpi, Com1Serial, CountedIrqChip, CpuidLeaf,
-    CpuidSource, Cr3Value, CrlfConsole, EcamConfigSpace, HpetClock, IommuEnforcedPlatform,
-    LegacyPicSilencer, MmioBus, MonotonicTsc, PciEcamScanner, PortBus, PrefixedConsole,
-    RawLimineModule, SafeApicIrqChip, SafeX86Mmu, TscSource, UefiBoot, VendorTaggedIommu,
-    X86ContextBank, X86CpuControl, X86Iommu, X86Mmu, X86PageTable, X86TlbFence, X86Va, X86_64Cpu,
-    X86_64Platform, APIC_MMIO_SPAN, COM1_BASE_PORT, COM1_PORT_SPAN, HPET_MMIO_SPAN,
-    IOAPIC_DEFAULT_PHYS, LAPIC_DEFAULT_PHYS, PIC1_DATA_PORT, PIC2_DATA_PORT,
+    ApicTimerCalibrator, AuditedAcpi, AuditedX86Platform, BootSessionMode, BoundedAcpiMemory,
+    BoundedMmio, BoundedPortBus, BusFault, ChecksumVerifiedAcpi, Com1Serial, CountedIrqChip,
+    CpuidLeaf, CpuidSource, Cr3Value, CrlfConsole, EcamConfigSpace, HpetClock,
+    IommuEnforcedPlatform, LegacyPicSilencer, MmioBus, MonotonicTsc, PciEcamScanner, PortBus,
+    PrefixedConsole, RawLimineModule, SafeApicIrqChip, SafeX86Mmu, TscSource, UefiBoot,
+    VendorTaggedIommu, X86ContextBank, X86CpuControl, X86Iommu, X86Mmu, X86PageTable, X86TlbFence,
+    X86Va, X86_64Cpu, X86_64Platform, APIC_MMIO_SPAN, COM1_BASE_PORT, COM1_PORT_SPAN,
+    HPET_MMIO_SPAN, IOAPIC_DEFAULT_PHYS, LAPIC_DEFAULT_PHYS, PIC1_DATA_PORT, PIC2_DATA_PORT,
 };
 
 /// Upper physical address bound for firmware ACPI table discovery (4 GiB).
@@ -296,6 +296,7 @@ struct X86BootHandoff<'a> {
     boot_info: &'a UefiBoot,
     phys_offset: u64,
     update_module: Option<RawLimineModule>,
+    boot_mode: BootSessionMode,
 }
 
 impl<'a> X86BootHandoff<'a> {
@@ -303,11 +304,13 @@ impl<'a> X86BootHandoff<'a> {
         boot_info: &'a UefiBoot,
         phys_offset: u64,
         update_module: Option<RawLimineModule>,
+        boot_mode: BootSessionMode,
     ) -> Self {
         Self {
             boot_info,
             phys_offset,
             update_module,
+            boot_mode,
         }
     }
 
@@ -501,8 +504,18 @@ impl<'a> X86BootHandoff<'a> {
             );
         }
 
+        if self.boot_mode.is_live_demo() {
+            Scribe::new(&mut *console)
+                .println("[x86_64] Boot mode: live-demo (volatile RAM, SATA untouched)");
+        }
+
         #[cfg(feature = "profile-desktop")]
-        desktop_boot::launch_interactive_session(self.boot_info, self.phys_offset, &topology);
+        desktop_boot::launch_interactive_session(
+            self.boot_info,
+            self.phys_offset,
+            &topology,
+            self.boot_mode,
+        );
 
         CpuHalt::new().forever()
     }
@@ -582,8 +595,9 @@ mod desktop_boot {
     use badger_intent::ProposalList;
     use badger_workspace::{TaskKind, Workspace};
     use badger_x86_64::{
-        AcpiBoardTopology, BgrSwizzledFramebuffer, ClippedGopFramebuffer, CountedGopFramebuffer,
-        FramebufferConsole, GopFramebuffer, GopPixelFormat, UefiBoot, UefiFramebuffer,
+        AcpiBoardTopology, BgrSwizzledFramebuffer, BootSessionMode, ClippedGopFramebuffer,
+        CountedGopFramebuffer, FramebufferConsole, GopFramebuffer, GopPixelFormat, UefiBoot,
+        UefiFramebuffer,
     };
 
     const PANIC_BANNER_HEIGHT_PX: u32 = 72;
@@ -714,6 +728,7 @@ mod desktop_boot {
         boot_info: &UefiBoot,
         phys_offset: u64,
         topology: &AcpiBoardTopology,
+        boot_mode: BootSessionMode,
     ) {
         let Some(fb_info) = boot_info.framebuffer() else {
             return;
@@ -721,7 +736,14 @@ mod desktop_boot {
         let Some(pixels) = map_framebuffer_slice(fb_info, phys_offset) else {
             return;
         };
-        crate::desktop::run_interactive_desktop(fb_info, pixels, boot_info, phys_offset, topology)
+        crate::desktop::run_interactive_desktop(
+            fb_info,
+            pixels,
+            boot_info,
+            phys_offset,
+            topology,
+            boot_mode,
+        )
     }
 
     /// Encapsulated UEFI GOP / Limine linear desktop presenter rendering the initial
@@ -825,11 +847,13 @@ mod headless_boot {
 
 /// Boot-protocol-neutral `x86_64` entry point supporting both 1:1 identity mapping
 /// (`phys_offset == 0`, UEFI) and higher-half direct maps (`phys_offset == HHDM`, Limine),
-/// with an optional USB-loaded [`RawLimineModule`] launching the native GPT A/B disk updater.
-pub fn badger_x86_entry_with_update(
+/// with an optional USB-loaded [`RawLimineModule`] and explicit [`BootSessionMode`]
+/// (`Persistent` vs. volatile RAM `LiveDemo`).
+pub fn badger_x86_entry_with_options(
     boot_info: &UefiBoot,
     phys_offset: u64,
     update_module: Option<RawLimineModule>,
+    boot_mode: BootSessionMode,
 ) -> ! {
     let mut com1 = Com1Serial::new(BoundedPortBus::new(
         HardwarePortBus,
@@ -838,7 +862,24 @@ pub fn badger_x86_entry_with_update(
     ));
     com1.initialize();
     let mut console = PrefixedConsole::new(CrlfConsole::new(com1), b"[badger-x86_64] ");
-    X86BootHandoff::with_phys_offset(boot_info, phys_offset, update_module).boot(&mut console)
+    X86BootHandoff::with_phys_offset(boot_info, phys_offset, update_module, boot_mode)
+        .boot(&mut console)
+}
+
+/// Boot-protocol-neutral `x86_64` entry point supporting both 1:1 identity mapping
+/// (`phys_offset == 0`, UEFI) and higher-half direct maps (`phys_offset == HHDM`, Limine),
+/// with an optional USB-loaded [`RawLimineModule`] launching the native GPT A/B disk updater.
+pub fn badger_x86_entry_with_update(
+    boot_info: &UefiBoot,
+    phys_offset: u64,
+    update_module: Option<RawLimineModule>,
+) -> ! {
+    badger_x86_entry_with_options(
+        boot_info,
+        phys_offset,
+        update_module,
+        BootSessionMode::Persistent,
+    )
 }
 
 /// Boot-protocol-neutral `x86_64` entry point supporting both 1:1 identity mapping

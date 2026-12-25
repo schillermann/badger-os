@@ -78,8 +78,8 @@ pub use iommu::{
     X86Iommu, DMA_PTE_READ, DMA_PTE_WRITE,
 };
 pub use limine::{
-    strip_hhdm_offset, LimineBootFault, LimineBootSnapshot, LimineMemoryKind, RawLimineFramebuffer,
-    RawLimineMemoryEntry, RawLimineModule,
+    strip_hhdm_offset, BootSessionMode, LimineBootFault, LimineBootSnapshot, LimineMemoryKind,
+    RawLimineFramebuffer, RawLimineMemoryEntry, RawLimineModule, LIVE_DEMO_CMDLINE_ARG,
 };
 pub use mmu::{
     CountedMmu, FakeTlbFence, PcidMode, PcidScopedMmu, SafeX86Mmu, WxGuardedMmu, X86Mmu,

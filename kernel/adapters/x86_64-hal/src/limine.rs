@@ -18,6 +18,43 @@ use crate::uefi::{GopPixelFormat, UefiBoot, UefiFramebuffer, UefiMemoryKind, Uef
 /// Standard 4 KiB architectural page size used to convert Limine byte lengths to page counts.
 const PAGE_SIZE: u64 = 4096;
 
+/// Canonical bootloader command-line token selecting the volatile RAM-only Live-Demo session.
+pub const LIVE_DEMO_CMDLINE_ARG: &str = "badger.mode=live-demo";
+
+/// Explicit boot session mode decoded from the bootloader command line (`R10`, `G5`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BootSessionMode {
+    /// Standard persistent installation mode: probes SATA Partition 4 and enforces First-Boot
+    /// Setup / Multi-User Login (`RealmGate`) without auto-login.
+    #[default]
+    Persistent,
+    /// Ephemeral USB Live-Demo mode (`cmdline: badger.mode=live-demo`): never touches internal
+    /// SATA storage, runs strictly in volatile RAM, and boots directly into the interactive
+    /// desktop without requiring a username or password.
+    LiveDemo,
+}
+
+impl BootSessionMode {
+    /// Parses a whitespace-delimited bootloader command line into a [`BootSessionMode`].
+    #[must_use]
+    pub fn from_cmdline(cmdline: &str) -> Self {
+        if cmdline
+            .split_ascii_whitespace()
+            .any(|token| token == LIVE_DEMO_CMDLINE_ARG || token == "live-demo")
+        {
+            Self::LiveDemo
+        } else {
+            Self::Persistent
+        }
+    }
+
+    /// Returns `true` when booted in ephemeral RAM-only Live-Demo mode.
+    #[must_use]
+    pub const fn is_live_demo(self) -> bool {
+        matches!(self, Self::LiveDemo)
+    }
+}
+
 /// Typed fault emitted when validating or normalizing a Limine bootloader handoff.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LimineBootFault {
@@ -299,6 +336,7 @@ pub struct LimineBootSnapshot<const MAX_REGIONS: usize = 16> {
     rsdp_addr: Option<u64>,
     framebuffer: Option<RawLimineFramebuffer>,
     update_module: Option<RawLimineModule>,
+    boot_mode: BootSessionMode,
     entries: [Option<RawLimineMemoryEntry>; MAX_REGIONS],
     entry_count: usize,
 }
@@ -312,6 +350,7 @@ impl<const MAX_REGIONS: usize> LimineBootSnapshot<MAX_REGIONS> {
             rsdp_addr: None,
             framebuffer: None,
             update_module: None,
+            boot_mode: BootSessionMode::Persistent,
             entries: [None; MAX_REGIONS],
             entry_count: 0,
         }
@@ -342,10 +381,29 @@ impl<const MAX_REGIONS: usize> LimineBootSnapshot<MAX_REGIONS> {
         self
     }
 
+    /// Returns a new snapshot recording an explicit [`BootSessionMode`].
+    #[must_use]
+    pub const fn with_boot_mode(mut self, mode: BootSessionMode) -> Self {
+        self.boot_mode = mode;
+        self
+    }
+
+    /// Returns a new snapshot decoding [`BootSessionMode`] from the kernel command line.
+    #[must_use]
+    pub fn with_cmdline(self, cmdline: &str) -> Self {
+        self.with_boot_mode(BootSessionMode::from_cmdline(cmdline))
+    }
+
     /// Returns the optional validated Limine boot module if supplied by the bootloader.
     #[must_use]
     pub const fn update_module(&self) -> Option<RawLimineModule> {
         self.update_module
+    }
+
+    /// Returns the resolved [`BootSessionMode`] (`Persistent` by default, or `LiveDemo`).
+    #[must_use]
+    pub const fn boot_mode(&self) -> BootSessionMode {
+        self.boot_mode
     }
 
     /// Returns a new snapshot with `entry` appended (ignoring entries beyond `MAX_REGIONS`).
@@ -505,5 +563,38 @@ mod tests {
         let empty = RawLimineModule::new(HHDM + 0x0400_0000, 0);
         let snap_empty = LimineBootSnapshot::<8>::new(HHDM).with_update_module(empty);
         assert_eq!(snap_empty.update_module(), None);
+    }
+
+    #[test]
+    fn limine_cmdline_decodes_live_demo_mode_strictly_by_token() {
+        assert_eq!(
+            BootSessionMode::from_cmdline(""),
+            BootSessionMode::Persistent
+        );
+        assert_eq!(
+            BootSessionMode::from_cmdline("quiet console=ttyS0"),
+            BootSessionMode::Persistent
+        );
+        assert_eq!(
+            BootSessionMode::from_cmdline("badger.mode=live-demo2"),
+            BootSessionMode::Persistent
+        );
+        assert_eq!(
+            BootSessionMode::from_cmdline(LIVE_DEMO_CMDLINE_ARG),
+            BootSessionMode::LiveDemo
+        );
+        assert_eq!(
+            BootSessionMode::from_cmdline("quiet badger.mode=live-demo lang=de"),
+            BootSessionMode::LiveDemo
+        );
+        assert_eq!(
+            BootSessionMode::from_cmdline("live-demo"),
+            BootSessionMode::LiveDemo
+        );
+
+        let default_snap = LimineBootSnapshot::<8>::new(HHDM);
+        assert_eq!(default_snap.boot_mode(), BootSessionMode::Persistent);
+        let live_snap = default_snap.with_cmdline("badger.mode=live-demo");
+        assert!(live_snap.boot_mode().is_live_demo());
     }
 }
