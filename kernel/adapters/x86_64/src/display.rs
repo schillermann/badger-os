@@ -1,0 +1,478 @@
+//! Shared bare-metal x86_64 display, PS/2 input, software cursor, and ACPI power primitives
+//! (`profile-desktop`) reused by both [`crate::desktop`] and the graphical [`crate::updater`].
+
+use core::arch::asm;
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use badger_compositor::{Color, Framebuffer, Rect};
+use badger_desktop::{KeyboardLayout, ScreenSize};
+use badger_ps2::{
+    I8042Controller, Ps2Event, Ps2InputDevice, Ps2Layout, Ps2PacketByte, PS2_DATA_PORT,
+    PS2_STATUS_CMD_PORT,
+};
+use badger_x86_64::{
+    BgrSwizzledFramebuffer, BoundedPortBus, DoubleBufferedFramebuffer, GopFramebuffer,
+    GopPixelFormat, UefiFramebuffer,
+};
+
+use crate::power::IrqIdleSleep;
+use crate::{trap, HardwarePortBus};
+
+/// One-shot `.bss` storage cell guaranteeing exclusive mutable ownership on bare metal (`G2`).
+pub(crate) struct OnceSlot<T> {
+    taken: AtomicBool,
+    value: UnsafeCell<T>,
+}
+
+// SAFETY: Single-core bare-metal boot loop; `OnceSlot` hands out `&'static mut T` at most once
+// (enforced via atomic `swap`), and ISR handlers never touch desktop/installer storage slots.
+unsafe impl<T> Sync for OnceSlot<T> {}
+
+impl<T> OnceSlot<T> {
+    pub(crate) const fn new(value: T) -> Self {
+        Self {
+            taken: AtomicBool::new(false),
+            value: UnsafeCell::new(value),
+        }
+    }
+
+    #[allow(clippy::mut_from_ref)]
+    pub(crate) fn take(&'static self) -> &'static mut T {
+        assert!(
+            !self.taken.swap(true, Ordering::AcqRel),
+            "OnceSlot already taken"
+        );
+        // SAFETY: Atomic `swap` ensures at most one mutable reference is ever created.
+        unsafe { &mut *self.value.get() }
+    }
+}
+
+/// Maximum resolution backed by `.bss` double-buffered shadow planes (`1920×1080` ≈ 7.9 MiB/plane).
+const MAX_SHADOW_WIDTH: u32 = 1920;
+const MAX_SHADOW_HEIGHT: u32 = 1080;
+const MAX_SHADOW_PIXELS: usize = (MAX_SHADOW_WIDTH as usize) * (MAX_SHADOW_HEIGHT as usize);
+
+/// Page-aligned `.bss` double-buffer pair backing flicker-free offscreen rendering & span-diff
+/// presentation (`1920×1080` ≈ 7.9 MiB/plane).
+#[repr(C, align(4096))]
+struct ShadowBuffers {
+    back: [u32; MAX_SHADOW_PIXELS],
+    presented: [u32; MAX_SHADOW_PIXELS],
+}
+
+impl ShadowBuffers {
+    const fn new() -> Self {
+        Self {
+            back: [0; MAX_SHADOW_PIXELS],
+            presented: [0; MAX_SHADOW_PIXELS],
+        }
+    }
+
+    fn planes_mut(&mut self) -> (&mut [u32], &mut [u32]) {
+        (&mut self.back, &mut self.presented)
+    }
+}
+
+/// Exclusive `.bss` shadow-buffer slot used by whichever interactive bare-metal mode boots
+/// (Desktop session OR Graphical System Installer — mutually exclusive diverging entry points).
+static X86_SHADOW_BUFFERS: OnceSlot<ShadowBuffers> = OnceSlot::new(ShadowBuffers::new());
+
+/// Narrow 3-method polymorphic presentation contract decoupling rendering from double-buffered vs.
+/// direct scanout implementations (`R14`, `R15`, zero enum type-switching).
+pub(crate) trait PresentableSurface {
+    fn canvas(&mut self) -> &mut dyn Framebuffer;
+    fn present_all(&mut self);
+    fn present_region(&mut self, region: Rect);
+}
+
+impl<F: Framebuffer> PresentableSurface for DoubleBufferedFramebuffer<'_, F> {
+    fn canvas(&mut self) -> &mut dyn Framebuffer {
+        self
+    }
+
+    fn present_all(&mut self) {
+        let _ = self.present();
+    }
+
+    fn present_region(&mut self, region: Rect) {
+        let _ = self.present_region(region);
+    }
+}
+
+/// Direct hardware scanout fallback implementing [`PresentableSurface`] when display dimensions
+/// exceed the `.bss` double-buffer capacity (`> 1920×1080`).
+struct DirectSurface<'a> {
+    front: &'a mut dyn Framebuffer,
+}
+
+impl<'a> DirectSurface<'a> {
+    const fn new(front: &'a mut dyn Framebuffer) -> Self {
+        Self { front }
+    }
+}
+
+impl PresentableSurface for DirectSurface<'_> {
+    fn canvas(&mut self) -> &mut dyn Framebuffer {
+        self.front
+    }
+
+    fn present_all(&mut self) {}
+
+    fn present_region(&mut self, _region: Rect) {}
+}
+
+/// RAII critical-section guard masking CPU interrupts on entry and restoring the prior
+/// `RFLAGS.IF` bit on [`Drop`], preventing fallback i8042 port polls from racing IRQ 1 / IRQ 12.
+struct IrqGuard {
+    restore_if: bool,
+}
+
+impl IrqGuard {
+    const RFLAGS_IF: u64 = 1 << 9;
+
+    #[inline]
+    fn enter() -> Self {
+        let rflags: u64;
+        // SAFETY: Ring-0 read of RFLAGS and masking of maskable IRQs preserves stack/memory safety.
+        unsafe {
+            asm!("pushfq", "pop {}", "cli", out(reg) rflags, options(preserves_flags));
+        }
+        Self {
+            restore_if: (rflags & Self::RFLAGS_IF) != 0,
+        }
+    }
+}
+
+impl Drop for IrqGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if self.restore_if {
+            // SAFETY: Re-enables IRQs strictly when they were already enabled prior to `enter()`.
+            unsafe {
+                asm!("sti", options(nomem, nostack));
+            }
+        }
+    }
+}
+
+/// Typed per-iteration update state replacing loose `(frame_dirty, cursor_moved)` booleans.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FrameDemand {
+    Idle,
+    CursorOnly,
+    FullFrame,
+}
+
+impl FrameDemand {
+    pub(crate) const fn merge(self, next: Self) -> Self {
+        match (self, next) {
+            (Self::FullFrame, _) | (_, Self::FullFrame) => Self::FullFrame,
+            (Self::CursorOnly, _) | (_, Self::CursorOnly) => Self::CursorOnly,
+            (Self::Idle, Self::Idle) => Self::Idle,
+        }
+    }
+}
+
+/// Dimensions of the crisp arrow pointer sprite (`12×12` pixels).
+const CURSOR_SIZE: usize = 12;
+
+/// 12×12 crisp arrow pointer mask: `0` = transparent, `1` = black outline, `2` = white fill.
+const CURSOR_BITMAP: [[u8; CURSOR_SIZE]; CURSOR_SIZE] = [
+    [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [1, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [1, 2, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0],
+    [1, 2, 2, 2, 1, 0, 0, 0, 0, 0, 0, 0],
+    [1, 2, 2, 2, 2, 1, 0, 0, 0, 0, 0, 0],
+    [1, 2, 2, 2, 2, 2, 1, 0, 0, 0, 0, 0],
+    [1, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0],
+    [1, 2, 1, 2, 1, 0, 0, 0, 0, 0, 0, 0],
+    [1, 1, 0, 1, 2, 1, 0, 0, 0, 0, 0, 0],
+    [1, 0, 0, 1, 2, 1, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0],
+];
+
+/// Saved-patch software cursor sprite avoiding full-screen redraws on pure touchpad movement.
+pub(crate) struct CursorOverlay {
+    x: u32,
+    y: u32,
+    saved: [u32; CURSOR_SIZE * CURSOR_SIZE],
+    drawn: bool,
+}
+
+impl CursorOverlay {
+    pub(crate) const fn new(x: u32, y: u32) -> Self {
+        Self {
+            x,
+            y,
+            saved: [0; CURSOR_SIZE * CURSOR_SIZE],
+            drawn: false,
+        }
+    }
+
+    const fn has_moved_to(&self, x: u32, y: u32) -> bool {
+        self.x != x || self.y != y
+    }
+
+    const fn drawn_rect(&self) -> Option<Rect> {
+        if self.drawn {
+            Some(Rect::new(
+                self.x,
+                self.y,
+                CURSOR_SIZE as u32,
+                CURSOR_SIZE as u32,
+            ))
+        } else {
+            None
+        }
+    }
+
+    fn restore(&mut self, fb: &mut dyn Framebuffer) {
+        if !self.drawn {
+            return;
+        }
+        for dy in 0..CURSOR_SIZE {
+            for dx in 0..CURSOR_SIZE {
+                let px = self.x.saturating_add(dx as u32);
+                let py = self.y.saturating_add(dy as u32);
+                if px < fb.width() && py < fb.height() {
+                    fb.put_pixel(
+                        px,
+                        py,
+                        Color::from_argb_u32(self.saved[dy * CURSOR_SIZE + dx]),
+                    );
+                }
+            }
+        }
+        self.drawn = false;
+    }
+
+    fn paint_at(&mut self, fb: &mut dyn Framebuffer, x: u32, y: u32) {
+        self.restore(fb);
+        self.x = x;
+        self.y = y;
+        let outline = Color::rgb(0x10, 0x14, 0x1A);
+        let fill = Color::rgb(0xFF, 0xFF, 0xFF);
+        for (dy, row) in CURSOR_BITMAP.iter().enumerate() {
+            for (dx, &pixel_kind) in row.iter().enumerate() {
+                let px = x.saturating_add(dx as u32);
+                let py = y.saturating_add(dy as u32);
+                let idx = dy * CURSOR_SIZE + dx;
+                if px < fb.width() && py < fb.height() {
+                    self.saved[idx] = fb.get_pixel(px, py).raw();
+                    match pixel_kind {
+                        1 => fb.put_pixel(px, py, outline),
+                        2 => fb.put_pixel(px, py, fill),
+                        _ => {}
+                    }
+                } else {
+                    self.saved[idx] = 0;
+                }
+            }
+        }
+        self.drawn = true;
+    }
+
+    fn present_over(&mut self, surface: &mut dyn PresentableSurface, x: u32, y: u32) {
+        self.paint_at(surface.canvas(), x, y);
+        surface.present_all();
+    }
+
+    fn move_and_present(&mut self, surface: &mut dyn PresentableSurface, x: u32, y: u32) -> bool {
+        if !self.has_moved_to(x, y) {
+            return false;
+        }
+        let prev_rect = self.drawn_rect();
+        self.paint_at(surface.canvas(), x, y);
+        if let Some(prev) = prev_rect {
+            surface.present_region(prev);
+        }
+        if let Some(next) = self.drawn_rect() {
+            surface.present_region(next);
+        }
+        true
+    }
+}
+
+/// IRQ-buffered PS/2 input source draining ISR ring bytes before falling back to critical-section
+/// controller polling, and synchronizing hardware scancode layout with [`KeyboardLayout`].
+pub(crate) struct IrqPs2Input<D, C> {
+    device: Ps2InputDevice<D, C>,
+}
+
+impl<D, C> IrqPs2Input<D, C> {
+    pub(crate) const fn new(device: Ps2InputDevice<D, C>) -> Self {
+        Self { device }
+    }
+
+    const fn cursor(&self) -> (u32, u32) {
+        self.device.cursor()
+    }
+
+    fn sync_layout(&mut self, layout: KeyboardLayout) {
+        let desired = match layout {
+            KeyboardLayout::UsQwerty => Ps2Layout::EnUs,
+            KeyboardLayout::DeQwertz => Ps2Layout::DeQwertz,
+        };
+        if self.device.layout() != desired {
+            self.device.set_layout(desired);
+        }
+    }
+}
+
+impl<D: badger_x86_64::PortBus, C: badger_x86_64::PortBus> IrqPs2Input<D, C> {
+    fn next_event(&mut self) -> Option<Ps2Event> {
+        while let Some((is_aux, byte)) = trap::pop_ps2_irq_byte() {
+            let packet = if is_aux {
+                Ps2PacketByte::AuxMouse(byte)
+            } else {
+                Ps2PacketByte::Keyboard(byte)
+            };
+            if let Some(ev) = self.device.feed_packet(packet) {
+                return Some(ev);
+            }
+        }
+        let _irq_guard = IrqGuard::enter();
+        self.device.poll_next().ok().flatten()
+    }
+}
+
+/// Cohesive 3-field hardware console bundling framebuffer scanout, IRQ-backed PS/2 input, and the
+/// saved-patch software cursor sprite (`R14`).
+pub(crate) struct HardwareConsole<'s, D, C> {
+    surface: &'s mut dyn PresentableSurface,
+    ps2: IrqPs2Input<D, C>,
+    cursor: CursorOverlay,
+}
+
+impl<'s, D, C> HardwareConsole<'s, D, C> {
+    pub(crate) const fn new(
+        surface: &'s mut dyn PresentableSurface,
+        ps2: IrqPs2Input<D, C>,
+        cursor: CursorOverlay,
+    ) -> Self {
+        Self {
+            surface,
+            ps2,
+            cursor,
+        }
+    }
+
+    pub(crate) fn screen(&mut self) -> ScreenSize {
+        let fb = self.surface.canvas();
+        ScreenSize::new(fb.width(), fb.height())
+    }
+
+    pub(crate) fn cursor_moved(&self) -> bool {
+        let (cx, cy) = self.ps2.cursor();
+        self.cursor.has_moved_to(cx, cy)
+    }
+
+    pub(crate) fn sync_layout(&mut self, layout: KeyboardLayout) {
+        self.ps2.sync_layout(layout);
+    }
+
+    pub(crate) fn present_full<F: FnOnce(&mut dyn Framebuffer)>(&mut self, paint: F) {
+        let (nx, ny) = self.ps2.cursor();
+        self.cursor.restore(self.surface.canvas());
+        paint(self.surface.canvas());
+        self.cursor.present_over(self.surface, nx, ny);
+    }
+
+    pub(crate) fn apply_demand<F: FnOnce(&mut dyn Framebuffer)>(
+        &mut self,
+        demand: FrameDemand,
+        paint: F,
+    ) {
+        let (nx, ny) = self.ps2.cursor();
+        match demand {
+            FrameDemand::FullFrame => self.present_full(paint),
+            FrameDemand::CursorOnly => {
+                if !self.cursor.move_and_present(self.surface, nx, ny) {
+                    IrqIdleSleep::new().pause();
+                }
+            }
+            FrameDemand::Idle => IrqIdleSleep::new().pause(),
+        }
+    }
+}
+
+impl<D: badger_x86_64::PortBus, C: badger_x86_64::PortBus> HardwareConsole<'_, D, C> {
+    pub(crate) fn next_event(&mut self) -> Option<Ps2Event> {
+        self.ps2.next_event()
+    }
+}
+
+/// Concrete hardware PS/2 port bus alias used across bare-metal x86_64 interactive modes.
+pub(crate) type X86Ps2Port = BoundedPortBus<HardwarePortBus>;
+
+/// Encapsulated GOP/Limine display & PS/2 hardware host binding double-buffered (or direct-fallback)
+/// scanout, BGR swizzling, IRQ-backed PS/2 input, and software cursor for interactive x86_64 modes.
+pub(crate) struct HardwareConsoleHost<'a> {
+    fb_info: UefiFramebuffer,
+    pixels: &'a mut [u32],
+}
+
+impl<'a> HardwareConsoleHost<'a> {
+    /// Code-free primary constructor.
+    pub(crate) fn new(fb_info: UefiFramebuffer, pixels: &'a mut [u32]) -> Self {
+        Self { fb_info, pixels }
+    }
+
+    /// Initializes the live [`HardwareConsole`] and hands it to `session`.
+    pub(crate) fn launch<R>(
+        self,
+        session: impl FnOnce(HardwareConsole<'_, X86Ps2Port, X86Ps2Port>) -> R,
+    ) -> Option<R> {
+        let mut base = GopFramebuffer::new(self.fb_info, self.pixels).ok()?;
+        let mut swizzled = BgrSwizzledFramebuffer::new(&mut base as &mut dyn Framebuffer);
+        let front: &mut dyn Framebuffer = match self.fb_info.format() {
+            GopPixelFormat::Bgrx8888 => swizzled.inner_mut(),
+            GopPixelFormat::Rgbx8888 => &mut swizzled,
+        };
+
+        let shadows = X86_SHADOW_BUFFERS.take();
+        let (back, presented) = shadows.planes_mut();
+        let required = (front.width() as usize).saturating_mul(front.height() as usize);
+        let (mut buffered_slot, mut direct_slot) = if front.width() > 0
+            && front.height() > 0
+            && required <= back.len()
+            && required <= presented.len()
+        {
+            (
+                Some(
+                    DoubleBufferedFramebuffer::new(front, back, presented)
+                        .expect("validated double-buffer dimensions"),
+                ),
+                None,
+            )
+        } else {
+            (None, Some(DirectSurface::new(front)))
+        };
+        let surface: &mut dyn PresentableSurface = match buffered_slot.as_mut() {
+            Some(buffered) => buffered,
+            None => direct_slot.as_mut().expect("fallback direct surface"),
+        };
+
+        let controller = I8042Controller::new(
+            BoundedPortBus::new(HardwarePortBus, PS2_DATA_PORT, 1),
+            BoundedPortBus::new(HardwarePortBus, PS2_STATUS_CMD_PORT, 1),
+        );
+        let mut ps2_dev = Ps2InputDevice::new(
+            controller,
+            Ps2Layout::EnUs,
+            self.fb_info.width(),
+            self.fb_info.height(),
+        );
+        let _ = ps2_dev.initialize();
+
+        let (cx, cy) = ps2_dev.cursor();
+        let console = HardwareConsole::new(
+            surface,
+            IrqPs2Input::new(ps2_dev),
+            CursorOverlay::new(cx, cy),
+        );
+        Some(session(console))
+    }
+}

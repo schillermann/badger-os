@@ -4,6 +4,7 @@
 
 pub mod controls;
 pub mod gate;
+pub mod installer;
 pub mod metrics;
 pub mod nav;
 pub mod setup;
@@ -21,6 +22,14 @@ pub use gate::{
     GateKeyControls, GatePassphraseControls, GatePointerControls, GatePowerMenuControls,
     GatePowerMenuState, GatePowerOption, GateRegionControls, GateTriggerControls, GateUserHeader,
     RealmGateCommand, RealmGateScene, RealmGateStatus,
+};
+pub use installer::{
+    BannerCopy, DiskSizeLabel, FixedText, InstallerCommand, InstallerGeometry,
+    InstallerInputControls, InstallerIssue, InstallerMode, InstallerPhase, InstallerProgress,
+    InstallerScene, InstallerStep, InstallerStrings, InstallerTarget, InstallerVersion,
+    InstallerView, LanguageFocus, LanguageOptionCopy, LanguageStepCopy, OutcomeActions,
+    OutcomeFocus, PowerMenuCopy, PreFlightErrorFocus, ReviewFieldLabels, ReviewFocus,
+    ReviewPresentation, StepBadgeState,
 };
 pub use metrics::{
     DesktopLayoutMetrics, HeaderLayout, HeaderSlot, HitRegion, LeftFlushedSearchTopBar,

@@ -944,6 +944,47 @@ pub enum UpdateStage {
     Completed { active_slot: BootSlot },
 }
 
+impl UpdateStage {
+    /// Monotonic overall completion percentage (`0..=100`) weighted across boot loader, slot
+    /// write (`10%..=70%`), SHA-256 readback (`70%..=95%`), and atomic GPT activation (`97%..=100%`).
+    #[must_use]
+    pub const fn weighted_percent(self) -> u8 {
+        match self {
+            Self::WritingBootloader => 5,
+            Self::WritingSlot {
+                written_sectors,
+                total_sectors,
+                ..
+            } => {
+                let scaled = match written_sectors
+                    .saturating_mul(60)
+                    .checked_div(total_sectors)
+                {
+                    Some(raw) if raw <= 60 => raw,
+                    _ => 60,
+                };
+                10 + (scaled as u8)
+            }
+            Self::VerifyingSlot {
+                verified_sectors,
+                total_sectors,
+                ..
+            } => {
+                let scaled = match verified_sectors
+                    .saturating_mul(25)
+                    .checked_div(total_sectors)
+                {
+                    Some(raw) if raw <= 25 => raw,
+                    _ => 25,
+                };
+                70 + (scaled as u8)
+            }
+            Self::SwitchingActiveSlot { .. } => 97,
+            Self::Completed { .. } => 100,
+        }
+    }
+}
+
 /// Narrow polymorphic progress observer contract (1 method, dyn-compatible).
 pub trait UpdateProgress {
     /// Called as [`DiskUpdater`] transitions between install/update stages.

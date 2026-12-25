@@ -1,10 +1,8 @@
-//! Thin bare-metal x86_64 AHCI SATA DMA & PCIe ECAM hardware bridge (`R3`, `R10`).
+//! Thin bare-metal x86_64 AHCI SATA DMA & PCIe ECAM hardware bridge (`R3`, `R10`, `R15`).
 //!
-//! Isolates the strictly required bare-metal physical-to-HHDM DMA frame mappings
-//! ([`MappedDmaPage`], [`HardwareAhciDescriptors`]) shared by both the USB GPT A/B updater
-//! (`updater.rs`) and the persistent Partition 4 desktop mount (`desktop.rs`). All SATA FIS,
-//! PRDT, DMA quarantine, and partition-confinement logic stays 100% `#![forbid(unsafe_code)]`
-//! inside [`badger_ahci`].
+//! Isolates the strictly required bare-metal physical-to-HHDM DMA frame mappings inside
+//! [`HhdmFrameMapper`], encapsulates the 4-parameter `AhciPort<...>` chain behind the named
+//! [`X86SataPort`] envelope (`R15`), and returns a cohesive [`ProbedSataDisk`] value object.
 
 use core::fmt;
 use core::sync::atomic::{fence, Ordering};
@@ -18,6 +16,7 @@ use badger_dma::{
     DmaAddress, DmaBuf, DmaChannel, DmaFault, DmaRequest, DmaStorage, DmaTicket, TransferProgress,
     CACHE_LINE_SIZE, PAGE_SIZE,
 };
+use badger_store::{BlockDevice, BlockId, DeviceFault, BLOCK_SIZE};
 use badger_x86_64::{
     AcpiBoardTopology, BoundedMmio, BusFault, EcamConfigSpace, PciConfigSpace, PciEcamScanner,
     UefiBoot, UefiMemoryKind, PCI_CMD_BUS_MASTER, PCI_CMD_MEMORY_SPACE, PCI_REG_COMMAND_STATUS,
@@ -27,16 +26,93 @@ use crate::HardwareMmioBus;
 
 /// Minimum physical base for allocating the 4 contiguous AHCI DMA frames (`1 MiB`).
 const MIN_DMA_PHYS_BASE: u64 = 0x0010_0000;
+/// Preferred physical base for AHCI DMA frames (`16 MiB`, well clear of legacy BIOS regions).
+const PREFERRED_DMA_PHYS_BASE: u64 = 0x0100_0000;
+/// Exclusive 32-bit DMA physical ceiling (`4 GiB`) preferred for universal 32/64-bit HBA support.
+const DMA_32BIT_CEILING: u64 = 1u64 << 32;
 /// Number of 4 KiB physical frames reserved for AHCI (`CLB`, `FB`, `CTBA`, `Data`).
 const AHCI_DMA_FRAMES: u64 = 4;
+/// 512-byte sectors per MiB (`2048`).
+const SECTORS_PER_MIB: u64 = 2048;
 
-/// Concrete bare-metal x86_64 AHCI SATA port driver bound to HHDM-mapped DMA frames.
-pub type HardwareAhciPort = AhciPort<
+type RawX86AhciPort = AhciPort<
     BoundedMmio<HardwareMmioBus>,
     HardwareAhciDescriptors<'static>,
     CoherentX86DmaChannel,
     MappedDmaPage<'static>,
 >;
+
+/// Named envelope hiding the 4-parameter bare-metal `AhciPort<...>` chain (`R15`).
+pub struct X86SataPort {
+    inner: RawX86AhciPort,
+}
+
+impl X86SataPort {
+    const fn new(inner: RawX86AhciPort) -> Self {
+        Self { inner }
+    }
+
+    /// Discovered AHCI controller port index (`0..32`).
+    pub const fn port_index(&self) -> usize {
+        self.inner.port_index()
+    }
+}
+
+impl BlockDevice for X86SataPort {
+    fn block_count(&self) -> u64 {
+        self.inner.block_count()
+    }
+
+    fn read_block(&mut self, id: BlockId, out: &mut [u8; BLOCK_SIZE]) -> Result<(), DeviceFault> {
+        self.inner.read_block(id, out)
+    }
+
+    fn write_block(&mut self, id: BlockId, data: &[u8; BLOCK_SIZE]) -> Result<(), DeviceFault> {
+        self.inner.write_block(id, data)
+    }
+
+    fn flush(&mut self) -> Result<(), DeviceFault> {
+        self.inner.flush()
+    }
+}
+
+/// Cohesive probe result pairing the initialized [`X86SataPort`] with its verified sector count.
+pub struct ProbedSataDisk {
+    port: X86SataPort,
+    sectors: u64,
+}
+
+impl ProbedSataDisk {
+    const fn new(port: X86SataPort, sectors: u64) -> Self {
+        Self { port, sectors }
+    }
+
+    /// Discovered AHCI controller port index (`0..32`).
+    pub const fn port_index(&self) -> usize {
+        self.port.port_index()
+    }
+
+    /// Total 512-byte sectors reported by ATA `IDENTIFY`.
+    pub const fn sectors(&self) -> u64 {
+        self.sectors
+    }
+
+    /// Total disk capacity in whole MiB.
+    pub const fn disk_mib(&self) -> u64 {
+        self.sectors / SECTORS_PER_MIB
+    }
+
+    /// Mutable reference to the underlying [`X86SataPort`].
+    pub fn port_mut(&mut self) -> &mut X86SataPort {
+        &mut self.port
+    }
+
+    /// Consumes this probe result, yielding ownership of [`X86SataPort`].
+    #[cfg(feature = "profile-desktop")]
+    pub fn into_port(self) -> X86SataPort {
+        self.port
+    }
+}
 
 /// Typed failure emitted while discovering or initializing the live SATA AHCI controller.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,38 +129,51 @@ pub enum AhciProbeFault {
 impl fmt::Display for AhciProbeFault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MissingMcfg => write!(f, "ACPI MCFG fehlt - kein PCIe-AHCI gefunden"),
-            Self::NoAhciController => write!(f, "Kein SATA AHCI-Controller (01:06:01) gefunden"),
+            Self::MissingMcfg => write!(f, "ACPI MCFG table missing - no PCIe AHCI found"),
+            Self::NoAhciController => write!(f, "no SATA AHCI controller (01:06:01) found"),
             Self::NoDmaMemory => {
-                write!(
-                    f,
-                    "Keine 4 freien physischen 4-KiB-Seiten fuer AHCI-DMA gefunden"
-                )
+                write!(f, "no 4 free 4 KiB physical pages available for AHCI DMA")
             }
-            Self::InvalidDmaLayout => write!(f, "AHCI-DMA-Layout Ausrichtung ungueltig"),
-            Self::DmaMapFailed => write!(f, "AHCI-DMA-Seiten-Mapping fehlgeschlagen"),
-            Self::PortInit(err) => write!(f, "AHCI-Port Init fehlgeschlagen: {err}"),
-            Self::Identify(err) => write!(f, "ATA IDENTIFY auf SATA-Platte fehlgeschlagen: {err}"),
+            Self::InvalidDmaLayout => write!(f, "invalid AHCI DMA alignment layout"),
+            Self::DmaMapFailed => write!(f, "AHCI DMA page mapping failed"),
+            Self::PortInit(err) => write!(f, "AHCI port initialization failed: {err}"),
+            Self::Identify(err) => write!(f, "SATA ATA IDENTIFY failed: {err}"),
         }
     }
 }
 
-/// Hardware-backed 4 KiB DMA page mapped directly onto a physical conventional-RAM frame
-/// via HHDM (`phys + phys_offset`) so AHCI PRDT bus addresses alias the exact bytes accessed by CPU.
-pub struct MappedDmaPage<'a> {
+/// Thin HHDM hardware bridge mapping and zeroing physical 4 KiB DMA frames (`R10`).
+#[derive(Clone, Copy)]
+struct HhdmFrameMapper {
+    phys_offset: u64,
+}
+
+impl HhdmFrameMapper {
+    const fn new(phys_offset: u64) -> Self {
+        Self { phys_offset }
+    }
+
+    /// # Safety
+    /// Caller guarantees `phys_addr` is a dedicated, 4-KiB-aligned usable physical frame mapped
+    /// writable at `phys_addr + phys_offset` with exclusive lifetime `'a`.
+    unsafe fn map_zeroed_frame<'a>(self, phys_addr: u64) -> Option<&'a mut [u8; PAGE_SIZE]> {
+        let virt = phys_addr.checked_add(self.phys_offset)?;
+        let ptr = usize::try_from(virt).ok()? as *mut [u8; PAGE_SIZE];
+        let bytes = unsafe { &mut *ptr };
+        bytes.fill(0);
+        Some(bytes)
+    }
+}
+
+/// Hardware-backed 4 KiB DMA page mapped onto a physical RAM frame via HHDM.
+struct MappedDmaPage<'a> {
     bytes: &'a mut [u8; PAGE_SIZE],
 }
 
 impl<'a> MappedDmaPage<'a> {
-    /// # Safety
-    /// Caller guarantees `phys_addr` is a dedicated, 4-KiB-aligned usable physical frame mapped
-    /// writable at `phys_addr + phys_offset` with exclusive lifetime `'a`.
-    unsafe fn from_phys(phys_addr: u64, phys_offset: u64) -> Option<Self> {
-        let virt = phys_addr.checked_add(phys_offset)?;
-        let ptr = usize::try_from(virt).ok()? as *mut [u8; PAGE_SIZE];
-        let bytes = unsafe { &mut *ptr };
-        bytes.fill(0);
-        Some(Self { bytes })
+    /// Code-free primary constructor.
+    const fn new(bytes: &'a mut [u8; PAGE_SIZE]) -> Self {
+        Self { bytes }
     }
 }
 
@@ -106,37 +195,19 @@ impl DmaStorage for MappedDmaPage<'_> {
 }
 
 /// Bare-metal [`AhciDescriptorSink`] writing 32-byte Command Headers and 144-byte Command Tables
-/// directly into the HHDM-mapped physical `CLB` and `CTBA` frames with full memory barriers.
-pub struct HardwareAhciDescriptors<'a> {
+/// directly into HHDM-mapped physical `CLB` and `CTBA` frames with full memory barriers.
+struct HardwareAhciDescriptors<'a> {
     clb_frame: &'a mut [u8; PAGE_SIZE],
     ctba_frame: &'a mut [u8; PAGE_SIZE],
 }
 
 impl<'a> HardwareAhciDescriptors<'a> {
-    /// # Safety
-    /// Caller guarantees `clb_phys`, `fb_phys`, and `ctba_phys` are three distinct, dedicated
-    /// 4-KiB-aligned usable physical frames mapped writable via `phys_offset`.
-    unsafe fn from_phys(
-        clb_phys: u64,
-        fb_phys: u64,
-        ctba_phys: u64,
-        phys_offset: u64,
-    ) -> Option<Self> {
-        let clb_virt = clb_phys.checked_add(phys_offset)?;
-        let fb_virt = fb_phys.checked_add(phys_offset)?;
-        let ctba_virt = ctba_phys.checked_add(phys_offset)?;
-        let clb_frame = unsafe { &mut *(usize::try_from(clb_virt).ok()? as *mut [u8; PAGE_SIZE]) };
-        let fb_frame = unsafe { &mut *(usize::try_from(fb_virt).ok()? as *mut [u8; PAGE_SIZE]) };
-        let ctba_frame =
-            unsafe { &mut *(usize::try_from(ctba_virt).ok()? as *mut [u8; PAGE_SIZE]) };
-        clb_frame.fill(0);
-        fb_frame.fill(0);
-        ctba_frame.fill(0);
-        fence(Ordering::SeqCst);
-        Some(Self {
+    /// Code-free primary constructor.
+    const fn new(clb_frame: &'a mut [u8; PAGE_SIZE], ctba_frame: &'a mut [u8; PAGE_SIZE]) -> Self {
+        Self {
             clb_frame,
             ctba_frame,
-        })
+        }
     }
 }
 
@@ -171,18 +242,18 @@ impl AhciDescriptorSink for HardwareAhciDescriptors<'_> {
     }
 }
 
-/// Coherent x86_64 [`DmaChannel`] enforcing full memory fences around AHCI DMA submission and
-/// completion (x86_64 PCIe/SATA DMA is hardware cache-coherent with CPU caches).
-pub struct CoherentX86DmaChannel {
+/// Coherent x86_64 [`DmaChannel`] enforcing full memory fences and strict ticket validation
+/// around AHCI DMA submission, completion, and abort.
+struct CoherentX86DmaChannel {
     next_ticket: u64,
-    active_len: usize,
+    active: Option<(DmaTicket, usize)>,
 }
 
 impl CoherentX86DmaChannel {
     const fn new() -> Self {
         Self {
             next_ticket: 1,
-            active_len: 0,
+            active: None,
         }
     }
 }
@@ -198,24 +269,56 @@ impl DmaChannel for CoherentX86DmaChannel {
             return Err(DmaFault::MisalignedAddress);
         }
         fence(Ordering::SeqCst);
-        let id = self.next_ticket;
+        let ticket = DmaTicket::new(self.next_ticket);
         self.next_ticket = self.next_ticket.saturating_add(1);
-        self.active_len = request.range().len();
-        Ok(DmaTicket::new(id))
+        self.active = Some((ticket, request.range().len()));
+        Ok(ticket)
     }
 
-    fn poll(&mut self, _ticket: DmaTicket) -> Result<TransferProgress, DmaFault> {
+    fn poll(&mut self, ticket: DmaTicket) -> Result<TransferProgress, DmaFault> {
+        let Some((active_ticket, bytes_transferred)) = self.active else {
+            return Err(DmaFault::UnknownTicket);
+        };
+        if active_ticket != ticket {
+            return Err(DmaFault::UnknownTicket);
+        }
         // `AhciPort` already polled `PxCI == 0` before polling the DMA ticket.
         fence(Ordering::SeqCst);
-        Ok(TransferProgress::Completed {
-            bytes_transferred: self.active_len,
-        })
+        self.active = None;
+        Ok(TransferProgress::Completed { bytes_transferred })
     }
 
-    fn abort(&mut self, _ticket: DmaTicket) -> Result<(), DmaFault> {
+    fn abort(&mut self, ticket: DmaTicket) -> Result<(), DmaFault> {
+        let Some((active_ticket, _)) = self.active else {
+            return Err(DmaFault::UnknownTicket);
+        };
+        if active_ticket != ticket {
+            return Err(DmaFault::UnknownTicket);
+        }
         fence(Ordering::SeqCst);
-        self.active_len = 0;
+        self.active = None;
         Ok(())
+    }
+}
+
+/// Cohesive bundle of mapped AHCI DMA structures ready for [`AhciPort::probe_and_init`].
+struct MappedAhciDma {
+    layout: AhciPortDmaLayout,
+    descriptors: HardwareAhciDescriptors<'static>,
+    data_buf: DmaBuf<MappedDmaPage<'static>>,
+}
+
+impl MappedAhciDma {
+    const fn new(
+        layout: AhciPortDmaLayout,
+        descriptors: HardwareAhciDescriptors<'static>,
+        data_buf: DmaBuf<MappedDmaPage<'static>>,
+    ) -> Self {
+        Self {
+            layout,
+            descriptors,
+            data_buf,
+        }
     }
 }
 
@@ -243,30 +346,33 @@ impl<'a> SataAhciProbe<'a> {
 
     /// Discovers the first active SATA AHCI port, enables bus-master DMA, initializes `badger-ahci`
     /// over dedicated conventional-RAM DMA frames, and issues ATA `IDENTIFY`.
-    pub fn probe(&self) -> Result<(HardwareAhciPort, u64), AhciProbeFault> {
+    pub fn probe(&self) -> Result<ProbedSataDisk, AhciProbeFault> {
         let bar5_phys = self.discover_controller_bar5()?;
         let dma_phys_base = self
             .select_dma_phys_base()
             .ok_or(AhciProbeFault::NoDmaMemory)?;
-        let (dma_layout, descriptors, dma_buf) = self.map_dma_resources(dma_phys_base)?;
+        let mapped = self.map_dma_resources(dma_phys_base)?;
         let ahci_mmio = BoundedMmio::new(
             HardwareMmioBus::with_phys_offset(bar5_phys, self.phys_offset),
             AHCI_MMIO_SPAN,
         );
         let mut ahci_port = AhciPort::probe_and_init(
             ahci_mmio,
-            descriptors,
+            mapped.descriptors,
             CoherentX86DmaChannel::new(),
             DmaHandle::new(CapSlot::new(1)),
-            dma_layout,
-            dma_buf,
+            mapped.layout,
+            mapped.data_buf,
             1,
         )
         .map_err(AhciProbeFault::PortInit)?;
         let disk_sectors = ahci_port
             .identify_sectors()
             .map_err(AhciProbeFault::Identify)?;
-        Ok((ahci_port, disk_sectors))
+        Ok(ProbedSataDisk::new(
+            X86SataPort::new(ahci_port),
+            disk_sectors,
+        ))
     }
 
     fn discover_controller_bar5(&self) -> Result<u64, AhciProbeFault> {
@@ -285,18 +391,23 @@ impl<'a> SataAhciProbe<'a> {
             }
         };
         if let Ok(cmd) = ecam.read_u32(ahci_dev.bdf(), PCI_REG_COMMAND_STATUS) {
+            let cmd_low = cmd & 0xFFFF;
             let _ = ecam.write_u32(
                 ahci_dev.bdf(),
                 PCI_REG_COMMAND_STATUS,
-                cmd | PCI_CMD_MEMORY_SPACE | PCI_CMD_BUS_MASTER,
+                cmd_low | PCI_CMD_MEMORY_SPACE | PCI_CMD_BUS_MASTER,
             );
         }
         Ok(ahci_dev.bar5_phys())
     }
 
-    /// Selects 4 contiguous 4-KiB conventional RAM frames (`>= 1 MiB`) for AHCI DMA structures.
+    /// Selects 4 contiguous 4-KiB conventional RAM frames (`>= 1 MiB`) for AHCI DMA structures,
+    /// preferring `[16 MiB .. 4 GiB)` then `[1 MiB .. 4 GiB)` before falling back above 4 GiB.
+    /// Overflowing firmware regions are skipped cleanly instead of aborting the scan.
     fn select_dma_phys_base(&self) -> Option<u64> {
-        let mut fallback: Option<u64> = None;
+        let span = AHCI_DMA_FRAMES * PAGE_SIZE as u64;
+        let mut low_32bit_fallback: Option<u64> = None;
+        let mut high_64bit_fallback: Option<u64> = None;
         for idx in 0..self.boot_info.region_count() {
             let Some(region) = self.boot_info.region(idx) else {
                 continue;
@@ -307,32 +418,38 @@ impl<'a> SataAhciProbe<'a> {
                 continue;
             }
             let base = region.base().raw();
-            let end = base.checked_add(region.page_count().checked_mul(PAGE_SIZE as u64)?)?;
-            // Prefer an address >= 16 MiB (well clear of low memory and legacy BIOS ranges).
-            let preferred = base.max(0x0100_0000);
-            if preferred.checked_add(AHCI_DMA_FRAMES * PAGE_SIZE as u64)? <= end {
-                return Some(preferred);
-            }
-            let low_ok = base.max(MIN_DMA_PHYS_BASE);
-            if fallback.is_none() && low_ok.checked_add(AHCI_DMA_FRAMES * PAGE_SIZE as u64)? <= end
+            let Some(byte_len) = region.page_count().checked_mul(PAGE_SIZE as u64) else {
+                continue;
+            };
+            let Some(end) = base.checked_add(byte_len) else {
+                continue;
+            };
+
+            let pref = base.max(PREFERRED_DMA_PHYS_BASE);
+            if pref
+                .checked_add(span)
+                .is_some_and(|hi| hi <= end.min(DMA_32BIT_CEILING))
             {
-                fallback = Some(low_ok);
+                return Some(pref);
+            }
+
+            let low = base.max(MIN_DMA_PHYS_BASE);
+            if low_32bit_fallback.is_none()
+                && low
+                    .checked_add(span)
+                    .is_some_and(|hi| hi <= end.min(DMA_32BIT_CEILING))
+            {
+                low_32bit_fallback = Some(low);
+            }
+
+            if high_64bit_fallback.is_none() && pref.checked_add(span).is_some_and(|hi| hi <= end) {
+                high_64bit_fallback = Some(pref);
             }
         }
-        fallback
+        low_32bit_fallback.or(high_64bit_fallback)
     }
 
-    fn map_dma_resources(
-        &self,
-        dma_phys_base: u64,
-    ) -> Result<
-        (
-            AhciPortDmaLayout,
-            HardwareAhciDescriptors<'static>,
-            DmaBuf<MappedDmaPage<'static>>,
-        ),
-        AhciProbeFault,
-    > {
+    fn map_dma_resources(&self, dma_phys_base: u64) -> Result<MappedAhciDma, AhciProbeFault> {
         let clb_phys = dma_phys_base;
         let fb_phys = dma_phys_base + PAGE_SIZE as u64;
         let ctba_phys = dma_phys_base + (2 * PAGE_SIZE as u64);
@@ -345,19 +462,27 @@ impl<'a> SataAhciProbe<'a> {
         )
         .ok_or(AhciProbeFault::InvalidDmaLayout)?;
 
+        let mapper = HhdmFrameMapper::new(self.phys_offset);
         // SAFETY: `dma_phys_base..+16KiB` is exclusively selected from Limine/UEFI's usable RAM map
         // and claimed once during single-core bare-metal boot bring-up.
-        let descriptors = unsafe {
-            HardwareAhciDescriptors::from_phys(clb_phys, fb_phys, ctba_phys, self.phys_offset)
-        }
-        .ok_or(AhciProbeFault::DmaMapFailed)?;
-        let data_page = unsafe { MappedDmaPage::from_phys(data_phys, self.phys_offset) }
-            .ok_or(AhciProbeFault::DmaMapFailed)?;
+        let clb_frame =
+            unsafe { mapper.map_zeroed_frame(clb_phys) }.ok_or(AhciProbeFault::DmaMapFailed)?;
+        // Received-FIS (`FB`) page must be zeroed in RAM before HBA DMA starts, even though CPU
+        // code does not directly write entries into it afterwards.
+        let _fb_zeroed =
+            unsafe { mapper.map_zeroed_frame(fb_phys) }.ok_or(AhciProbeFault::DmaMapFailed)?;
+        let ctba_frame =
+            unsafe { mapper.map_zeroed_frame(ctba_phys) }.ok_or(AhciProbeFault::DmaMapFailed)?;
+        let data_frame =
+            unsafe { mapper.map_zeroed_frame(data_phys) }.ok_or(AhciProbeFault::DmaMapFailed)?;
+        fence(Ordering::SeqCst);
+
+        let descriptors = HardwareAhciDescriptors::new(clb_frame, ctba_frame);
         let dma_buf = DmaBuf::new(
-            data_page,
+            MappedDmaPage::new(data_frame),
             ExclusivePage::new(CapSlot::new(0)),
             DmaAddress::new(data_phys),
         );
-        Ok((dma_layout, descriptors, dma_buf))
+        Ok(MappedAhciDma::new(dma_layout, descriptors, dma_buf))
     }
 }

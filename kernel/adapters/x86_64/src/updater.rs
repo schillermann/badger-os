@@ -1,86 +1,259 @@
 //! Bare-metal USB-to-SATA GPT A/B installer and updater bridge for `adapter-x86_64`.
 //!
 //! Invoked exclusively when Limine supplies a boot module (`badger-update.bin`) via
-//! `LIMINE_MODULE_REQUEST`. Keeps all bare-metal `unsafe` strictly inside
-//! [`map_module_slice`] and [`crate::ahci_hw`].
+//! `LIMINE_MODULE_REQUEST`. Keeps bare-metal `unsafe` strictly inside [`LimineModuleSlice`] and
+//! [`crate::ahci_hw`], reusing [`crate::desktop_boot::map_framebuffer_slice`],
+//! [`crate::display::HardwareConsoleHost`], and [`crate::power::AcpiPowerMachine`].
 //!
-//! All package verification, GPT parsing, A/B slot switching, and SATA protocol logic live in
-//! `#![forbid(unsafe_code)]` [`badger_x86_64::gpt_updater`] and [`badger_ahci`].
+//! Architectural boundaries (`R10`, `R13`, `R14`):
+//! - Technical diagnostics (`[INSTALL]`, `[OK]`, `[ERROR]`) are always emitted in English to
+//!   `COM1` serial (`serial_console`).
+//! - Under `profile-desktop` with an active GOP/Limine framebuffer, users interact exclusively
+//!   with the calm graphical [`badger_desktop::InstallerWizard`] (Language -> Review -> Progress
+//!   -> Complete / Error) via keyboard and touchpad.
+//! - Under `profile-headless` (or when firmware exposes no framebuffer), [`SerialInstallerRunner`]
+//!   drives the exact same `#![forbid(unsafe_code)]` [`DiskUpdater`] over English serial I/O.
 
-use core::arch::asm;
-
-use badger_core::{Console, Scribe};
+use badger_core::{Console, PowerTransition, Scribe};
 use badger_x86_64::{
-    AcpiBoardTopology, AcpiPowerController, BoundedPortBus, DiskUpdater, FadtPowerDescriptor,
-    PortBus, RawLimineModule, UefiBoot, UpdateMode, UpdatePackage, UpdatePlan, UpdateProgress,
-    UpdateStage, COM1_BASE_PORT, COM1_PORT_SPAN,
+    AcpiBoardTopology, BoundedPortBus, DiskUpdater, PortBus, RawLimineModule, UefiBoot,
+    UpdateFault, UpdateMode, UpdatePackage, UpdatePlan, UpdateProgress, UpdateStage,
+    COM1_BASE_PORT, COM1_PORT_SPAN,
 };
 
 #[cfg(feature = "profile-desktop")]
-use badger_compositor::{Framebuffer, InputEvent};
-#[cfg(feature = "profile-desktop")]
-use badger_core::MirroredConsole;
-#[cfg(feature = "profile-desktop")]
-use badger_ps2::{
-    I8042Controller, Ps2Event, Ps2InputDevice, Ps2Layout, Ps2PacketByte, PS2_DATA_PORT,
-    PS2_STATUS_CMD_PORT,
+use badger_compositor::{
+    InstallerIssue, InstallerMode, InstallerPhase, InstallerProgress, InstallerTarget,
+    InstallerVersion, VisualPreferences,
 };
 #[cfg(feature = "profile-desktop")]
-use badger_x86_64::{
-    BgrSwizzledFramebuffer, FramebufferConsole, GopFramebuffer, GopPixelFormat, UefiFramebuffer,
-};
+use badger_desktop::{InstallerOutcome, InstallerProbe, InstallerWizard};
+#[cfg(feature = "profile-desktop")]
+use badger_ps2::Ps2Event;
 
-use crate::ahci_hw::SataAhciProbe;
-use crate::{CpuHalt, HardwarePortBus};
+use crate::ahci_hw::{ProbedSataDisk, SataAhciProbe};
+#[cfg(feature = "profile-desktop")]
+use crate::display::{FrameDemand, HardwareConsole, HardwareConsoleHost, X86Ps2Port};
+use crate::power::{AcpiPowerMachine, IrqIdleSleep};
+use crate::HardwarePortBus;
 
 /// Maximum accepted USB update module size (`128 MiB`, safely below 1015PX 2 GiB RAM).
 const MAX_UPDATE_MODULE_BYTES: u64 = 128 * 1024 * 1024;
 /// COM1 Line Status Register Data Ready bit (`LSR.DR`).
 const UART_LSR_DR: u8 = 1 << 0;
+/// Sectors per MiB (`2048` 512-byte sectors).
+const SECTORS_PER_MIB: u64 = 2048;
 
-/// User decision harvested from the PS/2 keyboard (1015PX) or COM1 serial (QEMU).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum UserAction {
-    Confirm,
-    Reboot,
-    PowerOff,
+/// Thin hardware bridge validating and mapping a Limine boot module into an immutable byte slice.
+#[derive(Clone, Copy)]
+struct LimineModuleSlice {
+    module: RawLimineModule,
 }
 
-/// Maps the bootloader-supplied Limine module into an immutable byte slice after bounds checks.
-fn map_module_slice<'a>(module: RawLimineModule) -> Option<&'a [u8]> {
-    if !module.is_valid() || module.size() > MAX_UPDATE_MODULE_BYTES {
-        return None;
+impl LimineModuleSlice {
+    const fn new(module: RawLimineModule) -> Self {
+        Self { module }
     }
-    let ptr = usize::try_from(module.address()).ok()? as *const u8;
-    let len = usize::try_from(module.size()).ok()?;
-    // SAFETY: Limine maps the boot module read-only/readable for its exact `size` at `address`
-    // in kernel-accessible memory for the entire lifetime of the boot session.
-    Some(unsafe { core::slice::from_raw_parts(ptr, len) })
+
+    fn bytes<'a>(self) -> Option<&'a [u8]> {
+        if !self.module.is_valid() || self.module.size() > MAX_UPDATE_MODULE_BYTES {
+            return None;
+        }
+        let ptr = usize::try_from(self.module.address()).ok()? as *const u8;
+        let len = usize::try_from(self.module.size()).ok()?;
+        // SAFETY: Limine maps the boot module readable for its exact `size` at `address`
+        // in kernel-accessible memory for the entire lifetime of the boot session.
+        Some(unsafe { core::slice::from_raw_parts(ptr, len) })
+    }
 }
 
-/// Console progress reporter formatting percentage milestones cleanly onto both COM1 and display.
-struct ConsoleUpdateProgress<'a> {
-    console: &'a mut dyn Console,
-    last_write_pct: u64,
-    last_verify_pct: u64,
+/// Verified package + probed SATA disk + inspected GPT plan ready for writing (3 cohesive fields).
+struct LiveInstallTarget<'a> {
+    package: UpdatePackage<'a>,
+    disk: ProbedSataDisk,
+    plan: UpdatePlan,
 }
 
-impl<'a> ConsoleUpdateProgress<'a> {
-    fn new(console: &'a mut dyn Console) -> Self {
+impl<'a> LiveInstallTarget<'a> {
+    const fn new(package: UpdatePackage<'a>, disk: ProbedSataDisk, plan: UpdatePlan) -> Self {
         Self {
-            console,
-            last_write_pct: 101,
-            last_verify_pct: 101,
+            package,
+            disk,
+            plan,
+        }
+    }
+
+    #[cfg(feature = "profile-desktop")]
+    fn mode(&self) -> InstallerMode {
+        match self.plan.mode() {
+            UpdateMode::FreshInstall => InstallerMode::FreshInstall,
+            UpdateMode::SlotUpdate { from, to } => InstallerMode::SlotUpdate {
+                from_slot: from.label(),
+                to_slot: to.label(),
+            },
+        }
+    }
+
+    #[cfg(feature = "profile-desktop")]
+    fn summary(&self) -> InstallerTarget {
+        let ver = self.package.header().version();
+        InstallerTarget::new(
+            InstallerVersion::new(ver.major(), ver.minor(), ver.patch()),
+            self.disk.disk_mib(),
+            self.plan.layout().store_sectors() / SECTORS_PER_MIB,
+            self.mode(),
+        )
+    }
+}
+
+/// High-level probe failure category mapped to localized UI copy under `profile-desktop`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeIssue {
+    InvalidPackage,
+    NoTargetDisk,
+    DiskTooSmall,
+}
+
+#[cfg(feature = "profile-desktop")]
+impl ProbeIssue {
+    const fn to_installer_issue(self) -> InstallerIssue {
+        match self {
+            Self::InvalidPackage => InstallerIssue::InvalidPackage,
+            Self::NoTargetDisk => InstallerIssue::NoTargetDisk,
+            Self::DiskTooSmall => InstallerIssue::DiskTooSmall,
         }
     }
 }
 
-impl UpdateProgress for ConsoleUpdateProgress<'_> {
+/// Encapsulated pre-flight probe verifying the USB package, SATA AHCI disk, and GPT layout while
+/// logging English technical diagnostics strictly onto `serial` (4 cohesive fields).
+struct InstallTargetProbe<'a> {
+    boot_info: &'a UefiBoot,
+    phys_offset: u64,
+    topology: &'a AcpiBoardTopology,
+    module: LimineModuleSlice,
+}
+
+impl<'a> InstallTargetProbe<'a> {
+    const fn new(
+        boot_info: &'a UefiBoot,
+        phys_offset: u64,
+        topology: &'a AcpiBoardTopology,
+        module: LimineModuleSlice,
+    ) -> Self {
+        Self {
+            boot_info,
+            phys_offset,
+            topology,
+            module,
+        }
+    }
+
+    fn probe(&self, serial: &mut dyn Console) -> Result<LiveInstallTarget<'a>, ProbeIssue> {
+        Scribe::new(&mut *serial).println("[INSTALL] Badger OS GPT A/B installer initialized");
+
+        let Some(raw_bytes) = self.module.bytes() else {
+            Scribe::new(&mut *serial).println("[ERROR] Limine update module invalid or oversized");
+            return Err(ProbeIssue::InvalidPackage);
+        };
+
+        let package = match UpdatePackage::parse_and_verify(raw_bytes) {
+            Ok(pkg) => pkg,
+            Err(err) => {
+                Scribe::new(&mut *serial).inscribe_line(format_args!(
+                    "[ERROR] Update package verification failed: {err}"
+                ));
+                return Err(ProbeIssue::InvalidPackage);
+            }
+        };
+        {
+            let hdr = package.header();
+            Scribe::new(&mut *serial).inscribe_line(format_args!(
+                "[OK] Verified USB package {} (slot image: {} KiB, SHA-256 OK)",
+                hdr.version(),
+                hdr.slot_image_len() / 1024
+            ));
+        }
+
+        let mut disk =
+            match SataAhciProbe::new(self.boot_info, self.phys_offset, self.topology).probe() {
+                Ok(found) => found,
+                Err(err) => {
+                    Scribe::new(&mut *serial).inscribe_line(format_args!("[ERROR] {err}"));
+                    return Err(ProbeIssue::NoTargetDisk);
+                }
+            };
+
+        Scribe::new(&mut *serial).inscribe_line(format_args!(
+            "[OK] Internal SATA disk: AHCI port {}, {} MiB ({} sectors)",
+            disk.port_index(),
+            disk.disk_mib(),
+            disk.sectors()
+        ));
+
+        let plan = match DiskUpdater::new().inspect(disk.port_mut(), &package) {
+            Ok(plan) => plan,
+            Err(err) => {
+                Scribe::new(&mut *serial)
+                    .inscribe_line(format_args!("[ERROR] Target disk unsuitable: {err}"));
+                return Err(match err {
+                    UpdateFault::DiskTooSmall { .. } => ProbeIssue::DiskTooSmall,
+                    _ => ProbeIssue::NoTargetDisk,
+                });
+            }
+        };
+
+        Ok(LiveInstallTarget::new(package, disk, plan))
+    }
+}
+
+/// Cohesive percentage throttle replacing C-style magic sentinels (`101`) in progress logging.
+#[derive(Clone, Copy)]
+struct PercentStepGate {
+    step: u64,
+    last: Option<u64>,
+}
+
+impl PercentStepGate {
+    const fn new(step: u64) -> Self {
+        Self { step, last: None }
+    }
+
+    fn accept(&mut self, pct: u64) -> bool {
+        let should_emit = match self.last {
+            None => true,
+            Some(prev) => pct >= prev.saturating_add(self.step) || (pct == 100 && prev != 100),
+        };
+        if should_emit {
+            self.last = Some(pct);
+        }
+        should_emit
+    }
+}
+
+/// English technical serial progress reporter emitting sector/SHA-256 milestones to `COM1`.
+struct SerialUpdateProgress<'a> {
+    console: &'a mut dyn Console,
+    write_gate: PercentStepGate,
+    verify_gate: PercentStepGate,
+}
+
+impl<'a> SerialUpdateProgress<'a> {
+    fn new(console: &'a mut dyn Console) -> Self {
+        Self {
+            console,
+            write_gate: PercentStepGate::new(10),
+            verify_gate: PercentStepGate::new(25),
+        }
+    }
+}
+
+impl UpdateProgress for SerialUpdateProgress<'_> {
     fn on_stage(&mut self, stage: UpdateStage) {
         let mut scribe = Scribe::new(&mut *self.console);
         match stage {
             UpdateStage::WritingBootloader => {
-                scribe.println("[UPDATE] Schreibe Limine BIOS Stage 2 (Partition 1)...");
+                scribe.println("[INSTALL] Writing Limine BIOS Stage 2 (Partition 1)...");
             }
             UpdateStage::WritingSlot {
                 slot,
@@ -91,13 +264,9 @@ impl UpdateProgress for ConsoleUpdateProgress<'_> {
                     .saturating_mul(100)
                     .checked_div(total_sectors)
                     .unwrap_or(100);
-                if self.last_write_pct == 101
-                    || pct >= self.last_write_pct.saturating_add(10)
-                    || pct == 100
-                {
-                    self.last_write_pct = pct;
+                if self.write_gate.accept(pct) {
                     scribe.inscribe_line(format_args!(
-                        "[UPDATE] Schreibe {} ({pct}% - {written_sectors}/{total_sectors} Sektoren)...",
+                        "[INSTALL] Writing {} ({pct}% - {written_sectors}/{total_sectors} sectors)...",
                         slot.label()
                     ));
                 }
@@ -111,26 +280,22 @@ impl UpdateProgress for ConsoleUpdateProgress<'_> {
                     .saturating_mul(100)
                     .checked_div(total_sectors)
                     .unwrap_or(100);
-                if self.last_verify_pct == 101
-                    || pct >= self.last_verify_pct.saturating_add(25)
-                    || pct == 100
-                {
-                    self.last_verify_pct = pct;
+                if self.verify_gate.accept(pct) {
                     scribe.inscribe_line(format_args!(
-                        "[UPDATE] Pruefe SHA-256 Readback {} ({pct}%)...",
+                        "[INSTALL] Verifying SHA-256 readback on {} ({pct}%)...",
                         slot.label()
                     ));
                 }
             }
             UpdateStage::SwitchingActiveSlot { target } => {
                 scribe.inscribe_line(format_args!(
-                    "[UPDATE] Aktiviere GPT {} atomar...",
+                    "[INSTALL] Activating GPT {} atomically...",
                     target.label()
                 ));
             }
             UpdateStage::Completed { active_slot } => {
                 scribe.inscribe_line(format_args!(
-                    "[UPDATE] Fertig! Aktiver Boot-Slot: {}.",
+                    "[INSTALL] Complete! Active boot slot: {}.",
                     active_slot.label()
                 ));
             }
@@ -138,242 +303,408 @@ impl UpdateProgress for ConsoleUpdateProgress<'_> {
     }
 }
 
-/// Polls COM1 RX (`0x3F8`) non-blockingly for an ASCII control key (`j`/`y`/`r`/`p`).
-fn poll_serial_action() -> Option<UserAction> {
-    let mut port = BoundedPortBus::new(HardwarePortBus, COM1_BASE_PORT, COM1_PORT_SPAN);
-    let lsr = port.read_u8(5).ok()?;
-    if (lsr & UART_LSR_DR) == 0 {
-        return None;
-    }
-    let ch = port.read_u8(0).ok()?;
-    match ch {
-        b'j' | b'J' | b'y' | b'Y' => Some(UserAction::Confirm),
-        b'r' | b'R' => Some(UserAction::Reboot),
-        b'p' | b'P' => Some(UserAction::PowerOff),
-        _ => None,
+/// Interactive confirmation decision harvested over COM1 serial (`[Y]` / `[R]` / `[P]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SerialDecision {
+    Confirm,
+    Power(PowerTransition),
+}
+
+/// Injected COM1 serial control-key reader (zero ambient `HardwarePortBus`, zero boolean flags).
+struct SerialControlPort<P> {
+    port: P,
+    idle: IrqIdleSleep,
+}
+
+impl<P> SerialControlPort<P> {
+    const fn new(port: P, idle: IrqIdleSleep) -> Self {
+        Self { port, idle }
     }
 }
 
-/// Waits for an explicit keyboard or serial action (`Confirm`, `Reboot`, or `PowerOff`).
-fn wait_for_user_action(allow_confirm: bool) -> UserAction {
-    #[cfg(feature = "profile-desktop")]
-    let mut ps2 = {
-        let controller = I8042Controller::new(
-            BoundedPortBus::new(HardwarePortBus, PS2_DATA_PORT, 1),
-            BoundedPortBus::new(HardwarePortBus, PS2_STATUS_CMD_PORT, 1),
-        );
-        let mut dev = Ps2InputDevice::new(controller, Ps2Layout::EnUs, 1024, 600);
-        let _ = dev.initialize();
-        dev
-    };
+impl SerialControlPort<BoundedPortBus<HardwarePortBus>> {
+    const fn com1() -> Self {
+        Self::new(
+            BoundedPortBus::new(HardwarePortBus, COM1_BASE_PORT, COM1_PORT_SPAN),
+            IrqIdleSleep::new(),
+        )
+    }
+}
 
-    loop {
-        if let Some(action) = poll_serial_action() {
-            if allow_confirm || action != UserAction::Confirm {
-                return action;
+impl<P: PortBus> SerialControlPort<P> {
+    fn poll_byte(&mut self) -> Option<u8> {
+        let lsr = self.port.read_u8(5).ok()?;
+        if (lsr & UART_LSR_DR) == 0 {
+            return None;
+        }
+        self.port.read_u8(0).ok()
+    }
+
+    fn poll_decision(&mut self) -> Option<SerialDecision> {
+        match self.poll_byte()? {
+            b'y' | b'Y' => Some(SerialDecision::Confirm),
+            b'r' | b'R' => Some(SerialDecision::Power(PowerTransition::Restart)),
+            b'p' | b'P' => Some(SerialDecision::Power(PowerTransition::PowerOff)),
+            _ => None,
+        }
+    }
+
+    fn poll_power(&mut self) -> Option<PowerTransition> {
+        match self.poll_byte()? {
+            b'r' | b'R' => Some(PowerTransition::Restart),
+            b'p' | b'P' => Some(PowerTransition::PowerOff),
+            _ => None,
+        }
+    }
+
+    fn await_decision(&mut self) -> SerialDecision {
+        loop {
+            if let Some(decision) = self.poll_decision() {
+                return decision;
+            }
+            self.idle.pause();
+        }
+    }
+
+    fn await_power(&mut self) -> PowerTransition {
+        loop {
+            if let Some(transition) = self.poll_power() {
+                return transition;
+            }
+            self.idle.pause();
+        }
+    }
+}
+
+/// Clean English serial-only installer runner used when `profile-headless` is active or firmware
+/// provides no linear framebuffer (`R13`, 3 cohesive fields).
+struct SerialInstallerRunner<'a, P> {
+    serial: &'a mut dyn Console,
+    control: SerialControlPort<P>,
+    power: AcpiPowerMachine,
+}
+
+impl<'a, P> SerialInstallerRunner<'a, P> {
+    const fn new(
+        serial: &'a mut dyn Console,
+        control: SerialControlPort<P>,
+        power: AcpiPowerMachine,
+    ) -> Self {
+        Self {
+            serial,
+            control,
+            power,
+        }
+    }
+}
+
+impl<P: PortBus> SerialInstallerRunner<'_, P> {
+    fn run(mut self, probe: Result<LiveInstallTarget<'_>, ProbeIssue>) -> ! {
+        let mut target = match probe {
+            Ok(found) => found,
+            Err(_) => self.await_power_and_exit(),
+        };
+
+        self.announce_plan(&target);
+        match self.control.await_decision() {
+            SerialDecision::Confirm => {
+                Scribe::new(&mut *self.serial).println("[INSTALL] Starting disk write...");
+                let mut progress = SerialUpdateProgress::new(&mut *self.serial);
+                match DiskUpdater::new().apply(
+                    target.disk.port_mut(),
+                    &target.package,
+                    &mut progress,
+                ) {
+                    Ok(outcome) => {
+                        Scribe::new(&mut *self.serial).inscribe_line(format_args!(
+                            "[OK] Success! Active boot slot: {} (SHA-256 verified). Remove USB stick.",
+                            outcome.active_slot().label()
+                        ));
+                    }
+                    Err(err) => {
+                        Scribe::new(&mut *self.serial)
+                            .inscribe_line(format_args!("[ERROR] Installation aborted: {err}"));
+                        if matches!(target.plan.mode(), UpdateMode::SlotUpdate { .. }) {
+                            Scribe::new(&mut *self.serial)
+                                .println("[INFO] Previous active boot slot was left unchanged.");
+                        }
+                    }
+                }
+                self.await_power_and_exit()
+            }
+            SerialDecision::Power(transition) => self.power.execute_now(transition),
+        }
+    }
+
+    fn announce_plan(&mut self, target: &LiveInstallTarget<'_>) {
+        let mut scribe = Scribe::new(&mut *self.serial);
+        scribe.println("");
+        match target.plan.mode() {
+            UpdateMode::FreshInstall => {
+                scribe.println("Mode: FRESH INSTALLATION (GPT A/B + encrypted badger-store)");
+                scribe.println(
+                    "WARNING: All existing data on the internal SATA disk will be erased!",
+                );
+                scribe.inscribe_line(format_args!(
+                    "Target disk: {} MiB (Slot A 64 MiB, Slot B 64 MiB, badger-store {} MiB)",
+                    target.disk.disk_mib(),
+                    target.plan.layout().store_sectors() / SECTORS_PER_MIB
+                ));
+            }
+            UpdateMode::SlotUpdate { from, to } => {
+                scribe.inscribe_line(format_args!(
+                    "Mode: UPDATE ({} -> {})",
+                    from.label(),
+                    to.label()
+                ));
+                scribe
+                    .println("Safety: Previous boot slot and badger-store user data stay intact.");
             }
         }
+        scribe.println("Press [Y] to start, [R] to restart, or [P] to power off.");
+    }
 
-        #[cfg(feature = "profile-desktop")]
-        {
-            while let Some((is_aux, byte)) = crate::trap::pop_ps2_irq_byte() {
-                if is_aux {
-                    continue;
-                }
-                if let Some(Ps2Event::Input(InputEvent::Key(stroke))) =
-                    ps2.feed_packet(Ps2PacketByte::Keyboard(byte))
-                {
-                    if let Some(action) = map_key_char(stroke.resolved_char()) {
-                        if allow_confirm || action != UserAction::Confirm {
-                            return action;
+    fn await_power_and_exit(mut self) -> ! {
+        Scribe::new(&mut *self.serial).println("Waiting for [R] (Restart) or [P] (Power Off)...");
+        let transition = self.control.await_power();
+        self.power.execute_now(transition)
+    }
+}
+
+/// Bridges [`UpdateProgress`] simultaneously to English `COM1` diagnostics and the graphical
+/// [`InstallerWizard`] progress bar on [`HardwareConsole`] using the shared
+/// [`UpdateStage::weighted_percent`] scale (4 cohesive fields).
+#[cfg(feature = "profile-desktop")]
+struct GraphicalUpdateProgress<'c, 's> {
+    serial: SerialUpdateProgress<'c>,
+    console: &'c mut HardwareConsole<'s, X86Ps2Port, X86Ps2Port>,
+    wizard: &'c mut InstallerWizard,
+    last_drawn: Option<InstallerProgress>,
+}
+
+#[cfg(feature = "profile-desktop")]
+impl<'c, 's> GraphicalUpdateProgress<'c, 's> {
+    fn new(
+        serial_console: &'c mut dyn Console,
+        console: &'c mut HardwareConsole<'s, X86Ps2Port, X86Ps2Port>,
+        wizard: &'c mut InstallerWizard,
+    ) -> Self {
+        Self {
+            serial: SerialUpdateProgress::new(serial_console),
+            console,
+            wizard,
+            last_drawn: None,
+        }
+    }
+
+    const fn stage_progress(stage: UpdateStage) -> InstallerProgress {
+        let phase = match stage {
+            UpdateStage::WritingBootloader => InstallerPhase::PreparingBootloader,
+            UpdateStage::WritingSlot { .. } => InstallerPhase::WritingSystem,
+            UpdateStage::VerifyingSlot { .. } => InstallerPhase::VerifyingIntegrity,
+            UpdateStage::SwitchingActiveSlot { .. } | UpdateStage::Completed { .. } => {
+                InstallerPhase::ActivatingSlot
+            }
+        };
+        InstallerProgress::new(phase, stage.weighted_percent())
+    }
+}
+
+#[cfg(feature = "profile-desktop")]
+impl UpdateProgress for GraphicalUpdateProgress<'_, '_> {
+    fn on_stage(&mut self, stage: UpdateStage) {
+        self.serial.on_stage(stage);
+        let next = Self::stage_progress(stage);
+        let should_draw = match self.last_drawn {
+            None => true,
+            Some(prev) => {
+                prev.phase() != next.phase()
+                    || next.percent() >= prev.percent().saturating_add(2)
+                    || next.percent() == 100
+            }
+        };
+        if should_draw && self.wizard.update_progress(next) {
+            self.last_drawn = Some(next);
+            let wizard = &*self.wizard;
+            self.console.present_full(|fb| {
+                let _ = wizard.render_into(fb);
+            });
+        }
+    }
+}
+
+/// Honest ownership state of the probed SATA target during graphical installer execution
+/// (borrowing `&mut LiveInstallTarget` keeps the enum tiny on the Ring-0 stack, `R15`).
+#[cfg(feature = "profile-desktop")]
+enum InstallSession<'t, 'a> {
+    Ready(&'t mut LiveInstallTarget<'a>),
+    Unavailable,
+    Consumed,
+}
+
+#[cfg(feature = "profile-desktop")]
+impl<'t, 'a> InstallSession<'t, 'a> {
+    fn take_ready(&mut self) -> Option<&'t mut LiveInstallTarget<'a>> {
+        match core::mem::replace(self, Self::Consumed) {
+            Self::Ready(live) => Some(live),
+            Self::Unavailable => {
+                *self = Self::Unavailable;
+                None
+            }
+            Self::Consumed => None,
+        }
+    }
+}
+
+/// Interactive graphical Badger OS Installer runner over [`HardwareConsole`] (5 cohesive fields,
+/// code-free primary constructor).
+#[cfg(feature = "profile-desktop")]
+struct GraphicalInstallerRunner<'t, 'a, 's, P> {
+    console: HardwareConsole<'s, X86Ps2Port, X86Ps2Port>,
+    wizard: InstallerWizard,
+    session: InstallSession<'t, 'a>,
+    serial_io: (&'t mut dyn Console, SerialControlPort<P>),
+    power: AcpiPowerMachine,
+}
+
+#[cfg(feature = "profile-desktop")]
+impl<'t, 'a, 's, P> GraphicalInstallerRunner<'t, 'a, 's, P> {
+    /// Code-free primary constructor.
+    const fn new(
+        console: HardwareConsole<'s, X86Ps2Port, X86Ps2Port>,
+        wizard: InstallerWizard,
+        session: InstallSession<'t, 'a>,
+        serial_io: (&'t mut dyn Console, SerialControlPort<P>),
+        power: AcpiPowerMachine,
+    ) -> Self {
+        Self {
+            console,
+            wizard,
+            session,
+            serial_io,
+            power,
+        }
+    }
+
+    /// Secondary constructor assembling [`InstallerWizard`] and [`InstallSession`] from a probe.
+    fn from_probe(
+        console: HardwareConsole<'s, X86Ps2Port, X86Ps2Port>,
+        probe_result: Result<&'t mut LiveInstallTarget<'a>, ProbeIssue>,
+        serial: &'t mut dyn Console,
+        control: SerialControlPort<P>,
+        power: AcpiPowerMachine,
+    ) -> Self {
+        let (probe, session) = match probe_result {
+            Ok(live) => (
+                InstallerProbe::Ready(live.summary()),
+                InstallSession::Ready(live),
+            ),
+            Err(issue) => (
+                InstallerProbe::Unavailable(issue.to_installer_issue()),
+                InstallSession::Unavailable,
+            ),
+        };
+        Self::new(
+            console,
+            InstallerWizard::new(probe, VisualPreferences::standard()),
+            session,
+            (serial, control),
+            power,
+        )
+    }
+}
+
+#[cfg(feature = "profile-desktop")]
+impl<P: PortBus> GraphicalInstallerRunner<'_, '_, '_, P> {
+    fn run(mut self) -> ! {
+        self.repaint();
+        loop {
+            let mut demand = FrameDemand::Idle;
+            while let Some(ev) = self.console.next_event() {
+                match ev {
+                    Ps2Event::PointerMoved { .. } => {
+                        demand = demand.merge(FrameDemand::CursorOnly);
+                    }
+                    Ps2Event::Input(input) => {
+                        self.power.handle_emergency_shortcut(input);
+                        let screen = self.console.screen();
+                        match self.wizard.apply(input, screen) {
+                            InstallerOutcome::Unchanged => {}
+                            InstallerOutcome::Changed => {
+                                self.console.sync_layout(self.wizard.keyboard_layout());
+                                demand = demand.merge(FrameDemand::FullFrame);
+                            }
+                            InstallerOutcome::StartInstall => {
+                                self.execute_install();
+                                demand = FrameDemand::FullFrame;
+                            }
+                            InstallerOutcome::Power(transition) => {
+                                self.power.execute_now(transition);
+                            }
+                        }
+                        if self.console.cursor_moved() {
+                            demand = demand.merge(FrameDemand::CursorOnly);
                         }
                     }
                 }
             }
-            if let Ok(Some(Ps2Event::Input(InputEvent::Key(stroke)))) = ps2.poll_next() {
-                if let Some(action) = map_key_char(stroke.resolved_char()) {
-                    if allow_confirm || action != UserAction::Confirm {
-                        return action;
-                    }
+            if !self.wizard.view().is_busy() {
+                if let Some(transition) = self.serial_io.1.poll_power() {
+                    self.power.execute_now(transition);
                 }
             }
-        }
-
-        // Low-power pause until next IRQ (APIC timer / PS/2).
-        // SAFETY: Ring-0 idle halt with interrupts enabled.
-        unsafe {
-            asm!("sti", "hlt", options(nomem, nostack));
+            let wizard = &self.wizard;
+            self.console.apply_demand(demand, |fb| {
+                let _ = wizard.render_into(fb);
+            });
         }
     }
-}
 
-#[cfg(feature = "profile-desktop")]
-fn map_key_char(ch: Option<char>) -> Option<UserAction> {
-    match ch {
-        Some('j' | 'J' | 'y' | 'Y') => Some(UserAction::Confirm),
-        Some('r' | 'R') => Some(UserAction::Reboot),
-        Some('p' | 'P') => Some(UserAction::PowerOff),
-        _ => None,
-    }
-}
-
-fn execute_power_action(action: UserAction, fadt: Option<FadtPowerDescriptor>) -> ! {
-    let mut power = AcpiPowerController::new(HardwarePortBus, fadt);
-    match action {
-        UserAction::Reboot => {
-            let _ = power.reboot();
-        }
-        UserAction::PowerOff => {
-            let _ = power.shutdown_s5();
-        }
-        UserAction::Confirm => {}
-    }
-    CpuHalt::new().forever()
-}
-
-fn run_updater_on_console(
-    boot_info: &UefiBoot,
-    phys_offset: u64,
-    topology: &AcpiBoardTopology,
-    raw_module: RawLimineModule,
-    console: &mut dyn Console,
-) -> ! {
-    {
-        let mut scribe = Scribe::new(&mut *console);
-        scribe.println("============================================================");
-        scribe.println("  Badger OS USB Installer & Updater (GPT A/B, 100% nativ)");
-        scribe.println("============================================================");
-    }
-
-    let Some(raw_bytes) = map_module_slice(raw_module) else {
-        Scribe::new(&mut *console).println("[FEHLER] Limine-Update-Modul ungueltig oder zu gross.");
-        finish_and_wait_power(console, topology.fadt());
-    };
-
-    let package = match UpdatePackage::parse_and_verify(raw_bytes) {
-        Ok(pkg) => pkg,
-        Err(err) => {
-            Scribe::new(&mut *console).inscribe_line(format_args!(
-                "[FEHLER] Update-Paket Pruefung fehlgeschlagen: {err}"
-            ));
-            finish_and_wait_power(console, topology.fadt());
-        }
-    };
-    {
-        let hdr = package.header();
-        Scribe::new(&mut *console).inscribe_line(format_args!(
-            "[OK] USB-Paket {} geprueft (Slot: {} KiB, SHA-256 OK)",
-            hdr.version(),
-            hdr.slot_image_len() / 1024
-        ));
-    }
-
-    // Discover SATA AHCI controller via ACPI MCFG and initialize Slot-0 DMA port.
-    let (mut ahci_port, disk_sectors) =
-        match SataAhciProbe::new(boot_info, phys_offset, topology).probe() {
-            Ok(found) => found,
-            Err(err) => {
-                Scribe::new(&mut *console).inscribe_line(format_args!("[FEHLER] {err}."));
-                finish_and_wait_power(console, topology.fadt());
-            }
+    fn execute_install(&mut self) {
+        self.repaint();
+        let Some(live) = self.session.take_ready() else {
+            self.wizard
+                .report_failure(InstallerIssue::NoTargetDisk, InstallerMode::FreshInstall);
+            return;
         };
-
-    let disk_mib = disk_sectors / 2048;
-    Scribe::new(&mut *console).inscribe_line(format_args!(
-        "[OK] Interne SATA-Platte: AHCI Port {}, {} MiB ({} Sektoren)",
-        ahci_port.port_index(),
-        disk_mib,
-        disk_sectors
-    ));
-
-    let updater = DiskUpdater::new();
-    let plan = match updater.inspect(&mut ahci_port, &package) {
-        Ok(plan) => plan,
-        Err(err) => {
-            Scribe::new(&mut *console)
-                .inscribe_line(format_args!("[FEHLER] Platte nicht geeignet: {err}"));
-            finish_and_wait_power(console, topology.fadt());
-        }
-    };
-
-    announce_plan(console, plan);
-
-    match wait_for_user_action(true) {
-        UserAction::Confirm => {
-            Scribe::new(&mut *console).println("");
-            Scribe::new(&mut *console).println("[UPDATE] Starte Installation/Update...");
-            let mut progress = ConsoleUpdateProgress::new(&mut *console);
-            match updater.apply(&mut ahci_port, &package, &mut progress) {
-                Ok(outcome) => {
-                    let mut scribe = Scribe::new(&mut *console);
-                    scribe.println("");
-                    scribe.println("============================================================");
-                    scribe.inscribe_line(format_args!(
-                        "  ERFOLG! Aktiver Boot-Slot: {} (SHA-256 verifiziert)",
-                        outcome.active_slot().label()
-                    ));
-                    scribe.println("  Bitte USB-Stick entfernen!");
-                    scribe.println("  [R] Neustart   |   [P] Ausschalten");
-                    scribe.println("============================================================");
-                }
-                Err(err) => {
-                    let mut scribe = Scribe::new(&mut *console);
-                    scribe.inscribe_line(format_args!("[FEHLER] Update abgebrochen: {err}"));
-                    scribe.println("  Bisheriger aktiver Boot-Slot blieb unveraendert.");
-                }
+        let mode = live.mode();
+        Scribe::new(&mut *self.serial_io.0)
+            .println("[INSTALL] User confirmed disk write; starting...");
+        let result = {
+            let mut progress = GraphicalUpdateProgress::new(
+                &mut *self.serial_io.0,
+                &mut self.console,
+                &mut self.wizard,
+            );
+            DiskUpdater::new().apply(live.disk.port_mut(), &live.package, &mut progress)
+        };
+        match result {
+            Ok(outcome) => {
+                Scribe::new(&mut *self.serial_io.0).inscribe_line(format_args!(
+                    "[OK] Success! Active boot slot: {} (SHA-256 verified)",
+                    outcome.active_slot().label()
+                ));
+                self.wizard
+                    .report_complete(outcome.active_slot().label(), mode);
             }
-            finish_and_wait_power(console, topology.fadt());
-        }
-        other => execute_power_action(other, topology.fadt()),
-    }
-}
-
-fn announce_plan(console: &mut dyn Console, plan: UpdatePlan) {
-    let mut scribe = Scribe::new(console);
-    scribe.println("");
-    match plan.mode() {
-        UpdateMode::FreshInstall => {
-            scribe.println("Modus: ERSTINSTALLATION (GPT A/B + badger-store Partition)");
-            scribe.println(
-                "ACHTUNG: Bestehende Daten auf der internen SATA-Platte werden geloescht!",
-            );
-            scribe.inscribe_line(format_args!(
-                "Layout: Slot A (64 MiB), Slot B (64 MiB), badger-store ({} MiB)",
-                plan.layout().store_sectors() / 2048
-            ));
-        }
-        UpdateMode::SlotUpdate { from, to } => {
-            scribe.inscribe_line(format_args!(
-                "Modus: UPDATE ({} -> {})",
-                from.label(),
-                to.label()
-            ));
-            scribe.println(
-                "Sicherheit: Bisheriger Slot und badger-store Nutzerdaten bleiben erhalten!",
-            );
+            Err(err) => {
+                Scribe::new(&mut *self.serial_io.0)
+                    .inscribe_line(format_args!("[ERROR] Installation aborted: {err}"));
+                let issue = match err {
+                    UpdateFault::ReadbackVerificationFailed => InstallerIssue::VerifyFailed,
+                    _ => InstallerIssue::WriteFailed,
+                };
+                self.wizard.report_failure(issue, mode);
+            }
         }
     }
-    scribe.println("");
-    scribe.println("Druecke [J] / [Y] zum Starten, [R] fuer Neustart, [P] zum Ausschalten.");
-}
 
-fn finish_and_wait_power(console: &mut dyn Console, fadt: Option<FadtPowerDescriptor>) -> ! {
-    Scribe::new(console).println("Warte auf [R] (Neustart) oder [P] (Ausschalten)...");
-    let action = wait_for_user_action(false);
-    execute_power_action(action, fadt)
-}
-
-#[cfg(feature = "profile-desktop")]
-fn map_updater_fb<'a>(fb_info: UefiFramebuffer, phys_offset: u64) -> Option<&'a mut [u32]> {
-    let byte_len = fb_info.byte_len()?;
-    let pixel_count = usize::try_from(byte_len / 4).ok()?;
-    if fb_info.phys_base() == 0 || pixel_count == 0 {
-        return None;
+    fn repaint(&mut self) {
+        let wizard = &self.wizard;
+        self.console.present_full(|fb| {
+            let _ = wizard.render_into(fb);
+        });
     }
-    let virt = fb_info.phys_base().checked_add(phys_offset)?;
-    let ptr = usize::try_from(virt).ok()? as *mut u32;
-    // SAFETY: Linear framebuffer is exclusively owned during updater execution.
-    Some(unsafe { core::slice::from_raw_parts_mut(ptr, pixel_count) })
 }
 
 /// Entry point for the bare-metal USB-to-SATA GPT A/B installer/updater mode.
@@ -384,42 +715,31 @@ pub fn run_usb_disk_updater(
     raw_module: RawLimineModule,
     serial_console: &mut dyn Console,
 ) -> ! {
+    #[allow(unused_mut)]
+    let mut probe = InstallTargetProbe::new(
+        boot_info,
+        phys_offset,
+        topology,
+        LimineModuleSlice::new(raw_module),
+    )
+    .probe(serial_console);
+    let power = AcpiPowerMachine::new(topology.fadt());
+
     #[cfg(feature = "profile-desktop")]
     if let Some(fb_info) = boot_info.framebuffer() {
-        if let Some(pixels) = map_updater_fb(fb_info, phys_offset) {
-            if let Ok(mut base) = GopFramebuffer::new(fb_info, pixels) {
-                match fb_info.format() {
-                    GopPixelFormat::Bgrx8888 => {
-                        let mut screen = FramebufferConsole::new(&mut base as &mut dyn Framebuffer);
-                        screen.clear();
-                        let mut mirrored = MirroredConsole::new(serial_console, &mut screen);
-                        run_updater_on_console(
-                            boot_info,
-                            phys_offset,
-                            topology,
-                            raw_module,
-                            &mut mirrored,
-                        )
-                    }
-                    GopPixelFormat::Rgbx8888 => {
-                        let mut swizzled =
-                            BgrSwizzledFramebuffer::new(&mut base as &mut dyn Framebuffer);
-                        let mut screen =
-                            FramebufferConsole::new(&mut swizzled as &mut dyn Framebuffer);
-                        screen.clear();
-                        let mut mirrored = MirroredConsole::new(serial_console, &mut screen);
-                        run_updater_on_console(
-                            boot_info,
-                            phys_offset,
-                            topology,
-                            raw_module,
-                            &mut mirrored,
-                        )
-                    }
-                }
-            }
+        if let Some(pixels) = crate::desktop_boot::map_framebuffer_slice(fb_info, phys_offset) {
+            let _ = HardwareConsoleHost::new(fb_info, pixels).launch(|console| {
+                GraphicalInstallerRunner::from_probe(
+                    console,
+                    probe.as_mut().map_err(|err| *err),
+                    serial_console,
+                    SerialControlPort::com1(),
+                    power,
+                )
+                .run()
+            });
         }
     }
 
-    run_updater_on_console(boot_info, phys_offset, topology, raw_module, serial_console)
+    SerialInstallerRunner::new(serial_console, SerialControlPort::com1(), power).run(probe)
 }

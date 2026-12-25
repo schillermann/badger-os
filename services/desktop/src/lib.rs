@@ -14,6 +14,7 @@ pub mod accounts;
 pub mod apps;
 pub mod focus;
 pub mod gate;
+pub mod installer;
 pub mod intent;
 pub mod library;
 pub mod operator;
@@ -39,6 +40,7 @@ pub use apps::{
 pub use gate::{
     DesktopAuth, DesktopAuthority, GatedDesktop, OperatorAuth, RealmGate, SessionAuth, WelcomeNote,
 };
+pub use installer::{InstallerOutcome, InstallerProbe, InstallerWizard};
 pub use operator::OperatorNotice;
 pub use session::{DesktopOutcome, DesktopSession};
 pub use settings::{KeyboardLayout, SettingsItem, SettingsState, SharedSettings};

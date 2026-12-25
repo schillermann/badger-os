@@ -1685,84 +1685,105 @@ impl<P: ArtifactProfile, D: DeviceProfile> Task for WatchedLimineBuild<'_, P, D>
     }
 }
 
-/// Immutable `limine.conf` descriptor for hybrid BIOS+UEFI Badger OS boot images.
+/// Immutable single boot menu entry inside a Limine v8/v9/v10 `limine.conf` (5 cohesive fields).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LimineConfig<'a> {
-    entry_title: &'a str,
+pub struct LimineEntry<'a> {
+    title: &'a str,
     kernel_path: &'a str,
     cmdline: Option<&'a str>,
+    module_path: Option<&'a str>,
     resolution: &'a str,
+}
+
+impl<'a> LimineEntry<'a> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(
+        title: &'a str,
+        kernel_path: &'a str,
+        cmdline: Option<&'a str>,
+        module_path: Option<&'a str>,
+        resolution: &'a str,
+    ) -> Self {
+        Self {
+            title,
+            kernel_path,
+            cmdline,
+            module_path,
+            resolution,
+        }
+    }
+
+    fn render_into(&self, out: &mut String) {
+        out.push_str(&format!(
+            "\n/{}\n    protocol: limine\n    path: {}\n",
+            self.title, self.kernel_path
+        ));
+        if let Some(cmdline) = self.cmdline {
+            out.push_str(&format!("    cmdline: {cmdline}\n"));
+        }
+        if let Some(module_path) = self.module_path {
+            out.push_str(&format!("    module_path: {module_path}\n"));
+        }
+        out.push_str(&format!("    resolution: {}\n", self.resolution));
+    }
+}
+
+/// Immutable `limine.conf` descriptor for hybrid BIOS+UEFI Badger OS boot images (3 cohesive fields).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LimineConfig<'a> {
     timeout_secs: u32,
-    updater_entry: Option<(&'a str, &'a str)>,
+    primary: LimineEntry<'a>,
+    secondary: Option<LimineEntry<'a>>,
 }
 
 impl<'a> LimineConfig<'a> {
     /// Primary code-free constructor.
     #[must_use]
     pub const fn new(
-        entry_title: &'a str,
-        kernel_path: &'a str,
-        resolution: &'a str,
         timeout_secs: u32,
+        primary: LimineEntry<'a>,
+        secondary: Option<LimineEntry<'a>>,
     ) -> Self {
         Self {
-            entry_title,
-            kernel_path,
-            cmdline: None,
-            resolution,
             timeout_secs,
-            updater_entry: None,
+            primary,
+            secondary,
         }
-    }
-
-    /// Attaches a kernel command-line string (`cmdline: ...`) to the primary menu entry.
-    #[must_use]
-    pub const fn with_cmdline(mut self, cmdline: &'a str) -> Self {
-        self.cmdline = Some(cmdline);
-        self
-    }
-
-    /// Attaches a second Limine menu entry passing an update module (`module_path`) into RAM
-    /// to run Badger OS's native GPT A/B SATA installer/updater directly from the USB stick.
-    #[must_use]
-    pub const fn with_updater_entry(mut self, title: &'a str, module_path: &'a str) -> Self {
-        self.updater_entry = Some((title, module_path));
-        self
     }
 
     /// Secondary constructor targeting the Asus Eee PC 1015PX (`1024x600x32`) with both a
     /// volatile RAM Live-Demo entry (default) and a native GPT A/B SATA install/update entry.
     #[must_use]
     pub const fn eeepc_1015px() -> Self {
+        const KERNEL: &str = "boot():/boot/badger-limine-x86_64.elf";
+        const RES: &str = "1024x600x32";
         Self::new(
-            "Badger OS Live-Demo (RAM - ohne Installation)",
-            "boot():/boot/badger-limine-x86_64.elf",
-            "1024x600x32",
             2,
-        )
-        .with_cmdline(LIVE_DEMO_CMDLINE_ARG)
-        .with_updater_entry(
-            "Badger OS installieren / aktualisieren (interne SATA-Platte)",
-            "boot():/boot/badger-update.bin",
+            LimineEntry::new(
+                "Badger OS Live Demo (RAM - no install)",
+                KERNEL,
+                Some(LIVE_DEMO_CMDLINE_ARG),
+                None,
+                RES,
+            ),
+            Some(LimineEntry::new(
+                "Install / Update Badger OS (Internal SATA Disk)",
+                KERNEL,
+                None,
+                Some("boot():/boot/badger-update.bin"),
+                RES,
+            )),
         )
     }
 
     /// Renders a Limine v8/v9/v10-compatible `limine.conf` text body.
     #[must_use]
     pub fn render(&self) -> String {
-        let mut text = format!(
-            "timeout: {}\n\n/{}\n    protocol: limine\n    path: {}\n",
-            self.timeout_secs, self.entry_title, self.kernel_path
-        );
-        if let Some(cmdline) = self.cmdline {
-            text.push_str(&format!("    cmdline: {cmdline}\n"));
-        }
-        text.push_str(&format!("    resolution: {}\n", self.resolution));
-        if let Some((updater_title, module_path)) = self.updater_entry {
-            text.push_str(&format!(
-                "\n/{}\n    protocol: limine\n    path: {}\n    module_path: {}\n    resolution: {}\n",
-                updater_title, self.kernel_path, module_path, self.resolution
-            ));
+        let mut text = format!("timeout: {}\n", self.timeout_secs);
+        self.primary.render_into(&mut text);
+        if let Some(secondary) = &self.secondary {
+            secondary.render_into(&mut text);
         }
         text
     }
@@ -2255,12 +2276,12 @@ mod tests {
     fn limine_config_renders_eeepc_1015px_entry_with_1024x600_resolution() {
         let conf = LimineConfig::eeepc_1015px().render();
         assert!(conf.contains("timeout: 2"));
-        assert!(conf.contains("/Badger OS Live-Demo (RAM - ohne Installation)"));
+        assert!(conf.contains("/Badger OS Live Demo (RAM - no install)"));
         assert!(conf.contains("protocol: limine"));
         assert!(conf.contains("path: boot():/boot/badger-limine-x86_64.elf"));
         assert!(conf.contains("cmdline: badger.mode=live-demo"));
         assert!(conf.contains("resolution: 1024x600x32"));
-        assert!(conf.contains("/Badger OS installieren / aktualisieren (interne SATA-Platte)"));
+        assert!(conf.contains("/Install / Update Badger OS (Internal SATA Disk)"));
         assert!(conf.contains("module_path: boot():/boot/badger-update.bin"));
     }
 

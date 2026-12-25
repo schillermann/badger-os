@@ -1827,3 +1827,164 @@ fn eeepc_1015px_partition4_first_boot_setup_encrypted_realms_and_operator_consol
     assert!(!gated.is_locked());
     assert_eq!(gated.apps().catalog().len(), 0);
 }
+
+#[test]
+fn x86_64_graphical_installer_wizard_drives_gpt_ab_fresh_install_and_slot_update() {
+    use badger_abi::LanguageTag;
+    use badger_compositor::{
+        InputEvent, InstallerMode, InstallerPhase, InstallerProgress, InstallerTarget,
+        InstallerVersion, KeyCode, PixelChecksum, SliceFramebuffer, VisualPreferences,
+    };
+    use badger_core::PowerTransition;
+    use badger_desktop::{
+        InstallerOutcome, InstallerProbe, InstallerWizard, KeyboardLayout, ScreenSize,
+    };
+    use badger_store::{FakeRamDisk, BLOCK_SIZE};
+    use badger_x86_64::{
+        BootSlot, DiskUpdater, GptDiskLayout, GptTableCodec, OsVersion, UpdateMode, UpdatePackage,
+        UpdatePackageEncoder, UpdateProgress, UpdateStage, MBR_BOOTCODE_BYTES,
+    };
+
+    const SCREEN: ScreenSize = ScreenSize::new(1024, 600);
+    let layout = GptDiskLayout::compact(320, 4, 8).unwrap();
+    let mut disk = FakeRamDisk::<320>::new();
+
+    // Helper mapping DiskUpdater stages into InstallerWizard progress + pixel frames.
+    struct WizardProgress<'a> {
+        wizard: &'a mut InstallerWizard,
+        frames: usize,
+    }
+    impl UpdateProgress for WizardProgress<'_> {
+        fn on_stage(&mut self, stage: UpdateStage) {
+            let phase = match stage {
+                UpdateStage::WritingBootloader => InstallerPhase::PreparingBootloader,
+                UpdateStage::WritingSlot { .. } => InstallerPhase::WritingSystem,
+                UpdateStage::VerifyingSlot { .. } => InstallerPhase::VerifyingIntegrity,
+                UpdateStage::SwitchingActiveSlot { .. } | UpdateStage::Completed { .. } => {
+                    InstallerPhase::ActivatingSlot
+                }
+            };
+            let next = InstallerProgress::new(phase, stage.weighted_percent());
+            if self.wizard.update_progress(next) {
+                self.frames += 1;
+            }
+        }
+    }
+
+    // 1. Fresh Install v0.1.0 with user selecting Deutsch (DE · QWERTZ) on Step 1.
+    let mbr = [0x90u8; MBR_BOOTCODE_BYTES];
+    let stage2 = [0x5Au8; 1024];
+    let slot_v1 = [0xA1u8; 4 * BLOCK_SIZE];
+    let enc1 = UpdatePackageEncoder::new(OsVersion::new(0, 1, 0), &mbr, &stage2, &slot_v1);
+    let mut raw_pkg1 = vec![0u8; enc1.encoded_bytes()];
+    enc1.encode_into(&mut raw_pkg1).unwrap();
+    let pkg1 = UpdatePackage::parse_and_verify(&raw_pkg1).unwrap();
+    let updater = DiskUpdater::with_fresh_layout(layout);
+    let plan1 = updater.inspect(&mut disk, &pkg1).unwrap();
+    assert_eq!(plan1.mode(), UpdateMode::FreshInstall);
+
+    let mut wizard = InstallerWizard::new(
+        InstallerProbe::Ready(InstallerTarget::new(
+            InstallerVersion::new(0, 1, 0),
+            244_198,
+            244_068,
+            InstallerMode::FreshInstall,
+        )),
+        VisualPreferences::standard(),
+    );
+    assert_eq!(wizard.language(), LanguageTag::EN);
+    assert_eq!(wizard.keyboard_layout(), KeyboardLayout::UsQwerty);
+
+    let mut pixels = vec![0u32; 520 * 360];
+    let hash_en = {
+        let mut fb = SliceFramebuffer::new(&mut pixels, 520, 360).unwrap();
+        wizard.render_into(&mut fb);
+        PixelChecksum::new(&pixels).value()
+    };
+
+    // ArrowDown focuses German without clobbering English; Space explicitly selects German + QWERTZ.
+    assert_eq!(
+        wizard.apply(InputEvent::plain(KeyCode::ArrowDown), SCREEN),
+        InstallerOutcome::Changed
+    );
+    assert_eq!(wizard.language(), LanguageTag::EN);
+    assert_eq!(
+        wizard.apply(InputEvent::typed(' '), SCREEN),
+        InstallerOutcome::Changed
+    );
+    assert_eq!(wizard.language(), LanguageTag::DE);
+    assert_eq!(wizard.keyboard_layout(), KeyboardLayout::DeQwertz);
+    let hash_de = {
+        let mut fb = SliceFramebuffer::new(&mut pixels, 520, 360).unwrap();
+        wizard.render_into(&mut fb);
+        PixelChecksum::new(&pixels).value()
+    };
+    assert_ne!(hash_en, hash_de);
+
+    // Continue -> Review -> Confirm -> StartInstall.
+    assert_eq!(
+        wizard.apply(InputEvent::plain(KeyCode::Enter), SCREEN),
+        InstallerOutcome::Changed
+    );
+    assert_eq!(
+        wizard.apply(InputEvent::plain(KeyCode::Enter), SCREEN),
+        InstallerOutcome::StartInstall
+    );
+
+    let mut prog = WizardProgress {
+        wizard: &mut wizard,
+        frames: 0,
+    };
+    let out1 = updater.apply(&mut disk, &pkg1, &mut prog).unwrap();
+    assert!(prog.frames >= 4);
+    assert_eq!(out1.active_slot(), BootSlot::SlotA);
+    wizard.report_complete(out1.active_slot().label(), InstallerMode::FreshInstall);
+    assert_eq!(
+        wizard.apply(InputEvent::plain(KeyCode::Enter), SCREEN),
+        InstallerOutcome::Power(PowerTransition::Restart)
+    );
+
+    // 2. Subsequent A/B Slot Update v0.1.1 (English default) writes Slot B cleanly.
+    let slot_v2 = [0xB2u8; 4 * BLOCK_SIZE];
+    let enc2 = UpdatePackageEncoder::new(OsVersion::new(0, 1, 1), &mbr, &stage2, &slot_v2);
+    let mut raw_pkg2 = vec![0u8; enc2.encoded_bytes()];
+    enc2.encode_into(&mut raw_pkg2).unwrap();
+    let pkg2 = UpdatePackage::parse_and_verify(&raw_pkg2).unwrap();
+    let plan2 = updater.inspect(&mut disk, &pkg2).unwrap();
+    let (from, to) = match plan2.mode() {
+        UpdateMode::SlotUpdate { from, to } => (from, to),
+        UpdateMode::FreshInstall => panic!("expected SlotUpdate after fresh install"),
+    };
+    assert_eq!((from, to), (BootSlot::SlotA, BootSlot::SlotB));
+
+    let mut wizard2 = InstallerWizard::new(
+        InstallerProbe::Ready(InstallerTarget::new(
+            InstallerVersion::new(0, 1, 1),
+            244_198,
+            244_068,
+            InstallerMode::SlotUpdate {
+                from_slot: from.label(),
+                to_slot: to.label(),
+            },
+        )),
+        VisualPreferences::standard(),
+    );
+    assert_eq!(
+        wizard2.apply(InputEvent::plain(KeyCode::Enter), SCREEN),
+        InstallerOutcome::Changed
+    );
+    assert_eq!(
+        wizard2.apply(InputEvent::plain(KeyCode::Enter), SCREEN),
+        InstallerOutcome::StartInstall
+    );
+    let mut prog2 = WizardProgress {
+        wizard: &mut wizard2,
+        frames: 0,
+    };
+    let out2 = updater.apply(&mut disk, &pkg2, &mut prog2).unwrap();
+    assert_eq!(out2.active_slot(), BootSlot::SlotB);
+    assert_eq!(
+        GptTableCodec::detect_installed(&mut disk).unwrap(),
+        Some((BootSlot::SlotB, layout))
+    );
+}

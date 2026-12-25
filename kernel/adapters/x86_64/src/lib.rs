@@ -24,6 +24,9 @@ compile_error!(
 mod ahci_hw;
 #[cfg(feature = "profile-desktop")]
 mod desktop;
+#[cfg(feature = "profile-desktop")]
+mod display;
+mod power;
 mod syscall;
 mod trap;
 mod updater;
@@ -611,7 +614,7 @@ mod desktop_boot {
     static PANIC_FB_STRIDE: AtomicU32 = AtomicU32::new(0);
     static PANIC_FB_FORMAT: AtomicU8 = AtomicU8::new(FORMAT_BGRX);
 
-    fn map_framebuffer_slice<'a>(
+    pub(crate) fn map_framebuffer_slice<'a>(
         fb_info: UefiFramebuffer,
         phys_offset: u64,
     ) -> Option<&'a mut [u32]> {

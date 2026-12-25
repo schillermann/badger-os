@@ -204,7 +204,7 @@ Badger OS can build a hybrid Legacy BIOS + UEFI Limine ISO (`target/badger-eeepc
 
 4. **Boot from the USB stick:**
    * Insert the stick into the target PC and open the firmware boot menu (on the **Asus Eee PC 1015PX**, press `ESC` immediately after power-on and select the USB stick).
-   * Limine automatically boots `Badger OS Live-Demo (RAM - ohne Installation)` (`cmdline: badger.mode=live-demo`) after 2 seconds into 64-bit Long Mode.
+   * Limine automatically boots `Badger OS Live Demo (RAM - no install)` (`cmdline: badger.mode=live-demo`) after 2 seconds into 64-bit Long Mode.
 
 5. **What to expect in the live session:**
    * **Ephemeral Passwordless Live-Demo (`Demo`):** Boots directly onto the interactive desktop with zero fake user passwords. Choosing **Log Out** (`Alt+P`) locks the volatile RAM realm and displays the real `RealmGate` Lockscreen with a single-action **`RESUME LIVE-DEMO`** button (no password required), while `Alt+O` opens the Operator Console via Trusted-Path confirmation so you can create additional password-authenticated test users and switch realms in RAM without touching SATA.
@@ -213,11 +213,11 @@ Badger OS can build a hybrid Legacy BIOS + UEFI Limine ISO (`target/badger-eeepc
    * **Current Hardware Scope:** The default Live-Demo entry runs purely in **volatile RAM**—the internal SATA/AHCI disk is never mounted or modified. Input uses **PS/2 (`i8042`)** keyboard and touchpad; USB-HID, networking, audio, and multicore SMP are not enabled on bare-metal `x86_64` yet.
 
 6. **Permanent GPT A/B Installation & USB Updates (100% Native, Without Linux):**
-   * `cargo xtask eeepc-usb-image --release` embeds a SHA-256-verified update package (`/boot/badger-update.bin`) and adds a second Limine menu entry: **`Badger OS installieren / aktualisieren (interne SATA-Platte)`**.
-   * Limine loads `/boot/badger-update.bin` into RAM via `LIMINE_MODULE_REQUEST`, and Badger OS writes directly to the internal SATA AHCI disk (`drivers/ahci`) using a 4-partition **GPT A/B layout** (Partition 1 = `1 MiB` BIOS Boot / Limine Stage 2, Partition 2 & 3 = `64 MiB` A/B Boot Slots, Partition 4 = remaining space reserved for `badger-store`):
-     * **First install (blank/non-Badger disk):** Formats the GPT A/B layout and installs into Slot A after explicit `[J]`/`[Y]` confirmation.
-     * **Subsequent updates (existing Badger OS disk):** Automatically writes the new version exclusively into the **inactive standby slot** (`A -> B` or `B -> A`), verifies SHA-256 readback, and atomically switches the active GPT entry—leaving both the previous slot (selectable as Limine fallback) and Partition 4 (`badger-store`) untouched.
-   * After completion, remove the USB stick and press `R` (ACPI reboot) or `P` (ACPI shutdown).
+   * `cargo xtask eeepc-usb-image --release` embeds a SHA-256-verified update package (`/boot/badger-update.bin`) and adds a second Limine menu entry: **`Install / Update Badger OS (Internal SATA Disk)`**.
+   * Limine loads `/boot/badger-update.bin` into RAM via `LIMINE_MODULE_REQUEST`, and Badger OS launches its graphical **System Installer** (`badger-desktop::InstallerWizard` + `badger-compositor::InstallerCompositor`) while logging English technical diagnostics to `COM1` serial:
+     * **Step 1 (Language & Keyboard):** Choose `English (US · QWERTY)` or `Deutsch (DE · QWERTZ)` via keyboard or touchpad; the active PS/2 keyboard layout synchronizes immediately.
+     * **Step 2 (Review & Confirm):** Displays a clear localized summary for either a **First Install** (with explicit data-erasure warning for the 4-partition GPT A/B + `badger-store` layout) or a non-destructive **A/B Slot Update** (`A -> B` or `B -> A`, leaving the previous slot and Partition 4 `badger-store` untouched).
+     * **Step 3 & 4 (Progress & Completion):** Renders a graphical progress bar during disk write and SHA-256 readback verification, then prompts to remove the USB stick and Restart or Shut Down via ACPI.
 
 ## Verification & Quality Gate
 

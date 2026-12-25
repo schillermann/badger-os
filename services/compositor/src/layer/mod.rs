@@ -4,6 +4,7 @@
 pub mod bar;
 pub mod cards;
 pub mod gate;
+pub mod installer;
 pub mod overlay;
 pub mod pill;
 pub mod rail;
@@ -14,6 +15,10 @@ pub use cards::{CardBody, UiTreeLayer, WorkspaceCardsLayer};
 pub use gate::{
     GateCanvasLayer, GateCardLayer, GateLayer, GatePowerLayer, GateRenderReport,
     RealmGateCompositor,
+};
+pub use installer::{
+    InstallerCanvasLayer, InstallerCardLayer, InstallerCompositor, InstallerLayer,
+    InstallerPowerLayer,
 };
 pub use overlay::{
     ErrorModalLayer, IntentOverlayLayer, PowerModalLayer, SearchBarLayer, ShortcutPopupLayer,

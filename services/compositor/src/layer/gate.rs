@@ -421,24 +421,71 @@ impl Drawable for RealmGateCard<'_> {
     }
 }
 
+/// Localized label table for the corner Power trigger pill and popover menu (4 cohesive fields).
+#[derive(Clone, Copy)]
+pub(super) struct PowerMenuLabels {
+    trigger: &'static str,
+    restart: &'static str,
+    shutdown: &'static str,
+    cancel: &'static str,
+}
+
+impl PowerMenuLabels {
+    pub(super) const ENGLISH: Self = Self::new("POWER", "RESTART", "SHUT DOWN", "CANCEL");
+
+    pub(super) const fn new(
+        trigger: &'static str,
+        restart: &'static str,
+        shutdown: &'static str,
+        cancel: &'static str,
+    ) -> Self {
+        Self {
+            trigger,
+            restart,
+            shutdown,
+            cancel,
+        }
+    }
+
+    const fn option_label(self, option: GatePowerOption) -> &'static str {
+        match option {
+            GatePowerOption::Restart => self.restart,
+            GatePowerOption::ShutDown => self.shutdown,
+            GatePowerOption::Cancel => self.cancel,
+        }
+    }
+}
+
 /// Immutable [`Drawable`] painting the top-left corner `⏻ POWER` trigger pill (matching the
 /// desktop Status Pill corner).
 #[derive(Clone, Copy)]
 pub(super) struct GatePowerTriggerPill {
     rect: Rect,
+    label: &'static str,
     focused: bool,
     open: bool,
     theme: DesktopTheme,
 }
 
 impl GatePowerTriggerPill {
-    pub(super) const fn new(rect: Rect, focused: bool, open: bool, theme: DesktopTheme) -> Self {
+    pub(super) const fn with_label(
+        rect: Rect,
+        label: &'static str,
+        focused: bool,
+        open: bool,
+        theme: DesktopTheme,
+    ) -> Self {
         Self {
             rect,
+            label,
             focused,
             open,
             theme,
         }
+    }
+
+    pub(super) const fn new(rect: Rect, focused: bool, open: bool, theme: DesktopTheme) -> Self {
+        Self::with_label(rect, PowerMenuLabels::ENGLISH.trigger, focused, open, theme)
     }
 }
 
@@ -454,6 +501,7 @@ impl Drawable for GatePowerTriggerPill {
             )
         };
         SharpBordered::new(FilledBox::new(self.rect, bg), self.rect, border).draw(fb);
+        let mut clipped = ClippedFramebuffer::new(fb, self.rect.inset(1));
         let glyph_rect = Rect::new(
             self.rect.x().saturating_add(8),
             self.rect
@@ -462,13 +510,19 @@ impl Drawable for GatePowerTriggerPill {
             14,
             14,
         );
-        AntiAliased::new(PowerShape::new(), glyph_rect, ink).draw(fb);
+        AntiAliased::new(PowerShape::new(), glyph_rect, ink).draw(&mut clipped);
         let font = self.theme.chrome_font();
         let text_y = self
             .rect
             .y()
             .saturating_add(self.rect.height().saturating_sub(font.line_height()) / 2);
-        font.paint_text(fb, self.rect.x().saturating_add(28), text_y, "POWER", ink);
+        font.paint_text(
+            &mut clipped,
+            self.rect.x().saturating_add(28),
+            text_y,
+            self.label,
+            ink,
+        );
     }
 }
 
@@ -476,16 +530,24 @@ impl Drawable for GatePowerTriggerPill {
 #[derive(Clone, Copy)]
 struct GatePowerMenuRow {
     rect: Rect,
-    option: GatePowerOption,
+    label: &'static str,
+    destructive: bool,
     selected: bool,
     theme: DesktopTheme,
 }
 
 impl GatePowerMenuRow {
-    const fn new(rect: Rect, option: GatePowerOption, selected: bool, theme: DesktopTheme) -> Self {
+    const fn new(
+        rect: Rect,
+        label: &'static str,
+        destructive: bool,
+        selected: bool,
+        theme: DesktopTheme,
+    ) -> Self {
         Self {
             rect,
-            option,
+            label,
+            destructive,
             selected,
             theme,
         }
@@ -495,12 +557,12 @@ impl GatePowerMenuRow {
 impl Drawable for GatePowerMenuRow {
     fn draw<F: Framebuffer>(&self, fb: &mut F) {
         let (bg, border, ink) = if self.selected {
-            if self.option.is_destructive() {
+            if self.destructive {
                 (self.theme.err_bg, self.theme.err, self.theme.err)
             } else {
                 (self.theme.accent_soft, self.theme.accent, self.theme.accent)
             }
-        } else if self.option.is_destructive() {
+        } else if self.destructive {
             (self.theme.pill_bg, self.theme.err_border, self.theme.err)
         } else {
             (self.theme.pill_bg, self.theme.border_soft, self.theme.text)
@@ -516,7 +578,7 @@ impl Drawable for GatePowerMenuRow {
             &mut clipped,
             self.rect.x().saturating_add(10),
             text_y,
-            self.option.label(),
+            self.label,
             ink,
         );
     }
@@ -528,16 +590,27 @@ impl Drawable for GatePowerMenuRow {
 pub(super) struct GatePowerMenuPopover {
     geometry: GateGeometry,
     selected: usize,
+    labels: PowerMenuLabels,
     theme: DesktopTheme,
 }
 
 impl GatePowerMenuPopover {
-    pub(super) const fn new(geometry: GateGeometry, selected: usize, theme: DesktopTheme) -> Self {
+    pub(super) const fn with_labels(
+        geometry: GateGeometry,
+        selected: usize,
+        labels: PowerMenuLabels,
+        theme: DesktopTheme,
+    ) -> Self {
         Self {
             geometry,
             selected,
+            labels,
             theme,
         }
+    }
+
+    pub(super) const fn new(geometry: GateGeometry, selected: usize, theme: DesktopTheme) -> Self {
+        Self::with_labels(geometry, selected, PowerMenuLabels::ENGLISH, theme)
     }
 }
 
@@ -553,8 +626,14 @@ impl Drawable for GatePowerMenuPopover {
         let mut clipped = ClippedFramebuffer::new(fb, menu.inset(1));
         for (idx, option) in GatePowerOption::ALL.iter().copied().enumerate() {
             if let Some(row) = self.geometry.power_option_rect(idx) {
-                GatePowerMenuRow::new(row, option, idx == self.selected, self.theme)
-                    .draw(&mut clipped);
+                GatePowerMenuRow::new(
+                    row,
+                    self.labels.option_label(option),
+                    option.is_destructive(),
+                    idx == self.selected,
+                    self.theme,
+                )
+                .draw(&mut clipped);
             }
         }
     }
