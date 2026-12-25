@@ -58,11 +58,13 @@ sudo apt install qemu-system-arm qemu-system-gui gdb-multiarch
 
 *(Notes: `qemu-system-arm` includes the 64-bit `qemu-system-aarch64` binary. `qemu-system-gui` provides the GTK/SDL window backend required by `cargo xtask run-gui` on minimal/server Ubuntu installs; an active X11, Wayland, or WSLg session is also required. `gdb-multiarch` is only needed for GDB debugging.)*
 
-For optional `x86_64` UEFI (`q35` + OVMF) or `riscv64` emulation:
+For optional `x86_64` (UEFI `q35` + OVMF, or hybrid Legacy BIOS + UEFI Limine ISO) and `riscv64` builds/emulation:
 
 ```bash
-sudo apt install qemu-system-x86 ovmf qemu-system-misc
+sudo apt install qemu-system-x86 ovmf xorriso build-essential git qemu-system-misc
 ```
+
+*(Notes: `xorriso` packages the hybrid BIOS+UEFI ISO for `cargo xtask eeepc-usb-image`; `git` and `build-essential` are used automatically to fetch and build the `limine` CLI into `target/limine` unless `LIMINE_DIR` or `/usr/share/limine` is already present.)*
 
 ### 2. Rust Toolchain Setup
 
@@ -77,7 +79,7 @@ rustup component add llvm-tools-preview
 cargo install cargo-binutils
 ```
 
-Optional bare-metal targets for `x86_64` UEFI and `riscv64`:
+Optional bare-metal targets for `x86_64` (UEFI & Limine/Eee PC) and `riscv64`:
 
 ```bash
 rustup target add x86_64-unknown-none x86_64-unknown-uefi riscv64gc-unknown-none-elf
@@ -122,6 +124,16 @@ cargo xtask smoke-x86_64
 
 # Export a VirtualBox VDI 1.1 UEFI disk image (`badger-uefi-esp.vdi`)
 cargo xtask vbox-image
+
+# Build hybrid Legacy BIOS + UEFI Limine ISO (`target/badger-eeepc-1015px.iso`, 1024x600x32)
+# (requires `x86_64-unknown-none` + `xorriso`, plus `git` & `build-essential` or `LIMINE_DIR`)
+cargo xtask eeepc-usb-image --release
+
+# Build hybrid Limine ISO and boot QEMU q35 in Legacy-BIOS mode (no OVMF, 1015PX profile)
+cargo xtask run-limine-x86_64
+
+# Run automated Legacy-BIOS QEMU q35 serial smoke probe for the Limine ISO
+cargo xtask smoke-limine-x86_64
 
 # Build and boot `adapter-riscv64` in QEMU (RV64GC / OpenSBI)
 cargo xtask run-riscv64

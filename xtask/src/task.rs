@@ -1,5 +1,6 @@
 use std::cell::Cell;
 use std::ffi::OsString;
+use std::io;
 use std::path::Path;
 use std::process::Command;
 use std::time::Instant;
@@ -217,16 +218,29 @@ pub struct DynamicProcess<'a> {
     workspace: &'a Path,
     program: &'a str,
     args: Vec<OsString>,
+    missing_hint: Option<&'a str>,
 }
 
 impl<'a> DynamicProcess<'a> {
-    /// Binds `workspace`, `program`, and pre-assembled `args`.
-    pub const fn new(workspace: &'a Path, program: &'a str, args: Vec<OsString>) -> Self {
+    /// Primary code-free constructor binding `workspace`, `program`, `args`, and an optional
+    /// install hint appended when `program` is missing (`ErrorKind::NotFound`).
+    pub const fn with_missing_hint(
+        workspace: &'a Path,
+        program: &'a str,
+        args: Vec<OsString>,
+        missing_hint: Option<&'a str>,
+    ) -> Self {
         Self {
             workspace,
             program,
             args,
+            missing_hint,
         }
+    }
+
+    /// Secondary constructor binding `workspace`, `program`, and pre-assembled `args`.
+    pub const fn new(workspace: &'a Path, program: &'a str, args: Vec<OsString>) -> Self {
+        Self::with_missing_hint(workspace, program, args, None)
     }
 }
 
@@ -236,7 +250,12 @@ impl Task for DynamicProcess<'_> {
             .current_dir(self.workspace)
             .args(&self.args)
             .status()
-            .map_err(|err| format!("unable to invoke `{}`: {err}", self.program))?;
+            .map_err(|err| match (err.kind(), self.missing_hint) {
+                (io::ErrorKind::NotFound, Some(hint)) => {
+                    format!("unable to invoke `{}`: {err} ({hint})", self.program)
+                }
+                _ => format!("unable to invoke `{}`: {err}", self.program),
+            })?;
         if status.success() {
             Ok(())
         } else {
@@ -285,5 +304,20 @@ mod tests {
         let retried = RetriedTask::new(2, FakeTask::failing(&calls));
         assert!(retried.perform().is_err());
         assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn dynamic_process_appends_install_hint_when_program_is_missing() {
+        let missing = DynamicProcess::with_missing_hint(
+            Path::new("."),
+            "badger-nonexistent-tool-42",
+            Vec::new(),
+            Some("install `xorriso`"),
+        );
+        let err = missing
+            .perform()
+            .expect_err("nonexistent binary should fail");
+        assert!(err.contains("unable to invoke `badger-nonexistent-tool-42`"));
+        assert!(err.contains("(install `xorriso`)"));
     }
 }

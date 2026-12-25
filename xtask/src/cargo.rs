@@ -1683,7 +1683,13 @@ impl<'a> LimineAssetDir<'a> {
                 OsString::from("--depth=1"),
                 cached.as_os_str().to_os_string(),
             ];
-            DynamicProcess::new(self.workspace, "git", args).perform()?;
+            DynamicProcess::with_missing_hint(
+                self.workspace,
+                "git",
+                args,
+                Some("install `git` or set `LIMINE_DIR=/path/to/limine`"),
+            )
+            .perform()?;
         }
         if !cached.join("limine").exists() {
             let args = vec![
@@ -1691,7 +1697,13 @@ impl<'a> LimineAssetDir<'a> {
                 cached.as_os_str().to_os_string(),
                 OsString::from("limine"),
             ];
-            DynamicProcess::new(self.workspace, "make", args).perform()?;
+            DynamicProcess::with_missing_hint(
+                self.workspace,
+                "make",
+                args,
+                Some("install `build-essential` (e.g. `sudo apt install build-essential`) or set `LIMINE_DIR=/path/to/limine`"),
+            )
+            .perform()?;
         }
         Ok(cached)
     }
@@ -1777,7 +1789,13 @@ impl<P: ArtifactProfile + Copy> Task for EeepcUsbImageTask<'_, P> {
 
         let output_iso = self.workspace.join(EEEPC_ISO_REL_PATH);
         let xorriso_args = XorrisoIsoArgs::new(&iso_root, &output_iso).as_args();
-        DynamicProcess::new(self.workspace, "xorriso", xorriso_args).perform()?;
+        DynamicProcess::with_missing_hint(
+            self.workspace,
+            "xorriso",
+            xorriso_args,
+            Some("install `xorriso`, e.g. `sudo apt install xorriso` — see docs/DEVELOPMENT.md"),
+        )
+        .perform()?;
 
         let limine_cli = LimineAssetDir::limine_cli(&limine_dir);
         let cli_program = limine_cli.to_string_lossy().into_owned();
