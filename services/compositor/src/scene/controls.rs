@@ -551,10 +551,6 @@ pub enum DesktopCommand {
     FocusStatusPill,
     /// Open or focus the replaceable System Settings app (`TaskKind::Settings`).
     OpenSettings,
-    /// Move the active selection inside the System Settings card (`W`/`S` or `ArrowUp`/`ArrowDown`).
-    StepSettings(VerticalDirection),
-    /// Toggle/cycle the currently selected System Settings entry (`Enter` or `A`/`D`/`ArrowLeft`/`ArrowRight`).
-    ToggleSelectedSetting,
     /// Cycle the visual color theme (`Calm Light -> Calm Dark -> High Contrast`).
     CycleTheme,
     /// Cycle the semantic readability text & focus-ring scale (`Standard -> Large -> Extra Large`).
@@ -757,7 +753,7 @@ impl<C: DesktopControls> DesktopControls for AltShortcutControls<C> {
 }
 
 /// [`DesktopControls`] decorator decoding global `Escape`, `Ctrl+,/H/+/=` shortcuts, and
-/// non-typing region single-key actions (`Status Pill` / `Task Rail` / `NavApp`).
+/// explicitly region-scoped single-key actions (`NavStatus` / `NavTasks`).
 #[derive(Clone, Copy, Debug)]
 pub struct GlobalNavControls<C> {
     origin: C,
@@ -791,21 +787,26 @@ impl<C: DesktopControls> DesktopControls for GlobalNavControls<C> {
         if stroke.is_ctrl_symbol('+') || stroke.is_ctrl_resolved('=') {
             return Some(DesktopCommand::CycleTextScale);
         }
-        if focus.is_nav_mode() && stroke.modifiers().is_plain() {
+        if stroke.modifiers().is_plain() {
             if let Some(ch) = stroke.text() {
-                return match ch.to_ascii_lowercase() {
-                    'f' => Some(DesktopCommand::ToggleFullscreen),
-                    't' => Some(DesktopCommand::ToggleSplit),
-                    'r' => Some(DesktopCommand::CycleRailMode),
-                    'e' => Some(DesktopCommand::JumpAttention),
-                    ',' => Some(DesktopCommand::OpenSettings),
-                    'h' => Some(DesktopCommand::CycleTheme),
-                    'l' if focus == NavFocus::NavStatus => Some(DesktopCommand::CycleLanguage),
-                    '+' | '=' => Some(DesktopCommand::CycleTextScale),
-                    'p' => Some(DesktopCommand::OpenPowerModal),
-                    '1'..='9' => Some(DesktopCommand::JumpTaskIndex((ch as u8 - b'1') as usize)),
-                    ' ' => Some(DesktopCommand::OpenSearch),
-                    _ => self.origin.command(focus, event),
+                let lower = ch.to_ascii_lowercase();
+                return match focus {
+                    NavFocus::NavStatus => match lower {
+                        ',' => Some(DesktopCommand::OpenSettings),
+                        'h' => Some(DesktopCommand::CycleTheme),
+                        'l' => Some(DesktopCommand::CycleLanguage),
+                        '+' | '=' => Some(DesktopCommand::CycleTextScale),
+                        'p' => Some(DesktopCommand::OpenPowerModal),
+                        _ => self.origin.command(focus, event),
+                    },
+                    NavFocus::NavTasks => match lower {
+                        'e' => Some(DesktopCommand::JumpAttention),
+                        '1'..='9' => {
+                            Some(DesktopCommand::JumpTaskIndex((ch as u8 - b'1') as usize))
+                        }
+                        _ => self.origin.command(focus, event),
+                    },
+                    NavFocus::Typing | NavFocus::NavHeader => self.origin.command(focus, event),
                 };
             }
         }
@@ -813,9 +814,12 @@ impl<C: DesktopControls> DesktopControls for GlobalNavControls<C> {
     }
 }
 
-/// [`DesktopControls`] decorator decoding Central Intent Search bindings (`W`/`S`, arrows,
-/// `Enter`, `Backspace`, and typing when open; opening Search is handled modelessly via
-/// `Alt+Space` so bare `Space` never leaks out of focused apps).
+/// [`DesktopControls`] decorator decoding Central Intent Search bindings (`ArrowUp`/`ArrowDown`,
+/// `Enter`, `Backspace`, and direct character typing whenever [`SearchVisibility::Open`]).
+///
+/// Opening Search is handled modelessly via `Alt+Space` so bare `Space` never leaks out of focused
+/// apps, and while Search is open all plain printable characters route unconditionally to
+/// [`DesktopCommand::TypeSearchChar`] without falling through to background navigation controls.
 #[derive(Clone, Copy, Debug)]
 pub struct SearchControls<C> {
     origin: C,
@@ -832,22 +836,16 @@ impl<C> SearchControls<C> {
 
 impl<C: DesktopControls> DesktopControls for SearchControls<C> {
     fn command(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
-        if self.visibility != SearchVisibility::Open
-            || !matches!(focus, NavFocus::NavSearch | NavFocus::Typing)
-        {
+        if self.visibility != SearchVisibility::Open {
             return self.origin.command(focus, event);
         }
         let Some(stroke) = event.as_key() else {
             return self.origin.command(focus, event);
         };
-        if stroke.is_plain_code(KeyCode::ArrowUp)
-            || (focus == NavFocus::NavSearch && stroke.is_plain_ascii('w'))
-        {
+        if stroke.is_plain_code(KeyCode::ArrowUp) {
             return Some(DesktopCommand::StepProposal(VerticalDirection::Up));
         }
-        if stroke.is_plain_code(KeyCode::ArrowDown)
-            || (focus == NavFocus::NavSearch && stroke.is_plain_ascii('s'))
-        {
+        if stroke.is_plain_code(KeyCode::ArrowDown) {
             return Some(DesktopCommand::StepProposal(VerticalDirection::Down));
         }
         if stroke.is_plain_code(KeyCode::Enter) {
@@ -856,10 +854,14 @@ impl<C: DesktopControls> DesktopControls for SearchControls<C> {
         if stroke.is_plain_code(KeyCode::Backspace) {
             return Some(DesktopCommand::BackspaceSearch);
         }
-        if focus == NavFocus::Typing && stroke.modifiers().is_plain() {
+        if stroke.is_plain_code(KeyCode::Escape) {
+            return Some(DesktopCommand::Dismiss);
+        }
+        if stroke.modifiers().is_plain() {
             if let Some(ch) = stroke.text() {
                 return Some(DesktopCommand::TypeSearchChar(ch));
             }
+            return None;
         }
         self.origin.command(focus, event)
     }
@@ -910,33 +912,9 @@ impl<C: DesktopControls> DesktopControls for TaskRailControls<C> {
     }
 }
 
-/// [`DesktopControls`] decorator decoding focused app-stage bindings (`Q` to close focused task)
-/// when [`NavFocus::NavApp`] is active.
-#[derive(Clone, Copy, Debug)]
-pub struct AppControls<C> {
-    origin: C,
-}
-
-impl<C> AppControls<C> {
-    /// Code-free primary constructor.
-    #[must_use]
-    pub const fn new(origin: C) -> Self {
-        Self { origin }
-    }
-}
-
-impl<C: DesktopControls> DesktopControls for AppControls<C> {
-    fn command(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
-        if focus == NavFocus::NavApp && event.as_key().is_some_and(|s| s.is_plain_ascii('q')) {
-            return Some(DesktopCommand::CloseFocusedTask);
-        }
-        self.origin.command(focus, event)
-    }
-}
-
 /// [`DesktopControls`] decorator routing `Alt+Tab` to [`DesktopCommand::ToggleSplitFocus`]
 /// whenever `active` is `true` (a 2-Slot Split is active with Intent Search closed) and an app
-/// stage is already focused (`Typing` or `NavApp`), while delegating all other events to `origin`.
+/// stage is already focused ([`NavFocus::Typing`]), while delegating all other events to `origin`.
 #[derive(Clone, Copy, Debug)]
 pub struct SplitFocusControls<C> {
     origin: C,
@@ -954,51 +932,10 @@ impl<C> SplitFocusControls<C> {
 impl<C: DesktopControls> DesktopControls for SplitFocusControls<C> {
     fn command(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
         if self.active
-            && matches!(focus, NavFocus::Typing | NavFocus::NavApp)
+            && focus == NavFocus::Typing
             && event.as_key().is_some_and(|s| s.is_alt_code(KeyCode::Tab))
         {
             return Some(DesktopCommand::ToggleSplitFocus);
-        }
-        self.origin.command(focus, event)
-    }
-}
-
-/// [`DesktopControls`] decorator decoding keyboard navigation inside a focused System Settings
-/// card (`W`/`S`/`ArrowUp`/`ArrowDown` to select a row, `Enter`/`A`/`D`/`ArrowLeft`/`ArrowRight`
-/// to cycle the active value) while delegating all global shortcuts to `origin`.
-#[derive(Clone, Copy, Debug)]
-pub struct SettingsControls<C> {
-    origin: C,
-    active: bool,
-}
-
-impl<C> SettingsControls<C> {
-    /// Code-free primary constructor activating Settings navigation when `active` is `true`.
-    #[must_use]
-    pub const fn new(origin: C, active: bool) -> Self {
-        Self { origin, active }
-    }
-}
-
-impl<C: DesktopControls> DesktopControls for SettingsControls<C> {
-    fn command(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
-        if self.active && matches!(focus, NavFocus::NavApp | NavFocus::Typing) {
-            if let Some(stroke) = event.as_key() {
-                if stroke.is_plain_code(KeyCode::ArrowUp) || stroke.is_plain_ascii('w') {
-                    return Some(DesktopCommand::StepSettings(VerticalDirection::Up));
-                }
-                if stroke.is_plain_code(KeyCode::ArrowDown) || stroke.is_plain_ascii('s') {
-                    return Some(DesktopCommand::StepSettings(VerticalDirection::Down));
-                }
-                if stroke.is_plain_code(KeyCode::Enter)
-                    || stroke.is_plain_code(KeyCode::ArrowLeft)
-                    || stroke.is_plain_code(KeyCode::ArrowRight)
-                    || stroke.is_plain_ascii('a')
-                    || stroke.is_plain_ascii('d')
-                {
-                    return Some(DesktopCommand::ToggleSelectedSetting);
-                }
-            }
         }
         self.origin.command(focus, event)
     }
@@ -1227,7 +1164,7 @@ impl<C: DesktopControls> DesktopControls for PointerControls<C> {
 }
 
 /// [`DesktopControls`] decorator decoding `Ctrl + W/A/S/D` app-size adjustments only when an
-/// app stage is focused (`Typing` or `NavApp`) with Intent Search closed (`A`/`D` = width,
+/// app stage is focused ([`NavFocus::Typing`]) with Intent Search closed (`A`/`D` = width,
 /// `W`/`S` = height).
 #[derive(Clone, Copy, Debug)]
 pub struct ResizeControls<C> {
@@ -1245,9 +1182,7 @@ impl<C> ResizeControls<C> {
 
 impl<C: DesktopControls> DesktopControls for ResizeControls<C> {
     fn command(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
-        if self.visibility != SearchVisibility::Closed
-            || !matches!(focus, NavFocus::Typing | NavFocus::NavApp)
-        {
+        if self.visibility != SearchVisibility::Closed || focus != NavFocus::Typing {
             return self.origin.command(focus, event);
         }
         let Some(stroke) = event.as_key() else {
@@ -1347,7 +1282,7 @@ impl<C: DesktopControls> DesktopControls for CardHeaderPointerControls<C> {
 
 /// Immutable facade composing the default Badger OS [`DesktopControls`] priority chain over a
 /// flat `#![no_std]` [`ControlsChain`] (zero generic nesting, `R15`):
-/// `ResizeControls -> CardHeaderControls -> StatusPillControls -> TaskRailControls -> AppControls -> SearchControls -> DirectRegionControls -> AltShortcutControls -> GlobalNavControls`.
+/// `ResizeControls -> SearchControls -> CardHeaderControls -> StatusPillControls -> TaskRailControls -> DirectRegionControls -> AltShortcutControls -> GlobalNavControls`.
 #[derive(Clone, Copy, Debug)]
 pub struct DesktopKeyControls {
     visibility: SearchVisibility,
@@ -1364,22 +1299,24 @@ impl DesktopKeyControls {
 impl DesktopControls for DesktopKeyControls {
     fn command(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
         let absent = AbsentControls::new();
-        let resize = ResizeControls::new(absent, self.visibility);
-        let card_header = CardHeaderControls::new(absent);
-        let status_pill = StatusPillControls::new(absent);
-        let task_rail = TaskRailControls::new(absent);
-        let app = AppControls::new(absent);
         let search = SearchControls::new(absent, self.visibility);
         let direct_region = DirectRegionControls::new(absent);
         let alt_shortcut = AltShortcutControls::new(absent);
         let global_nav = GlobalNavControls::new(absent);
-        let chain: [&dyn DesktopControls; 9] = [
+        if self.visibility == SearchVisibility::Open {
+            let chain: [&dyn DesktopControls; 4] =
+                [&search, &direct_region, &alt_shortcut, &global_nav];
+            return ControlsChain::new(&chain).command(NavFocus::Typing, event);
+        }
+        let resize = ResizeControls::new(absent, self.visibility);
+        let card_header = CardHeaderControls::new(absent);
+        let status_pill = StatusPillControls::new(absent);
+        let task_rail = TaskRailControls::new(absent);
+        let chain: [&dyn DesktopControls; 7] = [
             &resize,
             &card_header,
             &status_pill,
             &task_rail,
-            &app,
-            &search,
             &direct_region,
             &alt_shortcut,
             &global_nav,

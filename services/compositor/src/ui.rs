@@ -13,7 +13,7 @@
 //!   [`FakeMediaSurface`].
 //!
 //! Apps never receive a framebuffer: the trusted compositor interprets the tree and owns chrome,
-//! focus, theming, and the uniform `CapsLock` + `WASD` navigation.
+//! focus, theming, and the modeless `Alt+...` navigation.
 
 use core::fmt;
 

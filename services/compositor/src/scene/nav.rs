@@ -2,29 +2,25 @@
 //! visibility, and Trusted-Path Power modal state.
 
 use badger_intent::{ContentTag, MAX_RECORD_TAGS};
-use badger_workspace::{RailMode, SplitSlot, WorkspaceLayout};
 
 use super::strings::DesktopStrings;
 
-/// Active keyboard navigation region under Badger OS's unified `Alt+...` + `WASD` model.
+/// Active keyboard navigation region under Badger OS's modeless `Alt+...` desktop model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NavFocus {
-    /// Normal typing mode inside the focused app.
+    /// Normal typing mode inside the focused app (or inside Intent Search when open).
     Typing,
-    /// Navigation mode focused on the top-left Status Pill (`Alt+S`).
+    /// Top-left Status Pill focused (`Alt+S`).
     NavStatus,
-    /// Navigation mode focused on the Central Intent Surface (`Alt+Space`).
-    NavSearch,
-    /// Navigation mode focused on the active workspace app card (`Alt+A`).
-    NavApp,
-    /// Navigation mode focused on the right-side Live Task Status Rail (`Alt+R`).
+    /// Right-side Active Tasks Rail focused (`Alt+R`).
     NavTasks,
-    /// Navigation mode focused on the active saved card's interactive title/tag header (`Alt+I`).
+    /// Active saved card's interactive title/tag header focused (`Alt+I`).
     NavHeader,
 }
 
 impl NavFocus {
-    /// Returns `true` when `CapsLock` Navigation / Command Mode is active.
+    /// Returns `true` when focus sits on a non-typing chrome region (`NavStatus`, `NavTasks`,
+    /// or `NavHeader`).
     #[must_use]
     pub const fn is_nav_mode(self) -> bool {
         !matches!(self, Self::Typing)
@@ -93,8 +89,7 @@ impl RegionTab {
     pub const fn for_focus(focus: NavFocus) -> Self {
         match focus {
             NavFocus::NavStatus => Self::Status,
-            NavFocus::NavSearch => Self::Search,
-            NavFocus::Typing | NavFocus::NavApp | NavFocus::NavHeader => Self::App,
+            NavFocus::Typing | NavFocus::NavHeader => Self::App,
             NavFocus::NavTasks => Self::Rail,
         }
     }
@@ -589,176 +584,13 @@ impl<H: CommandHints> CommandHints for ErrorModalHints<H> {
     }
 }
 
-/// Horizontal navigation direction under `CapsLock` + `Alt+A`/`Alt+D`.
+/// Horizontal navigation direction under `A`/`D` or `ArrowLeft`/`ArrowRight`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NavDirection {
-    /// Step left (`Alt+A`).
+    /// Step left (`A` / `ArrowLeft`).
     Left,
-    /// Step right (`Alt+D`).
+    /// Step right (`D` / `ArrowRight`).
     Right,
-}
-
-/// Immutable navigation cursor combining active desktop region and optional 2-Slot Split pane.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Navigation {
-    focus: NavFocus,
-    split_slot: Option<SplitSlot>,
-}
-
-impl Navigation {
-    /// Code-free primary constructor.
-    #[must_use]
-    pub const fn new(focus: NavFocus, split_slot: Option<SplitSlot>) -> Self {
-        Self { focus, split_slot }
-    }
-
-    /// Active [`NavFocus`] region.
-    #[must_use]
-    pub const fn focus(self) -> NavFocus {
-        self.focus
-    }
-
-    /// Active [`SplitSlot`] when in 2-Slot Split mode.
-    #[must_use]
-    pub const fn split_slot(self) -> Option<SplitSlot> {
-        self.split_slot
-    }
-}
-
-/// Minimal 1-method contract resolving a horizontal navigation step (`Alt+A`/`Alt+D`).
-pub trait NavStep {
-    /// Computes the next immutable [`Navigation`] from `current` in `direction`.
-    #[must_use]
-    fn step(&self, current: Navigation, direction: NavDirection) -> Navigation;
-}
-
-/// Base horizontal navigation ring cycling `NavStatus ↔ NavSearch ↔ NavApp ↔ NavTasks`.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct RegionRingNav;
-
-impl RegionRingNav {
-    /// Code-free primary constructor.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self
-    }
-}
-
-impl NavStep for RegionRingNav {
-    fn step(&self, current: Navigation, direction: NavDirection) -> Navigation {
-        let next_focus = match (direction, current.focus()) {
-            (NavDirection::Right, NavFocus::NavStatus) => NavFocus::NavSearch,
-            (NavDirection::Right, NavFocus::NavSearch) => NavFocus::NavApp,
-            (NavDirection::Right, NavFocus::NavApp | NavFocus::NavHeader) => NavFocus::NavTasks,
-            (NavDirection::Right, NavFocus::NavTasks | NavFocus::Typing) => NavFocus::NavStatus,
-            (NavDirection::Left, NavFocus::NavStatus) => NavFocus::NavTasks,
-            (NavDirection::Left, NavFocus::NavSearch) => NavFocus::NavStatus,
-            (NavDirection::Left, NavFocus::NavApp | NavFocus::NavHeader) => NavFocus::NavSearch,
-            (NavDirection::Left, NavFocus::NavTasks | NavFocus::Typing) => NavFocus::NavApp,
-        };
-        Navigation::new(next_focus, current.split_slot())
-    }
-}
-
-/// [`NavStep`] decorator inserting the 2-Slot Split panes (`Left ↔ Right`) into the horizontal
-/// `Alt+A`/`Alt+D` navigation ring whenever `layout` is [`WorkspaceLayout::Split`].
-#[derive(Clone, Copy, Debug)]
-pub struct SplitAwareNav<N> {
-    origin: N,
-    layout: WorkspaceLayout,
-}
-
-impl<N> SplitAwareNav<N> {
-    /// Code-free primary constructor.
-    #[must_use]
-    pub const fn new(origin: N, layout: WorkspaceLayout) -> Self {
-        Self { origin, layout }
-    }
-}
-
-impl<N: NavStep> NavStep for SplitAwareNav<N> {
-    fn step(&self, current: Navigation, direction: NavDirection) -> Navigation {
-        let Some(active_slot) = self.layout.active_split_slot() else {
-            return self.origin.step(current, direction);
-        };
-        let slot = current.split_slot().unwrap_or(active_slot);
-        match (direction, current.focus(), slot) {
-            (NavDirection::Right, NavFocus::NavApp, SplitSlot::Left) => {
-                Navigation::new(NavFocus::NavApp, Some(SplitSlot::Right))
-            }
-            (NavDirection::Left, NavFocus::NavApp, SplitSlot::Right) => {
-                Navigation::new(NavFocus::NavApp, Some(SplitSlot::Left))
-            }
-            _ => {
-                let next = self.origin.step(current, direction);
-                if next.focus() == NavFocus::NavApp && current.focus() != NavFocus::NavApp {
-                    let entry_slot = match direction {
-                        NavDirection::Right => SplitSlot::Left,
-                        NavDirection::Left => SplitSlot::Right,
-                    };
-                    Navigation::new(NavFocus::NavApp, Some(entry_slot))
-                } else {
-                    next
-                }
-            }
-        }
-    }
-}
-
-/// [`NavStep`] decorator skipping [`NavFocus::NavTasks`] whenever `rail_mode` is
-/// [`RailMode::Hidden`].
-#[derive(Clone, Copy, Debug)]
-pub struct RailAwareNav<N> {
-    origin: N,
-    rail_mode: RailMode,
-}
-
-impl<N> RailAwareNav<N> {
-    /// Code-free primary constructor.
-    #[must_use]
-    pub const fn new(origin: N, rail_mode: RailMode) -> Self {
-        Self { origin, rail_mode }
-    }
-}
-
-impl<N: NavStep> NavStep for RailAwareNav<N> {
-    fn step(&self, current: Navigation, direction: NavDirection) -> Navigation {
-        let next = self.origin.step(current, direction);
-        if self.rail_mode == RailMode::Hidden && next.focus() == NavFocus::NavTasks {
-            self.origin.step(next, direction)
-        } else {
-            next
-        }
-    }
-}
-
-/// [`NavStep`] decorator skipping [`NavFocus::NavStatus`] whenever `layout` is
-/// [`WorkspaceLayout::Fullscreen`] (where the floating top-left status pill is hidden).
-#[derive(Clone, Copy, Debug)]
-pub struct FullscreenAwareNav<N> {
-    origin: N,
-    layout: WorkspaceLayout,
-}
-
-impl<N> FullscreenAwareNav<N> {
-    /// Code-free primary constructor.
-    #[must_use]
-    pub const fn new(origin: N, layout: WorkspaceLayout) -> Self {
-        Self { origin, layout }
-    }
-}
-
-impl<N: NavStep> NavStep for FullscreenAwareNav<N> {
-    fn step(&self, current: Navigation, direction: NavDirection) -> Navigation {
-        let next = self.origin.step(current, direction);
-        if matches!(self.layout, WorkspaceLayout::Fullscreen(_))
-            && next.focus() == NavFocus::NavStatus
-        {
-            self.origin.step(next, direction)
-        } else {
-            next
-        }
-    }
 }
 
 /// Vertical navigation direction under `W`/`S` or `ArrowUp`/`ArrowDown`.

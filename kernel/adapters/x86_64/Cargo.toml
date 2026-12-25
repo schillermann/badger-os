@@ -9,11 +9,12 @@ license = "MIT"
 default = ["profile-desktop"]
 profile-desktop = [
     "dep:badger-abi",
-    "dep:badger-calc",
     "dep:badger-compositor",
+    "dep:badger-desktop",
     "dep:badger-intent",
     "dep:badger-ps2",
-    "dep:badger-text",
+    "dep:badger-storage",
+    "dep:badger-store",
     "dep:badger-workspace",
     "badger-x86_64/gop",
 ]
@@ -21,15 +22,16 @@ profile-headless = ["dep:badger-shell"]
 
 [dependencies]
 badger-abi = { path = "../../../abi", optional = true }
-badger-calc = { path = "../../../apps/calc", optional = true }
 badger-core = { path = "../../core" }
+badger-desktop = { path = "../../../services/desktop", optional = true }
 badger-x86_64 = { path = "../x86_64-hal", default-features = false }
 badger-compositor = { path = "../../../services/compositor", optional = true }
 badger-intent = { path = "../../../services/intent", optional = true }
 badger-ps2 = { path = "../../../drivers/ps2", optional = true }
-badger-text = { path = "../../../apps/text", optional = true }
-badger-workspace = { path = "../../../services/workspace", optional = true }
 badger-shell = { path = "../../../apps/shell", optional = true }
+badger-storage = { path = "../../../services/storage", optional = true }
+badger-store = { path = "../../../store", optional = true }
+badger-workspace = { path = "../../../services/workspace", optional = true }
 
 [lib]
 name = "adapter_x86_64"

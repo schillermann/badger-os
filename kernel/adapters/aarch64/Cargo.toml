@@ -8,16 +8,12 @@ license = "MIT"
 [features]
 default = ["profile-desktop"]
 profile-desktop = [
-    "dep:badger-calc",
     "dep:badger-compositor",
-    "dep:badger-intent",
-    "dep:badger-privacy",
+    "dep:badger-desktop",
     "dep:badger-storage",
     "dep:badger-store",
-    "dep:badger-text",
     "dep:badger-virtio-gpu",
     "dep:badger-virtio-input",
-    "dep:badger-workspace",
 ]
 profile-headless = [
     "dep:badger-loader",
@@ -29,21 +25,18 @@ profile-headless = [
 
 [dependencies]
 badger-abi = { path = "../../../abi" }
-badger-calc = { path = "../../../apps/calc", optional = true }
 badger-compositor = { path = "../../../services/compositor", optional = true }
 badger-core = { path = "../../core" }
+badger-desktop = { path = "../../../services/desktop", optional = true }
 badger-dma = { path = "../../../dma" }
-badger-intent = { path = "../../../services/intent", optional = true }
 badger-loader = { path = "../../../services/loader", optional = true }
 badger-privacy = { path = "../../../services/privacy", optional = true }
 badger-shell = { path = "../../../apps/shell", optional = true }
 badger-storage = { path = "../../../services/storage", optional = true }
 badger-store = { path = "../../../store", optional = true }
-badger-text = { path = "../../../apps/text", optional = true }
 badger-virtio = { path = "../../../drivers/virtio" }
 badger-virtio-gpu = { path = "../../../drivers/virtio-gpu", optional = true }
 badger-virtio-input = { path = "../../../drivers/virtio-input", optional = true }
-badger-workspace = { path = "../../../services/workspace", optional = true }
 
 [[bin]]
 name = "adapter-aarch64"

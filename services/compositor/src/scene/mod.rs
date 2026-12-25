@@ -9,12 +9,11 @@ pub mod nav;
 pub mod strings;
 
 pub use controls::{
-    AbsentControls, AltShortcutControls, AppControls, CardHeaderControls,
-    CardHeaderPointerControls, ControlsChain, DesktopCommand, DesktopControls, DesktopKeyControls,
-    DirectRegionControls, ErrorModalControls, GlobalNavControls, InputEvent, KeyCap, KeyCode,
-    KeyStroke, Modifiers, PointerControls, PowerModalControls, PowerModalPointerControls,
-    ResizeControls, SearchControls, SettingsControls, ShortcutPopupControls, SplitFocusControls,
-    StatusPillControls, TaskRailControls,
+    AbsentControls, AltShortcutControls, CardHeaderControls, CardHeaderPointerControls,
+    ControlsChain, DesktopCommand, DesktopControls, DesktopKeyControls, DirectRegionControls,
+    ErrorModalControls, GlobalNavControls, InputEvent, KeyCap, KeyCode, KeyStroke, Modifiers,
+    PointerControls, PowerModalControls, PowerModalPointerControls, ResizeControls, SearchControls,
+    ShortcutPopupControls, SplitFocusControls, StatusPillControls, TaskRailControls,
 };
 pub use gate::{
     AbsentGateControls, GateChrome, GateControls, GateFocus, GateGeometry, GateKeyControls,
@@ -30,11 +29,10 @@ pub use metrics::{
 };
 pub use nav::{
     AppScopedHints, CappedHints, CardTags, ClampedListNav, CommandBarContent, CommandHints,
-    CyclicListNav, ErrorModalHints, ErrorModalState, ErrorNoticeKind, FullscreenAwareNav,
-    HeaderItem, KeyHint, NavDirection, NavFocus, NavFocusHints, NavStep, Navigation, PowerAction,
-    PowerModalHints, PowerModalState, RailAwareNav, RegionRingNav, RegionStrip, RegionTab,
-    SearchOpenHints, SearchVisibility, ShortcutPopupHints, ShortcutPopupState, ShortcutSheet,
-    SplitAwareNav, StatusPillAction, VerticalDirection, VerticalStep,
+    CyclicListNav, ErrorModalHints, ErrorModalState, ErrorNoticeKind, HeaderItem, KeyHint,
+    NavDirection, NavFocus, NavFocusHints, PowerAction, PowerModalHints, PowerModalState,
+    RegionStrip, RegionTab, SearchOpenHints, SearchVisibility, ShortcutPopupHints,
+    ShortcutPopupState, ShortcutSheet, StatusPillAction, VerticalDirection, VerticalStep,
 };
 pub use strings::{DesktopStrings, ErrorModalText};
 
@@ -735,10 +733,10 @@ impl<'a> DesktopScene<'a> {
         self.chrome
     }
 
-    /// Returns `true` when the Central Intent Search surface is focused or its dropdown is open.
+    /// Returns `true` when the Central Intent Search surface is open.
     #[must_use]
     pub const fn is_search_active(&self) -> bool {
-        matches!(self.chrome.nav_focus(), NavFocus::NavSearch) || self.intent.is_open()
+        self.intent.is_open()
     }
 
     /// Active color palette (`Calm Light` or `Calm Dark`).
@@ -764,7 +762,7 @@ impl<'a> DesktopScene<'a> {
 mod tests {
     use super::*;
     use badger_abi::TaskStatus;
-    use badger_workspace::{SplitSlot, TaskKind};
+    use badger_workspace::TaskKind;
 
     struct FakeControls {
         command: DesktopCommand,
@@ -783,88 +781,53 @@ mod tests {
     }
 
     #[test]
-    fn split_aware_nav_steps_between_left_and_right_split_panes() {
-        let mut ws = Workspace::new();
-        ws.open_task(TaskKind::Note, "Left", "A", TaskStatus::Idle, true)
-            .unwrap();
-        ws.open_task(TaskKind::Spreadsheet, "Right", "B", TaskStatus::Idle, false)
-            .unwrap();
-        ws.toggle_split().unwrap();
-
-        let nav = SplitAwareNav::new(RegionRingNav::new(), ws.layout());
-        let s0 = Navigation::new(NavFocus::NavApp, Some(SplitSlot::Left));
-        let s1 = nav.step(s0, NavDirection::Right);
-        assert_eq!(
-            s1,
-            Navigation::new(NavFocus::NavApp, Some(SplitSlot::Right))
-        );
-        let s2 = nav.step(s1, NavDirection::Right);
-        assert_eq!(s2.focus(), NavFocus::NavTasks);
-        let s3 = nav.step(s2, NavDirection::Left);
-        assert_eq!(
-            s3,
-            Navigation::new(NavFocus::NavApp, Some(SplitSlot::Right))
-        );
-    }
-
-    #[test]
-    fn rail_aware_nav_skips_tasks_only_when_hidden() {
-        let hidden = RailAwareNav::new(RegionRingNav::new(), RailMode::Hidden);
-        assert_eq!(
-            hidden
-                .step(Navigation::new(NavFocus::NavApp, None), NavDirection::Right)
-                .focus(),
-            NavFocus::NavStatus
-        );
-        let expanded = RailAwareNav::new(RegionRingNav::new(), RailMode::Expanded);
-        assert_eq!(
-            expanded
-                .step(Navigation::new(NavFocus::NavApp, None), NavDirection::Right)
-                .focus(),
-            NavFocus::NavTasks
-        );
-    }
-
-    #[test]
-    fn fullscreen_aware_nav_reaches_status_pill_and_skips_it_in_fullscreen() {
-        let mut ws = Workspace::new();
-        ws.open_task(TaskKind::Note, "Doc", "Body", TaskStatus::Idle, true)
-            .unwrap();
-
-        let normal = FullscreenAwareNav::new(
-            RailAwareNav::new(RegionRingNav::new(), RailMode::Expanded),
-            ws.layout(),
-        );
-        let s0 = Navigation::new(NavFocus::NavTasks, None);
-        let s1 = normal.step(s0, NavDirection::Right);
-        assert_eq!(s1.focus(), NavFocus::NavStatus);
-        let s2 = normal.step(s1, NavDirection::Right);
-        assert_eq!(s2.focus(), NavFocus::NavSearch);
-        let s3 = normal.step(s2, NavDirection::Left);
-        assert_eq!(s3.focus(), NavFocus::NavStatus);
-        let s4 = normal.step(s3, NavDirection::Left);
-        assert_eq!(s4.focus(), NavFocus::NavTasks);
-
-        ws.toggle_fullscreen().unwrap();
-        let fullscreen = FullscreenAwareNav::new(
-            RailAwareNav::new(RegionRingNav::new(), RailMode::Hidden),
-            ws.layout(),
-        );
-        assert_eq!(
-            fullscreen
-                .step(Navigation::new(NavFocus::NavApp, None), NavDirection::Right)
-                .focus(),
-            NavFocus::NavSearch
-        );
-        assert_eq!(
-            fullscreen
-                .step(
-                    Navigation::new(NavFocus::NavSearch, None),
-                    NavDirection::Left
-                )
-                .focus(),
-            NavFocus::NavApp
-        );
+    fn open_search_routes_all_plain_characters_including_h_w_s_to_query_input() {
+        let open = DesktopKeyControls::new(SearchVisibility::Open);
+        for focus in [
+            NavFocus::Typing,
+            NavFocus::NavStatus,
+            NavFocus::NavTasks,
+            NavFocus::NavHeader,
+        ] {
+            for ch in ['h', 'H', 'w', 's', 'f', 't', 'p', 'q', ' ', '1', ',', '+'] {
+                assert_eq!(
+                    open.command(focus, InputEvent::typed(ch)),
+                    Some(DesktopCommand::TypeSearchChar(ch)),
+                    "open search must type `{ch}` under focus {focus:?} instead of triggering nav shortcuts"
+                );
+            }
+            assert_eq!(
+                open.command(focus, InputEvent::plain(KeyCode::ArrowUp)),
+                Some(DesktopCommand::StepProposal(VerticalDirection::Up))
+            );
+            assert_eq!(
+                open.command(focus, InputEvent::plain(KeyCode::ArrowDown)),
+                Some(DesktopCommand::StepProposal(VerticalDirection::Down))
+            );
+            assert_eq!(
+                open.command(focus, InputEvent::plain(KeyCode::Enter)),
+                Some(DesktopCommand::ConfirmSearch)
+            );
+            assert_eq!(
+                open.command(focus, InputEvent::plain(KeyCode::Backspace)),
+                Some(DesktopCommand::BackspaceSearch)
+            );
+            assert_eq!(
+                open.command(focus, InputEvent::plain(KeyCode::Escape)),
+                Some(DesktopCommand::Dismiss)
+            );
+            // Modeless Alt shortcuts remain reachable even while Search is open.
+            assert_eq!(
+                open.command(focus, InputEvent::alt('h')),
+                Some(DesktopCommand::CycleTheme)
+            );
+            assert_eq!(
+                open.command(focus, InputEvent::alt('a')),
+                Some(DesktopCommand::FocusApp)
+            );
+            // Non-text plain keys (e.g. Tab) never leak to background nav controls while Search is open.
+            assert_eq!(open.command(focus, InputEvent::plain(KeyCode::Tab)), None);
+        }
     }
 
     #[test]
@@ -923,7 +886,7 @@ mod tests {
             None
         );
         assert_eq!(
-            controls.command(NavFocus::NavApp, InputEvent::plain(KeyCode::Enter)),
+            controls.command(NavFocus::Typing, InputEvent::plain(KeyCode::Enter)),
             None
         );
         assert_eq!(StatusPillAction::default(), StatusPillAction::Power);
@@ -1055,7 +1018,7 @@ mod tests {
             PowerModalState::Closed,
         );
         assert_eq!(
-            closed.command(NavFocus::NavApp, InputEvent::typed('t')),
+            closed.command(NavFocus::Typing, InputEvent::typed('t')),
             Some(DesktopCommand::ToggleSplit)
         );
 
@@ -1064,7 +1027,7 @@ mod tests {
             PowerModalState::open(),
         );
         assert_eq!(
-            locked.command(NavFocus::NavApp, InputEvent::typed('s')),
+            locked.command(NavFocus::Typing, InputEvent::typed('s')),
             Some(DesktopCommand::StepPowerModal(VerticalDirection::Down))
         );
         assert_eq!(
@@ -1072,11 +1035,11 @@ mod tests {
             Some(DesktopCommand::StepPowerModal(VerticalDirection::Up))
         );
         assert_eq!(
-            locked.command(NavFocus::NavApp, InputEvent::plain(KeyCode::Enter)),
+            locked.command(NavFocus::Typing, InputEvent::plain(KeyCode::Enter)),
             Some(DesktopCommand::ConfirmPowerModal)
         );
         assert_eq!(
-            locked.command(NavFocus::NavApp, InputEvent::plain(KeyCode::Escape)),
+            locked.command(NavFocus::Typing, InputEvent::plain(KeyCode::Escape)),
             Some(DesktopCommand::DismissPowerModal)
         );
         for blocked in [
@@ -1089,7 +1052,7 @@ mod tests {
             InputEvent::typed('q'),
             InputEvent::typed(' '),
         ] {
-            assert_eq!(locked.command(NavFocus::NavApp, blocked), None);
+            assert_eq!(locked.command(NavFocus::Typing, blocked), None);
         }
     }
 
@@ -1157,7 +1120,7 @@ mod tests {
         );
         assert_eq!(
             open_controls.command(
-                NavFocus::NavApp,
+                NavFocus::Typing,
                 InputEvent::click(settings_btn.x() + 4, settings_btn.y() + 4),
             ),
             None
@@ -1166,7 +1129,7 @@ mod tests {
             let rect = metrics.power_modal_option_rect(idx).expect("option rect");
             assert_eq!(
                 open_controls.command(
-                    NavFocus::NavApp,
+                    NavFocus::Typing,
                     InputEvent::click(rect.x() + 6, rect.y() + 6),
                 ),
                 Some(DesktopCommand::SelectPowerAction(expected))
@@ -1178,8 +1141,16 @@ mod tests {
     fn standard_controls_decode_q_e_alt_ad_and_tab_by_active_nav_focus() {
         let closed = DesktopKeyControls::new(SearchVisibility::Closed);
         assert_eq!(
-            closed.command(NavFocus::NavApp, InputEvent::typed('q')),
-            Some(DesktopCommand::CloseFocusedTask)
+            closed.command(NavFocus::Typing, InputEvent::typed('q')),
+            None
+        );
+        assert_eq!(
+            closed.command(NavFocus::Typing, InputEvent::typed('h')),
+            None
+        );
+        assert_eq!(
+            closed.command(NavFocus::NavStatus, InputEvent::typed('h')),
+            Some(DesktopCommand::CycleTheme)
         );
         assert_eq!(
             closed.command(NavFocus::NavTasks, InputEvent::typed('q')),
@@ -1190,20 +1161,20 @@ mod tests {
             Some(DesktopCommand::JumpAttention)
         );
         assert_eq!(
-            closed.command(NavFocus::NavApp, InputEvent::alt('s')),
+            closed.command(NavFocus::Typing, InputEvent::alt('s')),
             Some(DesktopCommand::FocusStatusPill)
         );
         assert_eq!(
-            closed.command(NavFocus::NavApp, InputEvent::alt('a')),
+            closed.command(NavFocus::Typing, InputEvent::alt('a')),
             Some(DesktopCommand::FocusApp)
         );
         assert_eq!(
-            closed.command(NavFocus::NavApp, InputEvent::alt('r')),
+            closed.command(NavFocus::Typing, InputEvent::alt('r')),
             Some(DesktopCommand::FocusTaskRail)
         );
-        assert_eq!(closed.command(NavFocus::NavApp, InputEvent::alt('d')), None);
+        assert_eq!(closed.command(NavFocus::Typing, InputEvent::alt('d')), None);
         assert_eq!(
-            closed.command(NavFocus::NavApp, InputEvent::plain(KeyCode::Tab)),
+            closed.command(NavFocus::NavStatus, InputEvent::plain(KeyCode::Tab)),
             Some(DesktopCommand::FocusTaskRail)
         );
         assert_eq!(
@@ -1224,7 +1195,7 @@ mod tests {
             None
         );
         assert_eq!(
-            closed.command(NavFocus::NavApp, InputEvent::ctrl('k')),
+            closed.command(NavFocus::NavTasks, InputEvent::ctrl('k')),
             None
         );
         // Modeless Alt OS shortcuts work directly from Typing mode.
@@ -1273,9 +1244,8 @@ mod tests {
         for focus in [
             NavFocus::Typing,
             NavFocus::NavStatus,
-            NavFocus::NavSearch,
-            NavFocus::NavApp,
             NavFocus::NavTasks,
+            NavFocus::NavHeader,
         ] {
             assert_eq!(
                 controls.command(focus, InputEvent::alt('s')),
@@ -1325,7 +1295,7 @@ mod tests {
         assert_eq!(in_search.regions(), RegionStrip::Visible(RegionTab::Search));
         assert_eq!(
             in_search.actions(),
-            NavFocusHints::new(NavFocus::NavSearch).content().actions()
+            DesktopStrings::english().search_hints()
         );
 
         let in_status_hints = PowerModalHints::new(
@@ -1397,7 +1367,7 @@ mod tests {
             Some(DesktopCommand::ResizeFocused { dw: -5, dh: 0 })
         );
         assert_eq!(
-            closed.command(NavFocus::NavApp, InputEvent::ctrl('d')),
+            closed.command(NavFocus::Typing, InputEvent::ctrl('d')),
             Some(DesktopCommand::ResizeFocused { dw: 5, dh: 0 })
         );
         assert_eq!(
@@ -1418,7 +1388,7 @@ mod tests {
             None
         );
         assert_eq!(
-            closed.command(NavFocus::NavSearch, InputEvent::ctrl('s')),
+            closed.command(NavFocus::NavHeader, InputEvent::ctrl('s')),
             None
         );
         let open_search = DesktopKeyControls::new(SearchVisibility::Open);
@@ -1429,7 +1399,7 @@ mod tests {
 
         let locked = PowerModalControls::new(closed, PowerModalState::open());
         assert_eq!(
-            locked.command(NavFocus::NavApp, InputEvent::ctrl('d')),
+            locked.command(NavFocus::Typing, InputEvent::ctrl('d')),
             None
         );
     }
@@ -1467,22 +1437,20 @@ mod tests {
     fn split_focus_controls_toggles_only_with_alt_tab_when_active_and_app_focused() {
         let active =
             SplitFocusControls::new(DesktopKeyControls::new(SearchVisibility::Closed), true);
-        for focus in [NavFocus::Typing, NavFocus::NavApp] {
-            assert_eq!(
-                active.command(focus, InputEvent::alt_code(KeyCode::Tab)),
-                Some(DesktopCommand::ToggleSplitFocus)
-            );
-            // `Alt+A` stays pure `FocusApp` (never hijacked as a split toggle).
-            assert_eq!(
-                active.command(focus, InputEvent::alt('a')),
-                Some(DesktopCommand::FocusApp)
-            );
-            assert_eq!(
-                active.command(focus, InputEvent::alt('r')),
-                Some(DesktopCommand::FocusTaskRail)
-            );
-        }
-        for focus in [NavFocus::NavTasks, NavFocus::NavStatus, NavFocus::NavSearch] {
+        assert_eq!(
+            active.command(NavFocus::Typing, InputEvent::alt_code(KeyCode::Tab)),
+            Some(DesktopCommand::ToggleSplitFocus)
+        );
+        // `Alt+A` stays pure `FocusApp` (never hijacked as a split toggle).
+        assert_eq!(
+            active.command(NavFocus::Typing, InputEvent::alt('a')),
+            Some(DesktopCommand::FocusApp)
+        );
+        assert_eq!(
+            active.command(NavFocus::Typing, InputEvent::alt('r')),
+            Some(DesktopCommand::FocusTaskRail)
+        );
+        for focus in [NavFocus::NavTasks, NavFocus::NavStatus, NavFocus::NavHeader] {
             assert_eq!(
                 active.command(focus, InputEvent::alt_code(KeyCode::Tab)),
                 None

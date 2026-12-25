@@ -256,7 +256,7 @@ mod tests {
         let light = DesktopScene::new(
             &ws,
             IntentOverlay::new(proposals, "budget", SearchVisibility::Open, 0),
-            Chrome::basic(NavFocus::NavSearch, telemetry),
+            Chrome::basic(NavFocus::Typing, telemetry),
             DesktopTheme::for_mode(ThemeMode::Light),
             None,
         );
@@ -271,7 +271,7 @@ mod tests {
         let dark = DesktopScene::new(
             &ws,
             IntentOverlay::new(proposals, "budget", SearchVisibility::Open, 0),
-            Chrome::basic(NavFocus::NavSearch, telemetry),
+            Chrome::basic(NavFocus::Typing, telemetry),
             DesktopTheme::for_mode(ThemeMode::Dark),
             None,
         );
@@ -287,7 +287,7 @@ mod tests {
             &ws,
             IntentOverlay::closed(proposals),
             Chrome::new(
-                NavFocus::NavApp,
+                NavFocus::Typing,
                 telemetry,
                 RailView::new(None, false),
                 PowerModalState::Closed,
@@ -308,7 +308,7 @@ mod tests {
             &ws,
             IntentOverlay::closed(proposals),
             Chrome::new(
-                NavFocus::NavApp,
+                NavFocus::Typing,
                 telemetry,
                 RailView::new(None, true),
                 PowerModalState::Closed,
@@ -330,7 +330,7 @@ mod tests {
             &ws,
             IntentOverlay::closed(proposals),
             Chrome::new(
-                NavFocus::NavApp,
+                NavFocus::Typing,
                 telemetry,
                 RailView::with_peek_percent(None, 50),
                 PowerModalState::Closed,
@@ -366,7 +366,7 @@ mod tests {
         let closed_scene = DesktopScene::new(
             &ws,
             IntentOverlay::closed(proposals),
-            Chrome::basic(NavFocus::NavApp, telemetry),
+            Chrome::basic(NavFocus::Typing, telemetry),
             theme,
             None,
         );
@@ -395,7 +395,7 @@ mod tests {
             &ws,
             IntentOverlay::closed(proposals),
             Chrome::new(
-                NavFocus::NavApp,
+                NavFocus::Typing,
                 telemetry,
                 RailView::new(None, false),
                 PowerModalState::Open { selected: 2 },
@@ -458,10 +458,18 @@ mod tests {
             let lang_rect = pill_geom.language_button().expect("language button");
             let settings_rect = pill_geom.settings_button().expect("settings button");
             let power_rect = pill_geom.power_button().expect("power button");
-            let wifi_region =
-                Rect::new(pill.right().saturating_sub(124), pill.y(), 16, pill.height());
-            let bat_region =
-                Rect::new(pill.right().saturating_sub(104), pill.y(), 20, pill.height());
+            let wifi_region = Rect::new(
+                pill.right().saturating_sub(124),
+                pill.y(),
+                16,
+                pill.height(),
+            );
+            let bat_region = Rect::new(
+                pill.right().saturating_sub(104),
+                pill.y(),
+                20,
+                pill.height(),
+            );
             let has_color = |r: Rect, color: crate::surface::Color| {
                 (r.y()..r.bottom()).any(|y| (r.x()..r.right()).any(|x| fb.get_pixel(x, y) == color))
             };
@@ -499,8 +507,8 @@ mod tests {
 
         let scene = DesktopScene::new(
             &ws,
-            IntentOverlay::closed(proposals),
-            Chrome::basic(NavFocus::NavSearch, telemetry),
+            IntentOverlay::new(proposals, "", SearchVisibility::Open, 0),
+            Chrome::basic(NavFocus::Typing, telemetry),
             theme,
             None,
         );
@@ -580,7 +588,7 @@ mod tests {
         let scene = DesktopScene::new(
             &ws,
             IntentOverlay::closed(proposals),
-            Chrome::basic(NavFocus::NavApp, telemetry),
+            Chrome::basic(NavFocus::Typing, telemetry),
             theme,
             None,
         );
@@ -629,7 +637,7 @@ mod tests {
         let std_scene = DesktopScene::new(
             &ws,
             IntentOverlay::closed(proposals),
-            Chrome::basic(NavFocus::NavApp, telemetry),
+            Chrome::basic(NavFocus::Typing, telemetry),
             VisualPreferences::standard().resolved_theme(),
             Some(ui),
         );
@@ -643,7 +651,7 @@ mod tests {
         let acc_scene = DesktopScene::new(
             &ws,
             IntentOverlay::closed(proposals),
-            Chrome::basic(NavFocus::NavApp, telemetry),
+            Chrome::basic(NavFocus::Typing, telemetry),
             acc_theme,
             Some(ui),
         );
@@ -677,7 +685,7 @@ mod tests {
         let scene = DesktopScene::new(
             &ws,
             IntentOverlay::new(proposals, "rechner", SearchVisibility::Open, 0),
-            Chrome::basic(NavFocus::NavSearch, telemetry),
+            Chrome::basic(NavFocus::Typing, telemetry),
             theme,
             None,
         );
@@ -752,14 +760,14 @@ mod tests {
         let s_with = DesktopScene::new(
             &ws,
             IntentOverlay::new(p_with, "undo", SearchVisibility::Open, 0),
-            Chrome::basic(NavFocus::NavSearch, telemetry),
+            Chrome::basic(NavFocus::Typing, telemetry),
             theme,
             None,
         );
         let s_without = DesktopScene::new(
             &ws,
             IntentOverlay::new(p_without, "undo", SearchVisibility::Open, 0),
-            Chrome::basic(NavFocus::NavSearch, telemetry),
+            Chrome::basic(NavFocus::Typing, telemetry),
             theme,
             None,
         );
@@ -819,7 +827,7 @@ mod tests {
                 SearchVisibility::Open,
                 0,
             ),
-            Chrome::basic(NavFocus::NavSearch, telemetry),
+            Chrome::basic(NavFocus::Typing, telemetry),
             theme,
             None,
         );
@@ -831,7 +839,7 @@ mod tests {
                 SearchVisibility::Open,
                 0,
             ),
-            Chrome::basic(NavFocus::NavSearch, telemetry),
+            Chrome::basic(NavFocus::Typing, telemetry),
             theme,
             None,
         );
@@ -873,7 +881,7 @@ mod tests {
                 SearchVisibility::Open,
                 0,
             ),
-            Chrome::basic(NavFocus::NavSearch, telemetry)
+            Chrome::basic(NavFocus::Typing, telemetry)
                 .with_strings(crate::scene::DesktopStrings::german()),
             theme,
             None,
@@ -886,7 +894,7 @@ mod tests {
                 SearchVisibility::Open,
                 0,
             ),
-            Chrome::basic(NavFocus::NavSearch, telemetry),
+            Chrome::basic(NavFocus::Typing, telemetry),
             theme,
             None,
         );

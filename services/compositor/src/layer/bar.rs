@@ -375,14 +375,18 @@ mod tests {
     use crate::layer::GradientCanvasLayer;
     use crate::scene::{
         Chrome, DesktopLayoutMetrics, DesktopScene, IntentOverlay, NavFocus, PowerModalState,
-        StatusTelemetry,
+        SearchVisibility, StatusTelemetry,
     };
     use crate::surface::{FakeFramebuffer, Framebuffer};
     use crate::theme::DesktopTheme;
 
     use super::*;
 
-    fn accent_xs_on_bottom_row(focus: NavFocus, modal: PowerModalState) -> (u32, u32) {
+    fn accent_xs_on_bottom_row(
+        focus: NavFocus,
+        search: SearchVisibility,
+        modal: PowerModalState,
+    ) -> (u32, u32) {
         let mut ws = Workspace::new();
         ws.open_task(TaskKind::Note, "Notes", "Body", TaskStatus::Idle, true)
             .unwrap();
@@ -397,7 +401,7 @@ mod tests {
         );
         let scene = DesktopScene::new(
             &ws,
-            IntentOverlay::closed(ProposalList::empty()),
+            IntentOverlay::new(ProposalList::empty(), "", search, 0),
             chrome,
             theme,
             None,
@@ -419,18 +423,35 @@ mod tests {
 
     #[test]
     fn command_bar_moves_active_region_underline_and_hides_tabs_under_power_modal() {
-        let (status_x, status_w) =
-            accent_xs_on_bottom_row(NavFocus::NavStatus, PowerModalState::Closed);
-        let (search_x, search_w) =
-            accent_xs_on_bottom_row(NavFocus::NavSearch, PowerModalState::Closed);
-        let (app_x, app_w) = accent_xs_on_bottom_row(NavFocus::Typing, PowerModalState::Closed);
-        let (rail_x, rail_w) = accent_xs_on_bottom_row(NavFocus::NavTasks, PowerModalState::Closed);
+        let (status_x, status_w) = accent_xs_on_bottom_row(
+            NavFocus::NavStatus,
+            SearchVisibility::Closed,
+            PowerModalState::Closed,
+        );
+        let (search_x, search_w) = accent_xs_on_bottom_row(
+            NavFocus::Typing,
+            SearchVisibility::Open,
+            PowerModalState::Closed,
+        );
+        let (app_x, app_w) = accent_xs_on_bottom_row(
+            NavFocus::Typing,
+            SearchVisibility::Closed,
+            PowerModalState::Closed,
+        );
+        let (rail_x, rail_w) = accent_xs_on_bottom_row(
+            NavFocus::NavTasks,
+            SearchVisibility::Closed,
+            PowerModalState::Closed,
+        );
 
         assert!(status_w > 20 && search_w > 20 && app_w > 20 && rail_w > 20);
         assert!(status_x < search_x && search_x < app_x && app_x < rail_x);
 
-        let (_, modal_accent_count) =
-            accent_xs_on_bottom_row(NavFocus::Typing, PowerModalState::Open { selected: 0 });
+        let (_, modal_accent_count) = accent_xs_on_bottom_row(
+            NavFocus::Typing,
+            SearchVisibility::Closed,
+            PowerModalState::Open { selected: 0 },
+        );
         assert_eq!(modal_accent_count, 0);
     }
 

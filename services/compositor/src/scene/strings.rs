@@ -68,7 +68,6 @@ struct DesktopHintCatalog {
     typing_hints: &'static [KeyHint],
     status_hints: &'static [KeyHint],
     search_hints: &'static [KeyHint],
-    app_nav_hints: &'static [KeyHint],
     rail_hints: &'static [KeyHint],
     header_hints: &'static [KeyHint],
     power_modal_hints: &'static [KeyHint],
@@ -116,17 +115,10 @@ const EN_STATUS_HINTS: [KeyHint; 6] = [
     KeyHint::new("ESC", "APP"),
 ];
 const EN_SEARCH_HINTS: [KeyHint; 4] = [
-    KeyHint::new("W/S", "PICK"),
+    KeyHint::new("UP/DOWN", "PICK"),
     KeyHint::new("ENTER", "RUN"),
     KeyHint::new("ESC", "CLOSE"),
     KeyHint::new("TYPE", "FILTER"),
-];
-const EN_APP_NAV_HINTS: [KeyHint; 5] = [
-    KeyHint::new("F", "FULL"),
-    KeyHint::new("T", "SPLIT"),
-    KeyHint::new("Q", "CLOSE"),
-    KeyHint::new("CTRL+WASD", "RESIZE"),
-    KeyHint::new("ESC", "APP"),
 ];
 const EN_RAIL_HINTS: [KeyHint; 6] = [
     KeyHint::new("W/S", "PREVIEW"),
@@ -187,7 +179,7 @@ const EN_SEARCH_SHEET: [KeyHint; 6] = [
     KeyHint::new("WEB <TEXT>", "SEARCH THE WEB"),
     KeyHint::new("CALC <EXPR>", "CALCULATE"),
     KeyHint::new("TAG / TITLE", "EDIT FILE META"),
-    KeyHint::new("W / S", "PICK PROPOSAL"),
+    KeyHint::new("UP / DOWN", "PICK PROPOSAL"),
     KeyHint::new("ENTER / ESC", "RUN / CLOSE"),
 ];
 
@@ -201,7 +193,6 @@ const EN_HINTS: DesktopHintCatalog = DesktopHintCatalog {
     typing_hints: &EN_TYPING_HINTS,
     status_hints: &EN_STATUS_HINTS,
     search_hints: &EN_SEARCH_HINTS,
-    app_nav_hints: &EN_APP_NAV_HINTS,
     rail_hints: &EN_RAIL_HINTS,
     header_hints: &EN_HEADER_HINTS,
     power_modal_hints: &EN_POWER_MODAL_HINTS,
@@ -296,17 +287,10 @@ const DE_STATUS_HINTS: [KeyHint; 6] = [
     KeyHint::new("ESC", "APP"),
 ];
 const DE_SEARCH_HINTS: [KeyHint; 4] = [
-    KeyHint::new("W/S", "WÄHLEN"),
+    KeyHint::new("PFEILE", "WÄHLEN"),
     KeyHint::new("ENTER", "STARTEN"),
     KeyHint::new("ESC", "SCHLIESSEN"),
     KeyHint::new("TIPPEN", "FILTERN"),
-];
-const DE_APP_NAV_HINTS: [KeyHint; 5] = [
-    KeyHint::new("F", "VOLLBILD"),
-    KeyHint::new("T", "TEILEN"),
-    KeyHint::new("Q", "SCHLIESSEN"),
-    KeyHint::new("CTRL+WASD", "GRÖSSE"),
-    KeyHint::new("ESC", "APP"),
 ];
 const DE_RAIL_HINTS: [KeyHint; 6] = [
     KeyHint::new("W/S", "VORSCHAU"),
@@ -367,7 +351,7 @@ const DE_SEARCH_SHEET: [KeyHint; 6] = [
     KeyHint::new("WEB <TEXT>", "IM WEB SUCHEN"),
     KeyHint::new("RECHNER <...>", "RECHNEN"),
     KeyHint::new("TAG / TITEL", "DATEI-METADATEN"),
-    KeyHint::new("W / S", "VORSCHLAG WÄHLEN"),
+    KeyHint::new("PFEILE", "VORSCHLAG WÄHLEN"),
     KeyHint::new("ENTER / ESC", "OK / SCHLIESSEN"),
 ];
 
@@ -381,7 +365,6 @@ const DE_HINTS: DesktopHintCatalog = DesktopHintCatalog {
     typing_hints: &DE_TYPING_HINTS,
     status_hints: &DE_STATUS_HINTS,
     search_hints: &DE_SEARCH_HINTS,
-    app_nav_hints: &DE_APP_NAV_HINTS,
     rail_hints: &DE_RAIL_HINTS,
     header_hints: &DE_HEADER_HINTS,
     power_modal_hints: &DE_POWER_MODAL_HINTS,
@@ -531,8 +514,6 @@ impl DesktopStrings {
         match focus {
             NavFocus::Typing => self.hints.typing_hints,
             NavFocus::NavStatus => self.hints.status_hints,
-            NavFocus::NavSearch => self.hints.search_hints,
-            NavFocus::NavApp => self.hints.app_nav_hints,
             NavFocus::NavTasks => self.hints.rail_hints,
             NavFocus::NavHeader => self.hints.header_hints,
         }
@@ -587,12 +568,17 @@ impl DesktopStrings {
     #[must_use]
     pub const fn shortcut_sheet(self, focus: NavFocus) -> ShortcutSheet {
         match focus {
-            NavFocus::Typing | NavFocus::NavApp => self.hints.typing_sheet,
+            NavFocus::Typing => self.hints.typing_sheet,
             NavFocus::NavStatus => self.hints.status_sheet,
-            NavFocus::NavSearch => self.hints.search_sheet,
             NavFocus::NavTasks => self.hints.rail_sheet,
             NavFocus::NavHeader => self.hints.header_sheet,
         }
+    }
+
+    /// Localized [`ShortcutSheet`] for Central Intent Search.
+    #[must_use]
+    pub const fn search_sheet(self) -> ShortcutSheet {
+        self.hints.search_sheet
     }
 
     /// Placeholder text rendered inside an empty Central Intent Search prompt.

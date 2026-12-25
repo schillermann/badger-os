@@ -1,0 +1,18 @@
+[package]
+name = "badger-desktop"
+version = "0.1.0"
+edition = "2021"
+description = "Hardware-blind #![no_std] desktop orchestration service for Badger OS"
+license = "MIT"
+
+[dependencies]
+badger-abi = { path = "../../abi" }
+badger-calc = { path = "../../apps/calc" }
+badger-compositor = { path = "../compositor" }
+badger-core = { path = "../../kernel/core" }
+badger-intent = { path = "../intent" }
+badger-privacy = { path = "../privacy" }
+badger-storage = { path = "../storage" }
+badger-store = { path = "../../store" }
+badger-text = { path = "../../apps/text" }
+badger-workspace = { path = "../workspace" }

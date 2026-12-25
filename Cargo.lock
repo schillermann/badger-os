@@ -7,21 +7,18 @@ name = "adapter-aarch64"
 version = "0.1.0"
 dependencies = [
  "badger-abi",
- "badger-calc",
  "badger-compositor",
  "badger-core",
+ "badger-desktop",
  "badger-dma",
- "badger-intent",
  "badger-loader",
  "badger-privacy",
  "badger-shell",
  "badger-storage",
  "badger-store",
- "badger-text",
  "badger-virtio",
  "badger-virtio-gpu",
  "badger-virtio-input",
- "badger-workspace",
 ]
 
 [[package]]
@@ -32,10 +29,12 @@ dependencies = [
  "badger-ahci",
  "badger-compositor",
  "badger-core",
+ "badger-desktop",
  "badger-dma",
  "badger-intent",
  "badger-loader",
  "badger-privacy",
+ "badger-ps2",
  "badger-riscv64",
  "badger-rpi",
  "badger-shell",
@@ -61,13 +60,14 @@ name = "adapter-x86_64"
 version = "0.1.0"
 dependencies = [
  "badger-abi",
- "badger-calc",
  "badger-compositor",
  "badger-core",
+ "badger-desktop",
  "badger-intent",
  "badger-ps2",
  "badger-shell",
- "badger-text",
+ "badger-storage",
+ "badger-store",
  "badger-workspace",
  "badger-x86_64",
 ]
@@ -135,6 +135,22 @@ dependencies = [
 [[package]]
 name = "badger-core"
 version = "0.1.0"
+
+[[package]]
+name = "badger-desktop"
+version = "0.1.0"
+dependencies = [
+ "badger-abi",
+ "badger-calc",
+ "badger-compositor",
+ "badger-core",
+ "badger-intent",
+ "badger-privacy",
+ "badger-storage",
+ "badger-store",
+ "badger-text",
+ "badger-workspace",
+]
 
 [[package]]
 name = "badger-desktop-shell"

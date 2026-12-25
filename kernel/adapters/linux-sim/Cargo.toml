@@ -17,8 +17,10 @@ badger-store = { path = "../../../store" }
 [dev-dependencies]
 badger-ahci = { path = "../../../drivers/ahci" }
 badger-compositor = { path = "../../../services/compositor" }
+badger-desktop = { path = "../../../services/desktop" }
 badger-dma = { path = "../../../dma" }
 badger-intent = { path = "../../../services/intent" }
+badger-ps2 = { path = "../../../drivers/ps2" }
 badger-riscv64 = { path = "../riscv64-hal" }
 badger-x86_64 = { path = "../x86_64-hal" }
 badger-rpi = { path = "../../../drivers/rpi" }

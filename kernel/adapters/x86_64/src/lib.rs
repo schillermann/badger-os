@@ -749,7 +749,7 @@ mod desktop_boot {
                 &workspace,
                 IntentOverlay::closed(ProposalList::empty()),
                 Chrome::basic(
-                    NavFocus::NavApp,
+                    NavFocus::Typing,
                     StatusTelemetry::new("12:00", "UEFI GOP", false, 100),
                 ),
                 DesktopTheme::for_mode(ThemeMode::Light),

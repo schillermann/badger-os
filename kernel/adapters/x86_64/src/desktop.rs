@@ -1,30 +1,26 @@
-//! Interactive Classic PC desktop event loop (`profile-desktop`) for `adapter-x86_64`.
+//! Thin Classic PC hardware adapter (`profile-desktop`) for `adapter-x86_64`.
 //!
-//! Connects `badger-ps2` (i8042 keyboard + Elantech touchpad), `badger-workspace`,
-//! `badger-intent`, `badger-text`, `badger-calc`, and `badger-compositor` with a fast
-//! dirty-tracked framebuffer + 12×12 saved-patch pointer sprite so moving the touchpad
-//! runs smoothly on real Intel GMA 3150 (`1024×600`) hardware.
+//! Wires `badger-ps2` (i8042 keyboard + Elantech touchpad), CMOS RTC wall clock, ACPI `FACP`
+//! power management, APIC 100 Hz ticks, and a dirty-tracked UEFI GOP / Limine linear framebuffer
+//! (+ 12×12 saved-patch software cursor sprite) directly into the unified hardware-blind
+//! [`badger_desktop::GatedDesktop`] engine (`R10`, Plan 02).
 
 use core::arch::asm;
+use core::cell::{RefCell, UnsafeCell};
+use core::sync::atomic::{AtomicBool, Ordering};
 
-use badger_abi::{LanguageTag, TaskStatus};
-use badger_calc::{BudgetedCalcAnswer, BudgetedEvaluator, CalcSession, ParsedEvaluator};
-use badger_compositor::{
-    Chrome, Color, DesktopCommand, DesktopCompositor, DesktopControls, DesktopKeyControls,
-    DesktopLayoutMetrics, DesktopScene, DesktopStrings, DesktopTheme, DirtyTrackedFramebuffer,
-    Framebuffer, InputEvent, IntentOverlay, KeyCode, KeyStroke, NavFocus, PointerControls,
-    SearchVisibility, StatusTelemetry, ThemeMode, UiFrame, UiTreeSource, VerticalDirection,
+use badger_compositor::{Color, DirtyTrackedFramebuffer, Framebuffer, InputEvent, StatusTelemetry};
+use badger_core::{MachinePower, PowerFault, PowerTransition};
+use badger_desktop::{
+    DesktopAccount, DesktopHostSlot, DesktopStorageSlots, GatedDesktop, KeyboardLayout,
+    MountedDesktop, ProvisionedAuthority, ScreenSize,
 };
-use badger_intent::{InlineAnswerLookup, IntentKind, IntentLookup, Intents, ResolvedAction};
 use badger_ps2::{
     I8042Controller, Ps2Event, Ps2InputDevice, Ps2Layout, Ps2PacketByte, PS2_DATA_PORT,
     PS2_STATUS_CMD_PORT,
 };
-use badger_text::{
-    ClampedLens, DocumentKind, DualModeKeymap, EditorSession, Keymap, ModeHudUi, NullDiagnostics,
-    ProseLens, TextBuffer, TextKey, TextViewportUi,
-};
-use badger_workspace::{TaskId, TaskKind, Workspace};
+use badger_storage::ObjectStore;
+use badger_store::{BlockDevice as StoreBlockDevice, FakeRamDisk, LogStore};
 use badger_x86_64::{
     AcpiPowerController, BgrSwizzledFramebuffer, BoundedPortBus, CmosRtc, FadtPowerDescriptor,
     GopFramebuffer, GopPixelFormat, UefiFramebuffer, RTC_INDEX_PORT, RTC_PORT_SPAN,
@@ -34,6 +30,57 @@ use crate::{trap, CpuHalt, HardwarePortBus};
 
 /// APIC timer ticks between CMOS RTC status-bar polls (`100 Hz` -> once per second).
 const RTC_POLL_INTERVAL_TICKS: u64 = 100;
+/// Milliseconds per APIC timer tick (`100 Hz`).
+const MS_PER_APIC_TICK: u64 = 10;
+/// Deterministic initial seed for the local Trusted-Path [`ProvisionedAuthority`].
+const X86_AUTHORITY_SEED: u64 = 0x5838_365F_4241_4447;
+/// Initial welcome note content rendered on live Classic PC boot.
+const WELCOME_NOTE_BODY: &str = "\
+# Badger OS (x86_64)
+
+Native 64-bit bare-metal desktop (badger-desktop).
+- Press Alt+Space for Intent Search
+- Press Alt+T for Split View
+- Press Alt+, for Settings (Theme / Language / Keyboard)
+- Press Alt+P for Power & Session Menu
+- Press Alt+? for all shortcuts";
+
+/// One-shot `.bss` storage cell guaranteeing exclusive mutable ownership on bare metal (`G2`).
+struct OnceSlot<T> {
+    taken: AtomicBool,
+    value: UnsafeCell<T>,
+}
+
+// SAFETY: Single-core bare-metal boot loop; `OnceSlot` hands out `&'static mut T` at most once
+// (enforced via atomic `swap`), and ISR handlers never touch desktop storage slots.
+unsafe impl<T> Sync for OnceSlot<T> {}
+
+impl<T> OnceSlot<T> {
+    const fn new(value: T) -> Self {
+        Self {
+            taken: AtomicBool::new(false),
+            value: UnsafeCell::new(value),
+        }
+    }
+
+    #[allow(clippy::mut_from_ref)]
+    fn take(&'static self) -> &'static mut T {
+        assert!(
+            !self.taken.swap(true, Ordering::AcqRel),
+            "OnceSlot already taken"
+        );
+        // SAFETY: Atomic `swap` ensures at most one mutable reference is ever created.
+        unsafe { &mut *self.value.get() }
+    }
+}
+
+type LiveRamDisk = FakeRamDisk<64>;
+type LiveLogStore = LogStore<&'static mut dyn StoreBlockDevice, 64, 32, 4, 8>;
+
+static X86_RAM_DISK: OnceSlot<LiveRamDisk> = OnceSlot::new(FakeRamDisk::new());
+static X86_LOG_STORE: OnceSlot<Option<RefCell<LiveLogStore>>> = OnceSlot::new(None);
+static X86_STORAGE_SLOTS: OnceSlot<DesktopStorageSlots> = OnceSlot::new(DesktopStorageSlots::new());
+static X86_HOST_SLOT: OnceSlot<DesktopHostSlot<'static>> = OnceSlot::new(DesktopHostSlot::new());
 
 /// Cached CMOS RTC `HH:MM` wall-clock formatter refreshing from ports `0x70`/`0x71`.
 struct LiveRtcClock {
@@ -83,21 +130,25 @@ impl LiveRtcClock {
     }
 }
 
-/// Requested hardware power transition triggered from desktop shortcut or Intent overlay.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PowerAction {
-    ShutdownS5,
-    Reboot,
+/// Hardware [`MachinePower`] adapter routing Trusted-Path Power modal & emergency shortcuts
+/// through ACPI `FACP` S5 shutdown / reset registers.
+#[derive(Clone, Copy)]
+struct AcpiPowerMachine {
+    fadt: Option<FadtPowerDescriptor>,
 }
 
-impl PowerAction {
-    fn execute(self, fadt: Option<FadtPowerDescriptor>) -> ! {
-        let mut power = AcpiPowerController::new(HardwarePortBus, fadt);
-        match self {
-            Self::ShutdownS5 => {
+impl AcpiPowerMachine {
+    const fn new(fadt: Option<FadtPowerDescriptor>) -> Self {
+        Self { fadt }
+    }
+
+    fn execute_now(&self, transition: PowerTransition) -> ! {
+        let mut power = AcpiPowerController::new(HardwarePortBus, self.fadt);
+        match transition {
+            PowerTransition::PowerOff => {
                 let _ = power.shutdown_s5();
             }
-            Self::Reboot => {
+            PowerTransition::Restart => {
                 let _ = power.reboot();
             }
         }
@@ -105,8 +156,12 @@ impl PowerAction {
     }
 }
 
-/// Maximum characters accepted in the Intent Search query bar.
-const QUERY_CAP: usize = 64;
+impl MachinePower for AcpiPowerMachine {
+    fn transition(&mut self, request: PowerTransition) -> Result<(), PowerFault> {
+        self.execute_now(request)
+    }
+}
+
 /// Dimensions of the crisp arrow pointer sprite (`12×12` pixels).
 const CURSOR_SIZE: usize = 12;
 
@@ -191,403 +246,53 @@ impl CursorOverlay {
     }
 }
 
-/// Maximum AST evaluation steps budgeted for `badger-calc` inline and app evaluation.
-const CALC_STEP_BUDGET: u32 = 64;
-
-/// Interactive zero-heap desktop session wiring `badger-workspace`, `badger-intent`,
-/// `badger-text`, `badger-calc`, and `badger-compositor`.
-struct X86DesktopState {
-    workspace: Workspace,
-    note_id: TaskId,
-    calc_id: Option<TaskId>,
-    editor: EditorSession<ClampedLens<ProseLens>, NullDiagnostics, 512, 16>,
-    calc: CalcSession<BudgetedEvaluator<ParsedEvaluator>, 6>,
-    intents: Intents,
-    nav_focus: NavFocus,
-    search_open: bool,
-    query: [u8; QUERY_CAP],
-    query_len: usize,
-    proposal_idx: usize,
-    theme_mode: ThemeMode,
-    language: LanguageTag,
+const fn to_ps2_layout(layout: KeyboardLayout) -> Ps2Layout {
+    match layout {
+        KeyboardLayout::UsQwerty => Ps2Layout::EnUs,
+        KeyboardLayout::DeQwertz => Ps2Layout::DeQwertz,
+    }
 }
 
-impl X86DesktopState {
-    fn new() -> Self {
-        let mut workspace = Workspace::new();
-        let note_id = workspace
-            .open_task(
-                TaskKind::Note,
-                "Welcome to Badger OS",
-                "Asus Eee PC 1015PX",
-                TaskStatus::Idle,
-                true,
-            )
-            .expect("open initial welcome note");
-        let seed_buf = TextBuffer::<512>::parse(
-            "# Badger OS (x86_64)\n\nNative 64-bit bare-metal desktop.\n- Press Alt+Space for Intent Search\n- Press Alt+T for Split View\n- Click EN/DE pill to toggle layout",
-        )
-        .unwrap_or_else(|_| TextBuffer::empty());
-        let editor = EditorSession::open(
-            seed_buf,
-            DocumentKind::Prose,
-            ClampedLens::new(ProseLens::new()),
-            NullDiagnostics::new(),
-        );
-        let calc = CalcSession::new(BudgetedEvaluator::new(
-            ParsedEvaluator::new(),
-            CALC_STEP_BUDGET,
-        ));
-        Self {
-            workspace,
-            note_id,
-            calc_id: None,
-            editor,
-            calc,
-            intents: Intents::new(),
-            nav_focus: NavFocus::Typing,
-            search_open: false,
-            query: [0; QUERY_CAP],
-            query_len: 0,
-            proposal_idx: 0,
-            theme_mode: ThemeMode::Light,
-            language: LanguageTag::EN_US,
+#[inline(never)]
+fn mount_x86_desktop() -> MountedDesktop<'static> {
+    let disk: &'static mut dyn StoreBlockDevice = X86_RAM_DISK.take();
+    let store = LiveLogStore::format(disk, 6).expect("format x86_64 desktop badger-store");
+    let store_ref: &'static RefCell<dyn ObjectStore> =
+        X86_LOG_STORE.take().insert(RefCell::new(store));
+    MountedDesktop::mount(store_ref, X86_STORAGE_SLOTS.take(), X86_HOST_SLOT.take())
+        .expect("mount x86_64 badger-desktop")
+}
+
+fn dispatch_input<D, C>(
+    gated: &mut GatedDesktop<'_, AcpiPowerMachine>,
+    input: InputEvent,
+    screen: ScreenSize,
+    ps2: &mut Ps2InputDevice<D, C>,
+    power: AcpiPowerMachine,
+) -> bool {
+    if let InputEvent::Key(stroke) = input {
+        let mods = stroke.modifiers();
+        if mods.ctrl() && mods.alt() {
+            match stroke.resolved_char() {
+                Some('p' | 'P') => power.execute_now(PowerTransition::PowerOff),
+                Some('r' | 'R') => power.execute_now(PowerTransition::Restart),
+                _ => {}
+            }
         }
     }
-
-    fn query_str(&self) -> &str {
-        core::str::from_utf8(&self.query[..self.query_len]).unwrap_or("")
-    }
-
-    fn push_query_char(&mut self, ch: char) {
-        let mut buf = [0u8; 4];
-        let encoded = ch.encode_utf8(&mut buf).as_bytes();
-        if self.query_len + encoded.len() <= QUERY_CAP {
-            self.query[self.query_len..self.query_len + encoded.len()].copy_from_slice(encoded);
-            self.query_len += encoded.len();
-            self.proposal_idx = 0;
+    let changed = gated.apply(input, screen);
+    if changed {
+        let desired = to_ps2_layout(gated.active_keyboard());
+        if ps2.layout() != desired {
+            ps2.set_layout(desired);
         }
     }
-
-    fn backspace_query(&mut self) {
-        while self.query_len > 0 {
-            self.query_len -= 1;
-            if (self.query[self.query_len] & 0xC0) != 0x80 {
-                break;
-            }
-        }
-        self.proposal_idx = 0;
-    }
-
-    fn open_or_focus_calc(&mut self) {
-        if let Some(id) = self.calc_id {
-            if self.workspace.focus_task(id).is_ok() {
-                self.nav_focus = NavFocus::Typing;
-                return;
-            }
-        }
-        if let Ok(id) = self.workspace.open_task(
-            TaskKind::Calculator,
-            "Calculator",
-            "Ready",
-            TaskStatus::Idle,
-            true,
-        ) {
-            self.calc_id = Some(id);
-            self.nav_focus = NavFocus::Typing;
-        }
-    }
-
-    fn handle_event<D, C>(
-        &mut self,
-        event: InputEvent,
-        fb_width: u32,
-        fb_height: u32,
-        ps2: &mut Ps2InputDevice<D, C>,
-        fadt: Option<FadtPowerDescriptor>,
-    ) -> bool {
-        if let InputEvent::Key(stroke) = event {
-            let mods = stroke.modifiers();
-            if mods.ctrl() && mods.alt() {
-                match stroke.resolved_char() {
-                    Some('p' | 'P') => PowerAction::ShutdownS5.execute(fadt),
-                    Some('r' | 'R') => PowerAction::Reboot.execute(fadt),
-                    _ => {}
-                }
-            }
-        }
-
-        let visibility = if self.search_open {
-            SearchVisibility::Open
-        } else {
-            SearchVisibility::Closed
-        };
-        let metrics = DesktopLayoutMetrics::compute(fb_width, fb_height, &self.workspace);
-        let controls = PointerControls::new(
-            DesktopKeyControls::new(visibility),
-            metrics,
-            self.search_open,
-        );
-
-        if let Some(cmd) = controls.command(self.nav_focus, event) {
-            if matches!(cmd, DesktopCommand::ConfirmSearch) {
-                match self.query_str().trim() {
-                    "poweroff" | "shutdown" | "herunterfahren" => {
-                        PowerAction::ShutdownS5.execute(fadt)
-                    }
-                    "reboot" | "restart" | "neustart" => PowerAction::Reboot.execute(fadt),
-                    _ => {}
-                }
-            }
-            return self.apply_command(cmd, ps2);
-        }
-
-        if let InputEvent::Key(stroke) = event {
-            if self.nav_focus == NavFocus::Typing && !self.search_open {
-                return self.forward_key_to_focused_app(stroke);
-            }
-        }
-        false
-    }
-
-    fn apply_command<D, C>(&mut self, cmd: DesktopCommand, ps2: &mut Ps2InputDevice<D, C>) -> bool {
-        match cmd {
-            DesktopCommand::OpenSearch => {
-                self.search_open = true;
-                self.nav_focus = NavFocus::NavSearch;
-                self.proposal_idx = 0;
-                true
-            }
-            DesktopCommand::TypeSearchChar(ch) => {
-                self.search_open = true;
-                self.push_query_char(ch);
-                true
-            }
-            DesktopCommand::BackspaceSearch => {
-                self.backspace_query();
-                true
-            }
-            DesktopCommand::StepProposal(dir) => {
-                match dir {
-                    VerticalDirection::Up => {
-                        self.proposal_idx = self.proposal_idx.saturating_sub(1);
-                    }
-                    VerticalDirection::Down => {
-                        self.proposal_idx = self.proposal_idx.saturating_add(1).min(5);
-                    }
-                }
-                true
-            }
-            DesktopCommand::ConfirmSearch => {
-                self.execute_selected_proposal();
-                self.search_open = false;
-                self.query_len = 0;
-                self.proposal_idx = 0;
-                self.nav_focus = NavFocus::Typing;
-                true
-            }
-            DesktopCommand::Dismiss => {
-                if self.search_open {
-                    self.search_open = false;
-                    self.query_len = 0;
-                    self.nav_focus = NavFocus::Typing;
-                } else {
-                    self.nav_focus = NavFocus::NavApp;
-                }
-                true
-            }
-            DesktopCommand::ToggleSplit => {
-                if self.calc_id.is_none() {
-                    self.open_or_focus_calc();
-                }
-                let _ = self.workspace.toggle_split();
-                true
-            }
-            DesktopCommand::ToggleSplitFocus => {
-                let _ = self.workspace.focus_next();
-                true
-            }
-            DesktopCommand::ToggleFullscreen => {
-                let _ = self.workspace.toggle_fullscreen();
-                true
-            }
-            DesktopCommand::CycleTheme => {
-                self.theme_mode = match self.theme_mode {
-                    ThemeMode::Light => ThemeMode::Dark,
-                    ThemeMode::Dark => ThemeMode::HighContrast,
-                    ThemeMode::HighContrast => ThemeMode::Light,
-                };
-                true
-            }
-            DesktopCommand::CycleLanguage => {
-                let next_layout = ps2.layout().toggled();
-                ps2.set_layout(next_layout);
-                self.language = match next_layout {
-                    Ps2Layout::EnUs => LanguageTag::EN_US,
-                    Ps2Layout::DeQwertz => LanguageTag::DE_DE,
-                };
-                self.intents.set_language(self.language);
-                self.editor.set_language(self.language);
-                true
-            }
-            DesktopCommand::FocusApp => {
-                self.nav_focus = NavFocus::Typing;
-                true
-            }
-            DesktopCommand::FocusTaskRail => {
-                self.nav_focus = NavFocus::NavTasks;
-                true
-            }
-            DesktopCommand::CloseFocusedTask => {
-                if let Some(focused) = self.workspace.focused_id() {
-                    if focused != self.note_id {
-                        let _ = self.workspace.close_task(focused);
-                        if self.calc_id == Some(focused) {
-                            self.calc_id = None;
-                        }
-                    }
-                }
-                true
-            }
-            DesktopCommand::JumpTaskIndex(idx) => {
-                let target = self.workspace.tasks().nth(idx).map(|entry| entry.id());
-                if let Some(id) = target {
-                    let _ = self.workspace.focus_task(id);
-                }
-                true
-            }
-            _ => false,
-        }
-    }
-
-    fn execute_selected_proposal(&mut self) {
-        let lookup =
-            InlineAnswerLookup::new(&self.intents, BudgetedCalcAnswer::new(CALC_STEP_BUDGET));
-        let proposals = lookup.resolve(self.query_str());
-        let picked = proposals
-            .iter()
-            .nth(self.proposal_idx)
-            .or_else(|| proposals.top());
-        let Some(proposal) = picked else {
-            return;
-        };
-        match proposal.action() {
-            ResolvedAction::InlineAnswer(_) => {
-                let query = self.query_str();
-                self.calc = CalcSession::seeded(
-                    query,
-                    BudgetedEvaluator::new(ParsedEvaluator::new(), CALC_STEP_BUDGET),
-                );
-                let _ = self.calc.commit();
-                self.open_or_focus_calc();
-            }
-            ResolvedAction::BuiltIn(IntentKind::CalculatorOpen) => {
-                self.open_or_focus_calc();
-            }
-            ResolvedAction::BuiltIn(IntentKind::NoteCreate) => {
-                let _ = self.workspace.focus_task(self.note_id);
-            }
-            _ => {}
-        }
-    }
-
-    fn forward_key_to_focused_app(&mut self, stroke: KeyStroke) -> bool {
-        let focused = self.workspace.focused_id();
-        if self.calc_id.is_some() && focused == self.calc_id {
-            return self.forward_key_to_calc(stroke);
-        }
-        self.forward_key_to_editor(stroke)
-    }
-
-    fn forward_key_to_calc(&mut self, stroke: KeyStroke) -> bool {
-        match stroke.code() {
-            KeyCode::Enter => {
-                let _ = self.calc.commit();
-                true
-            }
-            KeyCode::Backspace => self.calc.backspace(),
-            KeyCode::Escape => {
-                self.calc.clear();
-                true
-            }
-            _ => stroke.text().is_some_and(|ch| self.calc.push_char(ch)),
-        }
-    }
-
-    fn forward_key_to_editor(&mut self, stroke: KeyStroke) -> bool {
-        let text_key = match stroke.code() {
-            KeyCode::Backspace => Some(TextKey::Backspace),
-            KeyCode::Delete => Some(TextKey::Delete),
-            KeyCode::Enter => Some(TextKey::Enter),
-            KeyCode::Escape => Some(TextKey::Escape),
-            KeyCode::Home => Some(TextKey::Home),
-            KeyCode::End => Some(TextKey::End),
-            KeyCode::ArrowUp => Some(TextKey::Up),
-            KeyCode::ArrowDown => Some(TextKey::Down),
-            KeyCode::ArrowLeft => Some(TextKey::Left),
-            KeyCode::ArrowRight => Some(TextKey::Right),
-            KeyCode::Char(_) => stroke.text().map(TextKey::Char),
-            _ => None,
-        };
-        let Some(key) = text_key else {
-            return false;
-        };
-        let mode = self.editor.mode();
-        if let Some(action) = DualModeKeymap::new().translate(mode, key) {
-            let _ = self.editor.apply(action);
-            true
-        } else {
-            false
-        }
-    }
-
-    fn render(&mut self, fb: &mut dyn Framebuffer, clock_label: &str, layout_label: &'static str) {
-        let calc_tree = self.calc.ui_tree();
-        let hud = self.editor.hud();
-        let note_tree = ModeHudUi::new(TextViewportUi::new(&self.editor, 16), hud).ui_tree();
-
-        let lookup =
-            InlineAnswerLookup::new(&self.intents, BudgetedCalcAnswer::new(CALC_STEP_BUDGET));
-        let proposals = if self.search_open {
-            lookup.resolve(self.query_str())
-        } else {
-            badger_intent::ProposalList::empty()
-        };
-        let visibility = if self.search_open {
-            SearchVisibility::Open
-        } else {
-            SearchVisibility::Closed
-        };
-        let overlay =
-            IntentOverlay::new(proposals, self.query_str(), visibility, self.proposal_idx);
-        let strings = DesktopStrings::for_language(self.language);
-        let chrome = Chrome::basic(
-            self.nav_focus,
-            StatusTelemetry::new(clock_label, layout_label, false, 100),
-        )
-        .with_strings(strings);
-
-        let mut scene = DesktopScene::new(
-            &self.workspace,
-            overlay,
-            chrome,
-            DesktopTheme::for_mode(self.theme_mode),
-            None,
-        )
-        .with_ui(UiFrame::from_outcome(self.note_id, &note_tree));
-
-        if let Some(calc_id) = self.calc_id {
-            scene = scene.with_secondary_ui(UiFrame::from_outcome(calc_id, &calc_tree));
-        }
-
-        let mut tracked = DirtyTrackedFramebuffer::new(fb);
-        let compositor = DesktopCompositor::new();
-        let _ = compositor.render(&scene, &mut tracked);
-    }
+    changed
 }
 
 /// Runs the live interactive desktop loop over `fb_info` + `pixels` using PS/2 keyboard &
-/// Elantech touchpad input, live CMOS RTC wall-clock updates, and ACPI `FACP` power controls.
+/// Elantech touchpad input, live CMOS RTC wall-clock updates, APIC 100 Hz timer ticks, and ACPI
+/// `FACP` power controls over the unified hardware-blind `badger-desktop` engine.
 pub fn run_interactive_desktop(
     fb_info: UefiFramebuffer,
     pixels: &mut [u32],
@@ -614,12 +319,30 @@ pub fn run_interactive_desktop(
     );
     let _ = ps2.initialize();
 
-    let mut state = X86DesktopState::new();
+    let power = AcpiPowerMachine::new(fadt);
+    let mounted = mount_x86_desktop();
+    let mut gated = GatedDesktop::bootstrap_welcome(
+        mounted,
+        power,
+        ProvisionedAuthority::new(X86_AUTHORITY_SEED).into_authority(),
+        DesktopAccount::mario(),
+        b"password",
+        "Welcome to Badger OS",
+        "Asus Eee PC 1015PX",
+        WELCOME_NOTE_BODY,
+    );
+    let screen = ScreenSize::new(fb_info.width(), fb_info.height());
     let mut rtc_clock = LiveRtcClock::new();
     let (cx, cy) = ps2.cursor();
     let mut cursor = CursorOverlay::new(cx, cy);
 
-    state.render(fb, rtc_clock.as_str(), ps2.layout().label());
+    {
+        let mut tracked = DirtyTrackedFramebuffer::new(&mut *fb);
+        let _ = gated.render_into(
+            &mut tracked,
+            StatusTelemetry::new(rtc_clock.as_str(), ps2.layout().label(), false, 100),
+        );
+    }
     cursor.paint_at(fb, cx, cy);
 
     loop {
@@ -636,13 +359,7 @@ pub fn run_interactive_desktop(
             if let Some(ev) = ps2.feed_packet(packet) {
                 match ev {
                     Ps2Event::Input(input) => {
-                        if state.handle_event(
-                            input,
-                            fb_info.width(),
-                            fb_info.height(),
-                            &mut ps2,
-                            fadt,
-                        ) {
+                        if dispatch_input(&mut gated, input, screen, &mut ps2, power) {
                             frame_dirty = true;
                         }
                         cursor_moved = true;
@@ -658,8 +375,7 @@ pub fn run_interactive_desktop(
         while let Ok(Some(ev)) = ps2.poll_next() {
             match ev {
                 Ps2Event::Input(input) => {
-                    if state.handle_event(input, fb_info.width(), fb_info.height(), &mut ps2, fadt)
-                    {
+                    if dispatch_input(&mut gated, input, screen, &mut ps2, power) {
                         frame_dirty = true;
                     }
                     cursor_moved = true;
@@ -670,15 +386,26 @@ pub fn run_interactive_desktop(
             }
         }
 
-        // 3. Refresh CMOS RTC wall-clock once per second; repaint only when `HH:MM` changes.
-        if rtc_clock.poll_if_due(trap::timer_ticks()) {
+        // 3. Drive real monotonic clock ticks (AutoSave + rail peek) and CMOS RTC wall clock.
+        let ticks = trap::timer_ticks();
+        let now_ms = ticks.saturating_mul(MS_PER_APIC_TICK);
+        if gated.observe_tick(now_ms) {
+            frame_dirty = true;
+        }
+        if rtc_clock.poll_if_due(ticks) {
             frame_dirty = true;
         }
 
         let (nx, ny) = ps2.cursor();
         if frame_dirty {
             cursor.restore(fb);
-            state.render(fb, rtc_clock.as_str(), ps2.layout().label());
+            {
+                let mut tracked = DirtyTrackedFramebuffer::new(&mut *fb);
+                let _ = gated.render_into(
+                    &mut tracked,
+                    StatusTelemetry::new(rtc_clock.as_str(), ps2.layout().label(), false, 100),
+                );
+            }
             cursor.paint_at(fb, nx, ny);
         } else if cursor_moved {
             cursor.paint_at(fb, nx, ny);

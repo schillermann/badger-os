@@ -30,6 +30,7 @@ members = [
     "kernel/adapters/x86_64",
     "kernel/adapters/x86_64-hal",
     "services/compositor",
+    "services/desktop",
     "services/intent",
     "services/loader",
     "services/privacy",
@@ -56,6 +57,7 @@ default-members = [
     "kernel/adapters/riscv64-hal",
     "kernel/adapters/x86_64-hal",
     "services/compositor",
+    "services/desktop",
     "services/intent",
     "services/loader",
     "services/privacy",
@@ -70,6 +72,9 @@ resolver = "2"
 opt-level = 1
 
 [profile.dev.package.badger-compositor]
+opt-level = 2
+
+[profile.dev.package.badger-desktop]
 opt-level = 2
 
 [profile.dev.package.badger-storage]

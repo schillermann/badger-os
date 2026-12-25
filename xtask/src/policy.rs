@@ -507,6 +507,7 @@ const SAFE_NO_STD_CRATES: &[&str] = &[
     "services/storage",
     "services/privacy",
     "services/compositor",
+    "services/desktop",
     "services/intent",
     "services/workspace",
     "services/loader",
@@ -570,8 +571,9 @@ impl BuildRule for DeviceProfileIsolationRule {
         let input = OptionalDependencyRule::new(pass, "badger-virtio-input");
         let gpu = OptionalDependencyRule::new(pass, "badger-virtio-gpu");
         let comp = OptionalDependencyRule::new(pass, "badger-compositor");
+        let desktop = OptionalDependencyRule::new(pass, "badger-desktop");
         let shell = OptionalDependencyRule::new(pass, "badger-shell");
-        RuleSet::new(&[&input, &gpu, &comp, &shell]).audit(snapshot)
+        RuleSet::new(&[&input, &gpu, &comp, &desktop, &shell]).audit(snapshot)
     }
 }
 
@@ -600,9 +602,10 @@ impl Task for WorkspacePolicyAudit<'_> {
         let pass = PassRule::new();
         let opt_shell = OptionalDependencyRule::new(pass, "badger-shell");
         let opt_comp = OptionalDependencyRule::new(pass, "badger-compositor");
+        let opt_desktop = OptionalDependencyRule::new(pass, "badger-desktop");
         CratePolicyAudit::new(
             FsCrateSource::new(&x86_64_dir, "kernel/adapters/x86_64"),
-            RuleSet::new(&[&opt_comp, &opt_shell]),
+            RuleSet::new(&[&opt_comp, &opt_desktop, &opt_shell]),
         )
         .perform()?;
 

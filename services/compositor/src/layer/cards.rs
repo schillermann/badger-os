@@ -115,29 +115,30 @@ enum CardFocus {
 }
 
 impl CardFocus {
-    const fn from_nav(nav: NavFocus) -> Self {
+    const fn from_nav(nav: NavFocus, search_open: bool) -> Self {
+        if search_open {
+            return Self::Unfocused;
+        }
         match nav {
-            NavFocus::NavApp => Self::Focused,
-            NavFocus::Typing
-            | NavFocus::NavStatus
-            | NavFocus::NavSearch
-            | NavFocus::NavTasks
-            | NavFocus::NavHeader => Self::Unfocused,
+            NavFocus::Typing => Self::Focused,
+            NavFocus::NavStatus | NavFocus::NavTasks | NavFocus::NavHeader => Self::Unfocused,
         }
     }
 
-    const fn for_split_slot(nav: NavFocus, active: SplitSlot, slot: SplitSlot) -> Self {
+    const fn for_split_slot(
+        nav: NavFocus,
+        search_open: bool,
+        active: SplitSlot,
+        slot: SplitSlot,
+    ) -> Self {
+        if search_open {
+            return Self::Unfocused;
+        }
         match (nav, active, slot) {
-            (
-                NavFocus::NavApp | NavFocus::Typing | NavFocus::NavHeader,
-                SplitSlot::Left,
-                SplitSlot::Left,
-            )
-            | (
-                NavFocus::NavApp | NavFocus::Typing | NavFocus::NavHeader,
-                SplitSlot::Right,
-                SplitSlot::Right,
-            ) => Self::Focused,
+            (NavFocus::Typing | NavFocus::NavHeader, SplitSlot::Left, SplitSlot::Left)
+            | (NavFocus::Typing | NavFocus::NavHeader, SplitSlot::Right, SplitSlot::Right) => {
+                Self::Focused
+            }
             _ => Self::Unfocused,
         }
     }
@@ -352,14 +353,20 @@ impl<L: RenderLayer> RenderLayer for WorkspaceCardsLayer<L> {
         let ws = scene.workspace();
         let theme = scene.theme();
         let nav = scene.chrome().nav_focus();
+        let search_open = scene.is_search_active();
 
         let stage = metrics.stage();
         match ws.layout() {
             WorkspaceLayout::Empty => {}
             WorkspaceLayout::SingleFocus(id) | WorkspaceLayout::Fullscreen(id) => {
                 if let Some(task) = ws.task(id) {
-                    TaskCard::new(stage.primary_card(), task, theme, CardFocus::from_nav(nav))
-                        .draw(fb);
+                    TaskCard::new(
+                        stage.primary_card(),
+                        task,
+                        theme,
+                        CardFocus::from_nav(nav, search_open),
+                    )
+                    .draw(fb);
                 }
             }
             WorkspaceLayout::Split {
@@ -372,7 +379,7 @@ impl<L: RenderLayer> RenderLayer for WorkspaceCardsLayer<L> {
                         stage.primary_card(),
                         left_task,
                         theme,
-                        CardFocus::for_split_slot(nav, active, SplitSlot::Left),
+                        CardFocus::for_split_slot(nav, search_open, active, SplitSlot::Left),
                     )
                     .draw(fb);
                 }
@@ -383,7 +390,7 @@ impl<L: RenderLayer> RenderLayer for WorkspaceCardsLayer<L> {
                         right_rect,
                         right_task,
                         theme,
-                        CardFocus::for_split_slot(nav, active, SplitSlot::Right),
+                        CardFocus::for_split_slot(nav, search_open, active, SplitSlot::Right),
                     )
                     .draw(fb);
                 }

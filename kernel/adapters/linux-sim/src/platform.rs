@@ -3770,7 +3770,7 @@ mod tests {
         let single_scene = DesktopScene::new(
             &ws,
             IntentOverlay::new(proposals, "build", SearchVisibility::Open, 0),
-            Chrome::basic(NavFocus::NavSearch, pill),
+            Chrome::basic(NavFocus::Typing, pill),
             DesktopTheme::for_mode(ThemeMode::Light),
             None,
         );
@@ -3791,7 +3791,7 @@ mod tests {
         let split_scene = DesktopScene::new(
             &ws,
             IntentOverlay::closed(proposals),
-            Chrome::basic(NavFocus::NavApp, pill),
+            Chrome::basic(NavFocus::Typing, pill),
             DesktopTheme::for_mode(ThemeMode::Light),
             None,
         );
@@ -3814,7 +3814,7 @@ mod tests {
         let full_scene = DesktopScene::new(
             &ws,
             IntentOverlay::closed(proposals),
-            Chrome::basic(NavFocus::NavApp, pill),
+            Chrome::basic(NavFocus::Typing, pill),
             DesktopTheme::for_mode(ThemeMode::Dark),
             None,
         );
@@ -3910,7 +3910,7 @@ mod tests {
             &ws,
             IntentOverlay::closed(ProposalList::empty()),
             Chrome::basic(
-                NavFocus::NavApp,
+                NavFocus::Typing,
                 StatusTelemetry::new("09:30", "WED 09 DEC", true, 80),
             ),
             DesktopTheme::calm_light(),
@@ -4606,7 +4606,7 @@ mod tests {
             &workspace,
             IntentOverlay::new(proposals, "neue tabelle", SearchVisibility::Open, 0),
             Chrome::basic(
-                NavFocus::NavSearch,
+                NavFocus::Typing,
                 StatusTelemetry::new("10:15", "UEFI GOP", true, 92),
             ),
             DesktopTheme::for_mode(ThemeMode::Light),
@@ -4887,7 +4887,7 @@ mod tests {
             &workspace,
             IntentOverlay::new(proposals, "neue tabelle", SearchVisibility::Open, 0),
             Chrome::basic(
-                NavFocus::NavApp,
+                NavFocus::Typing,
                 StatusTelemetry::new("10:30", "UEFI PE32+", false, 100),
             ),
             DesktopTheme::for_mode(ThemeMode::Light),
@@ -5262,7 +5262,7 @@ mod tests {
             &ws,
             IntentOverlay::closed(ProposalList::empty()),
             Chrome::basic(
-                NavFocus::NavApp,
+                NavFocus::Typing,
                 StatusTelemetry::new("12:00", "1015PX", false, 100),
             ),
             DesktopTheme::for_mode(ThemeMode::Light),
@@ -5783,5 +5783,62 @@ mod tests {
         assert!(!ciphertext[..ct_len]
             .windows(b"Badger OS 1015PX ok!".len())
             .any(|w| w == b"Badger OS 1015PX ok!"));
+    }
+
+    #[test]
+    fn eeepc_1015px_ps2_alt_space_intent_typing_over_shared_badger_desktop() {
+        use core::cell::RefCell;
+
+        use badger_compositor::{NavFocus, SearchVisibility, ThemeMode};
+        use badger_core::FakeMachinePower;
+        use badger_desktop::{
+            DesktopAccount, DesktopHostSlot, DesktopStorageSlots, GatedDesktop, MountedDesktop,
+            ProvisionedAuthority, ScreenSize,
+        };
+        use badger_ps2::Ps2Keyboard;
+        use badger_storage::ObjectStore;
+        use badger_store::{BlockDevice as StoreBlockDevice, FakeRamDisk, LogStore};
+
+        let mut disk = FakeRamDisk::<64>::new();
+        let dyn_disk: &mut dyn StoreBlockDevice = &mut disk;
+        let store = RefCell::new(
+            LogStore::<&mut dyn StoreBlockDevice, 64, 32, 4, 8>::format(dyn_disk, 6).unwrap(),
+        );
+        let dyn_store: &RefCell<dyn ObjectStore + '_> = &store;
+        let mut storage = DesktopStorageSlots::new();
+        let mut host_slot = DesktopHostSlot::new();
+        let mounted = MountedDesktop::mount(dyn_store, &mut storage, &mut host_slot).unwrap();
+
+        let mut gated = GatedDesktop::bootstrap_welcome(
+            mounted,
+            FakeMachinePower::new(),
+            ProvisionedAuthority::new(0x1015_00FF).into_authority(),
+            DesktopAccount::mario(),
+            b"password",
+            "Welcome to Badger OS",
+            "Asus Eee PC 1015PX",
+            "Hello",
+        );
+
+        let screen = ScreenSize::new(1024, 600);
+        let mut ps2 = Ps2Keyboard::new();
+
+        // Feed real AT Set-1 scancodes: Left Alt down (0x38), Space down (0x39), Space up (0xB9),
+        // Left Alt up (0xB8), then 'h' down (0x23), 'h' up (0xA3).
+        for scancode in [0x38u8, 0x39, 0xB9, 0xB8, 0x23, 0xA3] {
+            if let Some(ev) = ps2.feed_scancode(scancode) {
+                assert!(gated.apply(ev, screen));
+            }
+        }
+
+        let desktop = gated.active_desktop().expect("active desktop");
+        assert_eq!(desktop.search_visibility(), SearchVisibility::Open);
+        assert_eq!(desktop.nav_focus(), NavFocus::Typing);
+        assert_eq!(desktop.search_query(), "h");
+        assert_eq!(
+            desktop.visual().theme(),
+            ThemeMode::Light,
+            "typing 'h' in Intent Search must type 'h' and never toggle theme"
+        );
     }
 }

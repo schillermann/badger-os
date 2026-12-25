@@ -629,11 +629,7 @@ fn render_compositor_rgba(
     let pixel_count = size.pixel_count();
     let mut argb = vec![0u32; pixel_count];
     if let Ok(mut fb) = SliceFramebuffer::new(&mut argb, size.width(), size.height()) {
-        let nav = if shell.is_intent_open() {
-            NavFocus::NavSearch
-        } else {
-            NavFocus::NavApp
-        };
+        let nav = NavFocus::Typing;
         let visibility = if shell.is_intent_open() {
             SearchVisibility::Open
         } else {
