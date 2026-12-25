@@ -2,6 +2,8 @@
 //! shared [`AccountNameBuffer`], zeroizing [`PassphraseBuffer`], and cohesive [`AccountVault`]
 //! persistence boundary (`#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap).
 
+use core::fmt;
+
 use badger_abi::{CapSlot, ChannelHandle};
 use badger_privacy::{
     AuthFault, OperatorConsole, PassphraseDigest, PersistedUserRecord, UserId, UserSession,
@@ -10,7 +12,7 @@ use badger_storage::{
     CryptoFault, DeviceRoot, PersistentRealmVault, QuotaLimit, RealmId, RealmKey, RootId,
     StorageFault,
 };
-use badger_store::HASH_LEN;
+use badger_store::{Sha256, HASH_LEN};
 
 /// Validated non-user `badger-store` metadata root storing the salted multi-user account registry
 /// (bit 63 = 0; never holds plaintext passwords or user files).
@@ -35,9 +37,81 @@ pub const REALM_KDF_ROUNDS: u32 = 1024;
 /// Default volatile-RAM Device Owner account name provisioned strictly in Live-Demo sessions.
 pub const LIVE_DEMO_OWNER_NAME: &str = "Demo";
 
-/// Default volatile-RAM password provisioned strictly in Live-Demo sessions so users can explore
-/// the real Lockscreen (`RealmGate`) and Operator Console (`Alt+O`) without getting locked out.
-pub const LIVE_DEMO_PASSPHRASE: &str = "demo";
+/// Opaque volatile-RAM session secret derived exclusively for passwordless Live-Demo sessions so
+/// `AccountVault`, `EncryptedRealmVault`, and `OperatorConsole` keep one uniform cryptographic
+/// contract with zero hardcoded user passwords (`G1`, `G5`, `R14`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct EphemeralDemoSecret {
+    bytes: [u8; HASH_LEN],
+}
+
+impl EphemeralDemoSecret {
+    /// Code-free primary constructor wrapping raw digest bytes.
+    #[must_use]
+    const fn from_bytes(bytes: [u8; HASH_LEN]) -> Self {
+        Self { bytes }
+    }
+
+    /// Secondary constructor deriving an opaque volatile-RAM secret from `console_id`.
+    #[must_use]
+    pub fn derive(console_id: u64) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(b"badger-live-demo-ephemeral-v1");
+        hasher.update(&console_id.to_le_bytes());
+        Self::from_bytes(*hasher.finalize().as_bytes())
+    }
+
+    /// Opaque secret bytes passed strictly to internal `SessionAuth` / `RealmKey` boundaries.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl fmt::Debug for EphemeralDemoSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("EphemeralDemoSecret([REDACTED])")
+    }
+}
+
+/// Cohesive immutable bundle produced by [`AccountVault::provision_live_demo`] pairing the
+/// volatile account directory, unlocked authority, initial linear [`UserSession`], and opaque
+/// [`EphemeralDemoSecret`] (strictly 4 cohesive fields, zero loose 4-tuples, `R14`).
+pub struct LiveDemoProvision {
+    accounts: AccountRegistry,
+    authority: crate::DesktopAuthority,
+    session: UserSession,
+    secret: EphemeralDemoSecret,
+}
+
+impl LiveDemoProvision {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(
+        accounts: AccountRegistry,
+        authority: crate::DesktopAuthority,
+        session: UserSession,
+        secret: EphemeralDemoSecret,
+    ) -> Self {
+        Self {
+            accounts,
+            authority,
+            session,
+            secret,
+        }
+    }
+
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        AccountRegistry,
+        crate::DesktopAuthority,
+        UserSession,
+        EphemeralDemoSecret,
+    ) {
+        (self.accounts, self.authority, self.session, self.secret)
+    }
+}
 
 /// Fixed 8-byte wire magic identifying a serialized [`AccountRegistry`] (`v1`).
 const ACCOUNTS_MAGIC: [u8; 8] = *b"BDGRACC1";
@@ -743,22 +817,24 @@ impl<'a> AccountVault<'a> {
         )
     }
 
-    /// Provisions a volatile RAM Live-Demo vault with the default [`LIVE_DEMO_OWNER_NAME`] /
-    /// [`LIVE_DEMO_PASSPHRASE`] account and an unlocked [`crate::DesktopAuthority`] without hard
-    /// lockout, so users can log out to inspect `RealmGate` and unlock the Operator Console
-    /// (`Alt+O`) freely without ever needing to reboot.
+    /// Provisions a volatile RAM Live-Demo vault with the ephemeral passwordless
+    /// [`LIVE_DEMO_OWNER_NAME`] account backed by a derived [`EphemeralDemoSecret`] (zero hardcoded
+    /// user passwords) and no hard console lockout so testers can freely explore `RealmGate`,
+    /// `Alt+O` user creation, and multi-user switching without ever needing to reboot.
     pub fn provision_live_demo(
         &mut self,
         console_id: u64,
-    ) -> Result<(AccountRegistry, crate::DesktopAuthority, UserSession), StorageFault> {
+    ) -> Result<LiveDemoProvision, StorageFault> {
         let demo_name = AccountName::parse(LIVE_DEMO_OWNER_NAME)
             .map_err(|_| StorageFault::UnauthorizedOwner)?;
-        self.provision_with_authority(
+        let secret = EphemeralDemoSecret::derive(console_id);
+        let (accounts, authority, session) = self.provision_with_authority(
             console_id,
             demo_name,
-            LIVE_DEMO_PASSPHRASE.as_bytes(),
+            secret.as_bytes(),
             crate::DesktopAuthority::unlimited_from_operator_console,
-        )
+        )?;
+        Ok(LiveDemoProvision::new(accounts, authority, session, secret))
     }
 
     /// Restores persisted user accounts, registers all locked encrypted realms into the vault,

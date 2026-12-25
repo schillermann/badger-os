@@ -179,6 +179,41 @@ impl GateChrome {
         Self::new(GateFocus::Passphrase, GatePowerMenuState::Closed)
     }
 
+    /// Returns a copy focusing the primary interactive control for `auth` (`Passphrase` when a
+    /// password is required, or `SignIn` when resuming a passwordless ephemeral session).
+    #[must_use]
+    pub const fn focus_primary_for(self, auth: GateAuthInput) -> Self {
+        let target = match auth {
+            GateAuthInput::Passphrase { .. } => GateFocus::Passphrase,
+            GateAuthInput::EphemeralResume => GateFocus::SignIn,
+        };
+        Self::new(target, GatePowerMenuState::Closed)
+    }
+
+    /// Returns a copy advancing focus cyclically for `auth`, skipping the nonexistent password
+    /// box when [`GateAuthInput::EphemeralResume`] is active.
+    #[must_use]
+    pub const fn advance_focus_for(self, auth: GateAuthInput) -> Self {
+        match auth {
+            GateAuthInput::Passphrase { .. } => self.next_focus(),
+            GateAuthInput::EphemeralResume => self.toggle_region_for(auth),
+        }
+    }
+
+    /// Returns a copy toggling between the card's primary control for `auth` and the top-left
+    /// `⏻ POWER` corner trigger (`PowerTrigger`).
+    #[must_use]
+    pub const fn toggle_region_for(self, auth: GateAuthInput) -> Self {
+        let next = match self.focus {
+            GateFocus::PowerTrigger => match auth {
+                GateAuthInput::Passphrase { .. } => GateFocus::Passphrase,
+                GateAuthInput::EphemeralResume => GateFocus::SignIn,
+            },
+            GateFocus::Passphrase | GateFocus::SignIn => GateFocus::PowerTrigger,
+        };
+        Self::new(next, GatePowerMenuState::Closed)
+    }
+
     /// Returns a copy focusing the corner trigger with the Power menu opened.
     #[must_use]
     pub const fn open_power_menu(self) -> Self {
@@ -443,40 +478,40 @@ impl<'a> GateUserHeader<'a> {
     }
 }
 
-/// Immutable Sign-In status feedback pairing semantic [`RealmGateStatus`] with an optional
-/// caller-supplied override hint (e.g. a Live-Demo password reminder) without hardcoding demo
-/// credentials inside the compositor (`G4`, `R14`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct GateFeedback<'a> {
-    status: RealmGateStatus,
-    hint: Option<&'a str>,
+/// Authentication input model rendered inside the Sign-In card (`R14`, `G5`).
+///
+/// Separates genuine passphrase authentication from an ephemeral passwordless session resume so
+/// the UI never renders a fake password box or prints a secret next to the prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GateAuthInput {
+    /// Masked passphrase entry carrying only the entered character count (never raw bytes).
+    Passphrase {
+        /// Number of entered passphrase characters rendered as masked bullets.
+        masked_len: usize,
+    },
+    /// Ephemeral passwordless session (e.g. volatile RAM Live-Demo) resumed in one action.
+    EphemeralResume,
 }
 
-impl<'a> GateFeedback<'a> {
-    const fn new(status: RealmGateStatus, hint: Option<&'a str>) -> Self {
-        Self { status, hint }
-    }
-
-    const fn status(self) -> RealmGateStatus {
-        self.status
-    }
-
-    const fn text(self) -> &'a str {
-        match self.hint {
-            Some(hint) => hint,
-            None => self.status.label(),
+impl GateAuthInput {
+    /// Number of entered password characters (`0` for ephemeral passwordless sessions).
+    #[must_use]
+    pub const fn masked_len(self) -> usize {
+        match self {
+            Self::Passphrase { masked_len } => masked_len,
+            Self::EphemeralResume => 0,
         }
     }
 }
 
 /// Immutable per-frame snapshot of the Sign-In / Realm Gate (strictly 5 cohesive fields).
 ///
-/// Raw password bytes never enter this scene; only `masked_len` is exposed for bullet rendering.
+/// Raw password bytes never enter this scene; only [`GateAuthInput`] is exposed for rendering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RealmGateScene<'a> {
     user: GateUserHeader<'a>,
-    masked_len: usize,
-    feedback: GateFeedback<'a>,
+    auth_input: GateAuthInput,
+    status: RealmGateStatus,
     chrome: GateChrome,
     theme: DesktopTheme,
 }
@@ -493,8 +528,25 @@ impl<'a> RealmGateScene<'a> {
     ) -> Self {
         Self {
             user: GateUserHeader::single(user_label),
-            masked_len,
-            feedback: GateFeedback::new(status, None),
+            auth_input: GateAuthInput::Passphrase { masked_len },
+            status,
+            chrome,
+            theme,
+        }
+    }
+
+    /// Secondary constructor for an ephemeral passwordless session (e.g. volatile RAM Live-Demo)
+    /// resumed with a single primary action instead of a password prompt.
+    #[must_use]
+    pub const fn ephemeral_resume(
+        user_label: &'a str,
+        chrome: GateChrome,
+        theme: DesktopTheme,
+    ) -> Self {
+        Self {
+            user: GateUserHeader::single(user_label),
+            auth_input: GateAuthInput::EphemeralResume,
+            status: RealmGateStatus::Ready,
             chrome,
             theme,
         }
@@ -524,14 +576,6 @@ impl<'a> RealmGateScene<'a> {
         self
     }
 
-    /// Returns a copy overriding the rendered status line text while preserving semantic
-    /// [`RealmGateStatus`] coloring and error semantics.
-    #[must_use]
-    pub const fn with_status_hint(mut self, hint: &'a str) -> Self {
-        self.feedback = GateFeedback::new(self.feedback.status(), Some(hint));
-        self
-    }
-
     /// Display label of the target user account (e.g. `"MARIO"`).
     #[must_use]
     pub const fn user_label(&self) -> &'a str {
@@ -544,22 +588,22 @@ impl<'a> RealmGateScene<'a> {
         self.user
     }
 
+    /// Active authentication input mode (`Passphrase` vs. `EphemeralResume`).
+    #[must_use]
+    pub const fn auth_input(&self) -> GateAuthInput {
+        self.auth_input
+    }
+
     /// Number of entered password characters rendered as masked bullets.
     #[must_use]
     pub const fn masked_len(&self) -> usize {
-        self.masked_len
+        self.auth_input.masked_len()
     }
 
     /// Current authentication feedback status.
     #[must_use]
     pub const fn status(&self) -> RealmGateStatus {
-        self.feedback.status()
-    }
-
-    /// Human-readable status text rendered below the Sign-In button.
-    #[must_use]
-    pub const fn status_text(&self) -> &'a str {
-        self.feedback.text()
+        self.status
     }
 
     /// Sign-In chrome state (keyboard focus and corner Power menu popover).
@@ -740,6 +784,18 @@ impl<C: GateControls> GateControls for GateTriggerControls<C> {
                 && matches!(focus, GateFocus::SignIn | GateFocus::PowerTrigger)
             {
                 return Some(RealmGateCommand::FocusPassphrase);
+            }
+            if focus == GateFocus::SignIn {
+                if stroke.is_plain_code(KeyCode::ArrowUp)
+                    || stroke.is_plain_code(KeyCode::ArrowLeft)
+                {
+                    return Some(RealmGateCommand::PrevUser);
+                }
+                if stroke.is_plain_code(KeyCode::ArrowDown)
+                    || stroke.is_plain_code(KeyCode::ArrowRight)
+                {
+                    return Some(RealmGateCommand::NextUser);
+                }
             }
         }
         self.origin.command(focus, event)

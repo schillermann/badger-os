@@ -17,10 +17,10 @@ pub use controls::{
     ShortcutPopupControls, SplitFocusControls, StatusPillControls, TaskRailControls,
 };
 pub use gate::{
-    AbsentGateControls, GateChrome, GateControls, GateFocus, GateGeometry, GateKeyControls,
-    GatePassphraseControls, GatePointerControls, GatePowerMenuControls, GatePowerMenuState,
-    GatePowerOption, GateRegionControls, GateTriggerControls, GateUserHeader, RealmGateCommand,
-    RealmGateScene, RealmGateStatus,
+    AbsentGateControls, GateAuthInput, GateChrome, GateControls, GateFocus, GateGeometry,
+    GateKeyControls, GatePassphraseControls, GatePointerControls, GatePowerMenuControls,
+    GatePowerMenuState, GatePowerOption, GateRegionControls, GateTriggerControls, GateUserHeader,
+    RealmGateCommand, RealmGateScene, RealmGateStatus,
 };
 pub use metrics::{
     DesktopLayoutMetrics, HeaderLayout, HeaderSlot, HitRegion, LeftFlushedSearchTopBar,

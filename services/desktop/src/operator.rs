@@ -30,6 +30,7 @@ const ACTION_SELECT_USER_BASE: u16 = 100;
 /// [`badger_storage::PersistentRealmVault`] stay strictly inside the trusted desktop boundary.
 pub(crate) enum OperatorRequest {
     Unlock(PassphraseBuffer),
+    UnlockDemo,
     Lock,
     CreateUser {
         name: AccountName,
@@ -199,12 +200,22 @@ impl OperatorUserRow {
     }
 }
 
+/// Explicit Trusted-Path unlock policy for the Operator Console card (`R14`, zero boolean traps).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum OperatorAuthMode {
+    /// Persistent installation: requires the Device Owner's real passphrase.
+    #[default]
+    OwnerPassphrase,
+    /// Volatile RAM Live-Demo: unlocks via single Trusted-Path confirmation (zero fake password).
+    EphemeralLiveDemo,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct OperatorUserList {
     rows: [Option<OperatorUserRow>; MAX_DESKTOP_ACCOUNTS],
     len: usize,
     active_user: Option<UserId>,
-    live_demo: bool,
+    auth_mode: OperatorAuthMode,
 }
 
 impl OperatorUserList {
@@ -213,14 +224,14 @@ impl OperatorUserList {
             rows: [None; MAX_DESKTOP_ACCOUNTS],
             len: 0,
             active_user: None,
-            live_demo: false,
+            auth_mode: OperatorAuthMode::OwnerPassphrase,
         }
     }
 
     pub(crate) fn from_registry(
         registry: &AccountRegistry,
         active_user: Option<UserId>,
-        live_demo: bool,
+        auth_mode: OperatorAuthMode,
     ) -> Self {
         let mut rows = [None; MAX_DESKTOP_ACCOUNTS];
         let mut len = 0usize;
@@ -238,7 +249,7 @@ impl OperatorUserList {
             rows,
             len,
             active_user,
-            live_demo,
+            auth_mode,
         }
     }
 
@@ -246,8 +257,8 @@ impl OperatorUserList {
         self.len
     }
 
-    const fn is_live_demo(&self) -> bool {
-        self.live_demo
+    const fn auth_mode(&self) -> OperatorAuthMode {
+        self.auth_mode
     }
 
     fn get(&self, idx: usize) -> Option<OperatorUserRow> {
@@ -281,6 +292,14 @@ struct LockedCopy {
     prompt: &'static str,
     unlock: &'static str,
     clear: &'static str,
+    status: &'static str,
+}
+
+#[derive(Clone, Copy)]
+struct DemoLockedCopy {
+    heading: &'static str,
+    prompt: &'static str,
+    open: &'static str,
     status: &'static str,
 }
 
@@ -383,12 +402,21 @@ impl OperatorLocale {
             .resolve(language)
     }
 
-    fn live_demo_prompt(language: LanguageTag) -> &'static str {
-        DefaultLocalized::new(
-            LanguageEntry::new(LanguageTag::DE, "LIVE-DEMO OWNER-PASSWORT (demo):"),
-            "LIVE-DEMO OWNER PASSWORD (demo):",
-        )
-        .resolve(language)
+    fn live_demo_locked(language: LanguageTag) -> DemoLockedCopy {
+        const EN_DEMO: DemoLockedCopy = DemoLockedCopy {
+            heading: "OPERATOR CONSOLE (LIVE-DEMO)",
+            prompt: "VOLATILE RAM SESSION - NO OWNER PASSWORD REQUIRED.",
+            open: "OPEN OPERATOR CONSOLE",
+            status: "[ENTER] OPEN OPERATOR CONSOLE",
+        };
+        const DE_DEMO: DemoLockedCopy = DemoLockedCopy {
+            heading: "OPERATOR-KONSOLE (LIVE-DEMO)",
+            prompt: "FLÜCHTIGE RAM-SITZUNG - KEIN OWNER-PASSWORT NÖTIG.",
+            open: "OPERATOR-KONSOLE ÖFFNEN",
+            status: "[ENTER] OPERATOR-KONSOLE ÖFFNEN",
+        };
+        DefaultLocalized::new(LanguageEntry::new(LanguageTag::DE, DE_DEMO), EN_DEMO)
+            .resolve(language)
     }
 }
 
@@ -497,9 +525,19 @@ impl OperatorConsoleApp {
     }
 
     fn handle_locked(&mut self, input: AppInput) -> bool {
+        let auth_mode = self.users.auth_mode();
         let OperatorMode::Locked { passphrase } = &mut self.mode else {
             return false;
         };
+        if auth_mode == OperatorAuthMode::EphemeralLiveDemo {
+            return match input {
+                AppInput::Enter | AppInput::Action(ACTION_UNLOCK) => {
+                    self.pending = Some(OperatorRequest::UnlockDemo);
+                    true
+                }
+                _ => false,
+            };
+        }
         match input {
             AppInput::Char(ch) => {
                 if passphrase.push_ascii(ch) {
@@ -689,23 +727,30 @@ impl OperatorConsoleApp {
         let mut tree = UiTree::empty();
         match &self.mode {
             OperatorMode::Locked { passphrase } => {
-                let c = loc.locked;
-                let prompt = if self.users.is_live_demo() {
-                    OperatorLocale::live_demo_prompt(lang)
-                } else {
-                    c.prompt
+                let status = match self.users.auth_mode() {
+                    OperatorAuthMode::EphemeralLiveDemo => {
+                        let c = OperatorLocale::live_demo_locked(lang);
+                        tree = tree.with(0, UiNode::heading(c.heading)?)?;
+                        tree = tree.with(0, UiNode::text(c.prompt)?)?;
+                        tree = tree.with(0, UiNode::action(c.open, ACTION_UNLOCK)?)?;
+                        c.status
+                    }
+                    OperatorAuthMode::OwnerPassphrase => {
+                        let c = loc.locked;
+                        tree = tree.with(0, UiNode::heading(c.heading)?)?;
+                        tree = tree.with(0, UiNode::text(c.prompt)?)?;
+                        let masked = FieldPreview::masked(passphrase.len(), true).into_ui_text();
+                        tree = tree.with(0, UiNode::input(masked.as_str(), ACTION_UNLOCK)?)?;
+                        tree = tree.with(0, UiNode::ActionGrid { columns: 2 })?;
+                        tree = tree.with(1, UiNode::action(c.unlock, ACTION_UNLOCK)?)?;
+                        tree = tree.with(1, UiNode::action(c.clear, ACTION_CLEAR_LOCK)?)?;
+                        c.status
+                    }
                 };
-                tree = tree.with(0, UiNode::heading(c.heading)?)?;
-                tree = tree.with(0, UiNode::text(prompt)?)?;
-                let masked = FieldPreview::masked(passphrase.len(), true).into_ui_text();
-                tree = tree.with(0, UiNode::input(masked.as_str(), ACTION_UNLOCK)?)?;
-                tree = tree.with(0, UiNode::ActionGrid { columns: 2 })?;
-                tree = tree.with(1, UiNode::action(c.unlock, ACTION_UNLOCK)?)?;
-                tree = tree.with(1, UiNode::action(c.clear, ACTION_CLEAR_LOCK)?)?;
                 if let Some(msg) = self.notice.label(lang) {
                     tree = tree.with(0, UiNode::text(msg)?)?;
                 }
-                tree = tree.with(0, UiNode::status_bar(c.status)?)?;
+                tree = tree.with(0, UiNode::status_bar(status)?)?;
             }
             OperatorMode::Overview { selected } => {
                 let c = loc.overview;

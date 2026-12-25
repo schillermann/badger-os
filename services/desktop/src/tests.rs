@@ -618,12 +618,12 @@ fn first_boot_setup_encrypted_realm_multi_user_login_and_operator_console_lifecy
 }
 
 #[test]
-fn live_demo_boots_to_desktop_locks_into_realm_gate_and_supports_demo_password_without_lockout() {
+fn live_demo_boots_to_desktop_resumes_passwordlessly_on_lockscreen_and_authenticates_added_users() {
     let mut disk = TestRamDisk::new();
     let dyn_disk: &mut dyn StoreBlockDevice = &mut disk;
     let store = TestLogStore::format(dyn_disk, 8).expect("format live-demo RAM store");
     let vault_cell = RefCell::new(TestVault::open(store, ChaCha20Poly1305::new(), 0xDE00_0001));
-    let (accounts, authority, session) = AccountVault::new(&mut *vault_cell.borrow_mut())
+    let demo = AccountVault::new(&mut *vault_cell.borrow_mut())
         .provision_live_demo(0xDE00_0001)
         .expect("provision volatile live demo");
     let obj_store: &RefCell<dyn ObjectStore + '_> = &vault_cell;
@@ -634,10 +634,8 @@ fn live_demo_boots_to_desktop_locks_into_realm_gate_and_supports_demo_password_w
     let mut gated = GatedDesktop::live_demo_welcome(
         mounted,
         FakeMachinePower::new(),
-        authority,
-        accounts,
         realm_vault,
-        session,
+        demo,
         WelcomeNote::new("Badger OS Live-Demo", "RAM", "Demo"),
     );
 
@@ -662,7 +660,7 @@ fn live_demo_boots_to_desktop_locks_into_realm_gate_and_supports_demo_password_w
     assert_eq!(gated.apps().catalog().len(), 1);
 
     // Choosing Log Out (`Alt+P` -> Enter) in Live-Demo opens the real `RealmGate` Lockscreen
-    // with residue-free realm lock so users can see and test the Lockscreen without rebooting.
+    // with residue-free realm lock and passwordless `RESUME LIVE-DEMO` focused immediately.
     assert!(gated.apply(InputEvent::alt('p'), EEEPC_SCREEN));
     assert!(gated.apply(InputEvent::plain(KeyCode::Enter), EEEPC_SCREEN));
     assert!(
@@ -677,32 +675,29 @@ fn live_demo_boots_to_desktop_locks_into_realm_gate_and_supports_demo_password_w
         "cached note metadata must be cleared when locking the Live-Demo realm"
     );
 
-    // Render Live-Demo Lockscreen cleanly into framebuffer (shows `LIVE-DEMO - PASSWORD: demo`).
+    // Render passwordless Live-Demo Lockscreen cleanly into framebuffer.
     let mut fb = FakeFramebuffer::<{ 640 * 360 }>::new(640, 360).expect("fb");
     assert!(gated
         .render_into(&mut fb, StatusTelemetry::without_date("12:00", false, 100))
         .is_some());
 
-    // Repeated wrong passwords in Live-Demo must NEVER permanently lock out the user.
-    for _ in 0..5 {
-        type_str(&mut gated, EEEPC_SCREEN, "wrong");
-        assert!(gated.apply(InputEvent::plain(KeyCode::Enter), EEEPC_SCREEN));
-        assert!(gated.is_locked());
-        assert_eq!(gated.gate_status(), Some(RealmGateStatus::Rejected));
-    }
+    // Typing characters on the passwordless `Demo` card is cleanly ignored; Tab toggles directly
+    // between `RESUME LIVE-DEMO` and `POWER` without focusing a nonexistent password box.
+    assert!(!gated.apply(InputEvent::typed('x'), EEEPC_SCREEN));
+    assert!(gated.apply(InputEvent::plain(KeyCode::Tab), EEEPC_SCREEN));
+    assert!(gated.apply(InputEvent::plain(KeyCode::Tab), EEEPC_SCREEN));
 
-    // Signing back in with default password `demo` unlocks Demo's RAM realm cleanly.
-    type_str(&mut gated, EEEPC_SCREEN, crate::LIVE_DEMO_PASSPHRASE);
+    // Pressing Enter resumes Demo immediately with zero fake password.
     assert!(gated.apply(InputEvent::plain(KeyCode::Enter), EEEPC_SCREEN));
     assert!(!gated.is_locked());
     assert_eq!(gated.apps().catalog().len(), 1);
 
-    // Operator Console (`Alt+O`) also works live with `demo` to create a second user `Alice`.
+    // Operator Console (`Alt+O`) in Live-Demo opens via single Trusted-Path Enter confirmation
+    // (no fake owner password) and creates a real password-authenticated user `Alice`.
     assert!(gated.apply(InputEvent::alt('o'), EEEPC_SCREEN));
     assert!(gated
         .render_into(&mut fb, StatusTelemetry::without_date("12:01", false, 100))
         .is_some());
-    type_str(&mut gated, EEEPC_SCREEN, crate::LIVE_DEMO_PASSPHRASE);
     assert!(gated.apply(InputEvent::plain(KeyCode::Enter), EEEPC_SCREEN));
     assert!(gated.apply(InputEvent::typed('n'), EEEPC_SCREEN));
     type_str(&mut gated, EEEPC_SCREEN, "Alice");
@@ -711,12 +706,22 @@ fn live_demo_boots_to_desktop_locks_into_realm_gate_and_supports_demo_password_w
     assert!(gated.apply(InputEvent::plain(KeyCode::Enter), EEEPC_SCREEN));
     assert_eq!(gated.accounts().len(), 2);
 
-    // Log out -> switch to Alice on the Lockscreen -> sign in -> isolated empty RAM realm.
+    // Log out -> switch from passwordless `Demo` to password-protected `Alice` with ArrowDown.
     assert!(gated.apply(InputEvent::alt('p'), EEEPC_SCREEN));
     assert!(gated.apply(InputEvent::plain(KeyCode::Enter), EEEPC_SCREEN));
     assert!(gated.is_locked());
     assert!(gated.apply(InputEvent::plain(KeyCode::ArrowDown), EEEPC_SCREEN));
     assert_eq!(gated.gate_user_label(), Some("Alice"));
+
+    // Wrong passwords for Alice are rejected cleanly without ever locking out the Live-Demo.
+    for _ in 0..5 {
+        type_str(&mut gated, EEEPC_SCREEN, "wrong");
+        assert!(gated.apply(InputEvent::plain(KeyCode::Enter), EEEPC_SCREEN));
+        assert!(gated.is_locked());
+        assert_eq!(gated.gate_status(), Some(RealmGateStatus::Rejected));
+    }
+
+    // Correct password unlocks Alice's isolated empty RAM realm.
     type_str(&mut gated, EEEPC_SCREEN, "alice-demo");
     assert!(gated.apply(InputEvent::plain(KeyCode::Enter), EEEPC_SCREEN));
     assert!(!gated.is_locked());
@@ -724,6 +729,18 @@ fn live_demo_boots_to_desktop_locks_into_realm_gate_and_supports_demo_password_w
         gated.apps().catalog().is_empty(),
         "Alice's volatile RAM realm must remain isolated from Demo's notes"
     );
+
+    // Log out from Alice, switch back to Demo (ArrowUp), press Enter -> resumes Demo's note!
+    assert!(gated.apply(InputEvent::alt('p'), EEEPC_SCREEN));
+    assert!(gated.apply(InputEvent::plain(KeyCode::Enter), EEEPC_SCREEN));
+    assert!(gated.is_locked());
+    assert!(gated.apply(InputEvent::plain(KeyCode::ArrowDown), EEEPC_SCREEN));
+    assert_eq!(gated.gate_user_label(), Some("Alice"));
+    assert!(gated.apply(InputEvent::plain(KeyCode::ArrowUp), EEEPC_SCREEN));
+    assert_eq!(gated.gate_user_label(), Some(crate::LIVE_DEMO_OWNER_NAME));
+    assert!(gated.apply(InputEvent::plain(KeyCode::Enter), EEEPC_SCREEN));
+    assert!(!gated.is_locked());
+    assert_eq!(gated.apps().catalog().len(), 1);
 
     // Restart from Power modal still delegates cleanly to MachinePower.
     assert!(gated.apply(InputEvent::alt('p'), EEEPC_SCREEN));

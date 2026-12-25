@@ -6,7 +6,8 @@ use super::cards::{FilledBox, SharpBordered};
 use super::pill::PowerShape;
 use crate::font::{DiagonalGradient, Font};
 use crate::scene::{
-    GateFocus, GateGeometry, GatePowerMenuState, GatePowerOption, RealmGateScene, RealmGateStatus,
+    GateAuthInput, GateFocus, GateGeometry, GatePowerMenuState, GatePowerOption, RealmGateScene,
+    RealmGateStatus,
 };
 use crate::shape::AntiAliased;
 use crate::surface::{ClippedFramebuffer, DirtyTrackedFramebuffer, Drawable, Framebuffer, Rect};
@@ -149,18 +150,58 @@ impl Drawable for MaskedPassphraseBox {
     }
 }
 
-/// Immutable [`Drawable`] painting the primary `SIGN IN` action button inside the Sign-In card.
+/// Immutable [`Drawable`] painting an honest volatile-RAM session banner in place of a password
+/// input box when [`GateAuthInput::EphemeralResume`] is active (`G5`).
+#[derive(Clone, Copy)]
+struct EphemeralSessionBanner {
+    rect: Rect,
+    theme: DesktopTheme,
+}
+
+impl EphemeralSessionBanner {
+    const fn new(rect: Rect, theme: DesktopTheme) -> Self {
+        Self { rect, theme }
+    }
+}
+
+impl Drawable for EphemeralSessionBanner {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        SharpBordered::new(
+            FilledBox::new(self.rect, self.theme.pill_bg),
+            self.rect,
+            self.theme.border_soft,
+        )
+        .draw(fb);
+        let mut clipped = ClippedFramebuffer::new(fb, self.rect.inset(2));
+        let font = self.theme.chrome_font();
+        let label = "VOLATILE RAM - NO PASSWORD";
+        let text_w = font.measure_width(label);
+        let text_x = self
+            .rect
+            .x()
+            .saturating_add(self.rect.width().saturating_sub(text_w) / 2);
+        let text_y = self
+            .rect
+            .y()
+            .saturating_add(self.rect.height().saturating_sub(font.line_height()) / 2);
+        font.paint_text(&mut clipped, text_x, text_y, label, self.theme.text_soft);
+    }
+}
+
+/// Immutable [`Drawable`] painting the primary action button inside the Sign-In card.
 #[derive(Clone, Copy)]
 struct SignInButton {
     rect: Rect,
+    label: &'static str,
     focused: bool,
     theme: DesktopTheme,
 }
 
 impl SignInButton {
-    const fn new(rect: Rect, focused: bool, theme: DesktopTheme) -> Self {
+    const fn new(rect: Rect, label: &'static str, focused: bool, theme: DesktopTheme) -> Self {
         Self {
             rect,
+            label,
             focused,
             theme,
         }
@@ -177,8 +218,7 @@ impl Drawable for SignInButton {
         SharpBordered::new(FilledBox::new(self.rect, bg), self.rect, border).draw(fb);
         let mut clipped = ClippedFramebuffer::new(fb, self.rect.inset(2));
         let font = self.theme.chrome_font();
-        let label = "SIGN IN";
-        let text_w = font.measure_width(label);
+        let text_w = font.measure_width(self.label);
         let text_x = self
             .rect
             .x()
@@ -187,7 +227,60 @@ impl Drawable for SignInButton {
             .rect
             .y()
             .saturating_add(self.rect.height().saturating_sub(font.line_height()) / 2);
-        font.paint_text(&mut clipped, text_x, text_y, label, ink);
+        font.paint_text(&mut clipped, text_x, text_y, self.label, ink);
+    }
+}
+
+/// Immutable presentation copy derived from [`GateAuthInput`], [`RealmGateStatus`], and account
+/// count (strictly 4 cohesive fields, keeping [`RealmGateCard::draw`] free of inline branching).
+#[derive(Clone, Copy)]
+struct GateAuthPresentation {
+    button_label: &'static str,
+    status_text: &'static str,
+    status_ink: crate::surface::Color,
+    hint: &'static str,
+}
+
+impl GateAuthPresentation {
+    const fn for_scene(scene: &RealmGateScene<'_>) -> Self {
+        let theme = scene.theme();
+        let multi_user = scene.user_header().total() > 1;
+        match scene.auth_input() {
+            GateAuthInput::Passphrase { .. } => {
+                let status = scene.status();
+                let status_ink = if status.is_error() {
+                    theme.err
+                } else {
+                    theme.text_soft
+                };
+                let hint = match status {
+                    RealmGateStatus::LockedOut => "[ALT+A/D] POWER  [ESC] CLEAR",
+                    RealmGateStatus::Ready | RealmGateStatus::Rejected => {
+                        if multi_user {
+                            "[UP/DN] USER  [ENTER] SIGN IN  [ALT+A/D] POWER"
+                        } else {
+                            "[ENTER] SIGN IN  [ALT+A/D] POWER"
+                        }
+                    }
+                };
+                Self {
+                    button_label: "SIGN IN",
+                    status_text: status.label(),
+                    status_ink,
+                    hint,
+                }
+            }
+            GateAuthInput::EphemeralResume => Self {
+                button_label: "RESUME LIVE-DEMO",
+                status_text: "PRESS ENTER TO RESUME SESSION",
+                status_ink: theme.text_soft,
+                hint: if multi_user {
+                    "[UP/DN] USER  [ENTER] RESUME  [ALT+A/D] POWER"
+                } else {
+                    "[ENTER] RESUME  [ALT+A/D] POWER"
+                },
+            },
+        }
     }
 }
 
@@ -201,6 +294,24 @@ struct RealmGateCard<'a> {
 impl<'a> RealmGateCard<'a> {
     const fn new(geometry: GateGeometry, scene: &'a RealmGateScene<'a>) -> Self {
         Self { geometry, scene }
+    }
+
+    fn paint_auth_field<F: Framebuffer>(&self, fb: &mut F, menu_open: bool) {
+        let theme = self.scene.theme();
+        match self.scene.auth_input() {
+            GateAuthInput::Passphrase { masked_len } => {
+                MaskedPassphraseBox::new(
+                    self.geometry.input_rect(),
+                    masked_len,
+                    !menu_open && self.scene.chrome().focus() == GateFocus::Passphrase,
+                    theme,
+                )
+                .draw(fb);
+            }
+            GateAuthInput::EphemeralResume => {
+                EphemeralSessionBanner::new(self.geometry.input_rect(), theme).draw(fb);
+            }
+        }
     }
 }
 
@@ -281,53 +392,30 @@ impl Drawable for RealmGateCard<'_> {
         }
 
         let chrome = self.scene.chrome();
-        let focus = chrome.focus();
         let menu_open = chrome.power_menu().is_open();
+        let copy = GateAuthPresentation::for_scene(self.scene);
 
-        MaskedPassphraseBox::new(
-            self.geometry.input_rect(),
-            self.scene.masked_len(),
-            !menu_open && focus == GateFocus::Passphrase,
-            theme,
-        )
-        .draw(&mut clipped);
-
+        self.paint_auth_field(&mut clipped, menu_open);
         SignInButton::new(
             self.geometry.signin_button(),
-            !menu_open && focus == GateFocus::SignIn,
+            copy.button_label,
+            !menu_open && chrome.focus() == GateFocus::SignIn,
             theme,
         )
         .draw(&mut clipped);
 
-        let status = self.scene.status();
-        let status_ink = if status.is_error() {
-            theme.err
-        } else {
-            theme.text_soft
-        };
         font.paint_text(
             &mut clipped,
             inner_x,
             card.y().saturating_add(152),
-            self.scene.status_text(),
-            status_ink,
+            copy.status_text,
+            copy.status_ink,
         );
-
-        let hint = match status {
-            RealmGateStatus::LockedOut => "[ALT+A/D] POWER  [ESC] CLEAR",
-            RealmGateStatus::Ready | RealmGateStatus::Rejected => {
-                if user_header.total() > 1 {
-                    "[UP/DN] USER  [ENTER] SIGN IN  [ALT+A/D] POWER"
-                } else {
-                    "[ENTER] SIGN IN  [ALT+A/D] POWER"
-                }
-            }
-        };
         font.paint_text(
             &mut clipped,
             inner_x,
             card.bottom().saturating_sub(16),
-            hint,
+            copy.hint,
             theme.text_muted,
         );
     }
@@ -653,10 +741,13 @@ mod tests {
         };
         let hash_d = PixelChecksum::new(&pixels).value();
 
-        let demo_scene = RealmGateScene::new("Demo", 0, RealmGateStatus::Ready, theme)
-            .with_status_hint("LIVE-DEMO - PASSWORD: demo");
-        assert_eq!(demo_scene.status(), RealmGateStatus::Ready);
-        assert_eq!(demo_scene.status_text(), "LIVE-DEMO - PASSWORD: demo");
+        let demo_scene = RealmGateScene::ephemeral_resume(
+            "Demo",
+            GateChrome::new(GateFocus::SignIn, GatePowerMenuState::Closed),
+            theme,
+        );
+        assert_eq!(demo_scene.auth_input(), GateAuthInput::EphemeralResume);
+        assert_eq!(demo_scene.masked_len(), 0);
         let report_e = {
             let mut fb = SliceFramebuffer::new(&mut pixels, 480, 320).unwrap();
             compositor.render(&demo_scene, &mut fb)
@@ -671,7 +762,10 @@ mod tests {
             "opening corner Power popover must update pixels"
         );
         assert_ne!(hash_a, hash_d, "rejected status must update pixels");
-        assert_ne!(hash_a, hash_e, "custom status hint must update pixels");
+        assert_ne!(
+            hash_a, hash_e,
+            "ephemeral resume card must render distinct pixels from passphrase card"
+        );
         assert_eq!(report_b.dirty(), report_c.dirty());
         assert_eq!(report_b.dirty(), report_d.dirty());
         assert_eq!(report_b.dirty(), report_e.dirty());

@@ -17,7 +17,7 @@ use badger_core::{MachinePower, PowerFault, PowerTransition};
 use badger_desktop::{
     AccountRegistry, AccountVault, DesktopAuthority, DesktopHostSlot, DesktopStorageSlots,
     FirstBootCredentials, FirstBootGate, FirstBootOutcome, GatedDesktop, KeyboardLayout,
-    MountedDesktop, ScreenSize, UserSession, WelcomeNote,
+    LiveDemoProvision, MountedDesktop, ScreenSize, WelcomeNote,
 };
 use badger_ps2::{
     I8042Controller, Ps2Event, Ps2InputDevice, Ps2Layout, Ps2PacketByte, PS2_DATA_PORT,
@@ -67,9 +67,9 @@ const LIVE_DEMO_WELCOME_BODY: &str = "\
 # Badger OS Live-Demo (x86_64)
 
 Running purely in volatile RAM - your internal disk is untouched.
-Default account: Demo (password: demo) - discarded on power off.
+No password is required for Demo; all data is discarded on power off.
 - Press Alt+Space for Intent Search (e.g. calc 12*8, note, files)
-- Press Alt+O for Operator Console (Add / Delete Users, password: demo)
+- Press Alt+O for Operator Console (Create / Delete Test Users)
 - Press Alt+T for Split View
 - Press Alt+, for Settings (Theme / Language / Keyboard)
 - Press Alt+P for Log Out (Lockscreen) / Restart / Shut Down
@@ -143,14 +143,12 @@ static X86_SHADOW_BUFFERS: OnceSlot<ShadowBuffers> = OnceSlot::new(ShadowBuffers
 #[allow(clippy::large_enum_variant)]
 enum StorageBootState {
     /// Volatile RAM Live-Demo (explicit `cmdline: badger.mode=live-demo` or no Badger OS GPT
-    /// Partition 4 present): boots directly into the interactive desktop with default account
-    /// `Demo` (password `demo`, no hard lockout) and zero writes to internal SATA storage.
+    /// Partition 4 present): boots directly into the interactive desktop with the passwordless
+    /// ephemeral `Demo` session and zero writes to internal SATA storage.
     LiveDemoReady {
         mounted: MountedDesktop<'static>,
-        authority: DesktopAuthority,
-        accounts: AccountRegistry,
         vault: &'static RefCell<dyn PersistentRealmVault + 'static>,
-        demo_session: UserSession,
+        demo: LiveDemoProvision,
     },
     /// Partition 4 is formatted and holds a valid persisted [`AccountRegistry`] -> boot directly
     /// into the real Multi-User Login Screen (`RealmGate`) with all realms locked.
@@ -318,7 +316,7 @@ impl DesktopStorageArena {
         let live_vault =
             LiveRealmVault::open(store, ChaCha20Poly1305::new(), X86_REALM_SERVICE_TOKEN);
         let vault_cell: &'static RefCell<LiveRealmVault> = vault.insert(RefCell::new(live_vault));
-        let (accounts, authority, demo_session) = {
+        let demo = {
             let mut guard = vault_cell.borrow_mut();
             AccountVault::new(&mut *guard)
                 .provision_live_demo(X86_AUTHORITY_SEED)
@@ -330,10 +328,8 @@ impl DesktopStorageArena {
             .expect("mount live-demo x86_64 badger-desktop");
         StorageBootState::LiveDemoReady {
             mounted,
-            authority,
-            accounts,
             vault: realm_vault,
-            demo_session,
+            demo,
         }
     }
 
@@ -1096,17 +1092,13 @@ pub fn run_interactive_desktop(
     let gated = match boot_state {
         StorageBootState::LiveDemoReady {
             mounted,
-            authority,
-            accounts,
             vault,
-            demo_session,
+            demo,
         } => GatedDesktop::live_demo_welcome(
             mounted,
             power,
-            authority,
-            accounts,
             vault,
-            demo_session,
+            demo,
             WelcomeNote::new(
                 "Badger OS Live-Demo",
                 "RAM (ohne Installation)",

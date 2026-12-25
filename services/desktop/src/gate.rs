@@ -5,7 +5,7 @@ use core::cell::RefCell;
 
 use badger_abi::{ChannelHandle, LanguageTag};
 use badger_compositor::{
-    Framebuffer, GateChrome, GateControls, GateFocus, GateGeometry, GateKeyControls,
+    Framebuffer, GateAuthInput, GateChrome, GateControls, GateFocus, GateGeometry, GateKeyControls,
     GatePointerControls, GatePowerMenuControls, GatePowerMenuState, GatePowerOption, InputEvent,
     RealmGateCommand, RealmGateCompositor, RealmGateScene, RealmGateStatus, Rect, SharedClock,
     StatusTelemetry, VisualPreferences,
@@ -18,11 +18,11 @@ use badger_privacy::{
 use badger_storage::{PersistentRealmVault, QuotaLimit, RealmId, RealmKey};
 
 use crate::accounts::{
-    AccountEntry, AccountFault, AccountName, AccountRegistry, AccountVault, PassphraseBuffer,
-    DEFAULT_REALM_QUOTA, MAX_DESKTOP_ACCOUNTS,
+    AccountEntry, AccountFault, AccountName, AccountRegistry, AccountVault, EphemeralDemoSecret,
+    LiveDemoProvision, PassphraseBuffer, DEFAULT_REALM_QUOTA, MAX_DESKTOP_ACCOUNTS,
 };
 use crate::apps::{HostedApps, MountedDesktop, NOTE_CATALOG_ROOT, NOTE_VERSION_ROOT};
-use crate::operator::{OperatorNotice, OperatorRequest, OperatorUserList};
+use crate::operator::{OperatorAuthMode, OperatorNotice, OperatorRequest, OperatorUserList};
 use crate::session::{DesktopOutcome, DesktopSession};
 use crate::settings::{KeyboardLayout, SharedSettings};
 use crate::ScreenSize;
@@ -158,12 +158,22 @@ impl RealmGate {
         }
     }
 
-    const fn for_registry(registry: AccountRegistry, visual: VisualPreferences) -> Self {
+    const fn for_policy(
+        registry: AccountRegistry,
+        visual: VisualPreferences,
+        policy: SessionPolicy,
+    ) -> Self {
+        let auth_input = match policy {
+            SessionPolicy::LiveDemo(_) => GateAuthInput::EphemeralResume,
+            SessionPolicy::Persistent => GateAuthInput::Passphrase { masked_len: 0 },
+        };
+        let chrome = GateChrome::new(GateFocus::Passphrase, GatePowerMenuState::Closed)
+            .focus_primary_for(auth_input);
         Self::from_parts(
             GateAccountSelection::new(registry),
             PassphraseBuffer::empty(),
             RealmGateStatus::Ready,
-            GateChrome::new(GateFocus::Passphrase, GatePowerMenuState::Closed),
+            chrome,
             visual,
         )
     }
@@ -176,21 +186,32 @@ impl RealmGate {
         self.accounts.selected_label()
     }
 
-    fn apply<A: SessionAuth>(
+    fn ephemeral_secret(&self, policy: SessionPolicy) -> Option<EphemeralDemoSecret> {
+        if self.accounts.is_owner_selected() {
+            policy.demo_secret()
+        } else {
+            None
+        }
+    }
+
+    fn auth_input(&self, policy: SessionPolicy) -> GateAuthInput {
+        if self.ephemeral_secret(policy).is_some() {
+            GateAuthInput::EphemeralResume
+        } else {
+            GateAuthInput::Passphrase {
+                masked_len: self.passphrase.len(),
+            }
+        }
+    }
+
+    fn apply_passphrase_edit(
         &mut self,
-        event: InputEvent,
-        authority: &mut A,
-        screen: ScreenSize,
+        auth_input: GateAuthInput,
+        command: RealmGateCommand,
     ) -> GateOutcome {
-        let menu = self.chrome.power_menu();
-        let controls = GatePointerControls::new(
-            GatePowerMenuControls::new(GateKeyControls::new(), menu),
-            GateGeometry::compute(screen.bounds()),
-            menu,
-        );
-        let Some(command) = controls.command(self.chrome.focus(), event) else {
+        if matches!(auth_input, GateAuthInput::EphemeralResume) {
             return GateOutcome::Unchanged;
-        };
+        }
         match command {
             RealmGateCommand::TypeChar(ch) => {
                 if self.passphrase.push_ascii(ch) {
@@ -222,11 +243,42 @@ impl RealmGate {
                     GateOutcome::Unchanged
                 }
             }
-            RealmGateCommand::PrevUser => self.switch_user(false),
-            RealmGateCommand::NextUser => self.switch_user(true),
-            RealmGateCommand::CycleFocus => self.update_chrome(self.chrome.next_focus()),
-            RealmGateCommand::ToggleRegion => self.update_chrome(self.chrome.toggle_region()),
-            RealmGateCommand::FocusPassphrase => self.update_chrome(self.chrome.focus_passphrase()),
+            _ => GateOutcome::Unchanged,
+        }
+    }
+
+    fn apply<A: SessionAuth>(
+        &mut self,
+        event: InputEvent,
+        authority: &mut A,
+        screen: ScreenSize,
+        policy: SessionPolicy,
+    ) -> GateOutcome {
+        let menu = self.chrome.power_menu();
+        let controls = GatePointerControls::new(
+            GatePowerMenuControls::new(GateKeyControls::new(), menu),
+            GateGeometry::compute(screen.bounds()),
+            menu,
+        );
+        let Some(command) = controls.command(self.chrome.focus(), event) else {
+            return GateOutcome::Unchanged;
+        };
+        let auth_input = self.auth_input(policy);
+        match command {
+            RealmGateCommand::TypeChar(_)
+            | RealmGateCommand::Backspace
+            | RealmGateCommand::Clear => self.apply_passphrase_edit(auth_input, command),
+            RealmGateCommand::PrevUser => self.switch_user(false, policy),
+            RealmGateCommand::NextUser => self.switch_user(true, policy),
+            RealmGateCommand::CycleFocus => {
+                self.update_chrome(self.chrome.advance_focus_for(auth_input))
+            }
+            RealmGateCommand::ToggleRegion => {
+                self.update_chrome(self.chrome.toggle_region_for(auth_input))
+            }
+            RealmGateCommand::FocusPassphrase => {
+                self.update_chrome(self.chrome.focus_primary_for(auth_input))
+            }
             RealmGateCommand::OpenPowerMenu => self.update_chrome(self.chrome.open_power_menu()),
             RealmGateCommand::StepPowerMenu(direction) => {
                 self.update_chrome(self.chrome.step_power_menu(direction))
@@ -241,16 +293,17 @@ impl RealmGate {
                 self.resolve_power_option(option)
             }
             RealmGateCommand::SelectPowerOption(option) => self.resolve_power_option(option),
-            RealmGateCommand::Submit => self.submit(authority),
+            RealmGateCommand::Submit => self.submit(authority, policy),
         }
     }
 
-    fn switch_user(&mut self, forward: bool) -> GateOutcome {
+    fn switch_user(&mut self, forward: bool, policy: SessionPolicy) -> GateOutcome {
         if self.accounts.step(forward) {
             self.passphrase.zeroize();
             if self.status == RealmGateStatus::Rejected {
                 self.status = RealmGateStatus::Ready;
             }
+            self.chrome = self.chrome.focus_primary_for(self.auth_input(policy));
             GateOutcome::Changed
         } else {
             GateOutcome::Unchanged
@@ -267,15 +320,20 @@ impl RealmGate {
         }
     }
 
-    fn submit<A: SessionAuth>(&mut self, authority: &mut A) -> GateOutcome {
+    fn submit<A: SessionAuth>(&mut self, authority: &mut A, policy: SessionPolicy) -> GateOutcome {
         let Some(entry) = self.accounts.selected_entry() else {
             self.passphrase.zeroize();
             self.status = RealmGateStatus::Rejected;
             return GateOutcome::Changed;
         };
-        let outcome = authority.login(entry.user(), self.passphrase.as_bytes(), entry.channel());
+        let demo_secret = self.ephemeral_secret(policy);
+        let secret_bytes = match demo_secret.as_ref() {
+            Some(secret) => secret.as_bytes(),
+            None => self.passphrase.as_bytes(),
+        };
+        let outcome = authority.login(entry.user(), secret_bytes, entry.channel());
         let realm_key = if outcome.is_ok() {
-            entry.derive_realm_key(self.passphrase.as_bytes()).ok()
+            entry.derive_realm_key(secret_bytes).ok()
         } else {
             None
         };
@@ -308,26 +366,23 @@ impl RealmGate {
     }
 
     #[inline(never)]
-    fn render_into(&self, fb: &mut dyn Framebuffer, mode: SessionMode) -> Option<Rect> {
-        let mut scene = RealmGateScene::from_parts(
-            self.accounts.selected_label(),
-            self.passphrase.len(),
-            self.status,
-            self.chrome,
-            self.visual.resolved_theme(),
-        )
-        .with_user_position(self.accounts.selected_index(), self.accounts.count());
-        if mode == SessionMode::LiveDemo && self.accounts.is_owner_selected() {
-            match self.status {
-                RealmGateStatus::Ready => {
-                    scene = scene.with_status_hint("LIVE-DEMO - PASSWORD: demo");
-                }
-                RealmGateStatus::Rejected => {
-                    scene = scene.with_status_hint("WRONG PASSWORD - DEMO: demo");
-                }
-                RealmGateStatus::LockedOut => {}
-            }
+    fn render_into(&self, fb: &mut dyn Framebuffer, policy: SessionPolicy) -> Option<Rect> {
+        let scene = if self.ephemeral_secret(policy).is_some() {
+            RealmGateScene::ephemeral_resume(
+                self.accounts.selected_label(),
+                self.chrome,
+                self.visual.resolved_theme(),
+            )
+        } else {
+            RealmGateScene::from_parts(
+                self.accounts.selected_label(),
+                self.passphrase.len(),
+                self.status,
+                self.chrome,
+                self.visual.resolved_theme(),
+            )
         }
+        .with_user_position(self.accounts.selected_index(), self.accounts.count());
         let mut surface = fb;
         RealmGateCompositor::new()
             .render(&scene, &mut surface)
@@ -518,17 +573,26 @@ impl<'a> RealmSessionContext<'a> {
         Self::from_parts(accounts, vault, sak, None)
     }
 
+    fn unlock_operator_bytes<A: OperatorAuth>(
+        &mut self,
+        authority: &mut A,
+        owner_secret: &[u8],
+    ) -> Result<(), AuthFault> {
+        self.lock_operator(authority);
+        let seal = self.sak.press();
+        let res = authority.enter_operator_console(seal, owner_secret);
+        self.admin_cap = Some(res?);
+        Ok(())
+    }
+
     fn unlock_operator<A: OperatorAuth>(
         &mut self,
         authority: &mut A,
         owner_passphrase: PassphraseBuffer,
     ) -> Result<(), AuthFault> {
-        self.lock_operator(authority);
-        let seal = self.sak.press();
-        let res = authority.enter_operator_console(seal, owner_passphrase.as_bytes());
+        let res = self.unlock_operator_bytes(authority, owner_passphrase.as_bytes());
         drop(owner_passphrase);
-        self.admin_cap = Some(res?);
-        Ok(())
+        res
     }
 
     fn lock_operator<A: OperatorAuth>(&mut self, authority: &mut A) {
@@ -637,37 +701,50 @@ impl<'a> RealmSessionContext<'a> {
 /// Lifecycle policy separating persistent multi-user installations from volatile RAM Live-Demo
 /// sessions (`R14`, `G5`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SessionMode {
-    /// Persistent installation: strict 3-attempt lockout, standard password prompts.
+enum SessionPolicy {
+    /// Persistent installation: every account requires explicit passphrase entry & strict lockout.
     Persistent,
-    /// Volatile RAM Live-Demo: boots directly onto the desktop with default account `Demo`
-    /// (password `demo`, no hard lockout) and displays the live password reminder on both
-    /// [`RealmGate`] and the locked Operator Console (`Alt+O`).
-    LiveDemo,
+    /// Volatile RAM Live-Demo: the ephemeral `Demo` owner account resumes passwordlessly using
+    /// its derived [`EphemeralDemoSecret`], while any additional user created via `Alt+O` still
+    /// authenticates with a genuine user-chosen passphrase.
+    LiveDemo(EphemeralDemoSecret),
+}
+
+impl SessionPolicy {
+    const fn is_live_demo(self) -> bool {
+        matches!(self, Self::LiveDemo(_))
+    }
+
+    const fn demo_secret(self) -> Option<EphemeralDemoSecret> {
+        match self {
+            Self::Persistent => None,
+            Self::LiveDemo(secret) => Some(secret),
+        }
+    }
 }
 
 /// Cohesive desktop environment pairing the unified encrypted realm context with the injected
-/// monotonic clock, shared accessibility/language settings, and [`SessionMode`] (4 attributes).
+/// monotonic clock, shared accessibility/language settings, and [`SessionPolicy`] (4 attributes).
 struct DesktopEnvironment<'a> {
     realm: RealmSessionContext<'a>,
     clock: &'a SharedClock,
     settings: &'a SharedSettings,
-    mode: SessionMode,
+    policy: SessionPolicy,
 }
 
 impl<'a> DesktopEnvironment<'a> {
-    fn with_mode(
+    fn with_policy(
         accounts: AccountRegistry,
         vault: &'a RefCell<dyn PersistentRealmVault + 'a>,
         clock: &'a SharedClock,
         settings: &'a SharedSettings,
-        mode: SessionMode,
+        policy: SessionPolicy,
     ) -> Self {
         Self {
             realm: RealmSessionContext::new(accounts, vault),
             clock,
             settings,
-            mode,
+            policy,
         }
     }
 
@@ -677,7 +754,7 @@ impl<'a> DesktopEnvironment<'a> {
         clock: &'a SharedClock,
         settings: &'a SharedSettings,
     ) -> Self {
-        Self::with_mode(accounts, vault, clock, settings, SessionMode::Persistent)
+        Self::with_policy(accounts, vault, clock, settings, SessionPolicy::Persistent)
     }
 
     fn live_demo(
@@ -685,12 +762,19 @@ impl<'a> DesktopEnvironment<'a> {
         vault: &'a RefCell<dyn PersistentRealmVault + 'a>,
         clock: &'a SharedClock,
         settings: &'a SharedSettings,
+        demo_secret: EphemeralDemoSecret,
     ) -> Self {
-        Self::with_mode(accounts, vault, clock, settings, SessionMode::LiveDemo)
+        Self::with_policy(
+            accounts,
+            vault,
+            clock,
+            settings,
+            SessionPolicy::LiveDemo(demo_secret),
+        )
     }
 
     fn make_locked_gate(&self, visual: VisualPreferences) -> RealmGate {
-        RealmGate::for_registry(self.realm.accounts, visual)
+        RealmGate::for_policy(self.realm.accounts, visual, self.policy)
     }
 }
 
@@ -733,7 +817,7 @@ impl<'a, P, A> GatedDesktop<'a, P, A> {
     /// Returns `true` when running as a volatile RAM Live-Demo session.
     #[must_use]
     pub const fn is_live_demo(&self) -> bool {
-        matches!(self.env.mode, SessionMode::LiveDemo)
+        self.env.policy.is_live_demo()
     }
 
     /// Current [`RealmGateStatus`] when locked, or `None` while an active session is running.
@@ -803,12 +887,15 @@ impl<'a, P, A> GatedDesktop<'a, P, A> {
     }
 
     fn sync_operator_users(&mut self, active: UserId) {
-        let live_demo = self.is_live_demo();
+        let auth_mode = match self.env.policy {
+            SessionPolicy::LiveDemo(_) => OperatorAuthMode::EphemeralLiveDemo,
+            SessionPolicy::Persistent => OperatorAuthMode::OwnerPassphrase,
+        };
         self.apps
             .sync_operator_users(OperatorUserList::from_registry(
                 &self.env.realm.accounts,
                 Some(active),
-                live_demo,
+                auth_mode,
             ));
     }
 }
@@ -901,24 +988,6 @@ impl<'a, P: MachinePower, A: DesktopAuth> GatedDesktop<'a, P, A> {
         Self::start_welcome(mounted, power, authority, env, owner_session, welcome)
     }
 
-    /// Enters a volatile RAM-only Live-Demo session directly on the desktop (zero writes to
-    /// persistent disk). Selecting Log Out (`Alt+P`) locks the volatile realm and opens the real
-    /// [`RealmGate`] Lockscreen with a visible default-password hint (`demo`) so users can explore
-    /// locking, signing back in, and multi-user switching without ever restarting.
-    #[must_use]
-    pub fn live_demo_welcome(
-        mounted: MountedDesktop<'a>,
-        power: P,
-        authority: A,
-        accounts: AccountRegistry,
-        vault: &'a RefCell<dyn PersistentRealmVault + 'a>,
-        demo_session: UserSession,
-        welcome: WelcomeNote<'_>,
-    ) -> Self {
-        let env = DesktopEnvironment::live_demo(accounts, vault, mounted.clock, mounted.settings);
-        Self::start_welcome(mounted, power, authority, env, demo_session, welcome)
-    }
-
     /// Enters an unlocked session with seeded sample workspace tasks (for deterministic compositor
     /// layout & navigation verification).
     #[must_use]
@@ -970,6 +1039,19 @@ impl<'a, P: MachinePower, A: DesktopAuth> GatedDesktop<'a, P, A> {
                 }
                 self.apps.apply_operator_unlock(res);
             }
+            OperatorRequest::UnlockDemo => {
+                let res = match self.env.policy.demo_secret() {
+                    Some(secret) => self
+                        .env
+                        .realm
+                        .unlock_operator_bytes(&mut self.authority, secret.as_bytes()),
+                    None => Err(AuthFault::InvalidCredentials),
+                };
+                if res.is_ok() {
+                    self.sync_operator_users(active_user);
+                }
+                self.apps.apply_operator_unlock(res);
+            }
             OperatorRequest::Lock => {
                 self.env.realm.lock_operator(&mut self.authority);
                 self.apps.lock_operator_ui();
@@ -1009,40 +1091,43 @@ impl<'a, P: MachinePower, A: DesktopAuth> GatedDesktop<'a, P, A> {
     /// Processes one semantic [`InputEvent`] against either the locked [`RealmGate`] or the active
     /// [`DesktopSession`], returning `true` when repainting is required.
     pub fn apply(&mut self, event: InputEvent, screen: ScreenSize) -> bool {
+        let policy = self.env.policy;
         match &mut self.phase {
-            SessionPhase::Locked(gate) => match gate.apply(event, &mut self.authority, screen) {
-                GateOutcome::Unchanged => false,
-                GateOutcome::Changed => true,
-                GateOutcome::Power(transition) => {
-                    let _ = self.power.transition(transition);
-                    true
-                }
-                GateOutcome::Unlocked {
-                    session: user_session,
-                    realm_key,
-                } => {
-                    self.apps.reset_session();
-                    let unlock_ok = self
-                        .env
-                        .realm
-                        .vault
-                        .borrow_mut()
-                        .unlock_realm(user_session.realm(), realm_key)
-                        .is_ok();
-                    if !unlock_ok {
-                        let _ = self.authority.logout(user_session);
-                        return true;
+            SessionPhase::Locked(gate) => {
+                match gate.apply(event, &mut self.authority, screen, policy) {
+                    GateOutcome::Unchanged => false,
+                    GateOutcome::Changed => true,
+                    GateOutcome::Power(transition) => {
+                        let _ = self.power.transition(transition);
+                        true
                     }
-                    let _ = self.apps.reload_archive();
-                    let active = user_session.user();
-                    self.phase = SessionPhase::Active {
-                        user_session,
-                        desktop: DesktopSession::clean(self.env.settings),
-                    };
-                    self.sync_operator_users(active);
-                    true
+                    GateOutcome::Unlocked {
+                        session: user_session,
+                        realm_key,
+                    } => {
+                        self.apps.reset_session();
+                        let unlock_ok = self
+                            .env
+                            .realm
+                            .vault
+                            .borrow_mut()
+                            .unlock_realm(user_session.realm(), realm_key)
+                            .is_ok();
+                        if !unlock_ok {
+                            let _ = self.authority.logout(user_session);
+                            return true;
+                        }
+                        let _ = self.apps.reload_archive();
+                        let active = user_session.user();
+                        self.phase = SessionPhase::Active {
+                            user_session,
+                            desktop: DesktopSession::clean(self.env.settings),
+                        };
+                        self.sync_operator_users(active);
+                        true
+                    }
                 }
-            },
+            }
             SessionPhase::Active {
                 user_session,
                 desktop,
@@ -1092,10 +1177,36 @@ impl<'a, P: MachinePower, A: DesktopAuth> GatedDesktop<'a, P, A> {
         telemetry: StatusTelemetry<'_>,
     ) -> Option<Rect> {
         match &self.phase {
-            SessionPhase::Locked(gate) => gate.render_into(fb, self.env.mode),
+            SessionPhase::Locked(gate) => gate.render_into(fb, self.env.policy),
             SessionPhase::Active { desktop, .. } => {
                 desktop.render_into_with_apps(fb, telemetry, &self.apps)
             }
         }
+    }
+}
+
+impl<'a, P: MachinePower> GatedDesktop<'a, P, DesktopAuthority> {
+    /// Enters a volatile RAM-only Live-Demo session directly on the desktop from a cohesive
+    /// [`LiveDemoProvision`] (zero writes to persistent disk, zero fake user passwords, 5 clean
+    /// parameters). Selecting Log Out (`Alt+P`) locks the volatile realm and opens the real
+    /// [`RealmGate`] Lockscreen where `Demo` resumes passwordlessly with one action while any
+    /// newly created user authenticates with a real passphrase.
+    #[must_use]
+    pub fn live_demo_welcome(
+        mounted: MountedDesktop<'a>,
+        power: P,
+        vault: &'a RefCell<dyn PersistentRealmVault + 'a>,
+        demo: LiveDemoProvision,
+        welcome: WelcomeNote<'_>,
+    ) -> Self {
+        let (accounts, authority, demo_session, demo_secret) = demo.into_parts();
+        let env = DesktopEnvironment::live_demo(
+            accounts,
+            vault,
+            mounted.clock,
+            mounted.settings,
+            demo_secret,
+        );
+        Self::start_welcome(mounted, power, authority, env, demo_session, welcome)
     }
 }
