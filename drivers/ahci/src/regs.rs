@@ -82,8 +82,16 @@ pub const PX_TFD_DRQ: u32 = 1 << 3;
 /// `PxTFD` bit 7: Interface Busy (`BSY`).
 pub const PX_TFD_BSY: u32 = 1 << 7;
 
+/// `PxIS` bit 27: Interface Fatal Error Status (`IFS`).
+pub const PX_IS_IFS: u32 = 1 << 27;
+/// `PxIS` bit 28: Host Bus Data Error Status (`HBDS`).
+pub const PX_IS_HBDS: u32 = 1 << 28;
+/// `PxIS` bit 29: Host Bus Fatal Error Status (`HBFS`).
+pub const PX_IS_HBFS: u32 = 1 << 29;
 /// `PxIS` bit 30: Task File Error Status (`TFES`).
 pub const PX_IS_TFES: u32 = 1 << 30;
+/// Union of fatal `PxIS` error bits indicating the HBA aborted or failed the command.
+pub const PX_IS_FATAL_MASK: u32 = PX_IS_TFES | PX_IS_HBFS | PX_IS_HBDS | PX_IS_IFS;
 
 /// Standard SATA ATA disk signature (`PxSIG = 0x0000_0101`).
 pub const SATA_SIG_ATA: u32 = 0x0000_0101;
