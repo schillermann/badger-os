@@ -17,7 +17,6 @@ Actionable, dependency-ordered execution plans consolidating all open architectu
 | Plan | Primary Rules | Purpose |
 | :--- | :--- | :--- |
 | [**Asus Eee PC 1015PX (`x86_64`, Legacy BIOS) Bare-Metal Bring-Up**](EEEPC_1015PX_X86_64_PLAN.md) | `G3`, `G5`, `R3`, `R10`, `R13`, `R16` | Hardware-verified 64-bit `x86_64` bare-metal bring-up (without Linux) for the Atom N570 Eee PC 1015PX via a thin Limine boot shim (`boot/limine-x86_64`), reusing `adapter-x86_64`, ACPI v2 + APIC, `drivers/ps2`, and `drivers/ahci` with zero 32-bit legacy baggage. |
-| [**AHCI SATA Hardening (`badger-ahci` / `x86_64`)**](AHCI_HARDENING_PLAN.md) | `G5`, `R3`, `R8`, `R15`, `R16` | Pragmatic bare-metal hardening for `badger-ahci` and `DiskUpdater`: real monotonic clock timeouts (HPET), `COMRESET` + single retry with compact UI diagnostic detail for COM1-less PCs, and reusing existing 4 KiB page DMA in the installer. |
 
 ## How to Use These Plans
 
