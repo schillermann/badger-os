@@ -291,7 +291,7 @@ impl GlobalState {
 
 #[derive(Clone, Copy)]
 struct LocalState {
-    usages: [u32; 16],
+    usages: [u32; 32],
     usage_count: usize,
     usage_min: Option<u32>,
     usage_max: Option<u32>,
@@ -300,7 +300,7 @@ struct LocalState {
 impl LocalState {
     const fn new() -> Self {
         Self {
-            usages: [0; 16],
+            usages: [0; 32],
             usage_count: 0,
             usage_min: None,
             usage_max: None,
@@ -348,7 +348,7 @@ struct HidScanState {
     collection_depth: usize,
     in_touch_screen: bool,
     touch_depth: usize,
-    cursors: [Option<ReportBitCursor>; 8],
+    cursors: [Option<ReportBitCursor>; 32],
     cursor_count: usize,
     matched_report_id: Option<Option<u8>>,
     tip_switch: Option<BitField>,
@@ -367,7 +367,7 @@ impl HidScanState {
             collection_depth: 0,
             in_touch_screen: false,
             touch_depth: 0,
-            cursors: [None; 8],
+            cursors: [None; 32],
             cursor_count: 0,
             matched_report_id: None,
             tip_switch: None,

@@ -37,7 +37,7 @@ pub const SSDT_SIGNATURE: [u8; 4] = *b"SSDT";
 /// Maximum ACPI-discovered I²C host controllers tracked in [`AcpiBoardTopology`].
 pub const MAX_ACPI_I2C_HOSTS: usize = 4;
 /// Maximum ACPI-discovered HID-over-I²C targets tracked in [`AcpiBoardTopology`].
-pub const MAX_ACPI_I2C_HID_TARGETS: usize = 4;
+pub const MAX_ACPI_I2C_HID_TARGETS: usize = 16;
 
 /// Typed fault emitted during ACPI memory access or table discovery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1045,6 +1045,16 @@ fn parse_i2c_serial_bus_target(window: &[u8]) -> Option<AcpiI2cHidTarget> {
     None
 }
 
+/// Intel Lynx Point-LP (Haswell-ULT) default ACPI-mode LPSS MMIO apertures used when
+/// `INT33C2`/`INT33C3` declares a dynamic zeroed `Memory32Fixed` template patched via `GNVS`.
+const fn lpss_acpi_default_bars(bus_index: u8) -> Option<(u64, Option<u64>)> {
+    match bus_index {
+        0 => Some((0xFE10_3000, Some(0xFE10_4000))),
+        1 => Some((0xFE10_5000, Some(0xFE10_6000))),
+        _ => None,
+    }
+}
+
 /// Pure `#![forbid(unsafe_code)]`, zero-heap AML scanner extracting Intel LPSS I²C host MMIO
 /// apertures (`INT33C2`/`INT33C3`) and HID-over-I²C targets (`PNP0C50`/`NTRG0001`) from a slice
 /// of DSDT/SSDT AML bytes without an AML interpreter.
@@ -1065,14 +1075,16 @@ pub fn extract_aml_i2c_entries(aml: &[u8], mut topology: AcpiBoardTopology) -> A
             None
         };
         if let Some((bus_index, adv)) = host_match {
-            let tail = &aml[i + adv..(i + adv + 512).min(aml.len())];
+            let tail = &aml[i + adv..(i + adv + 1536).min(aml.len())];
             let end = find_next_device_op(tail);
-            let pair = parse_memory32_fixed_pair(&tail[..end]).or_else(|| {
-                let back_start = i.saturating_sub(256);
-                let head = &aml[back_start..i];
-                let dev_start = find_prev_device_op(head);
-                parse_memory32_fixed_pair(&head[dev_start..])
-            });
+            let pair = parse_memory32_fixed_pair(&tail[..end])
+                .or_else(|| {
+                    let back_start = i.saturating_sub(256);
+                    let head = &aml[back_start..i];
+                    let dev_start = find_prev_device_op(head);
+                    parse_memory32_fixed_pair(&head[dev_start..])
+                })
+                .or_else(|| lpss_acpi_default_bars(bus_index));
             if let Some((bar0, bar1)) = pair {
                 if let Some(host) = AcpiI2cHost::new(bar0, bar1, bus_index) {
                     topology = topology.with_i2c_host(host);
@@ -1093,7 +1105,7 @@ pub fn extract_aml_i2c_entries(aml: &[u8], mut topology: AcpiBoardTopology) -> A
             None
         };
         if let Some(adv) = hid_adv {
-            let tail = &aml[i + adv..(i + adv + 1024).min(aml.len())];
+            let tail = &aml[i + adv..(i + adv + 1536).min(aml.len())];
             let end = find_next_device_op(tail);
             let target = parse_i2c_serial_bus_target(&tail[..end]).or_else(|| {
                 let back_start = i.saturating_sub(256);
@@ -1692,9 +1704,9 @@ impl<M: AcpiMemory> AcpiTables<M> {
         if total <= SDT_HEADER_LEN {
             return topology;
         }
-        // Scan in overlapping 2048-byte sliding windows (zero-heap, 1024-byte overlap covers
-        // `_HID`/`_CID` + `_CRS` distance across window boundaries).
-        let mut buf = [0u8; 2048];
+        // Scan in overlapping 4096-byte sliding windows (zero-heap, 2048-byte overlap covers
+        // `_HID`/`_CID` + `_DSM` + `_CRS` distance across window boundaries).
+        let mut buf = [0u8; 4096];
         let mut offset = SDT_HEADER_LEN;
         while offset < total {
             let chunk = (total - offset).min(buf.len());
@@ -1709,7 +1721,7 @@ impl<M: AcpiMemory> AcpiTables<M> {
             if offset + chunk >= total {
                 break;
             }
-            offset += chunk.saturating_sub(1024).max(1);
+            offset += chunk.saturating_sub(2048).max(1);
         }
         topology
     }
@@ -2465,8 +2477,13 @@ mod tests {
         let mut acpi = ChecksumVerifiedAcpi::new(AcpiTables::new(&fixture.memory), &fixture.memory);
         let topology = acpi.discover(rsdp_phys).unwrap();
 
-        assert_eq!(topology.i2c_host_count(), 1);
-        let host = topology.i2c_host(0).expect("discovered INT33C3 host");
+        assert_eq!(topology.i2c_host_count(), 2);
+        let host0 = topology.i2c_host(0).expect("fallback INT33C2 host");
+        assert_eq!(host0.mmio_phys(), 0xFE10_3000);
+        assert_eq!(host0.pmcsr_phys(), Some(0xFE10_4000));
+        assert_eq!(host0.bus_index(), 0);
+
+        let host = topology.i2c_host(1).expect("discovered INT33C3 host");
         assert_eq!(host.mmio_phys(), 0xFE10_5000);
         assert_eq!(host.pmcsr_phys(), Some(0xFE10_6000));
         assert_eq!(host.bus_index(), 1);
