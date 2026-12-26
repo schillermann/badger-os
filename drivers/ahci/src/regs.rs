@@ -59,6 +59,8 @@ pub const PX_REG_TFD: usize = 0x20;
 pub const PX_REG_SIG: usize = 0x24;
 /// Port Serial ATA Status (`PxSSTS` / `SCR0: SStatus`).
 pub const PX_REG_SSTS: usize = 0x28;
+/// Port Serial ATA Control (`PxSCTL` / `SCR2: SControl`).
+pub const PX_REG_SCTL: usize = 0x2C;
 /// Port Serial ATA Error (`PxSERR` / `SCR1: SError`).
 pub const PX_REG_SERR: usize = 0x30;
 /// Port Serial ATA Active (`PxSACT` / `SCR3: SActive`).
@@ -99,6 +101,13 @@ pub const SATA_SIG_ATA: u32 = 0x0000_0101;
 pub const SSTS_DET_PRESENT: u32 = 0x03;
 /// `PxSSTS` Interface Power Management (`IPM`, bits 11:8) = `1` (active state).
 pub const SSTS_IPM_ACTIVE: u32 = 0x01;
+
+/// `PxSCTL` Device Detection Initialization (`DET`, bits 3:0) bitmask.
+pub const SCTL_DET_MASK: u32 = 0x0F;
+/// `PxSCTL.DET = 0`: normal operation (no device detection/reset requested).
+pub const SCTL_DET_NONE: u32 = 0x00;
+/// `PxSCTL.DET = 1`: perform SATA interface communication initialization (`COMRESET`).
+pub const SCTL_DET_COMRESET: u32 = 0x01;
 
 /// Computes the MMIO offset of register `reg` for AHCI port `port` (`0..32`).
 #[must_use]

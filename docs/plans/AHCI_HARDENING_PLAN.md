@@ -9,21 +9,21 @@ Knapper, nicht-spekulativer Folgeplan auf Basis des Polling- & AHCI-1.1-Fixes (C
 ## Schritte (Keep It Simple)
 
 ### 1. Echte Zeitbasis für AHCI-Timeouts (statt Spin-Counter)
-- Schmalen, dyn-kompatiblen Clock-Trait (`fn now_ns(&self) -> u64`) per `&dyn` an `AhciPort` übergeben (`R15`, keine zusätzlichen Generic-Parameter) + deterministischen `Fake*`-Clock für Host-Tests (`R16`).
-- Auf `x86_64` **eine** einfache Hardware-Zeitquelle anbinden: vorhandene `HpetClock` (falls ACPI `HPET` vorhanden) oder ACPI-PM-Timer (`3,579545 MHz`, FADT `PM_TMR_BLK`, ohne Kalibrierung).
-- Feste Deadlines statt CPU-/MMIO-abhängigem Zähler: `500 ms` Quiesce, `10 s` I/O, `30 s` `FLUSH CACHE EXT`.
+- [x] Schmalen, dyn-kompatiblen Clock-Trait (`NanoClock::now_ns(&self) -> u64`) per `&dyn` an `AhciPort` übergeben (`R15`, keine zusätzlichen Generic-Parameter) + deterministischen `FakeNanoClock` für Host-Tests (`R16`).
+- [x] Auf `x86_64` **eine** einfache Hardware-Zeitquelle anbinden: vorhandene `HpetClock` via `HpetNanoClock` (MMIO, ohne ACPI-1.0-PM-Timer-/PIT-Altlast).
+- [x] Feste Deadlines statt CPU-/MMIO-abhängigem Zähler: `500 ms` Quiesce, `10 s` I/O, `30 s` `FLUSH CACHE EXT`.
 
 ### 2. `COMRESET` + 1× Retry & 1-zeilige Fehlerdiagnose (für COM1-lose PCs)
-- `AhciFault::Timeout` um kompakten Register-Snapshot (`ci`, `tfd`, `is`, `ssts`) ergänzen.
-- Bei erstem `Timeout`: Port quiescen → `COMRESET` (`PxSCTL.DET=1` ≥ 1 ms → `0`, warten auf `DET=3`) → `DeviceResetProof` für `recover_after_reset` (`R3`) → maximal **1× Retry**, sonst Abbruch in Quarantäne.
-- Im grafischen Fehlerbildschirm (`InstallerView::Error`) eine dezente, einzeilige technische Detailzeile anzeigen (wichtig auf Geräten ohne COM1 wie dem Asus Eee PC Seashell).
+- [x] `AhciFault::Timeout` um kompakten Register-Snapshot (`ci`, `tfd`, `is`, `ssts`) ergänzen.
+- [x] Bei erstem `Timeout`: Port quiescen → `COMRESET` (`PxSCTL.DET=1` ≥ 1 ms → `0`, warten auf `DET=3`) → `DeviceResetProof` für `recover_after_reset` (`R3`) → maximal **1× Retry**, sonst Abbruch in Quarantäne.
+- [x] Im grafischen Fehlerbildschirm (`InstallerView::PreFlightError` / `WriteError`) eine dezente, einzeilige technische Detailzeile (`InstallerDetail`) anzeigen (wichtig auf Geräten ohne COM1 wie dem Asus Eee PC Seashell).
 
 ### 3. Vorhandenes 4-KiB-Page-DMA im Installer nutzen
-- `AhciPort::read_page` / `write_page` (4 KiB = 8 Sektoren pro Kommando) existieren bereits — im `DiskUpdater` (`write_boot_slot` / `verify_boot_slot`) über einen kleinen optionalen Batch-Pfad mit 512-B-Fallback nutzen.
-- Reduziert die SATA-Kommandos auf einer 5400-RPM-HDD sofort um Faktor 8 (von > 130.000 auf ~16.000) ohne neue DMA-/PRDT-Komplexität.
+- [x] `AhciPort::read_page` / `write_page` (4 KiB = 8 Sektoren pro Kommando) im `DiskUpdater` (`write_boot_slot` / `verify_boot_slot`) über den schmalen `PageBlockDevice`-Pfad (`apply_paged`) mit 512-B-Fallback nutzen.
+- [x] Reduziert die SATA-Kommandos auf einer 5400-RPM-HDD sofort um Faktor 8 (von > 130.000 auf ~16.000) ohne neue DMA-/PRDT-Komplexität.
 
 ---
 
 ## Verifikation
-- `cargo xtask verify-host` (`fmt`, `policy`, Host-/Simulations-Tests, `clippy -D warnings` inkl. `adapter-x86_64`)
-- `cargo xtask eeepc-usb-image --release` + Live-Test auf Asus Eee PC Seashell (Fresh-Install & A/B-Update)
+- [x] `cargo xtask verify-host` (`fmt`, `policy`, Host-/Simulations-Tests, `clippy -D warnings` inkl. `adapter-x86_64`)
+- [ ] `cargo xtask eeepc-usb-image --release` + Live-Test auf Asus Eee PC Seashell (Fresh-Install & A/B-Update)

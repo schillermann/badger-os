@@ -4,8 +4,10 @@
 //! [`HhdmFrameMapper`], encapsulates the 4-parameter `AhciPort<...>` chain behind the named
 //! [`X86SataPort`] envelope (`R15`), and returns a cohesive [`ProbedSataDisk`] value object.
 
+use core::cell::{Cell, UnsafeCell};
 use core::fmt;
-use core::sync::atomic::{fence, Ordering};
+use core::hint::spin_loop;
+use core::sync::atomic::{fence, AtomicU8, Ordering};
 
 use badger_abi::{CapSlot, DmaHandle, ExclusivePage};
 use badger_ahci::{
@@ -18,8 +20,9 @@ use badger_dma::{
 };
 use badger_store::{BlockDevice, BlockId, DeviceFault, BLOCK_SIZE};
 use badger_x86_64::{
-    AcpiBoardTopology, BoundedMmio, BusFault, EcamConfigSpace, PciConfigSpace, PciEcamScanner,
-    UefiBoot, UefiMemoryKind, PCI_CMD_BUS_MASTER, PCI_CMD_MEMORY_SPACE, PCI_REG_COMMAND_STATUS,
+    AcpiBoardTopology, BoundedMmio, BusFault, EcamConfigSpace, HpetClock, HpetNanoClock, NanoClock,
+    PageBlockDevice, PciConfigSpace, PciEcamScanner, UefiBoot, UefiMemoryKind, HPET_MMIO_SPAN,
+    PCI_CMD_BUS_MASTER, PCI_CMD_MEMORY_SPACE, PCI_REG_COMMAND_STATUS, UPDATE_PAGE_BYTES,
 };
 
 use crate::HardwareMmioBus;
@@ -35,7 +38,94 @@ const AHCI_DMA_FRAMES: u64 = 4;
 /// 512-byte sectors per MiB (`2048`).
 const SECTORS_PER_MIB: u64 = 2048;
 
+/// Bare-metal monotonic nanosecond clock backing AHCI deadlines, reusing the existing ACPI
+/// [`HpetClock`] (with a simple monotonic fallback only when firmware omits the `HPET` table).
+enum X86AhciClock {
+    Hpet(HpetNanoClock<BoundedMmio<HardwareMmioBus>>),
+    StepFallback(Cell<u64>),
+}
+
+impl X86AhciClock {
+    fn from_acpi(topology: &AcpiBoardTopology, phys_offset: u64) -> Self {
+        if let Some(hpet_desc) = topology.hpet() {
+            let hpet_mmio = BoundedMmio::new(
+                HardwareMmioBus::with_phys_offset(hpet_desc.phys_base(), phys_offset),
+                HPET_MMIO_SPAN,
+            );
+            let hpet = HpetClock::new(hpet_mmio, hpet_desc.is_counter_64bit());
+            if let Ok(clock) = HpetNanoClock::start(hpet) {
+                return Self::Hpet(clock);
+            }
+        }
+        Self::StepFallback(Cell::new(0))
+    }
+}
+
+impl NanoClock for X86AhciClock {
+    fn now_ns(&self) -> u64 {
+        match self {
+            Self::Hpet(hpet) => hpet.now_ns(),
+            Self::StepFallback(counter) => {
+                let cur = counter.get();
+                counter.set(cur.saturating_add(1_000));
+                cur
+            }
+        }
+    }
+}
+
+/// One-shot `.bss` slot holding the active bare-metal AHCI monotonic [`NanoClock`] (`&'static dyn`).
+struct AhciClockSlot {
+    state: AtomicU8,
+    clock: UnsafeCell<Option<X86AhciClock>>,
+}
+
+// SAFETY: Single-core bare-metal x86_64 boot & driver loop; `state` transitions strictly once
+// (`0 -> 1 -> 2`), and interrupt handlers never touch the AHCI polling clock.
+unsafe impl Sync for AhciClockSlot {}
+
+impl AhciClockSlot {
+    const fn new() -> Self {
+        Self {
+            state: AtomicU8::new(0),
+            clock: UnsafeCell::new(None),
+        }
+    }
+
+    fn init_or_get(
+        &'static self,
+        topology: &AcpiBoardTopology,
+        phys_offset: u64,
+    ) -> &'static dyn NanoClock {
+        if self
+            .state
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let resolved = X86AhciClock::from_acpi(topology, phys_offset);
+            // SAFETY: State `1` grants exclusive initialization ownership before publishing `2`.
+            unsafe {
+                *self.clock.get() = Some(resolved);
+            }
+            self.state.store(2, Ordering::Release);
+        } else {
+            while self.state.load(Ordering::Acquire) != 2 {
+                spin_loop();
+            }
+        }
+        // SAFETY: State `2` guarantees `self.clock` is permanently initialized and immutable.
+        unsafe {
+            (*self.clock.get())
+                .as_ref()
+                .expect("AHCI clock initialized")
+        }
+    }
+}
+
+static AHCI_CLOCK_SLOT: AhciClockSlot = AhciClockSlot::new();
+
 type RawX86AhciPort = AhciPort<
+    'static,
     BoundedMmio<HardwareMmioBus>,
     HardwareAhciDescriptors<'static>,
     CoherentX86DmaChannel,
@@ -56,6 +146,11 @@ impl X86SataPort {
     pub const fn port_index(&self) -> usize {
         self.inner.port_index()
     }
+
+    /// Most recent [`AhciFault`] raised by this port (for COM1-less graphical error diagnosis).
+    pub const fn last_fault(&self) -> Option<AhciFault> {
+        self.inner.last_fault()
+    }
 }
 
 impl BlockDevice for X86SataPort {
@@ -73,6 +168,28 @@ impl BlockDevice for X86SataPort {
 
     fn flush(&mut self) -> Result<(), DeviceFault> {
         self.inner.flush()
+    }
+}
+
+impl PageBlockDevice for X86SataPort {
+    fn read_page(
+        &mut self,
+        start: BlockId,
+        buf: &mut [u8; UPDATE_PAGE_BYTES],
+    ) -> Result<(), DeviceFault> {
+        self.inner
+            .read_page(start.raw(), buf)
+            .map_err(DeviceFault::from)
+    }
+
+    fn write_page(
+        &mut self,
+        start: BlockId,
+        buf: &[u8; UPDATE_PAGE_BYTES],
+    ) -> Result<(), DeviceFault> {
+        self.inner
+            .write_page(start.raw(), buf)
+            .map_err(DeviceFault::from)
     }
 }
 
@@ -100,6 +217,11 @@ impl ProbedSataDisk {
     /// Total disk capacity in whole MiB.
     pub const fn disk_mib(&self) -> u64 {
         self.sectors / SECTORS_PER_MIB
+    }
+
+    /// Immutable reference to the underlying [`X86SataPort`].
+    pub const fn port(&self) -> &X86SataPort {
+        &self.port
     }
 
     /// Mutable reference to the underlying [`X86SataPort`].
@@ -356,10 +478,12 @@ impl<'a> SataAhciProbe<'a> {
             HardwareMmioBus::with_phys_offset(bar5_phys, self.phys_offset),
             AHCI_MMIO_SPAN,
         );
+        let clock = AHCI_CLOCK_SLOT.init_or_get(self.topology, self.phys_offset);
         let mut ahci_port = AhciPort::probe_and_init(
             ahci_mmio,
             mapped.descriptors,
             CoherentX86DmaChannel::new(),
+            clock,
             DmaHandle::new(CapSlot::new(1)),
             mapped.layout,
             mapped.data_buf,

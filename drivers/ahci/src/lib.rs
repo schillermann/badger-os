@@ -15,9 +15,12 @@ pub mod driver;
 pub mod fis;
 pub mod regs;
 
+pub use badger_x86_64::{FakeNanoClock, NanoClock};
 pub use driver::{
     parse_identify_sectors, AhciDescriptorSink, AhciFault, AhciPort, AhciPortDmaLayout,
-    FakeAhciDescriptors, FakeAhciMmio, PartitionedBlockDevice, PAGE_BLOCK_BYTES, SECTORS_PER_PAGE,
+    FakeAhciDescriptors, FakeAhciMmio, PartitionedBlockDevice, AHCI_COMRESET_ASSERT_NS,
+    AHCI_COMRESET_LINK_TIMEOUT_NS, AHCI_FLUSH_TIMEOUT_NS, AHCI_IO_TIMEOUT_NS,
+    AHCI_QUIESCE_TIMEOUT_NS, PAGE_BLOCK_BYTES, SECTORS_PER_PAGE,
 };
 pub use fis::{
     AhciCommandHeader, AhciCommandTable, AhciPrdtEntry, FisRegH2D, ATA_CMD_FLUSH_CACHE_EXT,
@@ -29,6 +32,7 @@ pub use regs::{
     HBA_GHC_HR, HBA_GHC_IE, HBA_REG_CAP, HBA_REG_GHC, HBA_REG_IS, HBA_REG_PI, HBA_REG_VS,
     PX_CMD_CR, PX_CMD_FR, PX_CMD_FRE, PX_CMD_ST, PX_IS_FATAL_MASK, PX_IS_HBDS, PX_IS_HBFS,
     PX_IS_IFS, PX_IS_TFES, PX_REG_CI, PX_REG_CLB, PX_REG_CLBU, PX_REG_CMD, PX_REG_FB, PX_REG_FBU,
-    PX_REG_IE, PX_REG_IS, PX_REG_SACT, PX_REG_SERR, PX_REG_SIG, PX_REG_SSTS, PX_REG_TFD,
-    PX_TFD_BSY, PX_TFD_DRQ, PX_TFD_ERR, SATA_SIG_ATA, SSTS_DET_PRESENT, SSTS_IPM_ACTIVE,
+    PX_REG_IE, PX_REG_IS, PX_REG_SACT, PX_REG_SCTL, PX_REG_SERR, PX_REG_SIG, PX_REG_SSTS,
+    PX_REG_TFD, PX_TFD_BSY, PX_TFD_DRQ, PX_TFD_ERR, SATA_SIG_ATA, SCTL_DET_COMRESET, SCTL_DET_MASK,
+    SCTL_DET_NONE, SSTS_DET_PRESENT, SSTS_IPM_ACTIVE,
 };

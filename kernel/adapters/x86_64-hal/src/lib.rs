@@ -39,11 +39,11 @@ pub use acpi::{
     RSDP_V1_LEN, RSDP_V2_LEN, SDT_HEADER_LEN, XSDT_SIGNATURE,
 };
 pub use apic::{
-    ApicIrqChip, ApicTimer, ApicTimerCalibrator, CalibratedApicClock, CountedIrqChip, FakeTsc,
-    HpetClock, LegacyPicSilencer, MonotonicTsc, SafeApicIrqChip, TscSource, APIC_MAX_LINES,
-    APIC_MMIO_SPAN, APIC_TIMER_IRQ_LINE, HPET_DEFAULT_PHYS, HPET_MMIO_SPAN, IOAPIC_DEFAULT_PHYS,
-    IRQ_VECTOR_BASE, LAPIC_DEFAULT_PHYS, LAPIC_REG_EOI, PIC1_DATA_PORT, PIC2_DATA_PORT,
-    PIC_MASK_ALL,
+    ApicIrqChip, ApicTimer, ApicTimerCalibrator, CalibratedApicClock, CountedIrqChip,
+    FakeNanoClock, FakeTsc, HpetClock, HpetNanoClock, LegacyPicSilencer, MonotonicTsc, NanoClock,
+    SafeApicIrqChip, TscSource, APIC_MAX_LINES, APIC_MMIO_SPAN, APIC_TIMER_IRQ_LINE,
+    HPET_DEFAULT_PHYS, HPET_MMIO_SPAN, IOAPIC_DEFAULT_PHYS, IRQ_VECTOR_BASE, LAPIC_DEFAULT_PHYS,
+    LAPIC_REG_EOI, PIC1_DATA_PORT, PIC2_DATA_PORT, PIC_MASK_ALL,
 };
 pub use context::{CanonicalContextBank, CountedContextBank, X86ContextBank};
 #[cfg(feature = "gop")]
@@ -54,15 +54,15 @@ pub use gop::{
 };
 pub use gpt_updater::{
     BootSlot, Crc32, DiskUpdater, GptDiskLayout, GptGuid, GptTableCodec, NullUpdateProgress,
-    OsVersion, UpdateFault, UpdateMode, UpdateOutcome, UpdatePackage, UpdatePackageEncoder,
-    UpdatePackageHeader, UpdatePlan, UpdateProgress, UpdateStage, BADGER_DISK_GUID,
-    BIOS_BOOT_PART_GUID, GPT_ENTRY_ARRAY_SECTORS, GPT_ENTRY_COUNT, GPT_ENTRY_SIZE, GPT_HEADER_SIZE,
-    GPT_REVISION_1_0, GPT_SECTOR_BYTES, GPT_SIGNATURE, GUID_BADGER_STANDBY_BOOT, GUID_BADGER_STORE,
-    GUID_BIOS_BOOT, GUID_EFI_SYSTEM, MBR_BOOTCODE_BYTES, MIN_STANDARD_STORE_SECTORS,
-    SLOT_A_PART_GUID, SLOT_A_UUID_STR, SLOT_B_PART_GUID, SLOT_B_UUID_STR,
-    STANDARD_BIOS_BOOT_SECTORS, STANDARD_BIOS_BOOT_START_LBA, STANDARD_BOOT_SLOT_SECTORS,
-    STORE_PART_GUID, UPDATE_PACKAGE_FORMAT_VERSION, UPDATE_PACKAGE_HEADER_BYTES,
-    UPDATE_PACKAGE_MAGIC,
+    OsVersion, PageBlockDevice, UpdateFault, UpdateMode, UpdateOutcome, UpdatePackage,
+    UpdatePackageEncoder, UpdatePackageHeader, UpdatePlan, UpdateProgress, UpdateStage,
+    BADGER_DISK_GUID, BIOS_BOOT_PART_GUID, GPT_ENTRY_ARRAY_SECTORS, GPT_ENTRY_COUNT,
+    GPT_ENTRY_SIZE, GPT_HEADER_SIZE, GPT_REVISION_1_0, GPT_SECTOR_BYTES, GPT_SIGNATURE,
+    GUID_BADGER_STANDBY_BOOT, GUID_BADGER_STORE, GUID_BIOS_BOOT, GUID_EFI_SYSTEM,
+    MBR_BOOTCODE_BYTES, MIN_STANDARD_STORE_SECTORS, SLOT_A_PART_GUID, SLOT_A_UUID_STR,
+    SLOT_B_PART_GUID, SLOT_B_UUID_STR, STANDARD_BIOS_BOOT_SECTORS, STANDARD_BIOS_BOOT_START_LBA,
+    STANDARD_BOOT_SLOT_SECTORS, STORE_PART_GUID, UPDATE_PACKAGE_FORMAT_VERSION,
+    UPDATE_PACKAGE_HEADER_BYTES, UPDATE_PACKAGE_MAGIC, UPDATE_PAGE_BYTES, UPDATE_PAGE_SECTORS,
 };
 pub use idt::{
     IdtEntry, IdtTable, IdtrDescriptor, PageFaultCode, RingTrapQueue, X86SyscallAbi, X86TrapFrame,

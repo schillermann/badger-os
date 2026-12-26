@@ -14,7 +14,7 @@ use badger_dma::{
     DmaStorage, InFlightDma, PollOutcome, QuarantinedDma,
 };
 use badger_store::{BlockDevice, BlockId, DeviceFault, BLOCK_SIZE};
-use badger_x86_64::{BusFault, MmioBus};
+use badger_x86_64::{BusFault, MmioBus, NanoClock, PageBlockDevice};
 
 use crate::fis::{
     AhciCommandHeader, AhciCommandTable, AhciPrdtEntry, FisRegH2D, COMMAND_HEADER_BYTES,
@@ -24,8 +24,9 @@ use crate::regs::{
     port_reg_offset, SataPortStatus, AHCI_MAX_PORTS, HBA_CAP_S64A, HBA_GHC_AE, HBA_GHC_IE,
     HBA_REG_CAP, HBA_REG_GHC, HBA_REG_IS, HBA_REG_PI, PX_CMD_CR, PX_CMD_FR, PX_CMD_FRE, PX_CMD_ST,
     PX_IS_FATAL_MASK, PX_IS_TFES, PX_REG_CI, PX_REG_CLB, PX_REG_CLBU, PX_REG_CMD, PX_REG_FB,
-    PX_REG_FBU, PX_REG_IE, PX_REG_IS, PX_REG_SERR, PX_REG_SIG, PX_REG_SSTS, PX_REG_TFD, PX_TFD_BSY,
-    PX_TFD_DRQ, PX_TFD_ERR, SATA_SIG_ATA,
+    PX_REG_FBU, PX_REG_IE, PX_REG_IS, PX_REG_SCTL, PX_REG_SERR, PX_REG_SIG, PX_REG_SSTS,
+    PX_REG_TFD, PX_TFD_BSY, PX_TFD_DRQ, PX_TFD_ERR, SATA_SIG_ATA, SCTL_DET_COMRESET, SCTL_DET_MASK,
+    SCTL_DET_NONE, SSTS_DET_PRESENT,
 };
 
 /// 4 KiB page transfer size (8 × 512-byte SATA sectors in a single PRDT).
@@ -33,13 +34,18 @@ pub const PAGE_BLOCK_BYTES: usize = 4096;
 /// Number of 512-byte logical blocks per 4 KiB page transfer.
 pub const SECTORS_PER_PAGE: usize = PAGE_BLOCK_BYTES / BLOCK_SIZE;
 
-/// Bounded hardware polling budget sized for real bare-metal spinning 2.5" SATA HDDs
-/// (head unpark, standby spin-up, and full-stroke seeks on e.g. Asus Eee PC 1015PX ICH7-M can
-/// take several seconds, whereas `65_536` MMIO reads expire in only ~30–60 ms).
-const DEFAULT_POLL_BUDGET: usize = 16_777_216;
-/// Extra polling budget multiplier for `FLUSH CACHE EXT` (`0xEA`), which drains the drive's
-/// volatile write cache onto magnetic platters or flash.
-const FLUSH_POLL_MULTIPLIER: usize = 2;
+/// Fixed AHCI port quiesce / start deadline (`500 ms`, AHCI 1.3.1 Section 10.1.2).
+pub const AHCI_QUIESCE_TIMEOUT_NS: u64 = 500_000_000;
+/// Fixed AHCI SATA I/O & `IDENTIFY` deadline (`10 s`, covering 2.5" HDD spin-up and seeks).
+pub const AHCI_IO_TIMEOUT_NS: u64 = 10_000_000_000;
+/// Fixed ATA `FLUSH CACHE EXT` (`0xEA`) barrier deadline (`30 s`).
+pub const AHCI_FLUSH_TIMEOUT_NS: u64 = 30_000_000_000;
+/// Minimum SATA `COMRESET` `PxSCTL.DET = 1` assertion window (`1 ms`, AHCI 1.3.1 Section 10.4.2).
+pub const AHCI_COMRESET_ASSERT_NS: u64 = 1_000_000;
+/// Post-`COMRESET` PHY link re-establishment deadline waiting for `PxSSTS.DET = 3` (`1 s`).
+pub const AHCI_COMRESET_LINK_TIMEOUT_NS: u64 = 1_000_000_000;
+/// Safety bound triggered only if a broken hardware clock never advances a single nanosecond.
+const MAX_STUCK_CLOCK_SPINS: usize = 64_000_000;
 /// Exclusive 32-bit physical DMA ceiling (`4 GiB`) enforced when `CAP.S64A == 0`.
 const DMA_32BIT_LIMIT: u64 = 1u64 << 32;
 
@@ -52,8 +58,14 @@ pub enum AhciFault {
     Dma(DmaFault),
     /// HBA reported no implemented port with an active SATA ATA disk (`DET=3, IPM=1, SIG=ATA`).
     NoActiveSataPort,
-    /// Port did not quiesce (`PxCMD.CR`/`FR`) or release `BSY|DRQ` within the bounded spin budget.
-    Timeout,
+    /// Port did not quiesce (`PxCMD.CR`/`FR`), release `BSY|DRQ`, or complete slot 0 within its
+    /// monotonic nanosecond deadline, capturing a compact register snapshot for diagnosis.
+    Timeout {
+        ci: u32,
+        tfd: u32,
+        is: u32,
+        ssts: u32,
+    },
     /// SATA task file or interrupt status reported a hardware command error (`PxTFD.ERR` / `TFES`).
     CommandError { tfd: u32, is: u32 },
     /// Port entered DMA quarantine after an aborted/crashed in-flight transfer (`R3`).
@@ -68,7 +80,10 @@ impl fmt::Display for AhciFault {
             Self::Bus(b) => write!(f, "AHCI MMIO bus fault: {b:?}"),
             Self::Dma(d) => write!(f, "AHCI DMA fault: {d}"),
             Self::NoActiveSataPort => f.write_str("no active SATA ATA port found on AHCI HBA"),
-            Self::Timeout => f.write_str("AHCI port command timed out"),
+            Self::Timeout { ci, tfd, is, ssts } => write!(
+                f,
+                "AHCI timeout (ci={ci:#x}, tfd={tfd:#x}, is={is:#x}, ssts={ssts:#x})"
+            ),
             Self::CommandError { tfd, is } => {
                 write!(f, "AHCI SATA command error (tfd={tfd:#x}, is={is:#x})")
             }
@@ -85,7 +100,7 @@ impl fmt::Display for AhciFault {
 impl From<AhciFault> for DeviceFault {
     fn from(fault: AhciFault) -> Self {
         match fault {
-            AhciFault::Timeout => Self::Timeout,
+            AhciFault::Timeout { .. } => Self::Timeout,
             AhciFault::OutOfBounds { lba, limit } => Self::OutOfBounds {
                 block: BlockId::new(lba),
                 limit,
@@ -195,31 +210,36 @@ enum DmaSlotState<B> {
     Empty,
 }
 
-/// Active AHCI 1.1+ SATA port driver implementing [`BlockDevice`] with `badger-dma` typestate
-/// safety and crash quarantine (`R3`).
-pub struct AhciPort<M, S, D, B = DmaPage> {
+/// Active AHCI 1.1+ SATA port driver implementing [`BlockDevice`] and [`PageBlockDevice`] with
+/// `badger-dma` typestate safety, real monotonic nanosecond deadlines (`R15`), and `COMRESET`
+/// single-retry recovery + crash quarantine (`R3`).
+pub struct AhciPort<'c, M, S, D, B = DmaPage> {
     mmio: M,
     descriptors: S,
     dma: D,
+    clock: &'c dyn NanoClock,
     dma_handle: DmaHandle,
     layout: AhciPortDmaLayout,
     port_index: usize,
     sector_count: u64,
     supports_64bit: bool,
     slot_state: DmaSlotState<B>,
-    poll_budget: usize,
+    reset_epoch: u64,
+    comreset_count: u64,
     completed_ops: u64,
+    last_fault: Option<AhciFault>,
 }
 
-impl<M: MmioBus, S: AhciDescriptorSink, D: DmaChannel, B: DmaStorage> AhciPort<M, S, D, B> {
+impl<'c, M: MmioBus, S: AhciDescriptorSink, D: DmaChannel, B: DmaStorage> AhciPort<'c, M, S, D, B> {
     /// Probes the AHCI HBA over `mmio`, enables AHCI mode (`GHC.AE`), locates the first active
     /// SATA ATA disk (`DET=3, IPM=1, PxSIG=0x0000_0101`), quiesces and programs `PxCLB`/`PxFB`,
-    /// and starts the port command engine (`FRE | ST`).
+    /// and starts the port command engine (`FRE | ST`) using monotonic `clock` deadlines.
     #[allow(clippy::too_many_arguments)]
     pub fn probe_and_init(
         mut mmio: M,
         descriptors: S,
         dma: D,
+        clock: &'c dyn NanoClock,
         dma_handle: DmaHandle,
         layout: AhciPortDmaLayout,
         data_buf: DmaBuf<B>,
@@ -270,26 +290,22 @@ impl<M: MmioBus, S: AhciDescriptorSink, D: DmaChannel, B: DmaStorage> AhciPort<M
             mmio,
             descriptors,
             dma,
+            clock,
             dma_handle,
             layout,
             port_index,
             sector_count,
             supports_64bit,
             slot_state: DmaSlotState::Idle(data_buf),
-            poll_budget: DEFAULT_POLL_BUDGET,
+            reset_epoch: 0,
+            comreset_count: 0,
             completed_ops: 0,
+            last_fault: None,
         };
         driver.quiesce_port()?;
         driver.program_ring_bases()?;
         driver.start_port()?;
         Ok(driver)
-    }
-
-    /// Configures a custom bounded hardware poll budget (useful for deterministic timeout tests).
-    #[must_use]
-    pub const fn with_poll_budget(mut self, poll_budget: usize) -> Self {
-        self.poll_budget = if poll_budget == 0 { 1 } else { poll_budget };
-        self
     }
 
     /// Discovered AHCI port number (`0..32`).
@@ -314,6 +330,19 @@ impl<M: MmioBus, S: AhciDescriptorSink, D: DmaChannel, B: DmaStorage> AhciPort<M
     #[must_use]
     pub const fn completed_ops(&self) -> u64 {
         self.completed_ops
+    }
+
+    /// Total SATA `COMRESET` recoveries attempted by this port.
+    #[must_use]
+    pub const fn comreset_count(&self) -> u64 {
+        self.comreset_count
+    }
+
+    /// Most recent [`AhciFault`] raised by this port (cleared on the next successful operation),
+    /// enabling COM1-less graphical diagnostics without leaking AHCI registers into `DeviceFault`.
+    #[must_use]
+    pub const fn last_fault(&self) -> Option<AhciFault> {
+        self.last_fault
     }
 
     /// Borrows the underlying [`MmioBus`] for inspection in host tests.
@@ -346,10 +375,13 @@ impl<M: MmioBus, S: AhciDescriptorSink, D: DmaChannel, B: DmaStorage> AhciPort<M
                     Err(AhciFault::Quarantined)
                 }
             },
-            other => {
-                self.slot_state = other;
+            DmaSlotState::Idle(buf) => {
+                self.slot_state = DmaSlotState::Idle(buf);
+                self.program_ring_bases()?;
+                self.start_port()?;
                 Ok(())
             }
+            DmaSlotState::Empty => Err(AhciFault::Quarantined),
         }
     }
 
@@ -367,37 +399,103 @@ impl<M: MmioBus, S: AhciDescriptorSink, D: DmaChannel, B: DmaStorage> AhciPort<M
         self.mmio.write_u32(off, value).map_err(AhciFault::Bus)
     }
 
+    fn timeout_fault(&self) -> AhciFault {
+        AhciFault::Timeout {
+            ci: self.read_port(PX_REG_CI).unwrap_or(0),
+            tfd: self.read_port(PX_REG_TFD).unwrap_or(0),
+            is: self.read_port(PX_REG_IS).unwrap_or(0),
+            ssts: self.read_port(PX_REG_SSTS).unwrap_or(0),
+        }
+    }
+
+    fn wait_until(
+        &self,
+        timeout_ns: u64,
+        mut ready: impl FnMut() -> Result<bool, AhciFault>,
+    ) -> Result<(), AhciFault> {
+        let start_ns = self.clock.now_ns();
+        let mut stagnant_spins = 0usize;
+        loop {
+            if ready()? {
+                return Ok(());
+            }
+            let elapsed = self.clock.now_ns().wrapping_sub(start_ns);
+            if elapsed >= timeout_ns {
+                return Err(self.timeout_fault());
+            }
+            if elapsed == 0 {
+                stagnant_spins += 1;
+                if stagnant_spins >= MAX_STUCK_CLOCK_SPINS {
+                    return Err(self.timeout_fault());
+                }
+            }
+            spin_loop();
+        }
+    }
+
+    fn wait_duration_ns(&self, duration_ns: u64) {
+        let _ = self.wait_until(duration_ns, || Ok(false));
+    }
+
+    fn with_comreset_retry<T>(
+        &mut self,
+        mut op: impl FnMut(&mut Self) -> Result<T, AhciFault>,
+    ) -> Result<T, AhciFault> {
+        let outcome = match op(self) {
+            Ok(val) => Ok(val),
+            Err(err @ AhciFault::Timeout { .. }) => {
+                if self.comreset_and_recover().is_err() {
+                    Err(err)
+                } else {
+                    op(self)
+                }
+            }
+            Err(err) => Err(err),
+        };
+        self.last_fault = outcome.as_ref().err().copied();
+        outcome
+    }
+
     /// Stops command list processing (`ST=0` -> wait `CR=0`) before disabling FIS reception
-    /// (`FRE=0` -> wait `FR=0`) strictly per AHCI 1.1/1.3.1 Section 10.1.2 & 10.3.2.
+    /// (`FRE=0` -> wait `FR=0`) strictly per AHCI 1.1/1.3.1 Section 10.1.2 & 10.3.2 (`500 ms`).
     fn quiesce_port(&mut self) -> Result<(), AhciFault> {
         let cmd = self.read_port(PX_REG_CMD)?;
         if (cmd & (PX_CMD_ST | PX_CMD_CR)) != 0 {
             self.write_port(PX_REG_CMD, cmd & !PX_CMD_ST)?;
-            let mut stopped = false;
-            for _ in 0..self.poll_budget {
-                if (self.read_port(PX_REG_CMD)? & PX_CMD_CR) == 0 {
-                    stopped = true;
-                    break;
-                }
-                spin_loop();
-            }
-            if !stopped {
-                return Err(AhciFault::Timeout);
-            }
+            self.wait_until(AHCI_QUIESCE_TIMEOUT_NS, || {
+                Ok((self.read_port(PX_REG_CMD)? & PX_CMD_CR) == 0)
+            })?;
         }
 
         let cmd = self.read_port(PX_REG_CMD)?;
         if (cmd & (PX_CMD_FRE | PX_CMD_FR)) != 0 {
             self.write_port(PX_REG_CMD, cmd & !PX_CMD_FRE)?;
-            for _ in 0..self.poll_budget {
-                if (self.read_port(PX_REG_CMD)? & PX_CMD_FR) == 0 {
-                    return Ok(());
-                }
-                spin_loop();
-            }
-            return Err(AhciFault::Timeout);
+            self.wait_until(AHCI_QUIESCE_TIMEOUT_NS, || {
+                Ok((self.read_port(PX_REG_CMD)? & PX_CMD_FR) == 0)
+            })?;
         }
         Ok(())
+    }
+
+    /// Performs an AHCI 1.1/1.3.1 Section 10.4.2 SATA port `COMRESET`
+    /// (`quiesce -> PxSCTL.DET=1 (>= 1 ms) -> DET=0 -> wait PxSSTS.DET=3 -> clear PxSERR`),
+    /// mints a verified [`DeviceResetProof`] (`R3`), and recovers the port & DMA slot via
+    /// [`Self::recover_after_reset`].
+    fn comreset_and_recover(&mut self) -> Result<(), AhciFault> {
+        self.quiesce_port()?;
+        let sctl = self.read_port(PX_REG_SCTL)?;
+        self.write_port(PX_REG_SCTL, (sctl & !SCTL_DET_MASK) | SCTL_DET_COMRESET)?;
+        self.wait_duration_ns(AHCI_COMRESET_ASSERT_NS);
+        self.write_port(PX_REG_SCTL, (sctl & !SCTL_DET_MASK) | SCTL_DET_NONE)?;
+        self.wait_until(AHCI_COMRESET_LINK_TIMEOUT_NS, || {
+            let ssts = SataPortStatus::new(self.read_port(PX_REG_SSTS)?);
+            Ok(ssts.det() == SSTS_DET_PRESENT)
+        })?;
+        self.write_port(PX_REG_SERR, 0xFFFF_FFFF)?;
+        self.comreset_count = self.comreset_count.saturating_add(1);
+        self.reset_epoch = self.reset_epoch.wrapping_add(1);
+        let proof = DeviceResetProof::new(self.dma_handle, self.reset_epoch);
+        self.recover_after_reset(&proof)
     }
 
     fn program_ring_bases(&mut self) -> Result<(), AhciFault> {
@@ -417,36 +515,25 @@ impl<M: MmioBus, S: AhciDescriptorSink, D: DmaChannel, B: DmaStorage> AhciPort<M
         Ok(())
     }
 
-    /// Starts FIS reception (`FRE=1` -> wait `FR=1`) before enabling command list processing
-    /// (`ST=1`) strictly per AHCI 1.1/1.3.1 Section 10.3.1.
+    /// Starts FIS reception (`FRE=1` -> wait `FR=1`), waits for the device to clear `BSY|DRQ`
+    /// (allowing post-`COMRESET` initial D2H FIS reception into `PxFB`), and finally enables
+    /// command list processing (`ST=1`) strictly per AHCI 1.1/1.3.1 Section 10.3.1 & 10.4.2.
     fn start_port(&mut self) -> Result<(), AhciFault> {
-        let mut ready_to_start = false;
-        for _ in 0..self.poll_budget {
-            let cmd = self.read_port(PX_REG_CMD)?;
-            let tfd = self.read_port(PX_REG_TFD)?;
-            if (cmd & PX_CMD_CR) == 0 && (tfd & (PX_TFD_BSY | PX_TFD_DRQ)) == 0 {
-                ready_to_start = true;
-                break;
-            }
-            spin_loop();
-        }
-        if !ready_to_start {
-            return Err(AhciFault::Timeout);
-        }
+        self.wait_until(AHCI_QUIESCE_TIMEOUT_NS, || {
+            Ok((self.read_port(PX_REG_CMD)? & PX_CMD_CR) == 0)
+        })?;
 
         let cmd = self.read_port(PX_REG_CMD)?;
         self.write_port(PX_REG_CMD, cmd | PX_CMD_FRE)?;
-        let mut fis_running = false;
-        for _ in 0..self.poll_budget {
-            if (self.read_port(PX_REG_CMD)? & PX_CMD_FR) != 0 {
-                fis_running = true;
-                break;
-            }
-            spin_loop();
-        }
-        if !fis_running {
-            return Err(AhciFault::Timeout);
-        }
+        self.wait_until(AHCI_QUIESCE_TIMEOUT_NS, || {
+            Ok((self.read_port(PX_REG_CMD)? & PX_CMD_FR) != 0)
+        })?;
+
+        self.wait_until(AHCI_IO_TIMEOUT_NS, || {
+            let cmd = self.read_port(PX_REG_CMD)?;
+            let tfd = self.read_port(PX_REG_TFD)?;
+            Ok((cmd & PX_CMD_CR) == 0 && (tfd & (PX_TFD_BSY | PX_TFD_DRQ)) == 0)
+        })?;
 
         let cmd = self.read_port(PX_REG_CMD)?;
         self.write_port(PX_REG_CMD, cmd | PX_CMD_FRE | PX_CMD_ST)?;
@@ -454,24 +541,14 @@ impl<M: MmioBus, S: AhciDescriptorSink, D: DmaChannel, B: DmaStorage> AhciPort<M
     }
 
     fn wait_port_ready(&self) -> Result<(), AhciFault> {
-        for _ in 0..self.poll_budget {
+        self.wait_until(AHCI_IO_TIMEOUT_NS, || {
             let tfd = self.read_port(PX_REG_TFD)?;
-            if (tfd & (PX_TFD_BSY | PX_TFD_DRQ)) == 0 {
-                return Ok(());
-            }
-            spin_loop();
-        }
-        Err(AhciFault::Timeout)
+            Ok((tfd & (PX_TFD_BSY | PX_TFD_DRQ)) == 0)
+        })
     }
 
-    fn wait_slot0_completion(&self) -> Result<(), AhciFault> {
-        self.wait_slot0_completion_with_budget(self.poll_budget)
-    }
-
-    fn wait_slot0_completion_with_budget(&self, budget: usize) -> Result<(), AhciFault> {
-        let mut remaining = budget;
-        while remaining > 0 {
-            remaining -= 1;
+    fn wait_slot0_completion(&self, timeout_ns: u64) -> Result<(), AhciFault> {
+        self.wait_until(timeout_ns, || {
             let is = self.read_port(PX_REG_IS)?;
             let tfd = self.read_port(PX_REG_TFD)?;
             if (is & PX_IS_FATAL_MASK) != 0 || ((tfd & PX_TFD_BSY) == 0 && (tfd & PX_TFD_ERR) != 0)
@@ -493,12 +570,11 @@ impl<M: MmioBus, S: AhciDescriptorSink, D: DmaChannel, B: DmaStorage> AhciPort<M
                     });
                 }
                 if (tfd_end & (PX_TFD_BSY | PX_TFD_DRQ)) == 0 {
-                    return Ok(());
+                    return Ok(true);
                 }
             }
-            spin_loop();
-        }
-        Err(AhciFault::Timeout)
+            Ok(false)
+        })
     }
 
     fn quarantine_in_flight(&mut self, in_flight: InFlightDma<B>) {
@@ -526,13 +602,76 @@ impl<M: MmioBus, S: AhciDescriptorSink, D: DmaChannel, B: DmaStorage> AhciPort<M
         }
     }
 
+    fn poll_dma_completion(
+        &mut self,
+        in_flight: InFlightDma<B>,
+        mut on_completed: impl FnMut(&[u8]) -> Result<(), AhciFault>,
+    ) -> Result<(), AhciFault> {
+        let start_ns = self.clock.now_ns();
+        let mut stagnant_spins = 0usize;
+        let mut active = in_flight;
+        loop {
+            match active.poll(&mut self.dma) {
+                PollOutcome::Pending(still) => {
+                    active = still;
+                    let elapsed = self.clock.now_ns().wrapping_sub(start_ns);
+                    if elapsed >= AHCI_IO_TIMEOUT_NS {
+                        let fault = self.timeout_fault();
+                        self.quarantine_in_flight(active);
+                        return Err(fault);
+                    }
+                    if elapsed == 0 {
+                        stagnant_spins += 1;
+                        if stagnant_spins >= MAX_STUCK_CLOCK_SPINS {
+                            let fault = self.timeout_fault();
+                            self.quarantine_in_flight(active);
+                            return Err(fault);
+                        }
+                    }
+                    spin_loop();
+                }
+                PollOutcome::Completed(done) => {
+                    let res = on_completed(done.transferred_bytes());
+                    self.slot_state = DmaSlotState::Idle(done.into_buf());
+                    res?;
+                    self.completed_ops = self.completed_ops.saturating_add(1);
+                    return Ok(());
+                }
+                PollOutcome::Faulted(faulted) => {
+                    let (fault, stuck) = faulted.into_parts();
+                    self.quarantine_in_flight(stuck);
+                    return Err(AhciFault::Dma(fault));
+                }
+            }
+        }
+    }
+
     fn execute_dma_transfer(
         &mut self,
         lba: u64,
         byte_len: usize,
         direction: DmaDirection,
         write_src: Option<&[u8]>,
-        read_dst: Option<&mut [u8]>,
+        mut read_dst: Option<&mut [u8]>,
+    ) -> Result<(), AhciFault> {
+        self.with_comreset_retry(|this| {
+            this.execute_dma_transfer_once(
+                lba,
+                byte_len,
+                direction,
+                write_src,
+                read_dst.as_deref_mut(),
+            )
+        })
+    }
+
+    fn execute_dma_transfer_once(
+        &mut self,
+        lba: u64,
+        byte_len: usize,
+        direction: DmaDirection,
+        write_src: Option<&[u8]>,
+        mut read_dst: Option<&mut [u8]>,
     ) -> Result<(), AhciFault> {
         let sectors = (byte_len / BLOCK_SIZE) as u64;
         if sectors == 0
@@ -597,38 +736,21 @@ impl<M: MmioBus, S: AhciDescriptorSink, D: DmaChannel, B: DmaStorage> AhciPort<M
             .write_port(PX_REG_SERR, 0xFFFF_FFFF)
             .and_then(|()| self.write_port(PX_REG_IS, 0xFFFF_FFFF))
             .and_then(|()| self.write_port(PX_REG_CI, 1))
-            .and_then(|()| self.wait_slot0_completion())
+            .and_then(|()| self.wait_slot0_completion(AHCI_IO_TIMEOUT_NS))
         {
             self.quarantine_in_flight(in_flight);
             return Err(err);
         }
 
-        let mut active = in_flight;
-        for _ in 0..self.poll_budget {
-            match active.poll(&mut self.dma) {
-                PollOutcome::Pending(still) => active = still,
-                PollOutcome::Completed(done) => {
-                    if let Some(dst) = read_dst {
-                        let bytes = done.transferred_bytes();
-                        if bytes.len() < dst.len() {
-                            self.slot_state = DmaSlotState::Idle(done.into_buf());
-                            return Err(AhciFault::Dma(DmaFault::OutOfBounds));
-                        }
-                        dst.copy_from_slice(&bytes[..dst.len()]);
-                    }
-                    self.slot_state = DmaSlotState::Idle(done.into_buf());
-                    self.completed_ops = self.completed_ops.saturating_add(1);
-                    return Ok(());
+        self.poll_dma_completion(in_flight, |bytes| {
+            if let Some(dst) = read_dst.as_deref_mut() {
+                if bytes.len() < dst.len() {
+                    return Err(AhciFault::Dma(DmaFault::OutOfBounds));
                 }
-                PollOutcome::Faulted(faulted) => {
-                    let (fault, stuck) = faulted.into_parts();
-                    self.quarantine_in_flight(stuck);
-                    return Err(AhciFault::Dma(fault));
-                }
+                dst.copy_from_slice(&bytes[..dst.len()]);
             }
-        }
-        self.quarantine_in_flight(active);
-        Err(AhciFault::Timeout)
+            Ok(())
+        })
     }
 
     /// Reads a full 4 KiB page (8 contiguous 512-byte sectors) starting at `start_lba` in one PRDT.
@@ -665,6 +787,10 @@ impl<M: MmioBus, S: AhciDescriptorSink, D: DmaChannel, B: DmaStorage> AhciPort<M
     /// capacity (preferring 48-bit LBA words `100..=103` over 28-bit LBA words `60..=61`), and
     /// updates `self.sector_count` on success.
     pub fn identify_sectors(&mut self) -> Result<u64, AhciFault> {
+        self.with_comreset_retry(Self::identify_sectors_once)
+    }
+
+    fn identify_sectors_once(&mut self) -> Result<u64, AhciFault> {
         let buf = self.take_idle_buf()?;
         let fis = FisRegH2D::identify();
         let Some(prdt) = AhciPrdtEntry::new(buf.bus_addr(), BLOCK_SIZE, true) else {
@@ -706,44 +832,33 @@ impl<M: MmioBus, S: AhciDescriptorSink, D: DmaChannel, B: DmaStorage> AhciPort<M
             .write_port(PX_REG_SERR, 0xFFFF_FFFF)
             .and_then(|()| self.write_port(PX_REG_IS, 0xFFFF_FFFF))
             .and_then(|()| self.write_port(PX_REG_CI, 1))
-            .and_then(|()| self.wait_slot0_completion())
+            .and_then(|()| self.wait_slot0_completion(AHCI_IO_TIMEOUT_NS))
         {
             self.quarantine_in_flight(in_flight);
             return Err(err);
         }
 
-        let mut active = in_flight;
-        for _ in 0..self.poll_budget {
-            match active.poll(&mut self.dma) {
-                PollOutcome::Pending(still) => active = still,
-                PollOutcome::Completed(done) => {
-                    let bytes = done.transferred_bytes();
-                    if bytes.len() < BLOCK_SIZE {
-                        self.slot_state = DmaSlotState::Idle(done.into_buf());
-                        return Err(AhciFault::Dma(DmaFault::OutOfBounds));
-                    }
-                    let mut identify_block = [0u8; BLOCK_SIZE];
-                    identify_block.copy_from_slice(&bytes[..BLOCK_SIZE]);
-                    self.slot_state = DmaSlotState::Idle(done.into_buf());
-                    self.completed_ops = self.completed_ops.saturating_add(1);
-                    let sectors = parse_identify_sectors(&identify_block)
-                        .ok_or(AhciFault::OutOfBounds { lba: 0, limit: 0 })?;
-                    self.sector_count = sectors;
-                    return Ok(sectors);
-                }
-                PollOutcome::Faulted(faulted) => {
-                    let (fault, stuck) = faulted.into_parts();
-                    self.quarantine_in_flight(stuck);
-                    return Err(AhciFault::Dma(fault));
-                }
+        let mut identify_block = [0u8; BLOCK_SIZE];
+        self.poll_dma_completion(in_flight, |bytes| {
+            if bytes.len() < BLOCK_SIZE {
+                return Err(AhciFault::Dma(DmaFault::OutOfBounds));
             }
-        }
-        self.quarantine_in_flight(active);
-        Err(AhciFault::Timeout)
+            identify_block.copy_from_slice(&bytes[..BLOCK_SIZE]);
+            Ok(())
+        })?;
+        let sectors = parse_identify_sectors(&identify_block)
+            .ok_or(AhciFault::OutOfBounds { lba: 0, limit: 0 })?;
+        self.sector_count = sectors;
+        Ok(sectors)
     }
 
-    /// Issues an ATA `FLUSH CACHE EXT` (`0xEA`) barrier to ensure all prior writes are durable.
+    /// Issues an ATA `FLUSH CACHE EXT` (`0xEA`) barrier (`30 s` deadline) to ensure all prior
+    /// writes are durable, attempting at most one `COMRESET` + retry on timeout.
     pub fn flush_cache(&mut self) -> Result<(), AhciFault> {
+        self.with_comreset_retry(Self::flush_cache_once)
+    }
+
+    fn flush_cache_once(&mut self) -> Result<(), AhciFault> {
         if self.is_quarantined() {
             return Err(AhciFault::Quarantined);
         }
@@ -759,15 +874,14 @@ impl<M: MmioBus, S: AhciDescriptorSink, D: DmaChannel, B: DmaStorage> AhciPort<M
         self.write_port(PX_REG_SERR, 0xFFFF_FFFF)?;
         self.write_port(PX_REG_IS, 0xFFFF_FFFF)?;
         self.write_port(PX_REG_CI, 1)?;
-        let flush_budget = self.poll_budget.saturating_mul(FLUSH_POLL_MULTIPLIER);
-        self.wait_slot0_completion_with_budget(flush_budget)?;
+        self.wait_slot0_completion(AHCI_FLUSH_TIMEOUT_NS)?;
         self.completed_ops = self.completed_ops.saturating_add(1);
         Ok(())
     }
 }
 
 impl<M: MmioBus, S: AhciDescriptorSink, D: DmaChannel, B: DmaStorage> BlockDevice
-    for AhciPort<M, S, D, B>
+    for AhciPort<'_, M, S, D, B>
 {
     fn block_count(&self) -> u64 {
         self.sector_count
@@ -797,6 +911,26 @@ impl<M: MmioBus, S: AhciDescriptorSink, D: DmaChannel, B: DmaStorage> BlockDevic
 
     fn flush(&mut self) -> Result<(), DeviceFault> {
         self.flush_cache().map_err(DeviceFault::from)
+    }
+}
+
+impl<M: MmioBus, S: AhciDescriptorSink, D: DmaChannel, B: DmaStorage> PageBlockDevice
+    for AhciPort<'_, M, S, D, B>
+{
+    fn read_page(
+        &mut self,
+        start: BlockId,
+        buf: &mut [u8; PAGE_BLOCK_BYTES],
+    ) -> Result<(), DeviceFault> {
+        AhciPort::read_page(self, start.raw(), buf).map_err(DeviceFault::from)
+    }
+
+    fn write_page(
+        &mut self,
+        start: BlockId,
+        buf: &[u8; PAGE_BLOCK_BYTES],
+    ) -> Result<(), DeviceFault> {
+        AhciPort::write_page(self, start.raw(), buf).map_err(DeviceFault::from)
     }
 }
 
@@ -989,7 +1123,8 @@ impl AhciDescriptorSink for FakeAhciDescriptors {
 }
 
 /// Deterministic zero-heap fake AHCI HBA MMIO register bank for host testing of probe,
-/// initialization, command issue, error injection (`TFES`), and hang/timeout quarantine (`R3`).
+/// initialization, command issue, error injection (`TFES`), `COMRESET` recovery, and hang/timeout
+/// quarantine (`R3`).
 pub struct FakeAhciMmio {
     cap: u32,
     ghc: u32,
@@ -1006,11 +1141,17 @@ pub struct FakeAhciMmio {
     px_tfd: u32,
     px_sig: u32,
     px_ssts: u32,
+    px_sctl: u32,
     px_serr: u32,
     px_ci: u32,
     inject_tfes: bool,
     inject_fatal_is: u32,
     inject_hang: bool,
+    transient_hangs: u32,
+    comreset_link_fails: bool,
+    comreset_asserted: bool,
+    comresets_observed: u64,
+    comreset_asserted_with_st_active: bool,
     delay_polls: usize,
     remaining_polls: Cell<usize>,
     fre_cleared_with_cr_active: bool,
@@ -1039,11 +1180,17 @@ impl FakeAhciMmio {
             px_tfd: 0,
             px_sig: SATA_SIG_ATA,
             px_ssts: 0x103, // IPM=1 (active), DET=3 (device present)
+            px_sctl: 0,
             px_serr: 0,
             px_ci: 0,
             inject_tfes: false,
             inject_fatal_is: 0,
             inject_hang: false,
+            transient_hangs: 0,
+            comreset_link_fails: false,
+            comreset_asserted: false,
+            comresets_observed: 0,
+            comreset_asserted_with_st_active: false,
             delay_polls: 0,
             remaining_polls: Cell::new(0),
             fre_cleared_with_cr_active: false,
@@ -1078,9 +1225,25 @@ impl FakeAhciMmio {
         self.inject_fatal_is = mask;
     }
 
-    /// Causes the next `PxCI` command bit to remain stuck at `1` (triggering timeout & quarantine).
+    /// Causes `PxCI` command bit 0 to remain stuck at `1` on every issued command (clearing `BSY`
+    /// and `CI` when disabled to simulate an external hardware reset).
     pub fn inject_command_hang(&mut self, enable: bool) {
         self.inject_hang = enable;
+        if !enable {
+            self.px_tfd &= !PX_TFD_BSY;
+            self.px_ci = 0;
+        }
+    }
+
+    /// Causes the next `count` commands to hang (`PxCI = 1`, `PxTFD.BSY = 1`) before subsequent
+    /// retries complete normally (used to verify `COMRESET` + 1× retry recovery).
+    pub fn inject_transient_hang(&mut self, count: u32) {
+        self.transient_hangs = count;
+    }
+
+    /// Simulates a dead SATA link whose `PxSSTS.DET` never returns to `3` after `COMRESET`.
+    pub fn inject_comreset_link_failure(&mut self, fail: bool) {
+        self.comreset_link_fails = fail;
     }
 
     /// Delays clearing `PxCI` bit 0 for `polls` reads to simulate spinning-HDD seek/spin-up latency.
@@ -1092,6 +1255,18 @@ impl FakeAhciMmio {
     #[must_use]
     pub const fn commands_issued(&self) -> u64 {
         self.commands_issued
+    }
+
+    /// Total complete `COMRESET` (`PxSCTL.DET=1 -> DET=0`) pulses observed.
+    #[must_use]
+    pub const fn comresets_observed(&self) -> u64 {
+        self.comresets_observed
+    }
+
+    /// Returns `true` if software ever asserted `PxSCTL.DET=1` while `PxCMD.ST` or `CR` was active.
+    #[must_use]
+    pub const fn comreset_asserted_with_st_active(&self) -> bool {
+        self.comreset_asserted_with_st_active
     }
 
     /// Configured 64-bit Command List Base (`PxCLB | (PxCLBU << 32)`).
@@ -1164,9 +1339,10 @@ impl MmioBus for FakeAhciMmio {
                     PX_REG_TFD => self.px_tfd,
                     PX_REG_SIG => self.px_sig,
                     PX_REG_SSTS => self.px_ssts,
+                    PX_REG_SCTL => self.px_sctl,
                     PX_REG_SERR => self.px_serr,
                     PX_REG_CI => {
-                        if self.px_ci != 0 && !self.inject_hang {
+                        if self.px_ci != 0 && !self.inject_hang && self.transient_hangs == 0 {
                             let rem = self.remaining_polls.get();
                             if rem > 0 {
                                 self.remaining_polls.set(rem - 1);
@@ -1212,6 +1388,30 @@ impl MmioBus for FakeAhciMmio {
                     PX_REG_IS => self.px_is &= !value,
                     PX_REG_IE => self.px_ie = value,
                     PX_REG_SERR => self.px_serr &= !value,
+                    PX_REG_SCTL => {
+                        self.px_sctl = value;
+                        match value & SCTL_DET_MASK {
+                            SCTL_DET_COMRESET => {
+                                if (self.px_cmd & (PX_CMD_ST | PX_CMD_CR)) != 0 {
+                                    self.comreset_asserted_with_st_active = true;
+                                }
+                                self.comreset_asserted = true;
+                                self.px_ssts &= !0x0F;
+                                self.px_ci = 0;
+                                self.px_tfd = 0;
+                                self.px_is = 0;
+                            }
+                            SCTL_DET_NONE if self.comreset_asserted => {
+                                self.comreset_asserted = false;
+                                self.comresets_observed = self.comresets_observed.saturating_add(1);
+                                if !self.comreset_link_fails {
+                                    self.px_ssts = 0x103;
+                                    self.px_sig = SATA_SIG_ATA;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     PX_REG_CMD => {
                         if (self.px_cmd & PX_CMD_CR) != 0 && (value & PX_CMD_FRE) == 0 {
                             self.fre_cleared_with_cr_active = true;
@@ -1237,12 +1437,19 @@ impl MmioBus for FakeAhciMmio {
                         } else if self.inject_fatal_is != 0 {
                             self.px_is |= self.inject_fatal_is;
                             self.px_ci = 1;
+                        } else if self.transient_hangs > 0 {
+                            self.transient_hangs -= 1;
+                            self.px_tfd = PX_TFD_BSY;
+                            self.px_ci = 1;
                         } else if self.inject_hang {
+                            self.px_tfd = PX_TFD_BSY;
                             self.px_ci = 1;
                         } else if self.delay_polls > 0 {
                             self.remaining_polls.set(self.delay_polls);
+                            self.px_tfd = 0;
                             self.px_ci = 1;
                         } else {
+                            self.px_tfd = 0;
                             self.px_ci = 0;
                         }
                     }
@@ -1276,6 +1483,7 @@ impl MmioBus for FakeAhciMmio {
 mod tests {
     use badger_abi::{CapSlot, DmaHandle, ExclusivePage};
     use badger_dma::{DmaPage, FakeDma, SafeDma};
+    use badger_x86_64::FakeNanoClock;
 
     use super::*;
     use crate::fis::{ATA_CMD_FLUSH_CACHE_EXT, ATA_CMD_READ_DMA_EX, ATA_CMD_WRITE_DMA_EX};
@@ -1299,6 +1507,7 @@ mod tests {
 
     #[test]
     fn ahci_port_probes_programs_64bit_rings_and_executes_block_and_page_dma() {
+        let clock = FakeNanoClock::stepping(0, 1_000);
         let mmio = FakeAhciMmio::with_active_sata_port(2);
         let desc = FakeAhciDescriptors::new();
         let dma = SafeDma::new(FakeDma::<8>::new());
@@ -1306,6 +1515,7 @@ mod tests {
             mmio,
             desc,
             dma,
+            &clock,
             DmaHandle::new(CapSlot::new(1)),
             test_layout(),
             test_buf(),
@@ -1332,20 +1542,23 @@ mod tests {
         // FakeDma returns the same DmaPage buffer contents on loopback
         assert_eq!(read_back, sector_data);
 
-        // 4 KiB (8-sector) page DMA write + read + ATA FLUSH CACHE EXT
+        // 4 KiB (8-sector) page DMA write + read via PageBlockDevice + ATA FLUSH CACHE EXT
         let page = [0x5Au8; PAGE_BLOCK_BYTES];
-        port.write_page(16, &page).unwrap();
+        PageBlockDevice::write_page(&mut port, BlockId::new(16), &page).unwrap();
         assert_eq!(port.descriptors().last_table()[12], 8); // 8 sectors
         let mut page_out = [0u8; PAGE_BLOCK_BYTES];
-        port.read_page(16, &mut page_out).unwrap();
+        PageBlockDevice::read_page(&mut port, BlockId::new(16), &mut page_out).unwrap();
         assert_eq!(page_out, page);
         port.flush().unwrap();
         assert_eq!(port.descriptors().last_table()[2], ATA_CMD_FLUSH_CACHE_EXT);
         assert_eq!(port.completed_ops(), 5);
+        assert_eq!(port.last_fault(), None);
     }
 
     #[test]
-    fn ahci_port_quarantines_in_flight_dma_on_hardware_hang_and_recovers_only_after_reset() {
+    fn ahci_port_quarantines_in_flight_dma_after_comreset_retry_and_captures_snapshot() {
+        // 1 s per clock read -> 10 s I/O deadline expires deterministically in 10 polls.
+        let clock = FakeNanoClock::stepping(0, 1_000_000_000);
         let mut mmio = FakeAhciMmio::with_active_sata_port(0);
         mmio.inject_command_hang(true);
         let desc = FakeAhciDescriptors::new();
@@ -1354,21 +1567,35 @@ mod tests {
             mmio,
             desc,
             dma,
+            &clock,
             DmaHandle::new(CapSlot::new(1)),
             test_layout(),
             test_buf(),
             64,
         )
-        .unwrap()
-        .with_poll_budget(8);
+        .unwrap();
 
-        // Trigger timeout during in-flight DMA -> port MUST quiesce (ST=0, FRE=0) & quarantine!
+        // Persistent hang: attempt 0 times out -> 1x COMRESET + DeviceResetProof -> retry times out
+        // -> aborts into quarantine (ST=0, FRE=0) with register snapshot preserved in last_fault.
         let err = port
             .write_block(BlockId::new(1), &[0x11u8; BLOCK_SIZE])
             .unwrap_err();
         assert_eq!(err, DeviceFault::Timeout);
         assert!(port.is_quarantined());
+        assert_eq!(port.comreset_count(), 1);
+        assert_eq!(port.mmio().comresets_observed(), 1);
+        assert!(!port.mmio().comreset_asserted_with_st_active());
+        assert_eq!(port.mmio().commands_issued(), 2);
         assert_eq!(port.mmio().px_cmd() & (PX_CMD_ST | PX_CMD_FRE), 0);
+        assert_eq!(
+            port.last_fault(),
+            Some(AhciFault::Timeout {
+                ci: 1,
+                tfd: PX_TFD_BSY,
+                is: 0,
+                ssts: 0x103,
+            })
+        );
 
         // Subsequent I/O while quarantined MUST be refused (`IoError` / `Quarantined`).
         let mut out = [0u8; BLOCK_SIZE];
@@ -1378,7 +1605,7 @@ mod tests {
         );
 
         // Wrong device reset proof MUST be rejected, keeping buffer quarantined.
-        let wrong_proof = DeviceResetProof::new(DmaHandle::new(CapSlot::new(9)), 1);
+        let wrong_proof = DeviceResetProof::new(DmaHandle::new(CapSlot::new(9)), 2);
         assert_eq!(
             port.recover_after_reset(&wrong_proof),
             Err(AhciFault::Quarantined)
@@ -1387,11 +1614,96 @@ mod tests {
 
         // After verified matching hardware reset proof, buffer is scrubbed & reclaimed cleanly.
         port.mmio.inject_command_hang(false);
-        let proof = DeviceResetProof::new(DmaHandle::new(CapSlot::new(1)), 1);
+        let proof = DeviceResetProof::new(DmaHandle::new(CapSlot::new(1)), 2);
         port.recover_after_reset(&proof).unwrap();
         assert!(!port.is_quarantined());
         port.write_block(BlockId::new(2), &[0x22u8; BLOCK_SIZE])
             .unwrap();
+        assert_eq!(port.last_fault(), None);
+    }
+
+    #[test]
+    fn ahci_transient_timeout_recovers_via_comreset_and_single_retry() {
+        // 500 us per clock read -> COMRESET 1 ms hold takes 2 polls, 10 s timeout takes 20_000 polls.
+        let clock = FakeNanoClock::stepping(0, 500_000);
+        let mut mmio = FakeAhciMmio::with_active_sata_port(0);
+        mmio.inject_transient_hang(1);
+        let mut port = AhciPort::probe_and_init(
+            mmio,
+            FakeAhciDescriptors::new(),
+            SafeDma::new(FakeDma::<8>::new()),
+            &clock,
+            DmaHandle::new(CapSlot::new(1)),
+            test_layout(),
+            test_buf(),
+            64,
+        )
+        .unwrap();
+
+        let payload = [0x3Cu8; BLOCK_SIZE];
+        port.write_block(BlockId::new(4), &payload).unwrap();
+        assert!(!port.is_quarantined());
+        assert_eq!(port.comreset_count(), 1);
+        assert_eq!(port.mmio().comresets_observed(), 1);
+        assert!(!port.mmio().comreset_asserted_with_st_active());
+        assert_eq!(port.mmio().commands_issued(), 2);
+        assert_eq!(port.completed_ops(), 1);
+        assert_eq!(port.last_fault(), None);
+
+        // Read back through loopback DMA confirms buffer was cleanly reclaimed and written.
+        let mut out = [0u8; BLOCK_SIZE];
+        port.read_block(BlockId::new(4), &mut out).unwrap();
+        assert_eq!(out, payload);
+    }
+
+    #[test]
+    fn ahci_comreset_link_loss_stays_quarantined_without_retrying() {
+        let clock = FakeNanoClock::stepping(0, 1_000_000_000);
+        let mut mmio = FakeAhciMmio::with_active_sata_port(0);
+        mmio.inject_transient_hang(1);
+        mmio.inject_comreset_link_failure(true);
+        let mut port = AhciPort::probe_and_init(
+            mmio,
+            FakeAhciDescriptors::new(),
+            SafeDma::new(FakeDma::<8>::new()),
+            &clock,
+            DmaHandle::new(CapSlot::new(1)),
+            test_layout(),
+            test_buf(),
+            64,
+        )
+        .unwrap();
+
+        assert_eq!(
+            port.write_block(BlockId::new(1), &[0x44u8; BLOCK_SIZE]),
+            Err(DeviceFault::Timeout)
+        );
+        assert!(port.is_quarantined());
+        assert_eq!(port.mmio().comresets_observed(), 1);
+        assert_eq!(port.mmio().commands_issued(), 1);
+    }
+
+    #[test]
+    fn ahci_flush_cache_honors_30s_deadline_longer_than_10s_io_deadline() {
+        // 1 s per poll: 15-poll delay exceeds 10 s I/O deadline but succeeds within 30 s flush.
+        let clock = FakeNanoClock::stepping(0, 1_000_000_000);
+        let mut mmio = FakeAhciMmio::with_active_sata_port(0);
+        mmio.inject_completion_delay(15);
+        let mut port = AhciPort::probe_and_init(
+            mmio,
+            FakeAhciDescriptors::new(),
+            SafeDma::new(FakeDma::<8>::new()),
+            &clock,
+            DmaHandle::new(CapSlot::new(1)),
+            test_layout(),
+            test_buf(),
+            64,
+        )
+        .unwrap();
+
+        port.flush_cache().unwrap();
+        assert_eq!(port.comreset_count(), 0);
+        assert_eq!(port.completed_ops(), 1);
     }
 
     #[test]
@@ -1446,11 +1758,13 @@ mod tests {
 
     #[test]
     fn ahci_takeover_follows_spec_quiesce_start_order_and_masks_interrupts() {
+        let clock = FakeNanoClock::stepping(0, 1_000);
         let mmio = FakeAhciMmio::with_active_sata_port(0).with_firmware_running();
         let port = AhciPort::probe_and_init(
             mmio,
             FakeAhciDescriptors::new(),
             SafeDma::new(FakeDma::<8>::new()),
+            &clock,
             DmaHandle::new(CapSlot::new(1)),
             test_layout(),
             test_buf(),
@@ -1470,15 +1784,15 @@ mod tests {
 
     #[test]
     fn ahci_tolerates_slow_spinning_hdd_reads_and_reports_fatal_hbfs_immediately() {
-        const { assert!(DEFAULT_POLL_BUDGET >= 16_777_216) };
-
+        // 70_000 polls * 100 us = 7 s (< 10 s I/O deadline) -> must succeed without timeout.
+        let clock = FakeNanoClock::stepping(0, 100_000);
         let mut mmio = FakeAhciMmio::with_active_sata_port(0);
-        // Exceeds the old 65_536 poll budget that caused spinning SATA HDD timeouts on real PCs.
         mmio.inject_completion_delay(70_000);
         let mut port = AhciPort::probe_and_init(
             mmio,
             FakeAhciDescriptors::new(),
             SafeDma::new(FakeDma::<8>::new()),
+            &clock,
             DmaHandle::new(CapSlot::new(1)),
             test_layout(),
             test_buf(),
@@ -1499,10 +1813,18 @@ mod tests {
             Err(DeviceFault::IoError)
         );
         assert!(port.is_quarantined());
+        assert_eq!(
+            port.last_fault(),
+            Some(AhciFault::CommandError {
+                tfd: 0,
+                is: crate::regs::PX_IS_HBFS,
+            })
+        );
     }
 
     #[test]
     fn ahci_32bit_only_hba_rejects_above_4gib_dma_addresses() {
+        let clock = FakeNanoClock::stepping(0, 1_000);
         let mmio = FakeAhciMmio::with_active_sata_port(0).without_64bit_addressing();
         let high_layout = AhciPortDmaLayout::new(
             DmaAddress::new(0x0000_0001_0010_0000),
@@ -1514,6 +1836,7 @@ mod tests {
             mmio,
             FakeAhciDescriptors::new(),
             SafeDma::new(FakeDma::<8>::new()),
+            &clock,
             DmaHandle::new(CapSlot::new(1)),
             high_layout,
             test_buf(),

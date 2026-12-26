@@ -6,9 +6,10 @@
 use badger_abi::LanguageTag;
 use badger_compositor::{
     Framebuffer, GatePowerMenuState, GatePowerOption, GateRenderReport, InputEvent,
-    InstallerCommand, InstallerCompositor, InstallerInputControls, InstallerIssue, InstallerMode,
-    InstallerPhase, InstallerProgress, InstallerScene, InstallerTarget, InstallerView,
-    LanguageFocus, OutcomeFocus, PreFlightErrorFocus, ReviewFocus, VisualPreferences,
+    InstallerCommand, InstallerCompositor, InstallerDetail, InstallerInputControls, InstallerIssue,
+    InstallerMode, InstallerPhase, InstallerProgress, InstallerScene, InstallerTarget,
+    InstallerView, LanguageFocus, OutcomeFocus, PreFlightErrorFocus, ReviewFocus,
+    VisualPreferences,
 };
 use badger_core::PowerTransition;
 
@@ -20,8 +21,29 @@ use crate::{KeyboardLayout, ScreenSize};
 pub enum InstallerProbe {
     /// USB update package and target internal SATA disk passed all pre-flight checks.
     Ready(InstallerTarget),
-    /// Pre-flight probe failed; shown calmly in the user's selected language on Step 2.
-    Unavailable(InstallerIssue),
+    /// Pre-flight probe failed; shown calmly in the user's selected language on Step 2 with an
+    /// optional compact single-line technical diagnostic detail for COM1-less PCs.
+    Unavailable {
+        issue: InstallerIssue,
+        detail: InstallerDetail,
+    },
+}
+
+impl InstallerProbe {
+    /// Secondary constructor for a pre-flight failure without extra technical detail.
+    #[must_use]
+    pub const fn unavailable(issue: InstallerIssue) -> Self {
+        Self::Unavailable {
+            issue,
+            detail: InstallerDetail::empty(),
+        }
+    }
+
+    /// Secondary constructor attaching a compact single-line technical diagnostic detail.
+    #[must_use]
+    pub const fn unavailable_with_detail(issue: InstallerIssue, detail: InstallerDetail) -> Self {
+        Self::Unavailable { issue, detail }
+    }
 }
 
 /// Typed outcome returned after applying one [`InputEvent`] to [`InstallerWizard`].
@@ -172,10 +194,22 @@ impl InstallerWizard {
     /// Transitions Step 3 (`Installing`) to Step 3 (`WriteError`) preserving `mode` so recovery
     /// copy remains factually accurate for Fresh Install vs. A/B Update.
     pub fn report_failure(&mut self, issue: InstallerIssue, mode: InstallerMode) {
+        self.report_failure_with_detail(issue, mode, InstallerDetail::empty());
+    }
+
+    /// Transitions Step 3 (`Installing`) to Step 3 (`WriteError`) with a compact single-line
+    /// technical diagnostic detail shown in muted typography (essential on COM1-less hardware).
+    pub fn report_failure_with_detail(
+        &mut self,
+        issue: InstallerIssue,
+        mode: InstallerMode,
+        detail: InstallerDetail,
+    ) {
         self.power_menu = GatePowerMenuState::Closed;
         self.view = InstallerView::WriteError {
             issue,
             mode,
+            detail,
             focus: OutcomeFocus::Restart,
         };
     }
@@ -245,10 +279,13 @@ impl InstallerWizard {
                         target,
                         focus: ReviewFocus::Confirm,
                     },
-                    InstallerProbe::Unavailable(issue) => InstallerView::PreFlightError {
-                        issue,
-                        focus: PreFlightErrorFocus::Restart,
-                    },
+                    InstallerProbe::Unavailable { issue, detail } => {
+                        InstallerView::PreFlightError {
+                            issue,
+                            detail,
+                            focus: PreFlightErrorFocus::Restart,
+                        }
+                    }
                 };
                 InstallerOutcome::Changed
             }
@@ -434,8 +471,11 @@ mod tests {
     #[test]
     fn preflight_error_offers_back_shutdown_and_restart_directly_on_card() {
         let screen = ScreenSize::new(520, 360);
+        let detail = InstallerDetail::from_args(format_args!(
+            "AHCI timeout ci=0x1 tfd=0x80 is=0x0 ssts=0x103"
+        ));
         let mut wizard = InstallerWizard::new(
-            InstallerProbe::Unavailable(InstallerIssue::NoTargetDisk),
+            InstallerProbe::unavailable_with_detail(InstallerIssue::NoTargetDisk, detail),
             VisualPreferences::standard(),
         );
         assert_eq!(
@@ -446,6 +486,7 @@ mod tests {
             wizard.view(),
             InstallerView::PreFlightError {
                 issue: InstallerIssue::NoTargetDisk,
+                detail,
                 focus: PreFlightErrorFocus::Restart,
             }
         );
@@ -486,12 +527,18 @@ mod tests {
             wizard.apply(InputEvent::Key(KeyStroke::plain(KeyCode::Enter)), screen),
             InstallerOutcome::StartInstall
         );
-        wizard.report_failure(InstallerIssue::VerifyFailed, InstallerMode::FreshInstall);
+        let detail = InstallerDetail::from_args(format_args!("SHA-256 readback mismatch"));
+        wizard.report_failure_with_detail(
+            InstallerIssue::VerifyFailed,
+            InstallerMode::FreshInstall,
+            detail,
+        );
         assert_eq!(
             wizard.view(),
             InstallerView::WriteError {
                 issue: InstallerIssue::VerifyFailed,
                 mode: InstallerMode::FreshInstall,
+                detail,
                 focus: OutcomeFocus::Restart,
             }
         );

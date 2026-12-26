@@ -1299,8 +1299,8 @@ fn x86_64_ring3_elf64_ipc_move_freeze_and_page_fault_isolation() {
 fn eeepc_1015px_mcfg_ahci_badger_store_encrypted_realm_power_loss_and_dma_quarantine() {
     use badger_abi::{CapSlot, DmaHandle, ExclusivePage};
     use badger_ahci::{
-        AhciFault, AhciPort, AhciPortDmaLayout, FakeAhciDescriptors, FakeAhciMmio,
-        PartitionedBlockDevice, PX_CMD_FRE, PX_CMD_ST,
+        AhciFault, AhciPort, AhciPortDmaLayout, FakeAhciDescriptors, FakeAhciMmio, FakeNanoClock,
+        PartitionedBlockDevice, PX_CMD_FRE, PX_CMD_ST, PX_TFD_BSY,
     };
     use badger_dma::{DeviceResetProof, DmaAddress, DmaBuf, DmaPage, FakeDma, SafeDma};
     use badger_storage::{
@@ -1362,27 +1362,38 @@ fn eeepc_1015px_mcfg_ahci_badger_store_encrypted_realm_power_loss_and_dma_quaran
         DmaAddress::new(0x0020_0000),
     );
     let dma_handle = DmaHandle::new(CapSlot::new(2));
+    let ahci_clock = FakeNanoClock::stepping(0, 1_000_000_000);
     let mut ahci_mmio = FakeAhciMmio::with_active_sata_port(0);
     ahci_mmio.inject_command_hang(true);
     let mut ahci_port = AhciPort::probe_and_init(
         ahci_mmio,
         FakeAhciDescriptors::new(),
         SafeDma::new(FakeDma::<16>::new()),
+        &ahci_clock,
         dma_handle,
         layout,
         buf,
         256,
     )
-    .unwrap()
-    .with_poll_budget(4);
+    .unwrap();
 
     assert_eq!(
         ahci_port.write_block(BlockId::new(1), &[0x77u8; BLOCK_SIZE]),
         Err(DeviceFault::Timeout)
     );
     assert!(ahci_port.is_quarantined());
+    assert_eq!(ahci_port.comreset_count(), 1);
+    assert_eq!(
+        ahci_port.last_fault(),
+        Some(AhciFault::Timeout {
+            ci: 1,
+            tfd: PX_TFD_BSY,
+            is: 0,
+            ssts: 0x103,
+        })
+    );
     assert_eq!(ahci_port.mmio().px_cmd() & (PX_CMD_ST | PX_CMD_FRE), 0);
-    let wrong_proof = DeviceResetProof::new(DmaHandle::new(CapSlot::new(99)), 1);
+    let wrong_proof = DeviceResetProof::new(DmaHandle::new(CapSlot::new(99)), 2);
     assert_eq!(
         ahci_port.recover_after_reset(&wrong_proof),
         Err(AhciFault::Quarantined)

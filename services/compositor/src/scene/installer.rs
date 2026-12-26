@@ -25,6 +25,9 @@ use crate::theme::DesktopTheme;
 
 /// Maximum formatted bytes for a stack-allocated [`DiskSizeLabel`] (`"1024 GiB"`).
 const DISK_SIZE_BUF_LEN: usize = 24;
+/// Maximum UTF-8 bytes for a single-line technical diagnostic shown on installer error screens
+/// (for COM1-less PCs such as the Asus Eee PC Seashell).
+pub const INSTALLER_DETAIL_MAX_BYTES: usize = 64;
 
 /// UTF-8-safe, zero-heap fixed-capacity text buffer advancing strictly on Unicode scalar (`char`)
 /// boundaries so multi-byte characters (`Ä`/`Ö`/`Ü`/`ß`) can never be split mid-sequence.
@@ -69,6 +72,63 @@ impl<const N: usize> Write for FixedText<N> {
             self.len += encoded.len();
         }
         Ok(())
+    }
+}
+
+/// Immutable single-line technical diagnostic detail displayed in muted typography on installer
+/// error screens so users on COM1-less hardware (e.g. Asus Eee PC Seashell) can see hardware
+/// fault snapshots without leaving the graphical wizard (`R14`, zero heap).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct InstallerDetail {
+    text: FixedText<INSTALLER_DETAIL_MAX_BYTES>,
+}
+
+impl InstallerDetail {
+    /// Code-free primary constructor from a pre-populated [`FixedText`].
+    #[must_use]
+    pub const fn new(text: FixedText<INSTALLER_DETAIL_MAX_BYTES>) -> Self {
+        Self { text }
+    }
+
+    /// Empty diagnostic (renders no technical detail line).
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self::new(FixedText::empty())
+    }
+
+    /// Formats `args` into a UTF-8-safe single-line diagnostic (sanitizing control/newline chars).
+    #[must_use]
+    pub fn from_args(args: fmt::Arguments<'_>) -> Self {
+        struct SingleLineWriter<'a>(&'a mut FixedText<INSTALLER_DETAIL_MAX_BYTES>);
+        impl Write for SingleLineWriter<'_> {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                for ch in s.chars() {
+                    let clean = if ch == '\r' || ch == '\n' || ch == '\t' {
+                        ' '
+                    } else {
+                        ch
+                    };
+                    let mut enc = [0u8; 4];
+                    let _ = self.0.write_str(clean.encode_utf8(&mut enc));
+                }
+                Ok(())
+            }
+        }
+        let mut text = FixedText::empty();
+        let _ = write!(SingleLineWriter(&mut text), "{args}");
+        Self::new(text)
+    }
+
+    /// Borrowed UTF-8 diagnostic line (empty when absent).
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.text.as_str()
+    }
+
+    /// Returns `true` when no technical detail line is present.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.text.as_str().is_empty()
     }
 }
 
@@ -495,6 +555,7 @@ pub enum InstallerView {
     /// Step 2 (Error): Pre-flight package/disk issue before any sector was written.
     PreFlightError {
         issue: InstallerIssue,
+        detail: InstallerDetail,
         focus: PreFlightErrorFocus,
     },
     /// Step 3: Non-interactive disk write & SHA-256 verification progress.
@@ -512,6 +573,7 @@ pub enum InstallerView {
     WriteError {
         issue: InstallerIssue,
         mode: InstallerMode,
+        detail: InstallerDetail,
         focus: OutcomeFocus,
     },
 }
@@ -580,8 +642,13 @@ impl InstallerView {
                 target,
                 focus: focus.next(),
             },
-            Self::PreFlightError { issue, focus } => Self::PreFlightError {
+            Self::PreFlightError {
                 issue,
+                detail,
+                focus,
+            } => Self::PreFlightError {
+                issue,
+                detail,
                 focus: focus.next(),
             },
             Self::Complete {
@@ -593,9 +660,15 @@ impl InstallerView {
                 mode,
                 focus: focus.next(),
             },
-            Self::WriteError { issue, mode, focus } => Self::WriteError {
+            Self::WriteError {
                 issue,
                 mode,
+                detail,
+                focus,
+            } => Self::WriteError {
+                issue,
+                mode,
+                detail,
                 focus: focus.next(),
             },
             Self::Installing { .. } => self,
@@ -615,8 +688,13 @@ impl InstallerView {
                 target,
                 focus: focus.step(),
             },
-            Self::PreFlightError { issue, focus } => Self::PreFlightError {
+            Self::PreFlightError {
                 issue,
+                detail,
+                focus,
+            } => Self::PreFlightError {
+                issue,
+                detail,
                 focus: focus.step(dir),
             },
             Self::Complete {
@@ -628,9 +706,15 @@ impl InstallerView {
                 mode,
                 focus: focus.step(),
             },
-            Self::WriteError { issue, mode, focus } => Self::WriteError {
+            Self::WriteError {
                 issue,
                 mode,
+                detail,
+                focus,
+            } => Self::WriteError {
+                issue,
+                mode,
+                detail,
                 focus: focus.step(),
             },
             Self::Installing { .. } => self,
@@ -657,8 +741,13 @@ impl InstallerView {
                     ReviewFocus::PowerTrigger
                 },
             },
-            Self::PreFlightError { issue, focus } => Self::PreFlightError {
+            Self::PreFlightError {
                 issue,
+                detail,
+                focus,
+            } => Self::PreFlightError {
+                issue,
+                detail,
                 focus: if focus == PreFlightErrorFocus::PowerTrigger {
                     PreFlightErrorFocus::Restart
                 } else {
@@ -678,9 +767,15 @@ impl InstallerView {
                     OutcomeFocus::PowerTrigger
                 },
             },
-            Self::WriteError { issue, mode, focus } => Self::WriteError {
+            Self::WriteError {
                 issue,
                 mode,
+                detail,
+                focus,
+            } => Self::WriteError {
+                issue,
+                mode,
+                detail,
                 focus: if focus == OutcomeFocus::PowerTrigger {
                     OutcomeFocus::Restart
                 } else {
@@ -703,8 +798,9 @@ impl InstallerView {
                 target,
                 focus: ReviewFocus::PowerTrigger,
             },
-            Self::PreFlightError { issue, .. } => Self::PreFlightError {
+            Self::PreFlightError { issue, detail, .. } => Self::PreFlightError {
                 issue,
+                detail,
                 focus: PreFlightErrorFocus::PowerTrigger,
             },
             Self::Complete {
@@ -714,9 +810,15 @@ impl InstallerView {
                 mode,
                 focus: OutcomeFocus::PowerTrigger,
             },
-            Self::WriteError { issue, mode, .. } => Self::WriteError {
+            Self::WriteError {
                 issue,
                 mode,
+                detail,
+                ..
+            } => Self::WriteError {
+                issue,
+                mode,
+                detail,
                 focus: OutcomeFocus::PowerTrigger,
             },
             Self::Installing { .. } => self,
@@ -1862,6 +1964,7 @@ mod tests {
     fn step_badge_states_reflect_preflight_error_write_error_and_completion_honestly() {
         let preflight = InstallerView::PreFlightError {
             issue: InstallerIssue::NoTargetDisk,
+            detail: InstallerDetail::from_args(format_args!("AHCI timeout ci=0x1 tfd=0x80")),
             focus: PreFlightErrorFocus::Restart,
         };
         assert_eq!(
@@ -1889,6 +1992,7 @@ mod tests {
         let write_err = InstallerView::WriteError {
             issue: InstallerIssue::WriteFailed,
             mode: InstallerMode::FreshInstall,
+            detail: InstallerDetail::empty(),
             focus: OutcomeFocus::Restart,
         };
         assert_eq!(
@@ -1959,6 +2063,7 @@ mod tests {
         let controls = InstallerInputControls::for_screen(screen, GatePowerMenuState::Closed);
         let view = InstallerView::PreFlightError {
             issue: InstallerIssue::NoTargetDisk,
+            detail: InstallerDetail::empty(),
             focus: PreFlightErrorFocus::Restart,
         };
         assert_eq!(

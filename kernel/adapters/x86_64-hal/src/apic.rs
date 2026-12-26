@@ -7,6 +7,8 @@
 
 #![forbid(unsafe_code)]
 
+use core::cell::Cell;
+
 use badger_core::{
     ComparatorSchedule, CounterClock, CounterFrequency, IrqChip, IrqFault, IrqLine, Timer,
     TimerFault, TimerQuantum,
@@ -697,10 +699,111 @@ impl<L: MmioBus, H: MmioBus> ApicTimerCalibrator<L, H> {
     }
 }
 
+/// Femtoseconds per nanosecond (`10^6`).
+const FEMTOS_PER_NANOSECOND: u128 = 1_000_000;
+
+/// Narrow, dyn-compatible monotonic nanosecond clock contract (`R15`, `R16`, 1 method).
+pub trait NanoClock {
+    /// Returns monotonically non-decreasing elapsed nanoseconds.
+    fn now_ns(&self) -> u64;
+}
+
+impl<C: NanoClock + ?Sized> NanoClock for &C {
+    fn now_ns(&self) -> u64 {
+        (**self).now_ns()
+    }
+}
+
+/// Deterministic zero-heap fake [`NanoClock`] supporting both manual advances and automatic
+/// per-read increments for host timeout and reset-delay tests (`R16`).
+pub struct FakeNanoClock {
+    now_ns: Cell<u64>,
+    step_ns: u64,
+}
+
+impl FakeNanoClock {
+    /// Primary code-free constructor with an optional per-read step increment.
+    #[must_use]
+    pub const fn stepping(start_ns: u64, step_ns: u64) -> Self {
+        Self {
+            now_ns: Cell::new(start_ns),
+            step_ns,
+        }
+    }
+
+    /// Secondary constructor creating a manually controlled fake clock starting at `start_ns`.
+    #[must_use]
+    pub const fn new(start_ns: u64) -> Self {
+        Self::stepping(start_ns, 0)
+    }
+
+    /// Manually advances the clock by `delta_ns` nanoseconds.
+    pub fn advance_ns(&self, delta_ns: u64) {
+        self.now_ns.set(self.now_ns.get().saturating_add(delta_ns));
+    }
+
+    /// Inspects the current nanosecond reading without advancing by `step_ns`.
+    #[must_use]
+    pub fn peek_ns(&self) -> u64 {
+        self.now_ns.get()
+    }
+}
+
+impl NanoClock for FakeNanoClock {
+    fn now_ns(&self) -> u64 {
+        let cur = self.now_ns.get();
+        if self.step_ns > 0 {
+            self.now_ns.set(cur.saturating_add(self.step_ns));
+        }
+        cur
+    }
+}
+
+/// Monotonic [`NanoClock`] backed by an ACPI [`HpetClock`], extending 32-bit or 64-bit hardware
+/// counters across wraparound boundaries with zero heap and zero `unsafe`.
+pub struct HpetNanoClock<B> {
+    hpet: HpetClock<B>,
+    period_fs: u32,
+    last_raw: Cell<u64>,
+    accumulated_ticks: Cell<u64>,
+}
+
+impl<B: MmioBus> HpetNanoClock<B> {
+    /// Enables `hpet`, reads its architectural femtosecond period and baseline counter, and
+    /// returns a monotonic nanosecond clock starting at `0 ns`.
+    pub fn start(mut hpet: HpetClock<B>) -> Result<Self, BusFault> {
+        hpet.enable()?;
+        let period_fs = hpet.period_fs()?;
+        let initial_raw = hpet.counter()?;
+        Ok(Self {
+            hpet,
+            period_fs,
+            last_raw: Cell::new(initial_raw),
+            accumulated_ticks: Cell::new(0),
+        })
+    }
+
+    /// Advertised HPET tick period in femtoseconds.
+    #[must_use]
+    pub const fn period_fs(&self) -> u32 {
+        self.period_fs
+    }
+}
+
+impl<B: MmioBus> NanoClock for HpetNanoClock<B> {
+    fn now_ns(&self) -> u64 {
+        let prev = self.last_raw.get();
+        let cur = self.hpet.counter().unwrap_or(prev);
+        let delta = self.hpet.elapsed(prev, cur);
+        let total_ticks = self.accumulated_ticks.get().saturating_add(delta);
+        self.last_raw.set(cur);
+        self.accumulated_ticks.set(total_ticks);
+        ((u128::from(total_ticks) * u128::from(self.period_fs)) / FEMTOS_PER_NANOSECOND) as u64
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use core::cell::Cell;
-
     use super::*;
     use crate::io::{BoundedMmio, BoundedPortBus, FakeMmioBus, FakePortBus};
 
@@ -838,5 +941,35 @@ mod tests {
         assert_eq!(delta, 10_000_000);
         timer.disarm().unwrap();
         assert!(timer.harvest_tick().is_none());
+    }
+
+    #[test]
+    fn hpet_nano_clock_handles_32bit_counter_wraparound_monotonically() {
+        // 100 ns per tick (10 MHz) starting right before 32-bit wraparound.
+        let bus = SteppingHpetBus {
+            period_fs: 100_000_000,
+            step_per_read: 20,
+            counter: Cell::new(u64::from(u32::MAX) - 9),
+            conf: 0,
+        };
+        let clock = HpetNanoClock::start(HpetClock::new(bus, false)).unwrap();
+        let dyn_clock: &dyn NanoClock = &clock;
+        // Start consumed initial counter (`u32::MAX - 9`); next read returns `10` (delta = 20 ticks).
+        assert_eq!(dyn_clock.now_ns(), 2_000);
+        // Second read advances another 20 ticks -> 4_000 ns total.
+        assert_eq!(dyn_clock.now_ns(), 4_000);
+    }
+
+    #[test]
+    fn fake_nano_clock_supports_stepping_and_manual_advances() {
+        let manual = FakeNanoClock::new(100);
+        assert_eq!(manual.now_ns(), 100);
+        manual.advance_ns(50);
+        assert_eq!(manual.now_ns(), 150);
+
+        let stepping = FakeNanoClock::stepping(0, 1_000_000);
+        assert_eq!(stepping.now_ns(), 0);
+        assert_eq!(stepping.now_ns(), 1_000_000);
+        assert_eq!(stepping.now_ns(), 2_000_000);
     }
 }

@@ -21,6 +21,10 @@ use badger_store::{BlockDevice, BlockId, ContentHash, DeviceFault, Sha256, BLOCK
 
 /// Standard GPT logical sector size in bytes.
 pub const GPT_SECTOR_BYTES: usize = BLOCK_SIZE;
+/// Number of 512-byte sectors transferred per 4 KiB page DMA command (`8`).
+pub const UPDATE_PAGE_SECTORS: u64 = 8;
+/// 4 KiB page batch transfer size in bytes (`8 * 512 = 4096`).
+pub const UPDATE_PAGE_BYTES: usize = (UPDATE_PAGE_SECTORS as usize) * GPT_SECTOR_BYTES;
 /// Fixed 8-byte GPT header signature (`"EFI PART"`).
 pub const GPT_SIGNATURE: [u8; 8] = *b"EFI PART";
 /// UEFI GPT specification revision 1.0 (`0x0001_0000`).
@@ -1007,16 +1011,88 @@ impl UpdateProgress for NullUpdateProgress {
     fn on_stage(&mut self, _stage: UpdateStage) {}
 }
 
-/// Partition-confined [`BlockDevice`] wrapper preventing [`DiskUpdater`] from ever writing
+/// Optional 4 KiB page-batch I/O extension over [`BlockDevice`] (2 methods, dyn-compatible, `R15`),
+/// allowing drivers such as `badger-ahci` to issue 8-sector PRDT transfers while falling back
+/// transparently to 512-byte [`BlockDevice`] calls on devices without native page batching.
+pub trait PageBlockDevice: BlockDevice {
+    /// Reads 8 contiguous 512-byte blocks (`4096` bytes) starting at `start`.
+    fn read_page(
+        &mut self,
+        start: BlockId,
+        buf: &mut [u8; UPDATE_PAGE_BYTES],
+    ) -> Result<(), DeviceFault> {
+        let (sectors, _) = buf.as_chunks_mut::<GPT_SECTOR_BYTES>();
+        for (i, sec) in sectors.iter_mut().enumerate() {
+            self.read_block(BlockId::new(start.raw() + i as u64), sec)?;
+        }
+        Ok(())
+    }
+
+    /// Writes 8 contiguous 512-byte blocks (`4096` bytes) starting at `start`.
+    fn write_page(
+        &mut self,
+        start: BlockId,
+        buf: &[u8; UPDATE_PAGE_BYTES],
+    ) -> Result<(), DeviceFault> {
+        let (sectors, _) = buf.as_chunks::<GPT_SECTOR_BYTES>();
+        for (i, sec) in sectors.iter().enumerate() {
+            self.write_block(BlockId::new(start.raw() + i as u64), sec)?;
+        }
+        Ok(())
+    }
+}
+
+impl<D: PageBlockDevice + ?Sized> PageBlockDevice for &mut D {
+    fn read_page(
+        &mut self,
+        start: BlockId,
+        buf: &mut [u8; UPDATE_PAGE_BYTES],
+    ) -> Result<(), DeviceFault> {
+        (**self).read_page(start, buf)
+    }
+
+    fn write_page(
+        &mut self,
+        start: BlockId,
+        buf: &[u8; UPDATE_PAGE_BYTES],
+    ) -> Result<(), DeviceFault> {
+        (**self).write_page(start, buf)
+    }
+}
+
+/// Thin 512-byte fallback bridge adapting any [`BlockDevice`] to [`PageBlockDevice`].
+struct SectorFallbackDevice<'a>(&'a mut dyn BlockDevice);
+
+impl BlockDevice for SectorFallbackDevice<'_> {
+    fn block_count(&self) -> u64 {
+        self.0.block_count()
+    }
+
+    fn read_block(&mut self, id: BlockId, buf: &mut [u8; BLOCK_SIZE]) -> Result<(), DeviceFault> {
+        self.0.read_block(id, buf)
+    }
+
+    fn write_block(&mut self, id: BlockId, buf: &[u8; BLOCK_SIZE]) -> Result<(), DeviceFault> {
+        self.0.write_block(id, buf)
+    }
+
+    fn flush(&mut self) -> Result<(), DeviceFault> {
+        self.0.flush()
+    }
+}
+
+impl PageBlockDevice for SectorFallbackDevice<'_> {}
+
+/// Partition-confined [`PageBlockDevice`] wrapper preventing [`DiskUpdater`] from ever writing
 /// outside the explicitly targeted LBA slice `[start_lba .. start_lba + len_sectors)`.
 struct ConfinedBlockSlice<'a> {
-    disk: &'a mut dyn BlockDevice,
+    disk: &'a mut dyn PageBlockDevice,
     start_lba: u64,
     len_sectors: u64,
 }
 
 impl<'a> ConfinedBlockSlice<'a> {
-    const fn new(disk: &'a mut dyn BlockDevice, start_lba: u64, len_sectors: u64) -> Self {
+    const fn new(disk: &'a mut dyn PageBlockDevice, start_lba: u64, len_sectors: u64) -> Self {
         Self {
             disk,
             start_lba,
@@ -1035,6 +1111,24 @@ impl<'a> ConfinedBlockSlice<'a> {
             .read_block(BlockId::new(self.start_lba + rel_lba), buf)
     }
 
+    fn read_page_rel(
+        &mut self,
+        rel_lba: u64,
+        buf: &mut [u8; UPDATE_PAGE_BYTES],
+    ) -> Result<(), DeviceFault> {
+        if rel_lba
+            .checked_add(UPDATE_PAGE_SECTORS)
+            .is_none_or(|end| end > self.len_sectors)
+        {
+            return Err(DeviceFault::OutOfBounds {
+                block: BlockId::new(rel_lba),
+                limit: self.len_sectors,
+            });
+        }
+        self.disk
+            .read_page(BlockId::new(self.start_lba + rel_lba), buf)
+    }
+
     fn write_rel(&mut self, rel_lba: u64, buf: &[u8; BLOCK_SIZE]) -> Result<(), DeviceFault> {
         if rel_lba >= self.len_sectors {
             return Err(DeviceFault::OutOfBounds {
@@ -1044,6 +1138,24 @@ impl<'a> ConfinedBlockSlice<'a> {
         }
         self.disk
             .write_block(BlockId::new(self.start_lba + rel_lba), buf)
+    }
+
+    fn write_page_rel(
+        &mut self,
+        rel_lba: u64,
+        buf: &[u8; UPDATE_PAGE_BYTES],
+    ) -> Result<(), DeviceFault> {
+        if rel_lba
+            .checked_add(UPDATE_PAGE_SECTORS)
+            .is_none_or(|end| end > self.len_sectors)
+        {
+            return Err(DeviceFault::OutOfBounds {
+                block: BlockId::new(rel_lba),
+                limit: self.len_sectors,
+            });
+        }
+        self.disk
+            .write_page(BlockId::new(self.start_lba + rel_lba), buf)
     }
 
     fn flush(&mut self) -> Result<(), DeviceFault> {
@@ -1507,6 +1619,19 @@ impl DiskUpdater {
         package: &UpdatePackage<'_>,
         progress: &mut dyn UpdateProgress,
     ) -> Result<UpdateOutcome, UpdateFault> {
+        let mut fallback = SectorFallbackDevice(disk);
+        self.apply_paged(&mut fallback, package, progress)
+    }
+
+    /// Executes the verified install or A/B slot update against a [`PageBlockDevice`], using 4 KiB
+    /// (8-sector) page DMA commands for boot-slot writes and SHA-256 readback verification with
+    /// automatic 512-byte sector fallback for any trailing non-page-aligned sectors.
+    pub fn apply_paged(
+        &self,
+        disk: &mut dyn PageBlockDevice,
+        package: &UpdatePackage<'_>,
+        progress: &mut dyn UpdateProgress,
+    ) -> Result<UpdateOutcome, UpdateFault> {
         let plan = self.inspect(disk, package)?;
         let layout = plan.layout();
         let target_slot = plan.target_slot();
@@ -1566,7 +1691,7 @@ impl DiskUpdater {
     }
 
     fn stage2_matches_disk(
-        disk: &mut dyn BlockDevice,
+        disk: &mut dyn PageBlockDevice,
         layout: GptDiskLayout,
         stage2: &[u8],
         expected_hash: ContentHash,
@@ -1588,7 +1713,7 @@ impl DiskUpdater {
     }
 
     fn write_stage2(
-        disk: &mut dyn BlockDevice,
+        disk: &mut dyn PageBlockDevice,
         layout: GptDiskLayout,
         stage2: &[u8],
     ) -> Result<(), UpdateFault> {
@@ -1605,7 +1730,7 @@ impl DiskUpdater {
     }
 
     fn write_boot_slot(
-        disk: &mut dyn BlockDevice,
+        disk: &mut dyn PageBlockDevice,
         layout: GptDiskLayout,
         slot: BootSlot,
         slot_image: &[u8],
@@ -1615,16 +1740,34 @@ impl DiskUpdater {
         let mut slice =
             ConfinedBlockSlice::new(disk, layout.slot_start(slot), layout.slot_sectors());
         let report_step = (total_sectors / 20).max(1);
-        let (sectors, _) = slot_image.as_chunks::<GPT_SECTOR_BYTES>();
-        for (idx, sector) in sectors.iter().enumerate() {
-            slice.write_rel(idx as u64, sector)?;
-            let done = (idx as u64) + 1;
-            if done == 1 || done == total_sectors || done.is_multiple_of(report_step) {
+        let mut next_report = 1u64;
+        let mut rel_lba = 0u64;
+
+        let (pages, tail_bytes) = slot_image.as_chunks::<UPDATE_PAGE_BYTES>();
+        for page in pages {
+            slice.write_page_rel(rel_lba, page)?;
+            rel_lba += UPDATE_PAGE_SECTORS;
+            if rel_lba >= next_report || rel_lba == total_sectors {
                 progress.on_stage(UpdateStage::WritingSlot {
                     slot,
-                    written_sectors: done,
+                    written_sectors: rel_lba,
                     total_sectors,
                 });
+                next_report = rel_lba.saturating_add(report_step);
+            }
+        }
+
+        let (tail_sectors, _) = tail_bytes.as_chunks::<GPT_SECTOR_BYTES>();
+        for sector in tail_sectors {
+            slice.write_rel(rel_lba, sector)?;
+            rel_lba += 1;
+            if rel_lba >= next_report || rel_lba == total_sectors {
+                progress.on_stage(UpdateStage::WritingSlot {
+                    slot,
+                    written_sectors: rel_lba,
+                    total_sectors,
+                });
+                next_report = rel_lba.saturating_add(report_step);
             }
         }
         slice.flush()?;
@@ -1632,7 +1775,7 @@ impl DiskUpdater {
     }
 
     fn verify_boot_slot(
-        disk: &mut dyn BlockDevice,
+        disk: &mut dyn PageBlockDevice,
         layout: GptDiskLayout,
         slot: BootSlot,
         slot_sectors: u64,
@@ -1642,18 +1785,37 @@ impl DiskUpdater {
         let mut slice =
             ConfinedBlockSlice::new(disk, layout.slot_start(slot), layout.slot_sectors());
         let mut hasher = Sha256::new();
-        let mut buf = [0u8; GPT_SECTOR_BYTES];
         let report_step = (slot_sectors / 20).max(1);
-        for rel in 0..slot_sectors {
-            slice.read_rel(rel, &mut buf)?;
-            hasher.update(&buf);
-            let done = rel + 1;
-            if done == 1 || done == slot_sectors || done.is_multiple_of(report_step) {
+        let mut next_report = 1u64;
+        let mut rel = 0u64;
+
+        let mut page_buf = [0u8; UPDATE_PAGE_BYTES];
+        while rel + UPDATE_PAGE_SECTORS <= slot_sectors {
+            slice.read_page_rel(rel, &mut page_buf)?;
+            hasher.update(&page_buf);
+            rel += UPDATE_PAGE_SECTORS;
+            if rel >= next_report || rel == slot_sectors {
                 progress.on_stage(UpdateStage::VerifyingSlot {
                     slot,
-                    verified_sectors: done,
+                    verified_sectors: rel,
                     total_sectors: slot_sectors,
                 });
+                next_report = rel.saturating_add(report_step);
+            }
+        }
+
+        let mut sec_buf = [0u8; GPT_SECTOR_BYTES];
+        while rel < slot_sectors {
+            slice.read_rel(rel, &mut sec_buf)?;
+            hasher.update(&sec_buf);
+            rel += 1;
+            if rel >= next_report || rel == slot_sectors {
+                progress.on_stage(UpdateStage::VerifyingSlot {
+                    slot,
+                    verified_sectors: rel,
+                    total_sectors: slot_sectors,
+                });
+                next_report = rel.saturating_add(report_step);
             }
         }
         let actual = hasher.finalize();
@@ -1886,5 +2048,118 @@ mod tests {
             GptTableCodec::detect_installed(&mut corrupt_disk).unwrap(),
             Some((BootSlot::SlotA, layout))
         );
+    }
+
+    #[test]
+    fn apply_paged_uses_4kib_page_dma_batches_with_512b_tail_fallback() {
+        struct PageCountingDisk<const N: usize> {
+            inner: FakeRamDisk<N>,
+            page_reads: usize,
+            page_writes: usize,
+            slot_sector_reads: usize,
+            slot_sector_writes: usize,
+            slot_lba_range: (u64, u64),
+        }
+
+        impl<const N: usize> PageCountingDisk<N> {
+            fn new(slot_start: u64, slot_len: u64) -> Self {
+                Self {
+                    inner: FakeRamDisk::new(),
+                    page_reads: 0,
+                    page_writes: 0,
+                    slot_sector_reads: 0,
+                    slot_sector_writes: 0,
+                    slot_lba_range: (slot_start, slot_start + slot_len),
+                }
+            }
+        }
+
+        impl<const N: usize> BlockDevice for PageCountingDisk<N> {
+            fn block_count(&self) -> u64 {
+                self.inner.block_count()
+            }
+
+            fn read_block(
+                &mut self,
+                id: BlockId,
+                buf: &mut [u8; BLOCK_SIZE],
+            ) -> Result<(), DeviceFault> {
+                if id.raw() >= self.slot_lba_range.0 && id.raw() < self.slot_lba_range.1 {
+                    self.slot_sector_reads += 1;
+                }
+                self.inner.read_block(id, buf)
+            }
+
+            fn write_block(
+                &mut self,
+                id: BlockId,
+                buf: &[u8; BLOCK_SIZE],
+            ) -> Result<(), DeviceFault> {
+                if id.raw() >= self.slot_lba_range.0 && id.raw() < self.slot_lba_range.1 {
+                    self.slot_sector_writes += 1;
+                }
+                self.inner.write_block(id, buf)
+            }
+
+            fn flush(&mut self) -> Result<(), DeviceFault> {
+                self.inner.flush()
+            }
+        }
+
+        impl<const N: usize> PageBlockDevice for PageCountingDisk<N> {
+            fn read_page(
+                &mut self,
+                start: BlockId,
+                buf: &mut [u8; UPDATE_PAGE_BYTES],
+            ) -> Result<(), DeviceFault> {
+                self.page_reads += 1;
+                let (sectors, _) = buf.as_chunks_mut::<GPT_SECTOR_BYTES>();
+                for (i, sec) in sectors.iter_mut().enumerate() {
+                    self.inner
+                        .read_block(BlockId::new(start.raw() + i as u64), sec)?;
+                }
+                Ok(())
+            }
+
+            fn write_page(
+                &mut self,
+                start: BlockId,
+                buf: &[u8; UPDATE_PAGE_BYTES],
+            ) -> Result<(), DeviceFault> {
+                self.page_writes += 1;
+                let (sectors, _) = buf.as_chunks::<GPT_SECTOR_BYTES>();
+                for (i, sec) in sectors.iter().enumerate() {
+                    self.inner
+                        .write_block(BlockId::new(start.raw() + i as u64), sec)?;
+                }
+                Ok(())
+            }
+        }
+
+        // 19 sectors = 2 full 4 KiB pages (16 sectors) + 3 trailing 512-byte fallback sectors.
+        let layout = GptDiskLayout::compact(256, 4, 24).unwrap();
+        let updater = DiskUpdater::with_fresh_layout(layout);
+        let mbr = [0x90u8; MBR_BOOTCODE_BYTES];
+        let stage2 = [0x5Au8; 1024];
+        let mut slot_img = [0u8; 19 * GPT_SECTOR_BYTES];
+        for (i, byte) in slot_img.iter_mut().enumerate() {
+            *byte = (i.wrapping_mul(31) ^ 0xA5) as u8;
+        }
+        let enc = UpdatePackageEncoder::new(OsVersion::new(0, 3, 0), &mbr, &stage2, &slot_img);
+        let mut raw_pkg = [0u8; 23 * GPT_SECTOR_BYTES];
+        let encoded_len = enc.encode_into(&mut raw_pkg).unwrap();
+        let pkg = UpdatePackage::parse_and_verify(&raw_pkg[..encoded_len]).unwrap();
+
+        let mut disk =
+            PageCountingDisk::<256>::new(layout.slot_start(BootSlot::SlotA), layout.slot_sectors());
+        let mut progress = NullUpdateProgress::new();
+        let out = updater.apply_paged(&mut disk, &pkg, &mut progress).unwrap();
+        assert_eq!(out.active_slot(), BootSlot::SlotA);
+        assert_eq!(out.verified_slot_hash(), pkg.header().slot_hash());
+        // 19 sectors = 2 page DMA ops + 3 tail 512-byte ops (for both write and verify).
+        assert_eq!(disk.page_writes, 2);
+        assert_eq!(disk.slot_sector_writes, 3);
+        assert_eq!(disk.page_reads, 2);
+        assert_eq!(disk.slot_sector_reads, 3);
     }
 }

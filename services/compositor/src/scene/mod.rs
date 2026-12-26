@@ -24,12 +24,12 @@ pub use gate::{
     RealmGateCommand, RealmGateScene, RealmGateStatus,
 };
 pub use installer::{
-    BannerCopy, DiskSizeLabel, FixedText, InstallerCommand, InstallerGeometry,
+    BannerCopy, DiskSizeLabel, FixedText, InstallerCommand, InstallerDetail, InstallerGeometry,
     InstallerInputControls, InstallerIssue, InstallerMode, InstallerPhase, InstallerProgress,
     InstallerScene, InstallerStep, InstallerStrings, InstallerTarget, InstallerVersion,
     InstallerView, LanguageFocus, LanguageOptionCopy, LanguageStepCopy, OutcomeActions,
     OutcomeFocus, PowerMenuCopy, PreFlightErrorFocus, ReviewFieldLabels, ReviewFocus,
-    ReviewPresentation, StepBadgeState,
+    ReviewPresentation, StepBadgeState, INSTALLER_DETAIL_MAX_BYTES,
 };
 pub use metrics::{
     DesktopLayoutMetrics, HeaderLayout, HeaderSlot, HitRegion, LeftFlushedSearchTopBar,

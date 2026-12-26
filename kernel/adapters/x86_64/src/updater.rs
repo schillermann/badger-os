@@ -14,6 +14,7 @@
 //! - Under `profile-headless` (or when firmware exposes no framebuffer), [`SerialInstallerRunner`]
 //!   drives the exact same `#![forbid(unsafe_code)]` [`DiskUpdater`] over English serial I/O.
 
+use badger_ahci::AhciFault;
 use badger_core::{Console, PowerTransition, Scribe};
 use badger_x86_64::{
     AcpiBoardTopology, BoundedPortBus, DiskUpdater, PortBus, RawLimineModule, UefiBoot,
@@ -23,15 +24,15 @@ use badger_x86_64::{
 
 #[cfg(feature = "profile-desktop")]
 use badger_compositor::{
-    InstallerIssue, InstallerMode, InstallerPhase, InstallerProgress, InstallerTarget,
-    InstallerVersion, VisualPreferences,
+    InstallerDetail, InstallerIssue, InstallerMode, InstallerPhase, InstallerProgress,
+    InstallerTarget, InstallerVersion, VisualPreferences,
 };
 #[cfg(feature = "profile-desktop")]
 use badger_desktop::{InstallerOutcome, InstallerProbe, InstallerWizard};
 #[cfg(feature = "profile-desktop")]
 use badger_ps2::Ps2Event;
 
-use crate::ahci_hw::{ProbedSataDisk, SataAhciProbe};
+use crate::ahci_hw::{AhciProbeFault, ProbedSataDisk, SataAhciProbe};
 #[cfg(feature = "profile-desktop")]
 use crate::display::{FrameDemand, HardwareConsole, HardwareConsoleHost, X86Ps2Port};
 use crate::power::{AcpiPowerMachine, IrqIdleSleep};
@@ -106,21 +107,120 @@ impl<'a> LiveInstallTarget<'a> {
     }
 }
 
-/// High-level probe failure category mapped to localized UI copy under `profile-desktop`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ProbeIssue {
-    InvalidPackage,
-    NoTargetDisk,
-    DiskTooSmall,
+/// Formats a compact, single-line AHCI diagnostic (<= 64 bytes) for COM1-less error screens.
+#[cfg(feature = "profile-desktop")]
+fn format_ahci_detail(fault: AhciFault) -> InstallerDetail {
+    match fault {
+        AhciFault::Timeout { ci, tfd, is, ssts } => InstallerDetail::from_args(format_args!(
+            "AHCI timeout ci={ci:#x} tfd={tfd:#x} is={is:#x} ssts={ssts:#x}"
+        )),
+        AhciFault::CommandError { tfd, is } => {
+            InstallerDetail::from_args(format_args!("AHCI cmd err tfd={tfd:#x} is={is:#x}"))
+        }
+        AhciFault::NoActiveSataPort => {
+            InstallerDetail::from_args(format_args!("No active SATA ATA port on AHCI HBA"))
+        }
+        AhciFault::Quarantined => {
+            InstallerDetail::from_args(format_args!("AHCI port quarantined after reset"))
+        }
+        AhciFault::OutOfBounds { lba, limit } => {
+            InstallerDetail::from_args(format_args!("AHCI LBA {lba} >= {limit}"))
+        }
+        AhciFault::Bus(b) => InstallerDetail::from_args(format_args!("AHCI MMIO fault: {b:?}")),
+        AhciFault::Dma(d) => InstallerDetail::from_args(format_args!("AHCI DMA fault: {d:?}")),
+    }
 }
 
+/// Formats a compact, single-line pre-flight probe diagnostic for COM1-less error screens.
 #[cfg(feature = "profile-desktop")]
-impl ProbeIssue {
-    const fn to_installer_issue(self) -> InstallerIssue {
-        match self {
-            Self::InvalidPackage => InstallerIssue::InvalidPackage,
-            Self::NoTargetDisk => InstallerIssue::NoTargetDisk,
-            Self::DiskTooSmall => InstallerIssue::DiskTooSmall,
+fn format_probe_detail(fault: AhciProbeFault) -> InstallerDetail {
+    match fault {
+        AhciProbeFault::MissingMcfg => {
+            InstallerDetail::from_args(format_args!("ACPI MCFG missing (no PCIe AHCI)"))
+        }
+        AhciProbeFault::NoAhciController => {
+            InstallerDetail::from_args(format_args!("No SATA AHCI controller (01:06:01)"))
+        }
+        AhciProbeFault::NoDmaMemory => {
+            InstallerDetail::from_args(format_args!("No 4 free 4 KiB DMA pages available"))
+        }
+        AhciProbeFault::InvalidDmaLayout | AhciProbeFault::DmaMapFailed => {
+            InstallerDetail::from_args(format_args!("AHCI DMA frame mapping failed"))
+        }
+        AhciProbeFault::PortInit(err) | AhciProbeFault::Identify(err) => format_ahci_detail(err),
+    }
+}
+
+/// Formats a compact, single-line disk update diagnostic (preferring concrete AHCI register state).
+#[cfg(feature = "profile-desktop")]
+fn format_update_detail(err: UpdateFault, ahci_fault: Option<AhciFault>) -> InstallerDetail {
+    if let (UpdateFault::Device(_), Some(ahci)) = (err, ahci_fault) {
+        return format_ahci_detail(ahci);
+    }
+    match err {
+        UpdateFault::InvalidPackage => {
+            InstallerDetail::from_args(format_args!("Invalid update package header"))
+        }
+        UpdateFault::PackageIntegrityMismatch => {
+            InstallerDetail::from_args(format_args!("Update package SHA-256 mismatch"))
+        }
+        UpdateFault::DiskTooSmall {
+            disk_sectors,
+            required_sectors,
+        } => InstallerDetail::from_args(format_args!(
+            "Disk {disk_sectors} < {required_sectors} sectors"
+        )),
+        UpdateFault::BufferTooSmall => {
+            InstallerDetail::from_args(format_args!("Update buffer too small"))
+        }
+        UpdateFault::Device(dev) => InstallerDetail::from_args(format_args!("SATA error: {dev}")),
+        UpdateFault::ReadbackVerificationFailed => {
+            InstallerDetail::from_args(format_args!("SHA-256 readback mismatch"))
+        }
+    }
+}
+
+/// Pre-flight probe failure carrying localized issue classification and compact single-line
+/// technical diagnostic detail under `profile-desktop`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProbeFailure {
+    #[cfg(feature = "profile-desktop")]
+    issue: InstallerIssue,
+    #[cfg(feature = "profile-desktop")]
+    detail: InstallerDetail,
+}
+
+impl ProbeFailure {
+    fn invalid_package(#[allow(unused_variables)] detail: &str) -> Self {
+        Self {
+            #[cfg(feature = "profile-desktop")]
+            issue: InstallerIssue::InvalidPackage,
+            #[cfg(feature = "profile-desktop")]
+            detail: InstallerDetail::from_args(format_args!("{detail}")),
+        }
+    }
+
+    fn from_ahci_probe(#[allow(unused_variables)] err: AhciProbeFault) -> Self {
+        Self {
+            #[cfg(feature = "profile-desktop")]
+            issue: InstallerIssue::NoTargetDisk,
+            #[cfg(feature = "profile-desktop")]
+            detail: format_probe_detail(err),
+        }
+    }
+
+    fn from_inspect_fault(
+        #[allow(unused_variables)] err: UpdateFault,
+        #[allow(unused_variables)] ahci_fault: Option<AhciFault>,
+    ) -> Self {
+        Self {
+            #[cfg(feature = "profile-desktop")]
+            issue: match err {
+                UpdateFault::DiskTooSmall { .. } => InstallerIssue::DiskTooSmall,
+                _ => InstallerIssue::NoTargetDisk,
+            },
+            #[cfg(feature = "profile-desktop")]
+            detail: format_update_detail(err, ahci_fault),
         }
     }
 }
@@ -149,12 +249,14 @@ impl<'a> InstallTargetProbe<'a> {
         }
     }
 
-    fn probe(&self, serial: &mut dyn Console) -> Result<LiveInstallTarget<'a>, ProbeIssue> {
+    fn probe(&self, serial: &mut dyn Console) -> Result<LiveInstallTarget<'a>, ProbeFailure> {
         Scribe::new(&mut *serial).println("[INSTALL] Badger OS GPT A/B installer initialized");
 
         let Some(raw_bytes) = self.module.bytes() else {
             Scribe::new(&mut *serial).println("[ERROR] Limine update module invalid or oversized");
-            return Err(ProbeIssue::InvalidPackage);
+            return Err(ProbeFailure::invalid_package(
+                "Update module invalid or oversized",
+            ));
         };
 
         let package = match UpdatePackage::parse_and_verify(raw_bytes) {
@@ -163,7 +265,11 @@ impl<'a> InstallTargetProbe<'a> {
                 Scribe::new(&mut *serial).inscribe_line(format_args!(
                     "[ERROR] Update package verification failed: {err}"
                 ));
-                return Err(ProbeIssue::InvalidPackage);
+                let summary = match err {
+                    UpdateFault::PackageIntegrityMismatch => "Update package SHA-256 mismatch",
+                    _ => "Invalid update package header",
+                };
+                return Err(ProbeFailure::invalid_package(summary));
             }
         };
         {
@@ -180,7 +286,7 @@ impl<'a> InstallTargetProbe<'a> {
                 Ok(found) => found,
                 Err(err) => {
                     Scribe::new(&mut *serial).inscribe_line(format_args!("[ERROR] {err}"));
-                    return Err(ProbeIssue::NoTargetDisk);
+                    return Err(ProbeFailure::from_ahci_probe(err));
                 }
             };
 
@@ -194,12 +300,14 @@ impl<'a> InstallTargetProbe<'a> {
         let plan = match DiskUpdater::new().inspect(disk.port_mut(), &package) {
             Ok(plan) => plan,
             Err(err) => {
+                let ahci_fault = disk.port().last_fault();
                 Scribe::new(&mut *serial)
                     .inscribe_line(format_args!("[ERROR] Target disk unsuitable: {err}"));
-                return Err(match err {
-                    UpdateFault::DiskTooSmall { .. } => ProbeIssue::DiskTooSmall,
-                    _ => ProbeIssue::NoTargetDisk,
-                });
+                if let Some(ahci_err) = ahci_fault {
+                    Scribe::new(&mut *serial)
+                        .inscribe_line(format_args!("[ERROR] AHCI detail: {ahci_err}"));
+                }
+                return Err(ProbeFailure::from_inspect_fault(err, ahci_fault));
             }
         };
 
@@ -399,7 +507,7 @@ impl<'a, P> SerialInstallerRunner<'a, P> {
 }
 
 impl<P: PortBus> SerialInstallerRunner<'_, P> {
-    fn run(mut self, probe: Result<LiveInstallTarget<'_>, ProbeIssue>) -> ! {
+    fn run(mut self, probe: Result<LiveInstallTarget<'_>, ProbeFailure>) -> ! {
         let mut target = match probe {
             Ok(found) => found,
             Err(_) => self.await_power_and_exit(),
@@ -410,7 +518,7 @@ impl<P: PortBus> SerialInstallerRunner<'_, P> {
             SerialDecision::Confirm => {
                 Scribe::new(&mut *self.serial).println("[INSTALL] Starting disk write...");
                 let mut progress = SerialUpdateProgress::new(&mut *self.serial);
-                match DiskUpdater::new().apply(
+                match DiskUpdater::new().apply_paged(
                     target.disk.port_mut(),
                     &target.package,
                     &mut progress,
@@ -424,6 +532,10 @@ impl<P: PortBus> SerialInstallerRunner<'_, P> {
                     Err(err) => {
                         Scribe::new(&mut *self.serial)
                             .inscribe_line(format_args!("[ERROR] Installation aborted: {err}"));
+                        if let Some(ahci_err) = target.disk.port().last_fault() {
+                            Scribe::new(&mut *self.serial)
+                                .inscribe_line(format_args!("[ERROR] AHCI detail: {ahci_err}"));
+                        }
                         if matches!(target.plan.mode(), UpdateMode::SlotUpdate { .. }) {
                             Scribe::new(&mut *self.serial)
                                 .println("[INFO] Previous active boot slot was left unchanged.");
@@ -589,7 +701,7 @@ impl<'t, 'a, 's, P> GraphicalInstallerRunner<'t, 'a, 's, P> {
     /// Secondary constructor assembling [`InstallerWizard`] and [`InstallSession`] from a probe.
     fn from_probe(
         console: HardwareConsole<'s, X86Ps2Port, X86Ps2Port>,
-        probe_result: Result<&'t mut LiveInstallTarget<'a>, ProbeIssue>,
+        probe_result: Result<&'t mut LiveInstallTarget<'a>, ProbeFailure>,
         serial: &'t mut dyn Console,
         control: SerialControlPort<P>,
         power: AcpiPowerMachine,
@@ -599,8 +711,8 @@ impl<'t, 'a, 's, P> GraphicalInstallerRunner<'t, 'a, 's, P> {
                 InstallerProbe::Ready(live.summary()),
                 InstallSession::Ready(live),
             ),
-            Err(issue) => (
-                InstallerProbe::Unavailable(issue.to_installer_issue()),
+            Err(failure) => (
+                InstallerProbe::unavailable_with_detail(failure.issue, failure.detail),
                 InstallSession::Unavailable,
             ),
         };
@@ -676,7 +788,7 @@ impl<P: PortBus> GraphicalInstallerRunner<'_, '_, '_, P> {
                 &mut self.console,
                 &mut self.wizard,
             );
-            DiskUpdater::new().apply(live.disk.port_mut(), &live.package, &mut progress)
+            DiskUpdater::new().apply_paged(live.disk.port_mut(), &live.package, &mut progress)
         };
         match result {
             Ok(outcome) => {
@@ -688,13 +800,19 @@ impl<P: PortBus> GraphicalInstallerRunner<'_, '_, '_, P> {
                     .report_complete(outcome.active_slot().label(), mode);
             }
             Err(err) => {
+                let ahci_fault = live.disk.port().last_fault();
                 Scribe::new(&mut *self.serial_io.0)
                     .inscribe_line(format_args!("[ERROR] Installation aborted: {err}"));
+                if let Some(ahci_err) = ahci_fault {
+                    Scribe::new(&mut *self.serial_io.0)
+                        .inscribe_line(format_args!("[ERROR] AHCI detail: {ahci_err}"));
+                }
                 let issue = match err {
                     UpdateFault::ReadbackVerificationFailed => InstallerIssue::VerifyFailed,
                     _ => InstallerIssue::WriteFailed,
                 };
-                self.wizard.report_failure(issue, mode);
+                let detail = format_update_detail(err, ahci_fault);
+                self.wizard.report_failure_with_detail(issue, mode, detail);
             }
         }
     }

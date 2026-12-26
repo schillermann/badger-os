@@ -14,10 +14,10 @@ use super::cards::{FilledBox, SharpBordered};
 use super::gate::{GatePowerMenuPopover, GatePowerTriggerPill, GateRenderReport, PowerMenuLabels};
 use crate::font::{DiagonalGradient, Font};
 use crate::scene::{
-    BannerCopy, DiskSizeLabel, FixedText, GateGeometry, GatePowerMenuState, InstallerGeometry,
-    InstallerIssue, InstallerMode, InstallerProgress, InstallerScene, InstallerStep,
-    InstallerStrings, InstallerTarget, InstallerView, LanguageFocus, LanguageOptionCopy,
-    OutcomeFocus, PreFlightErrorFocus, ReviewFocus, StepBadgeState,
+    BannerCopy, DiskSizeLabel, FixedText, GateGeometry, GatePowerMenuState, InstallerDetail,
+    InstallerGeometry, InstallerIssue, InstallerMode, InstallerProgress, InstallerScene,
+    InstallerStep, InstallerStrings, InstallerTarget, InstallerView, LanguageFocus,
+    LanguageOptionCopy, OutcomeFocus, PreFlightErrorFocus, ReviewFocus, StepBadgeState,
 };
 use crate::surface::{
     ClippedFramebuffer, Color, DirtyTrackedFramebuffer, Drawable, Framebuffer, Rect,
@@ -661,31 +661,29 @@ impl Drawable for ReviewStepBody<'_> {
 struct PreFlightErrorStepBody<'a> {
     geom: InstallerGeometry,
     issue: InstallerIssue,
+    detail: InstallerDetail,
     focus: PreFlightErrorFocus,
     strings: &'a InstallerStrings,
-    theme: DesktopTheme,
 }
 
 impl<'a> PreFlightErrorStepBody<'a> {
     const fn new(
         geom: InstallerGeometry,
         issue: InstallerIssue,
+        detail: InstallerDetail,
         focus: PreFlightErrorFocus,
         strings: &'a InstallerStrings,
-        theme: DesktopTheme,
     ) -> Self {
         Self {
             geom,
             issue,
+            detail,
             focus,
             strings,
-            theme,
         }
     }
-}
 
-impl Drawable for PreFlightErrorStepBody<'_> {
-    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+    fn paint<F: Framebuffer>(&self, fb: &mut F, theme: DesktopTheme) {
         let card = self.geom.card();
         let inner_x = card.x().saturating_add(18);
         let inner_w = card.width().saturating_sub(36);
@@ -693,10 +691,20 @@ impl Drawable for PreFlightErrorStepBody<'_> {
         CalloutBox::new(
             banner,
             self.strings.preflight_error_banner(self.issue),
-            CalloutPalette::error(self.theme),
-            self.theme,
+            CalloutPalette::error(theme),
+            theme,
         )
         .draw(fb);
+
+        if !self.detail.is_empty() {
+            theme.chrome_font().paint_text(
+                fb,
+                inner_x,
+                card.y().saturating_add(152),
+                self.detail.as_str(),
+                theme.text_muted,
+            );
+        }
 
         let actions = self.strings.actions();
         ActionButton::new(
@@ -704,7 +712,7 @@ impl Drawable for PreFlightErrorStepBody<'_> {
             actions.back(),
             self.focus == PreFlightErrorFocus::Back,
             ButtonTone::Secondary,
-            self.theme,
+            theme,
         )
         .draw(fb);
         ActionButton::new(
@@ -712,7 +720,7 @@ impl Drawable for PreFlightErrorStepBody<'_> {
             actions.shutdown(),
             self.focus == PreFlightErrorFocus::ShutDown,
             ButtonTone::Secondary,
-            self.theme,
+            theme,
         )
         .draw(fb);
         ActionButton::new(
@@ -720,7 +728,7 @@ impl Drawable for PreFlightErrorStepBody<'_> {
             actions.restart(),
             self.focus == PreFlightErrorFocus::Restart,
             ButtonTone::Primary,
-            self.theme,
+            theme,
         )
         .draw(fb);
     }
@@ -873,6 +881,7 @@ struct WriteErrorStepBody<'a> {
     geom: InstallerGeometry,
     issue: InstallerIssue,
     mode: InstallerMode,
+    detail: InstallerDetail,
     focus: OutcomeFocus,
     strings: &'a InstallerStrings,
 }
@@ -882,6 +891,7 @@ impl<'a> WriteErrorStepBody<'a> {
         geom: InstallerGeometry,
         issue: InstallerIssue,
         mode: InstallerMode,
+        detail: InstallerDetail,
         focus: OutcomeFocus,
         strings: &'a InstallerStrings,
     ) -> Self {
@@ -889,6 +899,7 @@ impl<'a> WriteErrorStepBody<'a> {
             geom,
             issue,
             mode,
+            detail,
             focus,
             strings,
         }
@@ -914,6 +925,16 @@ impl<'a> WriteErrorStepBody<'a> {
             self.strings.write_error_note(self.mode),
             theme.text_soft,
         );
+
+        if !self.detail.is_empty() {
+            theme.chrome_font().paint_text(
+                fb,
+                inner_x,
+                card.y().saturating_add(176),
+                self.detail.as_str(),
+                theme.text_muted,
+            );
+        }
 
         let actions = self.strings.actions();
         ActionButton::new(
@@ -990,8 +1011,13 @@ impl<L: InstallerLayer> InstallerLayer for InstallerCardLayer<L> {
             InstallerView::Review { target, focus } => {
                 ReviewStepBody::new(geom, target, focus, strings, theme).draw(&mut clipped);
             }
-            InstallerView::PreFlightError { issue, focus } => {
-                PreFlightErrorStepBody::new(geom, issue, focus, strings, theme).draw(&mut clipped);
+            InstallerView::PreFlightError {
+                issue,
+                detail,
+                focus,
+            } => {
+                PreFlightErrorStepBody::new(geom, issue, detail, focus, strings)
+                    .paint(&mut clipped, theme);
             }
             InstallerView::Installing { target, progress } => {
                 ProgressStepBody::new(geom, target.mode(), progress, strings, theme)
@@ -1005,8 +1031,13 @@ impl<L: InstallerLayer> InstallerLayer for InstallerCardLayer<L> {
                 CompleteStepBody::new(geom, active_slot, mode, focus, strings)
                     .paint(&mut clipped, theme);
             }
-            InstallerView::WriteError { issue, mode, focus } => {
-                WriteErrorStepBody::new(geom, issue, mode, focus, strings)
+            InstallerView::WriteError {
+                issue,
+                mode,
+                detail,
+                focus,
+            } => {
+                WriteErrorStepBody::new(geom, issue, mode, detail, focus, strings)
                     .paint(&mut clipped, theme);
             }
         }
@@ -1191,6 +1222,19 @@ mod tests {
         let h_preflight_err = render_hash(&InstallerScene::for_language(
             InstallerView::PreFlightError {
                 issue: InstallerIssue::NoTargetDisk,
+                detail: InstallerDetail::empty(),
+                focus: PreFlightErrorFocus::Restart,
+            },
+            GatePowerMenuState::Closed,
+            LanguageTag::DE,
+            theme,
+        ));
+        let h_preflight_err_detail = render_hash(&InstallerScene::for_language(
+            InstallerView::PreFlightError {
+                issue: InstallerIssue::NoTargetDisk,
+                detail: InstallerDetail::from_args(format_args!(
+                    "AHCI timeout ci=0x1 tfd=0x80 is=0x0 ssts=0x103"
+                )),
                 focus: PreFlightErrorFocus::Restart,
             },
             GatePowerMenuState::Closed,
@@ -1201,6 +1245,20 @@ mod tests {
             InstallerView::WriteError {
                 issue: InstallerIssue::WriteFailed,
                 mode: InstallerMode::FreshInstall,
+                detail: InstallerDetail::empty(),
+                focus: OutcomeFocus::Restart,
+            },
+            GatePowerMenuState::Closed,
+            LanguageTag::EN,
+            theme,
+        ));
+        let h_write_err_fresh_detail = render_hash(&InstallerScene::for_language(
+            InstallerView::WriteError {
+                issue: InstallerIssue::WriteFailed,
+                mode: InstallerMode::FreshInstall,
+                detail: InstallerDetail::from_args(format_args!(
+                    "AHCI timeout ci=0x1 tfd=0x80 is=0x0 ssts=0x103"
+                )),
                 focus: OutcomeFocus::Restart,
             },
             GatePowerMenuState::Closed,
@@ -1211,6 +1269,7 @@ mod tests {
             InstallerView::WriteError {
                 issue: InstallerIssue::VerifyFailed,
                 mode: update_mode,
+                detail: InstallerDetail::empty(),
                 focus: OutcomeFocus::Restart,
             },
             GatePowerMenuState::Closed,
@@ -1222,6 +1281,8 @@ mod tests {
         assert_ne!(h_review_fresh, h_review_update);
         assert_ne!(h_prog_25, h_prog_80);
         assert_ne!(h_done, h_preflight_err);
+        assert_ne!(h_preflight_err, h_preflight_err_detail);
+        assert_ne!(h_write_err_fresh, h_write_err_fresh_detail);
         assert_ne!(h_write_err_fresh, h_write_err_update);
     }
 }
