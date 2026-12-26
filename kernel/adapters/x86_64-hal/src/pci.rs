@@ -28,6 +28,10 @@ pub const PCI_PROGIF_XHCI: u8 = 0x30;
 pub const PCI_VENDOR_INTEL: u16 = 0x8086;
 /// Intel 82801GBM/GHM (ICH7-M) SATA AHCI Device ID (`0x27C1`, Asus Eee PC 1015PX).
 pub const PCI_DEVICE_ICH7M_AHCI: u16 = 0x27C1;
+/// Intel Lynx Point-LP Serial IO LPSS I²C Controller #0 Device ID (`0x9C61`, Haswell-ULT).
+pub const PCI_DEVICE_LPT_LP_I2C0: u16 = 0x9C61;
+/// Intel Lynx Point-LP Serial IO LPSS I²C Controller #1 Device ID (`0x9C62`, Haswell-ULT).
+pub const PCI_DEVICE_LPT_LP_I2C1: u16 = 0x9C62;
 
 /// PCI config register offset: Vendor ID (low 16) + Device ID (high 16).
 pub const PCI_REG_VENDOR_DEVICE: u16 = 0x00;
@@ -43,6 +47,8 @@ pub const PCI_REG_BAR0: u16 = 0x10;
 pub const PCI_REG_BAR1: u16 = 0x14;
 /// PCI config register offset: BAR5 (`ABAR` — AHCI Base Memory Register).
 pub const PCI_REG_BAR5: u16 = 0x24;
+/// PCI Power Management Control/Status Register (`PMCSR`) on Intel LPSS functions (`0x84`).
+pub const PCI_REG_PMCSR: u16 = 0x84;
 
 /// PCI Command bit 1: Memory Space Enable (required to access MMIO BARs such as `ABAR`).
 pub const PCI_CMD_MEMORY_SPACE: u32 = 1 << 1;
@@ -260,6 +266,30 @@ impl PciDeviceDescriptor {
             && self.class.prog_if == PCI_PROGIF_XHCI
     }
 
+    /// Returns `true` if this PCIe function is an Intel Lynx Point-LP Serial IO LPSS I²C
+    /// controller (`8086:9c61` = I2C0, `8086:9c62` = I2C1).
+    #[must_use]
+    pub const fn is_intel_lpss_i2c(self) -> bool {
+        self.identity.vendor_id == PCI_VENDOR_INTEL
+            && matches!(
+                self.identity.device_id,
+                PCI_DEVICE_LPT_LP_I2C0 | PCI_DEVICE_LPT_LP_I2C1
+            )
+    }
+
+    /// Returns the zero-based Intel LPSS I²C bus index (`0` for `9c61`, `1` for `9c62`).
+    #[must_use]
+    pub const fn intel_lpss_i2c_bus_index(self) -> Option<u8> {
+        if self.identity.vendor_id != PCI_VENDOR_INTEL {
+            return None;
+        }
+        match self.identity.device_id {
+            PCI_DEVICE_LPT_LP_I2C0 => Some(0),
+            PCI_DEVICE_LPT_LP_I2C1 => Some(1),
+            _ => None,
+        }
+    }
+
     /// Returns `true` if this function matches the Asus Eee PC 1015PX Intel ICH7-M AHCI (`8086:27c1`).
     #[must_use]
     pub const fn is_ich7m_ahci(self) -> bool {
@@ -333,7 +363,7 @@ pub struct FakePciConfigSpace<const MAX_DEVICES: usize = 8> {
 #[derive(Clone, Copy)]
 struct FakePciEntry {
     bdf: PciBdf,
-    regs: [u32; 16],
+    regs: [u32; 36],
 }
 
 impl<const MAX_DEVICES: usize> FakePciConfigSpace<MAX_DEVICES> {
@@ -364,7 +394,7 @@ impl<const MAX_DEVICES: usize> FakePciConfigSpace<MAX_DEVICES> {
         if self.count >= MAX_DEVICES {
             return false;
         }
-        let mut regs = [0u32; 16];
+        let mut regs = [0u32; 36];
         regs[0] = u32::from(vendor_id) | (u32::from(device_id) << 16);
         regs[2] = u32::from(revision)
             | (u32::from(prog_if) << 8)
@@ -388,7 +418,7 @@ impl<const MAX_DEVICES: usize> FakePciConfigSpace<MAX_DEVICES> {
         if self.count >= MAX_DEVICES {
             return false;
         }
-        let mut regs = [0u32; 16];
+        let mut regs = [0u32; 36];
         regs[0] = u32::from(identity.vendor_id) | (u32::from(identity.device_id) << 16);
         regs[2] = u32::from(class.revision)
             | (u32::from(class.prog_if) << 8)
@@ -524,6 +554,63 @@ impl<C: PciConfigSpace> PciEcamScanner<C> {
     /// with a valid non-zero `BAR0` MMIO base (e.g. Intel 8 Series `8086:9c31` at `00:14.0`).
     pub fn find_xhci_controller(&self) -> Result<Option<PciDeviceDescriptor>, BusFault> {
         self.find_matching(|desc| desc.is_xhci() && desc.bar0_phys() != 0)
+    }
+
+    /// Scans `[start_bus..=end_bus]` and returns up to `2` PCI-mode Intel Lynx Point-LP LPSS I²C
+    /// controllers (`8086:9c61` / `8086:9c62`) with valid non-zero `BAR0` MMIO bases.
+    pub fn find_lpss_i2c_controllers(
+        &self,
+    ) -> Result<([Option<PciDeviceDescriptor>; 2], usize), BusFault> {
+        let mut found = [None; 2];
+        let mut count = 0usize;
+        if self.end_bus < self.start_bus {
+            return Ok((found, 0));
+        }
+        let mut bus = self.start_bus;
+        loop {
+            for device in 0u8..32 {
+                let Some(fn0) = PciBdf::new(bus, device, 0) else {
+                    continue;
+                };
+                let fn0_id = self.config.read_u32(fn0, PCI_REG_VENDOR_DEVICE)?;
+                let fn0_vendor = (fn0_id & 0xFFFF) as u16;
+                if fn0_vendor == 0xFFFF || fn0_vendor == 0x0000 {
+                    continue;
+                }
+                let header_reg = self.config.read_u32(fn0, PCI_REG_HEADER_TYPE)?;
+                let header_type = ((header_reg >> 16) & 0xFF) as u8;
+                let max_fn = if (header_type & 0x80) != 0 { 8 } else { 1 };
+                for function in 0u8..max_fn {
+                    let Some(bdf) = PciBdf::new(bus, device, function) else {
+                        continue;
+                    };
+                    if let Some(desc) = self.probe_function(bdf)? {
+                        if desc.is_intel_lpss_i2c() && desc.bar0_phys() != 0 {
+                            found[count] = Some(desc);
+                            count += 1;
+                            if count == found.len() {
+                                return Ok((found, count));
+                            }
+                        }
+                    }
+                }
+            }
+            if bus == self.end_bus {
+                break;
+            }
+            bus += 1;
+        }
+        Ok((found, count))
+    }
+
+    /// Transitions a PCI-mode Intel LPSS function out of `D3hot` into `D0` by clearing bits `[1:0]`
+    /// of `PMCSR` (`0x84`) if currently non-zero.
+    pub fn wake_d0(&mut self, bdf: PciBdf) -> Result<(), BusFault> {
+        let pmcsr = self.config.read_u32(bdf, PCI_REG_PMCSR)?;
+        if (pmcsr & 0x3) != 0 && pmcsr != 0xFFFF_FFFF {
+            self.config.write_u32(bdf, PCI_REG_PMCSR, pmcsr & !0x3)?;
+        }
+        Ok(())
     }
 
     fn find_matching(
@@ -665,5 +752,43 @@ mod tests {
         assert_eq!(xhci.vendor_id(), 0x8086);
         assert_eq!(xhci.device_id(), 0x9C31);
         assert_eq!(xhci.bar0_phys(), 0x0000_0001_F7E0_0000);
+    }
+
+    #[test]
+    fn ecam_scanner_discovers_pci_mode_lpss_i2c_and_wakes_d3hot_to_d0() {
+        let mut pci = FakePciConfigSpace::<8>::new();
+        // 00:15.0 LPSS DMA marks slot 0x15 as multi-function.
+        assert!(pci.insert_device(
+            PciBdf::new(0, 0x15, 0).unwrap(),
+            PCI_VENDOR_INTEL,
+            0x9C60,
+            0x08,
+            0x01,
+            0x00,
+            0x04,
+            true,
+            0,
+        ));
+        let i2c1_bdf = PciBdf::new(0, 0x15, 2).unwrap();
+        assert!(pci.insert_bar0_device(
+            i2c1_bdf,
+            PciIdentity::new(PCI_VENDOR_INTEL, PCI_DEVICE_LPT_LP_I2C1),
+            PciClass::new(PCI_CLASS_SERIAL_BUS, 0x80, 0x00, 0x04),
+            0xFE10_5000,
+        ));
+        // Simulate firmware leaving LPSS I2C1 in D3hot (`PMCSR[1:0] = 0b11`).
+        pci.write_u32(i2c1_bdf, PCI_REG_PMCSR, 0x0008_0003).unwrap();
+
+        let mut scanner = PciEcamScanner::new(pci, 0, 0);
+        let (found, count) = scanner.find_lpss_i2c_controllers().unwrap();
+        assert_eq!(count, 1);
+        let dev = found[0].expect("LPSS I2C1");
+        assert!(dev.is_intel_lpss_i2c());
+        assert_eq!(dev.intel_lpss_i2c_bus_index(), Some(1));
+        assert_eq!(dev.bar0_phys(), 0xFE10_5000);
+
+        scanner.wake_d0(dev.bdf()).unwrap();
+        let pmcsr = scanner.config().read_u32(dev.bdf(), PCI_REG_PMCSR).unwrap();
+        assert_eq!(pmcsr & 0x3, 0);
     }
 }

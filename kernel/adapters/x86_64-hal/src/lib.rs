@@ -31,12 +31,14 @@ pub mod uefi;
 pub mod uefi_loader;
 
 pub use acpi::{
-    extract_s5_sleep_types, AcpiAuditEvent, AcpiBoardTopology, AcpiChecksum, AcpiDiscovery,
-    AcpiFault, AcpiMemory, AcpiSdtHeader, AcpiTables, AuditedAcpi, BoundedAcpiMemory,
-    ChecksumVerifiedAcpi, FadtPowerDescriptor, FakeAcpiMemory, HpetDescriptor, IoApicDescriptor,
+    extract_aml_i2c_entries, extract_s5_sleep_types, AcpiAuditEvent, AcpiBoardTopology,
+    AcpiChecksum, AcpiDiscovery, AcpiFault, AcpiI2cHidTarget, AcpiI2cHost, AcpiMemory,
+    AcpiSdtHeader, AcpiTables, AuditedAcpi, BoundedAcpiMemory, ChecksumVerifiedAcpi,
+    FadtPowerDescriptor, FakeAcpiMemory, HpetDescriptor, I2cBusAffinity, IoApicDescriptor,
     IommuUnit, IrqPolarity, IrqSourceOverride, IrqTriggerMode, McfgSegment, DMAR_SIGNATURE,
-    FACP_SIGNATURE, HPET_SIGNATURE, IVRS_SIGNATURE, MADT_SIGNATURE, MCFG_SIGNATURE, RSDP_SIGNATURE,
-    RSDP_V1_LEN, RSDP_V2_LEN, SDT_HEADER_LEN, XSDT_SIGNATURE,
+    FACP_SIGNATURE, HPET_SIGNATURE, IVRS_SIGNATURE, MADT_SIGNATURE, MAX_ACPI_I2C_HID_TARGETS,
+    MAX_ACPI_I2C_HOSTS, MCFG_SIGNATURE, RSDP_SIGNATURE, RSDP_V1_LEN, RSDP_V2_LEN, SDT_HEADER_LEN,
+    SSDT_SIGNATURE, XSDT_SIGNATURE,
 };
 pub use apic::{
     ApicIrqChip, ApicTimer, ApicTimerCalibrator, CalibratedApicClock, CountedIrqChip,
@@ -89,9 +91,10 @@ pub use pci::{
     EcamConfigSpace, FakePciConfigSpace, PciBars, PciBdf, PciClass, PciConfigSpace,
     PciDeviceDescriptor, PciEcamScanner, PciIdentity, PCI_CLASS_MASS_STORAGE, PCI_CLASS_SERIAL_BUS,
     PCI_CMD_BUS_MASTER, PCI_CMD_INTX_DISABLE, PCI_CMD_MEMORY_SPACE, PCI_DEVICE_ICH7M_AHCI,
-    PCI_PROGIF_AHCI, PCI_PROGIF_XHCI, PCI_REG_BAR0, PCI_REG_BAR1, PCI_REG_BAR5,
-    PCI_REG_CLASS_REVISION, PCI_REG_COMMAND_STATUS, PCI_REG_HEADER_TYPE, PCI_REG_VENDOR_DEVICE,
-    PCI_SUBCLASS_SATA, PCI_SUBCLASS_USB, PCI_VENDOR_INTEL,
+    PCI_DEVICE_LPT_LP_I2C0, PCI_DEVICE_LPT_LP_I2C1, PCI_PROGIF_AHCI, PCI_PROGIF_XHCI, PCI_REG_BAR0,
+    PCI_REG_BAR1, PCI_REG_BAR5, PCI_REG_CLASS_REVISION, PCI_REG_COMMAND_STATUS,
+    PCI_REG_HEADER_TYPE, PCI_REG_PMCSR, PCI_REG_VENDOR_DEVICE, PCI_SUBCLASS_SATA, PCI_SUBCLASS_USB,
+    PCI_VENDOR_INTEL,
 };
 pub use platform::{
     AuditedX86Platform, CpuidLeaf, CpuidSource, FakeCpuid, FakeX86CpuControl,

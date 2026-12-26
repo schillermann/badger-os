@@ -16,6 +16,7 @@ use badger_x86_64::{
     GopFramebuffer, GopPixelFormat, UefiBoot, UefiFramebuffer,
 };
 
+use crate::i2c_hid_hw::X86I2cTouchDiscovery;
 use crate::power::IrqIdleSleep;
 use crate::xhci_hw::UsbXhciProbe;
 use crate::{trap, HardwarePortBus};
@@ -305,12 +306,17 @@ pub(crate) enum ConsoleInputEvent {
     PointerMoved { x: u32, y: u32 },
 }
 
-/// Narrow 4-method dyn-compatible input contract decoupling [`HardwareConsole`] from concrete
-/// PS/2 and USB xHCI-HID driver stacks (`R14`, `R15`).
+/// Narrow 3-method dyn-compatible pointer & event input contract decoupling [`HardwareConsole`]
+/// from concrete PS/2, USB xHCI-HID, and I²C-HID touchscreen stacks (`R14`, `R15`).
 pub(crate) trait ConsoleInput {
     fn next_event(&mut self) -> Option<ConsoleInputEvent>;
     fn cursor(&self) -> (u32, u32);
     fn set_cursor(&mut self, x: u32, y: u32);
+}
+
+/// Extension contract for keyboard-capable [`ConsoleInput`] sources that synchronize scancode
+/// tables with the active [`KeyboardLayout`] (keeps touch-only sources free of dead layout methods).
+pub(crate) trait KeyboardConsoleInput: ConsoleInput {
     fn sync_layout(&mut self, layout: KeyboardLayout);
 }
 
@@ -355,7 +361,11 @@ impl<D: badger_x86_64::PortBus, C: badger_x86_64::PortBus> ConsoleInput for IrqP
     fn set_cursor(&mut self, x: u32, y: u32) {
         self.device.set_cursor(x, y);
     }
+}
 
+impl<D: badger_x86_64::PortBus, C: badger_x86_64::PortBus> KeyboardConsoleInput
+    for IrqPs2Input<D, C>
+{
     fn sync_layout(&mut self, layout: KeyboardLayout) {
         let desired = match layout {
             KeyboardLayout::UsQwerty => Ps2Layout::EnUs,
@@ -367,68 +377,89 @@ impl<D: badger_x86_64::PortBus, C: badger_x86_64::PortBus> ConsoleInput for IrqP
     }
 }
 
-/// Polymorphic composite [`ConsoleInput`] multiplexing optional PS/2 and USB xHCI-HID sources
-/// while keeping pointer coordinates synchronized across active sources (`R14`, `R15`).
+/// Polymorphic composite input multiplexing optional keyboard-capable (`PS/2`, `USB xHCI-HID`)
+/// and pointer-only (`I²C-HID touchscreen`) sources while synchronizing cursor coordinates across
+/// all active sources (`R14`, `R15`).
 struct CombinedConsoleInput<'a> {
-    sources: [Option<&'a mut dyn ConsoleInput>; 2],
+    keyboards: [Option<&'a mut dyn KeyboardConsoleInput>; 2],
+    touch: Option<&'a mut dyn ConsoleInput>,
     fallback_cursor: (u32, u32),
 }
 
 impl<'a> CombinedConsoleInput<'a> {
     /// Code-free primary constructor.
     const fn new(
-        sources: [Option<&'a mut dyn ConsoleInput>; 2],
+        keyboards: [Option<&'a mut dyn KeyboardConsoleInput>; 2],
+        touch: Option<&'a mut dyn ConsoleInput>,
         fallback_cursor: (u32, u32),
     ) -> Self {
         Self {
-            sources,
+            keyboards,
+            touch,
             fallback_cursor,
+        }
+    }
+
+    fn sync_peers(&mut self, skip_kbd_idx: Option<usize>, skip_touch: bool, pos: (u32, u32)) {
+        self.fallback_cursor = pos;
+        for (idx, kbd) in self.keyboards.iter_mut().enumerate() {
+            if skip_kbd_idx != Some(idx) {
+                if let Some(peer) = kbd.as_deref_mut() {
+                    peer.set_cursor(pos.0, pos.1);
+                }
+            }
+        }
+        if !skip_touch {
+            if let Some(touch) = self.touch.as_deref_mut() {
+                touch.set_cursor(pos.0, pos.1);
+            }
         }
     }
 }
 
 impl ConsoleInput for CombinedConsoleInput<'_> {
     fn next_event(&mut self) -> Option<ConsoleInputEvent> {
-        for idx in 0..self.sources.len() {
-            let event = match self.sources[idx].as_deref_mut() {
+        for idx in 0..self.keyboards.len() {
+            let event = match self.keyboards[idx].as_deref_mut() {
                 Some(src) => src.next_event().map(|ev| (ev, src.cursor())),
                 None => None,
             };
             if let Some((ev, pos)) = event {
-                self.fallback_cursor = pos;
-                for (other_idx, other) in self.sources.iter_mut().enumerate() {
-                    if other_idx != idx {
-                        if let Some(peer) = other.as_deref_mut() {
-                            peer.set_cursor(pos.0, pos.1);
-                        }
-                    }
-                }
+                self.sync_peers(Some(idx), false, pos);
                 return Some(ev);
             }
+        }
+        let touch_event = match self.touch.as_deref_mut() {
+            Some(src) => src.next_event().map(|ev| (ev, src.cursor())),
+            None => None,
+        };
+        if let Some((ev, pos)) = touch_event {
+            self.sync_peers(None, true, pos);
+            return Some(ev);
         }
         None
     }
 
     fn cursor(&self) -> (u32, u32) {
-        for source in &self.sources {
+        for source in &self.keyboards {
             if let Some(src) = source.as_deref() {
                 return src.cursor();
             }
+        }
+        if let Some(touch) = self.touch.as_deref() {
+            return touch.cursor();
         }
         self.fallback_cursor
     }
 
     fn set_cursor(&mut self, x: u32, y: u32) {
-        self.fallback_cursor = (x, y);
-        for source in &mut self.sources {
-            if let Some(src) = source.as_deref_mut() {
-                src.set_cursor(x, y);
-            }
-        }
+        self.sync_peers(None, false, (x, y));
     }
+}
 
+impl KeyboardConsoleInput for CombinedConsoleInput<'_> {
     fn sync_layout(&mut self, layout: KeyboardLayout) {
-        for source in &mut self.sources {
+        for source in &mut self.keyboards {
             if let Some(src) = source.as_deref_mut() {
                 src.sync_layout(layout);
             }
@@ -437,17 +468,18 @@ impl ConsoleInput for CombinedConsoleInput<'_> {
 }
 
 /// Cohesive 3-field hardware console bundling framebuffer scanout, polymorphic input (`PS/2` +
-/// `USB xHCI-HID`), and the saved-patch software cursor sprite (`R14`, `R15` — zero generics).
+/// `USB xHCI-HID` + `I²C-HID touchscreen`), and the saved-patch software cursor sprite (`R14`,
+/// `R15` — zero generics).
 pub(crate) struct HardwareConsole<'s> {
     surface: &'s mut dyn PresentableSurface,
-    input: &'s mut dyn ConsoleInput,
+    input: &'s mut dyn KeyboardConsoleInput,
     cursor: CursorOverlay,
 }
 
 impl<'s> HardwareConsole<'s> {
     pub(crate) fn new(
         surface: &'s mut dyn PresentableSurface,
-        input: &'s mut dyn ConsoleInput,
+        input: &'s mut dyn KeyboardConsoleInput,
         cursor: CursorOverlay,
     ) -> Self {
         Self {
@@ -578,16 +610,22 @@ impl<'a> HardwareConsoleHost<'a> {
         let mut usb_input = UsbXhciProbe::new(self.boot_info, self.phys_offset, self.topology)
             .probe(self.fb_info.width(), self.fb_info.height());
 
+        let mut i2c_touch = X86I2cTouchDiscovery::new(self.phys_offset, self.topology)
+            .attach(self.fb_info.width(), self.fb_info.height());
+
         let center = (self.fb_info.width() / 2, self.fb_info.height() / 2);
         let mut combined = CombinedConsoleInput::new(
             [
                 ps2_input
                     .as_mut()
-                    .map(|input| input as &mut dyn ConsoleInput),
+                    .map(|input| input as &mut dyn KeyboardConsoleInput),
                 usb_input
                     .as_mut()
-                    .map(|input| input as &mut dyn ConsoleInput),
+                    .map(|input| input as &mut dyn KeyboardConsoleInput),
             ],
+            i2c_touch
+                .as_mut()
+                .map(|input| input as &mut dyn ConsoleInput),
             center,
         );
         let (cx, cy) = combined.cursor();

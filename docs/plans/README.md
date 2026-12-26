@@ -17,6 +17,7 @@ Actionable, dependency-ordered execution plans consolidating all open architectu
 | Plan | Primary Rules | Purpose |
 | :--- | :--- | :--- |
 | [**Asus Eee PC 1015PX (`x86_64`, Legacy BIOS) Bare-Metal Bring-Up**](EEEPC_1015PX_X86_64_PLAN.md) | `G3`, `G5`, `R3`, `R10`, `R13`, `R16` | Hardware-verified 64-bit `x86_64` bare-metal bring-up (without Linux) for the Atom N570 Eee PC 1015PX via a thin Limine boot shim (`boot/limine-x86_64`), reusing `adapter-x86_64`, ACPI v2 + APIC, `drivers/ps2`, and `drivers/ahci` with zero 32-bit legacy baggage. |
+| [**I²C-HID Touchscreen Support (`x86_64` / Surface Pro 3)**](I2C_HID_TOUCHSCREEN_PLAN.md) | `G2`, `G3`, `G4`, `G5`, `R3`, `R8`, `R10`, `R14`, `R15`, `R16` | Lean, zero-heap, `#![forbid(unsafe_code)]` Synopsys DesignWare I²C + HID-over-I²C 1.0 polling driver (`drivers/i2c-hid`) enabling single-finger tap and cursor tracking on `PNP0C50` / Surface Pro 3 `NTRG0001` touchscreens without an AML interpreter or GPIO IRQ router. |
 
 ## How to Use These Plans
 

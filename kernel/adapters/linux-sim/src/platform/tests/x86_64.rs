@@ -2144,3 +2144,115 @@ fn surface_pro_3_xhci_hid_absent_ps2_and_pcie_discovery_drive_desktop() {
         Some(UsbHidEvent::PointerMoved { x: 1090, y: 725 })
     );
 }
+
+#[test]
+fn surface_pro3_i2c_hid_touch_tap_opens_intent_search_on_gated_desktop() {
+    use core::cell::RefCell;
+
+    use badger_compositor::{DesktopLayoutMetrics, SearchVisibility};
+    use badger_core::FakeMachinePower;
+    use badger_desktop::{
+        AccountVault, DesktopHostSlot, DesktopStorageSlots, GatedDesktop, MountedDesktop,
+        ScreenSize, WelcomeNote,
+    };
+    use badger_i2c_hid::{FakeI2cBus, I2cAddress, I2cHidTouch, TouchEvent, I2C_HID_DESC_LEN};
+    use badger_storage::{
+        ChaCha20Poly1305, EncryptedRealmVault, ObjectStore, PersistentRealmVault,
+    };
+    use badger_store::{BlockDevice as StoreBlockDevice, FakeRamDisk, LogStore};
+    use badger_x86_64::FakeNanoClock;
+
+    const SURFACE_W: u32 = 2160;
+    const SURFACE_H: u32 = 1440;
+
+    // 1. Initialize live-demo GatedDesktop at native Surface Pro 3 resolution (2160x1440).
+    let mut disk = FakeRamDisk::<128>::new();
+    let dyn_disk: &mut dyn StoreBlockDevice = &mut disk;
+    let store = LogStore::<&mut dyn StoreBlockDevice, 128, 32, 32, 8>::format(dyn_disk, 6).unwrap();
+    let vault_cell = RefCell::new(EncryptedRealmVault::<_, _, 8, 8, 4, 8, 1024, 1536>::open(
+        store,
+        ChaCha20Poly1305::new(),
+        0x5350_3007,
+    ));
+    let demo = AccountVault::new(&mut *vault_cell.borrow_mut())
+        .provision_live_demo(0x5350_3007)
+        .unwrap();
+    let dyn_store: &RefCell<dyn ObjectStore + '_> = &vault_cell;
+    let dyn_vault: &RefCell<dyn PersistentRealmVault + '_> = &vault_cell;
+    let mut storage = DesktopStorageSlots::new();
+    let mut host_slot = DesktopHostSlot::new();
+    let mounted = MountedDesktop::mount(dyn_store, &mut storage, &mut host_slot).unwrap();
+    let mut gated = GatedDesktop::live_demo_welcome(
+        mounted,
+        FakeMachinePower::new(),
+        dyn_vault,
+        demo,
+        WelcomeNote::new("Badger OS", "Surface Pro 3", "I2C-HID Touch"),
+    );
+
+    // 2. Compute center pixel of the persistent top Intent Search bar on 2160x1440.
+    let metrics = DesktopLayoutMetrics::compute(
+        SURFACE_W,
+        SURFACE_H,
+        gated.active_desktop().expect("active desktop").workspace(),
+    );
+    let search_bar = metrics.search_bar().expect("persistent search bar rect");
+    let tap_px_x = search_bar.x() + search_bar.width() / 2;
+    let tap_px_y = search_bar.y() + search_bar.height() / 2;
+
+    // Convert target framebuffer pixel into N-trig digitizer logical units (0..=9600, 0..=7200).
+    let raw_x =
+        ((u64::from(tap_px_x) * 9600 + u64::from(SURFACE_W - 2)) / u64::from(SURFACE_W - 1)) as u16;
+    let raw_y =
+        ((u64::from(tap_px_y) * 7200 + u64::from(SURFACE_H - 2)) / u64::from(SURFACE_H - 1)) as u16;
+
+    // 3. Script full HID-over-I2C 1.0 handshake + N-trig Touch Screen report descriptor + tap frame.
+    const NTRIG_TOUCH_DESC: &[u8] = &[
+        0x05, 0x0D, 0x09, 0x04, 0xA1, 0x01, 0x85, 0x04, 0x09, 0x22, 0xA1, 0x02, 0x09, 0x42, 0x15,
+        0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02, 0x75, 0x07, 0x95, 0x01, 0x81, 0x03,
+        0x05, 0x01, 0x09, 0x30, 0x15, 0x00, 0x26, 0x80, 0x25, 0x75, 0x10, 0x95, 0x01, 0x81, 0x02,
+        0x09, 0x31, 0x26, 0x20, 0x1C, 0x75, 0x10, 0x95, 0x01, 0x81, 0x02, 0xC0, 0xC0,
+    ];
+    let mut hid_desc = [0u8; I2C_HID_DESC_LEN];
+    hid_desc[0..2].copy_from_slice(&0x001Eu16.to_le_bytes());
+    hid_desc[2..4].copy_from_slice(&0x0100u16.to_le_bytes());
+    hid_desc[4..6].copy_from_slice(&(NTRIG_TOUCH_DESC.len() as u16).to_le_bytes());
+    hid_desc[6..8].copy_from_slice(&0x0002u16.to_le_bytes());
+    hid_desc[8..10].copy_from_slice(&0x0003u16.to_le_bytes());
+    hid_desc[10..12].copy_from_slice(&96u16.to_le_bytes());
+    hid_desc[16..18].copy_from_slice(&0x0005u16.to_le_bytes());
+    hid_desc[20..22].copy_from_slice(&0x1B96u16.to_le_bytes());
+    hid_desc[22..24].copy_from_slice(&0x1B05u16.to_le_bytes());
+
+    let mut tap_frame = [0u8; 96];
+    tap_frame[0..2].copy_from_slice(&8u16.to_le_bytes());
+    tap_frame[2] = 0x04; // Touch Screen Report ID
+    tap_frame[3] = 0x01; // Tip Switch = down
+    tap_frame[4..6].copy_from_slice(&raw_x.to_le_bytes());
+    tap_frame[6..8].copy_from_slice(&raw_y.to_le_bytes());
+
+    let mut bus = FakeI2cBus::<8, 4>::new();
+    bus.push_reply(&hid_desc);
+    bus.push_reply(&[0x00, 0x00]); // Reset sentinel
+    bus.push_reply(NTRIG_TOUCH_DESC);
+    bus.push_reply(&tap_frame);
+
+    let clock = FakeNanoClock::stepping(0, 1_000_000);
+    let mut touch = I2cHidTouch::initialize(
+        bus,
+        I2cAddress::new(0x07).unwrap(),
+        &clock,
+        SURFACE_W,
+        SURFACE_H,
+    )
+    .unwrap();
+
+    // 4. Feed decoded TouchEvent::Tap into GatedDesktop and verify Intent Search opens!
+    let ev = touch.poll().expect("expected decoded finger tap");
+    assert!(matches!(ev, TouchEvent::Tap { .. }));
+    let click = ev.into_click().expect("tap maps to PointerClick");
+    let screen = ScreenSize::new(SURFACE_W, SURFACE_H);
+    assert!(gated.apply(click, screen));
+    let desktop = gated.active_desktop().expect("active desktop");
+    assert_eq!(desktop.search_visibility(), SearchVisibility::Open);
+}

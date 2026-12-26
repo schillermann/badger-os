@@ -29,6 +29,8 @@ mod desktop;
 #[cfg(feature = "profile-desktop")]
 mod display;
 mod dma_pool;
+#[cfg(feature = "profile-desktop")]
+mod i2c_hid_hw;
 mod power;
 mod syscall;
 mod trap;
@@ -510,6 +512,14 @@ impl<'a> X86BootHandoff<'a> {
                 raw_module,
                 console,
             );
+        }
+
+        if topology.i2c_host_count() > 0 || topology.i2c_hid_target_count() > 0 {
+            Scribe::new(&mut *console).inscribe_line(format_args!(
+                "[x86_64] ACPI I2C-HID discovery: {} host(s), {} target(s)",
+                topology.i2c_host_count(),
+                topology.i2c_hid_target_count()
+            ));
         }
 
         if self.boot_mode.is_live_demo() {

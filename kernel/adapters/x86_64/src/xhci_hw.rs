@@ -15,7 +15,7 @@ use badger_usb_xhci::{
 };
 use badger_x86_64::{AcpiBoardTopology, BoundedMmio, BusFault, PciEcamScanner, UefiBoot};
 
-use crate::display::{ConsoleInput, ConsoleInputEvent};
+use crate::display::{ConsoleInput, ConsoleInputEvent, KeyboardConsoleInput};
 use crate::dma_pool::{claim_dma_frames, enable_bus0_device, hardware_nano_clock};
 use crate::HardwareMmioBus;
 
@@ -123,7 +123,9 @@ impl ConsoleInput for X86UsbHidInput {
     fn set_cursor(&mut self, x: u32, y: u32) {
         self.driver.set_cursor(x, y);
     }
+}
 
+impl KeyboardConsoleInput for X86UsbHidInput {
     fn sync_layout(&mut self, layout: KeyboardLayout) {
         let desired = match layout {
             KeyboardLayout::UsQwerty => HidLayout::EnUs,

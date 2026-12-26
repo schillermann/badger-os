@@ -1,0 +1,10 @@
+[package]
+name = "badger-i2c-hid"
+version = "0.1.0"
+edition = "2021"
+description = "Pure no_std, forbid(unsafe_code) Synopsys DesignWare I2C master and HID-over-I2C 1.0 touchscreen driver for Badger OS"
+license = "MIT"
+
+[dependencies]
+badger-compositor = { path = "../../services/compositor" }
+badger-x86_64 = { path = "../../kernel/adapters/x86_64-hal", default-features = false }

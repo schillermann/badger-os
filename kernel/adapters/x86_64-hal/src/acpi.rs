@@ -32,6 +32,12 @@ pub const HPET_SIGNATURE: [u8; 4] = *b"HPET";
 pub const MCFG_SIGNATURE: [u8; 4] = *b"MCFG";
 /// ACPI Fixed ACPI Description Table (FADT / `"FACP"`) 4-byte signature.
 pub const FACP_SIGNATURE: [u8; 4] = *b"FACP";
+/// ACPI Secondary System Description Table (`"SSDT"`) 4-byte signature.
+pub const SSDT_SIGNATURE: [u8; 4] = *b"SSDT";
+/// Maximum ACPI-discovered I²C host controllers tracked in [`AcpiBoardTopology`].
+pub const MAX_ACPI_I2C_HOSTS: usize = 4;
+/// Maximum ACPI-discovered HID-over-I²C targets tracked in [`AcpiBoardTopology`].
+pub const MAX_ACPI_I2C_HID_TARGETS: usize = 4;
 
 /// Typed fault emitted during ACPI memory access or table discovery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -788,7 +794,326 @@ pub fn extract_s5_sleep_types(aml: &[u8]) -> Option<(u8, Option<u8>)> {
     None
 }
 
-/// Immutable x86_64 board hardware topology discovered from ACPI (`MADT` + `DMAR`/`IVRS` + `HPET` + `MCFG` + `FACP`).
+/// Bus affinity binding an ACPI HID-over-I²C target to a specific LPSS I²C controller or any bus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum I2cBusAffinity {
+    /// Target specifies a particular controller index (e.g. `I2C0` -> `0`, `I2C1` -> `1`).
+    Bus(u8),
+    /// Target did not specify a recognized controller index; probe all discovered hosts.
+    Any,
+}
+
+impl I2cBusAffinity {
+    /// Returns `true` when `bus_index` is eligible for this target.
+    #[must_use]
+    pub const fn matches(self, bus_index: u8) -> bool {
+        match self {
+            Self::Bus(expected) => expected == bus_index,
+            Self::Any => true,
+        }
+    }
+
+    const fn eq_const(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Bus(a), Self::Bus(b)) => a == b,
+            (Self::Any, Self::Any) => true,
+            _ => false,
+        }
+    }
+}
+
+/// Immutable validated ACPI-discovered DesignWare / LPSS I²C host controller MMIO aperture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AcpiI2cHost {
+    mmio_phys: u64,
+    pmcsr_phys: Option<u64>,
+    bus_index: u8,
+}
+
+impl AcpiI2cHost {
+    /// Validated primary constructor requiring a non-zero, 4 KiB-aligned `mmio_phys` base.
+    /// Rejects `0` (unpopulated dynamic `_CRS` templates) and unaligned addresses.
+    #[must_use]
+    pub const fn new(mmio_phys: u64, pmcsr_phys: Option<u64>, bus_index: u8) -> Option<Self> {
+        if mmio_phys == 0 || (mmio_phys & 0xFFF) != 0 {
+            return None;
+        }
+        let validated_pmcsr = match pmcsr_phys {
+            Some(phys) if phys != 0 && (phys & 0xFFF) == 0 => Some(phys),
+            _ => None,
+        };
+        Some(Self {
+            mmio_phys,
+            pmcsr_phys: validated_pmcsr,
+            bus_index,
+        })
+    }
+
+    /// 4 KiB-aligned physical MMIO base address (`BAR0` / DesignWare + LPSS registers).
+    #[must_use]
+    pub const fn mmio_phys(self) -> u64 {
+        self.mmio_phys
+    }
+
+    /// Optional 4 KiB-aligned physical MMIO base of the LPSS PCI-config / `PMCSR` aperture (`BAR1`).
+    #[must_use]
+    pub const fn pmcsr_phys(self) -> Option<u64> {
+        self.pmcsr_phys
+    }
+
+    /// Zero-based LPSS I²C controller index (`0` = `I2C0`/`INT33C2`, `1` = `I2C1`/`INT33C3`).
+    #[must_use]
+    pub const fn bus_index(self) -> u8 {
+        self.bus_index
+    }
+
+    /// Returns `true` when this host controller satisfies `affinity`.
+    #[must_use]
+    pub const fn matches(self, affinity: I2cBusAffinity) -> bool {
+        affinity.matches(self.bus_index)
+    }
+}
+
+/// Immutable validated ACPI-discovered HID-over-I²C (`PNP0C50` / `NTRG0001`) target device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AcpiI2cHidTarget {
+    slave_addr: u8,
+    affinity: I2cBusAffinity,
+}
+
+impl AcpiI2cHidTarget {
+    /// Validated primary constructor accepting standard 7-bit I²C addresses (`0x03..=0x77`).
+    #[must_use]
+    pub const fn new(slave_addr: u8, affinity: I2cBusAffinity) -> Option<Self> {
+        if slave_addr < 0x03 || slave_addr > 0x77 {
+            return None;
+        }
+        Some(Self {
+            slave_addr,
+            affinity,
+        })
+    }
+
+    /// Validated 7-bit I²C slave address (`0x03..=0x77`).
+    #[must_use]
+    pub const fn slave_addr(self) -> u8 {
+        self.slave_addr
+    }
+
+    /// Bus affinity declared in the device's `I2cSerialBus` resource source path.
+    #[must_use]
+    pub const fn affinity(self) -> I2cBusAffinity {
+        self.affinity
+    }
+
+    /// Returns `true` when this target belongs to `bus_index`.
+    #[must_use]
+    pub const fn matches_bus(self, bus_index: u8) -> bool {
+        self.affinity.matches(bus_index)
+    }
+}
+
+const fn encode_eisa_id(vendor: [u8; 3], product: u16) -> [u8; 4] {
+    let c0 = vendor[0].wrapping_sub(0x40) & 0x1F;
+    let c1 = vendor[1].wrapping_sub(0x40) & 0x1F;
+    let c2 = vendor[2].wrapping_sub(0x40) & 0x1F;
+    [
+        (c0 << 2) | (c1 >> 3),
+        ((c1 & 0x07) << 5) | c2,
+        (product >> 8) as u8,
+        (product & 0xFF) as u8,
+    ]
+}
+
+const EISA_PNP0C50: [u8; 4] = encode_eisa_id(*b"PNP", 0x0C50);
+const EISA_INT33C2: [u8; 4] = encode_eisa_id(*b"INT", 0x33C2);
+const EISA_INT33C3: [u8; 4] = encode_eisa_id(*b"INT", 0x33C3);
+
+fn find_next_device_op(slice: &[u8]) -> usize {
+    let mut i = 0usize;
+    while i + 1 < slice.len() {
+        if slice[i] == 0x5B && slice[i + 1] == 0x82 {
+            return i;
+        }
+        i += 1;
+    }
+    slice.len()
+}
+
+fn find_prev_device_op(slice: &[u8]) -> usize {
+    let mut i = slice.len();
+    while i >= 2 {
+        if slice[i - 2] == 0x5B && slice[i - 1] == 0x82 {
+            return i - 2;
+        }
+        i -= 1;
+    }
+    0
+}
+
+fn parse_memory32_fixed_pair(window: &[u8]) -> Option<(u64, Option<u64>)> {
+    let mut bar0 = 0u64;
+    let mut bar1 = None;
+    let mut i = 0usize;
+    while i + 12 <= window.len() {
+        // ACPI Memory32Fixed descriptor: tag 0x86, length 0x0009, rw in {0, 1}, base u32, len u32.
+        if window[i] == 0x86 && window[i + 1] == 0x09 && window[i + 2] == 0x00 && window[i + 3] <= 1
+        {
+            let base = u64::from(u32::from_le_bytes([
+                window[i + 4],
+                window[i + 5],
+                window[i + 6],
+                window[i + 7],
+            ]));
+            let span =
+                u32::from_le_bytes([window[i + 8], window[i + 9], window[i + 10], window[i + 11]]);
+            if base != 0 && (base & 0xFFF) == 0 && span >= 0x1000 {
+                if bar0 == 0 {
+                    bar0 = base;
+                } else if base != bar0 {
+                    bar1 = Some(base);
+                    break;
+                }
+            }
+            i += 12;
+            continue;
+        }
+        i += 1;
+    }
+    if bar0 != 0 {
+        Some((bar0, bar1))
+    } else {
+        None
+    }
+}
+
+fn parse_i2c_bus_affinity(resource_source: &[u8]) -> I2cBusAffinity {
+    let end = resource_source
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(resource_source.len());
+    let path = &resource_source[..end];
+    if path.len() < 4 {
+        return I2cBusAffinity::Any;
+    }
+    let mut i = 0usize;
+    while i + 4 <= path.len() {
+        if path[i] == b'I' && path[i + 1] == b'2' && path[i + 2] == b'C' {
+            let digit = path[i + 3];
+            if (b'0'..=b'3').contains(&digit) {
+                return I2cBusAffinity::Bus(digit - b'0');
+            }
+        }
+        i += 1;
+    }
+    I2cBusAffinity::Any
+}
+
+fn parse_i2c_serial_bus_target(window: &[u8]) -> Option<AcpiI2cHidTarget> {
+    let mut i = 0usize;
+    while i + 18 <= window.len() {
+        // ACPI Generic Serial Bus Connection Descriptor: tag 0x8E, SerialBusType 0x01 = I²C.
+        if window[i] == 0x8E {
+            let desc_len = usize::from(u16::from_le_bytes([window[i + 1], window[i + 2]]));
+            let total = 3usize.saturating_add(desc_len);
+            if (15..=128).contains(&desc_len) && i + total <= window.len() {
+                let slice = &window[i..i + total];
+                let rev = slice[3];
+                let bus_type = slice[5];
+                let type_flags = u16::from_le_bytes([slice[7], slice[8]]);
+                let type_data_len = usize::from(u16::from_le_bytes([slice[10], slice[11]]));
+                let is_7bit = (type_flags & 1) == 0;
+                if (rev == 1 || rev == 2)
+                    && bus_type == 0x01
+                    && is_7bit
+                    && type_data_len >= 6
+                    && 12 + type_data_len <= total
+                {
+                    let slave_addr = u16::from_le_bytes([slice[16], slice[17]]);
+                    if slave_addr <= 0x77 {
+                        let source = &slice[12 + type_data_len..total];
+                        let affinity = parse_i2c_bus_affinity(source);
+                        if let Some(target) = AcpiI2cHidTarget::new(slave_addr as u8, affinity) {
+                            return Some(target);
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Pure `#![forbid(unsafe_code)]`, zero-heap AML scanner extracting Intel LPSS I²C host MMIO
+/// apertures (`INT33C2`/`INT33C3`) and HID-over-I²C targets (`PNP0C50`/`NTRG0001`) from a slice
+/// of DSDT/SSDT AML bytes without an AML interpreter.
+#[must_use]
+pub fn extract_aml_i2c_entries(aml: &[u8], mut topology: AcpiBoardTopology) -> AcpiBoardTopology {
+    let mut i = 0usize;
+    while i < aml.len() {
+        // 1. Intel Haswell/Broadwell LPSS I²C controllers (`INT33C2` = I2C0, `INT33C3` = I2C1).
+        let host_match = if aml.get(i..i + 7) == Some(b"INT33C2") {
+            Some((0u8, 7usize))
+        } else if aml.get(i..i + 7) == Some(b"INT33C3") {
+            Some((1u8, 7usize))
+        } else if aml.get(i) == Some(&0x0C) && aml.get(i + 1..i + 5) == Some(&EISA_INT33C2) {
+            Some((0u8, 5usize))
+        } else if aml.get(i) == Some(&0x0C) && aml.get(i + 1..i + 5) == Some(&EISA_INT33C3) {
+            Some((1u8, 5usize))
+        } else {
+            None
+        };
+        if let Some((bus_index, adv)) = host_match {
+            let tail = &aml[i + adv..(i + adv + 512).min(aml.len())];
+            let end = find_next_device_op(tail);
+            let pair = parse_memory32_fixed_pair(&tail[..end]).or_else(|| {
+                let back_start = i.saturating_sub(256);
+                let head = &aml[back_start..i];
+                let dev_start = find_prev_device_op(head);
+                parse_memory32_fixed_pair(&head[dev_start..])
+            });
+            if let Some((bar0, bar1)) = pair {
+                if let Some(host) = AcpiI2cHost::new(bar0, bar1, bus_index) {
+                    topology = topology.with_i2c_host(host);
+                }
+            }
+            i += adv;
+            continue;
+        }
+
+        // 2. HID-over-I²C devices (`PNP0C50` class or Surface Pro 3 `NTRG0001`).
+        let hid_adv = if aml.get(i..i + 8) == Some(b"NTRG0001") {
+            Some(8usize)
+        } else if aml.get(i..i + 7) == Some(b"PNP0C50") {
+            Some(7usize)
+        } else if aml.get(i) == Some(&0x0C) && aml.get(i + 1..i + 5) == Some(&EISA_PNP0C50) {
+            Some(5usize)
+        } else {
+            None
+        };
+        if let Some(adv) = hid_adv {
+            let tail = &aml[i + adv..(i + adv + 1024).min(aml.len())];
+            let end = find_next_device_op(tail);
+            let target = parse_i2c_serial_bus_target(&tail[..end]).or_else(|| {
+                let back_start = i.saturating_sub(256);
+                let head = &aml[back_start..i];
+                let dev_start = find_prev_device_op(head);
+                parse_i2c_serial_bus_target(&head[dev_start..])
+            });
+            if let Some(target) = target {
+                topology = topology.with_i2c_hid_target(target);
+            }
+            i += adv;
+            continue;
+        }
+
+        i += 1;
+    }
+    topology
+}
+
+/// Immutable x86_64 board hardware topology discovered from ACPI (`MADT` + `DMAR`/`IVRS` + `HPET` + `MCFG` + `FACP` + `DSDT`/`SSDT`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AcpiBoardTopology<
     const MAX_IOAPICS: usize = 4,
@@ -806,6 +1131,10 @@ pub struct AcpiBoardTopology<
     hpet: Option<HpetDescriptor>,
     mcfg: Option<McfgSegment>,
     fadt: Option<FadtPowerDescriptor>,
+    i2c_hosts: [Option<AcpiI2cHost>; MAX_ACPI_I2C_HOSTS],
+    i2c_host_count: usize,
+    i2c_hid_targets: [Option<AcpiI2cHidTarget>; MAX_ACPI_I2C_HID_TARGETS],
+    i2c_hid_target_count: usize,
 }
 
 impl<const MAX_IOAPICS: usize, const MAX_OVERRIDES: usize, const MAX_IOMMUS: usize>
@@ -826,6 +1155,84 @@ impl<const MAX_IOAPICS: usize, const MAX_OVERRIDES: usize, const MAX_IOMMUS: usi
             hpet: None,
             mcfg: None,
             fadt: None,
+            i2c_hosts: [None; MAX_ACPI_I2C_HOSTS],
+            i2c_host_count: 0,
+            i2c_hid_targets: [None; MAX_ACPI_I2C_HID_TARGETS],
+            i2c_hid_target_count: 0,
+        }
+    }
+
+    /// Returns a new topology with `host` attached (deduplicated by `mmio_phys`, bounded to
+    /// [`MAX_ACPI_I2C_HOSTS`]).
+    #[must_use]
+    pub const fn with_i2c_host(mut self, host: AcpiI2cHost) -> Self {
+        let mut idx = 0usize;
+        while idx < self.i2c_host_count {
+            if let Some(existing) = self.i2c_hosts[idx] {
+                if existing.mmio_phys() == host.mmio_phys() {
+                    return self;
+                }
+            }
+            idx += 1;
+        }
+        if self.i2c_host_count < MAX_ACPI_I2C_HOSTS {
+            self.i2c_hosts[self.i2c_host_count] = Some(host);
+            self.i2c_host_count += 1;
+        }
+        self
+    }
+
+    /// Number of ACPI-discovered I²C host controllers (`0..=MAX_ACPI_I2C_HOSTS`).
+    #[must_use]
+    pub const fn i2c_host_count(&self) -> usize {
+        self.i2c_host_count
+    }
+
+    /// Returns the ACPI-discovered [`AcpiI2cHost`] at `index`, if present.
+    #[must_use]
+    pub const fn i2c_host(&self, index: usize) -> Option<AcpiI2cHost> {
+        if index < self.i2c_host_count {
+            self.i2c_hosts[index]
+        } else {
+            None
+        }
+    }
+
+    /// Returns a new topology with `target` attached (deduplicated by `(slave_addr, affinity)`,
+    /// bounded to [`MAX_ACPI_I2C_HID_TARGETS`]).
+    #[must_use]
+    pub const fn with_i2c_hid_target(mut self, target: AcpiI2cHidTarget) -> Self {
+        let mut idx = 0usize;
+        while idx < self.i2c_hid_target_count {
+            if let Some(existing) = self.i2c_hid_targets[idx] {
+                if existing.slave_addr() == target.slave_addr()
+                    && existing.affinity().eq_const(target.affinity())
+                {
+                    return self;
+                }
+            }
+            idx += 1;
+        }
+        if self.i2c_hid_target_count < MAX_ACPI_I2C_HID_TARGETS {
+            self.i2c_hid_targets[self.i2c_hid_target_count] = Some(target);
+            self.i2c_hid_target_count += 1;
+        }
+        self
+    }
+
+    /// Number of ACPI-discovered HID-over-I²C targets (`0..=MAX_ACPI_I2C_HID_TARGETS`).
+    #[must_use]
+    pub const fn i2c_hid_target_count(&self) -> usize {
+        self.i2c_hid_target_count
+    }
+
+    /// Returns the ACPI-discovered [`AcpiI2cHidTarget`] at `index`, if present.
+    #[must_use]
+    pub const fn i2c_hid_target(&self, index: usize) -> Option<AcpiI2cHidTarget> {
+        if index < self.i2c_hid_target_count {
+            self.i2c_hid_targets[index]
+        } else {
+            None
         }
     }
 
@@ -1269,6 +1676,44 @@ impl<M: AcpiMemory> AcpiTables<M> {
         None
     }
 
+    fn scan_aml_table_i2c(
+        &self,
+        table_phys: u64,
+        mut topology: AcpiBoardTopology,
+    ) -> AcpiBoardTopology {
+        if table_phys == 0 {
+            return topology;
+        }
+        let cursor = AcpiCursor::new(&self.memory);
+        let Ok(hdr) = cursor.sdt_header(table_phys) else {
+            return topology;
+        };
+        let total = hdr.length().min(256 * 1024);
+        if total <= SDT_HEADER_LEN {
+            return topology;
+        }
+        // Scan in overlapping 2048-byte sliding windows (zero-heap, 1024-byte overlap covers
+        // `_HID`/`_CID` + `_CRS` distance across window boundaries).
+        let mut buf = [0u8; 2048];
+        let mut offset = SDT_HEADER_LEN;
+        while offset < total {
+            let chunk = (total - offset).min(buf.len());
+            if self
+                .memory
+                .read_bytes(table_phys + offset as u64, &mut buf[..chunk])
+                .is_err()
+            {
+                break;
+            }
+            topology = extract_aml_i2c_entries(&buf[..chunk], topology);
+            if offset + chunk >= total {
+                break;
+            }
+            offset += chunk.saturating_sub(1024).max(1);
+        }
+        topology
+    }
+
     fn parse_fadt(
         &self,
         phys: u64,
@@ -1317,6 +1762,8 @@ impl<M: AcpiMemory> AcpiTables<M> {
             Some((a, b)) => (Some(a), b),
             None => (None, None),
         };
+
+        let topology = self.scan_aml_table_i2c(dsdt_phys, topology);
 
         Ok(topology.with_fadt(FadtPowerDescriptor::new(
             pm1a_cnt,
@@ -1380,6 +1827,8 @@ impl<M: AcpiMemory> AcpiDiscovery for AcpiTables<M> {
         let mut hpet_location: Option<(u64, usize)> = None;
         let mut mcfg_location: Option<(u64, usize)> = None;
         let mut fadt_location: Option<(u64, usize)> = None;
+        let mut ssdt_locations: [u64; 16] = [0; 16];
+        let mut ssdt_count = 0usize;
 
         for idx in 0..dir.entry_count() {
             let table_phys = dir.table_phys(&self.memory, idx)?;
@@ -1395,6 +1844,10 @@ impl<M: AcpiMemory> AcpiDiscovery for AcpiTables<M> {
                 }
                 MCFG_SIGNATURE => mcfg_location = Some((table_phys, hdr.length())),
                 FACP_SIGNATURE => fadt_location = Some((table_phys, hdr.length())),
+                SSDT_SIGNATURE if ssdt_count < ssdt_locations.len() => {
+                    ssdt_locations[ssdt_count] = table_phys;
+                    ssdt_count += 1;
+                }
                 _ => {}
             }
         }
@@ -1415,6 +1868,9 @@ impl<M: AcpiMemory> AcpiDiscovery for AcpiTables<M> {
         }
         if let Some((fadt_phys, fadt_len)) = fadt_location {
             topology = self.parse_fadt(fadt_phys, fadt_len, topology)?;
+        }
+        for &ssdt_phys in &ssdt_locations[..ssdt_count] {
+            topology = self.scan_aml_table_i2c(ssdt_phys, topology);
         }
         Ok(topology)
     }
@@ -1932,5 +2388,108 @@ mod tests {
         assert_eq!(fadt.s5_slp_typb(), Some(5));
         assert_eq!(fadt.reset_reg_io_port(), Some(0x0CF9));
         assert_eq!(fadt.reset_value(), 0x06);
+    }
+
+    #[test]
+    fn acpi_discovers_intel_lpss_i2c_hosts_and_surface_pro3_ntrg0001_target() {
+        let base = 0x000E_0000u64;
+        let rsdp_phys = base;
+        let xsdt_phys = base + 0x100;
+        let madt_phys = base + 0x200;
+        let ssdt_phys = base + 0x300;
+
+        let mut fixture = AcpiFixture::<2048>::new(base);
+        fixture.install_rsdp(rsdp_phys, xsdt_phys);
+        let mut xsdt_payload = [0u8; 16];
+        xsdt_payload[0..8].copy_from_slice(&madt_phys.to_le_bytes());
+        xsdt_payload[8..16].copy_from_slice(&ssdt_phys.to_le_bytes());
+        fixture.install_sdt(xsdt_phys, XSDT_SIGNATURE, 1, &xsdt_payload);
+        fixture.install_sdt(madt_phys, MADT_SIGNATURE, 4, &[0u8; 8]);
+
+        // Synthetic SSDT AML with:
+        // 1. Device I2C0 (INT33C2) with dynamic/zeroed Memory32Fixed (must be rejected!)
+        // 2. Device I2C1 (INT33C3) with BAR0=0xFE10_5000 and BAR1(PMCSR)=0xFE10_6000
+        // 3. Device TPL1 (NTRG0001 + EisaId("PNP0C50")) with I2cSerialBus(0x07, "\\_SB.PCI0.I2C1")
+        let mut aml = [0u8; 192];
+        let mut pos = 0usize;
+        // DeviceOp + "INT33C2" + zeroed Memory32Fixed
+        aml[pos..pos + 2].copy_from_slice(&[0x5B, 0x82]);
+        pos += 2;
+        aml[pos..pos + 7].copy_from_slice(b"INT33C2");
+        pos += 7;
+        aml[pos..pos + 12].copy_from_slice(&[
+            0x86, 0x09, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00,
+        ]);
+        pos += 12;
+
+        // DeviceOp + "INT33C3" + BAR0 0xFE10_5000 + BAR1 0xFE10_6000
+        aml[pos..pos + 2].copy_from_slice(&[0x5B, 0x82]);
+        pos += 2;
+        aml[pos..pos + 7].copy_from_slice(b"INT33C3");
+        pos += 7;
+        aml[pos..pos + 12].copy_from_slice(&[
+            0x86, 0x09, 0x00, 0x01, 0x00, 0x50, 0x10, 0xFE, 0x00, 0x10, 0x00, 0x00,
+        ]);
+        pos += 12;
+        aml[pos..pos + 12].copy_from_slice(&[
+            0x86, 0x09, 0x00, 0x01, 0x00, 0x60, 0x10, 0xFE, 0x00, 0x10, 0x00, 0x00,
+        ]);
+        pos += 12;
+
+        // DeviceOp + "NTRG0001" + EisaId("PNP0C50") + I2cSerialBus(addr=0x07, "\\_SB.PCI0.I2C1\0")
+        aml[pos..pos + 2].copy_from_slice(&[0x5B, 0x82]);
+        pos += 2;
+        aml[pos..pos + 8].copy_from_slice(b"NTRG0001");
+        pos += 8;
+        aml[pos] = 0x0C;
+        aml[pos + 1..pos + 5].copy_from_slice(&EISA_PNP0C50);
+        pos += 5;
+        let path = b"\\_SB.PCI0.I2C1\0";
+        let desc_len = (15 + path.len()) as u16;
+        aml[pos] = 0x8E;
+        aml[pos + 1..pos + 3].copy_from_slice(&desc_len.to_le_bytes());
+        aml[pos + 3] = 0x01; // RevisionId
+        aml[pos + 4] = 0x00; // ResourceSourceIndex
+        aml[pos + 5] = 0x01; // SerialBusType = I2C
+        aml[pos + 6] = 0x00; // GeneralFlags
+        aml[pos + 7..pos + 9].copy_from_slice(&0u16.to_le_bytes()); // 7-bit addressing
+        aml[pos + 9] = 0x01; // TypeSpecificRevisionId
+        aml[pos + 10..pos + 12].copy_from_slice(&6u16.to_le_bytes()); // TypeDataLength
+        aml[pos + 12..pos + 16].copy_from_slice(&400_000u32.to_le_bytes()); // 400 kHz
+        aml[pos + 16..pos + 18].copy_from_slice(&0x0007u16.to_le_bytes()); // slave_addr = 0x07
+        aml[pos + 18..pos + 18 + path.len()].copy_from_slice(path);
+        pos += 18 + path.len();
+
+        fixture.install_sdt(ssdt_phys, SSDT_SIGNATURE, 2, &aml[..pos]);
+
+        let mut acpi = ChecksumVerifiedAcpi::new(AcpiTables::new(&fixture.memory), &fixture.memory);
+        let topology = acpi.discover(rsdp_phys).unwrap();
+
+        assert_eq!(topology.i2c_host_count(), 1);
+        let host = topology.i2c_host(0).expect("discovered INT33C3 host");
+        assert_eq!(host.mmio_phys(), 0xFE10_5000);
+        assert_eq!(host.pmcsr_phys(), Some(0xFE10_6000));
+        assert_eq!(host.bus_index(), 1);
+        assert!(host.matches(I2cBusAffinity::Bus(1)));
+        assert!(!host.matches(I2cBusAffinity::Bus(0)));
+
+        assert_eq!(topology.i2c_hid_target_count(), 1);
+        let target = topology.i2c_hid_target(0).expect("discovered NTRG0001");
+        assert_eq!(target.slave_addr(), 0x07);
+        assert_eq!(target.affinity(), I2cBusAffinity::Bus(1));
+        assert!(target.matches_bus(1));
+
+        // Validation guards: invalid addresses and unaligned/zero MMIO are unrepresentable.
+        assert!(AcpiI2cHost::new(0, None, 0).is_none());
+        assert!(AcpiI2cHost::new(0xFE10_5004, None, 0).is_none());
+        assert!(AcpiI2cHidTarget::new(0x02, I2cBusAffinity::Any).is_none());
+        assert!(AcpiI2cHidTarget::new(0x78, I2cBusAffinity::Any).is_none());
+
+        // Targets on different buses (`I2C0` sensor hub vs. `I2C1` touchscreen) never collide even
+        // when sharing the same 7-bit slave address.
+        let dual = topology
+            .with_i2c_hid_target(AcpiI2cHidTarget::new(0x07, I2cBusAffinity::Bus(0)).unwrap())
+            .with_i2c_hid_target(AcpiI2cHidTarget::new(0x07, I2cBusAffinity::Bus(1)).unwrap());
+        assert_eq!(dual.i2c_hid_target_count(), 2);
     }
 }
