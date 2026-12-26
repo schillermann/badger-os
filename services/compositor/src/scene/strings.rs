@@ -9,6 +9,69 @@ use crate::scene::nav::{
     ErrorNoticeKind, KeyHint, NavFocus, PowerAction, RegionTab, ShortcutSheet,
 };
 
+/// Immutable localized text bundle rendered inside the shared centered Trusted-Path Power modal
+/// (4 cohesive fields, code-free primary constructor).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PowerModalCopy {
+    tag: &'static str,
+    title: &'static str,
+    actions: [&'static str; 4],
+    footer: &'static str,
+}
+
+impl PowerModalCopy {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(
+        tag: &'static str,
+        title: &'static str,
+        actions: [&'static str; 4],
+        footer: &'static str,
+    ) -> Self {
+        Self {
+            tag,
+            title,
+            actions,
+            footer,
+        }
+    }
+
+    /// Upper badge line rendered in `theme.accent` (`"TRUSTED PATH"`).
+    #[must_use]
+    pub const fn tag(self) -> &'static str {
+        self.tag
+    }
+
+    /// Main heading rendered in the modal header (`"POWER & SESSION"` / `"POWER"`).
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        self.title
+    }
+
+    /// Localized label for one [`PowerAction`] option row.
+    #[must_use]
+    pub const fn action_label(self, action: PowerAction) -> &'static str {
+        match action {
+            PowerAction::LogOut => self.actions[0],
+            PowerAction::Restart => self.actions[1],
+            PowerAction::ShutDown => self.actions[2],
+            PowerAction::Cancel => self.actions[3],
+        }
+    }
+
+    /// Footer legend rendered at the bottom of the Power modal.
+    #[must_use]
+    pub const fn footer(self) -> &'static str {
+        self.footer
+    }
+
+    /// Returns a copy overriding the modal heading (e.g. `"POWER"` / `"ENERGIE"` in the installer).
+    #[must_use]
+    pub const fn with_title(self, title: &'static str) -> Self {
+        Self::new(self.tag, title, self.actions, self.footer)
+    }
+}
+
 /// Immutable localized text bundle rendered inside the centered [`crate::layer::ErrorModalLayer`]
 /// (4 cohesive fields, code-free primary constructor).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -489,6 +552,27 @@ impl DesktopStrings {
     #[must_use]
     pub const fn language(self) -> LanguageTag {
         self.language
+    }
+
+    /// Short 2-letter uppercase language badge (`"EN"` / `"DE"`) for the top-left Status Pill.
+    #[must_use]
+    pub fn language_code(self) -> &'static str {
+        if self.language.matches_base(LanguageTag::DE) {
+            "DE"
+        } else {
+            "EN"
+        }
+    }
+
+    /// Compact localized copy bundle for the shared centered Trusted-Path Power modal.
+    #[must_use]
+    pub const fn power_modal_copy(self) -> PowerModalCopy {
+        PowerModalCopy::new(
+            self.overlay.power_header_tag,
+            self.overlay.power_header_title,
+            self.overlay.power_actions,
+            self.overlay.power_footer,
+        )
     }
 
     /// Matching OS [`SystemLanguagePack`] for formatting Intent proposals.

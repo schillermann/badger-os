@@ -658,18 +658,138 @@ impl<L: TopBarLayout> TopBarLayout for ResponsiveTopBar<L> {
     }
 }
 
+/// Deterministic centered geometry for the Trusted-Path Power modal supporting any vertical
+/// slice of `option_count` [`PowerAction`] rows (shared between the installed desktop and the
+/// standalone System Installer so rendering and pointer hit-testing stay identical).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PowerModalGeometry {
+    bounds: Rect,
+    option_count: usize,
+}
+
+impl PowerModalGeometry {
+    const MAX_WIDTH: u32 = 248;
+    const HEADER_H: u32 = 46;
+    const ROW_H: u32 = 26;
+    const ROW_GAP: u32 = 6;
+    const FOOTER_H: u32 = 28;
+
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(bounds: Rect, option_count: usize) -> Self {
+        Self {
+            bounds,
+            option_count,
+        }
+    }
+
+    /// Secondary constructor computing centered Trusted-Path Power modal bounds inside `screen`
+    /// for `option_count` vertical action rows.
+    #[must_use]
+    pub const fn compute(screen: Rect, option_count: usize) -> Self {
+        let rows = option_count as u32;
+        let rows_h = if rows == 0 {
+            0
+        } else {
+            rows.saturating_mul(Self::ROW_H)
+                .saturating_add(rows.saturating_sub(1).saturating_mul(Self::ROW_GAP))
+        };
+        let preferred_h = Self::HEADER_H
+            .saturating_add(rows_h)
+            .saturating_add(Self::FOOTER_H);
+        let width = screen.width();
+        let height = screen.height();
+        let avail_w = width.saturating_sub(24);
+        let capped_w = if avail_w < Self::MAX_WIDTH {
+            avail_w
+        } else {
+            Self::MAX_WIDTH
+        };
+        let min_w = if width < 120 { width } else { 120 };
+        let modal_w = if capped_w > min_w { capped_w } else { min_w };
+
+        let avail_h = height.saturating_sub(24);
+        let capped_h = if avail_h < preferred_h {
+            avail_h
+        } else {
+            preferred_h
+        };
+        let min_h = if height < 120 { height } else { 120 };
+        let modal_h = if capped_h > min_h { capped_h } else { min_h };
+
+        let bounds = Rect::new(
+            screen.x().saturating_add(width.saturating_sub(modal_w) / 2),
+            screen
+                .y()
+                .saturating_add(height.saturating_sub(modal_h) / 2),
+            modal_w,
+            modal_h,
+        );
+        Self::new(bounds, option_count)
+    }
+
+    /// Outer modal bounds centered on screen.
+    #[must_use]
+    pub const fn bounds(self) -> Rect {
+        self.bounds
+    }
+
+    /// Deterministic option button rectangle for index `0..option_count`.
+    #[must_use]
+    pub const fn option_rect(self, index: usize) -> Option<Rect> {
+        if index >= self.option_count {
+            return None;
+        }
+        let pad_x = 14u32;
+        let w = self.bounds.width().saturating_sub(pad_x * 2);
+        if w < 40 {
+            return None;
+        }
+        let y = self
+            .bounds
+            .y()
+            .saturating_add(Self::HEADER_H)
+            .saturating_add((index as u32).saturating_mul(Self::ROW_H + Self::ROW_GAP));
+        let rect = Rect::new(self.bounds.x().saturating_add(pad_x), y, w, Self::ROW_H);
+        if rect.bottom() <= self.bounds.bottom().saturating_sub(18) {
+            Some(rect)
+        } else {
+            None
+        }
+    }
+
+    /// Maps a pointer coordinate `(x, y)` inside the open Power modal to its 0-based row index.
+    #[must_use]
+    pub const fn option_index_at(self, x: u32, y: u32) -> Option<usize> {
+        let mut idx = 0usize;
+        while idx < self.option_count {
+            if let Some(rect) = self.option_rect(idx) {
+                if rect.contains(x, y) {
+                    return Some(idx);
+                }
+            }
+            idx += 1;
+        }
+        None
+    }
+}
+
 /// Encapsulated overlay geometry (in-place Intent Search panel, centered Power modal, bottom bar).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OverlayGeometry {
     intent_panel: Rect,
-    power_modal: Rect,
+    power_modal: PowerModalGeometry,
     command_bar: Option<Rect>,
 }
 
 impl OverlayGeometry {
     /// Code-free primary constructor.
     #[must_use]
-    pub const fn new(intent_panel: Rect, power_modal: Rect, command_bar: Option<Rect>) -> Self {
+    pub const fn new(
+        intent_panel: Rect,
+        power_modal: PowerModalGeometry,
+        command_bar: Option<Rect>,
+    ) -> Self {
         Self {
             intent_panel,
             power_modal,
@@ -683,9 +803,15 @@ impl OverlayGeometry {
         self.intent_panel
     }
 
-    /// Centered Trusted-Path Power modal bounds.
+    /// Centered Trusted-Path Power modal outer bounds.
     #[must_use]
     pub const fn power_modal(self) -> Rect {
+        self.power_modal.bounds()
+    }
+
+    /// Shared [`PowerModalGeometry`] for the full 4-option desktop Power modal.
+    #[must_use]
+    pub const fn power_modal_geometry(self) -> PowerModalGeometry {
         self.power_modal
     }
 
@@ -699,43 +825,16 @@ impl OverlayGeometry {
     /// [`Self::power_modal`].
     #[must_use]
     pub const fn power_modal_option_rect(self, index: usize) -> Option<Rect> {
-        if index >= PowerAction::ALL.len() {
-            return None;
-        }
-        let pad_x = 14u32;
-        let header_h = 46u32;
-        let row_h = 26u32;
-        let gap = 6u32;
-        let w = self.power_modal.width().saturating_sub(pad_x * 2);
-        if w < 40 {
-            return None;
-        }
-        let y = self
-            .power_modal
-            .y()
-            .saturating_add(header_h)
-            .saturating_add((index as u32).saturating_mul(row_h + gap));
-        let rect = Rect::new(self.power_modal.x().saturating_add(pad_x), y, w, row_h);
-        if rect.bottom() <= self.power_modal.bottom().saturating_sub(18) {
-            Some(rect)
-        } else {
-            None
-        }
+        self.power_modal.option_rect(index)
     }
 
     /// Maps a pointer coordinate `(x, y)` inside the open Power modal to its [`PowerAction`].
     #[must_use]
     pub const fn power_modal_action_at(self, x: u32, y: u32) -> Option<PowerAction> {
-        let mut idx = 0usize;
-        while idx < PowerAction::ALL.len() {
-            if let Some(rect) = self.power_modal_option_rect(idx) {
-                if rect.contains(x, y) {
-                    return PowerAction::from_index(idx);
-                }
-            }
-            idx += 1;
+        match self.power_modal.option_index_at(x, y) {
+            Some(idx) => PowerAction::from_index(idx),
+            None => None,
         }
-        None
     }
 }
 
@@ -978,14 +1077,7 @@ impl DesktopLayoutMetrics {
     #[must_use]
     pub fn compute(width: u32, height: u32, workspace: &Workspace) -> Self {
         let screen = Rect::new(0, 0, width, height);
-        let modal_w = 248u32.min(width.saturating_sub(24)).max(120.min(width));
-        let modal_h = 196u32.min(height.saturating_sub(24)).max(120.min(height));
-        let power_modal = Rect::new(
-            width.saturating_sub(modal_w) / 2,
-            height.saturating_sub(modal_h) / 2,
-            modal_w,
-            modal_h,
-        );
+        let power_modal = PowerModalGeometry::compute(screen, PowerAction::ALL.len());
 
         if workspace.is_fullscreen() {
             let intent_w = width.saturating_mul(56) / 100;

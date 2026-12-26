@@ -24,7 +24,7 @@ use badger_x86_64::{
 
 #[cfg(feature = "profile-desktop")]
 use badger_compositor::{
-    InstallerDetail, InstallerIssue, InstallerMode, InstallerPhase, InstallerProgress,
+    InputEvent, InstallerDetail, InstallerIssue, InstallerMode, InstallerPhase, InstallerProgress,
     InstallerTarget, InstallerVersion, VisualPreferences,
 };
 #[cfg(feature = "profile-desktop")]
@@ -34,8 +34,12 @@ use badger_ps2::Ps2Event;
 
 use crate::ahci_hw::{AhciProbeFault, ProbedSataDisk, SataAhciProbe};
 #[cfg(feature = "profile-desktop")]
+use crate::clock::LiveRtcClock;
+#[cfg(feature = "profile-desktop")]
 use crate::display::{FrameDemand, HardwareConsole, HardwareConsoleHost, X86Ps2Port};
 use crate::power::{AcpiPowerMachine, IrqIdleSleep};
+#[cfg(feature = "profile-desktop")]
+use crate::trap;
 use crate::HardwarePortBus;
 
 /// Maximum accepted USB update module size (`128 MiB`, safely below 1015PX 2 GiB RAM).
@@ -585,12 +589,13 @@ impl<P: PortBus> SerialInstallerRunner<'_, P> {
 
 /// Bridges [`UpdateProgress`] simultaneously to English `COM1` diagnostics and the graphical
 /// [`InstallerWizard`] progress bar on [`HardwareConsole`] using the shared
-/// [`UpdateStage::weighted_percent`] scale (4 cohesive fields).
+/// [`UpdateStage::weighted_percent`] scale (5 cohesive fields).
 #[cfg(feature = "profile-desktop")]
 struct GraphicalUpdateProgress<'c, 's> {
     serial: SerialUpdateProgress<'c>,
     console: &'c mut HardwareConsole<'s, X86Ps2Port, X86Ps2Port>,
     wizard: &'c mut InstallerWizard,
+    board: &'c mut InstallerBoard,
     last_drawn: Option<InstallerProgress>,
 }
 
@@ -600,11 +605,13 @@ impl<'c, 's> GraphicalUpdateProgress<'c, 's> {
         serial_console: &'c mut dyn Console,
         console: &'c mut HardwareConsole<'s, X86Ps2Port, X86Ps2Port>,
         wizard: &'c mut InstallerWizard,
+        board: &'c mut InstallerBoard,
     ) -> Self {
         Self {
             serial: SerialUpdateProgress::new(serial_console),
             console,
             wizard,
+            board,
             last_drawn: None,
         }
     }
@@ -637,12 +644,22 @@ impl UpdateProgress for GraphicalUpdateProgress<'_, '_> {
         };
         if should_draw && self.wizard.update_progress(next) {
             self.last_drawn = Some(next);
-            let wizard = &*self.wizard;
-            self.console.present_full(|fb| {
-                let _ = wizard.render_into(fb);
-            });
+            let _ = self.board.sync_clock(self.wizard, trap::timer_ticks());
+            present_installer_frame(self.console, self.wizard, FrameDemand::FullFrame);
         }
     }
+}
+
+/// Presents `wizard` onto `console` according to `demand` (single shared presentation path).
+#[cfg(feature = "profile-desktop")]
+fn present_installer_frame(
+    console: &mut HardwareConsole<'_, X86Ps2Port, X86Ps2Port>,
+    wizard: &InstallerWizard,
+    demand: FrameDemand,
+) {
+    console.apply_demand(demand, |fb| {
+        let _ = wizard.render_into(fb);
+    });
 }
 
 /// Honest ownership state of the probed SATA target during graphical installer execution
@@ -668,6 +685,38 @@ impl<'t, 'a> InstallSession<'t, 'a> {
     }
 }
 
+/// Encapsulated board-level power & wall-clock services (strictly private fields, behavioral
+/// methods only — zero anemic DTO field reaching).
+#[cfg(feature = "profile-desktop")]
+struct InstallerBoard {
+    power: AcpiPowerMachine,
+    clock: LiveRtcClock,
+}
+
+#[cfg(feature = "profile-desktop")]
+impl InstallerBoard {
+    const fn new(power: AcpiPowerMachine, clock: LiveRtcClock) -> Self {
+        Self { power, clock }
+    }
+
+    fn handle_emergency_shortcut(&self, input: InputEvent) {
+        self.power.handle_emergency_shortcut(input);
+    }
+
+    fn execute_power(&self, transition: PowerTransition) -> ! {
+        self.power.execute_now(transition)
+    }
+
+    fn seed_clock(&mut self, wizard: &mut InstallerWizard) {
+        let _ = self.clock.refresh_now();
+        let _ = wizard.update_clock(self.clock.as_str());
+    }
+
+    fn sync_clock(&mut self, wizard: &mut InstallerWizard, current_tick: u64) -> bool {
+        self.clock.poll_if_due(current_tick) && wizard.update_clock(self.clock.as_str())
+    }
+}
+
 /// Interactive graphical Badger OS Installer runner over [`HardwareConsole`] (5 cohesive fields,
 /// code-free primary constructor).
 #[cfg(feature = "profile-desktop")]
@@ -676,7 +725,7 @@ struct GraphicalInstallerRunner<'t, 'a, 's, P> {
     wizard: InstallerWizard,
     session: InstallSession<'t, 'a>,
     serial_io: (&'t mut dyn Console, SerialControlPort<P>),
-    power: AcpiPowerMachine,
+    board: InstallerBoard,
 }
 
 #[cfg(feature = "profile-desktop")]
@@ -687,14 +736,14 @@ impl<'t, 'a, 's, P> GraphicalInstallerRunner<'t, 'a, 's, P> {
         wizard: InstallerWizard,
         session: InstallSession<'t, 'a>,
         serial_io: (&'t mut dyn Console, SerialControlPort<P>),
-        power: AcpiPowerMachine,
+        board: InstallerBoard,
     ) -> Self {
         Self {
             console,
             wizard,
             session,
             serial_io,
-            power,
+            board,
         }
     }
 
@@ -721,7 +770,7 @@ impl<'t, 'a, 's, P> GraphicalInstallerRunner<'t, 'a, 's, P> {
             InstallerWizard::new(probe, VisualPreferences::standard()),
             session,
             (serial, control),
-            power,
+            InstallerBoard::new(power, LiveRtcClock::cmos(trap::timer_ticks())),
         )
     }
 }
@@ -729,7 +778,8 @@ impl<'t, 'a, 's, P> GraphicalInstallerRunner<'t, 'a, 's, P> {
 #[cfg(feature = "profile-desktop")]
 impl<P: PortBus> GraphicalInstallerRunner<'_, '_, '_, P> {
     fn run(mut self) -> ! {
-        self.repaint();
+        self.board.seed_clock(&mut self.wizard);
+        present_installer_frame(&mut self.console, &self.wizard, FrameDemand::FullFrame);
         loop {
             let mut demand = FrameDemand::Idle;
             while let Some(ev) = self.console.next_event() {
@@ -738,7 +788,7 @@ impl<P: PortBus> GraphicalInstallerRunner<'_, '_, '_, P> {
                         demand = demand.merge(FrameDemand::CursorOnly);
                     }
                     Ps2Event::Input(input) => {
-                        self.power.handle_emergency_shortcut(input);
+                        self.board.handle_emergency_shortcut(input);
                         let screen = self.console.screen();
                         match self.wizard.apply(input, screen) {
                             InstallerOutcome::Unchanged => {}
@@ -751,7 +801,7 @@ impl<P: PortBus> GraphicalInstallerRunner<'_, '_, '_, P> {
                                 demand = FrameDemand::FullFrame;
                             }
                             InstallerOutcome::Power(transition) => {
-                                self.power.execute_now(transition);
+                                self.board.execute_power(transition);
                             }
                         }
                         if self.console.cursor_moved() {
@@ -760,20 +810,20 @@ impl<P: PortBus> GraphicalInstallerRunner<'_, '_, '_, P> {
                     }
                 }
             }
-            if !self.wizard.view().is_busy() {
+            if self.board.sync_clock(&mut self.wizard, trap::timer_ticks()) {
+                demand = demand.merge(FrameDemand::FullFrame);
+            }
+            if self.wizard.accepts_power_requests() {
                 if let Some(transition) = self.serial_io.1.poll_power() {
-                    self.power.execute_now(transition);
+                    self.board.execute_power(transition);
                 }
             }
-            let wizard = &self.wizard;
-            self.console.apply_demand(demand, |fb| {
-                let _ = wizard.render_into(fb);
-            });
+            present_installer_frame(&mut self.console, &self.wizard, demand);
         }
     }
 
     fn execute_install(&mut self) {
-        self.repaint();
+        present_installer_frame(&mut self.console, &self.wizard, FrameDemand::FullFrame);
         let Some(live) = self.session.take_ready() else {
             self.wizard
                 .report_failure(InstallerIssue::NoTargetDisk, InstallerMode::FreshInstall);
@@ -787,6 +837,7 @@ impl<P: PortBus> GraphicalInstallerRunner<'_, '_, '_, P> {
                 &mut *self.serial_io.0,
                 &mut self.console,
                 &mut self.wizard,
+                &mut self.board,
             );
             DiskUpdater::new().apply_paged(live.disk.port_mut(), &live.package, &mut progress)
         };
@@ -815,13 +866,6 @@ impl<P: PortBus> GraphicalInstallerRunner<'_, '_, '_, P> {
                 self.wizard.report_failure_with_detail(issue, mode, detail);
             }
         }
-    }
-
-    fn repaint(&mut self) {
-        let wizard = &self.wizard;
-        self.console.present_full(|fb| {
-            let _ = wizard.render_into(fb);
-        });
     }
 }
 

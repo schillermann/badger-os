@@ -147,6 +147,37 @@ impl<T: Font> BarElement for ShortcutLabel<T> {
     }
 }
 
+/// Reusable [`Drawable`] painting a horizontal strip of [`KeyHint`] pairs inside `rect` with
+/// accent-blue keys and neutral action labels via [`ShortcutLabel`] and [`BarCursor`].
+#[derive(Clone, Copy)]
+pub(super) struct ShortcutRow<'a> {
+    rect: Rect,
+    hints: &'a [KeyHint],
+    theme: DesktopTheme,
+}
+
+impl<'a> ShortcutRow<'a> {
+    pub(super) const fn new(rect: Rect, hints: &'a [KeyHint], theme: DesktopTheme) -> Self {
+        Self { rect, hints, theme }
+    }
+}
+
+impl crate::surface::Drawable for ShortcutRow<'_> {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        let font = self.theme.chrome_font();
+        let mut cursor = BarCursor::new(self.rect.x(), self.rect);
+        for &hint in self.hints {
+            let label = ShortcutLabel::new(hint, self.theme.accent, self.theme.text_soft, font);
+            if cursor.x() > self.rect.x()
+                && cursor.x().saturating_add(label.width()) > self.rect.right()
+            {
+                break;
+            }
+            cursor = cursor.place(fb, label, ACTION_GAP);
+        }
+    }
+}
+
 /// [`BarElement`] decorator adding symmetric horizontal padding (`pad_x` on left and right) around
 /// any wrapped `origin` element.
 #[derive(Clone, Copy)]

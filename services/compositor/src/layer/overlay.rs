@@ -9,7 +9,8 @@ use super::RenderLayer;
 use crate::font::Font;
 use crate::scene::{
     DesktopLayoutMetrics, DesktopScene, DesktopStrings, ErrorModalState, ErrorModalText, KeyHint,
-    PowerAction, PowerModalState, ShortcutPopupState, ShortcutSheet,
+    PowerAction, PowerModalCopy, PowerModalGeometry, PowerModalState, ShortcutPopupState,
+    ShortcutSheet,
 };
 use crate::surface::{ClippedFramebuffer, Color, Drawable, Framebuffer, Rect};
 use crate::theme::DesktopTheme;
@@ -449,17 +450,13 @@ impl<L: RenderLayer> RenderLayer for IntentOverlayLayer<L> {
 #[derive(Clone, Copy)]
 struct PowerModalHeader {
     rect: Rect,
-    strings: DesktopStrings,
+    copy: PowerModalCopy,
     theme: DesktopTheme,
 }
 
 impl PowerModalHeader {
-    const fn new(rect: Rect, strings: DesktopStrings, theme: DesktopTheme) -> Self {
-        Self {
-            rect,
-            strings,
-            theme,
-        }
+    const fn new(rect: Rect, copy: PowerModalCopy, theme: DesktopTheme) -> Self {
+        Self { rect, copy, theme }
     }
 }
 
@@ -480,14 +477,14 @@ impl Drawable for PowerModalHeader {
             fb,
             self.rect.x().saturating_add(12),
             self.rect.y().saturating_add(7),
-            self.strings.power_header_tag(),
+            self.copy.tag(),
             self.theme.accent,
         );
         font.paint_text(
             fb,
             self.rect.x().saturating_add(12),
             self.rect.y().saturating_add(21),
-            self.strings.power_header_title(),
+            self.copy.title(),
             self.theme.text,
         );
     }
@@ -499,7 +496,7 @@ struct PowerModalOptionRow {
     rect: Rect,
     action: PowerAction,
     selected: bool,
-    strings: DesktopStrings,
+    copy: PowerModalCopy,
     theme: DesktopTheme,
 }
 
@@ -508,14 +505,14 @@ impl PowerModalOptionRow {
         rect: Rect,
         action: PowerAction,
         selected: bool,
-        strings: DesktopStrings,
+        copy: PowerModalCopy,
         theme: DesktopTheme,
     ) -> Self {
         Self {
             rect,
             action,
             selected,
-            strings,
+            copy,
             theme,
         }
     }
@@ -555,32 +552,46 @@ impl Drawable for PowerModalOptionRow {
             fb,
             self.rect.x().saturating_add(20),
             text_y,
-            self.action.label_in(self.strings),
+            self.copy.action_label(self.action),
             ink,
         );
     }
 }
 
-/// Immutable [`Drawable`] composing the centered Trusted-Path Power & Session modal surface.
+/// Immutable slice of [`PowerAction`] rows paired with its currently highlighted index.
 #[derive(Clone, Copy)]
-struct PowerModalCard<'a> {
-    metrics: &'a DesktopLayoutMetrics,
+pub(super) struct PowerActionList<'a> {
+    actions: &'a [PowerAction],
     selected: usize,
-    strings: DesktopStrings,
+}
+
+impl<'a> PowerActionList<'a> {
+    pub(super) const fn new(actions: &'a [PowerAction], selected: usize) -> Self {
+        Self { actions, selected }
+    }
+}
+
+/// Immutable [`Drawable`] composing the centered Trusted-Path Power modal surface (shared
+/// identically between the installed desktop and the standalone System Installer, 4 fields).
+#[derive(Clone, Copy)]
+pub(super) struct PowerModalCard<'a> {
+    geometry: PowerModalGeometry,
+    options: PowerActionList<'a>,
+    copy: PowerModalCopy,
     theme: DesktopTheme,
 }
 
 impl<'a> PowerModalCard<'a> {
-    const fn new(
-        metrics: &'a DesktopLayoutMetrics,
-        selected: usize,
-        strings: DesktopStrings,
+    pub(super) const fn new(
+        geometry: PowerModalGeometry,
+        options: PowerActionList<'a>,
+        copy: PowerModalCopy,
         theme: DesktopTheme,
     ) -> Self {
         Self {
-            metrics,
-            selected,
-            strings,
+            geometry,
+            options,
+            copy,
             theme,
         }
     }
@@ -588,7 +599,7 @@ impl<'a> PowerModalCard<'a> {
 
 impl Drawable for PowerModalCard<'_> {
     fn draw<F: Framebuffer>(&self, fb: &mut F) {
-        let modal = self.metrics.overlays().power_modal();
+        let modal = self.geometry.bounds();
         SharpBordered::new(
             SharpBordered::new(
                 FilledBox::new(modal, self.theme.card_bg),
@@ -607,15 +618,15 @@ impl Drawable for PowerModalCard<'_> {
             modal.width().saturating_sub(4),
             36,
         );
-        PowerModalHeader::new(header, self.strings, self.theme).draw(&mut clipped);
+        PowerModalHeader::new(header, self.copy, self.theme).draw(&mut clipped);
 
-        for (idx, action) in PowerAction::ALL.iter().copied().enumerate() {
-            if let Some(row) = self.metrics.power_modal_option_rect(idx) {
+        for (idx, action) in self.options.actions.iter().copied().enumerate() {
+            if let Some(row) = self.geometry.option_rect(idx) {
                 PowerModalOptionRow::new(
                     row,
                     action,
-                    idx == self.selected,
-                    self.strings,
+                    idx == self.options.selected,
+                    self.copy,
                     self.theme,
                 )
                 .draw(&mut clipped);
@@ -626,7 +637,7 @@ impl Drawable for PowerModalCard<'_> {
             &mut clipped,
             modal.x().saturating_add(14),
             modal.bottom().saturating_sub(14),
-            self.strings.power_footer(),
+            self.copy.footer(),
             self.theme.text_muted,
         );
     }
@@ -656,8 +667,13 @@ impl<L: RenderLayer> RenderLayer for PowerModalLayer<L> {
     ) {
         self.origin.paint(scene, metrics, fb);
         if let PowerModalState::Open { selected } = scene.chrome().power_modal() {
-            PowerModalCard::new(metrics, selected, scene.chrome().strings(), scene.theme())
-                .draw(fb);
+            PowerModalCard::new(
+                metrics.overlays().power_modal_geometry(),
+                PowerActionList::new(&PowerAction::ALL, selected),
+                scene.chrome().strings().power_modal_copy(),
+                scene.theme(),
+            )
+            .draw(fb);
         }
     }
 }

@@ -24,18 +24,21 @@ pub use gate::{
     RealmGateCommand, RealmGateScene, RealmGateStatus,
 };
 pub use installer::{
-    BannerCopy, DiskSizeLabel, FixedText, InstallerCommand, InstallerDetail, InstallerGeometry,
-    InstallerInputControls, InstallerIssue, InstallerMode, InstallerPhase, InstallerProgress,
-    InstallerScene, InstallerStep, InstallerStrings, InstallerTarget, InstallerVersion,
-    InstallerView, LanguageFocus, LanguageOptionCopy, LanguageStepCopy, OutcomeActions,
-    OutcomeFocus, PowerMenuCopy, PreFlightErrorFocus, ReviewFieldLabels, ReviewFocus,
-    ReviewPresentation, StepBadgeState, INSTALLER_DETAIL_MAX_BYTES,
+    AbsentInstallerControls, BannerCopy, BusyLockControls, DiskSizeLabel, FixedText,
+    InstallerCardControls, InstallerChrome, InstallerCommand, InstallerControls, InstallerDetail,
+    InstallerFooter, InstallerGeometry, InstallerInputControls, InstallerIssue, InstallerLanguage,
+    InstallerMode, InstallerPhase, InstallerPillAction, InstallerPillGeometry, InstallerPillLayout,
+    InstallerPowerAction, InstallerPowerModalControls, InstallerProgress, InstallerScene,
+    InstallerStatusBar, InstallerStatusPillControls, InstallerStep, InstallerStrings,
+    InstallerTarget, InstallerVersion, InstallerView, LanguageFocus, LanguageOptionCopy,
+    LanguageStepCopy, OutcomeActions, OutcomeFocus, PreFlightErrorFocus, ReviewFieldLabels,
+    ReviewFocus, ReviewPresentation, StepBadgeState, INSTALLER_DETAIL_MAX_BYTES,
 };
 pub use metrics::{
     DesktopLayoutMetrics, HeaderLayout, HeaderSlot, HitRegion, LeftFlushedSearchTopBar,
-    LeftFlushedStatusTopBar, OverlayGeometry, PillGeometry, ResponsiveTopBar, SizedStageLayout,
-    SlotStageLayout, StackedTopBar, StageCardLayout, StageGeometry, TopBarGeometry, TopBarLayout,
-    MAX_HEADER_SLOTS, RESIZE_GRIP_SIZE,
+    LeftFlushedStatusTopBar, OverlayGeometry, PillGeometry, PowerModalGeometry, ResponsiveTopBar,
+    SizedStageLayout, SlotStageLayout, StackedTopBar, StageCardLayout, StageGeometry,
+    TopBarGeometry, TopBarLayout, MAX_HEADER_SLOTS, RESIZE_GRIP_SIZE,
 };
 pub use nav::{
     AppScopedHints, CappedHints, CardTags, ClampedListNav, CommandBarContent, CommandHints,
@@ -48,7 +51,7 @@ pub use setup::{
     FirstBootScene, SetupChrome, SetupCommand, SetupFields, SetupFocus, SetupGeometry,
     SetupInputControls, SetupStatus,
 };
-pub use strings::{DesktopStrings, ErrorModalText};
+pub use strings::{DesktopStrings, ErrorModalText, PowerModalCopy};
 
 use badger_intent::{IntentPrompt, ProposalList};
 use badger_workspace::{RailMode, TaskId, Workspace, MAX_WORKSPACE_TASKS};

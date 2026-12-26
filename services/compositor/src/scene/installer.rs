@@ -17,8 +17,8 @@ use core::fmt::{self, Write};
 use badger_abi::{DefaultLocalized, LanguageEntry, LanguageTag};
 
 use crate::scene::{
-    GateGeometry, GatePowerMenuState, GatePowerOption, InputEvent, KeyCode, KeyStroke,
-    VerticalDirection,
+    ClampedListNav, CyclicListNav, DesktopStrings, InputEvent, KeyCode, KeyHint, KeyStroke,
+    NavDirection, PowerAction, PowerModalCopy, PowerModalGeometry, VerticalDirection, VerticalStep,
 };
 use crate::surface::Rect;
 use crate::theme::DesktopTheme;
@@ -370,7 +370,225 @@ pub enum StepBadgeState {
     Failed,
 }
 
-/// Keyboard focus targets on Step 1 (Language Selection).
+/// Canonical installer language value object owning `EN`/`DE` normalization, toggle, badge code,
+/// and [`LanguageTag`] projection in one place (zero scattered `matches_base` checks).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum InstallerLanguage {
+    /// English (US · QWERTY).
+    #[default]
+    English,
+    /// Deutsch (DE · QWERTZ).
+    German,
+}
+
+impl InstallerLanguage {
+    /// Normalizes any OS [`LanguageTag`] into a supported [`InstallerLanguage`].
+    #[must_use]
+    pub fn from_tag(tag: LanguageTag) -> Self {
+        if tag.matches_base(LanguageTag::DE) {
+            Self::German
+        } else {
+            Self::English
+        }
+    }
+
+    /// Canonical [`LanguageTag`] for this language.
+    #[must_use]
+    pub const fn tag(self) -> LanguageTag {
+        match self {
+            Self::English => LanguageTag::EN,
+            Self::German => LanguageTag::DE,
+        }
+    }
+
+    /// Short uppercase 2-letter Status Pill badge (`"EN"` or `"DE"`).
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::English => "EN",
+            Self::German => "DE",
+        }
+    }
+
+    /// Toggles between [`Self::English`] and [`Self::German`].
+    #[must_use]
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::English => Self::German,
+            Self::German => Self::English,
+        }
+    }
+}
+
+/// Honest 3-variant Trusted-Path power action valid inside the standalone System Installer
+/// (no user session exists, so `LogOut` is unrepresentable at compile time).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum InstallerPowerAction {
+    /// Reboot the machine cleanly via ACPI.
+    #[default]
+    Restart,
+    /// Power off the machine cleanly via ACPI.
+    ShutDown,
+    /// Dismiss the Trusted-Path Power modal without changing machine state.
+    Cancel,
+}
+
+impl InstallerPowerAction {
+    /// Canonical vertical display order inside the installer's centered Power modal.
+    pub const ALL: [Self; 3] = [Self::Restart, Self::ShutDown, Self::Cancel];
+    /// Matching [`PowerAction`] slice shared with the desktop [`PowerModalCard`] renderer.
+    pub const POWER_ACTIONS: [PowerAction; 3] = [
+        PowerAction::Restart,
+        PowerAction::ShutDown,
+        PowerAction::Cancel,
+    ];
+
+    /// Zero-based vertical index inside [`Self::ALL`].
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Restart => 0,
+            Self::ShutDown => 1,
+            Self::Cancel => 2,
+        }
+    }
+
+    /// Maps a 0-based vertical list index to its [`InstallerPowerAction`].
+    #[must_use]
+    pub const fn from_index(index: usize) -> Option<Self> {
+        match index {
+            0 => Some(Self::Restart),
+            1 => Some(Self::ShutDown),
+            2 => Some(Self::Cancel),
+            _ => None,
+        }
+    }
+
+    /// Steps vertically with wrap-around across [`Self::ALL`].
+    #[must_use]
+    pub fn step(self, direction: VerticalDirection) -> Self {
+        let nav = CyclicListNav::new(ClampedListNav::new());
+        let next = nav
+            .step(self.index(), direction, Self::ALL.len())
+            .unwrap_or(self.index());
+        Self::from_index(next).unwrap_or(self)
+    }
+}
+
+/// Interactive trigger selectable horizontally (`A`/`D` or `ArrowLeft`/`ArrowRight` + `Enter`)
+/// inside the installer's top-left Status Pill (restricted to installer-relevant actions).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum InstallerPillAction {
+    /// Toggle installer language & keyboard layout (`EN` <-> `DE`).
+    Language,
+    /// Open the centered Trusted-Path Power modal (`⏻`).
+    #[default]
+    Power,
+}
+
+impl InstallerPillAction {
+    /// Canonical left-to-right selection order inside the installer Status Pill.
+    pub const ALL: [Self; 2] = [Self::Language, Self::Power];
+
+    /// Initial action highlighted upon entering the Status Pill via `Alt+S` (matches desktop
+    /// `StatusPillAction::initial()`).
+    #[must_use]
+    pub const fn initial() -> Self {
+        Self::Power
+    }
+
+    /// Steps horizontally between [`Self::Language`] and [`Self::Power`] with wrap-around.
+    #[must_use]
+    pub const fn step(self, _direction: NavDirection) -> Self {
+        match self {
+            Self::Language => Self::Power,
+            Self::Power => Self::Language,
+        }
+    }
+}
+
+/// Top-level chrome overlay & focus region for the System Installer (zero boolean flags and zero
+/// raw `usize` indices, making invalid modal selections unrepresentable at compile time).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum InstallerChrome {
+    /// Keyboard focus rests on the centered installer card.
+    #[default]
+    Card,
+    /// Keyboard focus rests on the top-left Status Pill (`Alt+S`), highlighting `action`.
+    StatusPill(InstallerPillAction),
+    /// Centered, focus-locked Trusted-Path Power modal is open on `selected`.
+    PowerModal(InstallerPowerAction),
+}
+
+impl InstallerChrome {
+    /// Enters the top-left Status Pill with its default trigger (`Power`) highlighted.
+    #[must_use]
+    pub const fn focus_status_pill() -> Self {
+        Self::StatusPill(InstallerPillAction::initial())
+    }
+
+    /// Opens the centered Trusted-Path Power modal with the first entry (`Restart`) highlighted.
+    #[must_use]
+    pub const fn open_power_modal() -> Self {
+        Self::PowerModal(InstallerPowerAction::Restart)
+    }
+
+    /// Returns `true` when focus rests on the centered installer card.
+    #[must_use]
+    pub const fn is_card(self) -> bool {
+        matches!(self, Self::Card)
+    }
+
+    /// Returns `true` when the top-left Status Pill holds keyboard focus (`Alt+S`).
+    #[must_use]
+    pub const fn is_status_pill(self) -> bool {
+        matches!(self, Self::StatusPill(_))
+    }
+
+    /// Returns the highlighted [`InstallerPillAction`] when the Status Pill holds focus.
+    #[must_use]
+    pub const fn pill_action(self) -> Option<InstallerPillAction> {
+        match self {
+            Self::StatusPill(action) => Some(action),
+            Self::Card | Self::PowerModal(_) => None,
+        }
+    }
+
+    /// Returns `true` while the centered Trusted-Path Power modal holds exclusive focus.
+    #[must_use]
+    pub const fn is_power_modal(self) -> bool {
+        matches!(self, Self::PowerModal(_))
+    }
+
+    /// Highlighted [`InstallerPowerAction`] while the centered Power modal is open.
+    #[must_use]
+    pub const fn selected_power_action(self) -> Option<InstallerPowerAction> {
+        match self {
+            Self::PowerModal(action) => Some(action),
+            Self::Card | Self::StatusPill(_) => None,
+        }
+    }
+
+    /// Steps horizontally inside the Status Pill when focused.
+    #[must_use]
+    pub const fn step_pill(self, direction: NavDirection) -> Self {
+        match self {
+            Self::StatusPill(action) => Self::StatusPill(action.step(direction)),
+            other => other,
+        }
+    }
+
+    /// Steps vertically with wrap-around inside the centered Power modal when open.
+    #[must_use]
+    pub fn step_power_modal(self, direction: VerticalDirection) -> Self {
+        match self {
+            Self::PowerModal(action) => Self::PowerModal(action.step(direction)),
+            other => other,
+        }
+    }
+}
+
+/// Keyboard focus targets inside the Step 1 (Language Selection) card.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum LanguageFocus {
     /// English (US · QWERTY) option card.
@@ -380,19 +598,16 @@ pub enum LanguageFocus {
     German,
     /// Primary `Continue` action button.
     Continue,
-    /// Top-left `⏻ POWER` corner trigger.
-    PowerTrigger,
 }
 
 impl LanguageFocus {
-    /// Advances focus cyclically across Step 1 controls without altering active selection.
+    /// Advances focus cyclically across Step 1 card controls without altering active selection.
     #[must_use]
     pub const fn next(self) -> Self {
         match self {
             Self::English => Self::German,
             Self::German => Self::Continue,
-            Self::Continue => Self::PowerTrigger,
-            Self::PowerTrigger => Self::English,
+            Self::Continue => Self::English,
         }
     }
 
@@ -406,7 +621,6 @@ impl LanguageFocus {
             (Self::English, VerticalDirection::Up) => Self::Continue,
             (Self::German, VerticalDirection::Up) => Self::English,
             (Self::Continue, VerticalDirection::Up) => Self::German,
-            (Self::PowerTrigger, _) => Self::English,
         }
     }
 
@@ -416,22 +630,27 @@ impl LanguageFocus {
         match self {
             Self::English => Some(LanguageTag::EN),
             Self::German => Some(LanguageTag::DE),
-            Self::Continue | Self::PowerTrigger => None,
+            Self::Continue => None,
         }
     }
 
     /// Focus target corresponding to the currently selected language.
     #[must_use]
-    pub fn for_language(lang: LanguageTag) -> Self {
-        if lang.matches_base(LanguageTag::DE) {
-            Self::German
-        } else {
-            Self::English
+    pub const fn for_installer_language(lang: InstallerLanguage) -> Self {
+        match lang {
+            InstallerLanguage::English => Self::English,
+            InstallerLanguage::German => Self::German,
         }
+    }
+
+    /// Focus target corresponding to the currently selected [`LanguageTag`].
+    #[must_use]
+    pub fn for_language(lang: LanguageTag) -> Self {
+        Self::for_installer_language(InstallerLanguage::from_tag(lang))
     }
 }
 
-/// Keyboard focus targets on Step 2 (Review & Confirm).
+/// Keyboard focus targets inside the Step 2 (Review & Confirm) card.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ReviewFocus {
     /// Primary `Install Now` / `Update Now` button.
@@ -439,32 +658,26 @@ pub enum ReviewFocus {
     Confirm,
     /// Secondary `Back` button returning to Language Selection.
     Back,
-    /// Top-left `⏻ POWER` corner trigger.
-    PowerTrigger,
 }
 
 impl ReviewFocus {
-    /// Advances focus cyclically across Step 2 controls.
+    /// Advances focus cyclically across Step 2 card controls.
     #[must_use]
     pub const fn next(self) -> Self {
         match self {
             Self::Confirm => Self::Back,
-            Self::Back => Self::PowerTrigger,
-            Self::PowerTrigger => Self::Confirm,
+            Self::Back => Self::Confirm,
         }
     }
 
     /// Toggles focus between card buttons.
     #[must_use]
     pub const fn step(self) -> Self {
-        match self {
-            Self::Confirm => Self::Back,
-            Self::Back | Self::PowerTrigger => Self::Confirm,
-        }
+        self.next()
     }
 }
 
-/// Keyboard focus targets on Step 2 Pre-Flight Error (all three actions visible on the card).
+/// Keyboard focus targets inside the Step 2 Pre-Flight Error card (all three actions visible).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum PreFlightErrorFocus {
     /// `Back` button returning to Language Selection.
@@ -474,19 +687,16 @@ pub enum PreFlightErrorFocus {
     /// Primary `Restart` button rebooting immediately via ACPI.
     #[default]
     Restart,
-    /// Top-left `⏻ POWER` corner trigger.
-    PowerTrigger,
 }
 
 impl PreFlightErrorFocus {
-    /// Advances focus cyclically across all Pre-Flight Error controls.
+    /// Advances focus left-to-right across all Pre-Flight Error card buttons (`Back -> ShutDown -> Restart`).
     #[must_use]
     pub const fn next(self) -> Self {
         match self {
-            Self::Restart => Self::ShutDown,
-            Self::ShutDown => Self::Back,
-            Self::Back => Self::PowerTrigger,
-            Self::PowerTrigger => Self::Restart,
+            Self::Back => Self::ShutDown,
+            Self::ShutDown => Self::Restart,
+            Self::Restart => Self::Back,
         }
     }
 
@@ -500,12 +710,11 @@ impl PreFlightErrorFocus {
             (Self::Back, VerticalDirection::Up) => Self::Restart,
             (Self::ShutDown, VerticalDirection::Up) => Self::Back,
             (Self::Restart, VerticalDirection::Up) => Self::ShutDown,
-            (Self::PowerTrigger, _) => Self::Restart,
         }
     }
 }
 
-/// Keyboard focus targets on Step 3 completion or post-write failure (`Restart` / `Shut Down`).
+/// Keyboard focus targets inside Step 3 completion or post-write failure (`Restart` / `Shut Down`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum OutcomeFocus {
     /// Primary `Restart` button.
@@ -513,28 +722,22 @@ pub enum OutcomeFocus {
     Restart,
     /// Secondary `Shut Down` button.
     ShutDown,
-    /// Top-left `⏻ POWER` corner trigger.
-    PowerTrigger,
 }
 
 impl OutcomeFocus {
-    /// Advances focus cyclically across Step 3 outcome controls.
+    /// Advances focus cyclically across Step 3 outcome card controls.
     #[must_use]
     pub const fn next(self) -> Self {
         match self {
             Self::Restart => Self::ShutDown,
-            Self::ShutDown => Self::PowerTrigger,
-            Self::PowerTrigger => Self::Restart,
+            Self::ShutDown => Self::Restart,
         }
     }
 
     /// Toggles focus between `Restart` and `Shut Down`.
     #[must_use]
     pub const fn step(self) -> Self {
-        match self {
-            Self::Restart => Self::ShutDown,
-            Self::ShutDown | Self::PowerTrigger => Self::Restart,
-        }
+        self.next()
     }
 }
 
@@ -597,30 +800,6 @@ impl InstallerView {
             (Self::WriteError { .. }, InstallerStep::Install) => StepBadgeState::Failed,
             (Self::WriteError { .. }, _) => StepBadgeState::Done,
         }
-    }
-
-    /// Returns `true` when the top-left `⏻ POWER` corner trigger currently holds focus.
-    #[must_use]
-    pub const fn is_power_focused(self) -> bool {
-        matches!(
-            self,
-            Self::Language {
-                focus: LanguageFocus::PowerTrigger,
-                ..
-            } | Self::Review {
-                focus: ReviewFocus::PowerTrigger,
-                ..
-            } | Self::PreFlightError {
-                focus: PreFlightErrorFocus::PowerTrigger,
-                ..
-            } | Self::Complete {
-                focus: OutcomeFocus::PowerTrigger,
-                ..
-            } | Self::WriteError {
-                focus: OutcomeFocus::PowerTrigger,
-                ..
-            }
-        )
     }
 
     /// Returns `true` while disk writes are actively in flight and interactive power actions
@@ -721,107 +900,12 @@ impl InstallerView {
         }
     }
 
-    /// Returns a copy toggling focus between the active card control and the top-left Power pill.
+    /// Synchronizes the Step 1 selected language badge when toggled from the top-left Status Pill.
     #[must_use]
-    pub fn toggle_power_focus(self) -> Self {
+    pub const fn with_language_selection(self, selected: LanguageTag) -> Self {
         match self {
-            Self::Language { selected, focus } => Self::Language {
-                selected,
-                focus: if focus == LanguageFocus::PowerTrigger {
-                    LanguageFocus::for_language(selected)
-                } else {
-                    LanguageFocus::PowerTrigger
-                },
-            },
-            Self::Review { target, focus } => Self::Review {
-                target,
-                focus: if focus == ReviewFocus::PowerTrigger {
-                    ReviewFocus::Confirm
-                } else {
-                    ReviewFocus::PowerTrigger
-                },
-            },
-            Self::PreFlightError {
-                issue,
-                detail,
-                focus,
-            } => Self::PreFlightError {
-                issue,
-                detail,
-                focus: if focus == PreFlightErrorFocus::PowerTrigger {
-                    PreFlightErrorFocus::Restart
-                } else {
-                    PreFlightErrorFocus::PowerTrigger
-                },
-            },
-            Self::Complete {
-                active_slot,
-                mode,
-                focus,
-            } => Self::Complete {
-                active_slot,
-                mode,
-                focus: if focus == OutcomeFocus::PowerTrigger {
-                    OutcomeFocus::Restart
-                } else {
-                    OutcomeFocus::PowerTrigger
-                },
-            },
-            Self::WriteError {
-                issue,
-                mode,
-                detail,
-                focus,
-            } => Self::WriteError {
-                issue,
-                mode,
-                detail,
-                focus: if focus == OutcomeFocus::PowerTrigger {
-                    OutcomeFocus::Restart
-                } else {
-                    OutcomeFocus::PowerTrigger
-                },
-            },
-            Self::Installing { .. } => self,
-        }
-    }
-
-    /// Returns a copy moving keyboard focus onto the top-left `⏻ POWER` corner trigger.
-    #[must_use]
-    pub const fn focus_power_trigger(self) -> Self {
-        match self {
-            Self::Language { selected, .. } => Self::Language {
-                selected,
-                focus: LanguageFocus::PowerTrigger,
-            },
-            Self::Review { target, .. } => Self::Review {
-                target,
-                focus: ReviewFocus::PowerTrigger,
-            },
-            Self::PreFlightError { issue, detail, .. } => Self::PreFlightError {
-                issue,
-                detail,
-                focus: PreFlightErrorFocus::PowerTrigger,
-            },
-            Self::Complete {
-                active_slot, mode, ..
-            } => Self::Complete {
-                active_slot,
-                mode,
-                focus: OutcomeFocus::PowerTrigger,
-            },
-            Self::WriteError {
-                issue,
-                mode,
-                detail,
-                ..
-            } => Self::WriteError {
-                issue,
-                mode,
-                detail,
-                focus: OutcomeFocus::PowerTrigger,
-            },
-            Self::Installing { .. } => self,
+            Self::Language { focus, .. } => Self::Language { selected, focus },
+            other => other,
         }
     }
 }
@@ -1091,55 +1175,6 @@ impl OutcomeActions {
     }
 }
 
-/// Cohesive 4-field localized labels for the top-left corner `⏻ POWER` pill & popover.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PowerMenuCopy {
-    trigger: &'static str,
-    restart: &'static str,
-    shutdown: &'static str,
-    cancel: &'static str,
-}
-
-impl PowerMenuCopy {
-    const fn new(
-        trigger: &'static str,
-        restart: &'static str,
-        shutdown: &'static str,
-        cancel: &'static str,
-    ) -> Self {
-        Self {
-            trigger,
-            restart,
-            shutdown,
-            cancel,
-        }
-    }
-
-    /// Corner pill label (`"POWER"` / `"ENERGIE"`).
-    #[must_use]
-    pub const fn trigger(self) -> &'static str {
-        self.trigger
-    }
-
-    /// Popover Restart option label.
-    #[must_use]
-    pub const fn restart(self) -> &'static str {
-        self.restart
-    }
-
-    /// Popover Shut Down option label.
-    #[must_use]
-    pub const fn shutdown(self) -> &'static str {
-        self.shutdown
-    }
-
-    /// Popover Cancel option label.
-    #[must_use]
-    pub const fn cancel(self) -> &'static str {
-        self.cancel
-    }
-}
-
 /// Internal encapsulated locale table resolved once at the OS language boundary (`<= 5` fields).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ReviewTable {
@@ -1156,13 +1191,60 @@ struct ProgressTable {
     do_not_power_off: &'static str,
 }
 
+/// Honest algebraic footer content rendered along the bottom of the installer card:
+/// either interactive shortcut hints (keys painted in accent blue like the desktop command bar),
+/// a non-interactive busy notice while writing sectors to disk, or hidden behind an exclusive modal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallerFooter {
+    /// Structured `(key, action)` pairs painted with accent-blue keys and neutral action labels.
+    Hints(&'static [KeyHint]),
+    /// Plain muted status notice shown while disk flashing is actively running.
+    Notice(&'static str),
+    /// Footer suppressed while the focus-locked Trusted-Path Power modal is open.
+    Hidden,
+}
+
+/// Named footer copy table replacing magic array indices (`card`, `status_pill`, `busy`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InstallerFooters {
+    card: &'static [KeyHint],
+    status_pill: &'static [KeyHint],
+    busy: &'static str,
+}
+
+impl InstallerFooters {
+    const fn new(
+        card: &'static [KeyHint],
+        status_pill: &'static [KeyHint],
+        busy: &'static str,
+    ) -> Self {
+        Self {
+            card,
+            status_pill,
+            busy,
+        }
+    }
+
+    const fn resolve(self, view: InstallerView, chrome: InstallerChrome) -> InstallerFooter {
+        if view.is_busy() {
+            InstallerFooter::Notice(self.busy)
+        } else {
+            match chrome {
+                InstallerChrome::Card => InstallerFooter::Hints(self.card),
+                InstallerChrome::StatusPill(_) => InstallerFooter::Hints(self.status_pill),
+                InstallerChrome::PowerModal(_) => InstallerFooter::Hidden,
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct OutcomeTable {
     install_done: BannerCopy,
     update_done: BannerCopy,
     active_slot_prefix: &'static str,
     actions: OutcomeActions,
-    footers: [&'static str; 2],
+    footers: InstallerFooters,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1208,9 +1290,32 @@ impl InstallerStrings {
         "SLOTS:    ",
     );
 
-    const EN_POWER: PowerMenuCopy = PowerMenuCopy::new("POWER", "RESTART", "SHUT DOWN", "CANCEL");
-    const DE_POWER: PowerMenuCopy =
-        PowerMenuCopy::new("ENERGIE", "NEU STARTEN", "AUSSCHALTEN", "ABBRECHEN");
+    const EN_CARD_HINTS: [KeyHint; 4] = [
+        KeyHint::new("ARROWS/TAB", "MOVE"),
+        KeyHint::new("ENTER", "OK"),
+        KeyHint::new("ALT+S", "STATUS"),
+        KeyHint::new("ALT+P", "POWER"),
+    ];
+    const EN_STATUS_HINTS: [KeyHint; 5] = [
+        KeyHint::new("A/D", "PICK"),
+        KeyHint::new("ENTER", "OPEN"),
+        KeyHint::new("L", "LANG"),
+        KeyHint::new("H", "THEME"),
+        KeyHint::new("ESC", "BACK"),
+    ];
+    const DE_CARD_HINTS: [KeyHint; 4] = [
+        KeyHint::new("PFEILE/TAB", "FOKUS"),
+        KeyHint::new("ENTER", "OK"),
+        KeyHint::new("ALT+S", "STATUS"),
+        KeyHint::new("ALT+P", "ENERGIE"),
+    ];
+    const DE_STATUS_HINTS: [KeyHint; 5] = [
+        KeyHint::new("A/D", "WÄHLEN"),
+        KeyHint::new("ENTER", "ÖFFNEN"),
+        KeyHint::new("L", "SPRACHE"),
+        KeyHint::new("H", "DESIGN"),
+        KeyHint::new("ESC", "ZURÜCK"),
+    ];
 
     const EN: Self = Self {
         language: LanguageStepCopy::new(
@@ -1265,10 +1370,11 @@ impl InstallerStrings {
             ),
             active_slot_prefix: "Active boot slot: ",
             actions: OutcomeActions::new("RESTART", "SHUT DOWN", "BACK"),
-            footers: [
-                "[ARROWS/TAB] FOCUS  [SPACE] SELECT  [ENTER] OK  [ALT+A/D] POWER",
+            footers: InstallerFooters::new(
+                &Self::EN_CARD_HINTS,
+                &Self::EN_STATUS_HINTS,
                 "INSTALLING - DO NOT REMOVE USB STICK OR POWER OFF",
-            ],
+            ),
         },
         errors: ErrorTable {
             preflight_title: "INSTALLATION CANNOT CONTINUE",
@@ -1338,10 +1444,11 @@ impl InstallerStrings {
             ),
             active_slot_prefix: "Aktiver Boot-Slot: ",
             actions: OutcomeActions::new("NEU STARTEN", "AUSSCHALTEN", "ZURÜCK"),
-            footers: [
-                "[PFEILE/TAB] FOKUS  [LEERTASTE] WÄHLEN  [ENTER] OK  [ALT+A/D] ENERGIE",
+            footers: InstallerFooters::new(
+                &Self::DE_CARD_HINTS,
+                &Self::DE_STATUS_HINTS,
                 "INSTALLATION LÄUFT - USB-STICK NICHT ENTFERNEN",
-            ],
+            ),
         },
         errors: ErrorTable {
             preflight_title: "INSTALLATION NICHT MÖGLICH",
@@ -1365,14 +1472,16 @@ impl InstallerStrings {
             .resolve(language)
     }
 
-    /// Resolves localized corner `⏻ POWER` pill & popover labels for `language`.
+    /// Resolves compact localized copy for the shared centered Trusted-Path Power modal.
     #[must_use]
-    pub fn power_menu_for(language: LanguageTag) -> PowerMenuCopy {
-        DefaultLocalized::new(
-            LanguageEntry::new(LanguageTag::DE, Self::DE_POWER),
-            Self::EN_POWER,
-        )
-        .resolve(language)
+    pub fn power_modal_copy_for(language: LanguageTag) -> PowerModalCopy {
+        let title = match InstallerLanguage::from_tag(language) {
+            InstallerLanguage::English => "POWER",
+            InstallerLanguage::German => "ENERGIE",
+        };
+        DesktopStrings::for_language(language)
+            .power_modal_copy()
+            .with_title(title)
     }
 
     /// Step 1 header & language copy.
@@ -1464,14 +1573,14 @@ impl InstallerStrings {
         self.outcome.actions
     }
 
-    /// View-resolved footer key-hint strip.
+    /// View- and chrome-resolved footer content (accent-blue shortcuts, busy notice, or hidden).
     #[must_use]
-    pub const fn footer_for(&self, view: InstallerView) -> &'static str {
-        if view.is_busy() {
-            self.outcome.footers[1]
-        } else {
-            self.outcome.footers[0]
-        }
+    pub const fn footer_for(
+        &self,
+        view: InstallerView,
+        chrome: InstallerChrome,
+    ) -> InstallerFooter {
+        self.outcome.footers.resolve(view, chrome)
     }
 
     const fn issue_label(&self, issue: InstallerIssue) -> &'static str {
@@ -1485,8 +1594,139 @@ impl InstallerStrings {
     }
 }
 
+/// Honest algebraic layout mode for the top-left Installer Status Pill (zero `bool` flags, zero
+/// empty voids or stray dividers when clock or actions are absent).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum InstallerPillLayout {
+    /// Interactive Status Pill with live `HH:MM` clock, hairline divider, `EN/DE`, and `⏻`.
+    ClockAndActions,
+    /// Interactive Status Pill without wall clock (`EN/DE` and `⏻` tightly packed, no divider).
+    ActionsOnly,
+    /// Non-interactive Status Pill during disk flashing showing only the live `HH:MM` clock.
+    ClockOnly,
+    /// Non-interactive disk flashing with no wall clock available (pill omitted cleanly).
+    Hidden,
+}
+
+impl InstallerPillLayout {
+    /// Resolves the exact pill layout from the active `view` and wall-clock text.
+    #[must_use]
+    pub fn for_state(view: InstallerView, clock: &str) -> Self {
+        match (view.is_busy(), clock.is_empty()) {
+            (false, false) => Self::ClockAndActions,
+            (false, true) => Self::ActionsOnly,
+            (true, false) => Self::ClockOnly,
+            (true, true) => Self::Hidden,
+        }
+    }
+}
+
+/// Deterministic top-left Status Pill geometry for the System Installer (matches the installed
+/// desktop's flush-left `y = 12, h = 30` Status Pill; tightly sized per [`InstallerPillLayout`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InstallerPillGeometry {
+    bounds: Rect,
+    divider_x: Option<u32>,
+    language_button: Option<Rect>,
+    power_button: Option<Rect>,
+}
+
+impl InstallerPillGeometry {
+    /// Bottom Y clearance (`y = 12 + h = 30 + 8 px gap`) reserved above short-screen cards.
+    pub const TOP_CLEARANCE: u32 = 50;
+    const FULL_WIDTH: u32 = 112;
+    const ACTIONS_ONLY_WIDTH: u32 = 58;
+    const CLOCK_ONLY_WIDTH: u32 = 50;
+    const PILL_HEIGHT: u32 = 30;
+    const TOP_OFFSET: u32 = 12;
+
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(
+        bounds: Rect,
+        divider_x: Option<u32>,
+        language_button: Option<Rect>,
+        power_button: Option<Rect>,
+    ) -> Self {
+        Self {
+            bounds,
+            divider_x,
+            language_button,
+            power_button,
+        }
+    }
+
+    /// Secondary constructor computing flush-left top-corner Status Pill bounds for `screen` and
+    /// `layout` (`None` when [`InstallerPillLayout::Hidden`]).
+    #[must_use]
+    pub const fn compute(screen: Rect, layout: InstallerPillLayout) -> Option<Self> {
+        let target_w = match layout {
+            InstallerPillLayout::ClockAndActions => Self::FULL_WIDTH,
+            InstallerPillLayout::ActionsOnly => Self::ACTIONS_ONLY_WIDTH,
+            InstallerPillLayout::ClockOnly => Self::CLOCK_ONLY_WIDTH,
+            InstallerPillLayout::Hidden => return None,
+        };
+        let pill_w = if screen.width() < target_w {
+            screen.width()
+        } else {
+            target_w
+        };
+        let bounds = Rect::new(
+            screen.x(),
+            screen.y().saturating_add(Self::TOP_OFFSET),
+            pill_w,
+            Self::PILL_HEIGHT,
+        );
+        let btn_y = bounds.y().saturating_add(3);
+        let btn_h = bounds.height().saturating_sub(6);
+        match layout {
+            InstallerPillLayout::ClockAndActions => {
+                let lang = Rect::new(bounds.right().saturating_sub(52), btn_y, 26, btn_h);
+                let power = Rect::new(bounds.right().saturating_sub(24), btn_y, 22, btn_h);
+                Some(Self::new(
+                    bounds,
+                    Some(lang.x().saturating_sub(4)),
+                    Some(lang),
+                    Some(power),
+                ))
+            }
+            InstallerPillLayout::ActionsOnly => {
+                let lang = Rect::new(bounds.right().saturating_sub(52), btn_y, 26, btn_h);
+                let power = Rect::new(bounds.right().saturating_sub(24), btn_y, 22, btn_h);
+                Some(Self::new(bounds, None, Some(lang), Some(power)))
+            }
+            InstallerPillLayout::ClockOnly => Some(Self::new(bounds, None, None, None)),
+            InstallerPillLayout::Hidden => None,
+        }
+    }
+
+    /// Outer flush-left Status Pill rectangle.
+    #[must_use]
+    pub const fn bounds(self) -> Rect {
+        self.bounds
+    }
+
+    /// X coordinate of the 1 px vertical hairline divider (`None` when clock or actions are absent).
+    #[must_use]
+    pub const fn divider_x(self) -> Option<u32> {
+        self.divider_x
+    }
+
+    /// `EN` / `DE` Language toggle trigger bounds inside the Status Pill (`None` while busy).
+    #[must_use]
+    pub const fn language_button(self) -> Option<Rect> {
+        self.language_button
+    }
+
+    /// `⏻` Power modal trigger bounds inside the Status Pill (`None` while busy).
+    #[must_use]
+    pub const fn power_button(self) -> Option<Rect> {
+        self.power_button
+    }
+}
+
 /// Deterministic layout geometry for the centered Badger OS Installer card (5 cohesive rects;
-/// bottom action buttons anchor cleanly relative to `card.bottom()` on short displays).
+/// anchors cleanly below the top-left Status Pill on short displays without ever overlapping it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InstallerGeometry {
     card: Rect,
@@ -1515,7 +1755,8 @@ impl InstallerGeometry {
         }
     }
 
-    /// Secondary constructor computing responsive centered installer bounds for `screen`.
+    /// Secondary constructor computing responsive centered installer bounds for `screen`,
+    /// guaranteed to stay cleanly below [`InstallerPillGeometry::TOP_CLEARANCE`] on short displays.
     #[must_use]
     pub const fn compute(screen: Rect) -> Self {
         let card_w = if screen.width() > 40 {
@@ -1528,22 +1769,23 @@ impl InstallerGeometry {
         } else {
             screen.width()
         };
-        let card_h = if screen.height() > 40 {
-            let avail = screen.height() - 40;
-            if avail < 316 {
-                avail
-            } else {
-                316
-            }
+        let top_min = screen
+            .y()
+            .saturating_add(InstallerPillGeometry::TOP_CLEARANCE);
+        let centered_y = screen
+            .y()
+            .saturating_add(screen.height().saturating_sub(316) / 2);
+        let (card_y, card_h) = if screen.height() >= 316 + 40 && centered_y >= top_min {
+            (centered_y, 316)
         } else {
-            screen.height()
+            let avail_h = screen.bottom().saturating_sub(top_min).saturating_sub(12);
+            let h = if avail_h < 316 { avail_h } else { 316 };
+            let y = top_min.saturating_add(avail_h.saturating_sub(h) / 2);
+            (y, h)
         };
         let card_x = screen
             .x()
             .saturating_add(screen.width().saturating_sub(card_w) / 2);
-        let card_y = screen
-            .y()
-            .saturating_add(screen.height().saturating_sub(card_h) / 2);
         let card = Rect::new(card_x, card_y, card_w, card_h);
 
         let inner_x = card.x().saturating_add(18);
@@ -1591,10 +1833,25 @@ impl InstallerGeometry {
         self.secondary_button
     }
 
-    /// Right primary action button (`Continue`, `Install Now`, `Update Now`, or `Restart`).
+    /// Right primary action button (`Install Now`, `Update Now`, or `Restart` in 2-button layouts).
     #[must_use]
     pub const fn primary_button(self) -> Rect {
         self.primary_button
+    }
+
+    /// Compact right-aligned `Continue` / `Weiter` button for the single-button Step 1 card.
+    #[must_use]
+    pub const fn continue_button(self) -> Rect {
+        let inner_x = self.card.x().saturating_add(18);
+        let inner_w = self.card.width().saturating_sub(36);
+        let btn_w = if inner_w < 136 { inner_w } else { 136 };
+        let btn_x = inner_x.saturating_add(inner_w.saturating_sub(btn_w));
+        Rect::new(
+            btn_x,
+            self.primary_button.y(),
+            btn_w,
+            self.primary_button.height(),
+        )
     }
 
     /// Three-button action row (`0` = Back, `1` = Shut Down, `2` = Restart) for Pre-Flight Error.
@@ -1627,13 +1884,81 @@ impl InstallerGeometry {
     }
 }
 
-/// Immutable per-frame snapshot rendered by [`crate::InstallerCompositor`] (5 cohesive fields).
+/// Immutable top-left status-bar snapshot pairing [`InstallerChrome`], active [`InstallerLanguage`],
+/// and optional `HH:MM` wall-clock text (`FixedText<8>`, zero heap).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InstallerStatusBar {
+    chrome: InstallerChrome,
+    language: InstallerLanguage,
+    clock: FixedText<8>,
+}
+
+impl InstallerStatusBar {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(
+        chrome: InstallerChrome,
+        language: InstallerLanguage,
+        clock: FixedText<8>,
+    ) -> Self {
+        Self {
+            chrome,
+            language,
+            clock,
+        }
+    }
+
+    /// Secondary constructor formatting `clock_str` into a UTF-8-safe fixed clock buffer.
+    #[must_use]
+    pub fn with_clock(
+        chrome: InstallerChrome,
+        language: InstallerLanguage,
+        clock_str: &str,
+    ) -> Self {
+        let mut clock = FixedText::<8>::empty();
+        let _ = clock.write_str(clock_str);
+        Self::new(chrome, language, clock)
+    }
+
+    /// Returns a copy with `chrome` updated.
+    #[must_use]
+    pub const fn with_chrome(self, chrome: InstallerChrome) -> Self {
+        Self::new(chrome, self.language, self.clock)
+    }
+
+    /// Returns a copy with `language` updated.
+    #[must_use]
+    pub const fn with_language(self, language: InstallerLanguage) -> Self {
+        Self::new(self.chrome, language, self.clock)
+    }
+
+    /// Active top-level chrome focus / overlay state.
+    #[must_use]
+    pub const fn chrome(self) -> InstallerChrome {
+        self.chrome
+    }
+
+    /// Active normalized [`InstallerLanguage`].
+    #[must_use]
+    pub const fn language(self) -> InstallerLanguage {
+        self.language
+    }
+
+    /// Wall-clock text (`"HH:MM"` or empty when unavailable).
+    #[must_use]
+    pub fn clock(&self) -> &str {
+        self.clock.as_str()
+    }
+}
+
+/// Immutable per-frame snapshot rendered by [`crate::InstallerCompositor`] (5 cohesive fields,
+/// lean Ring-0 stack footprint with zero full `DesktopStrings` copy).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InstallerScene {
     view: InstallerView,
-    power_menu: GatePowerMenuState,
+    status: InstallerStatusBar,
     strings: InstallerStrings,
-    power_copy: PowerMenuCopy,
+    power_copy: PowerModalCopy,
     theme: DesktopTheme,
 }
 
@@ -1642,47 +1967,62 @@ impl InstallerScene {
     #[must_use]
     pub const fn new(
         view: InstallerView,
-        power_menu: GatePowerMenuState,
+        status: InstallerStatusBar,
         strings: InstallerStrings,
-        power_copy: PowerMenuCopy,
+        power_copy: PowerModalCopy,
         theme: DesktopTheme,
     ) -> Self {
         Self {
             view,
-            power_menu,
+            status,
             strings,
             power_copy,
             theme,
         }
     }
 
-    /// Secondary constructor resolving localized strings & Power menu copy from `language`.
+    /// Secondary constructor resolving localized installer & Power-modal strings from `language`
+    /// with explicit `clock` text (`"HH:MM"` or `""`).
     #[must_use]
     pub fn for_language(
         view: InstallerView,
-        power_menu: GatePowerMenuState,
+        chrome: InstallerChrome,
+        clock: &str,
         language: LanguageTag,
         theme: DesktopTheme,
     ) -> Self {
+        let lang = InstallerLanguage::from_tag(language);
         Self::new(
             view,
-            power_menu,
-            InstallerStrings::for_language(language),
-            InstallerStrings::power_menu_for(language),
+            InstallerStatusBar::with_clock(chrome, lang, clock),
+            InstallerStrings::for_language(lang.tag()),
+            InstallerStrings::power_modal_copy_for(lang.tag()),
             theme,
         )
     }
 
-    /// Current installer step view and focus state.
+    /// Current installer step view and card focus state.
     #[must_use]
     pub const fn view(&self) -> InstallerView {
         self.view
     }
 
-    /// Top-left corner Power popover state.
+    /// Active top-level chrome region / modal state.
     #[must_use]
-    pub const fn power_menu(&self) -> GatePowerMenuState {
-        self.power_menu
+    pub const fn chrome(&self) -> InstallerChrome {
+        self.status.chrome()
+    }
+
+    /// Short uppercase 2-letter language badge (`"EN"` or `"DE"`) for the top-left Status Pill.
+    #[must_use]
+    pub const fn language_code(&self) -> &'static str {
+        self.status.language().code()
+    }
+
+    /// Optional `HH:MM` wall-clock label painted inside the top-left Status Pill.
+    #[must_use]
+    pub fn clock(&self) -> &str {
+        self.status.clock()
     }
 
     /// Resolved localized installer strings.
@@ -1691,9 +2031,9 @@ impl InstallerScene {
         &self.strings
     }
 
-    /// Resolved localized top-left Power pill & popover copy.
+    /// Compact localized copy for the shared centered Trusted-Path Power modal.
     #[must_use]
-    pub const fn power_copy(&self) -> PowerMenuCopy {
+    pub const fn power_copy(&self) -> PowerModalCopy {
         self.power_copy
     }
 
@@ -1707,97 +2047,261 @@ impl InstallerScene {
 /// Semantic user command decoded for the graphical Badger OS Installer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum InstallerCommand {
-    /// Select installer language immediately without leaving Step 1.
-    SelectLanguage(LanguageTag),
-    /// Select the radio option currently holding keyboard focus on Step 1 (`Space`).
-    SelectFocusedLanguage,
+    /// Select installer language immediately without leaving Step 1 (`Enter` on a list row).
+    SelectLanguage(InstallerLanguage),
+    /// Toggle installer language (`EN` <-> `DE`) from the top-left Status Pill (`EN/DE` or `L`).
+    CycleLanguage,
+    /// Cycle the visual color theme (`Calm Light -> Calm Dark -> High Contrast`, `Alt+H` or `H`).
+    CycleTheme,
     /// Activate the primary action button on the current step (`Continue` / `Install` / `Restart`).
     ActivatePrimary,
     /// Return to Step 1 (`Back`).
     GoBack,
     /// Request immediate ACPI Shut Down (`Shut Down` card button).
     RequestPowerOff,
-    /// Cycle focus cyclically across the current step's controls (`Tab`).
+    /// Cycle focus cyclically across the current card's controls (`Tab`).
     CycleFocus,
-    /// Step focus vertically or horizontally across card controls without changing selection.
+    /// Step focus across card controls without changing selection.
     StepFocus(VerticalDirection),
-    /// Toggle between the installer card and the top-left `⏻ POWER` corner trigger (`Alt+A`/`Alt+D`).
-    TogglePowerRegion,
-    /// Open the top-left corner Power menu popover.
-    OpenPowerMenu,
-    /// Move highlight vertically inside the open Power menu.
-    StepPowerMenu(VerticalDirection),
-    /// Execute the highlighted [`GatePowerOption`].
-    ConfirmPowerMenu,
-    /// Dismiss the open Power menu.
-    DismissPowerMenu,
-    /// Execute a specific [`GatePowerOption`] directly via pointer click.
-    SelectPowerOption(GatePowerOption),
+    /// Focus the top-left Status Pill (`Alt+S`, identical to the installed desktop).
+    FocusStatusPill,
+    /// Return keyboard focus to the centered installer card (`Alt+A`, `Escape`, or outside click).
+    FocusCard,
+    /// Step horizontally between triggers inside the top-left Status Pill (`A`/`D` or arrows).
+    StepStatusPill(NavDirection),
+    /// Activate the currently highlighted trigger inside the top-left Status Pill (`Enter`).
+    ConfirmStatusPill,
+    /// Open the centered, focus-locked Trusted-Path Power modal (`Alt+P`, `P`, or `⏻`).
+    OpenPowerModal,
+    /// Move highlight vertically inside the centered Power modal (`W`/`S` or arrows).
+    StepPowerModal(VerticalDirection),
+    /// Execute the highlighted [`InstallerPowerAction`] inside the centered Power modal (`Enter`).
+    ConfirmPowerModal,
+    /// Dismiss the centered Power modal (`Escape`).
+    DismissPowerModal,
+    /// Execute a specific [`InstallerPowerAction`] directly via pointer click inside the Power modal.
+    SelectPowerAction(InstallerPowerAction),
 }
 
-/// Pure, zero-heap decoder translating raw [`InputEvent`]s into [`InstallerCommand`]s across
-/// keyboard and pointer/touchpad interactions (3 cohesive fields).
-#[derive(Clone, Copy, Debug)]
-pub struct InstallerInputControls {
-    geom: InstallerGeometry,
-    gate_geom: GateGeometry,
-    menu: GatePowerMenuState,
+/// Minimal 1-method polymorphic contract decoding raw [`InputEvent`]s into [`InstallerCommand`]s.
+pub trait InstallerControls {
+    /// Decodes `event` against `view`, returning `Some(InstallerCommand)` when handled.
+    #[must_use]
+    fn command(&self, view: InstallerView, event: InputEvent) -> Option<InstallerCommand>;
 }
 
-impl InstallerInputControls {
+/// Terminal [`InstallerControls`] returning `None` for every event.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AbsentInstallerControls;
+
+impl AbsentInstallerControls {
     /// Code-free primary constructor.
     #[must_use]
-    pub const fn new(
-        geom: InstallerGeometry,
-        gate_geom: GateGeometry,
-        menu: GatePowerMenuState,
-    ) -> Self {
-        Self {
-            geom,
-            gate_geom,
-            menu,
-        }
+    pub const fn new() -> Self {
+        Self
     }
+}
 
-    /// Secondary constructor computing deterministic geometries directly from `screen`.
-    #[must_use]
-    pub const fn for_screen(screen: Rect, menu: GatePowerMenuState) -> Self {
-        Self::new(
-            InstallerGeometry::compute(screen),
-            GateGeometry::compute(screen),
-            menu,
-        )
+impl InstallerControls for AbsentInstallerControls {
+    fn command(&self, _view: InstallerView, _event: InputEvent) -> Option<InstallerCommand> {
+        None
     }
+}
 
-    /// Decodes `event` against `view` into a semantic [`InstallerCommand`].
+/// [`InstallerControls`] decorator locking out all keyboard and pointer input while disk flashing
+/// is actively running (`InstallerView::Installing`).
+#[derive(Clone, Copy, Debug)]
+pub struct BusyLockControls<C> {
+    origin: C,
+}
+
+impl<C> BusyLockControls<C> {
+    /// Code-free primary constructor.
     #[must_use]
-    pub fn command(&self, view: InstallerView, event: InputEvent) -> Option<InstallerCommand> {
+    pub const fn new(origin: C) -> Self {
+        Self { origin }
+    }
+}
+
+impl<C: InstallerControls> InstallerControls for BusyLockControls<C> {
+    fn command(&self, view: InstallerView, event: InputEvent) -> Option<InstallerCommand> {
         if view.is_busy() {
             return None;
         }
+        self.origin.command(view, event)
+    }
+}
+
+/// [`InstallerControls`] decorator enforcing exclusive Trusted-Path keyboard & pointer lock while
+/// [`InstallerChrome::PowerModal`] is open.
+#[derive(Clone, Copy, Debug)]
+pub struct InstallerPowerModalControls<C> {
+    origin: C,
+    power_modal: PowerModalGeometry,
+    chrome: InstallerChrome,
+}
+
+impl<C> InstallerPowerModalControls<C> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: C, power_modal: PowerModalGeometry, chrome: InstallerChrome) -> Self {
+        Self {
+            origin,
+            power_modal,
+            chrome,
+        }
+    }
+}
+
+impl<C: InstallerControls> InstallerControls for InstallerPowerModalControls<C> {
+    fn command(&self, view: InstallerView, event: InputEvent) -> Option<InstallerCommand> {
+        if !self.chrome.is_power_modal() {
+            return self.origin.command(view, event);
+        }
         match event {
-            InputEvent::PointerClick { x, y } => self.pointer_command(view, x, y),
-            InputEvent::Key(stroke) => self.key_command(view, stroke),
+            InputEvent::PointerClick { x, y } => self
+                .power_modal
+                .option_index_at(x, y)
+                .and_then(InstallerPowerAction::from_index)
+                .map(InstallerCommand::SelectPowerAction),
+            InputEvent::Key(stroke) => {
+                if stroke.is_plain_ascii('w') || stroke.is_plain_code(KeyCode::ArrowUp) {
+                    Some(InstallerCommand::StepPowerModal(VerticalDirection::Up))
+                } else if stroke.is_plain_ascii('s') || stroke.is_plain_code(KeyCode::ArrowDown) {
+                    Some(InstallerCommand::StepPowerModal(VerticalDirection::Down))
+                } else if stroke.is_plain_code(KeyCode::Enter) {
+                    Some(InstallerCommand::ConfirmPowerModal)
+                } else if stroke.is_plain_code(KeyCode::Escape) {
+                    Some(InstallerCommand::DismissPowerModal)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// [`InstallerControls`] decorator handling desktop-matching global `Alt` shortcuts (`Alt+S`,
+/// `Alt+A`, `Alt+P`, `Alt+H`), Status Pill pointer triggers, and focused Status Pill navigation.
+#[derive(Clone, Copy, Debug)]
+pub struct InstallerStatusPillControls<C> {
+    origin: C,
+    pill: Option<InstallerPillGeometry>,
+    chrome: InstallerChrome,
+}
+
+impl<C> InstallerStatusPillControls<C> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(
+        origin: C,
+        pill: Option<InstallerPillGeometry>,
+        chrome: InstallerChrome,
+    ) -> Self {
+        Self {
+            origin,
+            pill,
+            chrome,
         }
     }
 
+    fn pill_click(&self, x: u32, y: u32) -> Option<InstallerCommand> {
+        let pill = self.pill?;
+        if pill.language_button().is_some_and(|r| r.contains(x, y)) {
+            Some(InstallerCommand::CycleLanguage)
+        } else if pill.power_button().is_some_and(|r| r.contains(x, y)) {
+            Some(InstallerCommand::OpenPowerModal)
+        } else if pill.bounds().contains(x, y) {
+            Some(InstallerCommand::FocusStatusPill)
+        } else {
+            None
+        }
+    }
+
+    fn focused_pill_key(stroke: KeyStroke) -> Option<InstallerCommand> {
+        if stroke.is_plain_ascii('a') || stroke.is_plain_code(KeyCode::ArrowLeft) {
+            Some(InstallerCommand::StepStatusPill(NavDirection::Left))
+        } else if stroke.is_plain_ascii('d') || stroke.is_plain_code(KeyCode::ArrowRight) {
+            Some(InstallerCommand::StepStatusPill(NavDirection::Right))
+        } else if stroke.is_plain_code(KeyCode::Enter) {
+            Some(InstallerCommand::ConfirmStatusPill)
+        } else if stroke.is_plain_ascii('l') {
+            Some(InstallerCommand::CycleLanguage)
+        } else if stroke.is_plain_ascii('h') {
+            Some(InstallerCommand::CycleTheme)
+        } else if stroke.is_plain_ascii('p') {
+            Some(InstallerCommand::OpenPowerModal)
+        } else if stroke.is_plain_code(KeyCode::Escape) {
+            Some(InstallerCommand::FocusCard)
+        } else {
+            None
+        }
+    }
+}
+
+impl<C: InstallerControls> InstallerControls for InstallerStatusPillControls<C> {
+    fn command(&self, view: InstallerView, event: InputEvent) -> Option<InstallerCommand> {
+        match event {
+            InputEvent::PointerClick { x, y } => {
+                if let Some(cmd) = self.pill_click(x, y) {
+                    return Some(cmd);
+                }
+                let card_cmd = self.origin.command(view, event);
+                if card_cmd.is_some() {
+                    card_cmd
+                } else if self.chrome.is_status_pill() {
+                    Some(InstallerCommand::FocusCard)
+                } else {
+                    None
+                }
+            }
+            InputEvent::Key(stroke) => {
+                if stroke.is_alt_symbol('s') {
+                    return Some(InstallerCommand::FocusStatusPill);
+                }
+                if stroke.is_alt_symbol('a') {
+                    return Some(InstallerCommand::FocusCard);
+                }
+                if stroke.is_alt_symbol('p') {
+                    return Some(InstallerCommand::OpenPowerModal);
+                }
+                if stroke.is_alt_symbol('h') {
+                    return Some(InstallerCommand::CycleTheme);
+                }
+                if stroke.modifiers().is_alt_shortcut() {
+                    return None;
+                }
+                if self.chrome.is_status_pill() {
+                    return Self::focused_pill_key(stroke);
+                }
+                self.origin.command(view, event)
+            }
+        }
+    }
+}
+
+/// Base [`InstallerControls`] decoding card keyboard (`Tab`, `WASD`/arrows, `Enter`, `Escape`)
+/// and card pointer clicks (`option_a`, `option_b`, `continue_button`, step action buttons).
+#[derive(Clone, Copy, Debug)]
+pub struct InstallerCardControls {
+    geom: InstallerGeometry,
+}
+
+impl InstallerCardControls {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(geom: InstallerGeometry) -> Self {
+        Self { geom }
+    }
+
     fn pointer_command(&self, view: InstallerView, x: u32, y: u32) -> Option<InstallerCommand> {
-        if self.menu.is_open() {
-            return match self.gate_geom.power_option_at(x, y) {
-                Some(opt) => Some(InstallerCommand::SelectPowerOption(opt)),
-                None => Some(InstallerCommand::DismissPowerMenu),
-            };
-        }
-        if self.gate_geom.power_trigger().contains(x, y) {
-            return Some(InstallerCommand::OpenPowerMenu);
-        }
         match view {
             InstallerView::Language { .. } => {
                 if self.geom.option_a().contains(x, y) {
-                    Some(InstallerCommand::SelectLanguage(LanguageTag::EN))
+                    Some(InstallerCommand::SelectLanguage(InstallerLanguage::English))
                 } else if self.geom.option_b().contains(x, y) {
-                    Some(InstallerCommand::SelectLanguage(LanguageTag::DE))
-                } else if self.geom.primary_button().contains(x, y) {
+                    Some(InstallerCommand::SelectLanguage(InstallerLanguage::German))
+                } else if self.geom.continue_button().contains(x, y) {
                     Some(InstallerCommand::ActivatePrimary)
                 } else {
                     None
@@ -1836,108 +2340,143 @@ impl InstallerInputControls {
         }
     }
 
-    fn key_command(&self, view: InstallerView, stroke: KeyStroke) -> Option<InstallerCommand> {
-        if self.menu.is_open() {
-            return self.power_menu_command(stroke);
-        }
-        if stroke.is_plain_code(KeyCode::Tab) {
-            return Some(InstallerCommand::CycleFocus);
-        }
-        if stroke.is_alt_symbol('a') || stroke.is_alt_symbol('d') {
-            return Some(InstallerCommand::TogglePowerRegion);
-        }
-        if stroke.modifiers().is_alt_shortcut() {
-            return None;
-        }
-        if stroke.is_plain_code(KeyCode::ArrowUp)
-            || stroke.is_plain_code(KeyCode::ArrowLeft)
-            || stroke.is_plain_ascii('w')
-        {
-            return Some(InstallerCommand::StepFocus(VerticalDirection::Up));
-        }
-        if stroke.is_plain_code(KeyCode::ArrowDown)
-            || stroke.is_plain_code(KeyCode::ArrowRight)
-            || stroke.is_plain_ascii('s')
-        {
-            return Some(InstallerCommand::StepFocus(VerticalDirection::Down));
-        }
-        if matches!(view, InstallerView::Language { .. }) {
-            if stroke.is_plain_ascii('1') {
-                return Some(InstallerCommand::SelectLanguage(LanguageTag::EN));
-            }
-            if stroke.is_plain_ascii('2') {
-                return Some(InstallerCommand::SelectLanguage(LanguageTag::DE));
-            }
-            if stroke.is_plain_ascii(' ') {
-                return Some(InstallerCommand::SelectFocusedLanguage);
-            }
-        }
-        if stroke.is_plain_code(KeyCode::Escape) {
-            return if view.is_power_focused() {
-                Some(InstallerCommand::TogglePowerRegion)
-            } else if matches!(
-                view,
-                InstallerView::Review { .. } | InstallerView::PreFlightError { .. }
-            ) {
-                Some(InstallerCommand::GoBack)
-            } else {
-                None
-            };
-        }
-        if stroke.is_plain_code(KeyCode::Enter) || stroke.is_plain_ascii(' ') {
-            return self.confirm_command(view);
-        }
-        None
-    }
-
-    fn power_menu_command(&self, stroke: KeyStroke) -> Option<InstallerCommand> {
-        if stroke.is_plain_ascii('w') || stroke.is_plain_code(KeyCode::ArrowUp) {
-            Some(InstallerCommand::StepPowerMenu(VerticalDirection::Up))
-        } else if stroke.is_plain_ascii('s') || stroke.is_plain_code(KeyCode::ArrowDown) {
-            Some(InstallerCommand::StepPowerMenu(VerticalDirection::Down))
-        } else if stroke.is_plain_code(KeyCode::Enter) {
-            Some(InstallerCommand::ConfirmPowerMenu)
-        } else if stroke.is_plain_code(KeyCode::Escape) {
-            Some(InstallerCommand::DismissPowerMenu)
-        } else {
-            None
-        }
-    }
-
-    fn confirm_command(&self, view: InstallerView) -> Option<InstallerCommand> {
+    fn confirm_command(view: InstallerView) -> Option<InstallerCommand> {
         match view {
-            InstallerView::Language { selected, focus } => match focus {
-                LanguageFocus::English | LanguageFocus::German => {
-                    let focused_lang = focus.option_language()?;
-                    if focused_lang == selected {
-                        Some(InstallerCommand::ActivatePrimary)
-                    } else {
-                        Some(InstallerCommand::SelectLanguage(focused_lang))
-                    }
+            InstallerView::Language { focus, .. } => match focus {
+                LanguageFocus::English => {
+                    Some(InstallerCommand::SelectLanguage(InstallerLanguage::English))
+                }
+                LanguageFocus::German => {
+                    Some(InstallerCommand::SelectLanguage(InstallerLanguage::German))
                 }
                 LanguageFocus::Continue => Some(InstallerCommand::ActivatePrimary),
-                LanguageFocus::PowerTrigger => Some(InstallerCommand::OpenPowerMenu),
             },
             InstallerView::Review { focus, .. } => match focus {
                 ReviewFocus::Confirm => Some(InstallerCommand::ActivatePrimary),
                 ReviewFocus::Back => Some(InstallerCommand::GoBack),
-                ReviewFocus::PowerTrigger => Some(InstallerCommand::OpenPowerMenu),
             },
             InstallerView::PreFlightError { focus, .. } => match focus {
                 PreFlightErrorFocus::Back => Some(InstallerCommand::GoBack),
                 PreFlightErrorFocus::ShutDown => Some(InstallerCommand::RequestPowerOff),
                 PreFlightErrorFocus::Restart => Some(InstallerCommand::ActivatePrimary),
-                PreFlightErrorFocus::PowerTrigger => Some(InstallerCommand::OpenPowerMenu),
             },
             InstallerView::Complete { focus, .. } | InstallerView::WriteError { focus, .. } => {
                 match focus {
                     OutcomeFocus::Restart => Some(InstallerCommand::ActivatePrimary),
                     OutcomeFocus::ShutDown => Some(InstallerCommand::RequestPowerOff),
-                    OutcomeFocus::PowerTrigger => Some(InstallerCommand::OpenPowerMenu),
                 }
             }
             InstallerView::Installing { .. } => None,
         }
+    }
+}
+
+impl InstallerControls for InstallerCardControls {
+    fn command(&self, view: InstallerView, event: InputEvent) -> Option<InstallerCommand> {
+        match event {
+            InputEvent::PointerClick { x, y } => self.pointer_command(view, x, y),
+            InputEvent::Key(stroke) => {
+                if stroke.is_plain_code(KeyCode::Tab) {
+                    return Some(InstallerCommand::CycleFocus);
+                }
+                let horizontal_row = !matches!(view, InstallerView::Language { .. });
+                if stroke.is_plain_code(KeyCode::ArrowUp)
+                    || stroke.is_plain_code(KeyCode::ArrowLeft)
+                    || stroke.is_plain_ascii('w')
+                    || (horizontal_row && stroke.is_plain_ascii('a'))
+                {
+                    return Some(InstallerCommand::StepFocus(VerticalDirection::Up));
+                }
+                if stroke.is_plain_code(KeyCode::ArrowDown)
+                    || stroke.is_plain_code(KeyCode::ArrowRight)
+                    || stroke.is_plain_ascii('s')
+                    || (horizontal_row && stroke.is_plain_ascii('d'))
+                {
+                    return Some(InstallerCommand::StepFocus(VerticalDirection::Down));
+                }
+                if stroke.is_plain_code(KeyCode::Escape) {
+                    return if matches!(
+                        view,
+                        InstallerView::Review { .. } | InstallerView::PreFlightError { .. }
+                    ) {
+                        Some(InstallerCommand::GoBack)
+                    } else {
+                        None
+                    };
+                }
+                if stroke.is_plain_code(KeyCode::Enter) {
+                    return Self::confirm_command(view);
+                }
+                None
+            }
+        }
+    }
+}
+
+/// Facade envelope composing the installer's polymorphic [`InstallerControls`] decorators over a
+/// flat `#![no_std]` trait-object boundary (`R15`, zero generic tower, 4 cohesive fields).
+#[derive(Clone, Copy, Debug)]
+pub struct InstallerInputControls {
+    geom: InstallerGeometry,
+    pill: Option<InstallerPillGeometry>,
+    power_modal: PowerModalGeometry,
+    chrome: InstallerChrome,
+}
+
+impl InstallerInputControls {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(
+        geom: InstallerGeometry,
+        pill: Option<InstallerPillGeometry>,
+        power_modal: PowerModalGeometry,
+        chrome: InstallerChrome,
+    ) -> Self {
+        Self {
+            geom,
+            pill,
+            power_modal,
+            chrome,
+        }
+    }
+
+    /// Secondary constructor computing deterministic geometries directly from `screen`, `pill_layout`,
+    /// and `chrome`.
+    #[must_use]
+    pub const fn for_screen(
+        screen: Rect,
+        pill_layout: InstallerPillLayout,
+        chrome: InstallerChrome,
+    ) -> Self {
+        Self::new(
+            InstallerGeometry::compute(screen),
+            InstallerPillGeometry::compute(screen, pill_layout),
+            PowerModalGeometry::compute(screen, InstallerPowerAction::ALL.len()),
+            chrome,
+        )
+    }
+
+    /// Decodes `event` against `view` through the composed [`InstallerControls`] chain.
+    #[must_use]
+    pub fn command(&self, view: InstallerView, event: InputEvent) -> Option<InstallerCommand> {
+        let card = InstallerCardControls::new(self.geom);
+        let status = InstallerStatusPillControls::new(
+            &card as &dyn InstallerControls,
+            self.pill,
+            self.chrome,
+        );
+        let modal = InstallerPowerModalControls::new(
+            &status as &dyn InstallerControls,
+            self.power_modal,
+            self.chrome,
+        );
+        BusyLockControls::new(&modal as &dyn InstallerControls).command(view, event)
+    }
+}
+
+impl<C: InstallerControls + ?Sized> InstallerControls for &C {
+    fn command(&self, view: InstallerView, event: InputEvent) -> Option<InstallerCommand> {
+        (**self).command(view, event)
     }
 }
 
@@ -2002,10 +2541,14 @@ mod tests {
     }
 
     #[test]
-    fn installer_strings_resolve_mode_specific_copy_and_localized_power_labels() {
+    fn installer_strings_resolve_mode_specific_copy_and_suppress_footer_under_power_modal() {
         let en = InstallerStrings::for_language(LanguageTag::EN);
         let de = InstallerStrings::for_language(LanguageTag::DE);
         let fallback = InstallerStrings::for_language(LanguageTag::parse("fr").unwrap());
+        let lang_view = InstallerView::Language {
+            selected: LanguageTag::EN,
+            focus: LanguageFocus::English,
+        };
 
         assert_eq!(en.language().heading(), "CHOOSE YOUR LANGUAGE");
         assert_eq!(fallback.language().heading(), en.language().heading());
@@ -2026,21 +2569,188 @@ mod tests {
             })
         );
         assert_eq!(
-            InstallerStrings::power_menu_for(LanguageTag::DE).trigger(),
+            InstallerStrings::power_modal_copy_for(LanguageTag::EN).title(),
+            "POWER"
+        );
+        assert_eq!(
+            InstallerStrings::power_modal_copy_for(LanguageTag::DE).title(),
             "ENERGIE"
+        );
+        assert_eq!(
+            en.footer_for(lang_view, InstallerChrome::open_power_modal()),
+            InstallerFooter::Hidden
         );
     }
 
     #[test]
-    fn short_screen_geometry_keeps_buttons_above_footer_without_overlap() {
-        let geom = InstallerGeometry::compute(Rect::new(0, 0, 480, 320));
-        assert!(geom.primary_button().bottom() <= geom.card().bottom().saturating_sub(24));
+    fn continue_button_is_compact_and_short_screens_never_collide_with_status_pill() {
+        let screen = Rect::new(0, 0, 1024, 600);
+        let geom = InstallerGeometry::compute(screen);
+        assert!(geom.continue_button().width() < geom.primary_button().width());
+        assert_eq!(geom.continue_button().right(), geom.option_a().right());
+
+        for short in [Rect::new(0, 0, 520, 360), Rect::new(0, 0, 480, 320)] {
+            let pill = InstallerPillGeometry::compute(short, InstallerPillLayout::ClockAndActions)
+                .unwrap();
+            let short_geom = InstallerGeometry::compute(short);
+            assert!(
+                short_geom.card().y() >= pill.bounds().bottom() + 8,
+                "card must never overlap top-left status pill on short screens"
+            );
+            assert!(
+                short_geom.continue_button().bottom()
+                    <= short_geom.card().bottom().saturating_sub(24)
+            );
+        }
+
+        // Empty clock hides divider and tightens pill width cleanly.
+        let actions_only =
+            InstallerPillGeometry::compute(screen, InstallerPillLayout::ActionsOnly).unwrap();
+        assert_eq!(actions_only.divider_x(), None);
+        assert!(actions_only.bounds().width() < 70);
+        assert_eq!(
+            InstallerPillGeometry::compute(screen, InstallerPillLayout::Hidden),
+            None
+        );
+    }
+
+    #[test]
+    fn language_list_uses_enter_for_selection_and_status_pill_matches_desktop_shortcuts() {
+        let screen = Rect::new(0, 0, 1024, 600);
+        let controls = InstallerInputControls::for_screen(
+            screen,
+            InstallerPillLayout::ClockAndActions,
+            InstallerChrome::Card,
+        );
+        let view = InstallerView::Language {
+            selected: LanguageTag::EN,
+            focus: LanguageFocus::German,
+        };
+        assert_eq!(
+            controls.command(view, InputEvent::plain(KeyCode::Enter)),
+            Some(InstallerCommand::SelectLanguage(InstallerLanguage::German))
+        );
+        assert_eq!(controls.command(view, InputEvent::typed(' ')), None);
+        assert_eq!(
+            controls.command(view, InputEvent::alt('s')),
+            Some(InstallerCommand::FocusStatusPill)
+        );
+        assert_eq!(
+            controls.command(view, InputEvent::alt('p')),
+            Some(InstallerCommand::OpenPowerModal)
+        );
+
+        let pill_controls = InstallerInputControls::for_screen(
+            screen,
+            InstallerPillLayout::ClockAndActions,
+            InstallerChrome::focus_status_pill(),
+        );
+        assert_eq!(
+            pill_controls.command(view, InputEvent::typed('a')),
+            Some(InstallerCommand::StepStatusPill(NavDirection::Left))
+        );
+        assert_eq!(
+            pill_controls.command(view, InputEvent::plain(KeyCode::Enter)),
+            Some(InstallerCommand::ConfirmStatusPill)
+        );
+        assert_eq!(
+            pill_controls.command(view, InputEvent::plain(KeyCode::Escape)),
+            Some(InstallerCommand::FocusCard)
+        );
+        // Clicking open canvas outside Status Pill returns focus to card.
+        assert_eq!(
+            pill_controls.command(view, InputEvent::click(900, 50)),
+            Some(InstallerCommand::FocusCard)
+        );
+    }
+
+    #[test]
+    fn horizontal_card_rows_support_ad_navigation_and_left_to_right_tab_order() {
+        let screen = Rect::new(0, 0, 1024, 600);
+        let controls = InstallerInputControls::for_screen(
+            screen,
+            InstallerPillLayout::ClockAndActions,
+            InstallerChrome::Card,
+        );
+        let err_view = InstallerView::PreFlightError {
+            issue: InstallerIssue::NoTargetDisk,
+            detail: InstallerDetail::empty(),
+            focus: PreFlightErrorFocus::Back,
+        };
+        assert_eq!(
+            controls.command(err_view, InputEvent::typed('d')),
+            Some(InstallerCommand::StepFocus(VerticalDirection::Down))
+        );
+        assert_eq!(
+            controls.command(err_view, InputEvent::typed('a')),
+            Some(InstallerCommand::StepFocus(VerticalDirection::Up))
+        );
+        assert_eq!(
+            PreFlightErrorFocus::Back.next(),
+            PreFlightErrorFocus::ShutDown
+        );
+        assert_eq!(
+            PreFlightErrorFocus::ShutDown.next(),
+            PreFlightErrorFocus::Restart
+        );
+        assert_eq!(
+            PreFlightErrorFocus::Restart.next(),
+            PreFlightErrorFocus::Back
+        );
+    }
+
+    #[test]
+    fn centered_power_modal_locks_input_and_exposes_only_installer_actions() {
+        let screen = Rect::new(0, 0, 1024, 600);
+        let modal = PowerModalGeometry::compute(screen, InstallerPowerAction::ALL.len());
+        let controls = InstallerInputControls::for_screen(
+            screen,
+            InstallerPillLayout::ClockAndActions,
+            InstallerChrome::open_power_modal(),
+        );
+        let view = InstallerView::Language {
+            selected: LanguageTag::EN,
+            focus: LanguageFocus::English,
+        };
+
+        assert_eq!(
+            InstallerPowerAction::POWER_ACTIONS,
+            [
+                PowerAction::Restart,
+                PowerAction::ShutDown,
+                PowerAction::Cancel
+            ]
+        );
+        assert_eq!(
+            controls.command(view, InputEvent::alt('s')),
+            None,
+            "Trusted-Path Power modal must lock desktop Alt shortcuts"
+        );
+        assert_eq!(
+            controls.command(view, InputEvent::click(5, 5)),
+            None,
+            "Clicks outside the centered Power modal must stay locked"
+        );
+        let shutdown_row = modal.option_rect(1).expect("shutdown row");
+        assert_eq!(
+            controls.command(
+                view,
+                InputEvent::click(shutdown_row.x() + 4, shutdown_row.y() + 4),
+            ),
+            Some(InstallerCommand::SelectPowerAction(
+                InstallerPowerAction::ShutDown
+            ))
+        );
     }
 
     #[test]
     fn input_controls_ignore_all_events_while_installing() {
         let screen = Rect::new(0, 0, 1024, 600);
-        let controls = InstallerInputControls::for_screen(screen, GatePowerMenuState::Closed);
+        let controls = InstallerInputControls::for_screen(
+            screen,
+            InstallerPillLayout::ClockOnly,
+            InstallerChrome::Card,
+        );
         let busy = InstallerView::Installing {
             target: InstallerTarget::new(
                 InstallerVersion::new(0, 1, 1),
@@ -2060,7 +2770,11 @@ mod tests {
     fn preflight_error_pointer_clicks_reach_back_shutdown_and_restart_buttons() {
         let screen = Rect::new(0, 0, 1024, 600);
         let geom = InstallerGeometry::compute(screen);
-        let controls = InstallerInputControls::for_screen(screen, GatePowerMenuState::Closed);
+        let controls = InstallerInputControls::for_screen(
+            screen,
+            InstallerPillLayout::ClockAndActions,
+            InstallerChrome::Card,
+        );
         let view = InstallerView::PreFlightError {
             issue: InstallerIssue::NoTargetDisk,
             detail: InstallerDetail::empty(),

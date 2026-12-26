@@ -1,8 +1,6 @@
 //! Floating top-left frosted status pill (`clock`, `date`, Wi-Fi/battery indicators, `⚙`
 //! Settings trigger, and `⏻` Power trigger) composed from immutable [`Drawable`] glyphs.
 
-use badger_abi::LanguageTag;
-
 use super::cards::{FilledBox, SharpBordered};
 use super::RenderLayer;
 use crate::font::Font;
@@ -163,14 +161,14 @@ impl Shape for PowerShape {
 /// [`Drawable`] decorator painting a sharp-cornered keyboard-focus frame around a status-pill
 /// trigger before delegating glyph rendering to `origin`.
 #[derive(Clone, Copy)]
-struct FocusedPillTrigger<D> {
+pub(super) struct FocusedPillTrigger<D> {
     origin: D,
     rect: Rect,
     theme: DesktopTheme,
 }
 
 impl<D> FocusedPillTrigger<D> {
-    const fn new(origin: D, rect: Rect, theme: DesktopTheme) -> Self {
+    pub(super) const fn new(origin: D, rect: Rect, theme: DesktopTheme) -> Self {
         Self {
             origin,
             rect,
@@ -272,7 +270,7 @@ impl Drawable for PillTelemetryCluster<'_> {
 /// Immutable [`Drawable`] rendering a crisp 2-letter language badge (`EN` / `DE`) centered inside
 /// `rect`.
 #[derive(Clone, Copy)]
-struct LanguageBadge<'a> {
+pub(super) struct LanguageBadge<'a> {
     rect: Rect,
     label: &'a str,
     ink: Color,
@@ -280,7 +278,7 @@ struct LanguageBadge<'a> {
 }
 
 impl<'a> LanguageBadge<'a> {
-    const fn new(rect: Rect, label: &'a str, ink: Color, theme: DesktopTheme) -> Self {
+    pub(super) const fn new(rect: Rect, label: &'a str, ink: Color, theme: DesktopTheme) -> Self {
         Self {
             rect,
             label,
@@ -306,9 +304,105 @@ impl Drawable for LanguageBadge<'_> {
     }
 }
 
+/// Honest algebraic visual state for one interactive Status Pill trigger (`Idle`, `Active`,
+/// `Focused`) — eliminates duplicated `if focused { FocusedPillTrigger::new(...) } else { ... }`
+/// branching across desktop and installer Status Pills.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PillTriggerState {
+    /// Neutral resting state (`theme.text_soft`).
+    Idle,
+    /// Associated overlay/modal is open (`theme.accent` glyph without focus box).
+    Active,
+    /// Keyboard focus currently highlights this trigger (`FocusedPillTrigger` + `theme.accent`).
+    Focused,
+}
+
+impl PillTriggerState {
+    const fn ink(self, theme: DesktopTheme) -> Color {
+        match self {
+            Self::Idle => theme.text_soft,
+            Self::Active | Self::Focused => theme.accent,
+        }
+    }
+
+    fn paint_slot<F: Framebuffer, D: Drawable>(
+        self,
+        fb: &mut F,
+        rect: Rect,
+        glyph: D,
+        theme: DesktopTheme,
+    ) {
+        match self {
+            Self::Focused => FocusedPillTrigger::new(glyph, rect, theme).draw(fb),
+            Self::Idle | Self::Active => glyph.draw(fb),
+        }
+    }
+}
+
+/// Reusable [`Drawable`] painting the `EN`/`DE` Language trigger slot inside any Status Pill.
+#[derive(Clone, Copy)]
+pub(super) struct PillLanguageSlot<'a> {
+    rect: Rect,
+    label: &'a str,
+    state: PillTriggerState,
+    theme: DesktopTheme,
+}
+
+impl<'a> PillLanguageSlot<'a> {
+    pub(super) const fn new(
+        rect: Rect,
+        label: &'a str,
+        state: PillTriggerState,
+        theme: DesktopTheme,
+    ) -> Self {
+        Self {
+            rect,
+            label,
+            state,
+            theme,
+        }
+    }
+}
+
+impl Drawable for PillLanguageSlot<'_> {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        let badge = LanguageBadge::new(
+            self.rect,
+            self.label,
+            self.state.ink(self.theme),
+            self.theme,
+        );
+        self.state.paint_slot(fb, self.rect, badge, self.theme);
+    }
+}
+
+/// Reusable [`Drawable`] painting the `⏻` Power trigger slot inside any Status Pill.
+#[derive(Clone, Copy)]
+pub(super) struct PillPowerSlot {
+    rect: Rect,
+    state: PillTriggerState,
+    theme: DesktopTheme,
+}
+
+impl PillPowerSlot {
+    pub(super) const fn new(rect: Rect, state: PillTriggerState, theme: DesktopTheme) -> Self {
+        Self { rect, state, theme }
+    }
+}
+
+impl Drawable for PillPowerSlot {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        let glyph = AntiAliased::new(
+            PowerShape::new(),
+            self.rect.inset(4),
+            self.state.ink(self.theme),
+        );
+        self.state.paint_slot(fb, self.rect, glyph, self.theme);
+    }
+}
+
 /// Immutable [`Drawable`] cluster painting the status-pill divider, optional `EN`/`DE` Language
-/// toggle, `⚙` Settings trigger, and `⏻` Power trigger (with [`FocusedPillTrigger`] decorator
-/// when `focused_action` is `Some`).
+/// toggle, `⚙` Settings trigger, and `⏻` Power trigger.
 #[derive(Clone, Copy)]
 struct PillActionCluster<'a> {
     geom: PillGeometry,
@@ -359,61 +453,38 @@ impl Drawable for PillActionCluster<'_> {
             self.theme.border_soft,
         );
         if let Some(lang_rect) = self.geom.language_button() {
-            if self.focused_action == Some(StatusPillAction::Language) {
-                FocusedPillTrigger::new(
-                    LanguageBadge::new(
-                        lang_rect,
-                        self.language_label,
-                        self.theme.accent,
-                        self.theme,
-                    ),
-                    lang_rect,
-                    self.theme,
-                )
-                .draw(fb);
+            let lang_state = if self.focused_action == Some(StatusPillAction::Language) {
+                PillTriggerState::Focused
             } else {
-                LanguageBadge::new(
-                    lang_rect,
-                    self.language_label,
-                    self.theme.text_soft,
-                    self.theme,
-                )
-                .draw(fb);
-            }
-        }
-        let settings_icon = settings_rect.inset(4);
-        let power_icon = power_rect.inset(4);
-        if self.focused_action == Some(StatusPillAction::Settings) {
-            FocusedPillTrigger::new(
-                AntiAliased::new(SettingsGearShape::new(), settings_icon, self.theme.accent),
-                settings_rect,
-                self.theme,
-            )
-            .draw(fb);
-        } else {
-            AntiAliased::new(
-                SettingsGearShape::new(),
-                settings_icon,
-                self.theme.text_soft,
-            )
-            .draw(fb);
+                PillTriggerState::Idle
+            };
+            PillLanguageSlot::new(lang_rect, self.language_label, lang_state, self.theme).draw(fb);
         }
 
-        if self.focused_action == Some(StatusPillAction::Power) {
-            FocusedPillTrigger::new(
-                AntiAliased::new(PowerShape::new(), power_icon, self.theme.accent),
-                power_rect,
-                self.theme,
-            )
-            .draw(fb);
+        let settings_state = if self.focused_action == Some(StatusPillAction::Settings) {
+            PillTriggerState::Focused
         } else {
-            let power_ink = if self.power_active {
-                self.theme.accent
-            } else {
-                self.theme.text_soft
-            };
-            AntiAliased::new(PowerShape::new(), power_icon, power_ink).draw(fb);
-        }
+            PillTriggerState::Idle
+        };
+        settings_state.paint_slot(
+            fb,
+            settings_rect,
+            AntiAliased::new(
+                SettingsGearShape::new(),
+                settings_rect.inset(4),
+                settings_state.ink(self.theme),
+            ),
+            self.theme,
+        );
+
+        let power_state = if self.focused_action == Some(StatusPillAction::Power) {
+            PillTriggerState::Focused
+        } else if self.power_active {
+            PillTriggerState::Active
+        } else {
+            PillTriggerState::Idle
+        };
+        PillPowerSlot::new(power_rect, power_state, self.theme).draw(fb);
     }
 }
 
@@ -483,14 +554,9 @@ impl<L: RenderLayer> RenderLayer for StatusPillLayer<L> {
 
         if pill_geom.settings_button().is_some() && pill_geom.power_button().is_some() {
             let focused_action = pill_focused.then_some(chrome.pill_action());
-            let language_label = if chrome.strings().language().matches_base(LanguageTag::DE) {
-                "DE"
-            } else {
-                "EN"
-            };
             PillActionCluster::new(
                 pill_geom,
-                language_label,
+                chrome.strings().language_code(),
                 focused_action,
                 chrome.power_modal().is_open(),
                 theme,

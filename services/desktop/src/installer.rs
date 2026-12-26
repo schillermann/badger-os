@@ -5,9 +5,10 @@
 
 use badger_abi::LanguageTag;
 use badger_compositor::{
-    Framebuffer, GatePowerMenuState, GatePowerOption, GateRenderReport, InputEvent,
-    InstallerCommand, InstallerCompositor, InstallerDetail, InstallerInputControls, InstallerIssue,
-    InstallerMode, InstallerPhase, InstallerProgress, InstallerScene, InstallerTarget,
+    FixedText, Framebuffer, GateRenderReport, InputEvent, InstallerChrome, InstallerCommand,
+    InstallerCompositor, InstallerDetail, InstallerInputControls, InstallerIssue,
+    InstallerLanguage, InstallerMode, InstallerPhase, InstallerPillAction, InstallerPillLayout,
+    InstallerPowerAction, InstallerProgress, InstallerScene, InstallerStatusBar, InstallerTarget,
     InstallerView, LanguageFocus, OutcomeFocus, PreFlightErrorFocus, ReviewFocus,
     VisualPreferences,
 };
@@ -61,12 +62,11 @@ pub enum InstallerOutcome {
 }
 
 /// Hardware-blind System Installer state machine rendered via [`InstallerCompositor`]
-/// (strictly 5 cohesive fields, zero hardware I/O).
+/// (strictly 4 cohesive fields, zero hardware I/O).
 pub struct InstallerWizard {
     probe: InstallerProbe,
-    language: LanguageTag,
     view: InstallerView,
-    power_menu: GatePowerMenuState,
+    status: InstallerStatusBar,
     visual: VisualPreferences,
 }
 
@@ -74,16 +74,14 @@ impl InstallerWizard {
     /// Code-free primary constructor.
     const fn from_parts(
         probe: InstallerProbe,
-        language: LanguageTag,
         view: InstallerView,
-        power_menu: GatePowerMenuState,
+        status: InstallerStatusBar,
         visual: VisualPreferences,
     ) -> Self {
         Self {
             probe,
-            language,
             view,
-            power_menu,
+            status,
             visual,
         }
     }
@@ -93,12 +91,15 @@ impl InstallerWizard {
     pub const fn new(probe: InstallerProbe, visual: VisualPreferences) -> Self {
         Self::from_parts(
             probe,
-            LanguageTag::EN,
             InstallerView::Language {
                 selected: LanguageTag::EN,
                 focus: LanguageFocus::English,
             },
-            GatePowerMenuState::Closed,
+            InstallerStatusBar::new(
+                InstallerChrome::Card,
+                InstallerLanguage::English,
+                FixedText::empty(),
+            ),
             visual,
         )
     }
@@ -106,13 +107,20 @@ impl InstallerWizard {
     /// Currently selected installer UI language (`EN` or `DE`).
     #[must_use]
     pub const fn language(&self) -> LanguageTag {
-        self.language
+        self.status.language().tag()
     }
 
     /// Active keyboard layout synchronized automatically with [`Self::language`].
     #[must_use]
     pub fn keyboard_layout(&self) -> KeyboardLayout {
-        KeyboardLayout::for_language(self.language)
+        KeyboardLayout::for_language(self.language())
+    }
+
+    /// Returns `true` when external power requests (e.g. COM1 serial `[R]`/`[P]`) are permitted
+    /// (locked out while disk writes are in flight).
+    #[must_use]
+    pub const fn accepts_power_requests(&self) -> bool {
+        !self.view.is_busy()
     }
 
     /// Current algebraic installer step view.
@@ -121,47 +129,78 @@ impl InstallerWizard {
         self.view
     }
 
+    #[cfg(test)]
+    const fn chrome(&self) -> InstallerChrome {
+        self.status.chrome()
+    }
+
+    #[cfg(test)]
+    const fn visual(&self) -> VisualPreferences {
+        self.visual
+    }
+
+    /// Updates the `HH:MM` wall-clock text shown in the top-left Status Pill, returning `true`
+    /// only when the displayed clock text changed.
+    pub fn update_clock(&mut self, clock: &str) -> bool {
+        if self.status.clock() == clock {
+            return false;
+        }
+        self.status =
+            InstallerStatusBar::with_clock(self.status.chrome(), self.status.language(), clock);
+        true
+    }
+
     /// Processes one semantic [`InputEvent`] against the installer screen.
     pub fn apply(&mut self, event: InputEvent, screen: ScreenSize) -> InstallerOutcome {
-        let controls = InstallerInputControls::for_screen(screen.bounds(), self.power_menu);
+        let pill_layout = InstallerPillLayout::for_state(self.view, self.status.clock());
+        let controls =
+            InstallerInputControls::for_screen(screen.bounds(), pill_layout, self.status.chrome());
         let Some(cmd) = controls.command(self.view, event) else {
             return InstallerOutcome::Unchanged;
         };
         match cmd {
             InstallerCommand::SelectLanguage(lang) => self.select_language(lang),
-            InstallerCommand::SelectFocusedLanguage => self.select_focused_language(),
+            InstallerCommand::CycleLanguage => self.cycle_language(),
+            InstallerCommand::CycleTheme => {
+                self.visual = self.visual.cycle_theme();
+                InstallerOutcome::Changed
+            }
             InstallerCommand::ActivatePrimary => self.activate_primary(),
             InstallerCommand::GoBack => self.go_back(),
             InstallerCommand::RequestPowerOff => {
-                self.power_menu = GatePowerMenuState::Closed;
+                self.status = self.status.with_chrome(InstallerChrome::Card);
                 InstallerOutcome::Power(PowerTransition::PowerOff)
             }
             InstallerCommand::CycleFocus => self.update_view(self.view.cycle_focus()),
             InstallerCommand::StepFocus(dir) => self.update_view(self.view.step_focus(dir)),
-            InstallerCommand::TogglePowerRegion => self.update_view(self.view.toggle_power_focus()),
-            InstallerCommand::OpenPowerMenu => {
-                if self.view.is_busy() {
-                    return InstallerOutcome::Unchanged;
+            InstallerCommand::FocusStatusPill => {
+                self.set_chrome(InstallerChrome::focus_status_pill())
+            }
+            InstallerCommand::FocusCard => self.set_chrome(InstallerChrome::Card),
+            InstallerCommand::StepStatusPill(dir) => {
+                self.set_chrome(self.status.chrome().step_pill(dir))
+            }
+            InstallerCommand::ConfirmStatusPill => match self.status.chrome().pill_action() {
+                Some(InstallerPillAction::Language) => self.cycle_language(),
+                Some(InstallerPillAction::Power) => {
+                    self.set_chrome(InstallerChrome::open_power_modal())
                 }
-                self.view = self.view.focus_power_trigger();
-                self.power_menu = GatePowerMenuState::open();
-                InstallerOutcome::Changed
+                None => InstallerOutcome::Unchanged,
+            },
+            InstallerCommand::OpenPowerModal => {
+                self.set_chrome(InstallerChrome::open_power_modal())
             }
-            InstallerCommand::StepPowerMenu(dir) => {
-                self.power_menu = self.power_menu.step(dir);
-                InstallerOutcome::Changed
+            InstallerCommand::StepPowerModal(dir) => {
+                self.set_chrome(self.status.chrome().step_power_modal(dir))
             }
-            InstallerCommand::DismissPowerMenu => {
-                self.power_menu = GatePowerMenuState::Closed;
-                InstallerOutcome::Changed
-            }
-            InstallerCommand::ConfirmPowerMenu => {
-                let Some(option) = self.power_menu.selected_option() else {
+            InstallerCommand::DismissPowerModal => self.set_chrome(InstallerChrome::Card),
+            InstallerCommand::ConfirmPowerModal => {
+                let Some(action) = self.status.chrome().selected_power_action() else {
                     return InstallerOutcome::Unchanged;
                 };
-                self.resolve_power(option)
+                self.resolve_power(action)
             }
-            InstallerCommand::SelectPowerOption(option) => self.resolve_power(option),
+            InstallerCommand::SelectPowerAction(action) => self.resolve_power(action),
         }
     }
 
@@ -183,7 +222,7 @@ impl InstallerWizard {
 
     /// Transitions Step 3 (`Installing`) cleanly to Step 3 (`Complete`).
     pub fn report_complete(&mut self, active_slot: &'static str, mode: InstallerMode) {
-        self.power_menu = GatePowerMenuState::Closed;
+        self.status = self.status.with_chrome(InstallerChrome::Card);
         self.view = InstallerView::Complete {
             active_slot,
             mode,
@@ -205,7 +244,7 @@ impl InstallerWizard {
         mode: InstallerMode,
         detail: InstallerDetail,
     ) {
-        self.power_menu = GatePowerMenuState::Closed;
+        self.status = self.status.with_chrome(InstallerChrome::Card);
         self.view = InstallerView::WriteError {
             issue,
             mode,
@@ -220,17 +259,27 @@ impl InstallerWizard {
     pub fn render_into(&self, mut fb: &mut dyn Framebuffer) -> GateRenderReport {
         let scene = InstallerScene::for_language(
             self.view,
-            self.power_menu,
-            self.language,
+            self.status.chrome(),
+            self.status.clock(),
+            self.language(),
             self.visual.resolved_theme(),
         );
         InstallerCompositor::new().render(&scene, &mut fb)
     }
 
+    fn set_chrome(&mut self, next: InstallerChrome) -> InstallerOutcome {
+        if self.status.chrome() == next {
+            InstallerOutcome::Unchanged
+        } else {
+            self.status = self.status.with_chrome(next);
+            InstallerOutcome::Changed
+        }
+    }
+
     fn update_view(&mut self, next: InstallerView) -> InstallerOutcome {
-        let had_menu = self.power_menu.is_open();
-        self.power_menu = GatePowerMenuState::Closed;
-        if next != self.view || had_menu {
+        let chrome_changed = !self.status.chrome().is_card();
+        self.status = self.status.with_chrome(InstallerChrome::Card);
+        if next != self.view || chrome_changed {
             self.view = next;
             InstallerOutcome::Changed
         } else {
@@ -238,40 +287,31 @@ impl InstallerWizard {
         }
     }
 
-    fn select_language(&mut self, lang: LanguageTag) -> InstallerOutcome {
-        let normalized = if lang.matches_base(LanguageTag::DE) {
-            LanguageTag::DE
-        } else {
-            LanguageTag::EN
-        };
+    fn select_language(&mut self, lang: InstallerLanguage) -> InstallerOutcome {
         let next = InstallerView::Language {
-            selected: normalized,
-            focus: LanguageFocus::for_language(normalized),
+            selected: lang.tag(),
+            focus: LanguageFocus::for_installer_language(lang),
         };
-        if self.language == normalized && self.view == next && !self.power_menu.is_open() {
+        if self.status.language() == lang && self.view == next && self.status.chrome().is_card() {
             return InstallerOutcome::Unchanged;
         }
-        self.language = normalized;
+        self.status = self
+            .status
+            .with_language(lang)
+            .with_chrome(InstallerChrome::Card);
         self.view = next;
-        self.power_menu = GatePowerMenuState::Closed;
         InstallerOutcome::Changed
     }
 
-    fn select_focused_language(&mut self) -> InstallerOutcome {
-        let InstallerView::Language { focus, .. } = self.view else {
-            return InstallerOutcome::Unchanged;
-        };
-        if let Some(lang) = focus.option_language() {
-            self.select_language(lang)
-        } else if focus == LanguageFocus::Continue {
-            self.activate_primary()
-        } else {
-            InstallerOutcome::Unchanged
-        }
+    fn cycle_language(&mut self) -> InstallerOutcome {
+        let next = self.status.language().toggle();
+        self.status = self.status.with_language(next);
+        self.view = self.view.with_language_selection(next.tag());
+        InstallerOutcome::Changed
     }
 
     fn activate_primary(&mut self) -> InstallerOutcome {
-        self.power_menu = GatePowerMenuState::Closed;
+        self.status = self.status.with_chrome(InstallerChrome::Card);
         match self.view {
             InstallerView::Language { .. } => {
                 self.view = match self.probe {
@@ -304,12 +344,13 @@ impl InstallerWizard {
     }
 
     fn go_back(&mut self) -> InstallerOutcome {
-        self.power_menu = GatePowerMenuState::Closed;
+        self.status = self.status.with_chrome(InstallerChrome::Card);
         match self.view {
             InstallerView::Review { .. } | InstallerView::PreFlightError { .. } => {
+                let lang = self.status.language();
                 self.view = InstallerView::Language {
-                    selected: self.language,
-                    focus: LanguageFocus::for_language(self.language),
+                    selected: lang.tag(),
+                    focus: LanguageFocus::for_installer_language(lang),
                 };
                 InstallerOutcome::Changed
             }
@@ -317,12 +358,12 @@ impl InstallerWizard {
         }
     }
 
-    fn resolve_power(&mut self, option: GatePowerOption) -> InstallerOutcome {
-        self.power_menu = GatePowerMenuState::Closed;
-        match option {
-            GatePowerOption::Cancel => InstallerOutcome::Changed,
-            GatePowerOption::Restart => InstallerOutcome::Power(PowerTransition::Restart),
-            GatePowerOption::ShutDown => InstallerOutcome::Power(PowerTransition::PowerOff),
+    fn resolve_power(&mut self, action: InstallerPowerAction) -> InstallerOutcome {
+        self.status = self.status.with_chrome(InstallerChrome::Card);
+        match action {
+            InstallerPowerAction::Restart => InstallerOutcome::Power(PowerTransition::Restart),
+            InstallerPowerAction::ShutDown => InstallerOutcome::Power(PowerTransition::PowerOff),
+            InstallerPowerAction::Cancel => InstallerOutcome::Changed,
         }
     }
 }
@@ -331,6 +372,7 @@ impl InstallerWizard {
 mod tests {
     use badger_compositor::{
         InstallerGeometry, InstallerVersion, KeyCode, KeyStroke, PixelChecksum, SliceFramebuffer,
+        ThemeMode,
     };
 
     use super::*;
@@ -382,14 +424,14 @@ mod tests {
     }
 
     #[test]
-    fn space_selects_german_syncs_qwertz_and_completes_full_install_flow() {
+    fn enter_selects_german_in_list_syncs_qwertz_and_completes_full_install_flow() {
         let screen = ScreenSize::new(1024, 600);
         let mut wizard = InstallerWizard::new(
             InstallerProbe::Ready(sample_target()),
             VisualPreferences::standard(),
         );
 
-        // Focus German with ArrowDown (selection still EN), then Space selects DE + QWERTZ.
+        // Focus German with ArrowDown (selection still EN), then Enter selects DE + QWERTZ without leaving Step 1.
         assert_eq!(
             wizard.apply(
                 InputEvent::Key(KeyStroke::plain(KeyCode::ArrowDown)),
@@ -399,13 +441,27 @@ mod tests {
         );
         assert_eq!(wizard.language(), LanguageTag::EN);
         assert_eq!(
-            wizard.apply(InputEvent::Key(KeyStroke::typed(' ')), screen),
+            wizard.apply(InputEvent::Key(KeyStroke::plain(KeyCode::Enter)), screen),
             InstallerOutcome::Changed
         );
         assert_eq!(wizard.language(), LanguageTag::DE);
         assert_eq!(wizard.keyboard_layout(), KeyboardLayout::DeQwertz);
+        assert_eq!(
+            wizard.view(),
+            InstallerView::Language {
+                selected: LanguageTag::DE,
+                focus: LanguageFocus::German,
+            }
+        );
 
-        // Enter on already-selected German advances to Review in German.
+        // ArrowDown onto Continue -> Enter advances to Review in German.
+        assert_eq!(
+            wizard.apply(
+                InputEvent::Key(KeyStroke::plain(KeyCode::ArrowDown)),
+                screen,
+            ),
+            InstallerOutcome::Changed
+        );
         assert_eq!(
             wizard.apply(InputEvent::Key(KeyStroke::plain(KeyCode::Enter)), screen),
             InstallerOutcome::Changed
@@ -431,7 +487,14 @@ mod tests {
             }
         );
 
-        // Re-enter Review and confirm -> emits StartInstall and locks into Installing.
+        // Move to Continue, enter Review, and confirm -> emits StartInstall and locks into Installing.
+        assert_eq!(
+            wizard.apply(
+                InputEvent::Key(KeyStroke::plain(KeyCode::ArrowDown)),
+                screen,
+            ),
+            InstallerOutcome::Changed
+        );
         assert_eq!(
             wizard.apply(InputEvent::Key(KeyStroke::plain(KeyCode::Enter)), screen),
             InstallerOutcome::Changed
@@ -469,6 +532,83 @@ mod tests {
     }
 
     #[test]
+    fn status_pill_and_centered_power_modal_match_installed_desktop_navigation() {
+        let screen = ScreenSize::new(1024, 600);
+        let mut wizard = InstallerWizard::new(
+            InstallerProbe::Ready(sample_target()),
+            VisualPreferences::standard(),
+        );
+
+        // Alt+S focuses top-left Status Pill on Power (identical to desktop).
+        assert_eq!(
+            wizard.apply(InputEvent::alt('s'), screen),
+            InstallerOutcome::Changed
+        );
+        assert_eq!(
+            wizard.chrome(),
+            InstallerChrome::StatusPill(InstallerPillAction::Power)
+        );
+
+        // A steps left onto EN/DE language toggle; Enter switches to DE + syncs Step 1 selection.
+        assert_eq!(
+            wizard.apply(InputEvent::typed('a'), screen),
+            InstallerOutcome::Changed
+        );
+        assert_eq!(
+            wizard.chrome(),
+            InstallerChrome::StatusPill(InstallerPillAction::Language)
+        );
+        assert_eq!(
+            wizard.apply(InputEvent::plain(KeyCode::Enter), screen),
+            InstallerOutcome::Changed
+        );
+        assert_eq!(wizard.language(), LanguageTag::DE);
+        assert_eq!(
+            wizard.view(),
+            InstallerView::Language {
+                selected: LanguageTag::DE,
+                focus: LanguageFocus::English,
+            }
+        );
+
+        // H cycles theme while inside Status Pill.
+        assert_eq!(
+            wizard.apply(InputEvent::typed('h'), screen),
+            InstallerOutcome::Changed
+        );
+        assert_eq!(wizard.visual().theme(), ThemeMode::Dark);
+
+        // D steps onto Power; Enter opens the centered Trusted-Path Power modal.
+        assert_eq!(
+            wizard.apply(InputEvent::typed('d'), screen),
+            InstallerOutcome::Changed
+        );
+        assert_eq!(
+            wizard.apply(InputEvent::plain(KeyCode::Enter), screen),
+            InstallerOutcome::Changed
+        );
+        assert_eq!(
+            wizard.chrome(),
+            InstallerChrome::PowerModal(InstallerPowerAction::Restart)
+        );
+
+        // S steps from Restart to Shut Down; Enter confirms PowerOff.
+        assert_eq!(
+            wizard.apply(InputEvent::typed('s'), screen),
+            InstallerOutcome::Changed
+        );
+        assert_eq!(
+            wizard.chrome(),
+            InstallerChrome::PowerModal(InstallerPowerAction::ShutDown)
+        );
+        assert_eq!(
+            wizard.apply(InputEvent::plain(KeyCode::Enter), screen),
+            InstallerOutcome::Power(PowerTransition::PowerOff)
+        );
+        assert_eq!(wizard.chrome(), InstallerChrome::Card);
+    }
+
+    #[test]
     fn preflight_error_offers_back_shutdown_and_restart_directly_on_card() {
         let screen = ScreenSize::new(520, 360);
         let detail = InstallerDetail::from_args(format_args!(
@@ -478,8 +618,15 @@ mod tests {
             InstallerProbe::unavailable_with_detail(InstallerIssue::NoTargetDisk, detail),
             VisualPreferences::standard(),
         );
+        let geom = InstallerGeometry::compute(screen.bounds());
         assert_eq!(
-            wizard.apply(InputEvent::Key(KeyStroke::plain(KeyCode::Enter)), screen),
+            wizard.apply(
+                InputEvent::PointerClick {
+                    x: geom.continue_button().x() + 5,
+                    y: geom.continue_button().y() + 5,
+                },
+                screen,
+            ),
             InstallerOutcome::Changed
         );
         assert_eq!(
@@ -491,7 +638,6 @@ mod tests {
             }
         );
 
-        let geom = InstallerGeometry::compute(screen.bounds());
         assert_eq!(
             wizard.apply(
                 InputEvent::PointerClick {
@@ -508,6 +654,8 @@ mod tests {
         );
         assert!(matches!(wizard.view(), InstallerView::Language { .. }));
 
+        assert!(wizard.update_clock("14:32"));
+        assert!(!wizard.update_clock("14:32"));
         let mut pixels = [0u32; 520 * 360];
         let mut fb = SliceFramebuffer::new(&mut pixels, 520, 360).unwrap();
         let report = wizard.render_into(&mut fb);
@@ -522,7 +670,14 @@ mod tests {
             InstallerProbe::Ready(sample_target()),
             VisualPreferences::standard(),
         );
-        let _ = wizard.apply(InputEvent::Key(KeyStroke::plain(KeyCode::Enter)), screen);
+        let geom = InstallerGeometry::compute(screen.bounds());
+        let _ = wizard.apply(
+            InputEvent::click(
+                geom.continue_button().x() + 5,
+                geom.continue_button().y() + 5,
+            ),
+            screen,
+        );
         assert_eq!(
             wizard.apply(InputEvent::Key(KeyStroke::plain(KeyCode::Enter)), screen),
             InstallerOutcome::StartInstall
@@ -542,7 +697,6 @@ mod tests {
                 focus: OutcomeFocus::Restart,
             }
         );
-        let geom = InstallerGeometry::compute(screen.bounds());
         assert_eq!(
             wizard.apply(
                 InputEvent::PointerClick {

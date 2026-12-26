@@ -1913,14 +1913,14 @@ fn x86_64_graphical_installer_wizard_drives_gpt_ab_fresh_install_and_slot_update
         PixelChecksum::new(&pixels).value()
     };
 
-    // ArrowDown focuses German without clobbering English; Space explicitly selects German + QWERTZ.
+    // ArrowDown focuses German without clobbering English; Enter selects German + QWERTZ.
     assert_eq!(
         wizard.apply(InputEvent::plain(KeyCode::ArrowDown), SCREEN),
         InstallerOutcome::Changed
     );
     assert_eq!(wizard.language(), LanguageTag::EN);
     assert_eq!(
-        wizard.apply(InputEvent::typed(' '), SCREEN),
+        wizard.apply(InputEvent::plain(KeyCode::Enter), SCREEN),
         InstallerOutcome::Changed
     );
     assert_eq!(wizard.language(), LanguageTag::DE);
@@ -1932,7 +1932,11 @@ fn x86_64_graphical_installer_wizard_drives_gpt_ab_fresh_install_and_slot_update
     };
     assert_ne!(hash_en, hash_de);
 
-    // Continue -> Review -> Confirm -> StartInstall.
+    // ArrowDown to Continue -> Enter -> Review -> Confirm -> StartInstall.
+    assert_eq!(
+        wizard.apply(InputEvent::plain(KeyCode::ArrowDown), SCREEN),
+        InstallerOutcome::Changed
+    );
     assert_eq!(
         wizard.apply(InputEvent::plain(KeyCode::Enter), SCREEN),
         InstallerOutcome::Changed
@@ -1979,6 +1983,14 @@ fn x86_64_graphical_installer_wizard_drives_gpt_ab_fresh_install_and_slot_update
             },
         )),
         VisualPreferences::standard(),
+    );
+    assert_eq!(
+        wizard2.apply(InputEvent::plain(KeyCode::Tab), SCREEN),
+        InstallerOutcome::Changed
+    );
+    assert_eq!(
+        wizard2.apply(InputEvent::plain(KeyCode::Tab), SCREEN),
+        InstallerOutcome::Changed
     );
     assert_eq!(
         wizard2.apply(InputEvent::plain(KeyCode::Enter), SCREEN),

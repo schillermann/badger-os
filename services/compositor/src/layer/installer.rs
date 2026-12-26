@@ -1,23 +1,29 @@
 //! Composable graphical System Installer [`InstallerLayer`] pipeline
-//! (`InstallerPowerLayer<InstallerCardLayer<InstallerCanvasLayer>>`) rendering [`InstallerScene`]
-//! onto any [`Framebuffer`] using Badger OS's Calm Light/Dark/High-Contrast palette.
+//! (`InstallerCanvasLayer` -> `InstallerCardLayer` -> `InstallerStatusPillLayer` ->
+//! `InstallerPowerModalLayer`) rendering [`InstallerScene`] onto any [`Framebuffer`] using
+//! Badger OS's Calm Light/Dark/High-Contrast palette.
 //!
-//! Strictly hardware-blind, `#![no_std]`, `#![forbid(unsafe_code)]`, and 100% language-agnostic
-//! (every visible string — including the top-left Power pill & popover — comes pre-resolved from
-//! [`InstallerScene`]).
+//! Strictly hardware-blind, `#![no_std]`, `#![forbid(unsafe_code)]`, and 100% language-agnostic:
+//! every visible string comes pre-resolved from [`InstallerScene`], shortcuts reuse [`ShortcutRow`]
+//! from [`super::bar`], the top-left Status Pill reuses [`PillLanguageSlot`] & [`PillPowerSlot`]
+//! from [`super::pill`], and the centered Trusted-Path Power modal reuses [`PowerModalCard`]
+//! directly from [`super::overlay`].
 
 use core::fmt::Write;
 
-use badger_abi::LanguageTag;
-
+use super::bar::ShortcutRow;
 use super::cards::{FilledBox, SharpBordered};
-use super::gate::{GatePowerMenuPopover, GatePowerTriggerPill, GateRenderReport, PowerMenuLabels};
+use super::gate::GateRenderReport;
+use super::overlay::{PowerActionList, PowerModalCard};
+use super::pill::{PillLanguageSlot, PillPowerSlot, PillTriggerState};
 use crate::font::{DiagonalGradient, Font};
 use crate::scene::{
-    BannerCopy, DiskSizeLabel, FixedText, GateGeometry, GatePowerMenuState, InstallerDetail,
-    InstallerGeometry, InstallerIssue, InstallerMode, InstallerProgress, InstallerScene,
-    InstallerStep, InstallerStrings, InstallerTarget, InstallerView, LanguageFocus,
-    LanguageOptionCopy, OutcomeFocus, PreFlightErrorFocus, ReviewFocus, StepBadgeState,
+    BannerCopy, DiskSizeLabel, FixedText, InstallerChrome, InstallerDetail, InstallerFooter,
+    InstallerGeometry, InstallerIssue, InstallerLanguage, InstallerMode, InstallerPillAction,
+    InstallerPillGeometry, InstallerPillLayout, InstallerPowerAction, InstallerProgress,
+    InstallerScene, InstallerStep, InstallerStrings, InstallerTarget, InstallerView, LanguageFocus,
+    LanguageOptionCopy, OutcomeFocus, PowerModalGeometry, PreFlightErrorFocus, ReviewFocus,
+    StepBadgeState,
 };
 use crate::surface::{
     ClippedFramebuffer, Color, DirtyTrackedFramebuffer, Drawable, Framebuffer, Rect,
@@ -450,8 +456,8 @@ impl Drawable for InstallerHeader<'_> {
 #[derive(Clone, Copy)]
 struct LanguageStepBody<'a> {
     geom: InstallerGeometry,
-    selected: LanguageTag,
-    focus: LanguageFocus,
+    selected: InstallerLanguage,
+    focus: Option<LanguageFocus>,
     strings: &'a InstallerStrings,
     theme: DesktopTheme,
 }
@@ -459,8 +465,8 @@ struct LanguageStepBody<'a> {
 impl<'a> LanguageStepBody<'a> {
     const fn new(
         geom: InstallerGeometry,
-        selected: LanguageTag,
-        focus: LanguageFocus,
+        selected: InstallerLanguage,
+        focus: Option<LanguageFocus>,
         strings: &'a InstallerStrings,
         theme: DesktopTheme,
     ) -> Self {
@@ -496,18 +502,23 @@ impl Drawable for LanguageStepBody<'_> {
             self.theme.text_soft,
         );
 
-        let is_de = self.selected.matches_base(LanguageTag::DE);
         LanguageOptionCard::new(
             self.geom.option_a(),
             InstallerStrings::ENGLISH_OPTION,
-            OptionState::new(!is_de, self.focus == LanguageFocus::English),
+            OptionState::new(
+                self.selected == InstallerLanguage::English,
+                self.focus == Some(LanguageFocus::English),
+            ),
             self.theme,
         )
         .draw(fb);
         LanguageOptionCard::new(
             self.geom.option_b(),
             InstallerStrings::GERMAN_OPTION,
-            OptionState::new(is_de, self.focus == LanguageFocus::German),
+            OptionState::new(
+                self.selected == InstallerLanguage::German,
+                self.focus == Some(LanguageFocus::German),
+            ),
             self.theme,
         )
         .draw(fb);
@@ -520,9 +531,9 @@ impl Drawable for LanguageStepBody<'_> {
             self.theme.text_muted,
         );
         ActionButton::new(
-            self.geom.primary_button(),
+            self.geom.continue_button(),
             copy.continue_btn(),
-            self.focus == LanguageFocus::Continue,
+            self.focus == Some(LanguageFocus::Continue),
             ButtonTone::Primary,
             self.theme,
         )
@@ -535,7 +546,7 @@ impl Drawable for LanguageStepBody<'_> {
 struct ReviewStepBody<'a> {
     geom: InstallerGeometry,
     target: InstallerTarget,
-    focus: ReviewFocus,
+    focus: Option<ReviewFocus>,
     strings: &'a InstallerStrings,
     theme: DesktopTheme,
 }
@@ -544,7 +555,7 @@ impl<'a> ReviewStepBody<'a> {
     const fn new(
         geom: InstallerGeometry,
         target: InstallerTarget,
-        focus: ReviewFocus,
+        focus: Option<ReviewFocus>,
         strings: &'a InstallerStrings,
         theme: DesktopTheme,
     ) -> Self {
@@ -640,7 +651,7 @@ impl Drawable for ReviewStepBody<'_> {
         ActionButton::new(
             self.geom.secondary_button(),
             review.back_btn(),
-            self.focus == ReviewFocus::Back,
+            self.focus == Some(ReviewFocus::Back),
             ButtonTone::Secondary,
             self.theme,
         )
@@ -648,7 +659,7 @@ impl Drawable for ReviewStepBody<'_> {
         ActionButton::new(
             self.geom.primary_button(),
             review.confirm_btn(),
-            self.focus == ReviewFocus::Confirm,
+            self.focus == Some(ReviewFocus::Confirm),
             confirm_tone,
             self.theme,
         )
@@ -656,53 +667,69 @@ impl Drawable for ReviewStepBody<'_> {
     }
 }
 
-/// Immutable [`Drawable`] painting Step 2 Pre-Flight Error with Back, Shut Down & Restart actions.
+/// Cohesive pre-flight failure diagnostic payload (`issue` + optional single-line `detail`).
+#[derive(Clone, Copy)]
+struct PreFlightInfo {
+    issue: InstallerIssue,
+    detail: InstallerDetail,
+}
+
+impl PreFlightInfo {
+    const fn new(issue: InstallerIssue, detail: InstallerDetail) -> Self {
+        Self { issue, detail }
+    }
+}
+
+/// Immutable [`Drawable`] painting Step 2 Pre-Flight Error with Back, Shut Down & Restart actions
+/// (5 cohesive fields).
 #[derive(Clone, Copy)]
 struct PreFlightErrorStepBody<'a> {
     geom: InstallerGeometry,
-    issue: InstallerIssue,
-    detail: InstallerDetail,
-    focus: PreFlightErrorFocus,
+    info: PreFlightInfo,
+    focus: Option<PreFlightErrorFocus>,
     strings: &'a InstallerStrings,
+    theme: DesktopTheme,
 }
 
 impl<'a> PreFlightErrorStepBody<'a> {
     const fn new(
         geom: InstallerGeometry,
-        issue: InstallerIssue,
-        detail: InstallerDetail,
-        focus: PreFlightErrorFocus,
+        info: PreFlightInfo,
+        focus: Option<PreFlightErrorFocus>,
         strings: &'a InstallerStrings,
+        theme: DesktopTheme,
     ) -> Self {
         Self {
             geom,
-            issue,
-            detail,
+            info,
             focus,
             strings,
+            theme,
         }
     }
+}
 
-    fn paint<F: Framebuffer>(&self, fb: &mut F, theme: DesktopTheme) {
+impl Drawable for PreFlightErrorStepBody<'_> {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
         let card = self.geom.card();
         let inner_x = card.x().saturating_add(18);
         let inner_w = card.width().saturating_sub(36);
         let banner = Rect::new(inner_x, card.y().saturating_add(74), inner_w, 60);
         CalloutBox::new(
             banner,
-            self.strings.preflight_error_banner(self.issue),
-            CalloutPalette::error(theme),
-            theme,
+            self.strings.preflight_error_banner(self.info.issue),
+            CalloutPalette::error(self.theme),
+            self.theme,
         )
         .draw(fb);
 
-        if !self.detail.is_empty() {
-            theme.chrome_font().paint_text(
+        if !self.info.detail.is_empty() {
+            self.theme.chrome_font().paint_text(
                 fb,
                 inner_x,
                 card.y().saturating_add(152),
-                self.detail.as_str(),
-                theme.text_muted,
+                self.info.detail.as_str(),
+                self.theme.text_muted,
             );
         }
 
@@ -710,25 +737,25 @@ impl<'a> PreFlightErrorStepBody<'a> {
         ActionButton::new(
             self.geom.tri_button(0),
             actions.back(),
-            self.focus == PreFlightErrorFocus::Back,
+            self.focus == Some(PreFlightErrorFocus::Back),
             ButtonTone::Secondary,
-            theme,
+            self.theme,
         )
         .draw(fb);
         ActionButton::new(
             self.geom.tri_button(1),
             actions.shutdown(),
-            self.focus == PreFlightErrorFocus::ShutDown,
+            self.focus == Some(PreFlightErrorFocus::ShutDown),
             ButtonTone::Secondary,
-            theme,
+            self.theme,
         )
         .draw(fb);
         ActionButton::new(
             self.geom.tri_button(2),
             actions.restart(),
-            self.focus == PreFlightErrorFocus::Restart,
+            self.focus == Some(PreFlightErrorFocus::Restart),
             ButtonTone::Primary,
-            theme,
+            self.theme,
         )
         .draw(fb);
     }
@@ -800,43 +827,58 @@ impl Drawable for ProgressStepBody<'_> {
     }
 }
 
-/// Immutable [`Drawable`] painting Step 3 Completion with Restart & Shut Down actions.
+/// Cohesive completion summary payload (`active_slot` + `mode`).
+#[derive(Clone, Copy)]
+struct CompletionInfo {
+    active_slot: &'static str,
+    mode: InstallerMode,
+}
+
+impl CompletionInfo {
+    const fn new(active_slot: &'static str, mode: InstallerMode) -> Self {
+        Self { active_slot, mode }
+    }
+}
+
+/// Immutable [`Drawable`] painting Step 3 Completion with Restart & Shut Down actions (5 fields).
 #[derive(Clone, Copy)]
 struct CompleteStepBody<'a> {
     geom: InstallerGeometry,
-    active_slot: &'static str,
-    mode: InstallerMode,
-    focus: OutcomeFocus,
+    info: CompletionInfo,
+    focus: Option<OutcomeFocus>,
     strings: &'a InstallerStrings,
+    theme: DesktopTheme,
 }
 
 impl<'a> CompleteStepBody<'a> {
     const fn new(
         geom: InstallerGeometry,
-        active_slot: &'static str,
-        mode: InstallerMode,
-        focus: OutcomeFocus,
+        info: CompletionInfo,
+        focus: Option<OutcomeFocus>,
         strings: &'a InstallerStrings,
+        theme: DesktopTheme,
     ) -> Self {
         Self {
             geom,
-            active_slot,
-            mode,
+            info,
             focus,
             strings,
+            theme,
         }
     }
+}
 
-    fn paint<F: Framebuffer>(&self, fb: &mut F, theme: DesktopTheme) {
+impl Drawable for CompleteStepBody<'_> {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
         let card = self.geom.card();
         let inner_x = card.x().saturating_add(18);
         let inner_w = card.width().saturating_sub(36);
         let banner = Rect::new(inner_x, card.y().saturating_add(70), inner_w, 60);
         CalloutBox::new(
             banner,
-            self.strings.completion_banner(self.mode),
-            CalloutPalette::ok(theme),
-            theme,
+            self.strings.completion_banner(self.info.mode),
+            CalloutPalette::ok(self.theme),
+            self.theme,
         )
         .draw(fb);
 
@@ -845,94 +887,112 @@ impl<'a> CompleteStepBody<'a> {
             slot_line,
             "{}{}",
             self.strings.active_slot_prefix(),
-            self.active_slot
+            self.info.active_slot
         );
-        theme.chrome_font().paint_text(
+        self.theme.chrome_font().paint_text(
             fb,
             inner_x,
             card.y().saturating_add(150),
             slot_line.as_str(),
-            theme.text_soft,
+            self.theme.text_soft,
         );
 
         let actions = self.strings.actions();
         ActionButton::new(
             self.geom.secondary_button(),
             actions.shutdown(),
-            self.focus == OutcomeFocus::ShutDown,
+            self.focus == Some(OutcomeFocus::ShutDown),
             ButtonTone::Secondary,
-            theme,
+            self.theme,
         )
         .draw(fb);
         ActionButton::new(
             self.geom.primary_button(),
             actions.restart(),
-            self.focus == OutcomeFocus::Restart,
+            self.focus == Some(OutcomeFocus::Restart),
             ButtonTone::Primary,
-            theme,
+            self.theme,
         )
         .draw(fb);
     }
 }
 
-/// Immutable [`Drawable`] painting Step 3 Write Failure with mode-honest recovery guidance.
+/// Cohesive post-write failure diagnostic payload (`issue` + `mode` + `detail`).
 #[derive(Clone, Copy)]
-struct WriteErrorStepBody<'a> {
-    geom: InstallerGeometry,
+struct WriteFailureInfo {
     issue: InstallerIssue,
     mode: InstallerMode,
     detail: InstallerDetail,
-    focus: OutcomeFocus,
+}
+
+impl WriteFailureInfo {
+    const fn new(issue: InstallerIssue, mode: InstallerMode, detail: InstallerDetail) -> Self {
+        Self {
+            issue,
+            mode,
+            detail,
+        }
+    }
+}
+
+/// Immutable [`Drawable`] painting Step 3 Write Failure with mode-honest recovery guidance
+/// (5 cohesive fields).
+#[derive(Clone, Copy)]
+struct WriteErrorStepBody<'a> {
+    geom: InstallerGeometry,
+    info: WriteFailureInfo,
+    focus: Option<OutcomeFocus>,
     strings: &'a InstallerStrings,
+    theme: DesktopTheme,
 }
 
 impl<'a> WriteErrorStepBody<'a> {
     const fn new(
         geom: InstallerGeometry,
-        issue: InstallerIssue,
-        mode: InstallerMode,
-        detail: InstallerDetail,
-        focus: OutcomeFocus,
+        info: WriteFailureInfo,
+        focus: Option<OutcomeFocus>,
         strings: &'a InstallerStrings,
+        theme: DesktopTheme,
     ) -> Self {
         Self {
             geom,
-            issue,
-            mode,
-            detail,
+            info,
             focus,
             strings,
+            theme,
         }
     }
+}
 
-    fn paint<F: Framebuffer>(&self, fb: &mut F, theme: DesktopTheme) {
+impl Drawable for WriteErrorStepBody<'_> {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
         let card = self.geom.card();
         let inner_x = card.x().saturating_add(18);
         let inner_w = card.width().saturating_sub(36);
         let banner = Rect::new(inner_x, card.y().saturating_add(70), inner_w, 60);
         CalloutBox::new(
             banner,
-            self.strings.write_error_banner(self.issue),
-            CalloutPalette::error(theme),
-            theme,
+            self.strings.write_error_banner(self.info.issue),
+            CalloutPalette::error(self.theme),
+            self.theme,
         )
         .draw(fb);
 
-        theme.chrome_font().paint_text(
+        self.theme.chrome_font().paint_text(
             fb,
             inner_x,
             card.y().saturating_add(150),
-            self.strings.write_error_note(self.mode),
-            theme.text_soft,
+            self.strings.write_error_note(self.info.mode),
+            self.theme.text_soft,
         );
 
-        if !self.detail.is_empty() {
-            theme.chrome_font().paint_text(
+        if !self.info.detail.is_empty() {
+            self.theme.chrome_font().paint_text(
                 fb,
                 inner_x,
                 card.y().saturating_add(176),
-                self.detail.as_str(),
-                theme.text_muted,
+                self.info.detail.as_str(),
+                self.theme.text_muted,
             );
         }
 
@@ -940,19 +1000,57 @@ impl<'a> WriteErrorStepBody<'a> {
         ActionButton::new(
             self.geom.secondary_button(),
             actions.shutdown(),
-            self.focus == OutcomeFocus::ShutDown,
+            self.focus == Some(OutcomeFocus::ShutDown),
             ButtonTone::Secondary,
-            theme,
+            self.theme,
         )
         .draw(fb);
         ActionButton::new(
             self.geom.primary_button(),
             actions.restart(),
-            self.focus == OutcomeFocus::Restart,
+            self.focus == Some(OutcomeFocus::Restart),
             ButtonTone::Primary,
-            theme,
+            self.theme,
         )
         .draw(fb);
+    }
+}
+
+/// Immutable [`Drawable`] painting the installer card footer strip inside `rect`, delegating
+/// interactive shortcuts directly to [`ShortcutRow`] (accent-blue keys + neutral labels).
+#[derive(Clone, Copy)]
+struct InstallerFooterStrip {
+    rect: Rect,
+    content: InstallerFooter,
+    theme: DesktopTheme,
+}
+
+impl InstallerFooterStrip {
+    const fn new(rect: Rect, content: InstallerFooter, theme: DesktopTheme) -> Self {
+        Self {
+            rect,
+            content,
+            theme,
+        }
+    }
+}
+
+impl Drawable for InstallerFooterStrip {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        match self.content {
+            InstallerFooter::Hidden => {}
+            InstallerFooter::Notice(text) => {
+                let font = self.theme.chrome_font();
+                let y = self
+                    .rect
+                    .y()
+                    .saturating_add(self.rect.height().saturating_sub(font.line_height()) / 2);
+                font.paint_text(fb, self.rect.x(), y, text, self.theme.text_muted);
+            }
+            InstallerFooter::Hints(hints) => {
+                ShortcutRow::new(self.rect, hints, self.theme).draw(fb);
+            }
+        }
     }
 }
 
@@ -977,24 +1075,26 @@ impl<L: InstallerLayer> InstallerLayer for InstallerCardLayer<L> {
         let geom = InstallerGeometry::compute(screen);
         let card = geom.card();
         let theme = scene.theme();
-        SharpBordered::new(
+        let view = scene.view();
+        let show_card_focus = scene.chrome().is_card() && !view.is_busy();
+        if show_card_focus {
             SharpBordered::new(
-                FilledBox::new(card, theme.card_bg),
-                card.inset(1),
+                SharpBordered::new(
+                    FilledBox::new(card, theme.card_bg),
+                    card.inset(1),
+                    theme.accent,
+                ),
+                card,
                 theme.accent,
-            ),
-            card,
-            theme.accent,
-        )
-        .draw(fb);
+            )
+            .draw(fb);
+        } else {
+            SharpBordered::new(FilledBox::new(card, theme.card_bg), card, theme.border_soft)
+                .draw(fb);
+        }
 
         let mut clipped = ClippedFramebuffer::new(fb, card.inset(2));
         let strings = scene.strings();
-        let view = if scene.power_menu().is_open() {
-            scene.view().focus_power_trigger()
-        } else {
-            scene.view()
-        };
 
         let header = Rect::new(
             card.x().saturating_add(2),
@@ -1006,18 +1106,38 @@ impl<L: InstallerLayer> InstallerLayer for InstallerCardLayer<L> {
 
         match view {
             InstallerView::Language { selected, focus } => {
-                LanguageStepBody::new(geom, selected, focus, strings, theme).draw(&mut clipped);
+                LanguageStepBody::new(
+                    geom,
+                    InstallerLanguage::from_tag(selected),
+                    show_card_focus.then_some(focus),
+                    strings,
+                    theme,
+                )
+                .draw(&mut clipped);
             }
             InstallerView::Review { target, focus } => {
-                ReviewStepBody::new(geom, target, focus, strings, theme).draw(&mut clipped);
+                ReviewStepBody::new(
+                    geom,
+                    target,
+                    show_card_focus.then_some(focus),
+                    strings,
+                    theme,
+                )
+                .draw(&mut clipped);
             }
             InstallerView::PreFlightError {
                 issue,
                 detail,
                 focus,
             } => {
-                PreFlightErrorStepBody::new(geom, issue, detail, focus, strings)
-                    .paint(&mut clipped, theme);
+                PreFlightErrorStepBody::new(
+                    geom,
+                    PreFlightInfo::new(issue, detail),
+                    show_card_focus.then_some(focus),
+                    strings,
+                    theme,
+                )
+                .draw(&mut clipped);
             }
             InstallerView::Installing { target, progress } => {
                 ProgressStepBody::new(geom, target.mode(), progress, strings, theme)
@@ -1028,8 +1148,14 @@ impl<L: InstallerLayer> InstallerLayer for InstallerCardLayer<L> {
                 mode,
                 focus,
             } => {
-                CompleteStepBody::new(geom, active_slot, mode, focus, strings)
-                    .paint(&mut clipped, theme);
+                CompleteStepBody::new(
+                    geom,
+                    CompletionInfo::new(active_slot, mode),
+                    show_card_focus.then_some(focus),
+                    strings,
+                    theme,
+                )
+                .draw(&mut clipped);
             }
             InstallerView::WriteError {
                 issue,
@@ -1037,29 +1163,126 @@ impl<L: InstallerLayer> InstallerLayer for InstallerCardLayer<L> {
                 detail,
                 focus,
             } => {
-                WriteErrorStepBody::new(geom, issue, mode, detail, focus, strings)
-                    .paint(&mut clipped, theme);
+                WriteErrorStepBody::new(
+                    geom,
+                    WriteFailureInfo::new(issue, mode, detail),
+                    show_card_focus.then_some(focus),
+                    strings,
+                    theme,
+                )
+                .draw(&mut clipped);
             }
         }
 
-        theme.chrome_font().paint_text(
-            &mut clipped,
+        let footer_rect = Rect::new(
             card.x().saturating_add(18),
-            card.bottom().saturating_sub(18),
-            strings.footer_for(view),
-            theme.text_muted,
+            card.bottom().saturating_sub(22),
+            card.width().saturating_sub(36),
+            16,
         );
+        InstallerFooterStrip::new(footer_rect, strings.footer_for(view, scene.chrome()), theme)
+            .draw(&mut clipped);
     }
 }
 
-/// [`InstallerLayer`] decorator painting the localized top-left `⏻ POWER` pill & popover above
-/// `origin` whenever the installer is not mid-write.
+/// Immutable [`Drawable`] painting the installer's flush-left top-corner Status Pill using the
+/// shared desktop [`PillLanguageSlot`] & [`PillPowerSlot`] widgets (zero `bool` parameters).
+#[derive(Clone, Copy)]
+struct InstallerStatusPill<'a> {
+    geom: InstallerPillGeometry,
+    clock: &'a str,
+    language_label: &'a str,
+    chrome: InstallerChrome,
+    theme: DesktopTheme,
+}
+
+impl<'a> InstallerStatusPill<'a> {
+    const fn new(
+        geom: InstallerPillGeometry,
+        clock: &'a str,
+        language_label: &'a str,
+        chrome: InstallerChrome,
+        theme: DesktopTheme,
+    ) -> Self {
+        Self {
+            geom,
+            clock,
+            language_label,
+            chrome,
+            theme,
+        }
+    }
+}
+
+impl Drawable for InstallerStatusPill<'_> {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        let pill = self.geom.bounds();
+        let pill_border = if self.chrome.is_status_pill() {
+            self.theme.accent
+        } else {
+            self.theme.pill_border
+        };
+        SharpBordered::new(FilledBox::new(pill, self.theme.pill_bg), pill, pill_border).draw(fb);
+
+        let font = self.theme.chrome_font();
+        let text_y = pill
+            .y()
+            .saturating_add(pill.height().saturating_sub(font.line_height()) / 2);
+        let mut clipped = ClippedFramebuffer::new(fb, pill.inset(2));
+        if !self.clock.is_empty() {
+            font.paint_text(
+                &mut clipped,
+                pill.x().saturating_add(10),
+                text_y,
+                self.clock,
+                self.theme.text,
+            );
+        }
+
+        if let Some(sep_x) = self.geom.divider_x() {
+            clipped.fill_rect(
+                Rect::new(
+                    sep_x,
+                    pill.y().saturating_add(6),
+                    1,
+                    pill.height().saturating_sub(12),
+                ),
+                self.theme.border_soft,
+            );
+        }
+
+        let focused_action = self.chrome.pill_action();
+        if let Some(lang_rect) = self.geom.language_button() {
+            let lang_state = if focused_action == Some(InstallerPillAction::Language) {
+                PillTriggerState::Focused
+            } else {
+                PillTriggerState::Idle
+            };
+            PillLanguageSlot::new(lang_rect, self.language_label, lang_state, self.theme)
+                .draw(&mut clipped);
+        }
+
+        if let Some(power_rect) = self.geom.power_button() {
+            let power_state = if focused_action == Some(InstallerPillAction::Power) {
+                PillTriggerState::Focused
+            } else if self.chrome.is_power_modal() {
+                PillTriggerState::Active
+            } else {
+                PillTriggerState::Idle
+            };
+            PillPowerSlot::new(power_rect, power_state, self.theme).draw(&mut clipped);
+        }
+    }
+}
+
+/// [`InstallerLayer`] decorator painting only the flush-left top-corner Installer Status Pill
+/// above `origin`.
 #[derive(Clone, Copy, Debug)]
-pub struct InstallerPowerLayer<L> {
+pub struct InstallerStatusPillLayer<L> {
     origin: L,
 }
 
-impl<L> InstallerPowerLayer<L> {
+impl<L> InstallerStatusPillLayer<L> {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn new(origin: L) -> Self {
@@ -1067,60 +1290,142 @@ impl<L> InstallerPowerLayer<L> {
     }
 }
 
-impl<L: InstallerLayer> InstallerLayer for InstallerPowerLayer<L> {
+impl<L: InstallerLayer> InstallerLayer for InstallerStatusPillLayer<L> {
+    fn paint<F: Framebuffer>(&self, scene: &InstallerScene, screen: Rect, fb: &mut F) {
+        self.origin.paint(scene, screen, fb);
+        let layout = InstallerPillLayout::for_state(scene.view(), scene.clock());
+        let Some(pill_geom) = InstallerPillGeometry::compute(screen, layout) else {
+            return;
+        };
+        let chrome = if scene.view().is_busy() {
+            InstallerChrome::Card
+        } else {
+            scene.chrome()
+        };
+        InstallerStatusPill::new(
+            pill_geom,
+            scene.clock(),
+            scene.language_code(),
+            chrome,
+            scene.theme(),
+        )
+        .draw(fb);
+    }
+}
+
+/// [`InstallerLayer`] decorator painting only the shared centered Trusted-Path [`PowerModalCard`]
+/// above `origin` when [`InstallerChrome::PowerModal`] is open.
+#[derive(Clone, Copy, Debug)]
+pub struct InstallerPowerModalLayer<L> {
+    origin: L,
+}
+
+impl<L> InstallerPowerModalLayer<L> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: L) -> Self {
+        Self { origin }
+    }
+}
+
+impl<L: InstallerLayer> InstallerLayer for InstallerPowerModalLayer<L> {
     fn paint<F: Framebuffer>(&self, scene: &InstallerScene, screen: Rect, fb: &mut F) {
         self.origin.paint(scene, screen, fb);
         if scene.view().is_busy() {
             return;
         }
-        let gate_geom = GateGeometry::compute(screen);
-        let theme = scene.theme();
-        let power = scene.power_copy();
-        let labels = PowerMenuLabels::new(
-            power.trigger(),
-            power.restart(),
-            power.shutdown(),
-            power.cancel(),
-        );
-        GatePowerTriggerPill::with_label(
-            gate_geom.power_trigger(),
-            power.trigger(),
-            scene.view().is_power_focused(),
-            scene.power_menu().is_open(),
-            theme,
-        )
-        .draw(fb);
-        if let GatePowerMenuState::Open { selected } = scene.power_menu() {
-            GatePowerMenuPopover::with_labels(gate_geom, selected, labels, theme).draw(fb);
+        if let Some(selected) = scene.chrome().selected_power_action() {
+            let modal_geom = PowerModalGeometry::compute(screen, InstallerPowerAction::ALL.len());
+            PowerModalCard::new(
+                modal_geom,
+                PowerActionList::new(&InstallerPowerAction::POWER_ACTIONS, selected.index()),
+                scene.power_copy(),
+                scene.theme(),
+            )
+            .draw(fb);
         }
     }
 }
 
-/// Facade compositor encapsulating `InstallerPowerLayer<InstallerCardLayer<InstallerCanvasLayer>>`
-/// (`R15`) and rendering [`InstallerScene`] onto any [`Framebuffer`] with dirty tracking.
+/// Terminal no-op [`InstallerLayer`] enabling flat `#![no_std]` pass composition inside
+/// [`InstallerCompositor`] without generic decorator towers (`R15`).
 #[derive(Clone, Copy, Debug, Default)]
-pub struct InstallerCompositor;
+struct BlankInstallerLayer;
+
+impl InstallerLayer for BlankInstallerLayer {
+    fn paint<F: Framebuffer>(&self, _scene: &InstallerScene, _screen: Rect, _fb: &mut F) {}
+}
+
+trait InstallerPass: Sync {
+    fn paint(&self, scene: &InstallerScene, screen: Rect, fb: &mut dyn Framebuffer);
+}
+
+impl<L: InstallerLayer + Sync> InstallerPass for L {
+    fn paint(&self, scene: &InstallerScene, screen: Rect, fb: &mut dyn Framebuffer) {
+        InstallerLayer::paint(self, scene, screen, &mut &mut *fb);
+    }
+}
+
+static CANVAS_PASS: InstallerCanvasLayer = InstallerCanvasLayer::new();
+static CARD_PASS: InstallerCardLayer<BlankInstallerLayer> =
+    InstallerCardLayer::new(BlankInstallerLayer);
+static STATUS_PILL_PASS: InstallerStatusPillLayer<BlankInstallerLayer> =
+    InstallerStatusPillLayer::new(BlankInstallerLayer);
+static POWER_MODAL_PASS: InstallerPowerModalLayer<BlankInstallerLayer> =
+    InstallerPowerModalLayer::new(BlankInstallerLayer);
+
+static INSTALLER_PASSES: [&'static dyn InstallerPass; 4] = [
+    &CANVAS_PASS,
+    &CARD_PASS,
+    &STATUS_PILL_PASS,
+    &POWER_MODAL_PASS,
+];
+
+/// Facade compositor encapsulating the 4-pass installer pipeline over a flat `#![no_std]`
+/// [`InstallerPass`] slice (`R15`, zero generic tower, zero heap) with dirty tracking.
+#[derive(Clone, Copy)]
+pub struct InstallerCompositor {
+    passes: &'static [&'static dyn InstallerPass],
+}
+
+impl core::fmt::Debug for InstallerCompositor {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("InstallerCompositor")
+            .field("passes", &self.passes.len())
+            .finish()
+    }
+}
+
+impl Default for InstallerCompositor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl InstallerCompositor {
-    /// Code-free primary constructor.
+    /// Code-free primary constructor binding the ordered 4-pass installer pipeline.
     #[must_use]
     pub const fn new() -> Self {
-        Self
+        Self {
+            passes: &INSTALLER_PASSES,
+        }
     }
 
     /// Renders `scene` onto `fb`, returning dirty-rect bounds for scanout flushes.
     pub fn render<F: Framebuffer>(&self, scene: &InstallerScene, fb: &mut F) -> GateRenderReport {
         let screen = Rect::new(0, 0, fb.width(), fb.height());
         let mut tracked = DirtyTrackedFramebuffer::new(fb);
-        let pipeline =
-            InstallerPowerLayer::new(InstallerCardLayer::new(InstallerCanvasLayer::new()));
-        pipeline.paint(scene, screen, &mut tracked);
+        for pass in self.passes {
+            pass.paint(scene, screen, &mut tracked);
+        }
         GateRenderReport::new(tracked.dirty_rect(), tracked.pixels_written())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use badger_abi::LanguageTag;
+
     use super::*;
     use crate::scene::{InstallerPhase, InstallerProgress, InstallerTarget, InstallerVersion};
     use crate::surface::{PixelChecksum, SliceFramebuffer};
@@ -1136,7 +1441,7 @@ mod tests {
     }
 
     #[test]
-    fn installer_compositor_renders_distinct_frames_across_languages_steps_errors_and_power_copy() {
+    fn installer_compositor_renders_distinct_frames_across_languages_steps_errors_and_chrome() {
         let theme = DesktopTheme::for_mode(ThemeMode::Light);
         let fresh_target = InstallerTarget::new(
             InstallerVersion::new(0, 1, 1),
@@ -1160,7 +1465,8 @@ mod tests {
                 selected: LanguageTag::EN,
                 focus: LanguageFocus::English,
             },
-            GatePowerMenuState::Closed,
+            InstallerChrome::Card,
+            "14:32",
             LanguageTag::EN,
             theme,
         ));
@@ -1169,8 +1475,29 @@ mod tests {
                 selected: LanguageTag::DE,
                 focus: LanguageFocus::German,
             },
-            GatePowerMenuState::Closed,
+            InstallerChrome::Card,
+            "14:32",
             LanguageTag::DE,
+            theme,
+        ));
+        let h_status_focused = render_hash(&InstallerScene::for_language(
+            InstallerView::Language {
+                selected: LanguageTag::EN,
+                focus: LanguageFocus::English,
+            },
+            InstallerChrome::focus_status_pill(),
+            "14:32",
+            LanguageTag::EN,
+            theme,
+        ));
+        let h_power_modal = render_hash(&InstallerScene::for_language(
+            InstallerView::Language {
+                selected: LanguageTag::EN,
+                focus: LanguageFocus::English,
+            },
+            InstallerChrome::open_power_modal(),
+            "14:32",
+            LanguageTag::EN,
             theme,
         ));
         let h_review_fresh = render_hash(&InstallerScene::for_language(
@@ -1178,7 +1505,8 @@ mod tests {
                 target: fresh_target,
                 focus: ReviewFocus::Confirm,
             },
-            GatePowerMenuState::Closed,
+            InstallerChrome::Card,
+            "",
             LanguageTag::EN,
             theme,
         ));
@@ -1187,7 +1515,8 @@ mod tests {
                 target: update_target,
                 focus: ReviewFocus::Confirm,
             },
-            GatePowerMenuState::Closed,
+            InstallerChrome::Card,
+            "",
             LanguageTag::DE,
             theme,
         ));
@@ -1196,7 +1525,8 @@ mod tests {
                 target: fresh_target,
                 progress: InstallerProgress::new(InstallerPhase::WritingSystem, 25),
             },
-            GatePowerMenuState::Closed,
+            InstallerChrome::Card,
+            "",
             LanguageTag::EN,
             theme,
         ));
@@ -1205,7 +1535,8 @@ mod tests {
                 target: fresh_target,
                 progress: InstallerProgress::new(InstallerPhase::VerifyingIntegrity, 80),
             },
-            GatePowerMenuState::Closed,
+            InstallerChrome::Card,
+            "",
             LanguageTag::EN,
             theme,
         ));
@@ -1215,7 +1546,8 @@ mod tests {
                 mode: InstallerMode::FreshInstall,
                 focus: OutcomeFocus::Restart,
             },
-            GatePowerMenuState::Closed,
+            InstallerChrome::Card,
+            "",
             LanguageTag::EN,
             theme,
         ));
@@ -1225,7 +1557,8 @@ mod tests {
                 detail: InstallerDetail::empty(),
                 focus: PreFlightErrorFocus::Restart,
             },
-            GatePowerMenuState::Closed,
+            InstallerChrome::Card,
+            "",
             LanguageTag::DE,
             theme,
         ));
@@ -1237,7 +1570,8 @@ mod tests {
                 )),
                 focus: PreFlightErrorFocus::Restart,
             },
-            GatePowerMenuState::Closed,
+            InstallerChrome::Card,
+            "",
             LanguageTag::DE,
             theme,
         ));
@@ -1248,7 +1582,8 @@ mod tests {
                 detail: InstallerDetail::empty(),
                 focus: OutcomeFocus::Restart,
             },
-            GatePowerMenuState::Closed,
+            InstallerChrome::Card,
+            "",
             LanguageTag::EN,
             theme,
         ));
@@ -1261,7 +1596,8 @@ mod tests {
                 )),
                 focus: OutcomeFocus::Restart,
             },
-            GatePowerMenuState::Closed,
+            InstallerChrome::Card,
+            "",
             LanguageTag::EN,
             theme,
         ));
@@ -1272,17 +1608,114 @@ mod tests {
                 detail: InstallerDetail::empty(),
                 focus: OutcomeFocus::Restart,
             },
-            GatePowerMenuState::Closed,
+            InstallerChrome::Card,
+            "",
             LanguageTag::EN,
             theme,
         ));
 
         assert_ne!(h_lang_en, h_lang_de);
+        assert_ne!(h_lang_en, h_status_focused);
+        assert_ne!(h_lang_en, h_power_modal);
         assert_ne!(h_review_fresh, h_review_update);
         assert_ne!(h_prog_25, h_prog_80);
         assert_ne!(h_done, h_preflight_err);
         assert_ne!(h_preflight_err, h_preflight_err_detail);
         assert_ne!(h_write_err_fresh, h_write_err_fresh_detail);
         assert_ne!(h_write_err_fresh, h_write_err_update);
+    }
+
+    #[test]
+    fn installer_paints_blue_footer_shortcuts_desktop_status_pill_and_centered_power_modal() {
+        let theme = DesktopTheme::for_mode(ThemeMode::Light);
+        let screen = Rect::new(0, 0, 640, 420);
+        let mut pixels = [0u32; 640 * 420];
+
+        // 1. Card footer paints accent-blue shortcut keys via shared ShortcutRow.
+        let card_scene = InstallerScene::for_language(
+            InstallerView::Language {
+                selected: LanguageTag::EN,
+                focus: LanguageFocus::English,
+            },
+            InstallerChrome::Card,
+            "14:32",
+            LanguageTag::EN,
+            theme,
+        );
+        {
+            let mut fb = SliceFramebuffer::new(&mut pixels, 640, 420).unwrap();
+            let _ = InstallerCompositor::new().render(&card_scene, &mut fb);
+            let card = InstallerGeometry::compute(screen).card();
+            let footer_band = Rect::new(
+                card.x().saturating_add(18),
+                card.bottom().saturating_sub(22),
+                card.width().saturating_sub(36),
+                16,
+            );
+            let has_blue_shortcut = (footer_band.y()..footer_band.bottom()).any(|y| {
+                (footer_band.x()..footer_band.right()).any(|x| fb.get_pixel(x, y) == theme.accent)
+            });
+            assert!(
+                has_blue_shortcut,
+                "Installer footer shortcuts must render in theme.accent blue"
+            );
+        }
+
+        // 2. Centered Power modal matches desktop PowerModalCard (accent border + destructive Shut Down row).
+        let power_scene = InstallerScene::for_language(
+            InstallerView::Language {
+                selected: LanguageTag::EN,
+                focus: LanguageFocus::English,
+            },
+            InstallerChrome::PowerModal(InstallerPowerAction::ShutDown),
+            "14:32",
+            LanguageTag::EN,
+            theme,
+        );
+        {
+            let mut fb = SliceFramebuffer::new(&mut pixels, 640, 420).unwrap();
+            let _ = InstallerCompositor::new().render(&power_scene, &mut fb);
+            let pill = InstallerPillGeometry::compute(screen, InstallerPillLayout::ClockAndActions)
+                .unwrap();
+            let modal = PowerModalGeometry::compute(screen, InstallerPowerAction::ALL.len());
+            let shutdown_row = modal.option_rect(1).expect("shutdown row");
+
+            assert_eq!(pill.bounds().x(), 0, "status pill must sit flush left");
+            assert_eq!(
+                fb.get_pixel(modal.bounds().x(), modal.bounds().y()),
+                theme.accent
+            );
+            assert_eq!(
+                fb.get_pixel(shutdown_row.x() + 2, shutdown_row.y() + 2),
+                theme.err
+            );
+        }
+
+        // 3. Busy Installing state renders a calm neutral card border (no interactive accent focus ring).
+        let busy_scene = InstallerScene::for_language(
+            InstallerView::Installing {
+                target: InstallerTarget::new(
+                    InstallerVersion::new(0, 1, 1),
+                    244_198,
+                    244_068,
+                    InstallerMode::FreshInstall,
+                ),
+                progress: InstallerProgress::new(InstallerPhase::WritingSystem, 40),
+            },
+            InstallerChrome::Card,
+            "14:32",
+            LanguageTag::EN,
+            theme,
+        );
+        {
+            let mut fb = SliceFramebuffer::new(&mut pixels, 640, 420).unwrap();
+            let _ = InstallerCompositor::new().render(&busy_scene, &mut fb);
+            let card = InstallerGeometry::compute(screen).card();
+            assert_ne!(
+                fb.get_pixel(card.x(), card.y()),
+                theme.accent,
+                "Installing card must not display an interactive focus ring"
+            );
+        }
     }
 }

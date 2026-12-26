@@ -23,6 +23,8 @@ compile_error!(
 
 mod ahci_hw;
 #[cfg(feature = "profile-desktop")]
+mod clock;
+#[cfg(feature = "profile-desktop")]
 mod desktop;
 #[cfg(feature = "profile-desktop")]
 mod display;

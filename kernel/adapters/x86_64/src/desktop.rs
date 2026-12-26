@@ -21,18 +21,14 @@ use badger_storage::{ChaCha20Poly1305, EncryptedRealmVault, ObjectStore, Persist
 use badger_store::{
     BlockDevice as StoreBlockDevice, FakeRamDisk, LogStore, SuperblockPair, LOG_START_BLOCK,
 };
-use badger_x86_64::{
-    AcpiBoardTopology, BootSessionMode, BoundedPortBus, CmosRtc, GptTableCodec, UefiBoot,
-    UefiFramebuffer, RTC_INDEX_PORT, RTC_PORT_SPAN,
-};
+use badger_x86_64::{AcpiBoardTopology, BootSessionMode, GptTableCodec, UefiBoot, UefiFramebuffer};
 
 use crate::ahci_hw::{SataAhciProbe, X86SataPort};
+use crate::clock::LiveRtcClock;
 use crate::display::{FrameDemand, HardwareConsole, HardwareConsoleHost, OnceSlot};
 use crate::power::AcpiPowerMachine;
-use crate::{trap, HardwarePortBus};
+use crate::trap;
 
-/// APIC timer ticks between CMOS RTC status-bar polls (`100 Hz` -> once per second).
-const RTC_POLL_INTERVAL_TICKS: u64 = 100;
 /// Milliseconds per APIC timer tick (`100 Hz`).
 const MS_PER_APIC_TICK: u64 = 10;
 /// Deterministic initial seed for the local Trusted-Path [`badger_privacy::OperatorConsole`].
@@ -350,58 +346,6 @@ impl DesktopStorageArena {
 
 static X86_STORAGE_ARENA: OnceSlot<DesktopStorageArena> = OnceSlot::new(DesktopStorageArena::new());
 
-/// Cached CMOS RTC `HH:MM` wall-clock formatter refreshing from ports `0x70`/`0x71`.
-struct LiveRtcClock {
-    buf: [u8; 5],
-    last_poll_tick: u64,
-}
-
-impl LiveRtcClock {
-    const fn from_parts(buf: [u8; 5], last_poll_tick: u64) -> Self {
-        Self {
-            buf,
-            last_poll_tick,
-        }
-    }
-
-    fn live() -> Self {
-        let mut clock = Self::from_parts(*b"00:00", 0);
-        let _ = clock.refresh_now();
-        clock
-    }
-
-    fn refresh_now(&mut self) -> bool {
-        let mut rtc = CmosRtc::new(BoundedPortBus::new(
-            HardwarePortBus,
-            RTC_INDEX_PORT,
-            RTC_PORT_SPAN,
-        ));
-        let Ok(time) = rtc.read_time() else {
-            return false;
-        };
-        let mut next = [0u8; 5];
-        let _ = time.format_hh_mm(&mut next);
-        if next != self.buf {
-            self.buf = next;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn poll_if_due(&mut self, current_tick: u64) -> bool {
-        if current_tick.saturating_sub(self.last_poll_tick) < RTC_POLL_INTERVAL_TICKS {
-            return false;
-        }
-        self.last_poll_tick = current_tick;
-        self.refresh_now()
-    }
-
-    fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.buf).unwrap_or("00:00")
-    }
-}
-
 /// Interactive First-Boot Device Owner Setup runner over [`HardwareConsole`], looping until the
 /// operator either powers off or successfully formats Partition 4 & creates the owner account.
 struct FirstBootRunner<'c, 's, D, C> {
@@ -621,7 +565,9 @@ pub fn run_interactive_desktop(
             } => FirstBootRunner::new(&mut console, storage_label, power, resources).run(),
         };
 
-        InteractiveDesktop::new(console, gated, LiveRtcClock::live()).run()
+        let mut clock = LiveRtcClock::cmos(trap::timer_ticks());
+        let _ = clock.refresh_now();
+        InteractiveDesktop::new(console, gated, clock).run()
     });
     crate::CpuHalt::new().forever()
 }

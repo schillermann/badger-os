@@ -18,7 +18,7 @@ pub use gate::{
 };
 pub use installer::{
     InstallerCanvasLayer, InstallerCardLayer, InstallerCompositor, InstallerLayer,
-    InstallerPowerLayer,
+    InstallerPowerModalLayer, InstallerStatusPillLayer,
 };
 pub use overlay::{
     ErrorModalLayer, IntentOverlayLayer, PowerModalLayer, SearchBarLayer, ShortcutPopupLayer,
