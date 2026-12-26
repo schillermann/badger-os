@@ -64,7 +64,7 @@ For optional `x86_64` (UEFI `q35` + OVMF, or hybrid Legacy BIOS + UEFI Limine IS
 sudo apt install qemu-system-x86 ovmf xorriso build-essential git qemu-system-misc
 ```
 
-*(Notes: `xorriso` packages the hybrid BIOS+UEFI ISO for `cargo xtask eeepc-usb-image`; `git` and `build-essential` are used automatically to fetch and build the `limine` CLI into `target/limine` unless `LIMINE_DIR` or `/usr/share/limine` is already present.)*
+*(Notes: `xorriso` packages the hybrid BIOS+UEFI ISO for `cargo xtask usb-image`; `git` and `build-essential` are used automatically to fetch and build the `limine` CLI into `target/limine` unless `LIMINE_DIR` or `/usr/share/limine` is already present.)*
 
 ### 2. Rust Toolchain Setup
 
@@ -125,11 +125,11 @@ cargo xtask smoke-x86_64
 # Export a VirtualBox VDI 1.1 UEFI disk image (`badger-uefi-esp.vdi`)
 cargo xtask vbox-image
 
-# Build hybrid Legacy BIOS + UEFI Limine ISO (`target/badger-eeepc-1015px.iso`, 1024x600x32)
+# Build hybrid Legacy BIOS + UEFI Limine ISO (`target/badger-x86_64.iso`, native GOP/EDID resolution)
 # (requires `x86_64-unknown-none` + `xorriso`, plus `git` & `build-essential` or `LIMINE_DIR`)
-cargo xtask eeepc-usb-image --release
+cargo xtask usb-image --release
 
-# Build hybrid Limine ISO and boot QEMU q35 in Legacy-BIOS mode (no OVMF, 1015PX profile)
+# Build hybrid Limine ISO and boot QEMU q35 in Legacy-BIOS mode (no OVMF)
 cargo xtask run-limine-x86_64
 
 # Run automated Legacy-BIOS QEMU q35 serial smoke probe for the Limine ISO
@@ -169,7 +169,7 @@ qemu-system-aarch64 \
 
 ### D. Bootable USB Stick on Real `x86_64` Hardware (Legacy BIOS + UEFI)
 
-Badger OS can build a hybrid Legacy BIOS + UEFI Limine ISO (`target/badger-eeepc-1015px.iso`) to boot directly on bare-metal 64-bit `x86_64` PCs such as the **Asus Eee PC 1015PX**—without Linux.
+Badger OS can build a universal hybrid Legacy BIOS + UEFI Limine ISO (`target/badger-x86_64.iso`) to boot directly on bare-metal 64-bit `x86_64` PCs—both Legacy BIOS systems (such as the **Asus Eee PC 1015PX**) and modern 64-bit UEFI machines (such as the **Microsoft Surface Pro 3**)—without Linux.
 
 1. **Install prerequisites** (if not already installed from [Setup & Prerequisites](#setup--prerequisites)):
 
@@ -179,10 +179,10 @@ Badger OS can build a hybrid Legacy BIOS + UEFI Limine ISO (`target/badger-eeepc
    rustup target add x86_64-unknown-none
    ```
 
-2. **Build the hybrid ISO image** (`1024×600×32`, `profile-desktop`):
+2. **Build the hybrid ISO image** (native display resolution, `profile-desktop`):
 
    ```bash
-   cargo xtask eeepc-usb-image --release
+   cargo xtask usb-image --release
    ```
 
    *(Optional: verify the ISO in Legacy-BIOS QEMU before flashing with `cargo xtask run-limine-x86_64` or `cargo xtask smoke-limine-x86_64`.)*
@@ -198,24 +198,24 @@ Badger OS can build a hybrid Legacy BIOS + UEFI Limine ISO (`target/badger-eeepc
 
    # Replace /dev/sdX with the whole USB device (e.g. /dev/sdb — NOT /dev/sdb1).
    # WARNING: This permanently overwrites all data on /dev/sdX.
-   sudo dd if=target/badger-eeepc-1015px.iso of=/dev/sdX bs=4M status=progress oflag=sync
+   sudo dd if=target/badger-x86_64.iso of=/dev/sdX bs=4M status=progress oflag=sync
    sync
    ```
 
 4. **Boot from the USB stick:**
-   * Insert the stick into the target PC and open the firmware boot menu (on the **Asus Eee PC 1015PX**, press `ESC` immediately after power-on and select the USB stick).
+   * On UEFI systems with Secure Boot enabled (e.g., **Microsoft Surface Pro 3**), disable **Secure Boot** once in UEFI setup (`Volume Up + Power`), then boot from USB (`Volume Down + Power`). On Legacy BIOS systems (e.g., **Asus Eee PC 1015PX**), press `ESC` immediately after power-on and select the USB stick.
    * Limine automatically boots `Badger OS Live Demo (RAM - no install)` (`cmdline: badger.mode=live-demo`) after 2 seconds into 64-bit Long Mode.
 
 5. **What to expect in the live session:**
    * **Ephemeral Passwordless Live-Demo (`Demo`):** Boots directly onto the interactive desktop with zero fake user passwords. Choosing **Log Out** (`Alt+P`) locks the volatile RAM realm and displays the real `RealmGate` Lockscreen with a single-action **`RESUME LIVE-DEMO`** button (no password required), while `Alt+O` opens the Operator Console via Trusted-Path confirmation so you can create additional password-authenticated test users and switch realms in RAM without touching SATA.
    * **Interactive Desktop:** `badger-text` welcome note, `Alt+Space` Intent overlay (with inline calculator), `Alt+T` Split View, `badger-calc`, light/dark/high-contrast themes, `EN/DE` keyboard layout pill, and live CMOS RTC clock (`HH:MM`).
    * **Power Control (ACPI):** `Ctrl+Alt+P` (or Intent `poweroff` / `shutdown` / `herunterfahren`) powers off cleanly; `Ctrl+Alt+R` (or `reboot` / `restart` / `neustart`) reboots.
-   * **Current Hardware Scope:** The default Live-Demo entry runs purely in **volatile RAM**—the internal SATA/AHCI disk is never mounted or modified. Input uses **PS/2 (`i8042`)** keyboard and touchpad; USB-HID, networking, audio, and multicore SMP are not enabled on bare-metal `x86_64` yet.
+   * **Current Hardware Scope:** The default Live-Demo entry runs purely in **volatile RAM**—the internal SATA/AHCI disk is never mounted or modified. Input supports both **PS/2 (`i8042`)** keyboard/touchpad and **USB xHCI HID Boot Protocol** keyboards/mice; touchscreen, networking, audio, and multicore SMP are not enabled on bare-metal `x86_64` yet.
 
 6. **Permanent GPT A/B Installation & USB Updates (100% Native, Without Linux):**
-   * `cargo xtask eeepc-usb-image --release` embeds a SHA-256-verified update package (`/boot/badger-update.bin`) and adds a second Limine menu entry: **`Install / Update Badger OS (Internal SATA Disk)`**.
+   * `cargo xtask usb-image --release` embeds a SHA-256-verified update package (`/boot/badger-update.bin`) and adds a second Limine menu entry: **`Install / Update Badger OS (Internal SATA Disk)`**.
    * Limine loads `/boot/badger-update.bin` into RAM via `LIMINE_MODULE_REQUEST`, and Badger OS launches its graphical **System Installer** (`badger-desktop::InstallerWizard` + `badger-compositor::InstallerCompositor`) while logging English technical diagnostics to `COM1` serial:
-     * **Step 1 (Language & Keyboard):** Choose `English (US · QWERTY)` or `Deutsch (DE · QWERTZ)` via keyboard or touchpad; the active PS/2 keyboard layout synchronizes immediately.
+     * **Step 1 (Language & Keyboard):** Choose `English (US · QWERTY)` or `Deutsch (DE · QWERTZ)` via keyboard or pointer; the active keyboard layout synchronizes immediately.
      * **Step 2 (Review & Confirm):** Displays a clear localized summary for either a **First Install** (with explicit data-erasure warning for the 4-partition GPT A/B + `badger-store` layout) or a non-destructive **A/B Slot Update** (`A -> B` or `B -> A`, leaving the previous slot and Partition 4 `badger-store` untouched).
      * **Step 3 & 4 (Progress & Completion):** Renders a graphical progress bar during disk write and SHA-256 readback verification, then prompts to remove the USB stick and Restart or Shut Down via ACPI.
 

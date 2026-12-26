@@ -8,7 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::cargo::{
-    ArtifactProfile, DesktopDeviceProfile, DeviceProfile, HeadlessDeviceProfile, EEEPC_ISO_REL_PATH,
+    ArtifactProfile, DesktopDeviceProfile, DeviceProfile, HeadlessDeviceProfile, LimineIsoArtifact,
 };
 use crate::task::{AnnouncedTask, DynamicProcess, Task, TaskPipeline};
 
@@ -1131,7 +1131,7 @@ impl X86BootProfile for X86LimineDesktopProfile {
     }
 }
 
-/// Launches the hybrid BIOS+UEFI Limine ISO (`target/badger-eeepc-1015px.iso`) interactively
+/// Launches the hybrid BIOS+UEFI Limine ISO (`target/badger-x86_64.iso`) interactively
 /// inside Legacy-BIOS `qemu-system-x86_64` (`-M q35 -m 1G`, without OVMF).
 pub struct QemuLimineX86Machine<'a> {
     workspace: &'a Path,
@@ -1147,13 +1147,7 @@ impl<'a> QemuLimineX86Machine<'a> {
 
 impl Task for QemuLimineX86Machine<'_> {
     fn perform(&self) -> Result<(), String> {
-        let iso = self.workspace.join(EEEPC_ISO_REL_PATH);
-        if !iso.exists() {
-            return Err(format!(
-                "missing Limine ISO `{}` (run `cargo xtask eeepc-usb-image` first)",
-                iso.display()
-            ));
-        }
+        let iso = LimineIsoArtifact::new(self.workspace).require_existing()?;
         let args = QemuLimineX86Args::new(&iso).as_args();
         DynamicProcess::new(self.workspace, "qemu-system-x86_64", args).perform()
     }
@@ -1178,7 +1172,7 @@ impl<'a, D> QemuLimineX86BootProbe<'a, D> {
 }
 
 impl<'a> QemuLimineX86BootProbe<'a, X86LimineDesktopProfile> {
-    /// Secondary constructor probing the 1015PX Legacy-BIOS desktop profile.
+    /// Secondary constructor probing the Legacy-BIOS Limine desktop profile.
     #[must_use]
     pub const fn new(workspace: &'a Path) -> Self {
         Self::with_profile(workspace, X86LimineDesktopProfile::new())
@@ -1187,13 +1181,7 @@ impl<'a> QemuLimineX86BootProbe<'a, X86LimineDesktopProfile> {
 
 impl<D: X86BootProfile> Task for QemuLimineX86BootProbe<'_, D> {
     fn perform(&self) -> Result<(), String> {
-        let iso = self.workspace.join(EEEPC_ISO_REL_PATH);
-        if !iso.exists() {
-            return Err(format!(
-                "missing Limine ISO `{}` (run `cargo xtask eeepc-usb-image` first)",
-                iso.display()
-            ));
-        }
+        let iso = LimineIsoArtifact::new(self.workspace).require_existing()?;
         let args = QemuLimineX86Args::for_probe(&iso).as_args();
         let qemu = PipedQemuX86::spawn_args(self.workspace, args, self.boot_profile.label())?;
         qemu.await_ready(&self.boot_profile, Duration::from_secs(15))
@@ -1216,7 +1204,7 @@ impl<'a> QemuLimineX86SmokeTest<'a> {
     #[must_use]
     pub const fn new(workspace: &'a Path) -> Self {
         Self::from_inner(AnnouncedTask::new(
-            "Probing QEMU q35 Legacy-BIOS Limine boot (ACPI v2 + IOAPIC + 1024x600 desktop)",
+            "Probing QEMU q35 Legacy-BIOS Limine boot (ACPI v2 + IOAPIC + desktop)",
             QemuLimineX86BootProbe::new(workspace),
         ))
     }
@@ -1417,7 +1405,7 @@ mod tests {
 
     #[test]
     fn qemu_limine_args_boot_legacy_bios_q35_without_ovmf_or_vtd_and_transcript_matches() {
-        let iso = Path::new("/workspace/target/badger-eeepc-1015px.iso");
+        let iso = Path::new("/workspace/target/badger-x86_64.iso");
         let interactive: Vec<String> = QemuLimineX86Args::new(iso)
             .as_args()
             .into_iter()
@@ -1427,7 +1415,7 @@ mod tests {
         assert!(interactive.contains(&String::from("q35")));
         assert!(interactive.contains(&String::from("1G")));
         assert!(interactive.contains(&String::from("-cdrom")));
-        assert!(interactive.contains(&String::from("/workspace/target/badger-eeepc-1015px.iso")));
+        assert!(interactive.contains(&String::from("/workspace/target/badger-x86_64.iso")));
         assert!(!interactive.iter().any(|arg| arg.contains("pflash")));
         assert!(!interactive.iter().any(|arg| arg.contains("intel-iommu")));
         assert!(!interactive.contains(&String::from("-display")));

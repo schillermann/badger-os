@@ -12,8 +12,8 @@ use std::path::Path;
 use badger_store::{BlockDevice, BlockId, DeviceFault, BLOCK_SIZE};
 use badger_x86_64::{
     GptDiskLayout, GptTableCodec, OsVersion, UpdatePackage, UpdatePackageEncoder, FAT32_BOOT_SIG,
-    FAT32_MIN_CLUSTERS, MBR_BOOTCODE_BYTES, SECTOR_BYTES, SLOT_A_UUID_STR, SLOT_B_UUID_STR,
-    STANDARD_BIOS_BOOT_START_LBA, STANDARD_BOOT_SLOT_SECTORS,
+    FAT32_MIN_CLUSTERS, MBR_BOOTCODE_BYTES, SECTOR_BYTES, STANDARD_BIOS_BOOT_START_LBA,
+    STANDARD_BOOT_SLOT_SECTORS,
 };
 
 use crate::task::{DynamicProcess, Task};
@@ -27,31 +27,8 @@ const ATTR_ARCHIVE: u8 = 0x20;
 const ATTR_LFN: u8 = 0x0F;
 const COMPACT_MIN_CLUSTERS: usize = 64;
 
-/// Relative output path of the verified Badger OS USB update package (`badger-update.bin`).
-pub const EEEPC_UPDATE_PKG_REL_PATH: &str = "target/badger-eeepc-update.bin";
-
-/// Renders the installed GPT A/B `limine.conf` placed inside every boot slot image.
-///
-/// The default entry always boots the active GPT slot via `boot():/...`; the two fallback entries
-/// allow manual selection of Slot A or Slot B via their deterministic GPT partition UUIDs.
-#[must_use]
-pub fn render_installed_limine_conf() -> String {
-    format!(
-        "timeout: 2\n\n\
-         /Badger OS (Asus Eee PC 1015PX - x86_64)\n\
-             protocol: limine\n\
-             path: boot():/boot/badger-limine-x86_64.elf\n\
-             resolution: 1024x600x32\n\n\
-         /Badger OS (Fallback - Slot A)\n\
-             protocol: limine\n\
-             path: uuid({SLOT_A_UUID_STR}):/boot/badger-limine-x86_64.elf\n\
-             resolution: 1024x600x32\n\n\
-         /Badger OS (Fallback - Slot B)\n\
-             protocol: limine\n\
-             path: uuid({SLOT_B_UUID_STR}):/boot/badger-limine-x86_64.elf\n\
-             resolution: 1024x600x32\n"
-    )
-}
+/// Relative output path of the verified Badger OS `x86_64` USB update package.
+pub const X86_UPDATE_PKG_REL_PATH: &str = "target/badger-x86_64-update.bin";
 
 /// Pure-Rust FAT32 boot-slot partition image builder placing Limine BIOS + UEFI assets and the
 /// Badger OS higher-half ELF64 kernel into a spec-compliant FAT32 filesystem (1 sector/cluster,
@@ -314,7 +291,10 @@ impl<'a> LimineBiosStageExtractor<'a> {
         GptTableCodec::write_bios_install_template(&mut mem_disk, layout)
             .map_err(|err| format!("failed to build GPT bios-install template: {err}"))?;
 
-        let template_path = self.workspace.join("target").join("eeepc-gpt-template.img");
+        let template_path = self
+            .workspace
+            .join("target")
+            .join("x86_64-gpt-template.img");
         if let Some(parent) = template_path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|err| format!("failed to create template parent dir: {err}"))?;
@@ -374,22 +354,45 @@ pub fn parse_patched_limine_gpt(patched: &[u8]) -> Result<ExtractedLimineStages,
     })
 }
 
-/// Assembles and self-verifies a complete Badger OS USB update package (`badger-update.bin`).
-pub fn build_verified_update_package(
+/// Immutable self-verifying Badger OS USB update package (`badger-x86_64-update.bin`).
+pub struct VerifiedUpdatePackage<'a> {
     version: OsVersion,
-    stages: &ExtractedLimineStages,
-    slot_image: &[u8],
-) -> Result<Vec<u8>, String> {
-    let encoder =
-        UpdatePackageEncoder::new(version, stages.mbr_bootcode(), stages.stage2(), slot_image);
-    let mut bytes = vec![0u8; encoder.encoded_bytes()];
-    encoder
-        .encode_into(&mut bytes)
-        .map_err(|err| format!("failed to encode update package: {err}"))?;
-    // Self-verify round-trip before writing onto USB media.
-    UpdatePackage::parse_and_verify(&bytes)
-        .map_err(|err| format!("self-verification of update package failed: {err}"))?;
-    Ok(bytes)
+    stages: &'a ExtractedLimineStages,
+    slot_image: &'a [u8],
+}
+
+impl<'a> VerifiedUpdatePackage<'a> {
+    /// Primary code-free constructor.
+    #[must_use]
+    pub const fn new(
+        version: OsVersion,
+        stages: &'a ExtractedLimineStages,
+        slot_image: &'a [u8],
+    ) -> Self {
+        Self {
+            version,
+            stages,
+            slot_image,
+        }
+    }
+
+    /// Encodes and round-trip verifies the complete SHA-256-checked update package.
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
+        let encoder = UpdatePackageEncoder::new(
+            self.version,
+            self.stages.mbr_bootcode(),
+            self.stages.stage2(),
+            self.slot_image,
+        );
+        let mut bytes = vec![0u8; encoder.encoded_bytes()];
+        encoder
+            .encode_into(&mut bytes)
+            .map_err(|err| format!("failed to encode update package: {err}"))?;
+        // Self-verify round-trip before writing onto USB media.
+        UpdatePackage::parse_and_verify(&bytes)
+            .map_err(|err| format!("self-verification of update package failed: {err}"))?;
+        Ok(bytes)
+    }
 }
 
 /// In-memory `Vec<u8>` [`BlockDevice`] used on the host by `xtask` to build GPT templates.
@@ -568,13 +571,14 @@ impl<'a> DirSectorWriter<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cargo::LimineConfig;
     use badger_x86_64::{BootSlot, DiskUpdater, NullUpdateProgress, UpdateMode};
 
     #[test]
     fn fat32_boot_slot_builder_encodes_vfat_lfn_limine_and_uefi_assets() {
         let kernel = vec![0x7Fu8; 2048];
         let bios_sys = vec![0xB1u8; 1024];
-        let conf = render_installed_limine_conf();
+        let conf = LimineConfig::x86_64_installed().render();
         let uefi = vec![0x4Du8; 512];
 
         let img = Fat32BootSlotBuilder::compact(&kernel, &bios_sys, conf.as_bytes(), Some(&uefi))
@@ -594,22 +598,6 @@ mod tests {
     }
 
     #[test]
-    fn installed_limine_conf_contains_active_boot_and_slot_a_b_uuid_fallbacks() {
-        let conf = render_installed_limine_conf();
-        assert!(conf.contains("path: boot():/boot/badger-limine-x86_64.elf"));
-        assert!(conf.contains(&format!(
-            "uuid({SLOT_A_UUID_STR}):/boot/badger-limine-x86_64.elf"
-        )));
-        assert!(conf.contains(&format!(
-            "uuid({SLOT_B_UUID_STR}):/boot/badger-limine-x86_64.elf"
-        )));
-        assert!(
-            !conf.contains("live-demo"),
-            "installed GPT boot slots must boot in persistent mode, never live-demo"
-        );
-    }
-
-    #[test]
     fn real_limine_cli_patches_gpt_bios_boot_template_when_cached() {
         let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let limine_cli = workspace.join("target").join("limine").join("limine");
@@ -624,12 +612,13 @@ mod tests {
 
         let kernel = vec![0x7Fu8; 2048];
         let bios_sys = vec![0xB1u8; 1024];
-        let conf = render_installed_limine_conf();
+        let conf = LimineConfig::x86_64_installed().render();
         let slot = Fat32BootSlotBuilder::compact(&kernel, &bios_sys, conf.as_bytes(), None)
             .build()
             .unwrap();
-        let pkg_bytes =
-            build_verified_update_package(OsVersion::new(0, 1, 0), &stages, &slot).unwrap();
+        let pkg_bytes = VerifiedUpdatePackage::new(OsVersion::new(0, 1, 0), &stages, &slot)
+            .encode()
+            .unwrap();
         let pkg = UpdatePackage::parse_and_verify(&pkg_bytes).unwrap();
 
         // Install onto an in-memory disk and verify A -> B update works cleanly!

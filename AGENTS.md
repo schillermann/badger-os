@@ -85,4 +85,4 @@ Jump straight to the owning module before scanning the workspace:
 
 - **Fast all-in-one host check (recommended during iteration):** `cargo xtask verify-host` *(runs `cargo fmt --check`, `cargo xtask policy`, host `cargo test`, and host + `adapter-x86_64` `cargo clippy -D warnings`)*
 - **Full cross-target lint (when bare-metal targets are installed):** `cargo xtask lint`
-- **Limine x86_64 ELF64 / USB ISO build:** `cargo xtask build-limine-x86_64 --release` / `cargo xtask eeepc-usb-image --release`
+- **Limine x86_64 ELF64 / USB ISO build:** `cargo xtask build-limine-x86_64 --release` / `cargo xtask usb-image --release`

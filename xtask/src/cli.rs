@@ -4,10 +4,10 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use crate::cargo::{
-    ArtifactProfile, DebugProfile, EeepcUsbImageTask, HostSuite, HostVerifyGate, KernelCompilation,
-    LinuxDesktop, LinuxShell, LinuxSimulation, QualityGate, ReleaseProfile, RiscvKernelCompilation,
+    ArtifactProfile, DebugProfile, HostSuite, HostVerifyGate, KernelCompilation, LinuxDesktop,
+    LinuxShell, LinuxSimulation, QualityGate, ReleaseProfile, RiscvKernelCompilation,
     UefiEspImageTask, VirtualBoxImageTask, WatchedBuild, WatchedLimineBuild, WatchedRiscvBuild,
-    WatchedUefiStubBuild, WatchedUserX86Build, WatchedX86Build, WorkspaceCheck,
+    WatchedUefiStubBuild, WatchedUserX86Build, WatchedX86Build, WorkspaceCheck, X86UsbImageTask,
 };
 use crate::policy::WorkspacePolicyAudit;
 use crate::qemu::{
@@ -33,7 +33,7 @@ SUBCOMMANDS:
     build-limine-x86_64 Compile `boot-limine-x86_64` [profile-desktop] higher-half ELF64 (`x86_64-unknown-none`)
     build-limine-x86_64-headless Compile `boot-limine-x86_64` [profile-headless] higher-half ELF64 (`x86_64-unknown-none`)
     build-user-x86_64 Compile & W^X-verify Ring-3 `x86_64` ELF64 apps (`ipc-client`, `ipc-server`, `calc`, `text`, `ps2`)
-    eeepc-usb-image Build hybrid Legacy BIOS + UEFI Limine ISO (`target/badger-eeepc-1015px.iso`, `1024x600x32`)
+    usb-image     Build hybrid Legacy BIOS + UEFI Limine ISO (`target/badger-x86_64.iso`)
     esp-image     Generate a verified UEFI FAT32 ESP disk image (`badger-uefi-esp.img`) for VirtualBox/QEMU x86_64
     vbox-image    Export a verified VirtualBox VDI 1.1 UEFI disk image (`badger-uefi-esp.vdi`)
     run           Build `adapter-aarch64` [profile-headless] and boot interactive UART shell in QEMU
@@ -42,7 +42,7 @@ SUBCOMMANDS:
     run-x86_64    Build `adapter-x86_64` [profile-desktop], generate ESP image & boot QEMU `q35` + OVMF graphical GOP
     run-x86_64-headless Build `adapter-x86_64` [profile-headless], generate ESP image & boot QEMU `q35` + OVMF serial-only
     smoke-x86_64  Build UEFI ESP image and run automated QEMU `q35` + OVMF serial smoke probe (ACPI + VT-d + GOP)
-    run-limine-x86_64 Build hybrid Limine ISO and boot QEMU `q35` in Legacy-BIOS mode (no OVMF, 1015PX profile)
+    run-limine-x86_64 Build hybrid Limine ISO and boot QEMU `q35` in Legacy-BIOS mode (no OVMF)
     smoke-limine-x86_64 Build hybrid Limine ISO and run automated Legacy-BIOS QEMU `q35` serial smoke probe
     sim           Run `badger-core` natively on Linux via `adapter-linux-sim`
     shell         Launch the interactive Badger OS shell natively on Linux via `adapter-linux-sim`
@@ -177,11 +177,11 @@ impl<'a> CliTask<'a> {
                 WatchedLimineBuild::headless(self.workspace, profile).perform()
             }
             "build-user-x86_64" => WatchedUserX86Build::new(self.workspace, profile).perform(),
-            "eeepc-usb-image" => TimedTask::new(
-                "Asus Eee PC 1015PX hybrid Limine ISO",
+            "usb-image" => TimedTask::new(
+                "x86_64 hybrid Limine USB ISO",
                 AnnouncedTask::new(
-                    "Building hybrid Legacy BIOS + UEFI Limine ISO (`target/badger-eeepc-1015px.iso`)",
-                    EeepcUsbImageTask::new(self.workspace, profile),
+                    "Building hybrid Legacy BIOS + UEFI Limine ISO (`target/badger-x86_64.iso`)",
+                    X86UsbImageTask::new(self.workspace, profile),
                 ),
             )
             .perform(),
@@ -225,15 +225,15 @@ impl<'a> CliTask<'a> {
             )
             .perform(),
             "run-limine-x86_64" => Sequence::new(
-                EeepcUsbImageTask::new(self.workspace, profile),
+                X86UsbImageTask::new(self.workspace, profile),
                 AnnouncedTask::new(
-                    "Booting Badger OS Limine ISO in Legacy-BIOS QEMU q35 (Asus Eee PC 1015PX profile)",
+                    "Booting Badger OS Limine ISO in Legacy-BIOS QEMU q35",
                     QemuLimineX86Machine::new(self.workspace),
                 ),
             )
             .perform(),
             "smoke-limine-x86_64" => Sequence::new(
-                EeepcUsbImageTask::new(self.workspace, profile),
+                X86UsbImageTask::new(self.workspace, profile),
                 QemuLimineX86SmokeTest::new(self.workspace),
             )
             .perform(),
@@ -403,7 +403,7 @@ mod tests {
         assert!(text.contains("smoke-x86_64"));
         assert!(text.contains("build-limine-x86_64"));
         assert!(text.contains("build-user-x86_64"));
-        assert!(text.contains("eeepc-usb-image"));
+        assert!(text.contains("usb-image"));
         assert!(text.contains("run-limine-x86_64"));
         assert!(text.contains("smoke-limine-x86_64"));
         assert!(text.contains("verify-host"));

@@ -5,11 +5,11 @@ use std::path::{Path, PathBuf};
 use badger_core::{ElfImage, ElfMachine};
 use badger_x86_64::{
     BootableUefiDisk, EspImageFault, EspImageSource, LIVE_DEMO_CMDLINE_ARG, SECTOR_BYTES,
+    SLOT_A_UUID_STR, SLOT_B_UUID_STR,
 };
 
 use crate::boot_slot::{
-    build_verified_update_package, render_installed_limine_conf, Fat32BootSlotBuilder,
-    LimineBiosStageExtractor, EEEPC_UPDATE_PKG_REL_PATH,
+    Fat32BootSlotBuilder, LimineBiosStageExtractor, VerifiedUpdatePackage, X86_UPDATE_PKG_REL_PATH,
 };
 use crate::policy::WorkspacePolicyAudit;
 use crate::task::{AnnouncedTask, DynamicProcess, StaticProcess, Task, TaskPipeline, TimedTask};
@@ -1584,8 +1584,47 @@ impl<P: ArtifactProfile> Task for LinuxShell<'_, P> {
     }
 }
 
-/// Relative path of the hybrid BIOS+UEFI Limine USB/CD ISO image produced for the Asus Eee PC 1015PX.
-pub const EEEPC_ISO_REL_PATH: &str = "target/badger-eeepc-1015px.iso";
+/// Relative path of the hybrid BIOS+UEFI Limine USB/CD ISO image produced for `x86_64` PCs.
+pub const X86_USB_ISO_REL_PATH: &str = "target/badger-x86_64.iso";
+
+/// Immutable workspace handle for the hybrid BIOS+UEFI Limine USB ISO artifact
+/// (`target/badger-x86_64.iso`), centralizing path resolution and existence validation.
+#[derive(Clone, Copy, Debug)]
+pub struct LimineIsoArtifact<'a> {
+    workspace: &'a Path,
+}
+
+impl<'a> LimineIsoArtifact<'a> {
+    /// Primary code-free constructor.
+    #[must_use]
+    pub const fn new(workspace: &'a Path) -> Self {
+        Self { workspace }
+    }
+
+    /// Relative path inside the workspace (`target/badger-x86_64.iso`).
+    #[must_use]
+    pub const fn relative_path(&self) -> &'static str {
+        X86_USB_ISO_REL_PATH
+    }
+
+    /// Full filesystem path to the hybrid Limine ISO artifact.
+    #[must_use]
+    pub fn path(&self) -> PathBuf {
+        self.workspace.join(X86_USB_ISO_REL_PATH)
+    }
+
+    /// Returns the ISO path or a clear actionable error when the ISO has not been built yet.
+    pub fn require_existing(&self) -> Result<PathBuf, String> {
+        let iso = self.path();
+        if !iso.exists() {
+            return Err(format!(
+                "missing Limine ISO `{}` (run `cargo xtask usb-image` first)",
+                iso.display()
+            ));
+        }
+        Ok(iso)
+    }
+}
 
 /// Compiles `boot-limine-x86_64` for `x86_64-unknown-none` in the canonical `-2 GiB` higher half
 /// (`-C code-model=kernel`) under an ADR-005 [`DeviceProfile`].
@@ -1685,14 +1724,97 @@ impl<P: ArtifactProfile, D: DeviceProfile> Task for WatchedLimineBuild<'_, P, D>
     }
 }
 
+/// Immutable Limine volume-qualified file path (`boot():/...` or `uuid(<UUID>):/...`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiminePath<'a> {
+    /// Path relative to the active boot volume (`boot():<path>`).
+    Boot(&'a str),
+    /// Path relative to a specific GPT partition UUID (`uuid(<uuid>):<path>`).
+    Uuid { uuid: &'a str, path: &'a str },
+}
+
+impl LiminePath<'_> {
+    fn render_into(&self, out: &mut String) {
+        match *self {
+            Self::Boot(path) => {
+                out.push_str("boot():");
+                out.push_str(path);
+            }
+            Self::Uuid { uuid, path } => {
+                out.push_str("uuid(");
+                out.push_str(uuid);
+                out.push_str("):");
+                out.push_str(path);
+            }
+        }
+    }
+}
+
+/// Immutable Limine framebuffer resolution directive (`Native` lets firmware GOP/EDID choose).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LimineResolution<'a> {
+    /// Omit `resolution:` so Limine selects the display's native GOP or EDID mode.
+    Native,
+    /// Request an explicit `<width>x<height>x<bpp>` mode (e.g. `1024x600x32`).
+    Fixed(&'a str),
+}
+
+impl LimineResolution<'_> {
+    fn render_into(&self, out: &mut String) {
+        if let Self::Fixed(spec) = *self {
+            out.push_str("    resolution: ");
+            out.push_str(spec);
+            out.push('\n');
+        }
+    }
+}
+
+/// Immutable Limine kernel command-line directive (avoids `Option`/NULL in [`LimineEntry`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LimineCmdline<'a> {
+    /// Omit `cmdline:` (default persistent boot).
+    Inherited,
+    /// Pass an explicit kernel command-line string (e.g. `badger.mode=live-demo`).
+    Explicit(&'a str),
+}
+
+impl LimineCmdline<'_> {
+    fn render_into(&self, out: &mut String) {
+        if let Self::Explicit(cmdline) = *self {
+            out.push_str("    cmdline: ");
+            out.push_str(cmdline);
+            out.push('\n');
+        }
+    }
+}
+
+/// Immutable Limine auxiliary boot module directive (avoids `Option`/NULL in [`LimineEntry`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LimineModule<'a> {
+    /// No auxiliary module loaded alongside the kernel.
+    Absent,
+    /// Load a Limine module (e.g. verified installer update package) from `path`.
+    Loaded(LiminePath<'a>),
+}
+
+impl LimineModule<'_> {
+    fn render_into(&self, out: &mut String) {
+        if let Self::Loaded(module_path) = *self {
+            out.push_str("    module_path: ");
+            module_path.render_into(out);
+            out.push('\n');
+        }
+    }
+}
+
 /// Immutable single boot menu entry inside a Limine v8/v9/v10 `limine.conf` (5 cohesive fields).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LimineEntry<'a> {
     title: &'a str,
-    kernel_path: &'a str,
-    cmdline: Option<&'a str>,
-    module_path: Option<&'a str>,
-    resolution: &'a str,
+    kernel_path: LiminePath<'a>,
+    cmdline: LimineCmdline<'a>,
+    module: LimineModule<'a>,
+    resolution: LimineResolution<'a>,
 }
 
 impl<'a> LimineEntry<'a> {
@@ -1700,92 +1822,159 @@ impl<'a> LimineEntry<'a> {
     #[must_use]
     pub const fn new(
         title: &'a str,
-        kernel_path: &'a str,
-        cmdline: Option<&'a str>,
-        module_path: Option<&'a str>,
-        resolution: &'a str,
+        kernel_path: LiminePath<'a>,
+        cmdline: LimineCmdline<'a>,
+        module: LimineModule<'a>,
+        resolution: LimineResolution<'a>,
     ) -> Self {
         Self {
             title,
             kernel_path,
             cmdline,
-            module_path,
+            module,
             resolution,
         }
     }
 
+    /// Secondary constructor for a standard persistent boot-slot entry using native resolution.
+    #[must_use]
+    pub const fn boot_slot(title: &'a str, kernel_path: LiminePath<'a>) -> Self {
+        Self::new(
+            title,
+            kernel_path,
+            LimineCmdline::Inherited,
+            LimineModule::Absent,
+            LimineResolution::Native,
+        )
+    }
+
+    /// Secondary constructor for a Live-Demo boot entry passing an explicit kernel command line.
+    #[must_use]
+    pub const fn live_demo(title: &'a str, kernel_path: LiminePath<'a>, cmdline: &'a str) -> Self {
+        Self::new(
+            title,
+            kernel_path,
+            LimineCmdline::Explicit(cmdline),
+            LimineModule::Absent,
+            LimineResolution::Native,
+        )
+    }
+
+    /// Secondary constructor for an installer/updater boot entry loading an auxiliary module.
+    #[must_use]
+    pub const fn installer(
+        title: &'a str,
+        kernel_path: LiminePath<'a>,
+        module_path: LiminePath<'a>,
+    ) -> Self {
+        Self::new(
+            title,
+            kernel_path,
+            LimineCmdline::Inherited,
+            LimineModule::Loaded(module_path),
+            LimineResolution::Native,
+        )
+    }
+
+    /// Returns a copy of this entry with an explicit framebuffer resolution directive.
+    #[must_use]
+    pub const fn with_resolution(self, resolution: LimineResolution<'a>) -> Self {
+        Self::new(
+            self.title,
+            self.kernel_path,
+            self.cmdline,
+            self.module,
+            resolution,
+        )
+    }
+
     fn render_into(&self, out: &mut String) {
-        out.push_str(&format!(
-            "\n/{}\n    protocol: limine\n    path: {}\n",
-            self.title, self.kernel_path
-        ));
-        if let Some(cmdline) = self.cmdline {
-            out.push_str(&format!("    cmdline: {cmdline}\n"));
-        }
-        if let Some(module_path) = self.module_path {
-            out.push_str(&format!("    module_path: {module_path}\n"));
-        }
-        out.push_str(&format!("    resolution: {}\n", self.resolution));
+        out.push_str("\n/");
+        out.push_str(self.title);
+        out.push_str("\n    protocol: limine\n    path: ");
+        self.kernel_path.render_into(out);
+        out.push('\n');
+        self.cmdline.render_into(out);
+        self.module.render_into(out);
+        self.resolution.render_into(out);
     }
 }
 
-/// Immutable `limine.conf` descriptor for hybrid BIOS+UEFI Badger OS boot images (3 cohesive fields).
+/// Immutable `limine.conf` descriptor for hybrid BIOS+UEFI Badger OS boot images.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LimineConfig<'a> {
     timeout_secs: u32,
-    primary: LimineEntry<'a>,
-    secondary: Option<LimineEntry<'a>>,
+    entries: &'a [LimineEntry<'a>],
 }
 
 impl<'a> LimineConfig<'a> {
     /// Primary code-free constructor.
     #[must_use]
-    pub const fn new(
-        timeout_secs: u32,
-        primary: LimineEntry<'a>,
-        secondary: Option<LimineEntry<'a>>,
-    ) -> Self {
+    pub const fn new(timeout_secs: u32, entries: &'a [LimineEntry<'a>]) -> Self {
         Self {
             timeout_secs,
-            primary,
-            secondary,
+            entries,
         }
-    }
-
-    /// Secondary constructor targeting the Asus Eee PC 1015PX (`1024x600x32`) with both a
-    /// volatile RAM Live-Demo entry (default) and a native GPT A/B SATA install/update entry.
-    #[must_use]
-    pub const fn eeepc_1015px() -> Self {
-        const KERNEL: &str = "boot():/boot/badger-limine-x86_64.elf";
-        const RES: &str = "1024x600x32";
-        Self::new(
-            2,
-            LimineEntry::new(
-                "Badger OS Live Demo (RAM - no install)",
-                KERNEL,
-                Some(LIVE_DEMO_CMDLINE_ARG),
-                None,
-                RES,
-            ),
-            Some(LimineEntry::new(
-                "Install / Update Badger OS (Internal SATA Disk)",
-                KERNEL,
-                None,
-                Some("boot():/boot/badger-update.bin"),
-                RES,
-            )),
-        )
     }
 
     /// Renders a Limine v8/v9/v10-compatible `limine.conf` text body.
     #[must_use]
     pub fn render(&self) -> String {
         let mut text = format!("timeout: {}\n", self.timeout_secs);
-        self.primary.render_into(&mut text);
-        if let Some(secondary) = &self.secondary {
-            secondary.render_into(&mut text);
+        for entry in self.entries {
+            entry.render_into(&mut text);
         }
         text
+    }
+}
+
+impl LimineConfig<'static> {
+    const KERNEL_PATH: &'static str = "/boot/badger-limine-x86_64.elf";
+    const UPDATE_MODULE_PATH: &'static str = "/boot/badger-update.bin";
+
+    const USB_ENTRIES: &'static [LimineEntry<'static>] = &[
+        LimineEntry::live_demo(
+            "Badger OS Live Demo (RAM - no install)",
+            LiminePath::Boot(Self::KERNEL_PATH),
+            LIVE_DEMO_CMDLINE_ARG,
+        ),
+        LimineEntry::installer(
+            "Install / Update Badger OS (Internal SATA Disk)",
+            LiminePath::Boot(Self::KERNEL_PATH),
+            LiminePath::Boot(Self::UPDATE_MODULE_PATH),
+        ),
+    ];
+
+    const INSTALLED_ENTRIES: &'static [LimineEntry<'static>] = &[
+        LimineEntry::boot_slot("Badger OS (x86_64)", LiminePath::Boot(Self::KERNEL_PATH)),
+        LimineEntry::boot_slot(
+            "Badger OS (Fallback - Slot A)",
+            LiminePath::Uuid {
+                uuid: SLOT_A_UUID_STR,
+                path: Self::KERNEL_PATH,
+            },
+        ),
+        LimineEntry::boot_slot(
+            "Badger OS (Fallback - Slot B)",
+            LiminePath::Uuid {
+                uuid: SLOT_B_UUID_STR,
+                path: Self::KERNEL_PATH,
+            },
+        ),
+    ];
+
+    /// Secondary constructor for the universal hybrid BIOS+UEFI `x86_64` USB stick (volatile RAM
+    /// Live-Demo default + native GPT A/B SATA install/update entry, native display resolution).
+    #[must_use]
+    pub const fn x86_64_usb() -> Self {
+        Self::new(2, Self::USB_ENTRIES)
+    }
+
+    /// Secondary constructor for installed GPT A/B boot slots (active `boot():` slot default +
+    /// deterministic UUID fallbacks for Slot A and Slot B, native display resolution).
+    #[must_use]
+    pub const fn x86_64_installed() -> Self {
+        Self::new(2, Self::INSTALLED_ENTRIES)
     }
 }
 
@@ -1833,6 +2022,71 @@ impl<'a> XorrisoIsoArgs<'a> {
     }
 }
 
+/// Resolved Limine `v8.x-binary` bootloader directory encapsulating BIOS/UEFI assets and the CLI.
+struct LimineAssets {
+    root: PathBuf,
+}
+
+impl LimineAssets {
+    const BIOS_ASSETS: [&'static str; 3] = [
+        "limine-bios.sys",
+        "limine-bios-cd.bin",
+        "limine-uefi-cd.bin",
+    ];
+
+    const fn new(root: PathBuf) -> Self {
+        Self { root }
+    }
+
+    fn cli_path(&self) -> PathBuf {
+        let local = self.root.join("limine");
+        if local.exists() {
+            local
+        } else {
+            PathBuf::from("limine")
+        }
+    }
+
+    fn bios_sys_bytes(&self) -> Result<Vec<u8>, String> {
+        fs::read(self.root.join("limine-bios.sys"))
+            .map_err(|err| format!("failed to read limine-bios.sys: {err}"))
+    }
+
+    fn uefi_bootx64_bytes(&self) -> Result<Option<Vec<u8>>, String> {
+        let uefi_loader = self.root.join("BOOTX64.EFI");
+        if !uefi_loader.exists() {
+            return Ok(None);
+        }
+        fs::read(&uefi_loader)
+            .map(Some)
+            .map_err(|err| format!("failed to read Limine BOOTX64.EFI: {err}"))
+    }
+
+    fn stage_into(&self, limine_boot_dir: &Path, efi_boot_dir: &Path) -> Result<(), String> {
+        for asset in Self::BIOS_ASSETS {
+            let src = self.root.join(asset);
+            fs::copy(&src, limine_boot_dir.join(asset)).map_err(|err| {
+                format!("failed to stage Limine asset `{}`: {err}", src.display())
+            })?;
+        }
+        let uefi_loader = self.root.join("BOOTX64.EFI");
+        if uefi_loader.exists() {
+            fs::copy(&uefi_loader, efi_boot_dir.join("BOOTX64.EFI"))
+                .map_err(|err| format!("failed to stage Limine BOOTX64.EFI: {err}"))?;
+        }
+        Ok(())
+    }
+
+    fn install_bios_boot(&self, workspace: &Path, iso_path: &Path) -> Result<(), String> {
+        let cli_program = self.cli_path().to_string_lossy().into_owned();
+        let args = vec![
+            OsString::from("bios-install"),
+            iso_path.as_os_str().to_os_string(),
+        ];
+        DynamicProcess::new(workspace, &cli_program, args).perform()
+    }
+}
+
 /// Locates or bootstraps Limine `v8.x-binary` bootloader assets (`limine-bios.sys`,
 /// `limine-bios-cd.bin`, `limine-uefi-cd.bin`, `BOOTX64.EFI`, and the `limine` CLI).
 struct LimineAssetDir<'a> {
@@ -1847,11 +2101,11 @@ impl<'a> LimineAssetDir<'a> {
         Self { workspace }
     }
 
-    fn resolve(&self) -> Result<PathBuf, String> {
+    fn resolve(&self) -> Result<LimineAssets, String> {
         if let Ok(env_dir) = std::env::var("LIMINE_DIR") {
             let path = PathBuf::from(&env_dir);
             if path.join("limine-bios.sys").exists() {
-                return Ok(path);
+                return Ok(LimineAssets::new(path));
             }
             return Err(format!(
                 "LIMINE_DIR=`{env_dir}` is missing `limine-bios.sys`"
@@ -1859,7 +2113,7 @@ impl<'a> LimineAssetDir<'a> {
         }
         let system_dir = Path::new("/usr/share/limine");
         if system_dir.join("limine-bios.sys").exists() {
-            return Ok(system_dir.to_path_buf());
+            return Ok(LimineAssets::new(system_dir.to_path_buf()));
         }
         let cached = self.workspace.join("target").join("limine");
         if !cached.join("limine-bios.sys").exists() {
@@ -1893,34 +2147,121 @@ impl<'a> LimineAssetDir<'a> {
             )
             .perform()?;
         }
-        Ok(cached)
-    }
-
-    fn limine_cli(asset_dir: &Path) -> PathBuf {
-        let local = asset_dir.join("limine");
-        if local.exists() {
-            local
-        } else {
-            PathBuf::from("limine")
-        }
+        Ok(LimineAssets::new(cached))
     }
 }
 
-/// Builds a hybrid Legacy BIOS + UEFI bootable Limine ISO (`target/badger-eeepc-1015px.iso`)
-/// embedding `boot-limine-x86_64` (`profile-desktop`) and `limine.conf` (`1024x600x32`).
-pub struct EeepcUsbImageTask<'a, P> {
+/// Assembles, verifies, and persists the GPT A/B SATA update package (`badger-x86_64-update.bin`).
+struct X86UpdatePackageArtifact<'a> {
+    workspace: &'a Path,
+    assets: &'a LimineAssets,
+    kernel_bytes: &'a [u8],
+}
+
+impl<'a> X86UpdatePackageArtifact<'a> {
+    const fn new(workspace: &'a Path, assets: &'a LimineAssets, kernel_bytes: &'a [u8]) -> Self {
+        Self {
+            workspace,
+            assets,
+            kernel_bytes,
+        }
+    }
+
+    fn write_and_return_bytes(&self) -> Result<(PathBuf, Vec<u8>), String> {
+        let limine_cli = self.assets.cli_path();
+        let stages = LimineBiosStageExtractor::new(self.workspace, &limine_cli).extract()?;
+        let limine_sys_bytes = self.assets.bios_sys_bytes()?;
+        let uefi_bytes = self.assets.uefi_bootx64_bytes()?;
+        let installed_conf = LimineConfig::x86_64_installed().render();
+        let boot_slot_img = Fat32BootSlotBuilder::new(
+            self.kernel_bytes,
+            &limine_sys_bytes,
+            installed_conf.as_bytes(),
+            uefi_bytes.as_deref(),
+        )
+        .build()?;
+        let pkg_bytes = VerifiedUpdatePackage::new(
+            badger_x86_64::OsVersion::new(0, 1, 0),
+            &stages,
+            &boot_slot_img,
+        )
+        .encode()?;
+        let out_path = self.workspace.join(X86_UPDATE_PKG_REL_PATH);
+        fs::write(&out_path, &pkg_bytes)
+            .map_err(|err| format!("failed to write {}: {err}", out_path.display()))?;
+        Ok((out_path, pkg_bytes))
+    }
+}
+
+/// Prepares a clean Limine ISO staging tree (`target/x86_64-iso-root`) with kernel, config,
+/// BIOS/UEFI bootloader assets, and the verified update package.
+struct X86IsoStaging<'a> {
+    workspace: &'a Path,
+    assets: &'a LimineAssets,
+    kernel_bytes: &'a [u8],
+    update_pkg_bytes: &'a [u8],
+}
+
+impl<'a> X86IsoStaging<'a> {
+    const fn new(
+        workspace: &'a Path,
+        assets: &'a LimineAssets,
+        kernel_bytes: &'a [u8],
+        update_pkg_bytes: &'a [u8],
+    ) -> Self {
+        Self {
+            workspace,
+            assets,
+            kernel_bytes,
+            update_pkg_bytes,
+        }
+    }
+
+    fn populate(&self) -> Result<PathBuf, String> {
+        let root = self.workspace.join("target").join("x86_64-iso-root");
+        let boot_dir = root.join("boot");
+        let limine_boot_dir = boot_dir.join("limine");
+        let efi_boot_dir = root.join("EFI").join("BOOT");
+        if root.exists() {
+            fs::remove_dir_all(&root)
+                .map_err(|err| format!("failed to clean ISO staging directory: {err}"))?;
+        }
+        fs::create_dir_all(&limine_boot_dir)
+            .map_err(|err| format!("failed to create ISO boot/limine dir: {err}"))?;
+        fs::create_dir_all(&efi_boot_dir)
+            .map_err(|err| format!("failed to create ISO EFI/BOOT dir: {err}"))?;
+
+        fs::write(boot_dir.join("badger-limine-x86_64.elf"), self.kernel_bytes)
+            .map_err(|err| format!("failed to stage kernel ELF into ISO root: {err}"))?;
+        fs::write(boot_dir.join("badger-update.bin"), self.update_pkg_bytes)
+            .map_err(|err| format!("failed to stage boot/badger-update.bin into ISO: {err}"))?;
+
+        let conf = LimineConfig::x86_64_usb().render();
+        fs::write(limine_boot_dir.join("limine.conf"), &conf)
+            .map_err(|err| format!("failed to write boot/limine/limine.conf: {err}"))?;
+        fs::write(root.join("limine.conf"), &conf)
+            .map_err(|err| format!("failed to write root limine.conf: {err}"))?;
+
+        self.assets.stage_into(&limine_boot_dir, &efi_boot_dir)?;
+        Ok(root)
+    }
+}
+
+/// Builds a universal hybrid Legacy BIOS + UEFI bootable Limine ISO (`target/badger-x86_64.iso`)
+/// embedding `boot-limine-x86_64` (`profile-desktop`) and native-resolution `limine.conf`.
+pub struct X86UsbImageTask<'a, P> {
     workspace: &'a Path,
     profile: P,
 }
 
-impl<'a, P> EeepcUsbImageTask<'a, P> {
+impl<'a, P> X86UsbImageTask<'a, P> {
     /// Primary code-free constructor.
     pub const fn new(workspace: &'a Path, profile: P) -> Self {
         Self { workspace, profile }
     }
 }
 
-impl<P: ArtifactProfile + Copy> Task for EeepcUsbImageTask<'_, P> {
+impl<P: ArtifactProfile + Copy> Task for X86UsbImageTask<'_, P> {
     fn perform(&self) -> Result<(), String> {
         LimineKernelCompilation::new(self.workspace, self.profile).perform()?;
 
@@ -1929,86 +2270,23 @@ impl<P: ArtifactProfile + Copy> Task for EeepcUsbImageTask<'_, P> {
             "x86_64-unknown-none",
             "badger-limine-x86_64",
         );
-        if !kernel_elf.exists() {
-            return Err(format!(
-                "missing compiled Limine kernel ELF `{}`",
+        let kernel_bytes = fs::read(&kernel_elf).map_err(|err| {
+            format!(
+                "failed to read compiled Limine kernel ELF `{}`: {err}",
                 kernel_elf.display()
-            ));
-        }
-
-        let limine_dir = LimineAssetDir::new(self.workspace).resolve()?;
-        let iso_root = self.workspace.join("target").join("eeepc-iso-root");
-        let boot_dir = iso_root.join("boot");
-        let limine_boot_dir = boot_dir.join("limine");
-        let efi_boot_dir = iso_root.join("EFI").join("BOOT");
-        if iso_root.exists() {
-            fs::remove_dir_all(&iso_root)
-                .map_err(|err| format!("failed to clean ISO staging directory: {err}"))?;
-        }
-        fs::create_dir_all(&limine_boot_dir)
-            .map_err(|err| format!("failed to create ISO boot/limine dir: {err}"))?;
-        fs::create_dir_all(&efi_boot_dir)
-            .map_err(|err| format!("failed to create ISO EFI/BOOT dir: {err}"))?;
-
-        fs::copy(&kernel_elf, boot_dir.join("badger-limine-x86_64.elf"))
-            .map_err(|err| format!("failed to stage kernel ELF into ISO root: {err}"))?;
-
-        let conf = LimineConfig::eeepc_1015px().render();
-        fs::write(limine_boot_dir.join("limine.conf"), &conf)
-            .map_err(|err| format!("failed to write boot/limine/limine.conf: {err}"))?;
-        fs::write(iso_root.join("limine.conf"), &conf)
-            .map_err(|err| format!("failed to write root limine.conf: {err}"))?;
-
-        for asset in [
-            "limine-bios.sys",
-            "limine-bios-cd.bin",
-            "limine-uefi-cd.bin",
-        ] {
-            let src = limine_dir.join(asset);
-            fs::copy(&src, limine_boot_dir.join(asset)).map_err(|err| {
-                format!("failed to stage Limine asset `{}`: {err}", src.display())
-            })?;
-        }
-        let uefi_loader = limine_dir.join("BOOTX64.EFI");
-        let uefi_bytes = if uefi_loader.exists() {
-            fs::copy(&uefi_loader, efi_boot_dir.join("BOOTX64.EFI"))
-                .map_err(|err| format!("failed to stage Limine BOOTX64.EFI: {err}"))?;
-            Some(
-                fs::read(&uefi_loader)
-                    .map_err(|err| format!("failed to read Limine BOOTX64.EFI: {err}"))?,
             )
-        } else {
-            None
-        };
+        })?;
 
-        // Build self-verifying GPT A/B SATA update package (`badger-update.bin`) for the USB
-        // stick's native installer/updater entry.
-        let limine_cli = LimineAssetDir::limine_cli(&limine_dir);
-        let stages = LimineBiosStageExtractor::new(self.workspace, &limine_cli).extract()?;
-        let kernel_bytes = fs::read(&kernel_elf)
-            .map_err(|err| format!("failed to read compiled Limine kernel ELF: {err}"))?;
-        let limine_sys_bytes = fs::read(limine_dir.join("limine-bios.sys"))
-            .map_err(|err| format!("failed to read limine-bios.sys: {err}"))?;
-        let installed_conf = render_installed_limine_conf();
-        let boot_slot_img = Fat32BootSlotBuilder::new(
-            &kernel_bytes,
-            &limine_sys_bytes,
-            installed_conf.as_bytes(),
-            uefi_bytes.as_deref(),
-        )
-        .build()?;
-        let update_pkg_bytes = build_verified_update_package(
-            badger_x86_64::OsVersion::new(0, 1, 0),
-            &stages,
-            &boot_slot_img,
-        )?;
-        let update_pkg_out = self.workspace.join(EEEPC_UPDATE_PKG_REL_PATH);
-        fs::write(&update_pkg_out, &update_pkg_bytes)
-            .map_err(|err| format!("failed to write {}: {err}", update_pkg_out.display()))?;
-        fs::write(boot_dir.join("badger-update.bin"), &update_pkg_bytes)
-            .map_err(|err| format!("failed to stage boot/badger-update.bin into ISO: {err}"))?;
+        let assets = LimineAssetDir::new(self.workspace).resolve()?;
+        let (update_pkg_out, update_pkg_bytes) =
+            X86UpdatePackageArtifact::new(self.workspace, &assets, &kernel_bytes)
+                .write_and_return_bytes()?;
+        let iso_root =
+            X86IsoStaging::new(self.workspace, &assets, &kernel_bytes, &update_pkg_bytes)
+                .populate()?;
 
-        let output_iso = self.workspace.join(EEEPC_ISO_REL_PATH);
+        let iso = LimineIsoArtifact::new(self.workspace);
+        let output_iso = iso.path();
         let xorriso_args = XorrisoIsoArgs::new(&iso_root, &output_iso).as_args();
         DynamicProcess::with_missing_hint(
             self.workspace,
@@ -2018,12 +2296,7 @@ impl<P: ArtifactProfile + Copy> Task for EeepcUsbImageTask<'_, P> {
         )
         .perform()?;
 
-        let cli_program = limine_cli.to_string_lossy().into_owned();
-        let install_args = vec![
-            OsString::from("bios-install"),
-            output_iso.as_os_str().to_os_string(),
-        ];
-        DynamicProcess::new(self.workspace, &cli_program, install_args).perform()?;
+        assets.install_bios_boot(self.workspace, &output_iso)?;
 
         println!(
             "[xtask] wrote verified GPT A/B update package -> {} ({} KiB)",
@@ -2036,7 +2309,7 @@ impl<P: ArtifactProfile + Copy> Task for EeepcUsbImageTask<'_, P> {
         );
         println!(
             "[xtask] USB flash hint: sudo dd if={} of=/dev/sdX bs=4M status=progress oflag=sync",
-            EEEPC_ISO_REL_PATH
+            iso.relative_path()
         );
         Ok(())
     }
@@ -2273,23 +2546,53 @@ mod tests {
     }
 
     #[test]
-    fn limine_config_renders_eeepc_1015px_entry_with_1024x600_resolution() {
-        let conf = LimineConfig::eeepc_1015px().render();
-        assert!(conf.contains("timeout: 2"));
-        assert!(conf.contains("/Badger OS Live Demo (RAM - no install)"));
-        assert!(conf.contains("protocol: limine"));
-        assert!(conf.contains("path: boot():/boot/badger-limine-x86_64.elf"));
-        assert!(conf.contains("cmdline: badger.mode=live-demo"));
-        assert!(conf.contains("resolution: 1024x600x32"));
-        assert!(conf.contains("/Install / Update Badger OS (Internal SATA Disk)"));
-        assert!(conf.contains("module_path: boot():/boot/badger-update.bin"));
+    fn limine_config_renders_x86_64_usb_and_installed_entries_with_native_resolution() {
+        let usb = LimineConfig::x86_64_usb().render();
+        assert!(usb.contains("timeout: 2"));
+        assert!(usb.contains("/Badger OS Live Demo (RAM - no install)"));
+        assert!(usb.contains("protocol: limine"));
+        assert!(usb.contains("path: boot():/boot/badger-limine-x86_64.elf"));
+        assert!(usb.contains("cmdline: badger.mode=live-demo"));
+        assert!(usb.contains("/Install / Update Badger OS (Internal SATA Disk)"));
+        assert!(usb.contains("module_path: boot():/boot/badger-update.bin"));
+        assert!(
+            !usb.contains("resolution:"),
+            "universal x86_64 USB config must let Limine select native GOP/EDID resolution"
+        );
+
+        let installed = LimineConfig::x86_64_installed().render();
+        assert!(installed.contains("/Badger OS (x86_64)"));
+        assert!(installed.contains("path: boot():/boot/badger-limine-x86_64.elf"));
+        assert!(installed.contains(&format!(
+            "uuid({SLOT_A_UUID_STR}):/boot/badger-limine-x86_64.elf"
+        )));
+        assert!(installed.contains(&format!(
+            "uuid({SLOT_B_UUID_STR}):/boot/badger-limine-x86_64.elf"
+        )));
+        assert!(!installed.contains("live-demo"));
+        assert!(!installed.contains("resolution:"));
+        assert!(!installed.contains("1015PX"));
+
+        let fixed_entries = [LimineEntry::boot_slot(
+            "Fixed Mode",
+            LiminePath::Boot("/boot/badger-limine-x86_64.elf"),
+        )
+        .with_resolution(LimineResolution::Fixed("1024x600x32"))];
+        let fixed = LimineConfig::new(5, &fixed_entries).render();
+        assert!(fixed.contains("timeout: 5"));
+        assert!(fixed.contains("resolution: 1024x600x32"));
+
+        let missing = LimineIsoArtifact::new(Path::new("/nonexistent/badger-workspace"))
+            .require_existing()
+            .unwrap_err();
+        assert!(missing.contains("cargo xtask usb-image"));
     }
 
     #[test]
     fn xorriso_iso_args_configure_hybrid_bios_and_uefi_el_torito_boot() {
         let args: Vec<String> = XorrisoIsoArgs::new(
-            Path::new("/workspace/target/eeepc-iso-root"),
-            Path::new("/workspace/target/badger-eeepc-1015px.iso"),
+            Path::new("/workspace/target/x86_64-iso-root"),
+            Path::new("/workspace/target/badger-x86_64.iso"),
         )
         .as_args()
         .into_iter()
@@ -2299,6 +2602,6 @@ mod tests {
         assert!(args.contains(&String::from("boot/limine/limine-bios-cd.bin")));
         assert!(args.contains(&String::from("boot/limine/limine-uefi-cd.bin")));
         assert!(args.contains(&String::from("--protective-msdos-label")));
-        assert!(args.contains(&String::from("/workspace/target/badger-eeepc-1015px.iso")));
+        assert!(args.contains(&String::from("/workspace/target/badger-x86_64.iso")));
     }
 }
