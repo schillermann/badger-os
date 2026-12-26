@@ -1,22 +1,23 @@
-//! Shared bare-metal x86_64 display, PS/2 input, software cursor, and ACPI power primitives
-//! (`profile-desktop`) reused by both [`crate::desktop`] and the graphical [`crate::updater`].
+//! Shared bare-metal x86_64 display, unified PS/2 + USB xHCI-HID input, software cursor, and
+//! ACPI power primitives (`profile-desktop`) reused by both [`crate::desktop`] and [`crate::updater`].
 
 use core::arch::asm;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use badger_compositor::{Color, Framebuffer, Rect};
+use badger_compositor::{Color, Framebuffer, InputEvent, Rect};
 use badger_desktop::{KeyboardLayout, ScreenSize};
 use badger_ps2::{
     I8042Controller, Ps2Event, Ps2InputDevice, Ps2Layout, Ps2PacketByte, PS2_DATA_PORT,
     PS2_STATUS_CMD_PORT,
 };
 use badger_x86_64::{
-    BgrSwizzledFramebuffer, BoundedPortBus, DoubleBufferedFramebuffer, GopFramebuffer,
-    GopPixelFormat, UefiFramebuffer,
+    AcpiBoardTopology, BgrSwizzledFramebuffer, BoundedPortBus, DoubleBufferedFramebuffer,
+    GopFramebuffer, GopPixelFormat, UefiBoot, UefiFramebuffer,
 };
 
 use crate::power::IrqIdleSleep;
+use crate::xhci_hw::UsbXhciProbe;
 use crate::{trap, HardwarePortBus};
 
 /// One-shot `.bss` storage cell guaranteeing exclusive mutable ownership on bare metal (`G2`).
@@ -295,6 +296,24 @@ impl CursorOverlay {
     }
 }
 
+/// Hardware-agnostic semantic console input event produced by PS/2 or USB xHCI-HID devices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConsoleInputEvent {
+    /// Semantic keyboard stroke or primary pointer click.
+    Input(InputEvent),
+    /// Pointer cursor moved to `(x, y)` without emitting a click.
+    PointerMoved { x: u32, y: u32 },
+}
+
+/// Narrow 4-method dyn-compatible input contract decoupling [`HardwareConsole`] from concrete
+/// PS/2 and USB xHCI-HID driver stacks (`R14`, `R15`).
+pub(crate) trait ConsoleInput {
+    fn next_event(&mut self) -> Option<ConsoleInputEvent>;
+    fn cursor(&self) -> (u32, u32);
+    fn set_cursor(&mut self, x: u32, y: u32);
+    fn sync_layout(&mut self, layout: KeyboardLayout);
+}
+
 /// IRQ-buffered PS/2 input source draining ISR ring bytes before falling back to critical-section
 /// controller polling, and synchronizing hardware scancode layout with [`KeyboardLayout`].
 pub(crate) struct IrqPs2Input<D, C> {
@@ -305,9 +324,36 @@ impl<D, C> IrqPs2Input<D, C> {
     pub(crate) const fn new(device: Ps2InputDevice<D, C>) -> Self {
         Self { device }
     }
+}
 
-    const fn cursor(&self) -> (u32, u32) {
+impl<D: badger_x86_64::PortBus, C: badger_x86_64::PortBus> ConsoleInput for IrqPs2Input<D, C> {
+    fn next_event(&mut self) -> Option<ConsoleInputEvent> {
+        while let Some((is_aux, byte)) = trap::pop_ps2_irq_byte() {
+            let packet = if is_aux {
+                Ps2PacketByte::AuxMouse(byte)
+            } else {
+                Ps2PacketByte::Keyboard(byte)
+            };
+            if let Some(ev) = self.device.feed_packet(packet) {
+                return Some(match ev {
+                    Ps2Event::Input(input) => ConsoleInputEvent::Input(input),
+                    Ps2Event::PointerMoved { x, y } => ConsoleInputEvent::PointerMoved { x, y },
+                });
+            }
+        }
+        let _irq_guard = IrqGuard::enter();
+        self.device.poll_next().ok().flatten().map(|ev| match ev {
+            Ps2Event::Input(input) => ConsoleInputEvent::Input(input),
+            Ps2Event::PointerMoved { x, y } => ConsoleInputEvent::PointerMoved { x, y },
+        })
+    }
+
+    fn cursor(&self) -> (u32, u32) {
         self.device.cursor()
+    }
+
+    fn set_cursor(&mut self, x: u32, y: u32) {
+        self.device.set_cursor(x, y);
     }
 
     fn sync_layout(&mut self, layout: KeyboardLayout) {
@@ -321,40 +367,92 @@ impl<D, C> IrqPs2Input<D, C> {
     }
 }
 
-impl<D: badger_x86_64::PortBus, C: badger_x86_64::PortBus> IrqPs2Input<D, C> {
-    fn next_event(&mut self) -> Option<Ps2Event> {
-        while let Some((is_aux, byte)) = trap::pop_ps2_irq_byte() {
-            let packet = if is_aux {
-                Ps2PacketByte::AuxMouse(byte)
-            } else {
-                Ps2PacketByte::Keyboard(byte)
-            };
-            if let Some(ev) = self.device.feed_packet(packet) {
-                return Some(ev);
-            }
+/// Polymorphic composite [`ConsoleInput`] multiplexing optional PS/2 and USB xHCI-HID sources
+/// while keeping pointer coordinates synchronized across active sources (`R14`, `R15`).
+struct CombinedConsoleInput<'a> {
+    sources: [Option<&'a mut dyn ConsoleInput>; 2],
+    fallback_cursor: (u32, u32),
+}
+
+impl<'a> CombinedConsoleInput<'a> {
+    /// Code-free primary constructor.
+    const fn new(
+        sources: [Option<&'a mut dyn ConsoleInput>; 2],
+        fallback_cursor: (u32, u32),
+    ) -> Self {
+        Self {
+            sources,
+            fallback_cursor,
         }
-        let _irq_guard = IrqGuard::enter();
-        self.device.poll_next().ok().flatten()
     }
 }
 
-/// Cohesive 3-field hardware console bundling framebuffer scanout, IRQ-backed PS/2 input, and the
-/// saved-patch software cursor sprite (`R14`).
-pub(crate) struct HardwareConsole<'s, D, C> {
+impl ConsoleInput for CombinedConsoleInput<'_> {
+    fn next_event(&mut self) -> Option<ConsoleInputEvent> {
+        for idx in 0..self.sources.len() {
+            let event = match self.sources[idx].as_deref_mut() {
+                Some(src) => src.next_event().map(|ev| (ev, src.cursor())),
+                None => None,
+            };
+            if let Some((ev, pos)) = event {
+                self.fallback_cursor = pos;
+                for (other_idx, other) in self.sources.iter_mut().enumerate() {
+                    if other_idx != idx {
+                        if let Some(peer) = other.as_deref_mut() {
+                            peer.set_cursor(pos.0, pos.1);
+                        }
+                    }
+                }
+                return Some(ev);
+            }
+        }
+        None
+    }
+
+    fn cursor(&self) -> (u32, u32) {
+        for source in &self.sources {
+            if let Some(src) = source.as_deref() {
+                return src.cursor();
+            }
+        }
+        self.fallback_cursor
+    }
+
+    fn set_cursor(&mut self, x: u32, y: u32) {
+        self.fallback_cursor = (x, y);
+        for source in &mut self.sources {
+            if let Some(src) = source.as_deref_mut() {
+                src.set_cursor(x, y);
+            }
+        }
+    }
+
+    fn sync_layout(&mut self, layout: KeyboardLayout) {
+        for source in &mut self.sources {
+            if let Some(src) = source.as_deref_mut() {
+                src.sync_layout(layout);
+            }
+        }
+    }
+}
+
+/// Cohesive 3-field hardware console bundling framebuffer scanout, polymorphic input (`PS/2` +
+/// `USB xHCI-HID`), and the saved-patch software cursor sprite (`R14`, `R15` — zero generics).
+pub(crate) struct HardwareConsole<'s> {
     surface: &'s mut dyn PresentableSurface,
-    ps2: IrqPs2Input<D, C>,
+    input: &'s mut dyn ConsoleInput,
     cursor: CursorOverlay,
 }
 
-impl<'s, D, C> HardwareConsole<'s, D, C> {
-    pub(crate) const fn new(
+impl<'s> HardwareConsole<'s> {
+    pub(crate) fn new(
         surface: &'s mut dyn PresentableSurface,
-        ps2: IrqPs2Input<D, C>,
+        input: &'s mut dyn ConsoleInput,
         cursor: CursorOverlay,
     ) -> Self {
         Self {
             surface,
-            ps2,
+            input,
             cursor,
         }
     }
@@ -365,16 +463,20 @@ impl<'s, D, C> HardwareConsole<'s, D, C> {
     }
 
     pub(crate) fn cursor_moved(&self) -> bool {
-        let (cx, cy) = self.ps2.cursor();
+        let (cx, cy) = self.input.cursor();
         self.cursor.has_moved_to(cx, cy)
     }
 
     pub(crate) fn sync_layout(&mut self, layout: KeyboardLayout) {
-        self.ps2.sync_layout(layout);
+        self.input.sync_layout(layout);
+    }
+
+    pub(crate) fn next_event(&mut self) -> Option<ConsoleInputEvent> {
+        self.input.next_event()
     }
 
     pub(crate) fn present_full<F: FnOnce(&mut dyn Framebuffer)>(&mut self, paint: F) {
-        let (nx, ny) = self.ps2.cursor();
+        let (nx, ny) = self.input.cursor();
         self.cursor.restore(self.surface.canvas());
         paint(self.surface.canvas());
         self.cursor.present_over(self.surface, nx, ny);
@@ -385,7 +487,7 @@ impl<'s, D, C> HardwareConsole<'s, D, C> {
         demand: FrameDemand,
         paint: F,
     ) {
-        let (nx, ny) = self.ps2.cursor();
+        let (nx, ny) = self.input.cursor();
         match demand {
             FrameDemand::FullFrame => self.present_full(paint),
             FrameDemand::CursorOnly => {
@@ -398,33 +500,36 @@ impl<'s, D, C> HardwareConsole<'s, D, C> {
     }
 }
 
-impl<D: badger_x86_64::PortBus, C: badger_x86_64::PortBus> HardwareConsole<'_, D, C> {
-    pub(crate) fn next_event(&mut self) -> Option<Ps2Event> {
-        self.ps2.next_event()
-    }
-}
-
-/// Concrete hardware PS/2 port bus alias used across bare-metal x86_64 interactive modes.
-pub(crate) type X86Ps2Port = BoundedPortBus<HardwarePortBus>;
-
-/// Encapsulated GOP/Limine display & PS/2 hardware host binding double-buffered (or direct-fallback)
-/// scanout, BGR swizzling, IRQ-backed PS/2 input, and software cursor for interactive x86_64 modes.
+/// Encapsulated GOP/Limine display & PS/2 + USB xHCI-HID hardware host binding double-buffered
+/// (or direct-fallback) scanout, BGR swizzling, unified input, and software cursor (`R15`).
 pub(crate) struct HardwareConsoleHost<'a> {
     fb_info: UefiFramebuffer,
     pixels: &'a mut [u32],
+    boot_info: &'a UefiBoot,
+    phys_offset: u64,
+    topology: &'a AcpiBoardTopology,
 }
 
 impl<'a> HardwareConsoleHost<'a> {
     /// Code-free primary constructor.
-    pub(crate) fn new(fb_info: UefiFramebuffer, pixels: &'a mut [u32]) -> Self {
-        Self { fb_info, pixels }
+    pub(crate) fn new(
+        fb_info: UefiFramebuffer,
+        pixels: &'a mut [u32],
+        boot_info: &'a UefiBoot,
+        phys_offset: u64,
+        topology: &'a AcpiBoardTopology,
+    ) -> Self {
+        Self {
+            fb_info,
+            pixels,
+            boot_info,
+            phys_offset,
+            topology,
+        }
     }
 
-    /// Initializes the live [`HardwareConsole`] and hands it to `session`.
-    pub(crate) fn launch<R>(
-        self,
-        session: impl FnOnce(HardwareConsole<'_, X86Ps2Port, X86Ps2Port>) -> R,
-    ) -> Option<R> {
+    /// Initializes the live [`HardwareConsole`] (PS/2 + optional USB xHCI-HID) and runs `session`.
+    pub(crate) fn launch<R>(self, session: impl FnOnce(HardwareConsole<'_>) -> R) -> Option<R> {
         let mut base = GopFramebuffer::new(self.fb_info, self.pixels).ok()?;
         let mut swizzled = BgrSwizzledFramebuffer::new(&mut base as &mut dyn Framebuffer);
         let front: &mut dyn Framebuffer = match self.fb_info.format() {
@@ -465,14 +570,28 @@ impl<'a> HardwareConsoleHost<'a> {
             self.fb_info.width(),
             self.fb_info.height(),
         );
-        let _ = ps2_dev.initialize();
+        let mut ps2_input = ps2_dev
+            .initialize()
+            .ok()
+            .map(|()| IrqPs2Input::new(ps2_dev));
 
-        let (cx, cy) = ps2_dev.cursor();
-        let console = HardwareConsole::new(
-            surface,
-            IrqPs2Input::new(ps2_dev),
-            CursorOverlay::new(cx, cy),
+        let mut usb_input = UsbXhciProbe::new(self.boot_info, self.phys_offset, self.topology)
+            .probe(self.fb_info.width(), self.fb_info.height());
+
+        let center = (self.fb_info.width() / 2, self.fb_info.height() / 2);
+        let mut combined = CombinedConsoleInput::new(
+            [
+                ps2_input
+                    .as_mut()
+                    .map(|input| input as &mut dyn ConsoleInput),
+                usb_input
+                    .as_mut()
+                    .map(|input| input as &mut dyn ConsoleInput),
+            ],
+            center,
         );
+        let (cx, cy) = combined.cursor();
+        let console = HardwareConsole::new(surface, &mut combined, CursorOverlay::new(cx, cy));
         Some(session(console))
     }
 }

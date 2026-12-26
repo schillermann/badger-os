@@ -491,6 +491,7 @@ impl<'a> WorkspacePolicyAudit<'a> {
 
 const BUS_MASTER_DRIVER_CRATES: &[&str] = &[
     "drivers/ahci",
+    "drivers/usb-xhci",
     "drivers/virtio",
     "drivers/virtio-gpu",
     "drivers/virtio-input",
@@ -603,9 +604,10 @@ impl Task for WorkspacePolicyAudit<'_> {
         let opt_shell = OptionalDependencyRule::new(pass, "badger-shell");
         let opt_comp = OptionalDependencyRule::new(pass, "badger-compositor");
         let opt_desktop = OptionalDependencyRule::new(pass, "badger-desktop");
+        let opt_xhci = OptionalDependencyRule::new(pass, "badger-usb-xhci");
         CratePolicyAudit::new(
             FsCrateSource::new(&x86_64_dir, "kernel/adapters/x86_64"),
-            RuleSet::new(&[&opt_comp, &opt_desktop, &opt_shell]),
+            RuleSet::new(&[&opt_comp, &opt_desktop, &opt_shell, &opt_xhci]),
         )
         .perform()?;
 

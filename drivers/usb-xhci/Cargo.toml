@@ -1,0 +1,11 @@
+[package]
+name = "badger-usb-xhci"
+version = "0.1.0"
+edition = "2021"
+description = "Pure no_std, forbid(unsafe_code) xHCI 1.0/1.1 USB host & HID Boot Protocol keyboard/mouse driver for Badger OS"
+license = "MIT"
+
+[dependencies]
+badger-compositor = { path = "../../services/compositor" }
+badger-dma = { path = "../../dma" }
+badger-x86_64 = { path = "../../kernel/adapters/x86_64-hal", default-features = false }

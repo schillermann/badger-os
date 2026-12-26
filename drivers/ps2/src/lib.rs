@@ -17,8 +17,8 @@ pub mod mouse;
 pub use controller::{
     I8042Controller, Ps2Fault, Ps2PacketByte, CMD_DISABLE_AUX, CMD_DISABLE_KBD, CMD_ENABLE_AUX,
     CMD_ENABLE_KBD, CMD_READ_CONFIG, CMD_WRITE_AUX, CMD_WRITE_CONFIG, DEV_ACK, DEV_ENABLE_SCANNING,
-    DEV_SET_DEFAULTS, PS2_DATA_PORT, PS2_STATUS_CMD_PORT, STATUS_AUX_DATA, STATUS_INPUT_FULL,
-    STATUS_OUTPUT_FULL,
+    DEV_SET_DEFAULTS, PS2_DATA_PORT, PS2_STATUS_CMD_PORT, STATUS_AUX_DATA, STATUS_BUS_ABSENT,
+    STATUS_INPUT_FULL, STATUS_OUTPUT_FULL,
 };
 pub use keyboard::{Ps2Keyboard, Ps2Layout};
 pub use mouse::{Ps2Mouse, Ps2PointerUpdate};
@@ -62,6 +62,11 @@ impl<D, C> Ps2InputDevice<D, C> {
     #[must_use]
     pub const fn cursor(&self) -> (u32, u32) {
         self.mouse.cursor()
+    }
+
+    /// Synchronizes pointer cursor coordinates (clamped to screen bounds) with another input source.
+    pub fn set_cursor(&mut self, x: u32, y: u32) {
+        self.mouse.set_cursor(x, y);
     }
 
     /// Active physical keyboard layout (`EN` or `DE`).

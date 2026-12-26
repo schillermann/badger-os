@@ -25,6 +25,7 @@ badger-riscv64 = { path = "../riscv64-hal" }
 badger-x86_64 = { path = "../x86_64-hal" }
 badger-rpi = { path = "../../../drivers/rpi" }
 badger-text = { path = "../../../apps/text" }
+badger-usb-xhci = { path = "../../../drivers/usb-xhci" }
 badger-virtio = { path = "../../../drivers/virtio" }
 badger-virtio-input = { path = "../../../drivers/virtio-input" }
 badger-workspace = { path = "../../../services/workspace" }

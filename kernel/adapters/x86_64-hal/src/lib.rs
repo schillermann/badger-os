@@ -86,11 +86,12 @@ pub use mmu::{
     X86PageTable, X86TlbFence,
 };
 pub use pci::{
-    EcamConfigSpace, FakePciConfigSpace, PciBdf, PciConfigSpace, PciDeviceDescriptor,
-    PciEcamScanner, PCI_CLASS_MASS_STORAGE, PCI_CMD_BUS_MASTER, PCI_CMD_INTX_DISABLE,
-    PCI_CMD_MEMORY_SPACE, PCI_DEVICE_ICH7M_AHCI, PCI_PROGIF_AHCI, PCI_REG_BAR5,
+    EcamConfigSpace, FakePciConfigSpace, PciBars, PciBdf, PciClass, PciConfigSpace,
+    PciDeviceDescriptor, PciEcamScanner, PciIdentity, PCI_CLASS_MASS_STORAGE, PCI_CLASS_SERIAL_BUS,
+    PCI_CMD_BUS_MASTER, PCI_CMD_INTX_DISABLE, PCI_CMD_MEMORY_SPACE, PCI_DEVICE_ICH7M_AHCI,
+    PCI_PROGIF_AHCI, PCI_PROGIF_XHCI, PCI_REG_BAR0, PCI_REG_BAR1, PCI_REG_BAR5,
     PCI_REG_CLASS_REVISION, PCI_REG_COMMAND_STATUS, PCI_REG_HEADER_TYPE, PCI_REG_VENDOR_DEVICE,
-    PCI_SUBCLASS_SATA, PCI_VENDOR_INTEL,
+    PCI_SUBCLASS_SATA, PCI_SUBCLASS_USB, PCI_VENDOR_INTEL,
 };
 pub use platform::{
     AuditedX86Platform, CpuidLeaf, CpuidSource, FakeCpuid, FakeX86CpuControl,

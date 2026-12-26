@@ -2011,3 +2011,136 @@ fn x86_64_graphical_installer_wizard_drives_gpt_ab_fresh_install_and_slot_update
         Some((BootSlot::SlotB, layout))
     );
 }
+
+#[test]
+fn surface_pro_3_xhci_hid_absent_ps2_and_pcie_discovery_drive_desktop() {
+    use core::cell::RefCell;
+
+    use badger_compositor::{InputEvent, SearchVisibility};
+    use badger_core::FakeMachinePower;
+    use badger_desktop::{
+        AccountVault, DesktopHostSlot, DesktopStorageSlots, GatedDesktop, MountedDesktop,
+        ScreenSize, WelcomeNote,
+    };
+    use badger_ps2::{
+        I8042Controller, Ps2Fault, PS2_DATA_PORT, PS2_STATUS_CMD_PORT, STATUS_BUS_ABSENT,
+    };
+    use badger_storage::{
+        ChaCha20Poly1305, EncryptedRealmVault, ObjectStore, PersistentRealmVault,
+    };
+    use badger_store::{BlockDevice as StoreBlockDevice, FakeRamDisk, LogStore};
+    use badger_usb_xhci::{HidLayout, UsbHidEvent, UsbHidKeyboard, UsbHidMouse};
+    use badger_x86_64::{
+        BoundedPortBus, FakePciConfigSpace, FakePortBus, PciBdf, PciClass, PciEcamScanner,
+        PciIdentity, PCI_CLASS_MASS_STORAGE, PCI_CLASS_SERIAL_BUS, PCI_PROGIF_AHCI,
+        PCI_PROGIF_XHCI, PCI_SUBCLASS_SATA, PCI_SUBCLASS_USB, PCI_VENDOR_INTEL,
+    };
+
+    // 1. Surface Pro 3 PCIe topology: 00:14.0 Intel 8 Series xHCI (64-bit BAR0) +
+    //    00:1f.2 Intel 8 Series SATA AHCI (BAR5).
+    let mut pci = FakePciConfigSpace::<8>::new();
+    assert!(pci.insert_bar0_device(
+        PciBdf::new(0, 0x14, 0).unwrap(),
+        PciIdentity::new(PCI_VENDOR_INTEL, 0x9C31),
+        PciClass::new(
+            PCI_CLASS_SERIAL_BUS,
+            PCI_SUBCLASS_USB,
+            PCI_PROGIF_XHCI,
+            0x04
+        ),
+        0x0000_0000_F7E0_0000,
+    ));
+    assert!(pci.insert_device(
+        PciBdf::new(0, 0x1f, 0).unwrap(),
+        PCI_VENDOR_INTEL,
+        0x9C43,
+        0x06,
+        0x01,
+        0x00,
+        0x04,
+        true,
+        0,
+    ));
+    assert!(pci.insert_device(
+        PciBdf::new(0, 0x1f, 2).unwrap(),
+        PCI_VENDOR_INTEL,
+        0x9C03,
+        PCI_CLASS_MASS_STORAGE,
+        PCI_SUBCLASS_SATA,
+        PCI_PROGIF_AHCI,
+        0x04,
+        false,
+        0xF7E1_2000,
+    ));
+
+    let scanner = PciEcamScanner::new(pci, 0, 0);
+    let xhci = scanner.find_xhci_controller().unwrap().expect("xHCI found");
+    assert_eq!(xhci.device_id(), 0x9C31);
+    assert_eq!(xhci.bar0_phys(), 0x0000_0000_F7E0_0000);
+    let ahci = scanner.find_ahci_controller().unwrap().expect("AHCI found");
+    assert_eq!(ahci.device_id(), 0x9C03);
+    assert_eq!(ahci.bar5_phys(), 0xF7E1_2000);
+
+    // 2. PS/2 i8042 is absent on Surface Pro 3 (0xFF floating bus) -> fails fast & emits no ghost bytes.
+    let mut ps2_data = FakePortBus::<4>::new();
+    let mut ps2_cmd = FakePortBus::<4>::new();
+    ps2_cmd.preload(PS2_STATUS_CMD_PORT, u32::from(STATUS_BUS_ABSENT));
+    let mut i8042 = I8042Controller::new(
+        BoundedPortBus::new(&mut ps2_data, PS2_DATA_PORT, 1),
+        BoundedPortBus::new(&mut ps2_cmd, PS2_STATUS_CMD_PORT, 1),
+    );
+    assert_eq!(i8042.initialize(), Err(Ps2Fault::ControllerAbsent));
+    assert_eq!(i8042.poll_byte().unwrap(), None);
+
+    // 3. USB HID Boot Keyboard + Mouse drive the hardware-blind GatedDesktop on 2160x1440 Live Demo.
+    let mut disk = FakeRamDisk::<128>::new();
+    let dyn_disk: &mut dyn StoreBlockDevice = &mut disk;
+    let store = LogStore::<&mut dyn StoreBlockDevice, 128, 32, 32, 8>::format(dyn_disk, 6).unwrap();
+    let vault_cell = RefCell::new(EncryptedRealmVault::<_, _, 8, 8, 4, 8, 1024, 1536>::open(
+        store,
+        ChaCha20Poly1305::new(),
+        0x5350_0003,
+    ));
+    let demo = AccountVault::new(&mut *vault_cell.borrow_mut())
+        .provision_live_demo(0x5350_0003)
+        .unwrap();
+    let dyn_store: &RefCell<dyn ObjectStore + '_> = &vault_cell;
+    let dyn_vault: &RefCell<dyn PersistentRealmVault + '_> = &vault_cell;
+    let mut storage = DesktopStorageSlots::new();
+    let mut host_slot = DesktopHostSlot::new();
+    let mounted = MountedDesktop::mount(dyn_store, &mut storage, &mut host_slot).unwrap();
+    let mut gated = GatedDesktop::live_demo_welcome(
+        mounted,
+        FakeMachinePower::new(),
+        dyn_vault,
+        demo,
+        WelcomeNote::new("Badger OS", "Surface Pro 3", "Live Demo"),
+    );
+
+    let screen = ScreenSize::new(2160, 1440);
+    let mut kbd = UsbHidKeyboard::with_layout(HidLayout::EnUs);
+    let mut mouse = UsbHidMouse::new(2160, 1440);
+    let mut out = [InputEvent::typed(' '); 6];
+
+    // Alt + Space opens Intent Search over USB HID Boot Protocol (Left Alt = 0x04, Space = 0x2C).
+    let n = kbd.decode_report(&[0x04, 0, 0x2C, 0, 0, 0, 0, 0], &mut out);
+    assert_eq!(n, 1);
+    assert!(gated.apply(out[0], screen));
+
+    // Release keys, then type "hi" (usage 0x0B='h', 0x0C='i').
+    assert_eq!(kbd.decode_report(&[0; 8], &mut out), 0);
+    let n = kbd.decode_report(&[0, 0, 0x0B, 0x0C, 0, 0, 0, 0], &mut out);
+    assert_eq!(n, 2);
+    assert!(gated.apply(out[0], screen));
+    assert!(gated.apply(out[1], screen));
+
+    let desktop = gated.active_desktop().expect("active desktop");
+    assert_eq!(desktop.search_visibility(), SearchVisibility::Open);
+    assert_eq!(desktop.search_query(), "hi");
+
+    // USB mouse motion updates cursor cleanly inside 2160x1440 bounds.
+    assert_eq!(
+        mouse.decode_report(&[0, 10, 5]),
+        Some(UsbHidEvent::PointerMoved { x: 1090, y: 725 })
+    );
+}

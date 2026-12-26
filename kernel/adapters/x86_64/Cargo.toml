@@ -13,6 +13,7 @@ profile-desktop = [
     "dep:badger-intent",
     "dep:badger-ps2",
     "dep:badger-storage",
+    "dep:badger-usb-xhci",
     "dep:badger-workspace",
     "badger-x86_64/gop",
 ]
@@ -31,6 +32,7 @@ badger-ps2 = { path = "../../../drivers/ps2", optional = true }
 badger-shell = { path = "../../../apps/shell", optional = true }
 badger-storage = { path = "../../../services/storage", optional = true }
 badger-store = { path = "../../../store" }
+badger-usb-xhci = { path = "../../../drivers/usb-xhci", optional = true }
 badger-workspace = { path = "../../../services/workspace", optional = true }
 
 [lib]

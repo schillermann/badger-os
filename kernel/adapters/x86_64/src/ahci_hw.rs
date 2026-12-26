@@ -4,10 +4,8 @@
 //! [`HhdmFrameMapper`], encapsulates the 4-parameter `AhciPort<...>` chain behind the named
 //! [`X86SataPort`] envelope (`R15`), and returns a cohesive [`ProbedSataDisk`] value object.
 
-use core::cell::{Cell, UnsafeCell};
 use core::fmt;
-use core::hint::spin_loop;
-use core::sync::atomic::{fence, AtomicU8, Ordering};
+use core::sync::atomic::{fence, Ordering};
 
 use badger_abi::{CapSlot, DmaHandle, ExclusivePage};
 use badger_ahci::{
@@ -20,109 +18,17 @@ use badger_dma::{
 };
 use badger_store::{BlockDevice, BlockId, DeviceFault, BLOCK_SIZE};
 use badger_x86_64::{
-    AcpiBoardTopology, BoundedMmio, BusFault, EcamConfigSpace, HpetClock, HpetNanoClock, NanoClock,
-    PageBlockDevice, PciConfigSpace, PciEcamScanner, UefiBoot, UefiMemoryKind, HPET_MMIO_SPAN,
-    PCI_CMD_BUS_MASTER, PCI_CMD_MEMORY_SPACE, PCI_REG_COMMAND_STATUS, UPDATE_PAGE_BYTES,
+    AcpiBoardTopology, BoundedMmio, BusFault, PageBlockDevice, PciEcamScanner, UefiBoot,
+    UPDATE_PAGE_BYTES,
 };
 
+use crate::dma_pool::{claim_dma_frames, enable_bus0_device, hardware_nano_clock, HhdmFrames};
 use crate::HardwareMmioBus;
 
-/// Minimum physical base for allocating the 4 contiguous AHCI DMA frames (`1 MiB`).
-const MIN_DMA_PHYS_BASE: u64 = 0x0010_0000;
-/// Preferred physical base for AHCI DMA frames (`16 MiB`, well clear of legacy BIOS regions).
-const PREFERRED_DMA_PHYS_BASE: u64 = 0x0100_0000;
-/// Exclusive 32-bit DMA physical ceiling (`4 GiB`) preferred for universal 32/64-bit HBA support.
-const DMA_32BIT_CEILING: u64 = 1u64 << 32;
 /// Number of 4 KiB physical frames reserved for AHCI (`CLB`, `FB`, `CTBA`, `Data`).
 const AHCI_DMA_FRAMES: u64 = 4;
 /// 512-byte sectors per MiB (`2048`).
 const SECTORS_PER_MIB: u64 = 2048;
-
-/// Bare-metal monotonic nanosecond clock backing AHCI deadlines, reusing the existing ACPI
-/// [`HpetClock`] (with a simple monotonic fallback only when firmware omits the `HPET` table).
-enum X86AhciClock {
-    Hpet(HpetNanoClock<BoundedMmio<HardwareMmioBus>>),
-    StepFallback(Cell<u64>),
-}
-
-impl X86AhciClock {
-    fn from_acpi(topology: &AcpiBoardTopology, phys_offset: u64) -> Self {
-        if let Some(hpet_desc) = topology.hpet() {
-            let hpet_mmio = BoundedMmio::new(
-                HardwareMmioBus::with_phys_offset(hpet_desc.phys_base(), phys_offset),
-                HPET_MMIO_SPAN,
-            );
-            let hpet = HpetClock::new(hpet_mmio, hpet_desc.is_counter_64bit());
-            if let Ok(clock) = HpetNanoClock::start(hpet) {
-                return Self::Hpet(clock);
-            }
-        }
-        Self::StepFallback(Cell::new(0))
-    }
-}
-
-impl NanoClock for X86AhciClock {
-    fn now_ns(&self) -> u64 {
-        match self {
-            Self::Hpet(hpet) => hpet.now_ns(),
-            Self::StepFallback(counter) => {
-                let cur = counter.get();
-                counter.set(cur.saturating_add(1_000));
-                cur
-            }
-        }
-    }
-}
-
-/// One-shot `.bss` slot holding the active bare-metal AHCI monotonic [`NanoClock`] (`&'static dyn`).
-struct AhciClockSlot {
-    state: AtomicU8,
-    clock: UnsafeCell<Option<X86AhciClock>>,
-}
-
-// SAFETY: Single-core bare-metal x86_64 boot & driver loop; `state` transitions strictly once
-// (`0 -> 1 -> 2`), and interrupt handlers never touch the AHCI polling clock.
-unsafe impl Sync for AhciClockSlot {}
-
-impl AhciClockSlot {
-    const fn new() -> Self {
-        Self {
-            state: AtomicU8::new(0),
-            clock: UnsafeCell::new(None),
-        }
-    }
-
-    fn init_or_get(
-        &'static self,
-        topology: &AcpiBoardTopology,
-        phys_offset: u64,
-    ) -> &'static dyn NanoClock {
-        if self
-            .state
-            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            let resolved = X86AhciClock::from_acpi(topology, phys_offset);
-            // SAFETY: State `1` grants exclusive initialization ownership before publishing `2`.
-            unsafe {
-                *self.clock.get() = Some(resolved);
-            }
-            self.state.store(2, Ordering::Release);
-        } else {
-            while self.state.load(Ordering::Acquire) != 2 {
-                spin_loop();
-            }
-        }
-        // SAFETY: State `2` guarantees `self.clock` is permanently initialized and immutable.
-        unsafe {
-            (*self.clock.get())
-                .as_ref()
-                .expect("AHCI clock initialized")
-        }
-    }
-}
-
-static AHCI_CLOCK_SLOT: AhciClockSlot = AhciClockSlot::new();
 
 type RawX86AhciPort = AhciPort<
     'static,
@@ -261,29 +167,6 @@ impl fmt::Display for AhciProbeFault {
             Self::PortInit(err) => write!(f, "AHCI port initialization failed: {err}"),
             Self::Identify(err) => write!(f, "SATA ATA IDENTIFY failed: {err}"),
         }
-    }
-}
-
-/// Thin HHDM hardware bridge mapping and zeroing physical 4 KiB DMA frames (`R10`).
-#[derive(Clone, Copy)]
-struct HhdmFrameMapper {
-    phys_offset: u64,
-}
-
-impl HhdmFrameMapper {
-    const fn new(phys_offset: u64) -> Self {
-        Self { phys_offset }
-    }
-
-    /// # Safety
-    /// Caller guarantees `phys_addr` is a dedicated, 4-KiB-aligned usable physical frame mapped
-    /// writable at `phys_addr + phys_offset` with exclusive lifetime `'a`.
-    unsafe fn map_zeroed_frame<'a>(self, phys_addr: u64) -> Option<&'a mut [u8; PAGE_SIZE]> {
-        let virt = phys_addr.checked_add(self.phys_offset)?;
-        let ptr = usize::try_from(virt).ok()? as *mut [u8; PAGE_SIZE];
-        let bytes = unsafe { &mut *ptr };
-        bytes.fill(0);
-        Some(bytes)
     }
 }
 
@@ -470,15 +353,14 @@ impl<'a> SataAhciProbe<'a> {
     /// over dedicated conventional-RAM DMA frames, and issues ATA `IDENTIFY`.
     pub fn probe(&self) -> Result<ProbedSataDisk, AhciProbeFault> {
         let bar5_phys = self.discover_controller_bar5()?;
-        let dma_phys_base = self
-            .select_dma_phys_base()
-            .ok_or(AhciProbeFault::NoDmaMemory)?;
+        let dma_phys_base =
+            claim_dma_frames(self.boot_info, AHCI_DMA_FRAMES).ok_or(AhciProbeFault::NoDmaMemory)?;
         let mapped = self.map_dma_resources(dma_phys_base)?;
         let ahci_mmio = BoundedMmio::new(
             HardwareMmioBus::with_phys_offset(bar5_phys, self.phys_offset),
             AHCI_MMIO_SPAN,
         );
-        let clock = AHCI_CLOCK_SLOT.init_or_get(self.topology, self.phys_offset);
+        let clock = hardware_nano_clock(self.topology, self.phys_offset);
         let mut ahci_port = AhciPort::probe_and_init(
             ahci_mmio,
             mapped.descriptors,
@@ -500,77 +382,16 @@ impl<'a> SataAhciProbe<'a> {
     }
 
     fn discover_controller_bar5(&self) -> Result<u64, AhciProbeFault> {
-        let mcfg = self.topology.mcfg().ok_or(AhciProbeFault::MissingMcfg)?;
-        let bus0_span = mcfg.mmio_span().min(1024 * 1024);
-        let ecam_mmio = BoundedMmio::new(
-            HardwareMmioBus::with_phys_offset(mcfg.base_phys(), self.phys_offset),
-            bus0_span,
-        );
-        let mut ecam = EcamConfigSpace::new(mcfg, ecam_mmio);
-        let ahci_dev = {
-            let scanner = PciEcamScanner::new(&mut ecam, mcfg.start_bus(), mcfg.start_bus());
-            match scanner.find_ahci_controller() {
-                Ok(Some(dev)) => dev,
-                _ => return Err(AhciProbeFault::NoAhciController),
-            }
-        };
-        if let Ok(cmd) = ecam.read_u32(ahci_dev.bdf(), PCI_REG_COMMAND_STATUS) {
-            let cmd_low = cmd & 0xFFFF;
-            let _ = ecam.write_u32(
-                ahci_dev.bdf(),
-                PCI_REG_COMMAND_STATUS,
-                cmd_low | PCI_CMD_MEMORY_SPACE | PCI_CMD_BUS_MASTER,
-            );
+        if self.topology.mcfg().is_none() {
+            return Err(AhciProbeFault::MissingMcfg);
         }
+        let ahci_dev = enable_bus0_device(
+            self.topology,
+            self.phys_offset,
+            PciEcamScanner::find_ahci_controller,
+        )
+        .ok_or(AhciProbeFault::NoAhciController)?;
         Ok(ahci_dev.bar5_phys())
-    }
-
-    /// Selects 4 contiguous 4-KiB conventional RAM frames (`>= 1 MiB`) for AHCI DMA structures,
-    /// preferring `[16 MiB .. 4 GiB)` then `[1 MiB .. 4 GiB)` before falling back above 4 GiB.
-    /// Overflowing firmware regions are skipped cleanly instead of aborting the scan.
-    fn select_dma_phys_base(&self) -> Option<u64> {
-        let span = AHCI_DMA_FRAMES * PAGE_SIZE as u64;
-        let mut low_32bit_fallback: Option<u64> = None;
-        let mut high_64bit_fallback: Option<u64> = None;
-        for idx in 0..self.boot_info.region_count() {
-            let Some(region) = self.boot_info.region(idx) else {
-                continue;
-            };
-            if region.kind() != UefiMemoryKind::ConventionalRam
-                || region.page_count() < AHCI_DMA_FRAMES
-            {
-                continue;
-            }
-            let base = region.base().raw();
-            let Some(byte_len) = region.page_count().checked_mul(PAGE_SIZE as u64) else {
-                continue;
-            };
-            let Some(end) = base.checked_add(byte_len) else {
-                continue;
-            };
-
-            let pref = base.max(PREFERRED_DMA_PHYS_BASE);
-            if pref
-                .checked_add(span)
-                .is_some_and(|hi| hi <= end.min(DMA_32BIT_CEILING))
-            {
-                return Some(pref);
-            }
-
-            let low = base.max(MIN_DMA_PHYS_BASE);
-            if low_32bit_fallback.is_none()
-                && low
-                    .checked_add(span)
-                    .is_some_and(|hi| hi <= end.min(DMA_32BIT_CEILING))
-            {
-                low_32bit_fallback = Some(low);
-            }
-
-            if high_64bit_fallback.is_none() && pref.checked_add(span).is_some_and(|hi| hi <= end) {
-                high_64bit_fallback = Some(pref);
-            }
-        }
-        low_32bit_fallback.or(high_64bit_fallback)
     }
 
     fn map_dma_resources(&self, dma_phys_base: u64) -> Result<MappedAhciDma, AhciProbeFault> {
@@ -586,19 +407,19 @@ impl<'a> SataAhciProbe<'a> {
         )
         .ok_or(AhciProbeFault::InvalidDmaLayout)?;
 
-        let mapper = HhdmFrameMapper::new(self.phys_offset);
+        let frames = HhdmFrames::new(self.phys_offset);
         // SAFETY: `dma_phys_base..+16KiB` is exclusively selected from Limine/UEFI's usable RAM map
         // and claimed once during single-core bare-metal boot bring-up.
         let clb_frame =
-            unsafe { mapper.map_zeroed_frame(clb_phys) }.ok_or(AhciProbeFault::DmaMapFailed)?;
+            unsafe { frames.map_zeroed_frame(clb_phys) }.ok_or(AhciProbeFault::DmaMapFailed)?;
         // Received-FIS (`FB`) page must be zeroed in RAM before HBA DMA starts, even though CPU
         // code does not directly write entries into it afterwards.
         let _fb_zeroed =
-            unsafe { mapper.map_zeroed_frame(fb_phys) }.ok_or(AhciProbeFault::DmaMapFailed)?;
+            unsafe { frames.map_zeroed_frame(fb_phys) }.ok_or(AhciProbeFault::DmaMapFailed)?;
         let ctba_frame =
-            unsafe { mapper.map_zeroed_frame(ctba_phys) }.ok_or(AhciProbeFault::DmaMapFailed)?;
+            unsafe { frames.map_zeroed_frame(ctba_phys) }.ok_or(AhciProbeFault::DmaMapFailed)?;
         let data_frame =
-            unsafe { mapper.map_zeroed_frame(data_phys) }.ok_or(AhciProbeFault::DmaMapFailed)?;
+            unsafe { frames.map_zeroed_frame(data_phys) }.ok_or(AhciProbeFault::DmaMapFailed)?;
         fence(Ordering::SeqCst);
 
         let descriptors = HardwareAhciDescriptors::new(clb_frame, ctba_frame);

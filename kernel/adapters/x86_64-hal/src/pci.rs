@@ -17,6 +17,13 @@ pub const PCI_SUBCLASS_SATA: u8 = 0x06;
 /// PCI AHCI 1.0+ programming interface (`0x01`).
 pub const PCI_PROGIF_AHCI: u8 = 0x01;
 
+/// PCI Serial Bus Controller class code (`0x0C`).
+pub const PCI_CLASS_SERIAL_BUS: u8 = 0x0C;
+/// PCI USB Controller subclass code (`0x03`).
+pub const PCI_SUBCLASS_USB: u8 = 0x03;
+/// PCI USB 3.0+ eXtensible Host Controller Interface (xHCI) programming interface (`0x30`).
+pub const PCI_PROGIF_XHCI: u8 = 0x30;
+
 /// Intel PCI Vendor ID (`0x8086`).
 pub const PCI_VENDOR_INTEL: u16 = 0x8086;
 /// Intel 82801GBM/GHM (ICH7-M) SATA AHCI Device ID (`0x27C1`, Asus Eee PC 1015PX).
@@ -30,6 +37,10 @@ pub const PCI_REG_COMMAND_STATUS: u16 = 0x04;
 pub const PCI_REG_CLASS_REVISION: u16 = 0x08;
 /// PCI config register offset: Cache Line / Latency / Header Type / BIST.
 pub const PCI_REG_HEADER_TYPE: u16 = 0x0C;
+/// PCI config register offset: BAR0 (low 32 bits of MMIO base, e.g. xHCI registers).
+pub const PCI_REG_BAR0: u16 = 0x10;
+/// PCI config register offset: BAR1 (upper 32 bits when BAR0 is a 64-bit MMIO BAR).
+pub const PCI_REG_BAR1: u16 = 0x14;
 /// PCI config register offset: BAR5 (`ABAR` — AHCI Base Memory Register).
 pub const PCI_REG_BAR5: u16 = 0x24;
 
@@ -100,42 +111,82 @@ impl PciBdf {
     }
 }
 
-/// Immutable discovered PCIe function descriptor including its `BAR5` physical MMIO base.
+/// Immutable PCI Vendor / Device identity pair.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PciDeviceDescriptor {
-    bdf: PciBdf,
+pub struct PciIdentity {
     vendor_id: u16,
     device_id: u16,
+}
+
+impl PciIdentity {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(vendor_id: u16, device_id: u16) -> Self {
+        Self {
+            vendor_id,
+            device_id,
+        }
+    }
+}
+
+/// Immutable PCI Class / Subclass / ProgIF / Revision quadruple.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PciClass {
     class_code: u8,
     subclass: u8,
     prog_if: u8,
     revision: u8,
-    bar5_phys: u64,
 }
 
-impl PciDeviceDescriptor {
-    /// Primary code-free constructor.
-    #[allow(clippy::too_many_arguments)]
+impl PciClass {
+    /// Code-free primary constructor.
     #[must_use]
-    pub const fn new(
-        bdf: PciBdf,
-        vendor_id: u16,
-        device_id: u16,
-        class_code: u8,
-        subclass: u8,
-        prog_if: u8,
-        revision: u8,
-        bar5_phys: u64,
-    ) -> Self {
+    pub const fn new(class_code: u8, subclass: u8, prog_if: u8, revision: u8) -> Self {
         Self {
-            bdf,
-            vendor_id,
-            device_id,
             class_code,
             subclass,
             prog_if,
             revision,
+        }
+    }
+}
+
+/// Immutable decoded physical MMIO base addresses for `BAR0` (e.g. xHCI) and `BAR5` (e.g. AHCI).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PciBars {
+    bar0_phys: u64,
+    bar5_phys: u64,
+}
+
+impl PciBars {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(bar0_phys: u64, bar5_phys: u64) -> Self {
+        Self {
+            bar0_phys,
             bar5_phys,
+        }
+    }
+}
+
+/// Immutable discovered PCIe function descriptor including its decoded MMIO BAR bases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PciDeviceDescriptor {
+    bdf: PciBdf,
+    identity: PciIdentity,
+    class: PciClass,
+    bars: PciBars,
+}
+
+impl PciDeviceDescriptor {
+    /// Primary code-free constructor (4 cohesive value objects).
+    #[must_use]
+    pub const fn new(bdf: PciBdf, identity: PciIdentity, class: PciClass, bars: PciBars) -> Self {
+        Self {
+            bdf,
+            identity,
+            class,
+            bars,
         }
     }
 
@@ -148,59 +199,73 @@ impl PciDeviceDescriptor {
     /// 16-bit PCI Vendor ID (e.g. `0x8086` for Intel).
     #[must_use]
     pub const fn vendor_id(self) -> u16 {
-        self.vendor_id
+        self.identity.vendor_id
     }
 
     /// 16-bit PCI Device ID (e.g. `0x27C1` for ICH7-M AHCI).
     #[must_use]
     pub const fn device_id(self) -> u16 {
-        self.device_id
+        self.identity.device_id
     }
 
-    /// PCI Base Class Code (`0x01` = Mass Storage).
+    /// PCI Base Class Code (`0x01` = Mass Storage, `0x0C` = Serial Bus).
     #[must_use]
     pub const fn class_code(self) -> u8 {
-        self.class_code
+        self.class.class_code
     }
 
-    /// PCI Subclass Code (`0x06` = SATA).
+    /// PCI Subclass Code (`0x06` = SATA, `0x03` = USB).
     #[must_use]
     pub const fn subclass(self) -> u8 {
-        self.subclass
+        self.class.subclass
     }
 
-    /// PCI Programming Interface (`0x01` = AHCI 1.0+).
+    /// PCI Programming Interface (`0x01` = AHCI 1.0+, `0x30` = xHCI).
     #[must_use]
     pub const fn prog_if(self) -> u8 {
-        self.prog_if
+        self.class.prog_if
     }
 
     /// Silicon Revision ID.
     #[must_use]
     pub const fn revision(self) -> u8 {
-        self.revision
+        self.class.revision
+    }
+
+    /// Decoded physical MMIO base address from `BAR0` (32-bit or 64-bit, e.g. xHCI registers).
+    #[must_use]
+    pub const fn bar0_phys(self) -> u64 {
+        self.bars.bar0_phys
     }
 
     /// Decoded physical MMIO base address from `BAR5` (`ABAR` for AHCI controllers).
     #[must_use]
     pub const fn bar5_phys(self) -> u64 {
-        self.bar5_phys
+        self.bars.bar5_phys
     }
 
     /// Returns `true` if this PCIe function is a standard AHCI 1.0+ SATA HBA (`01:06:01`).
     #[must_use]
     pub const fn is_ahci(self) -> bool {
-        self.class_code == PCI_CLASS_MASS_STORAGE
-            && self.subclass == PCI_SUBCLASS_SATA
-            && self.prog_if == PCI_PROGIF_AHCI
+        self.class.class_code == PCI_CLASS_MASS_STORAGE
+            && self.class.subclass == PCI_SUBCLASS_SATA
+            && self.class.prog_if == PCI_PROGIF_AHCI
+    }
+
+    /// Returns `true` if this PCIe function is a standard USB xHCI controller (`0C:03:30`).
+    #[must_use]
+    pub const fn is_xhci(self) -> bool {
+        self.class.class_code == PCI_CLASS_SERIAL_BUS
+            && self.class.subclass == PCI_SUBCLASS_USB
+            && self.class.prog_if == PCI_PROGIF_XHCI
     }
 
     /// Returns `true` if this function matches the Asus Eee PC 1015PX Intel ICH7-M AHCI (`8086:27c1`).
     #[must_use]
     pub const fn is_ich7m_ahci(self) -> bool {
         self.is_ahci()
-            && self.vendor_id == PCI_VENDOR_INTEL
-            && self.device_id == PCI_DEVICE_ICH7M_AHCI
+            && self.identity.vendor_id == PCI_VENDOR_INTEL
+            && self.identity.device_id == PCI_DEVICE_ICH7M_AHCI
     }
 }
 
@@ -311,6 +376,31 @@ impl<const MAX_DEVICES: usize> FakePciConfigSpace<MAX_DEVICES> {
         self.count += 1;
         true
     }
+
+    /// Registers a synthetic PCI function with a 64-bit `BAR0`/`BAR1` MMIO base (e.g. xHCI).
+    pub fn insert_bar0_device(
+        &mut self,
+        bdf: PciBdf,
+        identity: PciIdentity,
+        class: PciClass,
+        bar0_phys: u64,
+    ) -> bool {
+        if self.count >= MAX_DEVICES {
+            return false;
+        }
+        let mut regs = [0u32; 16];
+        regs[0] = u32::from(identity.vendor_id) | (u32::from(identity.device_id) << 16);
+        regs[2] = u32::from(class.revision)
+            | (u32::from(class.prog_if) << 8)
+            | (u32::from(class.subclass) << 16)
+            | (u32::from(class.class_code) << 24);
+        // BAR0 @ reg 0x10 (idx 4): mark 64-bit MMIO type (`0b10 << 1 = 0x4`).
+        regs[4] = ((bar0_phys as u32) & !0xF) | 0x4;
+        regs[5] = (bar0_phys >> 32) as u32;
+        self.slots[self.count] = Some(FakePciEntry { bdf, regs });
+        self.count += 1;
+        true
+    }
 }
 
 impl<const MAX_DEVICES: usize> Default for FakePciConfigSpace<MAX_DEVICES> {
@@ -394,6 +484,7 @@ impl<C: PciConfigSpace> PciEcamScanner<C> {
         let prog_if = ((class_reg >> 8) & 0xFF) as u8;
         let subclass = ((class_reg >> 16) & 0xFF) as u8;
         let class_code = ((class_reg >> 24) & 0xFF) as u8;
+        let bar0_phys = self.read_mmio_bar0(bdf)?;
         let raw_bar5 = self.config.read_u32(bdf, PCI_REG_BAR5)?;
         let bar5_phys = if (raw_bar5 & 1) == 0 {
             u64::from(raw_bar5 & !0xF)
@@ -401,13 +492,44 @@ impl<C: PciConfigSpace> PciEcamScanner<C> {
             0
         };
         Ok(Some(PciDeviceDescriptor::new(
-            bdf, vendor_id, device_id, class_code, subclass, prog_if, revision, bar5_phys,
+            bdf,
+            PciIdentity::new(vendor_id, device_id),
+            PciClass::new(class_code, subclass, prog_if, revision),
+            PciBars::new(bar0_phys, bar5_phys),
         )))
+    }
+
+    fn read_mmio_bar0(&self, bdf: PciBdf) -> Result<u64, BusFault> {
+        let raw_low = self.config.read_u32(bdf, PCI_REG_BAR0)?;
+        if (raw_low & 1) != 0 {
+            return Ok(0);
+        }
+        let low = u64::from(raw_low & !0xF);
+        let bar_type = (raw_low >> 1) & 0x3;
+        if bar_type == 0x2 {
+            let high = u64::from(self.config.read_u32(bdf, PCI_REG_BAR1)?);
+            Ok(low | (high << 32))
+        } else {
+            Ok(low)
+        }
     }
 
     /// Scans `[start_bus..=end_bus]` and returns the first AHCI 1.0+ SATA controller (`01:06:01`)
     /// with a valid non-zero `BAR5` (`ABAR`), handling multi-function PCI devices (like `00:1f.x`).
     pub fn find_ahci_controller(&self) -> Result<Option<PciDeviceDescriptor>, BusFault> {
+        self.find_matching(|desc| desc.is_ahci() && desc.bar5_phys() != 0)
+    }
+
+    /// Scans `[start_bus..=end_bus]` and returns the first USB xHCI controller (`0C:03:30`)
+    /// with a valid non-zero `BAR0` MMIO base (e.g. Intel 8 Series `8086:9c31` at `00:14.0`).
+    pub fn find_xhci_controller(&self) -> Result<Option<PciDeviceDescriptor>, BusFault> {
+        self.find_matching(|desc| desc.is_xhci() && desc.bar0_phys() != 0)
+    }
+
+    fn find_matching(
+        &self,
+        predicate: impl Fn(PciDeviceDescriptor) -> bool,
+    ) -> Result<Option<PciDeviceDescriptor>, BusFault> {
         if self.end_bus < self.start_bus {
             return Ok(None);
         }
@@ -430,7 +552,7 @@ impl<C: PciConfigSpace> PciEcamScanner<C> {
                         continue;
                     };
                     if let Some(desc) = self.probe_function(bdf)? {
-                        if desc.is_ahci() && desc.bar5_phys() != 0 {
+                        if predicate(desc) {
                             return Ok(Some(desc));
                         }
                     }
@@ -444,9 +566,10 @@ impl<C: PciConfigSpace> PciEcamScanner<C> {
         Ok(None)
     }
 
-    /// Enables PCI Memory Space (`BIT1`) and Bus Master (`BIT2`) in the device's Command register.
+    /// Enables PCI Memory Space (`BIT1`) and Bus Master (`BIT2`) in the device's Command register
+    /// while masking off upper 16-bit RW1C Status bits so hardware status flags are never cleared.
     pub fn enable_bus_master_mmio(&mut self, bdf: PciBdf) -> Result<u32, BusFault> {
-        let current = self.config.read_u32(bdf, PCI_REG_COMMAND_STATUS)?;
+        let current = self.config.read_u32(bdf, PCI_REG_COMMAND_STATUS)? & 0xFFFF;
         let updated = (current | PCI_CMD_MEMORY_SPACE | PCI_CMD_BUS_MASTER) & !PCI_CMD_INTX_DISABLE;
         self.config
             .write_u32(bdf, PCI_REG_COMMAND_STATUS, updated)?;
@@ -513,5 +636,34 @@ mod tests {
         assert_eq!(PciBdf::new(64, 0, 0).unwrap().ecam_offset(seg, 0), None);
         assert!(PciBdf::new(0, 32, 0).is_none());
         assert!(PciBdf::new(0, 0, 8).is_none());
+    }
+
+    #[test]
+    fn ecam_scanner_discovers_xhci_controller_with_64bit_bar0() {
+        let mut pci = FakePciConfigSpace::<8>::new();
+        // Surface Pro 3 Intel 8 Series USB xHCI HC (8086:9c31) at 00:14.0 with 64-bit BAR0.
+        assert!(pci.insert_bar0_device(
+            PciBdf::new(0, 0x14, 0).unwrap(),
+            PciIdentity::new(PCI_VENDOR_INTEL, 0x9C31),
+            PciClass::new(
+                PCI_CLASS_SERIAL_BUS,
+                PCI_SUBCLASS_USB,
+                PCI_PROGIF_XHCI,
+                0x04
+            ),
+            0x0000_0001_F7E0_0000,
+        ));
+
+        let scanner = PciEcamScanner::new(pci, 0, 0);
+        let xhci = scanner
+            .find_xhci_controller()
+            .unwrap()
+            .expect("expected 00:14.0 xHCI controller");
+        assert_eq!(xhci.bdf(), PciBdf::new(0, 0x14, 0).unwrap());
+        assert!(xhci.is_xhci());
+        assert!(!xhci.is_ahci());
+        assert_eq!(xhci.vendor_id(), 0x8086);
+        assert_eq!(xhci.device_id(), 0x9C31);
+        assert_eq!(xhci.bar0_phys(), 0x0000_0001_F7E0_0000);
     }
 }

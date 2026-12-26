@@ -28,10 +28,13 @@ mod clock;
 mod desktop;
 #[cfg(feature = "profile-desktop")]
 mod display;
+mod dma_pool;
 mod power;
 mod syscall;
 mod trap;
 mod updater;
+#[cfg(feature = "profile-desktop")]
+mod xhci_hw;
 
 use core::arch::asm;
 use core::panic::PanicInfo;

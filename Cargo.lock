@@ -41,6 +41,7 @@ dependencies = [
  "badger-storage",
  "badger-store",
  "badger-text",
+ "badger-usb-xhci",
  "badger-virtio",
  "badger-virtio-input",
  "badger-workspace",
@@ -70,6 +71,7 @@ dependencies = [
  "badger-shell",
  "badger-storage",
  "badger-store",
+ "badger-usb-xhci",
  "badger-workspace",
  "badger-x86_64",
 ]
@@ -284,6 +286,15 @@ dependencies = [
  "badger-abi",
  "badger-compositor",
  "badger-storage",
+]
+
+[[package]]
+name = "badger-usb-xhci"
+version = "0.1.0"
+dependencies = [
+ "badger-compositor",
+ "badger-dma",
+ "badger-x86_64",
 ]
 
 [[package]]

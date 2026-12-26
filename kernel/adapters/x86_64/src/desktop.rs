@@ -16,7 +16,6 @@ use badger_desktop::{
     FirstBootCredentials, FirstBootGate, FirstBootOutcome, GatedDesktop, LiveDemoProvision,
     MountedDesktop, WelcomeNote,
 };
-use badger_ps2::Ps2Event;
 use badger_storage::{ChaCha20Poly1305, EncryptedRealmVault, ObjectStore, PersistentRealmVault};
 use badger_store::{
     BlockDevice as StoreBlockDevice, FakeRamDisk, LogStore, SuperblockPair, LOG_START_BLOCK,
@@ -25,7 +24,9 @@ use badger_x86_64::{AcpiBoardTopology, BootSessionMode, GptTableCodec, UefiBoot,
 
 use crate::ahci_hw::{SataAhciProbe, X86SataPort};
 use crate::clock::LiveRtcClock;
-use crate::display::{FrameDemand, HardwareConsole, HardwareConsoleHost, OnceSlot};
+use crate::display::{
+    ConsoleInputEvent, FrameDemand, HardwareConsole, HardwareConsoleHost, OnceSlot,
+};
 use crate::power::AcpiPowerMachine;
 use crate::trap;
 
@@ -348,16 +349,16 @@ static X86_STORAGE_ARENA: OnceSlot<DesktopStorageArena> = OnceSlot::new(DesktopS
 
 /// Interactive First-Boot Device Owner Setup runner over [`HardwareConsole`], looping until the
 /// operator either powers off or successfully formats Partition 4 & creates the owner account.
-struct FirstBootRunner<'c, 's, D, C> {
-    console: &'c mut HardwareConsole<'s, D, C>,
+struct FirstBootRunner<'c, 's> {
+    console: &'c mut HardwareConsole<'s>,
     gate: FirstBootGate,
     power: AcpiPowerMachine,
     resources: Option<FirstBootResources>,
 }
 
-impl<'c, 's, D, C> FirstBootRunner<'c, 's, D, C> {
+impl<'c, 's> FirstBootRunner<'c, 's> {
     fn new(
-        console: &'c mut HardwareConsole<'s, D, C>,
+        console: &'c mut HardwareConsole<'s>,
         storage_label: &'static str,
         power: AcpiPowerMachine,
         resources: FirstBootResources,
@@ -369,9 +370,7 @@ impl<'c, 's, D, C> FirstBootRunner<'c, 's, D, C> {
             resources: Some(resources),
         }
     }
-}
 
-impl<D: badger_x86_64::PortBus, C: badger_x86_64::PortBus> FirstBootRunner<'_, '_, D, C> {
     fn run(mut self) -> GatedDesktop<'static, AcpiPowerMachine> {
         let gate = &self.gate;
         self.console.present_full(|fb| {
@@ -381,10 +380,10 @@ impl<D: badger_x86_64::PortBus, C: badger_x86_64::PortBus> FirstBootRunner<'_, '
             let mut demand = FrameDemand::Idle;
             while let Some(ev) = self.console.next_event() {
                 match ev {
-                    Ps2Event::PointerMoved { .. } => {
+                    ConsoleInputEvent::PointerMoved { .. } => {
                         demand = demand.merge(FrameDemand::CursorOnly);
                     }
-                    Ps2Event::Input(input) => {
+                    ConsoleInputEvent::Input(input) => {
                         if let Some(gated) = self.handle_input(input, &mut demand) {
                             return gated;
                         }
@@ -432,15 +431,15 @@ impl<D: badger_x86_64::PortBus, C: badger_x86_64::PortBus> FirstBootRunner<'_, '
 
 /// Encapsulated live x86_64 interactive desktop session coordinating [`HardwareConsole`],
 /// [`GatedDesktop`], and [`LiveRtcClock`] with strictly 3 cohesive attributes (`R14`).
-struct InteractiveDesktop<'s, 'g, D, C> {
-    console: HardwareConsole<'s, D, C>,
+struct InteractiveDesktop<'s, 'g> {
+    console: HardwareConsole<'s>,
     gated: GatedDesktop<'g, AcpiPowerMachine>,
     clock: LiveRtcClock,
 }
 
-impl<'s, 'g, D, C> InteractiveDesktop<'s, 'g, D, C> {
+impl<'s, 'g> InteractiveDesktop<'s, 'g> {
     const fn new(
-        console: HardwareConsole<'s, D, C>,
+        console: HardwareConsole<'s>,
         gated: GatedDesktop<'g, AcpiPowerMachine>,
         clock: LiveRtcClock,
     ) -> Self {
@@ -450,9 +449,7 @@ impl<'s, 'g, D, C> InteractiveDesktop<'s, 'g, D, C> {
             clock,
         }
     }
-}
 
-impl<D: badger_x86_64::PortBus, C: badger_x86_64::PortBus> InteractiveDesktop<'_, '_, D, C> {
     fn run(mut self) -> ! {
         self.present_full_frame();
         loop {
@@ -468,7 +465,7 @@ impl<D: badger_x86_64::PortBus, C: badger_x86_64::PortBus> InteractiveDesktop<'_
     fn poll_demand(&mut self) -> FrameDemand {
         let mut demand = FrameDemand::Idle;
         while let Some(ev) = self.console.next_event() {
-            demand = self.absorb_ps2(demand, ev);
+            demand = self.absorb_input(demand, ev);
         }
 
         // Drive real monotonic APIC ticks (AutoSave + rail peek) and CMOS RTC wall clock.
@@ -481,9 +478,9 @@ impl<D: badger_x86_64::PortBus, C: badger_x86_64::PortBus> InteractiveDesktop<'_
         demand
     }
 
-    fn absorb_ps2(&mut self, demand: FrameDemand, ev: Ps2Event) -> FrameDemand {
+    fn absorb_input(&mut self, demand: FrameDemand, ev: ConsoleInputEvent) -> FrameDemand {
         match ev {
-            Ps2Event::Input(input) => {
+            ConsoleInputEvent::Input(input) => {
                 let mut next = demand;
                 if self.dispatch_input(input) {
                     next = next.merge(FrameDemand::FullFrame);
@@ -493,7 +490,7 @@ impl<D: badger_x86_64::PortBus, C: badger_x86_64::PortBus> InteractiveDesktop<'_
                 }
                 next
             }
-            Ps2Event::PointerMoved { .. } => demand.merge(FrameDemand::CursorOnly),
+            ConsoleInputEvent::PointerMoved { .. } => demand.merge(FrameDemand::CursorOnly),
         }
     }
 
@@ -529,45 +526,49 @@ pub fn run_interactive_desktop(
     topology: &AcpiBoardTopology,
     boot_mode: BootSessionMode,
 ) -> ! {
-    let _ = HardwareConsoleHost::new(fb_info, pixels).launch(|mut console| {
-        let power = AcpiPowerMachine::new(topology.fadt());
+    let _ = HardwareConsoleHost::new(fb_info, pixels, boot_info, phys_offset, topology).launch(
+        |mut console| {
+            let power = AcpiPowerMachine::new(topology.fadt());
 
-        let boot_state =
-            X86_STORAGE_ARENA
-                .take()
-                .probe_boot_state(boot_info, phys_offset, topology, boot_mode);
+            let boot_state = X86_STORAGE_ARENA.take().probe_boot_state(
+                boot_info,
+                phys_offset,
+                topology,
+                boot_mode,
+            );
 
-        let gated = match boot_state {
-            StorageBootState::LiveDemoReady {
-                mounted,
-                vault,
-                demo,
-            } => GatedDesktop::live_demo_welcome(
-                mounted,
-                power,
-                vault,
-                demo,
-                WelcomeNote::new(
-                    "Badger OS Live Demo",
-                    "RAM (no install)",
-                    LIVE_DEMO_WELCOME_BODY,
+            let gated = match boot_state {
+                StorageBootState::LiveDemoReady {
+                    mounted,
+                    vault,
+                    demo,
+                } => GatedDesktop::live_demo_welcome(
+                    mounted,
+                    power,
+                    vault,
+                    demo,
+                    WelcomeNote::new(
+                        "Badger OS Live Demo",
+                        "RAM (no install)",
+                        LIVE_DEMO_WELCOME_BODY,
+                    ),
                 ),
-            ),
-            StorageBootState::ReadyForLogin {
-                mounted,
-                authority,
-                accounts,
-                vault,
-            } => GatedDesktop::locked(mounted, power, authority, accounts, vault),
-            StorageBootState::NeedsFirstBoot {
-                storage_label,
-                resources,
-            } => FirstBootRunner::new(&mut console, storage_label, power, resources).run(),
-        };
+                StorageBootState::ReadyForLogin {
+                    mounted,
+                    authority,
+                    accounts,
+                    vault,
+                } => GatedDesktop::locked(mounted, power, authority, accounts, vault),
+                StorageBootState::NeedsFirstBoot {
+                    storage_label,
+                    resources,
+                } => FirstBootRunner::new(&mut console, storage_label, power, resources).run(),
+            };
 
-        let mut clock = LiveRtcClock::cmos(trap::timer_ticks());
-        let _ = clock.refresh_now();
-        InteractiveDesktop::new(console, gated, clock).run()
-    });
+            let mut clock = LiveRtcClock::cmos(trap::timer_ticks());
+            let _ = clock.refresh_now();
+            InteractiveDesktop::new(console, gated, clock).run()
+        },
+    );
     crate::CpuHalt::new().forever()
 }

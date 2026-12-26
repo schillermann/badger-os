@@ -19,6 +19,8 @@ pub const STATUS_OUTPUT_FULL: u8 = 1 << 0;
 pub const STATUS_INPUT_FULL: u8 = 1 << 1;
 /// Status register bit 5: Output buffer byte came from the auxiliary PS/2 port (mouse/touchpad).
 pub const STATUS_AUX_DATA: u8 = 1 << 5;
+/// Floating I/O bus sentinel read from `0x64` when no physical i8042 controller is present.
+pub const STATUS_BUS_ABSENT: u8 = 0xFF;
 
 /// Read Controller Configuration Byte command.
 pub const CMD_READ_CONFIG: u8 = 0x20;
@@ -60,6 +62,8 @@ const MAX_FLUSH_BYTES: usize = 32;
 pub enum Ps2Fault {
     /// Underlying confined `PortBus` rejected the access.
     Bus(BusFault),
+    /// Floating I/O bus (`0xFF` on `0x64`) indicates no physical i8042 controller is present.
+    ControllerAbsent,
     /// Controller input or output buffer did not become ready within its spin budget.
     Timeout,
 }
@@ -68,6 +72,9 @@ impl fmt::Display for Ps2Fault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Bus(err) => write!(f, "PS/2 port bus fault: {err}"),
+            Self::ControllerAbsent => {
+                f.write_str("no i8042 PS/2 controller present (floating bus)")
+            }
             Self::Timeout => f.write_str("i8042 PS/2 controller poll timed out"),
         }
     }
@@ -120,6 +127,9 @@ impl<D: PortBus, C: PortBus> I8042Controller<D, C> {
     /// activates keyboard scanning, and puts the auxiliary mouse / Elantech touchpad into
     /// standard 3-byte streaming mode (`0xF6`, `0xF4`).
     pub fn initialize(&mut self) -> Result<(), Ps2Fault> {
+        if self.cmd.read_u8(PS2_STATUS_CMD_PORT)? == STATUS_BUS_ABSENT {
+            return Err(Ps2Fault::ControllerAbsent);
+        }
         self.write_command(CMD_DISABLE_KBD)?;
         self.write_command(CMD_DISABLE_AUX)?;
         self.flush_output_buffer()?;
@@ -154,7 +164,7 @@ impl<D: PortBus, C: PortBus> I8042Controller<D, C> {
     /// [`Ps2PacketByte`] from `0x60` if `STATUS_OUTPUT_FULL` is set.
     pub fn poll_byte(&mut self) -> Result<Option<Ps2PacketByte>, Ps2Fault> {
         let status = self.cmd.read_u8(PS2_STATUS_CMD_PORT)?;
-        if (status & STATUS_OUTPUT_FULL) == 0 {
+        if status == STATUS_BUS_ABSENT || (status & STATUS_OUTPUT_FULL) == 0 {
             return Ok(None);
         }
         let byte = self.data.read_u8(PS2_DATA_PORT)?;
@@ -348,5 +358,18 @@ mod tests {
         let cmd = BoundedPortBus::new(FakePortBus::<4>::new(), PS2_STATUS_CMD_PORT, 1);
         let mut ctrl = I8042Controller::new(data, cmd);
         assert_eq!(ctrl.initialize(), Err(Ps2Fault::Bus(BusFault::OutOfRange)));
+    }
+
+    #[test]
+    fn i8042_detects_absent_controller_on_floating_0xff_bus() {
+        let mut data = FakePortBus::<4>::new();
+        let mut cmd = FakePortBus::<4>::new();
+        cmd.preload(PS2_STATUS_CMD_PORT, u32::from(STATUS_BUS_ABSENT));
+        let mut ctrl = I8042Controller::new(
+            BoundedPortBus::new(&mut data, PS2_DATA_PORT, 1),
+            BoundedPortBus::new(&mut cmd, PS2_STATUS_CMD_PORT, 1),
+        );
+        assert_eq!(ctrl.initialize(), Err(Ps2Fault::ControllerAbsent));
+        assert_eq!(ctrl.poll_byte().unwrap(), None);
     }
 }

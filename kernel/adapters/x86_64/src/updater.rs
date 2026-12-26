@@ -29,14 +29,12 @@ use badger_compositor::{
 };
 #[cfg(feature = "profile-desktop")]
 use badger_desktop::{InstallerOutcome, InstallerProbe, InstallerWizard};
-#[cfg(feature = "profile-desktop")]
-use badger_ps2::Ps2Event;
 
 use crate::ahci_hw::{AhciProbeFault, ProbedSataDisk, SataAhciProbe};
 #[cfg(feature = "profile-desktop")]
 use crate::clock::LiveRtcClock;
 #[cfg(feature = "profile-desktop")]
-use crate::display::{FrameDemand, HardwareConsole, HardwareConsoleHost, X86Ps2Port};
+use crate::display::{ConsoleInputEvent, FrameDemand, HardwareConsole, HardwareConsoleHost};
 use crate::power::{AcpiPowerMachine, IrqIdleSleep};
 #[cfg(feature = "profile-desktop")]
 use crate::trap;
@@ -593,7 +591,7 @@ impl<P: PortBus> SerialInstallerRunner<'_, P> {
 #[cfg(feature = "profile-desktop")]
 struct GraphicalUpdateProgress<'c, 's> {
     serial: SerialUpdateProgress<'c>,
-    console: &'c mut HardwareConsole<'s, X86Ps2Port, X86Ps2Port>,
+    console: &'c mut HardwareConsole<'s>,
     wizard: &'c mut InstallerWizard,
     board: &'c mut InstallerBoard,
     last_drawn: Option<InstallerProgress>,
@@ -603,7 +601,7 @@ struct GraphicalUpdateProgress<'c, 's> {
 impl<'c, 's> GraphicalUpdateProgress<'c, 's> {
     fn new(
         serial_console: &'c mut dyn Console,
-        console: &'c mut HardwareConsole<'s, X86Ps2Port, X86Ps2Port>,
+        console: &'c mut HardwareConsole<'s>,
         wizard: &'c mut InstallerWizard,
         board: &'c mut InstallerBoard,
     ) -> Self {
@@ -653,7 +651,7 @@ impl UpdateProgress for GraphicalUpdateProgress<'_, '_> {
 /// Presents `wizard` onto `console` according to `demand` (single shared presentation path).
 #[cfg(feature = "profile-desktop")]
 fn present_installer_frame(
-    console: &mut HardwareConsole<'_, X86Ps2Port, X86Ps2Port>,
+    console: &mut HardwareConsole<'_>,
     wizard: &InstallerWizard,
     demand: FrameDemand,
 ) {
@@ -721,7 +719,7 @@ impl InstallerBoard {
 /// code-free primary constructor).
 #[cfg(feature = "profile-desktop")]
 struct GraphicalInstallerRunner<'t, 'a, 's, P> {
-    console: HardwareConsole<'s, X86Ps2Port, X86Ps2Port>,
+    console: HardwareConsole<'s>,
     wizard: InstallerWizard,
     session: InstallSession<'t, 'a>,
     serial_io: (&'t mut dyn Console, SerialControlPort<P>),
@@ -732,7 +730,7 @@ struct GraphicalInstallerRunner<'t, 'a, 's, P> {
 impl<'t, 'a, 's, P> GraphicalInstallerRunner<'t, 'a, 's, P> {
     /// Code-free primary constructor.
     const fn new(
-        console: HardwareConsole<'s, X86Ps2Port, X86Ps2Port>,
+        console: HardwareConsole<'s>,
         wizard: InstallerWizard,
         session: InstallSession<'t, 'a>,
         serial_io: (&'t mut dyn Console, SerialControlPort<P>),
@@ -749,7 +747,7 @@ impl<'t, 'a, 's, P> GraphicalInstallerRunner<'t, 'a, 's, P> {
 
     /// Secondary constructor assembling [`InstallerWizard`] and [`InstallSession`] from a probe.
     fn from_probe(
-        console: HardwareConsole<'s, X86Ps2Port, X86Ps2Port>,
+        console: HardwareConsole<'s>,
         probe_result: Result<&'t mut LiveInstallTarget<'a>, ProbeFailure>,
         serial: &'t mut dyn Console,
         control: SerialControlPort<P>,
@@ -784,10 +782,10 @@ impl<P: PortBus> GraphicalInstallerRunner<'_, '_, '_, P> {
             let mut demand = FrameDemand::Idle;
             while let Some(ev) = self.console.next_event() {
                 match ev {
-                    Ps2Event::PointerMoved { .. } => {
+                    ConsoleInputEvent::PointerMoved { .. } => {
                         demand = demand.merge(FrameDemand::CursorOnly);
                     }
-                    Ps2Event::Input(input) => {
+                    ConsoleInputEvent::Input(input) => {
                         self.board.handle_emergency_shortcut(input);
                         let screen = self.console.screen();
                         match self.wizard.apply(input, screen) {
@@ -890,16 +888,17 @@ pub fn run_usb_disk_updater(
     #[cfg(feature = "profile-desktop")]
     if let Some(fb_info) = boot_info.framebuffer() {
         if let Some(pixels) = crate::desktop_boot::map_framebuffer_slice(fb_info, phys_offset) {
-            let _ = HardwareConsoleHost::new(fb_info, pixels).launch(|console| {
-                GraphicalInstallerRunner::from_probe(
-                    console,
-                    probe.as_mut().map_err(|err| *err),
-                    serial_console,
-                    SerialControlPort::com1(),
-                    power,
-                )
-                .run()
-            });
+            let _ = HardwareConsoleHost::new(fb_info, pixels, boot_info, phys_offset, topology)
+                .launch(|console| {
+                    GraphicalInstallerRunner::from_probe(
+                        console,
+                        probe.as_mut().map_err(|err| *err),
+                        serial_console,
+                        SerialControlPort::com1(),
+                        power,
+                    )
+                    .run()
+                });
         }
     }
 

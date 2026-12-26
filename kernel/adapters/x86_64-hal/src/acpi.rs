@@ -1388,7 +1388,11 @@ impl<M: AcpiMemory> AcpiDiscovery for AcpiTables<M> {
                 MADT_SIGNATURE => madt_location = Some((table_phys, hdr.length())),
                 DMAR_SIGNATURE => dmar_location = Some((table_phys, hdr.length())),
                 IVRS_SIGNATURE => ivrs_location = Some((table_phys, hdr.length())),
-                HPET_SIGNATURE => hpet_location = Some((table_phys, hdr.length())),
+                HPET_SIGNATURE => {
+                    if hpet_location.is_none() {
+                        hpet_location = Some((table_phys, hdr.length()));
+                    }
+                }
                 MCFG_SIGNATURE => mcfg_location = Some((table_phys, hdr.length())),
                 FACP_SIGNATURE => fadt_location = Some((table_phys, hdr.length())),
                 _ => {}
@@ -1807,6 +1811,41 @@ mod tests {
         assert_eq!(hpet.comparator_count(), 3);
         assert!(hpet.is_counter_64bit());
         assert_eq!(hpet.minimum_tick(), 128);
+    }
+
+    #[test]
+    fn acpi_preserves_first_hpet_when_multiple_hpet_tables_exist() {
+        let base = 0x000E_0000u64;
+        let rsdp_phys = base;
+        let xsdt_phys = base + 0x100;
+        let madt_phys = base + 0x200;
+        let hpet1_phys = base + 0x300;
+        let hpet2_phys = base + 0x380;
+
+        let mut fixture = AcpiFixture::<2048>::new(base);
+        fixture.install_rsdp(rsdp_phys, xsdt_phys);
+        let mut xsdt_payload = [0u8; 24];
+        xsdt_payload[0..8].copy_from_slice(&madt_phys.to_le_bytes());
+        xsdt_payload[8..16].copy_from_slice(&hpet1_phys.to_le_bytes());
+        xsdt_payload[16..24].copy_from_slice(&hpet2_phys.to_le_bytes());
+        fixture.install_sdt(xsdt_phys, XSDT_SIGNATURE, 1, &xsdt_payload);
+        fixture.install_sdt(madt_phys, MADT_SIGNATURE, 4, &[0u8; 8]);
+
+        let mut hpet1 = [0u8; 20];
+        hpet1[0..4].copy_from_slice(&((2u32 << 8) | (1 << 13)).to_le_bytes());
+        hpet1[8..16].copy_from_slice(&0xFED0_0000u64.to_le_bytes());
+        fixture.install_sdt(hpet1_phys, HPET_SIGNATURE, 1, &hpet1);
+
+        let mut hpet2 = [0u8; 20];
+        hpet2[0..4].copy_from_slice(&((1u32 << 8) | (1 << 13)).to_le_bytes());
+        hpet2[8..16].copy_from_slice(&0xFED0_1000u64.to_le_bytes());
+        fixture.install_sdt(hpet2_phys, HPET_SIGNATURE, 1, &hpet2);
+
+        let mut acpi = ChecksumVerifiedAcpi::new(AcpiTables::new(&fixture.memory), &fixture.memory);
+        let topology = acpi.discover(rsdp_phys).unwrap();
+        let hpet = topology.hpet().expect("discovered primary HPET");
+        assert_eq!(hpet.phys_base(), 0xFED0_0000);
+        assert_eq!(hpet.comparator_count(), 3);
     }
 
     #[test]

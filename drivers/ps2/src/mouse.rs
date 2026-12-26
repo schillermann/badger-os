@@ -107,6 +107,12 @@ impl Ps2Mouse {
         (self.x, self.y)
     }
 
+    /// Synchronizes cursor coordinates (clamped to display bounds) with another pointer source.
+    pub fn set_cursor(&mut self, x: u32, y: u32) {
+        self.x = Self::clamp_axis(x as i32, self.width);
+        self.y = Self::clamp_axis(y as i32, self.height);
+    }
+
     /// Updates clamping bounds after a display geometry change.
     pub fn set_bounds(&mut self, width: u32, height: u32) {
         self.width = width;
