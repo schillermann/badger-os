@@ -5,7 +5,10 @@ use core::arch::asm;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use badger_compositor::{Color, Framebuffer, InputEvent, Rect};
+use badger_compositor::{
+    Color, Framebuffer, InputEvent, Rect, ViewportFramebuffer, VirtualKeyTap, VirtualKeyboard,
+    VirtualKeyboardLayout, VisualPreferences,
+};
 use badger_desktop::{KeyboardLayout, ScreenSize};
 use badger_ps2::{
     I8042Controller, Ps2Event, Ps2InputDevice, Ps2Layout, Ps2PacketByte, PS2_DATA_PORT,
@@ -467,31 +470,100 @@ impl KeyboardConsoleInput for CombinedConsoleInput<'_> {
     }
 }
 
-/// Cohesive 3-field hardware console bundling framebuffer scanout, polymorphic input (`PS/2` +
-/// `USB xHCI-HID` + `I²C-HID touchscreen`), and the saved-patch software cursor sprite (`R14`,
-/// `R15` — zero generics).
+/// Permanently docked bottom on-screen keyboard state enabled strictly when a bare-metal
+/// touchscreen is attached (3 cohesive fields, zero generics, `R14`, `R15`).
+struct DockedKeyboard {
+    keyboard: VirtualKeyboard,
+    visual: VisualPreferences,
+    dirty: bool,
+}
+
+impl DockedKeyboard {
+    const fn new() -> Self {
+        Self {
+            keyboard: VirtualKeyboard::new(VirtualKeyboardLayout::UsQwerty),
+            visual: VisualPreferences::standard(),
+            dirty: false,
+        }
+    }
+
+    fn sync_layout(&mut self, layout: KeyboardLayout) {
+        let desired = match layout {
+            KeyboardLayout::UsQwerty => VirtualKeyboardLayout::UsQwerty,
+            KeyboardLayout::DeQwertz => VirtualKeyboardLayout::DeQwertz,
+        };
+        if self.keyboard.set_layout(desired) {
+            self.dirty = true;
+        }
+    }
+
+    fn sync_visual(&mut self, visual: VisualPreferences) {
+        if self.visual != visual {
+            self.visual = visual;
+            self.dirty = true;
+        }
+    }
+
+    fn take_dirty(&mut self) -> bool {
+        core::mem::replace(&mut self.dirty, false)
+    }
+
+    fn tap(&mut self, panel: Rect, x: u32, y: u32) -> VirtualKeyTap {
+        let tap = self.keyboard.tap(panel, x, y);
+        if matches!(
+            tap,
+            VirtualKeyTap::ModifierToggled
+                | VirtualKeyTap::Key {
+                    modifiers_changed: true,
+                    ..
+                }
+        ) {
+            self.dirty = true;
+        }
+        tap
+    }
+
+    fn draw_into(&self, mut fb: &mut dyn Framebuffer, panel: Rect) {
+        self.keyboard
+            .draw_into(&mut fb, panel, self.visual.resolved_theme());
+    }
+}
+
+/// Cohesive 4-field hardware console bundling framebuffer scanout, polymorphic input (`PS/2` +
+/// `USB xHCI-HID` + `I²C-HID touchscreen`), the saved-patch software cursor sprite, and an
+/// optional docked touch [`VirtualKeyboard`] (`R14`, `R15` — zero generics).
 pub(crate) struct HardwareConsole<'s> {
     surface: &'s mut dyn PresentableSurface,
     input: &'s mut dyn KeyboardConsoleInput,
     cursor: CursorOverlay,
+    keyboard: Option<DockedKeyboard>,
 }
 
 impl<'s> HardwareConsole<'s> {
-    pub(crate) fn new(
+    fn new(
         surface: &'s mut dyn PresentableSurface,
         input: &'s mut dyn KeyboardConsoleInput,
         cursor: CursorOverlay,
+        keyboard: Option<DockedKeyboard>,
     ) -> Self {
         Self {
             surface,
             input,
             cursor,
+            keyboard,
         }
     }
 
     pub(crate) fn screen(&mut self) -> ScreenSize {
         let fb = self.surface.canvas();
-        ScreenSize::new(fb.width(), fb.height())
+        let w = fb.width();
+        let h = fb.height();
+        let view_h = if self.keyboard.is_some() {
+            VirtualKeyboard::viewport_height(h)
+        } else {
+            h
+        };
+        ScreenSize::new(w, view_h)
     }
 
     pub(crate) fn cursor_moved(&self) -> bool {
@@ -501,16 +573,60 @@ impl<'s> HardwareConsole<'s> {
 
     pub(crate) fn sync_layout(&mut self, layout: KeyboardLayout) {
         self.input.sync_layout(layout);
+        if let Some(kbd) = &mut self.keyboard {
+            kbd.sync_layout(layout);
+        }
+    }
+
+    pub(crate) fn sync_visual(&mut self, visual: VisualPreferences) {
+        if let Some(kbd) = &mut self.keyboard {
+            kbd.sync_visual(visual);
+        }
     }
 
     pub(crate) fn next_event(&mut self) -> Option<ConsoleInputEvent> {
-        self.input.next_event()
+        loop {
+            let ev = self.input.next_event()?;
+            let Some(kbd) = self.keyboard.as_mut() else {
+                return Some(ev);
+            };
+            let ConsoleInputEvent::Input(InputEvent::PointerClick { x, y }) = ev else {
+                return Some(ev);
+            };
+            let fb = self.surface.canvas();
+            let panel = VirtualKeyboard::panel_rect(fb.width(), fb.height());
+            if !panel.contains(x, y) {
+                return Some(ev);
+            }
+            if let VirtualKeyTap::Key { stroke, .. } = kbd.tap(panel, x, y) {
+                return Some(ConsoleInputEvent::Input(InputEvent::Key(stroke)));
+            }
+        }
     }
 
     pub(crate) fn present_full<F: FnOnce(&mut dyn Framebuffer)>(&mut self, paint: F) {
         let (nx, ny) = self.input.cursor();
-        self.cursor.restore(self.surface.canvas());
-        paint(self.surface.canvas());
+        if let Some(kbd) = &mut self.keyboard {
+            let _ = kbd.take_dirty();
+        }
+        {
+            let fb = self.surface.canvas();
+            self.cursor.restore(fb);
+            if let Some(kbd) = &self.keyboard {
+                let full_w = fb.width();
+                let full_h = fb.height();
+                let view_h = VirtualKeyboard::viewport_height(full_h);
+                let panel = VirtualKeyboard::panel_rect(full_w, full_h);
+                {
+                    let mut viewport =
+                        ViewportFramebuffer::new(&mut *fb, Rect::new(0, 0, full_w, view_h));
+                    paint(&mut viewport);
+                }
+                kbd.draw_into(fb, panel);
+            } else {
+                paint(fb);
+            }
+        }
         self.cursor.present_over(self.surface, nx, ny);
     }
 
@@ -519,8 +635,17 @@ impl<'s> HardwareConsole<'s> {
         demand: FrameDemand,
         paint: F,
     ) {
+        let effective = if self
+            .keyboard
+            .as_mut()
+            .is_some_and(DockedKeyboard::take_dirty)
+        {
+            demand.merge(FrameDemand::FullFrame)
+        } else {
+            demand
+        };
         let (nx, ny) = self.input.cursor();
-        match demand {
+        match effective {
             FrameDemand::FullFrame => self.present_full(paint),
             FrameDemand::CursorOnly => {
                 if !self.cursor.move_and_present(self.surface, nx, ny) {
@@ -613,6 +738,8 @@ impl<'a> HardwareConsoleHost<'a> {
         let mut i2c_touch = X86I2cTouchDiscovery::new(self.phys_offset, self.topology)
             .attach(self.fb_info.width(), self.fb_info.height());
 
+        let docked_keyboard = i2c_touch.as_ref().map(|_| DockedKeyboard::new());
+
         let center = (self.fb_info.width() / 2, self.fb_info.height() / 2);
         let mut combined = CombinedConsoleInput::new(
             [
@@ -629,7 +756,12 @@ impl<'a> HardwareConsoleHost<'a> {
             center,
         );
         let (cx, cy) = combined.cursor();
-        let console = HardwareConsole::new(surface, &mut combined, CursorOverlay::new(cx, cy));
+        let console = HardwareConsole::new(
+            surface,
+            &mut combined,
+            CursorOverlay::new(cx, cy),
+            docked_keyboard,
+        );
         Some(session(console))
     }
 }

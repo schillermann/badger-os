@@ -654,6 +654,104 @@ impl<F: Framebuffer> Framebuffer for ClippedFramebuffer<F> {
     }
 }
 
+/// [`Framebuffer`] decorator exposing a sub-rectangle `viewport` as an independent local
+/// `(0..viewport.width(), 0..viewport.height())` surface, clamped strictly inside `origin`.
+pub struct ViewportFramebuffer<F> {
+    origin: F,
+    viewport: Rect,
+}
+
+impl<F> ViewportFramebuffer<F> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: F, viewport: Rect) -> Self {
+        Self { origin, viewport }
+    }
+
+    /// Configured viewport rectangle inside `origin`.
+    #[must_use]
+    pub const fn viewport(&self) -> Rect {
+        self.viewport
+    }
+
+    /// Borrows the wrapped [`Framebuffer`].
+    #[must_use]
+    pub const fn origin(&self) -> &F {
+        &self.origin
+    }
+}
+
+impl<F: Framebuffer> Framebuffer for ViewportFramebuffer<F> {
+    fn width(&self) -> u32 {
+        self.viewport
+            .width()
+            .min(self.origin.width().saturating_sub(self.viewport.x()))
+    }
+
+    fn height(&self) -> u32 {
+        self.viewport
+            .height()
+            .min(self.origin.height().saturating_sub(self.viewport.y()))
+    }
+
+    fn put_pixel(&mut self, x: u32, y: u32, color: Color) {
+        if x < self.width() && y < self.height() {
+            self.origin.put_pixel(
+                self.viewport.x().saturating_add(x),
+                self.viewport.y().saturating_add(y),
+                color,
+            );
+        }
+    }
+
+    fn get_pixel(&self, x: u32, y: u32) -> Color {
+        if x < self.width() && y < self.height() {
+            self.origin.get_pixel(
+                self.viewport.x().saturating_add(x),
+                self.viewport.y().saturating_add(y),
+            )
+        } else {
+            Color::TRANSPARENT
+        }
+    }
+
+    fn blend_pixel(&mut self, x: u32, y: u32, color: Color) {
+        if x < self.width() && y < self.height() {
+            self.origin.blend_pixel(
+                self.viewport.x().saturating_add(x),
+                self.viewport.y().saturating_add(y),
+                color,
+            );
+        }
+    }
+
+    fn fill_rect(&mut self, rect: Rect, color: Color) {
+        let local = Rect::new(0, 0, self.width(), self.height()).intersect(rect);
+        if local.is_empty() {
+            return;
+        }
+        let translated = Rect::new(
+            self.viewport.x().saturating_add(local.x()),
+            self.viewport.y().saturating_add(local.y()),
+            local.width(),
+            local.height(),
+        );
+        self.origin.fill_rect(translated, color);
+    }
+
+    fn blit_row(&mut self, x: u32, y: u32, pixels: &[u32]) {
+        if pixels.is_empty() || y >= self.height() || x >= self.width() {
+            return;
+        }
+        let count = pixels.len().min((self.width() - x) as usize);
+        self.origin.blit_row(
+            self.viewport.x().saturating_add(x),
+            self.viewport.y().saturating_add(y),
+            &pixels[..count],
+        );
+    }
+}
+
 /// [`Framebuffer`] decorator tracking the minimal dirty bounding [`Rect`] modified since the
 /// last flush (enabling minimal `virtio-gpu` / HDMI damage uploads).
 pub struct DirtyTrackedFramebuffer<F> {
@@ -901,5 +999,24 @@ mod tests {
         let semi = Color::argb(128, 255, 0, 0);
         let blended = semi.blend_over(Color::rgb(0, 0, 255));
         assert!(blended.red() > 120 && blended.blue() > 120);
+    }
+
+    #[test]
+    fn viewport_framebuffer_projects_local_coordinates_and_clamps_bounds() {
+        let mut fb = FakeFramebuffer::<64>::new(8, 8).unwrap();
+        let accent = Color::rgb(0x10, 0x80, 0xF0);
+        {
+            let mut vp = ViewportFramebuffer::new(&mut fb, Rect::new(2, 1, 4, 5));
+            assert_eq!(vp.width(), 4);
+            assert_eq!(vp.height(), 5);
+            vp.fill_rect(Rect::new(0, 0, 10, 10), accent);
+            assert_eq!(vp.get_pixel(0, 0), accent);
+            assert_eq!(vp.get_pixel(4, 0), Color::TRANSPARENT);
+        }
+        assert_eq!(fb.get_pixel(1, 1), Color::TRANSPARENT);
+        assert_eq!(fb.get_pixel(2, 1), accent);
+        assert_eq!(fb.get_pixel(5, 5), accent);
+        assert_eq!(fb.get_pixel(6, 5), Color::TRANSPARENT);
+        assert_eq!(fb.get_pixel(2, 6), Color::TRANSPARENT);
     }
 }

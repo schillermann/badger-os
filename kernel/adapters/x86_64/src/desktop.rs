@@ -451,6 +451,8 @@ impl<'s, 'g> InteractiveDesktop<'s, 'g> {
     }
 
     fn run(mut self) -> ! {
+        self.console.sync_layout(self.gated.active_keyboard());
+        self.console.sync_visual(self.gated.active_visual());
         self.present_full_frame();
         loop {
             let demand = self.poll_demand();
@@ -500,6 +502,7 @@ impl<'s, 'g> InteractiveDesktop<'s, 'g> {
         let changed = self.gated.apply(input, screen);
         if changed {
             self.console.sync_layout(self.gated.active_keyboard());
+            self.console.sync_visual(self.gated.active_visual());
         }
         changed
     }

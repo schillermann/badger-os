@@ -886,6 +886,12 @@ impl<'a, P, A> GatedDesktop<'a, P, A> {
         self.env.settings.get().keyboard()
     }
 
+    /// Active visual & accessibility [`VisualPreferences`].
+    #[must_use]
+    pub fn active_visual(&self) -> VisualPreferences {
+        self.env.settings.get().visual()
+    }
+
     fn sync_operator_users(&mut self, active: UserId) {
         let auth_mode = match self.env.policy {
             SessionPolicy::LiveDemo(_) => OperatorAuthMode::EphemeralLiveDemo,

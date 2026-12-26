@@ -2256,3 +2256,151 @@ fn surface_pro3_i2c_hid_touch_tap_opens_intent_search_on_gated_desktop() {
     let desktop = gated.active_desktop().expect("active desktop");
     assert_eq!(desktop.search_visibility(), SearchVisibility::Open);
 }
+
+#[test]
+fn x86_64_surface_pro_3_docked_virtual_keyboard_types_and_toggles_text_editor_modes() {
+    use core::cell::RefCell;
+
+    use badger_compositor::{
+        AppHost, Framebuffer, InputEvent, KeyCap, KeyCode, Rect, SearchVisibility,
+        SliceFramebuffer, StatusTelemetry, ViewportFramebuffer, VirtualKeyTap, VirtualKeyboard,
+        VirtualKeyboardLayout,
+    };
+    use badger_core::FakeMachinePower;
+    use badger_desktop::{
+        AccountVault, DesktopHostSlot, DesktopStorageSlots, GatedDesktop, MountedDesktop,
+        ScreenSize, WelcomeNote,
+    };
+    use badger_storage::{
+        ChaCha20Poly1305, EncryptedRealmVault, ObjectStore, PersistentRealmVault,
+    };
+    use badger_store::{BlockDevice as StoreBlockDevice, FakeRamDisk, LogStore};
+
+    const W: u32 = 1024;
+    const H: u32 = 768;
+    let view_h = VirtualKeyboard::viewport_height(H);
+    let panel = VirtualKeyboard::panel_rect(W, H);
+    let screen = ScreenSize::new(W, view_h);
+
+    let mut disk = FakeRamDisk::<128>::new();
+    let dyn_disk: &mut dyn StoreBlockDevice = &mut disk;
+    let store = LogStore::<&mut dyn StoreBlockDevice, 128, 32, 32, 8>::format(dyn_disk, 6).unwrap();
+    let vault_cell = RefCell::new(EncryptedRealmVault::<_, _, 8, 8, 4, 8, 1024, 1536>::open(
+        store,
+        ChaCha20Poly1305::new(),
+        0x5350_3008,
+    ));
+    let demo = AccountVault::new(&mut *vault_cell.borrow_mut())
+        .provision_live_demo(0x5350_3008)
+        .unwrap();
+    let dyn_store: &RefCell<dyn ObjectStore + '_> = &vault_cell;
+    let dyn_vault: &RefCell<dyn PersistentRealmVault + '_> = &vault_cell;
+    let mut storage = DesktopStorageSlots::new();
+    let mut host_slot = DesktopHostSlot::new();
+    let mounted = MountedDesktop::mount(dyn_store, &mut storage, &mut host_slot).unwrap();
+    let mut gated = GatedDesktop::live_demo_welcome(
+        mounted,
+        FakeMachinePower::new(),
+        dyn_vault,
+        demo,
+        WelcomeNote::new("Touch Note", "Surface Pro 3", "hello"),
+    );
+    let mut kbd = VirtualKeyboard::new(VirtualKeyboardLayout::UsQwerty);
+
+    // 1. Render split screen: desktop in top ViewportFramebuffer + docked VirtualKeyboard below.
+    let mut pixels = vec![0u32; (W * H) as usize];
+    let mut fb = SliceFramebuffer::new(&mut pixels, W, H).unwrap();
+    {
+        let mut viewport = ViewportFramebuffer::new(&mut fb, Rect::new(0, 0, W, view_h));
+        let _ = gated.render_into(
+            &mut viewport,
+            StatusTelemetry::without_date("12:00", false, 100),
+        );
+    }
+    kbd.draw_into(&mut fb, panel, gated.active_visual().resolved_theme());
+    assert_ne!(fb.get_pixel(16, 16).raw(), 0);
+    assert_ne!(fb.get_pixel(panel.x() + 24, panel.y() + 24).raw(), 0);
+
+    // 2. Type "Hi" via sticky SHIFT + 'h', then 'i' into the focused text editor (Write mode).
+    let (sx, sy) = kbd.shift_center(panel).unwrap();
+    assert_eq!(kbd.tap(panel, sx, sy), VirtualKeyTap::ModifierToggled);
+
+    let (hx, hy) = kbd
+        .key_center(panel, KeyCode::Char(KeyCap::ascii_letter('h')))
+        .unwrap();
+    let VirtualKeyTap::Key {
+        stroke: h_stroke,
+        modifiers_changed,
+    } = kbd.tap(panel, hx, hy)
+    else {
+        panic!("expected 'H' key stroke");
+    };
+    assert!(modifiers_changed);
+    assert!(gated.apply(InputEvent::Key(h_stroke), screen));
+
+    let (ix, iy) = kbd
+        .key_center(panel, KeyCode::Char(KeyCap::ascii_letter('i')))
+        .unwrap();
+    let VirtualKeyTap::Key {
+        stroke: i_stroke, ..
+    } = kbd.tap(panel, ix, iy)
+    else {
+        panic!("expected 'i' key stroke");
+    };
+    assert!(gated.apply(InputEvent::Key(i_stroke), screen));
+
+    let focused_id = gated
+        .active_desktop()
+        .expect("active desktop")
+        .workspace()
+        .focused_id()
+        .expect("focused welcome note");
+    assert_eq!(gated.apps().note_text(focused_id), Some("Hihello"));
+    assert_eq!(
+        gated
+            .apps()
+            .shortcut_sheet(focused_id)
+            .expect("write shortcut sheet")
+            .title(),
+        "TEXT · WRITE"
+    );
+
+    // 3. Tap ESC on the virtual keyboard -> switches badger-text to Navigate mode.
+    let (ex, ey) = kbd.key_center(panel, KeyCode::Escape).unwrap();
+    let VirtualKeyTap::Key {
+        stroke: esc_stroke, ..
+    } = kbd.tap(panel, ex, ey)
+    else {
+        panic!("expected Escape key stroke");
+    };
+    assert!(gated.apply(InputEvent::Key(esc_stroke), screen));
+    assert_eq!(
+        gated
+            .apps()
+            .shortcut_sheet(focused_id)
+            .expect("navigate shortcut sheet")
+            .title(),
+        "TEXT · NAVI"
+    );
+
+    // 4. Tap sticky ALT + SPACE on the virtual keyboard -> opens Intent Search.
+    let (ax, ay) = kbd.alt_center(panel).unwrap();
+    assert_eq!(kbd.tap(panel, ax, ay), VirtualKeyTap::ModifierToggled);
+    let (sp_x, sp_y) = kbd
+        .key_center(panel, KeyCode::Char(KeyCap::uniform(' ')))
+        .unwrap();
+    let VirtualKeyTap::Key {
+        stroke: alt_space, ..
+    } = kbd.tap(panel, sp_x, sp_y)
+    else {
+        panic!("expected Alt+Space key stroke");
+    };
+    assert!(gated.apply(InputEvent::Key(alt_space), screen));
+    assert_eq!(
+        gated
+            .active_desktop()
+            .expect("active desktop")
+            .search_visibility(),
+        SearchVisibility::Open
+    );
+}

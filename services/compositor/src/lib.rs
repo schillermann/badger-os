@@ -27,6 +27,7 @@
 
 pub mod app;
 mod font;
+pub mod keyboard;
 pub mod layer;
 pub mod scene;
 pub mod shape;
@@ -46,6 +47,7 @@ pub use font::{
     Latin1GlyphMap, LatinExtrasGlyphs, LowercaseAsciiGlyphs, ProgressDots, PunctuationGlyphs,
     RoundedBox, RoundedOutline, ScaledFont, SystemFont, TextRun, UppercaseAsciiGlyphs,
 };
+pub use keyboard::{VirtualKeyTap, VirtualKeyboard, VirtualKeyboardLayout};
 pub use layer::{
     CardBody, CommandBarLayer, DesktopCompositor, ErrorModalLayer, FirstBootCompositor,
     GateCanvasLayer, GateCardLayer, GateLayer, GatePowerLayer, GateRenderReport,
@@ -92,6 +94,7 @@ pub use shape::{
 pub use surface::{
     ClippedFramebuffer, Color, CountedFramebuffer, DirtyTrackedFramebuffer, Drawable,
     FakeFramebuffer, Framebuffer, PixelChecksum, Rect, SliceFramebuffer, SurfaceFault,
+    ViewportFramebuffer,
 };
 pub use theme::{DesktopTheme, TextScale, ThemeMode, VisualPreferences};
 pub use ui::{
