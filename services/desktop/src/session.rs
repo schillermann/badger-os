@@ -4,15 +4,15 @@
 use badger_abi::{LanguageTag, TaskStatus};
 use badger_calc::BudgetedCalcAnswer;
 use badger_compositor::{
-    AbsentControls, AppHost, AppInput, CardBody, CardHeaderPointerControls, Chrome, ControlsChain,
-    DesktopCommand, DesktopCompositor, DesktopControls, DesktopKeyControls, DesktopLayoutMetrics,
-    DesktopScene, DesktopStrings, ErrorModalControls, ErrorModalState, ErrorNoticeKind, Font,
-    Framebuffer, HeaderItem, HeaderLayout, HitRegion, InputEvent, IntentPointerControls,
-    IntentPointerMode, KeyCode, NavFocus, PointerControls, PowerAction, PowerModalControls,
-    PowerModalPointerControls, RailPeek, RailPointerControls, Rect, ResponsiveSplitLayout,
-    SearchVisibility, ShortcutPopupControls, ShortcutPopupState, SoftWrappedLayout,
-    SplitFocusControls, StatusBarLayout, StatusTelemetry, UiFrame, UiGeometry, UiLayout, UiNode,
-    VerticalDirection, VisualPreferences, DEFAULT_RAIL_PEEK_MS,
+    AbsentControls, AppHost, AppInput, CardBody, CardHeaderPointerControls, CardUiLayout, Chrome,
+    ControlsChain, DesktopCommand, DesktopCompositor, DesktopControls, DesktopKeyControls,
+    DesktopLayoutMetrics, DesktopScene, DesktopStrings, ErrorModalControls, ErrorModalState,
+    ErrorNoticeKind, Font, Framebuffer, HeaderItem, HeaderLayout, HitRegion, InputEvent,
+    IntentPointerControls, IntentPointerMode, KeyCode, NavFocus, PointerControls, PowerAction,
+    PowerModalControls, PowerModalPointerControls, RailPeek, RailPointerControls, Rect,
+    SearchVisibility, ShortcutPopupControls, ShortcutPopupState, SplitFocusControls,
+    StatusTelemetry, UiFrame, UiGeometry, UiNode, VerticalDirection, VisualPreferences,
+    DEFAULT_RAIL_PEEK_MS,
 };
 use badger_core::PowerTransition;
 use badger_intent::{InlineAnswerLookup, Intents, StickyIntentLookup};
@@ -375,12 +375,7 @@ impl<'a> DesktopSession<'a> {
                     let Some(Ok(tree)) = apps.ui_tree(task_id) else {
                         continue;
                     };
-                    let base = UiLayout::with_ui_scale(&tree, body, ui_scale);
-                    let wrapped = SoftWrappedLayout::with_ui_scale(base, &tree, body, ui_scale);
-                    let split =
-                        ResponsiveSplitLayout::with_ui_scale(wrapped, &tree, body, ui_scale);
-                    let rects =
-                        StatusBarLayout::with_ui_scale(split, &tree, body, ui_scale).rects();
+                    let rects = CardUiLayout::with_ui_scale(&tree, body, ui_scale).rects();
                     for (i, element) in tree.elements().enumerate() {
                         match element.node() {
                             UiNode::Action { action, .. }
@@ -1186,6 +1181,33 @@ impl<'a> DesktopSession<'a> {
         DesktopCompositor::new()
             .render(&scene, &mut surface)
             .dirty()
+    }
+
+    /// Fast-path partial render updating strictly the focused unobstructed app's granted
+    /// [`UiNode::MediaSurface`] inside an already-rendered framebuffer, returning its clipped
+    /// [`Rect`] or `None` when a full viewport repaint is required.
+    #[inline(never)]
+    pub fn render_media_only(
+        &self,
+        fb: &mut dyn Framebuffer,
+        apps: &HostedApps<'_>,
+    ) -> Option<Rect> {
+        if self.nav.view_state().peek_percent() > 0 {
+            return None;
+        }
+        let task_id = self.unobstructed_focused_task()?;
+        let media = apps.media_surface(task_id)?;
+        let tree = apps.ui_tree(task_id)?.ok()?;
+        let ui_scale = self.settings.get().visual().ui_scale();
+        let mut surface = fb;
+        DesktopCompositor::new().render_media_only(
+            &self.workspace,
+            ui_scale,
+            task_id,
+            &tree,
+            media,
+            &mut surface,
+        )
     }
 }
 

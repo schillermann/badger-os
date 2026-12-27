@@ -13,10 +13,10 @@ use crate::scene::{
     CardTags, DesktopLayoutMetrics, DesktopScene, HeaderItem, HeaderLayout, NavFocus,
 };
 use crate::surface::{ClippedFramebuffer, Color, Drawable, Framebuffer, Rect};
-use crate::theme::DesktopTheme;
+use crate::theme::{DesktopTheme, UiScale};
 use crate::ui::{
-    MediaSurfaceSource, ResponsiveSplitLayout, SoftWrap, SoftWrappedLayout, StatusBarLayout,
-    TextLineStyle, UiFault, UiGeometry, UiLayout, UiNode, UiTree, UI_TABLE_ROW_HEIGHT,
+    CardUiLayout, MediaSurfaceSource, SoftWrap, TextLineStyle, UiFault, UiGeometry, UiNode, UiTree,
+    UI_TABLE_ROW_HEIGHT,
 };
 
 /// Base [`Drawable`] filling `rect` with a solid or alpha-blended `color`.
@@ -1123,13 +1123,8 @@ impl Drawable for UiTreeCanvas<'_> {
         let body_font = self.theme.body_font();
         let heading_font = self.theme.heading_font();
         let chrome_font = self.theme.chrome_font();
-        let base_layout = UiLayout::with_ui_scale(self.tree, self.body, scale);
-        let wrapped_layout =
-            SoftWrappedLayout::with_ui_scale(base_layout, self.tree, self.body, scale);
-        let split_layout =
-            ResponsiveSplitLayout::with_ui_scale(wrapped_layout, self.tree, self.body, scale);
-        let split_div_x = split_layout.split_divider_x();
-        let layout = StatusBarLayout::with_ui_scale(split_layout, self.tree, self.body, scale);
+        let layout = CardUiLayout::with_ui_scale(self.tree, self.body, scale);
+        let split_div_x = layout.split_divider_x();
         let rects = layout.rects();
         if let Some(div_x) = split_div_x {
             let pad = scale.body_padding();
@@ -1368,38 +1363,121 @@ impl<'a> MediaSurfaceBlit<'a> {
 
 impl Drawable for MediaSurfaceBlit<'_> {
     fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        const CHUNK: usize = 256;
+        const MAX_CACHED_SRC_W: usize = 512;
+
         let r = self.rect;
         let dst_w = r.width();
         let dst_h = r.height();
-        if dst_w == 0 || dst_h == 0 {
+        if dst_w == 0 || dst_h == 0 || self.src_w == 0 || self.src_h == 0 {
             return;
         }
         let sw = u32::from(self.src_w);
         let sh = u32::from(self.src_h);
         let mut region = ClippedFramebuffer::new(fb, r);
+        let mut chunk = [0u32; CHUNK];
+
         if dst_w == sw && dst_h == sh {
             for py in r.y()..r.bottom() {
-                for px in r.x()..r.right() {
-                    let local = self.source.sample(self.surface_id, px - r.x(), py - r.y());
-                    region.put_pixel(px, py, local);
+                let sy = py - r.y();
+                let mut offset = 0u32;
+                while offset < dst_w {
+                    let len = ((dst_w - offset) as usize).min(CHUNK);
+                    for (i, slot) in chunk[..len].iter_mut().enumerate() {
+                        *slot = self
+                            .source
+                            .sample(self.surface_id, offset + i as u32, sy)
+                            .raw();
+                    }
+                    region.blit_row(r.x() + offset, py, &chunk[..len]);
+                    offset += len as u32;
                 }
             }
             return;
         }
+
+        if (sw as usize) <= MAX_CACHED_SRC_W {
+            let mut src_row = [0u32; MAX_CACHED_SRC_W];
+            let mut last_sy = u32::MAX;
+            for py in r.y()..r.bottom() {
+                let sy = ((py - r.y()) * sh) / dst_h;
+                if sy != last_sy {
+                    for sx in 0..sw {
+                        src_row[sx as usize] = self.source.sample(self.surface_id, sx, sy).raw();
+                    }
+                    last_sy = sy;
+                }
+                let mut offset = 0u32;
+                while offset < dst_w {
+                    let len = ((dst_w - offset) as usize).min(CHUNK);
+                    for (i, slot) in chunk[..len].iter_mut().enumerate() {
+                        let sx = ((offset + i as u32) * sw) / dst_w;
+                        *slot = src_row[sx as usize];
+                    }
+                    region.blit_row(r.x() + offset, py, &chunk[..len]);
+                    offset += len as u32;
+                }
+            }
+            return;
+        }
+
         for py in r.y()..r.bottom() {
             let sy = ((py - r.y()) * sh) / dst_h;
             let mut last_sx = u32::MAX;
-            let mut cached = Color::TRANSPARENT;
-            for px in r.x()..r.right() {
-                let sx = ((px - r.x()) * sw) / dst_w;
-                if sx != last_sx {
-                    cached = self.source.sample(self.surface_id, sx, sy);
-                    last_sx = sx;
+            let mut cached = 0u32;
+            let mut offset = 0u32;
+            while offset < dst_w {
+                let len = ((dst_w - offset) as usize).min(CHUNK);
+                for (i, slot) in chunk[..len].iter_mut().enumerate() {
+                    let sx = ((offset + i as u32) * sw) / dst_w;
+                    if sx != last_sx {
+                        cached = self.source.sample(self.surface_id, sx, sy).raw();
+                        last_sx = sx;
+                    }
+                    *slot = cached;
                 }
-                region.put_pixel(px, py, cached);
+                region.blit_row(r.x() + offset, py, &chunk[..len]);
+                offset += len as u32;
             }
         }
     }
+}
+
+/// Fast-path partial render blitting strictly [`UiNode::MediaSurface`] elements inside `body`
+/// (clipped to `body`, matching [`UiTreeLayer`]), returning the clipped union [`Rect`] painted.
+pub(crate) fn paint_media_only<F: Framebuffer>(
+    tree: &UiTree,
+    body: Rect,
+    ui_scale: UiScale,
+    media: &dyn MediaSurfaceSource,
+    fb: &mut F,
+) -> Option<Rect> {
+    let rects = CardUiLayout::with_ui_scale(tree, body, ui_scale).rects();
+    let mut clipped = ClippedFramebuffer::new(fb, body);
+    let mut dirty: Option<Rect> = None;
+    for (i, element) in tree.elements().enumerate() {
+        let UiNode::MediaSurface {
+            surface_id,
+            width,
+            height,
+        } = element.node()
+        else {
+            continue;
+        };
+        let Some(rect) = rects.get(i) else {
+            continue;
+        };
+        let visible = rect.intersect(body);
+        if visible.is_empty() {
+            continue;
+        }
+        MediaSurfaceBlit::new(rect, media, surface_id, width, height).draw(&mut clipped);
+        dirty = Some(match dirty {
+            Some(existing) => existing.union(visible),
+            None => visible,
+        });
+    }
+    dirty
 }
 
 /// Immutable [`Drawable`] rendering a compositor-owned rejection notice when an app's [`UiTree`]

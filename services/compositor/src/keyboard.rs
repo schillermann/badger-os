@@ -8,7 +8,7 @@
 
 use crate::font::{Font, RoundedBox, RoundedOutline, SystemFont};
 use crate::scene::{KeyCap, KeyCode, KeyStroke, Modifiers};
-use crate::surface::{Color, Drawable, Framebuffer, Rect};
+use crate::surface::{ClippedFramebuffer, Color, Drawable, Framebuffer, Rect};
 use crate::theme::DesktopTheme;
 
 /// Number of horizontal rows in [`VirtualKeyboard`].
@@ -192,6 +192,19 @@ impl KeyKind {
         !matches!(self, Self::Char(_) | Self::Space)
     }
 
+    const fn is_arrow(self) -> bool {
+        matches!(
+            self,
+            Self::Special {
+                code: KeyCode::ArrowUp
+                    | KeyCode::ArrowDown
+                    | KeyCode::ArrowLeft
+                    | KeyCode::ArrowRight,
+                ..
+            }
+        )
+    }
+
     const fn is_repeatable(self) -> bool {
         matches!(
             self,
@@ -236,21 +249,18 @@ impl KeyKind {
         Some(KeyStroke::new(KeyCode::Char(cap), mods, text))
     }
 
-    fn label(self, shift: bool, symbols: bool, buf: &mut [u8; 4]) -> &str {
+    fn label(self, shift: ShiftLatch, layer: VirtualKeyLayer, buf: &mut [u8; 4]) -> &str {
         match self {
-            Self::Char(cap) => cap.resolve(shift).encode_utf8(buf),
+            Self::Char(cap) => cap.resolve(shift.is_active()).encode_utf8(buf),
             Self::Special { label, .. } => label,
             Self::Space => "SPACE",
             Self::Shift => "SHIFT",
             Self::Ctrl => "CTRL",
             Self::Alt => "ALT",
-            Self::Symbols => {
-                if symbols {
-                    "ABC"
-                } else {
-                    "SYM"
-                }
-            }
+            Self::Symbols => match layer {
+                VirtualKeyLayer::Symbols => "ABC",
+                VirtualKeyLayer::Letters => "SYM",
+            },
         }
     }
 }
@@ -525,17 +535,36 @@ struct PlacedKey {
     rect: Rect,
 }
 
-/// Immutable per-panel pixel grid layout eliminating duplicate geometry math across hit-testing
-/// and rendering.
+#[derive(Clone, Copy, Debug)]
+struct KeyMetrics {
+    gap: u32,
+    radius: u32,
+}
+
+impl KeyMetrics {
+    const fn for_panel(panel: Rect) -> Self {
+        if panel.height() >= HIDPI_PANEL_HEIGHT {
+            Self {
+                gap: HIDPI_KEY_GAP,
+                radius: HIDPI_KEY_RADIUS,
+            }
+        } else {
+            Self {
+                gap: KEY_GAP,
+                radius: KEY_RADIUS,
+            }
+        }
+    }
+}
+
+/// Immutable 4-field per-panel pixel grid layout eliminating duplicate geometry math across
+/// hit-testing and rendering (`R14`).
 #[derive(Clone, Copy, Debug)]
 struct KeyGrid {
     panel: Rect,
-    origin_x: u32,
-    origin_y: u32,
-    span_w: u32,
+    inner: Rect,
     row_h: u32,
-    gap: u32,
-    radius: u32,
+    metrics: KeyMetrics,
 }
 
 impl KeyGrid {
@@ -545,29 +574,30 @@ impl KeyGrid {
         if inner_w == 0 || inner_h == 0 {
             return None;
         }
-        let (gap, radius) = if panel.height() >= HIDPI_PANEL_HEIGHT {
-            (HIDPI_KEY_GAP, HIDPI_KEY_RADIUS)
-        } else {
-            (KEY_GAP, KEY_RADIUS)
-        };
-        let gaps_y = gap.saturating_mul((ROW_COUNT as u32).saturating_sub(1));
+        let metrics = KeyMetrics::for_panel(panel);
+        let gaps_y = metrics
+            .gap
+            .saturating_mul((ROW_COUNT as u32).saturating_sub(1));
         let usable_h = inner_h.saturating_sub(gaps_y);
         let row_h = usable_h / (ROW_COUNT as u32);
         if row_h == 0 {
             return None;
         }
         let extra_y = usable_h.saturating_sub(row_h.saturating_mul(ROW_COUNT as u32));
-        Some(Self {
-            panel,
-            origin_x: panel.x().saturating_add(PANEL_PAD_X),
-            origin_y: panel
+        let inner = Rect::new(
+            panel.x().saturating_add(PANEL_PAD_X),
+            panel
                 .y()
                 .saturating_add(PANEL_PAD_Y)
                 .saturating_add(extra_y / 2),
-            span_w: inner_w.saturating_add(gap),
+            inner_w.saturating_add(metrics.gap),
+            usable_h,
+        );
+        Some(Self {
+            panel,
+            inner,
             row_h,
-            gap,
-            radius,
+            metrics,
         })
     }
 
@@ -582,18 +612,20 @@ impl KeyGrid {
     }
 
     fn for_each(&self, rows: KeyRows, mut visit: impl FnMut(PlacedKey)) {
+        let gap = self.metrics.gap;
         for (row_idx, row) in rows.rows().iter().enumerate() {
             let y = self
-                .origin_y
-                .saturating_add((row_idx as u32).saturating_mul(self.row_h + self.gap));
+                .inner
+                .y()
+                .saturating_add((row_idx as u32).saturating_mul(self.row_h + gap));
             let mut acc_weight = 0u32;
             for (slot_idx, &slot) in row.iter().enumerate() {
-                let start_px = self.span_w.saturating_mul(acc_weight) / ROW_WEIGHT;
+                let start_px = self.inner.width().saturating_mul(acc_weight) / ROW_WEIGHT;
                 acc_weight = acc_weight.saturating_add(u32::from(slot.weight));
-                let end_px = self.span_w.saturating_mul(acc_weight) / ROW_WEIGHT;
+                let end_px = self.inner.width().saturating_mul(acc_weight) / ROW_WEIGHT;
                 if let Some(kind) = slot.kind {
-                    let x = self.origin_x.saturating_add(start_px);
-                    let w = end_px.saturating_sub(start_px).saturating_sub(self.gap);
+                    let x = self.inner.x().saturating_add(start_px);
+                    let w = end_px.saturating_sub(start_px).saturating_sub(gap);
                     visit(PlacedKey {
                         target: KeyTarget {
                             row: row_idx as u8,
@@ -611,7 +643,10 @@ impl KeyGrid {
         if !self.panel.contains(x, y) {
             return None;
         }
-        let max_slop = PANEL_PAD_X.max(PANEL_PAD_Y).max(self.gap).saturating_add(4);
+        let max_slop = PANEL_PAD_X
+            .max(PANEL_PAD_Y)
+            .max(self.metrics.gap)
+            .saturating_add(4);
         let mut best: Option<(PlacedKey, u64)> = None;
         self.for_each(rows, |placed| {
             let Some(dist_sq) = Self::snap_distance_sq(placed.rect, x, y, max_slop) else {
@@ -736,13 +771,19 @@ impl StickyModifiers {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PressMode {
+    Hold,
+    Click,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct KeyRepeat {
     next_at_ms: u64,
     stroke: KeyStroke,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum PressTracker {
+enum PressState {
     #[default]
     Idle,
     Held {
@@ -756,7 +797,21 @@ enum PressTracker {
     },
 }
 
-impl PressTracker {
+impl PressState {
+    const fn held_target(self) -> Option<KeyTarget> {
+        match self {
+            Self::Held { target, .. } => Some(target),
+            Self::Idle | Self::Flashing { .. } => None,
+        }
+    }
+
+    const fn highlighted_target(self) -> Option<KeyTarget> {
+        match self {
+            Self::Idle => None,
+            Self::Held { target, .. } | Self::Flashing { target, .. } => Some(target),
+        }
+    }
+
     const fn is_highlighted(self, target: KeyTarget) -> bool {
         match self {
             Self::Idle => false,
@@ -766,8 +821,8 @@ impl PressTracker {
         }
     }
 
-    fn on_press(&mut self, target: KeyTarget, stroke: KeyStroke, repeatable: bool, now_ms: u64) {
-        let repeat = repeatable.then_some(KeyRepeat {
+    fn on_press(&mut self, target: KeyTarget, repeat_stroke: Option<KeyStroke>, now_ms: u64) {
+        let repeat = repeat_stroke.map(|stroke| KeyRepeat {
             next_at_ms: now_ms.saturating_add(REPEAT_DELAY_MS),
             stroke,
         });
@@ -891,14 +946,14 @@ impl KeyTone {
     }
 }
 
-struct KeyPainter<'a, F> {
+struct KeyCapCanvas<'a, F> {
     fb: &'a mut F,
     radius: u32,
     font: SystemFont,
     theme: DesktopTheme,
 }
 
-impl<'a, F: Framebuffer> KeyPainter<'a, F> {
+impl<'a, F: Framebuffer> KeyCapCanvas<'a, F> {
     const fn new(fb: &'a mut F, radius: u32, font: SystemFont, theme: DesktopTheme) -> Self {
         Self {
             fb,
@@ -930,7 +985,7 @@ pub struct VirtualKeyboard {
     layout: VirtualKeyboardLayout,
     layer: VirtualKeyLayer,
     modifiers: StickyModifiers,
-    press: PressTracker,
+    press: PressState,
 }
 
 impl VirtualKeyboard {
@@ -941,7 +996,7 @@ impl VirtualKeyboard {
             layout,
             layer: VirtualKeyLayer::Letters,
             modifiers: StickyModifiers::NONE,
-            press: PressTracker::Idle,
+            press: PressState::Idle,
         }
     }
 
@@ -959,40 +1014,101 @@ impl VirtualKeyboard {
     /// Processes a touch/pointer or timer [`VirtualKeyInput`] inside `panel`.
     pub fn handle(&mut self, panel: Rect, input: VirtualKeyInput) -> VirtualKeyOutcome {
         match input {
-            VirtualKeyInput::Press { x, y, now_ms } => self.activate_at(panel, x, y, now_ms, true),
-            VirtualKeyInput::Click { x, y, now_ms } => self.activate_at(panel, x, y, now_ms, false),
+            VirtualKeyInput::Press { x, y, now_ms } => {
+                self.activate_at(panel, x, y, now_ms, PressMode::Hold)
+            }
+            VirtualKeyInput::Click { x, y, now_ms } => {
+                self.activate_at(panel, x, y, now_ms, PressMode::Click)
+            }
             VirtualKeyInput::Move { x, y, now_ms } => {
-                let hit = KeyGrid::for_panel(panel)
-                    .and_then(|grid| grid.hit_test(self.rows(), x, y))
-                    .map(|placed| placed.target);
-                self.press.on_move(hit, now_ms)
+                let hit =
+                    KeyGrid::for_panel(panel).and_then(|grid| grid.hit_test(self.rows(), x, y));
+                if let (Some(held), Some(placed)) = (self.press.held_target(), hit) {
+                    if placed.target != held
+                        && placed.kind.is_arrow()
+                        && self.kind_at(held).is_some_and(KeyKind::is_arrow)
+                    {
+                        return self.activate_placed(placed, now_ms, PressMode::Hold);
+                    }
+                }
+                self.press.on_move(hit.map(|placed| placed.target), now_ms)
             }
             VirtualKeyInput::Release { now_ms } => self.press.on_release(now_ms),
             VirtualKeyInput::Tick { now_ms } => self.press.tick(now_ms),
         }
     }
 
+    /// Computes the minimal pixel rectangle inside `panel` that visually changed between `prev`
+    /// and `self` (single/pair keycap union on highlight changes, full `panel` on layout/layer or
+    /// sticky-modifier changes, `None` when pixels are identical).
+    #[must_use]
+    pub fn dirty_region(&self, panel: Rect, prev: Self) -> Option<Rect> {
+        if panel.is_empty() {
+            return None;
+        }
+        if self.layout != prev.layout
+            || self.layer != prev.layer
+            || self.modifiers != prev.modifiers
+        {
+            return Some(panel);
+        }
+        let before = prev.press.highlighted_target();
+        let after = self.press.highlighted_target();
+        if before == after {
+            return None;
+        }
+        let grid = KeyGrid::for_panel(panel)?;
+        let mut dirty: Option<Rect> = None;
+        grid.for_each(self.rows(), |placed| {
+            if Some(placed.target) == before || Some(placed.target) == after {
+                dirty = Some(match dirty {
+                    Some(existing) => existing.union(placed.rect),
+                    None => placed.rect,
+                });
+            }
+        });
+        dirty
+    }
+
     /// Renders the docked virtual keyboard into `panel` on `fb` using `theme`.
     pub fn draw_into<F: Framebuffer>(&self, fb: &mut F, panel: Rect, theme: DesktopTheme) {
-        if panel.is_empty() {
+        self.draw_rect_into(fb, panel, panel, theme);
+    }
+
+    /// Renders only the subset of `panel` intersecting `dirty` on `fb` using `theme`, producing
+    /// pixels bit-for-bit identical to [`Self::draw_into`] inside `dirty`.
+    pub fn draw_rect_into<F: Framebuffer>(
+        &self,
+        fb: &mut F,
+        panel: Rect,
+        dirty: Rect,
+        theme: DesktopTheme,
+    ) {
+        let clip = panel.intersect(dirty);
+        if clip.is_empty() {
             return;
         }
-        fb.fill_rect(panel, theme.card_chrome_bg);
-        fb.fill_rect(
-            Rect::new(panel.x(), panel.y(), panel.width(), 1),
-            theme.card_border,
-        );
+        let mut clipped = ClippedFramebuffer::new(fb, clip);
+        clipped.fill_rect(clip, theme.card_chrome_bg);
+        if clip.y() == panel.y() {
+            clipped.fill_rect(
+                Rect::new(clip.x(), panel.y(), clip.width(), 1),
+                theme.card_border,
+            );
+        }
         let Some(grid) = KeyGrid::for_panel(panel) else {
             return;
         };
-        let mut painter = KeyPainter::new(fb, grid.radius, grid.font(), theme);
-        let shift = self.modifiers.shift.is_active();
-        let symbols = matches!(self.layer, VirtualKeyLayer::Symbols);
+        let mut canvas = KeyCapCanvas::new(&mut clipped, grid.metrics.radius, grid.font(), theme);
+        let shift = self.modifiers.shift;
+        let layer = self.layer;
         let mut char_buf = [0u8; 4];
 
         grid.for_each(self.rows(), |placed| {
-            let label = placed.kind.label(shift, symbols, &mut char_buf);
-            painter.paint(placed.rect, self.key_tone(placed), label);
+            if !placed.rect.intersect(clip).is_empty() {
+                let label = placed.kind.label(shift, layer, &mut char_buf);
+                canvas.paint(placed.rect, self.key_tone(placed), label);
+            }
         });
     }
 
@@ -1022,13 +1138,21 @@ impl VirtualKeyboard {
         }
     }
 
+    fn kind_at(&self, target: KeyTarget) -> Option<KeyKind> {
+        self.rows()
+            .rows()
+            .get(usize::from(target.row))?
+            .get(usize::from(target.slot))?
+            .kind
+    }
+
     fn activate_at(
         &mut self,
         panel: Rect,
         x: u32,
         y: u32,
         now_ms: u64,
-        holdable: bool,
+        mode: PressMode,
     ) -> VirtualKeyOutcome {
         let Some(grid) = KeyGrid::for_panel(panel) else {
             return VirtualKeyOutcome::Idle;
@@ -1036,26 +1160,52 @@ impl VirtualKeyboard {
         let Some(placed) = grid.hit_test(self.rows(), x, y) else {
             return VirtualKeyOutcome::Idle;
         };
-        if let Some(stroke) = placed.kind.to_stroke(self.modifiers.as_modifiers()) {
-            self.modifiers.clear_one_shot();
-            if holdable {
-                let repeatable = placed.kind.is_repeatable() && stroke.modifiers().is_plain();
-                self.press
-                    .on_press(placed.target, stroke, repeatable, now_ms);
-            } else {
-                self.press.on_click(placed.target, now_ms);
-            }
-            return VirtualKeyOutcome::EmitAndRepaint(stroke);
-        }
+        self.activate_placed(placed, now_ms, mode)
+    }
+
+    fn activate_placed(
+        &mut self,
+        placed: PlacedKey,
+        now_ms: u64,
+        mode: PressMode,
+    ) -> VirtualKeyOutcome {
         match placed.kind {
-            KeyKind::Shift => self.modifiers.toggle_shift(),
-            KeyKind::Ctrl => self.modifiers.toggle_ctrl(),
-            KeyKind::Alt => self.modifiers.toggle_alt(),
-            KeyKind::Symbols => self.layer = self.layer.toggle(),
-            KeyKind::Char(_) | KeyKind::Space | KeyKind::Special { .. } => unreachable!(),
+            KeyKind::Shift => {
+                self.modifiers.toggle_shift();
+                self.press.clear();
+                VirtualKeyOutcome::Repaint
+            }
+            KeyKind::Ctrl => {
+                self.modifiers.toggle_ctrl();
+                self.press.clear();
+                VirtualKeyOutcome::Repaint
+            }
+            KeyKind::Alt => {
+                self.modifiers.toggle_alt();
+                self.press.clear();
+                VirtualKeyOutcome::Repaint
+            }
+            KeyKind::Symbols => {
+                self.layer = self.layer.toggle();
+                self.press.clear();
+                VirtualKeyOutcome::Repaint
+            }
+            KeyKind::Char(_) | KeyKind::Space | KeyKind::Special { .. } => {
+                let Some(stroke) = placed.kind.to_stroke(self.modifiers.as_modifiers()) else {
+                    return VirtualKeyOutcome::Idle;
+                };
+                self.modifiers.clear_one_shot();
+                match mode {
+                    PressMode::Hold => {
+                        let repeat = (placed.kind.is_repeatable() && stroke.modifiers().is_plain())
+                            .then_some(stroke);
+                        self.press.on_press(placed.target, repeat, now_ms);
+                    }
+                    PressMode::Click => self.press.on_click(placed.target, now_ms),
+                }
+                VirtualKeyOutcome::EmitAndRepaint(stroke)
+            }
         }
-        self.press.clear();
-        VirtualKeyOutcome::Repaint
     }
 
     const fn key_tone(&self, placed: PlacedKey) -> KeyTone {
@@ -1586,5 +1736,171 @@ mod tests {
             click(&mut kbd, panel, hx, hy).stroke().unwrap().text(),
             Some('h')
         );
+    }
+
+    #[test]
+    fn sliding_between_arrow_keys_switches_direction_without_affecting_letter_keys() {
+        let panel = KeyboardDock::for_screen(2160, 1440).panel();
+        let mut kbd = VirtualKeyboard::new(VirtualKeyboardLayout::DeQwertz);
+
+        let (lx, ly) = kbd
+            .key_center(panel, VirtualKeyQuery::Key(KeyCode::ArrowLeft))
+            .unwrap();
+        let (ux, uy) = kbd
+            .key_center(panel, VirtualKeyQuery::Key(KeyCode::ArrowUp))
+            .unwrap();
+        let (dx, dy) = kbd
+            .key_center(panel, VirtualKeyQuery::Key(KeyCode::ArrowDown))
+            .unwrap();
+        let (sx, sy) = kbd
+            .key_center(
+                panel,
+                VirtualKeyQuery::Key(KeyCode::Char(KeyCap::uniform(' '))),
+            )
+            .unwrap();
+
+        assert_eq!(
+            kbd.handle(
+                panel,
+                VirtualKeyInput::Press {
+                    x: lx,
+                    y: ly,
+                    now_ms: 100
+                }
+            ),
+            VirtualKeyOutcome::EmitAndRepaint(KeyStroke::plain(KeyCode::ArrowLeft))
+        );
+        // Sliding from ArrowLeft -> ArrowUp -> ArrowDown emits immediately like a D-pad.
+        assert_eq!(
+            kbd.handle(
+                panel,
+                VirtualKeyInput::Move {
+                    x: ux,
+                    y: uy,
+                    now_ms: 130
+                }
+            ),
+            VirtualKeyOutcome::EmitAndRepaint(KeyStroke::plain(KeyCode::ArrowUp))
+        );
+        assert_eq!(
+            kbd.handle(
+                panel,
+                VirtualKeyInput::Move {
+                    x: dx,
+                    y: dy,
+                    now_ms: 160
+                }
+            ),
+            VirtualKeyOutcome::EmitAndRepaint(KeyStroke::plain(KeyCode::ArrowDown))
+        );
+        // Sliding off arrows onto Space cancels instead of typing Space.
+        assert_eq!(
+            kbd.handle(
+                panel,
+                VirtualKeyInput::Move {
+                    x: sx,
+                    y: sy,
+                    now_ms: 350
+                }
+            ),
+            VirtualKeyOutcome::Repaint
+        );
+
+        // Sliding across letter keys ('a' -> 's') must NEVER emit stray letters.
+        let (ax, ay) = kbd
+            .key_center(
+                panel,
+                VirtualKeyQuery::Key(KeyCode::Char(KeyCap::ascii_letter('a'))),
+            )
+            .unwrap();
+        let (kx, ky) = kbd
+            .key_center(
+                panel,
+                VirtualKeyQuery::Key(KeyCode::Char(KeyCap::ascii_letter('s'))),
+            )
+            .unwrap();
+        assert_eq!(
+            kbd.handle(
+                panel,
+                VirtualKeyInput::Press {
+                    x: ax,
+                    y: ay,
+                    now_ms: 500
+                }
+            )
+            .stroke()
+            .and_then(KeyStroke::text),
+            Some('a')
+        );
+        assert_eq!(
+            kbd.handle(
+                panel,
+                VirtualKeyInput::Move {
+                    x: kx,
+                    y: ky,
+                    now_ms: 700
+                }
+            ),
+            VirtualKeyOutcome::Repaint
+        );
+    }
+
+    #[test]
+    fn dirty_region_partial_redraw_matches_full_draw_bit_for_bit() {
+        let light = DesktopTheme::for_mode(ThemeMode::Light);
+        let panel = KeyboardDock::for_screen(320, 240).panel();
+        let mut kbd = VirtualKeyboard::new(VirtualKeyboardLayout::DeQwertz);
+
+        let mut inc_fb = FakeFramebuffer::<{ 320 * 240 }>::new(320, 240).unwrap();
+        let mut full_fb = FakeFramebuffer::<{ 320 * 240 }>::new(320, 240).unwrap();
+        kbd.draw_into(&mut inc_fb, panel, light);
+
+        let (lx, ly) = kbd
+            .key_center(panel, VirtualKeyQuery::Key(KeyCode::ArrowLeft))
+            .unwrap();
+        let (dx, dy) = kbd
+            .key_center(panel, VirtualKeyQuery::Key(KeyCode::ArrowDown))
+            .unwrap();
+
+        // 1. Press ArrowLeft -> dirty rect is strictly one keycap (much smaller than panel).
+        let before = kbd;
+        let _ = kbd.handle(
+            panel,
+            VirtualKeyInput::Press {
+                x: lx,
+                y: ly,
+                now_ms: 100,
+            },
+        );
+        let dirty1 = kbd.dirty_region(panel, before).expect("single key dirty");
+        assert!(dirty1.width() < panel.width() / 4);
+        assert!(dirty1.height() < panel.height() / 3);
+        kbd.draw_rect_into(&mut inc_fb, panel, dirty1, light);
+        kbd.draw_into(&mut full_fb, panel, light);
+        assert_eq!(inc_fb.checksum(), full_fb.checksum());
+
+        // 2. Slide ArrowLeft -> ArrowDown -> dirty rect covers both keys and matches full draw.
+        let before = kbd;
+        let _ = kbd.handle(
+            panel,
+            VirtualKeyInput::Move {
+                x: dx,
+                y: dy,
+                now_ms: 140,
+            },
+        );
+        let dirty2 = kbd.dirty_region(panel, before).expect("pair key dirty");
+        assert!(dirty2.width() < panel.width() / 2);
+        kbd.draw_rect_into(&mut inc_fb, panel, dirty2, light);
+        kbd.draw_into(&mut full_fb, panel, light);
+        assert_eq!(inc_fb.checksum(), full_fb.checksum());
+
+        // 3. Release after flash window -> dirty rect clears ArrowDown and matches full draw.
+        let before = kbd;
+        let _ = kbd.handle(panel, VirtualKeyInput::Release { now_ms: 300 });
+        let dirty3 = kbd.dirty_region(panel, before).expect("release key dirty");
+        kbd.draw_rect_into(&mut inc_fb, panel, dirty3, light);
+        kbd.draw_into(&mut full_fb, panel, light);
+        assert_eq!(inc_fb.checksum(), full_fb.checksum());
     }
 }

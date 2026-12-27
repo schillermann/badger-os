@@ -8,7 +8,7 @@ use badger_compositor::{
     DisplayScale, Framebuffer, GateAuthInput, GateChrome, GateControls, GateFocus, GateGeometry,
     GateKeyControls, GatePointerControls, GatePowerMenuControls, GatePowerMenuState,
     GatePowerOption, InputEvent, RealmGateCommand, RealmGateCompositor, RealmGateScene,
-    RealmGateStatus, Rect, SharedClock, StatusTelemetry, VisualPreferences,
+    RealmGateStatus, Rect, SharedClock, StatusTelemetry, TickEffect, VisualPreferences,
 };
 use badger_core::{MachinePower, PowerTransition};
 use badger_privacy::{
@@ -956,9 +956,10 @@ impl<'a, P, A> GatedDesktop<'a, P, A> {
 }
 
 impl<'a, P: MachinePower, A: DesktopAuth> GatedDesktop<'a, P, A> {
-    /// Advances the desktop monotonic clock to `now_ms`, driving hidden-rail peek animations and
-    /// debounced `AutoSaveHost` persistence.
-    pub fn observe_tick(&mut self, now_ms: u64) -> bool {
+    /// Advances the desktop monotonic clock to `now_ms`, driving hidden-rail peek animations,
+    /// debounced `AutoSaveHost` persistence, and live focused-app ticks, returning the minimal
+    /// [`TickEffect`] repaint scope.
+    pub fn observe_tick_effect(&mut self, now_ms: u64) -> TickEffect {
         self.env.clock.advance(now_ms);
         match &mut self.phase {
             SessionPhase::Active { desktop, .. } => {
@@ -967,13 +968,22 @@ impl<'a, P: MachinePower, A: DesktopAuth> GatedDesktop<'a, P, A> {
                 if saved {
                     desktop.sync_focused_title(&self.apps);
                 }
-                let active_changed = self
+                let active_effect = self
                     .apps
                     .tick_active(desktop.unobstructed_focused_task(), now_ms);
-                peek_changed || saved || active_changed
+                if peek_changed || saved {
+                    TickEffect::FullViewport
+                } else {
+                    active_effect
+                }
             }
-            SessionPhase::Locked(_) => false,
+            SessionPhase::Locked(_) => TickEffect::Idle,
         }
+    }
+
+    /// Advances the desktop monotonic clock to `now_ms`, returning `true` if any repaint is needed.
+    pub fn observe_tick(&mut self, now_ms: u64) -> bool {
+        self.observe_tick_effect(now_ms).is_changed()
     }
 
     /// Boots directly into the real multi-user Login Screen ([`SessionPhase::Locked`]) backed by
@@ -1264,6 +1274,17 @@ impl<'a, P: MachinePower, A: DesktopAuth> GatedDesktop<'a, P, A> {
             SessionPhase::Active { desktop, .. } => {
                 desktop.render_into_with_apps(fb, telemetry, &self.apps)
             }
+        }
+    }
+
+    /// Fast-path partial render updating only the focused unobstructed app's `MediaSurface`
+    /// inside an already-rendered framebuffer; returns `None` when a full viewport repaint is
+    /// required (e.g. locked gate, overlay open, or non-media app).
+    #[inline(never)]
+    pub fn render_media_only(&self, fb: &mut dyn Framebuffer) -> Option<Rect> {
+        match &self.phase {
+            SessionPhase::Locked(_) => None,
+            SessionPhase::Active { desktop, .. } => desktop.render_media_only(fb, &self.apps),
         }
     }
 }

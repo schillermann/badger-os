@@ -32,6 +32,36 @@ pub const DEFAULT_AUTO_SAVE_IDLE_MS: u64 = 3_000;
 /// Default maximum simultaneously tracked dirty tasks inside [`AutoSaveHost`].
 pub const DEFAULT_AUTO_SAVE_SLOTS: usize = 16;
 
+/// Closed repaint scope produced by a monotonic live-app tick (`R14`, zero naked booleans).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TickEffect {
+    /// No visible state changed.
+    Idle,
+    /// Only the focused app's granted `MediaSurface` pixels changed; surrounding UI chrome and
+    /// declarative tree nodes are unchanged.
+    MediaOnly,
+    /// Declarative UI tree or desktop chrome changed; full viewport repaint is required.
+    FullViewport,
+}
+
+impl TickEffect {
+    /// Combines two tick outcomes, preserving the wider repaint scope.
+    #[must_use]
+    pub const fn merge(self, next: Self) -> Self {
+        match (self, next) {
+            (Self::FullViewport, _) | (_, Self::FullViewport) => Self::FullViewport,
+            (Self::MediaOnly, _) | (_, Self::MediaOnly) => Self::MediaOnly,
+            (Self::Idle, Self::Idle) => Self::Idle,
+        }
+    }
+
+    /// Returns `true` when any visible pixel update is required.
+    #[must_use]
+    pub const fn is_changed(self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+}
+
 /// Minimal 1-method polymorphic monotonic clock contract (in milliseconds) injected into
 /// time-aware [`AppHost`] decorators (eliminating mutable `set_clock` setters).
 pub trait HostClock {

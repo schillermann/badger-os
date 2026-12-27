@@ -28,4 +28,4 @@ pub use designware::{
 };
 pub use i2c::{FakeI2cBus, I2cAddress, I2cBus, I2cFault};
 pub use report::{AxisRange, BitField, TouchContact, TouchReportFormat};
-pub use touch::{I2cHidTouch, TouchEvent, HID_DESC_REG_CANDIDATES};
+pub use touch::{I2cHidTouch, TouchDrain, TouchEvent, HID_DESC_REG_CANDIDATES};

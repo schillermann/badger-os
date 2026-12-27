@@ -39,7 +39,7 @@ pub use app::{
     AppAuditEvent, AppAuditLog, AppCommandSpec, AppHost, AppInput, AuditedAppHost, AutoSaveHost,
     CommandText, DefaultLocalized, FakeAppHost, FallbackLocalized, FixedClock, HostClock,
     LanguageEntry, LanguageTag, Localized, RingAppAuditLog, SharedClock, StandardVerb, TaskId,
-    TaskKind, VerifiedAppHost, DEFAULT_APP_AUDIT_CAP, DEFAULT_AUTO_SAVE_IDLE_MS,
+    TaskKind, TickEffect, VerifiedAppHost, DEFAULT_APP_AUDIT_CAP, DEFAULT_AUTO_SAVE_IDLE_MS,
     DEFAULT_AUTO_SAVE_SLOTS,
 };
 pub use font::{
@@ -102,11 +102,11 @@ pub use surface::{
 };
 pub use theme::{DesktopTheme, TextScale, ThemeMode, UiScale, VisualPreferences};
 pub use ui::{
-    AuditedUiTree, BoundedUiTree, CapabilityGatedUiTree, FakeMediaSurface, FakeUiTreeSource,
-    FrozenUiPage, FrozenUiTree, HeadedUiTree, MediaSurfaceSource, ResponsiveSplitLayout, RingUiLog,
-    SoftWrap, SoftWrappedLayout, StatusBarLayout, SurfaceGrant, TextLineStyle, UiAuditEvent,
-    UiAuditSink, UiElement, UiFault, UiGeometry, UiLayout, UiLimits, UiNode, UiRects, UiText,
-    UiTree, UiTreeSource, ValidatedUiTree, WireUiTreeSource, WrappedSlice, MAX_UI_DEPTH,
-    MAX_UI_NODES, MAX_UI_TEXT_BYTES, MAX_UI_TEXT_POOL_BYTES, MAX_UI_WIRE_BYTES,
+    AuditedUiTree, BoundedUiTree, CapabilityGatedUiTree, CardUiLayout, FakeMediaSurface,
+    FakeUiTreeSource, FrozenUiPage, FrozenUiTree, HeadedUiTree, MediaSurfaceSource,
+    ResponsiveSplitLayout, RingUiLog, SoftWrap, SoftWrappedLayout, StatusBarLayout, SurfaceGrant,
+    TextLineStyle, UiAuditEvent, UiAuditSink, UiElement, UiFault, UiGeometry, UiLayout, UiLimits,
+    UiNode, UiRects, UiText, UiTree, UiTreeSource, ValidatedUiTree, WireUiTreeSource, WrappedSlice,
+    MAX_UI_DEPTH, MAX_UI_NODES, MAX_UI_TEXT_BYTES, MAX_UI_TEXT_POOL_BYTES, MAX_UI_WIRE_BYTES,
     UI_TREE_FORMAT_VERSION,
 };

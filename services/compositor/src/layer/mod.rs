@@ -218,6 +218,27 @@ impl DesktopCompositor {
         }
         RenderReport::new(metrics, tracked.dirty_rect(), tracked.pixels_written())
     }
+
+    /// Fast-path partial render blitting strictly `task_id`'s granted [`crate::UiNode::MediaSurface`]
+    /// elements clipped to its card body inside an already-rendered framebuffer.
+    pub fn render_media_only<F: Framebuffer>(
+        &self,
+        workspace: &badger_workspace::Workspace,
+        ui_scale: crate::theme::UiScale,
+        task_id: badger_workspace::TaskId,
+        tree: &crate::ui::UiTree,
+        media: &dyn crate::ui::MediaSurfaceSource,
+        fb: &mut F,
+    ) -> Option<Rect> {
+        let metrics = DesktopLayoutMetrics::compute_with_ui_scale(
+            fb.width(),
+            fb.height(),
+            workspace,
+            ui_scale,
+        );
+        let body = CardBody::for_task_with_ui_scale(workspace, &metrics, ui_scale, task_id)?;
+        cards::paint_media_only(tree, body, ui_scale, media, fb)
+    }
 }
 
 impl Default for DesktopCompositor {

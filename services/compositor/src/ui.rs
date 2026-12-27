@@ -2347,6 +2347,47 @@ fn close_container(rects: &mut [Rect; MAX_UI_NODES], open: OpenContainer, cursor
     }
 }
 
+/// Named envelope encapsulating the standard 4-stage card UI geometry pipeline
+/// (`UiLayout -> SoftWrappedLayout -> ResponsiveSplitLayout -> StatusBarLayout`, `R15`), keeping
+/// callers free of generic decorator towers and duplicated layout wiring.
+#[derive(Clone, Copy, Debug)]
+pub struct CardUiLayout<'a> {
+    tree: &'a UiTree,
+    body: Rect,
+    ui_scale: UiScale,
+}
+
+impl<'a> CardUiLayout<'a> {
+    /// Code-free primary constructor binding `tree`, card `body`, and `ui_scale`.
+    #[must_use]
+    pub const fn with_ui_scale(tree: &'a UiTree, body: Rect, ui_scale: UiScale) -> Self {
+        Self {
+            tree,
+            body,
+            ui_scale,
+        }
+    }
+
+    fn split_stage(&self) -> ResponsiveSplitLayout<'a, SoftWrappedLayout<'a, UiLayout<'a>>> {
+        let base = UiLayout::with_ui_scale(self.tree, self.body, self.ui_scale);
+        let wrapped = SoftWrappedLayout::with_ui_scale(base, self.tree, self.body, self.ui_scale);
+        ResponsiveSplitLayout::with_ui_scale(wrapped, self.tree, self.body, self.ui_scale)
+    }
+
+    /// Horizontal x-coordinate for the optional split-column divider, if two columns are active.
+    #[must_use]
+    pub fn split_divider_x(&self) -> Option<u32> {
+        self.split_stage().split_divider_x()
+    }
+}
+
+impl UiGeometry for CardUiLayout<'_> {
+    fn rects(&self) -> UiRects {
+        StatusBarLayout::with_ui_scale(self.split_stage(), self.tree, self.body, self.ui_scale)
+            .rects()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

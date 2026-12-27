@@ -11,7 +11,7 @@ use crate::descriptor::{
     I2cHidDescriptor, I2C_HID_DESC_LEN, MAX_INPUT_FRAME_LEN, MAX_REPORT_DESC_LEN,
 };
 use crate::i2c::{Deadline, I2cAddress, I2cBus, I2cFault};
-use crate::report::TouchReportFormat;
+use crate::report::{TouchContact, TouchReportFormat};
 
 /// Safe read-only `wHIDDescRegister` probe candidates (`0x0001` = N-trig/Surface, `0x0020` =
 /// Elan/Synaptics, `0x0000` = generic), validated strictly against `0x001E / 0x0100`.
@@ -32,6 +32,10 @@ const REPORT_DESC_RETRY_NS: u64 = 20_000_000;
 const REPORT_DESC_ATTEMPTS: usize = 3;
 /// Maximum consecutive non-touch frames (e.g. Pen/Vendor reports) drained during one [`I2cHidTouch::poll`].
 const MAX_NON_TOUCH_FRAMES_PER_POLL: usize = 4;
+/// Maximum queued frames drained during one [`I2cHidTouch::poll_drained`] before yielding.
+const MAX_DRAIN_FRAMES_PER_POLL: usize = 8;
+/// Maximum simultaneous multi-touch contact IDs tracked without heap allocation.
+const MAX_ACTIVE_CONTACTS: usize = 8;
 
 /// Semantic single-finger touchscreen event emitted by [`I2cHidTouch::poll`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,43 +59,186 @@ impl TouchEvent {
     }
 }
 
-/// Cohesive display & rising-edge contact tracking state owned by [`I2cHidTouch`].
-#[derive(Clone, Copy, Debug)]
-struct ContactTracker {
-    width: u32,
-    height: u32,
-    tip_down: bool,
-    last_x: u32,
-    last_y: u32,
+/// Currently focused contact driving [`TouchEvent::Move`] and [`TouchEvent::Release`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FocusedContact {
+    id: Option<u16>,
+    x: u32,
+    y: u32,
 }
 
-impl ContactTracker {
+impl FocusedContact {
+    const fn new(id: Option<u16>, x: u32, y: u32) -> Self {
+        Self { id, x, y }
+    }
+
+    const fn moved_to(self, x: u32, y: u32) -> bool {
+        self.x != x || self.y != y
+    }
+}
+
+/// Fixed-capacity FIFO set of currently pressed multi-touch contact IDs (evicts the oldest entry
+/// when full so a missed hardware release frame can never wedge touch detection).
+#[derive(Clone, Copy, Debug)]
+struct ActiveContactSet {
+    ids: [u16; MAX_ACTIVE_CONTACTS],
+    len: usize,
+}
+
+impl ActiveContactSet {
+    const fn empty() -> Self {
+        Self {
+            ids: [0; MAX_ACTIVE_CONTACTS],
+            len: 0,
+        }
+    }
+
+    fn contains(&self, id: u16) -> bool {
+        self.ids[..self.len].contains(&id)
+    }
+
+    fn insert(&mut self, id: u16) -> bool {
+        if self.contains(id) {
+            return false;
+        }
+        if self.len == MAX_ACTIVE_CONTACTS {
+            self.ids.copy_within(1..MAX_ACTIVE_CONTACTS, 0);
+            self.ids[MAX_ACTIVE_CONTACTS - 1] = id;
+        } else {
+            self.ids[self.len] = id;
+            self.len += 1;
+        }
+        true
+    }
+
+    fn remove(&mut self, id: u16) -> bool {
+        let Some(pos) = self.ids[..self.len]
+            .iter()
+            .position(|&existing| existing == id)
+        else {
+            return false;
+        };
+        self.ids.copy_within(pos + 1..self.len, pos);
+        self.len -= 1;
+        true
+    }
+}
+
+/// Cohesive display & multi-contact rising-edge state owned by [`I2cHidTouch`].
+#[derive(Clone, Copy, Debug)]
+struct TouchSurface {
+    width: u32,
+    height: u32,
+    active: ActiveContactSet,
+    focused: Option<FocusedContact>,
+}
+
+impl TouchSurface {
     const fn new(width: u32, height: u32) -> Self {
         Self {
             width,
             height,
-            tip_down: false,
-            last_x: width / 2,
-            last_y: height / 2,
+            active: ActiveContactSet::empty(),
+            focused: None,
         }
     }
 
-    fn update(&mut self, tip_down: bool, x: u32, y: u32) -> Option<TouchEvent> {
-        let was_down = self.tip_down;
-        self.tip_down = tip_down;
+    fn decode_and_update(
+        &mut self,
+        format: &TouchReportFormat,
+        payload: &[u8],
+    ) -> Option<Option<TouchEvent>> {
+        let contact = format.decode_contact(payload, self.width, self.height)?;
+        Some(self.update(contact))
+    }
+
+    /// Clears stale active IDs when the hardware FIFO reports empty while no contact is focused,
+    /// ensuring a dropped hardware release frame never blocks subsequent single-finger ID reuse.
+    fn clear_stale_if_unfocused(&mut self) {
+        if self.focused.is_none() {
+            self.active = ActiveContactSet::empty();
+        }
+    }
+
+    fn update(&mut self, contact: TouchContact) -> Option<TouchEvent> {
+        match contact.contact_id() {
+            Some(id) => self.update_identified(id, contact.tip_down(), contact.x(), contact.y()),
+            None => self.update_single(contact.tip_down(), contact.x(), contact.y()),
+        }
+    }
+
+    fn update_identified(&mut self, id: u16, tip_down: bool, x: u32, y: u32) -> Option<TouchEvent> {
         if !tip_down {
-            return was_down.then_some(TouchEvent::Release);
+            self.active.remove(id);
+            if self.focused.is_some_and(|cur| cur.id == Some(id)) {
+                self.focused = None;
+                return Some(TouchEvent::Release);
+            }
+            return None;
         }
-        let moved = x != self.last_x || y != self.last_y;
-        self.last_x = x;
-        self.last_y = y;
-        if !was_down {
-            Some(TouchEvent::Tap { x, y })
-        } else if moved {
-            Some(TouchEvent::Move { x, y })
-        } else {
-            None
+
+        if self.active.insert(id) {
+            self.focused = Some(FocusedContact::new(Some(id), x, y));
+            return Some(TouchEvent::Tap { x, y });
         }
+
+        if let Some(cur) = self.focused {
+            if cur.id == Some(id) && cur.moved_to(x, y) {
+                self.focused = Some(FocusedContact::new(Some(id), x, y));
+                return Some(TouchEvent::Move { x, y });
+            }
+        }
+        None
+    }
+
+    fn update_single(&mut self, tip_down: bool, x: u32, y: u32) -> Option<TouchEvent> {
+        if !tip_down {
+            return self.focused.take().map(|_| TouchEvent::Release);
+        }
+        match self.focused {
+            None => {
+                self.focused = Some(FocusedContact::new(None, x, y));
+                Some(TouchEvent::Tap { x, y })
+            }
+            Some(cur) if cur.moved_to(x, y) => {
+                self.focused = Some(FocusedContact::new(None, x, y));
+                Some(TouchEvent::Move { x, y })
+            }
+            Some(_) => None,
+        }
+    }
+}
+
+/// Outcome of reading a single raw HID-over-I²C frame from the hardware FIFO.
+enum FrameRead {
+    Empty,
+    NonTouch,
+    Touch(Option<TouchEvent>),
+}
+
+/// Bounded result of [`I2cHidTouch::poll_drained_within`], reporting any semantic [`TouchEvent`]
+/// and the exact number of I²C frames consumed so callers can cap total bus time per tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TouchDrain {
+    event: Option<TouchEvent>,
+    frames_read: usize,
+}
+
+impl TouchDrain {
+    const fn new(event: Option<TouchEvent>, frames_read: usize) -> Self {
+        Self { event, frames_read }
+    }
+
+    /// Semantic [`TouchEvent`] produced during this drain, if any.
+    #[must_use]
+    pub const fn event(self) -> Option<TouchEvent> {
+        self.event
+    }
+
+    /// Number of I²C frames read from the digitizer during this drain.
+    #[must_use]
+    pub const fn frames_read(self) -> usize {
+        self.frames_read
     }
 }
 
@@ -102,7 +249,7 @@ pub struct I2cHidTouch<B> {
     addr: I2cAddress,
     descriptor: I2cHidDescriptor,
     format: TouchReportFormat,
-    tracker: ContactTracker,
+    surface: TouchSurface,
 }
 
 impl<B> I2cHidTouch<B> {
@@ -121,7 +268,7 @@ impl<B> I2cHidTouch<B> {
             addr,
             descriptor,
             format,
-            tracker: ContactTracker::new(screen_width, screen_height),
+            surface: TouchSurface::new(screen_width, screen_height),
         }
     }
 
@@ -171,33 +318,63 @@ impl<B: I2cBus> I2cHidTouch<B> {
         ))
     }
 
+    fn read_frame(&mut self) -> FrameRead {
+        let frame_len = self.descriptor.input_frame_len();
+        let mut frame = [0u8; MAX_INPUT_FRAME_LEN];
+        if self.bus.read(self.addr, &mut frame[..frame_len]).is_err() {
+            self.surface.clear_stale_if_unfocused();
+            return FrameRead::Empty;
+        }
+        let reported_len = usize::from(u16::from_le_bytes([frame[0], frame[1]]));
+        if reported_len < 3 || reported_len > frame_len {
+            self.surface.clear_stale_if_unfocused();
+            return FrameRead::Empty;
+        }
+        match self
+            .surface
+            .decode_and_update(&self.format, &frame[2..reported_len])
+        {
+            Some(event) => FrameRead::Touch(event),
+            None => FrameRead::NonTouch,
+        }
+    }
+
     /// Polls one full HID-over-I²C Input Report frame (`descriptor.input_frame_len()` bytes, never
     /// truncated) and emits a semantic [`TouchEvent`] on tap rising edge or finger movement.
     ///
     /// Idle NACKs and empty `0x0000` / `0xFFFF` frames cleanly return `None`; up to 4 queued
     /// non-touch frames (e.g. Pen or vendor reports) are drained so they never mask touch input.
     pub fn poll(&mut self) -> Option<TouchEvent> {
-        let frame_len = self.descriptor.input_frame_len();
-        let mut frame = [0u8; MAX_INPUT_FRAME_LEN];
         for _ in 0..MAX_NON_TOUCH_FRAMES_PER_POLL {
-            if self.bus.read(self.addr, &mut frame[..frame_len]).is_err() {
-                return None;
-            }
-            let reported_len = usize::from(u16::from_le_bytes([frame[0], frame[1]]));
-            if reported_len < 3 || reported_len > frame_len {
-                return None;
-            }
-            if let Some(contact) = self.format.decode_contact(
-                &frame[2..reported_len],
-                self.tracker.width,
-                self.tracker.height,
-            ) {
-                return self
-                    .tracker
-                    .update(contact.tip_down(), contact.x(), contact.y());
+            match self.read_frame() {
+                FrameRead::Empty => return None,
+                FrameRead::NonTouch => {}
+                FrameRead::Touch(event) => return event,
             }
         }
         None
+    }
+
+    /// Drains up to `max_frames` queued HID-over-I²C frames (skipping non-touch reports,
+    /// stationary holds, and background-finger chatter), returning any semantic [`TouchEvent`]
+    /// together with the exact I²C frame count consumed.
+    pub fn poll_drained_within(&mut self, max_frames: usize) -> TouchDrain {
+        let mut frames_read = 0usize;
+        while frames_read < max_frames {
+            frames_read += 1;
+            match self.read_frame() {
+                FrameRead::Empty => return TouchDrain::new(None, frames_read),
+                FrameRead::NonTouch | FrameRead::Touch(None) => {}
+                FrameRead::Touch(Some(event)) => return TouchDrain::new(Some(event), frames_read),
+            }
+        }
+        TouchDrain::new(None, frames_read)
+    }
+
+    /// Drains up to [`MAX_DRAIN_FRAMES_PER_POLL`] queued HID-over-I²C frames until a semantic
+    /// [`TouchEvent`] is produced or the hardware FIFO reports empty.
+    pub fn poll_drained(&mut self) -> Option<TouchEvent> {
+        self.poll_drained_within(MAX_DRAIN_FRAMES_PER_POLL).event()
     }
 }
 
@@ -411,5 +588,86 @@ mod tests {
                 .unwrap();
 
         assert_eq!(touch.poll(), Some(TouchEvent::Tap { x: 1079, y: 719 }));
+    }
+
+    #[test]
+    fn multi_contact_overlapping_taps_and_poll_drained_never_drop_second_finger() {
+        let format = TouchReportFormat::from_fields(
+            Some(0x04),
+            BitField::new(0, 1).unwrap(),
+            Some(BitField::new(8, 8).unwrap()),
+            AxisRange::new(BitField::new(16, 16).unwrap(), 0, 1000).unwrap(),
+            AxisRange::new(BitField::new(32, 16).unwrap(), 0, 1000).unwrap(),
+        );
+        let make_frame = |tip: u8, id: u8, x: u16, y: u16| {
+            let mut f = [0u8; 80];
+            f[0..2].copy_from_slice(&9u16.to_le_bytes());
+            f[2] = 0x04;
+            f[3] = tip;
+            f[4] = id;
+            f[5..7].copy_from_slice(&x.to_le_bytes());
+            f[7..9].copy_from_slice(&y.to_le_bytes());
+            f
+        };
+
+        let mut bus = FakeI2cBus::<16, 4>::new();
+        // Finger 1 presses key A (id=1).
+        bus.push_reply(&make_frame(1, 1, 200, 800));
+        // Stationary hold on Finger 1 (should be skipped by poll_drained).
+        bus.push_reply(&make_frame(1, 1, 200, 800));
+        // Finger 2 presses key W (id=2) BEFORE Finger 1 lifts -> must emit Tap, NOT Move!
+        bus.push_reply(&make_frame(1, 2, 300, 700));
+        // Background chatter from Finger 1 moving slightly + lifting must NOT cancel Finger 2!
+        bus.push_reply(&make_frame(1, 1, 205, 800));
+        bus.push_reply(&make_frame(0, 1, 205, 800));
+        // Finger 2 lifts -> emits Release.
+        bus.push_reply(&make_frame(0, 2, 300, 700));
+        // Finger 3 taps (id=3), then its Release is dropped by hardware, then Finger 4 taps (id=4):
+        bus.push_reply(&make_frame(1, 3, 500, 900));
+        bus.push_reply(&make_frame(1, 4, 600, 900));
+        // Finger 4 lifts while Finger 3 is still in active set -> Release, and lingering Finger 3
+        // report must NOT trigger a phantom Tap!
+        bus.push_reply(&make_frame(0, 4, 600, 900));
+        bus.push_reply(&make_frame(1, 3, 500, 900));
+        // Hardware goes idle (0x0000), clearing stale active IDs when unfocused, then reuses id=3:
+        bus.push_reply(&[0x00, 0x00]);
+        bus.push_reply(&make_frame(1, 3, 400, 800));
+
+        let mut touch = I2cHidTouch::new(
+            bus,
+            I2cAddress::new(0x07).unwrap(),
+            test_descriptor(80, 32),
+            format,
+            1001,
+            1001,
+        );
+
+        assert_eq!(
+            touch.poll_drained(),
+            Some(TouchEvent::Tap { x: 200, y: 800 })
+        );
+        // Skips stationary Finger 1 frame and immediately delivers Finger 2's Tap!
+        assert_eq!(
+            touch.poll_drained(),
+            Some(TouchEvent::Tap { x: 300, y: 700 })
+        );
+        // Skips background Finger 1 move + release and delivers Finger 2's Release!
+        assert_eq!(touch.poll_drained(), Some(TouchEvent::Release));
+        assert_eq!(
+            touch.poll_drained(),
+            Some(TouchEvent::Tap { x: 500, y: 900 })
+        );
+        assert_eq!(
+            touch.poll_drained(),
+            Some(TouchEvent::Tap { x: 600, y: 900 })
+        );
+        assert_eq!(touch.poll_drained(), Some(TouchEvent::Release));
+        // Lingering Finger 3 report followed by empty idle frame produces None AND clears stale IDs.
+        assert_eq!(touch.poll_drained(), None);
+        // Subsequent tap reusing id=3 succeeds immediately instead of being swallowed!
+        assert_eq!(
+            touch.poll_drained(),
+            Some(TouchEvent::Tap { x: 400, y: 800 })
+        );
     }
 }

@@ -17,8 +17,11 @@ use crate::display::{ConsoleInput, ConsoleInputEvent};
 use crate::dma_pool::hardware_nano_clock;
 use crate::{trap, HardwareMmioBus};
 
-/// Minimum APIC timer ticks between I²C-HID polls (`2 * 10 ms = 20 ms` -> 50 Hz cadence).
-const POLL_TICK_INTERVAL: u64 = 2;
+/// Minimum APIC timer ticks between idle I²C-HID polls (`1 * 10 ms = 10 ms` -> 100 Hz cadence,
+/// matching N-trig digitizer scan rate).
+const POLL_TICK_INTERVAL: u64 = 1;
+/// Maximum total I²C-HID frames read in a single 10 ms APIC tick before yielding to rendering.
+const MAX_FRAMES_PER_TICK: usize = 8;
 
 /// Named DesignWare I²C bus envelope capping generic depth at 2 layers (`R15`).
 struct X86DesignWareI2c {
@@ -56,26 +59,47 @@ pub(crate) struct X86I2cTouchInput {
     touch: I2cHidTouch<X86DesignWareI2c>,
     cursor: (u32, u32),
     last_poll_tick: u64,
+    frames_this_tick: usize,
 }
 
 impl X86I2cTouchInput {
-    fn new(touch: I2cHidTouch<X86DesignWareI2c>, width: u32, height: u32) -> Self {
+    const fn from_parts(
+        touch: I2cHidTouch<X86DesignWareI2c>,
+        cursor: (u32, u32),
+        last_poll_tick: u64,
+        frames_this_tick: usize,
+    ) -> Self {
         Self {
             touch,
-            cursor: (width / 2, height / 2),
-            last_poll_tick: trap::timer_ticks(),
+            cursor,
+            last_poll_tick,
+            frames_this_tick,
         }
+    }
+
+    fn new(touch: I2cHidTouch<X86DesignWareI2c>, width: u32, height: u32) -> Self {
+        Self::from_parts(touch, (width / 2, height / 2), trap::timer_ticks(), 0)
     }
 }
 
 impl ConsoleInput for X86I2cTouchInput {
     fn next_event(&mut self) -> Option<ConsoleInputEvent> {
         let now = trap::timer_ticks();
-        if now.saturating_sub(self.last_poll_tick) < POLL_TICK_INTERVAL {
+        if now.saturating_sub(self.last_poll_tick) >= POLL_TICK_INTERVAL {
+            self.last_poll_tick = now;
+            self.frames_this_tick = 0;
+        }
+        let budget = MAX_FRAMES_PER_TICK.saturating_sub(self.frames_this_tick);
+        if budget == 0 {
             return None;
         }
-        self.last_poll_tick = now;
-        match self.touch.poll()? {
+        let drain = self.touch.poll_drained_within(budget);
+        self.frames_this_tick = self.frames_this_tick.saturating_add(drain.frames_read());
+        let Some(event) = drain.event() else {
+            self.frames_this_tick = MAX_FRAMES_PER_TICK;
+            return None;
+        };
+        match event {
             TouchEvent::Tap { x, y } => {
                 self.cursor = (x, y);
                 Some(ConsoleInputEvent::TouchDown { x, y })

@@ -1,7 +1,7 @@
 //! Deterministic, tick-driven Pac-Man game state machine (`#![no_std]`, zero-heap).
 
 use badger_abi::{AudioSource, LanguageTag};
-use badger_compositor::AppInput;
+use badger_compositor::{AppInput, TickEffect};
 
 use crate::ghost::{ChaseContext, Ghost, GhostMode, LcgRng, PowerState, WaveMode};
 use crate::maze::{
@@ -29,6 +29,9 @@ const DYING_TICKS: u16 = 44; // ~1.1 s
 const LEVEL_CLEAR_TICKS: u16 = 60; // ~1.5 s
 const FRUIT_DURATION_TICKS: u16 = 360; // 9.0 s
 const HIT_RADIUS_SQ: u32 = 100; // 10 px center-to-center
+/// Post-center cornering forgiveness window in surface pixels (`4 px` = `50 ms` at `2 px/tick`),
+/// matching classic arcade Pac-Man turn responsiveness without clipping walls or skipping pellets.
+const CORNER_FORGIVENESS_PX: i16 = 4;
 
 /// High-level lifecycle phase of [`PacmanSession`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,9 +120,9 @@ impl PacmanActor {
         }
     }
 
-    fn steer_immediately(&mut self, dir: Direction) {
+    fn steer_immediately(&mut self, dir: Direction, layout: MazeLayout) {
         self.desired = dir;
-        if MazeLayout::new().can_pacman_move(self.pos.tile(), dir) {
+        if layout.can_pacman_move(self.pos.tile(), dir) {
             self.dir = dir;
         }
     }
@@ -135,9 +138,24 @@ impl PacmanActor {
             if !self.pos.is_tile_center() || layout.can_pacman_move(self.pos.tile(), self.desired) {
                 self.dir = self.desired;
             }
-        } else if self.pos.is_tile_center() && layout.can_pacman_move(self.pos.tile(), self.desired)
-        {
-            self.dir = self.desired;
+        } else if self.desired != self.dir {
+            let tile = self.pos.tile();
+            if self.pos.is_tile_center() {
+                if layout.can_pacman_move(tile, self.desired) {
+                    self.dir = self.desired;
+                }
+            } else {
+                let center = tile.center_px();
+                let overshoot = (self.pos.x() - center.x()) * self.dir.dx()
+                    + (self.pos.y() - center.y()) * self.dir.dy();
+                if overshoot > 0
+                    && overshoot <= CORNER_FORGIVENESS_PX
+                    && layout.can_pacman_move(tile, self.desired)
+                {
+                    self.pos = center;
+                    self.dir = self.desired;
+                }
+            }
         }
 
         if self.pos.is_tile_center() && !layout.can_pacman_move(self.pos.tile(), self.dir) {
@@ -322,6 +340,10 @@ impl GameClock {
         self.last_ms = None;
     }
 
+    fn anchor(&mut self, now_ms: u64) {
+        self.last_ms = Some(now_ms);
+    }
+
     fn bump(&mut self) {
         self.ticks = self.ticks.wrapping_add(1);
     }
@@ -375,6 +397,16 @@ impl MazeWorld {
             ticks_left: READY_TICKS,
         };
     }
+}
+
+/// Snapshot of every field reflected in [`crate::PacmanUi`] so [`PacmanSession::tick_effect`]
+/// can distinguish pure [`TickEffect::MediaOnly`] animation frames from UI text updates (4 fields).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct UiSnapshot {
+    score: Scoreboard,
+    remaining_pellets: u16,
+    play_mode: PlayMode,
+    status: StatusKind,
 }
 
 /// Complete, zero-heap Pac-Man game session (strictly 5 cohesive attributes, `Copy`,
@@ -583,7 +615,7 @@ impl PacmanSession {
     pub fn queue_direction(&mut self, dir: Direction) -> bool {
         match self.world.phase {
             GamePhase::Ready { .. } => {
-                self.world.pacman.steer_immediately(dir);
+                self.world.pacman.steer_immediately(dir, MazeLayout::new());
                 self.world.phase = GamePhase::Playing;
                 self.sync_ambience();
                 true
@@ -612,10 +644,34 @@ impl PacmanSession {
         }
     }
 
+    const fn ui_snapshot(&self) -> UiSnapshot {
+        UiSnapshot {
+            score: self.score,
+            remaining_pellets: self.world.pellets.remaining(),
+            play_mode: self.play_mode(),
+            status: self.status_kind(),
+        }
+    }
+
+    /// Drives the game from monotonic OS time `now_ms`, reporting whether the tick produced no
+    /// change, a [`TickEffect::MediaOnly`] maze animation frame, or a [`TickEffect::FullViewport`]
+    /// UI update (score, dots, mode, or status change).
+    pub fn tick_effect(&mut self, now_ms: u64) -> TickEffect {
+        let before = self.ui_snapshot();
+        if !self.tick_at(now_ms) {
+            return TickEffect::Idle;
+        }
+        if self.ui_snapshot() == before {
+            TickEffect::MediaOnly
+        } else {
+            TickEffect::FullViewport
+        }
+    }
+
     /// Drives the game from monotonic OS time `now_ms`; returns `true` only when a step advanced.
     pub fn tick_at(&mut self, now_ms: u64) -> bool {
         if matches!(self.world.phase, GamePhase::Paused | GamePhase::GameOver) {
-            self.clock.last_ms = Some(now_ms);
+            self.clock.anchor(now_ms);
             return false;
         }
         let steps = self.clock.steps_due(now_ms);

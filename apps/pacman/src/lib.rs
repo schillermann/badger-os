@@ -393,4 +393,64 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn late_perpendicular_turn_within_corner_window_snaps_cleanly_into_corridor() {
+        // Move Left 1 tile (8 ticks) from spawn (9, 15) to intersection (8, 15) where Up (8, 14) is open.
+        let mut game = PacmanSession::new();
+        game.handle_input(AppInput::ArrowLeft);
+        for _ in 0..8 {
+            game.step_tick();
+        }
+        assert_eq!(game.pacman_pos(), GridPos::new(8, 15).center_px());
+
+        // Cross 2 ticks (4 px = 50 ms) PAST the exact intersection center before pressing W / Up.
+        game.step_tick();
+        game.step_tick();
+        assert_eq!(game.pacman_pos().tile(), GridPos::new(8, 15));
+        assert_eq!(
+            game.pacman_pos().x(),
+            GridPos::new(8, 15).center_px().x() - 4
+        );
+
+        assert!(game.handle_input(AppInput::Char('w')));
+        game.step_tick();
+        assert_eq!(game.pacman_dir(), Direction::Up);
+        assert_eq!(game.pacman_pos().x(), GridPos::new(8, 15).center_px().x());
+        assert_eq!(
+            game.pacman_pos().y(),
+            GridPos::new(8, 15).center_px().y() - 2
+        );
+
+        // 7 more ticks land cleanly on exact tile center (8, 14) and eat its dot.
+        let score_before = game.score();
+        for _ in 0..7 {
+            game.step_tick();
+        }
+        assert_eq!(game.pacman_pos(), GridPos::new(8, 14).center_px());
+        assert_eq!(game.score(), score_before + 10);
+    }
+
+    #[test]
+    fn tick_effect_reports_media_only_between_pellets_and_full_viewport_on_score_change() {
+        let mut game = PacmanSession::new();
+        game.handle_input(AppInput::ArrowLeft);
+        // First 7 steps move across tile without eating a pellet -> MediaOnly.
+        assert_eq!(
+            game.tick_effect(100),
+            badger_compositor::TickEffect::MediaOnly
+        );
+        assert_eq!(game.tick_effect(110), badger_compositor::TickEffect::Idle);
+        for step in 1..7 {
+            assert_eq!(
+                game.tick_effect(100 + step * STEP_INTERVAL_MS),
+                badger_compositor::TickEffect::MediaOnly
+            );
+        }
+        // Step 8 reaches (8, 15) center and eats a dot -> score/dots changed -> FullViewport.
+        assert_eq!(
+            game.tick_effect(100 + 7 * STEP_INTERVAL_MS),
+            badger_compositor::TickEffect::FullViewport
+        );
+    }
 }

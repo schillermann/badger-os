@@ -118,11 +118,13 @@ impl Drop for IrqGuard {
 
 /// Caller-facing per-iteration viewport update demand (`R14`).
 ///
-/// Cursor refreshes and docked-keyboard repaints are tracked internally by [`HardwareConsole`] so
-/// desktop/installer runners never duplicate pointer-move or modifier-repaint plumbing.
+/// Cursor refreshes and docked-keyboard partial repaints are tracked internally by
+/// [`HardwareConsole`] so desktop/installer runners never duplicate pointer-move or
+/// keycap-highlight plumbing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FrameDemand {
     Idle,
+    MediaOnly,
     ViewportOnly,
     FullFrame,
 }
@@ -132,34 +134,17 @@ impl FrameDemand {
         match (self, next) {
             (Self::FullFrame, _) | (_, Self::FullFrame) => Self::FullFrame,
             (Self::ViewportOnly, _) | (_, Self::ViewportOnly) => Self::ViewportOnly,
+            (Self::MediaOnly, _) | (_, Self::MediaOnly) => Self::MediaOnly,
             (Self::Idle, Self::Idle) => Self::Idle,
         }
     }
 }
 
-/// Internal composite repaint decision combining caller [`FrameDemand`], docked-keyboard state,
-/// and software cursor visibility/position deltas.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ResolvedDemand {
-    Idle,
-    CursorOnly,
-    KeyboardOnly,
-    ViewportOnly,
-    FullFrame,
-}
-
-impl ResolvedDemand {
-    const fn resolve(demand: FrameDemand, keyboard_dirty: bool, cursor_dirty: bool) -> Self {
-        match (demand, keyboard_dirty, cursor_dirty) {
-            (FrameDemand::FullFrame, _, _) | (FrameDemand::ViewportOnly, true, _) => {
-                Self::FullFrame
-            }
-            (FrameDemand::ViewportOnly, false, _) => Self::ViewportOnly,
-            (FrameDemand::Idle, true, _) => Self::KeyboardOnly,
-            (FrameDemand::Idle, false, true) => Self::CursorOnly,
-            (FrameDemand::Idle, false, false) => Self::Idle,
-        }
-    }
+/// Internal flush plan emitted by a single cursor-bracketed [`HardwareConsole::present_pass`].
+#[derive(Clone, Copy)]
+enum PresentPlan {
+    All,
+    Regions([Option<Rect>; 2]),
 }
 
 /// Typed visibility policy of the software cursor sprite (hidden on touchscreen input, restored
@@ -203,6 +188,14 @@ pub(crate) struct CursorOverlay {
 }
 
 impl CursorOverlay {
+    const fn from_scale(scale: u32) -> Self {
+        Self {
+            scale,
+            drawn_at: None,
+            saved: [0; MAX_CURSOR_DIM * MAX_CURSOR_DIM],
+        }
+    }
+
     pub(crate) const fn new(display_scale: DisplayScale) -> Self {
         let f = display_scale.factor();
         let clamped = if f < 1 {
@@ -212,11 +205,7 @@ impl CursorOverlay {
         } else {
             f
         };
-        Self {
-            scale: clamped,
-            drawn_at: None,
-            saved: [0; MAX_CURSOR_DIM * MAX_CURSOR_DIM],
-        }
+        Self::from_scale(clamped)
     }
 
     const fn dim(&self) -> usize {
@@ -545,11 +534,34 @@ impl KeyboardConsoleInput for CombinedConsoleInput<'_> {
 /// Milliseconds elapsed per APIC timer tick (`100 Hz`).
 const MS_PER_TIMER_TICK: u64 = 10;
 
-/// Typed paint synchronization state of [`DockedKeyboard`] (no naked `bool` flag).
+/// Typed paint damage of [`DockedKeyboard`] (no naked `bool` flag).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum KeyboardPaintState {
+enum KeyboardDamage {
     Clean,
-    Dirty,
+    Partial(Rect),
+    Full,
+}
+
+impl KeyboardDamage {
+    const fn merge_rect(self, rect: Rect) -> Self {
+        match self {
+            Self::Clean => Self::Partial(rect),
+            Self::Partial(existing) => Self::Partial(existing.union(rect)),
+            Self::Full => Self::Full,
+        }
+    }
+
+    const fn is_dirty(self) -> bool {
+        !matches!(self, Self::Clean)
+    }
+
+    const fn resolve(self, panel: Rect) -> Option<Rect> {
+        match self {
+            Self::Clean => None,
+            Self::Partial(rect) => Some(panel.intersect(rect)),
+            Self::Full => Some(panel),
+        }
+    }
 }
 
 /// Permanently docked bottom on-screen keyboard state enabled strictly when a bare-metal
@@ -557,7 +569,7 @@ enum KeyboardPaintState {
 struct DockedKeyboard {
     keyboard: VirtualKeyboard,
     visual: VisualPreferences,
-    paint_state: KeyboardPaintState,
+    damage: KeyboardDamage,
 }
 
 impl DockedKeyboard {
@@ -565,7 +577,7 @@ impl DockedKeyboard {
         Self {
             keyboard: VirtualKeyboard::new(VirtualKeyboardLayout::UsQwerty),
             visual: VisualPreferences::standard(),
-            paint_state: KeyboardPaintState::Clean,
+            damage: KeyboardDamage::Clean,
         }
     }
 
@@ -575,25 +587,26 @@ impl DockedKeyboard {
             KeyboardLayout::DeQwertz => VirtualKeyboardLayout::DeQwertz,
         };
         if self.keyboard.set_layout(desired) {
-            self.paint_state = KeyboardPaintState::Dirty;
+            self.damage = KeyboardDamage::Full;
         }
     }
 
     fn sync_visual(&mut self, visual: VisualPreferences) {
         if self.visual != visual {
             self.visual = visual;
-            self.paint_state = KeyboardPaintState::Dirty;
+            self.damage = KeyboardDamage::Full;
         }
     }
 
     const fn is_dirty(&self) -> bool {
-        matches!(self.paint_state, KeyboardPaintState::Dirty)
+        self.damage.is_dirty()
     }
 
     fn handle(&mut self, panel: Rect, input: VirtualKeyInput) -> Option<KeyStroke> {
+        let before = self.keyboard;
         let outcome = self.keyboard.handle(panel, input);
-        if outcome.needs_repaint() {
-            self.paint_state = KeyboardPaintState::Dirty;
+        if let Some(dirty) = self.keyboard.dirty_region(panel, before) {
+            self.damage = self.damage.merge_rect(dirty);
         }
         outcome.stroke()
     }
@@ -601,7 +614,15 @@ impl DockedKeyboard {
     fn draw_into(&mut self, mut fb: &mut dyn Framebuffer, panel: Rect) {
         self.keyboard
             .draw_into(&mut fb, panel, self.visual.resolved_theme());
-        self.paint_state = KeyboardPaintState::Clean;
+        self.damage = KeyboardDamage::Clean;
+    }
+
+    fn draw_dirty_into(&mut self, mut fb: &mut dyn Framebuffer, panel: Rect) -> Option<Rect> {
+        let dirty = self.damage.resolve(panel)?;
+        self.keyboard
+            .draw_rect_into(&mut fb, panel, dirty, self.visual.resolved_theme());
+        self.damage = KeyboardDamage::Clean;
+        Some(dirty)
     }
 }
 
@@ -688,7 +709,11 @@ impl<'s> HardwareConsole<'s> {
                 Some(ConsoleInputEvent::PointerMoved { .. }) => {}
                 Some(ConsoleInputEvent::TouchMoved { x, y }) => {
                     if let Some(kbd) = self.keyboard.as_mut() {
-                        let _ = kbd.handle(panel, VirtualKeyInput::Move { x, y, now_ms });
+                        if let Some(stroke) =
+                            kbd.handle(panel, VirtualKeyInput::Move { x, y, now_ms })
+                        {
+                            return Some(InputEvent::Key(stroke));
+                        }
                     }
                 }
                 Some(ConsoleInputEvent::TouchUp) => {
@@ -697,16 +722,24 @@ impl<'s> HardwareConsole<'s> {
                     }
                 }
                 Some(ConsoleInputEvent::TouchDown { x, y }) => {
-                    if let Some(ev) =
-                        self.route_pointer(panel, x, y, VirtualKeyInput::Press { x, y, now_ms })
-                    {
+                    if let Some(ev) = self.route_pointer(
+                        panel,
+                        x,
+                        y,
+                        now_ms,
+                        VirtualKeyInput::Press { x, y, now_ms },
+                    ) {
                         return Some(ev);
                     }
                 }
                 Some(ConsoleInputEvent::Input(InputEvent::PointerClick { x, y })) => {
-                    if let Some(ev) =
-                        self.route_pointer(panel, x, y, VirtualKeyInput::Click { x, y, now_ms })
-                    {
+                    if let Some(ev) = self.route_pointer(
+                        panel,
+                        x,
+                        y,
+                        now_ms,
+                        VirtualKeyInput::Click { x, y, now_ms },
+                    ) {
                         return Some(ev);
                     }
                 }
@@ -728,12 +761,14 @@ impl<'s> HardwareConsole<'s> {
         panel: Rect,
         x: u32,
         y: u32,
+        now_ms: u64,
         kbd_input: VirtualKeyInput,
     ) -> Option<InputEvent> {
         if let Some(kbd) = self.keyboard.as_mut() {
             if panel.contains(x, y) {
                 return kbd.handle(panel, kbd_input).map(InputEvent::Key);
             }
+            let _ = kbd.handle(panel, VirtualKeyInput::Release { now_ms });
         }
         Some(InputEvent::PointerClick { x, y })
     }
@@ -742,12 +777,11 @@ impl<'s> HardwareConsole<'s> {
         let viewport_rect = self.physical_viewport_rect();
         let panel_rect = self.keyboard_panel_rect();
         let keyboard = &mut self.keyboard;
-        Self::present_under_cursor(
+        Self::present_pass(
             self.surface,
             &mut self.cursor,
             self.input.cursor(),
             self.input.cursor_visibility(),
-            None,
             |fb| {
                 if let Some(kbd) = keyboard.as_mut() {
                     {
@@ -758,63 +792,31 @@ impl<'s> HardwareConsole<'s> {
                 } else {
                     paint(fb);
                 }
+                PresentPlan::All
             },
         );
     }
 
-    fn present_viewport<F: FnOnce(&mut dyn Framebuffer)>(&mut self, paint: F) {
-        if self.keyboard.is_none() {
-            self.present_full(paint);
-            return;
-        }
-        let viewport_rect = self.physical_viewport_rect();
-        Self::present_under_cursor(
-            self.surface,
-            &mut self.cursor,
-            self.input.cursor(),
-            self.input.cursor_visibility(),
-            Some(viewport_rect),
-            |fb| {
-                let mut viewport = ViewportFramebuffer::new(&mut *fb, viewport_rect);
-                paint(&mut viewport);
-            },
-        );
-    }
-
-    fn present_keyboard(&mut self) {
-        let panel_rect = self.keyboard_panel_rect();
-        let Some(kbd) = self.keyboard.as_mut() else {
-            return;
-        };
-        Self::present_under_cursor(
-            self.surface,
-            &mut self.cursor,
-            self.input.cursor(),
-            self.input.cursor_visibility(),
-            Some(panel_rect),
-            |fb| kbd.draw_into(fb, panel_rect),
-        );
-    }
-
-    fn present_under_cursor<F: FnOnce(&mut dyn Framebuffer)>(
+    fn present_pass<P: FnOnce(&mut dyn Framebuffer) -> PresentPlan>(
         surface: &mut dyn PresentableSurface,
         cursor: &mut CursorOverlay,
         cursor_pos: (u32, u32),
         visibility: CursorVisibility,
-        region: Option<Rect>,
-        paint: F,
+        paint: P,
     ) {
-        let (prev_cursor, next_cursor) = {
+        let (prev_cursor, plan, next_cursor) = {
             let fb = surface.canvas();
             let prev = cursor.restore(fb);
-            paint(fb);
+            let plan = paint(fb);
             let next = cursor.paint_if_visible(fb, visibility, cursor_pos.0, cursor_pos.1);
-            (prev, next)
+            (prev, plan, next)
         };
-        match region {
-            None => surface.present_all(),
-            Some(primary) => {
-                surface.present_region(primary);
+        match plan {
+            PresentPlan::All => surface.present_all(),
+            PresentPlan::Regions(regions) => {
+                for region in regions.into_iter().flatten() {
+                    surface.present_region(region);
+                }
                 if let Some(prev) = prev_cursor {
                     surface.present_region(prev);
                 }
@@ -830,25 +832,99 @@ impl<'s> HardwareConsole<'s> {
         demand: FrameDemand,
         paint: F,
     ) {
+        self.apply_demand_with_media(demand, paint, |_| None);
+    }
+
+    pub(crate) fn apply_demand_with_media<
+        F: FnOnce(&mut dyn Framebuffer),
+        M: FnOnce(&mut dyn Framebuffer) -> Option<Rect>,
+    >(
+        &mut self,
+        demand: FrameDemand,
+        paint: F,
+        paint_media: M,
+    ) {
         let keyboard_dirty = self.keyboard.as_ref().is_some_and(DockedKeyboard::is_dirty);
-        let resolved = ResolvedDemand::resolve(demand, keyboard_dirty, self.cursor_needs_refresh());
-        match resolved {
-            ResolvedDemand::FullFrame => self.present_full(paint),
-            ResolvedDemand::ViewportOnly => self.present_viewport(paint),
-            ResolvedDemand::KeyboardOnly => self.present_keyboard(),
-            ResolvedDemand::CursorOnly => {
+        if matches!(demand, FrameDemand::FullFrame) {
+            self.present_full(paint);
+            return;
+        }
+        if matches!(demand, FrameDemand::Idle) && !keyboard_dirty {
+            if self.cursor_needs_refresh() {
                 let (nx, ny) = self.input.cursor();
-                if !self.cursor.sync_and_present(
+                if self.cursor.sync_and_present(
                     self.surface,
                     self.input.cursor_visibility(),
                     nx,
                     ny,
                 ) {
-                    IrqIdleSleep::new().pause();
+                    return;
                 }
             }
-            ResolvedDemand::Idle => IrqIdleSleep::new().pause(),
+            IrqIdleSleep::new().pause();
+            return;
         }
+
+        let viewport_rect = self.physical_viewport_rect();
+        let panel_rect = self.keyboard_panel_rect();
+        let keyboard = &mut self.keyboard;
+        Self::present_pass(
+            self.surface,
+            &mut self.cursor,
+            self.input.cursor(),
+            self.input.cursor_visibility(),
+            |fb| {
+                let has_keyboard = keyboard.is_some();
+                let primary_region = match demand {
+                    FrameDemand::Idle => None,
+                    FrameDemand::ViewportOnly => {
+                        if has_keyboard {
+                            let mut viewport = ViewportFramebuffer::new(&mut *fb, viewport_rect);
+                            paint(&mut viewport);
+                            Some(viewport_rect)
+                        } else {
+                            paint(fb);
+                            return PresentPlan::All;
+                        }
+                    }
+                    FrameDemand::MediaOnly => {
+                        let painted = if has_keyboard {
+                            let mut viewport = ViewportFramebuffer::new(&mut *fb, viewport_rect);
+                            paint_media(&mut viewport)
+                        } else {
+                            paint_media(fb)
+                        };
+                        if let Some(local) = painted {
+                            Some(
+                                Rect::new(
+                                    viewport_rect.x().saturating_add(local.x()),
+                                    viewport_rect.y().saturating_add(local.y()),
+                                    local.width(),
+                                    local.height(),
+                                )
+                                .intersect(viewport_rect),
+                            )
+                        } else if has_keyboard {
+                            let mut viewport = ViewportFramebuffer::new(&mut *fb, viewport_rect);
+                            paint(&mut viewport);
+                            Some(viewport_rect)
+                        } else {
+                            paint(fb);
+                            return PresentPlan::All;
+                        }
+                    }
+                    FrameDemand::FullFrame => unreachable!(),
+                };
+                let kbd_region = if keyboard_dirty {
+                    keyboard
+                        .as_mut()
+                        .and_then(|kbd| kbd.draw_dirty_into(fb, panel_rect))
+                } else {
+                    None
+                };
+                PresentPlan::Regions([primary_region, kbd_region])
+            },
+        );
     }
 }
 

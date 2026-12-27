@@ -11,7 +11,7 @@ use core::cell::{RefCell, UnsafeCell};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use badger_ahci::PartitionedBlockDevice;
-use badger_compositor::{InputEvent, StatusTelemetry, VisualPreferences};
+use badger_compositor::{InputEvent, StatusTelemetry, TickEffect, VisualPreferences};
 use badger_desktop::{
     AccountRegistry, AccountVault, DesktopAuthority, DesktopHostSlot, DesktopStorageSlots,
     FirstBootCredentials, FirstBootGate, FirstBootOutcome, GatedDesktop, LiveDemoProvision,
@@ -387,6 +387,20 @@ struct FirstBootRunner<'c, 's> {
 }
 
 impl<'c, 's> FirstBootRunner<'c, 's> {
+    const fn from_parts(
+        console: &'c mut HardwareConsole<'s>,
+        gate: FirstBootGate,
+        power: AcpiPowerMachine,
+        resources: Option<FirstBootResources>,
+    ) -> Self {
+        Self {
+            console,
+            gate,
+            power,
+            resources,
+        }
+    }
+
     fn new(
         console: &'c mut HardwareConsole<'s>,
         storage_label: &'static str,
@@ -394,16 +408,17 @@ impl<'c, 's> FirstBootRunner<'c, 's> {
         resources: FirstBootResources,
     ) -> Self {
         let visual = VisualPreferences::standard().with_display_scale(console.display_scale());
-        console.sync_visual(visual);
-        Self {
+        Self::from_parts(
             console,
-            gate: FirstBootGate::new(storage_label, visual),
+            FirstBootGate::new(storage_label, visual),
             power,
-            resources: Some(resources),
-        }
+            Some(resources),
+        )
     }
 
     fn run(mut self) -> GatedDesktop<'static, AcpiPowerMachine> {
+        let visual = VisualPreferences::standard().with_display_scale(self.console.display_scale());
+        self.console.sync_visual(visual);
         let gate = &self.gate;
         self.console.present_full(|fb| {
             let _ = gate.render_into(fb);
@@ -484,9 +499,14 @@ impl<'s, 'g> InteractiveDesktop<'s, 'g> {
             self.audio.pump(&mut self.gated);
             let gated = &self.gated;
             let clock_str = self.clock.as_str();
-            self.console.apply_demand(demand, |fb| {
-                let _ = gated.render_into(fb, StatusTelemetry::without_date(clock_str, false, 100));
-            });
+            self.console.apply_demand_with_media(
+                demand,
+                |fb| {
+                    let _ =
+                        gated.render_into(fb, StatusTelemetry::without_date(clock_str, false, 100));
+                },
+                |fb| gated.render_media_only(fb),
+            );
         }
     }
 
@@ -498,10 +518,16 @@ impl<'s, 'g> InteractiveDesktop<'s, 'g> {
             }
         }
 
-        // Drive real monotonic APIC ticks (AutoSave + rail peek) and CMOS RTC wall clock.
+        // Drive real monotonic APIC ticks (AutoSave + rail peek + live MediaSurface apps) and CMOS RTC wall clock.
         let ticks = trap::timer_ticks();
         let now_ms = ticks.saturating_mul(MS_PER_APIC_TICK);
-        if self.gated.observe_tick(now_ms) || self.clock.poll_if_due(ticks) {
+        let tick_demand = match self.gated.observe_tick_effect(now_ms) {
+            TickEffect::Idle => FrameDemand::Idle,
+            TickEffect::MediaOnly => FrameDemand::MediaOnly,
+            TickEffect::FullViewport => FrameDemand::ViewportOnly,
+        };
+        demand = demand.merge(tick_demand);
+        if self.clock.poll_if_due(ticks) {
             demand = demand.merge(FrameDemand::ViewportOnly);
         }
 

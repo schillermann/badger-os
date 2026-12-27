@@ -7,8 +7,8 @@ use badger_abi::{AudioSource, LanguageTag};
 use badger_calc::{BudgetedEvaluator, CalcSession, ParsedEvaluator};
 use badger_compositor::{
     AppCommandSpec, AppHost, AppInput, AutoSaveHost, CardTags, ErrorNoticeKind, KeyHint,
-    MediaSurfaceSource, SharedClock, ShortcutSheet, SurfaceGrant, UiFault, UiLimits, UiTree,
-    UiTreeSource, VerifiedAppHost, VerticalDirection,
+    MediaSurfaceSource, SharedClock, ShortcutSheet, SurfaceGrant, TickEffect, UiFault, UiLimits,
+    UiTree, UiTreeSource, VerifiedAppHost, VerticalDirection,
 };
 use badger_intent::{
     text_matches_needle, CommandText, ContentBodySearch, ContentTarget, StandardVerb,
@@ -212,10 +212,10 @@ impl LocalApp {
         }
     }
 
-    fn tick_at(&mut self, now_ms: u64) -> bool {
+    fn tick_at(&mut self, now_ms: u64) -> TickEffect {
         match self {
-            Self::Pacman(game) => game.tick_at(now_ms),
-            Self::Settings | Self::Calculator(_) | Self::Text(_) => false,
+            Self::Pacman(game) => game.tick_effect(now_ms),
+            Self::Settings | Self::Calculator(_) | Self::Text(_) => TickEffect::Idle,
         }
     }
 
@@ -313,18 +313,16 @@ impl<'a, const MAX_SLOTS: usize> LocalAppHost<'a, MAX_SLOTS> {
         self.find_slot(task_id)?.app.media_surface()
     }
 
-    fn tick_active(&mut self, active: Option<TaskId>, now_ms: u64) -> bool {
-        let mut changed = false;
+    fn tick_active(&mut self, active: Option<TaskId>, now_ms: u64) -> TickEffect {
+        let mut effect = TickEffect::Idle;
         for slot in self.slots.iter_mut().flatten() {
             if Some(slot.task_id) == active {
-                if slot.app.tick_at(now_ms) {
-                    changed = true;
-                }
+                effect = effect.merge(slot.app.tick_at(now_ms));
             } else {
                 slot.app.suspend_clock();
             }
         }
-        changed
+        effect
     }
 
     fn mix_audio_for(&mut self, active: Option<TaskId>, out: &mut [[i16; 2]]) {
@@ -704,7 +702,7 @@ impl<'a> ChromedNoteHost<'a> {
         self.local().media_surface(task_id)
     }
 
-    fn tick_active(&mut self, active: Option<TaskId>, now_ms: u64) -> bool {
+    fn tick_active(&mut self, active: Option<TaskId>, now_ms: u64) -> TickEffect {
         self.local_mut().tick_active(active, now_ms)
     }
 
@@ -895,7 +893,7 @@ impl<'a> HostedApps<'a> {
         self.host.inner().media_surface(task_id)
     }
 
-    pub(crate) fn tick_active(&mut self, active: Option<TaskId>, now_ms: u64) -> bool {
+    pub(crate) fn tick_active(&mut self, active: Option<TaskId>, now_ms: u64) -> TickEffect {
         self.host.inner_mut().tick_active(active, now_ms)
     }
 

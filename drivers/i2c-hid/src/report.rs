@@ -8,6 +8,7 @@ use crate::i2c::I2cFault;
 
 const USAGE_TOUCH_SCREEN: u32 = (0x000D << 16) | 0x0004;
 const USAGE_TIP_SWITCH: u32 = (0x000D << 16) | 0x0042;
+const USAGE_CONTACT_ID: u32 = (0x000D << 16) | 0x0051;
 const USAGE_GENERIC_X: u32 = (0x0001 << 16) | 0x0030;
 const USAGE_GENERIC_Y: u32 = (0x0001 << 16) | 0x0031;
 
@@ -94,25 +95,43 @@ impl AxisRange {
     }
 }
 
-/// Immutable decoded single-finger contact snapshot in clamped framebuffer coordinates.
+/// Immutable decoded finger contact snapshot in clamped framebuffer coordinates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TouchContact {
     tip_down: bool,
+    contact_id: Option<u16>,
     x: u32,
     y: u32,
 }
 
 impl TouchContact {
-    /// Code-free primary constructor.
+    /// Code-free primary constructor including optional HID `Contact Identifier`.
+    #[must_use]
+    pub const fn with_contact_id(tip_down: bool, contact_id: Option<u16>, x: u32, y: u32) -> Self {
+        Self {
+            tip_down,
+            contact_id,
+            x,
+            y,
+        }
+    }
+
+    /// Secondary constructor for controllers without a `Contact Identifier` field.
     #[must_use]
     pub const fn new(tip_down: bool, x: u32, y: u32) -> Self {
-        Self { tip_down, x, y }
+        Self::with_contact_id(tip_down, None, x, y)
     }
 
     /// `true` while the finger is touching the digitizer (`Tip Switch == 1`).
     #[must_use]
     pub const fn tip_down(self) -> bool {
         self.tip_down
+    }
+
+    /// Optional HID `Contact Identifier` (`0x0D/0x51`) distinguishing simultaneous fingers.
+    #[must_use]
+    pub const fn contact_id(self) -> Option<u16> {
+        self.contact_id
     }
 
     /// Clamped horizontal framebuffer coordinate.
@@ -128,17 +147,36 @@ impl TouchContact {
     }
 }
 
-/// Immutable single-contact HID Touch Screen (`0x0D/0x04`) input report layout (`R14`).
+/// Immutable HID Touch Screen (`0x0D/0x04`) input report layout (`R14`, 5 cohesive fields).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TouchReportFormat {
     report_id: Option<u8>,
     tip_switch: BitField,
+    contact_id: Option<BitField>,
     x_axis: AxisRange,
     y_axis: AxisRange,
 }
 
 impl TouchReportFormat {
-    /// Code-free primary constructor for direct deterministic unit tests.
+    /// Code-free primary constructor with optional `Contact Identifier` bitfield.
+    #[must_use]
+    pub const fn from_fields(
+        report_id: Option<u8>,
+        tip_switch: BitField,
+        contact_id: Option<BitField>,
+        x_axis: AxisRange,
+        y_axis: AxisRange,
+    ) -> Self {
+        Self {
+            report_id,
+            tip_switch,
+            contact_id,
+            x_axis,
+            y_axis,
+        }
+    }
+
+    /// Secondary constructor for direct deterministic unit tests without `Contact Identifier`.
     #[must_use]
     pub const fn new(
         report_id: Option<u8>,
@@ -146,12 +184,13 @@ impl TouchReportFormat {
         x_axis: AxisRange,
         y_axis: AxisRange,
     ) -> Self {
-        Self {
-            report_id,
-            tip_switch,
-            x_axis,
-            y_axis,
-        }
+        Self::from_fields(report_id, tip_switch, None, x_axis, y_axis)
+    }
+
+    /// Optional `Contact Identifier` [`BitField`] discovered in the HID Report Descriptor.
+    #[must_use]
+    pub const fn contact_id(&self) -> Option<BitField> {
+        self.contact_id
     }
 
     /// Single-pass parser extracting Finger #1 (`Tip Switch`, `X`, `Y`) from the first top-level
@@ -223,9 +262,13 @@ impl TouchReportFormat {
             None => report_payload,
         };
         let tip = self.tip_switch.read_unsigned(body)? != 0;
+        let contact_id = match self.contact_id {
+            Some(field) => Some(field.read_unsigned(body)? as u16),
+            None => None,
+        };
         let x = self.x_axis.decode_scaled(body, screen_width)?;
         let y = self.y_axis.decode_scaled(body, screen_height)?;
-        Some(TouchContact::new(tip, x, y))
+        Some(TouchContact::with_contact_id(tip, contact_id, x, y))
     }
 }
 
@@ -352,6 +395,7 @@ struct HidScanState {
     cursor_count: usize,
     matched_report_id: Option<Option<u8>>,
     tip_switch: Option<BitField>,
+    contact_id: Option<BitField>,
     x_axis: Option<AxisRange>,
     y_axis: Option<AxisRange>,
     locked: bool,
@@ -371,6 +415,7 @@ impl HidScanState {
             cursor_count: 0,
             matched_report_id: None,
             tip_switch: None,
+            contact_id: None,
             x_axis: None,
             y_axis: None,
             locked: false,
@@ -454,6 +499,13 @@ impl HidScanState {
             0xC => {
                 // End Collection
                 self.collection_depth = self.collection_depth.saturating_sub(1);
+                if self.in_touch_screen
+                    && self.tip_switch.is_some()
+                    && self.x_axis.is_some()
+                    && self.y_axis.is_some()
+                {
+                    self.locked = true;
+                }
                 if self.in_touch_screen && self.collection_depth < self.touch_depth {
                     self.in_touch_screen = false;
                 }
@@ -489,9 +541,21 @@ impl HidScanState {
                                 continue;
                             };
                             match usage {
-                                USAGE_TIP_SWITCH if self.tip_switch.is_none() && width <= 8 => {
+                                USAGE_TIP_SWITCH if self.tip_switch.is_some() => {
+                                    // A second Finger collection began: lock Finger #1 immediately.
+                                    self.locked = true;
+                                    break;
+                                }
+                                USAGE_TIP_SWITCH if width <= 8 => {
                                     self.tip_switch = BitField::new(bit_off, width);
                                     self.matched_report_id.get_or_insert(report_id);
+                                }
+                                USAGE_CONTACT_ID
+                                    if self.contact_id.is_none()
+                                        && self.matched_report_id == Some(report_id)
+                                        && width <= 16 =>
+                                {
+                                    self.contact_id = BitField::new(bit_off, width);
                                 }
                                 USAGE_GENERIC_X if self.x_axis.is_none() => {
                                     if let (Some(field), Some((min, max))) =
@@ -543,9 +607,10 @@ impl HidScanState {
         let Some(y) = self.y_axis else {
             return Err(I2cFault::UnsupportedReport);
         };
-        Ok(TouchReportFormat::new(
+        Ok(TouchReportFormat::from_fields(
             self.matched_report_id.flatten(),
             tip,
+            self.contact_id,
             x,
             y,
         ))
@@ -622,13 +687,14 @@ mod tests {
         let mut touch_report = [0u8; 16];
         touch_report[0] = 0x04; // Report ID 4
         touch_report[1] = 0x01; // Tip Switch = 1
-        touch_report[2] = 0x00; // Contact ID = 0
+        touch_report[2] = 0x07; // Contact ID = 7
         touch_report[3..5].copy_from_slice(&4800u16.to_le_bytes()); // X mid
         touch_report[5..7].copy_from_slice(&3600u16.to_le_bytes()); // Y mid
         let contact = format
             .decode_contact(&touch_report, 2160, 1440)
             .expect("decoded Finger #1 contact");
         assert!(contact.tip_down());
+        assert_eq!(contact.contact_id(), Some(7));
         assert_eq!(contact.x(), 1079);
         assert_eq!(contact.y(), 719);
 
@@ -697,12 +763,14 @@ mod tests {
         let mut payload = [0u8; 27];
         payload[0] = 0x03; // Report ID 3
         payload[3] = 0x05; // TipSwitch=1 | Confidence=1
+        payload[4..6].copy_from_slice(&0x0102u16.to_le_bytes()); // Contact ID = 258
         payload[6..8].copy_from_slice(&4800u16.to_le_bytes()); // X mid
         payload[10..12].copy_from_slice(&3600u16.to_le_bytes()); // Y mid
         let contact = format
             .decode_contact(&payload, 2160, 1440)
             .expect("decoded Surface Pro 3 Report ID 3 contact");
         assert!(contact.tip_down());
+        assert_eq!(contact.contact_id(), Some(0x0102));
         assert_eq!(contact.x(), 1079);
         assert_eq!(contact.y(), 719);
     }

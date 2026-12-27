@@ -1376,9 +1376,57 @@ fn pacman_launches_via_intent_search_ticks_and_renders_media_surface() {
 
             // Dismissing search resumes live gameplay ticks & audio immediately.
             assert!(gated.apply(InputEvent::plain(KeyCode::Escape), EEEPC_SCREEN));
-            assert!(gated.observe_tick(1_125));
+            assert_eq!(
+                gated.observe_tick_effect(1_125),
+                badger_compositor::TickEffect::MediaOnly
+            );
             gated.mix_stereo_i16(&mut pcm);
             assert!(pcm.iter().any(|&[l, _]| l != 0));
+
+            // Return TextScale to Standard (`Large -> ExtraLarge -> Standard`) so the 520x420
+            // card body renders a non-empty Pac-Man MediaSurface, then verify MediaOnly matches
+            // full render_into bit-for-bit (and actually modifies pixels!).
+            assert!(gated.apply(InputEvent::alt('+'), EEEPC_SCREEN));
+            assert!(gated.apply(InputEvent::alt('+'), EEEPC_SCREEN));
+            assert_eq!(
+                gated.active_visual().text_scale(),
+                badger_compositor::TextScale::Standard
+            );
+            use badger_compositor::{PixelChecksum, SliceFramebuffer};
+            let telemetry = StatusTelemetry::without_date("12:00", false, 100);
+            for (w, h, tick_ms) in [(520u32, 420u32, 1_150u64), (420, 320, 1_175)] {
+                let mut pixels = [0u32; 520 * 420];
+                let count = (w * h) as usize;
+                {
+                    let mut fb = SliceFramebuffer::new(&mut pixels[..count], w, h).unwrap();
+                    let _ = gated.render_into(&mut fb, telemetry);
+                }
+                let before_checksum = PixelChecksum::new(&pixels[..count]).value();
+                assert_eq!(
+                    gated.observe_tick_effect(tick_ms),
+                    badger_compositor::TickEffect::MediaOnly
+                );
+                {
+                    let mut fb = SliceFramebuffer::new(&mut pixels[..count], w, h).unwrap();
+                    let media_rect = gated.render_media_only(&mut fb).expect("media rect");
+                    assert!(media_rect.width() > 50 && media_rect.height() > 50);
+                    assert!(media_rect.width() < w && media_rect.height() < h);
+                }
+                let incremental_checksum = PixelChecksum::new(&pixels[..count]).value();
+                assert_ne!(incremental_checksum, before_checksum);
+                pixels[..count].fill(0);
+                {
+                    let mut fb = SliceFramebuffer::new(&mut pixels[..count], w, h).unwrap();
+                    let _ = gated.render_into(&mut fb, telemetry);
+                }
+                assert_eq!(
+                    incremental_checksum,
+                    PixelChecksum::new(&pixels[..count]).value()
+                );
+            }
+            let mut tiny = [0u32; 240 * 180];
+            let mut tiny_fb = SliceFramebuffer::new(&mut tiny, 240, 180).unwrap();
+            assert_eq!(gated.render_media_only(&mut tiny_fb), None);
         },
     );
 }
