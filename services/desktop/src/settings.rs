@@ -134,10 +134,6 @@ pub(crate) struct HostUiStrings {
     pub(crate) language_prefix: &'static str,
     pub(crate) language_value: &'static str,
     pub(crate) keyboard_layout_prefix: &'static str,
-    pub(crate) keyboard_heading: &'static str,
-    pub(crate) key_select: &'static str,
-    pub(crate) key_change: &'static str,
-    pub(crate) key_shortcuts: &'static str,
     pub(crate) calc_sheet: ShortcutSheet,
     pub(crate) settings_sheet: ShortcutSheet,
 }
@@ -175,10 +171,6 @@ impl HostUiStrings {
         language_prefix: "LANGUAGE: ",
         language_value: "ENGLISH (US)",
         keyboard_layout_prefix: "KEYBOARD: ",
-        keyboard_heading: "SHORTCUTS",
-        key_select: "W/S OR ARROWS: SELECT",
-        key_change: "ENTER OR A/D: CHANGE",
-        key_shortcuts: "CTRL+H: THEME | CTRL+=: SIZE",
         calc_sheet: ShortcutSheet::new("CALCULATOR", &EN_CALC_SHEET),
         settings_sheet: ShortcutSheet::new("SETTINGS", &EN_SETTINGS_SHEET),
     };
@@ -190,10 +182,6 @@ impl HostUiStrings {
         language_prefix: "SPRACHE: ",
         language_value: "DEUTSCH (DE)",
         keyboard_layout_prefix: "TASTATUR: ",
-        keyboard_heading: "TASTENKÜRZEL",
-        key_select: "W/S ODER PFEILE: WÄHLEN",
-        key_change: "ENTER ODER A/D: ÄNDERN",
-        key_shortcuts: "CTRL+H: DESIGN | CTRL++: GRÖSSE",
         calc_sheet: ShortcutSheet::new("RECHNER", &DE_CALC_SHEET),
         settings_sheet: ShortcutSheet::new("EINSTELLUNGEN", &DE_SETTINGS_SHEET),
     };
@@ -856,32 +844,16 @@ impl UiTreeSource for AccessibilitySettingsUi {
             strings.keyboard_layout_prefix,
             self.settings.keyboard().label(),
         );
-        let entries = [
-            (0, UiNode::heading(strings.settings_heading)?),
-            (
-                0,
-                self.row_node(SettingsItem::Theme, theme_label.as_str(), 1)?,
-            ),
-            (
-                0,
-                self.row_node(SettingsItem::TextSize, scale_label.as_str(), 2)?,
-            ),
-            (
-                0,
-                self.row_node(SettingsItem::Language, lang_label.as_str(), 3)?,
-            ),
-            (
-                0,
-                self.row_node(SettingsItem::Keyboard, kb_label.as_str(), 4)?,
-            ),
-            (0, UiNode::list(strings.keyboard_heading)?),
-            (1, UiNode::text(strings.key_select)?),
-            (1, UiNode::text(strings.key_change)?),
-            (1, UiNode::text(strings.key_shortcuts)?),
+        let nodes = [
+            UiNode::heading(strings.settings_heading)?,
+            self.row_node(SettingsItem::Theme, theme_label.as_str(), 1)?,
+            self.row_node(SettingsItem::TextSize, scale_label.as_str(), 2)?,
+            self.row_node(SettingsItem::Language, lang_label.as_str(), 3)?,
+            self.row_node(SettingsItem::Keyboard, kb_label.as_str(), 4)?,
         ];
         let mut tree = UiTree::empty();
-        for (depth, node) in entries {
-            tree = tree.with(depth, node)?;
+        for node in nodes {
+            tree = tree.with(0, node)?;
         }
         Ok(tree)
     }

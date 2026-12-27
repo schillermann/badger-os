@@ -1094,3 +1094,29 @@ fn direct_touch_controls_tap_settings_rows_intent_proposals_and_rail_tiles() {
         badger_workspace::TaskKind::Note
     );
 }
+
+#[test]
+fn system_settings_ui_emits_only_heading_and_four_setting_actions() {
+    use badger_compositor::{UiNode, UiTreeSource};
+
+    use crate::settings::{AccessibilitySettingsUi, SettingsState};
+
+    for lang in [LanguageTag::EN, LanguageTag::DE] {
+        let state = SettingsState::standard().with_language(lang);
+        let tree = AccessibilitySettingsUi::new(state)
+            .ui_tree()
+            .expect("settings ui tree");
+        assert_eq!(tree.len(), 5);
+        assert_eq!(tree.max_depth(), 0);
+        assert!(matches!(
+            tree.get(0).map(|e| e.node()),
+            Some(UiNode::Heading(_))
+        ));
+        for action_id in 1u16..=4 {
+            assert!(matches!(
+                tree.get(usize::from(action_id)).map(|e| e.node()),
+                Some(UiNode::Action { action, .. }) if action == action_id
+            ));
+        }
+    }
+}
