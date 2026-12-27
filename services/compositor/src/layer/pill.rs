@@ -220,8 +220,8 @@ impl<'a> PillTelemetryCluster<'a> {
         let has_actions =
             self.geom.settings_button().is_some() && self.geom.power_button().is_some();
         let bat_x = if has_actions {
-            let anchor = match (self.geom.language_button(), self.geom.settings_button()) {
-                (Some(lang), _) => lang.x(),
+            let anchor = match (self.geom.keyboard_button(), self.geom.settings_button()) {
+                (Some(kbd), _) => kbd.x(),
                 (None, Some(settings)) => settings.x(),
                 (None, None) => pill.right(),
             };
@@ -281,17 +281,17 @@ impl Drawable for PillTelemetryCluster<'_> {
     }
 }
 
-/// Immutable [`Drawable`] rendering a crisp 2-letter language badge (`EN` / `DE`) centered inside
-/// `rect`.
+/// Immutable [`Drawable`] rendering a crisp 2-letter layout/language badge (`US` / `DE` / `EN`)
+/// centered inside `rect`.
 #[derive(Clone, Copy)]
-pub(super) struct LanguageBadge<'a> {
+pub(super) struct PillBadgeText<'a> {
     rect: Rect,
     label: &'a str,
     ink: Color,
     theme: DesktopTheme,
 }
 
-impl<'a> LanguageBadge<'a> {
+impl<'a> PillBadgeText<'a> {
     pub(super) const fn new(rect: Rect, label: &'a str, ink: Color, theme: DesktopTheme) -> Self {
         Self {
             rect,
@@ -302,7 +302,7 @@ impl<'a> LanguageBadge<'a> {
     }
 }
 
-impl Drawable for LanguageBadge<'_> {
+impl Drawable for PillBadgeText<'_> {
     fn draw<F: Framebuffer>(&self, fb: &mut F) {
         let font = self.theme.chrome_font();
         let text_w = font.measure_width(self.label);
@@ -353,16 +353,17 @@ impl PillTriggerState {
     }
 }
 
-/// Reusable [`Drawable`] painting the `EN`/`DE` Language trigger slot inside any Status Pill.
+/// Reusable [`Drawable`] painting a 2-letter badge trigger slot (`US`/`DE`/`EN`) inside any Status
+/// Pill.
 #[derive(Clone, Copy)]
-pub(super) struct PillLanguageSlot<'a> {
+pub(super) struct PillBadgeSlot<'a> {
     rect: Rect,
     label: &'a str,
     state: PillTriggerState,
     theme: DesktopTheme,
 }
 
-impl<'a> PillLanguageSlot<'a> {
+impl<'a> PillBadgeSlot<'a> {
     pub(super) const fn new(
         rect: Rect,
         label: &'a str,
@@ -378,9 +379,9 @@ impl<'a> PillLanguageSlot<'a> {
     }
 }
 
-impl Drawable for PillLanguageSlot<'_> {
+impl Drawable for PillBadgeSlot<'_> {
     fn draw<F: Framebuffer>(&self, fb: &mut F) {
-        let badge = LanguageBadge::new(
+        let badge = PillBadgeText::new(
             self.rect,
             self.label,
             self.state.ink(self.theme),
@@ -415,12 +416,12 @@ impl Drawable for PillPowerSlot {
     }
 }
 
-/// Immutable [`Drawable`] cluster painting the status-pill divider, optional `EN`/`DE` Language
-/// toggle, `⚙` Settings trigger, and `⏻` Power trigger.
+/// Immutable [`Drawable`] cluster painting the status-pill divider, optional `US`/`DE` Keyboard
+/// layout toggle, `⚙` Settings trigger, and `⏻` Power trigger.
 #[derive(Clone, Copy)]
 struct PillActionCluster<'a> {
     geom: PillGeometry,
-    language_label: &'a str,
+    keyboard_label: &'a str,
     focused_action: Option<StatusPillAction>,
     power_active: bool,
     theme: DesktopTheme,
@@ -429,14 +430,14 @@ struct PillActionCluster<'a> {
 impl<'a> PillActionCluster<'a> {
     const fn new(
         geom: PillGeometry,
-        language_label: &'a str,
+        keyboard_label: &'a str,
         focused_action: Option<StatusPillAction>,
         power_active: bool,
         theme: DesktopTheme,
     ) -> Self {
         Self {
             geom,
-            language_label,
+            keyboard_label,
             focused_action,
             power_active,
             theme,
@@ -454,7 +455,7 @@ impl Drawable for PillActionCluster<'_> {
         let pill = self.geom.bounds();
         let leftmost_x = self
             .geom
-            .language_button()
+            .keyboard_button()
             .map_or(settings_rect.x(), Rect::x);
         let sep_x = leftmost_x.saturating_sub(4);
         fb.fill_rect(
@@ -466,13 +467,13 @@ impl Drawable for PillActionCluster<'_> {
             ),
             self.theme.border_soft,
         );
-        if let Some(lang_rect) = self.geom.language_button() {
-            let lang_state = if self.focused_action == Some(StatusPillAction::Language) {
+        if let Some(kbd_rect) = self.geom.keyboard_button() {
+            let kbd_state = if self.focused_action == Some(StatusPillAction::Keyboard) {
                 PillTriggerState::Focused
             } else {
                 PillTriggerState::Idle
             };
-            PillLanguageSlot::new(lang_rect, self.language_label, lang_state, self.theme).draw(fb);
+            PillBadgeSlot::new(kbd_rect, self.keyboard_label, kbd_state, self.theme).draw(fb);
         }
 
         let settings_state = if self.focused_action == Some(StatusPillAction::Settings) {
@@ -503,7 +504,8 @@ impl Drawable for PillActionCluster<'_> {
 }
 
 /// [`RenderLayer`] decorator painting the floating top-left frosted status pill (clock, date,
-/// Wi-Fi/battery indicators, `EN`/`DE` Language toggle, `⚙` Settings trigger, and `⏻` Power trigger).
+/// Wi-Fi/battery indicators, `US`/`DE` Keyboard layout toggle, `⚙` Settings trigger, and `⏻` Power
+/// trigger).
 #[derive(Clone, Copy, Debug)]
 pub struct StatusPillLayer<L> {
     origin: L,
@@ -579,7 +581,7 @@ impl<L: RenderLayer> RenderLayer for StatusPillLayer<L> {
             let focused_action = pill_focused.then_some(chrome.pill_action());
             PillActionCluster::new(
                 pill_geom,
-                chrome.strings().language_code(),
+                chrome.keyboard_code(),
                 focused_action,
                 chrome.power_modal().is_open(),
                 theme,

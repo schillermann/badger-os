@@ -218,7 +218,7 @@ const EN_TYPING_SHEET: [KeyHint; 9] = [
 const EN_STATUS_SHEET: [KeyHint; 7] = [
     KeyHint::new("A / D", "PICK TRIGGER"),
     KeyHint::new("ENTER", "ACTIVATE TRIGGER"),
-    KeyHint::new("L", "LANGUAGE EN / DE"),
+    KeyHint::new("L", "KEYBOARD US / DE"),
     KeyHint::new("H", "CYCLE THEME"),
     KeyHint::new("+", "CYCLE TEXT SIZE"),
     KeyHint::new("P", "POWER MENU"),
@@ -390,7 +390,7 @@ const DE_TYPING_SHEET: [KeyHint; 9] = [
 const DE_STATUS_SHEET: [KeyHint; 7] = [
     KeyHint::new("A / D", "AUSLÖSER WÄHLEN"),
     KeyHint::new("ENTER", "AUSLÖSER ÖFFNEN"),
-    KeyHint::new("L", "SPRACHE DE / EN"),
+    KeyHint::new("L", "TASTATUR DE / US"),
     KeyHint::new("H", "DESIGN WECHSELN"),
     KeyHint::new("+", "TEXTGRÖSSE"),
     KeyHint::new("P", "ENERGIEMENÜ"),
@@ -552,16 +552,6 @@ impl DesktopStrings {
     #[must_use]
     pub const fn language(self) -> LanguageTag {
         self.language
-    }
-
-    /// Short 2-letter uppercase language badge (`"EN"` / `"DE"`) for the top-left Status Pill.
-    #[must_use]
-    pub fn language_code(self) -> &'static str {
-        if self.language.matches_base(LanguageTag::DE) {
-            "DE"
-        } else {
-            "EN"
-        }
     }
 
     /// Compact localized copy bundle for the shared centered Trusted-Path Power modal.

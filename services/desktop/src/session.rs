@@ -735,10 +735,8 @@ impl<'a> DesktopSession<'a> {
                 self.settings.set(self.settings.get().cycle_text_scale());
                 DesktopOutcome::Changed
             }
-            DesktopCommand::CycleLanguage => {
-                let next = self.settings.get().cycle_language();
-                self.settings.set(next);
-                self.sync_language(next.language(), apps);
+            DesktopCommand::CycleKeyboard => {
+                self.settings.set(self.settings.get().cycle_keyboard());
                 DesktopOutcome::Changed
             }
             DesktopCommand::StepStatusPill(direction) => {
@@ -1164,7 +1162,8 @@ impl<'a> DesktopSession<'a> {
             .with_app_hints(app_hints)
             .with_shortcut_popup(shortcut_popup)
             .with_error_modal(self.error_modal)
-            .with_strings(strings),
+            .with_strings(strings)
+            .with_keyboard_code(self.settings.get().keyboard().code()),
             self.settings.get().visual().resolved_theme(),
             primary_frame,
         );

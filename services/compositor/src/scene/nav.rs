@@ -824,8 +824,8 @@ impl HeaderItem {
 /// inside the Status Pill.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum StatusPillAction {
-    /// Toggle OS language (`EN` ↔ `DE`) directly inside the Status Pill.
-    Language,
+    /// Toggle physical keyboard layout (`US` ↔ `DE`) directly inside the Status Pill.
+    Keyboard,
     /// Open or focus the replaceable System Settings app (`⚙`).
     Settings,
     /// Open the centered Trusted-Path Power modal (`⏻`).
@@ -835,7 +835,7 @@ pub enum StatusPillAction {
 
 impl StatusPillAction {
     /// Canonical left-to-right selection order inside the Status Pill.
-    pub const ALL: [Self; 3] = [Self::Language, Self::Settings, Self::Power];
+    pub const ALL: [Self; 3] = [Self::Keyboard, Self::Settings, Self::Power];
 
     /// Initial action highlighted upon entering [`NavFocus::NavStatus`] (rightmost Power trigger).
     #[must_use]
@@ -847,7 +847,7 @@ impl StatusPillAction {
     #[must_use]
     pub const fn index(self) -> usize {
         match self {
-            Self::Language => 0,
+            Self::Keyboard => 0,
             Self::Settings => 1,
             Self::Power => 2,
         }
@@ -857,7 +857,7 @@ impl StatusPillAction {
     #[must_use]
     pub const fn from_index(index: usize) -> Option<Self> {
         match index {
-            0 => Some(Self::Language),
+            0 => Some(Self::Keyboard),
             1 => Some(Self::Settings),
             2 => Some(Self::Power),
             _ => None,

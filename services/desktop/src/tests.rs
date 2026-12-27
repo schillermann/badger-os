@@ -285,6 +285,81 @@ fn language_and_keyboard_layout_switch_independently_in_settings() {
 }
 
 #[test]
+fn status_bar_keyboard_trigger_cycles_keyboard_layout_without_changing_system_language() {
+    use badger_compositor::DesktopLayoutMetrics;
+
+    let mut disk = TestRamDisk::new();
+    with_seeded_desktop(&mut disk, 0x1015_0014, |mut gated| {
+        assert_eq!(gated.active_language(), LanguageTag::EN);
+        assert_eq!(gated.active_keyboard(), KeyboardLayout::UsQwerty);
+
+        // 1. Clicking the top-left status-bar keyboard badge toggles US-QWERTY -> DE-QWERTZ
+        //    while keeping the system UI language at EN, and updates the rendered badge pixels.
+        let metrics = DesktopLayoutMetrics::compute_with_ui_scale(
+            EEEPC_SCREEN.width(),
+            EEEPC_SCREEN.height(),
+            gated.active_desktop().unwrap().workspace(),
+            gated.active_visual().ui_scale(),
+        );
+        let kbd_btn = metrics
+            .pill()
+            .expect("pill")
+            .keyboard_button()
+            .expect("keyboard button");
+
+        let mut fb = FakeFramebuffer::<{ 640 * 360 }>::new(640, 360).expect("fb");
+        let _ = gated.render_into(&mut fb, StatusTelemetry::without_date("12:00", false, 100));
+        let hash_us = fb.checksum();
+
+        assert!(gated.apply(
+            InputEvent::click(
+                kbd_btn.x() + kbd_btn.width() / 2,
+                kbd_btn.y() + kbd_btn.height() / 2,
+            ),
+            EEEPC_SCREEN
+        ));
+        assert_eq!(gated.active_keyboard(), KeyboardLayout::DeQwertz);
+        assert_eq!(
+            gated.active_language(),
+            LanguageTag::EN,
+            "clicking the status-bar badge must not change the system language"
+        );
+
+        let _ = gated.render_into(&mut fb, StatusTelemetry::without_date("12:00", false, 100));
+        assert_ne!(
+            hash_us,
+            fb.checksum(),
+            "status-bar badge must visually reflect US vs DE keyboard layout"
+        );
+
+        // 2. Focusing the Status Pill (Alt+S) and pressing L toggles back to US-QWERTY while UI stays EN.
+        assert!(gated.apply(InputEvent::alt('s'), EEEPC_SCREEN));
+        assert!(gated.apply(InputEvent::typed('l'), EEEPC_SCREEN));
+        assert_eq!(gated.active_keyboard(), KeyboardLayout::UsQwerty);
+        assert_eq!(gated.active_language(), LanguageTag::EN);
+
+        // 3. Stepping to the Keyboard trigger in Status Pill (Power -> Right -> Keyboard) + Enter
+        //    also toggles ONLY keyboard layout even when system language is DE.
+        assert!(gated.apply(InputEvent::alt(','), EEEPC_SCREEN));
+        assert!(gated.apply(InputEvent::typed('s'), EEEPC_SCREEN));
+        assert!(gated.apply(InputEvent::typed('s'), EEEPC_SCREEN));
+        assert!(gated.apply(InputEvent::plain(KeyCode::Enter), EEEPC_SCREEN));
+        assert_eq!(gated.active_language(), LanguageTag::DE);
+        assert_eq!(gated.active_keyboard(), KeyboardLayout::DeQwertz);
+
+        assert!(gated.apply(InputEvent::alt('s'), EEEPC_SCREEN));
+        assert!(gated.apply(InputEvent::typed('d'), EEEPC_SCREEN));
+        assert!(gated.apply(InputEvent::plain(KeyCode::Enter), EEEPC_SCREEN));
+        assert_eq!(gated.active_keyboard(), KeyboardLayout::UsQwerty);
+        assert_eq!(
+            gated.active_language(),
+            LanguageTag::DE,
+            "confirming the status-bar keyboard trigger must keep German system language intact"
+        );
+    });
+}
+
+#[test]
 fn note_auto_save_survives_cold_reboot_remount_and_renders_clean_frame() {
     let mut disk = TestRamDisk::new();
     with_welcome_desktop(

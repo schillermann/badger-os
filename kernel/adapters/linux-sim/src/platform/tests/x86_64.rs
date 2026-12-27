@@ -2715,13 +2715,14 @@ fn surface_pro3_hidpi_2x_display_scale_renders_crisp_ui_and_maps_touch_taps_and_
         assert_eq!(focused_kind, TaskKind::Settings);
 
         // 4. Cycling Theme (Enter on Settings Row 0 -> Dark), Text Size (Ctrl+= -> Large,
-        //    UiScale=3), and Language (DE) scales ALL desktop chrome while keeping top bar
-        //    side-by-side on native 2160×893, AND persists to both encrypted USER_SETTINGS_ROOT
-        //    and lockscreen DEVICE_PREFS_ROOT!
+        //    UiScale=3), and Keyboard layout (DE-QWERTZ via status-bar pill, leaving UI language EN)
+        //    scales ALL desktop chrome while keeping top bar side-by-side on native 2160×893, AND
+        //    persists to both encrypted USER_SETTINGS_ROOT and lockscreen DEVICE_PREFS_ROOT!
         let ctrl_plus = KeyStroke::new(KeyCode::Char(KeyCap::uniform('=')), Modifiers::CTRL, None);
         assert!(gated.apply(InputEvent::plain(KeyCode::Enter), native_screen));
         assert!(gated.apply(InputEvent::Key(ctrl_plus), native_screen));
-        // Tap top-left Language trigger directly to switch to DE.
+        // Tap top-left Keyboard layout trigger directly to switch keyboard to DE-QWERTZ without
+        // changing the system UI language.
         let lg_metrics = DesktopLayoutMetrics::compute_with_ui_scale(
             native_screen.width(),
             native_screen.height(),
@@ -2738,22 +2739,26 @@ fn surface_pro3_hidpi_2x_display_scale_renders_crisp_ui_and_maps_touch_taps_and_
             lg_metrics.overlays().command_bar().unwrap().height()
                 > std_metrics.overlays().command_bar().unwrap().height()
         );
-        let lang_btn = lg_top
+        let kbd_btn = lg_top
             .pill()
             .unwrap()
-            .language_button()
-            .expect("language button");
+            .keyboard_button()
+            .expect("keyboard button");
         assert!(gated.apply(
             InputEvent::click(
-                lang_btn.x() + lang_btn.width() / 2,
-                lang_btn.y() + lang_btn.height() / 2,
+                kbd_btn.x() + kbd_btn.width() / 2,
+                kbd_btn.y() + kbd_btn.height() / 2,
             ),
             native_screen
         ));
         assert_eq!(gated.active_visual().theme(), ThemeMode::Dark);
         assert_eq!(gated.active_visual().text_scale(), TextScale::Large);
         assert_eq!(gated.active_visual().ui_scale().factor(), 3);
-        assert_eq!(gated.active_language(), LanguageTag::DE);
+        assert_eq!(gated.active_language(), LanguageTag::EN);
+        assert_eq!(
+            gated.active_keyboard(),
+            badger_desktop::KeyboardLayout::DeQwertz
+        );
 
         // 5. Physical touch tap on the scaled Search Bar opens Intent Search.
         let lg_search = lg_top.search_bar();
@@ -2815,16 +2820,20 @@ fn surface_pro3_hidpi_2x_display_scale_renders_crisp_ui_and_maps_touch_taps_and_
     assert_eq!(rebooted.active_visual().text_scale(), TextScale::Large);
     assert_eq!(rebooted.active_visual().ui_scale().factor(), 3);
 
-    // Log back in as Owner -> encrypted RealmSettingsStore restores Dark + Large + DE + 2×!
+    // Log back in as Owner -> encrypted RealmSettingsStore restores Dark + Large + DE-QWERTZ + EN + 2×!
     type_text(&mut rebooted, native_screen, "surface-secret");
     assert!(rebooted.apply(InputEvent::plain(KeyCode::Enter), native_screen));
     assert!(!rebooted.is_locked());
     assert_eq!(rebooted.active_visual().theme(), ThemeMode::Dark);
     assert_eq!(rebooted.active_visual().text_scale(), TextScale::Large);
     assert_eq!(rebooted.active_visual().ui_scale().factor(), 3);
-    assert_eq!(rebooted.active_language(), LanguageTag::DE);
+    assert_eq!(rebooted.active_language(), LanguageTag::EN);
+    assert_eq!(
+        rebooted.active_keyboard(),
+        badger_desktop::KeyboardLayout::DeQwertz
+    );
 
-    // Log out and log in as Alice -> strict per-user realm isolation (clean Light + Standard + EN)!
+    // Log out and log in as Alice -> strict per-user realm isolation (clean Light + Standard + EN + US-QWERTY)!
     assert!(rebooted.apply(InputEvent::alt('p'), native_screen));
     assert!(rebooted.apply(InputEvent::plain(KeyCode::Enter), native_screen));
     assert!(rebooted.is_locked());
@@ -2838,4 +2847,8 @@ fn surface_pro3_hidpi_2x_display_scale_renders_crisp_ui_and_maps_touch_taps_and_
     assert_eq!(rebooted.active_visual().display_scale(), display_scale);
     assert_eq!(rebooted.active_visual().ui_scale().factor(), 2);
     assert_eq!(rebooted.active_language(), LanguageTag::EN);
+    assert_eq!(
+        rebooted.active_keyboard(),
+        badger_desktop::KeyboardLayout::UsQwerty
+    );
 }

@@ -307,12 +307,12 @@ impl StageGeometry {
     }
 }
 
-/// Encapsulated top-left floating status pill geometry (pill bounds + `EN`/`DE` Language,
+/// Encapsulated top-left floating status pill geometry (pill bounds + `US`/`DE` Keyboard layout,
 /// `⚙` Settings & `⏻` Power triggers).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PillGeometry {
     bounds: Rect,
-    language_button: Option<Rect>,
+    keyboard_button: Option<Rect>,
     settings_button: Option<Rect>,
     power_button: Option<Rect>,
 }
@@ -322,19 +322,19 @@ impl PillGeometry {
     #[must_use]
     pub const fn from_parts(
         bounds: Rect,
-        language_button: Option<Rect>,
+        keyboard_button: Option<Rect>,
         settings_button: Option<Rect>,
         power_button: Option<Rect>,
     ) -> Self {
         Self {
             bounds,
-            language_button,
+            keyboard_button,
             settings_button,
             power_button,
         }
     }
 
-    /// Secondary constructor without a language toggle trigger.
+    /// Secondary constructor without a keyboard layout toggle trigger.
     #[must_use]
     pub const fn new(
         bounds: Rect,
@@ -350,10 +350,10 @@ impl PillGeometry {
         self.bounds
     }
 
-    /// Language (`EN`/`DE`) toggle button bounds inside the pill.
+    /// Keyboard layout (`US`/`DE`) toggle button bounds inside the pill.
     #[must_use]
-    pub const fn language_button(self) -> Option<Rect> {
-        self.language_button
+    pub const fn keyboard_button(self) -> Option<Rect> {
+        self.keyboard_button
     }
 
     /// Settings (`⚙`) button bounds inside the pill.
@@ -374,7 +374,7 @@ impl PillGeometry {
     pub const fn extended_left_to(self, left_x: u32) -> Self {
         Self::from_parts(
             self.bounds.extended_left_to(left_x),
-            self.language_button,
+            self.keyboard_button,
             self.settings_button,
             self.power_button,
         )
@@ -383,9 +383,9 @@ impl PillGeometry {
     /// Hit-tests pointer `(x, y)` against the pill's triggers and body.
     #[must_use]
     pub const fn hit_region(self, x: u32, y: u32) -> Option<HitRegion> {
-        if let Some(btn) = self.language_button {
+        if let Some(btn) = self.keyboard_button {
             if btn.contains(x, y) {
-                return Some(HitRegion::LanguageButton);
+                return Some(HitRegion::KeyboardButton);
             }
         }
         if let Some(btn) = self.settings_button {
@@ -438,17 +438,17 @@ impl TopLeftPill {
         let btn_y = bounds.y().saturating_add(btn_pad_y);
         let btn_gap = 2u32.saturating_add(extra.saturating_mul(2));
         let icon_w = 22u32.saturating_add(extra.saturating_mul(16));
-        let lang_w = 26u32.saturating_add(extra.saturating_mul(18));
+        let kbd_w = 26u32.saturating_add(extra.saturating_mul(18));
         let power_x = bounds
             .right()
             .saturating_sub(btn_gap.saturating_add(icon_w));
         let settings_x = power_x.saturating_sub(btn_gap.saturating_add(icon_w));
-        let lang_x = settings_x.saturating_sub(btn_gap.saturating_add(lang_w));
+        let kbd_x = settings_x.saturating_sub(btn_gap.saturating_add(kbd_w));
         let min_all_w = 170u32.saturating_add(extra.saturating_mul(100));
         let min_pair_w = 140u32.saturating_add(extra.saturating_mul(80));
-        let (language_btn, settings_btn, power_btn) = if bounds.width() >= min_all_w {
+        let (keyboard_btn, settings_btn, power_btn) = if bounds.width() >= min_all_w {
             (
-                Some(Rect::new(lang_x, btn_y, lang_w, btn_h)),
+                Some(Rect::new(kbd_x, btn_y, kbd_w, btn_h)),
                 Some(Rect::new(settings_x, btn_y, icon_w, btn_h)),
                 Some(Rect::new(power_x, btn_y, icon_w, btn_h)),
             )
@@ -463,7 +463,7 @@ impl TopLeftPill {
         };
         Some(PillGeometry::from_parts(
             bounds,
-            language_btn,
+            keyboard_btn,
             settings_btn,
             power_btn,
         ))
@@ -1085,8 +1085,8 @@ impl<L: StageCardLayout> StageCardLayout for SizedStageLayout<L> {
 /// Logical desktop region identified by pointer/touch hit-testing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum HitRegion {
-    /// Language (`EN`/`DE`) toggle button inside the floating top-left status pill.
-    LanguageButton,
+    /// Keyboard layout (`US`/`DE`) toggle button inside the floating top-left status pill.
+    KeyboardButton,
     /// Settings (`⚙`) button inside the floating top-left status pill.
     SettingsButton,
     /// Power (`⏻`) button inside the floating top-left status pill.

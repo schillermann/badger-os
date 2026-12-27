@@ -482,7 +482,7 @@ mod tests {
             let report = compositor.render(&focused_settings_scene, &mut fb);
             let pill_geom = report.metrics().pill().expect("pill");
             let pill = pill_geom.bounds();
-            let lang_rect = pill_geom.language_button().expect("language button");
+            let kbd_rect = pill_geom.keyboard_button().expect("keyboard button");
             let settings_rect = pill_geom.settings_button().expect("settings button");
             let power_rect = pill_geom.power_button().expect("power button");
             let wifi_region = Rect::new(
@@ -501,8 +501,8 @@ mod tests {
                 (r.y()..r.bottom()).any(|y| (r.x()..r.right()).any(|x| fb.get_pixel(x, y) == color))
             };
             assert!(
-                has_color(lang_rect, theme.text_soft),
-                "Language trigger must paint EN/DE ink"
+                has_color(kbd_rect, theme.text_soft),
+                "Keyboard layout trigger must paint US/DE ink"
             );
             (
                 has_color(wifi_region, theme.ok),
@@ -987,43 +987,70 @@ mod tests {
     }
 
     #[test]
-    fn status_pill_without_date_leaves_slot_next_to_clock_clear_and_keeps_language_trigger() {
+    fn status_pill_without_date_leaves_slot_next_to_clock_clear_and_keeps_keyboard_trigger() {
         use crate::scene::DesktopStrings;
 
         let ws = Workspace::new();
         let theme = DesktopTheme::for_mode(ThemeMode::Light);
         let telemetry = StatusTelemetry::without_date("14:32", true, 90);
-        let scene = DesktopScene::new(
+        let scene_us = DesktopScene::new(
             &ws,
             IntentOverlay::closed(badger_intent::ProposalList::empty()),
-            Chrome::basic(NavFocus::Typing, telemetry).with_strings(DesktopStrings::german()),
+            Chrome::basic(NavFocus::Typing, telemetry)
+                .with_strings(DesktopStrings::german())
+                .with_keyboard_code("US"),
+            theme,
+            None,
+        );
+        let scene_de = DesktopScene::new(
+            &ws,
+            IntentOverlay::closed(badger_intent::ProposalList::empty()),
+            Chrome::basic(NavFocus::Typing, telemetry)
+                .with_strings(DesktopStrings::german())
+                .with_keyboard_code("DE"),
             theme,
             None,
         );
         let mut buf = [0u32; 640 * 360];
-        let mut fb = SliceFramebuffer::new(&mut buf, 640, 360).unwrap();
-        let report = DesktopCompositor::new().render(&scene, &mut fb);
-        let pill_geom = report.metrics().pill().expect("status pill");
-        let pill = pill_geom.bounds();
-        let lang_rect = pill_geom.language_button().expect("language button");
-
-        let has_color = |r: Rect, color: crate::surface::Color| {
-            (r.y()..r.bottom()).any(|y| (r.x()..r.right()).any(|x| fb.get_pixel(x, y) == color))
+        let (has_clock, has_next_to_clock, has_kbd) = {
+            let mut fb = SliceFramebuffer::new(&mut buf, 640, 360).unwrap();
+            let report = DesktopCompositor::new().render(&scene_us, &mut fb);
+            let pill_geom = report.metrics().pill().expect("status pill");
+            let pill = pill_geom.bounds();
+            let kbd_rect = pill_geom.keyboard_button().expect("keyboard button");
+            let has_color = |r: Rect, color: crate::surface::Color| {
+                (r.y()..r.bottom()).any(|y| (r.x()..r.right()).any(|x| fb.get_pixel(x, y) == color))
+            };
+            let clock_slot = Rect::new(pill.x() + 10, pill.y() + 4, 34, pill.height() - 8);
+            let next_to_clock_slot = Rect::new(pill.x() + 46, pill.y() + 4, 60, pill.height() - 8);
+            (
+                has_color(clock_slot, theme.text),
+                has_color(next_to_clock_slot, theme.text_soft),
+                has_color(kbd_rect, theme.text_soft),
+            )
         };
-        let clock_slot = Rect::new(pill.x() + 10, pill.y() + 4, 34, pill.height() - 8);
-        let next_to_clock_slot = Rect::new(pill.x() + 46, pill.y() + 4, 60, pill.height() - 8);
+        let hash_us = PixelChecksum::new(&buf).value();
+        {
+            let mut fb = SliceFramebuffer::new(&mut buf, 640, 360).unwrap();
+            DesktopCompositor::new().render(&scene_de, &mut fb);
+        }
+        let hash_de = PixelChecksum::new(&buf).value();
 
         assert!(
-            has_color(clock_slot, theme.text),
+            has_clock,
             "clock ink must render on the left of the status bar"
         );
         assert!(
-            !has_color(next_to_clock_slot, theme.text_soft),
-            "no duplicate language/date ink should render next to the clock"
+            !has_next_to_clock,
+            "no duplicate keyboard/date ink should render next to the clock"
         );
         assert!(
-            has_color(lang_rect, theme.text_soft),
-            "single interactive language trigger must remain visible in action cluster"
+            has_kbd,
+            "single interactive keyboard layout trigger must remain visible in action cluster"
+        );
+        assert_ne!(
+            hash_us, hash_de,
+            "keyboard layout badge pixels must reflect US vs DE independently of UI language"
         );
     }
 

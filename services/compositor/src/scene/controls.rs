@@ -559,8 +559,8 @@ pub enum DesktopCommand {
     CycleTheme,
     /// Cycle the semantic readability text & focus-ring scale (`Standard -> Large -> Extra Large`).
     CycleTextScale,
-    /// Toggle the active OS language (`EN <-> DE`) directly from the top-left Status Pill.
-    CycleLanguage,
+    /// Toggle the active physical keyboard layout (`US <-> DE`) directly from the top-left Status Pill.
+    CycleKeyboard,
     /// Step horizontally between triggers inside the Status Pill (`A`/`D` or `ArrowLeft`/`ArrowRight`).
     StepStatusPill(NavDirection),
     /// Activate the currently highlighted trigger inside the Status Pill (`Enter`).
@@ -603,7 +603,7 @@ impl StatusPillAction {
     #[must_use]
     pub const fn command(self) -> DesktopCommand {
         match self {
-            Self::Language => DesktopCommand::CycleLanguage,
+            Self::Keyboard => DesktopCommand::CycleKeyboard,
             Self::Settings => DesktopCommand::OpenSettings,
             Self::Power => DesktopCommand::OpenPowerModal,
         }
@@ -801,7 +801,7 @@ impl<C: DesktopControls> DesktopControls for GlobalNavControls<C> {
                     NavFocus::NavStatus => match lower {
                         ',' => Some(DesktopCommand::OpenSettings),
                         'h' => Some(DesktopCommand::CycleTheme),
-                        'l' => Some(DesktopCommand::CycleLanguage),
+                        'l' => Some(DesktopCommand::CycleKeyboard),
                         '+' | '=' => Some(DesktopCommand::CycleTextScale),
                         'p' => Some(DesktopCommand::OpenPowerModal),
                         _ => self.origin.command(focus, event),
@@ -1161,7 +1161,7 @@ impl<C: DesktopControls> DesktopControls for PointerControls<C> {
             return self.origin.command(focus, event);
         };
         match self.metrics.hit_region(x, y, self.intent_open) {
-            HitRegion::LanguageButton => Some(DesktopCommand::CycleLanguage),
+            HitRegion::KeyboardButton => Some(DesktopCommand::CycleKeyboard),
             HitRegion::SettingsButton => Some(DesktopCommand::OpenSettings),
             HitRegion::PowerButton => Some(DesktopCommand::OpenPowerModal),
             HitRegion::SearchBar => Some(DesktopCommand::OpenSearch),
@@ -1345,7 +1345,7 @@ impl<C: DesktopControls> DesktopControls for IntentPointerControls<C> {
         }
         if self.mode == IntentPointerMode::Dismissible {
             match self.metrics.hit_region(x, y, true) {
-                HitRegion::LanguageButton
+                HitRegion::KeyboardButton
                 | HitRegion::SettingsButton
                 | HitRegion::PowerButton
                 | HitRegion::SearchBar

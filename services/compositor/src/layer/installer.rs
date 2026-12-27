@@ -5,7 +5,7 @@
 //!
 //! Strictly hardware-blind, `#![no_std]`, `#![forbid(unsafe_code)]`, and 100% language-agnostic:
 //! every visible string comes pre-resolved from [`InstallerScene`], shortcuts reuse [`ShortcutRow`]
-//! from [`super::bar`], the top-left Status Pill reuses [`PillLanguageSlot`] & [`PillPowerSlot`]
+//! from [`super::bar`], the top-left Status Pill reuses [`PillBadgeSlot`] & [`PillPowerSlot`]
 //! from [`super::pill`], and the centered Trusted-Path Power modal reuses [`PowerModalCard`]
 //! directly from [`super::overlay`].
 
@@ -15,7 +15,7 @@ use super::bar::ShortcutRow;
 use super::cards::{FilledBox, SharpBordered};
 use super::gate::GateRenderReport;
 use super::overlay::{PowerActionList, PowerModalCard};
-use super::pill::{PillLanguageSlot, PillPowerSlot, PillTriggerState};
+use super::pill::{PillBadgeSlot, PillPowerSlot, PillTriggerState};
 use crate::font::{DiagonalGradient, Font};
 use crate::scene::{
     BannerCopy, DiskSizeLabel, FixedText, InstallerChrome, InstallerDetail, InstallerFooter,
@@ -1186,7 +1186,7 @@ impl<L: InstallerLayer> InstallerLayer for InstallerCardLayer<L> {
 }
 
 /// Immutable [`Drawable`] painting the installer's flush-left top-corner Status Pill using the
-/// shared desktop [`PillLanguageSlot`] & [`PillPowerSlot`] widgets (zero `bool` parameters).
+/// shared desktop [`PillBadgeSlot`] & [`PillPowerSlot`] widgets (zero `bool` parameters).
 #[derive(Clone, Copy)]
 struct InstallerStatusPill<'a> {
     geom: InstallerPillGeometry,
@@ -1258,7 +1258,7 @@ impl Drawable for InstallerStatusPill<'_> {
             } else {
                 PillTriggerState::Idle
             };
-            PillLanguageSlot::new(lang_rect, self.language_label, lang_state, self.theme)
+            PillBadgeSlot::new(lang_rect, self.language_label, lang_state, self.theme)
                 .draw(&mut clipped);
         }
 

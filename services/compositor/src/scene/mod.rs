@@ -243,15 +243,19 @@ impl RailView {
     }
 }
 
+/// Default 2-letter keyboard layout badge rendered in the top-left Status Pill when not overridden.
+const DEFAULT_KEYBOARD_CODE: &str = "US";
+
 /// Cohesive modal overlay and chrome text presentation carried by [`Chrome`], keeping [`Chrome`]
 /// within ≤ 6 attributes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ChromePresentation {
     power: PowerModalState,
     shortcuts: ShortcutPopupState,
     error_modal: ErrorModalState,
     strings: DesktopStrings,
     header_item: HeaderItem,
+    keyboard_code: &'static str,
 }
 
 impl ChromePresentation {
@@ -261,6 +265,7 @@ impl ChromePresentation {
         error_modal: ErrorModalState,
         strings: DesktopStrings,
         header_item: HeaderItem,
+        keyboard_code: &'static str,
     ) -> Self {
         Self {
             power,
@@ -268,6 +273,7 @@ impl ChromePresentation {
             error_modal,
             strings,
             header_item,
+            keyboard_code,
         }
     }
 }
@@ -305,6 +311,7 @@ impl<'a> Chrome<'a> {
                 ErrorModalState::Closed,
                 DesktopStrings::english(),
                 HeaderItem::initial(),
+                DEFAULT_KEYBOARD_CODE,
             ),
             pill_action,
             app_hints,
@@ -355,13 +362,10 @@ impl<'a> Chrome<'a> {
     #[must_use]
     pub const fn with_header_item(self, header_item: HeaderItem) -> Self {
         Self {
-            presentation: ChromePresentation::new(
-                self.presentation.power,
-                self.presentation.shortcuts,
-                self.presentation.error_modal,
-                self.presentation.strings,
+            presentation: ChromePresentation {
                 header_item,
-            ),
+                ..self.presentation
+            },
             ..self
         }
     }
@@ -377,13 +381,10 @@ impl<'a> Chrome<'a> {
     #[must_use]
     pub const fn with_shortcut_popup(self, shortcut_popup: ShortcutPopupState) -> Self {
         Self {
-            presentation: ChromePresentation::new(
-                self.presentation.power,
-                shortcut_popup,
-                self.presentation.error_modal,
-                self.presentation.strings,
-                self.presentation.header_item,
-            ),
+            presentation: ChromePresentation {
+                shortcuts: shortcut_popup,
+                ..self.presentation
+            },
             ..self
         }
     }
@@ -392,13 +393,10 @@ impl<'a> Chrome<'a> {
     #[must_use]
     pub const fn with_error_modal(self, error_modal: ErrorModalState) -> Self {
         Self {
-            presentation: ChromePresentation::new(
-                self.presentation.power,
-                self.presentation.shortcuts,
+            presentation: ChromePresentation {
                 error_modal,
-                self.presentation.strings,
-                self.presentation.header_item,
-            ),
+                ..self.presentation
+            },
             ..self
         }
     }
@@ -407,13 +405,23 @@ impl<'a> Chrome<'a> {
     #[must_use]
     pub const fn with_strings(self, strings: DesktopStrings) -> Self {
         Self {
-            presentation: ChromePresentation::new(
-                self.presentation.power,
-                self.presentation.shortcuts,
-                self.presentation.error_modal,
+            presentation: ChromePresentation {
                 strings,
-                self.presentation.header_item,
-            ),
+                ..self.presentation
+            },
+            ..self
+        }
+    }
+
+    /// Returns a copy carrying the short 2-letter keyboard layout badge (`"US"` / `"DE"`) rendered
+    /// inside the top-left Status Pill independently of the UI language.
+    #[must_use]
+    pub const fn with_keyboard_code(self, keyboard_code: &'static str) -> Self {
+        Self {
+            presentation: ChromePresentation {
+                keyboard_code,
+                ..self.presentation
+            },
             ..self
         }
     }
@@ -476,6 +484,12 @@ impl<'a> Chrome<'a> {
     #[must_use]
     pub const fn strings(self) -> DesktopStrings {
         self.presentation.strings
+    }
+
+    /// Short 2-letter keyboard layout badge (`"US"` / `"DE"`) rendered in the top-left Status Pill.
+    #[must_use]
+    pub const fn keyboard_code(self) -> &'static str {
+        self.presentation.keyboard_code
     }
 }
 
@@ -915,7 +929,7 @@ mod tests {
         );
         assert_eq!(StatusPillAction::default(), StatusPillAction::Power);
         assert_eq!(
-            StatusPillAction::Language.step(NavDirection::Right),
+            StatusPillAction::Keyboard.step(NavDirection::Right),
             StatusPillAction::Settings
         );
         assert_eq!(
@@ -924,38 +938,38 @@ mod tests {
         );
         assert_eq!(
             StatusPillAction::Power.step(NavDirection::Right),
-            StatusPillAction::Language
+            StatusPillAction::Keyboard
         );
         assert_eq!(
             StatusPillAction::Settings.step(NavDirection::Left),
-            StatusPillAction::Language
+            StatusPillAction::Keyboard
         );
         assert_eq!(
-            StatusPillAction::Language.step(NavDirection::Left),
+            StatusPillAction::Keyboard.step(NavDirection::Left),
             StatusPillAction::Power
         );
         assert_eq!(
-            StatusPillAction::Language.command(),
-            DesktopCommand::CycleLanguage
+            StatusPillAction::Keyboard.command(),
+            DesktopCommand::CycleKeyboard
         );
 
         let ws = Workspace::new();
         let metrics = DesktopLayoutMetrics::compute(1280, 720, &ws);
-        let lang_btn = metrics
+        let kbd_btn = metrics
             .pill()
-            .and_then(|p| p.language_button())
-            .expect("language button laid out inside status pill");
+            .and_then(|p| p.keyboard_button())
+            .expect("keyboard button laid out inside status pill");
         assert_eq!(
-            metrics.hit_region(lang_btn.x() + 2, lang_btn.y() + 2, false),
-            HitRegion::LanguageButton
+            metrics.hit_region(kbd_btn.x() + 2, kbd_btn.y() + 2, false),
+            HitRegion::KeyboardButton
         );
         let pointer = PointerControls::new(AbsentControls::new(), metrics, false);
         assert_eq!(
             pointer.command(
                 NavFocus::Typing,
-                InputEvent::click(lang_btn.x() + 2, lang_btn.y() + 2)
+                InputEvent::click(kbd_btn.x() + 2, kbd_btn.y() + 2)
             ),
-            Some(DesktopCommand::CycleLanguage)
+            Some(DesktopCommand::CycleKeyboard)
         );
     }
 
