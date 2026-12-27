@@ -166,6 +166,8 @@ pub enum TaskKind {
     Spreadsheet,
     /// Quick calculator task (`calc.open`).
     Calculator,
+    /// Arcade Pac-Man game (`game.pacman`).
+    Pacman,
     /// Note or document editor (`note.create`).
     Note,
     /// OS-wide content library & category browser (`content.library`).
@@ -187,6 +189,7 @@ impl TaskKind {
         match self {
             Self::Spreadsheet => "Spreadsheet",
             Self::Calculator => "Calculator",
+            Self::Pacman => "Pac-Man",
             Self::Note => "Note",
             Self::Library => "Files & Tags",
             Self::Settings => "Settings",

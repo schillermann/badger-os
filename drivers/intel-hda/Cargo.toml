@@ -1,0 +1,11 @@
+[package]
+name = "badger-intel-hda"
+version = "0.1.0"
+edition = "2021"
+description = "Pure no_std, forbid(unsafe_code) Intel High Definition Audio (HDA 1.0a) bus-master PCM driver over badger-dma"
+license = "MIT"
+
+[dependencies]
+badger-abi = { path = "../../abi" }
+badger-dma = { path = "../../dma" }
+badger-x86_64 = { path = "../../kernel/adapters/x86_64-hal", default-features = false }

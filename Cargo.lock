@@ -68,6 +68,7 @@ dependencies = [
  "badger-desktop",
  "badger-dma",
  "badger-i2c-hid",
+ "badger-intel-hda",
  "badger-intent",
  "badger-ps2",
  "badger-shell",
@@ -151,6 +152,7 @@ dependencies = [
  "badger-compositor",
  "badger-core",
  "badger-intent",
+ "badger-pacman",
  "badger-privacy",
  "badger-storage",
  "badger-store",
@@ -219,6 +221,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "badger-intel-hda"
+version = "0.1.0"
+dependencies = [
+ "badger-abi",
+ "badger-dma",
+ "badger-x86_64",
+]
+
+[[package]]
 name = "badger-intent"
 version = "0.1.0"
 dependencies = [
@@ -234,6 +245,14 @@ dependencies = [
  "badger-intent",
  "badger-storage",
  "badger-store",
+]
+
+[[package]]
+name = "badger-pacman"
+version = "0.1.0"
+dependencies = [
+ "badger-abi",
+ "badger-compositor",
 ]
 
 [[package]]

@@ -1,0 +1,878 @@
+//! Deterministic, tick-driven Pac-Man game state machine (`#![no_std]`, zero-heap).
+
+use badger_abi::{AudioSource, LanguageTag};
+use badger_compositor::AppInput;
+
+use crate::ghost::{ChaseContext, Ghost, GhostMode, LcgRng, PowerState, WaveMode};
+use crate::maze::{
+    Direction, EatenPellet, MazeLayout, PelletField, SubPos, FRUIT_TILE, PACMAN_SPAWN,
+};
+use crate::sound::{AmbienceMode, PacmanSynth, SoundEffect, SoundToggle};
+
+/// Game logic step period in milliseconds (`40 Hz`).
+pub const STEP_INTERVAL_MS: u64 = 25;
+/// Initial lives at the start of a new game.
+pub const INITIAL_LIVES: u8 = 3;
+/// Maximum lives including extra-life bonus.
+pub const MAX_LIVES: u8 = 5;
+/// Score threshold awarding one extra life.
+pub const EXTRA_LIFE_SCORE: u32 = 10_000;
+/// Tactile action ID toggling pause/resume.
+pub const ACTION_TOGGLE_PAUSE: u16 = 1;
+/// Tactile action ID starting a fresh game.
+pub const ACTION_NEW_GAME: u16 = 2;
+/// Tactile action ID toggling local Pac-Man sound output.
+pub const ACTION_TOGGLE_MUTE: u16 = 3;
+
+const READY_TICKS: u16 = 48; // ~1.2 s
+const DYING_TICKS: u16 = 44; // ~1.1 s
+const LEVEL_CLEAR_TICKS: u16 = 60; // ~1.5 s
+const FRUIT_DURATION_TICKS: u16 = 360; // 9.0 s
+const HIT_RADIUS_SQ: u32 = 100; // 10 px center-to-center
+
+/// High-level lifecycle phase of [`PacmanSession`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GamePhase {
+    /// Brief "READY!" countdown before active play (any direction key starts immediately).
+    Ready { ticks_left: u16 },
+    /// Active arcade gameplay.
+    Playing,
+    /// Paused by user input or button.
+    Paused,
+    /// Short Pac-Man death animation before respawning or ending the game.
+    Dying { ticks_left: u16 },
+    /// Celebratory pause after clearing every pellet in the current level.
+    LevelClear { ticks_left: u16 },
+    /// All lives exhausted; awaits restart (`Enter`, `R`, or New Game button).
+    GameOver,
+}
+
+/// Domain classification of the active pursuit/power state displayed in the UI sidebar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlayMode {
+    Power,
+    Scatter,
+    Chase,
+}
+
+/// Domain status banner classification rendered in the bottom status strip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusKind {
+    Ready,
+    Playing,
+    Power,
+    Paused,
+    Dying,
+    LevelClear,
+    GameOver,
+}
+
+/// Optional timed bonus cherry sitting below the ghost house.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BonusFruit {
+    ticks_left: u16,
+    points: u32,
+}
+
+impl BonusFruit {
+    const fn active(ticks_left: u16, points: u32) -> Self {
+        Self { ticks_left, points }
+    }
+
+    const fn tick(self) -> Option<Self> {
+        if self.ticks_left <= 1 {
+            None
+        } else {
+            Some(Self::active(self.ticks_left - 1, self.points))
+        }
+    }
+
+    /// Remaining active ticks before the bonus fruit disappears.
+    #[must_use]
+    pub const fn ticks_left(self) -> u16 {
+        self.ticks_left
+    }
+
+    /// Score awarded when Pac-Man eats this bonus fruit.
+    #[must_use]
+    pub const fn points(self) -> u32 {
+        self.points
+    }
+}
+
+/// Pac-Man actor position and buffered steering state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PacmanActor {
+    pos: SubPos,
+    dir: Direction,
+    desired: Direction,
+}
+
+impl PacmanActor {
+    const fn spawned() -> Self {
+        Self {
+            pos: PACMAN_SPAWN.center_px(),
+            dir: Direction::Left,
+            desired: Direction::Left,
+        }
+    }
+
+    fn steer_immediately(&mut self, dir: Direction) {
+        self.desired = dir;
+        if MazeLayout::new().can_pacman_move(self.pos.tile(), dir) {
+            self.dir = dir;
+        }
+    }
+
+    fn queue(&mut self, dir: Direction) -> bool {
+        let changed = self.desired != dir;
+        self.desired = dir;
+        changed
+    }
+
+    fn advance(&mut self, layout: MazeLayout) -> bool {
+        if self.desired == self.dir.opposite() {
+            if !self.pos.is_tile_center() || layout.can_pacman_move(self.pos.tile(), self.desired) {
+                self.dir = self.desired;
+            }
+        } else if self.pos.is_tile_center() && layout.can_pacman_move(self.pos.tile(), self.desired)
+        {
+            self.dir = self.desired;
+        }
+
+        if self.pos.is_tile_center() && !layout.can_pacman_move(self.pos.tile(), self.dir) {
+            return false;
+        }
+
+        self.pos = self.pos.advance(self.dir, 2);
+        self.pos.is_tile_center()
+    }
+}
+
+/// Cohesive score, high-score, level, and lives tracker (zero redundant extra-life `bool`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Scoreboard {
+    score: u32,
+    high_score: u32,
+    level: u16,
+    lives: u8,
+}
+
+impl Scoreboard {
+    const fn fresh(high_score: u32) -> Self {
+        Self {
+            score: 0,
+            high_score,
+            level: 1,
+            lives: INITIAL_LIVES,
+        }
+    }
+
+    /// Awards `points`, returning `true` on the exact crossing of [`EXTRA_LIFE_SCORE`].
+    fn award(&mut self, points: u32) -> bool {
+        let prev = self.score;
+        self.score = self.score.saturating_add(points);
+        if self.score > self.high_score {
+            self.high_score = self.score;
+        }
+        if prev < EXTRA_LIFE_SCORE && self.score >= EXTRA_LIFE_SCORE {
+            if self.lives < MAX_LIVES {
+                self.lives += 1;
+            }
+            return true;
+        }
+        false
+    }
+}
+
+/// Active power-pellet state pairing remaining ticks with the ghost-eat combo counter so an
+/// inactive power mode can never hold a stale combo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PowerMode {
+    ticks_left: u16,
+    combo: u8,
+}
+
+impl PowerMode {
+    const fn for_level(level: u16) -> Self {
+        let reduction = level.saturating_sub(1).saturating_mul(36);
+        let base = 280u16.saturating_sub(reduction);
+        Self {
+            ticks_left: if base < 80 { 80 } else { base },
+            combo: 0,
+        }
+    }
+
+    const fn tick(self) -> Option<Self> {
+        if self.ticks_left <= 1 {
+            None
+        } else {
+            Some(Self {
+                ticks_left: self.ticks_left - 1,
+                combo: self.combo,
+            })
+        }
+    }
+
+    fn next_ghost_points(&mut self) -> u32 {
+        let shift = u32::from(self.combo.min(3));
+        self.combo = self.combo.saturating_add(1);
+        200u32 << shift
+    }
+}
+
+/// Global Scatter ↔ Chase wave state machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GhostWave {
+    Scatter { ticks: u16 },
+    Chase { ticks: u16 },
+}
+
+impl GhostWave {
+    const fn initial() -> Self {
+        Self::Scatter { ticks: 0 }
+    }
+
+    const fn mode(self) -> WaveMode {
+        match self {
+            Self::Scatter { .. } => WaveMode::Scatter,
+            Self::Chase { .. } => WaveMode::Chase,
+        }
+    }
+
+    /// Advances one tick; returns `true` if a wave transition occurred (ghosts should reverse).
+    fn tick(&mut self) -> bool {
+        match self {
+            Self::Scatter { ticks } => {
+                *ticks = ticks.saturating_add(1);
+                if *ticks >= 280 {
+                    *self = Self::Chase { ticks: 0 };
+                    return true;
+                }
+            }
+            Self::Chase { ticks } => {
+                *ticks = ticks.saturating_add(1);
+                if *ticks >= 800 {
+                    *self = Self::Scatter { ticks: 0 };
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Cohesive wave, power-mode, bonus fruit, and deterministic RNG state.
+#[derive(Clone, Copy, Debug)]
+struct Director {
+    wave: GhostWave,
+    power: Option<PowerMode>,
+    fruit: Option<BonusFruit>,
+    rng: LcgRng,
+}
+
+impl Director {
+    const fn initial() -> Self {
+        Self {
+            wave: GhostWave::initial(),
+            power: None,
+            fruit: None,
+            rng: LcgRng::new(0x5041_434D),
+        }
+    }
+
+    const fn power_state(&self) -> PowerState {
+        if self.power.is_some() {
+            PowerState::Frightened
+        } else {
+            PowerState::Normal
+        }
+    }
+
+    const fn frightened_ticks(&self) -> u16 {
+        match self.power {
+            Some(p) => p.ticks_left,
+            None => 0,
+        }
+    }
+
+    fn reset_for_life(&mut self) {
+        self.wave = GhostWave::initial();
+        self.power = None;
+        self.fruit = None;
+    }
+}
+
+/// Monotonic tick pacing anchor and animation frame counter.
+#[derive(Clone, Copy, Debug)]
+struct GameClock {
+    ticks: u32,
+    last_ms: Option<u64>,
+}
+
+impl GameClock {
+    const fn new() -> Self {
+        Self {
+            ticks: 0,
+            last_ms: None,
+        }
+    }
+
+    fn suspend(&mut self) {
+        self.last_ms = None;
+    }
+
+    fn bump(&mut self) {
+        self.ticks = self.ticks.wrapping_add(1);
+    }
+
+    fn steps_due(&mut self, now_ms: u64) -> u64 {
+        let Some(prev) = self.last_ms else {
+            self.last_ms = Some(now_ms);
+            return 1;
+        };
+        let elapsed = now_ms.saturating_sub(prev);
+        let steps = (elapsed / STEP_INTERVAL_MS).min(4);
+        if steps > 0 {
+            self.last_ms = Some(if elapsed >= STEP_INTERVAL_MS * 4 {
+                now_ms
+            } else {
+                prev.saturating_add(steps * STEP_INTERVAL_MS)
+            });
+        }
+        steps
+    }
+}
+
+/// Complete maze simulation state (strictly 5 cohesive attributes).
+#[derive(Clone, Copy, Debug)]
+struct MazeWorld {
+    pellets: PelletField,
+    pacman: PacmanActor,
+    ghosts: [Ghost; 4],
+    phase: GamePhase,
+    director: Director,
+}
+
+impl MazeWorld {
+    const fn initial() -> Self {
+        Self {
+            pellets: PelletField::initial(),
+            pacman: PacmanActor::spawned(),
+            ghosts: Ghost::squad(1),
+            phase: GamePhase::Ready {
+                ticks_left: READY_TICKS,
+            },
+            director: Director::initial(),
+        }
+    }
+
+    fn reset_actors_for_life(&mut self, level: u16) {
+        self.pacman = PacmanActor::spawned();
+        self.ghosts = Ghost::squad(level);
+        self.director.reset_for_life();
+        self.phase = GamePhase::Ready {
+            ticks_left: READY_TICKS,
+        };
+    }
+}
+
+/// Complete, zero-heap Pac-Man game session (strictly 5 cohesive attributes, `Copy`,
+/// deterministic).
+#[derive(Clone, Copy, Debug)]
+pub struct PacmanSession {
+    world: MazeWorld,
+    score: Scoreboard,
+    clock: GameClock,
+    synth: PacmanSynth,
+    language: LanguageTag,
+}
+
+impl PacmanSession {
+    const fn fresh(high_score: u32, language: LanguageTag, sound: SoundToggle) -> Self {
+        Self {
+            world: MazeWorld::initial(),
+            score: Scoreboard::fresh(high_score),
+            clock: GameClock::new(),
+            synth: PacmanSynth::with_intro(sound),
+            language,
+        }
+    }
+
+    /// Starts a fresh Pac-Man session in `language`.
+    #[must_use]
+    pub const fn with_language(language: LanguageTag) -> Self {
+        Self::fresh(0, language, SoundToggle::Enabled)
+    }
+
+    /// Starts a fresh English Pac-Man session.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self::with_language(LanguageTag::EN)
+    }
+
+    /// Active OS UI [`LanguageTag`].
+    #[must_use]
+    pub const fn language(&self) -> LanguageTag {
+        self.language
+    }
+
+    /// Updates active OS UI [`LanguageTag`] live without resetting gameplay.
+    pub fn set_language(&mut self, language: LanguageTag) {
+        self.language = language;
+    }
+
+    /// Current player score.
+    #[must_use]
+    pub const fn score(&self) -> u32 {
+        self.score.score
+    }
+
+    /// Highest score achieved in this session.
+    #[must_use]
+    pub const fn high_score(&self) -> u32 {
+        self.score.high_score
+    }
+
+    /// Current level (`1..`).
+    #[must_use]
+    pub const fn level(&self) -> u16 {
+        self.score.level
+    }
+
+    /// Remaining lives (`0..=MAX_LIVES`).
+    #[must_use]
+    pub const fn lives(&self) -> u8 {
+        self.score.lives
+    }
+
+    /// Current [`GamePhase`].
+    #[must_use]
+    pub const fn phase(&self) -> GamePhase {
+        self.world.phase
+    }
+
+    /// Current Pac-Man center position in surface pixels.
+    #[must_use]
+    pub const fn pacman_pos(&self) -> SubPos {
+        self.world.pacman.pos
+    }
+
+    /// Current Pac-Man travel direction.
+    #[must_use]
+    pub const fn pacman_dir(&self) -> Direction {
+        self.world.pacman.dir
+    }
+
+    /// All four ghost actors (`Blinky`, `Pinky`, `Inky`, `Clyde`).
+    #[must_use]
+    pub const fn ghosts(&self) -> &[Ghost; 4] {
+        &self.world.ghosts
+    }
+
+    /// Remaining pellets bitfield.
+    #[must_use]
+    pub const fn pellets(&self) -> &PelletField {
+        &self.world.pellets
+    }
+
+    /// Remaining frightened ticks (`> 0` means power mode is active).
+    #[must_use]
+    pub const fn frightened_ticks(&self) -> u16 {
+        self.world.director.frightened_ticks()
+    }
+
+    /// Active bonus fruit, if currently spawned.
+    #[must_use]
+    pub const fn fruit(&self) -> Option<BonusFruit> {
+        self.world.director.fruit
+    }
+
+    /// Monotonic animation tick counter.
+    #[must_use]
+    pub const fn tick_counter(&self) -> u32 {
+        self.clock.ticks
+    }
+
+    /// Current pursuit/power mode classification for UI display.
+    #[must_use]
+    pub const fn play_mode(&self) -> PlayMode {
+        if self.world.director.power.is_some() {
+            PlayMode::Power
+        } else {
+            match self.world.director.wave.mode() {
+                WaveMode::Scatter => PlayMode::Scatter,
+                WaveMode::Chase => PlayMode::Chase,
+            }
+        }
+    }
+
+    /// Current status banner classification for UI display.
+    #[must_use]
+    pub const fn status_kind(&self) -> StatusKind {
+        match self.world.phase {
+            GamePhase::Ready { .. } => StatusKind::Ready,
+            GamePhase::Playing if self.world.director.power.is_some() => StatusKind::Power,
+            GamePhase::Playing => StatusKind::Playing,
+            GamePhase::Paused => StatusKind::Paused,
+            GamePhase::Dying { .. } => StatusKind::Dying,
+            GamePhase::LevelClear { .. } => StatusKind::LevelClear,
+            GamePhase::GameOver => StatusKind::GameOver,
+        }
+    }
+
+    /// Returns `true` when Pac-Man's local sound output is muted.
+    #[must_use]
+    pub const fn is_sound_muted(&self) -> bool {
+        self.synth.toggle().is_muted()
+    }
+
+    /// Clears the monotonic clock anchor when unfocused or covered by an overlay.
+    pub fn suspend_clock(&mut self) {
+        self.clock.suspend();
+    }
+
+    /// Resets the game to level 1 in a single construction step, preserving high score, language,
+    /// and mute preference.
+    pub fn restart(&mut self) {
+        *self = Self::fresh(self.score.high_score, self.language, self.synth.toggle());
+    }
+
+    /// Delivers one semantic [`AppInput`]; returns `true` when the game state visibly changed.
+    pub fn handle_input(&mut self, input: AppInput) -> bool {
+        match input {
+            AppInput::ArrowUp | AppInput::Char('w' | 'W') => self.queue_direction(Direction::Up),
+            AppInput::ArrowDown | AppInput::Char('s' | 'S') => {
+                self.queue_direction(Direction::Down)
+            }
+            AppInput::ArrowLeft | AppInput::Char('a' | 'A') => {
+                self.queue_direction(Direction::Left)
+            }
+            AppInput::ArrowRight | AppInput::Char('d' | 'D') => {
+                self.queue_direction(Direction::Right)
+            }
+            AppInput::Char(' ' | 'p' | 'P') | AppInput::Action(ACTION_TOGGLE_PAUSE) => {
+                self.toggle_pause()
+            }
+            AppInput::Char('m' | 'M') | AppInput::Action(ACTION_TOGGLE_MUTE) => {
+                self.synth.flip_mute();
+                true
+            }
+            AppInput::Char('r' | 'R') | AppInput::Action(ACTION_NEW_GAME) => {
+                self.restart();
+                true
+            }
+            AppInput::Enter => match self.world.phase {
+                GamePhase::Ready { .. } | GamePhase::Paused => {
+                    self.world.phase = GamePhase::Playing;
+                    self.clock.suspend();
+                    self.sync_ambience();
+                    true
+                }
+                GamePhase::GameOver => {
+                    self.restart();
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Queues `dir` as Pac-Man's desired heading (and starts immediately if in [`GamePhase::Ready`]).
+    pub fn queue_direction(&mut self, dir: Direction) -> bool {
+        match self.world.phase {
+            GamePhase::Ready { .. } => {
+                self.world.pacman.steer_immediately(dir);
+                self.world.phase = GamePhase::Playing;
+                self.sync_ambience();
+                true
+            }
+            GamePhase::Playing => self.world.pacman.queue(dir),
+            _ => false,
+        }
+    }
+
+    /// Toggles between [`GamePhase::Playing`] and [`GamePhase::Paused`].
+    pub fn toggle_pause(&mut self) -> bool {
+        match self.world.phase {
+            GamePhase::Playing | GamePhase::Ready { .. } => {
+                self.world.phase = GamePhase::Paused;
+                self.clock.suspend();
+                self.synth.set_ambience(AmbienceMode::Silent);
+                true
+            }
+            GamePhase::Paused => {
+                self.world.phase = GamePhase::Playing;
+                self.clock.suspend();
+                self.sync_ambience();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Drives the game from monotonic OS time `now_ms`; returns `true` only when a step advanced.
+    pub fn tick_at(&mut self, now_ms: u64) -> bool {
+        if matches!(self.world.phase, GamePhase::Paused | GamePhase::GameOver) {
+            self.clock.last_ms = Some(now_ms);
+            return false;
+        }
+        let steps = self.clock.steps_due(now_ms);
+        let mut changed = false;
+        for _ in 0..steps {
+            if self.step_tick() {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Advances the simulation by exactly one deterministic 25 ms game tick.
+    pub fn step_tick(&mut self) -> bool {
+        match self.world.phase {
+            GamePhase::Paused | GamePhase::GameOver => false,
+            GamePhase::Ready { ticks_left } => {
+                self.clock.bump();
+                if ticks_left <= 1 {
+                    self.world.phase = GamePhase::Playing;
+                    self.sync_ambience();
+                } else {
+                    self.world.phase = GamePhase::Ready {
+                        ticks_left: ticks_left - 1,
+                    };
+                }
+                true
+            }
+            GamePhase::Dying { ticks_left } => {
+                self.clock.bump();
+                if ticks_left <= 1 {
+                    if self.score.lives <= 1 {
+                        self.score.lives = 0;
+                        self.world.phase = GamePhase::GameOver;
+                        self.synth.set_ambience(AmbienceMode::Silent);
+                    } else {
+                        self.score.lives -= 1;
+                        self.world.reset_actors_for_life(self.score.level);
+                        self.synth.set_ambience(AmbienceMode::Silent);
+                    }
+                } else {
+                    self.world.phase = GamePhase::Dying {
+                        ticks_left: ticks_left - 1,
+                    };
+                }
+                true
+            }
+            GamePhase::LevelClear { ticks_left } => {
+                self.clock.bump();
+                if ticks_left <= 1 {
+                    self.score.level = self.score.level.saturating_add(1);
+                    self.world.pellets = PelletField::initial();
+                    self.world.reset_actors_for_life(self.score.level);
+                    self.synth.set_ambience(AmbienceMode::Silent);
+                } else {
+                    self.world.phase = GamePhase::LevelClear {
+                        ticks_left: ticks_left - 1,
+                    };
+                }
+                true
+            }
+            GamePhase::Playing => {
+                self.clock.bump();
+                self.step_playing();
+                self.sync_ambience();
+                true
+            }
+        }
+    }
+
+    fn step_playing(&mut self) {
+        self.step_timers();
+        self.step_pacman();
+        if self.check_ghost_collisions() {
+            return;
+        }
+        self.step_ghosts();
+        let _ = self.check_ghost_collisions();
+    }
+
+    fn step_timers(&mut self) {
+        self.world.director.fruit = self.world.director.fruit.and_then(BonusFruit::tick);
+
+        if let Some(power) = self.world.director.power {
+            self.world.director.power = power.tick();
+            if self.world.director.power.is_none() {
+                for ghost in &mut self.world.ghosts {
+                    ghost.calm();
+                }
+            }
+            return;
+        }
+
+        if self.world.director.wave.tick() {
+            for ghost in &mut self.world.ghosts {
+                ghost.reverse_if_active();
+            }
+        }
+    }
+
+    fn step_pacman(&mut self) {
+        if !self.world.pacman.advance(MazeLayout::new()) {
+            return;
+        }
+
+        let tile = self.world.pacman.pos.tile();
+        match self.world.pellets.eat(tile) {
+            EatenPellet::None => {}
+            EatenPellet::Dot => {
+                self.award_points(10);
+                self.synth.play_chomp();
+                self.maybe_spawn_fruit();
+            }
+            EatenPellet::PowerPellet => {
+                self.award_points(50);
+                self.synth.play_chomp();
+                self.trigger_power_mode();
+                self.maybe_spawn_fruit();
+            }
+        }
+
+        if let Some(fruit) = self.world.director.fruit {
+            if tile == FRUIT_TILE {
+                self.award_points(fruit.points);
+                self.synth.trigger(SoundEffect::EatFruit);
+                self.world.director.fruit = None;
+            }
+        }
+
+        if self.world.pellets.is_cleared() {
+            self.world.phase = GamePhase::LevelClear {
+                ticks_left: LEVEL_CLEAR_TICKS,
+            };
+            self.synth.set_ambience(AmbienceMode::Silent);
+            self.synth.trigger(SoundEffect::LevelClear);
+        }
+    }
+
+    fn step_ghosts(&mut self) {
+        let layout = MazeLayout::new();
+        let ctx = ChaseContext::new(
+            self.world.pacman.pos.tile(),
+            self.world.pacman.dir,
+            self.world.ghosts[0].pos().tile(),
+        );
+        let wave = self.world.director.wave.mode();
+        let power = self.world.director.power_state();
+        let tick = self.clock.ticks;
+        let level = self.score.level;
+
+        for ghost in &mut self.world.ghosts {
+            let steps = ghost.mode().steps_on_tick(tick, level);
+            for _ in 0..steps {
+                ghost.step_once(layout, wave, power, &ctx, &mut self.world.director.rng);
+            }
+        }
+    }
+
+    fn check_ghost_collisions(&mut self) -> bool {
+        if self.world.phase != GamePhase::Playing {
+            return false;
+        }
+        let pac_pos = self.world.pacman.pos;
+        for i in 0..self.world.ghosts.len() {
+            let ghost = self.world.ghosts[i];
+            if matches!(
+                ghost.mode(),
+                GhostMode::InHouse { .. } | GhostMode::Exiting | GhostMode::Eyes
+            ) {
+                continue;
+            }
+            if pac_pos.distance_sq(ghost.pos()) <= HIT_RADIUS_SQ {
+                if ghost.mode() == GhostMode::Frightened {
+                    self.world.ghosts[i].mark_eaten();
+                    let pts = self
+                        .world
+                        .director
+                        .power
+                        .as_mut()
+                        .map_or(200, PowerMode::next_ghost_points);
+                    self.award_points(pts);
+                    self.synth.trigger(SoundEffect::EatGhost);
+                } else {
+                    self.world.phase = GamePhase::Dying {
+                        ticks_left: DYING_TICKS,
+                    };
+                    self.synth.set_ambience(AmbienceMode::Silent);
+                    self.synth.trigger(SoundEffect::Death);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn trigger_power_mode(&mut self) {
+        self.world.director.power = Some(PowerMode::for_level(self.score.level));
+        for ghost in &mut self.world.ghosts {
+            ghost.frighten();
+        }
+    }
+
+    fn maybe_spawn_fruit(&mut self) {
+        let eaten = self.world.pellets.eaten_count();
+        if eaten == 50 || eaten == 120 {
+            let points = 100u32.saturating_mul(u32::from(self.score.level.min(10)));
+            self.world.director.fruit = Some(BonusFruit::active(FRUIT_DURATION_TICKS, points));
+        }
+    }
+
+    fn award_points(&mut self, points: u32) {
+        if self.score.award(points) {
+            self.synth.trigger(SoundEffect::ExtraLife);
+        }
+    }
+
+    fn sync_ambience(&mut self) {
+        if self.world.phase != GamePhase::Playing {
+            self.synth.set_ambience(AmbienceMode::Silent);
+            return;
+        }
+        let mode = if self
+            .world
+            .ghosts
+            .iter()
+            .any(|g| g.mode() == GhostMode::Eyes)
+        {
+            AmbienceMode::EyesRetreat
+        } else if self.world.director.power.is_some() {
+            AmbienceMode::Frightened
+        } else {
+            let remaining = self.world.pellets.remaining();
+            let intensity = match remaining {
+                0..=24 => 4,
+                25..=59 => 3,
+                60..=99 => 2,
+                100..=139 => 1,
+                _ => 0,
+            };
+            AmbienceMode::Siren { intensity }
+        };
+        self.synth.set_ambience(mode);
+    }
+}
+
+impl Default for PacmanSession {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AudioSource for PacmanSession {
+    fn mix_stereo_i16(&mut self, out: &mut [[i16; 2]]) {
+        if matches!(self.world.phase, GamePhase::Paused | GamePhase::GameOver) {
+            out.fill([0, 0]);
+            return;
+        }
+        self.synth.mix_stereo_i16(out);
+    }
+}

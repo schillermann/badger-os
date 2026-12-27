@@ -26,6 +26,7 @@ use badger_x86_64::{AcpiBoardTopology, BootSessionMode, GptTableCodec, UefiBoot,
 use crate::ahci_hw::{SataAhciProbe, X86SataPort};
 use crate::clock::LiveRtcClock;
 use crate::display::{FrameDemand, HardwareConsole, HardwareConsoleHost};
+use crate::hda_hw::{IntelHdaProbe, X86AudioOutput};
 use crate::power::AcpiPowerMachine;
 use crate::trap;
 
@@ -451,11 +452,12 @@ impl<'c, 's> FirstBootRunner<'c, 's> {
 }
 
 /// Encapsulated live x86_64 interactive desktop session coordinating [`HardwareConsole`],
-/// [`GatedDesktop`], and [`LiveRtcClock`] with strictly 3 cohesive attributes (`R14`).
+/// [`GatedDesktop`], [`LiveRtcClock`], and [`X86AudioOutput`] (`R14`).
 struct InteractiveDesktop<'s, 'g> {
     console: HardwareConsole<'s>,
     gated: GatedDesktop<'g, AcpiPowerMachine>,
     clock: LiveRtcClock,
+    audio: X86AudioOutput,
 }
 
 impl<'s, 'g> InteractiveDesktop<'s, 'g> {
@@ -463,11 +465,13 @@ impl<'s, 'g> InteractiveDesktop<'s, 'g> {
         console: HardwareConsole<'s>,
         gated: GatedDesktop<'g, AcpiPowerMachine>,
         clock: LiveRtcClock,
+        audio: X86AudioOutput,
     ) -> Self {
         Self {
             console,
             gated,
             clock,
+            audio,
         }
     }
 
@@ -477,6 +481,7 @@ impl<'s, 'g> InteractiveDesktop<'s, 'g> {
         self.present_full_frame();
         loop {
             let demand = self.poll_demand();
+            self.audio.pump(&mut self.gated);
             let gated = &self.gated;
             let clock_str = self.clock.as_str();
             self.console.apply_demand(demand, |fb| {
@@ -578,7 +583,8 @@ pub fn run_interactive_desktop(
 
             let mut clock = LiveRtcClock::cmos(trap::timer_ticks());
             let _ = clock.refresh_now();
-            InteractiveDesktop::new(console, gated, clock).run()
+            let audio = IntelHdaProbe::new(boot_info, phys_offset, topology).probe();
+            InteractiveDesktop::new(console, gated, clock, audio).run()
         },
     );
     crate::CpuHalt::new().forever()

@@ -24,6 +24,11 @@ pub const PCI_SUBCLASS_USB: u8 = 0x03;
 /// PCI USB 3.0+ eXtensible Host Controller Interface (xHCI) programming interface (`0x30`).
 pub const PCI_PROGIF_XHCI: u8 = 0x30;
 
+/// PCI Multimedia Controller class code (`0x04`).
+pub const PCI_CLASS_MULTIMEDIA: u8 = 0x04;
+/// PCI High Definition Audio (Intel HDA) subclass code (`0x03`).
+pub const PCI_SUBCLASS_HDA: u8 = 0x03;
+
 /// Intel PCI Vendor ID (`0x8086`).
 pub const PCI_VENDOR_INTEL: u16 = 0x8086;
 /// Intel 82801GBM/GHM (ICH7-M) SATA AHCI Device ID (`0x27C1`, Asus Eee PC 1015PX).
@@ -264,6 +269,12 @@ impl PciDeviceDescriptor {
         self.class.class_code == PCI_CLASS_SERIAL_BUS
             && self.class.subclass == PCI_SUBCLASS_USB
             && self.class.prog_if == PCI_PROGIF_XHCI
+    }
+
+    /// Returns `true` if this PCIe function is an Intel High Definition Audio controller (`04:03`).
+    #[must_use]
+    pub const fn is_hda(self) -> bool {
+        self.class.class_code == PCI_CLASS_MULTIMEDIA && self.class.subclass == PCI_SUBCLASS_HDA
     }
 
     /// Returns `true` if this PCIe function is an Intel Lynx Point-LP Serial IO LPSS I²C
@@ -554,6 +565,13 @@ impl<C: PciConfigSpace> PciEcamScanner<C> {
     /// with a valid non-zero `BAR0` MMIO base (e.g. Intel 8 Series `8086:9c31` at `00:14.0`).
     pub fn find_xhci_controller(&self) -> Result<Option<PciDeviceDescriptor>, BusFault> {
         self.find_matching(|desc| desc.is_xhci() && desc.bar0_phys() != 0)
+    }
+
+    /// Scans `[start_bus..=end_bus]` and returns the first Intel High Definition Audio controller
+    /// (`04:03`) with a valid non-zero `BAR0` MMIO base (e.g. ICH7-M `8086:27d8`, Lynx Point-LP
+    /// `8086:9c20`, or QEMU `ich9-intel-hda` / `intel-hda`).
+    pub fn find_hda_controller(&self) -> Result<Option<PciDeviceDescriptor>, BusFault> {
+        self.find_matching(|desc| desc.is_hda() && desc.bar0_phys() != 0)
     }
 
     /// Scans `[start_bus..=end_bus]` and returns up to `2` PCI-mode Intel Lynx Point-LP LPSS I²C

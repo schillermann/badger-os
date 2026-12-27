@@ -1212,3 +1212,173 @@ fn system_settings_ui_emits_only_heading_and_four_setting_actions() {
         }
     }
 }
+
+#[test]
+fn pacman_launches_via_intent_search_ticks_and_renders_media_surface() {
+    use badger_compositor::{Color, Framebuffer, Rect};
+
+    struct ColorProbe {
+        width: u32,
+        height: u32,
+        yellow_pixels: u32,
+        saw_wall: bool,
+        saw_dot: bool,
+        saw_blinky: bool,
+    }
+
+    impl ColorProbe {
+        const fn new(width: u32, height: u32) -> Self {
+            Self {
+                width,
+                height,
+                yellow_pixels: 0,
+                saw_wall: false,
+                saw_dot: false,
+                saw_blinky: false,
+            }
+        }
+    }
+
+    impl Framebuffer for ColorProbe {
+        fn width(&self) -> u32 {
+            self.width
+        }
+
+        fn height(&self) -> u32 {
+            self.height
+        }
+
+        fn put_pixel(&mut self, x: u32, y: u32, color: Color) {
+            if x >= self.width || y >= self.height {
+                return;
+            }
+            if color == Color::rgb(255, 218, 10) {
+                self.yellow_pixels = self.yellow_pixels.saturating_add(1);
+            } else if color == Color::rgb(42, 104, 255) {
+                self.saw_wall = true;
+            } else if color == Color::rgb(255, 224, 178) {
+                self.saw_dot = true;
+            } else if color == Color::rgb(255, 59, 48) {
+                self.saw_blinky = true;
+            }
+        }
+
+        fn fill_rect(&mut self, _rect: Rect, _color: Color) {}
+
+        fn get_pixel(&self, _x: u32, _y: u32) -> Color {
+            Color::TRANSPARENT
+        }
+    }
+
+    let mut disk = TestRamDisk::new();
+    with_welcome_desktop(
+        &mut disk,
+        0x5041_434D,
+        "Welcome",
+        "Test",
+        "Hello",
+        |mut gated| {
+            // Open Intent Search (`Alt+Space`), type "pacman", confirm with Enter.
+            assert!(gated.apply(InputEvent::alt(' '), EEEPC_SCREEN));
+            for ch in "pacman".chars() {
+                assert!(gated.apply(InputEvent::typed(ch), EEEPC_SCREEN));
+            }
+            assert!(gated.apply(InputEvent::plain(KeyCode::Enter), EEEPC_SCREEN));
+
+            let focused_id = gated
+                .active_desktop()
+                .unwrap()
+                .workspace()
+                .focused_id()
+                .expect("pacman task focused");
+            assert_eq!(
+                gated
+                    .active_desktop()
+                    .unwrap()
+                    .workspace()
+                    .task(focused_id)
+                    .unwrap()
+                    .kind(),
+                TaskKind::Pacman
+            );
+
+            // Send ArrowLeft to start moving and advance real monotonic ticks.
+            assert!(gated.apply(InputEvent::plain(KeyCode::ArrowLeft), EEEPC_SCREEN));
+            assert!(gated.observe_tick(1_000));
+            assert!(gated.observe_tick(1_025));
+
+            // Render at real 1024x600 screen resolution and verify Pac-Man, maze walls, dots,
+            // and Blinky all render inside the capability-gated MediaSurface!
+            let mut probe = ColorProbe::new(EEEPC_SCREEN.width(), EEEPC_SCREEN.height());
+            let dirty = gated.render_into(
+                &mut probe,
+                StatusTelemetry::without_date("12:00", false, 100),
+            );
+            assert!(dirty.is_some());
+            assert!(
+                probe.yellow_pixels > 50,
+                "expected Pac-Man yellow in MediaSurface"
+            );
+            assert!(probe.saw_wall, "expected neon blue walls in MediaSurface");
+            assert!(probe.saw_dot, "expected pellets in MediaSurface");
+            assert!(
+                probe.saw_blinky,
+                "expected Blinky red ghost in MediaSurface"
+            );
+
+            // Cycling Text Size (`Standard` -> `Large` in System Settings `Alt+,`) must visibly
+            // scale up Pac-Man's rendered surface area on a roomier viewport!
+            let mut std_hd = ColorProbe::new(1920, 1080);
+            let _ = gated.render_into(
+                &mut std_hd,
+                StatusTelemetry::without_date("12:00", false, 100),
+            );
+            let hd_screen = ScreenSize::new(1920, 1080);
+            assert!(gated.apply(InputEvent::alt(','), hd_screen));
+            assert!(gated.apply(InputEvent::plain(KeyCode::ArrowDown), hd_screen));
+            assert!(gated.apply(InputEvent::plain(KeyCode::Enter), hd_screen));
+            assert_eq!(
+                gated.active_visual().text_scale(),
+                badger_compositor::TextScale::Large
+            );
+            // Close Settings (`Alt+Q`) to return directly to Pac-Man.
+            assert!(gated.apply(InputEvent::alt('q'), hd_screen));
+            let mut large_hd = ColorProbe::new(1920, 1080);
+            let _ = gated.render_into(
+                &mut large_hd,
+                StatusTelemetry::without_date("12:00", false, 100),
+            );
+            assert!(
+                large_hd.yellow_pixels > std_hd.yellow_pixels * 3,
+                "expected 2x TextScale to roughly quadruple Pac-Man's rendered pixel area ({} vs {})",
+                large_hd.yellow_pixels,
+                std_hd.yellow_pixels,
+            );
+
+            // Active Pac-Man emits live 48 kHz stereo PCM through GatedDesktop's AudioSource!
+            use badger_abi::AudioSource;
+            let mut pcm = [[0i16; 2]; 64];
+            gated.mix_stereo_i16(&mut pcm);
+            assert!(
+                pcm.iter().any(|&[l, _]| l != 0),
+                "expected active Pac-Man audio PCM output through GatedDesktop"
+            );
+
+            // Opening Intent Search (`Alt+Space`) must pause game ticks & silence audio until dismissed.
+            assert!(gated.apply(InputEvent::alt(' '), EEEPC_SCREEN));
+            assert!(!gated.observe_tick(1_050));
+            assert!(!gated.observe_tick(1_100));
+            gated.mix_stereo_i16(&mut pcm);
+            assert!(
+                pcm.iter().all(|&f| f == [0, 0]),
+                "expected silence while Intent Search overlay covers Pac-Man"
+            );
+
+            // Dismissing search resumes live gameplay ticks & audio immediately.
+            assert!(gated.apply(InputEvent::plain(KeyCode::Escape), EEEPC_SCREEN));
+            assert!(gated.observe_tick(1_125));
+            gated.mix_stereo_i16(&mut pcm);
+            assert!(pcm.iter().any(|&[l, _]| l != 0));
+        },
+    );
+}

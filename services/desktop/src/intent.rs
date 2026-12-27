@@ -122,6 +122,7 @@ impl IntentTaskKind {
             IntentKind::SystemSettings => TaskKind::Settings,
             IntentKind::ContentLibrary => TaskKind::Library,
             IntentKind::OperatorConsole => TaskKind::OperatorConsole,
+            IntentKind::PacmanOpen => TaskKind::Pacman,
             IntentKind::WebSearch => TaskKind::WebResults,
         }
     }

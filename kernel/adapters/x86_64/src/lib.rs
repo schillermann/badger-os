@@ -30,6 +30,8 @@ mod desktop;
 mod display;
 mod dma_pool;
 #[cfg(feature = "profile-desktop")]
+mod hda_hw;
+#[cfg(feature = "profile-desktop")]
 mod i2c_hid_hw;
 mod power;
 mod syscall;

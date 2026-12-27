@@ -236,6 +236,18 @@ impl<'a> DesktopSession<'a> {
         self.nav.observe_peek(&self.workspace, now_ms)
     }
 
+    pub(crate) fn unobstructed_focused_task(&self) -> Option<TaskId> {
+        let overlay_open = self.effective_search().is_open()
+            || self.error_modal.is_open()
+            || self.nav.power_modal_state().is_open()
+            || self.nav.shortcut_popup_origin().is_some();
+        if self.nav.is_app_focused() && !overlay_open {
+            self.workspace.focused_id()
+        } else {
+            None
+        }
+    }
+
     fn visible_stage_ids(&self) -> [Option<TaskId>; 2] {
         match self.workspace.layout() {
             WorkspaceLayout::SingleFocus(id) | WorkspaceLayout::Fullscreen(id) => [Some(id), None],
@@ -1118,9 +1130,9 @@ impl<'a> DesktopSession<'a> {
             visible_ids[0].and_then(|id| apps.ui_tree(id).map(|outcome| (id, outcome)));
         let secondary_outcome =
             visible_ids[1].and_then(|id| apps.ui_tree(id).map(|outcome| (id, outcome)));
-        let primary_frame = primary_outcome.as_ref().map(|(task_id, outcome)| {
-            UiFrame::from_outcome(*task_id, outcome).with_tags(apps.card_tags(*task_id))
-        });
+        let primary_frame = primary_outcome
+            .as_ref()
+            .map(|(task_id, outcome)| build_ui_frame(*task_id, outcome, apps));
         let strings = DesktopStrings::for_language(self.settings.get().language());
         let app_hints = self
             .workspace
@@ -1168,13 +1180,23 @@ impl<'a> DesktopSession<'a> {
             primary_frame,
         );
         if let Some((task_id, outcome)) = secondary_outcome.as_ref() {
-            scene = scene.with_secondary_ui(
-                UiFrame::from_outcome(*task_id, outcome).with_tags(apps.card_tags(*task_id)),
-            );
+            scene = scene.with_secondary_ui(build_ui_frame(*task_id, outcome, apps));
         }
         let mut surface = fb;
         DesktopCompositor::new()
             .render(&scene, &mut surface)
             .dirty()
+    }
+}
+
+fn build_ui_frame<'a>(
+    task_id: TaskId,
+    outcome: &'a Result<badger_compositor::UiTree, badger_compositor::UiFault>,
+    apps: &'a HostedApps<'_>,
+) -> UiFrame<'a> {
+    let frame = UiFrame::from_outcome(task_id, outcome).with_tags(apps.card_tags(task_id));
+    match apps.media_surface(task_id) {
+        Some(media) => frame.with_media(media),
+        None => frame,
     }
 }

@@ -3,15 +3,17 @@
 
 use core::cell::RefCell;
 
-use badger_abi::LanguageTag;
+use badger_abi::{AudioSource, LanguageTag};
 use badger_calc::{BudgetedEvaluator, CalcSession, ParsedEvaluator};
 use badger_compositor::{
     AppCommandSpec, AppHost, AppInput, AutoSaveHost, CardTags, ErrorNoticeKind, KeyHint,
-    SharedClock, ShortcutSheet, UiFault, UiTree, UiTreeSource, VerifiedAppHost, VerticalDirection,
+    MediaSurfaceSource, SharedClock, ShortcutSheet, SurfaceGrant, UiFault, UiLimits, UiTree,
+    UiTreeSource, VerifiedAppHost, VerticalDirection,
 };
 use badger_intent::{
     text_matches_needle, CommandText, ContentBodySearch, ContentTarget, StandardVerb,
 };
+use badger_pacman::PacmanSession;
 use badger_storage::{
     CatalogFault, ContentCatalog, ContentHash, ContentTag, ContentTagStore, ContentTitle,
     ContentTitleStore, ObjectId, ObjectStore, RetainedVersionStore, RootId, SharedObjectStore,
@@ -192,6 +194,43 @@ enum LocalApp {
     Settings,
     Calculator(CalcSession<BudgetedEvaluator<ParsedEvaluator>, 4>),
     Text(BareMetalTextSession),
+    Pacman(PacmanSession),
+}
+
+impl LocalApp {
+    const fn surface_grant(&self) -> SurfaceGrant {
+        match self {
+            Self::Pacman(_) => SurfaceGrant::Media,
+            Self::Settings | Self::Calculator(_) | Self::Text(_) => SurfaceGrant::DeclarativeOnly,
+        }
+    }
+
+    fn media_surface(&self) -> Option<&dyn MediaSurfaceSource> {
+        match self {
+            Self::Pacman(game) => Some(game),
+            Self::Settings | Self::Calculator(_) | Self::Text(_) => None,
+        }
+    }
+
+    fn tick_at(&mut self, now_ms: u64) -> bool {
+        match self {
+            Self::Pacman(game) => game.tick_at(now_ms),
+            Self::Settings | Self::Calculator(_) | Self::Text(_) => false,
+        }
+    }
+
+    fn suspend_clock(&mut self) {
+        if let Self::Pacman(game) = self {
+            game.suspend_clock();
+        }
+    }
+
+    fn mix_audio(&mut self, out: &mut [[i16; 2]]) {
+        match self {
+            Self::Pacman(game) => game.mix_stereo_i16(out),
+            Self::Settings | Self::Calculator(_) | Self::Text(_) => out.fill([0, 0]),
+        }
+    }
 }
 
 /// Fixed-capacity slot binding one [`TaskId`] to its isolated [`LocalApp`] instance.
@@ -262,6 +301,39 @@ impl<'a, const MAX_SLOTS: usize> LocalAppHost<'a, MAX_SLOTS> {
             .flatten()
             .find(|slot| slot.task_id == task_id)
     }
+
+    fn surface_grant(&self, task_id: TaskId) -> SurfaceGrant {
+        self.find_slot(task_id)
+            .map_or(SurfaceGrant::DeclarativeOnly, |slot| {
+                slot.app.surface_grant()
+            })
+    }
+
+    fn media_surface(&self, task_id: TaskId) -> Option<&dyn MediaSurfaceSource> {
+        self.find_slot(task_id)?.app.media_surface()
+    }
+
+    fn tick_active(&mut self, active: Option<TaskId>, now_ms: u64) -> bool {
+        let mut changed = false;
+        for slot in self.slots.iter_mut().flatten() {
+            if Some(slot.task_id) == active {
+                if slot.app.tick_at(now_ms) {
+                    changed = true;
+                }
+            } else {
+                slot.app.suspend_clock();
+            }
+        }
+        changed
+    }
+
+    fn mix_audio_for(&mut self, active: Option<TaskId>, out: &mut [[i16; 2]]) {
+        if let Some(slot) = active.and_then(|id| self.find_slot_mut(id)) {
+            slot.app.mix_audio(out);
+        } else {
+            out.fill([0, 0]);
+        }
+    }
 }
 
 impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<'_, MAX_SLOTS> {
@@ -284,6 +356,9 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<'_, MAX_SLOTS> {
                 session.sync_clipboard(self.clipboard);
                 session.set_language(self.settings.get().language());
                 LocalApp::Text(session)
+            }
+            TaskKind::Pacman => {
+                LocalApp::Pacman(PacmanSession::with_language(self.settings.get().language()))
             }
             _ => return,
         };
@@ -432,6 +507,7 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<'_, MAX_SLOTS> {
                 }
                 _ => false,
             },
+            LocalApp::Pacman(game) => game.handle_input(input),
         }
     }
 
@@ -450,6 +526,7 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<'_, MAX_SLOTS> {
                         .ui_tree(),
                 )
             }
+            LocalApp::Pacman(game) => Some(game.ui_tree()),
         }
     }
 
@@ -462,6 +539,7 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<'_, MAX_SLOTS> {
             LocalApp::Text(session) => session.command_hints(),
             LocalApp::Calculator(_) => strings.calc_sheet.entries(),
             LocalApp::Settings => strings.settings_sheet.entries(),
+            LocalApp::Pacman(game) => game.command_hints(),
         }
     }
 
@@ -472,6 +550,7 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<'_, MAX_SLOTS> {
             LocalApp::Text(session) => Some(session.shortcut_sheet()),
             LocalApp::Calculator(_) => Some(strings.calc_sheet),
             LocalApp::Settings => Some(strings.settings_sheet),
+            LocalApp::Pacman(game) => Some(game.shortcut_sheet()),
         }
     }
 
@@ -481,7 +560,7 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<'_, MAX_SLOTS> {
         };
         match &slot.app {
             LocalApp::Text(session) => EditorCommands::new(session.doc_kind()).specs(),
-            LocalApp::Calculator(_) | LocalApp::Settings => &[],
+            LocalApp::Calculator(_) | LocalApp::Settings | LocalApp::Pacman(_) => &[],
         }
     }
 
@@ -489,8 +568,10 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<'_, MAX_SLOTS> {
         self.settings
             .set(self.settings.get().with_language(language));
         for slot in self.slots.iter_mut().flatten() {
-            if let LocalApp::Text(session) = &mut slot.app {
-                session.set_language(language);
+            match &mut slot.app {
+                LocalApp::Text(session) => session.set_language(language),
+                LocalApp::Pacman(game) => game.set_language(language),
+                LocalApp::Settings | LocalApp::Calculator(_) => {}
             }
         }
     }
@@ -506,7 +587,7 @@ impl<const MAX_SLOTS: usize> TextDocumentHost for LocalAppHost<'_, MAX_SLOTS> {
                 session.doc_kind(),
                 session.strings(),
             )),
-            LocalApp::Calculator(_) | LocalApp::Settings => None,
+            LocalApp::Calculator(_) | LocalApp::Settings | LocalApp::Pacman(_) => None,
         }
     }
 
@@ -605,6 +686,30 @@ impl<'a> ChromedNoteHost<'a> {
 
     fn reload_archive(&mut self) -> Result<(), DocumentStoreFault> {
         self.inner.inner_mut().archive_mut().reload()
+    }
+
+    fn local(&self) -> &LocalAppHost<'a> {
+        self.inner.inner().inner()
+    }
+
+    fn local_mut(&mut self) -> &mut LocalAppHost<'a> {
+        self.inner.inner_mut().inner_mut()
+    }
+
+    fn surface_grant(&self, task_id: TaskId) -> SurfaceGrant {
+        self.local().surface_grant(task_id)
+    }
+
+    fn media_surface(&self, task_id: TaskId) -> Option<&dyn MediaSurfaceSource> {
+        self.local().media_surface(task_id)
+    }
+
+    fn tick_active(&mut self, active: Option<TaskId>, now_ms: u64) -> bool {
+        self.local_mut().tick_active(active, now_ms)
+    }
+
+    fn mix_audio_for(&mut self, active: Option<TaskId>, out: &mut [[i16; 2]]) {
+        self.local_mut().mix_audio_for(active, out);
     }
 }
 
@@ -782,8 +887,20 @@ impl<'a> HostedApps<'a> {
         &self.body_search
     }
 
-    fn verify_tree(raw: Result<UiTree, UiFault>) -> Result<UiTree, UiFault> {
-        VerifiedAppHost::declarative_default(()).verify_tree(raw)
+    fn verify_tree(raw: Result<UiTree, UiFault>, grant: SurfaceGrant) -> Result<UiTree, UiFault> {
+        VerifiedAppHost::new((), UiLimits::compositor_default(), grant).verify_tree(raw)
+    }
+
+    pub(crate) fn media_surface(&self, task_id: TaskId) -> Option<&dyn MediaSurfaceSource> {
+        self.host.inner().media_surface(task_id)
+    }
+
+    pub(crate) fn tick_active(&mut self, active: Option<TaskId>, now_ms: u64) -> bool {
+        self.host.inner_mut().tick_active(active, now_ms)
+    }
+
+    pub(crate) fn mix_audio_for(&mut self, active: Option<TaskId>, out: &mut [[i16; 2]]) {
+        self.host.inner_mut().mix_audio_for(active, out);
     }
 
     fn language(&self) -> LanguageTag {
@@ -1072,13 +1189,22 @@ impl AppHost for HostedApps<'_> {
 
     fn ui_tree(&self, task_id: TaskId) -> Option<Result<UiTree, UiFault>> {
         if self.operator.owns(task_id) {
-            return Some(Self::verify_tree(self.operator.ui_tree(self.language())));
+            return Some(Self::verify_tree(
+                self.operator.ui_tree(self.language()),
+                SurfaceGrant::DeclarativeOnly,
+            ));
         }
         if self.library.owns(task_id) {
             let mut source = ContentLibraryUi::new(self.catalog(), &self.library, self.language());
-            return Some(Self::verify_tree(source.ui_tree()));
+            return Some(Self::verify_tree(
+                source.ui_tree(),
+                SurfaceGrant::DeclarativeOnly,
+            ));
         }
-        self.host.ui_tree(task_id).map(Self::verify_tree)
+        let grant = self.host.inner().surface_grant(task_id);
+        self.host
+            .ui_tree(task_id)
+            .map(|raw| Self::verify_tree(raw, grant))
     }
 
     fn command_hints(&self, task_id: TaskId) -> &'static [KeyHint] {

@@ -574,6 +574,20 @@ impl<B: WebSearch> IntentRoute for WorkspaceTaskRoute<'_, B> {
                         *self.notice = InlineText::from_str_truncating("Opened Operator Console");
                         id
                     }
+                    IntentKind::PacmanOpen => {
+                        let id = self
+                            .workspace
+                            .open_task(
+                                TaskKind::Pacman,
+                                "Pac-Man",
+                                "Arcade Pac-Man",
+                                TaskStatus::Idle,
+                                true,
+                            )
+                            .map_err(|_| DispatchFault::WorkspaceFull)?;
+                        *self.notice = InlineText::from_str_truncating("Opened Pac-Man");
+                        id
+                    }
                     IntentKind::WebSearch => {
                         let search_term = if query_str.is_empty() {
                             "Badger OS"
@@ -1666,6 +1680,12 @@ impl<B: WebSearch> DesktopShell<B> {
                 let _ = write_to_inline(
                     &mut lines[start_row + 4],
                     format_args!(" Trusted-Path Operator Console (sudo-free user admin)"),
+                );
+            }
+            TaskKind::Pacman => {
+                let _ = write_to_inline(
+                    &mut lines[start_row + 4],
+                    format_args!(" Pac-Man Arcade (Arrows / WASD, Space Pause, R Restart)"),
                 );
             }
             TaskKind::BackgroundJob => {

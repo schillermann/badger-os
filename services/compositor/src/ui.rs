@@ -1646,10 +1646,11 @@ impl<'a> UiLayout<'a> {
                     width: mw,
                     height: mh,
                     ..
-                } => (
-                    u32::from(mw).min(width),
-                    u32::from(mh).min(bottom.saturating_sub(cursor)),
-                ),
+                } => AspectFit::new(
+                    u32::from(mw).saturating_mul(scale.factor()),
+                    u32::from(mh).saturating_mul(scale.factor()),
+                )
+                .within(width, bottom.saturating_sub(cursor)),
                 UiNode::StatusBar(_) | UiNode::HeaderMeta(_) => (0, 0),
             };
             rects[i] = Rect::new(x, cursor, w, h).intersect(body);
@@ -1710,6 +1711,38 @@ impl UiGeometry for UiLayout<'_> {
     }
 }
 
+/// Immutable aspect-ratio-preserving dimension fitter for scaled [`UiNode::MediaSurface`] slots.
+#[derive(Clone, Copy)]
+struct AspectFit {
+    width: u32,
+    height: u32,
+}
+
+impl AspectFit {
+    const fn new(width: u32, height: u32) -> Self {
+        Self { width, height }
+    }
+
+    const fn within(self, max_w: u32, max_h: u32) -> (u32, u32) {
+        if self.width == 0 || self.height == 0 || max_w == 0 || max_h == 0 {
+            return (0, 0);
+        }
+        let mut w = self.width as u64;
+        let mut h = self.height as u64;
+        let mw = max_w as u64;
+        let mh = max_h as u64;
+        if w > mw {
+            h = (h * mw) / w;
+            w = mw;
+        }
+        if h > mh && h > 0 {
+            w = (w * mh) / h;
+            h = mh;
+        }
+        (w as u32, h as u32)
+    }
+}
+
 /// [`UiGeometry`] decorator adapting layout between narrow stacked cards (50/50 split) and wide
 /// 2-column cards (Single-Focus / Fullscreen) without apps ever inspecting pixel dimensions.
 ///
@@ -1744,18 +1777,18 @@ impl<'a, L> ResponsiveSplitLayout<'a, L> {
     }
 
     /// Finds the split boundary: index of a trailing root `List` when a root `ActionGrid`
-    /// precedes it and the card body is wide enough for two columns.
+    /// or `MediaSurface` precedes it and the card body is wide enough for two columns.
     fn split_list_index(&self) -> Option<usize> {
         let min_w = UI_RESPONSIVE_SPLIT_MIN_WIDTH.saturating_mul(self.ui_scale.factor());
         if self.body.width() < min_w {
             return None;
         }
-        let mut saw_action_grid = false;
+        let mut saw_primary = false;
         for (i, element) in self.tree.elements().enumerate() {
             if element.depth() == 0 {
                 match element.node() {
-                    UiNode::ActionGrid { .. } => saw_action_grid = true,
-                    UiNode::List(_) if saw_action_grid => return Some(i),
+                    UiNode::ActionGrid { .. } | UiNode::MediaSurface { .. } => saw_primary = true,
+                    UiNode::List(_) if saw_primary => return Some(i),
                     _ => {}
                 }
             }
@@ -1763,32 +1796,51 @@ impl<'a, L> ResponsiveSplitLayout<'a, L> {
         None
     }
 
+    /// Scaled width of any [`UiNode::MediaSurface`] placed before the trailing split list.
+    fn left_media_width(&self, split_idx: usize) -> u32 {
+        let mut max_w = 0u32;
+        for element in self.tree.elements().take(split_idx) {
+            if let UiNode::MediaSurface { width, .. } = element.node() {
+                max_w = max_w.max(u32::from(width).saturating_mul(self.ui_scale.factor()));
+            }
+        }
+        max_w
+    }
+
     /// Width reserved for the left primary column when split mode is active.
-    fn left_column_width(&self) -> u32 {
+    fn left_column_width(&self, split_idx: usize) -> u32 {
         let pad = self.ui_scale.body_padding();
         let gap = UI_SPLIT_COLUMN_GAP.saturating_mul(self.ui_scale.factor());
-        let max_left = self
+        let avail = self
             .body
             .width()
-            .saturating_sub(pad.saturating_mul(2).saturating_add(gap))
-            / 2;
+            .saturating_sub(pad.saturating_mul(2).saturating_add(gap));
+        let max_left = avail / 2;
+        let min_col = 160u32.saturating_mul(self.ui_scale.factor());
+        let media_w = self.left_media_width(split_idx);
+        let cap = if media_w > max_left && avail > min_col {
+            avail.saturating_sub(min_col)
+        } else {
+            max_left
+        };
         UI_ACTION_GRID_MAX_WIDTH
             .saturating_mul(self.ui_scale.factor())
-            .min(max_left)
-            .max(160u32.saturating_mul(self.ui_scale.factor()))
+            .max(media_w)
+            .min(cap)
+            .max(min_col)
     }
 
     /// X-coordinate of the subtle vertical divider when 2-column split mode is active.
     #[must_use]
     pub fn split_divider_x(&self) -> Option<u32> {
-        self.split_list_index()?;
+        let split_idx = self.split_list_index()?;
         let pad = self.ui_scale.body_padding();
         let gap = UI_SPLIT_COLUMN_GAP.saturating_mul(self.ui_scale.factor());
         let left_right = self
             .body
             .x()
             .saturating_add(pad)
-            .saturating_add(self.left_column_width());
+            .saturating_add(self.left_column_width(split_idx));
         Some(left_right.saturating_add(gap / 2))
     }
 }
@@ -1802,7 +1854,7 @@ impl<L: UiGeometry> UiGeometry for ResponsiveSplitLayout<'_, L> {
         let pad = self.ui_scale.body_padding();
         let gap = UI_SPLIT_COLUMN_GAP.saturating_mul(self.ui_scale.factor());
         let indent_step = self.ui_scale.indent();
-        let left_w = self.left_column_width();
+        let left_w = self.left_column_width(split_idx);
         let left_body = Rect::new(
             self.body.x(),
             self.body.y(),
@@ -1837,6 +1889,10 @@ impl<L: UiGeometry> UiGeometry for ResponsiveSplitLayout<'_, L> {
             let Some(element) = self.tree.get(i) else {
                 continue;
             };
+            if matches!(element.node(), UiNode::StatusBar(_) | UiNode::HeaderMeta(_)) {
+                *slot = Rect::new(0, 0, 0, 0);
+                continue;
+            }
             let indent = indent_step.saturating_mul(u32::from(element.depth()));
             let x = right_x.saturating_add(indent);
             let w = right_w.saturating_sub(indent);

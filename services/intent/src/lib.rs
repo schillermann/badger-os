@@ -82,7 +82,7 @@ pub const MAX_LEARNED_ASSOCIATIONS: usize = 64;
 pub const CONFIDENCE_THRESHOLD: u8 = 45;
 
 /// Number of distinct local (non-web) intents.
-pub(crate) const LOCAL_INTENT_COUNT: usize = 6;
+pub(crate) const LOCAL_INTENT_COUNT: usize = 7;
 
 /// Supported high-level user intents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -99,6 +99,8 @@ pub enum IntentKind {
     ContentLibrary,
     /// Open the Trusted-Path System Operator Console (`"operator"`, `"benutzer"`, `"users"`).
     OperatorConsole,
+    /// Launch the built-in arcade Pac-Man game (`"pacman"`, `"spiel"`, `"game"`).
+    PacmanOpen,
     /// Search the internet via the isolated `Internet-Only` broker (`"Rezept Pfannkuchen"`).
     WebSearch,
 }
@@ -112,6 +114,7 @@ impl IntentKind {
         Self::SystemSettings,
         Self::ContentLibrary,
         Self::OperatorConsole,
+        Self::PacmanOpen,
     ];
 
     /// Numeric index for local intents (`0..LOCAL_INTENT_COUNT`).
@@ -124,6 +127,7 @@ impl IntentKind {
             Self::SystemSettings => Some(3),
             Self::ContentLibrary => Some(4),
             Self::OperatorConsole => Some(5),
+            Self::PacmanOpen => Some(6),
             Self::WebSearch => None,
         }
     }
@@ -138,6 +142,7 @@ impl IntentKind {
             Self::SystemSettings => "Open system settings",
             Self::ContentLibrary => "Browse all files & tags",
             Self::OperatorConsole => "Open Operator Console (Users)",
+            Self::PacmanOpen => "Play Pac-Man",
             Self::WebSearch => "Search the web",
         }
     }
@@ -149,7 +154,8 @@ impl IntentKind {
             Self::SpreadsheetCreate
             | Self::NoteCreate
             | Self::CalculatorOpen
-            | Self::ContentLibrary => "Local Action",
+            | Self::ContentLibrary
+            | Self::PacmanOpen => "Local Action",
             Self::SystemSettings | Self::OperatorConsole => "System",
             Self::WebSearch => "Web Search",
         }
@@ -166,6 +172,7 @@ impl IntentKind {
             Self::WebSearch => 4,
             Self::ContentLibrary => 5,
             Self::OperatorConsole => 6,
+            Self::PacmanOpen => 7,
         }
     }
 
@@ -180,6 +187,7 @@ impl IntentKind {
             4 => Some(Self::WebSearch),
             5 => Some(Self::ContentLibrary),
             6 => Some(Self::OperatorConsole),
+            7 => Some(Self::PacmanOpen),
             _ => None,
         }
     }
@@ -194,6 +202,7 @@ impl IntentKind {
             Self::SystemSettings => "system.settings",
             Self::ContentLibrary => "content.library",
             Self::OperatorConsole => "system.operator",
+            Self::PacmanOpen => "game.pacman",
             Self::WebSearch => "web.search",
         }
     }
@@ -208,6 +217,7 @@ impl IntentKind {
             "system.settings" => Some(Self::SystemSettings),
             "content.library" => Some(Self::ContentLibrary),
             "system.operator" => Some(Self::OperatorConsole),
+            "game.pacman" => Some(Self::PacmanOpen),
             "web.search" => Some(Self::WebSearch),
             _ => None,
         }
@@ -590,6 +600,11 @@ impl<P: LanguagePack> Intents<P> {
                     IntentKind::SystemSettings,
                     50,
                     14 + self.profile.frecency_boost(IntentKind::SystemSettings),
+                ),
+                IntentSuggestion::new(
+                    IntentKind::PacmanOpen,
+                    50,
+                    12 + self.profile.frecency_boost(IntentKind::PacmanOpen),
                 ),
             ];
             sort_suggestions_desc(&mut defaults);

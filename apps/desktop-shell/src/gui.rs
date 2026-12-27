@@ -434,6 +434,7 @@ fn render_state_json(shell: &DesktopShell<FakeWebSearch>) -> String {
         let kind_name = match entry.kind() {
             TaskKind::Spreadsheet => "Spreadsheet",
             TaskKind::Calculator => "Calculator",
+            TaskKind::Pacman => "Pac-Man",
             TaskKind::Note => "Note",
             TaskKind::Library => "Library",
             TaskKind::Settings => "Settings",

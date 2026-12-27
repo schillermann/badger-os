@@ -1,0 +1,10 @@
+[package]
+name = "badger-pacman"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-heap, pure no_std arcade Pac-Man app for Badger OS using ADR-001 declarative UI + capability-gated MediaSurface"
+license = "MIT"
+
+[dependencies]
+badger-abi = { path = "../../abi" }
+badger-compositor = { path = "../../services/compositor" }

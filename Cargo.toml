@@ -7,6 +7,7 @@ members = [
     "apps/desktop-shell",
     "apps/ipc-client",
     "apps/ipc-server",
+    "apps/pacman",
     "apps/shell",
     "apps/text",
     "boot/limine-x86_64",
@@ -14,6 +15,7 @@ members = [
     "dma",
     "drivers/ahci",
     "drivers/i2c-hid",
+    "drivers/intel-hda",
     "drivers/pl011",
     "drivers/ps2",
     "drivers/rpi",
@@ -45,11 +47,13 @@ default-members = [
     "abi",
     "apps/calc",
     "apps/desktop-shell",
+    "apps/pacman",
     "apps/shell",
     "apps/text",
     "dma",
     "drivers/ahci",
     "drivers/i2c-hid",
+    "drivers/intel-hda",
     "drivers/ps2",
     "drivers/rpi",
     "drivers/usb-xhci",
@@ -85,6 +89,9 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.badger-store]
+opt-level = 2
+
+[profile.dev.package.badger-pacman]
 opt-level = 2
 
 [profile.dev.package.badger-text]

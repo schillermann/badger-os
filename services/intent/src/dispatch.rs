@@ -47,6 +47,8 @@ pub enum TargetAppKind {
     ContentLibrary,
     /// Trusted-Path System Operator Console (`system.operator`).
     OperatorConsole,
+    /// Built-in arcade Pac-Man game (`game.pacman`).
+    Pacman,
     /// Isolated `Internet-Only` Web Search results viewer.
     WebSearch,
     /// Dedicated Content-Addressed item / project viewer.
@@ -64,6 +66,7 @@ impl TargetAppKind {
             IntentKind::SystemSettings => Self::Settings,
             IntentKind::ContentLibrary => Self::ContentLibrary,
             IntentKind::OperatorConsole => Self::OperatorConsole,
+            IntentKind::PacmanOpen => Self::Pacman,
             IntentKind::WebSearch => Self::WebSearch,
         }
     }
@@ -88,6 +91,7 @@ impl TargetAppKind {
             Self::Settings => "System Settings",
             Self::ContentLibrary => "Files & Tags",
             Self::OperatorConsole => "Operator Console",
+            Self::Pacman => "Pac-Man",
             Self::WebSearch => "Web Search",
             Self::ContentViewer => "Content Viewer",
         }

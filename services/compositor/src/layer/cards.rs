@@ -1287,29 +1287,26 @@ impl Drawable for UiTreeCanvas<'_> {
                     RoundedOutline::new(r, 4, self.theme.border_soft).draw(fb);
                 }
                 UiNode::ActionGrid { .. } => {}
-                UiNode::MediaSurface { surface_id, .. } => {
-                    let mut region = ClippedFramebuffer::new(&mut *fb, r);
-                    match self.media {
-                        Some(source) => {
-                            for py in r.y()..r.bottom() {
-                                for px in r.x()..r.right() {
-                                    let local = source.sample(surface_id, px - r.x(), py - r.y());
-                                    region.put_pixel(px, py, local);
-                                }
-                            }
-                        }
-                        None => {
-                            region.fill_rect(r, self.theme.card_subtle_bg);
-                            chrome_font.paint_text(
-                                &mut region,
-                                r.x().saturating_add(6),
-                                r.y().saturating_add(6),
-                                "MEDIA",
-                                self.theme.text_muted,
-                            );
-                        }
+                UiNode::MediaSurface {
+                    surface_id,
+                    width: src_w,
+                    height: src_h,
+                } => match self.media {
+                    Some(source) => {
+                        MediaSurfaceBlit::new(r, source, surface_id, src_w, src_h).draw(fb);
                     }
-                }
+                    None => {
+                        let mut region = ClippedFramebuffer::new(&mut *fb, r);
+                        region.fill_rect(r, self.theme.card_subtle_bg);
+                        chrome_font.paint_text(
+                            &mut region,
+                            r.x().saturating_add(6),
+                            r.y().saturating_add(6),
+                            "MEDIA",
+                            self.theme.text_muted,
+                        );
+                    }
+                },
                 UiNode::StatusBar(text) => {
                     let strip = StatusBarStrip::new(r, text.as_str(), self.theme);
                     if saw_status_bar {
@@ -1335,6 +1332,71 @@ impl Drawable for UiTreeCanvas<'_> {
                     )
                     .draw(fb);
                 }
+            }
+        }
+    }
+}
+
+/// Immutable [`Drawable`] blitting a granted [`MediaSurfaceSource`] into `rect` with 1:1 fast
+/// path and crisp scanline-cached nearest-neighbor scaling when `UiScale` enlarges the slot.
+#[derive(Clone, Copy)]
+struct MediaSurfaceBlit<'a> {
+    rect: Rect,
+    source: &'a dyn MediaSurfaceSource,
+    surface_id: u32,
+    src_w: u16,
+    src_h: u16,
+}
+
+impl<'a> MediaSurfaceBlit<'a> {
+    const fn new(
+        rect: Rect,
+        source: &'a dyn MediaSurfaceSource,
+        surface_id: u32,
+        src_w: u16,
+        src_h: u16,
+    ) -> Self {
+        Self {
+            rect,
+            source,
+            surface_id,
+            src_w,
+            src_h,
+        }
+    }
+}
+
+impl Drawable for MediaSurfaceBlit<'_> {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        let r = self.rect;
+        let dst_w = r.width();
+        let dst_h = r.height();
+        if dst_w == 0 || dst_h == 0 {
+            return;
+        }
+        let sw = u32::from(self.src_w);
+        let sh = u32::from(self.src_h);
+        let mut region = ClippedFramebuffer::new(fb, r);
+        if dst_w == sw && dst_h == sh {
+            for py in r.y()..r.bottom() {
+                for px in r.x()..r.right() {
+                    let local = self.source.sample(self.surface_id, px - r.x(), py - r.y());
+                    region.put_pixel(px, py, local);
+                }
+            }
+            return;
+        }
+        for py in r.y()..r.bottom() {
+            let sy = ((py - r.y()) * sh) / dst_h;
+            let mut last_sx = u32::MAX;
+            let mut cached = Color::TRANSPARENT;
+            for px in r.x()..r.right() {
+                let sx = ((px - r.x()) * sw) / dst_w;
+                if sx != last_sx {
+                    cached = self.source.sample(self.surface_id, sx, sy);
+                    last_sx = sx;
+                }
+                region.put_pixel(px, py, cached);
             }
         }
     }

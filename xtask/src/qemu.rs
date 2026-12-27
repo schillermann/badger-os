@@ -648,6 +648,10 @@ impl<'a> QemuX86Args<'a> {
                 args.push(OsString::from("none"));
                 args.push(OsString::from("-device"));
                 args.push(OsString::from("virtio-gpu-pci"));
+                args.push(OsString::from("-device"));
+                args.push(OsString::from("ich9-intel-hda"));
+                args.push(OsString::from("-device"));
+                args.push(OsString::from("hda-duplex"));
                 args.push(OsString::from("-serial"));
                 args.push(OsString::from("stdio"));
             }
@@ -1093,6 +1097,11 @@ impl<'a> QemuLimineX86Args<'a> {
         if self.execution == QemuX86ExecutionMode::AutomatedProbe {
             args.push(OsString::from("-display"));
             args.push(OsString::from("none"));
+        } else {
+            args.push(OsString::from("-device"));
+            args.push(OsString::from("ich9-intel-hda"));
+            args.push(OsString::from("-device"));
+            args.push(OsString::from("hda-duplex"));
         }
         args.push(OsString::from("-serial"));
         args.push(OsString::from("stdio"));

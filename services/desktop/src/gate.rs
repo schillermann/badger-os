@@ -3,7 +3,7 @@
 
 use core::cell::RefCell;
 
-use badger_abi::{ChannelHandle, LanguageTag};
+use badger_abi::{AudioSource, ChannelHandle, LanguageTag};
 use badger_compositor::{
     DisplayScale, Framebuffer, GateAuthInput, GateChrome, GateControls, GateFocus, GateGeometry,
     GateKeyControls, GatePointerControls, GatePowerMenuControls, GatePowerMenuState,
@@ -967,7 +967,10 @@ impl<'a, P: MachinePower, A: DesktopAuth> GatedDesktop<'a, P, A> {
                 if saved {
                     desktop.sync_focused_title(&self.apps);
                 }
-                peek_changed || saved
+                let active_changed = self
+                    .apps
+                    .tick_active(desktop.unobstructed_focused_task(), now_ms);
+                peek_changed || saved || active_changed
             }
             SessionPhase::Locked(_) => false,
         }
@@ -1288,5 +1291,17 @@ impl<'a, P: MachinePower> GatedDesktop<'a, P, DesktopAuthority> {
             demo_secret,
         );
         Self::start_welcome(mounted, power, authority, env, demo_session, welcome)
+    }
+}
+
+impl<P: MachinePower, A: DesktopAuth> AudioSource for GatedDesktop<'_, P, A> {
+    fn mix_stereo_i16(&mut self, out: &mut [[i16; 2]]) {
+        match &self.phase {
+            SessionPhase::Active { desktop, .. } => {
+                self.apps
+                    .mix_audio_for(desktop.unobstructed_focused_task(), out);
+            }
+            SessionPhase::Locked(_) => out.fill([0, 0]),
+        }
     }
 }

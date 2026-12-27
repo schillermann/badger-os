@@ -11,6 +11,7 @@ profile-desktop = [
     "dep:badger-compositor",
     "dep:badger-desktop",
     "dep:badger-i2c-hid",
+    "dep:badger-intel-hda",
     "dep:badger-intent",
     "dep:badger-ps2",
     "dep:badger-storage",
@@ -29,6 +30,7 @@ badger-dma = { path = "../../../dma" }
 badger-x86_64 = { path = "../x86_64-hal", default-features = false }
 badger-compositor = { path = "../../../services/compositor", optional = true }
 badger-i2c-hid = { path = "../../../drivers/i2c-hid", optional = true }
+badger-intel-hda = { path = "../../../drivers/intel-hda", optional = true }
 badger-intent = { path = "../../../services/intent", optional = true }
 badger-ps2 = { path = "../../../drivers/ps2", optional = true }
 badger-shell = { path = "../../../apps/shell", optional = true }

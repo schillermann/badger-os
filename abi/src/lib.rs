@@ -14,6 +14,7 @@
 #![no_std]
 
 pub mod arch;
+pub mod audio;
 pub mod channel;
 pub mod driver;
 pub mod envelope;
@@ -36,6 +37,7 @@ pub use arch::X86_64Gate;
 ))]
 pub use arch::{FaultTrap, NativeGate};
 pub use arch::{MappedMmio, MappedPage};
+pub use audio::{AudioSource, AudioVolume, SilentAudio, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE_HZ};
 pub use channel::{Channel, IpcError, IpcMessage, PageCourier, PageTransferFault};
 pub use driver::{IommuPortal, IrqLinePortal, MmioPortal, SocDmaPortal};
 pub use envelope::{
