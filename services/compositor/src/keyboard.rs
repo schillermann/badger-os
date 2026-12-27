@@ -1,30 +1,110 @@
 //! Hardware-blind, pure `#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap docked on-screen
 //! virtual keyboard (`VirtualKeyboard`) for touchscreen devices (`R8`, `R10`, `R14`, `R16`).
 //!
-//! Renders a crisp 5-row keyboard (`US-QWERTY` or `DE-QWERTZ`) using [`DesktopTheme`] tokens and
-//! translates touch coordinates into semantic [`KeyStroke`]s—including one-shot sticky `SHIFT` and
-//! `ALT` modifiers so every Badger OS shortcut (`Alt+Space`, `Alt+P`, `Alt+,`, `Esc` mode toggle
-//! in `badger-text`) works seamlessly without a physical keyboard.
+//! Renders a crisp 5-row keyboard (`US-QWERTY`, `DE-QWERTZ`, and `SYM` special characters) using
+//! [`DesktopTheme`] tokens, translates touch coordinates with gap snapping into semantic
+//! [`KeyStroke`]s (including sticky `SHIFT` with double-tap Shift-Lock, `CTRL`, and `ALT`), and
+//! drives immediate press highlights plus hold-to-repeat on `BKSP`, `DEL`, `SPACE`, and arrows.
 
 use crate::font::{Font, RoundedBox, RoundedOutline, SystemFont};
 use crate::scene::{KeyCap, KeyCode, KeyStroke, Modifiers};
-use crate::surface::{Drawable, Framebuffer, Rect};
+use crate::surface::{Color, Drawable, Framebuffer, Rect};
 use crate::theme::DesktopTheme;
 
-/// Maximum number of horizontal rows in [`VirtualKeyboard`].
+/// Number of horizontal rows in [`VirtualKeyboard`].
 const ROW_COUNT: usize = 5;
+/// Uniform horizontal grid weight shared by every row so columns align pixel-for-pixel.
+const ROW_WEIGHT: u32 = 156;
 /// Outer padding around the key grid inside the keyboard dock.
 const PANEL_PAD_X: u32 = 8;
 const PANEL_PAD_Y: u32 = 8;
-/// Gap between adjacent keys in pixels.
+/// Gap between adjacent keys in pixels on standard vs. HiDPI panels.
 const KEY_GAP: u32 = 5;
+const HIDPI_KEY_GAP: u32 = 8;
 /// Minimum and maximum docked panel heights in pixels.
 const MIN_PANEL_HEIGHT: u32 = 180;
-const MAX_PANEL_HEIGHT: u32 = 380;
-/// Corner radius for keycap tiles.
+const MAX_PANEL_HEIGHT: u32 = 560;
+/// Panel-height threshold above which HiDPI spacing and larger keycap radii apply.
+const HIDPI_PANEL_HEIGHT: u32 = 360;
+/// Corner radius for keycap tiles on standard vs. HiDPI displays.
 const KEY_RADIUS: u32 = 6;
-/// Row-height threshold above which key labels render at 2× font scale (e.g. HiDPI tablets).
-const HIDPI_ROW_HEIGHT: u32 = 52;
+const HIDPI_KEY_RADIUS: u32 = 8;
+/// Row-height thresholds for 2× and 3× bitmap font scaling on larger/HiDPI panels.
+const MEDIUM_FONT_ROW_HEIGHT: u32 = 40;
+const LARGE_FONT_ROW_HEIGHT: u32 = 88;
+/// Duration of the brief visual press highlight after a quick tap (`110 ms`).
+const PRESS_FLASH_MS: u64 = 110;
+/// Delay before a held repeatable key (`BKSP`, `DEL`, `SPACE`, arrows) starts repeating (`400 ms`).
+const REPEAT_DELAY_MS: u64 = 400;
+/// Cadence between repeated keystrokes while a repeatable key remains held (`70 ms`).
+const REPEAT_INTERVAL_MS: u64 = 70;
+
+/// Immutable screen partition pairing the upper application viewport with the docked bottom
+/// keyboard panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyboardDock {
+    viewport: Rect,
+    panel: Rect,
+}
+
+impl KeyboardDock {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(viewport: Rect, panel: Rect) -> Self {
+        Self { viewport, panel }
+    }
+
+    /// Partitions a display of `screen_width × screen_height` into upper viewport and bottom dock.
+    #[must_use]
+    pub const fn for_screen(screen_width: u32, screen_height: u32) -> Self {
+        let panel_h = if screen_height < 360 {
+            screen_height / 3
+        } else {
+            let target = screen_height.saturating_mul(38) / 100;
+            if target < MIN_PANEL_HEIGHT {
+                MIN_PANEL_HEIGHT
+            } else if target > MAX_PANEL_HEIGHT {
+                MAX_PANEL_HEIGHT
+            } else {
+                target
+            }
+        };
+        let view_h = screen_height.saturating_sub(panel_h);
+        Self::new(
+            Rect::new(0, 0, screen_width, view_h),
+            Rect::new(
+                0,
+                view_h,
+                screen_width,
+                screen_height.saturating_sub(view_h),
+            ),
+        )
+    }
+
+    /// Upper application viewport [`Rect`] above the docked keyboard.
+    #[must_use]
+    pub const fn viewport(self) -> Rect {
+        self.viewport
+    }
+
+    /// Docked bottom keyboard panel [`Rect`].
+    #[must_use]
+    pub const fn panel(self) -> Rect {
+        self.panel
+    }
+
+    /// Upper application viewport height in pixels.
+    #[must_use]
+    pub const fn viewport_height(self) -> u32 {
+        self.viewport.height()
+    }
+
+    /// Docked bottom keyboard panel height in pixels.
+    #[must_use]
+    pub const fn panel_height(self) -> u32 {
+        self.panel.height()
+    }
+}
 
 /// Active symbol layout rendered by [`VirtualKeyboard`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -36,264 +116,833 @@ pub enum VirtualKeyboardLayout {
     DeQwertz,
 }
 
-/// Outcome of tapping coordinates `(x, y)` inside a [`VirtualKeyboard`] panel.
+/// Semantic input event fed into [`VirtualKeyboard::handle`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VirtualKeyTap {
-    /// Tap emitted a semantic [`KeyStroke`]; `modifiers_changed` is `true` when a sticky modifier
-    /// (`SHIFT`/`ALT`) automatically cleared and the keyboard strip should repaint.
-    Key {
-        stroke: KeyStroke,
-        modifiers_changed: bool,
-    },
-    /// Tap toggled a sticky modifier (`SHIFT` or `ALT`); repaint keyboard strip only.
-    ModifierToggled,
-    /// Tap landed on panel padding/gaps outside any keycap.
-    Miss,
+pub enum VirtualKeyInput {
+    /// Touch contact pressed down at `(x, y)` (emits immediately and arms hold-to-repeat).
+    Press { x: u32, y: u32, now_ms: u64 },
+    /// Stateless pointer click at `(x, y)` (emits immediately with a brief flash, no repeat).
+    Click { x: u32, y: u32, now_ms: u64 },
+    /// Held touch contact moved to `(x, y)` (cancels hold/repeat if sliding off the pressed key).
+    Move { x: u32, y: u32, now_ms: u64 },
+    /// Touch contact lifted from the display.
+    Release { now_ms: u64 },
+    /// Monotonic timer tick advancing flash expiration and hold-to-repeat deadlines.
+    Tick { now_ms: u64 },
+}
+
+/// Closed outcome returned by [`VirtualKeyboard::handle`] (no impossible states or naked booleans).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VirtualKeyOutcome {
+    /// Nothing emitted and no visual keyboard change.
+    Idle,
+    /// Keyboard strip visual state changed (modifier toggle or press highlight cleared).
+    Repaint,
+    /// Emitted a semantic [`KeyStroke`] without changing keyboard pixels (e.g. key repeat).
+    Emit(KeyStroke),
+    /// Emitted a semantic [`KeyStroke`] and changed keyboard pixels (highlight or modifier reset).
+    EmitAndRepaint(KeyStroke),
+}
+
+impl VirtualKeyOutcome {
+    /// Semantic [`KeyStroke`] emitted by this step, if any.
+    #[must_use]
+    pub const fn stroke(self) -> Option<KeyStroke> {
+        match self {
+            Self::Emit(stroke) | Self::EmitAndRepaint(stroke) => Some(stroke),
+            Self::Idle | Self::Repaint => None,
+        }
+    }
+
+    /// Returns `true` when the keyboard panel pixels changed and should repaint.
+    #[must_use]
+    pub const fn needs_repaint(self) -> bool {
+        matches!(self, Self::Repaint | Self::EmitAndRepaint(_))
+    }
+}
+
+/// Query target for [`VirtualKeyboard::key_center`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VirtualKeyQuery {
+    /// Character, space, or special key matching [`KeyCode`].
+    Key(KeyCode),
+    /// Sticky `SHIFT` / Shift-Lock keycap.
+    Shift,
+    /// Sticky `CTRL` keycap.
+    Ctrl,
+    /// Sticky `ALT` keycap.
+    Alt,
+    /// Extended special-character (`SYM` / `ABC`) toggle keycap.
+    Symbols,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum VirtualKeyKind {
+enum KeyKind {
     Char(KeyCap),
     Special { code: KeyCode, label: &'static str },
     Space,
     Shift,
+    Ctrl,
     Alt,
+    Symbols,
 }
 
-impl VirtualKeyKind {
+impl KeyKind {
     const fn is_special(self) -> bool {
         !matches!(self, Self::Char(_) | Self::Space)
     }
+
+    const fn is_repeatable(self) -> bool {
+        matches!(
+            self,
+            Self::Space
+                | Self::Special {
+                    code: KeyCode::Backspace
+                        | KeyCode::Delete
+                        | KeyCode::ArrowUp
+                        | KeyCode::ArrowDown
+                        | KeyCode::ArrowLeft
+                        | KeyCode::ArrowRight,
+                    ..
+                }
+        )
+    }
+
+    fn matches(self, query: VirtualKeyQuery) -> bool {
+        match (self, query) {
+            (Self::Char(cap), VirtualKeyQuery::Key(KeyCode::Char(want))) => cap == want,
+            (Self::Space, VirtualKeyQuery::Key(KeyCode::Char(want))) => want.base() == ' ',
+            (Self::Special { code, .. }, VirtualKeyQuery::Key(want)) => code == want,
+            (Self::Shift, VirtualKeyQuery::Shift)
+            | (Self::Ctrl, VirtualKeyQuery::Ctrl)
+            | (Self::Alt, VirtualKeyQuery::Alt)
+            | (Self::Symbols, VirtualKeyQuery::Symbols) => true,
+            _ => false,
+        }
+    }
+
+    const fn to_stroke(self, mods: Modifiers) -> Option<KeyStroke> {
+        let cap = match self {
+            Self::Char(cap) => cap,
+            Self::Space => KeyCap::uniform(' '),
+            Self::Special { code, .. } => return Some(KeyStroke::new(code, mods, None)),
+            Self::Shift | Self::Ctrl | Self::Alt | Self::Symbols => return None,
+        };
+        let text = if mods.is_plain() {
+            Some(cap.resolve(mods.shift()))
+        } else {
+            None
+        };
+        Some(KeyStroke::new(KeyCode::Char(cap), mods, text))
+    }
+
+    fn label(self, shift: bool, symbols: bool, buf: &mut [u8; 4]) -> &str {
+        match self {
+            Self::Char(cap) => cap.resolve(shift).encode_utf8(buf),
+            Self::Special { label, .. } => label,
+            Self::Space => "SPACE",
+            Self::Shift => "SHIFT",
+            Self::Ctrl => "CTRL",
+            Self::Alt => "ALT",
+            Self::Symbols => {
+                if symbols {
+                    "ABC"
+                } else {
+                    "SYM"
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct VirtualKey {
-    kind: VirtualKeyKind,
+struct RowSlot {
+    kind: Option<KeyKind>,
     weight: u16,
 }
 
-impl VirtualKey {
-    const fn letter(ch: char) -> Self {
+impl RowSlot {
+    const fn key(kind: KeyKind, weight: u16) -> Self {
         Self {
-            kind: VirtualKeyKind::Char(KeyCap::ascii_letter(ch)),
-            weight: 10,
+            kind: Some(kind),
+            weight,
         }
+    }
+
+    const fn spacer(weight: u16) -> Self {
+        Self { kind: None, weight }
+    }
+
+    const fn letter(ch: char) -> Self {
+        Self::key(KeyKind::Char(KeyCap::ascii_letter(ch)), 10)
+    }
+
+    const fn uniform(ch: char, weight: u16) -> Self {
+        Self::key(KeyKind::Char(KeyCap::uniform(ch)), weight)
     }
 
     const fn cap(base: char, shifted: char, weight: u16) -> Self {
-        Self {
-            kind: VirtualKeyKind::Char(KeyCap::new(base, shifted)),
-            weight,
-        }
+        Self::key(KeyKind::Char(KeyCap::new(base, shifted)), weight)
     }
 
     const fn special(code: KeyCode, label: &'static str, weight: u16) -> Self {
-        Self {
-            kind: VirtualKeyKind::Special { code, label },
-            weight,
+        Self::key(KeyKind::Special { code, label }, weight)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct KeyRows([&'static [RowSlot]; ROW_COUNT]);
+
+impl KeyRows {
+    const fn new(rows: [&'static [RowSlot]; ROW_COUNT]) -> Self {
+        let mut row_idx = 0;
+        while row_idx < ROW_COUNT {
+            let row = rows[row_idx];
+            let mut sum = 0u32;
+            let mut slot_idx = 0;
+            while slot_idx < row.len() {
+                sum += row[slot_idx].weight as u32;
+                slot_idx += 1;
+            }
+            assert!(
+                sum == ROW_WEIGHT,
+                "virtual keyboard row must sum to ROW_WEIGHT"
+            );
+            row_idx += 1;
+        }
+        Self(rows)
+    }
+
+    const fn rows(&self) -> &[&'static [RowSlot]; ROW_COUNT] {
+        &self.0
+    }
+}
+
+const US_ROW_0: &[RowSlot] = &[
+    RowSlot::special(KeyCode::Escape, "ESC", 16),
+    RowSlot::cap('1', '!', 10),
+    RowSlot::cap('2', '@', 10),
+    RowSlot::cap('3', '#', 10),
+    RowSlot::cap('4', '$', 10),
+    RowSlot::cap('5', '%', 10),
+    RowSlot::cap('6', '^', 10),
+    RowSlot::cap('7', '&', 10),
+    RowSlot::cap('8', '*', 10),
+    RowSlot::cap('9', '(', 10),
+    RowSlot::cap('0', ')', 10),
+    RowSlot::cap('-', '_', 10),
+    RowSlot::cap('=', '+', 10),
+    RowSlot::special(KeyCode::Backspace, "BKSP", 20),
+];
+
+const US_ROW_1: &[RowSlot] = &[
+    RowSlot::special(KeyCode::Tab, "TAB", 16),
+    RowSlot::letter('q'),
+    RowSlot::letter('w'),
+    RowSlot::letter('e'),
+    RowSlot::letter('r'),
+    RowSlot::letter('t'),
+    RowSlot::letter('y'),
+    RowSlot::letter('u'),
+    RowSlot::letter('i'),
+    RowSlot::letter('o'),
+    RowSlot::letter('p'),
+    RowSlot::cap('[', '{', 10),
+    RowSlot::cap(']', '}', 10),
+    RowSlot::cap('\\', '|', 20),
+];
+
+const US_ROW_2: &[RowSlot] = &[
+    RowSlot::spacer(16),
+    RowSlot::letter('a'),
+    RowSlot::letter('s'),
+    RowSlot::letter('d'),
+    RowSlot::letter('f'),
+    RowSlot::letter('g'),
+    RowSlot::letter('h'),
+    RowSlot::letter('j'),
+    RowSlot::letter('k'),
+    RowSlot::letter('l'),
+    RowSlot::cap(';', ':', 10),
+    RowSlot::cap('\'', '"', 10),
+    RowSlot::special(KeyCode::Enter, "ENTER", 30),
+];
+
+const US_ROW_3: &[RowSlot] = &[
+    RowSlot::key(KeyKind::Shift, 22),
+    RowSlot::letter('z'),
+    RowSlot::letter('x'),
+    RowSlot::letter('c'),
+    RowSlot::letter('v'),
+    RowSlot::letter('b'),
+    RowSlot::letter('n'),
+    RowSlot::letter('m'),
+    RowSlot::cap(',', '<', 10),
+    RowSlot::cap('.', '>', 10),
+    RowSlot::cap('/', '?', 10),
+    RowSlot::special(KeyCode::ArrowUp, "∧", 17),
+    RowSlot::special(KeyCode::Delete, "DEL", 17),
+];
+
+const DE_ROW_0: &[RowSlot] = &[
+    RowSlot::special(KeyCode::Escape, "ESC", 16),
+    RowSlot::cap('1', '!', 10),
+    RowSlot::cap('2', '"', 10),
+    RowSlot::cap('3', '§', 10),
+    RowSlot::cap('4', '$', 10),
+    RowSlot::cap('5', '%', 10),
+    RowSlot::cap('6', '&', 10),
+    RowSlot::cap('7', '/', 10),
+    RowSlot::cap('8', '(', 10),
+    RowSlot::cap('9', ')', 10),
+    RowSlot::cap('0', '=', 10),
+    RowSlot::cap('ß', '?', 10),
+    RowSlot::special(KeyCode::Backspace, "BKSP", 30),
+];
+
+const DE_ROW_1: &[RowSlot] = &[
+    RowSlot::special(KeyCode::Tab, "TAB", 16),
+    RowSlot::letter('q'),
+    RowSlot::letter('w'),
+    RowSlot::letter('e'),
+    RowSlot::letter('r'),
+    RowSlot::letter('t'),
+    RowSlot::letter('z'),
+    RowSlot::letter('u'),
+    RowSlot::letter('i'),
+    RowSlot::letter('o'),
+    RowSlot::letter('p'),
+    RowSlot::cap('ü', 'Ü', 10),
+    RowSlot::cap('+', '*', 30),
+];
+
+const DE_ROW_2: &[RowSlot] = &[
+    RowSlot::spacer(16),
+    RowSlot::letter('a'),
+    RowSlot::letter('s'),
+    RowSlot::letter('d'),
+    RowSlot::letter('f'),
+    RowSlot::letter('g'),
+    RowSlot::letter('h'),
+    RowSlot::letter('j'),
+    RowSlot::letter('k'),
+    RowSlot::letter('l'),
+    RowSlot::cap('ö', 'Ö', 10),
+    RowSlot::cap('ä', 'Ä', 10),
+    RowSlot::cap('#', '\'', 10),
+    RowSlot::special(KeyCode::Enter, "ENTER", 20),
+];
+
+const DE_ROW_3: &[RowSlot] = &[
+    RowSlot::key(KeyKind::Shift, 22),
+    RowSlot::letter('y'),
+    RowSlot::letter('x'),
+    RowSlot::letter('c'),
+    RowSlot::letter('v'),
+    RowSlot::letter('b'),
+    RowSlot::letter('n'),
+    RowSlot::letter('m'),
+    RowSlot::cap(',', ';', 10),
+    RowSlot::cap('.', ':', 10),
+    RowSlot::cap('-', '_', 10),
+    RowSlot::special(KeyCode::ArrowUp, "∧", 17),
+    RowSlot::special(KeyCode::Delete, "DEL", 17),
+];
+
+const SYM_ROW_1: &[RowSlot] = &[
+    RowSlot::special(KeyCode::Tab, "TAB", 16),
+    RowSlot::uniform('@', 10),
+    RowSlot::uniform('€', 10),
+    RowSlot::uniform('<', 10),
+    RowSlot::uniform('>', 10),
+    RowSlot::uniform('[', 10),
+    RowSlot::uniform(']', 10),
+    RowSlot::uniform('{', 10),
+    RowSlot::uniform('}', 10),
+    RowSlot::uniform('\\', 10),
+    RowSlot::uniform('|', 10),
+    RowSlot::uniform('~', 10),
+    RowSlot::uniform('`', 10),
+    RowSlot::cap('^', '°', 20),
+];
+
+const SYM_ROW_2: &[RowSlot] = &[
+    RowSlot::spacer(16),
+    RowSlot::uniform('!', 10),
+    RowSlot::uniform('"', 10),
+    RowSlot::uniform('§', 10),
+    RowSlot::uniform('$', 10),
+    RowSlot::uniform('%', 10),
+    RowSlot::uniform('&', 10),
+    RowSlot::uniform('/', 10),
+    RowSlot::uniform('(', 10),
+    RowSlot::uniform(')', 10),
+    RowSlot::uniform('=', 10),
+    RowSlot::uniform('?', 10),
+    RowSlot::special(KeyCode::Enter, "ENTER", 30),
+];
+
+const SYM_ROW_3: &[RowSlot] = &[
+    RowSlot::key(KeyKind::Shift, 22),
+    RowSlot::uniform('\'', 10),
+    RowSlot::uniform('#', 10),
+    RowSlot::uniform('+', 10),
+    RowSlot::uniform('*', 10),
+    RowSlot::uniform('-', 10),
+    RowSlot::uniform('_', 10),
+    RowSlot::uniform(';', 10),
+    RowSlot::uniform(':', 10),
+    RowSlot::cap('²', '³', 10),
+    RowSlot::cap('µ', '´', 10),
+    RowSlot::special(KeyCode::ArrowUp, "∧", 17),
+    RowSlot::special(KeyCode::Delete, "DEL", 17),
+];
+
+const BOTTOM_ROW: &[RowSlot] = &[
+    RowSlot::key(KeyKind::Ctrl, 16),
+    RowSlot::key(KeyKind::Alt, 16),
+    RowSlot::key(KeyKind::Symbols, 16),
+    RowSlot::key(KeyKind::Space, 57),
+    RowSlot::special(KeyCode::ArrowLeft, "‹", 17),
+    RowSlot::special(KeyCode::ArrowDown, "∨", 17),
+    RowSlot::special(KeyCode::ArrowRight, "›", 17),
+];
+
+const US_ROWS: KeyRows = KeyRows::new([US_ROW_0, US_ROW_1, US_ROW_2, US_ROW_3, BOTTOM_ROW]);
+const DE_ROWS: KeyRows = KeyRows::new([DE_ROW_0, DE_ROW_1, DE_ROW_2, DE_ROW_3, BOTTOM_ROW]);
+const SYM_ROWS: KeyRows = KeyRows::new([US_ROW_0, SYM_ROW_1, SYM_ROW_2, SYM_ROW_3, BOTTOM_ROW]);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KeyTarget {
+    row: u8,
+    slot: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PlacedKey {
+    target: KeyTarget,
+    kind: KeyKind,
+    rect: Rect,
+}
+
+/// Immutable per-panel pixel grid layout eliminating duplicate geometry math across hit-testing
+/// and rendering.
+#[derive(Clone, Copy, Debug)]
+struct KeyGrid {
+    panel: Rect,
+    origin_x: u32,
+    origin_y: u32,
+    span_w: u32,
+    row_h: u32,
+    gap: u32,
+    radius: u32,
+}
+
+impl KeyGrid {
+    const fn for_panel(panel: Rect) -> Option<Self> {
+        let inner_w = panel.width().saturating_sub(PANEL_PAD_X.saturating_mul(2));
+        let inner_h = panel.height().saturating_sub(PANEL_PAD_Y.saturating_mul(2));
+        if inner_w == 0 || inner_h == 0 {
+            return None;
+        }
+        let (gap, radius) = if panel.height() >= HIDPI_PANEL_HEIGHT {
+            (HIDPI_KEY_GAP, HIDPI_KEY_RADIUS)
+        } else {
+            (KEY_GAP, KEY_RADIUS)
+        };
+        let gaps_y = gap.saturating_mul((ROW_COUNT as u32).saturating_sub(1));
+        let usable_h = inner_h.saturating_sub(gaps_y);
+        let row_h = usable_h / (ROW_COUNT as u32);
+        if row_h == 0 {
+            return None;
+        }
+        let extra_y = usable_h.saturating_sub(row_h.saturating_mul(ROW_COUNT as u32));
+        Some(Self {
+            panel,
+            origin_x: panel.x().saturating_add(PANEL_PAD_X),
+            origin_y: panel
+                .y()
+                .saturating_add(PANEL_PAD_Y)
+                .saturating_add(extra_y / 2),
+            span_w: inner_w.saturating_add(gap),
+            row_h,
+            gap,
+            radius,
+        })
+    }
+
+    const fn font(&self) -> SystemFont {
+        if self.row_h >= LARGE_FONT_ROW_HEIGHT {
+            SystemFont::scaled(3)
+        } else if self.row_h >= MEDIUM_FONT_ROW_HEIGHT {
+            SystemFont::scaled(2)
+        } else {
+            SystemFont::new()
         }
     }
 
-    const fn space(weight: u16) -> Self {
-        Self {
-            kind: VirtualKeyKind::Space,
-            weight,
+    fn for_each(&self, rows: KeyRows, mut visit: impl FnMut(PlacedKey)) {
+        for (row_idx, row) in rows.rows().iter().enumerate() {
+            let y = self
+                .origin_y
+                .saturating_add((row_idx as u32).saturating_mul(self.row_h + self.gap));
+            let mut acc_weight = 0u32;
+            for (slot_idx, &slot) in row.iter().enumerate() {
+                let start_px = self.span_w.saturating_mul(acc_weight) / ROW_WEIGHT;
+                acc_weight = acc_weight.saturating_add(u32::from(slot.weight));
+                let end_px = self.span_w.saturating_mul(acc_weight) / ROW_WEIGHT;
+                if let Some(kind) = slot.kind {
+                    let x = self.origin_x.saturating_add(start_px);
+                    let w = end_px.saturating_sub(start_px).saturating_sub(self.gap);
+                    visit(PlacedKey {
+                        target: KeyTarget {
+                            row: row_idx as u8,
+                            slot: slot_idx as u8,
+                        },
+                        kind,
+                        rect: Rect::new(x, y, w, self.row_h),
+                    });
+                }
+            }
         }
     }
 
-    const fn shift(weight: u16) -> Self {
-        Self {
-            kind: VirtualKeyKind::Shift,
-            weight,
+    fn hit_test(&self, rows: KeyRows, x: u32, y: u32) -> Option<PlacedKey> {
+        if !self.panel.contains(x, y) {
+            return None;
         }
+        let max_slop = PANEL_PAD_X.max(PANEL_PAD_Y).max(self.gap).saturating_add(4);
+        let mut best: Option<(PlacedKey, u64)> = None;
+        self.for_each(rows, |placed| {
+            let Some(dist_sq) = Self::snap_distance_sq(placed.rect, x, y, max_slop) else {
+                return;
+            };
+            if best.is_none_or(|(_, best_dist)| dist_sq < best_dist) {
+                best = Some((placed, dist_sq));
+            }
+        });
+        best.map(|(placed, _)| placed)
     }
 
-    const fn alt(weight: u16) -> Self {
-        Self {
-            kind: VirtualKeyKind::Alt,
-            weight,
+    const fn snap_distance_sq(rect: Rect, x: u32, y: u32, max_slop: u32) -> Option<u64> {
+        if rect.is_empty() {
+            return None;
+        }
+        let dx = if x < rect.x() {
+            rect.x() - x
+        } else if x >= rect.right() {
+            x - rect.right() + 1
+        } else {
+            0
+        };
+        let dy = if y < rect.y() {
+            rect.y() - y
+        } else if y >= rect.bottom() {
+            y - rect.bottom() + 1
+        } else {
+            0
+        };
+        if dx > max_slop || dy > max_slop {
+            return None;
+        }
+        Some((dx as u64) * (dx as u64) + (dy as u64) * (dy as u64))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum VirtualKeyLayer {
+    #[default]
+    Letters,
+    Symbols,
+}
+
+impl VirtualKeyLayer {
+    const fn toggle(self) -> Self {
+        match self {
+            Self::Letters => Self::Symbols,
+            Self::Symbols => Self::Letters,
         }
     }
 }
 
-const US_ROW_0: &[VirtualKey] = &[
-    VirtualKey::special(KeyCode::Escape, "ESC", 14),
-    VirtualKey::cap('1', '!', 10),
-    VirtualKey::cap('2', '@', 10),
-    VirtualKey::cap('3', '#', 10),
-    VirtualKey::cap('4', '$', 10),
-    VirtualKey::cap('5', '%', 10),
-    VirtualKey::cap('6', '^', 10),
-    VirtualKey::cap('7', '&', 10),
-    VirtualKey::cap('8', '*', 10),
-    VirtualKey::cap('9', '(', 10),
-    VirtualKey::cap('0', ')', 10),
-    VirtualKey::cap('-', '_', 10),
-    VirtualKey::cap('=', '+', 10),
-    VirtualKey::special(KeyCode::Backspace, "BKSP", 16),
-];
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ShiftLatch {
+    #[default]
+    Off,
+    OneShot,
+    Locked,
+}
 
-const US_ROW_1: &[VirtualKey] = &[
-    VirtualKey::special(KeyCode::Tab, "TAB", 16),
-    VirtualKey::letter('q'),
-    VirtualKey::letter('w'),
-    VirtualKey::letter('e'),
-    VirtualKey::letter('r'),
-    VirtualKey::letter('t'),
-    VirtualKey::letter('y'),
-    VirtualKey::letter('u'),
-    VirtualKey::letter('i'),
-    VirtualKey::letter('o'),
-    VirtualKey::letter('p'),
-    VirtualKey::cap('[', '{', 10),
-    VirtualKey::cap(']', '}', 10),
-    VirtualKey::cap('\\', '|', 14),
-];
+impl ShiftLatch {
+    const fn is_active(self) -> bool {
+        !matches!(self, Self::Off)
+    }
 
-const US_ROW_2: &[VirtualKey] = &[
-    VirtualKey::cap('a', 'A', 11),
-    VirtualKey::cap('s', 'S', 11),
-    VirtualKey::cap('d', 'D', 11),
-    VirtualKey::cap('f', 'F', 11),
-    VirtualKey::cap('g', 'G', 11),
-    VirtualKey::cap('h', 'H', 11),
-    VirtualKey::cap('j', 'J', 11),
-    VirtualKey::cap('k', 'K', 11),
-    VirtualKey::cap('l', 'L', 11),
-    VirtualKey::cap(';', ':', 11),
-    VirtualKey::cap('\'', '"', 11),
-    VirtualKey::special(KeyCode::Enter, "ENTER", 29),
-];
+    const fn is_locked(self) -> bool {
+        matches!(self, Self::Locked)
+    }
 
-const US_ROW_3: &[VirtualKey] = &[
-    VirtualKey::shift(22),
-    VirtualKey::letter('z'),
-    VirtualKey::letter('x'),
-    VirtualKey::letter('c'),
-    VirtualKey::letter('v'),
-    VirtualKey::letter('b'),
-    VirtualKey::letter('n'),
-    VirtualKey::letter('m'),
-    VirtualKey::cap(',', '<', 10),
-    VirtualKey::cap('.', '>', 10),
-    VirtualKey::cap('/', '?', 10),
-    VirtualKey::special(KeyCode::ArrowUp, "^", 14),
-    VirtualKey::special(KeyCode::Delete, "DEL", 14),
-];
+    const fn next_on_tap(self) -> Self {
+        match self {
+            Self::Off => Self::OneShot,
+            Self::OneShot => Self::Locked,
+            Self::Locked => Self::Off,
+        }
+    }
 
-const DE_ROW_0: &[VirtualKey] = &[
-    VirtualKey::special(KeyCode::Escape, "ESC", 14),
-    VirtualKey::cap('1', '!', 10),
-    VirtualKey::cap('2', '"', 10),
-    VirtualKey::cap('3', '§', 10),
-    VirtualKey::cap('4', '$', 10),
-    VirtualKey::cap('5', '%', 10),
-    VirtualKey::cap('6', '&', 10),
-    VirtualKey::cap('7', '/', 10),
-    VirtualKey::cap('8', '(', 10),
-    VirtualKey::cap('9', ')', 10),
-    VirtualKey::cap('0', '=', 10),
-    VirtualKey::cap('ß', '?', 10),
-    VirtualKey::special(KeyCode::Backspace, "BKSP", 26),
-];
+    const fn after_key_stroke(self) -> Self {
+        match self {
+            Self::Off | Self::OneShot => Self::Off,
+            Self::Locked => Self::Locked,
+        }
+    }
+}
 
-const DE_ROW_1: &[VirtualKey] = &[
-    VirtualKey::special(KeyCode::Tab, "TAB", 18),
-    VirtualKey::letter('q'),
-    VirtualKey::letter('w'),
-    VirtualKey::letter('e'),
-    VirtualKey::letter('r'),
-    VirtualKey::letter('t'),
-    VirtualKey::letter('z'),
-    VirtualKey::letter('u'),
-    VirtualKey::letter('i'),
-    VirtualKey::letter('o'),
-    VirtualKey::letter('p'),
-    VirtualKey::cap('ü', 'Ü', 10),
-    VirtualKey::cap('+', '*', 22),
-];
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct StickyModifiers {
+    shift: ShiftLatch,
+    ctrl: bool,
+    alt: bool,
+}
 
-const DE_ROW_2: &[VirtualKey] = &[
-    VirtualKey::letter('a'),
-    VirtualKey::letter('s'),
-    VirtualKey::letter('d'),
-    VirtualKey::letter('f'),
-    VirtualKey::letter('g'),
-    VirtualKey::letter('h'),
-    VirtualKey::letter('j'),
-    VirtualKey::letter('k'),
-    VirtualKey::letter('l'),
-    VirtualKey::cap('ö', 'Ö', 10),
-    VirtualKey::cap('ä', 'Ä', 10),
-    VirtualKey::cap('#', '\'', 10),
-    VirtualKey::special(KeyCode::Enter, "ENTER", 30),
-];
+impl StickyModifiers {
+    const NONE: Self = Self {
+        shift: ShiftLatch::Off,
+        ctrl: false,
+        alt: false,
+    };
 
-const DE_ROW_3: &[VirtualKey] = &[
-    VirtualKey::shift(22),
-    VirtualKey::letter('y'),
-    VirtualKey::letter('x'),
-    VirtualKey::letter('c'),
-    VirtualKey::letter('v'),
-    VirtualKey::letter('b'),
-    VirtualKey::letter('n'),
-    VirtualKey::letter('m'),
-    VirtualKey::cap(',', ';', 10),
-    VirtualKey::cap('.', ':', 10),
-    VirtualKey::cap('-', '_', 10),
-    VirtualKey::special(KeyCode::ArrowUp, "^", 14),
-    VirtualKey::special(KeyCode::Delete, "DEL", 14),
-];
+    const fn as_modifiers(self) -> Modifiers {
+        Modifiers::new(self.shift.is_active(), self.ctrl, self.alt, false)
+    }
 
-const BOTTOM_ROW: &[VirtualKey] = &[
-    VirtualKey::alt(22),
-    VirtualKey::space(86),
-    VirtualKey::special(KeyCode::ArrowLeft, "<", 14),
-    VirtualKey::special(KeyCode::ArrowDown, "v", 14),
-    VirtualKey::special(KeyCode::ArrowRight, ">", 14),
-];
+    fn toggle_shift(&mut self) {
+        self.shift = self.shift.next_on_tap();
+    }
 
-const US_ROWS: [&[VirtualKey]; ROW_COUNT] = [US_ROW_0, US_ROW_1, US_ROW_2, US_ROW_3, BOTTOM_ROW];
-const DE_ROWS: [&[VirtualKey]; ROW_COUNT] = [DE_ROW_0, DE_ROW_1, DE_ROW_2, DE_ROW_3, BOTTOM_ROW];
+    fn toggle_ctrl(&mut self) {
+        self.ctrl = !self.ctrl;
+    }
 
-/// Cohesive 3-field on-screen virtual keyboard state machine (`layout`, one-shot sticky `shift`,
-/// one-shot sticky `alt`).
+    fn toggle_alt(&mut self) {
+        self.alt = !self.alt;
+    }
+
+    fn clear_one_shot(&mut self) {
+        self.shift = self.shift.after_key_stroke();
+        self.ctrl = false;
+        self.alt = false;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KeyRepeat {
+    next_at_ms: u64,
+    stroke: KeyStroke,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PressTracker {
+    #[default]
+    Idle,
+    Held {
+        target: KeyTarget,
+        pressed_at_ms: u64,
+        repeat: Option<KeyRepeat>,
+    },
+    Flashing {
+        target: KeyTarget,
+        until_ms: u64,
+    },
+}
+
+impl PressTracker {
+    const fn is_highlighted(self, target: KeyTarget) -> bool {
+        match self {
+            Self::Idle => false,
+            Self::Held { target: active, .. } | Self::Flashing { target: active, .. } => {
+                active.row == target.row && active.slot == target.slot
+            }
+        }
+    }
+
+    fn on_press(&mut self, target: KeyTarget, stroke: KeyStroke, repeatable: bool, now_ms: u64) {
+        let repeat = repeatable.then_some(KeyRepeat {
+            next_at_ms: now_ms.saturating_add(REPEAT_DELAY_MS),
+            stroke,
+        });
+        *self = Self::Held {
+            target,
+            pressed_at_ms: now_ms,
+            repeat,
+        };
+    }
+
+    fn on_click(&mut self, target: KeyTarget, now_ms: u64) {
+        *self = Self::Flashing {
+            target,
+            until_ms: now_ms.saturating_add(PRESS_FLASH_MS),
+        };
+    }
+
+    fn clear(&mut self) {
+        *self = Self::Idle;
+    }
+
+    fn on_move(&mut self, hit: Option<KeyTarget>, now_ms: u64) -> VirtualKeyOutcome {
+        let Self::Held { target, .. } = *self else {
+            return VirtualKeyOutcome::Idle;
+        };
+        if hit == Some(target) {
+            VirtualKeyOutcome::Idle
+        } else {
+            self.on_release(now_ms)
+        }
+    }
+
+    fn on_release(&mut self, now_ms: u64) -> VirtualKeyOutcome {
+        match *self {
+            Self::Held {
+                target,
+                pressed_at_ms,
+                ..
+            } => {
+                let min_until = pressed_at_ms.saturating_add(PRESS_FLASH_MS);
+                if now_ms < min_until {
+                    *self = Self::Flashing {
+                        target,
+                        until_ms: min_until,
+                    };
+                    VirtualKeyOutcome::Idle
+                } else {
+                    *self = Self::Idle;
+                    VirtualKeyOutcome::Repaint
+                }
+            }
+            Self::Idle | Self::Flashing { .. } => VirtualKeyOutcome::Idle,
+        }
+    }
+
+    fn tick(&mut self, now_ms: u64) -> VirtualKeyOutcome {
+        match *self {
+            Self::Flashing { until_ms, .. } if now_ms >= until_ms => {
+                *self = Self::Idle;
+                VirtualKeyOutcome::Repaint
+            }
+            Self::Held {
+                target,
+                pressed_at_ms,
+                repeat: Some(rep),
+            } if now_ms >= rep.next_at_ms => {
+                *self = Self::Held {
+                    target,
+                    pressed_at_ms,
+                    repeat: Some(KeyRepeat {
+                        next_at_ms: now_ms.saturating_add(REPEAT_INTERVAL_MS),
+                        stroke: rep.stroke,
+                    }),
+                };
+                VirtualKeyOutcome::Emit(rep.stroke)
+            }
+            _ => VirtualKeyOutcome::Idle,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum KeyTone {
+    Standard,
+    Special,
+    Active,
+    Locked,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct KeyPalette {
+    fill: Color,
+    border: Color,
+    ink: Color,
+}
+
+impl KeyTone {
+    const fn palette(self, theme: DesktopTheme) -> KeyPalette {
+        match self {
+            Self::Locked => KeyPalette {
+                fill: theme.accent,
+                border: theme.accent,
+                ink: theme.card_bg,
+            },
+            Self::Active => KeyPalette {
+                fill: theme.accent_soft,
+                border: theme.accent,
+                ink: theme.accent,
+            },
+            Self::Special => KeyPalette {
+                fill: theme.card_subtle_bg,
+                border: theme.card_border,
+                ink: theme.text_soft,
+            },
+            Self::Standard => KeyPalette {
+                fill: theme.card_bg,
+                border: theme.border_soft,
+                ink: theme.text,
+            },
+        }
+    }
+}
+
+struct KeyPainter<'a, F> {
+    fb: &'a mut F,
+    radius: u32,
+    font: SystemFont,
+    theme: DesktopTheme,
+}
+
+impl<'a, F: Framebuffer> KeyPainter<'a, F> {
+    const fn new(fb: &'a mut F, radius: u32, font: SystemFont, theme: DesktopTheme) -> Self {
+        Self {
+            fb,
+            radius,
+            font,
+            theme,
+        }
+    }
+
+    fn paint(&mut self, rect: Rect, tone: KeyTone, label: &str) {
+        let palette = tone.palette(self.theme);
+        RoundedBox::new(rect, self.radius, palette.fill).draw(self.fb);
+        RoundedOutline::new(rect, self.radius, palette.border).draw(self.fb);
+
+        let tw = self.font.measure_width(label);
+        let th = self.font.line_height();
+        let tx = rect.x().saturating_add(rect.width().saturating_sub(tw) / 2);
+        let ty = rect
+            .y()
+            .saturating_add(rect.height().saturating_sub(th) / 2);
+        self.font.paint_text(self.fb, tx, ty, label, palette.ink);
+    }
+}
+
+/// Cohesive 4-field on-screen virtual keyboard (`layout`, `layer`, sticky `SHIFT`/`CTRL`/`ALT`
+/// with double-tap Shift-Lock, and immediate press highlight + hold-to-repeat).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VirtualKeyboard {
     layout: VirtualKeyboardLayout,
-    shift: bool,
-    alt: bool,
+    layer: VirtualKeyLayer,
+    modifiers: StickyModifiers,
+    press: PressTracker,
 }
 
 impl VirtualKeyboard {
     /// Code-free primary constructor.
     #[must_use]
-    pub const fn with_state(layout: VirtualKeyboardLayout, shift: bool, alt: bool) -> Self {
-        Self { layout, shift, alt }
-    }
-
-    /// Secondary constructor starting with inactive sticky modifiers.
-    #[must_use]
     pub const fn new(layout: VirtualKeyboardLayout) -> Self {
-        Self::with_state(layout, false, false)
-    }
-
-    /// Active symbol layout.
-    #[must_use]
-    pub const fn layout(self) -> VirtualKeyboardLayout {
-        self.layout
-    }
-
-    /// Returns `true` when one-shot `SHIFT` is latched for the next key tap.
-    #[must_use]
-    pub const fn shift_active(self) -> bool {
-        self.shift
-    }
-
-    /// Returns `true` when one-shot `ALT` is latched for the next key tap.
-    #[must_use]
-    pub const fn alt_active(self) -> bool {
-        self.alt
+        Self {
+            layout,
+            layer: VirtualKeyLayer::Letters,
+            modifiers: StickyModifiers::NONE,
+            press: PressTracker::Idle,
+        }
     }
 
     /// Switches the active layout, returning `true` when the layout changed.
@@ -302,139 +951,25 @@ impl VirtualKeyboard {
             return false;
         }
         self.layout = layout;
+        self.layer = VirtualKeyLayer::Letters;
+        self.press.clear();
         true
     }
 
-    /// Computes the docked bottom panel height in pixels for a display of `screen_height`.
-    #[must_use]
-    pub const fn panel_height(screen_height: u32) -> u32 {
-        if screen_height < 360 {
-            return screen_height / 3;
+    /// Processes a touch/pointer or timer [`VirtualKeyInput`] inside `panel`.
+    pub fn handle(&mut self, panel: Rect, input: VirtualKeyInput) -> VirtualKeyOutcome {
+        match input {
+            VirtualKeyInput::Press { x, y, now_ms } => self.activate_at(panel, x, y, now_ms, true),
+            VirtualKeyInput::Click { x, y, now_ms } => self.activate_at(panel, x, y, now_ms, false),
+            VirtualKeyInput::Move { x, y, now_ms } => {
+                let hit = KeyGrid::for_panel(panel)
+                    .and_then(|grid| grid.hit_test(self.rows(), x, y))
+                    .map(|placed| placed.target);
+                self.press.on_move(hit, now_ms)
+            }
+            VirtualKeyInput::Release { now_ms } => self.press.on_release(now_ms),
+            VirtualKeyInput::Tick { now_ms } => self.press.tick(now_ms),
         }
-        let target = screen_height.saturating_mul(30) / 100;
-        if target < MIN_PANEL_HEIGHT {
-            MIN_PANEL_HEIGHT
-        } else if target > MAX_PANEL_HEIGHT {
-            MAX_PANEL_HEIGHT
-        } else {
-            target
-        }
-    }
-
-    /// Computes the upper application viewport height above the docked virtual keyboard.
-    #[must_use]
-    pub const fn viewport_height(screen_height: u32) -> u32 {
-        screen_height.saturating_sub(Self::panel_height(screen_height))
-    }
-
-    /// Computes the docked bottom panel [`Rect`] for a display of `screen_width × screen_height`.
-    #[must_use]
-    pub const fn panel_rect(screen_width: u32, screen_height: u32) -> Rect {
-        let top = Self::viewport_height(screen_height);
-        Rect::new(0, top, screen_width, screen_height.saturating_sub(top))
-    }
-
-    const fn rows(&self) -> [&'static [VirtualKey]; ROW_COUNT] {
-        match self.layout {
-            VirtualKeyboardLayout::UsQwerty => US_ROWS,
-            VirtualKeyboardLayout::DeQwertz => DE_ROWS,
-        }
-    }
-
-    /// Handles a touch/pointer tap at `(x, y)` inside `panel`, emitting a semantic [`KeyStroke`]
-    /// or toggling a sticky modifier.
-    pub fn tap(&mut self, panel: Rect, x: u32, y: u32) -> VirtualKeyTap {
-        if !panel.contains(x, y) {
-            return VirtualKeyTap::Miss;
-        }
-        let mut hit = None;
-        self.for_each_key(panel, |key, rect| {
-            if hit.is_none() && rect.contains(x, y) {
-                hit = Some(key);
-            }
-        });
-        let Some(key) = hit else {
-            return VirtualKeyTap::Miss;
-        };
-        match key.kind {
-            VirtualKeyKind::Shift => {
-                self.shift = !self.shift;
-                VirtualKeyTap::ModifierToggled
-            }
-            VirtualKeyKind::Alt => {
-                self.alt = !self.alt;
-                VirtualKeyTap::ModifierToggled
-            }
-            VirtualKeyKind::Char(cap) => {
-                let stroke = self.build_char_stroke(cap);
-                let modifiers_changed = self.clear_sticky_modifiers();
-                VirtualKeyTap::Key {
-                    stroke,
-                    modifiers_changed,
-                }
-            }
-            VirtualKeyKind::Space => {
-                let stroke = self.build_char_stroke(KeyCap::uniform(' '));
-                let modifiers_changed = self.clear_sticky_modifiers();
-                VirtualKeyTap::Key {
-                    stroke,
-                    modifiers_changed,
-                }
-            }
-            VirtualKeyKind::Special { code, .. } => {
-                let mods = Modifiers::new(self.shift, false, self.alt, false);
-                let stroke = KeyStroke::new(code, mods, None);
-                let modifiers_changed = self.clear_sticky_modifiers();
-                VirtualKeyTap::Key {
-                    stroke,
-                    modifiers_changed,
-                }
-            }
-        }
-    }
-
-    /// Returns the pixel center of the first key matching `code` inside `panel` (useful for
-    /// deterministic host tests without hard-coded pixel coordinates).
-    #[must_use]
-    pub fn key_center(&self, panel: Rect, code: KeyCode) -> Option<(u32, u32)> {
-        let mut found = None;
-        self.for_each_key(panel, |key, rect| {
-            if found.is_some() {
-                return;
-            }
-            let matches = match (key.kind, code) {
-                (VirtualKeyKind::Char(cap), KeyCode::Char(want)) => cap == want,
-                (VirtualKeyKind::Space, KeyCode::Char(want)) => want.base() == ' ',
-                (VirtualKeyKind::Special { code: k, .. }, want) => k == want,
-                _ => false,
-            };
-            if matches {
-                found = Some((rect.x() + rect.width() / 2, rect.y() + rect.height() / 2));
-            }
-        });
-        found
-    }
-
-    /// Returns the pixel center of the `SHIFT` keycap inside `panel`.
-    #[must_use]
-    pub fn shift_center(&self, panel: Rect) -> Option<(u32, u32)> {
-        self.modifier_center(panel, VirtualKeyKind::Shift)
-    }
-
-    /// Returns the pixel center of the `ALT` keycap inside `panel`.
-    #[must_use]
-    pub fn alt_center(&self, panel: Rect) -> Option<(u32, u32)> {
-        self.modifier_center(panel, VirtualKeyKind::Alt)
-    }
-
-    fn modifier_center(&self, panel: Rect, target: VirtualKeyKind) -> Option<(u32, u32)> {
-        let mut found = None;
-        self.for_each_key(panel, |key, rect| {
-            if found.is_none() && key.kind == target {
-                found = Some((rect.x() + rect.width() / 2, rect.y() + rect.height() / 2));
-            }
-        });
-        found
     }
 
     /// Renders the docked virtual keyboard into `panel` on `fb` using `theme`.
@@ -447,124 +982,99 @@ impl VirtualKeyboard {
             Rect::new(panel.x(), panel.y(), panel.width(), 1),
             theme.card_border,
         );
-
-        let inner_h = panel.height().saturating_sub(PANEL_PAD_Y.saturating_mul(2));
-        let gaps_y = KEY_GAP.saturating_mul((ROW_COUNT as u32).saturating_sub(1));
-        let row_h = inner_h.saturating_sub(gaps_y) / (ROW_COUNT as u32);
-        let font = if row_h >= HIDPI_ROW_HEIGHT {
-            SystemFont::scaled(2)
-        } else {
-            SystemFont::new()
+        let Some(grid) = KeyGrid::for_panel(panel) else {
+            return;
         };
+        let mut painter = KeyPainter::new(fb, grid.radius, grid.font(), theme);
+        let shift = self.modifiers.shift.is_active();
+        let symbols = matches!(self.layer, VirtualKeyLayer::Symbols);
+        let mut char_buf = [0u8; 4];
 
-        self.for_each_key(panel, |key, rect| {
-            self.draw_key(fb, key, rect, font, theme);
+        grid.for_each(self.rows(), |placed| {
+            let label = placed.kind.label(shift, symbols, &mut char_buf);
+            painter.paint(placed.rect, self.key_tone(placed), label);
         });
     }
 
-    fn draw_key<F: Framebuffer>(
-        &self,
-        fb: &mut F,
-        key: VirtualKey,
-        rect: Rect,
-        font: SystemFont,
-        theme: DesktopTheme,
-    ) {
-        let active = matches!(
-            (key.kind, self.shift, self.alt),
-            (VirtualKeyKind::Shift, true, _) | (VirtualKeyKind::Alt, _, true)
-        );
-        let (fill, border, ink) = if active {
-            (theme.accent_soft, theme.accent, theme.accent)
-        } else if key.kind.is_special() {
-            (theme.card_subtle_bg, theme.card_border, theme.text_soft)
-        } else {
-            (theme.card_bg, theme.border_soft, theme.text)
-        };
-
-        RoundedBox::new(rect, KEY_RADIUS, fill).draw(fb);
-        RoundedOutline::new(rect, KEY_RADIUS, border).draw(fb);
-
-        let mut char_buf = [0u8; 4];
-        let label = match key.kind {
-            VirtualKeyKind::Char(cap) => cap.resolve(self.shift).encode_utf8(&mut char_buf),
-            VirtualKeyKind::Special { label, .. } => label,
-            VirtualKeyKind::Space => "SPACE",
-            VirtualKeyKind::Shift => "SHIFT",
-            VirtualKeyKind::Alt => "ALT",
-        };
-        let tw = font.measure_width(label);
-        let th = font.line_height();
-        let tx = rect.x().saturating_add(rect.width().saturating_sub(tw) / 2);
-        let ty = rect
-            .y()
-            .saturating_add(rect.height().saturating_sub(th) / 2);
-        font.paint_text(fb, tx, ty, label, ink);
+    /// Returns the pixel center of the first keycap matching `query` inside `panel`.
+    #[must_use]
+    pub fn key_center(&self, panel: Rect, query: VirtualKeyQuery) -> Option<(u32, u32)> {
+        let grid = KeyGrid::for_panel(panel)?;
+        let mut found = None;
+        grid.for_each(self.rows(), |placed| {
+            if found.is_none() && placed.kind.matches(query) {
+                found = Some((
+                    placed.rect.x() + placed.rect.width() / 2,
+                    placed.rect.y() + placed.rect.height() / 2,
+                ));
+            }
+        });
+        found
     }
 
-    fn build_char_stroke(&self, cap: KeyCap) -> KeyStroke {
-        if self.alt {
-            KeyStroke::alt_keycap(cap, self.shift)
-        } else {
-            let ch = cap.resolve(self.shift);
-            let mods = if self.shift {
-                Modifiers::SHIFT
+    const fn rows(&self) -> KeyRows {
+        match self.layer {
+            VirtualKeyLayer::Symbols => SYM_ROWS,
+            VirtualKeyLayer::Letters => match self.layout {
+                VirtualKeyboardLayout::UsQwerty => US_ROWS,
+                VirtualKeyboardLayout::DeQwertz => DE_ROWS,
+            },
+        }
+    }
+
+    fn activate_at(
+        &mut self,
+        panel: Rect,
+        x: u32,
+        y: u32,
+        now_ms: u64,
+        holdable: bool,
+    ) -> VirtualKeyOutcome {
+        let Some(grid) = KeyGrid::for_panel(panel) else {
+            return VirtualKeyOutcome::Idle;
+        };
+        let Some(placed) = grid.hit_test(self.rows(), x, y) else {
+            return VirtualKeyOutcome::Idle;
+        };
+        if let Some(stroke) = placed.kind.to_stroke(self.modifiers.as_modifiers()) {
+            self.modifiers.clear_one_shot();
+            if holdable {
+                let repeatable = placed.kind.is_repeatable() && stroke.modifiers().is_plain();
+                self.press
+                    .on_press(placed.target, stroke, repeatable, now_ms);
             } else {
-                Modifiers::NONE
-            };
-            KeyStroke::new(KeyCode::Char(cap), mods, Some(ch))
+                self.press.on_click(placed.target, now_ms);
+            }
+            return VirtualKeyOutcome::EmitAndRepaint(stroke);
         }
+        match placed.kind {
+            KeyKind::Shift => self.modifiers.toggle_shift(),
+            KeyKind::Ctrl => self.modifiers.toggle_ctrl(),
+            KeyKind::Alt => self.modifiers.toggle_alt(),
+            KeyKind::Symbols => self.layer = self.layer.toggle(),
+            KeyKind::Char(_) | KeyKind::Space | KeyKind::Special { .. } => unreachable!(),
+        }
+        self.press.clear();
+        VirtualKeyOutcome::Repaint
     }
 
-    fn clear_sticky_modifiers(&mut self) -> bool {
-        let changed = self.shift || self.alt;
-        self.shift = false;
-        self.alt = false;
-        changed
-    }
-
-    fn for_each_key(&self, panel: Rect, mut visit: impl FnMut(VirtualKey, Rect)) {
-        let inner_w = panel.width().saturating_sub(PANEL_PAD_X.saturating_mul(2));
-        let inner_h = panel.height().saturating_sub(PANEL_PAD_Y.saturating_mul(2));
-        if inner_w == 0 || inner_h == 0 {
-            return;
+    const fn key_tone(&self, placed: PlacedKey) -> KeyTone {
+        if matches!(placed.kind, KeyKind::Shift) && self.modifiers.shift.is_locked() {
+            return KeyTone::Locked;
         }
-        let gaps_y = KEY_GAP.saturating_mul((ROW_COUNT as u32).saturating_sub(1));
-        let usable_h = inner_h.saturating_sub(gaps_y);
-        let row_h = usable_h / (ROW_COUNT as u32);
-        if row_h == 0 {
-            return;
-        }
-        let extra_y = usable_h.saturating_sub(row_h.saturating_mul(ROW_COUNT as u32));
-        let origin_x = panel.x().saturating_add(PANEL_PAD_X);
-        let origin_y = panel
-            .y()
-            .saturating_add(PANEL_PAD_Y)
-            .saturating_add(extra_y / 2);
-
-        for (row_idx, row) in self.rows().iter().enumerate() {
-            if row.is_empty() {
-                continue;
-            }
-            let total_weight: u32 = row.iter().map(|k| u32::from(k.weight)).sum();
-            if total_weight == 0 {
-                continue;
-            }
-            let gaps_x = KEY_GAP.saturating_mul((row.len() as u32).saturating_sub(1));
-            let usable_w = inner_w.saturating_sub(gaps_x);
-            let y = origin_y.saturating_add((row_idx as u32).saturating_mul(row_h + KEY_GAP));
-            let mut acc_weight = 0u32;
-
-            for (col_idx, &key) in row.iter().enumerate() {
-                let start_px = usable_w.saturating_mul(acc_weight) / total_weight;
-                acc_weight = acc_weight.saturating_add(u32::from(key.weight));
-                let end_px = usable_w.saturating_mul(acc_weight) / total_weight;
-                let x = origin_x
-                    .saturating_add(start_px)
-                    .saturating_add(KEY_GAP.saturating_mul(col_idx as u32));
-                let w = end_px.saturating_sub(start_px);
-                visit(key, Rect::new(x, y, w, row_h));
-            }
+        let toggled = match placed.kind {
+            KeyKind::Shift => self.modifiers.shift.is_active(),
+            KeyKind::Ctrl => self.modifiers.ctrl,
+            KeyKind::Alt => self.modifiers.alt,
+            KeyKind::Symbols => matches!(self.layer, VirtualKeyLayer::Symbols),
+            KeyKind::Char(_) | KeyKind::Space | KeyKind::Special { .. } => false,
+        };
+        if toggled || self.press.is_highlighted(placed.target) {
+            KeyTone::Active
+        } else if placed.kind.is_special() {
+            KeyTone::Special
+        } else {
+            KeyTone::Standard
         }
     }
 }
@@ -575,112 +1085,140 @@ mod tests {
     use crate::surface::FakeFramebuffer;
     use crate::theme::ThemeMode;
 
-    #[test]
-    fn panel_and_viewport_heights_partition_screen_cleanly() {
-        for height in [240u32, 480, 600, 768, 800, 1080, 1440] {
-            let panel_h = VirtualKeyboard::panel_height(height);
-            let view_h = VirtualKeyboard::viewport_height(height);
-            assert_eq!(panel_h + view_h, height);
-            assert!(view_h >= height / 2);
-            assert!(panel_h > 0);
-        }
-        assert_eq!(VirtualKeyboard::panel_height(1440), MAX_PANEL_HEIGHT);
-        assert_eq!(VirtualKeyboard::viewport_height(1440), 1060);
+    fn click(kbd: &mut VirtualKeyboard, panel: Rect, x: u32, y: u32) -> VirtualKeyOutcome {
+        kbd.handle(panel, VirtualKeyInput::Click { x, y, now_ms: 0 })
     }
 
     #[test]
-    fn tap_emits_typed_chars_and_one_shot_sticky_shift_and_alt() {
-        let panel = VirtualKeyboard::panel_rect(1024, 768);
+    fn dock_partitions_screen_cleanly_across_resolutions() {
+        for height in [240u32, 480, 600, 768, 800, 1080, 1440, 2160] {
+            let dock = KeyboardDock::for_screen(1280, height);
+            assert_eq!(dock.panel_height() + dock.viewport_height(), height);
+            assert!(dock.viewport_height() >= height / 2);
+            assert!(dock.panel_height() > 0);
+        }
+        let sp3 = KeyboardDock::for_screen(2160, 1440);
+        assert_eq!(sp3.panel_height(), 547);
+        assert_eq!(sp3.viewport_height(), 893);
+        let uhd = KeyboardDock::for_screen(3840, 2160);
+        assert_eq!(uhd.panel_height(), MAX_PANEL_HEIGHT);
+        assert_eq!(uhd.viewport_height(), 1600);
+    }
+
+    #[test]
+    fn click_emits_typed_chars_and_one_shot_sticky_shift_ctrl_and_alt() {
+        let panel = KeyboardDock::for_screen(1024, 768).panel();
         let mut kbd = VirtualKeyboard::new(VirtualKeyboardLayout::UsQwerty);
 
         let (ax, ay) = kbd
-            .key_center(panel, KeyCode::Char(KeyCap::ascii_letter('a')))
+            .key_center(
+                panel,
+                VirtualKeyQuery::Key(KeyCode::Char(KeyCap::ascii_letter('a'))),
+            )
             .unwrap();
         assert_eq!(
-            kbd.tap(panel, ax, ay),
-            VirtualKeyTap::Key {
-                stroke: KeyStroke::new(
-                    KeyCode::Char(KeyCap::ascii_letter('a')),
-                    Modifiers::NONE,
-                    Some('a'),
-                ),
-                modifiers_changed: false,
-            }
+            click(&mut kbd, panel, ax, ay),
+            VirtualKeyOutcome::EmitAndRepaint(KeyStroke::new(
+                KeyCode::Char(KeyCap::ascii_letter('a')),
+                Modifiers::NONE,
+                Some('a'),
+            ))
         );
 
-        let (sx, sy) = kbd.shift_center(panel).unwrap();
-        assert_eq!(kbd.tap(panel, sx, sy), VirtualKeyTap::ModifierToggled);
-        assert!(kbd.shift_active());
-
+        let (sx, sy) = kbd.key_center(panel, VirtualKeyQuery::Shift).unwrap();
+        assert_eq!(click(&mut kbd, panel, sx, sy), VirtualKeyOutcome::Repaint);
         assert_eq!(
-            kbd.tap(panel, ax, ay),
-            VirtualKeyTap::Key {
-                stroke: KeyStroke::new(
-                    KeyCode::Char(KeyCap::ascii_letter('a')),
-                    Modifiers::SHIFT,
-                    Some('A'),
-                ),
-                modifiers_changed: true,
-            }
+            click(&mut kbd, panel, ax, ay),
+            VirtualKeyOutcome::EmitAndRepaint(KeyStroke::new(
+                KeyCode::Char(KeyCap::ascii_letter('a')),
+                Modifiers::SHIFT,
+                Some('A'),
+            ))
         );
-        assert!(!kbd.shift_active());
+        // One-shot SHIFT automatically clears for the following letter.
+        assert_eq!(
+            click(&mut kbd, panel, ax, ay).stroke().unwrap().text(),
+            Some('a')
+        );
 
-        let (alt_x, alt_y) = kbd.alt_center(panel).unwrap();
+        let (alt_x, alt_y) = kbd.key_center(panel, VirtualKeyQuery::Alt).unwrap();
         let (sp_x, sp_y) = kbd
-            .key_center(panel, KeyCode::Char(KeyCap::uniform(' ')))
+            .key_center(
+                panel,
+                VirtualKeyQuery::Key(KeyCode::Char(KeyCap::uniform(' '))),
+            )
             .unwrap();
-        assert_eq!(kbd.tap(panel, alt_x, alt_y), VirtualKeyTap::ModifierToggled);
-        assert!(kbd.alt_active());
-
-        let VirtualKeyTap::Key {
-            stroke,
-            modifiers_changed,
-        } = kbd.tap(panel, sp_x, sp_y)
-        else {
-            panic!("expected Alt+Space key stroke");
-        };
-        assert!(modifiers_changed);
+        assert_eq!(
+            click(&mut kbd, panel, alt_x, alt_y),
+            VirtualKeyOutcome::Repaint
+        );
+        let stroke = click(&mut kbd, panel, sp_x, sp_y).stroke().unwrap();
         assert!(stroke.is_alt_symbol(' '));
-        assert!(!kbd.alt_active());
+
+        // Chaining CTRL + ALT + P emits both modifiers and clears them together.
+        let (cx, cy) = kbd.key_center(panel, VirtualKeyQuery::Ctrl).unwrap();
+        let (px, py) = kbd
+            .key_center(
+                panel,
+                VirtualKeyQuery::Key(KeyCode::Char(KeyCap::ascii_letter('p'))),
+            )
+            .unwrap();
+        assert_eq!(click(&mut kbd, panel, cx, cy), VirtualKeyOutcome::Repaint);
+        assert_eq!(
+            click(&mut kbd, panel, alt_x, alt_y),
+            VirtualKeyOutcome::Repaint
+        );
+        let power = click(&mut kbd, panel, px, py).stroke().unwrap();
+        assert_eq!(power.modifiers(), Modifiers::new(false, true, true, false));
+        assert_eq!(power.text(), None);
+        assert_eq!(
+            click(&mut kbd, panel, px, py).stroke().unwrap().modifiers(),
+            Modifiers::NONE
+        );
     }
 
     #[test]
     fn de_qwertz_exposes_umlauts_escape_and_layout_independent_alt_question() {
-        let panel = VirtualKeyboard::panel_rect(1280, 800);
+        let panel = KeyboardDock::for_screen(1280, 800).panel();
         let mut kbd = VirtualKeyboard::new(VirtualKeyboardLayout::DeQwertz);
 
         let (ux, uy) = kbd
-            .key_center(panel, KeyCode::Char(KeyCap::new('ü', 'Ü')))
+            .key_center(
+                panel,
+                VirtualKeyQuery::Key(KeyCode::Char(KeyCap::new('ü', 'Ü'))),
+            )
             .unwrap();
         assert_eq!(
-            kbd.tap(panel, ux, uy),
-            VirtualKeyTap::Key {
-                stroke: KeyStroke::new(
-                    KeyCode::Char(KeyCap::new('ü', 'Ü')),
-                    Modifiers::NONE,
-                    Some('ü'),
-                ),
-                modifiers_changed: false,
-            }
+            click(&mut kbd, panel, ux, uy).stroke(),
+            Some(KeyStroke::new(
+                KeyCode::Char(KeyCap::new('ü', 'Ü')),
+                Modifiers::NONE,
+                Some('ü'),
+            ))
         );
 
-        let (alt_x, alt_y) = kbd.alt_center(panel).unwrap();
+        let (alt_x, alt_y) = kbd.key_center(panel, VirtualKeyQuery::Alt).unwrap();
         let (sz_x, sz_y) = kbd
-            .key_center(panel, KeyCode::Char(KeyCap::new('ß', '?')))
+            .key_center(
+                panel,
+                VirtualKeyQuery::Key(KeyCode::Char(KeyCap::new('ß', '?'))),
+            )
             .unwrap();
-        assert_eq!(kbd.tap(panel, alt_x, alt_y), VirtualKeyTap::ModifierToggled);
-        let VirtualKeyTap::Key { stroke, .. } = kbd.tap(panel, sz_x, sz_y) else {
-            panic!("expected Alt+? key stroke");
-        };
-        assert!(stroke.is_alt_symbol('?'));
-
-        let (esc_x, esc_y) = kbd.key_center(panel, KeyCode::Escape).unwrap();
         assert_eq!(
-            kbd.tap(panel, esc_x, esc_y),
-            VirtualKeyTap::Key {
-                stroke: KeyStroke::plain(KeyCode::Escape),
-                modifiers_changed: false,
-            }
+            click(&mut kbd, panel, alt_x, alt_y),
+            VirtualKeyOutcome::Repaint
+        );
+        assert!(click(&mut kbd, panel, sz_x, sz_y)
+            .stroke()
+            .unwrap()
+            .is_alt_symbol('?'));
+
+        let (esc_x, esc_y) = kbd
+            .key_center(panel, VirtualKeyQuery::Key(KeyCode::Escape))
+            .unwrap();
+        assert_eq!(
+            click(&mut kbd, panel, esc_x, esc_y).stroke(),
+            Some(KeyStroke::plain(KeyCode::Escape))
         );
     }
 
@@ -688,23 +1226,365 @@ mod tests {
     fn renders_distinct_deterministic_pixels_across_modifiers_and_layouts() {
         let mut fb1 = FakeFramebuffer::<{ 320 * 240 }>::new(320, 240).unwrap();
         let mut fb2 = FakeFramebuffer::<{ 320 * 240 }>::new(320, 240).unwrap();
-        let panel = VirtualKeyboard::panel_rect(320, 240);
+        let panel = KeyboardDock::for_screen(320, 240).panel();
         let light = DesktopTheme::for_mode(ThemeMode::Light);
 
         let mut kbd = VirtualKeyboard::new(VirtualKeyboardLayout::UsQwerty);
         kbd.draw_into(&mut fb1, panel, light);
         let base_sum = fb1.checksum();
 
-        // Toggling Shift changes rendered pixels (uppercase labels + highlighted SHIFT key).
-        let (sx, sy) = kbd.shift_center(panel).unwrap();
-        let _ = kbd.tap(panel, sx, sy);
+        let (sx, sy) = kbd.key_center(panel, VirtualKeyQuery::Shift).unwrap();
+        let _ = click(&mut kbd, panel, sx, sy);
         kbd.draw_into(&mut fb2, panel, light);
         assert_ne!(base_sum, fb2.checksum());
 
-        // Switching to DE-QWERTZ changes rendered pixels.
         let mut fb3 = FakeFramebuffer::<{ 320 * 240 }>::new(320, 240).unwrap();
         assert!(kbd.set_layout(VirtualKeyboardLayout::DeQwertz));
         kbd.draw_into(&mut fb3, panel, light);
         assert_ne!(fb2.checksum(), fb3.checksum());
+    }
+
+    #[test]
+    fn letter_columns_align_vertically_with_bottom_left_ctrl_and_home_row_spacer() {
+        let us_pairs = [
+            ('q', 'a'),
+            ('w', 's'),
+            ('e', 'd'),
+            ('r', 'f'),
+            ('t', 'g'),
+            ('y', 'h'),
+            ('u', 'j'),
+            ('i', 'k'),
+            ('o', 'l'),
+        ];
+        let de_pairs = [
+            ('q', 'a'),
+            ('w', 's'),
+            ('e', 'd'),
+            ('r', 'f'),
+            ('t', 'g'),
+            ('z', 'h'),
+            ('u', 'j'),
+            ('i', 'k'),
+            ('o', 'l'),
+        ];
+
+        for (w, h) in [(1024u32, 600u32), (1280, 800), (2160, 1440)] {
+            let panel = KeyboardDock::for_screen(w, h).panel();
+            for (layout, pairs) in [
+                (VirtualKeyboardLayout::UsQwerty, us_pairs),
+                (VirtualKeyboardLayout::DeQwertz, de_pairs),
+            ] {
+                let mut kbd = VirtualKeyboard::new(layout);
+                for (upper, lower) in pairs {
+                    let (ux, uy) = kbd
+                        .key_center(
+                            panel,
+                            VirtualKeyQuery::Key(KeyCode::Char(KeyCap::ascii_letter(upper))),
+                        )
+                        .unwrap();
+                    let (lx, ly) = kbd
+                        .key_center(
+                            panel,
+                            VirtualKeyQuery::Key(KeyCode::Char(KeyCap::ascii_letter(lower))),
+                        )
+                        .unwrap();
+                    assert_eq!(ux, lx);
+                    assert!(uy < ly);
+                }
+
+                // CTRL sits bottom-left next to ALT, below SHIFT; home row left indent is empty.
+                let (ctrl_x, ctrl_y) = kbd.key_center(panel, VirtualKeyQuery::Ctrl).unwrap();
+                let (alt_x, alt_y) = kbd.key_center(panel, VirtualKeyQuery::Alt).unwrap();
+                let (_, shift_y) = kbd.key_center(panel, VirtualKeyQuery::Shift).unwrap();
+                let (tab_x, _) = kbd
+                    .key_center(panel, VirtualKeyQuery::Key(KeyCode::Tab))
+                    .unwrap();
+                let (_, a_y) = kbd
+                    .key_center(
+                        panel,
+                        VirtualKeyQuery::Key(KeyCode::Char(KeyCap::ascii_letter('a'))),
+                    )
+                    .unwrap();
+                assert_eq!(ctrl_y, alt_y);
+                assert!(ctrl_x < alt_x);
+                assert!(shift_y < ctrl_y);
+                assert_eq!(click(&mut kbd, panel, tab_x, a_y), VirtualKeyOutcome::Idle);
+
+                let (up_x, up_y) = kbd
+                    .key_center(panel, VirtualKeyQuery::Key(KeyCode::ArrowUp))
+                    .unwrap();
+                let (dn_x, dn_y) = kbd
+                    .key_center(panel, VirtualKeyQuery::Key(KeyCode::ArrowDown))
+                    .unwrap();
+                assert_eq!(up_x, dn_x);
+                assert!(up_y < dn_y);
+            }
+        }
+    }
+
+    #[test]
+    fn inter_key_gaps_and_outer_padding_snap_to_nearest_key() {
+        let panel = KeyboardDock::for_screen(2160, 1440).panel();
+        let grid = KeyGrid::for_panel(panel).unwrap();
+        let mut kbd = VirtualKeyboard::new(VirtualKeyboardLayout::DeQwertz);
+
+        let mut q_rect = None;
+        let mut w_rect = None;
+        let mut a_rect = None;
+        grid.for_each(kbd.rows(), |placed| match placed.kind {
+            KeyKind::Char(cap) if cap == KeyCap::ascii_letter('q') => q_rect = Some(placed.rect),
+            KeyKind::Char(cap) if cap == KeyCap::ascii_letter('w') => w_rect = Some(placed.rect),
+            KeyKind::Char(cap) if cap == KeyCap::ascii_letter('a') => a_rect = Some(placed.rect),
+            _ => {}
+        });
+        let (q, w, a) = (q_rect.unwrap(), w_rect.unwrap(), a_rect.unwrap());
+
+        assert!(q.right() < w.x());
+        let gap_y = q.y() + q.height() / 2;
+        assert_eq!(
+            click(&mut kbd, panel, q.right(), gap_y)
+                .stroke()
+                .unwrap()
+                .text(),
+            Some('q')
+        );
+        assert_eq!(
+            click(&mut kbd, panel, w.x() - 1, gap_y)
+                .stroke()
+                .unwrap()
+                .text(),
+            Some('w')
+        );
+
+        assert!(q.bottom() < a.y());
+        let gap_x = q.x() + q.width() / 2;
+        assert_eq!(
+            click(&mut kbd, panel, gap_x, q.bottom())
+                .stroke()
+                .unwrap()
+                .text(),
+            Some('q')
+        );
+        assert_eq!(
+            click(&mut kbd, panel, gap_x, a.y() - 1)
+                .stroke()
+                .unwrap()
+                .text(),
+            Some('a')
+        );
+
+        assert_eq!(
+            click(&mut kbd, panel, panel.x(), panel.y()).stroke(),
+            Some(KeyStroke::plain(KeyCode::Escape))
+        );
+        assert_eq!(
+            click(&mut kbd, panel, panel.right() - 1, panel.bottom() - 1).stroke(),
+            Some(KeyStroke::plain(KeyCode::ArrowRight))
+        );
+    }
+
+    #[test]
+    fn press_emits_immediately_highlights_briefly_and_repeats_only_repeatable_keys() {
+        let light = DesktopTheme::for_mode(ThemeMode::Light);
+        let mut kbd = VirtualKeyboard::new(VirtualKeyboardLayout::DeQwertz);
+
+        // 1. Quick tap on 'a' emits immediately (no Tip Up), highlights, and clears after flash.
+        let small = KeyboardDock::for_screen(320, 240).panel();
+        let mut fb_idle = FakeFramebuffer::<{ 320 * 240 }>::new(320, 240).unwrap();
+        kbd.draw_into(&mut fb_idle, small, light);
+        let idle_sum = fb_idle.checksum();
+
+        let (ax, ay) = kbd
+            .key_center(
+                small,
+                VirtualKeyQuery::Key(KeyCode::Char(KeyCap::ascii_letter('a'))),
+            )
+            .unwrap();
+        assert_eq!(
+            kbd.handle(
+                small,
+                VirtualKeyInput::Press {
+                    x: ax,
+                    y: ay,
+                    now_ms: 1000
+                }
+            ),
+            VirtualKeyOutcome::EmitAndRepaint(KeyStroke::new(
+                KeyCode::Char(KeyCap::ascii_letter('a')),
+                Modifiers::NONE,
+                Some('a'),
+            ))
+        );
+
+        let mut fb_pressed = FakeFramebuffer::<{ 320 * 240 }>::new(320, 240).unwrap();
+        kbd.draw_into(&mut fb_pressed, small, light);
+        assert_ne!(idle_sum, fb_pressed.checksum());
+
+        // Letters do not repeat even when held past REPEAT_DELAY_MS.
+        assert_eq!(
+            kbd.handle(small, VirtualKeyInput::Tick { now_ms: 1500 }),
+            VirtualKeyOutcome::Idle
+        );
+        // Quick lift at +40ms preserves minimum flash until 1000 + PRESS_FLASH_MS.
+        assert_eq!(
+            kbd.handle(small, VirtualKeyInput::Release { now_ms: 1040 }),
+            VirtualKeyOutcome::Idle
+        );
+        assert_eq!(
+            kbd.handle(small, VirtualKeyInput::Tick { now_ms: 1100 }),
+            VirtualKeyOutcome::Idle
+        );
+        assert_eq!(
+            kbd.handle(small, VirtualKeyInput::Tick { now_ms: 1110 }),
+            VirtualKeyOutcome::Repaint
+        );
+
+        let mut fb_after = FakeFramebuffer::<{ 320 * 240 }>::new(320, 240).unwrap();
+        kbd.draw_into(&mut fb_after, small, light);
+        assert_eq!(idle_sum, fb_after.checksum());
+
+        // 2. Holding Backspace repeats after REPEAT_DELAY_MS every REPEAT_INTERVAL_MS until slide/release.
+        let panel = KeyboardDock::for_screen(1280, 800).panel();
+        let (bx, by) = kbd
+            .key_center(panel, VirtualKeyQuery::Key(KeyCode::Backspace))
+            .unwrap();
+        assert_eq!(
+            kbd.handle(
+                panel,
+                VirtualKeyInput::Press {
+                    x: bx,
+                    y: by,
+                    now_ms: 2000
+                }
+            ),
+            VirtualKeyOutcome::EmitAndRepaint(KeyStroke::plain(KeyCode::Backspace))
+        );
+        assert_eq!(
+            kbd.handle(panel, VirtualKeyInput::Tick { now_ms: 2390 }),
+            VirtualKeyOutcome::Idle
+        );
+        assert_eq!(
+            kbd.handle(panel, VirtualKeyInput::Tick { now_ms: 2400 }),
+            VirtualKeyOutcome::Emit(KeyStroke::plain(KeyCode::Backspace))
+        );
+        assert_eq!(
+            kbd.handle(panel, VirtualKeyInput::Tick { now_ms: 2460 }),
+            VirtualKeyOutcome::Idle
+        );
+        assert_eq!(
+            kbd.handle(panel, VirtualKeyInput::Tick { now_ms: 2470 }),
+            VirtualKeyOutcome::Emit(KeyStroke::plain(KeyCode::Backspace))
+        );
+        let (qx, qy) = kbd
+            .key_center(
+                panel,
+                VirtualKeyQuery::Key(KeyCode::Char(KeyCap::ascii_letter('q'))),
+            )
+            .unwrap();
+        assert_eq!(
+            kbd.handle(
+                panel,
+                VirtualKeyInput::Move {
+                    x: qx,
+                    y: qy,
+                    now_ms: 2500
+                }
+            ),
+            VirtualKeyOutcome::Repaint
+        );
+        assert_eq!(
+            kbd.handle(panel, VirtualKeyInput::Tick { now_ms: 3000 }),
+            VirtualKeyOutcome::Idle
+        );
+
+        // 3. Holding ArrowLeft repeats cleanly and stops on release.
+        let (lx, ly) = kbd
+            .key_center(panel, VirtualKeyQuery::Key(KeyCode::ArrowLeft))
+            .unwrap();
+        let _ = kbd.handle(
+            panel,
+            VirtualKeyInput::Press {
+                x: lx,
+                y: ly,
+                now_ms: 4000,
+            },
+        );
+        assert_eq!(
+            kbd.handle(panel, VirtualKeyInput::Tick { now_ms: 4400 }),
+            VirtualKeyOutcome::Emit(KeyStroke::plain(KeyCode::ArrowLeft))
+        );
+        assert_eq!(
+            kbd.handle(panel, VirtualKeyInput::Release { now_ms: 4450 }),
+            VirtualKeyOutcome::Repaint
+        );
+        assert_eq!(
+            kbd.handle(panel, VirtualKeyInput::Tick { now_ms: 4600 }),
+            VirtualKeyOutcome::Idle
+        );
+    }
+
+    #[test]
+    fn double_tap_shift_locks_uppercase_without_capslock_and_sym_exposes_special_chars() {
+        let panel = KeyboardDock::for_screen(1280, 800).panel();
+        let mut kbd = VirtualKeyboard::new(VirtualKeyboardLayout::DeQwertz);
+
+        let (sx, sy) = kbd.key_center(panel, VirtualKeyQuery::Shift).unwrap();
+        let (hx, hy) = kbd
+            .key_center(
+                panel,
+                VirtualKeyQuery::Key(KeyCode::Char(KeyCap::ascii_letter('h'))),
+            )
+            .unwrap();
+        let (ix, iy) = kbd
+            .key_center(
+                panel,
+                VirtualKeyQuery::Key(KeyCode::Char(KeyCap::ascii_letter('i'))),
+            )
+            .unwrap();
+
+        // Double-tap SHIFT locks uppercase across multiple letters; 3rd tap unlocks.
+        assert_eq!(click(&mut kbd, panel, sx, sy), VirtualKeyOutcome::Repaint);
+        assert_eq!(click(&mut kbd, panel, sx, sy), VirtualKeyOutcome::Repaint);
+        assert_eq!(
+            click(&mut kbd, panel, hx, hy).stroke().unwrap().text(),
+            Some('H')
+        );
+        assert_eq!(
+            click(&mut kbd, panel, ix, iy).stroke().unwrap().text(),
+            Some('I')
+        );
+        assert_eq!(click(&mut kbd, panel, sx, sy), VirtualKeyOutcome::Repaint);
+        assert_eq!(
+            click(&mut kbd, panel, hx, hy).stroke().unwrap().text(),
+            Some('h')
+        );
+
+        // SYM key exposes extended special characters without AltGr; tapping again restores letters.
+        let (sym_x, sym_y) = kbd.key_center(panel, VirtualKeyQuery::Symbols).unwrap();
+        assert_eq!(
+            click(&mut kbd, panel, sym_x, sym_y),
+            VirtualKeyOutcome::Repaint
+        );
+        for sym in ['@', '€', '<', '>', '[', ']', '{', '}', '\\', '|', '~'] {
+            let (tx, ty) = kbd
+                .key_center(
+                    panel,
+                    VirtualKeyQuery::Key(KeyCode::Char(KeyCap::uniform(sym))),
+                )
+                .unwrap();
+            assert_eq!(
+                click(&mut kbd, panel, tx, ty).stroke().unwrap().text(),
+                Some(sym)
+            );
+        }
+        assert_eq!(
+            click(&mut kbd, panel, sym_x, sym_y),
+            VirtualKeyOutcome::Repaint
+        );
+        assert_eq!(
+            click(&mut kbd, panel, hx, hy).stroke().unwrap().text(),
+            Some('h')
+        );
     }
 }

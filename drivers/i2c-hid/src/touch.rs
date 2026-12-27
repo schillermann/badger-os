@@ -40,6 +40,8 @@ pub enum TouchEvent {
     Tap { x: u32, y: u32 },
     /// Finger moved while held -> cursor tracking update at `(x, y)` without re-clicking.
     Move { x: u32, y: u32 },
+    /// Finger lifted (falling edge of `Tip Switch`).
+    Release,
 }
 
 impl TouchEvent {
@@ -48,7 +50,7 @@ impl TouchEvent {
     pub const fn into_click(self) -> Option<InputEvent> {
         match self {
             Self::Tap { x, y } => Some(InputEvent::PointerClick { x, y }),
-            Self::Move { .. } => None,
+            Self::Move { .. } | Self::Release => None,
         }
     }
 }
@@ -78,7 +80,7 @@ impl ContactTracker {
         let was_down = self.tip_down;
         self.tip_down = tip_down;
         if !tip_down {
-            return None;
+            return was_down.then_some(TouchEvent::Release);
         }
         let moved = x != self.last_x || y != self.last_y;
         self.last_x = x;
@@ -329,10 +331,12 @@ mod tests {
         tap_frame[4..6].copy_from_slice(&750u16.to_le_bytes());
         tap_frame[6..8].copy_from_slice(&500u16.to_le_bytes());
         bus.push_reply(&tap_frame);
-        // 6. Released -> None
+        // 6. Released -> Release (falling edge)
         tap_frame[3] = 0x00;
         bus.push_reply(&tap_frame);
-        // 7. New tap -> Tap again
+        // 7. Repeated idle release frame -> None
+        bus.push_reply(&tap_frame);
+        // 8. New tap -> Tap again
         tap_frame[3] = 0x01;
         bus.push_reply(&tap_frame);
 
@@ -350,6 +354,7 @@ mod tests {
         assert_eq!(touch.poll(), Some(TouchEvent::Tap { x: 1079, y: 359 }));
         assert_eq!(touch.poll(), None);
         assert_eq!(touch.poll(), Some(TouchEvent::Move { x: 1619, y: 719 }));
+        assert_eq!(touch.poll(), Some(TouchEvent::Release));
         assert_eq!(touch.poll(), None);
         assert_eq!(touch.poll(), Some(TouchEvent::Tap { x: 1619, y: 719 }));
     }

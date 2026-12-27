@@ -1217,7 +1217,8 @@ impl<G: GlyphMap> GlyphMap for PunctuationGlyphs<G> {
 }
 
 /// [`GlyphMap`] decorator adding distinct uppercase/lowercase German umlauts (`Ä`/`ä`, `Ö`/`ö`,
-/// `Ü`/`ü`, `ß`) and typographic punctuation (`·`, `•`, `–`, `—`) atop `origin`.
+/// `Ü`/`ü`, `ß`), typographic punctuation (`·`, `•`, `–`, `—`), and symmetric directional chevrons
+/// (`∧`, `∨`, `‹`, `›`) atop `origin`.
 #[derive(Clone, Copy, Debug)]
 pub struct LatinExtrasGlyphs<G> {
     origin: G,
@@ -1247,6 +1248,10 @@ impl<G: GlyphMap> GlyphMap for LatinExtrasGlyphs<G> {
             'ß' => [0x0E, 0x11, 0x12, 0x1C, 0x12, 0x11, 0x1E, 0x00, 0x00],
             '·' | '•' => [0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00],
             '–' | '—' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00, 0x00, 0x00],
+            '∧' => [0x00, 0x00, 0x04, 0x0A, 0x11, 0x00, 0x00, 0x00, 0x00],
+            '∨' => [0x00, 0x00, 0x11, 0x0A, 0x04, 0x00, 0x00, 0x00, 0x00],
+            '‹' => [0x00, 0x02, 0x04, 0x08, 0x04, 0x02, 0x00, 0x00, 0x00],
+            '›' => [0x00, 0x08, 0x04, 0x02, 0x04, 0x08, 0x00, 0x00, 0x00],
             _ => return self.origin.glyph(ch),
         };
         Some(BitmapGlyph::from_5x9(rows))
@@ -1593,5 +1598,23 @@ mod tests {
         assert_ne!(latin1.glyph('é'), latin1.glyph('e'));
         // Delegates unknown ASCII to origin cleanly.
         assert_eq!(latin1.glyph('a'), base.glyph('a'));
+    }
+
+    #[test]
+    fn directional_chevron_glyphs_are_exact_90_degree_rotations() {
+        let extras = LatinExtrasGlyphs::new(AbsentGlyphs);
+        let up = extras.glyph('∧').expect("up chevron glyph");
+        let down = extras.glyph('∨').expect("down chevron glyph");
+        let left = extras.glyph('‹').expect("left chevron glyph");
+        let right = extras.glyph('›').expect("right chevron glyph");
+
+        // All four chevrons occupy the centered 5×5 box (cols 0..5, rows 1..6) as exact rotations.
+        for r in 0..5u32 {
+            for c in 0..5u32 {
+                assert_eq!(up.is_lit(c, 1 + r), down.is_lit(c, 5 - r));
+                assert_eq!(left.is_lit(c, 1 + r), right.is_lit(4 - c, 1 + r));
+                assert_eq!(up.is_lit(c, 1 + r), right.is_lit(4 - r, 1 + c));
+            }
+        }
     }
 }

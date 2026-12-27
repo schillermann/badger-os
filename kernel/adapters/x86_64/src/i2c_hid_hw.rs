@@ -5,7 +5,6 @@
 //! ECAM `8086:9c61`/`9c62` fallback) and `PNP0C50`/`NTRG0001` touchscreen targets behind named
 //! envelopes [`X86DesignWareI2c`] and [`X86I2cTouchInput`] (generic depth `<= 2`).
 
-use badger_compositor::InputEvent;
 use badger_i2c_hid::{
     DesignWareI2c, I2cAddress, I2cBus, I2cFault, I2cHidTouch, TouchEvent, DESIGNWARE_MMIO_SPAN,
 };
@@ -52,7 +51,7 @@ impl I2cBus for X86DesignWareI2c {
 }
 
 /// Named envelope hiding the bare-metal DesignWare I²C + HID-over-I²C touchscreen stack (`R15`)
-/// behind the 3-method [`ConsoleInput`] contract (zero dead `sync_layout` method).
+/// behind the 4-method [`ConsoleInput`] contract (zero dead `sync_layout` method).
 pub(crate) struct X86I2cTouchInput {
     touch: I2cHidTouch<X86DesignWareI2c>,
     cursor: (u32, u32),
@@ -79,12 +78,13 @@ impl ConsoleInput for X86I2cTouchInput {
         match self.touch.poll()? {
             TouchEvent::Tap { x, y } => {
                 self.cursor = (x, y);
-                Some(ConsoleInputEvent::Input(InputEvent::PointerClick { x, y }))
+                Some(ConsoleInputEvent::TouchDown { x, y })
             }
             TouchEvent::Move { x, y } => {
                 self.cursor = (x, y);
-                Some(ConsoleInputEvent::PointerMoved { x, y })
+                Some(ConsoleInputEvent::TouchMoved { x, y })
             }
+            TouchEvent::Release => Some(ConsoleInputEvent::TouchUp),
         }
     }
 

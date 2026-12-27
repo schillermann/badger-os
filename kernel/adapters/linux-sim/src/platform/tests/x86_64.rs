@@ -2262,9 +2262,9 @@ fn x86_64_surface_pro_3_docked_virtual_keyboard_types_and_toggles_text_editor_mo
     use core::cell::RefCell;
 
     use badger_compositor::{
-        AppHost, Framebuffer, InputEvent, KeyCap, KeyCode, Rect, SearchVisibility,
-        SliceFramebuffer, StatusTelemetry, ViewportFramebuffer, VirtualKeyTap, VirtualKeyboard,
-        VirtualKeyboardLayout,
+        AppHost, Framebuffer, InputEvent, KeyCap, KeyCode, KeyboardDock, Rect, SearchVisibility,
+        SliceFramebuffer, StatusTelemetry, ViewportFramebuffer, VirtualKeyInput, VirtualKeyOutcome,
+        VirtualKeyQuery, VirtualKeyboard, VirtualKeyboardLayout,
     };
     use badger_core::FakeMachinePower;
     use badger_desktop::{
@@ -2278,8 +2278,9 @@ fn x86_64_surface_pro_3_docked_virtual_keyboard_types_and_toggles_text_editor_mo
 
     const W: u32 = 1024;
     const H: u32 = 768;
-    let view_h = VirtualKeyboard::viewport_height(H);
-    let panel = VirtualKeyboard::panel_rect(W, H);
+    let dock = KeyboardDock::for_screen(W, H);
+    let view_h = dock.viewport_height();
+    let panel = dock.panel();
     let screen = ScreenSize::new(W, view_h);
 
     let mut disk = FakeRamDisk::<128>::new();
@@ -2322,31 +2323,54 @@ fn x86_64_surface_pro_3_docked_virtual_keyboard_types_and_toggles_text_editor_mo
     assert_ne!(fb.get_pixel(panel.x() + 24, panel.y() + 24).raw(), 0);
 
     // 2. Type "Hi" via sticky SHIFT + 'h', then 'i' into the focused text editor (Write mode).
-    let (sx, sy) = kbd.shift_center(panel).unwrap();
-    assert_eq!(kbd.tap(panel, sx, sy), VirtualKeyTap::ModifierToggled);
+    let (sx, sy) = kbd.key_center(panel, VirtualKeyQuery::Shift).unwrap();
+    assert_eq!(
+        kbd.handle(
+            panel,
+            VirtualKeyInput::Click {
+                x: sx,
+                y: sy,
+                now_ms: 0
+            }
+        ),
+        VirtualKeyOutcome::Repaint
+    );
 
     let (hx, hy) = kbd
-        .key_center(panel, KeyCode::Char(KeyCap::ascii_letter('h')))
+        .key_center(
+            panel,
+            VirtualKeyQuery::Key(KeyCode::Char(KeyCap::ascii_letter('h'))),
+        )
         .unwrap();
-    let VirtualKeyTap::Key {
-        stroke: h_stroke,
-        modifiers_changed,
-    } = kbd.tap(panel, hx, hy)
-    else {
-        panic!("expected 'H' key stroke");
-    };
-    assert!(modifiers_changed);
+    let h_outcome = kbd.handle(
+        panel,
+        VirtualKeyInput::Click {
+            x: hx,
+            y: hy,
+            now_ms: 10,
+        },
+    );
+    assert!(h_outcome.needs_repaint());
+    let h_stroke = h_outcome.stroke().expect("expected 'H' key stroke");
     assert!(gated.apply(InputEvent::Key(h_stroke), screen));
 
     let (ix, iy) = kbd
-        .key_center(panel, KeyCode::Char(KeyCap::ascii_letter('i')))
+        .key_center(
+            panel,
+            VirtualKeyQuery::Key(KeyCode::Char(KeyCap::ascii_letter('i'))),
+        )
         .unwrap();
-    let VirtualKeyTap::Key {
-        stroke: i_stroke, ..
-    } = kbd.tap(panel, ix, iy)
-    else {
-        panic!("expected 'i' key stroke");
-    };
+    let i_stroke = kbd
+        .handle(
+            panel,
+            VirtualKeyInput::Click {
+                x: ix,
+                y: iy,
+                now_ms: 20,
+            },
+        )
+        .stroke()
+        .expect("expected 'i' key stroke");
     assert!(gated.apply(InputEvent::Key(i_stroke), screen));
 
     let focused_id = gated
@@ -2366,13 +2390,20 @@ fn x86_64_surface_pro_3_docked_virtual_keyboard_types_and_toggles_text_editor_mo
     );
 
     // 3. Tap ESC on the virtual keyboard -> switches badger-text to Navigate mode.
-    let (ex, ey) = kbd.key_center(panel, KeyCode::Escape).unwrap();
-    let VirtualKeyTap::Key {
-        stroke: esc_stroke, ..
-    } = kbd.tap(panel, ex, ey)
-    else {
-        panic!("expected Escape key stroke");
-    };
+    let (ex, ey) = kbd
+        .key_center(panel, VirtualKeyQuery::Key(KeyCode::Escape))
+        .unwrap();
+    let esc_stroke = kbd
+        .handle(
+            panel,
+            VirtualKeyInput::Click {
+                x: ex,
+                y: ey,
+                now_ms: 30,
+            },
+        )
+        .stroke()
+        .expect("expected Escape key stroke");
     assert!(gated.apply(InputEvent::Key(esc_stroke), screen));
     assert_eq!(
         gated
@@ -2384,17 +2415,35 @@ fn x86_64_surface_pro_3_docked_virtual_keyboard_types_and_toggles_text_editor_mo
     );
 
     // 4. Tap sticky ALT + SPACE on the virtual keyboard -> opens Intent Search.
-    let (ax, ay) = kbd.alt_center(panel).unwrap();
-    assert_eq!(kbd.tap(panel, ax, ay), VirtualKeyTap::ModifierToggled);
+    let (ax, ay) = kbd.key_center(panel, VirtualKeyQuery::Alt).unwrap();
+    assert_eq!(
+        kbd.handle(
+            panel,
+            VirtualKeyInput::Click {
+                x: ax,
+                y: ay,
+                now_ms: 40
+            }
+        ),
+        VirtualKeyOutcome::Repaint
+    );
     let (sp_x, sp_y) = kbd
-        .key_center(panel, KeyCode::Char(KeyCap::uniform(' ')))
+        .key_center(
+            panel,
+            VirtualKeyQuery::Key(KeyCode::Char(KeyCap::uniform(' '))),
+        )
         .unwrap();
-    let VirtualKeyTap::Key {
-        stroke: alt_space, ..
-    } = kbd.tap(panel, sp_x, sp_y)
-    else {
-        panic!("expected Alt+Space key stroke");
-    };
+    let alt_space = kbd
+        .handle(
+            panel,
+            VirtualKeyInput::Click {
+                x: sp_x,
+                y: sp_y,
+                now_ms: 50,
+            },
+        )
+        .stroke()
+        .expect("expected Alt+Space key stroke");
     assert!(gated.apply(InputEvent::Key(alt_space), screen));
     assert_eq!(
         gated
@@ -2410,8 +2459,9 @@ fn x86_64_surface_pro_3_2160x1440_double_buffered_selective_regions_avoid_full_r
     use core::cell::RefCell;
 
     use badger_compositor::{
-        InputEvent, KeyCap, KeyCode, Rect, StatusTelemetry, ViewportFramebuffer, VirtualKeyTap,
-        VirtualKeyboard, VirtualKeyboardLayout,
+        InputEvent, KeyCap, KeyCode, KeyboardDock, StatusTelemetry, ViewportFramebuffer,
+        VirtualKeyInput, VirtualKeyOutcome, VirtualKeyQuery, VirtualKeyboard,
+        VirtualKeyboardLayout,
     };
     use badger_core::FakeMachinePower;
     use badger_desktop::{
@@ -2427,9 +2477,10 @@ fn x86_64_surface_pro_3_2160x1440_double_buffered_selective_regions_avoid_full_r
     const W: u32 = 2160;
     const H: u32 = 1440;
     const PIXELS: usize = (W as usize) * (H as usize);
-    let view_h = VirtualKeyboard::viewport_height(H);
-    let viewport_rect = Rect::new(0, 0, W, view_h);
-    let panel = VirtualKeyboard::panel_rect(W, H);
+    let dock = KeyboardDock::for_screen(W, H);
+    let view_h = dock.viewport_height();
+    let viewport_rect = dock.viewport();
+    let panel = dock.panel();
     let screen = ScreenSize::new(W, view_h);
 
     let mut disk = FakeRamDisk::<128>::new();
@@ -2482,15 +2533,22 @@ fn x86_64_surface_pro_3_2160x1440_double_buffered_selective_regions_avoid_full_r
 
     // 2. Typing a regular letter repaints & flushes ONLY inside the upper desktop viewport.
     let (ax, ay) = kbd
-        .key_center(panel, KeyCode::Char(KeyCap::ascii_letter('a')))
+        .key_center(
+            panel,
+            VirtualKeyQuery::Key(KeyCode::Char(KeyCap::ascii_letter('a'))),
+        )
         .unwrap();
-    let VirtualKeyTap::Key {
-        stroke,
-        modifiers_changed: false,
-    } = kbd.tap(panel, ax, ay)
-    else {
-        panic!("expected unmodified 'a' tap");
-    };
+    let stroke = kbd
+        .handle(
+            panel,
+            VirtualKeyInput::Click {
+                x: ax,
+                y: ay,
+                now_ms: 0,
+            },
+        )
+        .stroke()
+        .expect("expected unmodified 'a' tap");
     assert!(gated.apply(InputEvent::Key(stroke), screen));
     {
         let mut viewport = ViewportFramebuffer::new(&mut db, viewport_rect);
@@ -2505,8 +2563,18 @@ fn x86_64_surface_pro_3_2160x1440_double_buffered_selective_regions_avoid_full_r
     assert!(typing_report.pixels_flushed() < (PIXELS as u64) / 20);
 
     // 3. Tapping sticky SHIFT repaints & flushes ONLY inside the bottom virtual keyboard panel.
-    let (sx, sy) = kbd.shift_center(panel).unwrap();
-    assert_eq!(kbd.tap(panel, sx, sy), VirtualKeyTap::ModifierToggled);
+    let (sx, sy) = kbd.key_center(panel, VirtualKeyQuery::Shift).unwrap();
+    assert_eq!(
+        kbd.handle(
+            panel,
+            VirtualKeyInput::Click {
+                x: sx,
+                y: sy,
+                now_ms: 10
+            }
+        ),
+        VirtualKeyOutcome::Repaint
+    );
     kbd.draw_into(&mut db, panel, gated.active_visual().resolved_theme());
     let shift_report = db.present_region(panel);
     let shift_dirty = shift_report.dirty().expect("shift highlight dirty rect");

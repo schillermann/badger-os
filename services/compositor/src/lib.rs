@@ -47,7 +47,10 @@ pub use font::{
     Latin1GlyphMap, LatinExtrasGlyphs, LowercaseAsciiGlyphs, ProgressDots, PunctuationGlyphs,
     RoundedBox, RoundedOutline, ScaledFont, SystemFont, TextRun, UppercaseAsciiGlyphs,
 };
-pub use keyboard::{VirtualKeyTap, VirtualKeyboard, VirtualKeyboardLayout};
+pub use keyboard::{
+    KeyboardDock, VirtualKeyInput, VirtualKeyOutcome, VirtualKeyQuery, VirtualKeyboard,
+    VirtualKeyboardLayout,
+};
 pub use layer::{
     CardBody, CommandBarLayer, DesktopCompositor, ErrorModalLayer, FirstBootCompositor,
     GateCanvasLayer, GateCardLayer, GateLayer, GatePowerLayer, GateRenderReport,

@@ -5,8 +5,8 @@ use core::arch::asm;
 use core::sync::atomic::{compiler_fence, Ordering};
 
 use badger_compositor::{
-    Color, Framebuffer, InputEvent, Rect, ViewportFramebuffer, VirtualKeyTap, VirtualKeyboard,
-    VirtualKeyboardLayout, VisualPreferences,
+    Color, Framebuffer, InputEvent, KeyStroke, KeyboardDock, Rect, ViewportFramebuffer,
+    VirtualKeyInput, VirtualKeyboard, VirtualKeyboardLayout, VisualPreferences,
 };
 use badger_desktop::{KeyboardLayout, ScreenSize};
 use badger_ps2::{
@@ -299,13 +299,19 @@ impl CursorOverlay {
     }
 }
 
-/// Hardware-agnostic semantic console input event produced by PS/2 or USB xHCI-HID devices.
+/// Hardware-agnostic semantic console input event produced by PS/2, USB xHCI-HID, or I²C-HID devices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ConsoleInputEvent {
-    /// Semantic keyboard stroke or primary pointer click.
+    /// Semantic keyboard stroke or primary mouse/touchpad pointer click.
     Input(InputEvent),
-    /// Pointer cursor moved to `(x, y)` without emitting a click.
+    /// Mouse/touchpad cursor moved to `(x, y)` without emitting a click.
     PointerMoved { x: u32, y: u32 },
+    /// Touchscreen finger touched down at `(x, y)` (immediate press — no `Tip Up` delay).
+    TouchDown { x: u32, y: u32 },
+    /// Held touchscreen finger moved to `(x, y)`.
+    TouchMoved { x: u32, y: u32 },
+    /// Touchscreen finger lifted from the display.
+    TouchUp,
 }
 
 /// Narrow 4-method dyn-compatible pointer & event input contract decoupling [`HardwareConsole`]
@@ -510,6 +516,9 @@ impl KeyboardConsoleInput for CombinedConsoleInput<'_> {
     }
 }
 
+/// Milliseconds elapsed per APIC timer tick (`100 Hz`).
+const MS_PER_TIMER_TICK: u64 = 10;
+
 /// Typed paint synchronization state of [`DockedKeyboard`] (no naked `bool` flag).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum KeyboardPaintState {
@@ -555,19 +564,12 @@ impl DockedKeyboard {
         matches!(self.paint_state, KeyboardPaintState::Dirty)
     }
 
-    fn tap(&mut self, panel: Rect, x: u32, y: u32) -> VirtualKeyTap {
-        let tap = self.keyboard.tap(panel, x, y);
-        if matches!(
-            tap,
-            VirtualKeyTap::ModifierToggled
-                | VirtualKeyTap::Key {
-                    modifiers_changed: true,
-                    ..
-                }
-        ) {
+    fn handle(&mut self, panel: Rect, input: VirtualKeyInput) -> Option<KeyStroke> {
+        let outcome = self.keyboard.handle(panel, input);
+        if outcome.needs_repaint() {
             self.paint_state = KeyboardPaintState::Dirty;
         }
-        tap
+        outcome.stroke()
     }
 
     fn draw_into(&mut self, mut fb: &mut dyn Framebuffer, panel: Rect) {
@@ -602,10 +604,15 @@ impl<'s> HardwareConsole<'s> {
         }
     }
 
+    fn dock(&self) -> KeyboardDock {
+        let (w, h) = self.surface.dimensions();
+        KeyboardDock::for_screen(w, h)
+    }
+
     pub(crate) fn screen(&self) -> ScreenSize {
         let (w, h) = self.surface.dimensions();
         let view_h = if self.keyboard.is_some() {
-            VirtualKeyboard::viewport_height(h)
+            self.dock().viewport_height()
         } else {
             h
         };
@@ -618,8 +625,7 @@ impl<'s> HardwareConsole<'s> {
     }
 
     fn keyboard_panel_rect(&self) -> Rect {
-        let (w, h) = self.surface.dimensions();
-        VirtualKeyboard::panel_rect(w, h)
+        self.dock().panel()
     }
 
     fn cursor_needs_refresh(&self) -> bool {
@@ -642,26 +648,64 @@ impl<'s> HardwareConsole<'s> {
     }
 
     /// Drains the next semantic [`InputEvent`], absorbing pointer movement updates (handled
-    /// automatically by [`Self::apply_demand`]) and translating docked virtual-keyboard taps.
+    /// automatically by [`Self::apply_demand`]), translating docked virtual-keyboard touches, and
+    /// advancing press-highlight / hold-to-repeat timers.
     pub(crate) fn next_event(&mut self) -> Option<InputEvent> {
+        let now_ms = trap::timer_ticks().saturating_mul(MS_PER_TIMER_TICK);
+        let panel = self.keyboard_panel_rect();
         loop {
-            match self.input.next_event()? {
-                ConsoleInputEvent::PointerMoved { .. } => {}
-                ConsoleInputEvent::Input(InputEvent::PointerClick { x, y }) => {
-                    let panel = self.keyboard_panel_rect();
+            match self.input.next_event() {
+                Some(ConsoleInputEvent::PointerMoved { .. }) => {}
+                Some(ConsoleInputEvent::TouchMoved { x, y }) => {
                     if let Some(kbd) = self.keyboard.as_mut() {
-                        if panel.contains(x, y) {
-                            if let VirtualKeyTap::Key { stroke, .. } = kbd.tap(panel, x, y) {
-                                return Some(InputEvent::Key(stroke));
-                            }
-                            continue;
+                        let _ = kbd.handle(panel, VirtualKeyInput::Move { x, y, now_ms });
+                    }
+                }
+                Some(ConsoleInputEvent::TouchUp) => {
+                    if let Some(kbd) = self.keyboard.as_mut() {
+                        let _ = kbd.handle(panel, VirtualKeyInput::Release { now_ms });
+                    }
+                }
+                Some(ConsoleInputEvent::TouchDown { x, y }) => {
+                    if let Some(ev) =
+                        self.route_pointer(panel, x, y, VirtualKeyInput::Press { x, y, now_ms })
+                    {
+                        return Some(ev);
+                    }
+                }
+                Some(ConsoleInputEvent::Input(InputEvent::PointerClick { x, y })) => {
+                    if let Some(ev) =
+                        self.route_pointer(panel, x, y, VirtualKeyInput::Click { x, y, now_ms })
+                    {
+                        return Some(ev);
+                    }
+                }
+                Some(ConsoleInputEvent::Input(input)) => return Some(input),
+                None => {
+                    if let Some(kbd) = self.keyboard.as_mut() {
+                        if let Some(stroke) = kbd.handle(panel, VirtualKeyInput::Tick { now_ms }) {
+                            return Some(InputEvent::Key(stroke));
                         }
                     }
-                    return Some(InputEvent::PointerClick { x, y });
+                    return None;
                 }
-                ConsoleInputEvent::Input(input) => return Some(input),
             }
         }
+    }
+
+    fn route_pointer(
+        &mut self,
+        panel: Rect,
+        x: u32,
+        y: u32,
+        kbd_input: VirtualKeyInput,
+    ) -> Option<InputEvent> {
+        if let Some(kbd) = self.keyboard.as_mut() {
+            if panel.contains(x, y) {
+                return kbd.handle(panel, kbd_input).map(InputEvent::Key);
+            }
+        }
+        Some(InputEvent::PointerClick { x, y })
     }
 
     pub(crate) fn present_full<F: FnOnce(&mut dyn Framebuffer)>(&mut self, paint: F) {
