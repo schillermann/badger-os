@@ -294,6 +294,21 @@ mod tests {
         let hash_dark = PixelChecksum::new(&buf).value();
         assert_ne!(hash_light, hash_dark);
 
+        let c64 = DesktopScene::new(
+            &ws,
+            IntentOverlay::new(proposals, "budget", SearchVisibility::Open, 0),
+            Chrome::basic(NavFocus::Typing, telemetry),
+            DesktopTheme::for_mode(ThemeMode::Commodore64),
+            None,
+        );
+        {
+            let mut fb = SliceFramebuffer::new(&mut buf, 640, 360).unwrap();
+            let _ = compositor.render(&c64, &mut fb);
+        }
+        let hash_c64 = PixelChecksum::new(&buf).value();
+        assert_ne!(hash_c64, hash_light);
+        assert_ne!(hash_c64, hash_dark);
+
         ws.set_rail_mode(RailMode::Hidden);
         let hidden = DesktopScene::new(
             &ws,

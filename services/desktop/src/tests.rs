@@ -763,7 +763,32 @@ fn settings_record_and_decorator_stack_preserve_display_scale_and_suppress_redun
         SettingsStore, SettingsStoreFault, SharedSettings, SETTINGS_WIRE_BYTES,
     };
 
-    // 1. SettingsRecord round-trips every persistable preference cleanly.
+    // 1. SettingsRecord round-trips every persistable preference cleanly across all themes.
+    for theme in [
+        ThemeMode::Light,
+        ThemeMode::Dark,
+        ThemeMode::HighContrast,
+        ThemeMode::Commodore64,
+    ] {
+        let candidate = SettingsState::from_parts(
+            VisualPreferences::with_display_scale(
+                VisualPreferences::new(theme, TextScale::ExtraLarge),
+                DisplayScale::new(2),
+            ),
+            LanguageTag::DE,
+            KeyboardLayout::DeQwertz,
+            SettingsItem::Language,
+        );
+        let rec = SettingsRecord::of(candidate);
+        assert_eq!(rec.as_bytes().len(), SETTINGS_WIRE_BYTES);
+        let parsed = SettingsRecord::parse(rec.as_bytes()).expect("valid record");
+        assert!(parsed.to_settings().persisted_eq(candidate));
+        // Hardware DisplayScale is never baked into the persisted record.
+        assert_eq!(
+            parsed.to_settings().visual().display_scale(),
+            DisplayScale::native()
+        );
+    }
     let custom = SettingsState::from_parts(
         VisualPreferences::with_display_scale(
             VisualPreferences::new(ThemeMode::HighContrast, TextScale::ExtraLarge),
@@ -774,14 +799,6 @@ fn settings_record_and_decorator_stack_preserve_display_scale_and_suppress_redun
         SettingsItem::Language,
     );
     let record = SettingsRecord::of(custom);
-    assert_eq!(record.as_bytes().len(), SETTINGS_WIRE_BYTES);
-    let parsed = SettingsRecord::parse(record.as_bytes()).expect("valid record");
-    assert!(parsed.to_settings().persisted_eq(custom));
-    // Hardware DisplayScale is never baked into the persisted record.
-    assert_eq!(
-        parsed.to_settings().visual().display_scale(),
-        DisplayScale::native()
-    );
 
     // 2. Boundary validation strictly rejects corrupt magic, version, length, and discriminants.
     assert_eq!(
@@ -801,7 +818,7 @@ fn settings_record_and_decorator_stack_preserve_display_scale_and_suppress_redun
         Err(SettingsStoreFault::CorruptRecord)
     );
     let mut bad_theme = *record.as_bytes();
-    bad_theme[10] = 7;
+    bad_theme[10] = 4;
     assert_eq!(
         SettingsRecord::parse(&bad_theme),
         Err(SettingsStoreFault::CorruptRecord)

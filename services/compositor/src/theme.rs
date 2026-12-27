@@ -1,5 +1,5 @@
-//! Calm Light, Calm Dark, and High Contrast [`DesktopTheme`] palettes plus semantic [`TextScale`]
-//! & [`VisualPreferences`] for hardware-blind, native-resolution accessibility.
+//! Calm Light, Calm Dark, High Contrast, and Commodore 64 [`DesktopTheme`] palettes plus semantic
+//! [`TextScale`] & [`VisualPreferences`] for hardware-blind, native-resolution accessibility.
 
 use crate::font::SystemFont;
 use crate::surface::{Color, DisplayScale};
@@ -14,16 +14,20 @@ pub enum ThemeMode {
     /// High-contrast WCAG AAA palette (pure black surface, pure white ink, bright yellow focus)
     /// for low-vision accessibility.
     HighContrast,
+    /// Retro Commodore 64 (VIC-II) palette with classic light-blue border canvas, deep blue screen
+    /// surfaces, light-blue text, and cyan focus accents.
+    Commodore64,
 }
 
 impl ThemeMode {
-    /// Cycles through the available themes (`Light -> Dark -> HighContrast -> Light`).
+    /// Cycles through the available themes (`Light -> Dark -> HighContrast -> Commodore64 -> Light`).
     #[must_use]
     pub const fn next(self) -> Self {
         match self {
             Self::Light => Self::Dark,
             Self::Dark => Self::HighContrast,
-            Self::HighContrast => Self::Light,
+            Self::HighContrast => Self::Commodore64,
+            Self::Commodore64 => Self::Light,
         }
     }
 
@@ -34,6 +38,7 @@ impl ThemeMode {
             Self::Light => "CALM LIGHT",
             Self::Dark => "CALM DARK",
             Self::HighContrast => "HIGH CONTRAST",
+            Self::Commodore64 => "COMMODORE 64",
         }
     }
 }
@@ -482,6 +487,7 @@ impl DesktopTheme {
             ThemeMode::Light => Self::calm_light(),
             ThemeMode::Dark => Self::calm_dark(),
             ThemeMode::HighContrast => Self::high_contrast(),
+            ThemeMode::Commodore64 => Self::commodore_64(),
         }
     }
 
@@ -640,6 +646,48 @@ impl DesktopTheme {
             display_scale: DisplayScale::native(),
         }
     }
+
+    /// Retro Commodore 64 (VIC-II) theme: iconic light-blue outer screen border (`#6C5EB5` /
+    /// `#7869C4`), deep C64 blue screen surfaces (`#352879`), crisp light-blue primary text, cyan
+    /// focus rings, and authentic VIC-II light-green / yellow / light-red status accents.
+    #[must_use]
+    pub const fn commodore_64() -> Self {
+        const BORDER_BLUE: Color = Color::rgb(0x6c, 0x5e, 0xb5);
+        const CHROME_BG: Color = Color::rgb(0x2a, 0x1f, 0x63);
+        const FRAME_BORDER: Color = Color::rgb(0x88, 0x7e, 0xcb);
+
+        Self {
+            canvas_start: BORDER_BLUE,
+            canvas_mid: Color::rgb(0x78, 0x69, 0xc4),
+            canvas_end: BORDER_BLUE,
+            text: Color::rgb(0xb0, 0xa8, 0xff),
+            text_soft: Color::rgb(0x9a, 0x92, 0xe0),
+            text_muted: Color::rgb(0x82, 0x79, 0xcc),
+            accent: Color::rgb(0x78, 0xdc, 0xe0),
+            accent_soft: Color::rgb(0x28, 0x42, 0x7d),
+            pill_bg: Color::rgb(0x2e, 0x22, 0x6b),
+            pill_border: FRAME_BORDER,
+            rail_bg: CHROME_BG,
+            rail_border: FRAME_BORDER,
+            card_bg: Color::rgb(0x35, 0x28, 0x79),
+            card_chrome_bg: CHROME_BG,
+            card_subtle_bg: Color::rgb(0x40, 0x31, 0x8d),
+            card_border: FRAME_BORDER,
+            border_soft: Color::rgb(0x5b, 0x4e, 0xa8),
+            ok: Color::rgb(0x9a, 0xd2, 0x84),
+            ok_bg: Color::rgb(0x24, 0x42, 0x46),
+            ok_border: Color::rgb(0x58, 0x8d, 0x43),
+            warn: Color::rgb(0xee, 0xee, 0x77),
+            warn_bg: Color::rgb(0x47, 0x3b, 0x30),
+            warn_border: Color::rgb(0xb8, 0xc7, 0x6f),
+            err: Color::rgb(0xe8, 0x78, 0x6e),
+            err_bg: Color::rgb(0x52, 0x26, 0x3a),
+            err_border: Color::rgb(0x9f, 0x4e, 0x44),
+            dot_empty: Color::rgb(0x58, 0x4c, 0xa3),
+            text_scale: TextScale::Standard,
+            display_scale: DisplayScale::native(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -651,7 +699,9 @@ mod tests {
     fn theme_mode_and_text_scale_cycle_deterministically() {
         assert_eq!(ThemeMode::Light.next(), ThemeMode::Dark);
         assert_eq!(ThemeMode::Dark.next(), ThemeMode::HighContrast);
-        assert_eq!(ThemeMode::HighContrast.next(), ThemeMode::Light);
+        assert_eq!(ThemeMode::HighContrast.next(), ThemeMode::Commodore64);
+        assert_eq!(ThemeMode::Commodore64.next(), ThemeMode::Light);
+        assert_eq!(ThemeMode::Commodore64.label(), "COMMODORE 64");
 
         assert_eq!(TextScale::Standard.next(), TextScale::Large);
         assert_eq!(TextScale::Large.next(), TextScale::ExtraLarge);
@@ -700,5 +750,18 @@ mod tests {
         assert_eq!(theme.text, Color::rgb(0xff, 0xff, 0xff));
         assert_eq!(theme.accent, Color::rgb(0xff, 0xee, 0x00));
         assert_eq!(theme.text_scale, TextScale::Large);
+    }
+
+    #[test]
+    fn visual_preferences_resolve_commodore_64_palette() {
+        let prefs = VisualPreferences::new(ThemeMode::Commodore64, TextScale::Large);
+        let theme = prefs.resolved_theme();
+        assert_eq!(
+            theme,
+            DesktopTheme::commodore_64().with_text_scale(TextScale::Large)
+        );
+        assert_ne!(theme.canvas_start, theme.card_bg);
+        assert_ne!(theme.text, theme.card_bg);
+        assert_ne!(theme.accent, theme.card_bg);
     }
 }

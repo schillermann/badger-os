@@ -82,7 +82,7 @@ impl KeyboardLayout {
 /// `Keyboard`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsItem {
-    /// Visual color theme (`Calm Light -> Calm Dark -> High Contrast`).
+    /// Visual color theme ([`ThemeMode`]).
     Theme,
     /// Semantic readability text & focus-ring scale.
     TextSize,
@@ -337,7 +337,7 @@ impl SettingsState {
         )
     }
 
-    /// Cycles color theme (`Light -> Dark -> HighContrast`).
+    /// Advances the color theme via [`ThemeMode::next`].
     #[must_use]
     pub const fn cycle_theme(self) -> Self {
         Self::from_parts(
@@ -471,6 +471,25 @@ impl SettingsRecord {
         Self { bytes }
     }
 
+    const fn encode_theme(theme: ThemeMode) -> u8 {
+        match theme {
+            ThemeMode::Light => 0,
+            ThemeMode::Dark => 1,
+            ThemeMode::HighContrast => 2,
+            ThemeMode::Commodore64 => 3,
+        }
+    }
+
+    const fn decode_theme(byte: u8) -> Option<ThemeMode> {
+        match byte {
+            0 => Some(ThemeMode::Light),
+            1 => Some(ThemeMode::Dark),
+            2 => Some(ThemeMode::HighContrast),
+            3 => Some(ThemeMode::Commodore64),
+            _ => None,
+        }
+    }
+
     /// Secondary constructor encoding `settings` into a canonical 14-byte wire record.
     #[must_use]
     pub const fn of(settings: SettingsState) -> Self {
@@ -483,11 +502,7 @@ impl SettingsRecord {
         let ver = SETTINGS_FORMAT_VERSION.to_le_bytes();
         out[8] = ver[0];
         out[9] = ver[1];
-        out[10] = match settings.visual().theme() {
-            ThemeMode::Light => 0,
-            ThemeMode::Dark => 1,
-            ThemeMode::HighContrast => 2,
-        };
+        out[10] = Self::encode_theme(settings.visual().theme());
         out[11] = match settings.visual().text_scale() {
             TextScale::Standard => 0,
             TextScale::Large => 1,
@@ -522,7 +537,7 @@ impl SettingsRecord {
         if version != SETTINGS_FORMAT_VERSION {
             return Err(SettingsStoreFault::CorruptRecord);
         }
-        if raw[10] > 2 || raw[11] > 2 || raw[12] > 1 || raw[13] > 1 {
+        if Self::decode_theme(raw[10]).is_none() || raw[11] > 2 || raw[12] > 1 || raw[13] > 1 {
             return Err(SettingsStoreFault::CorruptRecord);
         }
         let mut bytes = [0u8; SETTINGS_WIRE_BYTES];
@@ -543,10 +558,9 @@ impl SettingsRecord {
     /// Materializes the validated wire record into a [`SettingsState`].
     #[must_use]
     pub const fn to_settings(self) -> SettingsState {
-        let theme = match self.bytes[10] {
-            1 => ThemeMode::Dark,
-            2 => ThemeMode::HighContrast,
-            _ => ThemeMode::Light,
+        let theme = match Self::decode_theme(self.bytes[10]) {
+            Some(theme) => theme,
+            None => ThemeMode::Light,
         };
         let text_scale = match self.bytes[11] {
             1 => TextScale::Large,

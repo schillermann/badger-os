@@ -5,7 +5,7 @@
 //! - **Abstract Pixel Surface & Decorators** ([`Framebuffer`], [`Drawable`], [`PixelChecksum`],
 //!   [`SliceFramebuffer`], [`FakeFramebuffer`], [`ClippedFramebuffer`],
 //!   [`DirtyTrackedFramebuffer`], [`CountedFramebuffer`]).
-//! - **Calm Light & Calm Dark Themes** ([`DesktopTheme`], [`ThemeMode`]).
+//! - **Desktop Themes** ([`DesktopTheme`], [`ThemeMode`]).
 //! - **Pure `no_std` Polymorphic [`Font`] & [`GlyphMap`] Subsystem + 2D [`Drawable`] Primitives**
 //!   ([`Font`], [`GlyphMap`], [`BitmapGlyph`], [`BitmapFont`], [`ScaledFont`], [`SystemFont`],
 //!   [`FakeFont`], [`UppercaseAsciiGlyphs`], [`LowercaseAsciiGlyphs`], [`PunctuationGlyphs`],
