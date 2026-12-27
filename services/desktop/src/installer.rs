@@ -134,8 +134,9 @@ impl InstallerWizard {
         self.status.chrome()
     }
 
-    #[cfg(test)]
-    const fn visual(&self) -> VisualPreferences {
+    /// Active visual preferences (theme, text scale, and display scale) for the installer UI.
+    #[must_use]
+    pub const fn visual(&self) -> VisualPreferences {
         self.visual
     }
 

@@ -112,6 +112,9 @@ impl RegionTab {
 pub enum RegionStrip {
     /// Region switcher hidden under exclusive Trusted-Path modal focus lock.
     Hidden,
+    /// Fullscreen mode: single exit-fullscreen chip rendered on the left in place of the 4
+    /// desktop region tabs so app shortcuts stay visible alongside an unmistakable exit hint.
+    Fullscreen(KeyHint),
     /// Region switcher visible with the active [`RegionTab`] highlighted.
     Visible(RegionTab),
 }
@@ -408,6 +411,44 @@ impl<H: CommandHints> CommandHints for CappedHints<H> {
     }
 }
 
+/// [`CommandHints`] decorator replacing the 4 desktop region tabs with a compact Fullscreen exit
+/// chip (`ALT+F EXIT FULL` / `ALT+F VOLLBILD AUS`) while preserving the active app's or search
+/// overlay's live shortcuts.
+#[derive(Clone, Copy, Debug)]
+pub struct FullscreenHints<H> {
+    origin: H,
+    strings: DesktopStrings,
+}
+
+impl<H> FullscreenHints<H> {
+    /// Code-free primary constructor decorating `origin` with localized `strings`.
+    #[must_use]
+    pub const fn with_strings(origin: H, strings: DesktopStrings) -> Self {
+        Self { origin, strings }
+    }
+
+    /// Secondary constructor decorating `origin` with English default strings.
+    #[must_use]
+    pub const fn new(origin: H) -> Self {
+        Self::with_strings(origin, DesktopStrings::english())
+    }
+}
+
+impl<H: CommandHints> CommandHints for FullscreenHints<H> {
+    fn content(&self) -> CommandBarContent<'_> {
+        let base = self.origin.content();
+        if matches!(base.regions(), RegionStrip::Visible(_)) {
+            CommandBarContent::from_parts(
+                RegionStrip::Fullscreen(self.strings.fullscreen_exit_hint()),
+                base.actions(),
+                base.trailing(),
+            )
+        } else {
+            base
+        }
+    }
+}
+
 /// [`CommandHints`] decorator activating the [`RegionTab::Search`] tab and Search action hints
 /// whenever the Central Intent Search overlay is [`SearchVisibility::Open`] (including while
 /// typing queries in [`NavFocus::Typing`]); delegates to `origin` otherwise.
@@ -538,7 +579,11 @@ impl<H: CommandHints> CommandHints for ShortcutPopupHints<H> {
                 .actions()
                 .iter()
                 .any(|hint| hint.key() == all_hint.key());
-            if matches!(base.regions(), RegionStrip::Visible(_)) && !already_listed {
+            if matches!(
+                base.regions(),
+                RegionStrip::Visible(_) | RegionStrip::Fullscreen(_)
+            ) && !already_listed
+            {
                 base.with_trailing(Some(all_hint))
             } else {
                 base

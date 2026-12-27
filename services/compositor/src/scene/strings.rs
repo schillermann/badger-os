@@ -137,6 +137,7 @@ struct DesktopHintCatalog {
     shortcut_popup_hints: &'static [KeyHint],
     error_modal_hints: &'static [KeyHint],
     all_shortcuts_hint: KeyHint,
+    fullscreen_exit_hint: KeyHint,
     typing_sheet: ShortcutSheet,
     status_sheet: ShortcutSheet,
     search_sheet: ShortcutSheet,
@@ -262,6 +263,7 @@ const EN_HINTS: DesktopHintCatalog = DesktopHintCatalog {
     shortcut_popup_hints: &EN_SHORTCUT_POPUP_HINTS,
     error_modal_hints: &EN_ERROR_MODAL_HINTS,
     all_shortcuts_hint: KeyHint::new("ALT+?", "ALL"),
+    fullscreen_exit_hint: KeyHint::new("ALT+F", "EXIT FULL"),
     typing_sheet: ShortcutSheet::new("DESKTOP", &EN_TYPING_SHEET),
     status_sheet: ShortcutSheet::new("STATUS PILL", &EN_STATUS_SHEET),
     search_sheet: ShortcutSheet::new("INTENT SEARCH", &EN_SEARCH_SHEET),
@@ -434,6 +436,7 @@ const DE_HINTS: DesktopHintCatalog = DesktopHintCatalog {
     shortcut_popup_hints: &DE_SHORTCUT_POPUP_HINTS,
     error_modal_hints: &DE_ERROR_MODAL_HINTS,
     all_shortcuts_hint: KeyHint::new("ALT+?", "ALLE"),
+    fullscreen_exit_hint: KeyHint::new("ALT+F", "VOLLBILD AUS"),
     typing_sheet: ShortcutSheet::new("DESKTOP", &DE_TYPING_SHEET),
     status_sheet: ShortcutSheet::new("STATUSLEISTE", &DE_STATUS_SHEET),
     search_sheet: ShortcutSheet::new("INTENT-SUCHE", &DE_SEARCH_SHEET),
@@ -636,6 +639,12 @@ impl DesktopStrings {
     #[must_use]
     pub const fn all_shortcuts_hint(self) -> KeyHint {
         self.hints.all_shortcuts_hint
+    }
+
+    /// Localized left-hand command-bar chip advertising how to leave Fullscreen (`ALT+F`).
+    #[must_use]
+    pub const fn fullscreen_exit_hint(self) -> KeyHint {
+        self.hints.fullscreen_exit_hint
     }
 
     /// Localized [`ShortcutSheet`] for a desktop [`NavFocus`] region.

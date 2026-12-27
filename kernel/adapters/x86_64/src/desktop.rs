@@ -417,8 +417,6 @@ impl<'c, 's> FirstBootRunner<'c, 's> {
     }
 
     fn run(mut self) -> GatedDesktop<'static, AcpiPowerMachine> {
-        let visual = VisualPreferences::standard().with_display_scale(self.console.display_scale());
-        self.console.sync_visual(visual);
         let gate = &self.gate;
         self.console.present_full(|fb| {
             let _ = gate.render_into(fb);

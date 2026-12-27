@@ -184,12 +184,17 @@ impl SetupGeometry {
     }
 
     /// Secondary constructor computing centered First-Boot Setup bounds for `screen` at native
-    /// `ui_scale`.
+    /// `ui_scale` above the persistent bottom shortcuts bar.
     #[must_use]
     pub const fn compute_with_scale(screen: Rect, ui_scale: UiScale) -> Self {
         let s = ui_scale.factor();
+        let bar_h = match ui_scale.command_bar_rect(screen) {
+            Some(bar) => bar.height(),
+            None => 0,
+        };
+        let stage_h = screen.height().saturating_sub(bar_h);
         let pref_w = 410u32.saturating_mul(s);
-        let pref_h = 292u32.saturating_mul(s);
+        let pref_h = 272u32.saturating_mul(s);
         let card_w = if screen.width() > 40 {
             let avail = screen.width() - 40;
             if avail < pref_w {
@@ -200,22 +205,22 @@ impl SetupGeometry {
         } else {
             screen.width()
         };
-        let card_h = if screen.height() > 40 {
-            let avail = screen.height() - 40;
+        let card_h = if stage_h > 40 {
+            let avail = stage_h - 40;
             if avail < pref_h {
                 avail
             } else {
                 pref_h
             }
         } else {
-            screen.height()
+            stage_h
         };
         let card_x = screen
             .x()
             .saturating_add(screen.width().saturating_sub(card_w) / 2);
         let card_y = screen
             .y()
-            .saturating_add(screen.height().saturating_sub(card_h) / 2);
+            .saturating_add(stage_h.saturating_sub(card_h) / 2);
         let card = Rect::new(card_x, card_y, card_w, card_h);
 
         let pad_x = 16u32.saturating_mul(s);

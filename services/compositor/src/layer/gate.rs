@@ -2,12 +2,13 @@
 //! (`GatePowerLayer<GateCardLayer<GateCanvasLayer>>`) onto any [`Framebuffer`] with zero
 //! workspace/app layers present.
 
+use super::bar::BottomShortcutBar;
 use super::cards::{FilledBox, SharpBordered};
 use super::pill::PowerShape;
 use crate::font::{DiagonalGradient, Font};
 use crate::scene::{
-    GateAuthInput, GateFocus, GateGeometry, GatePowerMenuState, GatePowerOption, RealmGateScene,
-    RealmGateStatus,
+    GateAuthInput, GateFocus, GateGeometry, GatePowerMenuState, GatePowerOption, KeyHint,
+    RealmGateScene, RealmGateStatus,
 };
 use crate::shape::AntiAliased;
 use crate::surface::{ClippedFramebuffer, DirtyTrackedFramebuffer, Drawable, Framebuffer, Rect};
@@ -232,6 +233,38 @@ impl Drawable for SignInButton {
     }
 }
 
+pub(super) const GATE_POWER_MENU_HINTS: [KeyHint; 3] = [
+    KeyHint::new("W/S", "PICK"),
+    KeyHint::new("ENTER", "CONFIRM"),
+    KeyHint::new("ESC", "CANCEL"),
+];
+const GATE_LOCKED_OUT_HINTS: [KeyHint; 2] = [
+    KeyHint::new("ALT+A/D", "POWER"),
+    KeyHint::new("ESC", "CLEAR"),
+];
+const GATE_SIGNIN_SINGLE_HINTS: [KeyHint; 3] = [
+    KeyHint::new("ENTER", "SIGN IN"),
+    KeyHint::new("TAB", "NEXT"),
+    KeyHint::new("ALT+A/D", "POWER"),
+];
+const GATE_SIGNIN_MULTI_HINTS: [KeyHint; 4] = [
+    KeyHint::new("UP/DOWN", "USER"),
+    KeyHint::new("ENTER", "SIGN IN"),
+    KeyHint::new("TAB", "NEXT"),
+    KeyHint::new("ALT+A/D", "POWER"),
+];
+const GATE_RESUME_SINGLE_HINTS: [KeyHint; 3] = [
+    KeyHint::new("ENTER", "RESUME"),
+    KeyHint::new("TAB", "NEXT"),
+    KeyHint::new("ALT+A/D", "POWER"),
+];
+const GATE_RESUME_MULTI_HINTS: [KeyHint; 4] = [
+    KeyHint::new("UP/DOWN", "USER"),
+    KeyHint::new("ENTER", "RESUME"),
+    KeyHint::new("TAB", "NEXT"),
+    KeyHint::new("ALT+A/D", "POWER"),
+];
+
 /// Immutable presentation copy derived from [`GateAuthInput`], [`RealmGateStatus`], and account
 /// count (strictly 4 cohesive fields, keeping [`RealmGateCard::draw`] free of inline branching).
 #[derive(Clone, Copy)]
@@ -239,14 +272,20 @@ struct GateAuthPresentation {
     button_label: &'static str,
     status_text: &'static str,
     status_ink: crate::surface::Color,
-    hint: &'static str,
+    bar_hints: &'static [KeyHint],
 }
 
 impl GateAuthPresentation {
     const fn for_scene(scene: &RealmGateScene<'_>) -> Self {
         let theme = scene.theme();
         let multi_user = scene.user_header().total() > 1;
-        match scene.auth_input() {
+        let menu_open = scene.chrome().power_menu().is_open();
+        let (button_label, status_text, status_ink, default_hints): (
+            &'static str,
+            &'static str,
+            crate::surface::Color,
+            &'static [KeyHint],
+        ) = match scene.auth_input() {
             GateAuthInput::Passphrase { .. } => {
                 let status = scene.status();
                 let status_ink = if status.is_error() {
@@ -254,33 +293,39 @@ impl GateAuthPresentation {
                 } else {
                     theme.text_soft
                 };
-                let hint = match status {
-                    RealmGateStatus::LockedOut => "[ALT+A/D] POWER  [ESC] CLEAR",
+                let hints: &'static [KeyHint] = match status {
+                    RealmGateStatus::LockedOut => &GATE_LOCKED_OUT_HINTS,
                     RealmGateStatus::Ready | RealmGateStatus::Rejected => {
                         if multi_user {
-                            "[UP/DN] USER  [ENTER] SIGN IN  [ALT+A/D] POWER"
+                            &GATE_SIGNIN_MULTI_HINTS
                         } else {
-                            "[ENTER] SIGN IN  [ALT+A/D] POWER"
+                            &GATE_SIGNIN_SINGLE_HINTS
                         }
                     }
                 };
-                Self {
-                    button_label: "SIGN IN",
-                    status_text: status.label(),
-                    status_ink,
-                    hint,
-                }
+                ("SIGN IN", status.label(), status_ink, hints)
             }
-            GateAuthInput::EphemeralResume => Self {
-                button_label: "RESUME LIVE-DEMO",
-                status_text: "PRESS ENTER TO RESUME SESSION",
-                status_ink: theme.text_soft,
-                hint: if multi_user {
-                    "[UP/DN] USER  [ENTER] RESUME  [ALT+A/D] POWER"
+            GateAuthInput::EphemeralResume => (
+                "RESUME LIVE-DEMO",
+                "PRESS ENTER TO RESUME SESSION",
+                theme.text_soft,
+                if multi_user {
+                    &GATE_RESUME_MULTI_HINTS
                 } else {
-                    "[ENTER] RESUME  [ALT+A/D] POWER"
+                    &GATE_RESUME_SINGLE_HINTS
                 },
-            },
+            ),
+        };
+        let bar_hints = if menu_open {
+            &GATE_POWER_MENU_HINTS
+        } else {
+            default_hints
+        };
+        Self {
+            button_label,
+            status_text,
+            status_ink,
+            bar_hints,
         }
     }
 }
@@ -408,13 +453,6 @@ impl Drawable for RealmGateCard<'_> {
             card.y().saturating_add(152u32.saturating_mul(s)),
             copy.status_text,
             copy.status_ink,
-        );
-        font.paint_text(
-            &mut clipped,
-            inner_x,
-            card.bottom().saturating_sub(16u32.saturating_mul(s)),
-            copy.hint,
-            theme.text_muted,
         );
     }
 }
@@ -656,8 +694,11 @@ impl<L> GateCardLayer<L> {
 impl<L: GateLayer> GateLayer for GateCardLayer<L> {
     fn paint<F: Framebuffer>(&self, scene: &RealmGateScene<'_>, screen: Rect, fb: &mut F) {
         self.origin.paint(scene, screen, fb);
-        let geom = GateGeometry::compute_with_scale(screen, scene.theme().ui_scale());
+        let theme = scene.theme();
+        let geom = GateGeometry::compute_with_scale(screen, theme.ui_scale());
         RealmGateCard::new(geom, scene).draw(fb);
+        let copy = GateAuthPresentation::for_scene(scene);
+        BottomShortcutBar::new(screen, copy.bar_hints, theme).draw(fb);
     }
 }
 
@@ -849,5 +890,12 @@ mod tests {
         assert_eq!(report_b.dirty(), report_c.dirty());
         assert_eq!(report_b.dirty(), report_d.dirty());
         assert_eq!(report_b.dirty(), report_e.dirty());
+
+        // Bottom shortcuts bar is always painted with accent-blue shortcut keys.
+        let bar_h = theme.ui_scale().command_bar_height();
+        let fb = SliceFramebuffer::new(&mut pixels, 480, 320).unwrap();
+        let has_bar_accent =
+            ((320 - bar_h)..320).any(|y| (0..480).any(|x| fb.get_pixel(x, y) == theme.accent));
+        assert!(has_bar_accent, "Sign-In must render bottom shortcuts bar");
     }
 }

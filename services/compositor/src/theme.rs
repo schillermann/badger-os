@@ -2,7 +2,7 @@
 //! [`TextScale`] & [`VisualPreferences`] for hardware-blind, native-resolution accessibility.
 
 use crate::font::SystemFont;
-use crate::surface::{Color, DisplayScale};
+use crate::surface::{Color, DisplayScale, Rect};
 
 /// Active color theme of the Badger OS desktop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -250,10 +250,41 @@ impl UiScale {
         26u32.saturating_add(self.extra().saturating_mul(16))
     }
 
-    /// Bottom command bar height (`24, 38, 52, 66, ...`).
+    /// Minimum viewport height required to host the persistent bottom shortcuts bar.
+    pub const MIN_COMMAND_BAR_VIEWPORT_HEIGHT: u32 = 160;
+
+    /// Bottom command bar height (`28, 52, 76, 100, ...`) — sized with extra touch height on
+    /// standard and HiDPI displays for the virtual-keyboard toggle button.
     #[must_use]
     pub const fn command_bar_height(self) -> u32 {
-        24u32.saturating_add(self.extra().saturating_mul(14))
+        28u32.saturating_add(self.extra().saturating_mul(24))
+    }
+
+    /// Single-Source-of-Truth pixel rectangle of the persistent full-width bottom shortcuts bar
+    /// inside `screen` (shared across Desktop, Fullscreen, Sign-In, First-Boot, and the
+    /// virtual-keyboard toggle button).
+    #[must_use]
+    pub const fn command_bar_rect(self, screen: Rect) -> Option<Rect> {
+        if screen.height() < Self::MIN_COMMAND_BAR_VIEWPORT_HEIGHT {
+            return None;
+        }
+        let h = self.command_bar_height();
+        if h == 0 || h >= screen.height() {
+            return None;
+        }
+        Some(Rect::new(
+            screen.x(),
+            screen.bottom().saturating_sub(h),
+            screen.width(),
+            h,
+        ))
+    }
+
+    /// Width of the bottom-right virtual-keyboard collapse/expand toggle button inside the
+    /// bottom shortcuts bar (`52, 88, 124, 160, ...`).
+    #[must_use]
+    pub const fn keyboard_toggle_width(self) -> u32 {
+        52u32.saturating_add(self.extra().saturating_mul(36))
     }
 
     /// Proposal row height inside the Intent Search dropdown (`24, 38, 52, 66, ...`).

@@ -2,12 +2,23 @@
 //! [`Framebuffer`] with the same Calm Light/Dark palette and top-left `⏻ POWER` corner trigger
 //! as [`crate::RealmGateCompositor`].
 
+use super::bar::BottomShortcutBar;
 use super::cards::{FilledBox, SharpBordered};
-use super::gate::{GatePowerMenuPopover, GatePowerTriggerPill, GateRenderReport};
+use super::gate::{
+    GatePowerMenuPopover, GatePowerTriggerPill, GateRenderReport, GATE_POWER_MENU_HINTS,
+};
 use crate::font::{DiagonalGradient, Font};
-use crate::scene::{FirstBootScene, GateGeometry, GatePowerMenuState, SetupFocus, SetupGeometry};
+use crate::scene::{
+    FirstBootScene, GateGeometry, GatePowerMenuState, KeyHint, SetupFocus, SetupGeometry,
+};
 use crate::surface::{ClippedFramebuffer, DirtyTrackedFramebuffer, Drawable, Framebuffer, Rect};
 use crate::theme::DesktopTheme;
+
+const SETUP_FORM_HINTS: [KeyHint; 3] = [
+    KeyHint::new("TAB", "NEXT"),
+    KeyHint::new("ENTER", "CONFIRM"),
+    KeyHint::new("ALT+A/D", "POWER"),
+];
 
 /// Honest algebraic content of a [`SetupInputBox`] (zero mutually-exclusive `Option` leaks).
 #[derive(Clone, Copy)]
@@ -303,13 +314,6 @@ impl Drawable for FirstBootCard<'_> {
             status.label(),
             status_ink,
         );
-        font.paint_text(
-            &mut clipped,
-            inner_x,
-            card.bottom().saturating_sub(18u32.saturating_mul(s)),
-            "[TAB] NEXT  [ENTER] CONFIRM  [ALT+A/D] POWER",
-            theme.text_muted,
-        );
     }
 }
 
@@ -345,8 +349,15 @@ impl FirstBootCompositor {
         let setup_geom = SetupGeometry::compute_with_scale(screen, ui_scale);
         FirstBootCard::new(setup_geom, scene).draw(&mut tracked);
 
-        let gate_geom = GateGeometry::compute_with_scale(screen, ui_scale);
         let chrome = scene.chrome();
+        let bar_hints: &[KeyHint] = if chrome.power_menu().is_open() {
+            &GATE_POWER_MENU_HINTS
+        } else {
+            &SETUP_FORM_HINTS
+        };
+        BottomShortcutBar::new(screen, bar_hints, theme).draw(&mut tracked);
+
+        let gate_geom = GateGeometry::compute_with_scale(screen, ui_scale);
         GatePowerTriggerPill::new(
             gate_geom.power_trigger(),
             chrome.focus() == SetupFocus::PowerTrigger,
@@ -420,6 +431,16 @@ mod tests {
         assert_ne!(
             hash_ready, hash_power,
             "power popover must alter rendered frame"
+        );
+
+        // Bottom shortcuts bar is always painted with accent-blue shortcut keys.
+        let bar_h = theme.ui_scale().command_bar_height();
+        let fb = SliceFramebuffer::new(&mut pixels, 480, 360).unwrap();
+        let has_bar_accent =
+            ((360 - bar_h)..360).any(|y| (0..480).any(|x| fb.get_pixel(x, y) == theme.accent));
+        assert!(
+            has_bar_accent,
+            "First-Boot must render bottom shortcuts bar"
         );
     }
 }

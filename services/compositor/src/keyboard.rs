@@ -9,7 +9,7 @@
 use crate::font::{Font, RoundedBox, RoundedOutline, SystemFont};
 use crate::scene::{KeyCap, KeyCode, KeyStroke, Modifiers};
 use crate::surface::{ClippedFramebuffer, Color, DisplayScale, Drawable, Framebuffer, Rect};
-use crate::theme::DesktopTheme;
+use crate::theme::{DesktopTheme, UiScale};
 
 /// Number of horizontal rows in [`VirtualKeyboard`].
 const ROW_COUNT: usize = 5;
@@ -39,6 +39,35 @@ const REPEAT_DELAY_MS: u64 = 400;
 /// Cadence between repeated keystrokes while a repeatable key remains held (`70 ms`).
 const REPEAT_INTERVAL_MS: u64 = 70;
 
+/// Honest visibility state of the docked on-screen [`VirtualKeyboard`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum KeyboardVisibility {
+    /// Collapsed: the application viewport spans the full display height and the keyboard can be
+    /// expanded from the bottom-right toggle button inside the shortcuts bar.
+    Collapsed,
+    /// Expanded: the display is partitioned into the upper viewport and the docked 5-row
+    /// virtual keyboard panel below.
+    #[default]
+    Expanded,
+}
+
+impl KeyboardVisibility {
+    /// Returns the opposite visibility state (`Expanded ↔ Collapsed`).
+    #[must_use]
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Collapsed => Self::Expanded,
+            Self::Expanded => Self::Collapsed,
+        }
+    }
+
+    /// Returns `true` when the docked 5-row keyboard panel is currently open.
+    #[must_use]
+    pub const fn is_expanded(self) -> bool {
+        matches!(self, Self::Expanded)
+    }
+}
+
 /// Immutable screen partition pairing the upper application viewport with the docked bottom
 /// keyboard panel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,7 +83,8 @@ impl KeyboardDock {
         Self { viewport, panel }
     }
 
-    /// Partitions a display of `screen_width × screen_height` into upper viewport and bottom dock.
+    /// Partitions a display of `screen_width × screen_height` into upper viewport and bottom dock
+    /// (expanded keyboard).
     #[must_use]
     pub const fn for_screen(screen_width: u32, screen_height: u32) -> Self {
         let panel_h = if screen_height < 360 {
@@ -81,6 +111,24 @@ impl KeyboardDock {
         )
     }
 
+    /// Partitions `screen_width × screen_height` according to `visibility`: full-screen viewport
+    /// with a zero-height panel when [`KeyboardVisibility::Collapsed`], or standard split dock
+    /// when [`KeyboardVisibility::Expanded`].
+    #[must_use]
+    pub const fn for_screen_with(
+        screen_width: u32,
+        screen_height: u32,
+        visibility: KeyboardVisibility,
+    ) -> Self {
+        match visibility {
+            KeyboardVisibility::Expanded => Self::for_screen(screen_width, screen_height),
+            KeyboardVisibility::Collapsed => Self::new(
+                Rect::new(0, 0, screen_width, screen_height),
+                Rect::new(0, screen_height, screen_width, 0),
+            ),
+        }
+    }
+
     /// Upper application viewport [`Rect`] above the docked keyboard.
     #[must_use]
     pub const fn viewport(self) -> Rect {
@@ -103,6 +151,220 @@ impl KeyboardDock {
     #[must_use]
     pub const fn panel_height(self) -> u32 {
         self.panel.height()
+    }
+}
+
+/// Immutable [`Drawable`] painting a crisp miniature keyboard icon (`20*scale × 13*scale` px).
+#[derive(Clone, Copy)]
+struct MiniKeyboardGlyph {
+    x: u32,
+    y: u32,
+    scale: u32,
+    ink: Color,
+}
+
+impl MiniKeyboardGlyph {
+    const WIDTH_UNITS: u32 = 20;
+    const HEIGHT_UNITS: u32 = 13;
+
+    const fn new(x: u32, y: u32, scale: u32, ink: Color) -> Self {
+        Self { x, y, scale, ink }
+    }
+}
+
+impl Drawable for MiniKeyboardGlyph {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        let s = self.scale;
+        let w = Self::WIDTH_UNITS.saturating_mul(s);
+        let h = Self::HEIGHT_UNITS.saturating_mul(s);
+        fb.fill_rect(Rect::new(self.x, self.y, w, s), self.ink);
+        fb.fill_rect(
+            Rect::new(self.x, self.y.saturating_add(h.saturating_sub(s)), w, s),
+            self.ink,
+        );
+        fb.fill_rect(Rect::new(self.x, self.y, s, h), self.ink);
+        fb.fill_rect(
+            Rect::new(self.x.saturating_add(w.saturating_sub(s)), self.y, s, h),
+            self.ink,
+        );
+
+        let key_side = 2u32.saturating_mul(s);
+        for row_y_units in [3u32, 6u32] {
+            let ky = self.y.saturating_add(row_y_units.saturating_mul(s));
+            for col in 0u32..4 {
+                let kx = self
+                    .x
+                    .saturating_add((3u32 + col.saturating_mul(4)).saturating_mul(s));
+                fb.fill_rect(Rect::new(kx, ky, key_side, key_side), self.ink);
+            }
+        }
+        fb.fill_rect(
+            Rect::new(
+                self.x.saturating_add(5u32.saturating_mul(s)),
+                self.y.saturating_add(9u32.saturating_mul(s)),
+                10u32.saturating_mul(s),
+                key_side,
+            ),
+            self.ink,
+        );
+    }
+}
+
+/// Immutable [`Drawable`] painting a crisp symmetric collapse (`∨`) or expand (`∧`) chevron
+/// (`9*scale × 5*scale` px) driven directly by [`KeyboardVisibility`].
+#[derive(Clone, Copy)]
+struct ToggleChevron {
+    x: u32,
+    y: u32,
+    scale: u32,
+    visibility: KeyboardVisibility,
+    ink: Color,
+}
+
+impl ToggleChevron {
+    const WIDTH_UNITS: u32 = 9;
+    const HEIGHT_UNITS: u32 = 5;
+
+    const fn new(x: u32, y: u32, scale: u32, visibility: KeyboardVisibility, ink: Color) -> Self {
+        Self {
+            x,
+            y,
+            scale,
+            visibility,
+            ink,
+        }
+    }
+}
+
+impl Drawable for ToggleChevron {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        let s = self.scale;
+        for step in 0u32..5 {
+            let row = match self.visibility {
+                KeyboardVisibility::Expanded => step,
+                KeyboardVisibility::Collapsed => 4 - step,
+            };
+            let py = self.y.saturating_add(row.saturating_mul(s));
+            let left_x = self.x.saturating_add(step.saturating_mul(s));
+            let right_x = self.x.saturating_add((8 - step).saturating_mul(s));
+            fb.fill_rect(Rect::new(left_x, py, s, s), self.ink);
+            if right_x != left_x {
+                fb.fill_rect(Rect::new(right_x, py, s, s), self.ink);
+            }
+        }
+    }
+}
+
+/// Immutable geometry & renderer for the virtual-keyboard collapse/expand toggle button anchored
+/// cleanly in the bottom-right slot of the persistent bottom shortcuts bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyboardToggleButton {
+    bounds: Rect,
+    visibility: KeyboardVisibility,
+}
+
+impl KeyboardToggleButton {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(bounds: Rect, visibility: KeyboardVisibility) -> Self {
+        Self { bounds, visibility }
+    }
+
+    /// Computes the bottom-right toggle button bounds inside `viewport` from
+    /// [`UiScale::command_bar_rect`] and [`UiScale::keyboard_toggle_width`].
+    #[must_use]
+    pub const fn for_viewport(
+        viewport: Rect,
+        ui_scale: UiScale,
+        visibility: KeyboardVisibility,
+    ) -> Option<Self> {
+        let Some(bar) = ui_scale.command_bar_rect(viewport) else {
+            return None;
+        };
+        let btn_w = ui_scale.keyboard_toggle_width();
+        if btn_w == 0 || bar.width() < btn_w {
+            return None;
+        }
+        let bounds = Rect::new(
+            bar.right().saturating_sub(btn_w),
+            bar.y(),
+            btn_w,
+            bar.height(),
+        );
+        Some(Self::new(bounds, visibility))
+    }
+
+    /// Pixel bounds of this toggle button in physical display coordinates.
+    #[must_use]
+    pub const fn bounds(self) -> Rect {
+        self.bounds
+    }
+
+    /// Returns `true` when physical coordinate `(x, y)` hits this toggle button.
+    #[must_use]
+    pub const fn contains(self, x: u32, y: u32) -> bool {
+        self.bounds.contains(x, y)
+    }
+
+    /// Center pixel coordinate of this toggle button (convenient for deterministic tests).
+    #[must_use]
+    pub const fn center(self) -> (u32, u32) {
+        (
+            self.bounds.x().saturating_add(self.bounds.width() / 2),
+            self.bounds.y().saturating_add(self.bounds.height() / 2),
+        )
+    }
+
+    /// Paints the toggle button (`[ ⌨ ∨ ]` when expanded, `[ ⌨ ∧ ]` when collapsed) into `fb`
+    /// without double-blending the translucent bottom shortcuts bar beneath it.
+    pub fn draw_into<F: Framebuffer>(&self, fb: &mut F, theme: DesktopTheme) {
+        let b = self.bounds;
+        if b.is_empty() {
+            return;
+        }
+        let s = theme.ui_scale().factor();
+        let inner_y = b.y().saturating_add(1);
+        let inner_h = b.height().saturating_sub(1);
+        let mut clipped = ClippedFramebuffer::new(fb, b);
+
+        let ink = match self.visibility {
+            KeyboardVisibility::Expanded => {
+                clipped.fill_rect(
+                    Rect::new(b.x(), inner_y, b.width(), inner_h),
+                    theme.accent_soft,
+                );
+                clipped.fill_rect(Rect::new(b.x(), inner_y, 1, inner_h), theme.accent);
+                let underline_h = s.saturating_add(1).min(4);
+                clipped.fill_rect(
+                    Rect::new(
+                        b.x(),
+                        b.bottom().saturating_sub(underline_h),
+                        b.width(),
+                        underline_h,
+                    ),
+                    theme.accent,
+                );
+                theme.accent
+            }
+            KeyboardVisibility::Collapsed => {
+                clipped.fill_rect(Rect::new(b.x(), inner_y, 1, inner_h), theme.border_soft);
+                theme.text_soft
+            }
+        };
+
+        let kbd_w = MiniKeyboardGlyph::WIDTH_UNITS.saturating_mul(s);
+        let kbd_h = MiniKeyboardGlyph::HEIGHT_UNITS.saturating_mul(s);
+        let gap = 5u32.saturating_mul(s);
+        let chev_w = ToggleChevron::WIDTH_UNITS.saturating_mul(s);
+        let chev_h = ToggleChevron::HEIGHT_UNITS.saturating_mul(s);
+        let total_w = kbd_w.saturating_add(gap).saturating_add(chev_w);
+        let start_x = b.x().saturating_add(b.width().saturating_sub(total_w) / 2);
+        let kbd_y = b.y().saturating_add(b.height().saturating_sub(kbd_h) / 2);
+        let chev_x = start_x.saturating_add(kbd_w).saturating_add(gap);
+        let chev_y = b.y().saturating_add(b.height().saturating_sub(chev_h) / 2);
+
+        MiniKeyboardGlyph::new(start_x, kbd_y, s, ink).draw(&mut clipped);
+        ToggleChevron::new(chev_x, chev_y, s, self.visibility, ink).draw(&mut clipped);
     }
 }
 
@@ -233,6 +495,12 @@ impl TouchSwipe {
         if matches {
             self.state = SwipeState::Idle;
         }
+    }
+
+    /// Clears any active contact regardless of finger ID (e.g. when the viewport resizes on
+    /// virtual-keyboard collapse/expand so no in-flight touch emits a stale pre-resize tap).
+    pub fn reset(&mut self) {
+        self.state = SwipeState::Idle;
     }
 
     /// Finishes tracking when `id` lifts off the glass, returning `Some((x, y))` for a plain
@@ -1240,6 +1508,12 @@ impl VirtualKeyboard {
         self.layer = VirtualKeyLayer::Letters;
         self.press.clear();
         true
+    }
+
+    /// Clears all active touch highlights and hold-to-repeat timers (e.g. when collapsing the
+    /// docked keyboard so no held key can continue repeating while hidden).
+    pub fn clear_active_presses(&mut self) {
+        self.press.clear();
     }
 
     /// Processes a touch/pointer or timer [`VirtualKeyInput`] inside `panel`.
@@ -2341,5 +2615,72 @@ mod tests {
         swipe.cancel(f1);
         assert_eq!(swipe.advance(f1, 700, 400), None);
         assert_eq!(swipe.finish(f1), None);
+    }
+
+    #[test]
+    fn keyboard_dock_and_toggle_button_support_collapsed_and_expanded_states() {
+        assert_eq!(
+            KeyboardVisibility::Expanded.toggle(),
+            KeyboardVisibility::Collapsed
+        );
+        assert_eq!(
+            KeyboardVisibility::Collapsed.toggle(),
+            KeyboardVisibility::Expanded
+        );
+
+        let expanded = KeyboardDock::for_screen_with(2160, 1440, KeyboardVisibility::Expanded);
+        let collapsed = KeyboardDock::for_screen_with(2160, 1440, KeyboardVisibility::Collapsed);
+        assert_eq!(expanded, KeyboardDock::for_screen(2160, 1440));
+        assert!(expanded.panel_height() > 0);
+        assert_eq!(collapsed.viewport(), Rect::new(0, 0, 2160, 1440));
+        assert_eq!(collapsed.panel_height(), 0);
+
+        let ui_scale = UiScale::from_scales(
+            DisplayScale::for_dimensions(2160, 1440),
+            crate::theme::TextScale::Standard,
+        );
+        let exp_btn = KeyboardToggleButton::for_viewport(
+            expanded.viewport(),
+            ui_scale,
+            KeyboardVisibility::Expanded,
+        )
+        .expect("toggle button fits expanded viewport");
+        let col_btn = KeyboardToggleButton::for_viewport(
+            collapsed.viewport(),
+            ui_scale,
+            KeyboardVisibility::Collapsed,
+        )
+        .expect("toggle button fits collapsed viewport");
+
+        assert_eq!(exp_btn.bounds().right(), 2160);
+        assert_eq!(exp_btn.bounds().bottom(), expanded.viewport().bottom());
+        assert_eq!(exp_btn.bounds().height(), ui_scale.command_bar_height());
+        assert_eq!(exp_btn.bounds().width(), ui_scale.keyboard_toggle_width());
+        assert!(exp_btn.contains(exp_btn.center().0, exp_btn.center().1));
+        assert!(!exp_btn.contains(0, 0));
+        assert_eq!(col_btn.bounds().bottom(), 1440);
+
+        // Rendering expanded vs collapsed toggle paints distinct pixels inside the button bounds.
+        let small_vp = Rect::new(0, 0, 320, 200);
+        let std_scale = UiScale::standard();
+        let std_theme = DesktopTheme::for_mode(ThemeMode::Light);
+        let b_exp =
+            KeyboardToggleButton::for_viewport(small_vp, std_scale, KeyboardVisibility::Expanded)
+                .unwrap();
+        let b_col =
+            KeyboardToggleButton::for_viewport(small_vp, std_scale, KeyboardVisibility::Collapsed)
+                .unwrap();
+        let mut fb_exp = FakeFramebuffer::<{ 320 * 200 }>::new(320, 200).unwrap();
+        let mut fb_col = FakeFramebuffer::<{ 320 * 200 }>::new(320, 200).unwrap();
+        b_exp.draw_into(&mut fb_exp, std_theme);
+        b_col.draw_into(&mut fb_col, std_theme);
+        let bounds = b_exp.bounds();
+        let differs = (bounds.y()..bounds.bottom()).any(|y| {
+            (bounds.x()..bounds.right()).any(|x| fb_exp.get_pixel(x, y) != fb_col.get_pixel(x, y))
+        });
+        assert!(
+            differs,
+            "expanded and collapsed toggle buttons must render distinct states"
+        );
     }
 }

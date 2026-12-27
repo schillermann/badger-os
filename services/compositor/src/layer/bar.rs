@@ -13,8 +13,9 @@
 
 use crate::font::Font;
 use crate::scene::{
-    AppScopedHints, CommandHints, DesktopLayoutMetrics, DesktopScene, ErrorModalHints, KeyHint,
-    NavFocusHints, PowerModalHints, RegionStrip, RegionTab, SearchOpenHints, ShortcutPopupHints,
+    AppScopedHints, CommandHints, DesktopLayoutMetrics, DesktopScene, ErrorModalHints,
+    FullscreenHints, KeyHint, NavFocusHints, PowerModalHints, RegionStrip, RegionTab,
+    SearchOpenHints, ShortcutPopupHints,
 };
 use crate::surface::{ClippedFramebuffer, Color, Framebuffer, Rect};
 use crate::theme::DesktopTheme;
@@ -30,7 +31,8 @@ const DIVIDER_MARGIN: u32 = 10;
 const DIVIDER_HEIGHT: u32 = 14;
 
 /// Immutable horizontal space budget determining how many contextual [`KeyHint`]s fit inside
-/// the remaining command-bar width while preserving room for any trailing hint (e.g. `ALT+?`).
+/// the remaining command-bar width while preserving room for any trailing hint (e.g. `ALT+?`)
+/// and right-edge action slot (e.g. the touch virtual-keyboard toggle button).
 #[derive(Clone, Copy, Debug)]
 struct HintFitBudget {
     right_edge: u32,
@@ -38,8 +40,15 @@ struct HintFitBudget {
 }
 
 impl HintFitBudget {
-    const fn new(bar: Rect, trailing_width: Option<u32>) -> Self {
-        let right_edge = bar.right().saturating_sub(BAR_PAD_X);
+    const fn with_right_reserve(
+        bar: Rect,
+        trailing_width: Option<u32>,
+        right_reserve: u32,
+    ) -> Self {
+        let right_edge = bar
+            .right()
+            .saturating_sub(BAR_PAD_X)
+            .saturating_sub(right_reserve);
         let trailing_reserve = match trailing_width {
             Some(width) => ACTION_GAP.saturating_add(width),
             None => 0,
@@ -54,6 +63,10 @@ impl HintFitBudget {
         x.saturating_add(hint_width)
             .saturating_add(self.trailing_reserve)
             <= self.right_edge
+    }
+
+    const fn fits_trailing(&self, x: u32, trailing_width: u32) -> bool {
+        x.saturating_add(trailing_width) <= self.right_edge
     }
 }
 
@@ -174,6 +187,51 @@ impl crate::surface::Drawable for ShortcutRow<'_> {
                 break;
             }
             cursor = cursor.place(fb, label, ACTION_GAP);
+        }
+    }
+}
+
+/// Reusable [`Drawable`] painting a full-width bottom shortcuts bar (`theme.pill_bg` + `1px` top
+/// border + accent-blue [`KeyHint`]s fitted within the bar's horizontal budget, reserving room on
+/// the right for the touch virtual-keyboard toggle button).
+#[derive(Clone, Copy)]
+pub(super) struct BottomShortcutBar<'a> {
+    screen: Rect,
+    hints: &'a [KeyHint],
+    theme: DesktopTheme,
+}
+
+impl<'a> BottomShortcutBar<'a> {
+    pub(super) const fn new(screen: Rect, hints: &'a [KeyHint], theme: DesktopTheme) -> Self {
+        Self {
+            screen,
+            hints,
+            theme,
+        }
+    }
+}
+
+impl crate::surface::Drawable for BottomShortcutBar<'_> {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        let ui_scale = self.theme.ui_scale();
+        let Some(bar) = ui_scale.command_bar_rect(self.screen) else {
+            return;
+        };
+        let mut clipped = ClippedFramebuffer::new(fb, bar);
+        clipped.fill_rect(bar, self.theme.pill_bg);
+        clipped.fill_rect(
+            Rect::new(bar.x(), bar.y(), bar.width(), 1),
+            self.theme.border_soft,
+        );
+        let font = self.theme.chrome_font();
+        let mut cursor = BarCursor::new(bar.x().saturating_add(BAR_PAD_X), bar);
+        let budget = HintFitBudget::with_right_reserve(bar, None, ui_scale.keyboard_toggle_width());
+        for &hint in self.hints {
+            let label = ShortcutLabel::new(hint, self.theme.accent, self.theme.text_soft, font);
+            if !budget.fits(cursor.x(), label.width()) {
+                break;
+            }
+            cursor = cursor.place(&mut clipped, label, ACTION_GAP);
         }
     }
 }
@@ -327,11 +385,15 @@ impl<L: RenderLayer> RenderLayer for CommandBarLayer<L> {
             scene.intent().visibility(),
             strings,
         );
-        let popup_hints = ShortcutPopupHints::with_strings(
-            &search_hints as &dyn CommandHints,
-            chrome.shortcut_popup(),
-            strings,
-        );
+        let fullscreen_hints =
+            FullscreenHints::with_strings(&search_hints as &dyn CommandHints, strings);
+        let active_hints: &dyn CommandHints = if scene.workspace().is_fullscreen() {
+            &fullscreen_hints
+        } else {
+            &search_hints
+        };
+        let popup_hints =
+            ShortcutPopupHints::with_strings(active_hints, chrome.shortcut_popup(), strings);
         let error_hints = ErrorModalHints::with_strings(
             &popup_hints as &dyn CommandHints,
             chrome.error_modal(),
@@ -347,47 +409,69 @@ impl<L: RenderLayer> RenderLayer for CommandBarLayer<L> {
         let font = theme.chrome_font();
         let divider_h = font.line_height().saturating_add(5).max(DIVIDER_HEIGHT);
         let mut cursor = BarCursor::new(bar.x().saturating_add(BAR_PAD_X), bar);
-        if let RegionStrip::Visible(active_tab) = content.regions() {
-            for tab in RegionTab::ALL {
-                let tab_hint = tab.hint_in(strings);
-                cursor = if active_tab == tab {
-                    cursor.place(
-                        &mut clipped,
-                        ActiveChip::new(
+        match content.regions() {
+            RegionStrip::Visible(active_tab) => {
+                for tab in RegionTab::ALL {
+                    let tab_hint = tab.hint_in(strings);
+                    cursor = if active_tab == tab {
+                        cursor.place(
+                            &mut clipped,
+                            ActiveChip::new(
+                                PaddedElement::new(
+                                    ShortcutLabel::new(tab_hint, theme.accent, theme.text, font),
+                                    CHIP_PAD_X,
+                                ),
+                                theme,
+                            ),
+                            CHIP_GAP,
+                        )
+                    } else {
+                        cursor.place(
+                            &mut clipped,
                             PaddedElement::new(
-                                ShortcutLabel::new(tab_hint, theme.accent, theme.text, font),
+                                ShortcutLabel::new(tab_hint, theme.accent, theme.text_soft, font),
                                 CHIP_PAD_X,
                             ),
-                            theme,
-                        ),
-                        CHIP_GAP,
-                    )
-                } else {
-                    cursor.place(
-                        &mut clipped,
+                            CHIP_GAP,
+                        )
+                    };
+                }
+            }
+            RegionStrip::Fullscreen(exit_hint) => {
+                cursor = cursor.place(
+                    &mut clipped,
+                    ActiveChip::new(
                         PaddedElement::new(
-                            ShortcutLabel::new(tab_hint, theme.accent, theme.text_soft, font),
+                            ShortcutLabel::new(exit_hint, theme.accent, theme.text, font),
                             CHIP_PAD_X,
                         ),
-                        CHIP_GAP,
-                    )
-                };
+                        theme,
+                    ),
+                    CHIP_GAP,
+                );
             }
-            if !content.actions().is_empty() || content.trailing().is_some() {
-                cursor = cursor
-                    .shifted(DIVIDER_MARGIN.saturating_sub(CHIP_GAP))
-                    .place(
-                        &mut clipped,
-                        HairlineDivider::with_height(theme.text_muted, divider_h),
-                        DIVIDER_MARGIN,
-                    );
-            }
+            RegionStrip::Hidden => {}
+        }
+        if !matches!(content.regions(), RegionStrip::Hidden)
+            && (!content.actions().is_empty() || content.trailing().is_some())
+        {
+            cursor = cursor
+                .shifted(DIVIDER_MARGIN.saturating_sub(CHIP_GAP))
+                .place(
+                    &mut clipped,
+                    HairlineDivider::with_height(theme.text_muted, divider_h),
+                    DIVIDER_MARGIN,
+                );
         }
 
         let trailing_label = content
             .trailing()
             .map(|hint| ShortcutLabel::new(hint, theme.accent, theme.text_soft, font));
-        let budget = HintFitBudget::new(bar, trailing_label.as_ref().map(BarElement::width));
+        let budget = HintFitBudget::with_right_reserve(
+            bar,
+            trailing_label.as_ref().map(BarElement::width),
+            theme.ui_scale().keyboard_toggle_width(),
+        );
         for &hint in content.actions() {
             let label = ShortcutLabel::new(hint, theme.accent, theme.text_soft, font);
             if !budget.fits(cursor.x(), label.width()) {
@@ -396,7 +480,9 @@ impl<L: RenderLayer> RenderLayer for CommandBarLayer<L> {
             cursor = cursor.place(&mut clipped, label, ACTION_GAP);
         }
         if let Some(trailing) = trailing_label {
-            let _ = cursor.place(&mut clipped, trailing, ACTION_GAP);
+            if budget.fits_trailing(cursor.x(), trailing.width()) {
+                let _ = cursor.place(&mut clipped, trailing, ACTION_GAP);
+            }
         }
     }
 }
@@ -513,8 +599,9 @@ mod tests {
             KeyHint::new("U/SHIFT+U", "UNDO/REDO"),
         ];
 
-        let count_fitted = |bar: Rect, start_x: u32| -> (usize, u32) {
-            let budget = HintFitBudget::new(bar, Some(trailing.width()));
+        let toggle_reserve = theme.ui_scale().keyboard_toggle_width();
+        let count_fitted = |bar: Rect, start_x: u32, reserve: u32| -> (usize, u32) {
+            let budget = HintFitBudget::with_right_reserve(bar, Some(trailing.width()), reserve);
             let mut x = start_x;
             let mut fitted = 0;
             for hint in sample_hints {
@@ -525,17 +612,79 @@ mod tests {
                 x += w + ACTION_GAP;
                 fitted += 1;
             }
-            (fitted, x + trailing.width())
+            let end = if budget.fits_trailing(x, trailing.width()) {
+                x + trailing.width()
+            } else {
+                x
+            };
+            (fitted, end)
         };
 
-        let (wide_count, wide_end) = count_fitted(wide_bar, 410);
-        let (narrow_count, narrow_end) = count_fitted(narrow_bar, 410);
+        let (wide_count, wide_end) = count_fitted(wide_bar, 410, toggle_reserve);
+        let (narrow_count, narrow_end) = count_fitted(narrow_bar, 410, toggle_reserve);
         assert!(
             wide_count > 5,
             "wide bar should show >5 hints, got {wide_count}"
         );
         assert!(narrow_count < wide_count);
-        assert!(wide_end <= wide_bar.right() - BAR_PAD_X);
-        assert!(narrow_end <= narrow_bar.right() - BAR_PAD_X);
+        assert!(wide_end <= wide_bar.right() - BAR_PAD_X - toggle_reserve);
+        assert!(narrow_end <= narrow_bar.right() - BAR_PAD_X - toggle_reserve);
+
+        // Extremely narrow start_x must suppress even trailing `ALT+?` so it never enters the
+        // bottom-right virtual-keyboard toggle button slot.
+        let tight =
+            HintFitBudget::with_right_reserve(narrow_bar, Some(trailing.width()), toggle_reserve);
+        assert!(!tight.fits_trailing(narrow_bar.right() - toggle_reserve - 4, trailing.width()));
+    }
+
+    #[test]
+    fn fullscreen_keeps_full_width_bottom_command_bar_with_app_hints() {
+        let mut ws = Workspace::new();
+        ws.open_task(TaskKind::Note, "Notes", "Body", TaskStatus::Idle, true)
+            .unwrap();
+        ws.toggle_fullscreen().unwrap();
+
+        let theme = DesktopTheme::calm_light();
+        let metrics = DesktopLayoutMetrics::compute(640, 240, &ws);
+        let bar = metrics
+            .overlays()
+            .command_bar()
+            .expect("command bar stays visible in fullscreen");
+        assert_eq!(
+            bar,
+            Rect::new(
+                0,
+                240 - theme.ui_scale().command_bar_height(),
+                640,
+                theme.ui_scale().command_bar_height()
+            )
+        );
+        assert_eq!(
+            metrics.stage().primary_card(),
+            Rect::new(0, 0, 640, 240 - bar.height())
+        );
+
+        const APP_HINTS: [KeyHint; 2] = [KeyHint::new("WASD", "MOVE"), KeyHint::new("F", "SAVE")];
+        let chrome = Chrome::basic(
+            NavFocus::Typing,
+            StatusTelemetry::new("10:42", "Thu", true, 80),
+        )
+        .with_app_hints(&APP_HINTS);
+        let scene = DesktopScene::new(
+            &ws,
+            IntentOverlay::closed(ProposalList::empty()),
+            chrome,
+            theme,
+            None,
+        );
+        let mut fb = FakeFramebuffer::<{ 640 * 240 }>::new(640, 240).unwrap();
+        CommandBarLayer::new(GradientCanvasLayer::new()).paint(&scene, &metrics, &mut fb);
+
+        let has_accent = (bar.y()..bar.bottom())
+            .any(|y| (bar.x()..bar.right()).any(|x| fb.get_pixel(x, y) == theme.accent));
+        assert!(
+            has_accent,
+            "fullscreen command bar must paint exit chip and shortcut keys"
+        );
     }
 }

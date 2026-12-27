@@ -91,7 +91,8 @@ fn linux_sim_compositor_renders_deterministic_pixel_snapshots_across_layouts() {
     let hash_split = fb.checksum();
     assert_ne!(hash_split, hash_single);
 
-    // 3. Fullscreen hides chrome/rail and occupies edge-to-edge display
+    // 3. Fullscreen hides top bar/rail while keeping the bottom shortcuts bar visible so users
+    //    always know how to operate the app and exit Fullscreen (plus toggle the virtual keyboard).
     ws.toggle_fullscreen().expect("enter fullscreen");
     let full_scene = DesktopScene::new(
         &ws,
@@ -103,7 +104,17 @@ fn linux_sim_compositor_renders_deterministic_pixel_snapshots_across_layouts() {
     let r3 = compositor.render(&full_scene, &mut fb);
     assert!(r3.metrics().stage().rail().is_none());
     assert!(r3.metrics().pill().is_none());
-    assert_eq!(r3.metrics().stage().primary_card(), Rect::new(0, 0, w, h));
+    let bar = r3
+        .metrics()
+        .overlays()
+        .command_bar()
+        .expect("bottom shortcuts bar must remain visible in fullscreen");
+    assert_eq!(bar.width(), w);
+    assert_eq!(bar.bottom(), h);
+    assert_eq!(
+        r3.metrics().stage().primary_card(),
+        Rect::new(0, 0, w, h - bar.height())
+    );
     assert_ne!(fb.checksum(), hash_split);
 }
 

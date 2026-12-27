@@ -820,6 +820,7 @@ impl<P: PortBus> GraphicalInstallerRunner<'_, '_, '_, P> {
     fn run(mut self) -> ! {
         self.board.seed_clock(&mut self.wizard);
         self.console.sync_layout(self.wizard.keyboard_layout());
+        self.console.sync_visual(self.wizard.visual());
         present_installer_frame(&mut self.console, &self.wizard, FrameDemand::FullFrame);
         loop {
             let mut demand = FrameDemand::Idle;
@@ -830,6 +831,7 @@ impl<P: PortBus> GraphicalInstallerRunner<'_, '_, '_, P> {
                     InstallerOutcome::Unchanged => {}
                     InstallerOutcome::Changed => {
                         self.console.sync_layout(self.wizard.keyboard_layout());
+                        self.console.sync_visual(self.wizard.visual());
                         demand = demand.merge(FrameDemand::ViewportOnly);
                     }
                     InstallerOutcome::StartInstall => {

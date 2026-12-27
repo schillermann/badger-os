@@ -43,8 +43,8 @@ pub use metrics::{
 };
 pub use nav::{
     AppScopedHints, CappedHints, CardTags, ClampedListNav, CommandBarContent, CommandHints,
-    CyclicListNav, ErrorModalHints, ErrorModalState, ErrorNoticeKind, HeaderItem, KeyHint,
-    NavDirection, NavFocus, NavFocusHints, PowerAction, PowerModalHints, PowerModalState,
+    CyclicListNav, ErrorModalHints, ErrorModalState, ErrorNoticeKind, FullscreenHints, HeaderItem,
+    KeyHint, NavDirection, NavFocus, NavFocusHints, PowerAction, PowerModalHints, PowerModalState,
     RegionStrip, RegionTab, SearchOpenHints, SearchVisibility, ShortcutPopupHints,
     ShortcutPopupState, ShortcutSheet, StatusPillAction, VerticalDirection, VerticalStep,
 };

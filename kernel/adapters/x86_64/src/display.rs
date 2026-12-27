@@ -5,9 +5,9 @@ use core::arch::asm;
 use core::sync::atomic::{compiler_fence, Ordering};
 
 use badger_compositor::{
-    Color, DisplayScale, Framebuffer, InputEvent, KeyStroke, KeyboardDock, Rect, TouchId,
-    TouchSwipe, ViewportFramebuffer, VirtualKeyInput, VirtualKeyboard, VirtualKeyboardLayout,
-    VisualPreferences,
+    Color, DisplayScale, Framebuffer, InputEvent, KeyStroke, KeyboardDock, KeyboardToggleButton,
+    KeyboardVisibility, Rect, TouchId, TouchSwipe, ViewportFramebuffer, VirtualKeyInput,
+    VirtualKeyboard, VirtualKeyboardLayout, VisualPreferences,
 };
 use badger_desktop::{KeyboardLayout, ScreenSize};
 use badger_ps2::{
@@ -540,6 +540,9 @@ enum KeyboardDamage {
     Clean,
     Partial(Rect),
     Full,
+    /// Visibility toggled (`Expanded ↔ Collapsed`) — viewport height changed and requires a full
+    /// redraw of both viewport and optional keyboard dock.
+    LayoutChanged,
 }
 
 impl KeyboardDamage {
@@ -548,6 +551,7 @@ impl KeyboardDamage {
             Self::Clean => Self::Partial(rect),
             Self::Partial(existing) => Self::Partial(existing.union(rect)),
             Self::Full => Self::Full,
+            Self::LayoutChanged => Self::LayoutChanged,
         }
     }
 
@@ -555,30 +559,54 @@ impl KeyboardDamage {
         !matches!(self, Self::Clean)
     }
 
+    const fn needs_full_frame(self) -> bool {
+        matches!(self, Self::LayoutChanged)
+    }
+
     const fn resolve(self, panel: Rect) -> Option<Rect> {
         match self {
             Self::Clean => None,
             Self::Partial(rect) => Some(panel.intersect(rect)),
-            Self::Full => Some(panel),
+            Self::Full | Self::LayoutChanged => Some(panel),
         }
     }
 }
 
-/// Permanently docked bottom on-screen keyboard state enabled strictly when a bare-metal
-/// touchscreen is attached (3 cohesive fields, zero generics, `R14`, `R15`).
+/// Collapsible docked bottom on-screen keyboard state enabled strictly when a bare-metal
+/// touchscreen is attached (4 cohesive fields, zero generics, `R14`, `R15`).
 struct DockedKeyboard {
     keyboard: VirtualKeyboard,
     visual: VisualPreferences,
     damage: KeyboardDamage,
+    visibility: KeyboardVisibility,
 }
 
 impl DockedKeyboard {
-    const fn new() -> Self {
+    const fn new(display_scale: DisplayScale) -> Self {
         Self {
             keyboard: VirtualKeyboard::new(VirtualKeyboardLayout::UsQwerty),
-            visual: VisualPreferences::standard(),
+            visual: VisualPreferences::standard().with_display_scale(display_scale),
             damage: KeyboardDamage::Clean,
+            visibility: KeyboardVisibility::Expanded,
         }
+    }
+
+    const fn visibility(&self) -> KeyboardVisibility {
+        self.visibility
+    }
+
+    const fn is_expanded(&self) -> bool {
+        self.visibility.is_expanded()
+    }
+
+    fn toggle_visibility(&mut self) {
+        self.visibility = self.visibility.toggle();
+        self.keyboard.clear_active_presses();
+        self.damage = KeyboardDamage::LayoutChanged;
+    }
+
+    const fn toggle_button(&self, viewport: Rect) -> Option<KeyboardToggleButton> {
+        KeyboardToggleButton::for_viewport(viewport, self.visual.ui_scale(), self.visibility)
     }
 
     fn sync_layout(&mut self, layout: KeyboardLayout) {
@@ -586,15 +614,25 @@ impl DockedKeyboard {
             KeyboardLayout::UsQwerty => VirtualKeyboardLayout::UsQwerty,
             KeyboardLayout::DeQwertz => VirtualKeyboardLayout::DeQwertz,
         };
-        if self.keyboard.set_layout(desired) {
-            self.damage = KeyboardDamage::Full;
+        if self.keyboard.set_layout(desired) && self.is_expanded() {
+            self.damage = match self.damage {
+                KeyboardDamage::LayoutChanged => KeyboardDamage::LayoutChanged,
+                _ => KeyboardDamage::Full,
+            };
         }
     }
 
     fn sync_visual(&mut self, visual: VisualPreferences) {
         if self.visual != visual {
+            let scale_changed = self.visual.ui_scale() != visual.ui_scale();
             self.visual = visual;
-            self.damage = KeyboardDamage::Full;
+            self.damage = if scale_changed || self.damage.needs_full_frame() {
+                KeyboardDamage::LayoutChanged
+            } else if self.is_expanded() {
+                KeyboardDamage::Full
+            } else {
+                KeyboardDamage::Clean
+            };
         }
     }
 
@@ -602,7 +640,14 @@ impl DockedKeyboard {
         self.damage.is_dirty()
     }
 
+    const fn needs_full_frame(&self) -> bool {
+        self.damage.needs_full_frame()
+    }
+
     fn handle(&mut self, panel: Rect, input: VirtualKeyInput) -> Option<KeyStroke> {
+        if !self.is_expanded() {
+            return None;
+        }
         let before = self.keyboard;
         let outcome = self.keyboard.handle(panel, input);
         if outcome.needs_repaint() {
@@ -613,13 +658,25 @@ impl DockedKeyboard {
         outcome.stroke()
     }
 
+    fn draw_toggle_into(&self, mut fb: &mut dyn Framebuffer, viewport: Rect) {
+        if let Some(button) = self.toggle_button(viewport) {
+            button.draw_into(&mut fb, self.visual.resolved_theme());
+        }
+    }
+
     fn draw_into(&mut self, mut fb: &mut dyn Framebuffer, panel: Rect) {
-        self.keyboard
-            .draw_into(&mut fb, panel, self.visual.resolved_theme());
+        if self.is_expanded() {
+            self.keyboard
+                .draw_into(&mut fb, panel, self.visual.resolved_theme());
+        }
         self.damage = KeyboardDamage::Clean;
     }
 
     fn draw_dirty_into(&mut self, mut fb: &mut dyn Framebuffer, panel: Rect) -> Option<Rect> {
+        if !self.is_expanded() {
+            self.damage = KeyboardDamage::Clean;
+            return None;
+        }
         let dirty = self.damage.resolve(panel)?;
         self.keyboard
             .draw_rect_into(&mut fb, panel, dirty, self.visual.resolved_theme());
@@ -664,25 +721,16 @@ impl<'s> HardwareConsole<'s> {
 
     fn dock(&self) -> KeyboardDock {
         let (w, h) = self.surface.dimensions();
-        KeyboardDock::for_screen(w, h)
-    }
-
-    fn physical_viewport_rect(&self) -> Rect {
-        if self.keyboard.is_some() {
-            self.dock().viewport()
-        } else {
-            let (w, h) = self.surface.dimensions();
-            Rect::new(0, 0, w, h)
-        }
+        let visibility = self
+            .keyboard
+            .as_ref()
+            .map_or(KeyboardVisibility::Collapsed, DockedKeyboard::visibility);
+        KeyboardDock::for_screen_with(w, h, visibility)
     }
 
     pub(crate) fn screen(&self) -> ScreenSize {
-        let phys = self.physical_viewport_rect();
+        let phys = self.dock().viewport();
         ScreenSize::new(phys.width(), phys.height())
-    }
-
-    fn keyboard_panel_rect(&self) -> Rect {
-        self.dock().panel()
     }
 
     fn cursor_needs_refresh(&self) -> bool {
@@ -709,12 +757,19 @@ impl<'s> HardwareConsole<'s> {
     /// advancing press-highlight / hold-to-repeat timers.
     pub(crate) fn next_event(&mut self) -> Option<InputEvent> {
         let now_ms = trap::timer_ticks().saturating_mul(MS_PER_TIMER_TICK);
-        let panel = self.keyboard_panel_rect();
         loop {
+            let dock = self.dock();
+            let viewport = dock.viewport();
+            let panel = dock.panel();
             match self.input.next_event() {
                 Some(ConsoleInputEvent::PointerMoved { .. }) => {}
                 Some(ConsoleInputEvent::TouchMoved { id, x, y }) => {
-                    if self.keyboard.is_some() && panel.contains(x, y) {
+                    if self
+                        .keyboard
+                        .as_ref()
+                        .is_some_and(DockedKeyboard::is_expanded)
+                        && panel.contains(x, y)
+                    {
                         self.swipe.cancel(id);
                     } else if let Some(arrow) = self.swipe.advance(id, x, y) {
                         return Some(InputEvent::plain(arrow));
@@ -736,12 +791,12 @@ impl<'s> HardwareConsole<'s> {
                     }
                 }
                 Some(ConsoleInputEvent::TouchDown { id, x, y }) => {
-                    if let Some(ev) = self.route_touch_down(panel, id, x, y, now_ms) {
+                    if let Some(ev) = self.route_touch_down(viewport, panel, id, x, y, now_ms) {
                         return Some(ev);
                     }
                 }
                 Some(ConsoleInputEvent::Input(InputEvent::PointerClick { x, y })) => {
-                    if let Some(ev) = self.route_pointer_click(panel, x, y, now_ms) {
+                    if let Some(ev) = self.route_pointer_click(viewport, panel, x, y, now_ms) {
                         return Some(ev);
                     }
                 }
@@ -760,6 +815,7 @@ impl<'s> HardwareConsole<'s> {
 
     fn route_touch_down(
         &mut self,
+        viewport: Rect,
         panel: Rect,
         id: TouchId,
         x: u32,
@@ -767,7 +823,15 @@ impl<'s> HardwareConsole<'s> {
         now_ms: u64,
     ) -> Option<InputEvent> {
         if let Some(kbd) = self.keyboard.as_mut() {
-            if panel.contains(x, y) {
+            if kbd
+                .toggle_button(viewport)
+                .is_some_and(|button| button.contains(x, y))
+            {
+                self.swipe.reset();
+                kbd.toggle_visibility();
+                return None;
+            }
+            if kbd.is_expanded() && panel.contains(x, y) {
                 self.swipe.cancel(id);
                 return kbd
                     .handle(panel, VirtualKeyInput::Press { id, x, y, now_ms })
@@ -781,13 +845,22 @@ impl<'s> HardwareConsole<'s> {
 
     fn route_pointer_click(
         &mut self,
+        viewport: Rect,
         panel: Rect,
         x: u32,
         y: u32,
         now_ms: u64,
     ) -> Option<InputEvent> {
         if let Some(kbd) = self.keyboard.as_mut() {
-            if panel.contains(x, y) {
+            if kbd
+                .toggle_button(viewport)
+                .is_some_and(|button| button.contains(x, y))
+            {
+                self.swipe.reset();
+                kbd.toggle_visibility();
+                return None;
+            }
+            if kbd.is_expanded() && panel.contains(x, y) {
                 return kbd
                     .handle(panel, VirtualKeyInput::Click { x, y, now_ms })
                     .map(InputEvent::Key);
@@ -796,9 +869,32 @@ impl<'s> HardwareConsole<'s> {
         Some(InputEvent::PointerClick { x, y })
     }
 
+    fn paint_viewport_with_toggle<F: FnOnce(&mut dyn Framebuffer)>(
+        fb: &mut dyn Framebuffer,
+        keyboard: Option<&DockedKeyboard>,
+        viewport_rect: Rect,
+        paint: F,
+    ) {
+        match keyboard {
+            Some(kbd) if kbd.is_expanded() => {
+                {
+                    let mut viewport = ViewportFramebuffer::new(&mut *fb, viewport_rect);
+                    paint(&mut viewport);
+                }
+                kbd.draw_toggle_into(fb, viewport_rect);
+            }
+            Some(kbd) => {
+                paint(fb);
+                kbd.draw_toggle_into(fb, viewport_rect);
+            }
+            None => paint(fb),
+        }
+    }
+
     pub(crate) fn present_full<F: FnOnce(&mut dyn Framebuffer)>(&mut self, paint: F) {
-        let viewport_rect = self.physical_viewport_rect();
-        let panel_rect = self.keyboard_panel_rect();
+        let dock = self.dock();
+        let viewport_rect = dock.viewport();
+        let panel_rect = dock.panel();
         let keyboard = &mut self.keyboard;
         Self::present_pass(
             self.surface,
@@ -806,14 +902,9 @@ impl<'s> HardwareConsole<'s> {
             self.input.cursor(),
             self.input.cursor_visibility(),
             |fb| {
+                Self::paint_viewport_with_toggle(fb, keyboard.as_ref(), viewport_rect, paint);
                 if let Some(kbd) = keyboard.as_mut() {
-                    {
-                        let mut viewport = ViewportFramebuffer::new(&mut *fb, viewport_rect);
-                        paint(&mut viewport);
-                    }
                     kbd.draw_into(fb, panel_rect);
-                } else {
-                    paint(fb);
                 }
                 PresentPlan::All
             },
@@ -868,7 +959,11 @@ impl<'s> HardwareConsole<'s> {
         paint_media: M,
     ) {
         let keyboard_dirty = self.keyboard.as_ref().is_some_and(DockedKeyboard::is_dirty);
-        if matches!(demand, FrameDemand::FullFrame) {
+        let keyboard_full_frame = self
+            .keyboard
+            .as_ref()
+            .is_some_and(DockedKeyboard::needs_full_frame);
+        if matches!(demand, FrameDemand::FullFrame) || keyboard_full_frame {
             self.present_full(paint);
             return;
         }
@@ -888,8 +983,9 @@ impl<'s> HardwareConsole<'s> {
             return;
         }
 
-        let viewport_rect = self.physical_viewport_rect();
-        let panel_rect = self.keyboard_panel_rect();
+        let dock = self.dock();
+        let viewport_rect = dock.viewport();
+        let panel_rect = dock.panel();
         let keyboard = &mut self.keyboard;
         Self::present_pass(
             self.surface,
@@ -897,21 +993,28 @@ impl<'s> HardwareConsole<'s> {
             self.input.cursor(),
             self.input.cursor_visibility(),
             |fb| {
-                let has_keyboard = keyboard.is_some();
+                let has_expanded_keyboard =
+                    keyboard.as_ref().is_some_and(DockedKeyboard::is_expanded);
                 let primary_region = match demand {
                     FrameDemand::Idle => None,
                     FrameDemand::ViewportOnly => {
-                        if has_keyboard {
-                            let mut viewport = ViewportFramebuffer::new(&mut *fb, viewport_rect);
-                            paint(&mut viewport);
+                        Self::paint_viewport_with_toggle(
+                            fb,
+                            keyboard.as_ref(),
+                            viewport_rect,
+                            paint,
+                        );
+                        if has_expanded_keyboard {
                             Some(viewport_rect)
                         } else {
-                            paint(fb);
+                            if let Some(kbd) = keyboard.as_mut() {
+                                let _ = kbd.draw_dirty_into(fb, panel_rect);
+                            }
                             return PresentPlan::All;
                         }
                     }
                     FrameDemand::MediaOnly => {
-                        let painted = if has_keyboard {
+                        let painted = if has_expanded_keyboard {
                             let mut viewport = ViewportFramebuffer::new(&mut *fb, viewport_rect);
                             paint_media(&mut viewport)
                         } else {
@@ -927,13 +1030,21 @@ impl<'s> HardwareConsole<'s> {
                                 )
                                 .intersect(viewport_rect),
                             )
-                        } else if has_keyboard {
-                            let mut viewport = ViewportFramebuffer::new(&mut *fb, viewport_rect);
-                            paint(&mut viewport);
-                            Some(viewport_rect)
                         } else {
-                            paint(fb);
-                            return PresentPlan::All;
+                            Self::paint_viewport_with_toggle(
+                                fb,
+                                keyboard.as_ref(),
+                                viewport_rect,
+                                paint,
+                            );
+                            if has_expanded_keyboard {
+                                Some(viewport_rect)
+                            } else {
+                                if let Some(kbd) = keyboard.as_mut() {
+                                    let _ = kbd.draw_dirty_into(fb, panel_rect);
+                                }
+                                return PresentPlan::All;
+                            }
                         }
                     }
                     FrameDemand::FullFrame => unreachable!(),
@@ -1033,9 +1144,12 @@ impl<'a> HardwareConsoleHost<'a> {
 
         let mut usb_input =
             UsbXhciProbe::new(self.boot_info, self.phys_offset, self.topology).probe(width, height);
+        let display_scale = DisplayScale::for_dimensions(width, height);
         let mut i2c_touch =
             X86I2cTouchDiscovery::new(self.phys_offset, self.topology).attach(width, height);
-        let docked_keyboard = i2c_touch.as_ref().map(|_| DockedKeyboard::new());
+        let docked_keyboard = i2c_touch
+            .as_ref()
+            .map(|_| DockedKeyboard::new(display_scale));
 
         let mut combined = CombinedConsoleInput::new(
             [
@@ -1051,7 +1165,6 @@ impl<'a> HardwareConsoleHost<'a> {
                 .map(|input| input as &mut dyn ConsoleInput),
             (width / 2, height / 2),
         );
-        let display_scale = DisplayScale::for_dimensions(width, height);
         let console = HardwareConsole::new(
             surface,
             &mut combined,

@@ -977,7 +977,7 @@ impl OverlayGeometry {
         self.power_modal
     }
 
-    /// Bottom context-aware `CapsLock` + `WASD` hint bar (`None` in Fullscreen).
+    /// Persistent bottom context-aware shortcut bar (remains visible in Fullscreen).
     #[must_use]
     pub const fn command_bar(self) -> Option<Rect> {
         self.command_bar
@@ -1107,7 +1107,7 @@ pub enum HitRegion {
     SplitRightCard,
     /// Bottom-right resize triangle handle of the right-side `Split` app card.
     SplitRightResizeGrip,
-    /// Bottom context-aware `CapsLock` + `WASD` command bar.
+    /// Persistent bottom context-aware shortcut bar.
     CommandBar,
     /// Open background canvas.
     Canvas,
@@ -1321,17 +1321,26 @@ impl DesktopLayoutMetrics {
         let screen = Rect::new(0, 0, width, height);
         let power_modal =
             PowerModalGeometry::compute_with_ui_scale(screen, PowerAction::ALL.len(), ui_scale);
+        let command_bar = ui_scale.command_bar_rect(screen);
+        let cmd_h = match command_bar {
+            Some(bar) => bar.height(),
+            None => 0,
+        };
+        let stage_h = height.saturating_sub(cmd_h);
 
         if workspace.is_fullscreen() {
+            let stage_area = Rect::new(0, 0, width, stage_h);
             let intent_w = width.saturating_mul(56) / 100;
             let intent_x = width.saturating_sub(intent_w) / 2;
-            let intent_h = 144u32.saturating_add(extra.saturating_mul(72)).min(height);
+            let intent_h = 144u32
+                .saturating_add(extra.saturating_mul(72))
+                .min(stage_h.saturating_sub(24));
             let intent_panel = Rect::new(intent_x, 24, intent_w.max(160).min(width), intent_h);
             return Self::new(
                 screen,
-                StageGeometry::with_ui_scale(screen, screen, None, None, ui_scale),
+                StageGeometry::with_ui_scale(stage_area, stage_area, None, None, ui_scale),
                 None,
-                OverlayGeometry::new(intent_panel, power_modal, None),
+                OverlayGeometry::new(intent_panel, power_modal, command_bar),
             );
         }
 
@@ -1342,9 +1351,9 @@ impl DesktopLayoutMetrics {
             RailMode::Hidden => 0,
         };
         let canvas_w = width.saturating_sub(rail_width);
-        let canvas = Rect::new(0, 0, canvas_w, height);
+        let canvas = Rect::new(0, 0, canvas_w, stage_h);
         let rail = if rail_width > 0 {
-            Some(Rect::new(canvas_w, 0, rail_width, height))
+            Some(Rect::new(canvas_w, 0, rail_width, stage_h))
         } else {
             None
         };
@@ -1356,19 +1365,8 @@ impl DesktopLayoutMetrics {
         let top_bar =
             LeftFlushedStatusTopBar::new(&responsive as &dyn TopBarLayout).resolve(canvas);
 
-        let cmd_h = if height >= 160 {
-            ui_scale.command_bar_height()
-        } else {
-            0
-        };
-        let command_bar = if cmd_h > 0 {
-            Some(Rect::new(0, height.saturating_sub(cmd_h), canvas_w, cmd_h))
-        } else {
-            None
-        };
-
-        let top_pad = top_bar.content_top().min(height.saturating_sub(cmd_h));
-        let bottom_pad = cmd_h.saturating_add(14);
+        let top_pad = top_bar.content_top().min(stage_h);
+        let bottom_pad = cmd_h.saturating_add(10);
         let side_pad = (canvas_w / 18).clamp(12, 32);
         let content_w = canvas_w.saturating_sub(side_pad.saturating_mul(2));
         let content_h = height.saturating_sub(top_pad.saturating_add(bottom_pad));
