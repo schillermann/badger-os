@@ -13,8 +13,9 @@ pub mod strings;
 pub use controls::{
     AbsentControls, AltShortcutControls, CardHeaderControls, CardHeaderPointerControls,
     ControlsChain, DesktopCommand, DesktopControls, DesktopKeyControls, DirectRegionControls,
-    ErrorModalControls, GlobalNavControls, InputEvent, KeyCap, KeyCode, KeyStroke, Modifiers,
-    PointerControls, PowerModalControls, PowerModalPointerControls, ResizeControls, SearchControls,
+    ErrorModalControls, GlobalNavControls, InputEvent, IntentPointerControls, IntentPointerMode,
+    KeyCap, KeyCode, KeyStroke, Modifiers, PointerControls, PowerModalControls,
+    PowerModalPointerControls, RailPointerControls, ResizeControls, SearchControls,
     ShortcutPopupControls, SplitFocusControls, StatusPillControls, TaskRailControls,
 };
 pub use gate::{

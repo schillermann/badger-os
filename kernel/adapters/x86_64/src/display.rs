@@ -5,8 +5,9 @@ use core::arch::asm;
 use core::sync::atomic::{compiler_fence, Ordering};
 
 use badger_compositor::{
-    Color, Framebuffer, InputEvent, KeyStroke, KeyboardDock, Rect, ViewportFramebuffer,
-    VirtualKeyInput, VirtualKeyboard, VirtualKeyboardLayout, VisualPreferences,
+    Color, DisplayScale, Framebuffer, InputEvent, KeyStroke, KeyboardDock, Rect,
+    ViewportFramebuffer, VirtualKeyInput, VirtualKeyboard, VirtualKeyboardLayout,
+    VisualPreferences,
 };
 use badger_desktop::{KeyboardLayout, ScreenSize};
 use badger_ps2::{
@@ -169,8 +170,12 @@ pub(crate) enum CursorVisibility {
     Hidden,
 }
 
-/// Dimensions of the crisp arrow pointer sprite (`12×12` pixels).
+/// Dimensions of the crisp arrow pointer sprite (`12×12` logical pixels).
 const CURSOR_SIZE: usize = 12;
+/// Maximum integer HiDPI scale supported by [`CursorOverlay`] (`3×` = `36×36` physical pixels).
+const MAX_CURSOR_SCALE: usize = 3;
+/// Maximum physical edge length of the scaled cursor sprite.
+const MAX_CURSOR_DIM: usize = CURSOR_SIZE * MAX_CURSOR_SCALE;
 
 /// 12×12 crisp arrow pointer mask: `0` = transparent, `1` = black outline, `2` = white fill.
 const CURSOR_BITMAP: [[u8; CURSOR_SIZE]; CURSOR_SIZE] = [
@@ -188,19 +193,34 @@ const CURSOR_BITMAP: [[u8; CURSOR_SIZE]; CURSOR_SIZE] = [
     [0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0],
 ];
 
-/// Saved-patch software cursor sprite avoiding full-screen redraws on pure touchpad movement and
-/// automatically hiding when touchscreen input is active (2 cohesive fields, zero naked `bool`).
+/// Saved-patch software cursor sprite avoiding full-screen redraws on pure touchpad movement,
+/// scaling crisply on HiDPI panels, and automatically hiding on touchscreen input (3 cohesive
+/// fields, zero naked `bool`).
 pub(crate) struct CursorOverlay {
+    scale: u32,
     drawn_at: Option<(u32, u32)>,
-    saved: [u32; CURSOR_SIZE * CURSOR_SIZE],
+    saved: [u32; MAX_CURSOR_DIM * MAX_CURSOR_DIM],
 }
 
 impl CursorOverlay {
-    pub(crate) const fn new() -> Self {
+    pub(crate) const fn new(display_scale: DisplayScale) -> Self {
+        let f = display_scale.factor();
+        let clamped = if f < 1 {
+            1
+        } else if f > MAX_CURSOR_SCALE as u32 {
+            MAX_CURSOR_SCALE as u32
+        } else {
+            f
+        };
         Self {
+            scale: clamped,
             drawn_at: None,
-            saved: [0; CURSOR_SIZE * CURSOR_SIZE],
+            saved: [0; MAX_CURSOR_DIM * MAX_CURSOR_DIM],
         }
+    }
+
+    const fn dim(&self) -> usize {
+        CURSOR_SIZE * (self.scale as usize)
     }
 
     const fn needs_update(&self, visibility: CursorVisibility, x: u32, y: u32) -> bool {
@@ -213,40 +233,46 @@ impl CursorOverlay {
         }
     }
 
-    const fn patch_rect(x: u32, y: u32) -> Rect {
-        Rect::new(x, y, CURSOR_SIZE as u32, CURSOR_SIZE as u32)
+    const fn patch_rect(&self, x: u32, y: u32) -> Rect {
+        let d = self.dim() as u32;
+        Rect::new(x, y, d, d)
     }
 
     fn restore(&mut self, fb: &mut dyn Framebuffer) -> Option<Rect> {
         let (x, y) = self.drawn_at.take()?;
-        for dy in 0..CURSOR_SIZE {
-            for dx in 0..CURSOR_SIZE {
+        let dim = self.dim();
+        for dy in 0..dim {
+            for dx in 0..dim {
                 let px = x.saturating_add(dx as u32);
                 let py = y.saturating_add(dy as u32);
                 if px < fb.width() && py < fb.height() {
                     fb.put_pixel(
                         px,
                         py,
-                        Color::from_argb_u32(self.saved[dy * CURSOR_SIZE + dx]),
+                        Color::from_argb_u32(self.saved[dy * MAX_CURSOR_DIM + dx]),
                     );
                 }
             }
         }
-        Some(Self::patch_rect(x, y))
+        Some(self.patch_rect(x, y))
     }
 
     fn paint_at(&mut self, fb: &mut dyn Framebuffer, x: u32, y: u32) -> Rect {
         let _ = self.restore(fb);
         let outline = Color::rgb(0x10, 0x14, 0x1A);
         let fill = Color::rgb(0xFF, 0xFF, 0xFF);
-        for (dy, row) in CURSOR_BITMAP.iter().enumerate() {
-            for (dx, &pixel_kind) in row.iter().enumerate() {
+        let scale = self.scale as usize;
+        let dim = self.dim();
+        for dy in 0..dim {
+            let src_y = dy / scale;
+            for dx in 0..dim {
+                let src_x = dx / scale;
                 let px = x.saturating_add(dx as u32);
                 let py = y.saturating_add(dy as u32);
-                let idx = dy * CURSOR_SIZE + dx;
+                let idx = dy * MAX_CURSOR_DIM + dx;
                 if px < fb.width() && py < fb.height() {
                     self.saved[idx] = fb.get_pixel(px, py).raw();
-                    match pixel_kind {
+                    match CURSOR_BITMAP[src_y][src_x] {
                         1 => fb.put_pixel(px, py, outline),
                         2 => fb.put_pixel(px, py, fill),
                         _ => {}
@@ -257,7 +283,7 @@ impl CursorOverlay {
             }
         }
         self.drawn_at = Some((x, y));
-        Self::patch_rect(x, y)
+        self.patch_rect(x, y)
     }
 
     fn paint_if_visible(
@@ -604,24 +630,28 @@ impl<'s> HardwareConsole<'s> {
         }
     }
 
+    pub(crate) fn display_scale(&self) -> DisplayScale {
+        let (w, h) = self.surface.dimensions();
+        DisplayScale::for_dimensions(w, h)
+    }
+
     fn dock(&self) -> KeyboardDock {
         let (w, h) = self.surface.dimensions();
         KeyboardDock::for_screen(w, h)
     }
 
-    pub(crate) fn screen(&self) -> ScreenSize {
-        let (w, h) = self.surface.dimensions();
-        let view_h = if self.keyboard.is_some() {
-            self.dock().viewport_height()
+    fn physical_viewport_rect(&self) -> Rect {
+        if self.keyboard.is_some() {
+            self.dock().viewport()
         } else {
-            h
-        };
-        ScreenSize::new(w, view_h)
+            let (w, h) = self.surface.dimensions();
+            Rect::new(0, 0, w, h)
+        }
     }
 
-    fn viewport_rect(&self) -> Rect {
-        let size = self.screen();
-        Rect::new(0, 0, size.width(), size.height())
+    pub(crate) fn screen(&self) -> ScreenSize {
+        let phys = self.physical_viewport_rect();
+        ScreenSize::new(phys.width(), phys.height())
     }
 
     fn keyboard_panel_rect(&self) -> Rect {
@@ -709,7 +739,7 @@ impl<'s> HardwareConsole<'s> {
     }
 
     pub(crate) fn present_full<F: FnOnce(&mut dyn Framebuffer)>(&mut self, paint: F) {
-        let viewport_rect = self.viewport_rect();
+        let viewport_rect = self.physical_viewport_rect();
         let panel_rect = self.keyboard_panel_rect();
         let keyboard = &mut self.keyboard;
         Self::present_under_cursor(
@@ -737,7 +767,7 @@ impl<'s> HardwareConsole<'s> {
             self.present_full(paint);
             return;
         }
-        let viewport_rect = self.viewport_rect();
+        let viewport_rect = self.physical_viewport_rect();
         Self::present_under_cursor(
             self.surface,
             &mut self.cursor,
@@ -925,7 +955,7 @@ impl<'a> HardwareConsoleHost<'a> {
         let console = HardwareConsole::new(
             surface,
             &mut combined,
-            CursorOverlay::new(),
+            CursorOverlay::new(DisplayScale::for_dimensions(width, height)),
             docked_keyboard,
         );
         Some(session(console))

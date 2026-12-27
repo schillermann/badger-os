@@ -33,7 +33,10 @@ use crate::library::{
     LibraryUiStrings,
 };
 use crate::operator::{OperatorConsoleApp, OperatorNotice, OperatorRequest, OperatorUserList};
-use crate::settings::{AccessibilitySettingsUi, HostUiStrings, SharedSettings};
+use crate::settings::{
+    AccessibilitySettingsUi, DisplayPreservingSettings, HostUiStrings, RealmSettingsStore,
+    SettingsItem, SettingsStore, SharedSettings,
+};
 
 /// Deterministic `badger-store` catalog root ID for user notes persisted across reboots.
 pub const NOTE_CATALOG_ROOT: RootId = RootId::new(0x0002_0001);
@@ -391,21 +394,40 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<'_, MAX_SLOTS> {
                     true
                 }
                 AppInput::Action(1) => {
-                    self.settings.set(self.settings.get().cycle_theme());
+                    self.settings.set(
+                        self.settings
+                            .get()
+                            .with_selected(SettingsItem::Theme)
+                            .cycle_theme(),
+                    );
                     true
                 }
                 AppInput::Action(2) => {
-                    self.settings.set(self.settings.get().cycle_text_scale());
+                    self.settings.set(
+                        self.settings
+                            .get()
+                            .with_selected(SettingsItem::TextSize)
+                            .cycle_text_scale(),
+                    );
                     true
                 }
                 AppInput::Action(3) => {
-                    let next = self.settings.get().cycle_language();
+                    let next = self
+                        .settings
+                        .get()
+                        .with_selected(SettingsItem::Language)
+                        .cycle_language();
                     self.settings.set(next);
                     self.set_language(next.language());
                     true
                 }
                 AppInput::Action(4) => {
-                    self.settings.set(self.settings.get().cycle_keyboard());
+                    self.settings.set(
+                        self.settings
+                            .get()
+                            .with_selected(SettingsItem::Keyboard)
+                            .cycle_keyboard(),
+                    );
                     true
                 }
                 _ => false,
@@ -799,6 +821,23 @@ impl<'a> HostedApps<'a> {
 
     pub(crate) fn take_pending_open(&mut self) -> Option<ContentOpenRequest> {
         self.library.take_pending_open()
+    }
+
+    pub(crate) fn reload_user_settings(&mut self) -> bool {
+        let display_scale = self.settings.get().visual().display_scale();
+        let mut realm_store = RealmSettingsStore::new(&mut self.body_search.store);
+        let mut preserving = DisplayPreservingSettings::new(&mut realm_store, display_scale);
+        if let Ok(Some(restored)) = preserving.load() {
+            self.settings.set(restored);
+            self.set_language(restored.language());
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn object_store_mut(&mut self) -> &mut dyn ObjectStore {
+        &mut self.body_search.store
     }
 
     pub(crate) fn reset_session(&mut self) {

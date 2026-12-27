@@ -751,3 +751,346 @@ fn live_demo_boots_to_desktop_resumes_passwordlessly_on_lockscreen_and_authentic
         Some(PowerTransition::Restart)
     );
 }
+
+#[test]
+fn settings_record_and_decorator_stack_preserve_display_scale_and_suppress_redundant_saves() {
+    use badger_abi::LanguageTag;
+    use badger_compositor::{DisplayScale, TextScale, ThemeMode, VisualPreferences};
+
+    use crate::{
+        ChangedOnlySettingsStore, DisplayPreservingSettings, FakeSettingsStore, KeyboardLayout,
+        MirroredSettingsStore, NullSettingsStore, SettingsItem, SettingsRecord, SettingsState,
+        SettingsStore, SettingsStoreFault, SharedSettings, SETTINGS_WIRE_BYTES,
+    };
+
+    // 1. SettingsRecord round-trips every persistable preference cleanly.
+    let custom = SettingsState::from_parts(
+        VisualPreferences::with_display_scale(
+            VisualPreferences::new(ThemeMode::HighContrast, TextScale::ExtraLarge),
+            DisplayScale::new(2),
+        ),
+        LanguageTag::DE,
+        KeyboardLayout::DeQwertz,
+        SettingsItem::Language,
+    );
+    let record = SettingsRecord::of(custom);
+    assert_eq!(record.as_bytes().len(), SETTINGS_WIRE_BYTES);
+    let parsed = SettingsRecord::parse(record.as_bytes()).expect("valid record");
+    assert!(parsed.to_settings().persisted_eq(custom));
+    // Hardware DisplayScale is never baked into the persisted record.
+    assert_eq!(
+        parsed.to_settings().visual().display_scale(),
+        DisplayScale::native()
+    );
+
+    // 2. Boundary validation strictly rejects corrupt magic, version, length, and discriminants.
+    assert_eq!(
+        SettingsRecord::parse(&record.as_bytes()[..10]),
+        Err(SettingsStoreFault::CorruptRecord)
+    );
+    let mut bad_magic = *record.as_bytes();
+    bad_magic[0] ^= 0xFF;
+    assert_eq!(
+        SettingsRecord::parse(&bad_magic),
+        Err(SettingsStoreFault::CorruptRecord)
+    );
+    let mut bad_ver = *record.as_bytes();
+    bad_ver[8] = 99;
+    assert_eq!(
+        SettingsRecord::parse(&bad_ver),
+        Err(SettingsStoreFault::CorruptRecord)
+    );
+    let mut bad_theme = *record.as_bytes();
+    bad_theme[10] = 7;
+    assert_eq!(
+        SettingsRecord::parse(&bad_theme),
+        Err(SettingsStoreFault::CorruptRecord)
+    );
+    let mut bad_scale = *record.as_bytes();
+    bad_scale[11] = 3;
+    assert_eq!(
+        SettingsRecord::parse(&bad_scale),
+        Err(SettingsStoreFault::CorruptRecord)
+    );
+    let mut bad_lang = *record.as_bytes();
+    bad_lang[12] = 4;
+    assert_eq!(
+        SettingsRecord::parse(&bad_lang),
+        Err(SettingsStoreFault::CorruptRecord)
+    );
+    let mut bad_kb = *record.as_bytes();
+    bad_kb[13] = 2;
+    assert_eq!(
+        SettingsRecord::parse(&bad_kb),
+        Err(SettingsStoreFault::CorruptRecord)
+    );
+
+    // 3. Zero-tower &mut dyn SettingsStore decorators compose cleanly:
+    //    ChangedOnlySettingsStore -> MirroredSettingsStore -> (primary, mirror)
+    //    DisplayPreservingSettings -> FakeSettingsStore
+    let mut primary = FakeSettingsStore::new();
+    let mut mirror = FakeSettingsStore::new();
+    let baseline = SettingsState::standard().with_display_scale(DisplayScale::new(2));
+    {
+        let mut mirrored = MirroredSettingsStore::new(&mut primary, &mut mirror);
+        let mut guarded = ChangedOnlySettingsStore::new(&mut mirrored, baseline);
+        // Transient cursor/selection changes must NOT trigger disk writes.
+        let cursor_only = baseline.with_selected(SettingsItem::Keyboard);
+        guarded.save(cursor_only).unwrap();
+    }
+    assert_eq!(primary.saves(), 0);
+    assert_eq!(mirror.saves(), 0);
+
+    {
+        let mut mirrored = MirroredSettingsStore::new(&mut primary, &mut mirror);
+        let mut guarded = ChangedOnlySettingsStore::new(&mut mirrored, baseline);
+        // Actual user preference change writes once to both primary and mirror.
+        guarded.save(custom).unwrap();
+        // Saving the same persisted state again is suppressed.
+        guarded
+            .save(custom.with_selected(SettingsItem::Theme))
+            .unwrap();
+    }
+    assert_eq!(primary.saves(), 1);
+    assert_eq!(mirror.saves(), 1);
+
+    // 4. DisplayPreservingSettings re-attaches live hardware DisplayScale on load.
+    let restored = DisplayPreservingSettings::new(&mut primary, DisplayScale::new(2))
+        .load()
+        .unwrap()
+        .expect("saved settings");
+    assert!(restored.persisted_eq(custom));
+    assert_eq!(restored.visual().display_scale(), DisplayScale::new(2));
+
+    // 5. NullSettingsStore acts as a zero-write mirror (Live Demo mode).
+    let mut null = NullSettingsStore::new();
+    assert_eq!(null.load().unwrap(), None);
+    null.save(custom).unwrap();
+    assert_eq!(null.load().unwrap(), None);
+
+    // 6. SharedSettings::reset() resets user preferences while preserving hardware DisplayScale.
+    let shared = SharedSettings::new(custom);
+    shared.reset();
+    let after_reset = shared.get();
+    assert_eq!(after_reset.visual().theme(), ThemeMode::Light);
+    assert_eq!(after_reset.visual().text_scale(), TextScale::Standard);
+    assert_eq!(after_reset.visual().display_scale(), DisplayScale::new(2));
+}
+
+#[test]
+fn direct_touch_controls_tap_settings_rows_intent_proposals_and_rail_tiles() {
+    use badger_abi::LanguageTag;
+    use badger_compositor::{
+        AppHost, DesktopLayoutMetrics, DisplayScale, Rect, ResponsiveSplitLayout, SearchVisibility,
+        SoftWrappedLayout, StatusBarLayout, TextScale, ThemeMode, UiGeometry, UiLayout,
+    };
+    use badger_workspace::RailMode;
+
+    let screen = ScreenSize::new(2160, 893);
+    let mut disk = FakeRamDisk::<128>::new();
+    let dyn_disk: &mut dyn StoreBlockDevice = &mut disk;
+    let store = LogStore::<&mut dyn StoreBlockDevice, 128, 32, 32, 8>::format(dyn_disk, 6).unwrap();
+    let vault_cell = RefCell::new(EncryptedRealmVault::<_, _, 8, 8, 4, 8, 1024, 1536>::open(
+        store,
+        ChaCha20Poly1305::new(),
+        0x7007_0001,
+    ));
+    let demo = AccountVault::new(&mut *vault_cell.borrow_mut())
+        .provision_live_demo(0x7007_0001)
+        .unwrap();
+    let dyn_store: &RefCell<dyn ObjectStore + '_> = &vault_cell;
+    let dyn_vault: &RefCell<dyn PersistentRealmVault + '_> = &vault_cell;
+    let mut storage = DesktopStorageSlots::new();
+    let mut host_slot = DesktopHostSlot::new();
+    let mounted = MountedDesktop::mount(dyn_store, &mut storage, &mut host_slot).unwrap();
+    let mut gated = GatedDesktop::live_demo_welcome(
+        mounted,
+        FakeMachinePower::new(),
+        dyn_vault,
+        demo,
+        WelcomeNote::new("Touch Welcome", "Live", "Tap targets"),
+    );
+    gated.set_display_scale(DisplayScale::for_dimensions(2160, 1440));
+    assert_eq!(gated.active_visual().ui_scale().factor(), 2);
+
+    // 1. Open Settings via top-left gear icon tap.
+    let metrics0 = DesktopLayoutMetrics::compute_with_ui_scale(
+        screen.width(),
+        screen.height(),
+        gated.active_desktop().unwrap().workspace(),
+        gated.active_visual().ui_scale(),
+    );
+    let gear = metrics0
+        .pill()
+        .expect("pill")
+        .settings_button()
+        .expect("settings button");
+    assert!(gated.apply(
+        InputEvent::click(gear.x() + gear.width() / 2, gear.y() + gear.height() / 2),
+        screen
+    ));
+    let settings_id = gated
+        .active_desktop()
+        .unwrap()
+        .workspace()
+        .focused_id()
+        .expect("settings task");
+
+    // 2. Tap the Text Size row (row index 2, action 2) and Language row (action 3) directly —
+    //    zero keyboard W/S stepping required!
+    let ui_scale = gated.active_visual().ui_scale();
+    let metrics1 = DesktopLayoutMetrics::compute_with_ui_scale(
+        screen.width(),
+        screen.height(),
+        gated.active_desktop().unwrap().workspace(),
+        ui_scale,
+    );
+    let primary1 = metrics1.stage().primary_card();
+    let header_h1 = ui_scale.card_header_height();
+    let body = Rect::new(
+        primary1.x(),
+        primary1.y().saturating_add(header_h1),
+        primary1.width(),
+        primary1.height().saturating_sub(header_h1),
+    );
+    let tree = gated.apps().ui_tree(settings_id).unwrap().unwrap();
+    let base = UiLayout::with_ui_scale(&tree, body, ui_scale);
+    let wrapped = SoftWrappedLayout::with_ui_scale(base, &tree, body, ui_scale);
+    let split = ResponsiveSplitLayout::with_ui_scale(wrapped, &tree, body, ui_scale);
+    let rects = StatusBarLayout::with_ui_scale(split, &tree, body, ui_scale).rects();
+    let text_size_rect = rects.get(2).expect("Text Size action row");
+    assert!(gated.apply(
+        InputEvent::click(
+            text_size_rect.x() + text_size_rect.width() / 2,
+            text_size_rect.y() + text_size_rect.height() / 2,
+        ),
+        screen
+    ));
+    assert_eq!(gated.active_visual().text_scale(), TextScale::Large);
+    assert_eq!(gated.active_visual().ui_scale().factor(), 3);
+
+    // Recompute layout at the new UiScale=3 and tap Language row directly.
+    let ui_scale_lg = gated.active_visual().ui_scale();
+    let metrics2 = DesktopLayoutMetrics::compute_with_ui_scale(
+        screen.width(),
+        screen.height(),
+        gated.active_desktop().unwrap().workspace(),
+        ui_scale_lg,
+    );
+    let primary2 = metrics2.stage().primary_card();
+    let header_h2 = ui_scale_lg.card_header_height();
+    let body_lg = Rect::new(
+        primary2.x(),
+        primary2.y().saturating_add(header_h2),
+        primary2.width(),
+        primary2.height().saturating_sub(header_h2),
+    );
+    let tree_lg = gated.apps().ui_tree(settings_id).unwrap().unwrap();
+    let base_lg = UiLayout::with_ui_scale(&tree_lg, body_lg, ui_scale_lg);
+    let wrapped_lg = SoftWrappedLayout::with_ui_scale(base_lg, &tree_lg, body_lg, ui_scale_lg);
+    let split_lg = ResponsiveSplitLayout::with_ui_scale(wrapped_lg, &tree_lg, body_lg, ui_scale_lg);
+    let rects_lg = StatusBarLayout::with_ui_scale(split_lg, &tree_lg, body_lg, ui_scale_lg).rects();
+    let lang_rect = rects_lg.get(3).expect("Language action row");
+    assert!(gated.apply(
+        InputEvent::click(
+            lang_rect.x() + lang_rect.width() / 2,
+            lang_rect.y() + lang_rect.height() / 2,
+        ),
+        screen
+    ));
+    assert_eq!(gated.active_language(), LanguageTag::DE);
+    assert_eq!(gated.active_visual().theme(), ThemeMode::Light);
+
+    // 3. Tap Search Bar to open overlay Intent Search, then tap outside -> dismisses cleanly!
+    let search_bar = metrics2.top_bar().expect("top bar").search_bar();
+    assert!(gated.apply(
+        InputEvent::click(
+            search_bar.x() + search_bar.width() / 2,
+            search_bar.y() + search_bar.height() / 2,
+        ),
+        screen
+    ));
+    assert_eq!(
+        gated.active_desktop().unwrap().search_visibility(),
+        SearchVisibility::Open
+    );
+    // Tap bottom-right outside search panel and chrome triggers -> IntentPointerControls dismisses.
+    assert!(gated.apply(
+        InputEvent::click(screen.width() - 20, screen.height() - 120),
+        screen
+    ));
+    assert_eq!(
+        gated.active_desktop().unwrap().search_visibility(),
+        SearchVisibility::Closed
+    );
+
+    // 4. Open Search again, type "2+2", tap proposal row 0 directly -> spawns Calculator!
+    assert!(gated.apply(
+        InputEvent::click(
+            search_bar.x() + search_bar.width() / 2,
+            search_bar.y() + search_bar.height() / 2,
+        ),
+        screen
+    ));
+    type_str(&mut gated, screen, "2+2");
+    let intent_panel = metrics2.overlays().intent_panel();
+    let row0_y = intent_panel.y() + ui_scale_lg.intent_row_height() / 2;
+    let row0_x = intent_panel.x() + intent_panel.width() / 2;
+    assert!(gated.apply(InputEvent::click(row0_x, row0_y), screen));
+    assert_eq!(
+        gated.active_desktop().unwrap().search_visibility(),
+        SearchVisibility::Closed
+    );
+    let focused_after_proposal = gated
+        .active_desktop()
+        .unwrap()
+        .workspace()
+        .focused_id()
+        .unwrap();
+    assert_eq!(
+        gated
+            .active_desktop()
+            .unwrap()
+            .workspace()
+            .task(focused_after_proposal)
+            .unwrap()
+            .kind(),
+        badger_workspace::TaskKind::Calculator
+    );
+
+    // 5. Expand Active Tasks Rail (`Alt+R` -> `RailMode::Expanded`), tap tile 0 directly ->
+    //    switches focus back to the first task via RailPointerControls!
+    assert!(gated.apply(InputEvent::alt('r'), screen));
+    assert_eq!(
+        gated.active_desktop().unwrap().workspace().rail_mode(),
+        RailMode::Expanded
+    );
+    let metrics_rail = DesktopLayoutMetrics::compute_with_ui_scale(
+        screen.width(),
+        screen.height(),
+        gated.active_desktop().unwrap().workspace(),
+        ui_scale_lg,
+    );
+    let rail = metrics_rail.stage().rail().expect("expanded rail");
+    let tile0_x = rail.x() + rail.width() / 2;
+    let tile0_y =
+        rail.y() + ui_scale_lg.rail_tiles_top_offset() + ui_scale_lg.rail_tile_height() / 2;
+    assert!(gated.apply(InputEvent::click(tile0_x, tile0_y), screen));
+    let switched_id = gated
+        .active_desktop()
+        .unwrap()
+        .workspace()
+        .focused_id()
+        .unwrap();
+    assert_ne!(switched_id, focused_after_proposal);
+    assert_eq!(
+        gated
+            .active_desktop()
+            .unwrap()
+            .workspace()
+            .task(switched_id)
+            .unwrap()
+            .kind(),
+        badger_workspace::TaskKind::Note
+    );
+}

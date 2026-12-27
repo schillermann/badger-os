@@ -10,6 +10,7 @@ use badger_workspace::{AppSize, RailMode, Workspace, WorkspaceLayout};
 use super::nav::{CardTags, HeaderItem, PowerAction};
 use crate::font::Font;
 use crate::surface::Rect;
+use crate::theme::{TextScale, UiScale};
 
 /// Side length in pixels of the bottom-right resize triangle grip on every workspace app card.
 pub const RESIZE_GRIP_SIZE: u32 = 14;
@@ -210,17 +211,55 @@ impl HeaderLayout {
     }
 }
 
-/// Encapsulated stage geometry (canvas, primary card, optional split card, optional task rail).
+/// Encapsulated stage geometry (canvas, primary card, optional split card, optional task rail,
+/// and active effective [`UiScale`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StageGeometry {
     canvas: Rect,
     primary_card: Rect,
     split_right_card: Option<Rect>,
     rail: Option<Rect>,
+    ui_scale: UiScale,
 }
 
 impl StageGeometry {
-    /// Code-free primary constructor.
+    /// Code-free primary constructor specifying the active native [`UiScale`].
+    #[must_use]
+    pub const fn with_ui_scale(
+        canvas: Rect,
+        primary_card: Rect,
+        split_right_card: Option<Rect>,
+        rail: Option<Rect>,
+        ui_scale: UiScale,
+    ) -> Self {
+        Self {
+            canvas,
+            primary_card,
+            split_right_card,
+            rail,
+            ui_scale,
+        }
+    }
+
+    /// Secondary constructor specifying a semantic [`TextScale`] at `1×` display density.
+    #[must_use]
+    pub const fn with_scale(
+        canvas: Rect,
+        primary_card: Rect,
+        split_right_card: Option<Rect>,
+        rail: Option<Rect>,
+        text_scale: TextScale,
+    ) -> Self {
+        Self::with_ui_scale(
+            canvas,
+            primary_card,
+            split_right_card,
+            rail,
+            UiScale::from_text(text_scale),
+        )
+    }
+
+    /// Secondary constructor defaulting to [`UiScale::standard`].
     #[must_use]
     pub const fn new(
         canvas: Rect,
@@ -228,12 +267,13 @@ impl StageGeometry {
         split_right_card: Option<Rect>,
         rail: Option<Rect>,
     ) -> Self {
-        Self {
+        Self::with_ui_scale(
             canvas,
             primary_card,
             split_right_card,
             rail,
-        }
+            UiScale::standard(),
+        )
     }
 
     /// Left/center calm desktop canvas (excluding right status rail).
@@ -258,6 +298,12 @@ impl StageGeometry {
     #[must_use]
     pub const fn rail(self) -> Option<Rect> {
         self.rail
+    }
+
+    /// Active native [`UiScale`] driving card headers, resize grips, and touch targets.
+    #[must_use]
+    pub const fn ui_scale(self) -> UiScale {
+        self.ui_scale
     }
 }
 
@@ -360,68 +406,57 @@ impl PillGeometry {
     }
 }
 
-/// Immutable top-left frosted status pill placement derived from a desktop `canvas`.
+/// Immutable top-left frosted status pill placement derived from a desktop `canvas` and active
+/// native [`UiScale`].
 #[derive(Clone, Copy, Debug)]
 struct TopLeftPill {
     canvas: Rect,
+    ui_scale: UiScale,
 }
 
 impl TopLeftPill {
-    const fn new(canvas: Rect) -> Self {
-        Self { canvas }
+    const fn with_scale(canvas: Rect, ui_scale: UiScale) -> Self {
+        Self { canvas, ui_scale }
     }
 
     fn geometry(self) -> Option<PillGeometry> {
+        let extra = self.ui_scale.extra();
         let side_pad = (self.canvas.width() / 18).clamp(12, 32);
-        let pill_w = 274u32.min(
+        let preferred_w = 274u32.saturating_add(extra.saturating_mul(165));
+        let pill_w = preferred_w.min(
             self.canvas
                 .width()
                 .saturating_sub(side_pad.saturating_mul(2)),
         );
+        let pill_h = self.ui_scale.pill_height();
         if pill_w < 80 || self.canvas.height() < 80 {
             return None;
         }
-        let bounds = Rect::new(self.canvas.x().saturating_add(side_pad), 12, pill_w, 30);
-        let (language_btn, settings_btn, power_btn) = if bounds.width() >= 170 {
-            let btn_y = bounds.y().saturating_add(3);
-            let btn_h = bounds.height().saturating_sub(6);
+        let bounds = Rect::new(self.canvas.x().saturating_add(side_pad), 12, pill_w, pill_h);
+        let btn_pad_y = 3u32.saturating_add(extra.saturating_mul(2));
+        let btn_h = bounds.height().saturating_sub(btn_pad_y.saturating_mul(2));
+        let btn_y = bounds.y().saturating_add(btn_pad_y);
+        let btn_gap = 2u32.saturating_add(extra.saturating_mul(2));
+        let icon_w = 22u32.saturating_add(extra.saturating_mul(16));
+        let lang_w = 26u32.saturating_add(extra.saturating_mul(18));
+        let power_x = bounds
+            .right()
+            .saturating_sub(btn_gap.saturating_add(icon_w));
+        let settings_x = power_x.saturating_sub(btn_gap.saturating_add(icon_w));
+        let lang_x = settings_x.saturating_sub(btn_gap.saturating_add(lang_w));
+        let min_all_w = 170u32.saturating_add(extra.saturating_mul(100));
+        let min_pair_w = 140u32.saturating_add(extra.saturating_mul(80));
+        let (language_btn, settings_btn, power_btn) = if bounds.width() >= min_all_w {
             (
-                Some(Rect::new(
-                    bounds.right().saturating_sub(76),
-                    btn_y,
-                    26,
-                    btn_h,
-                )),
-                Some(Rect::new(
-                    bounds.right().saturating_sub(48),
-                    btn_y,
-                    22,
-                    btn_h,
-                )),
-                Some(Rect::new(
-                    bounds.right().saturating_sub(24),
-                    btn_y,
-                    22,
-                    btn_h,
-                )),
+                Some(Rect::new(lang_x, btn_y, lang_w, btn_h)),
+                Some(Rect::new(settings_x, btn_y, icon_w, btn_h)),
+                Some(Rect::new(power_x, btn_y, icon_w, btn_h)),
             )
-        } else if bounds.width() >= 140 {
-            let btn_y = bounds.y().saturating_add(3);
-            let btn_h = bounds.height().saturating_sub(6);
+        } else if bounds.width() >= min_pair_w {
             (
                 None,
-                Some(Rect::new(
-                    bounds.right().saturating_sub(48),
-                    btn_y,
-                    22,
-                    btn_h,
-                )),
-                Some(Rect::new(
-                    bounds.right().saturating_sub(24),
-                    btn_y,
-                    22,
-                    btn_h,
-                )),
+                Some(Rect::new(settings_x, btn_y, icon_w, btn_h)),
+                Some(Rect::new(power_x, btn_y, icon_w, btn_h)),
             )
         } else {
             (None, None, None)
@@ -530,33 +565,54 @@ impl<T: TopBarLayout + ?Sized> TopBarLayout for &T {
 }
 
 /// Base [`TopBarLayout`] stacking the top-left status pill cleanly above the centered persistent
-/// search bar (used whenever horizontal width cannot symmetrically host both side-by-side).
+/// search bar (used whenever horizontal width cannot host both side-by-side).
 #[derive(Clone, Copy, Debug, Default)]
-pub struct StackedTopBar;
+pub struct StackedTopBar {
+    ui_scale: UiScale,
+}
 
 impl StackedTopBar {
-    /// Maximum width of the centered persistent search bar.
+    /// Maximum width of the centered persistent search bar at [`UiScale::standard`].
     pub const MAX_SEARCH_WIDTH: u32 = 460;
 
-    /// Code-free primary constructor.
+    /// Code-free primary constructor specifying the effective native [`UiScale`].
+    #[must_use]
+    pub const fn with_ui_scale(ui_scale: UiScale) -> Self {
+        Self { ui_scale }
+    }
+
+    /// Secondary constructor specifying [`TextScale`] at `1×` display density.
+    #[must_use]
+    pub const fn with_scale(text_scale: TextScale) -> Self {
+        Self::with_ui_scale(UiScale::from_text(text_scale))
+    }
+
+    /// Secondary constructor defaulting to [`UiScale::standard`].
     #[must_use]
     pub const fn new() -> Self {
-        Self
+        Self::with_ui_scale(UiScale::standard())
+    }
+
+    const fn max_search_width(ui_scale: UiScale) -> u32 {
+        Self::MAX_SEARCH_WIDTH.saturating_add(ui_scale.extra().saturating_mul(220))
     }
 }
 
 impl TopBarLayout for StackedTopBar {
     fn resolve(&self, canvas: Rect) -> TopBarGeometry {
-        let pill = TopLeftPill::new(canvas).geometry();
+        let pill = TopLeftPill::with_scale(canvas, self.ui_scale).geometry();
         let side_pad = (canvas.width() / 18).clamp(12, 32);
         let content_w = canvas.width().saturating_sub(side_pad.saturating_mul(2));
-        let search_w = content_w.min(Self::MAX_SEARCH_WIDTH);
+        let search_w = content_w.min(Self::max_search_width(self.ui_scale));
         let search_x = side_pad.saturating_add(content_w.saturating_sub(search_w) / 2);
         let search_y = match pill {
             Some(p) => p.bounds().bottom().saturating_add(6),
             None => 12,
         };
-        let search_h = 26u32.min(canvas.height().saturating_sub(search_y));
+        let search_h = self
+            .ui_scale
+            .search_height()
+            .min(canvas.height().saturating_sub(search_y));
         let search_bar = Rect::new(search_x, search_y, search_w, search_h);
         let content_top = search_bar.bottom().saturating_add(10);
         TopBarGeometry::new(pill, search_bar, content_top, true)
@@ -613,10 +669,12 @@ impl<L: TopBarLayout> TopBarLayout for LeftFlushedStatusTopBar<L> {
 
 /// [`TopBarLayout`] decorator promoting the stacked [`TopBarGeometry`] from `origin` into a
 /// single side-by-side row (status pill on the left, persistent search bar **symmetrically
-/// centered**) whenever `canvas` is wide enough.
+/// centered** when room permits, or right-aligned beside enlarged scaled status pills so tall
+/// HiDPI/accessibility bars preserve vertical workspace height).
 #[derive(Clone, Copy, Debug)]
 pub struct ResponsiveTopBar<L> {
     origin: L,
+    ui_scale: UiScale,
 }
 
 impl<L> ResponsiveTopBar<L> {
@@ -625,10 +683,22 @@ impl<L> ResponsiveTopBar<L> {
     /// Horizontal breathing gap between the status pill and the centered search bar.
     pub const HORIZONTAL_GAP: u32 = 12;
 
-    /// Code-free primary constructor.
+    /// Code-free primary constructor specifying the effective native [`UiScale`].
+    #[must_use]
+    pub const fn with_ui_scale(origin: L, ui_scale: UiScale) -> Self {
+        Self { origin, ui_scale }
+    }
+
+    /// Secondary constructor specifying [`TextScale`] at `1×` display density.
+    #[must_use]
+    pub const fn with_scale(origin: L, text_scale: TextScale) -> Self {
+        Self::with_ui_scale(origin, UiScale::from_text(text_scale))
+    }
+
+    /// Secondary constructor defaulting to [`UiScale::standard`].
     #[must_use]
     pub const fn new(origin: L) -> Self {
-        Self { origin }
+        Self::with_ui_scale(origin, UiScale::standard())
     }
 }
 
@@ -638,15 +708,29 @@ impl<L: TopBarLayout> TopBarLayout for ResponsiveTopBar<L> {
         let Some(pill) = stacked.pill() else {
             return stacked;
         };
-        let left_reserve = pill.bounds().right().saturating_add(Self::HORIZONTAL_GAP);
+        let extra = self.ui_scale.extra();
+        let min_w = Self::MIN_CENTERED_SEARCH_WIDTH.saturating_add(extra.saturating_mul(60));
+        let max_w = StackedTopBar::max_search_width(self.ui_scale);
+        let gap = Self::HORIZONTAL_GAP.saturating_add(extra.saturating_mul(4));
+        let left_reserve = pill.bounds().right().saturating_add(gap);
         let symmetric_available = canvas
             .width()
             .saturating_sub(left_reserve.saturating_mul(2));
-        if symmetric_available < Self::MIN_CENTERED_SEARCH_WIDTH {
+        let (search_x, search_w) = if symmetric_available >= min_w {
+            let w = symmetric_available.min(max_w);
+            (canvas.width().saturating_sub(w) / 2, w)
+        } else if self.ui_scale.factor() > 1 {
+            let right_pad = (canvas.width() / 18).clamp(12, 32);
+            let right_available = canvas
+                .width()
+                .saturating_sub(left_reserve.saturating_add(right_pad));
+            if right_available < min_w {
+                return stacked;
+            }
+            (left_reserve, right_available.min(max_w))
+        } else {
             return stacked;
-        }
-        let search_w = symmetric_available.min(StackedTopBar::MAX_SEARCH_WIDTH);
-        let search_x = canvas.width().saturating_sub(search_w) / 2;
+        };
         let search_bar = Rect::new(
             search_x,
             pill.bounds().y(),
@@ -665,6 +749,7 @@ impl<L: TopBarLayout> TopBarLayout for ResponsiveTopBar<L> {
 pub struct PowerModalGeometry {
     bounds: Rect,
     option_count: usize,
+    ui_scale: UiScale,
 }
 
 impl PowerModalGeometry {
@@ -674,36 +759,74 @@ impl PowerModalGeometry {
     const ROW_GAP: u32 = 6;
     const FOOTER_H: u32 = 28;
 
-    /// Code-free primary constructor.
+    /// Code-free primary constructor specifying the active native [`UiScale`].
     #[must_use]
-    pub const fn new(bounds: Rect, option_count: usize) -> Self {
+    pub const fn with_ui_scale(bounds: Rect, option_count: usize, ui_scale: UiScale) -> Self {
         Self {
             bounds,
             option_count,
+            ui_scale,
         }
     }
 
-    /// Secondary constructor computing centered Trusted-Path Power modal bounds inside `screen`
-    /// for `option_count` vertical action rows.
+    /// Secondary constructor specifying [`TextScale`] at `1×` display density.
     #[must_use]
-    pub const fn compute(screen: Rect, option_count: usize) -> Self {
+    pub const fn with_scale(bounds: Rect, option_count: usize, text_scale: TextScale) -> Self {
+        Self::with_ui_scale(bounds, option_count, UiScale::from_text(text_scale))
+    }
+
+    /// Secondary constructor defaulting to [`UiScale::standard`].
+    #[must_use]
+    pub const fn new(bounds: Rect, option_count: usize) -> Self {
+        Self::with_ui_scale(bounds, option_count, UiScale::standard())
+    }
+
+    const fn header_h_for(ui_scale: UiScale) -> u32 {
+        Self::HEADER_H.saturating_add(ui_scale.extra().saturating_mul(24))
+    }
+
+    const fn row_h_for(ui_scale: UiScale) -> u32 {
+        Self::ROW_H.saturating_add(ui_scale.extra().saturating_mul(16))
+    }
+
+    const fn row_gap_for(ui_scale: UiScale) -> u32 {
+        Self::ROW_GAP.saturating_add(ui_scale.extra().saturating_mul(3))
+    }
+
+    const fn footer_h_for(ui_scale: UiScale) -> u32 {
+        Self::FOOTER_H.saturating_add(ui_scale.extra().saturating_mul(14))
+    }
+
+    /// Secondary constructor computing centered Trusted-Path Power modal bounds inside `screen`
+    /// for `option_count` vertical action rows at native `ui_scale`.
+    #[must_use]
+    pub const fn compute_with_ui_scale(
+        screen: Rect,
+        option_count: usize,
+        ui_scale: UiScale,
+    ) -> Self {
+        let extra = ui_scale.extra();
+        let max_width = Self::MAX_WIDTH.saturating_add(extra.saturating_mul(140));
+        let header_h = Self::header_h_for(ui_scale);
+        let row_h = Self::row_h_for(ui_scale);
+        let row_gap = Self::row_gap_for(ui_scale);
+        let footer_h = Self::footer_h_for(ui_scale);
+
         let rows = option_count as u32;
         let rows_h = if rows == 0 {
             0
         } else {
-            rows.saturating_mul(Self::ROW_H)
-                .saturating_add(rows.saturating_sub(1).saturating_mul(Self::ROW_GAP))
+            rows.saturating_mul(row_h)
+                .saturating_add(rows.saturating_sub(1).saturating_mul(row_gap))
         };
-        let preferred_h = Self::HEADER_H
-            .saturating_add(rows_h)
-            .saturating_add(Self::FOOTER_H);
+        let preferred_h = header_h.saturating_add(rows_h).saturating_add(footer_h);
         let width = screen.width();
         let height = screen.height();
         let avail_w = width.saturating_sub(24);
-        let capped_w = if avail_w < Self::MAX_WIDTH {
+        let capped_w = if avail_w < max_width {
             avail_w
         } else {
-            Self::MAX_WIDTH
+            max_width
         };
         let min_w = if width < 120 { width } else { 120 };
         let modal_w = if capped_w > min_w { capped_w } else { min_w };
@@ -725,7 +848,24 @@ impl PowerModalGeometry {
             modal_w,
             modal_h,
         );
-        Self::new(bounds, option_count)
+        Self::with_ui_scale(bounds, option_count, ui_scale)
+    }
+
+    /// Secondary constructor computing centered Trusted-Path Power modal bounds at `text_scale`.
+    #[must_use]
+    pub const fn compute_with_scale(
+        screen: Rect,
+        option_count: usize,
+        text_scale: TextScale,
+    ) -> Self {
+        Self::compute_with_ui_scale(screen, option_count, UiScale::from_text(text_scale))
+    }
+
+    /// Secondary constructor computing centered Trusted-Path Power modal bounds at
+    /// [`UiScale::standard`].
+    #[must_use]
+    pub const fn compute(screen: Rect, option_count: usize) -> Self {
+        Self::compute_with_ui_scale(screen, option_count, UiScale::standard())
     }
 
     /// Outer modal bounds centered on screen.
@@ -734,24 +874,46 @@ impl PowerModalGeometry {
         self.bounds
     }
 
+    /// Vertical header space reserved above the first action button.
+    #[must_use]
+    pub const fn header_height(self) -> u32 {
+        Self::header_h_for(self.ui_scale)
+    }
+
+    /// Vertical footer space reserved below the last action button.
+    #[must_use]
+    pub const fn footer_height(self) -> u32 {
+        Self::footer_h_for(self.ui_scale)
+    }
+
+    /// Active native [`UiScale`] used to compute this modal's bounds.
+    #[must_use]
+    pub const fn ui_scale(self) -> UiScale {
+        self.ui_scale
+    }
+
     /// Deterministic option button rectangle for index `0..option_count`.
     #[must_use]
     pub const fn option_rect(self, index: usize) -> Option<Rect> {
         if index >= self.option_count {
             return None;
         }
-        let pad_x = 14u32;
+        let pad_x = 14u32.saturating_add(self.ui_scale.extra().saturating_mul(4));
         let w = self.bounds.width().saturating_sub(pad_x * 2);
         if w < 40 {
             return None;
         }
+        let header_h = Self::header_h_for(self.ui_scale);
+        let row_h = Self::row_h_for(self.ui_scale);
+        let row_gap = Self::row_gap_for(self.ui_scale);
+        let footer_reserve = Self::footer_h_for(self.ui_scale).saturating_sub(10);
         let y = self
             .bounds
             .y()
-            .saturating_add(Self::HEADER_H)
-            .saturating_add((index as u32).saturating_mul(Self::ROW_H + Self::ROW_GAP));
-        let rect = Rect::new(self.bounds.x().saturating_add(pad_x), y, w, Self::ROW_H);
-        if rect.bottom() <= self.bounds.bottom().saturating_sub(18) {
+            .saturating_add(header_h)
+            .saturating_add((index as u32).saturating_mul(row_h + row_gap));
+        let rect = Rect::new(self.bounds.x().saturating_add(pad_x), y, w, row_h);
+        if rect.bottom() <= self.bounds.bottom().saturating_sub(footer_reserve) {
             Some(rect)
         } else {
             None
@@ -1033,6 +1195,79 @@ impl DesktopLayoutMetrics {
         self.overlays.power_modal_action_at(x, y)
     }
 
+    /// Active native [`UiScale`] driving chrome, card header, and resize-grip metrics.
+    #[must_use]
+    pub const fn ui_scale(&self) -> UiScale {
+        self.stage.ui_scale()
+    }
+
+    /// Maps a pointer/touch coordinate `(x, y)` inside the open Intent Search dropdown to the
+    /// 0-based proposal index (`0..proposal_count`), sharing exact Single-Source-of-Truth row
+    /// geometry with [`crate::layer::IntentOverlayLayer`].
+    #[must_use]
+    pub const fn intent_proposal_index_at(
+        &self,
+        x: u32,
+        y: u32,
+        proposal_count: usize,
+    ) -> Option<usize> {
+        let panel = self.overlays.intent_panel();
+        if !panel.contains(x, y) || proposal_count == 0 {
+            return None;
+        }
+        let scale = self.stage.ui_scale();
+        let row_h = scale.intent_row_height();
+        let list_top = if self.top_bar.is_some() {
+            panel.y().saturating_add(8)
+        } else {
+            panel.y().saturating_add(row_h).saturating_add(18)
+        };
+        let row_x = panel.x().saturating_add(10);
+        let row_w = panel.width().saturating_sub(20);
+        let mut idx = 0usize;
+        let mut row_y = list_top;
+        while idx < proposal_count {
+            if row_y.saturating_add(row_h) > panel.bottom().saturating_sub(6) {
+                break;
+            }
+            let row_rect = Rect::new(row_x, row_y, row_w, row_h);
+            if row_rect.contains(x, y) {
+                return Some(idx);
+            }
+            row_y = row_y.saturating_add(row_h.saturating_add(2));
+            idx += 1;
+        }
+        None
+    }
+
+    /// Maps a pointer/touch coordinate `(x, y)` inside the expanded Active Tasks rail to the
+    /// 0-based task index (`0..task_count`), sharing exact Single-Source-of-Truth tile geometry
+    /// with [`crate::layer::StatusRailLayer`].
+    #[must_use]
+    pub const fn rail_task_index_at(&self, x: u32, y: u32, task_count: usize) -> Option<usize> {
+        let Some(rail) = self.stage.rail() else {
+            return None;
+        };
+        if !rail.contains(x, y) || task_count == 0 {
+            return None;
+        }
+        let scale = self.stage.ui_scale();
+        let tiles_top = rail.y().saturating_add(scale.rail_tiles_top_offset());
+        if y < tiles_top {
+            return None;
+        }
+        let tile_h = scale.rail_tile_height();
+        if tile_h == 0 {
+            return None;
+        }
+        let idx = ((y - tiles_top) / tile_h) as usize;
+        if idx < task_count {
+            Some(idx)
+        } else {
+            None
+        }
+    }
+
     /// Maps a pointer/touch coordinate `(x, y)` to the top-most [`HitRegion`].
     #[must_use]
     pub const fn hit_region(&self, x: u32, y: u32, intent_open: bool) -> HitRegion {
@@ -1054,9 +1289,9 @@ impl DesktopLayoutMetrics {
                 return HitRegion::Rail;
             }
         }
+        let grip_size = self.stage.ui_scale().resize_grip_size();
         if let Some(right) = self.stage.split_right_card() {
-            if self.top_bar.is_some() && right.bottom_right_corner(RESIZE_GRIP_SIZE).contains(x, y)
-            {
+            if self.top_bar.is_some() && right.bottom_right_corner(grip_size).contains(x, y) {
                 return HitRegion::SplitRightResizeGrip;
             }
             if right.contains(x, y) {
@@ -1064,7 +1299,7 @@ impl DesktopLayoutMetrics {
             }
         }
         let primary = self.stage.primary_card();
-        if self.top_bar.is_some() && primary.bottom_right_corner(RESIZE_GRIP_SIZE).contains(x, y) {
+        if self.top_bar.is_some() && primary.bottom_right_corner(grip_size).contains(x, y) {
             return HitRegion::PrimaryResizeGrip;
         }
         if primary.contains(x, y) {
@@ -1073,27 +1308,37 @@ impl DesktopLayoutMetrics {
         HitRegion::Canvas
     }
 
-    /// Computes responsive layout metrics for `(width, height)` and `workspace`.
+    /// Computes responsive native layout metrics for `(width, height)`, `workspace`, and
+    /// effective [`UiScale`].
     #[must_use]
-    pub fn compute(width: u32, height: u32, workspace: &Workspace) -> Self {
+    pub fn compute_with_ui_scale(
+        width: u32,
+        height: u32,
+        workspace: &Workspace,
+        ui_scale: UiScale,
+    ) -> Self {
+        let extra = ui_scale.extra();
         let screen = Rect::new(0, 0, width, height);
-        let power_modal = PowerModalGeometry::compute(screen, PowerAction::ALL.len());
+        let power_modal =
+            PowerModalGeometry::compute_with_ui_scale(screen, PowerAction::ALL.len(), ui_scale);
 
         if workspace.is_fullscreen() {
             let intent_w = width.saturating_mul(56) / 100;
             let intent_x = width.saturating_sub(intent_w) / 2;
-            let intent_panel =
-                Rect::new(intent_x, 24, intent_w.max(160).min(width), 144.min(height));
+            let intent_h = 144u32.saturating_add(extra.saturating_mul(72)).min(height);
+            let intent_panel = Rect::new(intent_x, 24, intent_w.max(160).min(width), intent_h);
             return Self::new(
                 screen,
-                StageGeometry::new(screen, screen, None, None),
+                StageGeometry::with_ui_scale(screen, screen, None, None, ui_scale),
                 None,
                 OverlayGeometry::new(intent_panel, power_modal, None),
             );
         }
 
+        let min_rail = 120u32.saturating_add(extra.saturating_mul(80));
+        let max_rail = 260u32.saturating_add(extra.saturating_mul(110));
         let rail_width = match workspace.rail_mode() {
-            RailMode::Expanded => (width / 4).clamp(120, 260).min(width / 2),
+            RailMode::Expanded => (width / 4).clamp(min_rail, max_rail).min(width / 2),
             RailMode::Hidden => 0,
         };
         let canvas_w = width.saturating_sub(rail_width);
@@ -1104,13 +1349,18 @@ impl DesktopLayoutMetrics {
             None
         };
 
-        let stacked = StackedTopBar::new();
+        let stacked = StackedTopBar::with_ui_scale(ui_scale);
         let search_left = LeftFlushedSearchTopBar::new(&stacked as &dyn TopBarLayout);
-        let responsive = ResponsiveTopBar::new(&search_left as &dyn TopBarLayout);
+        let responsive =
+            ResponsiveTopBar::with_ui_scale(&search_left as &dyn TopBarLayout, ui_scale);
         let top_bar =
             LeftFlushedStatusTopBar::new(&responsive as &dyn TopBarLayout).resolve(canvas);
 
-        let cmd_h = if height >= 160 { 24 } else { 0 };
+        let cmd_h = if height >= 160 {
+            ui_scale.command_bar_height()
+        } else {
+            0
+        };
         let command_bar = if cmd_h > 0 {
             Some(Rect::new(0, height.saturating_sub(cmd_h), canvas_w, cmd_h))
         } else {
@@ -1128,15 +1378,36 @@ impl DesktopLayoutMetrics {
             SizedStageLayout::new(SlotStageLayout::new()).resolve(content, workspace);
 
         let search_bar = top_bar.search_bar();
+        let row_h = ui_scale.intent_row_height();
+        let intent_pref_h = 20u32.saturating_add(4u32.saturating_mul(row_h.saturating_add(2)));
         let intent_panel =
-            DockedBelow::new(search_bar, 124, height.saturating_sub(bottom_pad)).rect();
+            DockedBelow::new(search_bar, intent_pref_h, height.saturating_sub(bottom_pad)).rect();
 
         Self::new(
             screen,
-            StageGeometry::new(canvas, primary_card, split_right_card, rail),
+            StageGeometry::with_ui_scale(canvas, primary_card, split_right_card, rail, ui_scale),
             Some(top_bar),
             OverlayGeometry::new(intent_panel, power_modal, command_bar),
         )
+    }
+
+    /// Computes responsive layout metrics for `(width, height)`, `workspace`, and `text_scale`
+    /// at `1×` display density.
+    #[must_use]
+    pub fn compute_with_scale(
+        width: u32,
+        height: u32,
+        workspace: &Workspace,
+        text_scale: TextScale,
+    ) -> Self {
+        Self::compute_with_ui_scale(width, height, workspace, UiScale::from_text(text_scale))
+    }
+
+    /// Computes responsive layout metrics for `(width, height)` and `workspace` at
+    /// [`UiScale::standard`].
+    #[must_use]
+    pub fn compute(width: u32, height: u32, workspace: &Workspace) -> Self {
+        Self::compute_with_ui_scale(width, height, workspace, UiScale::standard())
     }
 }
 

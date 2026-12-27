@@ -495,18 +495,229 @@ impl GlyphMap for DefaultGlyphs {
     }
 }
 
-/// Facade envelope composing Badger OS's complete default [`Font`] stack (`ScaledFont<BitmapFont<DefaultGlyphs>>`).
+/// Fixed-point sub-units per glyph grid cell used by [`SmoothGlyph`] anti-aliased rasterization.
+const SMOOTH_GLYPH_UNIT: i32 = 256;
+
+/// Exact integer floor square root (`isqrt`) for pure `#![no_std]` fixed-point distance evaluation.
+#[inline]
+const fn isqrt_u32(n: u32) -> u32 {
+    if n < 2 {
+        return n;
+    }
+    let mut x = 1u32 << ((32 - n.leading_zeros()).div_ceil(2));
+    loop {
+        let next = (x + n / x) >> 1;
+        if next >= x {
+            return x;
+        }
+        x = next;
+    }
+}
+
+/// Immutable anti-aliased HiDPI glyph rasterizer reconstructing crisp orthogonal stems and smooth
+/// diagonal capsule strokes directly from any [`BitmapGlyph`] without extra font ROM tables.
+#[derive(Clone, Copy, Debug)]
+struct SmoothGlyph {
+    glyph: BitmapGlyph,
+    scale: u32,
+}
+
+impl SmoothGlyph {
+    const fn new(glyph: BitmapGlyph, scale: u32) -> Self {
+        Self { glyph, scale }
+    }
+
+    #[inline]
+    const fn is_lit(self, col: i32, row: i32) -> bool {
+        if col < 0 || row < 0 {
+            return false;
+        }
+        self.glyph.is_lit(col as u32, row as u32)
+    }
+
+    #[inline]
+    const fn stroke_radius(self) -> i32 {
+        match self.scale {
+            2 => 124,
+            3 => 120,
+            _ => 112,
+        }
+    }
+
+    #[inline]
+    const fn aa_half_width(self) -> i32 {
+        let half = SMOOTH_GLYPH_UNIT / (2 * self.scale as i32);
+        if half < 20 {
+            20
+        } else if half > 48 {
+            48
+        } else {
+            half
+        }
+    }
+
+    /// Evaluates minimum squared fixed-point distance from `(ux, uy)` to active local stroke
+    /// segments inside the `3×3` neighborhood centered on `(gx, gy)`.
+    fn local_min_dist_sq(self, ux: i32, uy: i32, gx: i32, gy: i32) -> i32 {
+        let mut best = i32::MAX;
+        let mut r = gy - 1;
+        while r <= gy + 1 {
+            let mut c = gx - 1;
+            while c <= gx + 1 {
+                if self.is_lit(c, r) {
+                    let cx = c * SMOOTH_GLYPH_UNIT + (SMOOTH_GLYPH_UNIT / 2);
+                    let cy = r * SMOOTH_GLYPH_UNIT + (SMOOTH_GLYPH_UNIT / 2);
+
+                    let dx0 = ux - cx;
+                    let dy0 = uy - cy;
+                    best = best.min(dx0 * dx0 + dy0 * dy0);
+
+                    if self.is_lit(c + 1, r) {
+                        let tx = ux.clamp(cx, cx + SMOOTH_GLYPH_UNIT);
+                        let dx = ux - tx;
+                        best = best.min(dx * dx + dy0 * dy0);
+                    }
+                    if self.is_lit(c, r + 1) {
+                        let ty = uy.clamp(cy, cy + SMOOTH_GLYPH_UNIT);
+                        let dy = uy - ty;
+                        best = best.min(dx0 * dx0 + dy * dy);
+                    }
+                    if self.is_lit(c + 1, r + 1) && !self.is_lit(c + 1, r) && !self.is_lit(c, r + 1)
+                    {
+                        let t = ((ux - cx) + (uy - cy)).clamp(0, SMOOTH_GLYPH_UNIT * 2) >> 1;
+                        let dx = ux - (cx + t);
+                        let dy = uy - (cy + t);
+                        best = best.min(dx * dx + dy * dy);
+                    }
+                    if self.is_lit(c - 1, r + 1) && !self.is_lit(c - 1, r) && !self.is_lit(c, r + 1)
+                    {
+                        let t = ((cx - ux) + (uy - cy)).clamp(0, SMOOTH_GLYPH_UNIT * 2) >> 1;
+                        let dx = ux - (cx - t);
+                        let dy = uy - (cy + t);
+                        best = best.min(dx * dx + dy * dy);
+                    }
+                }
+                c += 1;
+            }
+            r += 1;
+        }
+        best
+    }
+
+    fn paint<F: Framebuffer>(self, fb: &mut F, x: u32, y: u32, color: Color) {
+        if self.scale == 0 || color.alpha() == 0 {
+            return;
+        }
+        if self.scale == 1 {
+            self.glyph.paint(fb, x, y, color);
+            return;
+        }
+        let gw = self.glyph.width();
+        let gh = self.glyph.height();
+        let out_w = gw.saturating_mul(self.scale);
+        let out_h = gh.saturating_mul(self.scale);
+        let radius = self.stroke_radius();
+        let aa = self.aa_half_width();
+        let inner = radius - aa;
+        let outer = radius + aa;
+        let outer_sq = outer * outer;
+        let inner_sq = if inner > 0 { inner * inner } else { 0 };
+        let span = (outer - inner).max(1) as u32;
+        let denom = 2 * self.scale as i32;
+
+        for py in 0..out_h {
+            let gy = (py / self.scale) as i32;
+            let uy = ((py as i32 * 2 + 1) * SMOOTH_GLYPH_UNIT) / denom;
+            let dst_y = y.saturating_add(py);
+            for px in 0..out_w {
+                let gx = (px / self.scale) as i32;
+                if self.is_lit(gx, gy)
+                    && self.is_lit(gx - 1, gy)
+                    && self.is_lit(gx + 1, gy)
+                    && self.is_lit(gx, gy - 1)
+                    && self.is_lit(gx, gy + 1)
+                {
+                    fb.blend_pixel(x.saturating_add(px), dst_y, color);
+                    continue;
+                }
+                let ux = ((px as i32 * 2 + 1) * SMOOTH_GLYPH_UNIT) / denom;
+                let dist_sq = self.local_min_dist_sq(ux, uy, gx, gy);
+                if dist_sq >= outer_sq {
+                    continue;
+                }
+                if dist_sq <= inner_sq {
+                    fb.blend_pixel(x.saturating_add(px), dst_y, color);
+                    continue;
+                }
+                let dist = isqrt_u32(dist_sq as u32) as i32;
+                let cov = ((outer - dist).max(0) as u32).saturating_mul(255) / span;
+                let alpha = (u32::from(color.alpha()).saturating_mul(cov) + 127) / 255;
+                if alpha > 0 {
+                    let blended =
+                        Color::argb(alpha as u8, color.red(), color.green(), color.blue());
+                    fb.blend_pixel(x.saturating_add(px), dst_y, blended);
+                }
+            }
+        }
+    }
+}
+
+/// Polymorphic HiDPI [`Font`] rendering crisp 1:1 glyphs at `factor == 1` and smooth anti-aliased
+/// stroke-reconstructed typography at `factor >= 2` for any injected [`GlyphMap`].
+#[derive(Clone, Copy, Debug)]
+pub struct SmoothFont<G> {
+    glyphs: G,
+    factor: u32,
+}
+
+impl<G> SmoothFont<G> {
+    /// Code-free primary constructor injecting the [`GlyphMap`] source and integer `factor`.
+    #[must_use]
+    pub const fn new(glyphs: G, factor: u32) -> Self {
+        Self { glyphs, factor }
+    }
+}
+
+impl<G: GlyphMap> Font for SmoothFont<G> {
+    fn line_height(&self) -> u32 {
+        ScaledFont::new(BitmapFont::new(&self.glyphs), self.factor).line_height()
+    }
+
+    fn char_advance(&self, ch: char) -> u32 {
+        ScaledFont::new(BitmapFont::new(&self.glyphs), self.factor).char_advance(ch)
+    }
+
+    fn measure_width(&self, text: &str) -> u32 {
+        ScaledFont::new(BitmapFont::new(&self.glyphs), self.factor).measure_width(text)
+    }
+
+    fn paint_text<F: Framebuffer>(&self, fb: &mut F, x: u32, y: u32, text: &str, color: Color) {
+        if self.factor == 0 || color.alpha() == 0 {
+            return;
+        }
+        let mut cursor_x = x;
+        for ch in text.chars() {
+            if let Some(glyph) = self.glyphs.glyph(ch) {
+                SmoothGlyph::new(glyph, self.factor).paint(fb, cursor_x, y, color);
+                cursor_x = cursor_x.saturating_add(glyph.advance().saturating_mul(self.factor));
+            }
+        }
+    }
+}
+
+/// Facade envelope composing Badger OS's default HiDPI [`Font`] stack (`SmoothFont<DefaultGlyphs>`).
 #[derive(Clone, Copy, Debug)]
 pub struct SystemFont {
-    inner: ScaledFont<BitmapFont<DefaultGlyphs>>,
+    inner: SmoothFont<DefaultGlyphs>,
 }
 
 impl SystemFont {
-    /// Primary code-free constructor at integer scale `factor`.
+    /// Primary code-free constructor at integer scale `factor` (`1` = crisp 1:1 bitmap, `>= 2` =
+    /// smooth anti-aliased HiDPI typography).
     #[must_use]
     pub const fn scaled(factor: u32) -> Self {
         Self {
-            inner: ScaledFont::new(BitmapFont::new(DefaultGlyphs), factor),
+            inner: SmoothFont::new(DefaultGlyphs, factor),
         }
     }
 
@@ -1536,9 +1747,11 @@ mod tests {
         font_1x.paint_text(&mut fb_hi, 2, 2, "ABC", ink);
         assert_ne!(fb_lo.pixels(), fb_hi.pixels());
 
+        // ScaledFont<BitmapFont<...>> magnifies pixel blocks exactly 4× at scale=2.
+        let exact_1x = BitmapFont::new(DefaultGlyphs);
+        let exact_2x = ScaledFont::new(exact_1x, 2);
         let mut fb_2x = FakeFramebuffer::<{ 64 * 32 }>::new(64, 32).unwrap();
-        font_2x.paint_text(&mut fb_2x, 4, 4, "g", ink);
-        // Every 2×2 magnified pixel block of 'g' (including its descender) paints solid ink.
+        exact_2x.paint_text(&mut fb_2x, 4, 4, "g", ink);
         let mut lit_2x = 0u32;
         for y in 4..22 {
             for x in 4..14 {
@@ -1548,7 +1761,7 @@ mod tests {
             }
         }
         let mut fb_1x = FakeFramebuffer::<{ 64 * 32 }>::new(64, 32).unwrap();
-        font_1x.paint_text(&mut fb_1x, 4, 4, "g", ink);
+        exact_1x.paint_text(&mut fb_1x, 4, 4, "g", ink);
         let mut lit_1x = 0u32;
         for y in 4..13 {
             for x in 4..9 {
@@ -1559,6 +1772,35 @@ mod tests {
         }
         assert!(lit_1x > 0);
         assert_eq!(lit_2x, lit_1x * 4);
+
+        // SmoothFont / SystemFont::scaled(>=2) preserves exact metrics while rendering smooth
+        // anti-aliased intermediate coverage pixels along diagonal/curved strokes ('O', 'A').
+        let bg = Color::rgb(0xFF, 0xFF, 0xFF);
+        let mut fb_smooth = FakeFramebuffer::<{ 64 * 48 }>::new(64, 48).unwrap();
+        fb_smooth.fill_rect(Rect::new(0, 0, 64, 48), bg);
+        let font_3x = SystemFont::scaled(3);
+        assert_eq!(font_3x.line_height(), font_1x.line_height() * 3);
+        font_3x.paint_text(&mut fb_smooth, 4, 4, "OA", ink);
+        let mut solid_count = 0u32;
+        let mut aa_count = 0u32;
+        for y in 4..31 {
+            for x in 4..40 {
+                let px = fb_smooth.get_pixel(x, y);
+                if px == ink {
+                    solid_count += 1;
+                } else if px != bg {
+                    aa_count += 1;
+                }
+            }
+        }
+        assert!(
+            solid_count > 40,
+            "smooth HiDPI glyphs must paint solid stroke cores"
+        );
+        assert!(
+            aa_count > 10,
+            "smooth HiDPI glyphs must emit anti-aliased edge pixels along curves & diagonals"
+        );
 
         // ScaledFont<FakeFont> magnifies fill_rect calls cleanly and TextRun measures sub-ranges.
         let mut fb_fake = FakeFramebuffer::<{ 64 * 32 }>::new(64, 32).unwrap();

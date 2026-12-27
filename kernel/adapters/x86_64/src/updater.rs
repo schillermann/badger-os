@@ -804,9 +804,10 @@ impl<'t, 'a, 's, P> GraphicalInstallerRunner<'t, 'a, 's, P> {
                 InstallSession::Unavailable,
             ),
         };
+        let visual = VisualPreferences::standard().with_display_scale(console.display_scale());
         Self::new(
             console,
-            InstallerWizard::new(probe, VisualPreferences::standard()),
+            InstallerWizard::new(probe, visual),
             session,
             SerialChannel::new(serial, control),
             InstallerBoard::new(power, LiveRtcClock::cmos(trap::timer_ticks())),

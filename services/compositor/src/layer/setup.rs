@@ -134,17 +134,18 @@ impl Drawable for FirstBootHeader<'_> {
             self.theme.border_soft,
         );
         let font = self.theme.chrome_font();
+        let s = self.theme.ui_scale().factor();
         font.paint_text(
             fb,
-            self.rect.x().saturating_add(12),
-            self.rect.y().saturating_add(6),
+            self.rect.x().saturating_add(12u32.saturating_mul(s)),
+            self.rect.y().saturating_add(6u32.saturating_mul(s)),
             "BADGER OS - FIRST-BOOT SETUP",
             self.theme.accent,
         );
         font.paint_text(
             fb,
-            self.rect.x().saturating_add(12),
-            self.rect.y().saturating_add(22),
+            self.rect.x().saturating_add(12u32.saturating_mul(s)),
+            self.rect.y().saturating_add(22u32.saturating_mul(s)),
             self.storage_label,
             self.theme.text_soft,
         );
@@ -220,18 +221,19 @@ impl Drawable for FirstBootCard<'_> {
         )
         .draw(fb);
 
+        let s = theme.ui_scale().factor();
         let mut clipped = ClippedFramebuffer::new(fb, card.inset(2));
         let fields = self.scene.fields();
         let header = Rect::new(
             card.x().saturating_add(2),
             card.y().saturating_add(2),
             card.width().saturating_sub(4),
-            44,
+            44u32.saturating_mul(s),
         );
         FirstBootHeader::new(header, fields.storage_label(), theme).draw(&mut clipped);
 
         let font = theme.chrome_font();
-        let inner_x = card.x().saturating_add(16);
+        let inner_x = card.x().saturating_add(16u32.saturating_mul(s));
         let chrome = self.scene.chrome();
         let focus = chrome.focus();
         let menu_open = chrome.power_menu().is_open();
@@ -239,7 +241,7 @@ impl Drawable for FirstBootCard<'_> {
         font.paint_text(
             &mut clipped,
             inner_x,
-            card.y().saturating_add(58),
+            card.y().saturating_add(58u32.saturating_mul(s)),
             "DEVICE OWNER NAME:",
             theme.text_muted,
         );
@@ -254,7 +256,7 @@ impl Drawable for FirstBootCard<'_> {
         font.paint_text(
             &mut clipped,
             inner_x,
-            card.y().saturating_add(104),
+            card.y().saturating_add(104u32.saturating_mul(s)),
             "PASSWORD:",
             theme.text_muted,
         );
@@ -269,7 +271,7 @@ impl Drawable for FirstBootCard<'_> {
         font.paint_text(
             &mut clipped,
             inner_x,
-            card.y().saturating_add(148),
+            card.y().saturating_add(148u32.saturating_mul(s)),
             "CONFIRM PASSWORD:",
             theme.text_muted,
         );
@@ -297,14 +299,14 @@ impl Drawable for FirstBootCard<'_> {
         font.paint_text(
             &mut clipped,
             inner_x,
-            card.y().saturating_add(242),
+            card.y().saturating_add(242u32.saturating_mul(s)),
             status.label(),
             status_ink,
         );
         font.paint_text(
             &mut clipped,
             inner_x,
-            card.bottom().saturating_sub(18),
+            card.bottom().saturating_sub(18u32.saturating_mul(s)),
             "[TAB] NEXT  [ENTER] CONFIRM  [ALT+A/D] POWER",
             theme.text_muted,
         );
@@ -339,10 +341,11 @@ impl FirstBootCompositor {
         )
         .draw(&mut tracked);
 
-        let setup_geom = SetupGeometry::compute(screen);
+        let ui_scale = theme.ui_scale();
+        let setup_geom = SetupGeometry::compute_with_scale(screen, ui_scale);
         FirstBootCard::new(setup_geom, scene).draw(&mut tracked);
 
-        let gate_geom = GateGeometry::compute(screen);
+        let gate_geom = GateGeometry::compute_with_scale(screen, ui_scale);
         let chrome = scene.chrome();
         GatePowerTriggerPill::new(
             gate_geom.power_trigger(),

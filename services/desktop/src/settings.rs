@@ -5,10 +5,29 @@ use core::cell::Cell;
 
 use badger_abi::{DefaultLocalized, LanguageEntry, LanguageTag};
 use badger_compositor::{
-    ClampedListNav, CyclicListNav, KeyHint, ShortcutSheet, UiFault, UiNode, UiTree, UiTreeSource,
-    VerticalDirection, VerticalStep, VisualPreferences,
+    ClampedListNav, CyclicListNav, DisplayScale, KeyHint, ShortcutSheet, TextScale, ThemeMode,
+    UiFault, UiNode, UiTree, UiTreeSource, VerticalDirection, VerticalStep, VisualPreferences,
 };
 use badger_intent::SystemLanguagePack;
+use badger_storage::{DeviceRoot, DeviceRootStore, ObjectStore, RootId};
+
+/// Per-user encrypted realm `RootId` storing versioned [`SettingsState`] preferences (ADR-004).
+pub const USER_SETTINGS_ROOT: RootId = RootId::new(0x0002_0003);
+
+/// Non-sensitive device metadata root storing the last-used visual accessibility preference
+/// (`ThemeMode` + `TextScale`) so the multi-user Login Screen starts readable on HiDPI/low-vision
+/// hardware before any user logs in (bit 63 = 0; never holds private user data).
+pub const DEVICE_PREFS_ROOT: DeviceRoot = match DeviceRoot::new(RootId::new(0x0001_0002)) {
+    Some(root) => root,
+    None => panic!("DEVICE_PREFS_ROOT must have bit 63 cleared"),
+};
+
+/// 8-byte wire magic identifying a serialized [`SettingsState`] (`v1`).
+pub const SETTINGS_MAGIC: [u8; 8] = *b"BDGRSET1";
+/// Supported binary wire format version for persisted [`SettingsState`].
+pub const SETTINGS_FORMAT_VERSION: u16 = 1;
+/// Exact encoded byte length of one [`SettingsState`] record (`8 + 2 + 4 = 14` bytes).
+pub const SETTINGS_WIRE_BYTES: usize = 14;
 
 /// Hardware-blind physical keyboard layout selected independently from the OS UI language.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -280,6 +299,17 @@ impl SettingsState {
         Self::from_parts(visual, self.language, self.keyboard, self.selected)
     }
 
+    /// Returns a copy with updated physical panel [`DisplayScale`].
+    #[must_use]
+    pub const fn with_display_scale(self, display_scale: DisplayScale) -> Self {
+        Self::from_parts(
+            self.visual.with_display_scale(display_scale),
+            self.language,
+            self.keyboard,
+            self.selected,
+        )
+    }
+
     /// Returns a copy with updated [`LanguageTag`].
     #[must_use]
     pub const fn with_language(self, language: LanguageTag) -> Self {
@@ -290,6 +320,22 @@ impl SettingsState {
     #[must_use]
     pub const fn with_keyboard(self, keyboard: KeyboardLayout) -> Self {
         Self::from_parts(self.visual, self.language, keyboard, self.selected)
+    }
+
+    /// Returns a copy highlighting `selected`.
+    #[must_use]
+    pub const fn with_selected(self, selected: SettingsItem) -> Self {
+        Self::from_parts(self.visual, self.language, self.keyboard, selected)
+    }
+
+    /// Returns `true` when the persistable user preferences (`theme`, `text_scale`, `language`,
+    /// `keyboard`) match `other` (ignoring transient cursor selection and hardware DPI).
+    #[must_use]
+    pub fn persisted_eq(self, other: Self) -> bool {
+        self.visual.theme() == other.visual.theme()
+            && self.visual.text_scale() == other.visual.text_scale()
+            && self.language == other.language
+            && self.keyboard == other.keyboard
     }
 
     /// Moves the highlighted row vertically.
@@ -396,14 +442,387 @@ impl SharedSettings {
         self.state.set(next);
     }
 
-    /// Resets back to [`SettingsState::standard`] (used on residue-free logout).
+    /// Updates the physical panel [`DisplayScale`] without altering user preferences.
+    pub fn set_display_scale(&self, display_scale: DisplayScale) {
+        self.state
+            .set(self.state.get().with_display_scale(display_scale));
+    }
+
+    /// Resets user preferences back to [`SettingsState::standard`] while preserving the hardware
+    /// panel [`DisplayScale`] (used on residue-free logout).
     pub fn reset(&self) {
-        self.state.set(SettingsState::standard());
+        let display_scale = self.state.get().visual().display_scale();
+        self.state
+            .set(SettingsState::standard().with_display_scale(display_scale));
+    }
+}
+
+/// Typed failure returned while encoding, decoding, loading, or saving persisted settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsStoreFault {
+    /// Wire record failed magic, version, length, or canonical discriminant validation.
+    CorruptRecord,
+    /// Underlying persistent store returned a read/write fault.
+    Storage,
+}
+
+/// Pure, versioned binary codec for [`SettingsState`] (`BDGRSET1`, v1, 14 bytes fixed).
+/// Immutable validated 14-byte canonical wire record for [`SettingsState`] (`magic(8) |
+/// version(2) | theme(1) | text_scale(1) | language(1) | keyboard(1)`).
+///
+/// Validates magic, version, length, and every discriminant strictly at the boundary ([`Self::parse`])
+/// so an instance always represents a valid persisted record (zero static utility classes, `R14`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SettingsRecord {
+    bytes: [u8; SETTINGS_WIRE_BYTES],
+}
+
+impl SettingsRecord {
+    /// Code-free primary constructor from already-validated canonical wire bytes.
+    const fn from_validated(bytes: [u8; SETTINGS_WIRE_BYTES]) -> Self {
+        Self { bytes }
+    }
+
+    /// Secondary constructor encoding `settings` into a canonical 14-byte wire record.
+    #[must_use]
+    pub const fn of(settings: SettingsState) -> Self {
+        let mut out = [0u8; SETTINGS_WIRE_BYTES];
+        let mut i = 0usize;
+        while i < SETTINGS_MAGIC.len() {
+            out[i] = SETTINGS_MAGIC[i];
+            i += 1;
+        }
+        let ver = SETTINGS_FORMAT_VERSION.to_le_bytes();
+        out[8] = ver[0];
+        out[9] = ver[1];
+        out[10] = match settings.visual().theme() {
+            ThemeMode::Light => 0,
+            ThemeMode::Dark => 1,
+            ThemeMode::HighContrast => 2,
+        };
+        out[11] = match settings.visual().text_scale() {
+            TextScale::Standard => 0,
+            TextScale::Large => 1,
+            TextScale::ExtraLarge => 2,
+        };
+        out[12] = if settings.language().matches_base(LanguageTag::DE) {
+            1
+        } else {
+            0
+        };
+        out[13] = match settings.keyboard() {
+            KeyboardLayout::UsQwerty => 0,
+            KeyboardLayout::DeQwertz => 1,
+        };
+        Self::from_validated(out)
+    }
+
+    /// Boundary constructor strictly validating `raw` and rejecting unknown magic, unsupported
+    /// versions, trailing bytes, or out-of-range discriminants.
+    pub const fn parse(raw: &[u8]) -> Result<Self, SettingsStoreFault> {
+        if raw.len() != SETTINGS_WIRE_BYTES {
+            return Err(SettingsStoreFault::CorruptRecord);
+        }
+        let mut i = 0usize;
+        while i < SETTINGS_MAGIC.len() {
+            if raw[i] != SETTINGS_MAGIC[i] {
+                return Err(SettingsStoreFault::CorruptRecord);
+            }
+            i += 1;
+        }
+        let version = u16::from_le_bytes([raw[8], raw[9]]);
+        if version != SETTINGS_FORMAT_VERSION {
+            return Err(SettingsStoreFault::CorruptRecord);
+        }
+        if raw[10] > 2 || raw[11] > 2 || raw[12] > 1 || raw[13] > 1 {
+            return Err(SettingsStoreFault::CorruptRecord);
+        }
+        let mut bytes = [0u8; SETTINGS_WIRE_BYTES];
+        let mut idx = 0usize;
+        while idx < SETTINGS_WIRE_BYTES {
+            bytes[idx] = raw[idx];
+            idx += 1;
+        }
+        Ok(Self::from_validated(bytes))
+    }
+
+    /// Canonical 14-byte wire representation.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; SETTINGS_WIRE_BYTES] {
+        &self.bytes
+    }
+
+    /// Materializes the validated wire record into a [`SettingsState`].
+    #[must_use]
+    pub const fn to_settings(self) -> SettingsState {
+        let theme = match self.bytes[10] {
+            1 => ThemeMode::Dark,
+            2 => ThemeMode::HighContrast,
+            _ => ThemeMode::Light,
+        };
+        let text_scale = match self.bytes[11] {
+            1 => TextScale::Large,
+            2 => TextScale::ExtraLarge,
+            _ => TextScale::Standard,
+        };
+        let language = match self.bytes[12] {
+            1 => LanguageTag::DE,
+            _ => LanguageTag::EN,
+        };
+        let keyboard = match self.bytes[13] {
+            1 => KeyboardLayout::DeQwertz,
+            _ => KeyboardLayout::UsQwerty,
+        };
+        SettingsState::from_parts(
+            VisualPreferences::new(theme, text_scale),
+            language,
+            keyboard,
+            SettingsItem::Theme,
+        )
+    }
+}
+
+/// Narrow 2-method polymorphic contract persisting [`SettingsState`] across sessions (`R14`).
+pub trait SettingsStore {
+    /// Loads the persisted [`SettingsState`], returning `Ok(None)` when none has been saved yet.
+    fn load(&mut self) -> Result<Option<SettingsState>, SettingsStoreFault>;
+
+    /// Atomically persists `settings`.
+    fn save(&mut self, settings: SettingsState) -> Result<(), SettingsStoreFault>;
+}
+
+/// Null Object [`SettingsStore`] ignoring saves and returning `Ok(None)` on load (used in
+/// volatile Live-Demo sessions so no `if !live_demo` conditionals leak into persistence logic).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NullSettingsStore;
+
+impl NullSettingsStore {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl SettingsStore for NullSettingsStore {
+    fn load(&mut self) -> Result<Option<SettingsState>, SettingsStoreFault> {
+        Ok(None)
+    }
+
+    fn save(&mut self, _settings: SettingsState) -> Result<(), SettingsStoreFault> {
+        Ok(())
+    }
+}
+
+/// [`SettingsStore`] decorator preserving live hardware [`DisplayScale`] across [`SettingsStore::load`]
+/// via `&mut dyn SettingsStore` (zero generic decorator towers, `R15`).
+pub struct DisplayPreservingSettings<'a> {
+    origin: &'a mut dyn SettingsStore,
+    display_scale: DisplayScale,
+}
+
+impl<'a> DisplayPreservingSettings<'a> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub fn new(origin: &'a mut dyn SettingsStore, display_scale: DisplayScale) -> Self {
+        Self {
+            origin,
+            display_scale,
+        }
+    }
+}
+
+impl SettingsStore for DisplayPreservingSettings<'_> {
+    fn load(&mut self) -> Result<Option<SettingsState>, SettingsStoreFault> {
+        self.origin
+            .load()
+            .map(|opt| opt.map(|saved| saved.with_display_scale(self.display_scale)))
+    }
+
+    fn save(&mut self, settings: SettingsState) -> Result<(), SettingsStoreFault> {
+        self.origin.save(settings)
+    }
+}
+
+/// [`SettingsStore`] decorator fanning saves out to an authoritative `primary` store (encrypted
+/// per-user realm) and a secondary `mirror` store (non-sensitive lockscreen prefs) while reading
+/// strictly from `primary` (`R15`, zero generic nesting).
+pub struct MirroredSettingsStore<'a> {
+    primary: &'a mut dyn SettingsStore,
+    mirror: &'a mut dyn SettingsStore,
+}
+
+impl<'a> MirroredSettingsStore<'a> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub fn new(primary: &'a mut dyn SettingsStore, mirror: &'a mut dyn SettingsStore) -> Self {
+        Self { primary, mirror }
+    }
+}
+
+impl SettingsStore for MirroredSettingsStore<'_> {
+    fn load(&mut self) -> Result<Option<SettingsState>, SettingsStoreFault> {
+        self.primary.load()
+    }
+
+    fn save(&mut self, settings: SettingsState) -> Result<(), SettingsStoreFault> {
+        self.primary.save(settings)?;
+        self.mirror.save(settings)
+    }
+}
+
+/// [`SettingsStore`] decorator suppressing redundant writes when persistable preferences have not
+/// changed relative to `baseline` (`R15`, zero generic nesting).
+pub struct ChangedOnlySettingsStore<'a> {
+    origin: &'a mut dyn SettingsStore,
+    baseline: SettingsState,
+}
+
+impl<'a> ChangedOnlySettingsStore<'a> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub fn new(origin: &'a mut dyn SettingsStore, baseline: SettingsState) -> Self {
+        Self { origin, baseline }
+    }
+}
+
+impl SettingsStore for ChangedOnlySettingsStore<'_> {
+    fn load(&mut self) -> Result<Option<SettingsState>, SettingsStoreFault> {
+        let loaded = self.origin.load()?;
+        if let Some(restored) = loaded {
+            self.baseline = restored;
+        }
+        Ok(loaded)
+    }
+
+    fn save(&mut self, settings: SettingsState) -> Result<(), SettingsStoreFault> {
+        if self.baseline.persisted_eq(settings) {
+            return Ok(());
+        }
+        self.origin.save(settings)?;
+        self.baseline = settings;
+        Ok(())
+    }
+}
+
+/// Encrypted per-user [`SettingsStore`] backed by `badger-storage`'s [`ObjectStore`] under
+/// [`USER_SETTINGS_ROOT`].
+pub struct RealmSettingsStore<'a> {
+    store: &'a mut dyn ObjectStore,
+}
+
+impl<'a> RealmSettingsStore<'a> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub fn new(store: &'a mut dyn ObjectStore) -> Self {
+        Self { store }
+    }
+}
+
+impl SettingsStore for RealmSettingsStore<'_> {
+    fn load(&mut self) -> Result<Option<SettingsState>, SettingsStoreFault> {
+        let Some(hash) = self.store.resolve_root(USER_SETTINGS_ROOT) else {
+            return Ok(None);
+        };
+        let mut buf = [0u8; SETTINGS_WIRE_BYTES];
+        let len = self
+            .store
+            .read_object(hash, &mut buf)
+            .map_err(|_| SettingsStoreFault::Storage)?;
+        SettingsRecord::parse(&buf[..len]).map(|rec| Some(rec.to_settings()))
+    }
+
+    fn save(&mut self, settings: SettingsState) -> Result<(), SettingsStoreFault> {
+        let record = SettingsRecord::of(settings);
+        let hash = self
+            .store
+            .put_object(record.as_bytes())
+            .map_err(|_| SettingsStoreFault::Storage)?;
+        self.store
+            .set_root(USER_SETTINGS_ROOT, hash)
+            .map_err(|_| SettingsStoreFault::Storage)?;
+        self.store
+            .commit()
+            .map(|_| ())
+            .map_err(|_| SettingsStoreFault::Storage)
+    }
+}
+
+/// Non-sensitive lockscreen visual preferences [`SettingsStore`] backed by [`DeviceRootStore`]
+/// under [`DEVICE_PREFS_ROOT`] so the Login Screen starts with the preferred theme & readability
+/// scale before any user authenticates.
+pub struct DevicePrefsStore<'a> {
+    store: &'a mut dyn DeviceRootStore,
+}
+
+impl<'a> DevicePrefsStore<'a> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub fn new(store: &'a mut dyn DeviceRootStore) -> Self {
+        Self { store }
+    }
+}
+
+impl SettingsStore for DevicePrefsStore<'_> {
+    fn load(&mut self) -> Result<Option<SettingsState>, SettingsStoreFault> {
+        let mut buf = [0u8; SETTINGS_WIRE_BYTES];
+        match self.store.load_device_root(DEVICE_PREFS_ROOT, &mut buf) {
+            Ok(Some(len)) => SettingsRecord::parse(&buf[..len]).map(|rec| Some(rec.to_settings())),
+            Ok(None) => Ok(None),
+            Err(_) => Err(SettingsStoreFault::Storage),
+        }
+    }
+
+    fn save(&mut self, settings: SettingsState) -> Result<(), SettingsStoreFault> {
+        let record = SettingsRecord::of(settings);
+        self.store
+            .store_device_root(DEVICE_PREFS_ROOT, record.as_bytes())
+            .map(|_| ())
+            .map_err(|_| SettingsStoreFault::Storage)
+    }
+}
+
+/// Deterministic zero-heap in-memory [`SettingsStore`] fake for isolated unit testing (`R16`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FakeSettingsStore {
+    stored: Option<SettingsRecord>,
+    saves: u32,
+}
+
+impl FakeSettingsStore {
+    /// Code-free primary constructor starting empty.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            stored: None,
+            saves: 0,
+        }
+    }
+
+    /// Number of successful [`SettingsStore::save`] calls recorded.
+    #[must_use]
+    pub const fn saves(&self) -> u32 {
+        self.saves
+    }
+}
+
+impl SettingsStore for FakeSettingsStore {
+    fn load(&mut self) -> Result<Option<SettingsState>, SettingsStoreFault> {
+        Ok(self.stored.map(SettingsRecord::to_settings))
+    }
+
+    fn save(&mut self, settings: SettingsState) -> Result<(), SettingsStoreFault> {
+        self.stored = Some(SettingsRecord::of(settings));
+        self.saves = self.saves.saturating_add(1);
+        Ok(())
     }
 }
 
 /// Immutable ADR-001 [`UiTreeSource`] presenting live visual, accessibility, language, and
 /// physical keyboard preferences inside the System Settings card (`TaskKind::Settings`).
+///
+/// Every setting row is emitted as an interactive [`UiNode::Action`] so touch users can tap any
+/// row directly while keyboard navigation (`W`/`S` + `Enter`) highlights the focused row with `> `.
 #[derive(Clone, Copy)]
 pub(crate) struct AccessibilitySettingsUi {
     settings: SettingsState,
@@ -415,11 +834,13 @@ impl AccessibilitySettingsUi {
     }
 
     fn row_node(&self, item: SettingsItem, label: &str, id: u16) -> Result<UiNode, UiFault> {
-        if self.settings.selected() == item {
-            UiNode::action(label, id)
+        let prefix = if self.settings.selected() == item {
+            "> "
         } else {
-            UiNode::text(label)
-        }
+            "  "
+        };
+        let decorated = PrefixedLabel::<56>::new(prefix, label);
+        UiNode::action(decorated.as_str(), id)
     }
 }
 

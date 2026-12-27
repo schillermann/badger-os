@@ -70,17 +70,18 @@ impl Drawable for GateCardHeader {
             self.theme.border_soft,
         );
         let font = self.theme.chrome_font();
+        let s = self.theme.ui_scale().factor();
         font.paint_text(
             fb,
-            self.rect.x().saturating_add(12),
-            self.rect.y().saturating_add(6),
+            self.rect.x().saturating_add(12u32.saturating_mul(s)),
+            self.rect.y().saturating_add(6u32.saturating_mul(s)),
             "BADGER OS",
             self.theme.accent,
         );
         font.paint_text(
             fb,
-            self.rect.x().saturating_add(12),
-            self.rect.y().saturating_add(20),
+            self.rect.x().saturating_add(12u32.saturating_mul(s)),
+            self.rect.y().saturating_add(20u32.saturating_mul(s)),
             "SIGN IN",
             self.theme.text,
         );
@@ -330,25 +331,22 @@ impl Drawable for RealmGateCard<'_> {
         )
         .draw(fb);
 
+        let s = theme.ui_scale().factor();
         let mut clipped = ClippedFramebuffer::new(fb, card.inset(2));
         let header = Rect::new(
             card.x().saturating_add(2),
             card.y().saturating_add(2),
             card.width().saturating_sub(4),
-            36,
+            36u32.saturating_mul(s),
         );
         GateCardHeader::new(header, theme).draw(&mut clipped);
 
         let font = theme.chrome_font();
-        let inner_x = card.x().saturating_add(16);
+        let inner_x = card.x().saturating_add(16u32.saturating_mul(s));
+        let user_y = card.y().saturating_add(50u32.saturating_mul(s));
+        let label_offset = 44u32.saturating_mul(s);
 
-        font.paint_text(
-            &mut clipped,
-            inner_x,
-            card.y().saturating_add(50),
-            "USER:",
-            theme.text_muted,
-        );
+        font.paint_text(&mut clipped, inner_x, user_y, "USER:", theme.text_muted);
         let user_header = self.scene.user_header();
         if user_header.total() > 1 {
             let mut label_buf = [0u8; 40];
@@ -376,16 +374,16 @@ impl Drawable for RealmGateCard<'_> {
             let text = core::str::from_utf8(&label_buf[..pos]).unwrap_or(user_header.label());
             font.paint_text(
                 &mut clipped,
-                inner_x.saturating_add(44),
-                card.y().saturating_add(50),
+                inner_x.saturating_add(label_offset),
+                user_y,
                 text,
                 theme.accent,
             );
         } else {
             font.paint_text(
                 &mut clipped,
-                inner_x.saturating_add(44),
-                card.y().saturating_add(50),
+                inner_x.saturating_add(label_offset),
+                user_y,
                 user_header.label(),
                 theme.text,
             );
@@ -407,14 +405,14 @@ impl Drawable for RealmGateCard<'_> {
         font.paint_text(
             &mut clipped,
             inner_x,
-            card.y().saturating_add(152),
+            card.y().saturating_add(152u32.saturating_mul(s)),
             copy.status_text,
             copy.status_ink,
         );
         font.paint_text(
             &mut clipped,
             inner_x,
-            card.bottom().saturating_sub(16),
+            card.bottom().saturating_sub(16u32.saturating_mul(s)),
             copy.hint,
             theme.text_muted,
         );
@@ -502,13 +500,15 @@ impl Drawable for GatePowerTriggerPill {
         };
         SharpBordered::new(FilledBox::new(self.rect, bg), self.rect, border).draw(fb);
         let mut clipped = ClippedFramebuffer::new(fb, self.rect.inset(1));
+        let s = self.theme.ui_scale().factor();
+        let icon_side = 14u32.saturating_mul(s);
         let glyph_rect = Rect::new(
-            self.rect.x().saturating_add(8),
+            self.rect.x().saturating_add(8u32.saturating_mul(s)),
             self.rect
                 .y()
-                .saturating_add(self.rect.height().saturating_sub(14) / 2),
-            14,
-            14,
+                .saturating_add(self.rect.height().saturating_sub(icon_side) / 2),
+            icon_side,
+            icon_side,
         );
         AntiAliased::new(PowerShape::new(), glyph_rect, ink).draw(&mut clipped);
         let font = self.theme.chrome_font();
@@ -518,7 +518,7 @@ impl Drawable for GatePowerTriggerPill {
             .saturating_add(self.rect.height().saturating_sub(font.line_height()) / 2);
         font.paint_text(
             &mut clipped,
-            self.rect.x().saturating_add(28),
+            self.rect.x().saturating_add(28u32.saturating_mul(s)),
             text_y,
             self.label,
             ink,
@@ -656,7 +656,8 @@ impl<L> GateCardLayer<L> {
 impl<L: GateLayer> GateLayer for GateCardLayer<L> {
     fn paint<F: Framebuffer>(&self, scene: &RealmGateScene<'_>, screen: Rect, fb: &mut F) {
         self.origin.paint(scene, screen, fb);
-        RealmGateCard::new(GateGeometry::compute(screen), scene).draw(fb);
+        let geom = GateGeometry::compute_with_scale(screen, scene.theme().ui_scale());
+        RealmGateCard::new(geom, scene).draw(fb);
     }
 }
 
@@ -678,9 +679,9 @@ impl<L> GatePowerLayer<L> {
 impl<L: GateLayer> GateLayer for GatePowerLayer<L> {
     fn paint<F: Framebuffer>(&self, scene: &RealmGateScene<'_>, screen: Rect, fb: &mut F) {
         self.origin.paint(scene, screen, fb);
-        let geometry = GateGeometry::compute(screen);
-        let chrome = scene.chrome();
         let theme = scene.theme();
+        let geometry = GateGeometry::compute_with_scale(screen, theme.ui_scale());
+        let chrome = scene.chrome();
         GatePowerTriggerPill::new(
             geometry.power_trigger(),
             chrome.focus() == GateFocus::PowerTrigger,

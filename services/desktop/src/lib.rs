@@ -43,7 +43,13 @@ pub use gate::{
 pub use installer::{InstallerOutcome, InstallerProbe, InstallerWizard};
 pub use operator::OperatorNotice;
 pub use session::{DesktopOutcome, DesktopSession};
-pub use settings::{KeyboardLayout, SettingsItem, SettingsState, SharedSettings};
+pub use settings::{
+    ChangedOnlySettingsStore, DevicePrefsStore, DisplayPreservingSettings, FakeSettingsStore,
+    KeyboardLayout, MirroredSettingsStore, NullSettingsStore, RealmSettingsStore, SettingsItem,
+    SettingsRecord, SettingsState, SettingsStore, SettingsStoreFault, SharedSettings,
+    DEVICE_PREFS_ROOT, SETTINGS_FORMAT_VERSION, SETTINGS_MAGIC, SETTINGS_WIRE_BYTES,
+    USER_SETTINGS_ROOT,
+};
 pub use setup::{FirstBootCredentials, FirstBootGate, FirstBootOutcome};
 
 /// Immutable hardware-blind display dimensions in pixels (`width × height`).

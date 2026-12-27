@@ -5,12 +5,12 @@
 
 use badger_abi::LanguageTag;
 use badger_compositor::{
-    FixedText, Framebuffer, GateRenderReport, InputEvent, InstallerChrome, InstallerCommand,
-    InstallerCompositor, InstallerDetail, InstallerInputControls, InstallerIssue,
+    DisplayScale, FixedText, Framebuffer, GateRenderReport, InputEvent, InstallerChrome,
+    InstallerCommand, InstallerCompositor, InstallerDetail, InstallerInputControls, InstallerIssue,
     InstallerLanguage, InstallerMode, InstallerPhase, InstallerPillAction, InstallerPillLayout,
     InstallerPowerAction, InstallerProgress, InstallerScene, InstallerStatusBar, InstallerTarget,
     InstallerView, LanguageFocus, OutcomeFocus, PreFlightErrorFocus, ReviewFocus,
-    VisualPreferences,
+    ScaledFramebuffer, VisualPreferences,
 };
 use badger_core::PowerTransition;
 
@@ -152,10 +152,25 @@ impl InstallerWizard {
 
     /// Processes one semantic [`InputEvent`] against the installer screen.
     pub fn apply(&mut self, event: InputEvent, screen: ScreenSize) -> InstallerOutcome {
+        let scale = self.visual.display_scale();
+        let logical_screen = ScreenSize::new(
+            scale.to_logical_len(screen.width()),
+            scale.to_logical_len(screen.height()),
+        );
+        let logical_event = match event {
+            InputEvent::PointerClick { x, y } => {
+                let (lx, ly) = scale.to_logical_point(x, y);
+                InputEvent::PointerClick { x: lx, y: ly }
+            }
+            other => other,
+        };
         let pill_layout = InstallerPillLayout::for_state(self.view, self.status.clock());
-        let controls =
-            InstallerInputControls::for_screen(screen.bounds(), pill_layout, self.status.chrome());
-        let Some(cmd) = controls.command(self.view, event) else {
+        let controls = InstallerInputControls::for_screen(
+            logical_screen.bounds(),
+            pill_layout,
+            self.status.chrome(),
+        );
+        let Some(cmd) = controls.command(self.view, logical_event) else {
             return InstallerOutcome::Unchanged;
         };
         match cmd {
@@ -257,14 +272,22 @@ impl InstallerWizard {
     /// (zero ad-hoc wrapper; preserves hardware-accelerated `fill_rect` / `blend_pixel` / `blit_row`).
     #[inline(never)]
     pub fn render_into(&self, mut fb: &mut dyn Framebuffer) -> GateRenderReport {
+        let scale = self.visual.display_scale();
         let scene = InstallerScene::for_language(
             self.view,
             self.status.chrome(),
             self.status.clock(),
             self.language(),
-            self.visual.resolved_theme(),
+            self.visual
+                .with_display_scale(DisplayScale::native())
+                .resolved_theme(),
         );
-        InstallerCompositor::new().render(&scene, &mut fb)
+        if scale.factor() > 1 {
+            let mut scaled = ScaledFramebuffer::new(fb, scale);
+            InstallerCompositor::new().render(&scene, &mut scaled)
+        } else {
+            InstallerCompositor::new().render(&scene, &mut fb)
+        }
     }
 
     fn set_chrome(&mut self, next: InstallerChrome) -> InstallerOutcome {

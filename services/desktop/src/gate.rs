@@ -5,10 +5,10 @@ use core::cell::RefCell;
 
 use badger_abi::{ChannelHandle, LanguageTag};
 use badger_compositor::{
-    Framebuffer, GateAuthInput, GateChrome, GateControls, GateFocus, GateGeometry, GateKeyControls,
-    GatePointerControls, GatePowerMenuControls, GatePowerMenuState, GatePowerOption, InputEvent,
-    RealmGateCommand, RealmGateCompositor, RealmGateScene, RealmGateStatus, Rect, SharedClock,
-    StatusTelemetry, VisualPreferences,
+    DisplayScale, Framebuffer, GateAuthInput, GateChrome, GateControls, GateFocus, GateGeometry,
+    GateKeyControls, GatePointerControls, GatePowerMenuControls, GatePowerMenuState,
+    GatePowerOption, InputEvent, RealmGateCommand, RealmGateCompositor, RealmGateScene,
+    RealmGateStatus, Rect, SharedClock, StatusTelemetry, VisualPreferences,
 };
 use badger_core::{MachinePower, PowerTransition};
 use badger_privacy::{
@@ -24,8 +24,37 @@ use crate::accounts::{
 use crate::apps::{HostedApps, MountedDesktop, NOTE_CATALOG_ROOT, NOTE_VERSION_ROOT};
 use crate::operator::{OperatorAuthMode, OperatorNotice, OperatorRequest, OperatorUserList};
 use crate::session::{DesktopOutcome, DesktopSession};
-use crate::settings::{KeyboardLayout, SharedSettings};
+use crate::settings::{
+    ChangedOnlySettingsStore, DevicePrefsStore, DisplayPreservingSettings, KeyboardLayout,
+    MirroredSettingsStore, NullSettingsStore, RealmSettingsStore, SettingsState, SettingsStore,
+    SettingsStoreFault, SharedSettings, USER_SETTINGS_ROOT,
+};
 use crate::ScreenSize;
+
+/// Thin [`SettingsStore`] adapter borrowing [`PersistentRealmVault`] strictly for the duration of
+/// each `load`/`save` call so [`MirroredSettingsStore`] never holds overlapping `RefCell` guards
+/// with [`RealmSettingsStore`].
+struct VaultDevicePrefsStore<'a> {
+    vault: &'a RefCell<dyn PersistentRealmVault + 'a>,
+}
+
+impl<'a> VaultDevicePrefsStore<'a> {
+    const fn new(vault: &'a RefCell<dyn PersistentRealmVault + 'a>) -> Self {
+        Self { vault }
+    }
+}
+
+impl SettingsStore for VaultDevicePrefsStore<'_> {
+    fn load(&mut self) -> Result<Option<SettingsState>, SettingsStoreFault> {
+        let mut guard = self.vault.borrow_mut();
+        DevicePrefsStore::new(&mut *guard).load()
+    }
+
+    fn save(&mut self, settings: SettingsState) -> Result<(), SettingsStoreFault> {
+        let mut guard = self.vault.borrow_mut();
+        DevicePrefsStore::new(&mut *guard).save(settings)
+    }
+}
 
 /// Immutable welcome note specification opened once right after First-Boot Setup (`R14`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,6 +211,10 @@ impl RealmGate {
         self.status
     }
 
+    fn set_display_scale(&mut self, scale: DisplayScale) {
+        self.visual = self.visual.with_display_scale(scale);
+    }
+
     fn selected_user_label(&self) -> &str {
         self.accounts.selected_label()
     }
@@ -257,7 +290,7 @@ impl RealmGate {
         let menu = self.chrome.power_menu();
         let controls = GatePointerControls::new(
             GatePowerMenuControls::new(GateKeyControls::new(), menu),
-            GateGeometry::compute(screen.bounds()),
+            GateGeometry::compute_with_scale(screen.bounds(), self.visual.ui_scale()),
             menu,
         );
         let Some(command) = controls.command(self.chrome.focus(), event) else {
@@ -684,7 +717,10 @@ impl<'a> RealmSessionContext<'a> {
         let persisted = match self.accounts.remove(target_user) {
             Ok(_) => {
                 let mut vault = self.vault.borrow_mut();
-                let _ = vault.purge_realm(target_realm, &[NOTE_CATALOG_ROOT, NOTE_VERSION_ROOT]);
+                let _ = vault.purge_realm(
+                    target_realm,
+                    &[NOTE_CATALOG_ROOT, NOTE_VERSION_ROOT, USER_SETTINGS_ROOT],
+                );
                 AccountVault::new(&mut *vault).save(&self.accounts)
             }
             Err(AccountFault::CannotDeleteOwner) => return Ok(OperatorNotice::CannotDeleteOwner),
@@ -889,7 +925,20 @@ impl<'a, P, A> GatedDesktop<'a, P, A> {
     /// Active visual & accessibility [`VisualPreferences`].
     #[must_use]
     pub fn active_visual(&self) -> VisualPreferences {
-        self.env.settings.get().visual()
+        match &self.phase {
+            SessionPhase::Locked(gate) => gate.visual,
+            SessionPhase::Active { .. } => self.env.settings.get().visual(),
+        }
+    }
+
+    /// Applies the hardware-detected physical panel [`DisplayScale`] across both the active
+    /// desktop session and the locked multi-user Login Screen without altering persisted user
+    /// readability preferences (`R10`).
+    pub fn set_display_scale(&mut self, display_scale: DisplayScale) {
+        self.env.settings.set_display_scale(display_scale);
+        if let SessionPhase::Locked(gate) = &mut self.phase {
+            gate.set_display_scale(display_scale);
+        }
     }
 
     fn sync_operator_users(&mut self, active: UserId) {
@@ -938,7 +987,14 @@ impl<'a, P: MachinePower, A: DesktopAuth> GatedDesktop<'a, P, A> {
         let mut apps =
             HostedApps::declarative_default(mounted.host, mounted.settings, mounted.body_search);
         apps.reset_session();
-        let visual = mounted.settings.get().visual();
+        let display_scale = mounted.settings.get().visual().display_scale();
+        let mut device_store = VaultDevicePrefsStore::new(vault);
+        let mut preserving = DisplayPreservingSettings::new(&mut device_store, display_scale);
+        let visual = preserving
+            .load()
+            .ok()
+            .flatten()
+            .map_or_else(|| mounted.settings.get().visual(), SettingsState::visual);
         let env = DesktopEnvironment::new(accounts, vault, mounted.clock, mounted.settings);
         let gate = env.make_locked_gate(visual);
         Self::from_parts(SessionPhase::Locked(gate), apps, authority, power, env)
@@ -1124,10 +1180,14 @@ impl<'a, P: MachinePower, A: DesktopAuth> GatedDesktop<'a, P, A> {
                             return true;
                         }
                         let _ = self.apps.reload_archive();
+                        self.env.settings.reset();
+                        let _ = self.apps.reload_user_settings();
                         let active = user_session.user();
+                        let mut desktop = DesktopSession::clean(self.env.settings);
+                        desktop.sync_language_from_settings(&mut self.apps);
                         self.phase = SessionPhase::Active {
                             user_session,
-                            desktop: DesktopSession::clean(self.env.settings),
+                            desktop,
                         };
                         self.sync_operator_users(active);
                         true
@@ -1139,9 +1199,22 @@ impl<'a, P: MachinePower, A: DesktopAuth> GatedDesktop<'a, P, A> {
                 desktop,
             } => {
                 let active_user = user_session.user();
+                let before_settings = self.env.settings.get();
                 match desktop.apply(event, screen, &mut self.apps) {
                     DesktopOutcome::Unchanged => false,
                     DesktopOutcome::Changed => {
+                        let mut realm_store = RealmSettingsStore::new(self.apps.object_store_mut());
+                        let mut device_store = VaultDevicePrefsStore::new(self.env.realm.vault);
+                        let mut null_store = NullSettingsStore::new();
+                        let mirror: &mut dyn SettingsStore = if self.env.policy.is_live_demo() {
+                            &mut null_store
+                        } else {
+                            &mut device_store
+                        };
+                        let mut mirrored = MirroredSettingsStore::new(&mut realm_store, mirror);
+                        let mut guarded =
+                            ChangedOnlySettingsStore::new(&mut mirrored, before_settings);
+                        let _ = guarded.save(self.env.settings.get());
                         self.process_operator_requests(active_user);
                         true
                     }
@@ -1155,6 +1228,7 @@ impl<'a, P: MachinePower, A: DesktopAuth> GatedDesktop<'a, P, A> {
                         self.env.realm.lock_operator(&mut self.authority);
                         let visual = self.env.settings.get().visual();
                         self.apps.reset_session();
+                        self.env.settings.reset();
                         self.env.realm.vault.borrow_mut().lock_active_realm();
                         self.apps.clear_cached_archive();
                         let next_gate = self.env.make_locked_gate(visual);

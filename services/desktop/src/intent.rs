@@ -41,6 +41,10 @@ impl IntentBar {
         self.selected
     }
 
+    pub(crate) fn select(&mut self, idx: usize) {
+        self.selected = idx;
+    }
+
     pub(crate) fn as_str(&self) -> &str {
         core::str::from_utf8(&self.query[..self.len]).unwrap_or("")
     }
@@ -497,6 +501,10 @@ impl IntentSurface {
 
     pub(crate) fn pop(&mut self) -> bool {
         self.bar.pop()
+    }
+
+    pub(crate) fn select(&mut self, idx: usize) {
+        self.bar.select(idx);
     }
 
     pub(crate) fn step_selection(

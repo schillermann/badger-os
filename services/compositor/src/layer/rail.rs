@@ -101,6 +101,10 @@ impl Drawable for RailTile<'_> {
         );
 
         let font = self.theme.chrome_font();
+        let scale = self.theme.ui_scale();
+        let factor = scale.factor();
+        let line_h = font.line_height();
+        let badge_w = font.char_advance('1');
         if self.idx < 9 {
             let badge_char = [b'1' + (self.idx as u8)];
             let badge_str = core::str::from_utf8(&badge_char).unwrap_or("1");
@@ -113,19 +117,25 @@ impl Drawable for RailTile<'_> {
             );
         }
 
-        font.paint_text(
-            fb,
-            self.rect.x().saturating_add(18),
-            self.rect.y().saturating_add(10),
-            self.task.title(),
-            self.theme.text,
-        );
+        let title_x = self
+            .rect
+            .x()
+            .saturating_add(6)
+            .saturating_add(badge_w)
+            .saturating_add(6);
+        let title_y = self
+            .rect
+            .y()
+            .saturating_add(8u32.saturating_add(factor.saturating_mul(2)));
+        font.paint_text(fb, title_x, title_y, self.task.title(), self.theme.text);
 
+        let indicator_x = title_x.saturating_add(2);
+        let indicator_y = title_y.saturating_add(line_h).saturating_add(15);
         match self.task.status() {
             TaskStatus::InProgress { done, total } => {
                 ProgressDots::new(
-                    self.rect.x().saturating_add(20),
-                    self.rect.y().saturating_add(34),
+                    indicator_x,
+                    indicator_y,
                     done,
                     total,
                     self.theme.accent,
@@ -135,9 +145,9 @@ impl Drawable for RailTile<'_> {
             }
             _ => {
                 FilledDisc::new(
-                    self.rect.x().saturating_add(20),
-                    self.rect.y().saturating_add(34),
-                    3,
+                    indicator_x,
+                    indicator_y,
+                    2u32.saturating_add(factor).min(6),
                     colors.accent(),
                 )
                 .draw(fb);
@@ -238,16 +248,18 @@ impl Drawable for ExpandedRailPanel<'_> {
             Rect::new(self.rect.x(), self.rect.y(), 1, self.rect.height()),
             self.divider_color,
         );
+        let scale = theme.ui_scale();
+        let heading_y = self.rect.y().saturating_add(scale.rail_heading_y_offset());
         font.paint_text(
             &mut clipped,
             self.rect.x().saturating_add(12),
-            self.rect.y().saturating_add(14),
+            heading_y,
             "ACTIVE TASKS",
             self.heading_color,
         );
 
-        let mut tile_y = self.rect.y().saturating_add(32);
-        let tile_h = 56u32;
+        let mut tile_y = self.rect.y().saturating_add(scale.rail_tiles_top_offset());
+        let tile_h = scale.rail_tile_height();
         let focused_id = ws.focused_id();
         let badge_style = if self.scene.chrome().nav_focus().is_nav_mode() {
             NavBadgeStyle::Highlighted

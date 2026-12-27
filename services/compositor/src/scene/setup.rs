@@ -8,7 +8,7 @@ use crate::scene::{
     GateGeometry, GatePowerMenuState, GatePowerOption, InputEvent, KeyCode, VerticalDirection,
 };
 use crate::surface::Rect;
-use crate::theme::DesktopTheme;
+use crate::theme::{DesktopTheme, UiScale};
 
 /// Active keyboard focus target on the First-Boot Setup screen when the Power menu is closed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -183,25 +183,29 @@ impl SetupGeometry {
         }
     }
 
-    /// Secondary constructor computing centered First-Boot Setup bounds for `screen`.
+    /// Secondary constructor computing centered First-Boot Setup bounds for `screen` at native
+    /// `ui_scale`.
     #[must_use]
-    pub const fn compute(screen: Rect) -> Self {
+    pub const fn compute_with_scale(screen: Rect, ui_scale: UiScale) -> Self {
+        let s = ui_scale.factor();
+        let pref_w = 410u32.saturating_mul(s);
+        let pref_h = 292u32.saturating_mul(s);
         let card_w = if screen.width() > 40 {
             let avail = screen.width() - 40;
-            if avail < 410 {
+            if avail < pref_w {
                 avail
             } else {
-                410
+                pref_w
             }
         } else {
             screen.width()
         };
         let card_h = if screen.height() > 40 {
             let avail = screen.height() - 40;
-            if avail < 292 {
+            if avail < pref_h {
                 avail
             } else {
-                292
+                pref_h
             }
         } else {
             screen.height()
@@ -214,12 +218,34 @@ impl SetupGeometry {
             .saturating_add(screen.height().saturating_sub(card_h) / 2);
         let card = Rect::new(card_x, card_y, card_w, card_h);
 
-        let inner_x = card.x().saturating_add(16);
-        let inner_w = card.width().saturating_sub(32);
-        let name_rect = Rect::new(inner_x, card.y().saturating_add(74), inner_w, 26);
-        let passphrase_rect = Rect::new(inner_x, card.y().saturating_add(118), inner_w, 26);
-        let confirm_rect = Rect::new(inner_x, card.y().saturating_add(162), inner_w, 26);
-        let create_button = Rect::new(inner_x, card.y().saturating_add(202), inner_w, 30);
+        let pad_x = 16u32.saturating_mul(s);
+        let inner_x = card.x().saturating_add(pad_x);
+        let inner_w = card.width().saturating_sub(pad_x.saturating_mul(2));
+        let field_h = 26u32.saturating_mul(s);
+        let name_rect = Rect::new(
+            inner_x,
+            card.y().saturating_add(74u32.saturating_mul(s)),
+            inner_w,
+            field_h,
+        );
+        let passphrase_rect = Rect::new(
+            inner_x,
+            card.y().saturating_add(118u32.saturating_mul(s)),
+            inner_w,
+            field_h,
+        );
+        let confirm_rect = Rect::new(
+            inner_x,
+            card.y().saturating_add(162u32.saturating_mul(s)),
+            inner_w,
+            field_h,
+        );
+        let create_button = Rect::new(
+            inner_x,
+            card.y().saturating_add(202u32.saturating_mul(s)),
+            inner_w,
+            30u32.saturating_mul(s),
+        );
 
         Self::new(
             card,
@@ -228,6 +254,13 @@ impl SetupGeometry {
             confirm_rect,
             create_button,
         )
+    }
+
+    /// Secondary constructor computing centered First-Boot Setup bounds for `screen` at
+    /// [`UiScale::standard`].
+    #[must_use]
+    pub const fn compute(screen: Rect) -> Self {
+        Self::compute_with_scale(screen, UiScale::standard())
     }
 
     /// Centered First-Boot Setup card rectangle.
@@ -418,14 +451,26 @@ impl SetupInputControls {
         }
     }
 
-    /// Secondary constructor computing layout geometries directly from `screen`.
+    /// Secondary constructor computing layout geometries directly from `screen` at native
+    /// `ui_scale`.
     #[must_use]
-    pub const fn for_screen(screen: Rect, menu: GatePowerMenuState) -> Self {
+    pub const fn for_screen_scaled(
+        screen: Rect,
+        menu: GatePowerMenuState,
+        ui_scale: UiScale,
+    ) -> Self {
         Self::new(
-            SetupGeometry::compute(screen),
-            GateGeometry::compute(screen),
+            SetupGeometry::compute_with_scale(screen, ui_scale),
+            GateGeometry::compute_with_scale(screen, ui_scale),
             menu,
         )
+    }
+
+    /// Secondary constructor computing layout geometries directly from `screen` at
+    /// [`UiScale::standard`].
+    #[must_use]
+    pub const fn for_screen(screen: Rect, menu: GatePowerMenuState) -> Self {
+        Self::for_screen_scaled(screen, menu, UiScale::standard())
     }
 
     /// Decodes `event` under `focus` into a semantic [`SetupCommand`].

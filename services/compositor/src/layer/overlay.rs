@@ -350,7 +350,7 @@ impl Drawable for IntentProposalsCard<'_> {
 
         let mut clipped = ClippedFramebuffer::new(fb, self.panel.inset(2));
         let mut row_y = self.list_top;
-        let row_h = 24u32;
+        let row_h = theme.ui_scale().intent_row_height();
         let pack = self.scene.chrome().strings().language_pack();
         for (idx, item) in intent.proposals().iter().enumerate() {
             if row_y.saturating_add(row_h) > self.panel.bottom().saturating_sub(6) {
@@ -393,15 +393,16 @@ impl<'a, D> WithEmbeddedSearchPrompt<'a, D> {
 impl<D: Drawable> Drawable for WithEmbeddedSearchPrompt<'_, D> {
     fn draw<F: Framebuffer>(&self, fb: &mut F) {
         self.origin.draw(fb);
+        let theme = self.scene.theme();
+        let input_h = theme.ui_scale().intent_row_height();
         let input_rect = Rect::new(
             self.panel.x().saturating_add(10),
             self.panel.y().saturating_add(10),
             self.panel.width().saturating_sub(20),
-            24,
+            input_h,
         );
         let mut clipped = ClippedFramebuffer::new(fb, self.panel.inset(2));
-        SearchPromptBox::new(input_rect, self.scene.theme().card_subtle_bg, self.scene)
-            .draw(&mut clipped);
+        SearchPromptBox::new(input_rect, theme.card_subtle_bg, self.scene).draw(&mut clipped);
     }
 }
 
@@ -435,7 +436,8 @@ impl<L: RenderLayer> RenderLayer for IntentOverlayLayer<L> {
         if metrics.search_bar().is_some() {
             IntentProposalsCard::new(panel, panel.y().saturating_add(8), scene).draw(fb);
         } else {
-            let list_top = panel.y().saturating_add(42);
+            let input_h = scene.theme().ui_scale().intent_row_height();
+            let list_top = panel.y().saturating_add(input_h).saturating_add(18);
             WithEmbeddedSearchPrompt::new(
                 IntentProposalsCard::new(panel, list_top, scene),
                 panel,
@@ -473,17 +475,19 @@ impl Drawable for PowerModalHeader {
             ),
             self.theme.border_soft,
         );
+        let tag_y = self.rect.y().saturating_add(7);
         font.paint_text(
             fb,
             self.rect.x().saturating_add(12),
-            self.rect.y().saturating_add(7),
+            tag_y,
             self.copy.tag(),
             self.theme.accent,
         );
+        let title_y = tag_y.saturating_add(font.line_height()).saturating_add(5);
         font.paint_text(
             fb,
             self.rect.x().saturating_add(12),
-            self.rect.y().saturating_add(21),
+            title_y,
             self.copy.title(),
             self.theme.text,
         );
@@ -547,10 +551,14 @@ impl Drawable for PowerModalOptionRow {
             .y()
             .saturating_add(self.rect.height().saturating_sub(font.line_height()) / 2);
         let marker = if self.selected { ">" } else { " " };
-        font.paint_text(fb, self.rect.x().saturating_add(8), text_y, marker, ink);
+        let marker_x = self.rect.x().saturating_add(8);
+        font.paint_text(fb, marker_x, text_y, marker, ink);
+        let label_x = marker_x
+            .saturating_add(font.measure_width(">"))
+            .saturating_add(7);
         font.paint_text(
             fb,
-            self.rect.x().saturating_add(20),
+            label_x,
             text_y,
             self.copy.action_label(self.action),
             ink,
@@ -612,11 +620,12 @@ impl Drawable for PowerModalCard<'_> {
         .draw(fb);
 
         let mut clipped = ClippedFramebuffer::new(fb, modal.inset(2));
+        let header_h = self.geometry.header_height().saturating_sub(10);
         let header = Rect::new(
             modal.x().saturating_add(2),
             modal.y().saturating_add(2),
             modal.width().saturating_sub(4),
-            36,
+            header_h,
         );
         PowerModalHeader::new(header, self.copy, self.theme).draw(&mut clipped);
 
@@ -633,10 +642,16 @@ impl Drawable for PowerModalCard<'_> {
             }
         }
 
-        self.theme.chrome_font().paint_text(
+        let footer_font = self.theme.chrome_font();
+        let footer_h = self.geometry.footer_height();
+        let footer_y = modal
+            .bottom()
+            .saturating_sub(footer_h)
+            .saturating_add(footer_h.saturating_sub(footer_font.line_height()) / 2);
+        footer_font.paint_text(
             &mut clipped,
             modal.x().saturating_add(14),
-            modal.bottom().saturating_sub(14),
+            footer_y,
             self.copy.footer(),
             self.theme.text_muted,
         );

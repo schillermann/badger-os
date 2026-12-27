@@ -2,7 +2,7 @@
 //! & [`VisualPreferences`] for hardware-blind, native-resolution accessibility.
 
 use crate::font::SystemFont;
-use crate::surface::Color;
+use crate::surface::{Color, DisplayScale};
 
 /// Active color theme of the Badger OS desktop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -61,6 +61,12 @@ impl TextScale {
         }
     }
 
+    /// Integer scale factor (`1` = `Standard`, `2` = `Large`, `3` = `ExtraLarge`).
+    #[must_use]
+    pub const fn factor(self) -> u32 {
+        self.body_factor()
+    }
+
     /// Composed body [`SystemFont`] scaled for this readability preset.
     #[must_use]
     pub const fn body_font(self) -> SystemFont {
@@ -73,10 +79,11 @@ impl TextScale {
         SystemFont::scaled(self.body_factor() + 1)
     }
 
-    /// Composed compact `1×` chrome [`SystemFont`] for top/bottom bars, rail tiles, and modals.
+    /// Composed chrome [`SystemFont`] scaled consistently with this readability preset across
+    /// top/bottom bars, status pill, search bar, rail tiles, and modals.
     #[must_use]
     pub const fn chrome_font(self) -> SystemFont {
-        SystemFont::new()
+        SystemFont::scaled(self.body_factor())
     }
 
     /// Focus-ring stroke thickness in pixels (`1`, `2`, or `3`) for unmistakable keyboard/pointer
@@ -84,6 +91,18 @@ impl TextScale {
     #[must_use]
     pub const fn focus_ring_width(self) -> u32 {
         self.body_factor()
+    }
+
+    /// Compositor-owned workspace card header height in pixels (`30`, `44`, or `58`).
+    #[must_use]
+    pub const fn card_header_height(self) -> u32 {
+        UiScale::from_text(self).card_header_height()
+    }
+
+    /// Side length in pixels of the bottom-right resize triangle grip (`14`, `22`, or `30`).
+    #[must_use]
+    pub const fn resize_grip_size(self) -> u32 {
+        UiScale::from_text(self).resize_grip_size()
     }
 
     /// Cycles through readability presets (`Standard -> Large -> ExtraLarge -> Standard`).
@@ -107,21 +126,213 @@ impl TextScale {
     }
 }
 
-/// Immutable user visual & accessibility preferences pairing [`ThemeMode`] and [`TextScale`].
+/// Effective native UI density combining physical panel [`DisplayScale`] and user [`TextScale`]
+/// so the compositor renders directly in full native physical pixels with crisp 1 px hairlines,
+/// native anti-aliased SDF vector icons, smooth HiDPI typography, and touch-friendly targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct UiScale {
+    factor: u32,
+}
+
+impl UiScale {
+    /// Maximum supported effective native UI scale factor (`6×`).
+    pub const MAX_FACTOR: u32 = 6;
+
+    /// Code-free primary constructor clamping `factor` into `1..=6`.
+    #[must_use]
+    pub const fn new(factor: u32) -> Self {
+        let clamped = if factor < 1 {
+            1
+        } else if factor > Self::MAX_FACTOR {
+            Self::MAX_FACTOR
+        } else {
+            factor
+        };
+        Self { factor: clamped }
+    }
+
+    /// Standard `1×` native density.
+    #[must_use]
+    pub const fn standard() -> Self {
+        Self::new(1)
+    }
+
+    /// Combines physical [`DisplayScale`] and semantic user [`TextScale`] additively
+    /// (`display + text - 1`: `1×` panel -> `1/2/3`, `2×` HiDPI tablet -> `2/3/4`, `3×` 4K -> `3/4/5`).
+    #[must_use]
+    pub const fn from_scales(display: DisplayScale, text: TextScale) -> Self {
+        Self::new(
+            display
+                .factor()
+                .saturating_add(text.factor())
+                .saturating_sub(1),
+        )
+    }
+
+    /// Secondary constructor for a `1×` display at `text`.
+    #[must_use]
+    pub const fn from_text(text: TextScale) -> Self {
+        Self::from_scales(DisplayScale::native(), text)
+    }
+
+    /// Integer effective scale factor (`1..=6`).
+    #[must_use]
+    pub const fn factor(self) -> u32 {
+        self.factor
+    }
+
+    /// Steps above `1×` (`0..=5`) for linear metric growth that stays bit-exact at `1×`.
+    #[must_use]
+    pub const fn extra(self) -> u32 {
+        self.factor.saturating_sub(1)
+    }
+
+    /// Scales a base pixel length proportionally by [`Self::factor`].
+    #[must_use]
+    pub const fn scale(self, base: u32) -> u32 {
+        base.saturating_mul(self.factor)
+    }
+
+    /// Smooth anti-aliased body [`SystemFont`] at this native UI scale.
+    #[must_use]
+    pub const fn body_font(self) -> SystemFont {
+        SystemFont::scaled(self.factor)
+    }
+
+    /// Smooth anti-aliased heading [`SystemFont`] one step larger than body text.
+    #[must_use]
+    pub const fn heading_font(self) -> SystemFont {
+        SystemFont::scaled(self.factor.saturating_add(1))
+    }
+
+    /// Smooth anti-aliased chrome [`SystemFont`] across bars, pill, search, rail, and modals.
+    #[must_use]
+    pub const fn chrome_font(self) -> SystemFont {
+        SystemFont::scaled(self.factor)
+    }
+
+    /// Focus-ring stroke thickness in native pixels (`1..=4`).
+    #[must_use]
+    pub const fn focus_ring_width(self) -> u32 {
+        if self.factor > 4 {
+            4
+        } else {
+            self.factor
+        }
+    }
+
+    /// Workspace card header height (`30, 44, 58, 72, ...`).
+    #[must_use]
+    pub const fn card_header_height(self) -> u32 {
+        30u32.saturating_add(self.extra().saturating_mul(14))
+    }
+
+    /// Bottom-right resize grip triangle size (`14, 22, 30, 38, ...`).
+    #[must_use]
+    pub const fn resize_grip_size(self) -> u32 {
+        14u32.saturating_add(self.extra().saturating_mul(8))
+    }
+
+    /// Top-left status pill height (`30, 48, 66, 84, ...`).
+    #[must_use]
+    pub const fn pill_height(self) -> u32 {
+        30u32.saturating_add(self.extra().saturating_mul(18))
+    }
+
+    /// Stacked persistent search bar height (`26, 42, 58, 74, ...`).
+    #[must_use]
+    pub const fn search_height(self) -> u32 {
+        26u32.saturating_add(self.extra().saturating_mul(16))
+    }
+
+    /// Bottom command bar height (`24, 38, 52, 66, ...`).
+    #[must_use]
+    pub const fn command_bar_height(self) -> u32 {
+        24u32.saturating_add(self.extra().saturating_mul(14))
+    }
+
+    /// Proposal row height inside the Intent Search dropdown (`24, 38, 52, 66, ...`).
+    #[must_use]
+    pub const fn intent_row_height(self) -> u32 {
+        24u32.saturating_add(self.extra().saturating_mul(14))
+    }
+
+    /// Height of one task tile inside the Active Tasks rail (`56, 78, 100, 122, ...`).
+    #[must_use]
+    pub const fn rail_tile_height(self) -> u32 {
+        56u32.saturating_add(self.extra().saturating_mul(22))
+    }
+
+    /// Vertical offset of the `"ACTIVE TASKS"` heading inside the rail (`14, 19, 24, ...`).
+    #[must_use]
+    pub const fn rail_heading_y_offset(self) -> u32 {
+        14u32.saturating_add(self.extra().saturating_mul(5))
+    }
+
+    /// Vertical offset where the first Active Tasks rail tile begins (`32, 46, 60, ...`).
+    #[must_use]
+    pub const fn rail_tiles_top_offset(self) -> u32 {
+        self.rail_heading_y_offset()
+            .saturating_add(9u32.saturating_mul(self.factor))
+            .saturating_add(9)
+    }
+
+    /// Card body outer padding (`12, 18, 24, 30, ...`).
+    #[must_use]
+    pub const fn body_padding(self) -> u32 {
+        12u32.saturating_add(self.extra().saturating_mul(6))
+    }
+
+    /// Vertical gap between stacked declarative UI nodes (`6, 9, 12, 15, ...`).
+    #[must_use]
+    pub const fn row_gap(self) -> u32 {
+        6u32.saturating_add(self.extra().saturating_mul(3))
+    }
+
+    /// Horizontal indentation per nesting depth in declarative UI lists (`12, 18, 24, ...`).
+    #[must_use]
+    pub const fn indent(self) -> u32 {
+        12u32.saturating_add(self.extra().saturating_mul(6))
+    }
+}
+
+impl Default for UiScale {
+    fn default() -> Self {
+        Self::standard()
+    }
+}
+
+/// Immutable user visual & accessibility preferences pairing [`ThemeMode`], [`TextScale`], and
+/// physical panel [`DisplayScale`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct VisualPreferences {
     theme: ThemeMode,
     text_scale: TextScale,
+    display_scale: DisplayScale,
 }
 
 impl VisualPreferences {
-    /// Code-free primary constructor.
+    /// Code-free primary constructor pairing `theme`, `text_scale`, and physical `display_scale`.
     #[must_use]
-    pub const fn new(theme: ThemeMode, text_scale: TextScale) -> Self {
-        Self { theme, text_scale }
+    pub const fn with_scales(
+        theme: ThemeMode,
+        text_scale: TextScale,
+        display_scale: DisplayScale,
+    ) -> Self {
+        Self {
+            theme,
+            text_scale,
+            display_scale,
+        }
     }
 
-    /// Default Calm Light & Standard readability preferences.
+    /// Secondary constructor defaulting physical panel scaling to `1×` ([`DisplayScale::native`]).
+    #[must_use]
+    pub const fn new(theme: ThemeMode, text_scale: TextScale) -> Self {
+        Self::with_scales(theme, text_scale, DisplayScale::native())
+    }
+
+    /// Default Calm Light & Standard readability preferences at `1×` display scale.
     #[must_use]
     pub const fn standard() -> Self {
         Self::new(ThemeMode::Light, TextScale::Standard)
@@ -145,28 +356,46 @@ impl VisualPreferences {
         self.text_scale
     }
 
-    /// Returns a copy with `theme`.
+    /// Active physical panel [`DisplayScale`].
     #[must_use]
-    pub const fn with_theme(self, theme: ThemeMode) -> Self {
-        Self::new(theme, self.text_scale)
+    pub const fn display_scale(self) -> DisplayScale {
+        self.display_scale
     }
 
-    /// Returns a copy with `text_scale`.
+    /// Effective native [`UiScale`] combining [`Self::display_scale`] and [`Self::text_scale`].
+    #[must_use]
+    pub const fn ui_scale(self) -> UiScale {
+        UiScale::from_scales(self.display_scale, self.text_scale)
+    }
+
+    /// Returns a copy with `theme` while preserving `text_scale` and `display_scale`.
+    #[must_use]
+    pub const fn with_theme(self, theme: ThemeMode) -> Self {
+        Self::with_scales(theme, self.text_scale, self.display_scale)
+    }
+
+    /// Returns a copy with `text_scale` while preserving `theme` and `display_scale`.
     #[must_use]
     pub const fn with_text_scale(self, text_scale: TextScale) -> Self {
-        Self::new(self.theme, text_scale)
+        Self::with_scales(self.theme, text_scale, self.display_scale)
+    }
+
+    /// Returns a copy with `display_scale` while preserving `theme` and `text_scale`.
+    #[must_use]
+    pub const fn with_display_scale(self, display_scale: DisplayScale) -> Self {
+        Self::with_scales(self.theme, self.text_scale, display_scale)
     }
 
     /// Returns a copy advancing [`ThemeMode`] to its next preset.
     #[must_use]
     pub const fn cycle_theme(self) -> Self {
-        Self::new(self.theme.next(), self.text_scale)
+        Self::with_scales(self.theme.next(), self.text_scale, self.display_scale)
     }
 
     /// Returns a copy advancing [`TextScale`] to its next readability preset.
     #[must_use]
     pub const fn cycle_text_scale(self) -> Self {
-        Self::new(self.theme, self.text_scale.next())
+        Self::with_scales(self.theme, self.text_scale.next(), self.display_scale)
     }
 
     /// Resolves these preferences into a complete [`DesktopTheme`].
@@ -239,12 +468,14 @@ pub struct DesktopTheme {
     pub err_border: Color,
     /// Unfilled progress dot color.
     pub dot_empty: Color,
-    /// Semantic readability scale applied natively by all text and focus-ring layers.
+    /// Semantic readability scale selected by the user.
     pub text_scale: TextScale,
+    /// Physical panel HiDPI display scale (`1×`, `2×`, or `3×`).
+    pub display_scale: DisplayScale,
 }
 
 impl DesktopTheme {
-    /// Returns the palette for `mode` at [`TextScale::Standard`].
+    /// Returns the palette for `mode` at [`TextScale::Standard`] and `1×` display scale.
     #[must_use]
     pub const fn for_mode(mode: ThemeMode) -> Self {
         match mode {
@@ -254,10 +485,13 @@ impl DesktopTheme {
         }
     }
 
-    /// Resolves `prefs` into a complete [`DesktopTheme`] with both color palette and [`TextScale`].
+    /// Resolves `prefs` into a complete [`DesktopTheme`] with color palette, [`TextScale`], and
+    /// physical [`DisplayScale`].
     #[must_use]
     pub const fn from_preferences(prefs: VisualPreferences) -> Self {
-        Self::for_mode(prefs.theme()).with_text_scale(prefs.text_scale())
+        Self::for_mode(prefs.theme())
+            .with_text_scale(prefs.text_scale())
+            .with_display_scale(prefs.display_scale())
     }
 
     /// Returns a copy of this theme with `text_scale`.
@@ -267,22 +501,35 @@ impl DesktopTheme {
         self
     }
 
-    /// Composed body [`SystemFont`] for document/card content under this theme's [`TextScale`].
+    /// Returns a copy of this theme with physical panel `display_scale`.
+    #[must_use]
+    pub const fn with_display_scale(mut self, display_scale: DisplayScale) -> Self {
+        self.display_scale = display_scale;
+        self
+    }
+
+    /// Effective native [`UiScale`] combining [`Self::display_scale`] and [`Self::text_scale`].
+    #[must_use]
+    pub const fn ui_scale(self) -> UiScale {
+        UiScale::from_scales(self.display_scale, self.text_scale)
+    }
+
+    /// Composed body [`SystemFont`] for document/card content under this theme's [`UiScale`].
     #[must_use]
     pub const fn body_font(self) -> SystemFont {
-        self.text_scale.body_font()
+        self.ui_scale().body_font()
     }
 
-    /// Composed heading [`SystemFont`] for section/card headings under this theme's [`TextScale`].
+    /// Composed heading [`SystemFont`] for section/card headings under this theme's [`UiScale`].
     #[must_use]
     pub const fn heading_font(self) -> SystemFont {
-        self.text_scale.heading_font()
+        self.ui_scale().heading_font()
     }
 
-    /// Composed compact chrome [`SystemFont`] for top/bottom bars, rail tiles, and modals.
+    /// Composed chrome [`SystemFont`] for top/bottom bars, rail tiles, and modals.
     #[must_use]
     pub const fn chrome_font(self) -> SystemFont {
-        self.text_scale.chrome_font()
+        self.ui_scale().chrome_font()
     }
 
     /// Default Calm Light theme matching `gui_ui.html` (`data-theme="light"`).
@@ -317,6 +564,7 @@ impl DesktopTheme {
             err_border: Color::rgb(0xf2, 0xc0, 0xc0),
             dot_empty: Color::rgb(0xc8, 0xcf, 0xd9),
             text_scale: TextScale::Standard,
+            display_scale: DisplayScale::native(),
         }
     }
 
@@ -352,6 +600,7 @@ impl DesktopTheme {
             err_border: Color::argb(66, 0xf8, 0x71, 0x71),
             dot_empty: Color::rgb(0x47, 0x50, 0x66),
             text_scale: TextScale::Standard,
+            display_scale: DisplayScale::native(),
         }
     }
 
@@ -388,6 +637,7 @@ impl DesktopTheme {
             err_border: Color::rgb(0xff, 0x4d, 0x4d),
             dot_empty: Color::rgb(0x70, 0x70, 0x70),
             text_scale: TextScale::Standard,
+            display_scale: DisplayScale::native(),
         }
     }
 }
@@ -410,8 +660,33 @@ mod tests {
         let base_h = TextScale::Standard.body_font().line_height();
         assert_eq!(TextScale::Large.body_font().line_height(), base_h * 2);
         assert_eq!(TextScale::ExtraLarge.body_font().line_height(), base_h * 3);
+        assert_eq!(TextScale::Standard.chrome_font().line_height(), base_h);
+        assert_eq!(TextScale::Large.chrome_font().line_height(), base_h * 2);
+        assert_eq!(
+            TextScale::ExtraLarge.chrome_font().line_height(),
+            base_h * 3
+        );
         assert_eq!(TextScale::Standard.heading_font().line_height(), base_h * 2);
         assert_eq!(TextScale::ExtraLarge.focus_ring_width(), 3);
+        assert_eq!(TextScale::Standard.card_header_height(), 30);
+        assert_eq!(TextScale::Large.card_header_height(), 44);
+        assert_eq!(TextScale::ExtraLarge.card_header_height(), 58);
+        assert_eq!(TextScale::Standard.resize_grip_size(), 14);
+        assert_eq!(TextScale::Large.resize_grip_size(), 22);
+        assert_eq!(TextScale::ExtraLarge.resize_grip_size(), 30);
+
+        let hidpi = DisplayScale::for_dimensions(2160, 1440);
+        assert_eq!(UiScale::from_scales(hidpi, TextScale::Standard).factor(), 2);
+        assert_eq!(UiScale::from_scales(hidpi, TextScale::Large).factor(), 3);
+        assert_eq!(
+            UiScale::from_scales(hidpi, TextScale::ExtraLarge).factor(),
+            4
+        );
+        let prefs = VisualPreferences::standard()
+            .with_display_scale(hidpi)
+            .cycle_text_scale();
+        assert_eq!(prefs.display_scale(), hidpi);
+        assert_eq!(prefs.ui_scale().factor(), 3);
     }
 
     #[test]

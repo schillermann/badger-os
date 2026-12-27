@@ -209,6 +209,37 @@ impl<'a> PillTelemetryCluster<'a> {
             theme,
         }
     }
+
+    const fn layout(self) -> (u32, u32, u32, u32, u32) {
+        let pill = self.geom.bounds();
+        let extra = self.theme.ui_scale().extra();
+        let wifi_w = 13u32.saturating_add(extra.saturating_mul(8));
+        let bat_w = 17u32.saturating_add(extra.saturating_mul(10));
+        let icon_h = 12u32.saturating_add(extra.saturating_mul(8));
+        let icon_gap = 7u32.saturating_add(extra.saturating_mul(4));
+        let has_actions =
+            self.geom.settings_button().is_some() && self.geom.power_button().is_some();
+        let bat_x = if has_actions {
+            let anchor = match (self.geom.language_button(), self.geom.settings_button()) {
+                (Some(lang), _) => lang.x(),
+                (None, Some(settings)) => settings.x(),
+                (None, None) => pill.right(),
+            };
+            anchor
+                .saturating_sub(9u32.saturating_add(extra.saturating_mul(4)))
+                .saturating_sub(bat_w)
+        } else {
+            pill.right()
+                .saturating_sub(5u32.saturating_add(extra.saturating_mul(2)))
+                .saturating_sub(bat_w)
+        };
+        let wifi_x = bat_x.saturating_sub(icon_gap).saturating_sub(wifi_w);
+        (wifi_x, bat_x, wifi_w, bat_w, icon_h)
+    }
+
+    const fn left_x(self) -> u32 {
+        self.layout().0
+    }
 }
 
 impl Drawable for PillTelemetryCluster<'_> {
@@ -230,35 +261,18 @@ impl Drawable for PillTelemetryCluster<'_> {
         } else {
             self.theme.text_soft
         };
+        let (wifi_x, bat_x, wifi_w, bat_w, icon_h) = self.layout();
         let icon_y = pill
             .y()
-            .saturating_add(pill.height().saturating_sub(12) / 2);
-        let has_actions =
-            self.geom.settings_button().is_some() && self.geom.power_button().is_some();
-        let (wifi_x, bat_x) = if has_actions && self.geom.language_button().is_some() {
-            (
-                pill.right().saturating_sub(122),
-                pill.right().saturating_sub(102),
-            )
-        } else if has_actions {
-            (
-                pill.right().saturating_sub(94),
-                pill.right().saturating_sub(74),
-            )
-        } else {
-            (
-                pill.right().saturating_sub(42),
-                pill.right().saturating_sub(22),
-            )
-        };
+            .saturating_add(pill.height().saturating_sub(icon_h) / 2);
         AntiAliased::new(
             WifiShape::new(),
-            Rect::new(wifi_x, icon_y, 13, 12),
+            Rect::new(wifi_x, icon_y, wifi_w, icon_h),
             wifi_col,
         )
         .draw(fb);
         BatteryGlyph::new(
-            Rect::new(bat_x, icon_y, 17, 12),
+            Rect::new(bat_x, icon_y, bat_w, icon_h),
             self.telemetry.battery_percent(),
             bat_outline,
             bat_fill,
@@ -533,24 +547,33 @@ impl<L: RenderLayer> RenderLayer for StatusPillLayer<L> {
             .y()
             .saturating_add(pill.height().saturating_sub(font.line_height()) / 2);
         let mut clipped = ClippedFramebuffer::new(fb, pill.inset(2));
-        font.paint_text(
-            &mut clipped,
-            pill.x().saturating_add(10),
-            text_y,
-            telemetry.clock(),
-            theme.text,
-        );
+        let scale = theme.ui_scale();
+        let factor = scale.factor();
+        let pad_x = 10u32.saturating_add(scale.extra().saturating_mul(3));
+        let clock_x = pill.x().saturating_add(pad_x);
+        font.paint_text(&mut clipped, clock_x, text_y, telemetry.clock(), theme.text);
+
+        let telemetry_cluster = PillTelemetryCluster::new(pill_geom, telemetry, theme);
         if !telemetry.date().is_empty() {
-            font.paint_text(
-                &mut clipped,
-                pill.x().saturating_add(46),
-                text_y,
-                telemetry.date(),
-                theme.text_soft,
-            );
+            let clock_gap = 6u32.saturating_add(scale.extra().saturating_mul(3));
+            let clock_span = font
+                .measure_width(telemetry.clock())
+                .max(30u32.saturating_mul(factor));
+            let date_x = clock_x.saturating_add(clock_span).saturating_add(clock_gap);
+            let date_w = font.measure_width(telemetry.date());
+            if date_x.saturating_add(date_w).saturating_add(clock_gap) <= telemetry_cluster.left_x()
+            {
+                font.paint_text(
+                    &mut clipped,
+                    date_x,
+                    text_y,
+                    telemetry.date(),
+                    theme.text_soft,
+                );
+            }
         }
 
-        PillTelemetryCluster::new(pill_geom, telemetry, theme).draw(&mut clipped);
+        telemetry_cluster.draw(&mut clipped);
 
         if pill_geom.settings_button().is_some() && pill_geom.power_button().is_some() {
             let focused_action = pill_focused.then_some(chrome.pill_action());

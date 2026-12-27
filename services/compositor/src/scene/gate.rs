@@ -9,7 +9,7 @@ use crate::scene::{
     ClampedListNav, CyclicListNav, InputEvent, KeyCode, VerticalDirection, VerticalStep,
 };
 use crate::surface::Rect;
-use crate::theme::DesktopTheme;
+use crate::theme::{DesktopTheme, UiScale};
 
 /// Option presented inside the Sign-In corner Power menu popover (separate from login).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -264,8 +264,8 @@ impl RealmGateStatus {
 }
 
 /// Deterministic, shared layout geometry for the centered Sign-In card and the separate top-left
-/// `⏻ POWER` corner pill + popover (strictly 5 cohesive fields) so rendering and pointer
-/// hit-testing stay in lockstep.
+/// `⏻ POWER` corner pill + popover (strictly 6 cohesive fields) so rendering and pointer
+/// hit-testing stay in lockstep across `1×` and native HiDPI [`UiScale`]s.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GateGeometry {
     card: Rect,
@@ -273,10 +273,31 @@ pub struct GateGeometry {
     signin_button: Rect,
     power_trigger: Rect,
     power_menu: Rect,
+    ui_scale: UiScale,
 }
 
 impl GateGeometry {
-    /// Code-free primary constructor.
+    /// Code-free primary constructor specifying the effective native [`UiScale`].
+    #[must_use]
+    pub const fn with_ui_scale(
+        card: Rect,
+        input_rect: Rect,
+        signin_button: Rect,
+        power_trigger: Rect,
+        power_menu: Rect,
+        ui_scale: UiScale,
+    ) -> Self {
+        Self {
+            card,
+            input_rect,
+            signin_button,
+            power_trigger,
+            power_menu,
+            ui_scale,
+        }
+    }
+
+    /// Secondary constructor defaulting to [`UiScale::standard`].
     #[must_use]
     pub const fn new(
         card: Rect,
@@ -285,34 +306,39 @@ impl GateGeometry {
         power_trigger: Rect,
         power_menu: Rect,
     ) -> Self {
-        Self {
+        Self::with_ui_scale(
             card,
             input_rect,
             signin_button,
             power_trigger,
             power_menu,
-        }
+            UiScale::standard(),
+        )
     }
 
-    /// Secondary constructor computing centered Sign-In card and top-left Power pill bounds.
+    /// Secondary constructor computing centered Sign-In card and top-left Power pill bounds
+    /// natively at `ui_scale`.
     #[must_use]
-    pub const fn compute(screen: Rect) -> Self {
+    pub const fn compute_with_scale(screen: Rect, ui_scale: UiScale) -> Self {
+        let s = ui_scale.factor();
+        let pref_w = 360u32.saturating_mul(s);
+        let pref_h = 204u32.saturating_mul(s);
         let card_w = if screen.width() > 40 {
             let avail = screen.width() - 40;
-            if avail < 360 {
+            if avail < pref_w {
                 avail
             } else {
-                360
+                pref_w
             }
         } else {
             screen.width()
         };
         let card_h = if screen.height() > 40 {
             let avail = screen.height() - 40;
-            if avail < 204 {
+            if avail < pref_h {
                 avail
             } else {
-                204
+                pref_h
             }
         } else {
             screen.height()
@@ -325,22 +351,33 @@ impl GateGeometry {
             .saturating_add(screen.height().saturating_sub(card_h) / 2);
         let card = Rect::new(card_x, card_y, card_w, card_h);
 
-        let inner_x = card.x().saturating_add(16);
-        let inner_w = card.width().saturating_sub(32);
-        let input_rect = Rect::new(inner_x, card.y().saturating_add(72), inner_w, 28);
-        let signin_button = Rect::new(inner_x, card.y().saturating_add(110), inner_w, 30);
+        let pad_x = 16u32.saturating_mul(s);
+        let inner_x = card.x().saturating_add(pad_x);
+        let inner_w = card.width().saturating_sub(pad_x.saturating_mul(2));
+        let input_rect = Rect::new(
+            inner_x,
+            card.y().saturating_add(72u32.saturating_mul(s)),
+            inner_w,
+            28u32.saturating_mul(s),
+        );
+        let signin_button = Rect::new(
+            inner_x,
+            card.y().saturating_add(110u32.saturating_mul(s)),
+            inner_w,
+            30u32.saturating_mul(s),
+        );
 
         // Top-left flush corner trigger matching the desktop Status Pill anchor.
-        let trigger_w = 88u32;
-        let trigger_h = 28u32;
+        let trigger_w = 88u32.saturating_mul(s);
+        let trigger_h = 28u32.saturating_mul(s);
         let power_trigger = Rect::new(
             screen.x(),
             screen.y().saturating_add(10),
             trigger_w,
             trigger_h,
         );
-        let menu_w = 152u32;
-        let menu_h = 104u32;
+        let menu_w = 152u32.saturating_mul(s);
+        let menu_h = 104u32.saturating_mul(s);
         let power_menu = Rect::new(
             screen.x().saturating_add(8),
             power_trigger.bottom().saturating_add(6),
@@ -348,7 +385,21 @@ impl GateGeometry {
             menu_h,
         );
 
-        Self::new(card, input_rect, signin_button, power_trigger, power_menu)
+        Self::with_ui_scale(
+            card,
+            input_rect,
+            signin_button,
+            power_trigger,
+            power_menu,
+            ui_scale,
+        )
+    }
+
+    /// Secondary constructor computing centered Sign-In card and top-left Power pill bounds at
+    /// [`UiScale::standard`].
+    #[must_use]
+    pub const fn compute(screen: Rect) -> Self {
+        Self::compute_with_scale(screen, UiScale::standard())
     }
 
     /// Centered Sign-In card rectangle.
@@ -361,11 +412,13 @@ impl GateGeometry {
     /// multiple accounts exist).
     #[must_use]
     pub const fn user_rect(self) -> Rect {
+        let s = self.ui_scale.factor();
+        let pad_x = 16u32.saturating_mul(s);
         Rect::new(
-            self.card.x().saturating_add(16),
-            self.card.y().saturating_add(44),
-            self.card.width().saturating_sub(32),
-            22,
+            self.card.x().saturating_add(pad_x),
+            self.card.y().saturating_add(44u32.saturating_mul(s)),
+            self.card.width().saturating_sub(pad_x.saturating_mul(2)),
+            22u32.saturating_mul(s),
         )
     }
 
@@ -393,6 +446,12 @@ impl GateGeometry {
         self.power_menu
     }
 
+    /// Active native [`UiScale`] used to compute this geometry.
+    #[must_use]
+    pub const fn ui_scale(self) -> UiScale {
+        self.ui_scale
+    }
+
     /// Deterministic option row rectangle for index `0..GatePowerOption::ALL.len()` inside
     /// [`Self::power_menu`].
     #[must_use]
@@ -400,9 +459,10 @@ impl GateGeometry {
         if index >= GatePowerOption::ALL.len() {
             return None;
         }
-        let pad = 8u32;
-        let row_h = 26u32;
-        let gap = 5u32;
+        let s = self.ui_scale.factor();
+        let pad = 8u32.saturating_mul(s);
+        let row_h = 26u32.saturating_mul(s);
+        let gap = 5u32.saturating_mul(s);
         let w = self.power_menu.width().saturating_sub(pad * 2);
         let y = self
             .power_menu

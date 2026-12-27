@@ -186,7 +186,11 @@ impl FirstBootGate {
 
     /// Processes one semantic [`InputEvent`] against the First-Boot Setup screen.
     pub fn apply(&mut self, event: InputEvent, screen: ScreenSize) -> FirstBootOutcome {
-        let controls = SetupInputControls::for_screen(screen.bounds(), self.chrome.power_menu());
+        let controls = SetupInputControls::for_screen_scaled(
+            screen.bounds(),
+            self.chrome.power_menu(),
+            self.visual.ui_scale(),
+        );
         let Some(cmd) = controls.command(self.chrome.focus(), event) else {
             return FirstBootOutcome::Unchanged;
         };

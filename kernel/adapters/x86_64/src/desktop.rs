@@ -392,9 +392,11 @@ impl<'c, 's> FirstBootRunner<'c, 's> {
         power: AcpiPowerMachine,
         resources: FirstBootResources,
     ) -> Self {
+        let visual = VisualPreferences::standard().with_display_scale(console.display_scale());
+        console.sync_visual(visual);
         Self {
             console,
-            gate: FirstBootGate::new(storage_label, VisualPreferences::standard()),
+            gate: FirstBootGate::new(storage_label, visual),
             power,
             resources: Some(resources),
         }
@@ -545,7 +547,7 @@ pub fn run_interactive_desktop(
                 boot_mode,
             );
 
-            let gated = match boot_state {
+            let mut gated = match boot_state {
                 StorageBootState::LiveDemoReady {
                     mounted,
                     vault,
@@ -572,6 +574,7 @@ pub fn run_interactive_desktop(
                     resources,
                 } => FirstBootRunner::new(&mut console, storage_label, power, resources).run(),
             };
+            gated.set_display_scale(console.display_scale());
 
             let mut clock = LiveRtcClock::cmos(trap::timer_ticks());
             let _ = clock.refresh_now();

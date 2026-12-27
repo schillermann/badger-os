@@ -19,7 +19,7 @@ use core::fmt;
 
 use crate::font::{FakeFont, Font, SystemFont};
 use crate::surface::{Color, Rect};
-use crate::theme::TextScale;
+use crate::theme::{TextScale, UiScale};
 
 /// Supported declarative UI tree wire format version (v2: shared UTF-8 text pool).
 pub const UI_TREE_FORMAT_VERSION: u16 = 2;
@@ -1504,46 +1504,59 @@ struct OpenContainer {
 pub struct UiLayout<'a> {
     tree: &'a UiTree,
     body: Rect,
-    text_scale: TextScale,
+    ui_scale: UiScale,
 }
 
 impl<'a> UiLayout<'a> {
-    /// Code-free primary constructor specifying the semantic [`TextScale`].
+    /// Code-free primary constructor specifying the effective native [`UiScale`].
     #[must_use]
-    pub const fn with_scale(tree: &'a UiTree, body: Rect, text_scale: TextScale) -> Self {
+    pub const fn with_ui_scale(tree: &'a UiTree, body: Rect, ui_scale: UiScale) -> Self {
         Self {
             tree,
             body,
-            text_scale,
+            ui_scale,
         }
     }
 
-    /// Secondary constructor defaulting to [`TextScale::Standard`].
+    /// Secondary constructor specifying a semantic [`TextScale`] at `1×` display density.
+    #[must_use]
+    pub const fn with_scale(tree: &'a UiTree, body: Rect, text_scale: TextScale) -> Self {
+        Self::with_ui_scale(tree, body, UiScale::from_text(text_scale))
+    }
+
+    /// Secondary constructor defaulting to [`UiScale::standard`].
     #[must_use]
     pub const fn new(tree: &'a UiTree, body: Rect) -> Self {
-        Self::with_scale(tree, body, TextScale::Standard)
+        Self::with_ui_scale(tree, body, UiScale::standard())
     }
 
     /// Arranges the tree top-to-bottom, one [`Rect`] per element, always clipped to the body.
     #[must_use]
     pub fn rects(&self) -> UiRects {
         let (tree, body) = (self.tree, self.body);
-        let body_font = self.text_scale.body_font();
-        let heading_font = self.text_scale.heading_font();
-        let chrome_font = self.text_scale.chrome_font();
+        let scale = self.ui_scale;
+        let extra = scale.extra();
+        let body_font = scale.body_font();
+        let heading_font = scale.heading_font();
+        let base_line_h = SystemFont::new().line_height();
         let body_h = body_font.line_height();
-        let table_row_h =
-            body_h.saturating_add(UI_TABLE_ROW_HEIGHT.saturating_sub(chrome_font.line_height()));
-        let key_row_h =
-            body_h.saturating_add(UI_KEY_HEIGHT.saturating_sub(chrome_font.line_height()));
+        let body_pad = scale.body_padding();
+        let row_gap = scale.row_gap();
+        let indent_step = scale.indent();
+        let table_row_h = body_h.saturating_add(UI_TABLE_ROW_HEIGHT.saturating_sub(base_line_h));
+        let key_row_h = body_h
+            .saturating_add(UI_KEY_HEIGHT.saturating_sub(base_line_h))
+            .saturating_add(extra.saturating_mul(4));
+        let key_gap = UI_KEY_GAP.saturating_add(extra.saturating_mul(2));
+        let action_grid_max_w = UI_ACTION_GRID_MAX_WIDTH.saturating_mul(scale.factor());
         let mut rects = [Rect::new(0, 0, 0, 0); MAX_UI_NODES];
         let mut stack: [Option<OpenContainer>; MAX_UI_DEPTH as usize + 1] =
             [None; MAX_UI_DEPTH as usize + 1];
         let mut depth_open = 0usize;
-        let left = body.x().saturating_add(UI_BODY_PADDING);
-        let full_w = body.width().saturating_sub(UI_BODY_PADDING * 2);
-        let bottom = body.bottom().saturating_sub(UI_BODY_PADDING);
-        let mut cursor = body.y().saturating_add(UI_BODY_PADDING);
+        let left = body.x().saturating_add(body_pad);
+        let full_w = body.width().saturating_sub(body_pad.saturating_mul(2));
+        let bottom = body.bottom().saturating_sub(body_pad);
+        let mut cursor = body.y().saturating_add(body_pad);
 
         for (i, element) in tree.elements().enumerate() {
             let depth = usize::from(element.depth());
@@ -1579,7 +1592,7 @@ impl<'a> UiLayout<'a> {
                 parent.children += 1;
             }
 
-            let indent = UI_INDENT.saturating_mul(u32::from(element.depth()));
+            let indent = indent_step.saturating_mul(u32::from(element.depth()));
             let x = left.saturating_add(indent);
             let width = full_w.saturating_sub(indent);
             let node = element.node();
@@ -1592,18 +1605,33 @@ impl<'a> UiLayout<'a> {
                 | UiNode::EditableLine {
                     style: TextLineStyle::Heading,
                     ..
-                } => (width, heading_font.line_height().saturating_add(6)),
+                } => (
+                    width,
+                    heading_font
+                        .line_height()
+                        .saturating_add(6)
+                        .saturating_add(extra.saturating_mul(2)),
+                ),
                 UiNode::Text(_)
                 | UiNode::EditableLine {
                     style: TextLineStyle::Body | TextLineStyle::List,
                     ..
                 } => (width, body_h.saturating_add(4)),
                 UiNode::Action { label, .. } => (
-                    (body_font.measure_width(label.as_str()) + 16).min(width),
-                    body_h.saturating_add(13),
+                    (body_font.measure_width(label.as_str())
+                        + 16u32.saturating_mul(scale.factor()))
+                    .min(width),
+                    body_h
+                        .saturating_add(13)
+                        .saturating_add(extra.saturating_mul(6)),
                 ),
-                UiNode::Input { .. } => (width, body_h.saturating_add(15)),
-                UiNode::Progress { .. } => (width, 12),
+                UiNode::Input { .. } => (
+                    width,
+                    body_h
+                        .saturating_add(15)
+                        .saturating_add(extra.saturating_mul(6)),
+                ),
+                UiNode::Progress { .. } => (width, 12u32.saturating_add(extra.saturating_mul(4))),
                 UiNode::List(label) => (
                     width,
                     if label.is_empty() {
@@ -1613,7 +1641,7 @@ impl<'a> UiLayout<'a> {
                     },
                 ),
                 UiNode::Table { .. } => (width, 0),
-                UiNode::ActionGrid { .. } => (width.min(UI_ACTION_GRID_MAX_WIDTH), 0),
+                UiNode::ActionGrid { .. } => (width.min(action_grid_max_w), 0),
                 UiNode::MediaSurface {
                     width: mw,
                     height: mh,
@@ -1632,15 +1660,15 @@ impl<'a> UiLayout<'a> {
                         UiNode::Table { columns } => (u32::from(columns), 0, table_row_h, width),
                         UiNode::ActionGrid { columns } => (
                             u32::from(columns),
-                            UI_KEY_GAP,
+                            key_gap,
                             key_row_h,
-                            width.min(UI_ACTION_GRID_MAX_WIDTH),
+                            width.min(action_grid_max_w),
                         ),
                         _ => (0, 0, table_row_h, width),
                     };
                     let top = cursor;
                     if h > 0 {
-                        cursor = cursor.saturating_add(h + UI_ROW_GAP / 2);
+                        cursor = cursor.saturating_add(h + row_gap / 2);
                     }
                     stack[depth] = Some(OpenContainer {
                         index: i,
@@ -1655,7 +1683,7 @@ impl<'a> UiLayout<'a> {
                     depth_open = depth + 1;
                 }
                 _ => {
-                    cursor = cursor.saturating_add(h + UI_ROW_GAP);
+                    cursor = cursor.saturating_add(h + row_gap);
                     depth_open = depth;
                 }
             }
@@ -1694,25 +1722,32 @@ pub struct ResponsiveSplitLayout<'a, L> {
     origin: L,
     tree: &'a UiTree,
     body: Rect,
-    text_scale: TextScale,
+    ui_scale: UiScale,
 }
 
 impl<'a, L> ResponsiveSplitLayout<'a, L> {
-    /// Code-free primary constructor decorating `origin`.
+    /// Code-free primary constructor decorating `origin` at native `ui_scale`.
     #[must_use]
-    pub const fn new(origin: L, tree: &'a UiTree, body: Rect, text_scale: TextScale) -> Self {
+    pub const fn with_ui_scale(origin: L, tree: &'a UiTree, body: Rect, ui_scale: UiScale) -> Self {
         Self {
             origin,
             tree,
             body,
-            text_scale,
+            ui_scale,
         }
+    }
+
+    /// Secondary constructor decorating `origin` at `text_scale` (`1×` display density).
+    #[must_use]
+    pub const fn new(origin: L, tree: &'a UiTree, body: Rect, text_scale: TextScale) -> Self {
+        Self::with_ui_scale(origin, tree, body, UiScale::from_text(text_scale))
     }
 
     /// Finds the split boundary: index of a trailing root `List` when a root `ActionGrid`
     /// precedes it and the card body is wide enough for two columns.
     fn split_list_index(&self) -> Option<usize> {
-        if self.body.width() < UI_RESPONSIVE_SPLIT_MIN_WIDTH {
+        let min_w = UI_RESPONSIVE_SPLIT_MIN_WIDTH.saturating_mul(self.ui_scale.factor());
+        if self.body.width() < min_w {
             return None;
         }
         let mut saw_action_grid = false;
@@ -1730,24 +1765,31 @@ impl<'a, L> ResponsiveSplitLayout<'a, L> {
 
     /// Width reserved for the left primary column when split mode is active.
     fn left_column_width(&self) -> u32 {
+        let pad = self.ui_scale.body_padding();
+        let gap = UI_SPLIT_COLUMN_GAP.saturating_mul(self.ui_scale.factor());
         let max_left = self
             .body
             .width()
-            .saturating_sub(UI_BODY_PADDING * 2 + UI_SPLIT_COLUMN_GAP)
+            .saturating_sub(pad.saturating_mul(2).saturating_add(gap))
             / 2;
-        UI_ACTION_GRID_MAX_WIDTH.min(max_left).max(160)
+        UI_ACTION_GRID_MAX_WIDTH
+            .saturating_mul(self.ui_scale.factor())
+            .min(max_left)
+            .max(160u32.saturating_mul(self.ui_scale.factor()))
     }
 
     /// X-coordinate of the subtle vertical divider when 2-column split mode is active.
     #[must_use]
     pub fn split_divider_x(&self) -> Option<u32> {
         self.split_list_index()?;
+        let pad = self.ui_scale.body_padding();
+        let gap = UI_SPLIT_COLUMN_GAP.saturating_mul(self.ui_scale.factor());
         let left_right = self
             .body
             .x()
-            .saturating_add(UI_BODY_PADDING)
+            .saturating_add(pad)
             .saturating_add(self.left_column_width());
-        Some(left_right.saturating_add(UI_SPLIT_COLUMN_GAP / 2))
+        Some(left_right.saturating_add(gap / 2))
     }
 }
 
@@ -1757,30 +1799,33 @@ impl<L: UiGeometry> UiGeometry for ResponsiveSplitLayout<'_, L> {
             return self.origin.rects();
         };
 
+        let pad = self.ui_scale.body_padding();
+        let gap = UI_SPLIT_COLUMN_GAP.saturating_mul(self.ui_scale.factor());
+        let indent_step = self.ui_scale.indent();
         let left_w = self.left_column_width();
         let left_body = Rect::new(
             self.body.x(),
             self.body.y(),
-            left_w.saturating_add(UI_BODY_PADDING * 2),
+            left_w.saturating_add(pad.saturating_mul(2)),
             self.body.height(),
         )
         .intersect(self.body);
         let right_x = self
             .body
             .x()
-            .saturating_add(UI_BODY_PADDING)
+            .saturating_add(pad)
             .saturating_add(left_w)
-            .saturating_add(UI_SPLIT_COLUMN_GAP);
+            .saturating_add(gap);
         let right_w = self
             .body
             .right()
             .saturating_sub(right_x)
-            .saturating_sub(UI_BODY_PADDING);
+            .saturating_sub(pad);
 
-        let mut rects = UiLayout::with_scale(self.tree, left_body, self.text_scale).rects();
-        let body_h = self.text_scale.body_font().line_height();
+        let mut rects = UiLayout::with_ui_scale(self.tree, left_body, self.ui_scale).rects();
+        let body_h = self.ui_scale.body_font().line_height();
         let row_h = body_h.saturating_add(4);
-        let mut cursor = self.body.y().saturating_add(UI_BODY_PADDING);
+        let mut cursor = self.body.y().saturating_add(pad);
 
         for (i, slot) in rects
             .rects
@@ -1792,12 +1837,14 @@ impl<L: UiGeometry> UiGeometry for ResponsiveSplitLayout<'_, L> {
             let Some(element) = self.tree.get(i) else {
                 continue;
             };
-            let indent = UI_INDENT.saturating_mul(u32::from(element.depth()));
+            let indent = indent_step.saturating_mul(u32::from(element.depth()));
             let x = right_x.saturating_add(indent);
             let w = right_w.saturating_sub(indent);
             let h = match element.node() {
                 UiNode::List(label) if label.is_empty() => 0,
-                UiNode::Action { .. } => body_h.saturating_add(13),
+                UiNode::Action { .. } => body_h
+                    .saturating_add(13)
+                    .saturating_add(self.ui_scale.extra().saturating_mul(6)),
                 _ => row_h,
             };
             *slot = Rect::new(x, cursor, w, h).intersect(self.body);
@@ -2024,19 +2071,25 @@ pub struct SoftWrappedLayout<'a, L> {
     origin: L,
     tree: &'a UiTree,
     body: Rect,
-    text_scale: TextScale,
+    ui_scale: UiScale,
 }
 
 impl<'a, L> SoftWrappedLayout<'a, L> {
-    /// Code-free primary constructor decorating `origin`.
+    /// Code-free primary constructor decorating `origin` at native `ui_scale`.
     #[must_use]
-    pub const fn new(origin: L, tree: &'a UiTree, body: Rect, text_scale: TextScale) -> Self {
+    pub const fn with_ui_scale(origin: L, tree: &'a UiTree, body: Rect, ui_scale: UiScale) -> Self {
         Self {
             origin,
             tree,
             body,
-            text_scale,
+            ui_scale,
         }
+    }
+
+    /// Secondary constructor decorating `origin` at `text_scale` (`1×` display density).
+    #[must_use]
+    pub const fn new(origin: L, tree: &'a UiTree, body: Rect, text_scale: TextScale) -> Self {
+        Self::with_ui_scale(origin, tree, body, UiScale::from_text(text_scale))
     }
 
     const fn wrap_font(&self, node: UiNode, parent: Option<UiNode>) -> Option<SystemFont> {
@@ -2048,13 +2101,13 @@ impl<'a, L> SoftWrappedLayout<'a, L> {
             | UiNode::EditableLine {
                 style: TextLineStyle::Heading,
                 ..
-            } => Some(self.text_scale.heading_font()),
+            } => Some(self.ui_scale.heading_font()),
             UiNode::Text(_)
             | UiNode::List(_)
             | UiNode::EditableLine {
                 style: TextLineStyle::Body | TextLineStyle::List,
                 ..
-            } => Some(self.text_scale.body_font()),
+            } => Some(self.ui_scale.body_font()),
             _ => None,
         }
     }
@@ -2114,25 +2167,35 @@ pub struct StatusBarLayout<'a, L> {
     origin: L,
     tree: &'a UiTree,
     body: Rect,
-    text_scale: TextScale,
+    ui_scale: UiScale,
 }
 
 impl<'a, L> StatusBarLayout<'a, L> {
-    /// Code-free primary constructor decorating `origin`.
+    /// Code-free primary constructor decorating `origin` at native `ui_scale`.
     #[must_use]
-    pub const fn new(origin: L, tree: &'a UiTree, body: Rect, text_scale: TextScale) -> Self {
+    pub const fn with_ui_scale(origin: L, tree: &'a UiTree, body: Rect, ui_scale: UiScale) -> Self {
         Self {
             origin,
             tree,
             body,
-            text_scale,
+            ui_scale,
         }
+    }
+
+    /// Secondary constructor decorating `origin` at `text_scale` (`1×` display density).
+    #[must_use]
+    pub const fn new(origin: L, tree: &'a UiTree, body: Rect, text_scale: TextScale) -> Self {
+        Self::with_ui_scale(origin, tree, body, UiScale::from_text(text_scale))
     }
 
     /// Height in pixels of one pinned [`UiNode::StatusBar`] footer row.
     #[must_use]
     fn row_height(&self) -> u32 {
-        self.text_scale.body_font().line_height().saturating_add(8)
+        self.ui_scale
+            .body_font()
+            .line_height()
+            .saturating_add(8)
+            .saturating_add(self.ui_scale.extra().saturating_mul(3))
     }
 }
 

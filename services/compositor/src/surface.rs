@@ -752,6 +752,218 @@ impl<F: Framebuffer> Framebuffer for ViewportFramebuffer<F> {
     }
 }
 
+/// Immutable integer HiDPI display scale factor (`1×`, `2×`, or `3×`) mapping logical UI
+/// coordinates onto crisp integer physical pixel blocks without blurry fractional scaling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DisplayScale {
+    factor: u32,
+}
+
+impl DisplayScale {
+    /// Minimum physical width for automatic `2×` HiDPI scaling (covers Surface Go `1800×1200`,
+    /// Surface 3 `1920×1280`, Surface Pro 3 `2160×1440`, QHD `2560×1440`, Surface Pro 4+
+    /// `2736×1824`, and Retina displays while keeping standard `1920×1080` at `1×`).
+    pub const HIDPI_MIN_WIDTH: u32 = 1800;
+    /// Minimum physical height paired with [`Self::HIDPI_MIN_WIDTH`] for automatic `2×` scaling.
+    pub const HIDPI_MIN_HEIGHT: u32 = 1200;
+    /// Minimum physical width for automatic `3×` ultra-HiDPI scaling (e.g. 4K `3840×2160`).
+    pub const ULTRA_HIDPI_MIN_WIDTH: u32 = 3600;
+    /// Minimum physical height paired with [`Self::ULTRA_HIDPI_MIN_WIDTH`] for `3×` scaling.
+    pub const ULTRA_HIDPI_MIN_HEIGHT: u32 = 2100;
+
+    /// Code-free primary constructor (values `< 1` clamp safely to `1`).
+    #[must_use]
+    pub const fn new(factor: u32) -> Self {
+        Self {
+            factor: if factor < 1 { 1 } else { factor },
+        }
+    }
+
+    /// Standard `1×` native display scale.
+    #[must_use]
+    pub const fn native() -> Self {
+        Self::new(1)
+    }
+
+    /// Automatically selects a crisp integer display scale from physical framebuffer dimensions.
+    #[must_use]
+    pub const fn for_dimensions(width: u32, height: u32) -> Self {
+        if width >= Self::ULTRA_HIDPI_MIN_WIDTH && height >= Self::ULTRA_HIDPI_MIN_HEIGHT {
+            Self::new(3)
+        } else if width >= Self::HIDPI_MIN_WIDTH && height >= Self::HIDPI_MIN_HEIGHT {
+            Self::new(2)
+        } else {
+            Self::native()
+        }
+    }
+
+    /// Integer pixel magnification factor (`>= 1`).
+    #[must_use]
+    pub const fn factor(self) -> u32 {
+        self.factor
+    }
+
+    /// Converts a physical length to logical UI pixels (truncating sub-block remainder).
+    #[must_use]
+    pub const fn to_logical_len(self, physical: u32) -> u32 {
+        physical / self.factor
+    }
+
+    /// Converts a physical pointer/touch coordinate `(x, y)` to logical UI coordinates.
+    #[must_use]
+    pub const fn to_logical_point(self, x: u32, y: u32) -> (u32, u32) {
+        (x / self.factor, y / self.factor)
+    }
+
+    /// Aligns a physical length down to an exact multiple of [`Self::factor`] so adjacent
+    /// viewports leave zero unrendered remainder rows or columns.
+    #[must_use]
+    pub const fn align_down(self, physical: u32) -> u32 {
+        (physical / self.factor).saturating_mul(self.factor)
+    }
+
+    /// Projects a logical rectangle into physical framebuffer pixel bounds.
+    #[must_use]
+    pub const fn to_physical_rect(self, logical: Rect) -> Rect {
+        Rect::new(
+            logical.x().saturating_mul(self.factor),
+            logical.y().saturating_mul(self.factor),
+            logical.width().saturating_mul(self.factor),
+            logical.height().saturating_mul(self.factor),
+        )
+    }
+}
+
+impl Default for DisplayScale {
+    fn default() -> Self {
+        Self::native()
+    }
+}
+
+/// Stack chunk capacity (in physical pixels) used by [`ScaledFramebuffer`]'s `blit_row` expansion.
+const SCALED_ROW_CHUNK_CAP: usize = 256;
+
+/// [`Framebuffer`] decorator exposing a physical surface at a logical integer [`DisplayScale`],
+/// expanding every logical pixel write into a crisp `factor × factor` physical block (`R14`, `R15`).
+pub struct ScaledFramebuffer<F> {
+    origin: F,
+    scale: DisplayScale,
+}
+
+impl<F> ScaledFramebuffer<F> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: F, scale: DisplayScale) -> Self {
+        Self { origin, scale }
+    }
+
+    /// Active integer [`DisplayScale`].
+    #[must_use]
+    pub const fn scale(&self) -> DisplayScale {
+        self.scale
+    }
+
+    /// Borrows the wrapped physical [`Framebuffer`].
+    #[must_use]
+    pub const fn origin(&self) -> &F {
+        &self.origin
+    }
+}
+
+impl<F: Framebuffer> Framebuffer for ScaledFramebuffer<F> {
+    fn width(&self) -> u32 {
+        self.scale.to_logical_len(self.origin.width())
+    }
+
+    fn height(&self) -> u32 {
+        self.scale.to_logical_len(self.origin.height())
+    }
+
+    fn put_pixel(&mut self, x: u32, y: u32, color: Color) {
+        if x >= self.width() || y >= self.height() {
+            return;
+        }
+        let f = self.scale.factor();
+        if f == 1 {
+            self.origin.put_pixel(x, y, color);
+            return;
+        }
+        let px = x.saturating_mul(f);
+        let py = y.saturating_mul(f);
+        for dy in 0..f {
+            for dx in 0..f {
+                self.origin
+                    .put_pixel(px.saturating_add(dx), py.saturating_add(dy), color);
+            }
+        }
+    }
+
+    fn get_pixel(&self, x: u32, y: u32) -> Color {
+        if x >= self.width() || y >= self.height() {
+            return Color::TRANSPARENT;
+        }
+        let f = self.scale.factor();
+        self.origin
+            .get_pixel(x.saturating_mul(f), y.saturating_mul(f))
+    }
+
+    fn blend_pixel(&mut self, x: u32, y: u32, color: Color) {
+        if color.alpha() == 0 || x >= self.width() || y >= self.height() {
+            return;
+        }
+        if color.alpha() == 255 {
+            self.put_pixel(x, y, color);
+            return;
+        }
+        let dst = self.get_pixel(x, y);
+        self.put_pixel(x, y, color.blend_over(dst));
+    }
+
+    fn fill_rect(&mut self, rect: Rect, color: Color) {
+        let local = Rect::new(0, 0, self.width(), self.height()).intersect(rect);
+        if local.is_empty() || color.alpha() == 0 {
+            return;
+        }
+        self.origin
+            .fill_rect(self.scale.to_physical_rect(local), color);
+    }
+
+    fn blit_row(&mut self, x: u32, y: u32, pixels: &[u32]) {
+        if pixels.is_empty() || x >= self.width() || y >= self.height() {
+            return;
+        }
+        let f = self.scale.factor();
+        let count = pixels.len().min((self.width() - x) as usize);
+        if f == 1 {
+            self.origin.blit_row(x, y, &pixels[..count]);
+            return;
+        }
+        let f_usize = f as usize;
+        let max_src_per_chunk = (SCALED_ROW_CHUNK_CAP / f_usize).max(1);
+        let mut expanded = [0u32; SCALED_ROW_CHUNK_CAP];
+        let phys_y = y.saturating_mul(f);
+        let mut offset = 0usize;
+        while offset < count {
+            let chunk_len = (count - offset).min(max_src_per_chunk);
+            let mut out_len = 0usize;
+            for &raw in &pixels[offset..offset + chunk_len] {
+                for _ in 0..f_usize {
+                    if out_len < SCALED_ROW_CHUNK_CAP {
+                        expanded[out_len] = raw;
+                        out_len += 1;
+                    }
+                }
+            }
+            let phys_x = x.saturating_add(offset as u32).saturating_mul(f);
+            for dy in 0..f {
+                self.origin
+                    .blit_row(phys_x, phys_y.saturating_add(dy), &expanded[..out_len]);
+            }
+            offset += chunk_len;
+        }
+    }
+}
+
 /// [`Framebuffer`] decorator tracking the minimal dirty bounding [`Rect`] modified since the
 /// last flush (enabling minimal `virtio-gpu` / HDMI damage uploads).
 pub struct DirtyTrackedFramebuffer<F> {
@@ -1018,5 +1230,65 @@ mod tests {
         assert_eq!(fb.get_pixel(5, 5), accent);
         assert_eq!(fb.get_pixel(6, 5), Color::TRANSPARENT);
         assert_eq!(fb.get_pixel(2, 6), Color::TRANSPARENT);
+    }
+
+    #[test]
+    fn display_scale_selects_crisp_integer_factors_for_hidpi_tablets_and_standard_panels() {
+        assert_eq!(DisplayScale::new(0).factor(), 1);
+        assert_eq!(DisplayScale::default().factor(), 1);
+        assert_eq!(DisplayScale::for_dimensions(1024, 600).factor(), 1);
+        assert_eq!(DisplayScale::for_dimensions(1280, 720).factor(), 1);
+        assert_eq!(DisplayScale::for_dimensions(1920, 1080).factor(), 1);
+        assert_eq!(DisplayScale::for_dimensions(1800, 1200).factor(), 2);
+        assert_eq!(DisplayScale::for_dimensions(1920, 1280).factor(), 2);
+        assert_eq!(DisplayScale::for_dimensions(2160, 1440).factor(), 2);
+        assert_eq!(DisplayScale::for_dimensions(2736, 1824).factor(), 2);
+        assert_eq!(DisplayScale::for_dimensions(3840, 2160).factor(), 3);
+
+        let scale = DisplayScale::for_dimensions(2160, 1440);
+        assert_eq!(scale.to_logical_point(401, 203), (200, 101));
+        assert_eq!(scale.align_down(893), 892);
+        assert_eq!(
+            scale.to_physical_rect(Rect::new(10, 20, 30, 40)),
+            Rect::new(20, 40, 60, 80)
+        );
+    }
+
+    #[test]
+    fn scaled_framebuffer_expands_pixels_rects_blends_and_rows_by_integer_factor() {
+        let mut fb = FakeFramebuffer::<256>::new(16, 16).unwrap();
+        let blue = Color::rgb(0x3b, 0x82, 0xf6);
+        let red = Color::rgb(0xff, 0x20, 0x20);
+        let green = Color::rgb(0x20, 0xd0, 0x60);
+        {
+            let mut scaled = ScaledFramebuffer::new(&mut fb, DisplayScale::new(2));
+            assert_eq!(scaled.width(), 8);
+            assert_eq!(scaled.height(), 8);
+
+            scaled.fill_rect(Rect::new(1, 1, 2, 2), blue);
+            scaled.put_pixel(4, 3, red);
+            scaled.blend_pixel(1, 1, Color::argb(128, 255, 255, 255));
+            scaled.blit_row(0, 6, &[red.raw(), green.raw(), blue.raw()]);
+        }
+
+        // fill_rect(1,1,2,2) -> physical (2..6, 2..6), with (1,1) blended at physical (2..4, 2..4)
+        assert_eq!(fb.get_pixel(4, 4), blue);
+        assert_eq!(fb.get_pixel(5, 5), blue);
+        let blended = fb.get_pixel(2, 2);
+        assert_eq!(blended, fb.get_pixel(3, 3));
+        assert!(blended.red() > blue.red());
+
+        // put_pixel(4, 3) -> physical (8..10, 6..8)
+        assert_eq!(fb.get_pixel(8, 6), red);
+        assert_eq!(fb.get_pixel(9, 7), red);
+        assert_eq!(fb.get_pixel(10, 6), Color::TRANSPARENT);
+
+        // blit_row(0, 6, [red, green, blue]) -> physical y=12..14, x=0..6
+        assert_eq!(fb.get_pixel(0, 12), red);
+        assert_eq!(fb.get_pixel(1, 13), red);
+        assert_eq!(fb.get_pixel(2, 12), green);
+        assert_eq!(fb.get_pixel(3, 13), green);
+        assert_eq!(fb.get_pixel(4, 12), blue);
+        assert_eq!(fb.get_pixel(5, 13), blue);
     }
 }

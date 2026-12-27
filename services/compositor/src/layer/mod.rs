@@ -206,7 +206,12 @@ impl DesktopCompositor {
     /// Renders `scene` onto any [`Framebuffer`], returning a [`RenderReport`] with dirty-rect
     /// bounds for minimal hardware flushes (`virtio-gpu` / HDMI).
     pub fn render<F: Framebuffer>(&self, scene: &DesktopScene<'_>, fb: &mut F) -> RenderReport {
-        let metrics = DesktopLayoutMetrics::compute(fb.width(), fb.height(), scene.workspace());
+        let metrics = DesktopLayoutMetrics::compute_with_ui_scale(
+            fb.width(),
+            fb.height(),
+            scene.workspace(),
+            scene.theme().ui_scale(),
+        );
         let mut tracked = DirtyTrackedFramebuffer::new(fb);
         for pass in self.passes {
             pass.paint(scene, &metrics, &mut tracked);
@@ -1005,5 +1010,92 @@ mod tests {
             has_color(lang_rect, theme.text_soft),
             "single interactive language trigger must remain visible in action cluster"
         );
+    }
+
+    #[test]
+    fn text_scale_scales_all_desktop_chrome_layers_and_metrics_globally() {
+        use crate::theme::{TextScale, VisualPreferences};
+
+        const W: u32 = 960;
+        const H: u32 = 480;
+        let mut ws = Workspace::new();
+        let task_id = ws
+            .open_task(
+                TaskKind::Settings,
+                "Settings",
+                "Display",
+                TaskStatus::Idle,
+                true,
+            )
+            .unwrap();
+        let telemetry = StatusTelemetry::new("14:32", "TUE 08 DEC", true, 88);
+        let proposals = Intents::new().resolve("calc");
+        let compositor = DesktopCompositor::new();
+
+        let render_scale = |scale: TextScale| -> (RenderReport, u64) {
+            let theme = VisualPreferences::new(ThemeMode::Light, scale).resolved_theme();
+            let scene = DesktopScene::new(
+                &ws,
+                IntentOverlay::new(proposals, "calc", SearchVisibility::Open, 0),
+                Chrome::new(
+                    NavFocus::Typing,
+                    telemetry,
+                    RailView::new(None, false),
+                    PowerModalState::Open { selected: 0 },
+                ),
+                theme,
+                None,
+            );
+            let mut buf = [0u32; (W as usize) * (H as usize)];
+            let mut fb = SliceFramebuffer::new(&mut buf, W, H).unwrap();
+            let report = compositor.render(&scene, &mut fb);
+            (report, PixelChecksum::new(&buf).value())
+        };
+
+        let (std_rep, std_hash) = render_scale(TextScale::Standard);
+        let (lg_rep, lg_hash) = render_scale(TextScale::Large);
+        let (xl_rep, xl_hash) = render_scale(TextScale::ExtraLarge);
+
+        assert_ne!(std_hash, lg_hash);
+        assert_ne!(lg_hash, xl_hash);
+
+        let std_m = std_rep.metrics();
+        let lg_m = lg_rep.metrics();
+        let xl_m = xl_rep.metrics();
+
+        // Status pill height & interactive buttons scale monotonically across Standard -> Large -> ExtraLarge.
+        let std_pill = std_m.pill().expect("std pill");
+        let lg_pill = lg_m.pill().expect("lg pill");
+        let xl_pill = xl_m.pill().expect("xl pill");
+        assert!(std_pill.bounds().height() < lg_pill.bounds().height());
+        assert!(lg_pill.bounds().height() < xl_pill.bounds().height());
+        assert!(
+            std_pill.settings_button().unwrap().width()
+                < lg_pill.settings_button().unwrap().width()
+        );
+        assert!(
+            lg_pill.settings_button().unwrap().width() < xl_pill.settings_button().unwrap().width()
+        );
+
+        // Search bar, intent dropdown, bottom command bar, card header, and Power modal all grow.
+        assert!(std_m.search_bar().unwrap().height() < lg_m.search_bar().unwrap().height());
+        assert!(lg_m.search_bar().unwrap().height() < xl_m.search_bar().unwrap().height());
+        assert!(std_m.overlays().intent_panel().height() < lg_m.overlays().intent_panel().height());
+        assert!(
+            std_m.overlays().command_bar().unwrap().height()
+                < lg_m.overlays().command_bar().unwrap().height()
+        );
+        assert!(
+            lg_m.overlays().command_bar().unwrap().height()
+                < xl_m.overlays().command_bar().unwrap().height()
+        );
+        assert!(std_m.overlays().power_modal().height() < lg_m.overlays().power_modal().height());
+        assert!(lg_m.overlays().power_modal().height() < xl_m.overlays().power_modal().height());
+
+        let std_hdr = CardBody::header_for_task(&ws, std_m, task_id).expect("std header");
+        let lg_hdr = CardBody::header_for_task(&ws, lg_m, task_id).expect("lg header");
+        let xl_hdr = CardBody::header_for_task(&ws, xl_m, task_id).expect("xl header");
+        assert!(std_hdr.height() < lg_hdr.height());
+        assert!(lg_hdr.height() < xl_hdr.height());
     }
 }

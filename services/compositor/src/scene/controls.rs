@@ -528,6 +528,8 @@ pub enum DesktopCommand {
     BackspaceSearch,
     /// Confirm / execute the highlighted Intent Search proposal (`Enter`).
     ConfirmSearch,
+    /// Directly execute Intent Search proposal `index` (e.g. direct touch/pointer tap on a row).
+    SelectIntentProposal(usize),
     /// Dismiss search overlay or exit fullscreen (`Escape`).
     Dismiss,
     /// Toggle Fullscreen mode (`Alt+F`).
@@ -1278,6 +1280,120 @@ impl<C: DesktopControls> DesktopControls for CardHeaderPointerControls<C> {
             if let InputEvent::PointerClick { x, y } = event {
                 if let Some(item) = self.layout.item_at(x, y) {
                     return Some(DesktopCommand::ActivateHeaderItem(item));
+                }
+            }
+        }
+        self.origin.command(focus, event)
+    }
+}
+
+/// Typed pointer-interaction policy for the Intent Search surface (zero naked `bool` flags).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntentPointerMode {
+    /// Intent Search is hidden; delegate all clicks.
+    Closed,
+    /// Intent Search is pinned open (e.g. Home screen): tapping a proposal executes it, while
+    /// tapping outside does not dismiss.
+    Pinned,
+    /// Intent Search is an open overlay: tapping a proposal executes it, and tapping outside the
+    /// search panel and top-left chrome triggers dismisses it.
+    Dismissible,
+}
+
+/// [`DesktopControls`] decorator mapping [`InputEvent::PointerClick`] coordinates onto open
+/// Intent Search proposal rows (and outside-panel dismissal when [`IntentPointerMode::Dismissible`])
+/// via [`DesktopLayoutMetrics`].
+#[derive(Clone, Copy, Debug)]
+pub struct IntentPointerControls<C> {
+    origin: C,
+    metrics: DesktopLayoutMetrics,
+    mode: IntentPointerMode,
+    proposal_count: usize,
+}
+
+impl<C> IntentPointerControls<C> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(
+        origin: C,
+        metrics: DesktopLayoutMetrics,
+        mode: IntentPointerMode,
+        proposal_count: usize,
+    ) -> Self {
+        Self {
+            origin,
+            metrics,
+            mode,
+            proposal_count,
+        }
+    }
+}
+
+impl<C: DesktopControls> DesktopControls for IntentPointerControls<C> {
+    fn command(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
+        if self.mode == IntentPointerMode::Closed {
+            return self.origin.command(focus, event);
+        }
+        let InputEvent::PointerClick { x, y } = event else {
+            return self.origin.command(focus, event);
+        };
+        if let Some(index) = self
+            .metrics
+            .intent_proposal_index_at(x, y, self.proposal_count)
+        {
+            return Some(DesktopCommand::SelectIntentProposal(index));
+        }
+        if self.mode == IntentPointerMode::Dismissible {
+            match self.metrics.hit_region(x, y, true) {
+                HitRegion::LanguageButton
+                | HitRegion::SettingsButton
+                | HitRegion::PowerButton
+                | HitRegion::SearchBar
+                | HitRegion::IntentPanel => {}
+                _ => return Some(DesktopCommand::Dismiss),
+            }
+        }
+        self.origin.command(focus, event)
+    }
+}
+
+/// [`DesktopControls`] decorator mapping [`InputEvent::PointerClick`] coordinates inside the
+/// expanded Active Tasks rail directly onto [`DesktopCommand::JumpTaskIndex`] via
+/// [`DesktopLayoutMetrics`].
+#[derive(Clone, Copy, Debug)]
+pub struct RailPointerControls<C> {
+    origin: C,
+    metrics: DesktopLayoutMetrics,
+    search: SearchVisibility,
+    task_count: usize,
+}
+
+impl<C> RailPointerControls<C> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(
+        origin: C,
+        metrics: DesktopLayoutMetrics,
+        search: SearchVisibility,
+        task_count: usize,
+    ) -> Self {
+        Self {
+            origin,
+            metrics,
+            search,
+            task_count,
+        }
+    }
+}
+
+impl<C: DesktopControls> DesktopControls for RailPointerControls<C> {
+    fn command(&self, focus: NavFocus, event: InputEvent) -> Option<DesktopCommand> {
+        if self.search == SearchVisibility::Closed {
+            if let InputEvent::PointerClick { x, y } = event {
+                if self.metrics.hit_region(x, y, false) == HitRegion::Rail {
+                    if let Some(index) = self.metrics.rail_task_index_at(x, y, self.task_count) {
+                        return Some(DesktopCommand::JumpTaskIndex(index));
+                    }
                 }
             }
         }

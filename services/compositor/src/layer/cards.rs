@@ -6,23 +6,18 @@ use badger_abi::TaskStatus;
 use badger_workspace::{SplitSlot, TaskEntry, WorkspaceLayout};
 
 use super::RenderLayer;
-use crate::font::{FilledDisc, Font, ProgressDots, RoundedBox, RoundedOutline, TextRun};
+use crate::font::{
+    FilledDisc, Font, ProgressDots, RoundedBox, RoundedOutline, SystemFont, TextRun,
+};
 use crate::scene::{
     CardTags, DesktopLayoutMetrics, DesktopScene, HeaderItem, HeaderLayout, NavFocus,
-    RESIZE_GRIP_SIZE,
 };
 use crate::surface::{ClippedFramebuffer, Color, Drawable, Framebuffer, Rect};
 use crate::theme::DesktopTheme;
 use crate::ui::{
     MediaSurfaceSource, ResponsiveSplitLayout, SoftWrap, SoftWrappedLayout, StatusBarLayout,
-    TextLineStyle, UiFault, UiGeometry, UiLayout, UiNode, UiTree, UI_BODY_PADDING,
-    UI_TABLE_ROW_HEIGHT,
+    TextLineStyle, UiFault, UiGeometry, UiLayout, UiNode, UiTree, UI_TABLE_ROW_HEIGHT,
 };
-
-/// Height of the compositor-owned card header (title chrome).
-const CARD_HEADER_HEIGHT: u32 = 30;
-/// Bottom clearance below the card body so [`UiTreeLayer`] never clips [`ResizeGripCorner`].
-const CARD_BODY_BOTTOM_INSET: u32 = RESIZE_GRIP_SIZE;
 
 /// Base [`Drawable`] filling `rect` with a solid or alpha-blended `color`.
 #[derive(Clone, Copy, Debug)]
@@ -152,7 +147,7 @@ impl CardFocus {
 
     const fn border_width(self, theme: DesktopTheme) -> u32 {
         match self {
-            Self::Focused => theme.text_scale.focus_ring_width(),
+            Self::Focused => theme.ui_scale().focus_ring_width(),
             Self::Unfocused => 1,
         }
     }
@@ -191,7 +186,11 @@ impl<D: Drawable> Drawable for TaskCardBody<'_, D> {
         self.origin.draw(fb);
 
         let mut clipped = ClippedFramebuffer::new(fb, self.rect.inset(1));
-        let header_h = CARD_HEADER_HEIGHT.min(self.rect.height());
+        let header_h = self
+            .theme
+            .ui_scale()
+            .card_header_height()
+            .min(self.rect.height());
         let header = Rect::new(self.rect.x(), self.rect.y(), self.rect.width(), header_h);
         clipped.fill_rect(header, self.theme.card_chrome_bg);
         clipped.fill_rect(
@@ -247,14 +246,16 @@ impl<D: Drawable> Drawable for TaskCardBody<'_, D> {
 struct ResizeGripCorner<D> {
     origin: D,
     rect: Rect,
+    size: u32,
     color: Color,
 }
 
 impl<D> ResizeGripCorner<D> {
-    const fn new(origin: D, rect: Rect, color: Color) -> Self {
+    const fn new(origin: D, rect: Rect, size: u32, color: Color) -> Self {
         Self {
             origin,
             rect,
+            size,
             color,
         }
     }
@@ -264,7 +265,7 @@ impl<D: Drawable> Drawable for ResizeGripCorner<D> {
     fn draw<F: Framebuffer>(&self, fb: &mut F) {
         self.origin.draw(fb);
         let inner = self.rect.inset(1);
-        let grip = inner.bottom_right_corner(RESIZE_GRIP_SIZE.saturating_sub(2));
+        let grip = inner.bottom_right_corner(self.size.saturating_sub(2));
         let side = grip.width().min(grip.height());
         if side < 2 || self.color.alpha() == 0 {
             return;
@@ -316,7 +317,12 @@ impl<'a> TaskCard<'a> {
             focus.border_width(theme),
         );
         Self {
-            inner: ResizeGripCorner::new(bordered, rect, focus.grip_color(theme)),
+            inner: ResizeGripCorner::new(
+                bordered,
+                rect,
+                theme.ui_scale().resize_grip_size(),
+                focus.grip_color(theme),
+            ),
         }
     }
 }
@@ -418,20 +424,21 @@ impl<'s> CardBody<'s> {
     #[must_use]
     pub fn rect(&self) -> Option<Rect> {
         let frame = self.scene.ui_frame()?;
-        Self::for_task(
+        Self::for_task_with_ui_scale(
             self.scene.workspace(),
             self.metrics,
-            self.scene.theme().text_scale,
+            self.scene.theme().ui_scale(),
             frame.task(),
         )
     }
 
-    /// Body rectangle of `task_id` inside the current workspace layout, or `None` when not visible.
+    /// Body rectangle of `task_id` inside the current workspace layout at native `ui_scale`,
+    /// or `None` when not visible.
     #[must_use]
-    pub fn for_task(
+    pub fn for_task_with_ui_scale(
         workspace: &badger_workspace::Workspace,
         metrics: &DesktopLayoutMetrics,
-        text_scale: crate::theme::TextScale,
+        ui_scale: crate::theme::UiScale,
         task_id: badger_workspace::TaskId,
     ) -> Option<Rect> {
         let stage = metrics.stage();
@@ -443,9 +450,9 @@ impl<'s> CardBody<'s> {
             WorkspaceLayout::Split { right, .. } if right == task_id => stage.split_right_card()?,
             _ => return None,
         };
-        let header_h = CARD_HEADER_HEIGHT.min(card.height());
-        let side_inset = text_scale.focus_ring_width();
-        let bottom_inset = CARD_BODY_BOTTOM_INSET.max(side_inset);
+        let header_h = ui_scale.card_header_height().min(card.height());
+        let side_inset = ui_scale.focus_ring_width();
+        let bottom_inset = ui_scale.resize_grip_size().max(side_inset);
         let body = Rect::new(
             card.x().saturating_add(side_inset),
             card.y().saturating_add(header_h),
@@ -454,6 +461,22 @@ impl<'s> CardBody<'s> {
                 .saturating_sub(header_h.saturating_add(bottom_inset)),
         );
         (!body.is_empty()).then_some(body)
+    }
+
+    /// Body rectangle of `task_id` inside the current workspace layout, or `None` when not visible.
+    #[must_use]
+    pub fn for_task(
+        workspace: &badger_workspace::Workspace,
+        metrics: &DesktopLayoutMetrics,
+        text_scale: crate::theme::TextScale,
+        task_id: badger_workspace::TaskId,
+    ) -> Option<Rect> {
+        Self::for_task_with_ui_scale(
+            workspace,
+            metrics,
+            crate::theme::UiScale::from_text(text_scale),
+            task_id,
+        )
     }
 
     /// Returns the visible header [`Rect`] of `task_id`'s workspace card, if rendered on stage.
@@ -472,7 +495,7 @@ impl<'s> CardBody<'s> {
             WorkspaceLayout::Split { right, .. } if right == task_id => stage.split_right_card()?,
             _ => return None,
         };
-        let header_h = CARD_HEADER_HEIGHT.min(card.height());
+        let header_h = metrics.ui_scale().card_header_height().min(card.height());
         let header = Rect::new(card.x(), card.y(), card.width(), header_h).intersect(card.inset(1));
         (!header.is_empty()).then_some(header)
     }
@@ -534,7 +557,9 @@ impl Drawable for StatusBarStrip<'_> {
         };
         font.paint_text(
             &mut clipped,
-            self.rect.x().saturating_add(UI_BODY_PADDING),
+            self.rect
+                .x()
+                .saturating_add(self.theme.ui_scale().body_padding()),
             text_y,
             self.text,
             ink,
@@ -619,7 +644,7 @@ impl<D: Drawable> Drawable for FocusedChip<D> {
             NoopDrawable,
             self.rect,
             self.theme.accent,
-            self.theme.text_scale.focus_ring_width(),
+            self.theme.ui_scale().focus_ring_width(),
         )
         .draw(fb);
     }
@@ -1094,21 +1119,22 @@ impl<D: Drawable> Drawable for TopRuled<D> {
 
 impl Drawable for UiTreeCanvas<'_> {
     fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        let scale = self.theme.ui_scale();
         let body_font = self.theme.body_font();
         let heading_font = self.theme.heading_font();
         let chrome_font = self.theme.chrome_font();
-        let base_layout = UiLayout::with_scale(self.tree, self.body, self.theme.text_scale);
+        let base_layout = UiLayout::with_ui_scale(self.tree, self.body, scale);
         let wrapped_layout =
-            SoftWrappedLayout::new(base_layout, self.tree, self.body, self.theme.text_scale);
+            SoftWrappedLayout::with_ui_scale(base_layout, self.tree, self.body, scale);
         let split_layout =
-            ResponsiveSplitLayout::new(wrapped_layout, self.tree, self.body, self.theme.text_scale);
+            ResponsiveSplitLayout::with_ui_scale(wrapped_layout, self.tree, self.body, scale);
         let split_div_x = split_layout.split_divider_x();
-        let layout =
-            StatusBarLayout::new(split_layout, self.tree, self.body, self.theme.text_scale);
+        let layout = StatusBarLayout::with_ui_scale(split_layout, self.tree, self.body, scale);
         let rects = layout.rects();
         if let Some(div_x) = split_div_x {
-            let div_y = self.body.y().saturating_add(UI_BODY_PADDING);
-            let div_h = self.body.height().saturating_sub(UI_BODY_PADDING * 2);
+            let pad = scale.body_padding();
+            let div_y = self.body.y().saturating_add(pad);
+            let div_h = self.body.height().saturating_sub(pad.saturating_mul(2));
             fb.fill_rect(Rect::new(div_x, div_y, 1, div_h), self.theme.border_soft);
         }
         let mut saw_status_bar = false;
@@ -1252,8 +1278,11 @@ impl Drawable for UiTreeCanvas<'_> {
                         .draw(fb);
                 }
                 UiNode::Table { .. } => {
+                    let table_header_h = body_font.line_height().saturating_add(
+                        UI_TABLE_ROW_HEIGHT.saturating_sub(SystemFont::new().line_height()),
+                    );
                     let header_band =
-                        Rect::new(r.x(), r.y(), r.width(), UI_TABLE_ROW_HEIGHT).intersect(r);
+                        Rect::new(r.x(), r.y(), r.width(), table_header_h).intersect(r);
                     fb.fill_rect(header_band, self.theme.card_chrome_bg);
                     RoundedOutline::new(r, 4, self.theme.border_soft).draw(fb);
                 }
@@ -1328,28 +1357,31 @@ impl UiRejectionNotice {
 
 impl Drawable for UiRejectionNotice {
     fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        let font = self.theme.chrome_font();
+        let line_h = font.line_height();
+        let notice_h = line_h.saturating_mul(2).saturating_add(22);
         let notice = Rect::new(
             self.body.x().saturating_add(12),
             self.body.y().saturating_add(12),
             self.body.width().saturating_sub(24),
-            40,
+            notice_h,
         )
         .intersect(self.body);
         RoundedBox::new(notice, 8, self.theme.err_bg).draw(fb);
         RoundedOutline::new(notice, 8, self.theme.err_border).draw(fb);
-        let font = self.theme.chrome_font();
         let mut inner = ClippedFramebuffer::new(fb, notice.inset(2));
+        let title_y = notice.y().saturating_add(9);
         font.paint_text(
             &mut inner,
             notice.x().saturating_add(10),
-            notice.y().saturating_add(9),
+            title_y,
             "UI REJECTED BY COMPOSITOR",
             self.theme.err,
         );
         font.paint_text(
             &mut inner,
             notice.x().saturating_add(10),
-            notice.y().saturating_add(23),
+            title_y.saturating_add(line_h).saturating_add(5),
             self.fault.label(),
             self.theme.text_soft,
         );
@@ -1380,9 +1412,12 @@ impl<L: RenderLayer> RenderLayer for UiTreeLayer<L> {
         self.origin.paint(scene, metrics, fb);
         let theme = scene.theme();
         for frame in scene.ui_frames().into_iter().flatten() {
-            let Some(body) =
-                CardBody::for_task(scene.workspace(), metrics, theme.text_scale, frame.task())
-            else {
+            let Some(body) = CardBody::for_task_with_ui_scale(
+                scene.workspace(),
+                metrics,
+                theme.ui_scale(),
+                frame.task(),
+            ) else {
                 continue;
             };
             let mut clipped = ClippedFramebuffer::new(&mut *fb, body);

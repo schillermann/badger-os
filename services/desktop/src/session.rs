@@ -7,11 +7,12 @@ use badger_compositor::{
     AbsentControls, AppHost, AppInput, CardBody, CardHeaderPointerControls, Chrome, ControlsChain,
     DesktopCommand, DesktopCompositor, DesktopControls, DesktopKeyControls, DesktopLayoutMetrics,
     DesktopScene, DesktopStrings, ErrorModalControls, ErrorModalState, ErrorNoticeKind, Font,
-    Framebuffer, HeaderItem, HeaderLayout, HitRegion, InputEvent, KeyCode, NavFocus,
-    PointerControls, PowerAction, PowerModalControls, PowerModalPointerControls, RailPeek, Rect,
-    ResponsiveSplitLayout, SearchVisibility, ShortcutPopupControls, ShortcutPopupState,
-    SplitFocusControls, StatusTelemetry, UiFrame, UiGeometry, UiLayout, UiNode, VerticalDirection,
-    VisualPreferences, DEFAULT_RAIL_PEEK_MS,
+    Framebuffer, HeaderItem, HeaderLayout, HitRegion, InputEvent, IntentPointerControls,
+    IntentPointerMode, KeyCode, NavFocus, PointerControls, PowerAction, PowerModalControls,
+    PowerModalPointerControls, RailPeek, RailPointerControls, Rect, ResponsiveSplitLayout,
+    SearchVisibility, ShortcutPopupControls, ShortcutPopupState, SoftWrappedLayout,
+    SplitFocusControls, StatusBarLayout, StatusTelemetry, UiFrame, UiGeometry, UiLayout, UiNode,
+    VerticalDirection, VisualPreferences, DEFAULT_RAIL_PEEK_MS,
 };
 use badger_core::PowerTransition;
 use badger_intent::{InlineAnswerLookup, Intents, StickyIntentLookup};
@@ -346,10 +347,14 @@ impl<'a> DesktopSession<'a> {
                         focused_changed = true;
                     }
                 }
-                let scale = self.settings.get().visual().text_scale();
+                let ui_scale = self.settings.get().visual().ui_scale();
                 for task_id in self.visible_stage_ids().into_iter().flatten() {
-                    let Some(body) = CardBody::for_task(&self.workspace, metrics, scale, task_id)
-                    else {
+                    let Some(body) = CardBody::for_task_with_ui_scale(
+                        &self.workspace,
+                        metrics,
+                        ui_scale,
+                        task_id,
+                    ) else {
                         continue;
                     };
                     if !body.contains(x, y) {
@@ -358,13 +363,12 @@ impl<'a> DesktopSession<'a> {
                     let Some(Ok(tree)) = apps.ui_tree(task_id) else {
                         continue;
                     };
-                    let rects = ResponsiveSplitLayout::new(
-                        UiLayout::with_scale(&tree, body, scale),
-                        &tree,
-                        body,
-                        scale,
-                    )
-                    .rects();
+                    let base = UiLayout::with_ui_scale(&tree, body, ui_scale);
+                    let wrapped = SoftWrappedLayout::with_ui_scale(base, &tree, body, ui_scale);
+                    let split =
+                        ResponsiveSplitLayout::with_ui_scale(wrapped, &tree, body, ui_scale);
+                    let rects =
+                        StatusBarLayout::with_ui_scale(split, &tree, body, ui_scale).rects();
                     for (i, element) in tree.elements().enumerate() {
                         match element.node() {
                             UiNode::Action { action, .. }
@@ -426,8 +430,12 @@ impl<'a> DesktopSession<'a> {
         screen: ScreenSize,
         apps: &mut HostedApps<'_>,
     ) -> DesktopOutcome {
-        let metrics =
-            DesktopLayoutMetrics::compute(screen.width(), screen.height(), &self.workspace);
+        let metrics = DesktopLayoutMetrics::compute_with_ui_scale(
+            screen.width(),
+            screen.height(),
+            &self.workspace,
+            self.settings.get().visual().ui_scale(),
+        );
         let power = self.nav.power_modal_state();
         let error_modal = self.error_modal;
         let popup_open = self.nav.shortcut_popup_origin().is_some();
@@ -467,6 +475,18 @@ impl<'a> DesktopSession<'a> {
         }
 
         let search = self.effective_search();
+        let intent_mode = if !search.is_open() {
+            IntentPointerMode::Closed
+        } else if self.nav.search_visibility() == SearchVisibility::Open {
+            IntentPointerMode::Dismissible
+        } else {
+            IntentPointerMode::Pinned
+        };
+        let proposal_count = if search.is_open() {
+            self.intent.resolve(&self.workspace, apps).len()
+        } else {
+            0
+        };
         let header_layout = if search.is_open() {
             HeaderLayout::empty()
         } else {
@@ -476,13 +496,27 @@ impl<'a> DesktopSession<'a> {
         let popup_trigger = ShortcutPopupControls::new(absent, false);
         let header_ptr = CardHeaderPointerControls::new(absent, header_layout, search.is_open());
         let pointer = PointerControls::new(absent, metrics, search.is_open());
+        let intent_ptr = IntentPointerControls::new(absent, metrics, intent_mode, proposal_count);
+        let rail_ptr = RailPointerControls::new(
+            absent,
+            metrics,
+            search.resolved(),
+            self.workspace.task_count(),
+        );
         let split = SplitFocusControls::new(
             absent,
             app_ready && self.workspace.active_split_slot().is_some(),
         );
         let keys = DesktopKeyControls::new(search.resolved());
-        let chain: [&dyn DesktopControls; 5] =
-            [&popup_trigger, &header_ptr, &pointer, &split, &keys];
+        let chain: [&dyn DesktopControls; 7] = [
+            &popup_trigger,
+            &header_ptr,
+            &pointer,
+            &intent_ptr,
+            &rail_ptr,
+            &split,
+            &keys,
+        ];
         let Some(command) = ControlsChain::new(&chain).command(self.nav.nav_focus(), event) else {
             return DesktopOutcome::Unchanged;
         };
@@ -523,6 +557,10 @@ impl<'a> DesktopSession<'a> {
         apps.set_language(language);
     }
 
+    pub(crate) fn sync_language_from_settings(&mut self, apps: &mut HostedApps<'_>) {
+        self.sync_language(self.settings.get().language(), apps);
+    }
+
     fn execute(&mut self, command: DesktopCommand, apps: &mut HostedApps<'_>) -> DesktopOutcome {
         let before_focused = self.workspace.focused_id();
         let outcome = match command {
@@ -553,6 +591,10 @@ impl<'a> DesktopSession<'a> {
                 DesktopOutcome::from_changed(self.intent.push_char(ch))
             }
             DesktopCommand::BackspaceSearch => DesktopOutcome::from_changed(self.intent.pop()),
+            DesktopCommand::SelectIntentProposal(idx) => {
+                self.intent.select(idx);
+                self.execute(DesktopCommand::ConfirmSearch, apps)
+            }
             DesktopCommand::ConfirmSearch => {
                 let mut visual = self.settings.get().visual();
                 let outcome = self.intent.confirm(&mut self.workspace, &mut visual, apps);

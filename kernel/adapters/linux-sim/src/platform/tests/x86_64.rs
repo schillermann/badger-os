@@ -2581,3 +2581,261 @@ fn x86_64_surface_pro_3_2160x1440_double_buffered_selective_regions_avoid_full_r
     assert!(shift_dirty.y() >= panel.y());
     assert!(shift_report.pixels_flushed() > 0);
 }
+
+#[test]
+fn surface_pro3_hidpi_2x_display_scale_renders_crisp_ui_and_maps_touch_taps_and_global_text_scale()
+{
+    use core::cell::RefCell;
+
+    use badger_abi::LanguageTag;
+    use badger_compositor::{
+        DesktopLayoutMetrics, DisplayScale, Framebuffer, InputEvent, KeyCap, KeyCode, KeyStroke,
+        KeyboardDock, Modifiers, SearchVisibility, SliceFramebuffer, StatusTelemetry, TextScale,
+        ThemeMode, ViewportFramebuffer, VirtualKeyboard, VirtualKeyboardLayout,
+    };
+    use badger_core::FakeMachinePower;
+    use badger_desktop::{
+        AccountName, AccountVault, DesktopAuthority, DesktopHostSlot, DesktopStorageSlots,
+        GatedDesktop, MountedDesktop, ScreenSize, WelcomeNote,
+    };
+    use badger_storage::{
+        ChaCha20Poly1305, EncryptedRealmVault, ObjectStore, PersistentRealmVault,
+    };
+    use badger_store::{BlockDevice as StoreBlockDevice, FakeRamDisk, LogStore};
+    use badger_workspace::TaskKind;
+
+    const SURFACE_W: u32 = 2160;
+    const SURFACE_H: u32 = 1440;
+
+    let type_text =
+        |gated: &mut GatedDesktop<'_, FakeMachinePower>, screen: ScreenSize, s: &str| {
+            for ch in s.chars() {
+                assert!(gated.apply(InputEvent::typed(ch), screen));
+            }
+        };
+
+    // 1. Surface Pro 3 (2160×1440) selects 2× HiDPI DisplayScale and renders NATIVELY into the
+    //    full physical upper viewport (2160×893) above the permanently docked VirtualKeyboard.
+    let display_scale = DisplayScale::for_dimensions(SURFACE_W, SURFACE_H);
+    assert_eq!(display_scale.factor(), 2);
+    let dock = KeyboardDock::for_screen(SURFACE_W, SURFACE_H);
+    let viewport_rect = dock.viewport();
+    let panel_rect = dock.panel();
+    let native_screen = ScreenSize::new(viewport_rect.width(), viewport_rect.height());
+    assert_eq!(native_screen.width(), 2160);
+    assert_eq!(native_screen.height(), 893);
+
+    let mut disk = FakeRamDisk::<256>::new();
+    let dyn_disk: &mut dyn StoreBlockDevice = &mut disk;
+    let store = LogStore::<&mut dyn StoreBlockDevice, 256, 48, 48, 8>::format(dyn_disk, 6).unwrap();
+    let vault_cell = RefCell::new(EncryptedRealmVault::<_, _, 8, 8, 4, 8, 1024, 1536>::open(
+        store,
+        ChaCha20Poly1305::new(),
+        0x5350_3010,
+    ));
+    let owner_name = AccountName::parse("Owner").unwrap();
+    let (accounts, authority, owner_session) = AccountVault::new(&mut *vault_cell.borrow_mut())
+        .provision(0x5350_3010, owner_name, b"surface-secret")
+        .unwrap();
+    let dyn_store: &RefCell<dyn ObjectStore + '_> = &vault_cell;
+    let dyn_vault: &RefCell<dyn PersistentRealmVault + '_> = &vault_cell;
+
+    let mut pixels = vec![0u32; (SURFACE_W as usize) * (SURFACE_H as usize)];
+    {
+        let mut storage = DesktopStorageSlots::new();
+        let mut host_slot = DesktopHostSlot::new();
+        let mounted = MountedDesktop::mount(dyn_store, &mut storage, &mut host_slot).unwrap();
+        let mut gated = GatedDesktop::unlocked_owner_welcome(
+            mounted,
+            FakeMachinePower::new(),
+            authority,
+            accounts,
+            dyn_vault,
+            owner_session,
+            WelcomeNote::new("Surface Pro 3", "HiDPI", "Ready"),
+        );
+        gated.set_display_scale(display_scale);
+        assert_eq!(gated.active_visual().ui_scale().factor(), 2);
+
+        // 2. Render natively at 2160×893 (UiScale = 2) + docked VirtualKeyboard below.
+        let mut fb = SliceFramebuffer::new(&mut pixels, SURFACE_W, SURFACE_H).unwrap();
+        let std_report = {
+            let mut viewport = ViewportFramebuffer::new(&mut fb, viewport_rect);
+            gated.render_into(
+                &mut viewport,
+                StatusTelemetry::without_date("14:32", true, 95),
+            )
+        };
+        let kbd = VirtualKeyboard::new(VirtualKeyboardLayout::UsQwerty);
+        kbd.draw_into(&mut fb, panel_rect, gated.active_visual().resolved_theme());
+        assert!(std_report.is_some());
+
+        // Verify smooth anti-aliased HiDPI typography produces blended intermediate colors inside
+        // the native 2× status pill (not only 2 flat binary pixel values).
+        let std_metrics = DesktopLayoutMetrics::compute_with_ui_scale(
+            native_screen.width(),
+            native_screen.height(),
+            gated.active_desktop().unwrap().workspace(),
+            gated.active_visual().ui_scale(),
+        );
+        let std_pill = std_metrics.pill().expect("status pill");
+        let mut unique_luma = [0u16; 16];
+        let mut unique_count = 0usize;
+        for py in std_pill.bounds().y()..std_pill.bounds().bottom() {
+            for px in std_pill.bounds().x()..std_pill.bounds().right() {
+                let c = fb.get_pixel(px, py);
+                let luma = u16::from(c.red()) + u16::from(c.green()) + u16::from(c.blue());
+                if !unique_luma[..unique_count].contains(&luma) && unique_count < unique_luma.len()
+                {
+                    unique_luma[unique_count] = luma;
+                    unique_count += 1;
+                }
+            }
+        }
+        assert!(
+            unique_count >= 5,
+            "native HiDPI SmoothFont + SDF pill icons should produce anti-aliased luminance ramp, got {unique_count}"
+        );
+
+        // 3. Direct physical touch tap on the 2×-density Settings gear opens System Settings.
+        let settings_btn = std_pill.settings_button().expect("settings button");
+        assert!(gated.apply(
+            InputEvent::click(
+                settings_btn.x() + settings_btn.width() / 2,
+                settings_btn.y() + settings_btn.height() / 2,
+            ),
+            native_screen
+        ));
+        let ws = gated.active_desktop().unwrap().workspace();
+        let focused_kind = ws
+            .focused_id()
+            .and_then(|id| ws.task(id))
+            .expect("focused task")
+            .kind();
+        assert_eq!(focused_kind, TaskKind::Settings);
+
+        // 4. Cycling Theme (Enter on Settings Row 0 -> Dark), Text Size (Ctrl+= -> Large,
+        //    UiScale=3), and Language (DE) scales ALL desktop chrome while keeping top bar
+        //    side-by-side on native 2160×893, AND persists to both encrypted USER_SETTINGS_ROOT
+        //    and lockscreen DEVICE_PREFS_ROOT!
+        let ctrl_plus = KeyStroke::new(KeyCode::Char(KeyCap::uniform('=')), Modifiers::CTRL, None);
+        assert!(gated.apply(InputEvent::plain(KeyCode::Enter), native_screen));
+        assert!(gated.apply(InputEvent::Key(ctrl_plus), native_screen));
+        // Tap top-left Language trigger directly to switch to DE.
+        let lg_metrics = DesktopLayoutMetrics::compute_with_ui_scale(
+            native_screen.width(),
+            native_screen.height(),
+            gated.active_desktop().unwrap().workspace(),
+            gated.active_visual().ui_scale(),
+        );
+        let lg_top = lg_metrics.top_bar().expect("top bar");
+        assert!(
+            !lg_top.is_stacked(),
+            "Large text scale (UiScale=3) on Surface Pro 3 native 2160×893 must stay side-by-side"
+        );
+        assert!(lg_top.pill().unwrap().bounds().height() > std_pill.bounds().height());
+        assert!(
+            lg_metrics.overlays().command_bar().unwrap().height()
+                > std_metrics.overlays().command_bar().unwrap().height()
+        );
+        let lang_btn = lg_top
+            .pill()
+            .unwrap()
+            .language_button()
+            .expect("language button");
+        assert!(gated.apply(
+            InputEvent::click(
+                lang_btn.x() + lang_btn.width() / 2,
+                lang_btn.y() + lang_btn.height() / 2,
+            ),
+            native_screen
+        ));
+        assert_eq!(gated.active_visual().theme(), ThemeMode::Dark);
+        assert_eq!(gated.active_visual().text_scale(), TextScale::Large);
+        assert_eq!(gated.active_visual().ui_scale().factor(), 3);
+        assert_eq!(gated.active_language(), LanguageTag::DE);
+
+        // 5. Physical touch tap on the scaled Search Bar opens Intent Search.
+        let lg_search = lg_top.search_bar();
+        assert!(gated.apply(
+            InputEvent::click(
+                lg_search.x() + lg_search.width() / 2,
+                lg_search.y() + lg_search.height() / 2,
+            ),
+            native_screen
+        ));
+        assert_eq!(
+            gated.active_desktop().unwrap().search_visibility(),
+            SearchVisibility::Open
+        );
+        assert!(gated.apply(InputEvent::plain(KeyCode::Escape), native_screen));
+
+        // 6. Create a second user "Alice" via Operator Console so we can verify per-realm isolation.
+        assert!(gated.apply(InputEvent::alt('o'), native_screen));
+        type_text(&mut gated, native_screen, "surface-secret");
+        assert!(gated.apply(InputEvent::plain(KeyCode::Enter), native_screen));
+        assert!(gated.apply(InputEvent::typed('n'), native_screen));
+        type_text(&mut gated, native_screen, "Alice");
+        assert!(gated.apply(InputEvent::plain(KeyCode::Tab), native_screen));
+        type_text(&mut gated, native_screen, "alice-secret");
+        assert!(gated.apply(InputEvent::plain(KeyCode::Enter), native_screen));
+        assert_eq!(gated.accounts().len(), 2);
+
+        // Log out -> RealmGate lockscreen retains Owner's Dark + Large + 2× DisplayScale!
+        assert!(gated.apply(InputEvent::alt('p'), native_screen));
+        assert!(gated.apply(InputEvent::plain(KeyCode::Enter), native_screen));
+        assert!(gated.is_locked());
+        assert_eq!(gated.active_visual().theme(), ThemeMode::Dark);
+        assert_eq!(gated.active_visual().text_scale(), TextScale::Large);
+        assert_eq!(gated.active_visual().display_scale(), display_scale);
+    }
+
+    // 7. Simulated cold reboot: mount a fresh GatedDesktop::locked from the SAME EncryptedRealmVault!
+    let reloaded_accounts = AccountVault::new(&mut *vault_cell.borrow_mut())
+        .load()
+        .unwrap()
+        .expect("persisted accounts");
+    let reloaded_auth =
+        DesktopAuthority::from_operator_console(reloaded_accounts.into_operator_console().unwrap());
+    let mut storage2 = DesktopStorageSlots::new();
+    let mut host_slot2 = DesktopHostSlot::new();
+    let mounted2 = MountedDesktop::mount(dyn_store, &mut storage2, &mut host_slot2).unwrap();
+    let mut rebooted = GatedDesktop::locked(
+        mounted2,
+        FakeMachinePower::new(),
+        reloaded_auth,
+        reloaded_accounts,
+        dyn_vault,
+    );
+    rebooted.set_display_scale(display_scale);
+
+    // Lockscreen immediately restored Dark + Large from DEVICE_PREFS_ROOT + 2× hardware DisplayScale!
+    assert!(rebooted.is_locked());
+    assert_eq!(rebooted.active_visual().theme(), ThemeMode::Dark);
+    assert_eq!(rebooted.active_visual().text_scale(), TextScale::Large);
+    assert_eq!(rebooted.active_visual().ui_scale().factor(), 3);
+
+    // Log back in as Owner -> encrypted RealmSettingsStore restores Dark + Large + DE + 2×!
+    type_text(&mut rebooted, native_screen, "surface-secret");
+    assert!(rebooted.apply(InputEvent::plain(KeyCode::Enter), native_screen));
+    assert!(!rebooted.is_locked());
+    assert_eq!(rebooted.active_visual().theme(), ThemeMode::Dark);
+    assert_eq!(rebooted.active_visual().text_scale(), TextScale::Large);
+    assert_eq!(rebooted.active_visual().ui_scale().factor(), 3);
+    assert_eq!(rebooted.active_language(), LanguageTag::DE);
+
+    // Log out and log in as Alice -> strict per-user realm isolation (clean Light + Standard + EN)!
+    assert!(rebooted.apply(InputEvent::alt('p'), native_screen));
+    assert!(rebooted.apply(InputEvent::plain(KeyCode::Enter), native_screen));
+    assert!(rebooted.is_locked());
+    assert!(rebooted.apply(InputEvent::plain(KeyCode::ArrowDown), native_screen));
+    assert_eq!(rebooted.gate_user_label(), Some("Alice"));
+    type_text(&mut rebooted, native_screen, "alice-secret");
+    assert!(rebooted.apply(InputEvent::plain(KeyCode::Enter), native_screen));
+    assert!(!rebooted.is_locked());
+    assert_eq!(rebooted.active_visual().theme(), ThemeMode::Light);
+    assert_eq!(rebooted.active_visual().text_scale(), TextScale::Standard);
+    assert_eq!(rebooted.active_visual().display_scale(), display_scale);
+    assert_eq!(rebooted.active_visual().ui_scale().factor(), 2);
+    assert_eq!(rebooted.active_language(), LanguageTag::EN);
+}

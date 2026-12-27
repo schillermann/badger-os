@@ -45,7 +45,7 @@ pub use app::{
 pub use font::{
     BitmapFont, BitmapGlyph, DiagonalGradient, FakeFont, FallbackGlyph, FilledDisc, Font, GlyphMap,
     Latin1GlyphMap, LatinExtrasGlyphs, LowercaseAsciiGlyphs, ProgressDots, PunctuationGlyphs,
-    RoundedBox, RoundedOutline, ScaledFont, SystemFont, TextRun, UppercaseAsciiGlyphs,
+    RoundedBox, RoundedOutline, ScaledFont, SmoothFont, SystemFont, TextRun, UppercaseAsciiGlyphs,
 };
 pub use keyboard::{
     KeyboardDock, VirtualKeyInput, VirtualKeyOutcome, VirtualKeyQuery, VirtualKeyboard,
@@ -75,31 +75,32 @@ pub use scene::{
     InstallerMode, InstallerPhase, InstallerPillAction, InstallerPillGeometry, InstallerPillLayout,
     InstallerPowerAction, InstallerPowerModalControls, InstallerProgress, InstallerScene,
     InstallerStatusBar, InstallerStatusPillControls, InstallerStep, InstallerStrings,
-    InstallerTarget, InstallerVersion, InstallerView, IntentOverlay, KeyCap, KeyCode, KeyHint,
-    KeyStroke, LanguageFocus, LanguageOptionCopy, LanguageStepCopy, LeftFlushedSearchTopBar,
-    LeftFlushedStatusTopBar, Modifiers, NavDirection, NavFocus, NavFocusHints, OutcomeActions,
-    OutcomeFocus, OverlayGeometry, PillGeometry, PointerControls, PowerAction, PowerModalControls,
-    PowerModalCopy, PowerModalGeometry, PowerModalHints, PowerModalPointerControls,
-    PowerModalState, PreFlightErrorFocus, RailPeek, RailView, RealmGateCommand, RealmGateScene,
-    RealmGateStatus, RegionStrip, RegionTab, ResizeControls, ResponsiveTopBar, ReviewFieldLabels,
-    ReviewFocus, ReviewPresentation, SearchControls, SearchOpenHints, SearchVisibility,
-    SetupChrome, SetupCommand, SetupFields, SetupFocus, SetupGeometry, SetupInputControls,
-    SetupStatus, ShortcutPopupControls, ShortcutPopupHints, ShortcutPopupState, ShortcutSheet,
-    SizedStageLayout, SlotStageLayout, SplitFocusControls, StackedTopBar, StageCardLayout,
-    StageGeometry, StatusPillAction, StatusPillControls, StatusTelemetry, StepBadgeState,
-    TaskRailControls, TopBarGeometry, TopBarLayout, UiFrame, VerticalDirection, VerticalStep,
-    DEFAULT_RAIL_PEEK_MS, INSTALLER_DETAIL_MAX_BYTES, MAX_HEADER_SLOTS, RESIZE_GRIP_SIZE,
+    InstallerTarget, InstallerVersion, InstallerView, IntentOverlay, IntentPointerControls,
+    IntentPointerMode, KeyCap, KeyCode, KeyHint, KeyStroke, LanguageFocus, LanguageOptionCopy,
+    LanguageStepCopy, LeftFlushedSearchTopBar, LeftFlushedStatusTopBar, Modifiers, NavDirection,
+    NavFocus, NavFocusHints, OutcomeActions, OutcomeFocus, OverlayGeometry, PillGeometry,
+    PointerControls, PowerAction, PowerModalControls, PowerModalCopy, PowerModalGeometry,
+    PowerModalHints, PowerModalPointerControls, PowerModalState, PreFlightErrorFocus, RailPeek,
+    RailPointerControls, RailView, RealmGateCommand, RealmGateScene, RealmGateStatus, RegionStrip,
+    RegionTab, ResizeControls, ResponsiveTopBar, ReviewFieldLabels, ReviewFocus,
+    ReviewPresentation, SearchControls, SearchOpenHints, SearchVisibility, SetupChrome,
+    SetupCommand, SetupFields, SetupFocus, SetupGeometry, SetupInputControls, SetupStatus,
+    ShortcutPopupControls, ShortcutPopupHints, ShortcutPopupState, ShortcutSheet, SizedStageLayout,
+    SlotStageLayout, SplitFocusControls, StackedTopBar, StageCardLayout, StageGeometry,
+    StatusPillAction, StatusPillControls, StatusTelemetry, StepBadgeState, TaskRailControls,
+    TopBarGeometry, TopBarLayout, UiFrame, VerticalDirection, VerticalStep, DEFAULT_RAIL_PEEK_MS,
+    INSTALLER_DETAIL_MAX_BYTES, MAX_HEADER_SLOTS, RESIZE_GRIP_SIZE,
 };
 pub use shape::{
     AntiAliased, Capsule, Difference, Disc, Intersection, Ring, Rotated45, RoundedRectShape, Shape,
     Stroke, Union, UpwardFan, SHAPE_UNIT,
 };
 pub use surface::{
-    ClippedFramebuffer, Color, CountedFramebuffer, DirtyTrackedFramebuffer, Drawable,
-    FakeFramebuffer, Framebuffer, PixelChecksum, Rect, SliceFramebuffer, SurfaceFault,
-    ViewportFramebuffer,
+    ClippedFramebuffer, Color, CountedFramebuffer, DirtyTrackedFramebuffer, DisplayScale, Drawable,
+    FakeFramebuffer, Framebuffer, PixelChecksum, Rect, ScaledFramebuffer, SliceFramebuffer,
+    SurfaceFault, ViewportFramebuffer,
 };
-pub use theme::{DesktopTheme, TextScale, ThemeMode, VisualPreferences};
+pub use theme::{DesktopTheme, TextScale, ThemeMode, UiScale, VisualPreferences};
 pub use ui::{
     AuditedUiTree, BoundedUiTree, CapabilityGatedUiTree, FakeMediaSurface, FakeUiTreeSource,
     FrozenUiPage, FrozenUiTree, HeadedUiTree, MediaSurfaceSource, ResponsiveSplitLayout, RingUiLog,

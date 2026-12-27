@@ -227,6 +227,7 @@ impl<E: BarElement> BarElement for ActiveChip<E> {
         let bar = cursor.bar();
         let w = self.origin.width();
         let x = cursor.x();
+        let underline_h = self.theme.ui_scale().factor().saturating_add(1).min(4);
         fb.fill_rect(
             Rect::new(
                 x,
@@ -239,9 +240,10 @@ impl<E: BarElement> BarElement for ActiveChip<E> {
         fb.fill_rect(
             Rect::new(
                 x,
-                bar.y().saturating_add(bar.height().saturating_sub(2)),
+                bar.y()
+                    .saturating_add(bar.height().saturating_sub(underline_h)),
                 w,
-                2,
+                underline_h,
             ),
             self.theme.accent,
         );
@@ -254,11 +256,12 @@ impl<E: BarElement> BarElement for ActiveChip<E> {
 #[derive(Clone, Copy)]
 struct HairlineDivider {
     color: Color,
+    height: u32,
 }
 
 impl HairlineDivider {
-    const fn new(color: Color) -> Self {
-        Self { color }
+    const fn with_height(color: Color, height: u32) -> Self {
+        Self { color, height }
     }
 }
 
@@ -269,10 +272,9 @@ impl BarElement for HairlineDivider {
 
     fn paint<F: Framebuffer>(&self, fb: &mut F, cursor: BarCursor) {
         let bar = cursor.bar();
-        let top = bar
-            .y()
-            .saturating_add(bar.height().saturating_sub(DIVIDER_HEIGHT) / 2);
-        fb.fill_rect(Rect::new(cursor.x(), top, 1, DIVIDER_HEIGHT), self.color);
+        let h = self.height.min(bar.height().saturating_sub(4));
+        let top = bar.y().saturating_add(bar.height().saturating_sub(h) / 2);
+        fb.fill_rect(Rect::new(cursor.x(), top, 1, h), self.color);
     }
 }
 
@@ -343,6 +345,7 @@ impl<L: RenderLayer> RenderLayer for CommandBarLayer<L> {
         let content = power_hints.content();
 
         let font = theme.chrome_font();
+        let divider_h = font.line_height().saturating_add(5).max(DIVIDER_HEIGHT);
         let mut cursor = BarCursor::new(bar.x().saturating_add(BAR_PAD_X), bar);
         if let RegionStrip::Visible(active_tab) = content.regions() {
             for tab in RegionTab::ALL {
@@ -375,7 +378,7 @@ impl<L: RenderLayer> RenderLayer for CommandBarLayer<L> {
                     .shifted(DIVIDER_MARGIN.saturating_sub(CHIP_GAP))
                     .place(
                         &mut clipped,
-                        HairlineDivider::new(theme.text_muted),
+                        HairlineDivider::with_height(theme.text_muted, divider_h),
                         DIVIDER_MARGIN,
                     );
             }
