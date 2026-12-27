@@ -10,65 +10,46 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 
 use badger_dma::PAGE_SIZE;
 use badger_x86_64::{
-    AcpiBoardTopology, BoundedMmio, BusFault, EcamConfigSpace, HpetClock, HpetNanoClock, NanoClock,
-    PciDeviceDescriptor, PciEcamScanner, UefiBoot, UefiMemoryKind, HPET_MMIO_SPAN,
+    AcpiBoardTopology, AddressPreference, BoundedMmio, BusFault, EcamConfigSpace, HpetClock,
+    HpetNanoClock, NanoClock, PciDeviceDescriptor, PciEcamScanner, PhysicalFrameLedger,
+    PhysicalSpan, UefiBoot, HPET_MMIO_SPAN,
 };
 
 use crate::HardwareMmioBus;
 
-/// Minimum physical base for DMA frame allocations (`1 MiB`).
-const MIN_DMA_PHYS_BASE: u64 = 0x0010_0000;
-/// Preferred physical base for DMA frames (`16 MiB`, well clear of legacy BIOS regions).
-const PREFERRED_DMA_PHYS_BASE: u64 = 0x0100_0000;
-/// Exclusive 32-bit DMA physical ceiling (`4 GiB`) preferred for universal 32/64-bit controllers.
-const DMA_32BIT_CEILING: u64 = 1u64 << 32;
-/// Maximum independent DMA regions tracked during single-core bare-metal boot bring-up.
-const MAX_DMA_RESERVATIONS: usize = 8;
+/// Maximum independent physical frame reservations tracked during single-core bare-metal boot
+/// bring-up (AHCI, xHCI, and dynamic double-buffered framebuffer shadow planes).
+const MAX_DMA_RESERVATIONS: usize = 16;
 
-/// Half-open physical address interval `[start, end)` reserved for a bare-metal DMA controller.
-#[derive(Clone, Copy)]
-struct PhysicalSpan {
-    start: u64,
-    end: u64,
+/// Minimal RAII spinlock guard releasing its atomic lock bit unconditionally on [`Drop`].
+struct SpinLockGuard<'a, T> {
+    lock: &'a SpinLock<T>,
 }
 
-impl PhysicalSpan {
-    const EMPTY: Self = Self { start: 0, end: 0 };
-
-    const fn new(start: u64, end: u64) -> Self {
-        Self { start, end }
-    }
-
-    const fn overlaps(self, start: u64, end: u64) -> bool {
-        self.start < end && start < self.end
+impl<T> Drop for SpinLockGuard<'_, T> {
+    fn drop(&mut self) {
+        self.lock.locked.store(false, Ordering::Release);
     }
 }
 
-/// Exclusive single-core physical DMA reservation table preventing overlap between AHCI & xHCI.
-struct DmaReservationLedger {
+/// Minimal bare-metal spinlock wrapping a single cohesive state value `T`.
+struct SpinLock<T> {
     locked: AtomicBool,
-    count: UnsafeCell<usize>,
-    spans: UnsafeCell<[PhysicalSpan; MAX_DMA_RESERVATIONS]>,
+    value: UnsafeCell<T>,
 }
 
-// SAFETY: Accesses to `count` and `spans` are serialized by `locked` spinlock; bare-metal boot
-// brings up AHCI and xHCI strictly sequentially on CPU 0.
-unsafe impl Sync for DmaReservationLedger {}
+// SAFETY: `SpinLock` serializes all mutable access to `T` via atomic acquire/release handoff.
+unsafe impl<T: Send> Sync for SpinLock<T> {}
 
-impl DmaReservationLedger {
-    const fn new() -> Self {
+impl<T> SpinLock<T> {
+    const fn new(value: T) -> Self {
         Self {
             locked: AtomicBool::new(false),
-            count: UnsafeCell::new(0),
-            spans: UnsafeCell::new([PhysicalSpan::EMPTY; MAX_DMA_RESERVATIONS]),
+            value: UnsafeCell::new(value),
         }
     }
 
-    fn claim(&self, boot_info: &UefiBoot, frame_count: u64) -> Option<u64> {
-        let span_bytes = frame_count.checked_mul(PAGE_SIZE as u64)?;
-        if span_bytes == 0 {
-            return None;
-        }
+    fn with_lock<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
         while self
             .locked
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -76,115 +57,65 @@ impl DmaReservationLedger {
         {
             spin_loop();
         }
-        // SAFETY: Spinlock `self.locked` guarantees exclusive mutable access to `count` and `spans`.
-        let result = unsafe {
-            let count = &mut *self.count.get();
-            let spans = &mut *self.spans.get();
-            if *count >= MAX_DMA_RESERVATIONS {
-                None
-            } else if let Some(base) =
-                Self::find_unclaimed_base(boot_info, span_bytes, &spans[..*count])
-            {
-                spans[*count] = PhysicalSpan::new(base, base + span_bytes);
-                *count += 1;
-                Some(base)
-            } else {
-                None
-            }
-        };
-        self.locked.store(false, Ordering::Release);
-        result
-    }
-
-    fn find_unclaimed_base(
-        boot_info: &UefiBoot,
-        span_bytes: u64,
-        claimed: &[PhysicalSpan],
-    ) -> Option<u64> {
-        let mut low_32bit_fallback: Option<u64> = None;
-        let mut high_64bit_fallback: Option<u64> = None;
-
-        for idx in 0..boot_info.region_count() {
-            let Some(region) = boot_info.region(idx) else {
-                continue;
-            };
-            if region.kind() != UefiMemoryKind::ConventionalRam {
-                continue;
-            }
-            let base = region.base().raw();
-            let Some(byte_len) = region.page_count().checked_mul(PAGE_SIZE as u64) else {
-                continue;
-            };
-            let Some(end) = base.checked_add(byte_len) else {
-                continue;
-            };
-
-            if let Some(pref) = Self::fit_in_window(
-                base.max(PREFERRED_DMA_PHYS_BASE),
-                end.min(DMA_32BIT_CEILING),
-                span_bytes,
-                claimed,
-            ) {
-                return Some(pref);
-            }
-            if low_32bit_fallback.is_none() {
-                low_32bit_fallback = Self::fit_in_window(
-                    base.max(MIN_DMA_PHYS_BASE),
-                    end.min(DMA_32BIT_CEILING),
-                    span_bytes,
-                    claimed,
-                );
-            }
-            if high_64bit_fallback.is_none() {
-                high_64bit_fallback = Self::fit_in_window(
-                    base.max(PREFERRED_DMA_PHYS_BASE),
-                    end,
-                    span_bytes,
-                    claimed,
-                );
-            }
-        }
-        low_32bit_fallback.or(high_64bit_fallback)
-    }
-
-    /// Finds the lowest 4-KiB-aligned `candidate` in `[window_start, window_end)` of length
-    /// `span_bytes` that does not overlap any existing span in `claimed`.
-    fn fit_in_window(
-        window_start: u64,
-        window_end: u64,
-        span_bytes: u64,
-        claimed: &[PhysicalSpan],
-    ) -> Option<u64> {
-        let page = PAGE_SIZE as u64;
-        let mut cursor = window_start.checked_add(page - 1)? & !(page - 1);
-        loop {
-            let end = cursor.checked_add(span_bytes)?;
-            if end > window_end {
-                return None;
-            }
-            let mut next_after_conflict: Option<u64> = None;
-            for existing in claimed {
-                if existing.overlaps(cursor, end) {
-                    let aligned_end = existing.end.checked_add(page - 1)? & !(page - 1);
-                    next_after_conflict = Some(match next_after_conflict {
-                        Some(prev) => prev.max(aligned_end),
-                        None => aligned_end,
-                    });
-                }
-            }
-            match next_after_conflict {
-                None => return Some(cursor),
-                Some(bumped) => cursor = bumped,
-            }
-        }
+        let _guard = SpinLockGuard { lock: self };
+        // SAFETY: Holding `_guard` grants exclusive mutable access until `_guard` drops.
+        let inner = unsafe { &mut *self.value.get() };
+        f(inner)
     }
 }
 
-static DMA_LEDGER: DmaReservationLedger = DmaReservationLedger::new();
+static DMA_LEDGER: SpinLock<PhysicalFrameLedger<MAX_DMA_RESERVATIONS>> =
+    SpinLock::new(PhysicalFrameLedger::new());
 
-/// Claims `frame_count` contiguous, non-overlapping 4 KiB physical RAM frames from `boot_info`.
+/// Claims `frame_count` contiguous, non-overlapping 4 KiB physical RAM frames from `boot_info`
+/// preferring `< 4 GiB` addresses for universal 32/64-bit bus-master DMA engines.
 pub(crate) fn claim_dma_frames(boot_info: &UefiBoot, frame_count: u64) -> Option<u64> {
-    DMA_LEDGER.claim(boot_info, frame_count)
+    DMA_LEDGER
+        .with_lock(|ledger| ledger.claim(boot_info, frame_count, AddressPreference::Dma32Preferred))
+        .map(PhysicalSpan::base)
+}
+
+/// Atomically claims and zero-initializes a pair of resolution-sized offscreen framebuffer planes
+/// (`back` and `presented`) from `ConventionalRam` (preferring `>= 4 GiB` RAM when present so
+/// `< 4 GiB` DMA RAM stays available for AHCI/xHCI), eliminating any static `.bss` resolution cap.
+#[cfg(feature = "profile-desktop")]
+pub(crate) fn claim_shadow_planes(
+    boot_info: &UefiBoot,
+    phys_offset: u64,
+    width: u32,
+    height: u32,
+) -> Option<(&'static mut [u32], &'static mut [u32])> {
+    let pixel_count = (width as usize).checked_mul(height as usize)?;
+    if pixel_count == 0 {
+        return None;
+    }
+    let byte_len = pixel_count.checked_mul(core::mem::size_of::<u32>())?;
+    if byte_len > isize::MAX as usize {
+        return None;
+    }
+    let frame_count = (byte_len as u64).div_ceil(PAGE_SIZE as u64);
+    let [back_span, presented_span] = DMA_LEDGER.with_lock(|ledger| {
+        ledger.claim_many::<2, 16>(boot_info, frame_count, AddressPreference::HighRamPreferred)
+    })?;
+    let mapper = HhdmFrames::new(phys_offset);
+    // SAFETY: `claim_many` reserved two disjoint, 4-KiB-aligned `ConventionalRam` spans of at
+    // least `pixel_count * 4` bytes each, mapped writable via `phys_offset` for the kernel lifetime.
+    let mapped = unsafe {
+        match (
+            mapper.map_zeroed_u32_slice(back_span.base(), pixel_count),
+            mapper.map_zeroed_u32_slice(presented_span.base(), pixel_count),
+        ) {
+            (Some(back), Some(presented)) => Some((back, presented)),
+            _ => None,
+        }
+    };
+    if mapped.is_none() {
+        DMA_LEDGER.with_lock(|ledger| {
+            ledger.release(back_span);
+            ledger.release(presented_span);
+        });
+    }
+    mapped
 }
 
 /// Scans Bus 0 of ACPI `MCFG` PCIe ECAM using `find`, enables Memory Space + Bus Master DMA
@@ -235,6 +166,31 @@ impl HhdmFrames {
         let bytes = unsafe { &mut *ptr };
         bytes.fill(0);
         Some(bytes)
+    }
+
+    /// # Safety
+    /// Caller guarantees `phys_addr` is a dedicated, 4-KiB-aligned usable physical span of at
+    /// least `len * core::mem::size_of::<u32>()` bytes mapped writable at `phys_addr + phys_offset`
+    /// with exclusive lifetime `'a`.
+    #[cfg(feature = "profile-desktop")]
+    pub(crate) unsafe fn map_zeroed_u32_slice<'a>(
+        self,
+        phys_addr: u64,
+        len: usize,
+    ) -> Option<&'a mut [u32]> {
+        let byte_len = len.checked_mul(core::mem::size_of::<u32>())?;
+        if byte_len > isize::MAX as usize {
+            return None;
+        }
+        let virt = phys_addr.checked_add(self.phys_offset)?;
+        let _virt_end = virt.checked_add(byte_len as u64)?;
+        let addr = usize::try_from(virt).ok()?;
+        if addr == 0 || !addr.is_multiple_of(core::mem::align_of::<u32>()) {
+            return None;
+        }
+        let slice = unsafe { core::slice::from_raw_parts_mut(addr as *mut u32, len) };
+        slice.fill(0);
+        Some(slice)
     }
 }
 

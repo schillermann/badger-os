@@ -34,7 +34,7 @@ use crate::ahci_hw::{AhciProbeFault, ProbedSataDisk, SataAhciProbe};
 #[cfg(feature = "profile-desktop")]
 use crate::clock::LiveRtcClock;
 #[cfg(feature = "profile-desktop")]
-use crate::display::{ConsoleInputEvent, FrameDemand, HardwareConsole, HardwareConsoleHost};
+use crate::display::{FrameDemand, HardwareConsole, HardwareConsoleHost};
 use crate::power::{AcpiPowerMachine, IrqIdleSleep};
 #[cfg(feature = "profile-desktop")]
 use crate::trap;
@@ -54,7 +54,10 @@ struct LimineModuleSlice {
 }
 
 impl LimineModuleSlice {
-    const fn new(module: RawLimineModule) -> Self {
+    /// # Safety
+    /// Caller guarantees `module` came directly from Limine's bootloader module response and
+    /// points to readable, permanently mapped memory for `module.size()` bytes.
+    const unsafe fn new(module: RawLimineModule) -> Self {
         Self { module }
     }
 
@@ -62,10 +65,14 @@ impl LimineModuleSlice {
         if !self.module.is_valid() || self.module.size() > MAX_UPDATE_MODULE_BYTES {
             return None;
         }
-        let ptr = usize::try_from(self.module.address()).ok()? as *const u8;
+        let _end = self.module.address().checked_add(self.module.size())?;
         let len = usize::try_from(self.module.size()).ok()?;
-        // SAFETY: Limine maps the boot module readable for its exact `size` at `address`
-        // in kernel-accessible memory for the entire lifetime of the boot session.
+        if len > isize::MAX as usize {
+            return None;
+        }
+        let ptr = usize::try_from(self.module.address()).ok()? as *const u8;
+        // SAFETY: `LimineModuleSlice::new` verified that Limine mapped the boot module readable
+        // for `len` bytes without wrap-around for the lifetime of the boot session.
         Some(unsafe { core::slice::from_raw_parts(ptr, len) })
     }
 }
@@ -643,7 +650,7 @@ impl UpdateProgress for GraphicalUpdateProgress<'_, '_> {
         if should_draw && self.wizard.update_progress(next) {
             self.last_drawn = Some(next);
             let _ = self.board.sync_clock(self.wizard, trap::timer_ticks());
-            present_installer_frame(self.console, self.wizard, FrameDemand::FullFrame);
+            present_installer_frame(self.console, self.wizard, FrameDemand::ViewportOnly);
         }
     }
 }
@@ -715,6 +722,40 @@ impl InstallerBoard {
     }
 }
 
+/// Cohesive bidirectional serial channel bundling output logging and operator control polling
+/// (eliminating anonymous tuple plumbing in [`GraphicalInstallerRunner`], `R14`).
+#[cfg(feature = "profile-desktop")]
+struct SerialChannel<'t, P> {
+    console: &'t mut dyn Console,
+    control: SerialControlPort<P>,
+}
+
+#[cfg(feature = "profile-desktop")]
+impl<'t, P> SerialChannel<'t, P> {
+    const fn new(console: &'t mut dyn Console, control: SerialControlPort<P>) -> Self {
+        Self { console, control }
+    }
+
+    fn println(&mut self, line: &str) {
+        Scribe::new(&mut *self.console).println(line);
+    }
+
+    fn inscribe_line(&mut self, args: core::fmt::Arguments<'_>) {
+        Scribe::new(&mut *self.console).inscribe_line(args);
+    }
+
+    fn console_mut(&mut self) -> &mut dyn Console {
+        &mut *self.console
+    }
+}
+
+#[cfg(feature = "profile-desktop")]
+impl<P: PortBus> SerialChannel<'_, P> {
+    fn poll_power(&mut self) -> Option<PowerTransition> {
+        self.control.poll_power()
+    }
+}
+
 /// Interactive graphical Badger OS Installer runner over [`HardwareConsole`] (5 cohesive fields,
 /// code-free primary constructor).
 #[cfg(feature = "profile-desktop")]
@@ -722,7 +763,7 @@ struct GraphicalInstallerRunner<'t, 'a, 's, P> {
     console: HardwareConsole<'s>,
     wizard: InstallerWizard,
     session: InstallSession<'t, 'a>,
-    serial_io: (&'t mut dyn Console, SerialControlPort<P>),
+    serial: SerialChannel<'t, P>,
     board: InstallerBoard,
 }
 
@@ -733,14 +774,14 @@ impl<'t, 'a, 's, P> GraphicalInstallerRunner<'t, 'a, 's, P> {
         console: HardwareConsole<'s>,
         wizard: InstallerWizard,
         session: InstallSession<'t, 'a>,
-        serial_io: (&'t mut dyn Console, SerialControlPort<P>),
+        serial: SerialChannel<'t, P>,
         board: InstallerBoard,
     ) -> Self {
         Self {
             console,
             wizard,
             session,
-            serial_io,
+            serial,
             board,
         }
     }
@@ -767,7 +808,7 @@ impl<'t, 'a, 's, P> GraphicalInstallerRunner<'t, 'a, 's, P> {
             console,
             InstallerWizard::new(probe, VisualPreferences::standard()),
             session,
-            (serial, control),
+            SerialChannel::new(serial, control),
             InstallerBoard::new(power, LiveRtcClock::cmos(trap::timer_ticks())),
         )
     }
@@ -777,42 +818,33 @@ impl<'t, 'a, 's, P> GraphicalInstallerRunner<'t, 'a, 's, P> {
 impl<P: PortBus> GraphicalInstallerRunner<'_, '_, '_, P> {
     fn run(mut self) -> ! {
         self.board.seed_clock(&mut self.wizard);
+        self.console.sync_layout(self.wizard.keyboard_layout());
         present_installer_frame(&mut self.console, &self.wizard, FrameDemand::FullFrame);
         loop {
             let mut demand = FrameDemand::Idle;
-            while let Some(ev) = self.console.next_event() {
-                match ev {
-                    ConsoleInputEvent::PointerMoved { .. } => {
-                        demand = demand.merge(FrameDemand::CursorOnly);
+            while let Some(input) = self.console.next_event() {
+                self.board.handle_emergency_shortcut(input);
+                let screen = self.console.screen();
+                match self.wizard.apply(input, screen) {
+                    InstallerOutcome::Unchanged => {}
+                    InstallerOutcome::Changed => {
+                        self.console.sync_layout(self.wizard.keyboard_layout());
+                        demand = demand.merge(FrameDemand::ViewportOnly);
                     }
-                    ConsoleInputEvent::Input(input) => {
-                        self.board.handle_emergency_shortcut(input);
-                        let screen = self.console.screen();
-                        match self.wizard.apply(input, screen) {
-                            InstallerOutcome::Unchanged => {}
-                            InstallerOutcome::Changed => {
-                                self.console.sync_layout(self.wizard.keyboard_layout());
-                                demand = demand.merge(FrameDemand::FullFrame);
-                            }
-                            InstallerOutcome::StartInstall => {
-                                self.execute_install();
-                                demand = FrameDemand::FullFrame;
-                            }
-                            InstallerOutcome::Power(transition) => {
-                                self.board.execute_power(transition);
-                            }
-                        }
-                        if self.console.cursor_moved() {
-                            demand = demand.merge(FrameDemand::CursorOnly);
-                        }
+                    InstallerOutcome::StartInstall => {
+                        self.execute_install();
+                        demand = demand.merge(FrameDemand::ViewportOnly);
+                    }
+                    InstallerOutcome::Power(transition) => {
+                        self.board.execute_power(transition);
                     }
                 }
             }
             if self.board.sync_clock(&mut self.wizard, trap::timer_ticks()) {
-                demand = demand.merge(FrameDemand::FullFrame);
+                demand = demand.merge(FrameDemand::ViewportOnly);
             }
             if self.wizard.accepts_power_requests() {
-                if let Some(transition) = self.serial_io.1.poll_power() {
+                if let Some(transition) = self.serial.poll_power() {
                     self.board.execute_power(transition);
                 }
             }
@@ -821,18 +853,18 @@ impl<P: PortBus> GraphicalInstallerRunner<'_, '_, '_, P> {
     }
 
     fn execute_install(&mut self) {
-        present_installer_frame(&mut self.console, &self.wizard, FrameDemand::FullFrame);
+        present_installer_frame(&mut self.console, &self.wizard, FrameDemand::ViewportOnly);
         let Some(live) = self.session.take_ready() else {
             self.wizard
                 .report_failure(InstallerIssue::NoTargetDisk, InstallerMode::FreshInstall);
             return;
         };
         let mode = live.mode();
-        Scribe::new(&mut *self.serial_io.0)
+        self.serial
             .println("[INSTALL] User confirmed disk write; starting...");
         let result = {
             let mut progress = GraphicalUpdateProgress::new(
-                &mut *self.serial_io.0,
+                self.serial.console_mut(),
                 &mut self.console,
                 &mut self.wizard,
                 &mut self.board,
@@ -841,7 +873,7 @@ impl<P: PortBus> GraphicalInstallerRunner<'_, '_, '_, P> {
         };
         match result {
             Ok(outcome) => {
-                Scribe::new(&mut *self.serial_io.0).inscribe_line(format_args!(
+                self.serial.inscribe_line(format_args!(
                     "[OK] Success! Active boot slot: {} (SHA-256 verified)",
                     outcome.active_slot().label()
                 ));
@@ -850,10 +882,10 @@ impl<P: PortBus> GraphicalInstallerRunner<'_, '_, '_, P> {
             }
             Err(err) => {
                 let ahci_fault = live.disk.port().last_fault();
-                Scribe::new(&mut *self.serial_io.0)
+                self.serial
                     .inscribe_line(format_args!("[ERROR] Installation aborted: {err}"));
                 if let Some(ahci_err) = ahci_fault {
-                    Scribe::new(&mut *self.serial_io.0)
+                    self.serial
                         .inscribe_line(format_args!("[ERROR] AHCI detail: {ahci_err}"));
                 }
                 let issue = match err {
@@ -875,14 +907,12 @@ pub fn run_usb_disk_updater(
     raw_module: RawLimineModule,
     serial_console: &mut dyn Console,
 ) -> ! {
+    // SAFETY: `raw_module` comes straight from Limine's bootloader response and remains mapped
+    // readable for the entire lifetime of the boot session.
+    let module_slice = unsafe { LimineModuleSlice::new(raw_module) };
     #[allow(unused_mut)]
-    let mut probe = InstallTargetProbe::new(
-        boot_info,
-        phys_offset,
-        topology,
-        LimineModuleSlice::new(raw_module),
-    )
-    .probe(serial_console);
+    let mut probe = InstallTargetProbe::new(boot_info, phys_offset, topology, module_slice)
+        .probe(serial_console);
     let power = AcpiPowerMachine::new(topology.fadt());
 
     #[cfg(feature = "profile-desktop")]

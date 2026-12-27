@@ -11,6 +11,7 @@
 pub mod acpi;
 pub mod apic;
 pub mod context;
+pub mod frame_ledger;
 #[cfg(feature = "gop")]
 pub mod gop;
 pub mod gpt_updater;
@@ -48,6 +49,7 @@ pub use apic::{
     LAPIC_REG_EOI, PIC1_DATA_PORT, PIC2_DATA_PORT, PIC_MASK_ALL,
 };
 pub use context::{CanonicalContextBank, CountedContextBank, X86ContextBank};
+pub use frame_ledger::{AddressPreference, PhysicalFrameLedger, PhysicalSpan};
 #[cfg(feature = "gop")]
 pub use gop::{
     BgrSwizzledFramebuffer, ClippedGopFramebuffer, CountedGopFramebuffer,
@@ -128,7 +130,7 @@ pub use serial::{
 pub use uefi::{
     BootableUefiDisk, EspImageFault, EspImageSource, Fat32EspImage, Fat32Geometry, GopPixelFormat,
     MbrPartitionOffset, MbrPartitionedEsp, UefiBoot, UefiFramebuffer, UefiMemoryKind,
-    UefiMemoryRegion, VerifiedEspImage, VerifiedMbrDisk, DATA_START_SECTOR,
+    UefiMemoryRegion, UefiMemoryTable, VerifiedEspImage, VerifiedMbrDisk, DATA_START_SECTOR,
     DEFAULT_MBR_PART_START_LBA, FAT32_BOOT_SIG, FAT32_MIN_CLUSTERS, MBR_PART_TYPE_ESP,
     MIN_ESP_SECTORS, SECTOR_BYTES,
 };

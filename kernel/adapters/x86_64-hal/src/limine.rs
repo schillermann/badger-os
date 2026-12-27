@@ -13,7 +13,9 @@ use core::fmt;
 
 use badger_core::FrameAddress;
 
-use crate::uefi::{GopPixelFormat, UefiBoot, UefiFramebuffer, UefiMemoryKind, UefiMemoryRegion};
+use crate::uefi::{
+    GopPixelFormat, UefiBoot, UefiFramebuffer, UefiMemoryKind, UefiMemoryRegion, UefiMemoryTable,
+};
 
 /// Standard 4 KiB architectural page size used to convert Limine byte lengths to page counts.
 const PAGE_SIZE: u64 = 4096;
@@ -337,8 +339,7 @@ pub struct LimineBootSnapshot<const MAX_REGIONS: usize = 16> {
     framebuffer: Option<RawLimineFramebuffer>,
     update_module: Option<RawLimineModule>,
     boot_mode: BootSessionMode,
-    entries: [Option<RawLimineMemoryEntry>; MAX_REGIONS],
-    entry_count: usize,
+    memory: UefiMemoryTable<MAX_REGIONS>,
 }
 
 impl<const MAX_REGIONS: usize> LimineBootSnapshot<MAX_REGIONS> {
@@ -351,8 +352,7 @@ impl<const MAX_REGIONS: usize> LimineBootSnapshot<MAX_REGIONS> {
             framebuffer: None,
             update_module: None,
             boot_mode: BootSessionMode::Persistent,
-            entries: [None; MAX_REGIONS],
-            entry_count: 0,
+            memory: UefiMemoryTable::new(),
         }
     }
 
@@ -406,12 +406,13 @@ impl<const MAX_REGIONS: usize> LimineBootSnapshot<MAX_REGIONS> {
         self.boot_mode
     }
 
-    /// Returns a new snapshot with `entry` appended (ignoring entries beyond `MAX_REGIONS`).
+    /// Returns a new snapshot recording a normalized page-aligned `entry` in its
+    /// [`UefiMemoryTable`] (unaligned or `< 4 KiB` entries are ignored before insertion so they
+    /// can never displace valid RAM regions).
     #[must_use]
     pub const fn with_memory_entry(mut self, entry: RawLimineMemoryEntry) -> Self {
-        if self.entry_count < MAX_REGIONS {
-            self.entries[self.entry_count] = Some(entry);
-            self.entry_count += 1;
+        if let Some(region) = entry.to_uefi_region() {
+            self.memory = self.memory.with_region(region);
         }
         self
     }
@@ -455,17 +456,7 @@ impl<const MAX_REGIONS: usize> LimineBootSnapshot<MAX_REGIONS> {
     }
 
     const fn build_boot(&self, framebuffer: Option<UefiFramebuffer>) -> UefiBoot<MAX_REGIONS> {
-        let mut boot = UefiBoot::<MAX_REGIONS>::new(self.rsdp_phys(), framebuffer);
-        let mut i = 0;
-        while i < self.entry_count {
-            if let Some(entry) = self.entries[i] {
-                if let Some(region) = entry.to_uefi_region() {
-                    boot = boot.with_region(region);
-                }
-            }
-            i += 1;
-        }
-        boot
+        UefiBoot::from_table(self.rsdp_phys(), framebuffer, self.memory)
     }
 }
 
@@ -596,5 +587,56 @@ mod tests {
         assert_eq!(default_snap.boot_mode(), BootSessionMode::Persistent);
         let live_snap = default_snap.with_cmdline("badger.mode=live-demo");
         assert!(live_snap.boot_mode().is_live_demo());
+    }
+
+    #[test]
+    fn limine_snapshot_retains_large_usable_ram_entries_beyond_capacity() {
+        let mut snap = LimineBootSnapshot::<4>::new(HHDM)
+            .with_memory_entry(RawLimineMemoryEntry::new(
+                0x0000_1000,
+                4096,
+                LimineMemoryKind::Reserved,
+            ))
+            .with_memory_entry(RawLimineMemoryEntry::new(
+                0x0001_0000,
+                16 * 4096,
+                LimineMemoryKind::AcpiReclaimable,
+            ))
+            .with_memory_entry(RawLimineMemoryEntry::new(
+                0x0010_0000,
+                64 * 4096,
+                LimineMemoryKind::Usable,
+            ))
+            .with_memory_entry(RawLimineMemoryEntry::new(
+                0x0020_0000,
+                8 * 4096,
+                LimineMemoryKind::BootloaderReclaimable,
+            ));
+
+        snap = snap
+            .with_memory_entry(RawLimineMemoryEntry::new(
+                0x0100_0000,
+                512 * 1024 * 1024,
+                LimineMemoryKind::Usable,
+            ))
+            // Unaligned usable entry must be ignored before eviction so it never displaces valid RAM.
+            .with_memory_entry(RawLimineMemoryEntry::new(
+                0x0500_0123,
+                1024 * 1024 * 1024,
+                LimineMemoryKind::Usable,
+            ))
+            .with_memory_entry(RawLimineMemoryEntry::new(
+                0x1_0000_0000,
+                2 * 1024 * 1024 * 1024,
+                LimineMemoryKind::Usable,
+            ));
+
+        let (boot, _) = snap.into_desktop_handoff().unwrap();
+        assert_eq!(boot.region_count(), 4);
+        assert_eq!(boot.pages_of_kind(UefiMemoryKind::AcpiTable), 16);
+        assert_eq!(
+            boot.conventional_pages(),
+            64 + (512 * 1024 * 1024 / 4096) + (2 * 1024 * 1024 * 1024 / 4096)
+        );
     }
 }

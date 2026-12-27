@@ -182,58 +182,64 @@ impl UefiFramebuffer {
     }
 }
 
-/// Immutable UEFI firmware handoff bundle passed from `EFI/BOOT/BOOTX64.EFI` into `adapter-x86_64`.
+/// Exclusive 32-bit physical address ceiling (`4 GiB`) protected during memory-table eviction
+/// so at least one `< 4 GiB` `ConventionalRam` span always survives for 32-bit-preferring DMA.
+const LOW_32BIT_RAM_CEILING: u64 = 1u64 << 32;
+
+/// Immutable, bounded table of normalized [`UefiMemoryRegion`] entries shared by [`UefiBoot`] and
+/// [`crate::limine::LimineBootSnapshot`] (`R8`, `R14`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct UefiBoot<const MAX_REGIONS: usize = 16> {
-    rsdp_phys: u64,
-    framebuffer: Option<UefiFramebuffer>,
+pub struct UefiMemoryTable<const MAX_REGIONS: usize = 16> {
     regions: [Option<UefiMemoryRegion>; MAX_REGIONS],
     region_count: usize,
 }
 
-impl<const MAX_REGIONS: usize> UefiBoot<MAX_REGIONS> {
+impl<const MAX_REGIONS: usize> Default for UefiMemoryTable<MAX_REGIONS> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const MAX_REGIONS: usize> UefiMemoryTable<MAX_REGIONS> {
     /// Primary code-free constructor.
     #[must_use]
-    pub const fn new(rsdp_phys: u64, framebuffer: Option<UefiFramebuffer>) -> Self {
+    pub const fn new() -> Self {
         Self {
-            rsdp_phys,
-            framebuffer,
             regions: [None; MAX_REGIONS],
             region_count: 0,
         }
     }
 
-    /// Returns a new [`UefiBoot`] with `region` appended if capacity remains.
+    /// Returns a new table recording `region`.
+    ///
+    /// When `MAX_REGIONS` is full and `region` is [`UefiMemoryKind::ConventionalRam`], displaces
+    /// the smallest [`UefiMemoryKind::Reserved`] entry (or, if none remain, the smallest smaller
+    /// `ConventionalRam` entry) while never evicting the sole remaining `< 4 GiB` usable RAM span
+    /// in favor of a `>= 4 GiB` entry.
     #[must_use]
     pub const fn with_region(mut self, region: UefiMemoryRegion) -> Self {
         if self.region_count < MAX_REGIONS {
             self.regions[self.region_count] = Some(region);
             self.region_count += 1;
+            return self;
+        }
+        if matches!(region.kind(), UefiMemoryKind::ConventionalRam) {
+            if let Some(slot) = self.evictable_slot_for_ram(region) {
+                self.regions[slot] = Some(region);
+            }
         }
         self
     }
 
-    /// ACPI RSDP physical address (used to locate MADT APIC/IOAPIC and DMAR/IVRS IOMMU tables).
-    #[must_use]
-    pub const fn rsdp_phys(&self) -> u64 {
-        self.rsdp_phys
-    }
-
-    /// Optional GOP linear framebuffer (`Some` on Classic PC desktop profile, `None` on headless).
-    #[must_use]
-    pub const fn framebuffer(&self) -> Option<UefiFramebuffer> {
-        self.framebuffer
-    }
-
     /// Total number of recorded memory regions.
     #[must_use]
-    pub const fn region_count(&self) -> usize {
+    pub const fn count(&self) -> usize {
         self.region_count
     }
 
     /// Returns the normalized memory region at `index`, if present.
     #[must_use]
-    pub const fn region(&self, index: usize) -> Option<UefiMemoryRegion> {
+    pub const fn get(&self, index: usize) -> Option<UefiMemoryRegion> {
         if index < self.region_count {
             self.regions[index]
         } else {
@@ -269,6 +275,142 @@ impl<const MAX_REGIONS: usize> UefiBoot<MAX_REGIONS> {
     #[must_use]
     pub const fn conventional_pages(&self) -> u64 {
         self.pages_of_kind(UefiMemoryKind::ConventionalRam)
+    }
+
+    const fn low_ram_count(&self) -> usize {
+        let mut count = 0usize;
+        let mut i = 0;
+        while i < self.region_count {
+            if let Some(existing) = self.regions[i] {
+                if matches!(existing.kind(), UefiMemoryKind::ConventionalRam)
+                    && existing.base().raw() < LOW_32BIT_RAM_CEILING
+                {
+                    count += 1;
+                }
+            }
+            i += 1;
+        }
+        count
+    }
+
+    const fn evictable_slot_for_ram(&self, incoming: UefiMemoryRegion) -> Option<usize> {
+        let incoming_pages = incoming.page_count();
+        let incoming_is_high = incoming.base().raw() >= LOW_32BIT_RAM_CEILING;
+        let protect_sole_low = incoming_is_high && self.low_ram_count() <= 1;
+
+        let mut reserved_slot: Option<(usize, u64)> = None;
+        let mut ram_slot: Option<(usize, u64)> = None;
+        let mut i = 0;
+        while i < self.region_count {
+            if let Some(existing) = self.regions[i] {
+                let pages = existing.page_count();
+                match existing.kind() {
+                    UefiMemoryKind::Reserved => {
+                        let better = match reserved_slot {
+                            None => true,
+                            Some((_, best_pages)) => pages < best_pages,
+                        };
+                        if better {
+                            reserved_slot = Some((i, pages));
+                        }
+                    }
+                    UefiMemoryKind::ConventionalRam if pages < incoming_pages => {
+                        let existing_is_low = existing.base().raw() < LOW_32BIT_RAM_CEILING;
+                        if !(protect_sole_low && existing_is_low) {
+                            let better = match ram_slot {
+                                None => true,
+                                Some((_, best_pages)) => pages < best_pages,
+                            };
+                            if better {
+                                ram_slot = Some((i, pages));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+        if let Some((idx, _)) = reserved_slot {
+            Some(idx)
+        } else if let Some((idx, _)) = ram_slot {
+            Some(idx)
+        } else {
+            None
+        }
+    }
+}
+
+/// Immutable UEFI firmware handoff bundle passed from `EFI/BOOT/BOOTX64.EFI` into `adapter-x86_64`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UefiBoot<const MAX_REGIONS: usize = 16> {
+    rsdp_phys: u64,
+    framebuffer: Option<UefiFramebuffer>,
+    memory: UefiMemoryTable<MAX_REGIONS>,
+}
+
+impl<const MAX_REGIONS: usize> UefiBoot<MAX_REGIONS> {
+    /// Primary code-free constructor.
+    #[must_use]
+    pub const fn from_table(
+        rsdp_phys: u64,
+        framebuffer: Option<UefiFramebuffer>,
+        memory: UefiMemoryTable<MAX_REGIONS>,
+    ) -> Self {
+        Self {
+            rsdp_phys,
+            framebuffer,
+            memory,
+        }
+    }
+
+    /// Secondary constructor starting with an empty [`UefiMemoryTable`].
+    #[must_use]
+    pub const fn new(rsdp_phys: u64, framebuffer: Option<UefiFramebuffer>) -> Self {
+        Self::from_table(rsdp_phys, framebuffer, UefiMemoryTable::new())
+    }
+
+    /// Returns a new [`UefiBoot`] recording `region` in its [`UefiMemoryTable`].
+    #[must_use]
+    pub const fn with_region(mut self, region: UefiMemoryRegion) -> Self {
+        self.memory = self.memory.with_region(region);
+        self
+    }
+
+    /// ACPI RSDP physical address (used to locate MADT APIC/IOAPIC and DMAR/IVRS IOMMU tables).
+    #[must_use]
+    pub const fn rsdp_phys(&self) -> u64 {
+        self.rsdp_phys
+    }
+
+    /// Optional GOP linear framebuffer (`Some` on Classic PC desktop profile, `None` on headless).
+    #[must_use]
+    pub const fn framebuffer(&self) -> Option<UefiFramebuffer> {
+        self.framebuffer
+    }
+
+    /// Total number of recorded memory regions.
+    #[must_use]
+    pub const fn region_count(&self) -> usize {
+        self.memory.count()
+    }
+
+    /// Returns the normalized memory region at `index`, if present.
+    #[must_use]
+    pub const fn region(&self, index: usize) -> Option<UefiMemoryRegion> {
+        self.memory.get(index)
+    }
+
+    /// Sums total 4 KiB pages across all recorded regions matching `kind`.
+    #[must_use]
+    pub const fn pages_of_kind(&self, kind: UefiMemoryKind) -> u64 {
+        self.memory.pages_of_kind(kind)
+    }
+
+    /// Sums total usable conventional RAM pages across all recorded regions.
+    #[must_use]
+    pub const fn conventional_pages(&self) -> u64 {
+        self.memory.conventional_pages()
     }
 }
 
@@ -1019,5 +1161,79 @@ mod tests {
             ));
         assert_eq!(info.conventional_pages(), 256);
         assert_eq!(info.framebuffer().unwrap().byte_len(), Some(1280 * 720 * 4));
+    }
+
+    #[test]
+    fn uefi_boot_retains_large_conventional_ram_regions_beyond_max_capacity() {
+        let mut info = UefiBoot::<4>::new(0x000E_0000, None)
+            .with_region(UefiMemoryRegion::new(
+                FrameAddress::from_aligned(0x0000_1000).unwrap(),
+                4,
+                UefiMemoryKind::Reserved,
+            ))
+            .with_region(UefiMemoryRegion::new(
+                FrameAddress::from_aligned(0x0001_0000).unwrap(),
+                8,
+                UefiMemoryKind::AcpiTable,
+            ))
+            .with_region(UefiMemoryRegion::new(
+                FrameAddress::from_aligned(0x0010_0000).unwrap(),
+                64,
+                UefiMemoryKind::ConventionalRam,
+            ))
+            .with_region(UefiMemoryRegion::new(
+                FrameAddress::from_aligned(0x0020_0000).unwrap(),
+                16,
+                UefiMemoryKind::Reserved,
+            ));
+
+        // Large 1 GiB ConventionalRam arrives after capacity is full -> displaces Reserved first.
+        info = info.with_region(UefiMemoryRegion::new(
+            FrameAddress::from_aligned(0x0100_0000).unwrap(),
+            262_144,
+            UefiMemoryKind::ConventionalRam,
+        ));
+        // Second large 2 GiB ConventionalRam -> displaces remaining Reserved while preserving AcpiTable.
+        info = info.with_region(UefiMemoryRegion::new(
+            FrameAddress::from_aligned(0x1_0000_0000).unwrap(),
+            524_288,
+            UefiMemoryKind::ConventionalRam,
+        ));
+        // Third large 4 GiB ConventionalRam -> displaces smallest ConventionalRam (64 pages).
+        info = info.with_region(UefiMemoryRegion::new(
+            FrameAddress::from_aligned(0x2_0000_0000).unwrap(),
+            1_048_576,
+            UefiMemoryKind::ConventionalRam,
+        ));
+
+        assert_eq!(info.region_count(), 4);
+        assert_eq!(info.pages_of_kind(UefiMemoryKind::AcpiTable), 8);
+        assert_eq!(info.pages_of_kind(UefiMemoryKind::Reserved), 0);
+        assert_eq!(info.conventional_pages(), 262_144 + 524_288 + 1_048_576);
+    }
+
+    #[test]
+    fn uefi_memory_table_never_evicts_sole_low_32bit_ram_for_high_64bit_ram() {
+        let table = UefiMemoryTable::<2>::new()
+            .with_region(UefiMemoryRegion::new(
+                FrameAddress::from_aligned(0x0100_0000).unwrap(),
+                1024, // Sole < 4 GiB usable span
+                UefiMemoryKind::ConventionalRam,
+            ))
+            .with_region(UefiMemoryRegion::new(
+                FrameAddress::from_aligned(0x1_0000_0000).unwrap(),
+                2048,
+                UefiMemoryKind::ConventionalRam,
+            ))
+            // Huge >= 4 GiB span arrives: must displace the smaller >= 4 GiB span, NOT the sole < 4 GiB span.
+            .with_region(UefiMemoryRegion::new(
+                FrameAddress::from_aligned(0x2_0000_0000).unwrap(),
+                1_048_576,
+                UefiMemoryKind::ConventionalRam,
+            ));
+
+        assert_eq!(table.count(), 2);
+        assert_eq!(table.get(0).unwrap().base().raw(), 0x0100_0000);
+        assert_eq!(table.get(1).unwrap().base().raw(), 0x2_0000_0000);
     }
 }

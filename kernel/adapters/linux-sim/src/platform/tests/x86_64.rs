@@ -2404,3 +2404,112 @@ fn x86_64_surface_pro_3_docked_virtual_keyboard_types_and_toggles_text_editor_mo
         SearchVisibility::Open
     );
 }
+
+#[test]
+fn x86_64_surface_pro_3_2160x1440_double_buffered_selective_regions_avoid_full_redraws() {
+    use core::cell::RefCell;
+
+    use badger_compositor::{
+        InputEvent, KeyCap, KeyCode, Rect, StatusTelemetry, ViewportFramebuffer, VirtualKeyTap,
+        VirtualKeyboard, VirtualKeyboardLayout,
+    };
+    use badger_core::FakeMachinePower;
+    use badger_desktop::{
+        AccountVault, DesktopHostSlot, DesktopStorageSlots, GatedDesktop, MountedDesktop,
+        ScreenSize, WelcomeNote,
+    };
+    use badger_storage::{
+        ChaCha20Poly1305, EncryptedRealmVault, ObjectStore, PersistentRealmVault,
+    };
+    use badger_store::{BlockDevice as StoreBlockDevice, FakeRamDisk, LogStore};
+    use badger_x86_64::{DoubleBufferedFramebuffer, GopFramebuffer, UefiFramebuffer};
+
+    const W: u32 = 2160;
+    const H: u32 = 1440;
+    const PIXELS: usize = (W as usize) * (H as usize);
+    let view_h = VirtualKeyboard::viewport_height(H);
+    let viewport_rect = Rect::new(0, 0, W, view_h);
+    let panel = VirtualKeyboard::panel_rect(W, H);
+    let screen = ScreenSize::new(W, view_h);
+
+    let mut disk = FakeRamDisk::<128>::new();
+    let dyn_disk: &mut dyn StoreBlockDevice = &mut disk;
+    let store = LogStore::<&mut dyn StoreBlockDevice, 128, 32, 32, 8>::format(dyn_disk, 6).unwrap();
+    let vault_cell = RefCell::new(EncryptedRealmVault::<_, _, 8, 8, 4, 8, 1024, 1536>::open(
+        store,
+        ChaCha20Poly1305::new(),
+        0x5350_3009,
+    ));
+    let demo = AccountVault::new(&mut *vault_cell.borrow_mut())
+        .provision_live_demo(0x5350_3009)
+        .unwrap();
+    let dyn_store: &RefCell<dyn ObjectStore + '_> = &vault_cell;
+    let dyn_vault: &RefCell<dyn PersistentRealmVault + '_> = &vault_cell;
+    let mut storage = DesktopStorageSlots::new();
+    let mut host_slot = DesktopHostSlot::new();
+    let mounted = MountedDesktop::mount(dyn_store, &mut storage, &mut host_slot).unwrap();
+    let mut gated = GatedDesktop::live_demo_welcome(
+        mounted,
+        FakeMachinePower::new(),
+        dyn_vault,
+        demo,
+        WelcomeNote::new("HiDPI Touch", "Surface Pro 3", "hello"),
+    );
+    let mut kbd = VirtualKeyboard::new(VirtualKeyboardLayout::UsQwerty);
+
+    let mut front_pixels = vec![0u32; PIXELS];
+    let mut back_pixels = vec![0u32; PIXELS];
+    let mut presented_pixels = vec![0u32; PIXELS];
+    let gop = GopFramebuffer::new(
+        UefiFramebuffer::new(0xE000_0000, W, H, W),
+        &mut front_pixels,
+    )
+    .unwrap();
+    let mut db =
+        DoubleBufferedFramebuffer::new(gop, &mut back_pixels, &mut presented_pixels).unwrap();
+
+    // 1. Initial full-frame sync at native 2160×1440 (3,110,400 pixels > legacy 1920×1080 cap).
+    {
+        let mut viewport = ViewportFramebuffer::new(&mut db, viewport_rect);
+        let _ = gated.render_into(
+            &mut viewport,
+            StatusTelemetry::without_date("12:00", false, 100),
+        );
+    }
+    kbd.draw_into(&mut db, panel, gated.active_visual().resolved_theme());
+    let initial = db.present();
+    assert_eq!(initial.pixels_flushed(), PIXELS as u64);
+
+    // 2. Typing a regular letter repaints & flushes ONLY inside the upper desktop viewport.
+    let (ax, ay) = kbd
+        .key_center(panel, KeyCode::Char(KeyCap::ascii_letter('a')))
+        .unwrap();
+    let VirtualKeyTap::Key {
+        stroke,
+        modifiers_changed: false,
+    } = kbd.tap(panel, ax, ay)
+    else {
+        panic!("expected unmodified 'a' tap");
+    };
+    assert!(gated.apply(InputEvent::Key(stroke), screen));
+    {
+        let mut viewport = ViewportFramebuffer::new(&mut db, viewport_rect);
+        let _ = gated.render_into(
+            &mut viewport,
+            StatusTelemetry::without_date("12:00", false, 100),
+        );
+    }
+    let typing_report = db.present_region(viewport_rect);
+    let typing_dirty = typing_report.dirty().expect("typed glyph dirty rect");
+    assert!(typing_dirty.bottom() <= view_h);
+    assert!(typing_report.pixels_flushed() < (PIXELS as u64) / 20);
+
+    // 3. Tapping sticky SHIFT repaints & flushes ONLY inside the bottom virtual keyboard panel.
+    let (sx, sy) = kbd.shift_center(panel).unwrap();
+    assert_eq!(kbd.tap(panel, sx, sy), VirtualKeyTap::ModifierToggled);
+    kbd.draw_into(&mut db, panel, gated.active_visual().resolved_theme());
+    let shift_report = db.present_region(panel);
+    let shift_dirty = shift_report.dirty().expect("shift highlight dirty rect");
+    assert!(shift_dirty.y() >= panel.y());
+    assert!(shift_report.pixels_flushed() > 0);
+}

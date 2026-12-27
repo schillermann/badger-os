@@ -7,7 +7,8 @@
 //! the unified hardware-blind [`badger_desktop::FirstBootGate`] and [`badger_desktop::GatedDesktop`]
 //! engines (`R10`, `R12`, Plan 02 / Eee PC 1015PX Phase 5).
 
-use core::cell::RefCell;
+use core::cell::{RefCell, UnsafeCell};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use badger_ahci::PartitionedBlockDevice;
 use badger_compositor::{InputEvent, StatusTelemetry, VisualPreferences};
@@ -24,9 +25,7 @@ use badger_x86_64::{AcpiBoardTopology, BootSessionMode, GptTableCodec, UefiBoot,
 
 use crate::ahci_hw::{SataAhciProbe, X86SataPort};
 use crate::clock::LiveRtcClock;
-use crate::display::{
-    ConsoleInputEvent, FrameDemand, HardwareConsole, HardwareConsoleHost, OnceSlot,
-};
+use crate::display::{FrameDemand, HardwareConsole, HardwareConsoleHost};
 use crate::power::AcpiPowerMachine;
 use crate::trap;
 
@@ -345,7 +344,37 @@ impl DesktopStorageArena {
     }
 }
 
-static X86_STORAGE_ARENA: OnceSlot<DesktopStorageArena> = OnceSlot::new(DesktopStorageArena::new());
+/// Concrete single-core BSP `.bss` storage slot handing out [`DesktopStorageArena`] strictly once
+/// (avoids a blanket `unsafe impl<T> Sync` over arbitrary `!Send` types, `G2`).
+struct DesktopStorageSlot {
+    taken: AtomicBool,
+    arena: UnsafeCell<DesktopStorageArena>,
+}
+
+// SAFETY: `X86_STORAGE_ARENA` is taken strictly once on the bare-metal bootstrap processor (CPU 0)
+// inside `run_interactive_desktop`, never sent to another core, and never touched by ISRs.
+unsafe impl Sync for DesktopStorageSlot {}
+
+impl DesktopStorageSlot {
+    const fn new() -> Self {
+        Self {
+            taken: AtomicBool::new(false),
+            arena: UnsafeCell::new(DesktopStorageArena::new()),
+        }
+    }
+
+    #[allow(clippy::mut_from_ref)]
+    fn take(&'static self) -> &'static mut DesktopStorageArena {
+        assert!(
+            !self.taken.swap(true, Ordering::AcqRel),
+            "DesktopStorageSlot already taken"
+        );
+        // SAFETY: Atomic `swap` guarantees exclusive mutable access on CPU 0.
+        unsafe { &mut *self.arena.get() }
+    }
+}
+
+static X86_STORAGE_ARENA: DesktopStorageSlot = DesktopStorageSlot::new();
 
 /// Interactive First-Boot Device Owner Setup runner over [`HardwareConsole`], looping until the
 /// operator either powers off or successfully formats Partition 4 & creates the owner account.
@@ -378,19 +407,9 @@ impl<'c, 's> FirstBootRunner<'c, 's> {
         });
         loop {
             let mut demand = FrameDemand::Idle;
-            while let Some(ev) = self.console.next_event() {
-                match ev {
-                    ConsoleInputEvent::PointerMoved { .. } => {
-                        demand = demand.merge(FrameDemand::CursorOnly);
-                    }
-                    ConsoleInputEvent::Input(input) => {
-                        if let Some(gated) = self.handle_input(input, &mut demand) {
-                            return gated;
-                        }
-                        if self.console.cursor_moved() {
-                            demand = demand.merge(FrameDemand::CursorOnly);
-                        }
-                    }
+            while let Some(input) = self.console.next_event() {
+                if let Some(gated) = self.handle_input(input, &mut demand) {
+                    return gated;
                 }
             }
             let gate = &self.gate;
@@ -410,7 +429,7 @@ impl<'c, 's> FirstBootRunner<'c, 's> {
         match self.gate.apply(input, screen) {
             FirstBootOutcome::Unchanged => None,
             FirstBootOutcome::Changed => {
-                *demand = demand.merge(FrameDemand::FullFrame);
+                *demand = demand.merge(FrameDemand::ViewportOnly);
                 None
             }
             FirstBootOutcome::Power(transition) => self.power.execute_now(transition),
@@ -422,7 +441,7 @@ impl<'c, 's> FirstBootRunner<'c, 's> {
                     }
                 }
                 self.gate.report_storage_error();
-                *demand = demand.merge(FrameDemand::FullFrame);
+                *demand = demand.merge(FrameDemand::ViewportOnly);
                 None
             }
         }
@@ -466,34 +485,20 @@ impl<'s, 'g> InteractiveDesktop<'s, 'g> {
 
     fn poll_demand(&mut self) -> FrameDemand {
         let mut demand = FrameDemand::Idle;
-        while let Some(ev) = self.console.next_event() {
-            demand = self.absorb_input(demand, ev);
+        while let Some(input) = self.console.next_event() {
+            if self.dispatch_input(input) {
+                demand = demand.merge(FrameDemand::ViewportOnly);
+            }
         }
 
         // Drive real monotonic APIC ticks (AutoSave + rail peek) and CMOS RTC wall clock.
         let ticks = trap::timer_ticks();
         let now_ms = ticks.saturating_mul(MS_PER_APIC_TICK);
         if self.gated.observe_tick(now_ms) || self.clock.poll_if_due(ticks) {
-            demand = demand.merge(FrameDemand::FullFrame);
+            demand = demand.merge(FrameDemand::ViewportOnly);
         }
 
         demand
-    }
-
-    fn absorb_input(&mut self, demand: FrameDemand, ev: ConsoleInputEvent) -> FrameDemand {
-        match ev {
-            ConsoleInputEvent::Input(input) => {
-                let mut next = demand;
-                if self.dispatch_input(input) {
-                    next = next.merge(FrameDemand::FullFrame);
-                }
-                if self.console.cursor_moved() {
-                    next = next.merge(FrameDemand::CursorOnly);
-                }
-                next
-            }
-            ConsoleInputEvent::PointerMoved { .. } => demand.merge(FrameDemand::CursorOnly),
-        }
     }
 
     fn dispatch_input(&mut self, input: InputEvent) -> bool {
@@ -517,10 +522,10 @@ impl<'s, 'g> InteractiveDesktop<'s, 'g> {
 }
 
 /// Composition-root entry point wiring persistent SATA AHCI Partition 4 (`badger-ahci` →
-/// `badger-store` → encrypted `RealmStorage`), the linear GOP/Limine framebuffer, `.bss` shadow
-/// buffers, PS/2 keyboard & touchpad, CMOS RTC, and ACPI `FACP` power controls into First-Boot
-/// Setup (when Partition 4 is empty) and [`InteractiveDesktop`] (multi-user Login Screen +
-/// Operator Console).
+/// `badger-store` → encrypted `RealmStorage`), the linear GOP/Limine framebuffer, dynamic
+/// `ConventionalRam` double-buffer shadow planes, PS/2 + USB xHCI + I²C-HID input, CMOS RTC, and
+/// ACPI `FACP` power controls into First-Boot Setup (when Partition 4 is empty) and
+/// [`InteractiveDesktop`] (multi-user Login Screen + Operator Console).
 pub fn run_interactive_desktop(
     fb_info: UefiFramebuffer,
     pixels: &mut [u32],

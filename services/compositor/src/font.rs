@@ -473,11 +473,11 @@ static LOWERCASE_MAP: LowercaseAsciiGlyphs<AbsentGlyphs> = LowercaseAsciiGlyphs:
 static UPPERCASE_MAP: UppercaseAsciiGlyphs = UppercaseAsciiGlyphs::new();
 
 static DEFAULT_GLYPH_MAPS: [&'static (dyn GlyphMap + Sync); 5] = [
-    &LATIN1_MAP,
-    &LATIN_EXTRAS_MAP,
-    &PUNCTUATION_MAP,
     &LOWERCASE_MAP,
     &UPPERCASE_MAP,
+    &PUNCTUATION_MAP,
+    &LATIN_EXTRAS_MAP,
+    &LATIN1_MAP,
 ];
 
 /// Encapsulated default [`GlyphMap`] combining all built-in Badger OS glyph tables with `'?'`
@@ -541,42 +541,70 @@ impl Font for SystemFont {
     }
 }
 
-/// Maximum precomputed diagonal ramp length (`w + h - 1`) kept on the stack (`16 KiB`),
-/// covering displays up to `2560x1440` (`3999 <= 4096`) without per-pixel division fallback.
-const DIAGONAL_RAMP_CAP: usize = 4096;
+/// Edge length of one diagonal gradient tile (`256×256` pixels -> `<= 511` distinct ramp steps).
+const DIAGONAL_TILE_EDGE: u32 = 256;
+/// Stack-allocated ramp capacity covering any `256×256` tile (`2 KiB`, resolution-independent).
+const DIAGONAL_TILE_RAMP_CAP: usize = (DIAGONAL_TILE_EDGE as usize) * 2;
 
-/// Immutable 1D diagonal color lookup table for [`fill_diagonal_gradient`].
-///
-/// Precomputes `w + h - 1` interpolated ARGB8888 colors once instead of performing
-/// three integer divisions per pixel across the full 2D framebuffer.
-struct DiagonalRamp {
-    colors: [u32; DIAGONAL_RAMP_CAP],
+/// Immutable 3-stop diagonal gradient interpolation parameters (`5` cohesive fields, `R14`).
+#[derive(Clone, Copy, Debug)]
+struct GradientPalette {
+    start: Color,
+    mid: Color,
+    end: Color,
+    half: u32,
+    tail: u32,
+}
+
+impl GradientPalette {
+    const fn from_parts(start: Color, mid: Color, end: Color, half: u32, tail: u32) -> Self {
+        Self {
+            start,
+            mid,
+            end,
+            half,
+            tail,
+        }
+    }
+
+    const fn for_span(start: Color, mid: Color, end: Color, max_sum: u32) -> Self {
+        let half = if max_sum / 2 == 0 { 1 } else { max_sum / 2 };
+        let rem = max_sum.saturating_sub(half);
+        let tail = if rem == 0 { 1 } else { rem };
+        Self::from_parts(start, mid, end, half, tail)
+    }
+
+    const fn color_at(self, pos: u32) -> Color {
+        if pos <= self.half {
+            self.start.lerp(self.mid, pos, self.half)
+        } else {
+            self.mid.lerp(self.end, pos - self.half, self.tail)
+        }
+    }
+}
+
+/// Reusable 2 KiB stack buffer holding one diagonal tile's precomputed ARGB8888 ramp so
+/// [`DiagonalGradient::draw`] never returns a 2 KiB value per tile (`R15`) and works at any
+/// display resolution.
+struct DiagonalTileRamp {
+    colors: [u32; DIAGONAL_TILE_RAMP_CAP],
     len: usize,
 }
 
-impl DiagonalRamp {
-    const fn from_parts(colors: [u32; DIAGONAL_RAMP_CAP], len: usize) -> Self {
-        Self { colors, len }
+impl DiagonalTileRamp {
+    const fn new() -> Self {
+        Self {
+            colors: [0_u32; DIAGONAL_TILE_RAMP_CAP],
+            len: 0,
+        }
     }
 
-    fn precomputed(start: Color, mid: Color, end: Color, max_sum: u32) -> Option<Self> {
-        let len = (max_sum as usize).checked_add(1)?;
-        if len > DIAGONAL_RAMP_CAP {
-            return None;
+    fn fill_for(&mut self, palette: GradientPalette, base_pos: u32, span: u32) {
+        self.len = (span as usize).min(DIAGONAL_TILE_RAMP_CAP);
+        for (idx, slot) in self.colors.iter_mut().take(self.len).enumerate() {
+            let pos = base_pos.saturating_add(idx as u32);
+            *slot = palette.color_at(pos).raw();
         }
-        let half = (max_sum / 2).max(1);
-        let tail = max_sum.saturating_sub(half).max(1);
-        let mut colors = [0_u32; DIAGONAL_RAMP_CAP];
-        for (idx, slot) in colors.iter_mut().take(len).enumerate() {
-            let pos = idx as u32;
-            let color = if pos <= half {
-                start.lerp(mid, pos, half)
-            } else {
-                mid.lerp(end, pos - half, tail)
-            };
-            *slot = color.raw();
-        }
-        Some(Self::from_parts(colors, len))
     }
 
     fn row_slice(&self, dy: u32, width: u32) -> &[u32] {
@@ -619,29 +647,28 @@ impl Drawable for DiagonalGradient {
             .saturating_sub(1)
             .saturating_add(bounds.height().saturating_sub(1))
             .max(1);
+        let palette = GradientPalette::for_span(self.start, self.mid, self.end, max_sum);
+        let mut ramp = DiagonalTileRamp::new();
 
-        if let Some(ramp) = DiagonalRamp::precomputed(self.start, self.mid, self.end, max_sum) {
-            for py in bounds.y()..bounds.bottom() {
-                let dy = py - bounds.y();
-                fb.blit_row(bounds.x(), py, ramp.row_slice(dy, bounds.width()));
+        let mut tile_y = 0u32;
+        while tile_y < bounds.height() {
+            let th = (bounds.height() - tile_y).min(DIAGONAL_TILE_EDGE);
+            let mut tile_x = 0u32;
+            while tile_x < bounds.width() {
+                let tw = (bounds.width() - tile_x).min(DIAGONAL_TILE_EDGE);
+                let base_pos = tile_x.saturating_add(tile_y);
+                let span = tw.saturating_add(th).saturating_sub(1);
+                ramp.fill_for(palette, base_pos, span);
+                for dy in 0..th {
+                    fb.blit_row(
+                        bounds.x().saturating_add(tile_x),
+                        bounds.y().saturating_add(tile_y).saturating_add(dy),
+                        ramp.row_slice(dy, tw),
+                    );
+                }
+                tile_x = tile_x.saturating_add(tw);
             }
-            return;
-        }
-
-        let half = (max_sum / 2).max(1);
-        let tail = max_sum.saturating_sub(half).max(1);
-        for py in bounds.y()..bounds.bottom() {
-            let dy = py - bounds.y();
-            for px in bounds.x()..bounds.right() {
-                let dx = px - bounds.x();
-                let pos = dx.saturating_add(dy);
-                let color = if pos <= half {
-                    self.start.lerp(self.mid, pos, half)
-                } else {
-                    self.mid.lerp(self.end, pos - half, tail)
-                };
-                fb.put_pixel(px, py, color);
-            }
+            tile_y = tile_y.saturating_add(th);
         }
     }
 }
@@ -1340,6 +1367,38 @@ mod tests {
             }
         }
         assert_eq!(fast.pixels(), ref_fb.pixels());
+    }
+
+    #[test]
+    fn diagonal_gradient_tiled_ramp_matches_per_pixel_formula_across_tile_boundaries() {
+        const W: u32 = 540;
+        const H: u32 = 300;
+        let mut fast_buf = [0u32; (W * H) as usize];
+        let mut ref_buf = [0u32; (W * H) as usize];
+        let mut fast = crate::surface::SliceFramebuffer::new(&mut fast_buf, W, H).unwrap();
+        let mut ref_fb = crate::surface::SliceFramebuffer::new(&mut ref_buf, W, H).unwrap();
+        let rect = Rect::new(3, 5, W - 7, H - 9);
+        let start = Color::rgb(0x10, 0x24, 0x3C);
+        let mid = Color::rgb(0x2A, 0x4E, 0x7A);
+        let end = Color::rgb(0x0E, 0x1A, 0x2B);
+
+        DiagonalGradient::new(rect, start, mid, end).draw(&mut fast);
+
+        let max_sum = (rect.width() - 1) + (rect.height() - 1);
+        let half = (max_sum / 2).max(1);
+        let tail = max_sum.saturating_sub(half).max(1);
+        for py in rect.y()..rect.bottom() {
+            for px in rect.x()..rect.right() {
+                let pos = (px - rect.x()) + (py - rect.y());
+                let color = if pos <= half {
+                    start.lerp(mid, pos, half)
+                } else {
+                    mid.lerp(end, pos - half, tail)
+                };
+                ref_fb.put_pixel(px, py, color);
+            }
+        }
+        assert_eq!(fast_buf, ref_buf);
     }
 
     #[test]
