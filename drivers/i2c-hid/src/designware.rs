@@ -6,7 +6,7 @@
 
 use badger_x86_64::{MmioBus, NanoClock};
 
-use crate::i2c::{I2cAddress, I2cBus, I2cFault};
+use crate::i2c::{Deadline, I2cAddress, I2cBus, I2cFault};
 
 /// Standard 4 KiB MMIO aperture covering DesignWare I²C (`0x000..0x100`) and Intel LPSS private
 /// registers (`0x800..0x8FF`).
@@ -34,8 +34,24 @@ const REG_IC_COMP_TYPE: usize = 0xFC;
 // Intel Haswell/Lynx Point-LP LPSS private register offsets (inside the same 4 KiB BAR0).
 const REG_LPSS_PRV_CLOCK_PARAMS: usize = 0x800;
 const REG_LPSS_PRV_RESETS: usize = 0x804;
+/// PCI / ACPI BAR1 Vendor/Device ID offset (`0x00`).
+const LPSS_PCI_ID_OFFSET: usize = 0x00;
+/// PCI / ACPI BAR1 Command/Status offset (`0x04`).
+const LPSS_PCI_CMD_OFFSET: usize = 0x04;
 /// PCI / ACPI BAR1 `PMCSR` offset (`D3hot -> D0` power-state bits `[1:0]`).
 pub const LPSS_PMCSR_OFFSET: usize = 0x84;
+/// Unmapped / floating 32-bit MMIO read sentinel.
+const MMIO_FLOATING: u32 = 0xFFFF_FFFF;
+/// Intel PCI Vendor ID (`0x8086`).
+const INTEL_VENDOR_ID: u32 = 0x8086;
+/// PCI Command bit 1: Memory Space Enable.
+const PCI_CMD_MEMORY_SPACE: u32 = 1 << 1;
+/// PCI `PMCSR` power-state field bits `[1:0]` (`0b00` = D0, `0b11` = D3hot).
+const PMCSR_STATE_MASK: u32 = 0x3;
+/// Haswell LPSS `PRV_RESETS` host + IDMA reset release bits `[1:0]`.
+const LPSS_RESET_RELEASE: u32 = 0x3;
+/// Haswell LPSS `PRV_CLOCK_PARAMS` functional clock enable bit 0 (`LPSS_CLK_GATE`).
+const LPSS_CLK_EN: u32 = 0x1;
 
 // `IC_CON`: Master (bit 0) | Fast 400 kHz (bits 2:1 = 0b10) | Restart (bit 5) | Slave Disable (bit 6).
 const IC_CON_MASTER_FAST_400KHZ: u32 = (1 << 0) | (0b10 << 1) | (1 << 5) | (1 << 6);
@@ -55,11 +71,20 @@ const STATUS_RFNE: u32 = 1 << 3;
 const INTR_TX_ABRT: u32 = 1 << 6;
 const ABRT_ARB_LOST: u32 = 1 << 12;
 
-// Safe 100 MHz LPSS Fast-Mode (400 kHz) fallback timing when firmware left registers zeroed.
-const DEFAULT_FS_SCL_HCNT: u32 = 100;
-const DEFAULT_FS_SCL_LCNT: u32 = 135;
+// Safe 100 MHz Haswell LPSS Fast-Mode (400 kHz) timing matching Surface Pro 3 ACPI `FMCN`
+// (`HCNT = 0x48`, `LCNT = 0xA0`, `SDA_HOLD = 0x09`). Replaced only when firmware left registers
+// zeroed or at Synopsys silicon reset defaults (`6` / `13` / `1`).
+const DEFAULT_FS_SCL_HCNT: u32 = 72;
+const DEFAULT_FS_SCL_LCNT: u32 = 160;
 const DEFAULT_SDA_HOLD: u32 = 9;
+const RESET_FS_SCL_HCNT: u32 = 6;
+const RESET_FS_SCL_LCNT: u32 = 13;
+const RESET_SDA_HOLD: u32 = 1;
 
+/// PCI Power Management D3hot -> D0 recovery settle time (`10 ms`).
+const LPSS_D0_SETTLE_NS: u64 = 10_000_000;
+/// Bounded wait for `IC_COMP_TYPE` after releasing LPSS private resets (`5 ms`).
+const COMP_TYPE_POLL_NS: u64 = 5_000_000;
 /// Bounded per-step hardware poll deadline (`20 ms`).
 const POLL_TIMEOUT_NS: u64 = 20_000_000;
 /// Maximum in-flight read commands kept pipelined so 16-entry RX FIFOs never overflow.
@@ -80,63 +105,97 @@ impl<'a, M> DesignWareI2c<'a, M> {
 }
 
 impl<M: MmioBus> DesignWareI2c<'_, M> {
-    /// Wakes an optional Haswell LPSS `PMCSR` window from `D3hot` to `D0`, releases LPSS private
-    /// reset when needed, verifies `IC_COMP_TYPE == 0x4457_0140`, preserves firmware `IC_SDA_HOLD`
-    /// and Fast-Mode SCL counts, and configures 400 kHz polling Master mode.
+    /// Wakes an optional Haswell LPSS `PMCSR` window from `D3hot` to `D0`, ensures PCI Memory Space
+    /// is enabled, releases LPSS private resets & ungates the functional clock (`0x804` / `0x800`),
+    /// verifies `IC_COMP_TYPE == 0x4457_0140`, replaces zero/reset-default SCL timings while
+    /// preserving valid firmware values, and configures 400 kHz polling Master mode.
     pub fn initialize(&mut self, pmcsr_mmio: Option<&mut dyn MmioBus>) -> Result<(), I2cFault> {
         if let Some(pm) = pmcsr_mmio {
-            if let Ok(pmcsr) = pm.read_u32(LPSS_PMCSR_OFFSET) {
-                if pmcsr != 0xFFFF_FFFF && (pmcsr & 0x3) != 0 {
-                    let _ = pm.write_u32(LPSS_PMCSR_OFFSET, pmcsr & !0x3);
-                }
-            }
+            self.wake_lpss_bar1(pm);
         }
-
-        if self.mmio.read_u32(REG_IC_COMP_TYPE)? != DESIGNWARE_COMP_TYPE {
-            // Release Intel Haswell LPSS private host + IDMA resets without clobbering clocks.
-            let _ = self.mmio.write_u32(REG_LPSS_PRV_RESETS, 0x3);
-            if let Ok(clk) = self.mmio.read_u32(REG_LPSS_PRV_CLOCK_PARAMS) {
-                if clk != 0xFFFF_FFFF && (clk & 0x1) == 0 {
-                    let _ = self.mmio.write_u32(REG_LPSS_PRV_CLOCK_PARAMS, clk | 0x1);
-                }
-            }
-            if self.mmio.read_u32(REG_IC_COMP_TYPE)? != DESIGNWARE_COMP_TYPE {
-                return Err(I2cFault::ControllerNotFound);
-            }
-        }
+        // Release Haswell LPSS private resets (`0x804`) and ungate the functional clock (`0x800`)
+        // unconditionally, even when `IC_COMP_TYPE` is already readable over APB.
+        self.set_lpss_bits(REG_LPSS_PRV_RESETS, LPSS_RESET_RELEASE);
+        self.set_lpss_bits(REG_LPSS_PRV_CLOCK_PARAMS, LPSS_CLK_EN);
+        self.wait_comp_type()?;
 
         self.set_enabled(false)?;
         self.mmio.write_u32(REG_IC_INTR_MASK, 0)?;
-
-        let hcnt = self.mmio.read_u32(REG_IC_FS_SCL_HCNT)?;
-        let lcnt = self.mmio.read_u32(REG_IC_FS_SCL_LCNT)?;
-        if hcnt == 0 || lcnt == 0 {
-            self.mmio
-                .write_u32(REG_IC_FS_SCL_HCNT, DEFAULT_FS_SCL_HCNT)?;
-            self.mmio
-                .write_u32(REG_IC_FS_SCL_LCNT, DEFAULT_FS_SCL_LCNT)?;
-        }
-
-        let sda_hold = self.mmio.read_u32(REG_IC_SDA_HOLD)?;
-        if sda_hold == 0 {
-            self.mmio.write_u32(REG_IC_SDA_HOLD, DEFAULT_SDA_HOLD)?;
-        }
-
+        self.configure_fast_timing()?;
         self.mmio.write_u32(REG_IC_CON, IC_CON_MASTER_FAST_400KHZ)?;
         let _ = self.mmio.read_u32(REG_IC_CLR_INTR)?;
         Ok(())
     }
 
+    fn wake_lpss_bar1(&self, pm: &mut dyn MmioBus) {
+        let Ok(vid_did) = pm.read_u32(LPSS_PCI_ID_OFFSET) else {
+            return;
+        };
+        if (vid_did & 0xFFFF) != INTEL_VENDOR_ID {
+            return;
+        }
+        if let Ok(pmcsr) = pm.read_u32(LPSS_PMCSR_OFFSET) {
+            if pmcsr != MMIO_FLOATING && (pmcsr & PMCSR_STATE_MASK) != 0 {
+                let _ = pm.write_u32(LPSS_PMCSR_OFFSET, pmcsr & !PMCSR_STATE_MASK);
+                let _ = pm.read_u32(LPSS_PMCSR_OFFSET);
+                Deadline::wait(self.clock, LPSS_D0_SETTLE_NS);
+            }
+        }
+        if let Ok(cmd) = pm.read_u32(LPSS_PCI_CMD_OFFSET) {
+            if (cmd & PCI_CMD_MEMORY_SPACE) == 0 {
+                let _ = pm.write_u32(LPSS_PCI_CMD_OFFSET, (cmd & 0xFFFF) | PCI_CMD_MEMORY_SPACE);
+                let _ = pm.read_u32(LPSS_PCI_CMD_OFFSET);
+            }
+        }
+    }
+
+    fn set_lpss_bits(&mut self, offset: usize, mask: u32) {
+        let Ok(val) = self.mmio.read_u32(offset) else {
+            return;
+        };
+        if val != MMIO_FLOATING && (val & mask) != mask {
+            let _ = self.mmio.write_u32(offset, val | mask);
+            let _ = self.mmio.read_u32(offset);
+        }
+    }
+
+    fn configure_fast_timing(&mut self) -> Result<(), I2cFault> {
+        let hcnt = self.mmio.read_u32(REG_IC_FS_SCL_HCNT)?;
+        let lcnt = self.mmio.read_u32(REG_IC_FS_SCL_LCNT)?;
+        if hcnt <= RESET_FS_SCL_HCNT || lcnt <= RESET_FS_SCL_LCNT {
+            self.mmio
+                .write_u32(REG_IC_FS_SCL_HCNT, DEFAULT_FS_SCL_HCNT)?;
+            self.mmio
+                .write_u32(REG_IC_FS_SCL_LCNT, DEFAULT_FS_SCL_LCNT)?;
+        }
+        let sda_hold = self.mmio.read_u32(REG_IC_SDA_HOLD)?;
+        if sda_hold <= RESET_SDA_HOLD {
+            self.mmio.write_u32(REG_IC_SDA_HOLD, DEFAULT_SDA_HOLD)?;
+        }
+        Ok(())
+    }
+
+    fn wait_comp_type(&self) -> Result<(), I2cFault> {
+        let deadline = Deadline::start(self.clock, COMP_TYPE_POLL_NS);
+        loop {
+            if self.mmio.read_u32(REG_IC_COMP_TYPE)? == DESIGNWARE_COMP_TYPE {
+                return Ok(());
+            }
+            if deadline.is_expired() {
+                return Err(I2cFault::ControllerNotFound);
+            }
+        }
+    }
+
     fn set_enabled(&mut self, enable: bool) -> Result<(), I2cFault> {
         let want = u32::from(enable);
         self.mmio.write_u32(REG_IC_ENABLE, want)?;
-        let start = self.clock.now_ns();
+        let deadline = Deadline::start(self.clock, POLL_TIMEOUT_NS);
         loop {
-            let status = self.mmio.read_u32(REG_IC_ENABLE_STATUS)?;
-            if (status & 1) == want {
+            if (self.mmio.read_u32(REG_IC_ENABLE_STATUS)? & 1) == want {
                 return Ok(());
             }
-            if self.clock.now_ns().saturating_sub(start) >= POLL_TIMEOUT_NS {
+            if deadline.is_expired() {
                 return Err(I2cFault::Timeout);
             }
         }
@@ -157,27 +216,27 @@ impl<M: MmioBus> DesignWareI2c<'_, M> {
     }
 
     fn wait_tx_space(&self) -> Result<(), I2cFault> {
-        let start = self.clock.now_ns();
+        let deadline = Deadline::start(self.clock, POLL_TIMEOUT_NS);
         loop {
             self.check_abort()?;
             if (self.mmio.read_u32(REG_IC_STATUS)? & STATUS_TFNF) != 0 {
                 return Ok(());
             }
-            if self.clock.now_ns().saturating_sub(start) >= POLL_TIMEOUT_NS {
+            if deadline.is_expired() {
                 return Err(I2cFault::Timeout);
             }
         }
     }
 
     fn wait_idle(&self) -> Result<(), I2cFault> {
-        let start = self.clock.now_ns();
+        let deadline = Deadline::start(self.clock, POLL_TIMEOUT_NS);
         loop {
             self.check_abort()?;
             let status = self.mmio.read_u32(REG_IC_STATUS)?;
             if (status & STATUS_TFE) != 0 && (status & STATUS_ACTIVITY) == 0 {
                 return Ok(());
             }
-            if self.clock.now_ns().saturating_sub(start) >= POLL_TIMEOUT_NS {
+            if deadline.is_expired() {
                 return Err(I2cFault::Timeout);
             }
         }
@@ -215,7 +274,7 @@ impl<M: MmioBus> DesignWareI2c<'_, M> {
         if !read.is_empty() {
             let mut queued = 0usize;
             let mut received = 0usize;
-            let mut rx_deadline_start = self.clock.now_ns();
+            let mut rx_deadline = Deadline::start(self.clock, POLL_TIMEOUT_NS);
             while received < read.len() {
                 self.check_abort()?;
 
@@ -239,11 +298,11 @@ impl<M: MmioBus> DesignWareI2c<'_, M> {
                 if (status & STATUS_RFNE) != 0 {
                     read[received] = (self.mmio.read_u32(REG_IC_DATA_CMD)? & 0xFF) as u8;
                     received += 1;
-                    rx_deadline_start = self.clock.now_ns();
+                    rx_deadline = Deadline::start(self.clock, POLL_TIMEOUT_NS);
                     continue;
                 }
 
-                if self.clock.now_ns().saturating_sub(rx_deadline_start) >= POLL_TIMEOUT_NS {
+                if rx_deadline.is_expired() {
                     return Err(I2cFault::Timeout);
                 }
             }
@@ -406,6 +465,7 @@ mod tests {
     fn designware_wakes_d3hot_releases_lpss_reset_preserves_sda_hold_and_transfers() {
         let clock = FakeNanoClock::stepping(0, 1_000);
         let mut pmcsr = FakeMmioBus::<64>::new();
+        pmcsr.write_u32(LPSS_PCI_ID_OFFSET, 0x9C62_8086).unwrap();
         pmcsr.write_u32(LPSS_PMCSR_OFFSET, 0x0008_0003).unwrap();
 
         let mut mmio = FakeDesignWareMmio::new(true);
@@ -441,5 +501,43 @@ mod tests {
         let mut buf = [0u8; 4];
         assert_eq!(i2c.read(addr, &mut buf), Err(I2cFault::Nack));
         assert!(i2c.mmio.cleared_tx_abrt.get());
+    }
+
+    #[test]
+    fn designware_ungates_clock_replaces_silicon_reset_timings_and_enables_bar1_mse() {
+        let clock = FakeNanoClock::stepping(0, 100_000);
+        let mut pmcsr = FakeMmioBus::<64>::new();
+        // Intel Lynx Point-LP I2C1 BAR1 mirror: VID/DID = 8086:9c62, PCI CMD = 0, PMCSR = D3hot.
+        pmcsr.write_u32(LPSS_PCI_ID_OFFSET, 0x9C62_8086).unwrap();
+        pmcsr.write_u32(LPSS_PCI_CMD_OFFSET, 0x0000_0000).unwrap();
+        pmcsr.write_u32(LPSS_PMCSR_OFFSET, 0x0008_0003).unwrap();
+
+        // IC_COMP_TYPE is already readable over APB, while LPSS functional clock (`0x800`) is
+        // still gated off (`0`) and DesignWare timing regs sit at silicon reset defaults (`6/13/1`).
+        let mmio = FakeDesignWareMmio::new(false);
+        mmio.regs[REG_LPSS_PRV_CLOCK_PARAMS / 4].set(0);
+        mmio.regs[REG_IC_FS_SCL_HCNT / 4].set(6);
+        mmio.regs[REG_IC_FS_SCL_LCNT / 4].set(13);
+        mmio.regs[REG_IC_SDA_HOLD / 4].set(1);
+
+        let mut i2c = DesignWareI2c::new(mmio, &clock);
+        i2c.initialize(Some(&mut pmcsr)).unwrap();
+
+        assert_eq!(pmcsr.read_u32(LPSS_PMCSR_OFFSET).unwrap() & 0x3, 0);
+        assert_ne!(
+            pmcsr.read_u32(LPSS_PCI_CMD_OFFSET).unwrap() & PCI_CMD_MEMORY_SPACE,
+            0
+        );
+        assert_eq!(i2c.mmio.regs[REG_LPSS_PRV_RESETS / 4].get() & 0x3, 0x3);
+        assert_eq!(i2c.mmio.regs[REG_LPSS_PRV_CLOCK_PARAMS / 4].get() & 0x1, 1);
+        assert_eq!(
+            i2c.mmio.regs[REG_IC_FS_SCL_HCNT / 4].get(),
+            DEFAULT_FS_SCL_HCNT
+        );
+        assert_eq!(
+            i2c.mmio.regs[REG_IC_FS_SCL_LCNT / 4].get(),
+            DEFAULT_FS_SCL_LCNT
+        );
+        assert_eq!(i2c.mmio.regs[REG_IC_SDA_HOLD / 4].get(), DEFAULT_SDA_HOLD);
     }
 }

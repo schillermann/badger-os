@@ -13,8 +13,8 @@ pub const I2C_HID_DESC_LEN: usize = 30;
 pub const I2C_HID_BCD_VERSION: u16 = 0x0100;
 /// Maximum supported HID Report Descriptor byte length (zero-heap stack buffer limit).
 pub const MAX_REPORT_DESC_LEN: usize = 2048;
-/// Maximum supported single Input Report frame length (`NTRG0001` uses ~66..128 bytes).
-pub const MAX_INPUT_FRAME_LEN: usize = 256;
+/// Maximum supported single Input Report frame length (`NTRG0001` uses up to ~260 bytes).
+pub const MAX_INPUT_FRAME_LEN: usize = 512;
 
 /// HID-over-I²C command opcode: `RESET` (`0x01`).
 const OPCODE_RESET: u8 = 0x01;
@@ -41,7 +41,6 @@ impl I2cHidDescriptor {
         let bcd_version = u16::from_le_bytes([raw[2], raw[3]]);
         let report_desc_len = u16::from_le_bytes([raw[4], raw[5]]);
         let report_desc_reg = u16::from_le_bytes([raw[6], raw[7]]);
-        let input_reg = u16::from_le_bytes([raw[8], raw[9]]);
         let max_input_len = u16::from_le_bytes([raw[10], raw[11]]);
         let command_reg = u16::from_le_bytes([raw[16], raw[17]]);
         let vendor_id = u16::from_le_bytes([raw[20], raw[21]]);
@@ -50,13 +49,15 @@ impl I2cHidDescriptor {
         if usize::from(desc_len) != I2C_HID_DESC_LEN || bcd_version != I2C_HID_BCD_VERSION {
             return Err(I2cFault::InvalidDescriptor);
         }
+        // Per HID-over-I²C 1.0, `wInputRegister` (raw[8..10]) may legally be `0x0000` because
+        // input reports are read with a bare I²C Read; reject only invalid lengths or floating
+        // `0xFFFF` register addresses.
         if report_desc_len == 0
             || usize::from(report_desc_len) > MAX_REPORT_DESC_LEN
             || max_input_len < 3
             || usize::from(max_input_len) > MAX_INPUT_FRAME_LEN
-            || report_desc_reg == 0
-            || input_reg == 0
-            || command_reg == 0
+            || report_desc_reg == 0xFFFF
+            || command_reg == 0xFFFF
         {
             return Err(I2cFault::InvalidDescriptor);
         }
@@ -147,6 +148,15 @@ mod tests {
     }
 
     #[test]
+    fn hid_descriptor_accepts_zero_input_register_and_260_byte_frame() {
+        let mut raw = sample_ntrig_descriptor();
+        raw[8..10].copy_from_slice(&0x0000u16.to_le_bytes()); // wInputRegister = 0x0000 (legal in HID-over-I2C 1.0)
+        raw[10..12].copy_from_slice(&260u16.to_le_bytes()); // wMaxInputLength > 256
+        let desc = I2cHidDescriptor::from_bytes(&raw).unwrap();
+        assert_eq!(desc.input_frame_len(), 260);
+    }
+
+    #[test]
     fn hid_descriptor_rejects_bad_version_or_oversized_frame() {
         let mut bad_ver = sample_ntrig_descriptor();
         bad_ver[2..4].copy_from_slice(&0x0200u16.to_le_bytes());
@@ -156,7 +166,7 @@ mod tests {
         );
 
         let mut oversized = sample_ntrig_descriptor();
-        oversized[10..12].copy_from_slice(&512u16.to_le_bytes());
+        oversized[10..12].copy_from_slice(&1024u16.to_le_bytes());
         assert_eq!(
             I2cHidDescriptor::from_bytes(&oversized),
             Err(I2cFault::InvalidDescriptor)

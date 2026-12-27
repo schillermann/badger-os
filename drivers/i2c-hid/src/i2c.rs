@@ -6,7 +6,36 @@
 
 use core::fmt;
 
-use badger_x86_64::BusFault;
+use badger_x86_64::{BusFault, NanoClock};
+
+/// Crate-internal immutable monotonic nanosecond deadline & spin-wait helper (`R14`).
+pub(crate) struct Deadline<'a> {
+    clock: &'a dyn NanoClock,
+    start_ns: u64,
+    limit_ns: u64,
+}
+
+impl<'a> Deadline<'a> {
+    /// Starts a bounded deadline of `limit_ns` nanoseconds measured on `clock`.
+    pub(crate) fn start(clock: &'a dyn NanoClock, limit_ns: u64) -> Self {
+        Self {
+            clock,
+            start_ns: clock.now_ns(),
+            limit_ns,
+        }
+    }
+
+    /// Returns `true` once `limit_ns` nanoseconds have elapsed since [`Self::start`].
+    pub(crate) fn is_expired(&self) -> bool {
+        self.clock.now_ns().saturating_sub(self.start_ns) >= self.limit_ns
+    }
+
+    /// Spins until `duration_ns` nanoseconds have elapsed on `clock`.
+    pub(crate) fn wait(clock: &'a dyn NanoClock, duration_ns: u64) {
+        let deadline = Self::start(clock, duration_ns);
+        while !deadline.is_expired() {}
+    }
+}
 
 /// Validated 7-bit I²C slave address (`0x03..=0x77`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

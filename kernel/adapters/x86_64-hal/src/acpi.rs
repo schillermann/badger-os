@@ -37,7 +37,7 @@ pub const SSDT_SIGNATURE: [u8; 4] = *b"SSDT";
 /// Maximum ACPI-discovered I²C host controllers tracked in [`AcpiBoardTopology`].
 pub const MAX_ACPI_I2C_HOSTS: usize = 4;
 /// Maximum ACPI-discovered HID-over-I²C targets tracked in [`AcpiBoardTopology`].
-pub const MAX_ACPI_I2C_HID_TARGETS: usize = 16;
+pub const MAX_ACPI_I2C_HID_TARGETS: usize = 32;
 
 /// Typed fault emitted during ACPI memory access or table discovery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -352,6 +352,21 @@ impl AcpiSdtHeader {
     #[must_use]
     pub const fn revision(self) -> u8 {
         self.revision
+    }
+
+    /// Returns `true` when [`AcpiTables`] consumes this SDT signature during board discovery.
+    #[must_use]
+    pub const fn is_consumed(self) -> bool {
+        matches!(
+            self.signature,
+            MADT_SIGNATURE
+                | DMAR_SIGNATURE
+                | IVRS_SIGNATURE
+                | HPET_SIGNATURE
+                | MCFG_SIGNATURE
+                | FACP_SIGNATURE
+                | SSDT_SIGNATURE
+        )
     }
 }
 
@@ -1084,6 +1099,7 @@ pub fn extract_aml_i2c_entries(aml: &[u8], mut topology: AcpiBoardTopology) -> A
                     let dev_start = find_prev_device_op(head);
                     parse_memory32_fixed_pair(&head[dev_start..])
                 })
+                .map(|(bar0, bar1)| (bar0, bar1.or_else(|| bar0.checked_add(0x1000))))
                 .or_else(|| lpss_acpi_default_bars(bus_index));
             if let Some((bar0, bar1)) = pair {
                 if let Some(host) = AcpiI2cHost::new(bar0, bar1, bus_index) {
@@ -1923,8 +1939,12 @@ impl<D: AcpiDiscovery, M: AcpiMemory> AcpiDiscovery for ChecksumVerifiedAcpi<D, 
         for idx in 0..dir.entry_count() {
             let table_phys = dir.table_phys(&self.memory, idx)?;
             let hdr = cursor.sdt_header(table_phys)?;
-            AcpiChecksum::read_from(&self.memory, table_phys, hdr.length())?
-                .verify(table_phys, hdr.length())?;
+            // Verify only tables actually consumed by `AcpiTables`; UEFI firmware commonly mutates
+            // unrelated OEM tables (e.g. `BGRT`, `FPDT`) without recomputing their checksums.
+            if hdr.is_consumed() {
+                AcpiChecksum::read_from(&self.memory, table_phys, hdr.length())?
+                    .verify(table_phys, hdr.length())?;
+            }
         }
 
         self.origin.discover(rsdp_phys)
@@ -2233,6 +2253,30 @@ mod tests {
     }
 
     #[test]
+    fn checksum_verified_acpi_ignores_unconsumed_oem_table_with_bad_checksum() {
+        let base = 0x000E_0000u64;
+        let rsdp_phys = base;
+        let xsdt_phys = base + 0x100;
+        let madt_phys = base + 0x200;
+        let bgrt_phys = base + 0x300;
+
+        let mut fixture = AcpiFixture::<1024>::new(base);
+        fixture.install_rsdp(rsdp_phys, xsdt_phys);
+        let mut xsdt_payload = [0u8; 16];
+        xsdt_payload[0..8].copy_from_slice(&madt_phys.to_le_bytes());
+        xsdt_payload[8..16].copy_from_slice(&bgrt_phys.to_le_bytes());
+        fixture.install_sdt(xsdt_phys, XSDT_SIGNATURE, 1, &xsdt_payload);
+        fixture.install_sdt(madt_phys, MADT_SIGNATURE, 4, &[0u8; 8]);
+        fixture.install_sdt(bgrt_phys, *b"BGRT", 1, &[0u8; 20]);
+        // Simulate UEFI mutating `BGRT` status byte without updating its checksum.
+        fixture.memory.write_bytes(bgrt_phys + 40, &[0x01]).unwrap();
+
+        let mut verified =
+            ChecksumVerifiedAcpi::new(AcpiTables::new(&fixture.memory), &fixture.memory);
+        assert!(verified.discover(rsdp_phys).is_ok());
+    }
+
+    #[test]
     fn bounded_acpi_memory_rejects_reads_outside_firmware_window() {
         let mem = FakeAcpiMemory::<512>::new(0x000E_0000);
         let bounded = BoundedAcpiMemory::new(&mem, 0x000E_0000, 0x000E_0100);
@@ -2508,5 +2552,50 @@ mod tests {
             .with_i2c_hid_target(AcpiI2cHidTarget::new(0x07, I2cBusAffinity::Bus(0)).unwrap())
             .with_i2c_hid_target(AcpiI2cHidTarget::new(0x07, I2cBusAffinity::Bus(1)).unwrap());
         assert_eq!(dual.i2c_hid_target_count(), 2);
+    }
+
+    #[test]
+    fn acpi_extracts_real_surface_pro3_i2c1_single_bar_with_pmcsr_and_ntrg_0x60() {
+        // Real Microsoft Surface Pro 3 (Core i7-4650U) DSDT `I2C1` (`INT33C3`) snippet: declares a
+        // single `Memory32Fixed(0xFE10_5000, 0x1000)` in `RBUF` while `_PS0` wakes `BAR1 + 0x84`.
+        const SURFACE_PRO3_I2C1_AML: &[u8] = &[
+            0x5B, 0x82, 0x49, 0x31, 0x49, 0x32, 0x43, 0x31, 0x08, 0x5F, 0x48, 0x49, 0x44, 0x0D,
+            0x49, 0x4E, 0x54, 0x33, 0x33, 0x43, 0x33, 0x00, 0x08, 0x5F, 0x43, 0x49, 0x44, 0x0D,
+            0x49, 0x4E, 0x54, 0x33, 0x33, 0x43, 0x33, 0x00, 0x08, 0x52, 0x42, 0x55, 0x46, 0x11,
+            0x1A, 0x0A, 0x17, 0x86, 0x09, 0x00, 0x01, 0x00, 0x50, 0x10, 0xFE, 0x00, 0x10, 0x00,
+            0x00, 0x89, 0x06, 0x00, 0x0D, 0x01, 0x07, 0x00, 0x00, 0x00, 0x79, 0x00,
+        ];
+        // Real Surface Pro 3 DSDT `TCH1` (`NTRG0001` / `PNP0C50`) snippet (`slave_addr = 0x60`).
+        const SURFACE_PRO3_TCH1_AML: &[u8] = &[
+            0x5B, 0x82, 0x4C, 0x0F, 0x54, 0x43, 0x48, 0x31, 0x08, 0x5F, 0x41, 0x44, 0x52, 0x01,
+            0x08, 0x5F, 0x48, 0x49, 0x44, 0x0D, 0x4E, 0x54, 0x52, 0x47, 0x30, 0x30, 0x30, 0x31,
+            0x00, 0x08, 0x5F, 0x43, 0x49, 0x44, 0x0D, 0x50, 0x4E, 0x50, 0x30, 0x43, 0x35, 0x30,
+            0x00, 0x08, 0x5F, 0x55, 0x49, 0x44, 0x01, 0x08, 0x5F, 0x53, 0x30, 0x57, 0x0A, 0x04,
+            0x14, 0x43, 0x04, 0x5F, 0x44, 0x53, 0x4D, 0x04, 0xA0, 0x34, 0x93, 0x68, 0x11, 0x13,
+            0x0A, 0x10, 0xF7, 0xF6, 0xDF, 0x3C, 0x67, 0x42, 0x55, 0x45, 0xAD, 0x05, 0xB3, 0x0A,
+            0x3D, 0x89, 0x38, 0xDE, 0xA0, 0x15, 0x93, 0x6A, 0x00, 0xA0, 0x09, 0x93, 0x69, 0x01,
+            0xA4, 0x11, 0x03, 0x01, 0x03, 0xA1, 0x06, 0xA4, 0x11, 0x03, 0x01, 0x00, 0xA0, 0x06,
+            0x93, 0x6A, 0x01, 0xA4, 0x01, 0xA1, 0x06, 0xA4, 0x11, 0x03, 0x01, 0x00, 0x14, 0x09,
+            0x5F, 0x53, 0x54, 0x41, 0x00, 0xA4, 0x0A, 0x0F, 0x14, 0x41, 0x04, 0x5F, 0x43, 0x52,
+            0x53, 0x00, 0x08, 0x53, 0x42, 0x46, 0x49, 0x11, 0x2F, 0x0A, 0x2C, 0x8E, 0x1E, 0x00,
+            0x01, 0x00, 0x01, 0x02, 0x00, 0x00, 0x01, 0x06, 0x00, 0x40, 0x42, 0x0F, 0x00, 0x60,
+            0x00, 0x5C, 0x5F, 0x53, 0x42, 0x2E, 0x50, 0x43, 0x49, 0x30, 0x2E, 0x49, 0x32, 0x43,
+            0x31, 0x00, 0x89, 0x06, 0x00, 0x05, 0x01, 0x22, 0x00, 0x00, 0x00, 0x79, 0x00,
+        ];
+
+        let topo = extract_aml_i2c_entries(SURFACE_PRO3_I2C1_AML, AcpiBoardTopology::new(0));
+        let topo = extract_aml_i2c_entries(SURFACE_PRO3_TCH1_AML, topo);
+
+        assert_eq!(topo.i2c_host_count(), 1);
+        let host = topo.i2c_host(0).expect("Surface Pro 3 I2C1 host");
+        assert_eq!(host.mmio_phys(), 0xFE10_5000);
+        assert_eq!(host.pmcsr_phys(), Some(0xFE10_6000));
+        assert_eq!(host.bus_index(), 1);
+
+        assert_eq!(topo.i2c_hid_target_count(), 1);
+        let target = topo.i2c_hid_target(0).expect("Surface Pro 3 NTRG0001");
+        assert_eq!(target.slave_addr(), 0x60);
+        assert_eq!(target.affinity(), I2cBusAffinity::Bus(1));
+        assert!(host.matches(target.affinity()));
     }
 }
