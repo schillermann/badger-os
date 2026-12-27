@@ -555,7 +555,7 @@ pub enum DesktopCommand {
     OpenSettings,
     /// Open or focus the Trusted-Path Operator Console app (`TaskKind::OperatorConsole`, `Alt+O`).
     OpenOperatorConsole,
-    /// Cycle the visual color theme (`Calm Light -> Calm Dark -> High Contrast`).
+    /// Cycle the visual color theme ([`crate::ThemeMode`]).
     CycleTheme,
     /// Cycle the semantic readability text & focus-ring scale (`Standard -> Large -> Extra Large`).
     CycleTextScale,

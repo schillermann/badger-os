@@ -208,7 +208,7 @@ Badger OS can build a universal hybrid Legacy BIOS + UEFI Limine ISO (`target/ba
 
 5. **What to expect in the live session:**
    * **Ephemeral Passwordless Live-Demo (`Demo`):** Boots directly onto the interactive desktop with zero fake user passwords. Choosing **Log Out** (`Alt+P`) locks the volatile RAM realm and displays the real `RealmGate` Lockscreen with a single-action **`RESUME LIVE-DEMO`** button (no password required), while `Alt+O` opens the Operator Console via Trusted-Path confirmation so you can create additional password-authenticated test users and switch realms in RAM without touching SATA.
-   * **Interactive Desktop:** `badger-text` welcome note, `Alt+Space` Intent overlay (with inline calculator), `Alt+T` Split View, `badger-calc`, light/dark/high-contrast themes, `EN/DE` keyboard layout pill, and live CMOS RTC clock (`HH:MM`).
+   * **Interactive Desktop:** `badger-text` welcome note, `Alt+Space` Intent overlay (with inline calculator), `Alt+T` Split View, `badger-calc`, light/dark/high-contrast/Commodore 64 themes, `EN/DE` keyboard layout pill, and live CMOS RTC clock (`HH:MM`).
    * **Power Control (ACPI):** `Ctrl+Alt+P` (or Intent `poweroff` / `shutdown` / `herunterfahren`) powers off cleanly; `Ctrl+Alt+R` (or `reboot` / `restart` / `neustart`) reboots.
    * **Current Hardware Scope:** The default Live-Demo entry runs purely in **volatile RAM**—the internal SATA/AHCI disk is never mounted or modified. Input supports both **PS/2 (`i8042`)** keyboard/touchpad and **USB xHCI HID Boot Protocol** keyboards/mice; touchscreen, networking, audio, and multicore SMP are not enabled on bare-metal `x86_64` yet.
 

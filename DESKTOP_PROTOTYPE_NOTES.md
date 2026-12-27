@@ -13,7 +13,7 @@ Quick-resume guide to pick up work on the **Classic PC Intent-First Desktop** fr
 
 ### Documentation & Visual Reference
 * [**docs/DESKTOP_UI.md**](docs/DESKTOP_UI.md) — Full concept specification (Intent-First UX, LLM-free probabilistic engine, Single-Focus + Edge-to-Edge Fullscreen + 1-Key 2-Slot Split, Right-Side Live Task Status Rail, Structured Task Status IPC, Chord-Free `WASD` + One-Shot Command Mode).
-* [**desktop-conzept.jpeg**](desktop-conzept.jpeg) — Visual reference (calm light-mode gradient canvas, floating top-left status pill, centered white focused card, right-side status-tinted `ACTIVE TASKS` cards with progress dots).
+* [**docs/images/desktop-conzept.jpeg**](docs/images/desktop-conzept.jpeg) — Visual reference (calm light-mode gradient canvas, floating top-left status pill, centered white focused card, right-side status-tinted `ACTIVE TASKS` cards with progress dots).
 * [**docs/ROADMAP.md**](docs/ROADMAP.md) — Updated with **Phase 6: Classic PC Intent-First Desktop & Live Task Status Rail**.
 
 ### Implemented Crates (`#![no_std]`, `#![forbid(unsafe_code)]`, Zero-Heap)

@@ -2051,7 +2051,7 @@ pub enum InstallerCommand {
     SelectLanguage(InstallerLanguage),
     /// Toggle installer language (`EN` <-> `DE`) from the top-left Status Pill (`EN/DE` or `L`).
     CycleLanguage,
-    /// Cycle the visual color theme (`Calm Light -> Calm Dark -> High Contrast`, `Alt+H` or `H`).
+    /// Cycle the visual color theme ([`crate::ThemeMode`], `Alt+H` or `H`).
     CycleTheme,
     /// Activate the primary action button on the current step (`Continue` / `Install` / `Restart`).
     ActivatePrimary,
