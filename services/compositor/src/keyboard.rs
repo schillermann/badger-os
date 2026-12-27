@@ -8,7 +8,7 @@
 
 use crate::font::{Font, RoundedBox, RoundedOutline, SystemFont};
 use crate::scene::{KeyCap, KeyCode, KeyStroke, Modifiers};
-use crate::surface::{ClippedFramebuffer, Color, Drawable, Framebuffer, Rect};
+use crate::surface::{ClippedFramebuffer, Color, DisplayScale, Drawable, Framebuffer, Rect};
 use crate::theme::DesktopTheme;
 
 /// Number of horizontal rows in [`VirtualKeyboard`].
@@ -116,17 +116,163 @@ pub enum VirtualKeyboardLayout {
     DeQwertz,
 }
 
+/// Maximum simultaneous pressed/flashing keys tracked independently on [`VirtualKeyboard`].
+const MAX_ACTIVE_KEYS: usize = 4;
+/// Logical pixel drag threshold before [`TouchSwipe`] emits a cardinal arrow step (`24 px` at `1×`).
+const SWIPE_BASE_THRESHOLD_PX: u32 = 24;
+
+/// Immutable hardware-blind multi-touch contact identifier (`R14`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct TouchId(u16);
+
+impl TouchId {
+    /// Primary single-finger contact identifier for single-touch controllers and tests.
+    pub const PRIMARY: Self = Self(0);
+
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(raw: u16) -> Self {
+        Self(raw)
+    }
+
+    /// Raw numeric contact identifier.
+    #[must_use]
+    pub const fn raw(self) -> u16 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SwipeState {
+    Idle,
+    Pending { id: TouchId, x: u32, y: u32 },
+    Swiping { id: TouchId, x: u32, y: u32 },
+}
+
+/// Minimal 2-field directional touch-swipe gesture emitting cardinal [`KeyCode`] arrows once a
+/// viewport drag exceeds `threshold_px`, re-anchoring after each emission for continuous multi-turn
+/// swipes without lifting the finger (`R14`).
+///
+/// Defers plain viewport clicks to [`Self::finish`] so starting a swipe over an interactive
+/// control never triggers an accidental tap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TouchSwipe {
+    threshold_px: u32,
+    state: SwipeState,
+}
+
+impl TouchSwipe {
+    /// Code-free primary constructor.
+    #[must_use]
+    const fn from_parts(threshold_px: u32, state: SwipeState) -> Self {
+        Self {
+            threshold_px,
+            state,
+        }
+    }
+
+    /// Secondary constructor clamping `threshold_px` to `>= 1`.
+    #[must_use]
+    pub const fn new(threshold_px: u32) -> Self {
+        let clamped = if threshold_px == 0 { 1 } else { threshold_px };
+        Self::from_parts(clamped, SwipeState::Idle)
+    }
+
+    /// Secondary constructor scaling [`SWIPE_BASE_THRESHOLD_PX`] to physical display density.
+    #[must_use]
+    pub const fn with_scale(display_scale: DisplayScale) -> Self {
+        Self::new(SWIPE_BASE_THRESHOLD_PX.saturating_mul(display_scale.factor()))
+    }
+
+    /// Starts tracking a viewport contact at `(x, y)` (latest-finger-wins so a dropped hardware
+    /// release can never wedge future viewport gestures).
+    pub fn begin(&mut self, id: TouchId, x: u32, y: u32) {
+        self.state = SwipeState::Pending { id, x, y };
+    }
+
+    /// Advances an active swipe for `id`, emitting a cardinal arrow and re-anchoring whenever the
+    /// drag exceeds `threshold_px`.
+    pub fn advance(&mut self, id: TouchId, x: u32, y: u32) -> Option<KeyCode> {
+        let (active_id, ax, ay) = match self.state {
+            SwipeState::Idle => return None,
+            SwipeState::Pending { id, x, y } | SwipeState::Swiping { id, x, y } => (id, x, y),
+        };
+        if active_id != id {
+            return None;
+        }
+        let dx = i64::from(x) - i64::from(ax);
+        let dy = i64::from(y) - i64::from(ay);
+        let adx = dx.unsigned_abs();
+        let ady = dy.unsigned_abs();
+        if adx.max(ady) < u64::from(self.threshold_px) {
+            return None;
+        }
+        self.state = SwipeState::Swiping { id, x, y };
+        Some(if adx >= ady {
+            if dx > 0 {
+                KeyCode::ArrowRight
+            } else {
+                KeyCode::ArrowLeft
+            }
+        } else if dy > 0 {
+            KeyCode::ArrowDown
+        } else {
+            KeyCode::ArrowUp
+        })
+    }
+
+    /// Cancels tracking for `id` without emitting a tap (e.g. when dragging into the docked
+    /// keyboard panel).
+    pub fn cancel(&mut self, id: TouchId) {
+        let matches = match self.state {
+            SwipeState::Idle => false,
+            SwipeState::Pending { id: active, .. } | SwipeState::Swiping { id: active, .. } => {
+                active == id
+            }
+        };
+        if matches {
+            self.state = SwipeState::Idle;
+        }
+    }
+
+    /// Finishes tracking when `id` lifts off the glass, returning `Some((x, y))` for a plain
+    /// tap if no swipe was emitted, or `None` after a swipe.
+    pub fn finish(&mut self, id: TouchId) -> Option<(u32, u32)> {
+        match self.state {
+            SwipeState::Pending { id: active, x, y } if active == id => {
+                self.state = SwipeState::Idle;
+                Some((x, y))
+            }
+            SwipeState::Swiping { id: active, .. } if active == id => {
+                self.state = SwipeState::Idle;
+                None
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Semantic input event fed into [`VirtualKeyboard::handle`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VirtualKeyInput {
-    /// Touch contact pressed down at `(x, y)` (emits immediately and arms hold-to-repeat).
-    Press { x: u32, y: u32, now_ms: u64 },
+    /// Touch contact `id` pressed down at `(x, y)` (emits immediately and arms hold-to-repeat).
+    Press {
+        id: TouchId,
+        x: u32,
+        y: u32,
+        now_ms: u64,
+    },
     /// Stateless pointer click at `(x, y)` (emits immediately with a brief flash, no repeat).
     Click { x: u32, y: u32, now_ms: u64 },
-    /// Held touch contact moved to `(x, y)` (cancels hold/repeat if sliding off the pressed key).
-    Move { x: u32, y: u32, now_ms: u64 },
-    /// Touch contact lifted from the display.
-    Release { now_ms: u64 },
+    /// Held touch contact `id` moved to `(x, y)` (switches arrows like a D-pad or cancels hold).
+    Move {
+        id: TouchId,
+        x: u32,
+        y: u32,
+        now_ms: u64,
+    },
+    /// Touch contact `id` lifted from the display.
+    Release { id: TouchId, now_ms: u64 },
     /// Monotonic timer tick advancing flash expiration and hold-to-repeat deadlines.
     Tick { now_ms: u64 },
 }
@@ -772,7 +918,7 @@ impl StickyModifiers {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PressMode {
-    Hold,
+    Hold(TouchId),
     Click,
 }
 
@@ -782,11 +928,10 @@ struct KeyRepeat {
     stroke: KeyStroke,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum PressState {
-    #[default]
-    Idle,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeySlot {
     Held {
+        id: TouchId,
         target: KeyTarget,
         pressed_at_ms: u64,
         repeat: Option<KeyRepeat>,
@@ -797,109 +942,195 @@ enum PressState {
     },
 }
 
+impl KeySlot {
+    const fn target(self) -> KeyTarget {
+        match self {
+            Self::Held { target, .. } | Self::Flashing { target, .. } => target,
+        }
+    }
+
+    const fn matches_held(self, id: TouchId) -> bool {
+        matches!(self, Self::Held { id: slot_id, .. } if slot_id.raw() == id.raw())
+    }
+
+    const fn is_flashing(self) -> bool {
+        matches!(self, Self::Flashing { .. })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PressState {
+    slots: [Option<KeySlot>; MAX_ACTIVE_KEYS],
+}
+
 impl PressState {
-    const fn held_target(self) -> Option<KeyTarget> {
-        match self {
-            Self::Held { target, .. } => Some(target),
-            Self::Idle | Self::Flashing { .. } => None,
-        }
+    const EMPTY: Self = Self {
+        slots: [None; MAX_ACTIVE_KEYS],
+    };
+
+    fn held_target(&self, id: TouchId) -> Option<KeyTarget> {
+        self.slots.iter().flatten().find_map(|slot| match *slot {
+            KeySlot::Held {
+                id: slot_id,
+                target,
+                ..
+            } if slot_id == id => Some(target),
+            _ => None,
+        })
     }
 
-    const fn highlighted_target(self) -> Option<KeyTarget> {
-        match self {
-            Self::Idle => None,
-            Self::Held { target, .. } | Self::Flashing { target, .. } => Some(target),
-        }
+    fn is_highlighted(&self, target: KeyTarget) -> bool {
+        self.slots
+            .iter()
+            .flatten()
+            .any(|slot| slot.target() == target)
     }
 
-    const fn is_highlighted(self, target: KeyTarget) -> bool {
-        match self {
-            Self::Idle => false,
-            Self::Held { target: active, .. } | Self::Flashing { target: active, .. } => {
-                active.row == target.row && active.slot == target.slot
+    fn is_target_held(&self, target: KeyTarget) -> bool {
+        self.slots
+            .iter()
+            .flatten()
+            .any(|slot| matches!(*slot, KeySlot::Held { target: held, .. } if held == target))
+    }
+
+    fn insert_slot(&mut self, next: KeySlot) {
+        if let Some(empty) = self.slots.iter_mut().find(|slot| slot.is_none()) {
+            *empty = Some(next);
+            return;
+        }
+        if let Some(flashing) = self
+            .slots
+            .iter_mut()
+            .find(|slot| slot.is_some_and(KeySlot::is_flashing))
+        {
+            *flashing = Some(next);
+            return;
+        }
+        self.slots.copy_within(1..MAX_ACTIVE_KEYS, 0);
+        self.slots[MAX_ACTIVE_KEYS - 1] = Some(next);
+    }
+
+    fn on_press(
+        &mut self,
+        id: TouchId,
+        target: KeyTarget,
+        repeat_stroke: Option<KeyStroke>,
+        now_ms: u64,
+    ) {
+        for slot in &mut self.slots {
+            if slot.is_some_and(|s| s.matches_held(id) || (s.is_flashing() && s.target() == target))
+            {
+                *slot = None;
             }
         }
-    }
-
-    fn on_press(&mut self, target: KeyTarget, repeat_stroke: Option<KeyStroke>, now_ms: u64) {
         let repeat = repeat_stroke.map(|stroke| KeyRepeat {
             next_at_ms: now_ms.saturating_add(REPEAT_DELAY_MS),
             stroke,
         });
-        *self = Self::Held {
+        self.insert_slot(KeySlot::Held {
+            id,
             target,
             pressed_at_ms: now_ms,
             repeat,
-        };
+        });
     }
 
     fn on_click(&mut self, target: KeyTarget, now_ms: u64) {
-        *self = Self::Flashing {
+        if self.is_target_held(target) {
+            return;
+        }
+        for slot in &mut self.slots {
+            if slot.is_some_and(|s| s.is_flashing() && s.target() == target) {
+                *slot = None;
+            }
+        }
+        self.insert_slot(KeySlot::Flashing {
             target,
             until_ms: now_ms.saturating_add(PRESS_FLASH_MS),
-        };
+        });
     }
 
     fn clear(&mut self) {
-        *self = Self::Idle;
+        self.slots = [None; MAX_ACTIVE_KEYS];
     }
 
-    fn on_move(&mut self, hit: Option<KeyTarget>, now_ms: u64) -> VirtualKeyOutcome {
-        let Self::Held { target, .. } = *self else {
-            return VirtualKeyOutcome::Idle;
-        };
-        if hit == Some(target) {
-            VirtualKeyOutcome::Idle
-        } else {
-            self.on_release(now_ms)
+    fn clear_contact(&mut self, id: TouchId) {
+        for slot in &mut self.slots {
+            if slot.is_some_and(|s| s.matches_held(id)) {
+                *slot = None;
+            }
         }
     }
 
-    fn on_release(&mut self, now_ms: u64) -> VirtualKeyOutcome {
-        match *self {
-            Self::Held {
+    fn on_release(&mut self, id: TouchId, now_ms: u64) -> VirtualKeyOutcome {
+        let mut released: Option<(KeyTarget, u64)> = None;
+        for slot in &mut self.slots {
+            if let Some(KeySlot::Held {
+                id: slot_id,
                 target,
                 pressed_at_ms,
                 ..
-            } => {
-                let min_until = pressed_at_ms.saturating_add(PRESS_FLASH_MS);
-                if now_ms < min_until {
-                    *self = Self::Flashing {
-                        target,
-                        until_ms: min_until,
-                    };
-                    VirtualKeyOutcome::Idle
-                } else {
-                    *self = Self::Idle;
-                    VirtualKeyOutcome::Repaint
+            }) = *slot
+            {
+                if slot_id == id {
+                    *slot = None;
+                    released = Some((target, pressed_at_ms));
+                    break;
                 }
             }
-            Self::Idle | Self::Flashing { .. } => VirtualKeyOutcome::Idle,
+        }
+        let Some((target, pressed_at_ms)) = released else {
+            return VirtualKeyOutcome::Idle;
+        };
+        if self.is_highlighted(target) {
+            return VirtualKeyOutcome::Idle;
+        }
+        let min_until = pressed_at_ms.saturating_add(PRESS_FLASH_MS);
+        if now_ms < min_until {
+            self.insert_slot(KeySlot::Flashing {
+                target,
+                until_ms: min_until,
+            });
+            VirtualKeyOutcome::Idle
+        } else {
+            VirtualKeyOutcome::Repaint
         }
     }
 
     fn tick(&mut self, now_ms: u64) -> VirtualKeyOutcome {
-        match *self {
-            Self::Flashing { until_ms, .. } if now_ms >= until_ms => {
-                *self = Self::Idle;
-                VirtualKeyOutcome::Repaint
-            }
-            Self::Held {
-                target,
-                pressed_at_ms,
-                repeat: Some(rep),
-            } if now_ms >= rep.next_at_ms => {
-                *self = Self::Held {
+        let mut expired = false;
+        let mut emitted: Option<KeyStroke> = None;
+        for slot in &mut self.slots {
+            match *slot {
+                Some(KeySlot::Flashing { until_ms, .. }) if now_ms >= until_ms => {
+                    *slot = None;
+                    expired = true;
+                }
+                Some(KeySlot::Held {
+                    id,
                     target,
                     pressed_at_ms,
-                    repeat: Some(KeyRepeat {
-                        next_at_ms: now_ms.saturating_add(REPEAT_INTERVAL_MS),
-                        stroke: rep.stroke,
-                    }),
-                };
-                VirtualKeyOutcome::Emit(rep.stroke)
+                    repeat: Some(rep),
+                }) if emitted.is_none() && now_ms >= rep.next_at_ms => {
+                    *slot = Some(KeySlot::Held {
+                        id,
+                        target,
+                        pressed_at_ms,
+                        repeat: Some(KeyRepeat {
+                            next_at_ms: now_ms.saturating_add(REPEAT_INTERVAL_MS),
+                            stroke: rep.stroke,
+                        }),
+                    });
+                    emitted = Some(rep.stroke);
+                }
+                _ => {}
             }
-            _ => VirtualKeyOutcome::Idle,
+        }
+        match (emitted, expired) {
+            (Some(stroke), true) => VirtualKeyOutcome::EmitAndRepaint(stroke),
+            (Some(stroke), false) => VirtualKeyOutcome::Emit(stroke),
+            (None, true) => VirtualKeyOutcome::Repaint,
+            (None, false) => VirtualKeyOutcome::Idle,
         }
     }
 }
@@ -996,7 +1227,7 @@ impl VirtualKeyboard {
             layout,
             layer: VirtualKeyLayer::Letters,
             modifiers: StickyModifiers::NONE,
-            press: PressState::Idle,
+            press: PressState::EMPTY,
         }
     }
 
@@ -1014,32 +1245,35 @@ impl VirtualKeyboard {
     /// Processes a touch/pointer or timer [`VirtualKeyInput`] inside `panel`.
     pub fn handle(&mut self, panel: Rect, input: VirtualKeyInput) -> VirtualKeyOutcome {
         match input {
-            VirtualKeyInput::Press { x, y, now_ms } => {
-                self.activate_at(panel, x, y, now_ms, PressMode::Hold)
+            VirtualKeyInput::Press { id, x, y, now_ms } => {
+                self.activate_at(panel, x, y, now_ms, PressMode::Hold(id))
             }
             VirtualKeyInput::Click { x, y, now_ms } => {
                 self.activate_at(panel, x, y, now_ms, PressMode::Click)
             }
-            VirtualKeyInput::Move { x, y, now_ms } => {
+            VirtualKeyInput::Move { id, x, y, now_ms } => {
+                let Some(held) = self.press.held_target(id) else {
+                    return VirtualKeyOutcome::Idle;
+                };
                 let hit =
                     KeyGrid::for_panel(panel).and_then(|grid| grid.hit_test(self.rows(), x, y));
-                if let (Some(held), Some(placed)) = (self.press.held_target(), hit) {
-                    if placed.target != held
-                        && placed.kind.is_arrow()
-                        && self.kind_at(held).is_some_and(KeyKind::is_arrow)
-                    {
-                        return self.activate_placed(placed, now_ms, PressMode::Hold);
+                if let Some(placed) = hit {
+                    if placed.target == held {
+                        return VirtualKeyOutcome::Idle;
+                    }
+                    if placed.kind.is_arrow() && self.kind_at(held).is_some_and(KeyKind::is_arrow) {
+                        return self.activate_placed(placed, now_ms, PressMode::Hold(id));
                     }
                 }
-                self.press.on_move(hit.map(|placed| placed.target), now_ms)
+                self.press.on_release(id, now_ms)
             }
-            VirtualKeyInput::Release { now_ms } => self.press.on_release(now_ms),
+            VirtualKeyInput::Release { id, now_ms } => self.press.on_release(id, now_ms),
             VirtualKeyInput::Tick { now_ms } => self.press.tick(now_ms),
         }
     }
 
     /// Computes the minimal pixel rectangle inside `panel` that visually changed between `prev`
-    /// and `self` (single/pair keycap union on highlight changes, full `panel` on layout/layer or
+    /// and `self` (changed keycap union on highlight changes, full `panel` on layout/layer or
     /// sticky-modifier changes, `None` when pixels are identical).
     #[must_use]
     pub fn dirty_region(&self, panel: Rect, prev: Self) -> Option<Rect> {
@@ -1052,15 +1286,14 @@ impl VirtualKeyboard {
         {
             return Some(panel);
         }
-        let before = prev.press.highlighted_target();
-        let after = self.press.highlighted_target();
-        if before == after {
+        if self.press == prev.press {
             return None;
         }
         let grid = KeyGrid::for_panel(panel)?;
         let mut dirty: Option<Rect> = None;
         grid.for_each(self.rows(), |placed| {
-            if Some(placed.target) == before || Some(placed.target) == after {
+            if self.press.is_highlighted(placed.target) != prev.press.is_highlighted(placed.target)
+            {
                 dirty = Some(match dirty {
                     Some(existing) => existing.union(placed.rect),
                     None => placed.rect,
@@ -1170,19 +1403,16 @@ impl VirtualKeyboard {
         mode: PressMode,
     ) -> VirtualKeyOutcome {
         match placed.kind {
-            KeyKind::Shift => {
-                self.modifiers.toggle_shift();
-                self.press.clear();
-                VirtualKeyOutcome::Repaint
-            }
-            KeyKind::Ctrl => {
-                self.modifiers.toggle_ctrl();
-                self.press.clear();
-                VirtualKeyOutcome::Repaint
-            }
-            KeyKind::Alt => {
-                self.modifiers.toggle_alt();
-                self.press.clear();
+            KeyKind::Shift | KeyKind::Ctrl | KeyKind::Alt => {
+                match placed.kind {
+                    KeyKind::Shift => self.modifiers.toggle_shift(),
+                    KeyKind::Ctrl => self.modifiers.toggle_ctrl(),
+                    KeyKind::Alt => self.modifiers.toggle_alt(),
+                    _ => {}
+                }
+                if let PressMode::Hold(id) = mode {
+                    self.press.clear_contact(id);
+                }
                 VirtualKeyOutcome::Repaint
             }
             KeyKind::Symbols => {
@@ -1196,10 +1426,10 @@ impl VirtualKeyboard {
                 };
                 self.modifiers.clear_one_shot();
                 match mode {
-                    PressMode::Hold => {
+                    PressMode::Hold(id) => {
                         let repeat = (placed.kind.is_repeatable() && stroke.modifiers().is_plain())
                             .then_some(stroke);
-                        self.press.on_press(placed.target, repeat, now_ms);
+                        self.press.on_press(id, placed.target, repeat, now_ms);
                     }
                     PressMode::Click => self.press.on_click(placed.target, now_ms),
                 }
@@ -1208,7 +1438,7 @@ impl VirtualKeyboard {
         }
     }
 
-    const fn key_tone(&self, placed: PlacedKey) -> KeyTone {
+    fn key_tone(&self, placed: PlacedKey) -> KeyTone {
         if matches!(placed.kind, KeyKind::Shift) && self.modifiers.shift.is_locked() {
             return KeyTone::Locked;
         }
@@ -1555,6 +1785,7 @@ mod tests {
             kbd.handle(
                 small,
                 VirtualKeyInput::Press {
+                    id: TouchId::PRIMARY,
                     x: ax,
                     y: ay,
                     now_ms: 1000
@@ -1578,7 +1809,13 @@ mod tests {
         );
         // Quick lift at +40ms preserves minimum flash until 1000 + PRESS_FLASH_MS.
         assert_eq!(
-            kbd.handle(small, VirtualKeyInput::Release { now_ms: 1040 }),
+            kbd.handle(
+                small,
+                VirtualKeyInput::Release {
+                    id: TouchId::PRIMARY,
+                    now_ms: 1040
+                }
+            ),
             VirtualKeyOutcome::Idle
         );
         assert_eq!(
@@ -1603,6 +1840,7 @@ mod tests {
             kbd.handle(
                 panel,
                 VirtualKeyInput::Press {
+                    id: TouchId::PRIMARY,
                     x: bx,
                     y: by,
                     now_ms: 2000
@@ -1636,6 +1874,7 @@ mod tests {
             kbd.handle(
                 panel,
                 VirtualKeyInput::Move {
+                    id: TouchId::PRIMARY,
                     x: qx,
                     y: qy,
                     now_ms: 2500
@@ -1655,6 +1894,7 @@ mod tests {
         let _ = kbd.handle(
             panel,
             VirtualKeyInput::Press {
+                id: TouchId::PRIMARY,
                 x: lx,
                 y: ly,
                 now_ms: 4000,
@@ -1665,7 +1905,13 @@ mod tests {
             VirtualKeyOutcome::Emit(KeyStroke::plain(KeyCode::ArrowLeft))
         );
         assert_eq!(
-            kbd.handle(panel, VirtualKeyInput::Release { now_ms: 4450 }),
+            kbd.handle(
+                panel,
+                VirtualKeyInput::Release {
+                    id: TouchId::PRIMARY,
+                    now_ms: 4450
+                }
+            ),
             VirtualKeyOutcome::Repaint
         );
         assert_eq!(
@@ -1763,6 +2009,7 @@ mod tests {
             kbd.handle(
                 panel,
                 VirtualKeyInput::Press {
+                    id: TouchId::PRIMARY,
                     x: lx,
                     y: ly,
                     now_ms: 100
@@ -1775,6 +2022,7 @@ mod tests {
             kbd.handle(
                 panel,
                 VirtualKeyInput::Move {
+                    id: TouchId::PRIMARY,
                     x: ux,
                     y: uy,
                     now_ms: 130
@@ -1786,6 +2034,7 @@ mod tests {
             kbd.handle(
                 panel,
                 VirtualKeyInput::Move {
+                    id: TouchId::PRIMARY,
                     x: dx,
                     y: dy,
                     now_ms: 160
@@ -1798,6 +2047,7 @@ mod tests {
             kbd.handle(
                 panel,
                 VirtualKeyInput::Move {
+                    id: TouchId::PRIMARY,
                     x: sx,
                     y: sy,
                     now_ms: 350
@@ -1823,6 +2073,7 @@ mod tests {
             kbd.handle(
                 panel,
                 VirtualKeyInput::Press {
+                    id: TouchId::PRIMARY,
                     x: ax,
                     y: ay,
                     now_ms: 500
@@ -1836,6 +2087,7 @@ mod tests {
             kbd.handle(
                 panel,
                 VirtualKeyInput::Move {
+                    id: TouchId::PRIMARY,
                     x: kx,
                     y: ky,
                     now_ms: 700
@@ -1867,6 +2119,7 @@ mod tests {
         let _ = kbd.handle(
             panel,
             VirtualKeyInput::Press {
+                id: TouchId::PRIMARY,
                 x: lx,
                 y: ly,
                 now_ms: 100,
@@ -1884,6 +2137,7 @@ mod tests {
         let _ = kbd.handle(
             panel,
             VirtualKeyInput::Move {
+                id: TouchId::PRIMARY,
                 x: dx,
                 y: dy,
                 now_ms: 140,
@@ -1897,10 +2151,195 @@ mod tests {
 
         // 3. Release after flash window -> dirty rect clears ArrowDown and matches full draw.
         let before = kbd;
-        let _ = kbd.handle(panel, VirtualKeyInput::Release { now_ms: 300 });
+        let _ = kbd.handle(
+            panel,
+            VirtualKeyInput::Release {
+                id: TouchId::PRIMARY,
+                now_ms: 300,
+            },
+        );
         let dirty3 = kbd.dirty_region(panel, before).expect("release key dirty");
         kbd.draw_rect_into(&mut inc_fb, panel, dirty3, light);
         kbd.draw_into(&mut full_fb, panel, light);
         assert_eq!(inc_fb.checksum(), full_fb.checksum());
+    }
+
+    #[test]
+    fn multi_touch_tracks_independent_contacts_without_cross_cancellation() {
+        let light = DesktopTheme::for_mode(ThemeMode::Light);
+        let panel = KeyboardDock::for_screen(320, 240).panel();
+        let mut kbd = VirtualKeyboard::new(VirtualKeyboardLayout::DeQwertz);
+        let mut inc_fb = FakeFramebuffer::<{ 320 * 240 }>::new(320, 240).unwrap();
+        let mut full_fb = FakeFramebuffer::<{ 320 * 240 }>::new(320, 240).unwrap();
+        kbd.draw_into(&mut inc_fb, panel, light);
+
+        let f1 = TouchId::new(1);
+        let f2 = TouchId::new(2);
+        let (ax, ay) = kbd
+            .key_center(
+                panel,
+                VirtualKeyQuery::Key(KeyCode::Char(KeyCap::ascii_letter('a'))),
+            )
+            .unwrap();
+        let (wx, wy) = kbd
+            .key_center(
+                panel,
+                VirtualKeyQuery::Key(KeyCode::Char(KeyCap::ascii_letter('w'))),
+            )
+            .unwrap();
+
+        // Finger 1 holds 'a', Finger 2 presses 'w' simultaneously -> both highlight independently.
+        let before = kbd;
+        assert_eq!(
+            kbd.handle(
+                panel,
+                VirtualKeyInput::Press {
+                    id: f1,
+                    x: ax,
+                    y: ay,
+                    now_ms: 100
+                }
+            )
+            .stroke()
+            .and_then(KeyStroke::text),
+            Some('a')
+        );
+        if let Some(d) = kbd.dirty_region(panel, before) {
+            kbd.draw_rect_into(&mut inc_fb, panel, d, light);
+        }
+
+        let before = kbd;
+        assert_eq!(
+            kbd.handle(
+                panel,
+                VirtualKeyInput::Press {
+                    id: f2,
+                    x: wx,
+                    y: wy,
+                    now_ms: 120
+                }
+            )
+            .stroke()
+            .and_then(KeyStroke::text),
+            Some('w')
+        );
+        let d = kbd.dirty_region(panel, before).expect("second key dirty");
+        kbd.draw_rect_into(&mut inc_fb, panel, d, light);
+        kbd.draw_into(&mut full_fb, panel, light);
+        assert_eq!(inc_fb.checksum(), full_fb.checksum());
+
+        // Lifting Finger 1 clears ONLY 'a', keeping Finger 2's 'w' highlighted!
+        let before = kbd;
+        assert_eq!(
+            kbd.handle(
+                panel,
+                VirtualKeyInput::Release {
+                    id: f1,
+                    now_ms: 300
+                }
+            ),
+            VirtualKeyOutcome::Repaint
+        );
+        let d = kbd.dirty_region(panel, before).expect("clear only a");
+        kbd.draw_rect_into(&mut inc_fb, panel, d, light);
+        kbd.draw_into(&mut full_fb, panel, light);
+        assert_eq!(inc_fb.checksum(), full_fb.checksum());
+        assert_ne!(kbd.press, PressState::EMPTY);
+
+        // Lifting Finger 2 clears 'w' cleanly.
+        assert_eq!(
+            kbd.handle(
+                panel,
+                VirtualKeyInput::Release {
+                    id: f2,
+                    now_ms: 350
+                }
+            ),
+            VirtualKeyOutcome::Repaint
+        );
+        assert_eq!(kbd.press, PressState::EMPTY);
+
+        // Two fingers holding the same keycap ('a'): lifting the first emits Idle (no flicker),
+        // lifting the second clears the highlight cleanly.
+        assert_eq!(
+            kbd.handle(
+                panel,
+                VirtualKeyInput::Press {
+                    id: f1,
+                    x: ax,
+                    y: ay,
+                    now_ms: 500
+                }
+            )
+            .stroke()
+            .and_then(KeyStroke::text),
+            Some('a')
+        );
+        assert_eq!(
+            kbd.handle(
+                panel,
+                VirtualKeyInput::Press {
+                    id: f2,
+                    x: ax,
+                    y: ay,
+                    now_ms: 520
+                }
+            )
+            .stroke()
+            .and_then(KeyStroke::text),
+            Some('a')
+        );
+        assert_eq!(
+            kbd.handle(
+                panel,
+                VirtualKeyInput::Release {
+                    id: f1,
+                    now_ms: 700
+                }
+            ),
+            VirtualKeyOutcome::Idle
+        );
+        assert_eq!(
+            kbd.handle(
+                panel,
+                VirtualKeyInput::Release {
+                    id: f2,
+                    now_ms: 750
+                }
+            ),
+            VirtualKeyOutcome::Repaint
+        );
+        assert_eq!(kbd.press, PressState::EMPTY);
+    }
+
+    #[test]
+    fn touch_swipe_emits_continuous_cardinal_arrows_and_defers_plain_taps() {
+        let mut swipe = TouchSwipe::with_scale(DisplayScale::for_dimensions(2160, 1440));
+        let f1 = TouchId::new(1);
+        let f2 = TouchId::new(2);
+
+        // Plain tap below threshold (< 48 px at 2x) emits its deferred tap coordinates on finish.
+        swipe.begin(f1, 500, 400);
+        assert_eq!(swipe.advance(f1, 520, 415), None);
+        assert_eq!(swipe.finish(f2), None);
+        assert_eq!(swipe.finish(f1), Some((500, 400)));
+        assert_eq!(swipe.finish(f1), None);
+
+        // Dragging past threshold emits continuous cardinal arrows and suppresses tap on finish.
+        swipe.begin(f1, 500, 400);
+        assert_eq!(swipe.advance(f2, 800, 400), None);
+        assert_eq!(swipe.advance(f1, 560, 405), Some(KeyCode::ArrowRight));
+        assert_eq!(swipe.advance(f1, 580, 405), None);
+        assert_eq!(swipe.advance(f1, 565, 340), Some(KeyCode::ArrowUp));
+        assert_eq!(swipe.advance(f1, 500, 345), Some(KeyCode::ArrowLeft));
+        assert_eq!(swipe.advance(f1, 500, 410), Some(KeyCode::ArrowDown));
+        assert_eq!(swipe.finish(f1), None);
+        assert_eq!(swipe.advance(f1, 600, 410), None);
+
+        // Cancelling (e.g. dragging into keyboard panel) suppresses both arrows and tap.
+        swipe.begin(f1, 500, 400);
+        swipe.cancel(f1);
+        assert_eq!(swipe.advance(f1, 700, 400), None);
+        assert_eq!(swipe.finish(f1), None);
     }
 }

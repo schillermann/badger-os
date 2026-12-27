@@ -48,8 +48,8 @@ pub use font::{
     RoundedBox, RoundedOutline, ScaledFont, SmoothFont, SystemFont, TextRun, UppercaseAsciiGlyphs,
 };
 pub use keyboard::{
-    KeyboardDock, VirtualKeyInput, VirtualKeyOutcome, VirtualKeyQuery, VirtualKeyboard,
-    VirtualKeyboardLayout,
+    KeyboardDock, TouchId, TouchSwipe, VirtualKeyInput, VirtualKeyOutcome, VirtualKeyQuery,
+    VirtualKeyboard, VirtualKeyboardLayout,
 };
 pub use layer::{
     CardBody, CommandBarLayer, DesktopCompositor, ErrorModalLayer, FirstBootCompositor,

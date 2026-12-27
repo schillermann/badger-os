@@ -5,8 +5,8 @@ use core::arch::asm;
 use core::sync::atomic::{compiler_fence, Ordering};
 
 use badger_compositor::{
-    Color, DisplayScale, Framebuffer, InputEvent, KeyStroke, KeyboardDock, Rect,
-    ViewportFramebuffer, VirtualKeyInput, VirtualKeyboard, VirtualKeyboardLayout,
+    Color, DisplayScale, Framebuffer, InputEvent, KeyStroke, KeyboardDock, Rect, TouchId,
+    TouchSwipe, ViewportFramebuffer, VirtualKeyInput, VirtualKeyboard, VirtualKeyboardLayout,
     VisualPreferences,
 };
 use badger_desktop::{KeyboardLayout, ScreenSize};
@@ -321,12 +321,12 @@ pub(crate) enum ConsoleInputEvent {
     Input(InputEvent),
     /// Mouse/touchpad cursor moved to `(x, y)` without emitting a click.
     PointerMoved { x: u32, y: u32 },
-    /// Touchscreen finger touched down at `(x, y)` (immediate press — no `Tip Up` delay).
-    TouchDown { x: u32, y: u32 },
-    /// Held touchscreen finger moved to `(x, y)`.
-    TouchMoved { x: u32, y: u32 },
-    /// Touchscreen finger lifted from the display.
-    TouchUp,
+    /// Touchscreen contact `id` touched down at `(x, y)` (immediate press — no `Tip Up` delay).
+    TouchDown { id: TouchId, x: u32, y: u32 },
+    /// Held touchscreen contact `id` moved to `(x, y)`.
+    TouchMoved { id: TouchId, x: u32, y: u32 },
+    /// Touchscreen contact `id` lifted from the display.
+    TouchUp { id: TouchId },
 }
 
 /// Narrow 4-method dyn-compatible pointer & event input contract decoupling [`HardwareConsole`]
@@ -605,8 +605,10 @@ impl DockedKeyboard {
     fn handle(&mut self, panel: Rect, input: VirtualKeyInput) -> Option<KeyStroke> {
         let before = self.keyboard;
         let outcome = self.keyboard.handle(panel, input);
-        if let Some(dirty) = self.keyboard.dirty_region(panel, before) {
-            self.damage = self.damage.merge_rect(dirty);
+        if outcome.needs_repaint() {
+            if let Some(dirty) = self.keyboard.dirty_region(panel, before) {
+                self.damage = self.damage.merge_rect(dirty);
+            }
         }
         outcome.stroke()
     }
@@ -626,14 +628,16 @@ impl DockedKeyboard {
     }
 }
 
-/// Cohesive 4-field hardware console bundling framebuffer scanout, polymorphic input (`PS/2` +
-/// `USB xHCI-HID` + `I²C-HID touchscreen`), the saved-patch software cursor sprite, and an
-/// optional docked touch [`VirtualKeyboard`] (`R14`, `R15` — zero generics).
+/// Cohesive 5-field hardware console bundling framebuffer scanout, polymorphic input (`PS/2` +
+/// `USB xHCI-HID` + `I²C-HID touchscreen`), the saved-patch software cursor sprite, an optional
+/// docked touch [`VirtualKeyboard`], and viewport [`TouchSwipe`] gestures (`R14`, `R15` — zero
+/// generics).
 pub(crate) struct HardwareConsole<'s> {
     surface: &'s mut dyn PresentableSurface,
     input: &'s mut dyn KeyboardConsoleInput,
     cursor: CursorOverlay,
     keyboard: Option<DockedKeyboard>,
+    swipe: TouchSwipe,
 }
 
 impl<'s> HardwareConsole<'s> {
@@ -642,12 +646,14 @@ impl<'s> HardwareConsole<'s> {
         input: &'s mut dyn KeyboardConsoleInput,
         cursor: CursorOverlay,
         keyboard: Option<DockedKeyboard>,
+        swipe: TouchSwipe,
     ) -> Self {
         Self {
             surface,
             input,
             cursor,
             keyboard,
+            swipe,
         }
     }
 
@@ -707,39 +713,35 @@ impl<'s> HardwareConsole<'s> {
         loop {
             match self.input.next_event() {
                 Some(ConsoleInputEvent::PointerMoved { .. }) => {}
-                Some(ConsoleInputEvent::TouchMoved { x, y }) => {
+                Some(ConsoleInputEvent::TouchMoved { id, x, y }) => {
+                    if self.keyboard.is_some() && panel.contains(x, y) {
+                        self.swipe.cancel(id);
+                    } else if let Some(arrow) = self.swipe.advance(id, x, y) {
+                        return Some(InputEvent::plain(arrow));
+                    }
                     if let Some(kbd) = self.keyboard.as_mut() {
                         if let Some(stroke) =
-                            kbd.handle(panel, VirtualKeyInput::Move { x, y, now_ms })
+                            kbd.handle(panel, VirtualKeyInput::Move { id, x, y, now_ms })
                         {
                             return Some(InputEvent::Key(stroke));
                         }
                     }
                 }
-                Some(ConsoleInputEvent::TouchUp) => {
+                Some(ConsoleInputEvent::TouchUp { id }) => {
                     if let Some(kbd) = self.keyboard.as_mut() {
-                        let _ = kbd.handle(panel, VirtualKeyInput::Release { now_ms });
+                        let _ = kbd.handle(panel, VirtualKeyInput::Release { id, now_ms });
+                    }
+                    if let Some((tx, ty)) = self.swipe.finish(id) {
+                        return Some(InputEvent::PointerClick { x: tx, y: ty });
                     }
                 }
-                Some(ConsoleInputEvent::TouchDown { x, y }) => {
-                    if let Some(ev) = self.route_pointer(
-                        panel,
-                        x,
-                        y,
-                        now_ms,
-                        VirtualKeyInput::Press { x, y, now_ms },
-                    ) {
+                Some(ConsoleInputEvent::TouchDown { id, x, y }) => {
+                    if let Some(ev) = self.route_touch_down(panel, id, x, y, now_ms) {
                         return Some(ev);
                     }
                 }
                 Some(ConsoleInputEvent::Input(InputEvent::PointerClick { x, y })) => {
-                    if let Some(ev) = self.route_pointer(
-                        panel,
-                        x,
-                        y,
-                        now_ms,
-                        VirtualKeyInput::Click { x, y, now_ms },
-                    ) {
+                    if let Some(ev) = self.route_pointer_click(panel, x, y, now_ms) {
                         return Some(ev);
                     }
                 }
@@ -756,19 +758,40 @@ impl<'s> HardwareConsole<'s> {
         }
     }
 
-    fn route_pointer(
+    fn route_touch_down(
+        &mut self,
+        panel: Rect,
+        id: TouchId,
+        x: u32,
+        y: u32,
+        now_ms: u64,
+    ) -> Option<InputEvent> {
+        if let Some(kbd) = self.keyboard.as_mut() {
+            if panel.contains(x, y) {
+                self.swipe.cancel(id);
+                return kbd
+                    .handle(panel, VirtualKeyInput::Press { id, x, y, now_ms })
+                    .map(InputEvent::Key);
+            }
+            let _ = kbd.handle(panel, VirtualKeyInput::Release { id, now_ms });
+        }
+        self.swipe.begin(id, x, y);
+        None
+    }
+
+    fn route_pointer_click(
         &mut self,
         panel: Rect,
         x: u32,
         y: u32,
         now_ms: u64,
-        kbd_input: VirtualKeyInput,
     ) -> Option<InputEvent> {
         if let Some(kbd) = self.keyboard.as_mut() {
             if panel.contains(x, y) {
-                return kbd.handle(panel, kbd_input).map(InputEvent::Key);
+                return kbd
+                    .handle(panel, VirtualKeyInput::Click { x, y, now_ms })
+                    .map(InputEvent::Key);
             }
-            let _ = kbd.handle(panel, VirtualKeyInput::Release { now_ms });
         }
         Some(InputEvent::PointerClick { x, y })
     }
@@ -1028,11 +1051,13 @@ impl<'a> HardwareConsoleHost<'a> {
                 .map(|input| input as &mut dyn ConsoleInput),
             (width / 2, height / 2),
         );
+        let display_scale = DisplayScale::for_dimensions(width, height);
         let console = HardwareConsole::new(
             surface,
             &mut combined,
-            CursorOverlay::new(DisplayScale::for_dimensions(width, height)),
+            CursorOverlay::new(display_scale),
             docked_keyboard,
+            TouchSwipe::with_scale(display_scale),
         );
         Some(session(console))
     }

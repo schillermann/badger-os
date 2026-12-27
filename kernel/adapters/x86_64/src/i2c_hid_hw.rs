@@ -100,15 +100,15 @@ impl ConsoleInput for X86I2cTouchInput {
             return None;
         };
         match event {
-            TouchEvent::Tap { x, y } => {
+            TouchEvent::Tap { id, x, y } => {
                 self.cursor = (x, y);
-                Some(ConsoleInputEvent::TouchDown { x, y })
+                Some(ConsoleInputEvent::TouchDown { id, x, y })
             }
-            TouchEvent::Move { x, y } => {
+            TouchEvent::Move { id, x, y } => {
                 self.cursor = (x, y);
-                Some(ConsoleInputEvent::TouchMoved { x, y })
+                Some(ConsoleInputEvent::TouchMoved { id, x, y })
             }
-            TouchEvent::Release => Some(ConsoleInputEvent::TouchUp),
+            TouchEvent::Release { id } => Some(ConsoleInputEvent::TouchUp { id }),
         }
     }
 
