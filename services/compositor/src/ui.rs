@@ -1536,10 +1536,8 @@ impl<'a> UiLayout<'a> {
         let (tree, body) = (self.tree, self.body);
         let scale = self.ui_scale;
         let extra = scale.extra();
-        let body_font = scale.body_font();
-        let heading_font = scale.heading_font();
+        let body_h = scale.body_font().line_height();
         let base_line_h = SystemFont::new().line_height();
-        let body_h = body_font.line_height();
         let body_pad = scale.body_padding();
         let row_gap = scale.row_gap();
         let indent_step = scale.indent();
@@ -1553,9 +1551,10 @@ impl<'a> UiLayout<'a> {
         let mut stack: [Option<OpenContainer>; MAX_UI_DEPTH as usize + 1] =
             [None; MAX_UI_DEPTH as usize + 1];
         let mut depth_open = 0usize;
+        let content = StatusBarBand::new(tree, body, scale).content_body();
         let left = body.x().saturating_add(body_pad);
         let full_w = body.width().saturating_sub(body_pad.saturating_mul(2));
-        let bottom = body.bottom().saturating_sub(body_pad);
+        let bottom = content.bottom().saturating_sub(body_pad);
         let mut cursor = body.y().saturating_add(body_pad);
 
         for (i, element) in tree.elements().enumerate() {
@@ -1600,59 +1599,8 @@ impl<'a> UiLayout<'a> {
                 depth_open = depth;
                 continue;
             }
-            let (w, h) = match node {
-                UiNode::Heading(_)
-                | UiNode::EditableLine {
-                    style: TextLineStyle::Heading,
-                    ..
-                } => (
-                    width,
-                    heading_font
-                        .line_height()
-                        .saturating_add(6)
-                        .saturating_add(extra.saturating_mul(2)),
-                ),
-                UiNode::Text(_)
-                | UiNode::EditableLine {
-                    style: TextLineStyle::Body | TextLineStyle::List,
-                    ..
-                } => (width, body_h.saturating_add(4)),
-                UiNode::Action { label, .. } => (
-                    (body_font.measure_width(label.as_str())
-                        + 16u32.saturating_mul(scale.factor()))
-                    .min(width),
-                    body_h
-                        .saturating_add(13)
-                        .saturating_add(extra.saturating_mul(6)),
-                ),
-                UiNode::Input { .. } => (
-                    width,
-                    body_h
-                        .saturating_add(15)
-                        .saturating_add(extra.saturating_mul(6)),
-                ),
-                UiNode::Progress { .. } => (width, 12u32.saturating_add(extra.saturating_mul(4))),
-                UiNode::List(label) => (
-                    width,
-                    if label.is_empty() {
-                        0
-                    } else {
-                        body_h.saturating_add(4)
-                    },
-                ),
-                UiNode::Table { .. } => (width, 0),
-                UiNode::ActionGrid { .. } => (width.min(action_grid_max_w), 0),
-                UiNode::MediaSurface {
-                    width: mw,
-                    height: mh,
-                    ..
-                } => AspectFit::new(
-                    u32::from(mw).saturating_mul(scale.factor()),
-                    u32::from(mh).saturating_mul(scale.factor()),
-                )
-                .within(width, bottom.saturating_sub(cursor)),
-                UiNode::StatusBar(_) | UiNode::HeaderMeta(_) => (0, 0),
-            };
+            let (w, h) =
+                NodeMetrics::new(tree, i, scale).base_size(width, bottom.saturating_sub(cursor));
             rects[i] = Rect::new(x, cursor, w, h).intersect(body);
 
             match node {
@@ -1743,13 +1691,353 @@ impl AspectFit {
     }
 }
 
+/// Immutable single-source-of-truth metrics for one [`UiElement`] inside a [`UiTree`], shared
+/// between [`UiLayout`], [`SoftWrappedLayout`], and [`ResponsiveSplitLayout`].
+#[derive(Clone, Copy)]
+struct NodeMetrics<'a> {
+    tree: &'a UiTree,
+    index: usize,
+    ui_scale: UiScale,
+}
+
+impl<'a> NodeMetrics<'a> {
+    const fn new(tree: &'a UiTree, index: usize, ui_scale: UiScale) -> Self {
+        Self {
+            tree,
+            index,
+            ui_scale,
+        }
+    }
+
+    fn parent_node(&self) -> Option<UiNode> {
+        self.tree
+            .parent_of(self.index)
+            .and_then(|p| self.tree.get(p))
+            .map(|el| el.node())
+    }
+
+    fn base_size(&self, avail_w: u32, avail_h: u32) -> (u32, u32) {
+        let Some(element) = self.tree.get(self.index) else {
+            return (0, 0);
+        };
+        let scale = self.ui_scale;
+        let extra = scale.extra();
+        let body_font = scale.body_font();
+        let body_h = body_font.line_height();
+        let action_grid_max_w = UI_ACTION_GRID_MAX_WIDTH.saturating_mul(scale.factor());
+        match element.node() {
+            UiNode::Heading(_)
+            | UiNode::EditableLine {
+                style: TextLineStyle::Heading,
+                ..
+            } => (
+                avail_w,
+                scale
+                    .heading_font()
+                    .line_height()
+                    .saturating_add(6)
+                    .saturating_add(extra.saturating_mul(2)),
+            ),
+            UiNode::Text(_)
+            | UiNode::EditableLine {
+                style: TextLineStyle::Body | TextLineStyle::List,
+                ..
+            } => (avail_w, body_h.saturating_add(4)),
+            UiNode::Action { label, .. } => (
+                (body_font.measure_width(label.as_str()) + 16u32.saturating_mul(scale.factor()))
+                    .min(avail_w),
+                body_h
+                    .saturating_add(13)
+                    .saturating_add(extra.saturating_mul(6)),
+            ),
+            UiNode::Input { .. } => (
+                avail_w,
+                body_h
+                    .saturating_add(15)
+                    .saturating_add(extra.saturating_mul(6)),
+            ),
+            UiNode::Progress { .. } => (avail_w, 12u32.saturating_add(extra.saturating_mul(4))),
+            UiNode::List(label) => (
+                avail_w,
+                if label.is_empty() {
+                    0
+                } else {
+                    body_h.saturating_add(4)
+                },
+            ),
+            UiNode::Table { .. } => (avail_w, 0),
+            UiNode::ActionGrid { .. } => (avail_w.min(action_grid_max_w), 0),
+            UiNode::MediaSurface {
+                width: mw,
+                height: mh,
+                ..
+            } => AspectFit::new(
+                u32::from(mw).saturating_mul(scale.factor()),
+                u32::from(mh).saturating_mul(scale.factor()),
+            )
+            .within(avail_w, avail_h),
+            UiNode::StatusBar(_) | UiNode::HeaderMeta(_) => (0, 0),
+        }
+    }
+
+    fn wrap_extra_height(&self, width: u32) -> u32 {
+        let Some(element) = self.tree.get(self.index) else {
+            return 0;
+        };
+        let parent = self.parent_node();
+        if matches!(parent, Some(UiNode::Table { .. })) {
+            return 0;
+        }
+        let font = match element.node() {
+            UiNode::Heading(_)
+            | UiNode::EditableLine {
+                style: TextLineStyle::Heading,
+                ..
+            } => self.ui_scale.heading_font(),
+            UiNode::Text(_)
+            | UiNode::List(_)
+            | UiNode::EditableLine {
+                style: TextLineStyle::Body | TextLineStyle::List,
+                ..
+            } => self.ui_scale.body_font(),
+            _ => return 0,
+        };
+        let text_w = if matches!(parent, Some(UiNode::List(_))) {
+            width.saturating_sub(10)
+        } else {
+            width
+        };
+        let rows = SoftWrap::for_font(self.tree.text_of(self.index), text_w, font).line_count();
+        (rows.saturating_sub(1) as u32).saturating_mul(font.line_height().saturating_add(4))
+    }
+
+    fn sidebar_size(&self, avail_w: u32, avail_h: u32) -> (u32, u32) {
+        let (base_w, base_h) = self.base_size(avail_w, avail_h);
+        if base_h == 0 {
+            return (base_w, 0);
+        }
+        let w = match self.tree.get(self.index).map(|el| el.node()) {
+            Some(UiNode::Action { .. }) => avail_w.min(
+                UI_ACTION_GRID_MAX_WIDTH
+                    .saturating_mul(self.ui_scale.factor())
+                    .max(base_w),
+            ),
+            _ => base_w,
+        };
+        (w, base_h.saturating_add(self.wrap_extra_height(w)))
+    }
+}
+
+/// Resolved 2-column split strategy with precomputed left-column width.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SplitPlan {
+    /// Action-grid split (e.g. Calculator): elements `0..split_idx` stay in the left column while
+    /// trailing `split_idx..` (`RECENT` list) moves into the right column.
+    TrailingList { split_idx: usize, left_w: u32 },
+    /// Media-led split (e.g. Pac-Man): the root [`UiNode::MediaSurface`] claims the left column
+    /// with zero text stacked above it, while all other non-chrome details (both leading
+    /// `0..media_idx` such as score/level/lives and trailing `(media_idx + 1)..` controls/stats)
+    /// stack cleanly in the right-hand column.
+    MediaLeft {
+        media_idx: usize,
+        left_w: u32,
+        media_w: u32,
+        media_h: u32,
+    },
+}
+
+impl SplitPlan {
+    const fn left_width(self) -> u32 {
+        match self {
+            Self::TrailingList { left_w, .. } | Self::MediaLeft { left_w, .. } => left_w,
+        }
+    }
+}
+
+/// Immutable resolved 2-column geometry shared between divider placement and element rectangles.
+#[derive(Clone, Copy)]
+struct SplitColumns<'a> {
+    tree: &'a UiTree,
+    content: Rect,
+    ui_scale: UiScale,
+    plan: SplitPlan,
+}
+
+impl<'a> SplitColumns<'a> {
+    fn resolve(tree: &'a UiTree, body: Rect, ui_scale: UiScale) -> Option<Self> {
+        let min_w = UI_RESPONSIVE_SPLIT_MIN_WIDTH.saturating_mul(ui_scale.factor());
+        if body.width() < min_w {
+            return None;
+        }
+        let mut saw_action_grid = false;
+        let mut trailing_list: Option<usize> = None;
+        let mut media: Option<(usize, u16, u16)> = None;
+        for (i, element) in tree.elements().enumerate() {
+            if element.depth() == 0 {
+                match element.node() {
+                    UiNode::MediaSurface { width, height, .. } if media.is_none() => {
+                        media = Some((i, width, height));
+                    }
+                    UiNode::ActionGrid { .. } => saw_action_grid = true,
+                    UiNode::List(_) if saw_action_grid && trailing_list.is_none() => {
+                        trailing_list = Some(i);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let content = StatusBarBand::new(tree, body, ui_scale).content_body();
+        let pad = ui_scale.body_padding();
+        let gap = UI_SPLIT_COLUMN_GAP.saturating_mul(ui_scale.factor());
+        let avail_w = content
+            .width()
+            .saturating_sub(pad.saturating_mul(2).saturating_add(gap));
+        let min_col = 160u32.saturating_mul(ui_scale.factor());
+
+        let plan = if let Some((media_idx, src_w, src_h)) = media {
+            let has_side_details = tree
+                .elements()
+                .enumerate()
+                .any(|(i, el)| i != media_idx && !el.node().is_chrome_slot());
+            if !has_side_details {
+                return None;
+            }
+            let max_left = avail_w.saturating_sub(min_col);
+            let avail_h = content.height().saturating_sub(pad.saturating_mul(2));
+            let (media_w, media_h) = AspectFit::new(
+                u32::from(src_w).saturating_mul(ui_scale.factor()),
+                u32::from(src_h).saturating_mul(ui_scale.factor()),
+            )
+            .within(max_left, avail_h);
+            SplitPlan::MediaLeft {
+                media_idx,
+                left_w: media_w.max(min_col).min(max_left),
+                media_w,
+                media_h,
+            }
+        } else {
+            let split_idx = trailing_list?;
+            let left_w = UI_ACTION_GRID_MAX_WIDTH
+                .saturating_mul(ui_scale.factor())
+                .min(avail_w / 2)
+                .max(min_col);
+            SplitPlan::TrailingList { split_idx, left_w }
+        };
+
+        Some(Self {
+            tree,
+            content,
+            ui_scale,
+            plan,
+        })
+    }
+
+    fn divider_x(&self) -> u32 {
+        let pad = self.ui_scale.body_padding();
+        let gap = UI_SPLIT_COLUMN_GAP.saturating_mul(self.ui_scale.factor());
+        self.content
+            .x()
+            .saturating_add(pad)
+            .saturating_add(self.plan.left_width())
+            .saturating_add(gap / 2)
+    }
+
+    fn stack_right(&self, rects: &mut [Rect; MAX_UI_NODES], include: impl Fn(usize) -> bool) {
+        let pad = self.ui_scale.body_padding();
+        let gap = UI_SPLIT_COLUMN_GAP.saturating_mul(self.ui_scale.factor());
+        let right_x = self
+            .content
+            .x()
+            .saturating_add(pad)
+            .saturating_add(self.plan.left_width())
+            .saturating_add(gap);
+        let right_w = self
+            .content
+            .right()
+            .saturating_sub(right_x)
+            .saturating_sub(pad);
+        let row_gap = self.ui_scale.row_gap();
+        let indent_step = self.ui_scale.indent();
+        let mut cursor = self.content.y().saturating_add(pad);
+
+        for (i, element) in self.tree.elements().enumerate() {
+            if !include(i) {
+                continue;
+            }
+            if element.node().is_chrome_slot() {
+                rects[i] = Rect::new(0, 0, 0, 0);
+                continue;
+            }
+            let indent = indent_step.saturating_mul(u32::from(element.depth()));
+            let x = right_x.saturating_add(indent);
+            let avail_w = right_w.saturating_sub(indent);
+            let avail_h = self
+                .content
+                .bottom()
+                .saturating_sub(pad)
+                .saturating_sub(cursor);
+            let (w, h) =
+                NodeMetrics::new(self.tree, i, self.ui_scale).sidebar_size(avail_w, avail_h);
+            rects[i] = Rect::new(x, cursor, w, h).intersect(self.content);
+            if h > 0 {
+                cursor = cursor.saturating_add(h).saturating_add(row_gap);
+            }
+        }
+    }
+
+    fn rects(&self) -> UiRects {
+        let pad = self.ui_scale.body_padding();
+        match self.plan {
+            SplitPlan::TrailingList { split_idx, left_w } => {
+                let left_body = Rect::new(
+                    self.content.x(),
+                    self.content.y(),
+                    left_w.saturating_add(pad.saturating_mul(2)),
+                    self.content.height(),
+                )
+                .intersect(self.content);
+                let base = UiLayout::with_ui_scale(self.tree, left_body, self.ui_scale);
+                let mut rects =
+                    SoftWrappedLayout::with_ui_scale(base, self.tree, left_body, self.ui_scale)
+                        .rects();
+                self.stack_right(&mut rects.rects, |i| i >= split_idx);
+                rects
+            }
+            SplitPlan::MediaLeft {
+                media_idx,
+                media_w,
+                media_h,
+                ..
+            } => {
+                let mut rects = [Rect::new(0, 0, 0, 0); MAX_UI_NODES];
+                rects[media_idx] = Rect::new(
+                    self.content.x().saturating_add(pad),
+                    self.content.y().saturating_add(pad),
+                    media_w,
+                    media_h,
+                )
+                .intersect(self.content);
+                self.stack_right(&mut rects, |i| i != media_idx);
+                UiRects {
+                    rects,
+                    len: self.tree.len(),
+                }
+            }
+        }
+    }
+}
+
 /// [`UiGeometry`] decorator adapting layout between narrow stacked cards (50/50 split) and wide
 /// 2-column cards (Single-Focus / Fullscreen) without apps ever inspecting pixel dimensions.
 ///
-/// When `body.width() >= UI_RESPONSIVE_SPLIT_MIN_WIDTH` and the tree contains a root-level
-/// [`UiNode::ActionGrid`] followed by a trailing root-level [`UiNode::List`], the primary
-/// controls stay compact on the left while the trailing list (e.g. `RECENT`) moves into a
-/// dedicated right-hand column.
+/// When `body.width() >= UI_RESPONSIVE_SPLIT_MIN_WIDTH * ui_scale.factor()`:
+/// - If the tree contains a root-level [`UiNode::MediaSurface`] alongside other non-chrome
+///   elements (e.g. Pac-Man's score/level/lives heading and arcade sidebar), the media surface
+///   occupies the full left column while **all** accompanying details move cleanly to its right.
+/// - Otherwise, if a root-level [`UiNode::ActionGrid`] is followed by a trailing root-level
+///   [`UiNode::List`], the primary controls stay compact on the left while the trailing list
+///   (e.g. `RECENT`) moves into the right-hand column.
 #[derive(Clone, Copy, Debug)]
 pub struct ResponsiveSplitLayout<'a, L> {
     origin: L,
@@ -1776,139 +2064,19 @@ impl<'a, L> ResponsiveSplitLayout<'a, L> {
         Self::with_ui_scale(origin, tree, body, UiScale::from_text(text_scale))
     }
 
-    /// Finds the split boundary: index of a trailing root `List` when a root `ActionGrid`
-    /// or `MediaSurface` precedes it and the card body is wide enough for two columns.
-    fn split_list_index(&self) -> Option<usize> {
-        let min_w = UI_RESPONSIVE_SPLIT_MIN_WIDTH.saturating_mul(self.ui_scale.factor());
-        if self.body.width() < min_w {
-            return None;
-        }
-        let mut saw_primary = false;
-        for (i, element) in self.tree.elements().enumerate() {
-            if element.depth() == 0 {
-                match element.node() {
-                    UiNode::ActionGrid { .. } | UiNode::MediaSurface { .. } => saw_primary = true,
-                    UiNode::List(_) if saw_primary => return Some(i),
-                    _ => {}
-                }
-            }
-        }
-        None
-    }
-
-    /// Scaled width of any [`UiNode::MediaSurface`] placed before the trailing split list.
-    fn left_media_width(&self, split_idx: usize) -> u32 {
-        let mut max_w = 0u32;
-        for element in self.tree.elements().take(split_idx) {
-            if let UiNode::MediaSurface { width, .. } = element.node() {
-                max_w = max_w.max(u32::from(width).saturating_mul(self.ui_scale.factor()));
-            }
-        }
-        max_w
-    }
-
-    /// Width reserved for the left primary column when split mode is active.
-    fn left_column_width(&self, split_idx: usize) -> u32 {
-        let pad = self.ui_scale.body_padding();
-        let gap = UI_SPLIT_COLUMN_GAP.saturating_mul(self.ui_scale.factor());
-        let avail = self
-            .body
-            .width()
-            .saturating_sub(pad.saturating_mul(2).saturating_add(gap));
-        let max_left = avail / 2;
-        let min_col = 160u32.saturating_mul(self.ui_scale.factor());
-        let media_w = self.left_media_width(split_idx);
-        let cap = if media_w > max_left && avail > min_col {
-            avail.saturating_sub(min_col)
-        } else {
-            max_left
-        };
-        UI_ACTION_GRID_MAX_WIDTH
-            .saturating_mul(self.ui_scale.factor())
-            .max(media_w)
-            .min(cap)
-            .max(min_col)
-    }
-
     /// X-coordinate of the subtle vertical divider when 2-column split mode is active.
     #[must_use]
     pub fn split_divider_x(&self) -> Option<u32> {
-        let split_idx = self.split_list_index()?;
-        let pad = self.ui_scale.body_padding();
-        let gap = UI_SPLIT_COLUMN_GAP.saturating_mul(self.ui_scale.factor());
-        let left_right = self
-            .body
-            .x()
-            .saturating_add(pad)
-            .saturating_add(self.left_column_width(split_idx));
-        Some(left_right.saturating_add(gap / 2))
+        SplitColumns::resolve(self.tree, self.body, self.ui_scale).map(|cols| cols.divider_x())
     }
 }
 
 impl<L: UiGeometry> UiGeometry for ResponsiveSplitLayout<'_, L> {
     fn rects(&self) -> UiRects {
-        let Some(split_idx) = self.split_list_index() else {
-            return self.origin.rects();
-        };
-
-        let pad = self.ui_scale.body_padding();
-        let gap = UI_SPLIT_COLUMN_GAP.saturating_mul(self.ui_scale.factor());
-        let indent_step = self.ui_scale.indent();
-        let left_w = self.left_column_width(split_idx);
-        let left_body = Rect::new(
-            self.body.x(),
-            self.body.y(),
-            left_w.saturating_add(pad.saturating_mul(2)),
-            self.body.height(),
-        )
-        .intersect(self.body);
-        let right_x = self
-            .body
-            .x()
-            .saturating_add(pad)
-            .saturating_add(left_w)
-            .saturating_add(gap);
-        let right_w = self
-            .body
-            .right()
-            .saturating_sub(right_x)
-            .saturating_sub(pad);
-
-        let mut rects = UiLayout::with_ui_scale(self.tree, left_body, self.ui_scale).rects();
-        let body_h = self.ui_scale.body_font().line_height();
-        let row_h = body_h.saturating_add(4);
-        let mut cursor = self.body.y().saturating_add(pad);
-
-        for (i, slot) in rects
-            .rects
-            .iter_mut()
-            .enumerate()
-            .take(self.tree.len())
-            .skip(split_idx)
-        {
-            let Some(element) = self.tree.get(i) else {
-                continue;
-            };
-            if matches!(element.node(), UiNode::StatusBar(_) | UiNode::HeaderMeta(_)) {
-                *slot = Rect::new(0, 0, 0, 0);
-                continue;
-            }
-            let indent = indent_step.saturating_mul(u32::from(element.depth()));
-            let x = right_x.saturating_add(indent);
-            let w = right_w.saturating_sub(indent);
-            let h = match element.node() {
-                UiNode::List(label) if label.is_empty() => 0,
-                UiNode::Action { .. } => body_h
-                    .saturating_add(13)
-                    .saturating_add(self.ui_scale.extra().saturating_mul(6)),
-                _ => row_h,
-            };
-            *slot = Rect::new(x, cursor, w, h).intersect(self.body);
-            if h > 0 {
-                cursor = cursor.saturating_add(h + UI_ROW_GAP);
-            }
+        match SplitColumns::resolve(self.tree, self.body, self.ui_scale) {
+            Some(cols) => cols.rects(),
+            None => self.origin.rects(),
         }
-        rects
     }
 }
 
@@ -2147,26 +2315,6 @@ impl<'a, L> SoftWrappedLayout<'a, L> {
     pub const fn new(origin: L, tree: &'a UiTree, body: Rect, text_scale: TextScale) -> Self {
         Self::with_ui_scale(origin, tree, body, UiScale::from_text(text_scale))
     }
-
-    const fn wrap_font(&self, node: UiNode, parent: Option<UiNode>) -> Option<SystemFont> {
-        if matches!(parent, Some(UiNode::Table { .. })) {
-            return None;
-        }
-        match node {
-            UiNode::Heading(_)
-            | UiNode::EditableLine {
-                style: TextLineStyle::Heading,
-                ..
-            } => Some(self.ui_scale.heading_font()),
-            UiNode::Text(_)
-            | UiNode::List(_)
-            | UiNode::EditableLine {
-                style: TextLineStyle::Body | TextLineStyle::List,
-                ..
-            } => Some(self.ui_scale.body_font()),
-            _ => None,
-        }
-    }
 }
 
 impl<L: UiGeometry> UiGeometry for SoftWrappedLayout<'_, L> {
@@ -2175,32 +2323,16 @@ impl<L: UiGeometry> UiGeometry for SoftWrappedLayout<'_, L> {
         let mut out = base;
         let mut dy = 0u32;
 
-        for (i, element) in self.tree.elements().enumerate() {
+        for (i, _) in self.tree.elements().enumerate() {
             let Some(r) = base.get(i) else {
                 continue;
             };
             if r.is_empty() {
                 continue;
             }
-            let parent = self
-                .tree
-                .parent_of(i)
-                .and_then(|p| self.tree.get(p))
-                .map(|p| p.node());
             let shifted_y = r.y().saturating_add(dy);
-            let extra_h = if let Some(font) = self.wrap_font(element.node(), parent) {
-                let text_w = if matches!(parent, Some(UiNode::List(_))) {
-                    r.width().saturating_sub(10)
-                } else {
-                    r.width()
-                };
-                let rows = SoftWrap::for_font(self.tree.text_of(i), text_w, font).line_count();
-                let extra_rows = rows.saturating_sub(1) as u32;
-                let row_step = font.line_height().saturating_add(4);
-                extra_rows.saturating_mul(row_step)
-            } else {
-                0
-            };
+            let extra_h =
+                NodeMetrics::new(self.tree, i, self.ui_scale).wrap_extra_height(r.width());
             let grown = Rect::new(
                 r.x(),
                 shifted_y,
@@ -2212,6 +2344,57 @@ impl<L: UiGeometry> UiGeometry for SoftWrappedLayout<'_, L> {
             dy = dy.saturating_add(extra_h);
         }
         out
+    }
+}
+
+/// Immutable geometry of the bottom-pinned [`UiNode::StatusBar`] footer band inside a card body,
+/// shared by [`UiLayout`], [`ResponsiveSplitLayout`], and [`StatusBarLayout`].
+#[derive(Clone, Copy)]
+struct StatusBarBand<'a> {
+    tree: &'a UiTree,
+    body: Rect,
+    ui_scale: UiScale,
+}
+
+impl<'a> StatusBarBand<'a> {
+    const fn new(tree: &'a UiTree, body: Rect, ui_scale: UiScale) -> Self {
+        Self {
+            tree,
+            body,
+            ui_scale,
+        }
+    }
+
+    fn row_height(&self) -> u32 {
+        self.ui_scale
+            .body_font()
+            .line_height()
+            .saturating_add(8)
+            .saturating_add(self.ui_scale.extra().saturating_mul(3))
+    }
+
+    fn height(&self) -> u32 {
+        let count = self
+            .tree
+            .elements()
+            .filter(|e| matches!(e.node(), UiNode::StatusBar(_)))
+            .count() as u32;
+        count
+            .saturating_mul(self.row_height())
+            .min(self.body.height())
+    }
+
+    fn content_body(&self) -> Rect {
+        Rect::new(
+            self.body.x(),
+            self.body.y(),
+            self.body.width(),
+            self.body.height().saturating_sub(self.height()),
+        )
+    }
+
+    fn footer_top(&self) -> u32 {
+        self.body.bottom().saturating_sub(self.height())
     }
 }
 
@@ -2243,41 +2426,19 @@ impl<'a, L> StatusBarLayout<'a, L> {
     pub const fn new(origin: L, tree: &'a UiTree, body: Rect, text_scale: TextScale) -> Self {
         Self::with_ui_scale(origin, tree, body, UiScale::from_text(text_scale))
     }
-
-    /// Height in pixels of one pinned [`UiNode::StatusBar`] footer row.
-    #[must_use]
-    fn row_height(&self) -> u32 {
-        self.ui_scale
-            .body_font()
-            .line_height()
-            .saturating_add(8)
-            .saturating_add(self.ui_scale.extra().saturating_mul(3))
-    }
 }
 
 impl<L: UiGeometry> UiGeometry for StatusBarLayout<'_, L> {
     fn rects(&self) -> UiRects {
         let base = self.origin.rects();
-        let count = self
-            .tree
-            .elements()
-            .filter(|e| matches!(e.node(), UiNode::StatusBar(_)))
-            .count() as u32;
-        if count == 0 {
+        let band = StatusBarBand::new(self.tree, self.body, self.ui_scale);
+        if band.height() == 0 {
             return base;
         }
 
-        let row_h = self.row_height();
-        let footer_h = count.saturating_mul(row_h).min(self.body.height());
-        let footer_top = self.body.bottom().saturating_sub(footer_h);
-        let content_clip = Rect::new(
-            self.body.x(),
-            self.body.y(),
-            self.body.width(),
-            self.body.height().saturating_sub(footer_h),
-        );
-
-        let mut footer_y = footer_top;
+        let row_h = band.row_height();
+        let content_clip = band.content_body();
+        let mut footer_y = band.footer_top();
         let mut out = base;
         for (i, element) in self.tree.elements().enumerate() {
             if matches!(element.node(), UiNode::StatusBar(_)) {
@@ -2377,7 +2538,7 @@ impl<'a> CardUiLayout<'a> {
     /// Horizontal x-coordinate for the optional split-column divider, if two columns are active.
     #[must_use]
     pub fn split_divider_x(&self) -> Option<u32> {
-        self.split_stage().split_divider_x()
+        SplitColumns::resolve(self.tree, self.body, self.ui_scale).map(|cols| cols.divider_x())
     }
 }
 
@@ -2843,5 +3004,76 @@ mod tests {
             SoftWrap::for_font("WWWW", 20, ProportionalFakeFont).line_count(),
             2
         );
+    }
+
+    #[test]
+    fn responsive_split_places_media_details_to_right_wraps_heading_and_respects_status_band() {
+        let tree = UiTree::empty()
+            .with(
+                0,
+                UiNode::heading("SCORE 00000  BEST 00000  LVL 1  LIVES 3").unwrap(),
+            )
+            .unwrap()
+            .with(
+                0,
+                UiNode::MediaSurface {
+                    surface_id: 7,
+                    width: 304,
+                    height: 336,
+                },
+            )
+            .unwrap()
+            .with(0, UiNode::list("ARCADE").unwrap())
+            .unwrap()
+            .with(1, UiNode::action("Pause", 1).unwrap())
+            .unwrap()
+            .with(0, UiNode::status_bar("READY").unwrap())
+            .unwrap();
+
+        // Compact wide card (540px at 1x) forces the right-column heading to wrap across rows
+        // while keeping the media surface cleanly above the status bar band.
+        let body = Rect::new(0, 0, 540, 340);
+        let layout = CardUiLayout::with_ui_scale(&tree, body, UiScale::standard());
+        let div_x = layout.split_divider_x().expect("wide split active");
+        let rects = layout.rects();
+
+        let heading = rects.get(0).unwrap();
+        let media = rects.get(1).unwrap();
+        let list = rects.get(2).unwrap();
+        let status = rects.get(4).unwrap();
+
+        assert!(media.right() < div_x);
+        assert!(media.bottom() <= status.y());
+        assert!(heading.x() > div_x);
+        assert_eq!(heading.y(), media.y());
+        assert!(
+            heading.height() > UiScale::standard().heading_font().line_height() + 6,
+            "long right-column heading must expand for soft-wrapped rows"
+        );
+        assert!(list.y() >= heading.bottom());
+
+        // MediaSurface takes precedence even when an ActionGrid + List precede it.
+        let mixed = UiTree::empty()
+            .with(0, UiNode::ActionGrid { columns: 2 })
+            .unwrap()
+            .with(1, UiNode::action("A", 1).unwrap())
+            .unwrap()
+            .with(0, UiNode::list("SIDE").unwrap())
+            .unwrap()
+            .with(
+                0,
+                UiNode::MediaSurface {
+                    surface_id: 9,
+                    width: 200,
+                    height: 200,
+                },
+            )
+            .unwrap();
+        let mixed_layout =
+            CardUiLayout::with_ui_scale(&mixed, Rect::new(0, 0, 640, 400), UiScale::standard());
+        let mixed_div = mixed_layout.split_divider_x().expect("mixed tree splits");
+        let mixed_rects = mixed_layout.rects();
+        assert!(mixed_rects.get(3).unwrap().right() < mixed_div);
+        assert!(mixed_rects.get(2).unwrap().x() > mixed_div);
     }
 }

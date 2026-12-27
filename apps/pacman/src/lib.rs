@@ -42,8 +42,9 @@ pub use ui::{PacmanStrings, PacmanUi};
 mod tests {
     use badger_abi::{AudioSource, LanguageTag};
     use badger_compositor::{
-        AppInput, Color, MediaSurfaceSource, Rect, ResponsiveSplitLayout, SurfaceGrant, TextScale,
-        UiFault, UiGeometry, UiLayout, UiLimits, UiScale, UiTreeSource, ValidatedUiTree,
+        AppInput, CardUiLayout, Color, MediaSurfaceSource, Rect, ResponsiveSplitLayout,
+        SurfaceGrant, TextScale, UiFault, UiGeometry, UiLayout, UiLimits, UiNode, UiScale,
+        UiTreeSource, ValidatedUiTree,
     };
 
     use super::*;
@@ -452,5 +453,74 @@ mod tests {
             game.tick_effect(100 + 7 * STEP_INTERVAL_MS),
             badger_compositor::TickEffect::FullViewport
         );
+    }
+
+    #[test]
+    fn wide_card_places_all_pacman_details_right_of_maze_without_status_clip() {
+        let game = PacmanSession::with_language(LanguageTag::DE);
+        let tree = game.ui_tree().expect("tree");
+
+        let heading_idx = tree
+            .elements()
+            .position(|el| matches!(el.node(), UiNode::Heading(_)))
+            .expect("score heading");
+        let media_idx = tree
+            .elements()
+            .position(|el| matches!(el.node(), UiNode::MediaSurface { .. }))
+            .expect("pacman media surface");
+        let status_idx = tree
+            .elements()
+            .position(|el| matches!(el.node(), UiNode::StatusBar(_)))
+            .expect("status bar");
+
+        let scale = UiScale::new(2);
+        let body = Rect::new(20, 40, 1680, 620);
+        let layout = CardUiLayout::with_ui_scale(&tree, body, scale);
+        let div_x = layout
+            .split_divider_x()
+            .expect("wide card enables 2-column split");
+        let rects = layout.rects();
+
+        let heading = rects.get(heading_idx).expect("heading rect");
+        let media = rects.get(media_idx).expect("media rect");
+        let status = rects.get(status_idx).expect("status rect");
+
+        assert_eq!(media.y(), body.y() + scale.body_padding());
+        assert!(media.right() < div_x);
+        assert!(media.bottom() <= status.y());
+        assert!(heading.x() > div_x);
+        assert_eq!(heading.y(), media.y());
+
+        let mut prev_bottom = 0u32;
+        for (idx, element) in tree.elements().enumerate() {
+            if idx == media_idx || element.node().is_chrome_slot() {
+                continue;
+            }
+            let r = rects.get(idx).expect("detail rect");
+            assert!(r.x() > div_x, "detail node {idx} should sit right of maze");
+            assert!(r.y() >= prev_bottom, "detail node {idx} overlaps sibling");
+            prev_bottom = r.bottom();
+        }
+    }
+
+    #[test]
+    fn narrow_card_keeps_pacman_score_heading_stacked_above_maze() {
+        let game = PacmanSession::with_language(LanguageTag::DE);
+        let tree = game.ui_tree().expect("tree");
+
+        let heading_idx = tree
+            .elements()
+            .position(|el| matches!(el.node(), UiNode::Heading(_)))
+            .expect("score heading");
+        let media_idx = tree
+            .elements()
+            .position(|el| matches!(el.node(), UiNode::MediaSurface { .. }))
+            .expect("pacman media surface");
+
+        let body = Rect::new(0, 0, 360, 560);
+        let layout = CardUiLayout::with_ui_scale(&tree, body, UiScale::standard());
+        assert_eq!(layout.split_divider_x(), None);
+        let rects = layout.rects();
+        assert!(rects.get(media_idx).unwrap().y() >= rects.get(heading_idx).unwrap().bottom());
     }
 }
