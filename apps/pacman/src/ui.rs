@@ -126,6 +126,17 @@ impl PacmanStrings {
         self.sheet
     }
 
+    /// Localized centered banner text rendered directly over the maze for overlay phases
+    /// (`Paused` / `GameOver`), or `None` during active play.
+    #[must_use]
+    pub const fn overlay_label(self, phase: GamePhase) -> Option<&'static str> {
+        match phase {
+            GamePhase::Paused => Some(self.status_paused),
+            GamePhase::GameOver => Some(self.status_game_over),
+            _ => None,
+        }
+    }
+
     const fn mode_label(self, mode: PlayMode) -> &'static str {
         match mode {
             PlayMode::Power => self.mode_power,
@@ -134,15 +145,14 @@ impl PacmanStrings {
         }
     }
 
-    const fn status_label(self, status: StatusKind) -> &'static str {
+    const fn sidebar_status(self, status: StatusKind) -> Option<&'static str> {
         match status {
-            StatusKind::Ready => self.status_ready,
-            StatusKind::Playing => self.status_playing,
-            StatusKind::Power => self.status_power,
-            StatusKind::Paused => self.status_paused,
-            StatusKind::Dying => self.status_dying,
-            StatusKind::LevelClear => self.status_level_clear,
-            StatusKind::GameOver => self.status_game_over,
+            StatusKind::Ready => Some(self.status_ready),
+            StatusKind::Playing => Some(self.status_playing),
+            StatusKind::Power => Some(self.status_power),
+            StatusKind::Dying => Some(self.status_dying),
+            StatusKind::LevelClear => Some(self.status_level_clear),
+            StatusKind::Paused | StatusKind::GameOver => None,
         }
     }
 }
@@ -179,9 +189,10 @@ impl<const N: usize> Write for LineBuf<N> {
     }
 }
 
-/// ADR-001 declarative [`UiTreeSource`] presenting [`PacmanSession`] with its capability-gated
-/// `304×336` [`UiNode::MediaSurface`], tactile touch controls + level progress sidebar, and live
-/// status bar.
+/// ADR-001 declarative [`UiTreeSource`] presenting [`PacmanSession`] with its full-height
+/// capability-gated `304×336` [`UiNode::MediaSurface`] and tactile touch controls + live
+/// progress sidebar (without a bottom status strip beneath the maze; `PAUSED` / `GAME OVER`
+/// render centered directly over the game surface).
 #[derive(Clone, Copy)]
 pub struct PacmanUi<'a> {
     session: &'a PacmanSession,
@@ -232,7 +243,7 @@ impl UiTreeSource for PacmanUi<'_> {
             strings.sound_on_btn
         };
 
-        UiTree::empty()
+        let tree = UiTree::empty()
             .with(0, UiNode::heading(header.as_str())?)?
             .with(
                 0,
@@ -257,11 +268,12 @@ impl UiTreeSource for PacmanUi<'_> {
             .with(
                 1,
                 UiNode::text(strings.mode_label(self.session.play_mode()))?,
-            )?
-            .with(
-                0,
-                UiNode::status_bar(strings.status_label(self.session.status_kind()))?,
-            )
+            )?;
+
+        match strings.sidebar_status(self.session.status_kind()) {
+            Some(status) => tree.with(1, UiNode::text(status)?),
+            None => Ok(tree),
+        }
     }
 }
 

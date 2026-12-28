@@ -1326,13 +1326,39 @@ fn pacman_launches_via_intent_search_ticks_and_renders_media_surface() {
                 "expected Blinky red ghost in MediaSurface"
             );
 
-            // Cycling Text Size (`Standard` -> `Large` in System Settings `Alt+,`) must visibly
-            // scale up Pac-Man's rendered surface area on a roomier viewport!
-            let mut std_hd = ColorProbe::new(1920, 1080);
+            // Collapsing the docked virtual keyboard expands the viewport height; Pac-Man must
+            // scale up to use the full available height of the app window!
+            let expanded_vp = badger_compositor::KeyboardDock::for_screen_with(
+                2160,
+                1440,
+                badger_compositor::KeyboardVisibility::Expanded,
+            )
+            .viewport();
+            let collapsed_vp = badger_compositor::KeyboardDock::for_screen_with(
+                2160,
+                1440,
+                badger_compositor::KeyboardVisibility::Collapsed,
+            )
+            .viewport();
+            let mut kbd_expanded = ColorProbe::new(expanded_vp.width(), expanded_vp.height());
             let _ = gated.render_into(
-                &mut std_hd,
+                &mut kbd_expanded,
                 StatusTelemetry::without_date("12:00", false, 100),
             );
+            let mut kbd_collapsed = ColorProbe::new(collapsed_vp.width(), collapsed_vp.height());
+            let _ = gated.render_into(
+                &mut kbd_collapsed,
+                StatusTelemetry::without_date("12:00", false, 100),
+            );
+            assert!(
+                kbd_collapsed.yellow_pixels > kbd_expanded.yellow_pixels * 2,
+                "expected collapsing virtual keyboard to scale Pac-Man up to fill full card height ({} vs {})",
+                kbd_collapsed.yellow_pixels,
+                kbd_expanded.yellow_pixels,
+            );
+
+            // Cycling Text Size (`Standard` -> `Large` in System Settings `Alt+,`) continues to
+            // render Pac-Man cleanly at full card height on a 1920x1080 viewport.
             let hd_screen = ScreenSize::new(1920, 1080);
             assert!(gated.apply(InputEvent::alt(','), hd_screen));
             assert!(gated.apply(InputEvent::plain(KeyCode::ArrowDown), hd_screen));
@@ -1349,10 +1375,10 @@ fn pacman_launches_via_intent_search_ticks_and_renders_media_surface() {
                 StatusTelemetry::without_date("12:00", false, 100),
             );
             assert!(
-                large_hd.yellow_pixels > std_hd.yellow_pixels * 3,
-                "expected 2x TextScale to roughly quadruple Pac-Man's rendered pixel area ({} vs {})",
+                large_hd.yellow_pixels > probe.yellow_pixels * 2,
+                "expected 1920x1080 Pac-Man to scale well above 1024x600 ({} vs {})",
                 large_hd.yellow_pixels,
-                std_hd.yellow_pixels,
+                probe.yellow_pixels,
             );
 
             // Active Pac-Man emits live 48 kHz stereo PCM through GatedDesktop's AudioSource!

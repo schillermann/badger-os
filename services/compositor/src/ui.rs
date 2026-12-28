@@ -1689,6 +1689,23 @@ impl AspectFit {
         }
         (w as u32, h as u32)
     }
+
+    /// Scales `(self.width, self.height)` proportionally (up or down) to fill as much of
+    /// `(max_w, max_h)` as possible without exceeding either bound or distorting aspect ratio.
+    const fn fill(self, max_w: u32, max_h: u32) -> (u32, u32) {
+        if self.width == 0 || self.height == 0 || max_w == 0 || max_h == 0 {
+            return (0, 0);
+        }
+        let sw = self.width as u64;
+        let sh = self.height as u64;
+        let mw = max_w as u64;
+        let mh = max_h as u64;
+        if mw * sh <= mh * sw {
+            (mw as u32, ((mw * sh) / sw) as u32)
+        } else {
+            (((mh * sw) / sh) as u32, mh as u32)
+        }
+    }
 }
 
 /// Immutable single-source-of-truth metrics for one [`UiElement`] inside a [`UiTree`], shared
@@ -1905,11 +1922,8 @@ impl<'a> SplitColumns<'a> {
             }
             let max_left = avail_w.saturating_sub(min_col);
             let avail_h = content.height().saturating_sub(pad.saturating_mul(2));
-            let (media_w, media_h) = AspectFit::new(
-                u32::from(src_w).saturating_mul(ui_scale.factor()),
-                u32::from(src_h).saturating_mul(ui_scale.factor()),
-            )
-            .within(max_left, avail_h);
+            let (media_w, media_h) =
+                AspectFit::new(u32::from(src_w), u32::from(src_h)).fill(max_left, avail_h);
             SplitPlan::MediaLeft {
                 media_idx,
                 left_w: media_w.max(min_col).min(max_left),
@@ -3075,5 +3089,48 @@ mod tests {
         let mixed_rects = mixed_layout.rects();
         assert!(mixed_rects.get(3).unwrap().right() < mixed_div);
         assert!(mixed_rects.get(2).unwrap().x() > mixed_div);
+    }
+
+    #[test]
+    fn media_left_split_scales_media_surface_up_to_fill_full_card_height() {
+        let tree = UiTree::empty()
+            .with(0, UiNode::heading("SCORE 00000").unwrap())
+            .unwrap()
+            .with(
+                0,
+                UiNode::MediaSurface {
+                    surface_id: 7,
+                    width: 304,
+                    height: 336,
+                },
+            )
+            .unwrap()
+            .with(0, UiNode::list("ARCADE").unwrap())
+            .unwrap()
+            .with(1, UiNode::action("Pause", 1).unwrap())
+            .unwrap();
+
+        let scale = UiScale::new(2);
+        let pad = scale.body_padding();
+        let short_body = Rect::new(20, 60, 1720, 690);
+        let tall_body = Rect::new(20, 60, 1720, 1240);
+
+        let short_media = CardUiLayout::with_ui_scale(&tree, short_body, scale)
+            .rects()
+            .get(1)
+            .unwrap();
+        let tall_media = CardUiLayout::with_ui_scale(&tree, tall_body, scale)
+            .rects()
+            .get(1)
+            .unwrap();
+
+        // Both fill the entire vertical content height of their card body (scaling well past 2x).
+        assert_eq!(short_media.height(), short_body.height() - pad * 2);
+        assert_eq!(tall_media.height(), tall_body.height() - pad * 2);
+        assert!(tall_media.height() > 336 * 3);
+        assert!(tall_media.width() > short_media.width());
+        let lhs = u64::from(tall_media.width()) * 336;
+        let rhs = u64::from(tall_media.height()) * 304;
+        assert!(lhs.abs_diff(rhs) <= 336);
     }
 }

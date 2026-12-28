@@ -42,9 +42,8 @@ pub use ui::{PacmanStrings, PacmanUi};
 mod tests {
     use badger_abi::{AudioSource, LanguageTag};
     use badger_compositor::{
-        AppInput, CardUiLayout, Color, MediaSurfaceSource, Rect, ResponsiveSplitLayout,
-        SurfaceGrant, TextScale, UiFault, UiGeometry, UiLayout, UiLimits, UiNode, UiScale,
-        UiTreeSource, ValidatedUiTree,
+        AppInput, CardUiLayout, Color, MediaSurfaceSource, Rect, SurfaceGrant, UiFault, UiGeometry,
+        UiLimits, UiNode, UiScale, UiTreeSource, ValidatedUiTree,
     };
 
     use super::*;
@@ -321,31 +320,35 @@ mod tests {
     }
 
     #[test]
-    fn text_scale_grows_pacman_media_surface_preserving_aspect_ratio() {
+    fn wide_card_scales_pacman_to_full_card_height_preserving_aspect_ratio() {
         let game = PacmanSession::new();
         let tree = game.ui_tree().expect("tree");
-        let body = Rect::new(0, 0, 1400, 960);
 
-        let rect_for = |text_scale: TextScale| {
-            let scale = UiScale::from_text(text_scale);
-            let base = UiLayout::with_ui_scale(&tree, body, scale);
-            let split = ResponsiveSplitLayout::with_ui_scale(base, &tree, body, scale);
-            split.rects().get(1).expect("media surface rect")
-        };
+        let scale = UiScale::new(2);
+        let pad = scale.body_padding();
+        // Compare typical Surface Pro 3 card body height with virtual keyboard expanded vs collapsed.
+        let expanded_body = Rect::new(20, 60, 1720, 690);
+        let collapsed_body = Rect::new(20, 60, 1720, 1240);
 
-        let std_rect = rect_for(TextScale::Standard);
-        let lg_rect = rect_for(TextScale::Large);
-        let xl_rect = rect_for(TextScale::ExtraLarge);
+        let expanded_rect = CardUiLayout::with_ui_scale(&tree, expanded_body, scale)
+            .rects()
+            .get(1)
+            .expect("expanded media surface rect");
+        let collapsed_rect = CardUiLayout::with_ui_scale(&tree, collapsed_body, scale)
+            .rects()
+            .get(1)
+            .expect("collapsed media surface rect");
 
-        assert_eq!(std_rect.width(), u32::from(SURFACE_WIDTH));
-        assert_eq!(std_rect.height(), u32::from(SURFACE_HEIGHT));
-        assert_eq!(lg_rect.width(), u32::from(SURFACE_WIDTH) * 2);
-        assert_eq!(lg_rect.height(), u32::from(SURFACE_HEIGHT) * 2);
-        assert!(xl_rect.width() > lg_rect.width());
-        assert!(xl_rect.height() > lg_rect.height());
-        let lhs = u64::from(xl_rect.width()) * u64::from(SURFACE_HEIGHT);
-        let rhs = u64::from(xl_rect.height()) * u64::from(SURFACE_WIDTH);
-        assert!(lhs.abs_diff(rhs) <= u64::from(SURFACE_HEIGHT));
+        assert_eq!(expanded_rect.height(), expanded_body.height() - pad * 2);
+        assert_eq!(collapsed_rect.height(), collapsed_body.height() - pad * 2);
+        assert!(collapsed_rect.height() > u32::from(SURFACE_HEIGHT) * 3);
+        assert!(collapsed_rect.width() > expanded_rect.width());
+
+        for rect in [expanded_rect, collapsed_rect] {
+            let lhs = u64::from(rect.width()) * u64::from(SURFACE_HEIGHT);
+            let rhs = u64::from(rect.height()) * u64::from(SURFACE_WIDTH);
+            assert!(lhs.abs_diff(rhs) <= u64::from(SURFACE_HEIGHT));
+        }
     }
 
     #[test]
@@ -456,7 +459,7 @@ mod tests {
     }
 
     #[test]
-    fn wide_card_places_all_pacman_details_right_of_maze_without_status_clip() {
+    fn wide_card_places_all_pacman_details_right_of_maze_with_full_height() {
         let game = PacmanSession::with_language(LanguageTag::DE);
         let tree = game.ui_tree().expect("tree");
 
@@ -468,13 +471,15 @@ mod tests {
             .elements()
             .position(|el| matches!(el.node(), UiNode::MediaSurface { .. }))
             .expect("pacman media surface");
-        let status_idx = tree
-            .elements()
-            .position(|el| matches!(el.node(), UiNode::StatusBar(_)))
-            .expect("status bar");
+        assert!(
+            tree.elements()
+                .all(|el| !matches!(el.node(), UiNode::StatusBar(_))),
+            "Pac-Man card must not reserve a bottom StatusBar beneath the maze"
+        );
 
         let scale = UiScale::new(2);
-        let body = Rect::new(20, 40, 1680, 620);
+        let pad = scale.body_padding();
+        let body = Rect::new(20, 40, 1680, 1200);
         let layout = CardUiLayout::with_ui_scale(&tree, body, scale);
         let div_x = layout
             .split_divider_x()
@@ -483,11 +488,10 @@ mod tests {
 
         let heading = rects.get(heading_idx).expect("heading rect");
         let media = rects.get(media_idx).expect("media rect");
-        let status = rects.get(status_idx).expect("status rect");
 
-        assert_eq!(media.y(), body.y() + scale.body_padding());
+        assert_eq!(media.y(), body.y() + pad);
+        assert_eq!(media.bottom(), body.bottom() - pad);
         assert!(media.right() < div_x);
-        assert!(media.bottom() <= status.y());
         assert!(heading.x() > div_x);
         assert_eq!(heading.y(), media.y());
 
@@ -501,6 +505,97 @@ mod tests {
             assert!(r.y() >= prev_bottom, "detail node {idx} overlaps sibling");
             prev_bottom = r.bottom();
         }
+    }
+
+    #[test]
+    fn paused_and_game_over_render_centered_over_maze_and_not_below_game() {
+        let accent_bounds = |game: &PacmanSession, target: Color| -> (u32, u32, u32, u32, u32) {
+            let mut min_x = u32::MAX;
+            let mut max_x = 0u32;
+            let mut min_y = u32::MAX;
+            let mut max_y = 0u32;
+            let mut count = 0u32;
+            for y in 0..u32::from(SURFACE_HEIGHT) {
+                for x in 0..u32::from(SURFACE_WIDTH) {
+                    if game.sample(PACMAN_SURFACE_ID, x, y) == target {
+                        min_x = min_x.min(x);
+                        max_x = max_x.max(x);
+                        min_y = min_y.min(y);
+                        max_y = max_y.max(y);
+                        count += 1;
+                    }
+                }
+            }
+            (min_x, max_x, min_y, max_y, count)
+        };
+
+        // 1. Paused (EN & DE): centered yellow banner over dimmed maze, absent from UiTree.
+        let mut game = PacmanSession::new();
+        assert!(game.handle_input(AppInput::Char('p')));
+        assert_eq!(game.phase(), GamePhase::Paused);
+        let en_tree = game.ui_tree().expect("paused en tree");
+        for el in en_tree.elements() {
+            assert!(!matches!(el.node(), UiNode::StatusBar(_)));
+            assert!(!el.node().text_str().contains("PAUSED"));
+        }
+        // Outer maze corner wall is dimmed while centered yellow overlay stays full brightness.
+        assert_eq!(
+            game.sample(PACMAN_SURFACE_ID, 0, 0),
+            Color::rgb(21, 52, 127)
+        );
+        let (en_min_x, en_max_x, en_min_y, en_max_y, en_count) =
+            accent_bounds(&game, Color::rgb(255, 218, 10));
+        assert!(en_count > 400);
+        let cx = u32::from(SURFACE_WIDTH) / 2;
+        let cy = u32::from(SURFACE_HEIGHT) / 2;
+        assert!((en_min_x + en_max_x).div_ceil(2).abs_diff(cx) <= 1);
+        assert!((en_min_y + en_max_y).div_ceil(2).abs_diff(cy) <= 1);
+
+        // Switching to German widens the centered overlay symmetrically for "PAUSIERT".
+        game.set_language(LanguageTag::DE);
+        let de_tree = game.ui_tree().expect("paused de tree");
+        for el in de_tree.elements() {
+            assert!(!el.node().text_str().contains("PAUSIERT"));
+        }
+        let (de_min_x, de_max_x, de_min_y, de_max_y, de_count) =
+            accent_bounds(&game, Color::rgb(255, 218, 10));
+        assert!(de_count > en_count);
+        assert!(de_max_x - de_min_x > en_max_x - en_min_x);
+        assert!((de_min_x + de_max_x).div_ceil(2).abs_diff(cx) <= 1);
+        assert!((de_min_y + de_max_y).div_ceil(2).abs_diff(cy) <= 1);
+
+        // 2. Game Over: unpause and drive simulation until ghosts exhaust all 3 lives.
+        assert!(game.handle_input(AppInput::Char('p')));
+        assert_eq!(game.phase(), GamePhase::Playing);
+        for _ in 0..8_000 {
+            if game.phase() == GamePhase::GameOver {
+                break;
+            }
+            game.step_tick();
+        }
+        assert_eq!(game.phase(), GamePhase::GameOver);
+        let over_tree = game.ui_tree().expect("game over tree");
+        for el in over_tree.elements() {
+            assert!(!matches!(el.node(), UiNode::StatusBar(_)));
+            assert!(!el.node().text_str().contains("GAME OVER"));
+        }
+        assert_eq!(
+            game.sample(PACMAN_SURFACE_ID, 0, 0),
+            Color::rgb(21, 52, 127)
+        );
+        let (go_min_x, go_max_x, go_min_y, go_max_y, go_count) =
+            accent_bounds(&game, Color::rgb(255, 68, 68));
+        assert!(go_count > 500);
+        assert!((go_min_x + go_max_x).div_ceil(2).abs_diff(cx) <= 1);
+        assert!((go_min_y + go_max_y).div_ceil(2).abs_diff(cy) <= 1);
+
+        // Restart clears the centered Game Over overlay and restores full-brightness walls.
+        assert!(game.handle_input(AppInput::Enter));
+        assert_eq!(
+            game.sample(PACMAN_SURFACE_ID, 0, 0),
+            Color::rgb(42, 104, 255)
+        );
+        assert_eq!(accent_bounds(&game, Color::rgb(255, 68, 68)).4, 0);
     }
 
     #[test]

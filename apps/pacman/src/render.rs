@@ -3,13 +3,14 @@
 //! Computes every pixel on the fly using power-of-two tile math (`TILE_SIZE = 16`, shift by `4`)
 //! with zero framebuffer RAM overhead.
 
-use badger_compositor::{Color, MediaSurfaceSource};
+use badger_compositor::{Color, GlyphMap, MediaSurfaceSource, UppercaseAsciiGlyphs};
 
 use crate::engine::{GamePhase, PacmanSession};
 use crate::ghost::{Ghost, GhostMode};
 use crate::maze::{
     Direction, MazeLayout, Tile, FRUIT_TILE, MAZE_COLS, MAZE_ROWS, SURFACE_HEIGHT, SURFACE_WIDTH,
 };
+use crate::ui::PacmanStrings;
 
 /// Stable ADR-001 [`badger_compositor::UiNode::MediaSurface`] identifier for Pac-Man (`"PACM"`).
 pub const PACMAN_SURFACE_ID: u32 = 0x5041_434D;
@@ -22,11 +23,96 @@ const GATE_COLOR: Color = Color::rgb(255, 168, 214);
 const DOT_COLOR: Color = Color::rgb(255, 224, 178);
 const POWER_COLOR: Color = Color::rgb(255, 244, 196);
 const PACMAN_COLOR: Color = Color::rgb(255, 218, 10);
+const GAME_OVER_COLOR: Color = Color::rgb(255, 68, 68);
+const OVERLAY_BG: Color = Color::rgb(10, 14, 34);
 const EYE_WHITE: Color = Color::rgb(250, 252, 255);
 const EYE_PUPIL: Color = Color::rgb(18, 44, 170);
 const CHERRY_RED: Color = Color::rgb(236, 44, 58);
 const CHERRY_SHINE: Color = Color::rgb(255, 210, 214);
 const CHERRY_STEM: Color = Color::rgb(78, 214, 96);
+
+/// Centered arcade overlay banner painted directly over the dimmed maze for `Paused` and
+/// `GameOver` phases (immutable, zero-heap, scaled cleanly with the `MediaSurface`).
+#[derive(Clone, Copy)]
+struct PhaseOverlay {
+    label: &'static str,
+    accent: Color,
+}
+
+impl PhaseOverlay {
+    const GLYPH_SCALE: u32 = 3;
+    const GLYPH_W: u32 = 5 * Self::GLYPH_SCALE;
+    const GLYPH_H: u32 = 7 * Self::GLYPH_SCALE;
+    const GLYPH_STEP: u32 = 6 * Self::GLYPH_SCALE;
+    const BORDER: u32 = 2;
+    const PAD_X: u32 = 16;
+    const PAD_Y: u32 = 12;
+
+    const fn new(label: &'static str, accent: Color) -> Self {
+        Self { label, accent }
+    }
+
+    fn for_session(session: &PacmanSession) -> Option<Self> {
+        let phase = session.phase();
+        let label = PacmanStrings::for_language(session.language()).overlay_label(phase)?;
+        let accent = match phase {
+            GamePhase::GameOver => GAME_OVER_COLOR,
+            _ => PACMAN_COLOR,
+        };
+        Some(Self::new(label, accent))
+    }
+
+    fn sample(self, x: u32, y: u32) -> Option<Color> {
+        let chars = self.label.len() as u32;
+        if chars == 0 {
+            return None;
+        }
+        let text_w = chars
+            .saturating_mul(Self::GLYPH_STEP)
+            .saturating_sub(Self::GLYPH_SCALE);
+        let box_w = text_w.saturating_add(Self::PAD_X * 2);
+        let box_h = Self::GLYPH_H.saturating_add(Self::PAD_Y * 2);
+        let box_x = u32::from(SURFACE_WIDTH).saturating_sub(box_w) / 2;
+        let box_y = u32::from(SURFACE_HEIGHT).saturating_sub(box_h) / 2;
+
+        if x < box_x || x >= box_x + box_w || y < box_y || y >= box_y + box_h {
+            return None;
+        }
+
+        let lx = x - box_x;
+        let ly = y - box_y;
+        if lx < Self::BORDER
+            || lx >= box_w - Self::BORDER
+            || ly < Self::BORDER
+            || ly >= box_h - Self::BORDER
+        {
+            return Some(self.accent);
+        }
+
+        if (Self::PAD_X..Self::PAD_X + text_w).contains(&lx)
+            && (Self::PAD_Y..Self::PAD_Y + Self::GLYPH_H).contains(&ly)
+        {
+            let tx = lx - Self::PAD_X;
+            let ty = ly - Self::PAD_Y;
+            let char_idx = (tx / Self::GLYPH_STEP) as usize;
+            let in_char_x = tx % Self::GLYPH_STEP;
+            if in_char_x < Self::GLYPH_W {
+                if let Some(&byte) = self.label.as_bytes().get(char_idx) {
+                    let col = in_char_x / Self::GLYPH_SCALE;
+                    let row = ty / Self::GLYPH_SCALE;
+                    if UppercaseAsciiGlyphs::new()
+                        .glyph(byte as char)
+                        .is_some_and(|glyph| glyph.is_lit(col, row))
+                    {
+                        return Some(self.accent);
+                    }
+                }
+            }
+        }
+
+        Some(OVERLAY_BG)
+    }
+}
 
 /// Cohesive tile + local-pixel coordinate inside the 19×21 maze grid.
 #[derive(Clone, Copy)]
@@ -83,13 +169,20 @@ impl MediaSurfaceSource for PacmanSession {
             return BG_COLOR;
         }
 
+        let overlay = PhaseOverlay::for_session(self);
+        if let Some(banner) = overlay {
+            if let Some(pixel) = banner.sample(x, y) {
+                return pixel;
+            }
+        }
+
         let px = x as i16;
         let py = y as i16;
         let color = self
             .sample_actor(px, py)
             .unwrap_or_else(|| self.sample_maze(TilePixel::from_surface(x, y)));
 
-        if matches!(self.phase(), GamePhase::Paused | GamePhase::GameOver) {
+        if overlay.is_some() {
             dim_color(color)
         } else {
             color
