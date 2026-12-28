@@ -232,7 +232,7 @@ mod tests {
             assert_eq!(c.dac_fmt_seen, HDA_FMT_48KHZ_16BIT_STEREO);
             assert!(c.pin_eapd_enabled);
             assert_eq!(c.sd_cbl, PCM_RING_BYTES as u32);
-            assert_eq!(c.sd_lvi, 3);
+            assert_eq!(c.sd_lvi, 11);
             assert_eq!(c.sd_fmt, HDA_FMT_48KHZ_16BIT_STEREO);
             assert_eq!(c.sd_ctl_hi, OUTPUT_STREAM_TAG << SD_CTL_HI_STRM_SHIFT);
             assert_ne!(u32::from(c.sd_ctl_lo) & SD_CTL_RUN, 0);
@@ -244,9 +244,10 @@ mod tests {
         hda.set_volume(AudioVolume::clamped(50));
         assert_eq!(hda.pump(&mut tone).expect("pump"), 256);
 
+        // `write_pos` starts at `TARGET_LEAD_BYTES` (16 KiB = PCM page offset 4 -> DMA page 5).
         let mut first_sample = [0u8; 2];
         dma.borrow()
-            .read_bytes(3, 0, &mut first_sample)
+            .read_bytes(5, 0, &mut first_sample)
             .expect("read dma");
         assert_eq!(i16::from_le_bytes(first_sample), 6_000);
 
@@ -255,9 +256,17 @@ mod tests {
         assert_eq!(hda.pump(&mut tone).expect("pump muted"), 256);
         let mut muted_sample = [0xFFu8; 2];
         dma.borrow()
-            .read_bytes(3, 1024, &mut muted_sample)
+            .read_bytes(5, 1024, &mut muted_sample)
             .expect("read muted dma");
         assert_eq!(i16::from_le_bytes(muted_sample), 0);
+
+        // Simulate a heavy HiDPI frame stall where hardware `SDnLPIB` overruns `write_pos` by 4 KiB:
+        // `pump()` must immediately detect the wrap and re-anchor instead of returning 0 frames
+        // and letting hardware replay stale cyclic ring audio (doubled/echoing sound).
+        hda.unmute();
+        controller.borrow_mut().sd_lpib = 22_528;
+        let recovered = hda.pump(&mut tone).expect("pump after overrun");
+        assert_eq!(recovered, (16_384 - 1024) / PCM_FRAME_BYTES);
     }
 
     #[derive(Clone, Copy)]

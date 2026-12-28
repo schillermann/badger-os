@@ -22,25 +22,29 @@ use crate::regs::{
 };
 
 /// Total contiguous 4 KiB DMA pages required by [`IntelHdaDriver`]:
-/// - Page `0`: CORB (`0x000..0x400`) + RIRB (`0x400..0xC00`) + BDL (`0xC00..0xC40`)
-/// - Pages `1..=4`: 16 KiB cyclic PCM ring buffer (`4096` stereo 16-bit frames ≈ `85.3 ms` @ 48 kHz)
-pub const HDA_DMA_PAGES: usize = 5;
+/// - Page `0`: CORB (`0x000..0x400`) + RIRB (`0x400..0xC00`) + BDL (`0xC00..0xCC0`)
+/// - Pages `1..=12`: 48 KiB cyclic PCM ring buffer (`12_288` stereo 16-bit frames = `256 ms` @ 48 kHz)
+pub const HDA_DMA_PAGES: usize = 13;
 
 const CTRL_PAGE: usize = 0;
 const PCM_FIRST_PAGE: usize = 1;
-const PCM_PAGES: usize = 4;
+const PCM_PAGES: usize = 12;
 const CORB_OFFSET: usize = 0x000;
 const RIRB_OFFSET: usize = 0x400;
 const BDL_OFFSET: usize = 0xC00;
 
-/// Total cyclic PCM ring buffer length in bytes (`16_384` bytes = `4096` stereo frames).
+/// Total cyclic PCM ring buffer length in bytes (`49_152` bytes = `12_288` stereo frames = `256 ms`).
 pub const PCM_RING_BYTES: usize = PCM_PAGES * PAGE_SIZE;
 /// Bytes per stereo 16-bit PCM frame (`2 channels × 2 bytes = 4 bytes`).
 pub const PCM_FRAME_BYTES: usize = AUDIO_CHANNELS * 2;
-/// Target lead maintained ahead of hardware `SD_LPIB` (`8192` bytes = `2048` frames ≈ `42.7 ms`).
-const TARGET_LEAD_BYTES: usize = 8192;
-/// Lead threshold beyond which an underrun wrap is detected and the cursor re-anchors cleanly.
-const MAX_VALID_LEAD_BYTES: usize = PCM_RING_BYTES - 2048;
+/// Target lead maintained ahead of hardware `SD_LPIB` (`16_384` bytes = `4096` frames ≈ `85.3 ms`),
+/// absorbing HiDPI GOP framebuffer repaints without underrunning.
+const TARGET_LEAD_BYTES: usize = 16_384;
+/// Safety margin ahead of `SD_LPIB` when re-anchoring after a stall (`1024` bytes ≈ `5.3 ms`).
+const REANCHOR_LEAD_BYTES: usize = 1024;
+/// Upper bound on valid lead (`TARGET_LEAD_BYTES + 1024`); any overrun wrapping `lead` above this
+/// up to `~165 ms` is caught immediately instead of replaying stale cyclic ring audio.
+const MAX_VALID_LEAD_BYTES: usize = TARGET_LEAD_BYTES + 1024;
 /// Stack-light stereo frame chunk rendered per mixer iteration (`64` frames = `256` bytes, `R15`).
 const MIX_CHUNK_FRAMES: usize = 64;
 
@@ -572,8 +576,8 @@ impl PcmRing {
 
         let mut lead = (self.write_pos + PCM_RING_BYTES - lpib) % PCM_RING_BYTES;
         if lead > MAX_VALID_LEAD_BYTES {
-            self.write_pos = (lpib + 2048) % PCM_RING_BYTES;
-            lead = 2048;
+            self.write_pos = (lpib + REANCHOR_LEAD_BYTES) % PCM_RING_BYTES;
+            lead = REANCHOR_LEAD_BYTES;
         }
         if lead >= TARGET_LEAD_BYTES {
             return Ok(0);
