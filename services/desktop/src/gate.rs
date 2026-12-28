@@ -3,7 +3,7 @@
 
 use core::cell::RefCell;
 
-use badger_abi::{AudioSource, ChannelHandle, LanguageTag};
+use badger_abi::{AudioSource, AudioVolume, ChannelHandle, LanguageTag};
 use badger_compositor::{
     DisplayScale, Framebuffer, GateAuthInput, GateChrome, GateControls, GateFocus, GateGeometry,
     GateKeyControls, GatePointerControls, GatePowerMenuControls, GatePowerMenuState,
@@ -929,6 +929,18 @@ impl<'a, P, A> GatedDesktop<'a, P, A> {
             SessionPhase::Locked(gate) => gate.visual,
             SessionPhase::Active { .. } => self.env.settings.get().visual(),
         }
+    }
+
+    /// Active master audio output volume (`0..=100%`).
+    #[must_use]
+    pub fn active_audio_volume(&self) -> AudioVolume {
+        self.env.settings.audio().volume()
+    }
+
+    /// Returns `true` when master desktop audio output is muted.
+    #[must_use]
+    pub fn is_audio_muted(&self) -> bool {
+        self.env.settings.audio().is_muted()
     }
 
     /// Applies the hardware-detected physical panel [`DisplayScale`] across both the active

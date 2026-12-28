@@ -69,6 +69,9 @@ impl<G> Ring3Ps2Service<G> {
                     KeyCode::ArrowDown => 12,
                     KeyCode::ArrowLeft => 13,
                     KeyCode::ArrowRight => 14,
+                    KeyCode::VolumeUp => 15,
+                    KeyCode::VolumeDown => 16,
+                    KeyCode::VolumeMute => 17,
                 };
                 IpcMessage::words_only([OP_PS2_KEY, code_tag, mod_bits, text_word, 0, 0])
             }

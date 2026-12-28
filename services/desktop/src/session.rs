@@ -1,7 +1,7 @@
 //! Hardware-blind [`DesktopSession`] orchestrating `badger-workspace`, `badger-intent`,
 //! `badger-compositor`, and [`HostedApps`] under the closed [`DesktopFocus`] state machine.
 
-use badger_abi::{LanguageTag, TaskStatus};
+use badger_abi::{AudioVolume, LanguageTag, TaskStatus};
 use badger_calc::BudgetedCalcAnswer;
 use badger_compositor::{
     AbsentControls, AppHost, AppInput, CardBody, CardHeaderPointerControls, CardUiLayout, Chrome,
@@ -217,6 +217,18 @@ impl<'a> DesktopSession<'a> {
     #[must_use]
     pub fn visual(&self) -> VisualPreferences {
         self.settings.get().visual()
+    }
+
+    /// Active master audio output volume (`0..=100%`).
+    #[must_use]
+    pub fn audio_volume(&self) -> AudioVolume {
+        self.settings.audio().volume()
+    }
+
+    /// Returns `true` when master desktop audio output is muted.
+    #[must_use]
+    pub fn is_audio_muted(&self) -> bool {
+        self.settings.audio().is_muted()
     }
 
     fn show_error(&mut self, kind: ErrorNoticeKind) {
@@ -603,9 +615,9 @@ impl<'a> DesktopSession<'a> {
                 self.execute(DesktopCommand::ConfirmSearch, apps)
             }
             DesktopCommand::ConfirmSearch => {
-                let mut visual = self.settings.get().visual();
-                let outcome = self.intent.confirm(&mut self.workspace, &mut visual, apps);
-                self.settings.set(self.settings.get().with_visual(visual));
+                let outcome = self
+                    .intent
+                    .confirm(&mut self.workspace, self.settings, apps);
                 let mut keep_search_open = false;
                 let spawned = match outcome {
                     ProposalOutcome::Spawned(id) => Some((id, None)),
@@ -806,6 +818,9 @@ impl<'a> DesktopSession<'a> {
             DesktopCommand::ResizeFocused { dw, dh } => {
                 DesktopOutcome::from_changed(self.workspace.resize_focused(dw, dh))
             }
+            DesktopCommand::VolumeUp => DesktopOutcome::from_changed(self.settings.volume_up()),
+            DesktopCommand::VolumeDown => DesktopOutcome::from_changed(self.settings.volume_down()),
+            DesktopCommand::ToggleMute => DesktopOutcome::from_changed(self.settings.toggle_mute()),
         };
         if let Some(prev) = before_focused {
             if self.workspace.focused_id() != Some(prev) {
@@ -1154,6 +1169,8 @@ impl<'a> DesktopSession<'a> {
                 ShortcutPopupState::open(NavFocus::NavTasks.shortcut_sheet_in(strings))
             }
         };
+        let audio = self.settings.audio();
+        let telemetry = telemetry.with_audio(audio.volume().percent(), audio.is_muted());
         let mut scene = DesktopScene::new(
             &self.workspace,
             self.intent

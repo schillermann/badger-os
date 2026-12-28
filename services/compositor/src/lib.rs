@@ -61,7 +61,7 @@ pub use layer::{
 };
 pub use scene::{
     AbsentControls, AbsentGateControls, AbsentInstallerControls, AltShortcutControls,
-    AppScopedHints, BannerCopy, BusyLockControls, CappedHints, CardHeaderControls,
+    AppScopedHints, AudioTelemetry, BannerCopy, BusyLockControls, CappedHints, CardHeaderControls,
     CardHeaderPointerControls, CardTags, Chrome, ClampedListNav, CommandBarContent, CommandHints,
     ControlsChain, CyclicListNav, DesktopCommand, DesktopControls, DesktopKeyControls,
     DesktopLayoutMetrics, DesktopScene, DesktopStrings, DirectRegionControls, DiskSizeLabel,

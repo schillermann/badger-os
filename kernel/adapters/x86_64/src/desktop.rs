@@ -67,6 +67,21 @@ No password is required for Demo; all data is discarded on power off.
 - Press Alt+P for Log Out (Lockscreen) / Restart / Shut Down
 - Press Alt+? for all shortcuts";
 
+fn join_welcome_with_diag<'a>(base: &'a str, diag: &str, buf: &'a mut [u8]) -> &'a str {
+    let mut len = 0usize;
+    // Put live hardware diagnostic right at the top so it never truncates at Note's 512-byte seed cap.
+    for chunk in [diag.as_bytes(), b"\n\n", base.as_bytes()] {
+        for &b in chunk {
+            if len >= buf.len() {
+                break;
+            }
+            buf[len] = b;
+            len += 1;
+        }
+    }
+    core::str::from_utf8(&buf[..len]).unwrap_or(base)
+}
+
 type SataPartition = PartitionedBlockDevice<X86SataPort>;
 type FallbackRamDisk = FakeRamDisk<512>;
 type LiveLogStore = LogStore<&'static mut dyn StoreBlockDevice, LIVE_STORE_MAX_BLOCKS, 32, 64, 16>;
@@ -491,6 +506,10 @@ impl<'s, 'g> InteractiveDesktop<'s, 'g> {
     fn run(mut self) -> ! {
         self.console.sync_layout(self.gated.active_keyboard());
         self.console.sync_visual(self.gated.active_visual());
+        self.audio.sync_volume(
+            self.gated.active_audio_volume(),
+            self.gated.is_audio_muted(),
+        );
         self.present_full_frame();
         loop {
             let demand = self.poll_demand();
@@ -539,6 +558,10 @@ impl<'s, 'g> InteractiveDesktop<'s, 'g> {
         if changed {
             self.console.sync_layout(self.gated.active_keyboard());
             self.console.sync_visual(self.gated.active_visual());
+            self.audio.sync_volume(
+                self.gated.active_audio_volume(),
+                self.gated.is_audio_muted(),
+            );
         }
         changed
     }
@@ -576,6 +599,14 @@ pub fn run_interactive_desktop(
                 boot_mode,
             );
 
+            let audio = IntelHdaProbe::new(boot_info, phys_offset, topology).probe();
+            let mut live_welcome = [0u8; 640];
+            let live_welcome_str = join_welcome_with_diag(
+                LIVE_DEMO_WELCOME_BODY,
+                audio.diagnostic(),
+                &mut live_welcome,
+            );
+
             let mut gated = match boot_state {
                 StorageBootState::LiveDemoReady {
                     mounted,
@@ -586,11 +617,7 @@ pub fn run_interactive_desktop(
                     power,
                     vault,
                     demo,
-                    WelcomeNote::new(
-                        "Badger OS Live Demo",
-                        "RAM (no install)",
-                        LIVE_DEMO_WELCOME_BODY,
-                    ),
+                    WelcomeNote::new("Badger OS Live Demo", "RAM (no install)", live_welcome_str),
                 ),
                 StorageBootState::ReadyForLogin {
                     mounted,
@@ -607,7 +634,6 @@ pub fn run_interactive_desktop(
 
             let mut clock = LiveRtcClock::cmos(trap::timer_ticks());
             let _ = clock.refresh_now();
-            let audio = IntelHdaProbe::new(boot_info, phys_offset, topology).probe();
             InteractiveDesktop::new(console, gated, clock, audio).run()
         },
     );

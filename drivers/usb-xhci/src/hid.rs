@@ -126,6 +126,9 @@ impl UsbHidKeyboard {
             0x50 => Some(KeyCode::ArrowLeft),
             0x51 => Some(KeyCode::ArrowDown),
             0x52 => Some(KeyCode::ArrowUp),
+            0x7F => Some(KeyCode::VolumeMute),
+            0x80 => Some(KeyCode::VolumeUp),
+            0x81 => Some(KeyCode::VolumeDown),
             _ => None,
         };
         if let Some(code) = nav {
@@ -408,6 +411,15 @@ mod tests {
                 Some('@'),
             ))
         );
+
+        // USB HID Keyboard Page 0x07 volume usages: 0x80 (Up), 0x81 (Down), 0x7F (Mute).
+        assert_eq!(kbd.decode_report(&[0; 8], &mut out), 0);
+        assert_eq!(kbd.decode_report(&[0, 0, 0x80, 0, 0, 0, 0, 0], &mut out), 1);
+        assert_eq!(out[0], InputEvent::plain(KeyCode::VolumeUp));
+        assert_eq!(kbd.decode_report(&[0, 0, 0x81, 0, 0, 0, 0, 0], &mut out), 1);
+        assert_eq!(out[0], InputEvent::plain(KeyCode::VolumeDown));
+        assert_eq!(kbd.decode_report(&[0, 0, 0x7F, 0, 0, 0, 0, 0], &mut out), 1);
+        assert_eq!(out[0], InputEvent::plain(KeyCode::VolumeMute));
     }
 
     #[test]

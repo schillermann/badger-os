@@ -77,6 +77,18 @@ impl AudioVolume {
         self.0 == 0
     }
 
+    /// Increases volume by `delta` percentage points, clamping at `100%`.
+    #[must_use]
+    pub const fn step_up(self, delta: u8) -> Self {
+        Self::clamped(self.0.saturating_add(delta))
+    }
+
+    /// Decreases volume by `delta` percentage points, clamping at `0%`.
+    #[must_use]
+    pub const fn step_down(self, delta: u8) -> Self {
+        Self(self.0.saturating_sub(delta))
+    }
+
     /// Scales a single signed 16-bit PCM sample without overflow or floating-point math.
     #[must_use]
     pub const fn scale_sample(self, sample: i16) -> i16 {

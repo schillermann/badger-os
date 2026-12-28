@@ -60,13 +60,60 @@ use badger_workspace::{RailMode, TaskId, Workspace, MAX_WORKSPACE_TASKS};
 use crate::theme::DesktopTheme;
 use crate::ui::{MediaSurfaceSource, UiFault, UiTree};
 
-/// Immutable telemetry displayed inside the floating top-left frosted status pill.
+/// Immutable audio output telemetry rendered graphically inside the top-left frosted status pill.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AudioTelemetry {
+    /// Audio indicator omitted (e.g. narrow/minimal or legacy telemetry snapshots).
+    #[default]
+    Hidden,
+    /// Active master audio output at `0..=100%`.
+    Active(u8),
+    /// Muted master audio output preserving the underlying volume percentage (`0..=100%`).
+    Muted(u8),
+}
+
+impl AudioTelemetry {
+    /// Clamps `percent` into `0..=100` and tags active vs. muted state.
+    #[must_use]
+    pub const fn new(percent: u8, muted: bool) -> Self {
+        let clamped = if percent > 100 { 100 } else { percent };
+        if muted {
+            Self::Muted(clamped)
+        } else {
+            Self::Active(clamped)
+        }
+    }
+
+    /// Returns `true` when this telemetry carries a visible audio indicator.
+    #[must_use]
+    pub const fn is_visible(self) -> bool {
+        !matches!(self, Self::Hidden)
+    }
+
+    /// Volume percentage (`0..=100`), or `0` when [`Self::Hidden`].
+    #[must_use]
+    pub const fn percent(self) -> u8 {
+        match self {
+            Self::Hidden => 0,
+            Self::Active(p) | Self::Muted(p) => p,
+        }
+    }
+
+    /// Returns `true` when explicitly muted.
+    #[must_use]
+    pub const fn is_muted(self) -> bool {
+        matches!(self, Self::Muted(_))
+    }
+}
+
+/// Immutable telemetry displayed inside the floating top-left frosted status pill (5 attributes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StatusTelemetry<'a> {
     clock: &'a str,
     date: &'a str,
     wifi_connected: bool,
     battery_percent: u8,
+    audio: AudioTelemetry,
 }
 
 impl<'a> StatusTelemetry<'a> {
@@ -83,6 +130,7 @@ impl<'a> StatusTelemetry<'a> {
             date,
             wifi_connected,
             battery_percent,
+            audio: AudioTelemetry::Hidden,
         }
     }
 
@@ -90,6 +138,18 @@ impl<'a> StatusTelemetry<'a> {
     #[must_use]
     pub const fn without_date(clock: &'a str, wifi_connected: bool, battery_percent: u8) -> Self {
         Self::new(clock, "", wifi_connected, battery_percent)
+    }
+
+    /// Returns a copy carrying live master audio telemetry (`percent: 0..=100`, `muted`).
+    #[must_use]
+    pub const fn with_audio(self, percent: u8, muted: bool) -> Self {
+        Self {
+            clock: self.clock,
+            date: self.date,
+            wifi_connected: self.wifi_connected,
+            battery_percent: self.battery_percent,
+            audio: AudioTelemetry::new(percent, muted),
+        }
     }
 
     /// Formatted clock label (e.g. `"14:32"`).
@@ -114,6 +174,12 @@ impl<'a> StatusTelemetry<'a> {
     #[must_use]
     pub const fn battery_percent(self) -> u8 {
         self.battery_percent
+    }
+
+    /// Live master audio telemetry (`Hidden`, `Active(percent)`, or `Muted(percent)`).
+    #[must_use]
+    pub const fn audio(self) -> AudioTelemetry {
+        self.audio
     }
 }
 

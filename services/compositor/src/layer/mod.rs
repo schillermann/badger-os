@@ -1076,6 +1076,46 @@ mod tests {
     }
 
     #[test]
+    fn status_pill_renders_graphical_volume_bar_and_mute_state() {
+        use badger_intent::ProposalList;
+
+        let ws = Workspace::new();
+        let theme = DesktopTheme::calm_light();
+        let render = |audio: (u8, bool)| -> u64 {
+            let telemetry =
+                StatusTelemetry::without_date("14:32", true, 90).with_audio(audio.0, audio.1);
+            let scene = DesktopScene::new(
+                &ws,
+                IntentOverlay::new(ProposalList::empty(), "", SearchVisibility::Closed, 0),
+                Chrome::new(
+                    NavFocus::Typing,
+                    telemetry,
+                    RailView::new(None, false),
+                    PowerModalState::Closed,
+                ),
+                theme,
+                None,
+            );
+            let mut buf = [0u32; 640 * 360];
+            let mut fb = SliceFramebuffer::new(&mut buf, 640, 360).unwrap();
+            DesktopCompositor::new().render(&scene, &mut fb);
+            PixelChecksum::new(&buf).value()
+        };
+
+        let hash_75 = render((75, false));
+        let hash_30 = render((30, false));
+        let hash_muted = render((30, true));
+        assert_ne!(
+            hash_75, hash_30,
+            "graphical volume bar pixels must reflect volume percentage changes"
+        );
+        assert_ne!(
+            hash_30, hash_muted,
+            "graphical volume indicator must visually distinguish muted from active audio"
+        );
+    }
+
+    #[test]
     fn text_scale_scales_all_desktop_chrome_layers_and_metrics_globally() {
         use crate::theme::{TextScale, VisualPreferences};
 

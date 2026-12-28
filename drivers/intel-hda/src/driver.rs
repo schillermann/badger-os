@@ -1,21 +1,24 @@
 //! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap Intel HDA 1.0a bus-master PCM driver
-//! streaming `48 kHz` 16-bit stereo audio from any [`AudioSource`] over a 4-page cyclic BDL ring.
+//! streaming `48 kHz` 16-bit stereo audio from any [`AudioSource`] over a 4-page cyclic BDL ring
+//! using width-accurate (`8`/`16`/`32`-bit) [`HdaMmio`] register accesses and monotonic
+//! [`NanoClock`] reset timing.
 
 use core::fmt;
 
 use badger_abi::{AudioSource, AudioVolume, AUDIO_CHANNELS};
 use badger_dma::{DmaAddress, PAGE_SIZE};
-use badger_x86_64::{BusFault, MmioBus};
+use badger_x86_64::{BusFault, NanoClock};
 
 use crate::codec::{CodecVerbBus, ConfiguredOutput, HdaCodec};
 use crate::regs::{
-    HdaCapabilities, HdaVerb, CORBCTL_RUN, CORBRP_RST, GCTL_CRST, HDA_FMT_48KHZ_16BIT_STEREO,
-    ICS_ICB, ICS_IRV, OUTPUT_STREAM_TAG, REG_CORBCTL_STS_SIZE, REG_CORBLBASE, REG_CORBUBASE,
-    REG_CORBWP_RP, REG_GCAP_VER, REG_GCTL, REG_ICS, REG_ICW, REG_INTCTL, REG_IRR,
-    REG_RIRBCTL_STS_SIZE, REG_RIRBLBASE, REG_RIRBUBASE, REG_RIRBWP_RINTCNT, REG_WAKEEN_STATESTS,
-    RIRBCTL_DMA_EN, RIRBWP_RST, SD_CTL_RUN, SD_CTL_SRST, SD_CTL_STRM_SHIFT, SD_OFF_BDLPL,
-    SD_OFF_BDLPU, SD_OFF_CBL, SD_OFF_CTL_STS, SD_OFF_FIFOS_FMT, SD_OFF_LPIB, SD_OFF_LVI,
-    SD_STS_CLEAR_ALL,
+    HdaCapabilities, HdaMmio, HdaVerb, MmioWidth, CORBCTL_RUN, CORBRP_RST, CORBSTS_CMEI, GCTL_CRST,
+    HDA_FMT_48KHZ_16BIT_STEREO, ICS_ICB, ICS_IRV, OUTPUT_STREAM_TAG, REG_CORBCTL, REG_CORBLBASE,
+    REG_CORBRP, REG_CORBSIZE, REG_CORBSTS, REG_CORBUBASE, REG_CORBWP, REG_DPLBASE, REG_DPUBASE,
+    REG_GCAP, REG_GCTL, REG_ICS, REG_ICW, REG_INTCTL, REG_IRR, REG_RINTCNT, REG_RIRBCTL,
+    REG_RIRBLBASE, REG_RIRBSIZE, REG_RIRBSTS, REG_RIRBUBASE, REG_RIRBWP, REG_SSYNC, REG_STATESTS,
+    REG_WAKEEN, RIRBCTL_DMA_EN, RIRBSTS_CLEAR_ALL, RIRBWP_RST, SD_CTL_HI_STRM_SHIFT, SD_CTL_RUN,
+    SD_CTL_SRST, SD_OFF_BDLPL, SD_OFF_BDLPU, SD_OFF_CBL, SD_OFF_CTL_HI, SD_OFF_CTL_LO, SD_OFF_FMT,
+    SD_OFF_LPIB, SD_OFF_LVI, SD_OFF_STS, SD_STS_CLEAR_ALL,
 };
 
 /// Total contiguous 4 KiB DMA pages required by [`IntelHdaDriver`]:
@@ -41,9 +44,20 @@ const MAX_VALID_LEAD_BYTES: usize = PCM_RING_BYTES - 2048;
 /// Stack-light stereo frame chunk rendered per mixer iteration (`64` frames = `256` bytes, `R15`).
 const MIX_CHUNK_FRAMES: usize = 64;
 
-const RESET_POLL_LIMIT: usize = 100_000;
-const VERB_POLL_LIMIT: usize = 50_000;
-const CODEC_SETTLE_SPINS: usize = 20_000;
+/// Minimum `GCTL.CRST = 0` hold time (`250 µs`; HDA 1.0a §4.3 minimum is `100 µs`).
+const CRST_HOLD_NS: u64 = 250_000;
+/// Post-reset codec link enumeration wait (`2 ms`; HDA 1.0a §4.3 minimum is `521 µs`).
+const CODEC_ENUM_WAIT_NS: u64 = 2_000_000;
+/// Timeout waiting for `GCTL.CRST`, `CORBCTL`, `RIRBCTL`, or `SDnCTL.SRST` transitions (`20 ms`).
+const CTRL_TIMEOUT_NS: u64 = 20_000_000;
+/// Timeout waiting for `CORBRP_RST` handshake (`2 ms`, tolerating self-clearing Intel chipsets).
+const CORBRP_TIMEOUT_NS: u64 = 2_000_000;
+/// Brief stream reset hold (`50 µs`).
+const STREAM_RESET_HOLD_NS: u64 = 50_000;
+/// Timeout waiting for one codec verb response over CORB/RIRB or Immediate Command (`20 ms`).
+const VERB_TIMEOUT_NS: u64 = 20_000_000;
+/// Safety iteration ceiling guarding against stalled fallback clocks.
+const MAX_POLL_ITERS: usize = 200_000;
 
 /// Typed failure returned by [`IntelHdaDriver`] initialization or streaming operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +76,22 @@ pub enum HdaFault {
     NoAudioOutputPath,
     /// Output stream descriptor failed to reset (`SD_CTL.SRST`).
     StreamResetTimeout,
+}
+
+impl HdaFault {
+    /// Short human-readable diagnostic code suitable for Settings/status displays.
+    #[must_use]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Bus(_) => "BUS ERR",
+            Self::NoOutputStreams => "NO OUT STREAM",
+            Self::ResetTimeout => "RESET TIMEOUT",
+            Self::NoCodecsDetected => "NO CODEC",
+            Self::VerbTransportFailed => "CORB/RIRB ERR",
+            Self::NoAudioOutputPath => "NO AUDIO PATH",
+            Self::StreamResetTimeout => "STREAM RST ERR",
+        }
+    }
 }
 
 impl From<BusFault> for HdaFault {
@@ -219,52 +249,91 @@ enum VerbMode {
     Immediate,
 }
 
-struct HdaVerbTransport<'a, M, D> {
-    mmio: &'a mut M,
-    dma: &'a mut D,
+/// Persistent CORB/RIRB or Immediate Command ring pointer state reused for boot & jack-sense verbs.
+#[derive(Clone, Copy)]
+struct VerbTransportState {
     mode: VerbMode,
 }
 
-impl<'a, M: MmioBus, D: HdaDmaPool> HdaVerbTransport<'a, M, D> {
-    fn open(mmio: &'a mut M, dma: &'a mut D) -> Result<Self, HdaFault> {
-        let corb_szcap = ((mmio.read_u32(REG_CORBCTL_STS_SIZE)? >> 20) & 0x0F) as u8;
-        let rirb_szcap = ((mmio.read_u32(REG_RIRBCTL_STS_SIZE)? >> 20) & 0x0F) as u8;
+impl VerbTransportState {
+    fn open<M: HdaMmio, D: HdaDmaPool>(
+        mmio: &mut M,
+        dma: &mut D,
+        clock: &dyn NanoClock,
+    ) -> Result<Self, HdaFault> {
+        let corb_szcap = ((mmio.read(REG_CORBSIZE, MmioWidth::U8)? >> 4) & 0x0F) as u8;
+        let rirb_szcap = ((mmio.read(REG_RIRBSIZE, MmioWidth::U8)? >> 4) & 0x0F) as u8;
 
         let mode = match (select_ring_size(corb_szcap), select_ring_size(rirb_szcap)) {
             (Some((corb_code, corb_entries)), Some((rirb_code, rirb_entries))) => {
-                mmio.write_u32(REG_CORBCTL_STS_SIZE, u32::from(corb_code) << 16)?;
-                mmio.write_u32(REG_RIRBCTL_STS_SIZE, u32::from(rirb_code) << 16)?;
+                // Stop CORB & RIRB DMA before reconfiguring ring base/size/pointers.
+                mmio.write(REG_CORBCTL, MmioWidth::U8, 0)?;
+                wait_for_mask(
+                    mmio,
+                    REG_CORBCTL,
+                    MmioWidth::U8,
+                    CORBCTL_RUN,
+                    0,
+                    clock,
+                    CTRL_TIMEOUT_NS,
+                )
+                .ok_or(HdaFault::VerbTransportFailed)?;
+                mmio.write(REG_RIRBCTL, MmioWidth::U8, 0)?;
+                wait_for_mask(
+                    mmio,
+                    REG_RIRBCTL,
+                    MmioWidth::U8,
+                    RIRBCTL_DMA_EN,
+                    0,
+                    clock,
+                    CTRL_TIMEOUT_NS,
+                )
+                .ok_or(HdaFault::VerbTransportFailed)?;
+
+                mmio.write(REG_CORBSTS, MmioWidth::U8, CORBSTS_CMEI)?;
+                mmio.write(REG_RIRBSTS, MmioWidth::U8, RIRBSTS_CLEAR_ALL)?;
+                mmio.write(REG_CORBSIZE, MmioWidth::U8, u32::from(corb_code))?;
+                mmio.write(REG_RIRBSIZE, MmioWidth::U8, u32::from(rirb_code))?;
 
                 let ctrl_phys = dma.page_phys(CTRL_PAGE)?.raw();
                 let corb_phys = ctrl_phys + (CORB_OFFSET as u64);
                 let rirb_phys = ctrl_phys + (RIRB_OFFSET as u64);
-                mmio.write_u32(REG_CORBLBASE, corb_phys as u32)?;
-                mmio.write_u32(REG_CORBUBASE, (corb_phys >> 32) as u32)?;
-                mmio.write_u32(REG_RIRBLBASE, rirb_phys as u32)?;
-                mmio.write_u32(REG_RIRBUBASE, (rirb_phys >> 32) as u32)?;
+                mmio.write(REG_CORBLBASE, MmioWidth::U32, corb_phys as u32)?;
+                mmio.write(REG_CORBUBASE, MmioWidth::U32, (corb_phys >> 32) as u32)?;
+                mmio.write(REG_RIRBLBASE, MmioWidth::U32, rirb_phys as u32)?;
+                mmio.write(REG_RIRBUBASE, MmioWidth::U32, (rirb_phys >> 32) as u32)?;
 
-                mmio.write_u32(REG_CORBWP_RP, CORBRP_RST)?;
+                // Reset CORBRP via exact 16-bit writes (tolerating self-clearing Intel PCHs).
+                mmio.write(REG_CORBWP, MmioWidth::U16, 0)?;
+                mmio.write(REG_CORBRP, MmioWidth::U16, CORBRP_RST)?;
+                let _ = wait_for_mask(
+                    mmio,
+                    REG_CORBRP,
+                    MmioWidth::U16,
+                    CORBRP_RST,
+                    CORBRP_RST,
+                    clock,
+                    CORBRP_TIMEOUT_NS,
+                );
+                mmio.write(REG_CORBRP, MmioWidth::U16, 0)?;
                 wait_for_mask(
                     mmio,
-                    REG_CORBWP_RP,
+                    REG_CORBRP,
+                    MmioWidth::U16,
                     CORBRP_RST,
-                    CORBRP_RST,
-                    RESET_POLL_LIMIT,
+                    0,
+                    clock,
+                    CTRL_TIMEOUT_NS,
                 )
                 .ok_or(HdaFault::VerbTransportFailed)?;
-                mmio.write_u32(REG_CORBWP_RP, 0)?;
-                wait_for_mask(mmio, REG_CORBWP_RP, CORBRP_RST, 0, RESET_POLL_LIMIT)
-                    .ok_or(HdaFault::VerbTransportFailed)?;
 
-                mmio.write_u32(REG_RIRBWP_RINTCNT, RIRBWP_RST | (1 << 16))?;
-                mmio.write_u32(
-                    REG_CORBCTL_STS_SIZE,
-                    CORBCTL_RUN | (u32::from(corb_code) << 16),
-                )?;
-                mmio.write_u32(
-                    REG_RIRBCTL_STS_SIZE,
-                    RIRBCTL_DMA_EN | (u32::from(rirb_code) << 16),
-                )?;
+                // Reset RIRBWP & set response count = 1 via exact 16-bit writes.
+                mmio.write(REG_RIRBWP, MmioWidth::U16, RIRBWP_RST)?;
+                mmio.write(REG_RINTCNT, MmioWidth::U16, 1)?;
+
+                // Start CORB & RIRB DMA via exact 8-bit writes.
+                mmio.write(REG_CORBCTL, MmioWidth::U8, CORBCTL_RUN)?;
+                mmio.write(REG_RIRBCTL, MmioWidth::U8, RIRBCTL_DMA_EN)?;
 
                 VerbMode::CorbRirb {
                     corb_entries,
@@ -276,37 +345,73 @@ impl<'a, M: MmioBus, D: HdaDmaPool> HdaVerbTransport<'a, M, D> {
             _ => VerbMode::Immediate,
         };
 
-        Ok(Self { mmio, dma, mode })
+        Ok(Self { mode })
+    }
+
+    fn session<'a, M: HdaMmio, D: HdaDmaPool>(
+        &'a mut self,
+        mmio: &'a mut M,
+        dma: &'a mut D,
+        clock: &'a dyn NanoClock,
+    ) -> HdaVerbSession<'a, M, D> {
+        HdaVerbSession {
+            mmio,
+            dma,
+            state: self,
+            clock,
+        }
     }
 }
 
-impl<M: MmioBus, D: HdaDmaPool> CodecVerbBus for HdaVerbTransport<'_, M, D> {
+struct HdaVerbSession<'a, M, D> {
+    mmio: &'a mut M,
+    dma: &'a mut D,
+    state: &'a mut VerbTransportState,
+    clock: &'a dyn NanoClock,
+}
+
+impl<M: HdaMmio, D: HdaDmaPool> CodecVerbBus for HdaVerbSession<'_, M, D> {
     fn send_verb(&mut self, verb: HdaVerb) -> Option<u32> {
-        match &mut self.mode {
+        let start = self.clock.now_ns();
+
+        match &mut self.state.mode {
             VerbMode::CorbRirb {
                 corb_entries,
                 rirb_entries,
                 corb_wp,
                 rirb_rp,
             } => {
+                // Drain any pending unsolicited responses so `rirb_rp` stays aligned with `RIRBWP`.
+                let current_wp = (self.mmio.read(REG_RIRBWP, MmioWidth::U16).ok()? & 0xFF) as u16;
+                if current_wp != *rirb_rp {
+                    *rirb_rp = current_wp % *rirb_entries;
+                    let _ = self
+                        .mmio
+                        .write(REG_RIRBSTS, MmioWidth::U8, RIRBSTS_CLEAR_ALL);
+                }
+
                 let next_wp = (*corb_wp + 1) % *corb_entries;
                 let corb_off = CORB_OFFSET + (next_wp as usize) * 4;
                 self.dma
                     .write_bytes(CTRL_PAGE, corb_off, &verb.raw().to_le_bytes())
                     .ok()?;
+                // Exact 16-bit write to CORBWP (0x48) so adjacent CORBRP (0x4A) is never touched!
                 self.mmio
-                    .write_u32(REG_CORBWP_RP, u32::from(next_wp))
+                    .write(REG_CORBWP, MmioWidth::U16, u32::from(next_wp))
                     .ok()?;
                 *corb_wp = next_wp;
 
-                for _ in 0..VERB_POLL_LIMIT {
-                    let wp = (self.mmio.read_u32(REG_RIRBWP_RINTCNT).ok()? & 0xFF) as u16;
+                for _ in 0..MAX_POLL_ITERS {
+                    let wp = (self.mmio.read(REG_RIRBWP, MmioWidth::U16).ok()? & 0xFF) as u16;
                     if wp != *rirb_rp {
                         let next_rp = (*rirb_rp + 1) % *rirb_entries;
                         let rirb_off = RIRB_OFFSET + (next_rp as usize) * 8;
                         let mut raw = [0u8; 8];
                         self.dma.read_bytes(CTRL_PAGE, rirb_off, &mut raw).ok()?;
                         *rirb_rp = next_rp;
+                        let _ = self
+                            .mmio
+                            .write(REG_RIRBSTS, MmioWidth::U8, RIRBSTS_CLEAR_ALL);
                         let response = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
                         let resp_ex = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
                         if (resp_ex & (1 << 4)) != 0 {
@@ -314,20 +419,34 @@ impl<M: MmioBus, D: HdaDmaPool> CodecVerbBus for HdaVerbTransport<'_, M, D> {
                         }
                         return Some(response);
                     }
+                    if self.clock.now_ns().saturating_sub(start) >= VERB_TIMEOUT_NS {
+                        break;
+                    }
                 }
                 None
             }
             VerbMode::Immediate => {
-                wait_for_mask(self.mmio, REG_ICS, ICS_ICB, 0, VERB_POLL_LIMIT)?;
-                self.mmio.write_u32(REG_ICS, ICS_IRV).ok()?;
-                self.mmio.write_u32(REG_ICW, verb.raw()).ok()?;
-                self.mmio.write_u32(REG_ICS, ICS_ICB).ok()?;
-                for _ in 0..VERB_POLL_LIMIT {
-                    let ics = self.mmio.read_u32(REG_ICS).ok()?;
+                wait_for_mask(
+                    self.mmio,
+                    REG_ICS,
+                    MmioWidth::U16,
+                    ICS_ICB,
+                    0,
+                    self.clock,
+                    VERB_TIMEOUT_NS,
+                )?;
+                self.mmio.write(REG_ICS, MmioWidth::U16, ICS_IRV).ok()?;
+                self.mmio.write(REG_ICW, MmioWidth::U32, verb.raw()).ok()?;
+                self.mmio.write(REG_ICS, MmioWidth::U16, ICS_ICB).ok()?;
+                for _ in 0..MAX_POLL_ITERS {
+                    let ics = self.mmio.read(REG_ICS, MmioWidth::U16).ok()?;
                     if (ics & ICS_ICB) == 0 && (ics & ICS_IRV) != 0 {
-                        let resp = self.mmio.read_u32(REG_IRR).ok()?;
-                        let _ = self.mmio.write_u32(REG_ICS, ICS_IRV);
+                        let resp = self.mmio.read(REG_IRR, MmioWidth::U32).ok()?;
+                        let _ = self.mmio.write(REG_ICS, MmioWidth::U16, ICS_IRV);
                         return Some(resp);
+                    }
+                    if self.clock.now_ns().saturating_sub(start) >= VERB_TIMEOUT_NS {
+                        break;
                     }
                 }
                 None
@@ -343,30 +462,52 @@ struct PcmRing {
 }
 
 impl PcmRing {
-    fn start<M: MmioBus, D: HdaDmaPool>(
+    fn start<M: HdaMmio, D: HdaDmaPool>(
         mmio: &mut M,
         dma: &mut D,
         sd_offset: usize,
+        clock: &dyn NanoClock,
     ) -> Result<Self, HdaFault> {
-        mmio.write_u32(sd_offset + SD_OFF_CTL_STS, SD_STS_CLEAR_ALL)?;
-        mmio.write_u32(sd_offset + SD_OFF_CTL_STS, SD_CTL_SRST)?;
+        // Stop stream and clear latched RW1C status bits via exact 8-bit writes.
+        mmio.write(sd_offset + SD_OFF_CTL_LO, MmioWidth::U8, 0)?;
         wait_for_mask(
             mmio,
-            sd_offset + SD_OFF_CTL_STS,
-            SD_CTL_SRST,
-            SD_CTL_SRST,
-            RESET_POLL_LIMIT,
+            sd_offset + SD_OFF_CTL_LO,
+            MmioWidth::U8,
+            SD_CTL_RUN,
+            0,
+            clock,
+            CTRL_TIMEOUT_NS,
         )
         .ok_or(HdaFault::StreamResetTimeout)?;
-        mmio.write_u32(sd_offset + SD_OFF_CTL_STS, 0)?;
+        mmio.write(sd_offset + SD_OFF_STS, MmioWidth::U8, SD_STS_CLEAR_ALL)?;
+
+        // Assert stream reset (`SRST`), hold briefly, then deassert.
+        mmio.write(sd_offset + SD_OFF_CTL_LO, MmioWidth::U8, SD_CTL_SRST)?;
         wait_for_mask(
             mmio,
-            sd_offset + SD_OFF_CTL_STS,
+            sd_offset + SD_OFF_CTL_LO,
+            MmioWidth::U8,
+            SD_CTL_SRST,
+            SD_CTL_SRST,
+            clock,
+            CTRL_TIMEOUT_NS,
+        )
+        .ok_or(HdaFault::StreamResetTimeout)?;
+        delay_ns(clock, STREAM_RESET_HOLD_NS);
+        mmio.write(sd_offset + SD_OFF_CTL_LO, MmioWidth::U8, 0)?;
+        wait_for_mask(
+            mmio,
+            sd_offset + SD_OFF_CTL_LO,
+            MmioWidth::U8,
             SD_CTL_SRST,
             0,
-            RESET_POLL_LIMIT,
+            clock,
+            CTRL_TIMEOUT_NS,
         )
         .ok_or(HdaFault::StreamResetTimeout)?;
+        delay_ns(clock, STREAM_RESET_HOLD_NS);
+        mmio.write(sd_offset + SD_OFF_STS, MmioWidth::U8, SD_STS_CLEAR_ALL)?;
 
         for i in 0..PCM_PAGES {
             let buf_phys = dma.page_phys(PCM_FIRST_PAGE + i)?.raw();
@@ -377,17 +518,37 @@ impl PcmRing {
         }
 
         let bdl_phys = dma.page_phys(CTRL_PAGE)?.raw() + (BDL_OFFSET as u64);
-        mmio.write_u32(sd_offset + SD_OFF_BDLPL, bdl_phys as u32)?;
-        mmio.write_u32(sd_offset + SD_OFF_BDLPU, (bdl_phys >> 32) as u32)?;
-        mmio.write_u32(sd_offset + SD_OFF_CBL, PCM_RING_BYTES as u32)?;
-        mmio.write_u32(sd_offset + SD_OFF_LVI, (PCM_PAGES - 1) as u32)?;
-        mmio.write_u32(
-            sd_offset + SD_OFF_FIFOS_FMT,
-            u32::from(HDA_FMT_48KHZ_16BIT_STEREO) << 16,
+        mmio.write(sd_offset + SD_OFF_BDLPL, MmioWidth::U32, bdl_phys as u32)?;
+        mmio.write(
+            sd_offset + SD_OFF_BDLPU,
+            MmioWidth::U32,
+            (bdl_phys >> 32) as u32,
         )?;
-        let run_ctl =
-            SD_STS_CLEAR_ALL | (u32::from(OUTPUT_STREAM_TAG) << SD_CTL_STRM_SHIFT) | SD_CTL_RUN;
-        mmio.write_u32(sd_offset + SD_OFF_CTL_STS, run_ctl)?;
+        mmio.write(
+            sd_offset + SD_OFF_CBL,
+            MmioWidth::U32,
+            PCM_RING_BYTES as u32,
+        )?;
+        // Exact 16-bit writes for SDnLVI (0x0C) and SDnFMT (0x12) — never touches RO SDnFIFOS!
+        mmio.write(
+            sd_offset + SD_OFF_LVI,
+            MmioWidth::U16,
+            (PCM_PAGES - 1) as u32,
+        )?;
+        mmio.write(
+            sd_offset + SD_OFF_FMT,
+            MmioWidth::U16,
+            u32::from(HDA_FMT_48KHZ_16BIT_STEREO),
+        )?;
+
+        // Two-step start: program STRM tag in SDnCTL[23:16] and clear STS, then set RUN in SDnCTL[7:0].
+        mmio.write(
+            sd_offset + SD_OFF_CTL_HI,
+            MmioWidth::U8,
+            u32::from(OUTPUT_STREAM_TAG) << SD_CTL_HI_STRM_SHIFT,
+        )?;
+        mmio.write(sd_offset + SD_OFF_STS, MmioWidth::U8, SD_STS_CLEAR_ALL)?;
+        mmio.write(sd_offset + SD_OFF_CTL_LO, MmioWidth::U8, SD_CTL_RUN)?;
 
         Ok(Self {
             sd_offset,
@@ -395,14 +556,18 @@ impl PcmRing {
         })
     }
 
-    fn refill<M: MmioBus, D: HdaDmaPool>(
+    fn lpib<M: HdaMmio>(&self, mmio: &M) -> Result<u32, HdaFault> {
+        Ok(mmio.read(self.sd_offset + SD_OFF_LPIB, MmioWidth::U32)?)
+    }
+
+    fn refill<M: HdaMmio, D: HdaDmaPool>(
         &mut self,
         mmio: &M,
         dma: &mut D,
         gain: PlaybackGain,
         source: &mut dyn AudioSource,
     ) -> Result<usize, HdaFault> {
-        let raw_lpib = mmio.read_u32(self.sd_offset + SD_OFF_LPIB)? as usize;
+        let raw_lpib = self.lpib(mmio)? as usize;
         let lpib = (raw_lpib % PCM_RING_BYTES) & !(PCM_FRAME_BYTES - 1);
 
         let mut lead = (self.write_pos + PCM_RING_BYTES - lpib) % PCM_RING_BYTES;
@@ -457,6 +622,64 @@ impl PcmRing {
     }
 }
 
+/// Immutable live hardware register snapshot of the active output stream descriptor (4 fields).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HdaStreamSnapshot {
+    sd_offset: u16,
+    ctl_sts: u32,
+    fmt: u16,
+    lpib: u32,
+}
+
+impl HdaStreamSnapshot {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(sd_offset: u16, ctl_sts: u32, fmt: u16, lpib: u32) -> Self {
+        Self {
+            sd_offset,
+            ctl_sts,
+            fmt,
+            lpib,
+        }
+    }
+
+    /// Output stream descriptor MMIO offset (e.g. `0x100`).
+    #[must_use]
+    pub const fn sd_offset(self) -> u16 {
+        self.sd_offset
+    }
+
+    /// `SDnCTL[7:0]` (`SRST` bit 0, `RUN` bit 1).
+    #[must_use]
+    pub const fn ctl_lo(self) -> u8 {
+        (self.ctl_sts & 0xFF) as u8
+    }
+
+    /// `SDnCTL[23:16]` (`STRM` in bits 7:4).
+    #[must_use]
+    pub const fn ctl_hi(self) -> u8 {
+        ((self.ctl_sts >> 16) & 0xFF) as u8
+    }
+
+    /// `SDnSTS` (`BCIS`, `FIFOE`, `DESE`, `FIFORDY`).
+    #[must_use]
+    pub const fn sts(self) -> u8 {
+        ((self.ctl_sts >> 24) & 0xFF) as u8
+    }
+
+    /// Active `SDnFMT` word (`0x0011` = 48 kHz 16-bit stereo).
+    #[must_use]
+    pub const fn fmt(self) -> u16 {
+        self.fmt
+    }
+
+    /// Live `SDnLPIB` byte counter.
+    #[must_use]
+    pub const fn lpib(self) -> u32 {
+        self.lpib
+    }
+}
+
 /// Active Intel High Definition Audio (`HDA 1.0a`) output stream driver pumping `48 kHz` 16-bit
 /// stereo PCM frames from any [`AudioSource`] into a 4-page cyclic BDL DMA ring (5 cohesive
 /// attributes, zero leaked MMIO/DMA handles).
@@ -468,32 +691,65 @@ pub struct IntelHdaDriver<M, D> {
     gain: PlaybackGain,
 }
 
-impl<M: MmioBus, D: HdaDmaPool> IntelHdaDriver<M, D> {
-    /// Resets the Intel HDA controller, enumerates codecs, configures an active `48 kHz` 16-bit
-    /// stereo output path, and starts the cyclic BDL output DMA engine.
-    pub fn probe_and_init(mut mmio: M, mut dma: D) -> Result<Self, HdaFault> {
-        let caps = HdaCapabilities::from_gcap_reg(mmio.read_u32(REG_GCAP_VER)?);
+impl<M: HdaMmio, D: HdaDmaPool> IntelHdaDriver<M, D> {
+    /// Resets the Intel HDA controller using `clock`, enumerates codecs, configures an active
+    /// `48 kHz` 16-bit stereo output path, and starts the cyclic BDL output DMA engine.
+    pub fn probe_and_init(
+        mut mmio: M,
+        mut dma: D,
+        clock: &dyn NanoClock,
+    ) -> Result<Self, HdaFault> {
+        let caps = HdaCapabilities::from_gcap(mmio.read(REG_GCAP, MmioWidth::U16)? as u16);
         if caps.output_streams() == 0 {
             return Err(HdaFault::NoOutputStreams);
         }
 
-        mmio.write_u32(REG_INTCTL, 0)?;
-        mmio.write_u32(REG_WAKEEN_STATESTS, 0x7FFF << 16)?;
+        mmio.write(REG_INTCTL, MmioWidth::U32, 0)?;
+        mmio.write(REG_WAKEEN, MmioWidth::U16, 0)?;
+        mmio.write(REG_STATESTS, MmioWidth::U16, 0x7FFF)?;
 
-        let gctl = mmio.read_u32(REG_GCTL)?;
-        mmio.write_u32(REG_GCTL, gctl & !GCTL_CRST)?;
-        wait_for_mask(&mmio, REG_GCTL, GCTL_CRST, 0, RESET_POLL_LIMIT)
-            .ok_or(HdaFault::ResetTimeout)?;
+        // Assert global reset (`GCTL.CRST = 0`) and hold for >= 250 µs per HDA 1.0a §4.3.
+        let gctl = mmio.read(REG_GCTL, MmioWidth::U32)?;
+        mmio.write(REG_GCTL, MmioWidth::U32, gctl & !GCTL_CRST)?;
+        wait_for_mask(
+            &mmio,
+            REG_GCTL,
+            MmioWidth::U32,
+            GCTL_CRST,
+            0,
+            clock,
+            CTRL_TIMEOUT_NS,
+        )
+        .ok_or(HdaFault::ResetTimeout)?;
+        delay_ns(clock, CRST_HOLD_NS);
 
-        mmio.write_u32(REG_GCTL, GCTL_CRST)?;
-        wait_for_mask(&mmio, REG_GCTL, GCTL_CRST, GCTL_CRST, RESET_POLL_LIMIT)
-            .ok_or(HdaFault::ResetTimeout)?;
+        // Release reset (`GCTL.CRST = 1`) and wait >= 2 ms for link codecs to assert `STATESTS`.
+        mmio.write(REG_GCTL, MmioWidth::U32, GCTL_CRST)?;
+        wait_for_mask(
+            &mmio,
+            REG_GCTL,
+            MmioWidth::U32,
+            GCTL_CRST,
+            GCTL_CRST,
+            clock,
+            CTRL_TIMEOUT_NS,
+        )
+        .ok_or(HdaFault::ResetTimeout)?;
+        delay_ns(clock, CODEC_ENUM_WAIT_NS);
 
-        let mut statests = 0u16;
-        for _ in 0..CODEC_SETTLE_SPINS {
-            statests = ((mmio.read_u32(REG_WAKEEN_STATESTS)? >> 16) & 0x7FFF) as u16;
-            if statests != 0 {
-                break;
+        // Clear stale stream sync / DMA position buffer pointers left by firmware.
+        mmio.write(REG_SSYNC, MmioWidth::U32, 0)?;
+        mmio.write(REG_DPLBASE, MmioWidth::U32, 0)?;
+        mmio.write(REG_DPUBASE, MmioWidth::U32, 0)?;
+
+        let mut statests = (mmio.read(REG_STATESTS, MmioWidth::U16)? & 0x7FFF) as u16;
+        if statests == 0 {
+            let start = clock.now_ns();
+            for _ in 0..MAX_POLL_ITERS {
+                statests = (mmio.read(REG_STATESTS, MmioWidth::U16)? & 0x7FFF) as u16;
+                if statests != 0 || clock.now_ns().saturating_sub(start) >= CTRL_TIMEOUT_NS {
+                    break;
+                }
             }
         }
         if statests == 0 {
@@ -504,18 +760,24 @@ impl<M: MmioBus, D: HdaDmaPool> IntelHdaDriver<M, D> {
             dma.zero_page(page)?;
         }
 
-        let mut transport = HdaVerbTransport::open(&mut mmio, &mut dma)?;
-        let mut configured = None;
+        let mut verbs = VerbTransportState::open(&mut mmio, &mut dma, clock)?;
+        let mut configured: Option<ConfiguredOutput> = None;
         for codec in 0u8..15 {
             if (statests & (1u16 << codec)) != 0 {
-                if let Some(found) = HdaCodec::new(&mut transport, codec).configure_output() {
-                    configured = Some(found);
-                    break;
+                let mut session = verbs.session(&mut mmio, &mut dma, clock);
+                if let Some(found) = HdaCodec::new(&mut session, codec).configure_output() {
+                    if found.has_analog_pins() {
+                        configured = Some(found);
+                        break;
+                    }
+                    if configured.is_none() {
+                        configured = Some(found);
+                    }
                 }
             }
         }
         let output = configured.ok_or(HdaFault::NoAudioOutputPath)?;
-        let ring = PcmRing::start(&mut mmio, &mut dma, caps.output_stream0_offset())?;
+        let ring = PcmRing::start(&mut mmio, &mut dma, caps.output_stream0_offset(), clock)?;
 
         Ok(Self {
             mmio,
@@ -536,6 +798,23 @@ impl<M: MmioBus, D: HdaDmaPool> IntelHdaDriver<M, D> {
     #[must_use]
     pub const fn gain(&self) -> PlaybackGain {
         self.gain
+    }
+
+    /// Reads the live hardware Link Position in Buffer (`SDnLPIB`) byte counter.
+    pub fn lpib(&self) -> Result<u32, HdaFault> {
+        self.ring.lpib(&self.mmio)
+    }
+
+    /// Reads a live diagnostic snapshot of the output stream descriptor registers.
+    pub fn stream_snapshot(&self) -> Result<HdaStreamSnapshot, HdaFault> {
+        let base = self.ring.sd_offset;
+        let ctl_lo = self.mmio.read(base + SD_OFF_CTL_LO, MmioWidth::U8)? & 0xFF;
+        let ctl_hi = self.mmio.read(base + SD_OFF_CTL_HI, MmioWidth::U8)? & 0xFF;
+        let sts = self.mmio.read(base + SD_OFF_STS, MmioWidth::U8)? & 0xFF;
+        let fmt = self.mmio.read(base + SD_OFF_FMT, MmioWidth::U16)? as u16;
+        let lpib = self.ring.lpib(&self.mmio)?;
+        let ctl_sts = ctl_lo | (ctl_hi << 16) | (sts << 24);
+        Ok(HdaStreamSnapshot::new(base as u16, ctl_sts, fmt, lpib))
     }
 
     /// Updates software volume scaling (`0..=100`).
@@ -559,6 +838,39 @@ impl<M: MmioBus, D: HdaDmaPool> IntelHdaDriver<M, D> {
         self.ring
             .refill(&self.mmio, &mut self.dma, self.gain, source)
     }
+
+    /// Cleanly halts the output stream DMA engine and disables CORB/RIRB DMA so shared DMA pages
+    /// can be safely reused when discarding a controller (e.g. 0-pin HDMI) and probing another.
+    pub fn stop(&mut self, clock: &dyn NanoClock) {
+        let _ = self
+            .mmio
+            .write(self.ring.sd_offset + SD_OFF_CTL_LO, MmioWidth::U8, 0);
+        let _ = wait_for_mask(
+            &self.mmio,
+            self.ring.sd_offset + SD_OFF_CTL_LO,
+            MmioWidth::U8,
+            SD_CTL_RUN,
+            0,
+            clock,
+            CTRL_TIMEOUT_NS,
+        );
+        let _ = self.mmio.write(
+            self.ring.sd_offset + SD_OFF_STS,
+            MmioWidth::U8,
+            SD_STS_CLEAR_ALL,
+        );
+        let _ = self.mmio.write(REG_CORBCTL, MmioWidth::U8, 0);
+        let _ = wait_for_mask(
+            &self.mmio,
+            REG_CORBCTL,
+            MmioWidth::U8,
+            CORBCTL_RUN,
+            0,
+            clock,
+            CTRL_TIMEOUT_NS,
+        );
+        let _ = self.mmio.write(REG_RIRBCTL, MmioWidth::U8, 0);
+    }
 }
 
 const fn select_ring_size(szcap: u8) -> Option<(u8, u16)> {
@@ -573,17 +885,32 @@ const fn select_ring_size(szcap: u8) -> Option<(u8, u16)> {
     }
 }
 
-fn wait_for_mask<M: MmioBus>(
+fn delay_ns(clock: &dyn NanoClock, duration_ns: u64) {
+    let start = clock.now_ns();
+    for _ in 0..MAX_POLL_ITERS {
+        if clock.now_ns().saturating_sub(start) >= duration_ns {
+            break;
+        }
+    }
+}
+
+fn wait_for_mask<M: HdaMmio>(
     mmio: &M,
     reg: usize,
+    width: MmioWidth,
     mask: u32,
     expected: u32,
-    limit: usize,
+    clock: &dyn NanoClock,
+    timeout_ns: u64,
 ) -> Option<()> {
-    for _ in 0..limit {
-        let val = mmio.read_u32(reg).ok()?;
+    let start = clock.now_ns();
+    for _ in 0..MAX_POLL_ITERS {
+        let val = mmio.read(reg, width).ok()?;
         if (val & mask) == expected {
             return Some(());
+        }
+        if clock.now_ns().saturating_sub(start) >= timeout_ns {
+            break;
         }
     }
     None

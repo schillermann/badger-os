@@ -4,7 +4,9 @@
 use super::cards::{FilledBox, SharpBordered};
 use super::RenderLayer;
 use crate::font::Font;
-use crate::scene::{DesktopLayoutMetrics, DesktopScene, NavFocus, PillGeometry, StatusPillAction};
+use crate::scene::{
+    AudioTelemetry, DesktopLayoutMetrics, DesktopScene, NavFocus, PillGeometry, StatusPillAction,
+};
 use crate::shape::{
     AntiAliased, Capsule, Difference, Disc, Intersection, Ring, Rotated45, RoundedRectShape, Shape,
     Stroke, Union, UpwardFan,
@@ -107,6 +109,124 @@ impl Drawable for BatteryGlyph {
         if self.percent > 0 {
             AntiAliased::new(BatteryChargeShape::new(self.percent), self.rect, self.fill).draw(fb);
         }
+    }
+}
+
+/// Formats a compact audio level badge (`"0%"`..`"100%"` or `"MUTE"`) into a zero-heap stack buffer.
+struct AudioLabelBuf {
+    bytes: [u8; 4],
+    len: usize,
+}
+
+impl AudioLabelBuf {
+    const fn from_audio(audio: AudioTelemetry) -> Self {
+        match audio {
+            AudioTelemetry::Hidden => Self {
+                bytes: [0; 4],
+                len: 0,
+            },
+            AudioTelemetry::Muted(_) => Self {
+                bytes: *b"MUTE",
+                len: 4,
+            },
+            AudioTelemetry::Active(pct) => {
+                let p = if pct > 100 { 100 } else { pct };
+                if p == 100 {
+                    Self {
+                        bytes: *b"100%",
+                        len: 4,
+                    }
+                } else if p >= 10 {
+                    Self {
+                        bytes: [b'0' + (p / 10), b'0' + (p % 10), b'%', 0],
+                        len: 3,
+                    }
+                } else {
+                    Self {
+                        bytes: [b'0' + p, b'%', 0, 0],
+                        len: 2,
+                    }
+                }
+            }
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
+    }
+}
+
+/// Immutable [`Drawable`] painting a crisp graphical volume progress bar and compact percentage /
+/// `MUTE` badge inside the Status Pill.
+#[derive(Clone, Copy)]
+struct VolumeIndicator {
+    bar: Rect,
+    text_x: u32,
+    text_y: u32,
+    audio: AudioTelemetry,
+    theme: DesktopTheme,
+}
+
+impl VolumeIndicator {
+    const fn new(
+        bar: Rect,
+        text_x: u32,
+        text_y: u32,
+        audio: AudioTelemetry,
+        theme: DesktopTheme,
+    ) -> Self {
+        Self {
+            bar,
+            text_x,
+            text_y,
+            audio,
+            theme,
+        }
+    }
+}
+
+impl Drawable for VolumeIndicator {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        let muted = self.audio.is_muted();
+        let pct = self.audio.percent();
+        let border = if muted {
+            self.theme.err
+        } else {
+            self.theme.border_soft
+        };
+        let fill_col = if muted || pct == 0 {
+            self.theme.err
+        } else {
+            self.theme.accent
+        };
+        let text_col = if muted {
+            self.theme.err
+        } else {
+            self.theme.text_soft
+        };
+        SharpBordered::new(
+            FilledBox::new(self.bar, self.theme.card_bg),
+            self.bar,
+            border,
+        )
+        .draw(fb);
+        let inner = self.bar.inset(1);
+        if !muted && pct > 0 && inner.width() > 0 && inner.height() > 0 {
+            let fill_w = (inner
+                .width()
+                .saturating_mul(u32::from(pct))
+                .saturating_add(50)
+                / 100)
+                .clamp(1, inner.width());
+            fb.fill_rect(
+                Rect::new(inner.x(), inner.y(), fill_w, inner.height()),
+                fill_col,
+            );
+        }
+        let label = AudioLabelBuf::from_audio(self.audio);
+        self.theme
+            .chrome_font()
+            .paint_text(fb, self.text_x, self.text_y, label.as_str(), text_col);
     }
 }
 
@@ -556,15 +676,47 @@ impl<L: RenderLayer> RenderLayer for StatusPillLayer<L> {
         font.paint_text(&mut clipped, clock_x, text_y, telemetry.clock(), theme.text);
 
         let telemetry_cluster = PillTelemetryCluster::new(pill_geom, telemetry, theme);
+        let clock_gap = 6u32.saturating_add(scale.extra().saturating_mul(3));
+        let clock_span = font
+            .measure_width(telemetry.clock())
+            .max(30u32.saturating_mul(factor));
+        let content_min_x = clock_x.saturating_add(clock_span).saturating_add(clock_gap);
+        let mut telemetry_left = telemetry_cluster.left_x();
+
+        let audio = telemetry.audio();
+        if audio.is_visible() {
+            let label = AudioLabelBuf::from_audio(audio);
+            let label_w = font.measure_width(label.as_str());
+            let extra = scale.extra();
+            let bar_w = 24u32.saturating_add(extra.saturating_mul(14));
+            let bar_h = 8u32.saturating_add(extra.saturating_mul(4));
+            let label_gap = 4u32.saturating_add(extra.saturating_mul(2));
+            let cluster_gap = 8u32.saturating_add(extra.saturating_mul(4));
+            let total_w = bar_w.saturating_add(label_gap).saturating_add(label_w);
+            let bar_x = telemetry_left
+                .saturating_sub(cluster_gap)
+                .saturating_sub(total_w);
+            if bar_x >= content_min_x {
+                let bar_y = pill
+                    .y()
+                    .saturating_add(pill.height().saturating_sub(bar_h) / 2);
+                let text_x = bar_x.saturating_add(bar_w).saturating_add(label_gap);
+                VolumeIndicator::new(
+                    Rect::new(bar_x, bar_y, bar_w, bar_h),
+                    text_x,
+                    text_y,
+                    audio,
+                    theme,
+                )
+                .draw(&mut clipped);
+                telemetry_left = bar_x;
+            }
+        }
+
         if !telemetry.date().is_empty() {
-            let clock_gap = 6u32.saturating_add(scale.extra().saturating_mul(3));
-            let clock_span = font
-                .measure_width(telemetry.clock())
-                .max(30u32.saturating_mul(factor));
-            let date_x = clock_x.saturating_add(clock_span).saturating_add(clock_gap);
+            let date_x = content_min_x;
             let date_w = font.measure_width(telemetry.date());
-            if date_x.saturating_add(date_w).saturating_add(clock_gap) <= telemetry_cluster.left_x()
-            {
+            if date_x.saturating_add(date_w).saturating_add(clock_gap) <= telemetry_left {
                 font.paint_text(
                     &mut clipped,
                     date_x,

@@ -44,11 +44,11 @@ pub use installer::{InstallerOutcome, InstallerProbe, InstallerWizard};
 pub use operator::OperatorNotice;
 pub use session::{DesktopOutcome, DesktopSession};
 pub use settings::{
-    ChangedOnlySettingsStore, DevicePrefsStore, DisplayPreservingSettings, FakeSettingsStore,
-    KeyboardLayout, MirroredSettingsStore, NullSettingsStore, RealmSettingsStore, SettingsItem,
-    SettingsRecord, SettingsState, SettingsStore, SettingsStoreFault, SharedSettings,
-    DEVICE_PREFS_ROOT, SETTINGS_FORMAT_VERSION, SETTINGS_MAGIC, SETTINGS_WIRE_BYTES,
-    USER_SETTINGS_ROOT,
+    AudioControl, ChangedOnlySettingsStore, DevicePrefsStore, DisplayPreservingSettings,
+    FakeSettingsStore, KeyboardLayout, MirroredSettingsStore, NullSettingsStore,
+    RealmSettingsStore, SettingsItem, SettingsRecord, SettingsState, SettingsStore,
+    SettingsStoreFault, SharedSettings, AUDIO_VOLUME_STEP, DEVICE_PREFS_ROOT,
+    SETTINGS_FORMAT_VERSION, SETTINGS_MAGIC, SETTINGS_WIRE_BYTES, USER_SETTINGS_ROOT,
 };
 pub use setup::{FirstBootCredentials, FirstBootGate, FirstBootOutcome};
 

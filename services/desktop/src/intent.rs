@@ -5,14 +5,14 @@ use badger_abi::{LanguageTag, TaskStatus};
 use badger_calc::BudgetedCalcAnswer;
 use badger_compositor::{
     AppHost, AppInput, CardTags, ClampedListNav, CyclicListNav, ErrorNoticeKind, HeaderItem,
-    IntentOverlay, SearchVisibility, VerticalDirection, VerticalStep, VisualPreferences,
+    IntentOverlay, SearchVisibility, VerticalDirection, VerticalStep,
 };
 use badger_intent::{
     AppCommandLookup, ContentSearchLookup, DesktopCommands, FixedStr, InlineAnswerLookup,
     IntentCommandLookup, IntentKind, IntentLookup, IntentPrompt, Intents, LanguagePack,
-    OpenTaskLookup, OpenTaskRef, PromptCommandKind, ProposalList, QuickAction, RenameContentLookup,
-    ResolvedAction, StickyIntentLookup, SystemLanguagePack, TagContentLookup, TagEdit,
-    MAX_PROPOSAL_TITLE_BYTES,
+    OpenTaskLookup, OpenTaskRef, PromptCommandKind, ProposalList, QuickAction, QuickActionLookup,
+    RenameContentLookup, ResolvedAction, StickyIntentLookup, SystemLanguagePack, TagContentLookup,
+    TagEdit, MAX_PROPOSAL_TITLE_BYTES,
 };
 use badger_storage::{CatalogFault, ContentHash, ContentKind, ContentTag, StorageFault};
 use badger_store::{DeviceFault, StoreFault};
@@ -20,6 +20,7 @@ use badger_text::{DocumentFaultKind, DocumentStoreFault, SaveStatus};
 use badger_workspace::{TaskId, TaskKind, Workspace, MAX_WORKSPACE_TASKS};
 
 use crate::apps::HostedApps;
+use crate::settings::SharedSettings;
 
 /// Encapsulated in-place Intent Search bar state (query buffer & selected proposal index).
 pub(crate) struct IntentBar {
@@ -291,7 +292,7 @@ impl<'a> ProposalExecution<'a> {
     fn apply(
         &self,
         workspace: &mut Workspace,
-        visual: &mut VisualPreferences,
+        settings: &SharedSettings,
         apps: &mut HostedApps<'_>,
     ) -> ProposalOutcome {
         match self.action {
@@ -441,7 +442,19 @@ impl<'a> ProposalExecution<'a> {
             }
             ResolvedAction::SearchFiles(query) => ProposalOutcome::PrefillSearch(query),
             ResolvedAction::QuickSystem(QuickAction::ToggleDarkMode) => {
-                *visual = visual.cycle_theme();
+                settings.set(settings.get().cycle_theme());
+                ProposalOutcome::Done
+            }
+            ResolvedAction::QuickSystem(QuickAction::VolumeUp) => {
+                let _ = settings.volume_up();
+                ProposalOutcome::Done
+            }
+            ResolvedAction::QuickSystem(QuickAction::VolumeDown) => {
+                let _ = settings.volume_down();
+                ProposalOutcome::Done
+            }
+            ResolvedAction::QuickSystem(QuickAction::ToggleMute) => {
+                let _ = settings.toggle_mute();
                 ProposalOutcome::Done
             }
             ResolvedAction::QuickSystem(_) => ProposalOutcome::Done,
@@ -572,8 +585,9 @@ impl IntentSurface {
             commands,
             pack,
         );
+        let with_quick = QuickActionLookup::for_language(&with_app_cmds as &dyn IntentLookup, pack);
         IntentCommandLookup::for_language(
-            &with_app_cmds as &dyn IntentLookup,
+            &with_quick as &dyn IntentLookup,
             apps.catalog(),
             apps.body_search(),
             &pack,
@@ -584,7 +598,7 @@ impl IntentSurface {
     pub(crate) fn confirm(
         &mut self,
         workspace: &mut Workspace,
-        visual: &mut VisualPreferences,
+        settings: &SharedSettings,
         apps: &mut HostedApps<'_>,
     ) -> ProposalOutcome {
         let proposals = self.resolve(workspace, apps);
@@ -593,7 +607,7 @@ impl IntentSurface {
             .or_else(|| proposals.get(0))
             .map_or(ProposalOutcome::Done, |proposal| {
                 ProposalExecution::new(proposal.action(), self.bar.as_str())
-                    .apply(workspace, visual, apps)
+                    .apply(workspace, settings, apps)
             });
         if let ProposalOutcome::PrefillSearch(query) = outcome {
             let cmd = self

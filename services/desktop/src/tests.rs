@@ -1456,3 +1456,62 @@ fn pacman_launches_via_intent_search_ticks_and_renders_media_surface() {
         },
     );
 }
+
+#[test]
+fn volume_keys_and_intent_quick_actions_adjust_master_audio_volume_and_mute() {
+    use badger_abi::AudioVolume;
+
+    let mut disk = TestRamDisk::new();
+    with_welcome_desktop(
+        &mut disk,
+        0x564F_4C01,
+        "Audio Test",
+        "Test",
+        "Hello",
+        |mut gated| {
+            // Default audio starts unmuted at AudioVolume::DEFAULT (75%).
+            assert_eq!(gated.active_audio_volume(), AudioVolume::DEFAULT);
+            assert!(!gated.is_audio_muted());
+
+            // Hardware volume keys adjust volume in 10% steps and clamp cleanly at 100%.
+            assert!(gated.apply(InputEvent::plain(KeyCode::VolumeUp), EEEPC_SCREEN));
+            assert_eq!(gated.active_audio_volume().percent(), 85);
+            assert!(gated.apply(InputEvent::plain(KeyCode::VolumeUp), EEEPC_SCREEN));
+            assert_eq!(gated.active_audio_volume().percent(), 95);
+            assert!(gated.apply(InputEvent::plain(KeyCode::VolumeUp), EEEPC_SCREEN));
+            assert_eq!(gated.active_audio_volume().percent(), 100);
+            assert!(!gated.apply(InputEvent::plain(KeyCode::VolumeUp), EEEPC_SCREEN));
+            assert_eq!(gated.active_audio_volume().percent(), 100);
+
+            // Mute toggle preserves volume level; VolumeUp unmutes automatically.
+            assert!(gated.apply(InputEvent::plain(KeyCode::VolumeMute), EEEPC_SCREEN));
+            assert!(gated.is_audio_muted());
+            assert_eq!(gated.active_audio_volume().percent(), 100);
+            assert!(gated.apply(InputEvent::plain(KeyCode::VolumeDown), EEEPC_SCREEN));
+            assert!(gated.is_audio_muted());
+            assert_eq!(gated.active_audio_volume().percent(), 90);
+            assert!(gated.apply(InputEvent::plain(KeyCode::VolumeUp), EEEPC_SCREEN));
+            assert!(!gated.is_audio_muted());
+            assert_eq!(gated.active_audio_volume().percent(), 100);
+
+            // Intent Search quick actions ("volume down", "mute", "volume up") drive the same master state.
+            assert!(gated.apply(InputEvent::alt(' '), EEEPC_SCREEN));
+            type_str(&mut gated, EEEPC_SCREEN, "volume down");
+            assert!(gated.apply(InputEvent::plain(KeyCode::Enter), EEEPC_SCREEN));
+            assert_eq!(gated.active_audio_volume().percent(), 90);
+            assert!(!gated.is_audio_muted());
+
+            assert!(gated.apply(InputEvent::alt(' '), EEEPC_SCREEN));
+            type_str(&mut gated, EEEPC_SCREEN, "mute");
+            assert!(gated.apply(InputEvent::plain(KeyCode::Enter), EEEPC_SCREEN));
+            assert!(gated.is_audio_muted());
+            assert_eq!(gated.active_audio_volume().percent(), 90);
+
+            assert!(gated.apply(InputEvent::alt(' '), EEEPC_SCREEN));
+            type_str(&mut gated, EEEPC_SCREEN, "volume up");
+            assert!(gated.apply(InputEvent::plain(KeyCode::Enter), EEEPC_SCREEN));
+            assert!(!gated.is_audio_muted());
+            assert_eq!(gated.active_audio_volume().percent(), 100);
+        },
+    );
+}

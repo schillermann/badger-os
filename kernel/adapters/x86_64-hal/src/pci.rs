@@ -52,8 +52,17 @@ pub const PCI_REG_BAR0: u16 = 0x10;
 pub const PCI_REG_BAR1: u16 = 0x14;
 /// PCI config register offset: BAR5 (`ABAR` — AHCI Base Memory Register).
 pub const PCI_REG_BAR5: u16 = 0x24;
+/// PCI config register offset: Capabilities Pointer (low 8 bits, 4-byte aligned when valid).
+pub const PCI_REG_CAP_PTR: u16 = 0x34;
+/// Intel HDA Traffic Class Select (`TCSEL`, low 3 bits select traffic class; `0` = TC0 snooped).
+pub const PCI_REG_INTEL_HDA_TCSEL: u16 = 0x44;
+/// Intel 8 Series / Lynx Point-LP HDA Clock Gating Control (`CGCTL`, `0x48`).
+pub const PCI_REG_INTEL_HDA_CGCTL: u16 = 0x48;
 /// PCI Power Management Control/Status Register (`PMCSR`) on Intel LPSS functions (`0x84`).
 pub const PCI_REG_PMCSR: u16 = 0x84;
+
+/// PCI Capability ID for PCI Power Management (`0x01`).
+pub const PCI_CAP_ID_PM: u8 = 0x01;
 
 /// PCI Command bit 1: Memory Space Enable (required to access MMIO BARs such as `ABAR`).
 pub const PCI_CMD_MEMORY_SPACE: u32 = 1 << 1;
@@ -61,6 +70,8 @@ pub const PCI_CMD_MEMORY_SPACE: u32 = 1 << 1;
 pub const PCI_CMD_BUS_MASTER: u32 = 1 << 2;
 /// PCI Command bit 10: Interrupt Disable (`0` = INTx enabled).
 pub const PCI_CMD_INTX_DISABLE: u32 = 1 << 10;
+/// PCI Status bit 4 (bit 20 of `PCI_REG_COMMAND_STATUS`): Capabilities List present.
+pub const PCI_STATUS_CAP_LIST: u32 = 1 << 20;
 
 /// Immutable PCIe Bus / Device / Function address (`bus: 0..=255`, `device: 0..32`, `function: 0..8`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -574,14 +585,98 @@ impl<C: PciConfigSpace> PciEcamScanner<C> {
         self.find_matching(|desc| desc.is_hda() && desc.bar0_phys() != 0)
     }
 
+    /// Scans `[start_bus..=end_bus]` and returns up to `4` Intel High Definition Audio controllers
+    /// (`04:03`) with valid non-zero `BAR0` MMIO bases (e.g. Haswell-ULT HDMI `00:03.0` +
+    /// Lynx Point-LP PCH analog `00:1b.0` on Surface Pro 3).
+    pub fn find_hda_controllers(
+        &self,
+    ) -> Result<([Option<PciDeviceDescriptor>; 4], usize), BusFault> {
+        self.collect_matching(|desc| desc.is_hda() && desc.bar0_phys() != 0)
+    }
+
     /// Scans `[start_bus..=end_bus]` and returns up to `2` PCI-mode Intel Lynx Point-LP LPSS I²C
     /// controllers (`8086:9c61` / `8086:9c62`) with valid non-zero `BAR0` MMIO bases.
     pub fn find_lpss_i2c_controllers(
         &self,
     ) -> Result<([Option<PciDeviceDescriptor>; 2], usize), BusFault> {
-        let mut found = [None; 2];
+        self.collect_matching(|desc| desc.is_intel_lpss_i2c() && desc.bar0_phys() != 0)
+    }
+
+    /// Transitions a PCI-mode Intel LPSS function out of `D3hot` into `D0` by clearing bits `[1:0]`
+    /// of `PMCSR` (`0x84`) if currently non-zero.
+    pub fn wake_d0(&mut self, bdf: PciBdf) -> Result<(), BusFault> {
+        let pmcsr = self.config.read_u32(bdf, PCI_REG_PMCSR)?;
+        if (pmcsr & 0x3) != 0 && pmcsr != 0xFFFF_FFFF {
+            self.config.write_u32(bdf, PCI_REG_PMCSR, pmcsr & !0x3)?;
+        }
+        Ok(())
+    }
+
+    /// Walks the standard PCI Capabilities List (`0x34`) to locate the PCI Power Management
+    /// capability (`0x01`, e.g. offset `0x50` on Intel 8 Series HDA `00:1b.0`) and clears
+    /// `PMCSR[1:0]` from `D1`/`D2`/`D3hot` into `D0`. Returns `Ok(true)` when a state transition
+    /// was written so the caller can enforce the PCIe 10 ms D3→D0 recovery delay.
+    pub fn wake_pm_cap_d0(&mut self, bdf: PciBdf) -> Result<bool, BusFault> {
+        let cmd_sts = self.config.read_u32(bdf, PCI_REG_COMMAND_STATUS)?;
+        if (cmd_sts & PCI_STATUS_CAP_LIST) == 0 {
+            return Ok(false);
+        }
+        let mut ptr = (self.config.read_u32(bdf, PCI_REG_CAP_PTR)? & 0xFC) as u16;
+        for _ in 0..48 {
+            if !(0x40..0xFC).contains(&ptr) {
+                break;
+            }
+            let cap_hdr = self.config.read_u32(bdf, ptr)?;
+            if cap_hdr == 0xFFFF_FFFF {
+                break;
+            }
+            let cap_id = (cap_hdr & 0xFF) as u8;
+            if cap_id == PCI_CAP_ID_PM {
+                let pmcsr_reg = ptr + 4;
+                let pmcsr = self.config.read_u32(bdf, pmcsr_reg)?;
+                if (pmcsr & 0x3) != 0 && pmcsr != 0xFFFF_FFFF {
+                    self.config.write_u32(bdf, pmcsr_reg, pmcsr & !0x3)?;
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+            let next = ((cap_hdr >> 8) & 0xFC) as u16;
+            if next == ptr {
+                break;
+            }
+            ptr = next;
+        }
+        Ok(false)
+    }
+
+    /// Clears Intel HDA `TCSEL[2:0]` (`0x44`) to `TC0` so bus-master audio DMA always snoops CPU
+    /// Write-Back caches (prevents silent stale-RAM reads when firmware selects a non-snooped TC).
+    pub fn clear_intel_hda_tcsel(&mut self, bdf: PciBdf) -> Result<(), BusFault> {
+        let reg = self.config.read_u32(bdf, PCI_REG_INTEL_HDA_TCSEL)?;
+        if (reg & 0x07) != 0 && reg != 0xFFFF_FFFF {
+            self.config
+                .write_u32(bdf, PCI_REG_INTEL_HDA_TCSEL, reg & !0x07)?;
+        }
+        Ok(())
+    }
+
+    /// Clears Intel 8 Series / Lynx Point-LP HDA `CGCTL` (`0x48`, e.g. `0x2884 -> 0x0000` on
+    /// Surface Pro 3 `00:1b.0`) so dynamic clock gating cannot stall controller reset or DMA.
+    pub fn clear_intel_hda_cgctl(&mut self, bdf: PciBdf) -> Result<(), BusFault> {
+        let reg = self.config.read_u32(bdf, PCI_REG_INTEL_HDA_CGCTL)?;
+        if reg != 0 && reg != 0xFFFF_FFFF {
+            self.config.write_u32(bdf, PCI_REG_INTEL_HDA_CGCTL, 0)?;
+        }
+        Ok(())
+    }
+
+    fn collect_matching<const N: usize>(
+        &self,
+        predicate: impl Fn(PciDeviceDescriptor) -> bool,
+    ) -> Result<([Option<PciDeviceDescriptor>; N], usize), BusFault> {
+        let mut found = [None; N];
         let mut count = 0usize;
-        if self.end_bus < self.start_bus {
+        if N == 0 || self.end_bus < self.start_bus {
             return Ok((found, 0));
         }
         let mut bus = self.start_bus;
@@ -603,10 +698,10 @@ impl<C: PciConfigSpace> PciEcamScanner<C> {
                         continue;
                     };
                     if let Some(desc) = self.probe_function(bdf)? {
-                        if desc.is_intel_lpss_i2c() && desc.bar0_phys() != 0 {
+                        if predicate(desc) {
                             found[count] = Some(desc);
                             count += 1;
-                            if count == found.len() {
+                            if count == N {
                                 return Ok((found, count));
                             }
                         }
@@ -619,16 +714,6 @@ impl<C: PciConfigSpace> PciEcamScanner<C> {
             bus += 1;
         }
         Ok((found, count))
-    }
-
-    /// Transitions a PCI-mode Intel LPSS function out of `D3hot` into `D0` by clearing bits `[1:0]`
-    /// of `PMCSR` (`0x84`) if currently non-zero.
-    pub fn wake_d0(&mut self, bdf: PciBdf) -> Result<(), BusFault> {
-        let pmcsr = self.config.read_u32(bdf, PCI_REG_PMCSR)?;
-        if (pmcsr & 0x3) != 0 && pmcsr != 0xFFFF_FFFF {
-            self.config.write_u32(bdf, PCI_REG_PMCSR, pmcsr & !0x3)?;
-        }
-        Ok(())
     }
 
     fn find_matching(
@@ -808,5 +893,76 @@ mod tests {
         scanner.wake_d0(dev.bdf()).unwrap();
         let pmcsr = scanner.config().read_u32(dev.bdf(), PCI_REG_PMCSR).unwrap();
         assert_eq!(pmcsr & 0x3, 0);
+    }
+
+    #[test]
+    fn ecam_scanner_discovers_dual_surface_pro3_hda_wakes_pm_d3hot_and_clears_tcsel() {
+        let mut pci = FakePciConfigSpace::<8>::new();
+        let hdmi_bdf = PciBdf::new(0, 0x03, 0).unwrap();
+        let pch_bdf = PciBdf::new(0, 0x1b, 0).unwrap();
+
+        // 00:03.0 Haswell-ULT Display Audio (HDMI/DP only, 8086:0a0c, BAR0 = 0xC061_4000).
+        assert!(pci.insert_bar0_device(
+            hdmi_bdf,
+            PciIdentity::new(PCI_VENDOR_INTEL, 0x0A0C),
+            PciClass::new(PCI_CLASS_MULTIMEDIA, PCI_SUBCLASS_HDA, 0x00, 0x09),
+            0xC061_4000,
+        ));
+        // 00:1b.0 Lynx Point-LP PCH HDA (Realtek ALC288, 8086:9c20, BAR0 = 0xC061_0000).
+        assert!(pci.insert_bar0_device(
+            pch_bdf,
+            PciIdentity::new(PCI_VENDOR_INTEL, 0x9C20),
+            PciClass::new(PCI_CLASS_MULTIMEDIA, PCI_SUBCLASS_HDA, 0x00, 0x04),
+            0xC061_0000,
+        ));
+
+        // Model Surface Pro 3 00:1b.0 PCI config: Cap+ status bit, cap ptr 0x50 -> PM cap 0x01
+        // (next 0x60), PMCSR @ 0x54 = 0x0103 (D3hot + PME_En), and non-zero TCSEL @ 0x44 = 0x07.
+        pci.write_u32(pch_bdf, PCI_REG_COMMAND_STATUS, PCI_STATUS_CAP_LIST)
+            .unwrap();
+        pci.write_u32(pch_bdf, PCI_REG_CAP_PTR, 0x50).unwrap();
+        pci.write_u32(pch_bdf, 0x50, 0xC843_6000 | u32::from(PCI_CAP_ID_PM))
+            .unwrap();
+        pci.write_u32(pch_bdf, 0x54, 0x0103).unwrap();
+        pci.write_u32(pch_bdf, PCI_REG_INTEL_HDA_TCSEL, 0x07)
+            .unwrap();
+        pci.write_u32(pch_bdf, PCI_REG_INTEL_HDA_CGCTL, 0x0000_2884)
+            .unwrap();
+
+        let mut scanner = PciEcamScanner::new(pci, 0, 0);
+        let (found, count) = scanner.find_hda_controllers().unwrap();
+        assert_eq!(count, 2);
+        let hdmi = found[0].expect("00:03.0 HDMI HDA");
+        let pch = found[1].expect("00:1b.0 PCH HDA");
+        assert_eq!(hdmi.bdf(), hdmi_bdf);
+        assert_eq!(hdmi.device_id(), 0x0A0C);
+        assert_eq!(hdmi.bar0_phys(), 0xC061_4000);
+        assert_eq!(pch.bdf(), pch_bdf);
+        assert_eq!(pch.device_id(), 0x9C20);
+        assert_eq!(pch.bar0_phys(), 0xC061_0000);
+
+        // First wake transitions D3hot -> D0 and returns true; second call sees D0 and returns false.
+        assert!(scanner.wake_pm_cap_d0(pch_bdf).unwrap());
+        assert_eq!(scanner.config().read_u32(pch_bdf, 0x54).unwrap(), 0x0100);
+        assert!(!scanner.wake_pm_cap_d0(pch_bdf).unwrap());
+
+        // TCSEL[2:0] clears cleanly to TC0 while preserving upper bits, and CGCTL clears to 0.
+        scanner.clear_intel_hda_tcsel(pch_bdf).unwrap();
+        assert_eq!(
+            scanner
+                .config()
+                .read_u32(pch_bdf, PCI_REG_INTEL_HDA_TCSEL)
+                .unwrap()
+                & 0x07,
+            0
+        );
+        scanner.clear_intel_hda_cgctl(pch_bdf).unwrap();
+        assert_eq!(
+            scanner
+                .config()
+                .read_u32(pch_bdf, PCI_REG_INTEL_HDA_CGCTL)
+                .unwrap(),
+            0
+        );
     }
 }

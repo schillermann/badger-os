@@ -2,11 +2,13 @@
 
 use crate::regs::{
     HdaVerb, FG_TYPE_AUDIO, HDA_FMT_48KHZ_16BIT_STEREO, OUTPUT_STREAM_TAG, PARAM_AUDIO_WIDGET_CAP,
-    PARAM_CONN_LIST_LEN, PARAM_FUNCTION_GROUP_TYPE, PARAM_OUT_AMP_CAP,
-    PARAM_SUBORDINATE_NODE_COUNT, VERB4_SET_CONVERTER_FORMAT, VERB_GET_CONFIG_DEFAULT,
-    VERB_GET_CONN_LIST_ENTRY, VERB_GET_PARAMETER, VERB_SET_CONNECT_SEL, VERB_SET_EAPD_BTL,
-    VERB_SET_PIN_WIDGET_CTRL, VERB_SET_POWER_STATE, VERB_SET_STREAM_CHANNEL, WIDGET_AUDIO_MIXER,
-    WIDGET_AUDIO_OUTPUT, WIDGET_AUDIO_SELECTOR, WIDGET_PIN_COMPLEX,
+    PARAM_CONN_LIST_LEN, PARAM_FUNCTION_GROUP_TYPE, PARAM_OUT_AMP_CAP, PARAM_PIN_CAP,
+    PARAM_SUBORDINATE_NODE_COUNT, PARAM_VENDOR_ID, REALTEK_COEF_NID, VERB4_GET_PROC_COEF,
+    VERB4_SET_COEF_INDEX, VERB4_SET_CONVERTER_FORMAT, VERB4_SET_PROC_COEF, VERB_GET_CONFIG_DEFAULT,
+    VERB_GET_CONNECT_SEL, VERB_GET_CONN_LIST_ENTRY, VERB_GET_PARAMETER, VERB_GET_POWER_STATE,
+    VERB_SET_CONNECT_SEL, VERB_SET_EAPD_BTL, VERB_SET_PIN_WIDGET_CTRL, VERB_SET_POWER_STATE,
+    VERB_SET_STREAM_CHANNEL, WIDGET_AUDIO_MIXER, WIDGET_AUDIO_OUTPUT, WIDGET_AUDIO_SELECTOR,
+    WIDGET_PIN_COMPLEX,
 };
 
 /// Maximum AFG widgets scanned per codec (zero-heap fixed table).
@@ -20,10 +22,11 @@ pub trait CodecVerbBus {
     fn send_verb(&mut self, verb: HdaVerb) -> Option<u32>;
 }
 
-/// Summary of the configured HDA audio output path discovered on a codec.
+/// Summary of the configured HDA audio output path discovered on a codec (strictly 5 attributes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConfiguredOutput {
     codec_addr: u8,
+    vendor_id: u32,
     afg_nid: u8,
     dac_nid: u8,
     pin_count: u8,
@@ -32,9 +35,16 @@ pub struct ConfiguredOutput {
 impl ConfiguredOutput {
     /// Code-free primary constructor.
     #[must_use]
-    pub const fn new(codec_addr: u8, afg_nid: u8, dac_nid: u8, pin_count: u8) -> Self {
+    pub const fn new(
+        codec_addr: u8,
+        vendor_id: u32,
+        afg_nid: u8,
+        dac_nid: u8,
+        pin_count: u8,
+    ) -> Self {
         Self {
             codec_addr,
+            vendor_id,
             afg_nid,
             dac_nid,
             pin_count,
@@ -45,6 +55,12 @@ impl ConfiguredOutput {
     #[must_use]
     pub const fn codec_addr(self) -> u8 {
         self.codec_addr
+    }
+
+    /// 32-bit HDA codec Vendor + Device ID (e.g. `0x10EC_0288` for Realtek ALC288).
+    #[must_use]
+    pub const fn vendor_id(self) -> u32 {
+        self.vendor_id
     }
 
     /// Audio Function Group node ID.
@@ -63,6 +79,13 @@ impl ConfiguredOutput {
     #[must_use]
     pub const fn pin_count(self) -> u8 {
         self.pin_count
+    }
+
+    /// Returns `true` when at least one analog Speaker / Headphone / Line-Out pin was enabled
+    /// (distinguishes real analog PCH codecs like ALC288 from HDMI-only display audio codecs).
+    #[must_use]
+    pub const fn has_analog_pins(self) -> bool {
+        self.pin_count > 0
     }
 }
 
@@ -134,40 +157,70 @@ impl WidgetTable {
         self.items[..self.len].iter()
     }
 
-    fn trace_to_dac(&self, pin: &WidgetInfo) -> Option<OutputPath> {
-        // 1-hop direct connection Pin -> DAC.
-        for (i, &target) in pin.connections().iter().enumerate() {
-            if self
-                .find(target)
-                .is_some_and(|w| w.kind() == WIDGET_AUDIO_OUTPUT)
-            {
-                return Some(OutputPath {
-                    dac_nid: target,
-                    mid_nid: None,
-                    pin_conn_idx: i as u8,
-                    mid_conn_idx: 0,
-                });
+    fn trace_pin_conn(&self, pin: &WidgetInfo, idx: usize) -> Option<OutputPath> {
+        let &target = pin.connections().get(idx)?;
+        if self
+            .find(target)
+            .is_some_and(|w| w.kind() == WIDGET_AUDIO_OUTPUT)
+        {
+            return Some(OutputPath {
+                dac_nid: target,
+                mid_nid: None,
+                pin_conn_idx: idx as u8,
+                mid_conn_idx: 0,
+            });
+        }
+        let mid = self.find(target)?;
+        if matches!(mid.kind(), WIDGET_AUDIO_MIXER | WIDGET_AUDIO_SELECTOR) {
+            for (j, &dac_nid) in mid.connections().iter().enumerate() {
+                if self
+                    .find(dac_nid)
+                    .is_some_and(|w| w.kind() == WIDGET_AUDIO_OUTPUT)
+                {
+                    return Some(OutputPath {
+                        dac_nid,
+                        mid_nid: Some(target),
+                        pin_conn_idx: idx as u8,
+                        mid_conn_idx: j as u8,
+                    });
+                }
             }
         }
-        // 2-hop connection Pin -> Mixer/Selector -> DAC.
-        for (i, &mid_nid) in pin.connections().iter().enumerate() {
-            let Some(mid) = self.find(mid_nid) else {
-                continue;
-            };
-            if matches!(mid.kind(), WIDGET_AUDIO_MIXER | WIDGET_AUDIO_SELECTOR) {
-                for (j, &dac_nid) in mid.connections().iter().enumerate() {
-                    if self
-                        .find(dac_nid)
-                        .is_some_and(|w| w.kind() == WIDGET_AUDIO_OUTPUT)
-                    {
-                        return Some(OutputPath {
-                            dac_nid,
-                            mid_nid: Some(mid_nid),
-                            pin_conn_idx: i as u8,
-                            mid_conn_idx: j as u8,
-                        });
-                    }
+        None
+    }
+
+    fn trace_to_dac(
+        &self,
+        pin: &WidgetInfo,
+        preferred_idx: Option<usize>,
+        used_dacs: &[u8],
+    ) -> Option<OutputPath> {
+        // 1. Honor the codec's active connection selector if it points to an unused DAC.
+        if let Some(pref) = preferred_idx {
+            if let Some(path) = self.trace_pin_conn(pin, pref) {
+                if !used_dacs.contains(&path.dac_nid) {
+                    return Some(path);
                 }
+            }
+        }
+        // 2. Prefer any distinct unused DAC so Speaker & Headphone pins each get their own DAC
+        //    (e.g. ALC288 Pin 0x14 -> 0x0d -> DAC 0x03, Pin 0x21 -> 0x0c -> DAC 0x02).
+        for idx in 0..pin.connections().len() {
+            if let Some(path) = self.trace_pin_conn(pin, idx) {
+                if !used_dacs.contains(&path.dac_nid) {
+                    return Some(path);
+                }
+            }
+        }
+        // 3. Fall back to the preferred or first valid shared DAC path.
+        if let Some(pref) = preferred_idx {
+            if let Some(path) = self.trace_pin_conn(pin, pref) {
+                return Some(path);
+            }
+        }
+        for idx in 0..pin.connections().len() {
+            if let Some(path) = self.trace_pin_conn(pin, idx) {
+                return Some(path);
             }
         }
         None
@@ -190,45 +243,74 @@ impl<'a, B: CodecVerbBus> HdaCodec<'a, B> {
     /// Probes this codec, powers up its Audio Function Group, and configures all active
     /// Speaker/Headphone/Line-Out paths for `48 kHz` 16-bit stereo on stream tag `1`.
     pub fn configure_output(&mut self) -> Option<ConfiguredOutput> {
+        let vendor_id = self.param(0, PARAM_VENDOR_ID).unwrap_or(0);
         let root_nodes = self.param(0, PARAM_SUBORDINATE_NODE_COUNT)?;
         let fg_start = ((root_nodes >> 16) & 0xFF) as u8;
         let fg_count = (root_nodes & 0xFF) as u8;
         let afg_nid = self.find_afg(fg_start, fg_count)?;
 
         self.power_d0(afg_nid);
+        self.apply_vendor_eapd_coef(vendor_id);
         let afg_amp = self.param(afg_nid, PARAM_OUT_AMP_CAP).unwrap_or(0);
         let table = self.scan_widgets(afg_nid)?;
 
         let mut primary_dac = None;
+        let mut used_dacs = [0u8; 8];
+        let mut used_dac_len = 0usize;
         let mut enabled_pins = 0u8;
 
-        for pin in table.iter().filter(|w| w.kind() == WIDGET_PIN_COMPLEX) {
-            let cfg = self.cmd12(pin.nid, VERB_GET_CONFIG_DEFAULT, 0).unwrap_or(0);
-            if !is_usable_output_pin(cfg) {
-                continue;
+        // Configure Jack / Headphone pins before fixed Speaker pins so dual-DAC codecs like Realtek
+        // ALC288 bind Headphones to the primary DAC (`0x0c -> DAC 0x02`) and Speakers to the
+        // dedicated secondary DAC (`0x0d -> DAC 0x03`), matching standard HDA topology.
+        for &jack_pass in &[true, false] {
+            for pin in table.iter().filter(|w| w.kind() == WIDGET_PIN_COMPLEX) {
+                let cfg = self.cmd12(pin.nid, VERB_GET_CONFIG_DEFAULT, 0).unwrap_or(0);
+                if !is_usable_output_pin(cfg) || is_jack_output_pin(cfg) != jack_pass {
+                    continue;
+                }
+                let pin_cap = self.param(pin.nid, PARAM_PIN_CAP).unwrap_or(0);
+                if pin_cap != 0 && (pin_cap & (1 << 4)) == 0 {
+                    continue;
+                }
+                let preferred_idx = if pin.conn_count > 1 {
+                    self.cmd12(pin.nid, VERB_GET_CONNECT_SEL, 0)
+                        .map(|raw| (raw & 0xFF) as usize)
+                } else {
+                    None
+                };
+                let Some(path) = table.trace_to_dac(pin, preferred_idx, &used_dacs[..used_dac_len])
+                else {
+                    continue;
+                };
+                self.configure_dac(&table, path.dac_nid, afg_amp);
+                if primary_dac.is_none() {
+                    primary_dac = Some(path.dac_nid);
+                }
+                if !used_dacs[..used_dac_len].contains(&path.dac_nid)
+                    && used_dac_len < used_dacs.len()
+                {
+                    used_dacs[used_dac_len] = path.dac_nid;
+                    used_dac_len += 1;
+                }
+                if let Some(mid_nid) = path.mid_nid {
+                    self.configure_mid(&table, mid_nid, path.mid_conn_idx, afg_amp);
+                }
+                self.enable_pin(pin, path.pin_conn_idx, pin_cap, afg_amp);
+                enabled_pins = enabled_pins.saturating_add(1);
             }
-            let Some(path) = table.trace_to_dac(pin) else {
-                continue;
-            };
-            self.configure_dac(&table, path.dac_nid, afg_amp);
-            if primary_dac.is_none() {
-                primary_dac = Some(path.dac_nid);
-            }
-            if let Some(mid_nid) = path.mid_nid {
-                self.configure_mid(&table, mid_nid, path.mid_conn_idx, afg_amp);
-            }
-            self.enable_pin(pin, path.pin_conn_idx, afg_amp);
-            enabled_pins = enabled_pins.saturating_add(1);
         }
 
         if enabled_pins == 0 {
             let dac = table.iter().find(|w| w.kind() == WIDGET_AUDIO_OUTPUT)?;
             self.configure_dac(&table, dac.nid, afg_amp);
-            return Some(ConfiguredOutput::new(self.addr, afg_nid, dac.nid, 0));
+            return Some(ConfiguredOutput::new(
+                self.addr, vendor_id, afg_nid, dac.nid, 0,
+            ));
         }
 
         Some(ConfiguredOutput::new(
             self.addr,
+            vendor_id,
             afg_nid,
             primary_dac?,
             enabled_pins,
@@ -246,6 +328,50 @@ impl<'a, B: CodecVerbBus> HdaCodec<'a, B> {
 
     fn power_d0(&mut self, nid: u8) {
         let _ = self.cmd12(nid, VERB_SET_POWER_STATE, 0x00);
+        // Poll actual power state (bits 7:4 == 0 -> D0) so Realtek AFG/widgets settle before verbs.
+        for _ in 0..64 {
+            if self
+                .cmd12(nid, VERB_GET_POWER_STATE, 0x00)
+                .is_none_or(|state| ((state >> 4) & 0x0F) == 0)
+            {
+                break;
+            }
+        }
+    }
+
+    /// Applies Realtek ALC288/ALC298 `alc_fill_eapd_coef` (`COEF 0x10`, clear bit 9) so internal
+    /// analog EAPD / amplifier power gates release cleanly out of cold reset.
+    fn apply_vendor_eapd_coef(&mut self, vendor_id: u32) {
+        if !matches!(vendor_id, 0x10EC_0288 | 0x10EC_0298) {
+            return;
+        }
+        let _ = self.bus.send_verb(HdaVerb::cmd4(
+            self.addr,
+            REALTEK_COEF_NID,
+            VERB4_SET_COEF_INDEX,
+            0x0010,
+        ));
+        let cur = self
+            .bus
+            .send_verb(HdaVerb::cmd4(
+                self.addr,
+                REALTEK_COEF_NID,
+                VERB4_GET_PROC_COEF,
+                0x0000,
+            ))
+            .unwrap_or(0) as u16;
+        let _ = self.bus.send_verb(HdaVerb::cmd4(
+            self.addr,
+            REALTEK_COEF_NID,
+            VERB4_SET_COEF_INDEX,
+            0x0010,
+        ));
+        let _ = self.bus.send_verb(HdaVerb::cmd4(
+            self.addr,
+            REALTEK_COEF_NID,
+            VERB4_SET_PROC_COEF,
+            cur & !(1 << 9),
+        ));
     }
 
     fn find_afg(&mut self, start: u8, count: u8) -> Option<u8> {
@@ -366,7 +492,7 @@ impl<'a, B: CodecVerbBus> HdaCodec<'a, B> {
         }
     }
 
-    fn enable_pin(&mut self, pin: &WidgetInfo, conn_idx: u8, afg_amp: u32) {
+    fn enable_pin(&mut self, pin: &WidgetInfo, conn_idx: u8, pin_cap: u32, afg_amp: u32) {
         self.power_d0(pin.nid);
         if pin.conn_count > 1 {
             let _ = self.cmd12(pin.nid, VERB_SET_CONNECT_SEL, conn_idx);
@@ -377,9 +503,17 @@ impl<'a, B: CodecVerbBus> HdaCodec<'a, B> {
                 .bus
                 .send_verb(HdaVerb::unmute_output_amp(self.addr, pin.nid, gain));
         }
-        // Output Enable (bit 6) + Headphone Amp (bit 7) + External Amp Power Enable (EAPD bit 1).
-        let _ = self.cmd12(pin.nid, VERB_SET_PIN_WIDGET_CTRL, 0xC0);
-        let _ = self.cmd12(pin.nid, VERB_SET_EAPD_BTL, 0x02);
+        // Output Enable (bit 6), plus Headphone Amp (bit 7) only when PinCap advertises HP (bit 3).
+        let pin_ctrl = if pin_cap == 0 || (pin_cap & (1 << 3)) != 0 {
+            0xC0
+        } else {
+            0x40
+        };
+        let _ = self.cmd12(pin.nid, VERB_SET_PIN_WIDGET_CTRL, pin_ctrl);
+        // External Amp Power Enable (EAPD bit 1) only when PinCap advertises EAPD (bit 16).
+        if pin_cap == 0 || (pin_cap & (1 << 16)) != 0 {
+            let _ = self.cmd12(pin.nid, VERB_SET_EAPD_BTL, 0x02);
+        }
     }
 
     fn output_gain(&mut self, widget: &WidgetInfo, afg_amp: u32) -> u8 {
@@ -406,4 +540,11 @@ const fn is_usable_output_pin(config_default: u32) -> bool {
     }
     let default_dev = ((config_default >> 20) & 0x0F) as u8;
     matches!(default_dev, 0x00..=0x02)
+}
+
+/// Returns `true` for external jack outputs (e.g. 3.5 mm Headphones / Line-Out) vs fixed speakers.
+const fn is_jack_output_pin(config_default: u32) -> bool {
+    let port_conn = (config_default >> 30) & 0x03;
+    let default_dev = ((config_default >> 20) & 0x0F) as u8;
+    port_conn == 0x00 || default_dev == 0x02
 }

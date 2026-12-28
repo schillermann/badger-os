@@ -3,7 +3,7 @@
 
 use core::cell::Cell;
 
-use badger_abi::{DefaultLocalized, LanguageEntry, LanguageTag};
+use badger_abi::{AudioVolume, DefaultLocalized, LanguageEntry, LanguageTag};
 use badger_compositor::{
     ClampedListNav, CyclicListNav, DisplayScale, KeyHint, ShortcutSheet, TextScale, ThemeMode,
     UiFault, UiNode, UiTree, UiTreeSource, VerticalDirection, VerticalStep, VisualPreferences,
@@ -398,10 +398,69 @@ impl SettingsState {
     }
 }
 
-/// Interior-mutable shared [`SettingsState`] injected into app hosts, sessions, and gated
-/// runtimes so layers never dig through nested decorator `.inner()` chains.
+/// Master volume step size (percentage points) for keyboard and Intent Search volume adjustments.
+pub const AUDIO_VOLUME_STEP: u8 = 10;
+
+/// Immutable master desktop audio gain & mute state (zero naked `bool` flag).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioControl {
+    /// Output active at [`AudioVolume`].
+    Active(AudioVolume),
+    /// Output muted while preserving the prior [`AudioVolume`] for unmuting.
+    Muted(AudioVolume),
+}
+
+impl AudioControl {
+    /// Default active master volume (`AudioVolume::DEFAULT`, unmuted).
+    #[must_use]
+    pub const fn default_active() -> Self {
+        Self::Active(AudioVolume::DEFAULT)
+    }
+
+    /// Current master [`AudioVolume`] (preserved across mute/unmute).
+    #[must_use]
+    pub const fn volume(self) -> AudioVolume {
+        match self {
+            Self::Active(vol) | Self::Muted(vol) => vol,
+        }
+    }
+
+    /// Returns `true` when master audio output is muted.
+    #[must_use]
+    pub const fn is_muted(self) -> bool {
+        matches!(self, Self::Muted(_))
+    }
+
+    /// Increases volume by [`AUDIO_VOLUME_STEP`] and unmutes if currently muted.
+    #[must_use]
+    pub const fn step_up(self) -> Self {
+        Self::Active(self.volume().step_up(AUDIO_VOLUME_STEP))
+    }
+
+    /// Decreases volume by [`AUDIO_VOLUME_STEP`] while preserving mute state.
+    #[must_use]
+    pub const fn step_down(self) -> Self {
+        match self {
+            Self::Active(vol) => Self::Active(vol.step_down(AUDIO_VOLUME_STEP)),
+            Self::Muted(vol) => Self::Muted(vol.step_down(AUDIO_VOLUME_STEP)),
+        }
+    }
+
+    /// Toggles between active and muted while preserving [`AudioVolume`].
+    #[must_use]
+    pub const fn toggle_mute(self) -> Self {
+        match self {
+            Self::Active(vol) => Self::Muted(vol),
+            Self::Muted(vol) => Self::Active(vol),
+        }
+    }
+}
+
+/// Interior-mutable shared [`SettingsState`] & master [`AudioControl`] injected into app hosts,
+/// sessions, and gated runtimes so layers never dig through nested decorator `.inner()` chains.
 pub struct SharedSettings {
     state: Cell<SettingsState>,
+    audio: Cell<AudioControl>,
 }
 
 impl SharedSettings {
@@ -410,6 +469,7 @@ impl SharedSettings {
     pub const fn new(initial: SettingsState) -> Self {
         Self {
             state: Cell::new(initial),
+            audio: Cell::new(AudioControl::default_active()),
         }
     }
 
@@ -428,6 +488,36 @@ impl SharedSettings {
     /// Replaces the shared [`SettingsState`].
     pub fn set(&self, next: SettingsState) {
         self.state.set(next);
+    }
+
+    /// Current master [`AudioControl`] snapshot.
+    #[must_use]
+    pub fn audio(&self) -> AudioControl {
+        self.audio.get()
+    }
+
+    /// Increases master volume by [`AUDIO_VOLUME_STEP`] (unmuting if muted), returning `true` if
+    /// the audio state changed.
+    pub fn volume_up(&self) -> bool {
+        let before = self.audio.get();
+        let after = before.step_up();
+        self.audio.set(after);
+        after != before
+    }
+
+    /// Decreases master volume by [`AUDIO_VOLUME_STEP`], returning `true` if the audio state
+    /// changed.
+    pub fn volume_down(&self) -> bool {
+        let before = self.audio.get();
+        let after = before.step_down();
+        self.audio.set(after);
+        after != before
+    }
+
+    /// Toggles master mute state, returning `true`.
+    pub fn toggle_mute(&self) -> bool {
+        self.audio.set(self.audio.get().toggle_mute());
+        true
     }
 
     /// Updates the physical panel [`DisplayScale`] without altering user preferences.

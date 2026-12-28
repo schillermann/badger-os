@@ -242,6 +242,12 @@ pub enum KeyCode {
     ArrowLeft,
     /// Right arrow.
     ArrowRight,
+    /// Hardware / media volume up key.
+    VolumeUp,
+    /// Hardware / media volume down key.
+    VolumeDown,
+    /// Hardware / media volume mute toggle key.
+    VolumeMute,
 }
 
 /// Immutable semantic keyboard press pairing [`KeyCode`], active [`Modifiers`], and the decoded
@@ -596,6 +602,12 @@ pub enum DesktopCommand {
         /// Height percentage delta (`-` shorter, `+` taller).
         dh: i8,
     },
+    /// Increase master audio output volume by one step.
+    VolumeUp,
+    /// Decrease master audio output volume by one step.
+    VolumeDown,
+    /// Toggle master audio output mute state.
+    ToggleMute,
 }
 
 impl StatusPillAction {
@@ -779,6 +791,12 @@ impl<C: DesktopControls> DesktopControls for GlobalNavControls<C> {
         let Some(stroke) = event.as_key() else {
             return self.origin.command(focus, event);
         };
+        match stroke.code() {
+            KeyCode::VolumeUp => return Some(DesktopCommand::VolumeUp),
+            KeyCode::VolumeDown => return Some(DesktopCommand::VolumeDown),
+            KeyCode::VolumeMute => return Some(DesktopCommand::ToggleMute),
+            _ => {}
+        }
         if stroke.is_plain_code(KeyCode::Escape) {
             return Some(DesktopCommand::Dismiss);
         }

@@ -181,6 +181,9 @@ impl Ps2Keyboard {
     fn decode_extended_key(make: u8, mods: Modifiers) -> Option<KeyStroke> {
         let code = match make {
             0x1C => KeyCode::Enter,
+            0x20 => KeyCode::VolumeMute,
+            0x2E => KeyCode::VolumeDown,
+            0x30 => KeyCode::VolumeUp,
             0x35 => {
                 let cap = KeyCap::uniform('/');
                 let text = if mods.is_plain() { Some('/') } else { None };
@@ -447,5 +450,22 @@ mod tests {
         assert!(alt_tab.is_alt_code(KeyCode::Tab));
         assert_eq!(alt_tab.text(), None);
         assert_eq!(kbd.feed_scancode(0xB8), None);
+
+        // Extended multimedia volume keys: E0 30 (VolUp), E0 2E (VolDown), E0 20 (Mute).
+        assert_eq!(kbd.feed_scancode(0xE0), None);
+        assert_eq!(
+            kbd.feed_scancode(0x30).unwrap().as_key().unwrap().code(),
+            KeyCode::VolumeUp
+        );
+        assert_eq!(kbd.feed_scancode(0xE0), None);
+        assert_eq!(
+            kbd.feed_scancode(0x2E).unwrap().as_key().unwrap().code(),
+            KeyCode::VolumeDown
+        );
+        assert_eq!(kbd.feed_scancode(0xE0), None);
+        assert_eq!(
+            kbd.feed_scancode(0x20).unwrap().as_key().unwrap().code(),
+            KeyCode::VolumeMute
+        );
     }
 }
