@@ -13,8 +13,8 @@ Alle Komponenten folgen [`PRINCIPLES.md`](../PRINCIPLES.md) (`R3`, `R8`, `R10`, 
 | **Phase 1** | Hardware-unabhängiger PlayStation-Desktop (`services/console`) | **Fertig** (`e385a36`) | 4 Unit-/Pixel-Tests, `cargo xtask verify-host` & `policy` grün |
 | **Phase 2** | BCM2835 Board-Profil & VideoCore HDMI-Framebuffer (`drivers/rpi`) | **Fertig** (`e385a36`) | 15 Unit-Tests inkl. `FakeMailbox` 720p Double-Buffering |
 | **Phase 3** | Bare-Metal ARMv6 Adapter (`kernel/adapters/rpi-zero`) & `xtask build-rpi-zero` | **Fertig** (`e385a36`) | `kernel.img` (64 KiB) + Live-Boot in `qemu-system-arm -M raspi0` (`1280×720` HDMI) |
-| **Phase 4** | DWC2 USB-OTG Host-Treiber & HID-Gamepads (`drivers/usb-dwc2`) | **In Arbeit (nächster Schritt)** | `FakeDwc2Bus` Host-Tests + Integration in `adapter-rpi-zero` |
-| **Phase 5** | TV-Feinschliff, Performance-Profil & Real-Hardware-Test am Fernseher | **Offen** | SD-Karten-Boot auf Pi Zero Rev 1.3 + OTG-Gamepad |
+| **Phase 4** | DWC2 USB-OTG Host-Treiber & HID-Gamepads (`drivers/usb-dwc2`) | **Fertig** | `FakeDwc2Bus` Host-Tests + QEMU `raspi0` DWC2-Host-Init & `verify-host` grün |
+| **Phase 5** | TV-Feinschliff, Performance-Profil & Real-Hardware-Test am Fernseher | **Offen (nächster Schritt)** | SD-Karten-Boot auf Pi Zero Rev 1.3 + OTG-Gamepad |
 
 ---
 
@@ -42,11 +42,11 @@ Alle Komponenten folgen [`PRINCIPLES.md`](../PRINCIPLES.md) (`R3`, `R8`, `R10`, 
   - `[badger-rpi-zero] PlayStation Desktop rendered`
 
 ### Phase 4: DWC2 USB-OTG Host-Treiber & USB-Gamepads (`drivers/usb-dwc2`)
-- [ ] Reines `#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap Crate `drivers/usb-dwc2` (`badger-usb-dwc2`), registriert in `xtask/src/policy.rs`.
-- [ ] Synopsys DWC2 Host-Mode-Initialisierung (`0x2098_0000` auf BCM2835) + VideoCore `SetPowerState(UsbHcd, On)`.
-- [ ] Root-Port-Reset, Low/Full/High-Speed-Erkennung, Control-Transfers (`GET_DESCRIPTOR`, `SET_ADDRESS`, `SET_CONFIGURATION`) und Interrupt-IN-Polling.
-- [ ] HID-Gamepad-Report-Dekodierung (Hama Black Force & Standard-USB-HID-Gamepads → `badger_compositor::GamepadState`) + optional USB-2.0-Hub-Unterstützung.
-- [ ] Deterministische `FakeDwc2Bus`-Tests auf dem Host + Integration in `kernel/adapters/rpi-zero`.
+- [x] Reines `#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap Crate `drivers/usb-dwc2` (`badger-usb-dwc2`), registriert in `xtask/src/policy.rs`.
+- [x] Synopsys DWC2 Host-Mode-Initialisierung (`0x2098_0000` auf BCM2835) + VideoCore `SetPowerState(UsbHcd, On)`.
+- [x] Root-Port-Reset, Low/Full/High-Speed-Erkennung, Control-Transfers (`GET_DESCRIPTOR`, `SET_ADDRESS`, `SET_CONFIGURATION`, `GET_HID_REPORT_DESCRIPTOR`) und Interrupt-IN-Polling im PIO/Slave-FIFO-Modus.
+- [x] HID-Gamepad-Report-Dekodierung (Hama Black Force & Standard-USB-HID-Gamepads via `badger-usb-xhci` `GamepadReportLayout`/`UsbHidGamepad` → `badger_compositor::GamepadState`).
+- [x] Deterministische `FakeDwc2Bus`-Tests auf dem Host + Integration in `kernel/adapters/rpi-zero` (in `qemu-system-arm -M raspi0` verifiziert: `USB HCD power state=0x1`, DWC2 Core-Init & Root-Port-Erkennung grün).
 
 ### Phase 5: TV-Feinschliff & Hardware-Test
 - [ ] Optionales Performance-Profil (`640×360` / `960×540` Framebuffer + VideoCore-Hardware-Scaler auf 720p/1080p TV).

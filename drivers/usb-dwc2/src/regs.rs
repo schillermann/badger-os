@@ -1,0 +1,244 @@
+//! Architectural Synopsys DesignWare Core 2 (DWC2) USB-2.0 OTG register map and immutable
+//! value objects for Raspberry Pi Zero (`BCM2835`, MMIO base `0x2098_0000`).
+
+/// Physical MMIO base of the DWC2 USB-OTG controller on Raspberry Pi Zero (`BCM2835`).
+pub const BCM2835_USB_BASE: u64 = 0x2098_0000;
+/// MMIO aperture size needed for DWC2 core + host channels + Channel 0/1 PIO Data FIFOs.
+pub const DWC2_MMIO_SPAN: usize = 0x3000;
+
+/// Expected Synopsys DWC2 core vendor/product ID prefix (`"OT"` = `0x4F54_xxxx`).
+pub const DWC2_SNPSID_PREFIX_MASK: u32 = 0xFFFF_0000;
+pub const DWC2_SNPSID_PREFIX: u32 = 0x4F54_0000;
+
+/// DWC2 core & host register byte offsets.
+pub mod reg {
+    // --- Core Global Registers ---
+    pub const GAHBCFG: usize = 0x008;
+    pub const GUSBCFG: usize = 0x00C;
+    pub const GRSTCTL: usize = 0x010;
+    pub const GINTSTS: usize = 0x014;
+    pub const GINTMSK: usize = 0x018;
+    pub const GRXSTSP: usize = 0x020;
+    pub const GRXFSIZ: usize = 0x024;
+    pub const GNPTXFSIZ: usize = 0x028;
+    pub const GSNPSID: usize = 0x040;
+    pub const HPTXFSIZ: usize = 0x100;
+
+    // --- Host Mode Registers ---
+    pub const HCFG: usize = 0x400;
+    pub const HFNUM: usize = 0x408;
+    pub const HPRT: usize = 0x440;
+
+    // --- Host Channel Registers (stride 0x20 per channel) ---
+    pub const HC_BASE: usize = 0x500;
+    pub const HC_STRIDE: usize = 0x20;
+    pub const HCCHAR: usize = 0x00;
+    pub const HCSPLT: usize = 0x04;
+    pub const HCINT: usize = 0x08;
+    pub const HCINTMSK: usize = 0x0C;
+    pub const HCTSIZ: usize = 0x10;
+
+    // --- PIO Data FIFOs (stride 0x1000 per channel) ---
+    pub const DFIFO_BASE: usize = 0x1000;
+    pub const DFIFO_STRIDE: usize = 0x1000;
+
+    /// Byte offset of host channel `ch` register `field`.
+    #[must_use]
+    pub const fn hc(ch: usize, field: usize) -> usize {
+        HC_BASE + ch * HC_STRIDE + field
+    }
+
+    /// Byte offset of PIO data FIFO for channel `ch`.
+    #[must_use]
+    pub const fn dfifo(ch: usize) -> usize {
+        DFIFO_BASE + ch * DFIFO_STRIDE
+    }
+}
+
+/// DWC2 bitfield constants.
+pub mod bits {
+    // GAHBCFG
+    pub const GAHBCFG_GLBLINTRMSK: u32 = 1 << 0;
+    pub const GAHBCFG_DMAEN: u32 = 1 << 5;
+
+    // GUSBCFG
+    pub const GUSBCFG_PHYIF: u32 = 1 << 3;
+    pub const GUSBCFG_ULPI_UTMI_SEL: u32 = 1 << 4;
+    pub const GUSBCFG_FORCE_HOST_MODE: u32 = 1 << 29;
+    pub const GUSBCFG_FORCE_DEV_MODE: u32 = 1 << 30;
+
+    // GRSTCTL
+    pub const GRSTCTL_CSRST: u32 = 1 << 0;
+    pub const GRSTCTL_RXFFLSH: u32 = 1 << 4;
+    pub const GRSTCTL_TXFFLSH: u32 = 1 << 5;
+    pub const GRSTCTL_TXFNUM_ALL: u32 = 0x10 << 6;
+    pub const GRSTCTL_AHBIDLE: u32 = 1 << 31;
+
+    // GINTSTS
+    pub const GINTSTS_RXFLVL: u32 = 1 << 4;
+
+    // GRXSTSP
+    pub const GRXSTSP_CHNUM_MASK: u32 = 0x0F;
+    pub const GRXSTSP_BCNT_SHIFT: u32 = 4;
+    pub const GRXSTSP_BCNT_MASK: u32 = 0x7FF;
+    pub const GRXSTSP_PKTSTS_SHIFT: u32 = 17;
+    pub const GRXSTSP_PKTSTS_MASK: u32 = 0x0F;
+    /// Packet status: IN data packet received (`0b0010`).
+    pub const PKTSTS_IN_DATA: u32 = 2;
+
+    // HCFG
+    pub const HCFG_FSLSPCLKSEL_48MHZ: u32 = 1;
+
+    // HPRT
+    pub const HPRT_PRTCONNSTS: u32 = 1 << 0;
+    pub const HPRT_PRTCONNDET: u32 = 1 << 1;
+    pub const HPRT_PRTENA: u32 = 1 << 2;
+    pub const HPRT_PRTENCHNG: u32 = 1 << 3;
+    pub const HPRT_PRTOVRCURRCHNG: u32 = 1 << 5;
+    pub const HPRT_PRTRST: u32 = 1 << 8;
+    pub const HPRT_PRTPWR: u32 = 1 << 12;
+    pub const HPRT_PRTSPD_SHIFT: u32 = 17;
+    pub const HPRT_PRTSPD_MASK: u32 = 0x3;
+    /// Bits in `HPRT` that MUST be masked to `0` during read-modify-write so we never
+    /// accidentally disable the port (`PRTENA`) or clear unrelated W1C change bits.
+    pub const HPRT_W1C_MASK: u32 =
+        HPRT_PRTCONNDET | HPRT_PRTENA | HPRT_PRTENCHNG | HPRT_PRTOVRCURRCHNG;
+
+    // HCCHAR
+    pub const HCCHAR_MPS_MASK: u32 = 0x7FF;
+    pub const HCCHAR_EPNUM_SHIFT: u32 = 11;
+    pub const HCCHAR_EPDIR_IN: u32 = 1 << 15;
+    pub const HCCHAR_LSPDDEV: u32 = 1 << 17;
+    pub const HCCHAR_EPTYPE_SHIFT: u32 = 18;
+    pub const HCCHAR_MC_ONE: u32 = 1 << 20;
+    pub const HCCHAR_DEVADDR_SHIFT: u32 = 22;
+    pub const HCCHAR_ODDFRM: u32 = 1 << 29;
+    pub const HCCHAR_CHDIS: u32 = 1 << 30;
+    pub const HCCHAR_CHENA: u32 = 1 << 31;
+
+    // HCINT
+    pub const HCINT_XFERCOMPL: u32 = 1 << 0;
+    pub const HCINT_CHHLTD: u32 = 1 << 1;
+    pub const HCINT_STALL: u32 = 1 << 3;
+    pub const HCINT_NAK: u32 = 1 << 4;
+    pub const HCINT_ACK: u32 = 1 << 5;
+    pub const HCINT_NYET: u32 = 1 << 6;
+    pub const HCINT_XACTERR: u32 = 1 << 7;
+    pub const HCINT_BBLERR: u32 = 1 << 8;
+    pub const HCINT_FRMOVRUN: u32 = 1 << 9;
+    pub const HCINT_DATATGLERR: u32 = 1 << 10;
+    pub const HCINT_ALL: u32 = 0x07FF;
+
+    // HCTSIZ
+    pub const HCTSIZ_XFERSIZE_MASK: u32 = 0x7_FFFF;
+    pub const HCTSIZ_PKTCNT_SHIFT: u32 = 19;
+    pub const HCTSIZ_PID_SHIFT: u32 = 29;
+}
+
+/// Negotiated USB root-port speed reported in `HPRT.PRTSPD`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dwc2Speed {
+    /// USB 2.0 High-Speed (480 Mbps, code `0`).
+    High,
+    /// USB 1.1 Full-Speed (12 Mbps, code `1`).
+    Full,
+    /// USB 1.1 Low-Speed (1.5 Mbps, code `2`).
+    Low,
+}
+
+impl Dwc2Speed {
+    /// Decodes `HPRT.PRTSPD` 2-bit field.
+    #[must_use]
+    pub const fn from_hprt_bits(raw: u32) -> Self {
+        match raw & bits::HPRT_PRTSPD_MASK {
+            0 => Self::High,
+            2 => Self::Low,
+            _ => Self::Full,
+        }
+    }
+
+    /// Default Endpoint-0 max packet size before `GET_DESCRIPTOR(Device)` completes.
+    #[must_use]
+    pub const fn default_ep0_mps(self) -> u16 {
+        match self {
+            Self::Low => 8,
+            Self::Full => 8,
+            Self::High => 64,
+        }
+    }
+}
+
+/// USB data PID encoding for `HCTSIZ.PID`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Dwc2Pid {
+    /// `DATA0` (`0b00`).
+    Data0 = 0,
+    /// `DATA1` (`0b10`).
+    Data1 = 2,
+    /// `SETUP` (`0b11`).
+    Setup = 3,
+}
+
+impl Dwc2Pid {
+    /// Toggles `DATA0 ↔ DATA1` for successive USB packets.
+    #[must_use]
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Data0 => Self::Data1,
+            Self::Data1 | Self::Setup => Self::Data0,
+        }
+    }
+}
+
+/// USB endpoint transfer type encoding for `HCCHAR.EPTYPE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Dwc2EpType {
+    /// Control endpoint (`0b00`).
+    Control = 0,
+    /// Interrupt endpoint (`0b11`).
+    Interrupt = 3,
+}
+
+/// Immutable decoded snapshot of the DWC2 root-port `HPRT` register.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dwc2PortStatus(u32);
+
+impl Dwc2PortStatus {
+    /// Code-free primary constructor from raw `HPRT` word.
+    #[must_use]
+    pub const fn from_raw(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    /// Raw register value.
+    #[must_use]
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+
+    /// Whether a USB device is physically attached to the OTG root port.
+    #[must_use]
+    pub const fn is_connected(self) -> bool {
+        (self.0 & bits::HPRT_PRTCONNSTS) != 0
+    }
+
+    /// Whether the root port is enabled after reset.
+    #[must_use]
+    pub const fn is_enabled(self) -> bool {
+        (self.0 & bits::HPRT_PRTENA) != 0
+    }
+
+    /// Negotiated USB speed of the attached root-port device.
+    #[must_use]
+    pub const fn speed(self) -> Dwc2Speed {
+        Dwc2Speed::from_hprt_bits(self.0 >> bits::HPRT_PRTSPD_SHIFT)
+    }
+
+    /// Safe base word for read-modify-write updates (masks out W1C and `PRTENA` bits).
+    #[must_use]
+    pub const fn rmw_base(self) -> u32 {
+        self.0 & !bits::HPRT_W1C_MASK
+    }
+}

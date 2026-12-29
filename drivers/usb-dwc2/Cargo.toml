@@ -1,0 +1,11 @@
+[package]
+name = "badger-usb-dwc2"
+version = "0.1.0"
+edition = "2021"
+description = "Pure no_std, forbid(unsafe_code), zero-heap Synopsys DesignWare Core 2 (DWC2) USB-OTG host driver and HID gamepad poller for Raspberry Pi Zero (BCM2835)"
+license = "MIT"
+
+[dependencies]
+badger-compositor = { path = "../../services/compositor" }
+badger-rpi = { path = "../rpi" }
+badger-usb-xhci = { path = "../usb-xhci" }

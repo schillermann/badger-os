@@ -14,11 +14,11 @@ use core::ptr::{read_volatile, write_volatile};
 
 use badger_compositor::{Color, Framebuffer, Rect};
 use badger_console::{ConsoleCompositor, ConsoleInput, ConsoleSession};
-use badger_dma::{CacheCoherency, DmaAddress, DmaDirection, DmaFault};
 use badger_rpi::{
-    BcmBusAliasMap, BoardProfile, HdmiFramebufferInfo, HdmiFramebufferRequest, PixelOrder,
-    PropertyMailbox, RpiMmioBus, VideoCoreDisplay, VideoCoreMailbox,
+    BoardProfile, FirmwareQueries, HdmiFramebufferInfo, HdmiFramebufferRequest, PixelOrder,
+    PowerDeviceId, PowerState, PropertyMailbox, RpiMmioBus, VideoCoreDisplay,
 };
+use badger_usb_dwc2::{Dwc2Clock, Dwc2GamepadDriver, Dwc2Host, BCM2835_USB_BASE, DWC2_MMIO_SPAN};
 
 global_asm!(
     r#"
@@ -55,12 +55,14 @@ const BCM2835_SYSTIMER_CLO: usize = 0x2000_3004;
 /// Thin ARMv6 MMIO register bridge implementing [`RpiMmioBus`].
 struct Bcm2835Mmio {
     base: usize,
+    aperture: usize,
 }
 
 impl Bcm2835Mmio {
-    const fn new(base: u64) -> Self {
+    const fn with_aperture(base: u64, aperture: usize) -> Self {
         Self {
             base: base as usize,
+            aperture,
         }
     }
 }
@@ -98,32 +100,19 @@ impl RpiMmioBus for Bcm2835Mmio {
     }
 
     fn aperture_bytes(&self) -> usize {
-        0x100
+        self.aperture
     }
 }
 
-/// ARMv6 barrier-backed cache coherency shim for VideoCore Mailbox DMA handoffs.
-struct Bcm2835Cache;
+/// BCM2835 System Timer microsecond delay adapter implementing [`Dwc2Clock`].
+struct Bcm2835DelayClock;
 
-impl CacheCoherency for Bcm2835Cache {
-    fn prepare(
-        &mut self,
-        _addr: DmaAddress,
-        _len: usize,
-        _dir: DmaDirection,
-    ) -> Result<(), DmaFault> {
-        armv6_dsb();
-        Ok(())
-    }
-
-    fn finish(
-        &mut self,
-        _addr: DmaAddress,
-        _len: usize,
-        _dir: DmaDirection,
-    ) -> Result<(), DmaFault> {
-        armv6_dsb();
-        Ok(())
+impl Dwc2Clock for Bcm2835DelayClock {
+    fn delay_us(&mut self, us: u32) {
+        let start = Bcm2835Clock::read_lo();
+        while Bcm2835Clock::read_lo().wrapping_sub(start) < us {
+            core::hint::spin_loop();
+        }
     }
 }
 
@@ -236,41 +225,97 @@ static mut MAILBOX_SLOT: AlignedMailboxSlot = AlignedMailboxSlot {
     words: [0; badger_rpi::mailbox::MAX_MAILBOX_WORDS],
 };
 
-/// Mailbox wrapper that copies each [`badger_rpi::MailboxMessage`] into `MAILBOX_SLOT` so the
-/// VideoCore firmware always receives a valid 16-byte-aligned physical RAM address.
-struct StaticSlotMailbox<B, M, C> {
-    inner: VideoCoreMailbox<B, M, C>,
+/// Hardware VideoCore Channel-8 [`PropertyMailbox`] bridge writing/reading `MAILBOX_SLOT` with
+/// strict volatile accesses so LLVM LTO can never cache pre-DMA words across VideoCore handoffs.
+struct StaticSlotMailbox {
+    mbox_base: usize,
+    dma_bus_alias: u32,
+    poll_budget: u32,
 }
 
-impl<B, M, C> StaticSlotMailbox<B, M, C> {
-    const fn new(inner: VideoCoreMailbox<B, M, C>) -> Self {
-        Self { inner }
+impl StaticSlotMailbox {
+    const fn new(profile: &BoardProfile, poll_budget: u32) -> Self {
+        Self {
+            mbox_base: profile.mailbox_base() as usize,
+            dma_bus_alias: profile.dma_bus_alias() as u32,
+            poll_budget,
+        }
     }
 }
 
-impl<B: RpiMmioBus, M: badger_rpi::BusAddressMap, C: CacheCoherency> PropertyMailbox
-    for StaticSlotMailbox<B, M, C>
-{
+impl PropertyMailbox for StaticSlotMailbox {
     fn call(
         &mut self,
         _phys_addr: u64,
         msg: &mut badger_rpi::MailboxMessage,
     ) -> Result<(), badger_rpi::MailboxFault> {
+        use badger_rpi::mailbox::{reg as mreg, CODE_RESPONSE_OK, PROPERTY_CHANNEL};
+
+        msg.validate()?;
         // SAFETY: Single-core ARM1176JZF-S with IRQs disabled; exclusive access to MAILBOX_SLOT.
         let slot_ptr = core::ptr::addr_of_mut!(MAILBOX_SLOT);
-        let slot_phys = slot_ptr as usize as u64;
+        let slot_phys = slot_ptr as usize as u32;
+        let tagged = ((slot_phys | self.dma_bus_alias) & !0x0f_u32) | (PROPERTY_CHANNEL & 0x0f);
+
+        for (i, &w) in msg.words().iter().enumerate() {
+            unsafe {
+                write_volatile(core::ptr::addr_of_mut!((*slot_ptr).words[i]), w);
+            }
+        }
+        armv6_dsb();
+
+        // Wait until write FIFO has space.
+        let mut spins = 0u32;
+        while (unsafe { read_volatile((self.mbox_base + mreg::MBOX_STATUS) as *const u32) }
+            & mreg::STATUS_FULL)
+            != 0
+        {
+            if spins >= self.poll_budget {
+                return Err(badger_rpi::MailboxFault::Timeout);
+            }
+            spins += 1;
+            core::hint::spin_loop();
+        }
         unsafe {
-            (*slot_ptr).words.copy_from_slice(msg.words());
+            write_volatile((self.mbox_base + mreg::MBOX_WRITE) as *mut u32, tagged);
         }
-        // Transfer directly in MAILBOX_SLOT via raw pointer cast to MailboxMessage layout.
-        let result = {
-            let slot_msg = unsafe { &mut *(slot_ptr as *mut badger_rpi::MailboxMessage) };
-            self.inner.call(slot_phys, slot_msg)
-        };
-        if result.is_ok() {
-            *msg = badger_rpi::MailboxMessage::from_raw_words(unsafe { (*slot_ptr).words });
+
+        // Wait for matching channel-8 response.
+        spins = 0;
+        loop {
+            while (unsafe { read_volatile((self.mbox_base + mreg::MBOX_STATUS) as *const u32) }
+                & mreg::STATUS_EMPTY)
+                != 0
+            {
+                if spins >= self.poll_budget {
+                    return Err(badger_rpi::MailboxFault::Timeout);
+                }
+                spins += 1;
+                core::hint::spin_loop();
+            }
+            let reply = unsafe { read_volatile((self.mbox_base + mreg::MBOX_READ) as *const u32) };
+            if reply == tagged {
+                break;
+            }
+            if spins >= self.poll_budget {
+                return Err(badger_rpi::MailboxFault::Timeout);
+            }
+            spins += 1;
         }
-        result
+        armv6_dsb();
+
+        // Volatile reload of VideoCore's DMA-written response words.
+        let mut out = [0u32; badger_rpi::mailbox::MAX_MAILBOX_WORDS];
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = unsafe { read_volatile(core::ptr::addr_of!((*slot_ptr).words[i])) };
+        }
+        *msg = badger_rpi::MailboxMessage::from_raw_words(out);
+
+        let code = msg.response_code();
+        if code != CODE_RESPONSE_OK {
+            return Err(badger_rpi::MailboxFault::FirmwareRejected(code));
+        }
+        Ok(())
     }
 }
 
@@ -408,28 +453,41 @@ pub extern "C" fn kmain() -> ! {
         profile.model()
     );
 
-    let mbox_bus = Bcm2835Mmio::new(profile.mailbox_base());
-    let bus_map = BcmBusAliasMap::new(profile.dma_bus_alias());
-    let raw_mbox = VideoCoreMailbox::new(mbox_bus, bus_map, Bcm2835Cache, 1_000_000);
-    let slot_mbox = StaticSlotMailbox::new(raw_mbox);
-    let mut display = VideoCoreDisplay::new(slot_mbox, 0);
+    let mut slot_mbox = StaticSlotMailbox::new(&profile, 1_000_000);
 
     // Prefer double-buffered 720p HDMI for crisp TV visuals; fall back to single-buffered 720p.
-    let fb_info = match display.allocate(HdmiFramebufferRequest::tv_720p_double_buffered()) {
-        Ok(info) => info,
-        Err(_) => match display.allocate(HdmiFramebufferRequest::tv_720p()) {
+    let fb_info = {
+        let mut display = VideoCoreDisplay::new(&mut slot_mbox, 0);
+        match display.allocate(HdmiFramebufferRequest::tv_720p_double_buffered()) {
             Ok(info) => info,
-            Err(err) => {
-                let _ = writeln!(
-                    uart,
-                    "[badger-rpi-zero] HDMI framebuffer init failed: {err}"
-                );
-                loop {
-                    core::hint::spin_loop();
+            Err(_) => match display.allocate(HdmiFramebufferRequest::tv_720p()) {
+                Ok(info) => info,
+                Err(err) => {
+                    let _ = writeln!(
+                        uart,
+                        "[badger-rpi-zero] HDMI framebuffer init failed: {err}"
+                    );
+                    loop {
+                        core::hint::spin_loop();
+                    }
                 }
-            }
-        },
+            },
+        }
     };
+
+    // Power on the BCM2835 DWC2 USB-OTG controller via VideoCore before probing USB gamepads.
+    {
+        let mut fw = FirmwareQueries::new(&mut slot_mbox, 0);
+        match fw.set_power_state(PowerDeviceId::UsbHcd, PowerState::On) {
+            Ok(state) => {
+                let _ = writeln!(uart, "[badger-rpi-zero] USB HCD power state={state:#x}");
+            }
+            Err(err) => {
+                let _ = writeln!(uart, "[badger-rpi-zero] USB HCD power-on note: {err}");
+            }
+        }
+    }
+    let mut display = VideoCoreDisplay::new(slot_mbox, 0);
 
     let _ = writeln!(
         uart,
@@ -448,6 +506,22 @@ pub extern "C" fn kmain() -> ! {
     let mut clock = Bcm2835Clock::new();
     let mut active_page: u32 = 0;
 
+    // Probe DWC2 Micro-USB OTG port for an attached USB HID gamepad (non-fatal if absent).
+    let usb_bus = Bcm2835Mmio::with_aperture(BCM2835_USB_BASE, DWC2_MMIO_SPAN);
+    let mut gamepad = Dwc2GamepadDriver::new(Dwc2Host::new(usb_bus, Bcm2835DelayClock, 50_000));
+    match gamepad.init_and_probe() {
+        Ok(snpsid) => {
+            session.set_connected_gamepads(0b0001);
+            let _ = writeln!(
+                uart,
+                "[badger-rpi-zero] USB HID gamepad ready (DWC2 GSNPSID={snpsid:#010x})"
+            );
+        }
+        Err(err) => {
+            let _ = writeln!(uart, "[badger-rpi-zero] USB gamepad skipped: {err}");
+        }
+    }
+
     // Render initial PlayStation Console Desktop frame immediately.
     compositor.render(&session, &mut fb);
     let _ = session.take_dirty();
@@ -456,6 +530,7 @@ pub extern "C" fn kmain() -> ! {
         "[badger-rpi-zero] PlayStation Desktop rendered (UART keys: a/d=tile, Enter=play, q/Esc=menu)"
     );
 
+    let mut last_usb_poll_ms: u64 = 0;
     loop {
         while let Some(byte) = uart.try_read_byte() {
             if let Some(input) = translate_uart_byte(byte) {
@@ -464,6 +539,13 @@ pub extern "C" fn kmain() -> ! {
         }
 
         let now_ms = clock.now_ms();
+        if gamepad.is_connected() && now_ms.saturating_sub(last_usb_poll_ms) >= 8 {
+            last_usb_poll_ms = now_ms;
+            if let Ok(Some(pad_state)) = gamepad.poll_gamepad() {
+                let _ = session.handle_input(ConsoleInput::Gamepad(pad_state));
+            }
+        }
+
         let _ = session.tick(now_ms);
 
         if session.take_dirty() {

@@ -503,6 +503,7 @@ const SAFE_NO_STD_CRATES: &[&str] = &[
     "dma",
     "drivers/i2c-hid",
     "drivers/ps2",
+    "drivers/usb-dwc2",
     "kernel/core",
     "kernel/adapters/riscv64-hal",
     "kernel/adapters/x86_64-hal",

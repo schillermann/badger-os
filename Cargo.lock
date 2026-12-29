@@ -65,6 +65,7 @@ dependencies = [
  "badger-console",
  "badger-dma",
  "badger-rpi",
+ "badger-usb-dwc2",
 ]
 
 [[package]]
@@ -344,6 +345,15 @@ dependencies = [
  "badger-abi",
  "badger-compositor",
  "badger-storage",
+]
+
+[[package]]
+name = "badger-usb-dwc2"
+version = "0.1.0"
+dependencies = [
+ "badger-compositor",
+ "badger-rpi",
+ "badger-usb-xhci",
 ]
 
 [[package]]
