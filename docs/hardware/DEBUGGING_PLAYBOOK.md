@@ -37,7 +37,8 @@ Gilt für jedes Problem, das **nur auf echter Hardware** auftritt (Audio, Input,
 | Deaktivieren = auskommentieren + Marker (`// BISECT:`, `// AB-TEST`) | sichtbar im Diff, leicht rückgängig |
 | Test-Branches müssen `cargo xtask verify-host` bestehen | sonst testet man Build-Fehler statt Hardware |
 | Mensch nach jedem Test: `git switch main` | Doku-Commits landeten sonst auf Test-Branch |
-| KI baut Test-Branches in eigenem `git worktree` (z. B. `../badger-ab`), schaltet **nie** den gemeinsamen Checkout um | Mensch und KI teilen sich den Checkout; ein `git switch` des Menschen verschob sonst uncommittete KI-Änderungen |
+| KI baut Test-Branches in eigenem `git worktree` (Pfad im Agent-Scratch, außerhalb von `/workspace` ist evtl. nicht beschreibbar) mit **eigenem** `CARGO_TARGET_DIR`, schaltet **nie** den gemeinsamen Checkout um | Mensch und KI teilen sich den Checkout; ein `git switch` des Menschen verschob sonst uncommittete KI-Änderungen |
+| Kein geteiltes `target/` zwischen Worktree und Checkout | `xtask` backt seinen Workspace-Pfad ein → nach Löschen des Worktrees schlägt `cargo xtask` fehl (Fix: `touch xtask/src/*.rs`) |
 | Test-Branch erst committen/pushen, wenn `verify-host` ✅ (`… \| tail` verschluckt Exit-Codes!) | ein roter Branch wurde sonst trotzdem gepusht |
 | Feste Szenario-Matrix pro Runde (z. B. Boot ohne/mit Gerät, Hotplug ein/aus) | Ergebnisse vergleichbar |
 
