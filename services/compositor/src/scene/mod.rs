@@ -13,10 +13,10 @@ pub mod strings;
 pub use controls::{
     AbsentControls, AltShortcutControls, CardHeaderControls, CardHeaderPointerControls,
     ControlsChain, DesktopCommand, DesktopControls, DesktopKeyControls, DirectRegionControls,
-    ErrorModalControls, GlobalNavControls, InputEvent, IntentPointerControls, IntentPointerMode,
-    KeyCap, KeyCode, KeyStroke, Modifiers, PointerControls, PowerModalControls,
+    ErrorModalControls, GamepadState, GlobalNavControls, InputEvent, IntentPointerControls,
+    IntentPointerMode, KeyCap, KeyCode, KeyStroke, Modifiers, PointerControls, PowerModalControls,
     PowerModalPointerControls, RailPointerControls, ResizeControls, SearchControls,
-    ShortcutPopupControls, SplitFocusControls, StatusPillControls, TaskRailControls,
+    ShortcutPopupControls, SplitFocusControls, StatusPillControls, TaskRailControls, MAX_GAMEPADS,
 };
 pub use gate::{
     AbsentGateControls, GateAuthInput, GateChrome, GateControls, GateFocus, GateGeometry,

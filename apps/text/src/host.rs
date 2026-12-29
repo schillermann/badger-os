@@ -755,6 +755,7 @@ impl<const SLOTS: usize, const DOC_CAP: usize> AppHost for FakeTextHost<SLOTS, D
             AppInput::Action(action_id) => {
                 return EditorCommands::new(session.doc_kind()).dispatch(session, action_id);
             }
+            AppInput::Gamepad(_) => return false,
         };
         DualModeKeymap::new()
             .translate(session.mode(), key)

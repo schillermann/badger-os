@@ -338,6 +338,9 @@ pub(crate) trait ConsoleInput {
     fn cursor_visibility(&self) -> CursorVisibility {
         CursorVisibility::Visible
     }
+    fn connected_gamepads(&self) -> u8 {
+        0
+    }
 }
 
 /// Extension contract for keyboard-capable [`ConsoleInput`] sources that synchronize scancode
@@ -518,6 +521,16 @@ impl ConsoleInput for CombinedConsoleInput<'_> {
 
     fn cursor_visibility(&self) -> CursorVisibility {
         self.cursor_visibility
+    }
+
+    fn connected_gamepads(&self) -> u8 {
+        let mut mask = 0u8;
+        for source in &self.keyboards {
+            if let Some(src) = source.as_deref() {
+                mask |= src.connected_gamepads();
+            }
+        }
+        mask
     }
 }
 
@@ -717,6 +730,10 @@ impl<'s> HardwareConsole<'s> {
     pub(crate) fn display_scale(&self) -> DisplayScale {
         let (w, h) = self.surface.dimensions();
         DisplayScale::for_dimensions(w, h)
+    }
+
+    pub(crate) fn connected_gamepads(&self) -> u8 {
+        self.input.connected_gamepads()
     }
 
     fn dock(&self) -> KeyboardDock {

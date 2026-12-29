@@ -4,6 +4,7 @@
 use core::cell::RefCell;
 
 use badger_abi::{AudioSource, LanguageTag};
+use badger_bomberman::{BombermanSession, BombermanStrings};
 use badger_calc::{BudgetedEvaluator, CalcSession, ParsedEvaluator};
 use badger_compositor::{
     AppCommandSpec, AppHost, AppInput, AutoSaveHost, CardTags, ErrorNoticeKind, KeyHint,
@@ -195,12 +196,13 @@ enum LocalApp {
     Calculator(CalcSession<BudgetedEvaluator<ParsedEvaluator>, 4>),
     Text(BareMetalTextSession),
     Pacman(PacmanSession),
+    Bomberman(BombermanSession),
 }
 
 impl LocalApp {
     const fn surface_grant(&self) -> SurfaceGrant {
         match self {
-            Self::Pacman(_) => SurfaceGrant::Media,
+            Self::Pacman(_) | Self::Bomberman(_) => SurfaceGrant::Media,
             Self::Settings | Self::Calculator(_) | Self::Text(_) => SurfaceGrant::DeclarativeOnly,
         }
     }
@@ -208,6 +210,7 @@ impl LocalApp {
     fn media_surface(&self) -> Option<&dyn MediaSurfaceSource> {
         match self {
             Self::Pacman(game) => Some(game),
+            Self::Bomberman(game) => Some(game),
             Self::Settings | Self::Calculator(_) | Self::Text(_) => None,
         }
     }
@@ -215,19 +218,23 @@ impl LocalApp {
     fn tick_at(&mut self, now_ms: u64) -> TickEffect {
         match self {
             Self::Pacman(game) => game.tick_effect(now_ms),
+            Self::Bomberman(game) => game.tick_effect(now_ms),
             Self::Settings | Self::Calculator(_) | Self::Text(_) => TickEffect::Idle,
         }
     }
 
     fn suspend_clock(&mut self) {
-        if let Self::Pacman(game) = self {
-            game.suspend_clock();
+        match self {
+            Self::Pacman(game) => game.suspend_clock(),
+            Self::Bomberman(game) => game.suspend_clock(),
+            Self::Settings | Self::Calculator(_) | Self::Text(_) => {}
         }
     }
 
     fn mix_audio(&mut self, out: &mut [[i16; 2]]) {
         match self {
             Self::Pacman(game) => game.mix_stereo_i16(out),
+            Self::Bomberman(game) => game.mix_stereo_i16(out),
             Self::Settings | Self::Calculator(_) | Self::Text(_) => out.fill([0, 0]),
         }
     }
@@ -250,6 +257,7 @@ impl AppSlot {
 pub struct LocalAppHost<'a, const MAX_SLOTS: usize = MAX_WORKSPACE_TASKS> {
     settings: &'a SharedSettings,
     clipboard: Clipboard,
+    connected_gamepads: u8,
     slots: &'a mut [Option<AppSlot>; MAX_SLOTS],
 }
 
@@ -262,6 +270,7 @@ impl<'a, const MAX_SLOTS: usize> LocalAppHost<'a, MAX_SLOTS> {
         Self {
             settings,
             clipboard,
+            connected_gamepads: 0,
             slots,
         }
     }
@@ -277,6 +286,15 @@ impl<'a, const MAX_SLOTS: usize> LocalAppHost<'a, MAX_SLOTS> {
         self.settings.reset();
         self.clipboard = Clipboard::empty();
         self.slots.fill(None);
+    }
+
+    fn set_connected_gamepads(&mut self, mask: u8) {
+        self.connected_gamepads = mask & 0x0F;
+        for slot in self.slots.iter_mut().flatten() {
+            if let LocalApp::Bomberman(game) = &mut slot.app {
+                game.set_connected_gamepads(self.connected_gamepads);
+            }
+        }
     }
 
     fn broadcast_clipboard(&mut self, clipboard: Clipboard) {
@@ -358,6 +376,12 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<'_, MAX_SLOTS> {
             TaskKind::Pacman => {
                 LocalApp::Pacman(PacmanSession::with_language(self.settings.get().language()))
             }
+            TaskKind::Bomberman => {
+                LocalApp::Bomberman(BombermanSession::with_language_and_gamepads(
+                    self.settings.get().language(),
+                    self.connected_gamepads,
+                ))
+            }
             _ => return,
         };
         if let Some(existing) = self.find_slot_mut(task_id) {
@@ -401,7 +425,8 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<'_, MAX_SLOTS> {
                 | AppInput::ArrowUp
                 | AppInput::ArrowDown
                 | AppInput::ArrowLeft
-                | AppInput::ArrowRight => false,
+                | AppInput::ArrowRight
+                | AppInput::Gamepad(_) => false,
             },
             LocalApp::Text(session) => {
                 let text_key = match input {
@@ -409,7 +434,7 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<'_, MAX_SLOTS> {
                     AppInput::Backspace => TextKey::Backspace,
                     AppInput::Delete => TextKey::Delete,
                     AppInput::Enter => TextKey::Enter,
-                    AppInput::Tab => return false,
+                    AppInput::Tab | AppInput::Gamepad(_) => return false,
                     AppInput::Escape => TextKey::Escape,
                     AppInput::Home => TextKey::Home,
                     AppInput::End => TextKey::End,
@@ -506,6 +531,7 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<'_, MAX_SLOTS> {
                 _ => false,
             },
             LocalApp::Pacman(game) => game.handle_input(input),
+            LocalApp::Bomberman(game) => game.handle_input(input),
         }
     }
 
@@ -525,6 +551,7 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<'_, MAX_SLOTS> {
                 )
             }
             LocalApp::Pacman(game) => Some(game.ui_tree()),
+            LocalApp::Bomberman(game) => Some(game.ui_tree()),
         }
     }
 
@@ -538,6 +565,7 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<'_, MAX_SLOTS> {
             LocalApp::Calculator(_) => strings.calc_sheet.entries(),
             LocalApp::Settings => strings.settings_sheet.entries(),
             LocalApp::Pacman(game) => game.command_hints(),
+            LocalApp::Bomberman(game) => BombermanStrings::command_hints(game.language()),
         }
     }
 
@@ -549,6 +577,7 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<'_, MAX_SLOTS> {
             LocalApp::Calculator(_) => Some(strings.calc_sheet),
             LocalApp::Settings => Some(strings.settings_sheet),
             LocalApp::Pacman(game) => Some(game.shortcut_sheet()),
+            LocalApp::Bomberman(game) => Some(BombermanStrings::shortcut_sheet(game.language())),
         }
     }
 
@@ -558,7 +587,10 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<'_, MAX_SLOTS> {
         };
         match &slot.app {
             LocalApp::Text(session) => EditorCommands::new(session.doc_kind()).specs(),
-            LocalApp::Calculator(_) | LocalApp::Settings | LocalApp::Pacman(_) => &[],
+            LocalApp::Calculator(_)
+            | LocalApp::Settings
+            | LocalApp::Pacman(_)
+            | LocalApp::Bomberman(_) => &[],
         }
     }
 
@@ -569,6 +601,7 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<'_, MAX_SLOTS> {
             match &mut slot.app {
                 LocalApp::Text(session) => session.set_language(language),
                 LocalApp::Pacman(game) => game.set_language(language),
+                LocalApp::Bomberman(game) => game.set_language(language),
                 LocalApp::Settings | LocalApp::Calculator(_) => {}
             }
         }
@@ -585,7 +618,10 @@ impl<const MAX_SLOTS: usize> TextDocumentHost for LocalAppHost<'_, MAX_SLOTS> {
                 session.doc_kind(),
                 session.strings(),
             )),
-            LocalApp::Calculator(_) | LocalApp::Settings | LocalApp::Pacman(_) => None,
+            LocalApp::Calculator(_)
+            | LocalApp::Settings
+            | LocalApp::Pacman(_)
+            | LocalApp::Bomberman(_) => None,
         }
     }
 
@@ -1121,6 +1157,13 @@ impl<'a> HostedApps<'a> {
 
     pub(crate) fn tick(&mut self) -> bool {
         self.host.tick()
+    }
+
+    pub(crate) fn set_connected_gamepads(&mut self, mask: u8) {
+        self.host
+            .inner_mut()
+            .local_mut()
+            .set_connected_gamepads(mask);
     }
 }
 

@@ -588,6 +588,20 @@ impl<B: WebSearch> IntentRoute for WorkspaceTaskRoute<'_, B> {
                         *self.notice = InlineText::from_str_truncating("Opened Pac-Man");
                         id
                     }
+                    IntentKind::BombermanOpen => {
+                        let id = self
+                            .workspace
+                            .open_task(
+                                TaskKind::Bomberman,
+                                "Bomberman",
+                                "4-Player SNES Bomberman",
+                                TaskStatus::Idle,
+                                true,
+                            )
+                            .map_err(|_| DispatchFault::WorkspaceFull)?;
+                        *self.notice = InlineText::from_str_truncating("Opened Bomberman");
+                        id
+                    }
                     IntentKind::WebSearch => {
                         let search_term = if query_str.is_empty() {
                             "Badger OS"
@@ -1686,6 +1700,12 @@ impl<B: WebSearch> DesktopShell<B> {
                 let _ = write_to_inline(
                     &mut lines[start_row + 4],
                     format_args!(" Pac-Man Arcade (Arrows / WASD, Space Pause, R Restart)"),
+                );
+            }
+            TaskKind::Bomberman => {
+                let _ = write_to_inline(
+                    &mut lines[start_row + 4],
+                    format_args!(" Bomberman 4P (Controllers / Arrows, B1-B4 / Space Bomb)"),
                 );
             }
             TaskKind::BackgroundJob => {

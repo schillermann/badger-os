@@ -431,6 +431,12 @@ impl<'a> DesktopSession<'a> {
                 };
                 app_key.is_some_and(|key| apps.deliver(id, key))
             }
+            InputEvent::Gamepad(state) if app_focused => {
+                let Some(id) = self.workspace.focused_id() else {
+                    return false;
+                };
+                apps.deliver(id, AppInput::Gamepad(state))
+            }
             _ => false,
         }
     }

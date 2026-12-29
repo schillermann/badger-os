@@ -631,6 +631,7 @@ pub fn run_interactive_desktop(
                 } => FirstBootRunner::new(&mut console, storage_label, power, resources).run(),
             };
             gated.set_display_scale(console.display_scale());
+            gated.set_connected_gamepads(console.connected_gamepads());
 
             let mut clock = LiveRtcClock::cmos(trap::timer_ticks());
             let _ = clock.refresh_now();

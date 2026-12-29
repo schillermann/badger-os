@@ -151,6 +151,8 @@ pub enum AppInput {
     ArrowRight,
     /// Triggered [`crate::UiNode::Action`] identifier (e.g. from clicking a tactile button).
     Action(u16),
+    /// Digital state transition from one connected USB or virtual gamepad (`pad_id` in `0..4`).
+    Gamepad(crate::scene::GamepadState),
 }
 
 /// Small polymorphic contract binding each open [`TaskId`] to its isolated app instance.

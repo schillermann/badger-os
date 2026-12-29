@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "abi",
+    "apps/bomberman",
     "apps/calc",
     "apps/demo-calc",
     "apps/demo-echo",
@@ -45,6 +46,7 @@ members = [
 ]
 default-members = [
     "abi",
+    "apps/bomberman",
     "apps/calc",
     "apps/desktop-shell",
     "apps/pacman",
@@ -89,6 +91,9 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.badger-store]
+opt-level = 2
+
+[profile.dev.package.badger-bomberman]
 opt-level = 2
 
 [profile.dev.package.badger-pacman]

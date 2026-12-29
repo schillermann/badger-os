@@ -123,6 +123,10 @@ impl ConsoleInput for X86UsbHidInput {
     fn set_cursor(&mut self, x: u32, y: u32) {
         self.driver.set_cursor(x, y);
     }
+
+    fn connected_gamepads(&self) -> u8 {
+        self.driver.connected_gamepads()
+    }
 }
 
 impl KeyboardConsoleInput for X86UsbHidInput {

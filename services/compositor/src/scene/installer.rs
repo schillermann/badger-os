@@ -2177,6 +2177,7 @@ impl<C: InstallerControls> InstallerControls for InstallerPowerModalControls<C> 
                     None
                 }
             }
+            InputEvent::Gamepad(_) => None,
         }
     }
 }
@@ -2276,6 +2277,7 @@ impl<C: InstallerControls> InstallerControls for InstallerStatusPillControls<C> 
                 }
                 self.origin.command(view, event)
             }
+            InputEvent::Gamepad(_) => None,
         }
     }
 }
@@ -2409,6 +2411,7 @@ impl InstallerControls for InstallerCardControls {
                 }
                 None
             }
+            InputEvent::Gamepad(_) => None,
         }
     }
 }

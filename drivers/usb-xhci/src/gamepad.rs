@@ -4,16 +4,15 @@
 
 #![forbid(unsafe_code)]
 
-use badger_compositor::{InputEvent, KeyCode};
+use badger_compositor::GamepadState;
 
 /// Maximum USB HID Gamepad Interrupt-IN report byte length accepted by [`UsbHidGamepad`].
 pub const HID_GAMEPAD_MAX_REPORT_LEN: usize = 64;
 
-// --- Direction bitmask bits ---
-const DIR_UP: u8 = 1 << 0;
-const DIR_DOWN: u8 = 1 << 1;
-const DIR_LEFT: u8 = 1 << 2;
-const DIR_RIGHT: u8 = 1 << 3;
+const DIR_UP: u8 = GamepadState::DIR_UP;
+const DIR_DOWN: u8 = GamepadState::DIR_DOWN;
+const DIR_LEFT: u8 = GamepadState::DIR_LEFT;
+const DIR_RIGHT: u8 = GamepadState::DIR_RIGHT;
 
 // --- HID Usage Pages & Usages (USB HID Usage Tables 1.12) ---
 const USAGE_PAGE_GENERIC_DESKTOP: u16 = 0x0001;
@@ -249,16 +248,8 @@ impl GamepadReportLayout {
     }
 }
 
-/// Stateful edge-detecting USB HID Gamepad decoder emitting semantic [`InputEvent`] values.
-///
-/// Direction mapping (D-Pad, Hat Switch, and left analog stick):
-/// - Up / Down / Left / Right → `ArrowUp` / `ArrowDown` / `ArrowLeft` / `ArrowRight`
-///
-/// Button mapping (1-indexed HID buttons — strictly one button per action):
-/// - Button 10 (`B10` / `▶` Start) → `Enter` (start / resume / restart after Game Over)
-/// - Button 9 (`B9` / Reset) → `'r'` (new game / reset)
-/// - Button 2 → `'p'` (pause toggle)
-/// - Button 4 → `'m'` (mute toggle)
+/// Stateful USB HID Gamepad decoder emitting hardware-blind [`GamepadState`] snapshots on any
+/// directional or button change (including releases).
 #[derive(Clone, Copy, Debug)]
 pub struct UsbHidGamepad {
     layout: GamepadReportLayout,
@@ -277,12 +268,12 @@ impl UsbHidGamepad {
         }
     }
 
-    /// Consumes one raw HID Gamepad report and writes newly pressed semantic [`InputEvent::Key`]
-    /// events into `out`, returning the number of emitted events (`0..=8`).
-    pub fn decode_report(&mut self, report: &[u8], out: &mut [InputEvent; 8]) -> usize {
+    /// Consumes one raw HID Gamepad report and returns `Some(GamepadState)` whenever directional
+    /// or button state changed (including releases), tagged with `pad_id` (`0..4`).
+    pub fn decode_state(&mut self, pad_id: u8, report: &[u8]) -> Option<GamepadState> {
         if let Some(expected_id) = self.layout.report_id {
             if report.first().copied() != Some(expected_id) {
-                return 0;
+                return None;
             }
         }
 
@@ -293,52 +284,12 @@ impl UsbHidGamepad {
             .buttons
             .map_or(0, |field| field.read_mask(report));
 
-        let new_dirs = dirs & !self.prev_dirs;
-        let new_buttons = buttons & !self.prev_buttons;
+        if dirs == self.prev_dirs && buttons == self.prev_buttons {
+            return None;
+        }
         self.prev_dirs = dirs;
         self.prev_buttons = buttons;
-
-        let mut emitted = 0usize;
-        let mut push = |ev: InputEvent| {
-            if emitted < out.len() {
-                out[emitted] = ev;
-                emitted += 1;
-            }
-        };
-
-        if (new_dirs & DIR_UP) != 0 {
-            push(InputEvent::plain(KeyCode::ArrowUp));
-        }
-        if (new_dirs & DIR_DOWN) != 0 {
-            push(InputEvent::plain(KeyCode::ArrowDown));
-        }
-        if (new_dirs & DIR_LEFT) != 0 {
-            push(InputEvent::plain(KeyCode::ArrowLeft));
-        }
-        if (new_dirs & DIR_RIGHT) != 0 {
-            push(InputEvent::plain(KeyCode::ArrowRight));
-        }
-
-        // Button bits are 0-indexed (bit 1 = Button 2, bit 3 = Button 4, bit 8 = B9, bit 9 = B10).
-        const BTN_START: u16 = 1 << 9;
-        const BTN_PAUSE: u16 = 1 << 1;
-        const BTN_RESET: u16 = 1 << 8;
-        const BTN_MUTE: u16 = 1 << 3;
-
-        if (new_buttons & BTN_START) != 0 {
-            push(InputEvent::plain(KeyCode::Enter));
-        }
-        if (new_buttons & BTN_PAUSE) != 0 {
-            push(InputEvent::typed('p'));
-        }
-        if (new_buttons & BTN_RESET) != 0 {
-            push(InputEvent::typed('r'));
-        }
-        if (new_buttons & BTN_MUTE) != 0 {
-            push(InputEvent::typed('m'));
-        }
-
-        emitted
+        Some(GamepadState::new(pad_id, dirs, buttons))
     }
 }
 
@@ -632,11 +583,11 @@ fn read_bits_le(report: &[u8], bit_offset: u16, bit_size: u8, signed: bool) -> O
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Exact 101-byte HID Report Descriptor captured from the Hama / DragonRise `0079:0006` gamepad.
-    const HAMA_DRAGONRISE_RDESC: [u8; 101] = [
+    pub(crate) const HAMA_DRAGONRISE_RDESC: [u8; 101] = [
         0x05, 0x01, 0x09, 0x04, 0xa1, 0x01, 0xa1, 0x02, 0x75, 0x08, 0x95, 0x05, 0x15, 0x00, 0x26,
         0xff, 0x00, 0x35, 0x00, 0x46, 0xff, 0x00, 0x09, 0x30, 0x09, 0x31, 0x09, 0x32, 0x09, 0x32,
         0x09, 0x35, 0x81, 0x02, 0x75, 0x04, 0x95, 0x01, 0x25, 0x07, 0x46, 0x3b, 0x01, 0x65, 0x14,
@@ -661,88 +612,67 @@ mod tests {
     fn decodes_hama_standard_mode_dpad_buttons_and_ignores_idle_jitter() {
         let layout = GamepadReportLayout::parse_report_descriptor(&HAMA_DRAGONRISE_RDESC).unwrap();
         let mut pad = UsbHidGamepad::with_layout(layout);
-        let mut out = [InputEvent::typed(' '); 8];
 
         // Idle standard reports with byte[2] jittering 0x85..0x87 emit nothing.
         assert_eq!(
-            pad.decode_report(&[0x7f, 0x7f, 0x87, 0x7f, 0x7f, 0x0f, 0x00, 0xc0], &mut out),
-            0
+            pad.decode_state(0, &[0x7f, 0x7f, 0x87, 0x7f, 0x7f, 0x0f, 0x00, 0xc0]),
+            None
         );
         assert_eq!(
-            pad.decode_report(&[0x7f, 0x7f, 0x85, 0x7f, 0x7f, 0x0f, 0x00, 0xc0], &mut out),
-            0
+            pad.decode_state(0, &[0x7f, 0x7f, 0x85, 0x7f, 0x7f, 0x0f, 0x00, 0xc0]),
+            None
         );
 
         // D-Pad Up, Down, Left, Right (exact captured reports).
         assert_eq!(
-            pad.decode_report(&[0x7f, 0x00, 0x86, 0x7f, 0x7f, 0x0f, 0x00, 0xc0], &mut out),
-            1
+            pad.decode_state(0, &[0x7f, 0x00, 0x86, 0x7f, 0x7f, 0x0f, 0x00, 0xc0]),
+            Some(GamepadState::new(0, DIR_UP, 0))
         );
-        assert_eq!(out[0], InputEvent::plain(KeyCode::ArrowUp));
         assert_eq!(
-            pad.decode_report(&[0x7f, 0x00, 0x85, 0x7f, 0x7f, 0x0f, 0x00, 0xc0], &mut out),
-            0
+            pad.decode_state(0, &[0x7f, 0x00, 0x85, 0x7f, 0x7f, 0x0f, 0x00, 0xc0]),
+            None
+        );
+        assert_eq!(
+            pad.decode_state(0, &[0x7f, 0xff, 0x85, 0x7f, 0x7f, 0x0f, 0x00, 0xc0]),
+            Some(GamepadState::new(0, DIR_DOWN, 0))
+        );
+        assert_eq!(
+            pad.decode_state(0, &[0x00, 0x7f, 0x85, 0x7f, 0x7f, 0x0f, 0x00, 0xc0]),
+            Some(GamepadState::new(0, DIR_LEFT, 0))
+        );
+        assert_eq!(
+            pad.decode_state(0, &[0xff, 0x7f, 0x86, 0x7f, 0x7f, 0x0f, 0x00, 0xc0]),
+            Some(GamepadState::new(0, DIR_RIGHT, 0))
         );
 
+        // Release to idle emits cleared state; buttons B10, B9, B2, B4, B1, B3, L1 decode cleanly.
         assert_eq!(
-            pad.decode_report(&[0x7f, 0xff, 0x85, 0x7f, 0x7f, 0x0f, 0x00, 0xc0], &mut out),
-            1
-        );
-        assert_eq!(out[0], InputEvent::plain(KeyCode::ArrowDown));
-
-        assert_eq!(
-            pad.decode_report(&[0x00, 0x7f, 0x85, 0x7f, 0x7f, 0x0f, 0x00, 0xc0], &mut out),
-            1
-        );
-        assert_eq!(out[0], InputEvent::plain(KeyCode::ArrowLeft));
-
-        assert_eq!(
-            pad.decode_report(&[0xff, 0x7f, 0x86, 0x7f, 0x7f, 0x0f, 0x00, 0xc0], &mut out),
-            1
-        );
-        assert_eq!(out[0], InputEvent::plain(KeyCode::ArrowRight));
-
-        // Return to idle, then test B10 (Start -> Enter), B9 (Reset -> 'r'), Button 2 ('p'), Button 4 ('m').
-        assert_eq!(
-            pad.decode_report(&[0x7f, 0x7f, 0x86, 0x7f, 0x7f, 0x0f, 0x00, 0xc0], &mut out),
-            0
+            pad.decode_state(0, &[0x7f, 0x7f, 0x86, 0x7f, 0x7f, 0x0f, 0x00, 0xc0]),
+            Some(GamepadState::new(0, 0, 0))
         );
         assert_eq!(
-            pad.decode_report(&[0x7f, 0x7f, 0x86, 0x7f, 0x7f, 0x0f, 0x20, 0xc0], &mut out),
-            1
-        );
-        assert_eq!(out[0], InputEvent::plain(KeyCode::Enter));
-
-        assert_eq!(
-            pad.decode_report(&[0x7f, 0x7f, 0x86, 0x7f, 0x7f, 0x0f, 0x10, 0xc0], &mut out),
-            1
-        );
-        assert_eq!(out[0], InputEvent::typed('r'));
-
-        assert_eq!(
-            pad.decode_report(&[0x7f, 0x7f, 0x86, 0x7f, 0x7f, 0x2f, 0x00, 0xc0], &mut out),
-            1
-        );
-        assert_eq!(out[0], InputEvent::typed('p'));
-
-        assert_eq!(
-            pad.decode_report(&[0x7f, 0x7f, 0x86, 0x7f, 0x7f, 0x8f, 0x00, 0xc0], &mut out),
-            1
-        );
-        assert_eq!(out[0], InputEvent::typed('m'));
-
-        // Unmapped buttons (Button 1, Button 3, L1) emit nothing.
-        assert_eq!(
-            pad.decode_report(&[0x7f, 0x7f, 0x85, 0x7f, 0x7f, 0x1f, 0x00, 0xc0], &mut out),
-            0
+            pad.decode_state(0, &[0x7f, 0x7f, 0x86, 0x7f, 0x7f, 0x0f, 0x20, 0xc0]),
+            Some(GamepadState::new(0, 0, 1 << 9))
         );
         assert_eq!(
-            pad.decode_report(&[0x7f, 0x7f, 0x86, 0x7f, 0x7f, 0x4f, 0x00, 0xc0], &mut out),
-            0
+            pad.decode_state(0, &[0x7f, 0x7f, 0x86, 0x7f, 0x7f, 0x0f, 0x10, 0xc0]),
+            Some(GamepadState::new(0, 0, 1 << 8))
         );
         assert_eq!(
-            pad.decode_report(&[0x7f, 0x7f, 0x85, 0x7f, 0x7f, 0x0f, 0x01, 0xc0], &mut out),
-            0
+            pad.decode_state(0, &[0x7f, 0x7f, 0x86, 0x7f, 0x7f, 0x2f, 0x00, 0xc0]),
+            Some(GamepadState::new(0, 0, 1 << 1))
+        );
+        assert_eq!(
+            pad.decode_state(0, &[0x7f, 0x7f, 0x86, 0x7f, 0x7f, 0x8f, 0x00, 0xc0]),
+            Some(GamepadState::new(0, 0, 1 << 3))
+        );
+        assert_eq!(
+            pad.decode_state(0, &[0x7f, 0x7f, 0x85, 0x7f, 0x7f, 0x1f, 0x00, 0xc0]),
+            Some(GamepadState::new(0, 0, 1 << 0))
+        );
+        assert_eq!(
+            pad.decode_state(0, &[0x7f, 0x7f, 0x86, 0x7f, 0x7f, 0x4f, 0x00, 0xc0]),
+            Some(GamepadState::new(0, 0, 1 << 2))
         );
     }
 
@@ -750,57 +680,47 @@ mod tests {
     fn decodes_hama_analog_mode_hat_switch_and_left_stick() {
         let layout = GamepadReportLayout::parse_report_descriptor(&HAMA_DRAGONRISE_RDESC).unwrap();
         let mut pad = UsbHidGamepad::with_layout(layout);
-        let mut out = [InputEvent::typed(' '); 8];
 
         assert_eq!(
-            pad.decode_report(&[0x80, 0x80, 0x85, 0x80, 0x80, 0x0f, 0x00, 0x40], &mut out),
-            0
+            pad.decode_state(1, &[0x80, 0x80, 0x85, 0x80, 0x80, 0x0f, 0x00, 0x40]),
+            None
         );
         assert_eq!(
-            pad.decode_report(&[0x80, 0x80, 0x86, 0x80, 0x80, 0x00, 0x00, 0x40], &mut out),
-            1
-        );
-        assert_eq!(out[0], InputEvent::plain(KeyCode::ArrowUp));
-        assert_eq!(
-            pad.decode_report(&[0x80, 0x80, 0x86, 0x80, 0x80, 0x02, 0x00, 0x40], &mut out),
-            1
-        );
-        assert_eq!(out[0], InputEvent::plain(KeyCode::ArrowRight));
-        assert_eq!(
-            pad.decode_report(&[0x80, 0x80, 0x86, 0x80, 0x80, 0x04, 0x00, 0x40], &mut out),
-            1
-        );
-        assert_eq!(out[0], InputEvent::plain(KeyCode::ArrowDown));
-        assert_eq!(
-            pad.decode_report(&[0x80, 0x80, 0x85, 0x80, 0x80, 0x06, 0x00, 0x40], &mut out),
-            1
-        );
-        assert_eq!(out[0], InputEvent::plain(KeyCode::ArrowLeft));
-
-        assert_eq!(
-            pad.decode_report(&[0x80, 0x80, 0x85, 0x80, 0x80, 0x0f, 0x00, 0x40], &mut out),
-            0
+            pad.decode_state(1, &[0x80, 0x80, 0x86, 0x80, 0x80, 0x00, 0x00, 0x40]),
+            Some(GamepadState::new(1, DIR_UP, 0))
         );
         assert_eq!(
-            pad.decode_report(&[0x80, 0x00, 0x86, 0x80, 0x80, 0x0f, 0x00, 0x40], &mut out),
-            1
+            pad.decode_state(1, &[0x80, 0x80, 0x86, 0x80, 0x80, 0x02, 0x00, 0x40]),
+            Some(GamepadState::new(1, DIR_RIGHT, 0))
         );
-        assert_eq!(out[0], InputEvent::plain(KeyCode::ArrowUp));
         assert_eq!(
-            pad.decode_report(&[0x80, 0xde, 0x87, 0x80, 0x80, 0x0f, 0x00, 0x40], &mut out),
-            1
+            pad.decode_state(1, &[0x80, 0x80, 0x86, 0x80, 0x80, 0x04, 0x00, 0x40]),
+            Some(GamepadState::new(1, DIR_DOWN, 0))
         );
-        assert_eq!(out[0], InputEvent::plain(KeyCode::ArrowDown));
         assert_eq!(
-            pad.decode_report(&[0x80, 0x80, 0x5f, 0x80, 0x80, 0x0f, 0x00, 0x40], &mut out),
-            1
+            pad.decode_state(1, &[0x80, 0x80, 0x85, 0x80, 0x80, 0x06, 0x00, 0x40]),
+            Some(GamepadState::new(1, DIR_LEFT, 0))
         );
-        assert_eq!(out[0], InputEvent::plain(KeyCode::ArrowLeft));
         assert_eq!(
-            pad.decode_report(&[0x80, 0x80, 0xb4, 0x80, 0x80, 0x0f, 0x00, 0x40], &mut out),
-            1
+            pad.decode_state(1, &[0x80, 0x80, 0x85, 0x80, 0x80, 0x0f, 0x00, 0x40]),
+            Some(GamepadState::new(1, 0, 0))
         );
-        assert_eq!(out[0], InputEvent::plain(KeyCode::ArrowRight));
+        assert_eq!(
+            pad.decode_state(1, &[0x80, 0x00, 0x86, 0x80, 0x80, 0x0f, 0x00, 0x40]),
+            Some(GamepadState::new(1, DIR_UP, 0))
+        );
+        assert_eq!(
+            pad.decode_state(1, &[0x80, 0xde, 0x87, 0x80, 0x80, 0x0f, 0x00, 0x40]),
+            Some(GamepadState::new(1, DIR_DOWN, 0))
+        );
+        assert_eq!(
+            pad.decode_state(1, &[0x80, 0x80, 0x5f, 0x80, 0x80, 0x0f, 0x00, 0x40]),
+            Some(GamepadState::new(1, DIR_LEFT, 0))
+        );
+        assert_eq!(
+            pad.decode_state(1, &[0x80, 0x80, 0xb4, 0x80, 0x80, 0x0f, 0x00, 0x40]),
+            Some(GamepadState::new(1, DIR_RIGHT, 0))
+        );
     }
 
     #[test]

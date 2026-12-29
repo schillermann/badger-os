@@ -484,6 +484,7 @@ impl SetupInputControls {
         match event {
             InputEvent::PointerClick { x, y } => self.pointer_command(x, y),
             InputEvent::Key(stroke) => self.key_command(focus, stroke),
+            InputEvent::Gamepad(_) => None,
         }
     }
 

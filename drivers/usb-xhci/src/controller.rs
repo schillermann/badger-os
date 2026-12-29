@@ -13,7 +13,7 @@
 
 use core::fmt;
 
-use badger_compositor::InputEvent;
+use badger_compositor::{InputEvent, MAX_GAMEPADS};
 use badger_dma::{DmaAddress, PAGE_SIZE};
 use badger_x86_64::{BusFault, MmioBus, NanoClock};
 
@@ -36,16 +36,16 @@ use crate::trb::{
     TRB_BYTES,
 };
 
-/// Total 4 KiB DMA pages required by [`XhciHidDriver`] (`48 × 4 KiB = 192 KiB`).
-pub const XHCI_DMA_PAGES: usize = 48;
+/// Total 4 KiB DMA pages required by [`XhciHidDriver`] (`60 × 4 KiB = 240 KiB`).
+pub const XHCI_DMA_PAGES: usize = 60;
 
 /// Maximum USB slots enabled in `CONFIG.MaxSlotsEn` (non-HID slots are disabled and recycled).
-const MAX_CONFIG_SLOTS: u8 = 8;
-/// Maximum simultaneously active USB devices with Boot HID interfaces.
-const MAX_ACTIVE_SLOTS: usize = 4;
-/// Maximum simultaneously active Boot HID Interrupt-IN endpoints (keyboard/mouse combined).
-pub const MAX_HID_ENDPOINTS: usize = 4;
-/// Maximum Intel/xHCI scratchpad buffer pages supported (`Pages 15..47`).
+const MAX_CONFIG_SLOTS: u8 = 16;
+/// Maximum simultaneously active USB devices (hubs + keyboards + mice + up to 4 gamepads).
+const MAX_ACTIVE_SLOTS: usize = 8;
+/// Maximum simultaneously active HID Interrupt-IN endpoints (keyboard/mouse + up to 4 gamepads).
+pub const MAX_HID_ENDPOINTS: usize = 8;
+/// Maximum Intel/xHCI scratchpad buffer pages supported (`Pages 27..59`).
 const MAX_SCRATCHPAD_PAGES: usize = 32;
 
 /// Number of 16-byte TRB slots per ring (`64 × 16 B = 1024 B`; index 63 is the Link TRB).
@@ -56,10 +56,10 @@ const RING_USABLE_TRBS: usize = RING_TRB_COUNT - 1;
 const PAGE_TABLES: usize = 0;
 const PAGE_RINGS: usize = 1;
 const PAGE_STAGING: usize = 2;
-const PAGE_DEV_CTX_BASE: usize = 3; // Pages 3..7 (4 pages)
-const PAGE_EP0_RING_BASE: usize = 7; // Pages 7..11 (4 pages)
-const PAGE_HID_EP_BASE: usize = 11; // Pages 11..15 (4 pages)
-const PAGE_SCRATCHPAD_BASE: usize = 15; // Pages 15..47 (32 pages)
+const PAGE_DEV_CTX_BASE: usize = 3; // Pages 3..11 (8 pages)
+const PAGE_EP0_RING_BASE: usize = 11; // Pages 11..19 (8 pages)
+const PAGE_HID_EP_BASE: usize = 19; // Pages 19..27 (8 pages)
+const PAGE_SCRATCHPAD_BASE: usize = 27; // Pages 27..59 (32 pages)
 
 // Intra-page offsets (all >= 64-byte aligned per xHCI specification)
 const OFF_DCBAA: usize = 0x000;
@@ -405,12 +405,72 @@ impl HidEventQueue {
     }
 }
 
-/// Cohesive 4-field USB HID report decoder (Boot Keyboard, Boot Mouse, Gamepad) + pending queue.
+/// One registered USB HID Gamepad bound to its `(slot_id, dci)` endpoint and `pad_id` (`0..4`).
+#[derive(Clone, Copy, Debug)]
+struct GamepadSlot {
+    slot_id: u8,
+    dci: u8,
+    pad_id: u8,
+    decoder: UsbHidGamepad,
+}
+
+/// Fixed-capacity registry of up to `MAX_GAMEPADS` (4) simultaneous USB HID gamepads.
+#[derive(Clone, Copy, Debug)]
+struct GamepadPool {
+    slots: [Option<GamepadSlot>; MAX_GAMEPADS],
+    count: usize,
+}
+
+impl GamepadPool {
+    const fn new() -> Self {
+        Self {
+            slots: [None; MAX_GAMEPADS],
+            count: 0,
+        }
+    }
+
+    fn register(&mut self, slot_id: u8, dci: u8, layout: GamepadReportLayout) -> Option<u8> {
+        if self.count >= MAX_GAMEPADS {
+            return None;
+        }
+        let pad_id = self.count as u8;
+        self.slots[self.count] = Some(GamepadSlot {
+            slot_id,
+            dci,
+            pad_id,
+            decoder: UsbHidGamepad::with_layout(layout),
+        });
+        self.count += 1;
+        Some(pad_id)
+    }
+
+    const fn connected_mask(&self) -> u8 {
+        if self.count >= MAX_GAMEPADS {
+            0x0F
+        } else {
+            (1u8 << self.count) - 1
+        }
+    }
+
+    fn decode(&mut self, slot_id: u8, dci: u8, report: &[u8]) -> Option<InputEvent> {
+        for slot in self.slots.iter_mut().take(self.count).flatten() {
+            if slot.slot_id == slot_id && slot.dci == dci {
+                return slot
+                    .decoder
+                    .decode_state(slot.pad_id, report)
+                    .map(InputEvent::Gamepad);
+            }
+        }
+        None
+    }
+}
+
+/// Cohesive 4-field USB HID report decoder (Boot Keyboard, Boot Mouse, up to 4 Gamepads) + queue.
 #[derive(Clone, Copy, Debug)]
 struct HidDecoder {
     keyboard: UsbHidKeyboard,
     mouse: UsbHidMouse,
-    gamepad: Option<UsbHidGamepad>,
+    gamepads: GamepadPool,
     pending: HidEventQueue,
 }
 
@@ -419,16 +479,20 @@ impl HidDecoder {
         Self {
             keyboard: UsbHidKeyboard::with_layout(layout),
             mouse: UsbHidMouse::new(screen_width, screen_height),
-            gamepad: None,
+            gamepads: GamepadPool::new(),
             pending: HidEventQueue::new(),
         }
     }
 
-    fn set_gamepad_layout(&mut self, layout: GamepadReportLayout) {
-        self.gamepad = Some(UsbHidGamepad::with_layout(layout));
+    fn register_gamepad(&mut self, slot_id: u8, dci: u8, layout: GamepadReportLayout) -> bool {
+        self.gamepads.register(slot_id, dci, layout).is_some()
     }
 
-    fn decode(&mut self, kind: HidDeviceKind, report: &[u8]) {
+    const fn connected_gamepads(&self) -> u8 {
+        self.gamepads.connected_mask()
+    }
+
+    fn decode(&mut self, slot_id: u8, dci: u8, kind: HidDeviceKind, report: &[u8]) {
         match kind {
             HidDeviceKind::Keyboard if report.len() >= HID_BOOT_KBD_REPORT_LEN => {
                 let mut kbd_report = [0u8; HID_BOOT_KBD_REPORT_LEN];
@@ -445,12 +509,8 @@ impl HidDecoder {
                 }
             }
             HidDeviceKind::Gamepad => {
-                if let Some(pad) = self.gamepad.as_mut() {
-                    let mut out = [InputEvent::typed(' '); 8];
-                    let n = pad.decode_report(report, &mut out);
-                    for ev in &out[..n] {
-                        self.pending.push(UsbHidEvent::Input(*ev));
-                    }
+                if let Some(ev) = self.gamepads.decode(slot_id, dci, report) {
+                    self.pending.push(UsbHidEvent::Input(ev));
                 }
             }
             _ => {}
@@ -556,6 +616,12 @@ impl<'a, M: MmioBus, P: XhciDmaPool> XhciHidDriver<'a, M, P> {
         self.endpoints.count()
     }
 
+    /// 4-bit bitmask of connected USB HID gamepads (`bit i = 1` means `pad_id == i` is active).
+    #[must_use]
+    pub const fn connected_gamepads(&self) -> u8 {
+        self.decoder.connected_gamepads()
+    }
+
     /// Parsed hardware capability snapshot (`CSZ`, `MaxPorts`, `MaxScratchpadBufs`).
     #[must_use]
     pub const fn caps(&self) -> XhciCaps {
@@ -584,13 +650,17 @@ impl<'a, M: MmioBus, P: XhciDmaPool> XhciHidDriver<'a, M, P> {
         self.decoder.keyboard.set_layout(layout);
     }
 
-    /// Polls the xHCI Event Ring for completed Boot HID keyboard/mouse reports, re-arms each
-    /// completed Interrupt-IN endpoint immediately, and returns the next semantic [`UsbHidEvent`].
+    /// Polls the xHCI Event Ring for completed Boot HID keyboard/mouse/gamepad reports, re-arms
+    /// each completed Interrupt-IN endpoint immediately, and returns the next semantic
+    /// [`UsbHidEvent`].
+    ///
+    /// Drains up to `RING_USABLE_TRBS` (63) Event Ring entries per call so 4 simultaneous 100 Hz
+    /// USB gamepads (up to 400 idle reports/s) never leave real input changes stranded for a frame.
     pub fn poll_event(&mut self) -> Option<UsbHidEvent> {
         if let Some(ev) = self.decoder.pending.pop() {
             return Some(ev);
         }
-        for _ in 0..16 {
+        for _ in 0..RING_USABLE_TRBS {
             let Ok(Some(event)) = self.pop_and_ack_event() else {
                 break;
             };
@@ -1131,7 +1201,9 @@ impl<'a, M: MmioBus, P: XhciDmaPool> XhciHidDriver<'a, M, P> {
                     else {
                         continue;
                     };
-                    self.decoder.set_gamepad_layout(layout);
+                    if !self.decoder.register_gamepad(slot_id, iface.dci(), layout) {
+                        continue;
+                    }
                 }
             }
             let ep = ActiveHidEndpoint::new(slot_id, iface, self.endpoints.count() + staged_count);
@@ -1601,7 +1673,8 @@ impl<'a, M: MmioBus, P: XhciDmaPool> XhciHidDriver<'a, M, P> {
                 )
                 .is_ok()
         {
-            self.decoder.decode(ep.kind, &report[..read_len]);
+            self.decoder
+                .decode(ep.slot_id, ep.dci, ep.kind, &report[..read_len]);
         }
 
         let _ = self.arm_hid_slot(&mut ep, completed_slot);
@@ -2265,8 +2338,6 @@ mod tests {
 
     #[test]
     fn xhci_driver_enumerates_hama_dragonrise_gamepad_and_decodes_pacman_controls() {
-        use badger_compositor::KeyCode;
-
         let backing = RefCell::new(FakeDmaBacking::new());
         let mut fake_mmio = FakeSurfaceXhciMmio::new(&backing).with_gamepad_on_port3();
         let clock = FakeNanoClock::stepping(0, 1_000);
@@ -2283,6 +2354,7 @@ mod tests {
 
         // Port 1 (Mouse + Keyboard) + Port 3 (Hama DragonRise Gamepad) = 3 active endpoints.
         assert_eq!(driver.active_endpoints(), 3);
+        assert_eq!(driver.connected_gamepads(), 0b0001);
         // SET_PROTOCOL(Boot) must ONLY be sent to Boot Keyboard & Mouse, never to the Gamepad.
         assert_eq!(driver.bus.mmio.set_protocol_count, 2);
 
@@ -2293,31 +2365,33 @@ mod tests {
             .inject_gamepad_report([0x7f, 0x7f, 0x87, 0x7f, 0x7f, 0x0f, 0x00, 0xc0]);
         assert_eq!(driver.poll_event(), None);
 
-        // Standard D-Pad Up -> ArrowUp.
+        // Standard D-Pad Up -> GamepadState(pad=0, DIR_UP, 0).
         driver
             .bus
             .mmio
             .inject_gamepad_report([0x7f, 0x00, 0x86, 0x7f, 0x7f, 0x0f, 0x00, 0xc0]);
         assert_eq!(
             driver.poll_event(),
-            Some(UsbHidEvent::Input(InputEvent::plain(KeyCode::ArrowUp)))
+            Some(UsbHidEvent::Input(InputEvent::gamepad(
+                badger_compositor::GamepadState::new(0, badger_compositor::GamepadState::DIR_UP, 0)
+            )))
         );
 
-        // B10 (Start) -> Enter.
+        // B10 (Start) -> GamepadState(pad=0, 0, bit 9).
         driver
             .bus
             .mmio
             .inject_gamepad_report([0x7f, 0x7f, 0x86, 0x7f, 0x7f, 0x0f, 0x20, 0xc0]);
         assert_eq!(
             driver.poll_event(),
-            Some(UsbHidEvent::Input(InputEvent::plain(KeyCode::Enter)))
+            Some(UsbHidEvent::Input(InputEvent::gamepad(
+                badger_compositor::GamepadState::new(0, 0, 1 << 9)
+            )))
         );
     }
 
     #[test]
     fn xhci_driver_enumerates_hama_gamepad_behind_anker_usb2_hub_with_split_tt() {
-        use badger_compositor::KeyCode;
-
         let backing = RefCell::new(FakeDmaBacking::new());
         let mut fake_mmio =
             FakeSurfaceXhciMmio::new(&backing).with_anker_hub_and_gamepad_on_port3();
@@ -2334,6 +2408,7 @@ mod tests {
         .expect("xHCI init with Anker hub + gamepad should succeed");
 
         assert_eq!(driver.active_endpoints(), 3);
+        assert_eq!(driver.connected_gamepads(), 0b0001);
         // Verify Hub Slot Context (slot 3): Hub=1 (bit 26), RootPort=3, NumPorts=4, TTT=1.
         assert_ne!(driver.bus.mmio.last_hub_slot_dw0 & (1 << 26), 0);
         assert_eq!((driver.bus.mmio.last_hub_slot_dw1 >> 16) & 0xFF, 3);
@@ -2355,7 +2430,13 @@ mod tests {
             .inject_gamepad_report([0x80, 0x80, 0x86, 0x80, 0x80, 0x02, 0x00, 0x40]);
         assert_eq!(
             driver.poll_event(),
-            Some(UsbHidEvent::Input(InputEvent::plain(KeyCode::ArrowRight)))
+            Some(UsbHidEvent::Input(InputEvent::gamepad(
+                badger_compositor::GamepadState::new(
+                    0,
+                    badger_compositor::GamepadState::DIR_RIGHT,
+                    0
+                )
+            )))
         );
         driver
             .bus
@@ -2363,7 +2444,53 @@ mod tests {
             .inject_gamepad_report([0x80, 0x80, 0x86, 0x80, 0x80, 0x0f, 0x20, 0x40]);
         assert_eq!(
             driver.poll_event(),
-            Some(UsbHidEvent::Input(InputEvent::plain(KeyCode::Enter)))
+            Some(UsbHidEvent::Input(InputEvent::gamepad(
+                badger_compositor::GamepadState::new(0, 0, 1 << 9)
+            )))
+        );
+    }
+
+    #[test]
+    fn gamepad_pool_tracks_four_independent_hama_controllers_with_press_and_release() {
+        use badger_compositor::GamepadState;
+
+        let layout = GamepadReportLayout::parse_report_descriptor(
+            &crate::gamepad::tests::HAMA_DRAGONRISE_RDESC,
+        )
+        .expect("Hama report descriptor should parse");
+        let mut pool = GamepadPool::new();
+        assert_eq!(pool.connected_mask(), 0);
+        for slot in 0..4u8 {
+            assert_eq!(pool.register(10 + slot, 3, layout), Some(slot));
+        }
+        assert_eq!(pool.connected_mask(), 0b1111);
+        // 5th gamepad is ignored cleanly (zero-heap cap = 4).
+        assert_eq!(pool.register(20, 3, layout), None);
+
+        // Pad 0 presses Up, Pad 2 presses Right + Button 3 (bit 2, mask 0x40 in byte 5 high nibble).
+        let ev0 = pool.decode(10, 3, &[0x7f, 0x00, 0x86, 0x7f, 0x7f, 0x0f, 0x00, 0xc0]);
+        assert_eq!(
+            ev0,
+            Some(InputEvent::gamepad(GamepadState::new(
+                0,
+                GamepadState::DIR_UP,
+                0
+            )))
+        );
+        let ev2 = pool.decode(12, 3, &[0xff, 0x7f, 0x86, 0x7f, 0x7f, 0x4f, 0x00, 0xc0]);
+        assert_eq!(
+            ev2,
+            Some(InputEvent::gamepad(GamepadState::new(
+                2,
+                GamepadState::DIR_RIGHT,
+                1 << 2
+            )))
+        );
+        // Pad 0 releases Up -> emits cleared state so Bomberman stops moving immediately.
+        let ev0_rel = pool.decode(10, 3, &[0x7f, 0x7f, 0x86, 0x7f, 0x7f, 0x0f, 0x00, 0xc0]);
+        assert_eq!(
+            ev0_rel,
+            Some(InputEvent::gamepad(GamepadState::new(0, 0, 0)))
         );
     }
 }

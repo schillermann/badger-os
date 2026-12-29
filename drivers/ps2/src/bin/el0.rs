@@ -78,6 +78,7 @@ impl<G> Ring3Ps2Service<G> {
             InputEvent::PointerClick { x, y } => {
                 IpcMessage::words_only([OP_PS2_POINTER_CLICK, u64::from(x), u64::from(y), 0, 0, 0])
             }
+            InputEvent::Gamepad(_) => IpcMessage::words_only([0; 6]),
         }
     }
 }

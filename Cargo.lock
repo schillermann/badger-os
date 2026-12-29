@@ -122,6 +122,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "badger-bomberman"
+version = "0.1.0"
+dependencies = [
+ "badger-abi",
+ "badger-compositor",
+]
+
+[[package]]
 name = "badger-calc"
 version = "0.1.0"
 dependencies = [
@@ -148,6 +156,7 @@ name = "badger-desktop"
 version = "0.1.0"
 dependencies = [
  "badger-abi",
+ "badger-bomberman",
  "badger-calc",
  "badger-compositor",
  "badger-core",

@@ -867,6 +867,12 @@ pub const EN_SEEDS: &[SeedEntry] = &[
     SeedEntry::new(IntentKind::PacmanOpen, "arcade", 76),
     SeedEntry::new(IntentKind::PacmanOpen, "game", 74),
     SeedEntry::new(IntentKind::PacmanOpen, "play", 60),
+    // BombermanOpen
+    SeedEntry::new(IntentKind::BombermanOpen, "bomberman", 86),
+    SeedEntry::new(IntentKind::BombermanOpen, "bomber", 78),
+    SeedEntry::new(IntentKind::BombermanOpen, "bomb", 74),
+    SeedEntry::new(IntentKind::BombermanOpen, "snes", 72),
+    SeedEntry::new(IntentKind::BombermanOpen, "multiplayer", 70),
 ];
 
 /// Language-pure English stopwords (`"the"` filtered, `"die"` preserved).
@@ -952,6 +958,12 @@ pub const DE_SEEDS: &[SeedEntry] = &[
     SeedEntry::new(IntentKind::PacmanOpen, "arcade", 76),
     SeedEntry::new(IntentKind::PacmanOpen, "spiel", 76),
     SeedEntry::new(IntentKind::PacmanOpen, "spielen", 72),
+    // BombermanOpen
+    SeedEntry::new(IntentKind::BombermanOpen, "bomberman", 86),
+    SeedEntry::new(IntentKind::BombermanOpen, "bomber", 78),
+    SeedEntry::new(IntentKind::BombermanOpen, "bombe", 74),
+    SeedEntry::new(IntentKind::BombermanOpen, "snes", 72),
+    SeedEntry::new(IntentKind::BombermanOpen, "mehrspieler", 70),
 ];
 
 /// Language-pure German stopwords (`"die"` filtered, `"the"` preserved).
@@ -991,6 +1003,7 @@ impl LanguagePack for EnglishPack {
             IntentKind::ContentLibrary => "Browse all files & tags",
             IntentKind::OperatorConsole => "Open Operator Console (Users)",
             IntentKind::PacmanOpen => "Play Pac-Man",
+            IntentKind::BombermanOpen => "Play Bomberman",
             IntentKind::WebSearch => "Search the web",
         }
     }
@@ -1118,6 +1131,7 @@ impl LanguagePack for GermanPack {
             IntentKind::ContentLibrary => "Alle Dateien & Tags",
             IntentKind::OperatorConsole => "Operator-Konsole (Benutzer)",
             IntentKind::PacmanOpen => "Pac-Man spielen",
+            IntentKind::BombermanOpen => "Bomberman spielen",
             IntentKind::WebSearch => "Im Web suchen",
         }
     }

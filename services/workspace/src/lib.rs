@@ -168,6 +168,8 @@ pub enum TaskKind {
     Calculator,
     /// Arcade Pac-Man game (`game.pacman`).
     Pacman,
+    /// 4-player SNES-style Bomberman game (`game.bomberman`).
+    Bomberman,
     /// Note or document editor (`note.create`).
     Note,
     /// OS-wide content library & category browser (`content.library`).
@@ -190,6 +192,7 @@ impl TaskKind {
             Self::Spreadsheet => "Spreadsheet",
             Self::Calculator => "Calculator",
             Self::Pacman => "Pac-Man",
+            Self::Bomberman => "Bomberman",
             Self::Note => "Note",
             Self::Library => "Files & Tags",
             Self::Settings => "Settings",

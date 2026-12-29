@@ -428,6 +428,97 @@ impl KeyStroke {
     }
 }
 
+/// Maximum simultaneously tracked gamepads across Badger OS (`pad_id` in `0..MAX_GAMEPADS`).
+pub const MAX_GAMEPADS: usize = 4;
+
+/// Immutable, hardware-blind digital snapshot of one connected USB or virtual gamepad.
+///
+/// Direction bitmask (`dirs`):
+/// - bit `0` (`DIR_UP`), bit `1` (`DIR_DOWN`), bit `2` (`DIR_LEFT`), bit `3` (`DIR_RIGHT`)
+///
+/// Button bitmask (`buttons`):
+/// - bits `0..16` map 1:1 to 1-indexed HID buttons `1..=16` (e.g. bit `0` = Button 1, bit `8` =
+///   Button 9 / Select, bit `9` = Button 10 / Start).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GamepadState {
+    pad_id: u8,
+    dirs: u8,
+    buttons: u16,
+}
+
+impl GamepadState {
+    /// Direction bitmask bit for Up.
+    pub const DIR_UP: u8 = 1 << 0;
+    /// Direction bitmask bit for Down.
+    pub const DIR_DOWN: u8 = 1 << 1;
+    /// Direction bitmask bit for Left.
+    pub const DIR_LEFT: u8 = 1 << 2;
+    /// Direction bitmask bit for Right.
+    pub const DIR_RIGHT: u8 = 1 << 3;
+
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(pad_id: u8, dirs: u8, buttons: u16) -> Self {
+        Self {
+            pad_id,
+            dirs,
+            buttons,
+        }
+    }
+
+    /// Zero-based controller index (`0..4`).
+    #[must_use]
+    pub const fn pad_id(self) -> u8 {
+        self.pad_id
+    }
+
+    /// Raw 4-bit directional bitmask (`DIR_UP | DIR_DOWN | DIR_LEFT | DIR_RIGHT`).
+    #[must_use]
+    pub const fn dirs(self) -> u8 {
+        self.dirs
+    }
+
+    /// Raw 16-bit button bitmask (`bit 0` = HID Button 1).
+    #[must_use]
+    pub const fn buttons(self) -> u16 {
+        self.buttons
+    }
+
+    /// Returns `true` when Up is currently held.
+    #[must_use]
+    pub const fn up(self) -> bool {
+        (self.dirs & Self::DIR_UP) != 0
+    }
+
+    /// Returns `true` when Down is currently held.
+    #[must_use]
+    pub const fn down(self) -> bool {
+        (self.dirs & Self::DIR_DOWN) != 0
+    }
+
+    /// Returns `true` when Left is currently held.
+    #[must_use]
+    pub const fn left(self) -> bool {
+        (self.dirs & Self::DIR_LEFT) != 0
+    }
+
+    /// Returns `true` when Right is currently held.
+    #[must_use]
+    pub const fn right(self) -> bool {
+        (self.dirs & Self::DIR_RIGHT) != 0
+    }
+
+    /// Returns `true` when the 1-indexed HID button (`1..=16`) is currently pressed.
+    #[must_use]
+    pub const fn button(self, one_based: u8) -> bool {
+        if one_based == 0 || one_based > 16 {
+            false
+        } else {
+            (self.buttons & (1u16 << (one_based - 1))) != 0
+        }
+    }
+}
+
 /// Hardware-blind input events consumed by the desktop compositor & shell.
 ///
 /// Identical across host simulation, QEMU `virtio-input`, and USB/PS2/touch hardware.
@@ -437,6 +528,8 @@ pub enum InputEvent {
     Key(KeyStroke),
     /// Pointer or touch tap at framebuffer coordinates `(x, y)`.
     PointerClick { x: u32, y: u32 },
+    /// Digital state transition from one connected USB or virtual gamepad.
+    Gamepad(GamepadState),
 }
 
 impl InputEvent {
@@ -444,6 +537,12 @@ impl InputEvent {
     #[must_use]
     pub const fn key(stroke: KeyStroke) -> Self {
         Self::Key(stroke)
+    }
+
+    /// Wraps a [`GamepadState`] in [`Self::Gamepad`].
+    #[must_use]
+    pub const fn gamepad(state: GamepadState) -> Self {
+        Self::Gamepad(state)
     }
 
     /// Secondary constructor for a plain non-character key (e.g. [`KeyCode::Enter`]).
@@ -505,7 +604,7 @@ impl InputEvent {
     pub const fn as_key(self) -> Option<KeyStroke> {
         match self {
             Self::Key(stroke) => Some(stroke),
-            Self::PointerClick { .. } => None,
+            Self::PointerClick { .. } | Self::Gamepad(_) => None,
         }
     }
 }

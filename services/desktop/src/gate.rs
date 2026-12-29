@@ -953,6 +953,12 @@ impl<'a, P, A> GatedDesktop<'a, P, A> {
         }
     }
 
+    /// Propagates the 4-bit connected USB gamepad bitmask (`bit i = 1` for controller `i`) into
+    /// hosted apps (e.g. Bomberman 4-player human/CPU assignment).
+    pub fn set_connected_gamepads(&mut self, mask: u8) {
+        self.apps.set_connected_gamepads(mask);
+    }
+
     fn sync_operator_users(&mut self, active: UserId) {
         let auth_mode = match self.env.policy {
             SessionPolicy::LiveDemo(_) => OperatorAuthMode::EphemeralLiveDemo,

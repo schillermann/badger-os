@@ -1,0 +1,10 @@
+[package]
+name = "badger-bomberman"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-heap, pure no_std 2D SNES-style 4-player Bomberman for Badger OS with multi-gamepad + CPU AI support"
+license = "MIT"
+
+[dependencies]
+badger-abi = { path = "../../abi" }
+badger-compositor = { path = "../../services/compositor" }

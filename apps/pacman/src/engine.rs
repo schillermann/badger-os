@@ -409,6 +409,38 @@ struct UiSnapshot {
     status: StatusKind,
 }
 
+/// Per-gamepad rising-edge button tracker across up to 4 connected USB controllers.
+#[derive(Clone, Copy, Debug)]
+struct GamepadEdgeTracker {
+    prev_buttons: [u16; badger_compositor::MAX_GAMEPADS],
+}
+
+impl GamepadEdgeTracker {
+    const fn new() -> Self {
+        Self {
+            prev_buttons: [0; badger_compositor::MAX_GAMEPADS],
+        }
+    }
+
+    fn rising_edges(&mut self, state: badger_compositor::GamepadState) -> u16 {
+        let idx = usize::from(state.pad_id());
+        if idx >= self.prev_buttons.len() {
+            return 0;
+        }
+        let buttons = state.buttons();
+        let newly_pressed = buttons & !self.prev_buttons[idx];
+        self.prev_buttons[idx] = buttons;
+        newly_pressed
+    }
+}
+
+/// Session preferences & per-pad button state (2 cohesive fields).
+#[derive(Clone, Copy, Debug)]
+struct SessionPrefs {
+    language: LanguageTag,
+    pads: GamepadEdgeTracker,
+}
+
 /// Complete, zero-heap Pac-Man game session (strictly 5 cohesive attributes, `Copy`,
 /// deterministic).
 #[derive(Clone, Copy, Debug)]
@@ -417,24 +449,29 @@ pub struct PacmanSession {
     score: Scoreboard,
     clock: GameClock,
     synth: PacmanSynth,
-    language: LanguageTag,
+    prefs: SessionPrefs,
 }
 
 impl PacmanSession {
-    const fn fresh(high_score: u32, language: LanguageTag, sound: SoundToggle) -> Self {
+    const fn fresh(
+        high_score: u32,
+        language: LanguageTag,
+        sound: SoundToggle,
+        pads: GamepadEdgeTracker,
+    ) -> Self {
         Self {
             world: MazeWorld::initial(),
             score: Scoreboard::fresh(high_score),
             clock: GameClock::new(),
             synth: PacmanSynth::with_intro(sound),
-            language,
+            prefs: SessionPrefs { language, pads },
         }
     }
 
     /// Starts a fresh Pac-Man session in `language`.
     #[must_use]
     pub const fn with_language(language: LanguageTag) -> Self {
-        Self::fresh(0, language, SoundToggle::Enabled)
+        Self::fresh(0, language, SoundToggle::Enabled, GamepadEdgeTracker::new())
     }
 
     /// Starts a fresh English Pac-Man session.
@@ -446,12 +483,12 @@ impl PacmanSession {
     /// Active OS UI [`LanguageTag`].
     #[must_use]
     pub const fn language(&self) -> LanguageTag {
-        self.language
+        self.prefs.language
     }
 
     /// Updates active OS UI [`LanguageTag`] live without resetting gameplay.
     pub fn set_language(&mut self, language: LanguageTag) {
-        self.language = language;
+        self.prefs.language = language;
     }
 
     /// Current player score.
@@ -567,7 +604,12 @@ impl PacmanSession {
     /// Resets the game to level 1 in a single construction step, preserving high score, language,
     /// and mute preference.
     pub fn restart(&mut self) {
-        *self = Self::fresh(self.score.high_score, self.language, self.synth.toggle());
+        *self = Self::fresh(
+            self.score.high_score,
+            self.prefs.language,
+            self.synth.toggle(),
+            self.prefs.pads,
+        );
     }
 
     /// Delivers one semantic [`AppInput`]; returns `true` when the game state visibly changed.
@@ -607,8 +649,46 @@ impl PacmanSession {
                 }
                 _ => false,
             },
+            AppInput::Gamepad(state) => self.handle_gamepad(state),
             _ => false,
         }
+    }
+
+    fn handle_gamepad(&mut self, state: badger_compositor::GamepadState) -> bool {
+        let mut changed = false;
+        if state.up() {
+            changed |= self.queue_direction(Direction::Up);
+        } else if state.down() {
+            changed |= self.queue_direction(Direction::Down);
+        } else if state.left() {
+            changed |= self.queue_direction(Direction::Left);
+        } else if state.right() {
+            changed |= self.queue_direction(Direction::Right);
+        }
+
+        let newly_pressed = self.prefs.pads.rising_edges(state);
+
+        // 1-indexed HID buttons: B10 = Start (Enter), B9 = Reset, B2 = Pause, B4 = Mute.
+        const BTN_START: u16 = 1 << 9;
+        const BTN_RESET: u16 = 1 << 8;
+        const BTN_PAUSE: u16 = 1 << 1;
+        const BTN_MUTE: u16 = 1 << 3;
+
+        if (newly_pressed & BTN_START) != 0 {
+            changed |= self.handle_input(AppInput::Enter);
+        }
+        if (newly_pressed & BTN_PAUSE) != 0 {
+            changed |= self.toggle_pause();
+        }
+        if (newly_pressed & BTN_RESET) != 0 {
+            self.restart();
+            changed = true;
+        }
+        if (newly_pressed & BTN_MUTE) != 0 {
+            self.synth.flip_mute();
+            changed = true;
+        }
+        changed
     }
 
     /// Queues `dir` as Pac-Man's desired heading (and starts immediately if in [`GamePhase::Ready`]).

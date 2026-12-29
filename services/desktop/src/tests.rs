@@ -1515,3 +1515,123 @@ fn volume_keys_and_intent_quick_actions_adjust_master_audio_volume_and_mute() {
         },
     );
 }
+
+#[test]
+fn bomberman_launches_via_intent_search_assigns_controllers_and_renders_arena() {
+    use badger_compositor::{Color, Framebuffer, GamepadState, Rect, TickEffect};
+
+    struct ArenaColorProbe {
+        width: u32,
+        height: u32,
+        grass_pixels: u32,
+        brick_pixels: u32,
+        pillar_pixels: u32,
+    }
+
+    impl ArenaColorProbe {
+        const fn new(width: u32, height: u32) -> Self {
+            Self {
+                width,
+                height,
+                grass_pixels: 0,
+                brick_pixels: 0,
+                pillar_pixels: 0,
+            }
+        }
+    }
+
+    impl Framebuffer for ArenaColorProbe {
+        fn width(&self) -> u32 {
+            self.width
+        }
+
+        fn height(&self) -> u32 {
+            self.height
+        }
+
+        fn put_pixel(&mut self, _x: u32, _y: u32, color: Color) {
+            if color == Color::rgb(0x46, 0xA8, 0x48) || color == Color::rgb(0x3B, 0x96, 0x3D) {
+                self.grass_pixels += 1;
+            } else if color == Color::rgb(0xC8, 0x74, 0x3C) {
+                self.brick_pixels += 1;
+            } else if color == Color::rgb(0x98, 0xA2, 0xAE) {
+                self.pillar_pixels += 1;
+            }
+        }
+
+        fn fill_rect(&mut self, _rect: Rect, _color: Color) {}
+
+        fn get_pixel(&self, _x: u32, _y: u32) -> Color {
+            Color::TRANSPARENT
+        }
+    }
+
+    let mut disk = TestRamDisk::new();
+    with_welcome_desktop(
+        &mut disk,
+        0x424F_4D42,
+        "Welcome",
+        "Test",
+        "Hello",
+        |mut gated| {
+            // Simulate 2 connected Hama USB controllers (P1 + P2 human, P3 + P4 CPU).
+            gated.set_connected_gamepads(0b0011);
+
+            // Launch Bomberman via Intent Search ("bomberman").
+            assert!(gated.apply(InputEvent::alt(' '), EEEPC_SCREEN));
+            type_str(&mut gated, EEEPC_SCREEN, "bomberman");
+            assert!(gated.apply(InputEvent::plain(KeyCode::Enter), EEEPC_SCREEN));
+
+            let focused_id = gated
+                .active_desktop()
+                .unwrap()
+                .workspace()
+                .focused_id()
+                .expect("bomberman task focused");
+            assert_eq!(
+                gated
+                    .active_desktop()
+                    .unwrap()
+                    .workspace()
+                    .task(focused_id)
+                    .unwrap()
+                    .kind(),
+                TaskKind::Bomberman
+            );
+
+            // Pad 0 holds Right (starts round -> true for HUD transition) and Pad 1 drops a bomb
+            // during active play (false -> no full-viewport HiDPI stutter, MediaOnly ticks draw it).
+            assert!(gated.apply(
+                InputEvent::gamepad(GamepadState::new(0, GamepadState::DIR_RIGHT, 0)),
+                EEEPC_SCREEN,
+            ));
+            assert!(!gated.apply(
+                InputEvent::gamepad(GamepadState::new(1, GamepadState::DIR_LEFT, 1 << 2)),
+                EEEPC_SCREEN,
+            ));
+
+            // Advance monotonic ticks and verify fast MediaOnly partial redraws occur.
+            let mut saw_media_only = false;
+            for step in 1..=10u64 {
+                if gated.observe_tick_effect(1_000 + step * 25) == TickEffect::MediaOnly {
+                    saw_media_only = true;
+                }
+            }
+            assert!(saw_media_only, "expected MediaOnly fast-path redraws");
+
+            // Render into framebuffer and verify SNES grass, hard pillars, and brick soft blocks.
+            let mut probe = ArenaColorProbe::new(EEEPC_SCREEN.width(), EEEPC_SCREEN.height());
+            let dirty = gated.render_into(
+                &mut probe,
+                StatusTelemetry::without_date("12:00", false, 100),
+            );
+            assert!(dirty.is_some());
+            assert!(probe.grass_pixels > 200, "expected SNES grass floor pixels");
+            assert!(
+                probe.brick_pixels > 200,
+                "expected destructible brick pixels"
+            );
+            assert!(probe.pillar_pixels > 100, "expected hard pillar pixels");
+        },
+    );
+}
