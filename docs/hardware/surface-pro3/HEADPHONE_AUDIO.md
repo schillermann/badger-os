@@ -29,7 +29,9 @@ Auf der echten Hardware bestätigt (Build mit Diagnose-Code, vor dem Aufräumen)
 > 1. Badger spielt beim ALC288 die exakte Linux-Befehlsfolge nach, einschließlich der Eingangs-Pins, des Eingangswählers `0x22`, des Aufnahme-Wandlers `0x09` und der Mischer.
 > 2. Der Audio-Controller nimmt jetzt Meldungen an, die der Chip von sich aus schickt (`GCTL.UNSOL`).
 >
-> Welche der beiden den Ausschlag gegeben hat, wissen wir nicht. Beide entsprechen genau dem, was Linux macht, deshalb bleiben beide drin.
+> **A/B-Test (2026-12-29): Die Linux-Befehlsfolge (1) ist die Lösung.** Nur mit der Befehlsfolge
+> funktioniert der Kopfhörer; nur `GCTL.UNSOL` allein reicht nicht. `GCTL.UNSOL` bleibt trotzdem drin
+> (Linux-Parität, harmlos). Details in Abschnitt 7.
 
 Details:
 
@@ -67,7 +69,8 @@ Details:
    ```
    Die 4 Szenarien aus Abschnitt 1 kurz wiederholen.
 2. ~~Committen~~ ✅ `357f3e2` (Quellcode); Referenzdaten nach `docs/hardware/surface-pro3/` archiviert, alte Root-Handoffs/Dumps gelöscht.
-3. **Optional – Ursache eingrenzen:** testen, ob nur Replay **oder** nur `GCTL.UNSOL` reicht (je ein Build mit einer der beiden Änderungen deaktiviert, siehe Abschnitt 7). Rein akademisch, beide sind Linux-konform und bleiben drin.
+3. ~~Ursache eingrenzen~~ ✅ A/B-Test: **Replay** ist die Lösung (Abschnitt 7).
+   **Optional – Replay eingrenzen:** das entscheidende Widget in `ALC288_LINUX_PHASE3` finden und als benannte Verbs übernehmen (Abschnitt 7, „Replay eingrenzen“).
 4. **Optional – Live-Hotplug-Pfad:** `poll_jack()` nutzt beim Einstecken noch die kurze 3-Schritt-Rampe (nicht die volle Replay). Funktioniert laut Test, ggf. später vereinheitlichen.
 5. **Optional – Generalität:** Replay ist strikt auf `vendor_id == 0x10EC_0288` begrenzt; andere Codecs nutzen weiter den generischen Pfad. Die Replay-Tabellen sind Surface-Pro-3-spezifisch (Pin-NIDs) – falls weitere ALC288-Geräte auftauchen, prüfen.
 
@@ -90,6 +93,11 @@ cargo xtask usb-image --release                         # auf Host mit x86_64-un
 ---
 
 ## 7. A/B-Test: Welche der beiden Lösungen hat geholfen?
+
+> [!IMPORTANT]
+> **Ergebnis (2026-12-29, Hardware):** Test A (nur Replay) ✅, Test B (nur `GCTL.UNSOL`) ❌
+> → **Die Linux-Befehlsfolge ist die Lösung.** `GCTL_UNSOL` bleibt (Linux-Parität, harmlos).
+> Die Test-Branches `ab/test-a-replay-only` / `ab/test-b-unsol-only` wurden danach gelöscht.
 
 **Basis:** Commit `357f3e2` (beide Lösungen aktiv), damit jeder Test nur eine kleine, mit
 `git checkout -- <datei>` rückgängig zu machende Änderung ist.
@@ -165,4 +173,4 @@ zusätzlich nötig sind, ist ungeklärt:
   `collect-acpi-gpio.sh` (Hinweis: raw `/dev/port` nur mit `SP3_RAW_GPIO=1`).
 - Gelöscht: `SURFACE_PRO3_{AUDIO,HEADPHONE,HEADPHONE_CLAUDE}_HANDOFF.md`, `sp3-codec-playing.txt`,
   `surface-pro3-audio-dump.txt` (Inhalt steckt in den Traces/Dumps bzw. in dieser Datei).
-- Offen: diese Datei mit dem Ergebnis des A/B-Tests aktualisieren, falls er gemacht wird.
+- A/B-Ergebnis eingetragen ✅, Test-Branches gelöscht.
