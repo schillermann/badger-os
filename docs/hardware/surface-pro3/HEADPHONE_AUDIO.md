@@ -42,9 +42,9 @@ Details:
    ([`replay_linux_alc288`](../../../drivers/intel-hda/src/driver.rs), benannte Verbs, Konstanten `ALC288_D0_WIDGETS` / `ALC288_PARKED_PINS`),
    aus [`hda-trace/02-plug-in-headphones.txt`](hda-trace/02-plug-in-headphones.txt) @ `134.083654`:
    - Phase 1: AFG + alle 16 Widgets `D0`, Pins `0x12/0x13/0x14/0x17/0x19/0x1a/0x21` → `PIN_WIDGET_CTRL = 0x00` → `32 ms` → `GET_PIN_SENSE`
-   - HP-Rampe: `0x40` → `80 ms` → `0xB000` → `80 ms` → `0xC0`
+   - HP-Rampe: `0x40` → `80 ms` → **HP Amp-Out R (`0x9000`) + L (`0xA000`) `0 dB`** ← *entscheidend* (Pin `0x21` ignoriert kombiniertes `0xB000`) → `80 ms` → `0xC0`
    - Phase 3: HP Conn-Sel `0`, Lautsprecher `0x14` Pin-Ctl `0x40` / Conn-Sel `1` / Amp-Out mute,
-     **HP Amp-Out R (`0x9000`) + L (`0xA000`) `0 dB`** ← *entscheidend*, HP Unsol `0x81`, EAPD `0x14`/`0x17`
+     HP Unsol `0x81`, EAPD `0x14`/`0x17`
    - DAC-Stream/Format/Gain-Verbs (`0x02`/`0x03`) bewusst **weggelassen** (Badger setzt Stream-Tag 1 @ 0 dB selbst)
    - Danach: wenn nicht eingesteckt → Lautsprecher `0x14` wieder unmuten
 2. **`GCTL.UNSOL` (Bit 8)** wird beim Controller-Reset gesetzt (wie Linux `azx_init_chip`), [regs.rs `GCTL_UNSOL`](../../../drivers/intel-hda/src/regs.rs).
@@ -194,16 +194,19 @@ Alle Builds: **Boot mit Kopfhörer** + **Einstecken während Pac-Man** getestet.
 | `ab/p3-q-hp-dedup` | `main` minus D2 (HP-Amp R/L nach Rampe) + D3 (HP Conn-Sel + `0xC0` Wiederholung) | ❌ |
 | `ab/p3-r-no-hp-amp` | P minus D2 | ❌ |
 | `ab/p3-s-no-hp-repeat` | P minus D3 | ✅ → `main` |
+| `ab/hp-amp-t1-combined-after-c0` | Phase 3 R/L-Paar → kombiniertes `0xB000` nach `0xC0` (prüft H1 Position) | ❌ **Kopfhörer stumm** |
+| `ab/hp-amp-t2-split-in-ramp` | Phase 3 R/L-Paar entfernt; Rampe Schritt 2 `0xB000` → R (`0x9000`) + L (`0xA000`) (prüft H2 Kanaltrennung) | ✅ → `main` |
 
-→ G1–G5 sind überflüssig. `replay_linux_alc288` sendet jetzt die Z-Sequenz als **benannte Verbs**,
-**wire-exakt** (alle 165 Init-Verbs im Test-Fake identisch zu Z verglichen). Die Wiederholungen und
-die getrennten R/L-Amp-Writes in Phase 3 sind nötig – welcher davon genau, ist offen.
-`ALC288_LINUX_PHASE1/3` und `send_raw_verbs` sind gelöscht.
+→ G1–G5 sind überflüssig. `replay_linux_alc288` sendet die minimale Sequenz als **benannte Verbs**
+(`ALC288_LINUX_PHASE1/3` und `send_raw_verbs` sind gelöscht).
 
-**Entscheidend in Phase 3: die getrennten HP-Amp-Out-Writes R (`0x0213_9000`) + L (`0x0213_A000`) *nach* dem
-`0xC0`-Rampenschritt** – obwohl die Rampe schon ein kombiniertes `0xB000` geschickt hat. Ohne sie bleibt der
-Kopfhörer stumm. Alle Wiederholungen (D1, D3) und das getrennte Lautsprecher-Mute (D4) sind entfernt.
-Ob die *Reihenfolge* (nach `0xC0`) oder die *Kanaltrennung* zählt, ist offen (nicht weiter getestet).
+**Entscheidender Hardware-Befund (H2 bewiesen per T1 ❌ / T2 ✅):** Der ALC288-Kopfhörer-Pin `0x21`
+übernimmt kombinierte L+R-Amp-Writes (`0x0213_B000`) **nicht** – es sind getrennte Einzelkanal-Writes
+R (`0x0213_9000`) + L (`0x0213_A000`) nötig. Die Position nach `0xC0` war hingegen bedeutungslos:
+stehen die R/L-Writes direkt in Rampenschritt 2, entfallen die HP-Amp-Writes in Phase 3 komplett
+(wire-exakt zu `ab/hp-amp-t2-split-in-ramp`, 163 Verbs im Fake identisch). Der Fake-ALC288 modelliert
+diese Quirk jetzt kanalweise, sodass ein Rückfall auf `0xB000` in den Host-Tests sofort auffällt.
+Alle Wiederholungen (D1, D3) und das getrennte Lautsprecher-Mute (D4) sind entfernt.
 Phase 1 / `32 ms`-Settle wurden nicht weiter eingegrenzt.
 
-Test-Branches `ab/bisect-*` und `ab/named-verbs` danach gelöscht (lokal + `origin`).
+Test-Branches `ab/bisect-*`, `ab/named-verbs`, `ab/p3-*` und `ab/hp-amp-*` danach gelöscht (lokal + `origin`).

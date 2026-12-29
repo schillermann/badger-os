@@ -56,13 +56,15 @@ Amp-Payload-Spickzettel: `0xB000` Out R+L unmute · `0xB080` Out R+L mute · `0x
 
 ## 4. Timing
 
-`32 ms` Pin-Parken → `GET_PIN_SENSE` · HP-Rampe `0x40` → `80 ms` → `0xB000` → `80 ms` → `0xC0` ·
+`32 ms` Pin-Parken → `GET_PIN_SENSE` · HP-Rampe `0x40` → `80 ms` → `0x9000` + `0xA000` (R/L getrennt) → `80 ms` → `0xC0` ·
 AFG `D0` + `20 ms` Settle (kein D3-Zyklus mehr, `47f7909`).
 
 ## 5. Auf Hardware bewiesene Regeln
 
-- Kopfhörer brauchen nach dem Boot-Replay die getrennten Amp-Out-Writes R (`0x0213_9000`) + L (`0x0213_A000`) nach `0xC0`
-  (Warum genau: offene Frage, Handoff `SURFACE_PRO3_HP_AMP_OPEN_QUESTION.md` im Repo-Root, falls vorhanden).
+- **Pin `0x21` ignoriert kombinierte L+R-Amp-Writes (`0x0213_B000`)** – zum Unmuten sind getrennte
+  Einzelkanal-Writes R (`0x0213_9000`) + L (`0x0213_A000`) nötig (bewiesen per A/B T1 ❌ / T2 ✅,
+  Details in [`HEADPHONE_AUDIO.md`](HEADPHONE_AUDIO.md) §8). In Rampenschritt 2 platziert entfallen
+  die Phase-3-HP-Amp-Writes komplett.
 - Eingangs-Pins, Selector `0x22`, ADC `0x09`, Mixer-Amps `0x0b/0x0c/0x0d` sind für die Wiedergabe irrelevant.
 - AFG-`D3`-Zyklus beim Boot ist unnötig; direktes `D0` reicht.
 - `GCTL.UNSOL` allein behebt nichts (bleibt aus Linux-Parität gesetzt).
