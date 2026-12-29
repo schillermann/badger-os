@@ -539,8 +539,6 @@ const EAPD_ENABLE: u8 = 0x02;
 const AMP_SET_OUT_RIGHT: u16 = 0x9000;
 /// `SET_AMP_GAIN_MUTE` payload bits: output amp (`15`) + left channel (`13`), `0 dB` gain.
 const AMP_SET_OUT_LEFT: u16 = 0xA000;
-/// `SET_AMP_GAIN_MUTE` mute bit (`7`).
-const AMP_MUTE: u16 = 0x0080;
 
 /// Encodes one per-channel `SET_AMP_GAIN_MUTE` write on `nid`.
 const fn amp_out(codec: u8, nid: u8, payload: u16) -> HdaVerb {
@@ -554,7 +552,7 @@ const LINUX_SENSE_SETTLE_NS: u64 = 32_000_000;
 ///
 /// Hardware bisection on Surface Pro 3 (2026-12-29) proved the Linux input-pin, input-selector
 /// `0x22`, ADC `0x09` and mixer `0x0b`/`0x0c`/`0x0d` amp verbs unnecessary; only the steps below
-/// remain (phase 3 kept wire-exact). DAC stream/format/gain verbs are omitted (Badger OS binds
+/// remain. DAC stream/format/gain verbs are omitted (Badger OS binds
 /// stream tag `1` at `0 dB`).
 fn replay_linux_alc288<M: HdaMmio, D: HdaDmaPool>(
     verbs: &mut VerbTransportState,
@@ -603,9 +601,10 @@ fn replay_linux_alc288<M: HdaMmio, D: HdaDmaPool>(
         VERB_SET_PIN_WIDGET_CTRL,
         PIN_CTL_OUT_HP,
     ));
-    // Phase 3: Linux's headphones-active restore, wire-exact (the trace's repeated pin writes and
-    // per-channel amp writes are required: a deduplicated variant left the headphones silent on
-    // Surface Pro 3 hardware, 2026-12-29).
+    // Phase 3: Linux's headphones-active restore. Hardware bisection on Surface Pro 3 (2026-12-29):
+    // the per-channel headphone Amp-Out writes (R, then L) after the `0xC0` ramp step are
+    // required – without them the headphones stay silent even though the ramp already sent a
+    // combined `0xB000`. The trace's repeated speaker/headphone pin writes are not needed.
     let hp_sel = HdaVerb::cmd12(
         codec,
         hp_pin,
@@ -623,14 +622,9 @@ fn replay_linux_alc288<M: HdaMmio, D: HdaDmaPool>(
         hp_sel,
         spk_ctl,
         spk_sel,
-        amp_out(codec, spk_pin, AMP_SET_OUT_RIGHT | AMP_MUTE),
-        amp_out(codec, spk_pin, AMP_SET_OUT_LEFT | AMP_MUTE),
-        spk_sel,
-        spk_ctl,
+        HdaVerb::mute_output_amp(codec, spk_pin),
         amp_out(codec, hp_pin, AMP_SET_OUT_RIGHT),
         amp_out(codec, hp_pin, AMP_SET_OUT_LEFT),
-        hp_sel,
-        HdaVerb::cmd12(codec, hp_pin, VERB_SET_PIN_WIDGET_CTRL, PIN_CTL_OUT_HP),
         HdaVerb::cmd12(
             codec,
             hp_pin,
