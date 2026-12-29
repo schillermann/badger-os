@@ -14,6 +14,7 @@
 #![forbid(unsafe_code)]
 
 mod engine;
+mod gamepad_sketch;
 mod ghost;
 mod maze;
 mod render;
@@ -24,6 +25,9 @@ pub use engine::{
     BonusFruit, GamePhase, PacmanSession, PlayMode, StatusKind, ACTION_NEW_GAME,
     ACTION_TOGGLE_MUTE, ACTION_TOGGLE_PAUSE, EXTRA_LIFE_SCORE, INITIAL_LIVES, MAX_LIVES,
     STEP_INTERVAL_MS,
+};
+pub use gamepad_sketch::{
+    GamepadSketch, GAMEPAD_SURFACE_HEIGHT, GAMEPAD_SURFACE_ID, GAMEPAD_SURFACE_WIDTH,
 };
 pub use ghost::{
     BlinkyPersonality, ChaseContext, ClydePersonality, FakePersonality, Ghost, GhostKind,
@@ -617,5 +621,41 @@ mod tests {
         assert_eq!(layout.split_divider_x(), None);
         let rects = layout.rects();
         assert!(rects.get(media_idx).unwrap().y() >= rects.get(heading_idx).unwrap().bottom());
+    }
+
+    #[test]
+    fn gamepad_sketch_renders_hama_controls_in_right_sidebar() {
+        let game = PacmanSession::with_language(LanguageTag::DE);
+        let tree = game.ui_tree().expect("tree");
+
+        let pad_idx = tree
+            .elements()
+            .position(|el| {
+                matches!(
+                    el.node(),
+                    UiNode::MediaSurface {
+                        surface_id: GAMEPAD_SURFACE_ID,
+                        ..
+                    }
+                )
+            })
+            .expect("gamepad sketch media surface in sidebar");
+
+        let body = Rect::new(20, 40, 1680, 1200);
+        let layout = CardUiLayout::with_ui_scale(&tree, body, UiScale::new(2));
+        let div_x = layout.split_divider_x().expect("2-column split");
+        let pad_rect = layout.rects().get(pad_idx).expect("gamepad sketch rect");
+        assert!(pad_rect.x() > div_x);
+        assert!(pad_rect.width() >= 200);
+        assert!(pad_rect.height() >= 100);
+
+        // Background corners and interior are transparent (zero background box).
+        assert_eq!(game.sample(GAMEPAD_SURFACE_ID, 0, 0), Color::TRANSPARENT);
+        assert_eq!(game.sample(GAMEPAD_SURFACE_ID, 130, 44), Color::TRANSPARENT);
+        // Active wireframe controls: D-Pad border, B10 ▶ Start triangle, B9 Reset border.
+        let line_ink = Color::rgb(104, 114, 130);
+        assert_eq!(game.sample(GAMEPAD_SURFACE_ID, 70, 36), line_ink);
+        assert_eq!(game.sample(GAMEPAD_SURFACE_ID, 146, 42), line_ink);
+        assert_eq!(game.sample(GAMEPAD_SURFACE_ID, 105, 39), line_ink);
     }
 }

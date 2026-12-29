@@ -14,6 +14,7 @@ use crate::engine::{
     GamePhase, PacmanSession, PlayMode, StatusKind, ACTION_NEW_GAME, ACTION_TOGGLE_MUTE,
     ACTION_TOGGLE_PAUSE,
 };
+use crate::gamepad_sketch::{GAMEPAD_SURFACE_HEIGHT, GAMEPAD_SURFACE_ID, GAMEPAD_SURFACE_WIDTH};
 use crate::maze::{SURFACE_HEIGHT, SURFACE_WIDTH};
 use crate::render::PACMAN_SURFACE_ID;
 
@@ -270,10 +271,19 @@ impl UiTreeSource for PacmanUi<'_> {
                 UiNode::text(strings.mode_label(self.session.play_mode()))?,
             )?;
 
-        match strings.sidebar_status(self.session.status_kind()) {
-            Some(status) => tree.with(1, UiNode::text(status)?),
-            None => Ok(tree),
-        }
+        let tree = match strings.sidebar_status(self.session.status_kind()) {
+            Some(status) => tree.with(1, UiNode::text(status)?)?,
+            None => tree,
+        };
+
+        tree.with(
+            1,
+            UiNode::MediaSurface {
+                width: GAMEPAD_SURFACE_WIDTH,
+                height: GAMEPAD_SURFACE_HEIGHT,
+                surface_id: GAMEPAD_SURFACE_ID,
+            },
+        )
     }
 }
 

@@ -17,20 +17,23 @@ use badger_compositor::InputEvent;
 use badger_dma::{DmaAddress, PAGE_SIZE};
 use badger_x86_64::{BusFault, MmioBus, NanoClock};
 
+use crate::gamepad::{GamepadReportLayout, UsbHidGamepad, HID_GAMEPAD_MAX_REPORT_LEN};
 use crate::hid::{
     HidLayout, UsbHidEvent, UsbHidKeyboard, UsbHidMouse, HID_BOOT_KBD_REPORT_LEN,
     HID_BOOT_MOUSE_MIN_LEN,
 };
 use crate::regs::{
     PortStatus, UsbSpeed, XhciCaps, CRCR_RCS, ERDP_EHB, EXT_CAP_USBLEGSUP, OP_CONFIG, OP_CRCR_HI,
-    OP_CRCR_LO, OP_DCBAAP_HI, OP_DCBAAP_LO, OP_USBCMD, OP_USBSTS, RT_IR0_ERDP_HI, RT_IR0_ERDP_LO,
-    RT_IR0_ERSTBA_HI, RT_IR0_ERSTBA_LO, RT_IR0_ERSTSZ, RT_IR0_IMAN, USBCMD_HCRST, USBCMD_RS,
-    USBLEGCTLSTS_CLEAR_SMIS, USBLEGSUP_BIOS_OWNED, USBLEGSUP_OS_OWNED, USBSTS_CNR, USBSTS_HCH,
+    OP_CRCR_LO, OP_DCBAAP_HI, OP_DCBAAP_LO, OP_USBCMD, OP_USBSTS, PORTSC_PP, RT_IR0_ERDP_HI,
+    RT_IR0_ERDP_LO, RT_IR0_ERSTBA_HI, RT_IR0_ERSTBA_LO, RT_IR0_ERSTSZ, RT_IR0_IMAN, USBCMD_HCRST,
+    USBCMD_RS, USBLEGCTLSTS_CLEAR_SMIS, USBLEGSUP_BIOS_OWNED, USBLEGSUP_OS_OWNED, USBSTS_CNR,
+    USBSTS_HCH,
 };
 use crate::trb::{
-    parse_hid_boot_interfaces, HidBootInterface, HidDeviceKind, InputContext, SetupTransferType,
-    Trb, UsbSetupPacket, XhciDmaPool, XhciEvent, COMPLETION_SHORT_PACKET, COMPLETION_SUCCESS,
-    MAX_CONFIG_HID_INTERFACES, TRB_BYTES,
+    parse_hid_boot_interfaces, parse_hub_interface, DeviceRoute, HidBootInterface, HidDeviceKind,
+    HubInterface, InputContext, ParsedHidConfig, SetupTransferType, Trb, UsbSetupPacket,
+    XhciDmaPool, XhciEvent, COMPLETION_SHORT_PACKET, COMPLETION_SUCCESS, MAX_CONFIG_HID_INTERFACES,
+    TRB_BYTES,
 };
 
 /// Total 4 KiB DMA pages required by [`XhciHidDriver`] (`48 × 4 KiB = 192 KiB`).
@@ -67,13 +70,62 @@ const OFF_EVENT_RING: usize = 0x800;
 const OFF_CTRL_DATA: usize = 0xC00;
 const OFF_HID_RING: usize = 0x000;
 const OFF_HID_REPORT: usize = 0x800;
+/// Number of pre-armed Interrupt-IN Transfer TRBs per HID endpoint (`8 × 64 B = 512 B` in
+/// `OFF_HID_REPORT..0xA00`), ensuring 80+ ms of hardware buffering so rapid button taps (e.g.
+/// `B9` Reset) are never dropped during full-viewport HiDPI repaints.
+const HID_PIPELINE_DEPTH: usize = 8;
 const CTRL_DATA_CAPACITY: usize = 512;
 
-// Timeouts (nanoseconds)
+// Timeouts & USB 2.0/xHCI settle delays (nanoseconds)
 const HANDOFF_TIMEOUT_NS: u64 = 1_000_000_000;
 const RESET_TIMEOUT_NS: u64 = 500_000_000;
 const PORT_RESET_TIMEOUT_NS: u64 = 250_000_000;
 const CMD_TIMEOUT_NS: u64 = 250_000_000;
+const ROOT_PORT_SETTLE_NS: u64 = 100_000_000;
+const HUB_CONNECT_DEBOUNCE_NS: u64 = 100_000_000;
+const HUB_RESET_RECOVERY_NS: u64 = 15_000_000;
+const SET_ADDRESS_RECOVERY_NS: u64 = 5_000_000;
+const CTRL_RETRY_DELAY_NS: u64 = 25_000_000;
+
+// USB 2.0 Hub Class Feature Selectors & Port Status Bits (USB 2.0 §11.24.2)
+const HUB_FEAT_PORT_RESET: u16 = 4;
+const HUB_FEAT_PORT_POWER: u16 = 8;
+const HUB_FEAT_C_PORT_CONNECTION: u16 = 16;
+const HUB_FEAT_C_PORT_RESET: u16 = 20;
+const HUB_PORT_STAT_CONNECTION: u16 = 1 << 0;
+const HUB_PORT_STAT_ENABLE: u16 = 1 << 1;
+const HUB_PORT_STAT_RESET: u16 = 1 << 4;
+const HUB_PORT_STAT_LOW_SPEED: u16 = 1 << 9;
+const HUB_PORT_STAT_HIGH_SPEED: u16 = 1 << 10;
+const HUB_PORT_CHANGE_RESET: u16 = 1 << 4;
+const MAX_HUB_PORTS: u8 = 15;
+
+/// Immutable parsed USB 2.0 Hub Descriptor header (`bNbrPorts`, `TTT`, `bPwrOn2PwrGood`).
+#[derive(Clone, Copy, Debug)]
+struct HubDescriptor {
+    num_ports: u8,
+    ttt: u8,
+    pwr_on_ns: u64,
+}
+
+impl HubDescriptor {
+    fn from_bytes(raw: &[u8; 9]) -> Option<Self> {
+        let num_ports = raw[2].min(MAX_HUB_PORTS);
+        if num_ports == 0 {
+            return None;
+        }
+        let hub_chars = u16::from_le_bytes([raw[3], raw[4]]);
+        let ttt = ((hub_chars >> 5) & 0x03) as u8;
+        let pwr_on_ns = u64::from(raw[5])
+            .saturating_mul(2_000_000)
+            .clamp(20_000_000, 100_000_000);
+        Some(Self {
+            num_ports,
+            ttt,
+            pwr_on_ns,
+        })
+    }
+}
 
 /// Typed initialization fault returned by [`XhciHidDriver::probe_and_init`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,27 +262,65 @@ impl EventRing {
     }
 }
 
-/// Active Boot HID Interrupt-IN endpoint wired to its dedicated transfer ring & report buffer
-/// (5 cohesive fields — page index owned strictly by `ring`).
+/// Cohesive 2-field Interrupt-IN transfer ring + 8-slot hardware report pipeline cursor.
+#[derive(Clone, Copy, Debug)]
+struct HidTransferRing {
+    ring: ProducerRing,
+    rx_head: u8,
+}
+
+impl HidTransferRing {
+    const fn new(page: usize) -> Self {
+        Self {
+            ring: ProducerRing::new(page, OFF_HID_RING),
+            rx_head: 0,
+        }
+    }
+
+    const fn page(&self) -> usize {
+        self.ring.page()
+    }
+
+    fn base_phys<P: XhciDmaPool>(&self, dma: &P) -> Result<u64, BusFault> {
+        self.ring.base_phys(dma)
+    }
+
+    const fn report_offset(slot: u8) -> usize {
+        OFF_HID_REPORT + (slot as usize) * HID_GAMEPAD_MAX_REPORT_LEN
+    }
+
+    fn advance_rx_slot(&mut self) -> u8 {
+        let completed = self.rx_head;
+        self.rx_head = ((usize::from(completed) + 1) % HID_PIPELINE_DEPTH) as u8;
+        completed
+    }
+}
+
+/// Active HID Interrupt-IN endpoint wired to its dedicated transfer ring & 8-slot pipeline
+/// (5 cohesive fields).
 #[derive(Clone, Copy, Debug)]
 struct ActiveHidEndpoint {
     slot_id: u8,
     dci: u8,
     kind: HidDeviceKind,
     report_len: u16,
-    ring: ProducerRing,
+    rx: HidTransferRing,
 }
 
 impl ActiveHidEndpoint {
     const fn new(slot_id: u8, iface: HidBootInterface, ep_idx: usize) -> Self {
         let mps = iface.max_packet_size();
-        let report_len = if mps < 8 { mps } else { 8 };
+        let max_len = match iface.kind() {
+            HidDeviceKind::Keyboard | HidDeviceKind::Mouse => 8,
+            HidDeviceKind::Gamepad => HID_GAMEPAD_MAX_REPORT_LEN as u16,
+        };
+        let report_len = if mps < max_len { mps } else { max_len };
         Self {
             slot_id,
             dci: iface.dci(),
             kind: iface.kind(),
             report_len,
-            ring: ProducerRing::new(PAGE_HID_EP_BASE + ep_idx, OFF_HID_RING),
+            rx: HidTransferRing::new(PAGE_HID_EP_BASE + ep_idx),
         }
     }
 }
@@ -315,11 +405,12 @@ impl HidEventQueue {
     }
 }
 
-/// Cohesive 3-field USB HID Boot Protocol report decoder + pending event queue.
+/// Cohesive 4-field USB HID report decoder (Boot Keyboard, Boot Mouse, Gamepad) + pending queue.
 #[derive(Clone, Copy, Debug)]
 struct HidDecoder {
     keyboard: UsbHidKeyboard,
     mouse: UsbHidMouse,
+    gamepad: Option<UsbHidGamepad>,
     pending: HidEventQueue,
 }
 
@@ -328,8 +419,13 @@ impl HidDecoder {
         Self {
             keyboard: UsbHidKeyboard::with_layout(layout),
             mouse: UsbHidMouse::new(screen_width, screen_height),
+            gamepad: None,
             pending: HidEventQueue::new(),
         }
+    }
+
+    fn set_gamepad_layout(&mut self, layout: GamepadReportLayout) {
+        self.gamepad = Some(UsbHidGamepad::with_layout(layout));
     }
 
     fn decode(&mut self, kind: HidDeviceKind, report: &[u8]) {
@@ -346,6 +442,15 @@ impl HidDecoder {
             HidDeviceKind::Mouse if report.len() >= HID_BOOT_MOUSE_MIN_LEN => {
                 if let Some(ev) = self.mouse.decode_report(report) {
                     self.pending.push(ev);
+                }
+            }
+            HidDeviceKind::Gamepad => {
+                if let Some(pad) = self.gamepad.as_mut() {
+                    let mut out = [InputEvent::typed(' '); 8];
+                    let n = pad.decode_report(report, &mut out);
+                    for ev in &out[..n] {
+                        self.pending.push(UsbHidEvent::Input(*ev));
+                    }
                 }
             }
             _ => {}
@@ -381,7 +486,7 @@ impl<'a, M: MmioBus, P: XhciDmaPool> XhciBus<'a, M, P> {
     }
 }
 
-/// Pure safe xHCI 1.0/1.1 host controller + Boot HID keyboard/mouse polling driver (5 fields).
+/// Pure safe xHCI 1.0/1.1 host controller + HID keyboard/mouse/gamepad polling driver (5 fields).
 pub struct XhciHidDriver<'a, M, P> {
     bus: XhciBus<'a, M, P>,
     cmd_ring: ProducerRing,
@@ -431,6 +536,7 @@ impl<'a, M: MmioBus, P: XhciDmaPool> XhciHidDriver<'a, M, P> {
         driver.claim_bios_ownership()?;
         driver.halt_and_reset()?;
         driver.configure_rings_and_start()?;
+        driver.power_and_settle_root_ports();
         driver.enumerate_root_ports();
         driver.arm_all_hid_endpoints();
         Ok(driver)
@@ -677,24 +783,50 @@ impl<'a, M: MmioBus, P: XhciDmaPool> XhciHidDriver<'a, M, P> {
         Ok(None)
     }
 
+    fn power_and_settle_root_ports(&mut self) {
+        let mut any_powered_up = false;
+        for port_id in 1..=self.bus.caps.max_ports() {
+            let Some(portsc_off) = self.bus.caps.portsc(port_id) else {
+                continue;
+            };
+            if let Ok(raw) = self.bus.mmio.read_u32(portsc_off) {
+                if (raw & PORTSC_PP) == 0 {
+                    let _ = self.bus.mmio.write_u32(portsc_off, PORTSC_PP);
+                    any_powered_up = true;
+                }
+            }
+        }
+        // Always give external USB 2.0/3.0 hubs (e.g. Anker Aluminum Hub) time to finish
+        // post-HCRST connect debounce before scanning PORTSC.CCS.
+        let settle = if any_powered_up {
+            ROOT_PORT_SETTLE_NS * 2
+        } else {
+            ROOT_PORT_SETTLE_NS
+        };
+        self.busy_wait_ns(settle);
+    }
+
     fn enumerate_root_ports(&mut self) {
         let mut active_slot_pool = 0usize;
         for port_id in 1..=self.bus.caps.max_ports() {
             if active_slot_pool >= MAX_ACTIVE_SLOTS || self.endpoints.remaining() == 0 {
                 break;
             }
-            if self.try_enumerate_port(port_id, active_slot_pool) {
-                active_slot_pool += 1;
-            }
+            self.try_enumerate_root_port(port_id, &mut active_slot_pool);
         }
     }
 
-    /// Arms all discovered Boot HID Interrupt-IN rings strictly *after* root-port enumeration so
+    fn busy_wait_ns(&self, duration_ns: u64) {
+        let start = self.bus.clock.now_ns();
+        while self.bus.clock.now_ns().saturating_sub(start) < duration_ns {}
+    }
+
+    /// Arms all discovered HID Interrupt-IN rings strictly *after* root-port enumeration so
     /// subsequent port commands/EP0 transfers can never discard an armed HID device's TransferEvent.
     fn arm_all_hid_endpoints(&mut self) {
         for idx in 0..self.endpoints.count() {
             if let Some(mut ep) = self.endpoints.slots[idx] {
-                let _ = self.arm_hid_transfer(&mut ep);
+                let _ = self.arm_initial_hid_pipeline(&mut ep);
                 self.endpoints.slots[idx] = Some(ep);
             }
         }
@@ -730,6 +862,8 @@ impl<'a, M: MmioBus, P: XhciDmaPool> XhciHidDriver<'a, M, P> {
                 .bus
                 .mmio
                 .write_u32(portsc_off, status.clear_changes_word());
+            // USB 2.0 §7.1.7.3 TRSTRCY reset recovery before AddressDevice.
+            self.busy_wait_ns(HUB_RESET_RECOVERY_NS);
         }
         if !status.is_enabled() {
             return None;
@@ -737,18 +871,85 @@ impl<'a, M: MmioBus, P: XhciDmaPool> XhciHidDriver<'a, M, P> {
         status.speed()
     }
 
-    fn try_enumerate_port(&mut self, port_id: u8, slot_pool_idx: usize) -> bool {
+    fn try_enumerate_root_port(&mut self, port_id: u8, active_slot_pool: &mut usize) {
         let Some(speed) = self.reset_connected_port(port_id) else {
-            return false;
+            return;
         };
-        let enable_trb = Trb::enable_slot(self.cmd_ring.cycle());
-        let Ok(Some((slot_id, COMPLETION_SUCCESS))) = self.submit_command(enable_trb) else {
-            return false;
+        let Some((slot_id, mut ep0_ring)) =
+            self.open_addressed_slot(DeviceRoute::root(port_id), speed, *active_slot_pool)
+        else {
+            return;
         };
-        if slot_id == 0 {
+
+        let Some((cfg_buf, total_len)) = self.read_config_descriptor(slot_id, &mut ep0_ring) else {
+            self.release_slot(slot_id);
+            return;
+        };
+
+        let parsed = parse_hid_boot_interfaces(&cfg_buf[..total_len]);
+        if parsed.count() > 0 && parsed.config_value() != 0 {
+            if self.attach_parsed_hid(
+                slot_id,
+                DeviceRoute::root(port_id),
+                speed,
+                &mut ep0_ring,
+                &parsed,
+            ) {
+                *active_slot_pool += 1;
+            } else {
+                self.release_slot(slot_id);
+            }
+            return;
+        }
+
+        // Single-tier USB 2.0 Hub support (e.g. Anker Aluminum 3-Port USB 3.0 Hub's USB 2.0
+        // High-Speed hub carrying Low/Full-Speed HID gamepads, keyboards, and mice).
+        if speed != UsbSpeed::Super {
+            if let Some(hub) = parse_hub_interface(&cfg_buf[..total_len]) {
+                let hub_pool_idx = *active_slot_pool;
+                *active_slot_pool += 1;
+                if !self.enumerate_usb2_hub(
+                    slot_id,
+                    port_id,
+                    speed,
+                    hub,
+                    &mut ep0_ring,
+                    active_slot_pool,
+                ) {
+                    self.release_slot(slot_id);
+                    *active_slot_pool = hub_pool_idx;
+                }
+                return;
+            }
+        }
+
+        self.release_slot(slot_id);
+    }
+
+    fn try_enumerate_routed_hid(
+        &mut self,
+        route: DeviceRoute,
+        speed: UsbSpeed,
+        active_slot_pool: &mut usize,
+    ) -> bool {
+        if *active_slot_pool >= MAX_ACTIVE_SLOTS || self.endpoints.remaining() == 0 {
             return false;
         }
-        if self.attach_slot_hid(slot_id, port_id, speed, slot_pool_idx) {
+        let Some((slot_id, mut ep0_ring)) =
+            self.open_addressed_slot(route, speed, *active_slot_pool)
+        else {
+            return false;
+        };
+        let Some((cfg_buf, total_len)) = self.read_config_descriptor(slot_id, &mut ep0_ring) else {
+            self.release_slot(slot_id);
+            return false;
+        };
+        let parsed = parse_hid_boot_interfaces(&cfg_buf[..total_len]);
+        if parsed.count() > 0
+            && parsed.config_value() != 0
+            && self.attach_parsed_hid(slot_id, route, speed, &mut ep0_ring, &parsed)
+        {
+            *active_slot_pool += 1;
             true
         } else {
             self.release_slot(slot_id);
@@ -756,22 +957,30 @@ impl<'a, M: MmioBus, P: XhciDmaPool> XhciHidDriver<'a, M, P> {
         }
     }
 
-    fn attach_slot_hid(
+    fn open_addressed_slot(
         &mut self,
-        slot_id: u8,
-        port_id: u8,
+        route: DeviceRoute,
         speed: UsbSpeed,
         slot_pool_idx: usize,
-    ) -> bool {
+    ) -> Option<(u8, ProducerRing)> {
+        let enable_trb = Trb::enable_slot(self.cmd_ring.cycle());
+        let Ok(Some((slot_id, COMPLETION_SUCCESS))) = self.submit_command(enable_trb) else {
+            return None;
+        };
+        if slot_id == 0 {
+            return None;
+        }
         let dev_ctx_page = PAGE_DEV_CTX_BASE + slot_pool_idx;
         let ep0_page = PAGE_EP0_RING_BASE + slot_pool_idx;
         if self.bus.dma.zero_page(dev_ctx_page).is_err()
             || self.bus.dma.zero_page(ep0_page).is_err()
         {
-            return false;
+            self.release_slot(slot_id);
+            return None;
         }
         let Ok(dev_ctx_phys) = self.bus.dma.page_phys(dev_ctx_page).map(DmaAddress::raw) else {
-            return false;
+            self.release_slot(slot_id);
+            return None;
         };
         if self
             .bus
@@ -783,28 +992,35 @@ impl<'a, M: MmioBus, P: XhciDmaPool> XhciHidDriver<'a, M, P> {
             )
             .is_err()
         {
-            return false;
+            self.release_slot(slot_id);
+            return None;
         }
 
         let mut ep0_ring = ProducerRing::new(ep0_page, 0);
         let Ok(ep0_ring_phys) = ep0_ring.base_phys(&self.bus.dma) else {
-            return false;
+            self.release_slot(slot_id);
+            return None;
         };
 
         let mut ep0_mps = speed.default_ep0_mps();
-        if !self.address_device(slot_id, port_id, speed, ep0_mps, ep0_ring_phys) {
-            return false;
+        if !self.address_device(slot_id, route, speed, ep0_mps, ep0_ring_phys) {
+            self.release_slot(slot_id);
+            return None;
         }
+        // USB 2.0 §9.2.6.3 SetAddress recovery before first EP0 descriptor request.
+        self.busy_wait_ns(SET_ADDRESS_RECOVERY_NS);
 
-        // Per xHCI 1.1 §4.3.2, Full-Speed devices may report a larger bMaxPacketSize0 (16/32/64).
-        if speed == UsbSpeed::Full {
+        // Read the 8-byte Device Descriptor header on all USB 1.x/2.0 devices (required by
+        // VIA Labs VL812/VL813 hubs before Configuration Descriptor, and updates Full-Speed MPS0).
+        if speed != UsbSpeed::Super {
             let mut dev_hdr = [0u8; 8];
             if self.control_in(
                 slot_id,
                 &mut ep0_ring,
                 UsbSetupPacket::get_device_descriptor(8),
                 &mut dev_hdr,
-            ) {
+            ) && speed == UsbSpeed::Full
+            {
                 let reported = u16::from(dev_hdr[7]);
                 if matches!(reported, 8 | 16 | 32 | 64) && reported != ep0_mps {
                     ep0_mps = reported;
@@ -813,40 +1029,62 @@ impl<'a, M: MmioBus, P: XhciDmaPool> XhciHidDriver<'a, M, P> {
             }
         }
 
+        Some((slot_id, ep0_ring))
+    }
+
+    fn read_config_descriptor(
+        &mut self,
+        slot_id: u8,
+        ep0_ring: &mut ProducerRing,
+    ) -> Option<([u8; CTRL_DATA_CAPACITY], usize)> {
         let mut cfg_hdr = [0u8; 9];
         if !self.control_in(
             slot_id,
-            &mut ep0_ring,
+            ep0_ring,
             UsbSetupPacket::get_config_descriptor(9),
             &mut cfg_hdr,
         ) {
-            return false;
+            self.busy_wait_ns(CTRL_RETRY_DELAY_NS);
+            if !self.control_in(
+                slot_id,
+                ep0_ring,
+                UsbSetupPacket::get_config_descriptor(9),
+                &mut cfg_hdr,
+            ) {
+                return None;
+            }
         }
         let total_len =
             usize::from(u16::from_le_bytes([cfg_hdr[2], cfg_hdr[3]])).clamp(9, CTRL_DATA_CAPACITY);
         let mut cfg_buf = [0u8; CTRL_DATA_CAPACITY];
         if !self.control_in(
             slot_id,
-            &mut ep0_ring,
+            ep0_ring,
             UsbSetupPacket::get_config_descriptor(total_len as u16),
             &mut cfg_buf[..total_len],
         ) {
-            return false;
+            return None;
         }
+        Some((cfg_buf, total_len))
+    }
 
-        let parsed = parse_hid_boot_interfaces(&cfg_buf[..total_len]);
-        if parsed.count() == 0 || parsed.config_value() == 0 {
-            return false;
-        }
+    fn attach_parsed_hid(
+        &mut self,
+        slot_id: u8,
+        route: DeviceRoute,
+        speed: UsbSpeed,
+        ep0_ring: &mut ProducerRing,
+        parsed: &ParsedHidConfig,
+    ) -> bool {
         if !self.control_no_data(
             slot_id,
-            &mut ep0_ring,
+            ep0_ring,
             UsbSetupPacket::set_configuration(parsed.config_value()),
         ) {
             return false;
         }
 
-        // Collect all valid Boot HID interfaces on this device and configure them in ONE batched
+        // Collect all valid HID interfaces on this device and configure them in ONE batched
         // `ConfigureEndpoint` command so `SlotContext.ContextEntries = max(dci)` never downgrades.
         let limit = parsed.count().min(self.endpoints.remaining());
         let mut staged = [None; MAX_CONFIG_HID_INTERFACES];
@@ -858,25 +1096,53 @@ impl<'a, M: MmioBus, P: XhciDmaPool> XhciHidDriver<'a, M, P> {
             if iface.dci() >= 32 {
                 continue;
             }
-            let _ = self.control_no_data(
-                slot_id,
-                &mut ep0_ring,
-                UsbSetupPacket::set_protocol_boot(iface.interface_number()),
-            );
-            let _ = self.control_no_data(
-                slot_id,
-                &mut ep0_ring,
-                UsbSetupPacket::set_idle_zero(iface.interface_number()),
-            );
+            match iface.kind() {
+                HidDeviceKind::Keyboard | HidDeviceKind::Mouse => {
+                    let _ = self.control_no_data(
+                        slot_id,
+                        ep0_ring,
+                        UsbSetupPacket::set_protocol_boot(iface.interface_number()),
+                    );
+                    let _ = self.control_no_data(
+                        slot_id,
+                        ep0_ring,
+                        UsbSetupPacket::set_idle_zero(iface.interface_number()),
+                    );
+                }
+                HidDeviceKind::Gamepad => {
+                    let desc_len = usize::from(iface.report_desc_len()).min(CTRL_DATA_CAPACITY);
+                    if desc_len == 0 {
+                        continue;
+                    }
+                    let mut desc_buf = [0u8; CTRL_DATA_CAPACITY];
+                    if !self.control_in(
+                        slot_id,
+                        ep0_ring,
+                        UsbSetupPacket::get_hid_report_descriptor(
+                            iface.interface_number(),
+                            desc_len as u16,
+                        ),
+                        &mut desc_buf[..desc_len],
+                    ) {
+                        continue;
+                    }
+                    let Some(layout) =
+                        GamepadReportLayout::parse_report_descriptor(&desc_buf[..desc_len])
+                    else {
+                        continue;
+                    };
+                    self.decoder.set_gamepad_layout(layout);
+                }
+            }
             let ep = ActiveHidEndpoint::new(slot_id, iface, self.endpoints.count() + staged_count);
-            if self.bus.dma.zero_page(ep.ring.page()).is_err() {
+            if self.bus.dma.zero_page(ep.rx.page()).is_err() {
                 continue;
             }
             staged[staged_count] = Some((iface, ep));
             staged_count += 1;
         }
         if staged_count == 0
-            || !self.configure_hid_endpoints(slot_id, port_id, speed, &staged[..staged_count])
+            || !self.configure_hid_endpoints(slot_id, route, speed, &staged[..staged_count])
         {
             return false;
         }
@@ -884,6 +1150,203 @@ impl<'a, M: MmioBus, P: XhciDmaPool> XhciHidDriver<'a, M, P> {
             let _ = self.endpoints.push(*ep);
         }
         true
+    }
+
+    fn enumerate_usb2_hub(
+        &mut self,
+        hub_slot_id: u8,
+        root_port: u8,
+        hub_speed: UsbSpeed,
+        hub: HubInterface,
+        ep0_ring: &mut ProducerRing,
+        active_slot_pool: &mut usize,
+    ) -> bool {
+        if !self.control_no_data(
+            hub_slot_id,
+            ep0_ring,
+            UsbSetupPacket::set_configuration(hub.config_value()),
+        ) {
+            return false;
+        }
+
+        let mut raw_desc = [0u8; 9];
+        if !self.control_in(
+            hub_slot_id,
+            ep0_ring,
+            UsbSetupPacket::get_hub_descriptor(9),
+            &mut raw_desc,
+        ) {
+            return false;
+        }
+        let Some(desc) = HubDescriptor::from_bytes(&raw_desc) else {
+            return false;
+        };
+
+        if !self.configure_hub_slot(
+            hub_slot_id,
+            root_port,
+            hub_speed,
+            hub,
+            desc,
+            ep0_ring.page(),
+        ) {
+            return false;
+        }
+
+        for hp in 1..=desc.num_ports {
+            let _ = self.control_no_data(
+                hub_slot_id,
+                ep0_ring,
+                UsbSetupPacket::set_hub_port_feature(hp, HUB_FEAT_PORT_POWER),
+            );
+        }
+        // Wait bPwrOn2PwrGood + USB 2.0 TATTDB (100 ms) connect debounce for downstream devices.
+        self.busy_wait_ns(desc.pwr_on_ns.saturating_add(HUB_CONNECT_DEBOUNCE_NS));
+
+        let mut found_hid = false;
+        for hp in 1..=desc.num_ports {
+            if *active_slot_pool >= MAX_ACTIVE_SLOTS || self.endpoints.remaining() == 0 {
+                break;
+            }
+            let Some(dev_speed) = self.reset_hub_port(hub_slot_id, ep0_ring, hp) else {
+                continue;
+            };
+            self.busy_wait_ns(HUB_RESET_RECOVERY_NS);
+            let needs_tt =
+                hub_speed == UsbSpeed::High && matches!(dev_speed, UsbSpeed::Low | UsbSpeed::Full);
+            let route = DeviceRoute::behind_hub(root_port, hub_slot_id, hp, needs_tt);
+            if self.try_enumerate_routed_hid(route, dev_speed, active_slot_pool) {
+                found_hid = true;
+            }
+        }
+        found_hid
+    }
+
+    fn reset_hub_port(
+        &mut self,
+        hub_slot_id: u8,
+        ep0_ring: &mut ProducerRing,
+        hub_port: u8,
+    ) -> Option<UsbSpeed> {
+        let mut st = [0u8; 4];
+        if !self.control_in(
+            hub_slot_id,
+            ep0_ring,
+            UsbSetupPacket::get_hub_port_status(hub_port),
+            &mut st,
+        ) {
+            return None;
+        }
+        let port_status = u16::from_le_bytes([st[0], st[1]]);
+        if (port_status & HUB_PORT_STAT_CONNECTION) == 0 {
+            return None;
+        }
+        let _ = self.control_no_data(
+            hub_slot_id,
+            ep0_ring,
+            UsbSetupPacket::clear_hub_port_feature(hub_port, HUB_FEAT_C_PORT_CONNECTION),
+        );
+        if !self.control_no_data(
+            hub_slot_id,
+            ep0_ring,
+            UsbSetupPacket::set_hub_port_feature(hub_port, HUB_FEAT_PORT_RESET),
+        ) {
+            return None;
+        }
+        let start = self.bus.clock.now_ns();
+        loop {
+            if !self.control_in(
+                hub_slot_id,
+                ep0_ring,
+                UsbSetupPacket::get_hub_port_status(hub_port),
+                &mut st,
+            ) {
+                return None;
+            }
+            let cur_status = u16::from_le_bytes([st[0], st[1]]);
+            let cur_change = u16::from_le_bytes([st[2], st[3]]);
+            if (cur_status & HUB_PORT_STAT_RESET) == 0
+                && ((cur_change & HUB_PORT_CHANGE_RESET) != 0
+                    || (cur_status & HUB_PORT_STAT_ENABLE) != 0)
+            {
+                let _ = self.control_no_data(
+                    hub_slot_id,
+                    ep0_ring,
+                    UsbSetupPacket::clear_hub_port_feature(hub_port, HUB_FEAT_C_PORT_RESET),
+                );
+                if (cur_status & HUB_PORT_STAT_ENABLE) == 0 {
+                    return None;
+                }
+                return Some(if (cur_status & HUB_PORT_STAT_LOW_SPEED) != 0 {
+                    UsbSpeed::Low
+                } else if (cur_status & HUB_PORT_STAT_HIGH_SPEED) != 0 {
+                    UsbSpeed::High
+                } else {
+                    UsbSpeed::Full
+                });
+            }
+            if self.bus.clock.now_ns().saturating_sub(start) >= PORT_RESET_TIMEOUT_NS {
+                return None;
+            }
+        }
+    }
+
+    fn configure_hub_slot(
+        &mut self,
+        hub_slot_id: u8,
+        root_port: u8,
+        speed: UsbSpeed,
+        hub: HubInterface,
+        desc: HubDescriptor,
+        ep0_page: usize,
+    ) -> bool {
+        let dci = hub.dci();
+        if dci >= 32 {
+            return false;
+        }
+        // Use the unused upper half (`OFF_HID_REPORT = 0x800`) of the hub's EP0 DMA page as
+        // the Hub Status Change Interrupt-IN ring (zero additional DMA pages required).
+        let Ok(intr_ring_phys) = self
+            .bus
+            .dma
+            .page_phys(ep0_page)
+            .map(|a| a.raw() + OFF_HID_REPORT as u64)
+        else {
+            return false;
+        };
+        let ctx = self.bus.input_context();
+        if ctx.clear(&mut self.bus.dma).is_err()
+            || ctx
+                .set_add_flags(&mut self.bus.dma, 1 | (1u32 << dci))
+                .is_err()
+            || ctx
+                .write_hub_slot_context(
+                    &mut self.bus.dma,
+                    root_port,
+                    speed,
+                    dci,
+                    desc.num_ports,
+                    desc.ttt,
+                )
+                .is_err()
+            || ctx
+                .write_interrupt_in_context(
+                    &mut self.bus.dma,
+                    dci,
+                    speed,
+                    hub.max_packet_size(),
+                    hub.interval(),
+                    intr_ring_phys,
+                )
+                .is_err()
+        {
+            return false;
+        }
+        let Ok(input_phys) = ctx.phys_addr(&self.bus.dma) else {
+            return false;
+        };
+        let cmd = Trb::configure_endpoint(input_phys, hub_slot_id, self.cmd_ring.cycle());
+        matches!(self.submit_command(cmd), Ok(Some((_, COMPLETION_SUCCESS))))
     }
 
     fn release_slot(&mut self, slot_id: u8) {
@@ -899,7 +1362,7 @@ impl<'a, M: MmioBus, P: XhciDmaPool> XhciHidDriver<'a, M, P> {
     fn address_device(
         &mut self,
         slot_id: u8,
-        port_id: u8,
+        route: DeviceRoute,
         speed: UsbSpeed,
         ep0_mps: u16,
         ep0_ring_phys: u64,
@@ -908,7 +1371,7 @@ impl<'a, M: MmioBus, P: XhciDmaPool> XhciHidDriver<'a, M, P> {
         if ctx.clear(&mut self.bus.dma).is_err()
             || ctx.set_add_flags(&mut self.bus.dma, 0b11).is_err()
             || ctx
-                .write_slot_context(&mut self.bus.dma, port_id, speed, 1)
+                .write_slot_context_for_route(&mut self.bus.dma, route, speed, 1)
                 .is_err()
             || ctx
                 .write_ep0_context(&mut self.bus.dma, ep0_mps, ep0_ring_phys)
@@ -943,7 +1406,7 @@ impl<'a, M: MmioBus, P: XhciDmaPool> XhciHidDriver<'a, M, P> {
     fn configure_hid_endpoints(
         &mut self,
         slot_id: u8,
-        port_id: u8,
+        route: DeviceRoute,
         speed: UsbSpeed,
         staged: &[Option<(HidBootInterface, ActiveHidEndpoint)>],
     ) -> bool {
@@ -955,7 +1418,7 @@ impl<'a, M: MmioBus, P: XhciDmaPool> XhciHidDriver<'a, M, P> {
         let mut max_dci = 1u8;
         for &(iface, ep) in staged.iter().flatten() {
             let dci = iface.dci();
-            let Ok(ring_phys) = ep.ring.base_phys(&self.bus.dma) else {
+            let Ok(ring_phys) = ep.rx.base_phys(&self.bus.dma) else {
                 return false;
             };
             if ctx
@@ -978,7 +1441,7 @@ impl<'a, M: MmioBus, P: XhciDmaPool> XhciHidDriver<'a, M, P> {
         }
         if ctx.set_add_flags(&mut self.bus.dma, add_flags).is_err()
             || ctx
-                .write_slot_context(&mut self.bus.dma, port_id, speed, max_dci)
+                .write_slot_context_for_route(&mut self.bus.dma, route, speed, max_dci)
                 .is_err()
         {
             return false;
@@ -1083,10 +1546,23 @@ impl<'a, M: MmioBus, P: XhciDmaPool> XhciHidDriver<'a, M, P> {
         false
     }
 
-    fn arm_hid_transfer(&mut self, ep: &mut ActiveHidEndpoint) -> Result<(), BusFault> {
-        let report_phys = self.bus.dma.page_phys(ep.ring.page())?.raw() + OFF_HID_REPORT as u64;
-        let trb = Trb::normal_in(report_phys, ep.report_len, ep.ring.cycle());
-        ep.ring.push(&mut self.bus.dma, trb)?;
+    fn arm_initial_hid_pipeline(&mut self, ep: &mut ActiveHidEndpoint) -> Result<(), BusFault> {
+        let page_phys = self.bus.dma.page_phys(ep.rx.page())?.raw();
+        for slot in 0..(HID_PIPELINE_DEPTH as u8) {
+            let report_phys = page_phys + HidTransferRing::report_offset(slot) as u64;
+            let trb = Trb::normal_in(report_phys, ep.report_len, ep.rx.ring.cycle());
+            ep.rx.ring.push(&mut self.bus.dma, trb)?;
+        }
+        self.bus
+            .mmio
+            .write_u32(self.bus.caps.doorbell(ep.slot_id), u32::from(ep.dci))
+    }
+
+    fn arm_hid_slot(&mut self, ep: &mut ActiveHidEndpoint, slot: u8) -> Result<(), BusFault> {
+        let report_phys = self.bus.dma.page_phys(ep.rx.page())?.raw()
+            + HidTransferRing::report_offset(slot) as u64;
+        let trb = Trb::normal_in(report_phys, ep.report_len, ep.rx.ring.cycle());
+        ep.rx.ring.push(&mut self.bus.dma, trb)?;
         self.bus
             .mmio
             .write_u32(self.bus.caps.doorbell(ep.slot_id), u32::from(ep.dci))
@@ -1110,20 +1586,25 @@ impl<'a, M: MmioBus, P: XhciDmaPool> XhciHidDriver<'a, M, P> {
             return;
         };
 
+        let completed_slot = ep.rx.advance_rx_slot();
         let actual_len = usize::from(ep.report_len).saturating_sub(residual as usize);
-        let mut report = [0u8; 8];
+        let mut report = [0u8; HID_GAMEPAD_MAX_REPORT_LEN];
         let read_len = actual_len.min(report.len());
         if read_len > 0
             && self
                 .bus
                 .dma
-                .read_bytes(ep.ring.page(), OFF_HID_REPORT, &mut report[..read_len])
+                .read_bytes(
+                    ep.rx.page(),
+                    HidTransferRing::report_offset(completed_slot),
+                    &mut report[..read_len],
+                )
                 .is_ok()
         {
             self.decoder.decode(ep.kind, &report[..read_len]);
         }
 
-        let _ = self.arm_hid_transfer(&mut ep);
+        let _ = self.arm_hid_slot(&mut ep, completed_slot);
         self.endpoints.slots[idx] = Some(ep);
     }
 }
@@ -1227,13 +1708,23 @@ mod tests {
         leg_handoff_done: bool,
         port_sc: [u32; 4],
         cmd_dequeue: usize,
-        ep0_dequeue: [usize; 4],
-        ep0_ring_phys: [u64; 4],
+        ep0_dequeue: [usize; 8],
+        ep0_ring_phys: [u64; 8],
         next_slot_id: u8,
         event_enqueue: usize,
         event_cycle: bool,
         kbd_report_phys: u64,
         mouse_report_phys: u64,
+        gamepad_report_phys: u64,
+        gamepad_rx_slot: usize,
+        port3_is_hub: bool,
+        hub_port2_reset_done: bool,
+        last_child_slot_dw0: u32,
+        last_child_slot_dw1: u32,
+        last_child_slot_dw2: u32,
+        last_hub_slot_dw0: u32,
+        last_hub_slot_dw1: u32,
+        last_hub_slot_dw2: u32,
         configure_ep_count: usize,
         last_configured_ctx_entries: u8,
         disable_slot_count: usize,
@@ -1263,13 +1754,23 @@ mod tests {
                     PORTSC_PP,
                 ],
                 cmd_dequeue: 0,
-                ep0_dequeue: [0; 4],
-                ep0_ring_phys: [0; 4],
+                ep0_dequeue: [0; 8],
+                ep0_ring_phys: [0; 8],
                 next_slot_id: 1,
                 event_enqueue: 0,
                 event_cycle: true,
                 kbd_report_phys: 0,
                 mouse_report_phys: 0,
+                gamepad_report_phys: 0,
+                gamepad_rx_slot: 0,
+                port3_is_hub: false,
+                hub_port2_reset_done: false,
+                last_child_slot_dw0: 0,
+                last_child_slot_dw1: 0,
+                last_child_slot_dw2: 0,
+                last_hub_slot_dw0: 0,
+                last_hub_slot_dw1: 0,
+                last_hub_slot_dw2: 0,
                 configure_ep_count: 0,
                 last_configured_ctx_entries: 0,
                 disable_slot_count: 0,
@@ -1277,6 +1778,19 @@ mod tests {
                 set_protocol_count: 0,
                 evaluate_ctx_count: 0,
             }
+        }
+
+        fn with_gamepad_on_port3(mut self) -> Self {
+            // Port 3: Low Speed Hama / DragonRise 0079:0006 USB HID Gamepad.
+            self.port_sc[2] = PORTSC_CCS | PORTSC_PP | (2 << 10);
+            self
+        }
+
+        fn with_anker_hub_and_gamepad_on_port3(mut self) -> Self {
+            // Port 3: High Speed USB 2.0 Hub (Anker Aluminum 3-Port 3.0 Hub), Gamepad on Hub Port 2.
+            self.port_sc[2] = PORTSC_CCS | PORTSC_PP | (3 << 10);
+            self.port3_is_hub = true;
+            self
         }
 
         fn post_event(&mut self, trb: Trb) {
@@ -1319,17 +1833,34 @@ mod tests {
                         .read_phys(param + 2 * 64 + 8, &mut ptr_bytes);
                     self.ep0_ring_phys[usize::from(slot_id)] = u64::from_le_bytes(ptr_bytes) & !0xF;
                     self.ep0_dequeue[usize::from(slot_id)] = 0;
+                    if self.port3_is_hub && slot_id == 4 {
+                        let mut slot_ctx = [0u8; 12];
+                        self.backing.borrow().read_phys(param + 64, &mut slot_ctx);
+                        self.last_child_slot_dw0 =
+                            u32::from_le_bytes(slot_ctx[0..4].try_into().unwrap());
+                        self.last_child_slot_dw1 =
+                            u32::from_le_bytes(slot_ctx[4..8].try_into().unwrap());
+                        self.last_child_slot_dw2 =
+                            u32::from_le_bytes(slot_ctx[8..12].try_into().unwrap());
+                    }
                 }
                 TRB_TYPE_EVALUATE_CONTEXT => {
                     self.evaluate_ctx_count += 1;
                 }
                 TRB_TYPE_CONFIGURE_ENDPOINT => {
                     self.configure_ep_count += 1;
-                    // Read Slot Context DW0 (index 1 * 64) to verify ContextEntries == 5.
-                    let mut dw0 = [0u8; 4];
-                    self.backing.borrow().read_phys(param + 64, &mut dw0);
-                    self.last_configured_ctx_entries =
-                        ((u32::from_le_bytes(dw0) >> 27) & 0x1F) as u8;
+                    // Read Slot Context DW0..DW2 (index 1 * 64).
+                    let mut slot_ctx = [0u8; 12];
+                    self.backing.borrow().read_phys(param + 64, &mut slot_ctx);
+                    let dw0 = u32::from_le_bytes(slot_ctx[0..4].try_into().unwrap());
+                    self.last_configured_ctx_entries = ((dw0 >> 27) & 0x1F) as u8;
+                    if self.port3_is_hub && slot_id == 3 {
+                        self.last_hub_slot_dw0 = dw0;
+                        self.last_hub_slot_dw1 =
+                            u32::from_le_bytes(slot_ctx[4..8].try_into().unwrap());
+                        self.last_hub_slot_dw2 =
+                            u32::from_le_bytes(slot_ctx[8..12].try_into().unwrap());
+                    }
                 }
                 TRB_TYPE_DISABLE_SLOT => {
                     self.disable_slot_count += 1;
@@ -1350,20 +1881,25 @@ mod tests {
             let mut raw = [0u8; TRB_BYTES];
             let setup_phys = self.ep0_ring_phys[s] + (self.ep0_dequeue[s] * TRB_BYTES) as u64;
             self.backing.borrow().read_phys(setup_phys, &mut raw);
+            let bm_req_type = raw[0];
             let b_request = raw[1];
             let w_value = u16::from_le_bytes([raw[2], raw[3]]);
+            let w_index = u16::from_le_bytes([raw[4], raw[5]]);
             let w_length = u16::from_le_bytes([raw[6], raw[7]]);
-            self.ep0_dequeue[s] += 1;
+            self.ep0_dequeue[s] = (self.ep0_dequeue[s] + 1) % RING_USABLE_TRBS;
+
+            let gamepad_slot = if self.port3_is_hub { 4 } else { 3 };
 
             if w_length > 0 {
                 let data_trb_phys =
                     self.ep0_ring_phys[s] + (self.ep0_dequeue[s] * TRB_BYTES) as u64;
                 self.backing.borrow().read_phys(data_trb_phys, &mut raw);
                 let data_buf_phys = u64::from_le_bytes(raw[0..8].try_into().unwrap());
-                self.ep0_dequeue[s] += 1;
+                self.ep0_dequeue[s] = (self.ep0_dequeue[s] + 1) % RING_USABLE_TRBS;
 
                 if b_request == 0x06 && w_value == 0x0100 {
-                    let dev = [18u8, 1, 0x00, 0x02, 0, 0, 0, 64];
+                    let mps0 = if slot_id == gamepad_slot { 8 } else { 64 };
+                    let dev = [18u8, 1, 0x00, 0x02, 0, 0, 0, mps0];
                     self.backing
                         .borrow_mut()
                         .write_phys(data_buf_phys, &dev[..usize::from(w_length).min(dev.len())]);
@@ -1389,12 +1925,98 @@ mod tests {
                     self.backing
                         .borrow_mut()
                         .write_phys(data_buf_phys, &cam[..n]);
+                } else if b_request == 0x06
+                    && w_value == 0x0200
+                    && self.port3_is_hub
+                    && slot_id == 3
+                {
+                    // Anker Aluminum 3-Port USB 3.0 Hub (USB 2.0 High-Speed Hub, Class 0x09).
+                    let hub_cfg: [u8; 25] = [
+                        9, 0x02, 25, 0, 1, 1, 0, 0xE0, 50, 9, 0x04, 0, 0, 1, 0x09, 0x00, 0x00, 0,
+                        7, 0x05, 0x81, 0x03, 1, 0, 12,
+                    ];
+                    let n = usize::from(w_length).min(hub_cfg.len());
+                    self.backing
+                        .borrow_mut()
+                        .write_phys(data_buf_phys, &hub_cfg[..n]);
+                } else if bm_req_type == 0xA0
+                    && b_request == 0x06
+                    && w_value == 0x2900
+                    && self.port3_is_hub
+                    && slot_id == 3
+                {
+                    // USB 2.0 Hub Descriptor: 4 ports, TTT=1 (bits [6:5] = 0b01 -> 0x0020), PwrOn=10ms.
+                    let hub_desc: [u8; 9] = [9, 0x29, 4, 0x29, 0x00, 5, 100, 0x00, 0xFF];
+                    let n = usize::from(w_length).min(hub_desc.len());
+                    self.backing
+                        .borrow_mut()
+                        .write_phys(data_buf_phys, &hub_desc[..n]);
+                } else if bm_req_type == 0xA3
+                    && b_request == 0x00
+                    && self.port3_is_hub
+                    && slot_id == 3
+                {
+                    // Hub Port 2 has Low-Speed Hama Gamepad connected; other ports empty.
+                    let status: [u8; 4] = if w_index == 2 {
+                        if self.hub_port2_reset_done {
+                            // PORT_CONNECTION | PORT_ENABLE | PORT_POWER | PORT_LOW_SPEED + C_PORT_RESET
+                            let st = (HUB_PORT_STAT_CONNECTION
+                                | HUB_PORT_STAT_ENABLE
+                                | (1 << 8)
+                                | HUB_PORT_STAT_LOW_SPEED)
+                                .to_le_bytes();
+                            let ch = HUB_PORT_CHANGE_RESET.to_le_bytes();
+                            [st[0], st[1], ch[0], ch[1]]
+                        } else {
+                            let st = (HUB_PORT_STAT_CONNECTION | (1 << 8)).to_le_bytes();
+                            [st[0], st[1], 1, 0]
+                        }
+                    } else {
+                        [0, 1, 0, 0]
+                    };
+                    self.backing.borrow_mut().write_phys(data_buf_phys, &status);
+                } else if b_request == 0x06 && w_value == 0x0200 && slot_id == gamepad_slot {
+                    // Exact 41-byte Hama / DragonRise 0079:0006 Configuration Descriptor.
+                    let pad_cfg: [u8; 41] = [
+                        9, 0x02, 41, 0, 1, 1, 0, 0x80, 250, 9, 0x04, 0, 0, 2, 0x03, 0x00, 0x00, 0,
+                        9, 0x21, 0x10, 0x01, 33, 1, 0x22, 101, 0, 7, 0x05, 0x81, 0x03, 8, 0, 10, 7,
+                        0x05, 0x01, 0x03, 8, 0, 10,
+                    ];
+                    let n = usize::from(w_length).min(pad_cfg.len());
+                    self.backing
+                        .borrow_mut()
+                        .write_phys(data_buf_phys, &pad_cfg[..n]);
+                } else if b_request == 0x06 && w_value == 0x2200 && slot_id == gamepad_slot {
+                    // Exact 101-byte Hama / DragonRise 0079:0006 HID Report Descriptor.
+                    let rdesc: [u8; 101] = [
+                        0x05, 0x01, 0x09, 0x04, 0xa1, 0x01, 0xa1, 0x02, 0x75, 0x08, 0x95, 0x05,
+                        0x15, 0x00, 0x26, 0xff, 0x00, 0x35, 0x00, 0x46, 0xff, 0x00, 0x09, 0x30,
+                        0x09, 0x31, 0x09, 0x32, 0x09, 0x32, 0x09, 0x35, 0x81, 0x02, 0x75, 0x04,
+                        0x95, 0x01, 0x25, 0x07, 0x46, 0x3b, 0x01, 0x65, 0x14, 0x09, 0x39, 0x81,
+                        0x42, 0x65, 0x00, 0x75, 0x01, 0x95, 0x0c, 0x25, 0x01, 0x45, 0x01, 0x05,
+                        0x09, 0x19, 0x01, 0x29, 0x0c, 0x81, 0x02, 0x06, 0x00, 0xff, 0x75, 0x01,
+                        0x95, 0x08, 0x25, 0x01, 0x45, 0x01, 0x09, 0x01, 0x81, 0x02, 0xc0, 0xa1,
+                        0x02, 0x75, 0x08, 0x95, 0x07, 0x46, 0xff, 0x00, 0x26, 0xff, 0x00, 0x09,
+                        0x02, 0x91, 0x02, 0xc0, 0xc0,
+                    ];
+                    let n = usize::from(w_length).min(rdesc.len());
+                    self.backing
+                        .borrow_mut()
+                        .write_phys(data_buf_phys, &rdesc[..n]);
                 }
             } else if b_request == 0x0B {
                 self.set_protocol_count += 1;
+            } else if bm_req_type == 0x23
+                && b_request == 0x03
+                && w_value == HUB_FEAT_PORT_RESET
+                && w_index == 2
+                && self.port3_is_hub
+                && slot_id == 3
+            {
+                self.hub_port2_reset_done = true;
             }
 
-            self.ep0_dequeue[s] += 1;
+            self.ep0_dequeue[s] = (self.ep0_dequeue[s] + 1) % RING_USABLE_TRBS;
             let evt = Trb::new(
                 0,
                 u32::from(COMPLETION_SUCCESS) << 24,
@@ -1403,14 +2025,17 @@ mod tests {
             self.post_event(evt);
         }
 
-        fn capture_hid_doorbell(&mut self, dci: u32) {
+        fn capture_hid_doorbell(&mut self, slot_id: u8, dci: u32) {
             // Assert Port 2 camera was already disabled before any HID doorbell rings (deferred arming!).
             assert_eq!(
                 self.disable_slot_count, 1,
                 "HID endpoints must be armed strictly after root-port enumeration finishes"
             );
             self.hid_doorbell_count += 1;
-            let page = if dci == 5 {
+            let gamepad_slot = if self.port3_is_hub { 4 } else { 3 };
+            let page = if slot_id == gamepad_slot {
+                PAGE_HID_EP_BASE + 2
+            } else if dci == 5 {
                 PAGE_HID_EP_BASE
             } else {
                 PAGE_HID_EP_BASE + 1
@@ -1420,11 +2045,26 @@ mod tests {
                     .try_into()
                     .unwrap(),
             );
-            if dci == 3 {
+            if slot_id == gamepad_slot {
+                self.gamepad_report_phys = buf_phys;
+            } else if dci == 3 {
                 self.kbd_report_phys = buf_phys;
             } else if dci == 5 {
                 self.mouse_report_phys = buf_phys;
             }
+        }
+
+        fn inject_gamepad_report(&mut self, report: [u8; 8]) {
+            let gamepad_slot = if self.port3_is_hub { 4u32 } else { 3u32 };
+            let target_phys = self.gamepad_report_phys
+                + (self.gamepad_rx_slot * HID_GAMEPAD_MAX_REPORT_LEN) as u64;
+            self.gamepad_rx_slot = (self.gamepad_rx_slot + 1) % HID_PIPELINE_DEPTH;
+            self.backing.borrow_mut().write_phys(target_phys, &report);
+            self.post_event(Trb::new(
+                0,
+                u32::from(COMPLETION_SUCCESS) << 24,
+                (u32::from(TRB_TYPE_TRANSFER_EVENT) << 10) | (3 << 16) | (gamepad_slot << 24),
+            ));
         }
 
         fn inject_kbd_report(&mut self, report: [u8; 8]) {
@@ -1531,7 +2171,7 @@ mod tests {
                 if value == 1 {
                     self.process_ep0(slot_id);
                 } else {
-                    self.capture_hid_doorbell(value);
+                    self.capture_hid_doorbell(slot_id, value);
                 }
             }
             Ok(())
@@ -1621,5 +2261,109 @@ mod tests {
         assert!(driver.bus.mmio.leg_handoff_done);
         assert_eq!(driver.bus.mmio.evaluate_ctx_count, 1);
         assert_eq!(driver.bus.mmio.set_protocol_count, 2);
+    }
+
+    #[test]
+    fn xhci_driver_enumerates_hama_dragonrise_gamepad_and_decodes_pacman_controls() {
+        use badger_compositor::KeyCode;
+
+        let backing = RefCell::new(FakeDmaBacking::new());
+        let mut fake_mmio = FakeSurfaceXhciMmio::new(&backing).with_gamepad_on_port3();
+        let clock = FakeNanoClock::stepping(0, 1_000);
+
+        let mut driver = XhciHidDriver::probe_and_init(
+            &mut fake_mmio,
+            SharedFakeDma { backing: &backing },
+            &clock,
+            HidLayout::DeQwertz,
+            2160,
+            1440,
+        )
+        .expect("xHCI init with gamepad should succeed");
+
+        // Port 1 (Mouse + Keyboard) + Port 3 (Hama DragonRise Gamepad) = 3 active endpoints.
+        assert_eq!(driver.active_endpoints(), 3);
+        // SET_PROTOCOL(Boot) must ONLY be sent to Boot Keyboard & Mouse, never to the Gamepad.
+        assert_eq!(driver.bus.mmio.set_protocol_count, 2);
+
+        // Idle gamepad report emits nothing.
+        driver
+            .bus
+            .mmio
+            .inject_gamepad_report([0x7f, 0x7f, 0x87, 0x7f, 0x7f, 0x0f, 0x00, 0xc0]);
+        assert_eq!(driver.poll_event(), None);
+
+        // Standard D-Pad Up -> ArrowUp.
+        driver
+            .bus
+            .mmio
+            .inject_gamepad_report([0x7f, 0x00, 0x86, 0x7f, 0x7f, 0x0f, 0x00, 0xc0]);
+        assert_eq!(
+            driver.poll_event(),
+            Some(UsbHidEvent::Input(InputEvent::plain(KeyCode::ArrowUp)))
+        );
+
+        // B10 (Start) -> Enter.
+        driver
+            .bus
+            .mmio
+            .inject_gamepad_report([0x7f, 0x7f, 0x86, 0x7f, 0x7f, 0x0f, 0x20, 0xc0]);
+        assert_eq!(
+            driver.poll_event(),
+            Some(UsbHidEvent::Input(InputEvent::plain(KeyCode::Enter)))
+        );
+    }
+
+    #[test]
+    fn xhci_driver_enumerates_hama_gamepad_behind_anker_usb2_hub_with_split_tt() {
+        use badger_compositor::KeyCode;
+
+        let backing = RefCell::new(FakeDmaBacking::new());
+        let mut fake_mmio =
+            FakeSurfaceXhciMmio::new(&backing).with_anker_hub_and_gamepad_on_port3();
+        let clock = FakeNanoClock::stepping(0, 1_000);
+
+        let mut driver = XhciHidDriver::probe_and_init(
+            &mut fake_mmio,
+            SharedFakeDma { backing: &backing },
+            &clock,
+            HidLayout::DeQwertz,
+            2160,
+            1440,
+        )
+        .expect("xHCI init with Anker hub + gamepad should succeed");
+
+        assert_eq!(driver.active_endpoints(), 3);
+        // Verify Hub Slot Context (slot 3): Hub=1 (bit 26), RootPort=3, NumPorts=4, TTT=1.
+        assert_ne!(driver.bus.mmio.last_hub_slot_dw0 & (1 << 26), 0);
+        assert_eq!((driver.bus.mmio.last_hub_slot_dw1 >> 16) & 0xFF, 3);
+        assert_eq!((driver.bus.mmio.last_hub_slot_dw1 >> 24) & 0xFF, 4);
+        assert_eq!((driver.bus.mmio.last_hub_slot_dw2 >> 16) & 0x03, 1);
+
+        // Verify Child Gamepad Slot Context (slot 4): RouteString=2, Speed=Low(2), RootPort=3,
+        // Split TT ParentHubSlot=3, ParentPort=2.
+        assert_eq!(driver.bus.mmio.last_child_slot_dw0 & 0x000F_FFFF, 2);
+        assert_eq!((driver.bus.mmio.last_child_slot_dw0 >> 20) & 0xF, 2);
+        assert_eq!((driver.bus.mmio.last_child_slot_dw1 >> 16) & 0xFF, 3);
+        assert_eq!(driver.bus.mmio.last_child_slot_dw2 & 0xFF, 3);
+        assert_eq!((driver.bus.mmio.last_child_slot_dw2 >> 8) & 0xFF, 2);
+
+        // Inject real Hama ANALOG Hat-Switch Right + B10 Start reports behind the hub.
+        driver
+            .bus
+            .mmio
+            .inject_gamepad_report([0x80, 0x80, 0x86, 0x80, 0x80, 0x02, 0x00, 0x40]);
+        assert_eq!(
+            driver.poll_event(),
+            Some(UsbHidEvent::Input(InputEvent::plain(KeyCode::ArrowRight)))
+        );
+        driver
+            .bus
+            .mmio
+            .inject_gamepad_report([0x80, 0x80, 0x86, 0x80, 0x80, 0x0f, 0x20, 0x40]);
+        assert_eq!(
+            driver.poll_event(),
+            Some(UsbHidEvent::Input(InputEvent::plain(KeyCode::Enter)))
+        );
     }
 }

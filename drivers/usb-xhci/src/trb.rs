@@ -41,12 +41,17 @@ const TRB_IOC: u32 = 1 << 5;
 const TRB_IDT: u32 = 1 << 6;
 const TRB_DIR_IN: u32 = 1 << 16;
 
-// --- USB Descriptor Types & HID Boot Protocol Constants ---
+// --- USB Descriptor Types & HID Protocol Constants ---
 const USB_DESC_CONFIGURATION: u8 = 0x02;
 const USB_DESC_INTERFACE: u8 = 0x04;
 const USB_DESC_ENDPOINT: u8 = 0x05;
+const USB_DESC_HID: u8 = 0x21;
+const USB_DESC_HID_REPORT: u8 = 0x22;
 const USB_CLASS_HID: u8 = 0x03;
+const USB_CLASS_HUB: u8 = 0x09;
+const USB_SUBCLASS_NONE: u8 = 0x00;
 const USB_SUBCLASS_BOOT: u8 = 0x01;
+const USB_PROTO_NONE: u8 = 0x00;
 const USB_PROTO_KEYBOARD: u8 = 0x01;
 const USB_PROTO_MOUSE: u8 = 0x02;
 const USB_EP_ATTR_INTERRUPT: u8 = 0x03;
@@ -338,6 +343,36 @@ impl UsbSetupPacket {
         Self::new(0x21, 0x0A, 0, interface as u16, 0)
     }
 
+    /// Standard/HID `GET_DESCRIPTOR(HID Report = 0x22)` for `interface` reading `len` bytes.
+    #[must_use]
+    pub const fn get_hid_report_descriptor(interface: u8, len: u16) -> Self {
+        Self::new(0x81, 0x06, 0x2200, interface as u16, len)
+    }
+
+    /// USB 2.0 Hub class `GET_DESCRIPTOR(Hub = 0x29)` reading `len` bytes (`9` for header).
+    #[must_use]
+    pub const fn get_hub_descriptor(len: u16) -> Self {
+        Self::new(0xA0, 0x06, 0x2900, 0, len)
+    }
+
+    /// USB 2.0 Hub class `SET_FEATURE(feature)` targeting 1-based downstream `port`.
+    #[must_use]
+    pub const fn set_hub_port_feature(port: u8, feature: u16) -> Self {
+        Self::new(0x23, 0x03, feature, port as u16, 0)
+    }
+
+    /// USB 2.0 Hub class `CLEAR_FEATURE(feature)` targeting 1-based downstream `port`.
+    #[must_use]
+    pub const fn clear_hub_port_feature(port: u8, feature: u16) -> Self {
+        Self::new(0x23, 0x01, feature, port as u16, 0)
+    }
+
+    /// USB 2.0 Hub class `GET_PORT_STATUS` reading 4 bytes (`wPortStatus`, `wPortChange`).
+    #[must_use]
+    pub const fn get_hub_port_status(port: u8) -> Self {
+        Self::new(0xA3, 0x00, 0, port as u16, 4)
+    }
+
     /// Little-endian 64-bit representation embedded directly in `SetupStage.param`.
     #[must_use]
     pub const fn as_u64_le(self) -> u64 {
@@ -345,14 +380,15 @@ impl UsbSetupPacket {
     }
 }
 
-/// Supported USB HID 1.11 Boot Protocol device kinds.
+/// Supported USB HID 1.11 device kinds (Boot Keyboard/Mouse + Non-Boot HID Gamepad).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HidDeviceKind {
     Keyboard,
     Mouse,
+    Gamepad,
 }
 
-/// Immutable parsed USB HID Boot Protocol interface + Interrupt-IN endpoint descriptor.
+/// Immutable parsed USB HID interface + Interrupt-IN endpoint descriptor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HidBootInterface {
     kind: HidDeviceKind,
@@ -360,6 +396,7 @@ pub struct HidBootInterface {
     endpoint_num: u8,
     max_packet_size: u16,
     interval: u8,
+    report_desc_len: u16,
 }
 
 impl HidBootInterface {
@@ -378,10 +415,18 @@ impl HidBootInterface {
             endpoint_num,
             max_packet_size,
             interval,
+            report_desc_len: 0,
         }
     }
 
-    /// Boot keyboard vs. boot mouse classification.
+    /// Returns a copy carrying the HID Report Descriptor byte length (`wDescriptorLength`).
+    #[must_use]
+    pub const fn with_report_desc_len(mut self, report_desc_len: u16) -> Self {
+        self.report_desc_len = report_desc_len;
+        self
+    }
+
+    /// Boot keyboard, boot mouse, or non-boot HID gamepad classification.
     #[must_use]
     pub const fn kind(self) -> HidDeviceKind {
         self.kind
@@ -415,6 +460,12 @@ impl HidBootInterface {
     #[must_use]
     pub const fn interval(self) -> u8 {
         self.interval
+    }
+
+    /// HID Report Descriptor byte length (`wDescriptorLength`, or `0` if absent).
+    #[must_use]
+    pub const fn report_desc_len(self) -> u16 {
+        self.report_desc_len
     }
 }
 
@@ -451,15 +502,16 @@ impl ParsedHidConfig {
 }
 
 /// Parses a raw USB Configuration Descriptor blob, extracting `bConfigurationValue` and every
-/// default-setting (`bAlternateSetting == 0`) HID Boot Protocol Keyboard (`03/01/01`) or Mouse
-/// (`03/01/02`) interface with its Interrupt-IN endpoint.
+/// default-setting (`bAlternateSetting == 0`) HID Boot Protocol Keyboard (`03/01/01`), Mouse
+/// (`03/01/02`), or Non-Boot HID Gamepad candidate (`03/00/00`) interface with its Interrupt-IN
+/// endpoint and HID Report Descriptor length.
 #[must_use]
 pub fn parse_hid_boot_interfaces(buf: &[u8]) -> ParsedHidConfig {
     let mut config_value = 0u8;
     let mut interfaces = [None; MAX_CONFIG_HID_INTERFACES];
     let mut count = 0usize;
 
-    let mut active_hid: Option<(HidDeviceKind, u8)> = None;
+    let mut active_hid: Option<(HidDeviceKind, u8, u16)> = None;
     let mut offset = 0usize;
 
     while offset + 2 <= buf.len() {
@@ -479,21 +531,33 @@ pub fn parse_hid_boot_interfaces(buf: &[u8]) -> ParsedHidConfig {
                 let class = slice[5];
                 let subclass = slice[6];
                 let proto = slice[7];
-                active_hid = if alt_setting == 0
-                    && class == USB_CLASS_HID
-                    && subclass == USB_SUBCLASS_BOOT
-                {
-                    match proto {
-                        USB_PROTO_KEYBOARD => Some((HidDeviceKind::Keyboard, if_num)),
-                        USB_PROTO_MOUSE => Some((HidDeviceKind::Mouse, if_num)),
+                active_hid = if alt_setting == 0 && class == USB_CLASS_HID {
+                    match (subclass, proto) {
+                        (USB_SUBCLASS_BOOT, USB_PROTO_KEYBOARD) => {
+                            Some((HidDeviceKind::Keyboard, if_num, 0))
+                        }
+                        (USB_SUBCLASS_BOOT, USB_PROTO_MOUSE) => {
+                            Some((HidDeviceKind::Mouse, if_num, 0))
+                        }
+                        (USB_SUBCLASS_NONE, USB_PROTO_NONE) => {
+                            Some((HidDeviceKind::Gamepad, if_num, 0))
+                        }
                         _ => None,
                     }
                 } else {
                     None
                 };
             }
+            USB_DESC_HID if len >= 9 => {
+                if let Some((kind, if_num, _)) = active_hid {
+                    if slice[6] == USB_DESC_HID_REPORT {
+                        let report_len = u16::from_le_bytes([slice[7], slice[8]]);
+                        active_hid = Some((kind, if_num, report_len));
+                    }
+                }
+            }
             USB_DESC_ENDPOINT if len >= 7 => {
-                if let Some((kind, if_num)) = active_hid {
+                if let Some((kind, if_num, report_desc_len)) = active_hid {
                     let ep_addr = slice[2];
                     let attrs = slice[3];
                     let mps = u16::from_le_bytes([slice[4], slice[5]]) & 0x07FF;
@@ -502,8 +566,10 @@ pub fn parse_hid_boot_interfaces(buf: &[u8]) -> ParsedHidConfig {
                         (ep_addr & USB_EP_DIR_IN) != 0 && (attrs & 0x03) == USB_EP_ATTR_INTERRUPT;
                     let ep_num = ep_addr & 0x0F;
                     if is_intr_in && ep_num > 0 && mps > 0 && count < MAX_CONFIG_HID_INTERFACES {
-                        interfaces[count] =
-                            Some(HidBootInterface::new(kind, if_num, ep_num, mps, interval));
+                        interfaces[count] = Some(
+                            HidBootInterface::new(kind, if_num, ep_num, mps, interval)
+                                .with_report_desc_len(report_desc_len),
+                        );
                         count += 1;
                         active_hid = None;
                     }
@@ -519,6 +585,164 @@ pub fn parse_hid_boot_interfaces(buf: &[u8]) -> ParsedHidConfig {
         interfaces,
         count,
     }
+}
+
+/// Immutable USB topology route for xHCI Slot Context (`Root Hub Port`, `Route String`,
+/// and High-Speed Split Transaction Translator `Parent Hub Slot` / `Parent Port`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceRoute {
+    root_port: u8,
+    route_string: u32,
+    parent_hub_slot: u8,
+    parent_port: u8,
+}
+
+impl DeviceRoute {
+    /// Route for a device attached directly to a root-hub port.
+    #[must_use]
+    pub const fn root(root_port: u8) -> Self {
+        Self {
+            root_port,
+            route_string: 0,
+            parent_hub_slot: 0,
+            parent_port: 0,
+        }
+    }
+
+    /// Route for a device attached to 1-based `hub_port` of a root-connected USB 2.0 hub.
+    ///
+    /// When `needs_tt` is `true` (Low/Full-Speed device behind a High-Speed hub), populates the
+    /// xHCI Split Transaction Translator `parent_hub_slot` and `parent_port` fields.
+    #[must_use]
+    pub const fn behind_hub(root_port: u8, hub_slot_id: u8, hub_port: u8, needs_tt: bool) -> Self {
+        Self {
+            root_port,
+            route_string: (hub_port & 0x0F) as u32,
+            parent_hub_slot: if needs_tt { hub_slot_id } else { 0 },
+            parent_port: if needs_tt { hub_port } else { 0 },
+        }
+    }
+
+    /// 1-based Root Hub Port Number (`SlotContext.DW1[23:16]`).
+    #[must_use]
+    pub const fn root_port(self) -> u8 {
+        self.root_port
+    }
+
+    /// 20-bit xHCI Route String (`SlotContext.DW0[19:0]`).
+    #[must_use]
+    pub const fn route_string(self) -> u32 {
+        self.route_string
+    }
+
+    /// Parent High-Speed Hub Slot ID (`SlotContext.DW2[7:0]`, `0` if no TT needed).
+    #[must_use]
+    pub const fn parent_hub_slot(self) -> u8 {
+        self.parent_hub_slot
+    }
+
+    /// 1-based Parent Hub Port Number (`SlotContext.DW2[15:8]`, `0` if no TT needed).
+    #[must_use]
+    pub const fn parent_port(self) -> u8 {
+        self.parent_port
+    }
+}
+
+/// Immutable parsed USB 2.0 Hub interface + Interrupt-IN Status Change endpoint descriptor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HubInterface {
+    config_value: u8,
+    endpoint_num: u8,
+    max_packet_size: u16,
+    interval: u8,
+}
+
+impl HubInterface {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(
+        config_value: u8,
+        endpoint_num: u8,
+        max_packet_size: u16,
+        interval: u8,
+    ) -> Self {
+        Self {
+            config_value,
+            endpoint_num,
+            max_packet_size,
+            interval,
+        }
+    }
+
+    /// `bConfigurationValue` to activate via `SET_CONFIGURATION`.
+    #[must_use]
+    pub const fn config_value(self) -> u8 {
+        self.config_value
+    }
+
+    /// xHCI Device Context Index (`DCI = 2 * endpoint_num + 1`) for the Status Change endpoint.
+    #[must_use]
+    pub const fn dci(self) -> u8 {
+        self.endpoint_num.saturating_mul(2).saturating_add(1)
+    }
+
+    /// Status Change endpoint `wMaxPacketSize`.
+    #[must_use]
+    pub const fn max_packet_size(self) -> u16 {
+        self.max_packet_size
+    }
+
+    /// Raw USB `bInterval` field.
+    #[must_use]
+    pub const fn interval(self) -> u8 {
+        self.interval
+    }
+}
+
+/// Parses a raw USB Configuration Descriptor blob for a default-setting (`bAlternateSetting == 0`)
+/// USB Hub (`bInterfaceClass == 0x09`) interface and its Interrupt-IN Status Change endpoint.
+#[must_use]
+pub fn parse_hub_interface(buf: &[u8]) -> Option<HubInterface> {
+    let mut config_value = 0u8;
+    let mut in_hub_iface = false;
+    let mut offset = 0usize;
+
+    while offset + 2 <= buf.len() {
+        let len = buf[offset] as usize;
+        let desc_type = buf[offset + 1];
+        if len < 2 || offset + len > buf.len() {
+            break;
+        }
+        let slice = &buf[offset..offset + len];
+        match desc_type {
+            USB_DESC_CONFIGURATION if len >= 9 && config_value == 0 => {
+                config_value = slice[5];
+            }
+            USB_DESC_INTERFACE if len >= 9 => {
+                let alt_setting = slice[3];
+                let class = slice[5];
+                let subclass = slice[6];
+                in_hub_iface =
+                    alt_setting == 0 && class == USB_CLASS_HUB && subclass == USB_SUBCLASS_NONE;
+            }
+            USB_DESC_ENDPOINT if len >= 7 && in_hub_iface => {
+                let ep_addr = slice[2];
+                let attrs = slice[3];
+                let mps = u16::from_le_bytes([slice[4], slice[5]]) & 0x07FF;
+                let interval = slice[6];
+                let is_intr_in =
+                    (ep_addr & USB_EP_DIR_IN) != 0 && (attrs & 0x03) == USB_EP_ATTR_INTERRUPT;
+                let ep_num = ep_addr & 0x0F;
+                if is_intr_in && ep_num > 0 && mps > 0 && config_value != 0 {
+                    return Some(HubInterface::new(config_value, ep_num, mps, interval));
+                }
+            }
+            _ => {}
+        }
+        offset += len;
+    }
+
+    None
 }
 
 /// Zero-stack xHCI Input Context writer operating directly on a dedicated 4 KiB DMA page
@@ -570,10 +794,49 @@ impl InputContext {
         speed: UsbSpeed,
         context_entries: u8,
     ) -> Result<(), BusFault> {
-        let dw0 = (u32::from(speed.raw_id()) << 20) | (u32::from(context_entries) << 27);
-        let dw1 = u32::from(root_port) << 16;
+        self.write_slot_context_for_route(dma, DeviceRoute::root(root_port), speed, context_entries)
+    }
+
+    /// Populates Slot Context (index 1) for a root- or hub-attached device [`DeviceRoute`].
+    pub fn write_slot_context_for_route<P: XhciDmaPool>(
+        &self,
+        dma: &mut P,
+        route: DeviceRoute,
+        speed: UsbSpeed,
+        context_entries: u8,
+    ) -> Result<(), BusFault> {
+        let dw0 = (route.route_string() & 0x000F_FFFF)
+            | (u32::from(speed.raw_id()) << 20)
+            | (u32::from(context_entries) << 27);
+        let dw1 = u32::from(route.root_port()) << 16;
+        let dw2 = u32::from(route.parent_hub_slot()) | (u32::from(route.parent_port()) << 8);
         self.write_dw(dma, 1, 0, dw0)?;
-        self.write_dw(dma, 1, 1, dw1)
+        self.write_dw(dma, 1, 1, dw1)?;
+        self.write_dw(dma, 1, 2, dw2)
+    }
+
+    /// Populates Slot Context (index 1) for an active root-attached USB 2.0 Hub (`Hub = 1`,
+    /// `Number of Ports`, and High-Speed `TTT`).
+    pub fn write_hub_slot_context<P: XhciDmaPool>(
+        &self,
+        dma: &mut P,
+        root_port: u8,
+        speed: UsbSpeed,
+        context_entries: u8,
+        num_ports: u8,
+        ttt: u8,
+    ) -> Result<(), BusFault> {
+        let dw0 =
+            (u32::from(speed.raw_id()) << 20) | (1u32 << 26) | (u32::from(context_entries) << 27);
+        let dw1 = (u32::from(root_port) << 16) | (u32::from(num_ports) << 24);
+        let dw2 = if speed == UsbSpeed::High {
+            u32::from(ttt & 0x03) << 16
+        } else {
+            0
+        };
+        self.write_dw(dma, 1, 0, dw0)?;
+        self.write_dw(dma, 1, 1, dw1)?;
+        self.write_dw(dma, 1, 2, dw2)
     }
 
     /// Populates Control EP0 Context (index 2, DCI = 1).
@@ -707,6 +970,35 @@ mod tests {
         assert_eq!(mouse.interface_number(), 1);
         assert_eq!(mouse.endpoint_num(), 2);
         assert_eq!(mouse.dci(), 5);
+    }
+
+    #[test]
+    fn config_descriptor_parser_discovers_non_boot_hid_gamepad_and_report_len() {
+        // Exact 41-byte Configuration Descriptor from Hama / DragonRise 0079:0006 gamepad.
+        let desc: [u8; 41] = [
+            // Configuration: wTotalLength=41, bNumInterfaces=1, bConfigurationValue=1
+            9, 0x02, 41, 0, 1, 1, 0, 0x80, 250,
+            // Interface 0, alt 0: Non-Boot HID (03/00/00), 2 endpoints (IN + OUT)
+            9, 0x04, 0, 0, 2, 0x03, 0x00, 0x00, 0,
+            // HID descriptor: bcdHID=1.10, Report Descriptor (0x22), wDescriptorLength=101
+            9, 0x21, 0x10, 0x01, 33, 1, 0x22, 101, 0,
+            // Endpoint 0x81: Interrupt IN, MPS=8, bInterval=10
+            7, 0x05, 0x81, 0x03, 8, 0, 10, // Endpoint 0x01: Interrupt OUT (ignored)
+            7, 0x05, 0x01, 0x03, 8, 0, 10,
+        ];
+
+        let parsed = parse_hid_boot_interfaces(&desc);
+        assert_eq!(parsed.config_value(), 1);
+        assert_eq!(parsed.count(), 1);
+
+        let pad = parsed.get(0).unwrap();
+        assert_eq!(pad.kind(), HidDeviceKind::Gamepad);
+        assert_eq!(pad.interface_number(), 0);
+        assert_eq!(pad.endpoint_num(), 1);
+        assert_eq!(pad.dci(), 3);
+        assert_eq!(pad.max_packet_size(), 8);
+        assert_eq!(pad.interval(), 10);
+        assert_eq!(pad.report_desc_len(), 101);
     }
 
     #[test]

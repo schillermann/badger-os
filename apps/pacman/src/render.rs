@@ -6,6 +6,7 @@
 use badger_compositor::{Color, GlyphMap, MediaSurfaceSource, UppercaseAsciiGlyphs};
 
 use crate::engine::{GamePhase, PacmanSession};
+use crate::gamepad_sketch::{GamepadSketch, GAMEPAD_SURFACE_ID};
 use crate::ghost::{Ghost, GhostMode};
 use crate::maze::{
     Direction, MazeLayout, Tile, FRUIT_TILE, MAZE_COLS, MAZE_ROWS, SURFACE_HEIGHT, SURFACE_WIDTH,
@@ -162,6 +163,9 @@ impl FrightPalette {
 
 impl MediaSurfaceSource for PacmanSession {
     fn sample(&self, surface_id: u32, x: u32, y: u32) -> Color {
+        if surface_id == GAMEPAD_SURFACE_ID {
+            return GamepadSketch::new(self.language()).sample(x, y);
+        }
         if surface_id != PACMAN_SURFACE_ID
             || x >= u32::from(SURFACE_WIDTH)
             || y >= u32::from(SURFACE_HEIGHT)

@@ -1361,6 +1361,23 @@ impl<'a> MediaSurfaceBlit<'a> {
     }
 }
 
+fn blit_media_chunk<F: Framebuffer>(
+    region: &mut ClippedFramebuffer<&mut F>,
+    x: u32,
+    y: u32,
+    pixels: &[u32],
+) {
+    if pixels.iter().all(|&px| (px >> 24) != 0) {
+        region.blit_row(x, y, pixels);
+        return;
+    }
+    for (i, &px) in pixels.iter().enumerate() {
+        if (px >> 24) != 0 {
+            region.put_pixel(x + i as u32, y, Color::from_argb_u32(px));
+        }
+    }
+}
+
 impl Drawable for MediaSurfaceBlit<'_> {
     fn draw<F: Framebuffer>(&self, fb: &mut F) {
         const CHUNK: usize = 256;
@@ -1389,7 +1406,7 @@ impl Drawable for MediaSurfaceBlit<'_> {
                             .sample(self.surface_id, offset + i as u32, sy)
                             .raw();
                     }
-                    region.blit_row(r.x() + offset, py, &chunk[..len]);
+                    blit_media_chunk(&mut region, r.x() + offset, py, &chunk[..len]);
                     offset += len as u32;
                 }
             }
@@ -1414,7 +1431,7 @@ impl Drawable for MediaSurfaceBlit<'_> {
                         let sx = ((offset + i as u32) * sw) / dst_w;
                         *slot = src_row[sx as usize];
                     }
-                    region.blit_row(r.x() + offset, py, &chunk[..len]);
+                    blit_media_chunk(&mut region, r.x() + offset, py, &chunk[..len]);
                     offset += len as u32;
                 }
             }
@@ -1436,7 +1453,7 @@ impl Drawable for MediaSurfaceBlit<'_> {
                     }
                     *slot = cached;
                 }
-                region.blit_row(r.x() + offset, py, &chunk[..len]);
+                blit_media_chunk(&mut region, r.x() + offset, py, &chunk[..len]);
                 offset += len as u32;
             }
         }
