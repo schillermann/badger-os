@@ -119,6 +119,8 @@ pub const SD_OFF_BDLPU: usize = 0x1C;
 
 /// `GCTL` bit 0: Controller Reset (`1` = operational, `0` = held in reset).
 pub const GCTL_CRST: u32 = 1 << 0;
+/// `GCTL` bit 8: Accept Unsolicited Response Enable (`UNSOL`, always set by Linux).
+pub const GCTL_UNSOL: u32 = 1 << 8;
 /// `CORBRP` bit 15: CORB Read Pointer Reset.
 pub const CORBRP_RST: u32 = 1 << 15;
 /// `CORBCTL` bit 1: CORB DMA Engine Run.
@@ -156,6 +158,8 @@ pub const VERB_GET_PARAMETER: u32 = 0xF00;
 pub const VERB_GET_CONNECT_SEL: u32 = 0xF01;
 pub const VERB_GET_CONN_LIST_ENTRY: u32 = 0xF02;
 pub const VERB_GET_POWER_STATE: u32 = 0xF05;
+pub const VERB_GET_STREAM_CHANNEL: u32 = 0xF06;
+pub const VERB_GET_PIN_WIDGET_CTRL: u32 = 0xF07;
 pub const VERB_GET_PIN_SENSE: u32 = 0xF09;
 pub const VERB_GET_CONFIG_DEFAULT: u32 = 0xF1C;
 
@@ -165,6 +169,7 @@ pub const VERB_SET_CONNECT_SEL: u32 = 0x701;
 pub const VERB_SET_POWER_STATE: u32 = 0x705;
 pub const VERB_SET_STREAM_CHANNEL: u32 = 0x706;
 pub const VERB_SET_PIN_WIDGET_CTRL: u32 = 0x707;
+pub const VERB_SET_UNSOLICITED_ENABLE: u32 = 0x708;
 pub const VERB_SET_EAPD_BTL: u32 = 0x70C;
 
 // Standard HDA Codec Verb IDs (4-bit verbs, shifted by 16).
@@ -172,6 +177,8 @@ pub const VERB4_SET_CONVERTER_FORMAT: u32 = 0x2;
 pub const VERB4_SET_AMP_GAIN_MUTE: u32 = 0x3;
 pub const VERB4_SET_PROC_COEF: u32 = 0x4;
 pub const VERB4_SET_COEF_INDEX: u32 = 0x5;
+pub const VERB4_GET_CONVERTER_FORMAT: u32 = 0xA;
+pub const VERB4_GET_AMP_GAIN_MUTE: u32 = 0xB;
 pub const VERB4_GET_PROC_COEF: u32 = 0xC;
 
 /// Realtek ALC269/ALC288/ALC298 Vendor-Defined Processing/COEF widget NID (`0x20`).

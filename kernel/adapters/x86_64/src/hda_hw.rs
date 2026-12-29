@@ -34,14 +34,14 @@ const LPIB_SAMPLE_WAIT_NS: u64 = 5_000_000;
 /// Zero-heap fixed diagnostic string recording live HDA hardware probe facts.
 #[derive(Clone, Copy)]
 struct AudioDiagLine {
-    bytes: [u8; 160],
+    bytes: [u8; 200],
     len: usize,
 }
 
 impl AudioDiagLine {
     const fn empty() -> Self {
         Self {
-            bytes: [0; 160],
+            bytes: [0; 200],
             len: 0,
         }
     }
@@ -179,7 +179,9 @@ impl HdaDmaPool for HardwareHdaDmaPool {
 
     fn read_bytes(&self, page: usize, offset: usize, dst: &mut [u8]) -> Result<(), BusFault> {
         let ptr = self.page_ptr(page, offset, dst.len())? as *const u8;
-        fence(Ordering::SeqCst);
+        // Invalidate CPU cache lines before reading DMA-written memory (e.g. RIRB responses for
+        // runtime `GET_PIN_SENSE` polling) so non-snooped HDA writes are always observed fresh.
+        flush_dma_cache_lines(ptr, dst.len());
         for (idx, slot) in dst.iter_mut().enumerate() {
             // SAFETY: `page_ptr` verified bounds inside our exclusively reserved HHDM DMA pool;
             // `read_volatile` prevents Rust aliasing UB against concurrent HDA DMA writes.
@@ -397,15 +399,22 @@ impl<'a> IntelHdaProbe<'a> {
                                     s.lpib(),
                                 )
                             });
+                        let route = if driver.headphones_active() {
+                            "hp"
+                        } else {
+                            "spk"
+                        };
+                        let sense = driver.last_pin_sense();
                         let _ = write!(
                             diag,
-                            "Audio: HDA {:02x}:{:02x}.{} OK vid={:08x} p={} dac={:02x}\n  sd={:x} fmt={:04x} ctl={:02x}/{:02x} sts={:02x} lpib={:x}->{:x} cg={:04x}",
+                            "Audio: HDA {:02x}:{:02x}.{} OK vid={:08x} p={} out={} sense={:08x}\n  sd={:x} fmt={:04x} ctl={:02x}/{:02x} sts={:02x} lpib={:x}->{:x} cg={:04x}",
                             bdf.bus(),
                             bdf.device(),
                             bdf.function(),
                             out.vendor_id(),
                             out.pin_count(),
-                            out.dac_nid(),
+                            route,
+                            sense,
                             sd,
                             fmt,
                             ctl_lo,

@@ -16,7 +16,7 @@ pub mod codec;
 pub mod driver;
 pub mod regs;
 
-pub use codec::{CodecVerbBus, ConfiguredOutput, HdaCodec};
+pub use codec::{CodecVerbBus, ConfiguredOutput, HdaCodec, JackPins};
 pub use driver::{
     FakeHdaDmaPool, HdaDmaPool, HdaFault, HdaStreamSnapshot, IntelHdaDriver, PlaybackGain,
     HDA_DMA_PAGES, PCM_FRAME_BYTES, PCM_RING_BYTES,
@@ -304,17 +304,28 @@ mod tests {
         pin14_eapd: u8,
         pin14_out_unmuted: bool,
         pin17_ctrl: u8,
+        pin17_eapd: u8,
         pin21_sel: u8,
         pin21_ctrl: u8,
         pin21_eapd: u8,
         pin21_out_unmuted: bool,
         pin21_plugged: bool,
         coef_index: u16,
-        coef10: u16,
+        coefs: [u16; 128],
+        afg_power: u8,
+        afg_d3_entries: u8,
     }
 
     impl CorbRirbFakeHda {
         const fn new(profile: CorbCodecProfile) -> Self {
+            let mut coefs = [0u16; 128];
+            // Exact Realtek ALC286/ALC288 (`rt286_index_def`) cold-reset COEF defaults:
+            coefs[0x10] = 0x1A22;
+            coefs[0x19] = 0x0A17;
+            coefs[0x4F] = 0x50E9;
+            coefs[0x50] = 0x2000;
+            coefs[0x67] = 0x1111;
+            coefs[0x68] = 0x1016;
             Self {
                 profile,
                 gcap: (4u16 << 12) | (4u16 << 8) | 1,
@@ -347,14 +358,17 @@ mod tests {
                 pin14_eapd: 0,
                 pin14_out_unmuted: false,
                 pin17_ctrl: 0,
+                pin17_eapd: 0,
                 pin21_sel: 0,
                 pin21_ctrl: 0,
                 pin21_eapd: 0,
                 pin21_out_unmuted: false,
                 pin21_plugged: false,
                 coef_index: 0,
-                // Bit 9 set on cold reset (Realtek ALC288 EAPD gate) alongside unrelated bit 5.
-                coef10: 0x0220,
+                coefs,
+                // Firmware hands off the AFG in `D0` (set = actual = 0).
+                afg_power: 0,
+                afg_d3_entries: 0,
             }
         }
 
@@ -390,15 +404,16 @@ mod tests {
                 return 0;
             }
             if nid == REALTEK_COEF_NID && verb4_id == VERB4_GET_PROC_COEF {
-                return if self.coef_index == 0x0010 {
-                    u32::from(self.coef10)
-                } else {
-                    0
-                };
+                return u32::from(
+                    self.coefs
+                        .get(usize::from(self.coef_index))
+                        .copied()
+                        .unwrap_or(0),
+                );
             }
             if nid == REALTEK_COEF_NID && verb4_id == VERB4_SET_PROC_COEF {
-                if self.coef_index == 0x0010 {
-                    self.coef10 = payload16;
+                if let Some(slot) = self.coefs.get_mut(usize::from(self.coef_index)) {
+                    *slot = payload16;
                 }
                 return 0;
             }
@@ -426,6 +441,17 @@ mod tests {
                     _ => {}
                 }
                 return 0;
+            }
+            if nid == 0x01 && verb12_id == VERB_SET_POWER_STATE {
+                if payload8 == 0x03 && self.afg_power != 0x03 {
+                    self.afg_d3_entries += 1;
+                }
+                self.afg_power = payload8 & 0x0F;
+                return 0;
+            }
+            if nid == 0x01 && verb12_id == VERB_GET_POWER_STATE {
+                let p = u32::from(self.afg_power);
+                return (p << 4) | p;
             }
             if verb12_id == VERB_SET_STREAM_CHANNEL {
                 match nid {
@@ -455,6 +481,7 @@ mod tests {
             if verb12_id == VERB_SET_EAPD_BTL {
                 match nid {
                     0x14 => self.pin14_eapd = payload8,
+                    0x17 => self.pin17_eapd = payload8,
                     0x21 => self.pin21_eapd = payload8,
                     _ => {}
                 }
@@ -657,18 +684,100 @@ mod tests {
         assert_eq!(c.pin14_ctrl, 0x40);
         assert_eq!(c.pin14_eapd, 0x02);
         assert!(c.pin14_out_unmuted);
-        // Headphone Pin 0x21 -> Mixer 0x0c (sel=0), OUT | HP (0xC0), no EAPD.
+        // Headphone Pin 0x21 -> Mixer 0x0c (sel=0, Linux replay), OUT | HP (0xC0), Amp-Out unmuted.
         assert_eq!(c.pin21_sel, 0);
         assert_eq!(c.pin21_ctrl, 0xC0);
         assert_eq!(c.pin21_eapd, 0x00);
         assert!(c.pin21_out_unmuted);
-        // Unused [N/A] Pin 0x17 must remain untouched.
+        assert!(!hda.headphones_active());
+        assert_eq!(hda.last_pin_sense(), 0);
+        // Unused [N/A] Pin 0x17 keeps Pin-ctls=0x00 while enabling EAPD=0x02 (matching Linux trace).
         assert_eq!(c.pin17_ctrl, 0x00);
-        // Realtek ALC288 `COEF 0x10` bit 9 cleared while preserving unrelated bits.
-        assert_eq!(c.coef10, 0x0020);
+        assert_eq!(c.pin17_eapd, 0x02);
+        // Linux modifies ONLY `COEF 0x10` bit 9 on Realtek ALC288; all other COEFs stay untouched.
+        assert_eq!(c.coefs[0x10], 0x1822);
+        // `COEF 0x67` is never written (bit 0 is read-only jack status on real hardware).
+        assert_eq!(c.coefs[0x67], 0x1111);
+        assert_eq!(c.coefs[0x4F], 0x50E9);
+        // Boot runs exactly one Linux-style AFG `D3 -> D0` power cycle and ends in `D0`, reporting
+        // the firmware hand-off power state (`D0`) read before the cycle.
+        assert_eq!(c.afg_d3_entries, 1);
+        assert_eq!(c.afg_power, 0x00);
+        assert_eq!(hda.afg_boot_power(), 0x00);
         assert_eq!(c.sd_fmt, HDA_FMT_48KHZ_16BIT_STEREO);
         assert_eq!(c.sd_ctl_hi, OUTPUT_STREAM_TAG << SD_CTL_HI_STRM_SHIFT);
         assert_ne!(u32::from(c.sd_ctl_lo) & SD_CTL_RUN, 0);
+    }
+
+    #[test]
+    fn surface_pro3_alc288_boot_with_headphones_and_live_hotplug_switching() {
+        let mut fake = CorbRirbFakeHda::new(CorbCodecProfile::SurfacePro3Alc288);
+        fake.pin21_plugged = true;
+        let ctrl = RefCell::new(fake);
+        let dma = RefCell::new(FakeHdaDmaPool::new(0x0024_0000));
+        let clock = FakeNanoClock::stepping(0, 100_000);
+        let mut hda = IntelHdaDriver::probe_and_init(
+            CorbRirbMmio {
+                ctrl: &ctrl,
+                dma: &dma,
+            },
+            SharedDma(&dma),
+            &clock,
+        )
+        .expect("ALC288 headphone boot init");
+
+        // Booting with headphones plugged in immediately selects Pin 0x21 and mutes Pin 0x14
+        // while keeping both Pin-ctls active (`0xC0` / `0x40`).
+        assert!(hda.headphones_active());
+        assert_eq!(hda.last_pin_sense(), PIN_SENSE_PRESENCE);
+        {
+            let c = ctrl.borrow();
+            assert!(c.pin21_out_unmuted);
+            assert!(!c.pin14_out_unmuted);
+            assert_eq!(c.pin21_ctrl, 0xC0);
+            assert_eq!(c.pin14_ctrl, 0x40);
+        }
+
+        // Live unplug during playback: advance `SDnLPIB` in 2048-frame steps (~250 ms total) and
+        // confirm zero-stall non-blocking CORB/RIRB polling switches back to internal speakers.
+        let mut source = SquareWaveAudio(500);
+        ctrl.borrow_mut().pin21_plugged = false;
+        for _ in 0..8 {
+            {
+                let mut c = ctrl.borrow_mut();
+                c.sd_lpib = (c.sd_lpib + 8192) % (PCM_RING_BYTES as u32);
+            }
+            let _ = hda.pump(&mut source).expect("pump during unplug");
+        }
+        assert!(!hda.headphones_active());
+        assert_eq!(hda.last_pin_sense(), 0);
+        {
+            let c = ctrl.borrow();
+            assert!(c.pin14_out_unmuted);
+            assert!(c.pin21_out_unmuted);
+            assert_eq!(c.pin21_ctrl, 0xC0);
+            assert_eq!(c.pin14_ctrl, 0x40);
+        }
+
+        // Live re-plug during playback: triggers the non-blocking 3-step `0x40 -> 80 ms -> 0xB000
+        // -> 80 ms -> 0xC0` charge-pump ramp and switches seamlessly back to 3.5 mm headphones.
+        ctrl.borrow_mut().pin21_plugged = true;
+        for _ in 0..14 {
+            {
+                let mut c = ctrl.borrow_mut();
+                c.sd_lpib = (c.sd_lpib + 8192) % (PCM_RING_BYTES as u32);
+            }
+            let _ = hda.pump(&mut source).expect("pump during replug");
+        }
+        assert!(hda.headphones_active());
+        assert_eq!(hda.last_pin_sense(), PIN_SENSE_PRESENCE);
+        {
+            let c = ctrl.borrow();
+            assert!(c.pin21_out_unmuted);
+            assert!(!c.pin14_out_unmuted);
+            assert_eq!(c.pin21_ctrl, 0xC0);
+            assert_eq!(c.pin14_ctrl, 0x40);
+        }
     }
 
     #[test]

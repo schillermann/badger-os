@@ -7,8 +7,8 @@ use crate::regs::{
     VERB4_SET_COEF_INDEX, VERB4_SET_CONVERTER_FORMAT, VERB4_SET_PROC_COEF, VERB_GET_CONFIG_DEFAULT,
     VERB_GET_CONNECT_SEL, VERB_GET_CONN_LIST_ENTRY, VERB_GET_PARAMETER, VERB_GET_POWER_STATE,
     VERB_SET_CONNECT_SEL, VERB_SET_EAPD_BTL, VERB_SET_PIN_WIDGET_CTRL, VERB_SET_POWER_STATE,
-    VERB_SET_STREAM_CHANNEL, WIDGET_AUDIO_MIXER, WIDGET_AUDIO_OUTPUT, WIDGET_AUDIO_SELECTOR,
-    WIDGET_PIN_COMPLEX,
+    VERB_SET_STREAM_CHANNEL, VERB_SET_UNSOLICITED_ENABLE, WIDGET_AUDIO_MIXER, WIDGET_AUDIO_OUTPUT,
+    WIDGET_AUDIO_SELECTOR, WIDGET_PIN_COMPLEX,
 };
 
 /// Maximum AFG widgets scanned per codec (zero-heap fixed table).
@@ -89,6 +89,42 @@ impl ConfiguredOutput {
     }
 }
 
+/// Discovered analog Speaker and Headphone Pin Complex node IDs for automatic jack switching.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct JackPins {
+    speaker_pin: Option<u8>,
+    headphone_pin: Option<u8>,
+}
+
+impl JackPins {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(speaker_pin: Option<u8>, headphone_pin: Option<u8>) -> Self {
+        Self {
+            speaker_pin,
+            headphone_pin,
+        }
+    }
+
+    /// Fixed internal speaker Pin Complex NID (e.g. `0x14` on Realtek ALC288).
+    #[must_use]
+    pub const fn speaker_pin(self) -> Option<u8> {
+        self.speaker_pin
+    }
+
+    /// External 3.5 mm headphone jack Pin Complex NID (e.g. `0x21` on Realtek ALC288).
+    #[must_use]
+    pub const fn headphone_pin(self) -> Option<u8> {
+        self.headphone_pin
+    }
+
+    /// Returns `true` when both distinct speaker and headphone pins exist for jack switching.
+    #[must_use]
+    pub const fn supports_switching(self) -> bool {
+        matches!((self.speaker_pin, self.headphone_pin), (Some(s), Some(h)) if s != h)
+    }
+}
+
 /// Immutable HDA widget metadata queried from `AUDIO_WIDGET_CAP` + connection list.
 #[derive(Clone, Copy, Default)]
 struct WidgetInfo {
@@ -126,6 +162,10 @@ impl WidgetInfo {
 
     const fn has_conn_list(&self) -> bool {
         (self.raw_cap & (1 << 8)) != 0
+    }
+
+    const fn has_power_ctrl(&self) -> bool {
+        (self.raw_cap & (1 << 10)) != 0
     }
 
     fn connections(&self) -> &[u8] {
@@ -243,21 +283,39 @@ impl<'a, B: CodecVerbBus> HdaCodec<'a, B> {
     /// Probes this codec, powers up its Audio Function Group, and configures all active
     /// Speaker/Headphone/Line-Out paths for `48 kHz` 16-bit stereo on stream tag `1`.
     pub fn configure_output(&mut self) -> Option<ConfiguredOutput> {
-        let vendor_id = self.param(0, PARAM_VENDOR_ID).unwrap_or(0);
+        self.configure_output_with_pins().map(|(out, _)| out)
+    }
+
+    /// Locates this codec's Audio Function Group node ID (e.g. `0x01` on Realtek ALC288) so the
+    /// driver can run a timed AFG `D3 -> D0` power cycle before [`Self::configure_output`].
+    pub fn audio_function_group(&mut self) -> Option<u8> {
         let root_nodes = self.param(0, PARAM_SUBORDINATE_NODE_COUNT)?;
         let fg_start = ((root_nodes >> 16) & 0xFF) as u8;
         let fg_count = (root_nodes & 0xFF) as u8;
-        let afg_nid = self.find_afg(fg_start, fg_count)?;
+        self.find_afg(fg_start, fg_count)
+    }
+
+    /// Same as [`Self::configure_output`], also returning the discovered Speaker/Headphone
+    /// [`JackPins`] so the driver can perform jack-sense auto-switching without re-scanning.
+    pub fn configure_output_with_pins(&mut self) -> Option<(ConfiguredOutput, JackPins)> {
+        let vendor_id = self.param(0, PARAM_VENDOR_ID).unwrap_or(0);
+        let afg_nid = self.audio_function_group()?;
 
         self.power_d0(afg_nid);
-        self.apply_vendor_eapd_coef(vendor_id);
+        self.apply_vendor_coefs(vendor_id);
         let afg_amp = self.param(afg_nid, PARAM_OUT_AMP_CAP).unwrap_or(0);
         let table = self.scan_widgets(afg_nid)?;
+        // Linux powers EVERY power-controllable widget to `D0` after an AFG power-up (verified in
+        // the Surface Pro 3 `ftrace`: `0x02, 0x03, 0x06, 0x08, 0x09, 0x11..0x14, 0x17..0x1a, 0x1d,
+        // 0x1e, 0x21`), not just the active output path, since `PS-SettingsReset` may leave them off.
+        self.power_all_widgets(&table);
 
         let mut primary_dac = None;
         let mut used_dacs = [0u8; 8];
         let mut used_dac_len = 0usize;
         let mut enabled_pins = 0u8;
+        let mut speaker_pin = None;
+        let mut headphone_pin = None;
 
         // Configure Jack / Headphone pins before fixed Speaker pins so dual-DAC codecs like Realtek
         // ALC288 bind Headphones to the primary DAC (`0x0c -> DAC 0x02`) and Speakers to the
@@ -296,24 +354,30 @@ impl<'a, B: CodecVerbBus> HdaCodec<'a, B> {
                     self.configure_mid(&table, mid_nid, path.mid_conn_idx, afg_amp);
                 }
                 self.enable_pin(pin, path.pin_conn_idx, pin_cap, afg_amp);
+                if jack_pass {
+                    if headphone_pin.is_none() && (pin_cap == 0 || (pin_cap & (1 << 2)) != 0) {
+                        headphone_pin = Some(pin.nid);
+                    }
+                } else if speaker_pin.is_none() {
+                    speaker_pin = Some(pin.nid);
+                }
                 enabled_pins = enabled_pins.saturating_add(1);
             }
         }
 
+        let pins = JackPins::new(speaker_pin, headphone_pin);
         if enabled_pins == 0 {
             let dac = table.iter().find(|w| w.kind() == WIDGET_AUDIO_OUTPUT)?;
             self.configure_dac(&table, dac.nid, afg_amp);
-            return Some(ConfiguredOutput::new(
-                self.addr, vendor_id, afg_nid, dac.nid, 0,
+            return Some((
+                ConfiguredOutput::new(self.addr, vendor_id, afg_nid, dac.nid, 0),
+                pins,
             ));
         }
 
-        Some(ConfiguredOutput::new(
-            self.addr,
-            vendor_id,
-            afg_nid,
-            primary_dac?,
-            enabled_pins,
+        Some((
+            ConfiguredOutput::new(self.addr, vendor_id, afg_nid, primary_dac?, enabled_pins),
+            pins,
         ))
     }
 
@@ -339,39 +403,67 @@ impl<'a, B: CodecVerbBus> HdaCodec<'a, B> {
         }
     }
 
-    /// Applies Realtek ALC288/ALC298 `alc_fill_eapd_coef` (`COEF 0x10`, clear bit 9) so internal
-    /// analog EAPD / amplifier power gates release cleanly out of cold reset.
-    fn apply_vendor_eapd_coef(&mut self, vendor_id: u32) {
-        if !matches!(vendor_id, 0x10EC_0288 | 0x10EC_0298) {
-            return;
+    /// Sends `SET_POWER_STATE D0` to every widget advertising Power Control (`wcaps` bit 10).
+    fn power_all_widgets(&mut self, table: &WidgetTable) {
+        for w in table.iter().filter(|w| w.has_power_ctrl()) {
+            let _ = self.cmd12(w.nid, VERB_SET_POWER_STATE, 0x00);
         }
+    }
+
+    /// Read-modify-writes a Realtek `Node 0x20` vendor processing coefficient register.
+    ///
+    /// Skips the write entirely when the read-back times out, so a lost RIRB response can never
+    /// clobber the whole 16-bit coefficient (e.g. `COEF 0x10`) with `0x0000`.
+    fn update_realtek_coef(&mut self, index: u16, mask: u16, value: u16) {
         let _ = self.bus.send_verb(HdaVerb::cmd4(
             self.addr,
             REALTEK_COEF_NID,
             VERB4_SET_COEF_INDEX,
-            0x0010,
+            index,
         ));
-        let cur = self
-            .bus
-            .send_verb(HdaVerb::cmd4(
-                self.addr,
-                REALTEK_COEF_NID,
-                VERB4_GET_PROC_COEF,
-                0x0000,
-            ))
-            .unwrap_or(0) as u16;
+        let Some(raw) = self.bus.send_verb(HdaVerb::cmd4(
+            self.addr,
+            REALTEK_COEF_NID,
+            VERB4_GET_PROC_COEF,
+            0x0000,
+        )) else {
+            return;
+        };
+        let cur = raw as u16;
+        let next = (cur & !mask) | (value & mask);
         let _ = self.bus.send_verb(HdaVerb::cmd4(
             self.addr,
             REALTEK_COEF_NID,
             VERB4_SET_COEF_INDEX,
-            0x0010,
+            index,
         ));
         let _ = self.bus.send_verb(HdaVerb::cmd4(
             self.addr,
             REALTEK_COEF_NID,
             VERB4_SET_PROC_COEF,
-            cur & !(1 << 9),
+            next,
         ));
+    }
+
+    /// Applies Realtek ALC286/ALC288/ALC298 `COEF 0x10` bit-9 clear and auxiliary pin power/EAPD
+    /// setup matching the verified Linux `ftrace` verb log for Surface Pro 3 (`0000:00:1b.0:0`):
+    /// - `COEF 0x10` bit 9 cleared (the ONLY COEF the Linux unbind/bind trace modifies on ALC288).
+    /// - `Pin 0x17` (`EAPD = 0x02`) alongside `Pin 0x14` (`EAPD = 0x02`).
+    /// - Combo-jack mic `Pin 0x18` (`D0`, `IN | VREF_80`, `Unsol 0x82`) and `Pin 0x21` (`Unsol 0x81`).
+    fn apply_vendor_coefs(&mut self, vendor_id: u32) {
+        if !matches!(vendor_id, 0x10EC_0286 | 0x10EC_0288 | 0x10EC_0298) {
+            return;
+        }
+        self.update_realtek_coef(0x0010, 1 << 9, 0x0000);
+        if vendor_id == 0x10EC_0288 {
+            self.power_d0(0x17);
+            let _ = self.cmd12(0x17, VERB_SET_EAPD_BTL, 0x02);
+            self.power_d0(0x18);
+            let _ = self.cmd12(0x18, VERB_SET_PIN_WIDGET_CTRL, 0x24);
+            let _ = self.cmd12(0x18, VERB_SET_UNSOLICITED_ENABLE, 0x82);
+            self.power_d0(0x21);
+            let _ = self.cmd12(0x21, VERB_SET_UNSOLICITED_ENABLE, 0x81);
+        }
     }
 
     fn find_afg(&mut self, start: u8, count: u8) -> Option<u8> {

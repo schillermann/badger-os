@@ -9,16 +9,18 @@ use badger_abi::{AudioSource, AudioVolume, AUDIO_CHANNELS};
 use badger_dma::{DmaAddress, PAGE_SIZE};
 use badger_x86_64::{BusFault, NanoClock};
 
-use crate::codec::{CodecVerbBus, ConfiguredOutput, HdaCodec};
+use crate::codec::{CodecVerbBus, ConfiguredOutput, HdaCodec, JackPins};
 use crate::regs::{
     HdaCapabilities, HdaMmio, HdaVerb, MmioWidth, CORBCTL_RUN, CORBRP_RST, CORBSTS_CMEI, GCTL_CRST,
-    HDA_FMT_48KHZ_16BIT_STEREO, ICS_ICB, ICS_IRV, OUTPUT_STREAM_TAG, REG_CORBCTL, REG_CORBLBASE,
-    REG_CORBRP, REG_CORBSIZE, REG_CORBSTS, REG_CORBUBASE, REG_CORBWP, REG_DPLBASE, REG_DPUBASE,
-    REG_GCAP, REG_GCTL, REG_ICS, REG_ICW, REG_INTCTL, REG_IRR, REG_RINTCNT, REG_RIRBCTL,
-    REG_RIRBLBASE, REG_RIRBSIZE, REG_RIRBSTS, REG_RIRBUBASE, REG_RIRBWP, REG_SSYNC, REG_STATESTS,
-    REG_WAKEEN, RIRBCTL_DMA_EN, RIRBSTS_CLEAR_ALL, RIRBWP_RST, SD_CTL_HI_STRM_SHIFT, SD_CTL_RUN,
-    SD_CTL_SRST, SD_OFF_BDLPL, SD_OFF_BDLPU, SD_OFF_CBL, SD_OFF_CTL_HI, SD_OFF_CTL_LO, SD_OFF_FMT,
-    SD_OFF_LPIB, SD_OFF_LVI, SD_OFF_STS, SD_STS_CLEAR_ALL,
+    GCTL_UNSOL, HDA_FMT_48KHZ_16BIT_STEREO, ICS_ICB, ICS_IRV, OUTPUT_STREAM_TAG,
+    PIN_SENSE_PRESENCE, REALTEK_COEF_NID, REG_CORBCTL, REG_CORBLBASE, REG_CORBRP, REG_CORBSIZE,
+    REG_CORBSTS, REG_CORBUBASE, REG_CORBWP, REG_DPLBASE, REG_DPUBASE, REG_GCAP, REG_GCTL, REG_ICS,
+    REG_ICW, REG_INTCTL, REG_IRR, REG_RINTCNT, REG_RIRBCTL, REG_RIRBLBASE, REG_RIRBSIZE,
+    REG_RIRBSTS, REG_RIRBUBASE, REG_RIRBWP, REG_SSYNC, REG_STATESTS, REG_WAKEEN, RIRBCTL_DMA_EN,
+    RIRBSTS_CLEAR_ALL, RIRBWP_RST, SD_CTL_HI_STRM_SHIFT, SD_CTL_RUN, SD_CTL_SRST, SD_OFF_BDLPL,
+    SD_OFF_BDLPU, SD_OFF_CBL, SD_OFF_CTL_HI, SD_OFF_CTL_LO, SD_OFF_FMT, SD_OFF_LPIB, SD_OFF_LVI,
+    SD_OFF_STS, SD_STS_CLEAR_ALL, VERB4_GET_PROC_COEF, VERB4_SET_COEF_INDEX, VERB_GET_PIN_SENSE,
+    VERB_GET_POWER_STATE, VERB_SET_PIN_WIDGET_CTRL, VERB_SET_POWER_STATE,
 };
 
 /// Total contiguous 4 KiB DMA pages required by [`IntelHdaDriver`]:
@@ -62,6 +64,25 @@ const STREAM_RESET_HOLD_NS: u64 = 50_000;
 const VERB_TIMEOUT_NS: u64 = 20_000_000;
 /// Safety iteration ceiling guarding against stalled fallback clocks.
 const MAX_POLL_ITERS: usize = 200_000;
+/// Settle delay after `Pin 0x21` `D0` + `PIN_WIDGET_CTRL = 0x00` before `GET_PIN_SENSE`
+/// (`35 ms`, matching Linux `ftrace` `32 ms` settle on Realtek ALC288).
+const PIN_SENSE_SETTLE_NS: u64 = 35_000_000;
+/// Capless headphone amp charge-pump & depop step delay (`80 ms`, matching Linux `ftrace`
+/// `0x40 -> 78 ms -> 0xB000 -> 80 ms -> 0xC0` on Realtek ALC288 `Pin 0x21`).
+const HP_AMP_STEP_NS: u64 = 80_000_000;
+/// Hold time in AFG `D3` during the boot power cycle (`100 ms`).
+const AFG_D3_HOLD_NS: u64 = 100_000_000;
+/// Settle time after the AFG reports actual `D0` before configuring widgets (`20 ms`).
+const AFG_D0_SETTLE_NS: u64 = 20_000_000;
+/// Upper bound for the AFG to report the requested actual power state (`50 ms`).
+const AFG_POWER_TIMEOUT_NS: u64 = 50_000_000;
+/// Equivalent stereo PCM frames for one `80 ms` non-blocking headphone ramp step (`3840` @ 48 kHz).
+const HP_AMP_STEP_FRAMES: u32 = 3_840;
+/// Stereo PCM frames pumped between non-blocking `GET_PIN_SENSE` headphone jack checks
+/// (`12_000` frames = `250 ms` @ 48 kHz, zero stall on every `pump()` call).
+const JACK_POLL_INTERVAL_FRAMES: u32 = 12_000;
+/// Maximum `pump()` polls to wait for an in-flight `GET_PIN_SENSE` RIRB reply before resetting.
+const JACK_SENSE_MAX_WAIT_POLLS: u8 = 16;
 
 /// Typed failure returned by [`IntelHdaDriver`] initialization or streaming operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -363,6 +384,538 @@ impl VerbTransportState {
             dma,
             state: self,
             clock,
+        }
+    }
+
+    /// Synchronizes `rirb_rp` to current `RIRBWP` (discarding prior ack/unsolicited entries) and
+    /// submits one verb to CORB without waiting for a response (**0 ms stall**).
+    fn submit_nonblocking<M: HdaMmio, D: HdaDmaPool>(
+        &mut self,
+        mmio: &mut M,
+        dma: &mut D,
+        verb: HdaVerb,
+    ) -> bool {
+        let VerbMode::CorbRirb {
+            rirb_entries,
+            rirb_rp,
+            ..
+        } = &mut self.mode
+        else {
+            return false;
+        };
+        let Ok(raw_wp) = mmio.read(REG_RIRBWP, MmioWidth::U16) else {
+            return false;
+        };
+        let current_wp = (raw_wp & 0xFF) as u16;
+        if current_wp != *rirb_rp {
+            *rirb_rp = current_wp % *rirb_entries;
+            let _ = mmio.write(REG_RIRBSTS, MmioWidth::U8, RIRBSTS_CLEAR_ALL);
+        }
+        self.enqueue_nonblocking(mmio, dma, verb)
+    }
+
+    /// Enqueues one verb into CORB and updates `CORBWP` without waiting (**0 ms stall**).
+    fn enqueue_nonblocking<M: HdaMmio, D: HdaDmaPool>(
+        &mut self,
+        mmio: &mut M,
+        dma: &mut D,
+        verb: HdaVerb,
+    ) -> bool {
+        let VerbMode::CorbRirb {
+            corb_entries,
+            corb_wp,
+            ..
+        } = &mut self.mode
+        else {
+            return false;
+        };
+        let next_wp = (*corb_wp + 1) % *corb_entries;
+        let corb_off = CORB_OFFSET + (next_wp as usize) * 4;
+        if dma
+            .write_bytes(CTRL_PAGE, corb_off, &verb.raw().to_le_bytes())
+            .is_err()
+        {
+            return false;
+        }
+        if mmio
+            .write(REG_CORBWP, MmioWidth::U16, u32::from(next_wp))
+            .is_err()
+        {
+            return false;
+        }
+        *corb_wp = next_wp;
+        true
+    }
+
+    /// Non-blocking check for the next solicited RIRB response (**0 ms stall**).
+    fn try_read_response<M: HdaMmio, D: HdaDmaPool>(
+        &mut self,
+        mmio: &mut M,
+        dma: &D,
+    ) -> Option<u32> {
+        let VerbMode::CorbRirb {
+            rirb_entries,
+            rirb_rp,
+            ..
+        } = &mut self.mode
+        else {
+            return None;
+        };
+        let wp = (mmio.read(REG_RIRBWP, MmioWidth::U16).ok()? & 0xFF) as u16;
+        let mut drained = 0u8;
+        while *rirb_rp != wp && drained < 8 {
+            drained += 1;
+            let next_rp = (*rirb_rp + 1) % *rirb_entries;
+            let rirb_off = RIRB_OFFSET + (next_rp as usize) * 8;
+            let mut raw = [0u8; 8];
+            dma.read_bytes(CTRL_PAGE, rirb_off, &mut raw).ok()?;
+            *rirb_rp = next_rp;
+            let _ = mmio.write(REG_RIRBSTS, MmioWidth::U8, RIRBSTS_CLEAR_ALL);
+            let response = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+            let resp_ex = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+            if (resp_ex & (1 << 4)) == 0 {
+                return Some(response);
+            }
+        }
+        None
+    }
+}
+
+/// Zero-stall non-blocking headphone jack polling & 3-step `alc286_hp_init` ramp state machine.
+#[derive(Clone, Copy)]
+enum JackPollState {
+    Idle {
+        headphones_active: bool,
+        frames_until_poll: u32,
+    },
+    WaitingSense {
+        headphones_active: bool,
+        polls_waited: u8,
+    },
+    /// Step 2 of Linux's Realtek ALC288 headphone power-on: wait `80 ms` after `0x40`, then unmute.
+    HpRampUnmute { frames_remaining: u32 },
+    /// Step 3 of Linux's Realtek ALC288 headphone power-on: wait `80 ms` after unmute, then `0xC0`.
+    HpRampEnableHp { frames_remaining: u32 },
+}
+
+impl JackPollState {
+    const fn headphones_active(self) -> bool {
+        match self {
+            Self::Idle {
+                headphones_active, ..
+            }
+            | Self::WaitingSense {
+                headphones_active, ..
+            } => headphones_active,
+            Self::HpRampUnmute { .. } | Self::HpRampEnableHp { .. } => true,
+        }
+    }
+}
+
+/// Linux `6.8` Realtek ALC288 resume sequence captured on the real Surface Pro 3 with audible
+/// 3.5 mm headphones (`sp3-hda-trace/02-plug-in-headphones.txt` @ `134.083654`), split at the
+/// two timed waits. Codec address bits `31:28` are `0` and get OR-ed with the live codec address.
+/// Phase 1: AFG + all 16 power-controllable widgets to `D0`, then every pin's `PIN_WIDGET_CTRL`
+/// to its Linux idle target (`Pin 0x21 = 0x00` before the `32 ms` jack-sense settle).
+const ALC288_LINUX_PHASE1: [u32; 27] = [
+    0x0017_0500,
+    0x0027_0500,
+    0x0037_0500,
+    0x0067_0500,
+    0x0087_0500,
+    0x0097_0500,
+    0x0117_0500,
+    0x0127_0500,
+    0x0137_0500,
+    0x0147_0500,
+    0x0177_0500,
+    0x0187_0500,
+    0x0197_0500,
+    0x01A7_0500,
+    0x01D7_0500,
+    0x01E7_0500,
+    0x0217_0500,
+    0x0127_0700,
+    0x0137_0700,
+    0x0147_0700,
+    0x0177_0700,
+    0x0187_0720,
+    0x0197_0700,
+    0x01A7_0700,
+    0x01D7_0720,
+    0x01E7_0740,
+    0x0217_0700,
+];
+/// Phase 3 (after the 3-step `0x40 -> 0xB000 -> 0xC0` headphone ramp): full Linux pin / mixer /
+/// ADC / EAPD restore with headphones active (`Pin 0x14` Amp-Out muted). DAC stream/format/gain
+/// verbs are intentionally omitted (Badger OS binds stream tag `1` at `0 dB` itself).
+const ALC288_LINUX_PHASE3: [u32; 43] = [
+    0x0217_0100,
+    0x0147_0740,
+    0x0147_0101,
+    0x0127_0720,
+    0x0187_0724,
+    0x0227_0105,
+    0x0093_5080,
+    0x0093_6080,
+    0x00B3_5080,
+    0x00B3_5180,
+    0x00B3_5280,
+    0x00B3_5380,
+    0x00B3_5400,
+    0x00B3_6080,
+    0x00B3_6180,
+    0x00B3_6280,
+    0x00B3_6380,
+    0x00B3_6400,
+    0x00C3_5000,
+    0x00C3_5180,
+    0x00C3_6000,
+    0x00C3_6180,
+    0x00D3_5000,
+    0x00D3_6000,
+    0x0123_5000,
+    0x0123_6000,
+    0x0127_0720,
+    0x0143_9080,
+    0x0143_A080,
+    0x0147_0101,
+    0x0147_0740,
+    0x0183_5000,
+    0x0183_6000,
+    0x0187_0724,
+    0x0187_0882,
+    0x0213_9000,
+    0x0213_A000,
+    0x0217_0100,
+    0x0217_07C0,
+    0x0217_0881,
+    0x0227_0105,
+    0x0147_0C02,
+    0x0177_0C02,
+];
+/// Linux waits `32 ms` between `Pin 0x21 PIN_WIDGET_CTRL = 0x00` and `GET_PIN_SENSE`.
+const LINUX_SENSE_SETTLE_NS: u64 = 32_000_000;
+
+/// Replays Linux's exact Realtek ALC288 headphone resume sequence (including its `32 ms` sense
+/// settle and `78 ms` / `81 ms` headphone-amp ramp gaps) and returns the `GET_PIN_SENSE` word.
+fn replay_linux_alc288<M: HdaMmio, D: HdaDmaPool>(
+    verbs: &mut VerbTransportState,
+    mmio: &mut M,
+    dma: &mut D,
+    clock: &dyn NanoClock,
+    codec: u8,
+    hp_pin: u8,
+) -> u32 {
+    {
+        let mut session = verbs.session(mmio, dma, clock);
+        send_raw_verbs(&mut session, codec, &ALC288_LINUX_PHASE1);
+    }
+    delay_ns(clock, LINUX_SENSE_SETTLE_NS);
+    let sense = {
+        let mut session = verbs.session(mmio, dma, clock);
+        let sense = session
+            .send_verb(HdaVerb::cmd12(codec, hp_pin, VERB_GET_PIN_SENSE, 0))
+            .unwrap_or(0);
+        let _ = session.send_verb(HdaVerb::cmd12(
+            codec,
+            hp_pin,
+            VERB_SET_PIN_WIDGET_CTRL,
+            0x40,
+        ));
+        sense
+    };
+    delay_ns(clock, HP_AMP_STEP_NS);
+    {
+        let mut session = verbs.session(mmio, dma, clock);
+        let _ = session.send_verb(HdaVerb::unmute_output_amp(codec, hp_pin, 0));
+    }
+    delay_ns(clock, HP_AMP_STEP_NS);
+    let mut session = verbs.session(mmio, dma, clock);
+    let _ = session.send_verb(HdaVerb::cmd12(
+        codec,
+        hp_pin,
+        VERB_SET_PIN_WIDGET_CTRL,
+        0xC0,
+    ));
+    send_raw_verbs(&mut session, codec, &ALC288_LINUX_PHASE3);
+    sense
+}
+
+/// Sends every raw verb in `table` (OR-ed with `codec << 28`), ignoring responses.
+fn send_raw_verbs(bus: &mut dyn CodecVerbBus, codec: u8, table: &[u32]) {
+    for &raw in table {
+        let _ = bus.send_verb(HdaVerb::from_raw(raw | (u32::from(codec & 0x0F) << 28)));
+    }
+}
+
+/// Immutable jack/power telemetry captured by [`AudioRouter`] for boot diagnostics.
+#[derive(Clone, Copy)]
+struct RouterTelemetry {
+    last_sense: u32,
+    afg_boot_power: u32,
+}
+
+impl RouterTelemetry {
+    const fn with_sense(self, last_sense: u32) -> Self {
+        Self {
+            last_sense,
+            afg_boot_power: self.afg_boot_power,
+        }
+    }
+}
+
+/// Cohesive codec output & non-blocking headphone jack router (strictly 5 fields).
+struct AudioRouter {
+    output: ConfiguredOutput,
+    pins: JackPins,
+    verbs: VerbTransportState,
+    jack: JackPollState,
+    telemetry: RouterTelemetry,
+}
+
+impl AudioRouter {
+    fn init<M: HdaMmio, D: HdaDmaPool>(
+        output: ConfiguredOutput,
+        pins: JackPins,
+        mut verbs: VerbTransportState,
+        mmio: &mut M,
+        dma: &mut D,
+        clock: &dyn NanoClock,
+        afg_boot_power: u32,
+    ) -> Self {
+        let mut last_sense = 0u32;
+        let mut headphones_active = false;
+        let is_alc288 = output.vendor_id() == 0x10EC_0288;
+        if let (Some(spk_pin), Some(hp_pin)) = (pins.speaker_pin(), pins.headphone_pin()) {
+            if spk_pin != hp_pin && is_alc288 {
+                last_sense =
+                    replay_linux_alc288(&mut verbs, mmio, dma, clock, output.codec_addr(), hp_pin);
+                headphones_active = (last_sense & PIN_SENSE_PRESENCE) != 0;
+                if !headphones_active {
+                    // Linux's captured sequence is the headphones-active state; restore speakers.
+                    let mut session = verbs.session(mmio, dma, clock);
+                    let _ = session.send_verb(HdaVerb::unmute_output_amp(
+                        output.codec_addr(),
+                        spk_pin,
+                        0,
+                    ));
+                }
+            } else if spk_pin != hp_pin {
+                let codec = output.codec_addr();
+                // Exact Linux `ftrace` Realtek ALC288 sequence:
+                // 1) Set `Pin 0x21` `PIN_WIDGET_CTRL = 0x00`, wait `35 ms`, read `GET_PIN_SENSE`.
+                {
+                    let mut session = verbs.session(mmio, dma, clock);
+                    let _ = session.send_verb(HdaVerb::cmd12(
+                        codec,
+                        hp_pin,
+                        VERB_SET_PIN_WIDGET_CTRL,
+                        0x00,
+                    ));
+                }
+                delay_ns(clock, PIN_SENSE_SETTLE_NS);
+                {
+                    let mut session = verbs.session(mmio, dma, clock);
+                    last_sense = session
+                        .send_verb(HdaVerb::cmd12(codec, hp_pin, VERB_GET_PIN_SENSE, 0))
+                        .unwrap_or(0);
+                    headphones_active = (last_sense & PIN_SENSE_PRESENCE) != 0;
+                    // 2) Step 1 of capless HP charge-pump ramp: `OUT` only (`0x40`).
+                    let _ = session.send_verb(HdaVerb::cmd12(
+                        codec,
+                        hp_pin,
+                        VERB_SET_PIN_WIDGET_CTRL,
+                        0x40,
+                    ));
+                }
+                delay_ns(clock, HP_AMP_STEP_NS);
+                {
+                    let mut session = verbs.session(mmio, dma, clock);
+                    // 3) Step 2: unmute `Pin 0x21` output amp (`0xB000`).
+                    let _ = session.send_verb(HdaVerb::unmute_output_amp(codec, hp_pin, 0));
+                }
+                delay_ns(clock, HP_AMP_STEP_NS);
+                {
+                    let mut session = verbs.session(mmio, dma, clock);
+                    // 4) Step 3: enable `OUT | HP` (`0xC0`) and route speaker (conn sel is owned by codec setup).
+                    let _ = session.send_verb(HdaVerb::cmd12(
+                        codec,
+                        hp_pin,
+                        VERB_SET_PIN_WIDGET_CTRL,
+                        0xC0,
+                    ));
+                    let spk_verb = if headphones_active {
+                        HdaVerb::mute_output_amp(codec, spk_pin)
+                    } else {
+                        HdaVerb::unmute_output_amp(codec, spk_pin, 0)
+                    };
+                    let _ = session.send_verb(spk_verb);
+                }
+            }
+        }
+        Self {
+            output,
+            pins,
+            verbs,
+            jack: JackPollState::Idle {
+                headphones_active,
+                frames_until_poll: JACK_POLL_INTERVAL_FRAMES,
+            },
+            telemetry: RouterTelemetry {
+                last_sense,
+                afg_boot_power,
+            },
+        }
+    }
+
+    const fn output(&self) -> ConfiguredOutput {
+        self.output
+    }
+
+    const fn headphones_active(&self) -> bool {
+        self.jack.headphones_active()
+    }
+
+    const fn last_sense(&self) -> u32 {
+        self.telemetry.last_sense
+    }
+
+    const fn afg_boot_power(&self) -> u32 {
+        self.telemetry.afg_boot_power
+    }
+
+    /// Advances the zero-stall non-blocking `GET_PIN_SENSE` & headphone ramp state machine.
+    fn poll_jack<M: HdaMmio, D: HdaDmaPool>(
+        &mut self,
+        mmio: &mut M,
+        dma: &mut D,
+        frames_pumped: usize,
+    ) {
+        let (Some(spk_pin), Some(hp_pin)) = (self.pins.speaker_pin(), self.pins.headphone_pin())
+        else {
+            return;
+        };
+        if spk_pin == hp_pin {
+            return;
+        }
+        let codec = self.output.codec_addr();
+        let pumped = frames_pumped as u32;
+        match self.jack {
+            JackPollState::Idle {
+                headphones_active,
+                frames_until_poll,
+            } => {
+                let remaining = frames_until_poll.saturating_sub(pumped);
+                if remaining == 0 {
+                    if self.verbs.submit_nonblocking(
+                        mmio,
+                        dma,
+                        HdaVerb::cmd12(codec, hp_pin, VERB_GET_PIN_SENSE, 0),
+                    ) {
+                        self.jack = JackPollState::WaitingSense {
+                            headphones_active,
+                            polls_waited: 0,
+                        };
+                    } else {
+                        self.jack = JackPollState::Idle {
+                            headphones_active,
+                            frames_until_poll: JACK_POLL_INTERVAL_FRAMES,
+                        };
+                    }
+                } else {
+                    self.jack = JackPollState::Idle {
+                        headphones_active,
+                        frames_until_poll: remaining,
+                    };
+                }
+            }
+            JackPollState::WaitingSense {
+                headphones_active,
+                polls_waited,
+            } => {
+                if let Some(sense) = self.verbs.try_read_response(mmio, dma) {
+                    self.telemetry = self.telemetry.with_sense(sense);
+                    let plugged = (sense & PIN_SENSE_PRESENCE) != 0;
+                    if plugged && !headphones_active {
+                        // Plugged in live: mute speakers immediately and run Linux's non-blocking
+                        // 3-step `0x40 -> 80 ms -> 0xB000 -> 80 ms -> 0xC0` HP charge-pump ramp.
+                        let _ = self.verbs.enqueue_nonblocking(
+                            mmio,
+                            dma,
+                            HdaVerb::mute_output_amp(codec, spk_pin),
+                        );
+                        let _ = self.verbs.enqueue_nonblocking(
+                            mmio,
+                            dma,
+                            HdaVerb::cmd12(codec, hp_pin, VERB_SET_PIN_WIDGET_CTRL, 0x40),
+                        );
+                        self.jack = JackPollState::HpRampUnmute {
+                            frames_remaining: HP_AMP_STEP_FRAMES,
+                        };
+                    } else if !plugged && headphones_active {
+                        let _ = self.verbs.enqueue_nonblocking(
+                            mmio,
+                            dma,
+                            HdaVerb::unmute_output_amp(codec, spk_pin, 0),
+                        );
+                        self.jack = JackPollState::Idle {
+                            headphones_active: false,
+                            frames_until_poll: JACK_POLL_INTERVAL_FRAMES,
+                        };
+                    } else {
+                        self.jack = JackPollState::Idle {
+                            headphones_active: plugged,
+                            frames_until_poll: JACK_POLL_INTERVAL_FRAMES,
+                        };
+                    }
+                } else if polls_waited >= JACK_SENSE_MAX_WAIT_POLLS {
+                    self.jack = JackPollState::Idle {
+                        headphones_active,
+                        frames_until_poll: JACK_POLL_INTERVAL_FRAMES,
+                    };
+                } else {
+                    self.jack = JackPollState::WaitingSense {
+                        headphones_active,
+                        polls_waited: polls_waited + 1,
+                    };
+                }
+            }
+            JackPollState::HpRampUnmute { frames_remaining } => {
+                let remaining = frames_remaining.saturating_sub(pumped);
+                if remaining == 0 {
+                    let _ = self.verbs.enqueue_nonblocking(
+                        mmio,
+                        dma,
+                        HdaVerb::unmute_output_amp(codec, hp_pin, 0),
+                    );
+                    self.jack = JackPollState::HpRampEnableHp {
+                        frames_remaining: HP_AMP_STEP_FRAMES,
+                    };
+                } else {
+                    self.jack = JackPollState::HpRampUnmute {
+                        frames_remaining: remaining,
+                    };
+                }
+            }
+            JackPollState::HpRampEnableHp { frames_remaining } => {
+                let remaining = frames_remaining.saturating_sub(pumped);
+                if remaining == 0 {
+                    let _ = self.verbs.enqueue_nonblocking(
+                        mmio,
+                        dma,
+                        HdaVerb::cmd12(codec, hp_pin, VERB_SET_PIN_WIDGET_CTRL, 0xC0),
+                    );
+                    self.jack = JackPollState::Idle {
+                        headphones_active: true,
+                        frames_until_poll: JACK_POLL_INTERVAL_FRAMES,
+                    };
+                } else {
+                    self.jack = JackPollState::HpRampEnableHp {
+                        frames_remaining: remaining,
+                    };
+                }
+            }
         }
     }
 }
@@ -685,12 +1238,12 @@ impl HdaStreamSnapshot {
 }
 
 /// Active Intel High Definition Audio (`HDA 1.0a`) output stream driver pumping `48 kHz` 16-bit
-/// stereo PCM frames from any [`AudioSource`] into a 4-page cyclic BDL DMA ring (5 cohesive
-/// attributes, zero leaked MMIO/DMA handles).
+/// stereo PCM frames from any [`AudioSource`] into a 12-page cyclic BDL DMA ring with zero-stall
+/// non-blocking headphone jack switching (5 cohesive attributes, zero leaked MMIO/DMA handles).
 pub struct IntelHdaDriver<M, D> {
     mmio: M,
     dma: D,
-    output: ConfiguredOutput,
+    router: AudioRouter,
     ring: PcmRing,
     gain: PlaybackGain,
 }
@@ -728,7 +1281,8 @@ impl<M: HdaMmio, D: HdaDmaPool> IntelHdaDriver<M, D> {
         delay_ns(clock, CRST_HOLD_NS);
 
         // Release reset (`GCTL.CRST = 1`) and wait >= 2 ms for link codecs to assert `STATESTS`.
-        mmio.write(REG_GCTL, MmioWidth::U32, GCTL_CRST)?;
+        // Also accept unsolicited responses (`GCTL.UNSOL`), exactly like Linux `azx_init_chip`.
+        mmio.write(REG_GCTL, MmioWidth::U32, GCTL_CRST | GCTL_UNSOL)?;
         wait_for_mask(
             &mmio,
             REG_GCTL,
@@ -765,28 +1319,46 @@ impl<M: HdaMmio, D: HdaDmaPool> IntelHdaDriver<M, D> {
         }
 
         let mut verbs = VerbTransportState::open(&mut mmio, &mut dma, clock)?;
-        let mut configured: Option<ConfiguredOutput> = None;
+        let mut configured: Option<(ConfiguredOutput, JackPins, u32)> = None;
         for codec in 0u8..15 {
             if (statests & (1u16 << codec)) != 0 {
+                let afg = {
+                    let mut session = verbs.session(&mut mmio, &mut dma, clock);
+                    HdaCodec::new(&mut session, codec).audio_function_group()
+                };
+                let afg_boot_power = afg.map_or(0, |afg| {
+                    cycle_afg_power(&mut verbs, &mut mmio, &mut dma, clock, codec, afg)
+                });
                 let mut session = verbs.session(&mut mmio, &mut dma, clock);
-                if let Some(found) = HdaCodec::new(&mut session, codec).configure_output() {
+                if let Some((found, pins)) =
+                    HdaCodec::new(&mut session, codec).configure_output_with_pins()
+                {
                     if found.has_analog_pins() {
-                        configured = Some(found);
+                        configured = Some((found, pins, afg_boot_power));
                         break;
                     }
                     if configured.is_none() {
-                        configured = Some(found);
+                        configured = Some((found, pins, afg_boot_power));
                     }
                 }
             }
         }
-        let output = configured.ok_or(HdaFault::NoAudioOutputPath)?;
+        let (output, pins, afg_boot_power) = configured.ok_or(HdaFault::NoAudioOutputPath)?;
+        let router = AudioRouter::init(
+            output,
+            pins,
+            verbs,
+            &mut mmio,
+            &mut dma,
+            clock,
+            afg_boot_power,
+        );
         let ring = PcmRing::start(&mut mmio, &mut dma, caps.output_stream0_offset(), clock)?;
 
         Ok(Self {
             mmio,
             dma,
-            output,
+            router,
             ring,
             gain: PlaybackGain::Active(AudioVolume::DEFAULT),
         })
@@ -795,7 +1367,58 @@ impl<M: HdaMmio, D: HdaDmaPool> IntelHdaDriver<M, D> {
     /// Discovered codec & output path metadata.
     #[must_use]
     pub const fn configured_output(&self) -> ConfiguredOutput {
-        self.output
+        self.router.output()
+    }
+
+    /// Returns `true` when audio is currently routed to the 3.5 mm headphone jack.
+    #[must_use]
+    pub const fn headphones_active(&self) -> bool {
+        self.router.headphones_active()
+    }
+
+    /// Returns the most recent raw `GET_PIN_SENSE` word read from the headphone jack pin.
+    #[must_use]
+    pub const fn last_pin_sense(&self) -> u32 {
+        self.router.last_sense()
+    }
+
+    /// Raw AFG `GET_POWER_STATE` word left by firmware, read before the boot `D3 -> D0` cycle
+    /// (bits `3:0` = set, `7:4` = actual, bit `10` = `PS-SettingsReset`).
+    #[must_use]
+    pub const fn afg_boot_power(&self) -> u32 {
+        self.router.afg_boot_power()
+    }
+
+    /// Sends one diagnostic codec verb synchronously and returns its 32-bit response.
+    pub fn send_diag_verb(&mut self, verb: HdaVerb, clock: &dyn NanoClock) -> Option<u32> {
+        let mut session = self
+            .router
+            .verbs
+            .session(&mut self.mmio, &mut self.dma, clock);
+        session.send_verb(verb)
+    }
+
+    /// Reads one Realtek `Node 0x20` vendor processing coefficient register for boot diagnostics.
+    pub fn read_vendor_coef(&mut self, index: u16, clock: &dyn NanoClock) -> Option<u16> {
+        let codec = self.router.output().codec_addr();
+        let mut session = self
+            .router
+            .verbs
+            .session(&mut self.mmio, &mut self.dma, clock);
+        let _ = session.send_verb(HdaVerb::cmd4(
+            codec,
+            REALTEK_COEF_NID,
+            VERB4_SET_COEF_INDEX,
+            index,
+        ));
+        session
+            .send_verb(HdaVerb::cmd4(
+                codec,
+                REALTEK_COEF_NID,
+                VERB4_GET_PROC_COEF,
+                0x0000,
+            ))
+            .map(|raw| raw as u16)
     }
 
     /// Current playback gain state.
@@ -836,11 +1459,15 @@ impl<M: HdaMmio, D: HdaDmaPool> IntelHdaDriver<M, D> {
         self.gain = self.gain.unmuted();
     }
 
-    /// Reads hardware `SD_LPIB` and refills the cyclic PCM ring from `source` up to the low-latency
-    /// lead window (~42 ms), returning the number of stereo 16-bit frames written.
+    /// Reads hardware `SD_LPIB`, refills the cyclic PCM ring from `source` up to the target lead
+    /// window (`~85 ms`), and advances the zero-stall non-blocking headphone jack poller, returning
+    /// the number of stereo 16-bit frames written.
     pub fn pump(&mut self, source: &mut dyn AudioSource) -> Result<usize, HdaFault> {
-        self.ring
-            .refill(&self.mmio, &mut self.dma, self.gain, source)
+        let frames = self
+            .ring
+            .refill(&self.mmio, &mut self.dma, self.gain, source)?;
+        self.router.poll_jack(&mut self.mmio, &mut self.dma, frames);
+        Ok(frames)
     }
 
     /// Cleanly halts the output stream DMA engine and disables CORB/RIRB DMA so shared DMA pages
@@ -890,10 +1517,62 @@ const fn select_ring_size(szcap: u8) -> Option<(u8, u16)> {
 }
 
 fn delay_ns(clock: &dyn NanoClock, duration_ns: u64) {
+    // Deadline-only wait (no iteration cap): a fixed `MAX_POLL_ITERS` bound silently truncated
+    // the `35 ms` jack-sense settle and `80 ms` headphone ramp steps on real HPET hardware.
     let start = clock.now_ns();
-    for _ in 0..MAX_POLL_ITERS {
-        if clock.now_ns().saturating_sub(start) >= duration_ns {
-            break;
+    while clock.now_ns().saturating_sub(start) < duration_ns {
+        core::hint::spin_loop();
+    }
+}
+
+/// Runs a timed Audio Function Group `D3 -> D0` power cycle (mirroring every Linux
+/// runtime-resume seen in the Surface Pro 3 `ftrace`, where `GET_POWER_STATE` reports
+/// `PS-SettingsReset = 0x400` right before the 3.5 mm headphone amp becomes audible) and returns
+/// the raw firmware-handoff `GET_POWER_STATE` word read before the cycle.
+fn cycle_afg_power<M: HdaMmio, D: HdaDmaPool>(
+    verbs: &mut VerbTransportState,
+    mmio: &mut M,
+    dma: &mut D,
+    clock: &dyn NanoClock,
+    codec: u8,
+    afg: u8,
+) -> u32 {
+    let boot_power = {
+        let mut session = verbs.session(mmio, dma, clock);
+        let state = session
+            .send_verb(HdaVerb::cmd12(codec, afg, VERB_GET_POWER_STATE, 0))
+            .unwrap_or(0);
+        let _ = session.send_verb(HdaVerb::cmd12(codec, afg, VERB_SET_POWER_STATE, 0x03));
+        state
+    };
+    wait_afg_power(verbs, mmio, dma, clock, codec, afg, 0x03);
+    delay_ns(clock, AFG_D3_HOLD_NS);
+    {
+        let mut session = verbs.session(mmio, dma, clock);
+        let _ = session.send_verb(HdaVerb::cmd12(codec, afg, VERB_SET_POWER_STATE, 0x00));
+    }
+    wait_afg_power(verbs, mmio, dma, clock, codec, afg, 0x00);
+    delay_ns(clock, AFG_D0_SETTLE_NS);
+    boot_power
+}
+
+/// Polls `GET_POWER_STATE` until the AFG's actual power state (bits `7:4`) equals `target`.
+fn wait_afg_power<M: HdaMmio, D: HdaDmaPool>(
+    verbs: &mut VerbTransportState,
+    mmio: &mut M,
+    dma: &mut D,
+    clock: &dyn NanoClock,
+    codec: u8,
+    afg: u8,
+    target: u32,
+) {
+    let start = clock.now_ns();
+    while clock.now_ns().saturating_sub(start) < AFG_POWER_TIMEOUT_NS {
+        let mut session = verbs.session(mmio, dma, clock);
+        match session.send_verb(HdaVerb::cmd12(codec, afg, VERB_GET_POWER_STATE, 0)) {
+            Some(state) if ((state >> 4) & 0x0F) == target => return,
+            Some(_) => {}
+            None => return,
         }
     }
 }
