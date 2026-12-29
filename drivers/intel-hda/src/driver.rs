@@ -513,8 +513,8 @@ impl JackPollState {
 }
 
 /// Linux `6.8` Realtek ALC288 resume sequence captured on the real Surface Pro 3 with audible
-/// 3.5 mm headphones (`sp3-hda-trace/02-plug-in-headphones.txt` @ `134.083654`), split at the
-/// two timed waits. Codec address bits `31:28` are `0` and get OR-ed with the live codec address.
+/// 3.5 mm headphones (`docs/hardware/surface-pro3/hda-trace/02-plug-in-headphones.txt` @
+/// `134.083654`), split at the two timed waits. Codec address bits `31:28` are `0` and get OR-ed with the live codec address.
 /// Phase 1: AFG + all 16 power-controllable widgets to `D0`, then every pin's `PIN_WIDGET_CTRL`
 /// to its Linux idle target (`Pin 0x21 = 0x00` before the `32 ms` jack-sense settle).
 const ALC288_LINUX_PHASE1: [u32; 27] = [

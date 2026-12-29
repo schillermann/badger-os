@@ -1,0 +1,38 @@
+--- ./sp3-headphone-dump/sp3-codec-speakers.txt	2026-12-28 23:09:52.438104764 +0100
++++ ./sp3-headphone-dump/sp3-codec-headphones.txt	2026-12-28 23:10:12.928351730 +0100
+@@ -28,7 +28,7 @@
+     ControlAmp: chs=3, dir=Out, idx=0, ofs=0
+   Device: name="ALC288 Analog", type="Audio", device=0
+   Amp-Out caps: ofs=0x7f, nsteps=0x7f, stepsize=0x01, mute=0
+-  Amp-Out vals:  [0x00 0x00]
++  Amp-Out vals:  [0x71 0x71]
+   Converter: stream=5, channel=0
+   PCM:
+     rates [0x60]: 44100 48000
+@@ -40,7 +40,7 @@
+   Control: name="Speaker Playback Volume", index=0, device=0
+     ControlAmp: chs=3, dir=Out, idx=0, ofs=0
+   Amp-Out caps: ofs=0x7f, nsteps=0x7f, stepsize=0x01, mute=0
+-  Amp-Out vals:  [0x3b 0x3b]
++  Amp-Out vals:  [0x00 0x00]
+   Converter: stream=5, channel=0
+   PCM:
+     rates [0x60]: 44100 48000
+@@ -160,7 +160,7 @@
+   Control: name="Speaker Playback Switch", index=0, device=0
+     ControlAmp: chs=3, dir=Out, idx=0, ofs=0
+   Amp-Out caps: ofs=0x00, nsteps=0x00, stepsize=0x00, mute=1
+-  Amp-Out vals:  [0x00 0x00]
++  Amp-Out vals:  [0x80 0x80]
+   Pincap 0x00010010: OUT EAPD
+   EAPD 0x2: EAPD
+   Pin Default 0x90170110: [Fixed] Speaker at Int N/A
+@@ -262,7 +262,7 @@
+   Control: name="Headphone Playback Switch", index=0, device=0
+     ControlAmp: chs=3, dir=Out, idx=0, ofs=0
+   Amp-Out caps: ofs=0x00, nsteps=0x00, stepsize=0x00, mute=1
+-  Amp-Out vals:  [0x80 0x80]
++  Amp-Out vals:  [0x00 0x00]
+   Pincap 0x0000001c: OUT HP Detect
+   Pin Default 0x03211020: [Jack] HP Out at Ext Left
+     Conn = 1/8, Color = Black

@@ -1,0 +1,7 @@
+=== Node 0x21 (3.5 mm HP Out) GET_PIN_SENSE ===
+nid = 0x21, verb = 0xf09, param = 0x0
+value = 0x0
+
+=== Node 0x18 (3.5 mm Combo Mic) GET_PIN_SENSE ===
+nid = 0x18, verb = 0xf09, param = 0x0
+value = 0x0

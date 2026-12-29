@@ -1,0 +1,11 @@
+--- ./sp3-headphone-dump/sp3-coefs-speakers.txt	2026-12-28 23:09:53.501854047 +0100
++++ ./sp3-headphone-dump/sp3-coefs-headphones.txt	2026-12-28 23:10:13.951118279 +0100
+@@ -40,7 +40,7 @@
+ coef 0x27 = 0x0
+ coef 0x28 = 0x0
+ coef 0x29 = 0x0
+-coef 0x2a = 0x8f18
++coef 0x2a = 0x8f08
+ coef 0x2b = 0xc50
+ coef 0x2c = 0xe
+ coef 0x2d = 0x1020

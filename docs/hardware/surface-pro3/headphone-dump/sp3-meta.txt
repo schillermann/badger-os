@@ -1,0 +1,7 @@
+timestamp_utc=2026-12-28T22:10:14Z
+kernel=6.8.0-149-generic
+codec_file=/proc/asound/card0/codec#0
+hwdev=/dev/snd/hwC0D0
+plug_type=3-pole TRS (headphones only)
+speakers_heard=j
+headphones_heard=j
