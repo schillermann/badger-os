@@ -37,6 +37,8 @@ Gilt für jedes Problem, das **nur auf echter Hardware** auftritt (Audio, Input,
 | Deaktivieren = auskommentieren + Marker (`// BISECT:`, `// AB-TEST`) | sichtbar im Diff, leicht rückgängig |
 | Test-Branches müssen `cargo xtask verify-host` bestehen | sonst testet man Build-Fehler statt Hardware |
 | Mensch nach jedem Test: `git switch main` | Doku-Commits landeten sonst auf Test-Branch |
+| KI baut Test-Branches in eigenem `git worktree` (z. B. `../badger-ab`), schaltet **nie** den gemeinsamen Checkout um | Mensch und KI teilen sich den Checkout; ein `git switch` des Menschen verschob sonst uncommittete KI-Änderungen |
+| Test-Branch erst committen/pushen, wenn `verify-host` ✅ (`… \| tail` verschluckt Exit-Codes!) | ein roter Branch wurde sonst trotzdem gepusht |
 | Feste Szenario-Matrix pro Runde (z. B. Boot ohne/mit Gerät, Hotplug ein/aus) | Ergebnisse vergleichbar |
 
 ## Wire-Vergleich im Fake (Beweis „verhaltensgleich“)
