@@ -6,8 +6,9 @@ use std::process::ExitCode;
 use crate::cargo::{
     ArtifactProfile, DebugProfile, HostSuite, HostVerifyGate, KernelCompilation, LinuxDesktop,
     LinuxShell, LinuxSimulation, QualityGate, ReleaseProfile, RiscvKernelCompilation,
-    UefiEspImageTask, VirtualBoxImageTask, WatchedBuild, WatchedLimineBuild, WatchedRiscvBuild,
-    WatchedUefiStubBuild, WatchedUserX86Build, WatchedX86Build, WorkspaceCheck, X86UsbImageTask,
+    RpiZeroImageTask, UefiEspImageTask, VirtualBoxImageTask, WatchedBuild, WatchedLimineBuild,
+    WatchedRiscvBuild, WatchedUefiStubBuild, WatchedUserX86Build, WatchedX86Build, WorkspaceCheck,
+    X86UsbImageTask,
 };
 use crate::policy::WorkspacePolicyAudit;
 use crate::qemu::{
@@ -26,6 +27,7 @@ SUBCOMMANDS:
     build         Compile `adapter-aarch64` [profile-desktop] for `aarch64-unknown-none`
     build-headless Compile `adapter-aarch64` [profile-headless] for `aarch64-unknown-none`
     build-riscv64 Compile `adapter-riscv64` for `riscv64gc-unknown-none-elf`
+    build-rpi-zero Compile `adapter-rpi-zero` (BCM2835 ARMv6) -> `target/badger-rpi-zero/{kernel.img,config.txt}`
     build-x86_64  Compile `adapter-x86_64` [profile-desktop] for `x86_64-unknown-none`
     build-x86_64-headless Compile `adapter-x86_64` [profile-headless] for `x86_64-unknown-none`
     build-uefi-stub Compile `boot-uefi-x86_64` [profile-desktop] PE32+ stub (`x86_64-unknown-uefi` -> `bootx64.efi`)
@@ -166,6 +168,14 @@ impl<'a> CliTask<'a> {
             "build" => WatchedBuild::new(self.workspace, profile).perform(),
             "build-headless" => WatchedBuild::headless(self.workspace, profile).perform(),
             "build-riscv64" => WatchedRiscvBuild::new(self.workspace, profile).perform(),
+            "build-rpi-zero" => TimedTask::new(
+                "Raspberry Pi Zero Rev 1.3 (BCM2835 ARMv6) kernel.img",
+                AnnouncedTask::new(
+                    "Building Badger OS PlayStation Console Desktop for Raspberry Pi Zero Rev 1.3 (`target/badger-rpi-zero/kernel.img`)",
+                    RpiZeroImageTask::new(self.workspace, profile),
+                ),
+            )
+            .perform(),
             "build-x86_64" => WatchedX86Build::new(self.workspace, profile).perform(),
             "build-x86_64-headless" => WatchedX86Build::headless(self.workspace, profile).perform(),
             "build-uefi-stub" => WatchedUefiStubBuild::new(self.workspace, profile).perform(),

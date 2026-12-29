@@ -17,6 +17,7 @@
 
 pub mod board;
 pub mod dma;
+pub mod framebuffer;
 pub mod gpio;
 pub mod mailbox;
 pub mod mmio;
@@ -30,6 +31,9 @@ pub use dma::{
     BcmDma, ChannelScopedDma, CountedDma, DmaChannelId, DmaControlBlock, DmaTransferReceipt,
     DmaTransferRequest, Dreq, FakeSocDma, QuotaLimitedDma, RpiDmaFault, SafeSocDma, SocDma,
     TransferMode,
+};
+pub use framebuffer::{
+    FramebufferFault, HdmiFramebufferInfo, HdmiFramebufferRequest, PixelOrder, VideoCoreDisplay,
 };
 pub use gpio::{
     BcmGpio, BcmPullStyle, CountedGpio, FakeGpio, GpioBank, GpioFault, GpioPin, PinFunction,

@@ -13,6 +13,8 @@ use core::fmt;
 /// Supported Raspberry Pi hardware generations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RpiModel {
+    /// Raspberry Pi Zero Rev 1.3 (`BCM2835`, 32-bit ARMv6, peripherals at `0x2000_0000`).
+    PiZero,
     /// Raspberry Pi 3 Model B / B+ / Zero 2 W (`BCM2837`, peripherals at `0x3F00_0000`).
     Pi3B,
     /// Raspberry Pi 4 Model B / Pi 400 / CM4 (`BCM2711`, peripherals at `0xFE00_0000`, GIC-400).
@@ -24,6 +26,7 @@ pub enum RpiModel {
 impl fmt::Display for RpiModel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::PiZero => f.write_str("Raspberry Pi Zero Rev 1.3 (BCM2835)"),
             Self::Pi3B => f.write_str("Raspberry Pi 3 (BCM2837)"),
             Self::Pi4B => f.write_str("Raspberry Pi 4 (BCM2711)"),
             Self::Pi5 => f.write_str("Raspberry Pi 5 (BCM2712 + RP1)"),
@@ -102,6 +105,25 @@ impl BoardProfile {
         }
     }
 
+    /// Secondary constructor for Raspberry Pi Zero Rev 1.3 (`BCM2835`, 32-bit ARMv6).
+    #[must_use]
+    pub const fn pi_zero() -> Self {
+        Self::new(
+            RpiModel::PiZero,
+            0x2000_0000,
+            0x2020_0000,
+            0x2000_b880,
+            0x2000_7000,
+            0x2030_0000,
+            0x2020_1000,
+            GpioPullArchitecture::Bcm2835Legacy,
+            54,
+            0x4000_0000,
+            15,
+            IommuSupport::Absent,
+        )
+    }
+
     /// Secondary constructor for Raspberry Pi 3 (`BCM2837`).
     #[must_use]
     pub const fn pi3b() -> Self {
@@ -163,6 +185,7 @@ impl BoardProfile {
     #[must_use]
     pub const fn for_model(model: RpiModel) -> Self {
         match model {
+            RpiModel::PiZero => Self::pi_zero(),
             RpiModel::Pi3B => Self::pi3b(),
             RpiModel::Pi4B => Self::pi4b(),
             RpiModel::Pi5 => Self::pi5(),
@@ -178,6 +201,8 @@ impl BoardProfile {
             Some(Self::pi4b())
         } else if label.contains("Pi 3") || label.contains("bcm2837") {
             Some(Self::pi3b())
+        } else if label.contains("Pi Zero") || label.contains("bcm2835") {
+            Some(Self::pi_zero())
         } else {
             None
         }

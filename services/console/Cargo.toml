@@ -1,0 +1,12 @@
+[package]
+name = "badger-console"
+version = "0.1.0"
+edition = "2021"
+description = "Hardware-blind, pure no_std, forbid(unsafe_code) PlayStation-style console desktop with game preview tiles, procedural cover art, and live gameplay screenshots"
+license = "MIT"
+
+[dependencies]
+badger-abi = { path = "../../abi" }
+badger-bomberman = { path = "../../apps/bomberman" }
+badger-compositor = { path = "../compositor" }
+badger-pacman = { path = "../../apps/pacman" }

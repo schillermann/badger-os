@@ -58,6 +58,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "adapter-rpi-zero"
+version = "0.1.0"
+dependencies = [
+ "badger-compositor",
+ "badger-console",
+ "badger-dma",
+ "badger-rpi",
+]
+
+[[package]]
 name = "adapter-x86_64"
 version = "0.1.0"
 dependencies = [
@@ -145,6 +155,16 @@ dependencies = [
  "badger-abi",
  "badger-intent",
  "badger-workspace",
+]
+
+[[package]]
+name = "badger-console"
+version = "0.1.0"
+dependencies = [
+ "badger-abi",
+ "badger-bomberman",
+ "badger-compositor",
+ "badger-pacman",
 ]
 
 [[package]]

@@ -304,6 +304,8 @@ impl Task for ClippyAudit<'_> {
                 "--exclude",
                 "adapter-riscv64",
                 "--exclude",
+                "adapter-rpi-zero",
+                "--exclude",
                 "adapter-x86_64",
                 "--exclude",
                 "boot-limine-x86_64",
@@ -515,6 +517,8 @@ impl Task for HostClippyAudit<'_> {
                 "adapter-aarch64",
                 "--exclude",
                 "adapter-riscv64",
+                "--exclude",
+                "adapter-rpi-zero",
                 "--exclude",
                 "adapter-x86_64",
                 "--exclude",
@@ -1357,6 +1361,8 @@ impl Task for WorkspaceCheck<'_> {
                 "--exclude",
                 "adapter-riscv64",
                 "--exclude",
+                "adapter-rpi-zero",
+                "--exclude",
                 "adapter-x86_64",
                 "--exclude",
                 "boot-limine-x86_64",
@@ -1503,6 +1509,8 @@ impl<'a> HostSuite<'a> {
                 "adapter-aarch64",
                 "--exclude",
                 "adapter-riscv64",
+                "--exclude",
+                "adapter-rpi-zero",
                 "--exclude",
                 "adapter-x86_64",
                 "--exclude",
@@ -2467,6 +2475,94 @@ impl<P: ArtifactProfile> Task for LinuxDesktop<'_, P> {
             .map(OsString::from)
             .collect();
         DynamicProcess::new(self.workspace, "cargo", args).perform()
+    }
+}
+
+/// Raspberry Pi Zero Rev 1.3 (`BCM2835`, 32-bit ARMv6) SD-card firmware `config.txt` tuned for
+/// 720p60 HDMI TV output.
+const RPI_ZERO_CONFIG_TXT: &str = "\
+# Badger OS PlayStation Console Desktop (Raspberry Pi Zero Rev 1.3 / BCM2835)
+kernel=kernel.img
+hdmi_force_hotplug=1
+hdmi_group=1
+hdmi_mode=4
+disable_overscan=1
+gpu_mem=64
+";
+
+/// Compiles `adapter-rpi-zero` for 32-bit ARMv6 (`armv6-none-eabi`) and emits
+/// `target/badger-rpi-zero/{kernel.img,config.txt}` ready for a Raspberry Pi Zero Rev 1.3 SD card.
+pub struct RpiZeroImageTask<'a, P> {
+    workspace: &'a Path,
+    profile: P,
+}
+
+impl<'a, P> RpiZeroImageTask<'a, P> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(workspace: &'a Path, profile: P) -> Self {
+        Self { workspace, profile }
+    }
+}
+
+impl<P: ArtifactProfile> Task for RpiZeroImageTask<'_, P> {
+    fn perform(&self) -> Result<(), String> {
+        let mut args: Vec<OsString> = vec![
+            OsString::from("build"),
+            OsString::from("-p"),
+            OsString::from("adapter-rpi-zero"),
+            OsString::from("--target"),
+            OsString::from("armv6-none-eabi"),
+            OsString::from("-Z"),
+            OsString::from("build-std=core,compiler_builtins"),
+            OsString::from("-Z"),
+            OsString::from("build-std-features=compiler-builtins-mem"),
+        ];
+        for flag in self.profile.cargo_flags() {
+            args.push(OsString::from(*flag));
+        }
+
+        let status = std::process::Command::new("cargo")
+            .current_dir(self.workspace)
+            .env("RUSTC_BOOTSTRAP", "1")
+            .env(
+                "RUSTFLAGS",
+                "-C link-arg=-Ttargets/raspi-zero-armv6.ld -C link-arg=--nmagic",
+            )
+            .args(&args)
+            .status()
+            .map_err(|err| format!("failed to launch cargo for adapter-rpi-zero: {err}"))?;
+        if !status.success() {
+            return Err(format!(
+                "adapter-rpi-zero build failed with status {status}"
+            ));
+        }
+
+        let elf_path =
+            self.profile
+                .binary_path(self.workspace, "armv6-none-eabi", "adapter-rpi-zero");
+        let out_dir = self.workspace.join("target").join("badger-rpi-zero");
+        fs::create_dir_all(&out_dir)
+            .map_err(|err| format!("failed to create {}: {err}", out_dir.display()))?;
+        let kernel_img = out_dir.join("kernel.img");
+        let objcopy = std::process::Command::new("rust-objcopy")
+            .current_dir(self.workspace)
+            .args([
+                OsString::from("-O"),
+                OsString::from("binary"),
+                elf_path.into_os_string(),
+                kernel_img.clone().into_os_string(),
+            ])
+            .status()
+            .map_err(|err| format!("failed to launch rust-objcopy: {err}"))?;
+        if !objcopy.success() {
+            return Err(format!("rust-objcopy failed with status {objcopy}"));
+        }
+
+        let config_path = out_dir.join("config.txt");
+        fs::write(&config_path, RPI_ZERO_CONFIG_TXT)
+            .map_err(|err| format!("failed to write {}: {err}", config_path.display()))?;
+        Ok(())
     }
 }
 

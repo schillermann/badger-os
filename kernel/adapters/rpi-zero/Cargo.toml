@@ -1,0 +1,12 @@
+[package]
+name = "adapter-rpi-zero"
+version = "0.1.0"
+edition = "2021"
+description = "Bare-metal 32-bit ARMv6 (BCM2835) Raspberry Pi Zero Rev 1.3 kernel adapter booting the Badger OS PlayStation-style HDMI console desktop"
+license = "MIT"
+
+[dependencies]
+badger-compositor = { path = "../../../services/compositor" }
+badger-console = { path = "../../../services/console" }
+badger-dma = { path = "../../../dma" }
+badger-rpi = { path = "../../../drivers/rpi" }

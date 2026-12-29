@@ -38,7 +38,7 @@ pub const CODE_RESPONSE_ERR: u32 = 0x8000_0001;
 pub const TAG_RESPONSE_BIT: u32 = 1 << 31;
 
 /// Maximum 32-bit words in a stack-allocated [`MailboxMessage`].
-pub const MAX_MAILBOX_WORDS: usize = 32;
+pub const MAX_MAILBOX_WORDS: usize = 40;
 
 /// Well-known VideoCore Property Tags (Raspberry Pi Firmware Mailbox Property Interface).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -60,6 +60,26 @@ pub enum PropertyTag {
     GetTemperature = 0x0003_0006,
     /// Set clock rate in Hz (`0x0003_8002`).
     SetClockRate = 0x0003_8002,
+    /// Allocate HDMI/display framebuffer (`0x0004_0001`).
+    AllocateBuffer = 0x0004_0001,
+    /// Blank or unblank HDMI display (`0x0004_0002`).
+    BlankScreen = 0x0004_0002,
+    /// Query physical display `(width, height)` (`0x0004_0003`).
+    GetPhysicalSize = 0x0004_0003,
+    /// Query framebuffer scanline pitch in bytes (`0x0004_0008`).
+    GetPitch = 0x0004_0008,
+    /// Set physical display `(width, height)` (`0x0004_8003`).
+    SetPhysicalSize = 0x0004_8003,
+    /// Set virtual framebuffer `(width, height)` (`0x0004_8004`).
+    SetVirtualSize = 0x0004_8004,
+    /// Set framebuffer bits per pixel (`0x0004_8005`).
+    SetDepth = 0x0004_8005,
+    /// Set framebuffer pixel order (`0 = BGR`, `1 = RGB`) (`0x0004_8006`).
+    SetPixelOrder = 0x0004_8006,
+    /// Set framebuffer alpha mode (`0x0004_8007`).
+    SetAlphaMode = 0x0004_8007,
+    /// Set virtual framebuffer `(x, y)` viewport offset (`0x0004_8009`).
+    SetVirtualOffset = 0x0004_8009,
 }
 
 impl PropertyTag {
@@ -81,6 +101,16 @@ impl PropertyTag {
             0x0003_0002 => Some(Self::GetClockRate),
             0x0003_0006 => Some(Self::GetTemperature),
             0x0003_8002 => Some(Self::SetClockRate),
+            0x0004_0001 => Some(Self::AllocateBuffer),
+            0x0004_0002 => Some(Self::BlankScreen),
+            0x0004_0003 => Some(Self::GetPhysicalSize),
+            0x0004_0008 => Some(Self::GetPitch),
+            0x0004_8003 => Some(Self::SetPhysicalSize),
+            0x0004_8004 => Some(Self::SetVirtualSize),
+            0x0004_8005 => Some(Self::SetDepth),
+            0x0004_8006 => Some(Self::SetPixelOrder),
+            0x0004_8007 => Some(Self::SetAlphaMode),
+            0x0004_8009 => Some(Self::SetVirtualOffset),
             _ => None,
         }
     }
@@ -189,6 +219,13 @@ impl MailboxMessage {
         let copy_len = payload.len().min(MAX_MAILBOX_WORDS - 6);
         words[5..5 + copy_len].copy_from_slice(&payload[..copy_len]);
         words[total_words - 1] = 0; // End tag
+        Self { words }
+    }
+
+    /// Constructs a [`MailboxMessage`] from pre-encoded 32-bit words (for atomic multi-tag
+    /// VideoCore transactions such as HDMI framebuffer allocation).
+    #[must_use]
+    pub const fn from_raw_words(words: [u32; MAX_MAILBOX_WORDS]) -> Self {
         Self { words }
     }
 
@@ -617,46 +654,108 @@ impl PropertyMailbox for FakeMailbox {
             self.transient_timeouts -= 1;
             return Err(MailboxFault::Timeout);
         }
-        let tag = msg.primary_tag_id();
+        let total_words = msg.byte_len() / 4;
         let words = msg.words_mut();
-        match PropertyTag::from_id(tag) {
-            Some(PropertyTag::GetFirmwareRevision) => {
-                words[4] = TAG_RESPONSE_BIT | 4;
-                words[5] = 0x65a0_2026;
+        let mut cursor = 2usize;
+        let mut fb_w = 1280u32;
+        let mut fb_h = 720u32;
+        let mut fb_vh = 720u32;
+        let mut fb_bpp = 32u32;
+
+        while cursor < total_words {
+            let tag = words[cursor];
+            if tag == 0 {
+                break;
             }
-            Some(PropertyTag::GetBoardModel) => {
-                words[4] = TAG_RESPONSE_BIT | 4;
-                words[5] = 0x0000_0011;
-            }
-            Some(PropertyTag::GetBoardRevision) => {
-                words[4] = TAG_RESPONSE_BIT | 4;
-                words[5] = self.board_revision;
-            }
-            Some(PropertyTag::GetArmMemory) => {
-                words[4] = TAG_RESPONSE_BIT | 8;
-                words[5] = 0x0000_0000;
-                words[6] = self.arm_mem_size;
-            }
-            Some(PropertyTag::SetPowerState) => {
-                words[4] = TAG_RESPONSE_BIT | 8;
-                words[6] &= 0x1; // reflects ON/OFF state bit
-            }
-            Some(PropertyTag::GetClockRate) => {
-                words[4] = TAG_RESPONSE_BIT | 8;
-                words[6] = self.emmc_clock_hz;
-            }
-            Some(PropertyTag::SetClockRate) => {
-                words[4] = TAG_RESPONSE_BIT | 8;
-                self.emmc_clock_hz = words[6];
-            }
-            Some(PropertyTag::GetTemperature) => {
-                words[4] = TAG_RESPONSE_BIT | 8;
-                words[6] = self.temperature_millic;
-            }
-            None => {
+            if cursor + 3 > total_words {
                 words[1] = CODE_RESPONSE_ERR;
-                return Err(MailboxFault::FirmwareRejected(CODE_RESPONSE_ERR));
+                return Err(MailboxFault::MalformedMessage);
             }
+            let buf_bytes = words[cursor + 1] as usize;
+            let buf_words = buf_bytes.div_ceil(4);
+            let val = cursor + 3;
+            if val + buf_words > total_words {
+                words[1] = CODE_RESPONSE_ERR;
+                return Err(MailboxFault::MalformedMessage);
+            }
+            match PropertyTag::from_id(tag) {
+                Some(PropertyTag::GetFirmwareRevision) => {
+                    words[cursor + 2] = TAG_RESPONSE_BIT | 4;
+                    words[val] = 0x65a0_2026;
+                }
+                Some(PropertyTag::GetBoardModel) => {
+                    words[cursor + 2] = TAG_RESPONSE_BIT | 4;
+                    words[val] = 0x0000_0011;
+                }
+                Some(PropertyTag::GetBoardRevision) => {
+                    words[cursor + 2] = TAG_RESPONSE_BIT | 4;
+                    words[val] = self.board_revision;
+                }
+                Some(PropertyTag::GetArmMemory) => {
+                    words[cursor + 2] = TAG_RESPONSE_BIT | 8;
+                    words[val] = 0x0000_0000;
+                    words[val + 1] = self.arm_mem_size;
+                }
+                Some(PropertyTag::SetPowerState) => {
+                    words[cursor + 2] = TAG_RESPONSE_BIT | 8;
+                    words[val + 1] &= 0x1;
+                }
+                Some(PropertyTag::GetClockRate) => {
+                    words[cursor + 2] = TAG_RESPONSE_BIT | 8;
+                    words[val + 1] = self.emmc_clock_hz;
+                }
+                Some(PropertyTag::SetClockRate) => {
+                    words[cursor + 2] = TAG_RESPONSE_BIT | 8;
+                    self.emmc_clock_hz = words[val + 1];
+                }
+                Some(PropertyTag::GetTemperature) => {
+                    words[cursor + 2] = TAG_RESPONSE_BIT | 8;
+                    words[val + 1] = self.temperature_millic;
+                }
+                Some(PropertyTag::GetPhysicalSize) => {
+                    words[cursor + 2] = TAG_RESPONSE_BIT | 8;
+                    words[val] = fb_w;
+                    words[val + 1] = fb_h;
+                }
+                Some(PropertyTag::SetPhysicalSize) => {
+                    words[cursor + 2] = TAG_RESPONSE_BIT | 8;
+                    fb_w = words[val];
+                    fb_h = words[val + 1];
+                }
+                Some(PropertyTag::SetVirtualSize) => {
+                    words[cursor + 2] = TAG_RESPONSE_BIT | 8;
+                    fb_vh = words[val + 1];
+                }
+                Some(PropertyTag::SetDepth) => {
+                    words[cursor + 2] = TAG_RESPONSE_BIT | 4;
+                    fb_bpp = words[val];
+                }
+                Some(
+                    PropertyTag::SetPixelOrder
+                    | PropertyTag::SetAlphaMode
+                    | PropertyTag::BlankScreen,
+                ) => {
+                    words[cursor + 2] = TAG_RESPONSE_BIT | 4;
+                }
+                Some(PropertyTag::SetVirtualOffset) => {
+                    words[cursor + 2] = TAG_RESPONSE_BIT | 8;
+                }
+                Some(PropertyTag::AllocateBuffer) => {
+                    words[cursor + 2] = TAG_RESPONSE_BIT | 8;
+                    let pitch = fb_w.saturating_mul(fb_bpp / 8);
+                    words[val] = 0x4E80_0000; // Realistic BCM2835 bus alias framebuffer address
+                    words[val + 1] = pitch.saturating_mul(fb_vh);
+                }
+                Some(PropertyTag::GetPitch) => {
+                    words[cursor + 2] = TAG_RESPONSE_BIT | 4;
+                    words[val] = fb_w.saturating_mul(fb_bpp / 8);
+                }
+                None => {
+                    words[1] = CODE_RESPONSE_ERR;
+                    return Err(MailboxFault::FirmwareRejected(CODE_RESPONSE_ERR));
+                }
+            }
+            cursor = val + buf_words;
         }
         words[1] = CODE_RESPONSE_OK;
         Ok(())

@@ -1,0 +1,624 @@
+//! Game catalog, immutable game metadata, procedural zero-heap cover art, and deterministic
+//! live gameplay screenshot snapshots for the Badger OS PlayStation-style console desktop.
+
+use badger_abi::LanguageTag;
+use badger_bomberman::{
+    BombermanSession, BOMBERMAN_SURFACE_ID, SURFACE_HEIGHT as BOMBERMAN_H,
+    SURFACE_WIDTH as BOMBERMAN_W,
+};
+use badger_compositor::{AppInput, Color, GlyphMap, MediaSurfaceSource, UppercaseAsciiGlyphs};
+use badger_pacman::{
+    PacmanSession, PACMAN_SURFACE_ID, SURFACE_HEIGHT as PACMAN_H, SURFACE_WIDTH as PACMAN_W,
+};
+
+/// Procedural cover art width in pixels (16:10 box-art ratio).
+pub const COVER_WIDTH: u32 = 240;
+/// Procedural cover art height in pixels (16:10 box-art ratio).
+pub const COVER_HEIGHT: u32 = 150;
+/// Number of gameplay preview screenshots shown for the selected game tile.
+pub const SCREENSHOT_COUNT: usize = 3;
+
+/// Stable cover art surface ID for Pac-Man (`"PCVR"`).
+pub const PACMAN_COVER_ID: u32 = 0x5043_5652;
+/// Stable cover art surface ID for Bomberman (`"BCVR"`).
+pub const BOMBERMAN_COVER_ID: u32 = 0x4243_5652;
+
+/// Unique identifier for a game installed in the console launcher.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GameId {
+    /// Classic arcade maze chase (`badger-pacman`).
+    Pacman,
+    /// Classic 2D SNES-style 4-player arena battle (`badger-bomberman`).
+    Bomberman,
+}
+
+impl GameId {
+    /// Ordered list of all built-in games in the console launcher.
+    pub const ALL: [Self; 2] = [Self::Pacman, Self::Bomberman];
+
+    /// Immutable display metadata for this game.
+    #[must_use]
+    pub const fn metadata(self) -> GameMetadata {
+        match self {
+            Self::Pacman => GameMetadata::new(
+                self,
+                "PAC-MAN",
+                "ARCADE  ·  1 SPIELER",
+                "FRISS ALLE PUNKTE UND WEICHE DEN GEISTERN AUS",
+                Color::rgb(0xFF, 0xD2, 0x1E),
+                PACMAN_COVER_ID,
+                PACMAN_SURFACE_ID,
+                PACMAN_W as u32,
+                PACMAN_H as u32,
+            ),
+            Self::Bomberman => GameMetadata::new(
+                self,
+                "BOMBERMAN",
+                "ACTION  ·  1-4 SPIELER",
+                "SNES-ARENA MIT BIS ZU 4 GAMEPADS ODER CPU-GEGNERN",
+                Color::rgb(0xFF, 0x6A, 0x24),
+                BOMBERMAN_COVER_ID,
+                BOMBERMAN_SURFACE_ID,
+                BOMBERMAN_W,
+                BOMBERMAN_H,
+            ),
+        }
+    }
+
+    /// Short caption for each of the 3 preview screenshots.
+    #[must_use]
+    pub const fn screenshot_caption(self, slot: usize) -> &'static str {
+        match (self, slot) {
+            (Self::Pacman, 0) => "LABYRINTH START",
+            (Self::Pacman, 1) => "GEISTERJAGD",
+            (Self::Pacman, _) => "POWER-PELLET",
+            (Self::Bomberman, 0) => "ARENA START",
+            (Self::Bomberman, 1) => "BOMBEN LEGEN",
+            (Self::Bomberman, _) => "EXPLOSIONEN",
+        }
+    }
+}
+
+/// Immutable value object describing one game tile in the console launcher.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GameMetadata {
+    id: GameId,
+    title: &'static str,
+    subtitle: &'static str,
+    tagline: &'static str,
+    accent: Color,
+    cover_surface_id: u32,
+    game_surface_id: u32,
+    game_width: u32,
+    game_height: u32,
+}
+
+impl GameMetadata {
+    /// Code-free primary constructor.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub const fn new(
+        id: GameId,
+        title: &'static str,
+        subtitle: &'static str,
+        tagline: &'static str,
+        accent: Color,
+        cover_surface_id: u32,
+        game_surface_id: u32,
+        game_width: u32,
+        game_height: u32,
+    ) -> Self {
+        Self {
+            id,
+            title,
+            subtitle,
+            tagline,
+            accent,
+            cover_surface_id,
+            game_surface_id,
+            game_width,
+            game_height,
+        }
+    }
+
+    /// Game identifier.
+    #[must_use]
+    pub const fn id(self) -> GameId {
+        self.id
+    }
+
+    /// Display title.
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        self.title
+    }
+
+    /// Short genre & player count subtitle.
+    #[must_use]
+    pub const fn subtitle(self) -> &'static str {
+        self.subtitle
+    }
+
+    /// One-line description shown when the tile is selected.
+    #[must_use]
+    pub const fn tagline(self) -> &'static str {
+        self.tagline
+    }
+
+    /// Signature accent color for this game's tile glow and badges.
+    #[must_use]
+    pub const fn accent(self) -> Color {
+        self.accent
+    }
+
+    /// [`MediaSurfaceSource`] ID for this game's procedural cover art.
+    #[must_use]
+    pub const fn cover_surface_id(self) -> u32 {
+        self.cover_surface_id
+    }
+
+    /// [`MediaSurfaceSource`] ID for live gameplay and screenshots.
+    #[must_use]
+    pub const fn game_surface_id(self) -> u32 {
+        self.game_surface_id
+    }
+
+    /// Native gameplay surface width in pixels.
+    #[must_use]
+    pub const fn game_width(self) -> u32 {
+        self.game_width
+    }
+
+    /// Native gameplay surface height in pixels.
+    #[must_use]
+    pub const fn game_height(self) -> u32 {
+        self.game_height
+    }
+}
+
+/// Polymorphic zero-heap cover-art renderer for all built-in console games.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BuiltinCoverArt;
+
+impl BuiltinCoverArt {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl MediaSurfaceSource for BuiltinCoverArt {
+    fn sample(&self, surface_id: u32, x: u32, y: u32) -> Color {
+        if x >= COVER_WIDTH || y >= COVER_HEIGHT {
+            return Color::rgb(0, 0, 0);
+        }
+        match surface_id {
+            PACMAN_COVER_ID => sample_pacman_cover(x, y),
+            BOMBERMAN_COVER_ID => sample_bomberman_cover(x, y),
+            _ => Color::rgb(0, 0, 0),
+        }
+    }
+}
+
+/// Holds 3 deterministically stepped in-game snapshots for the currently selected game so
+/// screenshots render authentic gameplay frames with zero static bitmap storage.
+#[allow(clippy::large_enum_variant)]
+pub enum GamePreviewReel {
+    /// Three live-stepped Pac-Man gameplay snapshots.
+    Pacman([PacmanSession; SCREENSHOT_COUNT]),
+    /// Three live-stepped Bomberman gameplay snapshots.
+    Bomberman([BombermanSession; SCREENSHOT_COUNT]),
+}
+
+impl GamePreviewReel {
+    /// Builds 3 deterministic gameplay screenshots for `game` in `language`.
+    #[must_use]
+    pub fn for_game(game: GameId, language: LanguageTag) -> Self {
+        match game {
+            GameId::Pacman => Self::Pacman(build_pacman_screenshots(language)),
+            GameId::Bomberman => Self::Bomberman(build_bomberman_screenshots(language)),
+        }
+    }
+
+    /// Which game this preview reel represents.
+    #[must_use]
+    pub const fn game(&self) -> GameId {
+        match self {
+            Self::Pacman(_) => GameId::Pacman,
+            Self::Bomberman(_) => GameId::Bomberman,
+        }
+    }
+
+    /// Native `(surface_id, width, height)` of the screenshots in this reel.
+    #[must_use]
+    pub const fn surface_spec(&self) -> (u32, u32, u32) {
+        match self {
+            Self::Pacman(_) => (PACMAN_SURFACE_ID, PACMAN_W as u32, PACMAN_H as u32),
+            Self::Bomberman(_) => (BOMBERMAN_SURFACE_ID, BOMBERMAN_W, BOMBERMAN_H),
+        }
+    }
+
+    /// Returns a `&dyn MediaSurfaceSource` for screenshot slot `0..SCREENSHOT_COUNT`.
+    #[must_use]
+    pub fn screenshot(&self, index: usize) -> &dyn MediaSurfaceSource {
+        let clamped = if index < SCREENSHOT_COUNT {
+            index
+        } else {
+            SCREENSHOT_COUNT - 1
+        };
+        match self {
+            Self::Pacman(shots) => &shots[clamped],
+            Self::Bomberman(shots) => &shots[clamped],
+        }
+    }
+}
+
+fn build_pacman_screenshots(language: LanguageTag) -> [PacmanSession; SCREENSHOT_COUNT] {
+    // Shot 1: Opening maze chase with Pac-Man moving left and dots lined up.
+    let mut shot0 = PacmanSession::with_language(language);
+    let _ = shot0.handle_input(AppInput::ArrowLeft);
+    for _ in 0..14 {
+        let _ = shot0.step_tick();
+    }
+
+    // Shot 2: Mid-maze action with Pac-Man turning up/right and ghosts emerging.
+    let mut shot1 = PacmanSession::with_language(language);
+    let _ = shot1.handle_input(AppInput::ArrowRight);
+    for _ in 0..24 {
+        let _ = shot1.step_tick();
+    }
+    let _ = shot1.handle_input(AppInput::ArrowUp);
+    for _ in 0..28 {
+        let _ = shot1.step_tick();
+    }
+
+    // Shot 3: Deeper chase toward upper corners / power-pellet corridor.
+    let mut shot2 = PacmanSession::with_language(language);
+    let _ = shot2.handle_input(AppInput::ArrowLeft);
+    for _ in 0..26 {
+        let _ = shot2.step_tick();
+    }
+    let _ = shot2.handle_input(AppInput::ArrowUp);
+    for _ in 0..42 {
+        let _ = shot2.step_tick();
+    }
+    let _ = shot2.handle_input(AppInput::ArrowLeft);
+    for _ in 0..24 {
+        let _ = shot2.step_tick();
+    }
+
+    [shot0, shot1, shot2]
+}
+
+fn build_bomberman_screenshots(language: LanguageTag) -> [BombermanSession; SCREENSHOT_COUNT] {
+    // Shot 1: Fresh SNES arena with all 4 players in their starting corners.
+    let mut shot0 = BombermanSession::with_language_and_gamepads(language, 0);
+    shot0.step_once();
+
+    // Shot 2: Active movement & bomb placement in the arena.
+    let mut shot1 = BombermanSession::with_language_and_gamepads(language, 0);
+    let _ = shot1.handle_input(AppInput::ArrowRight);
+    for _ in 0..12 {
+        shot1.step_once();
+    }
+    let _ = shot1.handle_input(AppInput::Char(' '));
+    let _ = shot1.handle_input(AppInput::ArrowLeft);
+    for _ in 0..14 {
+        shot1.step_once();
+    }
+
+    // Shot 3: Mid-round explosions & flames clearing soft brick blocks.
+    let mut shot2 = BombermanSession::with_language_and_gamepads(language, 0);
+    let _ = shot2.handle_input(AppInput::ArrowRight);
+    for _ in 0..10 {
+        shot2.step_once();
+    }
+    let _ = shot2.handle_input(AppInput::Char(' '));
+    let _ = shot2.handle_input(AppInput::ArrowLeft);
+    for _ in 0..10 {
+        shot2.step_once();
+    }
+    let _ = shot2.handle_input(AppInput::ArrowDown);
+    for _ in 0..56 {
+        shot2.step_once();
+    }
+
+    [shot0, shot1, shot2]
+}
+
+// ---------------------------------------------------------------------------
+// Procedural Cover Art: Pac-Man (240x150)
+// ---------------------------------------------------------------------------
+
+fn sample_pacman_cover(x: u32, y: u32) -> Color {
+    let top_bg = Color::rgb(0x06, 0x0A, 0x20);
+    let bot_bg = Color::rgb(0x10, 0x1E, 0x54);
+    let mut color = top_bg.lerp(bot_bg, y, COVER_HEIGHT);
+
+    // Subtle arcade neon-blue maze rails top & bottom.
+    let wall_glow = Color::rgb(0x28, 0x6C, 0xFF);
+    let wall_inner = Color::rgb(0x0C, 0x1B, 0x52);
+    if ((10..=16).contains(&y) || (98..=104).contains(&y)) && (12..COVER_WIDTH - 12).contains(&x) {
+        color = if y == 10 || y == 16 || y == 98 || y == 104 || x == 12 || x == COVER_WIDTH - 13 {
+            wall_glow
+        } else {
+            wall_inner
+        };
+    }
+
+    // Golden pellets along the chase corridor.
+    let pellet_y = 58u32;
+    for px in [94u32, 110, 126] {
+        let dx = x.abs_diff(px);
+        let dy = y.abs_diff(pellet_y);
+        if dx * dx + dy * dy <= 10 {
+            color = Color::rgb(0xFF, 0xE6, 0xAE);
+        }
+    }
+
+    // Large iconic Pac-Man on the left (center 56, 58, radius 26) chomping right.
+    let pm_cx = 56i32;
+    let pm_cy = 58i32;
+    let dx = x as i32 - pm_cx;
+    let dy = y as i32 - pm_cy;
+    let dist2 = dx * dx + dy * dy;
+    if dist2 <= 26 * 26 {
+        let in_mouth = dx > 2 && dy.abs() * 10 < dx * 7;
+        if !in_mouth {
+            color = if dist2 > 23 * 23 {
+                Color::rgb(0xE8, 0xA8, 0x00)
+            } else {
+                Color::rgb(0xFF, 0xDC, 0x16)
+            };
+        }
+    }
+
+    // Four classic ghosts lined up on the right (Blinky, Pinky, Inky, Clyde).
+    let ghosts: [(i32, i32, Color); 4] = [
+        (150, 56, Color::rgb(0xFF, 0x2A, 0x2A)),
+        (174, 62, Color::rgb(0xFF, 0x8A, 0xC8)),
+        (198, 56, Color::rgb(0x28, 0xE2, 0xF8)),
+        (220, 62, Color::rgb(0xFF, 0x9C, 0x24)),
+    ];
+    for (gx, gy, body) in ghosts {
+        if let Some(c) = sample_cover_ghost(x as i32 - gx, y as i32 - gy, body) {
+            color = c;
+        }
+    }
+
+    // Bold title banner "PAC-MAN" at the bottom.
+    if let Some(c) = sample_cover_title(
+        "PAC-MAN",
+        x,
+        y,
+        118,
+        3,
+        Color::rgb(0xFF, 0xDC, 0x16),
+        Color::rgb(0x16, 0x28, 0x6E),
+    ) {
+        color = c;
+    }
+
+    color
+}
+
+fn sample_cover_ghost(dx: i32, dy: i32, body: Color) -> Option<Color> {
+    if dx.abs() > 10 || !(-11..=11).contains(&dy) {
+        return None;
+    }
+    let in_dome = dy <= 0 && (dx * dx + dy * dy <= 100);
+    let in_skirt = dy > 0 && dy <= 10 && dx.abs() <= 10 && !(dy > 8 && ((dx + 10) / 4) % 2 == 1);
+    if !in_dome && !in_skirt {
+        return None;
+    }
+    // Two white eyes with blue pupils looking left toward Pac-Man.
+    for ex in [-4i32, 4i32] {
+        let edx = dx - ex;
+        let edy = dy + 2;
+        if edx * edx + edy * edy <= 9 {
+            let pdx = dx - (ex - 1);
+            if pdx * pdx + edy * edy <= 2 {
+                return Some(Color::rgb(0x12, 0x2C, 0xA8));
+            }
+            return Some(Color::rgb(0xF8, 0xFA, 0xFF));
+        }
+    }
+    Some(body)
+}
+
+// ---------------------------------------------------------------------------
+// Procedural Cover Art: Bomberman (240x150)
+// ---------------------------------------------------------------------------
+
+fn sample_bomberman_cover(x: u32, y: u32) -> Color {
+    // Vibrant SNES battle arena grass checkerboard backdrop.
+    let tile_x = x / 16;
+    let tile_y = y / 16;
+    let grass_a = Color::rgb(0x36, 0x8E, 0x3C);
+    let grass_b = Color::rgb(0x2D, 0x7A, 0x34);
+    let mut color = if (tile_x + tile_y).is_multiple_of(2) {
+        grass_a
+    } else {
+        grass_b
+    };
+
+    // Dark vignette along top & bottom for box-art drama.
+    if y < 18 {
+        color = Color::rgb(0x10, 0x1A, 0x24).lerp(color, y, 18);
+    } else if y > 102 {
+        color = color.lerp(Color::rgb(0x0E, 0x12, 0x1C), y - 102, COVER_HEIGHT - 102);
+    }
+
+    // Stone pillar frame accents in the upper corners.
+    if (12..34).contains(&y) && ((12..34).contains(&x) || (206..228).contains(&x)) {
+        color = if y < 16 {
+            Color::rgb(0xC8, 0xD2, 0xDC)
+        } else if y > 30 {
+            Color::rgb(0x4E, 0x58, 0x64)
+        } else {
+            Color::rgb(0x8E, 0x9A, 0xA6)
+        };
+    }
+
+    // Fiery cross-explosion burst on the right (center 172, 56).
+    let ex = x as i32 - 172;
+    let ey = y as i32 - 56;
+    let edist2 = ex * ex + ey * ey;
+    let on_cross = (ex.abs() <= 10 && ey.abs() <= 38) || (ey.abs() <= 10 && ex.abs() <= 38);
+    if on_cross || edist2 <= 24 * 24 {
+        if edist2 <= 10 * 10
+            || (ex.abs() <= 4 && ey.abs() <= 26)
+            || (ey.abs() <= 4 && ex.abs() <= 26)
+        {
+            color = Color::rgb(0xFF, 0xFC, 0xC8);
+        } else if edist2 <= 18 * 18
+            || (ex.abs() <= 7 && ey.abs() <= 32)
+            || (ey.abs() <= 7 && ex.abs() <= 32)
+        {
+            color = Color::rgb(0xFF, 0xB4, 0x24);
+        } else {
+            color = Color::rgb(0xE8, 0x3A, 0x18);
+        }
+    }
+
+    // Round classic bomb at (128, 66), radius 16.
+    let bx = x as i32 - 128;
+    let by = y as i32 - 66;
+    let bdist2 = bx * bx + by * by;
+    if bdist2 <= 16 * 16 {
+        let shine_dx = bx + 5;
+        let shine_dy = by + 5;
+        color = if shine_dx * shine_dx + shine_dy * shine_dy <= 14 {
+            Color::rgb(0x8A, 0x9E, 0xBE)
+        } else if bdist2 > 14 * 14 {
+            Color::rgb(0x0B, 0x0E, 0x16)
+        } else {
+            Color::rgb(0x20, 0x28, 0x3A)
+        };
+    } else if (126..=131).contains(&x) && (44..=51).contains(&y) {
+        // Fuse & glowing spark.
+        color = if y <= 46 {
+            Color::rgb(0xFF, 0xF0, 0x58)
+        } else {
+            Color::rgb(0xD4, 0xA4, 0x5A)
+        };
+    }
+
+    // White Bomberman hero on the left (center 68, 58).
+    if let Some(c) = sample_cover_bomberman(x as i32 - 68, y as i32 - 58) {
+        color = c;
+    }
+
+    // Bold title banner "BOMBERMAN" at the bottom.
+    if let Some(c) = sample_cover_title(
+        "BOMBERMAN",
+        x,
+        y,
+        118,
+        3,
+        Color::rgb(0xFF, 0xE2, 0x48),
+        Color::rgb(0x8A, 0x20, 0x10),
+    ) {
+        color = c;
+    }
+
+    color
+}
+
+fn sample_cover_bomberman(dx: i32, dy: i32) -> Option<Color> {
+    // Pink antenna pom-pom on top.
+    if dx * dx + (dy + 31) * (dy + 31) <= 25 {
+        return Some(Color::rgb(0xF0, 0x58, 0x94));
+    }
+    if dx.abs() <= 2 && (-26..=-20).contains(&dy) {
+        return Some(Color::rgb(0xE8, 0xEC, 0xF4));
+    }
+    // White rounded helmet.
+    let head_dy = dy + 8;
+    if dx * dx + head_dy * head_dy <= 17 * 17 {
+        // Visor face window.
+        if dx.abs() <= 10 && (-12..=-2).contains(&dy) {
+            if (dx == -4 || dx == 4) && (-10..=-5).contains(&dy) {
+                return Some(Color::rgb(0x14, 0x18, 0x24));
+            }
+            return Some(Color::rgb(0xFF, 0xDC, 0xB8));
+        }
+        return Some(Color::rgb(0xF6, 0xF8, 0xFC));
+    }
+    // Classic blue suit torso + pink belt/boots.
+    if dx.abs() <= 11 && (9..=24).contains(&dy) {
+        if (15..=17).contains(&dy) {
+            return Some(Color::rgb(0x18, 0x20, 0x30));
+        }
+        return Some(Color::rgb(0x32, 0x6C, 0xD8));
+    }
+    if (dx.abs() >= 3 && dx.abs() <= 10) && (25..=31).contains(&dy) {
+        return Some(Color::rgb(0xF0, 0x58, 0x94));
+    }
+    None
+}
+
+/// Renders centered uppercase pixel text with a 1-step drop shadow for procedural box art.
+fn sample_cover_title(
+    text: &str,
+    x: u32,
+    y: u32,
+    top_y: u32,
+    scale: u32,
+    fg: Color,
+    shadow: Color,
+) -> Option<Color> {
+    let chars = text.len() as u32;
+    if chars == 0 || scale == 0 {
+        return None;
+    }
+    let step = 6 * scale;
+    let total_w = chars * step - scale;
+    let left_x = COVER_WIDTH.saturating_sub(total_w) / 2;
+    let glyphs = UppercaseAsciiGlyphs::new();
+
+    if sample_text_hit(&glyphs, text, x, y, left_x, top_y, scale) {
+        return Some(fg);
+    }
+    if x >= scale
+        && y >= scale
+        && sample_text_hit(&glyphs, text, x - scale, y - scale, left_x, top_y, scale)
+    {
+        return Some(shadow);
+    }
+    None
+}
+
+fn sample_text_hit(
+    glyphs: &UppercaseAsciiGlyphs,
+    text: &str,
+    x: u32,
+    y: u32,
+    left_x: u32,
+    top_y: u32,
+    scale: u32,
+) -> bool {
+    let step = 6 * scale;
+    if x < left_x || y < top_y {
+        return false;
+    }
+    let rel_x = x - left_x;
+    let rel_y = y - top_y;
+    let row = rel_y / scale;
+    if row >= 7 {
+        return false;
+    }
+    let char_idx = (rel_x / step) as usize;
+    let local_x = rel_x % step;
+    if local_x >= 5 * scale {
+        return false;
+    }
+    let Some(ch) = text.as_bytes().get(char_idx).copied().map(char::from) else {
+        return false;
+    };
+    let Some(glyph) = glyphs.glyph(ch) else {
+        return false;
+    };
+    glyph.is_lit(local_x / scale, row)
+}
