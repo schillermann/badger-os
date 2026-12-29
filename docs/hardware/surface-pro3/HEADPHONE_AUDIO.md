@@ -26,7 +26,8 @@ Auf der echten Hardware bestätigt (Build mit Diagnose-Code, vor dem Aufräumen)
 ## 2. Was den Durchbruch gebracht hat
 
 > **Kurzfassung:**
-> 1. Badger spielt beim ALC288 die exakte Linux-Befehlsfolge nach, einschließlich der Eingangs-Pins, des Eingangswählers `0x22`, des Aufnahme-Wandlers `0x09` und der Mischer.
+> 1. Badger spielt beim ALC288 die Linux-Befehlsfolge nach (Strom + Pin-Parken → Sense → HP-Rampe → Pin/EAPD-Restore).
+>    Die Eingangs-Pins, der Eingangswähler `0x22`, der ADC `0x09` und die Mischer sind laut Bisektion **nicht** nötig (Abschnitt 8).
 > 2. Der Audio-Controller nimmt jetzt Meldungen an, die der Chip von sich aus schickt (`GCTL.UNSOL`).
 >
 > **A/B-Test (2026-12-29): Die Linux-Befehlsfolge (1) ist die Lösung.** Nur mit der Befehlsfolge
@@ -35,13 +36,12 @@ Auf der echten Hardware bestätigt (Build mit Diagnose-Code, vor dem Aufräumen)
 
 Details:
 
-1. **Exakte Replay der Linux-Verb-Sequenz** für ALC288 in `AudioRouter::init`
-   ([`replay_linux_alc288`](../../../drivers/intel-hda/src/driver.rs), Tabellen `ALC288_LINUX_PHASE1` / `ALC288_LINUX_PHASE3`),
+1. **Replay der Linux-Verb-Sequenz** für ALC288 in `AudioRouter::init`
+   ([`replay_linux_alc288`](../../../drivers/intel-hda/src/driver.rs), benannte Verbs, Konstanten `ALC288_D0_WIDGETS` / `ALC288_PARKED_PINS`),
    aus [`hda-trace/02-plug-in-headphones.txt`](hda-trace/02-plug-in-headphones.txt) @ `134.083654`:
-   - Phase 1: AFG + alle 16 Widgets `D0`, alle Pin-Ctls auf Linux-Idle (`0x21 = 0x00`) → `32 ms` → `GET_PIN_SENSE`
+   - Phase 1: AFG + alle 16 Widgets `D0`, Pins `0x12/0x13/0x14/0x17/0x19/0x1a/0x21` → `PIN_WIDGET_CTRL = 0x00` → `32 ms` → `GET_PIN_SENSE`
    - HP-Rampe: `0x40` → `80 ms` → `0xB000` → `80 ms` → `0xC0`
-   - Phase 3: komplette Pin/Mixer/ADC/EAPD-Restore inkl. bisher fehlender Teile
-     (Input-Pins `0x12/0x19/0x1a/0x1d/0x1e`, Selector `0x22 = 5`, ADC `0x09`, Mixer `0x0b` inkl. Beep-Input, EAPD `0x14`/`0x17`)
+   - Phase 3: HP Conn-Sel `0`, Lautsprecher `0x14` Pin-Ctl `0x40` / Conn-Sel `1` / Amp-Out mute, HP Unsol `0x81`, EAPD `0x14`/`0x17`
    - DAC-Stream/Format/Gain-Verbs (`0x02`/`0x03`) bewusst **weggelassen** (Badger setzt Stream-Tag 1 @ 0 dB selbst)
    - Danach: wenn nicht eingesteckt → Lautsprecher `0x14` wieder unmuten
 2. **`GCTL.UNSOL` (Bit 8)** wird beim Controller-Reset gesetzt (wie Linux `azx_init_chip`), [regs.rs `GCTL_UNSOL`](../../../drivers/intel-hda/src/regs.rs).
@@ -63,20 +63,17 @@ Details:
 
 ## 4. Offene Punkte
 
-1. **Aufgeräumten Build einmal auf Hardware gegenprüfen** – das Aufräumen (Abschnitt 3 „Wieder entfernt“) wurde nur host-seitig verifiziert (`cargo xtask verify-host` ✅), noch nicht auf dem Surface:
-   ```bash
-   cargo xtask usb-image --release
-   ```
-   Die 4 Szenarien aus Abschnitt 1 kurz wiederholen.
+1. ~~Aufgeräumten Build auf Hardware gegenprüfen~~ ✅ `main` @ `430f68f` (Replay + UNSOL), alle 4 Szenarien (2026-12-29).
+   **Offen:** Build mit benannten Verbs (Abschnitt 8) einmal auf Hardware bestätigen.
 2. ~~Committen~~ ✅ `357f3e2` (Quellcode); Referenzdaten nach `docs/hardware/surface-pro3/` archiviert, alte Root-Handoffs/Dumps gelöscht.
 3. ~~Ursache eingrenzen~~ ✅ A/B-Test: **Replay** ist die Lösung (Abschnitt 7).
-   **Optional – Replay eingrenzen:** das entscheidende Widget in `ALC288_LINUX_PHASE3` finden und als benannte Verbs übernehmen (Abschnitt 7, „Replay eingrenzen“).
+   ~~Replay eingrenzen~~ ✅ G1–G5 überflüssig, Roh-Tabellen durch benannte Verbs ersetzt (Abschnitt 8).
 4. **Optional – Live-Hotplug-Pfad:** `poll_jack()` nutzt beim Einstecken noch die kurze 3-Schritt-Rampe (nicht die volle Replay). Funktioniert laut Test, ggf. später vereinheitlichen.
 5. **Optional – Generalität:** Replay ist strikt auf `vendor_id == 0x10EC_0288` begrenzt; andere Codecs nutzen weiter den generischen Pfad. Die Replay-Tabellen sind Surface-Pro-3-spezifisch (Pin-NIDs) – falls weitere ALC288-Geräte auftauchen, prüfen.
 
 ## 5. Wichtige Erkenntnisse (für spätere Debug-Sessions)
 
-- **Codec-State war längst identisch zu Linux** (Pin `0x21 = c0/00/s1/00`, DAC `0x02 = 10/7f/0011`, `COEF 0x10 = 1822`, 127/128 COEFs gleich) – trotzdem stumm. Erst die *vollständige* Sequenz (inkl. Input-/ADC-/Selector-Widgets) bzw. `GCTL.UNSOL` half.
+- **Codec-State war längst identisch zu Linux** (Pin `0x21 = c0/00/s1/00`, DAC `0x02 = 10/7f/0011`, `COEF 0x10 = 1822`, 127/128 COEFs gleich) – trotzdem stumm. Erst die Linux-Sequenz half – **nicht** wegen Input-/ADC-/Selector-/Mixer-Widgets (Bisektion, Abschnitt 8), sondern wegen Phase 1 / Rampe / Pin-Restore.
 - **`COEF 0x67` Bit 0** ist read-only. Unter Linux `1` = ausgesteckt, `0` = eingesteckt; unter Badger blieb es auch im funktionierenden Build `1111` → **kein verlässlicher Indikator**.
 - **ACPI hilft nicht:** `\_SB.PCI0.HDEF._PS0/_PS3` sind leer, Power-Resource `PAUD` ist ein No-Op. Kein externer GPIO/Amp.
 - **Niemals `/dev/port` gepuffert lesen** – das hat das Surface unter Linux komplett eingefroren (Python-`read()` liest KiB-weise fremde I/O-Ports vorab). Das Skript (`collect-acpi-gpio.sh`) nutzt jetzt standardmäßig nur debugfs/pinctrl.
@@ -174,3 +171,24 @@ zusätzlich nötig sind, ist ungeklärt:
 - Gelöscht: `SURFACE_PRO3_{AUDIO,HEADPHONE,HEADPHONE_CLAUDE}_HANDOFF.md`, `sp3-codec-playing.txt`,
   `surface-pro3-audio-dump.txt` (Inhalt steckt in den Traces/Dumps bzw. in dieser Datei).
 - A/B-Ergebnis eingetragen ✅, Test-Branches gelöscht.
+
+---
+
+## 8. Bisektion der Replay (2026-12-29, Hardware)
+
+Alle Builds: **Boot mit Kopfhörer** + **Einstecken während Pac-Man** getestet.
+
+| Branch | Deaktiviert | Ergebnis |
+|---|---|---|
+| `main` (`430f68f`) | – | ✅ |
+| `ab/bisect-x-no-input` | G1 Input-Pins (`0x12/0x18`, Phase-1 `0x18/0x1d/0x1e`), G2 Selector `0x22`, G3 ADC `0x09` | ✅ |
+| `ab/bisect-y-no-mixer` | G4 Loopback-Mixer `0x0b`, G5 Mixer `0x0c`/`0x0d` | ✅ |
+| `ab/bisect-z-no-groups` | G1–G5 (32 Verbs) | ✅ |
+
+→ G1–G5 sind überflüssig. `replay_linux_alc288` sendet jetzt nur noch die Z-Sequenz als **benannte Verbs**
+(Phase 1 bit-identisch; Phase 3 ohne exakte Duplikate, L/R-Amp-Writes zu einem `0xB080` zusammengefasst).
+`ALC288_LINUX_PHASE1/3` und `send_raw_verbs` sind gelöscht.
+
+Noch ungeklärt (optional, weiter eingrenzbar): welcher der verbleibenden Schritte entscheidend ist –
+Phase-1-`D0`/Pin-Parken nach dem Codec-Setup, `32 ms`-Settle, oder der Phase-3-Restore.
+

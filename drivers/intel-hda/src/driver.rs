@@ -20,7 +20,8 @@ use crate::regs::{
     RIRBSTS_CLEAR_ALL, RIRBWP_RST, SD_CTL_HI_STRM_SHIFT, SD_CTL_RUN, SD_CTL_SRST, SD_OFF_BDLPL,
     SD_OFF_BDLPU, SD_OFF_CBL, SD_OFF_CTL_HI, SD_OFF_CTL_LO, SD_OFF_FMT, SD_OFF_LPIB, SD_OFF_LVI,
     SD_OFF_STS, SD_STS_CLEAR_ALL, VERB4_GET_PROC_COEF, VERB4_SET_COEF_INDEX, VERB_GET_PIN_SENSE,
-    VERB_GET_POWER_STATE, VERB_SET_PIN_WIDGET_CTRL, VERB_SET_POWER_STATE,
+    VERB_GET_POWER_STATE, VERB_SET_CONNECT_SEL, VERB_SET_EAPD_BTL, VERB_SET_PIN_WIDGET_CTRL,
+    VERB_SET_POWER_STATE, VERB_SET_UNSOLICITED_ENABLE,
 };
 
 /// Total contiguous 4 KiB DMA pages required by [`IntelHdaDriver`]:
@@ -512,107 +513,61 @@ impl JackPollState {
     }
 }
 
-/// Linux `6.8` Realtek ALC288 resume sequence captured on the real Surface Pro 3 with audible
-/// 3.5 mm headphones (`docs/hardware/surface-pro3/hda-trace/02-plug-in-headphones.txt` @
-/// `134.083654`), split at the two timed waits. Codec address bits `31:28` are `0` and get OR-ed with the live codec address.
-/// Phase 1: AFG + all 16 power-controllable widgets to `D0`, then every pin's `PIN_WIDGET_CTRL`
-/// to its Linux idle target (`Pin 0x21 = 0x00` before the `32 ms` jack-sense settle).
-const ALC288_LINUX_PHASE1: [u32; 27] = [
-    0x0017_0500,
-    0x0027_0500,
-    0x0037_0500,
-    0x0067_0500,
-    0x0087_0500,
-    0x0097_0500,
-    0x0117_0500,
-    0x0127_0500,
-    0x0137_0500,
-    0x0147_0500,
-    0x0177_0500,
-    0x0187_0500,
-    0x0197_0500,
-    0x01A7_0500,
-    0x01D7_0500,
-    0x01E7_0500,
-    0x0217_0500,
-    0x0127_0700,
-    0x0137_0700,
-    0x0147_0700,
-    0x0177_0700,
-    0x0187_0720,
-    0x0197_0700,
-    0x01A7_0700,
-    0x01D7_0720,
-    0x01E7_0740,
-    0x0217_0700,
+/// Realtek ALC288 widgets Linux `6.8` powers to `D0` on resume (AFG `0x01` + all 16
+/// power-controllable widgets), captured on the real Surface Pro 3 with audible 3.5 mm headphones
+/// (`docs/hardware/surface-pro3/hda-trace/02-plug-in-headphones.txt` @ `134.083654`).
+const ALC288_D0_WIDGETS: [u8; 17] = [
+    0x01, 0x02, 0x03, 0x06, 0x08, 0x09, 0x11, 0x12, 0x13, 0x14, 0x17, 0x18, 0x19, 0x1A, 0x1D, 0x1E,
+    0x21,
 ];
-/// Phase 3 (after the 3-step `0x40 -> 0xB000 -> 0xC0` headphone ramp): full Linux pin / mixer /
-/// ADC / EAPD restore with headphones active (`Pin 0x14` Amp-Out muted). DAC stream/format/gain
-/// verbs are intentionally omitted (Badger OS binds stream tag `1` at `0 dB` itself).
-const ALC288_LINUX_PHASE3: [u32; 43] = [
-    0x0217_0100,
-    0x0147_0740,
-    0x0147_0101,
-    0x0127_0720,
-    0x0187_0724,
-    0x0227_0105,
-    0x0093_5080,
-    0x0093_6080,
-    0x00B3_5080,
-    0x00B3_5180,
-    0x00B3_5280,
-    0x00B3_5380,
-    0x00B3_5400,
-    0x00B3_6080,
-    0x00B3_6180,
-    0x00B3_6280,
-    0x00B3_6380,
-    0x00B3_6400,
-    0x00C3_5000,
-    0x00C3_5180,
-    0x00C3_6000,
-    0x00C3_6180,
-    0x00D3_5000,
-    0x00D3_6000,
-    0x0123_5000,
-    0x0123_6000,
-    0x0127_0720,
-    0x0143_9080,
-    0x0143_A080,
-    0x0147_0101,
-    0x0147_0740,
-    0x0183_5000,
-    0x0183_6000,
-    0x0187_0724,
-    0x0187_0882,
-    0x0213_9000,
-    0x0213_A000,
-    0x0217_0100,
-    0x0217_07C0,
-    0x0217_0881,
-    0x0227_0105,
-    0x0147_0C02,
-    0x0177_0C02,
-];
+/// Surface Pro 3 ALC288 pins Linux parks at `PIN_WIDGET_CTRL = 0x00` before the jack-sense settle
+/// (speaker `0x14` and headphone `0x21` included; both are re-enabled afterwards).
+const ALC288_PARKED_PINS: [u8; 7] = [0x12, 0x13, 0x14, 0x17, 0x19, 0x1A, 0x21];
+/// Unused `[N/A]` ALC288 pin whose EAPD Linux enables alongside the speaker pin.
+const ALC288_AUX_EAPD_PIN: u8 = 0x17;
+/// Speaker pin connection index selecting `Mixer 0x0d -> DAC 0x03` on Surface Pro 3.
+const ALC288_SPEAKER_CONN_INDEX: u8 = 1;
+/// Headphone pin connection index selecting `Mixer 0x0c -> DAC 0x02` on Surface Pro 3.
+const ALC288_HEADPHONE_CONN_INDEX: u8 = 0;
+/// Headphone pin `SET_UNSOLICITED_ENABLE` payload (`enable | tag 1`).
+const ALC288_HEADPHONE_UNSOL: u8 = 0x81;
+/// Pin `PIN_WIDGET_CTRL` `OUT` (`0x40`).
+const PIN_CTL_OUT: u8 = 0x40;
+/// Pin `PIN_WIDGET_CTRL` `OUT | HP` (`0xC0`).
+const PIN_CTL_OUT_HP: u8 = 0xC0;
+/// `SET_EAPD_BTL` external amplifier power enable (`0x02`).
+const EAPD_ENABLE: u8 = 0x02;
 /// Linux waits `32 ms` between `Pin 0x21 PIN_WIDGET_CTRL = 0x00` and `GET_PIN_SENSE`.
 const LINUX_SENSE_SETTLE_NS: u64 = 32_000_000;
 
-/// Replays Linux's exact Realtek ALC288 headphone resume sequence (including its `32 ms` sense
-/// settle and `78 ms` / `81 ms` headphone-amp ramp gaps) and returns the `GET_PIN_SENSE` word.
+/// Replays Linux's Realtek ALC288 headphone resume sequence (including its `32 ms` sense settle and
+/// `78 ms` / `81 ms` headphone-amp ramp gaps) and returns the `GET_PIN_SENSE` word.
+///
+/// Hardware bisection on Surface Pro 3 (2026-12-29) proved the Linux input-pin, input-selector
+/// `0x22`, ADC `0x09` and mixer `0x0b`/`0x0c`/`0x0d` amp verbs unnecessary; only the steps below
+/// remain. DAC stream/format/gain verbs are omitted (Badger OS binds stream tag `1` at `0 dB`).
 fn replay_linux_alc288<M: HdaMmio, D: HdaDmaPool>(
     verbs: &mut VerbTransportState,
     mmio: &mut M,
     dma: &mut D,
     clock: &dyn NanoClock,
     codec: u8,
-    hp_pin: u8,
+    pins: (u8, u8),
 ) -> u32 {
+    let (spk_pin, hp_pin) = pins;
     {
+        // Phase 1: everything to `D0`, then park every pin (`Pin 0x21 = 0x00`) before sensing.
         let mut session = verbs.session(mmio, dma, clock);
-        send_raw_verbs(&mut session, codec, &ALC288_LINUX_PHASE1);
+        for &nid in &ALC288_D0_WIDGETS {
+            let _ = session.send_verb(HdaVerb::cmd12(codec, nid, VERB_SET_POWER_STATE, 0x00));
+        }
+        for &nid in &ALC288_PARKED_PINS {
+            let _ = session.send_verb(HdaVerb::cmd12(codec, nid, VERB_SET_PIN_WIDGET_CTRL, 0x00));
+        }
     }
     delay_ns(clock, LINUX_SENSE_SETTLE_NS);
     let sense = {
+        // Phase 2: sense the jack, then the 3-step capless headphone ramp `0x40 -> 0xB000 -> 0xC0`.
         let mut session = verbs.session(mmio, dma, clock);
         let sense = session
             .send_verb(HdaVerb::cmd12(codec, hp_pin, VERB_GET_PIN_SENSE, 0))
@@ -621,7 +576,7 @@ fn replay_linux_alc288<M: HdaMmio, D: HdaDmaPool>(
             codec,
             hp_pin,
             VERB_SET_PIN_WIDGET_CTRL,
-            0x40,
+            PIN_CTL_OUT,
         ));
         sense
     };
@@ -636,17 +591,37 @@ fn replay_linux_alc288<M: HdaMmio, D: HdaDmaPool>(
         codec,
         hp_pin,
         VERB_SET_PIN_WIDGET_CTRL,
-        0xC0,
+        PIN_CTL_OUT_HP,
     ));
-    send_raw_verbs(&mut session, codec, &ALC288_LINUX_PHASE3);
-    sense
-}
-
-/// Sends every raw verb in `table` (OR-ed with `codec << 28`), ignoring responses.
-fn send_raw_verbs(bus: &mut dyn CodecVerbBus, codec: u8, table: &[u32]) {
-    for &raw in table {
-        let _ = bus.send_verb(HdaVerb::from_raw(raw | (u32::from(codec & 0x0F) << 28)));
+    // Phase 3: headphones-active restore (speaker re-enabled but its Amp-Out muted), unsol, EAPD.
+    let restore = [
+        HdaVerb::cmd12(
+            codec,
+            hp_pin,
+            VERB_SET_CONNECT_SEL,
+            ALC288_HEADPHONE_CONN_INDEX,
+        ),
+        HdaVerb::cmd12(codec, spk_pin, VERB_SET_PIN_WIDGET_CTRL, PIN_CTL_OUT),
+        HdaVerb::cmd12(
+            codec,
+            spk_pin,
+            VERB_SET_CONNECT_SEL,
+            ALC288_SPEAKER_CONN_INDEX,
+        ),
+        HdaVerb::mute_output_amp(codec, spk_pin),
+        HdaVerb::cmd12(
+            codec,
+            hp_pin,
+            VERB_SET_UNSOLICITED_ENABLE,
+            ALC288_HEADPHONE_UNSOL,
+        ),
+        HdaVerb::cmd12(codec, spk_pin, VERB_SET_EAPD_BTL, EAPD_ENABLE),
+        HdaVerb::cmd12(codec, ALC288_AUX_EAPD_PIN, VERB_SET_EAPD_BTL, EAPD_ENABLE),
+    ];
+    for verb in restore {
+        let _ = session.send_verb(verb);
     }
+    sense
 }
 
 /// Immutable jack/power telemetry captured by [`AudioRouter`] for boot diagnostics.
@@ -689,8 +664,14 @@ impl AudioRouter {
         let is_alc288 = output.vendor_id() == 0x10EC_0288;
         if let (Some(spk_pin), Some(hp_pin)) = (pins.speaker_pin(), pins.headphone_pin()) {
             if spk_pin != hp_pin && is_alc288 {
-                last_sense =
-                    replay_linux_alc288(&mut verbs, mmio, dma, clock, output.codec_addr(), hp_pin);
+                last_sense = replay_linux_alc288(
+                    &mut verbs,
+                    mmio,
+                    dma,
+                    clock,
+                    output.codec_addr(),
+                    (spk_pin, hp_pin),
+                );
                 headphones_active = (last_sense & PIN_SENSE_PRESENCE) != 0;
                 if !headphones_active {
                     // Linux's captured sequence is the headphones-active state; restore speakers.
