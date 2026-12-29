@@ -1,0 +1,67 @@
+# Raspberry Pi Zero Rev 1.3 (BCM2835 ARMv6) – PlayStation-Konsolen-Desktop & HDMI-Bring-Up
+
+Dieses Dokument protokolliert Architektur, Umsetzungsstand und nächste Schritte für den **PlayStation-ähnlichen Konsolen-Desktop** (`badger-console`) auf dem **Raspberry Pi Zero Rev 1.3** (`BCM2835`, 32-Bit ARMv6) mit HDMI-Ausgabe an einen Fernseher.
+
+Alle Komponenten folgen [`PRINCIPLES.md`](../PRINCIPLES.md) (`R3`, `R8`, `R10`, `R13`, `R14`, `R15`, `R16`) und [`AGENTS.md`](../../AGENTS.md).
+
+---
+
+## Status-Übersicht
+
+| Phase | Bereich | Status | Verifikation |
+| :--- | :--- | :--- | :--- |
+| **Phase 1** | Hardware-unabhängiger PlayStation-Desktop (`services/console`) | **Fertig** (`e385a36`) | 4 Unit-/Pixel-Tests, `cargo xtask verify-host` & `policy` grün |
+| **Phase 2** | BCM2835 Board-Profil & VideoCore HDMI-Framebuffer (`drivers/rpi`) | **Fertig** (`e385a36`) | 15 Unit-Tests inkl. `FakeMailbox` 720p Double-Buffering |
+| **Phase 3** | Bare-Metal ARMv6 Adapter (`kernel/adapters/rpi-zero`) & `xtask build-rpi-zero` | **Fertig** (`e385a36`) | `kernel.img` (64 KiB) + Live-Boot in `qemu-system-arm -M raspi0` (`1280×720` HDMI) |
+| **Phase 4** | DWC2 USB-OTG Host-Treiber & HID-Gamepads (`drivers/usb-dwc2`) | **In Arbeit (nächster Schritt)** | `FakeDwc2Bus` Host-Tests + Integration in `adapter-rpi-zero` |
+| **Phase 5** | TV-Feinschliff, Performance-Profil & Real-Hardware-Test am Fernseher | **Offen** | SD-Karten-Boot auf Pi Zero Rev 1.3 + OTG-Gamepad |
+
+---
+
+## Checkliste
+
+### Phase 1: PlayStation-Konsolen-Desktop (`services/console`)
+- [x] Reines `#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap Crate `badger-console` (`services/console`) angelegt und in `xtask/src/policy.rs` (`SAFE_NO_STD_CRATES`) registriert.
+- [x] Schwarzer OLED-Hintergrund (`#000000`), PlayStation-Akzentrahmen für selektierte Kachel, Header mit Gamepad-Status & Footer mit Steuerungshinweisen (`ConsoleCompositor`).
+- [x] Prozedurale Zero-Heap-Cover-Art (`BuiltinCoverArt`) für **Pac-Man** und **Bomberman**.
+- [x] **3 echte Spiel-Screenshots** pro selektierter Kachel (`GamePreviewReel`), deterministisch aus `PacmanSession` und `BombermanSession` erzeugt und beim Kachel-Wechsel aktualisiert.
+- [x] Vollbild-Spielmodus mit zentriertem Seitenverhältnis + Rückkehr per `Start + Select` (Gamepad) oder `Esc`.
+- [x] Deterministische Unit- & Pixel-Snapshot-Tests (`cargo test -p badger-console`).
+
+### Phase 2: BCM2835 & VideoCore HDMI-Framebuffer (`drivers/rpi`)
+- [x] `RpiModel::PiZero` und `BoardProfile::pi_zero()` (`BCM2835`, Peripherie `0x2000_0000`, Mailbox `0x2000_B880`, UART0 `0x2020_1000`, DMA-Bus-Alias `0x4000_0000`).
+- [x] VideoCore-Framebuffer-Tags in `drivers/rpi/src/mailbox.rs` (`AllocateBuffer`, `SetPhysicalSize`, `SetVirtualSize`, `SetDepth`, `SetPixelOrder`, `GetPitch`, `SetVirtualOffset`, `BlankScreen`) + Multi-Tag-Unterstützung in `FakeMailbox`.
+- [x] `drivers/rpi/src/framebuffer.rs`: `HdmiFramebufferRequest`, `HdmiFramebufferInfo` (inkl. Bus-zu-ARM-Adressmaskierung `& 0x3FFF_FFFF`), `VideoCoreDisplay::allocate` & `set_virtual_offset`.
+
+### Phase 3: Bare-Metal ARMv6 Kernel-Adapter (`kernel/adapters/rpi-zero`)
+- [x] Linker-Skript `targets/raspi-zero-armv6.ld` (Load-Adresse `0x0000_8000`, 256 KiB Stack, `--nmagic`).
+- [x] `kernel/adapters/rpi-zero`: ARMv6-Boot-Shim (`_start`), MMIO + DMB/DSB, PL011 UART0, 1-MHz-System-Timer, 16-Byte-aligned `StaticSlotMailbox`, `VideoCoreHdmiFb` (BGR/RGB + Double-Buffering).
+- [x] `cargo xtask build-rpi-zero --release` erzeugt `target/badger-rpi-zero/kernel.img` und `target/badger-rpi-zero/config.txt` (720p60 HDMI-TV-Defaults).
+- [x] Live-Boot in `qemu-system-arm -M raspi0` verifiziert:
+  - `[badger-rpi-zero] HDMI ready: 1280x720 (virtual_h=1440, pitch=5120B, phys=0x1c100000, order=Bgr)`
+  - `[badger-rpi-zero] PlayStation Desktop rendered`
+
+### Phase 4: DWC2 USB-OTG Host-Treiber & USB-Gamepads (`drivers/usb-dwc2`)
+- [ ] Reines `#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap Crate `drivers/usb-dwc2` (`badger-usb-dwc2`), registriert in `xtask/src/policy.rs`.
+- [ ] Synopsys DWC2 Host-Mode-Initialisierung (`0x2098_0000` auf BCM2835) + VideoCore `SetPowerState(UsbHcd, On)`.
+- [ ] Root-Port-Reset, Low/Full/High-Speed-Erkennung, Control-Transfers (`GET_DESCRIPTOR`, `SET_ADDRESS`, `SET_CONFIGURATION`) und Interrupt-IN-Polling.
+- [ ] HID-Gamepad-Report-Dekodierung (Hama Black Force & Standard-USB-HID-Gamepads → `badger_compositor::GamepadState`) + optional USB-2.0-Hub-Unterstützung.
+- [ ] Deterministische `FakeDwc2Bus`-Tests auf dem Host + Integration in `kernel/adapters/rpi-zero`.
+
+### Phase 5: TV-Feinschliff & Hardware-Test
+- [ ] Optionales Performance-Profil (`640×360` / `960×540` Framebuffer + VideoCore-Hardware-Scaler auf 720p/1080p TV).
+- [ ] Hardware-Test auf dem echten **Raspberry Pi Zero Rev 1.3** am HDMI-Fernseher mit Micro-USB-OTG-Adapter & USB-Gamepad.
+
+---
+
+## SD-Karten-Anleitung (Raspberry Pi Zero Rev 1.3)
+
+1. Image bauen:
+   ```bash
+   cargo xtask build-rpi-zero --release
+   ```
+2. FAT32-Partition der microSD-Karte bestücken mit:
+   - Raspberry-Pi-Firmware: `bootcode.bin`, `start.elf`, `fixup.dat`
+   - `target/badger-rpi-zero/kernel.img`
+   - `target/badger-rpi-zero/config.txt`
+3. Mini-HDMI an den Fernseher anschließen und Pi Zero starten.
