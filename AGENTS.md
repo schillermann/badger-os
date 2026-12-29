@@ -78,6 +78,7 @@ Jump straight to the owning module before scanning the workspace:
 - **Compositor Rendering Layers & Surfaces:** `services/compositor/src/{surface.rs,font.rs,theme.rs,layer/,scene/}`
 - **Host Integration Tests (`adapter-linux-sim`):** `kernel/adapters/linux-sim/src/platform/tests/{core_ipc.rs,drivers_dma.rs,storage_services.rs,desktop_ui.rs,x86_64.rs}`
 - **Build & Policy Automation:** `xtask/src/{cli.rs,cargo.rs,policy.rs,qemu.rs}`
+- **Real-Hardware Debugging Playbook (A/B, bisection, wire-exact refactors):** `docs/hardware/DEBUGGING_PLAYBOOK.md`
 
 ---
 
