@@ -575,7 +575,8 @@ fn replay_linux_alc288<M: HdaMmio, D: HdaDmaPool>(
     }
     delay_ns(clock, LINUX_SENSE_SETTLE_NS);
     let sense = {
-        // Phase 2: sense the jack, then the 3-step capless headphone ramp `0x40 -> 0xB000 -> 0xC0`.
+        // Phase 2: sense the jack, then the 3-step capless headphone ramp
+        // `0x40 -> (0x9000, 0xA000) -> 0xC0`.
         let mut session = verbs.session(mmio, dma, clock);
         let sense = session
             .send_verb(HdaVerb::cmd12(codec, hp_pin, VERB_GET_PIN_SENSE, 0))
@@ -590,8 +591,12 @@ fn replay_linux_alc288<M: HdaMmio, D: HdaDmaPool>(
     };
     delay_ns(clock, HP_AMP_STEP_NS);
     {
+        // Hardware A/B proof on Surface Pro 3 ALC288 (2026-12-29, T1 ❌ / T2 ✅): Pin 0x21
+        // ignores combined L+R (`0xB000`) output-amp writes; separate single-channel writes
+        // (R `0x9000`, L `0xA000`) are required to unmute the headphone amp.
         let mut session = verbs.session(mmio, dma, clock);
-        let _ = session.send_verb(HdaVerb::unmute_output_amp(codec, hp_pin, 0));
+        let _ = session.send_verb(amp_out(codec, hp_pin, AMP_SET_OUT_RIGHT));
+        let _ = session.send_verb(amp_out(codec, hp_pin, AMP_SET_OUT_LEFT));
     }
     delay_ns(clock, HP_AMP_STEP_NS);
     let mut session = verbs.session(mmio, dma, clock);
@@ -601,10 +606,9 @@ fn replay_linux_alc288<M: HdaMmio, D: HdaDmaPool>(
         VERB_SET_PIN_WIDGET_CTRL,
         PIN_CTL_OUT_HP,
     ));
-    // Phase 3: Linux's headphones-active restore. Hardware bisection on Surface Pro 3 (2026-12-29):
-    // the per-channel headphone Amp-Out writes (R, then L) after the `0xC0` ramp step are
-    // required – without them the headphones stay silent even though the ramp already sent a
-    // combined `0xB000`. The trace's repeated speaker/headphone pin writes are not needed.
+    // Phase 3: Linux's minimal headphones-active restore (connection selects, speaker mute,
+    // headphone unsolicited enable, EAPD). Headphone amp unmute already ran per-channel in
+    // Phase 2 above.
     let hp_sel = HdaVerb::cmd12(
         codec,
         hp_pin,
@@ -623,8 +627,6 @@ fn replay_linux_alc288<M: HdaMmio, D: HdaDmaPool>(
         spk_ctl,
         spk_sel,
         HdaVerb::mute_output_amp(codec, spk_pin),
-        amp_out(codec, hp_pin, AMP_SET_OUT_RIGHT),
-        amp_out(codec, hp_pin, AMP_SET_OUT_LEFT),
         HdaVerb::cmd12(
             codec,
             hp_pin,

@@ -308,7 +308,8 @@ mod tests {
         pin21_sel: u8,
         pin21_ctrl: u8,
         pin21_eapd: u8,
-        pin21_out_unmuted: bool,
+        pin21_out_left_unmuted: bool,
+        pin21_out_right_unmuted: bool,
         pin21_plugged: bool,
         coef_index: u16,
         coefs: [u16; 128],
@@ -362,7 +363,8 @@ mod tests {
                 pin21_sel: 0,
                 pin21_ctrl: 0,
                 pin21_eapd: 0,
-                pin21_out_unmuted: false,
+                pin21_out_left_unmuted: false,
+                pin21_out_right_unmuted: false,
                 pin21_plugged: false,
                 coef_index: 0,
                 coefs,
@@ -370,6 +372,10 @@ mod tests {
                 afg_power: 0,
                 afg_d3_entries: 0,
             }
+        }
+
+        const fn pin21_out_unmuted(&self) -> bool {
+            self.pin21_out_left_unmuted && self.pin21_out_right_unmuted
         }
 
         fn sd0(&self) -> usize {
@@ -437,7 +443,21 @@ mod tests {
                     0x0c if is_in && idx == 0 && !muted => self.mixer0c_in0_unmuted = true,
                     0x0d if is_in && idx == 0 && !muted => self.mixer0d_in0_unmuted = true,
                     0x14 if is_out => self.pin14_out_unmuted = !muted,
-                    0x21 if is_out => self.pin21_out_unmuted = !muted,
+                    0x21 if is_out => {
+                        // Surface Pro 3 ALC288 quirk (A/B T1 ❌ / T2 ✅, 2026-12-29):
+                        // Pin 0x21 ignores combined L+R (`0xB000`) writes; only separate
+                        // single-channel writes (`0x9000` right, `0xA000` left) take effect.
+                        let left = (payload16 & (1 << 13)) != 0;
+                        let right = (payload16 & (1 << 12)) != 0;
+                        if left ^ right {
+                            if left {
+                                self.pin21_out_left_unmuted = !muted;
+                            }
+                            if right {
+                                self.pin21_out_right_unmuted = !muted;
+                            }
+                        }
+                    }
                     _ => {}
                 }
                 return 0;
@@ -688,7 +708,7 @@ mod tests {
         assert_eq!(c.pin21_sel, 0);
         assert_eq!(c.pin21_ctrl, 0xC0);
         assert_eq!(c.pin21_eapd, 0x00);
-        assert!(c.pin21_out_unmuted);
+        assert!(c.pin21_out_unmuted());
         assert!(!hda.headphones_active());
         assert_eq!(hda.last_pin_sense(), 0);
         // Unused [N/A] Pin 0x17 keeps Pin-ctls=0x00 while enabling EAPD=0x02 (matching Linux trace).
@@ -732,7 +752,7 @@ mod tests {
         assert_eq!(hda.last_pin_sense(), PIN_SENSE_PRESENCE);
         {
             let c = ctrl.borrow();
-            assert!(c.pin21_out_unmuted);
+            assert!(c.pin21_out_unmuted());
             assert!(!c.pin14_out_unmuted);
             assert_eq!(c.pin21_ctrl, 0xC0);
             assert_eq!(c.pin14_ctrl, 0x40);
@@ -754,7 +774,7 @@ mod tests {
         {
             let c = ctrl.borrow();
             assert!(c.pin14_out_unmuted);
-            assert!(c.pin21_out_unmuted);
+            assert!(c.pin21_out_unmuted());
             assert_eq!(c.pin21_ctrl, 0xC0);
             assert_eq!(c.pin14_ctrl, 0x40);
         }
@@ -773,7 +793,7 @@ mod tests {
         assert_eq!(hda.last_pin_sense(), PIN_SENSE_PRESENCE);
         {
             let c = ctrl.borrow();
-            assert!(c.pin21_out_unmuted);
+            assert!(c.pin21_out_unmuted());
             assert!(!c.pin14_out_unmuted);
             assert_eq!(c.pin21_ctrl, 0xC0);
             assert_eq!(c.pin14_ctrl, 0x40);
