@@ -15,6 +15,8 @@
 pub mod codec;
 pub mod driver;
 pub mod regs;
+mod router;
+mod transport;
 
 pub use codec::{CodecVerbBus, ConfiguredOutput, HdaCodec, JackPins};
 pub use driver::{
@@ -779,9 +781,15 @@ mod tests {
             assert_eq!(c.pin14_ctrl, 0x40);
         }
 
-        // Live re-plug during playback: triggers the non-blocking 3-step `0x40 -> 80 ms -> 0xB000
-        // -> 80 ms -> 0xC0` charge-pump ramp and switches seamlessly back to 3.5 mm headphones.
-        ctrl.borrow_mut().pin21_plugged = true;
+        // Live re-plug during playback: clear the fake's Pin 0x21 L/R unmute flags first to prove
+        // the non-blocking 3-step `0x40 -> 80 ms -> (0x9000, 0xA000) -> 80 ms -> 0xC0` ramp
+        // genuinely unmutes both channels per-channel on ALC288 (not relying on a no-op `0xB000`).
+        {
+            let mut c = ctrl.borrow_mut();
+            c.pin21_out_left_unmuted = false;
+            c.pin21_out_right_unmuted = false;
+            c.pin21_plugged = true;
+        }
         for _ in 0..14 {
             {
                 let mut c = ctrl.borrow_mut();
