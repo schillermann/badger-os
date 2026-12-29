@@ -65,7 +65,7 @@ Details:
 ## 4. Offene Punkte
 
 1. ~~Aufgeräumten Build auf Hardware gegenprüfen~~ ✅ `main` @ `430f68f` (Replay + UNSOL), alle 4 Szenarien (2026-12-29).
-   **Offen:** Build mit benannten Verbs (Abschnitt 8) einmal auf Hardware bestätigen.
+   Benannte-Verbs-Build `0d7cda0` ebenfalls ✅ auf Hardware (2026-12-29).
 2. ~~Committen~~ ✅ `357f3e2` (Quellcode); Referenzdaten nach `docs/hardware/surface-pro3/` archiviert, alte Root-Handoffs/Dumps gelöscht.
 3. ~~Ursache eingrenzen~~ ✅ A/B-Test: **Replay** ist die Lösung (Abschnitt 7).
    ~~Replay eingrenzen~~ ✅ G1–G5 überflüssig, Roh-Tabellen durch benannte Verbs ersetzt (Abschnitt 8).
@@ -187,6 +187,7 @@ Alle Builds: **Boot mit Kopfhörer** + **Einstecken während Pac-Man** getestet.
 | `ab/bisect-z-no-groups` | G1–G5 (32 Verbs) | ✅ |
 
 | `ab/named-verbs` @ `078c35d` | wie Z, aber Phase 3 dedupliziert (doppelte `0x14`/`0x21`-Pin-Writes, HP-Amp `0x9000`/`0xA000`, zweites `0xC0` weg; Lautsprecher-Mute L/R → ein `0xB080`) | ❌ **Kopfhörer stumm** |
+| `ab/named-verbs` @ `0d7cda0` | wie Z, benannte Verbs wire-exakt | ✅ → `main` |
 
 → G1–G5 sind überflüssig. `replay_linux_alc288` sendet jetzt die Z-Sequenz als **benannte Verbs**,
 **wire-exakt** (alle 165 Init-Verbs im Test-Fake identisch zu Z verglichen). Die Wiederholungen und
@@ -197,3 +198,4 @@ Noch ungeklärt (optional, weiter eingrenzbar): welcher der verbleibenden Schrit
 Phase-1-`D0`/Pin-Parken nach dem Codec-Setup, `32 ms`-Settle, oder (sicher beteiligt) der Phase-3-Restore
 nach der Rampe (HP-Amp-Writes / zweites `0xC0` / Lautsprecher-Pin-Wiederholung).
 
+Test-Branches `ab/bisect-*` und `ab/named-verbs` danach gelöscht (lokal + `origin`).
