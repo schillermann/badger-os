@@ -4,6 +4,8 @@
 **Fix-Commit:** `357f3e2` (`fix(hda): Surface Pro 3 ALC288 headphone output via exact Linux verb replay + GCTL.UNSOL`)  
 **Hardware:** Microsoft Surface Pro 3 (`i7-4650U`), HDA `00:1b.0` (`8086:9c20`), Codec Realtek **ALC288** (`10ec0288`)
 
+> **Bit-Referenz (Verbs, Payload-Bits, Widget-Map):** [`HDA_REFERENCE.md`](HDA_REFERENCE.md)
+>
 > Ersetzt die früheren Root-Handoffs `SURFACE_PRO3_{AUDIO,HEADPHONE,HEADPHONE_CLAUDE}_HANDOFF.md` (gelöscht).
 > Linux-Referenzdaten liegen neben dieser Datei: `hda-trace/`, `headphone-dump/`, `acpi-gpio.tar.gz`,
 > Sammelskript `collect-acpi-gpio.sh`.
