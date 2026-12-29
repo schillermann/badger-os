@@ -50,7 +50,7 @@ Details:
 ## 3. Weitere Änderungen dieser Session (bleiben drin)
 
 - **`delay_ns()`** ohne `MAX_POLL_ITERS`-Cap (reines Deadline-Spin mit `spin_loop()`), vorher konnten 35/80-ms-Waits abgeschnitten werden.
-- **AFG `D3 → D0` Power-Cycle** beim Boot ([`cycle_afg_power`](../../../drivers/intel-hda/src/driver.rs): D3, 100 ms halten, D0, 20 ms settle). Firmware übergibt AFG mit `0x400` (`PS-SettingsReset`).
+- ~~AFG `D3 → D0` Power-Cycle~~ → ersetzt durch [`wake_afg`](../../../drivers/intel-hda/src/driver.rs) (Boot-Power lesen, direkt `D0`, 20 ms settle). D3-Zyklus war laut Hardware-Test `ab/no-afg-cycle` (2026-12-29) unnötig, spart ~120 ms. Firmware übergibt AFG mit `0x400` (`PS-SettingsReset`).
 - **`power_all_widgets()`** in `codec.rs`: alle Widgets mit Power-Control (`wcaps` Bit 10) auf `D0`.
 - **`update_realtek_coef()`** schreibt nicht mehr, wenn das Read-back ausfällt (verhindert `COEF 0x10 = 0x0000`).
 - `HdaCodec::audio_function_group()` (öffentlich), `IntelHdaDriver::afg_boot_power()` (Firmware-Power-Word vor dem Cycle).
@@ -161,8 +161,7 @@ die Roh-Tabellen löschen.
 ### Weitere Kandidaten (optional, nicht nötig)
 Diese Änderungen waren schon **vor** dem Durchbruch aktiv und haben allein nicht geholfen; ob sie
 zusätzlich nötig sind, ist ungeklärt:
-- AFG `D3 → D0` Power-Cycle (`cycle_afg_power`) – kostet ~120 ms Bootzeit; testweise den Aufruf in
-  `probe_and_init` (`afg.map_or(0, |afg| cycle_afg_power(…))`) durch `0` ersetzen.
+- ~~AFG `D3 → D0` Power-Cycle~~ ✅ unnötig (Hardware 2026-12-29), ersetzt durch `wake_afg` (direkt `D0`).
 - `power_all_widgets()` in `codec.rs` – Replay Phase 1 macht dasselbe für ALC288.
 - `delay_ns()`-Fix und `update_realtek_coef()`-Härtung sind **echte Bugfixes** → immer behalten.
 

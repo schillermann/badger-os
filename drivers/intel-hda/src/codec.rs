@@ -287,7 +287,7 @@ impl<'a, B: CodecVerbBus> HdaCodec<'a, B> {
     }
 
     /// Locates this codec's Audio Function Group node ID (e.g. `0x01` on Realtek ALC288) so the
-    /// driver can run a timed AFG `D3 -> D0` power cycle before [`Self::configure_output`].
+    /// driver can wake the AFG to `D0` before [`Self::configure_output`].
     pub fn audio_function_group(&mut self) -> Option<u8> {
         let root_nodes = self.param(0, PARAM_SUBORDINATE_NODE_COUNT)?;
         let fg_start = ((root_nodes >> 16) & 0xFF) as u8;

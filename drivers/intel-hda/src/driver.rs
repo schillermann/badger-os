@@ -71,8 +71,6 @@ const PIN_SENSE_SETTLE_NS: u64 = 35_000_000;
 /// Capless headphone amp charge-pump & depop step delay (`80 ms`, matching Linux `ftrace`
 /// `0x40 -> 78 ms -> 0xB000 -> 80 ms -> 0xC0` on Realtek ALC288 `Pin 0x21`).
 const HP_AMP_STEP_NS: u64 = 80_000_000;
-/// Hold time in AFG `D3` during the boot power cycle (`100 ms`).
-const AFG_D3_HOLD_NS: u64 = 100_000_000;
 /// Settle time after the AFG reports actual `D0` before configuring widgets (`20 ms`).
 const AFG_D0_SETTLE_NS: u64 = 20_000_000;
 /// Upper bound for the AFG to report the requested actual power state (`50 ms`).
@@ -1332,7 +1330,7 @@ impl<M: HdaMmio, D: HdaDmaPool> IntelHdaDriver<M, D> {
                     HdaCodec::new(&mut session, codec).audio_function_group()
                 };
                 let afg_boot_power = afg.map_or(0, |afg| {
-                    cycle_afg_power(&mut verbs, &mut mmio, &mut dma, clock, codec, afg)
+                    wake_afg(&mut verbs, &mut mmio, &mut dma, clock, codec, afg)
                 });
                 let mut session = verbs.session(&mut mmio, &mut dma, clock);
                 if let Some((found, pins)) =
@@ -1387,7 +1385,7 @@ impl<M: HdaMmio, D: HdaDmaPool> IntelHdaDriver<M, D> {
         self.router.last_sense()
     }
 
-    /// Raw AFG `GET_POWER_STATE` word left by firmware, read before the boot `D3 -> D0` cycle
+    /// Raw AFG `GET_POWER_STATE` word left by firmware, read before the boot `D0` wake-up
     /// (bits `3:0` = set, `7:4` = actual, bit `10` = `PS-SettingsReset`).
     #[must_use]
     pub const fn afg_boot_power(&self) -> u32 {
@@ -1530,11 +1528,10 @@ fn delay_ns(clock: &dyn NanoClock, duration_ns: u64) {
     }
 }
 
-/// Runs a timed Audio Function Group `D3 -> D0` power cycle (mirroring every Linux
-/// runtime-resume seen in the Surface Pro 3 `ftrace`, where `GET_POWER_STATE` reports
-/// `PS-SettingsReset = 0x400` right before the 3.5 mm headphone amp becomes audible) and returns
-/// the raw firmware-handoff `GET_POWER_STATE` word read before the cycle.
-fn cycle_afg_power<M: HdaMmio, D: HdaDmaPool>(
+/// Reads the raw firmware-handoff Audio Function Group `GET_POWER_STATE` word, then wakes the AFG
+/// straight to `D0` and lets it settle. A preceding `D3` hold (Linux runtime-resume) proved
+/// unnecessary on Surface Pro 3 hardware (2026-12-29) and cost `~120 ms` of boot time.
+fn wake_afg<M: HdaMmio, D: HdaDmaPool>(
     verbs: &mut VerbTransportState,
     mmio: &mut M,
     dma: &mut D,
@@ -1547,15 +1544,9 @@ fn cycle_afg_power<M: HdaMmio, D: HdaDmaPool>(
         let state = session
             .send_verb(HdaVerb::cmd12(codec, afg, VERB_GET_POWER_STATE, 0))
             .unwrap_or(0);
-        let _ = session.send_verb(HdaVerb::cmd12(codec, afg, VERB_SET_POWER_STATE, 0x03));
+        let _ = session.send_verb(HdaVerb::cmd12(codec, afg, VERB_SET_POWER_STATE, 0x00));
         state
     };
-    wait_afg_power(verbs, mmio, dma, clock, codec, afg, 0x03);
-    delay_ns(clock, AFG_D3_HOLD_NS);
-    {
-        let mut session = verbs.session(mmio, dma, clock);
-        let _ = session.send_verb(HdaVerb::cmd12(codec, afg, VERB_SET_POWER_STATE, 0x00));
-    }
     wait_afg_power(verbs, mmio, dma, clock, codec, afg, 0x00);
     delay_ns(clock, AFG_D0_SETTLE_NS);
     boot_power

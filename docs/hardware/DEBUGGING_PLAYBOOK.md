@@ -41,7 +41,8 @@ Gilt für jedes Problem, das **nur auf echter Hardware** auftritt (Audio, Input,
 
 ## Wire-Vergleich im Fake (Beweis „verhaltensgleich“)
 
-Temporär im Fake-`handle_verb` loggen, beide Branches mitschneiden, `diff`:
+Temporär im Fake-`handle_verb` loggen, beide Branches mitschneiden, `diff`.
+**Vorher eigene Änderungen committen oder stashen** – das `git checkout` am Ende verwirft *alle* Änderungen der Datei:
 
 ```rust
 fn handle_verb(&mut self, verb: u32) -> u32 { extern crate std; std::eprintln!("VERB {:08x}", verb); /* … */ }

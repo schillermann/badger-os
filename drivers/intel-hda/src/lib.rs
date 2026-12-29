@@ -699,9 +699,9 @@ mod tests {
         // `COEF 0x67` is never written (bit 0 is read-only jack status on real hardware).
         assert_eq!(c.coefs[0x67], 0x1111);
         assert_eq!(c.coefs[0x4F], 0x50E9);
-        // Boot runs exactly one Linux-style AFG `D3 -> D0` power cycle and ends in `D0`, reporting
-        // the firmware hand-off power state (`D0`) read before the cycle.
-        assert_eq!(c.afg_d3_entries, 1);
+        // Boot wakes the AFG straight to `D0` (no `D3` power cycle), reporting the firmware
+        // hand-off power state (`D0`) read before the wake-up.
+        assert_eq!(c.afg_d3_entries, 0);
         assert_eq!(c.afg_power, 0x00);
         assert_eq!(hda.afg_boot_power(), 0x00);
         assert_eq!(c.sd_fmt, HDA_FMT_48KHZ_16BIT_STEREO);
