@@ -249,6 +249,28 @@ impl HdaVerb {
         )
     }
 
+    /// Encodes `SET_AMP_GAIN_MUTE` unmuting only the right output amplifier channel at `gain`.
+    #[must_use]
+    pub const fn unmute_output_amp_right(codec: u8, nid: u8, gain: u8) -> Self {
+        Self::cmd4(
+            codec,
+            nid,
+            VERB4_SET_AMP_GAIN_MUTE,
+            0x9000 | ((gain & 0x7F) as u16),
+        )
+    }
+
+    /// Encodes `SET_AMP_GAIN_MUTE` unmuting only the left output amplifier channel at `gain`.
+    #[must_use]
+    pub const fn unmute_output_amp_left(codec: u8, nid: u8, gain: u8) -> Self {
+        Self::cmd4(
+            codec,
+            nid,
+            VERB4_SET_AMP_GAIN_MUTE,
+            0xA000 | ((gain & 0x7F) as u16),
+        )
+    }
+
     /// Encodes `SET_AMP_GAIN_MUTE` muting the output amplifier (both left & right).
     #[must_use]
     pub const fn mute_output_amp(codec: u8, nid: u8) -> Self {

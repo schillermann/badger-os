@@ -9,7 +9,7 @@ use badger_abi::{AudioSource, AudioVolume, AUDIO_CHANNELS};
 use badger_dma::{DmaAddress, PAGE_SIZE};
 use badger_x86_64::{BusFault, NanoClock};
 
-use crate::codec::{CodecVerbBus, ConfiguredOutput, HdaCodec, JackPins};
+use crate::codec::{ConfiguredOutput, HdaCodec, JackPins};
 use crate::regs::{
     HdaCapabilities, HdaMmio, HdaVerb, MmioWidth, CORBCTL_RUN, GCTL_CRST, GCTL_UNSOL,
     HDA_FMT_48KHZ_16BIT_STEREO, OUTPUT_STREAM_TAG, REALTEK_COEF_NID, REG_CORBCTL, REG_DPLBASE,
@@ -20,8 +20,7 @@ use crate::regs::{
 };
 use crate::router::AudioRouter;
 use crate::transport::{
-    delay_ns, wait_for_mask, wake_afg, VerbTransportState, CTRL_PAGE, CTRL_TIMEOUT_NS,
-    MAX_POLL_ITERS,
+    delay_ns, wait_for_mask, VerbTransportState, CTRL_PAGE, CTRL_TIMEOUT_NS, MAX_POLL_ITERS,
 };
 
 /// Total contiguous 4 KiB DMA pages required by [`IntelHdaDriver`]:
@@ -549,7 +548,7 @@ impl<M: HdaMmio, D: HdaDmaPool> IntelHdaDriver<M, D> {
                     HdaCodec::new(&mut session, codec).audio_function_group()
                 };
                 let afg_boot_power = afg.map_or(0, |afg| {
-                    wake_afg(&mut verbs, &mut mmio, &mut dma, clock, codec, afg)
+                    verbs.wake_afg(&mut mmio, &mut dma, clock, codec, afg)
                 });
                 let mut session = verbs.session(&mut mmio, &mut dma, clock);
                 if let Some((found, pins)) =
@@ -613,33 +612,26 @@ impl<M: HdaMmio, D: HdaDmaPool> IntelHdaDriver<M, D> {
 
     /// Sends one diagnostic codec verb synchronously and returns its 32-bit response.
     pub fn send_diag_verb(&mut self, verb: HdaVerb, clock: &dyn NanoClock) -> Option<u32> {
-        let mut session = self
-            .router
-            .verbs_mut()
-            .session(&mut self.mmio, &mut self.dma, clock);
-        session.send_verb(verb)
+        self.router
+            .send_verb(&mut self.mmio, &mut self.dma, clock, verb)
     }
 
     /// Reads one Realtek `Node 0x20` vendor processing coefficient register for boot diagnostics.
     pub fn read_vendor_coef(&mut self, index: u16, clock: &dyn NanoClock) -> Option<u16> {
         let codec = self.router.output().codec_addr();
-        let mut session = self
-            .router
-            .verbs_mut()
-            .session(&mut self.mmio, &mut self.dma, clock);
-        let _ = session.send_verb(HdaVerb::cmd4(
-            codec,
-            REALTEK_COEF_NID,
-            VERB4_SET_COEF_INDEX,
-            index,
-        ));
-        session
-            .send_verb(HdaVerb::cmd4(
-                codec,
-                REALTEK_COEF_NID,
-                VERB4_GET_PROC_COEF,
-                0x0000,
-            ))
+        let _ = self.router.send_verb(
+            &mut self.mmio,
+            &mut self.dma,
+            clock,
+            HdaVerb::cmd4(codec, REALTEK_COEF_NID, VERB4_SET_COEF_INDEX, index),
+        );
+        self.router
+            .send_verb(
+                &mut self.mmio,
+                &mut self.dma,
+                clock,
+                HdaVerb::cmd4(codec, REALTEK_COEF_NID, VERB4_GET_PROC_COEF, 0x0000),
+            )
             .map(|raw| raw as u16)
     }
 

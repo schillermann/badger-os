@@ -2,12 +2,11 @@
 
 use badger_x86_64::NanoClock;
 
-use crate::codec::{CodecVerbBus, ConfiguredOutput, JackPins};
+use crate::codec::{CodecVerbBus, ConfiguredOutput, JackPins, OutputPin};
 use crate::driver::HdaDmaPool;
 use crate::regs::{
-    HdaMmio, HdaVerb, PIN_SENSE_PRESENCE, VERB4_SET_AMP_GAIN_MUTE, VERB_GET_PIN_SENSE,
-    VERB_SET_CONNECT_SEL, VERB_SET_EAPD_BTL, VERB_SET_PIN_WIDGET_CTRL, VERB_SET_POWER_STATE,
-    VERB_SET_UNSOLICITED_ENABLE,
+    HdaMmio, HdaVerb, PIN_SENSE_PRESENCE, VERB_GET_PIN_SENSE, VERB_SET_CONNECT_SEL,
+    VERB_SET_EAPD_BTL, VERB_SET_PIN_WIDGET_CTRL, VERB_SET_POWER_STATE, VERB_SET_UNSOLICITED_ENABLE,
 };
 use crate::transport::{delay_ns, VerbTransportState};
 
@@ -47,17 +46,8 @@ const PIN_CTL_OUT: u8 = 0x40;
 const PIN_CTL_OUT_HP: u8 = 0xC0;
 /// `SET_EAPD_BTL` external amplifier power enable (`0x02`).
 const EAPD_ENABLE: u8 = 0x02;
-/// `SET_AMP_GAIN_MUTE` payload bits: output amp (`15`) + right channel (`12`), `0 dB` gain.
-const AMP_SET_OUT_RIGHT: u16 = 0x9000;
-/// `SET_AMP_GAIN_MUTE` payload bits: output amp (`15`) + left channel (`13`), `0 dB` gain.
-const AMP_SET_OUT_LEFT: u16 = 0xA000;
 /// Linux waits `32 ms` between `Pin 0x21 PIN_WIDGET_CTRL = 0x00` and `GET_PIN_SENSE`.
 const LINUX_SENSE_SETTLE_NS: u64 = 32_000_000;
-
-/// Encodes one per-channel `SET_AMP_GAIN_MUTE` write on `nid`.
-const fn amp_out(codec: u8, nid: u8, payload: u16) -> HdaVerb {
-    HdaVerb::cmd4(codec, nid, VERB4_SET_AMP_GAIN_MUTE, payload)
-}
 
 /// Zero-stall non-blocking headphone jack polling & 3-step `alc286_hp_init` ramp state machine.
 #[derive(Clone, Copy)]
@@ -102,11 +92,9 @@ fn replay_linux_alc288<M: HdaMmio, D: HdaDmaPool>(
     dma: &mut D,
     clock: &dyn NanoClock,
     codec: u8,
-    pins: JackPins,
+    spk: OutputPin,
+    hp: OutputPin,
 ) -> u32 {
-    let (Some(spk_pin), Some(hp_pin)) = (pins.speaker_pin(), pins.headphone_pin()) else {
-        return 0;
-    };
     {
         // Phase 1: everything to `D0`, then park every pin (`Pin 0x21 = 0x00`) before sensing.
         let mut session = verbs.session(mmio, dma, clock);
@@ -123,11 +111,11 @@ fn replay_linux_alc288<M: HdaMmio, D: HdaDmaPool>(
         // `0x40 -> (0x9000, 0xA000) -> 0xC0`.
         let mut session = verbs.session(mmio, dma, clock);
         let sense = session
-            .send_verb(HdaVerb::cmd12(codec, hp_pin, VERB_GET_PIN_SENSE, 0))
+            .send_verb(HdaVerb::cmd12(codec, hp.nid(), VERB_GET_PIN_SENSE, 0))
             .unwrap_or(0);
         let _ = session.send_verb(HdaVerb::cmd12(
             codec,
-            hp_pin,
+            hp.nid(),
             VERB_SET_PIN_WIDGET_CTRL,
             PIN_CTL_OUT,
         ));
@@ -139,45 +127,32 @@ fn replay_linux_alc288<M: HdaMmio, D: HdaDmaPool>(
         // ignores combined L+R (`0xB000`) output-amp writes; separate single-channel writes
         // (R `0x9000`, L `0xA000`) are required to unmute the headphone amp.
         let mut session = verbs.session(mmio, dma, clock);
-        let _ = session.send_verb(amp_out(codec, hp_pin, AMP_SET_OUT_RIGHT));
-        let _ = session.send_verb(amp_out(codec, hp_pin, AMP_SET_OUT_LEFT));
+        let _ = session.send_verb(HdaVerb::unmute_output_amp_right(codec, hp.nid(), 0));
+        let _ = session.send_verb(HdaVerb::unmute_output_amp_left(codec, hp.nid(), 0));
     }
     delay_ns(clock, HP_AMP_STEP_NS);
     let mut session = verbs.session(mmio, dma, clock);
     let _ = session.send_verb(HdaVerb::cmd12(
         codec,
-        hp_pin,
+        hp.nid(),
         VERB_SET_PIN_WIDGET_CTRL,
         PIN_CTL_OUT_HP,
     ));
     // Phase 3: Linux's minimal headphones-active restore (connection selects discovered from the
     // codec graph, speaker mute, headphone unsolicited enable, EAPD). Headphone amp unmute already
     // ran per-channel in Phase 2 above.
-    let hp_sel = HdaVerb::cmd12(
-        codec,
-        hp_pin,
-        VERB_SET_CONNECT_SEL,
-        pins.headphone_conn_idx(),
-    );
-    let spk_sel = HdaVerb::cmd12(
-        codec,
-        spk_pin,
-        VERB_SET_CONNECT_SEL,
-        pins.speaker_conn_idx(),
-    );
-    let spk_ctl = HdaVerb::cmd12(codec, spk_pin, VERB_SET_PIN_WIDGET_CTRL, PIN_CTL_OUT);
     let restore = [
-        hp_sel,
-        spk_ctl,
-        spk_sel,
-        HdaVerb::mute_output_amp(codec, spk_pin),
+        HdaVerb::cmd12(codec, hp.nid(), VERB_SET_CONNECT_SEL, hp.conn_idx()),
+        HdaVerb::cmd12(codec, spk.nid(), VERB_SET_PIN_WIDGET_CTRL, PIN_CTL_OUT),
+        HdaVerb::cmd12(codec, spk.nid(), VERB_SET_CONNECT_SEL, spk.conn_idx()),
+        HdaVerb::mute_output_amp(codec, spk.nid()),
         HdaVerb::cmd12(
             codec,
-            hp_pin,
+            hp.nid(),
             VERB_SET_UNSOLICITED_ENABLE,
             ALC288_HEADPHONE_UNSOL,
         ),
-        HdaVerb::cmd12(codec, spk_pin, VERB_SET_EAPD_BTL, EAPD_ENABLE),
+        HdaVerb::cmd12(codec, spk.nid(), VERB_SET_EAPD_BTL, EAPD_ENABLE),
         HdaVerb::cmd12(codec, ALC288_AUX_EAPD_PIN, VERB_SET_EAPD_BTL, EAPD_ENABLE),
     ];
     for verb in restore {
@@ -223,30 +198,29 @@ impl AudioRouter {
     ) -> Self {
         let mut last_sense = 0u32;
         let mut headphones_active = false;
-        let is_alc288 = output.vendor_id() == ALC288_VENDOR_ID;
-        if let (Some(spk_pin), Some(hp_pin)) = (pins.speaker_pin(), pins.headphone_pin()) {
-            if spk_pin != hp_pin && is_alc288 {
+        if let (Some(spk), Some(hp)) = (pins.speaker(), pins.headphone()) {
+            if spk.nid() != hp.nid() && output.vendor_id() == ALC288_VENDOR_ID {
                 last_sense =
-                    replay_linux_alc288(&mut verbs, mmio, dma, clock, output.codec_addr(), pins);
+                    replay_linux_alc288(&mut verbs, mmio, dma, clock, output.codec_addr(), spk, hp);
                 headphones_active = (last_sense & PIN_SENSE_PRESENCE) != 0;
                 if !headphones_active {
                     // Linux's captured sequence is the headphones-active state; restore speakers.
                     let mut session = verbs.session(mmio, dma, clock);
                     let _ = session.send_verb(HdaVerb::unmute_output_amp(
                         output.codec_addr(),
-                        spk_pin,
+                        spk.nid(),
                         0,
                     ));
                 }
-            } else if spk_pin != hp_pin {
+            } else if spk.nid() != hp.nid() {
                 let codec = output.codec_addr();
                 // Generic capless headphone ramp:
-                // 1) Set `hp_pin` `PIN_WIDGET_CTRL = 0x00`, wait `35 ms`, read `GET_PIN_SENSE`.
+                // 1) Set `hp` `PIN_WIDGET_CTRL = 0x00`, wait `35 ms`, read `GET_PIN_SENSE`.
                 {
                     let mut session = verbs.session(mmio, dma, clock);
                     let _ = session.send_verb(HdaVerb::cmd12(
                         codec,
-                        hp_pin,
+                        hp.nid(),
                         VERB_SET_PIN_WIDGET_CTRL,
                         0x00,
                     ));
@@ -255,13 +229,13 @@ impl AudioRouter {
                 {
                     let mut session = verbs.session(mmio, dma, clock);
                     last_sense = session
-                        .send_verb(HdaVerb::cmd12(codec, hp_pin, VERB_GET_PIN_SENSE, 0))
+                        .send_verb(HdaVerb::cmd12(codec, hp.nid(), VERB_GET_PIN_SENSE, 0))
                         .unwrap_or(0);
                     headphones_active = (last_sense & PIN_SENSE_PRESENCE) != 0;
                     // 2) Step 1 of capless HP charge-pump ramp: `OUT` only (`0x40`).
                     let _ = session.send_verb(HdaVerb::cmd12(
                         codec,
-                        hp_pin,
+                        hp.nid(),
                         VERB_SET_PIN_WIDGET_CTRL,
                         PIN_CTL_OUT,
                     ));
@@ -269,8 +243,8 @@ impl AudioRouter {
                 delay_ns(clock, HP_AMP_STEP_NS);
                 {
                     let mut session = verbs.session(mmio, dma, clock);
-                    // 3) Step 2: unmute `hp_pin` output amp (`0xB000`).
-                    let _ = session.send_verb(HdaVerb::unmute_output_amp(codec, hp_pin, 0));
+                    // 3) Step 2: unmute `hp` output amp (`0xB000`).
+                    let _ = session.send_verb(HdaVerb::unmute_output_amp(codec, hp.nid(), 0));
                 }
                 delay_ns(clock, HP_AMP_STEP_NS);
                 {
@@ -278,14 +252,14 @@ impl AudioRouter {
                     // 4) Step 3: enable `OUT | HP` (`0xC0`) and route speaker.
                     let _ = session.send_verb(HdaVerb::cmd12(
                         codec,
-                        hp_pin,
+                        hp.nid(),
                         VERB_SET_PIN_WIDGET_CTRL,
                         PIN_CTL_OUT_HP,
                     ));
                     let spk_verb = if headphones_active {
-                        HdaVerb::mute_output_amp(codec, spk_pin)
+                        HdaVerb::mute_output_amp(codec, spk.nid())
                     } else {
-                        HdaVerb::unmute_output_amp(codec, spk_pin, 0)
+                        HdaVerb::unmute_output_amp(codec, spk.nid(), 0)
                     };
                     let _ = session.send_verb(spk_verb);
                 }
@@ -322,8 +296,20 @@ impl AudioRouter {
         self.telemetry.afg_boot_power
     }
 
-    pub(crate) fn verbs_mut(&mut self) -> &mut VerbTransportState {
-        &mut self.verbs
+    /// Sends one synchronous codec verb through the encapsulated transport without leaking it.
+    pub(crate) fn send_verb<M: HdaMmio, D: HdaDmaPool>(
+        &mut self,
+        mmio: &mut M,
+        dma: &mut D,
+        clock: &dyn NanoClock,
+        verb: HdaVerb,
+    ) -> Option<u32> {
+        let mut session = self.verbs.session(mmio, dma, clock);
+        session.send_verb(verb)
+    }
+
+    const fn is_alc288(&self) -> bool {
+        self.output.vendor_id() == ALC288_VENDOR_ID
     }
 
     /// Advances the zero-stall non-blocking `GET_PIN_SENSE` & headphone ramp state machine.
@@ -425,17 +411,17 @@ impl AudioRouter {
             JackPollState::HpRampUnmute { frames_remaining } => {
                 let remaining = frames_remaining.saturating_sub(pumped);
                 if remaining == 0 {
-                    if self.output.vendor_id() == ALC288_VENDOR_ID {
+                    if self.is_alc288() {
                         // ALC288 Pin 0x21 ignores combined `0xB000`; unmute R then L separately.
                         let _ = self.verbs.enqueue_nonblocking(
                             mmio,
                             dma,
-                            amp_out(codec, hp_pin, AMP_SET_OUT_RIGHT),
+                            HdaVerb::unmute_output_amp_right(codec, hp_pin, 0),
                         );
                         let _ = self.verbs.enqueue_nonblocking(
                             mmio,
                             dma,
-                            amp_out(codec, hp_pin, AMP_SET_OUT_LEFT),
+                            HdaVerb::unmute_output_amp_left(codec, hp_pin, 0),
                         );
                     } else {
                         let _ = self.verbs.enqueue_nonblocking(

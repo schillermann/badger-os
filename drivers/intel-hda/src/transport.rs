@@ -245,6 +245,51 @@ impl VerbTransportState {
         }
         None
     }
+
+    /// Reads the raw firmware-handoff Audio Function Group `GET_POWER_STATE` word, then wakes the
+    /// AFG straight to `D0` and lets it settle. A preceding `D3` hold (Linux runtime-resume)
+    /// proved unnecessary on Surface Pro 3 hardware (2026-12-29) and cost `~120 ms` of boot time.
+    pub(crate) fn wake_afg<M: HdaMmio, D: HdaDmaPool>(
+        &mut self,
+        mmio: &mut M,
+        dma: &mut D,
+        clock: &dyn NanoClock,
+        codec: u8,
+        afg: u8,
+    ) -> u32 {
+        let boot_power = {
+            let mut session = self.session(mmio, dma, clock);
+            let state = session
+                .send_verb(HdaVerb::cmd12(codec, afg, VERB_GET_POWER_STATE, 0))
+                .unwrap_or(0);
+            let _ = session.send_verb(HdaVerb::cmd12(codec, afg, VERB_SET_POWER_STATE, 0x00));
+            state
+        };
+        self.wait_afg_power(mmio, dma, clock, codec, afg, 0x00);
+        delay_ns(clock, AFG_D0_SETTLE_NS);
+        boot_power
+    }
+
+    /// Polls `GET_POWER_STATE` until the AFG's actual power state (bits `7:4`) equals `target`.
+    fn wait_afg_power<M: HdaMmio, D: HdaDmaPool>(
+        &mut self,
+        mmio: &mut M,
+        dma: &mut D,
+        clock: &dyn NanoClock,
+        codec: u8,
+        afg: u8,
+        target: u32,
+    ) {
+        let start = clock.now_ns();
+        while clock.now_ns().saturating_sub(start) < AFG_POWER_TIMEOUT_NS {
+            let mut session = self.session(mmio, dma, clock);
+            match session.send_verb(HdaVerb::cmd12(codec, afg, VERB_GET_POWER_STATE, 0)) {
+                Some(state) if ((state >> 4) & 0x0F) == target => return,
+                Some(_) => {}
+                None => return,
+            }
+        }
+    }
 }
 
 pub(crate) struct HdaVerbSession<'a, M, D> {
@@ -357,51 +402,6 @@ pub(crate) fn delay_ns(clock: &dyn NanoClock, duration_ns: u64) {
     let start = clock.now_ns();
     while clock.now_ns().saturating_sub(start) < duration_ns {
         core::hint::spin_loop();
-    }
-}
-
-/// Reads the raw firmware-handoff Audio Function Group `GET_POWER_STATE` word, then wakes the AFG
-/// straight to `D0` and lets it settle. A preceding `D3` hold (Linux runtime-resume) proved
-/// unnecessary on Surface Pro 3 hardware (2026-12-29) and cost `~120 ms` of boot time.
-pub(crate) fn wake_afg<M: HdaMmio, D: HdaDmaPool>(
-    verbs: &mut VerbTransportState,
-    mmio: &mut M,
-    dma: &mut D,
-    clock: &dyn NanoClock,
-    codec: u8,
-    afg: u8,
-) -> u32 {
-    let boot_power = {
-        let mut session = verbs.session(mmio, dma, clock);
-        let state = session
-            .send_verb(HdaVerb::cmd12(codec, afg, VERB_GET_POWER_STATE, 0))
-            .unwrap_or(0);
-        let _ = session.send_verb(HdaVerb::cmd12(codec, afg, VERB_SET_POWER_STATE, 0x00));
-        state
-    };
-    wait_afg_power(verbs, mmio, dma, clock, codec, afg, 0x00);
-    delay_ns(clock, AFG_D0_SETTLE_NS);
-    boot_power
-}
-
-/// Polls `GET_POWER_STATE` until the AFG's actual power state (bits `7:4`) equals `target`.
-fn wait_afg_power<M: HdaMmio, D: HdaDmaPool>(
-    verbs: &mut VerbTransportState,
-    mmio: &mut M,
-    dma: &mut D,
-    clock: &dyn NanoClock,
-    codec: u8,
-    afg: u8,
-    target: u32,
-) {
-    let start = clock.now_ns();
-    while clock.now_ns().saturating_sub(start) < AFG_POWER_TIMEOUT_NS {
-        let mut session = verbs.session(mmio, dma, clock);
-        match session.send_verb(HdaVerb::cmd12(codec, afg, VERB_GET_POWER_STATE, 0)) {
-            Some(state) if ((state >> 4) & 0x0F) == target => return,
-            Some(_) => {}
-            None => return,
-        }
     }
 }
 

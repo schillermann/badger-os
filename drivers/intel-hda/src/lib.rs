@@ -18,7 +18,7 @@ pub mod regs;
 mod router;
 mod transport;
 
-pub use codec::{CodecVerbBus, ConfiguredOutput, HdaCodec, JackPins};
+pub use codec::{CodecVerbBus, ConfiguredOutput, HdaCodec, JackPins, OutputPin};
 pub use driver::{
     FakeHdaDmaPool, HdaDmaPool, HdaFault, HdaStreamSnapshot, IntelHdaDriver, PlaybackGain,
     HDA_DMA_PAGES, PCM_FRAME_BYTES, PCM_RING_BYTES,

@@ -89,67 +89,81 @@ impl ConfiguredOutput {
     }
 }
 
-/// Discovered analog Speaker and Headphone Pin Complex node IDs and their resolved DAC-path
-/// connection indices for automatic jack switching.
+/// Immutable discovered Pin Complex node ID paired with its resolved DAC-path connection index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutputPin {
+    nid: u8,
+    conn_idx: u8,
+}
+
+impl OutputPin {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(nid: u8, conn_idx: u8) -> Self {
+        Self { nid, conn_idx }
+    }
+
+    /// Pin Complex node ID (e.g. `0x14` speaker or `0x21` headphone on Realtek ALC288).
+    #[must_use]
+    pub const fn nid(self) -> u8 {
+        self.nid
+    }
+
+    /// Resolved connection-list index (e.g. `1` → `Mixer 0x0d`, `0` → `Mixer 0x0c` on ALC288).
+    #[must_use]
+    pub const fn conn_idx(self) -> u8 {
+        self.conn_idx
+    }
+}
+
+/// Discovered analog Speaker and Headphone Pin Complexes for automatic jack switching.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct JackPins {
-    speaker_pin: Option<u8>,
-    speaker_conn_idx: u8,
-    headphone_pin: Option<u8>,
-    headphone_conn_idx: u8,
+    speaker: Option<OutputPin>,
+    headphone: Option<OutputPin>,
 }
 
 impl JackPins {
-    /// Code-free primary constructor (connection indices default to `0`).
+    /// Code-free primary constructor.
     #[must_use]
-    pub const fn new(speaker_pin: Option<u8>, headphone_pin: Option<u8>) -> Self {
-        Self::with_conn_indices(speaker_pin, 0, headphone_pin, 0)
+    pub const fn new(speaker: Option<OutputPin>, headphone: Option<OutputPin>) -> Self {
+        Self { speaker, headphone }
     }
 
-    /// Code-free constructor recording both Pin Complex NIDs and their resolved connection indices.
+    /// Fixed internal speaker Pin Complex (e.g. `0x14` on Realtek ALC288).
     #[must_use]
-    pub const fn with_conn_indices(
-        speaker_pin: Option<u8>,
-        speaker_conn_idx: u8,
-        headphone_pin: Option<u8>,
-        headphone_conn_idx: u8,
-    ) -> Self {
-        Self {
-            speaker_pin,
-            speaker_conn_idx,
-            headphone_pin,
-            headphone_conn_idx,
-        }
+    pub const fn speaker(self) -> Option<OutputPin> {
+        self.speaker
+    }
+
+    /// External 3.5 mm headphone jack Pin Complex (e.g. `0x21` on Realtek ALC288).
+    #[must_use]
+    pub const fn headphone(self) -> Option<OutputPin> {
+        self.headphone
     }
 
     /// Fixed internal speaker Pin Complex NID (e.g. `0x14` on Realtek ALC288).
     #[must_use]
     pub const fn speaker_pin(self) -> Option<u8> {
-        self.speaker_pin
-    }
-
-    /// Resolved connection-list index for [`Self::speaker_pin`] (e.g. `1` → `Mixer 0x0d` on ALC288).
-    #[must_use]
-    pub const fn speaker_conn_idx(self) -> u8 {
-        self.speaker_conn_idx
+        match self.speaker {
+            Some(pin) => Some(pin.nid),
+            None => None,
+        }
     }
 
     /// External 3.5 mm headphone jack Pin Complex NID (e.g. `0x21` on Realtek ALC288).
     #[must_use]
     pub const fn headphone_pin(self) -> Option<u8> {
-        self.headphone_pin
-    }
-
-    /// Resolved connection-list index for [`Self::headphone_pin`] (e.g. `0` → `Mixer 0x0c` on ALC288).
-    #[must_use]
-    pub const fn headphone_conn_idx(self) -> u8 {
-        self.headphone_conn_idx
+        match self.headphone {
+            Some(pin) => Some(pin.nid),
+            None => None,
+        }
     }
 
     /// Returns `true` when both distinct speaker and headphone pins exist for jack switching.
     #[must_use]
     pub const fn supports_switching(self) -> bool {
-        matches!((self.speaker_pin, self.headphone_pin), (Some(s), Some(h)) if s != h)
+        matches!((self.speaker, self.headphone), (Some(s), Some(h)) if s.nid != h.nid)
     }
 }
 
@@ -342,10 +356,8 @@ impl<'a, B: CodecVerbBus> HdaCodec<'a, B> {
         let mut used_dacs = [0u8; 8];
         let mut used_dac_len = 0usize;
         let mut enabled_pins = 0u8;
-        let mut speaker_pin = None;
-        let mut speaker_conn_idx = 0u8;
-        let mut headphone_pin = None;
-        let mut headphone_conn_idx = 0u8;
+        let mut speaker = None;
+        let mut headphone = None;
 
         // Configure Jack / Headphone pins before fixed Speaker pins so dual-DAC codecs like Realtek
         // ALC288 bind Headphones to the primary DAC (`0x0c -> DAC 0x02`) and Speakers to the
@@ -385,24 +397,17 @@ impl<'a, B: CodecVerbBus> HdaCodec<'a, B> {
                 }
                 self.enable_pin(pin, path.pin_conn_idx, pin_cap, afg_amp);
                 if jack_pass {
-                    if headphone_pin.is_none() && (pin_cap == 0 || (pin_cap & (1 << 2)) != 0) {
-                        headphone_pin = Some(pin.nid);
-                        headphone_conn_idx = path.pin_conn_idx;
+                    if headphone.is_none() && (pin_cap == 0 || (pin_cap & (1 << 2)) != 0) {
+                        headphone = Some(OutputPin::new(pin.nid, path.pin_conn_idx));
                     }
-                } else if speaker_pin.is_none() {
-                    speaker_pin = Some(pin.nid);
-                    speaker_conn_idx = path.pin_conn_idx;
+                } else if speaker.is_none() {
+                    speaker = Some(OutputPin::new(pin.nid, path.pin_conn_idx));
                 }
                 enabled_pins = enabled_pins.saturating_add(1);
             }
         }
 
-        let pins = JackPins::with_conn_indices(
-            speaker_pin,
-            speaker_conn_idx,
-            headphone_pin,
-            headphone_conn_idx,
-        );
+        let pins = JackPins::new(speaker, headphone);
         if enabled_pins == 0 {
             let dac = table.iter().find(|w| w.kind() == WIDGET_AUDIO_OUTPUT)?;
             self.configure_dac(&table, dac.nid, afg_amp);
