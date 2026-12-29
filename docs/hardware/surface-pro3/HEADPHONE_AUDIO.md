@@ -41,7 +41,8 @@ Details:
    aus [`hda-trace/02-plug-in-headphones.txt`](hda-trace/02-plug-in-headphones.txt) @ `134.083654`:
    - Phase 1: AFG + alle 16 Widgets `D0`, Pins `0x12/0x13/0x14/0x17/0x19/0x1a/0x21` → `PIN_WIDGET_CTRL = 0x00` → `32 ms` → `GET_PIN_SENSE`
    - HP-Rampe: `0x40` → `80 ms` → `0xB000` → `80 ms` → `0xC0`
-   - Phase 3: HP Conn-Sel `0`, Lautsprecher `0x14` Pin-Ctl `0x40` / Conn-Sel `1` / Amp-Out mute, HP Unsol `0x81`, EAPD `0x14`/`0x17`
+   - Phase 3 (wire-exakt nach Trace, inkl. Wiederholungen): HP Conn-Sel `0`, Lautsprecher `0x14` Pin-Ctl `0x40` / Conn-Sel `1` / Amp-Out R+L mute (2×),
+     HP Amp-Out R+L `0 dB`, HP Conn-Sel `0`, HP `0xC0`, HP Unsol `0x81`, EAPD `0x14`/`0x17`
    - DAC-Stream/Format/Gain-Verbs (`0x02`/`0x03`) bewusst **weggelassen** (Badger setzt Stream-Tag 1 @ 0 dB selbst)
    - Danach: wenn nicht eingesteckt → Lautsprecher `0x14` wieder unmuten
 2. **`GCTL.UNSOL` (Bit 8)** wird beim Controller-Reset gesetzt (wie Linux `azx_init_chip`), [regs.rs `GCTL_UNSOL`](../../../drivers/intel-hda/src/regs.rs).
@@ -185,10 +186,14 @@ Alle Builds: **Boot mit Kopfhörer** + **Einstecken während Pac-Man** getestet.
 | `ab/bisect-y-no-mixer` | G4 Loopback-Mixer `0x0b`, G5 Mixer `0x0c`/`0x0d` | ✅ |
 | `ab/bisect-z-no-groups` | G1–G5 (32 Verbs) | ✅ |
 
-→ G1–G5 sind überflüssig. `replay_linux_alc288` sendet jetzt nur noch die Z-Sequenz als **benannte Verbs**
-(Phase 1 bit-identisch; Phase 3 ohne exakte Duplikate, L/R-Amp-Writes zu einem `0xB080` zusammengefasst).
+| `ab/named-verbs` @ `078c35d` | wie Z, aber Phase 3 dedupliziert (doppelte `0x14`/`0x21`-Pin-Writes, HP-Amp `0x9000`/`0xA000`, zweites `0xC0` weg; Lautsprecher-Mute L/R → ein `0xB080`) | ❌ **Kopfhörer stumm** |
+
+→ G1–G5 sind überflüssig. `replay_linux_alc288` sendet jetzt die Z-Sequenz als **benannte Verbs**,
+**wire-exakt** (alle 165 Init-Verbs im Test-Fake identisch zu Z verglichen). Die Wiederholungen und
+die getrennten R/L-Amp-Writes in Phase 3 sind nötig – welcher davon genau, ist offen.
 `ALC288_LINUX_PHASE1/3` und `send_raw_verbs` sind gelöscht.
 
 Noch ungeklärt (optional, weiter eingrenzbar): welcher der verbleibenden Schritte entscheidend ist –
-Phase-1-`D0`/Pin-Parken nach dem Codec-Setup, `32 ms`-Settle, oder der Phase-3-Restore.
+Phase-1-`D0`/Pin-Parken nach dem Codec-Setup, `32 ms`-Settle, oder (sicher beteiligt) der Phase-3-Restore
+nach der Rampe (HP-Amp-Writes / zweites `0xC0` / Lautsprecher-Pin-Wiederholung).
 

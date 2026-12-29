@@ -19,9 +19,9 @@ use crate::regs::{
     REG_RIRBSTS, REG_RIRBUBASE, REG_RIRBWP, REG_SSYNC, REG_STATESTS, REG_WAKEEN, RIRBCTL_DMA_EN,
     RIRBSTS_CLEAR_ALL, RIRBWP_RST, SD_CTL_HI_STRM_SHIFT, SD_CTL_RUN, SD_CTL_SRST, SD_OFF_BDLPL,
     SD_OFF_BDLPU, SD_OFF_CBL, SD_OFF_CTL_HI, SD_OFF_CTL_LO, SD_OFF_FMT, SD_OFF_LPIB, SD_OFF_LVI,
-    SD_OFF_STS, SD_STS_CLEAR_ALL, VERB4_GET_PROC_COEF, VERB4_SET_COEF_INDEX, VERB_GET_PIN_SENSE,
-    VERB_GET_POWER_STATE, VERB_SET_CONNECT_SEL, VERB_SET_EAPD_BTL, VERB_SET_PIN_WIDGET_CTRL,
-    VERB_SET_POWER_STATE, VERB_SET_UNSOLICITED_ENABLE,
+    SD_OFF_STS, SD_STS_CLEAR_ALL, VERB4_GET_PROC_COEF, VERB4_SET_AMP_GAIN_MUTE,
+    VERB4_SET_COEF_INDEX, VERB_GET_PIN_SENSE, VERB_GET_POWER_STATE, VERB_SET_CONNECT_SEL,
+    VERB_SET_EAPD_BTL, VERB_SET_PIN_WIDGET_CTRL, VERB_SET_POWER_STATE, VERB_SET_UNSOLICITED_ENABLE,
 };
 
 /// Total contiguous 4 KiB DMA pages required by [`IntelHdaDriver`]:
@@ -537,6 +537,17 @@ const PIN_CTL_OUT: u8 = 0x40;
 const PIN_CTL_OUT_HP: u8 = 0xC0;
 /// `SET_EAPD_BTL` external amplifier power enable (`0x02`).
 const EAPD_ENABLE: u8 = 0x02;
+/// `SET_AMP_GAIN_MUTE` payload bits: output amp (`15`) + right channel (`12`), `0 dB` gain.
+const AMP_SET_OUT_RIGHT: u16 = 0x9000;
+/// `SET_AMP_GAIN_MUTE` payload bits: output amp (`15`) + left channel (`13`), `0 dB` gain.
+const AMP_SET_OUT_LEFT: u16 = 0xA000;
+/// `SET_AMP_GAIN_MUTE` mute bit (`7`).
+const AMP_MUTE: u16 = 0x0080;
+
+/// Encodes one per-channel `SET_AMP_GAIN_MUTE` write on `nid`.
+const fn amp_out(codec: u8, nid: u8, payload: u16) -> HdaVerb {
+    HdaVerb::cmd4(codec, nid, VERB4_SET_AMP_GAIN_MUTE, payload)
+}
 /// Linux waits `32 ms` between `Pin 0x21 PIN_WIDGET_CTRL = 0x00` and `GET_PIN_SENSE`.
 const LINUX_SENSE_SETTLE_NS: u64 = 32_000_000;
 
@@ -545,7 +556,8 @@ const LINUX_SENSE_SETTLE_NS: u64 = 32_000_000;
 ///
 /// Hardware bisection on Surface Pro 3 (2026-12-29) proved the Linux input-pin, input-selector
 /// `0x22`, ADC `0x09` and mixer `0x0b`/`0x0c`/`0x0d` amp verbs unnecessary; only the steps below
-/// remain. DAC stream/format/gain verbs are omitted (Badger OS binds stream tag `1` at `0 dB`).
+/// remain (phase 3 kept wire-exact). DAC stream/format/gain verbs are omitted (Badger OS binds
+/// stream tag `1` at `0 dB`).
 fn replay_linux_alc288<M: HdaMmio, D: HdaDmaPool>(
     verbs: &mut VerbTransportState,
     mmio: &mut M,
@@ -593,22 +605,34 @@ fn replay_linux_alc288<M: HdaMmio, D: HdaDmaPool>(
         VERB_SET_PIN_WIDGET_CTRL,
         PIN_CTL_OUT_HP,
     ));
-    // Phase 3: headphones-active restore (speaker re-enabled but its Amp-Out muted), unsol, EAPD.
+    // Phase 3: Linux's headphones-active restore, wire-exact (the trace's repeated pin writes and
+    // per-channel amp writes are required: a deduplicated variant left the headphones silent on
+    // Surface Pro 3 hardware, 2026-12-29).
+    let hp_sel = HdaVerb::cmd12(
+        codec,
+        hp_pin,
+        VERB_SET_CONNECT_SEL,
+        ALC288_HEADPHONE_CONN_INDEX,
+    );
+    let spk_sel = HdaVerb::cmd12(
+        codec,
+        spk_pin,
+        VERB_SET_CONNECT_SEL,
+        ALC288_SPEAKER_CONN_INDEX,
+    );
+    let spk_ctl = HdaVerb::cmd12(codec, spk_pin, VERB_SET_PIN_WIDGET_CTRL, PIN_CTL_OUT);
     let restore = [
-        HdaVerb::cmd12(
-            codec,
-            hp_pin,
-            VERB_SET_CONNECT_SEL,
-            ALC288_HEADPHONE_CONN_INDEX,
-        ),
-        HdaVerb::cmd12(codec, spk_pin, VERB_SET_PIN_WIDGET_CTRL, PIN_CTL_OUT),
-        HdaVerb::cmd12(
-            codec,
-            spk_pin,
-            VERB_SET_CONNECT_SEL,
-            ALC288_SPEAKER_CONN_INDEX,
-        ),
-        HdaVerb::mute_output_amp(codec, spk_pin),
+        hp_sel,
+        spk_ctl,
+        spk_sel,
+        amp_out(codec, spk_pin, AMP_SET_OUT_RIGHT | AMP_MUTE),
+        amp_out(codec, spk_pin, AMP_SET_OUT_LEFT | AMP_MUTE),
+        spk_sel,
+        spk_ctl,
+        amp_out(codec, hp_pin, AMP_SET_OUT_RIGHT),
+        amp_out(codec, hp_pin, AMP_SET_OUT_LEFT),
+        hp_sel,
+        HdaVerb::cmd12(codec, hp_pin, VERB_SET_PIN_WIDGET_CTRL, PIN_CTL_OUT_HP),
         HdaVerb::cmd12(
             codec,
             hp_pin,
