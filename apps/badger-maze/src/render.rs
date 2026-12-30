@@ -194,6 +194,142 @@ impl MediaSurfaceSource for BadgerMazeSession {
             color
         }
     }
+
+    fn sample_row(&self, surface_id: u32, x_start: u32, y: u32, out: &mut [Color]) {
+        if surface_id == GAMEPAD_SURFACE_ID {
+            let sketch = GamepadSketch::new(self.language());
+            for (i, slot) in out.iter_mut().enumerate() {
+                *slot = sketch.sample(x_start.saturating_add(i as u32), y);
+            }
+            return;
+        }
+        if surface_id != BADGER_MAZE_SURFACE_ID || y >= u32::from(SURFACE_HEIGHT) {
+            out.fill(BG_COLOR);
+            return;
+        }
+
+        let valid_len = (u32::from(SURFACE_WIDTH).saturating_sub(x_start) as usize).min(out.len());
+        if valid_len < out.len() {
+            out[valid_len..].fill(BG_COLOR);
+        }
+        if valid_len == 0 {
+            return;
+        }
+
+        let row_out = &mut out[..valid_len];
+        let x0 = x_start as usize;
+        let x_end = x0 + valid_len;
+        let row = (y >> 4) as usize;
+        let ly = (y & 15) as u8;
+        let tick = self.tick_counter();
+        let layout = MazeLayout::new();
+        let wall_border =
+            if matches!(self.phase(), GamePhase::LevelClear { .. }) && ((tick / 6) & 1) == 0 {
+                WALL_BORDER_FLASH
+            } else {
+                WALL_BORDER
+            };
+        let has_fruit_row = self.fruit().is_some() && row == FRUIT_TILE.row() as usize;
+        let fruit_col = FRUIT_TILE.col() as usize;
+        let power_radius_sq = if ((tick / 8) & 1) == 0 { 24i16 } else { 15i16 };
+
+        // 1. Tile-span maze fill: compute wall neighbor flags once per 16-pixel tile instead of
+        //    16 times per tile, and fill uniform interior spans directly.
+        let mut x = x0;
+        while x < x_end {
+            let col = x >> 4;
+            let lx_start = x & 15;
+            let tile_end = ((col + 1) << 4).min(x_end);
+            let dst = &mut row_out[x - x0..tile_end - x0];
+
+            match layout.tile_at(col, row) {
+                Tile::Wall => {
+                    fill_wall_span(layout, col, row, lx_start, ly, wall_border, dst);
+                }
+                Tile::GhostGate => {
+                    dst.fill(if (6..=9).contains(&ly) {
+                        GATE_COLOR
+                    } else {
+                        BG_COLOR
+                    });
+                }
+                _ => {
+                    dst.fill(BG_COLOR);
+                    if self.pellets().has_power(col, row) {
+                        let dy = i16::from(ly) - 8;
+                        let rem = power_radius_sq - dy * dy;
+                        if rem >= 0 {
+                            for (i, slot) in dst.iter_mut().enumerate() {
+                                let dx = ((lx_start + i) as i16) - 8;
+                                if dx * dx <= rem {
+                                    *slot = POWER_COLOR;
+                                }
+                            }
+                        }
+                    } else if self.pellets().has_dot(col, row) && (6..=9).contains(&ly) {
+                        let d0 = 6usize.saturating_sub(lx_start);
+                        let d1 = 10usize.saturating_sub(lx_start).min(dst.len());
+                        if d0 < d1 {
+                            dst[d0..d1].fill(DOT_COLOR);
+                        }
+                    }
+                    if has_fruit_row && col == fruit_col {
+                        for (i, slot) in dst.iter_mut().enumerate() {
+                            if let Some(c) = sample_cherry((lx_start + i) as u8, ly) {
+                                *slot = c;
+                            }
+                        }
+                    }
+                }
+            }
+            x = tile_end;
+        }
+
+        // 2. Sparse actor overlay: only test actors whose 15-pixel vertical bounding box overlaps
+        //    this scanline (in reverse priority order: player first, then ghosts 3..=0, matching
+        //    `sample_actor`'s ghosts 0..4 > player priority).
+        let py = y as i16;
+        if self.phase() != GamePhase::GameOver {
+            let cx = self.player_pos().x();
+            let cy = self.player_pos().y();
+            if (py - cy).abs() <= 7 {
+                let ax0 = (cx - 7).max(x0 as i16) as usize;
+                let ax1 = (cx + 8).min(x_end as i16);
+                if (ax0 as i16) < ax1 {
+                    for px in ax0..(ax1 as usize) {
+                        if let Some(c) = sample_player(self, px as i16, py) {
+                            row_out[px - x0] = c;
+                        }
+                    }
+                }
+            }
+        }
+
+        let fright = FrightPalette::for_timer(self.frightened_ticks(), tick);
+        for ghost in self.ghosts().iter().rev() {
+            let cx = ghost.pos().x();
+            let cy = ghost.pos().y();
+            if (py - cy).abs() <= 7 {
+                let ax0 = (cx - 7).max(x0 as i16) as usize;
+                let ax1 = (cx + 8).min(x_end as i16);
+                if (ax0 as i16) < ax1 {
+                    for px in ax0..(ax1 as usize) {
+                        if let Some(c) = sample_ghost(*ghost, px as i16, py, tick, fright) {
+                            row_out[px - x0] = c;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Optional centered phase overlay (Paused / GameOver) + maze dimming.
+        if let Some(banner) = PhaseOverlay::for_session(self) {
+            for (i, slot) in row_out.iter_mut().enumerate() {
+                let px = x_start + i as u32;
+                *slot = banner.sample(px, y).unwrap_or_else(|| dim_color(*slot));
+            }
+        }
+    }
 }
 
 impl BadgerMazeSession {
@@ -264,6 +400,64 @@ impl BadgerMazeSession {
                 }
                 BG_COLOR
             }
+        }
+    }
+}
+
+fn fill_wall_span(
+    layout: MazeLayout,
+    col: usize,
+    row: usize,
+    lx_start: usize,
+    ly: u8,
+    border_color: Color,
+    dst: &mut [Color],
+) {
+    let c = col as isize;
+    let r = row as isize;
+    let left_open = layout.is_open(c - 1, r);
+    let right_open = layout.is_open(c + 1, r);
+    let up_open = layout.is_open(c, r - 1);
+    let down_open = layout.is_open(c, r + 1);
+
+    let full_row_border = (up_open && ly <= 2)
+        || (down_open && ly >= 13)
+        || (row == 0 && ly <= 1)
+        || (row + 1 == MAZE_ROWS && ly >= 14);
+    if full_row_border {
+        dst.fill(border_color);
+        return;
+    }
+
+    dst.fill(WALL_FILL);
+
+    let left_inner = (!left_open && !up_open && ly <= 2 && layout.is_open(c - 1, r - 1))
+        || (!left_open && !down_open && ly >= 13 && layout.is_open(c - 1, r + 1));
+    let left_border_w = if left_open || left_inner {
+        3usize
+    } else if col == 0 {
+        2usize
+    } else {
+        0usize
+    };
+    if left_border_w > lx_start {
+        let count = (left_border_w - lx_start).min(dst.len());
+        dst[..count].fill(border_color);
+    }
+
+    let right_inner = (!right_open && !up_open && ly <= 2 && layout.is_open(c + 1, r - 1))
+        || (!right_open && !down_open && ly >= 13 && layout.is_open(c + 1, r + 1));
+    let right_border_start = if right_open || right_inner {
+        13usize
+    } else if col + 1 == MAZE_COLS {
+        14usize
+    } else {
+        16usize
+    };
+    if right_border_start < 16 {
+        let r0 = right_border_start.saturating_sub(lx_start);
+        if r0 < dst.len() {
+            dst[r0..].fill(border_color);
         }
     }
 }
@@ -421,4 +615,39 @@ fn sample_cherry(lx: u8, ly: u8) -> Option<Color> {
 
 const fn dim_color(c: Color) -> Color {
     Color::rgb(c.red() >> 1, c.green() >> 1, c.blue() >> 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::maze::{SURFACE_HEIGHT, SURFACE_WIDTH};
+
+    #[test]
+    fn sample_row_matches_pixel_sample_bit_for_bit() {
+        let mut session = BadgerMazeSession::new();
+        // Advance past Ready into active Playing phase with moving actors.
+        for _ in 0..80 {
+            let _ = session.step_tick();
+        }
+        let mut row_buf = [BG_COLOR; SURFACE_WIDTH as usize];
+        for y in 0..u32::from(SURFACE_HEIGHT) {
+            session.sample_row(BADGER_MAZE_SURFACE_ID, 0, y, &mut row_buf);
+            for (x, &got) in row_buf.iter().enumerate() {
+                let expected = session.sample(BADGER_MAZE_SURFACE_ID, x as u32, y);
+                assert_eq!(got, expected, "mismatch at ({x}, {y})");
+            }
+        }
+
+        // Also verify Paused overlay + sub-row offset slicing.
+        session.toggle_pause();
+        let mut sub_buf = [BG_COLOR; 113];
+        for y in (0..u32::from(SURFACE_HEIGHT)).step_by(7) {
+            session.sample_row(BADGER_MAZE_SURFACE_ID, 23, y, &mut sub_buf);
+            for (i, &got) in sub_buf.iter().enumerate() {
+                let x = 23 + i as u32;
+                let expected = session.sample(BADGER_MAZE_SURFACE_ID, x, y);
+                assert_eq!(got, expected, "paused mismatch at ({x}, {y})");
+            }
+        }
+    }
 }

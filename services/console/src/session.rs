@@ -6,7 +6,48 @@ use badger_compositor::{AppInput, GamepadState, MediaSurfaceSource, TickEffect, 
 use badger_maze::BadgerMazeSession;
 use bomber_badger::BomberBadgerSession;
 
-use crate::catalog::{GameId, GameMetadata, GamePreviewReel};
+use crate::catalog::{GameId, GameMetadata, GamePreviewReel, SCREENSHOT_COUNT};
+use crate::layout::{GRID_COLUMNS, GRID_VISIBLE_ROWS};
+
+/// Total slides cycled inside the selected square tile (`Cover` + `SCREENSHOT_COUNT` screenshots).
+pub const SLIDESHOW_FRAME_COUNT: usize = 1 + SCREENSHOT_COUNT;
+/// Duration (ms) each slide stays visible in the selected square tile before advancing.
+pub const SLIDESHOW_INTERVAL_MS: u64 = 2_500;
+
+/// Granular screen damage region so the Pi Zero compositor only repaints what actually changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenderDirty {
+    /// No redraw needed.
+    None,
+    /// Only the launcher footer bar changed (e.g. 1 Hz uptime / USB counters).
+    Footer,
+    /// Only the currently selected square tile changed (in-tile cover/screenshot slideshow).
+    SelectedTile,
+    /// Selection moved within the same scroll page (redraw old tile, new tile, and info band).
+    LauncherSelection { prev: usize, next: usize },
+    /// Centered `Select` menu modal opened or selection changed (draw only the modal overlay).
+    Modal,
+    /// Full screen redraw required (mode change, scroll row change, modal closed, gameplay frame).
+    Full,
+}
+
+impl RenderDirty {
+    /// Combines two pending damage regions conservatively without losing any dirty pixels.
+    #[must_use]
+    pub const fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::None, x) | (x, Self::None) => x,
+            (Self::Full, _) | (_, Self::Full) => Self::Full,
+            (Self::Footer, Self::Footer) => Self::Footer,
+            (Self::SelectedTile, Self::SelectedTile) => Self::SelectedTile,
+            (Self::Modal, Self::Modal) => Self::Modal,
+            (Self::LauncherSelection { prev, .. }, Self::LauncherSelection { next, .. }) => {
+                Self::LauncherSelection { prev, next }
+            }
+            _ => Self::Full,
+        }
+    }
+}
 
 /// Active high-level screen mode of the Badger Arcade TV desktop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,6 +67,8 @@ pub enum MenuAction {
     Controls,
     /// Exit the currently running game and return to the Badger Arcade launcher.
     ExitGame,
+    /// Shut down peripherals, blank HDMI, and halt the console hardware (`POWER OFF`).
+    PowerOff,
 }
 
 impl MenuAction {
@@ -36,6 +79,7 @@ impl MenuAction {
             Self::Cancel => "CANCEL",
             Self::Controls => "CONTROLS",
             Self::ExitGame => "EXIT GAME",
+            Self::PowerOff => "POWER OFF",
         }
     }
 }
@@ -52,7 +96,11 @@ pub enum ConsoleModal {
 }
 
 /// Menu actions offered when pressing `Select` in the Badger Arcade launcher.
-pub const LAUNCHER_MENU_ACTIONS: [MenuAction; 2] = [MenuAction::Controls, MenuAction::Cancel];
+pub const LAUNCHER_MENU_ACTIONS: [MenuAction; 3] = [
+    MenuAction::Cancel,
+    MenuAction::Controls,
+    MenuAction::PowerOff,
+];
 
 /// Menu actions offered when pressing `Select` during active gameplay.
 pub const GAME_MENU_ACTIONS: [MenuAction; 3] = [
@@ -331,6 +379,9 @@ impl Default for ConsoleStatusBar {
 pub struct ConsoleSession {
     mode: ConsoleMode,
     selected_index: usize,
+    scroll_row: usize,
+    slideshow_frame: usize,
+    slideshow_last_ms: Option<u64>,
     language: LanguageTag,
     connected_gamepads: u8,
     prev_pads: [GamepadState; MAX_GAMEPADS],
@@ -339,7 +390,8 @@ pub struct ConsoleSession {
     exit_hold: ExitHoldTimer,
     status_bar: ConsoleStatusBar,
     modal: ConsoleModal,
-    dirty: bool,
+    power_off_requested: bool,
+    dirty: RenderDirty,
 }
 
 impl ConsoleSession {
@@ -351,6 +403,9 @@ impl ConsoleSession {
         Self {
             mode: ConsoleMode::Launcher,
             selected_index: 0,
+            scroll_row: 0,
+            slideshow_frame: 0,
+            slideshow_last_ms: None,
             language,
             connected_gamepads: 0,
             prev_pads: [GamepadState::default(); MAX_GAMEPADS],
@@ -359,7 +414,8 @@ impl ConsoleSession {
             exit_hold: ExitHoldTimer::new(),
             status_bar: ConsoleStatusBar::default(),
             modal: ConsoleModal::None,
-            dirty: true,
+            power_off_requested: false,
+            dirty: RenderDirty::Full,
         }
     }
 
@@ -379,6 +435,19 @@ impl ConsoleSession {
     #[must_use]
     pub const fn selected_index(&self) -> usize {
         self.selected_index
+    }
+
+    /// Top visible grid row in the scrollable launcher tile grid.
+    #[must_use]
+    pub const fn scroll_row(&self) -> usize {
+        self.scroll_row
+    }
+
+    /// Active slideshow frame inside the selected square tile (`0` = cover art, `1..=3` = live
+    /// gameplay screenshots `0..3`).
+    #[must_use]
+    pub const fn slideshow_frame(&self) -> usize {
+        self.slideshow_frame
     }
 
     /// Currently selected [`GameId`] in the launcher.
@@ -419,7 +488,7 @@ impl ConsoleSession {
             if let ActiveGame::BomberBadger(ref mut session) = self.active_game {
                 session.set_connected_gamepads(masked);
             }
-            self.dirty = true;
+            self.dirty = RenderDirty::Full;
         }
     }
 
@@ -446,27 +515,39 @@ impl ConsoleSession {
         if self.status_bar.build_version != version {
             self.status_bar.build_version = version;
             if self.mode == ConsoleMode::Launcher {
-                self.dirty = true;
+                self.dirty = self.dirty.merge(RenderDirty::Footer);
             }
         }
     }
 
     /// Updates the launcher footer status bar (version, uptime heartbeat, USB diagnostics) and
-    /// schedules a launcher redraw only when visible values changed.
+    /// schedules a footer-only redraw when visible values changed.
     pub fn update_status_bar(&mut self, status: ConsoleStatusBar) {
         if self.status_bar != status {
             self.status_bar = status;
             if self.mode == ConsoleMode::Launcher && !self.is_modal_open() {
-                self.dirty = true;
+                self.dirty = self.dirty.merge(RenderDirty::Footer);
             }
         }
     }
 
-    /// Returns `true` when the display should be redrawn, and clears the dirty flag.
-    pub fn take_dirty(&mut self) -> bool {
+    /// Returns the pending [`RenderDirty`] region and resets it to [`RenderDirty::None`].
+    pub fn take_render_dirty(&mut self) -> RenderDirty {
         let was_dirty = self.dirty;
-        self.dirty = false;
+        self.dirty = RenderDirty::None;
         was_dirty
+    }
+
+    /// Returns `true` when any display region should be redrawn, and clears the dirty flag.
+    pub fn take_dirty(&mut self) -> bool {
+        self.take_render_dirty() != RenderDirty::None
+    }
+
+    /// Consumes a pending hardware shutdown request triggered via [`MenuAction::PowerOff`].
+    pub fn take_power_off_request(&mut self) -> bool {
+        let requested = self.power_off_requested;
+        self.power_off_requested = false;
+        requested
     }
 
     /// Currently active centered modal overlay (`None`, `Menu`, or `Controls`).
@@ -504,12 +585,17 @@ impl ConsoleSession {
 
     /// Opens or closes the centered `Select` menu modal (freezes gameplay ticks while open).
     pub fn toggle_menu(&mut self) -> bool {
+        let opening = matches!(self.modal, ConsoleModal::None);
         self.modal = match self.modal {
             ConsoleModal::None => ConsoleModal::Menu { selected: 0 },
             ConsoleModal::Menu { .. } | ConsoleModal::Controls { .. } => ConsoleModal::None,
         };
         self.exit_hold.reset();
-        self.dirty = true;
+        self.dirty = self.dirty.merge(if opening {
+            RenderDirty::Modal
+        } else {
+            RenderDirty::Full
+        });
         true
     }
 
@@ -525,30 +611,48 @@ impl ConsoleSession {
             },
         };
         self.exit_hold.reset();
-        self.dirty = true;
+        self.dirty = RenderDirty::Full;
         true
     }
 
     /// Returns `true` when a redraw is pending.
     #[must_use]
     pub const fn is_dirty(&self) -> bool {
-        self.dirty
+        !matches!(self.dirty, RenderDirty::None)
     }
 
-    /// Selects a specific tile index (clamped to `GameId::ALL.len()`) and updates the 3
-    /// gameplay preview screenshots immediately.
+    /// Selects a specific tile index (clamped to `GameId::ALL.len()`), resets the in-tile
+    /// slideshow back to the cover art, updates vertical scroll if needed, and schedules the
+    /// minimal redraw region (`LauncherSelection` on the same scroll page, `Full` if scrolled).
     pub fn select_index(&mut self, index: usize) -> bool {
         let count = GameId::ALL.len();
         let next = if index >= count { count - 1 } else { index };
         if next == self.selected_index {
             return false;
         }
+        let prev = self.selected_index;
         self.selected_index = next;
+        self.slideshow_frame = 0;
+        self.slideshow_last_ms = None;
+
+        let next_row = next / GRID_COLUMNS;
+        let old_scroll = self.scroll_row;
+        if next_row < self.scroll_row {
+            self.scroll_row = next_row;
+        } else if next_row >= self.scroll_row + GRID_VISIBLE_ROWS {
+            self.scroll_row = next_row + 1 - GRID_VISIBLE_ROWS;
+        }
+
         let game = GameId::ALL[next];
         if self.preview_reel.game() != game {
             self.preview_reel = GamePreviewReel::for_game(game, self.language);
         }
-        self.dirty = true;
+        let region = if self.scroll_row != old_scroll {
+            RenderDirty::Full
+        } else {
+            RenderDirty::LauncherSelection { prev, next }
+        };
+        self.dirty = self.dirty.merge(region);
         true
     }
 
@@ -569,7 +673,7 @@ impl ConsoleSession {
         self.mode = ConsoleMode::Playing(game);
         self.exit_hold.reset();
         self.modal = ConsoleModal::None;
-        self.dirty = true;
+        self.dirty = RenderDirty::Full;
     }
 
     /// Exits any running game and returns to the console tile launcher.
@@ -580,9 +684,11 @@ impl ConsoleSession {
         if self.mode != ConsoleMode::Launcher {
             self.active_game = ActiveGame::None;
             self.mode = ConsoleMode::Launcher;
-            self.dirty = true;
+            self.slideshow_frame = 0;
+            self.slideshow_last_ms = None;
+            self.dirty = RenderDirty::Full;
         } else if was_modal {
-            self.dirty = true;
+            self.dirty = RenderDirty::Full;
         }
     }
 
@@ -606,11 +712,26 @@ impl ConsoleSession {
         }
     }
 
-    /// Advances the active game simulation at monotonic OS timestamp `now_ms`.
-    /// Returns `true` when a new frame should be rendered to HDMI.
+    /// Advances the active game simulation (or the selected launcher tile's in-tile slideshow) at
+    /// monotonic OS timestamp `now_ms`. Returns `true` when a new frame should be rendered.
     pub fn tick(&mut self, now_ms: u64) -> bool {
         if self.is_modal_open() {
             return false;
+        }
+        if self.mode == ConsoleMode::Launcher {
+            match self.slideshow_last_ms {
+                None => {
+                    self.slideshow_last_ms = Some(now_ms);
+                    return false;
+                }
+                Some(prev) if now_ms.saturating_sub(prev) >= SLIDESHOW_INTERVAL_MS => {
+                    self.slideshow_last_ms = Some(now_ms);
+                    self.slideshow_frame = (self.slideshow_frame + 1) % SLIDESHOW_FRAME_COUNT;
+                    self.dirty = self.dirty.merge(RenderDirty::SelectedTile);
+                    return true;
+                }
+                Some(_) => return false,
+            }
         }
         let hold_expired = self.exit_hold.tick(now_ms);
         if matches!(self.mode, ConsoleMode::Playing(_)) && hold_expired {
@@ -627,7 +748,7 @@ impl ConsoleSession {
             }
         };
         if changed {
-            self.dirty = true;
+            self.dirty = RenderDirty::Full;
         }
         changed
     }
@@ -649,18 +770,24 @@ impl ConsoleSession {
         match action {
             MenuAction::Cancel => {
                 self.modal = ConsoleModal::None;
-                self.dirty = true;
+                self.dirty = RenderDirty::Full;
                 true
             }
             MenuAction::Controls => {
                 self.modal = ConsoleModal::Controls {
                     return_to_menu: true,
                 };
-                self.dirty = true;
+                self.dirty = RenderDirty::Full;
                 true
             }
             MenuAction::ExitGame => {
                 self.return_to_launcher();
+                true
+            }
+            MenuAction::PowerOff => {
+                self.modal = ConsoleModal::None;
+                self.power_off_requested = true;
+                self.dirty = RenderDirty::Full;
                 true
             }
         }
@@ -684,7 +811,7 @@ impl ConsoleSession {
             return false;
         }
         self.modal = ConsoleModal::Menu { selected: next };
-        self.dirty = true;
+        self.dirty = self.dirty.merge(RenderDirty::Modal);
         true
     }
 
@@ -701,7 +828,7 @@ impl ConsoleSession {
             }
             ConsoleInput::MenuBack | ConsoleInput::App(AppInput::Escape) => {
                 self.modal = ConsoleModal::None;
-                self.dirty = true;
+                self.dirty = RenderDirty::Full;
                 true
             }
             ConsoleInput::Gamepad(pad) => {
@@ -720,7 +847,7 @@ impl ConsoleSession {
                     || (pad.button(4) && !prev.button(4))
                 {
                     self.modal = ConsoleModal::None;
-                    self.dirty = true;
+                    self.dirty = RenderDirty::Full;
                     return true;
                 }
 
@@ -729,7 +856,7 @@ impl ConsoleSession {
                     self.modal = ConsoleModal::Controls {
                         return_to_menu: true,
                     };
-                    self.dirty = true;
+                    self.dirty = RenderDirty::Full;
                     return true;
                 }
 
@@ -765,7 +892,7 @@ impl ConsoleSession {
         } else {
             self.modal = ConsoleModal::None;
         }
-        self.dirty = true;
+        self.dirty = RenderDirty::Full;
         true
     }
 
@@ -793,14 +920,14 @@ impl ConsoleSession {
                 // Select (B9) dismisses the overlay completely on rising edge.
                 if pad.button(MENU_GAMEPAD_BUTTON) && !prev.button(MENU_GAMEPAD_BUTTON) {
                     self.modal = ConsoleModal::None;
-                    self.dirty = true;
+                    self.dirty = RenderDirty::Full;
                     return true;
                 }
 
                 // Reserved L1 button toggles the Controller Guide closed on rising edge.
                 if pad.button(HELP_GAMEPAD_BUTTON) && !prev.button(HELP_GAMEPAD_BUTTON) {
                     self.modal = ConsoleModal::None;
-                    self.dirty = true;
+                    self.dirty = RenderDirty::Full;
                     return true;
                 }
 
@@ -832,6 +959,21 @@ impl ConsoleSession {
                 let next = (self.selected_index + 1) % GameId::ALL.len();
                 self.select_index(next)
             }
+            ConsoleInput::Up => {
+                if self.selected_index >= GRID_COLUMNS {
+                    self.select_index(self.selected_index - GRID_COLUMNS)
+                } else {
+                    false
+                }
+            }
+            ConsoleInput::Down => {
+                let next = self.selected_index.saturating_add(GRID_COLUMNS);
+                if next < GameId::ALL.len() {
+                    self.select_index(next)
+                } else {
+                    false
+                }
+            }
             ConsoleInput::Confirm => {
                 self.launch_selected();
                 true
@@ -843,13 +985,15 @@ impl ConsoleSession {
             ConsoleInput::App(AppInput::ArrowRight) => {
                 self.handle_launcher_input(ConsoleInput::Right)
             }
+            ConsoleInput::App(AppInput::ArrowUp) => self.handle_launcher_input(ConsoleInput::Up),
+            ConsoleInput::App(AppInput::ArrowDown) => {
+                self.handle_launcher_input(ConsoleInput::Down)
+            }
             ConsoleInput::App(AppInput::Enter | AppInput::Char(' ')) => {
                 self.launch_selected();
                 true
             }
-            ConsoleInput::Up
-            | ConsoleInput::Down
-            | ConsoleInput::MenuBack
+            ConsoleInput::MenuBack
             | ConsoleInput::ToggleMenu
             | ConsoleInput::ToggleHelp
             | ConsoleInput::App(_) => false,
@@ -872,6 +1016,8 @@ impl ConsoleSession {
 
         let left_edge = pad.left() && !prev.left();
         let right_edge = pad.right() && !prev.right();
+        let up_edge = pad.up() && !prev.up();
+        let down_edge = pad.down() && !prev.down();
         let confirm_now = pad.button(1) || pad.button(2) || pad.button(3) || pad.button(10);
         let confirm_prev = prev.button(1) || prev.button(2) || prev.button(3) || prev.button(10);
 
@@ -879,6 +1025,10 @@ impl ConsoleSession {
             self.handle_launcher_input(ConsoleInput::Left)
         } else if right_edge {
             self.handle_launcher_input(ConsoleInput::Right)
+        } else if up_edge {
+            self.handle_launcher_input(ConsoleInput::Up)
+        } else if down_edge {
+            self.handle_launcher_input(ConsoleInput::Down)
         } else if confirm_now && !confirm_prev {
             self.launch_selected();
             true
@@ -929,7 +1079,7 @@ impl ConsoleSession {
             ActiveGame::BomberBadger(ref mut session) => session.handle_input(input),
         };
         if changed {
-            self.dirty = true;
+            self.dirty = RenderDirty::Full;
         }
         changed
     }

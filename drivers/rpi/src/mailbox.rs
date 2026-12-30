@@ -56,6 +56,10 @@ pub enum PropertyTag {
     SetPowerState = 0x0002_8001,
     /// Get clock rate in Hz (`0x0003_0002`).
     GetClockRate = 0x0003_0002,
+    /// Get maximum supported clock rate in Hz (`0x0003_0004`).
+    GetMaxClockRate = 0x0003_0004,
+    /// Get minimum supported clock rate in Hz (`0x0003_0007`).
+    GetMinClockRate = 0x0003_0007,
     /// Get SoC temperature in milli-Celsius (`0x0003_0006`).
     GetTemperature = 0x0003_0006,
     /// Set clock rate in Hz (`0x0003_8002`).
@@ -99,6 +103,8 @@ impl PropertyTag {
             0x0001_0005 => Some(Self::GetArmMemory),
             0x0002_8001 => Some(Self::SetPowerState),
             0x0003_0002 => Some(Self::GetClockRate),
+            0x0003_0004 => Some(Self::GetMaxClockRate),
+            0x0003_0007 => Some(Self::GetMinClockRate),
             0x0003_0006 => Some(Self::GetTemperature),
             0x0003_8002 => Some(Self::SetClockRate),
             0x0004_0001 => Some(Self::AllocateBuffer),
@@ -589,6 +595,31 @@ impl<M: PropertyMailbox> FirmwareQueries<M> {
         msg.value_word(1).ok_or(MailboxFault::MalformedMessage)
     }
 
+    /// Queries the maximum firmware-permitted clock rate in Hz for `clock` (`arm_freq` for
+    /// [`ClockId::Arm`]).
+    pub fn max_clock_rate_hz(&mut self, clock: ClockId) -> Result<u32, MailboxFault> {
+        let mut msg = MailboxMessage::single_tag(PropertyTag::GetMaxClockRate, &[clock as u32], 2);
+        self.mailbox.call(self.scratch_phys, &mut msg)?;
+        msg.value_word(1).ok_or(MailboxFault::MalformedMessage)
+    }
+
+    /// Queries the minimum firmware-permitted clock rate in Hz for `clock` (`arm_freq_min` for
+    /// [`ClockId::Arm`]).
+    pub fn min_clock_rate_hz(&mut self, clock: ClockId) -> Result<u32, MailboxFault> {
+        let mut msg = MailboxMessage::single_tag(PropertyTag::GetMinClockRate, &[clock as u32], 2);
+        self.mailbox.call(self.scratch_phys, &mut msg)?;
+        msg.value_word(1).ok_or(MailboxFault::MalformedMessage)
+    }
+
+    /// Requests `clock` to run at `hz` (firmware clamps to its permitted range) and returns the
+    /// rate actually applied in Hz.
+    pub fn set_clock_rate_hz(&mut self, clock: ClockId, hz: u32) -> Result<u32, MailboxFault> {
+        let mut msg =
+            MailboxMessage::single_tag(PropertyTag::SetClockRate, &[clock as u32, hz, 0], 3);
+        self.mailbox.call(self.scratch_phys, &mut msg)?;
+        msg.value_word(1).ok_or(MailboxFault::MalformedMessage)
+    }
+
     /// Powers a peripheral on or off via VideoCore `SET_POWER_STATE`.
     pub fn set_power_state(
         &mut self,
@@ -700,7 +731,11 @@ impl PropertyMailbox for FakeMailbox {
                     words[cursor + 2] = TAG_RESPONSE_BIT | 8;
                     words[val + 1] &= 0x1;
                 }
-                Some(PropertyTag::GetClockRate) => {
+                Some(
+                    PropertyTag::GetClockRate
+                    | PropertyTag::GetMaxClockRate
+                    | PropertyTag::GetMinClockRate,
+                ) => {
                     words[cursor + 2] = TAG_RESPONSE_BIT | 8;
                     words[val + 1] = self.emmc_clock_hz;
                 }
@@ -834,6 +869,19 @@ mod tests {
 
         assert_eq!(queries.mailbox().succeeded(), 3);
         assert_eq!(queries.mailbox().failed(), 1);
+    }
+
+    #[test]
+    fn firmware_queries_raise_clock_to_max_rate() {
+        let mut queries = FirmwareQueries::new(
+            FakeMailbox::new(0x0090_0093, 0x1c00_0000, 1_000_000_000, 45_000, 0),
+            0,
+        );
+        let max = queries.max_clock_rate_hz(ClockId::Arm).unwrap();
+        assert_eq!(max, 1_000_000_000);
+        assert_eq!(queries.set_clock_rate_hz(ClockId::Arm, max).unwrap(), max);
+        assert_eq!(queries.clock_rate_hz(ClockId::Arm).unwrap(), max);
+        assert_eq!(queries.min_clock_rate_hz(ClockId::Arm).unwrap(), max);
     }
 
     #[test]

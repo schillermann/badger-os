@@ -27,12 +27,15 @@ pub use help::{
     ControllerHelpArt, ControllerHelpContext, CONTROLLER_HELP_HEIGHT, CONTROLLER_HELP_SURFACE_ID,
     CONTROLLER_HELP_WIDTH,
 };
-pub use layout::{ConsoleLayout, ScreenshotPlacement, TilePlacement, MAX_VISIBLE_TILES};
+pub use layout::{
+    ConsoleLayout, TilePlacement, GRID_COLUMNS, GRID_VISIBLE_ROWS, MAX_VISIBLE_TILES,
+};
 pub use render::ConsoleCompositor;
 pub use session::{
     ConsoleInput, ConsoleModal, ConsoleMode, ConsoleSession, ConsoleStatusBar, MenuAction,
-    UsbLinkSpeed, UsbPollDiag, DEFAULT_BUILD_VERSION, GAME_MENU_ACTIONS, HELP_GAMEPAD_BUTTON,
-    LAUNCHER_MENU_ACTIONS, MENU_GAMEPAD_BUTTON,
+    RenderDirty, UsbLinkSpeed, UsbPollDiag, DEFAULT_BUILD_VERSION, GAME_MENU_ACTIONS,
+    HELP_GAMEPAD_BUTTON, LAUNCHER_MENU_ACTIONS, MENU_GAMEPAD_BUTTON, SLIDESHOW_FRAME_COUNT,
+    SLIDESHOW_INTERVAL_MS,
 };
 
 #[cfg(test)]
@@ -135,21 +138,55 @@ mod tests {
     }
 
     #[test]
-    fn layout_keeps_tiles_and_screenshots_within_tv_bounds_at_720p_and_360p() {
+    fn layout_keeps_square_tiles_within_tv_bounds_at_720p_and_360p() {
         for (w, h) in [(640u32, 360u32), (960, 540), (1280, 720)] {
             let layout = ConsoleLayout::for_screen(w, h);
+            let side = layout.square_tile_size();
+            assert!(side >= 80);
             for i in 0..GameId::ALL.len() {
-                let tile = layout.tile_placement(i, GameId::ALL.len(), 0);
+                let tile = layout.grid_tile_placement(i, 0, 0).unwrap();
+                assert_eq!(tile.outer().width(), tile.outer().height());
+                assert_eq!(tile.outer().width(), side);
                 assert!(tile.outer().right() <= w);
                 assert!(tile.outer().bottom() <= h);
                 assert!(!tile.cover().is_empty());
             }
-            for shot in layout.screenshot_placements() {
-                assert!(shot.card().right() <= w);
-                assert!(shot.card().bottom() <= h);
-                assert!(!shot.image().is_empty());
-            }
         }
+    }
+
+    #[test]
+    fn selected_tile_runs_in_tile_slideshow_with_granular_dirty_regions() {
+        let mut session = ConsoleSession::new();
+        assert_eq!(session.take_render_dirty(), RenderDirty::Full);
+        assert_eq!(session.slideshow_frame(), 0);
+
+        // First tick anchors the slideshow timer; advancing by SLIDESHOW_INTERVAL_MS switches
+        // from cover art (0) to screenshot 1 (1) and marks ONLY SelectedTile dirty.
+        assert!(!session.tick(1_000));
+        assert!(session.tick(1_000 + SLIDESHOW_INTERVAL_MS));
+        assert_eq!(session.slideshow_frame(), 1);
+        assert_eq!(session.take_render_dirty(), RenderDirty::SelectedTile);
+
+        // Status bar updates mark ONLY Footer dirty.
+        session.update_status_bar(ConsoleStatusBar::new("V0.1.0", 5, None));
+        assert_eq!(session.take_render_dirty(), RenderDirty::Footer);
+
+        // Opening the Select modal marks ONLY Modal dirty.
+        assert!(session.handle_input(ConsoleInput::ToggleMenu));
+        assert_eq!(session.take_render_dirty(), RenderDirty::Modal);
+
+        // Closing the modal restores the background via Full redraw.
+        assert!(session.handle_input(ConsoleInput::ToggleMenu));
+        assert_eq!(session.take_render_dirty(), RenderDirty::Full);
+
+        // Moving selection on the same scroll page resets slideshow to cover art (0) and marks
+        // only LauncherSelection.
+        assert!(session.handle_input(ConsoleInput::Right));
+        assert_eq!(session.slideshow_frame(), 0);
+        assert_eq!(
+            session.take_render_dirty(),
+            RenderDirty::LauncherSelection { prev: 0, next: 1 }
+        );
     }
 
     #[test]
@@ -215,9 +252,14 @@ mod tests {
         assert_eq!(MenuAction::Cancel.label(), "CANCEL");
         assert_eq!(MenuAction::Controls.label(), "CONTROLS");
         assert_eq!(MenuAction::ExitGame.label(), "EXIT GAME");
+        assert_eq!(MenuAction::PowerOff.label(), "POWER OFF");
         assert_eq!(
             session.menu_actions(),
-            &[MenuAction::Controls, MenuAction::Cancel]
+            &[
+                MenuAction::Cancel,
+                MenuAction::Controls,
+                MenuAction::PowerOff
+            ]
         );
 
         // 1. In Launcher: pressing Select (B9) opens the menu modal and visibly renders it.
@@ -229,7 +271,12 @@ mod tests {
         assert_eq!(bg_menu, Color::rgb(0, 0, 0));
         assert_ne!(launcher_plain, launcher_menu_0);
 
-        // Confirming "CONTROLS" opens the Controller Guide and B4 returns to the menu.
+        // Moving down to "CONTROLS" and confirming opens the Controller Guide; B4 returns to menu.
+        let _ = session.handle_input(ConsoleInput::Gamepad(idle));
+        assert!(session.handle_input(ConsoleInput::Gamepad(down)));
+        assert_eq!(session.modal(), ConsoleModal::Menu { selected: 1 });
+        let (launcher_menu_1, _) = render_checksum(&session, 640, 360);
+        assert_ne!(launcher_menu_0, launcher_menu_1);
         let _ = session.handle_input(ConsoleInput::Gamepad(idle));
         assert!(session.handle_input(ConsoleInput::Gamepad(confirm)));
         assert_eq!(
@@ -241,17 +288,18 @@ mod tests {
         assert!(session.is_help_open());
         let _ = session.handle_input(ConsoleInput::Gamepad(idle));
         assert!(session.handle_input(ConsoleInput::Gamepad(back)));
-        assert_eq!(session.modal(), ConsoleModal::Menu { selected: 0 });
+        assert_eq!(session.modal(), ConsoleModal::Menu { selected: 1 });
 
-        // Moving down selects "CANCEL" and confirming closes the launcher menu.
+        // Moving down to "POWER OFF" and confirming sets the one-shot power-off request.
+        assert!(!session.take_power_off_request());
         let _ = session.handle_input(ConsoleInput::Gamepad(idle));
         assert!(session.handle_input(ConsoleInput::Gamepad(down)));
-        assert_eq!(session.modal(), ConsoleModal::Menu { selected: 1 });
-        let (launcher_menu_1, _) = render_checksum(&session, 640, 360);
-        assert_ne!(launcher_menu_0, launcher_menu_1);
+        assert_eq!(session.modal(), ConsoleModal::Menu { selected: 2 });
         let _ = session.handle_input(ConsoleInput::Gamepad(idle));
         assert!(session.handle_input(ConsoleInput::Gamepad(confirm)));
         assert_eq!(session.modal(), ConsoleModal::None);
+        assert!(session.take_power_off_request());
+        assert!(!session.take_power_off_request());
 
         // 2. In Gameplay: Select opens Game Menu with [CANCEL, CONTROLS, EXIT GAME].
         let _ = session.handle_input(ConsoleInput::Gamepad(idle));

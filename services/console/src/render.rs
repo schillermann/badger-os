@@ -16,7 +16,9 @@ use crate::help::{
     CONTROLLER_HELP_WIDTH,
 };
 use crate::layout::ConsoleLayout;
-use crate::session::{ConsoleModal, ConsoleMode, ConsoleSession, MenuAction};
+use crate::session::{
+    ConsoleModal, ConsoleMode, ConsoleSession, MenuAction, RenderDirty, SLIDESHOW_FRAME_COUNT,
+};
 
 // --- Badger Arcade Dark OLED Palette ---
 const BG_BLACK: Color = Color::rgb(0x00, 0x00, 0x00);
@@ -69,6 +71,48 @@ impl ConsoleCompositor {
         }
     }
 
+    /// Renders only the damaged [`RenderDirty`] region of `session` into `fb`, avoiding full-screen
+    /// repaints on 1 Hz footer ticks, in-tile slideshow advances, or modal interactions.
+    pub fn render_dirty<F: Framebuffer + ?Sized>(
+        &self,
+        session: &ConsoleSession,
+        dirty: RenderDirty,
+        fb: &mut F,
+    ) {
+        let layout = ConsoleLayout::for_screen(fb.width(), fb.height());
+        match dirty {
+            RenderDirty::None => {}
+            RenderDirty::Full => self.render(session, fb),
+            RenderDirty::Footer if session.mode() == ConsoleMode::Launcher => {
+                fb.fill_rect(layout.footer(), BG_BLACK);
+                self.render_footer(session, layout, fb);
+            }
+            RenderDirty::SelectedTile if session.mode() == ConsoleMode::Launcher => {
+                self.render_single_tile(session, layout, session.selected_index(), fb);
+            }
+            RenderDirty::LauncherSelection { prev, next }
+                if session.mode() == ConsoleMode::Launcher =>
+            {
+                self.render_single_tile(session, layout, prev, fb);
+                if next != prev {
+                    self.render_single_tile(session, layout, next, fb);
+                }
+                fb.fill_rect(layout.info_band(), BG_BLACK);
+                self.render_selected_info(session, layout, fb);
+            }
+            RenderDirty::Modal => match session.modal() {
+                ConsoleModal::None => self.render(session, fb),
+                ConsoleModal::Menu { selected } => {
+                    self.render_menu_modal(session, selected, layout, fb);
+                }
+                ConsoleModal::Controls { return_to_menu } => {
+                    self.render_help_modal(session, return_to_menu, layout, fb);
+                }
+            },
+            _ => self.render(session, fb),
+        }
+    }
+
     fn render_launcher<F: Framebuffer + ?Sized>(
         &self,
         session: &ConsoleSession,
@@ -78,7 +122,6 @@ impl ConsoleCompositor {
         self.render_header(session, layout, fb);
         self.render_tiles(session, layout, fb);
         self.render_selected_info(session, layout, fb);
-        self.render_screenshots(session, layout, fb);
         self.render_footer(session, layout, fb);
     }
 
@@ -168,36 +211,110 @@ impl ConsoleCompositor {
         layout: ConsoleLayout,
         fb: &mut F,
     ) {
-        let covers = BuiltinCoverArt::new();
-        let count = GameId::ALL.len();
-        let selected = session.selected_index();
+        for index in 0..GameId::ALL.len() {
+            self.render_single_tile(session, layout, index, fb);
+        }
+    }
+
+    fn render_single_tile<F: Framebuffer + ?Sized>(
+        &self,
+        session: &ConsoleSession,
+        layout: ConsoleLayout,
+        index: usize,
+        fb: &mut F,
+    ) {
+        let Some(&game) = GameId::ALL.get(index) else {
+            return;
+        };
+        let Some(placement) =
+            layout.grid_tile_placement(index, session.selected_index(), session.scroll_row())
+        else {
+            return;
+        };
+
+        let meta = game.metadata(session.language());
+        let outer = placement.outer();
         let mut fb_ref = fb;
 
-        for (index, &game) in GameId::ALL.iter().enumerate() {
-            let placement = layout.tile_placement(index, count, selected);
-            let meta = game.metadata(session.language());
-            let outer = placement.outer();
+        // Clear tile cell first so partial updates keep clean rounded corners on black OLED bg.
+        fb_ref.fill_rect(outer, BG_BLACK);
 
-            if placement.is_selected() {
-                // Glowing blue outer accent + crisp white inner highlight frame.
-                RoundedBox::new(outer, 10, ACCENT_BLUE_SOFT).draw(&mut fb_ref);
-                RoundedOutline::new(outer, 10, ACCENT_BLUE_GLOW).draw(&mut fb_ref);
-                RoundedOutline::new(outer.inset(1), 9, ACCENT_BLUE_GLOW).draw(&mut fb_ref);
-                RoundedOutline::new(outer.inset(2), 8, TILE_BORDER_ACTIVE).draw(&mut fb_ref);
-            } else {
-                RoundedBox::new(outer, 8, CARD_BG).draw(&mut fb_ref);
-                RoundedOutline::new(outer, 8, TILE_BORDER_IDLE).draw(&mut fb_ref);
-            }
+        if placement.is_selected() {
+            // Glowing blue outer accent + crisp white inner highlight frame.
+            RoundedBox::new(outer, 10, ACCENT_BLUE_SOFT).draw(&mut fb_ref);
+            RoundedOutline::new(outer, 10, ACCENT_BLUE_GLOW).draw(&mut fb_ref);
+            RoundedOutline::new(outer.inset(1), 9, ACCENT_BLUE_GLOW).draw(&mut fb_ref);
+            RoundedOutline::new(outer.inset(2), 8, TILE_BORDER_ACTIVE).draw(&mut fb_ref);
+        } else {
+            RoundedBox::new(outer, 8, CARD_BG).draw(&mut fb_ref);
+            RoundedOutline::new(outer, 8, TILE_BORDER_IDLE).draw(&mut fb_ref);
+        }
 
+        let inner = placement.cover();
+        let scale = layout.text_scale();
+        let dots_band_h = if placement.is_selected() {
+            8 * scale
+        } else {
+            0
+        };
+        let art_area = Rect::new(
+            inner.x(),
+            inner.y(),
+            inner.width(),
+            inner.height().saturating_sub(dots_band_h),
+        );
+        fb_ref.fill_rect(inner, BG_BLACK);
+
+        let slide = if placement.is_selected() {
+            session.slideshow_frame()
+        } else {
+            0
+        };
+        if placement.is_selected() && slide > 0 {
+            let reel = session.preview_reel();
+            let (surface_id, src_w, src_h) = reel.surface_spec();
+            let slot = (slide - 1).min(SCREENSHOT_COUNT - 1);
+            let fit = ConsoleLayout::fit_aspect(art_area, src_w, src_h);
             blit_media_surface(
                 &mut fb_ref,
-                placement.cover(),
+                fit,
+                reel.screenshot(slot),
+                surface_id,
+                src_w,
+                src_h,
+                false,
+            );
+        } else {
+            let covers = BuiltinCoverArt::new();
+            let fit = ConsoleLayout::fit_aspect(art_area, COVER_WIDTH, COVER_HEIGHT);
+            blit_media_surface(
+                &mut fb_ref,
+                fit,
                 &covers,
                 meta.cover_surface_id(),
                 COVER_WIDTH,
                 COVER_HEIGHT,
                 !placement.is_selected(),
             );
+        }
+
+        // Subtle slideshow indicator dots along the bottom edge of the selected square tile.
+        if placement.is_selected() && dots_band_h > 0 {
+            let dot = 3 * scale;
+            let gap = 5 * scale;
+            let total_w = (SLIDESHOW_FRAME_COUNT as u32) * dot
+                + (SLIDESHOW_FRAME_COUNT as u32).saturating_sub(1) * gap;
+            let start_x = inner.x() + inner.width().saturating_sub(total_w) / 2;
+            let dot_y = art_area.bottom() + dots_band_h.saturating_sub(dot) / 2;
+            for i in 0..SLIDESHOW_FRAME_COUNT {
+                let x = start_x + (i as u32) * (dot + gap);
+                let color = if i == slide {
+                    TILE_BORDER_ACTIVE
+                } else {
+                    TEXT_MUTED
+                };
+                fb_ref.fill_rect(Rect::new(x, dot_y, dot, dot), color);
+            }
         }
     }
 
@@ -246,61 +363,6 @@ impl ConsoleCompositor {
             cta,
             TEXT_PRIMARY,
         );
-    }
-
-    fn render_screenshots<F: Framebuffer + ?Sized>(
-        &self,
-        session: &ConsoleSession,
-        layout: ConsoleLayout,
-        fb: &mut F,
-    ) {
-        let band = layout.screenshots_band();
-        let scale = layout.text_scale();
-        let font = ScaledFont::new(SystemFont::new(), scale);
-        let mut fb_ref = fb;
-
-        font.paint_text(
-            &mut fb_ref,
-            band.x(),
-            band.y(),
-            "SCREENSHOTS",
-            TEXT_SECONDARY,
-        );
-
-        let placements = layout.screenshot_placements();
-        let reel = session.preview_reel();
-        let game = reel.game();
-        let (surface_id, src_w, src_h) = reel.surface_spec();
-
-        for (slot, placement) in placements.iter().enumerate().take(SCREENSHOT_COUNT) {
-            let card = placement.card();
-            RoundedBox::new(card, 8, CARD_BG).draw(&mut fb_ref);
-            RoundedOutline::new(card, 8, CARD_BORDER).draw(&mut fb_ref);
-
-            // Preserve native game aspect ratio cleanly inside the screenshot card.
-            let fit = ConsoleLayout::fit_aspect(placement.image(), src_w, src_h);
-            fb_ref.fill_rect(placement.image(), BG_BLACK);
-            blit_media_surface(
-                &mut fb_ref,
-                fit,
-                reel.screenshot(slot),
-                surface_id,
-                src_w,
-                src_h,
-                false,
-            );
-
-            let caption = game.screenshot_caption(slot, session.language());
-            let cap_w = font.measure_width(caption);
-            let cap_x = card.x() + card.width().saturating_sub(cap_w) / 2;
-            font.paint_text(
-                &mut fb_ref,
-                cap_x,
-                placement.caption_y(),
-                caption,
-                TEXT_MUTED,
-            );
-        }
     }
 
     fn render_footer<F: Framebuffer + ?Sized>(
@@ -533,7 +595,7 @@ impl ConsoleCompositor {
             let btn_rect = Rect::new(modal.x() + pad_x, btn_y, btn_w, btn_h);
 
             let (fill, border, text_color) = if is_selected {
-                if action == MenuAction::ExitGame {
+                if matches!(action, MenuAction::ExitGame | MenuAction::PowerOff) {
                     (DANGER_FILL, DANGER_BORDER, TEXT_PRIMARY)
                 } else {
                     (ACCENT_BLUE_SOFT, ACCENT_BLUE_GLOW, TEXT_PRIMARY)
@@ -778,31 +840,70 @@ fn blit_media_surface<F: Framebuffer + ?Sized>(
     let sx_start = x_num / dst_w;
     let x_rem_start = x_num % dst_w;
 
+    // Sample each unique source scanline once via `MediaSurfaceSource::sample_row` into a
+    // compact L1-resident stack buffer (up to 512 px wide) to avoid per-pixel dynamic dispatch
+    // and redundant per-tile work on ARMv6.
+    const ROW_BUF_CAP: usize = 512;
+    let mut row_buf = [BG_BLACK; ROW_BUF_CAP];
+    let x_end_num = (clipped.right().saturating_sub(1) - dest.x()).saturating_mul(src_w);
+    let sx_last = (x_end_num / dst_w).min(src_w.saturating_sub(1));
+    let src_span = (sx_last.saturating_sub(sx_start) as usize) + 1;
+    let use_row_buf = src_span <= ROW_BUF_CAP;
+    let mut cached_sy = u32::MAX;
+
     for py in clipped.y()..clipped.bottom() {
         let mut sx = sx_start;
         let mut x_rem = x_rem_start;
-        let mut cached_sx = u32::MAX;
-        let mut cached_color = BG_BLACK;
 
-        for px in clipped.x()..clipped.right() {
-            if sx != cached_sx {
-                let mut color = source.sample(surface_id, sx, sy);
+        if use_row_buf {
+            if sy != cached_sy {
+                source.sample_row(surface_id, sx_start, sy, &mut row_buf[..src_span]);
                 if dimmed {
-                    color = Color::rgb(
-                        ((u16::from(color.red()) * 165) >> 8) as u8,
-                        ((u16::from(color.green()) * 165) >> 8) as u8,
-                        ((u16::from(color.blue()) * 165) >> 8) as u8,
-                    );
+                    for slot in &mut row_buf[..src_span] {
+                        let c = *slot;
+                        *slot = Color::rgb(
+                            ((u16::from(c.red()) * 165) >> 8) as u8,
+                            ((u16::from(c.green()) * 165) >> 8) as u8,
+                            ((u16::from(c.blue()) * 165) >> 8) as u8,
+                        );
+                    }
                 }
-                cached_sx = sx;
-                cached_color = color;
+                cached_sy = sy;
             }
-            fb.put_pixel(px, py, cached_color);
+            for px in clipped.x()..clipped.right() {
+                let idx = (sx - sx_start) as usize;
+                fb.put_pixel(px, py, row_buf[idx]);
 
-            x_rem += src_w;
-            while x_rem >= dst_w {
-                x_rem -= dst_w;
-                sx += 1;
+                x_rem += src_w;
+                while x_rem >= dst_w {
+                    x_rem -= dst_w;
+                    sx += 1;
+                }
+            }
+        } else {
+            let mut cached_sx = u32::MAX;
+            let mut cached_color = BG_BLACK;
+
+            for px in clipped.x()..clipped.right() {
+                if sx != cached_sx {
+                    let mut color = source.sample(surface_id, sx, sy);
+                    if dimmed {
+                        color = Color::rgb(
+                            ((u16::from(color.red()) * 165) >> 8) as u8,
+                            ((u16::from(color.green()) * 165) >> 8) as u8,
+                            ((u16::from(color.blue()) * 165) >> 8) as u8,
+                        );
+                    }
+                    cached_sx = sx;
+                    cached_color = color;
+                }
+                fb.put_pixel(px, py, cached_color);
+
+                x_rem += src_w;
+                while x_rem >= dst_w {
+                    x_rem -= dst_w;
+                    sx += 1;
+                }
             }
         }
 

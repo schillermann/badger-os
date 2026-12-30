@@ -3,10 +3,12 @@
 
 use badger_compositor::Rect;
 
-use crate::catalog::SCREENSHOT_COUNT;
-
-/// Maximum number of game tiles laid out simultaneously in the launcher row.
-pub const MAX_VISIBLE_TILES: usize = 4;
+/// Number of square game tiles per horizontal row in the launcher grid.
+pub const GRID_COLUMNS: usize = 4;
+/// Number of visible square tile rows in the scrollable launcher viewport.
+pub const GRID_VISIBLE_ROWS: usize = 2;
+/// Maximum number of game tiles visible simultaneously in the launcher grid (`4 × 2`).
+pub const MAX_VISIBLE_TILES: usize = GRID_COLUMNS * GRID_VISIBLE_ROWS;
 
 /// Immutable placement of one game tile in the horizontal launcher strip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,44 +48,6 @@ impl TilePlacement {
     }
 }
 
-/// Immutable placement of one gameplay screenshot card in the bottom preview strip.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ScreenshotPlacement {
-    card: Rect,
-    image: Rect,
-    caption_y: u32,
-}
-
-impl ScreenshotPlacement {
-    /// Code-free primary constructor.
-    #[must_use]
-    pub const fn new(card: Rect, image: Rect, caption_y: u32) -> Self {
-        Self {
-            card,
-            image,
-            caption_y,
-        }
-    }
-
-    /// Outer rounded screenshot card rectangle.
-    #[must_use]
-    pub const fn card(self) -> Rect {
-        self.card
-    }
-
-    /// Inner rectangle where the gameplay screenshot surface is blitted.
-    #[must_use]
-    pub const fn image(self) -> Rect {
-        self.image
-    }
-
-    /// Baseline Y coordinate for the short screenshot caption inside the card.
-    #[must_use]
-    pub const fn caption_y(self) -> u32 {
-        self.caption_y
-    }
-}
-
 /// Immutable full-screen layout computed deterministically from TV framebuffer dimensions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConsoleLayout {
@@ -91,13 +55,13 @@ pub struct ConsoleLayout {
     header: Rect,
     tiles_band: Rect,
     info_band: Rect,
-    screenshots_band: Rect,
     footer: Rect,
     text_scale: u32,
 }
 
 impl ConsoleLayout {
-    /// Computes a clean, balanced 16:9 TV layout for `(width, height)`.
+    /// Computes a clean, balanced 16:9 TV layout for `(width, height)` with a scrollable
+    /// square-tile grid, selected game info band, and bottom status footer.
     #[must_use]
     pub const fn for_screen(width: u32, height: u32) -> Self {
         let screen = Rect::new(0, 0, width, height);
@@ -107,21 +71,20 @@ impl ConsoleLayout {
 
         let header_h = height * 9 / 100;
         let footer_h = height * 7 / 100;
-        let tiles_y = header_h + height * 2 / 100;
-        let tiles_h = height * 31 / 100;
-        let info_y = tiles_y + tiles_h + height * 2 / 100;
         let info_h = height * 11 / 100;
-        let shots_y = info_y + info_h + height * 2 / 100;
-        let shots_bottom = height.saturating_sub(footer_h + height * 2 / 100);
-        let shots_h = shots_bottom.saturating_sub(shots_y);
+        let gap_y = height * 2 / 100;
+
+        let tiles_y = header_h + gap_y;
+        let footer_y = height.saturating_sub(footer_h);
+        let info_y = footer_y.saturating_sub(info_h + gap_y);
+        let tiles_h = info_y.saturating_sub(tiles_y + gap_y);
 
         Self {
             screen,
             header: Rect::new(pad_x, 0, inner_w, header_h),
             tiles_band: Rect::new(pad_x, tiles_y, inner_w, tiles_h),
             info_band: Rect::new(pad_x, info_y, inner_w, info_h),
-            screenshots_band: Rect::new(pad_x, shots_y, inner_w, shots_h),
-            footer: Rect::new(pad_x, height.saturating_sub(footer_h), inner_w, footer_h),
+            footer: Rect::new(pad_x, footer_y, inner_w, footer_h),
             text_scale,
         }
     }
@@ -138,7 +101,7 @@ impl ConsoleLayout {
         self.header
     }
 
-    /// Horizontal band hosting the game cover tiles.
+    /// Scrollable grid area hosting square game cover/slideshow tiles.
     #[must_use]
     pub const fn tiles_band(self) -> Rect {
         self.tiles_band
@@ -150,13 +113,7 @@ impl ConsoleLayout {
         self.info_band
     }
 
-    /// Band displaying the 3 gameplay preview screenshots for the selected game.
-    #[must_use]
-    pub const fn screenshots_band(self) -> Rect {
-        self.screenshots_band
-    }
-
-    /// Bottom control hints bar.
+    /// Bottom control hints & status bar.
     #[must_use]
     pub const fn footer(self) -> Rect {
         self.footer
@@ -168,84 +125,67 @@ impl ConsoleLayout {
         self.text_scale
     }
 
-    /// Computes the [`TilePlacement`] for game `index` out of `count` with `selected` highlighted.
+    /// Side length (width = height) of each square tile in the launcher grid.
+    #[must_use]
+    pub const fn square_tile_size(self) -> u32 {
+        let band = self.tiles_band;
+        let gap = band.width() / 36;
+        let max_w = band
+            .width()
+            .saturating_sub(gap.saturating_mul((GRID_COLUMNS as u32).saturating_sub(1)))
+            / (GRID_COLUMNS as u32);
+        let max_h = band
+            .height()
+            .saturating_sub(gap.saturating_mul((GRID_VISIBLE_ROWS as u32).saturating_sub(1)))
+            / (GRID_VISIBLE_ROWS as u32);
+        if max_w < max_h {
+            max_w
+        } else {
+            max_h
+        }
+    }
+
+    /// Computes the square [`TilePlacement`] for game `index` inside the scrollable grid starting
+    /// at `scroll_row`, returning `None` when `index` is scrolled out of view.
+    #[must_use]
+    pub const fn grid_tile_placement(
+        self,
+        index: usize,
+        selected: usize,
+        scroll_row: usize,
+    ) -> Option<TilePlacement> {
+        let row = index / GRID_COLUMNS;
+        if row < scroll_row || row >= scroll_row + GRID_VISIBLE_ROWS {
+            return None;
+        }
+        let vis_row = (row - scroll_row) as u32;
+        let col = (index % GRID_COLUMNS) as u32;
+
+        let band = self.tiles_band;
+        let gap = band.width() / 36;
+        let size = self.square_tile_size();
+        let x = band.x().saturating_add(col.saturating_mul(size + gap));
+        let y = band.y().saturating_add(vis_row.saturating_mul(size + gap));
+
+        let is_selected = index == selected;
+        let outer = Rect::new(x, y, size, size).intersect(band);
+        let pad = if is_selected { 4 } else { 3 };
+        let cover = outer.inset(pad);
+        Some(TilePlacement::new(outer, cover, is_selected))
+    }
+
+    /// Convenience wrapper for row-0 placement (`scroll_row = 0`).
     #[must_use]
     pub const fn tile_placement(
         self,
         index: usize,
-        count: usize,
+        _count: usize,
         selected: usize,
     ) -> TilePlacement {
-        let band = self.tiles_band;
-        let clamped_count = if count == 0 {
-            1
-        } else if count > MAX_VISIBLE_TILES {
-            MAX_VISIBLE_TILES
-        } else {
-            count
-        };
-        let gap = band.width() / 28;
-        let sel_h = band.height();
-        let sel_w = sel_h * 16 / 10;
-        let unsel_h = band.height() * 82 / 100;
-        let unsel_w = unsel_h * 16 / 10;
-
-        // Compute horizontal starting x so all tiles sit cleanly left-aligned with TV breathing room.
-        let mut x = band.x();
-        let mut i = 0;
-        while i < index && i < clamped_count {
-            let w = if i == selected { sel_w } else { unsel_w };
-            x = x.saturating_add(w).saturating_add(gap);
-            i += 1;
+        match self.grid_tile_placement(index, selected, 0) {
+            Some(p) => p,
+            None => TilePlacement::new(Rect::new(0, 0, 0, 0), Rect::new(0, 0, 0, 0), false),
         }
-
-        let is_selected = index == selected;
-        let (w, h, y) = if is_selected {
-            (sel_w, sel_h, band.y())
-        } else {
-            (unsel_w, unsel_h, band.y() + (sel_h - unsel_h) / 2)
-        };
-        let outer = Rect::new(x, y, w, h).intersect(band);
-        let pad = if is_selected { 5 } else { 3 };
-        let cover = outer.inset(pad);
-        TilePlacement::new(outer, cover, is_selected)
-    }
-
-    /// Computes the 3 evenly spaced [`ScreenshotPlacement`] cards inside `screenshots_band`.
-    #[must_use]
-    pub const fn screenshot_placements(self) -> [ScreenshotPlacement; SCREENSHOT_COUNT] {
-        let band = self.screenshots_band;
-        let label_h = 12 * self.text_scale + 6;
-        let cards_y = band.y().saturating_add(label_h);
-        let cards_h = band.height().saturating_sub(label_h);
-        let gap = band.width() / 36;
-        let total_gaps = gap.saturating_mul((SCREENSHOT_COUNT as u32).saturating_sub(1));
-        let card_w = band.width().saturating_sub(total_gaps) / (SCREENSHOT_COUNT as u32);
-        let caption_h = 10 * self.text_scale + 8;
-
-        [
-            Self::screenshot_slot(band.x(), cards_y, card_w, cards_h, gap, caption_h, 0),
-            Self::screenshot_slot(band.x(), cards_y, card_w, cards_h, gap, caption_h, 1),
-            Self::screenshot_slot(band.x(), cards_y, card_w, cards_h, gap, caption_h, 2),
-        ]
-    }
-
-    const fn screenshot_slot(
-        band_x: u32,
-        cards_y: u32,
-        card_w: u32,
-        cards_h: u32,
-        gap: u32,
-        caption_h: u32,
-        slot: u32,
-    ) -> ScreenshotPlacement {
-        let x = band_x.saturating_add(slot * (card_w + gap));
-        let card = Rect::new(x, cards_y, card_w, cards_h);
-        let inner = card.inset(4);
-        let img_h = inner.height().saturating_sub(caption_h);
-        let image = Rect::new(inner.x(), inner.y(), inner.width(), img_h);
-        let caption_y = image.bottom().saturating_add(4);
-        ScreenshotPlacement::new(card, image, caption_y)
     }
 
     /// Computes a centered, aspect-ratio-preserving rectangle inside `bounds` for a `src_w × src_h`

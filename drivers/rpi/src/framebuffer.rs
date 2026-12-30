@@ -400,6 +400,14 @@ impl<M: PropertyMailbox> VideoCoreDisplay<M> {
             .ok_or(FramebufferFault::FirmwareInvalidGeometry)?;
         Ok((out_x, out_y))
     }
+
+    /// Blanks (`true`) or unblanks (`false`) the VideoCore HDMI output via
+    /// [`PropertyTag::BlankScreen`].
+    pub fn blank_screen(&mut self, blank: bool) -> Result<(), FramebufferFault> {
+        let mut msg = MailboxMessage::single_tag(PropertyTag::BlankScreen, &[u32::from(blank)], 1);
+        self.mailbox.call(self.scratch_phys, &mut msg)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

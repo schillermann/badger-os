@@ -14,8 +14,8 @@ use core::ptr::{read_volatile, write_volatile};
 
 use badger_compositor::{Color, Font, Framebuffer, Rect, SystemFont};
 use badger_console::{
-    ConsoleCompositor, ConsoleInput, ConsoleMode, ConsoleSession, ConsoleStatusBar, UsbLinkSpeed,
-    UsbPollDiag,
+    ConsoleCompositor, ConsoleInput, ConsoleMode, ConsoleSession, ConsoleStatusBar, RenderDirty,
+    UsbLinkSpeed, UsbPollDiag,
 };
 use badger_rpi::{
     BoardProfile, FirmwareQueries, HdmiFramebufferInfo, HdmiFramebufferRequest, PixelOrder,
@@ -177,26 +177,133 @@ fn armv6_isb() {
     }
 }
 
-/// Enables the ARM1176JZF-S L1 Instruction Cache (`SCTLR.I`) and Branch Prediction (`SCTLR.Z`)
-/// without enabling the MMU or L1 Data Cache. This gives a major ARMv6 instruction-fetch speedup
-/// while keeping VideoCore Mailbox DMA, DWC2 USB MMIO, and the HDMI framebuffer 100% coherent
-/// without page-table or D-cache aliasing hazards.
-fn enable_armv6_icache_and_branch_pred() {
-    // SAFETY: Standard ARM1176JZF-S CP15 sequence invalidating the I-cache & branch target cache
-    // before setting SCTLR.I (bit 12) and SCTLR.Z (bit 11).
+/// ARM1176JZF-S L1 D-cache line size in bytes.
+const ARMV6_DCACHE_LINE: usize = 32;
+
+/// Cleans (writes back) every L1 D-cache line covering `[addr, addr + len)` to RAM so a DMA
+/// master (VideoCore mailbox, DWC2 Internal DMA) observes the CPU's latest writes.
+fn armv6_dcache_clean_range(addr: usize, len: usize) {
+    let mut line = addr & !(ARMV6_DCACHE_LINE - 1);
+    let end = addr + len;
+    while line < end {
+        // SAFETY: CP15 c7,c10,1 "Clean D-cache line by MVA" only writes back cached data.
+        unsafe {
+            asm!("mcr p15, 0, {a}, c7, c10, 1", a = in(reg) line as u32, options(nostack, preserves_flags));
+        }
+        line += ARMV6_DCACHE_LINE;
+    }
+    armv6_dsb();
+}
+
+/// Invalidates every L1 D-cache line covering `[addr, addr + len)` so subsequent CPU reads fetch
+/// DMA-written bytes from RAM. Callers must pass a cache-line aligned, line-sized buffer.
+fn armv6_dcache_invalidate_range(addr: usize, len: usize) {
+    armv6_dsb();
+    let mut line = addr & !(ARMV6_DCACHE_LINE - 1);
+    let end = addr + len;
+    while line < end {
+        // SAFETY: CP15 c7,c6,1 "Invalidate D-cache line by MVA"; the targeted DMA slots are
+        // 32-byte aligned and padded so no unrelated dirty data shares these lines.
+        unsafe {
+            asm!("mcr p15, 0, {a}, c7, c6, 1", a = in(reg) line as u32, options(nostack, preserves_flags));
+        }
+        line += ARMV6_DCACHE_LINE;
+    }
+    armv6_dsb();
+}
+
+/// Number of 1 MiB sections in the ARMv6 L1 translation table (full 4 GiB address space).
+const ARMV6_SECTION_COUNT: usize = 4096;
+/// First 1 MiB section of the BCM2835 peripheral window (`0x2000_0000`).
+const BCM2835_PERIPHERAL_SECTION: usize = 0x200;
+
+/// ARMv6 (`SCTLR.XP = 1`) section descriptor attribute bits.
+const SECT_TYPE: u32 = 0b10;
+const SECT_B: u32 = 1 << 2;
+const SECT_C: u32 = 1 << 3;
+const SECT_XN: u32 = 1 << 4;
+const SECT_AP_RW: u32 = 0b11 << 10;
+/// Normal memory, inner/outer write-back (ARM RAM, code, stack, `.bss`).
+const SECT_NORMAL_WB: u32 = SECT_TYPE | SECT_AP_RW | SECT_C | SECT_B;
+/// Normal memory, write-through (HDMI framebuffer: cached reads, writes always reach SDRAM).
+const SECT_NORMAL_WT: u32 = SECT_TYPE | SECT_AP_RW | SECT_C | SECT_XN;
+/// Strongly-ordered, execute-never (BCM2835 peripherals; same semantics as MMU-off accesses).
+const SECT_STRONGLY_ORDERED: u32 = SECT_TYPE | SECT_AP_RW | SECT_XN;
+
+/// 16 KiB-aligned flat identity-mapped ARMv6 L1 section table.
+#[repr(C, align(16384))]
+struct Armv6SectionTable {
+    entries: [u32; ARMV6_SECTION_COUNT],
+}
+
+static mut ARMV6_SECTION_TABLE: Armv6SectionTable = Armv6SectionTable {
+    entries: [0; ARMV6_SECTION_COUNT],
+};
+
+/// Enables the ARM1176JZF-S MMU with a flat 1:1 section map, the L1 Data Cache (`SCTLR.C`), the
+/// L1 Instruction Cache (`SCTLR.I`) and Branch Prediction (`SCTLR.Z`).
+///
+/// Without the D-cache every stack spill, compositor table lookup, and sprite read hits uncached
+/// SDRAM, making the ARMv6 core several times slower. Coherency is preserved by:
+/// - BCM2835 peripherals mapped strongly-ordered (identical to the MMU-off behaviour),
+/// - the HDMI framebuffer mapped write-through (VideoCore scanout always sees every store),
+/// - explicit D-cache clean/invalidate around the mailbox and DWC2 DMA slots.
+fn enable_armv6_mmu_and_caches(fb_info: HdmiFramebufferInfo) {
+    let fb_start = fb_info.arm_phys_addr() as usize;
+    let fb_bytes = (fb_info.pitch_bytes() as usize) * (fb_info.virtual_height() as usize);
+    let fb_first_section = fb_start >> 20;
+    let fb_end_section = (fb_start + fb_bytes + 0x000F_FFFF) >> 20;
+
+    let table = core::ptr::addr_of_mut!(ARMV6_SECTION_TABLE);
+    for section in 0..ARMV6_SECTION_COUNT {
+        let attrs = if section >= BCM2835_PERIPHERAL_SECTION {
+            SECT_STRONGLY_ORDERED
+        } else if (fb_first_section..fb_end_section).contains(&section) {
+            SECT_NORMAL_WT
+        } else {
+            SECT_NORMAL_WB
+        };
+        // SAFETY: Single-core boot path with MMU/D-cache still off; exclusive table access.
+        unsafe {
+            write_volatile(
+                core::ptr::addr_of_mut!((*table).entries[section]),
+                ((section as u32) << 20) | attrs,
+            );
+        }
+    }
+    armv6_dsb();
+
+    let ttbr0 = table as usize as u32;
+    // SAFETY: Standard ARM1176JZF-S MMU bring-up: invalidate caches/BTAC/TLB, program TTBCR,
+    // TTBR0 and DACR (domain 0 = client), then set SCTLR.M|C|Z|I|XP. The identity map keeps the
+    // currently executing code at the same address across the switch.
     unsafe {
         let zero: u32 = 0;
         asm!(
+            "mcr p15, 0, {z}, c7, c6, 0",
             "mcr p15, 0, {z}, c7, c5, 0",
             "mcr p15, 0, {z}, c7, c5, 6",
+            "mcr p15, 0, {z}, c8, c7, 0",
             "mcr p15, 0, {z}, c7, c10, 4",
+            "mcr p15, 0, {z}, c2, c0, 2",
+            "mcr p15, 0, {ttb}, c2, c0, 0",
+            "mcr p15, 0, {dacr}, c3, c0, 0",
+            "mcr p15, 0, {z}, c7, c5, 4",
             z = in(reg) zero,
+            ttb = in(reg) ttbr0,
+            dacr = in(reg) 0x5555_5555_u32,
             options(nostack, preserves_flags)
         );
         let mut sctlr: u32;
         asm!("mrc p15, 0, {r}, c1, c0, 0", r = out(reg) sctlr, options(nostack, preserves_flags));
-        sctlr |= (1 << 11) | (1 << 12);
-        asm!("mcr p15, 0, {r}, c1, c0, 0", r = in(reg) sctlr, options(nostack, preserves_flags));
+        sctlr |= (1 << 0) | (1 << 2) | (1 << 11) | (1 << 12) | (1 << 23);
+        asm!(
+            "mcr p15, 0, {r}, c1, c0, 0",
+            "mcr p15, 0, {z}, c7, c5, 4",
+            r = in(reg) sctlr,
+            z = in(reg) zero,
+            options(nostack, preserves_flags)
+        );
     }
     armv6_dsb();
     armv6_isb();
@@ -340,9 +447,9 @@ impl Bcm2835Clock {
     }
 }
 
-/// 16-byte aligned static mailbox transfer buffer in RAM so VideoCore DMA reads a stable
-/// physical address.
-#[repr(C, align(16))]
+/// 32-byte (ARM1176 cache-line) aligned static mailbox transfer buffer in RAM so VideoCore DMA
+/// reads a stable physical address and D-cache maintenance never touches unrelated data.
+#[repr(C, align(32))]
 struct AlignedMailboxSlot {
     words: [u32; badger_rpi::mailbox::MAX_MAILBOX_WORDS],
 }
@@ -392,13 +499,14 @@ impl Dwc2DmaBuffer for StaticDwc2DmaBuf {
                 write_volatile(core::ptr::addr_of_mut!((*slot_ptr).bytes[i]), b);
             }
         }
-        armv6_dsb();
+        armv6_dcache_clean_range(slot_ptr as usize, 256);
     }
 
     fn read_into(&self, dst: &mut [u8]) {
-        armv6_dsb();
-        // SAFETY: Single-core ARM1176 with IRQs disabled; DWC2 DMA completed before CHHLTD.
         let slot_ptr = core::ptr::addr_of!(DWC2_DMA_SLOT);
+        // Drop any stale L1 D-cache lines so the CPU observes the DWC2 DMA-written bytes.
+        armv6_dcache_invalidate_range(slot_ptr as usize, 256);
+        // SAFETY: Single-core ARM1176 with IRQs disabled; DWC2 DMA completed before CHHLTD.
         let n = dst.len().min(256);
         for (i, slot) in dst[..n].iter_mut().enumerate() {
             *slot = unsafe { read_volatile(core::ptr::addr_of!((*slot_ptr).bytes[i])) };
@@ -447,7 +555,10 @@ impl PropertyMailbox for StaticSlotMailbox {
                 write_volatile(core::ptr::addr_of_mut!((*slot_ptr).words[i]), w);
             }
         }
-        armv6_dsb();
+        armv6_dcache_clean_range(
+            slot_ptr as usize,
+            core::mem::size_of::<AlignedMailboxSlot>(),
+        );
 
         // Wait until write FIFO has space (bounded by real 1 MHz System Timer deadline).
         let write_start = Bcm2835Clock::read_lo();
@@ -484,7 +595,10 @@ impl PropertyMailbox for StaticSlotMailbox {
                 return Err(badger_rpi::MailboxFault::Timeout);
             }
         }
-        armv6_dsb();
+        armv6_dcache_invalidate_range(
+            slot_ptr as usize,
+            core::mem::size_of::<AlignedMailboxSlot>(),
+        );
 
         // Volatile reload of VideoCore's DMA-written response words.
         let mut out = [0u32; badger_rpi::mailbox::MAX_MAILBOX_WORDS];
@@ -600,14 +714,172 @@ impl Framebuffer for VideoCoreHdmiFb {
         }
         let encoded = Self::encode(self.pixel_order, color);
         let stride = self.stride as usize;
+        let x0 = bounds.x() as usize;
+        let span = bounds.width() as usize;
         for py in bounds.y()..bounds.bottom() {
-            let row_base = self.page_offset_words + (py as usize) * stride;
-            for px in bounds.x()..bounds.right() {
-                // SAFETY: `bounds` is strictly clipped to `(width, height)`.
-                unsafe {
-                    write_volatile(self.base.add(row_base + px as usize), encoded);
+            let row_base = self.page_offset_words + (py as usize) * stride + x0;
+            // SAFETY: `bounds` is strictly clipped to `(width, height)`, so the row span lies
+            // inside the VideoCore-allocated (write-through mapped) framebuffer page. A plain
+            // slice fill lets LLVM emit burst `stm` stores instead of one volatile `str` per
+            // pixel; `armv6_dsb()` after each frame publishes the stores before scanout.
+            let row = unsafe { core::slice::from_raw_parts_mut(self.base.add(row_base), span) };
+            row.fill(encoded);
+        }
+    }
+}
+
+/// Capacity of the cached Write-Back RAM shadow framebuffer (`640×360` 32-bpp = 900 KiB).
+const SHADOW_FB_PIXELS: usize = 640 * 360;
+
+#[repr(C, align(64))]
+struct AlignedShadowFb {
+    pixels: [u32; SHADOW_FB_PIXELS],
+}
+
+static mut SHADOW_FB: AlignedShadowFb = AlignedShadowFb {
+    pixels: [0; SHADOW_FB_PIXELS],
+};
+
+/// L1-cached Write-Back RAM shadow [`Framebuffer`] eliminating both live-scanout flicker
+/// (offscreen clears never reach the TV) and per-pixel Write-Through SDRAM stalls on ARMv6.
+struct ShadowHdmiFb {
+    base: *mut u32,
+    width: u32,
+    height: u32,
+    pixel_order: PixelOrder,
+    dirty_min_y: u32,
+    dirty_max_y: u32,
+}
+
+impl ShadowHdmiFb {
+    fn try_for(info: HdmiFramebufferInfo) -> Option<Self> {
+        let pixels = (info.width() as usize).checked_mul(info.height() as usize)?;
+        if pixels > SHADOW_FB_PIXELS {
+            return None;
+        }
+        let slot_ptr = core::ptr::addr_of_mut!(SHADOW_FB);
+        // SAFETY: Single-core ARM1176 with IRQs disabled; exclusive owner of `SHADOW_FB`.
+        let base = unsafe { core::ptr::addr_of_mut!((*slot_ptr).pixels) as *mut u32 };
+        Some(Self {
+            base,
+            width: info.width(),
+            height: info.height(),
+            pixel_order: info.pixel_order(),
+            dirty_min_y: u32::MAX,
+            dirty_max_y: 0,
+        })
+    }
+
+    #[inline(always)]
+    fn mark_rows_dirty(&mut self, y0: u32, y1: u32) {
+        if y0 < self.dirty_min_y {
+            self.dirty_min_y = y0;
+        }
+        if y1 > self.dirty_max_y {
+            self.dirty_max_y = y1;
+        }
+    }
+
+    /// Presents the entire completed offscreen frame to `dst` using contiguous burst copies
+    /// (`memcpy`) and clears the dirty row span.
+    fn present_to(&mut self, dst: &VideoCoreHdmiFb) {
+        self.dirty_min_y = 0;
+        self.dirty_max_y = self.height;
+        self.present_dirty_to(dst);
+    }
+
+    /// Presents only the dirty scanlines (`dirty_min_y..dirty_max_y`) to `dst` using contiguous
+    /// burst copies (`memcpy`) and resets the dirty span.
+    fn present_dirty_to(&mut self, dst: &VideoCoreHdmiFb) {
+        if self.dirty_min_y >= self.dirty_max_y {
+            return;
+        }
+        let y0 = self.dirty_min_y.min(self.height) as usize;
+        let y1 = self.dirty_max_y.min(self.height) as usize;
+        self.dirty_min_y = u32::MAX;
+        self.dirty_max_y = 0;
+
+        let w = self.width as usize;
+        let dst_stride = dst.stride as usize;
+        // SAFETY: Both buffers were validated against identical `(width, height)` geometry;
+        // `dst` is mapped Write-Through and `armv6_dsb()` flushes the write buffer before scanout.
+        unsafe {
+            let dst_start = dst.base.add(dst.page_offset_words);
+            if dst_stride == w {
+                core::ptr::copy_nonoverlapping(
+                    self.base.add(y0 * w),
+                    dst_start.add(y0 * w),
+                    (y1 - y0) * w,
+                );
+            } else {
+                for y in y0..y1 {
+                    core::ptr::copy_nonoverlapping(
+                        self.base.add(y * w),
+                        dst_start.add(y * dst_stride),
+                        w,
+                    );
                 }
             }
+        }
+        armv6_dsb();
+    }
+}
+
+impl Framebuffer for ShadowHdmiFb {
+    fn width(&self) -> u32 {
+        self.width
+    }
+
+    fn height(&self) -> u32 {
+        self.height
+    }
+
+    fn put_pixel(&mut self, x: u32, y: u32, color: Color) {
+        if x >= self.width || y >= self.height {
+            return;
+        }
+        self.mark_rows_dirty(y, y + 1);
+        let idx = (y as usize) * (self.width as usize) + (x as usize);
+        let encoded = VideoCoreHdmiFb::encode(self.pixel_order, color);
+        // SAFETY: `(x, y)` is bounds-checked against `(self.width, self.height)`.
+        unsafe {
+            *self.base.add(idx) = encoded;
+        }
+    }
+
+    fn get_pixel(&self, x: u32, y: u32) -> Color {
+        if x >= self.width || y >= self.height {
+            return Color::TRANSPARENT;
+        }
+        let idx = (y as usize) * (self.width as usize) + (x as usize);
+        // SAFETY: `(x, y)` is bounds-checked against `(self.width, self.height)`.
+        let raw = unsafe { *self.base.add(idx) };
+        VideoCoreHdmiFb::decode(self.pixel_order, raw)
+    }
+
+    fn fill_rect(&mut self, rect: Rect, color: Color) {
+        let bounds = Rect::new(0, 0, self.width, self.height).intersect(rect);
+        if bounds.is_empty() || color.alpha() == 0 {
+            return;
+        }
+        self.mark_rows_dirty(bounds.y(), bounds.bottom());
+        if color.alpha() < 255 {
+            for py in bounds.y()..bounds.bottom() {
+                for px in bounds.x()..bounds.right() {
+                    self.blend_pixel(px, py, color);
+                }
+            }
+            return;
+        }
+        let encoded = VideoCoreHdmiFb::encode(self.pixel_order, color);
+        let stride = self.width as usize;
+        let x0 = bounds.x() as usize;
+        let span = bounds.width() as usize;
+        for py in bounds.y()..bounds.bottom() {
+            let row_base = (py as usize) * stride + x0;
+            // SAFETY: `bounds` is strictly clipped to `(self.width, self.height)`.
+            let row = unsafe { core::slice::from_raw_parts_mut(self.base.add(row_base), span) };
+            row.fill(encoded);
         }
     }
 }
@@ -703,11 +975,23 @@ pub extern "C" fn kmain() -> ! {
         write_volatile(core::ptr::addr_of_mut!(PANIC_FB), Some(fb_info));
     }
 
-    enable_armv6_icache_and_branch_pred();
+    enable_armv6_mmu_and_caches(fb_info);
     let _ = writeln!(
         uart,
-        "[badger-rpi-zero] ARM1176 L1 I-cache + branch prediction enabled"
+        "[badger-rpi-zero] ARM1176 MMU + L1 D/I-cache + branch prediction enabled"
     );
+
+    // The VideoCore firmware starts the ARM core at `arm_freq_min` (700 MHz on Pi Zero) and never
+    // boosts on its own; the OS kernel (here: Badger) must request rates explicitly, as Linux'
+    // cpufreq driver does. Launcher idles at the minimum, games run at `arm_freq` (1 GHz).
+    let mut arm_clock = ArmClockGovernor::probe(StaticSlotMailbox::new(&profile, 500_000));
+    let _ = writeln!(
+        uart,
+        "[badger-rpi-zero] ARM clock policy: launcher {} MHz, game {} MHz",
+        arm_clock.idle_hz / 1_000_000,
+        arm_clock.boost_hz / 1_000_000
+    );
+    arm_clock.apply_logged(ConsoleMode::Launcher, &mut uart);
 
     // Power on the BCM2835 DWC2 USB-OTG controller via VideoCore before probing USB gamepads.
     {
@@ -735,6 +1019,7 @@ pub extern "C" fn kmain() -> ! {
     );
 
     let mut fb = VideoCoreHdmiFb::new(fb_info);
+    let mut shadow_fb = ShadowHdmiFb::try_for(fb_info);
     let mut session = ConsoleSession::new();
     session.set_build_version(BUILD_VERSION);
     let compositor = ConsoleCompositor::new();
@@ -788,7 +1073,13 @@ pub extern "C" fn kmain() -> ! {
     ));
 
     // Render initial Badger Arcade TV Desktop frame immediately.
-    compositor.render(&session, &mut fb);
+    if let Some(ref mut shadow) = shadow_fb {
+        compositor.render(&session, shadow);
+        shadow.present_to(&fb);
+    } else {
+        compositor.render(&session, &mut fb);
+        armv6_dsb();
+    }
     let _ = session.take_dirty();
     let _ = writeln!(uart, "[badger-rpi-zero] Badger Arcade rendered");
 
@@ -825,7 +1116,9 @@ pub extern "C" fn kmain() -> ! {
             }
         }
 
-        if gamepad.is_connected() && now_ms.saturating_sub(last_usb_poll_ms) >= 8 {
+        // Poll USB Interrupt-IN at ~62.5 Hz (16 ms) — faster than the 40 Hz game tick while
+        // halving ARMv6 busy-wait time spent waiting for USB SOF/NAK frames.
+        if gamepad.is_connected() && now_ms.saturating_sub(last_usb_poll_ms) >= 16 {
             last_usb_poll_ms = now_ms;
             match gamepad.poll_gamepad_sample() {
                 Ok(Some(sample)) => {
@@ -884,9 +1177,35 @@ pub extern "C" fn kmain() -> ! {
         }
 
         let _ = session.tick(now_ms);
+        arm_clock.apply_logged(session.mode(), &mut uart);
 
-        if session.take_dirty() {
-            if double_buffered {
+        if session.take_power_off_request() {
+            power_off_bcm2835(&profile, &mut display, &mut uart);
+        }
+
+        let dirty = session.take_render_dirty();
+        if dirty != RenderDirty::None {
+            if let Some(ref mut shadow) = shadow_fb {
+                compositor.render_dirty(&session, dirty, shadow);
+                if double_buffered {
+                    let back_page = active_page ^ 1;
+                    let target_y = back_page * fb_info.height();
+                    fb.select_page(fb_info, back_page);
+                    shadow.present_to(&fb);
+                    if matches!(
+                        display.set_virtual_offset(0, target_y),
+                        Ok((_, out_y)) if out_y == target_y
+                    ) {
+                        active_page = back_page;
+                    } else {
+                        double_buffered = false;
+                        fb.select_page(fb_info, active_page);
+                        shadow.present_to(&fb);
+                    }
+                } else {
+                    shadow.present_dirty_to(&fb);
+                }
+            } else if double_buffered {
                 let back_page = active_page ^ 1;
                 let target_y = back_page * fb_info.height();
                 fb.select_page(fb_info, back_page);
@@ -905,11 +1224,136 @@ pub extern "C" fn kmain() -> ! {
                     armv6_dsb();
                 }
             } else {
-                compositor.render(&session, &mut fb);
+                compositor.render_dirty(&session, dirty, &mut fb);
                 armv6_dsb();
             }
         } else {
             core::hint::spin_loop();
+        }
+    }
+}
+
+/// Mode-driven ARM core clock policy: the launcher idles at the firmware minimum
+/// (`arm_freq_min`), fullscreen games (including their in-game modals) run at the firmware
+/// maximum (`arm_freq`). Only issues a VideoCore mailbox call when the target rate changes.
+struct ArmClockGovernor {
+    fw: FirmwareQueries<StaticSlotMailbox>,
+    idle_hz: u32,
+    boost_hz: u32,
+    applied_hz: u32,
+}
+
+impl ArmClockGovernor {
+    /// Code-free primary constructor.
+    const fn new(
+        fw: FirmwareQueries<StaticSlotMailbox>,
+        idle_hz: u32,
+        boost_hz: u32,
+        applied_hz: u32,
+    ) -> Self {
+        Self {
+            fw,
+            idle_hz,
+            boost_hz,
+            applied_hz,
+        }
+    }
+
+    /// Secondary constructor querying the firmware's current/min/max ARM clock. Missing answers
+    /// degrade gracefully to "keep the current clock" so a picky firmware never blocks boot.
+    fn probe(mbox: StaticSlotMailbox) -> Self {
+        use badger_rpi::ClockId;
+        let mut fw = FirmwareQueries::new(mbox, 0);
+        let current = fw.clock_rate_hz(ClockId::Arm).unwrap_or(0);
+        let idle = fw.min_clock_rate_hz(ClockId::Arm).unwrap_or(current);
+        let boost = fw.max_clock_rate_hz(ClockId::Arm).unwrap_or(idle).max(idle);
+        Self::new(fw, idle, boost, current)
+    }
+
+    const fn target_hz(&self, mode: ConsoleMode) -> u32 {
+        match mode {
+            ConsoleMode::Launcher => self.idle_hz,
+            ConsoleMode::Playing(_) => self.boost_hz,
+        }
+    }
+
+    /// Applies the clock for `mode` if it differs from the active rate and logs the switch.
+    fn apply_logged(&mut self, mode: ConsoleMode, uart: &mut Bcm2835Uart0) {
+        let target = self.target_hz(mode);
+        if target == 0 || target == self.applied_hz {
+            return;
+        }
+        match self.fw.set_clock_rate_hz(badger_rpi::ClockId::Arm, target) {
+            Ok(hz) => {
+                // Remember the requested target so a firmware clamp does not retrigger each loop.
+                self.applied_hz = target;
+                let _ = writeln!(uart, "[badger-rpi-zero] ARM clock {} MHz", hz / 1_000_000);
+            }
+            Err(err) => {
+                // Stop retrying this target every loop iteration; keep the current clock.
+                self.applied_hz = target;
+                let _ = writeln!(uart, "[badger-rpi-zero] ARM clock switch note: {err}");
+            }
+        }
+    }
+}
+
+/// Cleanly shuts down the Raspberry Pi Zero Rev 1.3 (BCM2835):
+/// 1. Powers off the USB HCD via VideoCore Property Mailbox.
+/// 2. Blanks the HDMI output (`PropertyTag::BlankScreen`).
+/// 3. Triggers the BCM2835 Power Manager VideoCore Halt (partition 63 in `PM_RSTS`, matching
+///    Linux `bcm2835_power_off`), then parks the ARM1176 core in `wfi` with IRQs masked.
+///
+/// Note: The Pi Zero has no physical 5 V load switch, so USB power remains present until
+/// unplugged, but the SoC enters the same low-power VideoCore Halt state as `sudo poweroff`.
+fn power_off_bcm2835(
+    profile: &BoardProfile,
+    display: &mut VideoCoreDisplay<StaticSlotMailbox>,
+    uart: &mut Bcm2835Uart0,
+) -> ! {
+    const BCM2835_PM_RSTC: usize = 0x2010_001C;
+    const BCM2835_PM_RSTS: usize = 0x2010_0020;
+    const BCM2835_PM_WDOG: usize = 0x2010_0024;
+    const PM_PASSWORD: u32 = 0x5A00_0000;
+    const PM_RSTC_WRCFG_FULL_RESET: u32 = 0x0000_0020;
+    /// Partition 63 encoded across `PM_RSTS` bits 0, 2, 4, 6, 8, 10 (VideoCore halt convention).
+    const PM_RSTS_HALT_PARTITION: u32 = 0x0000_0555;
+
+    let _ = writeln!(
+        uart,
+        "[badger-rpi-zero] Power Off requested — halting BCM2835"
+    );
+
+    // 1. Power down the SD card & DWC2 USB controllers cleanly before halting.
+    let mut fw = FirmwareQueries::new(StaticSlotMailbox::new(profile, 500_000), 0);
+    let _ = fw.set_power_state(PowerDeviceId::SdCard, PowerState::Off);
+    let _ = fw.set_power_state(PowerDeviceId::UsbHcd, PowerState::Off);
+
+    // 2. Blank HDMI scanout.
+    let _ = display.blank_screen(true);
+    armv6_dsb();
+
+    // 3. Request VideoCore Halt via BCM2835 Power Manager watchdog (partition 63).
+    // SAFETY: BCM2835 PM registers at 0x2010_001C..0x2010_0024 are mapped strongly-ordered.
+    unsafe {
+        let rsts = read_volatile(BCM2835_PM_RSTS as *const u32);
+        write_volatile(
+            BCM2835_PM_RSTS as *mut u32,
+            PM_PASSWORD | (rsts & 0x00FF_FFFF) | PM_RSTS_HALT_PARTITION,
+        );
+        write_volatile(BCM2835_PM_WDOG as *mut u32, PM_PASSWORD | 10);
+        write_volatile(
+            BCM2835_PM_RSTC as *mut u32,
+            PM_PASSWORD | PM_RSTC_WRCFG_FULL_RESET,
+        );
+    }
+    armv6_dsb();
+
+    // 4. Fallback halt loop (e.g. under QEMU) with interrupts disabled.
+    loop {
+        // SAFETY: ARMv6 WFI parks the core cleanly until reset/power removal.
+        unsafe {
+            asm!("cpsid if", "mcr p15, 0, {z}, c7, c0, 4", z = in(reg) 0u32, options(nostack, preserves_flags));
         }
     }
 }

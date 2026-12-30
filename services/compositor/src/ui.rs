@@ -1426,6 +1426,16 @@ impl<S: UiTreeSource, K: UiAuditSink> UiTreeSource for AuditedUiTree<S, K> {
 pub trait MediaSurfaceSource {
     /// Samples surface `surface_id` at local `(x, y)`.
     fn sample(&self, surface_id: u32, x: u32, y: u32) -> Color;
+
+    /// Samples a horizontal span of `out.len()` pixels starting at `(x_start, y)`.
+    ///
+    /// Implementations with per-row or per-tile structure (e.g. arcade tilemaps) can override
+    /// this to hoist setup out of the inner pixel loop and eliminate per-pixel dynamic dispatch.
+    fn sample_row(&self, surface_id: u32, x_start: u32, y: u32, out: &mut [Color]) {
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = self.sample(surface_id, x_start.saturating_add(i as u32), y);
+        }
+    }
 }
 
 /// Deterministic checkerboard [`MediaSurfaceSource`] fake.
