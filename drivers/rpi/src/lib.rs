@@ -19,6 +19,7 @@ pub mod board;
 pub mod dma;
 pub mod framebuffer;
 pub mod gpio;
+pub mod hdmi_audio;
 pub mod mailbox;
 pub mod mmio;
 pub mod sd;
@@ -38,6 +39,10 @@ pub use framebuffer::{
 pub use gpio::{
     BcmGpio, BcmPullStyle, CountedGpio, FakeGpio, GpioBank, GpioFault, GpioPin, PinFunction,
     PinLevel, PinMask, PinPull, PinScopedGpio, ReadOnlyGpio, Rp1Gpio, SafeGpio,
+};
+pub use hdmi_audio::{
+    BcmHdmiAudio, HdmiAudioConfig, HdmiAudioDmaRing, HdmiAudioFault, Iec958Encoder,
+    DEFAULT_720P60_PIXEL_CLOCK_HZ, DEFAULT_BCM2835_HSM_CLOCK_HZ, HDMI_AUDIO_HALF_WORDS,
 };
 pub use mailbox::{
     ClockId, CountedMailbox, FakeMailbox, FirmwareQueries, MailboxFault, MailboxMessage,

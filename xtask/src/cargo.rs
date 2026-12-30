@@ -2484,6 +2484,7 @@ const RPI_ZERO_CONFIG_TXT: &str = "\
 # Badger Arcade TV Desktop (Raspberry Pi Zero Rev 1.3 / BCM2835)
 kernel=kernel.img
 hdmi_force_hotplug=1
+hdmi_drive=2
 hdmi_group=1
 hdmi_mode=4
 disable_overscan=1

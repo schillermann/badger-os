@@ -308,6 +308,7 @@ dependencies = [
 name = "badger-rpi"
 version = "0.1.0"
 dependencies = [
+ "badger-abi",
  "badger-dma",
 ]
 

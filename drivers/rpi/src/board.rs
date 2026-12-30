@@ -279,6 +279,36 @@ impl BoardProfile {
     pub const fn iommu(self) -> IommuSupport {
         self.iommu
     }
+
+    /// Physical MMIO base of the VideoCore IV `HD` audio/MAI block (`0x2080_8000` on Pi Zero,
+    /// `0x3f80_8000` on Pi 3), or `None` on VC5/VC6 boards with a different register layout.
+    #[must_use]
+    pub const fn vc4_hd_base(self) -> Option<u64> {
+        match self.model {
+            RpiModel::PiZero | RpiModel::Pi3B => Some(self.peripheral_base + 0x0080_8000),
+            RpiModel::Pi4B | RpiModel::Pi5 => None,
+        }
+    }
+
+    /// Physical MMIO base of the VideoCore IV `HDMI` core block (`0x2090_2000` on Pi Zero,
+    /// `0x3f90_2000` on Pi 3), or `None` on VC5/VC6 boards with a different register layout.
+    #[must_use]
+    pub const fn vc4_hdmi_base(self) -> Option<u64> {
+        match self.model {
+            RpiModel::PiZero | RpiModel::Pi3B => Some(self.peripheral_base + 0x0090_2000),
+            RpiModel::Pi4B | RpiModel::Pi5 => None,
+        }
+    }
+
+    /// VideoCore legacy 32-bit bus address of `HDMI_MAI_DATA` (`0x7e80_8020`) targeted by SoC DMA
+    /// transfers paced by `Dreq::HdmiAudio` (`17` on BCM2835/BCM2837).
+    #[must_use]
+    pub const fn vc4_hdmi_mai_data_bus_addr(self) -> Option<u32> {
+        match self.model {
+            RpiModel::PiZero | RpiModel::Pi3B => Some(0x7e80_8020),
+            RpiModel::Pi4B | RpiModel::Pi5 => None,
+        }
+    }
 }
 
 /// Typed bus-address translation failure.

@@ -164,6 +164,10 @@ pub enum ClockId {
     Uart = 2,
     /// ARM CPU cluster clock (`3`).
     Arm = 3,
+    /// VideoCore VPU core clock (`4`).
+    Core = 4,
+    /// HDMI pixel clock (`9`).
+    Pixel = 9,
     /// BCM2711 / Pi 4 EMMC2 clock (`12`).
     Emmc2 = 12,
 }

@@ -569,7 +569,7 @@ impl ConsoleCompositor {
         let title_y = modal.y() + pad_y;
         font.paint_text(&mut fb_ref, modal.x() + pad_x, title_y, title, TEXT_PRIMARY);
 
-        let close_label = "B4: CLOSE";
+        let close_label = "B2: CLOSE";
         let close_w = font.measure_width(close_label);
         let close_x = modal.right().saturating_sub(close_w + pad_x);
         if close_x > modal.x() + pad_x + font.measure_width(title) + 8 * scale {
@@ -611,11 +611,43 @@ impl ConsoleCompositor {
                     .draw(&mut fb_ref);
             }
 
-            let label = action.label();
-            let label_w = font.measure_width(label);
-            let text_x = btn_rect.x() + btn_rect.width().saturating_sub(label_w) / 2;
-            let text_y = btn_rect.y() + btn_rect.height().saturating_sub(font.line_height()) / 2;
-            font.paint_text(&mut fb_ref, text_x, text_y, label, text_color);
+            if action == MenuAction::Sound {
+                let pct = session.audio_volume().percent();
+                let label_obj = SoundButtonLabel::new(pct, is_selected);
+                let label = label_obj.as_str();
+                let label_w = font.measure_width(label);
+                let text_x = btn_rect.x() + btn_rect.width().saturating_sub(label_w) / 2;
+                let text_y = btn_rect.y()
+                    + btn_rect
+                        .height()
+                        .saturating_sub(font.line_height() + 4 * scale)
+                        / 2;
+                font.paint_text(&mut fb_ref, text_x, text_y, label, text_color);
+
+                // Compact retro volume meter bar along the bottom edge of the SOUND button.
+                let bar_margin = 14 * scale;
+                let bar_w = btn_rect.width().saturating_sub(bar_margin * 2);
+                let bar_h = (3 * scale).max(2);
+                let bar_x = btn_rect.x() + bar_margin;
+                let bar_y = btn_rect.bottom().saturating_sub(bar_h + 4 * scale);
+                fb_ref.fill_rect(Rect::new(bar_x, bar_y, bar_w, bar_h), CARD_BORDER);
+                let fill_w = (bar_w * u32::from(pct)) / 100;
+                if fill_w > 0 {
+                    let bar_color = if is_selected {
+                        ACCENT_BLUE_GLOW
+                    } else {
+                        TEXT_SECONDARY
+                    };
+                    fb_ref.fill_rect(Rect::new(bar_x, bar_y, fill_w, bar_h), bar_color);
+                }
+            } else {
+                let label = action.label();
+                let label_w = font.measure_width(label);
+                let text_x = btn_rect.x() + btn_rect.width().saturating_sub(label_w) / 2;
+                let text_y =
+                    btn_rect.y() + btn_rect.height().saturating_sub(font.line_height()) / 2;
+                font.paint_text(&mut fb_ref, text_x, text_y, label, text_color);
+            }
 
             btn_y = btn_y.saturating_add(btn_h + btn_gap);
         }
@@ -631,7 +663,12 @@ impl ConsoleCompositor {
             ),
             HEADER_DIVIDER,
         );
-        let footer_text = "UP/DOWN: MOVE  A: OK";
+        let focused = actions[selected.min(actions.len().saturating_sub(1))];
+        let footer_text = if focused == MenuAction::Sound {
+            "LEFT/RIGHT: VOL  A: STEP"
+        } else {
+            "UP/DOWN: MOVE  A: OK"
+        };
         let footer_w = font.measure_width(footer_text);
         let footer_x = modal.x() + modal.width().saturating_sub(footer_w) / 2;
         let footer_y = footer_div_y
@@ -683,9 +720,9 @@ impl ConsoleCompositor {
         );
 
         let close_label = if return_to_menu {
-            "B4: BACK"
+            "B2: BACK"
         } else {
-            "B4: CLOSE"
+            "B2: CLOSE"
         };
         let close_w = font.measure_width(close_label);
         let close_x = modal.right().saturating_sub(close_w + pad_x);
@@ -912,5 +949,47 @@ fn blit_media_surface<F: Framebuffer + ?Sized>(
             y_rem -= dst_h;
             sy += 1;
         }
+    }
+}
+
+/// Immutable zero-heap stack label for the modal `SOUND` volume control (`< SOUND: 75% >`).
+struct SoundButtonLabel {
+    buf: [u8; 20],
+    len: usize,
+}
+
+impl SoundButtonLabel {
+    fn new(percent: u8, selected: bool) -> Self {
+        use core::fmt::Write as _;
+        struct BufWriter<'a> {
+            buf: &'a mut [u8],
+            len: usize,
+        }
+        impl core::fmt::Write for BufWriter<'_> {
+            fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                let bytes = s.as_bytes();
+                let n = bytes.len().min(self.buf.len().saturating_sub(self.len));
+                self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
+                self.len += n;
+                Ok(())
+            }
+        }
+        let mut buf = [0u8; 20];
+        let mut w = BufWriter {
+            buf: &mut buf,
+            len: 0,
+        };
+        let (prefix, suffix) = if selected { ("< ", " >") } else { ("", "") };
+        let _ = if percent == 0 {
+            write!(w, "{prefix}SOUND: OFF{suffix}")
+        } else {
+            write!(w, "{prefix}SOUND: {percent}%{suffix}")
+        };
+        let len = w.len;
+        Self { buf, len }
+    }
+
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("SOUND")
     }
 }

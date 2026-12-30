@@ -104,6 +104,8 @@ pub enum Dreq {
     UartTx = 12,
     /// PL011 UART RX FIFO (`14`).
     UartRx = 14,
+    /// VideoCore IV (`BCM2835` / `BCM2837`) HDMI MAI audio TX FIFO (`17`).
+    HdmiAudio = 17,
 }
 
 /// Transfer addressing mode for a single SoC DMA submission.

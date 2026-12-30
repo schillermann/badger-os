@@ -18,9 +18,11 @@ use badger_console::{
     ConsoleStatusBar, RenderDirty, UsbLinkSpeed, UsbPollDiag,
 };
 use badger_rpi::{
-    find_mbr_partition, BcmEmmc, BoardProfile, BoundedSd, FirmwareQueries, HdmiFramebufferInfo,
-    HdmiFramebufferRequest, PixelOrder, PowerDeviceId, PowerState, PropertyMailbox, RpiMmioBus,
-    SdBlockDevice, SdFault, VideoCoreDisplay, BADGER_STORE_MBR_TYPE,
+    find_mbr_partition, hdmi_audio, BcmEmmc, BcmHdmiAudio, BoardProfile, BoundedSd, ClockId,
+    DmaChannelId, DmaControlBlock, FirmwareQueries, HdmiAudioConfig, HdmiAudioDmaRing,
+    HdmiFramebufferInfo, HdmiFramebufferRequest, PixelOrder, PowerDeviceId, PowerState,
+    PropertyMailbox, RpiMmioBus, SdBlockDevice, SdFault, VideoCoreDisplay, BADGER_STORE_MBR_TYPE,
+    DEFAULT_720P60_PIXEL_CLOCK_HZ, HDMI_AUDIO_HALF_WORDS,
 };
 use badger_store::{
     BlockDevice as StoreBlockDevice, BlockId, DeviceFault, LogStore, ObjectStore, StoreFault,
@@ -641,6 +643,90 @@ impl Dwc2DmaBuffer for StaticDwc2DmaBuf {
     }
 }
 
+/// 32-byte aligned static ping-pong DMA ring (2 control blocks + 2 × 12 KiB IEC 60958 buffers)
+/// feeding BCM2835 HDMI MAI audio (`DREQ 17`).
+#[repr(C, align(32))]
+struct AlignedHdmiAudioRing {
+    cbs: [DmaControlBlock; 2],
+    halves: [[u32; HDMI_AUDIO_HALF_WORDS]; 2],
+}
+
+static mut HDMI_AUDIO_RING: AlignedHdmiAudioRing = AlignedHdmiAudioRing {
+    cbs: [
+        DmaControlBlock::linear(0, 0, 0, 0),
+        DmaControlBlock::linear(0, 0, 0, 0),
+    ],
+    halves: [[0; HDMI_AUDIO_HALF_WORDS]; 2],
+};
+
+/// Thin BCM2835 HDMI audio DMA ring bridge implementing [`HdmiAudioDmaRing`] with explicit
+/// ARM1176 L1 D-cache cleaning before every DMA read.
+struct StaticHdmiAudioRing {
+    dma_bus_alias: u32,
+}
+
+impl StaticHdmiAudioRing {
+    const fn new(profile: &BoardProfile) -> Self {
+        Self {
+            dma_bus_alias: profile.dma_bus_alias() as u32,
+        }
+    }
+}
+
+impl HdmiAudioDmaRing for StaticHdmiAudioRing {
+    fn cb_bus_addr(&self, half: usize) -> u32 {
+        let idx = half & 1;
+        // SAFETY: Pure address computation of static 32-byte-aligned control block.
+        let phys = unsafe {
+            core::ptr::addr_of!((*core::ptr::addr_of!(HDMI_AUDIO_RING)).cbs[idx]) as usize as u32
+        };
+        phys | self.dma_bus_alias
+    }
+
+    fn buf_bus_addr(&self, half: usize) -> u32 {
+        let idx = half & 1;
+        // SAFETY: Pure address computation of static 32-byte-aligned sample half-buffer.
+        let phys = unsafe {
+            core::ptr::addr_of!((*core::ptr::addr_of!(HDMI_AUDIO_RING)).halves[idx]) as usize as u32
+        };
+        phys | self.dma_bus_alias
+    }
+
+    fn write_cb(&mut self, half: usize, cb: DmaControlBlock) {
+        let idx = half & 1;
+        // SAFETY: Single-core ARM1176 with IRQs disabled; CB written before DMA activation.
+        unsafe {
+            let dst = core::ptr::addr_of_mut!((*core::ptr::addr_of_mut!(HDMI_AUDIO_RING)).cbs[idx]);
+            write_volatile(dst, cb);
+            armv6_dcache_clean_range(dst as usize, core::mem::size_of::<DmaControlBlock>());
+        }
+    }
+
+    fn write_half_words(&mut self, half: usize, offset_words: usize, words: &[u32]) {
+        let idx = half & 1;
+        let end = offset_words.saturating_add(words.len());
+        if end > HDMI_AUDIO_HALF_WORDS {
+            return;
+        }
+        // SAFETY: Single-core ARM1176; caller only writes to the currently inactive DMA half.
+        unsafe {
+            let base =
+                core::ptr::addr_of_mut!((*core::ptr::addr_of_mut!(HDMI_AUDIO_RING)).halves[idx])
+                    .cast::<u32>();
+            core::ptr::copy_nonoverlapping(words.as_ptr(), base.add(offset_words), words.len());
+        }
+    }
+
+    fn commit_half(&mut self, half: usize) {
+        let idx = half & 1;
+        // SAFETY: Clean L1 D-cache lines for the refilled half-buffer so BCM2835 DMA reads it.
+        let addr = unsafe {
+            core::ptr::addr_of!((*core::ptr::addr_of!(HDMI_AUDIO_RING)).halves[idx]) as usize
+        };
+        armv6_dcache_clean_range(addr, HDMI_AUDIO_HALF_WORDS * core::mem::size_of::<u32>());
+    }
+}
+
 /// Saved visible HDMI framebuffer geometry so [`panic`] can render a visible red diagnostic bar
 /// directly on the TV when no UART serial cable is attached.
 static mut PANIC_FB: Option<HdmiFramebufferInfo> = None;
@@ -1120,8 +1206,9 @@ pub extern "C" fn kmain() -> ! {
     );
     arm_clock.apply_logged(ConsoleMode::Launcher, &mut uart);
 
-    // Power on the BCM2835 SD card & DWC2 USB-OTG controllers via VideoCore before probing.
-    {
+    // Power on the BCM2835 SD card & DWC2 USB-OTG controllers via VideoCore before probing, and
+    // query the live HDMI pixel clock for Audio Clock Regeneration (CTS).
+    let hdmi_pixel_clock_hz = {
         let mut fw = FirmwareQueries::new(&mut slot_mbox, 0);
         let _ = fw.set_power_state(PowerDeviceId::SdCard, PowerState::On);
         match fw.set_power_state(PowerDeviceId::UsbHcd, PowerState::On) {
@@ -1132,7 +1219,11 @@ pub extern "C" fn kmain() -> ! {
                 let _ = writeln!(uart, "[badger-rpi-zero] USB HCD power-on note: {err}");
             }
         }
-    }
+        match fw.clock_rate_hz(ClockId::Pixel) {
+            Ok(hz) if hz > 0 => hz,
+            _ => DEFAULT_720P60_PIXEL_CLOCK_HZ,
+        }
+    };
     let mut display = VideoCoreDisplay::new(slot_mbox, 0);
 
     let _ = writeln!(
@@ -1148,6 +1239,43 @@ pub extern "C" fn kmain() -> ! {
 
     let mut fb = VideoCoreHdmiFb::new(fb_info);
     let mut shadow_fb = ShadowHdmiFb::try_for(fb_info);
+
+    // Start BCM2835 VideoCore IV HDMI Audio (48 kHz 16-bit stereo IEC 60958 over DMA channel 5).
+    let mut hdmi_audio = match (
+        profile.vc4_hd_base(),
+        profile.vc4_hdmi_base(),
+        profile.vc4_hdmi_mai_data_bus_addr(),
+        DmaChannelId::new(5),
+    ) {
+        (Some(hd_base), Some(hdmi_base), Some(mai_data_bus), Some(dma_ch)) => {
+            let hd_bus = Bcm2835Mmio::with_aperture(hd_base, hdmi_audio::reg::HD_MMIO_SPAN);
+            let hdmi_bus = Bcm2835Mmio::with_aperture(hdmi_base, hdmi_audio::reg::HDMI_MMIO_SPAN);
+            let dma_bus = Bcm2835Mmio::with_aperture(profile.dma_base(), 0x1000);
+            let audio_ring = StaticHdmiAudioRing::new(&profile);
+            let audio_cfg = HdmiAudioConfig::new(
+                dma_ch,
+                mai_data_bus,
+                hdmi_pixel_clock_hz,
+                badger_rpi::DEFAULT_BCM2835_HSM_CLOCK_HZ,
+            );
+            match BcmHdmiAudio::start(hd_bus, hdmi_bus, dma_bus, audio_ring, audio_cfg) {
+                Ok(audio) => {
+                    let _ = writeln!(
+                        uart,
+                        "[badger-rpi-zero] HDMI audio ready (48 kHz stereo IEC958, DMA ch={}, pixel={} Hz)",
+                        dma_ch.index(),
+                        hdmi_pixel_clock_hz
+                    );
+                    Some(audio)
+                }
+                Err(err) => {
+                    let _ = writeln!(uart, "[badger-rpi-zero] HDMI audio skipped: {err}");
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
     let mut session = ConsoleSession::new();
     session.set_build_version(BUILD_VERSION);
 
@@ -1325,6 +1453,9 @@ pub extern "C" fn kmain() -> ! {
         }
 
         let _ = session.tick(now_ms);
+        if let Some(ref mut audio) = hdmi_audio {
+            let _ = audio.pump(&mut session);
+        }
         arm_clock.apply_logged(session.mode(), &mut uart);
 
         if let Some(table) = session.take_dirty_badger_maze_scores() {
@@ -1346,6 +1477,9 @@ pub extern "C" fn kmain() -> ! {
         }
 
         if session.take_power_off_request() {
+            if let Some(ref mut audio) = hdmi_audio {
+                audio.stop();
+            }
             power_off_bcm2835(&profile, &mut display, &mut uart);
         }
 

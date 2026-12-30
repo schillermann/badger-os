@@ -1,7 +1,7 @@
 //! Badger Arcade TV desktop session state machine (`Launcher` ↔ `Playing`), edge-triggered
 //! gamepad & keyboard navigation, and active game hosting (`badger-maze`, `bomber-badger`).
 
-use badger_abi::LanguageTag;
+use badger_abi::{AudioSource, AudioVolume, LanguageTag};
 use badger_compositor::{AppInput, GamepadState, MediaSurfaceSource, TickEffect, MAX_GAMEPADS};
 use badger_maze::{BadgerMazeSession, GamePhase as BadgerMazePhase, HighScoreTable};
 use bomber_badger::BomberBadgerSession;
@@ -63,6 +63,8 @@ pub enum ConsoleMode {
 pub enum MenuAction {
     /// Close the modal and return to the launcher or resume gameplay.
     Cancel,
+    /// Adjust master HDMI audio volume (`Left/Right` ±10%, `Confirm` cycles `0/25/50/75/100%`).
+    Sound,
     /// Open the centered Controller Guide (`CONTROLS`) diagram.
     Controls,
     /// Exit the currently running game and return to the Badger Arcade launcher.
@@ -77,6 +79,7 @@ impl MenuAction {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Cancel => "CANCEL",
+            Self::Sound => "SOUND",
             Self::Controls => "CONTROLS",
             Self::ExitGame => "EXIT GAME",
             Self::PowerOff => "POWER OFF",
@@ -96,15 +99,17 @@ pub enum ConsoleModal {
 }
 
 /// Menu actions offered when pressing `Select` in the Badger Arcade launcher.
-pub const LAUNCHER_MENU_ACTIONS: [MenuAction; 3] = [
+pub const LAUNCHER_MENU_ACTIONS: [MenuAction; 4] = [
     MenuAction::Cancel,
+    MenuAction::Sound,
     MenuAction::Controls,
     MenuAction::PowerOff,
 ];
 
 /// Menu actions offered when pressing `Select` during active gameplay.
-pub const GAME_MENU_ACTIONS: [MenuAction; 3] = [
+pub const GAME_MENU_ACTIONS: [MenuAction; 4] = [
     MenuAction::Cancel,
+    MenuAction::Sound,
     MenuAction::Controls,
     MenuAction::ExitGame,
 ];
@@ -153,6 +158,10 @@ impl ActiveGame {
 
 /// Duration in milliseconds that holding `Start` returns from gameplay to the launcher.
 const EXIT_HOLD_DURATION_MS: u64 = 800;
+
+/// USB HID gamepad button number (`1`-indexed) closing Badger Arcade modals / returning back
+/// (right face button `B2`, matching PlayStation Circle).
+pub const BACK_GAMEPAD_BUTTON: u8 = 2;
 
 /// Reserved USB HID gamepad button number (`1`-indexed) opening the Badger Arcade menu modal
 /// (`Select` / `B9` on the Hama USB controller).
@@ -391,6 +400,7 @@ pub struct ConsoleSession {
     exit_hold: ExitHoldTimer,
     status_bar: ConsoleStatusBar,
     modal: ConsoleModal,
+    audio_volume: AudioVolume,
     power_off_requested: bool,
     badger_maze_scores: HighScoreTable,
     badger_maze_scores_dirty: bool,
@@ -417,6 +427,7 @@ impl ConsoleSession {
             exit_hold: ExitHoldTimer::new(),
             status_bar: ConsoleStatusBar::default(),
             modal: ConsoleModal::None,
+            audio_volume: AudioVolume::DEFAULT,
             power_off_requested: false,
             badger_maze_scores: HighScoreTable::empty(),
             badger_maze_scores_dirty: false,
@@ -595,6 +606,23 @@ impl ConsoleSession {
     #[must_use]
     pub const fn modal(&self) -> ConsoleModal {
         self.modal
+    }
+
+    /// Current master console [`AudioVolume`] (`0%..=100%`, default `75%`).
+    #[must_use]
+    pub const fn audio_volume(&self) -> AudioVolume {
+        self.audio_volume
+    }
+
+    fn apply_audio_volume(&mut self, volume: AudioVolume) -> bool {
+        if self.audio_volume == volume {
+            return false;
+        }
+        self.audio_volume = volume;
+        if self.is_menu_open() {
+            self.dirty = self.dirty.merge(RenderDirty::Modal);
+        }
+        true
     }
 
     /// Returns `true` when any centered modal overlay is open.
@@ -812,6 +840,27 @@ impl ConsoleSession {
         }
     }
 
+    fn adjust_audio_volume(&mut self, delta: i16) -> bool {
+        let next = (i16::from(self.audio_volume.percent()) + delta).clamp(0, 100) as u8;
+        self.apply_audio_volume(AudioVolume::clamped(next))
+    }
+
+    fn cycle_audio_volume(&mut self) -> bool {
+        let pct = self.audio_volume.percent();
+        let next = if pct == 0 {
+            25
+        } else if pct < 50 {
+            50
+        } else if pct < 75 {
+            75
+        } else if pct < 100 {
+            100
+        } else {
+            0
+        };
+        self.apply_audio_volume(AudioVolume::clamped(next))
+    }
+
     fn activate_menu_action(&mut self, selected: usize) -> bool {
         let actions = self.menu_actions();
         let action = actions[selected.min(actions.len().saturating_sub(1))];
@@ -821,6 +870,7 @@ impl ConsoleSession {
                 self.dirty = RenderDirty::Full;
                 true
             }
+            MenuAction::Sound => self.cycle_audio_volume(),
             MenuAction::Controls => {
                 self.modal = ConsoleModal::Controls {
                     return_to_menu: true,
@@ -864,12 +914,24 @@ impl ConsoleSession {
     }
 
     fn handle_menu_modal_input(&mut self, selected: usize, input: ConsoleInput) -> bool {
+        let actions = self.menu_actions();
+        let focused = actions[selected.min(actions.len().saturating_sub(1))];
         match input {
             ConsoleInput::Up | ConsoleInput::App(AppInput::ArrowUp) => {
                 self.move_menu_selection(selected, -1)
             }
             ConsoleInput::Down | ConsoleInput::App(AppInput::ArrowDown) => {
                 self.move_menu_selection(selected, 1)
+            }
+            ConsoleInput::Left | ConsoleInput::App(AppInput::ArrowLeft)
+                if focused == MenuAction::Sound =>
+            {
+                self.adjust_audio_volume(-10)
+            }
+            ConsoleInput::Right | ConsoleInput::App(AppInput::ArrowRight)
+                if focused == MenuAction::Sound =>
+            {
+                self.adjust_audio_volume(10)
             }
             ConsoleInput::Confirm | ConsoleInput::App(AppInput::Enter | AppInput::Char(' ')) => {
                 self.activate_menu_action(selected)
@@ -890,9 +952,10 @@ impl ConsoleSession {
                     return true;
                 }
 
-                // B4 closes the menu modal on rising edge (Select only opens, never closes, so
-                // switch bounce on Select cannot immediately dismiss the modal).
-                if pad.button(4) && !prev.button(4) {
+                // B2 (right face button, PS4 Circle) closes the menu modal on rising edge (Select
+                // only opens, never closes, so switch bounce on Select cannot immediately dismiss
+                // the modal).
+                if pad.button(BACK_GAMEPAD_BUTTON) && !prev.button(BACK_GAMEPAD_BUTTON) {
                     self.modal = ConsoleModal::None;
                     self.dirty = RenderDirty::Full;
                     return true;
@@ -904,10 +967,17 @@ impl ConsoleSession {
                 if pad.down() && !prev.down() {
                     return self.move_menu_selection(selected, 1);
                 }
+                if focused == MenuAction::Sound {
+                    if pad.left() && !prev.left() {
+                        return self.adjust_audio_volume(-10);
+                    }
+                    if pad.right() && !prev.right() {
+                        return self.adjust_audio_volume(10);
+                    }
+                }
 
-                let confirm_now = pad.button(1) || pad.button(2) || pad.button(3) || pad.button(10);
-                let confirm_prev =
-                    prev.button(1) || prev.button(2) || prev.button(3) || prev.button(10);
+                let confirm_now = pad.button(1) || pad.button(3) || pad.button(10);
+                let confirm_prev = prev.button(1) || prev.button(3) || prev.button(10);
                 if confirm_now && !confirm_prev {
                     return self.activate_menu_action(selected);
                 }
@@ -955,10 +1025,11 @@ impl ConsoleSession {
                     return true;
                 }
 
-                // B4 (Back) or confirm buttons when opened from the menu return to the menu modal.
-                let back_edge = pad.button(4) && !prev.button(4);
-                let confirm_edge = (pad.button(1) || pad.button(2) || pad.button(3))
-                    && !(prev.button(1) || prev.button(2) || prev.button(3));
+                // B2 (right face button, PS4 Circle) closes/returns; confirm buttons when opened
+                // from the menu also return to the menu modal.
+                let back_edge = pad.button(BACK_GAMEPAD_BUTTON) && !prev.button(BACK_GAMEPAD_BUTTON);
+                let confirm_edge =
+                    (pad.button(1) || pad.button(3)) && !(prev.button(1) || prev.button(3));
                 if back_edge || (return_to_menu && confirm_edge) {
                     return self.close_controls_modal(return_to_menu);
                 }
@@ -1116,5 +1187,26 @@ impl ConsoleSession {
 impl Default for ConsoleSession {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl AudioSource for ConsoleSession {
+    fn mix_stereo_i16(&mut self, out: &mut [[i16; 2]]) {
+        if !self.audio_volume.is_silent()
+            && matches!(self.mode, ConsoleMode::Playing(_))
+            && self.modal == ConsoleModal::None
+        {
+            if let ActiveGame::BadgerMaze(ref mut game) = self.active_game {
+                game.mix_stereo_i16(out);
+                let vol = self.audio_volume;
+                if vol != AudioVolume::FULL {
+                    for frame in out.iter_mut() {
+                        *frame = vol.scale_frame(*frame);
+                    }
+                }
+                return;
+            }
+        }
+        out.fill([0, 0]);
     }
 }
