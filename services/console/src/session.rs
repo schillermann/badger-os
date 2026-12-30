@@ -976,8 +976,10 @@ impl ConsoleSession {
                     }
                 }
 
-                let confirm_now = pad.button(1) || pad.button(3) || pad.button(10);
-                let confirm_prev = prev.button(1) || prev.button(3) || prev.button(10);
+                let confirm_now =
+                    pad.button(1) || pad.button(3) || pad.button(START_GAMEPAD_BUTTON);
+                let confirm_prev =
+                    prev.button(1) || prev.button(3) || prev.button(START_GAMEPAD_BUTTON);
                 if confirm_now && !confirm_prev {
                     return self.activate_menu_action(selected);
                 }
@@ -1027,7 +1029,8 @@ impl ConsoleSession {
 
                 // B2 (right face button, PS4 Circle) closes/returns; confirm buttons when opened
                 // from the menu also return to the menu modal.
-                let back_edge = pad.button(BACK_GAMEPAD_BUTTON) && !prev.button(BACK_GAMEPAD_BUTTON);
+                let back_edge =
+                    pad.button(BACK_GAMEPAD_BUTTON) && !prev.button(BACK_GAMEPAD_BUTTON);
                 let confirm_edge =
                     (pad.button(1) || pad.button(3)) && !(prev.button(1) || prev.button(3));
                 if back_edge || (return_to_menu && confirm_edge) {
