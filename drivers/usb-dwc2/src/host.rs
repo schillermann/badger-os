@@ -312,7 +312,8 @@ impl<B: RpiMmioBus, C: Dwc2Clock> Dwc2Host<B, C> {
 
     /// Performs a single Interrupt-IN poll on channel `1` for an HID endpoint.
     /// Returns `Ok(Some(bytes))` when a new report arrived (and toggles `*pid`),
-    /// `Ok(None)` when the device NAKed (no new report yet), or `Err` on stall/error.
+    /// `Ok(None)` when the device NAKed or resynchronized after a data-toggle mismatch, or `Err`
+    /// on stall/hard error.
     pub fn interrupt_in(
         &mut self,
         dev_addr: u8,
@@ -323,12 +324,17 @@ impl<B: RpiMmioBus, C: Dwc2Clock> Dwc2Host<B, C> {
         out_buf: &mut [u8],
     ) -> Result<Option<usize>, Dwc2Fault> {
         let target = ChannelTarget::interrupt(dev_addr, speed, ep_num, mps);
-        match self.transfer_in_once(target, *pid, out_buf)? {
-            PacketResult::Completed(n) => {
+        match self.transfer_in_once(target, *pid, out_buf) {
+            Ok(PacketResult::Completed(n)) => {
                 *pid = pid.toggle();
                 Ok(Some(n))
             }
-            PacketResult::Nak => Ok(None),
+            Ok(PacketResult::Nak) => Ok(None),
+            Err(Dwc2Fault::TransactionError(hcint)) if (hcint & bits::HCINT_DATATGLERR) != 0 => {
+                *pid = pid.toggle();
+                Ok(None)
+            }
+            Err(err) => Err(err),
         }
     }
 

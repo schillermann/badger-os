@@ -14,6 +14,7 @@
 #![forbid(unsafe_code)]
 
 pub mod catalog;
+pub mod help;
 pub mod layout;
 pub mod render;
 pub mod session;
@@ -22,9 +23,13 @@ pub use catalog::{
     BuiltinCoverArt, GameId, GameMetadata, GamePreviewReel, BADGER_MAZE_COVER_ID,
     BOMBER_BADGER_COVER_ID, COVER_HEIGHT, COVER_WIDTH, SCREENSHOT_COUNT,
 };
+pub use help::{
+    ControllerHelpArt, ControllerHelpContext, CONTROLLER_HELP_HEIGHT, CONTROLLER_HELP_SURFACE_ID,
+    CONTROLLER_HELP_WIDTH,
+};
 pub use layout::{ConsoleLayout, ScreenshotPlacement, TilePlacement, MAX_VISIBLE_TILES};
 pub use render::ConsoleCompositor;
-pub use session::{ConsoleInput, ConsoleMode, ConsoleSession};
+pub use session::{ConsoleInput, ConsoleMode, ConsoleSession, HELP_GAMEPAD_BUTTON};
 
 #[cfg(test)]
 mod tests {
@@ -160,5 +165,84 @@ mod tests {
             render_checksum(&de, 640, 360).0,
             render_checksum(&en, 640, 360).0
         );
+    }
+
+    #[test]
+    fn gamepad_long_press_select_or_start_and_home_return_to_launcher() {
+        let mut session = ConsoleSession::new();
+        session.launch_selected();
+        assert_eq!(session.mode(), ConsoleMode::Playing(GameId::BadgerMaze));
+
+        // Short tap of Start (< 800 ms) stays in-game.
+        let _ = session.tick(1_000);
+        let start = GamepadState::new(0, 0, 1 << 9);
+        let _ = session.handle_input(ConsoleInput::Gamepad(start));
+        let _ = session.tick(1_400);
+        assert_eq!(session.mode(), ConsoleMode::Playing(GameId::BadgerMaze));
+        let _ = session.handle_input(ConsoleInput::Gamepad(GamepadState::new(0, 0, 0)));
+        let _ = session.tick(2_500);
+        assert_eq!(session.mode(), ConsoleMode::Playing(GameId::BadgerMaze));
+
+        // Holding Select (B9) for >= 800 ms exits back to the launcher.
+        let select = GamepadState::new(0, 0, 1 << 8);
+        let _ = session.handle_input(ConsoleInput::Gamepad(select));
+        let _ = session.tick(3_000);
+        assert_eq!(session.mode(), ConsoleMode::Playing(GameId::BadgerMaze));
+        assert!(session.tick(3_300));
+        assert_eq!(session.mode(), ConsoleMode::Launcher);
+
+        // Relaunch and verify Home/Guide (B13) exits immediately.
+        session.launch_selected();
+        assert_eq!(session.mode(), ConsoleMode::Playing(GameId::BadgerMaze));
+        let home = GamepadState::new(0, 0, 1 << 12);
+        assert!(session.handle_input(ConsoleInput::Gamepad(home)));
+        assert_eq!(session.mode(), ConsoleMode::Launcher);
+    }
+
+    #[test]
+    fn reserved_l1_button_toggles_centered_controller_help_modal_in_launcher_and_gameplay() {
+        let mut session = ConsoleSession::new();
+        let l1 = GamepadState::new(0, 0, 1 << (HELP_GAMEPAD_BUTTON - 1));
+        let idle = GamepadState::new(0, 0, 0);
+
+        // 1. In Launcher: L1 toggles Help modal open/closed and visibly renders the overlay.
+        assert!(!session.is_help_open());
+        let (launcher_plain, bg_plain) = render_checksum(&session, 640, 360);
+        assert_eq!(bg_plain, Color::rgb(0, 0, 0));
+
+        assert!(session.handle_input(ConsoleInput::Gamepad(l1)));
+        assert!(session.is_help_open());
+        let (launcher_help, bg_help) = render_checksum(&session, 640, 360);
+        assert_eq!(bg_help, Color::rgb(0, 0, 0));
+        assert_ne!(launcher_plain, launcher_help);
+
+        // Holding L1 does not double-toggle; releasing & pressing L1 closes the modal.
+        assert!(!session.handle_input(ConsoleInput::Gamepad(l1)));
+        assert!(session.is_help_open());
+        assert!(!session.handle_input(ConsoleInput::Gamepad(idle)));
+        assert!(session.handle_input(ConsoleInput::Gamepad(l1)));
+        assert!(!session.is_help_open());
+        let _ = session.handle_input(ConsoleInput::Gamepad(idle));
+
+        // 2. In Gameplay: L1 opens Help modal, freezes gameplay ticks, and renders over gameplay.
+        session.launch_selected();
+        assert_eq!(session.mode(), ConsoleMode::Playing(GameId::BadgerMaze));
+        let (play_plain, _) = render_checksum(&session, 640, 360);
+
+        assert!(session.handle_input(ConsoleInput::Gamepad(l1)));
+        assert!(session.is_help_open());
+        assert!(
+            !session.tick(1_000),
+            "gameplay simulation must freeze while Controller Help modal is open"
+        );
+        let (play_help, play_help_bg) = render_checksum(&session, 640, 360);
+        assert_eq!(play_help_bg, Color::rgb(0, 0, 0));
+        assert_ne!(play_plain, play_help);
+
+        // Closing via L1 resumes gameplay cleanly.
+        assert!(!session.handle_input(ConsoleInput::Gamepad(idle)));
+        assert!(session.handle_input(ConsoleInput::Gamepad(l1)));
+        assert!(!session.is_help_open());
+        assert_eq!(session.mode(), ConsoleMode::Playing(GameId::BadgerMaze));
     }
 }

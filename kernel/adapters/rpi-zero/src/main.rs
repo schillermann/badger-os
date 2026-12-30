@@ -83,6 +83,39 @@ fn armv6_dsb() {
     }
 }
 
+#[inline(always)]
+fn armv6_isb() {
+    // SAFETY: ARMv6 Prefetch Flush (CP15 c7, c5, 4) synchronizes the instruction pipeline.
+    unsafe {
+        asm!("mcr p15, 0, {zero}, c7, c5, 4", zero = in(reg) 0u32, options(nostack, preserves_flags));
+    }
+}
+
+/// Enables the ARM1176JZF-S L1 Instruction Cache (`SCTLR.I`) and Branch Prediction (`SCTLR.Z`)
+/// without enabling the MMU or L1 Data Cache. This gives a major ARMv6 instruction-fetch speedup
+/// while keeping VideoCore Mailbox DMA, DWC2 USB MMIO, and the HDMI framebuffer 100% coherent
+/// without page-table or D-cache aliasing hazards.
+fn enable_armv6_icache_and_branch_pred() {
+    // SAFETY: Standard ARM1176JZF-S CP15 sequence invalidating the I-cache & branch target cache
+    // before setting SCTLR.I (bit 12) and SCTLR.Z (bit 11).
+    unsafe {
+        let zero: u32 = 0;
+        asm!(
+            "mcr p15, 0, {z}, c7, c5, 0",
+            "mcr p15, 0, {z}, c7, c5, 6",
+            "mcr p15, 0, {z}, c7, c10, 4",
+            z = in(reg) zero,
+            options(nostack, preserves_flags)
+        );
+        let mut sctlr: u32;
+        asm!("mrc p15, 0, {r}, c1, c0, 0", r = out(reg) sctlr, options(nostack, preserves_flags));
+        sctlr |= (1 << 11) | (1 << 12);
+        asm!("mcr p15, 0, {r}, c1, c0, 0", r = in(reg) sctlr, options(nostack, preserves_flags));
+    }
+    armv6_dsb();
+    armv6_isb();
+}
+
 impl RpiMmioBus for Bcm2835Mmio {
     fn read_u32(&self, offset: usize) -> u32 {
         armv6_dmb();
@@ -441,6 +474,7 @@ fn translate_uart_byte(byte: u8) -> Option<ConsoleInput> {
         b's' | b'S' | b'j' => Some(ConsoleInput::Down),
         b'\r' | b'\n' | b' ' => Some(ConsoleInput::Confirm),
         0x1B | b'q' | b'Q' => Some(ConsoleInput::MenuBack),
+        b'?' => Some(ConsoleInput::ToggleHelp),
         _ => None,
     }
 }
@@ -495,6 +529,12 @@ pub extern "C" fn kmain() -> ! {
         }
     };
 
+    enable_armv6_icache_and_branch_pred();
+    let _ = writeln!(
+        uart,
+        "[badger-rpi-zero] ARM1176 L1 I-cache + branch prediction enabled"
+    );
+
     // Power on the BCM2835 DWC2 USB-OTG controller via VideoCore before probing USB gamepads.
     {
         let mut fw = FirmwareQueries::new(&mut slot_mbox, 0);
@@ -525,6 +565,7 @@ pub extern "C" fn kmain() -> ! {
     let compositor = ConsoleCompositor::new();
     let mut clock = Bcm2835Clock::new();
     let mut active_page: u32 = 0;
+    let mut double_buffered = fb_info.is_double_buffered();
 
     // Probe DWC2 Micro-USB OTG port for an attached USB HID gamepad (non-fatal if absent).
     let usb_bus = Bcm2835Mmio::with_aperture(BCM2835_USB_BASE, DWC2_MMIO_SPAN);
@@ -581,19 +622,27 @@ pub extern "C" fn kmain() -> ! {
         let _ = session.tick(now_ms);
 
         if session.take_dirty() {
-            if fb_info.is_double_buffered() {
+            if double_buffered {
                 let back_page = active_page ^ 1;
+                let target_y = back_page * fb_info.height();
                 fb.select_page(fb_info, back_page);
                 compositor.render(&session, &mut fb);
                 armv6_dsb();
-                if display
-                    .set_virtual_offset(0, back_page * fb_info.height())
-                    .is_ok()
-                {
+                if matches!(
+                    display.set_virtual_offset(0, target_y),
+                    Ok((_, out_y)) if out_y == target_y
+                ) {
                     active_page = back_page;
+                } else {
+                    double_buffered = false;
+                    active_page = 0;
+                    fb.select_page(fb_info, 0);
+                    compositor.render(&session, &mut fb);
+                    armv6_dsb();
                 }
             } else {
                 compositor.render(&session, &mut fb);
+                armv6_dsb();
             }
         } else {
             core::hint::spin_loop();

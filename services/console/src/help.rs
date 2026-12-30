@@ -1,0 +1,347 @@
+//! Zero-allocation procedural [`MediaSurfaceSource`] controller illustration with English button
+//! callouts rendered inside the centered Badger Arcade Help Modal (`#![no_std]`, zero-heap).
+
+use badger_compositor::{Color, GlyphMap, MediaSurfaceSource, UppercaseAsciiGlyphs};
+
+use crate::catalog::GameId;
+use crate::session::ConsoleMode;
+
+/// Stable [`MediaSurfaceSource`] surface identifier for the centered Controller Help diagram.
+pub const CONTROLLER_HELP_SURFACE_ID: u32 = 0x4845_4C50; // "HELP"
+/// Logical width of [`ControllerHelpArt`] in pixels.
+pub const CONTROLLER_HELP_WIDTH: u32 = 340;
+/// Logical height of [`ControllerHelpArt`] in pixels.
+pub const CONTROLLER_HELP_HEIGHT: u32 = 148;
+
+const MODAL_BG: Color = Color::rgb(0x0E, 0x11, 0x18);
+const LINE_PRIMARY: Color = Color::rgb(0xE8, 0xF0, 0xFC);
+const LINE_SOFT: Color = Color::rgb(0x52, 0x62, 0x7A);
+const ACCENT_HELP: Color = Color::rgb(0x38, 0xA8, 0xFF);
+const LABEL_MUTED: Color = Color::rgb(0x98, 0xA8, 0xC2);
+
+/// Active screen context determining which English button callouts appear on [`ControllerHelpArt`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControllerHelpContext {
+    Launcher,
+    BadgerMaze,
+    BomberBadger,
+}
+
+impl ControllerHelpContext {
+    /// Derives the help context from the active [`ConsoleMode`].
+    #[must_use]
+    pub const fn from_mode(mode: ConsoleMode) -> Self {
+        match mode {
+            ConsoleMode::Launcher => Self::Launcher,
+            ConsoleMode::Playing(GameId::BadgerMaze) => Self::BadgerMaze,
+            ConsoleMode::Playing(GameId::BomberBadger) => Self::BomberBadger,
+        }
+    }
+
+    /// English modal header title for this context.
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Launcher => "CONTROLLER GUIDE - LAUNCHER",
+            Self::BadgerMaze => "CONTROLLER GUIDE - BADGER MAZE",
+            Self::BomberBadger => "CONTROLLER GUIDE - BOMBER BADGER",
+        }
+    }
+}
+
+/// Immutable procedural controller illustration with English button labels (`#![no_std]`, zero-heap).
+#[derive(Clone, Copy, Debug)]
+pub struct ControllerHelpArt {
+    context: ControllerHelpContext,
+}
+
+impl ControllerHelpArt {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(context: ControllerHelpContext) -> Self {
+        Self { context }
+    }
+}
+
+impl MediaSurfaceSource for ControllerHelpArt {
+    fn sample(&self, surface_id: u32, x: u32, y: u32) -> Color {
+        if surface_id != CONTROLLER_HELP_SURFACE_ID
+            || x >= CONTROLLER_HELP_WIDTH
+            || y >= CONTROLLER_HELP_HEIGHT
+        {
+            return MODAL_BG;
+        }
+
+        if let Some(c) = sample_labels(self.context, x, y) {
+            return c;
+        }
+        if let Some(c) = sample_wireframe(self.context, x as i32, y as i32) {
+            return c;
+        }
+        MODAL_BG
+    }
+}
+
+fn sample_labels(ctx: ControllerHelpContext, x: u32, y: u32) -> Option<Color> {
+    // Reserved Help button (L1) highlighted in bright blue across all screens.
+    if let Some(c) = draw_label(x, y, 16, 12, "L1: HELP", ACCENT_HELP) {
+        return Some(c);
+    }
+
+    // Center Select (B9) and Start (B10) labels.
+    let (sel_txt, start_txt) = match ctx {
+        ControllerHelpContext::Launcher => ("SELECT", "START: PLAY"),
+        ControllerHelpContext::BadgerMaze => ("B9: RESET", "B10: START"),
+        ControllerHelpContext::BomberBadger => ("B9: RESET", "B10: PAUSE"),
+    };
+    if let Some(c) = draw_label(x, y, 112, 8, sel_txt, LINE_PRIMARY) {
+        return Some(c);
+    }
+    if let Some(c) = draw_label(x, y, 178, 8, start_txt, LINE_PRIMARY) {
+        return Some(c);
+    }
+
+    // Left D-Pad / Stick movement label.
+    let move_txt = match ctx {
+        ControllerHelpContext::Launcher => "CHOOSE",
+        ControllerHelpContext::BadgerMaze | ControllerHelpContext::BomberBadger => "MOVE",
+    };
+    if let Some(c) = draw_label(x, y, 8, 63, move_txt, LINE_PRIMARY) {
+        return Some(c);
+    }
+    if let Some(c) = draw_label(x, y, 8, 75, "D-PAD", LABEL_MUTED) {
+        return Some(c);
+    }
+
+    // Right face & shoulder button labels per context.
+    match ctx {
+        ControllerHelpContext::Launcher => {
+            if let Some(c) = draw_label(x, y, 260, 63, "B1-3: PLAY", LINE_PRIMARY) {
+                return Some(c);
+            }
+        }
+        ControllerHelpContext::BadgerMaze => {
+            if let Some(c) = draw_label(x, y, 260, 63, "B2: PAUSE", LINE_PRIMARY) {
+                return Some(c);
+            }
+            if let Some(c) = draw_label(x, y, 198, 132, "B4: MUTE", LINE_PRIMARY) {
+                return Some(c);
+            }
+        }
+        ControllerHelpContext::BomberBadger => {
+            if let Some(c) = draw_label(x, y, 258, 30, "R1: MUTE", LINE_PRIMARY) {
+                return Some(c);
+            }
+            if let Some(c) = draw_label(x, y, 260, 63, "B1-4: BOMB", LINE_PRIMARY) {
+                return Some(c);
+            }
+        }
+    }
+
+    None
+}
+
+fn sample_wireframe(ctx: ControllerHelpContext, x: i32, y: i32) -> Option<Color> {
+    // Leader line: L1: HELP -> L1 bumper (top-left).
+    if (y == 15 && (66..=113).contains(&x)) || (x == 113 && (15..=39).contains(&y)) {
+        return Some(ACCENT_HELP);
+    }
+    // Leader line: SELECT / B9 -> B9 pill.
+    if x == 150 && (18..=58).contains(&y) {
+        return Some(LINE_SOFT);
+    }
+    // Leader line: START / B10 -> B10 triangle.
+    if x == 188 && (18..=57).contains(&y) {
+        return Some(LINE_SOFT);
+    }
+    // Leader line: MOVE / CHOOSE -> D-Pad.
+    if y == 67 && (48..=101).contains(&x) {
+        return Some(LINE_SOFT);
+    }
+    // Leader line: Right face buttons.
+    if y == 67 && (247..=258).contains(&x) {
+        return Some(LINE_SOFT);
+    }
+    if ctx == ControllerHelpContext::BadgerMaze && x == 213 && (75..=129).contains(&y) {
+        return Some(LINE_SOFT);
+    }
+    if ctx == ControllerHelpContext::BomberBadger
+        && ((y == 33 && (232..=255).contains(&x)) || (x == 232 && (33..=39).contains(&y)))
+    {
+        return Some(LINE_SOFT);
+    }
+
+    // L2 & R2 triggers (secondary).
+    if on_rect_border(x, y, 94, 31, 118, 37) || on_rect_border(x, y, 222, 31, 246, 37) {
+        return Some(LINE_SOFT);
+    }
+    // L1 shoulder bumper (reserved Help button, highlighted in accent blue).
+    if on_rect_border(x, y, 98, 39, 128, 45) {
+        return Some(ACCENT_HELP);
+    }
+    // R1 shoulder bumper (Mute in Bomber Badger).
+    let r1_color = if ctx == ControllerHelpContext::BomberBadger {
+        LINE_PRIMARY
+    } else {
+        LINE_SOFT
+    };
+    if on_rect_border(x, y, 212, 39, 242, 45) {
+        return Some(r1_color);
+    }
+
+    // D-Pad (centered at 114, 67).
+    if on_dpad_border(x, y, 114, 67) {
+        return Some(LINE_PRIMARY);
+    }
+
+    // Left Analog Stick (active) & Right Analog Stick (secondary).
+    if on_circle_ring(x, y, 142, 92, 10) {
+        return Some(LINE_PRIMARY);
+    }
+    if on_circle_ring(x, y, 198, 92, 10) {
+        return Some(LINE_SOFT);
+    }
+
+    // Center B9 (Select) pill & B10 (Start) triangle.
+    if on_rect_border(x, y, 145, 59, 156, 65) {
+        return Some(LINE_PRIMARY);
+    }
+    if in_right_triangle(x, y, 184, 58, 9, 9) {
+        return Some(LINE_PRIMARY);
+    }
+
+    // Center Mode/Analog button + LED ring.
+    if on_rect_border(x, y, 164, 71, 176, 76) || on_circle_ring(x, y, 170, 81, 2) {
+        return Some(LINE_SOFT);
+    }
+
+    // Face Buttons: 1 (top), 2 (right), 3 (bottom), 4 (left).
+    let (b1_col, b2_col, b3_col, b4_col) = match ctx {
+        ControllerHelpContext::Launcher => (LINE_PRIMARY, LINE_PRIMARY, LINE_PRIMARY, LINE_SOFT),
+        ControllerHelpContext::BadgerMaze => (LINE_SOFT, LINE_PRIMARY, LINE_SOFT, LINE_PRIMARY),
+        ControllerHelpContext::BomberBadger => {
+            (LINE_PRIMARY, LINE_PRIMARY, LINE_PRIMARY, LINE_PRIMARY)
+        }
+    };
+    if on_circle_ring(x, y, 226, 54, 6) {
+        return Some(b1_col);
+    }
+    if on_circle_ring(x, y, 239, 67, 6) {
+        return Some(b2_col);
+    }
+    if on_circle_ring(x, y, 226, 80, 6) {
+        return Some(b3_col);
+    }
+    if on_circle_ring(x, y, 213, 67, 6) {
+        return Some(b4_col);
+    }
+    if let Some(c) = draw_label(x as u32, y as u32, 224, 51, "1", b1_col) {
+        return Some(c);
+    }
+    if let Some(c) = draw_label(x as u32, y as u32, 237, 64, "2", b2_col) {
+        return Some(c);
+    }
+    if let Some(c) = draw_label(x as u32, y as u32, 224, 77, "3", b3_col) {
+        return Some(c);
+    }
+    if let Some(c) = draw_label(x as u32, y as u32, 211, 64, "4", b4_col) {
+        return Some(c);
+    }
+
+    // Outer controller silhouette contour.
+    if in_controller_body(x, y)
+        && (!in_controller_body(x - 1, y)
+            || !in_controller_body(x + 1, y)
+            || !in_controller_body(x, y - 1)
+            || !in_controller_body(x, y + 1))
+    {
+        return Some(LINE_SOFT);
+    }
+
+    None
+}
+
+fn in_controller_body(x: i32, y: i32) -> bool {
+    dist2(x, y, 114, 68) <= 25 * 25
+        || dist2(x, y, 226, 68) <= 25 * 25
+        || in_rect(x, y, 114, 48, 226, 93)
+        || dist2(x, y, 102, 99) <= 16 * 16
+        || dist2(x, y, 238, 99) <= 16 * 16
+        || dist2(x, y, 107, 85) <= 19 * 19
+        || dist2(x, y, 233, 85) <= 19 * 19
+        || dist2(x, y, 142, 92) <= 14 * 14
+        || dist2(x, y, 198, 92) <= 14 * 14
+}
+
+fn in_dpad(x: i32, y: i32, cx: i32, cy: i32) -> bool {
+    in_rect(x, y, cx - 4, cy - 11, cx + 4, cy + 11)
+        || in_rect(x, y, cx - 11, cy - 4, cx + 11, cy + 4)
+}
+
+fn on_dpad_border(x: i32, y: i32, cx: i32, cy: i32) -> bool {
+    in_dpad(x, y, cx, cy)
+        && (!in_dpad(x - 1, y, cx, cy)
+            || !in_dpad(x + 1, y, cx, cy)
+            || !in_dpad(x, y - 1, cx, cy)
+            || !in_dpad(x, y + 1, cx, cy))
+}
+
+fn on_circle_ring(x: i32, y: i32, cx: i32, cy: i32, r: i32) -> bool {
+    let d2 = dist2(x, y, cx, cy);
+    let outer = r * r;
+    let inner = (r - 1).max(0) * (r - 1).max(0);
+    d2 <= outer && d2 >= inner
+}
+
+fn on_rect_border(x: i32, y: i32, x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
+    in_rect(x, y, x0, y0, x1, y1) && (x == x0 || x + 1 == x1 || y == y0 || y + 1 == y1)
+}
+
+fn in_right_triangle(x: i32, y: i32, x0: i32, y0: i32, w: i32, h: i32) -> bool {
+    if !in_rect(x, y, x0, y0, x0 + w, y0 + h) || w <= 0 || h <= 0 {
+        return false;
+    }
+    let rx = x - x0;
+    let mid_y = h / 2;
+    let dy = (y - y0 - mid_y).abs();
+    dy * w <= mid_y * (w - rx)
+}
+
+fn draw_label(
+    x: u32,
+    y: u32,
+    origin_x: u32,
+    origin_y: u32,
+    text: &str,
+    color: Color,
+) -> Option<Color> {
+    if y < origin_y || y >= origin_y + 7 || x < origin_x {
+        return None;
+    }
+    let rx = x - origin_x;
+    let char_idx = (rx / 6) as usize;
+    let col = rx % 6;
+    if col >= 5 {
+        return None;
+    }
+    let &byte = text.as_bytes().get(char_idx)?;
+    let row = y - origin_y;
+    if UppercaseAsciiGlyphs::new()
+        .glyph(byte as char)
+        .is_some_and(|glyph| glyph.is_lit(col, row))
+    {
+        Some(color)
+    } else {
+        None
+    }
+}
+
+const fn in_rect(x: i32, y: i32, x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
+    x >= x0 && x < x1 && y >= y0 && y < y1
+}
+
+const fn dist2(x: i32, y: i32, cx: i32, cy: i32) -> i32 {
+    let dx = x - cx;
+    let dy = y - cy;
+    dx * dx + dy * dy
+}

@@ -9,6 +9,10 @@ use badger_compositor::{
 };
 
 use crate::catalog::{BuiltinCoverArt, GameId, COVER_HEIGHT, COVER_WIDTH, SCREENSHOT_COUNT};
+use crate::help::{
+    ControllerHelpArt, ControllerHelpContext, CONTROLLER_HELP_HEIGHT, CONTROLLER_HELP_SURFACE_ID,
+    CONTROLLER_HELP_WIDTH,
+};
 use crate::layout::ConsoleLayout;
 use crate::session::{ConsoleMode, ConsoleSession};
 
@@ -41,11 +45,17 @@ impl ConsoleCompositor {
     /// launcher or the active fullscreen game) into `fb`.
     pub fn render<F: Framebuffer + ?Sized>(&self, session: &ConsoleSession, fb: &mut F) {
         let layout = ConsoleLayout::for_screen(fb.width(), fb.height());
-        fb.fill_rect(layout.screen(), BG_BLACK);
 
         match session.mode() {
-            ConsoleMode::Launcher => self.render_launcher(session, layout, fb),
+            ConsoleMode::Launcher => {
+                fb.fill_rect(layout.screen(), BG_BLACK);
+                self.render_launcher(session, layout, fb);
+            }
             ConsoleMode::Playing(_) => self.render_playing(session, layout, fb),
+        }
+
+        if session.is_help_open() {
+            self.render_help_modal(session, layout, fb);
         }
     }
 
@@ -123,6 +133,12 @@ impl ConsoleCompositor {
                 TEXT_SECONDARY
             },
         );
+
+        // Centered top-edge Help shortcut badge (`L1: HELP`).
+        let (help_w, help_h) = help_badge_size(&font, scale);
+        let help_x = header.x() + header.width().saturating_sub(help_w) / 2;
+        let help_y = header.y() + header.height().saturating_sub(help_h) / 2;
+        paint_help_badge(&mut fb_ref, help_x, help_y, &font, scale);
 
         // Thin horizontal divider beneath the header.
         fb_ref.fill_rect(
@@ -279,26 +295,15 @@ impl ConsoleCompositor {
 
     fn render_footer<F: Framebuffer + ?Sized>(
         &self,
-        session: &ConsoleSession,
+        _session: &ConsoleSession,
         layout: ConsoleLayout,
         fb: &mut F,
     ) {
         let footer = layout.footer();
-        let scale = layout.text_scale();
-        let font = ScaledFont::new(SystemFont::new(), scale);
-        let mut fb_ref = fb;
-
-        fb_ref.fill_rect(
+        fb.fill_rect(
             Rect::new(footer.x(), footer.y(), footer.width(), 1),
             HEADER_DIVIDER,
         );
-        let text = if session.language() == LanguageTag::DE {
-            "D-PAD: KACHEL WAEHLEN    A: STARTEN    START+SELECT: MENUE"
-        } else {
-            "D-PAD: SELECT TILE    A: START    START+SELECT: MENU"
-        };
-        let text_y = footer.y() + footer.height().saturating_sub(font.line_height()) / 2;
-        font.paint_text(&mut fb_ref, footer.x(), text_y, text, TEXT_MUTED);
     }
 
     fn render_playing<F: Framebuffer + ?Sized>(
@@ -308,18 +313,57 @@ impl ConsoleCompositor {
         fb: &mut F,
     ) {
         let Some((surface, meta)) = session.active_game_surface() else {
+            fb.fill_rect(layout.screen(), BG_BLACK);
             return;
         };
         let viewport = layout.game_viewport(meta.game_width(), meta.game_height());
+        let screen = layout.screen();
         let mut fb_ref = fb;
 
-        // Subtle dark frame around the centered TV game viewport.
+        // Fill only the outer black letterbox/pillarbox margins around the game viewport
+        // (avoids painting the entire gameplay area twice on every ARMv6 frame).
         let frame = Rect::new(
             viewport.x().saturating_sub(2),
             viewport.y().saturating_sub(2),
             viewport.width().saturating_add(4),
             viewport.height().saturating_add(4),
         );
+        if viewport.y() > screen.y() {
+            fb_ref.fill_rect(
+                Rect::new(screen.x(), screen.y(), screen.width(), viewport.y()),
+                BG_BLACK,
+            );
+        }
+        if viewport.bottom() < screen.bottom() {
+            fb_ref.fill_rect(
+                Rect::new(
+                    screen.x(),
+                    viewport.bottom(),
+                    screen.width(),
+                    screen.bottom().saturating_sub(viewport.bottom()),
+                ),
+                BG_BLACK,
+            );
+        }
+        if viewport.x() > screen.x() {
+            fb_ref.fill_rect(
+                Rect::new(screen.x(), viewport.y(), viewport.x(), viewport.height()),
+                BG_BLACK,
+            );
+        }
+        if viewport.right() < screen.right() {
+            fb_ref.fill_rect(
+                Rect::new(
+                    viewport.right(),
+                    viewport.y(),
+                    screen.right().saturating_sub(viewport.right()),
+                    viewport.height(),
+                ),
+                BG_BLACK,
+            );
+        }
+
+        // Subtle dark frame around the centered TV game viewport.
         RoundedOutline::new(frame, 4, CARD_BORDER).draw(&mut fb_ref);
 
         blit_media_surface(
@@ -331,11 +375,152 @@ impl ConsoleCompositor {
             meta.game_height(),
             false,
         );
+
+        // Compact top-edge Help shortcut badge (`L1: HELP`) placed in the top-right black margin.
+        let scale = layout.text_scale();
+        let font = ScaledFont::new(SystemFont::new(), scale);
+        let (pill_w, _) = help_badge_size(&font, scale);
+        let pad = 8 * scale;
+        if screen.width() >= pill_w + pad * 2 {
+            let pill_x = screen.right().saturating_sub(pill_w + pad);
+            paint_help_badge(&mut fb_ref, pill_x, pad, &font, scale);
+        }
+    }
+
+    fn render_help_modal<F: Framebuffer + ?Sized>(
+        &self,
+        session: &ConsoleSession,
+        layout: ConsoleLayout,
+        fb: &mut F,
+    ) {
+        let screen = layout.screen();
+        let scale = layout.text_scale();
+        let font = ScaledFont::new(SystemFont::new(), scale);
+        let ctx = ControllerHelpContext::from_mode(session.mode());
+        let mut fb_ref = fb;
+
+        let modal_w = (screen.width() * 82 / 100).max(240).min(screen.width());
+        let modal_h = (screen.height() * 80 / 100).max(180).min(screen.height());
+        let modal_x = screen.x() + screen.width().saturating_sub(modal_w) / 2;
+        let modal_y = screen.y() + screen.height().saturating_sub(modal_h) / 2;
+        let modal = Rect::new(modal_x, modal_y, modal_w, modal_h);
+
+        // Elevated OLED modal card with bright blue accent border.
+        RoundedBox::new(modal, 10 * scale, CARD_BG).draw(&mut fb_ref);
+        RoundedOutline::new(modal, 10 * scale, ACCENT_BLUE_GLOW).draw(&mut fb_ref);
+        RoundedOutline::new(modal.inset(1), 9 * scale, CARD_BORDER).draw(&mut fb_ref);
+
+        let pad_x = 14 * scale;
+        let pad_y = 10 * scale;
+        let header_h = font.line_height() + 12 * scale;
+        let footer_h = font.line_height() + 12 * scale;
+
+        // Top modal title bar (English).
+        let title_y = modal.y() + pad_y;
+        font.paint_text(
+            &mut fb_ref,
+            modal.x() + pad_x,
+            title_y,
+            ctx.title(),
+            TEXT_PRIMARY,
+        );
+
+        let close_label = "L1: CLOSE";
+        let close_w = font.measure_width(close_label);
+        let close_x = modal.right().saturating_sub(close_w + pad_x);
+        if close_x > modal.x() + pad_x + font.measure_width(ctx.title()) + 8 * scale {
+            font.paint_text(&mut fb_ref, close_x, title_y, close_label, ACCENT_BLUE_GLOW);
+        }
+
+        let header_div_y = modal.y() + header_h + pad_y / 2;
+        fb_ref.fill_rect(
+            Rect::new(
+                modal.x() + pad_x,
+                header_div_y,
+                modal.width().saturating_sub(pad_x * 2),
+                1,
+            ),
+            HEADER_DIVIDER,
+        );
+
+        // Centered procedural controller illustration with English button callouts.
+        let art_top = header_div_y + 6 * scale;
+        let footer_div_y = modal.bottom().saturating_sub(footer_h + pad_y / 2);
+        let art_bounds = Rect::new(
+            modal.x() + pad_x,
+            art_top,
+            modal.width().saturating_sub(pad_x * 2),
+            footer_div_y.saturating_sub(art_top + 4 * scale),
+        );
+        let art_rect =
+            ConsoleLayout::fit_aspect(art_bounds, CONTROLLER_HELP_WIDTH, CONTROLLER_HELP_HEIGHT);
+        let art = ControllerHelpArt::new(ctx);
+        blit_media_surface(
+            &mut fb_ref,
+            art_rect,
+            &art,
+            CONTROLLER_HELP_SURFACE_ID,
+            CONTROLLER_HELP_WIDTH,
+            CONTROLLER_HELP_HEIGHT,
+            false,
+        );
+
+        // Bottom exit-shortcut summary bar (English).
+        fb_ref.fill_rect(
+            Rect::new(
+                modal.x() + pad_x,
+                footer_div_y,
+                modal.width().saturating_sub(pad_x * 2),
+                1,
+            ),
+            HEADER_DIVIDER,
+        );
+        let footer_text = "EXIT GAME: START + SELECT  OR  HOLD SELECT / START";
+        let footer_w = font.measure_width(footer_text);
+        let footer_x = modal.x() + modal.width().saturating_sub(footer_w) / 2;
+        let footer_y = footer_div_y
+            + (modal
+                .bottom()
+                .saturating_sub(footer_div_y)
+                .saturating_sub(font.line_height()))
+                / 2;
+        font.paint_text(&mut fb_ref, footer_x, footer_y, footer_text, TEXT_SECONDARY);
     }
 }
 
-/// Fast, zero-heap integer nearest-neighbor blit from any [`MediaSurfaceSource`] into `dest`.
-/// When `dimmed` is `true`, pixels are darkened by ~35% for unselected launcher tiles.
+const HELP_BADGE_LABEL: &str = "L1: HELP";
+
+fn help_badge_size(font: &ScaledFont<SystemFont>, scale: u32) -> (u32, u32) {
+    (
+        font.measure_width(HELP_BADGE_LABEL) + 14 * scale,
+        font.line_height() + 8 * scale,
+    )
+}
+
+fn paint_help_badge<F: Framebuffer + ?Sized>(
+    fb: &mut F,
+    x: u32,
+    y: u32,
+    font: &ScaledFont<SystemFont>,
+    scale: u32,
+) {
+    let (w, h) = help_badge_size(font, scale);
+    let rect = Rect::new(x, y, w, h);
+    let mut fb_ref = fb;
+    RoundedBox::new(rect, 6 * scale, ACCENT_BLUE_SOFT).draw(&mut fb_ref);
+    RoundedOutline::new(rect, 6 * scale, ACCENT_BLUE_GLOW).draw(&mut fb_ref);
+    font.paint_text(
+        &mut fb_ref,
+        x + 7 * scale,
+        y + 4 * scale,
+        HELP_BADGE_LABEL,
+        TEXT_PRIMARY,
+    );
+}
+
+/// Fast, zero-heap, zero-per-pixel-division integer DDA nearest-neighbor blit from any
+/// [`MediaSurfaceSource`] into `dest`. When `dimmed` is `true`, pixels are darkened by ~35%
+/// for unselected launcher tiles.
 fn blit_media_surface<F: Framebuffer + ?Sized>(
     fb: &mut F,
     dest: Rect,
@@ -351,19 +536,49 @@ fn blit_media_surface<F: Framebuffer + ?Sized>(
     }
     let dst_w = dest.width();
     let dst_h = dest.height();
+
+    // Exact integer DDA starting coordinates & remainders (only 2 divisions for the entire blit,
+    // avoiding hundreds of thousands of software `__aeabi_uidiv` calls on ARMv6).
+    let y_num = (clipped.y() - dest.y()).saturating_mul(src_h);
+    let mut sy = y_num / dst_h;
+    let mut y_rem = y_num % dst_h;
+
+    let x_num = (clipped.x() - dest.x()).saturating_mul(src_w);
+    let sx_start = x_num / dst_w;
+    let x_rem_start = x_num % dst_w;
+
     for py in clipped.y()..clipped.bottom() {
-        let sy = (py - dest.y()).saturating_mul(src_h) / dst_h;
+        let mut sx = sx_start;
+        let mut x_rem = x_rem_start;
+        let mut cached_sx = u32::MAX;
+        let mut cached_color = BG_BLACK;
+
         for px in clipped.x()..clipped.right() {
-            let sx = (px - dest.x()).saturating_mul(src_w) / dst_w;
-            let mut color = source.sample(surface_id, sx, sy);
-            if dimmed {
-                color = Color::rgb(
-                    (u16::from(color.red()) * 165 / 255) as u8,
-                    (u16::from(color.green()) * 165 / 255) as u8,
-                    (u16::from(color.blue()) * 165 / 255) as u8,
-                );
+            if sx != cached_sx {
+                let mut color = source.sample(surface_id, sx, sy);
+                if dimmed {
+                    color = Color::rgb(
+                        ((u16::from(color.red()) * 165) >> 8) as u8,
+                        ((u16::from(color.green()) * 165) >> 8) as u8,
+                        ((u16::from(color.blue()) * 165) >> 8) as u8,
+                    );
+                }
+                cached_sx = sx;
+                cached_color = color;
             }
-            fb.put_pixel(px, py, color);
+            fb.put_pixel(px, py, cached_color);
+
+            x_rem += src_w;
+            while x_rem >= dst_w {
+                x_rem -= dst_w;
+                sx += 1;
+            }
+        }
+
+        y_rem += src_h;
+        while y_rem >= dst_h {
+            y_rem -= dst_h;
+            sy += 1;
         }
     }
 }

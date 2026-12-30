@@ -32,6 +32,8 @@ pub enum ConsoleInput {
     Confirm,
     /// Return from gameplay back to the console tile launcher.
     MenuBack,
+    /// Toggle the centered Controller Help modal (available in both launcher and gameplay).
+    ToggleHelp,
     /// Deliver a raw semantic [`AppInput`] directly to the active game.
     App(AppInput),
     /// Digital state update from one connected USB gamepad (`pad_id` in `0..4`).
@@ -55,6 +57,51 @@ impl ActiveGame {
     }
 }
 
+/// Duration in milliseconds that holding `Start` or `Select` returns from gameplay to the launcher.
+const EXIT_HOLD_DURATION_MS: u64 = 800;
+
+/// Reserved USB HID gamepad button number (`1`-indexed) toggling the Controller Help modal (`L1`).
+pub const HELP_GAMEPAD_BUTTON: u8 = 5;
+
+/// Cohesive hold-to-exit timer tracking whether `Select` (B9) or `Start` (B10) has been held
+/// continuously for [`EXIT_HOLD_DURATION_MS`] during gameplay.
+#[derive(Clone, Copy, Debug, Default)]
+struct ExitHoldTimer {
+    now_ms: u64,
+    held_since: Option<(u8, u64)>,
+}
+
+impl ExitHoldTimer {
+    const fn new() -> Self {
+        Self {
+            now_ms: 0,
+            held_since: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.held_since = None;
+    }
+
+    fn observe(&mut self, pad: GamepadState) {
+        if pad.button(9) || pad.button(10) {
+            if self.held_since.is_none() {
+                self.held_since = Some((pad.pad_id(), self.now_ms));
+            }
+        } else if matches!(self.held_since, Some((id, _)) if id == pad.pad_id()) {
+            self.held_since = None;
+        }
+    }
+
+    fn tick(&mut self, now_ms: u64) -> bool {
+        self.now_ms = now_ms;
+        matches!(
+            self.held_since,
+            Some((_, since_ms)) if now_ms.saturating_sub(since_ms) >= EXIT_HOLD_DURATION_MS
+        )
+    }
+}
+
 /// Hardware-blind Badger Arcade TV desktop controller (`#![no_std]`, zero-heap).
 pub struct ConsoleSession {
     mode: ConsoleMode,
@@ -64,6 +111,8 @@ pub struct ConsoleSession {
     prev_pads: [GamepadState; MAX_GAMEPADS],
     preview_reel: GamePreviewReel,
     active_game: ActiveGame,
+    exit_hold: ExitHoldTimer,
+    help_open: bool,
     dirty: bool,
 }
 
@@ -81,6 +130,8 @@ impl ConsoleSession {
             prev_pads: [GamepadState::default(); MAX_GAMEPADS],
             preview_reel: GamePreviewReel::for_game(initial_game, language),
             active_game: ActiveGame::None,
+            exit_hold: ExitHoldTimer::new(),
+            help_open: false,
             dirty: true,
         }
     }
@@ -164,6 +215,19 @@ impl ConsoleSession {
         was_dirty
     }
 
+    /// Returns `true` when the centered Controller Help modal is currently displayed.
+    #[must_use]
+    pub const fn is_help_open(&self) -> bool {
+        self.help_open
+    }
+
+    /// Toggles the centered Controller Help modal (freezes gameplay ticks while open).
+    pub fn toggle_help(&mut self) -> bool {
+        self.help_open = !self.help_open;
+        self.dirty = true;
+        true
+    }
+
     /// Returns `true` when a redraw is pending.
     #[must_use]
     pub const fn is_dirty(&self) -> bool {
@@ -202,11 +266,15 @@ impl ConsoleSession {
             }
         };
         self.mode = ConsoleMode::Playing(game);
+        self.exit_hold.reset();
+        self.help_open = false;
         self.dirty = true;
     }
 
     /// Exits any running game and returns to the console tile launcher.
     pub fn return_to_launcher(&mut self) {
+        self.exit_hold.reset();
+        self.help_open = false;
         if self.mode != ConsoleMode::Launcher {
             self.active_game = ActiveGame::None;
             self.mode = ConsoleMode::Launcher;
@@ -216,6 +284,12 @@ impl ConsoleSession {
 
     /// Processes one hardware-blind [`ConsoleInput`]; returns `true` when the screen needs redraw.
     pub fn handle_input(&mut self, input: ConsoleInput) -> bool {
+        if matches!(input, ConsoleInput::ToggleHelp) {
+            return self.toggle_help();
+        }
+        if self.help_open {
+            return self.handle_help_modal_input(input);
+        }
         match self.mode {
             ConsoleMode::Launcher => self.handle_launcher_input(input),
             ConsoleMode::Playing(_) => self.handle_playing_input(input),
@@ -225,6 +299,14 @@ impl ConsoleSession {
     /// Advances the active game simulation at monotonic OS timestamp `now_ms`.
     /// Returns `true` when a new frame should be rendered to HDMI.
     pub fn tick(&mut self, now_ms: u64) -> bool {
+        let hold_expired = self.exit_hold.tick(now_ms);
+        if matches!(self.mode, ConsoleMode::Playing(_)) && hold_expired {
+            self.return_to_launcher();
+            return true;
+        }
+        if self.help_open {
+            return false;
+        }
         let changed = match self.active_game {
             ActiveGame::None => false,
             ActiveGame::BadgerMaze(ref mut session) => {
@@ -238,6 +320,47 @@ impl ConsoleSession {
             self.dirty = true;
         }
         changed
+    }
+
+    fn latch_pad(&mut self, pad: GamepadState) -> GamepadState {
+        let slot = pad.pad_id() as usize;
+        if slot < MAX_GAMEPADS {
+            let prev = self.prev_pads[slot];
+            self.prev_pads[slot] = pad;
+            prev
+        } else {
+            GamepadState::default()
+        }
+    }
+
+    fn handle_help_modal_input(&mut self, input: ConsoleInput) -> bool {
+        match input {
+            ConsoleInput::MenuBack | ConsoleInput::App(AppInput::Escape) => {
+                self.help_open = false;
+                self.dirty = true;
+                true
+            }
+            ConsoleInput::Gamepad(pad) => {
+                let prev = self.latch_pad(pad);
+
+                // Allow exiting gameplay directly via Start+Select or Home even while help is open.
+                if matches!(self.mode, ConsoleMode::Playing(_))
+                    && ((pad.button(9) && pad.button(10)) || pad.button(13))
+                {
+                    self.return_to_launcher();
+                    return true;
+                }
+
+                // Reserved L1 button toggles the Help modal closed on rising edge.
+                if pad.button(HELP_GAMEPAD_BUTTON) && !prev.button(HELP_GAMEPAD_BUTTON) {
+                    self.help_open = false;
+                    self.dirty = true;
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
     }
 
     fn handle_launcher_input(&mut self, input: ConsoleInput) -> bool {
@@ -273,17 +396,20 @@ impl ConsoleSession {
             ConsoleInput::Up
             | ConsoleInput::Down
             | ConsoleInput::MenuBack
+            | ConsoleInput::ToggleHelp
             | ConsoleInput::App(_) => false,
         }
     }
 
     fn handle_launcher_gamepad(&mut self, pad: GamepadState) -> bool {
-        let slot = pad.pad_id() as usize;
-        if slot >= MAX_GAMEPADS {
+        if usize::from(pad.pad_id()) >= MAX_GAMEPADS {
             return false;
         }
-        let prev = self.prev_pads[slot];
-        self.prev_pads[slot] = pad;
+        let prev = self.latch_pad(pad);
+
+        if pad.button(HELP_GAMEPAD_BUTTON) && !prev.button(HELP_GAMEPAD_BUTTON) {
+            return self.toggle_help();
+        }
 
         let left_edge = pad.left() && !prev.left();
         let right_edge = pad.right() && !prev.right();
@@ -308,16 +434,19 @@ impl ConsoleSession {
                 self.return_to_launcher();
                 true
             }
+            ConsoleInput::ToggleHelp => self.toggle_help(),
             ConsoleInput::Gamepad(pad) => {
-                let slot = pad.pad_id() as usize;
-                if slot < MAX_GAMEPADS {
-                    self.prev_pads[slot] = pad;
-                }
-                // Classic console exit chord: Select (button 9) + Start (button 10).
-                if pad.button(9) && pad.button(10) {
+                let prev = self.latch_pad(pad);
+                // Classic console exit chord: Select (B9) + Start (B10), or Home/Guide (B13).
+                if (pad.button(9) && pad.button(10)) || pad.button(13) {
                     self.return_to_launcher();
                     return true;
                 }
+                // Reserved L1 button opens the centered Controller Help modal from gameplay.
+                if pad.button(HELP_GAMEPAD_BUTTON) && !prev.button(HELP_GAMEPAD_BUTTON) {
+                    return self.toggle_help();
+                }
+                self.exit_hold.observe(pad);
                 self.deliver_to_active_game(AppInput::Gamepad(pad))
             }
             ConsoleInput::Left => self.deliver_to_active_game(AppInput::ArrowLeft),

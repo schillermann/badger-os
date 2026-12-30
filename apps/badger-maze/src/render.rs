@@ -153,7 +153,9 @@ impl FrightPalette {
     };
 
     const fn for_timer(frightened_ticks: u16, tick: u32) -> Self {
-        if frightened_ticks > 0 && frightened_ticks <= 80 && ((tick / 6) & 1) == 0 {
+        if frightened_ticks == 0 || frightened_ticks > 80 {
+            Self::BLUE
+        } else if ((tick / 6) & 1) == 0 {
             Self::FLASH
         } else {
             Self::BLUE
@@ -354,7 +356,7 @@ fn sample_ghost(ghost: Ghost, px: i16, py: i16, tick: u32, fright: FrightPalette
         dx.abs() <= 6
     } else if dy <= 6 && dx.abs() <= 6 {
         let phase = ((tick / 6) & 1) as i16;
-        let wave = (dx + 6 + phase).rem_euclid(4);
+        let wave = (dx + 6 + phase) & 3;
         !(dy == 6 && wave == 2)
     } else {
         false
@@ -367,7 +369,7 @@ fn sample_ghost(ghost: Ghost, px: i16, py: i16, tick: u32, fright: FrightPalette
         if (dy == -2 || dy == -1) && (dx == -3 || dx == -2 || dx == 2 || dx == 3) {
             return Some(fright.face);
         }
-        let zig = if (dx + 4).rem_euclid(2) == 0 { 2 } else { 3 };
+        let zig = if ((dx + 4) & 1) == 0 { 2 } else { 3 };
         if dy == zig && (-4..=4).contains(&dx) {
             return Some(fright.face);
         }

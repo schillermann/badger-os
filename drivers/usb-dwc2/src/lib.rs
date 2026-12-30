@@ -409,4 +409,64 @@ mod tests {
             .expect("new gamepad state should be emitted");
         assert_eq!(state, GamepadState::new(0, GamepadState::DIR_LEFT, 0x0002));
     }
+
+    #[test]
+    fn interrupt_in_toggles_pid_and_recovers_on_data_toggle_error() {
+        /// Minimal bus returning `DATATGLERR` on the first Interrupt-IN and `XFERCOMPL` on the second.
+        struct ToggleErrorBus {
+            calls: core::cell::Cell<u32>,
+            hcint: core::cell::Cell<u32>,
+        }
+        impl RpiMmioBus for ToggleErrorBus {
+            fn read_u32(&self, offset: usize) -> u32 {
+                if offset == reg::hc(1, reg::HCINT) {
+                    self.hcint.get()
+                } else {
+                    0
+                }
+            }
+            fn write_u32(&mut self, offset: usize, value: u32) {
+                if offset == reg::hc(1, reg::HCCHAR) && (value & bits::HCCHAR_CHENA) != 0 {
+                    if (value & bits::HCCHAR_CHDIS) != 0 {
+                        self.hcint.set(self.hcint.get() | bits::HCINT_CHHLTD);
+                        return;
+                    }
+                    let n = self.calls.get();
+                    self.calls.set(n + 1);
+                    if n == 0 {
+                        self.hcint.set(bits::HCINT_DATATGLERR);
+                    } else {
+                        self.hcint.set(bits::HCINT_XFERCOMPL);
+                    }
+                } else if offset == reg::hc(1, reg::HCINT) {
+                    self.hcint.set(self.hcint.get() & !value);
+                }
+            }
+            fn aperture_bytes(&self) -> usize {
+                DWC2_MMIO_SPAN
+            }
+        }
+
+        let bus = ToggleErrorBus {
+            calls: core::cell::Cell::new(0),
+            hcint: core::cell::Cell::new(0),
+        };
+        let mut host = Dwc2Host::new(bus, FakeDwc2Clock::new(), 50);
+        let mut pid = Dwc2Pid::Data0;
+        let mut buf = [0u8; 8];
+
+        // First poll hits DATATGLERR -> toggles PID to Data1 and returns Ok(None) instead of wedging.
+        assert_eq!(
+            host.interrupt_in(1, Dwc2Speed::Low, 1, 8, &mut pid, &mut buf),
+            Ok(None)
+        );
+        assert_eq!(pid, Dwc2Pid::Data1);
+
+        // Next poll succeeds with the resynchronized PID and advances to Data0.
+        assert_eq!(
+            host.interrupt_in(1, Dwc2Speed::Low, 1, 8, &mut pid, &mut buf),
+            Ok(Some(0))
+        );
+        assert_eq!(pid, Dwc2Pid::Data0);
+    }
 }
