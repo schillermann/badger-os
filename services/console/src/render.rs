@@ -569,13 +569,6 @@ impl ConsoleCompositor {
         let title_y = modal.y() + pad_y;
         font.paint_text(&mut fb_ref, modal.x() + pad_x, title_y, title, TEXT_PRIMARY);
 
-        let close_label = "B2: CLOSE";
-        let close_w = font.measure_width(close_label);
-        let close_x = modal.right().saturating_sub(close_w + pad_x);
-        if close_x > modal.x() + pad_x + font.measure_width(title) + 8 * scale {
-            font.paint_text(&mut fb_ref, close_x, title_y, close_label, ACCENT_BLUE_GLOW);
-        }
-
         let header_div_y = modal.y() + pad_y + header_h;
         fb_ref.fill_rect(
             Rect::new(
@@ -665,9 +658,9 @@ impl ConsoleCompositor {
         );
         let focused = actions[selected.min(actions.len().saturating_sub(1))];
         let footer_text = if focused == MenuAction::Sound {
-            "LEFT/RIGHT: VOL  A: STEP"
+            "LEFT/RIGHT: VOL  B3: OK"
         } else {
-            "UP/DOWN: MOVE  A: OK"
+            "UP/DOWN: MOVE  B3: OK"
         };
         let footer_w = font.measure_width(footer_text);
         let footer_x = modal.x() + modal.width().saturating_sub(footer_w) / 2;
@@ -720,9 +713,9 @@ impl ConsoleCompositor {
         );
 
         let close_label = if return_to_menu {
-            "B2: BACK"
+            "B3: BACK"
         } else {
-            "B2: CLOSE"
+            "B3: CLOSE"
         };
         let close_w = font.measure_width(close_label);
         let close_x = modal.right().saturating_sub(close_w + pad_x);
