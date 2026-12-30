@@ -29,7 +29,10 @@ pub use help::{
 };
 pub use layout::{ConsoleLayout, ScreenshotPlacement, TilePlacement, MAX_VISIBLE_TILES};
 pub use render::ConsoleCompositor;
-pub use session::{ConsoleInput, ConsoleMode, ConsoleSession, HELP_GAMEPAD_BUTTON};
+pub use session::{
+    ConsoleInput, ConsoleMode, ConsoleSession, ConsoleStatusBar, UsbLinkSpeed, UsbPollDiag,
+    DEFAULT_BUILD_VERSION, HELP_GAMEPAD_BUTTON,
+};
 
 #[cfg(test)]
 mod tests {
@@ -244,5 +247,36 @@ mod tests {
         assert!(session.handle_input(ConsoleInput::Gamepad(l1)));
         assert!(!session.is_help_open());
         assert_eq!(session.mode(), ConsoleMode::Playing(GameId::BadgerMaze));
+    }
+
+    #[test]
+    fn footer_renders_build_version_and_live_usb_diagnostics_in_launcher() {
+        let mut session = ConsoleSession::new();
+        session.set_build_version("V0.1.0-TEST123");
+        let _ = session.take_dirty();
+        let (base_hash, _) = render_checksum(&session, 640, 360);
+
+        let diag = UsbPollDiag::new(
+            1,
+            UsbLinkSpeed::Low,
+            12,
+            4,
+            0,
+            0,
+            [0x7F, 0x7F, 0x86, 0x7F, 0x7F, 0x0F, 0x00, 0xC0],
+            8,
+        );
+        session.update_status_bar(ConsoleStatusBar::new("V0.1.0-TEST123", 5, Some(diag)));
+        assert!(session.take_dirty());
+        let (diag_hash, bg) = render_checksum(&session, 640, 360);
+        assert_eq!(bg, Color::rgb(0, 0, 0));
+        assert_ne!(
+            base_hash, diag_hash,
+            "live uptime and USB telemetry must visibly update the launcher footer"
+        );
+
+        // Identical status update must not mark dirty again.
+        session.update_status_bar(ConsoleStatusBar::new("V0.1.0-TEST123", 5, Some(diag)));
+        assert!(!session.take_dirty());
     }
 }

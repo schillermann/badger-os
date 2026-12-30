@@ -102,6 +102,181 @@ impl ExitHoldTimer {
     }
 }
 
+/// Default Badger Arcade semantic version shown in the launcher footer when the kernel adapter
+/// does not supply a git-stamped build identifier.
+pub const DEFAULT_BUILD_VERSION: &str = concat!("V", env!("CARGO_PKG_VERSION"));
+
+/// Negotiated USB gamepad link speed reported to the launcher status bar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UsbLinkSpeed {
+    /// No USB device bound.
+    #[default]
+    None,
+    /// USB 1.1 Low-Speed (`1.5 Mbps`).
+    Low,
+    /// USB 1.1 Full-Speed (`12 Mbps`).
+    Full,
+    /// USB 2.0 High-Speed (`480 Mbps`).
+    High,
+}
+
+impl UsbLinkSpeed {
+    /// Compact 2-character uppercase tag for the TV footer status bar.
+    #[must_use]
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::None => "--",
+            Self::Low => "LS",
+            Self::Full => "FS",
+            Self::High => "HS",
+        }
+    }
+}
+
+/// Immutable snapshot of live USB HID gamepad polling counters and last raw report bytes for
+/// headless HDMI TV diagnostics (zero-heap).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UsbPollDiag {
+    ep_num: u8,
+    speed: UsbLinkSpeed,
+    ok_count: u32,
+    nak_count: u32,
+    err_count: u32,
+    last_err: u32,
+    last_report: [u8; 8],
+    last_report_len: u8,
+}
+
+impl UsbPollDiag {
+    /// Code-free primary constructor.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub const fn new(
+        ep_num: u8,
+        speed: UsbLinkSpeed,
+        ok_count: u32,
+        nak_count: u32,
+        err_count: u32,
+        last_err: u32,
+        last_report: [u8; 8],
+        last_report_len: u8,
+    ) -> Self {
+        Self {
+            ep_num,
+            speed,
+            ok_count,
+            nak_count,
+            err_count,
+            last_err,
+            last_report,
+            last_report_len,
+        }
+    }
+
+    /// Active Interrupt-IN endpoint number (`0` when disconnected).
+    #[must_use]
+    pub const fn endpoint_num(self) -> u8 {
+        self.ep_num
+    }
+
+    /// Negotiated USB speed.
+    #[must_use]
+    pub const fn speed(self) -> UsbLinkSpeed {
+        self.speed
+    }
+
+    /// Number of completed Interrupt-IN HID reports.
+    #[must_use]
+    pub const fn ok_count(self) -> u32 {
+        self.ok_count
+    }
+
+    /// Number of Interrupt-IN NAK / idle polls.
+    #[must_use]
+    pub const fn nak_count(self) -> u32 {
+        self.nak_count
+    }
+
+    /// Number of Interrupt-IN errors.
+    #[must_use]
+    pub const fn err_count(self) -> u32 {
+        self.err_count
+    }
+
+    /// Encoded last error (`0 = none`, `1 = timeout`, `2 = stall`, `0x1_0000 | hcint = transaction`).
+    #[must_use]
+    pub const fn last_err(self) -> u32 {
+        self.last_err
+    }
+
+    /// First up to 8 bytes of the most recent HID report.
+    #[must_use]
+    pub const fn last_report(self) -> [u8; 8] {
+        self.last_report
+    }
+
+    /// Number of valid bytes in [`Self::last_report`] (`0..=8`).
+    #[must_use]
+    pub const fn last_report_len(self) -> u8 {
+        self.last_report_len
+    }
+}
+
+/// Immutable launcher footer status bar data (build version, live uptime heartbeat, and optional
+/// USB gamepad polling telemetry).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConsoleStatusBar {
+    build_version: &'static str,
+    uptime_secs: u32,
+    usb: Option<UsbPollDiag>,
+}
+
+impl ConsoleStatusBar {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(
+        build_version: &'static str,
+        uptime_secs: u32,
+        usb: Option<UsbPollDiag>,
+    ) -> Self {
+        Self {
+            build_version,
+            uptime_secs,
+            usb,
+        }
+    }
+
+    /// Secondary constructor carrying only the default build version.
+    #[must_use]
+    pub const fn version_only(build_version: &'static str) -> Self {
+        Self::new(build_version, 0, None)
+    }
+
+    /// Human-readable build version label (e.g. `V0.1.0-9A3F1C2`).
+    #[must_use]
+    pub const fn build_version(self) -> &'static str {
+        self.build_version
+    }
+
+    /// Monotonic uptime in whole seconds (`0` when not supplied).
+    #[must_use]
+    pub const fn uptime_secs(self) -> u32 {
+        self.uptime_secs
+    }
+
+    /// Optional live USB HID polling telemetry.
+    #[must_use]
+    pub const fn usb(self) -> Option<UsbPollDiag> {
+        self.usb
+    }
+}
+
+impl Default for ConsoleStatusBar {
+    fn default() -> Self {
+        Self::version_only(DEFAULT_BUILD_VERSION)
+    }
+}
+
 /// Hardware-blind Badger Arcade TV desktop controller (`#![no_std]`, zero-heap).
 pub struct ConsoleSession {
     mode: ConsoleMode,
@@ -112,6 +287,7 @@ pub struct ConsoleSession {
     preview_reel: GamePreviewReel,
     active_game: ActiveGame,
     exit_hold: ExitHoldTimer,
+    status_bar: ConsoleStatusBar,
     help_open: bool,
     dirty: bool,
 }
@@ -131,6 +307,7 @@ impl ConsoleSession {
             preview_reel: GamePreviewReel::for_game(initial_game, language),
             active_game: ActiveGame::None,
             exit_hold: ExitHoldTimer::new(),
+            status_bar: ConsoleStatusBar::default(),
             help_open: false,
             dirty: true,
         }
@@ -206,6 +383,33 @@ impl ConsoleSession {
     #[must_use]
     pub fn active_game_surface(&self) -> Option<(&dyn MediaSurfaceSource, GameMetadata)> {
         self.active_game.surface(self.language)
+    }
+
+    /// Returns the immutable launcher footer version and live diagnostic snapshot.
+    #[must_use]
+    pub const fn status_bar(&self) -> ConsoleStatusBar {
+        self.status_bar
+    }
+
+    /// Sets the build version label displayed in the launcher footer (e.g. `V0.1.0-9A3F1C2`).
+    pub fn set_build_version(&mut self, version: &'static str) {
+        if self.status_bar.build_version != version {
+            self.status_bar.build_version = version;
+            if self.mode == ConsoleMode::Launcher {
+                self.dirty = true;
+            }
+        }
+    }
+
+    /// Updates the launcher footer status bar (version, uptime heartbeat, USB diagnostics) and
+    /// schedules a launcher redraw only when visible values changed.
+    pub fn update_status_bar(&mut self, status: ConsoleStatusBar) {
+        if self.status_bar != status {
+            self.status_bar = status;
+            if self.mode == ConsoleMode::Launcher && !self.help_open {
+                self.dirty = true;
+            }
+        }
     }
 
     /// Returns `true` when the display should be redrawn, and clears the dirty flag.

@@ -1,5 +1,5 @@
-//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap Synopsys DWC2 Host-Mode PIO engine
-//! over [`RpiMmioBus`] and [`Dwc2Clock`].
+//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap Synopsys DWC2 Host-Mode Internal-DMA
+//! engine over [`RpiMmioBus`], [`Dwc2Clock`], and [`Dwc2DmaBuffer`].
 
 use core::fmt;
 
@@ -15,6 +15,23 @@ use crate::regs::{
 pub trait Dwc2Clock {
     /// Blocks for at least `us` microseconds.
     fn delay_us(&mut self, us: u32);
+}
+
+/// Hardware-blind, 4-byte-aligned DMA transfer buffer contract for DWC2 Internal DMA mode
+/// (`GAHBCFG.DMAEN = 1`).
+///
+/// Thin hardware adapters (such as `adapter-rpi-zero`) implement this trait over a statically
+/// aligned buffer with BCM2835 bus-alias translation (`phys | 0x4000_0000`) and ARMv6 `dsb`
+/// barriers, keeping `badger-usb-dwc2` 100% `#![forbid(unsafe_code)]` and zero-heap.
+pub trait Dwc2DmaBuffer {
+    /// Usable DMA transfer buffer capacity in bytes (at least 64 bytes).
+    fn capacity(&self) -> usize;
+    /// 32-bit VideoCore/AHB bus address programmed into `HCDMA`.
+    fn bus_addr(&self) -> u32;
+    /// Copies `src` into the DMA buffer and synchronizes CPU writes before launching DMA OUT.
+    fn write_from(&mut self, src: &[u8]);
+    /// Synchronizes after DMA IN completion and copies `dst.len()` bytes out of the DMA buffer.
+    fn read_into(&self, dst: &mut [u8]);
 }
 
 /// Deterministic zero-cost fake [`Dwc2Clock`] for host unit tests.
@@ -122,27 +139,30 @@ impl ChannelTarget {
     }
 }
 
-/// Hardware-blind Synopsys DWC2 USB Host controller operating in PIO/Slave FIFO mode.
-pub struct Dwc2Host<B, C> {
+/// Hardware-blind Synopsys DWC2 USB Host controller operating in Internal DMA mode
+/// (`GAHBCFG.DMAEN = 1`, `HCDMA` programmed per packet, atomic hardware `HCINT.CHHLTD`).
+pub struct Dwc2Host<B, C, D> {
     bus: B,
     clock: C,
+    dma: D,
     poll_budget: u32,
 }
 
-impl<B, C> Dwc2Host<B, C> {
-    /// Code-free primary constructor binding `bus`, `clock`, and per-transfer spin `poll_budget`.
+impl<B, C, D> Dwc2Host<B, C, D> {
+    /// Code-free primary constructor binding `bus`, `clock`, `dma`, and per-transfer spin `poll_budget`.
     #[must_use]
-    pub const fn new(bus: B, clock: C, poll_budget: u32) -> Self {
+    pub const fn new(bus: B, clock: C, dma: D, poll_budget: u32) -> Self {
         Self {
             bus,
             clock,
+            dma,
             poll_budget,
         }
     }
 }
 
-impl<B: RpiMmioBus, C: Dwc2Clock> Dwc2Host<B, C> {
-    /// Resets the DWC2 core, forces Host Mode in PIO/Slave FIFO mode, sizes the RX/TX FIFOs,
+impl<B: RpiMmioBus, C: Dwc2Clock, D: Dwc2DmaBuffer> Dwc2Host<B, C, D> {
+    /// Resets the DWC2 core, forces Host Mode in Internal DMA mode, sizes the RX/TX FIFOs,
     /// and powers on the root port.
     pub fn init_host(&mut self) -> Result<u32, Dwc2Fault> {
         let snpsid = self.bus.read_u32(reg::GSNPSID);
@@ -152,26 +172,17 @@ impl<B: RpiMmioBus, C: Dwc2Clock> Dwc2Host<B, C> {
 
         // Un-gate PHY and AHB clocks before touching core registers.
         self.bus.write_u32(reg::PCGCCTL, 0);
-        self.soft_reset()?;
-
-        // Disable global interrupts & DMA after reset (pure PIO/Slave FIFO mode).
-        let ahb =
-            self.bus.read_u32(reg::GAHBCFG) & !(bits::GAHBCFG_GLBLINTRMSK | bits::GAHBCFG_DMAEN);
-        self.bus.write_u32(reg::GAHBCFG, ahb);
 
         // Select BCM2835 internal UTMI+ 8-bit PHY, disable SRP/HNP/ULPI VBUS overrides, and
-        // force Host Mode (works even on non-OTG Micro-USB adapters with floating ID pin).
-        let mut usbcfg = self.bus.read_u32(reg::GUSBCFG);
-        usbcfg &= !(bits::GUSBCFG_ULPI_UTMI_SEL
-            | bits::GUSBCFG_PHYIF
-            | bits::GUSBCFG_SRP_CAP
-            | bits::GUSBCFG_HNP_CAP
-            | bits::GUSBCFG_ULPI_EXT_VBUS_DRV
-            | bits::GUSBCFG_TERM_SEL_DL_PULSE
-            | bits::GUSBCFG_FORCE_DEV_MODE);
-        usbcfg |= bits::GUSBCFG_FORCE_HOST_MODE;
-        self.bus.write_u32(reg::GUSBCFG, usbcfg);
-        self.clock.delay_us(50_000);
+        // force Host Mode before core soft-reset so the PHY clock domain latches cleanly.
+        self.configure_utmi_host_mode();
+        self.soft_reset()?;
+        self.configure_utmi_host_mode();
+
+        // Enable Internal DMA mode with polled host channels (global IRQ line masked).
+        let ahb = (self.bus.read_u32(reg::GAHBCFG) & !(bits::GAHBCFG_GLBLINTRMSK | 0x1E))
+            | bits::GAHBCFG_DMAEN;
+        self.bus.write_u32(reg::GAHBCFG, ahb);
 
         // Configure 30/60 MHz UTMI+ PHY clock (required on BCM2835), FIFOs, and host channels.
         self.bus
@@ -187,6 +198,20 @@ impl<B: RpiMmioBus, C: Dwc2Clock> Dwc2Host<B, C> {
         self.clock.delay_us(100_000);
 
         Ok(snpsid)
+    }
+
+    fn configure_utmi_host_mode(&mut self) {
+        let mut usbcfg = self.bus.read_u32(reg::GUSBCFG);
+        usbcfg &= !(bits::GUSBCFG_ULPI_UTMI_SEL
+            | bits::GUSBCFG_PHYIF
+            | bits::GUSBCFG_SRP_CAP
+            | bits::GUSBCFG_HNP_CAP
+            | bits::GUSBCFG_ULPI_EXT_VBUS_DRV
+            | bits::GUSBCFG_TERM_SEL_DL_PULSE
+            | bits::GUSBCFG_FORCE_DEV_MODE);
+        usbcfg |= bits::GUSBCFG_FORCE_HOST_MODE;
+        self.bus.write_u32(reg::GUSBCFG, usbcfg);
+        self.clock.delay_us(25_000);
     }
 
     /// Assigns USB address `dev_addr` to the newly reset device at address `0` and waits the
@@ -312,8 +337,9 @@ impl<B: RpiMmioBus, C: Dwc2Clock> Dwc2Host<B, C> {
 
     /// Performs a single Interrupt-IN poll on channel `1` for an HID endpoint.
     /// Returns `Ok(Some(bytes))` when a new report arrived (and toggles `*pid`),
-    /// `Ok(None)` when the device NAKed or resynchronized after a data-toggle mismatch, or `Err`
-    /// on stall/hard error.
+    /// `Ok(None)` when the device NAKed or hit a transient periodic frame overrun (`FRMOVRUN`),
+    /// or `Err` on stall/hard transaction error (including `DATATGLERR` for caller-managed
+    /// USB 2.0 §8.6.2 toggle resynchronization).
     pub fn interrupt_in(
         &mut self,
         dev_addr: u8,
@@ -330,8 +356,12 @@ impl<B: RpiMmioBus, C: Dwc2Clock> Dwc2Host<B, C> {
                 Ok(Some(n))
             }
             Ok(PacketResult::Nak) => Ok(None),
-            Err(Dwc2Fault::TransactionError(hcint)) if (hcint & bits::HCINT_DATATGLERR) != 0 => {
-                *pid = pid.toggle();
+            Err(Dwc2Fault::TransactionError(hcint))
+                if (hcint & bits::HCINT_FRMOVRUN) != 0
+                    && (hcint
+                        & (bits::HCINT_XACTERR | bits::HCINT_BBLERR | bits::HCINT_DATATGLERR))
+                        == 0 =>
+            {
                 Ok(None)
             }
             Err(err) => Err(err),
@@ -417,30 +447,26 @@ impl<B: RpiMmioBus, C: Dwc2Clock> Dwc2Host<B, C> {
         pid: Dwc2Pid,
         data: &[u8],
     ) -> Result<PacketResult, Dwc2Fault> {
+        let send_len = data.len().min(self.dma.capacity());
+        if send_len > 0 {
+            self.dma.write_from(&data[..send_len]);
+        }
+
         self.bus
             .write_u32(reg::hc(target.ch, reg::HCINT), bits::HCINT_ALL);
         self.bus.write_u32(reg::hc(target.ch, reg::HCSPLT), 0);
 
-        let hctsiz = (data.len() as u32 & bits::HCTSIZ_XFERSIZE_MASK)
+        let hctsiz = (send_len as u32 & bits::HCTSIZ_XFERSIZE_MASK)
             | (1u32 << bits::HCTSIZ_PKTCNT_SHIFT)
             | ((pid as u32) << bits::HCTSIZ_PID_SHIFT);
         self.bus.write_u32(reg::hc(target.ch, reg::HCTSIZ), hctsiz);
+        self.bus
+            .write_u32(reg::hc(target.ch, reg::HCDMA), self.dma.bus_addr());
 
         let hcchar = self.encode_hcchar(target, false);
         self.bus.write_u32(reg::hc(target.ch, reg::HCCHAR), hcchar);
 
-        // Push 32-bit little-endian words into the channel PIO TX FIFO.
-        let fifo = reg::dfifo(target.ch);
-        let mut idx = 0usize;
-        while idx < data.len() {
-            let mut word = [0u8; 4];
-            let take = (data.len() - idx).min(4);
-            word[..take].copy_from_slice(&data[idx..idx + take]);
-            self.bus.write_u32(fifo, u32::from_le_bytes(word));
-            idx += 4;
-        }
-
-        self.wait_channel_halt(target.ch, None)
+        self.wait_dma_halt(target.ch, target.ep_type == Dwc2EpType::Interrupt, 0, None)
     }
 
     fn transfer_in_once(
@@ -457,17 +483,24 @@ impl<B: RpiMmioBus, C: Dwc2Clock> Dwc2Host<B, C> {
         let xfer_size = if out_buf.is_empty() {
             0u32
         } else {
-            u32::from(target.mps.max(8))
+            u32::from(target.mps.max(8)).min(self.dma.capacity() as u32)
         };
         let hctsiz = (xfer_size & bits::HCTSIZ_XFERSIZE_MASK)
             | (1u32 << bits::HCTSIZ_PKTCNT_SHIFT)
             | ((pid as u32) << bits::HCTSIZ_PID_SHIFT);
         self.bus.write_u32(reg::hc(target.ch, reg::HCTSIZ), hctsiz);
+        self.bus
+            .write_u32(reg::hc(target.ch, reg::HCDMA), self.dma.bus_addr());
 
         let hcchar = self.encode_hcchar(target, true);
         self.bus.write_u32(reg::hc(target.ch, reg::HCCHAR), hcchar);
 
-        self.wait_channel_halt(target.ch, Some(out_buf))
+        self.wait_dma_halt(
+            target.ch,
+            target.ep_type == Dwc2EpType::Interrupt,
+            xfer_size,
+            Some(out_buf),
+        )
     }
 
     fn encode_hcchar(&self, target: ChannelTarget, is_in: bool) -> u32 {
@@ -492,44 +525,21 @@ impl<B: RpiMmioBus, C: Dwc2Clock> Dwc2Host<B, C> {
         v
     }
 
-    fn drain_rx_fifo(&mut self, ch: usize, rx_buf: &mut Option<&mut [u8]>, rx_written: &mut usize) {
-        for _ in 0..16 {
-            if (self.bus.read_u32(reg::GINTSTS) & bits::GINTSTS_RXFLVL) == 0 {
-                break;
-            }
-            let status = self.bus.read_u32(reg::GRXSTSP);
-            let pkt_ch = (status & bits::GRXSTSP_CHNUM_MASK) as usize;
-            let bcnt = ((status >> bits::GRXSTSP_BCNT_SHIFT) & bits::GRXSTSP_BCNT_MASK) as usize;
-            let pktsts = (status >> bits::GRXSTSP_PKTSTS_SHIFT) & bits::GRXSTSP_PKTSTS_MASK;
-            if pktsts == bits::PKTSTS_IN_DATA && bcnt > 0 {
-                let words = bcnt.div_ceil(4);
-                let fifo = reg::dfifo(pkt_ch);
-                for w_idx in 0..words {
-                    let word = self.bus.read_u32(fifo).to_le_bytes();
-                    if pkt_ch == ch {
-                        if let Some(ref mut dst) = rx_buf {
-                            let base = w_idx * 4;
-                            for (b_off, &b) in word.iter().enumerate() {
-                                let pos = base + b_off;
-                                if pos < bcnt && *rx_written < dst.len() {
-                                    dst[*rx_written] = b;
-                                    *rx_written += 1;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// Explicitly halts channel `ch` in PIO/Slave mode (where DWC2 does not auto-halt on
-    /// `XFERCOMPL` or `NAK`) by setting `HCCHAR.CHENA | HCCHAR.CHDIS` and waiting for `CHHLTD`.
-    fn halt_channel(&mut self, ch: usize) {
+    /// Explicitly halts channel `ch` if `HCCHAR.CHENA` is still set (used on timeout or when a
+    /// periodic NAK arrives before auto-halt).
+    fn halt_channel(&mut self, ch: usize, is_periodic: bool) {
         let hcint = self.bus.read_u32(reg::hc(ch, reg::HCINT));
         if (hcint & bits::HCINT_CHHLTD) == 0 {
-            let hcchar = self.bus.read_u32(reg::hc(ch, reg::HCCHAR));
+            let mut hcchar = self.bus.read_u32(reg::hc(ch, reg::HCCHAR));
             if (hcchar & bits::HCCHAR_CHENA) != 0 {
+                if is_periodic {
+                    let odd = (self.bus.read_u32(reg::HFNUM) & 1) == 0;
+                    if odd {
+                        hcchar |= bits::HCCHAR_ODDFRM;
+                    } else {
+                        hcchar &= !bits::HCCHAR_ODDFRM;
+                    }
+                }
                 self.bus.write_u32(
                     reg::hc(ch, reg::HCCHAR),
                     hcchar | bits::HCCHAR_CHENA | bits::HCCHAR_CHDIS,
@@ -545,29 +555,30 @@ impl<B: RpiMmioBus, C: Dwc2Clock> Dwc2Host<B, C> {
         self.bus.write_u32(reg::hc(ch, reg::HCINT), bits::HCINT_ALL);
     }
 
-    fn wait_channel_halt(
+    /// Polls `HCINT` in DWC2 Internal DMA mode until `CHHLTD` asserts atomically (or periodic
+    /// `NAK` requires an explicit halt), then reads back received DMA bytes via [`Dwc2DmaBuffer`].
+    fn wait_dma_halt(
         &mut self,
         ch: usize,
-        mut rx_buf: Option<&mut [u8]>,
+        is_periodic: bool,
+        in_xfer_size: u32,
+        rx_buf: Option<&mut [u8]>,
     ) -> Result<PacketResult, Dwc2Fault> {
-        let mut rx_written = 0usize;
         let err_mask = bits::HCINT_XACTERR
             | bits::HCINT_BBLERR
             | bits::HCINT_FRMOVRUN
             | bits::HCINT_DATATGLERR;
-        let done_mask = bits::HCINT_CHHLTD
-            | bits::HCINT_XFERCOMPL
-            | bits::HCINT_STALL
-            | bits::HCINT_NAK
-            | err_mask;
 
         for _ in 0..self.poll_budget {
-            self.drain_rx_fifo(ch, &mut rx_buf, &mut rx_written);
-
             let hcint = self.bus.read_u32(reg::hc(ch, reg::HCINT));
-            if (hcint & done_mask) != 0 {
-                self.halt_channel(ch);
-                self.drain_rx_fifo(ch, &mut rx_buf, &mut rx_written);
+            let halted = (hcint & bits::HCINT_CHHLTD) != 0;
+            let periodic_nak = is_periodic && (hcint & bits::HCINT_NAK) != 0;
+            if halted || periodic_nak {
+                if !halted {
+                    self.halt_channel(ch, is_periodic);
+                } else {
+                    self.bus.write_u32(reg::hc(ch, reg::HCINT), bits::HCINT_ALL);
+                }
 
                 if (hcint & bits::HCINT_STALL) != 0 {
                     return Err(Dwc2Fault::Stall);
@@ -575,20 +586,29 @@ impl<B: RpiMmioBus, C: Dwc2Clock> Dwc2Host<B, C> {
                 if (hcint & err_mask) != 0 {
                     return Err(Dwc2Fault::TransactionError(hcint));
                 }
-                // XFERCOMPL takes precedence over a stale NAK from an earlier retry.
                 if (hcint & bits::HCINT_XFERCOMPL) != 0 {
-                    return Ok(PacketResult::Completed(rx_written));
+                    if let Some(dst) = rx_buf {
+                        let rem = self.bus.read_u32(reg::hc(ch, reg::HCTSIZ))
+                            & bits::HCTSIZ_XFERSIZE_MASK;
+                        let actual = (in_xfer_size.saturating_sub(rem)) as usize;
+                        let got = actual.min(dst.len());
+                        if got > 0 {
+                            self.dma.read_into(&mut dst[..got]);
+                        }
+                        return Ok(PacketResult::Completed(got));
+                    }
+                    return Ok(PacketResult::Completed(0));
                 }
                 if (hcint & bits::HCINT_NAK) != 0 {
                     return Ok(PacketResult::Nak);
                 }
-                return Ok(PacketResult::Completed(rx_written));
+                return Ok(PacketResult::Nak);
             }
 
             self.clock.delay_us(1);
         }
 
-        self.halt_channel(ch);
+        self.halt_channel(ch, is_periodic);
         Err(Dwc2Fault::TransferTimeout)
     }
 }

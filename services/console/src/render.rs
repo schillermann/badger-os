@@ -2,6 +2,8 @@
 //! onto any hardware-blind [`Framebuffer`] (pure black background, game preview tiles with
 //! procedural covers, 3 live gameplay screenshots for the selected tile, and fullscreen gameplay).
 
+use core::fmt::{self, Write};
+
 use badger_abi::LanguageTag;
 use badger_compositor::{
     Color, Drawable, Font, Framebuffer, MediaSurfaceSource, Rect, RoundedBox, RoundedOutline,
@@ -295,15 +297,81 @@ impl ConsoleCompositor {
 
     fn render_footer<F: Framebuffer + ?Sized>(
         &self,
-        _session: &ConsoleSession,
+        session: &ConsoleSession,
         layout: ConsoleLayout,
         fb: &mut F,
     ) {
         let footer = layout.footer();
-        fb.fill_rect(
+        let scale = layout.text_scale();
+        let font = ScaledFont::new(SystemFont::new(), scale);
+        let mut fb_ref = fb;
+
+        fb_ref.fill_rect(
             Rect::new(footer.x(), footer.y(), footer.width(), 1),
             HEADER_DIVIDER,
         );
+
+        let status = session.status_bar();
+        let text_y = footer.y() + 1 + footer.height().saturating_sub(font.line_height() + 1) / 2;
+
+        // Always render the build version on the left edge of the launcher footer.
+        font.paint_text(
+            &mut fb_ref,
+            footer.x(),
+            text_y,
+            status.build_version(),
+            TEXT_SECONDARY,
+        );
+
+        // Render live uptime heartbeat + USB polling telemetry on the right when populated.
+        if status.uptime_secs() > 0 || status.usb().is_some() {
+            let mut buf = StackStr::<96>::new();
+            let _ = write!(buf, "T:{}S", status.uptime_secs());
+            if let Some(usb) = status.usb() {
+                if usb.endpoint_num() > 0 {
+                    let _ = write!(
+                        buf,
+                        "  EP{}/{} OK:{} N:{} E:{}",
+                        usb.endpoint_num(),
+                        usb.speed().tag(),
+                        usb.ok_count(),
+                        usb.nak_count(),
+                        usb.err_count()
+                    );
+                    if usb.last_err() != 0 {
+                        match usb.last_err() {
+                            1 => {
+                                let _ = buf.write_str("(TMO)");
+                            }
+                            2 => {
+                                let _ = buf.write_str("(STL)");
+                            }
+                            code => {
+                                let _ = write!(buf, "({:04X})", code & 0xFFFF);
+                            }
+                        }
+                    }
+                    let raw_len = usize::from(usb.last_report_len()).min(8);
+                    if raw_len > 0 {
+                        let _ = buf.write_str("  R:");
+                        let raw = usb.last_report();
+                        for &b in &raw[..raw_len] {
+                            let _ = write!(buf, "{b:02X}");
+                        }
+                    }
+                } else {
+                    let _ = buf.write_str("  USB:IDLE");
+                }
+            }
+
+            let diag = buf.as_str();
+            let diag_w = font.measure_width(diag);
+            let ver_right = footer.x() + font.measure_width(status.build_version()) + 8 * scale;
+            let diag_x = footer.right().saturating_sub(diag_w);
+            if diag_x >= ver_right {
+                font.paint_text(&mut fb_ref, diag_x, text_y, diag, TEXT_MUTED);
+            }
+        }
     }
 
     fn render_playing<F: Framebuffer + ?Sized>(
@@ -489,6 +557,38 @@ impl ConsoleCompositor {
 }
 
 const HELP_BADGE_LABEL: &str = "L1: HELP";
+
+/// Fixed-capacity zero-heap ASCII formatter for `#![no_std]` status bar strings.
+struct StackStr<const N: usize> {
+    bytes: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackStr<N> {
+    const fn new() -> Self {
+        Self {
+            bytes: [0; N],
+            len: 0,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
+    }
+}
+
+impl<const N: usize> Write for StackStr<N> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        for &b in s.as_bytes() {
+            if self.len >= N {
+                break;
+            }
+            self.bytes[self.len] = b;
+            self.len += 1;
+        }
+        Ok(())
+    }
+}
 
 fn help_badge_size(font: &ScaledFont<SystemFont>, scale: u32) -> (u32, u32) {
     (

@@ -10,8 +10,81 @@ use badger_usb_hid::{
     HID_GAMEPAD_MAX_REPORT_LEN,
 };
 
-use crate::host::{Dwc2Clock, Dwc2Fault, Dwc2Host};
-use crate::regs::{Dwc2Pid, Dwc2Speed};
+use crate::host::{Dwc2Clock, Dwc2DmaBuffer, Dwc2Fault, Dwc2Host};
+use crate::regs::{bits, Dwc2Pid, Dwc2Speed};
+
+/// Immutable link metadata of an enumerated USB HID Gamepad endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GamepadLinkInfo {
+    ep_num: u8,
+    mps: u16,
+    speed: Dwc2Speed,
+}
+
+impl GamepadLinkInfo {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(ep_num: u8, mps: u16, speed: Dwc2Speed) -> Self {
+        Self { ep_num, mps, speed }
+    }
+
+    /// Interrupt-IN endpoint number (`1..=15`).
+    #[must_use]
+    pub const fn endpoint_num(self) -> u8 {
+        self.ep_num
+    }
+
+    /// Endpoint maximum packet size in bytes.
+    #[must_use]
+    pub const fn max_packet_size(self) -> u16 {
+        self.mps
+    }
+
+    /// Negotiated USB speed (`Low`, `Full`, or `High`).
+    #[must_use]
+    pub const fn speed(self) -> Dwc2Speed {
+        self.speed
+    }
+}
+
+/// Immutable snapshot of one completed Interrupt-IN HID gamepad report (up to 8 raw bytes for
+/// diagnostics plus the optional edge-detected [`GamepadState`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GamepadPollSample {
+    raw: [u8; 8],
+    raw_len: u8,
+    state: Option<GamepadState>,
+}
+
+impl GamepadPollSample {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(raw: [u8; 8], raw_len: u8, state: Option<GamepadState>) -> Self {
+        Self {
+            raw,
+            raw_len,
+            state,
+        }
+    }
+
+    /// First up to 8 raw bytes of the received HID Interrupt-IN report.
+    #[must_use]
+    pub const fn raw_bytes(self) -> [u8; 8] {
+        self.raw
+    }
+
+    /// Number of valid bytes in [`Self::raw_bytes`] (`0..=8`).
+    #[must_use]
+    pub const fn raw_len(self) -> u8 {
+        self.raw_len
+    }
+
+    /// Semantic [`GamepadState`] emitted when directions or buttons changed (`None` if unchanged).
+    #[must_use]
+    pub const fn state(self) -> Option<GamepadState> {
+        self.state
+    }
+}
 
 /// Maximum USB Configuration Descriptor bytes fetched during gamepad enumeration.
 const MAX_CONFIG_DESC_BYTES: usize = 256;
@@ -49,6 +122,7 @@ struct BoundGamepad {
     ep_num: u8,
     mps: u16,
     next_pid: Dwc2Pid,
+    datatgl_streak: u8,
     decoder: UsbHidGamepad,
 }
 
@@ -61,15 +135,15 @@ enum GamepadPortState {
 }
 
 /// High-level USB-OTG HID Gamepad driver for Raspberry Pi Zero Rev 1.3 (`BCM2835` DWC2).
-pub struct Dwc2GamepadDriver<B, C> {
-    host: Dwc2Host<B, C>,
+pub struct Dwc2GamepadDriver<B, C, D> {
+    host: Dwc2Host<B, C, D>,
     state: GamepadPortState,
 }
 
-impl<B, C> Dwc2GamepadDriver<B, C> {
+impl<B, C, D> Dwc2GamepadDriver<B, C, D> {
     /// Code-free primary constructor wrapping a [`Dwc2Host`].
     #[must_use]
-    pub const fn new(host: Dwc2Host<B, C>) -> Self {
+    pub const fn new(host: Dwc2Host<B, C, D>) -> Self {
         Self {
             host,
             state: GamepadPortState::Uninitialized,
@@ -81,9 +155,20 @@ impl<B, C> Dwc2GamepadDriver<B, C> {
     pub const fn is_connected(&self) -> bool {
         matches!(self.state, GamepadPortState::Connected(_))
     }
+
+    /// Returns endpoint/speed metadata for the currently connected HID gamepad, if any.
+    #[must_use]
+    pub const fn link_info(&self) -> Option<GamepadLinkInfo> {
+        match self.state {
+            GamepadPortState::Connected(ref pad) => {
+                Some(GamepadLinkInfo::new(pad.ep_num, pad.mps, pad.speed))
+            }
+            GamepadPortState::Uninitialized | GamepadPortState::Idle => None,
+        }
+    }
 }
 
-impl<B: RpiMmioBus, C: Dwc2Clock> Dwc2GamepadDriver<B, C> {
+impl<B: RpiMmioBus, C: Dwc2Clock, D: Dwc2DmaBuffer> Dwc2GamepadDriver<B, C, D> {
     /// Initializes the DWC2 host controller, resets the OTG root port, enumerates an attached
     /// USB HID Gamepad (e.g. Hama Black Force / DragonRise `0079:0006` or standard USB HID
     /// controller), and prepares its Interrupt-IN endpoint for 60 Hz polling.
@@ -213,6 +298,7 @@ impl<B: RpiMmioBus, C: Dwc2Clock> Dwc2GamepadDriver<B, C> {
                 .max_packet_size()
                 .clamp(8, HID_GAMEPAD_MAX_REPORT_LEN as u16),
             next_pid: Dwc2Pid::Data0,
+            datatgl_streak: 0,
             decoder: UsbHidGamepad::with_layout(layout),
         });
         Ok(())
@@ -221,22 +307,49 @@ impl<B: RpiMmioBus, C: Dwc2Clock> Dwc2GamepadDriver<B, C> {
     /// Polls the enumerated USB HID Gamepad once; returns `Some(GamepadState)` whenever the
     /// controller reports a state change.
     pub fn poll_gamepad(&mut self) -> Result<Option<GamepadState>, Dwc2Fault> {
+        Ok(self
+            .poll_gamepad_sample()?
+            .and_then(GamepadPollSample::state))
+    }
+
+    /// Polls the enumerated USB HID Gamepad once and returns both the raw Interrupt-IN report
+    /// bytes (up to 8 bytes) and any decoded [`GamepadState`] transition.
+    ///
+    /// Handles USB 2.0 §8.6.2 `DATATGLERR` resynchronization deterministically: the first
+    /// mismatch keeps `next_pid` (standard case where the device flipped its toggle on ACK), and
+    /// a second consecutive mismatch toggles `next_pid` (fallback if the device did not flip).
+    pub fn poll_gamepad_sample(&mut self) -> Result<Option<GamepadPollSample>, Dwc2Fault> {
         let GamepadPortState::Connected(ref mut pad) = self.state else {
             return Ok(None);
         };
         let mut report = [0u8; HID_GAMEPAD_MAX_REPORT_LEN];
         let req_len = usize::from(pad.mps).min(report.len());
-        let Some(got) = self.host.interrupt_in(
+        let got = match self.host.interrupt_in(
             pad.dev_addr,
             pad.speed,
             pad.ep_num,
             pad.mps,
             &mut pad.next_pid,
             &mut report[..req_len],
-        )?
-        else {
-            return Ok(None);
+        ) {
+            Ok(Some(n)) => {
+                pad.datatgl_streak = 0;
+                n
+            }
+            Ok(None) => return Ok(None),
+            Err(Dwc2Fault::TransactionError(hcint)) if (hcint & bits::HCINT_DATATGLERR) != 0 => {
+                pad.datatgl_streak = pad.datatgl_streak.saturating_add(1);
+                if (pad.datatgl_streak & 1) == 0 {
+                    pad.next_pid = pad.next_pid.toggle();
+                }
+                return Err(Dwc2Fault::TransactionError(hcint));
+            }
+            Err(err) => return Err(err),
         };
-        Ok(pad.decoder.decode_state(0, &report[..got]))
+        let mut raw = [0u8; 8];
+        let copy_len = got.min(raw.len());
+        raw[..copy_len].copy_from_slice(&report[..copy_len]);
+        let state = pad.decoder.decode_state(0, &report[..got]);
+        Ok(Some(GamepadPollSample::new(raw, copy_len as u8, state)))
     }
 }

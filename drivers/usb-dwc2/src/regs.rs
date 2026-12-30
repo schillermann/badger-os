@@ -38,6 +38,7 @@ pub mod reg {
     pub const HCINT: usize = 0x08;
     pub const HCINTMSK: usize = 0x0C;
     pub const HCTSIZ: usize = 0x10;
+    pub const HCDMA: usize = 0x14;
 
     // --- Power & Clock Gating ---
     pub const PCGCCTL: usize = 0xE00;

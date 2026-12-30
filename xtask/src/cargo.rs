@@ -2554,9 +2554,51 @@ impl<'a, P> RpiZeroImageTask<'a, P> {
     }
 }
 
+/// Resolves a short uppercase git build label (e.g. `V0.1.0-84E107E` or `V0.1.0-84E107E+3F2A`
+/// when uncommitted changes exist) stamped into the Raspberry Pi Zero Badger Arcade footer so
+/// every hardware build can be distinguished visually on TV.
+fn resolve_rpi_zero_build_version(workspace: &Path) -> String {
+    let rev = std::process::Command::new("git")
+        .current_dir(workspace)
+        .args(["rev-parse", "--short=7", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty());
+
+    let diff_bytes = std::process::Command::new("git")
+        .current_dir(workspace)
+        .args(["diff", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| o.stdout)
+        .unwrap_or_default();
+
+    let dirty_tag = if diff_bytes.is_empty() {
+        None
+    } else {
+        let mut hash = 0x811c_9dc5_u32;
+        for &b in &diff_bytes {
+            hash ^= u32::from(b);
+            hash = hash.wrapping_mul(0x0100_0193);
+        }
+        Some(format!("{:04X}", (hash ^ (hash >> 16)) & 0xFFFF))
+    };
+
+    match (rev, dirty_tag) {
+        (Some(sha), Some(tag)) => format!("V0.1.0-{sha}+{tag}"),
+        (Some(sha), None) => format!("V0.1.0-{sha}"),
+        (None, _) => String::from("V0.1.0-DEV"),
+    }
+}
+
 impl<P: ArtifactProfile> Task for RpiZeroImageTask<'_, P> {
     fn perform(&self) -> Result<(), String> {
         RustSrcSysroot::from_active_rustc(self.workspace)?.verify()?;
+        let build_version = resolve_rpi_zero_build_version(self.workspace);
 
         let mut args: Vec<OsString> = vec![
             OsString::from("build"),
@@ -2576,6 +2618,7 @@ impl<P: ArtifactProfile> Task for RpiZeroImageTask<'_, P> {
         let status = std::process::Command::new("cargo")
             .current_dir(self.workspace)
             .env("RUSTC_BOOTSTRAP", "1")
+            .env("BADGER_ARCADE_BUILD", &build_version)
             .env(
                 "RUSTFLAGS",
                 "-C link-arg=-Ttargets/raspi-zero-armv6.ld -C link-arg=--nmagic",
