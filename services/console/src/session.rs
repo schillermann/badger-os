@@ -2,8 +2,10 @@
 //! gamepad & keyboard navigation, and active game hosting (`badger-maze`, `bomber-badger`).
 
 use badger_abi::{AudioSource, AudioVolume, LanguageTag};
-use badger_compositor::{AppInput, GamepadState, MediaSurfaceSource, TickEffect, MAX_GAMEPADS};
-use badger_maze::{BadgerMazeSession, GamePhase as BadgerMazePhase, HighScoreTable};
+use badger_compositor::{
+    AppInput, ArcadeGame, GamepadState, MediaSurfaceSource, TickEffect, MAX_GAMEPADS,
+};
+use badger_maze::{BadgerMazeSession, HighScoreTable};
 use bomber_badger::BomberBadgerSession;
 
 use crate::catalog::{GameId, GameMetadata, GamePreviewReel, SCREENSHOT_COUNT};
@@ -147,12 +149,34 @@ enum ActiveGame {
 }
 
 impl ActiveGame {
-    fn surface(&self, language: LanguageTag) -> Option<(&dyn MediaSurfaceSource, GameMetadata)> {
+    const fn game_id(&self) -> Option<GameId> {
         match self {
             Self::None => None,
-            Self::BadgerMaze(session) => Some((session, GameId::BadgerMaze.metadata(language))),
-            Self::BomberBadger(session) => Some((session, GameId::BomberBadger.metadata(language))),
+            Self::BadgerMaze(_) => Some(GameId::BadgerMaze),
+            Self::BomberBadger(_) => Some(GameId::BomberBadger),
         }
+    }
+
+    fn as_game(&self) -> Option<&dyn ArcadeGame> {
+        match self {
+            Self::None => None,
+            Self::BadgerMaze(session) => Some(session),
+            Self::BomberBadger(session) => Some(session),
+        }
+    }
+
+    fn as_game_mut(&mut self) -> Option<&mut dyn ArcadeGame> {
+        match self {
+            Self::None => None,
+            Self::BadgerMaze(session) => Some(session),
+            Self::BomberBadger(session) => Some(session),
+        }
+    }
+
+    fn surface(&self, language: LanguageTag) -> Option<(&dyn MediaSurfaceSource, GameMetadata)> {
+        let id = self.game_id()?;
+        let game = self.as_game()?;
+        Some((game, id.metadata(language)))
     }
 }
 
@@ -496,13 +520,13 @@ impl ConsoleSession {
         self.connected_gamepads.count_ones()
     }
 
-    /// Updates the connected USB gamepad bitmask (also propagated live to Bomber Badger).
+    /// Updates the connected USB gamepad bitmask (propagated live to any running [`ArcadeGame`]).
     pub fn set_connected_gamepads(&mut self, mask: u8) {
         let masked = mask & 0x0F;
         if self.connected_gamepads != masked {
             self.connected_gamepads = masked;
-            if let ActiveGame::BomberBadger(ref mut session) = self.active_game {
-                session.set_connected_gamepads(masked);
+            if let Some(game) = self.active_game.as_game_mut() {
+                game.set_connected_gamepads(masked);
             }
             self.dirty = RenderDirty::Full;
         }
@@ -654,6 +678,9 @@ impl ConsoleSession {
 
     /// Opens the centered `Select` menu modal (freezes gameplay ticks while open).
     pub fn open_menu(&mut self) -> bool {
+        if let Some(game) = self.active_game.as_game_mut() {
+            game.suspend_clock();
+        }
         self.modal = ConsoleModal::Menu { selected: 0 };
         self.exit_hold.reset();
         self.dirty = self.dirty.merge(RenderDirty::Modal);
@@ -673,6 +700,11 @@ impl ConsoleSession {
 
     /// Toggles the centered Controller Guide modal (freezes gameplay ticks while open).
     pub fn toggle_help(&mut self) -> bool {
+        if matches!(self.modal, ConsoleModal::None) {
+            if let Some(game) = self.active_game.as_game_mut() {
+                game.suspend_clock();
+            }
+        }
         self.modal = match self.modal {
             ConsoleModal::Controls { .. } => ConsoleModal::None,
             ConsoleModal::None => ConsoleModal::Controls {
@@ -814,15 +846,10 @@ impl ConsoleSession {
             self.return_to_launcher();
             return true;
         }
-        let changed = match self.active_game {
-            ActiveGame::None => false,
-            ActiveGame::BadgerMaze(ref mut session) => {
-                session.tick_effect(now_ms) != TickEffect::Idle
-            }
-            ActiveGame::BomberBadger(ref mut session) => {
-                session.tick_effect(now_ms) != TickEffect::Idle
-            }
-        };
+        let changed = self
+            .active_game
+            .as_game_mut()
+            .is_some_and(|game| game.tick_effect(now_ms) != TickEffect::Idle);
         if changed {
             self.dirty = RenderDirty::Full;
         }
@@ -1119,29 +1146,25 @@ impl ConsoleSession {
             ConsoleInput::Up => self.deliver_to_active_game(AppInput::ArrowUp),
             ConsoleInput::Down => self.deliver_to_active_game(AppInput::ArrowDown),
             ConsoleInput::Confirm => {
-                let app_in = match self.active_game {
-                    ActiveGame::BadgerMaze(ref session)
-                        if matches!(
-                            session.phase(),
-                            BadgerMazePhase::NameEntry | BadgerMazePhase::GameOver
-                        ) =>
-                    {
-                        AppInput::Enter
-                    }
-                    _ => AppInput::Char(' '),
-                };
-                self.deliver_to_active_game(app_in)
+                let changed = self
+                    .active_game
+                    .as_game_mut()
+                    .is_some_and(ArcadeGame::handle_confirm);
+                self.finish_active_game_input(changed)
             }
             ConsoleInput::App(app_in) => self.deliver_to_active_game(app_in),
         }
     }
 
     fn deliver_to_active_game(&mut self, input: AppInput) -> bool {
-        let changed = match self.active_game {
-            ActiveGame::None => false,
-            ActiveGame::BadgerMaze(ref mut session) => session.handle_input(input),
-            ActiveGame::BomberBadger(ref mut session) => session.handle_input(input),
-        };
+        let changed = self
+            .active_game
+            .as_game_mut()
+            .is_some_and(|game| game.handle_input(input));
+        self.finish_active_game_input(changed)
+    }
+
+    fn finish_active_game_input(&mut self, changed: bool) -> bool {
         self.sync_badger_maze_scores();
         if changed {
             self.dirty = RenderDirty::Full;
@@ -1162,18 +1185,8 @@ impl AudioSource for ConsoleSession {
             && matches!(self.mode, ConsoleMode::Playing(_))
             && self.modal == ConsoleModal::None
         {
-            let mixed = match self.active_game {
-                ActiveGame::BadgerMaze(ref mut game) => {
-                    game.mix_stereo_i16(out);
-                    true
-                }
-                ActiveGame::BomberBadger(ref mut game) => {
-                    game.mix_stereo_i16(out);
-                    true
-                }
-                ActiveGame::None => false,
-            };
-            if mixed {
+            if let Some(game) = self.active_game.as_game_mut() {
+                game.mix_stereo_i16(out);
                 let vol = self.audio_volume;
                 if vol != AudioVolume::FULL {
                     for frame in out.iter_mut() {

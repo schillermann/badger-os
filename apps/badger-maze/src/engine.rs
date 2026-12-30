@@ -1,7 +1,7 @@
 //! Deterministic, tick-driven Badger Maze game state machine (`#![no_std]`, zero-heap).
 
 use badger_abi::{AudioSource, LanguageTag};
-use badger_compositor::{AppInput, TickEffect};
+use badger_compositor::{AppInput, ArcadeGame, TickEffect};
 
 use crate::ghost::{ChaseContext, Ghost, GhostMode, LcgRng, PowerState, WaveMode};
 use crate::highscore::{HighScoreEntry, HighScoreTable, NameEntryState};
@@ -1198,5 +1198,28 @@ impl AudioSource for BadgerMazeSession {
             return;
         }
         self.synth.mix_stereo_i16(out);
+    }
+}
+
+impl ArcadeGame for BadgerMazeSession {
+    fn tick_effect(&mut self, now_ms: u64) -> TickEffect {
+        Self::tick_effect(self, now_ms)
+    }
+
+    fn handle_input(&mut self, input: AppInput) -> bool {
+        Self::handle_input(self, input)
+    }
+
+    fn suspend_clock(&mut self) {
+        Self::suspend_clock(self);
+    }
+
+    fn handle_confirm(&mut self) -> bool {
+        let input = if matches!(self.world.phase, GamePhase::NameEntry | GamePhase::GameOver) {
+            AppInput::Enter
+        } else {
+            AppInput::Char(' ')
+        };
+        Self::handle_input(self, input)
     }
 }

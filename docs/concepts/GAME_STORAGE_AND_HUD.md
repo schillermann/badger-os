@@ -10,11 +10,11 @@ Games in Badger OS run in two device profiles:
 - **TV Console Mode (`badger-console`, e.g., Raspberry Pi Zero Rev 1.3):** Renders only the active game's `MediaSurface` full-screen while preserving aspect ratio.
 - **Desktop Mode (`services/desktop`, x86_64):** Embeds the exact same `MediaSurface` inside a declarative ADR-001 card (`UiTree`).
 
-### Design Rule
-All live gameplay status and end-of-run interactions live **directly inside the `MediaSurface`** as the single source of truth—the desktop `UiTree` does not duplicate live scores, high scores, or lives.
+### Design Rule (`R11`)
+Games separate **pure playfield pixels** (`MediaSurfaceSource::sample` / `sample_row`) from **declarative HUD & phase overlays** (`MediaSurfaceSource::game_hud() -> Option<GameHud>`). Both `badger-console` (TV) and `badger-compositor` (Desktop) render the exact same `GameHud` natively in display resolution using `GameHudLayout` + `GameHudPainter` (`SystemFont`), keeping score digits, labels, name entry, and Hall-of-Fame tables razor-sharp at every resolution without baking bitmap text into low-res game surfaces.
 
 Using **Badger Maze** (`apps/badger-maze`) as the reference implementation:
-- **Geometry:** `304 × 360` px = `24 px` top arcade HUD (`HUD_HEIGHT`) + `336 px` 19×21 maze (`MAZE_HEIGHT`). This gives an exact 1:1 pixel match at `360p` and exact 2:1 integer scaling at `720p`.
+- **Geometry:** Pure `304 × 336` px 19×21 playfield (`SURFACE_WIDTH × SURFACE_HEIGHT`) paired with a flush native top HUD strip (`24 px` at `1×`, `48 px` at `2×`, `72 px` at `3×`), giving an exact `304 × 360` 1:1 fit on `360p`, `608 × 720` 2:1 fit on `720p`, and `912 × 1080` 3:1 fit on `1080p` TVs as well as native HiDPI typography on Desktop.
 - **Top HUD (bilingual `EN`/`DE`):** `SCORE`/`PUNKTE`, `HIGH SCORE` (including the top holder's name), `LVL`, and `LIVES`/`LEBEN` (mini life icons).
 - **Game-Over Name Entry (`GamePhase::NameEntry`):** When a player achieves a qualifying Top-5 score (`> 0`), a centered arcade name picker opens (up to 6 uppercase ASCII characters: `A-Z`, `0-9`, `-`).
   - **Gamepad:** `D-Pad Up/Down` cycles characters, `D-Pad Left/Right` moves the cursor, `B4` deletes, `Start`/`B1–B3` confirms.

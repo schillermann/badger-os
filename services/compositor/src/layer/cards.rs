@@ -9,6 +9,7 @@ use super::RenderLayer;
 use crate::font::{
     FilledDisc, Font, ProgressDots, RoundedBox, RoundedOutline, SystemFont, TextRun,
 };
+use crate::hud::{GameHudLayout, GameHudPainter, HUD_BG};
 use crate::scene::{
     CardTags, DesktopLayoutMetrics, DesktopScene, HeaderItem, HeaderLayout, NavFocus,
 };
@@ -1332,8 +1333,9 @@ impl Drawable for UiTreeCanvas<'_> {
     }
 }
 
-/// Immutable [`Drawable`] blitting a granted [`MediaSurfaceSource`] into `rect` with 1:1 fast
-/// path and crisp scanline-cached nearest-neighbor scaling when `UiScale` enlarges the slot.
+/// Immutable [`Drawable`] blitting a granted [`MediaSurfaceSource`] into `rect` with 1:1 /
+/// integer-multiple fast paths and sharp pixel-box (area-weighted) filtering for fractional
+/// desktop scales so 1px HUD strokes stay even and crisp without blurry bilinear softening.
 #[derive(Clone, Copy)]
 struct MediaSurfaceBlit<'a> {
     rect: Rect,
@@ -1359,6 +1361,56 @@ impl<'a> MediaSurfaceBlit<'a> {
             src_h,
         }
     }
+
+    fn load_row(&self, sy: u32, sw: u32, out: &mut [u32]) {
+        const SPAN: usize = 512;
+        let mut colors = [Color::TRANSPARENT; SPAN];
+        let mut x = 0usize;
+        let total = sw as usize;
+        while x < total {
+            let len = (total - x).min(SPAN);
+            self.source
+                .sample_row(self.surface_id, x as u32, sy, &mut colors[..len]);
+            for i in 0..len {
+                out[x + i] = colors[i].raw();
+            }
+            x += len;
+        }
+    }
+}
+
+/// Exact pixel-box coverage tuple `(s0, s1, weight_256)` for destination coordinate `d` in
+/// `0..dst` mapping onto source span `0..src`: returns `weight_256 == 0` whenever destination
+/// pixel `d` lies completely inside texel `s0` (zero blur), and blends proportionally only on
+/// boundary pixels straddling `s0` and `s1`.
+#[inline]
+const fn pixel_box_axis(d: u32, src: u32, dst: u32) -> (usize, usize, u32) {
+    let start = d * src;
+    let end = start + src;
+    let s0 = start / dst;
+    let boundary = (s0 + 1) * dst;
+    if end <= boundary || s0 + 1 >= src {
+        return (s0 as usize, s0 as usize, 0);
+    }
+    let s1 = s0 + 1;
+    let over = end - boundary;
+    let w = (over * 256) / src;
+    let clamped = if w > 255 { 255 } else { w };
+    (s0 as usize, s1 as usize, clamped)
+}
+
+/// Linearly blends two packed `0xAARRGGBB` pixels with weight `w` in `0..=255` (`0 => a`).
+#[inline]
+const fn lerp_argb(a: u32, b: u32, w: u32) -> u32 {
+    if w == 0 || a == b {
+        return a;
+    }
+    let inv = 256 - w;
+    let aa = (((a >> 24) & 0xFF) * inv + ((b >> 24) & 0xFF) * w) >> 8;
+    let rr = (((a >> 16) & 0xFF) * inv + ((b >> 16) & 0xFF) * w) >> 8;
+    let gg = (((a >> 8) & 0xFF) * inv + ((b >> 8) & 0xFF) * w) >> 8;
+    let bb = ((a & 0xFF) * inv + (b & 0xFF) * w) >> 8;
+    (aa << 24) | (rr << 16) | (gg << 8) | bb
 }
 
 fn blit_media_chunk<F: Framebuffer>(
@@ -1380,10 +1432,23 @@ fn blit_media_chunk<F: Framebuffer>(
 
 impl Drawable for MediaSurfaceBlit<'_> {
     fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        if let Some(hud) = self.source.game_hud(self.surface_id) {
+            let layout =
+                GameHudLayout::compute(self.rect, u32::from(self.src_w), u32::from(self.src_h));
+            fb.fill_rect(self.rect, HUD_BG);
+            self.blit_pixels(fb, layout.play_rect());
+            GameHudPainter::new(layout).paint(fb, &hud);
+            return;
+        }
+        self.blit_pixels(fb, self.rect);
+    }
+}
+
+impl MediaSurfaceBlit<'_> {
+    fn blit_pixels<F: Framebuffer>(&self, fb: &mut F, r: Rect) {
         const CHUNK: usize = 256;
         const MAX_CACHED_SRC_W: usize = 512;
 
-        let r = self.rect;
         let dst_w = r.width();
         let dst_h = r.height();
         if dst_w == 0 || dst_h == 0 || self.src_w == 0 || self.src_h == 0 {
@@ -1394,17 +1459,18 @@ impl Drawable for MediaSurfaceBlit<'_> {
         let mut region = ClippedFramebuffer::new(fb, r);
         let mut chunk = [0u32; CHUNK];
 
+        // 1:1 fast path using `sample_row`.
         if dst_w == sw && dst_h == sh {
+            let mut color_chunk = [Color::TRANSPARENT; CHUNK];
             for py in r.y()..r.bottom() {
                 let sy = py - r.y();
                 let mut offset = 0u32;
                 while offset < dst_w {
                     let len = ((dst_w - offset) as usize).min(CHUNK);
-                    for (i, slot) in chunk[..len].iter_mut().enumerate() {
-                        *slot = self
-                            .source
-                            .sample(self.surface_id, offset + i as u32, sy)
-                            .raw();
+                    self.source
+                        .sample_row(self.surface_id, offset, sy, &mut color_chunk[..len]);
+                    for i in 0..len {
+                        chunk[i] = color_chunk[i].raw();
                     }
                     blit_media_chunk(&mut region, r.x() + offset, py, &chunk[..len]);
                     offset += len as u32;
@@ -1413,23 +1479,70 @@ impl Drawable for MediaSurfaceBlit<'_> {
             return;
         }
 
-        if (sw as usize) <= MAX_CACHED_SRC_W {
+        // Exact integer-multiple upscaling fast path (zero blur, razor-sharp pixel blocks).
+        if (sw as usize) <= MAX_CACHED_SRC_W && dst_w.is_multiple_of(sw) && dst_h.is_multiple_of(sh)
+        {
+            let kx = dst_w / sw;
+            let ky = dst_h / sh;
             let mut src_row = [0u32; MAX_CACHED_SRC_W];
             let mut last_sy = u32::MAX;
             for py in r.y()..r.bottom() {
-                let sy = ((py - r.y()) * sh) / dst_h;
+                let sy = (py - r.y()) / ky;
                 if sy != last_sy {
-                    for sx in 0..sw {
-                        src_row[sx as usize] = self.source.sample(self.surface_id, sx, sy).raw();
-                    }
+                    self.load_row(sy, sw, &mut src_row);
                     last_sy = sy;
                 }
                 let mut offset = 0u32;
                 while offset < dst_w {
                     let len = ((dst_w - offset) as usize).min(CHUNK);
                     for (i, slot) in chunk[..len].iter_mut().enumerate() {
-                        let sx = ((offset + i as u32) * sw) / dst_w;
+                        let sx = (offset + i as u32) / kx;
                         *slot = src_row[sx as usize];
+                    }
+                    blit_media_chunk(&mut region, r.x() + offset, py, &chunk[..len]);
+                    offset += len as u32;
+                }
+            }
+            return;
+        }
+
+        // Fractional scaling: sharp pixel-box (area-weighted) filter with 2-row scanline cache.
+        if (sw as usize) <= MAX_CACHED_SRC_W {
+            let mut row0 = [0u32; MAX_CACHED_SRC_W];
+            let mut row1 = [0u32; MAX_CACHED_SRC_W];
+            let mut cached_y0 = u32::MAX;
+            let mut cached_y1 = u32::MAX;
+            for py in r.y()..r.bottom() {
+                let (sy0, sy1, wy) = pixel_box_axis(py - r.y(), sh, dst_h);
+                let sy0_u = sy0 as u32;
+                let sy1_u = sy1 as u32;
+                if sy0_u != cached_y0 {
+                    if sy0_u == cached_y1 {
+                        row0[..sw as usize].copy_from_slice(&row1[..sw as usize]);
+                    } else {
+                        self.load_row(sy0_u, sw, &mut row0);
+                    }
+                    cached_y0 = sy0_u;
+                }
+                if wy != 0 && sy1_u != cached_y1 {
+                    self.load_row(sy1_u, sw, &mut row1);
+                    cached_y1 = sy1_u;
+                }
+                let mut offset = 0u32;
+                while offset < dst_w {
+                    let len = ((dst_w - offset) as usize).min(CHUNK);
+                    if wy == 0 {
+                        for (i, slot) in chunk[..len].iter_mut().enumerate() {
+                            let (sx0, sx1, wx) = pixel_box_axis(offset + i as u32, sw, dst_w);
+                            *slot = lerp_argb(row0[sx0], row0[sx1], wx);
+                        }
+                    } else {
+                        for (i, slot) in chunk[..len].iter_mut().enumerate() {
+                            let (sx0, sx1, wx) = pixel_box_axis(offset + i as u32, sw, dst_w);
+                            let top = lerp_argb(row0[sx0], row0[sx1], wx);
+                            let bot = lerp_argb(row1[sx0], row1[sx1], wx);
+                            *slot = lerp_argb(top, bot, wy);
+                        }
                     }
                     blit_media_chunk(&mut region, r.x() + offset, py, &chunk[..len]);
                     offset += len as u32;
@@ -1799,5 +1912,20 @@ mod tests {
         assert_ne!(fb_idle.pixels(), fb_focus.pixels());
         let tag_rect = layout.rect_of(HeaderItem::Tag(0)).unwrap();
         assert_eq!(fb_focus.get_pixel(tag_rect.x(), tag_rect.y()), theme.accent);
+    }
+
+    #[test]
+    fn pixel_box_axis_keeps_texel_interiors_unblurred_and_blends_only_straddling_edges() {
+        // 1.5x upscale (2 source texels -> 3 destination pixels):
+        // px 0 covers [0, 2/3] -> 100% inside texel 0 (weight 0).
+        assert_eq!(pixel_box_axis(0, 2, 3), (0, 0, 0));
+        // px 1 covers [2/3, 4/3] -> 50% texel 0 + 50% texel 1 (weight 128).
+        assert_eq!(pixel_box_axis(1, 2, 3), (0, 1, 128));
+        // px 2 covers [4/3, 2] -> 100% inside texel 1 (weight 0).
+        assert_eq!(pixel_box_axis(2, 2, 3), (1, 1, 0));
+
+        // 50% midpoint blend between black and white -> mid-gray.
+        assert_eq!(lerp_argb(0xFF00_0000, 0xFFFF_FFFF, 128), 0xFF7F_7F7F);
+        assert_eq!(lerp_argb(0xFF12_3456, 0xFFAB_CDEF, 0), 0xFF12_3456);
     }
 }

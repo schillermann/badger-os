@@ -2,7 +2,7 @@
 
 use badger_abi::{AudioSource, LanguageTag};
 use badger_compositor::{
-    AppInput, GamepadState, TickEffect, UiFault, UiTree, UiTreeSource, MAX_GAMEPADS,
+    AppInput, ArcadeGame, GamepadState, TickEffect, UiFault, UiTree, UiTreeSource, MAX_GAMEPADS,
 };
 
 use crate::ai::CpuBrain;
@@ -880,5 +880,23 @@ impl AudioSource for BomberBadgerSession {
             return;
         }
         self.synth.mix_stereo_i16(out);
+    }
+}
+
+impl ArcadeGame for BomberBadgerSession {
+    fn tick_effect(&mut self, now_ms: u64) -> TickEffect {
+        Self::tick_effect(self, now_ms)
+    }
+
+    fn handle_input(&mut self, input: AppInput) -> bool {
+        Self::handle_input(self, input)
+    }
+
+    fn suspend_clock(&mut self) {
+        Self::suspend_clock(self);
+    }
+
+    fn set_connected_gamepads(&mut self, mask: u8) {
+        Self::set_connected_gamepads(self, mask);
     }
 }

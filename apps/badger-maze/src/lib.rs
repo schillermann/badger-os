@@ -40,8 +40,8 @@ pub use highscore::{
 };
 pub use maze::{
     Direction, EatenPellet, GateAccess, GridPos, MazeLayout, PelletField, SubPos, Tile, FRUIT_TILE,
-    GHOST_EXIT, GHOST_GATE, GHOST_HOME, HUD_HEIGHT, MAZE_COLS, MAZE_HEIGHT, MAZE_ROWS,
-    PLAYER_SPAWN, SURFACE_HEIGHT, SURFACE_WIDTH, TILE_SIZE, TUNNEL_ROW,
+    GHOST_EXIT, GHOST_GATE, GHOST_HOME, MAZE_COLS, MAZE_HEIGHT, MAZE_ROWS, PLAYER_SPAWN,
+    SURFACE_HEIGHT, SURFACE_WIDTH, TILE_SIZE, TUNNEL_ROW,
 };
 pub use render::BADGER_MAZE_SURFACE_ID;
 pub use sound::{AmbienceMode, BadgerMazeSynth, SoundEffect, SoundToggle};
@@ -255,25 +255,24 @@ mod tests {
     #[test]
     fn procedural_media_surface_renders_badger_maze_walls_and_ghosts() {
         let game = BadgerMazeSession::new();
-        let hud_h = u32::from(HUD_HEIGHT);
         let pac = game.sample(
             BADGER_MAZE_SURFACE_ID,
             game.player_pos().x() as u32,
-            hud_h + game.player_pos().y() as u32,
+            game.player_pos().y() as u32,
         );
         assert_eq!(pac, Color::rgb(255, 218, 10));
 
-        let wall = game.sample(BADGER_MAZE_SURFACE_ID, 0, hud_h);
+        let wall = game.sample(BADGER_MAZE_SURFACE_ID, 0, 0);
         assert_eq!(wall, Color::rgb(42, 104, 255));
 
-        let dot = game.sample(BADGER_MAZE_SURFACE_ID, 16 + 7, hud_h + 16 + 7);
+        let dot = game.sample(BADGER_MAZE_SURFACE_ID, 16 + 7, 16 + 7);
         assert_eq!(dot, Color::rgb(255, 224, 178));
 
         let blinky = game.ghosts()[0].pos();
         let red = game.sample(
             BADGER_MAZE_SURFACE_ID,
             blinky.x() as u32,
-            hud_h + (blinky.y() - 5) as u32,
+            (blinky.y() - 5) as u32,
         );
         assert_eq!(red, GhostKind::Blinky.color());
     }
@@ -524,30 +523,10 @@ mod tests {
     }
 
     #[test]
-    fn paused_and_game_over_render_centered_over_maze_and_not_below_game() {
-        let hud_h = u32::from(HUD_HEIGHT);
-        let accent_bounds =
-            |game: &BadgerMazeSession, target: Color| -> (u32, u32, u32, u32, u32) {
-                let mut min_x = u32::MAX;
-                let mut max_x = 0u32;
-                let mut min_y = u32::MAX;
-                let mut max_y = 0u32;
-                let mut count = 0u32;
-                for y in hud_h..u32::from(SURFACE_HEIGHT) {
-                    for x in 0..u32::from(SURFACE_WIDTH) {
-                        if game.sample(BADGER_MAZE_SURFACE_ID, x, y) == target {
-                            min_x = min_x.min(x);
-                            max_x = max_x.max(x);
-                            min_y = min_y.min(y);
-                            max_y = max_y.max(y);
-                            count += 1;
-                        }
-                    }
-                }
-                (min_x, max_x, min_y, max_y, count)
-            };
+    fn paused_and_game_over_publish_declarative_native_overlays_and_not_below_game() {
+        use badger_compositor::HudOverlay;
 
-        // 1. Paused (EN & DE): centered yellow banner over dimmed maze, absent from UiTree.
+        // 1. Paused (EN & DE): declarative centered Banner overlay, absent from UiTree.
         let mut game = BadgerMazeSession::new();
         assert!(game.handle_input(AppInput::Char('p')));
         assert_eq!(game.phase(), GamePhase::Paused);
@@ -556,31 +535,28 @@ mod tests {
             assert!(!matches!(el.node(), UiNode::StatusBar(_)));
             assert!(!el.node().text_str().contains("PAUSED"));
         }
-        // Outer maze corner wall is dimmed while centered yellow overlay stays full brightness.
-        assert_eq!(
-            game.sample(BADGER_MAZE_SURFACE_ID, 0, hud_h),
-            Color::rgb(21, 52, 127)
-        );
-        let (en_min_x, en_max_x, en_min_y, en_max_y, en_count) =
-            accent_bounds(&game, Color::rgb(255, 218, 10));
-        assert!(en_count > 400);
-        let cx = u32::from(SURFACE_WIDTH) / 2;
-        let cy = hud_h + u32::from(MAZE_HEIGHT) / 2;
-        assert!((en_min_x + en_max_x).div_ceil(2).abs_diff(cx) <= 1);
-        assert!((en_min_y + en_max_y).div_ceil(2).abs_diff(cy) <= 1);
+        let en_hud = game.game_hud(BADGER_MAZE_SURFACE_ID).expect("paused hud");
+        match en_hud.overlay() {
+            Some(HudOverlay::Banner { title, accent }) => {
+                assert_eq!(title.as_str(), "PAUSED");
+                assert_eq!(*accent, Color::rgb(255, 218, 10));
+            }
+            other => panic!("expected Paused Banner overlay, got {other:?}"),
+        }
 
-        // Switching to German widens the centered overlay symmetrically for "PAUSIERT".
+        // Switching to German localizes the declarative overlay title to "PAUSIERT".
         game.set_language(LanguageTag::DE);
         let de_tree = game.ui_tree().expect("paused de tree");
         for el in de_tree.elements() {
             assert!(!el.node().text_str().contains("PAUSIERT"));
         }
-        let (de_min_x, de_max_x, de_min_y, de_max_y, de_count) =
-            accent_bounds(&game, Color::rgb(255, 218, 10));
-        assert!(de_count > en_count);
-        assert!(de_max_x - de_min_x > en_max_x - en_min_x);
-        assert!((de_min_x + de_max_x).div_ceil(2).abs_diff(cx) <= 1);
-        assert!((de_min_y + de_max_y).div_ceil(2).abs_diff(cy) <= 1);
+        let de_hud = game
+            .game_hud(BADGER_MAZE_SURFACE_ID)
+            .expect("paused de hud");
+        match de_hud.overlay() {
+            Some(HudOverlay::Banner { title, .. }) => assert_eq!(title.as_str(), "PAUSIERT"),
+            other => panic!("expected German Paused Banner overlay, got {other:?}"),
+        }
 
         // 2. Game Over: unpause and drive simulation until ghosts exhaust all 3 lives.
         assert!(game.handle_input(AppInput::Char('p')));
@@ -600,23 +576,25 @@ mod tests {
             assert!(!matches!(el.node(), UiNode::StatusBar(_)));
             assert!(!el.node().text_str().contains("GAME OVER"));
         }
-        assert_eq!(
-            game.sample(BADGER_MAZE_SURFACE_ID, 0, hud_h),
-            Color::rgb(21, 52, 127)
-        );
-        let (go_min_x, go_max_x, go_min_y, go_max_y, go_count) =
-            accent_bounds(&game, Color::rgb(255, 68, 68));
-        assert!(go_count > 500);
-        assert!((go_min_x + go_max_x).div_ceil(2).abs_diff(cx) <= 1);
-        assert!((go_min_y + go_max_y).div_ceil(2).abs_diff(cy) <= 1);
+        let over_hud = game.game_hud(BADGER_MAZE_SURFACE_ID).expect("over hud");
+        match over_hud.overlay() {
+            Some(HudOverlay::Banner { title, accent }) => {
+                assert_eq!(title.as_str(), "GAME OVER");
+                assert_eq!(*accent, Color::rgb(255, 68, 68));
+            }
+            Some(HudOverlay::Leaderboard(board)) => {
+                assert_eq!(board.title(), "GAME OVER");
+                assert_eq!(board.accent(), Color::rgb(255, 68, 68));
+            }
+            other => panic!("expected Game Over overlay, got {other:?}"),
+        }
 
-        // Restart clears the centered Game Over overlay and restores full-brightness walls.
+        // Restart clears the declarative overlay.
         assert!(game.handle_input(AppInput::Enter));
-        assert_eq!(
-            game.sample(BADGER_MAZE_SURFACE_ID, 0, hud_h),
-            Color::rgb(42, 104, 255)
-        );
-        assert_eq!(accent_bounds(&game, Color::rgb(255, 68, 68)).4, 0);
+        let restarted = game
+            .game_hud(BADGER_MAZE_SURFACE_ID)
+            .expect("restarted hud");
+        assert!(restarted.overlay().is_none());
     }
 
     #[test]
@@ -677,7 +655,7 @@ mod tests {
     }
 
     #[test]
-    fn top_arcade_hud_renders_score_high_score_level_and_lives_above_maze() {
+    fn top_arcade_hud_publishes_score_high_score_level_and_lives_declaratively() {
         let mut table = HighScoreTable::empty();
         table.insert(HighScoreEntry::new(
             PlayerName::from_str_lossy("MAX"),
@@ -687,32 +665,24 @@ mod tests {
         let mut game = BadgerMazeSession::with_language_and_high_scores(LanguageTag::DE, table);
         assert_eq!(game.high_score(), 1_250);
 
-        // HUD divider line separates top arcade HUD from the maze at y = HUD_HEIGHT - 1.
-        assert_eq!(
-            game.sample(BADGER_MAZE_SURFACE_ID, 10, u32::from(HUD_HEIGHT) - 1),
-            Color::rgb(34, 72, 168)
-        );
+        let before = game.game_hud(BADGER_MAZE_SURFACE_ID).expect("initial hud");
+        assert_eq!(before.metric(0).unwrap().label(), "PUNKTE");
+        assert_eq!(before.metric(0).unwrap().value(), "000000");
+        assert_eq!(before.metric(1).unwrap().value(), "001250");
+        assert_eq!(before.metric(1).unwrap().suffix(), "MAX");
+        assert_eq!(before.metric(2).unwrap().value(), "01");
+        assert_eq!(before.lives().unwrap().count(), 3);
 
-        let hud_checksum = |g: &BadgerMazeSession| -> u64 {
-            let mut acc = 0xcbf2_9ce4_8422_2325u64;
-            for y in 0..u32::from(HUD_HEIGHT) {
-                for x in 0..u32::from(SURFACE_WIDTH) {
-                    acc ^= u64::from(g.sample(BADGER_MAZE_SURFACE_ID, x, y).raw());
-                    acc = acc.wrapping_mul(0x0000_0100_0000_01b3);
-                }
-            }
-            acc
-        };
-        let before = hud_checksum(&game);
         game.handle_input(AppInput::ArrowLeft);
         for _ in 0..8 {
             game.step_tick();
         }
         assert_eq!(game.score(), 10);
+        let after = game.game_hud(BADGER_MAZE_SURFACE_ID).expect("updated hud");
+        assert_eq!(after.metric(0).unwrap().value(), "000010");
         assert_ne!(
-            before,
-            hud_checksum(&game),
-            "eating a dot must visibly update the top HUD score"
+            before, after,
+            "eating a dot must update the declarative top HUD score"
         );
     }
 

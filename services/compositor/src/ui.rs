@@ -1436,6 +1436,12 @@ pub trait MediaSurfaceSource {
             *slot = self.sample(surface_id, x_start.saturating_add(i as u32), y);
         }
     }
+
+    /// Optional declarative [`crate::hud::GameHud`] rendered natively in display resolution above
+    /// and over this surface by both the Desktop compositor and the TV Console (`R11`).
+    fn game_hud(&self, _surface_id: u32) -> Option<crate::hud::GameHud> {
+        None
+    }
 }
 
 /// Deterministic checkerboard [`MediaSurfaceSource`] fake.

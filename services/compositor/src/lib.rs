@@ -27,6 +27,8 @@
 
 pub mod app;
 mod font;
+pub mod game;
+pub mod hud;
 pub mod keyboard;
 pub mod layer;
 pub mod scene;
@@ -46,6 +48,12 @@ pub use font::{
     BitmapFont, BitmapGlyph, DiagonalGradient, FakeFont, FallbackGlyph, FilledDisc, Font, GlyphMap,
     Latin1GlyphMap, LatinExtrasGlyphs, LowercaseAsciiGlyphs, ProgressDots, PunctuationGlyphs,
     RoundedBox, RoundedOutline, ScaledFont, SmoothFont, SystemFont, TextRun, UppercaseAsciiGlyphs,
+};
+pub use game::{ArcadeGame, FakeArcadeGame};
+pub use hud::{
+    GameHud, GameHudLayout, GameHudPainter, HudLeaderboard, HudLeaderboardRow, HudLives, HudMetric,
+    HudNameEntry, HudOverlay, HudText, LifeIcon, HUD_BG, HUD_BORDER, HUD_LABEL, HUD_VALUE,
+    MAX_HUD_LEADERBOARD_ROWS, MAX_HUD_METRICS, MAX_HUD_NAME_SLOTS, MAX_HUD_TEXT,
 };
 pub use keyboard::{
     KeyboardDock, KeyboardToggleButton, KeyboardVisibility, TouchId, TouchSwipe, VirtualKeyInput,

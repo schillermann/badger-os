@@ -3,12 +3,12 @@
 
 use core::cell::RefCell;
 
-use badger_abi::{AudioSource, LanguageTag};
+use badger_abi::LanguageTag;
 use badger_calc::{BudgetedEvaluator, CalcSession, ParsedEvaluator};
 use badger_compositor::{
-    AppCommandSpec, AppHost, AppInput, AutoSaveHost, CardTags, ErrorNoticeKind, KeyHint,
-    MediaSurfaceSource, SharedClock, ShortcutSheet, SurfaceGrant, TickEffect, UiFault, UiLimits,
-    UiTree, UiTreeSource, VerifiedAppHost, VerticalDirection,
+    AppCommandSpec, AppHost, AppInput, ArcadeGame, AutoSaveHost, CardTags, ErrorNoticeKind,
+    KeyHint, MediaSurfaceSource, SharedClock, ShortcutSheet, SurfaceGrant, TickEffect, UiFault,
+    UiLimits, UiTree, UiTreeSource, VerifiedAppHost, VerticalDirection,
 };
 use badger_intent::{
     text_matches_needle, CommandText, ContentBodySearch, ContentTarget, StandardVerb,
@@ -205,14 +205,7 @@ enum LocalApp {
 }
 
 impl LocalApp {
-    const fn surface_grant(&self) -> SurfaceGrant {
-        match self {
-            Self::BadgerMaze(_) | Self::BomberBadger(_) => SurfaceGrant::Media,
-            Self::Settings | Self::Calculator(_) | Self::Text(_) => SurfaceGrant::DeclarativeOnly,
-        }
-    }
-
-    fn media_surface(&self) -> Option<&dyn MediaSurfaceSource> {
+    fn as_game(&self) -> Option<&dyn ArcadeGame> {
         match self {
             Self::BadgerMaze(game) => Some(game),
             Self::BomberBadger(game) => Some(game),
@@ -220,27 +213,42 @@ impl LocalApp {
         }
     }
 
-    fn tick_at(&mut self, now_ms: u64) -> TickEffect {
+    fn as_game_mut(&mut self) -> Option<&mut dyn ArcadeGame> {
         match self {
-            Self::BadgerMaze(game) => game.tick_effect(now_ms),
-            Self::BomberBadger(game) => game.tick_effect(now_ms),
-            Self::Settings | Self::Calculator(_) | Self::Text(_) => TickEffect::Idle,
+            Self::BadgerMaze(game) => Some(game),
+            Self::BomberBadger(game) => Some(game),
+            Self::Settings | Self::Calculator(_) | Self::Text(_) => None,
         }
     }
 
+    fn surface_grant(&self) -> SurfaceGrant {
+        if self.as_game().is_some() {
+            SurfaceGrant::Media
+        } else {
+            SurfaceGrant::DeclarativeOnly
+        }
+    }
+
+    fn media_surface(&self) -> Option<&dyn MediaSurfaceSource> {
+        self.as_game().map(|game| game as &dyn MediaSurfaceSource)
+    }
+
+    fn tick_at(&mut self, now_ms: u64) -> TickEffect {
+        self.as_game_mut()
+            .map_or(TickEffect::Idle, |game| game.tick_effect(now_ms))
+    }
+
     fn suspend_clock(&mut self) {
-        match self {
-            Self::BadgerMaze(game) => game.suspend_clock(),
-            Self::BomberBadger(game) => game.suspend_clock(),
-            Self::Settings | Self::Calculator(_) | Self::Text(_) => {}
+        if let Some(game) = self.as_game_mut() {
+            game.suspend_clock();
         }
     }
 
     fn mix_audio(&mut self, out: &mut [[i16; 2]]) {
-        match self {
-            Self::BadgerMaze(game) => game.mix_stereo_i16(out),
-            Self::BomberBadger(game) => game.mix_stereo_i16(out),
-            Self::Settings | Self::Calculator(_) | Self::Text(_) => out.fill([0, 0]),
+        if let Some(game) = self.as_game_mut() {
+            game.mix_stereo_i16(out);
+        } else {
+            out.fill([0, 0]);
         }
     }
 }
@@ -338,7 +346,7 @@ impl<'a, const MAX_SLOTS: usize> LocalAppHost<'a, MAX_SLOTS> {
     fn set_connected_gamepads(&mut self, mask: u8) {
         self.connected_gamepads = mask & 0x0F;
         for slot in self.slots.iter_mut().flatten() {
-            if let LocalApp::BomberBadger(game) = &mut slot.app {
+            if let Some(game) = slot.app.as_game_mut() {
                 game.set_connected_gamepads(self.connected_gamepads);
             }
         }

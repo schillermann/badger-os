@@ -211,7 +211,8 @@ impl ConsoleLayout {
         Rect::new(x, y, dst_w, dst_h)
     }
 
-    /// Fullscreen centered gameplay viewport with a small TV overscan margin.
+    /// Fullscreen centered gameplay viewport with a small TV overscan margin (used for games
+    /// without a declarative [`badger_compositor::GameHud`]).
     #[must_use]
     pub const fn game_viewport(self, src_w: u32, src_h: u32) -> Rect {
         let margin = self.screen.height() / 36;

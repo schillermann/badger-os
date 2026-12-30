@@ -6,8 +6,8 @@ use core::fmt::{self, Write};
 
 use badger_abi::LanguageTag;
 use badger_compositor::{
-    Color, Drawable, Font, Framebuffer, MediaSurfaceSource, Rect, RoundedBox, RoundedOutline,
-    ScaledFont, SystemFont,
+    Color, Drawable, Font, Framebuffer, GameHudLayout, GameHudPainter, MediaSurfaceSource, Rect,
+    RoundedBox, RoundedOutline, ScaledFont, SystemFont,
 };
 
 use crate::catalog::{BuiltinCoverArt, GameId, COVER_HEIGHT, COVER_WIDTH, SCREENSHOT_COUNT};
@@ -454,8 +454,14 @@ impl ConsoleCompositor {
             fb.fill_rect(layout.screen(), BG_BLACK);
             return;
         };
-        let viewport = layout.game_viewport(meta.game_width(), meta.game_height());
         let screen = layout.screen();
+        let hud = surface.game_hud(meta.game_surface_id());
+        let hud_layout =
+            hud.map(|_| GameHudLayout::compute(screen, meta.game_width(), meta.game_height()));
+        let viewport = hud_layout
+            .map(GameHudLayout::frame_rect)
+            .unwrap_or_else(|| layout.game_viewport(meta.game_width(), meta.game_height()));
+        let play_rect = hud_layout.map(GameHudLayout::play_rect).unwrap_or(viewport);
         let mut fb_ref = fb;
 
         // Fill only the outer black letterbox/pillarbox margins around the game viewport
@@ -506,13 +512,17 @@ impl ConsoleCompositor {
 
         blit_media_surface(
             &mut fb_ref,
-            viewport,
+            play_rect,
             surface,
             meta.game_surface_id(),
             meta.game_width(),
             meta.game_height(),
             false,
         );
+
+        if let (Some(hud), Some(hl)) = (hud, hud_layout) {
+            GameHudPainter::new(hl).paint(&mut fb_ref, &hud);
+        }
 
         // Compact top-edge Menu shortcut badge (`SELECT: MENU`) placed in the top-right black margin.
         let scale = layout.text_scale();
