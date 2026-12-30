@@ -235,7 +235,7 @@ Badger OS includes a dedicated bare-metal 32-bit ARMv6 adapter (`adapter-rpi-zer
    `armv6-none-eabi` is a Tier-3 Rust target with no prebuilt `core` library, so `cargo xtask build-rpi-zero` builds `core` and `compiler_builtins` via `-Z build-std` and requires `rust-src`, `llvm-tools`, and `cargo-binutils`:
 
    ```bash
-   rustup component add rust-src llvm-tools-preview
+   rustup component add rust-src llvm-tools
    cargo install cargo-binutils
    ```
 
@@ -249,17 +249,50 @@ Badger OS includes a dedicated bare-metal 32-bit ARMv6 adapter (`adapter-rpi-zer
 
    This writes `target/badger-rpi-zero/kernel.img` and `target/badger-rpi-zero/config.txt` (720p60 HDMI TV defaults). By default the adapter renders `640×360` double-buffered and lets the VideoCore HVS scale 2× in hardware to 720p for smooth ARMv6 frame rates (optional Cargo features on `adapter-rpi-zero`: `fb-540p`, `fb-720p`).
 
-3. **Prepare the microSD card (FAT32):**
+3. **Prepare the microSD card on Linux (MBR + FAT32):**
 
-   Copy the following files to the root of a FAT32-formatted microSD card:
-   * Official Raspberry Pi 1/Zero firmware: `bootcode.bin`, `start.elf`, `fixup.dat`
-   * `target/badger-rpi-zero/kernel.img`
-   * `target/badger-rpi-zero/config.txt`
+   Insert the microSD card and verify its device, partition table, filesystem, and mount point:
+
+   ```bash
+   lsblk -o NAME,SIZE,PTTYPE,FSTYPE,MOUNTPOINT,RM,TRAN
+   ```
+
+   The Raspberry Pi Zero Boot-ROM requires an **MBR (`dos`)** partition table with a **FAT32 (`vfat`)** primary partition (**not** GPT or exFAT).
+
+   *(Only if the card is not already `dos` + `vfat` — warning: erases `/dev/sdX`, replace with your actual SD card device:)*
+
+   ```bash
+   sudo umount /dev/sdX* 2>/dev/null || true
+   sudo parted -s /dev/sdX mklabel msdos mkpart primary fat32 1MiB 100%
+   sudo mkfs.vfat -F 32 -n BADGER /dev/sdX1
+   udisksctl mount -b /dev/sdX1
+   ```
+
+   Copy `kernel.img` and `config.txt`, download the three official BCM2835 VideoCore firmware files (`bootcode.bin`, `start.elf`, `fixup.dat` — do **not** use Pi 4 `start4.elf`/`fixup4.dat`), verify all 5 files, and safely unmount:
+
+   ```bash
+   MNT="/run/media/$USER/<YOUR-SD-MOUNT>"
+
+   cp target/badger-rpi-zero/kernel.img target/badger-rpi-zero/config.txt "$MNT/"
+
+   BASE="https://github.com/raspberrypi/firmware/raw/master/boot"
+   for f in bootcode.bin start.elf fixup.dat; do
+     curl -fL --retry 3 "$BASE/$f" -o "$MNT/$f"
+   done
+
+   ls -lh "$MNT"   # must contain: bootcode.bin, start.elf, fixup.dat, config.txt, kernel.img
+   sync
+   udisksctl unmount -b /dev/sdX1
+   ```
+
+   *(Alternatively, copy `bootcode.bin`, `start.elf`, and `fixup.dat` from the boot partition of an existing Raspberry Pi OS SD card.)*
 
 4. **Boot on TV with a USB-OTG gamepad:**
 
-   * Connect Mini-HDMI to the TV and plug a standard USB HID gamepad into the Micro-USB OTG data port (hot-plugging is detected automatically).
-   * **Controls:** `D-Pad` switches game tiles, `A` launches the selected game, `Start + Select` returns to the Badger Arcade launcher.
+   * Insert the microSD card and connect **Mini-HDMI** to the TV.
+   * Plug a standard USB HID gamepad (via a Micro-USB OTG adapter) into the **middle `USB` data port** — **not** the outer `PWR` port *(hot-plugging is also detected automatically)*.
+   * Connect 5 V power to the **outer `PWR` port**.
+   * **Controls:** `D-Pad` switches game tiles (*Badger Maze*, *Bomber Badger*) and moves in-game, `A` launches / confirms, `Start + Select` returns to the Badger Arcade launcher.
 
 5. **Optional: Emulate locally in QEMU (`raspi0`):**
 
