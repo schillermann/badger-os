@@ -13,12 +13,13 @@ use badger_compositor::{
 use badger_intent::{
     text_matches_needle, CommandText, ContentBodySearch, ContentTarget, StandardVerb,
 };
-use badger_maze::BadgerMazeSession;
+use badger_maze::{BadgerMazeSession, HighScoreTable, HIGH_SCORE_WIRE_BYTES};
 use badger_storage::{
     CatalogFault, ContentCatalog, ContentHash, ContentTag, ContentTagStore, ContentTitle,
     ContentTitleStore, ObjectId, ObjectStore, RetainedVersionStore, RootId, SharedObjectStore,
     StoreContentIndex, StoreVersionedObjects, VersionHistory, VersionKind,
 };
+use badger_store::StoreFault;
 use badger_text::{
     ClampedLens, Clipboard, DiagnosticList, DocumentKind, DocumentStoreFault, DualModeKeymap,
     EditorAction, EditorCommands, EditorSession, GuardedNoteArchive, Keymap, ModeHudUi,
@@ -45,6 +46,10 @@ use crate::settings::{
 pub const NOTE_CATALOG_ROOT: RootId = RootId::new(0x0002_0001);
 /// Deterministic `badger-store` OS-wide version registry root ID persisted across reboots.
 pub const NOTE_VERSION_ROOT: RootId = RootId::new(0x0002_0002);
+/// Deterministic `badger-store` root ID for Badger Maze persistent save data (Hall of Fame).
+pub const BADGER_MAZE_DATA_ROOT: RootId = RootId::new(0x0003_0001);
+/// Deterministic `badger-store` root ID for Bomber Badger persistent save data.
+pub const BOMBER_BADGER_DATA_ROOT: RootId = RootId::new(0x0003_0002);
 
 type SharedStore<'a> = SharedObjectStore<'a, dyn ObjectStore + 'a>;
 type RawArchive<'a> = VersionedNoteArchive<
@@ -258,6 +263,7 @@ pub struct LocalAppHost<'a, const MAX_SLOTS: usize = MAX_WORKSPACE_TASKS> {
     settings: &'a SharedSettings,
     clipboard: Clipboard,
     connected_gamepads: u8,
+    store: Option<&'a RefCell<dyn ObjectStore + 'a>>,
     slots: &'a mut [Option<AppSlot>; MAX_SLOTS],
 }
 
@@ -265,21 +271,62 @@ impl<'a, const MAX_SLOTS: usize> LocalAppHost<'a, MAX_SLOTS> {
     const fn new(
         settings: &'a SharedSettings,
         clipboard: Clipboard,
+        store: Option<&'a RefCell<dyn ObjectStore + 'a>>,
         slots: &'a mut [Option<AppSlot>; MAX_SLOTS],
     ) -> Self {
         Self {
             settings,
             clipboard,
             connected_gamepads: 0,
+            store,
             slots,
         }
     }
 
-    const fn standard(
+    const fn with_store(
         settings: &'a SharedSettings,
+        store: &'a RefCell<dyn ObjectStore + 'a>,
         slots: &'a mut [Option<AppSlot>; MAX_SLOTS],
     ) -> Self {
-        Self::new(settings, Clipboard::empty(), slots)
+        Self::new(settings, Clipboard::empty(), Some(store), slots)
+    }
+
+    fn load_badger_maze_scores(&self) -> HighScoreTable {
+        let Some(store_cell) = self.store else {
+            return HighScoreTable::empty();
+        };
+        let mut store = store_cell.borrow_mut();
+        let Some(root) = store.resolve_root(BADGER_MAZE_DATA_ROOT) else {
+            return HighScoreTable::empty();
+        };
+        let mut buf = [0u8; HIGH_SCORE_WIRE_BYTES];
+        match store.read_object(root, &mut buf) {
+            Ok(len) => HighScoreTable::decode(&buf[..len]).unwrap_or_else(HighScoreTable::empty),
+            Err(_) => HighScoreTable::empty(),
+        }
+    }
+
+    fn save_badger_maze_scores(&self, table: HighScoreTable) {
+        let Some(store_cell) = self.store else {
+            return;
+        };
+        let wire = table.encode();
+        let mut store = store_cell.borrow_mut();
+        let stage_and_commit = |s: &mut dyn ObjectStore| -> Result<(), StoreFault> {
+            let hash = s.put_object(&wire)?;
+            s.set_root(BADGER_MAZE_DATA_ROOT, hash)?;
+            let _ = s.commit()?;
+            Ok(())
+        };
+        if matches!(
+            stage_and_commit(&mut *store),
+            Err(StoreFault::ReserveExhausted)
+        ) {
+            store.discard_batch();
+            if store.collect_garbage().is_ok() {
+                let _ = stage_and_commit(&mut *store);
+            }
+        }
     }
 
     fn reset(&mut self) {
@@ -373,9 +420,13 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<'_, MAX_SLOTS> {
                 session.set_language(self.settings.get().language());
                 LocalApp::Text(session)
             }
-            TaskKind::BadgerMaze => LocalApp::BadgerMaze(BadgerMazeSession::with_language(
-                self.settings.get().language(),
-            )),
+            TaskKind::BadgerMaze => {
+                let scores = self.load_badger_maze_scores();
+                LocalApp::BadgerMaze(BadgerMazeSession::with_language_and_high_scores(
+                    self.settings.get().language(),
+                    scores,
+                ))
+            }
             TaskKind::BomberBadger => {
                 LocalApp::BomberBadger(BomberBadgerSession::with_language_and_gamepads(
                     self.settings.get().language(),
@@ -530,7 +581,14 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<'_, MAX_SLOTS> {
                 }
                 _ => false,
             },
-            LocalApp::BadgerMaze(game) => game.handle_input(input),
+            LocalApp::BadgerMaze(game) => {
+                let changed = game.handle_input(input);
+                let dirty = game.take_dirty_high_scores();
+                if let Some(table) = dirty {
+                    self.save_badger_maze_scores(table);
+                }
+                changed
+            }
             LocalApp::BomberBadger(game) => game.handle_input(input),
         }
     }
@@ -862,7 +920,7 @@ impl<'a> MountedDesktop<'a> {
         let archive = DesktopNoteArchive::open(store)?;
         let settings_ref: &'a SharedSettings = &*settings;
         let clock_ref: &'a SharedClock = &*clock;
-        let local = LocalAppHost::standard(settings_ref, app_slots);
+        let local = LocalAppHost::with_store(settings_ref, store, app_slots);
         let persisted = PersistedNotesHost::with_clock(local, archive, clock_ref);
         let host = host_slot.host.insert(AutoSaveHost::new(
             ChromedNoteHost::new(persisted),

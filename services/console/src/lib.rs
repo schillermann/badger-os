@@ -18,7 +18,11 @@ pub mod help;
 pub mod layout;
 pub mod render;
 pub mod session;
+pub mod storage;
 
+pub use badger_maze::{
+    HighScoreEntry, HighScoreTable, PlayerName, HIGH_SCORE_SLOTS, HIGH_SCORE_WIRE_BYTES,
+};
 pub use catalog::{
     BuiltinCoverArt, GameId, GameMetadata, GamePreviewReel, BADGER_MAZE_COVER_ID,
     BOMBER_BADGER_COVER_ID, COVER_HEIGHT, COVER_WIDTH, SCREENSHOT_COUNT,
@@ -35,7 +39,9 @@ pub use session::{
     ConsoleInput, ConsoleModal, ConsoleMode, ConsoleSession, ConsoleStatusBar, MenuAction,
     RenderDirty, UsbLinkSpeed, UsbPollDiag, DEFAULT_BUILD_VERSION, GAME_MENU_ACTIONS,
     LAUNCHER_MENU_ACTIONS, MENU_GAMEPAD_BUTTON, SLIDESHOW_FRAME_COUNT, SLIDESHOW_INTERVAL_MS,
+    START_GAMEPAD_BUTTON,
 };
+pub use storage::{ConsoleGameStore, BADGER_MAZE_DATA_ROOT, BOMBER_BADGER_DATA_ROOT};
 
 #[cfg(test)]
 mod tests {
@@ -118,9 +124,24 @@ mod tests {
         assert!(!session.handle_input(ConsoleInput::Gamepad(right)));
         assert_eq!(session.selected_game(), GameId::BomberBadger);
 
-        // Release and press Button 1 (Cross/A) to launch Bomber Badger.
+        // Release and verify face/shoulder buttons (B1..B8, B11..B16) do NOT launch a game.
         assert!(!session.handle_input(ConsoleInput::Gamepad(GamepadState::new(0, 0, 0))));
-        assert!(session.handle_input(ConsoleInput::Gamepad(GamepadState::new(0, 0, 1))));
+        for button in 1u8..=16 {
+            if button == MENU_GAMEPAD_BUTTON || button == START_GAMEPAD_BUTTON {
+                continue;
+            }
+            let pressed = GamepadState::new(0, 0, 1u16 << (button - 1));
+            assert!(
+                !session.handle_input(ConsoleInput::Gamepad(pressed)),
+                "button B{button} must not launch a game from the launcher"
+            );
+            assert_eq!(session.mode(), ConsoleMode::Launcher);
+            assert!(!session.handle_input(ConsoleInput::Gamepad(GamepadState::new(0, 0, 0))));
+        }
+
+        // Only Start (B10) launches Bomber Badger from the launcher.
+        let start = GamepadState::new(0, 0, 1u16 << (START_GAMEPAD_BUTTON - 1));
+        assert!(session.handle_input(ConsoleInput::Gamepad(start)));
         assert_eq!(session.mode(), ConsoleMode::Playing(GameId::BomberBadger));
         assert!(session.active_game_surface().is_some());
 
@@ -422,5 +443,95 @@ mod tests {
         // Identical status update must not mark dirty again.
         session.update_status_bar(ConsoleStatusBar::new("V0.1.0-TEST123", 5, Some(diag)));
         assert!(!session.take_dirty());
+    }
+
+    #[test]
+    fn badger_maze_high_scores_persist_across_launcher_roundtrip_and_flag_sd_save() {
+        let mut session = ConsoleSession::new();
+        let mut initial = HighScoreTable::empty();
+        initial.insert(HighScoreEntry::new(
+            PlayerName::from_str_lossy("ADA"),
+            500,
+            2,
+        ));
+        session.set_badger_maze_high_scores(initial);
+        assert_eq!(session.badger_maze_high_scores().top_score(), 500);
+
+        session.launch_selected();
+        assert_eq!(session.mode(), ConsoleMode::Playing(GameId::BadgerMaze));
+
+        // Drive Badger Maze until NameEntry triggers, confirm default name, and check dirty flag.
+        let _ = session.handle_input(ConsoleInput::Left);
+        for t in 1..=12_000u64 {
+            let _ = session.tick(t * 25);
+        }
+        assert!(session.handle_input(ConsoleInput::Confirm));
+        let updated = session
+            .take_dirty_badger_maze_scores()
+            .expect("committing a high score must emit an SD persistence snapshot");
+        assert_eq!(updated.count(), 2);
+        assert!(session.take_dirty_badger_maze_scores().is_none());
+
+        // Returning to launcher and relaunching keeps the updated Hall of Fame.
+        session.return_to_launcher();
+        assert_eq!(session.badger_maze_high_scores(), updated);
+        session.launch_selected();
+        assert_eq!(session.badger_maze_high_scores(), updated);
+    }
+
+    #[test]
+    fn badger_store_isolates_per_game_data_and_survives_remount_and_gc() {
+        use badger_store::{FakeRamDisk, LogStore};
+
+        let disk = FakeRamDisk::<64>::new();
+        let mut store = LogStore::<_, 64, 8, 8, 4>::format(disk, 8).expect("format badger-store");
+
+        // 1. Save Badger Maze Hall of Fame and Bomber Badger custom save blob independently.
+        let mut scores = HighScoreTable::empty();
+        scores.insert(HighScoreEntry::new(
+            PlayerName::from_str_lossy("MAX"),
+            2_400,
+            4,
+        ));
+        {
+            let mut game_store = ConsoleGameStore::new(&mut store);
+            game_store
+                .save_badger_maze_scores(scores)
+                .expect("save badger maze");
+            game_store
+                .save_game_data(GameId::BomberBadger, b"BOMBER-SAVE-V1")
+                .expect("save bomber badger");
+        }
+
+        // 2. Repeated updates trigger automatic crash-safe GC without losing either game's data.
+        for run in 1..=20u32 {
+            let mut next = scores;
+            next.insert(HighScoreEntry::new(
+                PlayerName::from_str_lossy("EVA"),
+                100 * run,
+                1,
+            ));
+            ConsoleGameStore::new(&mut store)
+                .save_badger_maze_scores(next)
+                .expect("auto-gc save");
+            scores = next;
+        }
+
+        // 3. Remount from raw disk and verify both games' data survived intact.
+        let raw_disk = store.into_device();
+        let mut remounted = LogStore::<_, 64, 8, 8, 4>::mount(raw_disk).expect("remount");
+        let mut game_store = ConsoleGameStore::new(&mut remounted);
+
+        let loaded_scores = game_store
+            .load_badger_maze_scores()
+            .expect("load badger maze");
+        assert_eq!(loaded_scores, scores);
+
+        let mut bomber_buf = [0u8; 32];
+        let bomber_len = game_store
+            .load_game_data(GameId::BomberBadger, &mut bomber_buf)
+            .expect("load bomber badger")
+            .expect("bomber badger data present");
+        assert_eq!(&bomber_buf[..bomber_len], b"BOMBER-SAVE-V1");
     }
 }

@@ -3,7 +3,7 @@
 
 use badger_abi::LanguageTag;
 use badger_compositor::{AppInput, GamepadState, MediaSurfaceSource, TickEffect, MAX_GAMEPADS};
-use badger_maze::BadgerMazeSession;
+use badger_maze::{BadgerMazeSession, GamePhase as BadgerMazePhase, HighScoreTable};
 use bomber_badger::BomberBadgerSession;
 
 use crate::catalog::{GameId, GameMetadata, GamePreviewReel, SCREENSHOT_COUNT};
@@ -157,6 +157,10 @@ const EXIT_HOLD_DURATION_MS: u64 = 800;
 /// Reserved USB HID gamepad button number (`1`-indexed) opening the Badger Arcade menu modal
 /// (`Select` / `B9` on the Hama USB controller).
 pub const MENU_GAMEPAD_BUTTON: u8 = 9;
+
+/// USB HID gamepad button number (`1`-indexed) launching the selected game in the Badger Arcade
+/// launcher (`Start` / `B10` on the Hama USB controller).
+pub const START_GAMEPAD_BUTTON: u8 = 10;
 
 /// Cohesive hold-to-exit timer tracking whether `Start` (B10) has been held
 /// continuously for [`EXIT_HOLD_DURATION_MS`] during gameplay.
@@ -388,6 +392,8 @@ pub struct ConsoleSession {
     status_bar: ConsoleStatusBar,
     modal: ConsoleModal,
     power_off_requested: bool,
+    badger_maze_scores: HighScoreTable,
+    badger_maze_scores_dirty: bool,
     dirty: RenderDirty,
 }
 
@@ -412,6 +418,8 @@ impl ConsoleSession {
             status_bar: ConsoleStatusBar::default(),
             modal: ConsoleModal::None,
             power_off_requested: false,
+            badger_maze_scores: HighScoreTable::empty(),
+            badger_maze_scores_dirty: false,
             dirty: RenderDirty::Full,
         }
     }
@@ -547,6 +555,42 @@ impl ConsoleSession {
         requested
     }
 
+    /// Current Badger Maze Hall-of-Fame table kept across game launches.
+    #[must_use]
+    pub const fn badger_maze_high_scores(&self) -> HighScoreTable {
+        self.badger_maze_scores
+    }
+
+    /// Loads a persisted Badger Maze Hall-of-Fame table (e.g., from the Raspberry Pi SD card).
+    pub fn set_badger_maze_high_scores(&mut self, table: HighScoreTable) {
+        self.badger_maze_scores = table;
+        if let ActiveGame::BadgerMaze(ref mut session) = self.active_game {
+            session.set_high_scores(table);
+            self.dirty = RenderDirty::Full;
+        }
+    }
+
+    /// Consumes a pending Badger Maze high-score snapshot whenever a player commits a new
+    /// Hall-of-Fame entry so the host adapter can persist it to SD storage.
+    pub fn take_dirty_badger_maze_scores(&mut self) -> Option<HighScoreTable> {
+        self.sync_badger_maze_scores();
+        if self.badger_maze_scores_dirty {
+            self.badger_maze_scores_dirty = false;
+            Some(self.badger_maze_scores)
+        } else {
+            None
+        }
+    }
+
+    fn sync_badger_maze_scores(&mut self) {
+        if let ActiveGame::BadgerMaze(ref mut session) = self.active_game {
+            if let Some(updated) = session.take_dirty_high_scores() {
+                self.badger_maze_scores = updated;
+                self.badger_maze_scores_dirty = true;
+            }
+        }
+    }
+
     /// Currently active centered modal overlay (`None`, `Menu`, or `Controls`).
     #[must_use]
     pub const fn modal(&self) -> ConsoleModal {
@@ -661,7 +705,10 @@ impl ConsoleSession {
         let game = self.selected_game();
         self.active_game = match game {
             GameId::BadgerMaze => {
-                ActiveGame::BadgerMaze(BadgerMazeSession::with_language(self.language))
+                ActiveGame::BadgerMaze(BadgerMazeSession::with_language_and_high_scores(
+                    self.language,
+                    self.badger_maze_scores,
+                ))
             }
             GameId::BomberBadger => {
                 ActiveGame::BomberBadger(BomberBadgerSession::with_language_and_gamepads(
@@ -678,6 +725,7 @@ impl ConsoleSession {
 
     /// Exits any running game and returns to the console tile launcher.
     pub fn return_to_launcher(&mut self) {
+        self.sync_badger_maze_scores();
         self.exit_hold.reset();
         let was_modal = self.is_modal_open();
         self.modal = ConsoleModal::None;
@@ -990,8 +1038,7 @@ impl ConsoleSession {
         let right_edge = pad.right() && !prev.right();
         let up_edge = pad.up() && !prev.up();
         let down_edge = pad.down() && !prev.down();
-        let confirm_now = pad.button(1) || pad.button(2) || pad.button(3) || pad.button(10);
-        let confirm_prev = prev.button(1) || prev.button(2) || prev.button(3) || prev.button(10);
+        let start_edge = pad.button(START_GAMEPAD_BUTTON) && !prev.button(START_GAMEPAD_BUTTON);
 
         if left_edge {
             self.handle_launcher_input(ConsoleInput::Left)
@@ -1001,7 +1048,7 @@ impl ConsoleSession {
             self.handle_launcher_input(ConsoleInput::Up)
         } else if down_edge {
             self.handle_launcher_input(ConsoleInput::Down)
-        } else if confirm_now && !confirm_prev {
+        } else if start_edge {
             self.launch_selected();
             true
         } else {
@@ -1034,7 +1081,20 @@ impl ConsoleSession {
             ConsoleInput::Right => self.deliver_to_active_game(AppInput::ArrowRight),
             ConsoleInput::Up => self.deliver_to_active_game(AppInput::ArrowUp),
             ConsoleInput::Down => self.deliver_to_active_game(AppInput::ArrowDown),
-            ConsoleInput::Confirm => self.deliver_to_active_game(AppInput::Char(' ')),
+            ConsoleInput::Confirm => {
+                let app_in = match self.active_game {
+                    ActiveGame::BadgerMaze(ref session)
+                        if matches!(
+                            session.phase(),
+                            BadgerMazePhase::NameEntry | BadgerMazePhase::GameOver
+                        ) =>
+                    {
+                        AppInput::Enter
+                    }
+                    _ => AppInput::Char(' '),
+                };
+                self.deliver_to_active_game(app_in)
+            }
             ConsoleInput::App(app_in) => self.deliver_to_active_game(app_in),
         }
     }
@@ -1045,6 +1105,7 @@ impl ConsoleSession {
             ActiveGame::BadgerMaze(ref mut session) => session.handle_input(input),
             ActiveGame::BomberBadger(ref mut session) => session.handle_input(input),
         };
+        self.sync_badger_maze_scores();
         if changed {
             self.dirty = RenderDirty::Full;
         }

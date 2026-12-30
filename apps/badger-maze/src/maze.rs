@@ -7,10 +7,15 @@ pub const MAZE_COLS: usize = 19;
 pub const MAZE_ROWS: usize = 21;
 /// Pixel side length of a single square maze tile (`16 = 1 << 4` for division-free sampling).
 pub const TILE_SIZE: u32 = 16;
+/// Pixel height of the classic arcade top HUD strip (`SCORE`, `HIGH SCORE`, `LVL`, `LIVES`).
+pub const HUD_HEIGHT: u16 = 24;
+/// Pixel height of the playable 19×21 maze grid (`336 px`).
+pub const MAZE_HEIGHT: u16 = (MAZE_ROWS as u16) * (TILE_SIZE as u16);
 /// Pixel width of the Badger Maze [`badger_compositor::MediaSurfaceSource`] viewport (`304 px`).
 pub const SURFACE_WIDTH: u16 = (MAZE_COLS as u16) * (TILE_SIZE as u16);
-/// Pixel height of the Badger Maze [`badger_compositor::MediaSurfaceSource`] viewport (`336 px`).
-pub const SURFACE_HEIGHT: u16 = (MAZE_ROWS as u16) * (TILE_SIZE as u16);
+/// Pixel height of the Badger Maze [`badger_compositor::MediaSurfaceSource`] viewport (`360 px` =
+/// `24 px` top arcade HUD + `336 px` maze, exact 1:1 on 360p and 2:1 on 720p TVs).
+pub const SURFACE_HEIGHT: u16 = HUD_HEIGHT + MAZE_HEIGHT;
 
 /// Row index of the horizontal wrap-around warp tunnel.
 pub const TUNNEL_ROW: u8 = 9;

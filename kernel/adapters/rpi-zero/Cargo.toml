@@ -19,4 +19,5 @@ badger-compositor = { path = "../../../services/compositor" }
 badger-console = { path = "../../../services/console" }
 badger-dma = { path = "../../../dma" }
 badger-rpi = { path = "../../../drivers/rpi" }
+badger-store = { path = "../../../store" }
 badger-usb-dwc2 = { path = "../../../drivers/usb-dwc2" }

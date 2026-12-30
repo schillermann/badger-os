@@ -48,8 +48,10 @@ Alle Komponenten folgen [`PRINCIPLES.md`](../PRINCIPLES.md) (`R3`, `R8`, `R10`, 
 - [x] HID-Gamepad-Report-Dekodierung (Hama Black Force & Standard-USB-HID-Gamepads via geteiltem `badger-usb-hid` `GamepadReportLayout`/`UsbHidGamepad` → `badger_compositor::GamepadState`, ohne xHCI-Abhängigkeit).
 - [x] Deterministische `FakeDwc2Bus`-Tests auf dem Host + Integration in `kernel/adapters/rpi-zero` (in `qemu-system-arm -M raspi0` verifiziert: `USB HCD power state=0x1`, DWC2 Core-Init & Root-Port-Erkennung grün).
 
-### Phase 5: TV-Feinschliff & Hardware-Test
+### Phase 5: TV-Feinschliff, Spielstände (`badger-store`) & Hardware-Test
 - [x] Performance-Profil (`640×360` Double-Buffering als Default für 2×/3× VideoCore-HVS-Hardware-Skalierung auf 720p/1080p TV; optional `fb-540p` / `fb-720p` Features) + USB-Gamepad-Hot-Plug (`Dwc2GamepadDriver::check_hotplug`).
+- [x] Einheitliches Badger-Maze-Arcade-HUD (`304×360`, oben `SCORE`/`PUNKTE`, `HIGH SCORE`, `LVL`, `LIVES`/`LEBEN`), Game-Over-Namenseingabe (Gamepad + Tastatur) und Top-5 Hall of Fame identisch in TV- und x86_64-Desktop-Modus (`apps/badger-maze`).
+- [x] Crash-sichere Per-Game-Persistenz über `badger-store` (`ConsoleGameStore` in `services/console/src/storage.rs` + `LocalAppHost` in `services/desktop/src/apps.rs`) mit eigener `RootId` pro Spiel (`0x0003_0001` = Badger Maze, `0x0003_0002` = Bomber Badger, fortlaufend `0x0003_xxxx`) und MBR-Partitionstyp `0xBA` (`BADGER_STORE_MBR_TYPE`) auf der Pi-Zero-SD-Karte.
 - [ ] Hardware-Test auf dem echten **Raspberry Pi Zero Rev 1.3** am HDMI-Fernseher mit Micro-USB-OTG-Adapter & USB-Gamepad.
 
 ---
@@ -65,8 +67,11 @@ Alle Komponenten folgen [`PRINCIPLES.md`](../PRINCIPLES.md) (`R3`, `R8`, `R10`, 
    ```bash
    cargo xtask build-rpi-zero --release
    ```
-2. FAT32-Partition der microSD-Karte bestücken mit:
-   - Raspberry-Pi-Firmware: `bootcode.bin`, `start.elf`, `fixup.dat`
-   - `target/badger-rpi-zero/kernel.img`
-   - `target/badger-rpi-zero/config.txt`
+2. Partitionierung der microSD-Karte (MBR):
+   - **Partition 1 (FAT32, Typ `0x0C`)** — Raspberry-Pi-Boot-Partition mit:
+     - Raspberry-Pi-Firmware: `bootcode.bin`, `start.elf`, `fixup.dat`
+     - `target/badger-rpi-zero/kernel.img`
+     - `target/badger-rpi-zero/config.txt`
+   - **Partition 2 (optional, Typ `0xBA`, z. B. 1–16 MiB)** — dedizierte `badger-store`-Partition für crash-sichere Spielstände (High Scores, Fortschritte). Sie wird beim ersten Start automatisch mit A/B-Superblocks formatiert; fehlt sie, läuft Badger Arcade sauber mit In-RAM-High-Scores weiter.
+     - Jedes Spiel erhält eine eigene isolierte `RootId` im `badger-store`-Katalog (`0x0003_0001` Badger Maze, `0x0003_0002` Bomber Badger, weitere Spiele `0x0003_xxxx` — identisch zum x86_64-Desktop-Modus).
 3. Mini-HDMI an den Fernseher anschließen und Pi Zero starten.

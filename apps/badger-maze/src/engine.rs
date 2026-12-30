@@ -4,6 +4,7 @@ use badger_abi::{AudioSource, LanguageTag};
 use badger_compositor::{AppInput, TickEffect};
 
 use crate::ghost::{ChaseContext, Ghost, GhostMode, LcgRng, PowerState, WaveMode};
+use crate::highscore::{HighScoreEntry, HighScoreTable, NameEntryState};
 use crate::maze::{
     Direction, EatenPellet, MazeLayout, PelletField, SubPos, FRUIT_TILE, PLAYER_SPAWN,
 };
@@ -46,7 +47,9 @@ pub enum GamePhase {
     Dying { ticks_left: u16 },
     /// Celebratory pause after clearing every pellet in the current level.
     LevelClear { ticks_left: u16 },
-    /// All lives exhausted; awaits restart (`Enter`, `R`, or New Game button).
+    /// Qualifying high score achieved on game over; player enters their name for the Hall of Fame.
+    NameEntry,
+    /// All lives exhausted; displays the Hall of Fame and awaits restart (`Enter`, `R`, or Start).
     GameOver,
 }
 
@@ -67,6 +70,7 @@ pub enum StatusKind {
     Paused,
     Dying,
     LevelClear,
+    NameEntry,
     GameOver,
 }
 
@@ -167,22 +171,65 @@ impl PlayerActor {
     }
 }
 
-/// Cohesive score, high-score, level, and lives tracker (zero redundant extra-life `bool`).
+/// Cohesive Hall-of-Fame table, active name-entry picker, highlight rank, and SD-save dirty flag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HallOfFame {
+    table: HighScoreTable,
+    entry: NameEntryState,
+    last_rank: Option<usize>,
+    dirty: bool,
+}
+
+impl HallOfFame {
+    const fn from_table(table: HighScoreTable) -> Self {
+        Self {
+            table,
+            entry: NameEntryState::new(),
+            last_rank: None,
+            dirty: false,
+        }
+    }
+
+    fn begin_entry(&mut self) {
+        self.entry = NameEntryState::new();
+        self.last_rank = None;
+    }
+
+    fn commit(&mut self, score: u32, level: u16) -> Option<usize> {
+        let name = self.entry.to_player_name();
+        let rank = self.table.insert(HighScoreEntry::new(name, score, level));
+        self.last_rank = rank;
+        if rank.is_some() {
+            self.dirty = true;
+        }
+        rank
+    }
+}
+
+/// Cohesive score, high-score, level, lives, and Hall-of-Fame tracker (5 attributes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Scoreboard {
     score: u32,
     high_score: u32,
     level: u16,
     lives: u8,
+    hall: HallOfFame,
 }
 
 impl Scoreboard {
-    const fn fresh(high_score: u32) -> Self {
+    const fn fresh(high_score: u32, table: HighScoreTable) -> Self {
+        let table_top = table.top_score();
+        let best = if table_top > high_score {
+            table_top
+        } else {
+            high_score
+        };
         Self {
             score: 0,
-            high_score,
+            high_score: best,
             level: 1,
             lives: INITIAL_LIVES,
+            hall: HallOfFame::from_table(table),
         }
     }
 
@@ -409,28 +456,33 @@ struct UiSnapshot {
     status: StatusKind,
 }
 
-/// Per-gamepad rising-edge button tracker across up to 4 connected USB controllers.
+/// Per-gamepad rising-edge button & D-pad tracker across up to 4 connected USB controllers.
 #[derive(Clone, Copy, Debug)]
 struct GamepadEdgeTracker {
     prev_buttons: [u16; badger_compositor::MAX_GAMEPADS],
+    prev_dirs: [u8; badger_compositor::MAX_GAMEPADS],
 }
 
 impl GamepadEdgeTracker {
     const fn new() -> Self {
         Self {
             prev_buttons: [0; badger_compositor::MAX_GAMEPADS],
+            prev_dirs: [0; badger_compositor::MAX_GAMEPADS],
         }
     }
 
-    fn rising_edges(&mut self, state: badger_compositor::GamepadState) -> u16 {
+    fn rising_edges(&mut self, state: badger_compositor::GamepadState) -> (u16, u8) {
         let idx = usize::from(state.pad_id());
         if idx >= self.prev_buttons.len() {
-            return 0;
+            return (0, 0);
         }
         let buttons = state.buttons();
+        let dirs = state.dirs();
         let newly_pressed = buttons & !self.prev_buttons[idx];
+        let newly_dirs = dirs & !self.prev_dirs[idx];
         self.prev_buttons[idx] = buttons;
-        newly_pressed
+        self.prev_dirs[idx] = dirs;
+        (newly_pressed, newly_dirs)
     }
 }
 
@@ -455,23 +507,39 @@ pub struct BadgerMazeSession {
 impl BadgerMazeSession {
     const fn fresh(
         high_score: u32,
+        high_scores: HighScoreTable,
         language: LanguageTag,
         sound: SoundToggle,
         pads: GamepadEdgeTracker,
     ) -> Self {
         Self {
             world: MazeWorld::initial(),
-            score: Scoreboard::fresh(high_score),
+            score: Scoreboard::fresh(high_score, high_scores),
             clock: GameClock::new(),
             synth: BadgerMazeSynth::with_intro(sound),
             prefs: SessionPrefs { language, pads },
         }
     }
 
+    /// Starts a fresh Badger Maze session in `language` preloaded with persisted `high_scores`.
+    #[must_use]
+    pub const fn with_language_and_high_scores(
+        language: LanguageTag,
+        high_scores: HighScoreTable,
+    ) -> Self {
+        Self::fresh(
+            high_scores.top_score(),
+            high_scores,
+            language,
+            SoundToggle::Enabled,
+            GamepadEdgeTracker::new(),
+        )
+    }
+
     /// Starts a fresh Badger Maze session in `language`.
     #[must_use]
     pub const fn with_language(language: LanguageTag) -> Self {
-        Self::fresh(0, language, SoundToggle::Enabled, GamepadEdgeTracker::new())
+        Self::with_language_and_high_scores(language, HighScoreTable::empty())
     }
 
     /// Starts a fresh English Badger Maze session.
@@ -497,10 +565,48 @@ impl BadgerMazeSession {
         self.score.score
     }
 
-    /// Highest score achieved in this session.
+    /// Highest score achieved in this session or loaded from the Hall of Fame.
     #[must_use]
     pub const fn high_score(&self) -> u32 {
         self.score.high_score
+    }
+
+    /// Top-5 Hall-of-Fame table.
+    #[must_use]
+    pub const fn high_scores(&self) -> &HighScoreTable {
+        &self.score.hall.table
+    }
+
+    /// Replaces the Hall-of-Fame table (e.g., loaded from SD storage) and updates the best score.
+    pub fn set_high_scores(&mut self, table: HighScoreTable) {
+        self.score.hall.table = table;
+        let top = table.top_score();
+        if top > self.score.high_score {
+            self.score.high_score = top;
+        }
+    }
+
+    /// Active arcade name-entry picker state (meaningful during [`GamePhase::NameEntry`]).
+    #[must_use]
+    pub const fn name_entry(&self) -> &NameEntryState {
+        &self.score.hall.entry
+    }
+
+    /// Zero-based rank (`0..5`) of the entry most recently committed on game over, if any.
+    #[must_use]
+    pub const fn last_high_score_rank(&self) -> Option<usize> {
+        self.score.hall.last_rank
+    }
+
+    /// Consumes a pending high-score persistence snapshot after a new Hall-of-Fame entry was
+    /// committed, returning `Some(table)` once so the host can flush it to SD storage.
+    pub fn take_dirty_high_scores(&mut self) -> Option<HighScoreTable> {
+        if self.score.hall.dirty {
+            self.score.hall.dirty = false;
+            Some(self.score.hall.table)
+        } else {
+            None
+        }
     }
 
     /// Current level (`1..`).
@@ -586,6 +692,7 @@ impl BadgerMazeSession {
             GamePhase::Paused => StatusKind::Paused,
             GamePhase::Dying { .. } => StatusKind::Dying,
             GamePhase::LevelClear { .. } => StatusKind::LevelClear,
+            GamePhase::NameEntry => StatusKind::NameEntry,
             GamePhase::GameOver => StatusKind::GameOver,
         }
     }
@@ -601,19 +708,25 @@ impl BadgerMazeSession {
         self.clock.suspend();
     }
 
-    /// Resets the game to level 1 in a single construction step, preserving high score, language,
-    /// and mute preference.
+    /// Resets the game to level 1 in a single construction step, preserving high score, Hall of
+    /// Fame, language, and mute preference.
     pub fn restart(&mut self) {
+        let dirty = self.score.hall.dirty;
         *self = Self::fresh(
             self.score.high_score,
+            self.score.hall.table,
             self.prefs.language,
             self.synth.toggle(),
             self.prefs.pads,
         );
+        self.score.hall.dirty = dirty;
     }
 
     /// Delivers one semantic [`AppInput`]; returns `true` when the game state visibly changed.
     pub fn handle_input(&mut self, input: AppInput) -> bool {
+        if self.world.phase == GamePhase::NameEntry {
+            return self.handle_name_entry_input(input);
+        }
         match input {
             AppInput::ArrowUp | AppInput::Char('w' | 'W') => self.queue_direction(Direction::Up),
             AppInput::ArrowDown | AppInput::Char('s' | 'S') => {
@@ -654,6 +767,62 @@ impl BadgerMazeSession {
         }
     }
 
+    fn handle_name_entry_input(&mut self, input: AppInput) -> bool {
+        match input {
+            AppInput::ArrowUp => self.score.hall.entry.step_char(1),
+            AppInput::ArrowDown => self.score.hall.entry.step_char(-1),
+            AppInput::ArrowLeft => self.score.hall.entry.move_cursor(-1),
+            AppInput::ArrowRight => self.score.hall.entry.move_cursor(1),
+            AppInput::Backspace => self.score.hall.entry.backspace(),
+            AppInput::Char(ch) => self.score.hall.entry.type_char(ch),
+            AppInput::Enter => self.commit_name_entry(),
+            AppInput::Action(ACTION_TOGGLE_MUTE) => {
+                self.synth.flip_mute();
+                true
+            }
+            AppInput::Action(ACTION_NEW_GAME) => {
+                self.restart();
+                true
+            }
+            AppInput::Gamepad(state) => self.handle_name_entry_gamepad(state),
+            _ => false,
+        }
+    }
+
+    fn handle_name_entry_gamepad(&mut self, state: badger_compositor::GamepadState) -> bool {
+        use badger_compositor::GamepadState;
+
+        let (newly_pressed, newly_dirs) = self.prefs.pads.rising_edges(state);
+        const BTN_CONFIRM: u16 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 9);
+        const BTN_BACK: u16 = 1 << 3;
+
+        if (newly_pressed & BTN_CONFIRM) != 0 {
+            return self.commit_name_entry();
+        }
+        if (newly_pressed & BTN_BACK) != 0 {
+            return self.score.hall.entry.backspace();
+        }
+        if (newly_dirs & GamepadState::DIR_UP) != 0 {
+            return self.score.hall.entry.step_char(1);
+        }
+        if (newly_dirs & GamepadState::DIR_DOWN) != 0 {
+            return self.score.hall.entry.step_char(-1);
+        }
+        if (newly_dirs & GamepadState::DIR_LEFT) != 0 {
+            return self.score.hall.entry.move_cursor(-1);
+        }
+        if (newly_dirs & GamepadState::DIR_RIGHT) != 0 {
+            return self.score.hall.entry.move_cursor(1);
+        }
+        false
+    }
+
+    fn commit_name_entry(&mut self) -> bool {
+        let _ = self.score.hall.commit(self.score.score, self.score.level);
+        self.world.phase = GamePhase::GameOver;
+        true
+    }
+
     fn handle_gamepad(&mut self, state: badger_compositor::GamepadState) -> bool {
         let mut changed = false;
         if state.up() {
@@ -666,14 +835,21 @@ impl BadgerMazeSession {
             changed |= self.queue_direction(Direction::Right);
         }
 
-        let newly_pressed = self.prefs.pads.rising_edges(state);
+        let (newly_pressed, _) = self.prefs.pads.rising_edges(state);
 
         // 1-indexed HID buttons: B10 = Start (Enter), B9 = Reset, B2 = Pause, B4 = Mute.
         const BTN_START: u16 = 1 << 9;
         const BTN_RESET: u16 = 1 << 8;
         const BTN_PAUSE: u16 = 1 << 1;
         const BTN_MUTE: u16 = 1 << 3;
+        const BTN_ACTION: u16 = (1 << 0) | (1 << 1) | (1 << 2);
 
+        if self.world.phase == GamePhase::GameOver
+            && (newly_pressed & (BTN_START | BTN_ACTION)) != 0
+        {
+            self.restart();
+            return true;
+        }
         if (newly_pressed & BTN_START) != 0 {
             changed |= self.handle_input(AppInput::Enter);
         }
@@ -750,7 +926,10 @@ impl BadgerMazeSession {
 
     /// Drives the game from monotonic OS time `now_ms`; returns `true` only when a step advanced.
     pub fn tick_at(&mut self, now_ms: u64) -> bool {
-        if matches!(self.world.phase, GamePhase::Paused | GamePhase::GameOver) {
+        if matches!(
+            self.world.phase,
+            GamePhase::Paused | GamePhase::NameEntry | GamePhase::GameOver
+        ) {
             self.clock.anchor(now_ms);
             return false;
         }
@@ -767,7 +946,7 @@ impl BadgerMazeSession {
     /// Advances the simulation by exactly one deterministic 25 ms game tick.
     pub fn step_tick(&mut self) -> bool {
         match self.world.phase {
-            GamePhase::Paused | GamePhase::GameOver => false,
+            GamePhase::Paused | GamePhase::NameEntry | GamePhase::GameOver => false,
             GamePhase::Ready { ticks_left } => {
                 self.clock.bump();
                 if ticks_left <= 1 {
@@ -785,7 +964,13 @@ impl BadgerMazeSession {
                 if ticks_left <= 1 {
                     if self.score.lives <= 1 {
                         self.score.lives = 0;
-                        self.world.phase = GamePhase::GameOver;
+                        if self.score.hall.table.qualifies(self.score.score) {
+                            self.score.hall.begin_entry();
+                            self.world.phase = GamePhase::NameEntry;
+                        } else {
+                            self.score.hall.last_rank = None;
+                            self.world.phase = GamePhase::GameOver;
+                        }
                         self.synth.set_ambience(AmbienceMode::Silent);
                     } else {
                         self.score.lives -= 1;
@@ -1005,7 +1190,10 @@ impl Default for BadgerMazeSession {
 
 impl AudioSource for BadgerMazeSession {
     fn mix_stereo_i16(&mut self, out: &mut [[i16; 2]]) {
-        if matches!(self.world.phase, GamePhase::Paused | GamePhase::GameOver) {
+        if matches!(
+            self.world.phase,
+            GamePhase::Paused | GamePhase::NameEntry | GamePhase::GameOver
+        ) {
             out.fill([0, 0]);
             return;
         }

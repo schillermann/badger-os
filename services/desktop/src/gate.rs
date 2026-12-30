@@ -21,7 +21,10 @@ use crate::accounts::{
     AccountEntry, AccountFault, AccountName, AccountRegistry, AccountVault, EphemeralDemoSecret,
     LiveDemoProvision, PassphraseBuffer, DEFAULT_REALM_QUOTA, MAX_DESKTOP_ACCOUNTS,
 };
-use crate::apps::{HostedApps, MountedDesktop, NOTE_CATALOG_ROOT, NOTE_VERSION_ROOT};
+use crate::apps::{
+    HostedApps, MountedDesktop, BADGER_MAZE_DATA_ROOT, BOMBER_BADGER_DATA_ROOT, NOTE_CATALOG_ROOT,
+    NOTE_VERSION_ROOT,
+};
 use crate::operator::{OperatorAuthMode, OperatorNotice, OperatorRequest, OperatorUserList};
 use crate::session::{DesktopOutcome, DesktopSession};
 use crate::settings::{
@@ -719,7 +722,13 @@ impl<'a> RealmSessionContext<'a> {
                 let mut vault = self.vault.borrow_mut();
                 let _ = vault.purge_realm(
                     target_realm,
-                    &[NOTE_CATALOG_ROOT, NOTE_VERSION_ROOT, USER_SETTINGS_ROOT],
+                    &[
+                        NOTE_CATALOG_ROOT,
+                        NOTE_VERSION_ROOT,
+                        USER_SETTINGS_ROOT,
+                        BADGER_MAZE_DATA_ROOT,
+                        BOMBER_BADGER_DATA_ROOT,
+                    ],
                 );
                 AccountVault::new(&mut *vault).save(&self.accounts)
             }

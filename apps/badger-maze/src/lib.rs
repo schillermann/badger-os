@@ -16,6 +16,7 @@
 mod engine;
 mod gamepad_sketch;
 mod ghost;
+mod highscore;
 mod maze;
 mod render;
 mod sound;
@@ -33,10 +34,14 @@ pub use ghost::{
     BlinkyPersonality, ChaseContext, ClydePersonality, FakePersonality, Ghost, GhostKind,
     GhostMode, GhostPersonality, InkyPersonality, LcgRng, PinkyPersonality, PowerState, WaveMode,
 };
+pub use highscore::{
+    HighScoreEntry, HighScoreTable, NameEntryState, PlayerName, HIGH_SCORE_SLOTS,
+    HIGH_SCORE_WIRE_BYTES, MAX_PLAYER_NAME_LEN,
+};
 pub use maze::{
     Direction, EatenPellet, GateAccess, GridPos, MazeLayout, PelletField, SubPos, Tile, FRUIT_TILE,
-    GHOST_EXIT, GHOST_GATE, GHOST_HOME, MAZE_COLS, MAZE_ROWS, PLAYER_SPAWN, SURFACE_HEIGHT,
-    SURFACE_WIDTH, TILE_SIZE, TUNNEL_ROW,
+    GHOST_EXIT, GHOST_GATE, GHOST_HOME, HUD_HEIGHT, MAZE_COLS, MAZE_HEIGHT, MAZE_ROWS,
+    PLAYER_SPAWN, SURFACE_HEIGHT, SURFACE_WIDTH, TILE_SIZE, TUNNEL_ROW,
 };
 pub use render::BADGER_MAZE_SURFACE_ID;
 pub use sound::{AmbienceMode, BadgerMazeSynth, SoundEffect, SoundToggle};
@@ -250,24 +255,25 @@ mod tests {
     #[test]
     fn procedural_media_surface_renders_badger_maze_walls_and_ghosts() {
         let game = BadgerMazeSession::new();
+        let hud_h = u32::from(HUD_HEIGHT);
         let pac = game.sample(
             BADGER_MAZE_SURFACE_ID,
             game.player_pos().x() as u32,
-            game.player_pos().y() as u32,
+            hud_h + game.player_pos().y() as u32,
         );
         assert_eq!(pac, Color::rgb(255, 218, 10));
 
-        let wall = game.sample(BADGER_MAZE_SURFACE_ID, 0, 0);
+        let wall = game.sample(BADGER_MAZE_SURFACE_ID, 0, hud_h);
         assert_eq!(wall, Color::rgb(42, 104, 255));
 
-        let dot = game.sample(BADGER_MAZE_SURFACE_ID, 16 + 7, 16 + 7);
+        let dot = game.sample(BADGER_MAZE_SURFACE_ID, 16 + 7, hud_h + 16 + 7);
         assert_eq!(dot, Color::rgb(255, 224, 178));
 
         let blinky = game.ghosts()[0].pos();
         let red = game.sample(
             BADGER_MAZE_SURFACE_ID,
             blinky.x() as u32,
-            (blinky.y() - 5) as u32,
+            hud_h + (blinky.y() - 5) as u32,
         );
         assert_eq!(red, GhostKind::Blinky.color());
     }
@@ -312,15 +318,21 @@ mod tests {
     fn bilingual_ui_switches_between_english_and_german_live() {
         let mut game = BadgerMazeSession::new();
         let en = game.ui_tree().expect("en tree");
-        let en_node = en.get(0).unwrap().node();
-        assert!(en_node.text_str().contains("SCORE"));
-        assert!(en_node.text_str().contains("LIVES"));
+        assert!(en
+            .elements()
+            .any(|el| el.node().text_str().contains("New Game")));
+        assert!(en
+            .elements()
+            .any(|el| el.node().text_str().contains("Dots left")));
 
         game.set_language(LanguageTag::DE);
         let de = game.ui_tree().expect("de tree");
-        let de_node = de.get(0).unwrap().node();
-        assert!(de_node.text_str().contains("PUNKTE"));
-        assert!(de_node.text_str().contains("LEBEN"));
+        assert!(de
+            .elements()
+            .any(|el| el.node().text_str().contains("Neues Spiel")));
+        assert!(de
+            .elements()
+            .any(|el| el.node().text_str().contains("Punkte offen")));
     }
 
     #[test]
@@ -513,6 +525,7 @@ mod tests {
 
     #[test]
     fn paused_and_game_over_render_centered_over_maze_and_not_below_game() {
+        let hud_h = u32::from(HUD_HEIGHT);
         let accent_bounds =
             |game: &BadgerMazeSession, target: Color| -> (u32, u32, u32, u32, u32) {
                 let mut min_x = u32::MAX;
@@ -520,7 +533,7 @@ mod tests {
                 let mut min_y = u32::MAX;
                 let mut max_y = 0u32;
                 let mut count = 0u32;
-                for y in 0..u32::from(SURFACE_HEIGHT) {
+                for y in hud_h..u32::from(SURFACE_HEIGHT) {
                     for x in 0..u32::from(SURFACE_WIDTH) {
                         if game.sample(BADGER_MAZE_SURFACE_ID, x, y) == target {
                             min_x = min_x.min(x);
@@ -545,14 +558,14 @@ mod tests {
         }
         // Outer maze corner wall is dimmed while centered yellow overlay stays full brightness.
         assert_eq!(
-            game.sample(BADGER_MAZE_SURFACE_ID, 0, 0),
+            game.sample(BADGER_MAZE_SURFACE_ID, 0, hud_h),
             Color::rgb(21, 52, 127)
         );
         let (en_min_x, en_max_x, en_min_y, en_max_y, en_count) =
             accent_bounds(&game, Color::rgb(255, 218, 10));
         assert!(en_count > 400);
         let cx = u32::from(SURFACE_WIDTH) / 2;
-        let cy = u32::from(SURFACE_HEIGHT) / 2;
+        let cy = hud_h + u32::from(MAZE_HEIGHT) / 2;
         assert!((en_min_x + en_max_x).div_ceil(2).abs_diff(cx) <= 1);
         assert!((en_min_y + en_max_y).div_ceil(2).abs_diff(cy) <= 1);
 
@@ -573,10 +586,13 @@ mod tests {
         assert!(game.handle_input(AppInput::Char('p')));
         assert_eq!(game.phase(), GamePhase::Playing);
         for _ in 0..8_000 {
-            if game.phase() == GamePhase::GameOver {
+            if matches!(game.phase(), GamePhase::NameEntry | GamePhase::GameOver) {
                 break;
             }
             game.step_tick();
+        }
+        if game.phase() == GamePhase::NameEntry {
+            assert!(game.handle_input(AppInput::Enter));
         }
         assert_eq!(game.phase(), GamePhase::GameOver);
         let over_tree = game.ui_tree().expect("game over tree");
@@ -585,7 +601,7 @@ mod tests {
             assert!(!el.node().text_str().contains("GAME OVER"));
         }
         assert_eq!(
-            game.sample(BADGER_MAZE_SURFACE_ID, 0, 0),
+            game.sample(BADGER_MAZE_SURFACE_ID, 0, hud_h),
             Color::rgb(21, 52, 127)
         );
         let (go_min_x, go_max_x, go_min_y, go_max_y, go_count) =
@@ -597,7 +613,7 @@ mod tests {
         // Restart clears the centered Game Over overlay and restores full-brightness walls.
         assert!(game.handle_input(AppInput::Enter));
         assert_eq!(
-            game.sample(BADGER_MAZE_SURFACE_ID, 0, 0),
+            game.sample(BADGER_MAZE_SURFACE_ID, 0, hud_h),
             Color::rgb(42, 104, 255)
         );
         assert_eq!(accent_bounds(&game, Color::rgb(255, 68, 68)).4, 0);
@@ -658,5 +674,158 @@ mod tests {
         assert_eq!(game.sample(GAMEPAD_SURFACE_ID, 70, 36), line_ink);
         assert_eq!(game.sample(GAMEPAD_SURFACE_ID, 146, 42), line_ink);
         assert_eq!(game.sample(GAMEPAD_SURFACE_ID, 105, 39), line_ink);
+    }
+
+    #[test]
+    fn top_arcade_hud_renders_score_high_score_level_and_lives_above_maze() {
+        let mut table = HighScoreTable::empty();
+        table.insert(HighScoreEntry::new(
+            PlayerName::from_str_lossy("MAX"),
+            1_250,
+            3,
+        ));
+        let mut game = BadgerMazeSession::with_language_and_high_scores(LanguageTag::DE, table);
+        assert_eq!(game.high_score(), 1_250);
+
+        // HUD divider line separates top arcade HUD from the maze at y = HUD_HEIGHT - 1.
+        assert_eq!(
+            game.sample(BADGER_MAZE_SURFACE_ID, 10, u32::from(HUD_HEIGHT) - 1),
+            Color::rgb(34, 72, 168)
+        );
+
+        let hud_checksum = |g: &BadgerMazeSession| -> u64 {
+            let mut acc = 0xcbf2_9ce4_8422_2325u64;
+            for y in 0..u32::from(HUD_HEIGHT) {
+                for x in 0..u32::from(SURFACE_WIDTH) {
+                    acc ^= u64::from(g.sample(BADGER_MAZE_SURFACE_ID, x, y).raw());
+                    acc = acc.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+            acc
+        };
+        let before = hud_checksum(&game);
+        game.handle_input(AppInput::ArrowLeft);
+        for _ in 0..8 {
+            game.step_tick();
+        }
+        assert_eq!(game.score(), 10);
+        assert_ne!(
+            before,
+            hud_checksum(&game),
+            "eating a dot must visibly update the top HUD score"
+        );
+    }
+
+    #[test]
+    fn qualifying_game_over_opens_name_entry_and_commits_to_hall_of_fame() {
+        use badger_compositor::GamepadState;
+
+        // 1. Earn points (> 0), then let ghosts exhaust all 3 lives -> enters GamePhase::NameEntry.
+        let mut game = BadgerMazeSession::with_language(LanguageTag::DE);
+        game.handle_input(AppInput::ArrowLeft);
+        for _ in 0..12_000 {
+            if matches!(game.phase(), GamePhase::NameEntry | GamePhase::GameOver) {
+                break;
+            }
+            game.step_tick();
+        }
+        assert_eq!(game.phase(), GamePhase::NameEntry);
+        let earned = game.score();
+        assert!(earned >= 20);
+
+        // Verify sample_row matches sample bit-for-bit during NameEntry.
+        let mut row_buf = [Color::rgb(0, 0, 0); SURFACE_WIDTH as usize];
+        for y in (0..u32::from(SURFACE_HEIGHT)).step_by(5) {
+            game.sample_row(BADGER_MAZE_SURFACE_ID, 0, y, &mut row_buf);
+            for (x, &got) in row_buf.iter().enumerate() {
+                assert_eq!(got, game.sample(BADGER_MAZE_SURFACE_ID, x as u32, y));
+            }
+        }
+
+        // 2. Type player name via keyboard (letters like 'p'/'r'/'m' must NOT pause/reset/mute!).
+        assert!(game.handle_input(AppInput::Char('p')));
+        assert!(game.handle_input(AppInput::Char('r')));
+        assert!(game.handle_input(AppInput::Char('o')));
+        assert_eq!(game.phase(), GamePhase::NameEntry);
+        assert!(game.handle_input(AppInput::Enter));
+        assert_eq!(game.phase(), GamePhase::GameOver);
+        assert_eq!(game.last_high_score_rank(), Some(0));
+
+        let dirty = game
+            .take_dirty_high_scores()
+            .expect("committing a high score must produce a persistence snapshot");
+        assert_eq!(dirty.count(), 1);
+        assert_eq!(dirty.top_entry().unwrap().name().as_str(), "PRO");
+        assert_eq!(dirty.top_entry().unwrap().score(), earned);
+        assert!(game.take_dirty_high_scores().is_none());
+
+        // 3. Verify Gamepad D-pad name entry works cleanly on a second run.
+        assert!(game.handle_input(AppInput::Enter));
+        assert!(matches!(game.phase(), GamePhase::Ready { .. }));
+        game.handle_input(AppInput::ArrowRight);
+        for _ in 0..12_000 {
+            if matches!(game.phase(), GamePhase::NameEntry | GamePhase::GameOver) {
+                break;
+            }
+            game.step_tick();
+        }
+        assert_eq!(game.phase(), GamePhase::NameEntry);
+        let second_score = game.score();
+        assert!(second_score > 0);
+        let idle = GamepadState::new(0, 0, 0);
+        let up = GamepadState::new(0, GamepadState::DIR_UP, 0);
+        let right = GamepadState::new(0, GamepadState::DIR_RIGHT, 0);
+        let confirm = GamepadState::new(0, 0, 1 << 9);
+        let _ = game.handle_input(AppInput::Gamepad(idle));
+        assert!(game.handle_input(AppInput::Gamepad(up))); // 'A' -> 'B'
+        let _ = game.handle_input(AppInput::Gamepad(idle));
+        assert!(game.handle_input(AppInput::Gamepad(right))); // slot 1
+        let _ = game.handle_input(AppInput::Gamepad(idle));
+        assert!(game.handle_input(AppInput::Gamepad(up))); // ' ' -> 'A'
+        let _ = game.handle_input(AppInput::Gamepad(idle));
+        assert!(game.handle_input(AppInput::Gamepad(confirm)));
+        assert_eq!(game.phase(), GamePhase::GameOver);
+        assert_eq!(game.high_scores().count(), 2);
+        assert!(game
+            .high_scores()
+            .entries()
+            .iter()
+            .flatten()
+            .any(|e| e.name().as_str() == "BA" && e.score() == second_score));
+    }
+
+    #[test]
+    fn high_score_table_sorts_caps_top_five_and_roundtrips_wire_payload() {
+        let mut table = HighScoreTable::empty();
+        for (name, score, lvl) in [
+            ("LEO", 150, 1),
+            ("MAX", 900, 3),
+            ("ADA", 450, 2),
+            ("TIM", 1200, 4),
+            ("EVA", 300, 1),
+            ("ZOE", 600, 2),
+        ] {
+            let _ = table.insert(HighScoreEntry::new(
+                PlayerName::from_str_lossy(name),
+                score,
+                lvl,
+            ));
+        }
+        assert_eq!(table.count(), HIGH_SCORE_SLOTS);
+        assert_eq!(table.entries()[0].unwrap().name().as_str(), "TIM");
+        assert_eq!(table.entries()[0].unwrap().score(), 1200);
+        assert_eq!(table.entries()[4].unwrap().name().as_str(), "EVA");
+        assert_eq!(table.entries()[4].unwrap().score(), 300);
+        assert!(!table.qualifies(150));
+        assert!(table.qualifies(301));
+
+        let mut wire = table.encode();
+        let decoded = HighScoreTable::decode(&wire).expect("valid wire payload");
+        assert_eq!(decoded, table);
+
+        // Truncated or bad-magic payload is rejected cleanly.
+        assert_eq!(HighScoreTable::decode(&wire[..10]), None);
+        wire[0] ^= 0xFF;
+        assert_eq!(HighScoreTable::decode(&wire), None);
     }
 }

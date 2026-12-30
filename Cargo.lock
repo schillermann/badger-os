@@ -65,6 +65,7 @@ dependencies = [
  "badger-console",
  "badger-dma",
  "badger-rpi",
+ "badger-store",
  "badger-usb-dwc2",
 ]
 
@@ -157,6 +158,7 @@ dependencies = [
  "badger-abi",
  "badger-compositor",
  "badger-maze",
+ "badger-store",
  "bomber-badger",
 ]
 

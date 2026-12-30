@@ -35,7 +35,7 @@ pub use accounts::{
 pub use apps::{
     AppSlot, AutoSavedHost, ChromedNoteHost, DesktopHostSlot, DesktopNoteArchive,
     DesktopStorageSlots, HostedApps, LocalAppHost, MountedDesktop, StoreBodySearch,
-    NOTE_CATALOG_ROOT, NOTE_VERSION_ROOT,
+    BADGER_MAZE_DATA_ROOT, BOMBER_BADGER_DATA_ROOT, NOTE_CATALOG_ROOT, NOTE_VERSION_ROOT,
 };
 pub use gate::{
     DesktopAuth, DesktopAuthority, GatedDesktop, OperatorAuth, RealmGate, SessionAuth, WelcomeNote,

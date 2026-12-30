@@ -9,4 +9,5 @@ license = "MIT"
 badger-abi = { path = "../../abi" }
 badger-compositor = { path = "../compositor" }
 badger-maze = { path = "../../apps/badger-maze" }
+badger-store = { path = "../../store" }
 bomber-badger = { path = "../../apps/bomber-badger" }

@@ -5,11 +5,13 @@
 
 use badger_compositor::{Color, GlyphMap, MediaSurfaceSource, UppercaseAsciiGlyphs};
 
-use crate::engine::{BadgerMazeSession, GamePhase};
+use crate::engine::{BadgerMazeSession, GamePhase, MAX_LIVES};
 use crate::gamepad_sketch::{GamepadSketch, GAMEPAD_SURFACE_ID};
 use crate::ghost::{Ghost, GhostMode};
+use crate::highscore::{HIGH_SCORE_SLOTS, MAX_PLAYER_NAME_LEN};
 use crate::maze::{
-    Direction, MazeLayout, Tile, FRUIT_TILE, MAZE_COLS, MAZE_ROWS, SURFACE_HEIGHT, SURFACE_WIDTH,
+    Direction, MazeLayout, Tile, FRUIT_TILE, HUD_HEIGHT, MAZE_COLS, MAZE_HEIGHT, MAZE_ROWS,
+    SURFACE_HEIGHT, SURFACE_WIDTH,
 };
 use crate::ui::BadgerMazeStrings;
 
@@ -17,6 +19,10 @@ use crate::ui::BadgerMazeStrings;
 pub const BADGER_MAZE_SURFACE_ID: u32 = 0x5041_434D;
 
 const BG_COLOR: Color = Color::rgb(8, 10, 22);
+const HUD_BG: Color = Color::rgb(6, 8, 18);
+const HUD_BORDER: Color = Color::rgb(34, 72, 168);
+const HUD_LABEL: Color = Color::rgb(148, 168, 206);
+const HUD_VALUE: Color = Color::rgb(248, 250, 255);
 const WALL_BORDER: Color = Color::rgb(42, 104, 255);
 const WALL_BORDER_FLASH: Color = Color::rgb(228, 240, 255);
 const WALL_FILL: Color = Color::rgb(13, 24, 70);
@@ -26,93 +32,387 @@ const POWER_COLOR: Color = Color::rgb(255, 244, 196);
 const PLAYER_COLOR: Color = Color::rgb(255, 218, 10);
 const GAME_OVER_COLOR: Color = Color::rgb(255, 68, 68);
 const OVERLAY_BG: Color = Color::rgb(10, 14, 34);
+const SLOT_BG_IDLE: Color = Color::rgb(14, 18, 40);
+const SLOT_BG_ACTIVE: Color = Color::rgb(24, 34, 72);
+const SLOT_BORDER_IDLE: Color = Color::rgb(52, 76, 128);
+const OVERLAY_DIVIDER: Color = Color::rgb(42, 64, 118);
 const EYE_WHITE: Color = Color::rgb(250, 252, 255);
 const EYE_PUPIL: Color = Color::rgb(18, 44, 170);
 const CHERRY_RED: Color = Color::rgb(236, 44, 58);
 const CHERRY_SHINE: Color = Color::rgb(255, 210, 214);
 const CHERRY_STEM: Color = Color::rgb(78, 214, 96);
 
-/// Centered arcade overlay banner painted directly over the dimmed maze for `Paused` and
-/// `GameOver` phases (immutable, zero-heap, scaled cleanly with the `MediaSurface`).
-#[derive(Clone, Copy)]
-struct PhaseOverlay {
-    label: &'static str,
-    accent: Color,
+/// Formats a `u32` as 6 zero-padded ASCII digits (`000000`..`999999`).
+const fn format_u32_6(val: u32) -> [u8; 6] {
+    let v = if val > 999_999 { 999_999 } else { val };
+    [
+        b'0' + ((v / 100_000) % 10) as u8,
+        b'0' + ((v / 10_000) % 10) as u8,
+        b'0' + ((v / 1_000) % 10) as u8,
+        b'0' + ((v / 100) % 10) as u8,
+        b'0' + ((v / 10) % 10) as u8,
+        b'0' + (v % 10) as u8,
+    ]
 }
 
-impl PhaseOverlay {
+/// Formats a `u16` level as 2 zero-padded ASCII digits (`01`..`99`).
+const fn format_u16_2(val: u16) -> [u8; 2] {
+    let v = if val > 99 { 99 } else { val };
+    [b'0' + ((v / 10) % 10) as u8, b'0' + (v % 10) as u8]
+}
+
+/// Samples a `scale`-scaled 5×7 uppercase ASCII string at `(x, y)` anchored at `(x0, y0)`.
+fn sample_text(text: &[u8], x0: u32, y0: u32, scale: u32, x: u32, y: u32) -> bool {
+    if text.is_empty() || x < x0 || y < y0 {
+        return false;
+    }
+    let glyph_w = 5 * scale;
+    let glyph_h = 7 * scale;
+    let step = 6 * scale;
+    let ty = y - y0;
+    if ty >= glyph_h {
+        return false;
+    }
+    let tx = x - x0;
+    let char_idx = (tx / step) as usize;
+    let Some(&byte) = text.get(char_idx) else {
+        return false;
+    };
+    let in_x = tx % step;
+    if in_x >= glyph_w {
+        return false;
+    }
+    let col = in_x / scale;
+    let row = ty / scale;
+    UppercaseAsciiGlyphs::new()
+        .glyph(byte as char)
+        .is_some_and(|glyph| glyph.is_lit(col, row))
+}
+
+const fn text_pixel_width(len: usize, scale: u32) -> u32 {
+    if len == 0 {
+        return 0;
+    }
+    (len as u32).saturating_mul(6 * scale).saturating_sub(scale)
+}
+
+/// Samples the classic arcade top HUD strip (`0..304` × `0..24`).
+fn sample_hud(session: &BadgerMazeSession, x: u32, y: u32) -> Color {
+    if y == u32::from(HUD_HEIGHT) - 1 {
+        return HUD_BORDER;
+    }
+    let strings = BadgerMazeStrings::for_language(session.language());
+
+    // Row 1: Labels (`y = 3..10`).
+    if (3..10).contains(&y) {
+        if sample_text(strings.hud_score().as_bytes(), 6, 3, 1, x, y)
+            || sample_text(strings.hud_level().as_bytes(), 192, 3, 1, x, y)
+            || sample_text(strings.hud_lives().as_bytes(), 230, 3, 1, x, y)
+        {
+            return HUD_LABEL;
+        }
+        if sample_text(strings.hud_high_score().as_bytes(), 82, 3, 1, x, y) {
+            return PLAYER_COLOR;
+        }
+        return HUD_BG;
+    }
+
+    // Row 2: Live numeric values + mini Pac-Man life icons (`y = 13..20`).
+    if (13..20).contains(&y) {
+        let score_digits = format_u32_6(session.score());
+        if sample_text(&score_digits, 6, 13, 1, x, y) {
+            return HUD_VALUE;
+        }
+
+        let best_digits = format_u32_6(session.high_score());
+        if sample_text(&best_digits, 82, 13, 1, x, y) {
+            return PLAYER_COLOR;
+        }
+        if let Some(top) = session.high_scores().top_entry() {
+            if session.high_score() == top.score()
+                && sample_text(top.name().as_str().as_bytes(), 122, 13, 1, x, y)
+            {
+                return PLAYER_COLOR;
+            }
+        }
+
+        let level_digits = format_u16_2(session.level());
+        if sample_text(&level_digits, 192, 13, 1, x, y) {
+            return HUD_VALUE;
+        }
+
+        // Mini 7×7 Pac-Man life icons (`x = 230..285`, up to 5 lives).
+        let lives = usize::from(session.lives().min(MAX_LIVES));
+        for i in 0..lives {
+            let cx = 233 + (i as i32) * 11;
+            let cy = 16i32;
+            let dx = (x as i32) - cx;
+            let dy = (y as i32) - cy;
+            if dx * dx + dy * dy <= 10 && !(dx > 0 && dy.abs() * 2 < dx) {
+                return PLAYER_COLOR;
+            }
+        }
+    }
+
+    HUD_BG
+}
+
+/// Centered arcade overlay painted directly over the dimmed maze for `Paused`, `NameEntry`, and
+/// `GameOver` phases (zero-heap, scaled cleanly with the `MediaSurface`).
+fn sample_phase_overlay(session: &BadgerMazeSession, x: u32, my: u32) -> Option<Color> {
+    match session.phase() {
+        GamePhase::Paused => sample_simple_banner(
+            BadgerMazeStrings::for_language(session.language()).overlay_label(GamePhase::Paused)?,
+            PLAYER_COLOR,
+            x,
+            my,
+        ),
+        GamePhase::NameEntry => sample_name_entry_overlay(session, x, my),
+        GamePhase::GameOver => {
+            if session.high_scores().count() == 0 {
+                sample_simple_banner(
+                    BadgerMazeStrings::for_language(session.language())
+                        .overlay_label(GamePhase::GameOver)?,
+                    GAME_OVER_COLOR,
+                    x,
+                    my,
+                )
+            } else {
+                sample_game_over_hall_overlay(session, x, my)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn has_phase_overlay(phase: GamePhase) -> bool {
+    matches!(
+        phase,
+        GamePhase::Paused | GamePhase::NameEntry | GamePhase::GameOver
+    )
+}
+
+fn sample_simple_banner(label: &'static str, accent: Color, x: u32, my: u32) -> Option<Color> {
     const GLYPH_SCALE: u32 = 3;
-    const GLYPH_W: u32 = 5 * Self::GLYPH_SCALE;
-    const GLYPH_H: u32 = 7 * Self::GLYPH_SCALE;
-    const GLYPH_STEP: u32 = 6 * Self::GLYPH_SCALE;
+    const GLYPH_H: u32 = 7 * GLYPH_SCALE;
     const BORDER: u32 = 2;
     const PAD_X: u32 = 16;
     const PAD_Y: u32 = 12;
 
-    const fn new(label: &'static str, accent: Color) -> Self {
-        Self { label, accent }
+    if label.is_empty() {
+        return None;
+    }
+    let text_w = text_pixel_width(label.len(), GLYPH_SCALE);
+    let box_w = text_w.saturating_add(PAD_X * 2);
+    let box_h = GLYPH_H.saturating_add(PAD_Y * 2);
+    let box_x = u32::from(SURFACE_WIDTH).saturating_sub(box_w) / 2;
+    let box_y = u32::from(MAZE_HEIGHT).saturating_sub(box_h) / 2;
+
+    if x < box_x || x >= box_x + box_w || my < box_y || my >= box_y + box_h {
+        return None;
+    }
+    let lx = x - box_x;
+    let ly = my - box_y;
+    if lx < BORDER || lx >= box_w - BORDER || ly < BORDER || ly >= box_h - BORDER {
+        return Some(accent);
+    }
+    if sample_text(label.as_bytes(), PAD_X, PAD_Y, GLYPH_SCALE, lx, ly) {
+        return Some(accent);
+    }
+    Some(OVERLAY_BG)
+}
+
+fn sample_name_entry_overlay(session: &BadgerMazeSession, x: u32, my: u32) -> Option<Color> {
+    const BOX_W: u32 = 248;
+    const BOX_H: u32 = 148;
+    const BORDER: u32 = 2;
+    const SLOT_W: u32 = 26;
+    const SLOT_H: u32 = 30;
+    const SLOT_GAP: u32 = 6;
+    const SLOTS_TOTAL_W: u32 =
+        (MAX_PLAYER_NAME_LEN as u32) * SLOT_W + ((MAX_PLAYER_NAME_LEN as u32) - 1) * SLOT_GAP;
+    const SLOTS_X0: u32 = (BOX_W - SLOTS_TOTAL_W) / 2;
+    const SLOTS_Y0: u32 = 70;
+
+    let box_x = (u32::from(SURFACE_WIDTH) - BOX_W) / 2;
+    let box_y = (u32::from(MAZE_HEIGHT) - BOX_H) / 2;
+    if x < box_x || x >= box_x + BOX_W || my < box_y || my >= box_y + BOX_H {
+        return None;
     }
 
-    fn for_session(session: &BadgerMazeSession) -> Option<Self> {
-        let phase = session.phase();
-        let label = BadgerMazeStrings::for_language(session.language()).overlay_label(phase)?;
-        let accent = match phase {
-            GamePhase::GameOver => GAME_OVER_COLOR,
-            _ => PLAYER_COLOR,
-        };
-        Some(Self::new(label, accent))
+    let lx = x - box_x;
+    let ly = my - box_y;
+    if !(BORDER..BOX_W - BORDER).contains(&lx) || !(BORDER..BOX_H - BORDER).contains(&ly) {
+        return Some(PLAYER_COLOR);
     }
 
-    fn sample(self, x: u32, y: u32) -> Option<Color> {
-        let chars = self.label.len() as u32;
-        if chars == 0 {
-            return None;
-        }
-        let text_w = chars
-            .saturating_mul(Self::GLYPH_STEP)
-            .saturating_sub(Self::GLYPH_SCALE);
-        let box_w = text_w.saturating_add(Self::PAD_X * 2);
-        let box_h = Self::GLYPH_H.saturating_add(Self::PAD_Y * 2);
-        let box_x = u32::from(SURFACE_WIDTH).saturating_sub(box_w) / 2;
-        let box_y = u32::from(SURFACE_HEIGHT).saturating_sub(box_h) / 2;
+    let strings = BadgerMazeStrings::for_language(session.language());
 
-        if x < box_x || x >= box_x + box_w || y < box_y || y >= box_y + box_h {
-            return None;
-        }
+    // Title ("NEW HIGH SCORE!" / "NEUER REKORD!") at scale 2.
+    let title = strings.entry_title().as_bytes();
+    let title_x = (BOX_W.saturating_sub(text_pixel_width(title.len(), 2))) / 2;
+    if sample_text(title, title_x, 12, 2, lx, ly) {
+        return Some(PLAYER_COLOR);
+    }
 
-        let lx = x - box_x;
-        let ly = y - box_y;
-        if lx < Self::BORDER
-            || lx >= box_w - Self::BORDER
-            || ly < Self::BORDER
-            || ly >= box_h - Self::BORDER
-        {
-            return Some(self.accent);
-        }
+    // Achieved score line (`SCORE 001250`).
+    let score_label = strings.hud_score().as_bytes();
+    let digits = format_u32_6(session.score());
+    let mut score_line = [b' '; 14];
+    let sl = score_label.len().min(7);
+    score_line[..sl].copy_from_slice(&score_label[..sl]);
+    score_line[sl] = b' ';
+    score_line[sl + 1..sl + 7].copy_from_slice(&digits);
+    let score_len = sl + 7;
+    let score_x = (BOX_W.saturating_sub(text_pixel_width(score_len, 1))) / 2;
+    if sample_text(&score_line[..score_len], score_x, 34, 1, lx, ly) {
+        return Some(HUD_VALUE);
+    }
 
-        if (Self::PAD_X..Self::PAD_X + text_w).contains(&lx)
-            && (Self::PAD_Y..Self::PAD_Y + Self::GLYPH_H).contains(&ly)
-        {
-            let tx = lx - Self::PAD_X;
-            let ty = ly - Self::PAD_Y;
-            let char_idx = (tx / Self::GLYPH_STEP) as usize;
-            let in_char_x = tx % Self::GLYPH_STEP;
-            if in_char_x < Self::GLYPH_W {
-                if let Some(&byte) = self.label.as_bytes().get(char_idx) {
-                    let col = in_char_x / Self::GLYPH_SCALE;
-                    let row = ty / Self::GLYPH_SCALE;
-                    if UppercaseAsciiGlyphs::new()
-                        .glyph(byte as char)
-                        .is_some_and(|glyph| glyph.is_lit(col, row))
-                    {
-                        return Some(self.accent);
-                    }
+    // Prompt ("ENTER YOUR NAME" / "NAME EINGEBEN").
+    let prompt = strings.entry_prompt().as_bytes();
+    let prompt_x = (BOX_W.saturating_sub(text_pixel_width(prompt.len(), 1))) / 2;
+    if sample_text(prompt, prompt_x, 48, 1, lx, ly) {
+        return Some(HUD_LABEL);
+    }
+
+    // 6 interactive character boxes with active cursor highlight + up/down arrows.
+    let entry = session.name_entry();
+    let chars = entry.chars();
+    let cursor = entry.cursor();
+    for (i, &ch) in chars.iter().enumerate() {
+        let sx = SLOTS_X0 + (i as u32) * (SLOT_W + SLOT_GAP);
+        let is_active = i == cursor;
+        if is_active {
+            // Up triangle above active slot (`ly = 62..66`) and down triangle below (`ly = 104..108`).
+            let cx = sx + SLOT_W / 2;
+            if (62..66).contains(&ly) {
+                let half = ly - 62;
+                if lx + half >= cx && lx <= cx + half {
+                    return Some(PLAYER_COLOR);
+                }
+            }
+            if (104..108).contains(&ly) {
+                let half = 107 - ly;
+                if lx + half >= cx && lx <= cx + half {
+                    return Some(PLAYER_COLOR);
                 }
             }
         }
-
-        Some(OVERLAY_BG)
+        if (sx..sx + SLOT_W).contains(&lx) && (SLOTS_Y0..SLOTS_Y0 + SLOT_H).contains(&ly) {
+            let bx = lx - sx;
+            let by = ly - SLOTS_Y0;
+            let b_thick = if is_active { 2 } else { 1 };
+            if bx < b_thick || bx >= SLOT_W - b_thick || by < b_thick || by >= SLOT_H - b_thick {
+                return Some(if is_active {
+                    PLAYER_COLOR
+                } else {
+                    SLOT_BORDER_IDLE
+                });
+            }
+            let glyph_x0 = (SLOT_W - 10) / 2;
+            let glyph_y0 = (SLOT_H - 14) / 2;
+            if ch != b' ' && sample_text(&[ch], glyph_x0, glyph_y0, 2, bx, by) {
+                return Some(if is_active { PLAYER_COLOR } else { HUD_VALUE });
+            }
+            return Some(if is_active {
+                SLOT_BG_ACTIVE
+            } else {
+                SLOT_BG_IDLE
+            });
+        }
     }
+
+    // Bottom confirm hint ("OK: START / ENTER").
+    let hint = strings.entry_hint().as_bytes();
+    let hint_x = (BOX_W.saturating_sub(text_pixel_width(hint.len(), 1))) / 2;
+    if sample_text(hint, hint_x, 126, 1, lx, ly) {
+        return Some(HUD_LABEL);
+    }
+
+    Some(OVERLAY_BG)
+}
+
+fn sample_game_over_hall_overlay(session: &BadgerMazeSession, x: u32, my: u32) -> Option<Color> {
+    const BOX_W: u32 = 248;
+    const BOX_H: u32 = 166;
+    const BORDER: u32 = 2;
+
+    let box_x = (u32::from(SURFACE_WIDTH) - BOX_W) / 2;
+    let box_y = (u32::from(MAZE_HEIGHT) - BOX_H) / 2;
+    if x < box_x || x >= box_x + BOX_W || my < box_y || my >= box_y + BOX_H {
+        return None;
+    }
+
+    let lx = x - box_x;
+    let ly = my - box_y;
+    if !(BORDER..BOX_W - BORDER).contains(&lx) || !(BORDER..BOX_H - BORDER).contains(&ly) {
+        return Some(GAME_OVER_COLOR);
+    }
+
+    let strings = BadgerMazeStrings::for_language(session.language());
+
+    // Big red "GAME OVER" header (scale 3).
+    let title = b"GAME OVER";
+    let title_x = (BOX_W.saturating_sub(text_pixel_width(title.len(), 3))) / 2;
+    if sample_text(title, title_x, 12, 3, lx, ly) {
+        return Some(GAME_OVER_COLOR);
+    }
+
+    // "HIGH SCORES" subtitle + thin divider.
+    let hall = strings.hall_title().as_bytes();
+    let hall_x = (BOX_W.saturating_sub(text_pixel_width(hall.len(), 1))) / 2;
+    if sample_text(hall, hall_x, 42, 1, lx, ly) {
+        return Some(PLAYER_COLOR);
+    }
+    if ly == 53 && (16..BOX_W - 16).contains(&lx) {
+        return Some(OVERLAY_DIVIDER);
+    }
+
+    // Top-5 Hall of Fame rows (`1. PLAYER  012400  L02`).
+    let entries = session.high_scores().entries();
+    let highlight = session.last_high_score_rank();
+    for (idx, slot) in entries.iter().enumerate().take(HIGH_SCORE_SLOTS) {
+        let Some(entry) = slot else {
+            break;
+        };
+        let row_y = 60 + (idx as u32) * 16;
+        if ly >= row_y && ly < row_y + 7 {
+            let mut row = [b' '; 22];
+            row[0] = b'1' + (idx as u8);
+            row[1] = b'.';
+            let name_val = entry.name();
+            let name = name_val.as_str().as_bytes();
+            let nlen = name.len().min(MAX_PLAYER_NAME_LEN);
+            row[3..3 + nlen].copy_from_slice(&name[..nlen]);
+            let digits = format_u32_6(entry.score());
+            row[11..17].copy_from_slice(&digits);
+            row[19] = b'L';
+            let lvl = format_u16_2(entry.level());
+            row[20..22].copy_from_slice(&lvl);
+
+            let row_x = (BOX_W.saturating_sub(text_pixel_width(row.len(), 1))) / 2;
+            if sample_text(&row, row_x, row_y, 1, lx, ly) {
+                let color = if highlight == Some(idx) {
+                    PLAYER_COLOR
+                } else if idx == 0 {
+                    HUD_VALUE
+                } else {
+                    HUD_LABEL
+                };
+                return Some(color);
+            }
+        }
+    }
+
+    // Bottom restart prompt.
+    let hint = strings.restart_hint().as_bytes();
+    let hint_x = (BOX_W.saturating_sub(text_pixel_width(hint.len(), 1))) / 2;
+    if sample_text(hint, hint_x, 148, 1, lx, ly) {
+        return Some(HUD_LABEL);
+    }
+
+    Some(OVERLAY_BG)
 }
 
 /// Cohesive tile + local-pixel coordinate inside the 19×21 maze grid.
@@ -175,20 +475,22 @@ impl MediaSurfaceSource for BadgerMazeSession {
             return BG_COLOR;
         }
 
-        let overlay = PhaseOverlay::for_session(self);
-        if let Some(banner) = overlay {
-            if let Some(pixel) = banner.sample(x, y) {
-                return pixel;
-            }
+        if y < u32::from(HUD_HEIGHT) {
+            return sample_hud(self, x, y);
+        }
+
+        let my = y - u32::from(HUD_HEIGHT);
+        if let Some(pixel) = sample_phase_overlay(self, x, my) {
+            return pixel;
         }
 
         let px = x as i16;
-        let py = y as i16;
+        let py = my as i16;
         let color = self
             .sample_actor(px, py)
-            .unwrap_or_else(|| self.sample_maze(TilePixel::from_surface(x, y)));
+            .unwrap_or_else(|| self.sample_maze(TilePixel::from_surface(x, my)));
 
-        if overlay.is_some() {
+        if has_phase_overlay(self.phase()) {
             dim_color(color)
         } else {
             color
@@ -217,10 +519,24 @@ impl MediaSurfaceSource for BadgerMazeSession {
         }
 
         let row_out = &mut out[..valid_len];
+        if y < u32::from(HUD_HEIGHT) {
+            if y == u32::from(HUD_HEIGHT) - 1 {
+                row_out.fill(HUD_BORDER);
+            } else if !(3..10).contains(&y) && !(13..20).contains(&y) {
+                row_out.fill(HUD_BG);
+            } else {
+                for (i, slot) in row_out.iter_mut().enumerate() {
+                    *slot = sample_hud(self, x_start + i as u32, y);
+                }
+            }
+            return;
+        }
+
+        let my = y - u32::from(HUD_HEIGHT);
         let x0 = x_start as usize;
         let x_end = x0 + valid_len;
-        let row = (y >> 4) as usize;
-        let ly = (y & 15) as u8;
+        let row = (my >> 4) as usize;
+        let ly = (my & 15) as u8;
         let tick = self.tick_counter();
         let layout = MazeLayout::new();
         let wall_border =
@@ -288,8 +604,8 @@ impl MediaSurfaceSource for BadgerMazeSession {
         // 2. Sparse actor overlay: only test actors whose 15-pixel vertical bounding box overlaps
         //    this scanline (in reverse priority order: player first, then ghosts 3..=0, matching
         //    `sample_actor`'s ghosts 0..4 > player priority).
-        let py = y as i16;
-        if self.phase() != GamePhase::GameOver {
+        let py = my as i16;
+        if !matches!(self.phase(), GamePhase::NameEntry | GamePhase::GameOver) {
             let cx = self.player_pos().x();
             let cy = self.player_pos().y();
             if (py - cy).abs() <= 7 {
@@ -322,11 +638,11 @@ impl MediaSurfaceSource for BadgerMazeSession {
             }
         }
 
-        // 3. Optional centered phase overlay (Paused / GameOver) + maze dimming.
-        if let Some(banner) = PhaseOverlay::for_session(self) {
+        // 3. Optional centered phase overlay (Paused / NameEntry / GameOver) + maze dimming.
+        if has_phase_overlay(self.phase()) {
             for (i, slot) in row_out.iter_mut().enumerate() {
                 let px = x_start + i as u32;
-                *slot = banner.sample(px, y).unwrap_or_else(|| dim_color(*slot));
+                *slot = sample_phase_overlay(self, px, my).unwrap_or_else(|| dim_color(*slot));
             }
         }
     }
@@ -343,7 +659,7 @@ impl BadgerMazeSession {
             }
         }
 
-        if self.phase() != GamePhase::GameOver {
+        if !matches!(self.phase(), GamePhase::NameEntry | GamePhase::GameOver) {
             if let Some(c) = sample_player(self, px, py) {
                 return Some(c);
             }

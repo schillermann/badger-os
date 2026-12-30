@@ -14,12 +14,17 @@ use core::ptr::{read_volatile, write_volatile};
 
 use badger_compositor::{Color, Font, Framebuffer, Rect, SystemFont};
 use badger_console::{
-    ConsoleCompositor, ConsoleInput, ConsoleMode, ConsoleSession, ConsoleStatusBar, RenderDirty,
-    UsbLinkSpeed, UsbPollDiag,
+    ConsoleCompositor, ConsoleGameStore, ConsoleInput, ConsoleMode, ConsoleSession,
+    ConsoleStatusBar, RenderDirty, UsbLinkSpeed, UsbPollDiag,
 };
 use badger_rpi::{
-    BoardProfile, FirmwareQueries, HdmiFramebufferInfo, HdmiFramebufferRequest, PixelOrder,
-    PowerDeviceId, PowerState, PropertyMailbox, RpiMmioBus, VideoCoreDisplay,
+    find_mbr_partition, BcmEmmc, BoardProfile, BoundedSd, FirmwareQueries, HdmiFramebufferInfo,
+    HdmiFramebufferRequest, PixelOrder, PowerDeviceId, PowerState, PropertyMailbox, RpiMmioBus,
+    SdBlockDevice, SdFault, VideoCoreDisplay, BADGER_STORE_MBR_TYPE,
+};
+use badger_store::{
+    BlockDevice as StoreBlockDevice, BlockId, DeviceFault, LogStore, ObjectStore, StoreFault,
+    SuperblockFault, BLOCK_SIZE, LOG_START_BLOCK,
 };
 use badger_usb_dwc2::{
     Dwc2Clock, Dwc2DmaBuffer, Dwc2Fault, Dwc2GamepadDriver, Dwc2Host, Dwc2Speed, BCM2835_USB_BASE,
@@ -327,6 +332,128 @@ impl RpiMmioBus for Bcm2835Mmio {
 
     fn aperture_bytes(&self) -> usize {
         self.aperture
+    }
+}
+
+/// Thin adapter bridging any partition-confined [`SdBlockDevice`] to `badger-store`'s
+/// hardware-blind [`StoreBlockDevice`] contract (`R10`, `R12`).
+struct SdStoreDevice<S> {
+    sd: S,
+}
+
+impl<S> SdStoreDevice<S> {
+    const fn new(sd: S) -> Self {
+        Self { sd }
+    }
+}
+
+fn map_sd_fault(fault: SdFault) -> DeviceFault {
+    match fault {
+        SdFault::OutOfRange { sector, capacity } => DeviceFault::OutOfBounds {
+            block: BlockId::new(sector),
+            limit: capacity,
+        },
+        SdFault::ReadOnly => DeviceFault::ReadOnly,
+        SdFault::Timeout => DeviceFault::Timeout,
+        SdFault::HardwareError(_) | SdFault::UnsupportedCard => DeviceFault::IoError,
+    }
+}
+
+impl<S: SdBlockDevice> StoreBlockDevice for SdStoreDevice<S> {
+    fn block_count(&self) -> u64 {
+        self.sd.sector_count()
+    }
+
+    fn read_block(&mut self, id: BlockId, buf: &mut [u8; BLOCK_SIZE]) -> Result<(), DeviceFault> {
+        self.sd.read_sector(id.raw(), buf).map_err(map_sd_fault)
+    }
+
+    fn write_block(&mut self, id: BlockId, buf: &[u8; BLOCK_SIZE]) -> Result<(), DeviceFault> {
+        self.sd.write_sector(id.raw(), buf).map_err(map_sd_fault)
+    }
+
+    fn flush(&mut self) -> Result<(), DeviceFault> {
+        self.sd.flush().map_err(map_sd_fault)
+    }
+}
+
+/// Capacity (in 512-byte blocks) of the Pi Zero `badger-store` in-RAM log index (`128 KiB` store,
+/// up to `16` independent per-game save roots, automatic crash-safe A/B GC).
+const RPI_GAME_STORE_BLOCKS: usize = 256;
+const RPI_GAME_STORE_BATCH: usize = 8;
+const RPI_GAME_STORE_ROOTS: usize = 16;
+const RPI_GAME_STORE_PINS: usize = 4;
+
+type RpiGameLogStore = LogStore<
+    SdStoreDevice<BoundedSd<BcmEmmc<Bcm2835Mmio>>>,
+    RPI_GAME_STORE_BLOCKS,
+    RPI_GAME_STORE_BATCH,
+    RPI_GAME_STORE_ROOTS,
+    RPI_GAME_STORE_PINS,
+>;
+
+fn open_or_format_sd_store(
+    profile: &BoardProfile,
+    uart: &mut Bcm2835Uart0,
+) -> Option<RpiGameLogStore> {
+    let sd_bus = Bcm2835Mmio::with_aperture(profile.emmc_base(), 0x100);
+    let mut emmc = match BcmEmmc::init(sd_bus, 0x0010_0000, 100_000) {
+        Ok(dev) => dev,
+        Err(err) => {
+            let _ = writeln!(uart, "[badger-rpi-zero] SD EMMC init skipped: {err}");
+            return None;
+        }
+    };
+    let part = match find_mbr_partition(&mut emmc, BADGER_STORE_MBR_TYPE) {
+        Ok(p) => p,
+        Err(err) => {
+            let _ = writeln!(
+                uart,
+                "[badger-rpi-zero] no badger-store MBR partition (type 0xBA): {err}"
+            );
+            return None;
+        }
+    };
+    let max_sectors = (RPI_GAME_STORE_BLOCKS as u64) + LOG_START_BLOCK.raw();
+    let bounded_sectors = part.sector_count().min(max_sectors);
+    let dev = SdStoreDevice::new(BoundedSd::new(emmc, part.start_lba(), bounded_sectors));
+
+    match RpiGameLogStore::mount(dev) {
+        Ok(store) => {
+            let _ = writeln!(
+                uart,
+                "[badger-rpi-zero] badger-store mounted (LBA {}, {} blocks, gen {})",
+                part.start_lba(),
+                bounded_sectors,
+                store.stats().generation()
+            );
+            Some(store)
+        }
+        Err(StoreFault::Superblock(SuperblockFault::NoValidSuperblock)) => {
+            // Re-init bounded device on the dedicated 0xBA partition and format fresh A/B superblocks.
+            let sd_bus = Bcm2835Mmio::with_aperture(profile.emmc_base(), 0x100);
+            let emmc = BcmEmmc::init(sd_bus, 0x0010_0000, 100_000).ok()?;
+            let dev = SdStoreDevice::new(BoundedSd::new(emmc, part.start_lba(), bounded_sectors));
+            match RpiGameLogStore::format(dev, 8) {
+                Ok(store) => {
+                    let _ = writeln!(
+                        uart,
+                        "[badger-rpi-zero] badger-store formatted (LBA {}, {} blocks)",
+                        part.start_lba(),
+                        bounded_sectors
+                    );
+                    Some(store)
+                }
+                Err(err) => {
+                    let _ = writeln!(uart, "[badger-rpi-zero] badger-store format failed: {err}");
+                    None
+                }
+            }
+        }
+        Err(err) => {
+            let _ = writeln!(uart, "[badger-rpi-zero] badger-store mount skipped: {err}");
+            None
+        }
     }
 }
 
@@ -993,9 +1120,10 @@ pub extern "C" fn kmain() -> ! {
     );
     arm_clock.apply_logged(ConsoleMode::Launcher, &mut uart);
 
-    // Power on the BCM2835 DWC2 USB-OTG controller via VideoCore before probing USB gamepads.
+    // Power on the BCM2835 SD card & DWC2 USB-OTG controllers via VideoCore before probing.
     {
         let mut fw = FirmwareQueries::new(&mut slot_mbox, 0);
+        let _ = fw.set_power_state(PowerDeviceId::SdCard, PowerState::On);
         match fw.set_power_state(PowerDeviceId::UsbHcd, PowerState::On) {
             Ok(state) => {
                 let _ = writeln!(uart, "[badger-rpi-zero] USB HCD power state={state:#x}");
@@ -1022,6 +1150,26 @@ pub extern "C" fn kmain() -> ! {
     let mut shadow_fb = ShadowHdmiFb::try_for(fb_info);
     let mut session = ConsoleSession::new();
     session.set_build_version(BUILD_VERSION);
+
+    // Mount dedicated MBR type-0xBA `badger-store` partition for per-game crash-safe save data.
+    let mut game_store = open_or_format_sd_store(&profile, &mut uart);
+    if let Some(ref mut store) = game_store {
+        match ConsoleGameStore::new(store).load_badger_maze_scores() {
+            Ok(table) => {
+                if table.count() > 0 {
+                    session.set_badger_maze_high_scores(table);
+                    let _ = writeln!(
+                        uart,
+                        "[badger-rpi-zero] Badger Maze high scores loaded ({} entries)",
+                        table.count()
+                    );
+                }
+            }
+            Err(err) => {
+                let _ = writeln!(uart, "[badger-rpi-zero] high-score load note: {err}");
+            }
+        }
+    }
     let compositor = ConsoleCompositor::new();
     let mut clock = Bcm2835Clock::new();
     let mut active_page: u32 = 0;
@@ -1178,6 +1326,24 @@ pub extern "C" fn kmain() -> ! {
 
         let _ = session.tick(now_ms);
         arm_clock.apply_logged(session.mode(), &mut uart);
+
+        if let Some(table) = session.take_dirty_badger_maze_scores() {
+            if let Some(ref mut store) = game_store {
+                match ConsoleGameStore::new(store).save_badger_maze_scores(table) {
+                    Ok(receipt) => {
+                        let _ = writeln!(
+                            uart,
+                            "[badger-rpi-zero] badger-store saved Badger Maze ({} entries, gen {})",
+                            table.count(),
+                            receipt.generation()
+                        );
+                    }
+                    Err(err) => {
+                        let _ = writeln!(uart, "[badger-rpi-zero] badger-store save note: {err}");
+                    }
+                }
+            }
+        }
 
         if session.take_power_off_request() {
             power_off_bcm2835(&profile, &mut display, &mut uart);

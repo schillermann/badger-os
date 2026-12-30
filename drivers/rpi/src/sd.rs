@@ -10,6 +10,87 @@ use crate::mmio::RpiMmioBus;
 
 /// Standard SD / EMMC sector size in bytes (`512`).
 pub const SD_SECTOR_BYTES: usize = 512;
+/// Dedicated MBR partition type identifying a Badger OS `badger-store` partition (`0xBA`).
+pub const BADGER_STORE_MBR_TYPE: u8 = 0xBA;
+
+/// Immutable MBR primary partition bounds (`[start_lba .. start_lba + sector_count)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MbrPartition {
+    partition_type: u8,
+    start_lba: u64,
+    sector_count: u64,
+}
+
+impl MbrPartition {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(partition_type: u8, start_lba: u64, sector_count: u64) -> Self {
+        Self {
+            partition_type,
+            start_lba,
+            sector_count,
+        }
+    }
+
+    /// MBR partition type byte (e.g. [`BADGER_STORE_MBR_TYPE`]).
+    #[must_use]
+    pub const fn partition_type(self) -> u8 {
+        self.partition_type
+    }
+
+    /// Starting 512-byte sector index (`LBA`).
+    #[must_use]
+    pub const fn start_lba(self) -> u64 {
+        self.start_lba
+    }
+
+    /// Total 512-byte sectors belonging to this partition.
+    #[must_use]
+    pub const fn sector_count(self) -> u64 {
+        self.sector_count
+    }
+}
+
+/// Scans MBR sector `0` on `sd` for a primary partition matching `partition_type` (e.g.
+/// [`BADGER_STORE_MBR_TYPE`] for a dedicated `badger-store` partition) without ever touching the
+/// FAT32 boot partition or unpartitioned gaps (`G5`, `R12`).
+pub fn find_mbr_partition<S: SdBlockDevice>(
+    sd: &mut S,
+    partition_type: u8,
+) -> Result<MbrPartition, SdFault> {
+    if partition_type == 0 {
+        return Err(SdFault::UnsupportedCard);
+    }
+    let mut mbr = [0u8; SD_SECTOR_BYTES];
+    sd.read_sector(0, &mut mbr)?;
+    if mbr[510] != 0x55 || mbr[511] != 0xAA {
+        return Err(SdFault::UnsupportedCard);
+    }
+
+    for slot in 0..4usize {
+        let base = 446 + slot * 16;
+        let ptype = mbr[base + 4];
+        let start_lba =
+            u32::from_le_bytes([mbr[base + 8], mbr[base + 9], mbr[base + 10], mbr[base + 11]]);
+        let sector_count = u32::from_le_bytes([
+            mbr[base + 12],
+            mbr[base + 13],
+            mbr[base + 14],
+            mbr[base + 15],
+        ]);
+        if ptype == partition_type && start_lba > 0 && sector_count > 0 {
+            return Ok(MbrPartition::new(
+                ptype,
+                u64::from(start_lba),
+                u64::from(sector_count),
+            ));
+        }
+    }
+    Err(SdFault::OutOfRange {
+        sector: 0,
+        capacity: sd.sector_count(),
+    })
+}
 
 /// BCM2835 / BCM2711 EMMC / EMMC2 register byte offsets.
 pub mod reg {
@@ -192,12 +273,17 @@ impl<B: RpiMmioBus> BcmEmmc<B> {
         bus.write_u32(reg::CONTROL1, reg::C1_SRST_HC);
         Self::wait_clear(&bus, reg::CONTROL1, reg::C1_SRST_HC, poll_budget)?;
 
-        // 2. Enable internal & SD clock
-        bus.write_u32(reg::CONTROL1, reg::C1_CLK_INTLEN | (0x0e << 16));
+        // 2. Enable internal & SD clock at <= 400 kHz identification divider (`CLK_FREQ8 = 0x80`).
+        const INIT_CLK_DIV: u32 = 0x80 << 8;
+        const DATA_CLK_DIV: u32 = 0x04 << 8;
+        bus.write_u32(
+            reg::CONTROL1,
+            reg::C1_CLK_INTLEN | INIT_CLK_DIV | (0x0e << 16),
+        );
         Self::wait_set(&bus, reg::CONTROL1, reg::C1_CLK_STABLE, poll_budget)?;
         bus.write_u32(
             reg::CONTROL1,
-            reg::C1_CLK_INTLEN | reg::C1_CLK_EN | (0x0e << 16),
+            reg::C1_CLK_INTLEN | reg::C1_CLK_EN | INIT_CLK_DIV | (0x0e << 16),
         );
         bus.write_u32(reg::IRPT_MASK, 0xffff_ffff);
         bus.write_u32(reg::IRPT_EN, 0);
@@ -248,6 +334,17 @@ impl<B: RpiMmioBus> BcmEmmc<B> {
             SD_SECTOR_BYTES as u32,
             poll_budget,
         )?;
+
+        // 8. Switch SD clock to fast data-transfer divider once card is selected.
+        bus.write_u32(
+            reg::CONTROL1,
+            reg::C1_CLK_INTLEN | DATA_CLK_DIV | (0x0e << 16),
+        );
+        Self::wait_set(&bus, reg::CONTROL1, reg::C1_CLK_STABLE, poll_budget)?;
+        bus.write_u32(
+            reg::CONTROL1,
+            reg::C1_CLK_INTLEN | reg::C1_CLK_EN | DATA_CLK_DIV | (0x0e << 16),
+        );
 
         Ok(Self {
             bus,
@@ -887,5 +984,37 @@ mod tests {
         assert_eq!(ro.write_sector(0, &payload), Err(SdFault::ReadOnly));
         ro.read_sector(2, &mut readback).unwrap();
         assert_eq!(readback, payload);
+    }
+
+    #[test]
+    fn mbr_partition_discovery_locates_badger_store_partition_and_rejects_missing_or_invalid() {
+        let mut card = FakeSdCard::<128>::new();
+        // Unformatted card without 0x55AA MBR signature is rejected.
+        assert_eq!(
+            find_mbr_partition(&mut card, BADGER_STORE_MBR_TYPE),
+            Err(SdFault::UnsupportedCard)
+        );
+
+        // MBR with only FAT32 boot partition (0x0C) does not match BADGER_STORE_MBR_TYPE.
+        let mut mbr = [0u8; SD_SECTOR_BYTES];
+        mbr[446 + 4] = 0x0C; // Partition 1: FAT32 boot
+        mbr[446 + 8..446 + 12].copy_from_slice(&2048u32.to_le_bytes());
+        mbr[446 + 12..446 + 16].copy_from_slice(&65_536u32.to_le_bytes());
+        mbr[510] = 0x55;
+        mbr[511] = 0xAA;
+        card.write_sector(0, &mbr).unwrap();
+        assert!(find_mbr_partition(&mut card, BADGER_STORE_MBR_TYPE).is_err());
+
+        // Partition 2: dedicated Badger OS `badger-store` partition (type 0xBA).
+        let p2 = 446 + 16;
+        mbr[p2 + 4] = BADGER_STORE_MBR_TYPE;
+        mbr[p2 + 8..p2 + 12].copy_from_slice(&67_584u32.to_le_bytes());
+        mbr[p2 + 12..p2 + 16].copy_from_slice(&4096u32.to_le_bytes());
+        card.write_sector(0, &mbr).unwrap();
+
+        assert_eq!(
+            find_mbr_partition(&mut card, BADGER_STORE_MBR_TYPE),
+            Ok(MbrPartition::new(BADGER_STORE_MBR_TYPE, 67_584, 4096))
+        );
     }
 }

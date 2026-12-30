@@ -37,10 +37,6 @@ const DE_HINTS: &[KeyHint] = &[
 /// Immutable localized UI copy for Badger Maze (`EN` default + `DE` translation).
 #[derive(Clone, Copy, Debug)]
 pub struct BadgerMazeStrings {
-    score_label: &'static str,
-    best_label: &'static str,
-    level_label: &'static str,
-    lives_label: &'static str,
     pause_btn: &'static str,
     resume_btn: &'static str,
     new_game_btn: &'static str,
@@ -57,17 +53,23 @@ pub struct BadgerMazeStrings {
     status_paused: &'static str,
     status_dying: &'static str,
     status_level_clear: &'static str,
+    status_name_entry: &'static str,
     status_game_over: &'static str,
+    hud_score: &'static str,
+    hud_high_score: &'static str,
+    hud_level: &'static str,
+    hud_lives: &'static str,
+    entry_title: &'static str,
+    entry_prompt: &'static str,
+    entry_hint: &'static str,
+    hall_title: &'static str,
+    restart_hint: &'static str,
     sheet: ShortcutSheet,
 }
 
 impl BadgerMazeStrings {
     /// English strings (default fallback).
     pub const EN: Self = Self {
-        score_label: "SCORE",
-        best_label: "BEST",
-        level_label: "LVL",
-        lives_label: "LIVES",
         pause_btn: "Pause",
         resume_btn: "Resume",
         new_game_btn: "New Game",
@@ -84,16 +86,22 @@ impl BadgerMazeStrings {
         status_paused: "PAUSED",
         status_dying: "CAUGHT BY A GHOST!",
         status_level_clear: "LEVEL CLEAR! NEXT MAZE...",
+        status_name_entry: "NEW HIGH SCORE",
         status_game_over: "GAME OVER",
+        hud_score: "SCORE",
+        hud_high_score: "HIGH SCORE",
+        hud_level: "LVL",
+        hud_lives: "LIVES",
+        entry_title: "NEW HIGH SCORE!",
+        entry_prompt: "ENTER YOUR NAME",
+        entry_hint: "OK: START / ENTER",
+        hall_title: "HIGH SCORES",
+        restart_hint: "START / ENTER",
         sheet: ShortcutSheet::new("BADGER MAZE", EN_HINTS),
     };
 
     /// German strings (`de`).
     pub const DE: Self = Self {
-        score_label: "PUNKTE",
-        best_label: "REKORD",
-        level_label: "LVL",
-        lives_label: "LEBEN",
         pause_btn: "Pause",
         resume_btn: "Weiter",
         new_game_btn: "Neues Spiel",
@@ -110,7 +118,17 @@ impl BadgerMazeStrings {
         status_paused: "PAUSIERT",
         status_dying: "VON EINEM GEIST ERWISCHT!",
         status_level_clear: "LEVEL GESCHAFFT! NAECHSTES...",
+        status_name_entry: "NEUER REKORD",
         status_game_over: "GAME OVER",
+        hud_score: "PUNKTE",
+        hud_high_score: "HIGH SCORE",
+        hud_level: "LVL",
+        hud_lives: "LEBEN",
+        entry_title: "NEUER REKORD!",
+        entry_prompt: "NAME EINGEBEN",
+        entry_hint: "OK: START / ENTER",
+        hall_title: "HIGH SCORES",
+        restart_hint: "START / ENTER",
         sheet: ShortcutSheet::new("BADGER MAZE", DE_HINTS),
     };
 
@@ -133,9 +151,46 @@ impl BadgerMazeStrings {
     pub const fn overlay_label(self, phase: GamePhase) -> Option<&'static str> {
         match phase {
             GamePhase::Paused => Some(self.status_paused),
+            GamePhase::NameEntry => Some(self.status_name_entry),
             GamePhase::GameOver => Some(self.status_game_over),
             _ => None,
         }
+    }
+
+    pub(crate) const fn hud_score(self) -> &'static str {
+        self.hud_score
+    }
+
+    pub(crate) const fn hud_high_score(self) -> &'static str {
+        self.hud_high_score
+    }
+
+    pub(crate) const fn hud_level(self) -> &'static str {
+        self.hud_level
+    }
+
+    pub(crate) const fn hud_lives(self) -> &'static str {
+        self.hud_lives
+    }
+
+    pub(crate) const fn entry_title(self) -> &'static str {
+        self.entry_title
+    }
+
+    pub(crate) const fn entry_prompt(self) -> &'static str {
+        self.entry_prompt
+    }
+
+    pub(crate) const fn entry_hint(self) -> &'static str {
+        self.entry_hint
+    }
+
+    pub(crate) const fn hall_title(self) -> &'static str {
+        self.hall_title
+    }
+
+    pub(crate) const fn restart_hint(self) -> &'static str {
+        self.restart_hint
     }
 
     const fn mode_label(self, mode: PlayMode) -> &'static str {
@@ -153,7 +208,7 @@ impl BadgerMazeStrings {
             StatusKind::Power => Some(self.status_power),
             StatusKind::Dying => Some(self.status_dying),
             StatusKind::LevelClear => Some(self.status_level_clear),
-            StatusKind::Paused | StatusKind::GameOver => None,
+            StatusKind::Paused | StatusKind::NameEntry | StatusKind::GameOver => None,
         }
     }
 }
@@ -211,20 +266,6 @@ impl UiTreeSource for BadgerMazeUi<'_> {
     fn ui_tree(&mut self) -> Result<UiTree, UiFault> {
         let strings = BadgerMazeStrings::for_language(self.session.language());
 
-        let mut header = LineBuf::<96>::empty();
-        let _ = write!(
-            header,
-            "{} {:05}  {} {:05}  {} {}  {} {}",
-            strings.score_label,
-            self.session.score(),
-            strings.best_label,
-            self.session.high_score(),
-            strings.level_label,
-            self.session.level(),
-            strings.lives_label,
-            self.session.lives(),
-        );
-
         let mut dots_line = LineBuf::<48>::empty();
         let _ = write!(
             dots_line,
@@ -244,8 +285,10 @@ impl UiTreeSource for BadgerMazeUi<'_> {
             strings.sound_on_btn
         };
 
+        // Score, High Score, Level, Lives, Name Entry, and Hall of Fame live directly inside the
+        // `304×360` MediaSurface so TV mode (`badger-console`) and x86_64 Desktop stay identical.
         let tree = UiTree::empty()
-            .with(0, UiNode::heading(header.as_str())?)?
+            .with(0, UiNode::heading("BADGER MAZE")?)?
             .with(
                 0,
                 UiNode::MediaSurface {

@@ -343,9 +343,9 @@ impl ConsoleCompositor {
 
         // Right-aligned gamepad launch badge.
         let cta = if session.language() == LanguageTag::DE {
-            "A: SPIELEN"
+            "START: SPIELEN"
         } else {
-            "A: PLAY"
+            "START: PLAY"
         };
         let cta_w = sub_font.measure_width(cta) + 20 * scale;
         let cta_h = sub_font.line_height() + 10 * scale;

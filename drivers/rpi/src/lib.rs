@@ -46,6 +46,7 @@ pub use mailbox::{
 };
 pub use mmio::{BoundedMmioBus, CountedMmioBus, FakeMmioBus, ReadOnlyMmioBus, RpiMmioBus};
 pub use sd::{
-    BcmEmmc, BoundedSd, CardAddressing, CountedSd, FakeEmmcBus, FakeSdCard, ReadOnlySd, SafeSd,
-    SdBlockDevice, SdCardIdentity, SdFault, SD_SECTOR_BYTES,
+    find_mbr_partition, BcmEmmc, BoundedSd, CardAddressing, CountedSd, FakeEmmcBus, FakeSdCard,
+    MbrPartition, ReadOnlySd, SafeSd, SdBlockDevice, SdCardIdentity, SdFault,
+    BADGER_STORE_MBR_TYPE, SD_SECTOR_BYTES,
 };
