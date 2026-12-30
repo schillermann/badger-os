@@ -28,7 +28,7 @@ Badger OS is built on a strict **Defense-in-Depth** model that brings Rust's com
 * **Language:** Rust (`no_std`)
 * **Target Model:** Architecture-agnostic core + per-ISA Adapters
 * **Reference Hardware Adapter:** `AArch64` (`aarch64-unknown-none`, ARMv8-A, EL1 Kernel / EL0 User Space)
-* **Planned / Supported Platforms:** QEMU (`virt`, `raspi3b`, `raspi4b`), Raspberry Pi (3 / 4 / 5, Zero 2 W), `riscv64`, & hosted Linux simulation adapter
+* **Planned / Supported Platforms:** QEMU (`virt`, `raspi0`, `raspi3b`, `raspi4b`), Raspberry Pi (Zero Rev 1.3, 3 / 4 / 5, Zero 2 W), `x86_64`, `riscv64`, & hosted Linux simulation adapter
 
 ## Project Structure (Monorepo Layout)
 
@@ -36,7 +36,7 @@ Badger OS is built on a strict **Defense-in-Depth** model that brings Rust's com
 ├── docs/           # Architectural specifications & design documents
 ├── kernel/         # Microkernel workspace crates
 │   ├── core/       # Pure, hardware-independent microkernel library (`badger-core`)
-│   └── adapters/   # Architecture & platform adapters (`adapter-aarch64`, `adapter-linux-sim`, `adapter-riscv64`)
+│   └── adapters/   # Architecture & platform adapters (`adapter-aarch64`, `adapter-x86_64`, `adapter-rpi-zero`, `adapter-riscv64`, `adapter-linux-sim`)
 ├── xtask/          # Build, test, and QEMU emulation automation (`cargo xtask`)
 ├── abi/            # Thin user-space syscall, capability & 4 KiB envelope crate (`badger-abi`)
 ├── dma/            # Cache-line/page-aligned DMA typestate & descriptor ring crate (`badger-dma`)
@@ -68,22 +68,29 @@ sudo apt install qemu-system-x86 ovmf xorriso build-essential git qemu-system-mi
 
 ### 2. Rust Toolchain Setup
 
-Add the bare-metal `AArch64` target and LLVM binary utilities to your Rust toolchain:
+Each hardware platform has its own Rust target/component requirements:
 
-```bash
-# Add the bare-metal 64-bit ARM target (required for `run` and `run-gui`)
-rustup target add aarch64-unknown-none
-
-# Install LLVM tools for inspecting ELF binaries and generating raw kernel images (`rust-objcopy`)
-rustup component add llvm-tools-preview
-cargo install cargo-binutils
-```
-
-Optional bare-metal targets for `x86_64` (UEFI & Limine/Eee PC) and `riscv64`:
-
-```bash
-rustup target add x86_64-unknown-none x86_64-unknown-uefi riscv64gc-unknown-none-elf
-```
+* **Shared binary utilities (required for all bare-metal images via `rust-objcopy`):**
+  ```bash
+  rustup component add llvm-tools-preview
+  cargo install cargo-binutils
+  ```
+* **`AArch64` (`run`, `run-gui`, `build`):**
+  ```bash
+  rustup target add aarch64-unknown-none
+  ```
+* **`x86_64` (`usb-image`, `run-x86_64`, `build-limine-x86_64` — see [Section D](#d-bootable-usb-stick-on-real-x86_64-hardware-legacy-bios--uefi)):**
+  ```bash
+  rustup target add x86_64-unknown-none x86_64-unknown-uefi
+  ```
+* **`RISC-V 64` (`run-riscv64`, `build-riscv64`):**
+  ```bash
+  rustup target add riscv64gc-unknown-none-elf
+  ```
+* **Raspberry Pi Zero Rev 1.3 (`build-rpi-zero` — see [Section E](#e-raspberry-pi-zero-rev-13-bcm2835-armv6--badger-arcade-tv-desktop)):**
+  ```bash
+  rustup component add rust-src
+  ```
 
 ## Running & Emulating Badger OS
 
@@ -218,6 +225,49 @@ Badger OS can build a universal hybrid Legacy BIOS + UEFI Limine ISO (`target/ba
      * **Step 1 (Language & Keyboard):** Choose `English (US · QWERTY)` or `Deutsch (DE · QWERTZ)` via keyboard or pointer; the active keyboard layout synchronizes immediately.
      * **Step 2 (Review & Confirm):** Displays a clear localized summary for either a **First Install** (with explicit data-erasure warning for the 4-partition GPT A/B + `badger-store` layout) or a non-destructive **A/B Slot Update** (`A -> B` or `B -> A`, leaving the previous slot and Partition 4 `badger-store` untouched).
      * **Step 3 & 4 (Progress & Completion):** Renders a graphical progress bar during disk write and SHA-256 readback verification, then prompts to remove the USB stick and Restart or Shut Down via ACPI.
+
+### E. Raspberry Pi Zero Rev 1.3 (`BCM2835` ARMv6) — Badger Arcade TV Desktop
+
+Badger OS includes a dedicated bare-metal 32-bit ARMv6 adapter (`adapter-rpi-zero`) that boots **Badger Arcade** (`badger-console`: `badger-maze` and `bomber-badger`) directly to an HDMI TV with USB-OTG gamepad support (`badger-usb-dwc2` + `badger-usb-hid`).
+
+1. **Install prerequisites (required for Raspberry Pi Zero):**
+
+   `armv6-none-eabi` is a Tier-3 Rust target with no prebuilt `core` library, so `cargo xtask build-rpi-zero` builds `core` and `compiler_builtins` via `-Z build-std` and requires `rust-src`, `llvm-tools`, and `cargo-binutils`:
+
+   ```bash
+   rustup component add rust-src llvm-tools-preview
+   cargo install cargo-binutils
+   ```
+
+   *(For optional local QEMU emulation via `qemu-system-arm -M raspi0`, also install `sudo apt install qemu-system-arm`.)*
+
+2. **Build the SD-card boot artifacts (`kernel.img` + `config.txt`):**
+
+   ```bash
+   cargo xtask build-rpi-zero --release
+   ```
+
+   This writes `target/badger-rpi-zero/kernel.img` and `target/badger-rpi-zero/config.txt` (720p60 HDMI TV defaults). By default the adapter renders `640×360` double-buffered and lets the VideoCore HVS scale 2× in hardware to 720p for smooth ARMv6 frame rates (optional Cargo features on `adapter-rpi-zero`: `fb-540p`, `fb-720p`).
+
+3. **Prepare the microSD card (FAT32):**
+
+   Copy the following files to the root of a FAT32-formatted microSD card:
+   * Official Raspberry Pi 1/Zero firmware: `bootcode.bin`, `start.elf`, `fixup.dat`
+   * `target/badger-rpi-zero/kernel.img`
+   * `target/badger-rpi-zero/config.txt`
+
+4. **Boot on TV with a USB-OTG gamepad:**
+
+   * Connect Mini-HDMI to the TV and plug a standard USB HID gamepad into the Micro-USB OTG data port (hot-plugging is detected automatically).
+   * **Controls:** `D-Pad` switches game tiles, `A` launches the selected game, `Start + Select` returns to the Badger Arcade launcher.
+
+5. **Optional: Emulate locally in QEMU (`raspi0`):**
+
+   ```bash
+   qemu-system-arm -M raspi0 -serial stdio -kernel target/badger-rpi-zero/kernel.img
+   ```
+
+   *(For detailed hardware bring-up notes and milestones, see [docs/plans/RPI_ZERO_CONSOLE_DESKTOP_PLAN.md](plans/RPI_ZERO_CONSOLE_DESKTOP_PLAN.md).)*
 
 ## Verification & Quality Gate
 

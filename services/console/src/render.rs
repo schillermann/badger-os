@@ -2,6 +2,7 @@
 //! onto any hardware-blind [`Framebuffer`] (pure black background, game preview tiles with
 //! procedural covers, 3 live gameplay screenshots for the selected tile, and fullscreen gameplay).
 
+use badger_abi::LanguageTag;
 use badger_compositor::{
     Color, Drawable, Font, Framebuffer, MediaSurfaceSource, Rect, RoundedBox, RoundedOutline,
     ScaledFont, SystemFont,
@@ -58,7 +59,7 @@ impl ConsoleCompositor {
         self.render_tiles(session, layout, fb);
         self.render_selected_info(session, layout, fb);
         self.render_screenshots(session, layout, fb);
-        self.render_footer(layout, fb);
+        self.render_footer(session, layout, fb);
     }
 
     fn render_header<F: Framebuffer + ?Sized>(
@@ -89,13 +90,19 @@ impl ConsoleCompositor {
             TEXT_PRIMARY,
         );
 
-        // Connected controller status pill on the right.
-        let pad_label = match session.connected_gamepad_count() {
-            0 => "GAMEPAD: TASTATUR / 0 PADS",
-            1 => "GAMEPAD: 1 VERBUNDEN",
-            2 => "GAMEPAD: 2 VERBUNDEN",
-            3 => "GAMEPAD: 3 VERBUNDEN",
-            _ => "GAMEPAD: 4 VERBUNDEN",
+        // Connected controller status pill on the right (pure TV gamepad copy, no desktop hints).
+        let is_de = session.language() == LanguageTag::DE;
+        let pad_label = match (session.connected_gamepad_count(), is_de) {
+            (0, true) => "KEIN GAMEPAD",
+            (0, false) => "NO GAMEPAD",
+            (1, true) => "GAMEPAD: 1 VERBUNDEN",
+            (1, false) => "GAMEPAD: 1 CONNECTED",
+            (2, true) => "GAMEPAD: 2 VERBUNDEN",
+            (2, false) => "GAMEPAD: 2 CONNECTED",
+            (3, true) => "GAMEPAD: 3 VERBUNDEN",
+            (3, false) => "GAMEPAD: 3 CONNECTED",
+            (_, true) => "GAMEPAD: 4 VERBUNDEN",
+            (_, false) => "GAMEPAD: 4 CONNECTED",
         };
         let label_w = font.measure_width(pad_label);
         let pill_w = label_w + 16 * scale;
@@ -142,7 +149,7 @@ impl ConsoleCompositor {
 
         for (index, &game) in GameId::ALL.iter().enumerate() {
             let placement = layout.tile_placement(index, count, selected);
-            let meta = game.metadata();
+            let meta = game.metadata(session.language());
             let outer = placement.outer();
 
             if placement.is_selected() {
@@ -191,8 +198,12 @@ impl ConsoleCompositor {
             sub_font.paint_text(&mut fb_ref, tag_x, sub_y, meta.tagline(), TEXT_SECONDARY);
         }
 
-        // Right-aligned "SPIELEN" launch badge.
-        let cta = "A / ENTER: SPIELEN";
+        // Right-aligned gamepad launch badge.
+        let cta = if session.language() == LanguageTag::DE {
+            "A: SPIELEN"
+        } else {
+            "A: PLAY"
+        };
         let cta_w = sub_font.measure_width(cta) + 20 * scale;
         let cta_h = sub_font.line_height() + 10 * scale;
         let cta_rect = Rect::new(
@@ -253,7 +264,7 @@ impl ConsoleCompositor {
                 false,
             );
 
-            let caption = game.screenshot_caption(slot);
+            let caption = game.screenshot_caption(slot, session.language());
             let cap_w = font.measure_width(caption);
             let cap_x = card.x() + card.width().saturating_sub(cap_w) / 2;
             font.paint_text(
@@ -266,7 +277,12 @@ impl ConsoleCompositor {
         }
     }
 
-    fn render_footer<F: Framebuffer + ?Sized>(&self, layout: ConsoleLayout, fb: &mut F) {
+    fn render_footer<F: Framebuffer + ?Sized>(
+        &self,
+        session: &ConsoleSession,
+        layout: ConsoleLayout,
+        fb: &mut F,
+    ) {
         let footer = layout.footer();
         let scale = layout.text_scale();
         let font = ScaledFont::new(SystemFont::new(), scale);
@@ -276,8 +292,11 @@ impl ConsoleCompositor {
             Rect::new(footer.x(), footer.y(), footer.width(), 1),
             HEADER_DIVIDER,
         );
-        let text =
-            "D-PAD / PFEILE: KACHEL WAEHLEN    A / ENTER: STARTEN    START+SELECT / ESC: MENUE";
+        let text = if session.language() == LanguageTag::DE {
+            "D-PAD: KACHEL WAEHLEN    A: STARTEN    START+SELECT: MENUE"
+        } else {
+            "D-PAD: SELECT TILE    A: START    START+SELECT: MENU"
+        };
         let text_y = footer.y() + footer.height().saturating_sub(font.line_height()) / 2;
         font.paint_text(&mut fb_ref, footer.x(), text_y, text, TEXT_MUTED);
     }

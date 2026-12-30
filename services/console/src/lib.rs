@@ -142,4 +142,23 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn launcher_localizes_metadata_captions_and_hud_for_de_and_en() {
+        let de = ConsoleSession::with_language(badger_abi::LanguageTag::DE);
+        let en = ConsoleSession::with_language(badger_abi::LanguageTag::EN);
+
+        assert_ne!(
+            de.selected_metadata().subtitle(),
+            en.selected_metadata().subtitle()
+        );
+        assert_ne!(
+            GameId::BadgerMaze.screenshot_caption(0, badger_abi::LanguageTag::DE),
+            GameId::BadgerMaze.screenshot_caption(0, badger_abi::LanguageTag::EN)
+        );
+        assert_ne!(
+            render_checksum(&de, 640, 360).0,
+            render_checksum(&en, 640, 360).0
+        );
+    }
 }

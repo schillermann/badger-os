@@ -19,8 +19,8 @@ pub const COVER_HEIGHT: u32 = 150;
 /// Number of gameplay preview screenshots shown for the selected game tile.
 pub const SCREENSHOT_COUNT: usize = 3;
 
-/// Stable cover art surface ID for Badger Maze (`"PCVR"`).
-pub const BADGER_MAZE_COVER_ID: u32 = 0x5043_5652;
+/// Stable cover art surface ID for Badger Maze (`"BMCV"`).
+pub const BADGER_MAZE_COVER_ID: u32 = 0x424D_4356;
 /// Stable cover art surface ID for Bomber Badger (`"BCVR"`).
 pub const BOMBER_BADGER_COVER_ID: u32 = 0x4243_5652;
 
@@ -37,15 +37,24 @@ impl GameId {
     /// Ordered list of all built-in games in the console launcher.
     pub const ALL: [Self; 2] = [Self::BadgerMaze, Self::BomberBadger];
 
-    /// Immutable display metadata for this game.
+    /// Immutable localized display metadata for this game.
     #[must_use]
-    pub const fn metadata(self) -> GameMetadata {
+    pub fn metadata(self, language: LanguageTag) -> GameMetadata {
+        let is_de = language == LanguageTag::DE;
         match self {
             Self::BadgerMaze => GameMetadata::new(
                 self,
                 "BADGER MAZE",
-                "ARCADE  ·  1 SPIELER",
-                "FRISS ALLE PUNKTE UND WEICHE DEN GEISTERN AUS",
+                if is_de {
+                    "ARCADE  ·  1 SPIELER"
+                } else {
+                    "ARCADE  ·  1 PLAYER"
+                },
+                if is_de {
+                    "FRISS ALLE PUNKTE UND WEICHE DEN GEISTERN AUS"
+                } else {
+                    "EAT EVERY PELLET AND OUTSMART THE GHOSTS"
+                },
                 Color::rgb(0xFF, 0xD2, 0x1E),
                 BADGER_MAZE_COVER_ID,
                 BADGER_MAZE_SURFACE_ID,
@@ -55,8 +64,16 @@ impl GameId {
             Self::BomberBadger => GameMetadata::new(
                 self,
                 "BOMBER BADGER",
-                "ACTION  ·  1-4 SPIELER",
-                "16-BIT-ARENA MIT BIS ZU 4 GAMEPADS ODER CPU-GEGNERN",
+                if is_de {
+                    "ACTION  ·  1-4 SPIELER"
+                } else {
+                    "ACTION  ·  1-4 PLAYERS"
+                },
+                if is_de {
+                    "16-BIT-ARENA MIT BIS ZU 4 GAMEPADS ODER CPU-GEGNERN"
+                } else {
+                    "16-BIT ARENA WITH UP TO 4 GAMEPADS OR CPU RIVALS"
+                },
                 Color::rgb(0xFF, 0x6A, 0x24),
                 BOMBER_BADGER_COVER_ID,
                 BOMBER_BADGER_SURFACE_ID,
@@ -66,16 +83,21 @@ impl GameId {
         }
     }
 
-    /// Short caption for each of the 3 preview screenshots.
+    /// Short localized caption for each of the 3 preview screenshots.
     #[must_use]
-    pub const fn screenshot_caption(self, slot: usize) -> &'static str {
-        match (self, slot) {
-            (Self::BadgerMaze, 0) => "LABYRINTH START",
-            (Self::BadgerMaze, 1) => "GEISTERJAGD",
-            (Self::BadgerMaze, _) => "POWER-PELLET",
-            (Self::BomberBadger, 0) => "ARENA START",
-            (Self::BomberBadger, 1) => "BOMBEN LEGEN",
-            (Self::BomberBadger, _) => "EXPLOSIONEN",
+    pub fn screenshot_caption(self, slot: usize, language: LanguageTag) -> &'static str {
+        let is_de = language == LanguageTag::DE;
+        match (self, slot, is_de) {
+            (Self::BadgerMaze, 0, true) => "LABYRINTH START",
+            (Self::BadgerMaze, 0, false) => "MAZE START",
+            (Self::BadgerMaze, 1, true) => "GEISTERJAGD",
+            (Self::BadgerMaze, 1, false) => "GHOST CHASE",
+            (Self::BadgerMaze, _, _) => "POWER-PELLET",
+            (Self::BomberBadger, 0, _) => "ARENA START",
+            (Self::BomberBadger, 1, true) => "BOMBEN LEGEN",
+            (Self::BomberBadger, 1, false) => "DROP BOMBS",
+            (Self::BomberBadger, _, true) => "EXPLOSIONEN",
+            (Self::BomberBadger, _, false) => "EXPLOSIONS",
         }
     }
 }
@@ -364,11 +386,11 @@ fn sample_badger_maze_cover(x: u32, y: u32) -> Color {
         }
     }
 
-    // Large iconic Badger Maze on the left (center 56, 58, radius 26) chomping right.
-    let pm_cx = 56i32;
-    let pm_cy = 58i32;
-    let dx = x as i32 - pm_cx;
-    let dy = y as i32 - pm_cy;
+    // Large iconic Badger Maze hero on the left (center 56, 58, radius 26) chomping right.
+    let hero_cx = 56i32;
+    let hero_cy = 58i32;
+    let dx = x as i32 - hero_cx;
+    let dy = y as i32 - hero_cy;
     let dist2 = dx * dx + dy * dy;
     if dist2 <= 26 * 26 {
         let in_mouth = dx > 2 && dy.abs() * 10 < dx * 7;
@@ -381,7 +403,7 @@ fn sample_badger_maze_cover(x: u32, y: u32) -> Color {
         }
     }
 
-    // Four classic ghosts lined up on the right (Blinky, Pinky, Inky, Clyde).
+    // Four colorful maze ghosts lined up on the right.
     let ghosts: [(i32, i32, Color); 4] = [
         (150, 56, Color::rgb(0xFF, 0x2A, 0x2A)),
         (174, 62, Color::rgb(0xFF, 0x8A, 0xC8)),

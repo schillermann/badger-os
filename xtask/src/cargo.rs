@@ -2490,6 +2490,55 @@ disable_overscan=1
 gpu_mem=64
 ";
 
+/// Verifies that the active Rust sysroot provides the `rust-src` component required by
+/// `-Z build-std` for Tier-3 bare-metal targets (such as `armv6-none-eabi`).
+struct RustSrcSysroot {
+    sysroot: PathBuf,
+}
+
+impl RustSrcSysroot {
+    const fn new(sysroot: PathBuf) -> Self {
+        Self { sysroot }
+    }
+
+    fn from_active_rustc(workspace: &Path) -> Result<Self, String> {
+        let output = std::process::Command::new("rustc")
+            .current_dir(workspace)
+            .args(["--print", "sysroot"])
+            .output()
+            .map_err(|err| format!("failed to query rustc sysroot: {err}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "`rustc --print sysroot` failed with status {}",
+                output.status
+            ));
+        }
+        let raw = String::from_utf8(output.stdout)
+            .map_err(|err| format!("rustc sysroot output is not valid UTF-8: {err}"))?;
+        Ok(Self::new(PathBuf::from(raw.trim())))
+    }
+
+    fn verify(&self) -> Result<(), String> {
+        let lockfile = self
+            .sysroot
+            .join("lib")
+            .join("rustlib")
+            .join("src")
+            .join("rust")
+            .join("library")
+            .join("Cargo.lock");
+        if lockfile.is_file() {
+            Ok(())
+        } else {
+            Err(format!(
+                "missing Rust `rust-src` component required for Tier-3 target `armv6-none-eabi` \
+                 (expected `{}`): install it with `rustup component add rust-src`",
+                lockfile.display()
+            ))
+        }
+    }
+}
+
 /// Compiles `adapter-rpi-zero` for 32-bit ARMv6 (`armv6-none-eabi`) and emits
 /// `target/badger-rpi-zero/{kernel.img,config.txt}` ready for a Raspberry Pi Zero Rev 1.3 SD card.
 pub struct RpiZeroImageTask<'a, P> {
@@ -2507,6 +2556,8 @@ impl<'a, P> RpiZeroImageTask<'a, P> {
 
 impl<P: ArtifactProfile> Task for RpiZeroImageTask<'_, P> {
     fn perform(&self) -> Result<(), String> {
+        RustSrcSysroot::from_active_rustc(self.workspace)?.verify()?;
+
         let mut args: Vec<OsString> = vec![
             OsString::from("build"),
             OsString::from("-p"),
@@ -2699,5 +2750,27 @@ mod tests {
         assert!(args.contains(&String::from("boot/limine/limine-uefi-cd.bin")));
         assert!(args.contains(&String::from("--protective-msdos-label")));
         assert!(args.contains(&String::from("/workspace/target/badger-x86_64.iso")));
+    }
+
+    #[test]
+    fn rust_src_sysroot_reports_install_hint_when_missing_and_accepts_present_lockfile() {
+        let dir = std::env::temp_dir().join("badger-xtask-rust-src-test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let err = RustSrcSysroot::new(dir.clone()).verify().unwrap_err();
+        assert!(err.contains("rustup component add rust-src"));
+
+        let lib_dir = dir
+            .join("lib")
+            .join("rustlib")
+            .join("src")
+            .join("rust")
+            .join("library");
+        fs::create_dir_all(&lib_dir).unwrap();
+        fs::write(lib_dir.join("Cargo.lock"), b"").unwrap();
+        RustSrcSysroot::new(dir.clone()).verify().unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -46,11 +46,11 @@ enum ActiveGame {
 }
 
 impl ActiveGame {
-    fn surface(&self) -> Option<(&dyn MediaSurfaceSource, GameMetadata)> {
+    fn surface(&self, language: LanguageTag) -> Option<(&dyn MediaSurfaceSource, GameMetadata)> {
         match self {
             Self::None => None,
-            Self::BadgerMaze(session) => Some((session, GameId::BadgerMaze.metadata())),
-            Self::BomberBadger(session) => Some((session, GameId::BomberBadger.metadata())),
+            Self::BadgerMaze(session) => Some((session, GameId::BadgerMaze.metadata(language))),
+            Self::BomberBadger(session) => Some((session, GameId::BomberBadger.metadata(language))),
         }
     }
 }
@@ -109,10 +109,10 @@ impl ConsoleSession {
         GameId::ALL[self.selected_index]
     }
 
-    /// Metadata of the currently selected game tile.
+    /// Metadata of the currently selected game tile in the session's active language.
     #[must_use]
-    pub const fn selected_metadata(&self) -> GameMetadata {
-        self.selected_game().metadata()
+    pub fn selected_metadata(&self) -> GameMetadata {
+        self.selected_game().metadata(self.language)
     }
 
     /// Active language tag.
@@ -154,7 +154,7 @@ impl ConsoleSession {
     /// Returns the active gameplay [`MediaSurfaceSource`] and its [`GameMetadata`] while playing.
     #[must_use]
     pub fn active_game_surface(&self) -> Option<(&dyn MediaSurfaceSource, GameMetadata)> {
-        self.active_game.surface()
+        self.active_game.surface(self.language)
     }
 
     /// Returns `true` when the display should be redrawn, and clears the dirty flag.
