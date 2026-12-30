@@ -351,6 +351,19 @@ mod tests {
             driver.init_and_probe(),
             Err(GamepadEnumFault::Host(Dwc2Fault::NoDeviceConnected))
         );
+        assert!(driver.is_host_ready());
+        assert!(!driver.is_connected());
+        assert!(!driver.check_hotplug());
+
+        // Plugging the Hama gamepad in later triggers enumeration via `check_hotplug`.
+        driver.host_mut().bus_mut().inner.hprt =
+            bits::HPRT_PRTCONNSTS | (1 << bits::HPRT_PRTSPD_SHIFT);
+        assert!(driver.check_hotplug());
+        assert!(driver.is_connected());
+
+        // Unplugging clears the bound gamepad cleanly.
+        driver.host_mut().bus_mut().inner.hprt = 0;
+        assert!(driver.check_hotplug());
         assert!(!driver.is_connected());
     }
 }

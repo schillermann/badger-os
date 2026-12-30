@@ -1,5 +1,5 @@
 //! Game catalog, immutable game metadata, procedural zero-heap cover art, and deterministic
-//! live gameplay screenshot snapshots for the Badger OS PlayStation-style console desktop.
+//! live gameplay screenshot snapshots for the Badger Arcade TV desktop.
 
 use badger_abi::LanguageTag;
 use badger_bomberman::{

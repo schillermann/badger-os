@@ -171,7 +171,7 @@ impl<'a> CliTask<'a> {
             "build-rpi-zero" => TimedTask::new(
                 "Raspberry Pi Zero Rev 1.3 (BCM2835 ARMv6) kernel.img",
                 AnnouncedTask::new(
-                    "Building Badger OS PlayStation Console Desktop for Raspberry Pi Zero Rev 1.3 (`target/badger-rpi-zero/kernel.img`)",
+                    "Building Badger Arcade TV Desktop for Raspberry Pi Zero Rev 1.3 (`target/badger-rpi-zero/kernel.img`)",
                     RpiZeroImageTask::new(self.workspace, profile),
                 ),
             )

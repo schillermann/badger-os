@@ -1,4 +1,4 @@
-//! Pure `#![no_std]`, zero-heap PlayStation-style pixel compositor rendering [`ConsoleSession`]
+//! Pure `#![no_std]`, zero-heap TV console pixel compositor rendering [`ConsoleSession`]
 //! onto any hardware-blind [`Framebuffer`] (pure black background, game preview tiles with
 //! procedural covers, 3 live gameplay screenshots for the selected tile, and fullscreen gameplay).
 
@@ -11,11 +11,11 @@ use crate::catalog::{BuiltinCoverArt, GameId, COVER_HEIGHT, COVER_WIDTH, SCREENS
 use crate::layout::ConsoleLayout;
 use crate::session::{ConsoleMode, ConsoleSession};
 
-// --- PlayStation-Style Dark OLED Palette ---
+// --- Badger Arcade Dark OLED Palette ---
 const BG_BLACK: Color = Color::rgb(0x00, 0x00, 0x00);
 const HEADER_DIVIDER: Color = Color::rgb(0x16, 0x22, 0x38);
-const PS_BLUE_GLOW: Color = Color::rgb(0x1E, 0x78, 0xFF);
-const PS_BLUE_SOFT: Color = Color::rgb(0x10, 0x36, 0x74);
+const ACCENT_BLUE_GLOW: Color = Color::rgb(0x1E, 0x78, 0xFF);
+const ACCENT_BLUE_SOFT: Color = Color::rgb(0x10, 0x36, 0x74);
 const TILE_BORDER_IDLE: Color = Color::rgb(0x28, 0x30, 0x3E);
 const TILE_BORDER_ACTIVE: Color = Color::rgb(0xF2, 0xF7, 0xFF);
 const CARD_BG: Color = Color::rgb(0x0E, 0x11, 0x18);
@@ -25,7 +25,7 @@ const TEXT_SECONDARY: Color = Color::rgb(0x98, 0xA8, 0xC2);
 const TEXT_MUTED: Color = Color::rgb(0x68, 0x76, 0x8E);
 const PILL_BG: Color = Color::rgb(0x16, 0x20, 0x32);
 
-/// Stateless PlayStation-style console desktop renderer operating on `&mut dyn Framebuffer`.
+/// Stateless Badger Arcade TV desktop renderer operating on `&mut dyn Framebuffer`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ConsoleCompositor;
 
@@ -72,12 +72,12 @@ impl ConsoleCompositor {
         let font = ScaledFont::new(SystemFont::new(), scale);
         let text_y = header.y() + header.height().saturating_sub(font.line_height()) / 2;
 
-        // PlayStation-style subtle blue accent pill on the left.
+        // Subtle blue accent bar on the left.
         let badge_h = font.line_height();
         let badge_w = 4 * scale;
         fb.fill_rect(
             Rect::new(header.x(), text_y, badge_w, badge_h),
-            PS_BLUE_GLOW,
+            ACCENT_BLUE_GLOW,
         );
 
         let mut fb_ref = fb;
@@ -85,7 +85,7 @@ impl ConsoleCompositor {
             &mut fb_ref,
             header.x() + badge_w + 8 * scale,
             text_y,
-            "BADGER PLAYSTATION",
+            "BADGER ARCADE",
             TEXT_PRIMARY,
         );
 
@@ -146,10 +146,10 @@ impl ConsoleCompositor {
             let outer = placement.outer();
 
             if placement.is_selected() {
-                // PlayStation-style outer glow + crisp white inner highlight frame.
-                RoundedBox::new(outer, 10, PS_BLUE_SOFT).draw(&mut fb_ref);
-                RoundedOutline::new(outer, 10, PS_BLUE_GLOW).draw(&mut fb_ref);
-                RoundedOutline::new(outer.inset(1), 9, PS_BLUE_GLOW).draw(&mut fb_ref);
+                // Glowing blue outer accent + crisp white inner highlight frame.
+                RoundedBox::new(outer, 10, ACCENT_BLUE_SOFT).draw(&mut fb_ref);
+                RoundedOutline::new(outer, 10, ACCENT_BLUE_GLOW).draw(&mut fb_ref);
+                RoundedOutline::new(outer.inset(1), 9, ACCENT_BLUE_GLOW).draw(&mut fb_ref);
                 RoundedOutline::new(outer.inset(2), 8, TILE_BORDER_ACTIVE).draw(&mut fb_ref);
             } else {
                 RoundedBox::new(outer, 8, CARD_BG).draw(&mut fb_ref);
@@ -201,7 +201,7 @@ impl ConsoleCompositor {
             cta_w,
             cta_h,
         );
-        RoundedBox::new(cta_rect, 8 * scale, PS_BLUE_GLOW).draw(&mut fb_ref);
+        RoundedBox::new(cta_rect, 8 * scale, ACCENT_BLUE_GLOW).draw(&mut fb_ref);
         sub_font.paint_text(
             &mut fb_ref,
             cta_rect.x() + 10 * scale,

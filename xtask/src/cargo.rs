@@ -2481,7 +2481,7 @@ impl<P: ArtifactProfile> Task for LinuxDesktop<'_, P> {
 /// Raspberry Pi Zero Rev 1.3 (`BCM2835`, 32-bit ARMv6) SD-card firmware `config.txt` tuned for
 /// 720p60 HDMI TV output.
 const RPI_ZERO_CONFIG_TXT: &str = "\
-# Badger OS PlayStation Console Desktop (Raspberry Pi Zero Rev 1.3 / BCM2835)
+# Badger Arcade TV Desktop (Raspberry Pi Zero Rev 1.3 / BCM2835)
 kernel=kernel.img
 hdmi_force_hotplug=1
 hdmi_group=1

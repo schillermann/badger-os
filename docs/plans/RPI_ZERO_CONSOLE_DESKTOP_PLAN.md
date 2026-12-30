@@ -1,6 +1,6 @@
-# Raspberry Pi Zero Rev 1.3 (BCM2835 ARMv6) – PlayStation-Konsolen-Desktop & HDMI-Bring-Up
+# Raspberry Pi Zero Rev 1.3 (BCM2835 ARMv6) – Badger Arcade TV-Desktop & HDMI-Bring-Up
 
-Dieses Dokument protokolliert Architektur, Umsetzungsstand und nächste Schritte für den **PlayStation-ähnlichen Konsolen-Desktop** (`badger-console`) auf dem **Raspberry Pi Zero Rev 1.3** (`BCM2835`, 32-Bit ARMv6) mit HDMI-Ausgabe an einen Fernseher.
+Dieses Dokument protokolliert Architektur, Umsetzungsstand und nächste Schritte für den **TV-Konsolen-Desktop** (**Badger Arcade**, `badger-console`) auf dem **Raspberry Pi Zero Rev 1.3** (`BCM2835`, 32-Bit ARMv6) mit HDMI-Ausgabe an einen Fernseher.
 
 Alle Komponenten folgen [`PRINCIPLES.md`](../PRINCIPLES.md) (`R3`, `R8`, `R10`, `R13`, `R14`, `R15`, `R16`) und [`AGENTS.md`](../../AGENTS.md).
 
@@ -10,7 +10,7 @@ Alle Komponenten folgen [`PRINCIPLES.md`](../PRINCIPLES.md) (`R3`, `R8`, `R10`, 
 
 | Phase | Bereich | Status | Verifikation |
 | :--- | :--- | :--- | :--- |
-| **Phase 1** | Hardware-unabhängiger PlayStation-Desktop (`services/console`) | **Fertig** (`e385a36`) | 4 Unit-/Pixel-Tests, `cargo xtask verify-host` & `policy` grün |
+| **Phase 1** | Hardware-unabhängiger Badger-Arcade-Desktop (`services/console`) | **Fertig** (`e385a36`) | 4 Unit-/Pixel-Tests, `cargo xtask verify-host` & `policy` grün |
 | **Phase 2** | BCM2835 Board-Profil & VideoCore HDMI-Framebuffer (`drivers/rpi`) | **Fertig** (`e385a36`) | 15 Unit-Tests inkl. `FakeMailbox` 720p Double-Buffering |
 | **Phase 3** | Bare-Metal ARMv6 Adapter (`kernel/adapters/rpi-zero`) & `xtask build-rpi-zero` | **Fertig** (`e385a36`) | `kernel.img` (64 KiB) + Live-Boot in `qemu-system-arm -M raspi0` (`1280×720` HDMI) |
 | **Phase 4** | DWC2 USB-OTG Host-Treiber & HID-Gamepads (`drivers/usb-dwc2`) | **Fertig** | `FakeDwc2Bus` Host-Tests + QEMU `raspi0` DWC2-Host-Init & `verify-host` grün |
@@ -20,9 +20,9 @@ Alle Komponenten folgen [`PRINCIPLES.md`](../PRINCIPLES.md) (`R3`, `R8`, `R10`, 
 
 ## Checkliste
 
-### Phase 1: PlayStation-Konsolen-Desktop (`services/console`)
+### Phase 1: Badger Arcade TV-Desktop (`services/console`)
 - [x] Reines `#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap Crate `badger-console` (`services/console`) angelegt und in `xtask/src/policy.rs` (`SAFE_NO_STD_CRATES`) registriert.
-- [x] Schwarzer OLED-Hintergrund (`#000000`), PlayStation-Akzentrahmen für selektierte Kachel, Header mit Gamepad-Status & Footer mit Steuerungshinweisen (`ConsoleCompositor`).
+- [x] Schwarzer OLED-Hintergrund (`#000000`), blauer Akzentrahmen für selektierte Kachel, Header mit Gamepad-Status & Footer mit Steuerungshinweisen (`ConsoleCompositor`).
 - [x] Prozedurale Zero-Heap-Cover-Art (`BuiltinCoverArt`) für **Pac-Man** und **Bomberman**.
 - [x] **3 echte Spiel-Screenshots** pro selektierter Kachel (`GamePreviewReel`), deterministisch aus `PacmanSession` und `BombermanSession` erzeugt und beim Kachel-Wechsel aktualisiert.
 - [x] Vollbild-Spielmodus mit zentriertem Seitenverhältnis + Rückkehr per `Start + Select` (Gamepad) oder `Esc`.
@@ -39,7 +39,7 @@ Alle Komponenten folgen [`PRINCIPLES.md`](../PRINCIPLES.md) (`R3`, `R8`, `R10`, 
 - [x] `cargo xtask build-rpi-zero --release` erzeugt `target/badger-rpi-zero/kernel.img` und `target/badger-rpi-zero/config.txt` (720p60 HDMI-TV-Defaults).
 - [x] Live-Boot in `qemu-system-arm -M raspi0` verifiziert:
   - `[badger-rpi-zero] HDMI ready: 1280x720 (virtual_h=1440, pitch=5120B, phys=0x1c100000, order=Bgr)`
-  - `[badger-rpi-zero] PlayStation Desktop rendered`
+  - `[badger-rpi-zero] Badger Arcade rendered`
 
 ### Phase 4: DWC2 USB-OTG Host-Treiber & USB-Gamepads (`drivers/usb-dwc2`)
 - [x] Reines `#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap Crate `drivers/usb-dwc2` (`badger-usb-dwc2`), registriert in `xtask/src/policy.rs`.
@@ -49,7 +49,7 @@ Alle Komponenten folgen [`PRINCIPLES.md`](../PRINCIPLES.md) (`R3`, `R8`, `R10`, 
 - [x] Deterministische `FakeDwc2Bus`-Tests auf dem Host + Integration in `kernel/adapters/rpi-zero` (in `qemu-system-arm -M raspi0` verifiziert: `USB HCD power state=0x1`, DWC2 Core-Init & Root-Port-Erkennung grün).
 
 ### Phase 5: TV-Feinschliff & Hardware-Test
-- [ ] Optionales Performance-Profil (`640×360` / `960×540` Framebuffer + VideoCore-Hardware-Scaler auf 720p/1080p TV).
+- [x] Performance-Profil (`640×360` Double-Buffering als Default für 2×/3× VideoCore-HVS-Hardware-Skalierung auf 720p/1080p TV; optional `fb-540p` / `fb-720p` Features) + USB-Gamepad-Hot-Plug (`Dwc2GamepadDriver::check_hotplug`).
 - [ ] Hardware-Test auf dem echten **Raspberry Pi Zero Rev 1.3** am HDMI-Fernseher mit Micro-USB-OTG-Adapter & USB-Gamepad.
 
 ---

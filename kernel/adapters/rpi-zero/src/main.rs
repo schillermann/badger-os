@@ -1,8 +1,8 @@
 //! Bare-metal Raspberry Pi Zero Rev 1.3 (`BCM2835`, 32-bit ARMv6) kernel adapter for Badger OS.
 //!
 //! Boots directly from `kernel.img` at `0x0000_8000`, negotiates a 32-bpp HDMI framebuffer via the
-//! VideoCore Property Tag Mailbox (`badger-rpi`), and renders the hardware-blind PlayStation-style
-//! Console Desktop (`badger-console`) to the connected TV.
+//! VideoCore Property Tag Mailbox (`badger-rpi`), and renders the hardware-blind Badger Arcade
+//! TV Desktop (`badger-console`) to the connected TV.
 
 #![no_std]
 #![no_main]
@@ -449,18 +449,35 @@ pub extern "C" fn kmain() -> ! {
     uart.init();
     let _ = writeln!(
         uart,
-        "[badger-rpi-zero] booting {} (PlayStation Console Desktop)",
+        "[badger-rpi-zero] booting {} (Badger Arcade TV Desktop)",
         profile.model()
     );
 
     let mut slot_mbox = StaticSlotMailbox::new(&profile, 1_000_000);
 
-    // Prefer double-buffered 720p HDMI for crisp TV visuals; fall back to single-buffered 720p.
+    // Default to 640x360 double-buffered (exact 2x integer hardware scale to 720p TV via VideoCore
+    // HVS, 4x fewer CPU pixels for smooth ARMv6 gameplay). Opt into 540p or 720p via Cargo features.
+    let (primary_req, fallback_req) = if cfg!(feature = "fb-720p") {
+        (
+            HdmiFramebufferRequest::tv_720p_double_buffered(),
+            HdmiFramebufferRequest::tv_720p(),
+        )
+    } else if cfg!(feature = "fb-540p") {
+        (
+            HdmiFramebufferRequest::tv_540p_double_buffered(),
+            HdmiFramebufferRequest::tv_360p(),
+        )
+    } else {
+        (
+            HdmiFramebufferRequest::tv_360p_double_buffered(),
+            HdmiFramebufferRequest::tv_360p(),
+        )
+    };
     let fb_info = {
         let mut display = VideoCoreDisplay::new(&mut slot_mbox, 0);
-        match display.allocate(HdmiFramebufferRequest::tv_720p_double_buffered()) {
+        match display.allocate(primary_req) {
             Ok(info) => info,
-            Err(_) => match display.allocate(HdmiFramebufferRequest::tv_720p()) {
+            Err(_) => match display.allocate(fallback_req) {
                 Ok(info) => info,
                 Err(err) => {
                     let _ = writeln!(
@@ -522,15 +539,16 @@ pub extern "C" fn kmain() -> ! {
         }
     }
 
-    // Render initial PlayStation Console Desktop frame immediately.
+    // Render initial Badger Arcade TV Desktop frame immediately.
     compositor.render(&session, &mut fb);
     let _ = session.take_dirty();
     let _ = writeln!(
         uart,
-        "[badger-rpi-zero] PlayStation Desktop rendered (UART keys: a/d=tile, Enter=play, q/Esc=menu)"
+        "[badger-rpi-zero] Badger Arcade rendered (UART keys: a/d=tile, Enter=play, q/Esc=menu)"
     );
 
     let mut last_usb_poll_ms: u64 = 0;
+    let mut last_hotplug_ms: u64 = 0;
     loop {
         while let Some(byte) = uart.try_read_byte() {
             if let Some(input) = translate_uart_byte(byte) {
@@ -539,6 +557,19 @@ pub extern "C" fn kmain() -> ! {
         }
 
         let now_ms = clock.now_ms();
+        if now_ms.saturating_sub(last_hotplug_ms) >= 250 {
+            last_hotplug_ms = now_ms;
+            if gamepad.check_hotplug() {
+                if gamepad.is_connected() {
+                    session.set_connected_gamepads(0b0001);
+                    let _ = writeln!(uart, "[badger-rpi-zero] USB HID gamepad hot-plugged");
+                } else {
+                    session.set_connected_gamepads(0);
+                    let _ = writeln!(uart, "[badger-rpi-zero] USB HID gamepad disconnected");
+                }
+            }
+        }
+
         if gamepad.is_connected() && now_ms.saturating_sub(last_usb_poll_ms) >= 8 {
             last_usb_poll_ms = now_ms;
             if let Ok(Some(pad_state)) = gamepad.poll_gamepad() {

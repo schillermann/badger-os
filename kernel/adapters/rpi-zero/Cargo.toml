@@ -2,8 +2,15 @@
 name = "adapter-rpi-zero"
 version = "0.1.0"
 edition = "2021"
-description = "Bare-metal 32-bit ARMv6 (BCM2835) Raspberry Pi Zero Rev 1.3 kernel adapter booting the Badger OS PlayStation-style HDMI console desktop"
+description = "Bare-metal 32-bit ARMv6 (BCM2835) Raspberry Pi Zero Rev 1.3 kernel adapter booting the Badger Arcade HDMI TV desktop"
 license = "MIT"
+
+[features]
+default = []
+# Optional higher-resolution VideoCore framebuffer profiles (default is 640x360 double-buffered,
+# hardware-scaled 2x to 720p / 3x to 1080p by VideoCore HVS for fast 60 Hz ARMv6 rendering).
+fb-540p = []
+fb-720p = []
 
 [dependencies]
 badger-compositor = { path = "../../../services/compositor" }

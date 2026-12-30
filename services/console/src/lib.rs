@@ -1,7 +1,7 @@
 //! # `badger-console`
 //!
-//! Hardware-blind, pure `#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap PlayStation-style
-//! console desktop for Badger OS (designed for Raspberry Pi Zero Rev 1.3 HDMI TV output as well
+//! Hardware-blind, pure `#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap TV console
+//! desktop (`Badger Arcade`) for Badger OS (designed for Raspberry Pi Zero Rev 1.3 HDMI TV output as well
 //! as deterministic host/QEMU verification):
 //! - Pure black OLED-style background (`#000000`)
 //! - Horizontal game preview tiles with procedural zero-heap cover art ([`BuiltinCoverArt`])
@@ -118,7 +118,7 @@ mod tests {
         assert_eq!(play_bg, Color::rgb(0, 0, 0));
         assert_ne!(play_hash, 0);
 
-        // Start (bit 9) + Select (bit 8) returns to the PlayStation launcher.
+        // Start (bit 9) + Select (bit 8) returns to the console launcher.
         let start_select = GamepadState::new(0, 0, (1 << 8) | (1 << 9));
         assert!(session.handle_input(ConsoleInput::Gamepad(start_select)));
         assert_eq!(session.mode(), ConsoleMode::Launcher);

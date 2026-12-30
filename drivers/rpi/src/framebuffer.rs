@@ -76,10 +76,23 @@ impl HdmiFramebufferRequest {
         Self::new(1280, 720, 1440, PixelOrder::Bgr)
     }
 
-    /// Fast 16:9 `640×360` framebuffer scaled cleanly to 720p/1080p TVs by the VideoCore HVS.
+    /// Fast 16:9 `640×360` framebuffer (single-buffered, 32-bpp BGR/XRGB) scaled cleanly by HVS.
+    #[must_use]
+    pub const fn tv_360p() -> Self {
+        Self::new(640, 360, 360, PixelOrder::Bgr)
+    }
+
+    /// Fast 16:9 `640×360` double-buffered framebuffer scaled cleanly (2× to 720p, 3× to 1080p)
+    /// by the VideoCore HVS hardware scaler for smooth 60 Hz ARMv6 performance.
     #[must_use]
     pub const fn tv_360p_double_buffered() -> Self {
         Self::new(640, 360, 720, PixelOrder::Bgr)
+    }
+
+    /// Balanced 16:9 `960×540` double-buffered framebuffer scaled to 720p/1080p by VideoCore HVS.
+    #[must_use]
+    pub const fn tv_540p_double_buffered() -> Self {
+        Self::new(960, 540, 1080, PixelOrder::Bgr)
     }
 
     /// Requested visible width in pixels.
@@ -430,6 +443,28 @@ mod tests {
             .set_virtual_offset(0, 720)
             .expect("page flip should succeed");
         assert_eq!(flipped, (0, 720));
+    }
+
+    #[test]
+    fn allocates_360p_and_540p_scaled_performance_profiles() {
+        let mut display = VideoCoreDisplay::new(FakeMailbox::pi4_defaults(), 0x0010_0000);
+        let p360 = display
+            .allocate(HdmiFramebufferRequest::tv_360p_double_buffered())
+            .expect("360p allocation should succeed");
+        assert_eq!(
+            (p360.width(), p360.height(), p360.virtual_height()),
+            (640, 360, 720)
+        );
+        assert!(p360.is_double_buffered());
+
+        let p540 = display
+            .allocate(HdmiFramebufferRequest::tv_540p_double_buffered())
+            .expect("540p allocation should succeed");
+        assert_eq!(
+            (p540.width(), p540.height(), p540.virtual_height()),
+            (960, 540, 1080)
+        );
+        assert!(p540.is_double_buffered());
     }
 
     #[test]

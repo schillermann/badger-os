@@ -1,4 +1,4 @@
-//! Resolution-independent, immutable TV layout geometry for the PlayStation-style console
+//! Resolution-independent, immutable TV layout geometry for the Badger Arcade
 //! desktop (scales cleanly from `640×360` up to `1280×720` / `1920×1080`).
 
 use badger_compositor::Rect;

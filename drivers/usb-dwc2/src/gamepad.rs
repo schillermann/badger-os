@@ -55,6 +55,7 @@ struct BoundGamepad {
 /// High-level USB-OTG HID Gamepad driver for Raspberry Pi Zero Rev 1.3 (`BCM2835` DWC2).
 pub struct Dwc2GamepadDriver<B, C> {
     host: Dwc2Host<B, C>,
+    host_ready: bool,
     gamepad: Option<BoundGamepad>,
 }
 
@@ -64,8 +65,15 @@ impl<B, C> Dwc2GamepadDriver<B, C> {
     pub const fn new(host: Dwc2Host<B, C>) -> Self {
         Self {
             host,
+            host_ready: false,
             gamepad: None,
         }
+    }
+
+    /// Returns `true` when the DWC2 host controller has completed core initialization.
+    #[must_use]
+    pub const fn is_host_ready(&self) -> bool {
+        self.host_ready
     }
 
     /// Returns `true` when an HID gamepad is currently enumerated and ready to poll.
@@ -92,9 +100,42 @@ impl<B: RpiMmioBus, C: Dwc2Clock> Dwc2GamepadDriver<B, C> {
     /// controller), and prepares its Interrupt-IN endpoint for 60 Hz polling.
     pub fn init_and_probe(&mut self) -> Result<u32, GamepadEnumFault> {
         let snpsid = self.host.init_host()?;
-        let speed = self.host.reset_root_port()?;
-        self.enumerate_at_speed(speed)?;
+        self.host_ready = true;
+        self.probe_port()?;
         Ok(snpsid)
+    }
+
+    /// Resets the OTG root port and enumerates an attached USB HID Gamepad without re-resetting
+    /// the DWC2 core (suitable for hot-plug detection after [`Self::init_and_probe`]).
+    pub fn probe_port(&mut self) -> Result<(), GamepadEnumFault> {
+        if !self.host_ready {
+            let _ = self.host.init_host()?;
+            self.host_ready = true;
+        }
+        self.gamepad = None;
+        let speed = self.host.reset_root_port()?;
+        self.enumerate_at_speed(speed)
+    }
+
+    /// Lightweight hot-plug check suitable for periodic polling (e.g. every 250 ms) in the main
+    /// loop. Reads `HPRT` without stalling the bus when idle; returns `true` whenever connection
+    /// state changed (either newly enumerated or disconnected).
+    pub fn check_hotplug(&mut self) -> bool {
+        if !self.host_ready {
+            return false;
+        }
+        let port_connected = self.host.port_status().is_connected();
+        if self.gamepad.is_some() {
+            if !port_connected {
+                self.gamepad = None;
+                return true;
+            }
+            return false;
+        }
+        if port_connected {
+            return self.probe_port().is_ok();
+        }
+        false
     }
 
     /// Enumerates a newly reset root-port device at `speed`.

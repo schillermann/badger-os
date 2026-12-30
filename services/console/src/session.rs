@@ -1,4 +1,4 @@
-//! PlayStation-style console desktop session state machine (`Launcher` ↔ `Playing`), edge-triggered
+//! Badger Arcade TV desktop session state machine (`Launcher` ↔ `Playing`), edge-triggered
 //! gamepad & keyboard navigation, and active game hosting (`badger-pacman`, `badger-bomberman`).
 
 use badger_abi::LanguageTag;
@@ -8,7 +8,7 @@ use badger_pacman::PacmanSession;
 
 use crate::catalog::{GameId, GameMetadata, GamePreviewReel};
 
-/// Active high-level screen mode of the PlayStation-style console desktop.
+/// Active high-level screen mode of the Badger Arcade TV desktop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConsoleMode {
     /// Black-background tile launcher with cover art & 3 screenshots of the selected game.
@@ -30,7 +30,7 @@ pub enum ConsoleInput {
     Down,
     /// Confirm / launch selected game (launcher) or primary action (in-game).
     Confirm,
-    /// Return from gameplay back to the PlayStation-style tile launcher.
+    /// Return from gameplay back to the console tile launcher.
     MenuBack,
     /// Deliver a raw semantic [`AppInput`] directly to the active game.
     App(AppInput),
@@ -55,7 +55,7 @@ impl ActiveGame {
     }
 }
 
-/// Hardware-blind PlayStation-style console desktop controller (`#![no_std]`, zero-heap).
+/// Hardware-blind Badger Arcade TV desktop controller (`#![no_std]`, zero-heap).
 pub struct ConsoleSession {
     mode: ConsoleMode,
     selected_index: usize,
@@ -68,7 +68,7 @@ pub struct ConsoleSession {
 }
 
 impl ConsoleSession {
-    /// Creates a fresh console session in `language`, starting on the PlayStation tile launcher
+    /// Creates a fresh console session in `language`, starting on the console tile launcher
     /// with the first game selected and its 3 gameplay screenshots ready.
     #[must_use]
     pub fn with_language(language: LanguageTag) -> Self {
@@ -203,7 +203,7 @@ impl ConsoleSession {
         self.dirty = true;
     }
 
-    /// Exits any running game and returns to the PlayStation-style tile launcher.
+    /// Exits any running game and returns to the console tile launcher.
     pub fn return_to_launcher(&mut self) {
         if self.mode != ConsoleMode::Launcher {
             self.active_game = ActiveGame::None;
