@@ -23,8 +23,8 @@ Alle Komponenten folgen [`PRINCIPLES.md`](../PRINCIPLES.md) (`R3`, `R8`, `R10`, 
 ### Phase 1: Badger Arcade TV-Desktop (`services/console`)
 - [x] Reines `#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap Crate `badger-console` (`services/console`) angelegt und in `xtask/src/policy.rs` (`SAFE_NO_STD_CRATES`) registriert.
 - [x] Schwarzer OLED-Hintergrund (`#000000`), blauer Akzentrahmen für selektierte Kachel, Header mit Gamepad-Status & Footer mit Steuerungshinweisen (`ConsoleCompositor`).
-- [x] Prozedurale Zero-Heap-Cover-Art (`BuiltinCoverArt`) für **Pac-Man** und **Bomberman**.
-- [x] **3 echte Spiel-Screenshots** pro selektierter Kachel (`GamePreviewReel`), deterministisch aus `PacmanSession` und `BombermanSession` erzeugt und beim Kachel-Wechsel aktualisiert.
+- [x] Prozedurale Zero-Heap-Cover-Art (`BuiltinCoverArt`) für **Badger Maze** und **Bomber Badger**.
+- [x] **3 echte Spiel-Screenshots** pro selektierter Kachel (`GamePreviewReel`), deterministisch aus `BadgerMazeSession` und `BomberBadgerSession` erzeugt und beim Kachel-Wechsel aktualisiert.
 - [x] Vollbild-Spielmodus mit zentriertem Seitenverhältnis + Rückkehr per `Start + Select` (Gamepad) oder `Esc`.
 - [x] Deterministische Unit- & Pixel-Snapshot-Tests (`cargo test -p badger-console`).
 
@@ -56,6 +56,11 @@ Alle Komponenten folgen [`PRINCIPLES.md`](../PRINCIPLES.md) (`R3`, `R8`, `R10`, 
 
 ## SD-Karten-Anleitung (Raspberry Pi Zero Rev 1.3)
 
+0. Einmalige Toolchain-Voraussetzungen (`armv6-none-eabi` ist ein Rust-Tier-3-Target ohne vorgefertigtes `core` und nutzt `-Z build-std`):
+   ```bash
+   rustup component add rust-src llvm-tools
+   cargo install cargo-binutils
+   ```
 1. Image bauen:
    ```bash
    cargo xtask build-rpi-zero --release

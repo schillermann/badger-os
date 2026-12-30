@@ -123,8 +123,8 @@ impl IntentTaskKind {
             IntentKind::SystemSettings => TaskKind::Settings,
             IntentKind::ContentLibrary => TaskKind::Library,
             IntentKind::OperatorConsole => TaskKind::OperatorConsole,
-            IntentKind::PacmanOpen => TaskKind::Pacman,
-            IntentKind::BombermanOpen => TaskKind::Bomberman,
+            IntentKind::BadgerMazeOpen => TaskKind::BadgerMaze,
+            IntentKind::BomberBadgerOpen => TaskKind::BomberBadger,
             IntentKind::WebSearch => TaskKind::WebResults,
         }
     }

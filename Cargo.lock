@@ -133,14 +133,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "badger-bomberman"
-version = "0.1.0"
-dependencies = [
- "badger-abi",
- "badger-compositor",
-]
-
-[[package]]
 name = "badger-calc"
 version = "0.1.0"
 dependencies = [
@@ -163,9 +155,9 @@ name = "badger-console"
 version = "0.1.0"
 dependencies = [
  "badger-abi",
- "badger-bomberman",
  "badger-compositor",
- "badger-pacman",
+ "badger-maze",
+ "bomber-badger",
 ]
 
 [[package]]
@@ -177,17 +169,17 @@ name = "badger-desktop"
 version = "0.1.0"
 dependencies = [
  "badger-abi",
- "badger-bomberman",
  "badger-calc",
  "badger-compositor",
  "badger-core",
  "badger-intent",
- "badger-pacman",
+ "badger-maze",
  "badger-privacy",
  "badger-storage",
  "badger-store",
  "badger-text",
  "badger-workspace",
+ "bomber-badger",
 ]
 
 [[package]]
@@ -278,7 +270,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "badger-pacman"
+name = "badger-maze"
 version = "0.1.0"
 dependencies = [
  "badger-abi",
@@ -413,6 +405,14 @@ dependencies = [
  "badger-compositor",
  "badger-core",
  "badger-store",
+]
+
+[[package]]
+name = "bomber-badger"
+version = "0.1.0"
+dependencies = [
+ "badger-abi",
+ "badger-compositor",
 ]
 
 [[package]]

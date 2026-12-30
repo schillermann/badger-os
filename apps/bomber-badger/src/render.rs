@@ -1,18 +1,18 @@
 //! Zero-framebuffer-RAM procedural SNES-style 2D renderer ([`MediaSurfaceSource`]) for
-//! [`BombermanSession`].
+//! [`BomberBadgerSession`].
 
 use badger_compositor::{Color, MediaSurfaceSource};
 
 use crate::arena::{
     GridPos, PowerUpKind, Tile, SUB_SCALE, SURFACE_HEIGHT, SURFACE_WIDTH, TILE_SIZE,
 };
-use crate::engine::{BombermanSession, ROUND_DURATION_MS};
+use crate::engine::{BomberBadgerSession, ROUND_DURATION_MS};
 use crate::entity::{Bomb, CellEffect, Flame, FlameKind, Player, PlayerLife};
 
 /// Stable capability-gated [`badger_compositor::UiNode::MediaSurface`] ID (`"BOMB"`).
-pub const BOMBERMAN_SURFACE_ID: u32 = 0x424F_4D42;
+pub const BOMBER_BADGER_SURFACE_ID: u32 = 0x424F_4D42;
 
-// --- Classic SNES Super Bomberman Color Palette ---
+// --- Classic SNES Bomber Badger Color Palette ---
 const GRASS_LIGHT: Color = Color::rgb(0x46, 0xA8, 0x48);
 const GRASS_DARK: Color = Color::rgb(0x3B, 0x96, 0x3D);
 const GRASS_SHADOW: Color = Color::rgb(0x28, 0x6C, 0x2B);
@@ -47,27 +47,27 @@ const ITEM_BG_FIRE: Color = Color::rgb(0xD8, 0x46, 0x24);
 const ITEM_BG_SPEED: Color = Color::rgb(0x2C, 0xA8, 0x64);
 const ITEM_FRAME: Color = Color::rgb(0xF8, 0xE8, 0x68);
 
-/// 4-player classic SNES Bomberman outfit colors `(helmet, body, accent)`.
+/// 4-player classic SNES Bomber Badger outfit colors `(helmet, body, accent)`.
 const PLAYER_PALETTES: [(Color, Color, Color); 4] = [
-    // P1: White Bomberman (classic blue suit + pink boots/antenna)
+    // P1: White Bomber Badger (classic blue suit + pink boots/antenna)
     (
         Color::rgb(0xF6, 0xF8, 0xFC),
         Color::rgb(0x32, 0x6C, 0xD8),
         Color::rgb(0xF0, 0x58, 0x94),
     ),
-    // P2: Black Bomberman (charcoal helmet + yellow/gold visor & boots)
+    // P2: Black Bomber Badger (charcoal helmet + yellow/gold visor & boots)
     (
         Color::rgb(0x2A, 0x2E, 0x38),
         Color::rgb(0x46, 0x4C, 0x5E),
         Color::rgb(0xF4, 0xC4, 0x28),
     ),
-    // P3: Red Bomberman (crimson helmet + white/gold accents)
+    // P3: Red Bomber Badger (crimson helmet + white/gold accents)
     (
         Color::rgb(0xE0, 0x32, 0x32),
         Color::rgb(0xA8, 0x1E, 0x24),
         Color::rgb(0xFF, 0xD8, 0x4A),
     ),
-    // P4: Blue/Cyan Bomberman (cobalt helmet + cyan accents)
+    // P4: Blue/Cyan Bomber Badger (cobalt helmet + cyan accents)
     (
         Color::rgb(0x26, 0x94, 0xE8),
         Color::rgb(0x1C, 0x5C, 0xB0),
@@ -75,9 +75,9 @@ const PLAYER_PALETTES: [(Color, Color, Color); 4] = [
     ),
 ];
 
-impl MediaSurfaceSource for BombermanSession {
+impl MediaSurfaceSource for BomberBadgerSession {
     fn sample(&self, surface_id: u32, x: u32, y: u32) -> Color {
-        if surface_id != BOMBERMAN_SURFACE_ID || x >= SURFACE_WIDTH || y >= SURFACE_HEIGHT {
+        if surface_id != BOMBER_BADGER_SURFACE_ID || x >= SURFACE_WIDTH || y >= SURFACE_HEIGHT {
             return BORDER_DARK;
         }
 
@@ -408,7 +408,7 @@ fn sample_player(player: &Player, px: i32, py: i32, ticks: u32) -> Option<Color>
         0
     };
 
-    // Antenna bobble on top of classic Bomberman helmet
+    // Antenna bobble on top of classic Bomber Badger helmet
     if (dx - stride).abs() <= 1 && (-9..=-7).contains(&dy) {
         return Some(accent);
     }

@@ -517,10 +517,10 @@ const SAFE_NO_STD_CRATES: &[&str] = &[
     "services/intent",
     "services/workspace",
     "services/loader",
-    "apps/bomberman",
+    "apps/badger-maze",
+    "apps/bomber-badger",
     "apps/calc",
     "apps/desktop-shell",
-    "apps/pacman",
     "apps/shell",
     "apps/text",
 ];

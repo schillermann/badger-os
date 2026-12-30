@@ -1,20 +1,20 @@
-//! Zero-allocation procedural [`MediaSurfaceSource`] arcade renderer for [`PacmanSession`].
+//! Zero-allocation procedural [`MediaSurfaceSource`] arcade renderer for [`BadgerMazeSession`].
 //!
 //! Computes every pixel on the fly using power-of-two tile math (`TILE_SIZE = 16`, shift by `4`)
 //! with zero framebuffer RAM overhead.
 
 use badger_compositor::{Color, GlyphMap, MediaSurfaceSource, UppercaseAsciiGlyphs};
 
-use crate::engine::{GamePhase, PacmanSession};
+use crate::engine::{BadgerMazeSession, GamePhase};
 use crate::gamepad_sketch::{GamepadSketch, GAMEPAD_SURFACE_ID};
 use crate::ghost::{Ghost, GhostMode};
 use crate::maze::{
     Direction, MazeLayout, Tile, FRUIT_TILE, MAZE_COLS, MAZE_ROWS, SURFACE_HEIGHT, SURFACE_WIDTH,
 };
-use crate::ui::PacmanStrings;
+use crate::ui::BadgerMazeStrings;
 
-/// Stable ADR-001 [`badger_compositor::UiNode::MediaSurface`] identifier for Pac-Man (`"PACM"`).
-pub const PACMAN_SURFACE_ID: u32 = 0x5041_434D;
+/// Stable ADR-001 [`badger_compositor::UiNode::MediaSurface`] identifier for Badger Maze (`"PACM"`).
+pub const BADGER_MAZE_SURFACE_ID: u32 = 0x5041_434D;
 
 const BG_COLOR: Color = Color::rgb(8, 10, 22);
 const WALL_BORDER: Color = Color::rgb(42, 104, 255);
@@ -23,7 +23,7 @@ const WALL_FILL: Color = Color::rgb(13, 24, 70);
 const GATE_COLOR: Color = Color::rgb(255, 168, 214);
 const DOT_COLOR: Color = Color::rgb(255, 224, 178);
 const POWER_COLOR: Color = Color::rgb(255, 244, 196);
-const PACMAN_COLOR: Color = Color::rgb(255, 218, 10);
+const PLAYER_COLOR: Color = Color::rgb(255, 218, 10);
 const GAME_OVER_COLOR: Color = Color::rgb(255, 68, 68);
 const OVERLAY_BG: Color = Color::rgb(10, 14, 34);
 const EYE_WHITE: Color = Color::rgb(250, 252, 255);
@@ -53,12 +53,12 @@ impl PhaseOverlay {
         Self { label, accent }
     }
 
-    fn for_session(session: &PacmanSession) -> Option<Self> {
+    fn for_session(session: &BadgerMazeSession) -> Option<Self> {
         let phase = session.phase();
-        let label = PacmanStrings::for_language(session.language()).overlay_label(phase)?;
+        let label = BadgerMazeStrings::for_language(session.language()).overlay_label(phase)?;
         let accent = match phase {
             GamePhase::GameOver => GAME_OVER_COLOR,
-            _ => PACMAN_COLOR,
+            _ => PLAYER_COLOR,
         };
         Some(Self::new(label, accent))
     }
@@ -161,12 +161,12 @@ impl FrightPalette {
     }
 }
 
-impl MediaSurfaceSource for PacmanSession {
+impl MediaSurfaceSource for BadgerMazeSession {
     fn sample(&self, surface_id: u32, x: u32, y: u32) -> Color {
         if surface_id == GAMEPAD_SURFACE_ID {
             return GamepadSketch::new(self.language()).sample(x, y);
         }
-        if surface_id != PACMAN_SURFACE_ID
+        if surface_id != BADGER_MAZE_SURFACE_ID
             || x >= u32::from(SURFACE_WIDTH)
             || y >= u32::from(SURFACE_HEIGHT)
         {
@@ -194,7 +194,7 @@ impl MediaSurfaceSource for PacmanSession {
     }
 }
 
-impl PacmanSession {
+impl BadgerMazeSession {
     fn sample_actor(&self, px: i16, py: i16) -> Option<Color> {
         let tick = self.tick_counter();
         let fright = FrightPalette::for_timer(self.frightened_ticks(), tick);
@@ -206,7 +206,7 @@ impl PacmanSession {
         }
 
         if self.phase() != GamePhase::GameOver {
-            if let Some(c) = sample_pacman(self, px, py) {
+            if let Some(c) = sample_player(self, px, py) {
                 return Some(c);
             }
         }
@@ -304,9 +304,9 @@ fn sample_wall(layout: MazeLayout, tp: TilePixel, border_color: Color) -> Color 
     }
 }
 
-fn sample_pacman(session: &PacmanSession, px: i16, py: i16) -> Option<Color> {
-    let dx = px - session.pacman_pos().x();
-    let dy = py - session.pacman_pos().y();
+fn sample_player(session: &BadgerMazeSession, px: i16, py: i16) -> Option<Color> {
+    let dx = px - session.player_pos().x();
+    let dy = py - session.player_pos().y();
     if dx.abs() > 7 || dy.abs() > 7 {
         return None;
     }
@@ -314,13 +314,13 @@ fn sample_pacman(session: &PacmanSession, px: i16, py: i16) -> Option<Color> {
     let dist_sq = (dx as i32) * (dx as i32) + (dy as i32) * (dy as i32);
 
     if let GamePhase::Dying { ticks_left } = session.phase() {
-        return (dist_sq <= i32::from(ticks_left.min(44))).then_some(PACMAN_COLOR);
+        return (dist_sq <= i32::from(ticks_left.min(44))).then_some(PLAYER_COLOR);
     }
     if dist_sq > 45 {
         return None;
     }
 
-    let (forward, perp) = match session.pacman_dir() {
+    let (forward, perp) = match session.player_dir() {
         Direction::Right => (dx, dy),
         Direction::Left => (-dx, dy),
         Direction::Up => (-dy, dx),
@@ -333,7 +333,7 @@ fn sample_pacman(session: &PacmanSession, px: i16, py: i16) -> Option<Color> {
         return None;
     }
 
-    Some(PACMAN_COLOR)
+    Some(PLAYER_COLOR)
 }
 
 fn sample_ghost(ghost: Ghost, px: i16, py: i16, tick: u32, fright: FrightPalette) -> Option<Color> {

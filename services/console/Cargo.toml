@@ -7,6 +7,6 @@ license = "MIT"
 
 [dependencies]
 badger-abi = { path = "../../abi" }
-badger-bomberman = { path = "../../apps/bomberman" }
 badger-compositor = { path = "../compositor" }
-badger-pacman = { path = "../../apps/pacman" }
+badger-maze = { path = "../../apps/badger-maze" }
+bomber-badger = { path = "../../apps/bomber-badger" }

@@ -1,8 +1,8 @@
 [package]
-name = "badger-bomberman"
+name = "bomber-badger"
 version = "0.1.0"
 edition = "2021"
-description = "Zero-heap, pure no_std 2D SNES-style 4-player Bomberman for Badger OS with multi-gamepad + CPU AI support"
+description = "Zero-heap, pure no_std 2D 16-bit 4-player Bomber Badger arena game for Badger OS with multi-gamepad + CPU AI support"
 license = "MIT"
 
 [dependencies]

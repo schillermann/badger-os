@@ -1,5 +1,5 @@
 //! ADR-001 declarative [`UiTreeSource`] and bilingual (`EN`/`DE`) shortcut sheets for
-//! [`BombermanSession`].
+//! [`BomberBadgerSession`].
 
 use core::fmt::{self, Write};
 
@@ -8,11 +8,11 @@ use badger_compositor::{KeyHint, ShortcutSheet, UiFault, UiNode, UiTree, UiTreeS
 
 use crate::arena::{SURFACE_HEIGHT, SURFACE_WIDTH};
 use crate::engine::{
-    BombermanSession, GamePhase, ACTION_NEXT_ROUND, ACTION_RESET_MATCH, ACTION_START_PAUSE,
+    BomberBadgerSession, GamePhase, ACTION_NEXT_ROUND, ACTION_RESET_MATCH, ACTION_START_PAUSE,
     ACTION_TOGGLE_MUTE,
 };
 use crate::entity::ControllerKind;
-use crate::render::BOMBERMAN_SURFACE_ID;
+use crate::render::BOMBER_BADGER_SURFACE_ID;
 
 const EN_HINTS: &[KeyHint] = &[
     KeyHint::new("D-Pad / Arrows", "Move"),
@@ -60,9 +60,9 @@ struct RosterCopy {
     color_names: [&'static str; 4],
 }
 
-/// Immutable localized UI copy for Bomberman (`EN` default + `DE` translation, 5 cohesive fields).
+/// Immutable localized UI copy for Bomber Badger (`EN` default + `DE` translation, 5 cohesive fields).
 #[derive(Clone, Copy, Debug)]
-pub struct BombermanStrings {
+pub struct BomberBadgerStrings {
     round_label: &'static str,
     buttons: ButtonCopy,
     status: StatusCopy,
@@ -70,7 +70,7 @@ pub struct BombermanStrings {
     sound_and_sheet: (&'static str, &'static str, ShortcutSheet),
 }
 
-impl BombermanStrings {
+impl BomberBadgerStrings {
     /// English strings (default fallback).
     pub const EN: Self = Self {
         round_label: "ROUND",
@@ -98,7 +98,7 @@ impl BombermanStrings {
         sound_and_sheet: (
             "Sound: On",
             "Sound: Off",
-            ShortcutSheet::new("BOMBERMAN", EN_HINTS),
+            ShortcutSheet::new("BOMBER BADGER", EN_HINTS),
         ),
     };
 
@@ -129,7 +129,7 @@ impl BombermanStrings {
         sound_and_sheet: (
             "Ton: Ein",
             "Ton: Aus",
-            ShortcutSheet::new("BOMBERMAN", DE_HINTS),
+            ShortcutSheet::new("BOMBER BADGER", DE_HINTS),
         ),
     };
 
@@ -183,27 +183,27 @@ impl<const N: usize> Write for StackBuf<N> {
     }
 }
 
-/// Declarative ADR-001 UI adapter for [`BombermanSession`].
-pub struct BombermanUi<'a> {
-    session: &'a BombermanSession,
+/// Declarative ADR-001 UI adapter for [`BomberBadgerSession`].
+pub struct BomberBadgerUi<'a> {
+    session: &'a BomberBadgerSession,
 }
 
-impl<'a> BombermanUi<'a> {
+impl<'a> BomberBadgerUi<'a> {
     /// Code-free primary constructor.
     #[must_use]
-    pub const fn new(session: &'a BombermanSession) -> Self {
+    pub const fn new(session: &'a BomberBadgerSession) -> Self {
         Self { session }
     }
 }
 
-impl UiTreeSource for BombermanUi<'_> {
+impl UiTreeSource for BomberBadgerUi<'_> {
     fn ui_tree(&mut self) -> Result<UiTree, UiFault> {
-        let strings = BombermanStrings::for_language(self.session.language());
+        let strings = BomberBadgerStrings::for_language(self.session.language());
 
         let mut heading = StackBuf::<48>::new();
         let _ = write!(
             heading,
-            "BOMBERMAN  {} {}",
+            "BOMBER BADGER  {} {}",
             strings.round_label,
             self.session.round_number(),
         );
@@ -240,7 +240,7 @@ impl UiTreeSource for BombermanUi<'_> {
                 UiNode::MediaSurface {
                     width: SURFACE_WIDTH as u16,
                     height: SURFACE_HEIGHT as u16,
-                    surface_id: BOMBERMAN_SURFACE_ID,
+                    surface_id: BOMBER_BADGER_SURFACE_ID,
                 },
             )?
             .with(0, UiNode::list(strings.roster.arena_title)?)?

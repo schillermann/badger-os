@@ -1,4 +1,4 @@
-//! Deterministic, zero-heap 4-player SNES Bomberman simulation engine ([`BombermanSession`]).
+//! Deterministic, zero-heap 4-player SNES Bomber Badger simulation engine ([`BomberBadgerSession`]).
 
 use badger_abi::{AudioSource, LanguageTag};
 use badger_compositor::{
@@ -11,8 +11,8 @@ use crate::entity::{
     Bomb, CellEffect, ControllerKind, EffectGrid, Flame, FlameKind, Player, MAX_DETONATIONS,
     MAX_PLAYERS,
 };
-use crate::sound::{BombermanSynth, SoundToggle};
-use crate::ui::BombermanUi;
+use crate::sound::{BomberBadgerSynth, SoundToggle};
+use crate::ui::BomberBadgerUi;
 
 /// Fixed simulation step period in milliseconds (40 Hz smooth SNES pacing).
 pub const STEP_INTERVAL_MS: u64 = 25;
@@ -23,7 +23,7 @@ const ROUND_FINISH_GRACE_MS: u16 = 600;
 /// Keyboard movement hold window (ms) so tap-and-hold auto-repeat glides cleanly without key-up.
 const KBD_HOLD_MS: u16 = 210;
 
-/// Tactile button action IDs emitted by [`BombermanUi`].
+/// Tactile button action IDs emitted by [`BomberBadgerUi`].
 pub const ACTION_START_PAUSE: u16 = 1;
 pub const ACTION_NEXT_ROUND: u16 = 2;
 pub const ACTION_RESET_MATCH: u16 = 3;
@@ -394,7 +394,7 @@ impl MatchClock {
     }
 }
 
-/// Snapshot of sidebar UI fields so [`BombermanSession::tick_effect`] can choose fast
+/// Snapshot of sidebar UI fields so [`BomberBadgerSession::tick_effect`] can choose fast
 /// [`TickEffect::MediaOnly`] partial blits whenever HUD text did not change.
 ///
 /// The round countdown is rendered directly inside the `MediaSurface` top border bar, so active
@@ -414,18 +414,18 @@ struct SessionMeta {
     round_number: u32,
 }
 
-/// Complete, zero-heap 4-player Bomberman game session (5 cohesive fields, `Copy`, deterministic).
+/// Complete, zero-heap 4-player Bomber Badger game session (5 cohesive fields, `Copy`, deterministic).
 #[derive(Clone, Copy, Debug)]
-pub struct BombermanSession {
+pub struct BomberBadgerSession {
     world: ArenaWorld,
     inputs: InputDeck,
     clock: MatchClock,
-    synth: BombermanSynth,
+    synth: BomberBadgerSynth,
     meta: SessionMeta,
 }
 
-impl BombermanSession {
-    /// Creates a new Bomberman session in `language` with `connected_gamepads` bitmask (`0..=0x0F`).
+impl BomberBadgerSession {
+    /// Creates a new Bomber Badger session in `language` with `connected_gamepads` bitmask (`0..=0x0F`).
     #[must_use]
     pub fn with_language_and_gamepads(language: LanguageTag, connected_gamepads: u8) -> Self {
         let mask = connected_gamepads & 0x0F;
@@ -433,7 +433,7 @@ impl BombermanSession {
             world: ArenaWorld::new(0xB0BB_0001, mask, [0; MAX_PLAYERS]),
             inputs: InputDeck::new(mask),
             clock: MatchClock::new(),
-            synth: BombermanSynth::new(SoundToggle::Enabled),
+            synth: BomberBadgerSynth::new(SoundToggle::Enabled),
             meta: SessionMeta {
                 language,
                 round_number: 1,
@@ -441,7 +441,7 @@ impl BombermanSession {
         }
     }
 
-    /// Creates a new English Bomberman session with 0 connected gamepads (P1 Keyboard, P2-P4 CPU).
+    /// Creates a new English Bomber Badger session with 0 connected gamepads (P1 Keyboard, P2-P4 CPU).
     #[must_use]
     pub fn new() -> Self {
         Self::with_language_and_gamepads(LanguageTag::EN, 0)
@@ -498,7 +498,7 @@ impl BombermanSession {
         self.clock.ticks
     }
 
-    /// Returns `true` when Bomberman's local sound output is muted.
+    /// Returns `true` when Bomber Badger's local sound output is muted.
     #[must_use]
     pub const fn is_sound_muted(&self) -> bool {
         self.synth.toggle().is_muted()
@@ -562,12 +562,12 @@ impl BombermanSession {
         let sound = self.synth.toggle();
         *self = Self::with_language_and_gamepads(lang, preserved_inputs.connected_gamepads);
         self.inputs = preserved_inputs;
-        self.synth = BombermanSynth::new(sound);
+        self.synth = BomberBadgerSynth::new(sound);
     }
 
-    /// Publishes the ADR-001 declarative [`UiTree`] for the Bomberman card.
+    /// Publishes the ADR-001 declarative [`UiTree`] for the Bomber Badger card.
     pub fn ui_tree(&self) -> Result<UiTree, UiFault> {
-        BombermanUi::new(self).ui_tree()
+        BomberBadgerUi::new(self).ui_tree()
     }
 
     /// Delivers one semantic [`AppInput`]; returns `true` when sidebar/HUD state changed.
@@ -867,13 +867,13 @@ impl BombermanSession {
     }
 }
 
-impl Default for BombermanSession {
+impl Default for BomberBadgerSession {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl AudioSource for BombermanSession {
+impl AudioSource for BomberBadgerSession {
     fn mix_stereo_i16(&mut self, out: &mut [[i16; 2]]) {
         if self.clock.phase == GamePhase::Paused {
             out.fill([0, 0]);

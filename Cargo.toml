@@ -1,14 +1,14 @@
 [workspace]
 members = [
     "abi",
-    "apps/bomberman",
+    "apps/badger-maze",
+    "apps/bomber-badger",
     "apps/calc",
     "apps/demo-calc",
     "apps/demo-echo",
     "apps/desktop-shell",
     "apps/ipc-client",
     "apps/ipc-server",
-    "apps/pacman",
     "apps/shell",
     "apps/text",
     "boot/limine-x86_64",
@@ -50,10 +50,10 @@ members = [
 ]
 default-members = [
     "abi",
-    "apps/bomberman",
+    "apps/badger-maze",
+    "apps/bomber-badger",
     "apps/calc",
     "apps/desktop-shell",
-    "apps/pacman",
     "apps/shell",
     "apps/text",
     "dma",
@@ -100,10 +100,10 @@ opt-level = 2
 [profile.dev.package.badger-store]
 opt-level = 2
 
-[profile.dev.package.badger-bomberman]
+[profile.dev.package.badger-maze]
 opt-level = 2
 
-[profile.dev.package.badger-pacman]
+[profile.dev.package.bomber-badger]
 opt-level = 2
 
 [profile.dev.package.badger-text]

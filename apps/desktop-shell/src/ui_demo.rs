@@ -144,8 +144,8 @@ impl UiTreeSource for TaskUiTreeSource<'_> {
             TaskKind::Calculator => {
                 HeadedUiTree::new(CalculatorUi::parsed(self.task.detail()), title).ui_tree()
             }
-            TaskKind::Pacman => HeadedUiTree::new(SettingsUi, title).ui_tree(),
-            TaskKind::Bomberman => HeadedUiTree::new(SettingsUi, title).ui_tree(),
+            TaskKind::BadgerMaze => HeadedUiTree::new(SettingsUi, title).ui_tree(),
+            TaskKind::BomberBadger => HeadedUiTree::new(SettingsUi, title).ui_tree(),
             TaskKind::Note => HeadedUiTree::new(TextUi::prose(self.task.detail()), title).ui_tree(),
             TaskKind::Library => HeadedUiTree::new(SettingsUi, title).ui_tree(),
             TaskKind::Settings => HeadedUiTree::new(SettingsUi, title).ui_tree(),

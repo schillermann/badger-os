@@ -20,8 +20,8 @@ Auf der echten Hardware bestätigt (Build mit Diagnose-Code, vor dem Aufräumen)
 |---|---|
 | Boot **ohne** Kopfhörer → Lautsprecher | ✅ |
 | Boot **mit** Kopfhörer → Kopfhörer | ✅ |
-| Kopfhörer während Pac-Man **abziehen** → Lautsprecher | ✅ |
-| Kopfhörer während Pac-Man **einstecken** → Kopfhörer | ✅ |
+| Kopfhörer während Badger Maze **abziehen** → Lautsprecher | ✅ |
+| Kopfhörer während Badger Maze **einstecken** → Kopfhörer | ✅ |
 
 ---
 
@@ -107,7 +107,7 @@ Beide Test-Builds sind **nur für die Hardware** gedacht (nicht committen). Jewe
 cargo xtask usb-image --release
 ```
 Dann auf dem Surface testen. Am wichtigsten sind **Boot mit eingestecktem Kopfhörer** und
-**Kopfhörer während Pac-Man einstecken**; Abziehen → Lautsprecher kurz mitprüfen.
+**Kopfhörer während Badger Maze einstecken**; Abziehen → Lautsprecher kurz mitprüfen.
 
 ### Test A – nur Linux-Replay (`GCTL.UNSOL` aus)
 In `drivers/intel-hda/src/driver.rs` (in `IntelHdaDriver::probe_and_init`):
@@ -178,7 +178,7 @@ zusätzlich nötig sind, ist ungeklärt:
 
 ## 8. Bisektion der Replay (2026-12-29, Hardware)
 
-Alle Builds: **Boot mit Kopfhörer** + **Einstecken während Pac-Man** getestet.
+Alle Builds: **Boot mit Kopfhörer** + **Einstecken während Badger Maze** getestet.
 
 | Branch | Deaktiviert | Ergebnis |
 |---|---|---|

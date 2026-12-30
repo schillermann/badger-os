@@ -861,18 +861,18 @@ pub const EN_SEEDS: &[SeedEntry] = &[
     SeedEntry::new(IntentKind::OperatorConsole, "account", 72),
     SeedEntry::new(IntentKind::OperatorConsole, "admin", 74),
     SeedEntry::new(IntentKind::OperatorConsole, "console", 68),
-    // PacmanOpen
-    SeedEntry::new(IntentKind::PacmanOpen, "pacman", 86),
-    SeedEntry::new(IntentKind::PacmanOpen, "pac", 72),
-    SeedEntry::new(IntentKind::PacmanOpen, "arcade", 76),
-    SeedEntry::new(IntentKind::PacmanOpen, "game", 74),
-    SeedEntry::new(IntentKind::PacmanOpen, "play", 60),
-    // BombermanOpen
-    SeedEntry::new(IntentKind::BombermanOpen, "bomberman", 86),
-    SeedEntry::new(IntentKind::BombermanOpen, "bomber", 78),
-    SeedEntry::new(IntentKind::BombermanOpen, "bomb", 74),
-    SeedEntry::new(IntentKind::BombermanOpen, "snes", 72),
-    SeedEntry::new(IntentKind::BombermanOpen, "multiplayer", 70),
+    // BadgerMazeOpen
+    SeedEntry::new(IntentKind::BadgerMazeOpen, "badger maze", 86),
+    SeedEntry::new(IntentKind::BadgerMazeOpen, "maze", 78),
+    SeedEntry::new(IntentKind::BadgerMazeOpen, "arcade", 76),
+    SeedEntry::new(IntentKind::BadgerMazeOpen, "game", 74),
+    SeedEntry::new(IntentKind::BadgerMazeOpen, "play", 60),
+    // BomberBadgerOpen
+    SeedEntry::new(IntentKind::BomberBadgerOpen, "bomber badger", 86),
+    SeedEntry::new(IntentKind::BomberBadgerOpen, "bomber", 78),
+    SeedEntry::new(IntentKind::BomberBadgerOpen, "bomb", 74),
+    SeedEntry::new(IntentKind::BomberBadgerOpen, "arena", 72),
+    SeedEntry::new(IntentKind::BomberBadgerOpen, "multiplayer", 70),
 ];
 
 /// Language-pure English stopwords (`"the"` filtered, `"die"` preserved).
@@ -952,18 +952,18 @@ pub const DE_SEEDS: &[SeedEntry] = &[
     SeedEntry::new(IntentKind::OperatorConsole, "konto", 72),
     SeedEntry::new(IntentKind::OperatorConsole, "konsole", 72),
     SeedEntry::new(IntentKind::OperatorConsole, "verwaltung", 70),
-    // PacmanOpen
-    SeedEntry::new(IntentKind::PacmanOpen, "pacman", 86),
-    SeedEntry::new(IntentKind::PacmanOpen, "pac", 72),
-    SeedEntry::new(IntentKind::PacmanOpen, "arcade", 76),
-    SeedEntry::new(IntentKind::PacmanOpen, "spiel", 76),
-    SeedEntry::new(IntentKind::PacmanOpen, "spielen", 72),
-    // BombermanOpen
-    SeedEntry::new(IntentKind::BombermanOpen, "bomberman", 86),
-    SeedEntry::new(IntentKind::BombermanOpen, "bomber", 78),
-    SeedEntry::new(IntentKind::BombermanOpen, "bombe", 74),
-    SeedEntry::new(IntentKind::BombermanOpen, "snes", 72),
-    SeedEntry::new(IntentKind::BombermanOpen, "mehrspieler", 70),
+    // BadgerMazeOpen
+    SeedEntry::new(IntentKind::BadgerMazeOpen, "badger maze", 86),
+    SeedEntry::new(IntentKind::BadgerMazeOpen, "labyrinth", 78),
+    SeedEntry::new(IntentKind::BadgerMazeOpen, "arcade", 76),
+    SeedEntry::new(IntentKind::BadgerMazeOpen, "spiel", 76),
+    SeedEntry::new(IntentKind::BadgerMazeOpen, "spielen", 72),
+    // BomberBadgerOpen
+    SeedEntry::new(IntentKind::BomberBadgerOpen, "bomber badger", 86),
+    SeedEntry::new(IntentKind::BomberBadgerOpen, "bomber", 78),
+    SeedEntry::new(IntentKind::BomberBadgerOpen, "bombe", 74),
+    SeedEntry::new(IntentKind::BomberBadgerOpen, "arena", 72),
+    SeedEntry::new(IntentKind::BomberBadgerOpen, "mehrspieler", 70),
 ];
 
 /// Language-pure German stopwords (`"die"` filtered, `"the"` preserved).
@@ -1002,8 +1002,8 @@ impl LanguagePack for EnglishPack {
             IntentKind::SystemSettings => "Open system settings",
             IntentKind::ContentLibrary => "Browse all files & tags",
             IntentKind::OperatorConsole => "Open Operator Console (Users)",
-            IntentKind::PacmanOpen => "Play Pac-Man",
-            IntentKind::BombermanOpen => "Play Bomberman",
+            IntentKind::BadgerMazeOpen => "Play Badger Maze",
+            IntentKind::BomberBadgerOpen => "Play Bomber Badger",
             IntentKind::WebSearch => "Search the web",
         }
     }
@@ -1130,8 +1130,8 @@ impl LanguagePack for GermanPack {
             IntentKind::SystemSettings => "Systemeinstellungen öffnen",
             IntentKind::ContentLibrary => "Alle Dateien & Tags",
             IntentKind::OperatorConsole => "Operator-Konsole (Benutzer)",
-            IntentKind::PacmanOpen => "Pac-Man spielen",
-            IntentKind::BombermanOpen => "Bomberman spielen",
+            IntentKind::BadgerMazeOpen => "Badger Maze spielen",
+            IntentKind::BomberBadgerOpen => "Bomber Badger spielen",
             IntentKind::WebSearch => "Im Web suchen",
         }
     }

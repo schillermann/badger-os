@@ -99,10 +99,10 @@ pub enum IntentKind {
     ContentLibrary,
     /// Open the Trusted-Path System Operator Console (`"operator"`, `"benutzer"`, `"users"`).
     OperatorConsole,
-    /// Launch the built-in arcade Pac-Man game (`"pacman"`, `"spiel"`, `"game"`).
-    PacmanOpen,
-    /// Launch the built-in 4-player SNES-style Bomberman game (`"bomberman"`, `"bombe"`).
-    BombermanOpen,
+    /// Launch the built-in arcade Badger Maze game (`"badger maze"`, `"maze"`, `"spiel"`, `"game"`).
+    BadgerMazeOpen,
+    /// Launch the built-in 4-player Bomber Badger arena game (`"bomber badger"`, `"bombe"`).
+    BomberBadgerOpen,
     /// Search the internet via the isolated `Internet-Only` broker (`"Rezept Pfannkuchen"`).
     WebSearch,
 }
@@ -116,8 +116,8 @@ impl IntentKind {
         Self::SystemSettings,
         Self::ContentLibrary,
         Self::OperatorConsole,
-        Self::PacmanOpen,
-        Self::BombermanOpen,
+        Self::BadgerMazeOpen,
+        Self::BomberBadgerOpen,
     ];
 
     /// Numeric index for local intents (`0..LOCAL_INTENT_COUNT`).
@@ -130,8 +130,8 @@ impl IntentKind {
             Self::SystemSettings => Some(3),
             Self::ContentLibrary => Some(4),
             Self::OperatorConsole => Some(5),
-            Self::PacmanOpen => Some(6),
-            Self::BombermanOpen => Some(7),
+            Self::BadgerMazeOpen => Some(6),
+            Self::BomberBadgerOpen => Some(7),
             Self::WebSearch => None,
         }
     }
@@ -146,8 +146,8 @@ impl IntentKind {
             Self::SystemSettings => "Open system settings",
             Self::ContentLibrary => "Browse all files & tags",
             Self::OperatorConsole => "Open Operator Console (Users)",
-            Self::PacmanOpen => "Play Pac-Man",
-            Self::BombermanOpen => "Play Bomberman",
+            Self::BadgerMazeOpen => "Play Badger Maze",
+            Self::BomberBadgerOpen => "Play Bomber Badger",
             Self::WebSearch => "Search the web",
         }
     }
@@ -160,8 +160,8 @@ impl IntentKind {
             | Self::NoteCreate
             | Self::CalculatorOpen
             | Self::ContentLibrary
-            | Self::PacmanOpen
-            | Self::BombermanOpen => "Local Action",
+            | Self::BadgerMazeOpen
+            | Self::BomberBadgerOpen => "Local Action",
             Self::SystemSettings | Self::OperatorConsole => "System",
             Self::WebSearch => "Web Search",
         }
@@ -178,8 +178,8 @@ impl IntentKind {
             Self::WebSearch => 4,
             Self::ContentLibrary => 5,
             Self::OperatorConsole => 6,
-            Self::PacmanOpen => 7,
-            Self::BombermanOpen => 8,
+            Self::BadgerMazeOpen => 7,
+            Self::BomberBadgerOpen => 8,
         }
     }
 
@@ -194,8 +194,8 @@ impl IntentKind {
             4 => Some(Self::WebSearch),
             5 => Some(Self::ContentLibrary),
             6 => Some(Self::OperatorConsole),
-            7 => Some(Self::PacmanOpen),
-            8 => Some(Self::BombermanOpen),
+            7 => Some(Self::BadgerMazeOpen),
+            8 => Some(Self::BomberBadgerOpen),
             _ => None,
         }
     }
@@ -210,8 +210,8 @@ impl IntentKind {
             Self::SystemSettings => "system.settings",
             Self::ContentLibrary => "content.library",
             Self::OperatorConsole => "system.operator",
-            Self::PacmanOpen => "game.pacman",
-            Self::BombermanOpen => "game.bomberman",
+            Self::BadgerMazeOpen => "game.badger_maze",
+            Self::BomberBadgerOpen => "game.bomber_badger",
             Self::WebSearch => "web.search",
         }
     }
@@ -226,8 +226,8 @@ impl IntentKind {
             "system.settings" => Some(Self::SystemSettings),
             "content.library" => Some(Self::ContentLibrary),
             "system.operator" => Some(Self::OperatorConsole),
-            "game.pacman" => Some(Self::PacmanOpen),
-            "game.bomberman" => Some(Self::BombermanOpen),
+            "game.badger_maze" => Some(Self::BadgerMazeOpen),
+            "game.bomber_badger" => Some(Self::BomberBadgerOpen),
             "web.search" => Some(Self::WebSearch),
             _ => None,
         }
@@ -612,14 +612,14 @@ impl<P: LanguagePack> Intents<P> {
                     14 + self.profile.frecency_boost(IntentKind::SystemSettings),
                 ),
                 IntentSuggestion::new(
-                    IntentKind::PacmanOpen,
+                    IntentKind::BadgerMazeOpen,
                     50,
-                    12 + self.profile.frecency_boost(IntentKind::PacmanOpen),
+                    12 + self.profile.frecency_boost(IntentKind::BadgerMazeOpen),
                 ),
                 IntentSuggestion::new(
-                    IntentKind::BombermanOpen,
+                    IntentKind::BomberBadgerOpen,
                     50,
-                    11 + self.profile.frecency_boost(IntentKind::BombermanOpen),
+                    11 + self.profile.frecency_boost(IntentKind::BomberBadgerOpen),
                 ),
             ];
             sort_suggestions_desc(&mut defaults);

@@ -1,4 +1,4 @@
-//! Authentic 1980 Namco WSG-style 3-voice integer wavetable synthesizer for [`crate::PacmanSession`]
+//! Authentic 1980 Namco WSG-style 3-voice integer wavetable synthesizer for [`crate::BadgerMazeSession`]
 //! (`#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap, zero-float, `48 kHz` stereo PCM).
 
 use badger_abi::{AudioSource, AUDIO_SAMPLE_RATE_HZ};
@@ -21,7 +21,7 @@ const WAVE_TRI: [i8; 32] = [
     -96, -112, -127, -112, -96, -80, -64, -48, -32, -16,
 ];
 
-// Note frequencies (Hz) for the classic B-major Pac-Man opening theme.
+// Note frequencies (Hz) for the classic B-major Badger Maze opening theme.
 const B2: u16 = 123;
 const C3: u16 = 131;
 const FS3: u16 = 185;
@@ -40,7 +40,7 @@ const A5: u16 = 880;
 const B5: u16 = 988;
 const C6: u16 = 1047;
 
-/// Complete 64-step classic Pac-Man start jingle `(lead_hz, bass_hz)` (64 × 65 ms ≈ 4.16 s).
+/// Complete 64-step classic Badger Maze start jingle `(lead_hz, bass_hz)` (64 × 65 ms ≈ 4.16 s).
 const INTRO_MELODY: [(u16, u16); 64] = [
     // Bar 1 (B major)
     (B4, B2),
@@ -430,10 +430,10 @@ impl ActiveEffect {
     }
 }
 
-/// Zero-heap, pure-integer 3-voice Pac-Man arcade synthesizer implementing [`AudioSource`]
+/// Zero-heap, pure-integer 3-voice Badger Maze arcade synthesizer implementing [`AudioSource`]
 /// (strictly 5 cohesive attributes).
 #[derive(Clone, Copy, Debug)]
-pub struct PacmanSynth {
+pub struct BadgerMazeSynth {
     lead: Oscillator,
     bass: Oscillator,
     ambience: AmbienceVoice,
@@ -447,8 +447,8 @@ struct SynthControls {
     toggle: SoundToggle,
 }
 
-impl PacmanSynth {
-    /// Creates a new synthesizer with the classic Pac-Man intro queued and `toggle` mute state.
+impl BadgerMazeSynth {
+    /// Creates a new synthesizer with the classic Badger Maze intro queued and `toggle` mute state.
     #[must_use]
     pub const fn with_intro(toggle: SoundToggle) -> Self {
         Self {
@@ -519,7 +519,7 @@ impl PacmanSynth {
     }
 }
 
-impl AudioSource for PacmanSynth {
+impl AudioSource for BadgerMazeSynth {
     fn mix_stereo_i16(&mut self, out: &mut [[i16; 2]]) {
         for frame in out.iter_mut() {
             let s = self.next_sample();

@@ -7,7 +7,7 @@
 //! - Horizontal game preview tiles with procedural zero-heap cover art ([`BuiltinCoverArt`])
 //! - Live gameplay screenshot preview strip (3 real stepped snapshots of the selected game via
 //!   [`GamePreviewReel`])
-//! - Fullscreen aspect-ratio-preserving game mode for `badger-pacman` and `badger-bomberman` with
+//! - Fullscreen aspect-ratio-preserving game mode for `badger-maze` and `bomber-badger` with
 //!   uniform `Start + Select` / `Esc` return to the tile launcher.
 
 #![no_std]
@@ -19,8 +19,8 @@ pub mod render;
 pub mod session;
 
 pub use catalog::{
-    BuiltinCoverArt, GameId, GameMetadata, GamePreviewReel, BOMBERMAN_COVER_ID, COVER_HEIGHT,
-    COVER_WIDTH, PACMAN_COVER_ID, SCREENSHOT_COUNT,
+    BuiltinCoverArt, GameId, GameMetadata, GamePreviewReel, BADGER_MAZE_COVER_ID,
+    BOMBER_BADGER_COVER_ID, COVER_HEIGHT, COVER_WIDTH, SCREENSHOT_COUNT,
 };
 pub use layout::{ConsoleLayout, ScreenshotPlacement, TilePlacement, MAX_VISIBLE_TILES};
 pub use render::ConsoleCompositor;
@@ -47,21 +47,21 @@ mod tests {
     fn launcher_renders_black_background_and_changes_screenshots_on_tile_switch() {
         let mut session = ConsoleSession::new();
         assert_eq!(session.mode(), ConsoleMode::Launcher);
-        assert_eq!(session.selected_game(), GameId::Pacman);
-        assert_eq!(session.preview_reel().game(), GameId::Pacman);
+        assert_eq!(session.selected_game(), GameId::BadgerMaze);
+        assert_eq!(session.preview_reel().game(), GameId::BadgerMaze);
 
-        let (pacman_hash, bg0) = render_checksum(&session, 640, 360);
+        let (badger_maze_hash, bg0) = render_checksum(&session, 640, 360);
         assert_eq!(bg0, Color::rgb(0, 0, 0));
 
-        // Selecting the next tile switches to Bomberman and updates the 3 gameplay screenshots.
+        // Selecting the next tile switches to Bomber Badger and updates the 3 gameplay screenshots.
         assert!(session.handle_input(ConsoleInput::Right));
-        assert_eq!(session.selected_game(), GameId::Bomberman);
-        assert_eq!(session.preview_reel().game(), GameId::Bomberman);
+        assert_eq!(session.selected_game(), GameId::BomberBadger);
+        assert_eq!(session.preview_reel().game(), GameId::BomberBadger);
 
-        let (bomberman_hash, bg1) = render_checksum(&session, 640, 360);
+        let (bomber_badger_hash, bg1) = render_checksum(&session, 640, 360);
         assert_eq!(bg1, Color::rgb(0, 0, 0));
         assert_ne!(
-            pacman_hash, bomberman_hash,
+            badger_maze_hash, bomber_badger_hash,
             "switching game tile must change cover selection and screenshot previews"
         );
     }
@@ -70,7 +70,7 @@ mod tests {
     fn three_screenshots_per_game_are_distinct_live_gameplay_frames() {
         for game in GameId::ALL {
             let mut session = ConsoleSession::new();
-            if game == GameId::Bomberman {
+            if game == GameId::BomberBadger {
                 assert!(session.handle_input(ConsoleInput::Right));
             }
             let reel = session.preview_reel();
@@ -99,18 +99,18 @@ mod tests {
         session.set_connected_gamepads(0b0001);
         assert_eq!(session.connected_gamepad_count(), 1);
 
-        // D-Pad Right selects Bomberman (edge-triggered).
+        // D-Pad Right selects Bomber Badger (edge-triggered).
         let right = GamepadState::new(0, GamepadState::DIR_RIGHT, 0);
         assert!(session.handle_input(ConsoleInput::Gamepad(right)));
-        assert_eq!(session.selected_game(), GameId::Bomberman);
+        assert_eq!(session.selected_game(), GameId::BomberBadger);
         // Holding Right does not double-advance.
         assert!(!session.handle_input(ConsoleInput::Gamepad(right)));
-        assert_eq!(session.selected_game(), GameId::Bomberman);
+        assert_eq!(session.selected_game(), GameId::BomberBadger);
 
-        // Release and press Button 1 (Cross/A) to launch Bomberman.
+        // Release and press Button 1 (Cross/A) to launch Bomber Badger.
         assert!(!session.handle_input(ConsoleInput::Gamepad(GamepadState::new(0, 0, 0))));
         assert!(session.handle_input(ConsoleInput::Gamepad(GamepadState::new(0, 0, 1))));
-        assert_eq!(session.mode(), ConsoleMode::Playing(GameId::Bomberman));
+        assert_eq!(session.mode(), ConsoleMode::Playing(GameId::BomberBadger));
         assert!(session.active_game_surface().is_some());
 
         // Playing mode renders cleanly with pure black outer TV margins.

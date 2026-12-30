@@ -1,4 +1,4 @@
-//! Four classic Pac-Man ghost personalities (`Blinky`, `Pinky`, `Inky`, `Clyde`) behind a narrow
+//! Four classic Badger Maze ghost personalities (`Blinky`, `Pinky`, `Inky`, `Clyde`) behind a narrow
 //! polymorphic [`GhostPersonality`] contract, plus deterministic [`FakePersonality`] and [`LcgRng`].
 
 use badger_compositor::Color;
@@ -43,32 +43,32 @@ impl LcgRng {
 /// Immutable snapshot of player & Blinky positions supplied to [`GhostPersonality::chase_target`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChaseContext {
-    pacman_tile: GridPos,
-    pacman_dir: Direction,
+    player_tile: GridPos,
+    player_dir: Direction,
     blinky_tile: GridPos,
 }
 
 impl ChaseContext {
     /// Code-free primary constructor.
     #[must_use]
-    pub const fn new(pacman_tile: GridPos, pacman_dir: Direction, blinky_tile: GridPos) -> Self {
+    pub const fn new(player_tile: GridPos, player_dir: Direction, blinky_tile: GridPos) -> Self {
         Self {
-            pacman_tile,
-            pacman_dir,
+            player_tile,
+            player_dir,
             blinky_tile,
         }
     }
 
-    /// Pac-Man's current tile.
+    /// Badger Maze's current tile.
     #[must_use]
-    pub const fn pacman_tile(self) -> GridPos {
-        self.pacman_tile
+    pub const fn player_tile(self) -> GridPos {
+        self.player_tile
     }
 
-    /// Pac-Man's current facing direction.
+    /// Badger Maze's current facing direction.
     #[must_use]
-    pub const fn pacman_dir(self) -> Direction {
-        self.pacman_dir
+    pub const fn player_dir(self) -> Direction {
+        self.player_dir
     }
 
     /// Blinky's current tile (used by Inky's flanking vector).
@@ -112,13 +112,13 @@ impl GhostPersonality for FakePersonality {
     }
 }
 
-/// Classic red direct chaser: always targets Pac-Man's current tile.
+/// Classic red direct chaser: always targets Badger Maze's current tile.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BlinkyPersonality;
 
 impl GhostPersonality for BlinkyPersonality {
     fn chase_target(&self, ctx: &ChaseContext, _self_tile: GridPos) -> GridPos {
-        ctx.pacman_tile()
+        ctx.player_tile()
     }
 
     fn scatter_corner(&self) -> GridPos {
@@ -126,13 +126,13 @@ impl GhostPersonality for BlinkyPersonality {
     }
 }
 
-/// Classic pink ambusher: targets 4 tiles ahead of Pac-Man's facing direction.
+/// Classic pink ambusher: targets 4 tiles ahead of Badger Maze's facing direction.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PinkyPersonality;
 
 impl GhostPersonality for PinkyPersonality {
     fn chase_target(&self, ctx: &ChaseContext, _self_tile: GridPos) -> GridPos {
-        ctx.pacman_tile().offset_clamped(ctx.pacman_dir(), 4)
+        ctx.player_tile().offset_clamped(ctx.player_dir(), 4)
     }
 
     fn scatter_corner(&self) -> GridPos {
@@ -140,13 +140,13 @@ impl GhostPersonality for PinkyPersonality {
     }
 }
 
-/// Classic cyan flanker: mirrors Blinky across a pivot 2 tiles ahead of Pac-Man.
+/// Classic cyan flanker: mirrors Blinky across a pivot 2 tiles ahead of Badger Maze.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct InkyPersonality;
 
 impl GhostPersonality for InkyPersonality {
     fn chase_target(&self, ctx: &ChaseContext, _self_tile: GridPos) -> GridPos {
-        let pivot = ctx.pacman_tile().offset_clamped(ctx.pacman_dir(), 2);
+        let pivot = ctx.player_tile().offset_clamped(ctx.player_dir(), 2);
         let col = (2 * (pivot.col() as i16) - (ctx.blinky_tile().col() as i16))
             .clamp(0, (MAZE_COLS as i16) - 1) as u8;
         let row = (2 * (pivot.row() as i16) - (ctx.blinky_tile().row() as i16))
@@ -159,14 +159,14 @@ impl GhostPersonality for InkyPersonality {
     }
 }
 
-/// Classic orange shy wanderer: chases Pac-Man from afar, retreats to bottom-left when within 6 tiles.
+/// Classic orange shy wanderer: chases Badger Maze from afar, retreats to bottom-left when within 6 tiles.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ClydePersonality;
 
 impl GhostPersonality for ClydePersonality {
     fn chase_target(&self, ctx: &ChaseContext, self_tile: GridPos) -> GridPos {
-        if self_tile.distance_sq(ctx.pacman_tile()) > 36 {
-            ctx.pacman_tile()
+        if self_tile.distance_sq(ctx.player_tile()) > 36 {
+            ctx.player_tile()
         } else {
             self.scatter_corner()
         }
@@ -249,7 +249,7 @@ pub enum GhostMode {
     Active,
     /// Vulnerable blue state triggered by a power pellet.
     Frightened,
-    /// Eaten by Pac-Man; eyes racing back to [`GHOST_HOME`] to respawn.
+    /// Eaten by Badger Maze; eyes racing back to [`GHOST_HOME`] to respawn.
     Eyes,
 }
 
@@ -284,7 +284,7 @@ impl GhostMode {
     }
 }
 
-/// Single ghost actor state inside [`crate::PacmanSession`].
+/// Single ghost actor state inside [`crate::BadgerMazeSession`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ghost {
     kind: GhostKind,

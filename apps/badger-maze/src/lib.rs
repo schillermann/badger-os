@@ -1,14 +1,14 @@
-//! # `badger-pacman`
+//! # `badger-maze`
 //!
-//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap arcade Pac-Man application for Badger OS:
+//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap arcade Badger Maze application for Badger OS:
 //! - Classic 19×21 symmetric arcade maze with horizontal warp tunnel, 4 power pellets, bonus cherry,
 //!   and bitset pellet tracking ([`MazeLayout`], [`PelletField`]).
 //! - Four classic ghosts (`Blinky`, `Pinky`, `Inky`, `Clyde`) behind a narrow polymorphic
 //!   [`GhostPersonality`] contract (`Scatter` / `Chase` / `Frightened` / `Eyes`).
-//! - Authentic 3-voice integer Namco-style wavetable synthesizer ([`PacmanSynth`]) implementing
+//! - Authentic 3-voice integer Namco-style wavetable synthesizer ([`BadgerMazeSynth`]) implementing
 //!   [`badger_abi::AudioSource`].
 //! - Zero-framebuffer-RAM procedural [`badger_compositor::MediaSurfaceSource`] renderer + ADR-001
-//!   declarative [`PacmanUi`] (`EN`/`DE`).
+//!   declarative [`BadgerMazeUi`] (`EN`/`DE`).
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -22,7 +22,7 @@ mod sound;
 mod ui;
 
 pub use engine::{
-    BonusFruit, GamePhase, PacmanSession, PlayMode, StatusKind, ACTION_NEW_GAME,
+    BadgerMazeSession, BonusFruit, GamePhase, PlayMode, StatusKind, ACTION_NEW_GAME,
     ACTION_TOGGLE_MUTE, ACTION_TOGGLE_PAUSE, EXTRA_LIFE_SCORE, INITIAL_LIVES, MAX_LIVES,
     STEP_INTERVAL_MS,
 };
@@ -35,12 +35,12 @@ pub use ghost::{
 };
 pub use maze::{
     Direction, EatenPellet, GateAccess, GridPos, MazeLayout, PelletField, SubPos, Tile, FRUIT_TILE,
-    GHOST_EXIT, GHOST_GATE, GHOST_HOME, MAZE_COLS, MAZE_ROWS, PACMAN_SPAWN, SURFACE_HEIGHT,
+    GHOST_EXIT, GHOST_GATE, GHOST_HOME, MAZE_COLS, MAZE_ROWS, PLAYER_SPAWN, SURFACE_HEIGHT,
     SURFACE_WIDTH, TILE_SIZE, TUNNEL_ROW,
 };
-pub use render::PACMAN_SURFACE_ID;
-pub use sound::{AmbienceMode, PacmanSynth, SoundEffect, SoundToggle};
-pub use ui::{PacmanStrings, PacmanUi};
+pub use render::BADGER_MAZE_SURFACE_ID;
+pub use sound::{AmbienceMode, BadgerMazeSynth, SoundEffect, SoundToggle};
+pub use ui::{BadgerMazeStrings, BadgerMazeUi};
 
 #[cfg(test)]
 mod tests {
@@ -68,8 +68,8 @@ mod tests {
         let mut head = 0usize;
         let mut tail = 0usize;
 
-        visited[PACMAN_SPAWN.row() as usize][PACMAN_SPAWN.col() as usize] = true;
-        queue[tail] = PACMAN_SPAWN;
+        visited[PLAYER_SPAWN.row() as usize][PLAYER_SPAWN.col() as usize] = true;
+        queue[tail] = PLAYER_SPAWN;
         tail += 1;
 
         while head < tail {
@@ -79,7 +79,7 @@ mod tests {
                 if let Some(next) = cur.step_wrapped(dir) {
                     let nc = next.col() as usize;
                     let nr = next.row() as usize;
-                    if !visited[nr][nc] && layout.is_passable_for_pacman(next) {
+                    if !visited[nr][nc] && layout.is_passable_for_player(next) {
                         visited[nr][nc] = true;
                         queue[tail] = next;
                         tail += 1;
@@ -115,7 +115,7 @@ mod tests {
 
     #[test]
     fn directional_input_starts_game_and_eats_dots_for_score() {
-        let mut game = PacmanSession::new();
+        let mut game = BadgerMazeSession::new();
         assert!(matches!(game.phase(), GamePhase::Ready { .. }));
         let initial_pellets = game.pellets().remaining();
 
@@ -125,7 +125,7 @@ mod tests {
         for _ in 0..8 {
             assert!(game.step_tick());
         }
-        assert_eq!(game.pacman_pos().tile(), GridPos::new(8, 15));
+        assert_eq!(game.player_pos().tile(), GridPos::new(8, 15));
         assert_eq!(game.score(), 10);
         assert_eq!(game.high_score(), 10);
         assert_eq!(game.pellets().remaining(), initial_pellets - 1);
@@ -133,25 +133,25 @@ mod tests {
 
     #[test]
     fn pause_and_resume_halt_simulation_and_preserve_state() {
-        let mut game = PacmanSession::new();
+        let mut game = BadgerMazeSession::new();
         game.handle_input(AppInput::ArrowLeft);
         assert!(game.tick_at(100));
-        let pos_before = game.pacman_pos();
+        let pos_before = game.player_pos();
 
         assert!(game.handle_input(AppInput::Char('p')));
         assert_eq!(game.phase(), GamePhase::Paused);
         assert!(!game.tick_at(500));
-        assert_eq!(game.pacman_pos(), pos_before);
+        assert_eq!(game.player_pos(), pos_before);
 
         assert!(game.handle_input(AppInput::Action(ACTION_TOGGLE_PAUSE)));
         assert_eq!(game.phase(), GamePhase::Playing);
         assert!(game.tick_at(525));
-        assert_ne!(game.pacman_pos(), pos_before);
+        assert_ne!(game.player_pos(), pos_before);
     }
 
     #[test]
     fn restart_preserves_high_score_language_and_mute_state() {
-        let mut game = PacmanSession::with_language(LanguageTag::DE);
+        let mut game = BadgerMazeSession::with_language(LanguageTag::DE);
         game.handle_input(AppInput::Char('m'));
         game.handle_input(AppInput::ArrowRight);
         for _ in 0..16 {
@@ -201,7 +201,7 @@ mod tests {
 
     #[test]
     fn ghosts_exit_house_and_never_enter_walls() {
-        let mut game = PacmanSession::new();
+        let mut game = BadgerMazeSession::new();
         game.handle_input(AppInput::ArrowLeft);
         let layout = MazeLayout::new();
         for _ in 0..400 {
@@ -224,9 +224,9 @@ mod tests {
 
     #[test]
     fn ui_tree_passes_adr001_media_grant_and_rejects_declarative_only() {
-        let game = PacmanSession::with_language(LanguageTag::DE);
+        let game = BadgerMazeSession::with_language(LanguageTag::DE);
         let granted = ValidatedUiTree::new(
-            PacmanUi::new(&game),
+            BadgerMazeUi::new(&game),
             UiLimits::compositor_default(),
             SurfaceGrant::Media,
         )
@@ -234,7 +234,7 @@ mod tests {
         assert!(granted.is_ok());
 
         let denied = ValidatedUiTree::new(
-            PacmanUi::new(&game),
+            BadgerMazeUi::new(&game),
             UiLimits::compositor_default(),
             SurfaceGrant::DeclarativeOnly,
         )
@@ -242,30 +242,30 @@ mod tests {
         assert_eq!(
             denied,
             Err(UiFault::MediaSurfaceDenied {
-                surface_id: PACMAN_SURFACE_ID
+                surface_id: BADGER_MAZE_SURFACE_ID
             })
         );
     }
 
     #[test]
-    fn procedural_media_surface_renders_pacman_walls_and_ghosts() {
-        let game = PacmanSession::new();
+    fn procedural_media_surface_renders_badger_maze_walls_and_ghosts() {
+        let game = BadgerMazeSession::new();
         let pac = game.sample(
-            PACMAN_SURFACE_ID,
-            game.pacman_pos().x() as u32,
-            game.pacman_pos().y() as u32,
+            BADGER_MAZE_SURFACE_ID,
+            game.player_pos().x() as u32,
+            game.player_pos().y() as u32,
         );
         assert_eq!(pac, Color::rgb(255, 218, 10));
 
-        let wall = game.sample(PACMAN_SURFACE_ID, 0, 0);
+        let wall = game.sample(BADGER_MAZE_SURFACE_ID, 0, 0);
         assert_eq!(wall, Color::rgb(42, 104, 255));
 
-        let dot = game.sample(PACMAN_SURFACE_ID, 16 + 7, 16 + 7);
+        let dot = game.sample(BADGER_MAZE_SURFACE_ID, 16 + 7, 16 + 7);
         assert_eq!(dot, Color::rgb(255, 224, 178));
 
         let blinky = game.ghosts()[0].pos();
         let red = game.sample(
-            PACMAN_SURFACE_ID,
+            BADGER_MAZE_SURFACE_ID,
             blinky.x() as u32,
             (blinky.y() - 5) as u32,
         );
@@ -274,12 +274,12 @@ mod tests {
 
     #[test]
     fn eating_power_pellet_frightens_active_ghosts_and_awards_50_points() {
-        let mut game = PacmanSession::new();
+        let mut game = BadgerMazeSession::new();
         game.handle_input(AppInput::ArrowLeft);
         for _ in 0..40 {
             game.step_tick();
         }
-        assert_eq!(game.pacman_pos().tile(), GridPos::new(4, 15));
+        assert_eq!(game.player_pos().tile(), GridPos::new(4, 15));
 
         game.handle_input(AppInput::ArrowDown);
         for _ in 0..16 {
@@ -298,7 +298,7 @@ mod tests {
         for _ in 0..8 {
             game.step_tick();
         }
-        assert_eq!(game.pacman_pos().tile(), GridPos::new(1, 15));
+        assert_eq!(game.player_pos().tile(), GridPos::new(1, 15));
         assert_eq!(game.score(), score_before + 50);
         assert!(game.frightened_ticks() > 0);
         assert_eq!(game.play_mode(), PlayMode::Power);
@@ -310,7 +310,7 @@ mod tests {
 
     #[test]
     fn bilingual_ui_switches_between_english_and_german_live() {
-        let mut game = PacmanSession::new();
+        let mut game = BadgerMazeSession::new();
         let en = game.ui_tree().expect("en tree");
         let en_node = en.get(0).unwrap().node();
         assert!(en_node.text_str().contains("SCORE"));
@@ -324,8 +324,8 @@ mod tests {
     }
 
     #[test]
-    fn wide_card_scales_pacman_to_full_card_height_preserving_aspect_ratio() {
-        let game = PacmanSession::new();
+    fn wide_card_scales_badger_maze_to_full_card_height_preserving_aspect_ratio() {
+        let game = BadgerMazeSession::new();
         let tree = game.ui_tree().expect("tree");
 
         let scale = UiScale::new(2);
@@ -357,12 +357,12 @@ mod tests {
 
     #[test]
     fn synth_generates_intro_waka_pcm_and_respects_mute_and_pause() {
-        let mut game = PacmanSession::new();
+        let mut game = BadgerMazeSession::new();
         let mut buf = [[0i16; 2]; 128];
         game.mix_stereo_i16(&mut buf);
         assert!(
             buf.iter().any(|&[l, _]| l != 0),
-            "expected non-zero PCM samples during Pac-Man intro melody"
+            "expected non-zero PCM samples during Badger Maze intro melody"
         );
 
         game.handle_input(AppInput::Char('p'));
@@ -405,28 +405,28 @@ mod tests {
     #[test]
     fn late_perpendicular_turn_within_corner_window_snaps_cleanly_into_corridor() {
         // Move Left 1 tile (8 ticks) from spawn (9, 15) to intersection (8, 15) where Up (8, 14) is open.
-        let mut game = PacmanSession::new();
+        let mut game = BadgerMazeSession::new();
         game.handle_input(AppInput::ArrowLeft);
         for _ in 0..8 {
             game.step_tick();
         }
-        assert_eq!(game.pacman_pos(), GridPos::new(8, 15).center_px());
+        assert_eq!(game.player_pos(), GridPos::new(8, 15).center_px());
 
         // Cross 2 ticks (4 px = 50 ms) PAST the exact intersection center before pressing W / Up.
         game.step_tick();
         game.step_tick();
-        assert_eq!(game.pacman_pos().tile(), GridPos::new(8, 15));
+        assert_eq!(game.player_pos().tile(), GridPos::new(8, 15));
         assert_eq!(
-            game.pacman_pos().x(),
+            game.player_pos().x(),
             GridPos::new(8, 15).center_px().x() - 4
         );
 
         assert!(game.handle_input(AppInput::Char('w')));
         game.step_tick();
-        assert_eq!(game.pacman_dir(), Direction::Up);
-        assert_eq!(game.pacman_pos().x(), GridPos::new(8, 15).center_px().x());
+        assert_eq!(game.player_dir(), Direction::Up);
+        assert_eq!(game.player_pos().x(), GridPos::new(8, 15).center_px().x());
         assert_eq!(
-            game.pacman_pos().y(),
+            game.player_pos().y(),
             GridPos::new(8, 15).center_px().y() - 2
         );
 
@@ -435,13 +435,13 @@ mod tests {
         for _ in 0..7 {
             game.step_tick();
         }
-        assert_eq!(game.pacman_pos(), GridPos::new(8, 14).center_px());
+        assert_eq!(game.player_pos(), GridPos::new(8, 14).center_px());
         assert_eq!(game.score(), score_before + 10);
     }
 
     #[test]
     fn tick_effect_reports_media_only_between_pellets_and_full_viewport_on_score_change() {
-        let mut game = PacmanSession::new();
+        let mut game = BadgerMazeSession::new();
         game.handle_input(AppInput::ArrowLeft);
         // First 7 steps move across tile without eating a pellet -> MediaOnly.
         assert_eq!(
@@ -463,8 +463,8 @@ mod tests {
     }
 
     #[test]
-    fn wide_card_places_all_pacman_details_right_of_maze_with_full_height() {
-        let game = PacmanSession::with_language(LanguageTag::DE);
+    fn wide_card_places_all_badger_maze_details_right_of_maze_with_full_height() {
+        let game = BadgerMazeSession::with_language(LanguageTag::DE);
         let tree = game.ui_tree().expect("tree");
 
         let heading_idx = tree
@@ -474,11 +474,11 @@ mod tests {
         let media_idx = tree
             .elements()
             .position(|el| matches!(el.node(), UiNode::MediaSurface { .. }))
-            .expect("pacman media surface");
+            .expect("badger maze media surface");
         assert!(
             tree.elements()
                 .all(|el| !matches!(el.node(), UiNode::StatusBar(_))),
-            "Pac-Man card must not reserve a bottom StatusBar beneath the maze"
+            "Badger Maze card must not reserve a bottom StatusBar beneath the maze"
         );
 
         let scale = UiScale::new(2);
@@ -513,28 +513,29 @@ mod tests {
 
     #[test]
     fn paused_and_game_over_render_centered_over_maze_and_not_below_game() {
-        let accent_bounds = |game: &PacmanSession, target: Color| -> (u32, u32, u32, u32, u32) {
-            let mut min_x = u32::MAX;
-            let mut max_x = 0u32;
-            let mut min_y = u32::MAX;
-            let mut max_y = 0u32;
-            let mut count = 0u32;
-            for y in 0..u32::from(SURFACE_HEIGHT) {
-                for x in 0..u32::from(SURFACE_WIDTH) {
-                    if game.sample(PACMAN_SURFACE_ID, x, y) == target {
-                        min_x = min_x.min(x);
-                        max_x = max_x.max(x);
-                        min_y = min_y.min(y);
-                        max_y = max_y.max(y);
-                        count += 1;
+        let accent_bounds =
+            |game: &BadgerMazeSession, target: Color| -> (u32, u32, u32, u32, u32) {
+                let mut min_x = u32::MAX;
+                let mut max_x = 0u32;
+                let mut min_y = u32::MAX;
+                let mut max_y = 0u32;
+                let mut count = 0u32;
+                for y in 0..u32::from(SURFACE_HEIGHT) {
+                    for x in 0..u32::from(SURFACE_WIDTH) {
+                        if game.sample(BADGER_MAZE_SURFACE_ID, x, y) == target {
+                            min_x = min_x.min(x);
+                            max_x = max_x.max(x);
+                            min_y = min_y.min(y);
+                            max_y = max_y.max(y);
+                            count += 1;
+                        }
                     }
                 }
-            }
-            (min_x, max_x, min_y, max_y, count)
-        };
+                (min_x, max_x, min_y, max_y, count)
+            };
 
         // 1. Paused (EN & DE): centered yellow banner over dimmed maze, absent from UiTree.
-        let mut game = PacmanSession::new();
+        let mut game = BadgerMazeSession::new();
         assert!(game.handle_input(AppInput::Char('p')));
         assert_eq!(game.phase(), GamePhase::Paused);
         let en_tree = game.ui_tree().expect("paused en tree");
@@ -544,7 +545,7 @@ mod tests {
         }
         // Outer maze corner wall is dimmed while centered yellow overlay stays full brightness.
         assert_eq!(
-            game.sample(PACMAN_SURFACE_ID, 0, 0),
+            game.sample(BADGER_MAZE_SURFACE_ID, 0, 0),
             Color::rgb(21, 52, 127)
         );
         let (en_min_x, en_max_x, en_min_y, en_max_y, en_count) =
@@ -584,7 +585,7 @@ mod tests {
             assert!(!el.node().text_str().contains("GAME OVER"));
         }
         assert_eq!(
-            game.sample(PACMAN_SURFACE_ID, 0, 0),
+            game.sample(BADGER_MAZE_SURFACE_ID, 0, 0),
             Color::rgb(21, 52, 127)
         );
         let (go_min_x, go_max_x, go_min_y, go_max_y, go_count) =
@@ -596,15 +597,15 @@ mod tests {
         // Restart clears the centered Game Over overlay and restores full-brightness walls.
         assert!(game.handle_input(AppInput::Enter));
         assert_eq!(
-            game.sample(PACMAN_SURFACE_ID, 0, 0),
+            game.sample(BADGER_MAZE_SURFACE_ID, 0, 0),
             Color::rgb(42, 104, 255)
         );
         assert_eq!(accent_bounds(&game, Color::rgb(255, 68, 68)).4, 0);
     }
 
     #[test]
-    fn narrow_card_keeps_pacman_score_heading_stacked_above_maze() {
-        let game = PacmanSession::with_language(LanguageTag::DE);
+    fn narrow_card_keeps_badger_maze_score_heading_stacked_above_maze() {
+        let game = BadgerMazeSession::with_language(LanguageTag::DE);
         let tree = game.ui_tree().expect("tree");
 
         let heading_idx = tree
@@ -614,7 +615,7 @@ mod tests {
         let media_idx = tree
             .elements()
             .position(|el| matches!(el.node(), UiNode::MediaSurface { .. }))
-            .expect("pacman media surface");
+            .expect("badger maze media surface");
 
         let body = Rect::new(0, 0, 360, 560);
         let layout = CardUiLayout::with_ui_scale(&tree, body, UiScale::standard());
@@ -625,7 +626,7 @@ mod tests {
 
     #[test]
     fn gamepad_sketch_renders_hama_controls_in_right_sidebar() {
-        let game = PacmanSession::with_language(LanguageTag::DE);
+        let game = BadgerMazeSession::with_language(LanguageTag::DE);
         let tree = game.ui_tree().expect("tree");
 
         let pad_idx = tree

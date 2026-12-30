@@ -1,4 +1,4 @@
-//! Classic 19×21 arcade Pac-Man maze, immutable spatial value objects, and zero-heap bitset
+//! Classic 19×21 arcade Badger Maze maze, immutable spatial value objects, and zero-heap bitset
 //! pellet tracking.
 
 /// Maze width in tiles.
@@ -7,15 +7,15 @@ pub const MAZE_COLS: usize = 19;
 pub const MAZE_ROWS: usize = 21;
 /// Pixel side length of a single square maze tile (`16 = 1 << 4` for division-free sampling).
 pub const TILE_SIZE: u32 = 16;
-/// Pixel width of the Pac-Man [`badger_compositor::MediaSurfaceSource`] viewport (`304 px`).
+/// Pixel width of the Badger Maze [`badger_compositor::MediaSurfaceSource`] viewport (`304 px`).
 pub const SURFACE_WIDTH: u16 = (MAZE_COLS as u16) * (TILE_SIZE as u16);
-/// Pixel height of the Pac-Man [`badger_compositor::MediaSurfaceSource`] viewport (`336 px`).
+/// Pixel height of the Badger Maze [`badger_compositor::MediaSurfaceSource`] viewport (`336 px`).
 pub const SURFACE_HEIGHT: u16 = (MAZE_ROWS as u16) * (TILE_SIZE as u16);
 
 /// Row index of the horizontal wrap-around warp tunnel.
 pub const TUNNEL_ROW: u8 = 9;
-/// Initial Pac-Man tile position.
-pub const PACMAN_SPAWN: GridPos = GridPos::new(9, 15);
+/// Initial Badger Maze tile position.
+pub const PLAYER_SPAWN: GridPos = GridPos::new(9, 15);
 /// Bonus fruit tile position (directly beneath the ghost house).
 pub const FRUIT_TILE: GridPos = GridPos::new(9, 11);
 /// Ghost house doorway tile (passable only by ghosts leaving or returning as eyes).
@@ -25,7 +25,7 @@ pub const GHOST_EXIT: GridPos = GridPos::new(9, 7);
 /// Interior center tile of the ghost house (respawn destination for eaten ghost eyes).
 pub const GHOST_HOME: GridPos = GridPos::new(9, 9);
 
-/// Canonical 19×21 symmetric arcade Pac-Man layout.
+/// Canonical 19×21 symmetric arcade Badger Maze layout.
 const MAZE_ASCII: [&[u8; MAZE_COLS]; MAZE_ROWS] = [
     b"###################",
     b"#........#........#",
@@ -254,7 +254,7 @@ impl SubPos {
     }
 }
 
-/// Static structural tile kind of the classic Pac-Man maze.
+/// Static structural tile kind of the classic Badger Maze maze.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tile {
     Wall,
@@ -308,9 +308,9 @@ impl MazeLayout {
             && !self.is_wall(col as usize, row as usize)
     }
 
-    /// Returns `true` if Pac-Man may move into `pos`.
+    /// Returns `true` if Badger Maze may move into `pos`.
     #[must_use]
-    pub const fn is_passable_for_pacman(self, pos: GridPos) -> bool {
+    pub const fn is_passable_for_player(self, pos: GridPos) -> bool {
         !matches!(
             self.tile_at(pos.col() as usize, pos.row() as usize),
             Tile::Wall | Tile::GhostGate | Tile::GhostHouse
@@ -327,11 +327,11 @@ impl MazeLayout {
         }
     }
 
-    /// Returns `true` if moving one tile from `pos` in `dir` is legal for Pac-Man.
+    /// Returns `true` if moving one tile from `pos` in `dir` is legal for Badger Maze.
     #[must_use]
-    pub const fn can_pacman_move(self, pos: GridPos, dir: Direction) -> bool {
+    pub const fn can_player_move(self, pos: GridPos, dir: Direction) -> bool {
         match pos.step_wrapped(dir) {
-            Some(next) => self.is_passable_for_pacman(next),
+            Some(next) => self.is_passable_for_player(next),
             None => false,
         }
     }

@@ -1,6 +1,6 @@
-//! # `badger-bomberman`
+//! # `bomber-badger`
 //!
-//! Classic 2D SNES-style 4-player Bomberman for Badger OS (`#![no_std]`, `#![forbid(unsafe_code)]`,
+//! Classic 2D SNES-style 4-player Bomber Badger for Badger OS (`#![no_std]`, `#![forbid(unsafe_code)]`,
 //! zero-heap). Supports up to 4 simultaneous USB controllers (e.g. Hama Black Force gamepads),
 //! automatically assigning connected controllers to human players and filling the remaining slots
 //! with a non-suicidal zero-heap CPU AI (or Player 1 Keyboard + 3 CPU when 0 controllers are
@@ -22,16 +22,16 @@ pub use arena::{
     SPAWN_POSITIONS, SURFACE_HEIGHT, SURFACE_WIDTH, TILE_SIZE,
 };
 pub use engine::{
-    BombermanSession, GamePhase, ACTION_NEXT_ROUND, ACTION_RESET_MATCH, ACTION_START_PAUSE,
+    BomberBadgerSession, GamePhase, ACTION_NEXT_ROUND, ACTION_RESET_MATCH, ACTION_START_PAUSE,
     ACTION_TOGGLE_MUTE, ROUND_DURATION_MS, STEP_INTERVAL_MS,
 };
 pub use entity::{
     Bomb, CellEffect, ControllerKind, EffectGrid, Flame, FlameKind, Player, PlayerLife,
     PlayerStats, MAX_PLAYERS,
 };
-pub use render::BOMBERMAN_SURFACE_ID;
-pub use sound::{BombermanSynth, SoundToggle};
-pub use ui::{BombermanStrings, BombermanUi};
+pub use render::BOMBER_BADGER_SURFACE_ID;
+pub use sound::{BomberBadgerSynth, SoundToggle};
+pub use ui::{BomberBadgerStrings, BomberBadgerUi};
 
 #[cfg(test)]
 mod tests {
@@ -70,19 +70,19 @@ mod tests {
 
     #[test]
     fn assigns_connected_controllers_to_humans_and_rest_to_cpu() {
-        let s0 = BombermanSession::with_language_and_gamepads(LanguageTag::DE, 0b0000);
+        let s0 = BomberBadgerSession::with_language_and_gamepads(LanguageTag::DE, 0b0000);
         assert_eq!(s0.players()[0].controller(), ControllerKind::Keyboard);
         assert_eq!(s0.players()[1].controller(), ControllerKind::Cpu);
         assert_eq!(s0.players()[2].controller(), ControllerKind::Cpu);
         assert_eq!(s0.players()[3].controller(), ControllerKind::Cpu);
 
-        let s2 = BombermanSession::with_language_and_gamepads(LanguageTag::DE, 0b0011);
+        let s2 = BomberBadgerSession::with_language_and_gamepads(LanguageTag::DE, 0b0011);
         assert_eq!(s2.players()[0].controller(), ControllerKind::Gamepad(0));
         assert_eq!(s2.players()[1].controller(), ControllerKind::Gamepad(1));
         assert_eq!(s2.players()[2].controller(), ControllerKind::Cpu);
         assert_eq!(s2.players()[3].controller(), ControllerKind::Cpu);
 
-        let s4 = BombermanSession::with_language_and_gamepads(LanguageTag::DE, 0b1111);
+        let s4 = BomberBadgerSession::with_language_and_gamepads(LanguageTag::DE, 0b1111);
         for i in 0..4 {
             assert_eq!(
                 s4.players()[i].controller(),
@@ -93,7 +93,7 @@ mod tests {
 
     #[test]
     fn gamepad_hold_moves_player_and_release_stops_immediately() {
-        let mut game = BombermanSession::with_language_and_gamepads(LanguageTag::EN, 0b0011);
+        let mut game = BomberBadgerSession::with_language_and_gamepads(LanguageTag::EN, 0b0011);
         let start_p1 = game.players()[0].pos();
         let start_p2 = game.players()[1].pos();
 
@@ -127,7 +127,7 @@ mod tests {
 
     #[test]
     fn diagonal_dpad_hold_does_not_snag_on_blocked_wall_and_skates_scale_speed() {
-        let mut game = BombermanSession::with_language_and_gamepads(LanguageTag::EN, 0b0001);
+        let mut game = BomberBadgerSession::with_language_and_gamepads(LanguageTag::EN, 0b0001);
         let start_p1 = game.players()[0].pos();
 
         assert!(game.handle_input(AppInput::Gamepad(GamepadState::new(
@@ -159,7 +159,7 @@ mod tests {
         assert!(grid.place_bomb(Bomb::new(0, pos, 2, 1)));
         assert!(grid.has_bomb_at(pos));
 
-        let mut game = BombermanSession::with_language_and_gamepads(LanguageTag::EN, 0b0001);
+        let mut game = BomberBadgerSession::with_language_and_gamepads(LanguageTag::EN, 0b0001);
         assert!(game.handle_input(AppInput::Enter));
         assert_eq!(game.phase(), GamePhase::Playing);
 
@@ -190,7 +190,7 @@ mod tests {
 
     #[test]
     fn cpu_players_move_autonomously_and_produce_media_only_ticks() {
-        let mut game = BombermanSession::with_language_and_gamepads(LanguageTag::DE, 0b0001);
+        let mut game = BomberBadgerSession::with_language_and_gamepads(LanguageTag::DE, 0b0001);
         assert!(game.handle_input(AppInput::Enter));
 
         let p2_start = game.players()[1].pos();
@@ -211,10 +211,14 @@ mod tests {
 
     #[test]
     fn renders_distinct_snes_tiles_and_synthesizes_explosion_audio() {
-        let mut game = BombermanSession::with_language_and_gamepads(LanguageTag::DE, 0b0011);
-        let border_px = game.sample(BOMBERMAN_SURFACE_ID, 5, 5);
-        let floor_px = game.sample(BOMBERMAN_SURFACE_ID, 2 * TILE_SIZE + 10, TILE_SIZE + 10);
-        let pillar_px = game.sample(BOMBERMAN_SURFACE_ID, 2 * TILE_SIZE + 10, 2 * TILE_SIZE + 10);
+        let mut game = BomberBadgerSession::with_language_and_gamepads(LanguageTag::DE, 0b0011);
+        let border_px = game.sample(BOMBER_BADGER_SURFACE_ID, 5, 5);
+        let floor_px = game.sample(BOMBER_BADGER_SURFACE_ID, 2 * TILE_SIZE + 10, TILE_SIZE + 10);
+        let pillar_px = game.sample(
+            BOMBER_BADGER_SURFACE_ID,
+            2 * TILE_SIZE + 10,
+            2 * TILE_SIZE + 10,
+        );
         assert_ne!(border_px, floor_px);
         assert_ne!(pillar_px, floor_px);
 

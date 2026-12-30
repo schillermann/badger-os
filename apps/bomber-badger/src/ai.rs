@@ -1,4 +1,4 @@
-//! Zero-heap, non-suicidal CPU AI ([`CpuBrain`]) for computer-controlled Bomberman players.
+//! Zero-heap, non-suicidal CPU AI ([`CpuBrain`]) for computer-controlled Bomber Badger players.
 //!
 //! Uses a fixed-size danger map + bounded BFS (`[GridPos; 64]`) over the O(1) [`EffectGrid`] so
 //! CPU players:

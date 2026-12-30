@@ -574,32 +574,32 @@ impl<B: WebSearch> IntentRoute for WorkspaceTaskRoute<'_, B> {
                         *self.notice = InlineText::from_str_truncating("Opened Operator Console");
                         id
                     }
-                    IntentKind::PacmanOpen => {
+                    IntentKind::BadgerMazeOpen => {
                         let id = self
                             .workspace
                             .open_task(
-                                TaskKind::Pacman,
-                                "Pac-Man",
-                                "Arcade Pac-Man",
+                                TaskKind::BadgerMaze,
+                                "Badger Maze",
+                                "Arcade Badger Maze",
                                 TaskStatus::Idle,
                                 true,
                             )
                             .map_err(|_| DispatchFault::WorkspaceFull)?;
-                        *self.notice = InlineText::from_str_truncating("Opened Pac-Man");
+                        *self.notice = InlineText::from_str_truncating("Opened Badger Maze");
                         id
                     }
-                    IntentKind::BombermanOpen => {
+                    IntentKind::BomberBadgerOpen => {
                         let id = self
                             .workspace
                             .open_task(
-                                TaskKind::Bomberman,
-                                "Bomberman",
-                                "4-Player SNES Bomberman",
+                                TaskKind::BomberBadger,
+                                "Bomber Badger",
+                                "4-Player SNES Bomber Badger",
                                 TaskStatus::Idle,
                                 true,
                             )
                             .map_err(|_| DispatchFault::WorkspaceFull)?;
-                        *self.notice = InlineText::from_str_truncating("Opened Bomberman");
+                        *self.notice = InlineText::from_str_truncating("Opened Bomber Badger");
                         id
                     }
                     IntentKind::WebSearch => {
@@ -1696,16 +1696,16 @@ impl<B: WebSearch> DesktopShell<B> {
                     format_args!(" Trusted-Path Operator Console (sudo-free user admin)"),
                 );
             }
-            TaskKind::Pacman => {
+            TaskKind::BadgerMaze => {
                 let _ = write_to_inline(
                     &mut lines[start_row + 4],
-                    format_args!(" Pac-Man Arcade (Arrows / WASD, Space Pause, R Restart)"),
+                    format_args!(" Badger Maze Arcade (Arrows / WASD, Space Pause, R Restart)"),
                 );
             }
-            TaskKind::Bomberman => {
+            TaskKind::BomberBadger => {
                 let _ = write_to_inline(
                     &mut lines[start_row + 4],
-                    format_args!(" Bomberman 4P (Controllers / Arrows, B1-B4 / Space Bomb)"),
+                    format_args!(" Bomber Badger 4P (Controllers / Arrows, B1-B4 / Space Bomb)"),
                 );
             }
             TaskKind::BackgroundJob => {

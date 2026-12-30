@@ -2,13 +2,14 @@
 //! live gameplay screenshot snapshots for the Badger Arcade TV desktop.
 
 use badger_abi::LanguageTag;
-use badger_bomberman::{
-    BombermanSession, BOMBERMAN_SURFACE_ID, SURFACE_HEIGHT as BOMBERMAN_H,
-    SURFACE_WIDTH as BOMBERMAN_W,
-};
 use badger_compositor::{AppInput, Color, GlyphMap, MediaSurfaceSource, UppercaseAsciiGlyphs};
-use badger_pacman::{
-    PacmanSession, PACMAN_SURFACE_ID, SURFACE_HEIGHT as PACMAN_H, SURFACE_WIDTH as PACMAN_W,
+use badger_maze::{
+    BadgerMazeSession, BADGER_MAZE_SURFACE_ID, SURFACE_HEIGHT as BADGER_MAZE_H,
+    SURFACE_WIDTH as BADGER_MAZE_W,
+};
+use bomber_badger::{
+    BomberBadgerSession, BOMBER_BADGER_SURFACE_ID, SURFACE_HEIGHT as BOMBER_BADGER_H,
+    SURFACE_WIDTH as BOMBER_BADGER_W,
 };
 
 /// Procedural cover art width in pixels (16:10 box-art ratio).
@@ -18,49 +19,49 @@ pub const COVER_HEIGHT: u32 = 150;
 /// Number of gameplay preview screenshots shown for the selected game tile.
 pub const SCREENSHOT_COUNT: usize = 3;
 
-/// Stable cover art surface ID for Pac-Man (`"PCVR"`).
-pub const PACMAN_COVER_ID: u32 = 0x5043_5652;
-/// Stable cover art surface ID for Bomberman (`"BCVR"`).
-pub const BOMBERMAN_COVER_ID: u32 = 0x4243_5652;
+/// Stable cover art surface ID for Badger Maze (`"PCVR"`).
+pub const BADGER_MAZE_COVER_ID: u32 = 0x5043_5652;
+/// Stable cover art surface ID for Bomber Badger (`"BCVR"`).
+pub const BOMBER_BADGER_COVER_ID: u32 = 0x4243_5652;
 
 /// Unique identifier for a game installed in the console launcher.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GameId {
-    /// Classic arcade maze chase (`badger-pacman`).
-    Pacman,
-    /// Classic 2D 16-bit 4-player arena battle (`badger-bomberman`).
-    Bomberman,
+    /// Classic arcade maze chase (`badger-maze`).
+    BadgerMaze,
+    /// Classic 2D 16-bit 4-player arena battle (`bomber-badger`).
+    BomberBadger,
 }
 
 impl GameId {
     /// Ordered list of all built-in games in the console launcher.
-    pub const ALL: [Self; 2] = [Self::Pacman, Self::Bomberman];
+    pub const ALL: [Self; 2] = [Self::BadgerMaze, Self::BomberBadger];
 
     /// Immutable display metadata for this game.
     #[must_use]
     pub const fn metadata(self) -> GameMetadata {
         match self {
-            Self::Pacman => GameMetadata::new(
+            Self::BadgerMaze => GameMetadata::new(
                 self,
-                "PAC-MAN",
+                "BADGER MAZE",
                 "ARCADE  ·  1 SPIELER",
                 "FRISS ALLE PUNKTE UND WEICHE DEN GEISTERN AUS",
                 Color::rgb(0xFF, 0xD2, 0x1E),
-                PACMAN_COVER_ID,
-                PACMAN_SURFACE_ID,
-                PACMAN_W as u32,
-                PACMAN_H as u32,
+                BADGER_MAZE_COVER_ID,
+                BADGER_MAZE_SURFACE_ID,
+                BADGER_MAZE_W as u32,
+                BADGER_MAZE_H as u32,
             ),
-            Self::Bomberman => GameMetadata::new(
+            Self::BomberBadger => GameMetadata::new(
                 self,
-                "BOMBERMAN",
+                "BOMBER BADGER",
                 "ACTION  ·  1-4 SPIELER",
                 "16-BIT-ARENA MIT BIS ZU 4 GAMEPADS ODER CPU-GEGNERN",
                 Color::rgb(0xFF, 0x6A, 0x24),
-                BOMBERMAN_COVER_ID,
-                BOMBERMAN_SURFACE_ID,
-                BOMBERMAN_W,
-                BOMBERMAN_H,
+                BOMBER_BADGER_COVER_ID,
+                BOMBER_BADGER_SURFACE_ID,
+                BOMBER_BADGER_W,
+                BOMBER_BADGER_H,
             ),
         }
     }
@@ -69,12 +70,12 @@ impl GameId {
     #[must_use]
     pub const fn screenshot_caption(self, slot: usize) -> &'static str {
         match (self, slot) {
-            (Self::Pacman, 0) => "LABYRINTH START",
-            (Self::Pacman, 1) => "GEISTERJAGD",
-            (Self::Pacman, _) => "POWER-PELLET",
-            (Self::Bomberman, 0) => "ARENA START",
-            (Self::Bomberman, 1) => "BOMBEN LEGEN",
-            (Self::Bomberman, _) => "EXPLOSIONEN",
+            (Self::BadgerMaze, 0) => "LABYRINTH START",
+            (Self::BadgerMaze, 1) => "GEISTERJAGD",
+            (Self::BadgerMaze, _) => "POWER-PELLET",
+            (Self::BomberBadger, 0) => "ARENA START",
+            (Self::BomberBadger, 1) => "BOMBEN LEGEN",
+            (Self::BomberBadger, _) => "EXPLOSIONEN",
         }
     }
 }
@@ -194,8 +195,8 @@ impl MediaSurfaceSource for BuiltinCoverArt {
             return Color::rgb(0, 0, 0);
         }
         match surface_id {
-            PACMAN_COVER_ID => sample_pacman_cover(x, y),
-            BOMBERMAN_COVER_ID => sample_bomberman_cover(x, y),
+            BADGER_MAZE_COVER_ID => sample_badger_maze_cover(x, y),
+            BOMBER_BADGER_COVER_ID => sample_bomber_badger_cover(x, y),
             _ => Color::rgb(0, 0, 0),
         }
     }
@@ -205,10 +206,10 @@ impl MediaSurfaceSource for BuiltinCoverArt {
 /// screenshots render authentic gameplay frames with zero static bitmap storage.
 #[allow(clippy::large_enum_variant)]
 pub enum GamePreviewReel {
-    /// Three live-stepped Pac-Man gameplay snapshots.
-    Pacman([PacmanSession; SCREENSHOT_COUNT]),
-    /// Three live-stepped Bomberman gameplay snapshots.
-    Bomberman([BombermanSession; SCREENSHOT_COUNT]),
+    /// Three live-stepped Badger Maze gameplay snapshots.
+    BadgerMaze([BadgerMazeSession; SCREENSHOT_COUNT]),
+    /// Three live-stepped Bomber Badger gameplay snapshots.
+    BomberBadger([BomberBadgerSession; SCREENSHOT_COUNT]),
 }
 
 impl GamePreviewReel {
@@ -216,8 +217,8 @@ impl GamePreviewReel {
     #[must_use]
     pub fn for_game(game: GameId, language: LanguageTag) -> Self {
         match game {
-            GameId::Pacman => Self::Pacman(build_pacman_screenshots(language)),
-            GameId::Bomberman => Self::Bomberman(build_bomberman_screenshots(language)),
+            GameId::BadgerMaze => Self::BadgerMaze(build_badger_maze_screenshots(language)),
+            GameId::BomberBadger => Self::BomberBadger(build_bomber_badger_screenshots(language)),
         }
     }
 
@@ -225,8 +226,8 @@ impl GamePreviewReel {
     #[must_use]
     pub const fn game(&self) -> GameId {
         match self {
-            Self::Pacman(_) => GameId::Pacman,
-            Self::Bomberman(_) => GameId::Bomberman,
+            Self::BadgerMaze(_) => GameId::BadgerMaze,
+            Self::BomberBadger(_) => GameId::BomberBadger,
         }
     }
 
@@ -234,8 +235,12 @@ impl GamePreviewReel {
     #[must_use]
     pub const fn surface_spec(&self) -> (u32, u32, u32) {
         match self {
-            Self::Pacman(_) => (PACMAN_SURFACE_ID, PACMAN_W as u32, PACMAN_H as u32),
-            Self::Bomberman(_) => (BOMBERMAN_SURFACE_ID, BOMBERMAN_W, BOMBERMAN_H),
+            Self::BadgerMaze(_) => (
+                BADGER_MAZE_SURFACE_ID,
+                BADGER_MAZE_W as u32,
+                BADGER_MAZE_H as u32,
+            ),
+            Self::BomberBadger(_) => (BOMBER_BADGER_SURFACE_ID, BOMBER_BADGER_W, BOMBER_BADGER_H),
         }
     }
 
@@ -248,22 +253,22 @@ impl GamePreviewReel {
             SCREENSHOT_COUNT - 1
         };
         match self {
-            Self::Pacman(shots) => &shots[clamped],
-            Self::Bomberman(shots) => &shots[clamped],
+            Self::BadgerMaze(shots) => &shots[clamped],
+            Self::BomberBadger(shots) => &shots[clamped],
         }
     }
 }
 
-fn build_pacman_screenshots(language: LanguageTag) -> [PacmanSession; SCREENSHOT_COUNT] {
-    // Shot 1: Opening maze chase with Pac-Man moving left and dots lined up.
-    let mut shot0 = PacmanSession::with_language(language);
+fn build_badger_maze_screenshots(language: LanguageTag) -> [BadgerMazeSession; SCREENSHOT_COUNT] {
+    // Shot 1: Opening maze chase with Badger Maze moving left and dots lined up.
+    let mut shot0 = BadgerMazeSession::with_language(language);
     let _ = shot0.handle_input(AppInput::ArrowLeft);
     for _ in 0..14 {
         let _ = shot0.step_tick();
     }
 
-    // Shot 2: Mid-maze action with Pac-Man turning up/right and ghosts emerging.
-    let mut shot1 = PacmanSession::with_language(language);
+    // Shot 2: Mid-maze action with Badger Maze turning up/right and ghosts emerging.
+    let mut shot1 = BadgerMazeSession::with_language(language);
     let _ = shot1.handle_input(AppInput::ArrowRight);
     for _ in 0..24 {
         let _ = shot1.step_tick();
@@ -274,7 +279,7 @@ fn build_pacman_screenshots(language: LanguageTag) -> [PacmanSession; SCREENSHOT
     }
 
     // Shot 3: Deeper chase toward upper corners / power-pellet corridor.
-    let mut shot2 = PacmanSession::with_language(language);
+    let mut shot2 = BadgerMazeSession::with_language(language);
     let _ = shot2.handle_input(AppInput::ArrowLeft);
     for _ in 0..26 {
         let _ = shot2.step_tick();
@@ -291,13 +296,15 @@ fn build_pacman_screenshots(language: LanguageTag) -> [PacmanSession; SCREENSHOT
     [shot0, shot1, shot2]
 }
 
-fn build_bomberman_screenshots(language: LanguageTag) -> [BombermanSession; SCREENSHOT_COUNT] {
+fn build_bomber_badger_screenshots(
+    language: LanguageTag,
+) -> [BomberBadgerSession; SCREENSHOT_COUNT] {
     // Shot 1: Fresh 16-bit arena with all 4 players in their starting corners.
-    let mut shot0 = BombermanSession::with_language_and_gamepads(language, 0);
+    let mut shot0 = BomberBadgerSession::with_language_and_gamepads(language, 0);
     shot0.step_once();
 
     // Shot 2: Active movement & bomb placement in the arena.
-    let mut shot1 = BombermanSession::with_language_and_gamepads(language, 0);
+    let mut shot1 = BomberBadgerSession::with_language_and_gamepads(language, 0);
     let _ = shot1.handle_input(AppInput::ArrowRight);
     for _ in 0..12 {
         shot1.step_once();
@@ -309,7 +316,7 @@ fn build_bomberman_screenshots(language: LanguageTag) -> [BombermanSession; SCRE
     }
 
     // Shot 3: Mid-round explosions & flames clearing soft brick blocks.
-    let mut shot2 = BombermanSession::with_language_and_gamepads(language, 0);
+    let mut shot2 = BomberBadgerSession::with_language_and_gamepads(language, 0);
     let _ = shot2.handle_input(AppInput::ArrowRight);
     for _ in 0..10 {
         shot2.step_once();
@@ -328,10 +335,10 @@ fn build_bomberman_screenshots(language: LanguageTag) -> [BombermanSession; SCRE
 }
 
 // ---------------------------------------------------------------------------
-// Procedural Cover Art: Pac-Man (240x150)
+// Procedural Cover Art: Badger Maze (240x150)
 // ---------------------------------------------------------------------------
 
-fn sample_pacman_cover(x: u32, y: u32) -> Color {
+fn sample_badger_maze_cover(x: u32, y: u32) -> Color {
     let top_bg = Color::rgb(0x06, 0x0A, 0x20);
     let bot_bg = Color::rgb(0x10, 0x1E, 0x54);
     let mut color = top_bg.lerp(bot_bg, y, COVER_HEIGHT);
@@ -357,7 +364,7 @@ fn sample_pacman_cover(x: u32, y: u32) -> Color {
         }
     }
 
-    // Large iconic Pac-Man on the left (center 56, 58, radius 26) chomping right.
+    // Large iconic Badger Maze on the left (center 56, 58, radius 26) chomping right.
     let pm_cx = 56i32;
     let pm_cy = 58i32;
     let dx = x as i32 - pm_cx;
@@ -387,9 +394,9 @@ fn sample_pacman_cover(x: u32, y: u32) -> Color {
         }
     }
 
-    // Bold title banner "PAC-MAN" at the bottom.
+    // Bold title banner "BADGER MAZE" at the bottom.
     if let Some(c) = sample_cover_title(
-        "PAC-MAN",
+        "BADGER MAZE",
         x,
         y,
         118,
@@ -412,7 +419,7 @@ fn sample_cover_ghost(dx: i32, dy: i32, body: Color) -> Option<Color> {
     if !in_dome && !in_skirt {
         return None;
     }
-    // Two white eyes with blue pupils looking left toward Pac-Man.
+    // Two white eyes with blue pupils looking left toward Badger Maze.
     for ex in [-4i32, 4i32] {
         let edx = dx - ex;
         let edy = dy + 2;
@@ -428,10 +435,10 @@ fn sample_cover_ghost(dx: i32, dy: i32, body: Color) -> Option<Color> {
 }
 
 // ---------------------------------------------------------------------------
-// Procedural Cover Art: Bomberman (240x150)
+// Procedural Cover Art: Bomber Badger (240x150)
 // ---------------------------------------------------------------------------
 
-fn sample_bomberman_cover(x: u32, y: u32) -> Color {
+fn sample_bomber_badger_cover(x: u32, y: u32) -> Color {
     // Vibrant 16-bit battle arena grass checkerboard backdrop.
     let tile_x = x / 16;
     let tile_y = y / 16;
@@ -505,14 +512,14 @@ fn sample_bomberman_cover(x: u32, y: u32) -> Color {
         };
     }
 
-    // White Bomberman hero on the left (center 68, 58).
-    if let Some(c) = sample_cover_bomberman(x as i32 - 68, y as i32 - 58) {
+    // White Bomber Badger hero on the left (center 68, 58).
+    if let Some(c) = sample_cover_bomber_badger(x as i32 - 68, y as i32 - 58) {
         color = c;
     }
 
-    // Bold title banner "BOMBERMAN" at the bottom.
+    // Bold title banner "BOMBER BADGER" at the bottom.
     if let Some(c) = sample_cover_title(
-        "BOMBERMAN",
+        "BOMBER BADGER",
         x,
         y,
         118,
@@ -526,7 +533,7 @@ fn sample_bomberman_cover(x: u32, y: u32) -> Color {
     color
 }
 
-fn sample_cover_bomberman(dx: i32, dy: i32) -> Option<Color> {
+fn sample_cover_bomber_badger(dx: i32, dy: i32) -> Option<Color> {
     // Pink antenna pom-pom on top.
     if dx * dx + (dy + 31) * (dy + 31) <= 25 {
         return Some(Color::rgb(0xF0, 0x58, 0x94));

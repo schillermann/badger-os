@@ -1,10 +1,10 @@
 //! Badger Arcade TV desktop session state machine (`Launcher` ↔ `Playing`), edge-triggered
-//! gamepad & keyboard navigation, and active game hosting (`badger-pacman`, `badger-bomberman`).
+//! gamepad & keyboard navigation, and active game hosting (`badger-maze`, `bomber-badger`).
 
 use badger_abi::LanguageTag;
-use badger_bomberman::BombermanSession;
 use badger_compositor::{AppInput, GamepadState, MediaSurfaceSource, TickEffect, MAX_GAMEPADS};
-use badger_pacman::PacmanSession;
+use badger_maze::BadgerMazeSession;
+use bomber_badger::BomberBadgerSession;
 
 use crate::catalog::{GameId, GameMetadata, GamePreviewReel};
 
@@ -41,16 +41,16 @@ pub enum ConsoleInput {
 #[allow(clippy::large_enum_variant)]
 enum ActiveGame {
     None,
-    Pacman(PacmanSession),
-    Bomberman(BombermanSession),
+    BadgerMaze(BadgerMazeSession),
+    BomberBadger(BomberBadgerSession),
 }
 
 impl ActiveGame {
     fn surface(&self) -> Option<(&dyn MediaSurfaceSource, GameMetadata)> {
         match self {
             Self::None => None,
-            Self::Pacman(session) => Some((session, GameId::Pacman.metadata())),
-            Self::Bomberman(session) => Some((session, GameId::Bomberman.metadata())),
+            Self::BadgerMaze(session) => Some((session, GameId::BadgerMaze.metadata())),
+            Self::BomberBadger(session) => Some((session, GameId::BomberBadger.metadata())),
         }
     }
 }
@@ -133,12 +133,12 @@ impl ConsoleSession {
         self.connected_gamepads.count_ones()
     }
 
-    /// Updates the connected USB gamepad bitmask (also propagated live to Bomberman).
+    /// Updates the connected USB gamepad bitmask (also propagated live to Bomber Badger).
     pub fn set_connected_gamepads(&mut self, mask: u8) {
         let masked = mask & 0x0F;
         if self.connected_gamepads != masked {
             self.connected_gamepads = masked;
-            if let ActiveGame::Bomberman(ref mut session) = self.active_game {
+            if let ActiveGame::BomberBadger(ref mut session) = self.active_game {
                 session.set_connected_gamepads(masked);
             }
             self.dirty = true;
@@ -191,9 +191,11 @@ impl ConsoleSession {
     pub fn launch_selected(&mut self) {
         let game = self.selected_game();
         self.active_game = match game {
-            GameId::Pacman => ActiveGame::Pacman(PacmanSession::with_language(self.language)),
-            GameId::Bomberman => {
-                ActiveGame::Bomberman(BombermanSession::with_language_and_gamepads(
+            GameId::BadgerMaze => {
+                ActiveGame::BadgerMaze(BadgerMazeSession::with_language(self.language))
+            }
+            GameId::BomberBadger => {
+                ActiveGame::BomberBadger(BomberBadgerSession::with_language_and_gamepads(
                     self.language,
                     self.connected_gamepads,
                 ))
@@ -225,8 +227,10 @@ impl ConsoleSession {
     pub fn tick(&mut self, now_ms: u64) -> bool {
         let changed = match self.active_game {
             ActiveGame::None => false,
-            ActiveGame::Pacman(ref mut session) => session.tick_effect(now_ms) != TickEffect::Idle,
-            ActiveGame::Bomberman(ref mut session) => {
+            ActiveGame::BadgerMaze(ref mut session) => {
+                session.tick_effect(now_ms) != TickEffect::Idle
+            }
+            ActiveGame::BomberBadger(ref mut session) => {
                 session.tick_effect(now_ms) != TickEffect::Idle
             }
         };
@@ -328,8 +332,8 @@ impl ConsoleSession {
     fn deliver_to_active_game(&mut self, input: AppInput) -> bool {
         let changed = match self.active_game {
             ActiveGame::None => false,
-            ActiveGame::Pacman(ref mut session) => session.handle_input(input),
-            ActiveGame::Bomberman(ref mut session) => session.handle_input(input),
+            ActiveGame::BadgerMaze(ref mut session) => session.handle_input(input),
+            ActiveGame::BomberBadger(ref mut session) => session.handle_input(input),
         };
         if changed {
             self.dirty = true;

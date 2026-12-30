@@ -1214,7 +1214,7 @@ fn system_settings_ui_emits_only_heading_and_four_setting_actions() {
 }
 
 #[test]
-fn pacman_launches_via_intent_search_ticks_and_renders_media_surface() {
+fn badger_maze_launches_via_intent_search_ticks_and_renders_media_surface() {
     use badger_compositor::{Color, Framebuffer, Rect};
 
     struct ColorProbe {
@@ -1278,9 +1278,9 @@ fn pacman_launches_via_intent_search_ticks_and_renders_media_surface() {
         "Test",
         "Hello",
         |mut gated| {
-            // Open Intent Search (`Alt+Space`), type "pacman", confirm with Enter.
+            // Open Intent Search (`Alt+Space`), type "badger maze", confirm with Enter.
             assert!(gated.apply(InputEvent::alt(' '), EEEPC_SCREEN));
-            for ch in "pacman".chars() {
+            for ch in "badger maze".chars() {
                 assert!(gated.apply(InputEvent::typed(ch), EEEPC_SCREEN));
             }
             assert!(gated.apply(InputEvent::plain(KeyCode::Enter), EEEPC_SCREEN));
@@ -1290,7 +1290,7 @@ fn pacman_launches_via_intent_search_ticks_and_renders_media_surface() {
                 .unwrap()
                 .workspace()
                 .focused_id()
-                .expect("pacman task focused");
+                .expect("badger maze task focused");
             assert_eq!(
                 gated
                     .active_desktop()
@@ -1299,7 +1299,7 @@ fn pacman_launches_via_intent_search_ticks_and_renders_media_surface() {
                     .task(focused_id)
                     .unwrap()
                     .kind(),
-                TaskKind::Pacman
+                TaskKind::BadgerMaze
             );
 
             // Send ArrowLeft to start moving and advance real monotonic ticks.
@@ -1307,7 +1307,7 @@ fn pacman_launches_via_intent_search_ticks_and_renders_media_surface() {
             assert!(gated.observe_tick(1_000));
             assert!(gated.observe_tick(1_025));
 
-            // Render at real 1024x600 screen resolution and verify Pac-Man, maze walls, dots,
+            // Render at real 1024x600 screen resolution and verify Badger Maze, maze walls, dots,
             // and Blinky all render inside the capability-gated MediaSurface!
             let mut probe = ColorProbe::new(EEEPC_SCREEN.width(), EEEPC_SCREEN.height());
             let dirty = gated.render_into(
@@ -1317,7 +1317,7 @@ fn pacman_launches_via_intent_search_ticks_and_renders_media_surface() {
             assert!(dirty.is_some());
             assert!(
                 probe.yellow_pixels > 50,
-                "expected Pac-Man yellow in MediaSurface"
+                "expected Badger Maze yellow in MediaSurface"
             );
             assert!(probe.saw_wall, "expected neon blue walls in MediaSurface");
             assert!(probe.saw_dot, "expected pellets in MediaSurface");
@@ -1326,7 +1326,7 @@ fn pacman_launches_via_intent_search_ticks_and_renders_media_surface() {
                 "expected Blinky red ghost in MediaSurface"
             );
 
-            // Collapsing the docked virtual keyboard expands the viewport height; Pac-Man must
+            // Collapsing the docked virtual keyboard expands the viewport height; Badger Maze must
             // scale up to use the full available height of the app window!
             let expanded_vp = badger_compositor::KeyboardDock::for_screen_with(
                 2160,
@@ -1352,13 +1352,13 @@ fn pacman_launches_via_intent_search_ticks_and_renders_media_surface() {
             );
             assert!(
                 kbd_collapsed.yellow_pixels > kbd_expanded.yellow_pixels * 2,
-                "expected collapsing virtual keyboard to scale Pac-Man up to fill full card height ({} vs {})",
+                "expected collapsing virtual keyboard to scale Badger Maze up to fill full card height ({} vs {})",
                 kbd_collapsed.yellow_pixels,
                 kbd_expanded.yellow_pixels,
             );
 
             // Cycling Text Size (`Standard` -> `Large` in System Settings `Alt+,`) continues to
-            // render Pac-Man cleanly at full card height on a 1920x1080 viewport.
+            // render Badger Maze cleanly at full card height on a 1920x1080 viewport.
             let hd_screen = ScreenSize::new(1920, 1080);
             assert!(gated.apply(InputEvent::alt(','), hd_screen));
             assert!(gated.apply(InputEvent::plain(KeyCode::ArrowDown), hd_screen));
@@ -1367,7 +1367,7 @@ fn pacman_launches_via_intent_search_ticks_and_renders_media_surface() {
                 gated.active_visual().text_scale(),
                 badger_compositor::TextScale::Large
             );
-            // Close Settings (`Alt+Q`) to return directly to Pac-Man.
+            // Close Settings (`Alt+Q`) to return directly to Badger Maze.
             assert!(gated.apply(InputEvent::alt('q'), hd_screen));
             let mut large_hd = ColorProbe::new(1920, 1080);
             let _ = gated.render_into(
@@ -1376,18 +1376,18 @@ fn pacman_launches_via_intent_search_ticks_and_renders_media_surface() {
             );
             assert!(
                 large_hd.yellow_pixels > probe.yellow_pixels * 2,
-                "expected 1920x1080 Pac-Man to scale well above 1024x600 ({} vs {})",
+                "expected 1920x1080 Badger Maze to scale well above 1024x600 ({} vs {})",
                 large_hd.yellow_pixels,
                 probe.yellow_pixels,
             );
 
-            // Active Pac-Man emits live 48 kHz stereo PCM through GatedDesktop's AudioSource!
+            // Active Badger Maze emits live 48 kHz stereo PCM through GatedDesktop's AudioSource!
             use badger_abi::AudioSource;
             let mut pcm = [[0i16; 2]; 64];
             gated.mix_stereo_i16(&mut pcm);
             assert!(
                 pcm.iter().any(|&[l, _]| l != 0),
-                "expected active Pac-Man audio PCM output through GatedDesktop"
+                "expected active Badger Maze audio PCM output through GatedDesktop"
             );
 
             // Opening Intent Search (`Alt+Space`) must pause game ticks & silence audio until dismissed.
@@ -1397,7 +1397,7 @@ fn pacman_launches_via_intent_search_ticks_and_renders_media_surface() {
             gated.mix_stereo_i16(&mut pcm);
             assert!(
                 pcm.iter().all(|&f| f == [0, 0]),
-                "expected silence while Intent Search overlay covers Pac-Man"
+                "expected silence while Intent Search overlay covers Badger Maze"
             );
 
             // Dismissing search resumes live gameplay ticks & audio immediately.
@@ -1410,7 +1410,7 @@ fn pacman_launches_via_intent_search_ticks_and_renders_media_surface() {
             assert!(pcm.iter().any(|&[l, _]| l != 0));
 
             // Return TextScale to Standard (`Large -> ExtraLarge -> Standard`) so the 520x420
-            // card body renders a non-empty Pac-Man MediaSurface, then verify MediaOnly matches
+            // card body renders a non-empty Badger Maze MediaSurface, then verify MediaOnly matches
             // full render_into bit-for-bit (and actually modifies pixels!).
             assert!(gated.apply(InputEvent::alt('+'), EEEPC_SCREEN));
             assert!(gated.apply(InputEvent::alt('+'), EEEPC_SCREEN));
@@ -1517,7 +1517,7 @@ fn volume_keys_and_intent_quick_actions_adjust_master_audio_volume_and_mute() {
 }
 
 #[test]
-fn bomberman_launches_via_intent_search_assigns_controllers_and_renders_arena() {
+fn bomber_badger_launches_via_intent_search_assigns_controllers_and_renders_arena() {
     use badger_compositor::{Color, Framebuffer, GamepadState, Rect, TickEffect};
 
     struct ArenaColorProbe {
@@ -1577,9 +1577,9 @@ fn bomberman_launches_via_intent_search_assigns_controllers_and_renders_arena() 
             // Simulate 2 connected Hama USB controllers (P1 + P2 human, P3 + P4 CPU).
             gated.set_connected_gamepads(0b0011);
 
-            // Launch Bomberman via Intent Search ("bomberman").
+            // Launch Bomber Badger via Intent Search ("bomber badger").
             assert!(gated.apply(InputEvent::alt(' '), EEEPC_SCREEN));
-            type_str(&mut gated, EEEPC_SCREEN, "bomberman");
+            type_str(&mut gated, EEEPC_SCREEN, "bomber badger");
             assert!(gated.apply(InputEvent::plain(KeyCode::Enter), EEEPC_SCREEN));
 
             let focused_id = gated
@@ -1587,7 +1587,7 @@ fn bomberman_launches_via_intent_search_assigns_controllers_and_renders_arena() 
                 .unwrap()
                 .workspace()
                 .focused_id()
-                .expect("bomberman task focused");
+                .expect("bomber badger task focused");
             assert_eq!(
                 gated
                     .active_desktop()
@@ -1596,7 +1596,7 @@ fn bomberman_launches_via_intent_search_assigns_controllers_and_renders_arena() 
                     .task(focused_id)
                     .unwrap()
                     .kind(),
-                TaskKind::Bomberman
+                TaskKind::BomberBadger
             );
 
             // Pad 0 holds Right (starts round -> true for HUD transition) and Pad 1 drops a bomb

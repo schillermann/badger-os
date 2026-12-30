@@ -1,4 +1,4 @@
-//! Zero-heap, pure `#![no_std]` 16-bit retro SNES-style audio synthesizer for [`crate::BombermanSession`].
+//! Zero-heap, pure `#![no_std]` 16-bit retro SNES-style audio synthesizer for [`crate::BomberBadgerSession`].
 
 use badger_abi::{AudioSource, AUDIO_SAMPLE_RATE_HZ};
 
@@ -47,13 +47,13 @@ enum SfxVoice {
 
 /// 2-voice zero-heap retro synthesizer implementing [`AudioSource`] at 48 kHz.
 #[derive(Clone, Copy, Debug)]
-pub struct BombermanSynth {
+pub struct BomberBadgerSynth {
     toggle: SoundToggle,
     tone: SfxVoice,
     noise: SfxVoice,
 }
 
-impl BombermanSynth {
+impl BomberBadgerSynth {
     /// Creates a quiet synth with the given `toggle`.
     #[must_use]
     pub const fn new(toggle: SoundToggle) -> Self {
@@ -195,7 +195,7 @@ impl BombermanSynth {
     }
 }
 
-impl AudioSource for BombermanSynth {
+impl AudioSource for BomberBadgerSynth {
     fn mix_stereo_i16(&mut self, out: &mut [[i16; 2]]) {
         if self.toggle.is_muted() {
             out.fill([0, 0]);

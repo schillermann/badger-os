@@ -1851,7 +1851,7 @@ enum SplitPlan {
     /// Action-grid split (e.g. Calculator): elements `0..split_idx` stay in the left column while
     /// trailing `split_idx..` (`RECENT` list) moves into the right column.
     TrailingList { split_idx: usize, left_w: u32 },
-    /// Media-led split (e.g. Pac-Man): the root [`UiNode::MediaSurface`] claims the left column
+    /// Media-led split (e.g. Badger Maze): the root [`UiNode::MediaSurface`] claims the left column
     /// with zero text stacked above it, while all other non-chrome details (both leading
     /// `0..media_idx` such as score/level/lives and trailing `(media_idx + 1)..` controls/stats)
     /// stack cleanly in the right-hand column.
@@ -2047,7 +2047,7 @@ impl<'a> SplitColumns<'a> {
 ///
 /// When `body.width() >= UI_RESPONSIVE_SPLIT_MIN_WIDTH * ui_scale.factor()`:
 /// - If the tree contains a root-level [`UiNode::MediaSurface`] alongside other non-chrome
-///   elements (e.g. Pac-Man's score/level/lives heading and arcade sidebar), the media surface
+///   elements (e.g. Badger Maze's score/level/lives heading and arcade sidebar), the media surface
 ///   occupies the full left column while **all** accompanying details move cleanly to its right.
 /// - Otherwise, if a root-level [`UiNode::ActionGrid`] is followed by a trailing root-level
 ///   [`UiNode::List`], the primary controls stay compact on the left while the trailing list

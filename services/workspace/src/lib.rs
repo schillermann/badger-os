@@ -166,10 +166,10 @@ pub enum TaskKind {
     Spreadsheet,
     /// Quick calculator task (`calc.open`).
     Calculator,
-    /// Arcade Pac-Man game (`game.pacman`).
-    Pacman,
-    /// 4-player SNES-style Bomberman game (`game.bomberman`).
-    Bomberman,
+    /// Arcade Badger Maze game (`game.badger_maze`).
+    BadgerMaze,
+    /// 4-player SNES-style Bomber Badger game (`game.bomber_badger`).
+    BomberBadger,
     /// Note or document editor (`note.create`).
     Note,
     /// OS-wide content library & category browser (`content.library`).
@@ -191,8 +191,8 @@ impl TaskKind {
         match self {
             Self::Spreadsheet => "Spreadsheet",
             Self::Calculator => "Calculator",
-            Self::Pacman => "Pac-Man",
-            Self::Bomberman => "Bomberman",
+            Self::BadgerMaze => "Badger Maze",
+            Self::BomberBadger => "Bomber Badger",
             Self::Note => "Note",
             Self::Library => "Files & Tags",
             Self::Settings => "Settings",

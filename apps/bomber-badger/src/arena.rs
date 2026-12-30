@@ -1,8 +1,8 @@
 //! Classic 15×13 SNES Battle Arena map, tile grid, sub-tile coordinates, and hidden power-ups.
 
-/// Arena width in tiles (classic Super Bomberman SNES Battle Mode: 15 columns).
+/// Arena width in tiles (classic Bomber Badger SNES Battle Mode: 15 columns).
 pub const ARENA_COLS: usize = 15;
-/// Arena height in tiles (classic Super Bomberman SNES Battle Mode: 13 rows).
+/// Arena height in tiles (classic Bomber Badger SNES Battle Mode: 13 rows).
 pub const ARENA_ROWS: usize = 13;
 /// Total tiles in the arena grid (`15 × 13 = 195`).
 pub const ARENA_CELLS: usize = ARENA_COLS * ARENA_ROWS;
@@ -164,7 +164,7 @@ impl SubPos {
     }
 }
 
-/// Classic SNES Bomberman power-up items revealed under destroyed soft blocks.
+/// Classic SNES Bomber Badger power-up items revealed under destroyed soft blocks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PowerUpKind {
     /// Increases maximum simultaneous bombs by +1 (up to 6).

@@ -1,13 +1,13 @@
-//! Deterministic, tick-driven Pac-Man game state machine (`#![no_std]`, zero-heap).
+//! Deterministic, tick-driven Badger Maze game state machine (`#![no_std]`, zero-heap).
 
 use badger_abi::{AudioSource, LanguageTag};
 use badger_compositor::{AppInput, TickEffect};
 
 use crate::ghost::{ChaseContext, Ghost, GhostMode, LcgRng, PowerState, WaveMode};
 use crate::maze::{
-    Direction, EatenPellet, MazeLayout, PelletField, SubPos, FRUIT_TILE, PACMAN_SPAWN,
+    Direction, EatenPellet, MazeLayout, PelletField, SubPos, FRUIT_TILE, PLAYER_SPAWN,
 };
-use crate::sound::{AmbienceMode, PacmanSynth, SoundEffect, SoundToggle};
+use crate::sound::{AmbienceMode, BadgerMazeSynth, SoundEffect, SoundToggle};
 
 /// Game logic step period in milliseconds (`40 Hz`).
 pub const STEP_INTERVAL_MS: u64 = 25;
@@ -21,7 +21,7 @@ pub const EXTRA_LIFE_SCORE: u32 = 10_000;
 pub const ACTION_TOGGLE_PAUSE: u16 = 1;
 /// Tactile action ID starting a fresh game.
 pub const ACTION_NEW_GAME: u16 = 2;
-/// Tactile action ID toggling local Pac-Man sound output.
+/// Tactile action ID toggling local Badger Maze sound output.
 pub const ACTION_TOGGLE_MUTE: u16 = 3;
 
 const READY_TICKS: u16 = 48; // ~1.2 s
@@ -30,10 +30,10 @@ const LEVEL_CLEAR_TICKS: u16 = 60; // ~1.5 s
 const FRUIT_DURATION_TICKS: u16 = 360; // 9.0 s
 const HIT_RADIUS_SQ: u32 = 100; // 10 px center-to-center
 /// Post-center cornering forgiveness window in surface pixels (`4 px` = `50 ms` at `2 px/tick`),
-/// matching classic arcade Pac-Man turn responsiveness without clipping walls or skipping pellets.
+/// matching classic arcade Badger Maze turn responsiveness without clipping walls or skipping pellets.
 const CORNER_FORGIVENESS_PX: i16 = 4;
 
-/// High-level lifecycle phase of [`PacmanSession`].
+/// High-level lifecycle phase of [`BadgerMazeSession`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GamePhase {
     /// Brief "READY!" countdown before active play (any direction key starts immediately).
@@ -42,7 +42,7 @@ pub enum GamePhase {
     Playing,
     /// Paused by user input or button.
     Paused,
-    /// Short Pac-Man death animation before respawning or ending the game.
+    /// Short Badger Maze death animation before respawning or ending the game.
     Dying { ticks_left: u16 },
     /// Celebratory pause after clearing every pellet in the current level.
     LevelClear { ticks_left: u16 },
@@ -96,25 +96,25 @@ impl BonusFruit {
         self.ticks_left
     }
 
-    /// Score awarded when Pac-Man eats this bonus fruit.
+    /// Score awarded when Badger Maze eats this bonus fruit.
     #[must_use]
     pub const fn points(self) -> u32 {
         self.points
     }
 }
 
-/// Pac-Man actor position and buffered steering state.
+/// Badger Maze actor position and buffered steering state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PacmanActor {
+pub(crate) struct PlayerActor {
     pos: SubPos,
     dir: Direction,
     desired: Direction,
 }
 
-impl PacmanActor {
+impl PlayerActor {
     const fn spawned() -> Self {
         Self {
-            pos: PACMAN_SPAWN.center_px(),
+            pos: PLAYER_SPAWN.center_px(),
             dir: Direction::Left,
             desired: Direction::Left,
         }
@@ -122,7 +122,7 @@ impl PacmanActor {
 
     fn steer_immediately(&mut self, dir: Direction, layout: MazeLayout) {
         self.desired = dir;
-        if layout.can_pacman_move(self.pos.tile(), dir) {
+        if layout.can_player_move(self.pos.tile(), dir) {
             self.dir = dir;
         }
     }
@@ -135,13 +135,13 @@ impl PacmanActor {
 
     fn advance(&mut self, layout: MazeLayout) -> bool {
         if self.desired == self.dir.opposite() {
-            if !self.pos.is_tile_center() || layout.can_pacman_move(self.pos.tile(), self.desired) {
+            if !self.pos.is_tile_center() || layout.can_player_move(self.pos.tile(), self.desired) {
                 self.dir = self.desired;
             }
         } else if self.desired != self.dir {
             let tile = self.pos.tile();
             if self.pos.is_tile_center() {
-                if layout.can_pacman_move(tile, self.desired) {
+                if layout.can_player_move(tile, self.desired) {
                     self.dir = self.desired;
                 }
             } else {
@@ -150,7 +150,7 @@ impl PacmanActor {
                     + (self.pos.y() - center.y()) * self.dir.dy();
                 if overshoot > 0
                     && overshoot <= CORNER_FORGIVENESS_PX
-                    && layout.can_pacman_move(tile, self.desired)
+                    && layout.can_player_move(tile, self.desired)
                 {
                     self.pos = center;
                     self.dir = self.desired;
@@ -158,7 +158,7 @@ impl PacmanActor {
             }
         }
 
-        if self.pos.is_tile_center() && !layout.can_pacman_move(self.pos.tile(), self.dir) {
+        if self.pos.is_tile_center() && !layout.can_player_move(self.pos.tile(), self.dir) {
             return false;
         }
 
@@ -370,7 +370,7 @@ impl GameClock {
 #[derive(Clone, Copy, Debug)]
 struct MazeWorld {
     pellets: PelletField,
-    pacman: PacmanActor,
+    player: PlayerActor,
     ghosts: [Ghost; 4],
     phase: GamePhase,
     director: Director,
@@ -380,7 +380,7 @@ impl MazeWorld {
     const fn initial() -> Self {
         Self {
             pellets: PelletField::initial(),
-            pacman: PacmanActor::spawned(),
+            player: PlayerActor::spawned(),
             ghosts: Ghost::squad(1),
             phase: GamePhase::Ready {
                 ticks_left: READY_TICKS,
@@ -390,7 +390,7 @@ impl MazeWorld {
     }
 
     fn reset_actors_for_life(&mut self, level: u16) {
-        self.pacman = PacmanActor::spawned();
+        self.player = PlayerActor::spawned();
         self.ghosts = Ghost::squad(level);
         self.director.reset_for_life();
         self.phase = GamePhase::Ready {
@@ -399,7 +399,7 @@ impl MazeWorld {
     }
 }
 
-/// Snapshot of every field reflected in [`crate::PacmanUi`] so [`PacmanSession::tick_effect`]
+/// Snapshot of every field reflected in [`crate::BadgerMazeUi`] so [`BadgerMazeSession::tick_effect`]
 /// can distinguish pure [`TickEffect::MediaOnly`] animation frames from UI text updates (4 fields).
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct UiSnapshot {
@@ -441,18 +441,18 @@ struct SessionPrefs {
     pads: GamepadEdgeTracker,
 }
 
-/// Complete, zero-heap Pac-Man game session (strictly 5 cohesive attributes, `Copy`,
+/// Complete, zero-heap Badger Maze game session (strictly 5 cohesive attributes, `Copy`,
 /// deterministic).
 #[derive(Clone, Copy, Debug)]
-pub struct PacmanSession {
+pub struct BadgerMazeSession {
     world: MazeWorld,
     score: Scoreboard,
     clock: GameClock,
-    synth: PacmanSynth,
+    synth: BadgerMazeSynth,
     prefs: SessionPrefs,
 }
 
-impl PacmanSession {
+impl BadgerMazeSession {
     const fn fresh(
         high_score: u32,
         language: LanguageTag,
@@ -463,18 +463,18 @@ impl PacmanSession {
             world: MazeWorld::initial(),
             score: Scoreboard::fresh(high_score),
             clock: GameClock::new(),
-            synth: PacmanSynth::with_intro(sound),
+            synth: BadgerMazeSynth::with_intro(sound),
             prefs: SessionPrefs { language, pads },
         }
     }
 
-    /// Starts a fresh Pac-Man session in `language`.
+    /// Starts a fresh Badger Maze session in `language`.
     #[must_use]
     pub const fn with_language(language: LanguageTag) -> Self {
         Self::fresh(0, language, SoundToggle::Enabled, GamepadEdgeTracker::new())
     }
 
-    /// Starts a fresh English Pac-Man session.
+    /// Starts a fresh English Badger Maze session.
     #[must_use]
     pub const fn new() -> Self {
         Self::with_language(LanguageTag::EN)
@@ -521,16 +521,16 @@ impl PacmanSession {
         self.world.phase
     }
 
-    /// Current Pac-Man center position in surface pixels.
+    /// Current Badger Maze center position in surface pixels.
     #[must_use]
-    pub const fn pacman_pos(&self) -> SubPos {
-        self.world.pacman.pos
+    pub const fn player_pos(&self) -> SubPos {
+        self.world.player.pos
     }
 
-    /// Current Pac-Man travel direction.
+    /// Current Badger Maze travel direction.
     #[must_use]
-    pub const fn pacman_dir(&self) -> Direction {
-        self.world.pacman.dir
+    pub const fn player_dir(&self) -> Direction {
+        self.world.player.dir
     }
 
     /// All four ghost actors (`Blinky`, `Pinky`, `Inky`, `Clyde`).
@@ -590,7 +590,7 @@ impl PacmanSession {
         }
     }
 
-    /// Returns `true` when Pac-Man's local sound output is muted.
+    /// Returns `true` when Badger Maze's local sound output is muted.
     #[must_use]
     pub const fn is_sound_muted(&self) -> bool {
         self.synth.toggle().is_muted()
@@ -691,16 +691,16 @@ impl PacmanSession {
         changed
     }
 
-    /// Queues `dir` as Pac-Man's desired heading (and starts immediately if in [`GamePhase::Ready`]).
+    /// Queues `dir` as Badger Maze's desired heading (and starts immediately if in [`GamePhase::Ready`]).
     pub fn queue_direction(&mut self, dir: Direction) -> bool {
         match self.world.phase {
             GamePhase::Ready { .. } => {
-                self.world.pacman.steer_immediately(dir, MazeLayout::new());
+                self.world.player.steer_immediately(dir, MazeLayout::new());
                 self.world.phase = GamePhase::Playing;
                 self.sync_ambience();
                 true
             }
-            GamePhase::Playing => self.world.pacman.queue(dir),
+            GamePhase::Playing => self.world.player.queue(dir),
             _ => false,
         }
     }
@@ -824,7 +824,7 @@ impl PacmanSession {
 
     fn step_playing(&mut self) {
         self.step_timers();
-        self.step_pacman();
+        self.step_player();
         if self.check_ghost_collisions() {
             return;
         }
@@ -852,12 +852,12 @@ impl PacmanSession {
         }
     }
 
-    fn step_pacman(&mut self) {
-        if !self.world.pacman.advance(MazeLayout::new()) {
+    fn step_player(&mut self) {
+        if !self.world.player.advance(MazeLayout::new()) {
             return;
         }
 
-        let tile = self.world.pacman.pos.tile();
+        let tile = self.world.player.pos.tile();
         match self.world.pellets.eat(tile) {
             EatenPellet::None => {}
             EatenPellet::Dot => {
@@ -893,8 +893,8 @@ impl PacmanSession {
     fn step_ghosts(&mut self) {
         let layout = MazeLayout::new();
         let ctx = ChaseContext::new(
-            self.world.pacman.pos.tile(),
-            self.world.pacman.dir,
+            self.world.player.pos.tile(),
+            self.world.player.dir,
             self.world.ghosts[0].pos().tile(),
         );
         let wave = self.world.director.wave.mode();
@@ -914,7 +914,7 @@ impl PacmanSession {
         if self.world.phase != GamePhase::Playing {
             return false;
         }
-        let pac_pos = self.world.pacman.pos;
+        let pac_pos = self.world.player.pos;
         for i in 0..self.world.ghosts.len() {
             let ghost = self.world.ghosts[i];
             if matches!(
@@ -997,13 +997,13 @@ impl PacmanSession {
     }
 }
 
-impl Default for PacmanSession {
+impl Default for BadgerMazeSession {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl AudioSource for PacmanSession {
+impl AudioSource for BadgerMazeSession {
     fn mix_stereo_i16(&mut self, out: &mut [[i16; 2]]) {
         if matches!(self.world.phase, GamePhase::Paused | GamePhase::GameOver) {
             out.fill([0, 0]);

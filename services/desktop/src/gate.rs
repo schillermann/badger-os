@@ -954,7 +954,7 @@ impl<'a, P, A> GatedDesktop<'a, P, A> {
     }
 
     /// Propagates the 4-bit connected USB gamepad bitmask (`bit i = 1` for controller `i`) into
-    /// hosted apps (e.g. Bomberman 4-player human/CPU assignment).
+    /// hosted apps (e.g. Bomber Badger 4-player human/CPU assignment).
     pub fn set_connected_gamepads(&mut self, mask: u8) {
         self.apps.set_connected_gamepads(mask);
     }

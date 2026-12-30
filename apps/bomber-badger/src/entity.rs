@@ -1,4 +1,4 @@
-//! Encapsulated Bomberman domain entities: players, bombs, flames, crumbles, and the O(1)
+//! Encapsulated Bomber Badger domain entities: players, bombs, flames, crumbles, and the O(1)
 //! [`EffectGrid`].
 
 use crate::arena::{
@@ -27,7 +27,7 @@ pub const MAX_FLAME_RANGE: u8 = 7;
 /// Maximum speed tier per player (0 = base speed, up to 5 collected Skate power-ups).
 pub const MAX_SPEED_LEVEL: u8 = 5;
 
-/// Who controls a given Bomberman slot (`0..4`).
+/// Who controls a given Bomber Badger slot (`0..4`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ControllerKind {
     /// Connected USB/virtual gamepad (`pad_id` in `0..4`).
@@ -46,7 +46,7 @@ impl ControllerKind {
     }
 }
 
-/// Visual life-cycle state of one Bomberman player.
+/// Visual life-cycle state of one Bomber Badger player.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlayerLife {
     Alive,
@@ -149,7 +149,7 @@ struct PlayerMotion {
     moving: bool,
 }
 
-/// Encapsulated state of one Bomberman player (5 cohesive fields).
+/// Encapsulated state of one Bomber Badger player (5 cohesive fields).
 #[derive(Clone, Copy, Debug)]
 pub struct Player {
     id: u8,

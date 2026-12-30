@@ -1,5 +1,5 @@
 //! ADR-001 declarative [`UiTreeSource`] and bilingual (`EN`/`DE`) shortcut sheets for
-//! [`PacmanSession`].
+//! [`BadgerMazeSession`].
 //!
 //! Keeps keyboard shortcuts strictly in the trusted bottom command bar + `Alt+?` sheet (zero
 //! duplicate shortcut prose inside the card), dedicating the sidebar purely to touch/pointer
@@ -11,12 +11,12 @@ use badger_abi::{DefaultLocalized, LanguageEntry, LanguageTag};
 use badger_compositor::{KeyHint, ShortcutSheet, UiFault, UiNode, UiTree, UiTreeSource};
 
 use crate::engine::{
-    GamePhase, PacmanSession, PlayMode, StatusKind, ACTION_NEW_GAME, ACTION_TOGGLE_MUTE,
+    BadgerMazeSession, GamePhase, PlayMode, StatusKind, ACTION_NEW_GAME, ACTION_TOGGLE_MUTE,
     ACTION_TOGGLE_PAUSE,
 };
 use crate::gamepad_sketch::{GAMEPAD_SURFACE_HEIGHT, GAMEPAD_SURFACE_ID, GAMEPAD_SURFACE_WIDTH};
 use crate::maze::{SURFACE_HEIGHT, SURFACE_WIDTH};
-use crate::render::PACMAN_SURFACE_ID;
+use crate::render::BADGER_MAZE_SURFACE_ID;
 
 const EN_HINTS: &[KeyHint] = &[
     KeyHint::new("Arrows / WASD", "Move"),
@@ -34,9 +34,9 @@ const DE_HINTS: &[KeyHint] = &[
     KeyHint::new("Enter", "Start / Neustart"),
 ];
 
-/// Immutable localized UI copy for Pac-Man (`EN` default + `DE` translation).
+/// Immutable localized UI copy for Badger Maze (`EN` default + `DE` translation).
 #[derive(Clone, Copy, Debug)]
-pub struct PacmanStrings {
+pub struct BadgerMazeStrings {
     score_label: &'static str,
     best_label: &'static str,
     level_label: &'static str,
@@ -61,7 +61,7 @@ pub struct PacmanStrings {
     sheet: ShortcutSheet,
 }
 
-impl PacmanStrings {
+impl BadgerMazeStrings {
     /// English strings (default fallback).
     pub const EN: Self = Self {
         score_label: "SCORE",
@@ -85,7 +85,7 @@ impl PacmanStrings {
         status_dying: "CAUGHT BY A GHOST!",
         status_level_clear: "LEVEL CLEAR! NEXT MAZE...",
         status_game_over: "GAME OVER",
-        sheet: ShortcutSheet::new("PAC-MAN", EN_HINTS),
+        sheet: ShortcutSheet::new("BADGER MAZE", EN_HINTS),
     };
 
     /// German strings (`de`).
@@ -111,7 +111,7 @@ impl PacmanStrings {
         status_dying: "VON EINEM GEIST ERWISCHT!",
         status_level_clear: "LEVEL GESCHAFFT! NAECHSTES...",
         status_game_over: "GAME OVER",
-        sheet: ShortcutSheet::new("PAC-MAN", DE_HINTS),
+        sheet: ShortcutSheet::new("BADGER MAZE", DE_HINTS),
     };
 
     /// Resolves localized strings for `language` with deterministic English fallback.
@@ -190,26 +190,26 @@ impl<const N: usize> Write for LineBuf<N> {
     }
 }
 
-/// ADR-001 declarative [`UiTreeSource`] presenting [`PacmanSession`] with its full-height
+/// ADR-001 declarative [`UiTreeSource`] presenting [`BadgerMazeSession`] with its full-height
 /// capability-gated `304×336` [`UiNode::MediaSurface`] and tactile touch controls + live
 /// progress sidebar (without a bottom status strip beneath the maze; `PAUSED` / `GAME OVER`
 /// render centered directly over the game surface).
 #[derive(Clone, Copy)]
-pub struct PacmanUi<'a> {
-    session: &'a PacmanSession,
+pub struct BadgerMazeUi<'a> {
+    session: &'a BadgerMazeSession,
 }
 
-impl<'a> PacmanUi<'a> {
+impl<'a> BadgerMazeUi<'a> {
     /// Code-free primary constructor.
     #[must_use]
-    pub const fn new(session: &'a PacmanSession) -> Self {
+    pub const fn new(session: &'a BadgerMazeSession) -> Self {
         Self { session }
     }
 }
 
-impl UiTreeSource for PacmanUi<'_> {
+impl UiTreeSource for BadgerMazeUi<'_> {
     fn ui_tree(&mut self) -> Result<UiTree, UiFault> {
-        let strings = PacmanStrings::for_language(self.session.language());
+        let strings = BadgerMazeStrings::for_language(self.session.language());
 
         let mut header = LineBuf::<96>::empty();
         let _ = write!(
@@ -251,7 +251,7 @@ impl UiTreeSource for PacmanUi<'_> {
                 UiNode::MediaSurface {
                     width: SURFACE_WIDTH,
                     height: SURFACE_HEIGHT,
-                    surface_id: PACMAN_SURFACE_ID,
+                    surface_id: BADGER_MAZE_SURFACE_ID,
                 },
             )?
             .with(0, UiNode::list(strings.sidebar_title)?)?
@@ -287,16 +287,16 @@ impl UiTreeSource for PacmanUi<'_> {
     }
 }
 
-impl PacmanSession {
+impl BadgerMazeSession {
     /// Builds the declarative ADR-001 [`UiTree`] for the current game frame.
     pub fn ui_tree(&self) -> Result<UiTree, UiFault> {
-        PacmanUi::new(self).ui_tree()
+        BadgerMazeUi::new(self).ui_tree()
     }
 
     /// Contextual shortcut hints for the compositor bottom command bar.
     #[must_use]
     pub fn command_hints(&self) -> &'static [KeyHint] {
-        PacmanStrings::for_language(self.language())
+        BadgerMazeStrings::for_language(self.language())
             .shortcut_sheet()
             .entries()
     }
@@ -304,6 +304,6 @@ impl PacmanSession {
     /// Complete shortcut reference sheet for `Alt+?`.
     #[must_use]
     pub fn shortcut_sheet(&self) -> ShortcutSheet {
-        PacmanStrings::for_language(self.language()).shortcut_sheet()
+        BadgerMazeStrings::for_language(self.language()).shortcut_sheet()
     }
 }

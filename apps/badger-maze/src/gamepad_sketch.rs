@@ -1,5 +1,5 @@
 //! Zero-allocation transparent wireframe [`badger_compositor::MediaSurfaceSource`] sketch
-//! of the USB Gamepad with direct button callouts rendered subtly in Pac-Man's right-hand
+//! of the USB Gamepad with direct button callouts rendered subtly in Badger Maze's right-hand
 //! sidebar (`#![no_std]`, zero-heap).
 
 use badger_abi::LanguageTag;

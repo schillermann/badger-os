@@ -2337,7 +2337,7 @@ mod tests {
     }
 
     #[test]
-    fn xhci_driver_enumerates_hama_dragonrise_gamepad_and_decodes_pacman_controls() {
+    fn xhci_driver_enumerates_hama_dragonrise_gamepad_and_decodes_badger_maze_controls() {
         let backing = RefCell::new(FakeDmaBacking::new());
         let mut fake_mmio = FakeSurfaceXhciMmio::new(&backing).with_gamepad_on_port3();
         let clock = FakeNanoClock::stepping(0, 1_000);
@@ -2495,7 +2495,7 @@ mod tests {
                 1 << 2
             )))
         );
-        // Pad 0 releases Up -> emits cleared state so Bomberman stops moving immediately.
+        // Pad 0 releases Up -> emits cleared state so Bomber Badger stops moving immediately.
         let ev0_rel = pool.decode(10, 3, &[0x7f, 0x7f, 0x86, 0x7f, 0x7f, 0x0f, 0x00, 0xc0]);
         assert_eq!(
             ev0_rel,
