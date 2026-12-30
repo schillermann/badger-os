@@ -4,7 +4,7 @@
 use core::fmt;
 
 use badger_rpi::RpiMmioBus;
-use badger_usb_xhci::UsbSetupPacket;
+use badger_usb_hid::UsbSetupPacket;
 
 use crate::regs::{
     bits, reg, Dwc2EpType, Dwc2Pid, Dwc2PortStatus, Dwc2Speed, DWC2_SNPSID_PREFIX,
@@ -103,23 +103,6 @@ impl<B, C> Dwc2Host<B, C> {
             clock,
             poll_budget,
         }
-    }
-
-    /// Shared reference to the underlying MMIO bus.
-    #[must_use]
-    pub const fn bus(&self) -> &B {
-        &self.bus
-    }
-
-    /// Mutable reference to the underlying MMIO bus.
-    pub fn bus_mut(&mut self) -> &mut B {
-        &mut self.bus
-    }
-
-    /// Shared reference to the underlying delay clock.
-    #[must_use]
-    pub const fn clock(&self) -> &C {
-        &self.clock
     }
 }
 

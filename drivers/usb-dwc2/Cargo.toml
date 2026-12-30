@@ -8,4 +8,4 @@ license = "MIT"
 [dependencies]
 badger-compositor = { path = "../../services/compositor" }
 badger-rpi = { path = "../rpi" }
-badger-usb-xhci = { path = "../usb-xhci" }
+badger-usb-hid = { path = "../usb-hid" }

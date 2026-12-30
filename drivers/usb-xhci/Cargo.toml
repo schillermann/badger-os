@@ -8,4 +8,5 @@ license = "MIT"
 [dependencies]
 badger-compositor = { path = "../../services/compositor" }
 badger-dma = { path = "../../dma" }
+badger-usb-hid = { path = "../usb-hid" }
 badger-x86_64 = { path = "../../kernel/adapters/x86_64-hal", default-features = false }

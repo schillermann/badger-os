@@ -14,16 +14,16 @@
 #![forbid(unsafe_code)]
 
 pub mod controller;
-pub mod gamepad;
+pub use badger_usb_hid::gamepad;
 pub mod hid;
 pub mod regs;
 pub mod trb;
 
-pub use controller::{XhciFault, XhciHidDriver, MAX_HID_ENDPOINTS, XHCI_DMA_PAGES};
-pub use gamepad::{
+pub use badger_usb_hid::{
     GamepadReportLayout, HidAxisField, HidButtonField, HidHatField, UsbHidGamepad,
     HID_GAMEPAD_MAX_REPORT_LEN,
 };
+pub use controller::{XhciFault, XhciHidDriver, MAX_HID_ENDPOINTS, XHCI_DMA_PAGES};
 pub use hid::{
     HidLayout, UsbHidEvent, UsbHidKeyboard, UsbHidMouse, HID_BOOT_KBD_REPORT_LEN,
     HID_BOOT_MOUSE_MIN_LEN,

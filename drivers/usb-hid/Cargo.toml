@@ -1,0 +1,9 @@
+[package]
+name = "badger-usb-hid"
+version = "0.1.0"
+edition = "2021"
+description = "Pure no_std, forbid(unsafe_code), zero-heap USB 2.0/HID 1.11 setup packets, descriptor parsers, and gamepad report decoders shared across xHCI and DWC2 host drivers"
+license = "MIT"
+
+[dependencies]
+badger-compositor = { path = "../../services/compositor" }

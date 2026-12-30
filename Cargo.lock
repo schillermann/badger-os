@@ -353,7 +353,14 @@ version = "0.1.0"
 dependencies = [
  "badger-compositor",
  "badger-rpi",
- "badger-usb-xhci",
+ "badger-usb-hid",
+]
+
+[[package]]
+name = "badger-usb-hid"
+version = "0.1.0"
+dependencies = [
+ "badger-compositor",
 ]
 
 [[package]]
@@ -362,6 +369,7 @@ version = "0.1.0"
 dependencies = [
  "badger-compositor",
  "badger-dma",
+ "badger-usb-hid",
  "badger-x86_64",
 ]
 

@@ -313,10 +313,28 @@ mod tests {
         }
     }
 
+    /// Shared test handle allowing deterministic injection of HID reports & hot-plug port bits
+    /// without exposing `host_mut()` / `bus_mut()` encapsulation leaks on production drivers.
+    struct SharedFakeDwc2Bus<'a>(&'a core::cell::RefCell<StatefulFakeDwc2Bus>);
+
+    impl RpiMmioBus for SharedFakeDwc2Bus<'_> {
+        fn read_u32(&self, offset: usize) -> u32 {
+            self.0.borrow().read_u32(offset)
+        }
+
+        fn write_u32(&mut self, offset: usize, value: u32) {
+            self.0.borrow_mut().write_u32(offset, value);
+        }
+
+        fn aperture_bytes(&self) -> usize {
+            DWC2_MMIO_SPAN
+        }
+    }
+
     #[test]
     fn enumerates_hama_usb_gamepad_and_decodes_dpad_and_buttons_over_dwc2() {
-        let bus = StatefulFakeDwc2Bus::with_hama_gamepad();
-        let host = Dwc2Host::new(bus, FakeDwc2Clock::new(), 100);
+        let bus = core::cell::RefCell::new(StatefulFakeDwc2Bus::with_hama_gamepad());
+        let host = Dwc2Host::new(SharedFakeDwc2Bus(&bus), FakeDwc2Clock::new(), 100);
         let mut driver = Dwc2GamepadDriver::new(host);
 
         let snpsid = driver
@@ -329,9 +347,7 @@ mod tests {
         assert_eq!(driver.poll_gamepad(), Ok(None));
 
         // Simulate pushing Right (X = 0xFF, Y = 0x80) + Button 1 (Cross/A).
-        driver
-            .host_mut()
-            .bus_mut()
+        bus.borrow_mut()
             .set_next_gamepad_report([0xFF, 0x80, 0x01, 0x00]);
         let state = driver
             .poll_gamepad()
@@ -342,27 +358,26 @@ mod tests {
 
     #[test]
     fn reports_no_device_when_otg_port_is_empty() {
-        let mut bus = StatefulFakeDwc2Bus::with_hama_gamepad();
-        bus.inner.hprt = 0; // Nothing plugged in
-        let host = Dwc2Host::new(bus, FakeDwc2Clock::new(), 10);
+        let mut fake = StatefulFakeDwc2Bus::with_hama_gamepad();
+        fake.inner.hprt = 0; // Nothing plugged in
+        let bus = core::cell::RefCell::new(fake);
+        let host = Dwc2Host::new(SharedFakeDwc2Bus(&bus), FakeDwc2Clock::new(), 10);
         let mut driver = Dwc2GamepadDriver::new(host);
 
         assert_eq!(
             driver.init_and_probe(),
             Err(GamepadEnumFault::Host(Dwc2Fault::NoDeviceConnected))
         );
-        assert!(driver.is_host_ready());
         assert!(!driver.is_connected());
         assert!(!driver.check_hotplug());
 
         // Plugging the Hama gamepad in later triggers enumeration via `check_hotplug`.
-        driver.host_mut().bus_mut().inner.hprt =
-            bits::HPRT_PRTCONNSTS | (1 << bits::HPRT_PRTSPD_SHIFT);
+        bus.borrow_mut().inner.hprt = bits::HPRT_PRTCONNSTS | (1 << bits::HPRT_PRTSPD_SHIFT);
         assert!(driver.check_hotplug());
         assert!(driver.is_connected());
 
         // Unplugging clears the bound gamepad cleanly.
-        driver.host_mut().bus_mut().inner.hprt = 0;
+        bus.borrow_mut().inner.hprt = 0;
         assert!(driver.check_hotplug());
         assert!(!driver.is_connected());
     }

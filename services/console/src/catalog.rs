@@ -28,7 +28,7 @@ pub const BOMBERMAN_COVER_ID: u32 = 0x4243_5652;
 pub enum GameId {
     /// Classic arcade maze chase (`badger-pacman`).
     Pacman,
-    /// Classic 2D SNES-style 4-player arena battle (`badger-bomberman`).
+    /// Classic 2D 16-bit 4-player arena battle (`badger-bomberman`).
     Bomberman,
 }
 
@@ -55,7 +55,7 @@ impl GameId {
                 self,
                 "BOMBERMAN",
                 "ACTION  ·  1-4 SPIELER",
-                "SNES-ARENA MIT BIS ZU 4 GAMEPADS ODER CPU-GEGNERN",
+                "16-BIT-ARENA MIT BIS ZU 4 GAMEPADS ODER CPU-GEGNERN",
                 Color::rgb(0xFF, 0x6A, 0x24),
                 BOMBERMAN_COVER_ID,
                 BOMBERMAN_SURFACE_ID,
@@ -292,7 +292,7 @@ fn build_pacman_screenshots(language: LanguageTag) -> [PacmanSession; SCREENSHOT
 }
 
 fn build_bomberman_screenshots(language: LanguageTag) -> [BombermanSession; SCREENSHOT_COUNT] {
-    // Shot 1: Fresh SNES arena with all 4 players in their starting corners.
+    // Shot 1: Fresh 16-bit arena with all 4 players in their starting corners.
     let mut shot0 = BombermanSession::with_language_and_gamepads(language, 0);
     shot0.step_once();
 
@@ -432,7 +432,7 @@ fn sample_cover_ghost(dx: i32, dy: i32, body: Color) -> Option<Color> {
 // ---------------------------------------------------------------------------
 
 fn sample_bomberman_cover(x: u32, y: u32) -> Color {
-    // Vibrant SNES battle arena grass checkerboard backdrop.
+    // Vibrant 16-bit battle arena grass checkerboard backdrop.
     let tile_x = x / 16;
     let tile_y = y / 16;
     let grass_a = Color::rgb(0x36, 0x8E, 0x3C);

@@ -163,6 +163,7 @@ impl Bcm2835Uart0 {
         }
     }
 
+    #[cfg(feature = "uart-input")]
     fn try_read_byte(&self) -> Option<u8> {
         // SAFETY: PL011 FR/DR are 32-bit MMIO registers at BCM2835 UART0 base.
         unsafe {
@@ -430,6 +431,7 @@ impl Framebuffer for VideoCoreHdmiFb {
     }
 }
 
+#[cfg(feature = "uart-input")]
 fn translate_uart_byte(byte: u8) -> Option<ConsoleInput> {
     match byte {
         b'a' | b'A' | b'h' => Some(ConsoleInput::Left),
@@ -542,14 +544,12 @@ pub extern "C" fn kmain() -> ! {
     // Render initial Badger Arcade TV Desktop frame immediately.
     compositor.render(&session, &mut fb);
     let _ = session.take_dirty();
-    let _ = writeln!(
-        uart,
-        "[badger-rpi-zero] Badger Arcade rendered (UART keys: a/d=tile, Enter=play, q/Esc=menu)"
-    );
+    let _ = writeln!(uart, "[badger-rpi-zero] Badger Arcade rendered");
 
     let mut last_usb_poll_ms: u64 = 0;
     let mut last_hotplug_ms: u64 = 0;
     loop {
+        #[cfg(feature = "uart-input")]
         while let Some(byte) = uart.try_read_byte() {
             if let Some(input) = translate_uart_byte(byte) {
                 let _ = session.handle_input(input);

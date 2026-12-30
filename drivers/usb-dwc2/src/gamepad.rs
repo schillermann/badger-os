@@ -1,12 +1,12 @@
-//! USB HID Gamepad enumerator and poller over [`Dwc2Host`], reusing the battle-tested USB HID
-//! descriptor & report parser from `badger-usb-xhci` (`GamepadReportLayout`, `UsbHidGamepad`).
+//! USB HID Gamepad enumerator and poller over [`Dwc2Host`], reusing the shared USB HID
+//! descriptor & report parser from `badger-usb-hid` (`GamepadReportLayout`, `UsbHidGamepad`).
 
 use core::fmt;
 
 use badger_compositor::GamepadState;
 use badger_rpi::RpiMmioBus;
-use badger_usb_xhci::{
-    parse_hid_boot_interfaces, GamepadReportLayout, HidDeviceKind, UsbHidGamepad, UsbSetupPacket,
+use badger_usb_hid::{
+    GamepadReportLayout, HidDeviceKind, ParsedHidConfig, UsbHidGamepad, UsbSetupPacket,
     HID_GAMEPAD_MAX_REPORT_LEN,
 };
 
@@ -52,45 +52,34 @@ struct BoundGamepad {
     decoder: UsbHidGamepad,
 }
 
+/// Explicit lifecycle state of the DWC2 OTG root-port gamepad driver (makes invalid states such as
+/// "connected before core init" unrepresentable).
+enum GamepadPortState {
+    Uninitialized,
+    Idle,
+    Connected(BoundGamepad),
+}
+
 /// High-level USB-OTG HID Gamepad driver for Raspberry Pi Zero Rev 1.3 (`BCM2835` DWC2).
 pub struct Dwc2GamepadDriver<B, C> {
     host: Dwc2Host<B, C>,
-    host_ready: bool,
-    gamepad: Option<BoundGamepad>,
+    state: GamepadPortState,
 }
 
 impl<B, C> Dwc2GamepadDriver<B, C> {
-    /// Code-free primary constructor wrapping an initialized or uninitialized [`Dwc2Host`].
+    /// Code-free primary constructor wrapping a [`Dwc2Host`].
     #[must_use]
     pub const fn new(host: Dwc2Host<B, C>) -> Self {
         Self {
             host,
-            host_ready: false,
-            gamepad: None,
+            state: GamepadPortState::Uninitialized,
         }
-    }
-
-    /// Returns `true` when the DWC2 host controller has completed core initialization.
-    #[must_use]
-    pub const fn is_host_ready(&self) -> bool {
-        self.host_ready
     }
 
     /// Returns `true` when an HID gamepad is currently enumerated and ready to poll.
     #[must_use]
     pub const fn is_connected(&self) -> bool {
-        self.gamepad.is_some()
-    }
-
-    /// Shared reference to the underlying [`Dwc2Host`].
-    #[must_use]
-    pub const fn host(&self) -> &Dwc2Host<B, C> {
-        &self.host
-    }
-
-    /// Mutable reference to the underlying [`Dwc2Host`].
-    pub fn host_mut(&mut self) -> &mut Dwc2Host<B, C> {
-        &mut self.host
+        matches!(self.state, GamepadPortState::Connected(_))
     }
 }
 
@@ -100,7 +89,7 @@ impl<B: RpiMmioBus, C: Dwc2Clock> Dwc2GamepadDriver<B, C> {
     /// controller), and prepares its Interrupt-IN endpoint for 60 Hz polling.
     pub fn init_and_probe(&mut self) -> Result<u32, GamepadEnumFault> {
         let snpsid = self.host.init_host()?;
-        self.host_ready = true;
+        self.state = GamepadPortState::Idle;
         self.probe_port()?;
         Ok(snpsid)
     }
@@ -108,11 +97,10 @@ impl<B: RpiMmioBus, C: Dwc2Clock> Dwc2GamepadDriver<B, C> {
     /// Resets the OTG root port and enumerates an attached USB HID Gamepad without re-resetting
     /// the DWC2 core (suitable for hot-plug detection after [`Self::init_and_probe`]).
     pub fn probe_port(&mut self) -> Result<(), GamepadEnumFault> {
-        if !self.host_ready {
+        if matches!(self.state, GamepadPortState::Uninitialized) {
             let _ = self.host.init_host()?;
-            self.host_ready = true;
         }
-        self.gamepad = None;
+        self.state = GamepadPortState::Idle;
         let speed = self.host.reset_root_port()?;
         self.enumerate_at_speed(speed)
     }
@@ -121,21 +109,24 @@ impl<B: RpiMmioBus, C: Dwc2Clock> Dwc2GamepadDriver<B, C> {
     /// loop. Reads `HPRT` without stalling the bus when idle; returns `true` whenever connection
     /// state changed (either newly enumerated or disconnected).
     pub fn check_hotplug(&mut self) -> bool {
-        if !self.host_ready {
-            return false;
-        }
-        let port_connected = self.host.port_status().is_connected();
-        if self.gamepad.is_some() {
-            if !port_connected {
-                self.gamepad = None;
-                return true;
+        match self.state {
+            GamepadPortState::Uninitialized => false,
+            GamepadPortState::Connected(_) => {
+                if !self.host.port_status().is_connected() {
+                    self.state = GamepadPortState::Idle;
+                    true
+                } else {
+                    false
+                }
             }
-            return false;
+            GamepadPortState::Idle => {
+                if self.host.port_status().is_connected() {
+                    self.probe_port().is_ok()
+                } else {
+                    false
+                }
+            }
         }
-        if port_connected {
-            return self.probe_port().is_ok();
-        }
-        false
     }
 
     /// Enumerates a newly reset root-port device at `speed`.
@@ -187,7 +178,7 @@ impl<B: RpiMmioBus, C: Dwc2Clock> Dwc2GamepadDriver<B, C> {
             UsbSetupPacket::get_config_descriptor(total_len as u16),
             &mut cfg_buf[..total_len],
         )?;
-        let parsed = parse_hid_boot_interfaces(&cfg_buf[..cfg_len]);
+        let parsed = ParsedHidConfig::from_bytes(&cfg_buf[..cfg_len]);
         let pad_if = (0..parsed.count())
             .filter_map(|i| parsed.get(i))
             .find(|iface| iface.kind() == HidDeviceKind::Gamepad)
@@ -223,7 +214,7 @@ impl<B: RpiMmioBus, C: Dwc2Clock> Dwc2GamepadDriver<B, C> {
         let layout = GamepadReportLayout::parse_report_descriptor(&rep_desc[..rep_got])
             .ok_or(GamepadEnumFault::NotAGamepad)?;
 
-        self.gamepad = Some(BoundGamepad {
+        self.state = GamepadPortState::Connected(BoundGamepad {
             dev_addr,
             speed,
             ep_num: pad_if.endpoint_num(),
@@ -239,7 +230,7 @@ impl<B: RpiMmioBus, C: Dwc2Clock> Dwc2GamepadDriver<B, C> {
     /// Polls the enumerated USB HID Gamepad once; returns `Some(GamepadState)` whenever the
     /// controller reports a state change.
     pub fn poll_gamepad(&mut self) -> Result<Option<GamepadState>, Dwc2Fault> {
-        let Some(ref mut pad) = self.gamepad else {
+        let GamepadPortState::Connected(ref mut pad) = self.state else {
             return Ok(None);
         };
         let mut report = [0u8; HID_GAMEPAD_MAX_REPORT_LEN];

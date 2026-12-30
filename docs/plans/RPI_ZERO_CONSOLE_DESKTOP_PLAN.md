@@ -45,7 +45,7 @@ Alle Komponenten folgen [`PRINCIPLES.md`](../PRINCIPLES.md) (`R3`, `R8`, `R10`, 
 - [x] Reines `#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap Crate `drivers/usb-dwc2` (`badger-usb-dwc2`), registriert in `xtask/src/policy.rs`.
 - [x] Synopsys DWC2 Host-Mode-Initialisierung (`0x2098_0000` auf BCM2835) + VideoCore `SetPowerState(UsbHcd, On)`.
 - [x] Root-Port-Reset, Low/Full/High-Speed-Erkennung, Control-Transfers (`GET_DESCRIPTOR`, `SET_ADDRESS`, `SET_CONFIGURATION`, `GET_HID_REPORT_DESCRIPTOR`) und Interrupt-IN-Polling im PIO/Slave-FIFO-Modus.
-- [x] HID-Gamepad-Report-Dekodierung (Hama Black Force & Standard-USB-HID-Gamepads via `badger-usb-xhci` `GamepadReportLayout`/`UsbHidGamepad` → `badger_compositor::GamepadState`).
+- [x] HID-Gamepad-Report-Dekodierung (Hama Black Force & Standard-USB-HID-Gamepads via geteiltem `badger-usb-hid` `GamepadReportLayout`/`UsbHidGamepad` → `badger_compositor::GamepadState`, ohne xHCI-Abhängigkeit).
 - [x] Deterministische `FakeDwc2Bus`-Tests auf dem Host + Integration in `kernel/adapters/rpi-zero` (in `qemu-system-arm -M raspi0` verifiziert: `USB HCD power state=0x1`, DWC2 Core-Init & Root-Port-Erkennung grün).
 
 ### Phase 5: TV-Feinschliff & Hardware-Test

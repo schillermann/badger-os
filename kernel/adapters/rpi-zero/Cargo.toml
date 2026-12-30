@@ -11,6 +11,8 @@ default = []
 # hardware-scaled 2x to 720p / 3x to 1080p by VideoCore HVS for fast 60 Hz ARMv6 rendering).
 fb-540p = []
 fb-720p = []
+# Opt-in QEMU/serial development keyboard input over PL011 UART0 (disabled in live TV builds, G5).
+uart-input = []
 
 [dependencies]
 badger-compositor = { path = "../../../services/compositor" }
