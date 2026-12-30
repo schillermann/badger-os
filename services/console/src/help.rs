@@ -83,11 +83,6 @@ impl MediaSurfaceSource for ControllerHelpArt {
 }
 
 fn sample_labels(ctx: ControllerHelpContext, x: u32, y: u32) -> Option<Color> {
-    // Reserved Help button (L1) highlighted in bright blue across all screens.
-    if let Some(c) = draw_label(x, y, 16, 12, "L1: HELP", ACCENT_HELP) {
-        return Some(c);
-    }
-
     // Center Select (B9) and Start (B10) labels.
     let start_txt = match ctx {
         ControllerHelpContext::Launcher => "START: PLAY",
@@ -142,10 +137,6 @@ fn sample_labels(ctx: ControllerHelpContext, x: u32, y: u32) -> Option<Color> {
 }
 
 fn sample_wireframe(ctx: ControllerHelpContext, x: i32, y: i32) -> Option<Color> {
-    // Leader line: L1: HELP -> L1 bumper (top-left).
-    if (y == 15 && (66..=113).contains(&x)) || (x == 113 && (15..=39).contains(&y)) {
-        return Some(ACCENT_HELP);
-    }
     // Leader line: B9: MENU -> B9 (Select) pill.
     if x == 150 && (18..=58).contains(&y) {
         return Some(ACCENT_HELP);
@@ -175,9 +166,9 @@ fn sample_wireframe(ctx: ControllerHelpContext, x: i32, y: i32) -> Option<Color>
     if on_rect_border(x, y, 94, 31, 118, 37) || on_rect_border(x, y, 222, 31, 246, 37) {
         return Some(LINE_SOFT);
     }
-    // L1 shoulder bumper (reserved Help button, highlighted in accent blue).
+    // L1 shoulder bumper (unmapped).
     if on_rect_border(x, y, 98, 39, 128, 45) {
-        return Some(ACCENT_HELP);
+        return Some(LINE_SOFT);
     }
     // R1 shoulder bumper (Mute in Bomber Badger).
     let r1_color = if ctx == ControllerHelpContext::BomberBadger {

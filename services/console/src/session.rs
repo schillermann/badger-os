@@ -154,9 +154,6 @@ impl ActiveGame {
 /// Duration in milliseconds that holding `Start` returns from gameplay to the launcher.
 const EXIT_HOLD_DURATION_MS: u64 = 800;
 
-/// Reserved USB HID gamepad button number (`1`-indexed) toggling the Controller Guide modal (`L1`).
-pub const HELP_GAMEPAD_BUTTON: u8 = 5;
-
 /// Reserved USB HID gamepad button number (`1`-indexed) opening the Badger Arcade menu modal
 /// (`Select` / `B9` on the Hama USB controller).
 pub const MENU_GAMEPAD_BUTTON: u8 = 9;
@@ -583,19 +580,22 @@ impl ConsoleSession {
         }
     }
 
+    /// Opens the centered `Select` menu modal (freezes gameplay ticks while open).
+    pub fn open_menu(&mut self) -> bool {
+        self.modal = ConsoleModal::Menu { selected: 0 };
+        self.exit_hold.reset();
+        self.dirty = self.dirty.merge(RenderDirty::Modal);
+        true
+    }
+
     /// Opens or closes the centered `Select` menu modal (freezes gameplay ticks while open).
     pub fn toggle_menu(&mut self) -> bool {
-        let opening = matches!(self.modal, ConsoleModal::None);
-        self.modal = match self.modal {
-            ConsoleModal::None => ConsoleModal::Menu { selected: 0 },
-            ConsoleModal::Menu { .. } | ConsoleModal::Controls { .. } => ConsoleModal::None,
-        };
+        if matches!(self.modal, ConsoleModal::None) {
+            return self.open_menu();
+        }
+        self.modal = ConsoleModal::None;
         self.exit_hold.reset();
-        self.dirty = self.dirty.merge(if opening {
-            RenderDirty::Modal
-        } else {
-            RenderDirty::Full
-        });
+        self.dirty = RenderDirty::Full;
         true
     }
 
@@ -842,20 +842,10 @@ impl ConsoleSession {
                     return true;
                 }
 
-                // Select (B9) or B4 closes the menu modal on rising edge.
-                if (pad.button(MENU_GAMEPAD_BUTTON) && !prev.button(MENU_GAMEPAD_BUTTON))
-                    || (pad.button(4) && !prev.button(4))
-                {
+                // B4 closes the menu modal on rising edge (Select only opens, never closes, so
+                // switch bounce on Select cannot immediately dismiss the modal).
+                if pad.button(4) && !prev.button(4) {
                     self.modal = ConsoleModal::None;
-                    self.dirty = RenderDirty::Full;
-                    return true;
-                }
-
-                // L1 opens Controller Guide from the menu.
-                if pad.button(HELP_GAMEPAD_BUTTON) && !prev.button(HELP_GAMEPAD_BUTTON) {
-                    self.modal = ConsoleModal::Controls {
-                        return_to_menu: true,
-                    };
                     self.dirty = RenderDirty::Full;
                     return true;
                 }
@@ -914,20 +904,6 @@ impl ConsoleSession {
                     && ((pad.button(9) && pad.button(10)) || pad.button(13))
                 {
                     self.return_to_launcher();
-                    return true;
-                }
-
-                // Select (B9) dismisses the overlay completely on rising edge.
-                if pad.button(MENU_GAMEPAD_BUTTON) && !prev.button(MENU_GAMEPAD_BUTTON) {
-                    self.modal = ConsoleModal::None;
-                    self.dirty = RenderDirty::Full;
-                    return true;
-                }
-
-                // Reserved L1 button toggles the Controller Guide closed on rising edge.
-                if pad.button(HELP_GAMEPAD_BUTTON) && !prev.button(HELP_GAMEPAD_BUTTON) {
-                    self.modal = ConsoleModal::None;
-                    self.dirty = RenderDirty::Full;
                     return true;
                 }
 
@@ -1007,11 +983,7 @@ impl ConsoleSession {
         let prev = self.latch_pad(pad);
 
         if pad.button(MENU_GAMEPAD_BUTTON) && !prev.button(MENU_GAMEPAD_BUTTON) {
-            return self.toggle_menu();
-        }
-
-        if pad.button(HELP_GAMEPAD_BUTTON) && !prev.button(HELP_GAMEPAD_BUTTON) {
-            return self.toggle_help();
+            return self.open_menu();
         }
 
         let left_edge = pad.left() && !prev.left();
@@ -1043,22 +1015,17 @@ impl ConsoleSession {
                 self.return_to_launcher();
                 true
             }
-            ConsoleInput::ToggleMenu => self.toggle_menu(),
-            ConsoleInput::ToggleHelp => self.toggle_help(),
+            ConsoleInput::ToggleMenu | ConsoleInput::ToggleHelp => false,
             ConsoleInput::Gamepad(pad) => {
                 let prev = self.latch_pad(pad);
                 // Classic console exit chord: Select (B9) + Start (B10), or Home/Guide (B13).
-                if (pad.button(9) && pad.button(10)) || pad.button(13) {
+                if (pad.button(MENU_GAMEPAD_BUTTON) && pad.button(10)) || pad.button(13) {
                     self.return_to_launcher();
                     return true;
                 }
                 // Select (B9) opens the centered Game Menu modal and freezes gameplay.
                 if pad.button(MENU_GAMEPAD_BUTTON) && !prev.button(MENU_GAMEPAD_BUTTON) {
-                    return self.toggle_menu();
-                }
-                // Reserved L1 button opens the centered Controller Guide modal from gameplay.
-                if pad.button(HELP_GAMEPAD_BUTTON) && !prev.button(HELP_GAMEPAD_BUTTON) {
-                    return self.toggle_help();
+                    return self.open_menu();
                 }
                 self.exit_hold.observe(pad);
                 self.deliver_to_active_game(AppInput::Gamepad(pad))

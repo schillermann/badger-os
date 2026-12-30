@@ -34,8 +34,7 @@ pub use render::ConsoleCompositor;
 pub use session::{
     ConsoleInput, ConsoleModal, ConsoleMode, ConsoleSession, ConsoleStatusBar, MenuAction,
     RenderDirty, UsbLinkSpeed, UsbPollDiag, DEFAULT_BUILD_VERSION, GAME_MENU_ACTIONS,
-    HELP_GAMEPAD_BUTTON, LAUNCHER_MENU_ACTIONS, MENU_GAMEPAD_BUTTON, SLIDESHOW_FRAME_COUNT,
-    SLIDESHOW_INTERVAL_MS,
+    LAUNCHER_MENU_ACTIONS, MENU_GAMEPAD_BUTTON, SLIDESHOW_FRAME_COUNT, SLIDESHOW_INTERVAL_MS,
 };
 
 #[cfg(test)]
@@ -271,7 +270,13 @@ mod tests {
         assert_eq!(bg_menu, Color::rgb(0, 0, 0));
         assert_ne!(launcher_plain, launcher_menu_0);
 
-        // Moving down to "CONTROLS" and confirming opens the Controller Guide; B4 returns to menu.
+        // Pressing Select again (or bouncing Select) must NOT close the already-open menu modal.
+        let _ = session.handle_input(ConsoleInput::Gamepad(idle));
+        assert!(!session.handle_input(ConsoleInput::Gamepad(select)));
+        assert_eq!(session.modal(), ConsoleModal::Menu { selected: 0 });
+
+        // Moving down to "CONTROLS" and confirming opens the Controller Guide; Select must not
+        // close it either, while B4 returns to the menu.
         let _ = session.handle_input(ConsoleInput::Gamepad(idle));
         assert!(session.handle_input(ConsoleInput::Gamepad(down)));
         assert_eq!(session.modal(), ConsoleModal::Menu { selected: 1 });
@@ -286,6 +291,14 @@ mod tests {
             }
         );
         assert!(session.is_help_open());
+        let _ = session.handle_input(ConsoleInput::Gamepad(idle));
+        assert!(!session.handle_input(ConsoleInput::Gamepad(select)));
+        assert_eq!(
+            session.modal(),
+            ConsoleModal::Controls {
+                return_to_menu: true
+            }
+        );
         let _ = session.handle_input(ConsoleInput::Gamepad(idle));
         assert!(session.handle_input(ConsoleInput::Gamepad(back)));
         assert_eq!(session.modal(), ConsoleModal::Menu { selected: 1 });
@@ -346,36 +359,25 @@ mod tests {
     }
 
     #[test]
-    fn reserved_l1_button_toggles_centered_controller_help_modal_in_launcher_and_gameplay() {
+    fn l1_button_is_unmapped_and_uart_toggle_help_still_works() {
         let mut session = ConsoleSession::new();
-        let l1 = GamepadState::new(0, 0, 1 << (HELP_GAMEPAD_BUTTON - 1));
+        let l1 = GamepadState::new(0, 0, 1 << 4);
         let idle = GamepadState::new(0, 0, 0);
 
-        // 1. In Launcher: L1 toggles Help modal open/closed and visibly renders the overlay.
+        // 1. In Launcher: L1 has no duplicate binding and must not open the Controller Guide.
         assert!(!session.is_help_open());
-        let (launcher_plain, bg_plain) = render_checksum(&session, 640, 360);
-        assert_eq!(bg_plain, Color::rgb(0, 0, 0));
-
-        assert!(session.handle_input(ConsoleInput::Gamepad(l1)));
-        assert!(session.is_help_open());
-        let (launcher_help, bg_help) = render_checksum(&session, 640, 360);
-        assert_eq!(bg_help, Color::rgb(0, 0, 0));
-        assert_ne!(launcher_plain, launcher_help);
-
-        // Holding L1 does not double-toggle; releasing & pressing L1 closes the modal.
         assert!(!session.handle_input(ConsoleInput::Gamepad(l1)));
-        assert!(session.is_help_open());
-        assert!(!session.handle_input(ConsoleInput::Gamepad(idle)));
-        assert!(session.handle_input(ConsoleInput::Gamepad(l1)));
-        assert!(!session.is_help_open());
+        assert_eq!(session.modal(), ConsoleModal::None);
         let _ = session.handle_input(ConsoleInput::Gamepad(idle));
 
-        // 2. In Gameplay: L1 opens Help modal, freezes gameplay ticks, and renders over gameplay.
+        // 2. In Gameplay: L1 also does not open any modal; ToggleHelp UART shortcut still works.
         session.launch_selected();
         assert_eq!(session.mode(), ConsoleMode::Playing(GameId::BadgerMaze));
-        let (play_plain, _) = render_checksum(&session, 640, 360);
+        let _ = session.handle_input(ConsoleInput::Gamepad(l1));
+        assert_eq!(session.modal(), ConsoleModal::None);
 
-        assert!(session.handle_input(ConsoleInput::Gamepad(l1)));
+        let (play_plain, _) = render_checksum(&session, 640, 360);
+        assert!(session.handle_input(ConsoleInput::ToggleHelp));
         assert!(session.is_help_open());
         assert!(
             !session.tick(1_000),
@@ -385,9 +387,8 @@ mod tests {
         assert_eq!(play_help_bg, Color::rgb(0, 0, 0));
         assert_ne!(play_plain, play_help);
 
-        // Closing via L1 resumes gameplay cleanly.
-        assert!(!session.handle_input(ConsoleInput::Gamepad(idle)));
-        assert!(session.handle_input(ConsoleInput::Gamepad(l1)));
+        // Closing via MenuBack resumes gameplay cleanly.
+        assert!(session.handle_input(ConsoleInput::MenuBack));
         assert!(!session.is_help_open());
         assert_eq!(session.mode(), ConsoleMode::Playing(GameId::BadgerMaze));
     }

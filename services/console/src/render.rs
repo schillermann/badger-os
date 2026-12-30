@@ -187,7 +187,7 @@ impl ConsoleCompositor {
             },
         );
 
-        // Centered top-edge Help shortcut badge (`L1: HELP`).
+        // Centered top-edge Menu shortcut badge (`SELECT: MENU`).
         let (help_w, help_h) = help_badge_size(&font, scale);
         let help_x = header.x() + header.width().saturating_sub(help_w) / 2;
         let help_y = header.y() + header.height().saturating_sub(help_h) / 2;
@@ -514,7 +514,7 @@ impl ConsoleCompositor {
             false,
         );
 
-        // Compact top-edge Help shortcut badge (`L1: HELP`) placed in the top-right black margin.
+        // Compact top-edge Menu shortcut badge (`SELECT: MENU`) placed in the top-right black margin.
         let scale = layout.text_scale();
         let font = ScaledFont::new(SystemFont::new(), scale);
         let (pill_w, _) = help_badge_size(&font, scale);
@@ -569,7 +569,7 @@ impl ConsoleCompositor {
         let title_y = modal.y() + pad_y;
         font.paint_text(&mut fb_ref, modal.x() + pad_x, title_y, title, TEXT_PRIMARY);
 
-        let close_label = "SELECT: CLOSE";
+        let close_label = "B4: CLOSE";
         let close_w = font.measure_width(close_label);
         let close_x = modal.right().saturating_sub(close_w + pad_x);
         if close_x > modal.x() + pad_x + font.measure_width(title) + 8 * scale {
@@ -685,7 +685,7 @@ impl ConsoleCompositor {
         let close_label = if return_to_menu {
             "B4: BACK"
         } else {
-            "L1: CLOSE"
+            "B4: CLOSE"
         };
         let close_w = font.measure_width(close_label);
         let close_x = modal.right().saturating_sub(close_w + pad_x);
