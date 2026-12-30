@@ -30,8 +30,9 @@ pub use help::{
 pub use layout::{ConsoleLayout, ScreenshotPlacement, TilePlacement, MAX_VISIBLE_TILES};
 pub use render::ConsoleCompositor;
 pub use session::{
-    ConsoleInput, ConsoleMode, ConsoleSession, ConsoleStatusBar, UsbLinkSpeed, UsbPollDiag,
-    DEFAULT_BUILD_VERSION, HELP_GAMEPAD_BUTTON,
+    ConsoleInput, ConsoleModal, ConsoleMode, ConsoleSession, ConsoleStatusBar, MenuAction,
+    UsbLinkSpeed, UsbPollDiag, DEFAULT_BUILD_VERSION, GAME_MENU_ACTIONS, HELP_GAMEPAD_BUTTON,
+    LAUNCHER_MENU_ACTIONS, MENU_GAMEPAD_BUTTON,
 };
 
 #[cfg(test)]
@@ -171,7 +172,7 @@ mod tests {
     }
 
     #[test]
-    fn gamepad_long_press_select_or_start_and_home_return_to_launcher() {
+    fn gamepad_long_press_start_and_home_return_to_launcher() {
         let mut session = ConsoleSession::new();
         session.launch_selected();
         assert_eq!(session.mode(), ConsoleMode::Playing(GameId::BadgerMaze));
@@ -186,9 +187,8 @@ mod tests {
         let _ = session.tick(2_500);
         assert_eq!(session.mode(), ConsoleMode::Playing(GameId::BadgerMaze));
 
-        // Holding Select (B9) for >= 800 ms exits back to the launcher.
-        let select = GamepadState::new(0, 0, 1 << 8);
-        let _ = session.handle_input(ConsoleInput::Gamepad(select));
+        // Holding Start (B10) for >= 800 ms exits back to the launcher.
+        let _ = session.handle_input(ConsoleInput::Gamepad(start));
         let _ = session.tick(3_000);
         assert_eq!(session.mode(), ConsoleMode::Playing(GameId::BadgerMaze));
         assert!(session.tick(3_300));
@@ -200,6 +200,101 @@ mod tests {
         let home = GamepadState::new(0, 0, 1 << 12);
         assert!(session.handle_input(ConsoleInput::Gamepad(home)));
         assert_eq!(session.mode(), ConsoleMode::Launcher);
+    }
+
+    #[test]
+    fn hama_select_button_opens_launcher_and_in_game_menu_modals_with_english_labels() {
+        let mut session = ConsoleSession::new();
+        let select = GamepadState::new(0, 0, 1 << (MENU_GAMEPAD_BUTTON - 1));
+        let down = GamepadState::new(0, GamepadState::DIR_DOWN, 0);
+        let confirm = GamepadState::new(0, 0, 1 << 0);
+        let back = GamepadState::new(0, 0, 1 << 3);
+        let idle = GamepadState::new(0, 0, 0);
+
+        // Verify all menu labels are strictly English.
+        assert_eq!(MenuAction::Cancel.label(), "CANCEL");
+        assert_eq!(MenuAction::Controls.label(), "CONTROLS");
+        assert_eq!(MenuAction::ExitGame.label(), "EXIT GAME");
+        assert_eq!(
+            session.menu_actions(),
+            &[MenuAction::Controls, MenuAction::Cancel]
+        );
+
+        // 1. In Launcher: pressing Select (B9) opens the menu modal and visibly renders it.
+        let (launcher_plain, _) = render_checksum(&session, 640, 360);
+        assert!(session.handle_input(ConsoleInput::Gamepad(select)));
+        assert_eq!(session.modal(), ConsoleModal::Menu { selected: 0 });
+        assert!(session.is_menu_open());
+        let (launcher_menu_0, bg_menu) = render_checksum(&session, 640, 360);
+        assert_eq!(bg_menu, Color::rgb(0, 0, 0));
+        assert_ne!(launcher_plain, launcher_menu_0);
+
+        // Confirming "CONTROLS" opens the Controller Guide and B4 returns to the menu.
+        let _ = session.handle_input(ConsoleInput::Gamepad(idle));
+        assert!(session.handle_input(ConsoleInput::Gamepad(confirm)));
+        assert_eq!(
+            session.modal(),
+            ConsoleModal::Controls {
+                return_to_menu: true
+            }
+        );
+        assert!(session.is_help_open());
+        let _ = session.handle_input(ConsoleInput::Gamepad(idle));
+        assert!(session.handle_input(ConsoleInput::Gamepad(back)));
+        assert_eq!(session.modal(), ConsoleModal::Menu { selected: 0 });
+
+        // Moving down selects "CANCEL" and confirming closes the launcher menu.
+        let _ = session.handle_input(ConsoleInput::Gamepad(idle));
+        assert!(session.handle_input(ConsoleInput::Gamepad(down)));
+        assert_eq!(session.modal(), ConsoleModal::Menu { selected: 1 });
+        let (launcher_menu_1, _) = render_checksum(&session, 640, 360);
+        assert_ne!(launcher_menu_0, launcher_menu_1);
+        let _ = session.handle_input(ConsoleInput::Gamepad(idle));
+        assert!(session.handle_input(ConsoleInput::Gamepad(confirm)));
+        assert_eq!(session.modal(), ConsoleModal::None);
+
+        // 2. In Gameplay: Select opens Game Menu with [CANCEL, CONTROLS, EXIT GAME].
+        let _ = session.handle_input(ConsoleInput::Gamepad(idle));
+        session.launch_selected();
+        assert_eq!(session.mode(), ConsoleMode::Playing(GameId::BadgerMaze));
+        assert_eq!(
+            session.menu_actions(),
+            &[
+                MenuAction::Cancel,
+                MenuAction::Controls,
+                MenuAction::ExitGame
+            ]
+        );
+
+        let (play_plain, _) = render_checksum(&session, 640, 360);
+        assert!(session.handle_input(ConsoleInput::Gamepad(select)));
+        assert_eq!(session.modal(), ConsoleModal::Menu { selected: 0 });
+        assert!(
+            !session.tick(1_000),
+            "gameplay simulation must freeze while Game Menu modal is open"
+        );
+        let (play_menu, play_bg) = render_checksum(&session, 640, 360);
+        assert_eq!(play_bg, Color::rgb(0, 0, 0));
+        assert_ne!(play_plain, play_menu);
+
+        // Confirming default "CANCEL" resumes gameplay.
+        let _ = session.handle_input(ConsoleInput::Gamepad(idle));
+        assert!(session.handle_input(ConsoleInput::Gamepad(confirm)));
+        assert_eq!(session.modal(), ConsoleModal::None);
+        assert_eq!(session.mode(), ConsoleMode::Playing(GameId::BadgerMaze));
+
+        // Reopen with Select, move down twice to "EXIT GAME", confirm -> returns to Launcher.
+        let _ = session.handle_input(ConsoleInput::Gamepad(idle));
+        assert!(session.handle_input(ConsoleInput::Gamepad(select)));
+        let _ = session.handle_input(ConsoleInput::Gamepad(idle));
+        assert!(session.handle_input(ConsoleInput::Gamepad(down)));
+        let _ = session.handle_input(ConsoleInput::Gamepad(idle));
+        assert!(session.handle_input(ConsoleInput::Gamepad(down)));
+        assert_eq!(session.modal(), ConsoleModal::Menu { selected: 2 });
+        let _ = session.handle_input(ConsoleInput::Gamepad(idle));
+        assert!(session.handle_input(ConsoleInput::Gamepad(confirm)));
+        assert_eq!(session.mode(), ConsoleMode::Launcher);
+        assert_eq!(session.modal(), ConsoleModal::None);
     }
 
     #[test]

@@ -16,13 +16,15 @@ use crate::help::{
     CONTROLLER_HELP_WIDTH,
 };
 use crate::layout::ConsoleLayout;
-use crate::session::{ConsoleMode, ConsoleSession};
+use crate::session::{ConsoleModal, ConsoleMode, ConsoleSession, MenuAction};
 
 // --- Badger Arcade Dark OLED Palette ---
 const BG_BLACK: Color = Color::rgb(0x00, 0x00, 0x00);
 const HEADER_DIVIDER: Color = Color::rgb(0x16, 0x22, 0x38);
 const ACCENT_BLUE_GLOW: Color = Color::rgb(0x1E, 0x78, 0xFF);
 const ACCENT_BLUE_SOFT: Color = Color::rgb(0x10, 0x36, 0x74);
+const DANGER_FILL: Color = Color::rgb(0x46, 0x16, 0x1E);
+const DANGER_BORDER: Color = Color::rgb(0xF0, 0x48, 0x56);
 const TILE_BORDER_IDLE: Color = Color::rgb(0x28, 0x30, 0x3E);
 const TILE_BORDER_ACTIVE: Color = Color::rgb(0xF2, 0xF7, 0xFF);
 const CARD_BG: Color = Color::rgb(0x0E, 0x11, 0x18);
@@ -56,8 +58,14 @@ impl ConsoleCompositor {
             ConsoleMode::Playing(_) => self.render_playing(session, layout, fb),
         }
 
-        if session.is_help_open() {
-            self.render_help_modal(session, layout, fb);
+        match session.modal() {
+            ConsoleModal::None => {}
+            ConsoleModal::Menu { selected } => {
+                self.render_menu_modal(session, selected, layout, fb);
+            }
+            ConsoleModal::Controls { return_to_menu } => {
+                self.render_help_modal(session, return_to_menu, layout, fb);
+            }
         }
     }
 
@@ -455,9 +463,128 @@ impl ConsoleCompositor {
         }
     }
 
+    fn render_menu_modal<F: Framebuffer + ?Sized>(
+        &self,
+        session: &ConsoleSession,
+        selected: usize,
+        layout: ConsoleLayout,
+        fb: &mut F,
+    ) {
+        let screen = layout.screen();
+        let scale = layout.text_scale();
+        let font = ScaledFont::new(SystemFont::new(), scale);
+        let actions = session.menu_actions();
+        let mut fb_ref = fb;
+
+        let pad_x = 16 * scale;
+        let pad_y = 12 * scale;
+        let header_h = font.line_height() + 10 * scale;
+        let footer_h = font.line_height() + 10 * scale;
+        let btn_h = font.line_height() + 14 * scale;
+        let btn_gap = 8 * scale;
+        let btn_count = actions.len() as u32;
+        let buttons_h = btn_count * btn_h + btn_count.saturating_sub(1) * btn_gap + 16 * scale;
+
+        let modal_w = (screen.width() * 48 / 100)
+            .max(240 * scale)
+            .min(screen.width().saturating_sub(16 * scale));
+        let modal_h = (pad_y * 2 + header_h + buttons_h + footer_h)
+            .min(screen.height().saturating_sub(16 * scale));
+        let modal_x = screen.x() + screen.width().saturating_sub(modal_w) / 2;
+        let modal_y = screen.y() + screen.height().saturating_sub(modal_h) / 2;
+        let modal = Rect::new(modal_x, modal_y, modal_w, modal_h);
+
+        // Elevated OLED modal card with bright blue accent border.
+        RoundedBox::new(modal, 10 * scale, CARD_BG).draw(&mut fb_ref);
+        RoundedOutline::new(modal, 10 * scale, ACCENT_BLUE_GLOW).draw(&mut fb_ref);
+        RoundedOutline::new(modal.inset(1), 9 * scale, CARD_BORDER).draw(&mut fb_ref);
+
+        // Top modal title bar (English).
+        let title = match session.mode() {
+            ConsoleMode::Launcher => "BADGER ARCADE MENU",
+            ConsoleMode::Playing(_) => "GAME MENU",
+        };
+        let title_y = modal.y() + pad_y;
+        font.paint_text(&mut fb_ref, modal.x() + pad_x, title_y, title, TEXT_PRIMARY);
+
+        let close_label = "SELECT: CLOSE";
+        let close_w = font.measure_width(close_label);
+        let close_x = modal.right().saturating_sub(close_w + pad_x);
+        if close_x > modal.x() + pad_x + font.measure_width(title) + 8 * scale {
+            font.paint_text(&mut fb_ref, close_x, title_y, close_label, ACCENT_BLUE_GLOW);
+        }
+
+        let header_div_y = modal.y() + pad_y + header_h;
+        fb_ref.fill_rect(
+            Rect::new(
+                modal.x() + pad_x,
+                header_div_y,
+                modal.width().saturating_sub(pad_x * 2),
+                1,
+            ),
+            HEADER_DIVIDER,
+        );
+
+        // Stacked action buttons (`CONTROLS`, `CANCEL`, `EXIT GAME`).
+        let btn_w = modal.width().saturating_sub(pad_x * 2);
+        let mut btn_y = header_div_y + 9 * scale;
+        for (idx, &action) in actions.iter().enumerate() {
+            let is_selected = idx == selected;
+            let btn_rect = Rect::new(modal.x() + pad_x, btn_y, btn_w, btn_h);
+
+            let (fill, border, text_color) = if is_selected {
+                if action == MenuAction::ExitGame {
+                    (DANGER_FILL, DANGER_BORDER, TEXT_PRIMARY)
+                } else {
+                    (ACCENT_BLUE_SOFT, ACCENT_BLUE_GLOW, TEXT_PRIMARY)
+                }
+            } else {
+                (PILL_BG, CARD_BORDER, TEXT_SECONDARY)
+            };
+
+            RoundedBox::new(btn_rect, 6 * scale, fill).draw(&mut fb_ref);
+            RoundedOutline::new(btn_rect, 6 * scale, border).draw(&mut fb_ref);
+            if is_selected {
+                RoundedOutline::new(btn_rect.inset(1), 5 * scale, TILE_BORDER_ACTIVE)
+                    .draw(&mut fb_ref);
+            }
+
+            let label = action.label();
+            let label_w = font.measure_width(label);
+            let text_x = btn_rect.x() + btn_rect.width().saturating_sub(label_w) / 2;
+            let text_y = btn_rect.y() + btn_rect.height().saturating_sub(font.line_height()) / 2;
+            font.paint_text(&mut fb_ref, text_x, text_y, label, text_color);
+
+            btn_y = btn_y.saturating_add(btn_h + btn_gap);
+        }
+
+        // Bottom control hint bar (English).
+        let footer_div_y = modal.bottom().saturating_sub(footer_h + pad_y / 2);
+        fb_ref.fill_rect(
+            Rect::new(
+                modal.x() + pad_x,
+                footer_div_y,
+                modal.width().saturating_sub(pad_x * 2),
+                1,
+            ),
+            HEADER_DIVIDER,
+        );
+        let footer_text = "UP/DOWN: MOVE  A: OK";
+        let footer_w = font.measure_width(footer_text);
+        let footer_x = modal.x() + modal.width().saturating_sub(footer_w) / 2;
+        let footer_y = footer_div_y
+            + (modal
+                .bottom()
+                .saturating_sub(footer_div_y)
+                .saturating_sub(font.line_height()))
+                / 2;
+        font.paint_text(&mut fb_ref, footer_x, footer_y, footer_text, TEXT_SECONDARY);
+    }
+
     fn render_help_modal<F: Framebuffer + ?Sized>(
         &self,
         session: &ConsoleSession,
+        return_to_menu: bool,
         layout: ConsoleLayout,
         fb: &mut F,
     ) {
@@ -493,7 +620,11 @@ impl ConsoleCompositor {
             TEXT_PRIMARY,
         );
 
-        let close_label = "L1: CLOSE";
+        let close_label = if return_to_menu {
+            "B4: BACK"
+        } else {
+            "L1: CLOSE"
+        };
         let close_w = font.measure_width(close_label);
         let close_x = modal.right().saturating_sub(close_w + pad_x);
         if close_x > modal.x() + pad_x + font.measure_width(ctx.title()) + 8 * scale {
@@ -543,7 +674,7 @@ impl ConsoleCompositor {
             ),
             HEADER_DIVIDER,
         );
-        let footer_text = "EXIT GAME: START + SELECT  OR  HOLD SELECT / START";
+        let footer_text = "SELECT: MENU  |  START + SELECT: EXIT GAME";
         let footer_w = font.measure_width(footer_text);
         let footer_x = modal.x() + modal.width().saturating_sub(footer_w) / 2;
         let footer_y = footer_div_y
@@ -556,7 +687,7 @@ impl ConsoleCompositor {
     }
 }
 
-const HELP_BADGE_LABEL: &str = "L1: HELP";
+const HELP_BADGE_LABEL: &str = "SELECT: MENU";
 
 /// Fixed-capacity zero-heap ASCII formatter for `#![no_std]` status bar strings.
 struct StackStr<const N: usize> {

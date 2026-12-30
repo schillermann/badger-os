@@ -621,6 +621,7 @@ fn translate_uart_byte(byte: u8) -> Option<ConsoleInput> {
         b's' | b'S' | b'j' => Some(ConsoleInput::Down),
         b'\r' | b'\n' | b' ' => Some(ConsoleInput::Confirm),
         0x1B | b'q' | b'Q' => Some(ConsoleInput::MenuBack),
+        b'm' | b'M' => Some(ConsoleInput::ToggleMenu),
         b'?' => Some(ConsoleInput::ToggleHelp),
         _ => None,
     }

@@ -17,6 +17,50 @@ pub enum ConsoleMode {
     Playing(GameId),
 }
 
+/// Action represented by a button inside the Badger Arcade `Select` menu modal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuAction {
+    /// Close the modal and return to the launcher or resume gameplay.
+    Cancel,
+    /// Open the centered Controller Guide (`CONTROLS`) diagram.
+    Controls,
+    /// Exit the currently running game and return to the Badger Arcade launcher.
+    ExitGame,
+}
+
+impl MenuAction {
+    /// English button label rendered inside the centered menu modal.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Cancel => "CANCEL",
+            Self::Controls => "CONTROLS",
+            Self::ExitGame => "EXIT GAME",
+        }
+    }
+}
+
+/// Active centered modal overlay (at most one modal can be open at a time).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConsoleModal {
+    /// No modal overlay is open.
+    None,
+    /// Action menu modal opened via `Select` (`B9`), with the focused button index.
+    Menu { selected: usize },
+    /// Controller Guide diagram (`CONTROLS`), remembering whether to return to the menu on Back.
+    Controls { return_to_menu: bool },
+}
+
+/// Menu actions offered when pressing `Select` in the Badger Arcade launcher.
+pub const LAUNCHER_MENU_ACTIONS: [MenuAction; 2] = [MenuAction::Controls, MenuAction::Cancel];
+
+/// Menu actions offered when pressing `Select` during active gameplay.
+pub const GAME_MENU_ACTIONS: [MenuAction; 3] = [
+    MenuAction::Cancel,
+    MenuAction::Controls,
+    MenuAction::ExitGame,
+];
+
 /// Hardware-blind input events accepted by [`ConsoleSession`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConsoleInput {
@@ -24,15 +68,17 @@ pub enum ConsoleInput {
     Left,
     /// Move selection one tile to the right (launcher) or steer right (in-game).
     Right,
-    /// Steer up (in-game).
+    /// Move focus up (modal) or steer up (in-game).
     Up,
-    /// Steer down (in-game).
+    /// Move focus down (modal) or steer down (in-game).
     Down,
-    /// Confirm / launch selected game (launcher) or primary action (in-game).
+    /// Confirm / launch selected game (launcher), activate modal button, or primary action (in-game).
     Confirm,
-    /// Return from gameplay back to the console tile launcher.
+    /// Return from gameplay back to the console tile launcher (or close active modal).
     MenuBack,
-    /// Toggle the centered Controller Help modal (available in both launcher and gameplay).
+    /// Toggle the centered `Select` menu modal (available in both launcher and gameplay).
+    ToggleMenu,
+    /// Toggle the centered Controller Guide modal (available in both launcher and gameplay).
     ToggleHelp,
     /// Deliver a raw semantic [`AppInput`] directly to the active game.
     App(AppInput),
@@ -57,13 +103,17 @@ impl ActiveGame {
     }
 }
 
-/// Duration in milliseconds that holding `Start` or `Select` returns from gameplay to the launcher.
+/// Duration in milliseconds that holding `Start` returns from gameplay to the launcher.
 const EXIT_HOLD_DURATION_MS: u64 = 800;
 
-/// Reserved USB HID gamepad button number (`1`-indexed) toggling the Controller Help modal (`L1`).
+/// Reserved USB HID gamepad button number (`1`-indexed) toggling the Controller Guide modal (`L1`).
 pub const HELP_GAMEPAD_BUTTON: u8 = 5;
 
-/// Cohesive hold-to-exit timer tracking whether `Select` (B9) or `Start` (B10) has been held
+/// Reserved USB HID gamepad button number (`1`-indexed) opening the Badger Arcade menu modal
+/// (`Select` / `B9` on the Hama USB controller).
+pub const MENU_GAMEPAD_BUTTON: u8 = 9;
+
+/// Cohesive hold-to-exit timer tracking whether `Start` (B10) has been held
 /// continuously for [`EXIT_HOLD_DURATION_MS`] during gameplay.
 #[derive(Clone, Copy, Debug, Default)]
 struct ExitHoldTimer {
@@ -84,7 +134,7 @@ impl ExitHoldTimer {
     }
 
     fn observe(&mut self, pad: GamepadState) {
-        if pad.button(9) || pad.button(10) {
+        if pad.button(10) {
             if self.held_since.is_none() {
                 self.held_since = Some((pad.pad_id(), self.now_ms));
             }
@@ -288,7 +338,7 @@ pub struct ConsoleSession {
     active_game: ActiveGame,
     exit_hold: ExitHoldTimer,
     status_bar: ConsoleStatusBar,
-    help_open: bool,
+    modal: ConsoleModal,
     dirty: bool,
 }
 
@@ -308,7 +358,7 @@ impl ConsoleSession {
             active_game: ActiveGame::None,
             exit_hold: ExitHoldTimer::new(),
             status_bar: ConsoleStatusBar::default(),
-            help_open: false,
+            modal: ConsoleModal::None,
             dirty: true,
         }
     }
@@ -406,7 +456,7 @@ impl ConsoleSession {
     pub fn update_status_bar(&mut self, status: ConsoleStatusBar) {
         if self.status_bar != status {
             self.status_bar = status;
-            if self.mode == ConsoleMode::Launcher && !self.help_open {
+            if self.mode == ConsoleMode::Launcher && !self.is_modal_open() {
                 self.dirty = true;
             }
         }
@@ -419,15 +469,62 @@ impl ConsoleSession {
         was_dirty
     }
 
-    /// Returns `true` when the centered Controller Help modal is currently displayed.
+    /// Currently active centered modal overlay (`None`, `Menu`, or `Controls`).
     #[must_use]
-    pub const fn is_help_open(&self) -> bool {
-        self.help_open
+    pub const fn modal(&self) -> ConsoleModal {
+        self.modal
     }
 
-    /// Toggles the centered Controller Help modal (freezes gameplay ticks while open).
+    /// Returns `true` when any centered modal overlay is open.
+    #[must_use]
+    pub const fn is_modal_open(&self) -> bool {
+        !matches!(self.modal, ConsoleModal::None)
+    }
+
+    /// Returns `true` when the centered `Select` menu modal is currently displayed.
+    #[must_use]
+    pub const fn is_menu_open(&self) -> bool {
+        matches!(self.modal, ConsoleModal::Menu { .. })
+    }
+
+    /// Returns `true` when the centered Controller Guide modal is currently displayed.
+    #[must_use]
+    pub const fn is_help_open(&self) -> bool {
+        matches!(self.modal, ConsoleModal::Controls { .. })
+    }
+
+    /// Returns the ordered [`MenuAction`] buttons available in the current [`ConsoleMode`].
+    #[must_use]
+    pub const fn menu_actions(&self) -> &'static [MenuAction] {
+        match self.mode {
+            ConsoleMode::Launcher => &LAUNCHER_MENU_ACTIONS,
+            ConsoleMode::Playing(_) => &GAME_MENU_ACTIONS,
+        }
+    }
+
+    /// Opens or closes the centered `Select` menu modal (freezes gameplay ticks while open).
+    pub fn toggle_menu(&mut self) -> bool {
+        self.modal = match self.modal {
+            ConsoleModal::None => ConsoleModal::Menu { selected: 0 },
+            ConsoleModal::Menu { .. } | ConsoleModal::Controls { .. } => ConsoleModal::None,
+        };
+        self.exit_hold.reset();
+        self.dirty = true;
+        true
+    }
+
+    /// Toggles the centered Controller Guide modal (freezes gameplay ticks while open).
     pub fn toggle_help(&mut self) -> bool {
-        self.help_open = !self.help_open;
+        self.modal = match self.modal {
+            ConsoleModal::Controls { .. } => ConsoleModal::None,
+            ConsoleModal::None => ConsoleModal::Controls {
+                return_to_menu: false,
+            },
+            ConsoleModal::Menu { .. } => ConsoleModal::Controls {
+                return_to_menu: true,
+            },
+        };
+        self.exit_hold.reset();
         self.dirty = true;
         true
     }
@@ -471,17 +568,20 @@ impl ConsoleSession {
         };
         self.mode = ConsoleMode::Playing(game);
         self.exit_hold.reset();
-        self.help_open = false;
+        self.modal = ConsoleModal::None;
         self.dirty = true;
     }
 
     /// Exits any running game and returns to the console tile launcher.
     pub fn return_to_launcher(&mut self) {
         self.exit_hold.reset();
-        self.help_open = false;
+        let was_modal = self.is_modal_open();
+        self.modal = ConsoleModal::None;
         if self.mode != ConsoleMode::Launcher {
             self.active_game = ActiveGame::None;
             self.mode = ConsoleMode::Launcher;
+            self.dirty = true;
+        } else if was_modal {
             self.dirty = true;
         }
     }
@@ -491,25 +591,31 @@ impl ConsoleSession {
         if matches!(input, ConsoleInput::ToggleHelp) {
             return self.toggle_help();
         }
-        if self.help_open {
-            return self.handle_help_modal_input(input);
+        if matches!(input, ConsoleInput::ToggleMenu) {
+            return self.toggle_menu();
         }
-        match self.mode {
-            ConsoleMode::Launcher => self.handle_launcher_input(input),
-            ConsoleMode::Playing(_) => self.handle_playing_input(input),
+        match self.modal {
+            ConsoleModal::Menu { selected } => self.handle_menu_modal_input(selected, input),
+            ConsoleModal::Controls { return_to_menu } => {
+                self.handle_help_modal_input(return_to_menu, input)
+            }
+            ConsoleModal::None => match self.mode {
+                ConsoleMode::Launcher => self.handle_launcher_input(input),
+                ConsoleMode::Playing(_) => self.handle_playing_input(input),
+            },
         }
     }
 
     /// Advances the active game simulation at monotonic OS timestamp `now_ms`.
     /// Returns `true` when a new frame should be rendered to HDMI.
     pub fn tick(&mut self, now_ms: u64) -> bool {
+        if self.is_modal_open() {
+            return false;
+        }
         let hold_expired = self.exit_hold.tick(now_ms);
         if matches!(self.mode, ConsoleMode::Playing(_)) && hold_expired {
             self.return_to_launcher();
             return true;
-        }
-        if self.help_open {
-            return false;
         }
         let changed = match self.active_game {
             ActiveGame::None => false,
@@ -537,12 +643,141 @@ impl ConsoleSession {
         }
     }
 
-    fn handle_help_modal_input(&mut self, input: ConsoleInput) -> bool {
-        match input {
-            ConsoleInput::MenuBack | ConsoleInput::App(AppInput::Escape) => {
-                self.help_open = false;
+    fn activate_menu_action(&mut self, selected: usize) -> bool {
+        let actions = self.menu_actions();
+        let action = actions[selected.min(actions.len().saturating_sub(1))];
+        match action {
+            MenuAction::Cancel => {
+                self.modal = ConsoleModal::None;
                 self.dirty = true;
                 true
+            }
+            MenuAction::Controls => {
+                self.modal = ConsoleModal::Controls {
+                    return_to_menu: true,
+                };
+                self.dirty = true;
+                true
+            }
+            MenuAction::ExitGame => {
+                self.return_to_launcher();
+                true
+            }
+        }
+    }
+
+    fn move_menu_selection(&mut self, selected: usize, delta: isize) -> bool {
+        let count = self.menu_actions().len();
+        if count <= 1 {
+            return false;
+        }
+        let next = if delta < 0 {
+            if selected == 0 {
+                count - 1
+            } else {
+                selected - 1
+            }
+        } else {
+            (selected + 1) % count
+        };
+        if next == selected {
+            return false;
+        }
+        self.modal = ConsoleModal::Menu { selected: next };
+        self.dirty = true;
+        true
+    }
+
+    fn handle_menu_modal_input(&mut self, selected: usize, input: ConsoleInput) -> bool {
+        match input {
+            ConsoleInput::Up | ConsoleInput::App(AppInput::ArrowUp) => {
+                self.move_menu_selection(selected, -1)
+            }
+            ConsoleInput::Down | ConsoleInput::App(AppInput::ArrowDown) => {
+                self.move_menu_selection(selected, 1)
+            }
+            ConsoleInput::Confirm | ConsoleInput::App(AppInput::Enter | AppInput::Char(' ')) => {
+                self.activate_menu_action(selected)
+            }
+            ConsoleInput::MenuBack | ConsoleInput::App(AppInput::Escape) => {
+                self.modal = ConsoleModal::None;
+                self.dirty = true;
+                true
+            }
+            ConsoleInput::Gamepad(pad) => {
+                let prev = self.latch_pad(pad);
+
+                // Allow exiting gameplay directly via Start+Select or Home even while menu is open.
+                if matches!(self.mode, ConsoleMode::Playing(_))
+                    && ((pad.button(9) && pad.button(10)) || pad.button(13))
+                {
+                    self.return_to_launcher();
+                    return true;
+                }
+
+                // Select (B9) or B4 closes the menu modal on rising edge.
+                if (pad.button(MENU_GAMEPAD_BUTTON) && !prev.button(MENU_GAMEPAD_BUTTON))
+                    || (pad.button(4) && !prev.button(4))
+                {
+                    self.modal = ConsoleModal::None;
+                    self.dirty = true;
+                    return true;
+                }
+
+                // L1 opens Controller Guide from the menu.
+                if pad.button(HELP_GAMEPAD_BUTTON) && !prev.button(HELP_GAMEPAD_BUTTON) {
+                    self.modal = ConsoleModal::Controls {
+                        return_to_menu: true,
+                    };
+                    self.dirty = true;
+                    return true;
+                }
+
+                if pad.up() && !prev.up() {
+                    return self.move_menu_selection(selected, -1);
+                }
+                if pad.down() && !prev.down() {
+                    return self.move_menu_selection(selected, 1);
+                }
+
+                let confirm_now = pad.button(1) || pad.button(2) || pad.button(3) || pad.button(10);
+                let confirm_prev =
+                    prev.button(1) || prev.button(2) || prev.button(3) || prev.button(10);
+                if confirm_now && !confirm_prev {
+                    return self.activate_menu_action(selected);
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn close_controls_modal(&mut self, return_to_menu: bool) -> bool {
+        if return_to_menu {
+            let controls_idx = self
+                .menu_actions()
+                .iter()
+                .position(|&a| a == MenuAction::Controls)
+                .unwrap_or(0);
+            self.modal = ConsoleModal::Menu {
+                selected: controls_idx,
+            };
+        } else {
+            self.modal = ConsoleModal::None;
+        }
+        self.dirty = true;
+        true
+    }
+
+    fn handle_help_modal_input(&mut self, return_to_menu: bool, input: ConsoleInput) -> bool {
+        match input {
+            ConsoleInput::MenuBack | ConsoleInput::App(AppInput::Escape) => {
+                self.close_controls_modal(return_to_menu)
+            }
+            ConsoleInput::Confirm | ConsoleInput::App(AppInput::Enter | AppInput::Char(' '))
+                if return_to_menu =>
+            {
+                self.close_controls_modal(true)
             }
             ConsoleInput::Gamepad(pad) => {
                 let prev = self.latch_pad(pad);
@@ -555,11 +790,26 @@ impl ConsoleSession {
                     return true;
                 }
 
-                // Reserved L1 button toggles the Help modal closed on rising edge.
-                if pad.button(HELP_GAMEPAD_BUTTON) && !prev.button(HELP_GAMEPAD_BUTTON) {
-                    self.help_open = false;
+                // Select (B9) dismisses the overlay completely on rising edge.
+                if pad.button(MENU_GAMEPAD_BUTTON) && !prev.button(MENU_GAMEPAD_BUTTON) {
+                    self.modal = ConsoleModal::None;
                     self.dirty = true;
                     return true;
+                }
+
+                // Reserved L1 button toggles the Controller Guide closed on rising edge.
+                if pad.button(HELP_GAMEPAD_BUTTON) && !prev.button(HELP_GAMEPAD_BUTTON) {
+                    self.modal = ConsoleModal::None;
+                    self.dirty = true;
+                    return true;
+                }
+
+                // B4 (Back) or confirm buttons when opened from the menu return to the menu modal.
+                let back_edge = pad.button(4) && !prev.button(4);
+                let confirm_edge = (pad.button(1) || pad.button(2) || pad.button(3))
+                    && !(prev.button(1) || prev.button(2) || prev.button(3));
+                if back_edge || (return_to_menu && confirm_edge) {
+                    return self.close_controls_modal(return_to_menu);
                 }
                 false
             }
@@ -600,6 +850,7 @@ impl ConsoleSession {
             ConsoleInput::Up
             | ConsoleInput::Down
             | ConsoleInput::MenuBack
+            | ConsoleInput::ToggleMenu
             | ConsoleInput::ToggleHelp
             | ConsoleInput::App(_) => false,
         }
@@ -610,6 +861,10 @@ impl ConsoleSession {
             return false;
         }
         let prev = self.latch_pad(pad);
+
+        if pad.button(MENU_GAMEPAD_BUTTON) && !prev.button(MENU_GAMEPAD_BUTTON) {
+            return self.toggle_menu();
+        }
 
         if pad.button(HELP_GAMEPAD_BUTTON) && !prev.button(HELP_GAMEPAD_BUTTON) {
             return self.toggle_help();
@@ -638,6 +893,7 @@ impl ConsoleSession {
                 self.return_to_launcher();
                 true
             }
+            ConsoleInput::ToggleMenu => self.toggle_menu(),
             ConsoleInput::ToggleHelp => self.toggle_help(),
             ConsoleInput::Gamepad(pad) => {
                 let prev = self.latch_pad(pad);
@@ -646,7 +902,11 @@ impl ConsoleSession {
                     self.return_to_launcher();
                     return true;
                 }
-                // Reserved L1 button opens the centered Controller Help modal from gameplay.
+                // Select (B9) opens the centered Game Menu modal and freezes gameplay.
+                if pad.button(MENU_GAMEPAD_BUTTON) && !prev.button(MENU_GAMEPAD_BUTTON) {
+                    return self.toggle_menu();
+                }
+                // Reserved L1 button opens the centered Controller Guide modal from gameplay.
                 if pad.button(HELP_GAMEPAD_BUTTON) && !prev.button(HELP_GAMEPAD_BUTTON) {
                     return self.toggle_help();
                 }

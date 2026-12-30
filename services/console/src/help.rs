@@ -89,12 +89,12 @@ fn sample_labels(ctx: ControllerHelpContext, x: u32, y: u32) -> Option<Color> {
     }
 
     // Center Select (B9) and Start (B10) labels.
-    let (sel_txt, start_txt) = match ctx {
-        ControllerHelpContext::Launcher => ("SELECT", "START: PLAY"),
-        ControllerHelpContext::BadgerMaze => ("B9: RESET", "B10: START"),
-        ControllerHelpContext::BomberBadger => ("B9: RESET", "B10: PAUSE"),
+    let start_txt = match ctx {
+        ControllerHelpContext::Launcher => "START: PLAY",
+        ControllerHelpContext::BadgerMaze => "B10: START",
+        ControllerHelpContext::BomberBadger => "B10: PAUSE",
     };
-    if let Some(c) = draw_label(x, y, 112, 8, sel_txt, LINE_PRIMARY) {
+    if let Some(c) = draw_label(x, y, 112, 8, "B9: MENU", ACCENT_HELP) {
         return Some(c);
     }
     if let Some(c) = draw_label(x, y, 178, 8, start_txt, LINE_PRIMARY) {
@@ -146,9 +146,9 @@ fn sample_wireframe(ctx: ControllerHelpContext, x: i32, y: i32) -> Option<Color>
     if (y == 15 && (66..=113).contains(&x)) || (x == 113 && (15..=39).contains(&y)) {
         return Some(ACCENT_HELP);
     }
-    // Leader line: SELECT / B9 -> B9 pill.
+    // Leader line: B9: MENU -> B9 (Select) pill.
     if x == 150 && (18..=58).contains(&y) {
-        return Some(LINE_SOFT);
+        return Some(ACCENT_HELP);
     }
     // Leader line: START / B10 -> B10 triangle.
     if x == 188 && (18..=57).contains(&y) {
@@ -202,9 +202,9 @@ fn sample_wireframe(ctx: ControllerHelpContext, x: i32, y: i32) -> Option<Color>
         return Some(LINE_SOFT);
     }
 
-    // Center B9 (Select) pill & B10 (Start) triangle.
+    // Center B9 (Select) pill (highlighted in accent blue for Menu) & B10 (Start) triangle.
     if on_rect_border(x, y, 145, 59, 156, 65) {
-        return Some(LINE_PRIMARY);
+        return Some(ACCENT_HELP);
     }
     if in_right_triangle(x, y, 184, 58, 9, 9) {
         return Some(LINE_PRIMARY);
