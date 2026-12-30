@@ -129,6 +129,7 @@ impl Bcm2835Uart0 {
     const LCRH: usize = 0x2C;
     const CR: usize = 0x30;
     const ICR: usize = 0x44;
+    #[cfg(feature = "uart-input")]
     const FR_RXFE: u32 = 1 << 4;
     const FR_TXFF: u32 = 1 << 5;
 

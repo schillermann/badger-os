@@ -150,12 +150,7 @@ impl<B: RpiMmioBus, C: Dwc2Clock> Dwc2GamepadDriver<B, C> {
 
         // 2. Assign USB address 1 (`SET_ADDRESS(1)`).
         let dev_addr = 1u8;
-        self.host.control_no_data(
-            0,
-            speed,
-            ep0_mps,
-            UsbSetupPacket::new(0x00, 0x05, u16::from(dev_addr), 0, 0),
-        )?;
+        self.host.set_address(speed, ep0_mps, dev_addr)?;
 
         // 3. Read 9-byte Configuration Descriptor header to learn `wTotalLength`.
         let mut cfg_hdr = [0u8; 9];
@@ -190,12 +185,8 @@ impl<B: RpiMmioBus, C: Dwc2Clock> Dwc2GamepadDriver<B, C> {
         } else {
             parsed.config_value()
         };
-        self.host.control_no_data(
-            dev_addr,
-            speed,
-            ep0_mps,
-            UsbSetupPacket::set_configuration(config_val),
-        )?;
+        self.host
+            .set_configuration(dev_addr, speed, ep0_mps, config_val)?;
 
         // 6. Fetch HID Report Descriptor and parse axis/hat/button bit offsets.
         let report_desc_len =

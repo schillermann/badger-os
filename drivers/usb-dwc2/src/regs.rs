@@ -32,11 +32,15 @@ pub mod reg {
     // --- Host Channel Registers (stride 0x20 per channel) ---
     pub const HC_BASE: usize = 0x500;
     pub const HC_STRIDE: usize = 0x20;
+    pub const HOST_CHANNEL_COUNT: usize = 8;
     pub const HCCHAR: usize = 0x00;
     pub const HCSPLT: usize = 0x04;
     pub const HCINT: usize = 0x08;
     pub const HCINTMSK: usize = 0x0C;
     pub const HCTSIZ: usize = 0x10;
+
+    // --- Power & Clock Gating ---
+    pub const PCGCCTL: usize = 0xE00;
 
     // --- PIO Data FIFOs (stride 0x1000 per channel) ---
     pub const DFIFO_BASE: usize = 0x1000;
@@ -64,6 +68,10 @@ pub mod bits {
     // GUSBCFG
     pub const GUSBCFG_PHYIF: u32 = 1 << 3;
     pub const GUSBCFG_ULPI_UTMI_SEL: u32 = 1 << 4;
+    pub const GUSBCFG_SRP_CAP: u32 = 1 << 8;
+    pub const GUSBCFG_HNP_CAP: u32 = 1 << 9;
+    pub const GUSBCFG_ULPI_EXT_VBUS_DRV: u32 = 1 << 20;
+    pub const GUSBCFG_TERM_SEL_DL_PULSE: u32 = 1 << 22;
     pub const GUSBCFG_FORCE_HOST_MODE: u32 = 1 << 29;
     pub const GUSBCFG_FORCE_DEV_MODE: u32 = 1 << 30;
 
@@ -87,7 +95,8 @@ pub mod bits {
     pub const PKTSTS_IN_DATA: u32 = 2;
 
     // HCFG
-    pub const HCFG_FSLSPCLKSEL_48MHZ: u32 = 1;
+    /// UTMI+ High-Speed PHY clock selection (`30/60 MHz`, `2'b00`) required on BCM2835.
+    pub const HCFG_FSLSPCLKSEL_30_60MHZ: u32 = 0;
 
     // HPRT
     pub const HPRT_PRTCONNSTS: u32 = 1 << 0;

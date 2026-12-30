@@ -65,46 +65,98 @@ mod tests {
         0xC0, // End Collection
     ];
 
-    /// Deterministic fake BCM2835 DWC2 MMIO bus simulating host reset, root-port attach, control
-    /// descriptor responses, and Interrupt-IN HID gamepad reports.
+    /// Deterministic fake BCM2835 DWC2 MMIO bus simulating true PIO/Slave mode (no auto-`CHHLTD`
+    /// on `XFERCOMPL`/`NAK`), root-port attach, control descriptor responses, and Interrupt-IN
+    /// HID gamepad reports.
     struct FakeDwc2Bus {
         hprt: u32,
         grstctl: u32,
+        hcfg: u32,
+        pcgcctl: u32,
+        hcchar: [u32; 2],
         hcint: [u32; 2],
+        speed_bits: u32,
+        halt_requests: u32,
         last_setup: [u8; 8],
         setup_words: usize,
         rx_queue: [u8; 256],
         rx_len: usize,
-        rx_pos: usize,
-        rx_pkt_pending: bool,
-        rx_pkt_ch: usize,
-        rx_pkt_bytes: usize,
+        read_pos: core::cell::Cell<usize>,
+        pkt_pending: core::cell::Cell<bool>,
+        pkt_ch: usize,
+        pkt_bytes_left: core::cell::Cell<usize>,
         next_intr_report: Option<[u8; 4]>,
     }
 
     impl FakeDwc2Bus {
-        fn with_hama_gamepad() -> Self {
+        fn with_speed(speed_code: u32, connected: bool) -> Self {
+            let speed_bits = speed_code << bits::HPRT_PRTSPD_SHIFT;
             Self {
-                // Full-speed device connected on root port.
-                hprt: bits::HPRT_PRTCONNSTS | (1 << bits::HPRT_PRTSPD_SHIFT),
+                hprt: if connected {
+                    bits::HPRT_PRTCONNSTS | speed_bits
+                } else {
+                    0
+                },
                 grstctl: bits::GRSTCTL_AHBIDLE,
+                hcfg: 0xFFFF_FFFF,
+                pcgcctl: 0xFFFF_FFFF,
+                hcchar: [0; 2],
                 hcint: [0; 2],
+                speed_bits,
+                halt_requests: 0,
                 last_setup: [0; 8],
                 setup_words: 0,
                 rx_queue: [0; 256],
                 rx_len: 0,
-                rx_pos: 0,
-                rx_pkt_pending: false,
-                rx_pkt_ch: 0,
-                rx_pkt_bytes: 0,
+                read_pos: core::cell::Cell::new(0),
+                pkt_pending: core::cell::Cell::new(false),
+                pkt_ch: 0,
+                pkt_bytes_left: core::cell::Cell::new(0),
                 next_intr_report: None,
             }
+        }
+
+        fn with_full_speed_hama() -> Self {
+            Self::with_speed(1, true)
+        }
+
+        fn with_low_speed_hama() -> Self {
+            Self::with_speed(2, true)
+        }
+
+        fn unplugged() -> Self {
+            Self::with_speed(1, false)
+        }
+
+        fn attach_full_speed(&mut self) {
+            self.speed_bits = 1 << bits::HPRT_PRTSPD_SHIFT;
+            self.hprt = bits::HPRT_PRTCONNSTS | self.speed_bits;
+        }
+
+        fn detach(&mut self) {
+            self.hprt = 0;
+        }
+
+        fn hcfg(&self) -> u32 {
+            self.hcfg
+        }
+
+        fn pcgcctl(&self) -> u32 {
+            self.pcgcctl
+        }
+
+        fn halt_requests(&self) -> u32 {
+            self.halt_requests
+        }
+
+        fn hcchar(&self, ch: usize) -> u32 {
+            self.hcchar[ch]
         }
 
         fn queue_rx(&mut self, data: &[u8]) {
             self.rx_queue[..data.len()].copy_from_slice(data);
             self.rx_len = data.len();
-            self.rx_pos = 0;
+            self.read_pos.set(0);
         }
 
         fn set_next_gamepad_report(&mut self, report: [u8; 4]) {
@@ -142,28 +194,35 @@ mod tests {
                 reg::GRSTCTL => self.grstctl,
                 reg::HPRT => self.hprt,
                 reg::GINTSTS => {
-                    if self.rx_pkt_pending {
+                    if self.pkt_pending.get() {
                         bits::GINTSTS_RXFLVL
                     } else {
                         0
                     }
                 }
                 reg::GRXSTSP => {
-                    let ch = self.rx_pkt_ch as u32;
-                    let bcnt = self.rx_pkt_bytes as u32;
+                    self.pkt_pending.set(false);
+                    let ch = self.pkt_ch as u32;
+                    let bcnt = self.pkt_bytes_left.get() as u32;
                     ch | (bcnt << bits::GRXSTSP_BCNT_SHIFT)
                         | (bits::PKTSTS_IN_DATA << bits::GRXSTSP_PKTSTS_SHIFT)
                 }
+                x if x == reg::hc(0, reg::HCCHAR) => self.hcchar[0],
+                x if x == reg::hc(1, reg::HCCHAR) => self.hcchar[1],
                 x if x == reg::hc(0, reg::HCINT) => self.hcint[0],
                 x if x == reg::hc(1, reg::HCINT) => self.hcint[1],
                 x if x == reg::dfifo(0) || x == reg::dfifo(1) => {
+                    let pos = self.read_pos.get();
                     let mut word = [0u8; 4];
-                    let start = self.rx_pos;
                     for (i, slot) in word.iter_mut().enumerate() {
-                        if start + i < self.rx_len {
-                            *slot = self.rx_queue[start + i];
+                        if pos + i < self.rx_len {
+                            *slot = self.rx_queue[pos + i];
                         }
                     }
+                    let left = self.pkt_bytes_left.get();
+                    let step = left.min(4);
+                    self.read_pos.set(pos + step);
+                    self.pkt_bytes_left.set(left - step);
                     u32::from_le_bytes(word)
                 }
                 _ => 0,
@@ -172,16 +231,15 @@ mod tests {
 
         fn write_u32(&mut self, offset: usize, value: u32) {
             match offset {
-                reg::GRSTCTL => {
-                    // Self-clearing reset & FIFO flush bits.
-                    self.grstctl = bits::GRSTCTL_AHBIDLE;
-                }
+                reg::HCFG => self.hcfg = value,
+                reg::PCGCCTL => self.pcgcctl = value,
+                reg::GRSTCTL => self.grstctl = bits::GRSTCTL_AHBIDLE,
                 reg::HPRT => {
                     let was_reset = (self.hprt & bits::HPRT_PRTRST) != 0;
                     let now_reset = (value & bits::HPRT_PRTRST) != 0;
                     self.hprt = (self.hprt & bits::HPRT_PRTCONNSTS)
                         | (value & (bits::HPRT_PRTPWR | bits::HPRT_PRTRST))
-                        | (1 << bits::HPRT_PRTSPD_SHIFT);
+                        | self.speed_bits;
                     if was_reset && !now_reset {
                         self.hprt |= bits::HPRT_PRTENA;
                     }
@@ -189,21 +247,26 @@ mod tests {
                 x if x == reg::hc(0, reg::HCINT) => self.hcint[0] &= !value,
                 x if x == reg::hc(1, reg::HCINT) => self.hcint[1] &= !value,
                 x if x == reg::hc(0, reg::HCCHAR) => {
-                    let is_in = (value & bits::HCCHAR_EPDIR_IN) != 0;
-                    if is_in {
-                        let remain = self.rx_len.saturating_sub(self.rx_pos);
+                    if (value & bits::HCCHAR_CHDIS) != 0 {
+                        self.halt_requests += 1;
+                        self.hcchar[0] = value & !bits::HCCHAR_CHENA;
+                        self.hcint[0] |= bits::HCINT_CHHLTD;
+                        return;
+                    }
+                    self.hcchar[0] = value;
+                    if (value & bits::HCCHAR_EPDIR_IN) != 0 {
+                        let remain = self.rx_len.saturating_sub(self.read_pos.get());
                         let mps = (value & bits::HCCHAR_MPS_MASK) as usize;
                         let chunk = remain.min(mps.max(8));
-                        self.rx_pkt_pending = chunk > 0;
-                        self.rx_pkt_ch = 0;
-                        self.rx_pkt_bytes = chunk;
-                        self.hcint[0] = bits::HCINT_CHHLTD | bits::HCINT_XFERCOMPL;
+                        self.pkt_pending.set(chunk > 0);
+                        self.pkt_ch = 0;
+                        self.pkt_bytes_left.set(chunk);
                     } else {
                         self.setup_words = 0;
-                        self.rx_pkt_pending = false;
-                        self.rx_pkt_bytes = 0;
-                        self.hcint[0] = bits::HCINT_CHHLTD | bits::HCINT_XFERCOMPL;
+                        self.pkt_pending.set(false);
+                        self.pkt_bytes_left.set(0);
                     }
+                    self.hcint[0] = bits::HCINT_XFERCOMPL;
                 }
                 x if x == reg::dfifo(0) => {
                     let bytes = value.to_le_bytes();
@@ -217,15 +280,22 @@ mod tests {
                     }
                 }
                 x if x == reg::hc(1, reg::HCCHAR) => {
+                    if (value & bits::HCCHAR_CHDIS) != 0 {
+                        self.halt_requests += 1;
+                        self.hcchar[1] = value & !bits::HCCHAR_CHENA;
+                        self.hcint[1] |= bits::HCINT_CHHLTD;
+                        return;
+                    }
+                    self.hcchar[1] = value;
                     if let Some(rep) = self.next_intr_report.take() {
                         self.queue_rx(&rep);
-                        self.rx_pkt_pending = true;
-                        self.rx_pkt_ch = 1;
-                        self.rx_pkt_bytes = rep.len();
-                        self.hcint[1] = bits::HCINT_CHHLTD | bits::HCINT_XFERCOMPL;
+                        self.pkt_pending.set(true);
+                        self.pkt_ch = 1;
+                        self.pkt_bytes_left.set(rep.len());
+                        self.hcint[1] = bits::HCINT_XFERCOMPL;
                     } else {
-                        self.rx_pkt_pending = false;
-                        self.hcint[1] = bits::HCINT_CHHLTD | bits::HCINT_NAK;
+                        self.pkt_pending.set(false);
+                        self.hcint[1] = bits::HCINT_NAK;
                     }
                 }
                 _ => {}
@@ -237,85 +307,9 @@ mod tests {
         }
     }
 
-    // Because `RpiMmioBus::read_u32` takes `&self`, wrap `FakeDwc2Bus` with interior cursor
-    // advancement via `core::cell::Cell` for multi-packet FIFO reads.
-    struct StatefulFakeDwc2Bus {
-        inner: FakeDwc2Bus,
-        read_pos: core::cell::Cell<usize>,
-        pkt_pending: core::cell::Cell<bool>,
-        pkt_bytes_left: core::cell::Cell<usize>,
-    }
-
-    impl StatefulFakeDwc2Bus {
-        fn with_hama_gamepad() -> Self {
-            Self {
-                inner: FakeDwc2Bus::with_hama_gamepad(),
-                read_pos: core::cell::Cell::new(0),
-                pkt_pending: core::cell::Cell::new(false),
-                pkt_bytes_left: core::cell::Cell::new(0),
-            }
-        }
-
-        fn set_next_gamepad_report(&mut self, report: [u8; 4]) {
-            self.inner.set_next_gamepad_report(report);
-        }
-    }
-
-    impl RpiMmioBus for StatefulFakeDwc2Bus {
-        fn read_u32(&self, offset: usize) -> u32 {
-            match offset {
-                reg::GINTSTS => {
-                    if self.pkt_pending.get() {
-                        bits::GINTSTS_RXFLVL
-                    } else {
-                        0
-                    }
-                }
-                reg::GRXSTSP => {
-                    self.pkt_pending.set(false);
-                    self.inner.read_u32(offset)
-                }
-                x if x == reg::dfifo(0) || x == reg::dfifo(1) => {
-                    let pos = self.read_pos.get();
-                    let mut word = [0u8; 4];
-                    for (i, slot) in word.iter_mut().enumerate() {
-                        if pos + i < self.inner.rx_len {
-                            *slot = self.inner.rx_queue[pos + i];
-                        }
-                    }
-                    let left = self.pkt_bytes_left.get();
-                    let step = left.min(4);
-                    self.read_pos.set(pos + step);
-                    self.pkt_bytes_left.set(left - step);
-                    u32::from_le_bytes(word)
-                }
-                _ => self.inner.read_u32(offset),
-            }
-        }
-
-        fn write_u32(&mut self, offset: usize, value: u32) {
-            self.inner.rx_pos = self.read_pos.get();
-            self.inner.write_u32(offset, value);
-            if offset == reg::dfifo(0) && self.inner.setup_words == 2 {
-                self.read_pos.set(0);
-            }
-            if offset == reg::hc(0, reg::HCCHAR) || offset == reg::hc(1, reg::HCCHAR) {
-                self.pkt_pending.set(self.inner.rx_pkt_pending);
-                self.pkt_bytes_left.set(self.inner.rx_pkt_bytes);
-                if offset == reg::hc(1, reg::HCCHAR) && self.inner.rx_pkt_pending {
-                    self.read_pos.set(0);
-                }
-            }
-        }
-
-        fn aperture_bytes(&self) -> usize {
-            DWC2_MMIO_SPAN
-        }
-    }
-
     /// Shared test handle allowing deterministic injection of HID reports & hot-plug port bits
     /// without exposing `host_mut()` / `bus_mut()` encapsulation leaks on production drivers.
-    struct SharedFakeDwc2Bus<'a>(&'a core::cell::RefCell<StatefulFakeDwc2Bus>);
+    struct SharedFakeDwc2Bus<'a>(&'a core::cell::RefCell<FakeDwc2Bus>);
 
     impl RpiMmioBus for SharedFakeDwc2Bus<'_> {
         fn read_u32(&self, offset: usize) -> u32 {
@@ -333,7 +327,7 @@ mod tests {
 
     #[test]
     fn enumerates_hama_usb_gamepad_and_decodes_dpad_and_buttons_over_dwc2() {
-        let bus = core::cell::RefCell::new(StatefulFakeDwc2Bus::with_hama_gamepad());
+        let bus = core::cell::RefCell::new(FakeDwc2Bus::with_full_speed_hama());
         let host = Dwc2Host::new(SharedFakeDwc2Bus(&bus), FakeDwc2Clock::new(), 100);
         let mut driver = Dwc2GamepadDriver::new(host);
 
@@ -358,9 +352,7 @@ mod tests {
 
     #[test]
     fn reports_no_device_when_otg_port_is_empty() {
-        let mut fake = StatefulFakeDwc2Bus::with_hama_gamepad();
-        fake.inner.hprt = 0; // Nothing plugged in
-        let bus = core::cell::RefCell::new(fake);
+        let bus = core::cell::RefCell::new(FakeDwc2Bus::unplugged());
         let host = Dwc2Host::new(SharedFakeDwc2Bus(&bus), FakeDwc2Clock::new(), 10);
         let mut driver = Dwc2GamepadDriver::new(host);
 
@@ -372,13 +364,49 @@ mod tests {
         assert!(!driver.check_hotplug());
 
         // Plugging the Hama gamepad in later triggers enumeration via `check_hotplug`.
-        bus.borrow_mut().inner.hprt = bits::HPRT_PRTCONNSTS | (1 << bits::HPRT_PRTSPD_SHIFT);
+        bus.borrow_mut().attach_full_speed();
         assert!(driver.check_hotplug());
         assert!(driver.is_connected());
 
         // Unplugging clears the bound gamepad cleanly.
-        bus.borrow_mut().inner.hprt = 0;
+        bus.borrow_mut().detach();
         assert!(driver.check_hotplug());
         assert!(!driver.is_connected());
+    }
+
+    #[test]
+    fn enumerates_low_speed_hama_in_true_pio_slave_mode_without_auto_halt() {
+        let bus = core::cell::RefCell::new(FakeDwc2Bus::with_low_speed_hama());
+        let host = Dwc2Host::new(SharedFakeDwc2Bus(&bus), FakeDwc2Clock::new(), 100);
+        let mut driver = Dwc2GamepadDriver::new(host);
+
+        let snpsid = driver
+            .init_and_probe()
+            .expect("Low-Speed Hama gamepad must enumerate in PIO Slave mode without auto-CHHLTD");
+        assert_eq!(snpsid, 0x4F54_280A);
+        assert!(driver.is_connected());
+        assert_eq!(bus.borrow().hcfg(), bits::HCFG_FSLSPCLKSEL_30_60MHZ);
+        assert_eq!(bus.borrow().pcgcctl(), 0);
+        assert!(
+            bus.borrow().halt_requests() > 0,
+            "PIO Slave mode must explicitly issue CHDIS+CHENA halts"
+        );
+        assert_ne!(
+            bus.borrow().hcchar(0) & bits::HCCHAR_LSPDDEV,
+            0,
+            "Low-Speed device must set HCCHAR.LSPDDEV"
+        );
+
+        // NAK without auto-CHHLTD must cleanly halt the channel and return Ok(None).
+        assert_eq!(driver.poll_gamepad(), Ok(None));
+
+        // Interrupt-IN report without auto-CHHLTD must decode cleanly.
+        bus.borrow_mut()
+            .set_next_gamepad_report([0x00, 0x80, 0x02, 0x00]);
+        let state = driver
+            .poll_gamepad()
+            .expect("Low-Speed interrupt IN should succeed")
+            .expect("new gamepad state should be emitted");
+        assert_eq!(state, GamepadState::new(0, GamepadState::DIR_LEFT, 0x0002));
     }
 }
