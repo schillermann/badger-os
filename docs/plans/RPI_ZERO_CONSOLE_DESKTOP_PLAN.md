@@ -72,6 +72,5 @@ Alle Komponenten folgen [`PRINCIPLES.md`](../PRINCIPLES.md) (`R3`, `R8`, `R10`, 
      - Raspberry-Pi-Firmware: `bootcode.bin`, `start.elf`, `fixup.dat`
      - `target/badger-rpi-zero/kernel.img`
      - `target/badger-rpi-zero/config.txt`
-   - **Partition 2 (optional, Typ `0xBA`, z. B. 1–16 MiB)** — dedizierte `badger-store`-Partition für crash-sichere Spielstände (High Scores, Fortschritte). Sie wird beim ersten Start automatisch mit A/B-Superblocks formatiert; fehlt sie, läuft Badger Arcade sauber mit In-RAM-High-Scores weiter.
-     - Jedes Spiel erhält eine eigene isolierte `RootId` im `badger-store`-Katalog (`0x0003_0001` Badger Maze, `0x0003_0002` Bomber Badger, weitere Spiele `0x0003_xxxx` — identisch zum x86_64-Desktop-Modus).
+   - **Partition 2 (optional, Typ `0xBA`, z. B. 1–16 MiB)** — dedizierte `badger-store`-Partition für crash-sichere Spielstände (Details & `RootId`-Schema: [`docs/concepts/GAME_STORAGE_AND_HUD.md`](../concepts/GAME_STORAGE_AND_HUD.md)).
 3. Mini-HDMI an den Fernseher anschließen und Pi Zero starten.
