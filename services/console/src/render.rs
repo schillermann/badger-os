@@ -155,7 +155,7 @@ impl ConsoleCompositor {
             TEXT_PRIMARY,
         );
 
-        // Connected controller status pill on the right (pure TV gamepad copy, no desktop hints).
+        // Connected controller status label on the right (plain text, not a button badge).
         let is_de = session.language() == LanguageTag::DE;
         let pad_label = match (session.connected_gamepad_count(), is_de) {
             (0, true) => "KEIN GAMEPAD",
@@ -170,17 +170,11 @@ impl ConsoleCompositor {
             (_, false) => "GAMEPAD: 4 CONNECTED",
         };
         let label_w = font.measure_width(pad_label);
-        let pill_w = label_w + 16 * scale;
-        let pill_h = font.line_height() + 8 * scale;
-        let pill_x = header.right().saturating_sub(pill_w);
-        let pill_y = header.y() + header.height().saturating_sub(pill_h) / 2;
-        let pill_rect = Rect::new(pill_x, pill_y, pill_w, pill_h);
-        RoundedBox::new(pill_rect, 6 * scale, PILL_BG).draw(&mut fb_ref);
-        RoundedOutline::new(pill_rect, 6 * scale, CARD_BORDER).draw(&mut fb_ref);
+        let label_x = header.right().saturating_sub(label_w);
         font.paint_text(
             &mut fb_ref,
-            pill_x + 8 * scale,
-            pill_y + 4 * scale,
+            label_x,
+            text_y,
             pad_label,
             if session.connected_gamepad_count() > 0 {
                 Color::rgb(0x64, 0xE6, 0x9C)
@@ -189,11 +183,12 @@ impl ConsoleCompositor {
             },
         );
 
-        // Centered top-edge Menu shortcut badge (`SELECT: MENU`).
-        let (help_w, help_h) = help_badge_size(&font, scale);
+        // Centered top-edge Menu shortcut hint (`[SELECT] MENU`).
+        let menu_hint = ButtonHint::menu(scale);
+        let (help_w, help_h) = menu_hint.size();
         let help_x = header.x() + header.width().saturating_sub(help_w) / 2;
         let help_y = header.y() + header.height().saturating_sub(help_h) / 2;
-        paint_help_badge(&mut fb_ref, help_x, help_y, &font, scale);
+        menu_hint.paint(&mut fb_ref, help_x, help_y);
 
         // Thin horizontal divider beneath the header.
         fb_ref.fill_rect(
@@ -238,18 +233,15 @@ impl ConsoleCompositor {
         let outer = placement.outer();
         let mut fb_ref = fb;
 
-        // Clear tile cell first so partial updates keep clean rounded corners on black OLED bg.
-        fb_ref.fill_rect(outer, BG_BLACK);
-
         if placement.is_selected() {
-            // Glowing blue outer accent + crisp white inner highlight frame.
-            RoundedBox::new(outer, 10, ACCENT_BLUE_SOFT).draw(&mut fb_ref);
-            RoundedOutline::new(outer, 10, ACCENT_BLUE_GLOW).draw(&mut fb_ref);
-            RoundedOutline::new(outer.inset(1), 9, ACCENT_BLUE_GLOW).draw(&mut fb_ref);
-            RoundedOutline::new(outer.inset(2), 8, TILE_BORDER_ACTIVE).draw(&mut fb_ref);
+            // Sharp-cornered glowing blue outer accent + crisp white inner highlight frame.
+            fb_ref.fill_rect(outer, ACCENT_BLUE_SOFT);
+            RoundedOutline::new(outer, 0, ACCENT_BLUE_GLOW).draw(&mut fb_ref);
+            RoundedOutline::new(outer.inset(1), 0, ACCENT_BLUE_GLOW).draw(&mut fb_ref);
+            RoundedOutline::new(outer.inset(2), 0, TILE_BORDER_ACTIVE).draw(&mut fb_ref);
         } else {
-            RoundedBox::new(outer, 8, CARD_BG).draw(&mut fb_ref);
-            RoundedOutline::new(outer, 8, TILE_BORDER_IDLE).draw(&mut fb_ref);
+            fb_ref.fill_rect(outer, CARD_BG);
+            RoundedOutline::new(outer, 0, TILE_BORDER_IDLE).draw(&mut fb_ref);
         }
 
         let inner = placement.cover();
@@ -343,27 +335,24 @@ impl ConsoleCompositor {
             sub_font.paint_text(&mut fb_ref, tag_x, sub_y, meta.tagline(), TEXT_SECONDARY);
         }
 
-        // Right-aligned gamepad launch badge.
-        let cta = if session.language() == LanguageTag::DE {
-            "START: SPIELEN"
+        // Right-aligned gamepad launch hint (`[START] PLAY` / `[START] SPIELEN`).
+        let cta_label = if session.language() == LanguageTag::DE {
+            "SPIELEN"
         } else {
-            "START: PLAY"
+            "PLAY"
         };
-        let cta_w = sub_font.measure_width(cta) + 20 * scale;
-        let cta_h = sub_font.line_height() + 10 * scale;
-        let cta_rect = Rect::new(
+        let cta_hint = ButtonHint::new(
+            "START",
+            cta_label,
+            ACCENT_BLUE_GLOW,
+            ACCENT_BLUE_GLOW,
+            scale,
+        );
+        let (cta_w, _) = cta_hint.size();
+        cta_hint.paint(
+            &mut fb_ref,
             band.right().saturating_sub(cta_w),
             band.y() + 2 * scale,
-            cta_w,
-            cta_h,
-        );
-        RoundedBox::new(cta_rect, 8 * scale, ACCENT_BLUE_GLOW).draw(&mut fb_ref);
-        sub_font.paint_text(
-            &mut fb_ref,
-            cta_rect.x() + 10 * scale,
-            cta_rect.y() + 5 * scale,
-            cta,
-            TEXT_PRIMARY,
         );
     }
 
@@ -447,14 +436,14 @@ impl ConsoleCompositor {
             GameHudPainter::new(hl).paint(&mut fb_ref, &hud);
         }
 
-        // Compact top-edge Menu shortcut badge (`SELECT: MENU`) placed in the top-right black margin.
+        // Compact top-edge Menu shortcut hint (`[SELECT] MENU`) placed in the top-right black margin.
         let scale = layout.text_scale();
-        let font = ScaledFont::new(SystemFont::new(), scale);
-        let (pill_w, _) = help_badge_size(&font, scale);
+        let menu_hint = ButtonHint::menu(scale);
+        let (hint_w, _) = menu_hint.size();
         let pad = 8 * scale;
-        if screen.width() >= pill_w + pad * 2 {
-            let pill_x = screen.right().saturating_sub(pill_w + pad);
-            paint_help_badge(&mut fb_ref, pill_x, pad, &font, scale);
+        if screen.width() >= hint_w + pad * 2 {
+            let hint_x = screen.right().saturating_sub(hint_w + pad);
+            menu_hint.paint(&mut fb_ref, hint_x, pad);
         }
     }
 
@@ -915,8 +904,6 @@ impl AboutDiagnostics {
     }
 }
 
-const HELP_BADGE_LABEL: &str = "SELECT: MENU";
-
 /// Fixed-capacity zero-heap ASCII formatter for `#![no_std]` status bar strings.
 struct StackStr<const N: usize> {
     bytes: [u8; N],
@@ -949,32 +936,74 @@ impl<const N: usize> Write for StackStr<N> {
     }
 }
 
-fn help_badge_size(font: &ScaledFont<SystemFont>, scale: u32) -> (u32, u32) {
-    (
-        font.measure_width(HELP_BADGE_LABEL) + 14 * scale,
-        font.line_height() + 8 * scale,
-    )
+/// Immutable gamepad button badge + borderless action label (`[BUTTON] LABEL`) so only the
+/// button keycap is drawn as a pill and its description remains plain text.
+#[derive(Clone, Copy)]
+struct ButtonHint {
+    button: &'static str,
+    label: &'static str,
+    badge_fill: Color,
+    badge_border: Color,
+    scale: u32,
 }
 
-fn paint_help_badge<F: Framebuffer + ?Sized>(
-    fb: &mut F,
-    x: u32,
-    y: u32,
-    font: &ScaledFont<SystemFont>,
-    scale: u32,
-) {
-    let (w, h) = help_badge_size(font, scale);
-    let rect = Rect::new(x, y, w, h);
-    let mut fb_ref = fb;
-    RoundedBox::new(rect, 6 * scale, ACCENT_BLUE_SOFT).draw(&mut fb_ref);
-    RoundedOutline::new(rect, 6 * scale, ACCENT_BLUE_GLOW).draw(&mut fb_ref);
-    font.paint_text(
-        &mut fb_ref,
-        x + 7 * scale,
-        y + 4 * scale,
-        HELP_BADGE_LABEL,
-        TEXT_PRIMARY,
-    );
+impl ButtonHint {
+    const fn new(
+        button: &'static str,
+        label: &'static str,
+        badge_fill: Color,
+        badge_border: Color,
+        scale: u32,
+    ) -> Self {
+        Self {
+            button,
+            label,
+            badge_fill,
+            badge_border,
+            scale,
+        }
+    }
+
+    const fn menu(scale: u32) -> Self {
+        Self::new("SELECT", "MENU", ACCENT_BLUE_SOFT, ACCENT_BLUE_GLOW, scale)
+    }
+
+    fn font(&self) -> ScaledFont<SystemFont> {
+        ScaledFont::new(SystemFont::new(), self.scale)
+    }
+
+    fn badge_width(&self) -> u32 {
+        self.font().measure_width(self.button) + 12 * self.scale
+    }
+
+    fn gap(&self) -> u32 {
+        6 * self.scale
+    }
+
+    fn size(&self) -> (u32, u32) {
+        let font = self.font();
+        (
+            self.badge_width() + self.gap() + font.measure_width(self.label),
+            font.line_height() + 8 * self.scale,
+        )
+    }
+
+    fn paint<F: Framebuffer + ?Sized>(&self, fb: &mut F, x: u32, y: u32) {
+        let font = self.font();
+        let pad_x = 6 * self.scale;
+        let pad_y = 4 * self.scale;
+        let badge_w = self.badge_width();
+        let badge_h = font.line_height() + pad_y * 2;
+        let badge_rect = Rect::new(x, y, badge_w, badge_h);
+        let mut fb_ref = fb;
+
+        RoundedBox::new(badge_rect, 6 * self.scale, self.badge_fill).draw(&mut fb_ref);
+        RoundedOutline::new(badge_rect, 6 * self.scale, self.badge_border).draw(&mut fb_ref);
+        font.paint_text(&mut fb_ref, x + pad_x, y + pad_y, self.button, TEXT_PRIMARY);
+
+        let label_x = x + badge_w + self.gap();
+        font.paint_text(&mut fb_ref, label_x, y + pad_y, self.label, TEXT_PRIMARY);
+    }
 }
 
 /// Fast, zero-heap, zero-per-pixel-division integer DDA nearest-neighbor blit from any
@@ -1120,5 +1149,62 @@ impl SoundButtonLabel {
 
     fn as_str(&self) -> &str {
         core::str::from_utf8(&self.buf[..self.len]).unwrap_or("SOUND")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate alloc;
+
+    use alloc::vec;
+    use badger_compositor::{Framebuffer, SliceFramebuffer};
+
+    use super::*;
+
+    #[test]
+    fn button_hint_frames_only_button_and_keeps_description_borderless() {
+        let hint = ButtonHint::menu(1);
+        let (w, h) = hint.size();
+        let mut pixels = vec![BG_BLACK.raw(); ((w + 4) * (h + 4)) as usize];
+        let mut fb = SliceFramebuffer::new(&mut pixels, w + 4, h + 4).expect("valid fb");
+
+        hint.paint(&mut fb, 2, 2);
+
+        let badge_w = hint.badge_width();
+        let label_start_x = 2 + badge_w + hint.gap();
+
+        // Inside the button badge, we expect the blue fill/outline colors.
+        let mut saw_badge_fill = false;
+        let mut saw_badge_border = false;
+        for y in 2..(2 + h) {
+            for x in 2..(2 + badge_w) {
+                let c = fb.get_pixel(x, y);
+                if c == ACCENT_BLUE_SOFT {
+                    saw_badge_fill = true;
+                }
+                if c == ACCENT_BLUE_GLOW {
+                    saw_badge_border = true;
+                }
+            }
+        }
+        assert!(saw_badge_fill, "button keycap must have badge fill");
+        assert!(saw_badge_border, "button keycap must have badge outline");
+
+        // In the description region (`MENU`), every pixel must be either plain black background
+        // or primary text — never a badge fill or border.
+        let mut saw_label_ink = false;
+        for y in 2..(2 + h) {
+            for x in label_start_x..(2 + w) {
+                let c = fb.get_pixel(x, y);
+                assert!(
+                    c == BG_BLACK || c == TEXT_PRIMARY,
+                    "description pixel ({x}, {y}) must stay borderless, got {c:?}"
+                );
+                if c == TEXT_PRIMARY {
+                    saw_label_ink = true;
+                }
+            }
+        }
+        assert!(saw_label_ink, "description text must be painted");
     }
 }
