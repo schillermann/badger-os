@@ -109,7 +109,7 @@ impl BomberBadgerStrings {
             wins_suffix: "WINS!",
         },
         modal: ModalCopy {
-            design_label: "LEVEL DESIGN",
+            design_label: "STAGE",
             max_wins_label: "MAX WINS",
             setup_hint: "UP/DN  L/R: CHANGE  ENTER: START",
             champion_suffix: "IS CHAMPION!",
@@ -158,7 +158,7 @@ impl BomberBadgerStrings {
             wins_suffix: "GEWINNT!",
         },
         modal: ModalCopy {
-            design_label: "LEVEL-DESIGN",
+            design_label: "STAGE",
             max_wins_label: "MAX. SIEGE",
             setup_hint: "HOCH/RUNTER  L/R  ENTER: START",
             champion_suffix: "IST SIEGER!",

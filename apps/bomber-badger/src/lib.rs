@@ -355,14 +355,25 @@ mod tests {
         assert_eq!(game.target_wins(), DEFAULT_TARGET_WINS);
         assert_eq!(game.setup_focus(), 0);
 
-        // Setup HUD must publish the MatchSetup modal and 4-player right-side standings.
+        // Setup HUD must publish the MatchSetup modal and 4-player right-side standings
+        // with STAGE + MAX. SIEGE metrics above the player list (no top HUD bar).
         let hud = game
             .game_hud(BOMBER_BADGER_SURFACE_ID)
             .expect("setup game hud");
-        assert!(matches!(hud.overlay(), Some(HudOverlay::MatchSetup(_))));
+        assert!(hud.metric(0).is_none());
+        assert!(hud.lives().is_none());
+        let Some(HudOverlay::MatchSetup(setup)) = hud.overlay() else {
+            panic!("expected MatchSetup overlay");
+        };
+        assert_eq!(setup.options()[0].label(), "STAGE");
         let standings = hud.standings().expect("right-side player standings");
         assert_eq!(standings.target_wins(), DEFAULT_TARGET_WINS);
         assert_eq!(standings.rows().iter().flatten().count(), MAX_PLAYERS);
+        assert_eq!(standings.metric(0).expect("stage metric").label(), "STAGE");
+        assert_eq!(
+            standings.metric(1).expect("max wins metric").label(),
+            "MAX. SIEGE"
+        );
 
         // Row 0: select BombZone (NormalZone -> WesternZone -> BombZone).
         assert!(game.handle_input(AppInput::ArrowRight));

@@ -350,8 +350,9 @@ impl ConsoleCompositor {
         };
         let screen = layout.screen();
         let hud = surface.game_hud(meta.game_surface_id());
-        let hud_layout =
-            hud.map(|_| GameHudLayout::compute(screen, meta.game_width(), meta.game_height()));
+        let hud_layout = hud.map(|h| {
+            GameHudLayout::compute_for_hud(screen, meta.game_width(), meta.game_height(), &h)
+        });
         let viewport = hud_layout
             .map(GameHudLayout::frame_rect)
             .unwrap_or_else(|| layout.game_viewport(meta.game_width(), meta.game_height()));

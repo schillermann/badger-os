@@ -75,23 +75,7 @@ impl<'a> BomberHud<'a> {
     pub(crate) fn snapshot(self) -> GameHud {
         let strings = BomberBadgerStrings::for_language(self.session.language());
 
-        let design_metric = HudMetric::new(
-            HudText::from_str_lossy(strings.modal.design_label),
-            HudText::from_str_lossy(strings.design_name(self.session.arena_design())),
-            HUD_LABEL,
-            HUD_VALUE,
-        );
-        let goal_metric = HudMetric::new(
-            HudText::from_str_lossy(strings.modal.max_wins_label),
-            HudText::from_args(format_args!("{}", self.session.target_wins())),
-            ACCENT_GOLD,
-            ACCENT_GOLD,
-        );
-
-        let hud = GameHud::empty()
-            .with_metric(design_metric)
-            .with_metric(goal_metric)
-            .with_player_standings(self.player_standings(strings));
+        let hud = GameHud::empty().with_player_standings(self.player_standings(strings));
 
         match self.phase_overlay(strings) {
             Some(overlay) => hud.with_overlay(overlay),
@@ -123,7 +107,22 @@ impl<'a> BomberHud<'a> {
             ));
         }
 
+        let design_metric = HudMetric::new(
+            HudText::from_str_lossy(strings.modal.design_label),
+            HudText::from_str_lossy(strings.design_name(self.session.arena_design())),
+            HUD_LABEL,
+            HUD_VALUE,
+        );
+        let goal_metric = HudMetric::new(
+            HudText::from_str_lossy(strings.modal.max_wins_label),
+            HudText::from_args(format_args!("{}", self.session.target_wins())),
+            ACCENT_GOLD,
+            ACCENT_GOLD,
+        );
+
         HudPlayerStandings::new(standings.target_wins(), rows, ACCENT_GOLD)
+            .with_metric(design_metric)
+            .with_metric(goal_metric)
     }
 
     fn phase_overlay(self, strings: BomberBadgerStrings) -> Option<HudOverlay> {

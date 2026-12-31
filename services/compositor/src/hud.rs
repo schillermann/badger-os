@@ -8,7 +8,7 @@
 use core::fmt::{self, Write};
 
 use crate::font::{Font, RoundedBox, RoundedOutline, SystemFont};
-use crate::surface::{Color, Drawable, Framebuffer, Rect};
+use crate::surface::{ClippedFramebuffer, Color, Drawable, Framebuffer, Rect};
 
 /// Maximum UTF-8 byte length of one declarative HUD label or value string.
 pub const MAX_HUD_TEXT: usize = 32;
@@ -22,6 +22,7 @@ pub const MAX_HUD_LEADERBOARD_ROWS: usize = 10;
 pub const MAX_HUD_SIDEBAR_ROWS: usize = 10;
 /// Maximum number of players shown in [`HudPlayerStandings`].
 pub const MAX_HUD_PLAYERS: usize = 4;
+const MAX_HUD_STANDINGS_METRICS: usize = 2;
 
 /// Default dark arcade HUD strip background.
 pub const HUD_BG: Color = Color::rgb(6, 8, 18);
@@ -761,12 +762,14 @@ impl HudPlayerRow {
     }
 }
 
-/// Right-side live player standings panel showing each player's figure and win stars.
+/// Right-side live player standings panel showing optional summary metrics above each player's
+/// figure and win stars.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HudPlayerStandings {
     target_wins: u8,
     rows: [Option<HudPlayerRow>; MAX_HUD_PLAYERS],
     accent: Color,
+    metrics: [Option<HudMetric>; MAX_HUD_STANDINGS_METRICS],
 }
 
 impl HudPlayerStandings {
@@ -781,7 +784,22 @@ impl HudPlayerStandings {
             target_wins,
             rows,
             accent,
+            metrics: [None; MAX_HUD_STANDINGS_METRICS],
         }
+    }
+
+    /// Returns a copy appending `metric` into the first free summary slot above the player list.
+    #[must_use]
+    pub const fn with_metric(mut self, metric: HudMetric) -> Self {
+        let mut i = 0;
+        while i < MAX_HUD_STANDINGS_METRICS {
+            if self.metrics[i].is_none() {
+                self.metrics[i] = Some(metric);
+                break;
+            }
+            i += 1;
+        }
+        self
     }
 
     /// Wins required to win the match.
@@ -794,6 +812,12 @@ impl HudPlayerStandings {
     #[must_use]
     pub const fn rows(&self) -> &[Option<HudPlayerRow>; MAX_HUD_PLAYERS] {
         &self.rows
+    }
+
+    /// Borrowed summary metric at `index` displayed above the player list.
+    #[must_use]
+    pub fn metric(&self, index: usize) -> Option<&HudMetric> {
+        self.metrics.get(index).and_then(Option::as_ref)
     }
 }
 
@@ -913,6 +937,20 @@ impl GameHud {
         }
     }
 
+    const fn has_top_bar(&self) -> bool {
+        if self.lives.is_some() {
+            return true;
+        }
+        let mut i = 0;
+        while i < MAX_HUD_METRICS {
+            if self.metrics[i].is_some() {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
     /// Borrowed optional live right-side player standings panel.
     #[must_use]
     pub const fn standings(&self) -> Option<&HudPlayerStandings> {
@@ -935,9 +973,20 @@ pub struct GameHudLayout {
 }
 
 impl GameHudLayout {
-    /// Computes the flush HUD + playfield layout inside `bounds` for a `play_w × play_h` surface.
+    /// Computes the layout for `hud`, omitting the top HUD strip when `hud` carries no top-bar
+    /// metrics or lives so the playfield can use the full viewport height.
     #[must_use]
-    pub fn compute(bounds: Rect, play_w: u32, play_h: u32) -> Self {
+    pub fn compute_for_hud(bounds: Rect, play_w: u32, play_h: u32, hud: &GameHud) -> Self {
+        Self::compute_with_bar(bounds, play_w, play_h, hud.has_top_bar())
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    fn compute(bounds: Rect, play_w: u32, play_h: u32) -> Self {
+        Self::compute_with_bar(bounds, play_w, play_h, true)
+    }
+
+    fn compute_with_bar(bounds: Rect, play_w: u32, play_h: u32, has_top_bar: bool) -> Self {
         if bounds.is_empty() || play_w == 0 || play_h == 0 {
             let empty = Rect::new(bounds.x(), bounds.y(), 0, 0);
             return Self {
@@ -948,27 +997,34 @@ impl GameHudLayout {
             };
         }
 
-        let total_ref_h = play_h.saturating_add(BASE_HUD_BAR_HEIGHT);
+        let base_bar_h = if has_top_bar { BASE_HUD_BAR_HEIGHT } else { 0 };
+        let total_ref_h = play_h.saturating_add(base_bar_h);
         let k = (bounds.width() / play_w).min(bounds.height() / total_ref_h);
 
         // Prefer exact integer scaling (`1:1` at 360p, `2:1` at 720p, `3:1` at 1080p) whenever an
         // integer multiple fills at least 90% of the limiting screen dimension.
         if k >= 1 {
             let int_w = play_w.saturating_mul(k);
-            let int_hud_h = BASE_HUD_BAR_HEIGHT.saturating_mul(k);
+            let int_hud_h = base_bar_h.saturating_mul(k);
             let int_play_h = play_h.saturating_mul(k);
             let int_total_h = int_hud_h.saturating_add(int_play_h);
             let fills_w = int_w.saturating_mul(10) >= bounds.width().saturating_mul(9);
             let fills_h = int_total_h.saturating_mul(10) >= bounds.height().saturating_mul(9);
             if fills_w || fills_h {
-                return Self::centered(
-                    bounds,
-                    int_w,
-                    int_hud_h,
-                    int_play_h,
-                    clamp_text_scale(k, int_w, int_hud_h),
-                );
+                let text_scale = if has_top_bar {
+                    clamp_text_scale(k, int_w, int_hud_h)
+                } else {
+                    k.min((int_w / BASE_HUD_WIDTH).max(1)).max(1)
+                };
+                return Self::centered(bounds, int_w, int_hud_h, int_play_h, text_scale);
             }
+        }
+
+        if !has_top_bar {
+            let (play_dst_w, play_dst_h) =
+                fit_aspect_size(bounds.width(), bounds.height(), play_w, play_h);
+            let text_scale = (play_dst_w / BASE_HUD_WIDTH).max(1);
+            return Self::centered(bounds, play_dst_w, 0, play_dst_h, text_scale);
         }
 
         // Single-pass fractional fit: choose crisp integer HUD scale, then fit the playfield into
@@ -1466,6 +1522,39 @@ impl GameHudPainter {
         }
     }
 
+    fn paint_standings_metrics<F: Framebuffer>(
+        fb: &mut F,
+        font: &SystemFont,
+        panel: Rect,
+        pad_x: u32,
+        s: u32,
+        metrics: &[Option<HudMetric>; MAX_HUD_STANDINGS_METRICS],
+    ) {
+        let metric_h = 22 * s;
+        let mut clipped = ClippedFramebuffer::new(fb, panel);
+        let mut y = panel.y();
+        for metric in metrics.iter().flatten() {
+            let col = HudColumn {
+                x: panel.x().saturating_add(pad_x),
+                right: panel.right().saturating_sub(pad_x),
+                label_y: y,
+                value_y: y.saturating_add(10 * s),
+                scale: s,
+            };
+            metric.paint(&mut clipped, font, col);
+            y = y.saturating_add(metric_h);
+        }
+        clipped.fill_rect(
+            Rect::new(
+                panel.x().saturating_add(pad_x),
+                y.saturating_add(2 * s),
+                panel.width().saturating_sub(pad_x * 2),
+                s,
+            ),
+            OVERLAY_DIVIDER,
+        );
+    }
+
     fn paint_player_standings<F: Framebuffer>(
         &self,
         fb: &mut F,
@@ -1473,14 +1562,28 @@ impl GameHudPainter {
         standings: &HudPlayerStandings,
     ) {
         let row_count = standings.rows.iter().flatten().count() as u32;
-        if row_count == 0 || bounds.width() < 110 || bounds.height() < 64 {
+        if row_count == 0 || bounds.width() < 92 || bounds.height() < 64 {
             return;
         }
 
         let s = self.layout.text_scale().min(bounds.width() / 116).max(1);
         let row_h = 26 * s;
+        let metric_count = standings.metrics.iter().flatten().count() as u32;
+        let raw_header_h = if metric_count > 0 {
+            metric_count.saturating_mul(22 * s).saturating_add(7 * s)
+        } else {
+            0
+        };
+        let header_h = if raw_header_h > 0 && bounds.height() >= raw_header_h.saturating_add(row_h)
+        {
+            raw_header_h
+        } else {
+            0
+        };
         let panel_w = bounds.width().min(156 * s);
-        let panel_h = row_count.saturating_mul(row_h).min(bounds.height());
+        let panel_h = header_h
+            .saturating_add(row_count.saturating_mul(row_h))
+            .min(bounds.height());
         let panel_x = bounds
             .x()
             .saturating_add(bounds.width().saturating_sub(panel_w) / 2);
@@ -1492,7 +1595,10 @@ impl GameHudPainter {
         let font = SystemFont::scaled(s);
         let pad_x = 6 * s;
         let text_h = 7 * s;
-        let mut y = panel.y();
+        if header_h > 0 {
+            Self::paint_standings_metrics(fb, &font, panel, pad_x, s, &standings.metrics);
+        }
+        let mut y = panel.y().saturating_add(header_h);
 
         for entry in standings.rows.iter().flatten() {
             if y.saturating_add(row_h) > panel.bottom() {
@@ -2192,7 +2298,7 @@ mod tests {
             HudText::from_str_lossy("MATCH SETUP"),
             [
                 HudSetupOption::new(
-                    HudText::from_str_lossy("LEVEL DESIGN"),
+                    HudText::from_str_lossy("STAGE"),
                     HudText::from_str_lossy("CLASSIC"),
                 ),
                 HudSetupOption::new(
@@ -2342,6 +2448,64 @@ mod tests {
         assert_eq!(fb.get_pixel(31, 56), accent);
         assert_eq!(fb.get_pixel(40, 53), SLOT_BORDER_IDLE);
         assert_eq!(fb.get_pixel(40, 56), bg);
+    }
+
+    #[test]
+    fn barless_hud_layout_omits_top_bar_and_paints_standings_metrics_above_players() {
+        let accent = Color::rgb(255, 218, 10);
+        let rows = [
+            Some(HudPlayerRow::new(
+                HudText::from_str_lossy("P1 KEY"),
+                1,
+                HudFigureColors::new(
+                    Color::rgb(0xF0, 0xF2, 0xFA),
+                    Color::rgb(0x36, 0x3C, 0x4A),
+                    Color::rgb(0x46, 0x4C, 0x5E),
+                    accent,
+                ),
+                true,
+                true,
+            )),
+            None,
+            None,
+            None,
+        ];
+        let standings = HudPlayerStandings::new(3, rows, accent)
+            .with_metric(HudMetric::new(
+                HudText::from_str_lossy("STAGE"),
+                HudText::from_str_lossy("1: NORMAL ZONE"),
+                HUD_LABEL,
+                HUD_VALUE,
+            ))
+            .with_metric(HudMetric::new(
+                HudText::from_str_lossy("MAX WINS"),
+                HudText::from_str_lossy("3"),
+                accent,
+                accent,
+            ));
+        let hud = GameHud::empty().with_player_standings(standings);
+        assert!(!hud.has_top_bar());
+
+        let l1080 = GameHudLayout::compute_for_hud(Rect::new(0, 0, 1920, 1080), 300, 260, &hud);
+        assert_eq!(l1080.hud_rect().height(), 0);
+        assert_eq!(l1080.play_rect(), Rect::new(360, 20, 1200, 1040));
+
+        let l360 = GameHudLayout::compute_for_hud(Rect::new(0, 0, 640, 360), 300, 260, &hud);
+        assert_eq!(l360.hud_rect().height(), 0);
+        assert_eq!(l360.play_rect().height(), 360);
+
+        let painter = GameHudPainter::new(l360);
+        let mut fb = FakeFramebuffer::<{ 96 * 200 }>::new(96, 200).unwrap();
+        let bg = fb.get_pixel(0, 0);
+        painter.paint_sidebar(&mut fb, Rect::new(0, 0, 96, 200), &hud);
+
+        // At scale 1 inside 96x200: header_h = 51, row_h = 26, panel_h = 77, panel_y = 61.
+        // Divider lies at panel_y + 44 + 2 = 107; metrics paint above it and player row below it.
+        assert_eq!(fb.get_pixel(6, 107), OVERLAY_DIVIDER);
+        let metrics_painted = (61..105).any(|y| (6..90).any(|x| fb.get_pixel(x, y) != bg));
+        let player_painted = (112..138).any(|y| (6..90).any(|x| fb.get_pixel(x, y) != bg));
+        assert!(metrics_painted);
+        assert!(player_painted);
     }
 
     #[test]

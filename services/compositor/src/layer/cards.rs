@@ -1433,8 +1433,12 @@ fn blit_media_chunk<F: Framebuffer>(
 impl Drawable for MediaSurfaceBlit<'_> {
     fn draw<F: Framebuffer>(&self, fb: &mut F) {
         if let Some(hud) = self.source.game_hud(self.surface_id) {
-            let layout =
-                GameHudLayout::compute(self.rect, u32::from(self.src_w), u32::from(self.src_h));
+            let layout = GameHudLayout::compute_for_hud(
+                self.rect,
+                u32::from(self.src_w),
+                u32::from(self.src_h),
+                &hud,
+            );
             fb.fill_rect(self.rect, HUD_BG);
             self.blit_pixels(fb, layout.play_rect());
             GameHudPainter::new(layout).paint(fb, &hud);
