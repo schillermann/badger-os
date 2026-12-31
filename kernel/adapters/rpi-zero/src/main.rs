@@ -1282,7 +1282,8 @@ pub extern "C" fn kmain() -> ! {
     // Mount dedicated MBR type-0xBA `badger-store` partition for console settings & per-game save data.
     let mut game_store = open_or_format_sd_store(&profile, &mut uart);
     if let Some(ref mut store) = game_store {
-        match ConsoleGameStore::new(store).load_console_settings() {
+        let mut console_store = ConsoleGameStore::new(store);
+        match console_store.load_console_settings() {
             Ok(settings) => {
                 session.restore_audio_volume(settings.audio_volume());
                 let _ = writeln!(
@@ -1295,7 +1296,7 @@ pub extern "C" fn kmain() -> ! {
                 let _ = writeln!(uart, "[badger-rpi-zero] console settings load note: {err}");
             }
         }
-        match ConsoleGameStore::new(store).load_badger_maze_scores() {
+        match console_store.load_badger_maze_scores() {
             Ok(table) => {
                 if table.count() > 0 {
                     session.set_badger_maze_high_scores(table);

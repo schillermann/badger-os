@@ -418,7 +418,7 @@ impl Default for ConsoleStatusBar {
 struct ConsoleVolume {
     current: AudioVolume,
     saved: AudioVolume,
-    pending_save: bool,
+    pending: Option<AudioVolume>,
 }
 
 impl ConsoleVolume {
@@ -426,7 +426,7 @@ impl ConsoleVolume {
         Self {
             current: initial,
             saved: initial,
-            pending_save: false,
+            pending: None,
         }
     }
 
@@ -436,15 +436,18 @@ impl ConsoleVolume {
 
     fn restore(&mut self, volume: AudioVolume) -> bool {
         self.saved = volume;
-        self.pending_save = false;
+        self.pending = None;
         let changed = self.current != volume;
         self.current = volume;
         changed
     }
 
-    fn adjust(&mut self, delta: i16) -> bool {
-        let next =
-            AudioVolume::clamped((i16::from(self.current.percent()) + delta).clamp(0, 100) as u8);
+    fn adjust(&mut self, delta: i8) -> bool {
+        let next = if delta >= 0 {
+            self.current.step_up(delta.unsigned_abs())
+        } else {
+            self.current.step_down(delta.unsigned_abs())
+        };
         if self.current == next {
             return false;
         }
@@ -455,17 +458,12 @@ impl ConsoleVolume {
     fn confirm(&mut self) {
         if self.current != self.saved {
             self.saved = self.current;
-            self.pending_save = true;
+            self.pending = Some(self.current);
         }
     }
 
     fn take_pending_save(&mut self) -> Option<AudioVolume> {
-        if self.pending_save {
-            self.pending_save = false;
-            Some(self.saved)
-        } else {
-            None
-        }
+        self.pending.take()
     }
 }
 
@@ -923,7 +921,7 @@ impl ConsoleSession {
         }
     }
 
-    fn adjust_audio_volume(&mut self, delta: i16) -> bool {
+    fn adjust_audio_volume(&mut self, delta: i8) -> bool {
         if !self.audio_volume.adjust(delta) {
             return false;
         }
@@ -937,13 +935,10 @@ impl ConsoleSession {
         let actions = self.menu_actions();
         let action = actions[selected.min(actions.len().saturating_sub(1))];
         match action {
-            MenuAction::Cancel => {
-                self.modal = ConsoleModal::None;
-                self.dirty = RenderDirty::Full;
-                true
-            }
-            MenuAction::Sound => {
-                self.audio_volume.confirm();
+            MenuAction::Cancel | MenuAction::Sound => {
+                if action == MenuAction::Sound {
+                    self.audio_volume.confirm();
+                }
                 self.modal = ConsoleModal::None;
                 self.dirty = RenderDirty::Full;
                 true

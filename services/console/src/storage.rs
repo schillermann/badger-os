@@ -62,7 +62,9 @@ impl ConsoleSettings {
         if bytes.len() != SETTINGS_WIRE_BYTES || bytes[..8] != SETTINGS_MAGIC {
             return None;
         }
-        if u16::from_le_bytes([bytes[8], bytes[9]]) != SETTINGS_VERSION || bytes[10] > 100 {
+        if u16::from_le_bytes([bytes[8], bytes[9]]) != SETTINGS_VERSION
+            || bytes[10] > AudioVolume::FULL.percent()
+        {
             return None;
         }
         Some(Self::new(AudioVolume::clamped(bytes[10])))
@@ -159,10 +161,10 @@ impl<'a> ConsoleGameStore<'a> {
     /// unrecognized).
     pub fn load_console_settings(&mut self) -> Result<ConsoleSettings, StoreFault> {
         let mut buf = [0u8; SETTINGS_WIRE_BYTES];
-        match self.load_root_data(CONSOLE_SETTINGS_ROOT, &mut buf)? {
-            Some(len) => Ok(ConsoleSettings::decode(&buf[..len]).unwrap_or_default()),
-            None => Ok(ConsoleSettings::default()),
-        }
+        Ok(self
+            .load_root_data(CONSOLE_SETTINGS_ROOT, &mut buf)?
+            .and_then(|len| ConsoleSettings::decode(&buf[..len]))
+            .unwrap_or_default())
     }
 
     /// Atomically commits console-wide [`ConsoleSettings`] into `badger-store`.
@@ -177,12 +179,10 @@ impl<'a> ConsoleGameStore<'a> {
     /// Loads Badger Maze's Top-5 Hall of Fame from `badger-store` (returns empty table if absent).
     pub fn load_badger_maze_scores(&mut self) -> Result<HighScoreTable, StoreFault> {
         let mut buf = [0u8; HIGH_SCORE_WIRE_BYTES];
-        match self.load_game_data(GameId::BadgerMaze, &mut buf)? {
-            Some(len) => {
-                Ok(HighScoreTable::decode(&buf[..len]).unwrap_or_else(HighScoreTable::empty))
-            }
-            None => Ok(HighScoreTable::empty()),
-        }
+        Ok(self
+            .load_game_data(GameId::BadgerMaze, &mut buf)?
+            .and_then(|len| HighScoreTable::decode(&buf[..len]))
+            .unwrap_or_default())
     }
 
     /// Atomically commits Badger Maze's Top-5 Hall of Fame into `badger-store`.
