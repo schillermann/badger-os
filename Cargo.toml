@@ -9,7 +9,9 @@ members = [
     "apps/badger-kart",
     "apps/badger-maze",
     "apps/badger-smash",
+    "apps/badger-sunset",
     "apps/bomber-badger",
+    "apps/burnt-badger",
     "apps/super-badger",
     "apps/calc",
     "fixtures/demo-calc",
@@ -66,7 +68,9 @@ default-members = [
     "apps/badger-kart",
     "apps/badger-maze",
     "apps/badger-smash",
+    "apps/badger-sunset",
     "apps/bomber-badger",
+    "apps/burnt-badger",
     "apps/super-badger",
     "apps/calc",
     "profiles/desktop-shell",
@@ -141,6 +145,9 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.bomber-badger]
+opt-level = 2
+
+[profile.dev.package.burnt-badger]
 opt-level = 2
 
 [profile.dev.package.super-badger]

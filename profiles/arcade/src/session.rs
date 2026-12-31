@@ -14,6 +14,7 @@ use badger_kart::{BadgerKartSession, GamePhase as KartPhase};
 use badger_maze::{BadgerMazeSession, HighScoreTable, PlayerName};
 use badger_smash::BadgerSmashSession;
 use bomber_badger::BomberBadgerSession;
+use burnt_badger::{BurntBadgerSession, CampaignProgress};
 use super_badger::SuperBadgerSession;
 
 use crate::catalog::{GameId, GameMetadata, GamePreviewReel, SCREENSHOT_COUNT};
@@ -167,6 +168,7 @@ enum ActiveGame {
     BadgerSmash(BadgerSmashSession),
     SuperBadger(SuperBadgerSession),
     BadgerAlpine(BadgerAlpineSession),
+    BurntBadger(BurntBadgerSession),
 }
 
 impl ActiveGame {
@@ -183,6 +185,7 @@ impl ActiveGame {
             Self::BadgerSmash(session) => Some(session),
             Self::SuperBadger(session) => Some(session),
             Self::BadgerAlpine(session) => Some(session),
+            Self::BurntBadger(session) => Some(session),
         }
     }
 
@@ -204,6 +207,7 @@ impl ActiveGame {
             Self::BadgerSmash(session) => Some((session, GameId::BadgerSmash.metadata())),
             Self::SuperBadger(session) => Some((session, GameId::SuperBadger.metadata())),
             Self::BadgerAlpine(session) => Some((session, GameId::BadgerAlpine.metadata())),
+            Self::BurntBadger(session) => Some((session, GameId::BurntBadger.metadata())),
         }
     }
 }
@@ -547,6 +551,8 @@ pub struct ConsoleSession {
     power_off_requested: bool,
     badger_maze_scores: HighScoreTable,
     badger_maze_scores_dirty: bool,
+    burnt_badger_progress: CampaignProgress,
+    burnt_badger_progress_dirty: bool,
     badger_maze_last_name: Option<PlayerName>,
     screen_size: (u32, u32),
     screensaver: ArcadeScreensaver,
@@ -583,6 +589,8 @@ impl ConsoleSession {
             power_off_requested: false,
             badger_maze_scores: HighScoreTable::empty(),
             badger_maze_scores_dirty: false,
+            burnt_badger_progress: CampaignProgress::new(),
+            burnt_badger_progress_dirty: false,
             badger_maze_last_name: None,
             screen_size: (width, height),
             screensaver: ArcadeScreensaver::new(),
@@ -769,6 +777,39 @@ impl ConsoleSession {
                 self.badger_maze_scores = updated;
                 self.badger_maze_scores_dirty = true;
             }
+        }
+        if let ActiveGame::BurntBadger(ref mut session) = self.active_game {
+            if let Some(updated) = session.take_dirty_progress() {
+                self.burnt_badger_progress = updated;
+                self.burnt_badger_progress_dirty = true;
+            }
+        }
+    }
+
+    /// Current Burnt Badger campaign progress kept across game launches.
+    #[must_use]
+    pub const fn burnt_badger_progress(&self) -> CampaignProgress {
+        self.burnt_badger_progress
+    }
+
+    /// Loads persisted Burnt Badger campaign progress (e.g., from the Raspberry Pi SD card).
+    pub fn set_burnt_badger_progress(&mut self, progress: CampaignProgress) {
+        self.burnt_badger_progress = progress;
+        if let ActiveGame::BurntBadger(ref mut session) = self.active_game {
+            session.set_progress(progress);
+            self.dirty = RenderDirty::Full;
+        }
+    }
+
+    /// Consumes a pending Burnt Badger campaign progress snapshot whenever a shift improves stars
+    /// or best score so the host adapter can persist it to `badger-store`.
+    pub fn take_dirty_burnt_badger_progress(&mut self) -> Option<CampaignProgress> {
+        self.sync_badger_maze_scores();
+        if self.burnt_badger_progress_dirty {
+            self.burnt_badger_progress_dirty = false;
+            Some(self.burnt_badger_progress)
+        } else {
+            None
         }
     }
 
@@ -973,6 +1014,12 @@ impl ConsoleSession {
             }
             GameId::BadgerAlpine => {
                 ActiveGame::BadgerAlpine(BadgerAlpineSession::with_language(LanguageTag::EN))
+            }
+            GameId::BurntBadger => {
+                let mut session =
+                    BurntBadgerSession::with_progress(LanguageTag::EN, self.burnt_badger_progress);
+                session.set_connected_gamepads(self.connected_gamepads);
+                ActiveGame::BurntBadger(session)
             }
         };
         self.mode = ConsoleMode::Playing(game);

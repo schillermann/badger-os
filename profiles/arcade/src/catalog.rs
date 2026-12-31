@@ -41,6 +41,10 @@ use bomber_badger::{
     BomberBadgerSession, BOMBER_BADGER_SURFACE_ID, SURFACE_HEIGHT as BOMBER_BADGER_H,
     SURFACE_WIDTH as BOMBER_BADGER_W,
 };
+use burnt_badger::{
+    BurntBadgerSession, CampaignProgress, BURNT_BADGER_SURFACE_ID,
+    SURFACE_HEIGHT as BURNT_BADGER_H, SURFACE_WIDTH as BURNT_BADGER_W,
+};
 use super_badger::{
     StageId as SuperBadgerStageId, SuperBadgerSession, SUPER_BADGER_SURFACE_ID,
     SURFACE_HEIGHT as SUPER_BADGER_H, SURFACE_WIDTH as SUPER_BADGER_W,
@@ -73,6 +77,8 @@ pub const BADGER_SMASH_COVER_ID: u32 = 0x4253_4356;
 pub const SUPER_BADGER_COVER_ID: u32 = 0x5342_4356;
 /// Stable cover art surface ID for Badger Alpine (`"BACV"`).
 pub const BADGER_ALPINE_COVER_ID: u32 = 0x4241_4356;
+/// Stable cover art surface ID for Burnt Badger (`"BUCV"`).
+pub const BURNT_BADGER_COVER_ID: u32 = 0x4255_4356;
 
 /// Unique identifier for a game installed in the console launcher.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -97,11 +103,13 @@ pub enum GameId {
     SuperBadger,
     /// 3D pseudo-3D alpine downhill skiing racer (`badger-alpine`).
     BadgerAlpine,
+    /// 1–4 player co-op kitchen chaos with overworld level map (`burnt-badger`).
+    BurntBadger,
 }
 
 impl GameId {
     /// Ordered list of all built-in games in the console launcher.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::BadgerMaze,
         Self::BomberBadger,
         Self::BadgerFall,
@@ -112,6 +120,7 @@ impl GameId {
         Self::BadgerSmash,
         Self::SuperBadger,
         Self::BadgerAlpine,
+        Self::BurntBadger,
     ];
 
     /// Immutable English display metadata for this game.
@@ -228,6 +237,17 @@ impl GameId {
                 BADGER_ALPINE_W,
                 BADGER_ALPINE_H,
             ),
+            Self::BurntBadger => GameMetadata::new(
+                self,
+                "BURNT BADGER",
+                "CO-OP  ·  1-4 PLAYERS",
+                "COOK TOGETHER, PUT OUT FIRES, CONQUER THE MAP",
+                Color::rgb(0xFF, 0x74, 0x26),
+                BURNT_BADGER_COVER_ID,
+                BURNT_BADGER_SURFACE_ID,
+                BURNT_BADGER_W,
+                BURNT_BADGER_H,
+            ),
         }
     }
 
@@ -265,6 +285,9 @@ impl GameId {
             (Self::BadgerAlpine, 0) => "BADGER RIDGE",
             (Self::BadgerAlpine, 1) => "GLACIER RUN",
             (Self::BadgerAlpine, _) => "YETI SUMMIT",
+            (Self::BurntBadger, 0) => "CHEF SELECT",
+            (Self::BurntBadger, 1) => "OVERWORLD MAP",
+            (Self::BurntBadger, _) => "KITCHEN RUSH",
         }
     }
 }
@@ -404,6 +427,7 @@ impl MediaSurfaceSource for BuiltinCoverArt {
             BADGER_SMASH_COVER_ID => sample_badger_smash_cover(x, y),
             SUPER_BADGER_COVER_ID => sample_super_badger_cover(x, y),
             BADGER_ALPINE_COVER_ID => sample_badger_alpine_cover(x, y),
+            BURNT_BADGER_COVER_ID => sample_burnt_badger_cover(x, y),
             _ => Color::rgb(0, 0, 0),
         }
     }
@@ -433,6 +457,8 @@ pub enum GamePreviewReel {
     SuperBadger([SuperBadgerSession; SCREENSHOT_COUNT]),
     /// Three live-stepped Badger Alpine 3D downhill gameplay snapshots.
     BadgerAlpine([BadgerAlpineSession; SCREENSHOT_COUNT]),
+    /// Three live-stepped Burnt Badger co-op kitchen snapshots.
+    BurntBadger([BurntBadgerSession; SCREENSHOT_COUNT]),
 }
 
 impl GamePreviewReel {
@@ -450,6 +476,7 @@ impl GamePreviewReel {
             GameId::BadgerSmash => Self::BadgerSmash(build_badger_smash_screenshots()),
             GameId::SuperBadger => Self::SuperBadger(build_super_badger_screenshots()),
             GameId::BadgerAlpine => Self::BadgerAlpine(build_badger_alpine_screenshots()),
+            GameId::BurntBadger => Self::BurntBadger(build_burnt_badger_screenshots()),
         }
     }
 
@@ -467,6 +494,7 @@ impl GamePreviewReel {
             Self::BadgerSmash(_) => GameId::BadgerSmash,
             Self::SuperBadger(_) => GameId::SuperBadger,
             Self::BadgerAlpine(_) => GameId::BadgerAlpine,
+            Self::BurntBadger(_) => GameId::BurntBadger,
         }
     }
 
@@ -488,6 +516,7 @@ impl GamePreviewReel {
             Self::BadgerSmash(_) => (BADGER_SMASH_SURFACE_ID, BADGER_SMASH_W, BADGER_SMASH_H),
             Self::SuperBadger(_) => (SUPER_BADGER_SURFACE_ID, SUPER_BADGER_W, SUPER_BADGER_H),
             Self::BadgerAlpine(_) => (BADGER_ALPINE_SURFACE_ID, BADGER_ALPINE_W, BADGER_ALPINE_H),
+            Self::BurntBadger(_) => (BURNT_BADGER_SURFACE_ID, BURNT_BADGER_W, BURNT_BADGER_H),
         }
     }
 
@@ -510,6 +539,7 @@ impl GamePreviewReel {
             Self::BadgerSmash(shots) => &shots[clamped],
             Self::SuperBadger(shots) => &shots[clamped],
             Self::BadgerAlpine(shots) => &shots[clamped],
+            Self::BurntBadger(shots) => &shots[clamped],
         }
     }
 }
@@ -1946,6 +1976,117 @@ fn sample_badger_alpine_cover(x: u32, y: u32) -> Color {
         3,
         Color::rgb(0x38, 0xE8, 0xFF),
         Color::rgb(0x0E, 0x28, 0x5E),
+    ) {
+        color = c;
+    }
+
+    color
+}
+
+fn build_burnt_badger_screenshots() -> [BurntBadgerSession; SCREENSHOT_COUNT] {
+    // Shot 0: 4-player Character Select lobby with 4 Badger Chefs joined.
+    let mut shot0 = BurntBadgerSession::with_language(LanguageTag::EN);
+    shot0.set_connected_gamepads(0b1111);
+
+    // Shot 1: Overworld Level Map with stars unlocked & Foodtruck on Harbor Pier.
+    let mut prog = CampaignProgress::new();
+    let _ = prog.record_result(0, 3, 250);
+    let _ = prog.record_result(1, 2, 180);
+    let _ = prog.record_result(2, 2, 210);
+    let shot1 = BurntBadgerSession::preview_world_map(LanguageTag::EN, prog, 3);
+
+    // Shot 2: Live 4-player kitchen rush inside Burger Barn.
+    let mut shot2 = BurntBadgerSession::preview_in_kitchen(LanguageTag::EN, 2, 4);
+    for _ in 0..8 {
+        shot2.step_tick();
+    }
+
+    [shot0, shot1, shot2]
+}
+
+fn sample_burnt_badger_cover(x: u32, y: u32) -> Color {
+    let xi = x as i32;
+    let yi = y as i32;
+
+    // Warm dark bistro gradient with subtle checkerboard kitchen tiles in the lower half.
+    let mut color = if yi >= 94 {
+        if ((xi / 14) + (yi / 10)) % 2 == 0 {
+            Color::rgb(0x46, 0x2A, 0x20)
+        } else {
+            Color::rgb(0x36, 0x20, 0x1A)
+        }
+    } else {
+        let r = (0x54 + (yi * 90) / 94).clamp(0, 255) as u8;
+        let g = (0x1C + (yi * 38) / 94).clamp(0, 255) as u8;
+        let b = (0x16 + (yi * 10) / 94).clamp(0, 255) as u8;
+        Color::rgb(r, g, b)
+    };
+
+    // Roaring stylized flames rising behind the Badger Chef.
+    for (fx, fh, fw) in [(62i32, 68i32, 28i32), (120, 82, 36), (178, 66, 28)] {
+        let dx = (xi - fx).abs();
+        let dy = 104 - yi;
+        if dy >= 0 && dy <= fh {
+            let half = ((fh - dy) * fw) / fh.max(1);
+            if dx <= half {
+                color = if dy < fh / 3 && dx <= half / 2 {
+                    Color::rgb(0xFF, 0xF2, 0x78)
+                } else if dy < (fh * 2) / 3 {
+                    Color::rgb(0xFF, 0x8E, 0x1E)
+                } else {
+                    Color::rgb(0xE8, 0x32, 0x1E)
+                };
+            }
+        }
+    }
+
+    // Proud Badger Chef centered at (120, 74) with tall white toque & crimson apron.
+    let cx = xi - 120;
+    let cy = yi - 74;
+    if (-30..=30).contains(&cx) && (-48..=36).contains(&cy) {
+        // Tall puffy white chef toque (cy = -46..-20)
+        if (-46..=-20).contains(&cy) && cx.abs() <= 20 {
+            let puff = (cx + 10) * (cx + 10) + (cy + 36) * (cy + 36) <= 144
+                || (cx - 10) * (cx - 10) + (cy + 36) * (cy + 36) <= 144
+                || cx * cx + (cy + 40) * (cy + 40) <= 169
+                || (-30..=-20).contains(&cy) && cx.abs() <= 16;
+            if puff {
+                color = if cy >= -23 {
+                    Color::rgb(0xFF, 0xCC, 0x32)
+                } else {
+                    Color::rgb(0xF8, 0xFA, 0xFF)
+                };
+            }
+        } else if (-19..=6).contains(&cy) && cx * cx + (cy + 7) * (cy + 7) <= 324 {
+            // Badger head with iconic black-white-black stripes
+            color = if (-10..=-6).contains(&cy) && (cx.abs() >= 6 && cx.abs() <= 9) {
+                Color::rgb(0xFF, 0xD6, 0x2E) // bright eyes
+            } else if (-1..=3).contains(&cy) && cx.abs() <= 3 {
+                Color::rgb(0x12, 0x14, 0x1C) // nose
+            } else if cx.abs() >= 5 && cx.abs() <= 11 {
+                Color::rgb(0x1C, 0x20, 0x2C)
+            } else {
+                Color::rgb(0xF0, 0xF4, 0xFA)
+            };
+        } else if (7..=34).contains(&cy) && cx.abs() <= 22 {
+            // Crimson chef apron with gold neckerchief
+            color = if (7..=13).contains(&cy) && cx.abs() <= 9 {
+                Color::rgb(0xFF, 0xCC, 0x32)
+            } else {
+                Color::rgb(0xDC, 0x2E, 0x34)
+            };
+        }
+    }
+
+    // Bold title banner "BURNT BADGER" at the bottom.
+    if let Some(c) = sample_cover_title(
+        "BURNT BADGER",
+        x,
+        y,
+        122,
+        3,
+        Color::rgb(0xFF, 0xD6, 0x32),
+        Color::rgb(0x5A, 0x16, 0x0E),
     ) {
         color = c;
     }

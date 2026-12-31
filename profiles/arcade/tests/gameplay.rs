@@ -382,3 +382,45 @@ fn badger_alpine_launches_animates_3d_slope_and_emits_live_pcm() {
         "Badger Alpine must emit live stereo wind/carve PCM audio while playing"
     );
 }
+
+#[test]
+fn burnt_badger_launches_navigates_select_map_kitchen_and_emits_live_pcm() {
+    let idx = GameId::ALL
+        .iter()
+        .position(|&g| g == GameId::BurntBadger)
+        .expect("BurntBadger must be in GameId::ALL");
+    let mut session = ConsoleSession::with_screen_size(640, 360);
+    assert!(session.select_index(idx));
+    assert_eq!(session.selected_game(), GameId::BurntBadger);
+    assert_eq!(session.preview_reel().game(), GameId::BurntBadger);
+
+    session.launch_selected();
+    assert_eq!(session.mode(), ConsoleMode::Playing(GameId::BurntBadger));
+
+    let (select_hash, _) = render_checksum(&session, 640, 360);
+    // Confirm on Character Select -> enters Overworld World Map
+    let _ = session.handle_input(ConsoleInput::Confirm);
+    let (map_hash, _) = render_checksum(&session, 640, 360);
+    assert_ne!(
+        select_hash, map_hash,
+        "Burnt Badger must transition from Character Select to Overworld Level Map"
+    );
+
+    // Confirm on World Map -> enters Level 1-1 Meadow Bistro Kitchen
+    let _ = session.handle_input(ConsoleInput::Confirm);
+    for step in 1..=10u64 {
+        let _ = session.tick(step * 50);
+    }
+    let (kitchen_hash, _) = render_checksum(&session, 640, 360);
+    assert_ne!(
+        map_hash, kitchen_hash,
+        "Burnt Badger must transition from World Map to live Kitchen gameplay"
+    );
+
+    let mut pcm = [[0i16; 2]; 512];
+    session.mix_stereo_i16(&mut pcm);
+    assert!(
+        pcm.iter().any(|&[l, r]| l != 0 || r != 0),
+        "Burnt Badger must emit live stereo chiptune PCM audio in the kitchen"
+    );
+}

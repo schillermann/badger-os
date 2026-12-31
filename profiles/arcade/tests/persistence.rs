@@ -190,3 +190,29 @@ fn console_settings_survive_gc_and_remount_alongside_game_data() {
         .expect("load badger maze scores");
     assert_eq!(loaded_scores, scores);
 }
+
+#[test]
+fn burnt_badger_campaign_progress_persists_across_remount() {
+    let disk = FakeRamDisk::<64>::new();
+    let mut store = LogStore::<_, 64, 8, 8, 4>::format(disk, 8).expect("format badger-store");
+
+    let mut progress = badger_console::CampaignProgress::new();
+    assert!(progress.record_result(0, 3, 240));
+    assert!(progress.record_result(1, 2, 185));
+
+    {
+        let mut game_store = ConsoleGameStore::new(&mut store);
+        game_store
+            .save_burnt_badger_progress(progress)
+            .expect("save burnt badger progress");
+    }
+
+    let raw_disk = store.into_device();
+    let mut remounted = LogStore::<_, 64, 8, 8, 4>::mount(raw_disk).expect("remount");
+    let mut game_store = ConsoleGameStore::new(&mut remounted);
+    let loaded = game_store
+        .load_burnt_badger_progress()
+        .expect("load burnt badger progress");
+    assert_eq!(loaded, progress);
+    assert_eq!(loaded.total_stars(), 5);
+}

@@ -8,6 +8,7 @@
 use badger_abi::AudioVolume;
 use badger_maze::{HighScoreTable, HIGH_SCORE_WIRE_BYTES};
 use badger_store::{CommitReceipt, ObjectStore, RootId, StoreFault};
+use burnt_badger::{CampaignProgress, PROGRESS_WIRE_BYTES};
 
 use crate::catalog::GameId;
 
@@ -34,6 +35,8 @@ pub const BADGER_CYCLES_DATA_ROOT: RootId = RootId::new(0x0003_0009);
 pub const BADGER_SMASH_DATA_ROOT: RootId = RootId::new(0x0003_000A);
 /// Reserved `badger-store` [`RootId`] for Badger Alpine persistent save data.
 pub const BADGER_ALPINE_DATA_ROOT: RootId = RootId::new(0x0003_000B);
+/// Reserved `badger-store` [`RootId`] for Burnt Badger campaign progress & stars.
+pub const BURNT_BADGER_DATA_ROOT: RootId = RootId::new(0x0003_000C);
 
 /// 8-byte wire magic identifying a serialized [`ConsoleSettings`] record (`v1`).
 const SETTINGS_MAGIC: [u8; 8] = *b"BDGRCS01";
@@ -108,6 +111,7 @@ impl GameId {
             Self::BadgerSmash => BADGER_SMASH_DATA_ROOT,
             Self::SuperBadger => SUPER_BADGER_DATA_ROOT,
             Self::BadgerAlpine => BADGER_ALPINE_DATA_ROOT,
+            Self::BurntBadger => BURNT_BADGER_DATA_ROOT,
         }
     }
 }
@@ -216,5 +220,23 @@ impl<'a> ConsoleGameStore<'a> {
     ) -> Result<CommitReceipt, StoreFault> {
         let wire = table.encode();
         self.save_game_data(GameId::BadgerMaze, &wire)
+    }
+
+    /// Loads Burnt Badger's overworld campaign stars & best scores from `badger-store`.
+    pub fn load_burnt_badger_progress(&mut self) -> Result<CampaignProgress, StoreFault> {
+        let mut buf = [0u8; PROGRESS_WIRE_BYTES];
+        Ok(self
+            .load_game_data(GameId::BurntBadger, &mut buf)?
+            .and_then(|len| CampaignProgress::decode(&buf[..len]))
+            .unwrap_or_default())
+    }
+
+    /// Atomically commits Burnt Badger's overworld campaign progress into `badger-store`.
+    pub fn save_burnt_badger_progress(
+        &mut self,
+        progress: CampaignProgress,
+    ) -> Result<CommitReceipt, StoreFault> {
+        let wire = progress.encode();
+        self.save_game_data(GameId::BurntBadger, &wire)
     }
 }

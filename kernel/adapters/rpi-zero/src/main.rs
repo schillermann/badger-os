@@ -1414,6 +1414,21 @@ pub extern "C" fn kmain() -> ! {
                 let _ = writeln!(uart, "[badger-rpi-zero] high-score load note: {err}");
             }
         }
+        match console_store.load_burnt_badger_progress() {
+            Ok(progress) => {
+                if progress.total_stars() > 0 {
+                    session.set_burnt_badger_progress(progress);
+                    let _ = writeln!(
+                        uart,
+                        "[badger-rpi-zero] Burnt Badger progress loaded ({} stars)",
+                        progress.total_stars()
+                    );
+                }
+            }
+            Err(err) => {
+                let _ = writeln!(uart, "[badger-rpi-zero] Burnt Badger load note: {err}");
+            }
+        }
     }
     let compositor = ConsoleCompositor::new();
     let mut clock = Bcm2835Clock::new();
@@ -1622,6 +1637,24 @@ pub extern "C" fn kmain() -> ! {
                     }
                     Err(err) => {
                         let _ = writeln!(uart, "[badger-rpi-zero] badger-store save note: {err}");
+                    }
+                }
+            }
+        }
+
+        if let Some(progress) = session.take_dirty_burnt_badger_progress() {
+            if let Some(ref mut store) = game_store {
+                match ConsoleGameStore::new(store).save_burnt_badger_progress(progress) {
+                    Ok(receipt) => {
+                        let _ = writeln!(
+                            uart,
+                            "[badger-rpi-zero] badger-store saved Burnt Badger ({} stars, gen {})",
+                            progress.total_stars(),
+                            receipt.generation()
+                        );
+                    }
+                    Err(err) => {
+                        let _ = writeln!(uart, "[badger-rpi-zero] Burnt Badger save note: {err}");
                     }
                 }
             }

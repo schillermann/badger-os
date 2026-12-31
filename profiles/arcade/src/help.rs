@@ -33,6 +33,7 @@ pub enum ControllerHelpContext {
     BadgerSmash,
     SuperBadger,
     BadgerAlpine,
+    BurntBadger,
 }
 
 impl ControllerHelpContext {
@@ -51,6 +52,7 @@ impl ControllerHelpContext {
             ConsoleMode::Playing(GameId::BadgerSmash) => Self::BadgerSmash,
             ConsoleMode::Playing(GameId::SuperBadger) => Self::SuperBadger,
             ConsoleMode::Playing(GameId::BadgerAlpine) => Self::BadgerAlpine,
+            ConsoleMode::Playing(GameId::BurntBadger) => Self::BurntBadger,
         }
     }
 
@@ -69,6 +71,7 @@ impl ControllerHelpContext {
             Self::BadgerSmash => "CONTROLLER GUIDE - BADGER SMASH",
             Self::SuperBadger => "CONTROLLER GUIDE - SUPER BADGER",
             Self::BadgerAlpine => "CONTROLLER GUIDE - BADGER ALPINE",
+            Self::BurntBadger => "CONTROLLER GUIDE - BURNT BADGER",
         }
     }
 }
@@ -119,7 +122,8 @@ fn sample_labels(ctx: ControllerHelpContext, x: u32, y: u32) -> Option<Color> {
         | ControllerHelpContext::BadgerCycles
         | ControllerHelpContext::BadgerSmash
         | ControllerHelpContext::SuperBadger
-        | ControllerHelpContext::BadgerAlpine => Some("B10: PAUSE"),
+        | ControllerHelpContext::BadgerAlpine
+        | ControllerHelpContext::BurntBadger => Some("B10: PAUSE"),
     };
     if let Some(c) = draw_label(x, y, 112, 8, "B9: MENU", ACCENT_HELP) {
         return Some(c);
@@ -141,7 +145,8 @@ fn sample_labels(ctx: ControllerHelpContext, x: u32, y: u32) -> Option<Color> {
         | ControllerHelpContext::BadgerFall
         | ControllerHelpContext::BadgerDig
         | ControllerHelpContext::BadgerSmash
-        | ControllerHelpContext::SuperBadger => "MOVE",
+        | ControllerHelpContext::SuperBadger
+        | ControllerHelpContext::BurntBadger => "MOVE",
     };
     if let Some(c) = draw_label(x, y, 8, 63, move_txt, LINE_PRIMARY) {
         return Some(c);
@@ -267,6 +272,17 @@ fn sample_labels(ctx: ControllerHelpContext, x: u32, y: u32) -> Option<Color> {
                 return Some(c);
             }
         }
+        ControllerHelpContext::BurntBadger => {
+            if let Some(c) = draw_label(x, y, 260, 51, "B1/3: GRAB", LINE_PRIMARY) {
+                return Some(c);
+            }
+            if let Some(c) = draw_label(x, y, 260, 64, "B2: CHOP", LINE_PRIMARY) {
+                return Some(c);
+            }
+            if let Some(c) = draw_label(x, y, 198, 132, "B4: DASH", LINE_PRIMARY) {
+                return Some(c);
+            }
+        }
     }
 
     None
@@ -297,6 +313,7 @@ fn sample_wireframe(ctx: ControllerHelpContext, x: i32, y: i32) -> Option<Color>
             | ControllerHelpContext::BadgerSmash
             | ControllerHelpContext::SuperBadger
             | ControllerHelpContext::BadgerAlpine
+            | ControllerHelpContext::BurntBadger
     ) && ((y == 54 && (234..=258).contains(&x)) || (y == 67 && (247..=258).contains(&x)))
     {
         return Some(LINE_SOFT);
@@ -314,6 +331,7 @@ fn sample_wireframe(ctx: ControllerHelpContext, x: i32, y: i32) -> Option<Color>
             | ControllerHelpContext::AstroBadger
             | ControllerHelpContext::BadgerDig
             | ControllerHelpContext::SuperBadger
+            | ControllerHelpContext::BurntBadger
     ) && x == 213
         && (75..=129).contains(&y)
     {
@@ -426,7 +444,8 @@ fn sample_wireframe(ctx: ControllerHelpContext, x: i32, y: i32) -> Option<Color>
         | ControllerHelpContext::BadgerFall
         | ControllerHelpContext::AstroBadger
         | ControllerHelpContext::BadgerSmash
-        | ControllerHelpContext::SuperBadger => {
+        | ControllerHelpContext::SuperBadger
+        | ControllerHelpContext::BurntBadger => {
             (LINE_PRIMARY, LINE_PRIMARY, LINE_PRIMARY, LINE_PRIMARY)
         }
         ControllerHelpContext::BadgerCycles => (LINE_PRIMARY, LINE_SOFT, LINE_PRIMARY, LINE_SOFT),

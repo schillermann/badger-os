@@ -183,7 +183,9 @@ dependencies = [
  "badger-maze",
  "badger-smash",
  "badger-store",
+ "badger-sunset",
  "bomber-badger",
+ "burnt-badger",
  "super-badger",
 ]
 
@@ -400,6 +402,14 @@ name = "badger-store"
 version = "0.1.0"
 
 [[package]]
+name = "badger-sunset"
+version = "0.1.0"
+dependencies = [
+ "badger-abi",
+ "badger-compositor",
+]
+
+[[package]]
 name = "badger-text"
 version = "0.1.0"
 dependencies = [
@@ -500,6 +510,14 @@ dependencies = [
  "adapter-x86_64",
  "badger-core",
  "badger-x86_64",
+]
+
+[[package]]
+name = "burnt-badger"
+version = "0.1.0"
+dependencies = [
+ "badger-abi",
+ "badger-compositor",
 ]
 
 [[package]]

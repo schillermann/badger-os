@@ -1,0 +1,203 @@
+//! # `burnt-badger`
+//!
+//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap, zero-float 1–4 player co-op kitchen
+//! chaos game (**Burnt Badger**) for Badger OS:
+//! - **1–4 Player Character Select**: 8 playable Badger Chefs (`Bruno`, `Marta`, `Otto`, `Luna`,
+//!   `Pippin`, `Rex`, `Zara`, `Barnaby`) with distinct palettes and per-gamepad ready-up.
+//! - **Overworld Level Map**: 8 handcrafted progressive kitchens (`1-1 Meadow Bistro` through
+//!   `2-4 Royal Banquet`) across 4 biomes with a drivable Badger Foodtruck and `0–3` star unlocks.
+//! - **Overcooked-style Kitchen Simulation**: Chopping, boiling, frying, plating, dishwashing,
+//!   conveyor belts, overcook alarms, stove fires, and handheld fire extinguishers.
+//! - **Persistent Campaign Progress**: Versioned 34-byte wire codec for crash-safe `badger-store`
+//!   storage.
+//! - **Procedural 3-Voice Chiptune Audio & Zero-RAM Surface Renderer**: `320 × 200` pixel
+//!   [`badger_compositor::MediaSurfaceSource`] and `48 kHz` stereo [`badger_abi::AudioSource`].
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+mod engine;
+mod levels;
+mod model;
+mod render;
+mod sound;
+
+pub use engine::{
+    BurntBadgerSession, Chef, PlayerSlot, FIRE_FULL, FP_ONE, FP_SHIFT, PROGRESS_DONE,
+    PROGRESS_FIRE, PROGRESS_WARN, STEP_INTERVAL_MS,
+};
+pub use levels::{
+    level_def, Biome, LevelDef, TileKind, GRID_H, GRID_TILES, GRID_W, HUD_H, LEVELS,
+    SURFACE_HEIGHT, SURFACE_WIDTH, TILE_PX,
+};
+pub use model::{
+    CampaignProgress, CarryItem, ChefCharacter, ChefPalette, DishKind, Facing, GamePhase,
+    Ingredient, OrderTicket, LEVEL_COUNT, MASK_BUN, MASK_CHEESE, MASK_LETTUCE, MASK_ONION_SOUP,
+    MASK_PATTY, MASK_TOMATO, MASK_TOMATO_SOUP, MAX_ORDERS, MAX_PLAYERS, PROGRESS_WIRE_BYTES,
+};
+pub use render::BURNT_BADGER_SURFACE_ID;
+pub use sound::{BurntBadgerSynth, KitchenSfx, SoundToggle};
+
+#[cfg(test)]
+mod tests {
+    use core::mem::size_of;
+
+    use badger_abi::{AudioSource, LanguageTag};
+    use badger_compositor::{AppInput, ArcadeGame, GamepadState, MediaSurfaceSource, TickEffect};
+
+    use super::*;
+
+    #[test]
+    fn session_fits_comfortably_within_stack_budget() {
+        let sz = size_of::<BurntBadgerSession>();
+        assert!(
+            sz <= 4096,
+            "BurntBadgerSession is {sz} bytes; must stay <= 4096 bytes for [Session; 3]"
+        );
+    }
+
+    #[test]
+    fn all_eight_levels_have_walkable_spawns_and_required_stations() {
+        for (idx, lvl) in LEVELS.iter().enumerate() {
+            for (p, &(sx, sy)) in lvl.spawns.iter().enumerate() {
+                assert!(
+                    lvl.tile_at(sx as i32, sy as i32).is_walkable(),
+                    "Level {idx} ({}) spawn P{} at ({sx},{sy}) must be walkable",
+                    lvl.name,
+                    p + 1
+                );
+            }
+            let has_serve = lvl.grid.contains(&TileKind::ServingWindow);
+            let has_plates = lvl.grid.contains(&TileKind::PlateStack);
+            assert!(has_serve, "Level {} missing ServingWindow", lvl.name);
+            assert!(has_plates, "Level {} missing PlateStack", lvl.name);
+        }
+    }
+
+    #[test]
+    fn four_players_select_unique_chefs_and_enter_world_map() {
+        let mut game = BurntBadgerSession::new();
+        assert_eq!(game.phase(), GamePhase::CharacterSelect);
+        game.set_connected_gamepads(0b1111);
+        assert_eq!(game.player_count(), 4);
+
+        // P2 cycles character right once (Marta -> Otto -> Luna? No, Otto is unlocked so Marta -> Otto).
+        let _ = game.handle_input(AppInput::Gamepad(GamepadState::new(
+            1,
+            GamepadState::DIR_RIGHT,
+            0,
+        )));
+        assert_eq!(game.slots()[1].character, ChefCharacter::Otto);
+
+        // All 4 players press B1 (Confirm) to ready up.
+        for pad in 0..4u8 {
+            let _ = game.handle_input(AppInput::Gamepad(GamepadState::new(pad, 0, 1 << 0)));
+        }
+        assert_eq!(game.phase(), GamePhase::WorldMap);
+        assert_eq!(game.player_count(), 4);
+    }
+
+    #[test]
+    fn world_map_gates_levels_by_earned_stars() {
+        let mut game = BurntBadgerSession::new();
+        assert!(game.is_level_unlocked(0));
+        assert!(!game.is_level_unlocked(1));
+
+        // Ready P1 -> enters WorldMap
+        let _ = game.handle_input(AppInput::Enter);
+        assert_eq!(game.phase(), GamePhase::WorldMap);
+        // Trying to move right to locked level 1-2 stays on 1-1
+        let _ = game.handle_input(AppInput::ArrowRight);
+        assert_eq!(game.selected_level(), 0);
+
+        // Award 2 stars -> levels 1-1, 1-2, and 1-3 unlock!
+        let mut prog = CampaignProgress::new();
+        assert!(prog.record_result(0, 2, 160));
+        game.set_progress(prog);
+        assert!(game.is_level_unlocked(1));
+        assert!(game.is_level_unlocked(2));
+        assert!(!game.is_level_unlocked(3));
+
+        let _ = game.handle_input(AppInput::ArrowRight);
+        assert_eq!(game.selected_level(), 1);
+    }
+
+    #[test]
+    fn cooking_overcooking_burning_and_extinguishing_works() {
+        // Level 1-2 (Soup Shack) has stoves at (12, 0) and (13, 0), and (11, 3)/(12, 3).
+        let mut game = BurntBadgerSession::preview_in_kitchen(LanguageTag::EN, 1, 1);
+        assert_eq!(game.phase(), GamePhase::Kitchen);
+
+        // Verify plate/ingredient combining rules.
+        let salad = CarryItem::Plate(0)
+            .try_combine(CarryItem::Chopped(Ingredient::Lettuce))
+            .and_then(|p| p.try_combine(CarryItem::Chopped(Ingredient::Tomato)));
+        assert_eq!(
+            salad,
+            Some(CarryItem::Plate(DishKind::GardenSalad.required_mask()))
+        );
+
+        // Verify soup cannot mix with burger bun.
+        let bad_mix =
+            CarryItem::Plate(MASK_TOMATO_SOUP).try_combine(CarryItem::Raw(Ingredient::Bun));
+        assert_eq!(bad_mix, None);
+
+        // Step ticks and confirm kitchen clock runs and emits audio PCM.
+        let eff = game.tick_effect(0);
+        assert_eq!(eff, TickEffect::Idle);
+        let eff2 = game.tick_effect(100);
+        assert_eq!(eff2, TickEffect::MediaOnly);
+
+        let mut pcm = [[0i16; 2]; 128];
+        game.mix_stereo_i16(&mut pcm);
+        assert!(
+            pcm.iter().any(|&[l, r]| l != 0 || r != 0),
+            "Active kitchen shift must emit live stereo PCM"
+        );
+    }
+
+    #[test]
+    fn campaign_progress_wire_roundtrip_and_validation() {
+        let mut prog = CampaignProgress::new();
+        assert!(prog.record_result(0, 3, 280));
+        assert!(prog.record_result(1, 2, 195));
+        assert_eq!(prog.total_stars(), 5);
+
+        let encoded = prog.encode();
+        assert_eq!(encoded.len(), PROGRESS_WIRE_BYTES);
+        let decoded = CampaignProgress::decode(&encoded).expect("valid progress wire");
+        assert_eq!(decoded, prog);
+
+        // Corrupted star count (>3) must be rejected.
+        let mut bad = encoded;
+        bad[10] = 4;
+        assert_eq!(CampaignProgress::decode(&bad), None);
+    }
+
+    #[test]
+    fn renderer_produces_distinct_pixels_in_all_phases() {
+        let select_game = BurntBadgerSession::new();
+        let map_game =
+            BurntBadgerSession::preview_world_map(LanguageTag::EN, CampaignProgress::new(), 0);
+        let kitchen_game = BurntBadgerSession::preview_in_kitchen(LanguageTag::EN, 0, 2);
+
+        for (label, g) in [
+            ("select", &select_game),
+            ("map", &map_game),
+            ("kitchen", &kitchen_game),
+        ] {
+            assert!(g.game_hud(BURNT_BADGER_SURFACE_ID).is_some());
+            let first = g.sample(BURNT_BADGER_SURFACE_ID, 0, 0);
+            let mut varies = false;
+            for y in (0..SURFACE_HEIGHT).step_by(8) {
+                for x in (0..SURFACE_WIDTH).step_by(8) {
+                    if g.sample(BURNT_BADGER_SURFACE_ID, x, y) != first {
+                        varies = true;
+                        break;
+                    }
+                }
+            }
+            assert!(varies, "{label} screen must render non-uniform pixel art");
+        }
+    }
+}

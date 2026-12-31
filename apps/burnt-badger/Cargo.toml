@@ -1,0 +1,10 @@
+[package]
+name = "burnt-badger"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-heap, pure no_std, forbid(unsafe_code) 1-4 player co-op kitchen chaos game with overworld level map and character select (Burnt Badger) for Badger OS"
+license = "MIT"
+
+[dependencies]
+badger-abi = { path = "../../libs/abi" }
+badger-compositor = { path = "../../libs/graphics" }
