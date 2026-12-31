@@ -259,3 +259,119 @@ fn badger_fall_launches_renders_hud_and_emits_live_pcm() {
         "Badger Fall must emit live stereo PCM audio while playing"
     );
 }
+
+#[test]
+fn astro_dig_cycles_and_smash_launch_render_hud_and_emit_live_pcm() {
+    for target in [
+        GameId::AstroBadger,
+        GameId::BadgerDig,
+        GameId::BadgerCycles,
+        GameId::BadgerSmash,
+    ] {
+        let idx = GameId::ALL
+            .iter()
+            .position(|&g| g == target)
+            .expect("new classic must be in GameId::ALL");
+        let mut session = ConsoleSession::with_screen_size(640, 360);
+        assert!(session.select_index(idx));
+        assert_eq!(session.selected_game(), target);
+        assert_eq!(session.preview_reel().game(), target);
+
+        session.launch_selected();
+        assert_eq!(session.mode(), ConsoleMode::Playing(target));
+
+        let (surface, meta) = session.active_game_surface().expect("active game surface");
+        assert!(
+            surface.game_hud(meta.game_surface_id()).is_some(),
+            "{target:?} must expose a declarative GameHud"
+        );
+
+        let (frame0, _) = render_checksum(&session, 640, 360);
+
+        let _ = session.handle_input(ConsoleInput::App(AppInput::ArrowRight));
+        let _ = session.handle_input(ConsoleInput::App(AppInput::Char(' ')));
+        for step in 1..=20u64 {
+            let _ = session.tick(step * 40);
+        }
+        let (frame1, _) = render_checksum(&session, 640, 360);
+        assert_ne!(frame0, frame1, "{target:?} must animate on input and ticks");
+
+        let mut pcm = [[0i16; 2]; 512];
+        session.mix_stereo_i16(&mut pcm);
+        assert!(
+            pcm.iter().any(|&[l, r]| l != 0 || r != 0),
+            "{target:?} must emit live stereo PCM audio while playing"
+        );
+    }
+}
+
+#[test]
+fn super_badger_launches_animates_and_emits_live_snes_pcm() {
+    let idx = GameId::ALL
+        .iter()
+        .position(|&g| g == GameId::SuperBadger)
+        .expect("SuperBadger must be in GameId::ALL");
+    let mut session = ConsoleSession::with_screen_size(640, 360);
+    assert!(session.select_index(idx));
+    assert_eq!(session.selected_game(), GameId::SuperBadger);
+    assert_eq!(session.preview_reel().game(), GameId::SuperBadger);
+
+    session.launch_selected();
+    assert_eq!(session.mode(), ConsoleMode::Playing(GameId::SuperBadger));
+
+    let (title_hash, _) = render_checksum(&session, 640, 360);
+    // Start the campaign from the SNES Title Screen and advance past StageIntro into gameplay.
+    assert!(session.handle_input(ConsoleInput::Confirm));
+    for step in 1..=60u64 {
+        let _ = session.tick(step * 25);
+    }
+    let _ = session.handle_input(ConsoleInput::Right);
+    for step in 61..=75u64 {
+        let _ = session.tick(step * 25);
+    }
+    let (play_hash, _) = render_checksum(&session, 640, 360);
+    assert_ne!(
+        title_hash, play_hash,
+        "Super Badger must transition from SNES title screen to live gameplay"
+    );
+
+    let mut pcm = [[0i16; 2]; 512];
+    session.mix_stereo_i16(&mut pcm);
+    assert!(
+        pcm.iter().any(|&[l, r]| l != 0 || r != 0),
+        "Super Badger must emit live stereo SNES chiptune PCM audio while playing"
+    );
+}
+
+#[test]
+fn badger_alpine_launches_animates_3d_slope_and_emits_live_pcm() {
+    let idx = GameId::ALL
+        .iter()
+        .position(|&g| g == GameId::BadgerAlpine)
+        .expect("BadgerAlpine must be in GameId::ALL");
+    let mut session = ConsoleSession::with_screen_size(640, 360);
+    assert!(session.select_index(idx));
+    assert_eq!(session.selected_game(), GameId::BadgerAlpine);
+    assert_eq!(session.preview_reel().game(), GameId::BadgerAlpine);
+
+    session.launch_selected();
+    assert_eq!(session.mode(), ConsoleMode::Playing(GameId::BadgerAlpine));
+
+    let (start_hash, _) = render_checksum(&session, 640, 360);
+    let _ = session.handle_input(ConsoleInput::Right);
+    for step in 1..=25u64 {
+        let _ = session.tick(step * 25);
+    }
+    let (carve_hash, _) = render_checksum(&session, 640, 360);
+    assert_ne!(
+        start_hash, carve_hash,
+        "Badger Alpine must animate the 3D alpine slope and carving skier"
+    );
+
+    let mut pcm = [[0i16; 2]; 512];
+    session.mix_stereo_i16(&mut pcm);
+    assert!(
+        pcm.iter().any(|&[l, r]| l != 0 || r != 0),
+        "Badger Alpine must emit live stereo wind/carve PCM audio while playing"
+    );
+}

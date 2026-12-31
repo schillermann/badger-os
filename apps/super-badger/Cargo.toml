@@ -1,0 +1,10 @@
+[package]
+name = "super-badger"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-heap, pure no_std SNES 16-bit side-scrolling platformer (Super Badger) for Badger OS"
+license = "MIT"
+
+[dependencies]
+badger-abi = { path = "../../libs/abi" }
+badger-compositor = { path = "../../libs/graphics" }

@@ -1,14 +1,20 @@
 //! Badger Arcade TV desktop session state machine (`Launcher` ↔ `Playing`), edge-triggered
 //! gamepad & keyboard navigation, and active game hosting (`badger-maze`, `bomber-badger`, `badger-fall`).
 
+use astro_badger::AstroBadgerSession;
 use badger_abi::{AudioSource, AudioVolume, LanguageTag};
+use badger_alpine::BadgerAlpineSession;
 use badger_compositor::{
     AppInput, ArcadeGame, GamepadState, MediaSurfaceSource, TickEffect, MAX_GAMEPADS,
 };
+use badger_cycles::BadgerCyclesSession;
+use badger_dig::BadgerDigSession;
 use badger_fall::BadgerFallSession;
 use badger_kart::{BadgerKartSession, GamePhase as KartPhase};
 use badger_maze::{BadgerMazeSession, HighScoreTable, PlayerName};
+use badger_smash::BadgerSmashSession;
 use bomber_badger::BomberBadgerSession;
+use super_badger::SuperBadgerSession;
 
 use crate::catalog::{GameId, GameMetadata, GamePreviewReel, SCREENSHOT_COUNT};
 use crate::layout::{GRID_COLUMNS, GRID_VISIBLE_ROWS};
@@ -155,6 +161,12 @@ enum ActiveGame {
     BomberBadger(BomberBadgerSession),
     BadgerFall(BadgerFallSession),
     BadgerKart(BadgerKartSession),
+    AstroBadger(AstroBadgerSession),
+    BadgerDig(BadgerDigSession),
+    BadgerCycles(BadgerCyclesSession),
+    BadgerSmash(BadgerSmashSession),
+    SuperBadger(SuperBadgerSession),
+    BadgerAlpine(BadgerAlpineSession),
 }
 
 impl ActiveGame {
@@ -165,6 +177,12 @@ impl ActiveGame {
             Self::BomberBadger(session) => Some(session),
             Self::BadgerFall(session) => Some(session),
             Self::BadgerKart(session) => Some(session),
+            Self::AstroBadger(session) => Some(session),
+            Self::BadgerDig(session) => Some(session),
+            Self::BadgerCycles(session) => Some(session),
+            Self::BadgerSmash(session) => Some(session),
+            Self::SuperBadger(session) => Some(session),
+            Self::BadgerAlpine(session) => Some(session),
         }
     }
 
@@ -180,6 +198,12 @@ impl ActiveGame {
             )),
             Self::BadgerFall(session) => Some((session, GameId::BadgerFall.metadata())),
             Self::BadgerKart(session) => Some((session, GameId::BadgerKart.metadata())),
+            Self::AstroBadger(session) => Some((session, GameId::AstroBadger.metadata())),
+            Self::BadgerDig(session) => Some((session, GameId::BadgerDig.metadata())),
+            Self::BadgerCycles(session) => Some((session, GameId::BadgerCycles.metadata())),
+            Self::BadgerSmash(session) => Some((session, GameId::BadgerSmash.metadata())),
+            Self::SuperBadger(session) => Some((session, GameId::SuperBadger.metadata())),
+            Self::BadgerAlpine(session) => Some((session, GameId::BadgerAlpine.metadata())),
         }
     }
 }
@@ -922,6 +946,33 @@ impl ConsoleSession {
                     LanguageTag::EN,
                     self.connected_gamepads,
                 ))
+            }
+            GameId::AstroBadger => {
+                ActiveGame::AstroBadger(AstroBadgerSession::with_language_and_gamepads(
+                    LanguageTag::EN,
+                    self.connected_gamepads,
+                ))
+            }
+            GameId::BadgerDig => {
+                ActiveGame::BadgerDig(BadgerDigSession::with_language(LanguageTag::EN))
+            }
+            GameId::BadgerCycles => {
+                ActiveGame::BadgerCycles(BadgerCyclesSession::with_language_and_gamepads(
+                    LanguageTag::EN,
+                    self.connected_gamepads,
+                ))
+            }
+            GameId::BadgerSmash => {
+                ActiveGame::BadgerSmash(BadgerSmashSession::with_language_and_gamepads(
+                    LanguageTag::EN,
+                    self.connected_gamepads,
+                ))
+            }
+            GameId::SuperBadger => {
+                ActiveGame::SuperBadger(SuperBadgerSession::with_language(LanguageTag::EN))
+            }
+            GameId::BadgerAlpine => {
+                ActiveGame::BadgerAlpine(BadgerAlpineSession::with_language(LanguageTag::EN))
             }
         };
         self.mode = ConsoleMode::Playing(game);

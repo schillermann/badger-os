@@ -1,9 +1,25 @@
 //! Game catalog, immutable game metadata, procedural zero-heap cover art, and deterministic
 //! live gameplay screenshot snapshots for the Badger Arcade TV desktop.
 
+use astro_badger::{
+    AstroBadgerSession, ASTRO_BADGER_SURFACE_ID, SURFACE_HEIGHT as ASTRO_BADGER_H,
+    SURFACE_WIDTH as ASTRO_BADGER_W,
+};
 use badger_abi::LanguageTag;
+use badger_alpine::{
+    BadgerAlpineSession, CourseId as AlpineCourseId, BADGER_ALPINE_SURFACE_ID,
+    SURFACE_HEIGHT as BADGER_ALPINE_H, SURFACE_WIDTH as BADGER_ALPINE_W,
+};
 use badger_compositor::{
     AppInput, ArcadeGame, Color, GlyphMap, MediaSurfaceSource, UppercaseAsciiGlyphs,
+};
+use badger_cycles::{
+    BadgerCyclesSession, BADGER_CYCLES_SURFACE_ID, SURFACE_HEIGHT as BADGER_CYCLES_H,
+    SURFACE_WIDTH as BADGER_CYCLES_W,
+};
+use badger_dig::{
+    BadgerDigSession, BADGER_DIG_SURFACE_ID, SURFACE_HEIGHT as BADGER_DIG_H,
+    SURFACE_WIDTH as BADGER_DIG_W,
 };
 use badger_fall::{
     BadgerFallSession, PieceKind, Rotation, BADGER_FALL_SURFACE_ID,
@@ -17,9 +33,17 @@ use badger_maze::{
     BadgerMazeSession, BADGER_MAZE_SURFACE_ID, SURFACE_HEIGHT as BADGER_MAZE_H,
     SURFACE_WIDTH as BADGER_MAZE_W,
 };
+use badger_smash::{
+    BadgerSmashSession, BADGER_SMASH_SURFACE_ID, SURFACE_HEIGHT as BADGER_SMASH_H,
+    SURFACE_WIDTH as BADGER_SMASH_W,
+};
 use bomber_badger::{
     BomberBadgerSession, BOMBER_BADGER_SURFACE_ID, SURFACE_HEIGHT as BOMBER_BADGER_H,
     SURFACE_WIDTH as BOMBER_BADGER_W,
+};
+use super_badger::{
+    StageId as SuperBadgerStageId, SuperBadgerSession, SUPER_BADGER_SURFACE_ID,
+    SURFACE_HEIGHT as SUPER_BADGER_H, SURFACE_WIDTH as SUPER_BADGER_W,
 };
 
 /// Procedural cover art width in pixels (16:10 box-art ratio).
@@ -37,6 +61,18 @@ pub const BOMBER_BADGER_COVER_ID: u32 = 0x4243_5652;
 pub const BADGER_FALL_COVER_ID: u32 = 0x4246_4356;
 /// Stable cover art surface ID for Badger Kart (`"BKCV"`).
 pub const BADGER_KART_COVER_ID: u32 = 0x424B_4356;
+/// Stable cover art surface ID for Astro Badger (`"ABCV"`).
+pub const ASTRO_BADGER_COVER_ID: u32 = 0x4142_4356;
+/// Stable cover art surface ID for Badger Dig (`"BDCV"`).
+pub const BADGER_DIG_COVER_ID: u32 = 0x4244_4356;
+/// Stable cover art surface ID for Badger Cycles (`"BYCV"`).
+pub const BADGER_CYCLES_COVER_ID: u32 = 0x4259_4356;
+/// Stable cover art surface ID for Badger Smash (`"BSCV"`).
+pub const BADGER_SMASH_COVER_ID: u32 = 0x4253_4356;
+/// Stable cover art surface ID for Super Badger (`"SBCV"`).
+pub const SUPER_BADGER_COVER_ID: u32 = 0x5342_4356;
+/// Stable cover art surface ID for Badger Alpine (`"BACV"`).
+pub const BADGER_ALPINE_COVER_ID: u32 = 0x4241_4356;
 
 /// Unique identifier for a game installed in the console launcher.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -49,15 +85,33 @@ pub enum GameId {
     BadgerFall,
     /// SNES Mode-7 4-player splitscreen kart racer (`badger-kart`).
     BadgerKart,
+    /// Neon vector space shooter (`astro-badger`).
+    AstroBadger,
+    /// Subterranean gem & boulder action-puzzle (`badger-dig`).
+    BadgerDig,
+    /// 4-player neon light-cycle arena (`badger-cycles`).
+    BadgerCycles,
+    /// High-speed arcade disc & power-smash arena (`badger-smash`).
+    BadgerSmash,
+    /// SNES 16-bit Super Mario World-style side-scrolling platformer (`super-badger`).
+    SuperBadger,
+    /// 3D pseudo-3D alpine downhill skiing racer (`badger-alpine`).
+    BadgerAlpine,
 }
 
 impl GameId {
     /// Ordered list of all built-in games in the console launcher.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 10] = [
         Self::BadgerMaze,
         Self::BomberBadger,
         Self::BadgerFall,
         Self::BadgerKart,
+        Self::AstroBadger,
+        Self::BadgerDig,
+        Self::BadgerCycles,
+        Self::BadgerSmash,
+        Self::SuperBadger,
+        Self::BadgerAlpine,
     ];
 
     /// Immutable English display metadata for this game.
@@ -108,6 +162,72 @@ impl GameId {
                 BADGER_KART_W,
                 BADGER_KART_H,
             ),
+            Self::AstroBadger => GameMetadata::new(
+                self,
+                "ASTRO BADGER",
+                "SHOOTER  ·  1-2 PLAYERS",
+                "BLAST NEON ASTEROIDS AND SURVIVE DEEP SPACE WAVES",
+                Color::rgb(0x48, 0xE8, 0xFF),
+                ASTRO_BADGER_COVER_ID,
+                ASTRO_BADGER_SURFACE_ID,
+                ASTRO_BADGER_W,
+                ASTRO_BADGER_H,
+            ),
+            Self::BadgerDig => GameMetadata::new(
+                self,
+                "BADGER DIG",
+                "ADVENTURE  ·  1 PLAYER",
+                "TUNNEL FOR DIAMONDS AND OUTSMART FALLING BOULDERS",
+                Color::rgb(0xE8, 0xA8, 0x38),
+                BADGER_DIG_COVER_ID,
+                BADGER_DIG_SURFACE_ID,
+                BADGER_DIG_W,
+                BADGER_DIG_H,
+            ),
+            Self::BadgerCycles => GameMetadata::new(
+                self,
+                "BADGER CYCLES",
+                "ARENA  ·  1-4 PLAYERS",
+                "OUTRIDE NEON LIGHT TRAILS IN A 4-PLAYER CYBER ARENA",
+                Color::rgb(0xFF, 0x3C, 0x9E),
+                BADGER_CYCLES_COVER_ID,
+                BADGER_CYCLES_SURFACE_ID,
+                BADGER_CYCLES_W,
+                BADGER_CYCLES_H,
+            ),
+            Self::BadgerSmash => GameMetadata::new(
+                self,
+                "BADGER SMASH",
+                "SPORTS  ·  1-2 PLAYERS",
+                "UNLEASH CURVED POWER SMASHES IN A NEON DISC ARENA",
+                Color::rgb(0x52, 0xFF, 0x7A),
+                BADGER_SMASH_COVER_ID,
+                BADGER_SMASH_SURFACE_ID,
+                BADGER_SMASH_W,
+                BADGER_SMASH_H,
+            ),
+            Self::SuperBadger => GameMetadata::new(
+                self,
+                "SUPER BADGER",
+                "PLATFORM  ·  1 PLAYER",
+                "RUN JUMP AND STOMP ACROSS FOUR 16-BIT WORLDS",
+                Color::rgb(0x38, 0xD8, 0x58),
+                SUPER_BADGER_COVER_ID,
+                SUPER_BADGER_SURFACE_ID,
+                SUPER_BADGER_W,
+                SUPER_BADGER_H,
+            ),
+            Self::BadgerAlpine => GameMetadata::new(
+                self,
+                "BADGER ALPINE",
+                "SPORTS  ·  1 PLAYER",
+                "CARVE 3D ALPINE SLOPES AND RACE TO THE FINISH",
+                Color::rgb(0x38, 0xD8, 0xFF),
+                BADGER_ALPINE_COVER_ID,
+                BADGER_ALPINE_SURFACE_ID,
+                BADGER_ALPINE_W,
+                BADGER_ALPINE_H,
+            ),
         }
     }
 
@@ -127,6 +247,24 @@ impl GameId {
             (Self::BadgerKart, 0) => "MODE-7 CIRCUIT",
             (Self::BadgerKart, 1) => "DUNE DRIFT",
             (Self::BadgerKart, _) => "4P SPLITSCREEN",
+            (Self::AstroBadger, 0) => "STARFIELD",
+            (Self::AstroBadger, 1) => "LASER VOLLEY",
+            (Self::AstroBadger, _) => "CO-OP ACTION",
+            (Self::BadgerDig, 0) => "CAVE ENTRY",
+            (Self::BadgerDig, 1) => "GEM HUNT",
+            (Self::BadgerDig, _) => "BOULDER DROP",
+            (Self::BadgerCycles, 0) => "GRID LAUNCH",
+            (Self::BadgerCycles, 1) => "LIGHT TRAILS",
+            (Self::BadgerCycles, _) => "TURBO DUEL",
+            (Self::BadgerSmash, 0) => "SERVE OFF",
+            (Self::BadgerSmash, 1) => "HIGH RALLY",
+            (Self::BadgerSmash, _) => "POWER SMASH",
+            (Self::SuperBadger, 0) => "BADGER ISLAND",
+            (Self::SuperBadger, 1) => "DONUT CAVERN",
+            (Self::SuperBadger, _) => "SKYLINE BRIDGE",
+            (Self::BadgerAlpine, 0) => "BADGER RIDGE",
+            (Self::BadgerAlpine, 1) => "GLACIER RUN",
+            (Self::BadgerAlpine, _) => "YETI SUMMIT",
         }
     }
 }
@@ -260,6 +398,12 @@ impl MediaSurfaceSource for BuiltinCoverArt {
             BOMBER_BADGER_COVER_ID => sample_bomber_badger_cover(x, y),
             BADGER_FALL_COVER_ID => sample_badger_fall_cover(x, y),
             BADGER_KART_COVER_ID => sample_badger_kart_cover(x, y),
+            ASTRO_BADGER_COVER_ID => sample_astro_badger_cover(x, y),
+            BADGER_DIG_COVER_ID => sample_badger_dig_cover(x, y),
+            BADGER_CYCLES_COVER_ID => sample_badger_cycles_cover(x, y),
+            BADGER_SMASH_COVER_ID => sample_badger_smash_cover(x, y),
+            SUPER_BADGER_COVER_ID => sample_super_badger_cover(x, y),
+            BADGER_ALPINE_COVER_ID => sample_badger_alpine_cover(x, y),
             _ => Color::rgb(0, 0, 0),
         }
     }
@@ -277,6 +421,18 @@ pub enum GamePreviewReel {
     BadgerFall([BadgerFallSession; SCREENSHOT_COUNT]),
     /// Three live-stepped Badger Kart gameplay snapshots.
     BadgerKart([BadgerKartSession; SCREENSHOT_COUNT]),
+    /// Three live-stepped Astro Badger gameplay snapshots.
+    AstroBadger([AstroBadgerSession; SCREENSHOT_COUNT]),
+    /// Three live-stepped Badger Dig gameplay snapshots.
+    BadgerDig([BadgerDigSession; SCREENSHOT_COUNT]),
+    /// Three live-stepped Badger Cycles gameplay snapshots.
+    BadgerCycles([BadgerCyclesSession; SCREENSHOT_COUNT]),
+    /// Three live-stepped Badger Smash gameplay snapshots.
+    BadgerSmash([BadgerSmashSession; SCREENSHOT_COUNT]),
+    /// Three live-stepped Super Badger gameplay snapshots.
+    SuperBadger([SuperBadgerSession; SCREENSHOT_COUNT]),
+    /// Three live-stepped Badger Alpine 3D downhill gameplay snapshots.
+    BadgerAlpine([BadgerAlpineSession; SCREENSHOT_COUNT]),
 }
 
 impl GamePreviewReel {
@@ -288,6 +444,12 @@ impl GamePreviewReel {
             GameId::BomberBadger => Self::BomberBadger(build_bomber_badger_screenshots()),
             GameId::BadgerFall => Self::BadgerFall(build_badger_fall_screenshots()),
             GameId::BadgerKart => Self::BadgerKart(build_badger_kart_screenshots()),
+            GameId::AstroBadger => Self::AstroBadger(build_astro_badger_screenshots()),
+            GameId::BadgerDig => Self::BadgerDig(build_badger_dig_screenshots()),
+            GameId::BadgerCycles => Self::BadgerCycles(build_badger_cycles_screenshots()),
+            GameId::BadgerSmash => Self::BadgerSmash(build_badger_smash_screenshots()),
+            GameId::SuperBadger => Self::SuperBadger(build_super_badger_screenshots()),
+            GameId::BadgerAlpine => Self::BadgerAlpine(build_badger_alpine_screenshots()),
         }
     }
 
@@ -299,6 +461,12 @@ impl GamePreviewReel {
             Self::BomberBadger(_) => GameId::BomberBadger,
             Self::BadgerFall(_) => GameId::BadgerFall,
             Self::BadgerKart(_) => GameId::BadgerKart,
+            Self::AstroBadger(_) => GameId::AstroBadger,
+            Self::BadgerDig(_) => GameId::BadgerDig,
+            Self::BadgerCycles(_) => GameId::BadgerCycles,
+            Self::BadgerSmash(_) => GameId::BadgerSmash,
+            Self::SuperBadger(_) => GameId::SuperBadger,
+            Self::BadgerAlpine(_) => GameId::BadgerAlpine,
         }
     }
 
@@ -314,6 +482,12 @@ impl GamePreviewReel {
             Self::BomberBadger(_) => (BOMBER_BADGER_SURFACE_ID, BOMBER_BADGER_W, BOMBER_BADGER_H),
             Self::BadgerFall(_) => (BADGER_FALL_SURFACE_ID, BADGER_FALL_W, BADGER_FALL_H),
             Self::BadgerKart(_) => (BADGER_KART_SURFACE_ID, BADGER_KART_W, BADGER_KART_H),
+            Self::AstroBadger(_) => (ASTRO_BADGER_SURFACE_ID, ASTRO_BADGER_W, ASTRO_BADGER_H),
+            Self::BadgerDig(_) => (BADGER_DIG_SURFACE_ID, BADGER_DIG_W, BADGER_DIG_H),
+            Self::BadgerCycles(_) => (BADGER_CYCLES_SURFACE_ID, BADGER_CYCLES_W, BADGER_CYCLES_H),
+            Self::BadgerSmash(_) => (BADGER_SMASH_SURFACE_ID, BADGER_SMASH_W, BADGER_SMASH_H),
+            Self::SuperBadger(_) => (SUPER_BADGER_SURFACE_ID, SUPER_BADGER_W, SUPER_BADGER_H),
+            Self::BadgerAlpine(_) => (BADGER_ALPINE_SURFACE_ID, BADGER_ALPINE_W, BADGER_ALPINE_H),
         }
     }
 
@@ -330,6 +504,12 @@ impl GamePreviewReel {
             Self::BomberBadger(shots) => &shots[clamped],
             Self::BadgerFall(shots) => &shots[clamped],
             Self::BadgerKart(shots) => &shots[clamped],
+            Self::AstroBadger(shots) => &shots[clamped],
+            Self::BadgerDig(shots) => &shots[clamped],
+            Self::BadgerCycles(shots) => &shots[clamped],
+            Self::BadgerSmash(shots) => &shots[clamped],
+            Self::SuperBadger(shots) => &shots[clamped],
+            Self::BadgerAlpine(shots) => &shots[clamped],
         }
     }
 }
@@ -998,4 +1178,781 @@ fn sample_badger_kart_cover(x: u32, y: u32) -> Color {
     } else {
         Color::rgb(38, 134, 46)
     }
+}
+
+// ---------------------------------------------------------------------------
+// Screenshots & Procedural Cover Art: Astro Badger (240x150)
+// ---------------------------------------------------------------------------
+
+fn build_astro_badger_screenshots() -> [AstroBadgerSession; SCREENSHOT_COUNT] {
+    // Shot 0: Opening starfield with asteroids drifting around the fighter.
+    let mut shot0 = AstroBadgerSession::with_language_and_gamepads(LanguageTag::EN, 0);
+    for _ in 0..8 {
+        shot0.step_tick();
+    }
+
+    // Shot 1: Active rotation, thrust, and laser volley across space.
+    let mut shot1 = AstroBadgerSession::with_language_and_gamepads(LanguageTag::EN, 0);
+    let _ = shot1.handle_input(AppInput::ArrowRight);
+    let _ = shot1.handle_input(AppInput::ArrowUp);
+    let _ = shot1.handle_input(AppInput::Char(' '));
+    for _ in 0..14 {
+        shot1.step_tick();
+    }
+    let _ = shot1.handle_input(AppInput::Char(' '));
+    for _ in 0..6 {
+        shot1.step_tick();
+    }
+
+    // Shot 2: 2-Player co-op space battle with both fighters active.
+    let mut shot2 = AstroBadgerSession::with_language_and_gamepads(LanguageTag::EN, 0b0011);
+    let _ = shot2.handle_input(AppInput::ArrowLeft);
+    let _ = shot2.handle_input(AppInput::Char(' '));
+    for _ in 0..22 {
+        shot2.step_tick();
+    }
+
+    [shot0, shot1, shot2]
+}
+
+fn sample_astro_badger_cover(x: u32, y: u32) -> Color {
+    // Deep space gradient backdrop.
+    let mut color =
+        Color::rgb(0x04, 0x06, 0x16).lerp(Color::rgb(0x0C, 0x12, 0x34), y, COVER_HEIGHT);
+
+    // Deterministic twinkling starfield.
+    let hash = x.wrapping_mul(374_761_393) ^ y.wrapping_mul(668_265_263);
+    if (hash & 0xFF) == 0x2A {
+        color = if (hash & 0x300) == 0 {
+            Color::rgb(0xFF, 0xEC, 0x9C)
+        } else {
+            Color::rgb(0xB8, 0xDC, 0xFF)
+        };
+    }
+
+    // Faceted neon asteroids on the right half.
+    for (ax, ay, rad, rim) in [
+        (178i32, 48i32, 22i32, Color::rgb(0x6C, 0x98, 0xFF)),
+        (206, 86, 15, Color::rgb(0xFF, 0x8A, 0x4C)),
+        (146, 92, 12, Color::rgb(0x88, 0xE6, 0xFF)),
+    ] {
+        let dx = x as i32 - ax;
+        let dy = y as i32 - ay;
+        let d2 = dx * dx + dy * dy;
+        let r2 = rad * rad;
+        if d2 <= r2 {
+            color = if d2 >= (rad - 3) * (rad - 3) {
+                rim
+            } else {
+                Color::rgb(0x16, 0x22, 0x46)
+            };
+        }
+    }
+
+    // Glowing cyan laser beam shooting right from the ship nose.
+    if (92..=156).contains(&x) && (56..=60).contains(&y) {
+        color = if y == 58 {
+            Color::rgb(0xF4, 0xFF, 0xFF)
+        } else {
+            Color::rgb(0x28, 0xE6, 0xFF)
+        };
+    }
+
+    // Sleek cyan delta-wing fighter on the left (pointing right, nose at 88, 58).
+    let sx = x as i32 - 58;
+    let sy = y as i32 - 58;
+    if (-18..=28).contains(&sx) {
+        let half_h = (28 - sx) * 20 / 46;
+        if sy.abs() <= half_h && !(sx < -10 && sy.abs() < 6) {
+            color = if sy.abs() + 3 >= half_h {
+                Color::rgb(0x38, 0xEC, 0xFF)
+            } else if (-2..=10).contains(&sx) && sy.abs() <= 4 {
+                Color::rgb(0xFF, 0xE2, 0x58)
+            } else {
+                Color::rgb(0x18, 0x44, 0x7A)
+            };
+        }
+    }
+    // Thruster flame behind ship.
+    if (26..=42).contains(&x) && (52..=64).contains(&y) {
+        let dy = (y as i32 - 58).abs();
+        let len = (x as i32 - 26) / 2;
+        if dy <= len {
+            color = if dy <= 2 {
+                Color::rgb(0xFF, 0xFC, 0xB8)
+            } else {
+                Color::rgb(0xFF, 0x6A, 0x18)
+            };
+        }
+    }
+
+    if let Some(c) = sample_cover_title(
+        "ASTRO BADGER",
+        x,
+        y,
+        118,
+        3,
+        Color::rgb(0x48, 0xEE, 0xFF),
+        Color::rgb(0x12, 0x26, 0x66),
+    ) {
+        color = c;
+    }
+
+    color
+}
+
+// ---------------------------------------------------------------------------
+// Screenshots & Procedural Cover Art: Badger Dig (240x150)
+// ---------------------------------------------------------------------------
+
+fn build_badger_dig_screenshots() -> [BadgerDigSession; SCREENSHOT_COUNT] {
+    // Shot 0: Fresh subterranean cave with diamonds & boulders.
+    let mut shot0 = BadgerDigSession::with_language(LanguageTag::EN);
+    shot0.step_tick();
+
+    // Shot 1: Badger tunneling right & down toward sparkling diamonds.
+    let mut shot1 = BadgerDigSession::with_language(LanguageTag::EN);
+    for input in [
+        AppInput::ArrowRight,
+        AppInput::ArrowRight,
+        AppInput::ArrowRight,
+        AppInput::ArrowDown,
+        AppInput::ArrowDown,
+        AppInput::ArrowRight,
+    ] {
+        let _ = shot1.handle_input(input);
+        shot1.step_tick();
+    }
+
+    // Shot 2: Deeper excavation with falling boulders settled.
+    let mut shot2 = shot1;
+    for input in [
+        AppInput::ArrowRight,
+        AppInput::ArrowDown,
+        AppInput::ArrowLeft,
+        AppInput::ArrowDown,
+    ] {
+        let _ = shot2.handle_input(input);
+        shot2.step_tick();
+        shot2.step_tick();
+    }
+
+    [shot0, shot1, shot2]
+}
+
+fn sample_badger_dig_cover(x: u32, y: u32) -> Color {
+    // Earthy subterranean dirt layers with pebbles.
+    let mut color = if y < 22 {
+        Color::rgb(0x48, 0x52, 0x64) // riveted rock ceiling
+    } else {
+        Color::rgb(0x5E, 0x3A, 0x1E).lerp(Color::rgb(0x38, 0x20, 0x10), y, COVER_HEIGHT)
+    };
+    if y >= 22 && ((x * 17 + y * 31) & 0x1F) == 0 {
+        color = Color::rgb(0x7C, 0x50, 0x2C);
+    }
+
+    // Dug dark tunnel corridor across the center.
+    if (36..=92).contains(&y) && (22..=218).contains(&x) {
+        color = Color::rgb(0x14, 0x10, 0x18);
+    }
+
+    // Shaded round boulders on the left & top.
+    for (bx, by, rad) in [(54i32, 66i32, 18i32), (186, 62, 16)] {
+        let dx = x as i32 - bx;
+        let dy = y as i32 - by;
+        let d2 = dx * dx + dy * dy;
+        if d2 <= rad * rad {
+            let hi = (dx + 6) * (dx + 6) + (dy + 6) * (dy + 6);
+            color = if hi <= 42 {
+                Color::rgb(0xBC, 0xC4, 0xD0)
+            } else if d2 > (rad - 3) * (rad - 3) {
+                Color::rgb(0x3E, 0x44, 0x50)
+            } else {
+                Color::rgb(0x7A, 0x82, 0x90)
+            };
+        }
+    }
+
+    // Sparkling cyan diamond in the center-right.
+    let dx = (x as i32 - 140).abs();
+    let dy = (y as i32 - 64).abs();
+    if dx + dy <= 18 {
+        color = if dx + dy <= 7 {
+            Color::rgb(0xEE, 0xFF, 0xFF)
+        } else if (x as i32) < 140 {
+            Color::rgb(0x48, 0xF0, 0xFF)
+        } else {
+            Color::rgb(0x18, 0xA8, 0xE8)
+        };
+    }
+
+    // Cute badger hero head peering in the tunnel on the left-center.
+    if let Some(c) = sample_cover_badger(x as i32 - 96, y as i32 - 64) {
+        color = c;
+    }
+
+    if let Some(c) = sample_cover_title(
+        "BADGER DIG",
+        x,
+        y,
+        118,
+        3,
+        Color::rgb(0xFF, 0xCC, 0x38),
+        Color::rgb(0x3A, 0x1E, 0x0A),
+    ) {
+        color = c;
+    }
+
+    color
+}
+
+// ---------------------------------------------------------------------------
+// Screenshots & Procedural Cover Art: Badger Cycles (240x150)
+// ---------------------------------------------------------------------------
+
+fn build_badger_cycles_screenshots() -> [BadgerCyclesSession; SCREENSHOT_COUNT] {
+    // Shot 0: Opening 4-cycle launch on the neon grid.
+    let mut shot0 = BadgerCyclesSession::with_language_and_gamepads(LanguageTag::EN, 0);
+    for _ in 0..8 {
+        shot0.step_tick();
+    }
+
+    // Shot 1: Mid-round criss-crossing neon light trails.
+    let mut shot1 = BadgerCyclesSession::with_language_and_gamepads(LanguageTag::EN, 0);
+    for _ in 0..10 {
+        shot1.step_tick();
+    }
+    let _ = shot1.handle_input(AppInput::ArrowDown);
+    for _ in 0..12 {
+        shot1.step_tick();
+    }
+    let _ = shot1.handle_input(AppInput::ArrowRight);
+    for _ in 0..8 {
+        shot1.step_tick();
+    }
+
+    // Shot 2: Turbo duel with long trails across the arena.
+    let mut shot2 = shot1;
+    let _ = shot2.handle_input(AppInput::Char(' '));
+    for _ in 0..14 {
+        shot2.step_tick();
+    }
+
+    [shot0, shot1, shot2]
+}
+
+fn sample_badger_cycles_cover(x: u32, y: u32) -> Color {
+    // Dark synthwave indigo grid backdrop.
+    let mut color =
+        Color::rgb(0x06, 0x08, 0x1C).lerp(Color::rgb(0x14, 0x0A, 0x2E), y, COVER_HEIGHT);
+    if x.is_multiple_of(16) || y.is_multiple_of(16) {
+        color = Color::rgb(0x1C, 0x24, 0x52);
+    }
+
+    // Cyan light ribbon (left -> turn down -> right).
+    let on_cyan = ((24..=104).contains(&x) && (36..=44).contains(&y))
+        || ((96..=104).contains(&x) && (36..=78).contains(&y))
+        || ((96..=156).contains(&x) && (70..=78).contains(&y));
+    if on_cyan {
+        let core = ((24..=104).contains(&x) && (39..=41).contains(&y))
+            || ((99..=101).contains(&x) && (39..=75).contains(&y))
+            || ((99..=156).contains(&x) && (73..=75).contains(&y));
+        color = if core {
+            Color::rgb(0xE8, 0xFF, 0xFF)
+        } else {
+            Color::rgb(0x28, 0xE6, 0xFF)
+        };
+    }
+
+    // Magenta light ribbon (right -> turn up -> left).
+    let on_magenta = ((136..=216).contains(&x) && (86..=94).contains(&y))
+        || ((136..=144).contains(&x) && (46..=94).contains(&y))
+        || ((124..=144).contains(&x) && (46..=54).contains(&y));
+    if on_magenta {
+        let core = ((136..=216).contains(&x) && (89..=91).contains(&y))
+            || ((139..=141).contains(&x) && (49..=91).contains(&y))
+            || ((124..=141).contains(&x) && (49..=51).contains(&y));
+        color = if core {
+            Color::rgb(0xFF, 0xE4, 0xF4)
+        } else {
+            Color::rgb(0xFF, 0x3C, 0x9E)
+        };
+    }
+
+    // Bright cycle headlights at the leading tips.
+    if (154..=164).contains(&x) && (70..=78).contains(&y) {
+        color = Color::rgb(0xFF, 0xFF, 0xFF);
+    }
+    if (116..=126).contains(&x) && (46..=54).contains(&y) {
+        color = Color::rgb(0xFF, 0xFF, 0xFF);
+    }
+
+    if let Some(c) = sample_cover_title(
+        "BADGER CYCLES",
+        x,
+        y,
+        118,
+        3,
+        Color::rgb(0xFF, 0x4E, 0xB0),
+        Color::rgb(0x16, 0x10, 0x42),
+    ) {
+        color = c;
+    }
+
+    color
+}
+
+// ---------------------------------------------------------------------------
+// Screenshots & Procedural Cover Art: Badger Smash (240x150)
+// ---------------------------------------------------------------------------
+
+fn build_badger_smash_screenshots() -> [BadgerSmashSession; SCREENSHOT_COUNT] {
+    // Shot 0: Opening serve on the neon court.
+    let mut shot0 = BadgerSmashSession::with_language_and_gamepads(LanguageTag::EN, 0);
+    for _ in 0..35 {
+        shot0.step_tick();
+    }
+
+    // Shot 1: Mid-rally disc flying across the center net.
+    let mut shot1 = BadgerSmashSession::with_language_and_gamepads(LanguageTag::EN, 0);
+    for _ in 0..55 {
+        shot1.step_tick();
+    }
+
+    // Shot 2: Deeper rally with P1 moving & power smash primed.
+    let mut shot2 = shot1;
+    let _ = shot2.handle_input(AppInput::ArrowUp);
+    let _ = shot2.handle_input(AppInput::Char(' '));
+    for _ in 0..24 {
+        shot2.step_tick();
+    }
+
+    [shot0, shot1, shot2]
+}
+
+fn sample_badger_smash_cover(x: u32, y: u32) -> Color {
+    // Vibrant retro-arcade teal court floor.
+    let mut color =
+        Color::rgb(0x0A, 0x26, 0x3E).lerp(Color::rgb(0x0E, 0x38, 0x52), y, COVER_HEIGHT);
+
+    // Top & bottom neon rails.
+    if (12..=15).contains(&y) || (102..=105).contains(&y) {
+        color = Color::rgb(0x48, 0xF0, 0xFF);
+    }
+
+    // Left & right goal zone stripes (3-PT yellow outer, 5-PT red center).
+    if (16..=101).contains(&y) && !(14..COVER_WIDTH - 14).contains(&x) {
+        color = if (44..=74).contains(&y) {
+            Color::rgb(0xFF, 0x3C, 0x3C)
+        } else {
+            Color::rgb(0xFF, 0xD2, 0x1E)
+        };
+    }
+
+    // Dashed white center net line.
+    if (118..=121).contains(&x) && (16..=101).contains(&y) && ((y / 6) & 1) == 0 {
+        color = Color::rgb(0xE8, 0xF4, 0xFF);
+    }
+
+    // Blazing gold Power-Smash disc comet trail flying right-to-left/left-to-right.
+    if (76..=164).contains(&x) && (48..=68).contains(&y) {
+        let dy = (y as i32 - 58).abs();
+        let spread = (x as i32 - 76) / 9;
+        if dy <= spread.max(2) {
+            color = if dy <= 3 {
+                Color::rgb(0xFF, 0xF8, 0xB8)
+            } else {
+                Color::rgb(0xFF, 0x7A, 0x1C)
+            };
+        }
+    }
+
+    // Glowing disc at (164, 58).
+    let ddx = x as i32 - 164;
+    let ddy = y as i32 - 58;
+    let dd2 = ddx * ddx + ddy * ddy;
+    if dd2 <= 13 * 13 {
+        color = if dd2 <= 6 * 6 {
+            Color::rgb(0xFF, 0xFF, 0xFF)
+        } else if dd2 <= 10 * 10 {
+            Color::rgb(0xFF, 0xD8, 0x38)
+        } else {
+            Color::rgb(0xFF, 0x54, 0x18)
+        };
+    }
+
+    // P1 Cyan Badger athlete on the left (52, 60).
+    let p1x = x as i32 - 52;
+    let p1y = y as i32 - 60;
+    if p1x * p1x + p1y * p1y <= 14 * 14 {
+        color = if p1y < -4 {
+            Color::rgb(0x28, 0xE6, 0xFF) // cyan headband
+        } else if p1x.abs() <= 3 {
+            Color::rgb(0xF6, 0xF8, 0xFC) // white badger stripe
+        } else {
+            Color::rgb(0x20, 0x28, 0x38)
+        };
+    }
+
+    // P2 Crimson Badger athlete on the right (196, 62).
+    let p2x = x as i32 - 196;
+    let p2y = y as i32 - 62;
+    if p2x * p2x + p2y * p2y <= 14 * 14 {
+        color = if p2y < -4 {
+            Color::rgb(0xFF, 0x42, 0x42) // red headband
+        } else if p2x.abs() <= 3 {
+            Color::rgb(0xF6, 0xF8, 0xFC)
+        } else {
+            Color::rgb(0x20, 0x28, 0x38)
+        };
+    }
+
+    if let Some(c) = sample_cover_title(
+        "BADGER SMASH",
+        x,
+        y,
+        118,
+        3,
+        Color::rgb(0x52, 0xFF, 0x7A),
+        Color::rgb(0x0A, 0x2A, 0x1A),
+    ) {
+        color = c;
+    }
+
+    color
+}
+
+// ---------------------------------------------------------------------------
+// Super Badger Screenshots & Procedural SNES Cover Art (240x150)
+// ---------------------------------------------------------------------------
+
+fn build_super_badger_screenshots() -> [SuperBadgerSession; SCREENSHOT_COUNT] {
+    // Shot 0: World 1-1 Badger Island sunny sprint & jump toward opening '?' blocks.
+    let mut shot0 = SuperBadgerSession::with_language(LanguageTag::EN);
+    shot0.start_stage_immediately(SuperBadgerStageId::BadgerIsland);
+    for _ in 0..18 {
+        let _ = shot0.handle_input(AppInput::ArrowRight);
+        shot0.step_once();
+    }
+    let _ = shot0.handle_input(AppInput::Char(' '));
+    for _ in 0..7 {
+        shot0.step_once();
+    }
+
+    // Shot 1: World 1-2 Donut Cavern underground crystal ledges.
+    let mut shot1 = SuperBadgerSession::with_language(LanguageTag::EN);
+    shot1.start_stage_immediately(SuperBadgerStageId::DonutCavern);
+    for _ in 0..22 {
+        let _ = shot1.handle_input(AppInput::ArrowRight);
+        shot1.step_once();
+    }
+
+    // Shot 2: World 1-3 Skyline Bridge golden sunset athletic leap!
+    let mut shot2 = SuperBadgerSession::with_language(LanguageTag::EN);
+    shot2.start_stage_immediately(SuperBadgerStageId::SkylineBridge);
+    for _ in 0..24 {
+        let _ = shot2.handle_input(AppInput::ArrowRight);
+        shot2.step_once();
+    }
+    let _ = shot2.handle_input(AppInput::Char(' '));
+    for _ in 0..6 {
+        shot2.step_once();
+    }
+
+    [shot0, shot1, shot2]
+}
+
+fn sample_super_badger_cover(x: u32, y: u32) -> Color {
+    // Vibrant SNES Super Mario World cerulean sky gradient.
+    let mut color =
+        Color::rgb(0x38, 0x90, 0xF8).lerp(Color::rgb(0xA4, 0xDE, 0xFF), y, COVER_HEIGHT);
+
+    let xi = x as i32;
+    let yi = y as i32;
+
+    // Fluffy white SNES clouds in the upper sky.
+    for (cx, cy) in [(48i32, 34i32), (186i32, 28i32)] {
+        let d1 = (xi - cx) * (xi - cx) + (yi - cy) * (yi - cy) * 2;
+        let d2 = (xi - (cx + 14)) * (xi - (cx + 14)) + (yi - (cy - 3)) * (yi - (cy - 3)) * 2;
+        let d3 = (xi - (cx + 28)) * (xi - (cx + 28)) + (yi - cy) * (yi - cy) * 2;
+        if d1 <= 160 || d2 <= 210 || d3 <= 150 {
+            color = Color::rgb(0xFC, 0xFC, 0xFC);
+        }
+    }
+
+    // Iconic tall rounded SMW spotted hills in the midground.
+    let hx = xi - 56;
+    let hill_top = 56 + (hx * hx) / 26;
+    if yi >= hill_top && yi < 118 {
+        let spot = (hx + 10) * (hx + 10) + (yi - 86) * (yi - 86) / 2 <= 24;
+        color = if yi <= hill_top + 1 {
+            Color::rgb(0x0A, 0x10, 0x14)
+        } else if spot {
+            Color::rgb(0x64, 0xD8, 0x84)
+        } else {
+            Color::rgb(0x2A, 0xA8, 0x54)
+        };
+    }
+
+    // Glossy green SNES warp pipe on the right (x = 186..218, y = 76..118).
+    if (184..220).contains(&xi) && (76..90).contains(&yi) {
+        color = if xi == 184 || xi == 219 || yi == 76 || yi == 89 {
+            Color::rgb(0x08, 0x0C, 0x10)
+        } else if (190..198).contains(&xi) {
+            Color::rgb(0x98, 0xF8, 0x70)
+        } else if xi >= 210 {
+            Color::rgb(0x14, 0x64, 0x20)
+        } else {
+            Color::rgb(0x24, 0xA8, 0x30)
+        };
+    } else if (188..216).contains(&xi) && (90..118).contains(&yi) {
+        color = if xi == 188 || xi == 215 {
+            Color::rgb(0x08, 0x0C, 0x10)
+        } else if (193..199).contains(&xi) {
+            Color::rgb(0x98, 0xF8, 0x70)
+        } else if xi >= 208 {
+            Color::rgb(0x14, 0x64, 0x20)
+        } else {
+            Color::rgb(0x24, 0xA8, 0x30)
+        };
+    }
+
+    // Floating golden '?' block at (120..144, 44..68).
+    if (120..144).contains(&xi) && (44..68).contains(&yi) {
+        let bx = xi - 120;
+        let by = yi - 44;
+        if bx == 0 || bx == 23 || by == 0 || by == 23 {
+            color = Color::rgb(0x08, 0x0A, 0x10);
+        } else if (bx == 3 || bx == 20) && (by == 3 || by == 20) {
+            color = Color::rgb(0xA4, 0x5C, 0x10);
+        } else {
+            let q = matches!(
+                (bx / 2, by / 2),
+                (4..=7, 2) | (3, 3) | (7..=8, 3..=4) | (6, 5) | (5, 6..=7) | (5, 9)
+            );
+            color = if q {
+                Color::rgb(0xFC, 0xFC, 0xFC)
+            } else {
+                Color::rgb(0xFF, 0xC8, 0x20)
+            };
+        }
+    }
+
+    // Super Badger hero mid-jump at (76..108, 56..96) with red cap, badger stripes & blue overalls!
+    if (76..108).contains(&xi) && (56..96).contains(&yi) {
+        let lx = (xi - 76) / 2;
+        let ly = (yi - 56) / 2;
+        if ly <= 2 && (3..=13).contains(&lx) {
+            color = Color::rgb(0xE8, 0x28, 0x28); // Mario red cap!
+        } else if (3..=7).contains(&ly) && (3..=12).contains(&lx) {
+            color = if (7..=9).contains(&lx) {
+                Color::rgb(0x20, 0x24, 0x30) // Badger eye stripe!
+            } else {
+                Color::rgb(0xFC, 0xFC, 0xFC)
+            };
+        } else if (8..=15).contains(&ly) && (3..=12).contains(&lx) {
+            color = if (lx == 6 || lx == 10) && ly == 10 {
+                Color::rgb(0xFF, 0xEC, 0x58) // Gold overall buttons!
+            } else {
+                Color::rgb(0x24, 0x58, 0xE0) // Royal blue overalls!
+            };
+        } else if (16..=19).contains(&ly) && ((3..=7).contains(&lx) || (9..=13).contains(&lx)) {
+            color = Color::rgb(0x78, 0x38, 0x14); // Boots!
+        }
+    }
+
+    // Grassy SNES ground band (y = 114..150).
+    if yi >= 114 {
+        color = if yi == 114 {
+            Color::rgb(0x08, 0x0A, 0x10)
+        } else if yi <= 116 {
+            Color::rgb(0x88, 0xF0, 0x68)
+        } else if yi <= 122 {
+            Color::rgb(0x38, 0xC0, 0x40)
+        } else if yi == 123 {
+            Color::rgb(0x08, 0x0A, 0x10)
+        } else {
+            Color::rgb(0xC8, 0x84, 0x44)
+        };
+    }
+
+    // Bold SNES title banner "SUPER BADGER" at bottom.
+    if let Some(c) = sample_cover_title(
+        "SUPER BADGER",
+        x,
+        y,
+        122,
+        3,
+        Color::rgb(0xFF, 0xE4, 0x38),
+        Color::rgb(0x98, 0x1C, 0x1C),
+    ) {
+        color = c;
+    }
+
+    color
+}
+
+// ---------------------------------------------------------------------------
+// Badger Alpine Preview Reel & Procedural Cover Art (240x150)
+// ---------------------------------------------------------------------------
+
+fn build_badger_alpine_screenshots() -> [BadgerAlpineSession; SCREENSHOT_COUNT] {
+    // Shot 1: Sunlit Badger Ridge carving right past alpine pines.
+    let mut shot0 =
+        BadgerAlpineSession::with_course(LanguageTag::EN, AlpineCourseId::BadgerRidge, 0, 0, 0);
+    let _ = shot0.handle_input(AppInput::ArrowRight);
+    for _ in 0..32 {
+        let _ = shot0.step_tick();
+    }
+
+    // Shot 2: Glacier Run high-speed aero tuck down the steep glacier slope.
+    let mut shot1 = BadgerAlpineSession::with_course(
+        LanguageTag::EN,
+        AlpineCourseId::GlacierRun,
+        1_250,
+        1_250,
+        0,
+    );
+    let _ = shot1.handle_input(AppInput::ArrowDown);
+    for _ in 0..48 {
+        let _ = shot1.step_tick();
+    }
+
+    // Shot 3: Yeti Summit dusk alpine jump over the black-diamond ridge.
+    let mut shot2 = BadgerAlpineSession::with_course(
+        LanguageTag::EN,
+        AlpineCourseId::YetiSummit,
+        3_400,
+        3_400,
+        0,
+    );
+    let _ = shot2.handle_input(AppInput::ArrowLeft);
+    for _ in 0..36 {
+        let _ = shot2.step_tick();
+    }
+    let _ = shot2.handle_input(AppInput::Char(' '));
+    for _ in 0..6 {
+        let _ = shot2.step_tick();
+    }
+
+    [shot0, shot1, shot2]
+}
+
+fn sample_badger_alpine_cover(x: u32, y: u32) -> Color {
+    let xi = x as i32;
+    let yi = y as i32;
+
+    // Crisp alpine zenith-to-horizon sky gradient.
+    let sky_top = Color::rgb(0x10, 0x3E, 0x9C);
+    let sky_bot = Color::rgb(0x8E, 0xD0, 0xFA);
+    let mut color = sky_top.lerp(sky_bot, y.min(72), 72);
+
+    // Bright alpine sun in upper right.
+    let sdx = xi - 196;
+    let sdy = yi - 24;
+    if sdx * sdx + sdy * sdy <= 81 {
+        color = Color::rgb(0xFF, 0xFA, 0xD2);
+    }
+
+    // Snow-capped alpine mountain range silhouette across the upper horizon.
+    let peak_a = 56 - (xi - 68).abs() * 2 / 3;
+    let peak_b = 52 - (xi - 148).abs() * 3 / 4;
+    let peak_c = 60 - (xi - 216).abs() * 2 / 3;
+    let ridge_y = peak_a.min(peak_b).min(peak_c);
+    if yi >= ridge_y && yi < 74 {
+        let depth = yi - ridge_y;
+        color = if depth < 10 {
+            Color::rgb(0xF6, 0xFA, 0xFF)
+        } else {
+            Color::rgb(0x62, 0x86, 0xB8)
+        };
+    }
+
+    // 3D perspective snow slope below y = 66 with alternating corduroy bands & red/blue piste edges.
+    if yi >= 66 {
+        let dy = (yi - 65).max(1);
+        let half_piste = (dy * 105) / 84 + 18;
+        let dx = (xi - 120).abs();
+        let band = ((dy / 9) & 1) == 0;
+        if (dx - half_piste).abs() <= 2 {
+            color = if band {
+                Color::rgb(0xE8, 0x2C, 0x38)
+            } else {
+                Color::rgb(0x1E, 0x72, 0xE8)
+            };
+        } else if dx < half_piste {
+            color = if band {
+                Color::rgb(0xF4, 0xF9, 0xFF)
+            } else {
+                Color::rgb(0xDE, 0xEC, 0xFC)
+            };
+        } else {
+            color = if band {
+                Color::rgb(0xB8, 0xD2, 0xEE)
+            } else {
+                Color::rgb(0xA4, 0xC0, 0xE2)
+            };
+        }
+    }
+
+    // Flanking snow-dusted alpine pine trees.
+    for (tx, ty, h) in [(36i32, 102i32, 34i32), (204, 106, 36)] {
+        let dx = (xi - tx).abs();
+        let dy = ty - yi;
+        if dy >= 0 && dy <= h {
+            let half = ((h - dy) * 14) / h.max(1);
+            if dx <= half {
+                color = if dy > (h * 7) / 10 {
+                    Color::rgb(0xF2, 0xF8, 0xFF)
+                } else {
+                    Color::rgb(0x16, 0x56, 0x32)
+                };
+            }
+        }
+    }
+
+    // Red & blue slalom gate poles flanking the carving Badger skier.
+    if (68..=104).contains(&yi) {
+        if (xi - 78).abs() <= 1 {
+            color = Color::rgb(0xE8, 0x2C, 0x38);
+        } else if (xi - 162).abs() <= 1 {
+            color = Color::rgb(0x1E, 0x72, 0xE8);
+        }
+    }
+
+    // Foreground carving Badger skier in red/gold alpine suit centered at (120, 96).
+    let sx = xi - 120;
+    let sy = yi - 96;
+    if (-16..=18).contains(&sx) && (-26..=16).contains(&sy) {
+        if (8..=15).contains(&sy) && ((sx + 5).abs() <= 1 || (sx - 5).abs() <= 1) {
+            color = Color::rgb(0x1A, 0x22, 0x34); // twin skis
+        } else if (-8..=7).contains(&sy) && sx.abs() <= 7 {
+            color = if sx.abs() <= 2 {
+                Color::rgb(0xF8, 0xFA, 0xFF)
+            } else {
+                Color::rgb(0xE8, 0x2C, 0x38)
+            };
+        } else if (-20..=-9).contains(&sy) && sx * sx + (sy + 14) * (sy + 14) <= 36 {
+            color = if sx.abs() <= 2 {
+                Color::rgb(0xF8, 0xFA, 0xFF)
+            } else {
+                Color::rgb(0x1E, 0x24, 0x32)
+            };
+        }
+    }
+
+    // Bold title banner "BADGER ALPINE" at the bottom.
+    if let Some(c) = sample_cover_title(
+        "BADGER ALPINE",
+        x,
+        y,
+        122,
+        3,
+        Color::rgb(0x38, 0xE8, 0xFF),
+        Color::rgb(0x0E, 0x28, 0x5E),
+    ) {
+        color = c;
+    }
+
+    color
 }

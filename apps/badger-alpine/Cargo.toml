@@ -1,0 +1,10 @@
+[package]
+name = "badger-alpine"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-heap, pure no_std, forbid(unsafe_code) 3D pseudo-3D alpine downhill skiing arcade game (Badger Alpine) for Badger OS"
+license = "MIT"
+
+[dependencies]
+badger-abi = { path = "../../libs/abi" }
+badger-compositor = { path = "../../libs/graphics" }

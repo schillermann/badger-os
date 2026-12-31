@@ -6,10 +6,16 @@ description = "Hardware-blind, pure no_std, forbid(unsafe_code) TV console deskt
 license = "MIT"
 
 [dependencies]
+astro-badger = { path = "../../apps/astro-badger" }
 badger-abi = { path = "../../libs/abi" }
+badger-alpine = { path = "../../apps/badger-alpine" }
 badger-compositor = { path = "../../libs/graphics" }
+badger-cycles = { path = "../../apps/badger-cycles" }
+badger-dig = { path = "../../apps/badger-dig" }
 badger-fall = { path = "../../apps/badger-fall" }
 badger-kart = { path = "../../apps/badger-kart" }
 badger-maze = { path = "../../apps/badger-maze" }
+badger-smash = { path = "../../apps/badger-smash" }
 badger-store = { path = "../../libs/store" }
 bomber-badger = { path = "../../apps/bomber-badger" }
+super-badger = { path = "../../apps/super-badger" }

@@ -1,0 +1,10 @@
+[package]
+name = "badger-cycles"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-heap, pure no_std, forbid(unsafe_code) 1-4 player neon Light Cycles arena game (Badger Cycles) for Badger OS"
+license = "MIT"
+
+[dependencies]
+badger-abi = { path = "../../libs/abi" }
+badger-compositor = { path = "../../libs/graphics" }

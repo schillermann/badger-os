@@ -93,6 +93,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "astro-badger"
+version = "0.1.0"
+dependencies = [
+ "badger-abi",
+ "badger-compositor",
+]
+
+[[package]]
 name = "badger-abi"
 version = "0.1.0"
 
@@ -104,6 +112,14 @@ dependencies = [
  "badger-dma",
  "badger-store",
  "badger-x86_64",
+]
+
+[[package]]
+name = "badger-alpine"
+version = "0.1.0"
+dependencies = [
+ "badger-abi",
+ "badger-compositor",
 ]
 
 [[package]]
@@ -156,18 +172,32 @@ dependencies = [
 name = "badger-console"
 version = "0.1.0"
 dependencies = [
+ "astro-badger",
  "badger-abi",
+ "badger-alpine",
  "badger-compositor",
+ "badger-cycles",
+ "badger-dig",
  "badger-fall",
  "badger-kart",
  "badger-maze",
+ "badger-smash",
  "badger-store",
  "bomber-badger",
+ "super-badger",
 ]
 
 [[package]]
 name = "badger-core"
 version = "0.1.0"
+
+[[package]]
+name = "badger-cycles"
+version = "0.1.0"
+dependencies = [
+ "badger-abi",
+ "badger-compositor",
+]
 
 [[package]]
 name = "badger-desktop"
@@ -198,6 +228,14 @@ dependencies = [
  "badger-intent",
  "badger-text",
  "badger-workspace",
+]
+
+[[package]]
+name = "badger-dig"
+version = "0.1.0"
+dependencies = [
+ "badger-abi",
+ "badger-compositor",
 ]
 
 [[package]]
@@ -343,6 +381,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "badger-smash"
+version = "0.1.0"
+dependencies = [
+ "badger-abi",
+ "badger-compositor",
+]
+
+[[package]]
 name = "badger-storage"
 version = "0.1.0"
 dependencies = [
@@ -454,6 +500,14 @@ dependencies = [
  "adapter-x86_64",
  "badger-core",
  "badger-x86_64",
+]
+
+[[package]]
+name = "super-badger"
+version = "0.1.0"
+dependencies = [
+ "badger-abi",
+ "badger-compositor",
 ]
 
 [[package]]

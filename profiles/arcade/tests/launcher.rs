@@ -65,7 +65,9 @@ fn layout_keeps_square_tiles_within_tv_bounds_at_720p_and_360p() {
         let side = layout.square_tile_size();
         assert!(side >= 80);
         for i in 0..GameId::ALL.len() {
-            let tile = layout.grid_tile_placement(i, 0, 0).unwrap();
+            let row = i / badger_console::GRID_COLUMNS;
+            let scroll_row = row.saturating_sub(badger_console::GRID_VISIBLE_ROWS - 1);
+            let tile = layout.grid_tile_placement(i, i, scroll_row).unwrap();
             assert_eq!(tile.outer().width(), tile.outer().height());
             assert_eq!(tile.outer().width(), side);
             assert!(tile.outer().right() <= w);
