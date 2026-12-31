@@ -26,7 +26,8 @@ pub mod ui;
 
 pub use engine::{
     BadgerKartSession, GamePhase, ACTION_CLASS_NEXT, ACTION_NEXT_RACE, ACTION_RESET_CUP,
-    ACTION_SHOW_ITEMS, ACTION_START_PAUSE, ACTION_TOGGLE_MUTE, ACTION_TRACK_NEXT, STEP_INTERVAL_MS,
+    ACTION_SHOW_CONTROLS, ACTION_SHOW_ITEMS, ACTION_START_PAUSE, ACTION_TOGGLE_MUTE,
+    ACTION_TRACK_NEXT, STEP_INTERVAL_MS,
 };
 pub use entity::{
     racer_outfit, ControllerKind, Hazard, HazardKind, ItemKind, Kart, KartInput, RaceClass,
@@ -38,7 +39,7 @@ pub use track::{
     ItemBoxSpawn, SceneryProp, TileKind, TrackId, TrackMap, TrackTheme, Waypoint, MAX_ITEM_BOXES,
     SURFACE_HEIGHT, SURFACE_WIDTH, TRACK_COLS, TRACK_ROWS, WAYPOINT_COUNT,
 };
-pub use ui::{BadgerKartStrings, BadgerKartUi, ITEM_GUIDE_ENTRIES};
+pub use ui::{BadgerKartStrings, BadgerKartUi, CONTROLS_GUIDE_ENTRIES, ITEM_GUIDE_ENTRIES};
 
 #[cfg(test)]
 mod tests {
@@ -214,21 +215,52 @@ mod tests {
     }
 
     #[test]
-    fn setup_menu_starts_race_on_button_3() {
+    fn setup_menu_only_starts_race_when_start_button_is_clicked() {
         const B1_MASK: u16 = 1 << 0;
         const B3_MASK: u16 = 1 << 2;
+        const B10_MASK: u16 = 1 << 9;
 
         let mut session = BadgerKartSession::with_language_and_gamepads(LanguageTag::DE, 0b0001);
         assert_eq!(session.phase(), GamePhase::Setup);
+        assert_eq!(session.setup_focus(), 0);
 
-        // Button 1 must not start the race from the setup menu.
+        // On TRACK (row 0), B1, B3, B10, Enter, and Space must NOT start the race.
         assert!(!session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, B1_MASK))));
+        session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, 0)));
+        assert!(!session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, B3_MASK))));
+        session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, 0)));
+        assert!(!session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, B10_MASK))));
+        session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, 0)));
+        assert!(!session.handle_input(AppInput::Enter));
+        assert!(!session.handle_input(AppInput::Char(' ')));
         assert_eq!(session.phase(), GamePhase::Setup);
 
-        // Release and press Button 3 -> starts the race countdown.
+        // On CLASS (row 1), B3 and Enter must NOT start the race either.
+        assert!(session.handle_input(AppInput::ArrowDown));
+        assert_eq!(session.setup_focus(), 1);
+        assert!(!session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, B3_MASK))));
         session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, 0)));
+        assert!(!session.handle_input(AppInput::Enter));
+        assert_eq!(session.phase(), GamePhase::Setup);
+
+        // Navigate to START button (row 4): CLASS (1) -> ITEMS (2) -> CONTROLS (3) -> START (4).
+        assert!(session.handle_input(AppInput::ArrowDown));
+        assert_eq!(session.setup_focus(), 2);
+        assert!(session.handle_input(AppInput::ArrowDown));
+        assert_eq!(session.setup_focus(), 3);
+        assert!(session.handle_input(AppInput::ArrowDown));
+        assert_eq!(session.setup_focus(), 4);
+
+        // Pressing B3 on START begins the race countdown.
         assert!(session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, B3_MASK))));
         assert!(matches!(session.phase(), GamePhase::Countdown { .. }));
+
+        // Keyboard Enter on START also starts the race.
+        let mut kb = BadgerKartSession::with_language_and_gamepads(LanguageTag::EN, 0);
+        assert!(kb.handle_input(AppInput::ArrowUp)); // wraps from 0 -> 4 (START)
+        assert_eq!(kb.setup_focus(), 4);
+        assert!(kb.handle_input(AppInput::Enter));
+        assert!(matches!(kb.phase(), GamePhase::Countdown { .. }));
 
         let de = BadgerKartStrings::for_language(LanguageTag::DE);
         let en = BadgerKartStrings::for_language(LanguageTag::EN);
@@ -275,7 +307,11 @@ mod tests {
         let Some(HudOverlay::MatchSetup(setup)) = setup_hud.overlay() else {
             panic!("expected MatchSetup overlay in Setup phase");
         };
-        assert_eq!(setup.action_button(), Some("ITEMS"));
+        let buttons = setup.action_buttons();
+        assert_eq!(buttons.len(), 3);
+        assert_eq!(buttons[0].as_str(), "ITEMS");
+        assert_eq!(buttons[1].as_str(), "CONTROLS");
+        assert_eq!(buttons[2].as_str(), "START");
 
         // Navigate down twice: TRACK (0) -> CLASS (1) -> ITEMS (2).
         assert!(session.handle_input(AppInput::ArrowDown));
@@ -326,6 +362,59 @@ mod tests {
         assert!(session.handle_input(AppInput::Action(ACTION_SHOW_ITEMS)));
         assert_eq!(session.phase(), GamePhase::Items);
         assert!(session.handle_input(AppInput::Action(ACTION_SHOW_ITEMS)));
+        assert_eq!(session.phase(), GamePhase::Setup);
+    }
+
+    #[test]
+    fn setup_menu_controls_button_opens_controls_guide_and_returns() {
+        use badger_compositor::HudOverlay;
+
+        const B2_MASK: u16 = 1 << 1;
+        const B3_MASK: u16 = 1 << 2;
+
+        let mut session = BadgerKartSession::with_language_and_gamepads(LanguageTag::DE, 0b0001);
+        assert_eq!(session.phase(), GamePhase::Setup);
+
+        // Navigate down three times: TRACK (0) -> CLASS (1) -> ITEMS (2) -> CONTROLS (3).
+        assert!(session.handle_input(AppInput::ArrowDown));
+        assert!(session.handle_input(AppInput::ArrowDown));
+        assert!(session.handle_input(AppInput::ArrowDown));
+        assert_eq!(session.setup_focus(), 3);
+
+        // Press B3 on CONTROLS button -> opens GamePhase::Controls.
+        assert!(session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, B3_MASK))));
+        assert_eq!(session.phase(), GamePhase::Controls);
+
+        let controls_hud = session
+            .game_hud(BADGER_KART_SURFACE_ID)
+            .expect("controls hud must be present");
+        let Some(HudOverlay::InfoList(list)) = controls_hud.overlay() else {
+            panic!("expected InfoList overlay in Controls phase");
+        };
+        assert_eq!(list.title(), "CONTROLS");
+        assert_eq!(list.entries().len(), CONTROLS_GUIDE_ENTRIES.len());
+        assert_eq!(list.entries()[0].name(), "STEER");
+        assert_eq!(list.entries()[1].name(), "ACCELERATE");
+        assert!(list.entries()[1].description().contains("R2"));
+        assert_eq!(list.entries()[2].name(), "BRAKE / REVERSE");
+        assert!(list.entries()[2].description().contains("L2"));
+        assert_eq!(list.entries()[3].name(), "HOP & DRIFT");
+        assert_eq!(list.entries()[4].name(), "USE ITEM");
+
+        // Release and press B2 -> returns to Setup with focus preserved on CONTROLS (3).
+        session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, 0)));
+        assert!(session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, B2_MASK))));
+        assert_eq!(session.phase(), GamePhase::Setup);
+        assert_eq!(session.setup_focus(), 3);
+
+        // Keyboard Enter on CONTROLS opens it, Escape closes it, and Desktop Action toggles it.
+        assert!(session.handle_input(AppInput::Enter));
+        assert_eq!(session.phase(), GamePhase::Controls);
+        assert!(session.handle_input(AppInput::Escape));
+        assert_eq!(session.phase(), GamePhase::Setup);
+        assert!(session.handle_input(AppInput::Action(ACTION_SHOW_CONTROLS)));
+        assert_eq!(session.phase(), GamePhase::Controls);
+        assert!(session.handle_input(AppInput::Action(ACTION_SHOW_CONTROLS)));
         assert_eq!(session.phase(), GamePhase::Setup);
     }
 

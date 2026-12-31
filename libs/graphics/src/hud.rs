@@ -561,13 +561,18 @@ impl HudSetupOption {
     }
 }
 
+/// Maximum number of centered action buttons below the two selectors in [`HudMatchSetup`].
+pub const MAX_HUD_SETUP_ACTIONS: usize = 4;
+
 /// Cohesive value object describing a pre-match setup modal (e.g. track/stage + class/max wins)
-/// with an optional third action button (e.g. `ITEMS`).
+/// with up to [`MAX_HUD_SETUP_ACTIONS`] optional action buttons (e.g. `ITEMS`, `CONTROLS`,
+/// `START`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HudMatchSetup {
     title: HudText,
     options: [HudSetupOption; 2],
-    action_button: Option<HudText>,
+    action_buttons: [HudText; MAX_HUD_SETUP_ACTIONS],
+    action_count: u8,
     hint: HudText,
     focused_row: u8,
 }
@@ -584,16 +589,21 @@ impl HudMatchSetup {
         Self {
             title,
             options,
-            action_button: None,
+            action_buttons: [HudText::empty(); MAX_HUD_SETUP_ACTIONS],
+            action_count: 0,
             hint,
             focused_row,
         }
     }
 
-    /// Returns a copy adding a centered third action button row below the two selectors.
+    /// Returns a copy appending a centered action button row below the two selectors.
     #[must_use]
     pub const fn with_action_button(mut self, label: HudText) -> Self {
-        self.action_button = Some(label);
+        let idx = self.action_count as usize;
+        if idx < MAX_HUD_SETUP_ACTIONS {
+            self.action_buttons[idx] = label;
+            self.action_count += 1;
+        }
         self
     }
 
@@ -609,13 +619,13 @@ impl HudMatchSetup {
         &self.options
     }
 
-    /// Optional centered third action button label (row `2`).
+    /// Centered action buttons appended below the two selector rows (starting at row `2`).
     #[must_use]
-    pub fn action_button(&self) -> Option<&str> {
-        self.action_button.as_ref().map(HudText::as_str)
+    pub fn action_buttons(&self) -> &[HudText] {
+        &self.action_buttons[..usize::from(self.action_count)]
     }
 
-    /// Active focused row (`0`, `1`, or `2` when an action button is present).
+    /// Active focused row (`0`, `1`, or `2..2 + action_buttons().len()`).
     #[must_use]
     pub const fn focused_row(&self) -> u8 {
         self.focused_row
@@ -1613,11 +1623,11 @@ impl GameHudPainter {
                 + font.measure_width(bracketed.as_str());
             content_w = content_w.max(row_content_w + btn_pad_x * 2);
         }
-        if let Some(action) = setup.action_button {
+        for action in setup.action_buttons() {
             content_w = content_w.max(font.measure_width(action.as_str()) + btn_pad_x * 2);
         }
 
-        let row_count = setup.options.len() as u32 + u32::from(setup.action_button.is_some());
+        let row_count = (setup.options.len() + setup.action_buttons().len()) as u32;
         let metrics = ModalMetrics::for_rows(play, content_w, row_count, s);
         ModalCard::new(
             metrics,
@@ -1652,8 +1662,8 @@ impl GameHudPainter {
             font.paint_text(fb, vx, ty, val_text.as_str(), frame.text_color());
         }
 
-        if let Some(action) = setup.action_button {
-            let idx = setup.options.len();
+        for (action_idx, action) in setup.action_buttons().iter().enumerate() {
+            let idx = setup.options.len() + action_idx;
             let is_focused = usize::from(setup.focused_row) == idx;
             let row_rect = metrics.row_rect(idx as u32, s);
             let frame = ModalButtonFrame::standard(row_rect, is_focused);
@@ -3100,10 +3110,12 @@ mod tests {
                             HudText::from_str_lossy("100CC"),
                         ),
                     ],
-                    HudText::from_str_lossy("ENTER/B3 RACE  ARROWS SELECT"),
+                    HudText::from_str_lossy("ARROWS SELECT  ENTER/B3 OK"),
                     focus,
                 )
-                .with_action_button(HudText::from_str_lossy("ITEMS")),
+                .with_action_button(HudText::from_str_lossy("ITEMS"))
+                .with_action_button(HudText::from_str_lossy("CONTROLS"))
+                .with_action_button(HudText::from_str_lossy("START")),
             ))
         };
 
@@ -3131,9 +3143,15 @@ mod tests {
         fb.fill_rect(Rect::new(0, 0, 640, 360), Color::rgb(0, 0, 0));
         GameHudPainter::new(layout).paint(&mut fb, &make_setup(2));
         let y2 = focus_y(&fb);
+        fb.fill_rect(Rect::new(0, 0, 640, 360), Color::rgb(0, 0, 0));
+        GameHudPainter::new(layout).paint(&mut fb, &make_setup(3));
+        let y3 = focus_y(&fb);
+        fb.fill_rect(Rect::new(0, 0, 640, 360), Color::rgb(0, 0, 0));
+        GameHudPainter::new(layout).paint(&mut fb, &make_setup(4));
+        let y4 = focus_y(&fb);
         assert!(
-            y2 > y1,
-            "focused_row=2 (action button) must highlight below focused_row=1"
+            y2 > y1 && y3 > y2 && y4 > y3,
+            "action button rows 2, 3, 4 must highlight progressively lower: y1={y1}, y2={y2}, y3={y3}, y4={y4}"
         );
 
         const ENTRIES: &[HudInfoEntry] = &[

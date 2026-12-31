@@ -9,7 +9,8 @@ use badger_compositor::{
 
 use crate::engine::{
     BadgerKartSession, GamePhase, ACTION_CLASS_NEXT, ACTION_NEXT_RACE, ACTION_RESET_CUP,
-    ACTION_SHOW_ITEMS, ACTION_START_PAUSE, ACTION_TOGGLE_MUTE, ACTION_TRACK_NEXT,
+    ACTION_SHOW_CONTROLS, ACTION_SHOW_ITEMS, ACTION_START_PAUSE, ACTION_TOGGLE_MUTE,
+    ACTION_TRACK_NEXT,
 };
 use crate::entity::racer_outfit;
 use crate::mode7::BADGER_KART_SURFACE_ID;
@@ -65,13 +66,36 @@ pub const ITEM_GUIDE_ENTRIES: &[HudInfoEntry] = &[
     ),
 ];
 
+/// English controls reference entries displayed in the Badger Kart Controls modal.
+pub const CONTROLS_GUIDE_ENTRIES: &[HudInfoEntry] = &[
+    HudInfoEntry::new(
+        "STEER",
+        "D-Pad / Stick Left-Right, A/D, Arrows",
+        ACCENT_LIGHTNING,
+    ),
+    HudInfoEntry::new("ACCELERATE", "R2 trigger, Up or W", ACCENT_SHELL),
+    HudInfoEntry::new("BRAKE / REVERSE", "L2, B4, Down or S", ACCENT_RED_SHELL),
+    HudInfoEntry::new(
+        "HOP & DRIFT",
+        "B2, R1 or Space (hold for Mini-Turbo)",
+        ACCENT_GOLD,
+    ),
+    HudInfoEntry::new("USE ITEM", "B3, L1, E or X", ACCENT_FEATHER),
+    HudInfoEntry::new("PAUSE", "B10 (Start), P or Enter", ACCENT_GHOST),
+    HudInfoEntry::new(
+        "RACE SETUP / MUTE",
+        "B9 (Select) or R, M toggles sound",
+        ACCENT_BANANA,
+    ),
+];
+
 const EN_HINTS: &[KeyHint] = &[
     KeyHint::new("Left/Right / A/D", "Steer"),
     KeyHint::new("Up/W / R2", "Accelerate"),
-    KeyHint::new("Down/S / L2/B4", "Brake"),
+    KeyHint::new("Down/S / L2/B4", "Brake / Reverse"),
     KeyHint::new("Space / B2/R1", "Hop & Drift"),
-    KeyHint::new("E / B3/L1", "Use Item"),
-    KeyHint::new("Enter / P", "Start / Pause"),
+    KeyHint::new("E/X / B3/L1", "Use Item"),
+    KeyHint::new("P / Enter / B10", "Pause / Confirm"),
     KeyHint::new("R / B9", "Race Setup"),
     KeyHint::new("M", "Sound On/Off"),
 ];
@@ -79,10 +103,10 @@ const EN_HINTS: &[KeyHint] = &[
 const DE_HINTS: &[KeyHint] = &[
     KeyHint::new("Links/Rechts / A/D", "Lenken"),
     KeyHint::new("Hoch/W / R2", "Gas geben"),
-    KeyHint::new("Runter/S / L2/B4", "Bremsen"),
+    KeyHint::new("Runter/S / L2/B4", "Bremsen / Rueckwaerts"),
     KeyHint::new("Leertaste / B2/R1", "Huepfen & Drift"),
-    KeyHint::new("E / B3/L1", "Item nutzen"),
-    KeyHint::new("Enter / P", "Start / Pause"),
+    KeyHint::new("E/X / B3/L1", "Item nutzen"),
+    KeyHint::new("P / Enter / B10", "Pause / Bestaetigen"),
     KeyHint::new("R / B9", "Renn-Setup"),
     KeyHint::new("M", "Ton Ein/Aus"),
 ];
@@ -95,6 +119,8 @@ pub struct BadgerKartStrings {
     pub track_label: &'static str,
     pub class_label: &'static str,
     pub items_button: &'static str,
+    pub controls_button: &'static str,
+    pub start_button: &'static str,
     pub setup_hint: &'static str,
     pub paused: &'static str,
     pub next_race: &'static str,
@@ -119,7 +145,9 @@ impl BadgerKartStrings {
                 track_label: "STRECKE",
                 class_label: "KLASSE",
                 items_button: "ITEMS",
-                setup_hint: "ENTER/B3 START  PFEILE WAHL",
+                controls_button: "CONTROLS",
+                start_button: "START",
+                setup_hint: "PFEILE WAHL  ENTER/B3 OK",
                 paused: "PAUSE",
                 next_race: "Naechstes Rennen",
                 reset_cup: "Neuer Cup",
@@ -138,7 +166,9 @@ impl BadgerKartStrings {
                 track_label: "TRACK",
                 class_label: "CLASS",
                 items_button: "ITEMS",
-                setup_hint: "ENTER/B3 RACE  ARROWS SELECT",
+                controls_button: "CONTROLS",
+                start_button: "START",
+                setup_hint: "ARROWS SELECT  ENTER/B3 OK",
                 paused: "PAUSED",
                 next_race: "Next Race",
                 reset_cup: "New Cup",
@@ -177,6 +207,15 @@ impl BadgerKartStrings {
             _ => ShortcutSheet::new("Badger Kart – Controls", EN_HINTS),
         }
     }
+}
+
+const fn info_overlay(title: &'static str, entries: &'static [HudInfoEntry]) -> HudOverlay {
+    HudOverlay::InfoList(HudInfoList::new(
+        title,
+        "B2: BACK",
+        "B2 / ENTER: BACK",
+        entries,
+    ))
 }
 
 /// Declarative Desktop [`UiTreeSource`] and compositor [`GameHud`] view for [`BadgerKartSession`].
@@ -223,14 +262,12 @@ impl<'a> BadgerKartUi<'a> {
                     HudText::from_str_lossy(s.setup_hint),
                     self.session.setup_focus(),
                 )
-                .with_action_button(HudText::from_str_lossy(s.items_button)),
+                .with_action_button(HudText::from_str_lossy(s.items_button))
+                .with_action_button(HudText::from_str_lossy(s.controls_button))
+                .with_action_button(HudText::from_str_lossy(s.start_button)),
             )),
-            GamePhase::Items => Some(HudOverlay::InfoList(HudInfoList::new(
-                "ITEMS",
-                "B2: BACK",
-                "B2 / ENTER: BACK",
-                ITEM_GUIDE_ENTRIES,
-            ))),
+            GamePhase::Items => Some(info_overlay("ITEMS", ITEM_GUIDE_ENTRIES)),
+            GamePhase::Controls => Some(info_overlay("CONTROLS", CONTROLS_GUIDE_ENTRIES)),
             GamePhase::Paused => Some(HudOverlay::Banner {
                 title: HudText::from_str_lossy(s.paused),
                 accent: ACCENT_GOLD,
@@ -258,7 +295,7 @@ impl UiTreeSource for BadgerKartUi<'_> {
         let lang = self.session.language();
         let s = BadgerKartStrings::for_language(lang);
         let primary_label = match self.session.phase() {
-            GamePhase::Setup | GamePhase::Items => s.start,
+            GamePhase::Setup | GamePhase::Items | GamePhase::Controls => s.start,
             GamePhase::Paused => s.resume,
             GamePhase::RaceOver { .. } => s.next_race,
             GamePhase::CupOver { .. } => s.reset_cup,
@@ -299,6 +336,7 @@ impl UiTreeSource for BadgerKartUi<'_> {
                 UiNode::action(self.session.race_class().label(), ACTION_CLASS_NEXT)?,
             )?
             .with(1, UiNode::action(s.items_button, ACTION_SHOW_ITEMS)?)?
+            .with(1, UiNode::action(s.controls_button, ACTION_SHOW_CONTROLS)?)?
             .with(1, UiNode::action(sound_label, ACTION_TOGGLE_MUTE)?)
     }
 }
