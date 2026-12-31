@@ -13,6 +13,7 @@ use crate::boot_slot::{
 };
 use crate::policy::WorkspacePolicyAudit;
 use crate::task::{AnnouncedTask, DynamicProcess, StaticProcess, Task, TaskPipeline, TimedTask};
+use crate::test_runner::{TestRunner, TestSelection};
 
 /// Polymorphic Cargo artifact profile contract replacing boolean/enum flag branching.
 pub trait ArtifactProfile {
@@ -1487,60 +1488,23 @@ impl Task for WorkspaceCheck<'_> {
     }
 }
 
-/// Envelope executing deterministic host unit tests (`badger-core`, `adapter-linux-sim`, `xtask`).
+/// Envelope executing deterministic host unit tests (`badger-core`, `adapter-linux-sim`, `xtask`)
+/// via `cargo-nextest` (failure-only output) when installed, or quiet `cargo test -q`.
 pub struct HostSuite<'a> {
-    inner: StaticProcess<'a>,
+    workspace: &'a Path,
 }
 
 impl<'a> HostSuite<'a> {
-    const fn from_inner(inner: StaticProcess<'a>) -> Self {
-        Self { inner }
-    }
-
-    /// Secondary constructor running host unit tests across workspace crates.
+    /// Code-free constructor running host unit tests across workspace crates.
+    #[must_use]
     pub const fn new(workspace: &'a Path) -> Self {
-        Self::from_inner(StaticProcess::new(
-            workspace,
-            "cargo",
-            &[
-                "test",
-                "--workspace",
-                "--exclude",
-                "adapter-aarch64",
-                "--exclude",
-                "adapter-riscv64",
-                "--exclude",
-                "adapter-rpi-zero",
-                "--exclude",
-                "adapter-x86_64",
-                "--exclude",
-                "boot-limine-x86_64",
-                "--exclude",
-                "boot-uefi-x86_64",
-                "--exclude",
-                "badger-app-demo-calc",
-                "--exclude",
-                "badger-app-demo-echo",
-                "--exclude",
-                "badger-app-ipc-client",
-                "--exclude",
-                "badger-app-ipc-server",
-                "--exclude",
-                "badger-driver-pl011",
-                "--exclude",
-                "badger-driver-rpi-sd",
-                "--exclude",
-                "badger-driver-virtio-blk",
-                "--exclude",
-                "badger-driver-virtio-net",
-            ],
-        ))
+        Self { workspace }
     }
 }
 
 impl Task for HostSuite<'_> {
     fn perform(&self) -> Result<(), String> {
-        self.inner.perform()
+        TestRunner::detect(self.workspace).run(self.workspace, &TestSelection::AllHost)
     }
 }
 

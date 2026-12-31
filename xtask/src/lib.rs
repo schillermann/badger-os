@@ -8,6 +8,7 @@ pub mod cli;
 pub mod policy;
 pub mod qemu;
 pub mod task;
+pub mod test_runner;
 
 pub use cargo::{
     ArtifactProfile, Bootx64PayloadSource, ClippyAudit, DebugProfile, FallbackPeStubPayload,
@@ -30,4 +31,7 @@ pub use qemu::{
 pub use task::{
     AnnouncedTask, DynamicProcess, FakeTask, RetriedTask, Sequence, StaticProcess, Task,
     TaskOutcome, TimedTask,
+};
+pub use test_runner::{
+    AffectedSelection, ChangedHostSuite, TestRunner, TestSelection, WorkspaceCrate, WorkspaceGraph,
 };

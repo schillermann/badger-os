@@ -16,6 +16,7 @@ use crate::qemu::{
     QemuX86Machine, QemuX86SmokeTest,
 };
 use crate::task::{AnnouncedTask, Sequence, Task, TaskPipeline, TimedTask};
+use crate::test_runner::ChangedHostSuite;
 
 const MANUAL_TEXT: &str = "\
 Badger OS xtask automation
@@ -50,6 +51,7 @@ SUBCOMMANDS:
     shell         Launch the interactive Badger OS shell natively on Linux via `adapter-linux-sim`
     desktop       Launch the keyboard-first Classic PC desktop prototype (`badger-desktop-shell`)
     test          Run fmt, clippy, build policies, host tests, Linux sim, AArch64/RISC-V builds & QEMU smoke tests
+    test-changed  Run only host tests affected by current git changes (+ reverse-deps) with failure-only output
     verify-host   Fast host verification (fmt, policy, host tests, host + adapter-x86_64 clippy)
     lint          Run formatting (`cargo fmt --check`), Clippy (`-D warnings`) & build policy audits
     policy        Verify build-time security policies (`#![forbid(unsafe_code)]`, `badger-dma`, `#![no_std]`)
@@ -323,6 +325,11 @@ impl<'a> CliTask<'a> {
                 ];
                 TimedTask::new("verification suite", TaskPipeline::new(&steps)).perform()
             }
+            "test-changed" => TimedTask::new(
+                "changed host tests",
+                ChangedHostSuite::new(self.workspace),
+            )
+            .perform(),
             "verify-host" => TimedTask::new(
                 "host verification",
                 HostVerifyGate::new(self.workspace),
@@ -416,6 +423,7 @@ mod tests {
         assert!(text.contains("usb-image"));
         assert!(text.contains("run-limine-x86_64"));
         assert!(text.contains("smoke-limine-x86_64"));
+        assert!(text.contains("test-changed"));
         assert!(text.contains("verify-host"));
     }
 

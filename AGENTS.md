@@ -77,13 +77,14 @@ Jump straight to the owning module before scanning the workspace:
 - **Desktop Session / Focus / Intent / Apps:** `services/desktop/src/{gate.rs,session.rs,intent.rs,apps.rs}`, `services/intent/`, `services/workspace/`
 - **Compositor Rendering Layers & Surfaces:** `services/compositor/src/{surface.rs,font.rs,theme.rs,layer/,scene/}`
 - **Host Integration Tests (`adapter-linux-sim`):** `kernel/adapters/linux-sim/src/platform/tests/{core_ipc.rs,drivers_dma.rs,storage_services.rs,desktop_ui.rs,x86_64.rs}`
-- **Build & Policy Automation:** `xtask/src/{cli.rs,cargo.rs,policy.rs,qemu.rs}`
+- **Build & Policy Automation:** `xtask/src/{cli.rs,cargo.rs,policy.rs,qemu.rs,test_runner.rs}`
 - **Real-Hardware Debugging Playbook (A/B, bisection, wire-exact refactors):** `docs/hardware/DEBUGGING_PLAYBOOK.md`
 
 ---
 
 ## 4. Verification Checklist Before Finishing Code Changes
 
-- **Fast all-in-one host check (recommended during iteration):** `cargo xtask verify-host` *(runs `cargo fmt --check`, `cargo xtask policy`, host `cargo test`, and host + `adapter-x86_64` `cargo clippy -D warnings`)*
+- **Fast incremental test loop (recommended during iteration):** `cargo xtask test-changed` *(runs only host crates affected by current `git` changes + transitive reverse-dependencies, using `cargo-nextest` failure-only output if installed or quiet `cargo test -q` otherwise)*
+- **Full host verification gate (required before finishing):** `cargo xtask verify-host` *(runs `cargo fmt --check`, `cargo xtask policy`, full host tests with compact failure-only output, and host + `adapter-x86_64` `cargo clippy -D warnings`)*
 - **Full cross-target lint (when bare-metal targets are installed):** `cargo xtask lint`
 - **Limine x86_64 ELF64 / USB ISO build:** `cargo xtask build-limine-x86_64 --release` / `cargo xtask usb-image --release`
