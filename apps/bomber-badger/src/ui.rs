@@ -12,7 +12,7 @@ use crate::engine::{
     ACTION_START_PAUSE, ACTION_TOGGLE_MUTE, ACTION_WINS_DEC, ACTION_WINS_INC,
 };
 use crate::entity::ControllerKind;
-use crate::render::{
+use crate::scene::{
     BOMBER_BADGER_SURFACE_ID, BOMBER_ROSTER_SURFACE_ID, ROSTER_SURFACE_HEIGHT, ROSTER_SURFACE_WIDTH,
 };
 

@@ -13,7 +13,7 @@ pub mod ai;
 pub mod arena;
 pub mod engine;
 pub mod entity;
-pub mod render;
+pub mod scene;
 pub mod sound;
 pub mod ui;
 
@@ -31,7 +31,7 @@ pub use entity::{
     Bomb, CellEffect, ControllerKind, EffectGrid, Flame, FlameKind, Player, PlayerLife,
     PlayerStats, MAX_PLAYERS,
 };
-pub use render::{
+pub use scene::{
     BOMBER_BADGER_SURFACE_ID, BOMBER_ROSTER_SURFACE_ID, ROSTER_SURFACE_HEIGHT, ROSTER_SURFACE_WIDTH,
 };
 pub use sound::{BomberBadgerSynth, SoundToggle};
