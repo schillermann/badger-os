@@ -47,7 +47,7 @@ fn menu_actions_expose_english_labels_and_mode_specific_lists() {
 }
 
 #[test]
-fn select_opens_launcher_menu_ignores_unrelated_buttons_and_back_closes_it() {
+fn select_opens_launcher_menu_ignores_unrelated_buttons_and_select_or_back_closes_it() {
     let mut session = ConsoleSession::new();
     let (launcher_plain, _) = render_checksum(&session, 640, 360);
 
@@ -58,17 +58,24 @@ fn select_opens_launcher_menu_ignores_unrelated_buttons_and_back_closes_it() {
     assert_eq!(bg_menu, Color::rgb(0, 0, 0));
     assert_ne!(launcher_plain, launcher_menu_0);
 
-    for ignored in [PAD_SELECT, pad_button(1), pad_button(4), PAD_START] {
+    for ignored in [pad_button(1), pad_button(4), PAD_START] {
         assert!(!tap(&mut session, ignored));
         assert_eq!(session.modal(), ConsoleModal::Menu { selected: 0 });
     }
 
+    // Pressing Select again closes the open modal.
+    assert!(tap(&mut session, PAD_SELECT));
+    assert_eq!(session.modal(), ConsoleModal::None);
+
+    // Re-open with Select, then close with Back (B2).
+    assert!(tap(&mut session, PAD_SELECT));
+    assert_eq!(session.modal(), ConsoleModal::Menu { selected: 0 });
     assert!(tap(&mut session, PAD_BACK));
     assert_eq!(session.modal(), ConsoleModal::None);
 }
 
 #[test]
-fn controls_modal_opens_from_menu_and_only_back_returns_to_menu() {
+fn controls_modal_opens_from_menu_back_returns_to_menu_and_select_closes() {
     let mut session = ConsoleSession::new();
     assert!(tap(&mut session, PAD_SELECT));
     let (menu_0, _) = render_checksum(&session, 640, 360);
@@ -87,13 +94,7 @@ fn controls_modal_opens_from_menu_and_only_back_returns_to_menu() {
     );
     assert!(session.is_help_open());
 
-    for ignored in [
-        PAD_SELECT,
-        pad_button(1),
-        PAD_CONFIRM,
-        pad_button(4),
-        PAD_START,
-    ] {
+    for ignored in [pad_button(1), PAD_CONFIRM, pad_button(4), PAD_START] {
         assert!(!tap(&mut session, ignored));
         assert_eq!(
             session.modal(),
@@ -105,10 +106,16 @@ fn controls_modal_opens_from_menu_and_only_back_returns_to_menu() {
 
     assert!(tap(&mut session, PAD_BACK));
     assert_eq!(session.modal(), ConsoleModal::Menu { selected: 1 });
+
+    // Re-open Controls and verify Select closes the modal completely.
+    assert!(tap(&mut session, PAD_CONFIRM));
+    assert!(session.is_help_open());
+    assert!(tap(&mut session, PAD_SELECT));
+    assert_eq!(session.modal(), ConsoleModal::None);
 }
 
 #[test]
-fn about_modal_opens_from_menu_and_only_back_returns_to_menu() {
+fn about_modal_opens_from_menu_back_returns_to_menu_and_select_closes() {
     let mut session = ConsoleSession::new();
     assert!(tap(&mut session, PAD_SELECT));
     assert!(tap(&mut session, PAD_DOWN));
@@ -119,19 +126,19 @@ fn about_modal_opens_from_menu_and_only_back_returns_to_menu() {
     assert_eq!(session.modal(), ConsoleModal::About);
     assert!(session.is_about_open());
 
-    for ignored in [
-        PAD_SELECT,
-        pad_button(1),
-        PAD_CONFIRM,
-        pad_button(4),
-        PAD_START,
-    ] {
+    for ignored in [pad_button(1), PAD_CONFIRM, pad_button(4), PAD_START] {
         assert!(!tap(&mut session, ignored));
         assert_eq!(session.modal(), ConsoleModal::About);
     }
 
     assert!(tap(&mut session, PAD_BACK));
     assert_eq!(session.modal(), ConsoleModal::Menu { selected: 2 });
+
+    // Re-open About and verify Select closes the modal completely.
+    assert!(tap(&mut session, PAD_CONFIRM));
+    assert_eq!(session.modal(), ConsoleModal::About);
+    assert!(tap(&mut session, PAD_SELECT));
+    assert_eq!(session.modal(), ConsoleModal::None);
 }
 
 #[test]
@@ -152,42 +159,42 @@ fn power_off_menu_action_sets_one_shot_power_off_request() {
 }
 
 #[test]
-fn in_game_select_opens_game_controls_and_second_select_opens_game_menu() {
+fn in_game_select_toggles_game_menu_and_closes_any_open_modal() {
     let mut session = ConsoleSession::new();
     session.launch_selected();
     assert_eq!(session.mode(), ConsoleMode::Playing(GameId::BadgerMaze));
 
     let (play_plain, _) = render_checksum(&session, 640, 360);
     assert!(tap(&mut session, PAD_SELECT));
-    assert_eq!(
-        session.modal(),
-        ConsoleModal::Controls {
-            return_to_menu: false,
-        }
-    );
-    assert!(session.is_help_open());
-    assert!(!session.is_menu_open());
+    assert_eq!(session.modal(), ConsoleModal::Menu { selected: 0 });
+    assert!(session.is_menu_open());
+    assert!(!session.is_help_open());
     assert!(
         !session.tick(1_000),
-        "gameplay simulation must freeze while Controller Guide modal is open"
+        "gameplay simulation must freeze while Game Menu modal is open"
     );
-    let (play_controls, play_bg) = render_checksum(&session, 640, 360);
+    let (play_menu, play_bg) = render_checksum(&session, 640, 360);
     assert_eq!(play_bg, Color::rgb(0, 0, 0));
-    assert_ne!(play_plain, play_controls);
+    assert_ne!(play_plain, play_menu);
 
-    // Back closes Controller Guide and resumes gameplay.
-    assert!(tap(&mut session, PAD_BACK));
+    // Pressing Select a second time closes the modal and resumes gameplay.
+    assert!(tap(&mut session, PAD_SELECT));
     assert_eq!(session.modal(), ConsoleModal::None);
     assert_eq!(session.mode(), ConsoleMode::Playing(GameId::BadgerMaze));
 
-    // Select opens Controller Guide; a second Select opens GAME MENU; EXIT GAME returns to Launcher.
+    // Select -> Controls -> Select closes modal completely; Select -> EXIT GAME returns to Launcher.
     assert!(tap(&mut session, PAD_SELECT));
+    assert!(tap(&mut session, PAD_DOWN));
+    assert!(tap(&mut session, PAD_CONFIRM));
     assert_eq!(
         session.modal(),
         ConsoleModal::Controls {
-            return_to_menu: false,
+            return_to_menu: true,
         }
     );
+    assert!(tap(&mut session, PAD_SELECT));
+    assert_eq!(session.modal(), ConsoleModal::None);
+
     assert!(tap(&mut session, PAD_SELECT));
     assert_eq!(session.modal(), ConsoleModal::Menu { selected: 0 });
     assert!(
@@ -204,7 +211,7 @@ fn in_game_select_opens_game_controls_and_second_select_opens_game_menu() {
 }
 
 #[test]
-fn in_game_select_opens_controls_in_every_game() {
+fn in_game_select_toggles_game_menu_in_every_game() {
     for (idx, &game) in GameId::ALL.iter().enumerate() {
         let mut session = ConsoleSession::new();
         let _ = session.select_index(idx);
@@ -215,16 +222,18 @@ fn in_game_select_opens_controls_in_every_game() {
         assert!(tap(&mut session, PAD_SELECT));
         assert_eq!(
             session.modal(),
-            ConsoleModal::Controls {
-                return_to_menu: false,
-            },
-            "Select in {game:?} must open the game-specific Controller Guide instead of GAME MENU"
+            ConsoleModal::Menu { selected: 0 },
+            "Select in {game:?} must open GAME MENU"
         );
-        let (controls_crc, _) = render_checksum(&session, 640, 360);
-        assert_ne!(plain_crc, controls_crc);
+        let (menu_crc, _) = render_checksum(&session, 640, 360);
+        assert_ne!(plain_crc, menu_crc);
 
-        assert!(tap(&mut session, PAD_BACK));
-        assert_eq!(session.modal(), ConsoleModal::None);
+        assert!(tap(&mut session, PAD_SELECT));
+        assert_eq!(
+            session.modal(),
+            ConsoleModal::None,
+            "Second Select in {game:?} must close GAME MENU"
+        );
     }
 }
 
@@ -342,4 +351,52 @@ fn sound_menu_button_adjusts_volume_via_dpad_and_scales_audio_output() {
     assert_eq!(session.modal(), ConsoleModal::None);
     session.mix_stereo_i16(&mut buf);
     assert!(buf.iter().any(|f| f[0] != 0 || f[1] != 0));
+}
+
+#[test]
+fn badger_kart_setup_controls_button_opens_controller_guide_modal() {
+    let kart_idx = GameId::ALL
+        .iter()
+        .position(|&g| g == GameId::BadgerKart)
+        .expect("BadgerKart must be in catalog");
+    let mut session = ConsoleSession::new();
+    let _ = session.select_index(kart_idx);
+    session.launch_selected();
+    assert_eq!(session.mode(), ConsoleMode::Playing(GameId::BadgerKart));
+
+    // TRACK (0) -> CLASS (1) -> ITEMS (2): confirming ITEMS keeps console modal closed.
+    assert!(tap(&mut session, PAD_DOWN));
+    assert!(tap(&mut session, PAD_DOWN));
+    assert!(tap(&mut session, PAD_CONFIRM));
+    assert_eq!(session.modal(), ConsoleModal::None);
+    let (items_crc, _) = render_checksum(&session, 640, 360);
+
+    // Return to Setup (focus stays on ITEMS) and move down once to CONTROLS (3).
+    assert!(tap(&mut session, PAD_BACK));
+    assert!(tap(&mut session, PAD_DOWN));
+
+    // Confirming CONTROLS opens the graphical Badger Kart Controller Guide modal.
+    assert!(tap(&mut session, PAD_CONFIRM));
+    assert_eq!(
+        session.modal(),
+        ConsoleModal::Controls {
+            return_to_menu: false,
+        }
+    );
+    assert!(session.is_help_open());
+    let (controls_crc, _) = render_checksum(&session, 640, 360);
+    assert_ne!(
+        items_crc, controls_crc,
+        "CONTROLS must render the graphical Controller Guide, not ITEMS"
+    );
+
+    // B2 closes the Controller Guide cleanly back to Setup (focus still on CONTROLS).
+    assert!(tap(&mut session, PAD_BACK));
+    assert_eq!(session.modal(), ConsoleModal::None);
+
+    // Confirming again re-opens the Controller Guide, and Select closes it too.
+    assert!(tap(&mut session, PAD_CONFIRM));
+    assert!(session.is_help_open());
+    assert!(tap(&mut session, PAD_SELECT));
+    assert_eq!(session.modal(), ConsoleModal::None);
 }

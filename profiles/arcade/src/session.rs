@@ -6,7 +6,7 @@ use badger_compositor::{
     AppInput, ArcadeGame, GamepadState, MediaSurfaceSource, TickEffect, MAX_GAMEPADS,
 };
 use badger_fall::BadgerFallSession;
-use badger_kart::BadgerKartSession;
+use badger_kart::{BadgerKartSession, GamePhase as KartPhase};
 use badger_maze::{BadgerMazeSession, HighScoreTable, PlayerName};
 use bomber_badger::BomberBadgerSession;
 
@@ -1099,6 +1099,7 @@ impl ConsoleSession {
 
     fn close_modal(&mut self) -> bool {
         self.modal = ConsoleModal::None;
+        self.exit_hold.reset();
         self.dirty = RenderDirty::Full;
         true
     }
@@ -1218,8 +1219,10 @@ impl ConsoleSession {
                     return self.adjust_focused_menu_action(focused, 1);
                 }
 
-                // B2 (right face button, PS4 Circle) always exits/closes the modal.
-                if button_pressed(pad, prev, BACK_GAMEPAD_BUTTON) {
+                // Select (B9) or B2 (right face button, PS4 Circle) closes the modal.
+                if button_pressed(pad, prev, MENU_GAMEPAD_BUTTON)
+                    || button_pressed(pad, prev, BACK_GAMEPAD_BUTTON)
+                {
                     return self.close_modal();
                 }
 
@@ -1266,19 +1269,12 @@ impl ConsoleSession {
                     return true;
                 }
 
-                // When Controls was opened directly via Select in gameplay, pressing Select opens GAME MENU.
-                if matches!(
-                    self.modal,
-                    ConsoleModal::Controls {
-                        return_to_menu: false
-                    }
-                ) && matches!(self.mode, ConsoleMode::Playing(_))
-                    && button_pressed(pad, prev, MENU_GAMEPAD_BUTTON)
-                {
-                    return self.open_modal(ConsoleModal::Menu { selected: 0 }, RenderDirty::Full);
+                // Pressing Select (B9) while any modal is open closes the modal completely.
+                if button_pressed(pad, prev, MENU_GAMEPAD_BUTTON) {
+                    return self.close_modal();
                 }
 
-                // Only B2 (right face button, PS4 Circle) exits/returns from sub-modals.
+                // B2 (right face button, PS4 Circle) exits/returns from sub-modals.
                 if button_pressed(pad, prev, BACK_GAMEPAD_BUTTON) {
                     return self.close_sub_modal(return_action);
                 }
@@ -1414,14 +1410,9 @@ impl ConsoleSession {
                     self.return_to_launcher();
                     return true;
                 }
-                // Select (B9) opens the game-specific Controller Guide modal directly and freezes gameplay.
+                // Select (B9) opens the centered Game Menu modal and freezes gameplay.
                 if button_pressed(pad, prev, MENU_GAMEPAD_BUTTON) {
-                    return self.open_modal(
-                        ConsoleModal::Controls {
-                            return_to_menu: false,
-                        },
-                        RenderDirty::Modal,
-                    );
+                    return self.open_menu();
                 }
                 // Right analog stick is strictly a launcher screenshot-switcher and does nothing in-game.
                 if pad.dirs() == prev.dirs() && pad.buttons() == prev.buttons() {
@@ -1456,6 +1447,17 @@ impl ConsoleSession {
 
     fn finish_active_game_input(&mut self, changed: bool) -> bool {
         self.sync_badger_maze_scores();
+        if let ActiveGame::BadgerKart(ref mut kart) = self.active_game {
+            if kart.phase() == KartPhase::Controls {
+                let _ = kart.handle_input(AppInput::Escape);
+                return self.open_modal(
+                    ConsoleModal::Controls {
+                        return_to_menu: false,
+                    },
+                    RenderDirty::Full,
+                );
+            }
+        }
         if changed {
             self.dirty = RenderDirty::Full;
         }

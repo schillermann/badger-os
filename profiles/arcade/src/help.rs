@@ -97,14 +97,7 @@ fn sample_labels(ctx: ControllerHelpContext, x: u32, y: u32) -> Option<Color> {
         | ControllerHelpContext::BadgerFall
         | ControllerHelpContext::BadgerKart => Some("B10: PAUSE"),
     };
-    let select_txt = match ctx {
-        ControllerHelpContext::Launcher => "B9: MENU",
-        ControllerHelpContext::BadgerMaze
-        | ControllerHelpContext::BomberBadger
-        | ControllerHelpContext::BadgerFall
-        | ControllerHelpContext::BadgerKart => "B9: HELP",
-    };
-    if let Some(c) = draw_label(x, y, 112, 8, select_txt, ACCENT_HELP) {
+    if let Some(c) = draw_label(x, y, 112, 8, "B9: MENU", ACCENT_HELP) {
         return Some(c);
     }
     if let Some(txt) = start_txt {
