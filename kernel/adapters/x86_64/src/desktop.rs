@@ -524,6 +524,9 @@ impl<'s, 'g> InteractiveDesktop<'s, 'g> {
                 },
                 |fb| gated.render_media_only(fb),
             );
+            if demand != FrameDemand::Idle {
+                self.audio.pump(&mut self.gated);
+            }
         }
     }
 

@@ -47,11 +47,93 @@ impl MediaSurfaceSource for BomberBadgerSession {
         }
     }
 
+    fn sample_row(&self, surface_id: u32, x_start: u32, y: u32, out: &mut [Color]) {
+        if surface_id == BOMBER_ROSTER_SURFACE_ID {
+            let roster = RosterCard::new(self);
+            for (i, slot) in out.iter_mut().enumerate() {
+                *slot = roster.pixel(x_start.saturating_add(i as u32), y);
+            }
+            return;
+        }
+        let sw = self.surface_width();
+        let sh = self.surface_height();
+        if surface_id != BOMBER_BADGER_SURFACE_ID || y >= sh {
+            out.fill(BORDER_DARK);
+            return;
+        }
+        let valid_len = (sw.saturating_sub(x_start) as usize).min(out.len());
+        if valid_len < out.len() {
+            out[valid_len..].fill(BORDER_DARK);
+        }
+        if valid_len == 0 {
+            return;
+        }
+        let row_out = &mut out[..valid_len];
+        match self.phase() {
+            GamePhase::MatchOver { winner, anim_ms } => {
+                let scene = VictoryScene::new(self, winner, anim_ms);
+                for (i, slot) in row_out.iter_mut().enumerate() {
+                    *slot = scene.pixel(x_start.saturating_add(i as u32), y);
+                }
+            }
+            _ => ArenaScene::new(self).sample_row(x_start, y, row_out),
+        }
+    }
+
     fn game_hud(&self, surface_id: u32) -> Option<GameHud> {
         if surface_id == BOMBER_BADGER_SURFACE_ID {
             Some(BomberHud::new(self).snapshot())
         } else {
             None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arena::ArenaDesign;
+
+    #[test]
+    fn sample_row_matches_pixel_sample_bit_for_bit() {
+        let designs = [
+            ArenaDesign::NormalZone,
+            ArenaDesign::TunnelZone,
+            ArenaDesign::FlowerZone,
+            ArenaDesign::LightZone,
+            ArenaDesign::BombZone,
+        ];
+        let mut row_buf = [Color::TRANSPARENT; 512];
+
+        for design in designs {
+            let mut game = BomberBadgerSession::new();
+            game.select_arena_design(design);
+            // Advance simulation so players move, bombs drop, moving bombs & lawnmowers spawn.
+            for _ in 0..80 {
+                game.step_once();
+            }
+            let sw = game.surface_width() as usize;
+            let sh = game.surface_height();
+            for y in 0..sh {
+                game.sample_row(BOMBER_BADGER_SURFACE_ID, 0, y, &mut row_buf[..sw]);
+                for (x, &actual) in row_buf.iter().enumerate().take(sw) {
+                    let expected = game.sample(BOMBER_BADGER_SURFACE_ID, x as u32, y);
+                    assert_eq!(actual, expected, "mismatch on {design:?} at ({x}, {y})");
+                }
+            }
+            // Also verify partial/clipped scanline offset and out-of-bounds padding.
+            let mut clip_buf = [Color::TRANSPARENT; 32];
+            game.sample_row(
+                BOMBER_BADGER_SURFACE_ID,
+                game.surface_width() - 16,
+                10,
+                &mut clip_buf,
+            );
+            for (i, &actual) in clip_buf.iter().enumerate() {
+                let x = game.surface_width() - 16 + i as u32;
+                let expected = game.sample(BOMBER_BADGER_SURFACE_ID, x, 10);
+                assert_eq!(actual, expected, "clipped mismatch on {design:?} at {x}");
+            }
         }
     }
 }

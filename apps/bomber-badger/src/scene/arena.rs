@@ -4,7 +4,7 @@
 
 use badger_compositor::Color;
 
-use crate::arena::{ArenaDesign, Direction, FloorFeature, GridPos, Tile, TILE_SIZE};
+use crate::arena::{ArenaDesign, Direction, FloorFeature, GridPos, PowerUpKind, Tile, TILE_SIZE};
 use crate::engine::{BomberBadgerSession, HURRY_UP_TRIGGER_MS};
 use crate::entity::{CellEffect, Spotlight};
 
@@ -14,7 +14,7 @@ use super::palette::{
 };
 use super::sprites::{
     BombSprite, CrumbleSprite, FlameSprite, LawnmowerSprite, MovingBombSprite, PlayerFigure,
-    PowerUpSprite,
+    PowerUpSprite, RowSprite,
 };
 
 /// Playable SNES arena surface for [`BomberBadgerSession`].
@@ -66,6 +66,136 @@ impl<'a> ArenaScene<'a> {
         raw
     }
 
+    /// Fast scanline renderer producing pixels bit-for-bit identical to [`Self::pixel`] while
+    /// hoisting per-row divisions, palette lookups, tile queries, and sprite vertical bounds out
+    /// of the inner pixel loop.
+    pub(crate) fn sample_row(self, x_start: u32, y: u32, out: &mut [Color]) {
+        if out.is_empty() {
+            return;
+        }
+        let ticks = self.session.ticks();
+        let design = self.session.map().design();
+        let palette = StagePalette::for_design(design);
+        let mut span = RowSpan::new(x_start, y, out);
+
+        let has_tunnel = self.paint_terrain_row(&mut span, design, palette, ticks);
+        self.paint_sprites_row(&mut span, ticks);
+        if has_tunnel {
+            self.paint_tunnel_arches_row(&mut span, palette, ticks);
+        }
+        if let Some(spots) = self.session.spotlights() {
+            self.apply_light_zone_row(&mut span, spots);
+        }
+        self.paint_overlays_row(&mut span, ticks);
+    }
+
+    fn paint_terrain_row(
+        self,
+        span: &mut RowSpan<'_>,
+        design: ArenaDesign,
+        palette: StagePalette,
+        ticks: u32,
+    ) -> bool {
+        let row = (span.y / TILE_SIZE) as u8;
+        let ly = span.y % TILE_SIZE;
+        let mut col = (span.x_start / TILE_SIZE) as u8;
+        let mut x = span.x_start;
+        let mut has_tunnel = false;
+
+        while x < span.x_end() {
+            let lx_start = x - u32::from(col) * TILE_SIZE;
+            let tile_end = ((u32::from(col) + 1) * TILE_SIZE).min(span.x_end());
+            let tile_pos = GridPos::new(col, row);
+            if self.session.map().feature(tile_pos) == FloorFeature::TunnelArch {
+                has_tunnel = true;
+            } else {
+                let cell = ArenaCell::at(self.session, tile_pos, design, palette, ticks);
+                cell.paint_span(lx_start, ly, span.slice_mut(x, tile_end));
+            }
+            x = tile_end;
+            col += 1;
+        }
+        has_tunnel
+    }
+
+    fn paint_sprites_row(self, span: &mut RowSpan<'_>, ticks: u32) {
+        for mb in self.session.moving_bombs().iter().rev().flatten() {
+            if !mb.is_high_layer() {
+                span.overlay(MovingBombSprite::new(mb, ticks));
+            }
+        }
+        if let Some(mowers) = self.session.lawnmowers() {
+            for mower in mowers.iter().rev() {
+                span.overlay(LawnmowerSprite::new(mower, ticks));
+            }
+        }
+        for player in self.session.players().iter().rev() {
+            span.overlay(PlayerFigure::new(player, ticks));
+        }
+        for mb in self.session.moving_bombs().iter().rev().flatten() {
+            if mb.is_high_layer() {
+                span.overlay(MovingBombSprite::new(mb, ticks));
+            }
+        }
+    }
+
+    fn paint_tunnel_arches_row(self, span: &mut RowSpan<'_>, palette: StagePalette, ticks: u32) {
+        let row = (span.y / TILE_SIZE) as u8;
+        let ly = span.y % TILE_SIZE;
+        let mut col = (span.x_start / TILE_SIZE) as u8;
+        let mut x = span.x_start;
+
+        while x < span.x_end() {
+            let lx_start = x - u32::from(col) * TILE_SIZE;
+            let tile_end = ((u32::from(col) + 1) * TILE_SIZE).min(span.x_end());
+            let tile_pos = GridPos::new(col, row);
+            if self.session.map().feature(tile_pos) == FloorFeature::TunnelArch {
+                let arch =
+                    TunnelArchTile::new(palette, self.session.flame_at(tile_pos).is_some(), ticks);
+                for (i, slot) in span.slice_mut(x, tile_end).iter_mut().enumerate() {
+                    *slot = arch.pixel(lx_start + i as u32, ly);
+                }
+            }
+            x = tile_end;
+            col += 1;
+        }
+    }
+
+    fn apply_light_zone_row(self, span: &mut RowSpan<'_>, spots: &[Spotlight; 3]) {
+        let row = (span.y / TILE_SIZE) as u8;
+        let py = span.y as i32;
+        let mut col = (span.x_start / TILE_SIZE) as u8;
+        let mut lx = span.x_start - u32::from(col) * TILE_SIZE;
+
+        for (i, slot) in span.pixels.iter_mut().enumerate() {
+            let px = (span.x_start + i as u32) as i32;
+            *slot =
+                self.apply_light_zone_mask_at_tile(*slot, px, py, GridPos::new(col, row), spots);
+            lx += 1;
+            if lx == TILE_SIZE {
+                lx = 0;
+                col += 1;
+            }
+        }
+    }
+
+    fn paint_overlays_row(self, span: &mut RowSpan<'_>, ticks: u32) {
+        if self.session.is_hurry_up_banner_active() {
+            HurryUpBanner::new(
+                self.session.surface_width(),
+                self.session.surface_height(),
+                ticks,
+            )
+            .paint_row(span);
+        }
+        CountdownClock::new(
+            self.session.round_ms_left(),
+            self.session.surface_width(),
+            ticks,
+        )
+        .paint_row(span);
+    }
+
     fn lit_pixel(self, x: u32, y: u32) -> Color {
         let col = (x / TILE_SIZE) as u8;
         let row = (y / TILE_SIZE) as u8;
@@ -93,10 +223,7 @@ impl<'a> ArenaScene<'a> {
         if let Some(color) = self.moving_bomb_pixel(px, py, ticks, false) {
             return color;
         }
-        if let Some(color) = self.effect_and_item_pixel(tile_pos, lx, ly, ticks) {
-            return color;
-        }
-        self.terrain_pixel(design, palette, tile_pos, lx, ly, ticks)
+        ArenaCell::at(self.session, tile_pos, design, palette, ticks).pixel(lx, ly)
     }
 
     fn moving_bomb_pixel(self, px: i32, py: i32, ticks: u32, high_layer: bool) -> Option<Color> {
@@ -126,82 +253,22 @@ impl<'a> ArenaScene<'a> {
         None
     }
 
-    fn effect_and_item_pixel(
-        self,
-        tile_pos: GridPos,
-        lx: u32,
-        ly: u32,
-        ticks: u32,
-    ) -> Option<Color> {
-        match self.session.effect_at(tile_pos) {
-            CellEffect::Empty => {}
-            CellEffect::Flame(flame) => {
-                if let Some(color) = FlameSprite::new(&flame, ticks).color_at(lx, ly) {
-                    return Some(color);
-                }
-            }
-            CellEffect::Bomb(bomb) => {
-                if let Some(color) = BombSprite::new(&bomb, ticks).color_at(lx, ly) {
-                    return Some(color);
-                }
-            }
-            CellEffect::Crumble(crumble) => {
-                if let Some(color) = CrumbleSprite::new(crumble.remaining_ms()).color_at(lx, ly) {
-                    return Some(color);
-                }
-            }
-        }
-        if let Some(item) = self.session.map().item(tile_pos) {
-            if let Some(color) = PowerUpSprite::new(item, ticks).color_at(lx, ly) {
-                return Some(color);
-            }
-        }
-        if self.session.flower_sprout_at(tile_pos) {
-            let dx = (lx as i32) - 10;
-            let dy = (ly as i32) - 11;
-            if dx.abs() <= 2 && (-2..=3).contains(&dy) {
-                return Some(Color::rgb(0x78, 0xF0, 0x58));
-            }
-        }
-        None
-    }
-
-    fn terrain_pixel(
-        self,
-        design: ArenaDesign,
-        palette: StagePalette,
-        tile_pos: GridPos,
-        lx: u32,
-        ly: u32,
-        ticks: u32,
-    ) -> Color {
-        match self.session.map().tile(tile_pos) {
-            Tile::BorderWall => BorderTile(palette).pixel(lx, ly),
-            Tile::HardPillar => PillarTile(palette).pixel(lx, ly),
-            Tile::SoftBlock => {
-                if design == ArenaDesign::FlowerZone {
-                    FlowerBlockTile::new(tile_pos.col, tile_pos.row).pixel(lx, ly)
-                } else {
-                    BrickTile(palette).pixel(lx, ly)
-                }
-            }
-            Tile::Floor => match self.session.map().feature(tile_pos) {
-                FloorFeature::SpringPad => SpringPadTile(ticks).pixel(lx, ly),
-                FloorFeature::Conveyor(dir) => ConveyorTile::new(dir, ticks).pixel(lx, ly),
-                FloorFeature::WarpPad(id) => WarpPadTile::new(id, ticks).pixel(lx, ly),
-                FloorFeature::None | FloorFeature::TunnelArch => {
-                    let floor = if self.has_wall_above(tile_pos.col, tile_pos.row) {
-                        FloorTile::shaded(palette, tile_pos.col, tile_pos.row)
-                    } else {
-                        FloorTile::sunlit(palette, tile_pos.col, tile_pos.row)
-                    };
-                    floor.pixel(lx, ly)
-                }
-            },
-        }
-    }
-
     fn apply_light_zone_mask(self, raw: Color, px: i32, py: i32, spots: &[Spotlight; 3]) -> Color {
+        let tile = GridPos::new(
+            (px / (TILE_SIZE as i32)) as u8,
+            (py / (TILE_SIZE as i32)) as u8,
+        );
+        self.apply_light_zone_mask_at_tile(raw, px, py, tile, spots)
+    }
+
+    fn apply_light_zone_mask_at_tile(
+        self,
+        raw: Color,
+        px: i32,
+        py: i32,
+        tile: GridPos,
+        spots: &[Spotlight; 3],
+    ) -> Color {
         let mut in_penumbra = false;
         for spot in spots {
             match spot.illumination_at(px, py) {
@@ -212,12 +279,10 @@ impl<'a> ArenaScene<'a> {
         }
 
         // Local tile glow: active flames & ticking bombs illuminate their neighborhood.
-        let col = (px / (TILE_SIZE as i32)) as u8;
-        let row = (py / (TILE_SIZE as i32)) as u8;
-        let min_c = col.saturating_sub(2);
-        let max_c = (col + 2).min(self.session.map().cols() - 1);
-        let min_r = row.saturating_sub(2);
-        let max_r = (row + 2).min(self.session.map().rows() - 1);
+        let min_c = tile.col.saturating_sub(2);
+        let max_c = (tile.col + 2).min(self.session.map().cols() - 1);
+        let min_r = tile.row.saturating_sub(2);
+        let max_r = (tile.row + 2).min(self.session.map().rows() - 1);
         for r in min_r..=max_r {
             for c in min_c..=max_c {
                 match self.session.effect_at(GridPos::new(c, r)) {
@@ -251,13 +316,183 @@ impl<'a> ArenaScene<'a> {
             Color::rgb(raw.red() >> 4, raw.green() >> 4, (raw.blue() >> 4).max(8))
         }
     }
+}
 
-    fn has_wall_above(self, col: u8, row: u8) -> bool {
-        row > 0
+/// Mutable horizontal scanline target encapsulating row clipping and sprite overlay blitting.
+struct RowSpan<'a> {
+    x_start: u32,
+    y: u32,
+    pixels: &'a mut [Color],
+}
+
+impl<'a> RowSpan<'a> {
+    fn new(x_start: u32, y: u32, pixels: &'a mut [Color]) -> Self {
+        Self { x_start, y, pixels }
+    }
+
+    #[inline]
+    fn x_end(&self) -> u32 {
+        self.x_start.saturating_add(self.pixels.len() as u32)
+    }
+
+    #[inline]
+    fn slice_mut(&mut self, from_x: u32, to_x: u32) -> &mut [Color] {
+        let start = (from_x - self.x_start) as usize;
+        let end = (to_x - self.x_start) as usize;
+        &mut self.pixels[start..end]
+    }
+
+    #[inline]
+    fn overlay(&mut self, sprite: impl RowSprite) {
+        let py = self.y as i32;
+        let Some((min_x, max_x)) = sprite.bounds_x_for_row(py) else {
+            return;
+        };
+        let row_min = self.x_start as i32;
+        let row_max = (self.x_end() - 1) as i32;
+        let start = min_x.max(row_min);
+        let end = max_x.min(row_max);
+        for px in start..=end {
+            if let Some(color) = sprite.color_at(px, py) {
+                self.pixels[(px - row_min) as usize] = color;
+            }
+        }
+    }
+}
+
+/// Immutable per-tile snapshot combining terrain, floor shading, and cell-scoped overlays
+/// (flames, bombs, crumbling bricks, power-ups, flower sprouts) queried once per tile.
+#[derive(Clone, Copy)]
+struct ArenaCell {
+    pos: GridPos,
+    design: ArenaDesign,
+    palette: StagePalette,
+    tile: Tile,
+    feature: FloorFeature,
+    shaded: bool,
+    effect: CellEffect,
+    item: Option<PowerUpKind>,
+    sprout: bool,
+    ticks: u32,
+}
+
+impl ArenaCell {
+    #[inline]
+    fn at(
+        session: &BomberBadgerSession,
+        pos: GridPos,
+        design: ArenaDesign,
+        palette: StagePalette,
+        ticks: u32,
+    ) -> Self {
+        let tile = session.map().tile(pos);
+        let feature = session.map().feature(pos);
+        let shaded = matches!(tile, Tile::Floor)
+            && matches!(feature, FloorFeature::None | FloorFeature::TunnelArch)
+            && pos.row > 0
             && matches!(
-                self.session.map().tile(GridPos::new(col, row - 1)),
+                session.map().tile(GridPos::new(pos.col, pos.row - 1)),
                 Tile::BorderWall | Tile::HardPillar | Tile::SoftBlock
-            )
+            );
+        Self {
+            pos,
+            design,
+            palette,
+            tile,
+            feature,
+            shaded,
+            effect: session.effect_at(pos),
+            item: session.map().item(pos),
+            sprout: session.flower_sprout_at(pos),
+            ticks,
+        }
+    }
+
+    #[inline]
+    const fn has_overlay(self) -> bool {
+        !matches!(self.effect, CellEffect::Empty) || self.item.is_some() || self.sprout
+    }
+
+    #[inline]
+    fn overlay_pixel(self, lx: u32, ly: u32) -> Option<Color> {
+        match self.effect {
+            CellEffect::Empty => {}
+            CellEffect::Flame(flame) => {
+                if let Some(color) = FlameSprite::new(&flame, self.ticks).color_at(lx, ly) {
+                    return Some(color);
+                }
+            }
+            CellEffect::Bomb(bomb) => {
+                if let Some(color) = BombSprite::new(&bomb, self.ticks).color_at(lx, ly) {
+                    return Some(color);
+                }
+            }
+            CellEffect::Crumble(crumble) => {
+                if let Some(color) = CrumbleSprite::new(crumble.remaining_ms()).color_at(lx, ly) {
+                    return Some(color);
+                }
+            }
+        }
+        if let Some(item) = self.item {
+            if let Some(color) = PowerUpSprite::new(item, self.ticks).color_at(lx, ly) {
+                return Some(color);
+            }
+        }
+        if self.sprout {
+            let dx = (lx as i32) - 10;
+            let dy = (ly as i32) - 11;
+            if dx.abs() <= 2 && (-2..=3).contains(&dy) {
+                return Some(Color::rgb(0x78, 0xF0, 0x58));
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn terrain_pixel(self, lx: u32, ly: u32) -> Color {
+        match self.tile {
+            Tile::BorderWall => BorderTile(self.palette).pixel(lx, ly),
+            Tile::HardPillar => PillarTile(self.palette).pixel(lx, ly),
+            Tile::SoftBlock => {
+                if self.design == ArenaDesign::FlowerZone {
+                    FlowerBlockTile::new(self.pos.col, self.pos.row).pixel(lx, ly)
+                } else {
+                    BrickTile(self.palette).pixel(lx, ly)
+                }
+            }
+            Tile::Floor => match self.feature {
+                FloorFeature::SpringPad => SpringPadTile(self.ticks).pixel(lx, ly),
+                FloorFeature::Conveyor(dir) => ConveyorTile::new(dir, self.ticks).pixel(lx, ly),
+                FloorFeature::WarpPad(id) => WarpPadTile::new(id, self.ticks).pixel(lx, ly),
+                FloorFeature::None | FloorFeature::TunnelArch => {
+                    let floor = if self.shaded {
+                        FloorTile::shaded(self.palette, self.pos.col, self.pos.row)
+                    } else {
+                        FloorTile::sunlit(self.palette, self.pos.col, self.pos.row)
+                    };
+                    floor.pixel(lx, ly)
+                }
+            },
+        }
+    }
+
+    #[inline]
+    fn pixel(self, lx: u32, ly: u32) -> Color {
+        self.overlay_pixel(lx, ly)
+            .unwrap_or_else(|| self.terrain_pixel(lx, ly))
+    }
+
+    #[inline]
+    fn paint_span(self, lx_start: u32, ly: u32, dst: &mut [Color]) {
+        if self.has_overlay() {
+            for (i, slot) in dst.iter_mut().enumerate() {
+                *slot = self.pixel(lx_start + i as u32, ly);
+            }
+        } else {
+            for (i, slot) in dst.iter_mut().enumerate() {
+                *slot = self.terrain_pixel(lx_start + i as u32, ly);
+            }
+        }
     }
 }
 
@@ -415,6 +650,21 @@ impl CountdownClock {
         }
         Some(CLOCK_BG)
     }
+
+    fn paint_row(self, span: &mut RowSpan<'_>) {
+        if span.y < Self::TOP || span.y > Self::BOTTOM {
+            return;
+        }
+        let left = self.surface_width.saturating_sub(Self::WIDTH) / 2;
+        let right = left + Self::WIDTH - 1;
+        let start = left.max(span.x_start);
+        let end = right.min(span.x_end() - 1);
+        for x in start..=end {
+            if let Some(color) = self.color_at(x, span.y) {
+                span.pixels[(x - span.x_start) as usize] = color;
+            }
+        }
+    }
 }
 
 /// Centered `"Hurry Up"` sudden-death banner briefly overlaid at 40 seconds remaining.
@@ -481,6 +731,23 @@ impl HurryUpBanner {
             return Some(SHADOW_DARK);
         }
         Some(HURRY_BANNER_BG)
+    }
+
+    fn paint_row(self, span: &mut RowSpan<'_>) {
+        let top = self.surface_height.saturating_sub(Self::HEIGHT) / 2;
+        let bottom = top + Self::HEIGHT - 1;
+        if span.y < top || span.y > bottom {
+            return;
+        }
+        let left = self.surface_width.saturating_sub(Self::WIDTH) / 2;
+        let right = left + Self::WIDTH - 1;
+        let start = left.max(span.x_start);
+        let end = right.min(span.x_end() - 1);
+        for x in start..=end {
+            if let Some(color) = self.color_at(x, span.y) {
+                span.pixels[(x - span.x_start) as usize] = color;
+            }
+        }
     }
 }
 

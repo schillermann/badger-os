@@ -17,6 +17,14 @@ use super::palette::{
 
 const TILE_CENTER: i32 = (TILE_SIZE / 2) as i32;
 
+/// Narrow 2-method contract for arena-space sprites supporting fast scanline overlay clipping.
+pub(crate) trait RowSprite: Copy {
+    /// Inclusive horizontal pixel span `[min_x, max_x]` if this sprite intersects scanline `py`.
+    fn bounds_x_for_row(self, py: i32) -> Option<(i32, i32)>;
+    /// Color at arena pixel `(px, py)`, or `None` when transparent.
+    fn color_at(self, px: i32, py: i32) -> Option<Color>;
+}
+
 /// Walk-cycle foot lift state for [`BomberSprite`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Stride {
@@ -63,16 +71,26 @@ impl<'a> PlayerFigure<'a> {
     }
 
     #[inline]
+    fn is_visible(self) -> bool {
+        !matches!(self.player.life(), PlayerLife::Dead)
+            && !(matches!(self.player.life(), PlayerLife::Dying { .. }) && (self.ticks & 1) == 0)
+    }
+
+    #[inline]
+    fn center(self) -> (i32, i32) {
+        (
+            (self.player.pos().x * (TILE_SIZE as i32)) / SUB_SCALE,
+            (self.player.pos().y * (TILE_SIZE as i32)) / SUB_SCALE,
+        )
+    }
+
+    #[inline]
     #[must_use]
     pub(crate) fn color_at(self, px: i32, py: i32) -> Option<Color> {
-        match self.player.life() {
-            PlayerLife::Dead => return None,
-            PlayerLife::Dying { .. } if (self.ticks & 1) == 0 => return None,
-            _ => {}
+        if !self.is_visible() {
+            return None;
         }
-
-        let center_x = (self.player.pos().x * (TILE_SIZE as i32)) / SUB_SCALE;
-        let center_y = (self.player.pos().y * (TILE_SIZE as i32)) / SUB_SCALE;
+        let (center_x, center_y) = self.center();
         let lift = self.player.jump_lift_px();
 
         // Skull Invisible ailment: hide figure except a subtle ground shadow pulse every 16 ticks.
@@ -116,6 +134,26 @@ impl<'a> PlayerFigure<'a> {
             }
         }
         None
+    }
+}
+
+impl RowSprite for PlayerFigure<'_> {
+    #[inline]
+    fn bounds_x_for_row(self, py: i32) -> Option<(i32, i32)> {
+        if !self.is_visible() {
+            return None;
+        }
+        let (center_x, center_y) = self.center();
+        let lift = self.player.jump_lift_px();
+        if py < center_y - lift - 9 || py > center_y + 9 {
+            return None;
+        }
+        Some((center_x - 7, center_x + 7))
+    }
+
+    #[inline]
+    fn color_at(self, px: i32, py: i32) -> Option<Color> {
+        Self::color_at(self, px, py)
     }
 }
 
@@ -191,10 +229,27 @@ impl<'a> MovingBombSprite<'a> {
     }
 
     #[inline]
+    fn center(self) -> (i32, i32) {
+        (
+            (self.bomb.pos().x * (TILE_SIZE as i32)) / SUB_SCALE,
+            (self.bomb.pos().y * (TILE_SIZE as i32)) / SUB_SCALE,
+        )
+    }
+
+    #[inline]
+    const fn drop_lift(remaining_ms: u16) -> i32 {
+        let lift = remaining_ms as i32 / 18;
+        if lift > 48 {
+            48
+        } else {
+            lift
+        }
+    }
+
+    #[inline]
     #[must_use]
     pub(crate) fn color_at(self, px: i32, py: i32) -> Option<Color> {
-        let cx = (self.bomb.pos().x * (TILE_SIZE as i32)) / SUB_SCALE;
-        let cy = (self.bomb.pos().y * (TILE_SIZE as i32)) / SUB_SCALE;
+        let (cx, cy) = self.center();
 
         match self.bomb.kind() {
             MovingBombKind::Sliding { .. } => {
@@ -219,7 +274,7 @@ impl<'a> MovingBombSprite<'a> {
             }
             MovingBombKind::SkyDrop { remaining_ms, .. } => {
                 // Falling bomb descending from above + pulsing warning target reticle on the floor.
-                let drop_lift = (i32::from(remaining_ms) / 18).min(48);
+                let drop_lift = Self::drop_lift(remaining_ms);
                 if let Some(c) = bomb_disc_color(
                     px - cx,
                     py - (cy - drop_lift),
@@ -243,6 +298,29 @@ impl<'a> MovingBombSprite<'a> {
     }
 }
 
+impl RowSprite for MovingBombSprite<'_> {
+    #[inline]
+    fn bounds_x_for_row(self, py: i32) -> Option<(i32, i32)> {
+        let (cx, cy) = self.center();
+        let (min_y, max_y) = match self.bomb.kind() {
+            MovingBombKind::Sliding { .. } => (cy - 8, cy + 8),
+            MovingBombKind::Airborne { .. } => (cy - 18, cy + 8),
+            MovingBombKind::SkyDrop { remaining_ms, .. } => {
+                (cy - Self::drop_lift(remaining_ms) - 9, cy + 7)
+            }
+        };
+        if py < min_y || py > max_y {
+            return None;
+        }
+        Some((cx - 7, cx + 7))
+    }
+
+    #[inline]
+    fn color_at(self, px: i32, py: i32) -> Option<Color> {
+        Self::color_at(self, px, py)
+    }
+}
+
 /// Patrolling red/silver mini-lawnmower sprite for [`crate::ArenaDesign::FlowerZone`].
 #[derive(Clone, Copy)]
 pub(crate) struct LawnmowerSprite<'a> {
@@ -251,19 +329,29 @@ pub(crate) struct LawnmowerSprite<'a> {
 }
 
 impl<'a> LawnmowerSprite<'a> {
+    const HALF_W: i32 = 8;
+    const HALF_H: i32 = 7;
+
     #[must_use]
     pub(crate) const fn new(mower: &'a Lawnmower, ticks: u32) -> Self {
         Self { mower, ticks }
     }
 
     #[inline]
+    fn center(self) -> (i32, i32) {
+        (
+            (self.mower.pos().x * (TILE_SIZE as i32)) / SUB_SCALE,
+            (self.mower.pos().y * (TILE_SIZE as i32)) / SUB_SCALE,
+        )
+    }
+
+    #[inline]
     #[must_use]
     pub(crate) fn color_at(self, px: i32, py: i32) -> Option<Color> {
-        let cx = (self.mower.pos().x * (TILE_SIZE as i32)) / SUB_SCALE;
-        let cy = (self.mower.pos().y * (TILE_SIZE as i32)) / SUB_SCALE;
+        let (cx, cy) = self.center();
         let dx = px - cx;
         let dy = py - cy;
-        if dx.abs() > 8 || dy.abs() > 7 {
+        if dx.abs() > Self::HALF_W || dy.abs() > Self::HALF_H {
             return None;
         }
         let front_sign = if self.mower.dir() == Direction::Right {
@@ -290,6 +378,22 @@ impl<'a> LawnmowerSprite<'a> {
             return Some(Color::rgb(0xDC, 0x2C, 0x2C));
         }
         None
+    }
+}
+
+impl RowSprite for LawnmowerSprite<'_> {
+    #[inline]
+    fn bounds_x_for_row(self, py: i32) -> Option<(i32, i32)> {
+        let (cx, cy) = self.center();
+        if (py - cy).abs() > Self::HALF_H {
+            return None;
+        }
+        Some((cx - Self::HALF_W, cx + Self::HALF_W))
+    }
+
+    #[inline]
+    fn color_at(self, px: i32, py: i32) -> Option<Color> {
+        Self::color_at(self, px, py)
     }
 }
 

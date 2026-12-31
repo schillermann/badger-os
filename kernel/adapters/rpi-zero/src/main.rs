@@ -173,12 +173,13 @@ impl Bcm2835IrqController {
     }
 }
 
-/// Lock-free SPSC PCM ring capacity (`4096` frames ≈ `85 ms` at 48 kHz) decoupling the main
+/// Lock-free SPSC PCM ring capacity (`8192` frames ≈ `170 ms` at 48 kHz) decoupling the main
 /// render/simulation loop from the 16 ms BCM2835 HDMI audio DMA interrupt.
-const HDMI_AUDIO_PCM_RING_FRAMES: usize = 4096;
+const HDMI_AUDIO_PCM_RING_FRAMES: usize = 8192;
 
-/// Target producer lead in [`HDMI_AUDIO_PCM_RING`] (`2304` frames = `48 ms` at 48 kHz).
-const HDMI_AUDIO_TARGET_LEAD_FRAMES: usize = 2304;
+/// Target producer lead in [`HDMI_AUDIO_PCM_RING`] (`3840` frames = `80 ms` = 5 DMA segments at
+/// 48 kHz), absorbing full-frame renders and SD saves without underrunning.
+const HDMI_AUDIO_TARGET_LEAD_FRAMES: usize = 3840;
 
 /// Lock-free SPSC stereo PCM ring shared between the main loop (producer) and DMA5 IRQ (consumer).
 static HDMI_AUDIO_PCM_RING: PcmRingBuffer<HDMI_AUDIO_PCM_RING_FRAMES> = PcmRingBuffer::new();
@@ -1676,6 +1677,9 @@ pub extern "C" fn kmain() -> ! {
             } else {
                 compositor.render_dirty(&session, dirty, &mut fb);
                 armv6_dsb();
+            }
+            if let Some(ref audio) = hdmi_audio {
+                audio.feed(&mut session);
             }
         } else {
             core::hint::spin_loop();
