@@ -222,6 +222,7 @@ mod tests {
                 anim_step: 0,
                 spraying: false,
                 work_ticks: 0,
+                curse_ticks: 0,
             };
             let mut h = 0x517C_C1B7_2722_0A95u64;
             for py in 18..46 {
@@ -402,7 +403,10 @@ mod tests {
             CarryItem::Plate(DishKind::GardenSalad.required_mask())
         );
         assert_eq!(game.tile_item(13, 2), CarryItem::None);
-        // Ensure B4 work button is wired in Kitchen phase.
+        // Ensure B1 triggers rising comic swear symbols in Kitchen phase.
+        let _ = game.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, 1 << 0)));
+        assert!(game.chefs()[0].curse_ticks > 0);
+        // Ensure B4 work/throw button is wired in Kitchen phase.
         let _ = game.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, 1 << 3)));
     }
 }

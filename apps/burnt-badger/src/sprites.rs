@@ -1505,6 +1505,49 @@ pub(crate) fn sample_station_progress(lx: i32, ly: i32, prog: u8, tick: u32) -> 
     })
 }
 
+/// Rising comic gibberish swear symbols (`#`, `!`, `*`, `@`) floating above a cursing chef.
+pub(crate) fn sample_curse_fx(chef: Chef, kx: i32, ky: i32, tick: u32) -> Option<Color> {
+    if chef.curse_ticks == 0 {
+        return None;
+    }
+    // 5x5 bitmaps for `#`, `!`, `*`, `@`
+    const GLYPHS: [[u8; 5]; 4] = [
+        [0b01010, 0b11111, 0b01010, 0b11111, 0b01010], // #
+        [0b00100, 0b00100, 0b00100, 0b00000, 0b00100], // !
+        [0b10101, 0b01110, 0b11111, 0b01110, 0b10101], // *
+        [0b01110, 0b10001, 0b10111, 0b10000, 0b01110], // @
+    ];
+    const COLORS: [Color; 3] = [TEXT_RED, TEXT_GOLD, TEXT_WHITE];
+
+    let elapsed = (24 - chef.curse_ticks.min(24)) as i32;
+    let cx = chef.px_x();
+    let base_y = chef.px_y() - 15 - (elapsed / 2);
+
+    // 3 staggered rising comic symbols drifting upward & wobbling gently
+    for i in 0..3i32 {
+        let sway = (((tick as i32 + i * 5) / 3) & 1) * 2 - 1;
+        let gx0 = cx - 9 + i * 7 + sway;
+        let gy0 = base_y - (i % 2) * 3;
+        let lx = kx - gx0;
+        let ly = ky - gy0;
+        if !(-1..=5).contains(&lx) || !(-1..=5).contains(&ly) {
+            continue;
+        }
+        let glyph = &GLYPHS[((i + (tick as i32 / 6)) as usize) & 3];
+        let lit = |x: i32, y: i32| -> bool {
+            (0..5).contains(&x) && (0..5).contains(&y) && ((glyph[y as usize] >> (4 - x)) & 1) != 0
+        };
+        if lit(lx, ly) {
+            return Some(COLORS[i as usize]);
+        }
+        // Crisp 1px dark comic outline around each floating symbol
+        if lit(lx - 1, ly) || lit(lx + 1, ly) || lit(lx, ly - 1) || lit(lx, ly + 1) {
+            return Some(OUTLINE);
+        }
+    }
+    None
+}
+
 /// Layered flickering 3D fire flames when a stove catches fire (`prog >= PROGRESS_FIRE`).
 pub(crate) fn sample_fire_fx(lx: i32, ly: i32, tick: u32) -> Option<Color> {
     let wave = ((tick as i32 * 3 + lx * 5) & 3) - 1;

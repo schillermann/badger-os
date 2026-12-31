@@ -15,10 +15,11 @@ use crate::model::{
     CarryItem, ChefCharacter, GamePhase, Ingredient, LEVEL_COUNT, MAX_ORDERS, MAX_PLAYERS,
 };
 use crate::sprites::{
-    sample_chop_vfx, sample_fire_fx, sample_hud_ingredient, sample_interact_highlight, sample_item,
-    sample_kitchen_chef, sample_kitchen_tile_25d, sample_station_progress, sample_stove_steam,
-    sample_wash_vfx, StoveState, TilePixel, BADGER_DARK, BADGER_LIGHT, BADGER_NOSE,
-    PLAYER_RING_COLORS, TEXT_GOLD, TEXT_GREEN, TEXT_RED, TEXT_WHITE,
+    sample_chop_vfx, sample_curse_fx, sample_fire_fx, sample_hud_ingredient,
+    sample_interact_highlight, sample_item, sample_kitchen_chef, sample_kitchen_tile_25d,
+    sample_station_progress, sample_stove_steam, sample_wash_vfx, StoveState, TilePixel,
+    BADGER_DARK, BADGER_LIGHT, BADGER_NOSE, PLAYER_RING_COLORS, TEXT_GOLD, TEXT_GREEN, TEXT_RED,
+    TEXT_WHITE,
 };
 
 /// Stable [`MediaSurfaceSource`] surface identifier for Burnt Badger (`"BURN"`).
@@ -404,6 +405,13 @@ impl BurntBadgerSession {
                 b -= 1;
             }
             order[b] = key;
+        }
+
+        // 0. Rising comic swear symbols above cursing chefs (always topmost & legible)
+        for &i in &order[..active_count] {
+            if let Some(c) = sample_curse_fx(chefs[i], kx, ky, tick) {
+                return c;
+            }
         }
 
         // 1. Chefs (with 2.5D counter occlusion for feet/body while keeping held items clear)

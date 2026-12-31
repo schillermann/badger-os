@@ -106,6 +106,7 @@ pub enum KitchenSfx {
     FireAlarm,
     Extinguish,
     StarFanfare,
+    Curse,
 }
 
 /// Zero-heap 3-voice integer synthesizer for **Burnt Badger**.
@@ -199,6 +200,12 @@ impl BurntBadgerSynth {
                 self.sfx_freq_hz = 320;
                 self.sfx_freq_step = 16;
                 self.sfx_samples_left = 2_600;
+                self.sfx_noise = true;
+            }
+            KitchenSfx::Curse => {
+                self.sfx_freq_hz = 210;
+                self.sfx_freq_step = -10;
+                self.sfx_samples_left = 4_800;
                 self.sfx_noise = true;
             }
             KitchenSfx::CookDone => {

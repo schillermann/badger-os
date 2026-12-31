@@ -289,13 +289,16 @@ fn sample_labels(ctx: ControllerHelpContext, x: u32, y: u32) -> Option<Color> {
             }
         }
         ControllerHelpContext::BurntBadger => {
-            if let Some(c) = draw_label(x, y, 260, 51, "B1/3: GRAB", LINE_PRIMARY) {
+            if let Some(c) = draw_label(x, y, 260, 51, "B1: CURSE", LINE_PRIMARY) {
                 return Some(c);
             }
             if let Some(c) = draw_label(x, y, 260, 64, "B2: DASH", LINE_PRIMARY) {
                 return Some(c);
             }
-            if let Some(c) = draw_label(x, y, 198, 132, "B4: ACTION", LINE_PRIMARY) {
+            if let Some(c) = draw_label(x, y, 260, 77, "B3: GRAB", LINE_PRIMARY) {
+                return Some(c);
+            }
+            if let Some(c) = draw_label(x, y, 198, 132, "B4: CHOP/THROW", LINE_PRIMARY) {
                 return Some(c);
             }
         }

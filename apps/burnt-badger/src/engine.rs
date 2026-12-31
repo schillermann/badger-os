@@ -37,10 +37,10 @@ pub const PROGRESS_FIRE: u8 = 200;
 pub const FIRE_FULL: u8 = 250;
 
 // Gamepad button bitmasks (1-indexed HID buttons `1..=16`).
-const BTN_1: u16 = 1 << 0; // Pick up / Place / Confirm
+const BTN_1: u16 = 1 << 0; // Curse (Kitchen) / Confirm (Menus)
 const BTN_2: u16 = 1 << 1; // Dash (Kitchen) / Back (Menus)
-const BTN_3: u16 = 1 << 2; // Alt Confirm / Pick up
-const BTN_4: u16 = 1 << 3; // Action: Work (Chop / Wash / Extinguish)
+const BTN_3: u16 = 1 << 2; // Pick up / Drop (Kitchen) / Confirm (Menus)
+const BTN_4: u16 = 1 << 3; // Chop / Wash / Extinguish / Throw
 const BTN_START: u16 = 1 << 9; // Pause / Start
 
 /// Per-player slot inside Character Select.
@@ -76,6 +76,7 @@ pub struct Chef {
     pub anim_step: u8,
     pub spraying: bool,
     pub work_ticks: u8,
+    pub curse_ticks: u8,
 }
 
 impl Chef {
@@ -92,6 +93,7 @@ impl Chef {
             anim_step: 0,
             spraying: false,
             work_ticks: 0,
+            curse_ticks: 0,
         }
     }
 
@@ -553,6 +555,7 @@ impl BurntBadgerSession {
                 anim_step: 0,
                 spraying: false,
                 work_ticks: 0,
+                curse_ticks: 0,
             };
         }
 
@@ -620,6 +623,9 @@ impl BurntBadgerSession {
         }
         if chef.work_ticks > 0 {
             chef.work_ticks -= 1;
+        }
+        if chef.curse_ticks > 0 {
+            chef.curse_ticks -= 1;
         }
         let speed = if chef.dash_ticks > 0 {
             chef.dash_ticks -= 1;
@@ -1102,7 +1108,105 @@ impl BurntBadgerSession {
                     self.synth.play_sfx(KitchenSfx::Extinguish);
                 }
             }
+            return;
         }
+
+        // 4. Throw a held raw/chopped ingredient forward (1..=4 tiles) on tap.
+        if tap {
+            let held = self.chefs[idx].held;
+            if matches!(held, CarryItem::Raw(_) | CarryItem::Chopped(_)) {
+                self.try_throw_held(idx, held, level);
+            }
+        }
+    }
+
+    fn try_throw_held(&mut self, idx: usize, held: CarryItem, level: &LevelDef) {
+        let chef = self.chefs[idx];
+        let (dx, dy) = chef.facing.delta();
+        let start_tx = chef.px_x() / TILE_PX as i32;
+        let start_ty = chef.px_y() / TILE_PX as i32;
+
+        for step in 1..=4 {
+            let nx = start_tx + dx * step;
+            let ny = start_ty + dy * step;
+            if nx < 0 || ny < 0 || nx >= GRID_W as i32 || ny >= GRID_H as i32 {
+                break;
+            }
+            // Teammate catch along throw path.
+            for other in 0..MAX_PLAYERS {
+                if other != idx
+                    && self.chefs[other].active
+                    && self.chefs[other].held == CarryItem::None
+                {
+                    let otx = self.chefs[other].px_x() / TILE_PX as i32;
+                    let oty = self.chefs[other].px_y() / TILE_PX as i32;
+                    if otx == nx && oty == ny {
+                        self.chefs[other].held = held;
+                        self.chefs[idx].held = CarryItem::None;
+                        self.synth.play_sfx(KitchenSfx::Dash);
+                        return;
+                    }
+                }
+            }
+            let nidx = ny as usize * GRID_W + nx as usize;
+            let nkind = level.grid[nidx];
+            match nkind {
+                TileKind::Floor => continue,
+                TileKind::TrashCan => {
+                    self.chefs[idx].held = CarryItem::None;
+                    self.synth.play_sfx(KitchenSfx::Dash);
+                    return;
+                }
+                TileKind::PlateStack => {
+                    let on_tile = self.tile_items[nidx];
+                    let target = if on_tile != CarryItem::None {
+                        on_tile.try_combine(held)
+                    } else {
+                        CarryItem::Plate(0).try_combine(held)
+                    };
+                    if let Some(combined) = target {
+                        self.tile_items[nidx] = combined;
+                        self.chefs[idx].held = CarryItem::None;
+                        self.synth.play_sfx(KitchenSfx::Dash);
+                    }
+                    return;
+                }
+                TileKind::Counter
+                | TileKind::CuttingBoard
+                | TileKind::Stove
+                | TileKind::Conveyor(_) => {
+                    if self.tile_progress[nidx] >= PROGRESS_FIRE {
+                        return;
+                    }
+                    let on_tile = self.tile_items[nidx];
+                    if on_tile == CarryItem::None {
+                        if nkind == TileKind::Stove && !held.is_cookable() {
+                            return;
+                        }
+                        self.tile_items[nidx] = held;
+                        self.tile_progress[nidx] = 0;
+                        self.chefs[idx].held = CarryItem::None;
+                        self.synth.play_sfx(KitchenSfx::Dash);
+                    } else if let Some(combined) = on_tile.try_combine(held) {
+                        self.tile_items[nidx] = combined;
+                        self.tile_progress[nidx] = 0;
+                        self.chefs[idx].held = CarryItem::None;
+                        self.synth.play_sfx(KitchenSfx::Dash);
+                    }
+                    return;
+                }
+                _ => return,
+            }
+        }
+    }
+
+    /// Triggers a comic kitchen curse (`@#!*` rising above chef's head + grumble SFX).
+    pub fn perform_curse(&mut self, idx: usize) {
+        if idx >= MAX_PLAYERS || !self.chefs[idx].active {
+            return;
+        }
+        self.chefs[idx].curse_ticks = 24;
+        self.synth.play_sfx(KitchenSfx::Curse);
     }
 
     /// Triggers a short speed-burst dash for chef `idx`.
@@ -1217,6 +1321,8 @@ impl BurntBadgerSession {
         let new_dirs = state.dirs() & !prev.dirs();
         let new_btns = state.buttons() & !prev.buttons();
         let confirm = (new_btns & (BTN_1 | BTN_3)) != 0;
+        let grab = (new_btns & BTN_3) != 0;
+        let curse = (new_btns & BTN_1) != 0;
         let back = (new_btns & BTN_2) != 0;
         let work = (new_btns & BTN_4) != 0;
         let start = (new_btns & BTN_START) != 0;
@@ -1271,12 +1377,16 @@ impl BurntBadgerSession {
                     return true;
                 }
                 let mut changed = state.dirs() != prev.dirs();
-                if confirm {
+                if grab {
                     self.perform_interact(idx);
                     changed = true;
                 }
                 if work {
                     self.perform_work(idx, true);
+                    changed = true;
+                }
+                if curse {
+                    self.perform_curse(idx);
                     changed = true;
                 }
                 if back {
