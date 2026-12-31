@@ -7,6 +7,7 @@ use badger_compositor::{
 };
 
 use crate::layout::ConsoleLayout;
+use crate::screensaver::ScreensaverKind;
 use crate::session::{ConsoleMode, ConsoleSession, MenuAction};
 
 use super::super::label::{StackStr, TextLabel};
@@ -46,16 +47,22 @@ impl Drawable for MenuModal<'_> {
             let is_selected = idx == self.selected;
             let btn_rect = menu.metrics.row_rect(idx as u32, scale);
 
-            if action == MenuAction::Sound {
-                SoundButton::new(
+            match action {
+                MenuAction::Sound => SoundButton::new(
                     btn_rect,
                     self.session.audio_volume().percent(),
                     is_selected,
                     scale,
                 )
-                .draw(fb);
-            } else {
-                MenuButton::new(btn_rect, action, is_selected, scale).draw(fb);
+                .draw(fb),
+                MenuAction::Screensaver => ScreensaverButton::new(
+                    btn_rect,
+                    self.session.screensaver_kind(),
+                    is_selected,
+                    scale,
+                )
+                .draw(fb),
+                _ => MenuButton::new(btn_rect, action, is_selected, scale).draw(fb),
             }
         }
     }
@@ -102,6 +109,14 @@ impl Drawable for MenuButton {
     }
 }
 
+const fn selector_affixes(selected: bool) -> (&'static str, &'static str) {
+    if selected {
+        ("< ", " >")
+    } else {
+        ("", "")
+    }
+}
+
 /// Interactive `SOUND` volume button with `< SOUND: 75% >` label and bottom volume meter bar.
 struct SoundButton {
     bounds: Rect,
@@ -125,11 +140,7 @@ impl SoundButton {
 
     fn format_label(&self) -> StackStr<20> {
         let mut out = StackStr::<20>::new();
-        let (prefix, suffix) = if self.selected {
-            ("< ", " >")
-        } else {
-            ("", "")
-        };
+        let (prefix, suffix) = selector_affixes(self.selected);
         let _ = if self.percent == 0 {
             write!(out, "{prefix}SOUND: OFF{suffix}")
         } else {
@@ -172,6 +183,44 @@ impl Drawable for SoundButton {
     }
 }
 
+/// Interactive `SCREENSAVER` theme selector button with `< SCREENSAVER: MIAMI >` label.
+struct ScreensaverButton {
+    bounds: Rect,
+    kind: ScreensaverKind,
+    selected: bool,
+    scale: u32,
+}
+
+impl ScreensaverButton {
+    /// Widest possible formatted screensaver label for modal width sizing.
+    const MAX_LABEL: &'static str = "< SCREENSAVER: MIAMI >";
+
+    const fn new(bounds: Rect, kind: ScreensaverKind, selected: bool, scale: u32) -> Self {
+        Self {
+            bounds,
+            kind,
+            selected,
+            scale,
+        }
+    }
+
+    fn format_label(&self) -> StackStr<24> {
+        let mut out = StackStr::<24>::new();
+        let (prefix, suffix) = selector_affixes(self.selected);
+        let _ = write!(out, "{prefix}SCREENSAVER: {}{suffix}", self.kind.label());
+        out
+    }
+}
+
+impl Drawable for ScreensaverButton {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        let frame = ModalButtonFrame::standard(self.bounds, self.selected);
+        frame.draw(fb);
+        let label = self.format_label();
+        TextLabel::centered(self.bounds, label.as_str(), self.scale, frame.text_color()).draw(fb);
+    }
+}
+
 /// Immutable text-fitted layout geometry for the centered Badger Arcade menu modal.
 #[derive(Clone, Copy)]
 struct MenuModalLayout {
@@ -182,12 +231,13 @@ struct MenuModalLayout {
 impl MenuModalLayout {
     const FOOTER_DEFAULT: &'static str = "UP/DOWN: MOVE  B3: OK  B2: BACK";
     const FOOTER_SOUND: &'static str = "LEFT/RIGHT: VOL  B3: OK  B2: BACK";
+    const FOOTER_SCREENSAVER: &'static str = "LEFT/RIGHT: THEME  B3: GO  B2: BACK";
 
     const fn footer_for(action: MenuAction) -> &'static str {
-        if matches!(action, MenuAction::Sound) {
-            Self::FOOTER_SOUND
-        } else {
-            Self::FOOTER_DEFAULT
+        match action {
+            MenuAction::Sound => Self::FOOTER_SOUND,
+            MenuAction::Screensaver => Self::FOOTER_SCREENSAVER,
+            _ => Self::FOOTER_DEFAULT,
         }
     }
 
@@ -203,16 +253,17 @@ impl MenuModalLayout {
         };
         let mut content_w = font.measure_width(title);
         for &action in actions {
-            let label_w = if action == MenuAction::Sound {
-                font.measure_width(SoundButton::MAX_LABEL)
-            } else {
-                font.measure_width(action.label())
+            let label_w = match action {
+                MenuAction::Sound => font.measure_width(SoundButton::MAX_LABEL),
+                MenuAction::Screensaver => font.measure_width(ScreensaverButton::MAX_LABEL),
+                _ => font.measure_width(action.label()),
             };
             content_w = content_w.max(label_w + btn_pad_x * 2);
         }
         let footer_w = font
             .measure_width(Self::FOOTER_DEFAULT)
-            .max(font.measure_width(Self::FOOTER_SOUND));
+            .max(font.measure_width(Self::FOOTER_SOUND))
+            .max(font.measure_width(Self::FOOTER_SCREENSAVER));
         content_w = content_w.max(footer_w);
 
         Self {

@@ -3,6 +3,7 @@
 
 mod home;
 mod label;
+mod miami_screensaver;
 mod overlay;
 mod palette;
 mod screensaver;

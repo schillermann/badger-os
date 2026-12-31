@@ -3,6 +3,8 @@
 
 use badger_abi::{AudioSource, AUDIO_SAMPLE_RATE_HZ};
 
+use crate::screensaver::{Rng32, VIRTUAL_WIDTH};
+
 /// Number of distinct retro disco grooves that rotate automatically while the screensaver runs.
 pub(crate) const DISCO_TRACK_COUNT: usize = 4;
 
@@ -36,8 +38,8 @@ const WAVE_PULSE: [i16; 32] = [
     -32, -32, -32, -32, -32, -32, -32, -32, -32, -32, -32, -32,
 ];
 
-/// 32-entry smooth triangle/sine-like wave table for punchy octave disco bass & sub-boom.
-const WAVE_TRI: [i16; 32] = [
+/// 32-entry smooth sine-like wave table shared across screensaver synths (`-127..=127`).
+pub(crate) const WAVE_TRI: [i16; 32] = [
     0, 24, 48, 70, 90, 106, 118, 125, 127, 125, 118, 106, 90, 70, 48, 24, 0, -24, -48, -70, -90,
     -106, -118, -125, -127, -125, -118, -106, -90, -70, -48, -24,
 ];
@@ -180,8 +182,41 @@ const DISCO_TRACKS: [DiscoTrack; DISCO_TRACK_COUNT] = [
 
 /// Converts frequency in Hz into a 32-bit phase accumulator increment at [`AUDIO_SAMPLE_RATE_HZ`].
 #[inline]
-const fn freq_to_inc(hz: u16) -> u32 {
+pub(crate) const fn freq_to_inc(hz: u16) -> u32 {
     (((hz as u64) << 32) / (AUDIO_SAMPLE_RATE_HZ as u64)) as u32
+}
+
+/// Immutable stereo pan position in `0..=256` (`0` = left, `128` = center, `256` = right).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StereoPan(u16);
+
+impl StereoPan {
+    /// Clamps a raw `0..=256` pan value into the valid stereo range.
+    #[inline]
+    pub(crate) const fn clamped(raw: u16) -> Self {
+        Self(if raw > 256 { 256 } else { raw })
+    }
+
+    /// Maps a virtual screen `x` coordinate (`0..VIRTUAL_WIDTH`) into stereo pan space.
+    #[inline]
+    pub(crate) const fn from_virtual_x(x: i32) -> Self {
+        let clamped_x = if x < 0 {
+            0
+        } else if x > VIRTUAL_WIDTH as i32 {
+            VIRTUAL_WIDTH as i32
+        } else {
+            x
+        };
+        Self::clamped(((clamped_x * 256) / (VIRTUAL_WIDTH as i32)) as u16)
+    }
+
+    /// Pans a mono sample into a balanced `[left, right]` stereo pair.
+    #[inline]
+    pub(crate) const fn apply(self, mono: i32) -> [i32; 2] {
+        let right_gain = 96 + (self.0 >> 1) as i32;
+        let left_gain = 224 - (self.0 >> 1) as i32;
+        [(mono * left_gain) >> 8, (mono * right_gain) >> 8]
+    }
 }
 
 /// One polyphonic New Year's Eve firework explosion bang voice with stereo pan.
@@ -190,8 +225,7 @@ struct FireworkBangVoice {
     elapsed: u32,
     total: u32,
     boom_phase: u32,
-    /// Stereo pan in `0..=256` (`0` = left, `128` = center, `256` = right).
-    pan: u16,
+    pan: StereoPan,
     /// Base boom pitch offset so each rocket sounds slightly unique (`120..=164 Hz`).
     start_hz: u16,
     /// Low-pass filter state for warm explosion rumble.
@@ -199,13 +233,13 @@ struct FireworkBangVoice {
 }
 
 impl FireworkBangVoice {
-    const fn start(pan: u16, variant: u8) -> Self {
+    const fn start(pan: StereoPan, variant: u8) -> Self {
         let start_hz = 120 + ((variant as u16 % 5) * 11);
         Self {
             elapsed: 0,
             total: BANG_TOTAL_SAMPLES,
             boom_phase: 0,
-            pan: if pan > 256 { 256 } else { pan },
+            pan,
             start_hz,
             lp_state: 0,
         }
@@ -249,9 +283,7 @@ impl FireworkBangVoice {
             mono += (noise * (rem_total as i32)) / ((self.total as i32) * 10);
         }
 
-        let right_gain = 96 + i32::from(self.pan >> 1);
-        let left_gain = 224 - i32::from(self.pan >> 1);
-        Some([(mono * left_gain) >> 8, (mono * right_gain) >> 8])
+        Some(self.pan.apply(mono))
     }
 }
 
@@ -268,16 +300,16 @@ pub(crate) struct DiscoAudioSynth {
     kick_remaining: u32,
     perc_kind: Perc,
     perc_remaining: u32,
-    noise_lfsr: u32,
+    noise_rng: Rng32,
     bangs: [Option<FireworkBangVoice>; MAX_BANG_VOICES],
 }
 
 impl DiscoAudioSynth {
-    /// Code-free primary constructor starting on Track 0 with silent bang slots.
+    /// Code-free primary constructor starting on `initial_track` with silent bang slots.
     #[must_use]
-    pub(crate) const fn new() -> Self {
+    pub(crate) const fn with_track(initial_track: usize) -> Self {
         Self {
-            track_index: 0,
+            track_index: initial_track % DISCO_TRACK_COUNT,
             step_index: 0,
             pattern_repeat: 0,
             step_remaining: 0,
@@ -287,19 +319,19 @@ impl DiscoAudioSynth {
             kick_remaining: 0,
             perc_kind: Perc::None,
             perc_remaining: 0,
-            noise_lfsr: 0xACE1_2026,
+            noise_rng: Rng32::new(0xACE1_2026),
             bangs: [None; MAX_BANG_VOICES],
         }
     }
 
-    /// Resets playback cleanly to the start of `initial_track` and clears active bangs.
-    pub(crate) fn reset(&mut self, initial_track: usize) {
-        *self = Self::new();
-        self.track_index = initial_track % DISCO_TRACK_COUNT;
+    /// Secondary constructor starting on Track 0.
+    #[must_use]
+    pub(crate) const fn new() -> Self {
+        Self::with_track(0)
     }
 
-    /// Triggers a stereo-panned New Year's Eve firework explosion bang (`pan` in `0..=256`).
-    pub(crate) fn trigger_firework_bang(&mut self, pan: u16, variant: u8) {
+    /// Triggers a stereo-panned New Year's Eve firework explosion bang.
+    pub(crate) fn trigger_firework_bang(&mut self, pan: StereoPan, variant: u8) {
         let voice = FireworkBangVoice::start(pan, variant);
         for slot in &mut self.bangs {
             if slot.is_none() {
@@ -326,16 +358,6 @@ impl DiscoAudioSynth {
         self.bangs.iter().any(Option::is_some)
     }
 
-    #[inline]
-    fn next_noise(&mut self) -> i32 {
-        let mut x = self.noise_lfsr;
-        x ^= x << 13;
-        x ^= x >> 17;
-        x ^= x << 5;
-        self.noise_lfsr = x;
-        (x as i16) as i32
-    }
-
     fn advance_step(&mut self) {
         let track = &DISCO_TRACKS[self.track_index];
         let step = track.steps[self.step_index];
@@ -359,7 +381,7 @@ impl DiscoAudioSynth {
         let step_len = track.step_samples;
         self.step_remaining -= 1;
 
-        let noise = self.next_noise();
+        let noise = self.noise_rng.next_noise_i32();
         let mut disco_mix: i32 = 0;
 
         if step.lead_hz > 0 && self.step_remaining > step_len / 5 {
@@ -450,7 +472,7 @@ mod tests {
     #[test]
     fn firework_bang_pans_stereo_and_produces_loud_transient() {
         let mut synth = DiscoAudioSynth::new();
-        synth.trigger_firework_bang(16, 0);
+        synth.trigger_firework_bang(StereoPan::clamped(16), 0);
         assert!(synth.has_active_bang());
 
         let mut buf = [[0i16; 2]; 1_024];

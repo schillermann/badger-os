@@ -6,11 +6,13 @@ use badger_abi::{AudioSource, AudioVolume};
 use badger_compositor::{Color, Framebuffer, Rect, SliceFramebuffer};
 use badger_console::{
     ConsoleCompositor, ConsoleInput, ConsoleModal, ConsoleMode, ConsoleSession, GameId,
-    RenderDirty, SCREENSAVER_FRAME_MS, SCREENSAVER_IDLE_MS,
+    RenderDirty, ScreensaverKind, SCREENSAVER_ALTERNATE_FRAMES, SCREENSAVER_FRAME_MS,
+    SCREENSAVER_IDLE_MS,
 };
 
 use common::{
-    region_stats, render_checksum, tap, PAD_CONFIRM, PAD_DOWN, PAD_IDLE, PAD_RIGHT, PAD_SELECT,
+    region_stats, render_checksum, tap, PAD_CONFIRM, PAD_DOWN, PAD_IDLE, PAD_LEFT, PAD_RIGHT,
+    PAD_SELECT,
 };
 
 #[test]
@@ -237,4 +239,155 @@ fn screensaver_can_be_started_manually_from_launcher_and_game_menus_without_rele
     assert!(session.handle_input(ConsoleInput::Gamepad(PAD_RIGHT)));
     assert!(!session.is_screensaver_active());
     assert_eq!(session.mode(), ConsoleMode::Playing(GameId::BadgerMaze));
+}
+
+#[test]
+fn miami_sunset_screensaver_selectable_in_menu_animates_hair_action_and_plays_relaxing_audio() {
+    let mut session = ConsoleSession::new();
+    assert_eq!(session.screensaver_kind(), ScreensaverKind::Auto);
+
+    // Open menu, focus SCREENSAVER (index 3), cycle AUTO -> DISCO -> MIAMI and verify modal redraw.
+    assert!(tap(&mut session, PAD_SELECT));
+    for _ in 0..3 {
+        assert!(tap(&mut session, PAD_DOWN));
+    }
+    assert_eq!(session.modal(), ConsoleModal::Menu { selected: 3 });
+    let (menu_auto_crc, _) = render_checksum(&session, 640, 360);
+    let _ = session.take_render_dirty();
+
+    assert!(tap(&mut session, PAD_RIGHT));
+    assert_eq!(session.screensaver_kind(), ScreensaverKind::Disco);
+    assert_eq!(session.take_render_dirty(), RenderDirty::Modal);
+    let (menu_disco_crc, _) = render_checksum(&session, 640, 360);
+    assert_ne!(menu_auto_crc, menu_disco_crc);
+
+    assert!(tap(&mut session, PAD_RIGHT));
+    assert_eq!(session.screensaver_kind(), ScreensaverKind::Miami);
+    assert_eq!(session.take_render_dirty(), RenderDirty::Modal);
+    let (menu_miami_crc, _) = render_checksum(&session, 640, 360);
+    assert_ne!(
+        menu_disco_crc, menu_miami_crc,
+        "cycling screensaver theme in menu must visibly update the SCREENSAVER button"
+    );
+
+    // Cycling left steps back to DISCO, then right selects MIAMI again.
+    assert!(tap(&mut session, PAD_LEFT));
+    assert_eq!(session.screensaver_kind(), ScreensaverKind::Disco);
+    assert!(tap(&mut session, PAD_RIGHT));
+    assert_eq!(session.screensaver_kind(), ScreensaverKind::Miami);
+
+    // Start Miami Sunset Convertible screensaver via Confirm (B3).
+    assert!(tap(&mut session, PAD_CONFIRM));
+    assert!(session.is_screensaver_active());
+    assert_eq!(session.modal(), ConsoleModal::None);
+    assert_eq!(session.take_render_dirty(), RenderDirty::Full);
+
+    // Releasing B3 must not dismiss the screensaver.
+    assert!(!session.handle_input(ConsoleInput::Gamepad(PAD_IDLE)));
+    assert!(session.is_screensaver_active());
+
+    let (w, h) = (640u32, 360u32);
+    let mut now = 5_000u64;
+    let mut sunset_colors = BTreeSet::new();
+    let mut hair_car_hashes = BTreeSet::new();
+    let mut background_hashes = BTreeSet::new();
+    let mut max_pcm_peak = 0u16;
+    let mut pcm = [[0i16; 2]; 256];
+
+    for step in 0..80u32 {
+        now += SCREENSAVER_FRAME_MS;
+        assert!(session.tick(now));
+        session.mix_stereo_i16(&mut pcm);
+        let peak = pcm
+            .iter()
+            .map(|&[l, r]| l.unsigned_abs().max(r.unsigned_abs()))
+            .max()
+            .unwrap_or(0);
+        max_pcm_peak = max_pcm_peak.max(peak);
+
+        if step % 4 == 0 {
+            let mut pixels = vec![0u32; (w * h) as usize];
+            let mut fb = SliceFramebuffer::new(&mut pixels, w, h).expect("valid framebuffer");
+            ConsoleCompositor::new().render(&session, &mut fb);
+
+            // Sample Miami sunset sky + horizon colors.
+            for y in (8..170).step_by(6) {
+                for x in (16..624).step_by(12) {
+                    sunset_colors.insert(fb.get_pixel(x, y).raw() & 0x00FF_FFFF);
+                }
+            }
+
+            // Track animation in the convertible + wind-blown hair region (virtual x=90..190, y=126..166).
+            let (car_hash, car_lit) = region_stats(&session, w, h, Rect::new(180, 252, 200, 80));
+            assert!(
+                car_lit > 2_000,
+                "convertible and driver with flowing hair must be rendered clearly"
+            );
+            hair_car_hashes.insert(car_hash);
+
+            // Track animation in the ocean + sky background action region.
+            let (bg_hash, _) = region_stats(&session, w, h, Rect::new(40, 32, 560, 200));
+            background_hashes.insert(bg_hash);
+        }
+    }
+
+    assert!(
+        sunset_colors.len() >= 10,
+        "Miami sunset scene must render rich multi-band sunset colors (saw {})",
+        sunset_colors.len()
+    );
+    assert!(
+        hair_car_hashes.len() >= 6,
+        "wind-blown hair, wheels, and convertible must animate smoothly across frames"
+    );
+    assert!(
+        background_hashes.len() >= 8,
+        "ocean & sky background action must animate continuously"
+    );
+    assert!(
+        max_pcm_peak > 800,
+        "relaxing Miami sunset chillwave & ocean audio must be audible (peak={max_pcm_peak})"
+    );
+
+    // Muting console master volume silences Miami audio cleanly.
+    session.restore_audio_volume(AudioVolume::MUTED);
+    let mut muted = [[1i16, -1i16]; 64];
+    session.mix_stereo_i16(&mut muted);
+    assert!(muted.iter().all(|&frame| frame == [0, 0]));
+
+    // 720p full-frame rendering succeeds cleanly.
+    let mut pixels_720p = vec![0u32; 1280 * 720];
+    let mut fb_720p = SliceFramebuffer::new(&mut pixels_720p, 1280, 720).expect("720p fb");
+    ConsoleCompositor::new().render_dirty(&session, RenderDirty::Full, &mut fb_720p);
+
+    // Waking up returns cleanly to the launcher.
+    assert!(session.handle_input(ConsoleInput::Gamepad(PAD_CONFIRM)));
+    assert!(!session.is_screensaver_active());
+    assert_eq!(session.mode(), ConsoleMode::Launcher);
+}
+
+#[test]
+fn auto_screensaver_mode_alternates_between_disco_and_miami() {
+    let mut session = ConsoleSession::new();
+    assert_eq!(session.screensaver_kind(), ScreensaverKind::Auto);
+    assert_eq!(session.active_screensaver_scene(), None);
+
+    let _ = session.tick(0);
+    let mut now = SCREENSAVER_IDLE_MS;
+    assert!(session.tick(now));
+    assert!(session.is_screensaver_active());
+    assert_eq!(
+        session.active_screensaver_scene(),
+        Some(ScreensaverKind::Disco)
+    );
+
+    // After SCREENSAVER_ALTERNATE_FRAMES (~30 s), Auto switches seamlessly to Miami.
+    for _ in 0..SCREENSAVER_ALTERNATE_FRAMES {
+        now += SCREENSAVER_FRAME_MS;
+        assert!(session.tick(now));
+    }
+    assert_eq!(
+        session.active_screensaver_scene(),
+        Some(ScreensaverKind::Miami)
+    );
 }

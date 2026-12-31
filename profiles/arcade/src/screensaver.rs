@@ -1,16 +1,67 @@
 //! Zero-heap, `#![no_std]` Badger Arcade idle screensaver simulation: tracks the 5-minute
-//! inactivity timeout and drives deterministic retro New Year's Eve firework rockets, disco beat
-//! timing, and audio.
+//! inactivity timeout and drives deterministic retro New Year's Eve disco & fireworks or the
+//! Miami Sunset Convertible coastal cruise with relaxing audio.
 
 use badger_abi::AudioSource;
 
-use crate::screensaver_audio::{DiscoAudioSynth, DISCO_TRACK_COUNT};
+use crate::miami_screensaver::MiamiScene;
+use crate::screensaver_audio::{DiscoAudioSynth, StereoPan, DISCO_TRACK_COUNT};
+
+/// Selectable Badger Arcade idle screensaver mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScreensaverKind {
+    /// Alternates automatically between Disco and Miami every [`SCREENSAVER_ALTERNATE_FRAMES`]
+    /// frames (~30 s) and across consecutive activations.
+    #[default]
+    Auto,
+    /// Retro 70s/80s disco dancers, spinning mirror ball, and New Year's Eve fireworks.
+    Disco,
+    /// Miami sunset convertible cruising along Ocean Drive with wind-blown hair, relaxing
+    /// chillwave & ocean audio, and lively coastal background action.
+    Miami,
+}
+
+impl ScreensaverKind {
+    /// All available Badger Arcade screensaver modes in menu cycle order.
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Disco, Self::Miami];
+
+    /// Compact uppercase English mode name shown inside the `Select` menu modal.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "AUTO",
+            Self::Disco => "DISCO",
+            Self::Miami => "MIAMI",
+        }
+    }
+
+    /// Returns the next or previous mode in [`Self::ALL`] wrapping cleanly at both ends.
+    #[must_use]
+    pub const fn cycle(self, delta: i8) -> Self {
+        let idx = match self {
+            Self::Auto => 0usize,
+            Self::Disco => 1usize,
+            Self::Miami => 2usize,
+        };
+        let len = Self::ALL.len();
+        let next = if delta < 0 {
+            (idx + len - 1) % len
+        } else {
+            (idx + 1) % len
+        };
+        Self::ALL[next]
+    }
+}
 
 /// Inactivity duration (5 minutes = `300_000 ms`) before Badger Arcade enters the screensaver.
 pub const SCREENSAVER_IDLE_MS: u64 = 5 * 60 * 1_000;
 
-/// Animation frame period (`50 ms` = 20 FPS) while the disco & fireworks screensaver is active.
+/// Animation frame period (`50 ms` = 20 FPS) while the screensaver is active.
 pub const SCREENSAVER_FRAME_MS: u64 = 50;
+
+/// Number of animation frames (`600` frames = 30 seconds at 20 FPS) before [`ScreensaverKind::Auto`]
+/// switches automatically between Disco and Miami.
+pub const SCREENSAVER_ALTERNATE_FRAMES: u32 = 600;
 
 /// Logical 16:9 retro pixel-art width of the screensaver scene.
 pub(crate) const VIRTUAL_WIDTH: u32 = 320;
@@ -89,7 +140,7 @@ pub(crate) enum RocketPhase {
 impl RocketPhase {
     /// Advances this rocket by one frame; returns `Some((stereo_pan, palette))` on the exact frame
     /// the rocket explodes so the audio synth can fire its bang voice.
-    fn step(&mut self, slot: usize, rng: &mut Rng32) -> Option<(u16, u8)> {
+    fn step(&mut self, slot: usize, rng: &mut Rng32) -> Option<(StereoPan, u8)> {
         match *self {
             Self::Dormant(0) => {
                 *self = Self::spawn(slot, rng);
@@ -107,7 +158,6 @@ impl RocketPhase {
                 if r.y_fp <= r.target_y_fp || r.vy_fp >= -96 {
                     let cx = (r.x_fp >> FP_SHIFT).clamp(0, VIRTUAL_WIDTH as i32);
                     let cy = (r.y_fp >> FP_SHIFT).max(18);
-                    let pan = ((cx * 256) / (VIRTUAL_WIDTH as i32)) as u16;
                     *self = Self::Exploding(Explosion {
                         cx,
                         cy,
@@ -117,7 +167,7 @@ impl RocketPhase {
                         palette: r.palette,
                         style: r.style,
                     });
-                    Some((pan, r.palette))
+                    Some((StereoPan::from_virtual_x(cx), r.palette))
                 } else {
                     *self = Self::Ascending(r);
                     None
@@ -156,18 +206,18 @@ impl RocketPhase {
     }
 }
 
-/// Tiny deterministic xorshift32 PRNG for zero-heap rocket variety.
+/// Tiny deterministic xorshift32 PRNG shared across screensaver simulations and audio synths.
 #[derive(Clone, Copy, Debug)]
-struct Rng32(u32);
+pub(crate) struct Rng32(u32);
 
 impl Rng32 {
     const INITIAL_SEED: u32 = 0x2026_1231;
 
-    const fn new(seed: u32) -> Self {
+    pub(crate) const fn new(seed: u32) -> Self {
         Self(if seed == 0 { Self::INITIAL_SEED } else { seed })
     }
 
-    fn next_u32(&mut self) -> u32 {
+    pub(crate) fn next_u32(&mut self) -> u32 {
         let mut x = self.0;
         x ^= x << 13;
         x ^= x >> 17;
@@ -176,7 +226,12 @@ impl Rng32 {
         x
     }
 
-    fn range_u32(&mut self, min: u32, max_inclusive: u32) -> u32 {
+    #[inline]
+    pub(crate) fn next_noise_i32(&mut self) -> i32 {
+        (self.next_u32() as i16) as i32
+    }
+
+    pub(crate) fn range_u32(&mut self, min: u32, max_inclusive: u32) -> u32 {
         let span = max_inclusive.saturating_sub(min).saturating_add(1);
         min + (self.next_u32() % span)
     }
@@ -187,34 +242,79 @@ impl Rng32 {
     }
 }
 
-/// Two-state idle/active lifecycle avoiding redundant cross-field booleans.
+/// Concrete playable screensaver theme (never `Auto`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Mode {
-    Idle { since_ms: Option<u64> },
-    Active { last_frame_ms: Option<u64> },
+enum ScreensaverTheme {
+    Disco,
+    Miami,
 }
 
-/// Hardware-blind, zero-heap Badger Arcade disco & New Year's Eve fireworks screensaver.
+impl ScreensaverTheme {
+    const fn opposite(self) -> Self {
+        match self {
+            Self::Disco => Self::Miami,
+            Self::Miami => Self::Disco,
+        }
+    }
+
+    const fn as_kind(self) -> ScreensaverKind {
+        match self {
+            Self::Disco => ScreensaverKind::Disco,
+            Self::Miami => ScreensaverKind::Miami,
+        }
+    }
+
+    fn start(self, seed_ms: u64) -> ActiveScreensaverScene {
+        match self {
+            Self::Disco => ActiveScreensaverScene::Disco(DiscoScene::seeded(seed_ms)),
+            Self::Miami => ActiveScreensaverScene::Miami(MiamiScene::seeded(seed_ms)),
+        }
+    }
+}
+
+/// Two-state idle/active lifecycle avoiding detached frame counters and cross-field booleans.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Idle {
+        since_ms: Option<u64>,
+    },
+    Active {
+        last_frame_ms: Option<u64>,
+        scene_frames: u32,
+    },
+}
+
+/// Hardware-blind, zero-heap retro disco & New Year's Eve fireworks scene state.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct DiscoScreensaver {
-    mode: Mode,
+pub(crate) struct DiscoScene {
     frame: u32,
     rng: Rng32,
     rockets: [RocketPhase; MAX_ROCKETS],
     audio: DiscoAudioSynth,
 }
 
-impl DiscoScreensaver {
-    /// Code-free primary constructor starting idle with deterministic staggered rocket timers.
+impl DiscoScene {
     #[must_use]
     pub(crate) const fn new() -> Self {
         Self {
-            mode: Mode::Idle { since_ms: None },
             frame: 0,
             rng: Rng32::new(Rng32::INITIAL_SEED),
             rockets: Self::initial_rockets(),
             audio: DiscoAudioSynth::new(),
         }
+    }
+
+    #[must_use]
+    fn seeded(seed_ms: u64) -> Self {
+        let mut scene = Self {
+            frame: 0,
+            rng: Rng32::new(Rng32::INITIAL_SEED ^ (seed_ms as u32)),
+            rockets: Self::initial_rockets(),
+            audio: DiscoAudioSynth::with_track(((seed_ms / 1_000) as usize) % DISCO_TRACK_COUNT),
+        };
+        // Immediately launch slot 0 so the first rendered frame already has a rising rocket.
+        scene.step_rockets();
+        scene
     }
 
     const fn initial_rockets() -> [RocketPhase; MAX_ROCKETS] {
@@ -228,22 +328,120 @@ impl DiscoScreensaver {
         ]
     }
 
+    #[must_use]
+    pub(crate) const fn frame(&self) -> u32 {
+        self.frame
+    }
+
+    #[must_use]
+    pub(crate) const fn rockets(&self) -> &[RocketPhase; MAX_ROCKETS] {
+        &self.rockets
+    }
+
+    fn step(&mut self) {
+        self.frame = self.frame.wrapping_add(1);
+        self.step_rockets();
+    }
+
+    fn step_rockets(&mut self) {
+        for (slot, rocket) in self.rockets.iter_mut().enumerate() {
+            if let Some((pan, palette)) = rocket.step(slot, &mut self.rng) {
+                self.audio.trigger_firework_bang(pan, palette);
+            }
+        }
+    }
+}
+
+/// Active simulation scene inside [`ArcadeScreensaver`].
+#[derive(Clone, Copy, Debug)]
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum ActiveScreensaverScene {
+    Disco(DiscoScene),
+    Miami(MiamiScene),
+}
+
+impl ActiveScreensaverScene {
+    const fn theme(&self) -> ScreensaverTheme {
+        match self {
+            Self::Disco(_) => ScreensaverTheme::Disco,
+            Self::Miami(_) => ScreensaverTheme::Miami,
+        }
+    }
+
+    const fn frame(&self) -> u32 {
+        match self {
+            Self::Disco(disco) => disco.frame(),
+            Self::Miami(miami) => miami.frame(),
+        }
+    }
+
+    fn step(&mut self) {
+        match self {
+            Self::Disco(disco) => disco.step(),
+            Self::Miami(miami) => miami.step(),
+        }
+    }
+}
+
+/// Hardware-blind, zero-heap Badger Arcade idle screensaver controller managing inactivity timing,
+/// theme selection ([`ScreensaverKind`]), automatic alternation, frame pacing, and stereo audio.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ArcadeScreensaver {
+    kind: ScreensaverKind,
+    next_auto_theme: ScreensaverTheme,
+    mode: Mode,
+    scene: ActiveScreensaverScene,
+}
+
+impl ArcadeScreensaver {
+    /// Code-free primary constructor starting idle with [`ScreensaverKind::Auto`] selected
+    /// (starts on Disco first and alternates automatically with Miami).
+    #[must_use]
+    pub(crate) const fn new() -> Self {
+        Self {
+            kind: ScreensaverKind::Auto,
+            next_auto_theme: ScreensaverTheme::Disco,
+            mode: Mode::Idle { since_ms: None },
+            scene: ActiveScreensaverScene::Disco(DiscoScene::new()),
+        }
+    }
+
+    /// Currently selected [`ScreensaverKind`] (`Auto`, `Disco`, or `Miami`).
+    #[must_use]
+    pub(crate) const fn kind(&self) -> ScreensaverKind {
+        self.kind
+    }
+
+    /// Concrete scene currently running (`Some(Disco)` or `Some(Miami)`), or `None` when idle.
+    #[must_use]
+    pub(crate) const fn active_scene_kind(&self) -> Option<ScreensaverKind> {
+        if self.is_active() {
+            Some(self.scene.theme().as_kind())
+        } else {
+            None
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_kind(&mut self, kind: ScreensaverKind) {
+        self.kind = kind;
+    }
+
+    /// Cycles [`ScreensaverKind`] forward (`delta >= 0`) or backward (`delta < 0`).
+    pub(crate) fn cycle_kind(&mut self, delta: i8) {
+        self.kind = self.kind.cycle(delta);
+    }
+
     /// Returns `true` when the screensaver is currently displayed.
     #[must_use]
     pub(crate) const fn is_active(&self) -> bool {
         matches!(self.mode, Mode::Active { .. })
     }
 
-    /// Current animation frame counter while active (increments every [`SCREENSAVER_FRAME_MS`]).
+    /// Read-only access to the active screensaver scene for rendering.
     #[must_use]
-    pub(crate) const fn frame(&self) -> u32 {
-        self.frame
-    }
-
-    /// Read-only slice of all firework rocket slots for rendering.
-    #[must_use]
-    pub(crate) const fn rockets(&self) -> &[RocketPhase; MAX_ROCKETS] {
-        &self.rockets
+    pub(crate) const fn scene(&self) -> &ActiveScreensaverScene {
+        &self.scene
     }
 
     /// Records real user input so the 5-minute inactivity timer restarts on the next tick.
@@ -253,26 +451,23 @@ impl DiscoScreensaver {
         }
     }
 
-    /// Manually starts the screensaver immediately (e.g. from the Badger Arcade `SCREENSAVER`
-    /// menu action), anchoring frame pacing on the next `tick(now_ms)`.
+    /// Manually starts the currently selected screensaver immediately (e.g. from the Badger
+    /// Arcade `SCREENSAVER` menu action), anchoring frame pacing on the next `tick(now_ms)`.
     pub(crate) fn activate_now(&mut self) {
         let seed_ms = match self.mode {
             Mode::Idle { since_ms } => since_ms.unwrap_or(0),
-            Mode::Active { last_frame_ms } => last_frame_ms.unwrap_or(0),
+            Mode::Active { last_frame_ms, .. } => last_frame_ms.unwrap_or(0),
         }
-        .wrapping_add(u64::from(self.frame));
+        .wrapping_add(u64::from(self.scene.frame()));
         self.activate(seed_ms, None);
     }
 
     /// Dismisses the screensaver if active and resets the inactivity timer.
     pub(crate) fn dismiss(&mut self) {
-        if self.is_active() {
-            self.audio.reset(0);
-        }
         self.mode = Mode::Idle { since_ms: None };
     }
 
-    /// Advances idle tracking and, when active, steps the disco & fireworks simulation at
+    /// Advances idle tracking and, when active, steps the active screensaver simulation at
     /// monotonic timestamp `now_ms`.
     pub(crate) fn tick(&mut self, now_ms: u64) -> ScreensaverTick {
         match self.mode {
@@ -291,20 +486,16 @@ impl DiscoScreensaver {
             Mode::Idle { .. } => ScreensaverTick::Inactive,
             Mode::Active {
                 last_frame_ms: None,
+                scene_frames,
             } => {
-                self.mode = Mode::Active {
-                    last_frame_ms: Some(now_ms),
-                };
-                self.step_simulation();
+                self.step_active(now_ms, scene_frames);
                 ScreensaverTick::FrameAdvanced
             }
             Mode::Active {
                 last_frame_ms: Some(prev),
+                scene_frames,
             } if now_ms.saturating_sub(prev) >= SCREENSAVER_FRAME_MS => {
-                self.mode = Mode::Active {
-                    last_frame_ms: Some(now_ms),
-                };
-                self.step_simulation();
+                self.step_active(now_ms, scene_frames);
                 ScreensaverTick::FrameAdvanced
             }
             Mode::Active { .. } => ScreensaverTick::ActiveWaiting,
@@ -312,38 +503,51 @@ impl DiscoScreensaver {
     }
 
     fn activate(&mut self, seed_ms: u64, anchor_ms: Option<u64>) {
+        let theme = match self.kind {
+            ScreensaverKind::Auto => {
+                let pick = self.next_auto_theme;
+                self.next_auto_theme = pick.opposite();
+                pick
+            }
+            ScreensaverKind::Disco => ScreensaverTheme::Disco,
+            ScreensaverKind::Miami => ScreensaverTheme::Miami,
+        };
         self.mode = Mode::Active {
             last_frame_ms: anchor_ms,
+            scene_frames: 0,
         };
-        self.frame = 0;
-        self.rng = Rng32::new(Rng32::INITIAL_SEED ^ (seed_ms as u32));
-        self.rockets = Self::initial_rockets();
-        self.audio
-            .reset(((seed_ms / 1_000) as usize) % DISCO_TRACK_COUNT);
-        // Immediately launch slot 0 so the first rendered frame already has a rising rocket.
-        self.step_rockets();
+        self.scene = theme.start(seed_ms);
     }
 
-    fn step_simulation(&mut self) {
-        self.frame = self.frame.wrapping_add(1);
-        self.step_rockets();
-    }
-
-    fn step_rockets(&mut self) {
-        for (slot, rocket) in self.rockets.iter_mut().enumerate() {
-            if let Some((pan, palette)) = rocket.step(slot, &mut self.rng) {
-                self.audio.trigger_firework_bang(pan, palette);
-            }
+    fn step_active(&mut self, now_ms: u64, scene_frames: u32) {
+        let next_frames = scene_frames.saturating_add(1);
+        if self.kind == ScreensaverKind::Auto && next_frames >= SCREENSAVER_ALTERNATE_FRAMES {
+            let next_theme = self.scene.theme().opposite();
+            self.next_auto_theme = next_theme.opposite();
+            self.mode = Mode::Active {
+                last_frame_ms: Some(now_ms),
+                scene_frames: 0,
+            };
+            self.scene = next_theme.start(now_ms);
+            return;
         }
+        self.mode = Mode::Active {
+            last_frame_ms: Some(now_ms),
+            scene_frames: next_frames,
+        };
+        self.scene.step();
     }
 }
 
-impl AudioSource for DiscoScreensaver {
+impl AudioSource for ArcadeScreensaver {
     fn mix_stereo_i16(&mut self, out: &mut [[i16; 2]]) {
-        if self.is_active() {
-            self.audio.mix_stereo_i16(out);
-        } else {
+        if !self.is_active() {
             out.fill([0, 0]);
+            return;
+        }
+        match &mut self.scene {
+            ActiveScreensaverScene::Disco(disco) => disco.audio.mix_stereo_i16(out),
+            ActiveScreensaverScene::Miami(miami) => miami.mix_stereo_i16(out),
         }
     }
 }
@@ -354,7 +558,7 @@ mod tests {
 
     #[test]
     fn rockets_ascend_explode_and_trigger_audible_bang() {
-        let mut saver = DiscoScreensaver::new();
+        let mut saver = ArcadeScreensaver::new();
         assert_eq!(saver.tick(0), ScreensaverTick::Inactive);
         assert_eq!(saver.tick(SCREENSAVER_IDLE_MS), ScreensaverTick::Activated);
 
@@ -366,20 +570,65 @@ mod tests {
         for _ in 0..70 {
             now += SCREENSAVER_FRAME_MS;
             assert_eq!(saver.tick(now), ScreensaverTick::FrameAdvanced);
-            for phase in saver.rockets() {
-                match phase {
-                    RocketPhase::Ascending(_) => saw_ascending = true,
-                    RocketPhase::Exploding(_) => saw_exploding = true,
-                    RocketPhase::Dormant(_) => {}
+            if let ActiveScreensaverScene::Disco(disco) = saver.scene() {
+                for phase in disco.rockets() {
+                    match phase {
+                        RocketPhase::Ascending(_) => saw_ascending = true,
+                        RocketPhase::Exploding(_) => saw_exploding = true,
+                        RocketPhase::Dormant(_) => {}
+                    }
                 }
-            }
-            if saver.audio.has_active_bang() {
-                saw_bang = true;
+                if disco.audio.has_active_bang() {
+                    saw_bang = true;
+                }
             }
         }
 
         assert!(saw_ascending);
         assert!(saw_exploding);
         assert!(saw_bang);
+    }
+
+    #[test]
+    fn selecting_miami_kind_activates_miami_scene_on_idle_timeout() {
+        let mut saver = ArcadeScreensaver::new();
+        saver.set_kind(ScreensaverKind::Miami);
+        assert_eq!(saver.kind(), ScreensaverKind::Miami);
+        assert_eq!(saver.active_scene_kind(), None);
+        assert_eq!(saver.tick(0), ScreensaverTick::Inactive);
+        assert_eq!(saver.tick(SCREENSAVER_IDLE_MS), ScreensaverTick::Activated);
+        assert_eq!(saver.active_scene_kind(), Some(ScreensaverKind::Miami));
+    }
+
+    #[test]
+    fn auto_mode_alternates_between_disco_and_miami_while_running_and_across_activations() {
+        let mut saver = ArcadeScreensaver::new();
+        assert_eq!(saver.kind(), ScreensaverKind::Auto);
+        assert_eq!(saver.active_scene_kind(), None);
+
+        // First activation starts on Disco, then switches to Miami after SCREENSAVER_ALTERNATE_FRAMES.
+        assert_eq!(saver.tick(0), ScreensaverTick::Inactive);
+        let mut now = SCREENSAVER_IDLE_MS;
+        assert_eq!(saver.tick(now), ScreensaverTick::Activated);
+        assert_eq!(saver.active_scene_kind(), Some(ScreensaverKind::Disco));
+
+        for _ in 0..SCREENSAVER_ALTERNATE_FRAMES {
+            now += SCREENSAVER_FRAME_MS;
+            assert_eq!(saver.tick(now), ScreensaverTick::FrameAdvanced);
+        }
+        assert_eq!(saver.active_scene_kind(), Some(ScreensaverKind::Miami));
+
+        // Another SCREENSAVER_ALTERNATE_FRAMES switches back to Disco.
+        for _ in 0..SCREENSAVER_ALTERNATE_FRAMES {
+            now += SCREENSAVER_FRAME_MS;
+            assert_eq!(saver.tick(now), ScreensaverTick::FrameAdvanced);
+        }
+        assert_eq!(saver.active_scene_kind(), Some(ScreensaverKind::Disco));
+
+        // Dismissing returns None and reactivating in Auto mode starts on the opposite scene (Miami).
+        saver.dismiss();
+        assert_eq!(saver.active_scene_kind(), None);
+        saver.activate_now();
+        assert_eq!(saver.active_scene_kind(), Some(ScreensaverKind::Miami));
     }
 }

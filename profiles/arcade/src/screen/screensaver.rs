@@ -6,10 +6,11 @@
 use badger_compositor::{Color, Drawable, Framebuffer, Rect};
 
 use crate::screensaver::{
-    AscendingRocket, BurstStyle, DiscoScreensaver, Explosion, RocketPhase, FP_SHIFT,
-    VIRTUAL_HEIGHT, VIRTUAL_WIDTH,
+    ActiveScreensaverScene, ArcadeScreensaver, AscendingRocket, BurstStyle, DiscoScene, Explosion,
+    RocketPhase, FP_SHIFT, VIRTUAL_HEIGHT, VIRTUAL_WIDTH,
 };
 
+use super::miami_screensaver::MiamiRenderer;
 use super::palette::BG_BLACK;
 
 /// Precomputed 16-ray unit circle directions scaled by 256 (`(cos θ * 256, sin θ * 256)`).
@@ -308,7 +309,7 @@ const DANCERS: [Dancer; 5] = [
 
 /// Scales RGB channels by `num / 256` without floating point.
 #[inline]
-const fn scale_color(c: Color, num: u16) -> Color {
+pub(super) const fn scale_color(c: Color, num: u16) -> Color {
     Color::rgb(
         ((c.red() as u16 * num) >> 8) as u8,
         ((c.green() as u16 * num) >> 8) as u8,
@@ -317,7 +318,7 @@ const fn scale_color(c: Color, num: u16) -> Color {
 }
 
 /// Crisp integer-scaled `320 × 180` retro pixel canvas centered on any framebuffer.
-struct PixelCanvas<'a, F: Framebuffer> {
+pub(super) struct PixelCanvas<'a, F: Framebuffer> {
     fb: &'a mut F,
     ox: u32,
     oy: u32,
@@ -325,7 +326,7 @@ struct PixelCanvas<'a, F: Framebuffer> {
 }
 
 impl<'a, F: Framebuffer> PixelCanvas<'a, F> {
-    fn new(fb: &'a mut F) -> Self {
+    pub(super) fn new(fb: &'a mut F) -> Self {
         let w = fb.width();
         let h = fb.height();
         let scale = (w / VIRTUAL_WIDTH).min(h / VIRTUAL_HEIGHT).max(1);
@@ -336,12 +337,12 @@ impl<'a, F: Framebuffer> PixelCanvas<'a, F> {
         Self { fb, ox, oy, scale }
     }
 
-    fn clear_black(&mut self) {
+    pub(super) fn clear_black(&mut self) {
         let rect = Rect::new(0, 0, self.fb.width(), self.fb.height());
         self.fb.fill_rect(rect, BG_BLACK);
     }
 
-    fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: Color) {
+    pub(super) fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: Color) {
         if w <= 0 || h <= 0 {
             return;
         }
@@ -360,24 +361,35 @@ impl<'a, F: Framebuffer> PixelCanvas<'a, F> {
     }
 
     #[inline]
-    fn px(&mut self, x: i32, y: i32, color: Color) {
+    pub(super) fn px(&mut self, x: i32, y: i32, color: Color) {
         self.rect(x, y, 1, 1, color);
     }
 }
 
-/// Fullscreen retro disco & New Year's Eve fireworks screensaver view.
+/// Fullscreen Badger Arcade screensaver view dispatching to the active theme (`Disco` or `Miami`).
 pub(crate) struct ScreensaverScreen<'a> {
-    state: &'a DiscoScreensaver,
+    state: &'a ArcadeScreensaver,
 }
 
 impl<'a> ScreensaverScreen<'a> {
     /// Code-free primary constructor.
-    pub(crate) const fn new(state: &'a DiscoScreensaver) -> Self {
+    pub(crate) const fn new(state: &'a ArcadeScreensaver) -> Self {
         Self { state }
     }
 
-    fn draw_stars<F: Framebuffer>(&self, canvas: &mut PixelCanvas<'_, F>) {
-        let frame = self.state.frame();
+    fn draw_disco<F: Framebuffer>(canvas: &mut PixelCanvas<'_, F>, disco: &DiscoScene) {
+        canvas.clear_black();
+        Self::draw_stars(canvas, disco.frame());
+        Self::draw_disco_ball(canvas, disco.frame());
+        Self::draw_fireworks(canvas, disco);
+        Self::draw_disco_floor(canvas, disco.frame());
+        let beat = disco.frame() / 6;
+        for dancer in &DANCERS {
+            dancer.draw(canvas, beat);
+        }
+    }
+
+    fn draw_stars<F: Framebuffer>(canvas: &mut PixelCanvas<'_, F>, frame: u32) {
         for &(x, y, phase) in &STARS {
             let cycle = (frame / 4 + phase) % 16;
             let color = match cycle {
@@ -389,11 +401,11 @@ impl<'a> ScreensaverScreen<'a> {
         }
     }
 
-    fn draw_disco_ball<F: Framebuffer>(&self, canvas: &mut PixelCanvas<'_, F>) {
+    fn draw_disco_ball<F: Framebuffer>(canvas: &mut PixelCanvas<'_, F>, frame: u32) {
         let cx = 160i32;
         let cy = 14i32;
         let r = 6i32;
-        let spin = (self.state.frame() / 2) as i32;
+        let spin = (frame / 2) as i32;
 
         canvas.rect(cx, 0, 1, cy - r, Color::rgb(0x52, 0x5E, 0x74));
 
@@ -415,12 +427,12 @@ impl<'a> ScreensaverScreen<'a> {
         }
 
         let glint_offsets = [(-10, -2), (10, 2), (-8, 6), (9, -4)];
-        let (gx, gy) = glint_offsets[((self.state.frame() / 3) % 4) as usize];
+        let (gx, gy) = glint_offsets[((frame / 3) % 4) as usize];
         canvas.px(cx + gx, cy + gy, Color::rgb(0xE8, 0xF4, 0xFF));
     }
 
-    fn draw_fireworks<F: Framebuffer>(&self, canvas: &mut PixelCanvas<'_, F>) {
-        for &phase in self.state.rockets() {
+    fn draw_fireworks<F: Framebuffer>(canvas: &mut PixelCanvas<'_, F>, disco: &DiscoScene) {
+        for &phase in disco.rockets() {
             match phase {
                 RocketPhase::Dormant(_) => {}
                 RocketPhase::Ascending(rocket) => draw_ascending_rocket(canvas, rocket),
@@ -429,8 +441,8 @@ impl<'a> ScreensaverScreen<'a> {
         }
     }
 
-    fn draw_disco_floor<F: Framebuffer>(&self, canvas: &mut PixelCanvas<'_, F>) {
-        let beat = (self.state.frame() / 6) as usize;
+    fn draw_disco_floor<F: Framebuffer>(canvas: &mut PixelCanvas<'_, F>, frame: u32) {
+        let beat = (frame / 6) as usize;
         let cols = 12i32;
 
         for row in 0..3i32 {
@@ -566,14 +578,11 @@ fn draw_explosion<F: Framebuffer>(canvas: &mut PixelCanvas<'_, F>, exp: Explosio
 impl Drawable for ScreensaverScreen<'_> {
     fn draw<F: Framebuffer>(&self, fb: &mut F) {
         let mut canvas = PixelCanvas::new(fb);
-        canvas.clear_black();
-        self.draw_stars(&mut canvas);
-        self.draw_disco_ball(&mut canvas);
-        self.draw_fireworks(&mut canvas);
-        self.draw_disco_floor(&mut canvas);
-        let beat = self.state.frame() / 6;
-        for dancer in &DANCERS {
-            dancer.draw(&mut canvas, beat);
+        match self.state.scene() {
+            ActiveScreensaverScene::Disco(disco) => Self::draw_disco(&mut canvas, disco),
+            ActiveScreensaverScene::Miami(miami) => {
+                MiamiRenderer::new(&mut canvas, miami.frame()).draw(miami);
+            }
         }
     }
 }

@@ -16,6 +16,8 @@
 pub mod catalog;
 pub mod help;
 pub mod layout;
+mod miami_audio;
+mod miami_screensaver;
 pub mod screen;
 mod screensaver;
 mod screensaver_audio;
@@ -37,7 +39,9 @@ pub use layout::{
     ConsoleLayout, TilePlacement, GRID_COLUMNS, GRID_VISIBLE_ROWS, MAX_VISIBLE_TILES,
 };
 pub use screen::ConsoleCompositor;
-pub use screensaver::{SCREENSAVER_FRAME_MS, SCREENSAVER_IDLE_MS};
+pub use screensaver::{
+    ScreensaverKind, SCREENSAVER_ALTERNATE_FRAMES, SCREENSAVER_FRAME_MS, SCREENSAVER_IDLE_MS,
+};
 pub use session::{
     ConsoleInput, ConsoleModal, ConsoleMode, ConsoleSession, ConsoleStatusBar, MenuAction,
     RenderDirty, UsbLinkSpeed, UsbPollDiag, BACK_GAMEPAD_BUTTON, CONFIRM_GAMEPAD_BUTTON,

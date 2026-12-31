@@ -12,7 +12,7 @@ use bomber_badger::BomberBadgerSession;
 
 use crate::catalog::{GameId, GameMetadata, GamePreviewReel, SCREENSHOT_COUNT};
 use crate::layout::{GRID_COLUMNS, GRID_VISIBLE_ROWS};
-use crate::screensaver::{DiscoScreensaver, ScreensaverTick};
+use crate::screensaver::{ArcadeScreensaver, ScreensaverKind, ScreensaverTick};
 
 /// Total slides cycled inside the selected square tile (`Cover` + `SCREENSHOT_COUNT` screenshots).
 pub const SLIDESHOW_FRAME_COUNT: usize = 1 + SCREENSHOT_COUNT;
@@ -525,7 +525,7 @@ pub struct ConsoleSession {
     badger_maze_scores_dirty: bool,
     badger_maze_last_name: Option<PlayerName>,
     screen_size: (u32, u32),
-    screensaver: DiscoScreensaver,
+    screensaver: ArcadeScreensaver,
     dirty: RenderDirty,
 }
 
@@ -561,20 +561,32 @@ impl ConsoleSession {
             badger_maze_scores_dirty: false,
             badger_maze_last_name: None,
             screen_size: (width, height),
-            screensaver: DiscoScreensaver::new(),
+            screensaver: ArcadeScreensaver::new(),
             dirty: RenderDirty::Full,
         }
     }
 
-    /// Returns `true` when the 5-minute idle disco & fireworks screensaver is currently active.
+    /// Returns `true` when the 5-minute idle screensaver is currently active.
     #[must_use]
     pub const fn is_screensaver_active(&self) -> bool {
         self.screensaver.is_active()
     }
 
+    /// Currently selected [`ScreensaverKind`] (`Auto`, `Disco`, or `Miami`).
+    #[must_use]
+    pub const fn screensaver_kind(&self) -> ScreensaverKind {
+        self.screensaver.kind()
+    }
+
+    /// Concrete scene currently running (`Some(Disco)` or `Some(Miami)`), or `None` when idle.
+    #[must_use]
+    pub const fn active_screensaver_scene(&self) -> Option<ScreensaverKind> {
+        self.screensaver.active_scene_kind()
+    }
+
     /// Crate-internal read-only access to the screensaver simulation state for rendering.
     #[must_use]
-    pub(crate) const fn screensaver(&self) -> &DiscoScreensaver {
+    pub(crate) const fn screensaver(&self) -> &ArcadeScreensaver {
         &self.screensaver
     }
 
@@ -1146,6 +1158,20 @@ impl ConsoleSession {
         true
     }
 
+    fn adjust_focused_menu_action(&mut self, focused: MenuAction, delta: i8) -> bool {
+        match focused {
+            MenuAction::Sound => self.adjust_audio_volume(delta * 10),
+            MenuAction::Screensaver => {
+                self.screensaver.cycle_kind(delta);
+                if self.is_menu_open() {
+                    self.dirty = self.dirty.merge(RenderDirty::Modal);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn handle_menu_modal_input(&mut self, selected: usize, input: ConsoleInput) -> bool {
         let actions = self.menu_actions();
         let focused = actions[selected.min(actions.len().saturating_sub(1))];
@@ -1156,15 +1182,11 @@ impl ConsoleSession {
             ConsoleInput::Down | ConsoleInput::App(AppInput::ArrowDown) => {
                 self.move_menu_selection(selected, 1)
             }
-            ConsoleInput::Left | ConsoleInput::App(AppInput::ArrowLeft)
-                if focused == MenuAction::Sound =>
-            {
-                self.adjust_audio_volume(-10)
+            ConsoleInput::Left | ConsoleInput::App(AppInput::ArrowLeft) => {
+                self.adjust_focused_menu_action(focused, -1)
             }
-            ConsoleInput::Right | ConsoleInput::App(AppInput::ArrowRight)
-                if focused == MenuAction::Sound =>
-            {
-                self.adjust_audio_volume(10)
+            ConsoleInput::Right | ConsoleInput::App(AppInput::ArrowRight) => {
+                self.adjust_focused_menu_action(focused, 1)
             }
             ConsoleInput::Confirm | ConsoleInput::App(AppInput::Enter | AppInput::Char(' ')) => {
                 self.activate_menu_action(selected)
@@ -1185,13 +1207,11 @@ impl ConsoleSession {
                 if pad.down() && !prev.down() {
                     return self.move_menu_selection(selected, 1);
                 }
-                if focused == MenuAction::Sound {
-                    if pad.left() && !prev.left() {
-                        return self.adjust_audio_volume(-10);
-                    }
-                    if pad.right() && !prev.right() {
-                        return self.adjust_audio_volume(10);
-                    }
+                if pad.left() && !prev.left() {
+                    return self.adjust_focused_menu_action(focused, -1);
+                }
+                if pad.right() && !prev.right() {
+                    return self.adjust_focused_menu_action(focused, 1);
                 }
 
                 // B2 (right face button, PS4 Circle) always exits/closes the modal.
