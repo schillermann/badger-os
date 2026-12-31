@@ -780,7 +780,8 @@ impl GameHudPainter {
         }
     }
 
-    /// Paints the optional live right-side ranking panel (`hud.sidebar()`) inside `bounds`.
+    /// Paints the optional live right-side ranking panel (`hud.sidebar()`) inside `bounds`
+    /// directly onto the surrounding canvas (without an outer box or background fill).
     ///
     /// Gracefully no-ops when `hud` has no sidebar board or `bounds` is too narrow/short to fit
     /// legible native typography.
@@ -795,25 +796,35 @@ impl GameHudPainter {
 
         let s = self.layout.text_scale().min(bounds.width() / 116).max(1);
         let row_h = 16 * s;
-        let header_h = 22 * s;
-        let footer_pad = 6 * s;
-        let card_w = bounds.width().min(152 * s);
-        let card_h = header_h
+        let header_h = 18 * s;
+        let area_w = bounds.width().min(152 * s);
+        let area_h = header_h
             .saturating_add(row_count.saturating_mul(row_h))
-            .saturating_add(footer_pad)
             .min(bounds.height());
-        let card = OverlayCard::centered(bounds, card_w, card_h, s, HUD_BORDER);
-        card.paint_frame(fb);
+        let area = Rect::new(
+            bounds
+                .x()
+                .saturating_add(bounds.width().saturating_sub(area_w) / 2),
+            bounds
+                .y()
+                .saturating_add(bounds.height().saturating_sub(area_h) / 2),
+            area_w,
+            area_h,
+        );
 
         let font = SystemFont::scaled(s);
-        card.paint_centered(fb, &font, 6 * s, board.title.as_str(), board.accent);
+        let title_w = font.measure_width(board.title.as_str());
+        let title_x = area
+            .x()
+            .saturating_add(area.width().saturating_sub(title_w) / 2);
+        font.paint_text(fb, title_x, area.y(), board.title.as_str(), board.accent);
 
         let div_margin = 8 * s;
         fb.fill_rect(
             Rect::new(
-                card.rect.x().saturating_add(div_margin),
-                card.rect.y().saturating_add(18 * s),
-                card.rect.width().saturating_sub(div_margin * 2),
+                area.x().saturating_add(div_margin),
+                area.y().saturating_add(11 * s),
+                area.width().saturating_sub(div_margin * 2),
                 s,
             ),
             OVERLAY_DIVIDER,
@@ -821,21 +832,15 @@ impl GameHudPainter {
 
         let pad_x = 8 * s;
         let text_h = 7 * s;
-        let mut y = card.rect.y().saturating_add(header_h);
+        let mut y = area.y().saturating_add(header_h);
         for (idx, entry) in board.rows.iter().flatten().enumerate() {
-            if y.saturating_add(row_h) > card.rect.bottom() {
+            if y.saturating_add(row_h) > area.bottom() {
                 break;
             }
+            let text_y = y.saturating_add(row_h.saturating_sub(text_h) / 2);
             if entry.highlighted {
-                let hi_rect = Rect::new(
-                    card.rect.x().saturating_add(4 * s),
-                    y,
-                    card.rect.width().saturating_sub(8 * s),
-                    row_h.saturating_sub(2 * s),
-                );
-                RoundedBox::new(hi_rect, 2 * s, SLOT_BG_ACTIVE).draw(fb);
                 fb.fill_rect(
-                    Rect::new(hi_rect.x(), hi_rect.y(), 2 * s, hi_rect.height()),
+                    Rect::new(area.x().saturating_add(3 * s), text_y, 2 * s, text_h),
                     board.accent,
                 );
             }
@@ -851,16 +856,15 @@ impl GameHudPainter {
             let label = HudText::from_args(format_args!("{}. {}", entry.rank, entry.name.as_str()));
             let digits = HudText::from_u32_6(entry.score);
             let score_w = font.measure_width(digits.as_str());
-            let text_y = y.saturating_add(row_h.saturating_sub(2 * s).saturating_sub(text_h) / 2);
 
             font.paint_text(
                 fb,
-                card.rect.x().saturating_add(pad_x),
+                area.x().saturating_add(pad_x),
                 text_y,
                 label.as_str(),
                 color,
             );
-            let score_x = card.rect.right().saturating_sub(pad_x + score_w);
+            let score_x = area.right().saturating_sub(pad_x + score_w);
             paint_dimmed_leading_zeros(fb, &font, score_x, text_y, digits.as_str(), color);
 
             y = y.saturating_add(row_h);
@@ -1444,8 +1448,23 @@ mod tests {
         let mut fb_after = FakeFramebuffer::<{ 640 * 360 }>::new(640, 360).unwrap();
         painter.paint_sidebar(&mut fb_after, side_bounds, &hud_after);
 
-        // Pixels outside `side_bounds` stay untouched, while the sidebar changes on overtake.
+        // Pixels outside `side_bounds` stay untouched, no box/background fill is painted inside
+        // `side_bounds`, and the sidebar updates on overtake.
         assert_eq!(fb_before.get_pixel(10, 10), Color::TRANSPARENT);
+        for y in side_bounds.y()..side_bounds.bottom() {
+            for x in side_bounds.x()..side_bounds.right() {
+                let px = fb_before.get_pixel(x, y);
+                assert_ne!(
+                    px, OVERLAY_BG,
+                    "sidebar must not paint an outer background fill"
+                );
+                assert_ne!(px, HUD_BORDER, "sidebar must not paint an outer border box");
+                assert_ne!(
+                    px, SLOT_BG_ACTIVE,
+                    "highlighted sidebar row must not paint a background box"
+                );
+            }
+        }
         assert_ne!(fb_before.checksum(), fb_after.checksum());
     }
 }
