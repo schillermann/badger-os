@@ -10,9 +10,7 @@ use core::fmt::{self, Write};
 use badger_abi::{DefaultLocalized, LanguageEntry, LanguageTag};
 use badger_compositor::{KeyHint, ShortcutSheet, UiFault, UiNode, UiTree, UiTreeSource};
 
-use crate::engine::{
-    BadgerMazeSession, GamePhase, PlayMode, StatusKind, ACTION_NEW_GAME, ACTION_TOGGLE_MUTE,
-};
+use crate::engine::{BadgerMazeSession, PlayMode, StatusKind, ACTION_NEW_GAME, ACTION_TOGGLE_MUTE};
 use crate::gamepad_sketch::{GAMEPAD_SURFACE_HEIGHT, GAMEPAD_SURFACE_ID, GAMEPAD_SURFACE_WIDTH};
 use crate::maze::{SURFACE_HEIGHT, SURFACE_WIDTH};
 use crate::render::BADGER_MAZE_SURFACE_ID;
@@ -47,7 +45,6 @@ pub struct BadgerMazeStrings {
     status_power: &'static str,
     status_dying: &'static str,
     status_level_clear: &'static str,
-    status_name_entry: &'static str,
     status_game_over: &'static str,
     hud_score: &'static str,
     hud_high_score: &'static str,
@@ -78,7 +75,6 @@ impl BadgerMazeStrings {
         status_power: "POWER MODE - SQUASH THE BUGS!",
         status_dying: "CAUGHT BY A BUG!",
         status_level_clear: "LEVEL CLEAR! NEXT MAZE...",
-        status_name_entry: "NEW HIGH SCORE",
         status_game_over: "GAME OVER",
         hud_score: "SCORE",
         hud_high_score: "HIGH SCORE",
@@ -108,7 +104,6 @@ impl BadgerMazeStrings {
         status_power: "POWER-MODUS - SCHNAPP DIE BUGS!",
         status_dying: "VON EINEM BUG ERWISCHT!",
         status_level_clear: "LEVEL GESCHAFFT! NAECHSTES...",
-        status_name_entry: "NEUER REKORD",
         status_game_over: "GAME OVER",
         hud_score: "PUNKTE",
         hud_high_score: "HIGH SCORE",
@@ -136,15 +131,10 @@ impl BadgerMazeStrings {
         self.sheet
     }
 
-    /// Localized centered banner text rendered directly over the maze for overlay phases
-    /// (`NameEntry` / `GameOver`), or `None` during active play.
+    /// Localized Game Over overlay title.
     #[must_use]
-    pub const fn overlay_label(self, phase: GamePhase) -> Option<&'static str> {
-        match phase {
-            GamePhase::NameEntry => Some(self.status_name_entry),
-            GamePhase::GameOver => Some(self.status_game_over),
-            _ => None,
-        }
+    pub const fn game_over_title(self) -> &'static str {
+        self.status_game_over
     }
 
     pub(crate) const fn hud_score(self) -> &'static str {

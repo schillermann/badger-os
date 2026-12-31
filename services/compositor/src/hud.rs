@@ -1658,15 +1658,13 @@ impl GameHudPainter {
         let row_count = (board.rows.iter().flatten().count() as u32).max(1);
         let rows_start = 58 * s;
         let row_step = 17 * s;
-        let hint_y = rows_start
+        let desired_height = rows_start
             .saturating_add(row_count.saturating_mul(row_step))
-            .saturating_add(8 * s);
+            .saturating_add(28 * s);
         let card = OverlayCard::centered(
             play,
             (248 * s).min(play.width().saturating_sub(8 * s)),
-            hint_y
-                .saturating_add(20 * s)
-                .min(play.height().saturating_sub(8 * s)),
+            desired_height.min(play.height().saturating_sub(8 * s)),
             s,
             board.accent,
         );

@@ -144,7 +144,7 @@ fn build_phase_overlay(
         GamePhase::GameOver => {
             if session.high_scores().count() == 0 {
                 return Some(HudOverlay::Banner {
-                    title: HudText::from_str_lossy(strings.overlay_label(GamePhase::GameOver)?),
+                    title: HudText::from_str_lossy(strings.game_over_title()),
                     accent: GAME_OVER_COLOR,
                 });
             }
@@ -169,7 +169,7 @@ fn build_phase_overlay(
                 ));
             }
             Some(HudOverlay::Leaderboard(HudLeaderboard::new(
-                HudText::from_str_lossy("GAME OVER"),
+                HudText::from_str_lossy(strings.game_over_title()),
                 HudText::from_str_lossy(strings.hall_title()),
                 HudText::from_str_lossy(strings.restart_hint()),
                 rows,

@@ -17,7 +17,7 @@ Using **Badger Maze** (`apps/badger-maze`) as the reference implementation:
 - **Geometry:** Pure `304 × 336` px 19×21 playfield (`SURFACE_WIDTH × SURFACE_HEIGHT`) paired with a flush native top HUD strip (`24 px` at `1×`, `48 px` at `2×`, `72 px` at `3×`), giving an exact `304 × 360` 1:1 fit on `360p`, `608 × 720` 2:1 fit on `720p`, and `912 × 1080` 3:1 fit on `1080p` TVs as well as native HiDPI typography on Desktop.
 - **Top HUD (bilingual `EN`/`DE`):** `SCORE`/`PUNKTE`, `HIGH SCORE` (including the top holder's name), `LVL`, and `LIVES`/`LEBEN` (mini life icons).
 - **Game-Over Name Entry (`GamePhase::NameEntry`):** When a player achieves a qualifying Top-10 score (`> 0`), a centered arcade name picker opens (up to 6 uppercase ASCII characters: `A-Z`, `0-9`, `-`).
-  - **Gamepad:** `D-Pad Up/Down` cycles characters, `D-Pad Left/Right` moves the cursor, `B4` deletes, `Start`/`B1–B3` confirms.
+  - **Gamepad:** `D-Pad Up/Down` cycles characters, `D-Pad Left/Right` moves the cursor, `B4` deletes, `B3` confirms, `B2` cancels.
   - **Keyboard:** Direct typing, `Backspace` deletes, `Arrow` keys navigate, `Enter` confirms.
 - **Hall of Fame (`GamePhase::GameOver`):** Displays the sorted Top-10 leaderboard (highlighting the newly committed entry in gold) and starts a new game on `Start` or `Enter`.
 

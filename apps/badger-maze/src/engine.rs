@@ -22,9 +22,9 @@ pub const MAX_LIVES: u8 = 5;
 /// Score threshold awarding one extra life.
 pub const EXTRA_LIFE_SCORE: u32 = 10_000;
 /// Tactile action ID starting a fresh game.
-pub const ACTION_NEW_GAME: u16 = 2;
+pub const ACTION_NEW_GAME: u16 = 1;
 /// Tactile action ID toggling local Badger Maze sound output.
-pub const ACTION_TOGGLE_MUTE: u16 = 3;
+pub const ACTION_TOGGLE_MUTE: u16 = 2;
 
 const READY_TICKS: u16 = 48; // ~1.2 s
 const DYING_TICKS: u16 = 44; // ~1.1 s
