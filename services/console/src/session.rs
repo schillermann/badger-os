@@ -60,8 +60,6 @@ pub enum ConsoleMode {
 /// Action represented by a button inside the Badger Arcade `Select` menu modal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuAction {
-    /// Close the modal and return to the launcher or resume gameplay.
-    Cancel,
     /// Adjust master HDMI audio volume (`Left/Right` ±10%, `B3` / `Confirm` closes the modal).
     Sound,
     /// Open the centered Controller Guide (`CONTROLS`) diagram.
@@ -79,7 +77,6 @@ impl MenuAction {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Cancel => "CANCEL",
             Self::Sound => "SOUND",
             Self::Controls => "CONTROLS",
             Self::About => "ABOUT",
@@ -103,8 +100,7 @@ pub enum ConsoleModal {
 }
 
 /// Menu actions offered when pressing `Select` in the Badger Arcade launcher.
-pub const LAUNCHER_MENU_ACTIONS: [MenuAction; 5] = [
-    MenuAction::Cancel,
+pub const LAUNCHER_MENU_ACTIONS: [MenuAction; 4] = [
     MenuAction::Sound,
     MenuAction::Controls,
     MenuAction::About,
@@ -112,8 +108,7 @@ pub const LAUNCHER_MENU_ACTIONS: [MenuAction; 5] = [
 ];
 
 /// Menu actions offered when pressing `Select` during active gameplay.
-pub const GAME_MENU_ACTIONS: [MenuAction; 5] = [
-    MenuAction::Cancel,
+pub const GAME_MENU_ACTIONS: [MenuAction; 4] = [
     MenuAction::Sound,
     MenuAction::Controls,
     MenuAction::About,
@@ -961,10 +956,8 @@ impl ConsoleSession {
         let actions = self.menu_actions();
         let action = actions[selected.min(actions.len().saturating_sub(1))];
         match action {
-            MenuAction::Cancel | MenuAction::Sound => {
-                if action == MenuAction::Sound {
-                    self.audio_volume.confirm();
-                }
+            MenuAction::Sound => {
+                self.audio_volume.confirm();
                 self.close_modal()
             }
             MenuAction::Controls => {

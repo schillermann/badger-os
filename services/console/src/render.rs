@@ -480,7 +480,7 @@ impl ConsoleCompositor {
             HEADER_DIVIDER,
         );
 
-        // Stacked action buttons (`CONTROLS`, `CANCEL`, `EXIT GAME`).
+        // Stacked action buttons (`SOUND`, `CONTROLS`, `ABOUT`, `EXIT GAME` / `POWER OFF`).
         let btn_w = modal.width().saturating_sub(menu.pad_x * 2);
         let mut btn_y = header_div_y + 9 * scale;
         for (idx, &action) in actions.iter().enumerate() {

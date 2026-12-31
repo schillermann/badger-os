@@ -295,7 +295,6 @@ mod tests {
         let idle = GamepadState::new(0, 0, 0);
 
         // Verify all menu labels are strictly English.
-        assert_eq!(MenuAction::Cancel.label(), "CANCEL");
         assert_eq!(MenuAction::Sound.label(), "SOUND");
         assert_eq!(MenuAction::Controls.label(), "CONTROLS");
         assert_eq!(MenuAction::About.label(), "ABOUT");
@@ -304,7 +303,6 @@ mod tests {
         assert_eq!(
             session.menu_actions(),
             &[
-                MenuAction::Cancel,
                 MenuAction::Sound,
                 MenuAction::Controls,
                 MenuAction::About,
@@ -336,7 +334,7 @@ mod tests {
         assert!(session.handle_input(ConsoleInput::Gamepad(select)));
         assert_eq!(session.modal(), ConsoleModal::Menu { selected: 0 });
 
-        // Moving down to "SOUND" (1), then "CONTROLS" (2) and confirming with B3 opens the
+        // Moving down from "SOUND" (0) to "CONTROLS" (1) and confirming with B3 opens the
         // Controller Guide; Select, B1, B3 (confirm), B4, and Start must not close it, while B2
         // (back) returns to the menu on CONTROLS.
         let _ = session.handle_input(ConsoleInput::Gamepad(idle));
@@ -344,9 +342,6 @@ mod tests {
         assert_eq!(session.modal(), ConsoleModal::Menu { selected: 1 });
         let (launcher_menu_1, _) = render_checksum(&session, 640, 360);
         assert_ne!(launcher_menu_0, launcher_menu_1);
-        let _ = session.handle_input(ConsoleInput::Gamepad(idle));
-        assert!(session.handle_input(ConsoleInput::Gamepad(down)));
-        assert_eq!(session.modal(), ConsoleModal::Menu { selected: 2 });
         let _ = session.handle_input(ConsoleInput::Gamepad(idle));
         assert!(session.handle_input(ConsoleInput::Gamepad(confirm)));
         assert_eq!(
@@ -368,13 +363,13 @@ mod tests {
         }
         let _ = session.handle_input(ConsoleInput::Gamepad(idle));
         assert!(session.handle_input(ConsoleInput::Gamepad(back)));
-        assert_eq!(session.modal(), ConsoleModal::Menu { selected: 2 });
+        assert_eq!(session.modal(), ConsoleModal::Menu { selected: 1 });
 
-        // Move down to "ABOUT" (3) and confirm with B3 -> opens ABOUT modal; only B2 returns to
+        // Move down to "ABOUT" (2) and confirm with B3 -> opens ABOUT modal; only B2 returns to
         // menu on ABOUT (B3 and other buttons do not close it).
         let _ = session.handle_input(ConsoleInput::Gamepad(idle));
         assert!(session.handle_input(ConsoleInput::Gamepad(down)));
-        assert_eq!(session.modal(), ConsoleModal::Menu { selected: 3 });
+        assert_eq!(session.modal(), ConsoleModal::Menu { selected: 2 });
         let _ = session.handle_input(ConsoleInput::Gamepad(idle));
         assert!(session.handle_input(ConsoleInput::Gamepad(confirm)));
         assert_eq!(session.modal(), ConsoleModal::About);
@@ -386,27 +381,26 @@ mod tests {
         }
         let _ = session.handle_input(ConsoleInput::Gamepad(idle));
         assert!(session.handle_input(ConsoleInput::Gamepad(back)));
-        assert_eq!(session.modal(), ConsoleModal::Menu { selected: 3 });
+        assert_eq!(session.modal(), ConsoleModal::Menu { selected: 2 });
 
-        // Move down to "POWER OFF" (4) and confirm with B3 -> sets power-off request.
+        // Move down to "POWER OFF" (3) and confirm with B3 -> sets power-off request.
         let _ = session.handle_input(ConsoleInput::Gamepad(idle));
         assert!(!session.take_power_off_request());
         assert!(session.handle_input(ConsoleInput::Gamepad(down)));
-        assert_eq!(session.modal(), ConsoleModal::Menu { selected: 4 });
+        assert_eq!(session.modal(), ConsoleModal::Menu { selected: 3 });
         let _ = session.handle_input(ConsoleInput::Gamepad(idle));
         assert!(session.handle_input(ConsoleInput::Gamepad(confirm)));
         assert_eq!(session.modal(), ConsoleModal::None);
         assert!(session.take_power_off_request());
         assert!(!session.take_power_off_request());
 
-        // 2. In Gameplay: Select opens Game Menu with [CANCEL, SOUND, CONTROLS, ABOUT, EXIT GAME].
+        // 2. In Gameplay: Select opens Game Menu with [SOUND, CONTROLS, ABOUT, EXIT GAME].
         let _ = session.handle_input(ConsoleInput::Gamepad(idle));
         session.launch_selected();
         assert_eq!(session.mode(), ConsoleMode::Playing(GameId::BadgerMaze));
         assert_eq!(
             session.menu_actions(),
             &[
-                MenuAction::Cancel,
                 MenuAction::Sound,
                 MenuAction::Controls,
                 MenuAction::About,
@@ -425,20 +419,20 @@ mod tests {
         assert_eq!(play_bg, Color::rgb(0, 0, 0));
         assert_ne!(play_plain, play_menu);
 
-        // Confirming default "CANCEL" with B3 resumes gameplay.
+        // Pressing B2 (Back) closes the Game Menu and resumes gameplay.
         let _ = session.handle_input(ConsoleInput::Gamepad(idle));
-        assert!(session.handle_input(ConsoleInput::Gamepad(confirm)));
+        assert!(session.handle_input(ConsoleInput::Gamepad(back)));
         assert_eq!(session.modal(), ConsoleModal::None);
         assert_eq!(session.mode(), ConsoleMode::Playing(GameId::BadgerMaze));
 
-        // Reopen with Select, move down four times to "EXIT GAME" (4), confirm with B3 -> Launcher.
+        // Reopen with Select, move down three times to "EXIT GAME" (3), confirm with B3 -> Launcher.
         let _ = session.handle_input(ConsoleInput::Gamepad(idle));
         assert!(session.handle_input(ConsoleInput::Gamepad(select)));
-        for _ in 0..4 {
+        for _ in 0..3 {
             let _ = session.handle_input(ConsoleInput::Gamepad(idle));
             assert!(session.handle_input(ConsoleInput::Gamepad(down)));
         }
-        assert_eq!(session.modal(), ConsoleModal::Menu { selected: 4 });
+        assert_eq!(session.modal(), ConsoleModal::Menu { selected: 3 });
         let _ = session.handle_input(ConsoleInput::Gamepad(idle));
         assert!(session.handle_input(ConsoleInput::Gamepad(confirm)));
         assert_eq!(session.mode(), ConsoleMode::Launcher);
@@ -503,9 +497,9 @@ mod tests {
         let (launcher_after, _) = render_checksum(&session, 640, 360);
         assert_eq!(launcher_before, launcher_after);
 
-        // Open Select menu -> ABOUT modal (index 3).
+        // Open Select menu -> ABOUT modal (index 2).
         assert!(session.handle_input(ConsoleInput::ToggleMenu));
-        for _ in 0..3 {
+        for _ in 0..2 {
             assert!(session.handle_input(ConsoleInput::Down));
         }
         assert!(session.handle_input(ConsoleInput::Confirm));
@@ -681,24 +675,21 @@ mod tests {
         assert_eq!(session.audio_volume(), AudioVolume::DEFAULT);
 
         let select = GamepadState::new(0, 0, 1 << (MENU_GAMEPAD_BUTTON - 1));
-        let down = GamepadState::new(0, GamepadState::DIR_DOWN, 0);
         let left = GamepadState::new(0, GamepadState::DIR_LEFT, 0);
         let right = GamepadState::new(0, GamepadState::DIR_RIGHT, 0);
         let confirm = GamepadState::new(0, 0, 1 << (CONFIRM_GAMEPAD_BUTTON - 1));
         let idle = GamepadState::new(0, 0, 0);
 
-        // Open menu and focus SOUND (index 1).
+        // Open menu — SOUND (index 0) is focused by default.
         assert!(session.handle_input(ConsoleInput::Gamepad(select)));
-        let _ = session.handle_input(ConsoleInput::Gamepad(idle));
-        assert!(session.handle_input(ConsoleInput::Gamepad(down)));
-        assert_eq!(session.modal(), ConsoleModal::Menu { selected: 1 });
+        assert_eq!(session.modal(), ConsoleModal::Menu { selected: 0 });
         let (crc_75, _) = render_checksum(&session, 640, 360);
 
         // Left lowers volume by 10% (75 -> 65) and visibly updates the modal.
         let _ = session.handle_input(ConsoleInput::Gamepad(idle));
         assert!(session.handle_input(ConsoleInput::Gamepad(left)));
         assert_eq!(session.audio_volume().percent(), 65);
-        assert_eq!(session.modal(), ConsoleModal::Menu { selected: 1 });
+        assert_eq!(session.modal(), ConsoleModal::Menu { selected: 0 });
         let (crc_65, _) = render_checksum(&session, 640, 360);
         assert_ne!(crc_75, crc_65);
 
@@ -725,9 +716,8 @@ mod tests {
         session.mix_stereo_i16(&mut buf);
         assert!(buf.iter().all(|f| *f == [0, 0]));
 
-        // Open Game Menu, raise volume to 20% via Right on SOUND, confirm closes modal -> live PCM.
+        // Open Game Menu (SOUND is focused by default), raise volume to 20% via Right, confirm closes modal -> live PCM.
         assert!(session.handle_input(ConsoleInput::ToggleMenu));
-        assert!(session.handle_input(ConsoleInput::Down));
         assert!(session.handle_input(ConsoleInput::Right));
         assert!(session.handle_input(ConsoleInput::Right));
         assert_eq!(session.audio_volume().percent(), 20);
@@ -765,15 +755,12 @@ mod tests {
         assert_eq!(session.take_dirty_audio_volume(), None);
 
         let select = GamepadState::new(0, 0, 1 << (MENU_GAMEPAD_BUTTON - 1));
-        let down = GamepadState::new(0, GamepadState::DIR_DOWN, 0);
         let right = GamepadState::new(0, GamepadState::DIR_RIGHT, 0);
         let button3 = GamepadState::new(0, 0, 1 << (CONFIRM_GAMEPAD_BUTTON - 1));
         let idle = GamepadState::new(0, 0, 0);
 
-        // Open menu, focus SOUND, raise 40 -> 50 -> 60 without confirming: not dirty yet.
+        // Open menu (SOUND is focused by default), raise 40 -> 50 -> 60 without confirming: not dirty yet.
         assert!(session.handle_input(ConsoleInput::Gamepad(select)));
-        let _ = session.handle_input(ConsoleInput::Gamepad(idle));
-        assert!(session.handle_input(ConsoleInput::Gamepad(down)));
         let _ = session.handle_input(ConsoleInput::Gamepad(idle));
         assert!(session.handle_input(ConsoleInput::Gamepad(right)));
         let _ = session.handle_input(ConsoleInput::Gamepad(idle));
@@ -786,11 +773,9 @@ mod tests {
         assert_eq!(session.modal(), ConsoleModal::None);
         assert_eq!(session.take_dirty_audio_volume(), None);
 
-        // Re-open menu, focus SOUND, and confirm with Button 3 -> flags SD save once.
+        // Re-open menu (SOUND focused) and confirm with Button 3 -> flags SD save once.
         let _ = session.handle_input(ConsoleInput::Gamepad(idle));
         assert!(session.handle_input(ConsoleInput::Gamepad(select)));
-        let _ = session.handle_input(ConsoleInput::Gamepad(idle));
-        assert!(session.handle_input(ConsoleInput::Gamepad(down)));
         let _ = session.handle_input(ConsoleInput::Gamepad(idle));
         assert!(session.handle_input(ConsoleInput::Gamepad(button3)));
         assert_eq!(session.modal(), ConsoleModal::None);
@@ -803,8 +788,6 @@ mod tests {
         // Pressing Button 3 on SOUND again without changing volume must not re-save.
         let _ = session.handle_input(ConsoleInput::Gamepad(idle));
         assert!(session.handle_input(ConsoleInput::Gamepad(select)));
-        let _ = session.handle_input(ConsoleInput::Gamepad(idle));
-        assert!(session.handle_input(ConsoleInput::Gamepad(down)));
         let _ = session.handle_input(ConsoleInput::Gamepad(idle));
         assert!(session.handle_input(ConsoleInput::Gamepad(button3)));
         assert_eq!(session.take_dirty_audio_volume(), None);
