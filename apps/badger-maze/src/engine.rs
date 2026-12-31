@@ -169,11 +169,13 @@ impl PlayerActor {
     }
 }
 
-/// Cohesive Hall-of-Fame table, active name-entry picker, highlight rank, and SD-save dirty flag.
+/// Cohesive Hall-of-Fame table, active name-entry picker, remembered name, highlight rank, and
+/// SD-save dirty flag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct HallOfFame {
     table: HighScoreTable,
     entry: NameEntryState,
+    last_name: Option<PlayerName>,
     last_rank: Option<usize>,
     dirty: bool,
 }
@@ -183,13 +185,31 @@ impl HallOfFame {
         Self {
             table,
             entry: NameEntryState::new(),
+            last_name: None,
             last_rank: None,
             dirty: false,
         }
     }
 
+    const fn with_last_name(self, last_name: Option<PlayerName>) -> Self {
+        Self { last_name, ..self }
+    }
+
+    const fn for_new_game(self) -> Self {
+        Self {
+            table: self.table,
+            entry: NameEntryState::new(),
+            last_name: self.last_name,
+            last_rank: None,
+            dirty: self.dirty,
+        }
+    }
+
     fn begin_entry(&mut self) {
-        self.entry = NameEntryState::new();
+        self.entry = match self.last_name {
+            Some(name) => NameEntryState::from_player_name(name),
+            None => NameEntryState::new(),
+        };
         self.last_rank = None;
     }
 
@@ -199,6 +219,7 @@ impl HallOfFame {
 
     fn commit(&mut self, score: u32, level: u16) -> Option<usize> {
         let name = self.entry.to_player_name();
+        self.last_name = Some(name);
         let rank = self.table.insert(HighScoreEntry::new(name, score, level));
         self.last_rank = rank;
         if rank.is_some() {
@@ -219,8 +240,8 @@ struct Scoreboard {
 }
 
 impl Scoreboard {
-    const fn fresh(high_score: u32, table: HighScoreTable) -> Self {
-        let table_top = table.top_score();
+    const fn fresh(high_score: u32, hall: HallOfFame) -> Self {
+        let table_top = hall.table.top_score();
         let best = if table_top > high_score {
             table_top
         } else {
@@ -231,7 +252,7 @@ impl Scoreboard {
             high_score: best,
             level: 1,
             lives: INITIAL_LIVES,
-            hall: HallOfFame::from_table(table),
+            hall,
         }
     }
 
@@ -509,14 +530,14 @@ pub struct BadgerMazeSession {
 impl BadgerMazeSession {
     const fn fresh(
         high_score: u32,
-        high_scores: HighScoreTable,
+        hall: HallOfFame,
         language: LanguageTag,
         sound: SoundToggle,
         pads: GamepadEdgeTracker,
     ) -> Self {
         Self {
             world: MazeWorld::initial(),
-            score: Scoreboard::fresh(high_score, high_scores),
+            score: Scoreboard::fresh(high_score, hall),
             clock: GameClock::new(),
             synth: BadgerMazeSynth::with_intro(sound),
             prefs: SessionPrefs { language, pads },
@@ -531,7 +552,7 @@ impl BadgerMazeSession {
     ) -> Self {
         Self::fresh(
             high_scores.top_score(),
-            high_scores,
+            HallOfFame::from_table(high_scores),
             language,
             SoundToggle::Enabled,
             GamepadEdgeTracker::new(),
@@ -610,6 +631,24 @@ impl BadgerMazeSession {
     #[must_use]
     pub const fn name_entry(&self) -> &NameEntryState {
         &self.score.hall.entry
+    }
+
+    /// Last player name committed during name entry, remembered to pre-fill the next score.
+    #[must_use]
+    pub const fn last_player_name(&self) -> Option<PlayerName> {
+        self.score.hall.last_name
+    }
+
+    /// Returns a session preloaded with a remembered player name for subsequent name-entry prompts.
+    #[must_use]
+    pub const fn with_last_player_name(self, name: Option<PlayerName>) -> Self {
+        Self {
+            score: Scoreboard {
+                hall: self.score.hall.with_last_name(name),
+                ..self.score
+            },
+            ..self
+        }
     }
 
     /// Zero-based rank (`0..5`) of the entry most recently committed on game over, if any.
@@ -728,17 +767,15 @@ impl BadgerMazeSession {
     }
 
     /// Resets the game to level 1 in a single construction step, preserving high score, Hall of
-    /// Fame, language, and mute preference.
+    /// Fame, remembered player name, language, and mute preference.
     pub fn restart(&mut self) {
-        let dirty = self.score.hall.dirty;
         *self = Self::fresh(
             self.score.high_score,
-            self.score.hall.table,
+            self.score.hall.for_new_game(),
             self.prefs.language,
             self.synth.toggle(),
             self.prefs.pads,
         );
-        self.score.hall.dirty = dirty;
     }
 
     /// Delivers one semantic [`AppInput`]; returns `true` when the game state visibly changed.

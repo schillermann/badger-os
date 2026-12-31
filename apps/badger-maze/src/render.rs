@@ -2,7 +2,7 @@
 //!
 //! Computes every maze and actor pixel on the fly using power-of-two tile math (`TILE_SIZE = 16`,
 //! shift by `4`) with zero framebuffer RAM overhead, and publishes all arcade HUD indicators
-//! (score, high score, level, lives, and live ranking) in the right-side [`HudSidebarBoard`] plus
+//! (score, level, lives, and live ranking) in the right-side [`HudSidebarBoard`] plus
 //! phase overlays declaratively via [`GameHud`] so both Desktop and TV Console render typography
 //! natively in display resolution (`R11`).
 
@@ -64,19 +64,6 @@ fn build_sidebar_board(session: &BadgerMazeSession, strings: BadgerMazeStrings) 
     )
     .with_dim_leading_zeros();
 
-    let mut high_metric = HudMetric::new(
-        HudText::from_str_lossy(strings.hud_high_score()),
-        HudText::from_u32_6(session.high_score()),
-        ACCENT_GOLD,
-        ACCENT_GOLD,
-    )
-    .with_dim_leading_zeros();
-    if let Some(top) = session.high_scores().top_entry() {
-        if session.high_score() == top.score() {
-            high_metric = high_metric.with_suffix(HudText::from_str_lossy(top.name().as_str()));
-        }
-    }
-
     let level_metric = HudMetric::new(
         HudText::from_str_lossy(strings.hud_level()),
         HudText::from_u16_2(session.level()),
@@ -116,7 +103,6 @@ fn build_sidebar_board(session: &BadgerMazeSession, strings: BadgerMazeStrings) 
         ACCENT_GOLD,
     )
     .with_metric(score_metric)
-    .with_metric(high_metric)
     .with_metric(level_metric)
     .with_lives(lives)
 }

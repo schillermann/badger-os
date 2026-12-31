@@ -155,8 +155,8 @@ fn badger_arcade_uses_english_metadata_captions_and_in_game_hud() {
     assert!(hud.lives().is_none());
     let sidebar = hud.sidebar().expect("Badger Maze right-side HUD");
     assert_eq!(sidebar.metric(0).unwrap().label(), "SCORE");
-    assert_eq!(sidebar.metric(1).unwrap().label(), "HIGH SCORE");
-    assert_eq!(sidebar.metric(2).unwrap().label(), "LVL");
+    assert_eq!(sidebar.metric(1).unwrap().label(), "LVL");
+    assert!(sidebar.metric(2).is_none());
     assert!(sidebar.lives().is_some());
 }
 

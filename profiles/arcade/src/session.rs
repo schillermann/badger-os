@@ -7,7 +7,7 @@ use badger_compositor::{
 };
 use badger_fall::BadgerFallSession;
 use badger_kart::BadgerKartSession;
-use badger_maze::{BadgerMazeSession, HighScoreTable};
+use badger_maze::{BadgerMazeSession, HighScoreTable, PlayerName};
 use bomber_badger::BomberBadgerSession;
 
 use crate::catalog::{GameId, GameMetadata, GamePreviewReel, SCREENSHOT_COUNT};
@@ -497,6 +497,7 @@ pub struct ConsoleSession {
     power_off_requested: bool,
     badger_maze_scores: HighScoreTable,
     badger_maze_scores_dirty: bool,
+    badger_maze_last_name: Option<PlayerName>,
     screen_size: (u32, u32),
     dirty: RenderDirty,
 }
@@ -531,6 +532,7 @@ impl ConsoleSession {
             power_off_requested: false,
             badger_maze_scores: HighScoreTable::empty(),
             badger_maze_scores_dirty: false,
+            badger_maze_last_name: None,
             screen_size: (width, height),
             dirty: RenderDirty::Full,
         }
@@ -684,6 +686,9 @@ impl ConsoleSession {
 
     fn sync_badger_maze_scores(&mut self) {
         if let ActiveGame::BadgerMaze(ref mut session) = self.active_game {
+            if let Some(name) = session.last_player_name() {
+                self.badger_maze_last_name = Some(name);
+            }
             if let Some(updated) = session.take_dirty_high_scores() {
                 self.badger_maze_scores = updated;
                 self.badger_maze_scores_dirty = true;
@@ -838,12 +843,13 @@ impl ConsoleSession {
     pub fn launch_selected(&mut self) {
         let game = self.selected_game();
         self.active_game = match game {
-            GameId::BadgerMaze => {
-                ActiveGame::BadgerMaze(BadgerMazeSession::with_language_and_high_scores(
+            GameId::BadgerMaze => ActiveGame::BadgerMaze(
+                BadgerMazeSession::with_language_and_high_scores(
                     LanguageTag::EN,
                     self.badger_maze_scores,
-                ))
-            }
+                )
+                .with_last_player_name(self.badger_maze_last_name),
+            ),
             GameId::BomberBadger => {
                 ActiveGame::BomberBadger(BomberBadgerSession::with_monitor_size(
                     LanguageTag::EN,

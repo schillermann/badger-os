@@ -437,6 +437,21 @@ impl NameEntryState {
         }
     }
 
+    /// Starts a name entry pre-filled with a previously entered [`PlayerName`], placing the cursor
+    /// at the end so confirming immediately reuses the name and Backspace trims from the right.
+    #[must_use]
+    pub const fn from_player_name(name: PlayerName) -> Self {
+        let cursor = if name.len() < MAX_PLAYER_NAME_LEN {
+            name.len()
+        } else {
+            MAX_PLAYER_NAME_LEN - 1
+        };
+        Self {
+            chars: *name.raw_bytes(),
+            cursor,
+        }
+    }
+
     /// Fixed-width 6-slot character buffer (`b'A'..=b'Z'`, `b'0'..=b'9'`, `b'-'`, `b' '`).
     #[must_use]
     pub const fn chars(&self) -> &[u8; MAX_PLAYER_NAME_LEN] {

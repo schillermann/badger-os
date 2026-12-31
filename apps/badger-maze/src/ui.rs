@@ -49,7 +49,6 @@ pub struct BadgerMazeStrings {
     status_level_clear: &'static str,
     status_game_over: &'static str,
     hud_score: &'static str,
-    hud_high_score: &'static str,
     hud_level: &'static str,
     hud_lives: &'static str,
     entry_title: &'static str,
@@ -79,7 +78,6 @@ impl BadgerMazeStrings {
         status_level_clear: "LEVEL CLEAR! NEXT MAZE...",
         status_game_over: "GAME OVER",
         hud_score: "SCORE",
-        hud_high_score: "HIGH SCORE",
         hud_level: "LVL",
         hud_lives: "LIVES",
         entry_title: "NEW HIGH SCORE!",
@@ -108,7 +106,6 @@ impl BadgerMazeStrings {
         status_level_clear: "LEVEL GESCHAFFT! NAECHSTES...",
         status_game_over: "GAME OVER",
         hud_score: "PUNKTE",
-        hud_high_score: "HIGH SCORE",
         hud_level: "LVL",
         hud_lives: "LEBEN",
         entry_title: "NEUER REKORD!",
@@ -141,10 +138,6 @@ impl BadgerMazeStrings {
 
     pub(crate) const fn hud_score(self) -> &'static str {
         self.hud_score
-    }
-
-    pub(crate) const fn hud_high_score(self) -> &'static str {
-        self.hud_high_score
     }
 
     pub(crate) const fn hud_level(self) -> &'static str {
@@ -260,19 +253,6 @@ impl UiTreeSource for BadgerMazeUi<'_> {
             self.session.score()
         );
 
-        let mut high_line = LineBuf::<48>::empty();
-        let _ = write!(
-            high_line,
-            "{}: {:06}",
-            strings.hud_high_score,
-            self.session.high_score()
-        );
-        if let Some(top) = self.session.high_scores().top_entry() {
-            if self.session.high_score() == top.score() {
-                let _ = write!(high_line, " {}", top.name().as_str());
-            }
-        }
-
         let mut stats_line = LineBuf::<48>::empty();
         let _ = write!(
             stats_line,
@@ -298,8 +278,8 @@ impl UiTreeSource for BadgerMazeUi<'_> {
         };
 
         // Keep the 304×336 MediaSurface pure playfield (with modal phase overlays only); all
-        // arcade indicators (score, high score, level, lives, progress, and live ranking) sit in
-        // the right-hand sidebar next to the map.
+        // arcade indicators (score, level, lives, progress, and live ranking) sit in the
+        // right-hand sidebar next to the map.
         let tree = UiTree::empty()
             .with(0, UiNode::heading("BADGER MAZE")?)?
             .with(
@@ -312,7 +292,6 @@ impl UiTreeSource for BadgerMazeUi<'_> {
             )?
             .with(0, UiNode::list(strings.sidebar_title)?)?
             .with(1, UiNode::text(score_line.as_str())?)?
-            .with(1, UiNode::text(high_line.as_str())?)?
             .with(1, UiNode::text(stats_line.as_str())?)?
             .with(1, UiNode::action(strings.new_game_btn, ACTION_NEW_GAME)?)?
             .with(1, UiNode::action(sound_label, ACTION_TOGGLE_MUTE)?)?

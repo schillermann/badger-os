@@ -620,7 +620,7 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_hud_publishes_score_high_score_level_and_lives_right_of_map() {
+    fn sidebar_hud_publishes_score_level_and_lives_right_of_map_without_duplicate_high_score() {
         let mut table = HighScoreTable::empty();
         table.insert(HighScoreEntry::new(
             PlayerName::from_str_lossy("MAX"),
@@ -636,9 +636,9 @@ mod tests {
         let side_before = before.sidebar().expect("right-side HUD board");
         assert_eq!(side_before.metric(0).unwrap().label(), "PUNKTE");
         assert_eq!(side_before.metric(0).unwrap().value(), "000000");
-        assert_eq!(side_before.metric(1).unwrap().value(), "001250");
-        assert_eq!(side_before.metric(1).unwrap().suffix(), "MAX");
-        assert_eq!(side_before.metric(2).unwrap().value(), "01");
+        assert_eq!(side_before.metric(1).unwrap().label(), "LVL");
+        assert_eq!(side_before.metric(1).unwrap().value(), "01");
+        assert!(side_before.metric(2).is_none());
         assert_eq!(side_before.lives().unwrap().count(), 3);
 
         let tree_before = game.ui_tree().expect("desktop ui tree");
@@ -647,7 +647,7 @@ mod tests {
             .any(|el| el.node().text_str() == "PUNKTE: 000000"));
         assert!(tree_before
             .elements()
-            .any(|el| el.node().text_str() == "HIGH SCORE: 001250 MAX"));
+            .all(|el| !el.node().text_str().starts_with("HIGH SCORE:")));
         assert!(tree_before
             .elements()
             .any(|el| el.node().text_str() == "LVL: 01  LEBEN: 3"));
@@ -709,7 +709,7 @@ mod tests {
         assert_eq!(dirty.top_entry().unwrap().score(), earned);
         assert!(game.take_dirty_high_scores().is_none());
 
-        // 3. Verify Gamepad D-pad name entry works cleanly on a second run.
+        // 3. Second run remembers "PRO" automatically; editing via Gamepad D-pad + B4 works cleanly.
         assert!(game.handle_input(AppInput::Enter));
         assert!(matches!(game.phase(), GamePhase::Ready { .. }));
         game.handle_input(AppInput::ArrowRight);
@@ -720,6 +720,8 @@ mod tests {
             game.step_tick();
         }
         assert_eq!(game.phase(), GamePhase::NameEntry);
+        assert_eq!(game.name_entry().chars(), b"PRO   ");
+        assert_eq!(game.name_entry().cursor(), 3);
         let second_score = game.score();
         assert!(second_score > 0);
         assert_eq!(
@@ -733,17 +735,12 @@ mod tests {
 
         let idle = GamepadState::new(0, 0, 0);
         let up = GamepadState::new(0, GamepadState::DIR_UP, 0);
-        let right = GamepadState::new(0, GamepadState::DIR_RIGHT, 0);
         let start = GamepadState::new(0, 0, 1 << 9);
         let b1 = GamepadState::new(0, 0, 1 << 0);
         let cancel_b2 = GamepadState::new(0, 0, 1 << 1);
         let confirm_b3 = GamepadState::new(0, 0, 1 << 2);
         let _ = game.handle_input(AppInput::Gamepad(idle));
-        assert!(game.handle_input(AppInput::Gamepad(up))); // 'A' -> 'B'
-        let _ = game.handle_input(AppInput::Gamepad(idle));
-        assert!(game.handle_input(AppInput::Gamepad(right))); // slot 1
-        let _ = game.handle_input(AppInput::Gamepad(idle));
-        assert!(game.handle_input(AppInput::Gamepad(up))); // ' ' -> 'A'
+        assert!(game.handle_input(AppInput::Gamepad(up))); // slot 3: ' ' -> 'A' -> "PROA"
 
         // Start (B10) and B1 must NOT confirm or cancel the name; only B3 confirms.
         for ignored in [start, b1] {
@@ -760,10 +757,14 @@ mod tests {
             .entries()
             .iter()
             .flatten()
-            .any(|e| e.name().as_str() == "BA" && e.score() == second_score));
+            .any(|e| e.name().as_str() == "PROA" && e.score() == second_score));
+        assert_eq!(
+            game.last_player_name(),
+            Some(PlayerName::from_str_lossy("PROA"))
+        );
         let _ = game.take_dirty_high_scores();
 
-        // 4. Verify Button 2 (B2) cancels name entry cleanly without saving to Hall of Fame.
+        // 4. Verify Button 2 (B2) cancels name entry cleanly without saving or overwriting the remembered name.
         assert!(game.handle_input(AppInput::Enter));
         game.handle_input(AppInput::ArrowLeft);
         for _ in 0..12_000 {
@@ -773,12 +774,50 @@ mod tests {
             game.step_tick();
         }
         assert_eq!(game.phase(), GamePhase::NameEntry);
+        assert_eq!(game.name_entry().chars(), b"PROA  ");
+        assert_eq!(game.name_entry().cursor(), 4);
+        assert!(game.handle_input(AppInput::Backspace)); // edit buffer before canceling
         let _ = game.handle_input(AppInput::Gamepad(idle));
         assert!(game.handle_input(AppInput::Gamepad(cancel_b2)));
         assert_eq!(game.phase(), GamePhase::GameOver);
         assert_eq!(game.last_high_score_rank(), None);
         assert_eq!(game.high_scores().count(), 2);
         assert!(game.take_dirty_high_scores().is_none());
+        assert_eq!(
+            game.last_player_name(),
+            Some(PlayerName::from_str_lossy("PROA"))
+        );
+
+        // 5. Next qualifying run immediately confirms the remembered "PROA" with a single Enter.
+        assert!(game.handle_input(AppInput::Enter));
+        game.handle_input(AppInput::ArrowLeft);
+        for _ in 0..12_000 {
+            if matches!(game.phase(), GamePhase::NameEntry | GamePhase::GameOver) {
+                break;
+            }
+            game.step_tick();
+        }
+        assert_eq!(game.phase(), GamePhase::NameEntry);
+        assert_eq!(game.name_entry().chars(), b"PROA  ");
+        let third_score = game.score();
+        assert!(game.handle_input(AppInput::Enter));
+        assert_eq!(game.phase(), GamePhase::GameOver);
+        assert_eq!(game.high_scores().count(), 3);
+        assert_eq!(
+            game.high_scores()
+                .entries()
+                .iter()
+                .flatten()
+                .filter(|e| e.name().as_str() == "PROA")
+                .count(),
+            2
+        );
+        assert!(game
+            .high_scores()
+            .entries()
+            .iter()
+            .flatten()
+            .any(|e| e.name().as_str() == "PROA" && e.score() == third_score));
     }
 
     #[test]
