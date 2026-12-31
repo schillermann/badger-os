@@ -17,12 +17,12 @@ const MIDNIGHT_INITIAL_SEED: u32 = 0x1929_A7C0;
 /// the 4-second stereo siren audio sweep.
 const EMERGENCY_PASS_FRAMES: u16 = 80;
 
-/// Parapet gorilla peek timeline at 20 FPS (7.4 s total):
-/// rise behind balustrade (1.6 s), peek over rail up to nose (4.2 s), duck back down (1.6 s).
-const PARAPET_RISE_END: u16 = 32;
-const PARAPET_HOLD_END: u16 = 116;
-const PARAPET_GORILLA_TOTAL_FRAMES: u16 = 148;
-const PARAPET_PEEK_MAX_RISE: i32 = 32;
+/// Parapet gorilla peek timeline at 20 FPS (8.4 s total):
+/// rise behind balustrade (2.1 s), peek over rail up to nose (4.2 s), duck back down (2.1 s).
+const PARAPET_RISE_END: u16 = 42;
+const PARAPET_HOLD_END: u16 = 126;
+const PARAPET_GORILLA_TOTAL_FRAMES: u16 = 168;
+const PARAPET_PEEK_MAX_RISE: i32 = 64;
 
 /// Active gorilla cameo hidden behind the rooftop terrace, peeking its face over the back
 /// balustrade (`y = 96`) up to its nose while gripping the stone rail.
@@ -71,14 +71,14 @@ impl ParapetGorilla {
     }
 }
 
-/// Skyscraper gorilla climb-and-peek timeline at 20 FPS (9.0 s total):
-/// climb up (2.4 s), rise behind roof (0.9 s), peek up to nose (2.8 s), duck (0.9 s), climb down (2.0 s).
+/// Skyscraper gorilla climb-and-peek timeline at 20 FPS (9.6 s total):
+/// climb up (2.4 s), rise behind roof (1.2 s), peek up to nose (2.8 s), duck (1.2 s), climb down (2.0 s).
 const SKYSCRAPER_CLIMB_UP_END: u16 = 48;
-const SKYSCRAPER_PEEK_RISE_END: u16 = 66;
-const SKYSCRAPER_PEEK_HOLD_END: u16 = 122;
-const SKYSCRAPER_PEEK_DUCK_END: u16 = 140;
-const SKYSCRAPER_GORILLA_TOTAL_FRAMES: u16 = 180;
-const SKYSCRAPER_PEEK_MAX_RISE: i32 = 18;
+const SKYSCRAPER_PEEK_RISE_END: u16 = 72;
+const SKYSCRAPER_PEEK_HOLD_END: u16 = 128;
+const SKYSCRAPER_PEEK_DUCK_END: u16 = 152;
+const SKYSCRAPER_GORILLA_TOTAL_FRAMES: u16 = 192;
+const SKYSCRAPER_PEEK_MAX_RISE: i32 = 36;
 
 /// Current animation stage of the gorilla climbing & peeking behind the Manhattan skyscraper.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -315,8 +315,8 @@ impl MidnightScene {
                 if climb {
                     self.gorilla = GorillaPhase::Skyscraper(SkyscraperGorilla::start());
                 } else {
-                    // Pick a clear center spot along the back balustrade between pillars (x=154..=166).
-                    let x = self.rng.range_u32(154, 166) as i32;
+                    // Pick a centered spot along the back balustrade (x=156..=164).
+                    let x = self.rng.range_u32(156, 164) as i32;
                     self.gorilla = GorillaPhase::Parapet(ParapetGorilla::start(x));
                 }
             }
@@ -406,7 +406,7 @@ mod tests {
                     was_parapet = true;
                 }
                 assert!(
-                    (154..=166).contains(&peek.x()),
+                    (156..=164).contains(&peek.x()),
                     "parapet gorilla must peek in the open center balustrade stretch"
                 );
                 if peek.rise() == PARAPET_PEEK_MAX_RISE {
