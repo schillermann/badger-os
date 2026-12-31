@@ -214,9 +214,9 @@ impl GamepadBank {
         KartInput::new(
             steer,
             state.button(BTN_R2),
-            state.button(BTN_B4) || state.button(BTN_L2) || state.down(),
-            state.button(BTN_B2) || state.button(BTN_R1),
-            rising.button(BTN_B3) || rising.button(BTN_L1),
+            state.button(BTN_L2) || state.down(),
+            state.button(BTN_L1),
+            rising.button(BTN_R1),
         )
     }
 }

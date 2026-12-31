@@ -169,19 +169,13 @@ fn sample_labels(ctx: ControllerHelpContext, x: u32, y: u32) -> Option<Color> {
             if let Some(c) = draw_label(x, y, 8, 30, "L2: BRAKE", LINE_PRIMARY) {
                 return Some(c);
             }
+            if let Some(c) = draw_label(x, y, 8, 40, "L1: DRIFT", LINE_PRIMARY) {
+                return Some(c);
+            }
             if let Some(c) = draw_label(x, y, 258, 30, "R2: GAS", LINE_PRIMARY) {
                 return Some(c);
             }
-            if let Some(c) = draw_label(x, y, 258, 40, "R1: DRIFT", LINE_PRIMARY) {
-                return Some(c);
-            }
-            if let Some(c) = draw_label(x, y, 260, 64, "B2: DRIFT", LINE_PRIMARY) {
-                return Some(c);
-            }
-            if let Some(c) = draw_label(x, y, 260, 77, "B3: ITEM", LINE_PRIMARY) {
-                return Some(c);
-            }
-            if let Some(c) = draw_label(x, y, 198, 132, "B4: BRAKE", LINE_PRIMARY) {
+            if let Some(c) = draw_label(x, y, 258, 40, "R1: ITEM", LINE_PRIMARY) {
                 return Some(c);
             }
         }
@@ -235,9 +229,10 @@ fn sample_wireframe(ctx: ControllerHelpContext, x: i32, y: i32) -> Option<Color>
     }
     if ctx == ControllerHelpContext::BadgerKart {
         let on_l2_line = y == 33 && (64..=93).contains(&x);
+        let on_l1_line = y == 42 && (64..=97).contains(&x);
         let on_r2_line = y == 33 && (246..=255).contains(&x);
         let on_r1_line = y == 42 && (242..=255).contains(&x);
-        if on_l2_line || on_r2_line || on_r1_line {
+        if on_l2_line || on_l1_line || on_r2_line || on_r1_line {
             return Some(LINE_SOFT);
         }
     }
@@ -251,11 +246,16 @@ fn sample_wireframe(ctx: ControllerHelpContext, x: i32, y: i32) -> Option<Color>
     if on_rect_border(x, y, 94, 31, 118, 37) || on_rect_border(x, y, 222, 31, 246, 37) {
         return Some(trigger_color);
     }
-    // L1 shoulder bumper (unmapped).
+    // L1 shoulder bumper (Drift in Badger Kart).
+    let l1_color = if ctx == ControllerHelpContext::BadgerKart {
+        LINE_PRIMARY
+    } else {
+        LINE_SOFT
+    };
     if on_rect_border(x, y, 98, 39, 128, 45) {
-        return Some(LINE_SOFT);
+        return Some(l1_color);
     }
-    // R1 shoulder bumper (Mute in Bomber Badger & Badger Fall, Drift in Badger Kart).
+    // R1 shoulder bumper (Mute in Bomber Badger & Badger Fall, Item in Badger Kart).
     let r1_color = if matches!(
         ctx,
         ControllerHelpContext::BomberBadger
@@ -313,7 +313,7 @@ fn sample_wireframe(ctx: ControllerHelpContext, x: i32, y: i32) -> Option<Color>
         ControllerHelpContext::BomberBadger | ControllerHelpContext::BadgerFall => {
             (LINE_PRIMARY, LINE_PRIMARY, LINE_PRIMARY, LINE_PRIMARY)
         }
-        ControllerHelpContext::BadgerKart => (LINE_SOFT, LINE_PRIMARY, LINE_PRIMARY, LINE_PRIMARY),
+        ControllerHelpContext::BadgerKart => (LINE_SOFT, LINE_SOFT, LINE_SOFT, LINE_SOFT),
     };
     if on_circle_ring(x, y, 226, 54, 6) {
         return Some(b1_col);
@@ -443,7 +443,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn badger_kart_guide_shows_r2_gas_and_omits_b1_label() {
+    fn badger_kart_guide_shows_shoulder_controls_and_omits_face_button_labels() {
         let art = ControllerHelpArt::new(ControllerHelpContext::BadgerKart);
 
         // R2: GAS label area (x = 258..300, y = 30..37) must contain primary-lit pixels.
@@ -452,16 +452,41 @@ mod tests {
         });
         assert!(r2_lit, "Badger Kart guide must render R2: GAS label");
 
-        // Former B1: GAS label area (x = 260..302, y = 51..58) must be empty background.
-        let b1_lit = (51..58)
-            .any(|y| (260..302).any(|x| art.sample(CONTROLLER_HELP_SURFACE_ID, x, y) != MODAL_BG));
-        assert!(!b1_lit, "Badger Kart guide must not render any B1 label");
+        // L1: DRIFT label area (x = 8..62, y = 40..47) must contain primary-lit pixels.
+        let l1_lit = (40..47)
+            .any(|y| (8..62).any(|x| art.sample(CONTROLLER_HELP_SURFACE_ID, x, y) == LINE_PRIMARY));
+        assert!(l1_lit, "Badger Kart guide must render L1: DRIFT label");
 
-        // Face button 1 ring (226, 48) should be dimmed (LINE_SOFT) since B1 is unmapped.
+        // L1 shoulder bumper border (98, 39) should be highlighted (LINE_PRIMARY).
         assert_eq!(
-            art.sample(CONTROLLER_HELP_SURFACE_ID, 226, 48),
-            LINE_SOFT,
-            "Face button 1 should be dimmed when unmapped"
+            art.sample(CONTROLLER_HELP_SURFACE_ID, 98, 39),
+            LINE_PRIMARY,
+            "L1 bumper should be highlighted for Badger Kart drift"
         );
+
+        // Face button label areas (B1..B4) must be empty background.
+        let face_right_lit = (51..86)
+            .any(|y| (260..314).any(|x| art.sample(CONTROLLER_HELP_SURFACE_ID, x, y) != MODAL_BG));
+        assert!(
+            !face_right_lit,
+            "Badger Kart guide must not render any B1/B2/B3 labels"
+        );
+        let b4_lit = (132..139)
+            .any(|y| (198..252).any(|x| art.sample(CONTROLLER_HELP_SURFACE_ID, x, y) != MODAL_BG));
+        assert!(!b4_lit, "Badger Kart guide must not render any B4 label");
+
+        // All four face button rings should be dimmed (LINE_SOFT) since B1..B4 are unmapped while racing.
+        for (px, py, label) in [
+            (226, 48, "B1"),
+            (239, 61, "B2"),
+            (226, 74, "B3"),
+            (213, 61, "B4"),
+        ] {
+            assert_eq!(
+                art.sample(CONTROLLER_HELP_SURFACE_ID, px, py),
+                LINE_SOFT,
+                "Face button {label} should be dimmed when unmapped"
+            );
+        }
     }
 }

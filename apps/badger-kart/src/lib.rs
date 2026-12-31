@@ -111,8 +111,8 @@ mod tests {
 
     #[test]
     fn kart_accelerates_drifts_and_triggers_mini_turbo() {
+        const L1_MASK: u16 = 1 << 4;
         const R2_MASK: u16 = 1 << 7;
-        const B2_MASK: u16 = 1 << 1;
 
         let mut session = BadgerKartSession::with_language_and_gamepads(LanguageTag::EN, 0b0001);
         session.start_racing_now();
@@ -128,8 +128,8 @@ mod tests {
             "kart should accelerate"
         );
 
-        // Hop + steer right + hold drift (R2 + B2 + Right) for 24 ticks to charge Mini-Turbo.
-        let drift_right = GamepadState::new(0, GamepadState::DIR_RIGHT, R2_MASK | B2_MASK);
+        // Hop + steer right + hold drift (R2 + L1 + Right) for 24 ticks to charge Mini-Turbo.
+        let drift_right = GamepadState::new(0, GamepadState::DIR_RIGHT, R2_MASK | L1_MASK);
         session.handle_input(AppInput::Gamepad(drift_right));
         for i in 25..50u64 {
             session.tick_effect(i * STEP_INTERVAL_MS);
@@ -149,19 +149,19 @@ mod tests {
     }
 
     #[test]
-    fn only_r2_accelerates_and_l2_brakes_kart() {
-        const B1_MASK: u16 = 1 << 0;
+    fn only_r2_accelerates_l2_brakes_and_face_buttons_1_to_4_are_unmapped_while_racing() {
+        const B1_TO_B4_MASK: u16 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3);
         const L2_MASK: u16 = 1 << 6;
         const R2_MASK: u16 = 1 << 7;
 
         let mut session = BadgerKartSession::with_language_and_gamepads(LanguageTag::EN, 0b0001);
         session.start_racing_now();
 
-        // B1 and D-Pad Up must NOT accelerate on gamepad.
+        // Buttons 1..4 and D-Pad Up must NOT accelerate or hop/drift on gamepad.
         session.handle_input(AppInput::Gamepad(GamepadState::new(
             0,
             GamepadState::DIR_UP,
-            B1_MASK,
+            B1_TO_B4_MASK,
         )));
         for i in 0..25u64 {
             session.tick_effect(i * STEP_INTERVAL_MS);
@@ -169,7 +169,7 @@ mod tests {
         assert_eq!(
             session.karts()[0].speed_q8(),
             0,
-            "B1 and D-Pad Up must not accelerate kart"
+            "B1..B4 and D-Pad Up must not accelerate kart"
         );
 
         session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, R2_MASK)));
@@ -182,8 +182,27 @@ mod tests {
             "R2 trigger must accelerate kart, got {speed_after_gas}"
         );
 
+        // Holding B1..B4 while steering at speed must NOT trigger a drift or brake.
+        session.handle_input(AppInput::Gamepad(GamepadState::new(
+            0,
+            GamepadState::DIR_RIGHT,
+            R2_MASK | B1_TO_B4_MASK,
+        )));
+        for i in 50..60u64 {
+            session.tick_effect(i * STEP_INTERVAL_MS);
+        }
+        assert_eq!(
+            session.karts()[0].drifting(),
+            0,
+            "B1..B4 must not trigger drift while racing"
+        );
+        assert!(
+            session.karts()[0].speed_q8() >= speed_after_gas,
+            "B1..B4 must not brake while racing"
+        );
+
         session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, L2_MASK)));
-        for i in 50..65u64 {
+        for i in 60..75u64 {
             session.tick_effect(i * STEP_INTERVAL_MS);
         }
         let speed_after_brake = session.karts()[0].speed_q8();
@@ -417,8 +436,13 @@ mod tests {
         assert!(list.entries()[1].description().contains("R2"));
         assert_eq!(list.entries()[2].name(), "BRAKE / REVERSE");
         assert!(list.entries()[2].description().contains("L2"));
+        assert!(!list.entries()[2].description().contains("B4"));
         assert_eq!(list.entries()[3].name(), "HOP & DRIFT");
+        assert!(list.entries()[3].description().contains("L1"));
+        assert!(!list.entries()[3].description().contains("B2"));
         assert_eq!(list.entries()[4].name(), "USE ITEM");
+        assert!(list.entries()[4].description().contains("R1"));
+        assert!(!list.entries()[4].description().contains("B3"));
 
         // Release and press B2 -> returns to Setup with focus preserved on CONTROLS (3).
         session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, 0)));
