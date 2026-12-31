@@ -4,8 +4,8 @@
 use badger_compositor::Color;
 
 use crate::entity::{
-    racer_kart_colors, racer_outfit, Hazard, HazardKind, ItemKind, Kart, MAX_HAZARDS, MAX_PLAYERS,
-    TOTAL_LAPS,
+    racer_outfit, Hazard, HazardKind, ItemKind, Kart, KartVariant, RacerCharacter, MAX_HAZARDS,
+    MAX_PLAYERS, TOTAL_LAPS,
 };
 use crate::math::{angle_diff_i8, cos_q10_fine, sin_q10_fine, POS_SHIFT, TRIG_SHIFT};
 use crate::track::{
@@ -1296,6 +1296,8 @@ fn sample_billboard_pixel(
 struct KartSprite {
     body: Color,
     trim: Color,
+    character: RacerCharacter,
+    variant: KartVariant,
     drifting: i8,
     drift_charge: u8,
     boost: bool,
@@ -1309,7 +1311,8 @@ struct KartSprite {
 
 impl KartSprite {
     fn for_camera(kart: &Kart, is_player: bool, cam_angle_u8: u8, tick: u32) -> Self {
-        let (body, trim) = racer_kart_colors(usize::from(kart.slot()));
+        let loadout = kart.loadout();
+        let (body, trim) = loadout.kart().colors();
         let view = if is_player {
             KartView::Rear
         } else {
@@ -1318,6 +1321,8 @@ impl KartSprite {
         Self {
             body,
             trim,
+            character: loadout.character(),
+            variant: loadout.kart(),
             drifting: kart.drifting(),
             drift_charge: kart.drift_charge(),
             boost: kart.boost_ticks() > 0,
@@ -1401,6 +1406,7 @@ impl KartSprite {
     }
 
     fn pixel_rear(&self, u: i32, v: i32) -> Option<Color> {
+        let (suit, char_accent, fur_dark, fur_light) = self.character.palette();
         if (10..=14).contains(&v) && ((1..=3).contains(&u) || (12..=14).contains(&u)) {
             return Some(self.tire_color(v));
         }
@@ -1410,6 +1416,20 @@ impl KartSprite {
             } else {
                 Color::rgb(255, 92, 24)
             });
+        }
+        // Variant-specific rear silhouette details.
+        if self.variant == KartVariant::AeroBolt && v == 7 && (3..=12).contains(&u) {
+            return Some(if u == 3 || u == 12 {
+                self.body
+            } else {
+                self.trim
+            });
+        }
+        if self.variant == KartVariant::TrailBuggy && (4..=7).contains(&v) && (u == 4 || u == 11) {
+            return Some(Color::rgb(142, 154, 170));
+        }
+        if self.variant == KartVariant::IronBadger && (6..=8).contains(&v) && (u == 3 || u == 12) {
+            return Some(Color::rgb(212, 218, 228));
         }
         if (8..=13).contains(&v) && (3..=12).contains(&u) {
             if v >= 12 {
@@ -1422,19 +1442,26 @@ impl KartSprite {
         }
         if (2..=7).contains(&v) && (5..=10).contains(&u) {
             if v == 2 && (u == 5 || u == 10) {
-                return Some(Color::rgb(32, 34, 42));
+                return Some(fur_dark);
             }
             if v == 3 || v == 4 {
                 return Some(if (7..=8).contains(&u) {
-                    Color::rgb(246, 248, 252)
+                    if self.character == RacerCharacter::Tank {
+                        char_accent
+                    } else {
+                        fur_light
+                    }
                 } else {
-                    self.body
+                    suit
                 });
             }
+            if v == 7 && self.character == RacerCharacter::Bramble {
+                return Some(char_accent);
+            }
             return Some(if u == 6 || u == 9 {
-                Color::rgb(28, 30, 36)
+                fur_dark
             } else {
-                Color::rgb(240, 242, 246)
+                fur_light
             });
         }
         None
@@ -1442,6 +1469,7 @@ impl KartSprite {
 
     /// Side profile facing screen-right (mirrored for `SideLeft`).
     fn pixel_side(&self, u: i32, v: i32) -> Option<Color> {
+        let (suit, char_accent, fur_dark, fur_light) = self.character.palette();
         // Rear wheel (left) and front wheel (right).
         if (11..=14).contains(&v) && ((2..=5).contains(&u) || (10..=13).contains(&u)) {
             let rim = (v == 12 || v == 13) && (u == 3 || u == 4 || u == 11 || u == 12);
@@ -1458,9 +1486,15 @@ impl KartSprite {
                 Color::rgb(255, 92, 24)
             });
         }
+        if self.variant == KartVariant::AeroBolt && (7..=8).contains(&v) && (1..=3).contains(&u) {
+            return Some(if v == 7 { self.trim } else { self.body });
+        }
+        if self.variant == KartVariant::TrailBuggy && v == 4 && (5..=10).contains(&u) {
+            return Some(Color::rgb(142, 154, 170));
+        }
         // Low wedge body extending from rear spoiler (u=2) to front nose (u=14).
         if (9..=12).contains(&v) && (2..=14).contains(&u) {
-            if v == 9 && u >= 12 {
+            if v == 9 && u >= 12 && self.variant != KartVariant::IronBadger {
                 return None;
             }
             if v == 10 && (4..=12).contains(&u) {
@@ -1471,25 +1505,26 @@ impl KartSprite {
         // Seat back + badger helmet in profile facing right.
         if (3..=8).contains(&v) && (5..=10).contains(&u) {
             if v == 3 && (u == 5 || u == 7) {
-                return Some(Color::rgb(32, 34, 42));
+                return Some(fur_dark);
             }
             if (5..=6).contains(&v) && (9..=10).contains(&u) {
-                return Some(Color::rgb(26, 30, 42));
+                return Some(if self.character == RacerCharacter::Frost {
+                    char_accent
+                } else {
+                    Color::rgb(26, 30, 42)
+                });
             }
             if v <= 5 {
-                return Some(self.body);
+                return Some(suit);
             }
-            return Some(if u == 7 {
-                Color::rgb(28, 30, 36)
-            } else {
-                Color::rgb(240, 242, 246)
-            });
+            return Some(if u == 7 { fur_dark } else { fur_light });
         }
         None
     }
 
     /// Head-on front view (when a rival spins out or faces the camera).
     fn pixel_front(&self, u: i32, v: i32) -> Option<Color> {
+        let (suit, char_accent, fur_dark, fur_light) = self.character.palette();
         if (10..=14).contains(&v) && ((1..=3).contains(&u) || (12..=14).contains(&u)) {
             return Some(self.tire_color(v));
         }
@@ -1502,19 +1537,19 @@ impl KartSprite {
             }
             return Some(self.body);
         }
-        // Driver helmet + dark visor facing forward.
+        // Driver helmet + visor facing forward.
         if (2..=7).contains(&v) && (5..=10).contains(&u) {
             if v == 2 && (u == 5 || u == 10) {
-                return Some(Color::rgb(32, 34, 42));
+                return Some(fur_dark);
             }
             if (4..=5).contains(&v) && (6..=9).contains(&u) {
-                return Some(Color::rgb(24, 30, 44));
+                return Some(if self.character == RacerCharacter::Frost {
+                    char_accent
+                } else {
+                    Color::rgb(24, 30, 44)
+                });
             }
-            return Some(if v <= 3 {
-                self.body
-            } else {
-                Color::rgb(240, 242, 246)
-            });
+            return Some(if v <= 3 { suit } else { fur_light });
         }
         None
     }
@@ -2536,6 +2571,7 @@ const fn blend_color(a: Color, b: Color, alpha: u8) -> Color {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::entity::racer_kart_colors;
 
     #[test]
     fn held_item_sprite_renders_distinct_silhouettes_and_empty_slot() {
@@ -2757,6 +2793,8 @@ mod tests {
             let spr = KartSprite {
                 body,
                 trim,
+                character: RacerCharacter::Frost,
+                variant: KartVariant::AeroBolt,
                 drifting: 0,
                 drift_charge: 0,
                 boost: false,

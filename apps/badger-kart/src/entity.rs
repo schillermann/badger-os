@@ -1,6 +1,7 @@
 //! Cohesive kart value objects, SNES-style drift/hop/mini-turbo physics, items, hazards, and
 //! race standings (`#![no_std]`, zero-heap).
 
+use badger_abi::LanguageTag;
 use badger_compositor::{Color, HudFigureColors};
 
 use crate::math::{
@@ -657,11 +658,349 @@ impl LapProgress {
     }
 }
 
+/// Selectable chibi badger racer character variant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RacerCharacter {
+    /// Classic black-and-white badger in red/gold racing jacket with aviator goggles (Balanced).
+    Blitz,
+    /// Blue-and-white cyber badger in blue/cyan suit with glowing visor (Speed).
+    Frost,
+    /// Russet-brown forest badger in green vest, leather cap, and yellow scarf (Drift).
+    Bramble,
+    /// Charcoal heavyweight badger in purple/gold racing helmet and shades (Heavy).
+    Tank,
+}
+
+impl RacerCharacter {
+    /// All selectable characters in display order.
+    pub const ALL: [Self; 4] = [Self::Blitz, Self::Frost, Self::Bramble, Self::Tank];
+
+    /// Default character for player slot `0..4`.
+    #[must_use]
+    pub const fn default_for_slot(slot: usize) -> Self {
+        Self::ALL[slot % Self::ALL.len()]
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Blitz => Self::Frost,
+            Self::Frost => Self::Bramble,
+            Self::Bramble => Self::Tank,
+            Self::Tank => Self::Blitz,
+        }
+    }
+
+    #[must_use]
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Blitz => Self::Tank,
+            Self::Frost => Self::Blitz,
+            Self::Bramble => Self::Frost,
+            Self::Tank => Self::Bramble,
+        }
+    }
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Blitz => "BLITZ",
+            Self::Frost => "FROST",
+            Self::Bramble => "BRAMBLE",
+            Self::Tank => "TANK",
+        }
+    }
+
+    #[must_use]
+    pub const fn role_label(self, language: LanguageTag) -> &'static str {
+        match (self, language) {
+            (Self::Blitz, LanguageTag::DE) => "ALLROUND",
+            (Self::Blitz, _) => "BALANCED",
+            (Self::Frost, LanguageTag::DE) => "TEMPO",
+            (Self::Frost, _) => "SPEED",
+            (Self::Bramble, _) => "DRIFT",
+            (Self::Tank, LanguageTag::DE) => "SCHWER",
+            (Self::Tank, _) => "HEAVY",
+        }
+    }
+
+    /// Primary `(suit, accent, fur_dark, fur_light)` palette for rendering this character.
+    #[must_use]
+    pub const fn palette(self) -> (Color, Color, Color, Color) {
+        match self {
+            Self::Blitz => (
+                Color::rgb(232, 46, 46),
+                Color::rgb(255, 198, 48),
+                Color::rgb(34, 38, 48),
+                Color::rgb(244, 246, 250),
+            ),
+            Self::Frost => (
+                Color::rgb(42, 126, 248),
+                Color::rgb(112, 232, 255),
+                Color::rgb(38, 66, 118),
+                Color::rgb(232, 244, 255),
+            ),
+            Self::Bramble => (
+                Color::rgb(46, 178, 76),
+                Color::rgb(255, 218, 62),
+                Color::rgb(122, 62, 40),
+                Color::rgb(248, 236, 214),
+            ),
+            Self::Tank => (
+                Color::rgb(168, 64, 236),
+                Color::rgb(255, 206, 56),
+                Color::rgb(46, 48, 58),
+                Color::rgb(236, 238, 244),
+            ),
+        }
+    }
+
+    /// Stat contribution `(speed_delta, accel_delta, handling_delta)` in percentage points.
+    #[must_use]
+    const fn stat_deltas(self) -> (i32, i32, i32) {
+        match self {
+            Self::Blitz => (0, 0, 0),
+            Self::Frost => (3, 1, -2),
+            Self::Bramble => (-2, 4, 5),
+            Self::Tank => (2, -3, -3),
+        }
+    }
+}
+
+/// Selectable kart chassis variant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KartVariant {
+    /// Retro SNES-style open tubular frame kart in red & gold (All-Round).
+    ClassicPipe,
+    /// Sleek Formula-inspired cobalt blue & cyan speed kart with rear wing (Top Speed).
+    AeroBolt,
+    /// Agile forest green & yellow off-road roll-cage buggy (Handling).
+    TrailBuggy,
+    /// Heavyweight royal purple & gold armored muscle kart (Heavy).
+    IronBadger,
+}
+
+impl KartVariant {
+    /// All selectable karts in display order.
+    pub const ALL: [Self; 4] = [
+        Self::ClassicPipe,
+        Self::AeroBolt,
+        Self::TrailBuggy,
+        Self::IronBadger,
+    ];
+
+    /// Default kart for player slot `0..4`.
+    #[must_use]
+    pub const fn default_for_slot(slot: usize) -> Self {
+        Self::ALL[slot % Self::ALL.len()]
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::ClassicPipe => Self::AeroBolt,
+            Self::AeroBolt => Self::TrailBuggy,
+            Self::TrailBuggy => Self::IronBadger,
+            Self::IronBadger => Self::ClassicPipe,
+        }
+    }
+
+    #[must_use]
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::ClassicPipe => Self::IronBadger,
+            Self::AeroBolt => Self::ClassicPipe,
+            Self::TrailBuggy => Self::AeroBolt,
+            Self::IronBadger => Self::TrailBuggy,
+        }
+    }
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::ClassicPipe => "CLASSIC PIPE",
+            Self::AeroBolt => "AERO BOLT",
+            Self::TrailBuggy => "TRAIL BUGGY",
+            Self::IronBadger => "IRON BADGER",
+        }
+    }
+
+    /// Compact label that fits comfortably inside 4-player 2×2 selection quadrants.
+    #[must_use]
+    pub const fn short_name(self) -> &'static str {
+        match self {
+            Self::ClassicPipe => "CLASSIC",
+            Self::AeroBolt => "AERO BOLT",
+            Self::TrailBuggy => "BUGGY",
+            Self::IronBadger => "IRON KART",
+        }
+    }
+
+    #[must_use]
+    pub const fn role_label(self, language: LanguageTag) -> &'static str {
+        match (self, language) {
+            (Self::ClassicPipe, LanguageTag::DE) => "ALLROUND",
+            (Self::ClassicPipe, _) => "ALL-ROUND",
+            (Self::AeroBolt, LanguageTag::DE) => "TOP-TEMPO",
+            (Self::AeroBolt, _) => "TOP SPEED",
+            (Self::TrailBuggy, LanguageTag::DE) => "WENDIG",
+            (Self::TrailBuggy, _) => "HANDLING",
+            (Self::IronBadger, LanguageTag::DE) => "SCHWER",
+            (Self::IronBadger, _) => "HEAVY",
+        }
+    }
+
+    /// Primary `(body, trim)` colors for this kart chassis.
+    #[must_use]
+    pub const fn colors(self) -> (Color, Color) {
+        match self {
+            Self::ClassicPipe => (Color::rgb(232, 46, 46), Color::rgb(255, 198, 48)),
+            Self::AeroBolt => (Color::rgb(42, 126, 248), Color::rgb(134, 226, 255)),
+            Self::TrailBuggy => (Color::rgb(38, 196, 82), Color::rgb(255, 224, 62)),
+            Self::IronBadger => (Color::rgb(184, 72, 244), Color::rgb(255, 212, 64)),
+        }
+    }
+
+    /// Stat contribution `(speed_delta, accel_delta, handling_delta)` in percentage points.
+    #[must_use]
+    const fn stat_deltas(self) -> (i32, i32, i32) {
+        match self {
+            Self::ClassicPipe => (0, 0, 0),
+            Self::AeroBolt => (3, 0, -2),
+            Self::TrailBuggy => (-2, 4, 5),
+            Self::IronBadger => (2, -3, -2),
+        }
+    }
+}
+
+/// Immutable derived performance modifiers for a [`RacerLoadout`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RacerStats {
+    top_speed_pct: i32,
+    accel_pct: i32,
+    handling_pct: i32,
+}
+
+impl RacerStats {
+    #[must_use]
+    pub const fn for_loadout(character: RacerCharacter, kart: KartVariant) -> Self {
+        let (cs, ca, ch) = character.stat_deltas();
+        let (ks, ka, kh) = kart.stat_deltas();
+        Self {
+            top_speed_pct: 100 + cs + ks,
+            accel_pct: 100 + ca + ka,
+            handling_pct: 100 + ch + kh,
+        }
+    }
+
+    #[must_use]
+    pub const fn top_speed_pct(self) -> i32 {
+        self.top_speed_pct
+    }
+
+    #[must_use]
+    pub const fn accel_pct(self) -> i32 {
+        self.accel_pct
+    }
+
+    #[must_use]
+    pub const fn handling_pct(self) -> i32 {
+        self.handling_pct
+    }
+
+    /// Quantized `1..=5` speed bar count for selection UI.
+    #[must_use]
+    pub const fn speed_bars(self) -> u8 {
+        Self::to_bars(self.top_speed_pct, 96, 106)
+    }
+
+    /// Quantized `1..=5` acceleration bar count for selection UI.
+    #[must_use]
+    pub const fn accel_bars(self) -> u8 {
+        Self::to_bars(self.accel_pct, 94, 108)
+    }
+
+    /// Quantized `1..=5` handling/drift bar count for selection UI.
+    #[must_use]
+    pub const fn handling_bars(self) -> u8 {
+        Self::to_bars(self.handling_pct, 95, 110)
+    }
+
+    #[must_use]
+    const fn to_bars(val: i32, lo: i32, hi: i32) -> u8 {
+        if val <= lo {
+            1
+        } else if val >= hi {
+            5
+        } else {
+            let span = hi - lo;
+            let scaled = ((val - lo) * 4 + span / 2) / span;
+            (1 + scaled) as u8
+        }
+    }
+}
+
+/// Immutable character + kart pairing chosen by a player before the race.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RacerLoadout {
+    character: RacerCharacter,
+    kart: KartVariant,
+}
+
+impl RacerLoadout {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(character: RacerCharacter, kart: KartVariant) -> Self {
+        Self { character, kart }
+    }
+
+    /// Default pairing for player slot `0..4`.
+    #[must_use]
+    pub const fn default_for_slot(slot: usize) -> Self {
+        Self {
+            character: RacerCharacter::default_for_slot(slot),
+            kart: KartVariant::default_for_slot(slot),
+        }
+    }
+
+    #[must_use]
+    pub const fn character(self) -> RacerCharacter {
+        self.character
+    }
+
+    #[must_use]
+    pub const fn kart(self) -> KartVariant {
+        self.kart
+    }
+
+    #[must_use]
+    pub const fn with_character(self, character: RacerCharacter) -> Self {
+        Self {
+            character,
+            kart: self.kart,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_kart(self, kart: KartVariant) -> Self {
+        Self {
+            character: self.character,
+            kart,
+        }
+    }
+
+    #[must_use]
+    pub const fn stats(self) -> RacerStats {
+        RacerStats::for_loadout(self.character, self.kart)
+    }
+}
+
 /// One racer kart composed of small cohesive value objects (`#![no_std]`, zero-heap).
 #[derive(Clone, Copy, Debug)]
 pub struct Kart {
     slot: u8,
     controller: ControllerKind,
+    loadout: RacerLoadout,
     pose: KartPose,
     drift: DriftState,
     status: KartStatus,
@@ -669,13 +1008,32 @@ pub struct Kart {
 }
 
 impl Kart {
-    /// Places a kart on the starting grid for `slot`.
+    /// Places a kart on the starting grid for `slot` with its default [`RacerLoadout`].
     #[must_use]
     pub fn on_grid(slot: u8, controller: ControllerKind, track: &TrackMap, cup_points: u8) -> Self {
+        Self::on_grid_with_loadout(
+            slot,
+            controller,
+            RacerLoadout::default_for_slot(usize::from(slot)),
+            track,
+            cup_points,
+        )
+    }
+
+    /// Places a kart on the starting grid for `slot` with an explicit [`RacerLoadout`].
+    #[must_use]
+    pub fn on_grid_with_loadout(
+        slot: u8,
+        controller: ControllerKind,
+        loadout: RacerLoadout,
+        track: &TrackMap,
+        cup_points: u8,
+    ) -> Self {
         let (x_q8, y_q8, angle_q8) = track.start_grid_pose(usize::from(slot));
         Self {
             slot,
             controller,
+            loadout,
             pose: KartPose::new(x_q8, y_q8, angle_q8),
             drift: DriftState::default(),
             status: KartStatus::clean(),
@@ -691,6 +1049,15 @@ impl Kart {
     #[must_use]
     pub const fn controller(&self) -> ControllerKind {
         self.controller
+    }
+
+    #[must_use]
+    pub const fn loadout(&self) -> RacerLoadout {
+        self.loadout
+    }
+
+    pub fn set_loadout(&mut self, loadout: RacerLoadout) {
+        self.loadout = loadout;
     }
 
     pub fn reassign_controller(&mut self, controller: ControllerKind) {
@@ -1005,8 +1372,9 @@ impl Kart {
             ev.mini_turbo = true;
         }
 
+        let stats = self.loadout.stats();
         let icy = track.id().is_icy();
-        let base_turn: i32 = if icy { 440 } else { 540 };
+        let base_turn: i32 = ((if icy { 440 } else { 540 }) * stats.handling_pct()) / 100;
         let turn_delta: i32 = if self.drift.drifting != 0 {
             let dir = i32::from(self.drift.drifting);
             let steer_mod = i32::from(input.steer());
@@ -1035,10 +1403,11 @@ impl Kart {
             || self.is_starred()
             || self.is_ghost()
             || self.drift.hop_z >= SUPER_JUMP_CLEAR_Z;
+        let class_top_speed = (class.max_speed_q8() * stats.top_speed_pct()) / 100;
         let mut max_speed = if self.is_starred() {
-            (class.max_speed_q8() * 130) / 100
+            (class_top_speed * 130) / 100
         } else {
-            pace.scale(class.max_speed_q8())
+            pace.scale(class_top_speed)
         };
         if self.is_drafting() && tile.is_road() && !self.is_shrunk() && !self.is_starred() {
             max_speed = (max_speed * 106) / 100;
@@ -1051,16 +1420,17 @@ impl Kart {
         }
         if self.status.boost_ticks > 0 {
             self.status.boost_ticks -= 1;
-            max_speed = (class.max_speed_q8() * 138) / 100;
+            max_speed = (class_top_speed * 138) / 100;
             self.pose.speed_q8 = (self.pose.speed_q8 + 58).min(max_speed);
         } else if input.throttle() {
-            let accel = if self.is_starred() {
+            let base_accel = if self.is_starred() {
                 44
             } else if tile.is_road() || ignores_offroad {
                 26
             } else {
                 14
             };
+            let accel = ((base_accel * stats.accel_pct()) / 100).max(10);
             if self.pose.speed_q8 < max_speed {
                 self.pose.speed_q8 = (self.pose.speed_q8 + accel).min(max_speed);
             } else {

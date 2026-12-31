@@ -285,7 +285,7 @@ impl<'a> BadgerKartUi<'a> {
                     ACCENT_GOLD,
                 )))
             }
-            GamePhase::Countdown { .. } | GamePhase::Racing => None,
+            GamePhase::CharacterSelect | GamePhase::Countdown { .. } | GamePhase::Racing => None,
         }
     }
 }
@@ -295,7 +295,10 @@ impl UiTreeSource for BadgerKartUi<'_> {
         let lang = self.session.language();
         let s = BadgerKartStrings::for_language(lang);
         let primary_label = match self.session.phase() {
-            GamePhase::Setup | GamePhase::Items | GamePhase::Controls => s.start,
+            GamePhase::Setup
+            | GamePhase::CharacterSelect
+            | GamePhase::Items
+            | GamePhase::Controls => s.start,
             GamePhase::Paused => s.resume,
             GamePhase::RaceOver { .. } => s.next_race,
             GamePhase::CupOver { .. } => s.reset_cup,

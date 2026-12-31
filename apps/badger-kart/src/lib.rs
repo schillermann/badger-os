@@ -20,6 +20,7 @@ pub mod engine;
 pub mod entity;
 pub mod math;
 pub mod mode7;
+pub mod select;
 pub mod sound;
 pub mod track;
 pub mod ui;
@@ -30,10 +31,12 @@ pub use engine::{
     ACTION_TRACK_NEXT, STEP_INTERVAL_MS,
 };
 pub use entity::{
-    racer_outfit, ControllerKind, Hazard, HazardKind, ItemKind, Kart, KartInput, RaceClass,
-    CUP_POINTS, MAX_HAZARDS, MAX_PLAYERS, TOTAL_LAPS,
+    racer_outfit, ControllerKind, Hazard, HazardKind, ItemKind, Kart, KartInput, KartVariant,
+    RaceClass, RacerCharacter, RacerLoadout, RacerStats, CUP_POINTS, MAX_HAZARDS, MAX_PLAYERS,
+    TOTAL_LAPS,
 };
 pub use mode7::BADGER_KART_SURFACE_ID;
+pub use select::{PlayerSelectSlot, SelectRow};
 pub use sound::{BadgerKartSynth, KartSfx, SoundToggle};
 pub use track::{
     FinishGantry, ItemBoxSpawn, SceneryProp, SpectatorStand, TileKind, TrackId, TrackMap,
@@ -289,15 +292,23 @@ mod tests {
         assert!(session.handle_input(AppInput::ArrowDown));
         assert_eq!(session.setup_focus(), 4);
 
-        // Pressing B3 on START begins the race countdown.
+        // Pressing B3 on START opens per-player Character & Kart Select.
         assert!(session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, B3_MASK))));
+        assert_eq!(session.phase(), GamePhase::CharacterSelect);
+        session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, 0)));
+        // Pressing B10 (Start) locks in P1 READY -> begins the race countdown.
+        assert!(session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, B10_MASK))));
         assert!(matches!(session.phase(), GamePhase::Countdown { .. }));
 
-        // Keyboard Enter on START also starts the race.
+        // Keyboard Enter on START also opens Character Select, then confirming READY starts race.
         let mut kb = BadgerKartSession::with_language_and_gamepads(LanguageTag::EN, 0);
         assert!(kb.handle_input(AppInput::ArrowUp)); // wraps from 0 -> 4 (START)
         assert_eq!(kb.setup_focus(), 4);
         assert!(kb.handle_input(AppInput::Enter));
+        assert_eq!(kb.phase(), GamePhase::CharacterSelect);
+        assert!(kb.handle_input(AppInput::Enter)); // Character -> Kart
+        assert!(kb.handle_input(AppInput::Enter)); // Kart -> Ready
+        assert!(kb.handle_input(AppInput::Enter)); // Ready -> Countdown
         assert!(matches!(kb.phase(), GamePhase::Countdown { .. }));
 
         let de = BadgerKartStrings::for_language(LanguageTag::DE);
@@ -537,5 +548,180 @@ mod tests {
             found_marshal,
             "flag-waving marshal must be rendered in 1P sky when driving the wrong way"
         );
+    }
+
+    #[test]
+    fn each_player_picks_character_and_vehicle_in_own_area_before_race_starts() {
+        const B2_MASK: u16 = 1 << 1;
+        const B3_MASK: u16 = 1 << 2;
+        const B10_MASK: u16 = 1 << 9;
+
+        // 2-player session (Pad 0 = P1, Pad 1 = P2, Slots 2..3 = CPU).
+        let mut session = BadgerKartSession::with_language_and_gamepads(LanguageTag::DE, 0b0011);
+        session.enter_character_select();
+        assert_eq!(session.phase(), GamePhase::CharacterSelect);
+        assert!(!session.select_slots()[0].is_ready());
+        assert!(!session.select_slots()[1].is_ready());
+        assert!(session.select_slots()[2].is_ready());
+        assert!(session.select_slots()[3].is_ready());
+        assert!(!session.all_players_ready());
+
+        // P1 cycles character right (Blitz -> Frost -> Bramble), moves to Kart, cycles right (ClassicPipe -> AeroBolt).
+        session.handle_input(AppInput::Gamepad(GamepadState::new(
+            0,
+            GamepadState::DIR_RIGHT,
+            0,
+        )));
+        session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, 0)));
+        session.handle_input(AppInput::Gamepad(GamepadState::new(
+            0,
+            GamepadState::DIR_RIGHT,
+            0,
+        )));
+        session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, 0)));
+        session.handle_input(AppInput::Gamepad(GamepadState::new(
+            0,
+            GamepadState::DIR_DOWN,
+            0,
+        )));
+        session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, 0)));
+        session.handle_input(AppInput::Gamepad(GamepadState::new(
+            0,
+            GamepadState::DIR_RIGHT,
+            0,
+        )));
+        session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, 0)));
+        assert_eq!(
+            session.select_slots()[0].loadout(),
+            RacerLoadout::new(RacerCharacter::Bramble, KartVariant::AeroBolt)
+        );
+        // P2 must remain completely unaffected by P1's inputs.
+        assert_eq!(
+            session.select_slots()[1].loadout(),
+            RacerLoadout::default_for_slot(1)
+        );
+
+        // P1 locks in READY -> race MUST NOT start while P2 is still choosing!
+        session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, B10_MASK)));
+        session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, 0)));
+        assert!(session.select_slots()[0].is_ready());
+        assert_eq!(
+            session.phase(),
+            GamePhase::CharacterSelect,
+            "race must wait until all human players are ready"
+        );
+        // While ready, P1 cannot accidentally change loadout with Left/Right.
+        assert!(!session.handle_input(AppInput::Gamepad(GamepadState::new(
+            0,
+            GamepadState::DIR_LEFT,
+            0
+        ))));
+        session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, 0)));
+        assert_eq!(
+            session.select_slots()[0].loadout(),
+            RacerLoadout::new(RacerCharacter::Bramble, KartVariant::AeroBolt)
+        );
+
+        // P1 can un-ready with B2, switch to Tank, and re-ready.
+        assert!(session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, B2_MASK))));
+        session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, 0)));
+        assert!(!session.select_slots()[0].is_ready());
+        assert_eq!(session.phase(), GamePhase::CharacterSelect);
+        session.handle_input(AppInput::Gamepad(GamepadState::new(
+            0,
+            GamepadState::DIR_UP,
+            0,
+        )));
+        session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, 0)));
+        session.handle_input(AppInput::Gamepad(GamepadState::new(
+            0,
+            GamepadState::DIR_UP,
+            0,
+        )));
+        session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, 0)));
+        session.handle_input(AppInput::Gamepad(GamepadState::new(
+            0,
+            GamepadState::DIR_RIGHT,
+            0,
+        )));
+        session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, 0)));
+        assert_eq!(
+            session.select_slots()[0].loadout(),
+            RacerLoadout::new(RacerCharacter::Tank, KartVariant::AeroBolt)
+        );
+        session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, B10_MASK)));
+        session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, 0)));
+        assert!(session.select_slots()[0].is_ready());
+        assert_eq!(session.phase(), GamePhase::CharacterSelect);
+
+        // Now P2 picks Blitz + IronBadger and confirms through B3 (Character -> Kart -> Ready -> Lock).
+        session.handle_input(AppInput::Gamepad(GamepadState::new(
+            1,
+            GamepadState::DIR_LEFT,
+            0,
+        )));
+        session.handle_input(AppInput::Gamepad(GamepadState::new(1, 0, 0)));
+        session.handle_input(AppInput::Gamepad(GamepadState::new(1, 0, B3_MASK)));
+        session.handle_input(AppInput::Gamepad(GamepadState::new(1, 0, 0)));
+        session.handle_input(AppInput::Gamepad(GamepadState::new(
+            1,
+            GamepadState::DIR_LEFT,
+            0,
+        )));
+        session.handle_input(AppInput::Gamepad(GamepadState::new(1, 0, 0)));
+        session.handle_input(AppInput::Gamepad(GamepadState::new(
+            1,
+            GamepadState::DIR_LEFT,
+            0,
+        )));
+        session.handle_input(AppInput::Gamepad(GamepadState::new(1, 0, 0)));
+        assert_eq!(
+            session.select_slots()[1].loadout(),
+            RacerLoadout::new(RacerCharacter::Blitz, KartVariant::IronBadger)
+        );
+        session.handle_input(AppInput::Gamepad(GamepadState::new(1, 0, B3_MASK))); // Kart -> Ready
+        session.handle_input(AppInput::Gamepad(GamepadState::new(1, 0, 0)));
+        assert_eq!(session.phase(), GamePhase::CharacterSelect);
+        session.handle_input(AppInput::Gamepad(GamepadState::new(1, 0, B3_MASK))); // Ready -> Countdown!
+
+        assert!(
+            matches!(session.phase(), GamePhase::Countdown { .. }),
+            "race must start once all human players are ready"
+        );
+        assert_eq!(
+            session.karts()[0].loadout(),
+            RacerLoadout::new(RacerCharacter::Tank, KartVariant::AeroBolt)
+        );
+        assert_eq!(
+            session.karts()[1].loadout(),
+            RacerLoadout::new(RacerCharacter::Blitz, KartVariant::IronBadger)
+        );
+    }
+
+    #[test]
+    fn character_select_screen_renders_for_1p_2p_and_4p_without_blocking_overlay() {
+        for mask in [0b0000u8, 0b0011, 0b1111] {
+            let mut session = BadgerKartSession::with_language_and_gamepads(LanguageTag::DE, mask);
+            session.enter_character_select();
+            let hud = session
+                .game_hud(BADGER_KART_SURFACE_ID)
+                .expect("hud must exist");
+            assert!(
+                hud.overlay().is_none(),
+                "CharacterSelect renders directly on the 320x180 surface without a modal overlay"
+            );
+            let mut header_row = [Color::rgb(0, 0, 0); SURFACE_WIDTH as usize];
+            let mut panel_row = [Color::rgb(0, 0, 0); SURFACE_WIDTH as usize];
+            session.sample_row(BADGER_KART_SURFACE_ID, 0, 6, &mut header_row);
+            session.sample_row(BADGER_KART_SURFACE_ID, 0, 48, &mut panel_row);
+            assert!(
+                header_row.iter().any(|&c| c == Color::rgb(242, 246, 252)),
+                "title text must be rendered in header for mask {mask:#b}"
+            );
+            assert!(
+                panel_row.iter().any(|&c| c != Color::rgb(18, 27, 43)),
+                "player selection panels must be rendered for mask {mask:#b}"
+            );
+        }
     }
 }

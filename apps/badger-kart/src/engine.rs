@@ -9,11 +9,12 @@ use badger_compositor::{
 
 use crate::ai::WaypointDriver;
 use crate::entity::{
-    ControllerKind, Hazard, ItemKind, Kart, KartInput, RaceClass, RacePace, CUP_POINTS,
-    MAX_HAZARDS, MAX_PLAYERS,
+    ControllerKind, Hazard, ItemKind, Kart, KartInput, RaceClass, RacePace, RacerLoadout,
+    CUP_POINTS, MAX_HAZARDS, MAX_PLAYERS,
 };
 use crate::math::LcgRng;
 use crate::mode7::{FrameSpriteCache, RaceScene, BADGER_KART_SURFACE_ID};
+use crate::select::{CharacterSelectScene, PlayerSelectSlot};
 use crate::sound::{BadgerKartSynth, KartSfx};
 use crate::track::{TrackId, TrackMap, MAX_ITEM_BOXES};
 use crate::ui::BadgerKartUi;
@@ -81,6 +82,17 @@ enum SetupNav {
     Confirm,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SelectNav {
+    Up,
+    Down,
+    Left,
+    Right,
+    Confirm,
+    Start,
+    Back,
+}
+
 const ITEM_BOX_RESPAWN_TICKS: u16 = 150;
 /// Pickup radius in world texels matching visual contact between the player kart
 /// (~3.4 texels half-width) and an item box (~2.4 texels half-width at camera depth).
@@ -105,6 +117,7 @@ const BTN_B10_MASK: u16 = 1 << 9;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GamePhase {
     Setup,
+    CharacterSelect,
     Items,
     Controls,
     Countdown { ticks_left: u16 },
@@ -261,6 +274,7 @@ pub struct BadgerKartSession {
     language: LanguageTag,
     phase: GamePhase,
     setup_focus: SetupRow,
+    select_slots: [PlayerSelectSlot; MAX_PLAYERS],
     race_class: RaceClass,
     races_completed: u8,
     track: TrackMap,
@@ -302,16 +316,23 @@ impl BadgerKartSession {
         let track = TrackMap::generate(TrackId::BadgerCircuit);
         let pads = GamepadBank::new(connected_gamepads);
         let controllers = pads.assignments();
-        let karts = [
-            Kart::on_grid(0, controllers[0], &track, 0),
-            Kart::on_grid(1, controllers[1], &track, 0),
-            Kart::on_grid(2, controllers[2], &track, 0),
-            Kart::on_grid(3, controllers[3], &track, 0),
-        ];
+        let select_slots = core::array::from_fn(|i| {
+            PlayerSelectSlot::new(i as u8, controllers[i], RacerLoadout::default_for_slot(i))
+        });
+        let karts = core::array::from_fn(|i| {
+            Kart::on_grid_with_loadout(
+                i as u8,
+                controllers[i],
+                select_slots[i].loadout(),
+                &track,
+                0,
+            )
+        });
         let mut session = Self {
             language,
             phase: GamePhase::Setup,
             setup_focus: SetupRow::Track,
+            select_slots,
             race_class: RaceClass::Cc100,
             races_completed: 0,
             track,
@@ -354,6 +375,26 @@ impl BadgerKartSession {
     #[must_use]
     pub const fn setup_focus(&self) -> u8 {
         self.setup_focus.index()
+    }
+
+    #[must_use]
+    pub const fn select_slots(&self) -> &[PlayerSelectSlot; MAX_PLAYERS] {
+        &self.select_slots
+    }
+
+    /// Opens the per-player Character & Kart selection screen so each human player can choose
+    /// their character and vehicle before the race begins.
+    pub fn enter_character_select(&mut self) {
+        for slot in &mut self.select_slots {
+            slot.reset_for_selection();
+        }
+        self.phase = GamePhase::CharacterSelect;
+        self.synth.update_engine(0, false, false);
+    }
+
+    #[must_use]
+    pub fn all_players_ready(&self) -> bool {
+        self.select_slots.iter().all(|s| s.is_ready())
     }
 
     #[must_use]
@@ -480,8 +521,16 @@ impl BadgerKartSession {
         match action_id {
             ACTION_START_PAUSE => match self.phase {
                 GamePhase::Setup | GamePhase::Items | GamePhase::Controls => {
-                    self.start_race();
+                    self.enter_character_select();
                     true
+                }
+                GamePhase::CharacterSelect => {
+                    if self.all_players_ready() {
+                        self.start_race();
+                        true
+                    } else {
+                        false
+                    }
                 }
                 GamePhase::Paused => {
                     self.phase = GamePhase::Racing;
@@ -561,7 +610,13 @@ impl BadgerKartSession {
             } else {
                 0
             };
-            *kart = Kart::on_grid(idx as u8, controllers[idx], &self.track, pts);
+            *kart = Kart::on_grid_with_loadout(
+                idx as u8,
+                controllers[idx],
+                self.select_slots[idx].loadout(),
+                &self.track,
+                pts,
+            );
         }
         self.hazards = [None; MAX_HAZARDS];
         self.item_box_cooldowns = [0; MAX_ITEM_BOXES];
@@ -1018,12 +1073,58 @@ impl BadgerKartSession {
                     true
                 }
                 SetupRow::Start => {
-                    self.start_race();
+                    self.enter_character_select();
                     true
                 }
                 SetupRow::Track | SetupRow::Class => false,
             },
         }
+    }
+
+    fn slot_for_gamepad(&self, pad_id: u8) -> Option<usize> {
+        let target = ControllerKind::Gamepad(pad_id % MAX_PLAYERS as u8);
+        self.select_slots
+            .iter()
+            .position(|slot| slot.controller() == target)
+    }
+
+    fn slot_for_keyboard(&self) -> Option<usize> {
+        self.select_slots
+            .iter()
+            .position(|slot| slot.controller() == ControllerKind::Keyboard)
+    }
+
+    fn handle_select_slot_nav(&mut self, slot_idx: usize, nav: SelectNav) -> bool {
+        let changed = match nav {
+            SelectNav::Up => self.select_slots[slot_idx].move_focus(false),
+            SelectNav::Down => self.select_slots[slot_idx].move_focus(true),
+            SelectNav::Left => self.select_slots[slot_idx].cycle_focused(false),
+            SelectNav::Right => self.select_slots[slot_idx].cycle_focused(true),
+            SelectNav::Confirm => self.select_slots[slot_idx].confirm(),
+            SelectNav::Start => self.select_slots[slot_idx].lock_ready(),
+            SelectNav::Back => {
+                if self.select_slots[slot_idx].unlock_ready() {
+                    true
+                } else {
+                    self.enter_setup();
+                    return true;
+                }
+            }
+        };
+        if !changed {
+            return false;
+        }
+        self.karts[slot_idx].set_loadout(self.select_slots[slot_idx].loadout());
+        if self.all_players_ready() {
+            self.start_race();
+        } else if matches!(nav, SelectNav::Left | SelectNav::Right) {
+            self.synth.play(KartSfx::Hop);
+        } else if matches!(nav, SelectNav::Confirm | SelectNav::Start)
+            && self.select_slots[slot_idx].is_ready()
+        {
+            self.synth.play(KartSfx::ItemPickup);
+        }
+        true
     }
 }
 
@@ -1032,12 +1133,25 @@ impl MediaSurfaceSource for BadgerKartSession {
         if surface_id != BADGER_KART_SURFACE_ID {
             return Color::rgb(12, 16, 28);
         }
+        if self.phase == GamePhase::CharacterSelect {
+            return CharacterSelectScene::new(
+                &self.select_slots,
+                self.human_player_count(),
+                self.language,
+            )
+            .sample_pixel(x, y);
+        }
         self.scene().sample_pixel(x, y)
     }
 
     fn sample_row(&self, surface_id: u32, x_start: u32, y: u32, out: &mut [Color]) {
         if surface_id != BADGER_KART_SURFACE_ID {
             out.fill(Color::rgb(12, 16, 28));
+            return;
+        }
+        if self.phase == GamePhase::CharacterSelect {
+            CharacterSelectScene::new(&self.select_slots, self.human_player_count(), self.language)
+                .sample_row(x_start, y, out);
             return;
         }
         self.scene().sample_row(x_start, y, out);
@@ -1084,6 +1198,11 @@ impl ArcadeGame for BadgerKartSession {
                 if (rising_btns & BTN_B10_MASK) != 0 {
                     return match self.phase {
                         GamePhase::Setup => self.handle_setup_nav(SetupNav::Confirm),
+                        GamePhase::CharacterSelect => {
+                            self.slot_for_gamepad(state.pad_id()).is_some_and(|slot| {
+                                self.handle_select_slot_nav(slot, SelectNav::Start)
+                            })
+                        }
                         GamePhase::Items | GamePhase::Controls => {
                             self.phase = GamePhase::Setup;
                             true
@@ -1123,6 +1242,27 @@ impl ArcadeGame for BadgerKartSession {
                         };
                         nav.is_some_and(|n| self.handle_setup_nav(n))
                     }
+                    GamePhase::CharacterSelect => {
+                        let nav = if (rising_dirs & GamepadState::DIR_UP) != 0 {
+                            Some(SelectNav::Up)
+                        } else if (rising_dirs & GamepadState::DIR_DOWN) != 0 {
+                            Some(SelectNav::Down)
+                        } else if (rising_dirs & GamepadState::DIR_LEFT) != 0 {
+                            Some(SelectNav::Left)
+                        } else if (rising_dirs & GamepadState::DIR_RIGHT) != 0 {
+                            Some(SelectNav::Right)
+                        } else if (rising_btns & BTN_B3_MASK) != 0 {
+                            Some(SelectNav::Confirm)
+                        } else if (rising_btns & BTN_B2_MASK) != 0 {
+                            Some(SelectNav::Back)
+                        } else {
+                            None
+                        };
+                        let Some(slot) = self.slot_for_gamepad(state.pad_id()) else {
+                            return false;
+                        };
+                        nav.is_some_and(|n| self.handle_select_slot_nav(slot, n))
+                    }
                     GamePhase::Items | GamePhase::Controls
                         if (rising_btns & (BTN_B2_MASK | BTN_B3_MASK | BTN_B4_MASK)) != 0 =>
                     {
@@ -1143,6 +1283,10 @@ impl ArcadeGame for BadgerKartSession {
             }
             AppInput::ArrowUp | AppInput::Char('w' | 'W') => match self.phase {
                 GamePhase::Setup => self.handle_setup_nav(SetupNav::Up),
+                GamePhase::CharacterSelect => {
+                    let slot = self.slot_for_keyboard().unwrap_or(0);
+                    self.handle_select_slot_nav(slot, SelectNav::Up)
+                }
                 GamePhase::Racing | GamePhase::Countdown { .. } => {
                     self.keys.cruise = true;
                     self.keys.brake_ticks = 0;
@@ -1152,6 +1296,10 @@ impl ArcadeGame for BadgerKartSession {
             },
             AppInput::ArrowDown | AppInput::Char('s' | 'S') => match self.phase {
                 GamePhase::Setup => self.handle_setup_nav(SetupNav::Down),
+                GamePhase::CharacterSelect => {
+                    let slot = self.slot_for_keyboard().unwrap_or(0);
+                    self.handle_select_slot_nav(slot, SelectNav::Down)
+                }
                 GamePhase::Racing => {
                     self.keys.cruise = false;
                     self.keys.brake_ticks = 8;
@@ -1161,6 +1309,10 @@ impl ArcadeGame for BadgerKartSession {
             },
             AppInput::ArrowLeft | AppInput::Char('a' | 'A') => match self.phase {
                 GamePhase::Setup => self.handle_setup_nav(SetupNav::Left),
+                GamePhase::CharacterSelect => {
+                    let slot = self.slot_for_keyboard().unwrap_or(0);
+                    self.handle_select_slot_nav(slot, SelectNav::Left)
+                }
                 GamePhase::Racing | GamePhase::Countdown { .. } => {
                     self.keys.steer = -1;
                     self.keys.steer_ticks = 6;
@@ -1170,6 +1322,10 @@ impl ArcadeGame for BadgerKartSession {
             },
             AppInput::ArrowRight | AppInput::Char('d' | 'D') => match self.phase {
                 GamePhase::Setup => self.handle_setup_nav(SetupNav::Right),
+                GamePhase::CharacterSelect => {
+                    let slot = self.slot_for_keyboard().unwrap_or(0);
+                    self.handle_select_slot_nav(slot, SelectNav::Right)
+                }
                 GamePhase::Racing | GamePhase::Countdown { .. } => {
                     self.keys.steer = 1;
                     self.keys.steer_ticks = 6;
@@ -1179,6 +1335,10 @@ impl ArcadeGame for BadgerKartSession {
             },
             AppInput::Char(' ') => match self.phase {
                 GamePhase::Setup => self.handle_setup_nav(SetupNav::Confirm),
+                GamePhase::CharacterSelect => {
+                    let slot = self.slot_for_keyboard().unwrap_or(0);
+                    self.handle_select_slot_nav(slot, SelectNav::Confirm)
+                }
                 GamePhase::Items | GamePhase::Controls => {
                     self.phase = GamePhase::Setup;
                     true
@@ -1211,6 +1371,10 @@ impl ArcadeGame for BadgerKartSession {
             }
             AppInput::Enter => match self.phase {
                 GamePhase::Setup => self.handle_setup_nav(SetupNav::Confirm),
+                GamePhase::CharacterSelect => {
+                    let slot = self.slot_for_keyboard().unwrap_or(0);
+                    self.handle_select_slot_nav(slot, SelectNav::Confirm)
+                }
                 GamePhase::Items | GamePhase::Controls => {
                     self.phase = GamePhase::Setup;
                     true
@@ -1232,14 +1396,17 @@ impl ArcadeGame for BadgerKartSession {
                     true
                 }
             },
-            AppInput::Escape | AppInput::Backspace => {
-                if matches!(self.phase, GamePhase::Items | GamePhase::Controls) {
+            AppInput::Escape | AppInput::Backspace => match self.phase {
+                GamePhase::Items | GamePhase::Controls => {
                     self.phase = GamePhase::Setup;
                     true
-                } else {
-                    false
                 }
-            }
+                GamePhase::CharacterSelect => {
+                    let slot = self.slot_for_keyboard().unwrap_or(0);
+                    self.handle_select_slot_nav(slot, SelectNav::Back)
+                }
+                _ => false,
+            },
             AppInput::Char('p' | 'P') => match self.phase {
                 GamePhase::Racing | GamePhase::Countdown { .. } => {
                     self.phase = GamePhase::Paused;
@@ -1273,6 +1440,7 @@ impl ArcadeGame for BadgerKartSession {
             let controllers = self.pads.assignments();
             for (idx, kart) in self.karts.iter_mut().enumerate() {
                 kart.reassign_controller(controllers[idx]);
+                self.select_slots[idx].sync_controller(controllers[idx]);
             }
             self.refresh_sprite_cache();
         }
