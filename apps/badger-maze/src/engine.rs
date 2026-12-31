@@ -4,11 +4,14 @@ use badger_abi::{AudioSource, LanguageTag};
 use badger_compositor::{AppInput, ArcadeGame, TickEffect};
 
 use crate::ghost::{ChaseContext, Ghost, GhostMode, LcgRng, PowerState, WaveMode};
-use crate::highscore::{HighScoreEntry, HighScoreTable, NameEntryState};
+use crate::highscore::{
+    HighScoreEntry, HighScoreTable, LiveLeaderboard, NameEntryState, PlayerName,
+};
 use crate::maze::{
     Direction, EatenPellet, MazeLayout, PelletField, SubPos, FRUIT_TILE, PLAYER_SPAWN,
 };
 use crate::sound::{AmbienceMode, BadgerMazeSynth, SoundEffect, SoundToggle};
+use crate::ui::BadgerMazeStrings;
 
 /// Game logic step period in milliseconds (`40 Hz`).
 pub const STEP_INTERVAL_MS: u64 = 25;
@@ -575,6 +578,24 @@ impl BadgerMazeSession {
     #[must_use]
     pub const fn high_scores(&self) -> &HighScoreTable {
         &self.score.hall.table
+    }
+
+    /// Live ranking combining the saved Top-5 Hall of Fame with the current player's live score
+    /// so the player can see their rank and who they have overtaken during gameplay.
+    #[must_use]
+    pub fn live_leaderboard(&self) -> LiveLeaderboard {
+        let strings = BadgerMazeStrings::for_language(self.language());
+        let committed_rank = if self.phase() == GamePhase::GameOver {
+            self.score.hall.last_rank
+        } else {
+            None
+        };
+        self.score.hall.table.live_ranking(
+            PlayerName::from_str_lossy(strings.player_you()),
+            self.score.score,
+            self.score.level,
+            committed_rank,
+        )
     }
 
     /// Replaces the Hall-of-Fame table (e.g., loaded from SD storage) and updates the best score.

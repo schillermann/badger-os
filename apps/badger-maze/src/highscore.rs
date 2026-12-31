@@ -5,6 +5,8 @@
 pub const MAX_PLAYER_NAME_LEN: usize = 6;
 /// Number of ranked entries stored in [`HighScoreTable`].
 pub const HIGH_SCORE_SLOTS: usize = 5;
+/// Maximum number of rows shown in a live in-game ranking (`HIGH_SCORE_SLOTS` saved + live player).
+pub const LIVE_SCORE_SLOTS: usize = HIGH_SCORE_SLOTS + 1;
 /// Compact serialized byte length of a persisted high-score table (`96` bytes — fits in a single
 /// `badger-store` SHA-256 Merkle leaf chunk).
 pub const HIGH_SCORE_WIRE_BYTES: usize = 16 + HIGH_SCORE_SLOTS * ENTRY_WIRE_BYTES;
@@ -215,6 +217,74 @@ impl HighScoreTable {
         Some(pos)
     }
 
+    /// Builds a live in-game ranking merging the current player's score with the saved Top-5
+    /// Hall-of-Fame entries so the player can see their exact rank and who they have overtaken.
+    ///
+    /// When `committed_rank` is `Some(rank)`, the player's finished run is already present in
+    /// `self` at index `rank`, so no duplicate live row is inserted.
+    #[must_use]
+    pub fn live_ranking(
+        &self,
+        current_label: PlayerName,
+        score: u32,
+        level: u16,
+        committed_rank: Option<usize>,
+    ) -> LiveLeaderboard {
+        let mut rows = [None; LIVE_SCORE_SLOTS];
+
+        if let Some(rank) = committed_rank {
+            for (idx, slot) in self.entries.iter().enumerate() {
+                let Some(entry) = slot else {
+                    break;
+                };
+                rows[idx] = Some(LiveScoreRow::new(
+                    (idx + 1) as u8,
+                    entry.name,
+                    entry.score,
+                    entry.level,
+                    idx == rank,
+                ));
+            }
+            return LiveLeaderboard { rows };
+        }
+
+        let mut out_idx = 0usize;
+        let mut inserted_player = false;
+        for entry in self.entries.iter().flatten() {
+            if !inserted_player && score > entry.score {
+                rows[out_idx] = Some(LiveScoreRow::new(
+                    (out_idx + 1) as u8,
+                    current_label,
+                    score,
+                    level,
+                    true,
+                ));
+                out_idx += 1;
+                inserted_player = true;
+            }
+            if out_idx < LIVE_SCORE_SLOTS {
+                rows[out_idx] = Some(LiveScoreRow::new(
+                    (out_idx + 1) as u8,
+                    entry.name,
+                    entry.score,
+                    entry.level,
+                    false,
+                ));
+                out_idx += 1;
+            }
+        }
+        if !inserted_player && out_idx < LIVE_SCORE_SLOTS {
+            rows[out_idx] = Some(LiveScoreRow::new(
+                (out_idx + 1) as u8,
+                current_label,
+                score,
+                level,
+                true,
+            ));
+        }
+        LiveLeaderboard { rows }
+    }
+
     /// Serializes this table into a compact `96`-byte `badger-store` object payload.
     #[must_use]
     pub fn encode(&self) -> [u8; HIGH_SCORE_WIRE_BYTES] {
@@ -279,6 +349,90 @@ impl HighScoreTable {
 impl Default for HighScoreTable {
     fn default() -> Self {
         Self::empty()
+    }
+}
+
+/// One immutable row inside [`LiveLeaderboard`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveScoreRow {
+    rank: u8,
+    name: PlayerName,
+    score: u32,
+    level: u16,
+    is_current_player: bool,
+}
+
+impl LiveScoreRow {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(
+        rank: u8,
+        name: PlayerName,
+        score: u32,
+        level: u16,
+        is_current_player: bool,
+    ) -> Self {
+        Self {
+            rank,
+            name,
+            score,
+            level,
+            is_current_player,
+        }
+    }
+
+    /// One-based live rank (`1..=LIVE_SCORE_SLOTS`).
+    #[must_use]
+    pub const fn rank(self) -> u8 {
+        self.rank
+    }
+
+    /// Player name (or localized `"YOU"` / `"DU"` for the live player).
+    #[must_use]
+    pub const fn name(self) -> PlayerName {
+        self.name
+    }
+
+    /// Score for this entry.
+    #[must_use]
+    pub const fn score(self) -> u32 {
+        self.score
+    }
+
+    /// Level reached for this entry.
+    #[must_use]
+    pub const fn level(self) -> u16 {
+        self.level
+    }
+
+    /// Returns `true` when this row represents the current player's live or just-committed run.
+    #[must_use]
+    pub const fn is_current_player(self) -> bool {
+        self.is_current_player
+    }
+}
+
+/// Immutable live high-score ranking combining saved Hall-of-Fame entries with the active player.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveLeaderboard {
+    rows: [Option<LiveScoreRow>; LIVE_SCORE_SLOTS],
+}
+
+impl LiveLeaderboard {
+    /// Ranked rows in descending score order.
+    #[must_use]
+    pub const fn rows(&self) -> &[Option<LiveScoreRow>; LIVE_SCORE_SLOTS] {
+        &self.rows
+    }
+
+    /// One-based live rank of the current player, if present.
+    #[must_use]
+    pub fn player_rank(&self) -> Option<u8> {
+        self.rows
+            .iter()
+            .flatten()
+            .find(|row| row.is_current_player)
+            .map(|row| row.rank())
     }
 }
 

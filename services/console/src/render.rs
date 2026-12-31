@@ -421,11 +421,27 @@ impl ConsoleCompositor {
         // Compact top-edge Menu shortcut hint (`[SELECT] MENU`) placed in the top-right black margin.
         let scale = layout.text_scale();
         let menu_hint = ButtonHint::menu(scale);
-        let (hint_w, _) = menu_hint.size();
+        let (hint_w, hint_h) = menu_hint.size();
         let pad = 8 * scale;
         if screen.width() >= hint_w + pad * 2 {
             let hint_x = screen.right().saturating_sub(hint_w + pad);
             menu_hint.paint(&mut fb_ref, hint_x, pad);
+        }
+
+        // Optional live right-side ranking panel (e.g. Badger Maze live High Scores) placed in the
+        // right pillarbox margin beneath `[SELECT] MENU`.
+        if let (Some(hud), Some(hl)) = (hud, hud_layout) {
+            let side_x = viewport.right().saturating_add(pad);
+            let side_y = pad.saturating_add(hint_h).saturating_add(pad);
+            let side_w = screen.right().saturating_sub(side_x).saturating_sub(pad);
+            let side_h = screen.bottom().saturating_sub(side_y).saturating_sub(pad);
+            if side_w > 0 && side_h > 0 {
+                GameHudPainter::new(hl).paint_sidebar(
+                    &mut fb_ref,
+                    Rect::new(side_x, side_y, side_w, side_h),
+                    &hud,
+                );
+            }
         }
     }
 
@@ -436,60 +452,39 @@ impl ConsoleCompositor {
         layout: ConsoleLayout,
         fb: &mut F,
     ) {
-        let screen = layout.screen();
         let scale = layout.text_scale();
         let font = ScaledFont::new(SystemFont::new(), scale);
         let actions = session.menu_actions();
+        let menu = MenuModalLayout::for_session(session, layout);
+        let modal = menu.bounds;
         let mut fb_ref = fb;
 
-        let pad_x = 16 * scale;
-        let pad_y = 12 * scale;
-        let header_h = font.line_height() + 10 * scale;
-        let footer_h = font.line_height() + 10 * scale;
-        let btn_h = font.line_height() + 14 * scale;
-        let btn_gap = 8 * scale;
-        let btn_count = actions.len() as u32;
-        let buttons_h = btn_count * btn_h + btn_count.saturating_sub(1) * btn_gap + 16 * scale;
+        // Sharp-cornered elevated OLED modal card with bright blue accent border.
+        ModalFrame(modal).draw(&mut fb_ref);
 
-        let modal_w = (screen.width() * 48 / 100)
-            .max(240 * scale)
-            .min(screen.width().saturating_sub(16 * scale));
-        let modal_h = (pad_y * 2 + header_h + buttons_h + footer_h)
-            .min(screen.height().saturating_sub(16 * scale));
-        let modal_x = screen.x() + screen.width().saturating_sub(modal_w) / 2;
-        let modal_y = screen.y() + screen.height().saturating_sub(modal_h) / 2;
-        let modal = Rect::new(modal_x, modal_y, modal_w, modal_h);
+        // Centered top modal title bar (English).
+        let title_w = font.measure_width(menu.title);
+        let title_x = modal.x() + modal.width().saturating_sub(title_w) / 2;
+        let title_y = modal.y() + menu.pad_y;
+        font.paint_text(&mut fb_ref, title_x, title_y, menu.title, TEXT_PRIMARY);
 
-        // Elevated OLED modal card with bright blue accent border.
-        RoundedBox::new(modal, 10 * scale, CARD_BG).draw(&mut fb_ref);
-        RoundedOutline::new(modal, 10 * scale, ACCENT_BLUE_GLOW).draw(&mut fb_ref);
-        RoundedOutline::new(modal.inset(1), 9 * scale, CARD_BORDER).draw(&mut fb_ref);
-
-        // Top modal title bar (English).
-        let title = match session.mode() {
-            ConsoleMode::Launcher => "BADGER ARCADE MENU",
-            ConsoleMode::Playing(_) => "GAME MENU",
-        };
-        let title_y = modal.y() + pad_y;
-        font.paint_text(&mut fb_ref, modal.x() + pad_x, title_y, title, TEXT_PRIMARY);
-
-        let header_div_y = modal.y() + pad_y + header_h;
+        let header_div_y = modal.y() + menu.pad_y + menu.header_h;
         fb_ref.fill_rect(
             Rect::new(
-                modal.x() + pad_x,
+                modal.x() + menu.pad_x,
                 header_div_y,
-                modal.width().saturating_sub(pad_x * 2),
+                modal.width().saturating_sub(menu.pad_x * 2),
                 1,
             ),
             HEADER_DIVIDER,
         );
 
         // Stacked action buttons (`CONTROLS`, `CANCEL`, `EXIT GAME`).
-        let btn_w = modal.width().saturating_sub(pad_x * 2);
+        let btn_w = modal.width().saturating_sub(menu.pad_x * 2);
         let mut btn_y = header_div_y + 9 * scale;
         for (idx, &action) in actions.iter().enumerate() {
             let is_selected = idx == selected;
-            let btn_rect = Rect::new(modal.x() + pad_x, btn_y, btn_w, btn_h);
+            let btn_rect = Rect::new(modal.x() + menu.pad_x, btn_y, btn_w, menu.btn_h);
 
             let (fill, border, text_color) = if is_selected {
                 if matches!(action, MenuAction::ExitGame | MenuAction::PowerOff) {
@@ -501,11 +496,10 @@ impl ConsoleCompositor {
                 (PILL_BG, CARD_BORDER, TEXT_SECONDARY)
             };
 
-            RoundedBox::new(btn_rect, 6 * scale, fill).draw(&mut fb_ref);
-            RoundedOutline::new(btn_rect, 6 * scale, border).draw(&mut fb_ref);
+            fb_ref.fill_rect(btn_rect, fill);
+            RoundedOutline::new(btn_rect, 0, border).draw(&mut fb_ref);
             if is_selected {
-                RoundedOutline::new(btn_rect.inset(1), 5 * scale, TILE_BORDER_ACTIVE)
-                    .draw(&mut fb_ref);
+                RoundedOutline::new(btn_rect.inset(1), 0, TILE_BORDER_ACTIVE).draw(&mut fb_ref);
             }
 
             if action == MenuAction::Sound {
@@ -546,26 +540,24 @@ impl ConsoleCompositor {
                 font.paint_text(&mut fb_ref, text_x, text_y, label, text_color);
             }
 
-            btn_y = btn_y.saturating_add(btn_h + btn_gap);
+            btn_y = btn_y.saturating_add(menu.btn_h + menu.btn_gap);
         }
 
         // Bottom control hint bar (English).
-        let footer_div_y = modal.bottom().saturating_sub(footer_h + pad_y / 2);
+        let footer_div_y = modal
+            .bottom()
+            .saturating_sub(menu.footer_h + menu.pad_y / 2);
         fb_ref.fill_rect(
             Rect::new(
-                modal.x() + pad_x,
+                modal.x() + menu.pad_x,
                 footer_div_y,
-                modal.width().saturating_sub(pad_x * 2),
+                modal.width().saturating_sub(menu.pad_x * 2),
                 1,
             ),
             HEADER_DIVIDER,
         );
         let focused = actions[selected.min(actions.len().saturating_sub(1))];
-        let footer_text = if focused == MenuAction::Sound {
-            "LEFT/RIGHT: VOL  B3: OK"
-        } else {
-            "UP/DOWN: MOVE  B3: OK"
-        };
+        let footer_text = MenuModalLayout::footer_for(focused);
         let footer_w = font.measure_width(footer_text);
         let footer_x = modal.x() + modal.width().saturating_sub(footer_w) / 2;
         let footer_y = footer_div_y
@@ -596,10 +588,8 @@ impl ConsoleCompositor {
         let modal_y = screen.y() + screen.height().saturating_sub(modal_h) / 2;
         let modal = Rect::new(modal_x, modal_y, modal_w, modal_h);
 
-        // Elevated OLED modal card with bright blue accent border.
-        RoundedBox::new(modal, 10 * scale, CARD_BG).draw(&mut fb_ref);
-        RoundedOutline::new(modal, 10 * scale, ACCENT_BLUE_GLOW).draw(&mut fb_ref);
-        RoundedOutline::new(modal.inset(1), 9 * scale, CARD_BORDER).draw(&mut fb_ref);
+        // Sharp-cornered elevated OLED modal card with bright blue accent border.
+        ModalFrame(modal).draw(&mut fb_ref);
 
         let pad_x = 14 * scale;
         let pad_y = 10 * scale;
@@ -711,10 +701,8 @@ impl ConsoleCompositor {
         let modal_y = screen.y() + screen.height().saturating_sub(modal_h) / 2;
         let modal = Rect::new(modal_x, modal_y, modal_w, modal_h);
 
-        // Elevated OLED modal card with bright blue accent border.
-        RoundedBox::new(modal, 10 * scale, CARD_BG).draw(&mut fb_ref);
-        RoundedOutline::new(modal, 10 * scale, ACCENT_BLUE_GLOW).draw(&mut fb_ref);
-        RoundedOutline::new(modal.inset(1), 9 * scale, CARD_BORDER).draw(&mut fb_ref);
+        // Sharp-cornered elevated OLED modal card with bright blue accent border.
+        ModalFrame(modal).draw(&mut fb_ref);
 
         // Top modal title bar (English).
         let title = "ABOUT";
@@ -1134,6 +1122,97 @@ impl SoundButtonLabel {
     }
 }
 
+/// Sharp-cornered elevated OLED modal card with bright blue accent border.
+#[derive(Clone, Copy)]
+struct ModalFrame(Rect);
+
+impl Drawable for ModalFrame {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        fb.fill_rect(self.0, CARD_BG);
+        RoundedOutline::new(self.0, 0, ACCENT_BLUE_GLOW).draw(fb);
+        RoundedOutline::new(self.0.inset(1), 0, CARD_BORDER).draw(fb);
+    }
+}
+
+/// Immutable text-fitted layout geometry for the centered Badger Arcade menu modal.
+#[derive(Clone, Copy)]
+struct MenuModalLayout {
+    title: &'static str,
+    bounds: Rect,
+    pad_x: u32,
+    pad_y: u32,
+    header_h: u32,
+    footer_h: u32,
+    btn_h: u32,
+    btn_gap: u32,
+}
+
+impl MenuModalLayout {
+    const FOOTER_DEFAULT: &'static str = "UP/DOWN: MOVE  B3: OK";
+    const FOOTER_SOUND: &'static str = "LEFT/RIGHT: VOL  B3: OK";
+    const SOUND_LABEL_WIDEST: &'static str = "< SOUND: 100% >";
+
+    const fn footer_for(action: MenuAction) -> &'static str {
+        if matches!(action, MenuAction::Sound) {
+            Self::FOOTER_SOUND
+        } else {
+            Self::FOOTER_DEFAULT
+        }
+    }
+
+    fn for_session(session: &ConsoleSession, layout: ConsoleLayout) -> Self {
+        let screen = layout.screen();
+        let scale = layout.text_scale();
+        let font = ScaledFont::new(SystemFont::new(), scale);
+        let actions = session.menu_actions();
+
+        let pad_x = 16 * scale;
+        let pad_y = 12 * scale;
+        let header_h = font.line_height() + 10 * scale;
+        let footer_h = font.line_height() + 10 * scale;
+        let btn_h = font.line_height() + 14 * scale;
+        let btn_gap = 8 * scale;
+        let btn_pad_x = 16 * scale;
+        let btn_count = actions.len() as u32;
+        let buttons_h = btn_count * btn_h + btn_count.saturating_sub(1) * btn_gap + 16 * scale;
+
+        let title = match session.mode() {
+            ConsoleMode::Launcher => "BADGER ARCADE MENU",
+            ConsoleMode::Playing(_) => "GAME MENU",
+        };
+        let mut content_w = font.measure_width(title);
+        for &action in actions {
+            let label_w = if action == MenuAction::Sound {
+                font.measure_width(Self::SOUND_LABEL_WIDEST)
+            } else {
+                font.measure_width(action.label())
+            };
+            content_w = content_w.max(label_w + btn_pad_x * 2);
+        }
+        let footer_w = font
+            .measure_width(Self::FOOTER_DEFAULT)
+            .max(font.measure_width(Self::FOOTER_SOUND));
+        content_w = content_w.max(footer_w);
+
+        let modal_w = (content_w + pad_x * 2).min(screen.width().saturating_sub(16 * scale));
+        let modal_h = (pad_y * 2 + header_h + buttons_h + footer_h)
+            .min(screen.height().saturating_sub(16 * scale));
+        let modal_x = screen.x() + screen.width().saturating_sub(modal_w) / 2;
+        let modal_y = screen.y() + screen.height().saturating_sub(modal_h) / 2;
+
+        Self {
+            title,
+            bounds: Rect::new(modal_x, modal_y, modal_w, modal_h),
+            pad_x,
+            pad_y,
+            header_h,
+            footer_h,
+            btn_h,
+            btn_gap,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate alloc;
@@ -1142,6 +1221,7 @@ mod tests {
     use badger_compositor::{Framebuffer, SliceFramebuffer};
 
     use super::*;
+    use crate::session::ConsoleInput;
 
     #[test]
     fn button_hint_frames_only_button_and_keeps_description_borderless() {
@@ -1188,5 +1268,64 @@ mod tests {
             }
         }
         assert!(saw_label_ink, "description text must be painted");
+    }
+
+    #[test]
+    fn game_menu_modal_is_text_fitted_square_and_centers_title() {
+        let mut session = ConsoleSession::new();
+        session.launch_selected();
+        assert!(session.handle_input(ConsoleInput::ToggleMenu));
+
+        let width = 1280;
+        let height = 720;
+        let layout = ConsoleLayout::for_screen(width, height);
+        let menu = MenuModalLayout::for_session(&session, layout);
+        let modal = menu.bounds;
+
+        // Must be noticeably narrower than the old 48% screen width and sized to the text.
+        assert!(
+            modal.width() < width * 48 / 100,
+            "modal width {} must be narrower than 48% of screen ({})",
+            modal.width(),
+            width * 48 / 100
+        );
+
+        let mut pixels = vec![BG_BLACK.raw(); (width * height) as usize];
+        let mut fb = SliceFramebuffer::new(&mut pixels, width, height).expect("valid fb");
+        ConsoleCompositor::new().render(&session, &mut fb);
+
+        // Sharp-cornered outer border: all four exact corner pixels must be ACCENT_BLUE_GLOW.
+        assert_eq!(fb.get_pixel(modal.x(), modal.y()), ACCENT_BLUE_GLOW);
+        assert_eq!(fb.get_pixel(modal.right() - 1, modal.y()), ACCENT_BLUE_GLOW);
+        assert_eq!(
+            fb.get_pixel(modal.x(), modal.bottom() - 1),
+            ACCENT_BLUE_GLOW
+        );
+        assert_eq!(
+            fb.get_pixel(modal.right() - 1, modal.bottom() - 1),
+            ACCENT_BLUE_GLOW
+        );
+
+        // Title "GAME MENU" must be horizontally centered inside the modal.
+        let scale = layout.text_scale();
+        let font = ScaledFont::new(SystemFont::new(), scale);
+        let title_y = modal.y() + menu.pad_y;
+        let mut min_ink_x = u32::MAX;
+        let mut max_ink_x = 0u32;
+        for y in title_y..(title_y + font.line_height()) {
+            for x in modal.x()..modal.right() {
+                if fb.get_pixel(x, y) == TEXT_PRIMARY {
+                    min_ink_x = min_ink_x.min(x);
+                    max_ink_x = max_ink_x.max(x);
+                }
+            }
+        }
+        assert!(min_ink_x <= max_ink_x, "title ink must be rendered");
+        let left_gap = min_ink_x - modal.x();
+        let right_gap = (modal.right() - 1) - max_ink_x;
+        assert!(
+            left_gap.abs_diff(right_gap) <= scale * 2,
+            "GAME MENU title must be centered (left_gap={left_gap}, right_gap={right_gap})"
+        );
     }
 }

@@ -18,6 +18,8 @@ pub const MAX_HUD_METRICS: usize = 4;
 pub const MAX_HUD_NAME_SLOTS: usize = 6;
 /// Maximum number of leaderboard rows in [`HudLeaderboard`].
 pub const MAX_HUD_LEADERBOARD_ROWS: usize = 5;
+/// Maximum number of live ranking rows in [`HudSidebarBoard`] (e.g. Top-5 saved + live player).
+pub const MAX_HUD_SIDEBAR_ROWS: usize = 6;
 
 /// Default dark arcade HUD strip background.
 pub const HUD_BG: Color = Color::rgb(6, 8, 18);
@@ -332,6 +334,79 @@ impl HudLeaderboardRow {
             highlighted,
         }
     }
+
+    /// One-based rank position (`1..=6`).
+    #[must_use]
+    pub const fn rank(&self) -> u8 {
+        self.rank
+    }
+
+    /// Borrowed player name label.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        self.name.as_str()
+    }
+
+    /// Score displayed for this row.
+    #[must_use]
+    pub const fn score(&self) -> u32 {
+        self.score
+    }
+
+    /// Level reached for this row.
+    #[must_use]
+    pub const fn level(&self) -> u16 {
+        self.level
+    }
+
+    /// Whether this row highlights the active/committed player.
+    #[must_use]
+    pub const fn is_highlighted(&self) -> bool {
+        self.highlighted
+    }
+}
+
+/// Cohesive value object describing a live right-side high-score ranking panel rendered alongside
+/// the playfield so players can track who they have overtaken during gameplay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HudSidebarBoard {
+    title: HudText,
+    rows: [Option<HudLeaderboardRow>; MAX_HUD_SIDEBAR_ROWS],
+    accent: Color,
+}
+
+impl HudSidebarBoard {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(
+        title: HudText,
+        rows: [Option<HudLeaderboardRow>; MAX_HUD_SIDEBAR_ROWS],
+        accent: Color,
+    ) -> Self {
+        Self {
+            title,
+            rows,
+            accent,
+        }
+    }
+
+    /// Borrowed panel heading (e.g. `"HIGH SCORES"`).
+    #[must_use]
+    pub fn title(&self) -> &str {
+        self.title.as_str()
+    }
+
+    /// Ranked rows in descending score order.
+    #[must_use]
+    pub const fn rows(&self) -> &[Option<HudLeaderboardRow>; MAX_HUD_SIDEBAR_ROWS] {
+        &self.rows
+    }
+
+    /// Accent color used for the panel heading and highlighted player row.
+    #[must_use]
+    pub const fn accent(&self) -> Color {
+        self.accent
+    }
 }
 
 /// Cohesive value object describing an interactive 6-character high-score name picker.
@@ -432,6 +507,7 @@ pub struct GameHud {
     metrics: [Option<HudMetric>; MAX_HUD_METRICS],
     lives: Option<HudLives>,
     overlay: Option<HudOverlay>,
+    sidebar: Option<HudSidebarBoard>,
 }
 
 impl GameHud {
@@ -442,6 +518,7 @@ impl GameHud {
             metrics: [None; MAX_HUD_METRICS],
             lives: None,
             overlay: None,
+            sidebar: None,
         }
     }
 
@@ -473,6 +550,13 @@ impl GameHud {
         self
     }
 
+    /// Returns a copy attaching an optional live right-side ranking panel.
+    #[must_use]
+    pub const fn with_sidebar(mut self, sidebar: HudSidebarBoard) -> Self {
+        self.sidebar = Some(sidebar);
+        self
+    }
+
     /// Borrowed metric column at `index`.
     #[must_use]
     pub fn metric(&self, index: usize) -> Option<&HudMetric> {
@@ -489,6 +573,12 @@ impl GameHud {
     #[must_use]
     pub const fn overlay(&self) -> Option<&HudOverlay> {
         self.overlay.as_ref()
+    }
+
+    /// Borrowed optional live right-side ranking panel.
+    #[must_use]
+    pub const fn sidebar(&self) -> Option<&HudSidebarBoard> {
+        self.sidebar.as_ref()
     }
 }
 
@@ -687,6 +777,93 @@ impl GameHudPainter {
         self.paint_bar(fb, hud);
         if let Some(overlay) = hud.overlay() {
             self.paint_overlay(fb, overlay);
+        }
+    }
+
+    /// Paints the optional live right-side ranking panel (`hud.sidebar()`) inside `bounds`.
+    ///
+    /// Gracefully no-ops when `hud` has no sidebar board or `bounds` is too narrow/short to fit
+    /// legible native typography.
+    pub fn paint_sidebar<F: Framebuffer>(&self, fb: &mut F, bounds: Rect, hud: &GameHud) {
+        let Some(board) = hud.sidebar() else {
+            return;
+        };
+        let row_count = board.rows.iter().flatten().count() as u32;
+        if row_count == 0 || bounds.width() < 110 || bounds.height() < 48 {
+            return;
+        }
+
+        let s = self.layout.text_scale().min(bounds.width() / 116).max(1);
+        let row_h = 16 * s;
+        let header_h = 22 * s;
+        let footer_pad = 6 * s;
+        let card_w = bounds.width().min(152 * s);
+        let card_h = header_h
+            .saturating_add(row_count.saturating_mul(row_h))
+            .saturating_add(footer_pad)
+            .min(bounds.height());
+        let card = OverlayCard::centered(bounds, card_w, card_h, s, HUD_BORDER);
+        card.paint_frame(fb);
+
+        let font = SystemFont::scaled(s);
+        card.paint_centered(fb, &font, 6 * s, board.title.as_str(), board.accent);
+
+        let div_margin = 8 * s;
+        fb.fill_rect(
+            Rect::new(
+                card.rect.x().saturating_add(div_margin),
+                card.rect.y().saturating_add(18 * s),
+                card.rect.width().saturating_sub(div_margin * 2),
+                s,
+            ),
+            OVERLAY_DIVIDER,
+        );
+
+        let pad_x = 8 * s;
+        let text_h = 7 * s;
+        let mut y = card.rect.y().saturating_add(header_h);
+        for (idx, entry) in board.rows.iter().flatten().enumerate() {
+            if y.saturating_add(row_h) > card.rect.bottom() {
+                break;
+            }
+            if entry.highlighted {
+                let hi_rect = Rect::new(
+                    card.rect.x().saturating_add(4 * s),
+                    y,
+                    card.rect.width().saturating_sub(8 * s),
+                    row_h.saturating_sub(2 * s),
+                );
+                RoundedBox::new(hi_rect, 2 * s, SLOT_BG_ACTIVE).draw(fb);
+                fb.fill_rect(
+                    Rect::new(hi_rect.x(), hi_rect.y(), 2 * s, hi_rect.height()),
+                    board.accent,
+                );
+            }
+
+            let color = if entry.highlighted {
+                board.accent
+            } else if idx == 0 {
+                HUD_VALUE
+            } else {
+                HUD_LABEL
+            };
+
+            let label = HudText::from_args(format_args!("{}. {}", entry.rank, entry.name.as_str()));
+            let digits = HudText::from_u32_6(entry.score);
+            let score_w = font.measure_width(digits.as_str());
+            let text_y = y.saturating_add(row_h.saturating_sub(2 * s).saturating_sub(text_h) / 2);
+
+            font.paint_text(
+                fb,
+                card.rect.x().saturating_add(pad_x),
+                text_y,
+                label.as_str(),
+                color,
+            );
+            let score_x = card.rect.right().saturating_sub(pad_x + score_w);
+            paint_dimmed_leading_zeros(fb, &font, score_x, text_y, digits.as_str(), color);
+
+            y = y.saturating_add(row_h);
         }
     }
 
@@ -1211,5 +1388,64 @@ mod tests {
         assert_ne!(fb.checksum(), fb_banner.checksum());
         assert_ne!(fb_banner.checksum(), fb_entry.checksum());
         assert_ne!(fb_entry.checksum(), fb_hall.checksum());
+    }
+
+    #[test]
+    fn game_hud_painter_renders_sidebar_ranking_and_updates_when_player_climbs() {
+        let layout = GameHudLayout::compute(Rect::new(0, 0, 640, 360), 304, 336);
+        let painter = GameHudPainter::new(layout);
+        let side_bounds = Rect::new(480, 32, 152, 320);
+
+        let mut rows_before = [None; MAX_HUD_SIDEBAR_ROWS];
+        rows_before[0] = Some(HudLeaderboardRow::new(
+            1,
+            HudText::from_str_lossy("MAX"),
+            500,
+            2,
+            false,
+        ));
+        rows_before[1] = Some(HudLeaderboardRow::new(
+            2,
+            HudText::from_str_lossy("YOU"),
+            120,
+            1,
+            true,
+        ));
+        let hud_before = GameHud::empty().with_sidebar(HudSidebarBoard::new(
+            HudText::from_str_lossy("HIGH SCORES"),
+            rows_before,
+            Color::rgb(255, 218, 10),
+        ));
+
+        let mut rows_after = [None; MAX_HUD_SIDEBAR_ROWS];
+        rows_after[0] = Some(HudLeaderboardRow::new(
+            1,
+            HudText::from_str_lossy("YOU"),
+            620,
+            2,
+            true,
+        ));
+        rows_after[1] = Some(HudLeaderboardRow::new(
+            2,
+            HudText::from_str_lossy("MAX"),
+            500,
+            2,
+            false,
+        ));
+        let hud_after = GameHud::empty().with_sidebar(HudSidebarBoard::new(
+            HudText::from_str_lossy("HIGH SCORES"),
+            rows_after,
+            Color::rgb(255, 218, 10),
+        ));
+
+        let mut fb_before = FakeFramebuffer::<{ 640 * 360 }>::new(640, 360).unwrap();
+        painter.paint_sidebar(&mut fb_before, side_bounds, &hud_before);
+
+        let mut fb_after = FakeFramebuffer::<{ 640 * 360 }>::new(640, 360).unwrap();
+        painter.paint_sidebar(&mut fb_after, side_bounds, &hud_after);
+
+        // Pixels outside `side_bounds` stay untouched, while the sidebar changes on overtake.
+        assert_eq!(fb_before.get_pixel(10, 10), Color::TRANSPARENT);
+        assert_ne!(fb_before.checksum(), fb_after.checksum());
     }
 }

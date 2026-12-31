@@ -7,8 +7,8 @@
 
 use badger_compositor::{
     Color, GameHud, HudLeaderboard, HudLeaderboardRow, HudLives, HudMetric, HudNameEntry,
-    HudOverlay, HudText, LifeIcon, MediaSurfaceSource, HUD_LABEL, HUD_VALUE,
-    MAX_HUD_LEADERBOARD_ROWS,
+    HudOverlay, HudSidebarBoard, HudText, LifeIcon, MediaSurfaceSource, HUD_LABEL, HUD_VALUE,
+    MAX_HUD_LEADERBOARD_ROWS, MAX_HUD_SIDEBAR_ROWS,
 };
 
 use crate::engine::{BadgerMazeSession, GamePhase, MAX_LIVES};
@@ -87,12 +87,38 @@ fn build_game_hud(session: &BadgerMazeSession) -> GameHud {
         .with_metric(score_metric)
         .with_metric(high_metric)
         .with_metric(level_metric)
-        .with_lives(lives);
+        .with_lives(lives)
+        .with_sidebar(build_sidebar_board(session, strings));
 
     match build_phase_overlay(session, strings) {
         Some(overlay) => hud.with_overlay(overlay),
         None => hud,
     }
+}
+
+fn build_sidebar_board(session: &BadgerMazeSession, strings: BadgerMazeStrings) -> HudSidebarBoard {
+    let ranking = session.live_leaderboard();
+    let mut rows = [None; MAX_HUD_SIDEBAR_ROWS];
+    for (idx, row) in ranking
+        .rows()
+        .iter()
+        .flatten()
+        .take(MAX_HUD_SIDEBAR_ROWS)
+        .enumerate()
+    {
+        rows[idx] = Some(HudLeaderboardRow::new(
+            row.rank(),
+            HudText::from_str_lossy(row.name().as_str()),
+            row.score(),
+            row.level(),
+            row.is_current_player(),
+        ));
+    }
+    HudSidebarBoard::new(
+        HudText::from_str_lossy(strings.hall_title()),
+        rows,
+        ACCENT_GOLD,
+    )
 }
 
 fn build_phase_overlay(

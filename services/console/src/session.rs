@@ -1092,6 +1092,24 @@ impl ConsoleSession {
         }
     }
 
+    fn step_slideshow(&mut self, delta: isize) -> bool {
+        if SLIDESHOW_FRAME_COUNT <= 1 {
+            return false;
+        }
+        self.slideshow_frame = if delta < 0 {
+            if self.slideshow_frame == 0 {
+                SLIDESHOW_FRAME_COUNT - 1
+            } else {
+                self.slideshow_frame - 1
+            }
+        } else {
+            (self.slideshow_frame + 1) % SLIDESHOW_FRAME_COUNT
+        };
+        self.slideshow_last_ms = None;
+        self.dirty = self.dirty.merge(RenderDirty::SelectedTile);
+        true
+    }
+
     fn handle_launcher_gamepad(&mut self, pad: GamepadState) -> bool {
         if usize::from(pad.pad_id()) >= MAX_GAMEPADS {
             return false;
@@ -1107,6 +1125,8 @@ impl ConsoleSession {
         let up_edge = pad.up() && !prev.up();
         let down_edge = pad.down() && !prev.down();
         let start_edge = pad.button(START_GAMEPAD_BUTTON) && !prev.button(START_GAMEPAD_BUTTON);
+        let rstick_left_edge = pad.right_stick_left() && !prev.right_stick_left();
+        let rstick_right_edge = pad.right_stick_right() && !prev.right_stick_right();
 
         if left_edge {
             self.handle_launcher_input(ConsoleInput::Left)
@@ -1119,6 +1139,10 @@ impl ConsoleSession {
         } else if start_edge {
             self.launch_selected();
             true
+        } else if rstick_left_edge {
+            self.step_slideshow(-1)
+        } else if rstick_right_edge {
+            self.step_slideshow(1)
         } else {
             false
         }
@@ -1142,8 +1166,13 @@ impl ConsoleSession {
                 if pad.button(MENU_GAMEPAD_BUTTON) && !prev.button(MENU_GAMEPAD_BUTTON) {
                     return self.open_menu();
                 }
-                self.exit_hold.observe(pad);
-                self.deliver_to_active_game(AppInput::Gamepad(pad))
+                // Right analog stick is strictly a launcher screenshot-switcher and does nothing in-game.
+                if pad.dirs() == prev.dirs() && pad.buttons() == prev.buttons() {
+                    return false;
+                }
+                let sanitized = pad.without_right_stick();
+                self.exit_hold.observe(sanitized);
+                self.deliver_to_active_game(AppInput::Gamepad(sanitized))
             }
             ConsoleInput::Left => self.deliver_to_active_game(AppInput::ArrowLeft),
             ConsoleInput::Right => self.deliver_to_active_game(AppInput::ArrowRight),

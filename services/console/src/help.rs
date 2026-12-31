@@ -110,7 +110,11 @@ fn sample_labels(ctx: ControllerHelpContext, x: u32, y: u32) -> Option<Color> {
 
     // Right face & shoulder button labels per context.
     match ctx {
-        ControllerHelpContext::Launcher => {}
+        ControllerHelpContext::Launcher => {
+            if let Some(c) = draw_label(x, y, 178, 132, "R-STICK: SLIDES", LINE_PRIMARY) {
+                return Some(c);
+            }
+        }
         ControllerHelpContext::BadgerMaze => {
             if let Some(c) = draw_label(x, y, 260, 63, "B2: PAUSE", LINE_PRIMARY) {
                 return Some(c);
@@ -149,6 +153,9 @@ fn sample_wireframe(ctx: ControllerHelpContext, x: i32, y: i32) -> Option<Color>
     if ctx != ControllerHelpContext::Launcher && y == 67 && (247..=258).contains(&x) {
         return Some(LINE_SOFT);
     }
+    if ctx == ControllerHelpContext::Launcher && x == 198 && (103..=129).contains(&y) {
+        return Some(LINE_SOFT);
+    }
     if ctx == ControllerHelpContext::BadgerMaze && x == 213 && (75..=129).contains(&y) {
         return Some(LINE_SOFT);
     }
@@ -181,12 +188,17 @@ fn sample_wireframe(ctx: ControllerHelpContext, x: i32, y: i32) -> Option<Color>
         return Some(LINE_PRIMARY);
     }
 
-    // Left Analog Stick (active) & Right Analog Stick (secondary).
+    // Left Analog Stick (active) & Right Analog Stick (active in launcher for slides, unmapped in games).
     if on_circle_ring(x, y, 142, 92, 10) {
         return Some(LINE_PRIMARY);
     }
+    let rstick_color = if ctx == ControllerHelpContext::Launcher {
+        LINE_PRIMARY
+    } else {
+        LINE_SOFT
+    };
     if on_circle_ring(x, y, 198, 92, 10) {
-        return Some(LINE_SOFT);
+        return Some(rstick_color);
     }
 
     // Center B9 (Select) pill (highlighted in accent blue for Menu) & B10 (Start) triangle.

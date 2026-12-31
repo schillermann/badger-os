@@ -724,4 +724,140 @@ mod tests {
         session.mix_stereo_i16(&mut buf);
         assert!(buf.iter().any(|f| f[0] != 0 || f[1] != 0));
     }
+
+    #[test]
+    fn right_analog_stick_switches_launcher_screenshots_only_and_does_nothing_in_game() {
+        let mut session = ConsoleSession::new();
+        assert_eq!(session.take_render_dirty(), RenderDirty::Full);
+        assert_eq!(session.selected_index(), 0);
+        assert_eq!(session.slideshow_frame(), 0);
+
+        let idle = GamepadState::new(0, 0, 0);
+        let r_left = GamepadState::with_right_stick(0, 0, GamepadState::DIR_LEFT, 0);
+        let r_right = GamepadState::with_right_stick(0, 0, GamepadState::DIR_RIGHT, 0);
+
+        // Launcher: Right Analog Stick Right advances slides (0 -> 1 -> 2 -> 3 -> 0)
+        // without changing selected tile or launching a game, marking only SelectedTile dirty.
+        for expected in [1usize, 2, 3, 0] {
+            assert!(session.handle_input(ConsoleInput::Gamepad(r_right)));
+            assert_eq!(session.slideshow_frame(), expected);
+            assert_eq!(session.selected_index(), 0);
+            assert_eq!(session.mode(), ConsoleMode::Launcher);
+            assert_eq!(session.take_render_dirty(), RenderDirty::SelectedTile);
+            // Holding the right stick does not double-advance.
+            assert!(!session.handle_input(ConsoleInput::Gamepad(r_right)));
+            assert_eq!(session.slideshow_frame(), expected);
+            assert!(!session.handle_input(ConsoleInput::Gamepad(idle)));
+        }
+
+        // Launcher: Right Analog Stick Left steps backward (0 -> 3 -> 2).
+        for expected in [3usize, 2] {
+            assert!(session.handle_input(ConsoleInput::Gamepad(r_left)));
+            assert_eq!(session.slideshow_frame(), expected);
+            assert_eq!(session.selected_index(), 0);
+            assert_eq!(session.take_render_dirty(), RenderDirty::SelectedTile);
+            assert!(!session.handle_input(ConsoleInput::Gamepad(idle)));
+        }
+
+        // Menu modal: Right Analog Stick does nothing.
+        assert!(session.handle_input(ConsoleInput::ToggleMenu));
+        let _ = session.take_render_dirty();
+        assert!(!session.handle_input(ConsoleInput::Gamepad(r_right)));
+        assert!(!session.handle_input(ConsoleInput::Gamepad(idle)));
+        assert!(!session.handle_input(ConsoleInput::Gamepad(r_left)));
+        assert!(!session.handle_input(ConsoleInput::Gamepad(idle)));
+        assert_eq!(session.take_render_dirty(), RenderDirty::None);
+        assert_eq!(session.modal(), ConsoleModal::Menu { selected: 0 });
+        assert!(session.handle_input(ConsoleInput::ToggleMenu));
+
+        // Playing Badger Maze and Bomber Badger: Right Analog Stick does nothing at all.
+        for idx in 0..GameId::ALL.len() {
+            let _ = session.select_index(idx);
+            session.launch_selected();
+            let _ = session.take_render_dirty();
+            let (before_hash, _) = render_checksum(&session, 640, 360);
+
+            assert!(!session.handle_input(ConsoleInput::Gamepad(r_left)));
+            assert!(!session.handle_input(ConsoleInput::Gamepad(idle)));
+            assert!(!session.handle_input(ConsoleInput::Gamepad(r_right)));
+            assert!(!session.handle_input(ConsoleInput::Gamepad(idle)));
+            assert_eq!(session.take_render_dirty(), RenderDirty::None);
+            let (after_hash, _) = render_checksum(&session, 640, 360);
+            assert_eq!(
+                before_hash,
+                after_hash,
+                "right analog stick must have zero effect in {:?}",
+                GameId::ALL[idx]
+            );
+            session.return_to_launcher();
+        }
+    }
+
+    #[test]
+    fn badger_maze_tv_gameplay_renders_live_high_score_sidebar_in_right_margin() {
+        let mut table = badger_maze::HighScoreTable::empty();
+        let _ = table.insert(badger_maze::HighScoreEntry::new(
+            badger_maze::PlayerName::from_str_lossy("TIM"),
+            500,
+            2,
+        ));
+        let _ = table.insert(badger_maze::HighScoreEntry::new(
+            badger_maze::PlayerName::from_str_lossy("EVA"),
+            15,
+            1,
+        ));
+
+        let mut session = ConsoleSession::new();
+        session.set_badger_maze_high_scores(table);
+        let _ = session.select_index(0);
+        session.launch_selected();
+
+        let compositor = ConsoleCompositor::new();
+        let mut pixels_before = vec![0u32; 640 * 360];
+        let mut fb_before =
+            SliceFramebuffer::new(&mut pixels_before, 640, 360).expect("valid framebuffer");
+        compositor.render(&session, &mut fb_before);
+
+        // Right margin beneath `[SELECT] MENU` (`x = 480..632, y = 40..340`) must contain the
+        // rendered High Score panel (not pure black).
+        let mut sidebar_non_black = 0usize;
+        let mut before_sidebar_hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for y in 40..340usize {
+            for x in 480..632usize {
+                let raw = pixels_before[y * 640 + x];
+                if (raw & 0x00FF_FFFF) != 0 {
+                    sidebar_non_black += 1;
+                }
+                before_sidebar_hash ^= u64::from(raw);
+                before_sidebar_hash = before_sidebar_hash.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        assert!(
+            sidebar_non_black > 500,
+            "expected live high score sidebar in right margin, found {sidebar_non_black} lit pixels"
+        );
+
+        // Steer left and advance ticks to eat 2 dots (20 pts > 15), overtaking EVA.
+        assert!(session.handle_input(ConsoleInput::Left));
+        for step in 1..=20u64 {
+            let _ = session.tick(step * badger_maze::STEP_INTERVAL_MS);
+        }
+
+        let mut pixels_after = vec![0u32; 640 * 360];
+        let mut fb_after =
+            SliceFramebuffer::new(&mut pixels_after, 640, 360).expect("valid framebuffer");
+        compositor.render(&session, &mut fb_after);
+        let mut after_sidebar_hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for y in 40..340usize {
+            for x in 480..632usize {
+                let raw = pixels_after[y * 640 + x];
+                after_sidebar_hash ^= u64::from(raw);
+                after_sidebar_hash = after_sidebar_hash.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        assert_ne!(
+            before_sidebar_hash, after_sidebar_hash,
+            "right-side high score sidebar must visually update when overtaking a saved high score"
+        );
+    }
 }

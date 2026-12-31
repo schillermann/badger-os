@@ -433,7 +433,7 @@ pub const MAX_GAMEPADS: usize = 4;
 
 /// Immutable, hardware-blind digital snapshot of one connected USB or virtual gamepad.
 ///
-/// Direction bitmask (`dirs`):
+/// Direction bitmask (`dirs`, `right_dirs`):
 /// - bit `0` (`DIR_UP`), bit `1` (`DIR_DOWN`), bit `2` (`DIR_LEFT`), bit `3` (`DIR_RIGHT`)
 ///
 /// Button bitmask (`buttons`):
@@ -443,6 +443,7 @@ pub const MAX_GAMEPADS: usize = 4;
 pub struct GamepadState {
     pad_id: u8,
     dirs: u8,
+    right_dirs: u8,
     buttons: u16,
 }
 
@@ -456,14 +457,21 @@ impl GamepadState {
     /// Direction bitmask bit for Right.
     pub const DIR_RIGHT: u8 = 1 << 3;
 
-    /// Code-free primary constructor.
+    /// Code-free primary constructor including right analog stick direction bits.
     #[must_use]
-    pub const fn new(pad_id: u8, dirs: u8, buttons: u16) -> Self {
+    pub const fn with_right_stick(pad_id: u8, dirs: u8, right_dirs: u8, buttons: u16) -> Self {
         Self {
             pad_id,
             dirs,
+            right_dirs,
             buttons,
         }
+    }
+
+    /// Secondary constructor for primary D-Pad / Left Stick directions and buttons (right stick neutral).
+    #[must_use]
+    pub const fn new(pad_id: u8, dirs: u8, buttons: u16) -> Self {
+        Self::with_right_stick(pad_id, dirs, 0, buttons)
     }
 
     /// Zero-based controller index (`0..4`).
@@ -472,16 +480,28 @@ impl GamepadState {
         self.pad_id
     }
 
-    /// Raw 4-bit directional bitmask (`DIR_UP | DIR_DOWN | DIR_LEFT | DIR_RIGHT`).
+    /// Raw 4-bit primary directional bitmask (`DIR_UP | DIR_DOWN | DIR_LEFT | DIR_RIGHT`).
     #[must_use]
     pub const fn dirs(self) -> u8 {
         self.dirs
+    }
+
+    /// Raw directional bitmask for the right analog stick (`DIR_LEFT | DIR_RIGHT`).
+    #[must_use]
+    pub const fn right_dirs(self) -> u8 {
+        self.right_dirs
     }
 
     /// Raw 16-bit button bitmask (`bit 0` = HID Button 1).
     #[must_use]
     pub const fn buttons(self) -> u16 {
         self.buttons
+    }
+
+    /// Returns a copy with all right analog stick direction bits cleared.
+    #[must_use]
+    pub const fn without_right_stick(self) -> Self {
+        Self::new(self.pad_id, self.dirs, self.buttons)
     }
 
     /// Returns `true` when Up is currently held.
@@ -506,6 +526,18 @@ impl GamepadState {
     #[must_use]
     pub const fn right(self) -> bool {
         (self.dirs & Self::DIR_RIGHT) != 0
+    }
+
+    /// Returns `true` when the right analog stick is held Left.
+    #[must_use]
+    pub const fn right_stick_left(self) -> bool {
+        (self.right_dirs & Self::DIR_LEFT) != 0
+    }
+
+    /// Returns `true` when the right analog stick is held Right.
+    #[must_use]
+    pub const fn right_stick_right(self) -> bool {
+        (self.right_dirs & Self::DIR_RIGHT) != 0
     }
 
     /// Returns `true` when the 1-indexed HID button (`1..=16`) is currently pressed.

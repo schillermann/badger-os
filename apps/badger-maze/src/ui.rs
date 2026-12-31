@@ -63,6 +63,7 @@ pub struct BadgerMazeStrings {
     entry_prompt: &'static str,
     entry_hint: &'static str,
     hall_title: &'static str,
+    player_you: &'static str,
     restart_hint: &'static str,
     sheet: ShortcutSheet,
 }
@@ -96,6 +97,7 @@ impl BadgerMazeStrings {
         entry_prompt: "ENTER YOUR NAME",
         entry_hint: "OK: START / ENTER",
         hall_title: "HIGH SCORES",
+        player_you: "YOU",
         restart_hint: "START / ENTER",
         sheet: ShortcutSheet::new("BADGER MAZE", EN_HINTS),
     };
@@ -128,6 +130,7 @@ impl BadgerMazeStrings {
         entry_prompt: "NAME EINGEBEN",
         entry_hint: "OK: START / ENTER",
         hall_title: "HIGH SCORES",
+        player_you: "DU",
         restart_hint: "START / ENTER",
         sheet: ShortcutSheet::new("BADGER MAZE", DE_HINTS),
     };
@@ -187,6 +190,10 @@ impl BadgerMazeStrings {
 
     pub(crate) const fn hall_title(self) -> &'static str {
         self.hall_title
+    }
+
+    pub(crate) const fn player_you(self) -> &'static str {
+        self.player_you
     }
 
     pub(crate) const fn restart_hint(self) -> &'static str {
@@ -318,6 +325,22 @@ impl UiTreeSource for BadgerMazeUi<'_> {
             Some(status) => tree.with(1, UiNode::text(status)?)?,
             None => tree,
         };
+
+        let mut tree = tree.with(0, UiNode::list(strings.hall_title)?)?;
+        let ranking = self.session.live_leaderboard();
+        for row in ranking.rows().iter().flatten() {
+            let mut line = LineBuf::<48>::empty();
+            let marker = if row.is_current_player() { "> " } else { "  " };
+            let _ = write!(
+                line,
+                "{}{}. {:<6}  {:06}",
+                marker,
+                row.rank(),
+                row.name().as_str(),
+                row.score()
+            );
+            tree = tree.with(1, UiNode::text(line.as_str())?)?;
+        }
 
         tree.with(
             1,

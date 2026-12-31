@@ -35,8 +35,8 @@ pub use ghost::{
     GhostMode, GhostPersonality, InkyPersonality, LcgRng, PinkyPersonality, PowerState, WaveMode,
 };
 pub use highscore::{
-    HighScoreEntry, HighScoreTable, NameEntryState, PlayerName, HIGH_SCORE_SLOTS,
-    HIGH_SCORE_WIRE_BYTES, MAX_PLAYER_NAME_LEN,
+    HighScoreEntry, HighScoreTable, LiveLeaderboard, LiveScoreRow, NameEntryState, PlayerName,
+    HIGH_SCORE_SLOTS, HIGH_SCORE_WIRE_BYTES, LIVE_SCORE_SLOTS, MAX_PLAYER_NAME_LEN,
 };
 pub use maze::{
     Direction, EatenPellet, GateAccess, GridPos, MazeLayout, PelletField, SubPos, Tile, FRUIT_TILE,
@@ -797,5 +797,86 @@ mod tests {
         assert_eq!(HighScoreTable::decode(&wire[..10]), None);
         wire[0] ^= 0xFF;
         assert_eq!(HighScoreTable::decode(&wire), None);
+    }
+
+    #[test]
+    fn live_leaderboard_tracks_player_position_and_climbs_past_overtaken_high_scores() {
+        let mut table = HighScoreTable::empty();
+        for (name, score, lvl) in [
+            ("TIM", 1200, 4),
+            ("MAX", 900, 3),
+            ("ZOE", 600, 2),
+            ("ADA", 450, 2),
+            ("EVA", 300, 1),
+        ] {
+            let _ = table.insert(HighScoreEntry::new(
+                PlayerName::from_str_lossy(name),
+                score,
+                lvl,
+            ));
+        }
+
+        let you = PlayerName::from_str_lossy("YOU");
+        let at_zero = table.live_ranking(you, 0, 1, None);
+        assert_eq!(at_zero.player_rank(), Some(6));
+        assert_eq!(at_zero.rows()[5].unwrap().name().as_str(), "YOU");
+
+        // Tying #5 stays at #6 until strictly overtaking.
+        assert_eq!(table.live_ranking(you, 300, 1, None).player_rank(), Some(6));
+
+        // Overtaking EVA (300) moves YOU to #5 and pushes EVA to #6.
+        let passed_eva = table.live_ranking(you, 310, 1, None);
+        assert_eq!(passed_eva.player_rank(), Some(5));
+        assert_eq!(passed_eva.rows()[4].unwrap().name().as_str(), "YOU");
+        assert_eq!(passed_eva.rows()[5].unwrap().name().as_str(), "EVA");
+        assert_eq!(passed_eva.rows()[5].unwrap().rank(), 6);
+
+        // Overtaking TIM (1200) places YOU at #1.
+        let leader = table.live_ranking(you, 1500, 5, None);
+        assert_eq!(leader.player_rank(), Some(1));
+        assert_eq!(leader.rows()[0].unwrap().name().as_str(), "YOU");
+        assert_eq!(leader.rows()[1].unwrap().name().as_str(), "TIM");
+
+        // Live session updates both declarative GameHud sidebar and Desktop UiTree on overtake.
+        let mut small = HighScoreTable::empty();
+        let _ = small.insert(HighScoreEntry::new(
+            PlayerName::from_str_lossy("EVA"),
+            15,
+            1,
+        ));
+        let mut game = BadgerMazeSession::with_language_and_high_scores(LanguageTag::DE, small);
+        let hud0 = game.game_hud(BADGER_MAZE_SURFACE_ID).expect("initial hud");
+        let side0 = hud0.sidebar().expect("live high score sidebar");
+        assert_eq!(side0.title(), "HIGH SCORES");
+        assert_eq!(side0.rows()[0].unwrap().name(), "EVA");
+        assert!(!side0.rows()[0].unwrap().is_highlighted());
+        assert_eq!(side0.rows()[1].unwrap().name(), "DU");
+        assert!(side0.rows()[1].unwrap().is_highlighted());
+        assert_eq!(side0.rows()[1].unwrap().rank(), 2);
+
+        // Eat 2 dots (20 pts > 15) -> overtake EVA to #1!
+        game.handle_input(AppInput::ArrowLeft);
+        for _ in 0..16 {
+            game.step_tick();
+        }
+        assert_eq!(game.score(), 20);
+        let hud1 = game.game_hud(BADGER_MAZE_SURFACE_ID).expect("updated hud");
+        let side1 = hud1.sidebar().expect("updated sidebar");
+        assert_eq!(side1.rows()[0].unwrap().name(), "DU");
+        assert!(side1.rows()[0].unwrap().is_highlighted());
+        assert_eq!(side1.rows()[0].unwrap().rank(), 1);
+        assert_eq!(side1.rows()[1].unwrap().name(), "EVA");
+        assert_eq!(side1.rows()[1].unwrap().rank(), 2);
+
+        let tree = game.ui_tree().expect("desktop ui tree");
+        assert!(tree
+            .elements()
+            .any(|el| el.node().text_str().contains("HIGH SCORES")));
+        assert!(tree
+            .elements()
+            .any(|el| el.node().text_str().contains("> 1. DU")));
+        assert!(tree
+            .elements()
+            .any(|el| el.node().text_str().contains("2. EVA")));
     }
 }
