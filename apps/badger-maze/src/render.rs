@@ -556,48 +556,127 @@ fn sample_wall(layout: MazeLayout, tp: TilePixel, border_color: Color) -> Color 
     }
 }
 
+const SPRITE_SIZE: usize = 15;
+const SPRITE_RADIUS: i16 = (SPRITE_SIZE / 2) as i16;
+const SPRITE_MAX: usize = SPRITE_SIZE - 1;
+
+/// 15×15 right-facing Pac-Badger Classic (Variant A) sprite frames:
+/// `W` = white fur, `D` = dark eye stripe / inner ear, `N` = nose, `E` = golden eye, `.` = transparent.
+const PAC_BADGER_CLOSED: [&[u8; SPRITE_SIZE]; SPRITE_SIZE] = [
+    b"...WWW.........",
+    b"..WDDWWWWW.....",
+    b"..WWDDDDWWWW...",
+    b"..WWDDDDDDWWW..",
+    b".WWWDDDDEEDWWW.",
+    b".WWWDDDDDDWWWW.",
+    b".WWWWWWDDDDDWN.",
+    b".WWWWWWWWWWWNN.",
+    b".WWWWWWWWWWWWW.",
+    b".WWWWWWWWWWWWW.",
+    b"..WWWWWWWWWWW..",
+    b"..WWWWWWWWWWW..",
+    b"...WWWWWWWWW...",
+    b".....WWWWW.....",
+    b"...............",
+];
+
+const PAC_BADGER_HALF: [&[u8; SPRITE_SIZE]; SPRITE_SIZE] = [
+    b"...WWW.........",
+    b"..WDDWWWWW.....",
+    b"..WWDDDDWWWW...",
+    b"..WWDDDDDDWWW..",
+    b".WWWDDDDEEDWWW.",
+    b".WWWDDDDDDWWWW.",
+    b".WWWWWWDDDDDWN.",
+    b".WWWWWWW.......",
+    b".WWWWWW........",
+    b".WWWWWWWWW.....",
+    b"..WWWWWWWWWW...",
+    b"..WWWWWWWWWWW..",
+    b"...WWWWWWWWW...",
+    b".....WWWWW.....",
+    b"...............",
+];
+
+const PAC_BADGER_OPEN: [&[u8; SPRITE_SIZE]; SPRITE_SIZE] = [
+    b"...WWW.........",
+    b"..WDDWWWWW.....",
+    b"..WWDDDDWWWW...",
+    b"..WWDDDDDDWWW..",
+    b".WWWDDDDEEDWWW.",
+    b".WWWDDDDDDWWWN.",
+    b".WWWWWWDD......",
+    b".WWWWW.........",
+    b".WWWWW.........",
+    b".WWWWWW........",
+    b"..WWWWWWW......",
+    b"..WWWWWWWWWW...",
+    b"...WWWWWWWWW...",
+    b".....WWWWW.....",
+    b"...............",
+];
+
+/// Immutable side-profile Pac-Badger sprite value object.
+#[derive(Clone, Copy)]
+struct BadgerSprite {
+    phase: GamePhase,
+    tick: u32,
+    dir: Direction,
+}
+
+impl BadgerSprite {
+    const fn new(phase: GamePhase, tick: u32, dir: Direction) -> Self {
+        Self { phase, tick, dir }
+    }
+
+    fn sample(self, dx: i16, dy: i16) -> Option<Color> {
+        if dx.abs() > SPRITE_RADIUS || dy.abs() > SPRITE_RADIUS {
+            return None;
+        }
+        let x = (dx + SPRITE_RADIUS) as usize;
+        let y = (dy + SPRITE_RADIUS) as usize;
+        let (sx, sy) = match self.dir {
+            Direction::Right => (x, y),
+            Direction::Left => (SPRITE_MAX - x, y),
+            Direction::Up => (SPRITE_MAX - y, x),
+            Direction::Down => (y, SPRITE_MAX - x),
+        };
+        let grid = match self.phase {
+            GamePhase::Ready { .. } | GamePhase::LevelClear { .. } | GamePhase::GameOver => {
+                &PAC_BADGER_CLOSED
+            }
+            _ => match (self.tick / 3) & 3 {
+                0 => &PAC_BADGER_CLOSED,
+                1 | 3 => &PAC_BADGER_HALF,
+                _ => &PAC_BADGER_OPEN,
+            },
+        };
+        match grid[sy][sx] {
+            b'W' => Some(BADGER_WHITE),
+            b'D' => Some(BADGER_DARK),
+            b'N' => Some(BADGER_NOSE),
+            b'E' => Some(BADGER_EYE),
+            _ => None,
+        }
+    }
+}
+
 fn sample_player(session: &BadgerMazeSession, px: i16, py: i16) -> Option<Color> {
     let dx = px - session.player_pos().x();
     let dy = py - session.player_pos().y();
-    if dx.abs() > 7 || dy.abs() > 7 {
-        return None;
-    }
-
-    let dist_sq = (dx as i32) * (dx as i32) + (dy as i32) * (dy as i32);
     if let GamePhase::Dying { ticks_left } = session.phase() {
+        if dx.abs() > SPRITE_RADIUS || dy.abs() > SPRITE_RADIUS {
+            return None;
+        }
+        let dist_sq = i32::from(dx) * i32::from(dx) + i32::from(dy) * i32::from(dy);
         return (dist_sq <= i32::from(ticks_left.min(44))).then_some(BADGER_WHITE);
     }
-
-    let adx = dx.abs();
-    let dir = session.player_dir();
-    let ear_dist_sq = ((adx - 5) as i32).pow(2) + ((dy + 5) as i32).pow(2);
-    let in_ear = ear_dist_sq <= 5;
-    let in_head = (dx as i32).pow(2) * 5 + (dy as i32).pow(2) * 6 <= 210;
-    if !in_head && !in_ear {
-        return None;
-    }
-    if in_ear && !in_head {
-        return Some(if ear_dist_sq <= 1 {
-            BADGER_DARK
-        } else {
-            BADGER_WHITE
-        });
-    }
-
-    let nose_y = 4 - (((session.tick_counter() / 4) & 1) as i16);
-    if (dx - dir.dx()).abs() <= 1 && (dy - nose_y).abs() <= 1 && dy >= 2 {
-        return Some(BADGER_NOSE);
-    }
-
-    if (2..=4).contains(&adx) && (-4..=3).contains(&dy) {
-        let eye_y = -1 + dir.dy().clamp(-1, 0);
-        if dy == eye_y && (dx == -3 + dir.dx() || dx == 3 + dir.dx()) {
-            return Some(BADGER_EYE);
-        }
-        return Some(BADGER_DARK);
-    }
-
-    Some(BADGER_WHITE)
+    BadgerSprite::new(
+        session.phase(),
+        session.tick_counter(),
+        session.player_dir(),
+    )
+    .sample(dx, dy)
 }
 
 fn sample_bug(ghost: Ghost, px: i16, py: i16, tick: u32, fright: FrightPalette) -> Option<Color> {
@@ -748,5 +827,45 @@ mod tests {
                 assert_eq!(got, expected, "sub-row mismatch at ({x}, {y})");
             }
         }
+    }
+
+    #[test]
+    fn pac_badger_chomp_cycle_and_mouth_orientation() {
+        // Ready and GameOver stay closed regardless of tick.
+        let ready = BadgerSprite::new(GamePhase::Ready { ticks_left: 20 }, 6, Direction::Right);
+        assert_eq!(ready.sample(5, 0), Some(BADGER_NOSE));
+        let over = BadgerSprite::new(GamePhase::GameOver, 6, Direction::Right);
+        assert_eq!(over.sample(5, 0), Some(BADGER_NOSE));
+
+        // Playing cycles Closed (0) -> Half (3) -> Open (6) -> Half (9).
+        let closed = BadgerSprite::new(GamePhase::Playing, 0, Direction::Right);
+        let half = BadgerSprite::new(GamePhase::Playing, 3, Direction::Right);
+        let open = BadgerSprite::new(GamePhase::Playing, 6, Direction::Right);
+        let closing = BadgerSprite::new(GamePhase::Playing, 9, Direction::Right);
+        assert_eq!(closed.sample(5, 0), Some(BADGER_NOSE));
+        assert_eq!(half.sample(5, 0), None);
+        assert_eq!(open.sample(5, 0), None);
+        assert_eq!(open.sample(0, 0), None);
+        assert_eq!(half.sample(0, 0), Some(BADGER_WHITE));
+        assert_eq!(closing.sample(0, 0), Some(BADGER_WHITE));
+        assert_eq!(open.sample(-4, 0), Some(BADGER_WHITE));
+
+        // Closed snout and open mouth rotate cleanly across all 4 cardinal directions.
+        for (dir, snout, back) in [
+            (Direction::Right, (5, 0), (-4, 0)),
+            (Direction::Left, (-5, 0), (4, 0)),
+            (Direction::Up, (0, -5), (0, 4)),
+            (Direction::Down, (0, 5), (0, -4)),
+        ] {
+            let spr_closed = BadgerSprite::new(GamePhase::Playing, 0, dir);
+            let spr_open = BadgerSprite::new(GamePhase::Playing, 6, dir);
+            assert_eq!(spr_closed.sample(snout.0, snout.1), Some(BADGER_NOSE));
+            assert_eq!(spr_open.sample(snout.0, snout.1), None);
+            assert_eq!(spr_open.sample(back.0, back.1), Some(BADGER_WHITE));
+        }
+
+        // Out-of-bounds offsets return None without panicking.
+        assert_eq!(open.sample(8, 0), None);
+        assert_eq!(open.sample(0, -8), None);
     }
 }
