@@ -680,6 +680,8 @@ impl<'a> RaceScene<'a> {
                     }
                 }
             }
+        } else if self.countdown_stage == 0 && kart.is_wrong_way() {
+            draw_wrong_way_marshal_row(vp, self.tick, local_x0, local_y, dst);
         }
     }
 }
@@ -1416,6 +1418,152 @@ fn draw_lap_badge_row(
     draw_digit_row(local_x0, local_y, x + 13, y, total, white, dst);
 }
 
+/// Animated pixel-art race marshal (`24×20`) waving a red-and-white warning flag when a racer
+/// drives against the circuit direction.
+#[derive(Clone, Copy)]
+struct WrongWayMarshalSprite {
+    frame: usize,
+}
+
+impl WrongWayMarshalSprite {
+    const WIDTH: u32 = 24;
+    const HEIGHT: u32 = 20;
+
+    /// 3-frame waving animation played in a smooth ping-pong cycle (`0 -> 1 -> 0 -> 2`).
+    const FRAMES: [&'static [&'static [u8; 24]; 20]; 3] = [
+        // Frame 0: Flag waved high and right.
+        &[
+            b".............KKKKKKKK...",
+            b"............KPRRWWWRK...",
+            b"....KKKK....KPRRWWWRRK..",
+            b"...KRRRRK...KPWWRRRWWK..",
+            b"..KRRWWWWK..KPWRRRWWK...",
+            b"...KSSSSK...KPWKKKKK....",
+            b"...KSKSKK...KP..........",
+            b"...KSSSSK..KPK..........",
+            b"....KKKK..KSP...........",
+            b"...KYYYYKKYK............",
+            b"..KSYYYYYYK.............",
+            b"..KKYOYYOK..............",
+            b"...KYYYYK...............",
+            b"...KKKKKK...............",
+            b"...KBBKBBK..............",
+            b"...KBBKBBK..............",
+            b"...KBBKBBK..............",
+            b"...KBBKBBK..............",
+            b"..KKBKKBKK..............",
+            b"..KKKKKKKK..............",
+        ],
+        // Frame 1: Flag raised upright mid-wave.
+        &[
+            b"...........KKKKKKKK.....",
+            b"..........KPRRWWRRKK....",
+            b"....KKKK..KPRRWWRRRWK...",
+            b"...KRRRRK.KPWWRRWWWRK...",
+            b"..KRRWWWWKKPWRRWWKKKK...",
+            b"...KSSSSK.KPKKKKK.......",
+            b"...KSKSKK.KP............",
+            b"...KSSSSK.KP............",
+            b"....KKKK..KSK...........",
+            b"...KYYYYKKYK............",
+            b"..KSYYYYYYK.............",
+            b"..KKYOYYOK..............",
+            b"...KYYYYK...............",
+            b"...KKKKKK...............",
+            b"...KBBKBBK..............",
+            b"...KBBKBBK..............",
+            b"...KBBKBBK..............",
+            b"...KBBKBBK..............",
+            b"..KKBKKBKK..............",
+            b"..KKKKKKKK..............",
+        ],
+        // Frame 2: Flag swept out and lower-right.
+        &[
+            b"........................",
+            b"........................",
+            b"....KKKK.......KKKKKK...",
+            b"...KRRRRK.....KPRRWWRK..",
+            b"..KRRWWWWK...KPRRWWRRWK.",
+            b"...KSSSSK...KPWWRRWWWRK.",
+            b"...KSKSKK..KPWRRWWKKKK..",
+            b"...KSSSSK..KPKKKKK......",
+            b"....KKKK..KP............",
+            b"...KYYYYKKPK............",
+            b"..KSYYYYYYSK............",
+            b"..KKYOYYOKK.............",
+            b"...KYYYYK...............",
+            b"...KKKKKK...............",
+            b"...KBBKBBK..............",
+            b"...KBBKBBK..............",
+            b"...KBBKBBK..............",
+            b"...KBBKBBK..............",
+            b"..KKBKKBKK..............",
+            b"..KKKKKKKK..............",
+        ],
+    ];
+
+    #[must_use]
+    const fn for_tick(tick: u32) -> Self {
+        let frame = match (tick / 5) & 3 {
+            0 => 1,
+            1 => 0,
+            2 => 2,
+            _ => 0,
+        };
+        Self { frame }
+    }
+
+    #[must_use]
+    const fn pixel(self, u: usize, v: usize) -> Option<Color> {
+        if u >= Self::WIDTH as usize || v >= Self::HEIGHT as usize {
+            return None;
+        }
+        match Self::FRAMES[self.frame][v][u] {
+            b'K' => Some(Color::rgb(20, 22, 30)),
+            b'R' => Some(Color::rgb(236, 40, 46)),
+            b'W' => Some(Color::rgb(248, 248, 252)),
+            b'S' => Some(Color::rgb(248, 204, 158)),
+            b'Y' => Some(Color::rgb(252, 206, 36)),
+            b'O' => Some(Color::rgb(232, 134, 24)),
+            b'B' => Some(Color::rgb(46, 102, 214)),
+            b'P' => Some(Color::rgb(214, 186, 128)),
+            _ => None,
+        }
+    }
+}
+
+fn draw_wrong_way_marshal_row(
+    vp: Viewport,
+    tick: u32,
+    local_x0: u32,
+    local_y: u32,
+    dst: &mut [Color],
+) {
+    let scale = if vp.h >= 120 { 2u32 } else { 1u32 };
+    let spr_w = WrongWayMarshalSprite::WIDTH * scale;
+    let spr_h = WrongWayMarshalSprite::HEIGHT * scale;
+    let x0 = vp.w.saturating_sub(spr_w) / 2;
+    let bob = if ((tick / 8) & 1) == 0 { 0 } else { scale };
+    let y0 = (vp.h * 8) / 100 + bob;
+    if local_y < y0 || local_y >= y0 + spr_h {
+        return;
+    }
+    let v = ((local_y - y0) / scale) as usize;
+    let sprite = WrongWayMarshalSprite::for_tick(tick);
+    let x_end = local_x0 + dst.len() as u32;
+    let seg_s = local_x0.max(x0);
+    let seg_e = x_end.min(x0 + spr_w);
+    if seg_s >= seg_e {
+        return;
+    }
+    for px in seg_s..seg_e {
+        let u = ((px - x0) / scale) as usize;
+        if let Some(c) = sprite.pixel(u, v) {
+            dst[(px - local_x0) as usize] = c;
+        }
+    }
+}
+
 #[inline]
 const fn shell_billboard_pixel(
     u: i32,
@@ -1743,5 +1891,106 @@ mod tests {
             !center_slice.contains(&p0_body),
             "player kart must not be drawn on top of a closer rival kart behind it"
         );
+    }
+
+    #[test]
+    fn wrong_way_marshal_sprite_animates_flag_across_ticks() {
+        let render = |tick| {
+            let spr = WrongWayMarshalSprite::for_tick(tick);
+            let mut buf = [None; 24 * 20];
+            for v in 0..20 {
+                for u in 0..24 {
+                    buf[v * 24 + u] = spr.pixel(u, v);
+                }
+            }
+            buf
+        };
+
+        let f0 = render(0);
+        let f1 = render(5);
+        let f2 = render(10);
+
+        for frame in [&f0, &f1, &f2] {
+            let opaque = frame.iter().filter(|c| c.is_some()).count();
+            assert!(opaque >= 120, "marshal sprite must be clearly visible");
+            assert!(
+                frame.contains(&Some(Color::rgb(236, 40, 46))),
+                "marshal must wear cap and hold red warning flag"
+            );
+            assert!(
+                frame.contains(&Some(Color::rgb(252, 206, 36))),
+                "marshal must wear high-vis yellow vest"
+            );
+        }
+        assert_ne!(f0, f1, "flag wave frame 0 and 1 must differ");
+        assert_ne!(f1, f2, "flag wave frame 1 and 2 must differ");
+        assert_ne!(f0, f2, "flag wave frame 0 and 2 must differ");
+    }
+
+    #[test]
+    fn wrong_way_marshal_renders_only_in_wrong_way_player_viewport() {
+        use crate::entity::{ControllerKind, KartInput, RaceClass, RacePace};
+        use crate::track::TrackId;
+
+        let track = TrackMap::generate(TrackId::BadgerCircuit);
+        let mut karts = [
+            Kart::on_grid(0, ControllerKind::Gamepad(0), &track, 0),
+            Kart::on_grid(1, ControllerKind::Gamepad(1), &track, 0),
+            Kart::on_grid(2, ControllerKind::Cpu, &track, 0),
+            Kart::on_grid(3, ControllerKind::Cpu, &track, 0),
+        ];
+        let mut finish_order = 1u8;
+        let reverse = KartInput::new(0, false, true, false, false);
+        let forward = KartInput::new(0, true, false, false, false);
+        for _ in 0..20 {
+            karts[0].step(
+                reverse,
+                &track,
+                RaceClass::Cc100,
+                RacePace::STANDARD,
+                &mut finish_order,
+            );
+            karts[1].step(
+                forward,
+                &track,
+                RaceClass::Cc100,
+                RacePace::STANDARD,
+                &mut finish_order,
+            );
+        }
+        assert!(karts[0].is_wrong_way());
+        assert!(!karts[1].is_wrong_way());
+
+        let hazards = [None; MAX_HAZARDS];
+        let cds = [0u16; MAX_ITEM_BOXES];
+        let scene = RaceScene::new(&track, &karts, [1, 2, 3, 4], &hazards, &cds, 5, 0, 2);
+
+        let vest_yellow = Color::rgb(252, 206, 36);
+        let flag_red = Color::rgb(236, 40, 46);
+        let mut row = [Color::rgb(0, 0, 0); SURFACE_WIDTH as usize];
+        let mut p1_has_vest = false;
+        let mut p1_has_flag = false;
+        for y in 6..32u32 {
+            scene.sample_row(0, y, &mut row);
+            if row[140..180].contains(&vest_yellow) {
+                p1_has_vest = true;
+            }
+            if row[140..180].contains(&flag_red) {
+                p1_has_flag = true;
+            }
+        }
+        assert!(
+            p1_has_vest && p1_has_flag,
+            "wrong-way marshal with flag must appear in P1 viewport"
+        );
+
+        // P2 viewport starts at y = 91; its upper sky must not show the wrong-way marshal.
+        for y in 97..123u32 {
+            scene.sample_row(0, y, &mut row);
+            assert!(
+                !row[140..180].contains(&vest_yellow),
+                "forward-driving P2 must not see wrong-way marshal"
+            );
+        }
     }
 }

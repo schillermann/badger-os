@@ -432,6 +432,25 @@ impl TrackMap {
         &self.waypoints
     }
 
+    /// Returns the forward track heading (`0..256`) of the waypoint segment closest to `(x, y)`.
+    #[must_use]
+    pub fn forward_angle_at(&self, x_texel: i32, y_texel: i32) -> u8 {
+        let mut best_dist = i32::MAX;
+        let mut best_idx = 0usize;
+        for i in 0..WAYPOINT_COUNT {
+            let a = self.waypoints[i];
+            let b = self.waypoints[(i + 1) % WAYPOINT_COUNT];
+            let d = dist_to_segment(x_texel, y_texel, a.x, a.y, b.x, b.y);
+            if d < best_dist {
+                best_dist = d;
+                best_idx = i;
+            }
+        }
+        let a = self.waypoints[best_idx];
+        let b = self.waypoints[(best_idx + 1) % WAYPOINT_COUNT];
+        atan2_u8(b.y - a.y, b.x - a.x)
+    }
+
     #[must_use]
     pub fn item_boxes(&self) -> &[ItemBoxSpawn] {
         &self.item_boxes[..self.item_box_count]

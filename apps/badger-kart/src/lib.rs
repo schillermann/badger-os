@@ -327,4 +327,82 @@ mod tests {
         assert!(session.handle_input(AppInput::Action(ACTION_SHOW_ITEMS)));
         assert_eq!(session.phase(), GamePhase::Setup);
     }
+
+    #[test]
+    fn wrong_way_flag_triggers_when_turning_around_or_reversing_and_clears_forward() {
+        const L2_MASK: u16 = 1 << 6;
+        const R2_MASK: u16 = 1 << 7;
+
+        // Forward driving from start grid must never trigger wrong-way on any circuit.
+        for track_id in TrackId::ALL {
+            let mut session =
+                BadgerKartSession::with_language_and_gamepads(LanguageTag::DE, 0b0001);
+            session.select_track(track_id);
+            session.start_racing_now();
+            session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, R2_MASK)));
+            for i in 0..25u64 {
+                session.tick_effect(i * STEP_INTERVAL_MS);
+            }
+            assert!(
+                !session.karts()[0].is_wrong_way(),
+                "driving forward on {track_id:?} must not trigger wrong-way flag"
+            );
+        }
+
+        // Reversing against the circuit triggers wrong-way; accelerating forward clears it.
+        let mut session = BadgerKartSession::with_language_and_gamepads(LanguageTag::DE, 0b0001);
+        session.start_racing_now();
+        session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, L2_MASK)));
+        for i in 0..20u64 {
+            session.tick_effect(i * STEP_INTERVAL_MS);
+        }
+        assert!(
+            session.karts()[0].is_wrong_way(),
+            "reversing against track direction must trigger wrong-way flag"
+        );
+
+        // Accelerate forward -> wrong-way warning clears.
+        session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, R2_MASK)));
+        for i in 20..40u64 {
+            session.tick_effect(i * STEP_INTERVAL_MS);
+        }
+        assert!(
+            !session.karts()[0].is_wrong_way(),
+            "driving forward again must clear wrong-way flag"
+        );
+
+        // U-turn 180 degrees and drive forward against the track -> triggers wrong-way marshal.
+        session.handle_input(AppInput::Gamepad(GamepadState::new(
+            0,
+            GamepadState::DIR_RIGHT,
+            R2_MASK,
+        )));
+        for i in 40..105u64 {
+            session.tick_effect(i * STEP_INTERVAL_MS);
+        }
+        session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, R2_MASK)));
+        for i in 105..125u64 {
+            session.tick_effect(i * STEP_INTERVAL_MS);
+        }
+        assert!(
+            session.karts()[0].is_wrong_way(),
+            "driving 180 degrees against track direction must trigger wrong-way flag"
+        );
+
+        // Verify the waving marshal renders in 1P fullscreen upper-center sky.
+        let mut row = [Color::rgb(0, 0, 0); SURFACE_WIDTH as usize];
+        let flag_red = Color::rgb(236, 40, 46);
+        let mut found_marshal = false;
+        for y in 14..58u32 {
+            session.sample_row(BADGER_KART_SURFACE_ID, 0, y, &mut row);
+            if row[136..184].contains(&flag_red) {
+                found_marshal = true;
+                break;
+            }
+        }
+        assert!(
+            found_marshal,
+            "flag-waving marshal must be rendered in 1P sky when driving the wrong way"
+        );
+    }
 }

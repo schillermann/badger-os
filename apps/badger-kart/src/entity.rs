@@ -17,6 +17,9 @@ pub const TOTAL_LAPS: u8 = 3;
 pub const MAX_HAZARDS: usize = 16;
 /// Minimum hop altitude (above normal hop peak of 15) that clears ground hazards and off-road.
 pub const SUPER_JUMP_CLEAR_Z: u8 = 18;
+/// Consecutive wrong-way ticks required before the track marshal flags the racer (~0.33 s at 30 Hz).
+const WRONG_WAY_TRIGGER_TICKS: u8 = 10;
+const WRONG_WAY_MAX_TICKS: u8 = 30;
 
 /// Classic SNES Mario Kart Grand Prix points awarded for 1st..4th place.
 pub const CUP_POINTS: [u8; MAX_PLAYERS] = [9, 6, 3, 1];
@@ -475,6 +478,7 @@ struct KartStatus {
     ghost_ticks: u8,
     draft_ticks: u8,
     bump_cooldown: u8,
+    wrong_way_ticks: u8,
     held_item: ItemKind,
 }
 
@@ -488,6 +492,7 @@ impl KartStatus {
             ghost_ticks: 0,
             draft_ticks: 0,
             bump_cooldown: 0,
+            wrong_way_ticks: 0,
             held_item: ItemKind::None,
         }
     }
@@ -788,6 +793,12 @@ impl Kart {
         self.status.draft_ticks >= 24
     }
 
+    /// Returns `true` when this kart is sustainedly driving against the circuit direction.
+    #[must_use]
+    pub const fn is_wrong_way(&self) -> bool {
+        self.status.wrong_way_ticks >= WRONG_WAY_TRIGGER_TICKS
+    }
+
     /// Updates slipstream buildup based on rivals directly ahead on a matching heading.
     pub fn update_drafting(&mut self, all_karts: &[Self; MAX_PLAYERS]) {
         if self.pose.speed_q8 <= 380 || self.status.spin_ticks > 0 || self.is_ghost() {
@@ -891,6 +902,7 @@ impl Kart {
 
         if self.status.spin_ticks > 0 {
             self.status.spin_ticks -= 1;
+            self.status.wrong_way_ticks = self.status.wrong_way_ticks.saturating_sub(3);
             self.pose.angle_q8 = self.pose.angle_q8.wrapping_add(14 << 8);
             self.pose.speed_q8 = (self.pose.speed_q8 * 14) / 16;
             self.drift.prev_btn = input.drift();
@@ -1000,7 +1012,28 @@ impl Kart {
         );
         ev.lap_completed = lap_completed;
         ev.finished = finished;
+        self.update_wrong_way(track);
         ev
+    }
+
+    fn update_wrong_way(&mut self, track: &TrackMap) {
+        if self.finished() || self.status.spin_ticks > 0 {
+            self.status.wrong_way_ticks = 0;
+            return;
+        }
+        let track_angle = track.forward_angle_at(self.pose.x_texel(), self.pose.y_texel());
+        let facing_err = angle_diff_i8(self.angle_u8(), track_angle).abs();
+        let moving_wrong_forward = facing_err >= 76 && self.pose.speed_q8 > 24;
+        let reversing_wrong = self.pose.speed_q8 < -40 && facing_err <= 52;
+        if moving_wrong_forward || reversing_wrong {
+            self.status.wrong_way_ticks = self
+                .status
+                .wrong_way_ticks
+                .saturating_add(1)
+                .min(WRONG_WAY_MAX_TICKS);
+        } else {
+            self.status.wrong_way_ticks = self.status.wrong_way_ticks.saturating_sub(3);
+        }
     }
 }
 
