@@ -335,13 +335,13 @@ mod tests {
             "DeluxeBurger must visibly show lettuce and tomato"
         );
 
-        // 5. Outer tiles around compact Level 1-1 render green Meadow exterior scenery
-        //    at consistent 1:1 scale (no chef size jumps across levels).
-        let exterior = sprites::sample_kitchen_tile_25d(
+        // 5. Exterior around compact Level 1-1 renders grass verge (`tx=0`), street (`tx=1..=2`),
+        //    and dining patio with bistro tables & seated guests (`tx=16..=18`).
+        let grass = sprites::sample_kitchen_tile_25d(
             lvl,
             sprites::TilePixel {
-                tx: 1,
-                ty: 1,
+                tx: 0,
+                ty: 0,
                 lx: 4,
                 ly: 4,
             },
@@ -349,9 +349,36 @@ mod tests {
             sprites::StoveState::Idle,
         );
         assert!(
-            exterior.green() > exterior.red() && exterior.green() > exterior.blue(),
-            "exterior tile around Level 1-1 should render green meadow scenery"
+            grass.green() > grass.red() && grass.green() > grass.blue(),
+            "grass verge should be green"
         );
+        let lane_mark = sprites::sample_kitchen_tile_25d(
+            lvl,
+            sprites::TilePixel {
+                tx: 1,
+                ty: 4,
+                lx: 15,
+                ly: 6,
+            },
+            0,
+            sprites::StoveState::Idle,
+        );
+        assert!(
+            lane_mark.red() > 200 && lane_mark.green() > 200 && lane_mark.blue() > 200,
+            "street center line should be bright white"
+        );
+        let table_plate = sprites::sample_kitchen_tile_25d(
+            lvl,
+            sprites::TilePixel {
+                tx: 17,
+                ty: 3,
+                lx: 5,
+                ly: 6,
+            },
+            0,
+            sprites::StoveState::Idle,
+        );
+        assert_eq!(table_plate, sprites::TEXT_WHITE);
     }
 
     #[test]

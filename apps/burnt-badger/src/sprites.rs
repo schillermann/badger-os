@@ -227,26 +227,12 @@ fn sample_biome_exterior(level: &LevelDef, tp: TilePixel, tick: u32) -> Color {
         || !is_exterior_wall(level, tp.tx - 1, tp.ty) && tp.lx < 2;
     let base = match level.biome {
         Biome::Meadow => {
-            // Lush meadow grass with subtle blades, bushes, and occasional wildflowers.
-            let hash = (tp.tx * 17 + tp.ty * 31) & 15;
-            if hash == 2 && (6..=8).contains(&tp.lx) && (6..=8).contains(&tp.ly) {
-                if tp.lx == 7 && tp.ly == 7 {
-                    TEXT_GOLD
-                } else {
-                    TEXT_WHITE
-                }
-            } else if hash == 9 && (5..=10).contains(&tp.lx) && (5..=10).contains(&tp.ly) {
-                if tp.ly <= 6 {
-                    Color::rgb(0x38, 0x8E, 0x3A)
-                } else {
-                    Color::rgb(0x28, 0x6E, 0x2C)
-                }
-            } else if (tp.lx + tp.ly * 3 + tp.tx * 5) % 11 == 0 {
-                Color::rgb(0x5E, 0xB4, 0x52)
-            } else if (tp.tx + tp.ty) % 2 == 0 {
-                Color::rgb(0x4E, 0x9E, 0x46)
+            if tp.tx <= 3 {
+                sample_street_side(tp)
+            } else if tp.tx >= 16 {
+                sample_dining_patio(tp, tick)
             } else {
-                Color::rgb(0x46, 0x94, 0x40)
+                sample_meadow_grass(tp)
             }
         }
         Biome::Harbor => {
@@ -281,6 +267,204 @@ fn sample_biome_exterior(level: &LevelDef, tp: TilePixel, tick: u32) -> Color {
     } else {
         base
     }
+}
+
+fn sample_meadow_grass(tp: TilePixel) -> Color {
+    let hash = (tp.tx * 17 + tp.ty * 31) & 15;
+    if hash == 2 && (6..=8).contains(&tp.lx) && (6..=8).contains(&tp.ly) {
+        if tp.lx == 7 && tp.ly == 7 {
+            TEXT_GOLD
+        } else {
+            TEXT_WHITE
+        }
+    } else if hash == 9 && (5..=10).contains(&tp.lx) && (5..=10).contains(&tp.ly) {
+        if tp.ly <= 6 {
+            Color::rgb(0x38, 0x8E, 0x3A)
+        } else {
+            Color::rgb(0x28, 0x6E, 0x2C)
+        }
+    } else if (tp.lx + tp.ly * 3 + tp.tx * 5) % 11 == 0 {
+        Color::rgb(0x5E, 0xB4, 0x52)
+    } else if (tp.tx + tp.ty) % 2 == 0 {
+        Color::rgb(0x4E, 0x9E, 0x46)
+    } else {
+        Color::rgb(0x46, 0x94, 0x40)
+    }
+}
+
+/// Left-side exterior: grass verge (`tx = 0`), asphalt street with dashed center line (`tx = 1..=2`),
+/// and cobblestone sidewalk (`tx = 3`).
+fn sample_street_side(tp: TilePixel) -> Color {
+    match tp.tx {
+        0 => sample_meadow_grass(tp),
+        1 | 2 => {
+            // Curb lines at outer edges of asphalt
+            if (tp.tx == 1 && tp.lx == 0) || (tp.tx == 2 && tp.lx == 15) {
+                return Color::rgb(0x76, 0x7A, 0x86);
+            }
+            // Dashed white center lane marking between tx=1 and tx=2
+            let on_center = (tp.tx == 1 && tp.lx == 15) || (tp.tx == 2 && tp.lx == 0);
+            if on_center && (3..=11).contains(&tp.ly) {
+                return Color::rgb(0xE8, 0xEC, 0xF2);
+            }
+            // Subtle asphalt grain
+            if (tp.lx * 3 + tp.ly * 5 + tp.ty * 7) % 19 == 0 {
+                Color::rgb(0x46, 0x4A, 0x58)
+            } else {
+                Color::rgb(0x3A, 0x3E, 0x4C)
+            }
+        }
+        _ => {
+            // Sidewalk tiles (`tx = 3`) with curb lip along `lx = 0..=1`
+            if tp.lx == 0 {
+                Color::rgb(0x7E, 0x7A, 0x70)
+            } else if tp.lx == 1 {
+                Color::rgb(0xD8, 0xD2, 0xC4)
+            } else if tp.ly == 0 || tp.lx == 8 {
+                Color::rgb(0xA6, 0x9E, 0x8E)
+            } else {
+                Color::rgb(0xC2, 0xBA, 0xA8)
+            }
+        }
+    }
+}
+
+/// Right-side exterior: cozy wooden bistro patio with 2.5D tables, chairs, and seated guests.
+fn sample_dining_patio(tp: TilePixel, tick: u32) -> Color {
+    // Grass/hedge border around the patio (`tx == 19` or top/bottom rows)
+    if tp.tx >= 19 || !(2..=7).contains(&tp.ty) {
+        return sample_meadow_grass(tp);
+    }
+
+    // Two dining sets at `ty == 3` and `ty == 6` (`tx = 16` left guest, `17` table, `18` right guest)
+    if tp.ty == 3 || tp.ty == 6 {
+        let is_top_set = tp.ty == 3;
+        if tp.tx == 17 {
+            if let Some(c) = sample_bistro_table(tp.lx, tp.ly, is_top_set) {
+                return c;
+            }
+        } else if tp.tx == 16 || tp.tx == 18 {
+            let facing_right = tp.tx == 16;
+            let shirt = match (is_top_set, facing_right) {
+                (true, true) => Color::rgb(0x3A, 0x88, 0xD8), // Blue guest
+                (true, false) => Color::rgb(0xE0, 0x52, 0x6A), // Rose guest
+                (false, true) => Color::rgb(0x8E, 0x54, 0xC8), // Purple guest
+                (false, false) => Color::rgb(0xE6, 0x8E, 0x2E), // Amber guest
+            };
+            if let Some(c) = sample_seated_guest(tp.lx, tp.ly, facing_right, shirt, tick) {
+                return c;
+            }
+        }
+    }
+
+    // Warm wooden patio planks
+    if tp.ly == 0 || tp.ly == 8 {
+        Color::rgb(0x9A, 0x72, 0x4A)
+    } else if (tp.tx + tp.ty) % 2 == 0 {
+        Color::rgb(0xC6, 0x9A, 0x68)
+    } else {
+        Color::rgb(0xBC, 0x90, 0x60)
+    }
+}
+
+fn sample_bistro_table(lx: i32, ly: i32, alt_cloth: bool) -> Option<Color> {
+    // 2.5D tabletop (`x = 1..15`, `y = 2..11`) + front table skirt & legs (`y = 11..15`)
+    if !(1..15).contains(&lx) || !(2..15).contains(&ly) {
+        return None;
+    }
+    // Table legs beneath skirt
+    if ly >= 12 {
+        return if lx == 2 || lx == 3 || lx == 12 || lx == 13 {
+            Some(Color::rgb(0x5A, 0x38, 0x1E))
+        } else {
+            None
+        };
+    }
+    if lx == 1 || lx == 14 || ly == 2 || ly == 11 {
+        return Some(OUTLINE);
+    }
+    // Tiny ceramic plate & drink on top of table
+    if (4..=6).contains(&lx) && (5..=7).contains(&ly) {
+        return Some(TEXT_WHITE);
+    }
+    if (10..=11).contains(&lx) && (4..=6).contains(&ly) {
+        return Some(if alt_cloth {
+            Color::rgb(0x56, 0xC8, 0xF4)
+        } else {
+            TEXT_GOLD
+        });
+    }
+    // Checkered bistro tablecloth (shaded on front lip `ly == 10`)
+    let check = ((lx / 2) + (ly / 2)) % 2 == 0;
+    let cloth = if check {
+        Color::rgb(0xF6, 0xF2, 0xEA)
+    } else if alt_cloth {
+        Color::rgb(0xD8, 0x3C, 0x3C)
+    } else {
+        Color::rgb(0x36, 0x8E, 0x52)
+    };
+    Some(if ly == 10 { darken(cloth, 36) } else { cloth })
+}
+
+fn sample_seated_guest(
+    lx: i32,
+    ly: i32,
+    facing_right: bool,
+    shirt: Color,
+    tick: u32,
+) -> Option<Color> {
+    // Mirror X so left-chair (`facing_right = true`) and right-chair share one clean sprite.
+    let x = if facing_right { lx } else { 15 - lx };
+    let bob = i32::from(((tick / 14) + u32::from(facing_right)) % 2 == 0);
+    let y = ly + bob;
+
+    // Wooden chair backrest behind guest (`x = 2..=4`, `y = 3..=12`)
+    if (2..=4).contains(&x) && (3..=12).contains(&ly) {
+        if x == 2 || ly == 3 || ly == 12 {
+            return Some(OUTLINE);
+        }
+        return Some(if x == 3 {
+            Color::rgb(0x9E, 0x68, 0x36)
+        } else {
+            Color::rgb(0x76, 0x4A, 0x24)
+        });
+    }
+    // Chair seat & front leg (`x = 4..=10`, `ly = 11..=13`)
+    if (4..=10).contains(&x) && (11..=13).contains(&ly) {
+        if ly == 13 {
+            return if x == 4 || x == 9 {
+                Some(Color::rgb(0x5A, 0x38, 0x1E))
+            } else {
+                None
+            };
+        }
+        return Some(if ly == 11 {
+            Color::rgb(0x9E, 0x68, 0x36)
+        } else {
+            OUTLINE
+        });
+    }
+    // Seated guest head (outlined badger/diner silhouette at `x = 5..=11`, `y = 2..=7`)
+    if (5..=11).contains(&x) && (2..=7).contains(&y) {
+        if x == 5 || x == 11 || y == 2 || y == 7 {
+            return Some(OUTLINE);
+        }
+        if x == 9 && y == 4 {
+            return Some(BADGER_NOSE); // eye looking toward table
+        }
+        if (7..=8).contains(&x) && y <= 5 {
+            return Some(BADGER_DARK); // badger stripe
+        }
+        return Some(BADGER_LIGHT);
+    }
+    // Seated guest torso (`x = 5..=11`, `y = 8..=11`)
+    if (5..=11).contains(&x) && (8..=11).contains(&y) {
+        if x == 5 || x == 11 || y == 11 {
+            return Some(OUTLINE);
+        }
+        return Some(if x <= 7 { brighten(shirt, 20) } else { shirt });
+    }
+    None
 }
 
 fn sample_wall_25d(biome: Biome, lx: i32, ly: i32) -> Color {
