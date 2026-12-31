@@ -13,7 +13,7 @@ use crate::entity::{
     MAX_HAZARDS, MAX_PLAYERS,
 };
 use crate::math::LcgRng;
-use crate::mode7::{RaceScene, BADGER_KART_SURFACE_ID};
+use crate::mode7::{FrameSpriteCache, RaceScene, BADGER_KART_SURFACE_ID};
 use crate::sound::{BadgerKartSynth, KartSfx};
 use crate::track::{TrackId, TrackMap, MAX_ITEM_BOXES};
 use crate::ui::BadgerKartUi;
@@ -270,6 +270,12 @@ pub struct BadgerKartSession {
     next_finish_order: u8,
     bump_sfx_cooldown: u8,
     lightning_flash_ticks: u8,
+    celebration_ticks: u8,
+    new_record_ticks: u8,
+    race_ticks: u32,
+    lap_start_ticks: u32,
+    best_lap_ticks: [Option<u32>; 4],
+    sprite_cache: FrameSpriteCache,
     pads: GamepadBank,
     keys: KeyboardDriver,
     clock: RaceClock,
@@ -302,7 +308,7 @@ impl BadgerKartSession {
             Kart::on_grid(2, controllers[2], &track, 0),
             Kart::on_grid(3, controllers[3], &track, 0),
         ];
-        Self {
+        let mut session = Self {
             language,
             phase: GamePhase::Setup,
             setup_focus: SetupRow::Track,
@@ -315,12 +321,20 @@ impl BadgerKartSession {
             next_finish_order: 1,
             bump_sfx_cooldown: 0,
             lightning_flash_ticks: 0,
+            celebration_ticks: 0,
+            new_record_ticks: 0,
+            race_ticks: 0,
+            lap_start_ticks: 0,
+            best_lap_ticks: [None; 4],
+            sprite_cache: FrameSpriteCache::empty(),
             pads,
             keys: KeyboardDriver::default(),
             clock: RaceClock::default(),
             rng: LcgRng::new(0xBAD6_E747),
             synth: BadgerKartSynth::new(),
-        }
+        };
+        session.refresh_sprite_cache();
+        session
     }
 
     #[must_use]
@@ -360,6 +374,31 @@ impl BadgerKartSession {
     #[must_use]
     pub const fn sound_on(&self) -> bool {
         self.synth.toggle_state().is_on()
+    }
+
+    /// Best recorded P1 lap time in milliseconds for circuit `id`, if any lap has been completed.
+    #[must_use]
+    pub const fn best_lap_ms(&self, id: TrackId) -> Option<u32> {
+        match self.best_lap_ticks[id.index()] {
+            Some(ticks) => Some(ticks.saturating_mul(STEP_INTERVAL_MS as u32)),
+            None => None,
+        }
+    }
+
+    /// Elapsed time in milliseconds for the current race.
+    #[must_use]
+    pub const fn current_race_ms(&self) -> u32 {
+        self.race_ticks.saturating_mul(STEP_INTERVAL_MS as u32)
+    }
+
+    /// Returns `true` when finish-line celebration (confetti + hype cheering) is active.
+    #[must_use]
+    pub const fn celebration_active(&self) -> bool {
+        self.celebration_ticks > 0
+            || matches!(
+                self.phase,
+                GamePhase::RaceOver { .. } | GamePhase::CupOver { .. }
+            )
     }
 
     /// Number of human players currently assigned (`1..=4`).
@@ -481,7 +520,15 @@ impl BadgerKartSession {
         }
     }
 
-    fn scene(&self) -> RaceScene<'_> {
+    fn build_scene_uncached(&self) -> RaceScene<'_> {
+        let celebration = if matches!(
+            self.phase,
+            GamePhase::RaceOver { .. } | GamePhase::CupOver { .. }
+        ) {
+            self.celebration_ticks.max(1)
+        } else {
+            self.celebration_ticks
+        };
         RaceScene::new(
             &self.track,
             &self.karts,
@@ -493,6 +540,17 @@ impl BadgerKartSession {
             self.human_player_count(),
         )
         .with_lightning_flash(self.lightning_flash_ticks)
+        .with_celebration(celebration)
+        .with_new_record(self.new_record_ticks)
+    }
+
+    fn scene(&self) -> RaceScene<'_> {
+        self.build_scene_uncached()
+            .with_sprite_cache(&self.sprite_cache)
+    }
+
+    fn refresh_sprite_cache(&mut self) {
+        self.sprite_cache = self.build_scene_uncached().build_sprite_cache();
     }
 
     fn reset_grid(&mut self, keep_cup_points: bool) {
@@ -509,8 +567,13 @@ impl BadgerKartSession {
         self.item_box_cooldowns = [0; MAX_ITEM_BOXES];
         self.next_finish_order = 1;
         self.lightning_flash_ticks = 0;
+        self.celebration_ticks = 0;
+        self.new_record_ticks = 0;
+        self.race_ticks = 0;
+        self.lap_start_ticks = 0;
         self.keys.reset();
         self.synth.set_track(self.track.id());
+        self.refresh_sprite_cache();
     }
 
     fn step_simulation(&mut self) {
@@ -538,8 +601,11 @@ impl BadgerKartSession {
         }
 
         self.keys.decay();
+        self.race_ticks = self.race_ticks.saturating_add(1);
         self.bump_sfx_cooldown = self.bump_sfx_cooldown.saturating_sub(1);
         self.lightning_flash_ticks = self.lightning_flash_ticks.saturating_sub(1);
+        self.celebration_ticks = self.celebration_ticks.saturating_sub(1);
+        self.new_record_ticks = self.new_record_ticks.saturating_sub(1);
         for cd in &mut self.item_box_cooldowns {
             *cd = cd.saturating_sub(1);
         }
@@ -583,16 +649,23 @@ impl BadgerKartSession {
                 }
                 if ev.lap_completed {
                     self.synth.play(KartSfx::LapFanfare);
+                    self.record_p1_lap_time();
+                    self.celebration_ticks = 90;
                 }
                 if ev.finished {
                     self.synth.play(KartSfx::FinishFanfare);
+                    self.record_p1_lap_time();
+                    self.celebration_ticks = 90;
                 }
+            } else if ev.finished && self.karts[slot].controller().is_human() {
+                self.celebration_ticks = 90;
             }
         }
 
         self.resolve_kart_bumps();
         self.collect_item_boxes();
         self.step_hazards();
+        self.refresh_sprite_cache();
 
         self.synth.update_engine(
             self.karts[0].speed_q8(),
@@ -607,6 +680,20 @@ impl BadgerKartSession {
             .all(Kart::finished)
         {
             self.conclude_race();
+        }
+    }
+
+    fn record_p1_lap_time(&mut self) {
+        let lap_ticks = self.race_ticks.saturating_sub(self.lap_start_ticks).max(1);
+        self.lap_start_ticks = self.race_ticks;
+        let idx = self.track.id().index();
+        let is_record = match self.best_lap_ticks[idx] {
+            Some(prev) => lap_ticks < prev,
+            None => true,
+        };
+        if is_record {
+            self.best_lap_ticks[idx] = Some(lap_ticks);
+            self.new_record_ticks = 75;
         }
     }
 
@@ -1187,6 +1274,7 @@ impl ArcadeGame for BadgerKartSession {
             for (idx, kart) in self.karts.iter_mut().enumerate() {
                 kart.reassign_controller(controllers[idx]);
             }
+            self.refresh_sprite_cache();
         }
     }
 }
@@ -1501,5 +1589,43 @@ mod tests {
             seen.iter().all(|&s| s),
             "all 8 Super Mario Kart-inspired items must be rollable across ranks: {seen:?}"
         );
+    }
+
+    #[test]
+    fn best_lap_record_tracks_fastest_lap_per_circuit() {
+        let mut game = BadgerKartSession::new();
+        game.start_racing_now();
+        assert_eq!(game.best_lap_ms(TrackId::BadgerCircuit), None);
+        assert!(!game.celebration_active());
+
+        // First lap: 300 ticks (~9.9 s) sets the initial record.
+        game.race_ticks = 300;
+        game.record_p1_lap_time();
+        assert_eq!(
+            game.best_lap_ms(TrackId::BadgerCircuit),
+            Some(300 * STEP_INTERVAL_MS as u32)
+        );
+        assert!(game.new_record_ticks > 0);
+
+        // Slower second lap (350 ticks) must NOT overwrite the best lap.
+        game.new_record_ticks = 0;
+        game.race_ticks = 650;
+        game.record_p1_lap_time();
+        assert_eq!(
+            game.best_lap_ms(TrackId::BadgerCircuit),
+            Some(300 * STEP_INTERVAL_MS as u32)
+        );
+        assert_eq!(game.new_record_ticks, 0);
+
+        // Faster third lap (240 ticks) beats the record and re-triggers the REC! badge.
+        game.race_ticks = 890;
+        game.record_p1_lap_time();
+        assert_eq!(
+            game.best_lap_ms(TrackId::BadgerCircuit),
+            Some(240 * STEP_INTERVAL_MS as u32)
+        );
+        assert!(game.new_record_ticks > 0);
+        // Other circuits remain untouched.
+        assert_eq!(game.best_lap_ms(TrackId::FrostLake), None);
     }
 }

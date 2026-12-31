@@ -9,27 +9,35 @@ use crate::entity::{
 };
 use crate::math::{angle_diff_i8, cos_q10_fine, sin_q10_fine, POS_SHIFT, TRIG_SHIFT};
 use crate::track::{
-    TileKind, TrackMap, TrackTheme, MAX_ITEM_BOXES, SURFACE_HEIGHT, SURFACE_WIDTH, WORLD_TEXELS,
+    FinishGantry, TileKind, TrackId, TrackMap, TrackTheme, MAX_ITEM_BOXES, SURFACE_HEIGHT,
+    SURFACE_WIDTH, WORLD_TEXELS,
 };
 
 /// Stable capability-gated [`badger_compositor::UiNode::MediaSurface`] ID (`"BKRT"`).
 pub const BADGER_KART_SURFACE_ID: u32 = 0x424B_5254;
 
 const DIVIDER_COLOR: Color = Color::rgb(18, 22, 36);
-const MAX_VISIBLE_SPRITES: usize = 36;
+const MAX_VISIBLE_SPRITES: usize = 48;
 /// Distance in world texels between the trailing Mode-7 camera and the player's kart.
 ///
-/// Chosen so the player's world position projects to `bottom_y ≈ vp.h - 10 * scale` on the
-/// Mode-7 perspective floor across 1P (`320×180`), 2P (`320×89`), and 4P (`159×89`) viewports.
-const CAMERA_TRAIL_TEXELS: i32 = 26;
-const CAMERA_HEIGHT_TEXELS: i32 = 24;
-/// World-space kart billboard dimensions in texels (projects to 48×40 in 1P at `CAMERA_TRAIL_TEXELS`).
+/// Chosen together with `CAMERA_HEIGHT_TEXELS` so the player's world position projects to
+/// `bottom_y ≈ vp.h - 10 * scale` while keeping road hazards directly ahead visible over the
+/// player's nose across 1P (`320×180`), 2P (`320×89`), and 4P (`159×89`) viewports.
+const CAMERA_TRAIL_TEXELS: i32 = 28;
+const CAMERA_HEIGHT_TEXELS: i32 = 26;
+/// World-space kart billboard dimensions in texels (projects to ~44×37 in 1P at `CAMERA_TRAIL_TEXELS`).
 const KART_BASE_W: i32 = 12;
 const KART_BASE_H: i32 = 10;
 /// Distance in world texels behind a kart where its held item trails.
 const HELD_ITEM_TRAIL_TEXELS: i32 = 4;
 /// World-space billboard size in texels for a kart's trailing held item.
 const HELD_ITEM_BASE_SIZE: i32 = 5;
+/// World-space height in texels of the start/finish overhead gantry and banner clearance.
+const GANTRY_TOTAL_H: i32 = 44;
+const GANTRY_BAR_BOT_H: i32 = 30;
+/// World-space billboard dimensions in texels for a trackside cheering spectator cluster.
+const SPECTATOR_BASE_W: i32 = 24;
+const SPECTATOR_BASE_H: i32 = 18;
 
 /// Immutable snapshot of race state needed to render a scanline or pixel.
 #[derive(Clone, Copy)]
@@ -43,6 +51,9 @@ pub struct RaceScene<'a> {
     countdown_stage: u8,
     human_count: u8,
     lightning_flash: u8,
+    celebration_ticks: u8,
+    new_record_ticks: u8,
+    sprite_cache: Option<&'a FrameSpriteCache>,
 }
 
 impl<'a> RaceScene<'a> {
@@ -69,6 +80,9 @@ impl<'a> RaceScene<'a> {
             countdown_stage,
             human_count,
             lightning_flash: 0,
+            celebration_ticks: 0,
+            new_record_ticks: 0,
+            sprite_cache: None,
         }
     }
 
@@ -76,6 +90,36 @@ impl<'a> RaceScene<'a> {
     pub const fn with_lightning_flash(mut self, ticks: u8) -> Self {
         self.lightning_flash = ticks;
         self
+    }
+
+    #[must_use]
+    pub const fn with_celebration(mut self, ticks: u8) -> Self {
+        self.celebration_ticks = ticks;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_new_record(mut self, ticks: u8) -> Self {
+        self.new_record_ticks = ticks;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_sprite_cache(mut self, cache: &'a FrameSpriteCache) -> Self {
+        self.sprite_cache = Some(cache);
+        self
+    }
+
+    /// Precomputes depth-sorted projected sprites once per active viewport for the entire frame.
+    #[must_use]
+    pub fn build_sprite_cache(&self) -> FrameSpriteCache {
+        let mut cache = FrameSpriteCache::empty();
+        let (viewports, vp_count) = self.viewports();
+        for (idx, vp) in viewports[..vp_count].iter().enumerate() {
+            let cam = Mode7Camera::trailing(*vp, &self.karts[vp.kart_slot]);
+            cache.viewports[idx] = self.collect_projected_sprites(cam);
+        }
+        cache
     }
 }
 
@@ -278,15 +322,32 @@ impl KartView {
     }
 }
 
+/// Screen-space perspective projection of the overhead start/finish gantry arch.
+#[derive(Clone, Copy)]
+struct ProjectedGantry {
+    sx0: i32,
+    sx1: i32,
+    top_y0: i32,
+    top_y1: i32,
+    bar_bot_y0: i32,
+    bar_bot_y1: i32,
+    ground_y0: i32,
+    ground_y1: i32,
+    u0_q8: i32,
+    u1_q8: i32,
+}
+
 #[derive(Clone, Copy)]
 enum SpriteKind {
-    Kart(KartSprite),
+    Kart(u8),
     HeldItem(ItemKind),
     ItemBox,
     Banana,
     BadgerShell,
     RedShell,
     Prop(u8),
+    Spectators(u8),
+    FinishGantry,
 }
 
 #[derive(Clone, Copy)]
@@ -298,6 +359,59 @@ struct ProjectedSprite {
     height: i32,
     depth: i32,
     kind: SpriteKind,
+}
+
+impl ProjectedSprite {
+    const PLACEHOLDER: Self = Self {
+        sx: 0,
+        ground_y: 0,
+        bottom_y: 0,
+        half_w: 0,
+        height: 0,
+        depth: 0,
+        kind: SpriteKind::ItemBox,
+    };
+}
+
+/// Depth-sorted projected sprites + optional finish gantry for one viewport.
+#[derive(Clone, Copy)]
+struct ViewportSprites {
+    sprites: [ProjectedSprite; MAX_VISIBLE_SPRITES],
+    count: usize,
+    gantry: Option<ProjectedGantry>,
+}
+
+impl ViewportSprites {
+    const fn empty() -> Self {
+        Self {
+            sprites: [ProjectedSprite::PLACEHOLDER; MAX_VISIBLE_SPRITES],
+            count: 0,
+            gantry: None,
+        }
+    }
+
+    fn as_slice(&self) -> &[ProjectedSprite] {
+        &self.sprites[..self.count]
+    }
+}
+
+/// Precomputed per-viewport depth-sorted billboard sprites for one simulation frame.
+///
+/// Built once per tick via [`RaceScene::build_sprite_cache`] so scanline rendering on
+/// constrained targets (e.g. Raspberry Pi Zero ARMv6) skips repeating 180× per-frame
+/// projections and depth sorts.
+#[derive(Clone, Copy)]
+pub struct FrameSpriteCache {
+    viewports: [ViewportSprites; 4],
+}
+
+impl FrameSpriteCache {
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            viewports: [ViewportSprites::empty(); 4],
+        }
+    }
 }
 
 /// Immutable Mode-7 trailing camera serving as the single projection source of truth for
@@ -433,6 +547,88 @@ impl Mode7Camera {
             kind,
         })
     }
+
+    fn project_gantry(&self, gantry: FinishGantry) -> Option<(ProjectedSprite, ProjectedGantry)> {
+        const NEAR_CLIP: i32 = 10;
+        const FAR_CLIP: i32 = 420;
+
+        let dlx = gantry.left_x - self.x_tex;
+        let dly = gantry.left_y - self.y_tex;
+        let mut f0 = (dlx * self.cos_a + dly * self.sin_a) >> TRIG_SHIFT;
+        let mut l0 = (-dlx * self.sin_a + dly * self.cos_a) >> TRIG_SHIFT;
+        let mut u0 = 0i32;
+
+        let drx = gantry.right_x - self.x_tex;
+        let dry = gantry.right_y - self.y_tex;
+        let mut f1 = (drx * self.cos_a + dry * self.sin_a) >> TRIG_SHIFT;
+        let mut l1 = (-drx * self.sin_a + dry * self.cos_a) >> TRIG_SHIFT;
+        let mut u1 = 256i32;
+
+        if (f0 < NEAR_CLIP && f1 < NEAR_CLIP) || (f0 > FAR_CLIP && f1 > FAR_CLIP) {
+            return None;
+        }
+        if f0 < NEAR_CLIP {
+            let denom = (f1 - f0).max(1);
+            let t = NEAR_CLIP - f0;
+            l0 += ((l1 - l0) * t) / denom;
+            u0 += ((u1 - u0) * t) / denom;
+            f0 = NEAR_CLIP;
+        } else if f1 < NEAR_CLIP {
+            let denom = (f0 - f1).max(1);
+            let t = NEAR_CLIP - f1;
+            l1 += ((l0 - l1) * t) / denom;
+            u1 += ((u0 - u1) * t) / denom;
+            f1 = NEAR_CLIP;
+        }
+
+        let project_post = |fwd: i32, lat: i32| -> (i32, i32, i32, i32) {
+            let half_span =
+                ((fwd * (self.vp.w as i32) * 58) / ((self.vp.h as i32) * 100).max(1)).max(1);
+            let sx = (self.vp.w as i32 / 2) + (lat * (self.vp.w as i32 / 2)) / half_span;
+            let ground_y = (self.horizon_y as i32) + (CAMERA_HEIGHT_TEXELS * self.focal) / fwd - 1;
+            let bar_bot_y = ground_y - (GANTRY_BAR_BOT_H * self.focal) / fwd;
+            let top_y = ground_y - (GANTRY_TOTAL_H * self.focal) / fwd;
+            (sx, top_y, bar_bot_y, ground_y)
+        };
+
+        let (mut sx0, mut top_y0, mut bar_bot_y0, mut ground_y0) = project_post(f0, l0);
+        let (mut sx1, mut top_y1, mut bar_bot_y1, mut ground_y1) = project_post(f1, l1);
+        if sx0 > sx1 {
+            core::mem::swap(&mut sx0, &mut sx1);
+            core::mem::swap(&mut top_y0, &mut top_y1);
+            core::mem::swap(&mut bar_bot_y0, &mut bar_bot_y1);
+            core::mem::swap(&mut ground_y0, &mut ground_y1);
+            core::mem::swap(&mut u0, &mut u1);
+        }
+        if sx1 <= sx0 || sx1 < 0 || sx0 >= self.vp.w as i32 {
+            return None;
+        }
+
+        let depth = (f0 + f1) / 2;
+        let max_gnd = ground_y0.max(ground_y1);
+        let span = ProjectedGantry {
+            sx0,
+            sx1,
+            top_y0,
+            top_y1,
+            bar_bot_y0,
+            bar_bot_y1,
+            ground_y0,
+            ground_y1,
+            u0_q8: u0,
+            u1_q8: u1,
+        };
+        let sprite = ProjectedSprite {
+            sx: (sx0 + sx1) / 2,
+            ground_y: max_gnd,
+            bottom_y: max_gnd,
+            half_w: (sx1 - sx0) / 2,
+            height: 0,
+            depth,
+            kind: SpriteKind::FinishGantry,
+        };
+        Some((sprite, span))
+    }
 }
 
 impl<'a> RaceScene<'a> {
@@ -450,7 +646,7 @@ impl<'a> RaceScene<'a> {
         let (viewports, vp_count) = self.viewports();
         let theme = self.track.theme();
 
-        for vp in &viewports[..vp_count] {
+        for (vp_idx, vp) in viewports[..vp_count].iter().enumerate() {
             if y < vp.y || y >= vp.y + vp.h {
                 continue;
             }
@@ -465,6 +661,7 @@ impl<'a> RaceScene<'a> {
             let local_x0 = seg_start - vp.x;
             let local_y = y - vp.y;
             self.render_viewport_row(
+                vp_idx,
                 *vp,
                 &theme,
                 local_x0,
@@ -474,9 +671,8 @@ impl<'a> RaceScene<'a> {
         }
 
         // Global shared track minimap overlay (1P bottom-right, 2P right-middle, 3–4P centered).
-        TrackMinimap::for_human_count(self.human_count).draw_row(
-            self.track, self.karts, x_start, y, out,
-        );
+        TrackMinimap::for_human_count(self.human_count)
+            .draw_row(self.track, self.karts, x_start, y, out);
     }
 
     /// Samples a single pixel at `(x, y)` (delegates to a 1-pixel scanline call).
@@ -565,6 +761,7 @@ impl<'a> RaceScene<'a> {
 
     fn render_viewport_row(
         &self,
+        vp_idx: usize,
         vp: Viewport,
         theme: &TrackTheme,
         local_x0: u32,
@@ -585,42 +782,38 @@ impl<'a> RaceScene<'a> {
             }
         }
 
-        // 2. Depth-sorted billboard sprites (ALL karts including player, item boxes, hazards, props).
-        let (sprites, sprite_count) = self.collect_projected_sprites(cam);
-        draw_billboard_sprites_row(
-            &sprites[..sprite_count],
-            local_x0,
-            local_y,
-            theme,
-            self.tick,
-            dst,
-        );
+        // 2. Depth-sorted billboard sprites (uses precomputed per-frame cache when available).
+        let uncached;
+        let projected = if let Some(cache) = self.sprite_cache {
+            &cache.viewports[vp_idx]
+        } else {
+            uncached = self.collect_projected_sprites(cam);
+            &uncached
+        };
+        self.draw_billboard_sprites_row(projected, cam, local_x0, local_y, theme, dst);
 
-        // 3. Crisp per-viewport micro-HUD (rank, lap, start traffic light, wrong-way marshal).
+        // 3. SNES-style edge speedlines while boosting or starred.
+        if kart.boost_ticks() > 0 || kart.is_starred() {
+            draw_boost_speedlines_row(vp, cam.horizon_y, self.tick, local_x0, local_y, dst);
+        }
+
+        // 4. Celebratory confetti shower on lap completion / race finish.
+        if self.celebration_ticks > 0 {
+            draw_confetti_row(vp, self.tick, local_x0, local_y, dst);
+        }
+
+        // 5. Crisp per-viewport micro-HUD (rank, lap, record badge, traffic light, marshal).
         self.draw_viewport_hud_row(vp, kart, local_x0, local_y, dst);
     }
 
-    fn collect_projected_sprites(
-        &self,
-        cam: Mode7Camera,
-    ) -> ([ProjectedSprite; MAX_VISIBLE_SPRITES], usize) {
-        let placeholder = ProjectedSprite {
-            sx: 0,
-            ground_y: 0,
-            bottom_y: 0,
-            half_w: 0,
-            height: 0,
-            depth: 0,
-            kind: SpriteKind::ItemBox,
-        };
-        let mut list = [placeholder; MAX_VISIBLE_SPRITES];
-        let mut count = 0usize;
+    fn collect_projected_sprites(&self, cam: Mode7Camera) -> ViewportSprites {
+        let mut out = ViewportSprites::empty();
 
         let mut push = |spr: Option<ProjectedSprite>| {
             if let Some(s) = spr {
-                if count < MAX_VISIBLE_SPRITES {
-                    list[count] = s;
-                    count += 1;
+                if out.count < MAX_VISIBLE_SPRITES {
+                    out.sprites[out.count] = s;
+                    out.count += 1;
                 }
             }
         };
@@ -630,7 +823,6 @@ impl<'a> RaceScene<'a> {
         let bob = ((self.tick / 6) & 1) as u8;
         for (slot, k) in self.karts.iter().enumerate() {
             let is_player = slot == cam.vp.kart_slot;
-            let sprite = KartSprite::for_camera(k, is_player, cam.angle_u8, self.tick);
             let (base_w, base_h) = if k.is_shrunk() {
                 ((KART_BASE_W * 2) / 3, (KART_BASE_H * 2) / 3)
             } else {
@@ -643,7 +835,7 @@ impl<'a> RaceScene<'a> {
                 base_w,
                 base_h,
                 k.hop_z(),
-                SpriteKind::Kart(sprite),
+                SpriteKind::Kart(slot as u8),
             ) {
                 if is_player && k.drifting() != 0 {
                     spr.sx += i32::from(k.drifting()) * (spr.half_w / 4).max(2);
@@ -708,14 +900,39 @@ impl<'a> RaceScene<'a> {
             }
         }
 
-        // Active hazards (bananas & shells).
+        // Active hazards (bananas & shells, including drop-arcs and post-hit flings).
         for hazard in self.hazards.iter().flatten() {
-            let kind = match hazard.kind() {
-                HazardKind::Banana => SpriteKind::Banana,
-                HazardKind::BadgerShell => SpriteKind::BadgerShell,
-                HazardKind::RedShell => SpriteKind::RedShell,
+            let (size, kind) = match hazard.kind() {
+                HazardKind::Banana => (10, SpriteKind::Banana),
+                HazardKind::BadgerShell => (9, SpriteKind::BadgerShell),
+                HazardKind::RedShell => (9, SpriteKind::RedShell),
             };
-            push(cam.project(hazard.x_texel(), hazard.y_texel(), 8, 8, 0, kind));
+            push(cam.project(
+                hazard.x_texel(),
+                hazard.y_texel(),
+                size,
+                size,
+                hazard.z_lift(),
+                kind,
+            ));
+        }
+
+        // Start/finish overhead gantry arch.
+        if let Some((spr, span)) = cam.project_gantry(self.track.finish_gantry()) {
+            out.gantry = Some(span);
+            push(Some(spr));
+        }
+
+        // Cheering spectator clusters flanking the start/finish straight.
+        for stand in self.track.spectators() {
+            push(cam.project(
+                stand.x,
+                stand.y,
+                SPECTATOR_BASE_W,
+                SPECTATOR_BASE_H,
+                0,
+                SpriteKind::Spectators(stand.variant),
+            ));
         }
 
         // Trackside scenery props.
@@ -724,17 +941,17 @@ impl<'a> RaceScene<'a> {
         }
 
         // Insertion sort back-to-front (largest depth drawn first).
-        for i in 1..count {
-            let cur = list[i];
+        for i in 1..out.count {
+            let cur = out.sprites[i];
             let mut j = i;
-            while j > 0 && list[j - 1].depth < cur.depth {
-                list[j] = list[j - 1];
+            while j > 0 && out.sprites[j - 1].depth < cur.depth {
+                out.sprites[j] = out.sprites[j - 1];
                 j -= 1;
             }
-            list[j] = cur;
+            out.sprites[j] = cur;
         }
 
-        (list, count)
+        out
     }
 
     fn draw_viewport_hud_row(
@@ -773,6 +990,15 @@ impl<'a> RaceScene<'a> {
                 TOTAL_LAPS,
                 dst,
             );
+        }
+
+        // Brief "REC!" gold badge beneath P1's rank/lap pill when a new best lap record is set.
+        if self.new_record_ticks > 0
+            && vp.kart_slot == 0
+            && ((self.tick / 6) & 1) == 0
+            && (16..24).contains(&local_y)
+        {
+            draw_record_badge_row(local_x0, local_y, pill_x, 16, dst);
         }
 
         // Center countdown traffic light bar (3 - 2 - 1 - GO!).
@@ -814,6 +1040,120 @@ impl<'a> RaceScene<'a> {
             }
         } else if self.countdown_stage == 0 && kart.is_wrong_way() {
             draw_wrong_way_marshal_row(vp, self.tick, local_x0, local_y, dst);
+        }
+    }
+    fn draw_billboard_sprites_row(
+        &self,
+        projected: &ViewportSprites,
+        cam: Mode7Camera,
+        local_x0: u32,
+        local_y: u32,
+        theme: &TrackTheme,
+        dst: &mut [Color],
+    ) {
+        let row_y = local_y as i32;
+        let row_x0 = local_x0 as i32;
+        let row_x1 = row_x0 + (dst.len() as i32);
+        let track_id = self.track.id();
+        let celebrating = self.celebration_ticks > 0;
+
+        for spr in projected.as_slice() {
+            if matches!(spr.kind, SpriteKind::FinishGantry) {
+                if let Some(gantry) = projected.gantry {
+                    draw_finish_gantry_row(
+                        gantry,
+                        row_x0,
+                        row_x1,
+                        row_y,
+                        track_id,
+                        theme,
+                        self.countdown_stage,
+                        self.tick,
+                        dst,
+                    );
+                }
+                continue;
+            }
+
+            // Ground shadow beneath karts, hovering held items, and track hazards (`ground_y`).
+            let shadow_spec = match spr.kind {
+                SpriteKind::Kart(_) if row_y >= spr.ground_y - 2 && row_y <= spr.ground_y + 1 => {
+                    Some(((spr.half_w / 8).max(1), 140u8))
+                }
+                SpriteKind::HeldItem(_) if row_y >= spr.ground_y - 1 && row_y <= spr.ground_y => {
+                    Some(((spr.half_w / 3).max(1), 110u8))
+                }
+                SpriteKind::Banana | SpriteKind::BadgerShell | SpriteKind::RedShell
+                    if row_y >= spr.ground_y - 1 && row_y <= spr.ground_y + 1 =>
+                {
+                    Some(((spr.half_w / 5).max(1), 145u8))
+                }
+                _ => None,
+            };
+            if let Some((inset, alpha)) = shadow_spec {
+                let sx0 = (spr.sx - spr.half_w + inset).max(row_x0);
+                let sx1 = (spr.sx + spr.half_w - inset).min(row_x1);
+                for px in sx0..sx1 {
+                    let i = (px - row_x0) as usize;
+                    dst[i] = blend_color(dst[i], Color::rgb(12, 14, 22), alpha);
+                }
+            }
+
+            let top_y = spr.bottom_y - spr.height;
+            if row_y < top_y || row_y >= spr.bottom_y {
+                continue;
+            }
+            let x_min = (spr.sx - spr.half_w).max(row_x0);
+            let x_max = (spr.sx + spr.half_w).min(row_x1);
+            if x_min >= x_max {
+                continue;
+            }
+            let w_full = (spr.half_w * 2).max(1);
+            let h_full = spr.height.max(1);
+            let v_norm = ((row_y - top_y) * 16) / h_full;
+            let left_x = spr.sx - spr.half_w;
+            match spr.kind {
+                SpriteKind::Kart(slot) => {
+                    let slot_idx = usize::from(slot) % MAX_PLAYERS;
+                    let is_player = slot_idx == cam.vp.kart_slot;
+                    let sprite = KartSprite::for_camera(
+                        &self.karts[slot_idx],
+                        is_player,
+                        cam.angle_u8,
+                        self.tick,
+                    );
+                    for sx_px in x_min..x_max {
+                        let u_norm = ((sx_px - left_x) * 16) / w_full;
+                        if let Some(c) = sprite.pixel(u_norm, v_norm) {
+                            dst[(sx_px - row_x0) as usize] = c;
+                        }
+                    }
+                }
+                SpriteKind::Spectators(variant) => {
+                    let crowd = SpectatorCrowdSprite::for_track_variant(
+                        track_id,
+                        variant,
+                        self.tick,
+                        celebrating,
+                    );
+                    for sx_px in x_min..x_max {
+                        let u_norm = ((sx_px - left_x) * 24) / w_full;
+                        if let Some(c) = crowd.pixel(u_norm, v_norm, theme) {
+                            dst[(sx_px - row_x0) as usize] = c;
+                        }
+                    }
+                }
+                other => {
+                    for sx_px in x_min..x_max {
+                        let u_norm = ((sx_px - left_x) * 16) / w_full;
+                        if let Some(c) =
+                            sample_billboard_pixel(other, u_norm, v_norm, theme, self.tick)
+                        {
+                            dst[(sx_px - row_x0) as usize] = c;
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -863,60 +1203,6 @@ fn render_sky_row(
     }
 }
 
-fn draw_billboard_sprites_row(
-    sprites: &[ProjectedSprite],
-    local_x0: u32,
-    local_y: u32,
-    theme: &TrackTheme,
-    tick: u32,
-    dst: &mut [Color],
-) {
-    let row_y = local_y as i32;
-    let row_x0 = local_x0 as i32;
-    let row_x1 = row_x0 + (dst.len() as i32);
-
-    for spr in sprites {
-        // Ground shadow beneath karts and hovering held items (stays grounded at `ground_y`).
-        let shadow_spec = match spr.kind {
-            SpriteKind::Kart(_) if row_y >= spr.ground_y - 2 && row_y <= spr.ground_y + 1 => {
-                Some(((spr.half_w / 8).max(1), 140u8))
-            }
-            SpriteKind::HeldItem(_) if row_y >= spr.ground_y - 1 && row_y <= spr.ground_y => {
-                Some(((spr.half_w / 3).max(1), 110u8))
-            }
-            _ => None,
-        };
-        if let Some((inset, alpha)) = shadow_spec {
-            let sx0 = (spr.sx - spr.half_w + inset).max(row_x0);
-            let sx1 = (spr.sx + spr.half_w - inset).min(row_x1);
-            for px in sx0..sx1 {
-                let i = (px - row_x0) as usize;
-                dst[i] = blend_color(dst[i], Color::rgb(12, 14, 22), alpha);
-            }
-        }
-
-        let top_y = spr.bottom_y - spr.height;
-        if row_y < top_y || row_y >= spr.bottom_y {
-            continue;
-        }
-        let x_min = (spr.sx - spr.half_w).max(row_x0);
-        let x_max = (spr.sx + spr.half_w).min(row_x1);
-        if x_min >= x_max {
-            continue;
-        }
-        let w_full = (spr.half_w * 2).max(1);
-        let h_full = spr.height.max(1);
-        let v_norm = ((row_y - top_y) * 16) / h_full;
-        let left_x = spr.sx - spr.half_w;
-        for sx_px in x_min..x_max {
-            let u_norm = ((sx_px - left_x) * 16) / w_full;
-            if let Some(c) = sample_billboard_pixel(spr.kind, u_norm, v_norm, theme, tick) {
-                dst[(sx_px - row_x0) as usize] = c;
-            }
-        }
-    }
-}
-
 fn sample_billboard_pixel(
     kind: SpriteKind,
     u: i32,
@@ -925,7 +1211,6 @@ fn sample_billboard_pixel(
     tick: u32,
 ) -> Option<Color> {
     match kind {
-        SpriteKind::Kart(sprite) => sprite.pixel(u, v),
         SpriteKind::HeldItem(item) => HeldItemSprite::new(item).pixel(u, v),
         SpriteKind::ItemBox => {
             if !(2..=13).contains(&u) || !(2..=13).contains(&v) {
@@ -953,20 +1238,7 @@ fn sample_billboard_pixel(
                 })
             }
         }
-        SpriteKind::Banana => {
-            if !(4..=11).contains(&u) || !(4..=14).contains(&v) {
-                return None;
-            }
-            if v >= 11 && (4..=11).contains(&u) {
-                Some(Color::rgb(250, 224, 34))
-            } else if (6..=9).contains(&u) && (6..=11).contains(&v) {
-                Some(Color::rgb(255, 238, 68))
-            } else if (7..=8).contains(&u) && v == 5 {
-                Some(Color::rgb(112, 74, 30))
-            } else {
-                None
-            }
-        }
+        SpriteKind::Banana => banana_peel_pixel(u, v),
         SpriteKind::BadgerShell => shell_billboard_pixel(
             u,
             v,
@@ -1015,6 +1287,7 @@ fn sample_billboard_pixel(
                 None
             }
         }
+        SpriteKind::Kart(_) | SpriteKind::Spectators(_) | SpriteKind::FinishGantry => None,
     }
 }
 
@@ -1075,19 +1348,25 @@ impl KartSprite {
             u
         };
 
-        if self.drifting != 0
-            && self.drift_charge > 4
-            && v >= 12
-            && (u <= 2 || u >= 13)
-            && ((self.tick + u as u32) & 1) == 0
-        {
-            return Some(if self.drift_charge >= 36 {
-                Color::rgb(255, 118, 22)
-            } else if self.drift_charge >= 18 {
-                Color::rgb(64, 212, 255)
-            } else {
-                Color::rgb(255, 246, 168)
-            });
+        if self.drifting != 0 && v >= 11 && (u <= 2 || u >= 13) {
+            if self.drift_charge > 4 && v >= 12 && ((self.tick + u as u32) & 1) == 0 {
+                return Some(if self.drift_charge >= 36 {
+                    Color::rgb(255, 118, 22)
+                } else if self.drift_charge >= 18 {
+                    Color::rgb(64, 212, 255)
+                } else {
+                    Color::rgb(255, 246, 168)
+                });
+            }
+            // Puffing tire drift smoke beside and behind the rear wheels.
+            let puff = ((u + v + (self.tick as i32 / 2)) & 3) == 0;
+            if puff && (u == 0 || u == 15 || v >= 14) {
+                return Some(if ((u + self.tick as i32) & 1) == 0 {
+                    Color::rgb(224, 230, 238)
+                } else {
+                    Color::rgb(176, 184, 198)
+                });
+            }
         }
 
         let base = match self.view {
@@ -1696,6 +1975,42 @@ fn draw_wrong_way_marshal_row(
     }
 }
 
+/// Grounded 16×16 banana peel sprite with high-contrast dark outline so dropped bananas
+/// remain unmistakably readable against asphalt, sand, snow, and night tracks.
+const BANANA_PEEL_SPRITE: [&[u8; 16]; 16] = [
+    b"................",
+    b"......oooo......",
+    b".....oBBBBoo....",
+    b".....oBYYBBo....",
+    b"......oYYo......",
+    b".....oYHHYo.....",
+    b"....oYHHYYGo....",
+    b"....oYHYYGGo....",
+    b"...oYHYYYYGGo...",
+    b"..oYYHYYYYGGoo..",
+    b".oYYoYHHYYGoYYo.",
+    b"oYYo.oYYYYo.oGGo",
+    b"oGGo.oYGGGo.oGGo",
+    b".oo..oGGGGoo.oo.",
+    b"......oooo......",
+    b"................",
+];
+
+#[inline]
+const fn banana_peel_pixel(u: i32, v: i32) -> Option<Color> {
+    if u < 0 || u >= 16 || v < 0 || v >= 16 {
+        return None;
+    }
+    match BANANA_PEEL_SPRITE[v as usize][u as usize] {
+        b'o' => Some(Color::rgb(28, 22, 18)),
+        b'B' => Some(Color::rgb(112, 68, 26)),
+        b'H' => Some(Color::rgb(255, 252, 148)),
+        b'Y' => Some(Color::rgb(255, 226, 36)),
+        b'G' => Some(Color::rgb(218, 168, 20)),
+        _ => None,
+    }
+}
+
 #[inline]
 const fn shell_billboard_pixel(
     u: i32,
@@ -1706,8 +2021,12 @@ const fn shell_billboard_pixel(
 ) -> Option<Color> {
     let dx = u - 8;
     let dy = v - 9;
-    if dx * dx + dy * dy > 28 {
+    let d2 = dx * dx + dy * dy;
+    if d2 > 36 {
         return None;
+    }
+    if d2 > 26 {
+        return Some(Color::rgb(22, 24, 32));
     }
     if dy < -1 && dx.abs() <= 2 {
         Some(highlight)
@@ -1715,6 +2034,491 @@ const fn shell_billboard_pixel(
         Some(rim)
     } else {
         Some(body)
+    }
+}
+
+/// Bold 40×6 pixel lettering (`"FINISH"`) centered on the start/finish overhead gantry banner.
+const FINISH_TEXT_ROWS: [&[u8; 40]; 6] = [
+    b"FFFFF..IIIII..N...N..IIIII..SSSSS..H...H",
+    b"F........I....NN..N....I....S......H...H",
+    b"FFFF.....I....N.N.N....I....SSSSS..HHHHH",
+    b"F........I....N..NN....I........S..H...H",
+    b"F........I....N...N....I........S..H...H",
+    b"F......IIIII..N...N..IIIII..SSSSS..H...H",
+];
+
+#[allow(clippy::too_many_arguments)]
+fn draw_finish_gantry_row(
+    g: ProjectedGantry,
+    row_x0: i32,
+    row_x1: i32,
+    row_y: i32,
+    track_id: TrackId,
+    theme: &TrackTheme,
+    countdown_stage: u8,
+    tick: u32,
+    dst: &mut [Color],
+) {
+    let min_top = g.top_y0.min(g.top_y1);
+    let max_gnd = g.ground_y0.max(g.ground_y1);
+    if row_y < min_top || row_y >= max_gnd {
+        return;
+    }
+    let x_min = g.sx0.max(row_x0);
+    let x_max = (g.sx1 + 1).min(row_x1);
+    if x_min >= x_max {
+        return;
+    }
+    let span = i64::from((g.sx1 - g.sx0).max(1));
+    let d_top = i64::from(g.top_y1 - g.top_y0);
+    let d_bar = i64::from(g.bar_bot_y1 - g.bar_bot_y0);
+    let d_gnd = i64::from(g.ground_y1 - g.ground_y0);
+    let d_u = i64::from(g.u1_q8 - g.u0_q8);
+
+    for px in x_min..x_max {
+        let dx = i64::from(px - g.sx0);
+        let top_y = g.top_y0 + ((dx * d_top) / span) as i32;
+        let ground_y = g.ground_y0 + ((dx * d_gnd) / span) as i32;
+        if row_y < top_y || row_y >= ground_y {
+            continue;
+        }
+        let bar_bot_y = g.bar_bot_y0 + ((dx * d_bar) / span) as i32;
+        let u_q8 = (g.u0_q8 + ((dx * d_u) / span) as i32).clamp(0, 256);
+
+        let color = if row_y < bar_bot_y {
+            let bu = ((u_q8 * 64) / 257).clamp(0, 63);
+            let bar_h = (bar_bot_y - top_y).max(1);
+            let bv = (((row_y - top_y) * 12) / bar_h).clamp(0, 11);
+            Some(finish_gantry_banner_pixel(
+                bu,
+                bv,
+                track_id,
+                theme,
+                countdown_stage,
+                tick,
+            ))
+        } else if u_q8 <= 20 || u_q8 >= 236 {
+            let pillar_h = (ground_y - bar_bot_y).max(1);
+            let pv = (((row_y - bar_bot_y) * 16) / pillar_h).clamp(0, 15);
+            let edge = u_q8 <= 3
+                || u_q8 >= 253
+                || (18..=20).contains(&u_q8)
+                || (236..=238).contains(&u_q8);
+            Some(if edge || pv >= 14 {
+                Color::rgb(26, 30, 42)
+            } else if matches!(track_id, TrackId::StarlightRaceway) {
+                if (((pv >> 1) + (tick as i32 / 6)) & 1) == 0 {
+                    theme.curb_a
+                } else {
+                    theme.curb_b
+                }
+            } else if (pv & 2) == 0 {
+                theme.curb_a
+            } else {
+                theme.curb_b
+            })
+        } else {
+            None
+        };
+
+        if let Some(c) = color {
+            dst[(px - row_x0) as usize] = c;
+        }
+    }
+}
+
+#[inline]
+const fn finish_gantry_banner_pixel(
+    bu: i32,
+    bv: i32,
+    track_id: TrackId,
+    theme: &TrackTheme,
+    countdown_stage: u8,
+    tick: u32,
+) -> Color {
+    // Top truss: integrated 3-lamp countdown traffic light during 3-2-1-GO!, otherwise chasing
+    // track-themed stadium lamps (with snowdrift frost on Frost Lake).
+    if bv == 0 {
+        if countdown_stage > 0 && countdown_stage <= 4 {
+            let lamp_idx = if bu >= 16 && bu <= 22 {
+                Some(0u8)
+            } else if bu >= 29 && bu <= 35 {
+                Some(1u8)
+            } else if bu >= 42 && bu <= 48 {
+                Some(2u8)
+            } else {
+                None
+            };
+            if let Some(lamp) = lamp_idx {
+                return if countdown_stage == 4 {
+                    Color::rgb(48, 242, 92)
+                } else if lamp < countdown_stage {
+                    Color::rgb(248, 48, 48)
+                } else {
+                    Color::rgb(64, 36, 36)
+                };
+            }
+            return Color::rgb(26, 30, 42);
+        }
+        let lamp_slot = (bu & 7) == 3 || (bu & 7) == 4;
+        let lit = (((bu >> 3) + (tick as i32 / 6)) & 1) == 0;
+        if lamp_slot && lit {
+            return match track_id {
+                TrackId::BadgerCircuit => Color::rgb(255, 232, 120),
+                TrackId::DuneDrift => Color::rgb(255, 198, 72),
+                TrackId::FrostLake => Color::rgb(148, 238, 255),
+                TrackId::StarlightRaceway => {
+                    if ((bu >> 3) & 1) == 0 {
+                        Color::rgb(72, 244, 255)
+                    } else {
+                        Color::rgb(255, 72, 212)
+                    }
+                }
+            };
+        }
+        if matches!(track_id, TrackId::FrostLake) && ((bu & 3) != 0) {
+            return Color::rgb(238, 248, 255);
+        }
+        return Color::rgb(34, 40, 56);
+    }
+    // Bottom dark steel beam.
+    if bv == 11 {
+        return Color::rgb(26, 30, 42);
+    }
+    // High-contrast top and bottom checkered racing stripes (with Frost Lake snow trim).
+    if bv == 1 || bv == 10 {
+        if bv == 1 && matches!(track_id, TrackId::FrostLake) && ((bu + 1) & 7) < 3 {
+            return Color::rgb(240, 248, 255);
+        }
+        return if (((bu >> 1) ^ bv) & 1) == 0 {
+            Color::rgb(244, 246, 252)
+        } else {
+            Color::rgb(22, 24, 34)
+        };
+    }
+    // Left & right checkered racing flags.
+    if bu < 10 || bu >= 54 {
+        return if (((bu >> 1) ^ (bv >> 1)) & 1) == 0 {
+            Color::rgb(244, 246, 252)
+        } else {
+            Color::rgb(22, 24, 34)
+        };
+    }
+    // Vertical accent trim framing the center signboard.
+    if bu == 10 || bu == 53 {
+        if matches!(track_id, TrackId::StarlightRaceway) && ((tick / 4) & 1) == 1 {
+            return theme.curb_b;
+        }
+        return theme.curb_a;
+    }
+    // Centered "FINISH" lettering on dark stadium signboard.
+    if bv >= 3
+        && bv <= 8
+        && bu >= 12
+        && bu <= 51
+        && FINISH_TEXT_ROWS[(bv - 3) as usize][(bu - 12) as usize] != b'.'
+    {
+        return Color::rgb(248, 250, 255);
+    }
+    match track_id {
+        TrackId::DuneDrift => Color::rgb(46, 32, 24),
+        TrackId::FrostLake => Color::rgb(22, 38, 64),
+        TrackId::StarlightRaceway => Color::rgb(18, 14, 42),
+        TrackId::BadgerCircuit => Color::rgb(22, 28, 46),
+    }
+}
+
+/// Animated `24×16` pixel-art cheering spectator cluster (3 fans + waving pennant + track rail).
+#[derive(Clone, Copy)]
+struct SpectatorCrowdSprite {
+    frame: usize,
+    track_id: TrackId,
+    shirt_a: Color,
+    shirt_b: Color,
+    shirt_c: Color,
+    hat_a: Color,
+    hat_b: Color,
+    flag: Color,
+}
+
+impl SpectatorCrowdSprite {
+    /// 2-frame alternating cheering & jumping animation (`24×16` texels).
+    const FRAMES: [&'static [&'static [u8; 24]; 16]; 2] = [
+        // Frame 0: Outer fans jump with arms raised high; center fan waves pennant flag.
+        &[
+            b".S....S........F.S....S.",
+            b".SSKKSS..FFFF..P.SSKKSS.",
+            b"..KHHK...FFFF..P..KHHK..",
+            b"..KSSK....KK...P..KSSK..",
+            b"..KAAK...KCCK.SP..KBBK..",
+            b"..KAAK...KSSKSS...KBBK..",
+            b"..KAAK..SKDDKK....KBBK..",
+            b"..KAAK..KDDDDK....KBBK..",
+            b"..KKKK...KDDK.....KKKK..",
+            b"..KPPK...KDDK.....KPPK..",
+            b"..KPPK...KKKK.....KPPK..",
+            b"..KKKK...KPPK.....KKKK..",
+            b"KKKKKKKKKKKKKKKKKKKKKKKK",
+            b"KWWWWWKKWWWWWKKWWWWWKKWK",
+            b"KRRRRRKKRRRRRKKRRRRRKKRK",
+            b"KKKKKKKKKKKKKKKKKKKKKKKK",
+        ],
+        // Frame 1: Center fan jumps with arms raised; left fan waves pennant flag.
+        &[
+            b".........S....S.........",
+            b".FFFF....SSKKSS.........",
+            b".FFFF..P..KCCK...KK.....",
+            b"...KK..P..KSSK..KHHK....",
+            b"..KHHK.P..KDDK..KSSK....",
+            b"..KSSKSP..KDDK.SKBBKS...",
+            b".SKAAKK...KDDK..KBBK....",
+            b"..KAAK....KDDK..KBBK....",
+            b"..KAAK....KKKK..KBBK....",
+            b"..KKKK....KPPK..KKKK....",
+            b"..KPPK....KPPK..KPPK....",
+            b"..KPPK....KKKK..KPPK....",
+            b"KKKKKKKKKKKKKKKKKKKKKKKK",
+            b"KWWWWWKKWWWWWKKWWWWWKKWK",
+            b"KRRRRRKKRRRRRKKRRRRRKKRK",
+            b"KKKKKKKKKKKKKKKKKKKKKKKK",
+        ],
+    ];
+
+    #[must_use]
+    const fn for_track_variant(
+        track_id: TrackId,
+        variant: u8,
+        tick: u32,
+        celebrating: bool,
+    ) -> Self {
+        let rate = if celebrating { 3 } else { 6 };
+        let frame = (((tick / rate) + variant as u32) & 1) as usize;
+        let (shirt_a, shirt_b, shirt_c, hat_a, hat_b, mut flag) = match track_id {
+            TrackId::DuneDrift => match variant & 1 {
+                0 => (
+                    Color::rgb(224, 96, 36),
+                    Color::rgb(38, 164, 168),
+                    Color::rgb(242, 186, 48),
+                    Color::rgb(244, 224, 176),
+                    Color::rgb(232, 142, 48),
+                    Color::rgb(244, 198, 48),
+                ),
+                _ => (
+                    Color::rgb(196, 68, 48),
+                    Color::rgb(236, 174, 52),
+                    Color::rgb(46, 152, 132),
+                    Color::rgb(246, 232, 192),
+                    Color::rgb(196, 68, 48),
+                    Color::rgb(48, 206, 198),
+                ),
+            },
+            TrackId::FrostLake => match variant & 1 {
+                0 => (
+                    Color::rgb(44, 128, 224),
+                    Color::rgb(214, 52, 74),
+                    Color::rgb(52, 176, 148),
+                    Color::rgb(240, 248, 255),
+                    Color::rgb(214, 52, 74),
+                    Color::rgb(138, 232, 255),
+                ),
+                _ => (
+                    Color::rgb(132, 86, 218),
+                    Color::rgb(52, 168, 224),
+                    Color::rgb(224, 82, 96),
+                    Color::rgb(164, 224, 255),
+                    Color::rgb(240, 248, 255),
+                    Color::rgb(244, 248, 255),
+                ),
+            },
+            TrackId::StarlightRaceway => match variant & 1 {
+                0 => (
+                    Color::rgb(232, 56, 184),
+                    Color::rgb(44, 212, 242),
+                    Color::rgb(148, 72, 238),
+                    Color::rgb(56, 236, 248),
+                    Color::rgb(248, 72, 192),
+                    Color::rgb(72, 248, 255),
+                ),
+                _ => (
+                    Color::rgb(56, 232, 156),
+                    Color::rgb(238, 74, 176),
+                    Color::rgb(72, 164, 248),
+                    Color::rgb(250, 212, 64),
+                    Color::rgb(72, 244, 255),
+                    Color::rgb(255, 78, 214),
+                ),
+            },
+            TrackId::BadgerCircuit => match variant & 3 {
+                0 => (
+                    Color::rgb(228, 48, 52),
+                    Color::rgb(48, 122, 232),
+                    Color::rgb(244, 192, 40),
+                    Color::rgb(244, 192, 40),
+                    Color::rgb(228, 48, 52),
+                    Color::rgb(244, 192, 40),
+                ),
+                1 => (
+                    Color::rgb(48, 192, 82),
+                    Color::rgb(168, 76, 224),
+                    Color::rgb(242, 124, 38),
+                    Color::rgb(48, 122, 232),
+                    Color::rgb(48, 192, 82),
+                    Color::rgb(48, 224, 242),
+                ),
+                2 => (
+                    Color::rgb(44, 196, 228),
+                    Color::rgb(228, 48, 52),
+                    Color::rgb(138, 214, 52),
+                    Color::rgb(242, 124, 38),
+                    Color::rgb(244, 192, 40),
+                    Color::rgb(232, 64, 168),
+                ),
+                _ => (
+                    Color::rgb(244, 192, 40),
+                    Color::rgb(232, 64, 168),
+                    Color::rgb(48, 122, 232),
+                    Color::rgb(168, 76, 224),
+                    Color::rgb(44, 196, 228),
+                    Color::rgb(48, 192, 82),
+                ),
+            },
+        };
+        // Neon glowstick pulse on Starlight Raceway.
+        if matches!(track_id, TrackId::StarlightRaceway) && ((tick / 4) & 1) == 1 {
+            flag = Color::rgb(96, 255, 164);
+        }
+        Self {
+            frame,
+            track_id,
+            shirt_a,
+            shirt_b,
+            shirt_c,
+            hat_a,
+            hat_b,
+            flag,
+        }
+    }
+
+    #[must_use]
+    const fn pixel(self, u: i32, v: i32, theme: &TrackTheme) -> Option<Color> {
+        if u < 0 || u >= 24 || v < 0 || v >= 16 {
+            return None;
+        }
+        // Snow-capped top rail edge on Frost Lake.
+        if matches!(self.track_id, TrackId::FrostLake) && v == 12 && ((u & 3) != 0) {
+            return Some(Color::rgb(238, 248, 255));
+        }
+        match Self::FRAMES[self.frame][v as usize][u as usize] {
+            b'K' => Some(Color::rgb(22, 24, 34)),
+            b'S' => Some(Color::rgb(248, 206, 162)),
+            b'H' => Some(self.hat_a),
+            b'C' => Some(self.hat_b),
+            b'A' => Some(self.shirt_a),
+            b'D' => Some(self.shirt_b),
+            b'B' => Some(self.shirt_c),
+            b'F' => Some(self.flag),
+            b'P' => Some(Color::rgb(52, 62, 88)),
+            b'W' => Some(Color::rgb(244, 246, 250)),
+            b'R' => Some(theme.curb_a),
+            _ => None,
+        }
+    }
+}
+
+/// Crisp SNES-style edge speedlines during Turbo boost or Super Star invincibility.
+fn draw_boost_speedlines_row(
+    vp: Viewport,
+    horizon_y: u32,
+    tick: u32,
+    local_x0: u32,
+    local_y: u32,
+    dst: &mut [Color],
+) {
+    if local_y < horizon_y / 2 || ((local_y + tick * 3) & 7) != 0 {
+        return;
+    }
+    let streak_len = (10 + ((local_y + tick) & 5)).min(vp.w / 6);
+    let x_end = local_x0 + dst.len() as u32;
+    let streak_color = Color::rgb(236, 248, 255);
+
+    // Left edge streak.
+    let ls = local_x0;
+    let le = x_end.min(streak_len);
+    for px in ls..le {
+        let i = (px - local_x0) as usize;
+        dst[i] = blend_color(dst[i], streak_color, 175);
+    }
+
+    // Right edge streak.
+    let r_start = vp.w.saturating_sub(streak_len);
+    let rs = local_x0.max(r_start);
+    let re = x_end.min(vp.w);
+    for px in rs..re {
+        let i = (px - local_x0) as usize;
+        dst[i] = blend_color(dst[i], streak_color, 175);
+    }
+}
+
+/// Deterministic zero-heap confetti shower rendered on lap completion and race finish.
+fn draw_confetti_row(vp: Viewport, tick: u32, local_x0: u32, local_y: u32, dst: &mut [Color]) {
+    const PALETTE: [Color; 6] = [
+        Color::rgb(242, 56, 72),
+        Color::rgb(244, 198, 44),
+        Color::rgb(56, 228, 248),
+        Color::rgb(64, 232, 98),
+        Color::rgb(248, 78, 188),
+        Color::rgb(248, 250, 255),
+    ];
+    let max_y = ((vp.h * 3) / 4).max(1);
+    if local_y >= max_y || vp.w < 8 {
+        return;
+    }
+    let x_end = local_x0 + dst.len() as u32;
+    for i in 0..24u32 {
+        let py = (tick * (2 + (i % 3)) + i * 19) % max_y;
+        if local_y != py && local_y != py + 1 {
+            continue;
+        }
+        let base_x = (i * 37 + 13) % vp.w;
+        let sway = (((tick as i32 + (i as i32) * 5) / 3) & 7) - 4;
+        let px0 = (base_x as i32 + sway).clamp(0, (vp.w as i32) - 2) as u32;
+        let color = PALETTE[(i as usize) % PALETTE.len()];
+        for dx in 0..2u32 {
+            let px = px0 + dx;
+            if px >= local_x0 && px < x_end {
+                dst[(px - local_x0) as usize] = color;
+            }
+        }
+    }
+}
+
+/// Compact `"REC!"` gold badge drawn below P1's rank/lap pill after setting a new best lap.
+fn draw_record_badge_row(local_x0: u32, local_y: u32, x: u32, y: u32, dst: &mut [Color]) {
+    const GLYPHS: [[u8; 5]; 4] = [
+        [0b110, 0b101, 0b110, 0b101, 0b101], // R
+        [0b111, 0b100, 0b110, 0b100, 0b111], // E
+        [0b111, 0b100, 0b100, 0b100, 0b111], // C
+        [0b010, 0b010, 0b010, 0b000, 0b010], // !
+    ];
+    let badge_w = 22u32;
+    draw_hud_pill_row(local_x0, local_y, x, y, badge_w, 8, dst);
+    if local_y < y + 1 || local_y >= y + 6 {
+        return;
+    }
+    let row = (local_y - (y + 1)) as usize;
+    let gold = Color::rgb(255, 214, 48);
+    let x_end = local_x0 + dst.len() as u32;
+    for (g_idx, glyph) in GLYPHS.iter().enumerate() {
+        let gx = x + 3 + (g_idx as u32) * 4;
+        let bits = glyph[row];
+        for col in 0..3u32 {
+            if ((bits >> (2 - col)) & 1) != 0 {
+                let px = gx + col;
+                if px >= local_x0 && px < x_end {
+                    dst[(px - local_x0) as usize] = gold;
+                }
+            }
+        }
     }
 }
 
@@ -1800,10 +2604,11 @@ mod tests {
             h: SURFACE_HEIGHT,
             kart_slot: 0,
         };
-        let (empty_sprites, empty_count) =
+        let empty_projected =
             empty_scene.collect_projected_sprites(Mode7Camera::trailing(vp_1p, &base_karts[0]));
         assert!(
-            !empty_sprites[..empty_count]
+            !empty_projected
+                .as_slice()
                 .iter()
                 .any(|s| matches!(s.kind, SpriteKind::HeldItem(_))),
             "no held item sprite should be emitted when karts hold nothing"
@@ -1828,7 +2633,6 @@ mod tests {
 
         // Across 1P (320x180), 2P (320x89), and 4P (159x89), the player's held item must project
         // closer to the camera than the player's kart and fit cleanly within the viewport.
-        let (p0_body, _) = racer_kart_colors(0);
         for (w, h) in [
             (SURFACE_WIDTH, SURFACE_HEIGHT),
             (SURFACE_WIDTH, 89),
@@ -1842,12 +2646,14 @@ mod tests {
                 kart_slot: 0,
             };
             let cam = Mode7Camera::trailing(vp, &karts[0]);
-            let (sprites, count) = held_scene.collect_projected_sprites(cam);
-            let player = sprites[..count]
+            let projected = held_scene.collect_projected_sprites(cam);
+            let player = projected
+                .as_slice()
                 .iter()
-                .find(|s| matches!(s.kind, SpriteKind::Kart(k) if k.body == p0_body))
+                .find(|s| matches!(s.kind, SpriteKind::Kart(0)))
                 .expect("player kart must be projected");
-            let held = sprites[..count]
+            let held = projected
+                .as_slice()
                 .iter()
                 .find(|s| matches!(s.kind, SpriteKind::HeldItem(ItemKind::TurboBerry)))
                 .expect("player held item must be projected behind kart");
@@ -1919,17 +2725,17 @@ mod tests {
             kart_slot: 0,
         };
         let cam = Mode7Camera::trailing(vp, &karts[0]);
-        let (sprites, count) = scene.collect_projected_sprites(cam);
+        let projected = scene.collect_projected_sprites(cam);
 
-        let (p0_body, _) = racer_kart_colors(0);
-        let (p1_body, _) = racer_kart_colors(1);
-        let player = sprites[..count]
+        let player = projected
+            .as_slice()
             .iter()
-            .find(|s| matches!(s.kind, SpriteKind::Kart(k) if k.body == p0_body))
+            .find(|s| matches!(s.kind, SpriteKind::Kart(0)))
             .expect("player kart must be projected through Mode7Camera");
-        let rival = sprites[..count]
+        let rival = projected
+            .as_slice()
             .iter()
-            .find(|s| matches!(s.kind, SpriteKind::Kart(k) if k.body == p1_body))
+            .find(|s| matches!(s.kind, SpriteKind::Kart(1)))
             .expect("side-by-side rival kart must be projected");
 
         // Player and side-by-side rival share the exact same camera projection.
@@ -2127,6 +2933,91 @@ mod tests {
     }
 
     #[test]
+    fn banana_hazard_renders_visibly_ahead_of_player_kart_until_impact() {
+        use crate::entity::{ControllerKind, KartInput, RaceClass, RacePace};
+        use crate::track::TrackId;
+
+        let track = TrackMap::generate(TrackId::BadgerCircuit);
+        let karts = [
+            Kart::on_grid(0, ControllerKind::Keyboard, &track, 0),
+            Kart::on_grid(1, ControllerKind::Cpu, &track, 0),
+            Kart::on_grid(2, ControllerKind::Cpu, &track, 0),
+            Kart::on_grid(3, ControllerKind::Cpu, &track, 0),
+        ];
+
+        // Drive a temporary clone forward so its dropped banana lands ~10 texels ahead of P0.
+        let mut ahead = karts[0];
+        let mut finish_order = 1u8;
+        let throttle = KartInput::new(0, true, false, false, false);
+        for _ in 0..24 {
+            ahead.step(
+                throttle,
+                &track,
+                RaceClass::Cc100,
+                RacePace::STANDARD,
+                &mut finish_order,
+            );
+        }
+        let mut banana = Hazard::dropped_banana(&ahead);
+        while !banana.is_active() {
+            assert!(banana.advance(&track));
+        }
+        let mut hazards = [None; MAX_HAZARDS];
+        hazards[0] = Some(banana);
+        let cds = [0u16; MAX_ITEM_BOXES];
+
+        let scene = RaceScene::new(&track, &karts, [1, 2, 3, 4], &hazards, &cds, 10, 0, 1);
+        let vp = Viewport {
+            x: 0,
+            y: 0,
+            w: SURFACE_WIDTH,
+            h: SURFACE_HEIGHT,
+            kart_slot: 0,
+        };
+        let cam = Mode7Camera::trailing(vp, &karts[0]);
+        let projected = scene.collect_projected_sprites(cam);
+        let player = projected
+            .as_slice()
+            .iter()
+            .find(|s| matches!(s.kind, SpriteKind::Kart(0)))
+            .expect("player kart must project");
+        let peel = projected
+            .as_slice()
+            .iter()
+            .find(|s| matches!(s.kind, SpriteKind::Banana))
+            .expect("banana ahead of player must project");
+
+        let player_top = player.bottom_y - player.height;
+        let peel_top = peel.bottom_y - peel.height;
+        assert!(
+            peel_top < player_top,
+            "banana ahead of player must peek clearly above the player kart ({peel_top} < {player_top})"
+        );
+
+        let peel_yellow = Color::rgb(255, 226, 36);
+        let peel_outline = Color::rgb(28, 22, 18);
+        let mut yellow_px = 0usize;
+        let mut outline_px = 0usize;
+        let mut row = [Color::rgb(0, 0, 0); SURFACE_WIDTH as usize];
+        for y in peel_top.max(0) as u32..player_top.max(0) as u32 {
+            scene.sample_row(0, y, &mut row);
+            let x0 = (peel.sx - peel.half_w).max(0) as usize;
+            let x1 = (peel.sx + peel.half_w).min(SURFACE_WIDTH as i32) as usize;
+            for &c in &row[x0..x1] {
+                if c == peel_yellow {
+                    yellow_px += 1;
+                } else if c == peel_outline {
+                    outline_px += 1;
+                }
+            }
+        }
+        assert!(
+            yellow_px >= 8 && outline_px >= 6,
+            "banana must render high-contrast yellow ({yellow_px}) and outline ({outline_px}) pixels above the player kart"
+        );
+    }
+
+    #[test]
     fn shared_minimap_renders_in_1p_2p_and_4p_with_expected_placement() {
         use crate::entity::ControllerKind;
         use crate::track::TrackId;
@@ -2278,5 +3169,177 @@ mod tests {
         // Meanwhile the centered minimap is at x = 142..178, completely separate from x = 268..316.
         let r4 = TrackMinimap::for_human_count(4);
         assert!(r4.x0 + r4.size < 268);
+    }
+
+    #[test]
+    fn finish_gantry_and_cheering_spectators_render_on_start_straight() {
+        use crate::entity::ControllerKind;
+        use crate::track::TrackId;
+
+        let track = TrackMap::generate(TrackId::BadgerCircuit);
+        let karts = [
+            Kart::on_grid(0, ControllerKind::Keyboard, &track, 0),
+            Kart::on_grid(1, ControllerKind::Cpu, &track, 0),
+            Kart::on_grid(2, ControllerKind::Cpu, &track, 0),
+            Kart::on_grid(3, ControllerKind::Cpu, &track, 0),
+        ];
+        let hazards = [None; MAX_HAZARDS];
+        let cds = [0u16; MAX_ITEM_BOXES];
+        let scene = RaceScene::new(&track, &karts, [1, 2, 3, 4], &hazards, &cds, 0, 0, 1);
+
+        let vp = Viewport {
+            x: 0,
+            y: 0,
+            w: SURFACE_WIDTH,
+            h: SURFACE_HEIGHT,
+            kart_slot: 0,
+        };
+        let cam = Mode7Camera::trailing(vp, &karts[0]);
+        let projected = scene.collect_projected_sprites(cam);
+
+        assert!(
+            projected.gantry.is_some()
+                && projected
+                    .as_slice()
+                    .iter()
+                    .any(|s| matches!(s.kind, SpriteKind::FinishGantry)),
+            "finish gantry must project ahead of the starting grid"
+        );
+        let left_spectators = projected
+            .as_slice()
+            .iter()
+            .filter(|s| {
+                matches!(s.kind, SpriteKind::Spectators(_)) && s.sx < (SURFACE_WIDTH as i32 / 2)
+            })
+            .count();
+        let right_spectators = projected
+            .as_slice()
+            .iter()
+            .filter(|s| {
+                matches!(s.kind, SpriteKind::Spectators(_)) && s.sx >= (SURFACE_WIDTH as i32 / 2)
+            })
+            .count();
+        assert!(
+            left_spectators >= 1 && right_spectators >= 1,
+            "cheering spectators must be visible on both left ({left_spectators}) and right ({right_spectators}) sides"
+        );
+
+        // Verify overhead banner ("FINISH" white lettering on dark stadium signboard) renders in
+        // the upper sky region above the road.
+        let banner_bg = Color::rgb(22, 28, 46);
+        let banner_letter = Color::rgb(248, 250, 255);
+        let mut bg_px = 0usize;
+        let mut letter_px = 0usize;
+        let mut row = [Color::rgb(0, 0, 0); SURFACE_WIDTH as usize];
+        for y in 18..58u32 {
+            scene.sample_row(0, y, &mut row);
+            for &c in &row[40..280] {
+                if c == banner_bg {
+                    bg_px += 1;
+                } else if c == banner_letter {
+                    letter_px += 1;
+                }
+            }
+        }
+        assert!(
+            bg_px >= 200 && letter_px >= 80,
+            "finish gantry banner must render signboard ({bg_px}) and FINISH lettering ({letter_px})"
+        );
+
+        // Verify cached frame rendering produces pixel-identical output to uncached rendering.
+        let cache = scene.build_sprite_cache();
+        let cached_scene = scene.with_sprite_cache(&cache);
+        let mut uncached_row = [Color::rgb(0, 0, 0); SURFACE_WIDTH as usize];
+        let mut cached_row = [Color::rgb(0, 0, 0); SURFACE_WIDTH as usize];
+        for y in [24u32, 48, 96, 150] {
+            scene.sample_row(0, y, &mut uncached_row);
+            cached_scene.sample_row(0, y, &mut cached_row);
+            assert_eq!(
+                uncached_row, cached_row,
+                "cached sprite scanline y={y} must match uncached rendering"
+            );
+        }
+
+        // Verify spectators animate across ticks (cheering arms / waving flags) and cheer faster
+        // during celebration mode.
+        let theme = track.theme();
+        let render_crowd = |track_id, tick, celebrating| {
+            let spr = SpectatorCrowdSprite::for_track_variant(track_id, 0, tick, celebrating);
+            let mut buf = [None; 24 * 16];
+            for v in 0..16i32 {
+                for u in 0..24i32 {
+                    buf[(v * 24 + u) as usize] = spr.pixel(u, v, &theme);
+                }
+            }
+            buf
+        };
+        let f0 = render_crowd(TrackId::BadgerCircuit, 0, false);
+        let f1 = render_crowd(TrackId::BadgerCircuit, 6, false);
+        assert!(f0.iter().filter(|c| c.is_some()).count() >= 180);
+        assert_ne!(f0, f1, "cheering spectators must animate across ticks");
+        assert_ne!(
+            render_crowd(TrackId::BadgerCircuit, 0, true),
+            render_crowd(TrackId::BadgerCircuit, 3, true),
+            "celebrating spectators must animate twice as fast"
+        );
+        assert_ne!(
+            render_crowd(TrackId::FrostLake, 0, false),
+            render_crowd(TrackId::StarlightRaceway, 0, false),
+            "spectator crowds must reflect track-specific themes"
+        );
+    }
+
+    #[test]
+    fn gantry_countdown_lights_confetti_and_boost_speedlines_render() {
+        use crate::entity::ControllerKind;
+        use crate::track::TrackId;
+
+        let track = TrackMap::generate(TrackId::FrostLake);
+        let karts = [
+            Kart::on_grid(0, ControllerKind::Keyboard, &track, 0),
+            Kart::on_grid(1, ControllerKind::Cpu, &track, 0),
+            Kart::on_grid(2, ControllerKind::Cpu, &track, 0),
+            Kart::on_grid(3, ControllerKind::Cpu, &track, 0),
+        ];
+        let hazards = [None; MAX_HAZARDS];
+        let cds = [0u16; MAX_ITEM_BOXES];
+
+        // Stage 4 ("GO!") must light the gantry top truss lamps bright green.
+        let go_green = Color::rgb(48, 242, 92);
+        let theme = track.theme();
+        assert_eq!(
+            finish_gantry_banner_pixel(18, 0, TrackId::FrostLake, &theme, 4, 0),
+            go_green
+        );
+        assert_eq!(
+            finish_gantry_banner_pixel(18, 0, TrackId::FrostLake, &theme, 1, 0),
+            Color::rgb(248, 48, 48)
+        );
+
+        // Celebration confetti + boost speedlines must alter pixels visibly.
+        let base_scene = RaceScene::new(&track, &karts, [1, 2, 3, 4], &hazards, &cds, 12, 0, 1);
+        let mut boost_karts = karts;
+        boost_karts[0].trigger_boost(20);
+        let hype_scene =
+            RaceScene::new(&track, &boost_karts, [1, 2, 3, 4], &hazards, &cds, 12, 0, 1)
+                .with_celebration(60)
+                .with_new_record(60);
+
+        let mut base_row = [Color::rgb(0, 0, 0); SURFACE_WIDTH as usize];
+        let mut hype_row = [Color::rgb(0, 0, 0); SURFACE_WIDTH as usize];
+        let mut diff_px = 0usize;
+        for y in 0..120u32 {
+            base_scene.sample_row(0, y, &mut base_row);
+            hype_scene.sample_row(0, y, &mut hype_row);
+            for x in 0..SURFACE_WIDTH as usize {
+                if base_row[x] != hype_row[x] {
+                    diff_px += 1;
+                }
+            }
+        }
+        assert!(
+            diff_px >= 60,
+            "celebration confetti, boost speedlines, and REC! badge must render visibly (diff={diff_px})"
+        );
     }
 }

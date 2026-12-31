@@ -36,8 +36,9 @@ pub use entity::{
 pub use mode7::BADGER_KART_SURFACE_ID;
 pub use sound::{BadgerKartSynth, KartSfx, SoundToggle};
 pub use track::{
-    ItemBoxSpawn, SceneryProp, TileKind, TrackId, TrackMap, TrackTheme, Waypoint, MAX_ITEM_BOXES,
-    SURFACE_HEIGHT, SURFACE_WIDTH, TRACK_COLS, TRACK_ROWS, WAYPOINT_COUNT,
+    FinishGantry, ItemBoxSpawn, SceneryProp, SpectatorStand, TileKind, TrackId, TrackMap,
+    TrackTheme, Waypoint, MAX_ITEM_BOXES, MAX_SPECTATORS, SURFACE_HEIGHT, SURFACE_WIDTH,
+    TRACK_COLS, TRACK_ROWS, WAYPOINT_COUNT,
 };
 pub use ui::{BadgerKartStrings, BadgerKartUi, CONTROLS_GUIDE_ENTRIES, ITEM_GUIDE_ENTRIES};
 
@@ -79,6 +80,24 @@ mod tests {
             let map = TrackMap::generate(id);
             assert!(!map.item_boxes().is_empty(), "{id:?} must have item boxes");
             assert!(!map.props().is_empty(), "{id:?} must have trackside props");
+            assert_eq!(
+                map.spectators().len(),
+                MAX_SPECTATORS,
+                "{id:?} must place all {MAX_SPECTATORS} cheering spectator clusters on offroad"
+            );
+            let gantry = map.finish_gantry();
+            assert_ne!(
+                (gantry.left_x, gantry.left_y),
+                (gantry.right_x, gantry.right_y),
+                "{id:?} finish gantry must span across the track"
+            );
+            for stand in map.spectators() {
+                assert_eq!(
+                    map.tile_at_texel(stand.x, stand.y),
+                    TileKind::Offroad,
+                    "{id:?} spectator stand must sit strictly on offroad"
+                );
+            }
             for slot in 0..MAX_PLAYERS {
                 let (x_q8, y_q8, _) = map.start_grid_pose(slot);
                 let tile = map.tile_at_texel(x_q8 >> math::POS_SHIFT, y_q8 >> math::POS_SHIFT);

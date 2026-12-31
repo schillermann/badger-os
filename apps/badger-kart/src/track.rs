@@ -26,6 +26,8 @@ pub const WAYPOINT_COUNT: usize = 16;
 pub const MAX_ITEM_BOXES: usize = 12;
 /// Maximum number of trackside billboard scenery props.
 pub const MAX_SCENERY_PROPS: usize = 20;
+/// Maximum number of cheering spectator clusters flanking the start/finish straight.
+pub const MAX_SPECTATORS: usize = 8;
 
 /// Selectable racing circuits in the Badger Grand Prix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -287,7 +289,43 @@ impl SceneryProp {
     }
 }
 
-/// Generated 2D track grid + waypoints + spawns (4.3 KiB, zero-heap).
+/// World-space left and right pillar anchors for the overhead start/finish gantry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FinishGantry {
+    pub left_x: i32,
+    pub left_y: i32,
+    pub right_x: i32,
+    pub right_y: i32,
+}
+
+impl FinishGantry {
+    #[must_use]
+    pub const fn new(left_x: i32, left_y: i32, right_x: i32, right_y: i32) -> Self {
+        Self {
+            left_x,
+            left_y,
+            right_x,
+            right_y,
+        }
+    }
+}
+
+/// Trackside cheering spectator cluster flanking the start/finish straight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpectatorStand {
+    pub x: i32,
+    pub y: i32,
+    pub variant: u8,
+}
+
+impl SpectatorStand {
+    #[must_use]
+    pub const fn new(x: i32, y: i32, variant: u8) -> Self {
+        Self { x, y, variant }
+    }
+}
+
+/// Generated 2D track grid + waypoints + spawns (~4.4 KiB, zero-heap).
 #[derive(Clone, Copy)]
 pub struct TrackMap {
     id: TrackId,
@@ -297,6 +335,9 @@ pub struct TrackMap {
     item_box_count: usize,
     props: [SceneryProp; MAX_SCENERY_PROPS],
     prop_count: usize,
+    finish_gantry: FinishGantry,
+    spectators: [SpectatorStand; MAX_SPECTATORS],
+    spectator_count: usize,
     start_angle: u8,
 }
 
@@ -341,8 +382,44 @@ impl TrackMap {
         // Stamp checkered start/finish line near waypoint 0 perpendicular to start heading.
         let wp0 = waypoints[0];
         let wp1 = waypoints[1];
-        let start_angle = atan2_u8(wp1.y - wp0.y, wp1.x - wp0.x);
+        let start_dx = wp1.x - wp0.x;
+        let start_dy = wp1.y - wp0.y;
+        let start_len = isqrt_u32((start_dx * start_dx + start_dy * start_dy) as u32).max(1) as i32;
+        let start_angle = atan2_u8(start_dy, start_dx);
         stamp_band(&mut tiles, wp0, wp1, road_half_w, 12, TileKind::StartLine);
+
+        // Anchor the overhead start/finish gantry pillars on the left and right curb edges.
+        let gantry_half_span = road_half_w + 10;
+        let right_x = wp0.x + (-start_dy * gantry_half_span) / start_len;
+        let right_y = wp0.y + (start_dx * gantry_half_span) / start_len;
+        let left_x = wp0.x - (-start_dy * gantry_half_span) / start_len;
+        let left_y = wp0.y - (start_dx * gantry_half_span) / start_len;
+        let finish_gantry = FinishGantry::new(left_x, left_y, right_x, right_y);
+
+        // Place cheering spectators along both left and right sides of the start/finish straight.
+        let mut spectators = [SpectatorStand::new(0, 0, 0); MAX_SPECTATORS];
+        let mut spectator_count = 0usize;
+        let crowd_lat = curb_half_w + 18;
+        for (row_idx, &along) in [-24i32, 6, 36, 66].iter().enumerate() {
+            let base_x = wp0.x + (start_dx * along) / start_len;
+            let base_y = wp0.y + (start_dy * along) / start_len;
+            for (side_idx, side) in [-1i32, 1].iter().enumerate() {
+                if spectator_count >= MAX_SPECTATORS {
+                    break;
+                }
+                let sx = base_x + (-start_dy * side * crowd_lat) / start_len;
+                let sy = base_y + (start_dx * side * crowd_lat) / start_len;
+                if sx > 44 && sx < WORLD_TEXELS - 44 && sy > 44 && sy < WORLD_TEXELS - 44 {
+                    let tc = (sx / TILE_PIXELS) as usize;
+                    let tr = (sy / TILE_PIXELS) as usize;
+                    if TileKind::from_u8(tiles[tr * TRACK_COLS + tc]) == TileKind::Offroad {
+                        let variant = ((row_idx * 2 + side_idx) % 4) as u8;
+                        spectators[spectator_count] = SpectatorStand::new(sx, sy, variant);
+                        spectator_count += 1;
+                    }
+                }
+            }
+        }
 
         // Stamp 3 turbo boost pads around the circuit.
         for &idx in &[4usize, 9, 13] {
@@ -374,10 +451,11 @@ impl TrackMap {
             }
         }
 
-        // Place trackside billboard scenery props strictly on Offroad tiles.
+        // Place trackside billboard scenery props strictly on Offroad tiles (skip waypoint 0 so
+        // trees/pylons never overlap the start/finish gantry or cheering spectators).
         let mut props = [SceneryProp::new(0, 0, 0); MAX_SCENERY_PROPS];
         let mut prop_count = 0usize;
-        for (i, &wp) in waypoints.iter().enumerate() {
+        for (i, &wp) in waypoints.iter().enumerate().skip(1) {
             let next = waypoints[(i + 1) % WAYPOINT_COUNT];
             let dx = next.x - wp.x;
             let dy = next.y - wp.y;
@@ -408,6 +486,9 @@ impl TrackMap {
             item_box_count,
             props,
             prop_count,
+            finish_gantry,
+            spectators,
+            spectator_count,
             start_angle,
         }
     }
@@ -459,6 +540,16 @@ impl TrackMap {
     #[must_use]
     pub fn props(&self) -> &[SceneryProp] {
         &self.props[..self.prop_count]
+    }
+
+    #[must_use]
+    pub const fn finish_gantry(&self) -> FinishGantry {
+        self.finish_gantry
+    }
+
+    #[must_use]
+    pub fn spectators(&self) -> &[SpectatorStand] {
+        &self.spectators[..self.spectator_count]
     }
 
     /// Returns the starting grid position `(x_q8, y_q8, angle_q8)` for player `slot` (`0..4`).
