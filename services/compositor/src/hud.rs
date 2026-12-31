@@ -20,6 +20,8 @@ pub const MAX_HUD_NAME_SLOTS: usize = 6;
 pub const MAX_HUD_LEADERBOARD_ROWS: usize = 5;
 /// Maximum number of live ranking rows in [`HudSidebarBoard`] (e.g. Top-5 saved + live player).
 pub const MAX_HUD_SIDEBAR_ROWS: usize = 6;
+/// Maximum number of players shown in [`HudPlayerStandings`].
+pub const MAX_HUD_PLAYERS: usize = 4;
 
 /// Default dark arcade HUD strip background.
 pub const HUD_BG: Color = Color::rgb(6, 8, 18);
@@ -490,6 +492,237 @@ impl HudLeaderboard {
     }
 }
 
+/// One labeled selector option inside [`HudMatchSetup`] (e.g. Level Design or Max Wins).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HudSetupOption {
+    label: HudText,
+    value: HudText,
+}
+
+impl HudSetupOption {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(label: HudText, value: HudText) -> Self {
+        Self { label, value }
+    }
+
+    /// Option label shown on the left.
+    #[must_use]
+    pub fn label(&self) -> &str {
+        self.label.as_str()
+    }
+
+    /// Currently selected option value shown in the selector box.
+    #[must_use]
+    pub fn value(&self) -> &str {
+        self.value.as_str()
+    }
+}
+
+/// Cohesive value object describing a pre-match setup modal (level design + max wins).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HudMatchSetup {
+    title: HudText,
+    options: [HudSetupOption; 2],
+    hint: HudText,
+    focused_row: u8,
+    accent: Color,
+}
+
+impl HudMatchSetup {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(
+        title: HudText,
+        options: [HudSetupOption; 2],
+        hint: HudText,
+        focused_row: u8,
+        accent: Color,
+    ) -> Self {
+        Self {
+            title,
+            options,
+            hint,
+            focused_row,
+            accent,
+        }
+    }
+
+    /// Borrowed modal title.
+    #[must_use]
+    pub fn title(&self) -> &str {
+        self.title.as_str()
+    }
+
+    /// Selectable option rows (0 = level design, 1 = max wins).
+    #[must_use]
+    pub const fn options(&self) -> &[HudSetupOption; 2] {
+        &self.options
+    }
+
+    /// Active focused row (`0` or `1`).
+    #[must_use]
+    pub const fn focused_row(&self) -> u8 {
+        self.focused_row
+    }
+}
+
+/// Top/bottom celebration banner leaving the center playfield open for an animated champion figure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HudChampionBanner {
+    title: HudText,
+    subtitle: HudText,
+    hint: HudText,
+    accent: Color,
+}
+
+impl HudChampionBanner {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(title: HudText, subtitle: HudText, hint: HudText, accent: Color) -> Self {
+        Self {
+            title,
+            subtitle,
+            hint,
+            accent,
+        }
+    }
+
+    /// Borrowed winner title.
+    #[must_use]
+    pub fn title(&self) -> &str {
+        self.title.as_str()
+    }
+
+    /// Borrowed subtitle (e.g. win tally).
+    #[must_use]
+    pub fn subtitle(&self) -> &str {
+        self.subtitle.as_str()
+    }
+}
+
+/// Three-tone color palette for a player figure icon in [`HudPlayerRow`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HudFigureColors {
+    pub helmet: Color,
+    pub body: Color,
+    pub accent: Color,
+}
+
+impl HudFigureColors {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(helmet: Color, body: Color, accent: Color) -> Self {
+        Self {
+            helmet,
+            body,
+            accent,
+        }
+    }
+}
+
+/// One player entry with figure colors and win count in [`HudPlayerStandings`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HudPlayerRow {
+    label: HudText,
+    wins: u8,
+    colors: HudFigureColors,
+    alive: bool,
+    highlighted: bool,
+}
+
+impl HudPlayerRow {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(
+        label: HudText,
+        wins: u8,
+        colors: HudFigureColors,
+        alive: bool,
+        highlighted: bool,
+    ) -> Self {
+        Self {
+            label,
+            wins,
+            colors,
+            alive,
+            highlighted,
+        }
+    }
+
+    /// Borrowed player label.
+    #[must_use]
+    pub fn label(&self) -> &str {
+        self.label.as_str()
+    }
+
+    /// Cumulative match wins for this player.
+    #[must_use]
+    pub const fn wins(&self) -> u8 {
+        self.wins
+    }
+
+    /// Whether this player is currently alive in the active round.
+    #[must_use]
+    pub const fn is_alive(&self) -> bool {
+        self.alive
+    }
+}
+
+/// Right-side live player standings panel showing each player's figure and win count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HudPlayerStandings {
+    title: HudText,
+    target_wins: u8,
+    rows: [Option<HudPlayerRow>; MAX_HUD_PLAYERS],
+    accent: Color,
+}
+
+impl HudPlayerStandings {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(
+        title: HudText,
+        target_wins: u8,
+        rows: [Option<HudPlayerRow>; MAX_HUD_PLAYERS],
+        accent: Color,
+    ) -> Self {
+        Self {
+            title,
+            target_wins,
+            rows,
+            accent,
+        }
+    }
+
+    /// Borrowed panel heading.
+    #[must_use]
+    pub fn title(&self) -> &str {
+        self.title.as_str()
+    }
+
+    /// Wins required to win the match.
+    #[must_use]
+    pub const fn target_wins(&self) -> u8 {
+        self.target_wins
+    }
+
+    /// Player standing rows (`0..4`).
+    #[must_use]
+    pub const fn rows(&self) -> &[Option<HudPlayerRow>; MAX_HUD_PLAYERS] {
+        &self.rows
+    }
+}
+
+/// Mutually exclusive right-side HUD panel rendered alongside the playfield.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HudSidebar {
+    /// High-score ranking list (e.g. Badger Maze).
+    Ranking(HudSidebarBoard),
+    /// Per-player match win standings with player figures (e.g. Bomber Badger).
+    Standings(HudPlayerStandings),
+}
+
 /// Immutable centered native overlay painted over the dimmed playfield.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HudOverlay {
@@ -499,6 +732,10 @@ pub enum HudOverlay {
     NameEntry(HudNameEntry),
     /// Game-over Hall of Fame leaderboard.
     Leaderboard(HudLeaderboard),
+    /// Interactive pre-match setup modal (level design + max wins).
+    MatchSetup(HudMatchSetup),
+    /// Top & bottom champion banner leaving the center unobstructed for the winner animation.
+    Champion(HudChampionBanner),
 }
 
 /// Immutable declarative game HUD specification published alongside a [`crate::MediaSurfaceSource`].
@@ -507,7 +744,7 @@ pub struct GameHud {
     metrics: [Option<HudMetric>; MAX_HUD_METRICS],
     lives: Option<HudLives>,
     overlay: Option<HudOverlay>,
-    sidebar: Option<HudSidebarBoard>,
+    sidebar: Option<HudSidebar>,
 }
 
 impl GameHud {
@@ -553,7 +790,14 @@ impl GameHud {
     /// Returns a copy attaching an optional live right-side ranking panel.
     #[must_use]
     pub const fn with_sidebar(mut self, sidebar: HudSidebarBoard) -> Self {
-        self.sidebar = Some(sidebar);
+        self.sidebar = Some(HudSidebar::Ranking(sidebar));
+        self
+    }
+
+    /// Returns a copy attaching an optional live right-side player standings panel with figures.
+    #[must_use]
+    pub const fn with_player_standings(mut self, standings: HudPlayerStandings) -> Self {
+        self.sidebar = Some(HudSidebar::Standings(standings));
         self
     }
 
@@ -578,7 +822,19 @@ impl GameHud {
     /// Borrowed optional live right-side ranking panel.
     #[must_use]
     pub const fn sidebar(&self) -> Option<&HudSidebarBoard> {
-        self.sidebar.as_ref()
+        match &self.sidebar {
+            Some(HudSidebar::Ranking(board)) => Some(board),
+            _ => None,
+        }
+    }
+
+    /// Borrowed optional live right-side player standings panel.
+    #[must_use]
+    pub const fn standings(&self) -> Option<&HudPlayerStandings> {
+        match &self.sidebar {
+            Some(HudSidebar::Standings(standings)) => Some(standings),
+            _ => None,
+        }
     }
 }
 
@@ -786,6 +1042,10 @@ impl GameHudPainter {
     /// Gracefully no-ops when `hud` has no sidebar board or `bounds` is too narrow/short to fit
     /// legible native typography.
     pub fn paint_sidebar<F: Framebuffer>(&self, fb: &mut F, bounds: Rect, hud: &GameHud) {
+        if let Some(standings) = hud.standings() {
+            self.paint_player_standings(fb, bounds, standings);
+            return;
+        }
         let Some(board) = hud.sidebar() else {
             return;
         };
@@ -957,6 +1217,10 @@ impl GameHudPainter {
         if play.is_empty() {
             return;
         }
+        if let HudOverlay::Champion(banner) = overlay {
+            self.paint_champion(fb, banner);
+            return;
+        }
         fb.fill_rect(play, OVERLAY_SCRIM);
         match overlay {
             HudOverlay::Banner { title, accent } => {
@@ -964,6 +1228,275 @@ impl GameHudPainter {
             }
             HudOverlay::NameEntry(entry) => self.paint_name_entry(fb, entry),
             HudOverlay::Leaderboard(board) => self.paint_leaderboard(fb, board),
+            HudOverlay::MatchSetup(setup) => self.paint_match_setup(fb, setup),
+            HudOverlay::Champion(_) => {}
+        }
+    }
+
+    fn paint_match_setup<F: Framebuffer>(&self, fb: &mut F, setup: &HudMatchSetup) {
+        let play = self.layout.play_rect();
+        let s = self.layout.text_scale();
+        let card_w = (264 * s).min(play.width().saturating_sub(8 * s));
+        let card_h = (144 * s).min(play.height().saturating_sub(8 * s));
+        let card = OverlayCard::centered(play, card_w, card_h, s, setup.accent);
+        card.paint_frame(fb);
+
+        let title_font = SystemFont::scaled(s.saturating_mul(2).min(4));
+        let body_font = SystemFont::scaled(s);
+        card.paint_centered(fb, &title_font, 12 * s, setup.title.as_str(), setup.accent);
+
+        let div_margin = 12 * s;
+        fb.fill_rect(
+            Rect::new(
+                card.rect.x().saturating_add(div_margin),
+                card.rect.y().saturating_add(34 * s),
+                card.rect.width().saturating_sub(div_margin * 2),
+                s,
+            ),
+            OVERLAY_DIVIDER,
+        );
+
+        let row_x = card.rect.x().saturating_add(12 * s);
+        let row_w = card.rect.width().saturating_sub(24 * s);
+        let row_h = 28 * s;
+        let text_h = 7 * s;
+
+        for (idx, opt) in setup.options.iter().enumerate() {
+            let is_focused = usize::from(setup.focused_row) == idx;
+            let ry = card
+                .rect
+                .y()
+                .saturating_add(46 * s + (idx as u32) * (36 * s));
+            let row_rect = Rect::new(row_x, ry, row_w, row_h);
+            RoundedBox::new(
+                row_rect,
+                3 * s,
+                if is_focused {
+                    SLOT_BG_ACTIVE
+                } else {
+                    SLOT_BG_IDLE
+                },
+            )
+            .draw(fb);
+            RoundedOutline::new(
+                row_rect,
+                3 * s,
+                if is_focused {
+                    setup.accent
+                } else {
+                    SLOT_BORDER_IDLE
+                },
+            )
+            .draw(fb);
+
+            let ty = ry.saturating_add(row_h.saturating_sub(text_h) / 2);
+            body_font.paint_text(
+                fb,
+                row_x.saturating_add(8 * s),
+                ty,
+                opt.label.as_str(),
+                if is_focused { setup.accent } else { HUD_LABEL },
+            );
+
+            let val_text = if is_focused {
+                HudText::from_args(format_args!("< {} >", opt.value.as_str()))
+            } else {
+                opt.value
+            };
+            let val_w = body_font.measure_width(val_text.as_str());
+            let vx = row_rect.right().saturating_sub(val_w.saturating_add(8 * s));
+            body_font.paint_text(
+                fb,
+                vx,
+                ty,
+                val_text.as_str(),
+                if is_focused { HUD_VALUE } else { HUD_LABEL },
+            );
+        }
+
+        card.paint_centered(fb, &body_font, 124 * s, setup.hint.as_str(), setup.accent);
+    }
+
+    fn paint_champion<F: Framebuffer>(&self, fb: &mut F, banner: &HudChampionBanner) {
+        let play = self.layout.play_rect();
+        let s = self.layout.text_scale();
+        let title_font = SystemFont::scaled(s.saturating_mul(2).min(4));
+        let body_font = SystemFont::scaled(s);
+
+        // Top celebration strip (leaves center playfield completely open for the giant figure).
+        let top_h = (36 * s).min(play.height() / 4);
+        let top_rect = Rect::new(
+            play.x().saturating_add(6 * s),
+            play.y().saturating_add(6 * s),
+            play.width().saturating_sub(12 * s),
+            top_h,
+        );
+        RoundedBox::new(top_rect, 4 * s, OVERLAY_BG).draw(fb);
+        RoundedOutline::new(top_rect, 4 * s, banner.accent).draw(fb);
+        let tw = title_font.measure_width(banner.title.as_str());
+        let tx = top_rect
+            .x()
+            .saturating_add(top_rect.width().saturating_sub(tw) / 2);
+        title_font.paint_text(
+            fb,
+            tx,
+            top_rect.y().saturating_add(5 * s),
+            banner.title.as_str(),
+            banner.accent,
+        );
+        if !banner.subtitle.as_str().is_empty() {
+            let sw = body_font.measure_width(banner.subtitle.as_str());
+            let sx = top_rect
+                .x()
+                .saturating_add(top_rect.width().saturating_sub(sw) / 2);
+            body_font.paint_text(
+                fb,
+                sx,
+                top_rect.y().saturating_add(23 * s),
+                banner.subtitle.as_str(),
+                HUD_VALUE,
+            );
+        }
+
+        // Bottom restart hint strip.
+        if !banner.hint.as_str().is_empty() {
+            let bot_h = (18 * s).min(play.height() / 8);
+            let bot_rect = Rect::new(
+                play.x().saturating_add(16 * s),
+                play.bottom().saturating_sub(bot_h.saturating_add(6 * s)),
+                play.width().saturating_sub(32 * s),
+                bot_h,
+            );
+            RoundedBox::new(bot_rect, 3 * s, OVERLAY_BG).draw(fb);
+            RoundedOutline::new(bot_rect, 3 * s, OVERLAY_DIVIDER).draw(fb);
+            let hw = body_font.measure_width(banner.hint.as_str());
+            let hx = bot_rect
+                .x()
+                .saturating_add(bot_rect.width().saturating_sub(hw) / 2);
+            let hy = bot_rect
+                .y()
+                .saturating_add(bot_rect.height().saturating_sub(7 * s) / 2);
+            body_font.paint_text(fb, hx, hy, banner.hint.as_str(), HUD_LABEL);
+        }
+    }
+
+    fn paint_player_standings<F: Framebuffer>(
+        &self,
+        fb: &mut F,
+        bounds: Rect,
+        standings: &HudPlayerStandings,
+    ) {
+        let row_count = standings.rows.iter().flatten().count() as u32;
+        if row_count == 0 || bounds.width() < 110 || bounds.height() < 64 {
+            return;
+        }
+
+        let s = self.layout.text_scale().min(bounds.width() / 116).max(1);
+        let row_h = 26 * s;
+        let header_h = 22 * s;
+        let panel_w = bounds.width().min(156 * s);
+        let panel_h = header_h
+            .saturating_add(row_count.saturating_mul(row_h))
+            .min(bounds.height());
+        let panel_x = bounds
+            .x()
+            .saturating_add(bounds.width().saturating_sub(panel_w) / 2);
+        let panel_y = bounds
+            .y()
+            .saturating_add(bounds.height().saturating_sub(panel_h) / 2);
+        let panel = Rect::new(panel_x, panel_y, panel_w, panel_h);
+
+        let font = SystemFont::scaled(s);
+        let header = HudText::from_args(format_args!(
+            "{}  (/{})",
+            standings.title.as_str(),
+            standings.target_wins
+        ));
+        let hw = font.measure_width(header.as_str());
+        font.paint_text(
+            fb,
+            panel
+                .x()
+                .saturating_add(panel.width().saturating_sub(hw) / 2),
+            panel.y().saturating_add(4 * s),
+            header.as_str(),
+            standings.accent,
+        );
+
+        let div_margin = 6 * s;
+        fb.fill_rect(
+            Rect::new(
+                panel.x().saturating_add(div_margin),
+                panel.y().saturating_add(17 * s),
+                panel.width().saturating_sub(div_margin * 2),
+                s,
+            ),
+            OVERLAY_DIVIDER,
+        );
+
+        let pad_x = 6 * s;
+        let text_h = 7 * s;
+        let mut y = panel.y().saturating_add(header_h);
+
+        for entry in standings.rows.iter().flatten() {
+            if y.saturating_add(row_h) > panel.bottom() {
+                break;
+            }
+            if entry.highlighted {
+                fb.fill_rect(
+                    Rect::new(
+                        panel.x().saturating_add(2 * s),
+                        y.saturating_add(2 * s),
+                        2 * s,
+                        row_h.saturating_sub(6 * s),
+                    ),
+                    standings.accent,
+                );
+            }
+
+            let fig_cx = panel.x().saturating_add(pad_x).saturating_add(9 * s) as i32;
+            let fig_cy = y.saturating_add(row_h.saturating_sub(2 * s) / 2) as i32;
+            paint_bomber_figure(fb, fig_cx, fig_cy, s as i32, entry.colors, entry.alive);
+
+            let color = if entry.highlighted {
+                standings.accent
+            } else if entry.alive {
+                HUD_VALUE
+            } else {
+                HUD_LABEL
+            };
+
+            let text_x = panel.x().saturating_add(pad_x).saturating_add(22 * s);
+            let label_y = y.saturating_add(4 * s);
+            font.paint_text(fb, text_x, label_y, entry.label.as_str(), color);
+
+            let pips = standings.target_wins.min(9);
+            let pip_size = (4 * s).max(3);
+            let pip_gap = (2 * s).max(1);
+            let pip_y = label_y.saturating_add(text_h).saturating_add(3 * s);
+            for p in 0..pips {
+                let px = text_x.saturating_add(u32::from(p) * (pip_size + pip_gap));
+                if px + pip_size > panel.right().saturating_sub(pad_x + 22 * s) {
+                    break;
+                }
+                fb.fill_rect(
+                    Rect::new(px, pip_y, pip_size, pip_size),
+                    if p < entry.wins {
+                        standings.accent
+                    } else {
+                        SLOT_BORDER_IDLE
+                    },
+                );
+            }
+
+            let tally =
+                HudText::from_args(format_args!("{}/{}", entry.wins, standings.target_wins));
+            let tally_w = font.measure_width(tally.as_str());
+            let tally_x = panel.right().saturating_sub(pad_x + tally_w);
+            let tally_y = y.saturating_add(row_h.saturating_sub(2 * s).saturating_sub(text_h) / 2);
+            font.paint_text(fb, tally_x, tally_y, tally.as_str(), color);
+
+            y = y.saturating_add(row_h);
         }
     }
 
@@ -1265,6 +1798,74 @@ fn paint_badger_life_icon<F: Framebuffer>(
     }
 }
 
+fn paint_bomber_figure<F: Framebuffer>(
+    fb: &mut F,
+    cx: i32,
+    cy: i32,
+    scale: i32,
+    colors: HudFigureColors,
+    alive: bool,
+) {
+    let s = scale.max(1);
+    let dim = |c: Color| -> Color {
+        if alive {
+            c
+        } else {
+            Color::rgb(c.red() / 2, c.green() / 2, c.blue() / 2)
+        }
+    };
+    let helmet = dim(colors.helmet);
+    let body = dim(colors.body);
+    let accent = dim(colors.accent);
+    let outline = Color::rgb(0x14, 0x16, 0x1E);
+    let skin = dim(Color::rgb(0xFD, 0xD2, 0xA8));
+
+    for dy in -9i32..=8 {
+        for dx in -6i32..=6 {
+            let color = if dx.abs() <= 1 && (-9..=-7).contains(&dy) {
+                Some(accent)
+            } else {
+                let head_dy = dy + 3;
+                let head_r2 = dx * dx + head_dy * head_dy;
+                if dy <= 0 && head_r2 <= 25 {
+                    if (-4..=-1).contains(&dy) && dx.abs() <= 3 {
+                        if (dx == -2 || dx == 2) && (dy == -3 || dy == -2) {
+                            Some(outline)
+                        } else {
+                            Some(skin)
+                        }
+                    } else if head_r2 >= 18 {
+                        Some(outline)
+                    } else {
+                        Some(helmet)
+                    }
+                } else if (1..=5).contains(&dy) && dx.abs() <= 4 {
+                    if dx.abs() == 4 {
+                        Some(outline)
+                    } else if dy == 4 {
+                        Some(if dx.abs() <= 1 { accent } else { outline })
+                    } else {
+                        Some(body)
+                    }
+                } else if (6..=8).contains(&dy)
+                    && (((-4..=-1).contains(&dx) && dy <= 7) || ((1..=4).contains(&dx) && dy <= 7))
+                {
+                    Some(accent)
+                } else {
+                    None
+                }
+            };
+            if let Some(c) = color {
+                let px = cx + dx * s;
+                let py = cy + dy * s;
+                if px >= 0 && py >= 0 {
+                    fb.fill_rect(Rect::new(px as u32, py as u32, s as u32, s as u32), c);
+                }
+            }
+        }
+    }
+}
+
 fn paint_arrow_triangle<F: Framebuffer>(
     fb: &mut F,
     cx: u32,
@@ -1466,5 +2067,90 @@ mod tests {
             }
         }
         assert_ne!(fb_before.checksum(), fb_after.checksum());
+    }
+
+    #[test]
+    fn game_hud_painter_renders_match_setup_champion_and_player_standings() {
+        let layout = GameHudLayout::compute(Rect::new(0, 0, 640, 360), 300, 260);
+        let painter = GameHudPainter::new(layout);
+        let side_bounds = Rect::new(476, 32, 156, 320);
+
+        let setup_hud = GameHud::empty().with_overlay(HudOverlay::MatchSetup(HudMatchSetup::new(
+            HudText::from_str_lossy("MATCH SETUP"),
+            [
+                HudSetupOption::new(
+                    HudText::from_str_lossy("LEVEL DESIGN"),
+                    HudText::from_str_lossy("CLASSIC"),
+                ),
+                HudSetupOption::new(
+                    HudText::from_str_lossy("MAX WINS"),
+                    HudText::from_str_lossy("3"),
+                ),
+            ],
+            HudText::from_str_lossy("UP/DN  L/R  ENTER: START"),
+            0,
+            Color::rgb(255, 218, 10),
+        )));
+        let mut fb = FakeFramebuffer::<{ 640 * 360 }>::new(640, 360).unwrap();
+        let champ_hud =
+            GameHud::empty().with_overlay(HudOverlay::Champion(HudChampionBanner::new(
+                HudText::from_str_lossy("P1 IS CHAMPION!"),
+                HudText::from_str_lossy("3/3"),
+                HudText::from_str_lossy("ENTER: NEW MATCH"),
+                Color::rgb(255, 218, 10),
+            )));
+        painter.paint(&mut fb, &champ_hud);
+        // Center of playfield must stay untouched (transparent) for the giant winner figure!
+        let play = layout.play_rect();
+        assert_eq!(
+            fb.get_pixel(play.x() + play.width() / 2, play.y() + play.height() / 2),
+            Color::TRANSPARENT
+        );
+        let champ_sum = fb.checksum();
+        assert_ne!(champ_sum, 0);
+
+        painter.paint(&mut fb, &setup_hud);
+        assert_ne!(fb.checksum(), champ_sum);
+        let setup_sum = fb.checksum();
+
+        let rows = [
+            Some(HudPlayerRow::new(
+                HudText::from_str_lossy("P1 KEY"),
+                2,
+                HudFigureColors::new(
+                    Color::rgb(0xF6, 0xF8, 0xFC),
+                    Color::rgb(0x32, 0x6C, 0xD8),
+                    Color::rgb(0xF0, 0x58, 0x94),
+                ),
+                true,
+                true,
+            )),
+            Some(HudPlayerRow::new(
+                HudText::from_str_lossy("P2 CPU"),
+                1,
+                HudFigureColors::new(
+                    Color::rgb(0x2A, 0x2E, 0x38),
+                    Color::rgb(0x46, 0x4C, 0x5E),
+                    Color::rgb(0xF4, 0xC4, 0x28),
+                ),
+                true,
+                false,
+            )),
+            None,
+            None,
+        ];
+        let standings_hud = GameHud::empty().with_player_standings(HudPlayerStandings::new(
+            HudText::from_str_lossy("PLAYERS"),
+            3,
+            rows,
+            Color::rgb(255, 218, 10),
+        ));
+        painter.paint_sidebar(&mut fb, side_bounds, &standings_hud);
+        assert_ne!(fb.checksum(), setup_sum);
+        for y in side_bounds.y()..side_bounds.bottom() {
+            for x in side_bounds.x()..side_bounds.right() {
+                assert_ne!(fb.get_pixel(x, y), OVERLAY_BG);
+            }
+        }
     }
 }

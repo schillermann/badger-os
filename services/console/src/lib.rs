@@ -657,8 +657,8 @@ mod tests {
         assert!(session.handle_input(ConsoleInput::Confirm));
         assert_eq!(session.mode(), ConsoleMode::Playing(GameId::BomberBadger));
 
-        // Transition from Ready -> Playing and drop a bomb to trigger bomb-place SFX.
-        let _ = session.handle_input(ConsoleInput::Right);
+        // Confirm pre-match setup modal (single press) and drop a bomb.
+        let _ = session.handle_input(ConsoleInput::Confirm);
         let _ = session.handle_input(ConsoleInput::App(badger_compositor::AppInput::Char(' ')));
 
         session.mix_stereo_i16(&mut buf);

@@ -6,7 +6,7 @@ use badger_compositor::{
 };
 
 use crate::ai::CpuBrain;
-use crate::arena::{ArenaMap, Direction, GridPos, Tile};
+use crate::arena::{ArenaDesign, ArenaMap, Direction, GridPos, Tile};
 use crate::entity::{
     Bomb, CellEffect, ControllerKind, EffectGrid, Flame, FlameKind, Player, MAX_DETONATIONS,
     MAX_PLAYERS,
@@ -23,19 +23,68 @@ const ROUND_FINISH_GRACE_MS: u16 = 600;
 /// Keyboard movement hold window (ms) so tap-and-hold auto-repeat glides cleanly without key-up.
 const KBD_HOLD_MS: u16 = 210;
 
+/// Minimum selectable wins needed to win a match.
+pub const MIN_TARGET_WINS: u8 = 1;
+/// Maximum selectable wins needed to win a match.
+pub const MAX_TARGET_WINS: u8 = 9;
+/// Default wins needed to win a match.
+pub const DEFAULT_TARGET_WINS: u8 = 3;
+/// Duration in milliseconds for the match winner figure to slide in from the right to the center.
+pub const WINNER_SLIDE_MS: u32 = 1200;
+
 /// Tactile button action IDs emitted by [`BomberBadgerUi`].
 pub const ACTION_START_PAUSE: u16 = 1;
 pub const ACTION_NEXT_ROUND: u16 = 2;
 pub const ACTION_RESET_MATCH: u16 = 3;
 pub const ACTION_TOGGLE_MUTE: u16 = 4;
+pub const ACTION_DESIGN_NEXT: u16 = 5;
+pub const ACTION_WINS_DEC: u16 = 6;
+pub const ACTION_WINS_INC: u16 = 7;
 
-/// High-level round lifecycle phase.
+/// Focused option row inside the pre-match setup modal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetupField {
+    Design,
+    TargetWins,
+}
+
+impl SetupField {
+    /// Toggles between [`Self::Design`] and [`Self::TargetWins`].
+    #[must_use]
+    pub const fn toggled(self) -> Self {
+        match self {
+            Self::Design => Self::TargetWins,
+            Self::TargetWins => Self::Design,
+        }
+    }
+
+    /// Zero-based modal row index (`0` or `1`).
+    #[must_use]
+    pub const fn row_index(self) -> u8 {
+        match self {
+            Self::Design => 0,
+            Self::TargetWins => 1,
+        }
+    }
+}
+
+/// High-level match & round lifecycle phase.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GamePhase {
-    Ready,
+    /// Pre-match setup modal: select arena design and max wins before starting.
+    Setup {
+        focus: SetupField,
+    },
     Playing,
     Paused,
-    RoundOver { winner: Option<u8> },
+    RoundOver {
+        winner: Option<u8>,
+    },
+    /// Match finished: `winner` reached `target_wins` and enters from the right as a large figure.
+    MatchOver {
+        winner: u8,
+        anim_ms: u32,
+    },
 }
 
 /// Complete arena simulation state (3 cohesive fields, O(1) effect grid).
@@ -47,7 +96,12 @@ struct ArenaWorld {
 }
 
 impl ArenaWorld {
-    fn new(seed: u32, connected_gamepads: u8, wins: [u8; MAX_PLAYERS]) -> Self {
+    fn new(
+        design: ArenaDesign,
+        seed: u32,
+        connected_gamepads: u8,
+        wins: [u8; MAX_PLAYERS],
+    ) -> Self {
         let mut players = [
             Player::spawned(0, ControllerKind::Cpu, wins[0]),
             Player::spawned(1, ControllerKind::Cpu, wins[1]),
@@ -56,7 +110,7 @@ impl ArenaWorld {
         ];
         Self::assign_controllers(&mut players, connected_gamepads);
         Self {
-            map: ArenaMap::generate(seed),
+            map: ArenaMap::generate_with_design(design, seed),
             players,
             effects: EffectGrid::empty(),
         }
@@ -359,13 +413,25 @@ struct MatchClock {
 }
 
 impl MatchClock {
-    const fn new() -> Self {
+    const fn setup() -> Self {
         Self {
             ticks: 0,
             last_ms: None,
             round_ms_left: ROUND_DURATION_MS,
             finish_grace_ms: None,
-            phase: GamePhase::Ready,
+            phase: GamePhase::Setup {
+                focus: SetupField::Design,
+            },
+        }
+    }
+
+    const fn playing() -> Self {
+        Self {
+            ticks: 0,
+            last_ms: None,
+            round_ms_left: ROUND_DURATION_MS,
+            finish_grace_ms: None,
+            phase: GamePhase::Playing,
         }
     }
 
@@ -419,6 +485,58 @@ impl MatchClock {
     }
 }
 
+/// Immutable pre-match rules: selected [`ArenaDesign`] and win goal (2 cohesive fields).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MatchConfig {
+    design: ArenaDesign,
+    target_wins: u8,
+}
+
+impl MatchConfig {
+    /// Default match configuration (Classic design, first to 3 wins).
+    pub const DEFAULT: Self = Self::new(ArenaDesign::Classic, DEFAULT_TARGET_WINS);
+
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(design: ArenaDesign, target_wins: u8) -> Self {
+        Self {
+            design,
+            target_wins,
+        }
+    }
+
+    /// Selected [`ArenaDesign`].
+    #[must_use]
+    pub const fn design(self) -> ArenaDesign {
+        self.design
+    }
+
+    /// Number of round wins required to win the match (`MIN_TARGET_WINS..=MAX_TARGET_WINS`).
+    #[must_use]
+    pub const fn target_wins(self) -> u8 {
+        self.target_wins
+    }
+
+    /// Returns a copy with `design` selected.
+    #[must_use]
+    pub const fn with_design(self, design: ArenaDesign) -> Self {
+        Self::new(design, self.target_wins)
+    }
+
+    /// Returns a copy with `target_wins` clamped into `MIN_TARGET_WINS..=MAX_TARGET_WINS`.
+    #[must_use]
+    pub const fn with_target_wins(self, target_wins: u8) -> Self {
+        let clamped = if target_wins < MIN_TARGET_WINS {
+            MIN_TARGET_WINS
+        } else if target_wins > MAX_TARGET_WINS {
+            MAX_TARGET_WINS
+        } else {
+            target_wins
+        };
+        Self::new(self.design, clamped)
+    }
+}
+
 /// Snapshot of sidebar UI fields so [`BomberBadgerSession::tick_effect`] can choose fast
 /// [`TickEffect::MediaOnly`] partial blits whenever HUD text did not change.
 ///
@@ -430,13 +548,15 @@ struct UiSnapshot {
     alive_mask: u8,
     controllers: [ControllerKind; MAX_PLAYERS],
     wins: [u8; MAX_PLAYERS],
+    config: MatchConfig,
 }
 
-/// Localization & deterministic round seed counter (2 fields).
+/// Localization, deterministic soft-block seed counter, and match setup (3 fields).
 #[derive(Clone, Copy, Debug)]
 struct SessionMeta {
     language: LanguageTag,
-    round_number: u32,
+    seed_counter: u32,
+    config: MatchConfig,
 }
 
 /// Complete, zero-heap 4-player Bomber Badger game session (5 cohesive fields, `Copy`, deterministic).
@@ -454,14 +574,16 @@ impl BomberBadgerSession {
     #[must_use]
     pub fn with_language_and_gamepads(language: LanguageTag, connected_gamepads: u8) -> Self {
         let mask = connected_gamepads & 0x0F;
+        let config = MatchConfig::DEFAULT;
         Self {
-            world: ArenaWorld::new(0xB0BB_0001, mask, [0; MAX_PLAYERS]),
+            world: ArenaWorld::new(config.design(), 0xB0BB_0001, mask, [0; MAX_PLAYERS]),
             inputs: InputDeck::new(mask),
-            clock: MatchClock::new(),
+            clock: MatchClock::setup(),
             synth: BomberBadgerSynth::new(SoundToggle::Enabled),
             meta: SessionMeta {
                 language,
-                round_number: 1,
+                seed_counter: 1,
+                config,
             },
         }
     }
@@ -499,10 +621,25 @@ impl BomberBadgerSession {
         self.inputs.connected_gamepads
     }
 
-    /// Current round number (`1..`).
+    /// Selected [`ArenaDesign`] for the match (no progressive level-up).
     #[must_use]
-    pub const fn round_number(&self) -> u32 {
-        self.meta.round_number
+    pub const fn arena_design(&self) -> ArenaDesign {
+        self.meta.config.design()
+    }
+
+    /// Number of wins required to win the match (`MIN_TARGET_WINS..=MAX_TARGET_WINS`).
+    #[must_use]
+    pub const fn target_wins(&self) -> u8 {
+        self.meta.config.target_wins()
+    }
+
+    /// Active focused row in the pre-match setup modal (`0` = level design, `1` = max wins).
+    #[must_use]
+    pub const fn setup_focus(&self) -> u8 {
+        match self.clock.phase {
+            GamePhase::Setup { focus } => focus.row_index(),
+            _ => 0,
+        }
     }
 
     /// Current [`GamePhase`].
@@ -564,30 +701,87 @@ impl BomberBadgerSession {
         self.clock.suspend();
     }
 
-    /// Starts the next round preserving cumulative match wins and connected gamepads.
+    /// Selects `design` and refreshes the preview arena when in [`GamePhase::Setup`].
+    pub fn select_arena_design(&mut self, design: ArenaDesign) {
+        if !matches!(self.clock.phase, GamePhase::Setup { .. }) {
+            return;
+        }
+        self.meta.config = self.meta.config.with_design(design);
+        self.world = ArenaWorld::new(
+            design,
+            0xB0BB_0001,
+            self.inputs.connected_gamepads,
+            [0; MAX_PLAYERS],
+        );
+    }
+
+    /// Sets the number of round wins needed to win the match (clamped to `1..=9`) during [`GamePhase::Setup`].
+    pub fn set_target_wins(&mut self, target_wins: u8) {
+        if !matches!(self.clock.phase, GamePhase::Setup { .. }) {
+            return;
+        }
+        self.meta.config = self.meta.config.with_target_wins(target_wins);
+    }
+
+    /// Starts the match from [`GamePhase::Setup`] using the selected arena design and target wins.
+    pub fn start_match(&mut self) {
+        self.meta.seed_counter = 1;
+        self.world = ArenaWorld::new(
+            self.meta.config.design(),
+            0xB0BB_0001,
+            self.inputs.connected_gamepads,
+            [0; MAX_PLAYERS],
+        );
+        self.clock = MatchClock::playing();
+    }
+
+    /// Starts the next round on the **same** selected arena design (no progressive level-up),
+    /// preserving cumulative match wins and connected gamepads. If the match is already over,
+    /// returns to the pre-match setup modal.
     pub fn start_next_round(&mut self) {
+        if matches!(self.clock.phase, GamePhase::MatchOver { .. }) {
+            self.reset_match();
+            return;
+        }
         let wins = [
             self.world.players[0].stats().wins(),
             self.world.players[1].stats().wins(),
             self.world.players[2].stats().wins(),
             self.world.players[3].stats().wins(),
         ];
-        self.meta.round_number = self.meta.round_number.saturating_add(1);
-        let seed = 0xB0BB_0000u32.wrapping_add(self.meta.round_number.wrapping_mul(0x9E37_79B9));
-        self.world = ArenaWorld::new(seed, self.inputs.connected_gamepads, wins);
-        self.clock = MatchClock::new();
-        self.clock.phase = GamePhase::Playing;
+        self.meta.seed_counter = self.meta.seed_counter.saturating_add(1);
+        let seed = 0xB0BB_0000u32.wrapping_add(self.meta.seed_counter.wrapping_mul(0x9E37_79B9));
+        self.world = ArenaWorld::new(
+            self.meta.config.design(),
+            seed,
+            self.inputs.connected_gamepads,
+            wins,
+        );
+        self.clock = MatchClock::playing();
     }
 
-    /// Resets the entire match (round 1, all wins cleared), preserving language, mute, and live
-    /// controller button states so holding `B9` never triggers a double reset.
+    /// Resets the entire match (all wins cleared) and returns to the pre-match setup modal,
+    /// preserving language, mute, selected match config defaults, and live controller button states
+    /// so holding `B9` never triggers a double reset.
     pub fn reset_match(&mut self) {
         let preserved_inputs = self.inputs.preserved_for_reset();
-        let lang = self.meta.language;
-        let sound = self.synth.toggle();
-        *self = Self::with_language_and_gamepads(lang, preserved_inputs.connected_gamepads);
-        self.inputs = preserved_inputs;
-        self.synth = BomberBadgerSynth::new(sound);
+        let config = self.meta.config;
+        *self = Self {
+            world: ArenaWorld::new(
+                config.design(),
+                0xB0BB_0001,
+                preserved_inputs.connected_gamepads,
+                [0; MAX_PLAYERS],
+            ),
+            inputs: preserved_inputs,
+            clock: MatchClock::setup(),
+            synth: BomberBadgerSynth::new(self.synth.toggle()),
+            meta: SessionMeta {
+                language: self.meta.language,
+                seed_counter: 1,
+                config,
+            },
+        };
     }
 
     /// Publishes the ADR-001 declarative [`UiTree`] for the Bomber Badger card.
@@ -597,6 +791,7 @@ impl BomberBadgerSession {
 
     /// Delivers one semantic [`AppInput`]; returns `true` when sidebar/HUD state changed.
     pub fn handle_input(&mut self, input: AppInput) -> bool {
+        let in_setup = matches!(self.clock.phase, GamePhase::Setup { .. });
         match input {
             AppInput::Gamepad(state) => self.handle_gamepad(state),
             AppInput::ArrowUp | AppInput::Char('w' | 'W') => self.handle_kbd_move(Direction::Up),
@@ -624,39 +819,89 @@ impl BomberBadgerSession {
                 self.synth.flip_mute();
                 true
             }
+            AppInput::Action(ACTION_DESIGN_NEXT) if in_setup => {
+                self.select_arena_design(self.meta.config.design().next());
+                true
+            }
+            AppInput::Action(ACTION_WINS_DEC) if in_setup => {
+                self.set_target_wins(self.meta.config.target_wins().saturating_sub(1));
+                true
+            }
+            AppInput::Action(ACTION_WINS_INC) if in_setup => {
+                self.set_target_wins(self.meta.config.target_wins().saturating_add(1));
+                true
+            }
             _ => false,
         }
     }
 
+    fn handle_setup_dir(&mut self, dir: Direction) -> bool {
+        let GamePhase::Setup { focus } = self.clock.phase else {
+            return false;
+        };
+        match dir {
+            Direction::Up | Direction::Down => {
+                self.clock.phase = GamePhase::Setup {
+                    focus: focus.toggled(),
+                };
+                true
+            }
+            Direction::Left => match focus {
+                SetupField::Design => {
+                    self.select_arena_design(self.meta.config.design().prev());
+                    true
+                }
+                SetupField::TargetWins => {
+                    self.set_target_wins(self.meta.config.target_wins().saturating_sub(1));
+                    true
+                }
+            },
+            Direction::Right => match focus {
+                SetupField::Design => {
+                    self.select_arena_design(self.meta.config.design().next());
+                    true
+                }
+                SetupField::TargetWins => {
+                    self.set_target_wins(self.meta.config.target_wins().saturating_add(1));
+                    true
+                }
+            },
+        }
+    }
+
     fn handle_kbd_move(&mut self, dir: Direction) -> bool {
-        let mut ui_changed = false;
-        if self.clock.phase == GamePhase::Ready {
-            self.clock.phase = GamePhase::Playing;
-            self.clock.suspend();
-            ui_changed = true;
+        if matches!(self.clock.phase, GamePhase::Setup { .. }) {
+            return self.handle_setup_dir(dir);
         }
         if self.clock.phase != GamePhase::Playing {
-            return ui_changed;
+            return false;
         }
         if self.world.players[0].controller() == ControllerKind::Keyboard {
             self.inputs.kbd_dir = Some(dir);
             self.inputs.kbd_hold_ms = KBD_HOLD_MS;
         }
-        ui_changed
+        false
     }
 
     /// Shared bomb-button phase handler for both keyboard and gamepads. Returns `true` only when
-    /// a phase transition changed the sidebar HUD (never during active play).
+    /// a phase transition or setup selection changed the HUD (never during active play).
     fn try_bomb_action(&mut self, player_id: u8, require_keyboard: bool) -> bool {
         match self.clock.phase {
-            GamePhase::Ready => {
-                self.clock.phase = GamePhase::Playing;
-                self.clock.suspend();
+            GamePhase::Setup { .. } => {
+                self.start_match();
                 true
             }
             GamePhase::RoundOver { .. } => {
                 self.start_next_round();
                 true
+            }
+            GamePhase::MatchOver { anim_ms, .. } => {
+                if anim_ms >= WINNER_SLIDE_MS / 2 {
+                    self.reset_match();
+                    true
+                } else {
+                    false
+                }
             }
             GamePhase::Playing => {
                 let allowed = !require_keyboard
@@ -673,7 +918,11 @@ impl BomberBadgerSession {
 
     fn toggle_start_pause(&mut self) -> bool {
         match self.clock.phase {
-            GamePhase::Ready | GamePhase::Paused => {
+            GamePhase::Setup { .. } => {
+                self.start_match();
+                true
+            }
+            GamePhase::Paused => {
                 self.clock.phase = GamePhase::Playing;
                 self.clock.suspend();
                 true
@@ -685,6 +934,10 @@ impl BomberBadgerSession {
             }
             GamePhase::RoundOver { .. } => {
                 self.start_next_round();
+                true
+            }
+            GamePhase::MatchOver { .. } => {
+                self.reset_match();
                 true
             }
         }
@@ -728,8 +981,9 @@ impl BomberBadgerSession {
         self.inputs
             .update_pad_preference(pad_id as usize, prev.dirs(), state.dirs());
         let newly_pressed = state.buttons() & !prev.buttons();
+        let newly_dirs = state.dirs() & !prev.dirs();
 
-        // Face buttons 1..=4 (bits 0..=3) drop a bomb; B9 (bit 8) = Reset Match;
+        // Face buttons 1..=4 (bits 0..=3) drop a bomb / confirm setup; B9 (bit 8) = Reset Match;
         // L1/R1 (bits 4/5) = Mute toggle. Start (B10) and the right analog stick are inert.
         const MASK_BOMB: u16 = 0b0000_0000_0000_1111;
         const BTN_RESET: u16 = 1 << 8;
@@ -743,13 +997,18 @@ impl BomberBadgerSession {
             self.synth.flip_mute();
             ui_changed = true;
         }
+        if matches!(self.clock.phase, GamePhase::Setup { .. }) {
+            if let Some(dir) = InputDeck::first_dir_in_mask(newly_dirs) {
+                ui_changed |= self.handle_setup_dir(dir);
+            }
+            if (newly_pressed & MASK_BOMB) != 0 {
+                self.start_match();
+                ui_changed = true;
+            }
+            return ui_changed;
+        }
         if (newly_pressed & MASK_BOMB) != 0 {
             ui_changed |= self.try_bomb_action(pad_id, false);
-        }
-        if self.clock.phase == GamePhase::Ready && state.dirs() != 0 {
-            self.clock.phase = GamePhase::Playing;
-            self.clock.suspend();
-            ui_changed = true;
         }
         ui_changed
     }
@@ -757,7 +1016,11 @@ impl BomberBadgerSession {
     /// Advances the simulation to `now_ms`, returning whether only the arena surface or the full
     /// card UI needs repainting.
     pub fn tick_effect(&mut self, now_ms: u64) -> TickEffect {
-        if self.clock.phase != GamePhase::Playing {
+        let active = matches!(
+            self.clock.phase,
+            GamePhase::Playing | GamePhase::MatchOver { .. }
+        );
+        if !active {
             self.clock.suspend();
             return TickEffect::Idle;
         }
@@ -768,7 +1031,10 @@ impl BomberBadgerSession {
 
         let before = self.ui_snapshot();
         for _ in 0..steps {
-            if self.clock.phase != GamePhase::Playing {
+            if !matches!(
+                self.clock.phase,
+                GamePhase::Playing | GamePhase::MatchOver { .. }
+            ) {
                 break;
             }
             self.step_once();
@@ -784,10 +1050,18 @@ impl BomberBadgerSession {
 
     /// Advances exactly one fixed 25 ms simulation step (useful for deterministic unit tests).
     pub fn step_once(&mut self) {
+        let dt = STEP_INTERVAL_MS as u16;
+        if let GamePhase::MatchOver { winner, anim_ms } = self.clock.phase {
+            self.clock.ticks = self.clock.ticks.wrapping_add(1);
+            self.clock.phase = GamePhase::MatchOver {
+                winner,
+                anim_ms: anim_ms.saturating_add(u32::from(dt)),
+            };
+            return;
+        }
         if self.clock.phase != GamePhase::Playing {
             return;
         }
-        let dt = STEP_INTERVAL_MS as u16;
         self.clock.ticks = self.clock.ticks.wrapping_add(1);
         self.clock.round_ms_left = self.clock.round_ms_left.saturating_sub(u32::from(dt));
         if self.clock.round_ms_left == 0 {
@@ -815,6 +1089,13 @@ impl BomberBadgerSession {
         if let Some(Some(winner_id)) = self.clock.tick_finish_grace(dt, alive_count, last_alive) {
             self.world.players[winner_id as usize].record_win();
             self.synth.play_victory();
+            if self.world.players[winner_id as usize].stats().wins() >= self.meta.config.target_wins
+            {
+                self.clock.phase = GamePhase::MatchOver {
+                    winner: winner_id,
+                    anim_ms: 0,
+                };
+            }
         }
     }
 
@@ -873,8 +1154,12 @@ impl BomberBadgerSession {
                 alive_mask |= 1u8 << idx;
             }
         }
+        let phase = match self.clock.phase {
+            GamePhase::MatchOver { winner, .. } => GamePhase::MatchOver { winner, anim_ms: 0 },
+            other => other,
+        };
         UiSnapshot {
-            phase: self.clock.phase,
+            phase,
             alive_mask,
             controllers: [
                 self.world.players[0].controller(),
@@ -888,6 +1173,7 @@ impl BomberBadgerSession {
                 self.world.players[2].stats().wins(),
                 self.world.players[3].stats().wins(),
             ],
+            config: self.meta.config,
         }
     }
 }

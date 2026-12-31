@@ -1,16 +1,35 @@
 //! Zero-framebuffer-RAM procedural SNES-style 2D renderer ([`MediaSurfaceSource`]) for
 //! [`BomberBadgerSession`].
 
-use badger_compositor::{Color, MediaSurfaceSource};
+use badger_compositor::{
+    Color, GameHud, HudChampionBanner, HudFigureColors, HudMatchSetup, HudMetric, HudOverlay,
+    HudPlayerRow, HudPlayerStandings, HudSetupOption, HudText, MediaSurfaceSource, HUD_LABEL,
+    HUD_VALUE, MAX_HUD_PLAYERS,
+};
 
 use crate::arena::{
     GridPos, PowerUpKind, Tile, SUB_SCALE, SURFACE_HEIGHT, SURFACE_WIDTH, TILE_SIZE,
 };
-use crate::engine::{BomberBadgerSession, ROUND_DURATION_MS};
-use crate::entity::{Bomb, CellEffect, Flame, FlameKind, Player, PlayerLife};
+use crate::engine::{BomberBadgerSession, GamePhase, ROUND_DURATION_MS, WINNER_SLIDE_MS};
+use crate::entity::{Bomb, CellEffect, ControllerKind, Flame, FlameKind, Player, PlayerLife};
+use crate::ui::BomberBadgerStrings;
 
 /// Stable capability-gated [`badger_compositor::UiNode::MediaSurface`] ID (`"BOMB"`).
 pub const BOMBER_BADGER_SURFACE_ID: u32 = 0x424F_4D42;
+/// Secondary right-sidebar [`badger_compositor::UiNode::MediaSurface`] ID (`"BORS"`) showing all
+/// 4 players with their Bomber Badger figures and win counters on Desktop.
+pub const BOMBER_ROSTER_SURFACE_ID: u32 = 0x424F_5253;
+/// Logical width of the Desktop right-sidebar player figure roster surface.
+pub const ROSTER_SURFACE_WIDTH: u32 = 160;
+/// Logical height of the Desktop right-sidebar player figure roster surface (4 × 26 px).
+pub const ROSTER_SURFACE_HEIGHT: u32 = 104;
+
+const ACCENT_GOLD: Color = Color::rgb(0xFF, 0xD8, 0x4A);
+const PIP_GOLD_BORDER: Color = Color::rgb(0xC8, 0x84, 0x10);
+const ROSTER_BG: Color = Color::rgb(0x0E, 0x14, 0x28);
+const ROSTER_ROW_HI: Color = Color::rgb(0x1C, 0x2A, 0x52);
+const ROSTER_BORDER: Color = Color::rgb(0x2A, 0x44, 0x88);
+const PIP_EMPTY: Color = Color::rgb(0x28, 0x34, 0x54);
 
 // --- Classic SNES Bomber Badger Color Palette ---
 const GRASS_LIGHT: Color = Color::rgb(0x46, 0xA8, 0x48);
@@ -75,12 +94,58 @@ const PLAYER_PALETTES: [(Color, Color, Color); 4] = [
     ),
 ];
 
+/// Computes the horizontal center pixel `x` of the giant match-winner figure as it slides
+/// smoothly from the right edge (`SURFACE_WIDTH + 44`) into the center (`SURFACE_WIDTH / 2`).
+#[must_use]
+pub(crate) const fn winner_figure_center_x(anim_ms: u32) -> i32 {
+    let target_x = (SURFACE_WIDTH / 2) as i32;
+    let start_x = (SURFACE_WIDTH as i32) + 44;
+    let t = if anim_ms >= WINNER_SLIDE_MS {
+        WINNER_SLIDE_MS
+    } else {
+        anim_ms
+    };
+    let inv = (WINNER_SLIDE_MS - t) as i32;
+    let span = WINNER_SLIDE_MS as i32;
+    let rem_dx = ((start_x - target_x) * inv * inv) / (span * span);
+    target_x + rem_dx
+}
+
 impl MediaSurfaceSource for BomberBadgerSession {
     fn sample(&self, surface_id: u32, x: u32, y: u32) -> Color {
+        if surface_id == BOMBER_ROSTER_SURFACE_ID {
+            return sample_roster_surface(self, x, y);
+        }
         if surface_id != BOMBER_BADGER_SURFACE_ID || x >= SURFACE_WIDTH || y >= SURFACE_HEIGHT {
             return BORDER_DARK;
         }
 
+        // Match-Over celebration: large winning Bomber Badger figure slides in from the right to
+        // the exact center over a dimmed arena backdrop.
+        if let GamePhase::MatchOver { winner, anim_ms } = self.phase() {
+            if let Some(color) =
+                sample_match_winner(winner, anim_ms, x as i32, y as i32, self.ticks())
+            {
+                return color;
+            }
+            let bg = self.sample_arena_pixel(x, y);
+            return Color::rgb(bg.red() / 3, bg.green() / 3, bg.blue() / 3);
+        }
+
+        self.sample_arena_pixel(x, y)
+    }
+
+    fn game_hud(&self, surface_id: u32) -> Option<GameHud> {
+        if surface_id == BOMBER_BADGER_SURFACE_ID {
+            Some(build_game_hud(self))
+        } else {
+            None
+        }
+    }
+}
+
+impl BomberBadgerSession {
+    fn sample_arena_pixel(&self, x: u32, y: u32) -> Color {
         // Top-border SNES round countdown bar (embedded in top border wall so timer updates
         // smoothly via `TickEffect::MediaOnly` with zero 1-Hz full-viewport HiDPI repaints).
         if (6..=12).contains(&y) && (22..SURFACE_WIDTH - 22).contains(&x) {
@@ -144,6 +209,315 @@ impl MediaSurfaceSource for BomberBadgerSession {
             }
         }
     }
+}
+
+fn is_player_highlighted(session: &BomberBadgerSession, idx: usize) -> bool {
+    match session.phase() {
+        GamePhase::MatchOver { winner, .. } => usize::from(winner) == idx,
+        _ => {
+            let max_wins = session
+                .players()
+                .iter()
+                .map(|p| p.stats().wins())
+                .max()
+                .unwrap_or(0);
+            max_wins > 0 && session.players()[idx].stats().wins() == max_wins
+        }
+    }
+}
+
+fn build_game_hud(session: &BomberBadgerSession) -> GameHud {
+    let strings = BomberBadgerStrings::for_language(session.language());
+
+    let design_metric = HudMetric::new(
+        HudText::from_str_lossy(strings.modal.design_label),
+        HudText::from_str_lossy(strings.design_name(session.arena_design())),
+        HUD_LABEL,
+        HUD_VALUE,
+    );
+    let goal_metric = HudMetric::new(
+        HudText::from_str_lossy(strings.modal.max_wins_label),
+        HudText::from_args(format_args!("{}", session.target_wins())),
+        ACCENT_GOLD,
+        ACCENT_GOLD,
+    );
+
+    let hud = GameHud::empty()
+        .with_metric(design_metric)
+        .with_metric(goal_metric)
+        .with_player_standings(build_player_standings(session, strings));
+
+    match build_phase_overlay(session, strings) {
+        Some(overlay) => hud.with_overlay(overlay),
+        None => hud,
+    }
+}
+
+fn build_player_standings(
+    session: &BomberBadgerSession,
+    strings: BomberBadgerStrings,
+) -> HudPlayerStandings {
+    let in_setup = matches!(session.phase(), GamePhase::Setup { .. });
+    let mut rows = [None; MAX_HUD_PLAYERS];
+    for (idx, player) in session.players().iter().enumerate() {
+        let label = match player.controller() {
+            ControllerKind::Gamepad(pad) => {
+                HudText::from_args(format_args!("P{} PAD{}", idx + 1, pad + 1))
+            }
+            ControllerKind::Keyboard => {
+                HudText::from_args(format_args!("P{} {}", idx + 1, strings.roster.key_tag))
+            }
+            ControllerKind::Cpu => {
+                HudText::from_args(format_args!("P{} {}", idx + 1, strings.roster.cpu_tag))
+            }
+        };
+        let (helmet, body, accent) = PLAYER_PALETTES[idx % 4];
+        rows[idx] = Some(HudPlayerRow::new(
+            label,
+            player.stats().wins(),
+            HudFigureColors::new(helmet, body, accent),
+            player.is_alive() || in_setup,
+            is_player_highlighted(session, idx),
+        ));
+    }
+
+    HudPlayerStandings::new(
+        HudText::from_str_lossy(strings.roster.players_title),
+        session.target_wins(),
+        rows,
+        ACCENT_GOLD,
+    )
+}
+
+fn build_phase_overlay(
+    session: &BomberBadgerSession,
+    strings: BomberBadgerStrings,
+) -> Option<HudOverlay> {
+    match session.phase() {
+        GamePhase::Setup { .. } => Some(HudOverlay::MatchSetup(HudMatchSetup::new(
+            HudText::from_str_lossy(strings.status.setup_title),
+            [
+                HudSetupOption::new(
+                    HudText::from_str_lossy(strings.modal.design_label),
+                    HudText::from_str_lossy(strings.design_name(session.arena_design())),
+                ),
+                HudSetupOption::new(
+                    HudText::from_str_lossy(strings.modal.max_wins_label),
+                    HudText::from_args(format_args!("{}", session.target_wins())),
+                ),
+            ],
+            HudText::from_str_lossy(strings.modal.setup_hint),
+            session.setup_focus(),
+            ACCENT_GOLD,
+        ))),
+        GamePhase::Paused => Some(HudOverlay::Banner {
+            title: HudText::from_str_lossy(strings.status.paused),
+            accent: ACCENT_GOLD,
+        }),
+        GamePhase::RoundOver { winner: None } => Some(HudOverlay::Banner {
+            title: HudText::from_str_lossy(strings.status.draw),
+            accent: ACCENT_GOLD,
+        }),
+        GamePhase::RoundOver { winner: Some(id) } => Some(HudOverlay::Banner {
+            title: HudText::from_args(format_args!("P{} {}", id + 1, strings.status.wins_suffix)),
+            accent: PLAYER_PALETTES[usize::from(id) % 4].2,
+        }),
+        GamePhase::MatchOver { winner, .. } => {
+            let wins = session.players()[usize::from(winner) % 4].stats().wins();
+            Some(HudOverlay::Champion(HudChampionBanner::new(
+                HudText::from_args(format_args!(
+                    "P{} {}",
+                    winner + 1,
+                    strings.modal.champion_suffix
+                )),
+                HudText::from_args(format_args!("{}/{}", wins, session.target_wins())),
+                HudText::from_str_lossy(strings.modal.new_match_hint),
+                ACCENT_GOLD,
+            )))
+        }
+        GamePhase::Playing => None,
+    }
+}
+
+/// Renders the giant match-winner Bomber Badger figure (4× scale) sliding in from the right edge
+/// into the exact center and celebrating with a victory hop.
+fn sample_match_winner(winner_id: u8, anim_ms: u32, px: i32, py: i32, ticks: u32) -> Option<Color> {
+    const SCALE: i32 = 4;
+    let cx = winner_figure_center_x(anim_ms);
+    let arrived = anim_ms >= WINNER_SLIDE_MS;
+    let hop = if arrived {
+        match (ticks / 4) % 8 {
+            1 | 5 => -4,
+            2 | 4 => -8,
+            3 => -10,
+            _ => 0,
+        }
+    } else if (ticks / 3) & 1 == 0 {
+        -2
+    } else {
+        0
+    };
+    let cy = (SURFACE_HEIGHT as i32) / 2 + 12 + hop;
+    let stride = if !arrived {
+        if (ticks / 3) & 1 == 0 {
+            1
+        } else {
+            -1
+        }
+    } else if hop < -4 {
+        1
+    } else {
+        0
+    };
+    let sx = (px - cx).div_euclid(SCALE);
+    let sy = (py - cy).div_euclid(SCALE);
+    sample_bomber_sprite(
+        PLAYER_PALETTES[usize::from(winner_id) % 4],
+        sx,
+        sy,
+        stride,
+        true,
+    )
+}
+
+/// Renders the Desktop right-sidebar player figure roster (`BOMBER_ROSTER_SURFACE_ID`, 160×104):
+/// all 4 players stacked vertically with their Bomber Badger figure, color stripe, and win pips.
+fn sample_roster_surface(session: &BomberBadgerSession, x: u32, y: u32) -> Color {
+    if x >= ROSTER_SURFACE_WIDTH || y >= ROSTER_SURFACE_HEIGHT {
+        return ROSTER_BG;
+    }
+    if x == 0 || y == 0 || x == ROSTER_SURFACE_WIDTH - 1 || y == ROSTER_SURFACE_HEIGHT - 1 {
+        return ROSTER_BORDER;
+    }
+
+    let row_h = ROSTER_SURFACE_HEIGHT / 4; // 26 px per player
+    let idx = ((y / row_h) as usize).min(3);
+    let ly = y % row_h;
+    if ly == row_h - 1 && idx < 3 {
+        return ROSTER_BORDER;
+    }
+
+    let player = &session.players()[idx];
+    let wins = player.stats().wins();
+    let target = session.target_wins();
+    let highlighted = is_player_highlighted(session, idx);
+
+    // Left accent stripe in player's accent color.
+    if (2..=4).contains(&x) && (3..row_h - 3).contains(&ly) {
+        return PLAYER_PALETTES[idx].2;
+    }
+
+    // Bomber Badger figure sprite centered at (18, 13) inside the 26px row.
+    let fx = (x as i32) - 18;
+    let fy = (ly as i32) - 13;
+    let alive = player.is_alive() || matches!(session.phase(), GamePhase::Setup { .. });
+    if let Some(color) = sample_bomber_sprite(PLAYER_PALETTES[idx], fx, fy, 0, alive) {
+        return color;
+    }
+
+    // Win pips (up to `target` boxes, filled in gold for each win achieved).
+    let pip_x0 = 34u32;
+    let pip_y0 = 8u32;
+    let pip_size = 10u32;
+    let pip_step = 13u32;
+    if (pip_y0..pip_y0 + pip_size).contains(&ly) && x >= pip_x0 {
+        let rel = x - pip_x0;
+        let pip_idx = (rel / pip_step) as u8;
+        let in_pip_x = rel % pip_step;
+        if pip_idx < target && in_pip_x < pip_size {
+            let filled = pip_idx < wins;
+            let border = in_pip_x == 0
+                || in_pip_x == pip_size - 1
+                || ly == pip_y0
+                || ly == pip_y0 + pip_size - 1;
+            return if filled {
+                if border {
+                    PIP_GOLD_BORDER
+                } else {
+                    ACCENT_GOLD
+                }
+            } else if border {
+                ROSTER_BORDER
+            } else {
+                PIP_EMPTY
+            };
+        }
+    }
+
+    if highlighted {
+        ROSTER_ROW_HI
+    } else {
+        ROSTER_BG
+    }
+}
+
+fn sample_bomber_sprite(
+    palette: (Color, Color, Color),
+    dx: i32,
+    dy: i32,
+    stride: i32,
+    alive: bool,
+) -> Option<Color> {
+    if dx.abs() > 8 || dy.abs() > 9 {
+        return None;
+    }
+    let dim = |c: Color| -> Color {
+        if alive {
+            c
+        } else {
+            Color::rgb(c.red() / 2, c.green() / 2, c.blue() / 2)
+        }
+    };
+    let helmet = dim(palette.0);
+    let body = dim(palette.1);
+    let accent = dim(palette.2);
+    let outline = Color::rgb(0x14, 0x16, 0x1E);
+    let skin = dim(Color::rgb(0xFD, 0xD2, 0xA8));
+
+    // Antenna bobble on top of classic Bomber Badger helmet
+    if (dx - stride).abs() <= 1 && (-9..=-7).contains(&dy) {
+        return Some(accent);
+    }
+
+    // Round helmet (`dy` in `-6..=0`)
+    let head_dy = dy + 3;
+    let head_r2 = dx * dx + head_dy * head_dy;
+    if dy <= 0 && head_r2 <= 25 {
+        // Visor / face window with classic two vertical black eyes
+        if (-4..=-1).contains(&dy) && dx.abs() <= 3 {
+            if (dx == -2 || dx == 2) && (dy == -3 || dy == -2) {
+                return Some(outline);
+            }
+            return Some(skin);
+        }
+        if head_r2 >= 18 {
+            return Some(outline);
+        }
+        return Some(helmet);
+    }
+
+    // Torso / tunic (`dy` in `1..=5`)
+    if (1..=5).contains(&dy) && dx.abs() <= 4 {
+        if dx.abs() == 4 {
+            return Some(outline);
+        }
+        // Belt buckle accent
+        if dy == 4 {
+            return Some(if dx.abs() <= 1 { accent } else { outline });
+        }
+        return Some(body);
+    }
+
+    // Animated boots (`dy` in `6..=8`)
+    if (6..=8).contains(&dy) {
+        let left_foot = (-4..=-1).contains(&dx) && dy <= 7 + stride.max(0);
+        let right_foot = (1..=4).contains(&dx) && dy <= 7 + (-stride).max(0);
+        if left_foot || right_foot {
+            return Some(accent);
+        }
+    }
+
+    None
 }
 
 fn sample_timer_bar(x: u32, y: u32, round_ms_left: u32) -> Color {
@@ -391,13 +765,6 @@ fn sample_player(player: &Player, px: i32, py: i32, ticks: u32) -> Option<Color>
     let center_y = (player.pos().y * (TILE_SIZE as i32)) / SUB_SCALE;
     let dx = px - center_x;
     let dy = py - center_y;
-    if dx.abs() > 8 || dy.abs() > 9 {
-        return None;
-    }
-
-    let (helmet, body, accent) = PLAYER_PALETTES[(player.id() as usize) % 4];
-    let outline = Color::rgb(0x14, 0x16, 0x1E);
-    let skin = Color::rgb(0xFD, 0xD2, 0xA8);
     let stride = if player.is_moving() {
         if (player.walk_phase() / 3) & 1 == 0 {
             1
@@ -407,49 +774,29 @@ fn sample_player(player: &Player, px: i32, py: i32, ticks: u32) -> Option<Color>
     } else {
         0
     };
+    sample_bomber_sprite(
+        PLAYER_PALETTES[(player.id() as usize) % 4],
+        dx,
+        dy,
+        stride,
+        true,
+    )
+}
 
-    // Antenna bobble on top of classic Bomber Badger helmet
-    if (dx - stride).abs() <= 1 && (-9..=-7).contains(&dy) {
-        return Some(accent);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn winner_figure_slides_monotonically_from_right_to_center() {
+        let center_x = (SURFACE_WIDTH / 2) as i32;
+        let x_start = winner_figure_center_x(0);
+        let x_mid = winner_figure_center_x(WINNER_SLIDE_MS / 2);
+        let x_end = winner_figure_center_x(WINNER_SLIDE_MS);
+        let x_after = winner_figure_center_x(WINNER_SLIDE_MS + 500);
+        assert!(x_start > SURFACE_WIDTH as i32);
+        assert!(x_start > x_mid && x_mid > center_x);
+        assert_eq!(x_end, center_x);
+        assert_eq!(x_after, center_x);
     }
-
-    // Round helmet (`dy` in `-6..=0`)
-    let head_dy = dy + 3;
-    let head_r2 = dx * dx + head_dy * head_dy;
-    if dy <= 0 && head_r2 <= 25 {
-        // Visor / face window with classic two vertical black eyes
-        if (-4..=-1).contains(&dy) && dx.abs() <= 3 {
-            if (dx == -2 || dx == 2) && (dy == -3 || dy == -2) {
-                return Some(outline);
-            }
-            return Some(skin);
-        }
-        if head_r2 >= 18 {
-            return Some(outline);
-        }
-        return Some(helmet);
-    }
-
-    // Torso / tunic (`dy` in `1..=5`)
-    if (1..=5).contains(&dy) && dx.abs() <= 4 {
-        if dx.abs() == 4 {
-            return Some(outline);
-        }
-        // Belt buckle accent
-        if dy == 4 {
-            return Some(if dx.abs() <= 1 { accent } else { outline });
-        }
-        return Some(body);
-    }
-
-    // Animated boots (`dy` in `6..=8`)
-    if (6..=8).contains(&dy) {
-        let left_foot = (-4..=-1).contains(&dx) && dy <= 7 + stride.max(0);
-        let right_foot = (1..=4).contains(&dx) && dy <= 7 + (-stride).max(0);
-        if left_foot || right_foot {
-            return Some(accent);
-        }
-    }
-
-    None
 }

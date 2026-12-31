@@ -229,6 +229,101 @@ impl SeedRng {
     }
 }
 
+/// Selectable Battle Arena level design (no progressive level-up; chosen in the pre-match modal).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ArenaDesign {
+    /// Classic SNES checkerboard hard pillars at even `(col, row)` with ~72% soft blocks.
+    #[default]
+    Classic,
+    /// Wide-open arena with 5 anchor pillars and fast blast corridors.
+    OpenArena,
+    /// Central stone fortress ring with 4 doorways and dense outer soft blocks.
+    Fortress,
+    /// Open 3-tile-wide central crossroads flanked by fortified corner quadrants.
+    Crossroads,
+}
+
+impl ArenaDesign {
+    /// All selectable arena designs in deterministic cycle order.
+    pub const ALL: [Self; 4] = [
+        Self::Classic,
+        Self::OpenArena,
+        Self::Fortress,
+        Self::Crossroads,
+    ];
+
+    /// Zero-based index into [`Self::ALL`].
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Classic => 0,
+            Self::OpenArena => 1,
+            Self::Fortress => 2,
+            Self::Crossroads => 3,
+        }
+    }
+
+    /// Next arena design in cyclic order.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        Self::ALL[(self.index() + 1) % Self::ALL.len()]
+    }
+
+    /// Previous arena design in cyclic order.
+    #[must_use]
+    pub const fn prev(self) -> Self {
+        Self::ALL[(self.index() + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+
+    /// Returns `true` when interior tile `(col, row)` is an indestructible hard pillar in this design.
+    const fn is_hard_pillar(self, col: usize, row: usize) -> bool {
+        match self {
+            Self::Classic => col.is_multiple_of(2) && row.is_multiple_of(2),
+            Self::OpenArena => {
+                (col == 4 && row == 4)
+                    || (col == 10 && row == 4)
+                    || (col == 4 && row == 8)
+                    || (col == 10 && row == 8)
+                    || (col == 7 && row == 6)
+            }
+            Self::Fortress => {
+                let corner_guards = (col == 2 || col == 12) && (row == 2 || row == 10);
+                let fort_horiz =
+                    (row == 4 || row == 8) && (col == 5 || col == 6 || col == 8 || col == 9);
+                let fort_vert = (col == 5 || col == 9) && (row == 5 || row == 7);
+                corner_guards || fort_horiz || fort_vert
+            }
+            Self::Crossroads => {
+                let in_quadrant_col = col == 2 || col == 4 || col == 10 || col == 12;
+                let in_quadrant_row = row == 2 || row == 4 || row == 8 || row == 10;
+                in_quadrant_col && in_quadrant_row
+            }
+        }
+    }
+
+    /// Soft-block fill probability (`0..=100`) for open interior tiles in this design.
+    const fn soft_block_pct(self, col: usize, row: usize) -> u32 {
+        match self {
+            Self::Classic => 72,
+            Self::OpenArena => 62,
+            Self::Fortress => {
+                if matches!(col, 6..=8) && matches!(row, 5..=7) {
+                    50
+                } else {
+                    74
+                }
+            }
+            Self::Crossroads => {
+                if col == 7 || row == 6 {
+                    42
+                } else {
+                    76
+                }
+            }
+        }
+    }
+}
+
 /// Complete 15×13 arena terrain + hidden & revealed power-up layers (3 cohesive fields).
 #[derive(Clone, Copy, Debug)]
 pub struct ArenaMap {
@@ -241,9 +336,15 @@ impl ArenaMap {
     /// Generates the classic SNES Battle Arena deterministically from `seed`.
     #[must_use]
     pub fn generate(seed: u32) -> Self {
+        Self::generate_with_design(ArenaDesign::Classic, seed)
+    }
+
+    /// Generates a 15×13 battle arena for the chosen [`ArenaDesign`] deterministically from `seed`.
+    #[must_use]
+    pub fn generate_with_design(design: ArenaDesign, seed: u32) -> Self {
         let mut tiles = [Tile::Floor; ARENA_CELLS];
         let mut hidden_items = [None; ARENA_CELLS];
-        let mut rng = SeedRng::new(seed);
+        let mut rng = SeedRng::new(seed ^ ((design.index() as u32).wrapping_mul(0x517C_C1B7)));
 
         for row in 0..ARENA_ROWS {
             for col in 0..ARENA_COLS {
@@ -251,11 +352,11 @@ impl ArenaMap {
                 let idx = pos.index();
                 if row == 0 || row == ARENA_ROWS - 1 || col == 0 || col == ARENA_COLS - 1 {
                     tiles[idx] = Tile::BorderWall;
-                } else if col % 2 == 0 && row % 2 == 0 {
+                } else if design.is_hard_pillar(col, row) {
                     tiles[idx] = Tile::HardPillar;
                 } else if pos.is_spawn_safe_zone() {
                     tiles[idx] = Tile::Floor;
-                } else if (rng.next() % 100) < 72 {
+                } else if (rng.next() % 100) < design.soft_block_pct(col, row) {
                     tiles[idx] = Tile::SoftBlock;
                     // ~36% of soft blocks conceal a classic power-up.
                     let roll = rng.next() % 100;

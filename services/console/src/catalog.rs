@@ -299,10 +299,12 @@ fn build_badger_maze_screenshots() -> [BadgerMazeSession; SCREENSHOT_COUNT] {
 fn build_bomber_badger_screenshots() -> [BomberBadgerSession; SCREENSHOT_COUNT] {
     // Shot 1: Fresh 16-bit arena with all 4 players in their starting corners.
     let mut shot0 = BomberBadgerSession::with_language_and_gamepads(LanguageTag::EN, 0);
+    shot0.start_match();
     shot0.step_once();
 
     // Shot 2: Active movement & bomb placement in the arena.
     let mut shot1 = BomberBadgerSession::with_language_and_gamepads(LanguageTag::EN, 0);
+    shot1.start_match();
     let _ = shot1.handle_input(AppInput::ArrowRight);
     for _ in 0..12 {
         shot1.step_once();
@@ -315,6 +317,7 @@ fn build_bomber_badger_screenshots() -> [BomberBadgerSession; SCREENSHOT_COUNT] 
 
     // Shot 3: Mid-round explosions & flames clearing soft brick blocks.
     let mut shot2 = BomberBadgerSession::with_language_and_gamepads(LanguageTag::EN, 0);
+    shot2.start_match();
     let _ = shot2.handle_input(AppInput::ArrowRight);
     for _ in 0..10 {
         shot2.step_once();

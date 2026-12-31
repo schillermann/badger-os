@@ -1596,9 +1596,12 @@ fn bomber_badger_launches_via_intent_search_assigns_controllers_and_renders_aren
                 TaskKind::BomberBadger
             );
 
-            // Pad 0 holds Right (starts round -> true for HUD transition) and Pad 1 drops a bomb
-            // during active play (false -> no full-viewport HiDPI stutter, MediaOnly ticks draw it).
-            assert!(gated.apply(
+            // Confirm pre-match setup modal (single Enter press starts the match).
+            assert!(gated.apply(InputEvent::plain(KeyCode::Enter), EEEPC_SCREEN));
+
+            // Pad 0 holds Right and Pad 1 drops a bomb during active play (false -> no
+            // full-viewport HiDPI stutter, MediaOnly ticks draw it).
+            assert!(!gated.apply(
                 InputEvent::gamepad(GamepadState::new(0, GamepadState::DIR_RIGHT, 0)),
                 EEEPC_SCREEN,
             ));
