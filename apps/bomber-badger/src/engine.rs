@@ -64,30 +64,44 @@ pub const ACTION_TOGGLE_MUTE: u16 = 4;
 pub const ACTION_DESIGN_NEXT: u16 = 5;
 pub const ACTION_WINS_DEC: u16 = 6;
 pub const ACTION_WINS_INC: u16 = 7;
+pub const ACTION_SHOW_ITEMS: u16 = 8;
 
 /// Focused option row inside the pre-match setup modal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SetupField {
     Design,
     TargetWins,
+    Items,
 }
 
 impl SetupField {
-    /// Toggles between [`Self::Design`] and [`Self::TargetWins`].
+    /// Moves focus to the next row in the setup modal (wrapping around).
     #[must_use]
-    pub const fn toggled(self) -> Self {
+    pub const fn next(self) -> Self {
         match self {
             Self::Design => Self::TargetWins,
-            Self::TargetWins => Self::Design,
+            Self::TargetWins => Self::Items,
+            Self::Items => Self::Design,
         }
     }
 
-    /// Zero-based modal row index (`0` or `1`).
+    /// Moves focus to the previous row in the setup modal (wrapping around).
+    #[must_use]
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Design => Self::Items,
+            Self::TargetWins => Self::Design,
+            Self::Items => Self::TargetWins,
+        }
+    }
+
+    /// Zero-based modal row index (`0`, `1`, or `2`).
     #[must_use]
     pub const fn row_index(self) -> u8 {
         match self {
             Self::Design => 0,
             Self::TargetWins => 1,
+            Self::Items => 2,
         }
     }
 }
@@ -95,10 +109,12 @@ impl SetupField {
 /// High-level match & round lifecycle phase.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GamePhase {
-    /// Pre-match setup modal: select stage and max wins before starting.
+    /// Pre-match setup modal: select stage, max wins, or open the items guide before starting.
     Setup {
         focus: SetupField,
     },
+    /// Read-only reference modal listing all Bomber Badger items and their descriptions.
+    Items,
     Playing,
     Paused,
     RoundOver {
@@ -1530,7 +1546,9 @@ impl BomberBadgerSession {
             }
             AppInput::Char(' ') => self.try_bomb_action(0, true),
             AppInput::Char('e' | 'E') => self.try_secondary_action(0, true),
-            AppInput::Enter | AppInput::Action(ACTION_START_PAUSE) => self.toggle_start_pause(),
+            AppInput::Enter => self.handle_enter(),
+            AppInput::Escape | AppInput::Backspace => self.close_items_guide(),
+            AppInput::Action(ACTION_START_PAUSE) => self.toggle_start_pause(),
             AppInput::Char('p' | 'P') => self.toggle_pause(),
             AppInput::Action(ACTION_NEXT_ROUND) => {
                 self.start_next_round();
@@ -1544,6 +1562,7 @@ impl BomberBadgerSession {
                 self.synth.flip_mute();
                 true
             }
+            AppInput::Action(ACTION_SHOW_ITEMS) => self.toggle_items_guide(),
             AppInput::Action(ACTION_DESIGN_NEXT) if in_setup => {
                 self.select_arena_design(self.meta.config.design().next());
                 true
@@ -1565,9 +1584,15 @@ impl BomberBadgerSession {
             return false;
         };
         match dir {
-            Direction::Up | Direction::Down => {
+            Direction::Up => {
                 self.clock.phase = GamePhase::Setup {
-                    focus: focus.toggled(),
+                    focus: focus.prev(),
+                };
+                true
+            }
+            Direction::Down => {
+                self.clock.phase = GamePhase::Setup {
+                    focus: focus.next(),
                 };
                 true
             }
@@ -1580,6 +1605,7 @@ impl BomberBadgerSession {
                     self.set_target_wins(self.meta.config.target_wins().saturating_sub(1));
                     true
                 }
+                SetupField::Items => false,
             },
             Direction::Right => match focus {
                 SetupField::Design => {
@@ -1590,7 +1616,54 @@ impl BomberBadgerSession {
                     self.set_target_wins(self.meta.config.target_wins().saturating_add(1));
                     true
                 }
+                SetupField::Items => false,
             },
+        }
+    }
+
+    fn confirm_setup_selection(&mut self) -> bool {
+        match self.clock.phase {
+            GamePhase::Setup {
+                focus: SetupField::Items,
+            } => {
+                self.clock.phase = GamePhase::Items;
+                true
+            }
+            GamePhase::Setup { .. } => {
+                self.start_match();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn close_items_guide(&mut self) -> bool {
+        if self.clock.phase == GamePhase::Items {
+            self.clock.phase = GamePhase::Setup {
+                focus: SetupField::Items,
+            };
+            true
+        } else {
+            false
+        }
+    }
+
+    fn toggle_items_guide(&mut self) -> bool {
+        match self.clock.phase {
+            GamePhase::Setup { .. } => {
+                self.clock.phase = GamePhase::Items;
+                true
+            }
+            GamePhase::Items => self.close_items_guide(),
+            _ => false,
+        }
+    }
+
+    fn handle_enter(&mut self) -> bool {
+        match self.clock.phase {
+            GamePhase::Setup { .. } => self.confirm_setup_selection(),
+            GamePhase::Items => self.close_items_guide(),
+            _ => self.toggle_start_pause(),
         }
     }
 
@@ -1610,10 +1683,8 @@ impl BomberBadgerSession {
 
     fn try_bomb_action(&mut self, player_id: u8, require_keyboard: bool) -> bool {
         match self.clock.phase {
-            GamePhase::Setup { .. } => {
-                self.start_match();
-                true
-            }
+            GamePhase::Setup { .. } => self.confirm_setup_selection(),
+            GamePhase::Items => self.close_items_guide(),
             GamePhase::RoundOver { .. } => {
                 self.start_next_round();
                 true
@@ -1653,7 +1724,7 @@ impl BomberBadgerSession {
 
     fn toggle_start_pause(&mut self) -> bool {
         match self.clock.phase {
-            GamePhase::Setup { .. } => {
+            GamePhase::Setup { .. } | GamePhase::Items => {
                 self.start_match();
                 true
             }
@@ -1732,8 +1803,13 @@ impl BomberBadgerSession {
                 ui_changed |= self.handle_setup_dir(dir);
             }
             if (newly_pressed & MASK_ANY_FACE) != 0 {
-                self.start_match();
-                ui_changed = true;
+                ui_changed |= self.confirm_setup_selection();
+            }
+            return ui_changed;
+        }
+        if self.clock.phase == GamePhase::Items {
+            if (newly_pressed & MASK_ANY_FACE) != 0 {
+                ui_changed |= self.close_items_guide();
             }
             return ui_changed;
         }

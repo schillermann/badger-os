@@ -38,7 +38,10 @@ impl<'a> MatchStandings<'a> {
     #[must_use]
     pub(crate) fn is_active(self, idx: usize) -> bool {
         self.session.players()[idx].is_alive()
-            || matches!(self.session.phase(), GamePhase::Setup { .. })
+            || matches!(
+                self.session.phase(),
+                GamePhase::Setup { .. } | GamePhase::Items
+            )
     }
 
     #[must_use]
@@ -126,21 +129,33 @@ impl<'a> BomberHud<'a> {
     }
 
     fn phase_overlay(self, strings: BomberBadgerStrings) -> Option<HudOverlay> {
+        let lang = self.session.language();
         match self.session.phase() {
-            GamePhase::Setup { .. } => Some(HudOverlay::MatchSetup(HudMatchSetup::new(
-                HudText::from_str_lossy(strings.status.setup_title),
-                [
-                    HudSetupOption::new(
-                        HudText::from_str_lossy(strings.modal.design_label),
-                        HudText::from_str_lossy(strings.design_name(self.session.arena_design())),
-                    ),
-                    HudSetupOption::new(
-                        HudText::from_str_lossy(strings.modal.max_wins_label),
-                        HudText::from_args(format_args!("{}", self.session.target_wins())),
-                    ),
-                ],
-                HudText::from_str_lossy(strings.modal.setup_hint),
-                self.session.setup_focus(),
+            GamePhase::Setup { .. } => {
+                let items = BomberBadgerStrings::items(lang);
+                Some(HudOverlay::MatchSetup(
+                    HudMatchSetup::new(
+                        HudText::from_str_lossy(strings.status.setup_title),
+                        [
+                            HudSetupOption::new(
+                                HudText::from_str_lossy(strings.modal.design_label),
+                                HudText::from_str_lossy(
+                                    strings.design_name(self.session.arena_design()),
+                                ),
+                            ),
+                            HudSetupOption::new(
+                                HudText::from_str_lossy(strings.modal.max_wins_label),
+                                HudText::from_args(format_args!("{}", self.session.target_wins())),
+                            ),
+                        ],
+                        HudText::from_str_lossy(strings.modal.setup_hint),
+                        self.session.setup_focus(),
+                    )
+                    .with_action_button(HudText::from_str_lossy(items.button)),
+                ))
+            }
+            GamePhase::Items => Some(HudOverlay::InfoList(BomberBadgerStrings::items_overlay(
+                lang,
             ))),
             GamePhase::Paused => Some(HudOverlay::Banner {
                 title: HudText::from_str_lossy(strings.status.paused),

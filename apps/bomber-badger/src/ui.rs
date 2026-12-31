@@ -4,17 +4,97 @@
 use core::fmt::{self, Write};
 
 use badger_abi::{DefaultLocalized, LanguageEntry, LanguageTag};
-use badger_compositor::{KeyHint, ShortcutSheet, UiFault, UiNode, UiTree, UiTreeSource};
+use badger_compositor::{
+    Color, HudInfoEntry, HudInfoList, KeyHint, ShortcutSheet, UiFault, UiNode, UiTree, UiTreeSource,
+};
 
 use crate::arena::ArenaDesign;
 use crate::engine::{
     BomberBadgerSession, GamePhase, ACTION_DESIGN_NEXT, ACTION_NEXT_ROUND, ACTION_RESET_MATCH,
-    ACTION_START_PAUSE, ACTION_TOGGLE_MUTE, ACTION_WINS_DEC, ACTION_WINS_INC,
+    ACTION_SHOW_ITEMS, ACTION_START_PAUSE, ACTION_TOGGLE_MUTE, ACTION_WINS_DEC, ACTION_WINS_INC,
 };
 use crate::entity::ControllerKind;
 use crate::scene::{
     BOMBER_BADGER_SURFACE_ID, BOMBER_ROSTER_SURFACE_ID, ROSTER_SURFACE_HEIGHT, ROSTER_SURFACE_WIDTH,
 };
+
+const ACCENT_BOMB_UP: Color = Color::rgb(0x52, 0xAE, 0xFF);
+const ACCENT_FIRE_UP: Color = Color::rgb(0xFF, 0x7A, 0x38);
+const ACCENT_FULL_FIRE: Color = Color::rgb(0xFF, 0x42, 0x42);
+const ACCENT_SPEED_UP: Color = Color::rgb(0x48, 0xDF, 0x82);
+const ACCENT_BOMB_KICK: Color = Color::rgb(0x4E, 0xD4, 0xEC);
+const ACCENT_POWER_GLOVE: Color = Color::rgb(0xFF, 0xB8, 0x44);
+const ACCENT_SKULL: Color = Color::rgb(0xC8, 0x6C, 0xFF);
+
+/// English item reference entries displayed in the Bomber Badger Items modal.
+pub const ITEM_GUIDE_ENTRIES_EN: &[HudInfoEntry] = &[
+    HudInfoEntry::new(
+        "BOMB UP",
+        "Carry +1 simultaneous bomb (max 10)",
+        ACCENT_BOMB_UP,
+    ),
+    HudInfoEntry::new(
+        "FIRE UP",
+        "Explosion range +1 tile (max 10)",
+        ACCENT_FIRE_UP,
+    ),
+    HudInfoEntry::new(
+        "FULL FIRE",
+        "Instant max blast range (10 tiles)",
+        ACCENT_FULL_FIRE,
+    ),
+    HudInfoEntry::new("SPEED UP", "Faster movement speed (max 5)", ACCENT_SPEED_UP),
+    HudInfoEntry::new(
+        "BOMB KICK",
+        "Walk into bombs to kick; B2/E stops",
+        ACCENT_BOMB_KICK,
+    ),
+    HudInfoEntry::new(
+        "POWER GLOVE",
+        "B2/B4 or E punches bombs over walls",
+        ACCENT_POWER_GLOVE,
+    ),
+    HudInfoEntry::new("SKULL", "Random curse; spreads on contact", ACCENT_SKULL),
+];
+
+/// German item reference entries displayed in the Bomber Badger Items modal.
+pub const ITEM_GUIDE_ENTRIES_DE: &[HudInfoEntry] = &[
+    HudInfoEntry::new(
+        "BOMB UP",
+        "+1 gleichzeitige Bombe (max. 10)",
+        ACCENT_BOMB_UP,
+    ),
+    HudInfoEntry::new(
+        "FIRE UP",
+        "Explosionsradius +1 Feld (max. 10)",
+        ACCENT_FIRE_UP,
+    ),
+    HudInfoEntry::new(
+        "FULL FIRE",
+        "Sofort maximaler Radius (10 Felder)",
+        ACCENT_FULL_FIRE,
+    ),
+    HudInfoEntry::new(
+        "SPEED UP",
+        "Schnelleres Lauftempo (max. 5)",
+        ACCENT_SPEED_UP,
+    ),
+    HudInfoEntry::new(
+        "BOMB KICK",
+        "Bomben wegkicken; B2/E stoppt sie",
+        ACCENT_BOMB_KICK,
+    ),
+    HudInfoEntry::new(
+        "POWER GLOVE",
+        "B2/B4 oder E wirft Bomben ueber Mauern",
+        ACCENT_POWER_GLOVE,
+    ),
+    HudInfoEntry::new(
+        "TOTENKOPF",
+        "Zufaelliger Fluch; steckt Gegner an",
+        ACCENT_SKULL,
+    ),
+];
 
 const EN_HINTS: &[KeyHint] = &[
     KeyHint::new("D-Pad / Arrows", "Move / Select"),
@@ -81,6 +161,34 @@ pub(crate) struct SoundCopy {
     pub(crate) off: &'static str,
 }
 
+/// Localized item-guide modal copy and entries (5 cohesive fields).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ItemsCopy {
+    pub(crate) button: &'static str,
+    pub(crate) title: &'static str,
+    pub(crate) close_label: &'static str,
+    pub(crate) footer: &'static str,
+    pub(crate) entries: &'static [HudInfoEntry],
+}
+
+impl ItemsCopy {
+    const EN: Self = Self {
+        button: "ITEMS",
+        title: "ITEMS",
+        close_label: "B2: BACK",
+        footer: "B2 / ENTER: BACK",
+        entries: ITEM_GUIDE_ENTRIES_EN,
+    };
+
+    const DE: Self = Self {
+        button: "ITEMS",
+        title: "ITEMS",
+        close_label: "B2: ZURUECK",
+        footer: "B2 / ENTER: ZURUECK",
+        entries: ITEM_GUIDE_ENTRIES_DE,
+    };
+}
+
 /// Immutable localized UI copy for Bomber Badger (`EN` default + `DE` translation, 5 cohesive fields).
 #[derive(Clone, Copy, Debug)]
 pub struct BomberBadgerStrings {
@@ -111,7 +219,7 @@ impl BomberBadgerStrings {
         modal: ModalCopy {
             design_label: "STAGE",
             max_wins_label: "MAX WINS",
-            setup_hint: "UP/DN  L/R: CHANGE  ENTER: START",
+            setup_hint: "UP/DN  L/R  ENTER: OK",
             champion_suffix: "IS CHAMPION!",
             new_match_hint: "ENTER / B1: NEW MATCH",
         },
@@ -160,7 +268,7 @@ impl BomberBadgerStrings {
         modal: ModalCopy {
             design_label: "STAGE",
             max_wins_label: "MAX. SIEGE",
-            setup_hint: "HOCH/RUNTER  L/R  ENTER: START",
+            setup_hint: "HOCH/RUNTER  L/R  ENTER: OK",
             champion_suffix: "IST SIEGER!",
             new_match_hint: "ENTER / B1: NEUES MATCH",
         },
@@ -221,6 +329,23 @@ impl BomberBadgerStrings {
     pub const fn design_name(self, design: ArenaDesign) -> &'static str {
         self.roster.design_names[design.index()]
     }
+
+    /// Returns localized copy and entries for the Items reference modal.
+    #[must_use]
+    pub(crate) fn items(language: LanguageTag) -> ItemsCopy {
+        DefaultLocalized::new(
+            LanguageEntry::new(LanguageTag::DE, ItemsCopy::DE),
+            ItemsCopy::EN,
+        )
+        .resolve(language)
+    }
+
+    /// Returns the localized [`HudInfoList`] overlay listing all Bomber Badger items.
+    #[must_use]
+    pub fn items_overlay(language: LanguageTag) -> HudInfoList {
+        let items = Self::items(language);
+        HudInfoList::new(items.title, items.close_label, items.footer, items.entries)
+    }
 }
 
 /// Small zero-heap stack string formatter (`N` bytes).
@@ -269,6 +394,7 @@ impl<'a> BomberBadgerUi<'a> {
 impl UiTreeSource for BomberBadgerUi<'_> {
     fn ui_tree(&mut self) -> Result<UiTree, UiFault> {
         let strings = BomberBadgerStrings::for_language(self.session.language());
+        let items_copy = BomberBadgerStrings::items(self.session.language());
 
         let mut heading = StackBuf::<48>::new();
         let _ = write!(
@@ -281,6 +407,9 @@ impl UiTreeSource for BomberBadgerUi<'_> {
         match self.session.phase() {
             GamePhase::Setup { .. } => {
                 let _ = write!(status_buf, "{}", strings.status.setup_title);
+            }
+            GamePhase::Items => {
+                let _ = write!(status_buf, "{}", items_copy.title);
             }
             GamePhase::Playing => {
                 let _ = write!(status_buf, "{}", strings.status.playing);
@@ -383,11 +512,18 @@ impl UiTreeSource for BomberBadgerUi<'_> {
                 tree.with(1, UiNode::action(design_btn.as_str(), ACTION_DESIGN_NEXT)?)?
                     .with(1, UiNode::action(wins_dec_btn.as_str(), ACTION_WINS_DEC)?)?
                     .with(1, UiNode::action(wins_inc_btn.as_str(), ACTION_WINS_INC)?)?
+                    .with(1, UiNode::action(items_copy.button, ACTION_SHOW_ITEMS)?)?
                     .with(
                         1,
                         UiNode::action(strings.buttons.start_match, ACTION_START_PAUSE)?,
                     )?
             }
+            GamePhase::Items => tree
+                .with(1, UiNode::action(items_copy.button, ACTION_SHOW_ITEMS)?)?
+                .with(
+                    1,
+                    UiNode::action(strings.buttons.start_match, ACTION_START_PAUSE)?,
+                )?,
             GamePhase::Playing => tree
                 .with(
                     1,

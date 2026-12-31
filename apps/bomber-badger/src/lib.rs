@@ -24,9 +24,9 @@ pub use arena::{
 };
 pub use engine::{
     BomberBadgerSession, GamePhase, MatchConfig, SetupField, ACTION_DESIGN_NEXT, ACTION_NEXT_ROUND,
-    ACTION_RESET_MATCH, ACTION_START_PAUSE, ACTION_TOGGLE_MUTE, ACTION_WINS_DEC, ACTION_WINS_INC,
-    DEFAULT_TARGET_WINS, HURRY_UP_BANNER_MS, HURRY_UP_TRIGGER_MS, MAX_TARGET_WINS, MIN_TARGET_WINS,
-    ROUND_DURATION_MS, SPIRAL_CLOSE_START_MS, STEP_INTERVAL_MS, WINNER_SLIDE_MS,
+    ACTION_RESET_MATCH, ACTION_SHOW_ITEMS, ACTION_START_PAUSE, ACTION_TOGGLE_MUTE, ACTION_WINS_DEC,
+    ACTION_WINS_INC, DEFAULT_TARGET_WINS, HURRY_UP_BANNER_MS, HURRY_UP_TRIGGER_MS, MAX_TARGET_WINS,
+    MIN_TARGET_WINS, ROUND_DURATION_MS, SPIRAL_CLOSE_START_MS, STEP_INTERVAL_MS, WINNER_SLIDE_MS,
 };
 pub use entity::{
     Bomb, CellEffect, ControllerKind, EffectGrid, Flame, FlameKind, Lawnmower, MovingBomb,
@@ -36,7 +36,7 @@ pub use scene::{
     BOMBER_BADGER_SURFACE_ID, BOMBER_ROSTER_SURFACE_ID, ROSTER_SURFACE_HEIGHT, ROSTER_SURFACE_WIDTH,
 };
 pub use sound::{BomberBadgerSynth, SoundToggle};
-pub use ui::{BomberBadgerStrings, BomberBadgerUi};
+pub use ui::{BomberBadgerStrings, BomberBadgerUi, ITEM_GUIDE_ENTRIES_DE, ITEM_GUIDE_ENTRIES_EN};
 
 #[cfg(test)]
 mod tests {
@@ -840,5 +840,110 @@ mod tests {
                 pad + 1
             );
         }
+    }
+
+    #[test]
+    fn setup_menu_items_button_lists_all_items_with_descriptions_and_returns() {
+        use badger_compositor::HudOverlay;
+
+        const B2_MASK: u16 = 1 << 1;
+        const B3_MASK: u16 = 1 << 2;
+
+        let mut game = BomberBadgerSession::with_language_and_gamepads(LanguageTag::DE, 0b0001);
+        assert_eq!(
+            game.phase(),
+            GamePhase::Setup {
+                focus: SetupField::Design
+            }
+        );
+
+        let setup_hud = game
+            .game_hud(BOMBER_BADGER_SURFACE_ID)
+            .expect("setup hud must be present");
+        let Some(HudOverlay::MatchSetup(setup)) = setup_hud.overlay() else {
+            panic!("expected MatchSetup overlay in Setup phase");
+        };
+        let buttons = setup.action_buttons();
+        assert_eq!(buttons.len(), 1);
+        assert_eq!(buttons[0].as_str(), "ITEMS");
+
+        // Navigate down twice: Design (0) -> TargetWins (1) -> Items (2).
+        assert!(game.handle_input(AppInput::ArrowDown));
+        assert_eq!(game.setup_focus(), 1);
+        assert!(game.handle_input(AppInput::ArrowDown));
+        assert_eq!(game.setup_focus(), 2);
+        // Left/Right on Items is a no-op; Down wraps back to Design (0), Up returns to Items (2).
+        assert!(!game.handle_input(AppInput::ArrowLeft));
+        assert!(!game.handle_input(AppInput::ArrowRight));
+        assert!(game.handle_input(AppInput::ArrowDown));
+        assert_eq!(game.setup_focus(), 0);
+        assert!(game.handle_input(AppInput::ArrowUp));
+        assert_eq!(game.setup_focus(), 2);
+
+        // Press B3 on ITEMS button -> opens GamePhase::Items.
+        assert!(game.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, B3_MASK))));
+        assert_eq!(game.phase(), GamePhase::Items);
+        assert!(game.ui_tree().is_ok());
+
+        let items_hud_de = game
+            .game_hud(BOMBER_BADGER_SURFACE_ID)
+            .expect("items hud must be present");
+        let Some(HudOverlay::InfoList(list_de)) = items_hud_de.overlay() else {
+            panic!("expected InfoList overlay in Items phase");
+        };
+        assert_eq!(list_de.title(), "ITEMS");
+        assert_eq!(list_de.entries().len(), 7);
+        assert_eq!(list_de.entries()[0].name(), "BOMB UP");
+        assert_eq!(list_de.entries()[1].name(), "FIRE UP");
+        assert_eq!(list_de.entries()[2].name(), "FULL FIRE");
+        assert_eq!(list_de.entries()[3].name(), "SPEED UP");
+        assert_eq!(list_de.entries()[4].name(), "BOMB KICK");
+        assert_eq!(list_de.entries()[5].name(), "POWER GLOVE");
+        assert_eq!(list_de.entries()[6].name(), "TOTENKOPF");
+        for entry in list_de.entries() {
+            assert!(!entry.description().is_empty());
+        }
+
+        // Switching to EN updates item descriptions and skull title to English.
+        game.set_language(LanguageTag::EN);
+        let items_hud_en = game
+            .game_hud(BOMBER_BADGER_SURFACE_ID)
+            .expect("english items hud");
+        let Some(HudOverlay::InfoList(list_en)) = items_hud_en.overlay() else {
+            panic!("expected InfoList overlay in EN");
+        };
+        assert_eq!(list_en.entries().len(), 7);
+        assert_eq!(list_en.entries()[6].name(), "SKULL");
+        assert!(list_en.entries()[0].description().contains("bomb"));
+
+        // Release and press B2 -> returns to Setup with focus preserved on Items.
+        let _ = game.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, 0)));
+        assert!(game.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, B2_MASK))));
+        assert_eq!(
+            game.phase(),
+            GamePhase::Setup {
+                focus: SetupField::Items
+            }
+        );
+
+        // Keyboard Enter on Items opens it, Escape closes it, and Desktop Action toggles it.
+        assert!(game.handle_input(AppInput::Enter));
+        assert_eq!(game.phase(), GamePhase::Items);
+        assert!(game.handle_input(AppInput::Escape));
+        assert_eq!(
+            game.phase(),
+            GamePhase::Setup {
+                focus: SetupField::Items
+            }
+        );
+        assert!(game.handle_input(AppInput::Action(ACTION_SHOW_ITEMS)));
+        assert_eq!(game.phase(), GamePhase::Items);
+        assert!(game.handle_input(AppInput::Action(ACTION_SHOW_ITEMS)));
+        assert_eq!(
+            game.phase(),
+            GamePhase::Setup {
+                focus: SetupField::Items
+            }
+        );
     }
 }
