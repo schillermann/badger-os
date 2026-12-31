@@ -125,6 +125,35 @@ mod tests {
     }
 
     #[test]
+    fn r2_accelerates_and_l2_brakes_kart() {
+        const R2_MASK: u16 = 1 << 7;
+        const L2_MASK: u16 = 1 << 6;
+
+        let mut session = BadgerKartSession::with_language_and_gamepads(LanguageTag::EN, 0b0001);
+        session.start_racing_now();
+
+        session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, R2_MASK)));
+        for i in 0..25u64 {
+            session.tick_effect(i * STEP_INTERVAL_MS);
+        }
+        let speed_after_gas = session.karts()[0].speed_q8();
+        assert!(
+            speed_after_gas > 350,
+            "R2 trigger must accelerate kart, got {speed_after_gas}"
+        );
+
+        session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, L2_MASK)));
+        for i in 25..40u64 {
+            session.tick_effect(i * STEP_INTERVAL_MS);
+        }
+        let speed_after_brake = session.karts()[0].speed_q8();
+        assert!(
+            speed_after_brake < speed_after_gas / 2,
+            "L2 trigger must brake kart (before={speed_after_gas}, after={speed_after_brake})"
+        );
+    }
+
+    #[test]
     fn mode7_sample_row_renders_sky_and_perspective_floor_in_1p_and_4p_splitscreen() {
         for mask in [0b0000u8, 0b0011, 0b1111] {
             let mut session = BadgerKartSession::with_language_and_gamepads(LanguageTag::EN, mask);

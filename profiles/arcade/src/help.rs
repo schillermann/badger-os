@@ -159,7 +159,13 @@ fn sample_labels(ctx: ControllerHelpContext, x: u32, y: u32) -> Option<Color> {
             }
         }
         ControllerHelpContext::BadgerKart => {
-            if let Some(c) = draw_label(x, y, 258, 30, "R1: DRIFT", LINE_PRIMARY) {
+            if let Some(c) = draw_label(x, y, 8, 30, "L2: BRAKE", LINE_PRIMARY) {
+                return Some(c);
+            }
+            if let Some(c) = draw_label(x, y, 258, 30, "R2: GAS", LINE_PRIMARY) {
+                return Some(c);
+            }
+            if let Some(c) = draw_label(x, y, 258, 40, "R1: DRIFT", LINE_PRIMARY) {
                 return Some(c);
             }
             if let Some(c) = draw_label(x, y, 260, 51, "B1: GAS", LINE_PRIMARY) {
@@ -223,19 +229,34 @@ fn sample_wireframe(ctx: ControllerHelpContext, x: i32, y: i32) -> Option<Color>
     {
         return Some(LINE_SOFT);
     }
+    if ctx == ControllerHelpContext::BadgerKart {
+        let on_l2_line = y == 33 && (64..=93).contains(&x);
+        let on_r2_line = y == 33 && (246..=255).contains(&x);
+        let on_r1_line = y == 42 && (242..=255).contains(&x);
+        if on_l2_line || on_r2_line || on_r1_line {
+            return Some(LINE_SOFT);
+        }
+    }
 
-    // L2 & R2 triggers (secondary).
+    // L2 & R2 triggers (Brake & Gas in Badger Kart).
+    let trigger_color = if ctx == ControllerHelpContext::BadgerKart {
+        LINE_PRIMARY
+    } else {
+        LINE_SOFT
+    };
     if on_rect_border(x, y, 94, 31, 118, 37) || on_rect_border(x, y, 222, 31, 246, 37) {
-        return Some(LINE_SOFT);
+        return Some(trigger_color);
     }
     // L1 shoulder bumper (unmapped).
     if on_rect_border(x, y, 98, 39, 128, 45) {
         return Some(LINE_SOFT);
     }
-    // R1 shoulder bumper (Mute in Bomber Badger & Badger Fall).
+    // R1 shoulder bumper (Mute in Bomber Badger & Badger Fall, Drift in Badger Kart).
     let r1_color = if matches!(
         ctx,
-        ControllerHelpContext::BomberBadger | ControllerHelpContext::BadgerFall
+        ControllerHelpContext::BomberBadger
+            | ControllerHelpContext::BadgerFall
+            | ControllerHelpContext::BadgerKart
     ) {
         LINE_PRIMARY
     } else {

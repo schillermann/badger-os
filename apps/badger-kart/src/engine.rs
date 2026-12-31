@@ -32,6 +32,16 @@ pub const ACTION_TOGGLE_MUTE: u16 = 6;
 const ITEM_BOX_RESPAWN_TICKS: u16 = 150;
 const COUNTDOWN_STEP_TICKS: u16 = 24;
 
+// 1-indexed USB HID gamepad buttons matching the Hama / standard 12-button layout.
+const BTN_B1: u8 = 1;
+const BTN_B2: u8 = 2;
+const BTN_B3: u8 = 3;
+const BTN_B4: u8 = 4;
+const BTN_L1: u8 = 5;
+const BTN_R1: u8 = 6;
+const BTN_L2: u8 = 7;
+const BTN_R2: u8 = 8;
+
 /// High-level phase of a Badger Kart session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GamePhase {
@@ -130,7 +140,7 @@ impl GamepadBank {
         let idx = pad % MAX_PLAYERS;
         let state = self.states[idx];
         let cur = state.buttons();
-        let rising = cur & !self.prev_buttons[idx];
+        let rising = GamepadState::new(state.pad_id(), 0, cur & !self.prev_buttons[idx]);
         self.prev_buttons[idx] = cur;
 
         let steer = if state.left() {
@@ -142,10 +152,10 @@ impl GamepadBank {
         };
         KartInput::new(
             steer,
-            state.button(1) || state.up(),
-            state.button(4) || state.down(),
-            state.button(2) || state.button(6),
-            (rising & ((1 << 2) | (1 << 4))) != 0,
+            state.button(BTN_B1) || state.button(BTN_R2) || state.up(),
+            state.button(BTN_B4) || state.button(BTN_L2) || state.down(),
+            state.button(BTN_B2) || state.button(BTN_R1),
+            rising.button(BTN_B3) || rising.button(BTN_L1),
         )
     }
 }
