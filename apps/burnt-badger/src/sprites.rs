@@ -356,24 +356,31 @@ fn sample_stove_25d(lx: i32, ly: i32, tick: u32, stove: StoveState) -> Color {
 fn sample_plate_stack_25d(biome: Biome, lx: i32, ly: i32) -> Color {
     let dx = lx - 8;
     if ly < 11 {
+        let rim_shadow = Color::rgb(0x88, 0x98, 0xB2);
+        let dish_well = Color::rgb(0xC6, 0xD4, 0xE6);
+        // 3D stack of 3 outlined ceramic plates:
+        // Top plate oval centered at (8, 4), plus 2 stacked plate rims peeking at y = 6..9.
         let dy_top = ly - 4;
-        let r_top = dx * dx + dy_top * dy_top * 2;
-        if r_top <= 24 {
-            if r_top <= 10 {
-                return Color::rgb(0xD8, 0xE2, 0xF0);
+        let r_top = dx * dx + dy_top * dy_top * 3;
+        if r_top <= 30 {
+            if r_top >= 22 {
+                return OUTLINE;
+            }
+            if r_top <= 8 {
+                return dish_well; // concave inner well
             }
             return if dy_top < 0 {
-                TEXT_WHITE
+                TEXT_WHITE // lit top rim
             } else {
-                Color::rgb(0xE8, 0xEE, 0xF8)
+                Color::rgb(0xE2, 0xEA, 0xF5)
             };
         }
-        if dx.abs() <= 4 && (6..=9).contains(&ly) {
-            return if ly == 7 || ly == 9 {
-                Color::rgb(0x9C, 0xAA, 0xBE)
-            } else {
-                TEXT_WHITE
-            };
+        // Lower stacked plate edges (y = 6..=9) with crisp dark outline & rim shadows
+        if (6..=9).contains(&ly) && dx.abs() <= 5 {
+            if ly == 9 || dx.abs() == 5 {
+                return OUTLINE;
+            }
+            return if ly == 7 { rim_shadow } else { TEXT_WHITE };
         }
     }
     CounterPalette::from_base(biome.counter_color()).sample(lx, ly, true)

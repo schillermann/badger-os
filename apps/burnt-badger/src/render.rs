@@ -9,7 +9,8 @@ use badger_compositor::{
 
 use crate::engine::{BurntBadgerSession, PROGRESS_FIRE, PROGRESS_WARN};
 use crate::levels::{
-    TileKind, GRID_H, GRID_W, HUD_H, LEVELS, SURFACE_HEIGHT, SURFACE_WIDTH, TILE_PX,
+    level_camera_viewport, TileKind, GRID_H, GRID_W, HUD_H, LEVELS, SURFACE_HEIGHT, SURFACE_WIDTH,
+    TILE_PX,
 };
 use crate::model::{
     CarryItem, ChefCharacter, GamePhase, Ingredient, LEVEL_COUNT, MAX_ORDERS, MAX_PLAYERS,
@@ -371,15 +372,18 @@ impl BurntBadgerSession {
             return self.sample_kitchen_hud(px, py);
         }
 
-        let ky = py - HUD_H as i32;
+        let level = self.current_level();
+        let (cam_x, cam_y, cam_w, cam_h) = level_camera_viewport(self.selected_level());
+        let view_h = (SURFACE_HEIGHT - HUD_H) as i32;
+        let kx = cam_x + (px * cam_w) / SURFACE_WIDTH as i32;
+        let ky = cam_y + ((py - HUD_H as i32) * cam_h) / view_h;
         let tp = TilePixel {
-            tx: (px / TILE_PX as i32).clamp(0, GRID_W as i32 - 1),
+            tx: (kx / TILE_PX as i32).clamp(0, GRID_W as i32 - 1),
             ty: (ky / TILE_PX as i32).clamp(0, GRID_H as i32 - 1),
-            lx: px % TILE_PX as i32,
+            lx: kx % TILE_PX as i32,
             ly: ky % TILE_PX as i32,
         };
         let tick = self.tick_count();
-        let level = self.current_level();
         let kind = level.tile_at(tp.tx, tp.ty);
         let tile_elevated = !kind.is_walkable();
         let tile_front_y = tp.ty * TILE_PX as i32 + 12;
@@ -413,8 +417,8 @@ impl BurntBadgerSession {
                 let (dx, dy) = chef.facing.delta();
                 let fx = chef.px_x() + dx * 12;
                 let fy = chef.px_y() + dy * 12;
-                if (px - fx).abs() <= 7 && (ky - fy).abs() <= 7 {
-                    let hash = (px * 13 + ky * 7 + tick as i32 * 5) & 7;
+                if (kx - fx).abs() <= 7 && (ky - fy).abs() <= 7 {
+                    let hash = (kx * 13 + ky * 7 + tick as i32 * 5) & 7;
                     if hash < 4 {
                         return Color::rgb(0xEA, 0xF8, 0xFF);
                     }
@@ -422,7 +426,7 @@ impl BurntBadgerSession {
             }
 
             let body_occluded = tile_elevated && (chef.px_y() + 6) < tile_front_y;
-            if let Some(c) = sample_kitchen_chef(chef, i, px, ky, tick, body_occluded) {
+            if let Some(c) = sample_kitchen_chef(chef, i, kx, ky, tick, body_occluded) {
                 return c;
             }
         }

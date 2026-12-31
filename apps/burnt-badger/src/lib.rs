@@ -334,5 +334,9 @@ mod tests {
             has_lettuce && has_tomato,
             "DeluxeBurger must visibly show lettuce and tomato"
         );
+
+        // 5. Compact Level 1-1 zooms in uniformly; full-size Level 1-2 uses 1:1 viewport.
+        assert_eq!(level_def(0).camera_viewport(), (64, 32, 192, 96));
+        assert_eq!(level_def(1).camera_viewport(), (0, 0, 320, 160));
     }
 }

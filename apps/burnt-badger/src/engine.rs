@@ -38,9 +38,9 @@ pub const FIRE_FULL: u8 = 250;
 
 // Gamepad button bitmasks (1-indexed HID buttons `1..=16`).
 const BTN_1: u16 = 1 << 0; // Pick up / Place / Confirm
-const BTN_2: u16 = 1 << 1; // Work (Chop/Wash/Extinguish) / Back
+const BTN_2: u16 = 1 << 1; // Dash (Kitchen) / Back (Menus)
 const BTN_3: u16 = 1 << 2; // Alt Confirm / Pick up
-const BTN_4: u16 = 1 << 3; // Dash
+const BTN_4: u16 = 1 << 3; // Action: Work (Chop / Wash / Extinguish)
 const BTN_START: u16 = 1 << 9; // Pause / Start
 
 /// Per-player slot inside Character Select.
@@ -586,8 +586,8 @@ impl BurntBadgerSession {
             };
             self.move_chef(i, dirs, level);
 
-            // Continuous hold on B2 works cutting board / sink / extinguisher.
-            if (pad.buttons() & BTN_2) != 0 {
+            // Continuous hold on B4 works cutting board / sink / extinguisher.
+            if (pad.buttons() & BTN_4) != 0 {
                 self.perform_work(i, false);
             } else {
                 self.chefs[i].spraying = false;
@@ -1198,7 +1198,7 @@ impl BurntBadgerSession {
         let new_btns = state.buttons() & !prev.buttons();
         let confirm = (new_btns & (BTN_1 | BTN_3)) != 0;
         let back = (new_btns & BTN_2) != 0;
-        let dash = (new_btns & BTN_4) != 0;
+        let work = (new_btns & BTN_4) != 0;
         let start = (new_btns & BTN_START) != 0;
 
         match self.phase {
@@ -1255,11 +1255,11 @@ impl BurntBadgerSession {
                     self.perform_interact(idx);
                     changed = true;
                 }
-                if back {
+                if work {
                     self.perform_work(idx, true);
                     changed = true;
                 }
-                if dash {
+                if back {
                     self.perform_dash(idx);
                     changed = true;
                 }
