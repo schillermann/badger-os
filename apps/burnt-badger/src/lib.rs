@@ -21,6 +21,7 @@ mod levels;
 mod model;
 mod render;
 mod sound;
+mod sprites;
 
 pub use engine::{
     BurntBadgerSession, Chef, PlayerSlot, FIRE_FULL, FP_ONE, FP_SHIFT, PROGRESS_DONE,
@@ -199,5 +200,139 @@ mod tests {
             }
             assert!(varies, "{label} screen must render non-uniform pixel art");
         }
+    }
+
+    #[test]
+    fn visual_25d_readability_invariants() {
+        // 1. Directional chef sprites must visibly differ across all 4 facings.
+        let mut hashes = [0u64; 4];
+        for (idx, facing) in [Facing::Up, Facing::Down, Facing::Left, Facing::Right]
+            .iter()
+            .enumerate()
+        {
+            let chef = Chef {
+                active: true,
+                character: ChefCharacter::Bruno,
+                x_fp: (32 << FP_SHIFT) as i16,
+                y_fp: (32 << FP_SHIFT) as i16,
+                facing: *facing,
+                held: CarryItem::None,
+                dash_ticks: 0,
+                dash_cooldown: 0,
+                anim_step: 0,
+                spraying: false,
+                work_ticks: 0,
+            };
+            let mut h = 0x517C_C1B7_2722_0A95u64;
+            for py in 18..46 {
+                for px in 20..44 {
+                    let raw = sprites::sample_kitchen_chef(chef, 0, px, py, 0, false)
+                        .map_or(0u32, |c| c.raw());
+                    h = h.wrapping_mul(31).wrapping_add(u64::from(raw));
+                }
+            }
+            hashes[idx] = h;
+        }
+        for i in 0..4 {
+            for j in (i + 1)..4 {
+                assert_ne!(
+                    hashes[i], hashes[j],
+                    "chef sprites must visibly distinguish facing {i} vs {j}"
+                );
+            }
+        }
+
+        // 2. Every raw ingredient must render a distinct 10x10 pixel-art silhouette.
+        let ings = [
+            Ingredient::Lettuce,
+            Ingredient::Tomato,
+            Ingredient::Onion,
+            Ingredient::Meat,
+            Ingredient::Bun,
+            Ingredient::Cheese,
+        ];
+        let mut item_hashes = [0u64; 6];
+        for (idx, &ing) in ings.iter().enumerate() {
+            let mut h = 0x9E37_79B9_7F4A_7C15u64;
+            for ly in 0..10 {
+                for lx in 0..10 {
+                    let raw =
+                        sprites::sample_item(CarryItem::Raw(ing), lx, ly).map_or(0u32, |c| c.raw());
+                    h = h.wrapping_mul(33).wrapping_add(u64::from(raw));
+                }
+            }
+            item_hashes[idx] = h;
+        }
+        for i in 0..6 {
+            for j in (i + 1)..6 {
+                assert_ne!(
+                    item_hashes[i], item_hashes[j],
+                    "raw ingredients {i} and {j} must be visually distinct"
+                );
+            }
+        }
+
+        // 3. Floor tile directly below an elevated tile casts a 2.5D top shadow (`ly == 0` darker than `ly == 8`).
+        let lvl = level_def(0);
+        let mut checked_shadow = false;
+        for ty in 1..GRID_H as i32 {
+            for tx in 1..(GRID_W as i32 - 1) {
+                if lvl.tile_at(tx, ty).is_walkable() && !lvl.tile_at(tx, ty - 1).is_walkable() {
+                    let top_px = sprites::sample_kitchen_tile_25d(
+                        lvl,
+                        sprites::TilePixel {
+                            tx,
+                            ty,
+                            lx: 8,
+                            ly: 0,
+                        },
+                        0,
+                        sprites::StoveState::Idle,
+                    );
+                    let mid_px = sprites::sample_kitchen_tile_25d(
+                        lvl,
+                        sprites::TilePixel {
+                            tx,
+                            ty,
+                            lx: 8,
+                            ly: 8,
+                        },
+                        0,
+                        sprites::StoveState::Idle,
+                    );
+                    assert!(
+                        top_px.red() < mid_px.red(),
+                        "floor tile ({tx},{ty}) below elevated tile must have 2.5D cast shadow"
+                    );
+                    checked_shadow = true;
+                    break;
+                }
+            }
+            if checked_shadow {
+                break;
+            }
+        }
+        assert!(checked_shadow);
+
+        // 4. Plated Deluxe Burger must render both Lettuce and Tomato layers.
+        let deluxe = CarryItem::Plate(DishKind::DeluxeBurger.required_mask());
+        let mut has_lettuce = false;
+        let mut has_tomato = false;
+        for ly in 0..10 {
+            for lx in 0..10 {
+                if let Some(c) = sprites::sample_item(deluxe, lx, ly) {
+                    if c == Ingredient::Lettuce.color() {
+                        has_lettuce = true;
+                    }
+                    if c == Ingredient::Tomato.color() {
+                        has_tomato = true;
+                    }
+                }
+            }
+        }
+        assert!(
+            has_lettuce && has_tomato,
+            "DeluxeBurger must visibly show lettuce and tomato"
+        );
     }
 }

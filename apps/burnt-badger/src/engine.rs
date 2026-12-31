@@ -75,6 +75,7 @@ pub struct Chef {
     pub dash_cooldown: u8,
     pub anim_step: u8,
     pub spraying: bool,
+    pub work_ticks: u8,
 }
 
 impl Chef {
@@ -90,6 +91,7 @@ impl Chef {
             dash_cooldown: 0,
             anim_step: 0,
             spraying: false,
+            work_ticks: 0,
         }
     }
 
@@ -550,6 +552,7 @@ impl BurntBadgerSession {
                 dash_cooldown: 0,
                 anim_step: 0,
                 spraying: false,
+                work_ticks: 0,
             };
         }
 
@@ -614,6 +617,9 @@ impl BurntBadgerSession {
         let mut chef = self.chefs[idx];
         if chef.dash_cooldown > 0 {
             chef.dash_cooldown -= 1;
+        }
+        if chef.work_ticks > 0 {
+            chef.work_ticks -= 1;
         }
         let speed = if chef.dash_ticks > 0 {
             chef.dash_ticks -= 1;
@@ -1046,9 +1052,11 @@ impl BurntBadgerSession {
                     if next >= PROGRESS_DONE {
                         self.tile_items[tidx] = CarryItem::Chopped(ing);
                         self.tile_progress[tidx] = 0;
+                        self.chefs[idx].work_ticks = 0;
                         self.synth.play_sfx(KitchenSfx::CookDone);
                     } else {
                         self.tile_progress[tidx] = next;
+                        self.chefs[idx].work_ticks = 4;
                         if tap || self.tick_count % 4 == 0 {
                             self.synth.play_sfx(KitchenSfx::Chop);
                         }
@@ -1065,9 +1073,11 @@ impl BurntBadgerSession {
             if next >= PROGRESS_DONE {
                 self.tile_items[tidx] = CarryItem::Plate(0);
                 self.tile_progress[tidx] = 0;
+                self.chefs[idx].work_ticks = 0;
                 self.synth.play_sfx(KitchenSfx::CookDone);
             } else {
                 self.tile_progress[tidx] = next;
+                self.chefs[idx].work_ticks = 4;
                 if tap || self.tick_count % 5 == 0 {
                     self.synth.play_sfx(KitchenSfx::Extinguish);
                 }

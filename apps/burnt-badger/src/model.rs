@@ -313,6 +313,24 @@ impl DishKind {
             Self::DeluxeBurger => Color::rgb(0xFF, 0x5E, 0x88),
         }
     }
+
+    /// Raw ingredients displayed as recipe icons on customer order tickets.
+    #[must_use]
+    pub const fn ingredients(self) -> &'static [Ingredient] {
+        match self {
+            Self::GardenSalad => &[Ingredient::Lettuce, Ingredient::Tomato],
+            Self::TomatoSoup => &[Ingredient::Tomato],
+            Self::OnionSoup => &[Ingredient::Onion],
+            Self::ClassicBurger => &[Ingredient::Bun, Ingredient::Meat],
+            Self::CheeseBurger => &[Ingredient::Bun, Ingredient::Meat, Ingredient::Cheese],
+            Self::DeluxeBurger => &[
+                Ingredient::Bun,
+                Ingredient::Meat,
+                Ingredient::Lettuce,
+                Ingredient::Tomato,
+            ],
+        }
+    }
 }
 
 /// Compact 2-byte item that can be held by a chef or placed on a counter/station tile.

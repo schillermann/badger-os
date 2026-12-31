@@ -7,14 +7,18 @@ use badger_compositor::{
     UppercaseAsciiGlyphs,
 };
 
-use crate::engine::{BurntBadgerSession, Chef, PROGRESS_DONE, PROGRESS_FIRE, PROGRESS_WARN};
+use crate::engine::{BurntBadgerSession, PROGRESS_FIRE, PROGRESS_WARN};
 use crate::levels::{
-    Biome, TileKind, GRID_H, GRID_W, HUD_H, LEVELS, SURFACE_HEIGHT, SURFACE_WIDTH, TILE_PX,
+    TileKind, GRID_H, GRID_W, HUD_H, LEVELS, SURFACE_HEIGHT, SURFACE_WIDTH, TILE_PX,
 };
 use crate::model::{
-    CarryItem, ChefCharacter, DishKind, Facing, GamePhase, Ingredient, LEVEL_COUNT, MASK_BUN,
-    MASK_CHEESE, MASK_LETTUCE, MASK_ONION_SOUP, MASK_PATTY, MASK_TOMATO, MASK_TOMATO_SOUP,
-    MAX_ORDERS, MAX_PLAYERS,
+    CarryItem, ChefCharacter, GamePhase, Ingredient, LEVEL_COUNT, MAX_ORDERS, MAX_PLAYERS,
+};
+use crate::sprites::{
+    sample_chop_vfx, sample_fire_fx, sample_hud_ingredient, sample_interact_highlight, sample_item,
+    sample_kitchen_chef, sample_kitchen_tile_25d, sample_station_progress, sample_stove_steam,
+    sample_wash_vfx, StoveState, TilePixel, BADGER_DARK, BADGER_LIGHT, BADGER_NOSE,
+    PLAYER_RING_COLORS, TEXT_GOLD, TEXT_GREEN, TEXT_RED, TEXT_WHITE,
 };
 
 /// Stable [`MediaSurfaceSource`] surface identifier for Burnt Badger (`"BURN"`).
@@ -27,22 +31,7 @@ const BG_CARD: Color = Color::rgb(0x2B, 0x33, 0x48);
 const BORDER_DIM: Color = Color::rgb(0x46, 0x52, 0x70);
 const BORDER_READY: Color = Color::rgb(0x36, 0xDC, 0x74);
 const BORDER_GOLD: Color = Color::rgb(0xFF, 0xCC, 0x32);
-const TEXT_WHITE: Color = Color::rgb(0xF6, 0xF8, 0xFC);
 const TEXT_MUTED: Color = Color::rgb(0x9C, 0xAC, 0xC8);
-const TEXT_GOLD: Color = Color::rgb(0xFF, 0xD6, 0x38);
-const TEXT_RED: Color = Color::rgb(0xFF, 0x4E, 0x4E);
-const TEXT_GREEN: Color = Color::rgb(0x44, 0xE6, 0x78);
-
-const BADGER_LIGHT: Color = Color::rgb(0xEC, 0xF0, 0xF8);
-const BADGER_DARK: Color = Color::rgb(0x1C, 0x20, 0x2C);
-const BADGER_NOSE: Color = Color::rgb(0x10, 0x12, 0x18);
-
-const PLAYER_RING_COLORS: [Color; MAX_PLAYERS] = [
-    Color::rgb(0x38, 0xD4, 0xFF), // P1 Cyan
-    Color::rgb(0xFF, 0x56, 0x78), // P2 Coral
-    Color::rgb(0x56, 0xEC, 0x78), // P3 Lime
-    Color::rgb(0xFF, 0xD0, 0x36), // P4 Gold
-];
 
 impl MediaSurfaceSource for BurntBadgerSession {
     fn sample(&self, surface_id: u32, x: u32, y: u32) -> Color {
@@ -375,7 +364,7 @@ impl BurntBadgerSession {
     }
 
     // -----------------------------------------------------------------------
-    // 3. LIVE KITCHEN SCREEN (Top 40px HUD + 20x10 Tile Kitchen)
+    // 3. LIVE KITCHEN SCREEN (Top 40px HUD + 20x10 2.5D Tile Kitchen)
     // -----------------------------------------------------------------------
     fn sample_kitchen(&self, px: i32, py: i32) -> Color {
         if py < HUD_H as i32 {
@@ -383,74 +372,128 @@ impl BurntBadgerSession {
         }
 
         let ky = py - HUD_H as i32;
-        let tx = (px / TILE_PX as i32).clamp(0, GRID_W as i32 - 1);
-        let ty = (ky / TILE_PX as i32).clamp(0, GRID_H as i32 - 1);
-        let lx = px % TILE_PX as i32;
-        let ly = ky % TILE_PX as i32;
+        let tp = TilePixel {
+            tx: (px / TILE_PX as i32).clamp(0, GRID_W as i32 - 1),
+            ty: (ky / TILE_PX as i32).clamp(0, GRID_H as i32 - 1),
+            lx: px % TILE_PX as i32,
+            ly: ky % TILE_PX as i32,
+        };
+        let tick = self.tick_count();
+        let level = self.current_level();
+        let kind = level.tile_at(tp.tx, tp.ty);
+        let tile_elevated = !kind.is_walkable();
+        let tile_front_y = tp.ty * TILE_PX as i32 + 12;
 
-        // 1. Chefs (sorted slightly by y for clean overlap)
-        for i in 0..MAX_PLAYERS {
-            let chef = self.chefs()[i];
-            if !chef.active {
-                continue;
+        // Collect & Y-sort only active chefs (descending py) for 2.5D overlap.
+        let chefs = self.chefs();
+        let mut order = [0usize; MAX_PLAYERS];
+        let mut active_count = 0usize;
+        for (i, chef) in chefs.iter().enumerate() {
+            if chef.active {
+                order[active_count] = i;
+                active_count += 1;
             }
-            // Foam spray particles in front of chef when extinguishing
+        }
+        for a in 1..active_count {
+            let key = order[a];
+            let key_y = chefs[key].px_y();
+            let mut b = a;
+            while b > 0 && chefs[order[b - 1]].px_y() < key_y {
+                order[b] = order[b - 1];
+                b -= 1;
+            }
+            order[b] = key;
+        }
+
+        // 1. Chefs (with 2.5D counter occlusion for feet/body while keeping held items clear)
+        //    plus extinguisher foam spray.
+        for &i in &order[..active_count] {
+            let chef = chefs[i];
             if chef.spraying {
                 let (dx, dy) = chef.facing.delta();
                 let fx = chef.px_x() + dx * 12;
                 let fy = chef.px_y() + dy * 12;
-                if (px - fx).abs() <= 6 && (ky - fy).abs() <= 6 {
-                    let hash = (px * 13 + ky * 7 + self.tick_count() as i32 * 5) & 7;
+                if (px - fx).abs() <= 7 && (ky - fy).abs() <= 7 {
+                    let hash = (px * 13 + ky * 7 + tick as i32 * 5) & 7;
                     if hash < 4 {
-                        return Color::rgb(0xE8, 0xF8, 0xFF);
+                        return Color::rgb(0xEA, 0xF8, 0xFF);
                     }
                 }
             }
 
-            if let Some(c) = sample_kitchen_chef(chef, i, px, ky, self.tick_count()) {
+            let body_occluded = tile_elevated && (chef.px_y() + 6) < tile_front_y;
+            if let Some(c) = sample_kitchen_chef(chef, i, px, ky, tick, body_occluded) {
                 return c;
             }
         }
 
-        // 2. Tile progress bar & active flames (topmost over stations)
-        let prog = self.tile_progress(tx as usize, ty as usize);
+        // 2. Station progress bar, flames, steam, chopping & washing VFX
+        let prog = self.tile_progress(tp.tx as usize, tp.ty as usize);
+        let item = self.tile_item(tp.tx as usize, tp.ty as usize);
         if prog >= PROGRESS_FIRE {
-            if let Some(c) = sample_fire_fx(lx, ly, self.tick_count()) {
+            if let Some(c) = sample_fire_fx(tp.lx, tp.ly, tick) {
                 return c;
             }
         } else if prog > 0 {
-            // Compact progress bar at top of station tile (y = 1..4)
-            if (2..14).contains(&lx) && (1..4).contains(&ly) {
-                if prog >= PROGRESS_WARN {
-                    // Flashing red/yellow overcook warning!
-                    let flash = (self.tick_count() / 3) % 2 == 0;
-                    return if flash { TEXT_RED } else { TEXT_GOLD };
+            if let Some(c) = sample_station_progress(tp.lx, tp.ly, prog, tick) {
+                return c;
+            }
+            if kind == TileKind::Stove {
+                if let Some(c) = sample_stove_steam(tp.lx, tp.ly, tick, prog >= PROGRESS_WARN) {
+                    return c;
                 }
-                let fill = ((prog.min(PROGRESS_DONE) as i32) * 12) / PROGRESS_DONE as i32;
-                return if lx - 2 < fill {
-                    if prog >= PROGRESS_DONE {
-                        TEXT_GOLD
-                    } else {
-                        TEXT_GREEN
-                    }
-                } else {
-                    BG_DARK
-                };
             }
         }
 
-        // 3. Loose item sitting on the tile
-        let item = self.tile_item(tx as usize, ty as usize);
+        // Active chopping / washing VFX when a chef is working on this tile
+        for &i in &order[..active_count] {
+            let chef = chefs[i];
+            if chef.work_ticks > 0 && chef.interact_tile() == (tp.tx, tp.ty) {
+                if kind == TileKind::CuttingBoard {
+                    if let CarryItem::Raw(ing) = item {
+                        if let Some(c) = sample_chop_vfx(tp.lx, tp.ly, tick, ing.color()) {
+                            return c;
+                        }
+                    }
+                } else if kind == TileKind::Sink && item == CarryItem::DirtyPlate {
+                    if let Some(c) = sample_wash_vfx(tp.lx, tp.ly, tick) {
+                        return c;
+                    }
+                }
+            }
+        }
+
+        // 3. Pulsing interact-tile highlight frame on the targeted station
+        if tile_elevated && kind != TileKind::Wall {
+            for &i in &order[..active_count] {
+                if chefs[i].interact_tile() == (tp.tx, tp.ty) {
+                    if let Some(c) =
+                        sample_interact_highlight(tp.lx, tp.ly, PLAYER_RING_COLORS[i], tick)
+                    {
+                        return c;
+                    }
+                }
+            }
+        }
+
+        // 4. Loose item resting on the 3D top surface (`ly = 1..11`)
         if item != CarryItem::None {
-            if let Some(c) = sample_item(item, lx - 3, ly - 3) {
+            if let Some(c) = sample_item(item, tp.lx - 3, tp.ly - 1) {
                 return c;
             }
         }
 
-        // 4. Static tile art
-        let level = self.current_level();
-        let kind = level.tile_at(tx, ty);
-        sample_kitchen_tile(kind, level.biome, tx, ty, lx, ly, self.tick_count())
+        // 5. 2.5D tile art with vertical front faces & automatic cast shadows on floors
+        let stove = if kind != TileKind::Stove {
+            StoveState::Idle
+        } else if prog >= PROGRESS_WARN {
+            StoveState::Hot
+        } else if prog > 0 || item != CarryItem::None {
+            StoveState::Active
+        } else {
+            StoveState::Idle
+        };
+        sample_kitchen_tile_25d(level, tp, tick, stove)
     }
 
     fn sample_kitchen_hud(&self, px: i32, py: i32) -> Color {
@@ -655,359 +698,14 @@ fn sample_order_ticket(ticket: crate::model::OrderTicket, lx: i32, ly: i32) -> C
     if let Some(c) = sample_text(ticket.dish.short_label(), 6, 10, lx, ly, BG_DARK) {
         return c;
     }
-    // Ingredient color dots (y = 20..25)
-    let dots: &[Color] = match ticket.dish {
-        DishKind::GardenSalad => &[Ingredient::Lettuce.color(), Ingredient::Tomato.color()],
-        DishKind::TomatoSoup => &[Ingredient::Tomato.color(), Color::rgb(0xFF, 0x80, 0x28)],
-        DishKind::OnionSoup => &[Ingredient::Onion.color(), Color::rgb(0xFF, 0xB8, 0x38)],
-        DishKind::ClassicBurger => &[Ingredient::Bun.color(), Ingredient::Meat.color()],
-        DishKind::CheeseBurger => &[
-            Ingredient::Bun.color(),
-            Ingredient::Meat.color(),
-            Ingredient::Cheese.color(),
-        ],
-        DishKind::DeluxeBurger => &[
-            Ingredient::Bun.color(),
-            Ingredient::Meat.color(),
-            Ingredient::Lettuce.color(),
-            Ingredient::Tomato.color(),
-        ],
-    };
-    for (idx, &col) in dots.iter().enumerate() {
-        let dx = 8 + idx as i32 * 10;
-        if (dx..dx + 6).contains(&lx) && (20..25).contains(&ly) {
-            return col;
+    // Miniature 9x9 outlined ingredient icons (y = 18..27)
+    for (idx, &ing) in ticket.dish.ingredients().iter().enumerate() {
+        let dx = 5 + idx as i32 * 11;
+        if let Some(c) = sample_hud_ingredient(ing, lx - dx, ly - 18) {
+            return c;
         }
     }
     Color::rgb(0xF4, 0xF0, 0xE2)
-}
-
-fn sample_kitchen_tile(
-    kind: TileKind,
-    biome: Biome,
-    tx: i32,
-    ty: i32,
-    lx: i32,
-    ly: i32,
-    tick: u32,
-) -> Color {
-    let (fl_a, fl_b) = biome.floor_colors();
-    let counter = biome.counter_color();
-    let counter_top = brighten(counter, 22);
-    let counter_dark = darken(counter, 28);
-
-    match kind {
-        TileKind::Floor => {
-            if (tx + ty) % 2 == 0 {
-                fl_a
-            } else {
-                fl_b
-            }
-        }
-        TileKind::Wall => {
-            if ly < 3 || lx == 0 || lx == 15 {
-                Color::rgb(0x28, 0x2E, 0x3E)
-            } else {
-                Color::rgb(0x3C, 0x44, 0x58)
-            }
-        }
-        TileKind::Counter => {
-            if ly == 0 || lx == 0 || lx == 15 || ly == 15 {
-                counter_dark
-            } else if ly < 11 {
-                counter_top
-            } else {
-                counter
-            }
-        }
-        TileKind::Crate(ing) => {
-            if lx == 0 || lx == 15 || ly == 0 || ly == 15 {
-                Color::rgb(0x52, 0x34, 0x1A)
-            } else if (3..13).contains(&lx) && (3..13).contains(&ly) {
-                ing.color()
-            } else {
-                Color::rgb(0x8E, 0x5C, 0x2E)
-            }
-        }
-        TileKind::CuttingBoard => {
-            if (2..14).contains(&lx) && (3..13).contains(&ly) {
-                if lx == 12 && (4..12).contains(&ly) {
-                    Color::rgb(0xC8, 0xD2, 0xDC) // knife blade
-                } else {
-                    Color::rgb(0xE8, 0xCA, 0x98) // wooden cutting board
-                }
-            } else {
-                counter
-            }
-        }
-        TileKind::Stove => {
-            if lx == 0 || lx == 15 || ly == 0 || ly == 15 {
-                Color::rgb(0x24, 0x28, 0x32)
-            } else {
-                let dx = lx - 8;
-                let dy = ly - 8;
-                let r2 = dx * dx + dy * dy;
-                if (12..=25).contains(&r2) {
-                    Color::rgb(0xFF, 0x6A, 0x22) // glowing burner ring
-                } else if r2 < 12 {
-                    Color::rgb(0x32, 0x36, 0x42)
-                } else {
-                    Color::rgb(0x4E, 0x54, 0x64)
-                }
-            }
-        }
-        TileKind::PlateStack => {
-            let dx = lx - 8;
-            let dy = ly - 8;
-            let r2 = dx * dx + dy * dy;
-            if r2 <= 25 {
-                if r2 <= 12 {
-                    Color::rgb(0xDC, 0xE6, 0xF2)
-                } else {
-                    TEXT_WHITE
-                }
-            } else {
-                counter
-            }
-        }
-        TileKind::Sink => {
-            if (2..14).contains(&lx) && (2..13).contains(&ly) {
-                if (lx + ly + (tick as i32 / 4)) % 5 == 0 {
-                    Color::rgb(0xC8, 0xF2, 0xFF)
-                } else {
-                    Color::rgb(0x36, 0x98, 0xD8)
-                }
-            } else {
-                Color::rgb(0x88, 0x96, 0xA8)
-            }
-        }
-        TileKind::ServingWindow => {
-            let stripe = ((lx + ly - (tick as i32 / 3)) / 4) & 1;
-            if stripe == 0 {
-                Color::rgb(0xFF, 0xCC, 0x28)
-            } else {
-                Color::rgb(0x28, 0x28, 0x30)
-            }
-        }
-        TileKind::TrashCan => {
-            if (3..13).contains(&lx) && (3..13).contains(&ly) {
-                Color::rgb(0x22, 0x26, 0x30)
-            } else {
-                Color::rgb(0x64, 0x6C, 0x7E)
-            }
-        }
-        TileKind::Conveyor(dir) => {
-            let shift = (tick as i32 / 2) & 7;
-            let pos = match dir {
-                Facing::Right => (lx - shift).rem_euclid(8),
-                Facing::Left => (lx + shift).rem_euclid(8),
-                Facing::Down => (ly - shift).rem_euclid(8),
-                Facing::Up => (ly + shift).rem_euclid(8),
-            };
-            if pos == 0 || pos == 1 {
-                Color::rgb(0x8A, 0x94, 0xA6)
-            } else {
-                Color::rgb(0x38, 0x3E, 0x4C)
-            }
-        }
-        TileKind::ExtinguisherStand => {
-            if (3..13).contains(&lx) && (3..13).contains(&ly) {
-                Color::rgb(0x8A, 0x26, 0x26)
-            } else {
-                counter_dark
-            }
-        }
-    }
-}
-
-fn sample_item(item: CarryItem, lx: i32, ly: i32) -> Option<Color> {
-    if !(0..10).contains(&lx) || !(0..10).contains(&ly) {
-        return None;
-    }
-    let dx = lx - 5;
-    let dy = ly - 5;
-    let r2 = dx * dx + dy * dy;
-
-    match item {
-        CarryItem::None => None,
-        CarryItem::Raw(ing) => {
-            if r2 <= 16 {
-                Some(ing.color())
-            } else {
-                None
-            }
-        }
-        CarryItem::Chopped(ing) => {
-            if r2 <= 14 && (lx + ly) % 3 != 0 {
-                Some(brighten(ing.color(), 24))
-            } else {
-                None
-            }
-        }
-        CarryItem::CookedPatty => {
-            if r2 <= 16 {
-                Some(Color::rgb(0x78, 0x3E, 0x20))
-            } else {
-                None
-            }
-        }
-        CarryItem::TomatoSoup => {
-            if r2 <= 18 {
-                Some(if r2 <= 10 {
-                    Color::rgb(0xF0, 0x44, 0x34)
-                } else {
-                    Color::rgb(0x8E, 0x98, 0xA8)
-                })
-            } else {
-                None
-            }
-        }
-        CarryItem::OnionSoup => {
-            if r2 <= 18 {
-                Some(if r2 <= 10 {
-                    Color::rgb(0xE8, 0xB8, 0x48)
-                } else {
-                    Color::rgb(0x8E, 0x98, 0xA8)
-                })
-            } else {
-                None
-            }
-        }
-        CarryItem::BurntMess => {
-            if r2 <= 18 {
-                Some(Color::rgb(0x1E, 0x1A, 0x1C))
-            } else {
-                None
-            }
-        }
-        CarryItem::DirtyPlate => {
-            if r2 <= 20 {
-                Some(if (lx + ly) % 4 == 0 {
-                    Color::rgb(0x82, 0x62, 0x3E)
-                } else {
-                    Color::rgb(0xB8, 0xB4, 0xA8)
-                })
-            } else {
-                None
-            }
-        }
-        CarryItem::Plate(mask) => {
-            if r2 > 22 {
-                return None;
-            }
-            if mask == 0 {
-                return Some(if r2 <= 12 {
-                    Color::rgb(0xDC, 0xE6, 0xF2)
-                } else {
-                    TEXT_WHITE
-                });
-            }
-            if r2 <= 12 {
-                if (mask & MASK_TOMATO_SOUP) != 0 {
-                    return Some(Color::rgb(0xF0, 0x44, 0x34));
-                }
-                if (mask & MASK_ONION_SOUP) != 0 {
-                    return Some(Color::rgb(0xE8, 0xB8, 0x48));
-                }
-                if (mask & MASK_BUN) != 0 && ly < 4 {
-                    return Some(Ingredient::Bun.color());
-                }
-                if (mask & MASK_CHEESE) != 0 && ly == 4 {
-                    return Some(Ingredient::Cheese.color());
-                }
-                if (mask & MASK_PATTY) != 0 && (ly == 5 || ly == 6) {
-                    return Some(Color::rgb(0x78, 0x3E, 0x20));
-                }
-                if (mask & MASK_LETTUCE) != 0 && lx < 5 {
-                    return Some(Ingredient::Lettuce.color());
-                }
-                if (mask & MASK_TOMATO) != 0 && lx >= 5 {
-                    return Some(Ingredient::Tomato.color());
-                }
-                if (mask & MASK_BUN) != 0 {
-                    return Some(Ingredient::Bun.color());
-                }
-            }
-            Some(TEXT_WHITE)
-        }
-        CarryItem::Extinguisher => {
-            if (3..7).contains(&lx) && (2..9).contains(&ly) {
-                Some(Color::rgb(0xE6, 0x2A, 0x2A))
-            } else if (4..7).contains(&lx) && ly == 1 {
-                Some(Color::rgb(0xC8, 0xD0, 0xDC))
-            } else {
-                None
-            }
-        }
-    }
-}
-
-fn sample_fire_fx(lx: i32, ly: i32, tick: u32) -> Option<Color> {
-    let wave = ((tick as i32 * 3 + lx * 5) & 3) - 1;
-    let cx = 8 + wave / 2;
-    let dx = (lx - cx).abs();
-    let height = 13 - dx * 2;
-    if ly >= 15 - height && ly <= 14 && dx <= 5 {
-        if ly >= 10 && dx <= 2 {
-            Some(Color::rgb(0xFF, 0xFA, 0x90))
-        } else if ly >= 7 && dx <= 3 {
-            Some(Color::rgb(0xFF, 0x9C, 0x1E))
-        } else {
-            Some(Color::rgb(0xF0, 0x32, 0x1E))
-        }
-    } else {
-        None
-    }
-}
-
-fn sample_kitchen_chef(chef: Chef, slot_idx: usize, px: i32, ky: i32, _tick: u32) -> Option<Color> {
-    let cx = chef.px_x();
-    let cy = chef.px_y();
-
-    // Held item floats slightly in front of chef
-    if chef.held != CarryItem::None {
-        let (dx, dy) = chef.facing.delta();
-        let ix = cx + dx * 8 - 5;
-        let iy = cy + dy * 8 - 5;
-        if let Some(c) = sample_item(chef.held, px - ix, ky - iy) {
-            return Some(c);
-        }
-    }
-
-    let dx = px - cx;
-    let dy = ky - cy;
-    if dx.abs() > 7 || dy.abs() > 8 {
-        return None;
-    }
-
-    let pal = chef.character.palette();
-    // Player ring at feet (y = +4..+7)
-    if dy >= 4 && dx * dx + (dy - 5) * (dy - 5) * 2 <= 42 {
-        return Some(PLAYER_RING_COLORS[slot_idx]);
-    }
-
-    // Chef toque hat (y = -8..-4)
-    if (-8..=-4).contains(&dy) && dx.abs() <= 4 {
-        return Some(pal.hat);
-    }
-    // Badger head with iconic black-white-black stripes (y = -3..+1)
-    if (-3..=1).contains(&dy) && dx.abs() <= 5 {
-        if dy == -1 && (dx == -2 || dx == 2) {
-            return Some(BADGER_NOSE);
-        }
-        if dx.abs() == 2 || dx.abs() == 3 {
-            return Some(BADGER_DARK);
-        }
-        return Some(BADGER_LIGHT);
-    }
-    // Apron torso (y = +2..+6)
-    if (2..=6).contains(&dy) && dx.abs() <= 5 {
-        if dy == 3 && dx.abs() <= 2 {
-            return Some(pal.accent);
-        }
-        return Some(pal.apron);
-    }
-    None
 }
 
 fn sample_chef_portrait(character: ChefCharacter, dx: i32, dy: i32, scale: i32) -> Option<Color> {
@@ -1227,22 +925,6 @@ fn dist_to_segment_sq(px: i32, py: i32, ax: i32, ay: i32, bx: i32, by: i32) -> i
     let dx = px - cx;
     let dy = py - cy;
     dx * dx + dy * dy
-}
-
-const fn brighten(c: Color, add: u8) -> Color {
-    Color::rgb(
-        c.red().saturating_add(add),
-        c.green().saturating_add(add),
-        c.blue().saturating_add(add),
-    )
-}
-
-const fn darken(c: Color, sub: u8) -> Color {
-    Color::rgb(
-        c.red().saturating_sub(sub),
-        c.green().saturating_sub(sub),
-        c.blue().saturating_sub(sub),
-    )
 }
 
 const fn dim_color(c: Color) -> Color {
