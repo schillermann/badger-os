@@ -170,6 +170,8 @@ pub enum TaskKind {
     BadgerMaze,
     /// 4-player SNES-style Bomber Badger game (`game.bomber_badger`).
     BomberBadger,
+    /// 4-player SNES Mode-7 Badger Kart racer (`game.badger_kart`).
+    BadgerKart,
     /// Note or document editor (`note.create`).
     Note,
     /// OS-wide content library & category browser (`content.library`).
@@ -193,6 +195,7 @@ impl TaskKind {
             Self::Calculator => "Calculator",
             Self::BadgerMaze => "Badger Maze",
             Self::BomberBadger => "Bomber Badger",
+            Self::BadgerKart => "Badger Kart",
             Self::Note => "Note",
             Self::Library => "Files & Tags",
             Self::Settings => "Settings",

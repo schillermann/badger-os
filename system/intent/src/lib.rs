@@ -82,7 +82,7 @@ pub const MAX_LEARNED_ASSOCIATIONS: usize = 64;
 pub const CONFIDENCE_THRESHOLD: u8 = 45;
 
 /// Number of distinct local (non-web) intents.
-pub(crate) const LOCAL_INTENT_COUNT: usize = 8;
+pub(crate) const LOCAL_INTENT_COUNT: usize = 9;
 
 /// Supported high-level user intents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -103,6 +103,8 @@ pub enum IntentKind {
     BadgerMazeOpen,
     /// Launch the built-in 4-player Bomber Badger arena game (`"bomber badger"`, `"bombe"`).
     BomberBadgerOpen,
+    /// Launch the built-in Mode-7 4-player Badger Kart racer (`"badger kart"`, `"kart"`, `"rennen"`).
+    BadgerKartOpen,
     /// Search the internet via the isolated `Internet-Only` broker (`"Rezept Pfannkuchen"`).
     WebSearch,
 }
@@ -118,6 +120,7 @@ impl IntentKind {
         Self::OperatorConsole,
         Self::BadgerMazeOpen,
         Self::BomberBadgerOpen,
+        Self::BadgerKartOpen,
     ];
 
     /// Numeric index for local intents (`0..LOCAL_INTENT_COUNT`).
@@ -132,6 +135,7 @@ impl IntentKind {
             Self::OperatorConsole => Some(5),
             Self::BadgerMazeOpen => Some(6),
             Self::BomberBadgerOpen => Some(7),
+            Self::BadgerKartOpen => Some(8),
             Self::WebSearch => None,
         }
     }
@@ -148,6 +152,7 @@ impl IntentKind {
             Self::OperatorConsole => "Open Operator Console (Users)",
             Self::BadgerMazeOpen => "Play Badger Maze",
             Self::BomberBadgerOpen => "Play Bomber Badger",
+            Self::BadgerKartOpen => "Play Badger Kart",
             Self::WebSearch => "Search the web",
         }
     }
@@ -161,7 +166,8 @@ impl IntentKind {
             | Self::CalculatorOpen
             | Self::ContentLibrary
             | Self::BadgerMazeOpen
-            | Self::BomberBadgerOpen => "Local Action",
+            | Self::BomberBadgerOpen
+            | Self::BadgerKartOpen => "Local Action",
             Self::SystemSettings | Self::OperatorConsole => "System",
             Self::WebSearch => "Web Search",
         }
@@ -180,6 +186,7 @@ impl IntentKind {
             Self::OperatorConsole => 6,
             Self::BadgerMazeOpen => 7,
             Self::BomberBadgerOpen => 8,
+            Self::BadgerKartOpen => 9,
         }
     }
 
@@ -196,6 +203,7 @@ impl IntentKind {
             6 => Some(Self::OperatorConsole),
             7 => Some(Self::BadgerMazeOpen),
             8 => Some(Self::BomberBadgerOpen),
+            9 => Some(Self::BadgerKartOpen),
             _ => None,
         }
     }
@@ -212,6 +220,7 @@ impl IntentKind {
             Self::OperatorConsole => "system.operator",
             Self::BadgerMazeOpen => "game.badger_maze",
             Self::BomberBadgerOpen => "game.bomber_badger",
+            Self::BadgerKartOpen => "game.badger_kart",
             Self::WebSearch => "web.search",
         }
     }
@@ -228,6 +237,7 @@ impl IntentKind {
             "system.operator" => Some(Self::OperatorConsole),
             "game.badger_maze" => Some(Self::BadgerMazeOpen),
             "game.bomber_badger" => Some(Self::BomberBadgerOpen),
+            "game.badger_kart" => Some(Self::BadgerKartOpen),
             "web.search" => Some(Self::WebSearch),
             _ => None,
         }

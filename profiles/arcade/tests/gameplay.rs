@@ -233,3 +233,29 @@ fn bomber_badger_starts_at_left_edge_and_renders_right_standings_sidebar() {
         "expected player standings HUD in right margin, found {sidebar_non_black} lit pixels"
     );
 }
+
+#[test]
+fn badger_fall_launches_renders_hud_and_emits_live_pcm() {
+    let mut session = ConsoleSession::with_screen_size(640, 360);
+    assert!(session.select_index(2));
+    assert_eq!(session.selected_game(), GameId::BadgerFall);
+    assert_eq!(session.preview_reel().game(), GameId::BadgerFall);
+
+    session.launch_selected();
+    assert_eq!(session.mode(), ConsoleMode::Playing(GameId::BadgerFall));
+
+    let (surface, meta) = session.active_game_surface().expect("active Badger Fall");
+    assert!(surface.game_hud(meta.game_surface_id()).is_some());
+
+    let (frame0, _) = render_checksum(&session, 640, 360);
+    assert!(session.handle_input(ConsoleInput::App(AppInput::Char(' '))));
+    let (frame1, _) = render_checksum(&session, 640, 360);
+    assert_ne!(frame0, frame1, "hard drop must update rendered frame");
+
+    let mut pcm = [[0i16; 2]; 256];
+    session.mix_stereo_i16(&mut pcm);
+    assert!(
+        pcm.iter().any(|&[l, r]| l != 0 || r != 0),
+        "Badger Fall must emit live stereo PCM audio while playing"
+    );
+}

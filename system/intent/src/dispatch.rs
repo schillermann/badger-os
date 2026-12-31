@@ -50,6 +50,8 @@ pub enum TargetAppKind {
     /// Built-in arcade Badger Maze game (`game.badger_maze`).
     BadgerMaze,
     BomberBadger,
+    /// Built-in Mode-7 4-player Badger Kart racer (`game.badger_kart`).
+    BadgerKart,
     /// Isolated `Internet-Only` Web Search results viewer.
     WebSearch,
     /// Dedicated Content-Addressed item / project viewer.
@@ -69,6 +71,7 @@ impl TargetAppKind {
             IntentKind::OperatorConsole => Self::OperatorConsole,
             IntentKind::BadgerMazeOpen => Self::BadgerMaze,
             IntentKind::BomberBadgerOpen => Self::BomberBadger,
+            IntentKind::BadgerKartOpen => Self::BadgerKart,
             IntentKind::WebSearch => Self::WebSearch,
         }
     }
@@ -95,6 +98,7 @@ impl TargetAppKind {
             Self::OperatorConsole => "Operator Console",
             Self::BadgerMaze => "Badger Maze",
             Self::BomberBadger => "Bomber Badger",
+            Self::BadgerKart => "Badger Kart",
             Self::WebSearch => "Web Search",
             Self::ContentViewer => "Content Viewer",
         }

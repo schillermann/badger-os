@@ -519,6 +519,8 @@ const SAFE_NO_STD_CRATES: &[&str] = &[
     "profiles/desktop",
     "profiles/desktop-shell",
     "profiles/headless",
+    "apps/badger-fall",
+    "apps/badger-kart",
     "apps/badger-maze",
     "apps/bomber-badger",
     "apps/calc",

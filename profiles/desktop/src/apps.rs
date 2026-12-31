@@ -13,6 +13,7 @@ use badger_compositor::{
 use badger_intent::{
     text_matches_needle, CommandText, ContentBodySearch, ContentTarget, StandardVerb,
 };
+use badger_kart::{BadgerKartSession, BadgerKartStrings};
 use badger_maze::{BadgerMazeSession, HighScoreTable, HIGH_SCORE_WIRE_BYTES};
 use badger_storage::{
     CatalogFault, ContentCatalog, ContentHash, ContentTag, ContentTagStore, ContentTitle,
@@ -202,6 +203,7 @@ enum LocalApp {
     Text(BareMetalTextSession),
     BadgerMaze(BadgerMazeSession),
     BomberBadger(BomberBadgerSession),
+    BadgerKart(BadgerKartSession),
 }
 
 impl LocalApp {
@@ -209,6 +211,7 @@ impl LocalApp {
         match self {
             Self::BadgerMaze(game) => Some(game),
             Self::BomberBadger(game) => Some(game),
+            Self::BadgerKart(game) => Some(game),
             Self::Settings | Self::Calculator(_) | Self::Text(_) => None,
         }
     }
@@ -217,6 +220,7 @@ impl LocalApp {
         match self {
             Self::BadgerMaze(game) => Some(game),
             Self::BomberBadger(game) => Some(game),
+            Self::BadgerKart(game) => Some(game),
             Self::Settings | Self::Calculator(_) | Self::Text(_) => None,
         }
     }
@@ -441,6 +445,12 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<'_, MAX_SLOTS> {
                     self.connected_gamepads,
                 ))
             }
+            TaskKind::BadgerKart => {
+                LocalApp::BadgerKart(BadgerKartSession::with_language_and_gamepads(
+                    self.settings.get().language(),
+                    self.connected_gamepads,
+                ))
+            }
             _ => return,
         };
         if let Some(existing) = self.find_slot_mut(task_id) {
@@ -598,6 +608,7 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<'_, MAX_SLOTS> {
                 changed
             }
             LocalApp::BomberBadger(game) => game.handle_input(input),
+            LocalApp::BadgerKart(game) => game.handle_input(input),
         }
     }
 
@@ -618,6 +629,7 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<'_, MAX_SLOTS> {
             }
             LocalApp::BadgerMaze(game) => Some(game.ui_tree()),
             LocalApp::BomberBadger(game) => Some(game.ui_tree()),
+            LocalApp::BadgerKart(game) => Some(game.ui_tree()),
         }
     }
 
@@ -632,6 +644,7 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<'_, MAX_SLOTS> {
             LocalApp::Settings => strings.settings_sheet.entries(),
             LocalApp::BadgerMaze(game) => game.command_hints(),
             LocalApp::BomberBadger(game) => BomberBadgerStrings::command_hints(game.language()),
+            LocalApp::BadgerKart(game) => BadgerKartStrings::command_hints(game.language()),
         }
     }
 
@@ -646,6 +659,7 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<'_, MAX_SLOTS> {
             LocalApp::BomberBadger(game) => {
                 Some(BomberBadgerStrings::shortcut_sheet(game.language()))
             }
+            LocalApp::BadgerKart(game) => Some(BadgerKartStrings::shortcut_sheet(game.language())),
         }
     }
 
@@ -658,7 +672,8 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<'_, MAX_SLOTS> {
             LocalApp::Calculator(_)
             | LocalApp::Settings
             | LocalApp::BadgerMaze(_)
-            | LocalApp::BomberBadger(_) => &[],
+            | LocalApp::BomberBadger(_)
+            | LocalApp::BadgerKart(_) => &[],
         }
     }
 
@@ -670,6 +685,7 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<'_, MAX_SLOTS> {
                 LocalApp::Text(session) => session.set_language(language),
                 LocalApp::BadgerMaze(game) => game.set_language(language),
                 LocalApp::BomberBadger(game) => game.set_language(language),
+                LocalApp::BadgerKart(game) => game.set_language(language),
                 LocalApp::Settings | LocalApp::Calculator(_) => {}
             }
         }
@@ -689,7 +705,8 @@ impl<const MAX_SLOTS: usize> TextDocumentHost for LocalAppHost<'_, MAX_SLOTS> {
             LocalApp::Calculator(_)
             | LocalApp::Settings
             | LocalApp::BadgerMaze(_)
-            | LocalApp::BomberBadger(_) => None,
+            | LocalApp::BomberBadger(_)
+            | LocalApp::BadgerKart(_) => None,
         }
     }
 

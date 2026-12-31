@@ -11,6 +11,7 @@ badger-calc = { path = "../../apps/calc" }
 badger-compositor = { path = "../../libs/graphics" }
 badger-core = { path = "../../kernel/core" }
 badger-intent = { path = "../../system/intent" }
+badger-kart = { path = "../../apps/badger-kart" }
 badger-maze = { path = "../../apps/badger-maze" }
 bomber-badger = { path = "../../apps/bomber-badger" }
 badger-privacy = { path = "../../system/privacy" }

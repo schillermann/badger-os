@@ -25,6 +25,8 @@ pub enum ControllerHelpContext {
     Launcher,
     BadgerMaze,
     BomberBadger,
+    BadgerFall,
+    BadgerKart,
 }
 
 impl ControllerHelpContext {
@@ -35,6 +37,8 @@ impl ControllerHelpContext {
             ConsoleMode::Launcher => Self::Launcher,
             ConsoleMode::Playing(GameId::BadgerMaze) => Self::BadgerMaze,
             ConsoleMode::Playing(GameId::BomberBadger) => Self::BomberBadger,
+            ConsoleMode::Playing(GameId::BadgerFall) => Self::BadgerFall,
+            ConsoleMode::Playing(GameId::BadgerKart) => Self::BadgerKart,
         }
     }
 
@@ -45,6 +49,8 @@ impl ControllerHelpContext {
             Self::Launcher => "CONTROLLER GUIDE - LAUNCHER",
             Self::BadgerMaze => "CONTROLLER GUIDE - BADGER MAZE",
             Self::BomberBadger => "CONTROLLER GUIDE - BOMBER BADGER",
+            Self::BadgerFall => "CONTROLLER GUIDE - BADGER FALL",
+            Self::BadgerKart => "CONTROLLER GUIDE - BADGER KART",
         }
     }
 }
@@ -87,7 +93,9 @@ fn sample_labels(ctx: ControllerHelpContext, x: u32, y: u32) -> Option<Color> {
     let start_txt = match ctx {
         ControllerHelpContext::Launcher => None,
         ControllerHelpContext::BadgerMaze => Some("B10: START"),
-        ControllerHelpContext::BomberBadger => Some("B10: PAUSE"),
+        ControllerHelpContext::BomberBadger
+        | ControllerHelpContext::BadgerFall
+        | ControllerHelpContext::BadgerKart => Some("B10: PAUSE"),
     };
     if let Some(c) = draw_label(x, y, 112, 8, "B9: MENU", ACCENT_HELP) {
         return Some(c);
@@ -101,7 +109,10 @@ fn sample_labels(ctx: ControllerHelpContext, x: u32, y: u32) -> Option<Color> {
     // Left D-Pad / Stick movement label.
     let move_txt = match ctx {
         ControllerHelpContext::Launcher => "CHOOSE",
-        ControllerHelpContext::BadgerMaze | ControllerHelpContext::BomberBadger => "MOVE",
+        ControllerHelpContext::BadgerKart => "STEER",
+        ControllerHelpContext::BadgerMaze
+        | ControllerHelpContext::BomberBadger
+        | ControllerHelpContext::BadgerFall => "MOVE",
     };
     if let Some(c) = draw_label(x, y, 8, 63, move_txt, LINE_PRIMARY) {
         return Some(c);
@@ -133,6 +144,37 @@ fn sample_labels(ctx: ControllerHelpContext, x: u32, y: u32) -> Option<Color> {
                 return Some(c);
             }
         }
+        ControllerHelpContext::BadgerFall => {
+            if let Some(c) = draw_label(x, y, 258, 30, "R1: MUTE", LINE_PRIMARY) {
+                return Some(c);
+            }
+            if let Some(c) = draw_label(x, y, 260, 51, "B1: DROP", LINE_PRIMARY) {
+                return Some(c);
+            }
+            if let Some(c) = draw_label(x, y, 260, 64, "B2/3: TURN", LINE_PRIMARY) {
+                return Some(c);
+            }
+            if let Some(c) = draw_label(x, y, 198, 132, "B4: HOLD", LINE_PRIMARY) {
+                return Some(c);
+            }
+        }
+        ControllerHelpContext::BadgerKart => {
+            if let Some(c) = draw_label(x, y, 258, 30, "R1: DRIFT", LINE_PRIMARY) {
+                return Some(c);
+            }
+            if let Some(c) = draw_label(x, y, 260, 51, "B1: GAS", LINE_PRIMARY) {
+                return Some(c);
+            }
+            if let Some(c) = draw_label(x, y, 260, 64, "B2: DRIFT", LINE_PRIMARY) {
+                return Some(c);
+            }
+            if let Some(c) = draw_label(x, y, 260, 77, "B3: ITEM", LINE_PRIMARY) {
+                return Some(c);
+            }
+            if let Some(c) = draw_label(x, y, 198, 132, "B4: BRAKE", LINE_PRIMARY) {
+                return Some(c);
+            }
+        }
     }
 
     None
@@ -158,14 +200,26 @@ fn sample_wireframe(ctx: ControllerHelpContext, x: i32, y: i32) -> Option<Color>
     if ctx == ControllerHelpContext::BomberBadger && y == 67 && (247..=258).contains(&x) {
         return Some(LINE_SOFT);
     }
+    if ctx == ControllerHelpContext::BadgerFall
+        && ((y == 54 && (234..=258).contains(&x)) || (y == 67 && (247..=258).contains(&x)))
+    {
+        return Some(LINE_SOFT);
+    }
     if ctx == ControllerHelpContext::Launcher && x == 198 && (103..=129).contains(&y) {
         return Some(LINE_SOFT);
     }
-    if ctx == ControllerHelpContext::BadgerMaze && x == 213 && (75..=129).contains(&y) {
+    if matches!(
+        ctx,
+        ControllerHelpContext::BadgerMaze | ControllerHelpContext::BadgerFall
+    ) && x == 213
+        && (75..=129).contains(&y)
+    {
         return Some(LINE_SOFT);
     }
-    if ctx == ControllerHelpContext::BomberBadger
-        && ((y == 33 && (232..=255).contains(&x)) || (x == 232 && (33..=39).contains(&y)))
+    if matches!(
+        ctx,
+        ControllerHelpContext::BomberBadger | ControllerHelpContext::BadgerFall
+    ) && ((y == 33 && (232..=255).contains(&x)) || (x == 232 && (33..=39).contains(&y)))
     {
         return Some(LINE_SOFT);
     }
@@ -178,8 +232,11 @@ fn sample_wireframe(ctx: ControllerHelpContext, x: i32, y: i32) -> Option<Color>
     if on_rect_border(x, y, 98, 39, 128, 45) {
         return Some(LINE_SOFT);
     }
-    // R1 shoulder bumper (Mute in Bomber Badger).
-    let r1_color = if ctx == ControllerHelpContext::BomberBadger {
+    // R1 shoulder bumper (Mute in Bomber Badger & Badger Fall).
+    let r1_color = if matches!(
+        ctx,
+        ControllerHelpContext::BomberBadger | ControllerHelpContext::BadgerFall
+    ) {
         LINE_PRIMARY
     } else {
         LINE_SOFT
@@ -228,7 +285,9 @@ fn sample_wireframe(ctx: ControllerHelpContext, x: i32, y: i32) -> Option<Color>
     let (b1_col, b2_col, b3_col, b4_col) = match ctx {
         ControllerHelpContext::Launcher => (LINE_SOFT, LINE_SOFT, LINE_PRIMARY, LINE_SOFT),
         ControllerHelpContext::BadgerMaze => (LINE_SOFT, LINE_SOFT, LINE_SOFT, LINE_PRIMARY),
-        ControllerHelpContext::BomberBadger => {
+        ControllerHelpContext::BomberBadger
+        | ControllerHelpContext::BadgerFall
+        | ControllerHelpContext::BadgerKart => {
             (LINE_PRIMARY, LINE_PRIMARY, LINE_PRIMARY, LINE_PRIMARY)
         }
     };

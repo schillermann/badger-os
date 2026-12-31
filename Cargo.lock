@@ -158,6 +158,8 @@ version = "0.1.0"
 dependencies = [
  "badger-abi",
  "badger-compositor",
+ "badger-fall",
+ "badger-kart",
  "badger-maze",
  "badger-store",
  "bomber-badger",
@@ -176,6 +178,7 @@ dependencies = [
  "badger-compositor",
  "badger-core",
  "badger-intent",
+ "badger-kart",
  "badger-maze",
  "badger-privacy",
  "badger-storage",
@@ -238,6 +241,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "badger-fall"
+version = "0.1.0"
+dependencies = [
+ "badger-abi",
+ "badger-compositor",
+]
+
+[[package]]
 name = "badger-i2c-hid"
 version = "0.1.0"
 dependencies = [
@@ -261,6 +272,14 @@ dependencies = [
  "badger-abi",
  "badger-storage",
  "badger-store",
+]
+
+[[package]]
+name = "badger-kart"
+version = "0.1.0"
+dependencies = [
+ "badger-abi",
+ "badger-compositor",
 ]
 
 [[package]]

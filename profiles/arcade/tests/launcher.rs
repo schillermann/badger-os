@@ -32,11 +32,12 @@ fn launcher_renders_black_background_and_changes_screenshots_on_tile_switch() {
 
 #[test]
 fn three_screenshots_per_game_are_distinct_live_gameplay_frames() {
-    for game in GameId::ALL {
+    for (idx, game) in GameId::ALL.iter().copied().enumerate() {
         let mut session = ConsoleSession::new();
-        if game == GameId::BomberBadger {
+        for _ in 0..idx {
             assert!(session.handle_input(ConsoleInput::Right));
         }
+        assert_eq!(session.selected_game(), game);
         let reel = session.preview_reel();
         let (surface_id, w, h) = reel.surface_spec();
         let mut hashes = [0u64; SCREENSHOT_COUNT];
@@ -131,6 +132,17 @@ fn badger_arcade_uses_english_metadata_captions_and_in_game_hud() {
     );
     assert_eq!(GameId::BomberBadger.screenshot_caption(1), "DROP BOMBS");
     assert_eq!(GameId::BomberBadger.screenshot_caption(2), "EXPLOSIONS");
+    assert_eq!(
+        GameId::BadgerFall.metadata().subtitle(),
+        "PUZZLE  ·  1 PLAYER"
+    );
+    assert_eq!(
+        GameId::BadgerFall.metadata().tagline(),
+        "STACK FALLING BLOCKS AND CLEAR COMPLETE ROWS"
+    );
+    assert_eq!(GameId::BadgerFall.screenshot_caption(0), "BLOCK DROP");
+    assert_eq!(GameId::BadgerFall.screenshot_caption(1), "STACKING");
+    assert_eq!(GameId::BadgerFall.screenshot_caption(2), "LINE CLEAR");
 
     session.launch_selected();
     let (surface, meta) = session

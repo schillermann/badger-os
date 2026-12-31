@@ -436,6 +436,7 @@ fn render_state_json(shell: &DesktopShell<FakeWebSearch>) -> String {
             TaskKind::Calculator => "Calculator",
             TaskKind::BadgerMaze => "Badger Maze",
             TaskKind::BomberBadger => "Bomber Badger",
+            TaskKind::BadgerKart => "Badger Kart",
             TaskKind::Note => "Note",
             TaskKind::Library => "Library",
             TaskKind::Settings => "Settings",

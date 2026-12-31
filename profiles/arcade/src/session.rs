@@ -1,10 +1,12 @@
 //! Badger Arcade TV desktop session state machine (`Launcher` ↔ `Playing`), edge-triggered
-//! gamepad & keyboard navigation, and active game hosting (`badger-maze`, `bomber-badger`).
+//! gamepad & keyboard navigation, and active game hosting (`badger-maze`, `bomber-badger`, `badger-fall`).
 
 use badger_abi::{AudioSource, AudioVolume, LanguageTag};
 use badger_compositor::{
     AppInput, ArcadeGame, GamepadState, MediaSurfaceSource, TickEffect, MAX_GAMEPADS,
 };
+use badger_fall::BadgerFallSession;
+use badger_kart::BadgerKartSession;
 use badger_maze::{BadgerMazeSession, HighScoreTable};
 use bomber_badger::BomberBadgerSession;
 
@@ -145,6 +147,8 @@ enum ActiveGame {
     None,
     BadgerMaze(BadgerMazeSession),
     BomberBadger(BomberBadgerSession),
+    BadgerFall(BadgerFallSession),
+    BadgerKart(BadgerKartSession),
 }
 
 impl ActiveGame {
@@ -153,6 +157,8 @@ impl ActiveGame {
             Self::None => None,
             Self::BadgerMaze(session) => Some(session),
             Self::BomberBadger(session) => Some(session),
+            Self::BadgerFall(session) => Some(session),
+            Self::BadgerKart(session) => Some(session),
         }
     }
 
@@ -166,6 +172,8 @@ impl ActiveGame {
                     .metadata()
                     .with_dimensions(session.surface_width(), session.surface_height()),
             )),
+            Self::BadgerFall(session) => Some((session, GameId::BadgerFall.metadata())),
+            Self::BadgerKart(session) => Some((session, GameId::BadgerKart.metadata())),
         }
     }
 }
@@ -842,6 +850,15 @@ impl ConsoleSession {
                     self.connected_gamepads,
                     self.screen_size.0,
                     self.screen_size.1,
+                ))
+            }
+            GameId::BadgerFall => {
+                ActiveGame::BadgerFall(BadgerFallSession::with_language(LanguageTag::EN))
+            }
+            GameId::BadgerKart => {
+                ActiveGame::BadgerKart(BadgerKartSession::with_language_and_gamepads(
+                    LanguageTag::EN,
+                    self.connected_gamepads,
                 ))
             }
         };

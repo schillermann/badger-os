@@ -7,8 +7,8 @@
 //! - Horizontal game preview tiles with procedural zero-heap cover art ([`BuiltinCoverArt`])
 //! - Live gameplay screenshot preview strip (3 real stepped snapshots of the selected game via
 //!   [`GamePreviewReel`])
-//! - Fullscreen aspect-ratio-preserving game mode for `badger-maze` and `bomber-badger` with
-//!   uniform `Start + Select` / `Esc` return to the tile launcher.
+//! - Fullscreen aspect-ratio-preserving game mode for `badger-maze`, `bomber-badger`, and
+//!   `badger-fall` with uniform `Start + Select` / `Esc` return to the tile launcher.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -24,8 +24,8 @@ pub use badger_maze::{
     HighScoreEntry, HighScoreTable, PlayerName, HIGH_SCORE_SLOTS, HIGH_SCORE_WIRE_BYTES,
 };
 pub use catalog::{
-    BuiltinCoverArt, GameId, GameMetadata, GamePreviewReel, BADGER_MAZE_COVER_ID,
-    BOMBER_BADGER_COVER_ID, COVER_HEIGHT, COVER_WIDTH, SCREENSHOT_COUNT,
+    BuiltinCoverArt, GameId, GameMetadata, GamePreviewReel, BADGER_FALL_COVER_ID,
+    BADGER_MAZE_COVER_ID, BOMBER_BADGER_COVER_ID, COVER_HEIGHT, COVER_WIDTH, SCREENSHOT_COUNT,
 };
 pub use help::{
     ControllerHelpArt, ControllerHelpContext, CONTROLLER_HELP_HEIGHT, CONTROLLER_HELP_SURFACE_ID,
@@ -42,6 +42,6 @@ pub use session::{
     SLIDESHOW_FRAME_COUNT, SLIDESHOW_INTERVAL_MS, START_GAMEPAD_BUTTON,
 };
 pub use storage::{
-    ConsoleGameStore, ConsoleSettings, BADGER_MAZE_DATA_ROOT, BOMBER_BADGER_DATA_ROOT,
-    CONSOLE_SETTINGS_ROOT,
+    ConsoleGameStore, ConsoleSettings, BADGER_FALL_DATA_ROOT, BADGER_MAZE_DATA_ROOT,
+    BOMBER_BADGER_DATA_ROOT, CONSOLE_SETTINGS_ROOT,
 };

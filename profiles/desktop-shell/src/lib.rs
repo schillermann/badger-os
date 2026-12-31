@@ -602,6 +602,20 @@ impl<B: WebSearch> IntentRoute for WorkspaceTaskRoute<'_, B> {
                         *self.notice = InlineText::from_str_truncating("Opened Bomber Badger");
                         id
                     }
+                    IntentKind::BadgerKartOpen => {
+                        let id = self
+                            .workspace
+                            .open_task(
+                                TaskKind::BadgerKart,
+                                "Badger Kart",
+                                "4-Player Mode-7 Badger Kart",
+                                TaskStatus::Idle,
+                                true,
+                            )
+                            .map_err(|_| DispatchFault::WorkspaceFull)?;
+                        *self.notice = InlineText::from_str_truncating("Opened Badger Kart");
+                        id
+                    }
                     IntentKind::WebSearch => {
                         let search_term = if query_str.is_empty() {
                             "Badger OS"
@@ -1706,6 +1720,12 @@ impl<B: WebSearch> DesktopShell<B> {
                 let _ = write_to_inline(
                     &mut lines[start_row + 4],
                     format_args!(" Bomber Badger 4P (Controllers / Arrows, B1-B4 / Space Bomb)"),
+                );
+            }
+            TaskKind::BadgerKart => {
+                let _ = write_to_inline(
+                    &mut lines[start_row + 4],
+                    format_args!(" Badger Kart Mode-7 4P (Arrows / Pad, Space Drift, E Item)"),
                 );
             }
             TaskKind::BackgroundJob => {

@@ -2,7 +2,17 @@
 //! live gameplay screenshot snapshots for the Badger Arcade TV desktop.
 
 use badger_abi::LanguageTag;
-use badger_compositor::{AppInput, Color, GlyphMap, MediaSurfaceSource, UppercaseAsciiGlyphs};
+use badger_compositor::{
+    AppInput, ArcadeGame, Color, GlyphMap, MediaSurfaceSource, UppercaseAsciiGlyphs,
+};
+use badger_fall::{
+    BadgerFallSession, PieceKind, Rotation, BADGER_FALL_SURFACE_ID,
+    SURFACE_HEIGHT as BADGER_FALL_H, SURFACE_WIDTH as BADGER_FALL_W,
+};
+use badger_kart::{
+    BadgerKartSession, TrackId, BADGER_KART_SURFACE_ID, STEP_INTERVAL_MS as BADGER_KART_STEP_MS,
+    SURFACE_HEIGHT as BADGER_KART_H, SURFACE_WIDTH as BADGER_KART_W,
+};
 use badger_maze::{
     BadgerMazeSession, BADGER_MAZE_SURFACE_ID, SURFACE_HEIGHT as BADGER_MAZE_H,
     SURFACE_WIDTH as BADGER_MAZE_W,
@@ -23,6 +33,10 @@ pub const SCREENSHOT_COUNT: usize = 3;
 pub const BADGER_MAZE_COVER_ID: u32 = 0x424D_4356;
 /// Stable cover art surface ID for Bomber Badger (`"BCVR"`).
 pub const BOMBER_BADGER_COVER_ID: u32 = 0x4243_5652;
+/// Stable cover art surface ID for Badger Fall (`"BFCV"`).
+pub const BADGER_FALL_COVER_ID: u32 = 0x4246_4356;
+/// Stable cover art surface ID for Badger Kart (`"BKCV"`).
+pub const BADGER_KART_COVER_ID: u32 = 0x424B_4356;
 
 /// Unique identifier for a game installed in the console launcher.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -31,11 +45,20 @@ pub enum GameId {
     BadgerMaze,
     /// Classic 2D 16-bit 4-player arena battle (`bomber-badger`).
     BomberBadger,
+    /// Falling-block arcade puzzle (`badger-fall`).
+    BadgerFall,
+    /// SNES Mode-7 4-player splitscreen kart racer (`badger-kart`).
+    BadgerKart,
 }
 
 impl GameId {
     /// Ordered list of all built-in games in the console launcher.
-    pub const ALL: [Self; 2] = [Self::BadgerMaze, Self::BomberBadger];
+    pub const ALL: [Self; 4] = [
+        Self::BadgerMaze,
+        Self::BomberBadger,
+        Self::BadgerFall,
+        Self::BadgerKart,
+    ];
 
     /// Immutable English display metadata for this game.
     #[must_use]
@@ -63,6 +86,28 @@ impl GameId {
                 BOMBER_BADGER_W,
                 BOMBER_BADGER_H,
             ),
+            Self::BadgerFall => GameMetadata::new(
+                self,
+                "BADGER FALL",
+                "PUZZLE  ·  1 PLAYER",
+                "STACK FALLING BLOCKS AND CLEAR COMPLETE ROWS",
+                Color::rgb(0x28, 0xD8, 0xFF),
+                BADGER_FALL_COVER_ID,
+                BADGER_FALL_SURFACE_ID,
+                BADGER_FALL_W,
+                BADGER_FALL_H,
+            ),
+            Self::BadgerKart => GameMetadata::new(
+                self,
+                "BADGER KART",
+                "RACING  ·  1-4 PLAYERS",
+                "MODE-7 DRIFT RACING AND 4P SPLITSCREEN GRAND PRIX",
+                Color::rgb(0xF0, 0x38, 0x38),
+                BADGER_KART_COVER_ID,
+                BADGER_KART_SURFACE_ID,
+                BADGER_KART_W,
+                BADGER_KART_H,
+            ),
         }
     }
 
@@ -76,6 +121,12 @@ impl GameId {
             (Self::BomberBadger, 0) => "ARENA START",
             (Self::BomberBadger, 1) => "DROP BOMBS",
             (Self::BomberBadger, _) => "EXPLOSIONS",
+            (Self::BadgerFall, 0) => "BLOCK DROP",
+            (Self::BadgerFall, 1) => "STACKING",
+            (Self::BadgerFall, _) => "LINE CLEAR",
+            (Self::BadgerKart, 0) => "MODE-7 CIRCUIT",
+            (Self::BadgerKart, 1) => "DUNE DRIFT",
+            (Self::BadgerKart, _) => "4P SPLITSCREEN",
         }
     }
 }
@@ -207,6 +258,8 @@ impl MediaSurfaceSource for BuiltinCoverArt {
         match surface_id {
             BADGER_MAZE_COVER_ID => sample_badger_maze_cover(x, y),
             BOMBER_BADGER_COVER_ID => sample_bomber_badger_cover(x, y),
+            BADGER_FALL_COVER_ID => sample_badger_fall_cover(x, y),
+            BADGER_KART_COVER_ID => sample_badger_kart_cover(x, y),
             _ => Color::rgb(0, 0, 0),
         }
     }
@@ -220,6 +273,10 @@ pub enum GamePreviewReel {
     BadgerMaze([BadgerMazeSession; SCREENSHOT_COUNT]),
     /// Three live-stepped Bomber Badger gameplay snapshots.
     BomberBadger([BomberBadgerSession; SCREENSHOT_COUNT]),
+    /// Three live-stepped Badger Fall gameplay snapshots.
+    BadgerFall([BadgerFallSession; SCREENSHOT_COUNT]),
+    /// Three live-stepped Badger Kart gameplay snapshots.
+    BadgerKart([BadgerKartSession; SCREENSHOT_COUNT]),
 }
 
 impl GamePreviewReel {
@@ -229,6 +286,8 @@ impl GamePreviewReel {
         match game {
             GameId::BadgerMaze => Self::BadgerMaze(build_badger_maze_screenshots()),
             GameId::BomberBadger => Self::BomberBadger(build_bomber_badger_screenshots()),
+            GameId::BadgerFall => Self::BadgerFall(build_badger_fall_screenshots()),
+            GameId::BadgerKart => Self::BadgerKart(build_badger_kart_screenshots()),
         }
     }
 
@@ -238,6 +297,8 @@ impl GamePreviewReel {
         match self {
             Self::BadgerMaze(_) => GameId::BadgerMaze,
             Self::BomberBadger(_) => GameId::BomberBadger,
+            Self::BadgerFall(_) => GameId::BadgerFall,
+            Self::BadgerKart(_) => GameId::BadgerKart,
         }
     }
 
@@ -251,6 +312,8 @@ impl GamePreviewReel {
                 BADGER_MAZE_H as u32,
             ),
             Self::BomberBadger(_) => (BOMBER_BADGER_SURFACE_ID, BOMBER_BADGER_W, BOMBER_BADGER_H),
+            Self::BadgerFall(_) => (BADGER_FALL_SURFACE_ID, BADGER_FALL_W, BADGER_FALL_H),
+            Self::BadgerKart(_) => (BADGER_KART_SURFACE_ID, BADGER_KART_W, BADGER_KART_H),
         }
     }
 
@@ -265,6 +328,8 @@ impl GamePreviewReel {
         match self {
             Self::BadgerMaze(shots) => &shots[clamped],
             Self::BomberBadger(shots) => &shots[clamped],
+            Self::BadgerFall(shots) => &shots[clamped],
+            Self::BadgerKart(shots) => &shots[clamped],
         }
     }
 }
@@ -340,6 +405,54 @@ fn build_bomber_badger_screenshots() -> [BomberBadgerSession; SCREENSHOT_COUNT] 
     let _ = shot2.handle_input(AppInput::ArrowDown);
     for _ in 0..56 {
         shot2.step_once();
+    }
+
+    [shot0, shot1, shot2]
+}
+
+fn build_badger_fall_screenshots() -> [BadgerFallSession; SCREENSHOT_COUNT] {
+    // Shot 1: Opening drop with first piece descending mid-well and ghost shadow below.
+    let mut shot0 = BadgerFallSession::with_language(LanguageTag::EN);
+    let _ = shot0.handle_input(AppInput::ArrowLeft);
+    for _ in 0..4 {
+        let _ = shot0.handle_input(AppInput::ArrowDown);
+    }
+
+    // Shot 2: Active stacking with several colorful pieces locked at the bottom and Hold used.
+    let mut shot1 = BadgerFallSession::with_language(LanguageTag::EN);
+    for input in [
+        AppInput::ArrowLeft,
+        AppInput::ArrowLeft,
+        AppInput::Char(' '),
+        AppInput::ArrowRight,
+        AppInput::ArrowRight,
+        AppInput::Char(' '),
+        AppInput::ArrowUp,
+        AppInput::Char(' '),
+        AppInput::Char('c'),
+    ] {
+        let _ = shot1.handle_input(input);
+    }
+    for _ in 0..5 {
+        let _ = shot1.handle_input(AppInput::ArrowDown);
+    }
+
+    // Shot 3: Deeper mid-game stack with active piece rotated & descending into a tight slot.
+    let mut shot2 = shot1;
+    for input in [
+        AppInput::ArrowLeft,
+        AppInput::Char(' '),
+        AppInput::ArrowRight,
+        AppInput::ArrowUp,
+        AppInput::Char(' '),
+        AppInput::ArrowLeft,
+        AppInput::ArrowLeft,
+        AppInput::Char(' '),
+    ] {
+        let _ = shot2.handle_input(input);
+    }
+    for _ in 0..3 {
+        let _ = shot2.handle_input(AppInput::ArrowDown);
     }
 
     [shot0, shot1, shot2]
@@ -647,6 +760,78 @@ fn sample_cover_bomber_badger(dx: i32, dy: i32) -> Option<Color> {
     None
 }
 
+// ---------------------------------------------------------------------------
+// Procedural Cover Art: Badger Fall (240x150)
+// ---------------------------------------------------------------------------
+
+fn sample_badger_fall_cover(x: u32, y: u32) -> Color {
+    // Deep arcade indigo-teal vertical gradient backdrop.
+    let bg = Color::rgb(
+        (8 + y / 18) as u8,
+        (14 + y / 10) as u8,
+        (34 + y / 5).min(96) as u8,
+    );
+
+    // Subtle geometric background grid inside a centered neon playfield silhouette.
+    let well_x0 = 42u32;
+    let well_x1 = 198u32;
+    let well_y0 = 12u32;
+    let well_y1 = 138u32;
+
+    // Outer title typography centered in the upper third.
+    if let Some(c) = sample_cover_title(
+        "BADGER FALL",
+        x,
+        y,
+        22,
+        3,
+        Color::rgb(0x28, 0xE2, 0xFF),
+        Color::rgb(0x0A, 0x26, 0x48),
+    ) {
+        return c;
+    }
+
+    // Neon cyan well rails on left & right.
+    if (x == well_x0 || x == well_x0 + 1 || x == well_x1 || x == well_x1 - 1)
+        && y >= well_y0
+        && y <= well_y1
+    {
+        return Color::rgb(0x28, 0xD8, 0xFF);
+    }
+
+    // Vibrant falling & stacked 14x14 beveled polyominoes using badger-fall's canonical palettes.
+    const CELL: u32 = 14;
+    const SEAM: Color = Color::rgb(0x0A, 0x10, 0x20);
+    const COVER_PIECES: [(PieceKind, Rotation, u32, u32); 6] = [
+        (PieceKind::Bar, Rotation::R0, 52, 106),
+        (PieceKind::Square, Rotation::R0, 94, 106),
+        (PieceKind::HookL, Rotation::R0, 136, 106),
+        (PieceKind::Tee, Rotation::R0, 94, 58),
+        (PieceKind::StepS, Rotation::R0, 66, 92),
+        (PieceKind::StepZ, Rotation::R0, 136, 80),
+    ];
+
+    for (kind, rot, ox, oy) in COVER_PIECES {
+        for cell in kind.cells(rot) {
+            let bx = ox + (cell.col() as u32) * CELL;
+            let by = oy + (cell.row() as u32) * CELL;
+            if x >= bx && x < bx + CELL && y >= by && y < by + CELL {
+                return kind.palette().bevel_pixel(x - bx, y - by, CELL, SEAM);
+            }
+        }
+    }
+
+    // Subtle well gridlines inside the rail bounds.
+    if x > well_x0 + 1 && x < well_x1 - 1 && y >= well_y0 && y <= well_y1 {
+        if (x - well_x0).is_multiple_of(CELL) || (y - well_y0).is_multiple_of(CELL) {
+            return Color::rgb(0x16, 0x24, 0x42);
+        }
+        return Color::rgb(0x0E, 0x16, 0x2C);
+    }
+
+    bg
+}
+
 /// Renders centered uppercase pixel text with a 1-step drop shadow for procedural box art.
 fn sample_cover_title(
     text: &str,
@@ -709,4 +894,108 @@ fn sample_text_hit(
         return false;
     };
     glyph.is_lit(local_x / scale, row)
+}
+
+fn build_badger_kart_screenshots() -> [BadgerKartSession; SCREENSHOT_COUNT] {
+    use badger_compositor::ArcadeGame;
+
+    // Shot 0: Badger Circuit Mode-7 start sprint.
+    let mut shot0 = BadgerKartSession::with_language_and_gamepads(LanguageTag::EN, 0);
+    shot0.start_racing_now();
+    for step in 0..18u64 {
+        let _ = shot0.tick_effect(step * BADGER_KART_STEP_MS);
+    }
+
+    // Shot 1: Dune Drift sweeping corner.
+    let mut shot1 = BadgerKartSession::with_language_and_gamepads(LanguageTag::EN, 0);
+    shot1.select_track(TrackId::DuneDrift);
+    shot1.start_racing_now();
+    for step in 0..24u64 {
+        let _ = shot1.tick_effect(step * BADGER_KART_STEP_MS);
+    }
+
+    // Shot 2: 4-Player 2x2 Splitscreen on Starlight Raceway!
+    let mut shot2 = BadgerKartSession::with_language_and_gamepads(LanguageTag::EN, 0b1111);
+    shot2.select_track(TrackId::StarlightRaceway);
+    shot2.start_racing_now();
+    for step in 0..16u64 {
+        let _ = shot2.tick_effect(step * BADGER_KART_STEP_MS);
+    }
+
+    [shot0, shot1, shot2]
+}
+
+fn sample_badger_kart_cover(x: u32, y: u32) -> Color {
+    let glyphs = UppercaseAsciiGlyphs::new();
+
+    // Checkered racing flag top border (6px).
+    if y < 6 {
+        let chk = (((x / 6) ^ (y / 3)) & 1) == 0;
+        return if chk {
+            Color::rgb(248, 248, 250)
+        } else {
+            Color::rgb(20, 22, 30)
+        };
+    }
+
+    // Title text "BADGER KART" in crisp retro gold/red shadow.
+    if sample_text_hit(&glyphs, "BADGER KART", x, y, 22, 16, 3) {
+        return Color::rgb(255, 220, 48);
+    }
+    if sample_text_hit(&glyphs, "BADGER KART", x, y, 24, 18, 3) {
+        return Color::rgb(180, 32, 32);
+    }
+
+    // Horizon at y = 66: blue sky above, Mode-7 perspective road vanishing below!
+    let horizon = 66u32;
+    if y < horizon {
+        let t = ((y.saturating_sub(6)) * 255) / (horizon - 6);
+        let r = (36 + (t * 116) / 255) as u8;
+        let g = (112 + (t * 108) / 255) as u8;
+        let b = (228 + (t * 24) / 255) as u8;
+        return Color::rgb(r, g, b);
+    }
+
+    // Mode-7 vanishing road + red/white curbs + green grass.
+    let dy = (y - horizon) as i32 + 1;
+    let road_half = 14 + (dy * 115) / 84;
+    let curb_half = road_half + 6 + dy / 10;
+    let dx = (x as i32) - (COVER_WIDTH as i32 / 2);
+
+    // Foreground racing kart silhouette centered near bottom.
+    if (106..=138).contains(&y) && dx.abs() <= 26 {
+        let ky = (y - 106) as i32;
+        if ky >= 18 && dx.abs() >= 16 && dx.abs() <= 24 {
+            return Color::rgb(24, 26, 34); // chunky tires
+        }
+        if ky >= 14 && dx.abs() <= 18 {
+            return Color::rgb(232, 42, 42); // red kart body
+        }
+        if ky < 14 && dx.abs() <= 10 {
+            return if dx.abs() <= 3 {
+                Color::rgb(248, 250, 254) // white badger stripe
+            } else {
+                Color::rgb(32, 34, 42)
+            };
+        }
+    }
+
+    if dx.abs() <= road_half {
+        // Dashed center stripe.
+        if dx.abs() <= 2 + dy / 28 && ((dy / 9) & 1) == 0 {
+            Color::rgb(246, 246, 248)
+        } else {
+            Color::rgb(78, 82, 96)
+        }
+    } else if dx.abs() <= curb_half {
+        if ((dy / 8) & 1) == 0 {
+            Color::rgb(232, 44, 44)
+        } else {
+            Color::rgb(248, 248, 250)
+        }
+    } else if ((dy / 10) & 1) == 0 {
+        Color::rgb(46, 152, 54)
+    } else {
+        Color::rgb(38, 134, 46)
+    }
 }

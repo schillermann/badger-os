@@ -873,6 +873,12 @@ pub const EN_SEEDS: &[SeedEntry] = &[
     SeedEntry::new(IntentKind::BomberBadgerOpen, "bomb", 74),
     SeedEntry::new(IntentKind::BomberBadgerOpen, "arena", 72),
     SeedEntry::new(IntentKind::BomberBadgerOpen, "multiplayer", 70),
+    // BadgerKartOpen
+    SeedEntry::new(IntentKind::BadgerKartOpen, "badger kart", 88),
+    SeedEntry::new(IntentKind::BadgerKartOpen, "kart", 80),
+    SeedEntry::new(IntentKind::BadgerKartOpen, "racing", 76),
+    SeedEntry::new(IntentKind::BadgerKartOpen, "mario kart", 74),
+    SeedEntry::new(IntentKind::BadgerKartOpen, "drift", 70),
 ];
 
 /// Language-pure English stopwords (`"the"` filtered, `"die"` preserved).
@@ -964,6 +970,12 @@ pub const DE_SEEDS: &[SeedEntry] = &[
     SeedEntry::new(IntentKind::BomberBadgerOpen, "bombe", 74),
     SeedEntry::new(IntentKind::BomberBadgerOpen, "arena", 72),
     SeedEntry::new(IntentKind::BomberBadgerOpen, "mehrspieler", 70),
+    // BadgerKartOpen
+    SeedEntry::new(IntentKind::BadgerKartOpen, "badger kart", 88),
+    SeedEntry::new(IntentKind::BadgerKartOpen, "kart", 80),
+    SeedEntry::new(IntentKind::BadgerKartOpen, "rennen", 76),
+    SeedEntry::new(IntentKind::BadgerKartOpen, "mario kart", 74),
+    SeedEntry::new(IntentKind::BadgerKartOpen, "drift", 70),
 ];
 
 /// Language-pure German stopwords (`"die"` filtered, `"the"` preserved).
@@ -1004,6 +1016,7 @@ impl LanguagePack for EnglishPack {
             IntentKind::OperatorConsole => "Open Operator Console (Users)",
             IntentKind::BadgerMazeOpen => "Play Badger Maze",
             IntentKind::BomberBadgerOpen => "Play Bomber Badger",
+            IntentKind::BadgerKartOpen => "Play Badger Kart",
             IntentKind::WebSearch => "Search the web",
         }
     }
@@ -1132,6 +1145,7 @@ impl LanguagePack for GermanPack {
             IntentKind::OperatorConsole => "Operator-Konsole (Benutzer)",
             IntentKind::BadgerMazeOpen => "Badger Maze spielen",
             IntentKind::BomberBadgerOpen => "Bomber Badger spielen",
+            IntentKind::BadgerKartOpen => "Badger Kart spielen",
             IntentKind::WebSearch => "Im Web suchen",
         }
     }

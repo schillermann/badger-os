@@ -1,0 +1,748 @@
+//! Cohesive kart value objects, SNES-style drift/hop/mini-turbo physics, items, hazards, and
+//! race standings (`#![no_std]`, zero-heap).
+
+use badger_compositor::{Color, HudFigureColors};
+
+use crate::math::{cos_q10_fine, sin_q10_fine, POS_SHIFT, TRIG_SHIFT};
+use crate::track::{TileKind, TrackMap, WAYPOINT_COUNT, WORLD_TEXELS};
+
+/// Maximum simultaneous racers (up to 4 human controllers, rest filled by CPU).
+pub const MAX_PLAYERS: usize = 4;
+/// Number of laps per race.
+pub const TOTAL_LAPS: u8 = 3;
+/// Maximum simultaneous track hazards (dropped bananas + flying badger shells).
+pub const MAX_HAZARDS: usize = 16;
+
+/// Classic SNES Mario Kart Grand Prix points awarded for 1st..4th place.
+pub const CUP_POINTS: [u8; MAX_PLAYERS] = [9, 6, 3, 1];
+
+/// Engine speed class selectable in Match Setup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RaceClass {
+    Cc50,
+    Cc100,
+    Cc150,
+}
+
+impl RaceClass {
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Cc50 => Self::Cc100,
+            Self::Cc100 => Self::Cc150,
+            Self::Cc150 => Self::Cc50,
+        }
+    }
+
+    #[must_use]
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Cc50 => Self::Cc150,
+            Self::Cc100 => Self::Cc50,
+            Self::Cc150 => Self::Cc100,
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Cc50 => "50CC",
+            Self::Cc100 => "100CC",
+            Self::Cc150 => "150CC",
+        }
+    }
+
+    #[must_use]
+    pub const fn max_speed_q8(self) -> i32 {
+        match self {
+            Self::Cc50 => 620,
+            Self::Cc100 => 760,
+            Self::Cc150 => 900,
+        }
+    }
+}
+
+/// Control assignment for a single racer slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControllerKind {
+    Gamepad(u8),
+    Keyboard,
+    Cpu,
+}
+
+impl ControllerKind {
+    #[must_use]
+    pub const fn is_human(self) -> bool {
+        !matches!(self, Self::Cpu)
+    }
+}
+
+/// Immutable per-tick driving command for one kart.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KartInput {
+    steer: i8,
+    throttle: bool,
+    brake: bool,
+    drift: bool,
+    use_item: bool,
+}
+
+impl KartInput {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(steer: i8, throttle: bool, brake: bool, drift: bool, use_item: bool) -> Self {
+        Self {
+            steer,
+            throttle,
+            brake,
+            drift,
+            use_item,
+        }
+    }
+
+    #[must_use]
+    pub const fn steer(self) -> i8 {
+        self.steer
+    }
+
+    #[must_use]
+    pub const fn throttle(self) -> bool {
+        self.throttle
+    }
+
+    #[must_use]
+    pub const fn brake(self) -> bool {
+        self.brake
+    }
+
+    #[must_use]
+    pub const fn drift(self) -> bool {
+        self.drift
+    }
+
+    #[must_use]
+    pub const fn use_item(self) -> bool {
+        self.use_item
+    }
+}
+
+/// Collectible power-up item held by a kart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemKind {
+    None,
+    TurboBerry,
+    Banana,
+    BadgerShell,
+}
+
+/// Active hazard type on the track.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HazardKind {
+    Banana,
+    BadgerShell,
+}
+
+/// Live hazard entity on the 2D track (`Q8` world coordinates).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hazard {
+    kind: HazardKind,
+    x_q8: i32,
+    y_q8: i32,
+    vx_q8: i32,
+    vy_q8: i32,
+    owner: u8,
+    grace_ticks: u8,
+    ttl_ticks: u16,
+}
+
+impl Hazard {
+    /// Drops a stationary banana behind `kart`.
+    #[must_use]
+    pub const fn dropped_banana(kart: &Kart) -> Self {
+        let ang = kart.angle_q8();
+        let back_x = (cos_q10_fine(ang) * 16) >> (TRIG_SHIFT - POS_SHIFT);
+        let back_y = (sin_q10_fine(ang) * 16) >> (TRIG_SHIFT - POS_SHIFT);
+        Self {
+            kind: HazardKind::Banana,
+            x_q8: kart.x_q8() - back_x,
+            y_q8: kart.y_q8() - back_y,
+            vx_q8: 0,
+            vy_q8: 0,
+            owner: kart.slot(),
+            grace_ticks: 18,
+            ttl_ticks: 600,
+        }
+    }
+
+    /// Launches a bouncing green badger shell straight ahead of `kart`.
+    #[must_use]
+    pub const fn fired_shell(kart: &Kart) -> Self {
+        let ang = kart.angle_q8();
+        let speed = 1_150;
+        let vx = (cos_q10_fine(ang) * speed) >> TRIG_SHIFT;
+        let vy = (sin_q10_fine(ang) * speed) >> TRIG_SHIFT;
+        Self {
+            kind: HazardKind::BadgerShell,
+            x_q8: kart.x_q8() + vx * 2,
+            y_q8: kart.y_q8() + vy * 2,
+            vx_q8: vx,
+            vy_q8: vy,
+            owner: kart.slot(),
+            grace_ticks: 10,
+            ttl_ticks: 180,
+        }
+    }
+
+    #[must_use]
+    pub const fn kind(&self) -> HazardKind {
+        self.kind
+    }
+
+    #[must_use]
+    pub const fn x_texel(&self) -> i32 {
+        self.x_q8 >> POS_SHIFT
+    }
+
+    #[must_use]
+    pub const fn y_texel(&self) -> i32 {
+        self.y_q8 >> POS_SHIFT
+    }
+
+    /// Advances this hazard by one tick; returns `false` when expired.
+    pub fn advance(&mut self, track: &TrackMap) -> bool {
+        if self.ttl_ticks == 0 {
+            return false;
+        }
+        self.ttl_ticks -= 1;
+        if self.grace_ticks > 0 {
+            self.grace_ticks -= 1;
+        }
+        if self.kind == HazardKind::BadgerShell {
+            let nx = self.x_q8 + self.vx_q8;
+            let ny = self.y_q8 + self.vy_q8;
+            if track.tile_at_texel(nx >> POS_SHIFT, self.y_q8 >> POS_SHIFT) == TileKind::Wall {
+                self.vx_q8 = -self.vx_q8;
+            } else {
+                self.x_q8 = nx;
+            }
+            if track.tile_at_texel(self.x_q8 >> POS_SHIFT, ny >> POS_SHIFT) == TileKind::Wall {
+                self.vy_q8 = -self.vy_q8;
+            } else {
+                self.y_q8 = ny;
+            }
+        }
+        true
+    }
+
+    /// Returns `true` when this hazard hits `kart`.
+    #[must_use]
+    pub fn hits(&self, kart: &Kart) -> bool {
+        if self.grace_ticks > 0 && self.owner == kart.slot() {
+            return false;
+        }
+        let dx = kart.x_texel() - self.x_texel();
+        let dy = kart.y_texel() - self.y_texel();
+        dx * dx + dy * dy <= 13 * 13
+    }
+}
+
+/// Physics events emitted during a kart step so the session can trigger SFX.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KartStepEvents {
+    pub hopped: bool,
+    pub mini_turbo: bool,
+    pub boost_pad: bool,
+    pub lap_completed: bool,
+    pub finished: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct KartPose {
+    x_q8: i32,
+    y_q8: i32,
+    angle_q8: u16,
+    speed_q8: i32,
+    steer_visual: i8,
+}
+
+impl KartPose {
+    const fn new(x_q8: i32, y_q8: i32, angle_q8: u16) -> Self {
+        Self {
+            x_q8,
+            y_q8,
+            angle_q8,
+            speed_q8: 0,
+            steer_visual: 0,
+        }
+    }
+
+    const fn x_texel(&self) -> i32 {
+        self.x_q8 >> POS_SHIFT
+    }
+
+    const fn y_texel(&self) -> i32 {
+        self.y_q8 >> POS_SHIFT
+    }
+
+    fn apply_bump(&mut self, dx_q8: i32, dy_q8: i32) {
+        self.x_q8 = (self.x_q8 + dx_q8).clamp(36 << POS_SHIFT, (WORLD_TEXELS - 36) << POS_SHIFT);
+        self.y_q8 = (self.y_q8 + dy_q8).clamp(36 << POS_SHIFT, (WORLD_TEXELS - 36) << POS_SHIFT);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct DriftState {
+    hop_z: u8,
+    hop_vz: i8,
+    drifting: i8,
+    charge: u8,
+    prev_btn: bool,
+}
+
+impl DriftState {
+    fn reset(&mut self) {
+        self.drifting = 0;
+        self.charge = 0;
+    }
+
+    /// Updates hop/drift state; returns `(hopped, mini_turbo_boost_ticks)`.
+    fn step(&mut self, drift_btn: bool, steer: i8, speed_q8: i32) -> (bool, u8) {
+        let pressed = drift_btn && !self.prev_btn;
+        self.prev_btn = drift_btn;
+        let mut hopped = false;
+        let mut mini_turbo = 0u8;
+
+        if pressed && self.hop_z == 0 {
+            self.hop_vz = 5;
+            hopped = true;
+            if steer != 0 && speed_q8 > 220 {
+                self.drifting = steer;
+                self.charge = 0;
+            }
+        }
+
+        if self.hop_z > 0 || self.hop_vz > 0 {
+            let next_z = i16::from(self.hop_z) + i16::from(self.hop_vz);
+            if next_z <= 0 {
+                self.hop_z = 0;
+                self.hop_vz = 0;
+            } else {
+                self.hop_z = next_z as u8;
+                self.hop_vz -= 1;
+            }
+        }
+
+        if self.drifting != 0 {
+            if !drift_btn || speed_q8 < 180 {
+                if self.charge >= 18 {
+                    mini_turbo = if self.charge >= 36 { 28 } else { 16 };
+                }
+                self.reset();
+            } else {
+                self.charge = self.charge.saturating_add(1);
+            }
+        } else if drift_btn && steer != 0 && speed_q8 > 260 && self.hop_z > 0 {
+            self.drifting = steer;
+        }
+
+        (hopped, mini_turbo)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct KartStatus {
+    boost_ticks: u8,
+    spin_ticks: u8,
+    held_item: ItemKind,
+}
+
+impl KartStatus {
+    const fn clean() -> Self {
+        Self {
+            boost_ticks: 0,
+            spin_ticks: 0,
+            held_item: ItemKind::None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LapProgress {
+    lap: u8,
+    next_waypoint: u8,
+    total_waypoints: u16,
+    finish_order: u8,
+    cup_points: u8,
+}
+
+impl LapProgress {
+    const fn starting(cup_points: u8) -> Self {
+        Self {
+            lap: 1,
+            next_waypoint: 1,
+            total_waypoints: 0,
+            finish_order: 0,
+            cup_points,
+        }
+    }
+
+    const fn finished(&self) -> bool {
+        self.finish_order > 0
+    }
+
+    fn advance(
+        &mut self,
+        x_tex: i32,
+        y_tex: i32,
+        track: &TrackMap,
+        next_finish: &mut u8,
+    ) -> (bool, bool) {
+        let wp_idx = usize::from(self.next_waypoint) % WAYPOINT_COUNT;
+        let wp = track.waypoints()[wp_idx];
+        let dx = x_tex - wp.x;
+        let dy = y_tex - wp.y;
+        if dx * dx + dy * dy > 96 * 96 {
+            return (false, false);
+        }
+        self.next_waypoint = ((wp_idx + 1) % WAYPOINT_COUNT) as u8;
+        self.total_waypoints = self.total_waypoints.saturating_add(1);
+        if wp_idx == 0 && self.total_waypoints >= WAYPOINT_COUNT as u16 {
+            if self.lap < TOTAL_LAPS {
+                self.lap += 1;
+                return (true, false);
+            } else if !self.finished() {
+                self.finish_order = *next_finish;
+                *next_finish = next_finish.saturating_add(1);
+                return (false, true);
+            }
+        }
+        (false, false)
+    }
+
+    fn score(&self, x_tex: i32, y_tex: i32, track: &TrackMap) -> i32 {
+        if self.finished() {
+            return 10_000_000 - i32::from(self.finish_order) * 100_000;
+        }
+        let wp = track.waypoints()[usize::from(self.next_waypoint) % WAYPOINT_COUNT];
+        let dx = x_tex - wp.x;
+        let dy = y_tex - wp.y;
+        let dist_sq = (dx * dx + dy * dy).min(90_000);
+        i32::from(self.total_waypoints) * 100_000 - dist_sq
+    }
+}
+
+/// One racer kart composed of small cohesive value objects (`#![no_std]`, zero-heap).
+#[derive(Clone, Copy, Debug)]
+pub struct Kart {
+    slot: u8,
+    controller: ControllerKind,
+    pose: KartPose,
+    drift: DriftState,
+    status: KartStatus,
+    progress: LapProgress,
+}
+
+impl Kart {
+    /// Places a kart on the starting grid for `slot`.
+    #[must_use]
+    pub fn on_grid(slot: u8, controller: ControllerKind, track: &TrackMap, cup_points: u8) -> Self {
+        let (x_q8, y_q8, angle_q8) = track.start_grid_pose(usize::from(slot));
+        Self {
+            slot,
+            controller,
+            pose: KartPose::new(x_q8, y_q8, angle_q8),
+            drift: DriftState::default(),
+            status: KartStatus::clean(),
+            progress: LapProgress::starting(cup_points),
+        }
+    }
+
+    #[must_use]
+    pub const fn slot(&self) -> u8 {
+        self.slot
+    }
+
+    #[must_use]
+    pub const fn controller(&self) -> ControllerKind {
+        self.controller
+    }
+
+    pub fn reassign_controller(&mut self, controller: ControllerKind) {
+        self.controller = controller;
+    }
+
+    #[must_use]
+    pub const fn x_q8(&self) -> i32 {
+        self.pose.x_q8
+    }
+
+    #[must_use]
+    pub const fn y_q8(&self) -> i32 {
+        self.pose.y_q8
+    }
+
+    #[must_use]
+    pub const fn x_texel(&self) -> i32 {
+        self.pose.x_texel()
+    }
+
+    #[must_use]
+    pub const fn y_texel(&self) -> i32 {
+        self.pose.y_texel()
+    }
+
+    #[must_use]
+    pub const fn angle_q8(&self) -> u16 {
+        self.pose.angle_q8
+    }
+
+    #[must_use]
+    pub const fn angle_u8(&self) -> u8 {
+        (self.pose.angle_q8 >> 8) as u8
+    }
+
+    #[must_use]
+    pub const fn speed_q8(&self) -> i32 {
+        self.pose.speed_q8
+    }
+
+    #[must_use]
+    pub const fn steer_visual(&self) -> i8 {
+        self.pose.steer_visual
+    }
+
+    #[must_use]
+    pub const fn hop_z(&self) -> u8 {
+        self.drift.hop_z
+    }
+
+    #[must_use]
+    pub const fn drifting(&self) -> i8 {
+        self.drift.drifting
+    }
+
+    #[must_use]
+    pub const fn drift_charge(&self) -> u8 {
+        self.drift.charge
+    }
+
+    #[must_use]
+    pub const fn boost_ticks(&self) -> u8 {
+        self.status.boost_ticks
+    }
+
+    #[must_use]
+    pub const fn spin_ticks(&self) -> u8 {
+        self.status.spin_ticks
+    }
+
+    #[must_use]
+    pub const fn held_item(&self) -> ItemKind {
+        self.status.held_item
+    }
+
+    pub fn collect_item(&mut self, item: ItemKind) {
+        self.status.held_item = item;
+    }
+
+    pub fn consume_item(&mut self) -> ItemKind {
+        let item = self.status.held_item;
+        self.status.held_item = ItemKind::None;
+        item
+    }
+
+    #[must_use]
+    pub const fn lap(&self) -> u8 {
+        self.progress.lap
+    }
+
+    #[must_use]
+    pub const fn next_waypoint(&self) -> u8 {
+        self.progress.next_waypoint
+    }
+
+    #[must_use]
+    pub const fn finished(&self) -> bool {
+        self.progress.finished()
+    }
+
+    #[must_use]
+    pub const fn cup_points(&self) -> u8 {
+        self.progress.cup_points
+    }
+
+    pub fn award_cup_points(&mut self, pts: u8) {
+        self.progress.cup_points = self.progress.cup_points.saturating_add(pts);
+    }
+
+    pub fn trigger_boost(&mut self, ticks: u8) {
+        self.status.boost_ticks = self.status.boost_ticks.max(ticks);
+    }
+
+    pub fn trigger_spinout(&mut self) {
+        if self.status.spin_ticks == 0 {
+            self.status.spin_ticks = 26;
+            self.drift.reset();
+            self.pose.speed_q8 = (self.pose.speed_q8 * 2) / 5;
+        }
+    }
+
+    /// Monotonic progress score used to rank racers 1st..4th live.
+    #[must_use]
+    pub fn race_progress(&self, track: &TrackMap) -> i32 {
+        self.progress
+            .score(self.pose.x_texel(), self.pose.y_texel(), track)
+    }
+
+    /// Nudges this kart away from another kart during bump collision.
+    pub fn apply_bump(&mut self, dx_q8: i32, dy_q8: i32) {
+        self.pose.apply_bump(dx_q8, dy_q8);
+    }
+
+    /// Advances kart physics by one 30 Hz tick.
+    pub fn step(
+        &mut self,
+        input: KartInput,
+        track: &TrackMap,
+        class: RaceClass,
+        next_finish_order: &mut u8,
+    ) -> KartStepEvents {
+        let mut ev = KartStepEvents::default();
+        self.pose.steer_visual = input.steer();
+
+        if self.status.spin_ticks > 0 {
+            self.status.spin_ticks -= 1;
+            self.pose.angle_q8 = self.pose.angle_q8.wrapping_add(14 << 8);
+            self.pose.speed_q8 = (self.pose.speed_q8 * 14) / 16;
+            self.drift.prev_btn = input.drift();
+            return ev;
+        }
+
+        let (hopped, mini_turbo) =
+            self.drift
+                .step(input.drift(), input.steer(), self.pose.speed_q8);
+        ev.hopped = hopped;
+        if mini_turbo > 0 {
+            self.trigger_boost(mini_turbo);
+            ev.mini_turbo = true;
+        }
+
+        let icy = track.id().is_icy();
+        let base_turn: i32 = if icy { 440 } else { 540 };
+        let turn_delta: i32 = if self.drift.drifting != 0 {
+            let dir = i32::from(self.drift.drifting);
+            let steer_mod = i32::from(input.steer());
+            if steer_mod == dir {
+                dir * (base_turn + 220)
+            } else if steer_mod == -dir {
+                dir * (base_turn / 3)
+            } else {
+                dir * (base_turn - 40)
+            }
+        } else if self.pose.speed_q8.abs() > 24 {
+            let rev = if self.pose.speed_q8 < 0 { -1 } else { 1 };
+            i32::from(input.steer()) * base_turn * rev
+        } else {
+            0
+        };
+        self.pose.angle_q8 = self.pose.angle_q8.wrapping_add(turn_delta as u16);
+
+        let tile = track.tile_at_texel(self.pose.x_texel(), self.pose.y_texel());
+        if tile == TileKind::BoostPad && self.status.boost_ticks < 20 {
+            self.status.boost_ticks = 22;
+            ev.boost_pad = true;
+        }
+
+        let mut max_speed = class.max_speed_q8();
+        if !tile.is_road() && self.status.boost_ticks == 0 {
+            max_speed = (max_speed * 56) / 100;
+        }
+        if self.status.boost_ticks > 0 {
+            self.status.boost_ticks -= 1;
+            max_speed = (class.max_speed_q8() * 138) / 100;
+            self.pose.speed_q8 = (self.pose.speed_q8 + 58).min(max_speed);
+        } else if input.throttle() {
+            let accel = if tile.is_road() { 26 } else { 14 };
+            if self.pose.speed_q8 < max_speed {
+                self.pose.speed_q8 = (self.pose.speed_q8 + accel).min(max_speed);
+            } else {
+                self.pose.speed_q8 = (self.pose.speed_q8 - 22).max(max_speed);
+            }
+        } else if input.brake() {
+            self.pose.speed_q8 = (self.pose.speed_q8 - 34).max(-220);
+        } else {
+            let drag = if icy { 6 } else { 12 };
+            if self.pose.speed_q8 > drag {
+                self.pose.speed_q8 -= drag;
+            } else if self.pose.speed_q8 < -drag {
+                self.pose.speed_q8 += drag;
+            } else {
+                self.pose.speed_q8 = 0;
+            }
+        }
+
+        let vx = (cos_q10_fine(self.pose.angle_q8) * self.pose.speed_q8) >> TRIG_SHIFT;
+        let vy = (sin_q10_fine(self.pose.angle_q8) * self.pose.speed_q8) >> TRIG_SHIFT;
+        let nx = self.pose.x_q8 + vx;
+        let ny = self.pose.y_q8 + vy;
+
+        if track.tile_at_texel(nx >> POS_SHIFT, ny >> POS_SHIFT) == TileKind::Wall {
+            self.pose.speed_q8 = -(self.pose.speed_q8 / 3);
+        } else {
+            self.pose.x_q8 = nx;
+            self.pose.y_q8 = ny;
+        }
+
+        let (lap_completed, finished) = self.progress.advance(
+            self.pose.x_texel(),
+            self.pose.y_texel(),
+            track,
+            next_finish_order,
+        );
+        ev.lap_completed = lap_completed;
+        ev.finished = finished;
+        ev
+    }
+}
+
+/// Primary `(body, trim)` kart colors for rendering kart sprites.
+#[must_use]
+pub const fn racer_kart_colors(slot: usize) -> (Color, Color) {
+    match slot % MAX_PLAYERS {
+        0 => (Color::rgb(232, 46, 46), Color::rgb(255, 198, 48)),
+        1 => (Color::rgb(42, 126, 248), Color::rgb(134, 226, 255)),
+        2 => (Color::rgb(38, 196, 82), Color::rgb(255, 224, 62)),
+        _ => (Color::rgb(184, 72, 244), Color::rgb(255, 212, 64)),
+    }
+}
+
+/// Racer color theme for minimap dots and [`badger_compositor::HudPlayerStandings`].
+#[must_use]
+pub const fn racer_outfit(slot: usize) -> HudFigureColors {
+    match slot % MAX_PLAYERS {
+        0 => HudFigureColors::new(
+            Color::rgb(232, 46, 46),
+            Color::rgb(255, 198, 48),
+            Color::rgb(244, 246, 250),
+            Color::rgb(255, 92, 72),
+        ),
+        1 => HudFigureColors::new(
+            Color::rgb(42, 126, 248),
+            Color::rgb(134, 226, 255),
+            Color::rgb(244, 246, 250),
+            Color::rgb(78, 178, 255),
+        ),
+        2 => HudFigureColors::new(
+            Color::rgb(38, 196, 82),
+            Color::rgb(255, 224, 62),
+            Color::rgb(244, 246, 250),
+            Color::rgb(82, 232, 118),
+        ),
+        _ => HudFigureColors::new(
+            Color::rgb(184, 72, 244),
+            Color::rgb(255, 212, 64),
+            Color::rgb(244, 246, 250),
+            Color::rgb(220, 118, 255),
+        ),
+    }
+}

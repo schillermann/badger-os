@@ -8,6 +8,8 @@ license = "MIT"
 [dependencies]
 badger-abi = { path = "../../libs/abi" }
 badger-compositor = { path = "../../libs/graphics" }
+badger-fall = { path = "../../apps/badger-fall" }
+badger-kart = { path = "../../apps/badger-kart" }
 badger-maze = { path = "../../apps/badger-maze" }
 badger-store = { path = "../../libs/store" }
 bomber-badger = { path = "../../apps/bomber-badger" }

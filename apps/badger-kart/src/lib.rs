@@ -1,0 +1,163 @@
+//! # `badger-kart`
+//!
+//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap SNES Mode-7 4-player splitscreen kart
+//! racer (**Badger Kart**) for Badger OS:
+//! - True 2D-to-3D Mode-7 perspective scanline floor renderer via
+//!   [`badger_compositor::MediaSurfaceSource::sample_row`] with parallax horizon, depth-sorted
+//!   billboard sprites, and live 1P minimap.
+//! - Automatic 1P fullscreen, 2P horizontal split, and 3–4P 2×2 splitscreen with up to 4 USB
+//!   controllers (`GamepadState`) and zero-heap waypoint CPU drivers.
+//! - SNES-style hop & drift with Mini-Turbo boost, 4 Grand Prix circuits (`Badger Circuit`,
+//!   `Dune Drift`, `Frost Lake`, `Starlight Raceway`), Item Boxes (`Turbo Berry`, `Banana`,
+//!   `Badger Shell`), and 48 kHz integer stereo engine + racing synth (`AudioSource`).
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+pub mod ai;
+pub mod engine;
+pub mod entity;
+pub mod math;
+pub mod mode7;
+pub mod sound;
+pub mod track;
+pub mod ui;
+
+pub use engine::{
+    BadgerKartSession, GamePhase, ACTION_CLASS_NEXT, ACTION_NEXT_RACE, ACTION_RESET_CUP,
+    ACTION_START_PAUSE, ACTION_TOGGLE_MUTE, ACTION_TRACK_NEXT, STEP_INTERVAL_MS,
+};
+pub use entity::{
+    racer_outfit, ControllerKind, Hazard, HazardKind, ItemKind, Kart, KartInput, RaceClass,
+    CUP_POINTS, MAX_HAZARDS, MAX_PLAYERS, TOTAL_LAPS,
+};
+pub use mode7::BADGER_KART_SURFACE_ID;
+pub use sound::{BadgerKartSynth, KartSfx, SoundToggle};
+pub use track::{
+    ItemBoxSpawn, SceneryProp, TileKind, TrackId, TrackMap, TrackTheme, Waypoint, MAX_ITEM_BOXES,
+    SURFACE_HEIGHT, SURFACE_WIDTH, TRACK_COLS, TRACK_ROWS, WAYPOINT_COUNT,
+};
+pub use ui::{BadgerKartStrings, BadgerKartUi};
+
+#[cfg(test)]
+mod tests {
+    use badger_abi::{AudioSource, LanguageTag};
+    use badger_compositor::{AppInput, ArcadeGame, Color, GamepadState, MediaSurfaceSource};
+
+    use super::*;
+
+    #[test]
+    fn assigns_up_to_four_gamepads_and_fills_remaining_slots_with_cpu() {
+        let s0 = BadgerKartSession::with_language_and_gamepads(LanguageTag::EN, 0b0000);
+        assert_eq!(s0.karts()[0].controller(), ControllerKind::Keyboard);
+        assert_eq!(s0.karts()[1].controller(), ControllerKind::Cpu);
+        assert_eq!(s0.human_player_count(), 1);
+
+        let s2 = BadgerKartSession::with_language_and_gamepads(LanguageTag::EN, 0b0011);
+        assert_eq!(s2.karts()[0].controller(), ControllerKind::Gamepad(0));
+        assert_eq!(s2.karts()[1].controller(), ControllerKind::Gamepad(1));
+        assert_eq!(s2.karts()[2].controller(), ControllerKind::Cpu);
+        assert_eq!(s2.human_player_count(), 2);
+
+        let s4 = BadgerKartSession::with_language_and_gamepads(LanguageTag::DE, 0b1111);
+        assert_eq!(s4.human_player_count(), 4);
+        for pad in 0..4 {
+            assert_eq!(
+                s4.karts()[pad].controller(),
+                ControllerKind::Gamepad(pad as u8)
+            );
+        }
+    }
+
+    #[test]
+    fn every_track_has_drivable_start_grid_item_boxes_and_scenery() {
+        for id in TrackId::ALL {
+            let map = TrackMap::generate(id);
+            assert!(!map.item_boxes().is_empty(), "{id:?} must have item boxes");
+            assert!(!map.props().is_empty(), "{id:?} must have trackside props");
+            for slot in 0..MAX_PLAYERS {
+                let (x_q8, y_q8, _) = map.start_grid_pose(slot);
+                let tile = map.tile_at_texel(x_q8 >> math::POS_SHIFT, y_q8 >> math::POS_SHIFT);
+                assert!(
+                    tile.is_road(),
+                    "{id:?} slot {slot} must start on drivable road, got {tile:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn kart_accelerates_drifts_and_triggers_mini_turbo() {
+        let mut session = BadgerKartSession::with_language_and_gamepads(LanguageTag::EN, 0b0001);
+        session.start_racing_now();
+
+        // Accelerate straight with Pad 0 B1.
+        let gas = GamepadState::new(0, 0, 1 << 0);
+        session.handle_input(AppInput::Gamepad(gas));
+        for i in 0..25u64 {
+            session.tick_effect(i * STEP_INTERVAL_MS);
+        }
+        assert!(
+            session.karts()[0].speed_q8() > 350,
+            "kart should accelerate"
+        );
+
+        // Hop + steer right + hold drift (B1 + B2 + Right) for 24 ticks to charge Mini-Turbo.
+        let drift_right = GamepadState::new(0, GamepadState::DIR_RIGHT, (1 << 0) | (1 << 1));
+        session.handle_input(AppInput::Gamepad(drift_right));
+        for i in 25..50u64 {
+            session.tick_effect(i * STEP_INTERVAL_MS);
+        }
+        assert!(
+            session.karts()[0].drift_charge() >= 18,
+            "drift should charge"
+        );
+
+        // Release drift -> triggers Mini-Turbo boost!
+        session.handle_input(AppInput::Gamepad(gas));
+        session.tick_effect(50 * STEP_INTERVAL_MS);
+        assert!(
+            session.karts()[0].boost_ticks() > 0,
+            "releasing charged drift must grant mini-turbo boost"
+        );
+    }
+
+    #[test]
+    fn mode7_sample_row_renders_sky_and_perspective_floor_in_1p_and_4p_splitscreen() {
+        for mask in [0b0000u8, 0b0011, 0b1111] {
+            let mut session = BadgerKartSession::with_language_and_gamepads(LanguageTag::EN, mask);
+            session.start_racing_now();
+            session.tick_effect(0);
+            session.tick_effect(STEP_INTERVAL_MS * 3);
+
+            let mut top_row = [Color::rgb(0, 0, 0); SURFACE_WIDTH as usize];
+            let mut floor_row = [Color::rgb(0, 0, 0); SURFACE_WIDTH as usize];
+            session.sample_row(BADGER_KART_SURFACE_ID, 0, 8, &mut top_row);
+            session.sample_row(BADGER_KART_SURFACE_ID, 0, 80, &mut floor_row);
+
+            assert_ne!(
+                top_row[10], floor_row[10],
+                "sky and Mode-7 floor must differ"
+            );
+            // In 4-player splitscreen, the center vertical divider column must be drawn.
+            if mask == 0b1111 {
+                assert_eq!(floor_row[159], Color::rgb(18, 22, 36));
+            }
+        }
+    }
+
+    #[test]
+    fn synth_emits_nonzero_pcm_during_active_race() {
+        let mut session = BadgerKartSession::new();
+        session.start_racing_now();
+        session.tick_effect(0);
+        session.tick_effect(STEP_INTERVAL_MS * 2);
+
+        let mut pcm = [[0i16; 2]; 256];
+        session.mix_stereo_i16(&mut pcm);
+        assert!(
+            pcm.iter().any(|&[l, r]| l != 0 || r != 0),
+            "engine + racing synth must emit audible PCM"
+        );
+    }
+}

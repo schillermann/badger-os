@@ -18,6 +18,10 @@ pub const CONSOLE_SETTINGS_ROOT: RootId = RootId::new(0x0003_0000);
 pub const BADGER_MAZE_DATA_ROOT: RootId = RootId::new(0x0003_0001);
 /// Reserved `badger-store` [`RootId`] for Bomber Badger persistent save data.
 pub const BOMBER_BADGER_DATA_ROOT: RootId = RootId::new(0x0003_0002);
+/// Reserved `badger-store` [`RootId`] for Badger Fall persistent save data.
+pub const BADGER_FALL_DATA_ROOT: RootId = RootId::new(0x0003_0003);
+/// Reserved `badger-store` [`RootId`] for Badger Kart persistent save data.
+pub const BADGER_KART_DATA_ROOT: RootId = RootId::new(0x0003_0004);
 
 /// 8-byte wire magic identifying a serialized [`ConsoleSettings`] record (`v1`).
 const SETTINGS_MAGIC: [u8; 8] = *b"BDGRCS01";
@@ -84,6 +88,8 @@ impl GameId {
         match self {
             Self::BadgerMaze => BADGER_MAZE_DATA_ROOT,
             Self::BomberBadger => BOMBER_BADGER_DATA_ROOT,
+            Self::BadgerFall => BADGER_FALL_DATA_ROOT,
+            Self::BadgerKart => BADGER_KART_DATA_ROOT,
         }
     }
 }

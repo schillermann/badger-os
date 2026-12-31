@@ -125,6 +125,7 @@ impl IntentTaskKind {
             IntentKind::OperatorConsole => TaskKind::OperatorConsole,
             IntentKind::BadgerMazeOpen => TaskKind::BadgerMaze,
             IntentKind::BomberBadgerOpen => TaskKind::BomberBadger,
+            IntentKind::BadgerKartOpen => TaskKind::BadgerKart,
             IntentKind::WebSearch => TaskKind::WebResults,
         }
     }

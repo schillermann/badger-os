@@ -1,6 +1,8 @@
 [workspace]
 members = [
     "libs/abi",
+    "apps/badger-fall",
+    "apps/badger-kart",
     "apps/badger-maze",
     "apps/bomber-badger",
     "apps/calc",
@@ -50,6 +52,8 @@ members = [
 ]
 default-members = [
     "libs/abi",
+    "apps/badger-fall",
+    "apps/badger-kart",
     "apps/badger-maze",
     "apps/bomber-badger",
     "apps/calc",
@@ -98,6 +102,12 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.badger-store]
+opt-level = 2
+
+[profile.dev.package.badger-fall]
+opt-level = 2
+
+[profile.dev.package.badger-kart]
 opt-level = 2
 
 [profile.dev.package.badger-maze]
