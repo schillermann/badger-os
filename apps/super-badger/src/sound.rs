@@ -32,6 +32,7 @@ impl SoundToggle {
 pub enum MusicTrack {
     Silent,
     Title,
+    WorldMap,
     Overworld,
     Underground,
     Athletic,
@@ -43,9 +44,9 @@ impl MusicTrack {
     #[must_use]
     pub const fn for_stage(stage: StageId) -> Self {
         match stage {
-            StageId::BadgerIsland => Self::Overworld,
-            StageId::DonutCavern => Self::Underground,
-            StageId::SkylineBridge => Self::Athletic,
+            StageId::BadgerIsland | StageId::SkywayHills | StageId::TwinPeakGate => Self::Overworld,
+            StageId::DonutCavern | StageId::CrystalDepths => Self::Underground,
+            StageId::SkylineBridge | StageId::StarlightRidge => Self::Athletic,
             StageId::BowserKeep => Self::Castle,
         }
     }
@@ -190,6 +191,10 @@ const STAR_BASS: [u8; 16] = [F3, R, C4, R, F3, R, C4, R, E3, R, B3, R, E3, R, B3
 // 16-step cheerful Title screen theme.
 const TITLE_LEAD: [u8; 16] = [G4, C5, E5, G5, E5, R, C5, R, A4, C5, F5, A5, G5, R, E5, R];
 const TITLE_BASS: [u8; 16] = [C3, R, G2, R, C3, R, G2, R, F2, R, C3, R, G2, R, C3, R];
+
+// 16-step breezy SMW-style Overworld Map island stroll theme.
+const WORLD_MAP_LEAD: [u8; 16] = [C5, R, E5, G5, A5, R, G5, R, F5, E5, D5, C5, D5, R, G4, R];
+const WORLD_MAP_BASS: [u8; 16] = [C3, R, R, G2, F2, R, C3, R, D3, R, G2, R, G2, R, C3, R];
 
 #[derive(Clone, Copy, Debug)]
 struct SfxChannel {
@@ -427,6 +432,7 @@ impl SuperBadgerSynth {
             MusicTrack::Athletic => 6_000,    // upbeat
             MusicTrack::Overworld => 6_800,   // bouncy SMW groove
             MusicTrack::Title => 7_200,       // cheerful
+            MusicTrack::WorldMap => 8_400,    // relaxed island map stroll
             MusicTrack::Castle => 6_400,      // driving tension
             MusicTrack::Underground => 7_200, // cavern groove
             MusicTrack::Silent => 8_000,
@@ -441,6 +447,7 @@ impl SuperBadgerSynth {
                 return;
             }
             MusicTrack::Title => (&TITLE_LEAD, &TITLE_BASS),
+            MusicTrack::WorldMap => (&WORLD_MAP_LEAD, &WORLD_MAP_BASS),
             MusicTrack::Overworld => (&OVERWORLD_LEAD, &OVERWORLD_BASS),
             MusicTrack::Underground => (&CAVERN_LEAD, &CAVERN_BASS),
             MusicTrack::Athletic => (&ATHLETIC_LEAD, &ATHLETIC_BASS),

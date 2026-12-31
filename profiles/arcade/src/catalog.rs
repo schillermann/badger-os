@@ -210,7 +210,7 @@ impl GameId {
                 self,
                 "SUPER BADGER",
                 "PLATFORM  ·  1 PLAYER",
-                "RUN JUMP AND STOMP ACROSS FOUR 16-BIT WORLDS",
+                "EXPLORE A BRANCHING 16-BIT WORLD MAP ACROSS 8 COURSES",
                 Color::rgb(0x38, 0xD8, 0x58),
                 SUPER_BADGER_COVER_ID,
                 SUPER_BADGER_SURFACE_ID,
@@ -259,9 +259,9 @@ impl GameId {
             (Self::BadgerSmash, 0) => "SERVE OFF",
             (Self::BadgerSmash, 1) => "HIGH RALLY",
             (Self::BadgerSmash, _) => "POWER SMASH",
-            (Self::SuperBadger, 0) => "BADGER ISLAND",
-            (Self::SuperBadger, 1) => "DONUT CAVERN",
-            (Self::SuperBadger, _) => "SKYLINE BRIDGE",
+            (Self::SuperBadger, 0) => "WORLD MAP",
+            (Self::SuperBadger, 1) => "BADGER ISLAND",
+            (Self::SuperBadger, _) => "DONUT CAVERN",
             (Self::BadgerAlpine, 0) => "BADGER RIDGE",
             (Self::BadgerAlpine, 1) => "GLACIER RUN",
             (Self::BadgerAlpine, _) => "YETI SUMMIT",
@@ -1627,35 +1627,31 @@ fn sample_badger_smash_cover(x: u32, y: u32) -> Color {
 // ---------------------------------------------------------------------------
 
 fn build_super_badger_screenshots() -> [SuperBadgerSession; SCREENSHOT_COUNT] {
-    // Shot 0: World 1-1 Badger Island sunny sprint & jump toward opening '?' blocks.
+    // Shot 0: SNES Badger Land Overworld Map with first branching fork unlocked!
     let mut shot0 = SuperBadgerSession::with_language(LanguageTag::EN);
-    shot0.start_stage_immediately(SuperBadgerStageId::BadgerIsland);
-    for _ in 0..18 {
-        let _ = shot0.handle_input(AppInput::ArrowRight);
-        shot0.step_once();
-    }
-    let _ = shot0.handle_input(AppInput::Char(' '));
-    for _ in 0..7 {
-        shot0.step_once();
-    }
+    shot0.open_world_map();
+    shot0
+        .world_map_mut()
+        .mark_stage_cleared(SuperBadgerStageId::BadgerIsland);
+    shot0.step_once();
 
-    // Shot 1: World 1-2 Donut Cavern underground crystal ledges.
+    // Shot 1: World 1-1 Badger Island sunny sprint & jump toward opening '?' blocks.
     let mut shot1 = SuperBadgerSession::with_language(LanguageTag::EN);
-    shot1.start_stage_immediately(SuperBadgerStageId::DonutCavern);
-    for _ in 0..22 {
+    shot1.start_stage_immediately(SuperBadgerStageId::BadgerIsland);
+    for _ in 0..18 {
         let _ = shot1.handle_input(AppInput::ArrowRight);
         shot1.step_once();
     }
-
-    // Shot 2: World 1-3 Skyline Bridge golden sunset athletic leap!
-    let mut shot2 = SuperBadgerSession::with_language(LanguageTag::EN);
-    shot2.start_stage_immediately(SuperBadgerStageId::SkylineBridge);
-    for _ in 0..24 {
-        let _ = shot2.handle_input(AppInput::ArrowRight);
-        shot2.step_once();
+    let _ = shot1.handle_input(AppInput::Char(' '));
+    for _ in 0..7 {
+        shot1.step_once();
     }
-    let _ = shot2.handle_input(AppInput::Char(' '));
-    for _ in 0..6 {
+
+    // Shot 2: World 1-2B Donut Cavern underground crystal ledges.
+    let mut shot2 = SuperBadgerSession::with_language(LanguageTag::EN);
+    shot2.start_stage_immediately(SuperBadgerStageId::DonutCavern);
+    for _ in 0..22 {
+        let _ = shot2.handle_input(AppInput::ArrowRight);
         shot2.step_once();
     }
 

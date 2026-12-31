@@ -12,6 +12,7 @@ use crate::level::{
     EnemySpawnKind, StageTheme, Tile, LEVEL_COLS, LEVEL_ROWS, SURFACE_HEIGHT, SURFACE_WIDTH,
     TILE_SIZE,
 };
+use crate::world_map::{MAP_EDGES, MAP_NODES, MAP_NODE_COUNT};
 
 /// Stable [`MediaSurfaceSource`] surface identifier for Super Badger (`"SBDG"`).
 pub const SUPER_BADGER_SURFACE_ID: u32 = 0x5342_4447;
@@ -50,7 +51,11 @@ impl MediaSurfaceSource for SuperBadgerSession {
 
 impl SuperBadgerSession {
     fn render_scanline(&self, x_start: u32, y: u32, out: &mut [Color]) {
-        // StageIntro / GameOver full-screen cards.
+        // Full-screen Overworld Map, StageIntro, and GameOver views.
+        if let GamePhase::WorldMap = self.phase() {
+            self.render_world_map_row(x_start, y, out);
+            return;
+        }
         if let GamePhase::StageIntro { .. } = self.phase() {
             self.render_stage_intro_row(x_start, y, out);
             return;
@@ -291,16 +296,7 @@ impl SuperBadgerSession {
         let plaque_x0 = 36u32;
         let plaque_x1 = 284u32;
 
-        let mut world_buf = [b' '; 24];
-        write_str(&mut world_buf, 0, "< ");
-        write_str(&mut world_buf, 2, self.selected_stage().world_code());
-        write_str(&mut world_buf, 5, " ");
-        let t = self.selected_stage().title();
-        write_str(&mut world_buf, 6, t);
-        let end = (6 + t.len()).min(22);
-        write_str(&mut world_buf, end, " >");
-        let world_label = core::str::from_utf8(&world_buf).unwrap_or("< 1-1 BADGER ISLAND >");
-        let trimmed = world_label.trim_end();
+        let trimmed = "BADGER LAND - 8 COURSES";
         let label_x = (SURFACE_WIDTH.saturating_sub((trimmed.len() as u32) * 6)) / 2;
         let blink_on = ((self.tick_count() / 16) & 1) == 0;
 
@@ -409,6 +405,366 @@ impl SuperBadgerSession {
             }
         }
     }
+
+    /// Renders one scanline of the 16-bit SNES Super Mario World-style Badger Land Overworld Map!
+    fn render_world_map_row(&self, x_start: u32, y: u32, out: &mut [Color]) {
+        let tick = self.tick_count();
+        let wm = self.world_map();
+        let yi = y as i32;
+
+        // Top SMW Overworld Header (y = 0..18).
+        if y < 18 {
+            out.fill(Color::rgb(0x10, 0x18, 0x34));
+            let mut lives_buf = [b' '; 6];
+            write_str(&mut lives_buf, 0, "X");
+            write_u32_padded(&mut lives_buf, 1, u32::from(self.lives()), 2);
+            let lives_str = core::str::from_utf8(&lives_buf).unwrap_or("X03");
+
+            let mut clear_buf = [b' '; 12];
+            write_str(&mut clear_buf, 0, "CLEARED ");
+            write_u32_padded(&mut clear_buf, 8, wm.cleared_count(), 1);
+            write_str(&mut clear_buf, 9, "/");
+            write_u32_padded(&mut clear_buf, 10, MAP_NODE_COUNT as u32, 1);
+            let clear_str = core::str::from_utf8(&clear_buf).unwrap_or("CLEARED 0/8");
+
+            let mut score_buf = [b'0'; 6];
+            write_u32_padded(&mut score_buf, 0, self.score().min(999_999), 6);
+            let score_str = core::str::from_utf8(&score_buf).unwrap_or("000000");
+
+            for (i, slot) in out.iter_mut().enumerate() {
+                let x = x_start + (i as u32);
+                if y == 17 {
+                    *slot = GOLD_MID;
+                    continue;
+                }
+                if let Some(c) = draw_shadow_text(x, y, 8, 5, "BADGER LAND", GOLD_HI) {
+                    *slot = c;
+                } else if let Some(c) =
+                    draw_shadow_text(x, y, 96, 5, lives_str, Color::rgb(0xFF, 0x64, 0x58))
+                {
+                    *slot = c;
+                } else if let Some(c) =
+                    draw_shadow_text(x, y, 146, 5, clear_str, Color::rgb(0x78, 0xF0, 0x98))
+                {
+                    *slot = c;
+                } else if let Some(c) = draw_shadow_text(x, y, 276, 5, score_str, WHITE) {
+                    *slot = c;
+                }
+            }
+            return;
+        }
+
+        // Bottom Selected Stage Banner (y = 160..180).
+        if y >= 160 {
+            out.fill(Color::rgb(0x10, 0x18, 0x34));
+            let stage = wm.current_stage();
+            let mut label_buf = [b' '; 24];
+            let code = stage.world_code();
+            write_str(&mut label_buf, 0, code);
+            write_str(&mut label_buf, code.len(), " ");
+            write_str(&mut label_buf, code.len() + 1, stage.title());
+            let label = core::str::from_utf8(&label_buf)
+                .unwrap_or("1-1 BADGER ISLAND")
+                .trim_end();
+            for (i, slot) in out.iter_mut().enumerate() {
+                let x = x_start + (i as u32);
+                if y == 160 {
+                    *slot = GOLD_MID;
+                    continue;
+                }
+                if let Some(c) = draw_shadow_text(x, y, 10, 167, label, GOLD_HI) {
+                    *slot = c;
+                } else if let Some(c) = draw_shadow_text(
+                    x,
+                    y,
+                    188,
+                    167,
+                    "D-PAD:MOVE  B3:PLAY",
+                    Color::rgb(0xC8, 0xE8, 0xFF),
+                ) {
+                    *slot = c;
+                }
+            }
+            return;
+        }
+
+        // 1. Shimmering SNES turquoise ocean + multi-biome Badger Land island continent!
+        let (cur_x, cur_y) = wm.cursor_pos();
+        let bob = if wm.is_walking() {
+            (((tick / 3) & 1) as i32) * 2
+        } else {
+            ((tick / 12) & 1) as i32
+        };
+        let pulse = ((tick / 8) & 1) == 0;
+
+        for (i, slot) in out.iter_mut().enumerate() {
+            let xi = (x_start as i32) + (i as i32);
+            let mut c = sample_overworld_terrain(xi, yi, tick);
+
+            // 2. Dotted stepping-stone paths connecting nodes (showing branches & merges!).
+            for edge in MAP_EDGES {
+                let a = MAP_NODES[edge.from as usize];
+                let b = MAP_NODES[edge.to as usize];
+                let unlocked = wm.is_edge_unlocked(edge.from as usize, edge.to as usize);
+                if let Some(pc) = sample_map_edge_dot(
+                    xi, yi, a.x as i32, a.y as i32, b.x as i32, b.y as i32, unlocked,
+                ) {
+                    c = pc;
+                }
+            }
+
+            // 3. Stage nodes (pulsing red/gold unlocked, blue/gold cleared, or miniature Castle!).
+            for (idx, node) in MAP_NODES.iter().enumerate() {
+                let nx = node.x as i32;
+                let ny = node.y as i32;
+                if (xi - nx).abs() > 12 || (yi - ny).abs() > 12 {
+                    continue;
+                }
+                let unlocked = wm.is_unlocked(idx);
+                let cleared = wm.is_cleared(idx);
+                if node.stage.is_final_castle() {
+                    if let Some(cc) = sample_map_castle(xi - nx, yi - ny, unlocked, cleared, pulse)
+                    {
+                        c = cc;
+                    }
+                } else if let Some(nc) = sample_map_node(xi - nx, yi - ny, unlocked, cleared, pulse)
+                {
+                    c = nc;
+                }
+            }
+
+            // 4. Miniature Super Badger hero standing / walking on the Overworld Map!
+            let bx = xi - cur_x;
+            let by = yi - (cur_y - 10 - bob);
+            if let Some(hc) = sample_map_badger(bx, by) {
+                c = hc;
+            }
+
+            *slot = c;
+        }
+    }
+}
+
+fn sample_overworld_terrain(x: i32, y: i32, tick: u32) -> Color {
+    // Organic Badger Land island shape built from overlapping landmass ellipses.
+    let in_west = (x - 52) * (x - 52) * 2 + (y - 94) * (y - 94) * 3 <= 44 * 44 * 2;
+    let in_north = (x - 134) * (x - 134) + (y - 58) * (y - 58) * 3 <= 76 * 76;
+    let in_south = (x - 134) * (x - 134) + (y - 126) * (y - 126) * 3 <= 76 * 76;
+    let in_mid = (x - 210) * (x - 210) * 2 + (y - 92) * (y - 92) * 2 <= 54 * 54 * 2;
+    let in_ne = (x - 256) * (x - 256) * 2 + (y - 56) * (y - 56) * 3 <= 36 * 36 * 2;
+    let in_se = (x - 278) * (x - 278) * 2 + (y - 114) * (y - 114) * 3 <= 34 * 34 * 2;
+
+    let on_land = in_west || in_north || in_south || in_mid || in_ne || in_se;
+    if !on_land {
+        // Sandy coastline foam border (check 3px radius).
+        let near_west = (x - 52) * (x - 52) * 2 + (y - 94) * (y - 94) * 3 <= 48 * 48 * 2;
+        let near_north = (x - 134) * (x - 134) + (y - 58) * (y - 58) * 3 <= 80 * 80;
+        let near_south = (x - 134) * (x - 134) + (y - 126) * (y - 126) * 3 <= 80 * 80;
+        let near_mid = (x - 210) * (x - 210) * 2 + (y - 92) * (y - 92) * 2 <= 58 * 58 * 2;
+        let near_ne = (x - 256) * (x - 256) * 2 + (y - 56) * (y - 56) * 3 <= 40 * 40 * 2;
+        let near_se = (x - 278) * (x - 278) * 2 + (y - 114) * (y - 114) * 3 <= 38 * 38 * 2;
+        if near_west || near_north || near_south || near_mid || near_ne || near_se {
+            return Color::rgb(0xF8, 0xDC, 0x88); // Warm SNES beach sand!
+        }
+
+        // Animated turquoise ocean waves!
+        let wave_x = (x + (tick as i32) / 3).rem_euclid(24);
+        let wave_y = y.rem_euclid(14);
+        if wave_y == 4 && (4..=9).contains(&wave_x) {
+            return Color::rgb(0x88, 0xE8, 0xFF);
+        }
+        return Color::rgb(0x20, 0x88, 0xDC).lerp(
+            Color::rgb(0x18, 0x6C, 0xC4),
+            (y - 18).max(0) as u32,
+            142,
+        );
+    }
+
+    // Biome coloring across the island!
+    if in_se && x > 246 && y > 82 {
+        // Volcanic obsidian castle peninsula with subtle lava cracks!
+        let crack = ((x * 3 + y * 5) & 31) == 0;
+        return if crack {
+            Color::rgb(0xF8, 0x58, 0x18)
+        } else {
+            Color::rgb(0x3C, 0x2C, 0x38)
+        };
+    }
+    if in_ne && x > 234 && y < 78 {
+        // Twilight Starlight Ridge highland!
+        let star = ((x * 7 + y * 11) & 63) == 0;
+        return if star {
+            GOLD_HI
+        } else {
+            Color::rgb(0x34, 0x54, 0x9C)
+        };
+    }
+    if in_south && y > 106 && x > 74 && x < 194 {
+        // Crystal Cavern rocky indigo foothills!
+        let crystal = ((x * 5 + y * 3) & 31) == 2;
+        return if crystal {
+            Color::rgb(0x98, 0xC8, 0xFF)
+        } else {
+            Color::rgb(0x3C, 0x54, 0x8C)
+        };
+    }
+    if in_north && y < 72 && x > 76 && x < 192 {
+        // Bright highland meadows & cloud-tops!
+        let hill_dot = ((x / 10 + y / 10) & 3) == 0 && (x % 10) < 3 && (y % 10) < 3;
+        return if hill_dot {
+            Color::rgb(0x78, 0xEC, 0x74)
+        } else {
+            Color::rgb(0x44, 0xC4, 0x54)
+        };
+    }
+
+    // Lush emerald SMW meadow with tiny decorative trees/tufts!
+    let tuft = ((x * 3 + y * 7) & 31) == 0;
+    if tuft {
+        Color::rgb(0x20, 0x84, 0x38)
+    } else {
+        Color::rgb(0x34, 0xB4, 0x48)
+    }
+}
+
+fn sample_map_edge_dot(
+    x: i32,
+    y: i32,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    unlocked: bool,
+) -> Option<Color> {
+    // Quick bounding box rejection.
+    let min_x = x0.min(x1) - 3;
+    let max_x = x0.max(x1) + 3;
+    let min_y = y0.min(y1) - 3;
+    let max_y = y0.max(y1) + 3;
+    if x < min_x || x > max_x || y < min_y || y > max_y {
+        return None;
+    }
+    // 6 evenly spaced stepping-stone dots along the segment (skipping endpoints).
+    for step in 1..=5 {
+        let px = x0 + ((x1 - x0) * step) / 6;
+        let py = y0 + ((y1 - y0) * step) / 6;
+        let dx = x - px;
+        let dy = y - py;
+        let d2 = dx * dx + dy * dy;
+        if unlocked {
+            if d2 <= 2 {
+                return Some(GOLD_HI);
+            }
+            if d2 <= 5 {
+                return Some(BLACK);
+            }
+        } else if d2 <= 2 {
+            return Some(Color::rgb(0x64, 0x6C, 0x78));
+        }
+    }
+    None
+}
+
+fn sample_map_node(dx: i32, dy: i32, unlocked: bool, cleared: bool, pulse: bool) -> Option<Color> {
+    let d2 = dx * dx + dy * dy;
+    if d2 > 36 {
+        return None;
+    }
+    if d2 >= 25 {
+        return Some(BLACK);
+    }
+    if !unlocked {
+        return Some(Color::rgb(0x52, 0x5A, 0x68));
+    }
+    if cleared {
+        // Gleaming blue/gold cleared SMW course dot!
+        if d2 <= 4 {
+            Some(GOLD_HI)
+        } else {
+            Some(Color::rgb(0x38, 0xA8, 0xFF))
+        }
+    } else {
+        // Pulsing crimson-gold active course dot!
+        if d2 <= 4 {
+            Some(if pulse { GOLD_HI } else { WHITE })
+        } else {
+            Some(Color::rgb(0xE8, 0x2C, 0x28))
+        }
+    }
+}
+
+fn sample_map_castle(
+    dx: i32,
+    dy: i32,
+    unlocked: bool,
+    cleared: bool,
+    pulse: bool,
+) -> Option<Color> {
+    if dx.abs() > 9 || !(-10..=6).contains(&dy) {
+        return None;
+    }
+    // Flag on top when cleared!
+    if cleared && dy <= -6 && (0..=5).contains(&dx) {
+        return Some(if dx == 0 { WHITE } else { GOLD_HI });
+    }
+    // Crenellations along top of castle.
+    if (-7..=-5).contains(&dy) && dx.abs() <= 7 {
+        if ((dx + 8) & 3) < 2 {
+            return Some(if unlocked {
+                Color::rgb(0xB8, 0xC0, 0xCE)
+            } else {
+                Color::rgb(0x58, 0x5E, 0x6A)
+            });
+        }
+        return None;
+    }
+    // Castle body + arched glowing gate!
+    if (-4..=6).contains(&dy) && dx.abs() <= 7 {
+        if dx.abs() == 7 || dy == 6 {
+            return Some(BLACK);
+        }
+        if dx.abs() <= 2 && dy >= 1 {
+            return Some(if cleared {
+                Color::rgb(0x28, 0x2C, 0x38)
+            } else if pulse {
+                Color::rgb(0xFF, 0x78, 0x20)
+            } else {
+                Color::rgb(0xD8, 0x28, 0x18)
+            });
+        }
+        return Some(if unlocked {
+            Color::rgb(0x88, 0x90, 0xA0)
+        } else {
+            Color::rgb(0x48, 0x4E, 0x5A)
+        });
+    }
+    None
+}
+
+fn sample_map_badger(dx: i32, dy: i32) -> Option<Color> {
+    if dx.abs() > 5 || !(-6..=5).contains(&dy) {
+        return None;
+    }
+    // Red Mario-style cap!
+    if (-6..=-4).contains(&dy) && dx.abs() <= 4 {
+        return Some(Color::rgb(0xE8, 0x28, 0x28));
+    }
+    // White badger face with dark eye stripes!
+    if (-3..=0).contains(&dy) && dx.abs() <= 4 {
+        if (dx == -2 || dx == 2) && (-2..=-1).contains(&dy) {
+            return Some(Color::rgb(0x18, 0x1C, 0x28));
+        }
+        return Some(WHITE);
+    }
+    // Blue overalls torso!
+    if (1..=3).contains(&dy) && dx.abs() <= 3 {
+        return Some(Color::rgb(0x24, 0x58, 0xE0));
+    }
+    // Brown boots!
+    if (4..=5).contains(&dy) && (dx.abs() >= 1 && dx.abs() <= 3) {
+        return Some(Color::rgb(0x78, 0x38, 0x14));
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------

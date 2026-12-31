@@ -23,47 +23,67 @@ pub const MAX_PLATFORMS: usize = 6;
 /// Maximum animated block bumps tracked simultaneously.
 pub const MAX_BUMPS: usize = 4;
 
-/// Four Super Mario World-inspired courses across Badger Land.
+/// Eight Super Mario World-inspired courses across the branching Badger Land Overworld Map.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StageId {
     /// World 1-1: Sunlit Yoshi's Island-style grasslands, spotted hills, pipes, and Goal Gate.
     BadgerIsland,
-    /// World 1-2: Underground crystal cavern with blue brick ledges and Shellbacks.
+    /// World 1-2A (Upper Route): Breezy emerald highlands with elevated bridges and coin arcs.
+    SkywayHills,
+    /// World 1-2B (Lower Route): Underground crystal cavern with blue brick ledges and Shellbacks.
     DonutCavern,
-    /// World 1-3: Golden sunset athletic sky-bridges, moving lifts, and high coin arcs.
+    /// World 1-3A (Upper Route): Golden sunset athletic sky-bridges, moving lifts, and high leaps.
     SkylineBridge,
-    /// World 1-4: Lava fortress with stone arches, crushers, and King Spike on the axe bridge.
+    /// World 1-3B (Lower Route): Deep amethyst crystal chasm with moving lifts and Spinies.
+    CrystalDepths,
+    /// World 1-4 (Reconvergence): Sunset mountain pass where upper and lower routes merge!
+    TwinPeakGate,
+    /// World 1-5A (Bonus Ridge): Starry twilight athletic ridge packed with power-ups & coins.
+    StarlightRidge,
+    /// World 1-6 (Finale): Lava fortress with stone arches and King Spike on the axe bridge.
     BowserKeep,
 }
 
 impl StageId {
-    /// Ordered list of all 4 courses.
-    pub const ALL: [Self; 4] = [
+    /// Ordered list of all 8 courses matching [`crate::world_map::MAP_NODES`] indices.
+    pub const ALL: [Self; 8] = [
         Self::BadgerIsland,
+        Self::SkywayHills,
         Self::DonutCavern,
         Self::SkylineBridge,
+        Self::CrystalDepths,
+        Self::TwinPeakGate,
+        Self::StarlightRidge,
         Self::BowserKeep,
     ];
 
-    /// Zero-based index `0..4`.
+    /// Zero-based index `0..8`.
     #[must_use]
     pub const fn index(self) -> usize {
         match self {
             Self::BadgerIsland => 0,
-            Self::DonutCavern => 1,
-            Self::SkylineBridge => 2,
-            Self::BowserKeep => 3,
+            Self::SkywayHills => 1,
+            Self::DonutCavern => 2,
+            Self::SkylineBridge => 3,
+            Self::CrystalDepths => 4,
+            Self::TwinPeakGate => 5,
+            Self::StarlightRidge => 6,
+            Self::BowserKeep => 7,
         }
     }
 
-    /// World code displayed on HUD and intro card (e.g. `"1-1"`).
+    /// World code displayed on Overworld Map, HUD, and intro card (e.g. `"1-2A"`).
     #[must_use]
     pub const fn world_code(self) -> &'static str {
         match self {
             Self::BadgerIsland => "1-1",
-            Self::DonutCavern => "1-2",
-            Self::SkylineBridge => "1-3",
-            Self::BowserKeep => "1-4",
+            Self::SkywayHills => "1-2A",
+            Self::DonutCavern => "1-2B",
+            Self::SkylineBridge => "1-3A",
+            Self::CrystalDepths => "1-3B",
+            Self::TwinPeakGate => "1-4",
+            Self::StarlightRidge => "1-5A",
+            Self::BowserKeep => "1-6",
         }
     }
 
@@ -72,43 +92,20 @@ impl StageId {
     pub const fn title(self) -> &'static str {
         match self {
             Self::BadgerIsland => "BADGER ISLAND",
+            Self::SkywayHills => "SKYWAY HILLS",
             Self::DonutCavern => "DONUT CAVERN",
             Self::SkylineBridge => "SKYLINE BRIDGE",
+            Self::CrystalDepths => "CRYSTAL DEPTHS",
+            Self::TwinPeakGate => "TWIN PEAK GATE",
+            Self::StarlightRidge => "STARLIGHT RIDGE",
             Self::BowserKeep => "KING SPIKE KEEP",
         }
     }
 
-    /// Next course in the campaign, or `None` after clearing the final castle.
+    /// Returns `true` for the final boss fortress (`1-6 King Spike Keep`).
     #[must_use]
-    pub const fn next(self) -> Option<Self> {
-        match self {
-            Self::BadgerIsland => Some(Self::DonutCavern),
-            Self::DonutCavern => Some(Self::SkylineBridge),
-            Self::SkylineBridge => Some(Self::BowserKeep),
-            Self::BowserKeep => None,
-        }
-    }
-
-    /// Cycles to the next stage (wrapping around) for Title screen course select.
-    #[must_use]
-    pub const fn cycle_next(self) -> Self {
-        match self {
-            Self::BadgerIsland => Self::DonutCavern,
-            Self::DonutCavern => Self::SkylineBridge,
-            Self::SkylineBridge => Self::BowserKeep,
-            Self::BowserKeep => Self::BadgerIsland,
-        }
-    }
-
-    /// Cycles to the previous stage (wrapping around) for Title screen course select.
-    #[must_use]
-    pub const fn cycle_prev(self) -> Self {
-        match self {
-            Self::BadgerIsland => Self::BowserKeep,
-            Self::DonutCavern => Self::BadgerIsland,
-            Self::SkylineBridge => Self::DonutCavern,
-            Self::BowserKeep => Self::SkylineBridge,
-        }
+    pub const fn is_final_castle(self) -> bool {
+        matches!(self, Self::BowserKeep)
     }
 
     /// Immutable SNES color palette for this course.
@@ -129,6 +126,23 @@ impl StageId {
                 brick_main: Color::rgb(0xD8, 0x70, 0x30),
                 brick_hi: Color::rgb(0xF8, 0xB0, 0x68),
                 brick_dark: Color::rgb(0x78, 0x34, 0x14),
+                is_underground: false,
+                is_castle: false,
+            },
+            Self::SkywayHills => StageTheme {
+                sky_top: Color::rgb(0x28, 0xB0, 0xF8),
+                sky_bottom: Color::rgb(0xCC, 0xF4, 0xFF),
+                hill_far: Color::rgb(0x48, 0xC0, 0x78),
+                hill_far_spot: Color::rgb(0x88, 0xE8, 0x9C),
+                hill_near: Color::rgb(0x34, 0xA8, 0x54),
+                hill_near_spot: Color::rgb(0x70, 0xDC, 0x7C),
+                ground_top: Color::rgb(0x50, 0xD0, 0x58),
+                ground_top_hi: Color::rgb(0xA4, 0xF8, 0x88),
+                ground_fill: Color::rgb(0xD8, 0x9C, 0x58),
+                ground_shade: Color::rgb(0x98, 0x64, 0x30),
+                brick_main: Color::rgb(0xE0, 0x88, 0x3C),
+                brick_hi: Color::rgb(0xFF, 0xC8, 0x7C),
+                brick_dark: Color::rgb(0x84, 0x44, 0x18),
                 is_underground: false,
                 is_castle: false,
             },
@@ -163,6 +177,57 @@ impl StageId {
                 brick_main: Color::rgb(0xDC, 0x88, 0x38),
                 brick_hi: Color::rgb(0xFF, 0xCC, 0x74),
                 brick_dark: Color::rgb(0x7C, 0x40, 0x18),
+                is_underground: false,
+                is_castle: false,
+            },
+            Self::CrystalDepths => StageTheme {
+                sky_top: Color::rgb(0x16, 0x0C, 0x2C),
+                sky_bottom: Color::rgb(0x32, 0x18, 0x58),
+                hill_far: Color::rgb(0x3C, 0x20, 0x68),
+                hill_far_spot: Color::rgb(0x90, 0x54, 0xD8),
+                hill_near: Color::rgb(0x52, 0x2C, 0x84),
+                hill_near_spot: Color::rgb(0xC4, 0x78, 0xFF),
+                ground_top: Color::rgb(0x98, 0x54, 0xE0),
+                ground_top_hi: Color::rgb(0xDC, 0xA4, 0xFF),
+                ground_fill: Color::rgb(0x4A, 0x28, 0x74),
+                ground_shade: Color::rgb(0x28, 0x14, 0x46),
+                brick_main: Color::rgb(0x6E, 0x3C, 0xA4),
+                brick_hi: Color::rgb(0xB0, 0x78, 0xEC),
+                brick_dark: Color::rgb(0x34, 0x1A, 0x58),
+                is_underground: true,
+                is_castle: false,
+            },
+            Self::TwinPeakGate => StageTheme {
+                sky_top: Color::rgb(0x2E, 0x58, 0xB8),
+                sky_bottom: Color::rgb(0xF8, 0xC8, 0x78),
+                hill_far: Color::rgb(0x54, 0x70, 0x98),
+                hill_far_spot: Color::rgb(0x8C, 0xA8, 0xCC),
+                hill_near: Color::rgb(0x74, 0x5C, 0x4C),
+                hill_near_spot: Color::rgb(0xB8, 0x94, 0x70),
+                ground_top: Color::rgb(0x58, 0xA8, 0x48),
+                ground_top_hi: Color::rgb(0xA0, 0xE4, 0x74),
+                ground_fill: Color::rgb(0x94, 0x6C, 0x48),
+                ground_shade: Color::rgb(0x5C, 0x40, 0x28),
+                brick_main: Color::rgb(0xB4, 0x78, 0x44),
+                brick_hi: Color::rgb(0xE8, 0xB4, 0x78),
+                brick_dark: Color::rgb(0x64, 0x3C, 0x1C),
+                is_underground: false,
+                is_castle: false,
+            },
+            Self::StarlightRidge => StageTheme {
+                sky_top: Color::rgb(0x10, 0x1C, 0x4C),
+                sky_bottom: Color::rgb(0x2E, 0x44, 0x98),
+                hill_far: Color::rgb(0x24, 0x38, 0x78),
+                hill_far_spot: Color::rgb(0x58, 0x84, 0xD8),
+                hill_near: Color::rgb(0x2E, 0x4C, 0x88),
+                hill_near_spot: Color::rgb(0x78, 0xB4, 0xFF),
+                ground_top: Color::rgb(0x48, 0xB8, 0xC8),
+                ground_top_hi: Color::rgb(0x98, 0xF4, 0xFF),
+                ground_fill: Color::rgb(0x34, 0x50, 0x88),
+                ground_shade: Color::rgb(0x1E, 0x2E, 0x58),
+                brick_main: Color::rgb(0x54, 0x74, 0xB8),
+                brick_hi: Color::rgb(0x98, 0xC0, 0xF8),
+                brick_dark: Color::rgb(0x24, 0x38, 0x68),
                 is_underground: false,
                 is_castle: false,
             },
@@ -376,8 +441,12 @@ impl StageMap {
         };
         match stage {
             StageId::BadgerIsland => map.build_badger_island(),
+            StageId::SkywayHills => map.build_skyway_hills(),
             StageId::DonutCavern => map.build_donut_cavern(),
             StageId::SkylineBridge => map.build_skyline_bridge(),
+            StageId::CrystalDepths => map.build_crystal_depths(),
+            StageId::TwinPeakGate => map.build_twin_peak_gate(),
+            StageId::StarlightRidge => map.build_starlight_ridge(),
             StageId::BowserKeep => map.build_bowser_keep(),
         }
         map
@@ -885,5 +954,229 @@ impl StageMap {
         self.add_enemy(90, 9, EnemySpawnKind::GreenKoopa);
         self.add_enemy(98, 9, EnemySpawnKind::Spiny);
         self.add_enemy(118, 7, EnemySpawnKind::BossSpike);
+    }
+
+    // -----------------------------------------------------------------------
+    // World 1-2A: Skyway Hills (Upper Route - breezy highlands & coin terraces)
+    // -----------------------------------------------------------------------
+    fn build_skyway_hills(&mut self) {
+        self.fill_ground(0, 26, 10);
+        self.fill_ground(29, 54, 9);
+        self.fill_ground(58, 86, 10);
+        self.fill_ground(90, 112, 9);
+        self.fill_ground(115, LEVEL_COLS, 10);
+
+        self.set_tile(9, 7, Tile::QuestionPower);
+        self.set_tile(10, 7, Tile::Brick);
+        self.set_tile(11, 7, Tile::QuestionCoin);
+        self.place_coins(14, 5, 6);
+
+        // Elevated highland bridges & pipes.
+        self.place_pipe(20, 8, 9);
+        self.add_enemy(20, 8, EnemySpawnKind::Piranha);
+        for col in 34..43 {
+            self.set_tile(col, 6, Tile::Bridge);
+        }
+        self.place_coins(35, 7, 4);
+        self.set_tile(46, 5, Tile::QuestionStar);
+
+        // Moving horizontal lift over highland valley (54..58).
+        self.add_platform(PlatformSpawn::new(55 * 16, 8 * 16, 40, 20, 0, 96));
+
+        // Checkpoint!
+        self.checkpoint_col = 64;
+        self.set_tile(64, 9, Tile::Checkpoint);
+        self.set_tile(64, 8, Tile::Checkpoint);
+        self.set_tile(70, 7, Tile::QuestionPower);
+        self.place_pipe(76, 7, 9);
+        self.add_enemy(76, 7, EnemySpawnKind::Piranha);
+
+        // Second valley lift + 1-UP cloud ledge.
+        self.add_platform(PlatformSpawn::new(87 * 16, 8 * 16, 44, 0, 24, 92));
+        for col in 95..103 {
+            self.set_tile(col, 5, Tile::Bridge);
+        }
+        self.set_tile(99, 2, Tile::QuestionOneUp);
+        self.place_coins(96, 6, 4);
+
+        self.place_stairs_up(119, 4, 9);
+        self.place_goal_gate(130, 10);
+
+        self.add_enemy(16, 9, EnemySpawnKind::GreenKoopa);
+        self.add_enemy(33, 8, EnemySpawnKind::Goomba);
+        self.add_enemy(38, 5, EnemySpawnKind::RedKoopa);
+        self.add_enemy(48, 8, EnemySpawnKind::GreenKoopa);
+        self.add_enemy(68, 9, EnemySpawnKind::Goomba);
+        self.add_enemy(72, 9, EnemySpawnKind::RedKoopa);
+        self.add_enemy(96, 8, EnemySpawnKind::GreenKoopa);
+        self.add_enemy(106, 8, EnemySpawnKind::RedKoopa);
+        self.add_enemy(117, 9, EnemySpawnKind::Goomba);
+    }
+
+    // -----------------------------------------------------------------------
+    // World 1-3B: Crystal Depths (Lower Route - deep amethyst cavern & lifts)
+    // -----------------------------------------------------------------------
+    fn build_crystal_depths(&mut self) {
+        for col in 0..124 {
+            self.set_tile(col, 0, Tile::GroundFill);
+        }
+        self.fill_ground(0, 20, 10);
+        self.fill_ground(24, 46, 10);
+        self.fill_ground(50, 74, 10);
+        self.fill_ground(80, 104, 10);
+        self.fill_ground(110, LEVEL_COLS, 10);
+
+        self.set_tile(8, 7, Tile::QuestionPower);
+        self.set_tile(9, 7, Tile::QuestionCoin);
+        self.add_platform(PlatformSpawn::new(21 * 16, 8 * 16, 40, 22, 0, 90));
+
+        for col in 30..40 {
+            self.set_tile(col, 6, Tile::Bridge);
+        }
+        self.place_coins(31, 8, 5);
+        self.set_tile(35, 3, Tile::QuestionStar);
+
+        self.add_platform(PlatformSpawn::new(47 * 16, 8 * 16, 40, 0, 24, 88));
+
+        self.checkpoint_col = 54;
+        self.set_tile(54, 9, Tile::Checkpoint);
+        self.set_tile(54, 8, Tile::Checkpoint);
+        self.set_tile(60, 7, Tile::QuestionPower);
+        self.place_pipe(66, 7, 9);
+        self.add_enemy(66, 7, EnemySpawnKind::Piranha);
+
+        self.add_platform(PlatformSpawn::new(76 * 16, 8 * 16, 44, 24, 0, 94));
+        self.set_tile(88, 6, Tile::Brick);
+        self.set_tile(89, 6, Tile::QuestionOneUp);
+        self.set_tile(90, 6, Tile::Brick);
+        self.place_coins(94, 6, 7);
+
+        self.add_platform(PlatformSpawn::new(106 * 16, 8 * 16, 44, 24, 0, 90));
+        self.place_stairs_up(116, 5, 9);
+        self.place_goal_gate(129, 10);
+
+        self.add_enemy(14, 9, EnemySpawnKind::Spiny);
+        self.add_enemy(28, 9, EnemySpawnKind::RedKoopa);
+        self.add_enemy(35, 5, EnemySpawnKind::Goomba);
+        self.add_enemy(42, 9, EnemySpawnKind::Spiny);
+        self.add_enemy(60, 9, EnemySpawnKind::GreenKoopa);
+        self.add_enemy(70, 9, EnemySpawnKind::Spiny);
+        self.add_enemy(86, 9, EnemySpawnKind::RedKoopa);
+        self.add_enemy(98, 9, EnemySpawnKind::Spiny);
+        self.add_enemy(113, 9, EnemySpawnKind::GreenKoopa);
+    }
+
+    // -----------------------------------------------------------------------
+    // World 1-4: Twin Peak Gate (Reconvergence mountain pass!)
+    // -----------------------------------------------------------------------
+    fn build_twin_peak_gate(&mut self) {
+        self.fill_ground(0, 28, 10);
+        self.fill_ground(32, 58, 9);
+        self.fill_ground(62, 92, 10);
+        self.fill_ground(96, LEVEL_COLS, 10);
+
+        // Twin mountain step-peaks!
+        self.place_stairs_up(12, 4, 9);
+        self.place_stairs_down(17, 4, 9);
+        self.set_tile(15, 3, Tile::QuestionPower);
+        self.place_coins(13, 6, 4);
+
+        self.add_platform(PlatformSpawn::new(29 * 16, 8 * 16, 40, 20, 0, 96));
+
+        self.place_pipe(38, 7, 8);
+        self.add_enemy(38, 7, EnemySpawnKind::Piranha);
+        for col in 43..52 {
+            self.set_tile(col, 6, Tile::Bridge);
+        }
+        self.set_tile(47, 3, Tile::QuestionStar);
+        self.place_coins(44, 7, 5);
+
+        self.add_platform(PlatformSpawn::new(59 * 16, 8 * 16, 40, 0, 24, 90));
+
+        self.checkpoint_col = 65;
+        self.set_tile(65, 9, Tile::Checkpoint);
+        self.set_tile(65, 8, Tile::Checkpoint);
+        self.set_tile(70, 7, Tile::QuestionPower);
+
+        // Second twin peak staircase before the castle valley!
+        self.place_stairs_up(76, 5, 9);
+        self.place_stairs_down(82, 5, 9);
+        self.set_tile(80, 2, Tile::QuestionOneUp);
+
+        self.add_platform(PlatformSpawn::new(93 * 16, 8 * 16, 40, 20, 0, 88));
+        self.place_pipe(104, 7, 9);
+        self.add_enemy(104, 7, EnemySpawnKind::Piranha);
+        self.place_stairs_up(116, 5, 9);
+        self.place_goal_gate(129, 10);
+
+        self.add_enemy(23, 9, EnemySpawnKind::RedKoopa);
+        self.add_enemy(35, 8, EnemySpawnKind::Goomba);
+        self.add_enemy(46, 8, EnemySpawnKind::Spiny);
+        self.add_enemy(54, 8, EnemySpawnKind::GreenKoopa);
+        self.add_enemy(72, 9, EnemySpawnKind::RedKoopa);
+        self.add_enemy(88, 9, EnemySpawnKind::Spiny);
+        self.add_enemy(100, 9, EnemySpawnKind::GreenKoopa);
+        self.add_enemy(111, 9, EnemySpawnKind::RedKoopa);
+    }
+
+    // -----------------------------------------------------------------------
+    // World 1-5A: Starlight Ridge (Optional twilight bonus ridge before Boss!)
+    // -----------------------------------------------------------------------
+    fn build_starlight_ridge(&mut self) {
+        self.fill_ground(0, 16, 10);
+        self.fill_ground(60, 70, 10);
+        self.fill_ground(114, LEVEL_COLS, 10);
+
+        // Generous power-ups & coin ribbons along the twilight sky-bridges!
+        self.set_tile(7, 7, Tile::QuestionPower);
+        self.set_tile(8, 7, Tile::QuestionPower);
+        self.set_tile(9, 7, Tile::QuestionOneUp);
+
+        for col in 18..28 {
+            self.set_tile(col, 8, Tile::Bridge);
+        }
+        self.place_coins(19, 8, 6);
+
+        self.add_platform(PlatformSpawn::new(31 * 16, 7 * 16, 44, 30, 0, 96));
+
+        for col in 37..48 {
+            self.set_tile(col, 6, Tile::Bridge);
+        }
+        self.place_coins(38, 9, 4);
+        self.set_tile(42, 3, Tile::QuestionStar);
+
+        self.add_platform(PlatformSpawn::new(52 * 16, 7 * 16, 44, 0, 26, 92));
+        self.add_platform(PlatformSpawn::new(56 * 16, 8 * 16, 40, 0, -24, 92));
+
+        self.checkpoint_col = 64;
+        self.set_tile(64, 9, Tile::Checkpoint);
+        self.set_tile(64, 8, Tile::Checkpoint);
+        self.set_tile(67, 7, Tile::QuestionPower);
+
+        for col in 73..85 {
+            self.set_tile(col, 7, Tile::Bridge);
+        }
+        self.place_coins(74, 10, 5);
+
+        self.add_platform(PlatformSpawn::new(89 * 16, 7 * 16, 44, 32, 0, 92));
+
+        for col in 95..106 {
+            self.set_tile(col, 6, Tile::Bridge);
+        }
+        self.set_tile(100, 3, Tile::QuestionOneUp);
+        self.place_coins(96, 9, 4);
+
+        self.add_platform(PlatformSpawn::new(109 * 16, 8 * 16, 44, 24, 0, 88));
+        self.place_stairs_up(119, 4, 9);
+        self.place_goal_gate(130, 10);
+
+        self.add_enemy(22, 7, EnemySpawnKind::RedKoopa);
+        self.add_enemy(41, 5, EnemySpawnKind::RedKoopa);
+        self.add_enemy(45, 5, EnemySpawnKind::Spiny);
+        self.add_enemy(78, 6, EnemySpawnKind::RedKoopa);
+        self.add_enemy(82, 6, EnemySpawnKind::GreenKoopa);
+        self.add_enemy(99, 5, EnemySpawnKind::Spiny);
+        self.add_enemy(103, 5, EnemySpawnKind::RedKoopa);
+        self.add_enemy(117, 9, EnemySpawnKind::Goomba);
     }
 }

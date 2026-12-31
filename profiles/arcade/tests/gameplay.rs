@@ -320,7 +320,14 @@ fn super_badger_launches_animates_and_emits_live_snes_pcm() {
     assert_eq!(session.mode(), ConsoleMode::Playing(GameId::SuperBadger));
 
     let (title_hash, _) = render_checksum(&session, 640, 360);
-    // Start the campaign from the SNES Title Screen and advance past StageIntro into gameplay.
+    // Title -> Overworld Map (first Confirm), then enter 1-1 Badger Island (second Confirm).
+    assert!(session.handle_input(ConsoleInput::Confirm));
+    let (map_hash, _) = render_checksum(&session, 640, 360);
+    assert_ne!(
+        title_hash, map_hash,
+        "Super Badger must transition from SNES title screen to the interactive Overworld Map"
+    );
+
     assert!(session.handle_input(ConsoleInput::Confirm));
     for step in 1..=60u64 {
         let _ = session.tick(step * 25);
@@ -331,8 +338,8 @@ fn super_badger_launches_animates_and_emits_live_snes_pcm() {
     }
     let (play_hash, _) = render_checksum(&session, 640, 360);
     assert_ne!(
-        title_hash, play_hash,
-        "Super Badger must transition from SNES title screen to live gameplay"
+        map_hash, play_hash,
+        "Super Badger must transition from Overworld Map into live gameplay"
     );
 
     let mut pcm = [[0i16; 2]; 512];

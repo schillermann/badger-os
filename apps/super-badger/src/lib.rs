@@ -19,6 +19,7 @@ pub mod entity;
 pub mod level;
 pub mod render;
 pub mod sound;
+pub mod world_map;
 
 pub use engine::{
     GamePhase, SuperBadgerSession, INITIAL_LIVES, STAGE_TIME_SECONDS, STEP_INTERVAL_MS,
@@ -34,6 +35,9 @@ pub use level::{
 };
 pub use render::SUPER_BADGER_SURFACE_ID;
 pub use sound::{MusicTrack, SoundToggle, SuperBadgerSfx, SuperBadgerSynth};
+pub use world_map::{
+    MapDir, MapEdge, MapNode, WorldMapState, MAP_EDGES, MAP_NODES, MAP_NODE_COUNT, MAP_WALK_TICKS,
+};
 
 #[cfg(test)]
 mod tests {
@@ -72,27 +76,70 @@ mod tests {
     }
 
     #[test]
-    fn title_screen_selects_stage_and_starts_game_with_gamepad() {
+    fn title_opens_world_map_and_branches_unlock_and_reconverge() {
         let mut game = SuperBadgerSession::with_language(LanguageTag::EN);
         assert_eq!(game.phase(), GamePhase::Title);
-        assert_eq!(game.selected_stage(), StageId::BadgerIsland);
 
-        // Press Right on D-Pad -> Donut Cavern.
-        let right = GamepadState::new(0, GamepadState::DIR_RIGHT, 0);
-        assert!(game.handle_input(AppInput::Gamepad(right)));
+        // Press B3 -> opens interactive Overworld Map at 1-1 Badger Island.
+        let b3 = GamepadState::new(0, 0, 1 << 2);
+        assert!(game.handle_input(AppInput::Gamepad(b3)));
+        assert_eq!(game.phase(), GamePhase::WorldMap);
+        assert_eq!(game.selected_stage(), StageId::BadgerIsland);
+        let _ = game.handle_input(AppInput::Gamepad(PAD_IDLE));
+
+        // Before clearing 1-1, trying to walk to locked branches must be blocked.
+        let up = GamepadState::new(0, GamepadState::DIR_UP, 0);
+        let _ = game.handle_input(AppInput::Gamepad(up));
+        assert!(!game.world_map().is_walking());
+        assert_eq!(game.selected_stage(), StageId::BadgerIsland);
+        let _ = game.handle_input(AppInput::Gamepad(PAD_IDLE));
+
+        // Clearing 1-1 unlocks BOTH upper (1-2A Skyway Hills) and lower (1-2B Donut Cavern) branches!
+        game.world_map_mut()
+            .mark_stage_cleared(StageId::BadgerIsland);
+        assert!(game.world_map().is_unlocked(StageId::SkywayHills.index()));
+        assert!(game.world_map().is_unlocked(StageId::DonutCavern.index()));
+        assert!(!game.world_map().is_unlocked(StageId::TwinPeakGate.index()));
+
+        // Walk Down on the Overworld Map to take the lower cavern branch (1-2B Donut Cavern).
+        let down = GamepadState::new(0, GamepadState::DIR_DOWN, 0);
+        assert!(game.handle_input(AppInput::Gamepad(down)));
+        assert!(game.world_map().is_walking());
+        for _ in 0..MAP_WALK_TICKS {
+            game.step_once();
+        }
         assert_eq!(game.selected_stage(), StageId::DonutCavern);
         let _ = game.handle_input(AppInput::Gamepad(PAD_IDLE));
 
-        // Press B3 (bottom face button) -> StageIntro -> ticks into Playing.
-        let b3 = GamepadState::new(0, 0, 1 << 2);
+        // Enter 1-2B Donut Cavern with B3 -> StageIntro -> ticks into Playing!
         assert!(game.handle_input(AppInput::Gamepad(b3)));
         assert!(matches!(game.phase(), GamePhase::StageIntro { .. }));
-
         for i in 1..=60u64 {
             let _ = game.tick_effect(i * STEP_INTERVAL_MS);
         }
         assert_eq!(game.phase(), GamePhase::Playing);
         assert_eq!(game.stage(), StageId::DonutCavern);
+
+        // Clearing lower branch (1-2B -> 1-3B) unlocks the merge point (1-4 Twin Peak Gate)!
+        game.world_map_mut()
+            .mark_stage_cleared(StageId::DonutCavern);
+        assert!(game.world_map().is_unlocked(StageId::CrystalDepths.index()));
+        game.world_map_mut()
+            .mark_stage_cleared(StageId::CrystalDepths);
+        assert!(game.world_map().is_unlocked(StageId::TwinPeakGate.index()));
+
+        // Independently, clearing the upper branch (1-2A -> 1-3A) also reconverges at 1-4!
+        let mut upper = WorldMapState::new();
+        upper.mark_stage_cleared(StageId::BadgerIsland);
+        upper.mark_stage_cleared(StageId::SkywayHills);
+        assert!(upper.is_unlocked(StageId::SkylineBridge.index()));
+        upper.mark_stage_cleared(StageId::SkylineBridge);
+        assert!(upper.is_unlocked(StageId::TwinPeakGate.index()));
+
+        // Clearing 1-4 unlocks the second fork: 1-5A Starlight Ridge AND 1-6 King Spike Keep!
+        upper.mark_stage_cleared(StageId::TwinPeakGate);
+        assert!(upper.is_unlocked(StageId::StarlightRidge.index()));
+        assert!(upper.is_unlocked(StageId::BowserKeep.index()));
     }
 
     #[test]
@@ -133,13 +180,30 @@ mod tests {
 
     #[test]
     fn sample_row_matches_pixel_sample_bit_for_bit() {
+        // Verify Overworld Map scanline parity as well!
+        let mut map_game = SuperBadgerSession::with_language(LanguageTag::EN);
+        map_game.open_world_map();
+        map_game
+            .world_map_mut()
+            .mark_stage_cleared(StageId::BadgerIsland);
+        let mut row = [Color::rgb(0, 0, 0); SURFACE_WIDTH as usize];
+        for y in (0..SURFACE_HEIGHT).step_by(9) {
+            map_game.sample_row(SUPER_BADGER_SURFACE_ID, 0, y, &mut row);
+            for x in (0..SURFACE_WIDTH).step_by(7) {
+                assert_eq!(
+                    row[x as usize],
+                    map_game.sample(SUPER_BADGER_SURFACE_ID, x, y),
+                    "WorldMap sample_row mismatch at ({x}, {y})"
+                );
+            }
+        }
+
         for stage in StageId::ALL {
             let mut game = SuperBadgerSession::with_language(LanguageTag::EN);
             game.start_stage_immediately(stage);
             for _ in 0..10 {
                 game.step_once();
             }
-            let mut row = [Color::rgb(0, 0, 0); SURFACE_WIDTH as usize];
             for y in (0..SURFACE_HEIGHT).step_by(9) {
                 game.sample_row(SUPER_BADGER_SURFACE_ID, 0, y, &mut row);
                 for x in (0..SURFACE_WIDTH).step_by(7) {

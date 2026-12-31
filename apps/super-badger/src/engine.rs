@@ -14,6 +14,7 @@ use crate::level::{
     SURFACE_WIDTH, TILE_SIZE,
 };
 use crate::sound::{MusicTrack, SoundToggle, SuperBadgerSfx, SuperBadgerSynth};
+use crate::world_map::{MapDir, WorldMapState};
 
 /// Fixed simulation step interval (`25 ms` = 40 Hz, crisp and Pi Zero friendly).
 pub const STEP_INTERVAL_MS: u64 = 25;
@@ -43,8 +44,10 @@ const SMALL_HOP_Q8: i32 = -1_020;
 /// High-level screen / lifecycle phase of [`SuperBadgerSession`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GamePhase {
-    /// Animated SNES Title Screen with course selector (`1-1`..`1-4`).
+    /// Animated SNES Title Screen.
     Title,
+    /// Interactive Super Mario World Overworld Map with branching & reconverging routes!
+    WorldMap,
     /// Brief classic SMW course intro card (`WORLD 1-1 BADGER ISLAND`).
     StageIntro { timer: u8 },
     /// Live interactive side-scrolling gameplay.
@@ -55,9 +58,9 @@ pub enum GamePhase {
     StageClear { timer: u8, bonus: u32 },
     /// Classic Mario death hop before respawning or Game Over.
     Dying { timer: u8 },
-    /// Out of lives — press Start/B3 to play again.
+    /// Out of lives — press Start/B3 to return to the Overworld Map with fresh lives.
     GameOver { timer: u8 },
-    /// All 4 worlds conquered!
+    /// King Spike defeated! Press B3/Start to return to the Overworld Map.
     Victory { timer: u16 },
 }
 
@@ -86,7 +89,7 @@ struct ControlState {
 pub struct SuperBadgerSession {
     language: LanguageTag,
     phase: GamePhase,
-    selected_stage: StageId,
+    world_map: WorldMapState,
     map: StageMap,
     player: Player,
     enemies: [Enemy; MAX_ENEMIES],
@@ -121,7 +124,7 @@ impl SuperBadgerSession {
         let mut session = Self {
             language,
             phase: GamePhase::Title,
-            selected_stage: stage,
+            world_map: WorldMapState::new(),
             map,
             player,
             enemies: [Enemy::inactive(); MAX_ENEMIES],
@@ -167,7 +170,17 @@ impl SuperBadgerSession {
 
     #[must_use]
     pub const fn selected_stage(&self) -> StageId {
-        self.selected_stage
+        self.world_map.current_stage()
+    }
+
+    #[must_use]
+    pub const fn world_map(&self) -> &WorldMapState {
+        &self.world_map
+    }
+
+    /// Mutable access to the Overworld Map progression state (useful for previews and tests).
+    pub fn world_map_mut(&mut self) -> &mut WorldMapState {
+        &mut self.world_map
     }
 
     #[must_use]
@@ -255,10 +268,10 @@ impl SuperBadgerSession {
         self.synth.sound_toggle()
     }
 
-    /// Immediately starts playing `stage` (skipping the title screen and intro card; ideal for
-    /// deterministic screenshots and tests).
+    /// Immediately starts playing `stage` (skipping the title screen, map, and intro card; ideal
+    /// for deterministic screenshots and tests).
     pub fn start_stage_immediately(&mut self, stage: StageId) {
-        self.selected_stage = stage;
+        self.world_map.focus_stage(stage);
         self.score = 0;
         self.coins = 0;
         self.lives = INITIAL_LIVES;
@@ -268,20 +281,33 @@ impl SuperBadgerSession {
         self.synth.set_track(MusicTrack::for_stage(stage));
     }
 
-    /// Starts a new game from the currently selected stage via the classic SMW course intro card.
+    /// Opens the interactive Badger Land Overworld Map (from Title or after clearing a stage).
+    pub fn open_world_map(&mut self) {
+        self.phase = GamePhase::WorldMap;
+        self.synth.set_track(MusicTrack::WorldMap);
+    }
+
+    /// Enters the currently selected stage on the Overworld Map via the classic SMW intro card.
+    pub fn enter_selected_stage(&mut self) {
+        if self.world_map.is_walking() {
+            return;
+        }
+        let stage = self.world_map.current_stage();
+        self.checkpoint_reached = false;
+        self.load_stage(stage, self.player.power, self.player.reserve, false);
+        self.phase = GamePhase::StageIntro { timer: 44 };
+        self.synth.set_track(MusicTrack::Silent);
+    }
+
+    /// Starts a fresh campaign on the Overworld Map.
     pub fn start_campaign(&mut self) {
         self.score = 0;
         self.coins = 0;
         self.lives = INITIAL_LIVES;
         self.checkpoint_reached = false;
-        self.load_stage(
-            self.selected_stage,
-            PowerState::Small,
-            ReserveItem::None,
-            false,
-        );
-        self.phase = GamePhase::StageIntro { timer: 44 };
-        self.synth.set_track(MusicTrack::Silent);
+        self.world_map = WorldMapState::new();
+        self.player = Player::spawn(2, 10, PowerState::Small, ReserveItem::None);
+        self.open_world_map();
     }
 
     fn load_stage(
@@ -368,6 +394,9 @@ impl SuperBadgerSession {
                     max_pan * 2 - cycle
                 };
             }
+            GamePhase::WorldMap => {
+                self.world_map.tick();
+            }
             GamePhase::StageIntro { timer } => {
                 if timer <= 1 {
                     self.phase = GamePhase::Playing;
@@ -387,15 +416,14 @@ impl SuperBadgerSession {
                 self.player.facing = Facing::Right;
                 self.player.anim_ticks = self.player.anim_ticks.wrapping_add(1);
                 if timer <= 1 {
-                    if let Some(next_stage) = self.map.stage().next() {
-                        self.selected_stage = next_stage;
-                        self.checkpoint_reached = false;
-                        self.load_stage(next_stage, self.player.power, self.player.reserve, false);
-                        self.phase = GamePhase::StageIntro { timer: 44 };
-                        self.synth.set_track(MusicTrack::Silent);
-                    } else {
+                    let cleared = self.map.stage();
+                    self.world_map.mark_stage_cleared(cleared);
+                    self.checkpoint_reached = false;
+                    if cleared.is_final_castle() {
                         self.phase = GamePhase::Victory { timer: 0 };
                         self.synth.set_track(MusicTrack::Title);
+                    } else {
+                        self.open_world_map();
                     }
                 } else {
                     self.phase = GamePhase::StageClear {
@@ -1605,6 +1633,8 @@ impl SuperBadgerSession {
         let r1_edge = pad.button(6) && !prev.button(6);
         let left_edge = pad.left() && !prev.left();
         let right_edge = pad.right() && !prev.right();
+        let up_edge = pad.up() && !prev.up();
+        let down_edge = pad.down() && !prev.down();
 
         if r1_edge {
             self.synth.toggle_mute();
@@ -1613,22 +1643,31 @@ impl SuperBadgerSession {
 
         match self.phase {
             GamePhase::Title => {
-                if left_edge {
-                    self.selected_stage = self.selected_stage.cycle_prev();
-                    self.map = StageMap::generate(self.selected_stage);
-                    self.populate_stage_entities();
-                    self.synth.trigger_sfx(SuperBadgerSfx::Coin);
-                    return true;
-                }
-                if right_edge {
-                    self.selected_stage = self.selected_stage.cycle_next();
-                    self.map = StageMap::generate(self.selected_stage);
-                    self.populate_stage_entities();
-                    self.synth.trigger_sfx(SuperBadgerSfx::Coin);
-                    return true;
-                }
                 if b3_edge || start_edge {
                     self.start_campaign();
+                    return true;
+                }
+                false
+            }
+            GamePhase::WorldMap => {
+                if up_edge && self.world_map.try_move(MapDir::Up) {
+                    self.synth.trigger_sfx(SuperBadgerSfx::BlockBump);
+                    return true;
+                }
+                if down_edge && self.world_map.try_move(MapDir::Down) {
+                    self.synth.trigger_sfx(SuperBadgerSfx::BlockBump);
+                    return true;
+                }
+                if left_edge && self.world_map.try_move(MapDir::Left) {
+                    self.synth.trigger_sfx(SuperBadgerSfx::BlockBump);
+                    return true;
+                }
+                if right_edge && self.world_map.try_move(MapDir::Right) {
+                    self.synth.trigger_sfx(SuperBadgerSfx::BlockBump);
+                    return true;
+                }
+                if (b3_edge || start_edge) && !self.world_map.is_walking() {
+                    self.enter_selected_stage();
                     return true;
                 }
                 false
@@ -1645,10 +1684,17 @@ impl SuperBadgerSession {
                 }
                 false
             }
-            GamePhase::GameOver { .. } | GamePhase::Victory { .. } => {
+            GamePhase::GameOver { .. } => {
                 if b3_edge || start_edge {
-                    self.selected_stage = StageId::BadgerIsland;
-                    self.start_campaign();
+                    self.lives = INITIAL_LIVES;
+                    self.open_world_map();
+                    return true;
+                }
+                false
+            }
+            GamePhase::Victory { .. } => {
+                if b3_edge || start_edge {
+                    self.open_world_map();
                     return true;
                 }
                 false
@@ -1722,6 +1768,10 @@ impl ArcadeGame for SuperBadgerSession {
                     self.start_campaign();
                     true
                 }
+                GamePhase::WorldMap => {
+                    self.enter_selected_stage();
+                    true
+                }
                 GamePhase::Playing => {
                     self.phase = GamePhase::Paused;
                     self.synth.set_track(MusicTrack::Silent);
@@ -1733,9 +1783,13 @@ impl ArcadeGame for SuperBadgerSession {
                         .set_track(MusicTrack::for_stage(self.map.stage()));
                     true
                 }
-                GamePhase::GameOver { .. } | GamePhase::Victory { .. } => {
-                    self.selected_stage = StageId::BadgerIsland;
-                    self.start_campaign();
+                GamePhase::GameOver { .. } => {
+                    self.lives = INITIAL_LIVES;
+                    self.open_world_map();
+                    true
+                }
+                GamePhase::Victory { .. } => {
+                    self.open_world_map();
                     true
                 }
                 _ => false,
@@ -1755,11 +1809,10 @@ impl ArcadeGame for SuperBadgerSession {
                 _ => false,
             },
             AppInput::ArrowLeft | AppInput::Char('a' | 'A') => {
-                if self.phase == GamePhase::Title {
-                    self.selected_stage = self.selected_stage.cycle_prev();
-                    self.map = StageMap::generate(self.selected_stage);
-                    self.populate_stage_entities();
-                    self.synth.trigger_sfx(SuperBadgerSfx::Coin);
+                if self.phase == GamePhase::WorldMap {
+                    if self.world_map.try_move(MapDir::Left) {
+                        self.synth.trigger_sfx(SuperBadgerSfx::BlockBump);
+                    }
                 } else {
                     self.controls.left = true;
                     self.controls.right = false;
@@ -1768,11 +1821,10 @@ impl ArcadeGame for SuperBadgerSession {
                 true
             }
             AppInput::ArrowRight | AppInput::Char('d' | 'D') => {
-                if self.phase == GamePhase::Title {
-                    self.selected_stage = self.selected_stage.cycle_next();
-                    self.map = StageMap::generate(self.selected_stage);
-                    self.populate_stage_entities();
-                    self.synth.trigger_sfx(SuperBadgerSfx::Coin);
+                if self.phase == GamePhase::WorldMap {
+                    if self.world_map.try_move(MapDir::Right) {
+                        self.synth.trigger_sfx(SuperBadgerSfx::BlockBump);
+                    }
                 } else {
                     self.controls.right = true;
                     self.controls.left = false;
@@ -1781,23 +1833,44 @@ impl ArcadeGame for SuperBadgerSession {
                 true
             }
             AppInput::ArrowDown | AppInput::Char('s' | 'S') => {
-                self.controls.down = true;
-                self.controls.kb_down_hold = 6;
+                if self.phase == GamePhase::WorldMap {
+                    if self.world_map.try_move(MapDir::Down) {
+                        self.synth.trigger_sfx(SuperBadgerSfx::BlockBump);
+                    }
+                } else {
+                    self.controls.down = true;
+                    self.controls.kb_down_hold = 6;
+                }
                 true
             }
-            AppInput::ArrowUp | AppInput::Char(' ' | 'w' | 'W' | 'z' | 'Z') => {
-                if self.phase == GamePhase::Title {
-                    self.start_campaign();
-                } else if matches!(
-                    self.phase,
-                    GamePhase::GameOver { .. } | GamePhase::Victory { .. }
-                ) {
-                    self.selected_stage = StageId::BadgerIsland;
+            AppInput::ArrowUp | AppInput::Char('w' | 'W') => {
+                if self.phase == GamePhase::WorldMap {
+                    if self.world_map.try_move(MapDir::Up) {
+                        self.synth.trigger_sfx(SuperBadgerSfx::BlockBump);
+                    }
+                } else if self.phase == GamePhase::Title {
                     self.start_campaign();
                 } else {
                     self.controls.jump = true;
                     self.controls.jump_pressed = true;
                     self.controls.kb_jump_hold = 10;
+                }
+                true
+            }
+            AppInput::Char(' ' | 'z' | 'Z') => {
+                match self.phase {
+                    GamePhase::Title => self.start_campaign(),
+                    GamePhase::WorldMap => self.enter_selected_stage(),
+                    GamePhase::GameOver { .. } => {
+                        self.lives = INITIAL_LIVES;
+                        self.open_world_map();
+                    }
+                    GamePhase::Victory { .. } => self.open_world_map(),
+                    _ => {
+                        self.controls.jump = true;
+                        self.controls.jump_pressed = true;
+                        self.controls.kb_jump_hold = 10;
+                    }
                 }
                 true
             }
@@ -1822,8 +1895,21 @@ impl ArcadeGame for SuperBadgerSession {
 
     fn handle_confirm(&mut self) -> bool {
         match self.phase {
-            GamePhase::Title | GamePhase::GameOver { .. } | GamePhase::Victory { .. } => {
+            GamePhase::Title => {
                 self.start_campaign();
+                true
+            }
+            GamePhase::WorldMap => {
+                self.enter_selected_stage();
+                true
+            }
+            GamePhase::GameOver { .. } => {
+                self.lives = INITIAL_LIVES;
+                self.open_world_map();
+                true
+            }
+            GamePhase::Victory { .. } => {
+                self.open_world_map();
                 true
             }
             _ => self.handle_input(AppInput::Char(' ')),
