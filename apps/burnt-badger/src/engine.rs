@@ -868,11 +868,31 @@ impl BurntBadgerSession {
                 }
             }
             TileKind::PlateStack => {
+                let on_tile = self.tile_items[tidx];
                 if held == CarryItem::None {
-                    self.chefs[idx].held = CarryItem::Plate(0);
+                    if on_tile != CarryItem::None {
+                        self.chefs[idx].held = on_tile;
+                        self.tile_items[tidx] = CarryItem::None;
+                    } else {
+                        self.chefs[idx].held = CarryItem::Plate(0);
+                    }
+                    self.synth.play_sfx(KitchenSfx::Pickup);
+                } else if on_tile != CarryItem::None {
+                    if let Some(combined) = on_tile.try_combine(held) {
+                        self.tile_items[tidx] = combined;
+                        self.chefs[idx].held = CarryItem::None;
+                        self.synth.play_sfx(KitchenSfx::Pickup);
+                    }
+                } else if held == CarryItem::Plate(0) {
+                    self.chefs[idx].held = CarryItem::None;
+                    self.synth.play_sfx(KitchenSfx::Pickup);
+                } else if matches!(held, CarryItem::Plate(_)) {
+                    self.tile_items[tidx] = held;
+                    self.chefs[idx].held = CarryItem::None;
                     self.synth.play_sfx(KitchenSfx::Pickup);
                 } else if let Some(combined) = CarryItem::Plate(0).try_combine(held) {
-                    self.chefs[idx].held = combined;
+                    self.tile_items[tidx] = combined;
+                    self.chefs[idx].held = CarryItem::None;
                     self.synth.play_sfx(KitchenSfx::Pickup);
                 }
             }
