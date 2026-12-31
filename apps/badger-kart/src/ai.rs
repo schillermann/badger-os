@@ -130,7 +130,7 @@ impl<'a> WaypointDriver<'a> {
         self.karts
             .iter()
             .enumerate()
-            .any(|(idx, k)| idx != slot && k.held_item() != ItemKind::None)
+            .any(|(idx, k)| idx != slot && !k.is_ghost() && k.held_item() != ItemKind::None)
     }
 
     fn rival_ahead(&self, slot: usize, me: &Kart) -> bool {

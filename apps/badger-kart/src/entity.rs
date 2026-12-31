@@ -190,37 +190,28 @@ impl Hazard {
     /// Launches a bouncing green badger shell straight ahead of `kart`.
     #[must_use]
     pub const fn fired_shell(kart: &Kart) -> Self {
-        let ang = kart.angle_q8();
-        let speed = 1_150;
-        let vx = (cos_q10_fine(ang) * speed) >> TRIG_SHIFT;
-        let vy = (sin_q10_fine(ang) * speed) >> TRIG_SHIFT;
-        Self {
-            kind: HazardKind::BadgerShell,
-            x_q8: kart.x_q8() + vx * 2,
-            y_q8: kart.y_q8() + vy * 2,
-            vx_q8: vx,
-            vy_q8: vy,
-            owner: kart.slot(),
-            grace_ticks: 10,
-            ttl_ticks: 180,
-        }
+        Self::launched_shell(kart, HazardKind::BadgerShell, 1_150, 180)
     }
 
     /// Launches a homing red shell ahead of `kart` that curves toward rivals.
     #[must_use]
     pub const fn fired_red_shell(kart: &Kart) -> Self {
+        Self::launched_shell(kart, HazardKind::RedShell, Self::RED_SHELL_SPEED_Q8, 210)
+    }
+
+    const fn launched_shell(kart: &Kart, kind: HazardKind, speed_q8: i32, ttl_ticks: u16) -> Self {
         let ang = kart.angle_q8();
-        let vx = (cos_q10_fine(ang) * Self::RED_SHELL_SPEED_Q8) >> TRIG_SHIFT;
-        let vy = (sin_q10_fine(ang) * Self::RED_SHELL_SPEED_Q8) >> TRIG_SHIFT;
+        let vx = (cos_q10_fine(ang) * speed_q8) >> TRIG_SHIFT;
+        let vy = (sin_q10_fine(ang) * speed_q8) >> TRIG_SHIFT;
         Self {
-            kind: HazardKind::RedShell,
+            kind,
             x_q8: kart.x_q8() + vx * 2,
             y_q8: kart.y_q8() + vy * 2,
             vx_q8: vx,
             vy_q8: vy,
             owner: kart.slot(),
             grace_ticks: 10,
-            ttl_ticks: 210,
+            ttl_ticks,
         }
     }
 
@@ -244,11 +235,17 @@ impl Hazard {
         self.y_q8 >> POS_SHIFT
     }
 
+    /// Returns `true` when `(target_x, target_y)` lies ahead of this hazard's velocity vector.
+    #[must_use]
+    pub const fn is_ahead(&self, target_x: i32, target_y: i32) -> bool {
+        let dx = target_x - self.x_texel();
+        let dy = target_y - self.y_texel();
+        dx * self.vx_q8 + dy * self.vy_q8 > 0
+    }
+
     /// Smoothly steers a homing red shell toward `(target_x, target_y)` in world texels.
     pub fn steer_homing(&mut self, target_x: i32, target_y: i32) {
-        if self.kind != HazardKind::RedShell {
-            return;
-        }
+        debug_assert_eq!(self.kind, HazardKind::RedShell);
         let cur_ang = atan2_u8(self.vy_q8, self.vx_q8);
         let desired = atan2_u8(target_y - self.y_texel(), target_x - self.x_texel());
         let step = angle_diff_i8(desired, cur_ang).clamp(-9, 9);
@@ -705,6 +702,7 @@ impl Kart {
         }
         if self.status.spin_ticks == 0 {
             self.status.spin_ticks = 26;
+            self.status.boost_ticks = 0;
             self.drift.reset();
             self.pose.speed_q8 = (self.pose.speed_q8 * 2) / 5;
         }
@@ -728,7 +726,11 @@ impl Kart {
         const MIN_SEP_TEXELS: i32 = 14;
         const MIN_SEP_Q8: i32 = MIN_SEP_TEXELS << POS_SHIFT;
 
-        if self.is_ghost() || other.is_ghost() {
+        if self.is_ghost()
+            || other.is_ghost()
+            || self.hop_z() >= SUPER_JUMP_CLEAR_Z
+            || other.hop_z() >= SUPER_JUMP_CLEAR_Z
+        {
             return false;
         }
 

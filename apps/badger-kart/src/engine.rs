@@ -702,7 +702,7 @@ impl BadgerKartSession {
                     h.x_texel(),
                     h.y_texel(),
                     usize::from(h.owner()),
-                    |_| true,
+                    |k| h.is_ahead(k.x_texel(), k.y_texel()),
                 ) {
                     let target = &self.karts[target_idx];
                     h.steer_homing(target.x_texel(), target.y_texel());
@@ -1269,6 +1269,35 @@ mod tests {
             !banana.hits(&game.karts[0]),
             "airborne feather-jumping kart must leap over ground hazards"
         );
+
+        let rx = game.karts[1].x_texel();
+        let ry = game.karts[1].y_texel();
+        move_kart_to(&mut game.karts[0], rx, ry);
+        let (left, right) = game.karts.split_at_mut(1);
+        assert!(
+            !left[0].resolve_bump_with(&mut right[0]),
+            "airborne feather-jumping kart must clear grounded karts"
+        );
+    }
+
+    #[test]
+    fn spinout_clears_boost_and_red_shell_only_tracks_rivals_ahead() {
+        let mut game = BadgerKartSession::new();
+        game.start_racing_now();
+        game.karts[0].trigger_boost(30);
+        assert!(game.karts[0].boost_ticks() > 0);
+        game.karts[0].trigger_spinout();
+        assert_eq!(
+            game.karts[0].boost_ticks(),
+            0,
+            "spinout must cancel any remaining boost"
+        );
+
+        let shell = Hazard::fired_red_shell(&game.karts[1]);
+        let dx = (crate::math::cos_q10_fine(game.karts[1].angle_q8()) * 20) >> 10;
+        let dy = (crate::math::sin_q10_fine(game.karts[1].angle_q8()) * 20) >> 10;
+        assert!(shell.is_ahead(shell.x_texel() + dx, shell.y_texel() + dy));
+        assert!(!shell.is_ahead(shell.x_texel() - dx, shell.y_texel() - dy));
     }
 
     #[test]

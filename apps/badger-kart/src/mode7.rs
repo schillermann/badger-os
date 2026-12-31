@@ -473,7 +473,7 @@ impl<'a> RaceScene<'a> {
             } else {
                 (KART_BASE_W, KART_BASE_H)
             };
-            let mut drift_shift = 0i32;
+            let mut player_sx = None;
             if let Some(mut spr) = cam.project(
                 k.x_texel(),
                 k.y_texel(),
@@ -483,8 +483,10 @@ impl<'a> RaceScene<'a> {
                 SpriteKind::Kart(sprite),
             ) {
                 if is_player && k.drifting() != 0 {
-                    drift_shift = i32::from(k.drifting()) * (spr.half_w / 4).max(2);
-                    spr.sx += drift_shift;
+                    spr.sx += i32::from(k.drifting()) * (spr.half_w / 4).max(2);
+                }
+                if is_player {
+                    player_sx = Some(spr.sx);
                 }
                 push(Some(spr));
             }
@@ -492,17 +494,24 @@ impl<'a> RaceScene<'a> {
             let held = k.held_item();
             if held != ItemKind::None {
                 let lift_z = 3 + bob + (k.hop_z() / 2);
+                let item_size = if k.is_shrunk() {
+                    (HELD_ITEM_BASE_SIZE * 2) / 3
+                } else {
+                    HELD_ITEM_BASE_SIZE
+                };
                 let item_spr = if is_player {
                     cam.project_camera_space(
                         CAMERA_TRAIL_TEXELS - HELD_ITEM_TRAIL_TEXELS,
                         0,
-                        HELD_ITEM_BASE_SIZE,
-                        HELD_ITEM_BASE_SIZE,
+                        item_size,
+                        item_size,
                         lift_z,
                         SpriteKind::HeldItem(held),
                     )
                     .map(|mut s| {
-                        s.sx += drift_shift;
+                        if let Some(px) = player_sx {
+                            s.sx = px;
+                        }
                         s
                     })
                 } else {
@@ -519,8 +528,8 @@ impl<'a> RaceScene<'a> {
                     cam.project(
                         item_x,
                         item_y,
-                        HELD_ITEM_BASE_SIZE,
-                        HELD_ITEM_BASE_SIZE,
+                        item_size,
+                        item_size,
                         lift_z,
                         SpriteKind::HeldItem(held),
                     )
