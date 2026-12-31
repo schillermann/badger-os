@@ -6,7 +6,7 @@ description = "Pure no_std, forbid(unsafe_code) xHCI 1.0/1.1 USB host & HID Boot
 license = "MIT"
 
 [dependencies]
-badger-compositor = { path = "../../services/compositor" }
-badger-dma = { path = "../../dma" }
+badger-compositor = { path = "../../libs/graphics" }
+badger-dma = { path = "../../libs/dma" }
 badger-usb-hid = { path = "../usb-hid" }
 badger-x86_64 = { path = "../../kernel/adapters/x86_64-hal", default-features = false }

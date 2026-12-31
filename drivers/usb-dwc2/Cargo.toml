@@ -6,6 +6,6 @@ description = "Pure no_std, forbid(unsafe_code), zero-heap Synopsys DesignWare C
 license = "MIT"
 
 [dependencies]
-badger-compositor = { path = "../../services/compositor" }
+badger-compositor = { path = "../../libs/graphics" }
 badger-rpi = { path = "../rpi" }
 badger-usb-hid = { path = "../usb-hid" }

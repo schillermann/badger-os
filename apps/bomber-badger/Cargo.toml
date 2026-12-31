@@ -6,5 +6,5 @@ description = "Zero-heap, pure no_std 2D 16-bit 4-player Bomber Badger arena gam
 license = "MIT"
 
 [dependencies]
-badger-abi = { path = "../../abi" }
-badger-compositor = { path = "../../services/compositor" }
+badger-abi = { path = "../../libs/abi" }
+badger-compositor = { path = "../../libs/graphics" }

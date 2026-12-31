@@ -6,4 +6,4 @@ description = "Pure no_std, forbid(unsafe_code), zero-heap USB 2.0/HID 1.11 setu
 license = "MIT"
 
 [dependencies]
-badger-compositor = { path = "../../services/compositor" }
+badger-compositor = { path = "../../libs/graphics" }

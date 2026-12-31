@@ -15,10 +15,10 @@ fb-720p = []
 uart-input = []
 
 [dependencies]
-badger-abi = { path = "../../../abi" }
-badger-compositor = { path = "../../../services/compositor" }
-badger-console = { path = "../../../services/console" }
-badger-dma = { path = "../../../dma" }
+badger-abi = { path = "../../../libs/abi" }
+badger-compositor = { path = "../../../libs/graphics" }
+badger-console = { path = "../../../profiles/arcade" }
+badger-dma = { path = "../../../libs/dma" }
 badger-rpi = { path = "../../../drivers/rpi" }
-badger-store = { path = "../../../store" }
+badger-store = { path = "../../../libs/store" }
 badger-usb-dwc2 = { path = "../../../drivers/usb-dwc2" }

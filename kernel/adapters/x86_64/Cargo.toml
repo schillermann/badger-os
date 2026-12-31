@@ -22,22 +22,22 @@ profile-desktop = [
 profile-headless = ["dep:badger-shell"]
 
 [dependencies]
-badger-abi = { path = "../../../abi" }
+badger-abi = { path = "../../../libs/abi" }
 badger-ahci = { path = "../../../drivers/ahci" }
 badger-core = { path = "../../core" }
-badger-desktop = { path = "../../../services/desktop", optional = true }
-badger-dma = { path = "../../../dma" }
+badger-desktop = { path = "../../../profiles/desktop", optional = true }
+badger-dma = { path = "../../../libs/dma" }
 badger-x86_64 = { path = "../x86_64-hal", default-features = false }
-badger-compositor = { path = "../../../services/compositor", optional = true }
+badger-compositor = { path = "../../../libs/graphics", optional = true }
 badger-i2c-hid = { path = "../../../drivers/i2c-hid", optional = true }
 badger-intel-hda = { path = "../../../drivers/intel-hda", optional = true }
-badger-intent = { path = "../../../services/intent", optional = true }
+badger-intent = { path = "../../../system/intent", optional = true }
 badger-ps2 = { path = "../../../drivers/ps2", optional = true }
-badger-shell = { path = "../../../apps/shell", optional = true }
-badger-storage = { path = "../../../services/storage", optional = true }
-badger-store = { path = "../../../store" }
+badger-shell = { path = "../../../profiles/headless", optional = true }
+badger-storage = { path = "../../../system/storage", optional = true }
+badger-store = { path = "../../../libs/store" }
 badger-usb-xhci = { path = "../../../drivers/usb-xhci", optional = true }
-badger-workspace = { path = "../../../services/workspace", optional = true }
+badger-workspace = { path = "../../../system/workspace", optional = true }
 
 [lib]
 name = "adapter_x86_64"

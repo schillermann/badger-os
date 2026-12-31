@@ -6,7 +6,7 @@ description = "Isolated EL0 Rust PL011 UART device driver confined by MmioCap an
 license = "MIT"
 
 [dependencies]
-badger-abi = { path = "../../abi" }
+badger-abi = { path = "../../libs/abi" }
 
 [[bin]]
 name = "badger-driver-pl011"

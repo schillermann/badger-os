@@ -6,4 +6,4 @@ description = "Pure no_std, forbid(unsafe_code) VirtIO MMIO v2 transport, Split 
 license = "MIT"
 
 [dependencies]
-badger-dma = { path = "../../dma" }
+badger-dma = { path = "../../libs/dma" }

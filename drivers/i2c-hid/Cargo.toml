@@ -6,5 +6,5 @@ description = "Pure no_std, forbid(unsafe_code) Synopsys DesignWare I2C master a
 license = "MIT"
 
 [dependencies]
-badger-compositor = { path = "../../services/compositor" }
+badger-compositor = { path = "../../libs/graphics" }
 badger-x86_64 = { path = "../../kernel/adapters/x86_64-hal", default-features = false }

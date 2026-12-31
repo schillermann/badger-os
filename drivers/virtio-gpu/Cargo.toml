@@ -6,6 +6,6 @@ description = "Pure no_std, forbid(unsafe_code) VirtIO 1.2 2D GPU dirty-rect sca
 license = "MIT"
 
 [dependencies]
-badger-compositor = { path = "../../services/compositor" }
-badger-dma = { path = "../../dma" }
+badger-compositor = { path = "../../libs/graphics" }
+badger-dma = { path = "../../libs/dma" }
 badger-virtio = { path = "../virtio" }

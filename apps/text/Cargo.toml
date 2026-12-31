@@ -10,9 +10,9 @@ default = []
 el0-bin = ["dep:badger-abi"]
 
 [dependencies]
-badger-abi = { path = "../../abi", optional = true }
-badger-compositor = { path = "../../services/compositor" }
-badger-storage = { path = "../../services/storage" }
+badger-abi = { path = "../../libs/abi", optional = true }
+badger-compositor = { path = "../../libs/graphics" }
+badger-storage = { path = "../../system/storage" }
 
 [[bin]]
 name = "badger-text-el0"

@@ -10,8 +10,8 @@ default = []
 el0-bin = []
 
 [dependencies]
-badger-abi = { path = "../../abi" }
-badger-compositor = { path = "../../services/compositor" }
+badger-abi = { path = "../../libs/abi" }
+badger-compositor = { path = "../../libs/graphics" }
 badger-x86_64 = { path = "../../kernel/adapters/x86_64-hal", default-features = false }
 
 [[bin]]

@@ -6,21 +6,21 @@ description = "Hosted Linux user-space simulation adapter for Badger OS"
 license = "MIT"
 
 [dependencies]
-badger-abi = { path = "../../../abi" }
+badger-abi = { path = "../../../libs/abi" }
 badger-core = { path = "../../core" }
-badger-loader = { path = "../../../services/loader" }
-badger-privacy = { path = "../../../services/privacy" }
-badger-shell = { path = "../../../apps/shell" }
-badger-storage = { path = "../../../services/storage" }
-badger-store = { path = "../../../store" }
+badger-loader = { path = "../../../system/loader" }
+badger-privacy = { path = "../../../system/privacy" }
+badger-shell = { path = "../../../profiles/headless" }
+badger-storage = { path = "../../../system/storage" }
+badger-store = { path = "../../../libs/store" }
 
 [dev-dependencies]
 badger-ahci = { path = "../../../drivers/ahci" }
-badger-compositor = { path = "../../../services/compositor" }
-badger-desktop = { path = "../../../services/desktop" }
-badger-dma = { path = "../../../dma" }
+badger-compositor = { path = "../../../libs/graphics" }
+badger-desktop = { path = "../../../profiles/desktop" }
+badger-dma = { path = "../../../libs/dma" }
 badger-i2c-hid = { path = "../../../drivers/i2c-hid" }
-badger-intent = { path = "../../../services/intent" }
+badger-intent = { path = "../../../system/intent" }
 badger-ps2 = { path = "../../../drivers/ps2" }
 badger-riscv64 = { path = "../riscv64-hal" }
 badger-x86_64 = { path = "../x86_64-hal" }
@@ -29,4 +29,4 @@ badger-text = { path = "../../../apps/text" }
 badger-usb-xhci = { path = "../../../drivers/usb-xhci" }
 badger-virtio = { path = "../../../drivers/virtio" }
 badger-virtio-input = { path = "../../../drivers/virtio-input" }
-badger-workspace = { path = "../../../services/workspace" }
+badger-workspace = { path = "../../../system/workspace" }

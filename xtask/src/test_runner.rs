@@ -463,10 +463,10 @@ mod tests {
 
     fn sample_graph() -> WorkspaceGraph {
         WorkspaceGraph::from_crates(vec![
-            WorkspaceCrate::new("badger-abi".into(), "abi".into(), vec![]),
+            WorkspaceCrate::new("badger-abi".into(), "libs/abi".into(), vec![]),
             WorkspaceCrate::new(
                 "badger-compositor".into(),
-                "services/compositor".into(),
+                "libs/graphics".into(),
                 vec!["badger-abi".into()],
             ),
             WorkspaceCrate::new(
@@ -476,7 +476,7 @@ mod tests {
             ),
             WorkspaceCrate::new(
                 "badger-console".into(),
-                "services/console".into(),
+                "profiles/arcade".into(),
                 vec!["badger-compositor".into(), "badger-maze".into()],
             ),
             WorkspaceCrate::new("xtask".into(), "xtask".into(), vec![]),
@@ -493,7 +493,7 @@ mod tests {
         );
 
         assert_eq!(
-            graph.affected_packages(&["services/compositor/src/hud.rs".into()]),
+            graph.affected_packages(&["libs/graphics/src/hud.rs".into()]),
             AffectedSelection::Packages(vec![
                 "badger-compositor".into(),
                 "badger-console".into(),

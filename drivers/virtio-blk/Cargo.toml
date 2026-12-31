@@ -6,8 +6,8 @@ description = "Isolated EL0 Rust VirtIO-Blk user-space device driver confined by
 license = "MIT"
 
 [dependencies]
-badger-abi = { path = "../../abi" }
-badger-dma = { path = "../../dma" }
+badger-abi = { path = "../../libs/abi" }
+badger-dma = { path = "../../libs/dma" }
 badger-virtio = { path = "../virtio" }
 
 [[bin]]

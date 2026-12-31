@@ -6,7 +6,7 @@ Binding architectural principles and derived rules live in [`docs/PRINCIPLES.md`
 
 ## 1. Core Coding Style (Elegant Objects in `#![no_std]` Rust)
 
-- **Pure `#![no_std]` & `#![forbid(unsafe_code)]`** in `badger-core`, `badger-abi`, `badger-dma`, `badger-store`, `services/*`, and safe drivers. Isolate any required `unsafe` strictly inside thin hardware/FFI adapter bridges.
+- **Pure `#![no_std]` & `#![forbid(unsafe_code)]`** in `badger-core`, `libs/*` (`badger-abi`, `badger-dma`, `badger-store`, `badger-compositor`), `system/*`, `profiles/*`, and safe drivers. Isolate any required `unsafe` strictly inside thin hardware/FFI adapter bridges.
 - **Zero-Heap Boundary (`R8`):** Kernel, ABI, and drivers are strictly zero-heap. Do not force artificial tiny compile-time arrays onto EL0 apps or large storage indexes; use quota-bounded dynamic memory in EL0 where scalability requires it.
 - **Immutable value objects & code-free primary constructors:** Validate at boundaries, avoid two-phase initialization (`empty()` + `hydrate()`) and hidden setters.
 - **Small polymorphic traits & deterministic fakes:** Keep contracts narrow (typically `<= 5` methods), test every subsystem deterministically via `Fake*` implementations and `adapter-linux-sim`.
@@ -25,7 +25,7 @@ Strictly follow these five rules:
 - The moment a type exceeds **3 generic decorator layers** or appears in public struct fields or function signatures: **stop and apply one of the encapsulations below.**
 
 ### 2. Encapsulate Recurring Chains in Named **Envelopes**
-When 2–3 decorators represent a cohesive domain stack, hide them behind a dedicated named wrapper type implementing the same trait (pattern: `SafeGate<G>` in `abi/src/gate.rs`):
+When 2–3 decorators represent a cohesive domain stack, hide them behind a dedicated named wrapper type implementing the same trait (pattern: `SafeGate<G>` in `libs/abi/src/gate.rs`):
 
 ```rust
 // ❌ Bad: decorator tower leaks into callers and signatures
@@ -72,10 +72,11 @@ Jump straight to the owning module before scanning the workspace:
 - **x86_64 Desktop Display / Cursor / Event Loop:** `kernel/adapters/x86_64/src/desktop.rs` + `kernel/adapters/x86_64-hal/src/gop.rs` (`GopFramebuffer`, `DoubleBufferedFramebuffer`, `BgrSwizzledFramebuffer`)
 - **x86_64 Boot / ACPI / IDT / Syscalls:** `boot/limine-x86_64/`, `boot/uefi-x86_64/`, `kernel/adapters/x86_64/src/{lib.rs,trap.rs,syscall.rs}`, `kernel/adapters/x86_64-hal/src/{acpi.rs,apic.rs,limine.rs,uefi.rs}`
 - **PS/2 Keyboard & Touchpad (i8042):** `drivers/ps2/src/{lib.rs,controller.rs,keyboard.rs,mouse.rs}`
-- **AHCI SATA & Storage:** `drivers/ahci/`, `store/`, `services/storage/`
+- **AHCI SATA & Storage:** `drivers/ahci/`, `libs/store/`, `system/storage/`
 - **AArch64 Desktop / VirtIO-GPU / Input:** `kernel/adapters/aarch64/src/desktop.rs`, `drivers/virtio-gpu/`, `drivers/virtio-input/`
-- **Desktop Session / Focus / Intent / Apps:** `services/desktop/src/{gate.rs,session.rs,intent.rs,apps.rs}`, `services/intent/`, `services/workspace/`
-- **Compositor Rendering Layers & Surfaces:** `services/compositor/src/{surface.rs,font.rs,theme.rs,layer/,scene/}`
+- **Desktop Session / Focus / Intent / Apps:** `profiles/desktop/src/{gate.rs,session.rs,intent.rs,apps.rs}`, `system/intent/`, `system/workspace/`
+- **Arcade TV Console (Pi Zero):** `profiles/arcade/src/{screen/,session.rs,catalog.rs,layout.rs,storage.rs}`
+- **Graphics Rendering Layers & Surfaces:** `libs/graphics/src/{surface.rs,font.rs,theme.rs,layer/,scene/}`
 - **Host Integration Tests (`adapter-linux-sim`):** `kernel/adapters/linux-sim/src/platform/tests/{core_ipc.rs,drivers_dma.rs,storage_services.rs,desktop_ui.rs,x86_64.rs}`
 - **Build & Policy Automation:** `xtask/src/{cli.rs,cargo.rs,policy.rs,qemu.rs,test_runner.rs}`
 - **Real-Hardware Debugging Playbook (A/B, bisection, wire-exact refactors):** `docs/hardware/DEBUGGING_PLAYBOOK.md`

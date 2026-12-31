@@ -500,7 +500,9 @@ const BUS_MASTER_DRIVER_CRATES: &[&str] = &[
 ];
 
 const SAFE_NO_STD_CRATES: &[&str] = &[
-    "dma",
+    "libs/dma",
+    "libs/store",
+    "libs/graphics",
     "drivers/i2c-hid",
     "drivers/ps2",
     "drivers/usb-dwc2",
@@ -508,20 +510,18 @@ const SAFE_NO_STD_CRATES: &[&str] = &[
     "kernel/core",
     "kernel/adapters/riscv64-hal",
     "kernel/adapters/x86_64-hal",
-    "store",
-    "services/storage",
-    "services/privacy",
-    "services/compositor",
-    "services/console",
-    "services/desktop",
-    "services/intent",
-    "services/workspace",
-    "services/loader",
+    "system/storage",
+    "system/privacy",
+    "system/intent",
+    "system/workspace",
+    "system/loader",
+    "profiles/arcade",
+    "profiles/desktop",
+    "profiles/desktop-shell",
+    "profiles/headless",
     "apps/badger-maze",
     "apps/bomber-badger",
     "apps/calc",
-    "apps/desktop-shell",
-    "apps/shell",
     "apps/text",
 ];
 
@@ -1029,8 +1029,8 @@ mod tests {
         let mut snap = valid_bus_master_snapshot();
         snap.cargo_toml = String::from(
             "[package]\nname = \"adapter-aarch64\"\n[dependencies]\n\
-             badger-shell = { path = \"../../../apps/shell\" }\n\
-             badger-compositor = { path = \"../../../services/compositor\", optional = true }\n\
+             badger-shell = { path = \"../../../profiles/headless\" }\n\
+             badger-compositor = { path = \"../../../libs/graphics\", optional = true }\n\
              badger-virtio-gpu = { path = \"../../../drivers/virtio-gpu\", optional = true }\n\
              badger-virtio-input = { path = \"../../../drivers/virtio-input\", optional = true }\n",
         );

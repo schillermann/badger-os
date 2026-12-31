@@ -6,7 +6,7 @@ description = "Pure no_std, forbid(unsafe_code) 64-bit AHCI 1.1+ SATA block driv
 license = "MIT"
 
 [dependencies]
-badger-abi = { path = "../../abi" }
-badger-dma = { path = "../../dma" }
-badger-store = { path = "../../store" }
+badger-abi = { path = "../../libs/abi" }
+badger-dma = { path = "../../libs/dma" }
+badger-store = { path = "../../libs/store" }
 badger-x86_64 = { path = "../../kernel/adapters/x86_64-hal", default-features = false }

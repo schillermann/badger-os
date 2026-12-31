@@ -10,6 +10,6 @@ default = ["gop"]
 gop = ["dep:badger-compositor"]
 
 [dependencies]
-badger-compositor = { path = "../../../services/compositor", optional = true }
+badger-compositor = { path = "../../../libs/graphics", optional = true }
 badger-core = { path = "../../core" }
-badger-store = { path = "../../../store" }
+badger-store = { path = "../../../libs/store" }

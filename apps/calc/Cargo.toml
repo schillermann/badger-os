@@ -10,9 +10,9 @@ default = []
 el0-bin = ["dep:badger-abi"]
 
 [dependencies]
-badger-abi = { path = "../../abi", optional = true }
-badger-compositor = { path = "../../services/compositor" }
-badger-intent = { path = "../../services/intent" }
+badger-abi = { path = "../../libs/abi", optional = true }
+badger-compositor = { path = "../../libs/graphics" }
+badger-intent = { path = "../../system/intent" }
 
 [[bin]]
 name = "badger-calc-el0"

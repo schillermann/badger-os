@@ -6,7 +6,7 @@ description = "Isolated EL0 Rust Raspberry Pi SD/EMMC2 user-space block driver c
 license = "MIT"
 
 [dependencies]
-badger-abi = { path = "../../abi" }
+badger-abi = { path = "../../libs/abi" }
 badger-rpi = { path = "../rpi" }
 
 [[bin]]

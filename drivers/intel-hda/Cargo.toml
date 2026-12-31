@@ -6,6 +6,6 @@ description = "Pure no_std, forbid(unsafe_code) Intel High Definition Audio (HDA
 license = "MIT"
 
 [dependencies]
-badger-abi = { path = "../../abi" }
-badger-dma = { path = "../../dma" }
+badger-abi = { path = "../../libs/abi" }
+badger-dma = { path = "../../libs/dma" }
 badger-x86_64 = { path = "../../kernel/adapters/x86_64-hal", default-features = false }

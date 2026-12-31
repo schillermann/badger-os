@@ -6,5 +6,5 @@ description = "Zero-heap, pure no_std arcade Badger Maze app for Badger OS using
 license = "MIT"
 
 [dependencies]
-badger-abi = { path = "../../abi" }
-badger-compositor = { path = "../../services/compositor" }
+badger-abi = { path = "../../libs/abi" }
+badger-compositor = { path = "../../libs/graphics" }
