@@ -79,22 +79,17 @@ impl HidAxisField {
     }
 }
 
-/// Cohesive 4-field axis set (`X`, `Y`, optional DragonRise duplicate-`Z` fallback horizontal
-/// axis, and optional right-stick horizontal axis `Rx` / `Z`).
+/// Cohesive 3-field axis set (`X`, `Y`, and optional right-stick horizontal axis `Rx` / `Z`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct GamepadAxes {
     x: Option<HidAxisField>,
     y: Option<HidAxisField>,
-    z_alt: Option<HidAxisField>,
     right_x: Option<HidAxisField>,
 }
 
 impl GamepadAxes {
     fn directions(self, report: &[u8]) -> u8 {
-        let (hx, h_span) = match self.x.map(|ax| ax.deflection(report)) {
-            Some((d, s)) if d != 0 => (d, s),
-            _ => self.z_alt.map_or((0, 1), |az| az.deflection(report)),
-        };
+        let (hx, h_span) = self.x.map_or((0, 1), |ax| ax.deflection(report));
         let (vy, v_span) = self.y.map_or((0, 1), |ay| ay.deflection(report));
 
         // Axial gate: suppress slight accidental perpendicular thumb drift on analog sticks
@@ -399,7 +394,7 @@ struct DescriptorParser {
 
 impl DescriptorParser {
     const FLAG_GAMEPAD_APP: u8 = 1 << 0;
-    const FLAG_DUPLICATE_Z: u8 = 1 << 1;
+    const FLAG_RIGHT_X_EXPLICIT: u8 = 1 << 1;
 
     const fn new() -> Self {
         Self {
@@ -417,7 +412,6 @@ impl DescriptorParser {
                 axes: GamepadAxes {
                     x: None,
                     y: None,
-                    z_alt: None,
                     right_x: None,
                 },
                 hat: None,
@@ -540,20 +534,15 @@ impl DescriptorParser {
                     match usage {
                         USAGE_X if self.layout.axes.x.is_none() => self.layout.axes.x = Some(axis),
                         USAGE_Y if self.layout.axes.y.is_none() => self.layout.axes.y = Some(axis),
-                        USAGE_Z => {
-                            if self.layout.axes.z_alt.is_none() {
-                                self.layout.axes.z_alt = Some(axis);
-                            } else {
-                                // DragonRise 0079:0006 quirk: first Usage(Z) carries Left Stick X,
-                                // second Usage(Z) carries Right Stick X.
-                                self.flags |= Self::FLAG_DUPLICATE_Z;
-                                if self.layout.axes.right_x.is_none() {
-                                    self.layout.axes.right_x = Some(axis);
-                                }
-                            }
-                        }
-                        USAGE_RX if self.layout.axes.right_x.is_none() => {
+                        USAGE_Z if (self.flags & Self::FLAG_RIGHT_X_EXPLICIT) == 0 => {
+                            // Standard single-Z controllers carry Right Stick X on Usage(Z);
+                            // DragonRise 0079:0006 declares two Usage(Z) fields where the second
+                            // carries Right Stick X and the first must never leak into left/right.
                             self.layout.axes.right_x = Some(axis);
+                        }
+                        USAGE_RX if (self.flags & Self::FLAG_RIGHT_X_EXPLICIT) == 0 => {
+                            self.layout.axes.right_x = Some(axis);
+                            self.flags |= Self::FLAG_RIGHT_X_EXPLICIT;
                         }
                         USAGE_HAT_SWITCH if self.layout.hat.is_none() => {
                             self.layout.hat = Some(HidHatField::new(
@@ -572,15 +561,9 @@ impl DescriptorParser {
         self.bit_offset = self.bit_offset.saturating_add(total_bits);
     }
 
-    fn finish(mut self) -> Option<GamepadReportLayout> {
+    fn finish(self) -> Option<GamepadReportLayout> {
         if (self.flags & Self::FLAG_GAMEPAD_APP) == 0 {
             return None;
-        }
-        if (self.flags & Self::FLAG_DUPLICATE_Z) == 0 {
-            if self.layout.axes.right_x.is_none() {
-                self.layout.axes.right_x = self.layout.axes.z_alt;
-            }
-            self.layout.axes.z_alt = None;
         }
         if self.layout.axes.x.is_none()
             && self.layout.axes.y.is_none()
@@ -771,16 +754,26 @@ pub(crate) mod tests {
             Some(GamepadState::new(1, DIR_DOWN, 0))
         );
         assert_eq!(
-            pad.decode_state(1, &[0x80, 0x80, 0x5f, 0x80, 0x80, 0x0f, 0x00, 0x40]),
+            pad.decode_state(1, &[0x00, 0x80, 0x86, 0x80, 0x80, 0x0f, 0x00, 0x40]),
             Some(GamepadState::new(1, DIR_LEFT, 0))
         );
         assert_eq!(
-            pad.decode_state(1, &[0x80, 0x80, 0xb4, 0x80, 0x80, 0x0f, 0x00, 0x40]),
+            pad.decode_state(1, &[0xff, 0x80, 0x86, 0x80, 0x80, 0x0f, 0x00, 0x40]),
             Some(GamepadState::new(1, DIR_RIGHT, 0))
         );
         assert_eq!(
             pad.decode_state(1, &[0x80, 0x80, 0x86, 0x80, 0x80, 0x0f, 0x00, 0x40]),
             Some(GamepadState::new(1, 0, 0))
+        );
+
+        // First Usage(Z) (byte[2]) must never leak into primary `dirs` or `right_dirs`.
+        assert_eq!(
+            pad.decode_state(1, &[0x80, 0x80, 0x00, 0x80, 0x80, 0x0f, 0x00, 0x40]),
+            None
+        );
+        assert_eq!(
+            pad.decode_state(1, &[0x80, 0x80, 0xff, 0x80, 0x80, 0x0f, 0x00, 0x40]),
+            None
         );
 
         // Right Analog Stick Left/Right (byte[3], second Usage(Z)) decodes strictly into
@@ -806,14 +799,14 @@ pub(crate) mod tests {
             None
         );
 
-        // Axial gate: full Right (byte[2]=0xff) with slight accidental Down drift (byte[1]=0xa5)
+        // Axial gate: full Right (byte[0]=0xff) with slight accidental Down drift (byte[1]=0xa5)
         // decodes strictly as DIR_RIGHT, whereas a true 45-degree diagonal emits DIR_RIGHT | DIR_DOWN.
         assert_eq!(
-            pad.decode_state(1, &[0x80, 0xa5, 0xff, 0x80, 0x80, 0x0f, 0x00, 0x40]),
+            pad.decode_state(1, &[0xff, 0xa5, 0x86, 0x80, 0x80, 0x0f, 0x00, 0x40]),
             Some(GamepadState::new(1, DIR_RIGHT, 0))
         );
         assert_eq!(
-            pad.decode_state(1, &[0x80, 0xff, 0xff, 0x80, 0x80, 0x0f, 0x00, 0x40]),
+            pad.decode_state(1, &[0xff, 0xff, 0x86, 0x80, 0x80, 0x0f, 0x00, 0x40]),
             Some(GamepadState::new(1, DIR_RIGHT | DIR_DOWN, 0))
         );
     }

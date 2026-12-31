@@ -266,4 +266,57 @@ mod tests {
         game.mix_stereo_i16(&mut pcm);
         assert!(pcm.iter().any(|&[l, r]| l != 0 || r != 0));
     }
+
+    #[test]
+    fn ignores_right_analog_stick_and_start_button_in_gameplay() {
+        let mut game = BomberBadgerSession::with_language_and_gamepads(LanguageTag::EN, 0b0001);
+        assert_eq!(game.phase(), GamePhase::Ready);
+
+        // Right analog stick must not start the match or move the player.
+        assert!(
+            !game.handle_input(AppInput::Gamepad(GamepadState::with_right_stick(
+                0,
+                0,
+                GamepadState::DIR_LEFT,
+                0,
+            )))
+        );
+        assert!(
+            !game.handle_input(AppInput::Gamepad(GamepadState::with_right_stick(
+                0,
+                0,
+                GamepadState::DIR_RIGHT,
+                0,
+            )))
+        );
+        assert_eq!(game.phase(), GamePhase::Ready);
+
+        // Start button (B10, bit 9) must not start from Ready.
+        assert!(!game.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, 1 << 9))));
+        assert_eq!(game.phase(), GamePhase::Ready);
+        assert!(!game.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, 0))));
+
+        // Start match via movement, then verify Start button and right stick do nothing during Playing.
+        assert!(game.handle_input(AppInput::Gamepad(GamepadState::new(
+            0,
+            GamepadState::DIR_RIGHT,
+            0,
+        ))));
+        assert_eq!(game.phase(), GamePhase::Playing);
+        assert!(!game.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, 0))));
+
+        let pos_before = game.players()[0].pos();
+        assert!(!game.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, 1 << 9))));
+        assert_eq!(game.phase(), GamePhase::Playing);
+        assert!(
+            !game.handle_input(AppInput::Gamepad(GamepadState::with_right_stick(
+                0,
+                0,
+                GamepadState::DIR_LEFT,
+                0,
+            )))
+        );
+        game.step_once();
+        assert_eq!(game.players()[0].pos(), pos_before);
+    }
 }
