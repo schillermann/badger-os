@@ -40,8 +40,9 @@ fn gamepad_navigates_tiles_launches_game_and_returns_via_start_select() {
     assert_eq!(session.mode(), ConsoleMode::Playing(GameId::BomberBadger));
     assert!(session.active_game_surface().is_some());
 
-    let (play_hash, play_bg) = render_checksum(&session, 640, 360);
-    assert_eq!(play_bg, Color::rgb(0, 0, 0));
+    let (play_hash, top_left) = render_checksum(&session, 640, 360);
+    // Bomber Badger starts flush at the left edge (`x = 0`), so `(0, 0)` is part of the arena.
+    assert_ne!(top_left, Color::rgb(0, 0, 0));
     assert_ne!(play_hash, 0);
 
     // Start (bit 9) + Select (bit 8) returns to the console launcher.
@@ -158,6 +159,11 @@ fn badger_maze_tv_gameplay_renders_live_high_score_sidebar_in_right_margin() {
         meta.game_height(),
         &hud,
     );
+    assert_eq!(
+        hud_layout.hud_rect().height(),
+        0,
+        "Badger Maze must render all HUD indicators to the right of the map, not above it"
+    );
     let pad = 8 * layout.text_scale();
     let side_x = hud_layout.frame_rect().right() + pad;
     let side_y = 40;
@@ -184,5 +190,46 @@ fn badger_maze_tv_gameplay_renders_live_high_score_sidebar_in_right_margin() {
     assert_ne!(
         before_hash, after_hash,
         "right-side high score sidebar must visually update when overtaking a saved high score"
+    );
+}
+
+#[test]
+fn bomber_badger_starts_at_left_edge_and_renders_right_standings_sidebar() {
+    let (width, height) = (640u32, 360u32);
+    let mut session = ConsoleSession::with_screen_size(width, height);
+    let _ = session.select_index(1);
+    assert_eq!(session.selected_game(), GameId::BomberBadger);
+    session.launch_selected();
+
+    let layout = ConsoleLayout::for_screen(width, height);
+    let (surface, meta) = session.active_game_surface().expect("active surface");
+    let hud = surface
+        .game_hud(meta.game_surface_id())
+        .expect("Bomber Badger HUD");
+    let hud_layout = GameHudLayout::compute_for_hud(
+        layout.screen(),
+        meta.game_width(),
+        meta.game_height(),
+        &hud,
+    );
+
+    // Arena must start flush at the left edge so the full reserved margin sits on the right.
+    assert_eq!(hud_layout.play_rect().x(), 0);
+    assert_eq!(hud_layout.frame_rect().x(), 0);
+
+    let pad = 8 * layout.text_scale();
+    let side_x = hud_layout.frame_rect().right() + pad;
+    let side_y = 40;
+    let side_w = width.saturating_sub(side_x + pad);
+    assert!(
+        side_w >= 92,
+        "right sidebar width {side_w} must be wide enough for player standings"
+    );
+    let sidebar_rect = Rect::new(side_x, side_y, side_w, height.saturating_sub(side_y + pad));
+
+    let (_, sidebar_non_black) = region_stats(&session, width, height, sidebar_rect);
+    assert!(
+        sidebar_non_black > 500,
+        "expected player standings HUD in right margin, found {sidebar_non_black} lit pixels"
     );
 }

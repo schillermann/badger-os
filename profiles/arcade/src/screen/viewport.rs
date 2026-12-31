@@ -83,12 +83,14 @@ impl Drawable for GameViewport<'_> {
         // (avoids painting the entire gameplay area twice on every ARMv6 frame).
         Self::clear_margins(fb, screen, viewport);
 
-        // Subtle dark frame around the centered TV game viewport.
+        // Subtle dark frame around the TV game viewport (clamped cleanly when flush at x = 0 / y = 0).
+        let frame_x = viewport.x().saturating_sub(2);
+        let frame_y = viewport.y().saturating_sub(2);
         let frame = Rect::new(
-            viewport.x().saturating_sub(2),
-            viewport.y().saturating_sub(2),
-            viewport.width().saturating_add(4),
-            viewport.height().saturating_add(4),
+            frame_x,
+            frame_y,
+            viewport.right().saturating_add(2).saturating_sub(frame_x),
+            viewport.bottom().saturating_add(2).saturating_sub(frame_y),
         );
         RoundedOutline::new(frame, 4, CARD_BORDER).draw(fb);
 

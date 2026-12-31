@@ -633,6 +633,7 @@ mod tests {
     #[test]
     fn dynamic_arena_size_adapts_to_monitor_and_stays_locked_across_rounds() {
         assert_eq!(ArenaSize::for_monitor(640, 480), ArenaSize::new(15));
+        assert_eq!(ArenaSize::for_monitor(800, 480), ArenaSize::new(17));
         assert_eq!(ArenaSize::for_monitor(1440, 900), ArenaSize::new(17));
         assert_eq!(ArenaSize::for_monitor(1280, 720), ArenaSize::new(19));
         assert_eq!(ArenaSize::for_monitor(1920, 1080), ArenaSize::new(19));

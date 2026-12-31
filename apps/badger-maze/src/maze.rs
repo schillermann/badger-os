@@ -12,8 +12,8 @@ pub const MAZE_HEIGHT: u16 = (MAZE_ROWS as u16) * (TILE_SIZE as u16);
 /// Pixel width of the Badger Maze [`badger_compositor::MediaSurfaceSource`] viewport (`304 px`).
 pub const SURFACE_WIDTH: u16 = (MAZE_COLS as u16) * (TILE_SIZE as u16);
 /// Pixel height of the Badger Maze [`badger_compositor::MediaSurfaceSource`] playfield (`336 px`;
-/// the top `24 px` native arcade HUD strip is composed declaratively via [`badger_compositor::GameHud`],
-/// giving an exact `304×360` 1:1 fit on `360p` and `608×720` 2:1 fit on `720p` TVs).
+/// all HUD metrics, lives, and live rankings live in the right-side [`badger_compositor::HudSidebarBoard`]
+/// so the maze renders at full height with exact integer scaling on 360p/720p/1080p TVs).
 pub const SURFACE_HEIGHT: u16 = MAZE_HEIGHT;
 
 /// Row index of the horizontal wrap-around warp tunnel.

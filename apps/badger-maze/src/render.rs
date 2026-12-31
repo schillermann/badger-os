@@ -1,8 +1,9 @@
 //! Zero-allocation procedural [`MediaSurfaceSource`] arcade renderer for [`BadgerMazeSession`].
 //!
 //! Computes every maze and actor pixel on the fly using power-of-two tile math (`TILE_SIZE = 16`,
-//! shift by `4`) with zero framebuffer RAM overhead, and publishes the top arcade HUD and phase
-//! overlays declaratively via [`GameHud`] so both Desktop and TV Console render typography
+//! shift by `4`) with zero framebuffer RAM overhead, and publishes all arcade HUD indicators
+//! (score, high score, level, lives, and live ranking) in the right-side [`HudSidebarBoard`] plus
+//! phase overlays declaratively via [`GameHud`] so both Desktop and TV Console render typography
 //! natively in display resolution (`R11`).
 
 use badger_compositor::{
@@ -46,6 +47,15 @@ const CHERRY_STEM: Color = Color::rgb(78, 214, 96);
 fn build_game_hud(session: &BadgerMazeSession) -> GameHud {
     let strings = BadgerMazeStrings::for_language(session.language());
 
+    let hud = GameHud::empty().with_sidebar(build_sidebar_board(session, strings));
+
+    match build_phase_overlay(session, strings) {
+        Some(overlay) => hud.with_overlay(overlay),
+        None => hud,
+    }
+}
+
+fn build_sidebar_board(session: &BadgerMazeSession, strings: BadgerMazeStrings) -> HudSidebarBoard {
     let score_metric = HudMetric::new(
         HudText::from_str_lossy(strings.hud_score()),
         HudText::from_u32_6(session.score()),
@@ -83,20 +93,6 @@ fn build_game_hud(session: &BadgerMazeSession) -> GameHud {
     )
     .with_icon(LifeIcon::Badger);
 
-    let hud = GameHud::empty()
-        .with_metric(score_metric)
-        .with_metric(high_metric)
-        .with_metric(level_metric)
-        .with_lives(lives)
-        .with_sidebar(build_sidebar_board(session, strings));
-
-    match build_phase_overlay(session, strings) {
-        Some(overlay) => hud.with_overlay(overlay),
-        None => hud,
-    }
-}
-
-fn build_sidebar_board(session: &BadgerMazeSession, strings: BadgerMazeStrings) -> HudSidebarBoard {
     let ranking = session.live_leaderboard();
     let mut rows = [None; MAX_HUD_SIDEBAR_ROWS];
     for (idx, row) in ranking
@@ -119,6 +115,10 @@ fn build_sidebar_board(session: &BadgerMazeSession, strings: BadgerMazeStrings) 
         rows,
         ACCENT_GOLD,
     )
+    .with_metric(score_metric)
+    .with_metric(high_metric)
+    .with_metric(level_metric)
+    .with_lives(lives)
 }
 
 fn build_phase_overlay(

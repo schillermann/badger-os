@@ -620,7 +620,7 @@ mod tests {
     }
 
     #[test]
-    fn top_arcade_hud_publishes_score_high_score_level_and_lives_declaratively() {
+    fn sidebar_hud_publishes_score_high_score_level_and_lives_right_of_map() {
         let mut table = HighScoreTable::empty();
         table.insert(HighScoreEntry::new(
             PlayerName::from_str_lossy("MAX"),
@@ -631,12 +631,26 @@ mod tests {
         assert_eq!(game.high_score(), 1_250);
 
         let before = game.game_hud(BADGER_MAZE_SURFACE_ID).expect("initial hud");
-        assert_eq!(before.metric(0).unwrap().label(), "PUNKTE");
-        assert_eq!(before.metric(0).unwrap().value(), "000000");
-        assert_eq!(before.metric(1).unwrap().value(), "001250");
-        assert_eq!(before.metric(1).unwrap().suffix(), "MAX");
-        assert_eq!(before.metric(2).unwrap().value(), "01");
-        assert_eq!(before.lives().unwrap().count(), 3);
+        assert!(before.metric(0).is_none());
+        assert!(before.lives().is_none());
+        let side_before = before.sidebar().expect("right-side HUD board");
+        assert_eq!(side_before.metric(0).unwrap().label(), "PUNKTE");
+        assert_eq!(side_before.metric(0).unwrap().value(), "000000");
+        assert_eq!(side_before.metric(1).unwrap().value(), "001250");
+        assert_eq!(side_before.metric(1).unwrap().suffix(), "MAX");
+        assert_eq!(side_before.metric(2).unwrap().value(), "01");
+        assert_eq!(side_before.lives().unwrap().count(), 3);
+
+        let tree_before = game.ui_tree().expect("desktop ui tree");
+        assert!(tree_before
+            .elements()
+            .any(|el| el.node().text_str() == "PUNKTE: 000000"));
+        assert!(tree_before
+            .elements()
+            .any(|el| el.node().text_str() == "HIGH SCORE: 001250 MAX"));
+        assert!(tree_before
+            .elements()
+            .any(|el| el.node().text_str() == "LVL: 01  LEBEN: 3"));
 
         game.handle_input(AppInput::ArrowLeft);
         for _ in 0..8 {
@@ -644,10 +658,11 @@ mod tests {
         }
         assert_eq!(game.score(), 10);
         let after = game.game_hud(BADGER_MAZE_SURFACE_ID).expect("updated hud");
-        assert_eq!(after.metric(0).unwrap().value(), "000010");
+        let side_after = after.sidebar().expect("updated right-side HUD board");
+        assert_eq!(side_after.metric(0).unwrap().value(), "000010");
         assert_ne!(
             before, after,
-            "eating a dot must update the declarative top HUD score"
+            "eating a dot must update the declarative sidebar HUD score"
         );
     }
 

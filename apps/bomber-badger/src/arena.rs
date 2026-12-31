@@ -68,7 +68,14 @@ impl ArenaSize {
         } else {
             ideal_cols as u8
         };
-        Self::new(capped)
+        // Round even widths down to the next odd column count so the arena never exceeds
+        // the 82% playable budget and always leaves room on the right for the standings HUD.
+        let odd_floor = if capped & 1 == 0 {
+            capped.saturating_sub(1)
+        } else {
+            capped
+        };
+        Self::new(odd_floor)
     }
 
     /// Active column count (`15..=23`, always odd).

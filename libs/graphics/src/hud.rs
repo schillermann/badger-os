@@ -370,12 +370,14 @@ impl HudLeaderboardRow {
 }
 
 /// Cohesive value object describing a live right-side high-score ranking panel rendered alongside
-/// the playfield so players can track who they have overtaken during gameplay.
+/// the playfield so players can track metrics, lives, and who they have overtaken during gameplay.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HudSidebarBoard {
     title: HudText,
     rows: [Option<HudLeaderboardRow>; MAX_HUD_SIDEBAR_ROWS],
     accent: Color,
+    metrics: [Option<HudMetric>; MAX_HUD_METRICS],
+    lives: Option<HudLives>,
 }
 
 impl HudSidebarBoard {
@@ -390,7 +392,30 @@ impl HudSidebarBoard {
             title,
             rows,
             accent,
+            metrics: [None; MAX_HUD_METRICS],
+            lives: None,
         }
+    }
+
+    /// Returns a copy appending `metric` into the first free summary slot above the ranking list.
+    #[must_use]
+    pub const fn with_metric(mut self, metric: HudMetric) -> Self {
+        let mut i = 0;
+        while i < MAX_HUD_METRICS {
+            if self.metrics[i].is_none() {
+                self.metrics[i] = Some(metric);
+                break;
+            }
+            i += 1;
+        }
+        self
+    }
+
+    /// Returns a copy attaching a lives indicator below the summary metrics.
+    #[must_use]
+    pub const fn with_lives(mut self, lives: HudLives) -> Self {
+        self.lives = Some(lives);
+        self
     }
 
     /// Borrowed panel heading (e.g. `"HIGH SCORES"`).
@@ -409,6 +434,18 @@ impl HudSidebarBoard {
     #[must_use]
     pub const fn accent(&self) -> Color {
         self.accent
+    }
+
+    /// Borrowed summary metric at `index` displayed above the ranking list.
+    #[must_use]
+    pub fn metric(&self, index: usize) -> Option<&HudMetric> {
+        self.metrics.get(index).and_then(Option::as_ref)
+    }
+
+    /// Borrowed optional lives indicator displayed above the ranking list.
+    #[must_use]
+    pub const fn lives(&self) -> Option<&HudLives> {
+        self.lives.as_ref()
     }
 }
 
@@ -961,6 +998,12 @@ impl GameHud {
     }
 }
 
+#[derive(Clone, Copy)]
+enum HorizontalAlign {
+    Center,
+    Left,
+}
+
 /// Computed native-resolution geometry splitting an outer viewport `bounds` into a flush top HUD
 /// strip (`hud_rect`) and aspect-preserving playfield (`play_rect`), preferring exact integer
 /// pixel scaling (`1:1` on `360p`, `2:1` on `720p`, `3:1` on `1080p`) whenever it fits.
@@ -974,19 +1017,32 @@ pub struct GameHudLayout {
 
 impl GameHudLayout {
     /// Computes the layout for `hud`, omitting the top HUD strip when `hud` carries no top-bar
-    /// metrics or lives so the playfield can use the full viewport height.
+    /// metrics or lives so the playfield can use the full viewport height. When `hud` displays a
+    /// right-side [`HudPlayerStandings`] panel, the playfield starts flush at `bounds.x()` so all
+    /// remaining horizontal space is available on the right for the standings display.
     #[must_use]
     pub fn compute_for_hud(bounds: Rect, play_w: u32, play_h: u32, hud: &GameHud) -> Self {
-        Self::compute_with_bar(bounds, play_w, play_h, hud.has_top_bar())
+        let align = if hud.standings().is_some() {
+            HorizontalAlign::Left
+        } else {
+            HorizontalAlign::Center
+        };
+        Self::compute_aligned(bounds, play_w, play_h, hud.has_top_bar(), align)
     }
 
     #[cfg(test)]
     #[must_use]
     fn compute(bounds: Rect, play_w: u32, play_h: u32) -> Self {
-        Self::compute_with_bar(bounds, play_w, play_h, true)
+        Self::compute_aligned(bounds, play_w, play_h, true, HorizontalAlign::Center)
     }
 
-    fn compute_with_bar(bounds: Rect, play_w: u32, play_h: u32, has_top_bar: bool) -> Self {
+    fn compute_aligned(
+        bounds: Rect,
+        play_w: u32,
+        play_h: u32,
+        has_top_bar: bool,
+        align: HorizontalAlign,
+    ) -> Self {
         if bounds.is_empty() || play_w == 0 || play_h == 0 {
             let empty = Rect::new(bounds.x(), bounds.y(), 0, 0);
             return Self {
@@ -1016,7 +1072,7 @@ impl GameHudLayout {
                 } else {
                     k.min((int_w / BASE_HUD_WIDTH).max(1)).max(1)
                 };
-                return Self::centered(bounds, int_w, int_hud_h, int_play_h, text_scale);
+                return Self::placed(bounds, int_w, int_hud_h, int_play_h, text_scale, align);
             }
         }
 
@@ -1024,7 +1080,7 @@ impl GameHudLayout {
             let (play_dst_w, play_dst_h) =
                 fit_aspect_size(bounds.width(), bounds.height(), play_w, play_h);
             let text_scale = (play_dst_w / BASE_HUD_WIDTH).max(1);
-            return Self::centered(bounds, play_dst_w, 0, play_dst_h, text_scale);
+            return Self::placed(bounds, play_dst_w, 0, play_dst_h, text_scale, align);
         }
 
         // Single-pass fractional fit: choose crisp integer HUD scale, then fit the playfield into
@@ -1045,14 +1101,24 @@ impl GameHudLayout {
         let hud_h = BASE_HUD_BAR_HEIGHT
             .saturating_mul(text_scale)
             .min(prelim_hud_h);
-        Self::centered(bounds, play_dst_w, hud_h, play_dst_h, text_scale)
+        Self::placed(bounds, play_dst_w, hud_h, play_dst_h, text_scale, align)
     }
 
-    fn centered(bounds: Rect, width: u32, hud_h: u32, play_h: u32, text_scale: u32) -> Self {
+    fn placed(
+        bounds: Rect,
+        width: u32,
+        hud_h: u32,
+        play_h: u32,
+        text_scale: u32,
+        align: HorizontalAlign,
+    ) -> Self {
         let total_h = hud_h.saturating_add(play_h);
-        let x = bounds
-            .x()
-            .saturating_add(bounds.width().saturating_sub(width) / 2);
+        let x = match align {
+            HorizontalAlign::Center => bounds
+                .x()
+                .saturating_add(bounds.width().saturating_sub(width) / 2),
+            HorizontalAlign::Left => bounds.x(),
+        };
         let y = bounds
             .y()
             .saturating_add(bounds.height().saturating_sub(total_h) / 2);
@@ -1191,17 +1257,36 @@ impl GameHudPainter {
             return;
         };
         let row_count = board.rows.iter().flatten().count() as u32;
-        if row_count == 0 || bounds.width() < 110 || bounds.height() < 48 {
+        let metric_count = board.metrics.iter().flatten().count() as u32;
+        let summary_count = metric_count.saturating_add(u32::from(board.lives.is_some()));
+        if (row_count == 0 && summary_count == 0) || bounds.width() < 110 || bounds.height() < 48 {
             return;
         }
 
         let s = self.layout.text_scale().min(bounds.width() / 116).max(1);
         let row_h = 16 * s;
         let header_h = 18 * s;
+        let raw_summary_h = if summary_count > 0 {
+            summary_count
+                .saturating_mul(22 * s)
+                .saturating_add(if row_count > 0 { 8 * s } else { 0 })
+        } else {
+            0
+        };
+        let summary_h = if raw_summary_h > 0
+            && (row_count == 0 || bounds.height() >= raw_summary_h.saturating_add(header_h + row_h))
+        {
+            raw_summary_h
+        } else {
+            0
+        };
+        let board_h = if row_count > 0 {
+            header_h.saturating_add(row_count.saturating_mul(row_h))
+        } else {
+            0
+        };
         let area_w = bounds.width().min(152 * s);
-        let area_h = header_h
-            .saturating_add(row_count.saturating_mul(row_h))
-            .min(bounds.height());
+        let area_h = summary_h.saturating_add(board_h).min(bounds.height());
         let area = Rect::new(
             bounds
                 .x()
@@ -1214,26 +1299,43 @@ impl GameHudPainter {
         );
 
         let font = SystemFont::scaled(s);
+        let pad_x = 8 * s;
+        if summary_h > 0 {
+            Self::paint_sidebar_summary(
+                fb,
+                &font,
+                area,
+                pad_x,
+                s,
+                &board.metrics,
+                board.lives.as_ref(),
+                row_count > 0,
+            );
+        }
+        if row_count == 0 {
+            return;
+        }
+
+        let board_y = area.y().saturating_add(summary_h);
         let title_w = font.measure_width(board.title.as_str());
         let title_x = area
             .x()
             .saturating_add(area.width().saturating_sub(title_w) / 2);
-        font.paint_text(fb, title_x, area.y(), board.title.as_str(), board.accent);
+        font.paint_text(fb, title_x, board_y, board.title.as_str(), board.accent);
 
         let div_margin = 8 * s;
         fb.fill_rect(
             Rect::new(
                 area.x().saturating_add(div_margin),
-                area.y().saturating_add(11 * s),
+                board_y.saturating_add(11 * s),
                 area.width().saturating_sub(div_margin * 2),
                 s,
             ),
             OVERLAY_DIVIDER,
         );
 
-        let pad_x = 8 * s;
         let text_h = 7 * s;
-        let mut y = area.y().saturating_add(header_h);
+        let mut y = board_y.saturating_add(header_h);
         for (idx, entry) in board.rows.iter().flatten().enumerate() {
             if y.saturating_add(row_h) > area.bottom() {
                 break;
@@ -1522,13 +1624,16 @@ impl GameHudPainter {
         }
     }
 
-    fn paint_standings_metrics<F: Framebuffer>(
+    #[allow(clippy::too_many_arguments)]
+    fn paint_sidebar_summary<F: Framebuffer>(
         fb: &mut F,
         font: &SystemFont,
         panel: Rect,
         pad_x: u32,
         s: u32,
-        metrics: &[Option<HudMetric>; MAX_HUD_STANDINGS_METRICS],
+        metrics: &[Option<HudMetric>],
+        lives: Option<&HudLives>,
+        draw_divider: bool,
     ) {
         let metric_h = 22 * s;
         let mut clipped = ClippedFramebuffer::new(fb, panel);
@@ -1544,15 +1649,28 @@ impl GameHudPainter {
             metric.paint(&mut clipped, font, col);
             y = y.saturating_add(metric_h);
         }
-        clipped.fill_rect(
-            Rect::new(
-                panel.x().saturating_add(pad_x),
-                y.saturating_add(2 * s),
-                panel.width().saturating_sub(pad_x * 2),
-                s,
-            ),
-            OVERLAY_DIVIDER,
-        );
+        if let Some(lives) = lives {
+            let col = HudColumn {
+                x: panel.x().saturating_add(pad_x),
+                right: panel.right().saturating_sub(pad_x),
+                label_y: y,
+                value_y: y.saturating_add(10 * s),
+                scale: s,
+            };
+            lives.paint(&mut clipped, font, col);
+            y = y.saturating_add(metric_h);
+        }
+        if draw_divider {
+            clipped.fill_rect(
+                Rect::new(
+                    panel.x().saturating_add(pad_x),
+                    y.saturating_add(2 * s),
+                    panel.width().saturating_sub(pad_x * 2),
+                    s,
+                ),
+                OVERLAY_DIVIDER,
+            );
+        }
     }
 
     fn paint_player_standings<F: Framebuffer>(
@@ -1596,7 +1714,7 @@ impl GameHudPainter {
         let pad_x = 6 * s;
         let text_h = 7 * s;
         if header_h > 0 {
-            Self::paint_standings_metrics(fb, &font, panel, pad_x, s, &standings.metrics);
+            Self::paint_sidebar_summary(fb, &font, panel, pad_x, s, &standings.metrics, None, true);
         }
         let mut y = panel.y().saturating_add(header_h);
 
@@ -2488,11 +2606,19 @@ mod tests {
 
         let l1080 = GameHudLayout::compute_for_hud(Rect::new(0, 0, 1920, 1080), 300, 260, &hud);
         assert_eq!(l1080.hud_rect().height(), 0);
-        assert_eq!(l1080.play_rect(), Rect::new(360, 20, 1200, 1040));
+        assert_eq!(l1080.play_rect(), Rect::new(0, 20, 1200, 1040));
 
-        let l360 = GameHudLayout::compute_for_hud(Rect::new(0, 0, 640, 360), 300, 260, &hud);
+        let l360 = GameHudLayout::compute_for_hud(Rect::new(0, 0, 640, 360), 380, 260, &hud);
         assert_eq!(l360.hud_rect().height(), 0);
+        assert_eq!(l360.play_rect().x(), 0);
         assert_eq!(l360.play_rect().height(), 360);
+        assert!(640 - l360.play_rect().right() >= 114);
+
+        let l720 = GameHudLayout::compute_for_hud(Rect::new(0, 0, 1280, 720), 380, 260, &hud);
+        assert_eq!(l720.hud_rect().height(), 0);
+        assert_eq!(l720.play_rect().x(), 0);
+        assert_eq!(l720.play_rect().height(), 720);
+        assert!(1280 - l720.play_rect().right() >= 228);
 
         let painter = GameHudPainter::new(l360);
         let mut fb = FakeFramebuffer::<{ 96 * 200 }>::new(96, 200).unwrap();
@@ -2506,6 +2632,83 @@ mod tests {
         let player_painted = (112..138).any(|y| (6..90).any(|x| fb.get_pixel(x, y) != bg));
         assert!(metrics_painted);
         assert!(player_painted);
+    }
+
+    #[test]
+    fn barless_sidebar_board_paints_metrics_and_lives_above_ranking() {
+        let accent = Color::rgb(255, 218, 10);
+        let mut rows = [None; MAX_HUD_SIDEBAR_ROWS];
+        rows[0] = Some(HudLeaderboardRow::new(
+            1,
+            HudText::from_str_lossy("MAX"),
+            1_250,
+            3,
+            false,
+        ));
+        rows[1] = Some(HudLeaderboardRow::new(
+            2,
+            HudText::from_str_lossy("YOU"),
+            120,
+            1,
+            true,
+        ));
+        let board = HudSidebarBoard::new(HudText::from_str_lossy("HIGH SCORES"), rows, accent)
+            .with_metric(
+                HudMetric::new(
+                    HudText::from_str_lossy("SCORE"),
+                    HudText::from_u32_6(120),
+                    HUD_LABEL,
+                    HUD_VALUE,
+                )
+                .with_dim_leading_zeros(),
+            )
+            .with_metric(
+                HudMetric::new(
+                    HudText::from_str_lossy("HIGH SCORE"),
+                    HudText::from_u32_6(1_250),
+                    accent,
+                    accent,
+                )
+                .with_dim_leading_zeros()
+                .with_suffix(HudText::from_str_lossy("MAX")),
+            )
+            .with_metric(
+                HudMetric::new(
+                    HudText::from_str_lossy("LVL"),
+                    HudText::from_u16_2(1),
+                    HUD_LABEL,
+                    HUD_VALUE,
+                )
+                .with_dim_leading_zeros(),
+            )
+            .with_lives(
+                HudLives::new(
+                    HudText::from_str_lossy("LIVES"),
+                    3,
+                    HUD_LABEL,
+                    Color::rgb(246, 248, 252),
+                )
+                .with_icon(LifeIcon::Badger),
+            );
+        let hud = GameHud::empty().with_sidebar(board);
+        assert!(!hud.has_top_bar());
+
+        let l360 = GameHudLayout::compute_for_hud(Rect::new(0, 0, 640, 360), 304, 336, &hud);
+        assert_eq!(l360.hud_rect().height(), 0);
+        assert_eq!(l360.play_rect(), Rect::new(168, 12, 304, 336));
+
+        let painter = GameHudPainter::new(l360);
+        let mut fb = FakeFramebuffer::<{ 152 * 320 }>::new(152, 320).unwrap();
+        let bg = fb.get_pixel(0, 0);
+        painter.paint_sidebar(&mut fb, Rect::new(0, 0, 152, 320), &hud);
+
+        // summary_h = 4*22 + 8 = 96, board_h = 18 + 2*16 = 50 -> area_h = 146, area_y = 87.
+        // Summary divider sits at area_y + 88 + 2 = 177.
+        assert_eq!(fb.get_pixel(8, 177), OVERLAY_DIVIDER);
+        let summary_painted = (87..175).any(|y| (8..144).any(|x| fb.get_pixel(x, y) != bg));
+        let board_painted = (183..233).any(|y| (8..144).any(|x| fb.get_pixel(x, y) != bg));
+        assert!(summary_painted);
+        assert!(board_painted);
     }
 
     #[test]
