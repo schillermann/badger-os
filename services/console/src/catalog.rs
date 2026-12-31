@@ -56,7 +56,7 @@ impl GameId {
                 self,
                 "BOMBER BADGER",
                 "ACTION  ·  1-4 PLAYERS",
-                "16-BIT ARENA WITH UP TO 4 GAMEPADS OR CPU RIVALS",
+                "DROP BOMBS AND BE THE LAST BADGER STANDING",
                 Color::rgb(0xFF, 0x6A, 0x24),
                 BOMBER_BADGER_COVER_ID,
                 BOMBER_BADGER_SURFACE_ID,

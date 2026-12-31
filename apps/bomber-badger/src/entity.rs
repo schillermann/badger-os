@@ -277,14 +277,25 @@ impl Player {
         }
     }
 
+    /// Returns `true` when the adjacent tile in `dir` is immediately walkable (not blocked by a
+    /// wall, pillar, soft block, or solid bomb).
+    pub fn is_ahead_open<F>(&self, dir: Direction, is_blocked: F) -> bool
+    where
+        F: Fn(GridPos) -> bool,
+    {
+        self.pos
+            .tile()
+            .step(dir)
+            .is_some_and(|next| !is_blocked(next))
+    }
+
     /// Returns `true` when moving in `dir` can make forward progress OR corner-slide around a
     /// pillar into an open adjacent lane (used to resolve diagonal D-Pad/stick holds cleanly).
     pub fn can_progress_in<F>(&self, dir: Direction, is_blocked: F) -> bool
     where
         F: Fn(GridPos) -> bool,
     {
-        let cur = self.pos.tile();
-        if cur.step(dir).is_some_and(|next| !is_blocked(next)) {
+        if self.is_ahead_open(dir, &is_blocked) {
             return true;
         }
         self.corner_slide_sign(dir, &is_blocked) != 0
@@ -349,7 +360,7 @@ impl Player {
 
     /// Returns `-1` or `+1` along the perpendicular axis when corner-sliding around a blocked tile
     /// into an open adjacent lane, or `0` if centered or no adjacent lane is open.
-    fn corner_slide_sign<F>(&self, dir: Direction, is_blocked: &F) -> i32
+    pub(crate) fn corner_slide_sign<F>(&self, dir: Direction, is_blocked: &F) -> i32
     where
         F: Fn(GridPos) -> bool,
     {

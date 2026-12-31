@@ -299,15 +299,40 @@ impl InputDeck {
             (Some(v), None) => Some(v),
             (None, Some(h)) => Some(h),
             (Some(v), Some(h)) => {
-                let v_ok = player.can_progress_in(v, &is_blocked);
-                let h_ok = player.can_progress_in(h, &is_blocked);
-                match (v_ok, h_ok) {
+                let v_open = player.is_ahead_open(v, &is_blocked);
+                let h_open = player.is_ahead_open(h, &is_blocked);
+                match (v_open, h_open) {
                     (true, false) => Some(v),
                     (false, true) => Some(h),
-                    _ => match self.pad_preferred_dir[idx] {
+                    (true, true) => match self.pad_preferred_dir[idx] {
                         Some(pref) if pref == v || pref == h => Some(pref),
                         _ => Some(h),
                     },
+                    (false, false) => {
+                        let v_slide = player.corner_slide_sign(v, &is_blocked);
+                        let h_slide = player.corner_slide_sign(h, &is_blocked);
+                        let h_dx = i32::from(h.delta().0);
+                        let v_dy = i32::from(v.delta().1);
+                        let v_with_h = v_slide == h_dx;
+                        let h_with_v = h_slide == v_dy;
+                        match (v_with_h, h_with_v) {
+                            (true, false) => Some(v),
+                            (false, true) => Some(h),
+                            _ => {
+                                let v_opposes_h = v_slide == -h_dx;
+                                let h_opposes_v = h_slide == -v_dy;
+                                match (v_opposes_h, h_opposes_v) {
+                                    (false, true) => Some(v),
+                                    (true, false) => Some(h),
+                                    (true, true) => None,
+                                    (false, false) => match self.pad_preferred_dir[idx] {
+                                        Some(pref) if pref == v || pref == h => Some(pref),
+                                        _ => Some(h),
+                                    },
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -686,6 +711,7 @@ impl BomberBadgerSession {
         if (pad_id as usize) >= MAX_GAMEPADS {
             return false;
         }
+        let state = state.without_right_stick();
 
         let mut ui_changed = false;
         let pad_bit = 1u8 << pad_id;
@@ -695,15 +721,17 @@ impl BomberBadgerSession {
         }
 
         let prev = self.inputs.pads[pad_id as usize];
+        if state.dirs() == prev.dirs() && state.buttons() == prev.buttons() {
+            return ui_changed;
+        }
         self.inputs.pads[pad_id as usize] = state;
         self.inputs
             .update_pad_preference(pad_id as usize, prev.dirs(), state.dirs());
         let newly_pressed = state.buttons() & !prev.buttons();
 
-        // Face buttons 1..=4 (bits 0..=3) drop a bomb; B10 (bit 9) = Start/Pause;
-        // B9 (bit 8) = Reset Match; L1/R1 (bits 4/5) = Mute toggle.
+        // Face buttons 1..=4 (bits 0..=3) drop a bomb; B9 (bit 8) = Reset Match;
+        // L1/R1 (bits 4/5) = Mute toggle. Start (B10) and the right analog stick are inert.
         const MASK_BOMB: u16 = 0b0000_0000_0000_1111;
-        const BTN_START: u16 = 1 << 9;
         const BTN_RESET: u16 = 1 << 8;
         const MASK_MUTE: u16 = (1 << 4) | (1 << 5);
 
@@ -714,9 +742,6 @@ impl BomberBadgerSession {
         if (newly_pressed & MASK_MUTE) != 0 {
             self.synth.flip_mute();
             ui_changed = true;
-        }
-        if (newly_pressed & BTN_START) != 0 {
-            return self.toggle_start_pause() || ui_changed;
         }
         if (newly_pressed & MASK_BOMB) != 0 {
             ui_changed |= self.try_bomb_action(pad_id, false);

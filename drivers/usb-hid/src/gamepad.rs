@@ -54,22 +54,27 @@ impl HidAxisField {
     /// Evaluates the axis against a centered deadzone, returning `-1`, `0`, or `+1`.
     #[must_use]
     pub fn direction(self, report: &[u8]) -> i8 {
+        self.deflection(report).0.signum() as i8
+    }
+
+    /// Evaluates signed deflection from center `(delta, span)` when outside the deadzone,
+    /// or `(0, span)` when centered/unreadable.
+    fn deflection(self, report: &[u8]) -> (i32, i32) {
         let Some(val) = read_bits_le(report, self.bit_offset, self.bit_size, self.logical_min < 0)
         else {
-            return 0;
+            return (0, 1);
         };
         let span = self.logical_max.saturating_sub(self.logical_min);
         if span < 4 {
-            return 0;
+            return (0, 1);
         }
         let center = self.logical_min.saturating_add(span / 2);
         let deadzone = (span / 8).max(1);
-        if val < center.saturating_sub(deadzone) {
-            -1
-        } else if val > center.saturating_add(deadzone) {
-            1
+        let delta = val.saturating_sub(center);
+        if delta < -deadzone || delta > deadzone {
+            (delta, span)
         } else {
-            0
+            (0, span)
         }
     }
 }
@@ -86,23 +91,33 @@ struct GamepadAxes {
 
 impl GamepadAxes {
     fn directions(self, report: &[u8]) -> u8 {
-        let mut dirs = 0u8;
-        let x_dir = self.x.map_or(0, |ax| ax.direction(report));
-        let horiz = if x_dir != 0 {
-            x_dir
-        } else {
-            self.z_alt.map_or(0, |az| az.direction(report))
+        let (hx, h_span) = match self.x.map(|ax| ax.deflection(report)) {
+            Some((d, s)) if d != 0 => (d, s),
+            _ => self.z_alt.map_or((0, 1), |az| az.deflection(report)),
         };
-        if horiz < 0 {
-            dirs |= DIR_LEFT;
-        } else if horiz > 0 {
-            dirs |= DIR_RIGHT;
+        let (vy, v_span) = self.y.map_or((0, 1), |ay| ay.deflection(report));
+
+        // Axial gate: suppress slight accidental perpendicular thumb drift on analog sticks
+        // when one axis is strongly dominant (> 2x deflection), while preserving true diagonals.
+        let h_mag = i64::from(hx.unsigned_abs()) * i64::from(v_span);
+        let v_mag = i64::from(vy.unsigned_abs()) * i64::from(h_span);
+        let allow_h = hx != 0 && (vy == 0 || v_mag <= h_mag.saturating_mul(2));
+        let allow_v = vy != 0 && (hx == 0 || h_mag <= v_mag.saturating_mul(2));
+
+        let mut dirs = 0u8;
+        if allow_h {
+            if hx < 0 {
+                dirs |= DIR_LEFT;
+            } else {
+                dirs |= DIR_RIGHT;
+            }
         }
-        let y_dir = self.y.map_or(0, |ay| ay.direction(report));
-        if y_dir < 0 {
-            dirs |= DIR_UP;
-        } else if y_dir > 0 {
-            dirs |= DIR_DOWN;
+        if allow_v {
+            if vy < 0 {
+                dirs |= DIR_UP;
+            } else {
+                dirs |= DIR_DOWN;
+            }
         }
         dirs
     }
@@ -789,6 +804,17 @@ pub(crate) mod tests {
         assert_eq!(
             pad.decode_state(1, &[0x80, 0x80, 0x86, 0x80, 0xff, 0x0f, 0x00, 0x40]),
             None
+        );
+
+        // Axial gate: full Right (byte[2]=0xff) with slight accidental Down drift (byte[1]=0xa5)
+        // decodes strictly as DIR_RIGHT, whereas a true 45-degree diagonal emits DIR_RIGHT | DIR_DOWN.
+        assert_eq!(
+            pad.decode_state(1, &[0x80, 0xa5, 0xff, 0x80, 0x80, 0x0f, 0x00, 0x40]),
+            Some(GamepadState::new(1, DIR_RIGHT, 0))
+        );
+        assert_eq!(
+            pad.decode_state(1, &[0x80, 0xff, 0xff, 0x80, 0x80, 0x0f, 0x00, 0x40]),
+            Some(GamepadState::new(1, DIR_RIGHT | DIR_DOWN, 0))
         );
     }
 

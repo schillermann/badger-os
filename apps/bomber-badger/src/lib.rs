@@ -152,6 +152,40 @@ mod tests {
     }
 
     #[test]
+    fn diagonal_analog_drift_above_pillar_never_rewinds_player_backwards() {
+        let mut game = BomberBadgerSession::with_language_and_gamepads(LanguageTag::EN, 0b0001);
+        // Walk Right from spawn (1, 1) into the left half of corridor tile (2, 1) (above HardPillar (2, 2)).
+        assert!(game.handle_input(AppInput::Gamepad(GamepadState::new(
+            0,
+            GamepadState::DIR_RIGHT,
+            0
+        ))));
+        for _ in 0..12 {
+            game.step_once();
+        }
+        assert_eq!(game.players()[0].tile(), GridPos::new(2, 1));
+        assert!(game.players()[0].pos().offset_x() < 0);
+
+        // Simulate analog stick drifting slightly Down while still holding Right:
+        // player must NEVER slide backwards (Left) back toward (1, 1).
+        let _ = game.handle_input(AppInput::Gamepad(GamepadState::new(
+            0,
+            GamepadState::DIR_RIGHT | GamepadState::DIR_DOWN,
+            0,
+        )));
+        let mut prev_x = game.players()[0].pos().x;
+        for _ in 0..20 {
+            game.step_once();
+            let cur_x = game.players()[0].pos().x;
+            assert!(
+                cur_x >= prev_x,
+                "diagonal Right+Down must not rewind player backwards (prev_x={prev_x}, cur_x={cur_x})"
+            );
+            prev_x = cur_x;
+        }
+    }
+
+    #[test]
     fn bomb_places_on_crumble_tile_detonates_and_b9_reset_does_not_double_trigger() {
         let mut grid = EffectGrid::empty();
         let pos = GridPos::new(3, 1);

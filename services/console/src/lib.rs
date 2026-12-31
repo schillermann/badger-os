@@ -231,6 +231,10 @@ mod tests {
             GameId::BomberBadger.metadata().subtitle(),
             "ACTION  ·  1-4 PLAYERS"
         );
+        assert_eq!(
+            GameId::BomberBadger.metadata().tagline(),
+            "DROP BOMBS AND BE THE LAST BADGER STANDING"
+        );
         assert_eq!(GameId::BomberBadger.screenshot_caption(1), "DROP BOMBS");
         assert_eq!(GameId::BomberBadger.screenshot_caption(2), "EXPLOSIONS");
 
