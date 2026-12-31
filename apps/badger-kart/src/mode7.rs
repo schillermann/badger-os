@@ -503,24 +503,16 @@ impl<'a> RaceScene<'a> {
             draw_lap_badge_row(local_x0, local_y, 20, 6, kart.lap(), TOTAL_LAPS, dst);
         }
 
-        // Top-right held item box (16x16 framed badge).
-        let bx = vp.w.saturating_sub(22);
+        // Top-right held item box (20x20 framed badge around a 16x16 pixel-art icon).
+        let bx = vp.w.saturating_sub(ItemBadge::SIZE + 4);
         let by = 4u32;
-        if local_y >= by && local_y < by + 16 {
+        if local_y >= by && local_y < by + ItemBadge::SIZE {
+            let badge = ItemBadge::new(kart.held_item());
             let ly = local_y - by;
-            for lx in 0..16u32 {
+            for lx in 0..ItemBadge::SIZE {
                 let px = bx + lx;
-                if px < local_x0 || px >= local_x0 + dst.len() as u32 {
-                    continue;
-                }
-                let out_i = (px - local_x0) as usize;
-                if lx == 0 || ly == 0 || lx == 15 || ly == 15 {
-                    dst[out_i] = Color::rgb(255, 218, 64);
-                } else {
-                    dst[out_i] = Color::rgb(16, 20, 38);
-                    if let Some(c) = sample_item_icon(kart.held_item(), lx as i32, ly as i32) {
-                        dst[out_i] = c;
-                    }
+                if px >= local_x0 && px < local_x0 + dst.len() as u32 {
+                    dst[(px - local_x0) as usize] = badge.pixel(lx, ly);
                 }
             }
         }
@@ -881,39 +873,127 @@ impl KartSprite {
     }
 }
 
-fn sample_item_icon(item: ItemKind, lx: i32, ly: i32) -> Option<Color> {
-    match item {
-        ItemKind::None => None,
-        ItemKind::TurboBerry => {
-            let dx = lx - 8;
-            let dy = ly - 8;
-            if dx * dx + dy * dy <= 16 {
-                Some(if dy < -1 {
-                    Color::rgb(255, 96, 86)
-                } else {
-                    Color::rgb(228, 32, 44)
-                })
-            } else if ly == 3 && (7..=9).contains(&lx) {
-                Some(Color::rgb(56, 212, 74))
-            } else {
-                None
-            }
+const TURBO_BERRY_ICON: [&[u8; 16]; 16] = [
+    b"................",
+    b".......gg.......",
+    b"....ggLggLgg....",
+    b"...oLLLLLLLLo...",
+    b"..ooGLLggLLGoo..",
+    b"..oRRHHRRRRRRo..",
+    b".oRRHWRRRYRRRRo.",
+    b".oRRHHRRRRRRDDo.",
+    b".oRRRRYRRRRYRDo.",
+    b"..oRRRRRRRRRDo..",
+    b"..oRRYRRRRYRDo..",
+    b"...oRRRRRRRDo...",
+    b"....oRRYRRDo....",
+    b".....oRRRDo.....",
+    b"......oooo......",
+    b"................",
+];
+
+const BANANA_ICON: [&[u8; 16]; 16] = [
+    b"................",
+    b"...........bb...",
+    b"..........bBBb..",
+    b"..........oYYo..",
+    b".........oYHYo..",
+    b".........oYHYGo.",
+    b"........oYHYGGo.",
+    b".......oYHYGGo..",
+    b"......oYHYGGo...",
+    b"....ooYHYGGo....",
+    b"..ooYYHYGGo.....",
+    b".bBYYYYGGo......",
+    b".bBYYGGoo.......",
+    b"..oooo..........",
+    b"................",
+    b"................",
+];
+
+const BADGER_SHELL_ICON: [&[u8; 16]; 16] = [
+    b"................",
+    b"................",
+    b".....oooooo.....",
+    b"...ooGLLLLGoo...",
+    b"..oGLLGddGLLGo..",
+    b".oGLGGdGGdGGDGo.",
+    b".oGGddGGGGddGGo.",
+    b"oGGdGGLLLLGGdGGo",
+    b"oGGdGGGGGGGGdGGo",
+    b"oGDGGGGGGGGGGDGo",
+    b".oWWWWWWWWWWWWo.",
+    b"..oWCCCCCCCCWo..",
+    b"...ooCCCCCCoo...",
+    b".....oooooo.....",
+    b"................",
+    b"................",
+];
+
+/// Immutable 20×20 HUD badge rendering a framed 16×16 pixel-art item icon.
+#[derive(Clone, Copy)]
+struct ItemBadge {
+    item: ItemKind,
+}
+
+impl ItemBadge {
+    const SIZE: u32 = 20;
+    const BORDER: Color = Color::rgb(255, 218, 64);
+    const BEVEL: Color = Color::rgb(124, 92, 26);
+    const BG: Color = Color::rgb(18, 24, 46);
+
+    const fn new(item: ItemKind) -> Self {
+        Self { item }
+    }
+
+    fn pixel(&self, lx: u32, ly: u32) -> Color {
+        if lx == 0 || ly == 0 || lx + 1 == Self::SIZE || ly + 1 == Self::SIZE {
+            Self::BORDER
+        } else if lx == 1 || ly == 1 || lx + 2 == Self::SIZE || ly + 2 == Self::SIZE {
+            Self::BEVEL
+        } else {
+            self.icon_pixel((lx - 2) as usize, (ly - 2) as usize)
+                .unwrap_or(Self::BG)
         }
-        ItemKind::Banana => {
-            if (5..=10).contains(&lx) && (5..=11).contains(&ly) {
-                Some(Color::rgb(255, 228, 42))
-            } else {
-                None
-            }
+    }
+
+    fn icon_pixel(&self, ix: usize, iy: usize) -> Option<Color> {
+        if ix >= 16 || iy >= 16 {
+            return None;
         }
-        ItemKind::BadgerShell => {
-            let dx = lx - 8;
-            let dy = ly - 8;
-            if dx * dx + dy * dy <= 18 {
-                Some(Color::rgb(46, 204, 72))
-            } else {
-                None
-            }
+        match self.item {
+            ItemKind::None => None,
+            ItemKind::TurboBerry => match TURBO_BERRY_ICON[iy][ix] {
+                b'o' => Some(Color::rgb(36, 12, 18)),
+                b'g' => Some(Color::rgb(24, 132, 44)),
+                b'G' => Some(Color::rgb(46, 178, 62)),
+                b'L' => Some(Color::rgb(96, 232, 92)),
+                b'R' => Some(Color::rgb(232, 34, 48)),
+                b'D' => Some(Color::rgb(164, 18, 34)),
+                b'H' => Some(Color::rgb(255, 138, 132)),
+                b'W' => Some(Color::rgb(255, 252, 250)),
+                b'Y' => Some(Color::rgb(255, 224, 96)),
+                _ => None,
+            },
+            ItemKind::Banana => match BANANA_ICON[iy][ix] {
+                b'o' => Some(Color::rgb(96, 62, 12)),
+                b'b' => Some(Color::rgb(78, 48, 18)),
+                b'B' => Some(Color::rgb(138, 88, 34)),
+                b'H' => Some(Color::rgb(255, 250, 152)),
+                b'Y' => Some(Color::rgb(255, 224, 38)),
+                b'G' => Some(Color::rgb(224, 168, 18)),
+                _ => None,
+            },
+            ItemKind::BadgerShell => match BADGER_SHELL_ICON[iy][ix] {
+                b'o' => Some(Color::rgb(12, 42, 18)),
+                b'd' => Some(Color::rgb(16, 98, 32)),
+                b'D' => Some(Color::rgb(22, 134, 42)),
+                b'G' => Some(Color::rgb(38, 192, 64)),
+                b'L' => Some(Color::rgb(138, 246, 118)),
+                b'W' => Some(Color::rgb(246, 248, 250)),
+                b'C' => Some(Color::rgb(226, 208, 152)),
+                _ => None,
+            },
         }
     }
 }
@@ -1012,4 +1092,40 @@ const fn blend_color(a: Color, b: Color, alpha: u8) -> Color {
         ((a.green() as u16 * inv + b.green() as u16 * al) >> 8) as u8,
         ((a.blue() as u16 * inv + b.blue() as u16 * al) >> 8) as u8,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn item_badge_renders_distinct_silhouettes_and_empty_slot() {
+        let render = |item| {
+            let badge = ItemBadge::new(item);
+            let mut out = [ItemBadge::BG; 256];
+            for y in 0..16u32 {
+                for x in 0..16u32 {
+                    out[(y * 16 + x) as usize] = badge.pixel(x + 2, y + 2);
+                }
+            }
+            out
+        };
+
+        let empty = render(ItemKind::None);
+        let berry = render(ItemKind::TurboBerry);
+        let banana = render(ItemKind::Banana);
+        let shell = render(ItemKind::BadgerShell);
+
+        assert!(empty.iter().all(|&c| c == ItemBadge::BG));
+        assert_eq!(
+            ItemBadge::new(ItemKind::None).pixel(0, 0),
+            ItemBadge::BORDER
+        );
+        for icon in [berry, banana, shell] {
+            assert!(icon.iter().filter(|&&c| c != ItemBadge::BG).count() >= 50);
+        }
+        assert_ne!(berry, banana);
+        assert_ne!(banana, shell);
+        assert_ne!(berry, shell);
+    }
 }
