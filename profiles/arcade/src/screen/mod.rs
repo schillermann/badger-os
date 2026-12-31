@@ -5,6 +5,7 @@ mod home;
 mod label;
 mod overlay;
 mod palette;
+mod screensaver;
 mod surface;
 mod viewport;
 
@@ -16,6 +17,7 @@ use crate::session::{ConsoleModal, ConsoleMode, ConsoleSession, RenderDirty};
 use home::{GameTile, HomeScreen, SelectedGameBanner};
 use overlay::ModalOverlay;
 use palette::BG_BLACK;
+use screensaver::ScreensaverScreen;
 use viewport::GameViewport;
 
 /// Stateless Badger Arcade TV desktop compositor operating on `&mut dyn Framebuffer`.
@@ -29,11 +31,16 @@ impl ConsoleCompositor {
         Self
     }
 
-    /// Renders the complete current [`ConsoleSession`] frame (either the black-background tile
-    /// launcher or the active fullscreen game, plus any active modal overlay) into `fb`.
+    /// Renders the complete current [`ConsoleSession`] frame (the retro disco & fireworks
+    /// screensaver when idle, or the black-background tile launcher / active fullscreen game plus
+    /// any active modal overlay) into `fb`.
     pub fn render<F: Framebuffer + ?Sized>(&self, session: &ConsoleSession, fb: &mut F) {
-        let layout = ConsoleLayout::for_screen(fb.width(), fb.height());
         let mut fb_ref = fb;
+        if session.is_screensaver_active() {
+            ScreensaverScreen::new(session.screensaver()).draw(&mut fb_ref);
+            return;
+        }
+        let layout = ConsoleLayout::for_screen(fb_ref.width(), fb_ref.height());
 
         match session.mode() {
             ConsoleMode::Launcher => HomeScreen::new(session, layout).draw(&mut fb_ref),
@@ -51,8 +58,15 @@ impl ConsoleCompositor {
         dirty: RenderDirty,
         fb: &mut F,
     ) {
-        let layout = ConsoleLayout::for_screen(fb.width(), fb.height());
+        if dirty == RenderDirty::None {
+            return;
+        }
         let mut fb_ref = fb;
+        if session.is_screensaver_active() {
+            ScreensaverScreen::new(session.screensaver()).draw(&mut fb_ref);
+            return;
+        }
+        let layout = ConsoleLayout::for_screen(fb_ref.width(), fb_ref.height());
 
         match dirty {
             RenderDirty::None => {}

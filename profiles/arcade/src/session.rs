@@ -12,6 +12,7 @@ use bomber_badger::BomberBadgerSession;
 
 use crate::catalog::{GameId, GameMetadata, GamePreviewReel, SCREENSHOT_COUNT};
 use crate::layout::{GRID_COLUMNS, GRID_VISIBLE_ROWS};
+use crate::screensaver::{DiscoScreensaver, ScreensaverTick};
 
 /// Total slides cycled inside the selected square tile (`Cover` + `SCREENSHOT_COUNT` screenshots).
 pub const SLIDESHOW_FRAME_COUNT: usize = 1 + SCREENSHOT_COUNT;
@@ -68,6 +69,8 @@ pub enum MenuAction {
     Controls,
     /// Open the centered system version & live diagnostics (`ABOUT`) modal.
     About,
+    /// Immediately start the retro disco & New Year's Eve fireworks screensaver (`SCREENSAVER`).
+    Screensaver,
     /// Exit the currently running game and return to the Badger Arcade launcher.
     ExitGame,
     /// Shut down peripherals, blank HDMI, and halt the console hardware (`POWER OFF`).
@@ -82,6 +85,7 @@ impl MenuAction {
             Self::Sound => "SOUND",
             Self::Controls => "CONTROLS",
             Self::About => "ABOUT",
+            Self::Screensaver => "SCREENSAVER",
             Self::ExitGame => "EXIT GAME",
             Self::PowerOff => "POWER OFF",
         }
@@ -102,18 +106,20 @@ pub enum ConsoleModal {
 }
 
 /// Menu actions offered when pressing `Select` in the Badger Arcade launcher.
-pub const LAUNCHER_MENU_ACTIONS: [MenuAction; 4] = [
+pub const LAUNCHER_MENU_ACTIONS: [MenuAction; 5] = [
     MenuAction::Sound,
     MenuAction::Controls,
     MenuAction::About,
+    MenuAction::Screensaver,
     MenuAction::PowerOff,
 ];
 
 /// Menu actions offered when pressing `Select` during active gameplay.
-pub const GAME_MENU_ACTIONS: [MenuAction; 4] = [
+pub const GAME_MENU_ACTIONS: [MenuAction; 5] = [
     MenuAction::Sound,
     MenuAction::Controls,
     MenuAction::About,
+    MenuAction::Screensaver,
     MenuAction::ExitGame,
 ];
 
@@ -203,6 +209,26 @@ const HOME_GAMEPAD_BUTTON: u8 = 13;
 /// Returns `true` when `button` transitioned from released (`prev`) to pressed (`pad`).
 fn button_pressed(pad: GamepadState, prev: GamepadState, button: u8) -> bool {
     pad.button(button) && !prev.button(button)
+}
+
+/// Returns `true` when any directional or button bit on `pad` transitioned from released to pressed.
+const fn gamepad_pressed_any(pad: GamepadState, prev: GamepadState) -> bool {
+    (pad.dirs() & !prev.dirs()) != 0
+        || (pad.right_dirs() & !prev.right_dirs()) != 0
+        || (pad.buttons() & !prev.buttons()) != 0
+}
+
+/// Returns `true` when any directional or button bit on `pad` changed relative to `prev`.
+const fn gamepad_changed(pad: GamepadState, prev: GamepadState) -> bool {
+    pad.dirs() != prev.dirs()
+        || pad.right_dirs() != prev.right_dirs()
+        || pad.buttons() != prev.buttons()
+}
+
+/// Returns `true` when `pad` carries active user input (any held direction/button or state change),
+/// filtering out 62.5 Hz neutral idle USB polls.
+const fn gamepad_has_activity(pad: GamepadState, prev: GamepadState) -> bool {
+    pad.dirs() != 0 || pad.right_dirs() != 0 || pad.buttons() != 0 || gamepad_changed(pad, prev)
 }
 
 /// Returns `true` when the gamepad holds the instant-exit chord (`Select + Start` or `Home`).
@@ -499,6 +525,7 @@ pub struct ConsoleSession {
     badger_maze_scores_dirty: bool,
     badger_maze_last_name: Option<PlayerName>,
     screen_size: (u32, u32),
+    screensaver: DiscoScreensaver,
     dirty: RenderDirty,
 }
 
@@ -534,8 +561,21 @@ impl ConsoleSession {
             badger_maze_scores_dirty: false,
             badger_maze_last_name: None,
             screen_size: (width, height),
+            screensaver: DiscoScreensaver::new(),
             dirty: RenderDirty::Full,
         }
+    }
+
+    /// Returns `true` when the 5-minute idle disco & fireworks screensaver is currently active.
+    #[must_use]
+    pub const fn is_screensaver_active(&self) -> bool {
+        self.screensaver.is_active()
+    }
+
+    /// Crate-internal read-only access to the screensaver simulation state for rendering.
+    #[must_use]
+    pub(crate) const fn screensaver(&self) -> &DiscoScreensaver {
+        &self.screensaver
     }
 
     /// Current console screen mode (`Launcher` or `Playing(game)`).
@@ -621,7 +661,7 @@ impl ConsoleSession {
     pub fn set_build_version(&mut self, version: &'static str) {
         if self.status_bar.build_version != version {
             self.status_bar.build_version = version;
-            if self.is_about_open() {
+            if self.is_about_open() && !self.screensaver.is_active() {
                 self.dirty = self.dirty.merge(RenderDirty::Modal);
             }
         }
@@ -632,7 +672,7 @@ impl ConsoleSession {
     pub fn update_status_bar(&mut self, status: ConsoleStatusBar) {
         if self.status_bar != status {
             self.status_bar = status;
-            if self.is_about_open() {
+            if self.is_about_open() && !self.screensaver.is_active() {
                 self.dirty = self.dirty.merge(RenderDirty::Modal);
             }
         }
@@ -893,6 +933,12 @@ impl ConsoleSession {
 
     /// Processes one hardware-blind [`ConsoleInput`]; returns `true` when the screen needs redraw.
     pub fn handle_input(&mut self, input: ConsoleInput) -> bool {
+        if self.screensaver.is_active() {
+            return self.handle_screensaver_input(input);
+        }
+        if self.input_has_activity(input) {
+            self.screensaver.note_activity();
+        }
         if matches!(input, ConsoleInput::ToggleHelp) {
             return self.toggle_help();
         }
@@ -912,9 +958,75 @@ impl ConsoleSession {
         }
     }
 
-    /// Advances the active game simulation (or the selected launcher tile's in-tile slideshow) at
-    /// monotonic OS timestamp `now_ms`. Returns `true` when a new frame should be rendered.
+    fn input_has_activity(&self, input: ConsoleInput) -> bool {
+        match input {
+            ConsoleInput::Gamepad(pad) => {
+                let slot = usize::from(pad.pad_id());
+                slot < MAX_GAMEPADS && gamepad_has_activity(pad, self.prev_pads[slot])
+            }
+            _ => true,
+        }
+    }
+
+    fn suspend_active_game_clock(&mut self) {
+        if matches!(self.mode, ConsoleMode::Playing(_)) && !self.is_modal_open() {
+            if let Some(game) = self.active_game.as_game_mut() {
+                game.suspend_clock();
+            }
+        }
+    }
+
+    /// Manually starts the retro disco & New Year's Eve fireworks screensaver immediately, closing
+    /// any open modal and suspending active gameplay until woken by user input.
+    pub fn start_screensaver(&mut self) {
+        self.suspend_active_game_clock();
+        self.modal = ConsoleModal::None;
+        self.exit_hold.reset();
+        self.screensaver.activate_now();
+        self.dirty = RenderDirty::Full;
+    }
+
+    fn handle_screensaver_input(&mut self, input: ConsoleInput) -> bool {
+        match input {
+            ConsoleInput::Gamepad(pad) => {
+                if usize::from(pad.pad_id()) >= MAX_GAMEPADS {
+                    return false;
+                }
+                let prev = self.latch_pad(pad);
+                if gamepad_pressed_any(pad, prev) {
+                    self.screensaver.dismiss();
+                    self.dirty = RenderDirty::Full;
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => {
+                self.screensaver.dismiss();
+                self.dirty = RenderDirty::Full;
+                true
+            }
+        }
+    }
+
+    /// Advances the idle screensaver, active game simulation, or selected launcher tile's in-tile
+    /// slideshow at monotonic OS timestamp `now_ms`. Returns `true` when a new frame should be
+    /// rendered.
     pub fn tick(&mut self, now_ms: u64) -> bool {
+        match self.screensaver.tick(now_ms) {
+            ScreensaverTick::Activated => {
+                self.suspend_active_game_clock();
+                self.exit_hold.reset();
+                self.dirty = RenderDirty::Full;
+                return true;
+            }
+            ScreensaverTick::FrameAdvanced => {
+                self.dirty = RenderDirty::Full;
+                return true;
+            }
+            ScreensaverTick::ActiveWaiting => return false,
+            ScreensaverTick::Inactive => {}
+        }
         if self.is_modal_open() {
             return false;
         }
@@ -993,6 +1105,10 @@ impl ConsoleSession {
             MenuAction::About => {
                 self.modal = ConsoleModal::About;
                 self.dirty = RenderDirty::Full;
+                true
+            }
+            MenuAction::Screensaver => {
+                self.start_screensaver();
                 true
             }
             MenuAction::ExitGame => {
@@ -1315,20 +1431,29 @@ impl Default for ConsoleSession {
 impl AudioSource for ConsoleSession {
     fn mix_stereo_i16(&mut self, out: &mut [[i16; 2]]) {
         let vol = self.audio_volume.current();
-        if !vol.is_silent()
-            && matches!(self.mode, ConsoleMode::Playing(_))
-            && self.modal == ConsoleModal::None
-        {
+        if vol.is_silent() {
+            out.fill([0, 0]);
+            return;
+        }
+        let active = if self.screensaver.is_active() {
+            self.screensaver.mix_stereo_i16(out);
+            true
+        } else if matches!(self.mode, ConsoleMode::Playing(_)) && self.modal == ConsoleModal::None {
             if let Some(game) = self.active_game.as_game_mut() {
                 game.mix_stereo_i16(out);
-                if vol != AudioVolume::FULL {
-                    for frame in out.iter_mut() {
-                        *frame = vol.scale_frame(*frame);
-                    }
-                }
-                return;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !active {
+            out.fill([0, 0]);
+        } else if vol != AudioVolume::FULL {
+            for frame in out.iter_mut() {
+                *frame = vol.scale_frame(*frame);
             }
         }
-        out.fill([0, 0]);
     }
 }

@@ -17,6 +17,7 @@ fn menu_actions_expose_english_labels_and_mode_specific_lists() {
     assert_eq!(MenuAction::Sound.label(), "SOUND");
     assert_eq!(MenuAction::Controls.label(), "CONTROLS");
     assert_eq!(MenuAction::About.label(), "ABOUT");
+    assert_eq!(MenuAction::Screensaver.label(), "SCREENSAVER");
     assert_eq!(MenuAction::ExitGame.label(), "EXIT GAME");
     assert_eq!(MenuAction::PowerOff.label(), "POWER OFF");
 
@@ -27,6 +28,7 @@ fn menu_actions_expose_english_labels_and_mode_specific_lists() {
             MenuAction::Sound,
             MenuAction::Controls,
             MenuAction::About,
+            MenuAction::Screensaver,
             MenuAction::PowerOff,
         ]
     );
@@ -38,6 +40,7 @@ fn menu_actions_expose_english_labels_and_mode_specific_lists() {
             MenuAction::Sound,
             MenuAction::Controls,
             MenuAction::About,
+            MenuAction::Screensaver,
             MenuAction::ExitGame,
         ]
     );
@@ -137,10 +140,10 @@ fn power_off_menu_action_sets_one_shot_power_off_request() {
     assert!(!session.take_power_off_request());
 
     assert!(tap(&mut session, PAD_SELECT));
-    for _ in 0..3 {
+    for _ in 0..4 {
         assert!(tap(&mut session, PAD_DOWN));
     }
-    assert_eq!(session.modal(), ConsoleModal::Menu { selected: 3 });
+    assert_eq!(session.modal(), ConsoleModal::Menu { selected: 4 });
 
     assert!(tap(&mut session, PAD_CONFIRM));
     assert_eq!(session.modal(), ConsoleModal::None);
@@ -170,12 +173,12 @@ fn in_game_menu_freezes_simulation_and_exit_game_returns_to_launcher() {
     assert_eq!(session.modal(), ConsoleModal::None);
     assert_eq!(session.mode(), ConsoleMode::Playing(GameId::BadgerMaze));
 
-    // Reopen, navigate to EXIT GAME (index 3), confirm -> returns to Launcher.
+    // Reopen, navigate to EXIT GAME (index 4), confirm -> returns to Launcher.
     assert!(tap(&mut session, PAD_SELECT));
-    for _ in 0..3 {
+    for _ in 0..4 {
         assert!(tap(&mut session, PAD_DOWN));
     }
-    assert_eq!(session.modal(), ConsoleModal::Menu { selected: 3 });
+    assert_eq!(session.modal(), ConsoleModal::Menu { selected: 4 });
     assert!(tap(&mut session, PAD_CONFIRM));
     assert_eq!(session.mode(), ConsoleMode::Launcher);
     assert_eq!(session.modal(), ConsoleModal::None);
