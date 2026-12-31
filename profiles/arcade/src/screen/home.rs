@@ -38,7 +38,7 @@ impl Drawable for HomeScreen<'_> {
     }
 }
 
-/// Top title bar with brand badge, centered menu shortcut hint, and connected gamepad status.
+/// Top title bar with brand badge and connected gamepad status.
 pub(crate) struct HomeHeader<'a> {
     session: &'a ConsoleSession,
     layout: ConsoleLayout,
@@ -96,13 +96,6 @@ impl Drawable for HomeHeader<'_> {
             TEXT_SECONDARY
         };
         TextLabel::right(header, self.gamepad_status_label(), scale, status_color).draw(fb);
-
-        // Centered top-edge Menu shortcut hint (`[SELECT] MENU`).
-        let menu_hint = ButtonHint::menu(scale);
-        let (help_w, help_h) = menu_hint.size();
-        let help_x = header.x() + header.width().saturating_sub(help_w) / 2;
-        let help_y = header.y() + header.height().saturating_sub(help_h) / 2;
-        menu_hint.at(help_x, help_y).draw(fb);
 
         // Thin horizontal divider beneath the header.
         fb.fill_rect(
@@ -231,7 +224,7 @@ impl Drawable for GameTile<'_> {
     }
 }
 
-/// Bottom banner displaying title, subtitle, tagline, and launch CTA for the selected game.
+/// Bottom banner displaying title, subtitle, tagline, and action hints for the selected game.
 pub(crate) struct SelectedGameBanner<'a> {
     session: &'a ConsoleSession,
     layout: ConsoleLayout,
@@ -261,11 +254,101 @@ impl Drawable for SelectedGameBanner<'_> {
             sub_font.paint_text(fb, tag_x, sub_y, meta.tagline(), TEXT_SECONDARY);
         }
 
-        // Right-aligned gamepad launch hint (`[B3] PLAY`).
-        let cta_hint = ButtonHint::play(scale);
-        let (cta_w, _) = cta_hint.size();
-        cta_hint
-            .at(band.right().saturating_sub(cta_w), band.y() + 2 * scale)
-            .draw(fb);
+        // Right-aligned gamepad action hints (`[SELECT] MENU` alongside `[B3] PLAY`).
+        let play_hint = ButtonHint::play(scale);
+        let menu_hint = ButtonHint::menu(scale);
+        let (play_w, _) = play_hint.size();
+        let (menu_w, _) = menu_hint.size();
+        let hint_gap = 12 * scale;
+        let play_x = band.right().saturating_sub(play_w);
+        let menu_x = play_x.saturating_sub(hint_gap + menu_w);
+        let hint_y = band.y();
+        menu_hint.at(menu_x, hint_y).draw(fb);
+        play_hint.at(play_x, hint_y).draw(fb);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate alloc;
+
+    use alloc::vec;
+    use badger_compositor::{
+        Drawable, Font, Framebuffer, ScaledFont, SliceFramebuffer, SystemFont,
+    };
+
+    use super::*;
+
+    #[test]
+    fn launcher_displays_select_menu_hint_together_with_b3_play_in_banner() {
+        for (width, height) in [(640u32, 360u32), (1280, 720)] {
+            let layout = ConsoleLayout::for_screen(width, height);
+            let scale = layout.text_scale();
+            let band = layout.info_band();
+            let header = layout.header();
+            let session = ConsoleSession::new();
+
+            let mut pixels = vec![BG_BLACK.raw(); (width * height) as usize];
+            let mut fb = SliceFramebuffer::new(&mut pixels, width, height).expect("valid fb");
+            HomeScreen::new(&session, layout).draw(&mut fb);
+
+            // Header center must not contain the old centered `[SELECT] MENU` badge.
+            let menu_hint = ButtonHint::menu(scale);
+            let (menu_w, menu_h) = menu_hint.size();
+            let old_x = header.x() + header.width().saturating_sub(menu_w) / 2;
+            let old_y = header.y() + header.height().saturating_sub(menu_h) / 2;
+            for y in old_y..(old_y + menu_h) {
+                for x in old_x..(old_x + menu_hint.badge_width()) {
+                    assert_ne!(
+                        fb.get_pixel(x, y),
+                        ACCENT_BLUE_SOFT,
+                        "header center must no longer draw the Select badge at {width}x{height}"
+                    );
+                }
+            }
+
+            // Bottom banner must paint `[SELECT] MENU` directly to the left of `[B3] PLAY`.
+            let play_hint = ButtonHint::play(scale);
+            let (play_w, play_h) = play_hint.size();
+            let play_x = band.right().saturating_sub(play_w);
+            let menu_x = play_x.saturating_sub(12 * scale + menu_w);
+            let hint_y = band.y();
+
+            let title_font = ScaledFont::new(SystemFont::new(), scale + 1);
+            for game in GameId::ALL {
+                let title_right = band.x() + title_font.measure_width(game.metadata().title());
+                assert!(
+                    title_right < menu_x,
+                    "title {:?} overlaps [SELECT] MENU at {width}x{height}",
+                    game.metadata().title()
+                );
+            }
+
+            let mut saw_menu_badge = false;
+            for y in hint_y..(hint_y + menu_h) {
+                for x in menu_x..(menu_x + menu_hint.badge_width()) {
+                    if fb.get_pixel(x, y) == ACCENT_BLUE_SOFT {
+                        saw_menu_badge = true;
+                    }
+                }
+            }
+            assert!(
+                saw_menu_badge,
+                "[SELECT] MENU badge must be painted in the bottom banner at {width}x{height}"
+            );
+
+            let mut saw_play_badge = false;
+            for y in hint_y..(hint_y + play_h) {
+                for x in play_x..(play_x + play_hint.badge_width()) {
+                    if fb.get_pixel(x, y) == ACCENT_BLUE_GLOW {
+                        saw_play_badge = true;
+                    }
+                }
+            }
+            assert!(
+                saw_play_badge,
+                "[B3] PLAY badge must be painted in the bottom banner at {width}x{height}"
+            );
+        }
     }
 }
