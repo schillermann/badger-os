@@ -1,6 +1,7 @@
 //! Pure `#![no_std]`, zero-heap TV console pixel compositor composing [`HomeScreen`],
 //! [`GameViewport`], and [`ModalOverlay`] onto any hardware-blind [`Framebuffer`].
 
+mod dj_screensaver;
 mod home;
 mod label;
 mod miami_screensaver;

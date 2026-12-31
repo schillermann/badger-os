@@ -10,6 +10,7 @@ use crate::screensaver::{
     RocketPhase, FP_SHIFT, VIRTUAL_HEIGHT, VIRTUAL_WIDTH,
 };
 
+use super::dj_screensaver::DjRenderer;
 use super::miami_screensaver::MiamiRenderer;
 use super::palette::BG_BLACK;
 
@@ -366,7 +367,8 @@ impl<'a, F: Framebuffer> PixelCanvas<'a, F> {
     }
 }
 
-/// Fullscreen Badger Arcade screensaver view dispatching to the active theme (`Disco` or `Miami`).
+/// Fullscreen Badger Arcade screensaver view dispatching to the active theme
+/// (`Disco`, `Miami`, or `Dj`).
 pub(crate) struct ScreensaverScreen<'a> {
     state: &'a ArcadeScreensaver,
 }
@@ -582,6 +584,9 @@ impl Drawable for ScreensaverScreen<'_> {
             ActiveScreensaverScene::Disco(disco) => Self::draw_disco(&mut canvas, disco),
             ActiveScreensaverScene::Miami(miami) => {
                 MiamiRenderer::new(&mut canvas, miami.frame()).draw(miami);
+            }
+            ActiveScreensaverScene::Dj(dj) => {
+                DjRenderer::new(&mut canvas, dj).draw(dj);
             }
         }
     }

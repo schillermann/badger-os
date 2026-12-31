@@ -1,16 +1,18 @@
 //! Zero-heap, `#![no_std]` Badger Arcade idle screensaver simulation: tracks the 5-minute
-//! inactivity timeout and drives deterministic retro New Year's Eve disco & fireworks or the
-//! Miami Sunset Convertible coastal cruise with relaxing audio.
+//! inactivity timeout and drives deterministic retro New Year's Eve disco & fireworks, the
+//! Miami Sunset Convertible coastal cruise, or the Rooftop Festival DJ Party with rotating
+//! party songs.
 
 use badger_abi::AudioSource;
 
+use crate::dj_screensaver::DjScene;
 use crate::miami_screensaver::MiamiScene;
 use crate::screensaver_audio::{DiscoAudioSynth, StereoPan, DISCO_TRACK_COUNT};
 
 /// Selectable Badger Arcade idle screensaver mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ScreensaverKind {
-    /// Alternates automatically between Disco and Miami every [`SCREENSAVER_ALTERNATE_FRAMES`]
+    /// Rotates automatically across Disco, Miami, and Dj every [`SCREENSAVER_ALTERNATE_FRAMES`]
     /// frames (~30 s) and across consecutive activations.
     #[default]
     Auto,
@@ -19,11 +21,14 @@ pub enum ScreensaverKind {
     /// Miami sunset convertible cruising along Ocean Drive with wind-blown hair, relaxing
     /// chillwave & ocean audio, and lively coastal background action.
     Miami,
+    /// Open-air rooftop festival DJ spinning rotating party songs in front of a dancing crowd
+    /// with LED spectrum wall, sweeping lasers, CO2 cryo jets, and confetti bursts.
+    Dj,
 }
 
 impl ScreensaverKind {
     /// All available Badger Arcade screensaver modes in menu cycle order.
-    pub const ALL: [Self; 3] = [Self::Auto, Self::Disco, Self::Miami];
+    pub const ALL: [Self; 4] = [Self::Auto, Self::Disco, Self::Miami, Self::Dj];
 
     /// Compact uppercase English mode name shown inside the `Select` menu modal.
     #[must_use]
@@ -32,6 +37,7 @@ impl ScreensaverKind {
             Self::Auto => "AUTO",
             Self::Disco => "DISCO",
             Self::Miami => "MIAMI",
+            Self::Dj => "DJ",
         }
     }
 
@@ -42,6 +48,7 @@ impl ScreensaverKind {
             Self::Auto => 0usize,
             Self::Disco => 1usize,
             Self::Miami => 2usize,
+            Self::Dj => 3usize,
         };
         let len = Self::ALL.len();
         let next = if delta < 0 {
@@ -247,13 +254,15 @@ impl Rng32 {
 enum ScreensaverTheme {
     Disco,
     Miami,
+    Dj,
 }
 
 impl ScreensaverTheme {
-    const fn opposite(self) -> Self {
+    const fn next(self) -> Self {
         match self {
             Self::Disco => Self::Miami,
-            Self::Miami => Self::Disco,
+            Self::Miami => Self::Dj,
+            Self::Dj => Self::Disco,
         }
     }
 
@@ -261,6 +270,7 @@ impl ScreensaverTheme {
         match self {
             Self::Disco => ScreensaverKind::Disco,
             Self::Miami => ScreensaverKind::Miami,
+            Self::Dj => ScreensaverKind::Dj,
         }
     }
 
@@ -268,6 +278,7 @@ impl ScreensaverTheme {
         match self {
             Self::Disco => ActiveScreensaverScene::Disco(DiscoScene::seeded(seed_ms)),
             Self::Miami => ActiveScreensaverScene::Miami(MiamiScene::seeded(seed_ms)),
+            Self::Dj => ActiveScreensaverScene::Dj(DjScene::seeded(seed_ms)),
         }
     }
 }
@@ -358,6 +369,7 @@ impl DiscoScene {
 pub(crate) enum ActiveScreensaverScene {
     Disco(DiscoScene),
     Miami(MiamiScene),
+    Dj(DjScene),
 }
 
 impl ActiveScreensaverScene {
@@ -365,6 +377,7 @@ impl ActiveScreensaverScene {
         match self {
             Self::Disco(_) => ScreensaverTheme::Disco,
             Self::Miami(_) => ScreensaverTheme::Miami,
+            Self::Dj(_) => ScreensaverTheme::Dj,
         }
     }
 
@@ -372,6 +385,7 @@ impl ActiveScreensaverScene {
         match self {
             Self::Disco(disco) => disco.frame(),
             Self::Miami(miami) => miami.frame(),
+            Self::Dj(dj) => dj.frame(),
         }
     }
 
@@ -379,6 +393,7 @@ impl ActiveScreensaverScene {
         match self {
             Self::Disco(disco) => disco.step(),
             Self::Miami(miami) => miami.step(),
+            Self::Dj(dj) => dj.step(),
         }
     }
 }
@@ -406,13 +421,14 @@ impl ArcadeScreensaver {
         }
     }
 
-    /// Currently selected [`ScreensaverKind`] (`Auto`, `Disco`, or `Miami`).
+    /// Currently selected [`ScreensaverKind`] (`Auto`, `Disco`, `Miami`, or `Dj`).
     #[must_use]
     pub(crate) const fn kind(&self) -> ScreensaverKind {
         self.kind
     }
 
-    /// Concrete scene currently running (`Some(Disco)` or `Some(Miami)`), or `None` when idle.
+    /// Concrete scene currently running (`Some(Disco)`, `Some(Miami)`, or `Some(Dj)`), or `None`
+    /// when idle.
     #[must_use]
     pub(crate) const fn active_scene_kind(&self) -> Option<ScreensaverKind> {
         if self.is_active() {
@@ -506,11 +522,12 @@ impl ArcadeScreensaver {
         let theme = match self.kind {
             ScreensaverKind::Auto => {
                 let pick = self.next_auto_theme;
-                self.next_auto_theme = pick.opposite();
+                self.next_auto_theme = pick.next();
                 pick
             }
             ScreensaverKind::Disco => ScreensaverTheme::Disco,
             ScreensaverKind::Miami => ScreensaverTheme::Miami,
+            ScreensaverKind::Dj => ScreensaverTheme::Dj,
         };
         self.mode = Mode::Active {
             last_frame_ms: anchor_ms,
@@ -522,8 +539,8 @@ impl ArcadeScreensaver {
     fn step_active(&mut self, now_ms: u64, scene_frames: u32) {
         let next_frames = scene_frames.saturating_add(1);
         if self.kind == ScreensaverKind::Auto && next_frames >= SCREENSAVER_ALTERNATE_FRAMES {
-            let next_theme = self.scene.theme().opposite();
-            self.next_auto_theme = next_theme.opposite();
+            let next_theme = self.scene.theme().next();
+            self.next_auto_theme = next_theme.next();
             self.mode = Mode::Active {
                 last_frame_ms: Some(now_ms),
                 scene_frames: 0,
@@ -548,6 +565,7 @@ impl AudioSource for ArcadeScreensaver {
         match &mut self.scene {
             ActiveScreensaverScene::Disco(disco) => disco.audio.mix_stereo_i16(out),
             ActiveScreensaverScene::Miami(miami) => miami.mix_stereo_i16(out),
+            ActiveScreensaverScene::Dj(dj) => dj.mix_stereo_i16(out),
         }
     }
 }
@@ -601,12 +619,23 @@ mod tests {
     }
 
     #[test]
-    fn auto_mode_alternates_between_disco_and_miami_while_running_and_across_activations() {
+    fn selecting_dj_kind_activates_dj_scene_on_idle_timeout() {
+        let mut saver = ArcadeScreensaver::new();
+        saver.set_kind(ScreensaverKind::Dj);
+        assert_eq!(saver.kind(), ScreensaverKind::Dj);
+        assert_eq!(saver.active_scene_kind(), None);
+        assert_eq!(saver.tick(0), ScreensaverTick::Inactive);
+        assert_eq!(saver.tick(SCREENSAVER_IDLE_MS), ScreensaverTick::Activated);
+        assert_eq!(saver.active_scene_kind(), Some(ScreensaverKind::Dj));
+    }
+
+    #[test]
+    fn auto_mode_rotates_across_disco_miami_and_dj_while_running_and_across_activations() {
         let mut saver = ArcadeScreensaver::new();
         assert_eq!(saver.kind(), ScreensaverKind::Auto);
         assert_eq!(saver.active_scene_kind(), None);
 
-        // First activation starts on Disco, then switches to Miami after SCREENSAVER_ALTERNATE_FRAMES.
+        // First activation starts on Disco, then rotates Miami -> Dj -> Disco every ~30 s.
         assert_eq!(saver.tick(0), ScreensaverTick::Inactive);
         let mut now = SCREENSAVER_IDLE_MS;
         assert_eq!(saver.tick(now), ScreensaverTick::Activated);
@@ -618,14 +647,19 @@ mod tests {
         }
         assert_eq!(saver.active_scene_kind(), Some(ScreensaverKind::Miami));
 
-        // Another SCREENSAVER_ALTERNATE_FRAMES switches back to Disco.
+        for _ in 0..SCREENSAVER_ALTERNATE_FRAMES {
+            now += SCREENSAVER_FRAME_MS;
+            assert_eq!(saver.tick(now), ScreensaverTick::FrameAdvanced);
+        }
+        assert_eq!(saver.active_scene_kind(), Some(ScreensaverKind::Dj));
+
         for _ in 0..SCREENSAVER_ALTERNATE_FRAMES {
             now += SCREENSAVER_FRAME_MS;
             assert_eq!(saver.tick(now), ScreensaverTick::FrameAdvanced);
         }
         assert_eq!(saver.active_scene_kind(), Some(ScreensaverKind::Disco));
 
-        // Dismissing returns None and reactivating in Auto mode starts on the opposite scene (Miami).
+        // Dismissing returns None and reactivating in Auto mode advances to the next scene (Miami).
         saver.dismiss();
         assert_eq!(saver.active_scene_kind(), None);
         saver.activate_now();

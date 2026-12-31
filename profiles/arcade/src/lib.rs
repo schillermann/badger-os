@@ -14,6 +14,8 @@
 #![forbid(unsafe_code)]
 
 pub mod catalog;
+mod dj_audio;
+mod dj_screensaver;
 pub mod help;
 pub mod layout;
 mod miami_audio;
