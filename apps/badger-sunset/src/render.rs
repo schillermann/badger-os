@@ -5,7 +5,7 @@
 use badger_abi::LanguageTag;
 use badger_compositor::{Color, GameHud, HudOverlay, HudText, MediaSurfaceSource};
 
-use crate::engine::{BadgerSunsetSession, GamePhase};
+use crate::engine::{BadgerSunsetSession, DriverState, GamePhase, MAX_PLAYERS};
 use crate::math::{Q8_ONE, SURFACE_HEIGHT, SURFACE_WIDTH};
 use crate::stage::{
     BiomeKind, BiomePalette, CarKind, PropKind, DRAW_DISTANCE_M, MAX_PROPS, MAX_TRAFFIC,
@@ -21,14 +21,41 @@ const Z_PROJ_NUM: i32 = 112_000;
 const BASE_HORIZON_Y: i32 = 76;
 /// Half screen width (`160 px`).
 const HALF_W: i32 = (SURFACE_WIDTH / 2) as i32;
-/// Maximum combined projected billboards (props + traffic) evaluated on a single scanline.
-const MAX_SCANLINE_OBJS: usize = MAX_PROPS + MAX_TRAFFIC;
+/// Maximum combined projected billboards (props + traffic + rival players) evaluated on a single scanline.
+const MAX_SCANLINE_OBJS: usize = MAX_PROPS + MAX_TRAFFIC + MAX_PLAYERS;
 
 const ACCENT_SUNSET: Color = Color::rgb(0xFF, 0x9C, 0x38);
 const ACCENT_GOLD: Color = Color::rgb(0xFF, 0xD8, 0x3A);
 const ACCENT_RED: Color = Color::rgb(0xFF, 0x44, 0x48);
 const ACCENT_CYAN: Color = Color::rgb(0x38, 0xE8, 0xFF);
 const ACCENT_PINK: Color = Color::rgb(0xFF, 0x38, 0x8C);
+const ACCENT_VIOLET: Color = Color::rgb(0xC8, 0x64, 0xFF);
+const DIVIDER_COLOR: Color = Color::rgb(0x16, 0x0E, 0x28);
+const DIVIDER_GLOW: Color = Color::rgb(0x68, 0x24, 0x68);
+
+/// Signature 80s convertible paint schemes `(body, sunlit_highlight, badge_accent)` for P1..P4.
+const PLAYER_PALETTES: [(Color, Color, Color); MAX_PLAYERS] = [
+    (
+        Color::rgb(0xD8, 0x1E, 0x2E), // P1 Cherry Red
+        Color::rgb(0xFF, 0x52, 0x56),
+        ACCENT_RED,
+    ),
+    (
+        Color::rgb(0x18, 0xA8, 0xE8), // P2 Electric Cyan
+        Color::rgb(0x5E, 0xEC, 0xFF),
+        ACCENT_CYAN,
+    ),
+    (
+        Color::rgb(0xE8, 0xA4, 0x18), // P3 Solar Gold
+        Color::rgb(0xFF, 0xDC, 0x58),
+        ACCENT_GOLD,
+    ),
+    (
+        Color::rgb(0xA8, 0x38, 0xE8), // P4 Neon Violet
+        Color::rgb(0xDC, 0x7E, 0xFF),
+        ACCENT_VIOLET,
+    ),
+];
 
 const TRAFFIC_COLORS: [Color; 5] = [
     Color::rgb(0x34, 0xB8, 0xFF), // Electric cyan coupe
@@ -39,9 +66,19 @@ const TRAFFIC_COLORS: [Color; 5] = [
 ];
 
 #[derive(Clone, Copy)]
+struct Viewport {
+    player_slot: usize,
+    x0: u32,
+    y0: u32,
+    w: u32,
+    h: u32,
+}
+
+#[derive(Clone, Copy)]
 enum BillboardKind {
     Prop(PropKind),
     Car(CarKind),
+    RivalRoadster,
 }
 
 #[derive(Clone, Copy)]
@@ -67,6 +104,72 @@ impl ProjectedBillboard {
     };
 }
 
+fn compute_viewports(human_count: u8) -> ([Viewport; MAX_PLAYERS], usize) {
+    let full = Viewport {
+        player_slot: 0,
+        x0: 0,
+        y0: 0,
+        w: SURFACE_WIDTH,
+        h: SURFACE_HEIGHT,
+    };
+    let mut list = [full; MAX_PLAYERS];
+    match human_count {
+        0 | 1 => (list, 1),
+        2 => {
+            let half_h = (SURFACE_HEIGHT - 2) / 2; // 99
+            list[0] = Viewport {
+                player_slot: 0,
+                x0: 0,
+                y0: 0,
+                w: SURFACE_WIDTH,
+                h: half_h,
+            };
+            list[1] = Viewport {
+                player_slot: 1,
+                x0: 0,
+                y0: half_h + 2,
+                w: SURFACE_WIDTH,
+                h: half_h,
+            };
+            (list, 2)
+        }
+        _ => {
+            let half_w = (SURFACE_WIDTH - 2) / 2; // 159
+            let half_h = (SURFACE_HEIGHT - 2) / 2; // 99
+            let count = usize::from(human_count.min(MAX_PLAYERS as u8));
+            list[0] = Viewport {
+                player_slot: 0,
+                x0: 0,
+                y0: 0,
+                w: half_w,
+                h: half_h,
+            };
+            list[1] = Viewport {
+                player_slot: 1,
+                x0: half_w + 2,
+                y0: 0,
+                w: half_w,
+                h: half_h,
+            };
+            list[2] = Viewport {
+                player_slot: 2,
+                x0: 0,
+                y0: half_h + 2,
+                w: half_w,
+                h: half_h,
+            };
+            list[3] = Viewport {
+                player_slot: 3,
+                x0: half_w + 2,
+                y0: half_h + 2,
+                w: half_w,
+                h: half_h,
+            };
+            (list, count)
+        }
+    }
+}
+
 impl MediaSurfaceSource for BadgerSunsetSession {
     fn sample(&self, surface_id: u32, x: u32, y: u32) -> Color {
         let mut px = [Color::rgb(0, 0, 0)];
@@ -82,196 +185,49 @@ impl MediaSurfaceSource for BadgerSunsetSession {
             return;
         }
 
-        let py = y as i32;
-        let stage = self.stage();
-        let biome = stage.biome();
-        let pal = biome.palette();
-        let player_z = self.player_z_q8();
-        let player_x = self.player_x_q8();
-        let dist_m = self.distance_m();
-        let cur_curve = stage.curve_at(dist_m + 18);
-        let horizon_y = (BASE_HORIZON_Y + (i32::from(self.camera_pitch_q8()) >> 8)).clamp(52, 98);
-        let sky_scroll = self.sky_scroll_q8() >> 7;
-        let tick = self.tick_counter();
-
-        // Pre-project billboards (props + traffic) whose vertical bounds touch scanline `py`.
-        let mut proj = [ProjectedBillboard::EMPTY; MAX_SCANLINE_OBJS];
-        let mut proj_count = 0usize;
-
-        for prop in self.props() {
-            if !prop.is_active() {
-                continue;
-            }
-            let rel_z = prop.z_q8 - player_z;
-            if !(3 * Q8_ONE..=DRAW_DISTANCE_M * Q8_ONE).contains(&rel_z) {
-                continue;
-            }
-            let dy = Z_PROJ_NUM / rel_z;
-            if dy < 2 {
-                continue;
-            }
-            let sy = horizon_y + dy;
-            let scale_q8 = ((dy * Q8_ONE) / 46).clamp(16, 900);
-            let h_px = prop_height_px(prop.kind, scale_q8);
-            if py < sy - h_px - 2 || py > sy + 4 {
-                continue;
-            }
-            let z_m = rel_z >> 8;
-            let curve_shift = (cur_curve * z_m * z_m) >> 13;
-            let sx = HALF_W + (((i32::from(prop.x_q8) - player_x) * dy) / 256) + curve_shift;
-            let half_w_px = prop_half_width_px(prop.kind, scale_q8, dy);
-            if proj_count < MAX_SCANLINE_OBJS {
-                proj[proj_count] = ProjectedBillboard {
-                    kind: BillboardKind::Prop(prop.kind),
-                    sx,
-                    sy,
-                    scale_q8,
-                    half_w_px,
-                    variant: prop.variant,
-                    rel_z_q8: rel_z,
-                };
-                proj_count += 1;
-            }
-        }
-
-        for car in self.traffic() {
-            if !car.is_active() {
-                continue;
-            }
-            let rel_z = car.z_q8 - player_z;
-            if !(3 * Q8_ONE..=DRAW_DISTANCE_M * Q8_ONE).contains(&rel_z) {
-                continue;
-            }
-            let dy = Z_PROJ_NUM / rel_z;
-            if dy < 2 {
-                continue;
-            }
-            let sy = horizon_y + dy;
-            let scale_q8 = ((dy * Q8_ONE) / 46).clamp(18, 860);
-            let h_px = car_height_px(car.kind, scale_q8);
-            if py < sy - h_px - 2 || py > sy + 3 {
-                continue;
-            }
-            let z_m = rel_z >> 8;
-            let curve_shift = (cur_curve * z_m * z_m) >> 13;
-            let sx = HALF_W + (((i32::from(car.x_q8) - player_x) * dy) / 256) + curve_shift;
-            let half_w_px = car_half_width_px(car.kind, scale_q8);
-            if proj_count < MAX_SCANLINE_OBJS {
-                proj[proj_count] = ProjectedBillboard {
-                    kind: BillboardKind::Car(car.kind),
-                    sx,
-                    sy,
-                    scale_q8,
-                    half_w_px,
-                    variant: car.color_idx,
-                    rel_z_q8: rel_z,
-                };
-                proj_count += 1;
-            }
-        }
-
-        // Depth-sort active scanline billboards back-to-front (largest rel_z first).
-        for i in 1..proj_count {
-            let key = proj[i];
-            let mut j = i;
-            while j > 0 && proj[j - 1].rel_z_q8 < key.rel_z_q8 {
-                proj[j] = proj[j - 1];
-                j -= 1;
-            }
-            proj[j] = key;
-        }
-
-        // Precompute road scanline parameters when below the horizon.
-        let is_road = py >= horizon_y;
-        let (road_center_x, road_half_px, fork_gap_px, stripe_alt, curb_alt, dash_on) = if is_road {
-            let dy = (py - horizon_y).max(1);
-            let z_q8 = Z_PROJ_NUM / dy;
-            let z_m = z_q8 >> 8;
-            let world_m = dist_m + z_m;
-            let curve_shift = (cur_curve * z_m * z_m) >> 13;
-            let center_x = HALF_W - ((player_x * dy) / 256) + curve_shift;
-            let half_px = ((ROAD_HALF_WIDTH_Q8 * dy) / 256).max(6);
-            let fork_gap_q8 = stage.fork_gap_q8(world_m);
-            let gap_px = (fork_gap_q8 * dy) / 256;
-            let stripe_band = ((world_m >> 3) & 1) == 0;
-            let curb_band = ((world_m >> 2) & 1) == 0;
-            let dash = (world_m % 16) < 7;
-            (center_x, half_px, gap_px, stripe_band, curb_band, dash)
-        } else {
-            (HALF_W, 0, 0, false, false, false)
-        };
-
-        let in_car_band = py >= 152;
-        let car_cx = HALF_W + (i32::from(self.steer_lean_q8()) >> 5);
-        let speed_lines = self.speed_kmh() >= 255 && py >= 18;
-
-        for (i, slot) in out.iter_mut().enumerate() {
-            let px = (x_start as usize + i) as i32;
-            if px >= SURFACE_WIDTH as i32 {
-                *slot = Color::rgb(0x10, 0x08, 0x20);
-                continue;
-            }
-
-            // 1. Sky / OutRun Sun / Parallax Horizon OR Pseudo-3D Highway
-            let mut color = if !is_road {
-                sample_sky(biome, &pal, px, py, horizon_y, sky_scroll, tick)
-            } else {
-                sample_road(
-                    &pal,
-                    px,
-                    road_center_x,
-                    road_half_px,
-                    fork_gap_px,
-                    stripe_alt,
-                    curb_alt,
-                    dash_on,
-                )
+        let human_count = self.human_player_count();
+        if human_count <= 1 {
+            let vp = Viewport {
+                player_slot: 0,
+                x0: 0,
+                y0: 0,
+                w: SURFACE_WIDTH,
+                h: SURFACE_HEIGHT,
             };
+            render_viewport_row(self, vp, false, x_start, y, out);
+            return;
+        }
 
-            // 2. Depth-sorted 3D roadside billboards & NPC traffic cars
-            for item in proj.iter().take(proj_count) {
-                if (px - item.sx).abs() <= item.half_w_px {
-                    let sampled = match item.kind {
-                        BillboardKind::Prop(pk) => sample_prop(
-                            pk,
-                            px - item.sx,
-                            py - item.sy,
-                            item.scale_q8,
-                            item.half_w_px,
-                            item.variant,
-                            tick,
-                        ),
-                        BillboardKind::Car(ck) => sample_traffic_car(
-                            ck,
-                            px - item.sx,
-                            py - item.sy,
-                            item.scale_q8,
-                            item.half_w_px,
-                            item.variant,
-                        ),
-                    };
-                    if let Some(c) = sampled {
-                        color = c;
-                    }
-                }
+        // Fill splitscreen divider bars first.
+        let half_h = (SURFACE_HEIGHT - 2) / 2;
+        let is_h_divider = y == half_h || y == half_h + 1;
+        let fill = if y == half_h {
+            DIVIDER_GLOW
+        } else {
+            DIVIDER_COLOR
+        };
+        for slot in out.iter_mut() {
+            *slot = fill;
+        }
+        if is_h_divider {
+            return;
+        }
+
+        let (vps, vp_count) = compute_viewports(human_count);
+        for vp in vps.iter().take(vp_count) {
+            if y >= vp.y0 && y < vp.y0 + vp.h {
+                render_viewport_row(self, *vp, true, x_start, y, out);
             }
+        }
 
-            // 3. Player Cherry-Red Badger Roadster convertible
-            if in_car_band {
-                if let Some(car_px) = sample_player_roadster(self, px, py, car_cx) {
-                    color = car_px;
-                }
+        // In 3-player mode, draw a retro synthwave standings panel in the 4th quadrant.
+        if human_count == 3 {
+            let half_w = (SURFACE_WIDTH - 2) / 2;
+            let qx0 = half_w + 2;
+            let qy0 = half_h + 2;
+            if y >= qy0 {
+                render_standings_quadrant(self, qx0, qy0, half_w, half_h, x_start, y, out);
             }
-
-            // 4. Subtle high-speed wind streaks at >255 km/h
-            if speed_lines && !(26..=294).contains(&px) {
-                let h = ((px * 13 + py * 7 + (tick as i32) * 19) & 63) == 0;
-                if h {
-                    color = color.lerp(Color::rgb(0xFF, 0xFA, 0xE8), 2, 3);
-                }
-            }
-
-            *slot = color;
         }
     }
 
@@ -287,15 +243,28 @@ impl MediaSurfaceSource for BadgerSunsetSession {
                 accent: ACCENT_CYAN,
             }),
             GamePhase::Finished => {
-                let title = HudText::from_args(format_args!(
-                    "{} {}!",
-                    if is_de { "ZIEL" } else { "GOAL" },
-                    self.stage().goal_letter()
-                ));
-                hud.with_overlay(HudOverlay::Banner {
-                    title,
-                    accent: ACCENT_GOLD,
-                })
+                if self.human_player_count() > 1 {
+                    let winner = usize::from(self.winner_slot().unwrap_or(0)).min(MAX_PLAYERS - 1);
+                    let title = HudText::from_args(format_args!(
+                        "P{} {}!",
+                        winner + 1,
+                        if is_de { "SIEGT" } else { "WINS" }
+                    ));
+                    hud.with_overlay(HudOverlay::Banner {
+                        title,
+                        accent: PLAYER_PALETTES[winner].2,
+                    })
+                } else {
+                    let title = HudText::from_args(format_args!(
+                        "{} {}!",
+                        if is_de { "ZIEL" } else { "GOAL" },
+                        self.stage().goal_letter()
+                    ));
+                    hud.with_overlay(HudOverlay::Banner {
+                        title,
+                        accent: ACCENT_GOLD,
+                    })
+                }
             }
             GamePhase::GameOver => hud.with_overlay(HudOverlay::Banner {
                 title: HudText::from_str_lossy(if is_de { "ZEIT UM!" } else { "TIME UP!" }),
@@ -316,6 +285,280 @@ impl MediaSurfaceSource for BadgerSunsetSession {
                 }
             }
         })
+    }
+}
+
+fn render_viewport_row(
+    session: &BadgerSunsetSession,
+    vp: Viewport,
+    show_vp_hud: bool,
+    x_start: u32,
+    y: u32,
+    out: &mut [Color],
+) {
+    let row_end = x_start.saturating_add(out.len() as u32);
+    let vp_x_end = vp.x0 + vp.w;
+    let clip_x0 = x_start.max(vp.x0);
+    let clip_x1 = row_end.min(vp_x_end);
+    if clip_x0 >= clip_x1 {
+        return;
+    }
+
+    let ly = y - vp.y0;
+    let py = ((ly * SURFACE_HEIGHT) / vp.h) as i32;
+
+    let driver = session.driver(vp.player_slot);
+    let stage = session.stage();
+    let biome = stage.biome();
+    let pal = biome.palette();
+    let player_z = driver.z_q8();
+    let player_x = driver.x_q8();
+    let dist_m = driver.distance_m();
+    let cur_curve = stage.curve_at(dist_m + 18);
+    let horizon_y = (BASE_HORIZON_Y + (i32::from(driver.camera_pitch_q8()) >> 8)).clamp(52, 98);
+    let sky_scroll = driver.sky_scroll_q8() >> 7;
+    let tick = session.tick_counter();
+
+    // Pre-project billboards (props + traffic + rival human roadsters) touching scanline `py`.
+    let mut proj = [ProjectedBillboard::EMPTY; MAX_SCANLINE_OBJS];
+    let mut proj_count = 0usize;
+
+    for prop in session.props() {
+        if !prop.is_active() {
+            continue;
+        }
+        let rel_z = prop.z_q8 - player_z;
+        if !(3 * Q8_ONE..=DRAW_DISTANCE_M * Q8_ONE).contains(&rel_z) {
+            continue;
+        }
+        let dy = Z_PROJ_NUM / rel_z;
+        if dy < 2 {
+            continue;
+        }
+        let sy = horizon_y + dy;
+        let scale_q8 = ((dy * Q8_ONE) / 46).clamp(16, 900);
+        let h_px = prop_height_px(prop.kind, scale_q8);
+        if py < sy - h_px - 2 || py > sy + 4 {
+            continue;
+        }
+        let z_m = rel_z >> 8;
+        let curve_shift = (cur_curve * z_m * z_m) >> 13;
+        let sx = HALF_W + (((i32::from(prop.x_q8) - player_x) * dy) / 256) + curve_shift;
+        let half_w_px = prop_half_width_px(prop.kind, scale_q8, dy);
+        if proj_count < MAX_SCANLINE_OBJS {
+            proj[proj_count] = ProjectedBillboard {
+                kind: BillboardKind::Prop(prop.kind),
+                sx,
+                sy,
+                scale_q8,
+                half_w_px,
+                variant: prop.variant,
+                rel_z_q8: rel_z,
+            };
+            proj_count += 1;
+        }
+    }
+
+    for car in session.traffic() {
+        if !car.is_active() {
+            continue;
+        }
+        let rel_z = car.z_q8 - player_z;
+        if !(3 * Q8_ONE..=DRAW_DISTANCE_M * Q8_ONE).contains(&rel_z) {
+            continue;
+        }
+        let dy = Z_PROJ_NUM / rel_z;
+        if dy < 2 {
+            continue;
+        }
+        let sy = horizon_y + dy;
+        let scale_q8 = ((dy * Q8_ONE) / 46).clamp(18, 860);
+        let h_px = car_height_px(car.kind, scale_q8);
+        if py < sy - h_px - 2 || py > sy + 3 {
+            continue;
+        }
+        let z_m = rel_z >> 8;
+        let curve_shift = (cur_curve * z_m * z_m) >> 13;
+        let sx = HALF_W + (((i32::from(car.x_q8) - player_x) * dy) / 256) + curve_shift;
+        let half_w_px = car_half_width_px(car.kind, scale_q8);
+        if proj_count < MAX_SCANLINE_OBJS {
+            proj[proj_count] = ProjectedBillboard {
+                kind: BillboardKind::Car(car.kind),
+                sx,
+                sy,
+                scale_q8,
+                half_w_px,
+                variant: car.color_idx,
+                rel_z_q8: rel_z,
+            };
+            proj_count += 1;
+        }
+    }
+
+    // Project rival human players' convertibles ahead on the shared highway!
+    let active_count = usize::from(session.human_player_count().clamp(1, MAX_PLAYERS as u8));
+    for rival_slot in 0..active_count {
+        if rival_slot == vp.player_slot {
+            continue;
+        }
+        let rival = session.driver(rival_slot);
+        let rel_z = rival.z_q8() - player_z;
+        if !(3 * Q8_ONE..=DRAW_DISTANCE_M * Q8_ONE).contains(&rel_z) {
+            continue;
+        }
+        let dy = Z_PROJ_NUM / rel_z;
+        if dy < 2 {
+            continue;
+        }
+        let sy = horizon_y + dy;
+        let scale_q8 = ((dy * Q8_ONE) / 46).clamp(18, 860);
+        let h_px = ((15 * scale_q8) >> 8).max(4);
+        if py < sy - h_px - 2 || py > sy + 3 {
+            continue;
+        }
+        let z_m = rel_z >> 8;
+        let curve_shift = (cur_curve * z_m * z_m) >> 13;
+        let sx = HALF_W + (((rival.x_q8() - player_x) * dy) / 256) + curve_shift;
+        let half_w_px = ((17 * scale_q8) >> 8).max(4);
+        if proj_count < MAX_SCANLINE_OBJS {
+            proj[proj_count] = ProjectedBillboard {
+                kind: BillboardKind::RivalRoadster,
+                sx,
+                sy,
+                scale_q8,
+                half_w_px,
+                variant: rival_slot as u8,
+                rel_z_q8: rel_z,
+            };
+            proj_count += 1;
+        }
+    }
+
+    // Depth-sort active scanline billboards back-to-front (largest rel_z first).
+    for i in 1..proj_count {
+        let key = proj[i];
+        let mut j = i;
+        while j > 0 && proj[j - 1].rel_z_q8 < key.rel_z_q8 {
+            proj[j] = proj[j - 1];
+            j -= 1;
+        }
+        proj[j] = key;
+    }
+
+    // Precompute road scanline parameters when below the horizon.
+    let is_road = py >= horizon_y;
+    let (road_center_x, road_half_px, fork_gap_px, stripe_alt, curb_alt, dash_on) = if is_road {
+        let dy = (py - horizon_y).max(1);
+        let z_q8 = Z_PROJ_NUM / dy;
+        let z_m = z_q8 >> 8;
+        let world_m = dist_m + z_m;
+        let curve_shift = (cur_curve * z_m * z_m) >> 13;
+        let center_x = HALF_W - ((player_x * dy) / 256) + curve_shift;
+        let half_px = ((ROAD_HALF_WIDTH_Q8 * dy) / 256).max(6);
+        let fork_gap_q8 = stage.fork_gap_q8(world_m);
+        let gap_px = (fork_gap_q8 * dy) / 256;
+        let stripe_band = ((world_m >> 3) & 1) == 0;
+        let curb_band = ((world_m >> 2) & 1) == 0;
+        let dash = (world_m % 16) < 7;
+        (center_x, half_px, gap_px, stripe_band, curb_band, dash)
+    } else {
+        (HALF_W, 0, 0, false, false, false)
+    };
+
+    let in_car_band = py >= 152;
+    let car_cx = HALF_W + (i32::from(driver.steer_lean_q8()) >> 5);
+    let speed_lines = driver.speed_kmh() >= 255 && py >= 18;
+    let rank = if show_vp_hud {
+        session.player_rank(vp.player_slot)
+    } else {
+        1
+    };
+
+    for x in clip_x0..clip_x1 {
+        let out_idx = (x - x_start) as usize;
+        let lx = x - vp.x0;
+        let px = if vp.w == SURFACE_WIDTH {
+            lx as i32
+        } else {
+            ((lx * SURFACE_WIDTH) / vp.w) as i32
+        };
+
+        // 1. Sky / OutRun Sun / Parallax Horizon OR Pseudo-3D Highway
+        let mut color = if !is_road {
+            sample_sky(biome, &pal, px, py, horizon_y, sky_scroll, tick)
+        } else {
+            sample_road(
+                &pal,
+                px,
+                road_center_x,
+                road_half_px,
+                fork_gap_px,
+                stripe_alt,
+                curb_alt,
+                dash_on,
+            )
+        };
+
+        // 2. Depth-sorted 3D roadside billboards, NPC traffic & rival roadsters
+        for item in proj.iter().take(proj_count) {
+            if (px - item.sx).abs() <= item.half_w_px {
+                let sampled = match item.kind {
+                    BillboardKind::Prop(pk) => sample_prop(
+                        pk,
+                        px - item.sx,
+                        py - item.sy,
+                        item.scale_q8,
+                        item.half_w_px,
+                        item.variant,
+                        tick,
+                    ),
+                    BillboardKind::Car(ck) => sample_traffic_car(
+                        ck,
+                        px - item.sx,
+                        py - item.sy,
+                        item.scale_q8,
+                        item.half_w_px,
+                        item.variant,
+                    ),
+                    BillboardKind::RivalRoadster => sample_rival_roadster(
+                        px - item.sx,
+                        py - item.sy,
+                        item.scale_q8,
+                        item.half_w_px,
+                        item.variant as usize,
+                    ),
+                };
+                if let Some(c) = sampled {
+                    color = c;
+                }
+            }
+        }
+
+        // 3. Player Badger Roadster convertible (color-coded per slot)
+        if in_car_band {
+            if let Some(car_px) =
+                sample_player_roadster(driver, vp.player_slot, tick, px, py, car_cx)
+            {
+                color = car_px;
+            }
+        }
+
+        // 4. Subtle high-speed wind streaks at >255 km/h
+        if speed_lines && !(26..=294).contains(&px) {
+            let h = ((px * 13 + py * 7 + (tick as i32) * 19) & 63) == 0;
+            if h {
+                color = color.lerp(Color::rgb(0xFF, 0xFA, 0xE8), 2, 3);
+            }
+        }
+
+        // 5. Compact splitscreen per-viewport HUD badge (P1..P4, rank, speed, gear)
+        if show_vp_hud && ly < 11 {
+            if let Some(hud_px) = sample_viewport_hud(vp.player_slot, rank, driver, lx, ly, vp.w) {
+                color = hud_px;
+            }
+        }
+
+        out[out_idx] = color;
     }
 }
 
@@ -834,7 +1077,9 @@ fn sample_traffic_car(
 }
 
 fn sample_player_roadster(
-    session: &BadgerSunsetSession,
+    driver: &DriverState,
+    slot: usize,
+    tick_counter: u32,
     px: i32,
     py: i32,
     car_cx: i32,
@@ -846,12 +1091,14 @@ fn sample_player_roadster(
         return None;
     }
 
+    let (body_paint, body_highlight, _badge) = PLAYER_PALETTES[slot.min(MAX_PLAYERS - 1)];
+
     // Tire smoke / drift sparks / off-road sand plumes
-    let tick = session.tick_counter() as i32;
-    if (session.is_drifting() || session.is_offroad()) && up <= 8 && (24..=42).contains(&dx.abs()) {
+    let tick = tick_counter as i32;
+    if (driver.is_drifting() || driver.is_offroad()) && up <= 8 && (24..=42).contains(&dx.abs()) {
         let puff = ((px * 5 + py * 3 + tick * 7) & 7) < 4;
         if puff {
-            return Some(if session.is_offroad() {
+            return Some(if driver.is_offroad() {
                 Color::rgb(0xDC, 0xB8, 0x7A)
             } else {
                 Color::rgb(0xEA, 0xEE, 0xF8)
@@ -866,7 +1113,7 @@ fn sample_player_roadster(
 
     // Wide rear sports tires (with animated tread shimmer when moving)
     if (1..=10).contains(&up) && (16..=29).contains(&dx.abs()) {
-        let tread = session.speed_kmh() > 10 && (((up + (tick >> 1)) & 3) == 0);
+        let tread = driver.speed_kmh() > 10 && (((up + (tick >> 1)) & 3) == 0);
         return Some(if tread {
             Color::rgb(0x28, 0x2C, 0x38)
         } else {
@@ -882,13 +1129,13 @@ fn sample_player_roadster(
         return Some(Color::rgb(0x24, 0x22, 0x2C));
     }
 
-    // Cherry-red widebody exotic roadster rear deck & fenders
+    // Widebody exotic roadster rear deck & fenders (color-coded per player)
     if (7..=19).contains(&up) {
         let half_w = if up <= 13 { 28 } else { 25 - (up - 13) / 2 };
         if dx.abs() <= half_w {
             // Iconic 80s louvered taillight grille across the rear
             if (11..=14).contains(&up) && dx.abs() >= 11 && dx.abs() <= 24 {
-                let brake = session.is_braking();
+                let brake = driver.is_braking();
                 if (up == 12 || up == 13) && (dx.abs() >= 15 || brake) {
                     return Some(if brake {
                         Color::rgb(0xFF, 0x4E, 0x38)
@@ -904,10 +1151,10 @@ fn sample_player_roadster(
             }
             // Sunlit top highlight along the rear deck
             if up >= 18 {
-                return Some(Color::rgb(0xFF, 0x52, 0x56));
+                return Some(body_highlight);
             }
-            // Sleek cherry-red body paint
-            return Some(Color::rgb(0xD8, 0x1E, 0x2E));
+            // Signature roadster body paint
+            return Some(body_paint);
         }
     }
 
@@ -915,7 +1162,7 @@ fn sample_player_roadster(
     if (20..=32).contains(&up) {
         let cabin_w = 21 - (up - 20) / 3;
         if dx.abs() <= cabin_w {
-            // Chrome/red windshield surround on edges & top
+            // Chrome windshield surround on edges & top
             if dx.abs() >= cabin_w - 1 || up == 32 {
                 return Some(Color::rgb(0xE8, 0xEE, 0xF8));
             }
@@ -959,4 +1206,268 @@ fn sample_player_roadster(
     }
 
     None
+}
+
+/// Renders another human player's convertible roadster as a depth-sorted 3D billboard.
+fn sample_rival_roadster(
+    dx: i32,
+    dy: i32,
+    scale_q8: i32,
+    half_w: i32,
+    rival_slot: usize,
+) -> Option<Color> {
+    let h = ((15 * scale_q8) >> 8).max(4);
+    let up = -dy;
+    if up < 0 || up > h {
+        return None;
+    }
+
+    let (body_paint, body_highlight, _) = PLAYER_PALETTES[rival_slot.min(MAX_PLAYERS - 1)];
+
+    // Ground shadow + wide rear tires
+    if up <= (h / 5).max(1) {
+        if dx.abs() <= half_w && dx.abs() >= (half_w * 5) / 10 {
+            return Some(Color::rgb(0x14, 0x14, 0x1E));
+        }
+        return if dx.abs() <= (half_w * 9) / 10 {
+            Some(Color::rgb(0x1E, 0x18, 0x28))
+        } else {
+            None
+        };
+    }
+
+    // Open-top convertible cockpit & twin headrests
+    let deck_top = (h * 64) / 100;
+    if up > deck_top {
+        let cabin_w = (half_w * 72) / 100;
+        if dx.abs() > cabin_w {
+            return None;
+        }
+        if up == h || dx.abs() >= cabin_w - 1 {
+            return Some(Color::rgb(0xE8, 0xEE, 0xF8)); // Chrome windshield frame
+        }
+        // Badger driver silhouette on left
+        if (dx + (cabin_w / 3)).abs() <= (cabin_w / 5).max(1) {
+            return Some(Color::rgb(0xF0, 0xF4, 0xFC));
+        }
+        return Some(Color::rgb(0x28, 0x3C, 0x5C));
+    }
+
+    // Sleek exotic rear deck, taillights & license plate
+    if dx.abs() <= half_w {
+        let tail_y = (h * 42) / 100;
+        if (up - tail_y).abs() <= 1 && dx.abs() >= (half_w * 42) / 100 {
+            return Some(Color::rgb(0xFF, 0x2C, 0x38));
+        }
+        if up <= tail_y && dx.abs() <= (half_w / 5).max(1) {
+            return Some(ACCENT_GOLD);
+        }
+        if up >= deck_top - 1 {
+            return Some(body_highlight);
+        }
+        return Some(body_paint);
+    }
+    None
+}
+
+/// Compact per-viewport splitscreen HUD badge (`P1 1ST` left, `285 HI` right).
+fn sample_viewport_hud(
+    slot: usize,
+    rank: u8,
+    driver: &DriverState,
+    lx: u32,
+    ly: u32,
+    vp_w: u32,
+) -> Option<Color> {
+    if !(2..=9).contains(&ly) {
+        return None;
+    }
+    let badge_accent = PLAYER_PALETTES[slot.min(MAX_PLAYERS - 1)].2;
+    let bg = Color::rgb(0x12, 0x0A, 0x22);
+
+    // Top-left badge: "P1 1ST" (width 30px at x=3..33)
+    if (3..33).contains(&lx) {
+        let gy = ly.wrapping_sub(3);
+        if ly == 2 || ly == 9 || lx == 3 || lx == 32 {
+            return Some(badge_accent);
+        }
+        let mut buf = [b' '; 6];
+        buf[0] = b'P';
+        buf[1] = b'1' + (slot as u8);
+        buf[2] = b' ';
+        let (r0, r1, r2) = match rank {
+            1 => (b'1', b'S', b'T'),
+            2 => (b'2', b'N', b'D'),
+            3 => (b'3', b'R', b'D'),
+            _ => (b'4', b'T', b'H'),
+        };
+        buf[3] = r0;
+        buf[4] = r1;
+        buf[5] = r2;
+        if let Some(tx) = lx.checked_sub(5) {
+            if let Some(on) = sample_mini_text(&buf, tx, gy) {
+                if on {
+                    return Some(if lx < 15 { badge_accent } else { ACCENT_GOLD });
+                }
+            }
+        }
+        return Some(bg);
+    }
+
+    // Top-right badge: "285 HI" (width 30px at x=vp_w-33..vp_w-3)
+    let rx0 = vp_w.saturating_sub(33);
+    let rx1 = vp_w.saturating_sub(3);
+    if lx >= rx0 && lx < rx1 {
+        let gy = ly.wrapping_sub(3);
+        if ly == 2 || ly == 9 || lx == rx0 || lx == rx1 - 1 {
+            return Some(ACCENT_CYAN);
+        }
+        let kmh = driver.speed_kmh().min(999);
+        let d0 = b'0' + ((kmh / 100) % 10) as u8;
+        let d1 = b'0' + ((kmh / 10) % 10) as u8;
+        let d2 = b'0' + (kmh % 10) as u8;
+        let (g0, g1) = if driver.is_high_gear() {
+            (b'H', b'I')
+        } else {
+            (b'L', b'O')
+        };
+        let buf = [d0, d1, d2, b' ', g0, g1];
+        if let Some(tx) = lx.checked_sub(rx0 + 2) {
+            if let Some(on) = sample_mini_text(&buf, tx, gy) {
+                if on {
+                    return Some(if kmh >= 240 {
+                        ACCENT_CYAN
+                    } else {
+                        Color::rgb(0xF4, 0xF6, 0xFC)
+                    });
+                }
+            }
+        }
+        return Some(bg);
+    }
+
+    None
+}
+
+/// Retro synthwave 3-player standings panel rendered in the 4th quadrant during 3P splitscreen.
+#[allow(clippy::too_many_arguments)]
+fn render_standings_quadrant(
+    session: &BadgerSunsetSession,
+    qx0: u32,
+    qy0: u32,
+    qw: u32,
+    qh: u32,
+    x_start: u32,
+    y: u32,
+    out: &mut [Color],
+) {
+    let row_end = x_start.saturating_add(out.len() as u32);
+    let clip_x0 = x_start.max(qx0);
+    let clip_x1 = row_end.min(qx0 + qw);
+    if clip_x0 >= clip_x1 {
+        return;
+    }
+
+    let ly = y - qy0;
+    // Build rank-ordered slots (0..3)
+    let mut order = [0usize, 1, 2];
+    for i in 0..3 {
+        for j in (i + 1)..3 {
+            if session.player_rank(order[j]) < session.player_rank(order[i]) {
+                order.swap(i, j);
+            }
+        }
+    }
+
+    let bg = Color::rgb(0x16, 0x0A, 0x2A).lerp(Color::rgb(0x2A, 0x10, 0x3E), ly, qh.max(1));
+
+    for x in clip_x0..clip_x1 {
+        let lx = x - qx0;
+        let mut color = bg;
+
+        // Subtle synthwave horizon grid lines in the lower half
+        if ly > 66 && (ly % 8 == 0 || ((lx + (ly / 2)) % 16 == 0)) {
+            color = Color::rgb(0x3E, 0x18, 0x5A);
+        }
+
+        // Header: "3P SUNSET"
+        if (10..15).contains(&ly) && lx >= 16 {
+            if let Some(true) = sample_mini_text(b"3P SUNSET", lx - 16, ly - 10) {
+                color = ACCENT_SUNSET;
+            }
+        }
+
+        // Live standings rows: "1ST P1 245", "2ND P2 220", "3RD P3 190"
+        for (row_idx, &slot) in order.iter().enumerate() {
+            let ry0 = 26 + (row_idx as u32) * 14;
+            if ly >= ry0 && ly < ry0 + 5 && lx >= 16 {
+                let kmh = session.driver(slot).speed_kmh().min(999);
+                let (r0, r1, r2) = match row_idx {
+                    0 => (b'1', b'S', b'T'),
+                    1 => (b'2', b'N', b'D'),
+                    _ => (b'3', b'R', b'D'),
+                };
+                let line = [
+                    r0,
+                    r1,
+                    r2,
+                    b' ',
+                    b'P',
+                    b'1' + (slot as u8),
+                    b' ',
+                    b'0' + ((kmh / 100) % 10) as u8,
+                    b'0' + ((kmh / 10) % 10) as u8,
+                    b'0' + (kmh % 10) as u8,
+                ];
+                if let Some(true) = sample_mini_text(&line, lx - 16, ly - ry0) {
+                    color = PLAYER_PALETTES[slot].2;
+                }
+            }
+        }
+
+        out[(x - x_start) as usize] = color;
+    }
+}
+
+/// Samples a compact 3×5 bitmap string (`4 px` horizontal stride per glyph).
+fn sample_mini_text(text: &[u8], rx: u32, ry: u32) -> Option<bool> {
+    if ry >= 5 {
+        return None;
+    }
+    let char_idx = (rx / 4) as usize;
+    let cx = rx % 4;
+    if char_idx >= text.len() || cx >= 3 {
+        return Some(false);
+    }
+    let rows = mini_glyph_3x5(text[char_idx]);
+    let bit = (rows[ry as usize] >> (2 - cx)) & 1;
+    Some(bit != 0)
+}
+
+const fn mini_glyph_3x5(ch: u8) -> [u8; 5] {
+    match ch {
+        b'0' => [0b111, 0b101, 0b101, 0b101, 0b111],
+        b'1' => [0b010, 0b110, 0b010, 0b010, 0b111],
+        b'2' => [0b111, 0b001, 0b111, 0b100, 0b111],
+        b'3' => [0b111, 0b001, 0b111, 0b001, 0b111],
+        b'4' => [0b101, 0b101, 0b111, 0b001, 0b001],
+        b'5' => [0b111, 0b100, 0b111, 0b001, 0b111],
+        b'6' => [0b111, 0b100, 0b111, 0b101, 0b111],
+        b'7' => [0b111, 0b001, 0b010, 0b010, 0b010],
+        b'8' => [0b111, 0b101, 0b111, 0b101, 0b111],
+        b'9' => [0b111, 0b101, 0b111, 0b001, 0b111],
+        b'D' => [0b110, 0b101, 0b101, 0b101, 0b110],
+        b'E' => [0b111, 0b100, 0b110, 0b100, 0b111],
+        b'H' => [0b101, 0b101, 0b111, 0b101, 0b101],
+        b'I' => [0b111, 0b010, 0b010, 0b010, 0b111],
+        b'L' => [0b100, 0b100, 0b100, 0b100, 0b111],
+        b'N' => [0b111, 0b101, 0b101, 0b101, 0b101],
+        b'O' => [0b111, 0b101, 0b101, 0b101, 0b111],
+        b'P' => [0b111, 0b101, 0b111, 0b100, 0b100],
+        b'R' => [0b111, 0b101, 0b110, 0b101, 0b101],
+        b'S' => [0b111, 0b100, 0b111, 0b001, 0b111],
+        b'T' => [0b111, 0b010, 0b010, 0b010, 0b010],
+        b'U' => [0b101, 0b101, 0b101, 0b101, 0b111],
+        _ => [0, 0, 0, 0, 0],
+    }
 }

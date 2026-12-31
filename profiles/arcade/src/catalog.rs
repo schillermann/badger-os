@@ -279,7 +279,7 @@ impl GameId {
             Self::BadgerSunset => GameMetadata::new(
                 self,
                 "BADGER SUNSET",
-                "RACING  ·  1 PLAYER",
+                "RACING  ·  1-4 PLAYERS",
                 "CRUISE COASTAL HIGHWAYS, CHOOSE FORKS, TUNE 80S FM",
                 Color::rgb(0xFF, 0x62, 0x78),
                 BADGER_SUNSET_COVER_ID,
@@ -2199,8 +2199,8 @@ fn build_badger_sunset_screenshots() -> [BadgerSunsetSession; SCREENSHOT_COUNT] 
         shot1.step_tick();
     }
 
-    // Shot 2: Midnight Synthwave Neon Strip city skyline!
-    let mut shot2 = BadgerSunsetSession::with_language(LanguageTag::EN);
+    // Shot 2: 4-player 2x2 splitscreen showcase on Midnight Synthwave Neon Strip!
+    let mut shot2 = BadgerSunsetSession::with_language_and_gamepads(LanguageTag::EN, 0b1111);
     shot2.jump_to_stage(SunsetStageNode::new(3, 2));
     for _ in 0..44 {
         shot2.step_tick();

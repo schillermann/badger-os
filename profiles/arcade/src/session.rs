@@ -1034,7 +1034,10 @@ impl ConsoleSession {
                 ActiveGame::BurntBadger(session)
             }
             GameId::BadgerSunset => {
-                ActiveGame::BadgerSunset(BadgerSunsetSession::with_language(LanguageTag::EN))
+                ActiveGame::BadgerSunset(BadgerSunsetSession::with_language_and_gamepads(
+                    LanguageTag::EN,
+                    self.connected_gamepads,
+                ))
             }
             GameId::TombBadger => {
                 ActiveGame::TombBadger(TombBadgerSession::with_language(LanguageTag::EN))
