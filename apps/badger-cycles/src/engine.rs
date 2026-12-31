@@ -51,6 +51,7 @@ pub struct BadgerCyclesSession {
     prev_pads: [GamepadState; MAX_PLAYERS],
     keyboard_turbo_ticks: u8,
     tick_count: u32,
+    round_ticks: u16,
     step_accum_ms: u16,
     last_now_ms: Option<u64>,
     synth: BadgerCyclesSynth,
@@ -84,6 +85,7 @@ impl BadgerCyclesSession {
             prev_pads: [GamepadState::new(0, 0, 0); MAX_PLAYERS],
             keyboard_turbo_ticks: 0,
             tick_count: 0,
+            round_ticks: 0,
             step_accum_ms: 0,
             last_now_ms: None,
             synth: BadgerCyclesSynth::new(),
@@ -144,6 +146,22 @@ impl BadgerCyclesSession {
     #[must_use]
     pub const fn sound_toggle(&self) -> SoundToggle {
         self.synth.toggle()
+    }
+
+    /// Number of simulation ticks elapsed in the current round.
+    #[must_use]
+    pub const fn round_ticks(&self) -> u16 {
+        self.round_ticks
+    }
+
+    /// Number of human-controlled player slots (`1..=MAX_PLAYERS`).
+    #[must_use]
+    pub const fn human_count(&self) -> usize {
+        if self.connected_gamepads == 0 {
+            1
+        } else {
+            self.connected_gamepads.count_ones() as usize
+        }
     }
 
     /// Returns `true` when player `slot` (`0..4`) is human-controlled rather than AI-driven.
@@ -229,6 +247,7 @@ impl BadgerCyclesSession {
         self.cycles = spawn_all_cycles();
         self.stamp_cycle_spawns();
         self.keyboard_turbo_ticks = 0;
+        self.round_ticks = 0;
         self.step_accum_ms = 0;
         self.phase = GamePhase::Playing;
         self.synth.resume_bgm();
@@ -236,6 +255,7 @@ impl BadgerCyclesSession {
 
     fn step_playing_tick(&mut self) {
         self.tick_count = self.tick_count.wrapping_add(1);
+        self.round_ticks = self.round_ticks.saturating_add(1);
 
         // Advance crash spark timers for already-crashed cycles.
         for cycle in &mut self.cycles {

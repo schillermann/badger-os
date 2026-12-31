@@ -276,4 +276,62 @@ mod tests {
             TickEffect::MediaOnly
         );
     }
+
+    #[test]
+    fn motorcycle_sprite_and_human_player_markers_render_clearly() {
+        let game_de = BadgerCyclesSession::with_language(LanguageTag::DE);
+        let p1 = game_de.cycles()[0];
+        let p2 = game_de.cycles()[1];
+        let p1_cx = u32::from(p1.col()) * CELL_SIZE + 2;
+        let p1_cy = u32::from(p1.row()) * CELL_SIZE + 2;
+        let p2_cx = u32::from(p2.col()) * CELL_SIZE + 2;
+        let p2_cy = u32::from(p2.row()) * CELL_SIZE + 2;
+
+        // Motorcycle handlebars extend 4px laterally from centerline (outside the 5x5 cell).
+        let bg = game_de.sample(BADGER_CYCLES_SURFACE_ID, 3, 3);
+        assert_ne!(
+            game_de.sample(BADGER_CYCLES_SURFACE_ID, p1_cx, p1_cy - 4),
+            bg,
+            "left handlebar must render outside the 5x5 cell"
+        );
+        assert_ne!(
+            game_de.sample(BADGER_CYCLES_SURFACE_ID, p1_cx, p1_cy + 4),
+            bg,
+            "right handlebar must render outside the 5x5 cell"
+        );
+        // Rear tire extends behind the cell center along the heading (facing Right -> -x).
+        assert_ne!(
+            game_de.sample(BADGER_CYCLES_SURFACE_ID, p1_cx - 9, p1_cy),
+            bg,
+            "rear tire hub must render behind the motorcycle center"
+        );
+
+        // Human P1 has a floating "DU" badge above the motorcycle; CPU P2 does not.
+        let p1_badge_px = game_de.sample(BADGER_CYCLES_SURFACE_ID, p1_cx, p1_cy - 9);
+        let p2_above_px = game_de.sample(BADGER_CYCLES_SURFACE_ID, p2_cx, p2_cy - 9);
+        assert_eq!(
+            p1_badge_px,
+            badger_compositor::Color::rgb(0xFF, 0xFF, 0xFF),
+            "human player must have a pointer chevron above their motorcycle"
+        );
+        assert_ne!(
+            p2_above_px,
+            badger_compositor::Color::rgb(0xFF, 0xFF, 0xFF),
+            "CPU cycles must not display a human player pointer badge"
+        );
+
+        // Sidebar highlights only the human player and labels them clearly in DE/EN.
+        let hud_de = game_de.game_hud(BADGER_CYCLES_SURFACE_ID).expect("hud");
+        let sidebar_de = hud_de.sidebar().expect("sidebar");
+        let row0 = sidebar_de.rows()[0].expect("row 0");
+        let row1 = sidebar_de.rows()[1].expect("row 1");
+        assert_eq!(row0.name(), "DU (CYAN)");
+        assert!(row0.is_highlighted());
+        assert!(!row1.is_highlighted());
+
+        let game_en = BadgerCyclesSession::with_language(LanguageTag::EN);
+        let hud_en = game_en.game_hud(BADGER_CYCLES_SURFACE_ID).expect("hud");
+        let row0_en = hud_en.sidebar().expect("sidebar").rows()[0].expect("row 0");
+        assert_eq!(row0_en.name(), "YOU (CYAN)");
+    }
 }
