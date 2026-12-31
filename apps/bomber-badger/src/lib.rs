@@ -18,9 +18,9 @@ pub mod sound;
 pub mod ui;
 
 pub use arena::{
-    ArenaDesign, ArenaMap, Direction, FloorFeature, GridPos, PowerUpKind, StageRules, SubPos, Tile,
-    ARENA_COLS, ARENA_ROWS, SPAWN_POSITIONS, SURFACE_HEIGHT, SURFACE_WIDTH, TILE_SIZE,
-    WARP_PAD_COUNT, WARP_PAD_POSITIONS,
+    warp_pad_positions, ArenaDesign, ArenaMap, ArenaSize, Direction, FloorFeature, GridPos,
+    PowerUpKind, StageRules, SubPos, Tile, ARENA_COLS, ARENA_ROWS, MAX_ARENA_COLS, SPAWN_POSITIONS,
+    SURFACE_HEIGHT, SURFACE_WIDTH, TILE_SIZE, WARP_PAD_COUNT, WARP_PAD_POSITIONS,
 };
 pub use engine::{
     BomberBadgerSession, GamePhase, MatchConfig, SetupField, ACTION_DESIGN_NEXT, ACTION_NEXT_ROUND,
@@ -68,7 +68,7 @@ mod tests {
         // Out-of-bounds GridPos clamps safely without panicking.
         assert_eq!(
             GridPos::new(255, 255).index(),
-            (ARENA_ROWS - 1) * ARENA_COLS + (ARENA_COLS - 1)
+            (ARENA_ROWS - 1) * MAX_ARENA_COLS + (MAX_ARENA_COLS - 1)
         );
         assert_eq!(map.tile(GridPos::new(200, 200)), Tile::BorderWall);
     }
@@ -628,6 +628,47 @@ mod tests {
             }
             game.start_next_round();
         }
+    }
+
+    #[test]
+    fn dynamic_arena_size_adapts_to_monitor_and_stays_locked_across_rounds() {
+        assert_eq!(ArenaSize::for_monitor(640, 480), ArenaSize::new(15));
+        assert_eq!(ArenaSize::for_monitor(1440, 900), ArenaSize::new(17));
+        assert_eq!(ArenaSize::for_monitor(1280, 720), ArenaSize::new(19));
+        assert_eq!(ArenaSize::for_monitor(1920, 1080), ArenaSize::new(19));
+        assert_eq!(ArenaSize::for_monitor(2560, 1080), ArenaSize::new(23));
+
+        // All 12 stages generate valid walkable spawns, 5 warp pads, and 7 spring pads on every odd width.
+        for cols in [15u8, 17, 19, 21, 23] {
+            let size = ArenaSize::new(cols);
+            for design in ArenaDesign::ALL {
+                let map = ArenaMap::generate_with_size(design, size, 0x1234_5678);
+                assert_eq!(map.cols(), cols);
+                for spawn in design.rules_for(size).spawns() {
+                    assert_eq!(map.tile(spawn), Tile::Floor);
+                }
+            }
+            let warp = ArenaMap::generate_with_size(ArenaDesign::WarpZone, size, 42);
+            for (idx, pos) in warp_pad_positions(size).iter().enumerate() {
+                assert_eq!(warp.tile(*pos), Tile::Floor);
+                assert_eq!(warp.feature(*pos), FloorFeature::WarpPad(idx as u8));
+            }
+            let jump = ArenaMap::generate_with_size(ArenaDesign::JumpZone, size, 42);
+            let center = GridPos::new(size.cols() / 2, size.rows() / 2);
+            assert_eq!(jump.tile(center), Tile::Floor);
+            assert_eq!(jump.feature(center), FloorFeature::SpringPad);
+        }
+
+        // Size is chosen at construction and remains structurally locked across start/next_round/reset.
+        let mut game = BomberBadgerSession::with_monitor_size(LanguageTag::EN, 0, 1920, 1080);
+        assert_eq!(game.arena_size().cols(), 19);
+        assert_eq!(game.surface_width(), 19 * TILE_SIZE);
+        game.start_match();
+        assert_eq!(game.map().cols(), 19);
+        game.start_next_round();
+        assert_eq!(game.map().cols(), 19);
+        game.reset_match();
+        assert_eq!(game.map().cols(), 19);
     }
 
     #[test]

@@ -6,7 +6,7 @@ use core::fmt::{self, Write};
 use badger_abi::{DefaultLocalized, LanguageEntry, LanguageTag};
 use badger_compositor::{KeyHint, ShortcutSheet, UiFault, UiNode, UiTree, UiTreeSource};
 
-use crate::arena::{ArenaDesign, SURFACE_HEIGHT, SURFACE_WIDTH};
+use crate::arena::ArenaDesign;
 use crate::engine::{
     BomberBadgerSession, GamePhase, ACTION_DESIGN_NEXT, ACTION_NEXT_ROUND, ACTION_RESET_MATCH,
     ACTION_START_PAUSE, ACTION_TOGGLE_MUTE, ACTION_WINS_DEC, ACTION_WINS_INC,
@@ -315,8 +315,8 @@ impl UiTreeSource for BomberBadgerUi<'_> {
             .with(
                 0,
                 UiNode::MediaSurface {
-                    width: SURFACE_WIDTH as u16,
-                    height: SURFACE_HEIGHT as u16,
+                    width: self.session.surface_width() as u16,
+                    height: self.session.surface_height() as u16,
                     surface_id: BOMBER_BADGER_SURFACE_ID,
                 },
             )?

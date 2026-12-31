@@ -4,10 +4,7 @@
 
 use badger_compositor::Color;
 
-use crate::arena::{
-    ArenaDesign, Direction, FloorFeature, GridPos, Tile, ARENA_COLS, ARENA_ROWS, SURFACE_WIDTH,
-    TILE_SIZE,
-};
+use crate::arena::{ArenaDesign, Direction, FloorFeature, GridPos, Tile, TILE_SIZE};
 use crate::engine::{BomberBadgerSession, ROUND_DURATION_MS};
 use crate::entity::{CellEffect, Spotlight};
 
@@ -35,7 +32,9 @@ impl<'a> ArenaScene<'a> {
     #[must_use]
     pub(crate) fn pixel(self, x: u32, y: u32) -> Color {
         // Top-border SNES round countdown bar (never darkened by Light Zone).
-        if let Some(color) = TimerBar::new(self.session.round_ms_left()).color_at(x, y) {
+        if let Some(color) =
+            TimerBar::new(self.session.round_ms_left(), self.session.surface_width()).color_at(x, y)
+        {
             return color;
         }
 
@@ -199,9 +198,9 @@ impl<'a> ArenaScene<'a> {
         let col = (px / (TILE_SIZE as i32)) as u8;
         let row = (py / (TILE_SIZE as i32)) as u8;
         let min_c = col.saturating_sub(2);
-        let max_c = (col + 2).min((ARENA_COLS - 1) as u8);
+        let max_c = (col + 2).min(self.session.map().cols() - 1);
         let min_r = row.saturating_sub(2);
-        let max_r = (row + 2).min((ARENA_ROWS - 1) as u8);
+        let max_r = (row + 2).min(self.session.map().rows() - 1);
         for r in min_r..=max_r {
             for c in min_c..=max_c {
                 match self.session.effect_at(GridPos::new(c, r)) {
@@ -248,28 +247,32 @@ impl<'a> ArenaScene<'a> {
 #[derive(Clone, Copy)]
 struct TimerBar {
     round_ms_left: u32,
+    surface_width: u32,
 }
 
 impl TimerBar {
     const TOP: u32 = 6;
     const BOTTOM: u32 = 12;
     const LEFT: u32 = 22;
-    const RIGHT: u32 = SURFACE_WIDTH - 23;
 
     #[must_use]
-    const fn new(round_ms_left: u32) -> Self {
-        Self { round_ms_left }
+    const fn new(round_ms_left: u32, surface_width: u32) -> Self {
+        Self {
+            round_ms_left,
+            surface_width,
+        }
     }
 
     #[must_use]
     const fn color_at(self, x: u32, y: u32) -> Option<Color> {
-        if y < Self::TOP || y > Self::BOTTOM || x < Self::LEFT || x > Self::RIGHT {
+        let right = self.surface_width - 23;
+        if y < Self::TOP || y > Self::BOTTOM || x < Self::LEFT || x > right {
             return None;
         }
-        if y == Self::TOP || y == Self::BOTTOM || x == Self::LEFT || x == Self::RIGHT {
+        if y == Self::TOP || y == Self::BOTTOM || x == Self::LEFT || x == right {
             return Some(Color::rgb(0x16, 0x1E, 0x28));
         }
-        let inner_w = Self::RIGHT - Self::LEFT - 1;
+        let inner_w = right - Self::LEFT - 1;
         let fill_w =
             (((self.round_ms_left as u64) * (inner_w as u64)) / (ROUND_DURATION_MS as u64)) as u32;
         let fill_color = if self.round_ms_left <= 20_000 {

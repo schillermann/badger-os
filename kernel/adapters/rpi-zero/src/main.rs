@@ -1378,8 +1378,7 @@ pub extern "C" fn kmain() -> ! {
         }
         _ => None,
     };
-    let mut session = ConsoleSession::new();
-    session.set_screen_size(fb_info.width(), fb_info.height());
+    let mut session = ConsoleSession::with_screen_size(fb_info.width(), fb_info.height());
     session.set_build_version(BUILD_VERSION);
 
     // Mount dedicated MBR type-0xBA `badger-store` partition for console settings & per-game save data.

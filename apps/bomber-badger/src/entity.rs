@@ -2,7 +2,7 @@
 //! moving bombs, flames, crumbles, lawnmowers, spotlights, and the O(1) [`EffectGrid`].
 
 use crate::arena::{
-    Direction, GridPos, PowerUpKind, StageRules, SubPos, ARENA_CELLS, ARENA_COLS, ARENA_ROWS,
+    Direction, GridPos, PowerUpKind, StageRules, SubPos, ARENA_CELLS, ARENA_ROWS, MAX_ARENA_COLS,
     SPAWN_POSITIONS, SUB_HALF, SUB_SCALE,
 };
 
@@ -756,7 +756,7 @@ impl Player {
             } else {
                 cur.col.saturating_sub(1)
             };
-            if (slide_col as usize) < ARENA_COLS
+            if (slide_col as usize) < MAX_ARENA_COLS
                 && !is_blocked(GridPos::new(slide_col, cur.row))
                 && !is_blocked(GridPos::new(slide_col, next.row))
             {
@@ -1101,12 +1101,12 @@ impl Lawnmower {
         self.pos.tile()
     }
 
-    /// Advances the lawnmower one tick, bouncing cleanly off the inner arena borders.
-    pub fn step(&mut self) {
+    /// Advances the lawnmower one tick, bouncing cleanly off the inner arena borders for `cols`.
+    pub fn step(&mut self, cols: u8) {
         let (dx, _) = self.dir.delta();
         self.pos.x += i32::from(dx) * 3;
         let min_x = SUB_SCALE + SUB_HALF;
-        let max_x = ((ARENA_COLS as i32) - 2) * SUB_SCALE + SUB_HALF;
+        let max_x = ((cols as i32) - 2) * SUB_SCALE + SUB_HALF;
         if self.pos.x <= min_x {
             self.pos.x = min_x;
             self.dir = Direction::Right;

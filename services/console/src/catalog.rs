@@ -175,6 +175,16 @@ impl GameMetadata {
     pub const fn game_height(self) -> u32 {
         self.game_height
     }
+
+    /// Returns a copy with overridden gameplay surface dimensions `(width, height)`.
+    #[must_use]
+    pub const fn with_dimensions(self, width: u32, height: u32) -> Self {
+        Self {
+            game_width: width,
+            game_height: height,
+            ..self
+        }
+    }
 }
 
 /// Polymorphic zero-heap cover-art renderer for all built-in console games.

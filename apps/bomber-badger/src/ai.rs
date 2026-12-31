@@ -8,8 +8,8 @@
 //! 4. Hunt opponents and blast through soft blocks to open lanes.
 
 use crate::arena::{
-    ArenaDesign, ArenaMap, Direction, FloorFeature, GridPos, PowerUpKind, Tile, ARENA_CELLS,
-    WARP_PAD_COUNT, WARP_PAD_POSITIONS,
+    warp_pad_positions, ArenaDesign, ArenaMap, Direction, FloorFeature, GridPos, PowerUpKind, Tile,
+    ARENA_CELLS, WARP_PAD_COUNT,
 };
 use crate::entity::{
     CellEffect, EffectGrid, MovingBombKind, MovingBombPool, Player, SkullAilment, MAX_PLAYERS,
@@ -297,7 +297,8 @@ impl<'a> CpuBrain<'a> {
                 return Some(dir);
             }
             if let FloorFeature::WarpPad(pad_id) = self.map.feature(next) {
-                let dest = WARP_PAD_POSITIONS[(usize::from(pad_id) + 1) % WARP_PAD_COUNT];
+                let pads = warp_pad_positions(self.map.size());
+                let dest = pads[(usize::from(pad_id) + 1) % WARP_PAD_COUNT];
                 if self.visit_bfs(
                     &mut bfs,
                     dest,

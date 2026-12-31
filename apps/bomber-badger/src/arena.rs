@@ -1,16 +1,18 @@
-//! Classic 15×13 SNES Battle Arena map, 12 themed Battle Zones, floor features, sub-tile
-//! coordinates, and hidden/exposed power-ups.
+//! Classic 15×13..23×13 SNES Battle Arena map, dynamic [`ArenaSize`], 12 themed Battle Zones,
+//! floor features, sub-tile coordinates, and hidden/exposed power-ups.
 
-/// Arena width in tiles (classic Bomber Badger SNES Battle Mode: 15 columns).
+/// Minimum & default classic arena width in tiles (SNES Battle Mode standard: 15 columns).
 pub const ARENA_COLS: usize = 15;
+/// Maximum supported widescreen arena width in tiles (23 columns = 21:9 ultrawide).
+pub const MAX_ARENA_COLS: usize = 23;
 /// Arena height in tiles (classic Bomber Badger SNES Battle Mode: 13 rows).
 pub const ARENA_ROWS: usize = 13;
-/// Total tiles in the arena grid (`15 × 13 = 195`).
-pub const ARENA_CELLS: usize = ARENA_COLS * ARENA_ROWS;
+/// Maximum cell capacity backing fixed zero-heap grids (`23 × 13 = 299`).
+pub const ARENA_CELLS: usize = MAX_ARENA_COLS * ARENA_ROWS;
 
 /// Logical pixels per tile on the procedural `MediaSurface`.
 pub const TILE_SIZE: u32 = 20;
-/// Logical surface width in pixels (`15 × 20 = 300`).
+/// Default classic logical surface width in pixels (`15 × 20 = 300`).
 pub const SURFACE_WIDTH: u32 = (ARENA_COLS as u32) * TILE_SIZE;
 /// Logical surface height in pixels (`13 × 20 = 260`).
 pub const SURFACE_HEIGHT: u32 = (ARENA_ROWS as u32) * TILE_SIZE;
@@ -22,6 +24,89 @@ pub const SUB_HALF: i32 = SUB_SCALE / 2;
 
 /// Number of teleporters in [`ArenaDesign::WarpZone`].
 pub const WARP_PAD_COUNT: usize = 5;
+
+/// Immutable active arena grid dimensions (always odd `cols` in `15..=23`, fixed `13` rows),
+/// locked at session construction so the playfield size never changes mid-game.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArenaSize {
+    cols: u8,
+}
+
+impl ArenaSize {
+    /// Classic 15×13 SNES Battle Arena dimensions (`300×260` px).
+    pub const CLASSIC: Self = Self {
+        cols: ARENA_COLS as u8,
+    };
+
+    /// Constructs a clamped odd-column [`ArenaSize`] (`cols` in `15..=23`, `rows = 13`).
+    #[must_use]
+    pub const fn new(cols: u8) -> Self {
+        let clamped = if cols < ARENA_COLS as u8 {
+            ARENA_COLS as u8
+        } else if cols > MAX_ARENA_COLS as u8 {
+            MAX_ARENA_COLS as u8
+        } else {
+            cols
+        };
+        // Round any even width up to the next odd column count (MAX_ARENA_COLS = 23 is odd).
+        let odd = clamped | 1;
+        Self { cols: odd }
+    }
+
+    /// Computes the optimal odd-column [`ArenaSize`] for a monitor of `screen_w × screen_h` pixels
+    /// (reserving ~18% width for the right-side player standings HUD). Returns [`Self::CLASSIC`]
+    /// when dimensions are zero or 4:3.
+    #[must_use]
+    pub const fn for_monitor(screen_w: u32, screen_h: u32) -> Self {
+        if screen_w == 0 || screen_h == 0 {
+            return Self::CLASSIC;
+        }
+        let playable_w = (screen_w * 82) / 100;
+        let ideal_cols = ((ARENA_ROWS as u32) * playable_w + screen_h / 2) / screen_h;
+        let capped = if ideal_cols > MAX_ARENA_COLS as u32 {
+            MAX_ARENA_COLS as u8
+        } else {
+            ideal_cols as u8
+        };
+        Self::new(capped)
+    }
+
+    /// Active column count (`15..=23`, always odd).
+    #[must_use]
+    pub const fn cols(self) -> u8 {
+        self.cols
+    }
+
+    /// Active row count (`13`).
+    #[must_use]
+    pub const fn rows(self) -> u8 {
+        ARENA_ROWS as u8
+    }
+
+    /// Playable surface width in logical pixels (`cols × TILE_SIZE`).
+    #[must_use]
+    pub const fn surface_width(self) -> u32 {
+        (self.cols as u32) * TILE_SIZE
+    }
+
+    /// Playable surface height in logical pixels (`rows × TILE_SIZE`).
+    #[must_use]
+    pub const fn surface_height(self) -> u32 {
+        (ARENA_ROWS as u32) * TILE_SIZE
+    }
+
+    /// Returns `true` when `pos` lies inside `0..cols` × `0..rows`.
+    #[must_use]
+    pub const fn contains(self, pos: GridPos) -> bool {
+        pos.col < self.cols && (pos.row as usize) < ARENA_ROWS
+    }
+}
+
+impl Default for ArenaSize {
+    fn default() -> Self {
+        Self::CLASSIC
+    }
+}
 
 /// Four cardinal movement and blast directions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,7 +144,7 @@ impl Direction {
     }
 }
 
-/// Tile coordinate `(col, row)` inside the 15×13 arena.
+/// Tile coordinate `(col, row)` inside the arena.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GridPos {
     pub col: u8,
@@ -73,55 +158,67 @@ impl GridPos {
         Self { col, row }
     }
 
-    /// Flat array index (`row * ARENA_COLS + col`), clamped safely inside the 15×13 grid.
+    /// Flat array index (`row * MAX_ARENA_COLS + col`), clamped safely inside `MAX_ARENA_COLS × ARENA_ROWS`.
     #[must_use]
     pub const fn index(self) -> usize {
-        let c = if (self.col as usize) < ARENA_COLS {
+        let c = if (self.col as usize) < MAX_ARENA_COLS {
             self.col as usize
         } else {
-            ARENA_COLS - 1
+            MAX_ARENA_COLS - 1
         };
         let r = if (self.row as usize) < ARENA_ROWS {
             self.row as usize
         } else {
             ARENA_ROWS - 1
         };
-        r * ARENA_COLS + c
+        r * MAX_ARENA_COLS + c
     }
 
-    /// Returns `true` when `self` lies inside one of the four classic 3-tile L-shaped corner zones.
+    /// Returns `true` when `self` lies inside one of the four 3-tile L-shaped corner zones for `size`.
     #[must_use]
-    pub const fn is_spawn_safe_zone(self) -> bool {
+    pub const fn is_corner_safe_zone(self, size: ArenaSize) -> bool {
         let c = self.col;
         let r = self.row;
+        let max_c = size.cols() - 2;
+        let max_r = size.rows() - 2;
         let left_top = (c == 1 && r == 1) || (c == 2 && r == 1) || (c == 1 && r == 2);
-        let right_top = (c == 13 && r == 1) || (c == 12 && r == 1) || (c == 13 && r == 2);
-        let left_bot = (c == 1 && r == 11) || (c == 2 && r == 11) || (c == 1 && r == 10);
-        let right_bot = (c == 13 && r == 11) || (c == 12 && r == 11) || (c == 13 && r == 10);
+        let right_top =
+            (c == max_c && r == 1) || (c == max_c - 1 && r == 1) || (c == max_c && r == 2);
+        let left_bot =
+            (c == 1 && r == max_r) || (c == 2 && r == max_r) || (c == 1 && r == max_r - 1);
+        let right_bot = (c == max_c && r == max_r)
+            || (c == max_c - 1 && r == max_r)
+            || (c == max_c && r == max_r - 1);
         left_top || right_top || left_bot || right_bot
     }
 
-    /// Steps one tile in `dir`, returning `None` if outside the 15×13 grid.
+    /// Classic 15×13 corner safe-zone helper.
+    #[must_use]
+    pub const fn is_spawn_safe_zone(self) -> bool {
+        self.is_corner_safe_zone(ArenaSize::CLASSIC)
+    }
+
+    /// Steps one tile in `dir` within `MAX_ARENA_COLS × ARENA_ROWS`.
     #[must_use]
     pub const fn step(self, dir: Direction) -> Option<Self> {
         let (dx, dy) = dir.delta();
         let nx = (self.col as i16) + (dx as i16);
         let ny = (self.row as i16) + (dy as i16);
-        if nx < 0 || ny < 0 || nx >= ARENA_COLS as i16 || ny >= ARENA_ROWS as i16 {
+        if nx < 0 || ny < 0 || nx >= MAX_ARENA_COLS as i16 || ny >= ARENA_ROWS as i16 {
             None
         } else {
             Some(Self::new(nx as u8, ny as u8))
         }
     }
 
-    /// Steps one tile inside the playable interior (`col 1..=13`, `row 1..=11`), wrapping around
+    /// Steps one tile inside the playable interior (`1..=cols-2`, `1..=rows-2`), wrapping around
     /// the opposite arena edge (used by [`PowerUpKind::PowerGlove`] punched bombs).
     #[must_use]
-    pub const fn step_wrapped_interior(self, dir: Direction) -> Self {
+    pub const fn step_wrapped_interior_in(self, dir: Direction, size: ArenaSize) -> Self {
         let min_c = 1i16;
-        let max_c = (ARENA_COLS - 2) as i16;
+        let max_c = (size.cols() - 2) as i16;
         let min_r = 1i16;
-        let max_r = (ARENA_ROWS - 2) as i16;
+        let max_r = (size.rows() - 2) as i16;
         let (dx, dy) = dir.delta();
         let mut nx = (self.col as i16) + (dx as i16);
         let mut ny = (self.row as i16) + (dy as i16);
@@ -175,8 +272,8 @@ impl SubPos {
         let raw_row = self.y / SUB_SCALE;
         let col = if raw_col < 0 {
             0
-        } else if raw_col >= ARENA_COLS as i32 {
-            (ARENA_COLS - 1) as u8
+        } else if raw_col >= MAX_ARENA_COLS as i32 {
+            (MAX_ARENA_COLS - 1) as u8
         } else {
             raw_col as u8
         };
@@ -223,7 +320,7 @@ pub enum PowerUpKind {
     Skull,
 }
 
-/// Static & destructible terrain tile in the 15×13 battle arena.
+/// Static & destructible terrain tile in the battle arena.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tile {
     /// Walkable floor tile.
@@ -265,38 +362,69 @@ pub enum FloorFeature {
     WarpPad(u8),
 }
 
-/// Classic 4-corner spawn positions (SNES Battle Mode standard).
+/// Classic 4-corner spawn positions for a 15×13 arena.
 pub const SPAWN_POSITIONS: [GridPos; 4] = [
-    GridPos::new(1, 1),   // Player 1: Top-Left (White)
-    GridPos::new(13, 11), // Player 2: Bottom-Right (Black)
-    GridPos::new(13, 1),  // Player 3: Top-Right (Red)
-    GridPos::new(1, 11),  // Player 4: Bottom-Left (Blue)
+    GridPos::new(1, 1),   // Player 1: Top-Left
+    GridPos::new(13, 11), // Player 2: Bottom-Right
+    GridPos::new(13, 1),  // Player 3: Top-Right
+    GridPos::new(1, 11),  // Player 4: Bottom-Left
 ];
 
-/// Tight central corral spawns for [`ArenaDesign::WesternZone`].
-const WESTERN_SPAWNS: [GridPos; 4] = [
-    GridPos::new(5, 4),
-    GridPos::new(9, 8),
-    GridPos::new(9, 4),
-    GridPos::new(5, 8),
-];
+/// Five fixed warp pad coordinates for a classic 15×13 [`ArenaDesign::WarpZone`].
+pub const WARP_PAD_POSITIONS: [GridPos; WARP_PAD_COUNT] = warp_pad_positions(ArenaSize::CLASSIC);
 
-/// Interior soft-block cage spawns for [`ArenaDesign::DuelZone`].
-const DUEL_SPAWNS: [GridPos; 4] = [
-    GridPos::new(3, 3),
-    GridPos::new(11, 9),
-    GridPos::new(11, 3),
-    GridPos::new(3, 9),
-];
+/// Computes the 5 cyclic Warp Zone teleporter coordinates for `size`.
+#[must_use]
+pub const fn warp_pad_positions(size: ArenaSize) -> [GridPos; WARP_PAD_COUNT] {
+    let max_c = size.cols() - 4;
+    let max_r = size.rows() - 4;
+    [
+        GridPos::new(3, 3),
+        GridPos::new(max_c, 3),
+        GridPos::new(max_c, max_r),
+        GridPos::new(3, max_r),
+        GridPos::new(size.cols() / 2, size.rows() / 2),
+    ]
+}
 
-/// Five fixed warp pad coordinates for [`ArenaDesign::WarpZone`] in cyclic rotation order.
-pub const WARP_PAD_POSITIONS: [GridPos; WARP_PAD_COUNT] = [
-    GridPos::new(3, 3),
-    GridPos::new(11, 3),
-    GridPos::new(11, 9),
-    GridPos::new(3, 9),
-    GridPos::new(7, 6),
-];
+/// Computes the 4 corner spawn tiles for `size`.
+#[must_use]
+const fn corner_spawns(size: ArenaSize) -> [GridPos; 4] {
+    let max_c = size.cols() - 2;
+    let max_r = size.rows() - 2;
+    [
+        GridPos::new(1, 1),
+        GridPos::new(max_c, max_r),
+        GridPos::new(max_c, 1),
+        GridPos::new(1, max_r),
+    ]
+}
+
+/// Computes the tight central corral spawns for [`ArenaDesign::WesternZone`] centered in `size`.
+#[must_use]
+const fn western_spawns(size: ArenaSize) -> [GridPos; 4] {
+    let mid_c = size.cols() / 2;
+    let mid_r = size.rows() / 2;
+    [
+        GridPos::new(mid_c - 2, mid_r - 2),
+        GridPos::new(mid_c + 2, mid_r + 2),
+        GridPos::new(mid_c + 2, mid_r - 2),
+        GridPos::new(mid_c - 2, mid_r + 2),
+    ]
+}
+
+/// Computes the interior soft-block cage spawns for [`ArenaDesign::DuelZone`] scaled to `size`.
+#[must_use]
+const fn duel_spawns(size: ArenaSize) -> [GridPos; 4] {
+    let max_c = size.cols() - 4;
+    let max_r = size.rows() - 4;
+    [
+        GridPos::new(3, 3),
+        GridPos::new(max_c, max_r),
+        GridPos::new(max_c, 3),
+        GridPos::new(3, max_r),
+    ]
+}
 
 /// Deterministic xorshift32 PRNG for zero-heap soft-block and power-up placement.
 #[derive(Clone, Copy, Debug)]
@@ -452,25 +580,34 @@ impl ArenaDesign {
         Self::ALL[(self.index() + Self::ALL.len() - 1) % Self::ALL.len()]
     }
 
-    /// Stage-specific spawns and starting stats.
+    /// Stage-specific spawns and starting stats for a classic 15×13 arena.
     #[must_use]
     pub const fn rules(self) -> StageRules {
+        self.rules_for(ArenaSize::CLASSIC)
+    }
+
+    /// Stage-specific spawns and starting stats scaled to `size`.
+    #[must_use]
+    pub const fn rules_for(self, size: ArenaSize) -> StageRules {
         match self {
-            Self::WesternZone => StageRules::new(WESTERN_SPAWNS, 1, 2, 0),
-            Self::DuelZone => StageRules::new(DUEL_SPAWNS, 1, 2, 0),
-            Self::PowerZone => StageRules::new(SPAWN_POSITIONS, 10, 10, 0),
-            Self::SpeedZone => StageRules::new(SPAWN_POSITIONS, 1, 2, 5),
-            _ => StageRules::new(SPAWN_POSITIONS, 1, 2, 0),
+            Self::WesternZone => StageRules::new(western_spawns(size), 1, 2, 0),
+            Self::DuelZone => StageRules::new(duel_spawns(size), 1, 2, 0),
+            Self::PowerZone => StageRules::new(corner_spawns(size), 10, 10, 0),
+            Self::SpeedZone => StageRules::new(corner_spawns(size), 1, 2, 5),
+            _ => StageRules::new(corner_spawns(size), 1, 2, 0),
         }
     }
 
-    /// Returns `true` when interior tile `(col, row)` is an indestructible hard pillar.
-    const fn is_hard_pillar(self, col: usize, row: usize) -> bool {
+    /// Returns `true` when interior tile `(col, row)` is an indestructible hard pillar for `size`.
+    const fn is_hard_pillar(self, col: usize, row: usize, size: ArenaSize) -> bool {
+        let mid_c = (size.cols() / 2) as usize;
+        let mid_r = (size.rows() / 2) as usize;
+        let right_belt = (size.cols() - 4) as usize;
+        let bot_belt = (size.rows() - 4) as usize;
         match self {
             Self::WesternZone => {
-                // Standard outer pillars, plus a clear central corral (cols 5..=9, rows 4..=8)
-                // framed by corner posts at (4,3), (10,3), (4,9), (10,9).
-                let in_corral = col >= 5 && col <= 9 && row >= 4 && row <= 8;
+                let in_corral =
+                    col >= mid_c - 2 && col <= mid_c + 2 && row >= mid_r - 2 && row <= mid_r + 2;
                 if in_corral {
                     false
                 } else {
@@ -478,9 +615,8 @@ impl ArenaDesign {
                 }
             }
             Self::BeltZone => {
-                // Keep the conveyor loop track (cols 3..=11, rows 3..=9 border) clear of pillars.
-                let on_belt_horiz = (row == 3 || row == 9) && col >= 3 && col <= 11;
-                let on_belt_vert = (col == 3 || col == 11) && row >= 3 && row <= 9;
+                let on_belt_horiz = (row == 3 || row == bot_belt) && col >= 3 && col <= right_belt;
+                let on_belt_vert = (col == 3 || col == right_belt) && row >= 3 && row <= bot_belt;
                 if on_belt_horiz || on_belt_vert {
                     false
                 } else {
@@ -488,8 +624,15 @@ impl ArenaDesign {
                 }
             }
             Self::FlowerZone => {
-                // Keep mower patrol lanes (row 5 and row 7) clear of pillars.
                 if row == 5 || row == 7 {
+                    false
+                } else {
+                    col.is_multiple_of(2) && row.is_multiple_of(2)
+                }
+            }
+            Self::WarpZone | Self::JumpZone => {
+                // Keep the center tile open on 17×13 / 21×13 arenas where mid_c is even.
+                if col == mid_c && row == mid_r {
                     false
                 } else {
                     col.is_multiple_of(2) && row.is_multiple_of(2)
@@ -499,17 +642,21 @@ impl ArenaDesign {
         }
     }
 
-    /// Static [`FloorFeature`] at interior `(col, row)` for this stage.
-    const fn floor_feature(self, col: usize, row: usize) -> FloorFeature {
+    /// Static [`FloorFeature`] at interior `(col, row)` for this stage and `size`.
+    const fn floor_feature(self, col: usize, row: usize, size: ArenaSize) -> FloorFeature {
+        let mid_c = (size.cols() / 2) as usize;
+        let mid_r = (size.rows() / 2) as usize;
+        let right_inner = (size.cols() - 4) as usize;
+        let bot_inner = (size.rows() - 4) as usize;
         match self {
             Self::JumpZone => {
                 let is_spring = (col == 3 && row == 3)
-                    || (col == 11 && row == 3)
-                    || (col == 7 && row == 6)
-                    || (col == 3 && row == 9)
-                    || (col == 11 && row == 9)
-                    || (col == 7 && row == 1)
-                    || (col == 7 && row == 11);
+                    || (col == right_inner && row == 3)
+                    || (col == mid_c && row == mid_r)
+                    || (col == 3 && row == bot_inner)
+                    || (col == right_inner && row == bot_inner)
+                    || (col == mid_c && row == 1)
+                    || (col == mid_c && row == (size.rows() - 2) as usize);
                 if is_spring {
                     FloorFeature::SpringPad
                 } else {
@@ -517,21 +664,21 @@ impl ArenaDesign {
                 }
             }
             Self::BeltZone => {
-                if row == 3 && col >= 3 && col < 11 {
+                if row == 3 && col >= 3 && col < right_inner {
                     FloorFeature::Conveyor(Direction::Right)
-                } else if col == 11 && row >= 3 && row < 9 {
+                } else if col == right_inner && row >= 3 && row < bot_inner {
                     FloorFeature::Conveyor(Direction::Down)
-                } else if row == 9 && col > 3 && col <= 11 {
+                } else if row == bot_inner && col > 3 && col <= right_inner {
                     FloorFeature::Conveyor(Direction::Left)
-                } else if col == 3 && row > 3 && row <= 9 {
+                } else if col == 3 && row > 3 && row <= bot_inner {
                     FloorFeature::Conveyor(Direction::Up)
                 } else {
                     FloorFeature::None
                 }
             }
             Self::TunnelZone => {
-                let horiz = (row == 3 || row == 9) && col >= 5 && col <= 9;
-                let vert = (col == 3 || col == 11) && row >= 4 && row <= 8;
+                let horiz = (row == 3 || row == bot_inner) && col >= mid_c - 2 && col <= mid_c + 2;
+                let vert = (col == 3 || col == right_inner) && row >= 4 && row < bot_inner;
                 if horiz || vert {
                     FloorFeature::TunnelArch
                 } else {
@@ -539,11 +686,10 @@ impl ArenaDesign {
                 }
             }
             Self::WarpZone => {
+                let pads = warp_pad_positions(size);
                 let mut i = 0;
                 while i < WARP_PAD_COUNT {
-                    if WARP_PAD_POSITIONS[i].col as usize == col
-                        && WARP_PAD_POSITIONS[i].row as usize == row
-                    {
+                    if pads[i].col as usize == col && pads[i].row as usize == row {
                         return FloorFeature::WarpPad(i as u8);
                     }
                     i += 1;
@@ -555,39 +701,59 @@ impl ArenaDesign {
     }
 
     /// Returns `true` when `pos` must remain open floor at round start for player movement safety.
-    const fn is_safe_spawn_tile(self, pos: GridPos) -> bool {
+    const fn is_safe_spawn_tile(self, pos: GridPos, size: ArenaSize) -> bool {
         let c = pos.col;
         let r = pos.row;
         match self {
             Self::WesternZone => {
-                // Tight 2-tile alcoves inside the central 5×5 corral; center cross is open.
-                let p1 = (c == 5 && r == 4) || (c == 6 && r == 4) || (c == 5 && r == 5);
-                let p2 = (c == 9 && r == 8) || (c == 8 && r == 8) || (c == 9 && r == 7);
-                let p3 = (c == 9 && r == 4) || (c == 8 && r == 4) || (c == 9 && r == 5);
-                let p4 = (c == 5 && r == 8) || (c == 6 && r == 8) || (c == 5 && r == 7);
+                let mid_c = size.cols() / 2;
+                let mid_r = size.rows() / 2;
+                let p1 = (c == mid_c - 2 && r == mid_r - 2)
+                    || (c == mid_c - 1 && r == mid_r - 2)
+                    || (c == mid_c - 2 && r == mid_r - 1);
+                let p2 = (c == mid_c + 2 && r == mid_r + 2)
+                    || (c == mid_c + 1 && r == mid_r + 2)
+                    || (c == mid_c + 2 && r == mid_r + 1);
+                let p3 = (c == mid_c + 2 && r == mid_r - 2)
+                    || (c == mid_c + 1 && r == mid_r - 2)
+                    || (c == mid_c + 2 && r == mid_r - 1);
+                let p4 = (c == mid_c - 2 && r == mid_r + 2)
+                    || (c == mid_c - 1 && r == mid_r + 2)
+                    || (c == mid_c - 2 && r == mid_r + 1);
                 p1 || p2 || p3 || p4
             }
             Self::DuelZone => {
-                // Each player starts inside a 3-tile L-pocket walled off by soft blocks so
-                // both humans and non-suicidal CPUs can blast out safely.
+                let max_c = size.cols() - 4;
+                let max_r = size.rows() - 4;
                 let p1 = (c == 3 && r == 3) || (c == 4 && r == 3) || (c == 3 && r == 4);
-                let p2 = (c == 11 && r == 9) || (c == 10 && r == 9) || (c == 11 && r == 8);
-                let p3 = (c == 11 && r == 3) || (c == 10 && r == 3) || (c == 11 && r == 4);
-                let p4 = (c == 3 && r == 9) || (c == 4 && r == 9) || (c == 3 && r == 8);
+                let p2 = (c == max_c && r == max_r)
+                    || (c == max_c - 1 && r == max_r)
+                    || (c == max_c && r == max_r - 1);
+                let p3 =
+                    (c == max_c && r == 3) || (c == max_c - 1 && r == 3) || (c == max_c && r == 4);
+                let p4 =
+                    (c == 3 && r == max_r) || (c == 4 && r == max_r) || (c == 3 && r == max_r - 1);
                 p1 || p2 || p3 || p4
             }
-            _ => pos.is_spawn_safe_zone(),
+            _ => pos.is_corner_safe_zone(size),
         }
     }
 
     /// Soft-block fill probability (`0..=100`) for open interior tiles in this stage.
-    const fn soft_block_pct(self, col: usize, row: usize) -> u32 {
+    const fn soft_block_pct(self, col: usize, row: usize, size: ArenaSize) -> u32 {
+        let mid_c = (size.cols() / 2) as usize;
+        let mid_r = (size.rows() / 2) as usize;
+        let max_c = (size.cols() - 2) as usize;
+        let max_r = (size.rows() - 2) as usize;
         match self {
             Self::PowerZone => 0,
             Self::WesternZone => {
-                // Dense corral border around cols 4..=10, rows 3..=9, sparser outside.
-                let on_corral_wall = ((col == 4 || col == 10) && row >= 3 && row <= 9)
-                    || ((row == 3 || row == 9) && col >= 4 && col <= 10);
+                let on_corral_wall = ((col == mid_c - 3 || col == mid_c + 3)
+                    && row >= mid_r - 3
+                    && row <= mid_r + 3)
+                    || ((row == mid_r - 3 || row == mid_r + 3)
+                        && col >= mid_c - 3
+                        && col <= mid_c + 3);
                 if on_corral_wall {
                     100
                 } else {
@@ -595,9 +761,7 @@ impl ArenaDesign {
                 }
             }
             Self::DuelZone => {
-                // Perimeter ring is exposed loot (0% soft blocks); interior is packed soft blocks!
-                let on_perimeter =
-                    col == 1 || col == ARENA_COLS - 2 || row == 1 || row == ARENA_ROWS - 2;
+                let on_perimeter = col == 1 || col == max_c || row == 1 || row == max_r;
                 if on_perimeter {
                     0
                 } else {
@@ -605,7 +769,6 @@ impl ArenaDesign {
                 }
             }
             Self::FlowerZone => {
-                // Keep mower patrol lanes open at start.
                 if row == 5 || row == 7 {
                     25
                 } else {
@@ -641,10 +804,17 @@ impl ArenaDesign {
     }
 }
 
-/// Complete 15×13 arena terrain, floor features, and hidden/revealed power-up layers (5 cohesive fields).
+/// Immutable stage identity + locked dimensions (2 cohesive fields).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MapSpec {
+    design: ArenaDesign,
+    size: ArenaSize,
+}
+
+/// Complete battle arena terrain, floor features, and hidden/revealed power-up layers (5 fields).
 #[derive(Clone, Copy, Debug)]
 pub struct ArenaMap {
-    design: ArenaDesign,
+    spec: MapSpec,
     tiles: [Tile; ARENA_CELLS],
     features: [FloorFeature; ARENA_CELLS],
     hidden_items: [Option<PowerUpKind>; ARENA_CELLS],
@@ -652,39 +822,51 @@ pub struct ArenaMap {
 }
 
 impl ArenaMap {
-    /// Generates the classic Stage 1 (`NormalZone`) arena deterministically from `seed`.
+    /// Generates the classic 15×13 Stage 1 (`NormalZone`) arena deterministically from `seed`.
     #[must_use]
     pub fn generate(seed: u32) -> Self {
-        Self::generate_with_design(ArenaDesign::NormalZone, seed)
+        Self::generate_with_size(ArenaDesign::NormalZone, ArenaSize::CLASSIC, seed)
     }
 
-    /// Generates a 15×13 battle arena for the chosen [`ArenaDesign`] deterministically from `seed`.
+    /// Generates a classic 15×13 arena for `design` deterministically from `seed`.
     #[must_use]
     pub fn generate_with_design(design: ArenaDesign, seed: u32) -> Self {
-        let mut tiles = [Tile::Floor; ARENA_CELLS];
+        Self::generate_with_size(design, ArenaSize::CLASSIC, seed)
+    }
+
+    /// Generates a `size.cols() × size.rows()` battle arena for `design` deterministically from `seed`.
+    #[must_use]
+    pub fn generate_with_size(design: ArenaDesign, size: ArenaSize, seed: u32) -> Self {
+        let mut tiles = [Tile::BorderWall; ARENA_CELLS];
         let mut features = [FloorFeature::None; ARENA_CELLS];
         let mut hidden_items = [None; ARENA_CELLS];
         let mut visible_items = [None; ARENA_CELLS];
-        let mut rng = SeedRng::new(seed ^ ((design.index() as u32).wrapping_mul(0x517C_C1B7)));
+        let mut rng = SeedRng::new(
+            seed ^ ((design.index() as u32).wrapping_mul(0x517C_C1B7))
+                ^ ((size.cols() as u32).wrapping_mul(0x27D4_EB2D)),
+        );
 
-        for row in 0..ARENA_ROWS {
-            for col in 0..ARENA_COLS {
+        let cols = size.cols() as usize;
+        let rows = size.rows() as usize;
+
+        for row in 0..rows {
+            for col in 0..cols {
                 let pos = GridPos::new(col as u8, row as u8);
                 let idx = pos.index();
-                if row == 0 || row == ARENA_ROWS - 1 || col == 0 || col == ARENA_COLS - 1 {
+                if row == 0 || row == rows - 1 || col == 0 || col == cols - 1 {
                     tiles[idx] = Tile::BorderWall;
                     continue;
                 }
-                if design.is_hard_pillar(col, row) {
+                if design.is_hard_pillar(col, row, size) {
                     tiles[idx] = Tile::HardPillar;
                     continue;
                 }
 
-                let feat = design.floor_feature(col, row);
+                tiles[idx] = Tile::Floor;
+                let feat = design.floor_feature(col, row, size);
                 features[idx] = feat;
 
-                // Never bury spring pads, warp pads, or conveyor tracks under soft blocks.
-                let keep_open = design.is_safe_spawn_tile(pos)
+                let keep_open = design.is_safe_spawn_tile(pos, size)
                     || matches!(
                         feat,
                         FloorFeature::SpringPad
@@ -692,16 +874,14 @@ impl ArenaMap {
                             | FloorFeature::Conveyor(_)
                     );
 
-                if keep_open {
-                    tiles[idx] = Tile::Floor;
-                } else if (rng.next() % 100) < design.soft_block_pct(col, row) {
+                if !keep_open && (rng.next() % 100) < design.soft_block_pct(col, row, size) {
                     tiles[idx] = Tile::SoftBlock;
                     hidden_items[idx] = design.roll_hidden_item(rng.next() % 100);
                 }
 
-                // Stage 7 (Duel Zone): seed exposed power-ups around the outer perimeter ring!
+                // Stage 7 (Duel Zone): seed exposed power-ups around the outer perimeter ring.
                 if design == ArenaDesign::DuelZone
-                    && (col == 1 || col == ARENA_COLS - 2 || row == 1 || row == ARENA_ROWS - 2)
+                    && (col == 1 || col == cols - 2 || row == 1 || row == rows - 2)
                     && ((col + row) % 2 == 1)
                 {
                     let pick = match rng.next() % 7 {
@@ -717,7 +897,7 @@ impl ArenaMap {
         }
 
         Self {
-            design,
+            spec: MapSpec { design, size },
             tiles,
             features,
             hidden_items,
@@ -728,30 +908,62 @@ impl ArenaMap {
     /// Active [`ArenaDesign`] for this map.
     #[must_use]
     pub const fn design(&self) -> ArenaDesign {
-        self.design
+        self.spec.design
     }
 
-    /// Reads the terrain tile at `pos`.
+    /// Locked [`ArenaSize`] for this map.
+    #[must_use]
+    pub const fn size(&self) -> ArenaSize {
+        self.spec.size
+    }
+
+    /// Active column count (`15..=23`).
+    #[must_use]
+    pub const fn cols(&self) -> u8 {
+        self.spec.size.cols()
+    }
+
+    /// Active row count (`13`).
+    #[must_use]
+    pub const fn rows(&self) -> u8 {
+        self.spec.size.rows()
+    }
+
+    /// Reads the terrain tile at `pos` (out-of-bounds reads safely as [`Tile::BorderWall`]).
     #[must_use]
     pub const fn tile(&self, pos: GridPos) -> Tile {
-        self.tiles[pos.index()]
+        if self.spec.size.contains(pos) {
+            self.tiles[pos.index()]
+        } else {
+            Tile::BorderWall
+        }
     }
 
     /// Reads the static [`FloorFeature`] at `pos`.
     #[must_use]
     pub const fn feature(&self, pos: GridPos) -> FloorFeature {
-        self.features[pos.index()]
+        if self.spec.size.contains(pos) {
+            self.features[pos.index()]
+        } else {
+            FloorFeature::None
+        }
     }
 
     /// Reads the visible power-up on the floor at `pos`, if any.
     #[must_use]
     pub const fn item(&self, pos: GridPos) -> Option<PowerUpKind> {
-        self.visible_items[pos.index()]
+        if self.spec.size.contains(pos) {
+            self.visible_items[pos.index()]
+        } else {
+            None
+        }
     }
 
     /// Destroys a soft block at `pos`, revealing any concealed power-up onto the floor.
-    /// Returns `true` if a soft block was destroyed.
     pub fn destroy_soft_block(&mut self, pos: GridPos) -> bool {
+        if !self.spec.size.contains(pos) {
+            return false;
+        }
         let idx = pos.index();
         if self.tiles[idx] != Tile::SoftBlock {
             return false;
@@ -763,6 +975,9 @@ impl ArenaMap {
 
     /// Restores a regrown flower soft block at `pos` (used by [`ArenaDesign::FlowerZone`]).
     pub fn restore_soft_block(&mut self, pos: GridPos) {
+        if !self.spec.size.contains(pos) {
+            return;
+        }
         let idx = pos.index();
         if self.tiles[idx] == Tile::Floor {
             self.tiles[idx] = Tile::SoftBlock;
@@ -770,13 +985,18 @@ impl ArenaMap {
     }
 
     /// Destroys any exposed power-up at `pos` when hit by a subsequent explosion.
-    /// Returns `true` if an exposed item was destroyed.
     pub fn burn_item(&mut self, pos: GridPos) -> bool {
+        if !self.spec.size.contains(pos) {
+            return false;
+        }
         self.visible_items[pos.index()].take().is_some()
     }
 
     /// Picks up and removes the visible power-up at `pos`, if present.
     pub fn take_item(&mut self, pos: GridPos) -> Option<PowerUpKind> {
+        if !self.spec.size.contains(pos) {
+            return None;
+        }
         self.visible_items[pos.index()].take()
     }
 
@@ -784,9 +1004,11 @@ impl ArenaMap {
     #[must_use]
     pub fn soft_block_count(&self) -> u16 {
         let mut n = 0u16;
-        for tile in self.tiles {
-            if tile == Tile::SoftBlock {
-                n += 1;
+        for row in 1..(self.spec.size.rows() - 1) {
+            for col in 1..(self.spec.size.cols() - 1) {
+                if self.tiles[GridPos::new(col, row).index()] == Tile::SoftBlock {
+                    n += 1;
+                }
             }
         }
         n

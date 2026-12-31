@@ -8,9 +8,8 @@ use badger_compositor::{
 
 use crate::ai::CpuBrain;
 use crate::arena::{
-    ArenaDesign, ArenaMap, Direction, FloorFeature, GridPos, PowerUpKind, Tile, ARENA_CELLS,
-    ARENA_COLS, ARENA_ROWS, SURFACE_HEIGHT, SURFACE_WIDTH, TILE_SIZE, WARP_PAD_COUNT,
-    WARP_PAD_POSITIONS,
+    warp_pad_positions, ArenaDesign, ArenaMap, ArenaSize, Direction, FloorFeature, GridPos,
+    PowerUpKind, Tile, ARENA_CELLS, MAX_ARENA_COLS, TILE_SIZE, WARP_PAD_COUNT,
 };
 use crate::entity::{
     Bomb, CellEffect, ControllerKind, EffectGrid, Flame, FlameKind, Lawnmower, MovingBomb,
@@ -105,6 +104,7 @@ pub enum GamePhase {
 }
 
 /// Stage-specific dynamic runtime state (zero-heap, `Copy`, mutated in-place by reference).
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy, Debug)]
 enum StageRuntime {
     None,
@@ -125,7 +125,7 @@ enum StageRuntime {
 }
 
 impl StageRuntime {
-    const fn for_design(design: ArenaDesign) -> Self {
+    const fn for_design(design: ArenaDesign, size: ArenaSize) -> Self {
         match design {
             ArenaDesign::BombZone => Self::BombZone {
                 drop_cooldown_ms: 1800,
@@ -135,16 +135,20 @@ impl StageRuntime {
                 accum_ms: 0,
                 mowers: [
                     Lawnmower::new(1, 5, Direction::Right),
-                    Lawnmower::new((ARENA_COLS - 2) as u8, 7, Direction::Left),
+                    Lawnmower::new(size.cols() - 2, 7, Direction::Left),
                 ],
             },
-            ArenaDesign::LightZone => Self::LightZone {
-                spots: [
-                    Spotlight::new(80, 70, 2, 1, 46),
-                    Spotlight::new(220, 190, -2, -1, 46),
-                    Spotlight::new(150, 130, 1, -2, 42),
-                ],
-            },
+            ArenaDesign::LightZone => {
+                let w = size.surface_width() as i32;
+                let h = size.surface_height() as i32;
+                Self::LightZone {
+                    spots: [
+                        Spotlight::new(w / 4, h / 4, 2, 1, 46),
+                        Spotlight::new((w * 3) / 4, (h * 3) / 4, -2, -1, 46),
+                        Spotlight::new(w / 2, h / 2, 1, -2, 42),
+                    ],
+                }
+            }
             _ => Self::None,
         }
     }
@@ -163,11 +167,12 @@ struct ArenaWorld {
 impl ArenaWorld {
     fn new(
         design: ArenaDesign,
+        size: ArenaSize,
         seed: u32,
         connected_gamepads: u8,
         wins: [u8; MAX_PLAYERS],
     ) -> Self {
-        let rules = design.rules();
+        let rules = design.rules_for(size);
         let mut players = [
             Player::spawned_for_stage(0, ControllerKind::Cpu, wins[0], rules),
             Player::spawned_for_stage(1, ControllerKind::Cpu, wins[1], rules),
@@ -176,11 +181,11 @@ impl ArenaWorld {
         ];
         Self::assign_controllers(&mut players, connected_gamepads);
         Self {
-            map: ArenaMap::generate_with_design(design, seed),
+            map: ArenaMap::generate_with_size(design, size, seed),
             players,
             effects: EffectGrid::empty(),
             moving: MovingBombPool::empty(),
-            runtime: StageRuntime::for_design(design),
+            runtime: StageRuntime::for_design(design, size),
         }
     }
 
@@ -324,9 +329,11 @@ impl ArenaWorld {
 
     /// Picks a deterministic pseudo-random safe walkable tile for Jump Zone / Bomb Zone.
     fn pick_random_open_tile(&self, seed: u32, avoid_players: bool) -> Option<GridPos> {
+        let cols = self.map.cols() as usize;
+        let rows = self.map.rows() as usize;
         let mut open_count = 0u16;
-        for row in 1..(ARENA_ROWS - 1) {
-            for col in 1..(ARENA_COLS - 1) {
+        for row in 1..(rows - 1) {
+            for col in 1..(cols - 1) {
                 if self.is_open_landing_tile(GridPos::new(col as u8, row as u8), avoid_players) {
                     open_count += 1;
                 }
@@ -337,8 +344,8 @@ impl ArenaWorld {
         }
         let target_idx = (seed % u32::from(open_count)) as u16;
         let mut seen = 0u16;
-        for row in 1..(ARENA_ROWS - 1) {
-            for col in 1..(ARENA_COLS - 1) {
+        for row in 1..(rows - 1) {
+            for col in 1..(cols - 1) {
                 let pos = GridPos::new(col as u8, row as u8);
                 if self.is_open_landing_tile(pos, avoid_players) {
                     if seen == target_idx {
@@ -364,13 +371,14 @@ impl ArenaWorld {
 
     /// Picks the next available Warp Zone pad in cyclic order `(pad_id + 1) % 5`.
     fn next_warp_destination(&self, pad_id: u8) -> GridPos {
+        let pads = warp_pad_positions(self.map.size());
         for offset in 1..=WARP_PAD_COUNT {
-            let dest = WARP_PAD_POSITIONS[(usize::from(pad_id) + offset) % WARP_PAD_COUNT];
+            let dest = pads[(usize::from(pad_id) + offset) % WARP_PAD_COUNT];
             if !self.effects.has_flame_at(dest) && !self.effects.has_bomb_at(dest) {
                 return dest;
             }
         }
-        WARP_PAD_POSITIONS[(usize::from(pad_id) + 1) % WARP_PAD_COUNT]
+        pads[(usize::from(pad_id) + 1) % WARP_PAD_COUNT]
     }
 
     /// Picks up stationary bombs sitting on Belt Zone conveyor tiles without scanning empty cells.
@@ -572,7 +580,7 @@ impl ArenaWorld {
         step_ms = step_ms.saturating_add(dt_ms);
         if step_ms >= AIRBORNE_STEP_MS {
             step_ms -= AIRBORNE_STEP_MS;
-            cur_tile = cur_tile.step_wrapped_interior(dir);
+            cur_tile = cur_tile.step_wrapped_interior_in(dir, self.map.size());
             steps_left = steps_left.saturating_sub(1);
             if steps_left == 0 {
                 let can_land = self.map.tile(cur_tile).is_walkable()
@@ -623,8 +631,8 @@ impl ArenaWorld {
             StageRuntime::FlowerZone { .. } => self.tick_flower_zone(dt_ms),
             StageRuntime::LightZone { spots } => {
                 let margin = TILE_SIZE as i32;
-                let max_x = (SURFACE_WIDTH as i32) - margin;
-                let max_y = (SURFACE_HEIGHT as i32) - margin;
+                let max_x = (self.map.size().surface_width() as i32) - margin;
+                let max_y = (self.map.size().surface_height() as i32) - margin;
                 for spot in spots.iter_mut() {
                     spot.step(margin, max_x, margin, max_y);
                 }
@@ -650,7 +658,10 @@ impl ArenaWorld {
                     if *timer > 1 {
                         *timer -= 1;
                     } else if *timer == 1 {
-                        let pos = GridPos::new((idx % ARENA_COLS) as u8, (idx / ARENA_COLS) as u8);
+                        let pos = GridPos::new(
+                            (idx % MAX_ARENA_COLS) as u8,
+                            (idx / MAX_ARENA_COLS) as u8,
+                        );
                         let busy = self.effects.has_bomb_at(pos)
                             || self.effects.has_flame_at(pos)
                             || self.map.item(pos).is_some()
@@ -670,8 +681,9 @@ impl ArenaWorld {
             }
 
             // 2. Step patrolling lawnmowers and record trimmed flowers / bumped bombs.
+            let cols = self.map.cols();
             for (slot, mower) in mowers.iter_mut().enumerate() {
-                mower.step();
+                mower.step(cols);
                 let tile = mower.tile();
                 if self.map.tile(tile) == Tile::SoftBlock {
                     mowed_tiles[slot] = Some(tile);
@@ -1019,23 +1031,25 @@ impl MatchClock {
     }
 }
 
-/// Immutable pre-match rules: selected [`ArenaDesign`] and win goal (2 cohesive fields).
+/// Immutable pre-match rules: selected [`ArenaDesign`], win goal, and locked [`ArenaSize`] (3 fields).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MatchConfig {
     design: ArenaDesign,
     target_wins: u8,
+    size: ArenaSize,
 }
 
 impl MatchConfig {
-    /// Default match configuration (Stage 1 Normal Zone, first to 3 wins).
+    /// Default match configuration (Stage 1 Normal Zone, first to 3 wins, classic 15×13).
     pub const DEFAULT: Self = Self::new(ArenaDesign::NormalZone, DEFAULT_TARGET_WINS);
 
-    /// Code-free primary constructor.
+    /// Code-free primary constructor (uses [`ArenaSize::CLASSIC`]).
     #[must_use]
     pub const fn new(design: ArenaDesign, target_wins: u8) -> Self {
         Self {
             design,
             target_wins,
+            size: ArenaSize::CLASSIC,
         }
     }
 
@@ -1051,10 +1065,30 @@ impl MatchConfig {
         self.target_wins
     }
 
+    /// Locked [`ArenaSize`] for this match.
+    #[must_use]
+    pub const fn size(self) -> ArenaSize {
+        self.size
+    }
+
     /// Returns a copy with `design` selected.
     #[must_use]
     pub const fn with_design(self, design: ArenaDesign) -> Self {
-        Self::new(design, self.target_wins)
+        Self {
+            design,
+            target_wins: self.target_wins,
+            size: self.size,
+        }
+    }
+
+    /// Returns a copy with `size` selected.
+    #[must_use]
+    pub const fn with_size(self, size: ArenaSize) -> Self {
+        Self {
+            design: self.design,
+            target_wins: self.target_wins,
+            size,
+        }
     }
 
     /// Returns a copy with `target_wins` clamped into `MIN_TARGET_WINS..=MAX_TARGET_WINS`.
@@ -1067,7 +1101,11 @@ impl MatchConfig {
         } else {
             target_wins
         };
-        Self::new(self.design, clamped)
+        Self {
+            design: self.design,
+            target_wins: clamped,
+            size: self.size,
+        }
     }
 }
 
@@ -1098,13 +1136,33 @@ pub struct BomberBadgerSession {
 }
 
 impl BomberBadgerSession {
-    /// Creates a new Bomber Badger session in `language` with `connected_gamepads` bitmask (`0..=0x0F`).
+    /// Creates a new Bomber Badger session in `language` with `connected_gamepads` bitmask (`0..=0x0F`)
+    /// using the classic 15×13 arena size.
     #[must_use]
     pub fn with_language_and_gamepads(language: LanguageTag, connected_gamepads: u8) -> Self {
+        Self::with_monitor_size(language, connected_gamepads, 0, 0)
+    }
+
+    /// Creates a new Bomber Badger session whose [`ArenaSize`] is chosen dynamically for a monitor
+    /// of `screen_w × screen_h` pixels and locked once the match starts.
+    #[must_use]
+    pub fn with_monitor_size(
+        language: LanguageTag,
+        connected_gamepads: u8,
+        screen_w: u32,
+        screen_h: u32,
+    ) -> Self {
         let mask = connected_gamepads & 0x0F;
-        let config = MatchConfig::DEFAULT;
+        let size = ArenaSize::for_monitor(screen_w, screen_h);
+        let config = MatchConfig::DEFAULT.with_size(size);
         Self {
-            world: ArenaWorld::new(config.design(), INITIAL_ARENA_SEED, mask, [0; MAX_PLAYERS]),
+            world: ArenaWorld::new(
+                config.design(),
+                config.size(),
+                INITIAL_ARENA_SEED,
+                mask,
+                [0; MAX_PLAYERS],
+            ),
             inputs: InputDeck::new(mask),
             clock: MatchClock::setup(),
             synth: BomberBadgerSynth::new(SoundToggle::Enabled),
@@ -1264,6 +1322,24 @@ impl BomberBadgerSession {
         self.clock.suspend();
     }
 
+    /// Locked [`ArenaSize`] for this match.
+    #[must_use]
+    pub const fn arena_size(&self) -> ArenaSize {
+        self.meta.config.size()
+    }
+
+    /// Logical arena surface width in pixels (`arena_size().surface_width()`).
+    #[must_use]
+    pub const fn surface_width(&self) -> u32 {
+        self.meta.config.size().surface_width()
+    }
+
+    /// Logical arena surface height in pixels (`arena_size().surface_height()`).
+    #[must_use]
+    pub const fn surface_height(&self) -> u32 {
+        self.meta.config.size().surface_height()
+    }
+
     /// Selects `design` and refreshes the preview arena when in [`GamePhase::Setup`].
     pub fn select_arena_design(&mut self, design: ArenaDesign) {
         if !matches!(self.clock.phase, GamePhase::Setup { .. }) {
@@ -1272,6 +1348,7 @@ impl BomberBadgerSession {
         self.meta.config = self.meta.config.with_design(design);
         self.world = ArenaWorld::new(
             design,
+            self.meta.config.size(),
             INITIAL_ARENA_SEED,
             self.inputs.connected_gamepads,
             [0; MAX_PLAYERS],
@@ -1286,11 +1363,12 @@ impl BomberBadgerSession {
         self.meta.config = self.meta.config.with_target_wins(target_wins);
     }
 
-    /// Starts the match from [`GamePhase::Setup`] using the selected stage and target wins.
+    /// Starts the match from [`GamePhase::Setup`] using the selected stage, target wins, and locked size.
     pub fn start_match(&mut self) {
         self.meta.seed_counter = 1;
         self.world = ArenaWorld::new(
             self.meta.config.design(),
+            self.meta.config.size(),
             INITIAL_ARENA_SEED,
             self.inputs.connected_gamepads,
             [0; MAX_PLAYERS],
@@ -1299,7 +1377,7 @@ impl BomberBadgerSession {
         self.synth.silence();
     }
 
-    /// Starts the next round on the **same** selected stage, preserving cumulative match wins.
+    /// Starts the next round on the **same** selected stage and locked size, preserving cumulative wins.
     pub fn start_next_round(&mut self) {
         if matches!(self.clock.phase, GamePhase::MatchOver { .. }) {
             self.reset_match();
@@ -1315,6 +1393,7 @@ impl BomberBadgerSession {
         let seed = 0xB0BB_0000u32.wrapping_add(self.meta.seed_counter.wrapping_mul(0x9E37_79B9));
         self.world = ArenaWorld::new(
             self.meta.config.design(),
+            self.meta.config.size(),
             seed,
             self.inputs.connected_gamepads,
             wins,
@@ -1330,6 +1409,7 @@ impl BomberBadgerSession {
         *self = Self {
             world: ArenaWorld::new(
                 config.design(),
+                config.size(),
                 INITIAL_ARENA_SEED,
                 preserved_inputs.connected_gamepads,
                 [0; MAX_PLAYERS],

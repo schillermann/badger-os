@@ -153,22 +153,6 @@ enum ActiveGame {
 }
 
 impl ActiveGame {
-    const fn game_id(&self) -> Option<GameId> {
-        match self {
-            Self::None => None,
-            Self::BadgerMaze(_) => Some(GameId::BadgerMaze),
-            Self::BomberBadger(_) => Some(GameId::BomberBadger),
-        }
-    }
-
-    fn as_game(&self) -> Option<&dyn ArcadeGame> {
-        match self {
-            Self::None => None,
-            Self::BadgerMaze(session) => Some(session),
-            Self::BomberBadger(session) => Some(session),
-        }
-    }
-
     fn as_game_mut(&mut self) -> Option<&mut dyn ArcadeGame> {
         match self {
             Self::None => None,
@@ -178,9 +162,16 @@ impl ActiveGame {
     }
 
     fn surface(&self) -> Option<(&dyn MediaSurfaceSource, GameMetadata)> {
-        let id = self.game_id()?;
-        let game = self.as_game()?;
-        Some((game, id.metadata()))
+        match self {
+            Self::None => None,
+            Self::BadgerMaze(session) => Some((session, GameId::BadgerMaze.metadata())),
+            Self::BomberBadger(session) => Some((
+                session,
+                GameId::BomberBadger
+                    .metadata()
+                    .with_dimensions(session.surface_width(), session.surface_height()),
+            )),
+        }
     }
 }
 
@@ -503,6 +494,7 @@ pub struct ConsoleSession {
     power_off_requested: bool,
     badger_maze_scores: HighScoreTable,
     badger_maze_scores_dirty: bool,
+    screen_size: (u32, u32),
     dirty: RenderDirty,
 }
 
@@ -511,6 +503,13 @@ impl ConsoleSession {
     /// with the first game selected and its 3 gameplay screenshots ready.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_screen_size(0, 0)
+    }
+
+    /// Creates a fresh console session aware of the physical monitor resolution `(width, height)`
+    /// so newly launched games lock onto a matching arena size at startup.
+    #[must_use]
+    pub fn with_screen_size(width: u32, height: u32) -> Self {
         let initial_game = GameId::ALL[0];
         Self {
             mode: ConsoleMode::Launcher,
@@ -529,6 +528,7 @@ impl ConsoleSession {
             power_off_requested: false,
             badger_maze_scores: HighScoreTable::empty(),
             badger_maze_scores_dirty: false,
+            screen_size: (width, height),
             dirty: RenderDirty::Full,
         }
     }
@@ -842,9 +842,11 @@ impl ConsoleSession {
                 ))
             }
             GameId::BomberBadger => {
-                ActiveGame::BomberBadger(BomberBadgerSession::with_language_and_gamepads(
+                ActiveGame::BomberBadger(BomberBadgerSession::with_monitor_size(
                     LanguageTag::EN,
                     self.connected_gamepads,
+                    self.screen_size.0,
+                    self.screen_size.1,
                 ))
             }
         };

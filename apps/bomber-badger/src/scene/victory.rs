@@ -2,7 +2,7 @@
 
 use badger_compositor::Color;
 
-use crate::arena::{SURFACE_HEIGHT, SURFACE_WIDTH};
+use crate::arena::ArenaSize;
 use crate::engine::{BomberBadgerSession, WINNER_SLIDE_MS};
 
 use super::arena::ArenaScene;
@@ -21,7 +21,12 @@ impl<'a> VictoryScene<'a> {
     pub(crate) const fn new(session: &'a BomberBadgerSession, winner_id: u8, anim_ms: u32) -> Self {
         Self {
             session,
-            champion: ChampionFigure::new(winner_id, anim_ms, session.ticks()),
+            champion: ChampionFigure::new(
+                winner_id,
+                anim_ms,
+                session.ticks(),
+                session.arena_size(),
+            ),
         }
     }
 
@@ -41,25 +46,28 @@ pub(crate) struct ChampionFigure {
     winner_id: u8,
     anim_ms: u32,
     ticks: u32,
+    size: ArenaSize,
 }
 
 impl ChampionFigure {
     const SCALE: i32 = 4;
 
     #[must_use]
-    pub(crate) const fn new(winner_id: u8, anim_ms: u32, ticks: u32) -> Self {
+    pub(crate) const fn new(winner_id: u8, anim_ms: u32, ticks: u32, size: ArenaSize) -> Self {
         Self {
             winner_id,
             anim_ms,
             ticks,
+            size,
         }
     }
 
-    /// Horizontal center pixel `x` as the figure slides smoothly from `SURFACE_WIDTH + 44` to center.
+    /// Horizontal center pixel `x` as the figure slides smoothly from `surface_width + 44` to center.
     #[must_use]
     pub(crate) const fn center_x(self) -> i32 {
-        let target_x = (SURFACE_WIDTH / 2) as i32;
-        let start_x = (SURFACE_WIDTH as i32) + 44;
+        let w = self.size.surface_width() as i32;
+        let target_x = w / 2;
+        let start_x = w + 44;
         let t = if self.anim_ms >= WINNER_SLIDE_MS {
             WINNER_SLIDE_MS
         } else {
@@ -87,7 +95,7 @@ impl ChampionFigure {
         } else {
             0
         };
-        let cy = (SURFACE_HEIGHT as i32) / 2 + 12 + hop;
+        let cy = (self.size.surface_height() as i32) / 2 + 12 + hop;
         let stride = if !arrived {
             if (self.ticks / 3) & 1 == 0 {
                 Stride::Right
@@ -112,12 +120,13 @@ mod tests {
 
     #[test]
     fn winner_figure_slides_monotonically_from_right_to_center() {
-        let center_x = (SURFACE_WIDTH / 2) as i32;
-        let x_start = ChampionFigure::new(0, 0, 0).center_x();
-        let x_mid = ChampionFigure::new(0, WINNER_SLIDE_MS / 2, 0).center_x();
-        let x_end = ChampionFigure::new(0, WINNER_SLIDE_MS, 0).center_x();
-        let x_after = ChampionFigure::new(0, WINNER_SLIDE_MS + 500, 0).center_x();
-        assert!(x_start > SURFACE_WIDTH as i32);
+        let size = ArenaSize::CLASSIC;
+        let center_x = (size.surface_width() / 2) as i32;
+        let x_start = ChampionFigure::new(0, 0, 0, size).center_x();
+        let x_mid = ChampionFigure::new(0, WINNER_SLIDE_MS / 2, 0, size).center_x();
+        let x_end = ChampionFigure::new(0, WINNER_SLIDE_MS, 0, size).center_x();
+        let x_after = ChampionFigure::new(0, WINNER_SLIDE_MS + 500, 0, size).center_x();
+        assert!(x_start > size.surface_width() as i32);
         assert!(x_start > x_mid && x_mid > center_x);
         assert_eq!(x_end, center_x);
         assert_eq!(x_after, center_x);

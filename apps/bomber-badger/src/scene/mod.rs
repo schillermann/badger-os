@@ -10,7 +10,6 @@ mod victory;
 
 use badger_compositor::{Color, GameHud, MediaSurfaceSource};
 
-use crate::arena::{SURFACE_HEIGHT, SURFACE_WIDTH};
 use crate::engine::{BomberBadgerSession, GamePhase};
 
 use self::arena::ArenaScene;
@@ -34,7 +33,10 @@ impl MediaSurfaceSource for BomberBadgerSession {
         if surface_id == BOMBER_ROSTER_SURFACE_ID {
             return RosterCard::new(self).pixel(x, y);
         }
-        if surface_id != BOMBER_BADGER_SURFACE_ID || x >= SURFACE_WIDTH || y >= SURFACE_HEIGHT {
+        if surface_id != BOMBER_BADGER_SURFACE_ID
+            || x >= self.surface_width()
+            || y >= self.surface_height()
+        {
             return BORDER_DARK;
         }
         match self.phase() {
