@@ -42,6 +42,8 @@ const BTN_R1: u8 = 6;
 const BTN_L2: u8 = 7;
 const BTN_R2: u8 = 8;
 const BTN_B3_MASK: u16 = 1 << (BTN_B3 - 1);
+const BTN_B9_MASK: u16 = 1 << 8;
+const BTN_B10_MASK: u16 = 1 << 9;
 
 /// High-level phase of a Badger Kart session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -791,12 +793,12 @@ impl ArcadeGame for BadgerKartSession {
             AppInput::Action(action_id) => self.handle_action(action_id),
             AppInput::Gamepad(state) => {
                 let (rising_dirs, rising_btns) = self.pads.update(state);
-                if (rising_btns & (1 << 8)) != 0 {
+                if (rising_btns & BTN_B9_MASK) != 0 {
                     self.phase = GamePhase::Setup;
                     self.synth.update_engine(0, false, false);
                     return true;
                 }
-                if (rising_btns & (1 << 9)) != 0 {
+                if (rising_btns & BTN_B10_MASK) != 0 {
                     return match self.phase {
                         GamePhase::Setup => {
                             self.start_race();

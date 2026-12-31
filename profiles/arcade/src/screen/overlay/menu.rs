@@ -40,16 +40,11 @@ impl Drawable for MenuModal<'_> {
         let actions = self.session.menu_actions();
         let menu = MenuModalLayout::for_session(self.session, self.layout);
         let focused = actions[self.selected.min(actions.len().saturating_sub(1))];
-        let card = menu.card(focused, scale);
-        card.draw(fb);
+        menu.card(focused, scale).draw(fb);
 
-        let metrics = card.metrics();
-        let modal = metrics.bounds();
-        let btn_w = modal.width().saturating_sub(metrics.pad_x() * 2);
-        let mut btn_y = metrics.header_div_y() + 9 * scale;
         for (idx, &action) in actions.iter().enumerate() {
             let is_selected = idx == self.selected;
-            let btn_rect = Rect::new(modal.x() + metrics.pad_x(), btn_y, btn_w, menu.btn_h);
+            let btn_rect = menu.metrics.row_rect(idx as u32, scale);
 
             if action == MenuAction::Sound {
                 SoundButton::new(
@@ -62,8 +57,6 @@ impl Drawable for MenuModal<'_> {
             } else {
                 MenuButton::new(btn_rect, action, is_selected, scale).draw(fb);
             }
-
-            btn_y = btn_y.saturating_add(menu.btn_h + menu.btn_gap);
         }
     }
 }
@@ -183,13 +176,7 @@ impl Drawable for SoundButton {
 #[derive(Clone, Copy)]
 struct MenuModalLayout {
     title: &'static str,
-    bounds: Rect,
-    pad_x: u32,
-    pad_y: u32,
-    header_h: u32,
-    footer_h: u32,
-    btn_h: u32,
-    btn_gap: u32,
+    metrics: ModalMetrics,
 }
 
 impl MenuModalLayout {
@@ -205,20 +192,10 @@ impl MenuModalLayout {
     }
 
     fn for_session(session: &ConsoleSession, layout: ConsoleLayout) -> Self {
-        let screen = layout.screen();
         let scale = layout.text_scale();
         let font = ScaledFont::new(SystemFont::new(), scale);
         let actions = session.menu_actions();
-
-        let pad_x = 16 * scale;
-        let pad_y = 12 * scale;
-        let header_h = font.line_height() + 10 * scale;
-        let footer_h = font.line_height() + 10 * scale;
-        let btn_h = font.line_height() + 14 * scale;
-        let btn_gap = 8 * scale;
         let btn_pad_x = 16 * scale;
-        let btn_count = actions.len() as u32;
-        let buttons_h = btn_count * btn_h + btn_count.saturating_sub(1) * btn_gap + 16 * scale;
 
         let title = match session.mode() {
             ConsoleMode::Launcher => "BADGER ARCADE MENU",
@@ -238,39 +215,20 @@ impl MenuModalLayout {
             .max(font.measure_width(Self::FOOTER_SOUND));
         content_w = content_w.max(footer_w);
 
-        let modal_w = (content_w + pad_x * 2).min(screen.width().saturating_sub(16 * scale));
-        let modal_h = (pad_y * 2 + header_h + buttons_h + footer_h)
-            .min(screen.height().saturating_sub(16 * scale));
-        let modal_x = screen.x() + screen.width().saturating_sub(modal_w) / 2;
-        let modal_y = screen.y() + screen.height().saturating_sub(modal_h) / 2;
-
         Self {
             title,
-            bounds: Rect::new(modal_x, modal_y, modal_w, modal_h),
-            pad_x,
-            pad_y,
-            header_h,
-            footer_h,
-            btn_h,
-            btn_gap,
+            metrics: ModalMetrics::for_rows(
+                layout.screen(),
+                content_w,
+                actions.len() as u32,
+                scale,
+            ),
         }
     }
 
     fn card(&self, focused: MenuAction, scale: u32) -> ModalCard<'static> {
-        let header_div_y = self.bounds.y() + self.pad_y + self.header_h;
-        let footer_div_y = self
-            .bounds
-            .bottom()
-            .saturating_sub(self.footer_h + self.pad_y / 2);
-        let metrics = ModalMetrics::new(
-            self.bounds,
-            self.pad_x,
-            self.pad_y,
-            header_div_y,
-            footer_div_y,
-        );
         ModalCard::new(
-            metrics,
+            self.metrics,
             ModalTitle::Centered(self.title),
             Self::footer_for(focused),
             scale,
@@ -300,7 +258,7 @@ mod tests {
         let height = 720;
         let layout = ConsoleLayout::for_screen(width, height);
         let menu = MenuModalLayout::for_session(&session, layout);
-        let modal = menu.bounds;
+        let modal = menu.metrics.bounds();
 
         assert!(
             modal.width() < width * 48 / 100,
@@ -326,7 +284,7 @@ mod tests {
 
         let scale = layout.text_scale();
         let font = ScaledFont::new(SystemFont::new(), scale);
-        let title_y = modal.y() + menu.pad_y;
+        let title_y = modal.y() + menu.metrics.pad_y();
         let mut min_ink_x = u32::MAX;
         let mut max_ink_x = 0u32;
         for y in title_y..(title_y + font.line_height()) {

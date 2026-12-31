@@ -72,9 +72,8 @@ pub use layer::{
 };
 pub use modal::{
     ModalButtonFrame, ModalCard, ModalFrame, ModalMetrics, ModalTitle, MODAL_ACCENT,
-    MODAL_ACCENT_SOFT, MODAL_ACTIVE_RING, MODAL_BG, MODAL_BORDER, MODAL_BUTTON_BG,
-    MODAL_DANGER_BORDER, MODAL_DANGER_FILL, MODAL_DIVIDER, MODAL_TEXT_PRIMARY,
-    MODAL_TEXT_SECONDARY,
+    MODAL_ACCENT_SOFT, MODAL_ACTIVE_RING, MODAL_BG, MODAL_BORDER, MODAL_DIVIDER,
+    MODAL_TEXT_PRIMARY, MODAL_TEXT_SECONDARY,
 };
 pub use scene::{
     AbsentControls, AbsentGateControls, AbsentInstallerControls, AltShortcutControls,

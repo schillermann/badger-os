@@ -141,7 +141,6 @@ impl<'a> BomberHud<'a> {
                 ],
                 HudText::from_str_lossy(strings.modal.setup_hint),
                 self.session.setup_focus(),
-                ACCENT_GOLD,
             ))),
             GamePhase::Paused => Some(HudOverlay::Banner {
                 title: HudText::from_str_lossy(strings.status.paused),

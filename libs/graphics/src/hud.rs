@@ -561,14 +561,13 @@ impl HudSetupOption {
     }
 }
 
-/// Cohesive value object describing a pre-match setup modal (level design + max wins).
+/// Cohesive value object describing a pre-match setup modal (e.g. track/stage + class/max wins).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HudMatchSetup {
     title: HudText,
     options: [HudSetupOption; 2],
     hint: HudText,
     focused_row: u8,
-    accent: Color,
 }
 
 impl HudMatchSetup {
@@ -579,14 +578,12 @@ impl HudMatchSetup {
         options: [HudSetupOption; 2],
         hint: HudText,
         focused_row: u8,
-        accent: Color,
     ) -> Self {
         Self {
             title,
             options,
             hint,
             focused_row,
-            accent,
         }
     }
 
@@ -1496,16 +1493,7 @@ impl GameHudPainter {
         let play = self.layout.play_rect();
         let s = self.layout.text_scale();
         let font = SystemFont::scaled(s);
-
-        let pad_x = 16 * s;
-        let pad_y = 12 * s;
-        let header_h = font.line_height() + 10 * s;
-        let footer_h = font.line_height() + 10 * s;
-        let btn_h = font.line_height() + 14 * s;
-        let btn_gap = 8 * s;
         let btn_pad_x = 12 * s;
-        let btn_count = setup.options.len() as u32;
-        let buttons_h = btn_count * btn_h + btn_count.saturating_sub(1) * btn_gap + 16 * s;
 
         let mut content_w = font
             .measure_width(setup.title.as_str())
@@ -1518,37 +1506,22 @@ impl GameHudPainter {
             content_w = content_w.max(row_content_w + btn_pad_x * 2);
         }
 
-        let modal_w = (content_w + pad_x * 2).min(play.width().saturating_sub(16 * s));
-        let modal_h =
-            (pad_y * 2 + header_h + buttons_h + footer_h).min(play.height().saturating_sub(16 * s));
-        let modal_x = play.x() + play.width().saturating_sub(modal_w) / 2;
-        let modal_y = play.y() + play.height().saturating_sub(modal_h) / 2;
-        let modal = Rect::new(modal_x, modal_y, modal_w, modal_h);
-
-        let metrics = ModalMetrics::new(
-            modal,
-            pad_x,
-            pad_y,
-            modal.y() + pad_y + header_h,
-            modal.bottom().saturating_sub(footer_h + pad_y / 2),
-        );
-        let card = ModalCard::new(
+        let metrics = ModalMetrics::for_rows(play, content_w, setup.options.len() as u32, s);
+        ModalCard::new(
             metrics,
             ModalTitle::Centered(setup.title.as_str()),
             setup.hint.as_str(),
             s,
-        );
-        card.draw(fb);
+        )
+        .draw(fb);
 
-        let btn_w = modal.width().saturating_sub(pad_x * 2);
-        let mut btn_y = metrics.header_div_y() + 9 * s;
         for (idx, opt) in setup.options.iter().enumerate() {
             let is_focused = usize::from(setup.focused_row) == idx;
-            let row_rect = Rect::new(modal.x() + pad_x, btn_y, btn_w, btn_h);
+            let row_rect = metrics.row_rect(idx as u32, s);
             let frame = ModalButtonFrame::standard(row_rect, is_focused);
             frame.draw(fb);
 
-            let ty = btn_y + btn_h.saturating_sub(font.line_height()) / 2;
+            let ty = row_rect.y() + row_rect.height().saturating_sub(font.line_height()) / 2;
             font.paint_text(
                 fb,
                 row_rect.x() + btn_pad_x,
@@ -1565,8 +1538,6 @@ impl GameHudPainter {
             let val_w = font.measure_width(val_text.as_str());
             let vx = row_rect.right().saturating_sub(val_w + btn_pad_x);
             font.paint_text(fb, vx, ty, val_text.as_str(), frame.text_color());
-
-            btn_y = btn_y.saturating_add(btn_h + btn_gap);
         }
     }
 
@@ -2440,7 +2411,6 @@ mod tests {
             ],
             HudText::from_str_lossy("UP/DN  L/R  ENTER: START"),
             0,
-            Color::rgb(255, 218, 10),
         )));
         let mut fb = FakeFramebuffer::<{ 640 * 360 }>::new(640, 360).unwrap();
         let champ_hud =
@@ -2766,8 +2736,8 @@ mod tests {
             );
         }
 
-        // At 640x360 (s = 1), MatchSetup card is 264x144 centered at (188, 108) — leaving wide
-        // margins (~41% width × 40% height) instead of filling >80% of the screen.
+        // At 640x360 (s = 1), the text-fitted MatchSetup modal stays compact and centered inside
+        // the viewport, leaving wide outer scrim margins instead of filling >80% of the screen.
         let layout360 = GameHudLayout::compute_for_hud(Rect::new(0, 0, 640, 360), 320, 180, &hud);
         let setup_hud = GameHud::empty().with_overlay(HudOverlay::MatchSetup(HudMatchSetup::new(
             HudText::from_str_lossy("BADGER KART"),
@@ -2783,7 +2753,6 @@ mod tests {
             ],
             HudText::from_str_lossy("ENTER START"),
             0,
-            Color::rgb(255, 208, 42),
         )));
         let mut fb = FakeFramebuffer::<{ 640 * 360 }>::new(640, 360).unwrap();
         GameHudPainter::new(layout360).paint(&mut fb, &setup_hud);
@@ -2812,5 +2781,95 @@ mod tests {
         let banner_scrim = fb_banner.get_pixel(0, 24);
         assert_eq!(fb_banner.get_pixel(2, 192), banner_scrim);
         assert_eq!(fb_banner.get_pixel(301, 192), banner_scrim);
+    }
+
+    #[test]
+    fn match_setup_uses_shared_oled_modal_card_and_moves_focus_ring() {
+        use crate::modal::{
+            MODAL_ACCENT, MODAL_ACCENT_SOFT, MODAL_ACTIVE_RING, MODAL_BG, MODAL_DIVIDER,
+        };
+
+        let make_hud = |focused: u8| {
+            GameHud::empty().with_overlay(HudOverlay::MatchSetup(HudMatchSetup::new(
+                HudText::from_str_lossy("BADGER KART"),
+                [
+                    HudSetupOption::new(
+                        HudText::from_str_lossy("TRACK"),
+                        HudText::from_str_lossy("BADGER CIRCUIT"),
+                    ),
+                    HudSetupOption::new(
+                        HudText::from_str_lossy("CLASS"),
+                        HudText::from_str_lossy("100CC"),
+                    ),
+                ],
+                HudText::from_str_lossy("ENTER/B3 RACE  ARROWS SELECT"),
+                focused,
+            )))
+        };
+
+        let layout =
+            GameHudLayout::compute_for_hud(Rect::new(0, 0, 640, 360), 320, 180, &make_hud(0));
+        let mut fb0 = FakeFramebuffer::<{ 640 * 360 }>::new(640, 360).unwrap();
+        let mut fb1 = FakeFramebuffer::<{ 640 * 360 }>::new(640, 360).unwrap();
+        GameHudPainter::new(layout).paint(&mut fb0, &make_hud(0));
+        GameHudPainter::new(layout).paint(&mut fb1, &make_hud(1));
+
+        // Verify shared OLED modal card chrome (blue outer accent, dark bg, dividers).
+        let mut min_x = u32::MAX;
+        let mut max_x = 0u32;
+        let mut min_y = u32::MAX;
+        let mut max_y = 0u32;
+        let mut saw_bg = false;
+        let mut saw_divider = false;
+        for y in 0..360 {
+            for x in 0..640 {
+                let c = fb0.get_pixel(x, y);
+                if c == MODAL_ACCENT {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                } else if c == MODAL_BG {
+                    saw_bg = true;
+                } else if c == MODAL_DIVIDER {
+                    saw_divider = true;
+                }
+            }
+        }
+        assert!(
+            min_x < max_x && min_y < max_y,
+            "modal accent frame must be drawn"
+        );
+        // Sharp corners (no rounded cutoff) matching GAME MENU ModalFrame.
+        assert_eq!(fb0.get_pixel(min_x, min_y), MODAL_ACCENT);
+        assert_eq!(fb0.get_pixel(max_x, min_y), MODAL_ACCENT);
+        assert_eq!(fb0.get_pixel(min_x, max_y), MODAL_ACCENT);
+        assert_eq!(fb0.get_pixel(max_x, max_y), MODAL_ACCENT);
+        assert!(saw_bg, "modal card must use shared MODAL_BG fill");
+        assert!(
+            saw_divider,
+            "modal card must draw shared MODAL_DIVIDER lines"
+        );
+
+        // Moving focus from row 0 to row 1 must move the blue active button highlight downward.
+        let focus_y = |fb: &FakeFramebuffer<{ 640 * 360 }>| {
+            let mut sum = 0u64;
+            let mut count = 0u64;
+            for y in min_y..=max_y {
+                for x in min_x..=max_x {
+                    let c = fb.get_pixel(x, y);
+                    if c == MODAL_ACCENT_SOFT || c == MODAL_ACTIVE_RING {
+                        sum += u64::from(y);
+                        count += 1;
+                    }
+                }
+            }
+            assert!(count > 0, "focused row must draw active button highlight");
+            sum / count
+        };
+        assert!(
+            focus_y(&fb1) > focus_y(&fb0),
+            "focused_row=1 must highlight lower button row than focused_row=0"
+        );
     }
 }

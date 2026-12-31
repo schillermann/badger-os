@@ -20,11 +20,11 @@ pub const MODAL_ACCENT_SOFT: Color = Color::rgb(0x10, 0x36, 0x74);
 /// Crisp light inner focus ring for focused modal buttons.
 pub const MODAL_ACTIVE_RING: Color = Color::rgb(0xF2, 0xF7, 0xFF);
 /// Unselected modal button fill.
-pub const MODAL_BUTTON_BG: Color = Color::rgb(0x16, 0x20, 0x32);
+const MODAL_BUTTON_BG: Color = Color::rgb(0x16, 0x20, 0x32);
 /// Focused destructive modal button fill.
-pub const MODAL_DANGER_FILL: Color = Color::rgb(0x46, 0x16, 0x1E);
+const MODAL_DANGER_FILL: Color = Color::rgb(0x46, 0x16, 0x1E);
 /// Focused destructive modal button border.
-pub const MODAL_DANGER_BORDER: Color = Color::rgb(0xF0, 0x48, 0x56);
+const MODAL_DANGER_BORDER: Color = Color::rgb(0xF0, 0x48, 0x56);
 /// Primary crisp white text color for titles and focused buttons.
 pub const MODAL_TEXT_PRIMARY: Color = Color::rgb(0xF4, 0xF7, 0xFC);
 /// Secondary muted text color for footers and unfocused buttons.
@@ -101,6 +101,59 @@ impl ModalMetrics {
     #[must_use]
     pub const fn footer_div_y(&self) -> u32 {
         self.footer_div_y
+    }
+
+    /// Computes a text-fitted, centered modal layout for a vertical stack of `row_count` uniform
+    /// button rows (shared by `GAME MENU`, `BADGER ARCADE MENU`, and `MatchSetup`).
+    #[must_use]
+    pub fn for_rows(viewport: Rect, content_w: u32, row_count: u32, scale: u32) -> Self {
+        let line_h = ScaledFont::new(SystemFont::new(), scale).line_height();
+        let pad_x = 16 * scale;
+        let pad_y = 12 * scale;
+        let header_h = line_h + 10 * scale;
+        let footer_h = line_h + 10 * scale;
+        let row_h = Self::row_height(scale);
+        let row_gap = Self::row_gap(scale);
+        let buttons_h = row_count * row_h + row_count.saturating_sub(1) * row_gap + 16 * scale;
+
+        let modal_w = (content_w + pad_x * 2).min(viewport.width().saturating_sub(16 * scale));
+        let modal_h = (pad_y * 2 + header_h + buttons_h + footer_h)
+            .min(viewport.height().saturating_sub(16 * scale));
+        let modal_x = viewport.x() + viewport.width().saturating_sub(modal_w) / 2;
+        let modal_y = viewport.y() + viewport.height().saturating_sub(modal_h) / 2;
+        let bounds = Rect::new(modal_x, modal_y, modal_w, modal_h);
+        Self::new(
+            bounds,
+            pad_x,
+            pad_y,
+            bounds.y() + pad_y + header_h,
+            bounds.bottom().saturating_sub(footer_h + pad_y / 2),
+        )
+    }
+
+    /// Standard stacked button row height for a given text scale.
+    #[must_use]
+    pub fn row_height(scale: u32) -> u32 {
+        ScaledFont::new(SystemFont::new(), scale).line_height() + 14 * scale
+    }
+
+    /// Standard vertical gap between stacked modal buttons.
+    #[must_use]
+    pub const fn row_gap(scale: u32) -> u32 {
+        8 * scale
+    }
+
+    /// Bounding rectangle of the `index`-th stacked button row inside this modal.
+    #[must_use]
+    pub fn row_rect(&self, index: u32, scale: u32) -> Rect {
+        let row_h = Self::row_height(scale);
+        let stride = row_h + Self::row_gap(scale);
+        Rect::new(
+            self.bounds.x() + self.pad_x,
+            self.header_div_y + 9 * scale + index * stride,
+            self.bounds.width().saturating_sub(self.pad_x * 2),
+            row_h,
+        )
     }
 }
 
