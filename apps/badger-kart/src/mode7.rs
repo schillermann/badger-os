@@ -88,6 +88,169 @@ struct Viewport {
     kart_slot: usize,
 }
 
+/// Shared track silhouette minimap rendered once per scanline across 1P, 2P, and 3–4P layouts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TrackMinimap {
+    x0: u32,
+    y0: u32,
+    size: u32,
+}
+
+impl TrackMinimap {
+    const OUTLINE_COLOR: Color = Color::rgb(16, 20, 32);
+    const ROAD_COLOR: Color = Color::rgb(196, 204, 218);
+    const START_COLOR: Color = Color::rgb(255, 255, 255);
+
+    #[must_use]
+    const fn for_human_count(human_count: u8) -> Self {
+        match human_count {
+            0 | 1 => {
+                let size = 44;
+                Self {
+                    x0: SURFACE_WIDTH - size - 6,
+                    y0: SURFACE_HEIGHT - size - 6,
+                    size,
+                }
+            }
+            2 => {
+                let size = 44;
+                Self {
+                    x0: SURFACE_WIDTH - size - 6,
+                    y0: (SURFACE_HEIGHT - size) / 2,
+                    size,
+                }
+            }
+            _ => {
+                let size = 36;
+                Self {
+                    x0: (SURFACE_WIDTH - size) / 2,
+                    y0: (SURFACE_HEIGHT - size) / 2,
+                    size,
+                }
+            }
+        }
+    }
+
+    fn draw_row(
+        self,
+        track: &TrackMap,
+        karts: &[Kart; MAX_PLAYERS],
+        x_start: u32,
+        y: u32,
+        dst: &mut [Color],
+    ) {
+        if y < self.y0 || y >= self.y0 + self.size {
+            return;
+        }
+        let x_end = x_start.saturating_add(dst.len() as u32);
+        let seg_s = x_start.max(self.x0);
+        let seg_e = x_end.min(self.x0 + self.size);
+        if seg_s >= seg_e {
+            return;
+        }
+
+        let ly = (y - self.y0) as i32;
+        let size = self.size as i32;
+        let dots = core::array::from_fn(|i| MinimapDot::from_kart(i, &karts[i], size));
+
+        for px in seg_s..seg_e {
+            let lx = (px - self.x0) as i32;
+            let slot = (px - x_start) as usize;
+            if let Some(color) = self.pixel_color(track, &dots, lx, ly) {
+                dst[slot] = color;
+            }
+        }
+    }
+
+    fn pixel_color(
+        self,
+        track: &TrackMap,
+        dots: &[MinimapDot; MAX_PLAYERS],
+        lx: i32,
+        ly: i32,
+    ) -> Option<Color> {
+        let mut color = self.silhouette_color(track, lx, ly);
+        for dot in dots.iter().filter(|d| !d.human) {
+            if dot.covers_core(lx, ly) {
+                color = Some(dot.color);
+            }
+        }
+        for dot in dots.iter().filter(|d| d.human) {
+            if dot.covers_outline(lx, ly) {
+                color = Some(Self::OUTLINE_COLOR);
+            }
+        }
+        for dot in dots.iter().rev().filter(|d| d.human) {
+            if dot.covers_core(lx, ly) {
+                color = Some(dot.color);
+            }
+        }
+        color
+    }
+
+    fn silhouette_color(self, track: &TrackMap, lx: i32, ly: i32) -> Option<Color> {
+        let tile = self.tile_at(track, lx, ly);
+        if tile == TileKind::StartLine {
+            Some(Self::START_COLOR)
+        } else if tile.is_road() {
+            Some(Self::ROAD_COLOR)
+        } else if self.tile_at(track, lx - 1, ly).is_road()
+            || self.tile_at(track, lx + 1, ly).is_road()
+            || self.tile_at(track, lx, ly - 1).is_road()
+            || self.tile_at(track, lx, ly + 1).is_road()
+        {
+            Some(Self::OUTLINE_COLOR)
+        } else {
+            None
+        }
+    }
+
+    fn tile_at(self, track: &TrackMap, lx: i32, ly: i32) -> TileKind {
+        let size = self.size as i32;
+        if lx < 0 || ly < 0 || lx >= size || ly >= size {
+            return TileKind::Offroad;
+        }
+        let wx = ((lx * 2 + 1) * WORLD_TEXELS) / (size * 2);
+        let wy = ((ly * 2 + 1) * WORLD_TEXELS) / (size * 2);
+        track.tile_at_texel(wx, wy)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MinimapDot {
+    x: i32,
+    y: i32,
+    color: Color,
+    human: bool,
+}
+
+impl MinimapDot {
+    fn from_kart(slot: usize, kart: &Kart, map_size: i32) -> Self {
+        Self {
+            x: (kart.x_texel().clamp(0, WORLD_TEXELS - 1) * map_size) / WORLD_TEXELS,
+            y: (kart.y_texel().clamp(0, WORLD_TEXELS - 1) * map_size) / WORLD_TEXELS,
+            color: racer_outfit(slot).accent(),
+            human: kart.controller().is_human(),
+        }
+    }
+
+    const fn covers_outline(self, lx: i32, ly: i32) -> bool {
+        let adx = (lx - self.x).abs();
+        let ady = (ly - self.y).abs();
+        self.human && adx <= 2 && ady <= 2 && (adx + ady) <= 3
+    }
+
+    const fn covers_core(self, lx: i32, ly: i32) -> bool {
+        if self.human {
+            (lx - self.x).abs() <= 1 && (ly - self.y).abs() <= 1
+        } else {
+            let dx = lx - self.x;
+            let dy = ly - self.y;
+            dx >= 0 && dx <= 1 && dy >= 0 && dy <= 1
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum KartView {
     Rear,
@@ -309,6 +472,11 @@ impl<'a> RaceScene<'a> {
                 &mut out[out_offset..out_offset + seg_len],
             );
         }
+
+        // Global shared track minimap overlay (1P bottom-right, 2P right-middle, 3–4P centered).
+        TrackMinimap::for_human_count(self.human_count).draw_row(
+            self.track, self.karts, x_start, y, out,
+        );
     }
 
     /// Samples a single pixel at `(x, y)` (delegates to a 1-pixel scanline call).
@@ -428,12 +596,7 @@ impl<'a> RaceScene<'a> {
             dst,
         );
 
-        // 3. Live minimap in 1-player fullscreen mode (bottom-right corner).
-        if self.human_count <= 1 {
-            self.draw_minimap_row(vp, local_x0, local_y, dst);
-        }
-
-        // 4. Crisp per-viewport micro-HUD (rank, lap, start traffic light).
+        // 3. Crisp per-viewport micro-HUD (rank, lap, start traffic light, wrong-way marshal).
         self.draw_viewport_hud_row(vp, kart, local_x0, local_y, dst);
     }
 
@@ -574,52 +737,6 @@ impl<'a> RaceScene<'a> {
         (list, count)
     }
 
-    fn draw_minimap_row(&self, vp: Viewport, local_x0: u32, local_y: u32, dst: &mut [Color]) {
-        let map_size = 44u32;
-        let mx0 = vp.w.saturating_sub(map_size + 6);
-        let my0 = vp.h.saturating_sub(map_size + 6);
-        if local_y < my0 || local_y >= my0 + map_size {
-            return;
-        }
-        let ly = local_y - my0;
-        let x_end = local_x0 + dst.len() as u32;
-        let seg_s = local_x0.max(mx0);
-        let seg_e = x_end.min(mx0 + map_size);
-        if seg_s >= seg_e {
-            return;
-        }
-        for px in seg_s..seg_e {
-            let lx = px - mx0;
-            let slot = (px - local_x0) as usize;
-            if lx == 0 || ly == 0 || lx + 1 == map_size || ly + 1 == map_size {
-                dst[slot] = Color::rgb(220, 228, 244);
-                continue;
-            }
-            let wx = ((lx as i32) * WORLD_TEXELS) / (map_size as i32);
-            let wy = ((ly as i32) * WORLD_TEXELS) / (map_size as i32);
-            let tile = self.track.tile_at_texel(wx, wy);
-            let base = if tile == TileKind::StartLine {
-                Color::rgb(255, 255, 255)
-            } else if tile.is_road() {
-                Color::rgb(176, 182, 198)
-            } else {
-                blend_color(dst[slot], Color::rgb(12, 16, 28), 160)
-            };
-            dst[slot] = base;
-
-            // Draw colored kart markers on the minimap.
-            for (idx, k) in self.karts.iter().enumerate() {
-                let kx = ((k.x_texel().clamp(0, WORLD_TEXELS - 1) * (map_size as i32))
-                    / WORLD_TEXELS) as u32;
-                let ky = ((k.y_texel().clamp(0, WORLD_TEXELS - 1) * (map_size as i32))
-                    / WORLD_TEXELS) as u32;
-                if lx.abs_diff(kx) <= 1 && ly.abs_diff(ky) <= 1 {
-                    dst[slot] = racer_outfit(idx).accent();
-                }
-            }
-        }
-    }
-
     fn draw_viewport_hud_row(
         &self,
         vp: Viewport,
@@ -628,7 +745,8 @@ impl<'a> RaceScene<'a> {
         local_y: u32,
         dst: &mut [Color],
     ) {
-        // Top-left rank & lap pill: e.g. "1ST L1/3"
+        // Rank & lap pill: e.g. "1 L1/3". Right-column viewports in 2×2 splitscreen (vp.x > 0)
+        // dock the pill top-right so the centered minimap never overlaps P4's HUD.
         let rank = self.ranks[usize::from(kart.slot())];
         let rank_color = match rank {
             1 => Color::rgb(255, 214, 48),
@@ -636,11 +754,25 @@ impl<'a> RaceScene<'a> {
             3 => Color::rgb(228, 136, 62),
             _ => Color::rgb(178, 146, 212),
         };
+        let pill_w = 48u32;
+        let pill_x = if vp.x > 0 {
+            vp.w.saturating_sub(pill_w + 4)
+        } else {
+            4
+        };
         if (4..14).contains(&local_y) {
-            draw_hud_pill_row(local_x0, local_y, 4, 4, 48, 10, dst);
-            draw_digit_row(local_x0, local_y, 7, 6, rank, rank_color, dst);
+            draw_hud_pill_row(local_x0, local_y, pill_x, 4, pill_w, 10, dst);
+            draw_digit_row(local_x0, local_y, pill_x + 3, 6, rank, rank_color, dst);
             // Tiny 'L' + lap number.
-            draw_lap_badge_row(local_x0, local_y, 20, 6, kart.lap(), TOTAL_LAPS, dst);
+            draw_lap_badge_row(
+                local_x0,
+                local_y,
+                pill_x + 16,
+                6,
+                kart.lap(),
+                TOTAL_LAPS,
+                dst,
+            );
         }
 
         // Center countdown traffic light bar (3 - 2 - 1 - GO!).
@@ -1992,5 +2124,159 @@ mod tests {
                 "forward-driving P2 must not see wrong-way marshal"
             );
         }
+    }
+
+    #[test]
+    fn shared_minimap_renders_in_1p_2p_and_4p_with_expected_placement() {
+        use crate::entity::ControllerKind;
+        use crate::track::TrackId;
+
+        let track = TrackMap::generate(TrackId::BadgerCircuit);
+        let hazards = [None; MAX_HAZARDS];
+        let cds = [0u16; MAX_ITEM_BOXES];
+
+        let r1 = TrackMinimap::for_human_count(1);
+        assert_eq!(
+            r1,
+            TrackMinimap {
+                x0: 270,
+                y0: 130,
+                size: 44
+            }
+        );
+        let r2 = TrackMinimap::for_human_count(2);
+        assert_eq!(
+            r2,
+            TrackMinimap {
+                x0: 270,
+                y0: 68,
+                size: 44
+            }
+        );
+        let r4 = TrackMinimap::for_human_count(4);
+        assert_eq!(
+            r4,
+            TrackMinimap {
+                x0: 142,
+                y0: 72,
+                size: 36
+            }
+        );
+
+        for (human_count, rect) in [(1u8, r1), (2u8, r2), (4u8, r4)] {
+            let karts = [
+                Kart::on_grid(0, ControllerKind::Gamepad(0), &track, 0),
+                Kart::on_grid(
+                    1,
+                    if human_count >= 2 {
+                        ControllerKind::Gamepad(1)
+                    } else {
+                        ControllerKind::Cpu
+                    },
+                    &track,
+                    0,
+                ),
+                Kart::on_grid(
+                    2,
+                    if human_count >= 3 {
+                        ControllerKind::Gamepad(2)
+                    } else {
+                        ControllerKind::Cpu
+                    },
+                    &track,
+                    0,
+                ),
+                Kart::on_grid(
+                    3,
+                    if human_count >= 4 {
+                        ControllerKind::Gamepad(3)
+                    } else {
+                        ControllerKind::Cpu
+                    },
+                    &track,
+                    0,
+                ),
+            ];
+            let scene = RaceScene::new(
+                &track,
+                &karts,
+                [1, 2, 3, 4],
+                &hazards,
+                &cds,
+                0,
+                0,
+                human_count,
+            );
+
+            let mut road_px = 0usize;
+            let mut outline_px = 0usize;
+            let mut p0_px = 0usize;
+            let p0_accent = racer_outfit(0).accent();
+            let mut row = [Color::rgb(0, 0, 0); SURFACE_WIDTH as usize];
+            for y in rect.y0..rect.y0 + rect.size {
+                scene.sample_row(0, y, &mut row);
+                for &c in &row[rect.x0 as usize..(rect.x0 + rect.size) as usize] {
+                    if c == TrackMinimap::ROAD_COLOR {
+                        road_px += 1;
+                    } else if c == TrackMinimap::OUTLINE_COLOR {
+                        outline_px += 1;
+                    } else if c == p0_accent {
+                        p0_px += 1;
+                    }
+                }
+            }
+            assert!(
+                road_px >= 100,
+                "{human_count}P minimap must render track silhouette road pixels (got {road_px})"
+            );
+            assert!(
+                outline_px >= 60,
+                "{human_count}P minimap must render dark track outline pixels (got {outline_px})"
+            );
+            assert!(
+                p0_px >= 5,
+                "{human_count}P minimap must render P1 marker (got {p0_px})"
+            );
+        }
+    }
+
+    #[test]
+    fn four_player_hud_pills_mirror_right_column_away_from_centered_minimap() {
+        use crate::entity::ControllerKind;
+        use crate::track::TrackId;
+
+        let track = TrackMap::generate(TrackId::BadgerCircuit);
+        let karts = [
+            Kart::on_grid(0, ControllerKind::Gamepad(0), &track, 0),
+            Kart::on_grid(1, ControllerKind::Gamepad(1), &track, 0),
+            Kart::on_grid(2, ControllerKind::Gamepad(2), &track, 0),
+            Kart::on_grid(3, ControllerKind::Gamepad(3), &track, 0),
+        ];
+        let hazards = [None; MAX_HAZARDS];
+        let cds = [0u16; MAX_ITEM_BOXES];
+        let scene = RaceScene::new(&track, &karts, [1, 2, 3, 4], &hazards, &cds, 0, 0, 4);
+
+        // P4 viewport starts at (161, 91), w=159. Its HUD pill (w=48) is mirrored to top-right:
+        // local_x = 159 - 52 = 107 -> global x = 268..316, rank digit at y = 97..102.
+        let p4_rank_color = Color::rgb(178, 146, 212);
+        let mut found_right = false;
+        let mut found_left = false;
+        let mut row = [Color::rgb(0, 0, 0); SURFACE_WIDTH as usize];
+        for y in 97..102u32 {
+            scene.sample_row(0, y, &mut row);
+            if row[268..316].contains(&p4_rank_color) {
+                found_right = true;
+            }
+            if row[165..213].contains(&p4_rank_color) {
+                found_left = true;
+            }
+        }
+        assert!(
+            found_right && !found_left,
+            "P4 rank/lap pill must dock to the top-right corner in 4P splitscreen"
+        );
+        // Meanwhile the centered minimap is at x = 142..178, completely separate from x = 268..316.
+        let r4 = TrackMinimap::for_human_count(4);
+        assert!(r4.x0 + r4.size < 268);
     }
 }

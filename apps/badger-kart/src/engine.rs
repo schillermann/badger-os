@@ -9,7 +9,7 @@ use badger_compositor::{
 
 use crate::ai::WaypointDriver;
 use crate::entity::{
-    ControllerKind, Hazard, HazardKind, ItemKind, Kart, KartInput, RaceClass, RacePace, CUP_POINTS,
+    ControllerKind, Hazard, ItemKind, Kart, KartInput, RaceClass, RacePace, CUP_POINTS,
     MAX_HAZARDS, MAX_PLAYERS,
 };
 use crate::math::LcgRng;
@@ -708,7 +708,7 @@ impl BadgerKartSession {
             let Some(mut h) = self.hazards[idx] else {
                 continue;
             };
-            if h.kind() == HazardKind::RedShell {
+            if h.is_homing() {
                 if let Some(target_idx) = self.nearest_rival_matching(
                     h.x_texel(),
                     h.y_texel(),
@@ -732,11 +732,11 @@ impl BadgerKartSession {
                             self.synth.play(KartSfx::Spinout);
                         }
                     }
-                    hit = true;
+                    h = h.flung_by(kart);
                     break;
                 }
             }
-            self.hazards[idx] = if hit { None } else { Some(h) };
+            self.hazards[idx] = Some(h);
         }
     }
 
@@ -1126,6 +1126,7 @@ impl ArcadeGame for BadgerKartSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::entity::HazardKind;
     use crate::math::POS_SHIFT;
 
     fn move_kart_to(kart: &mut Kart, target_x: i32, target_y: i32) {
@@ -1218,14 +1219,28 @@ mod tests {
             "starred kart must spin out rival on contact"
         );
 
-        // Starred kart must destroy a banana hazard without spinning out.
-        game.hazards[0] = Some(Hazard::dropped_banana(&game.karts[1]));
-        let hx = game.hazards[0].unwrap().x_texel();
-        let hy = game.hazards[0].unwrap().y_texel();
+        // Starred kart must fling away an armed banana hazard without spinning out.
+        let mut banana = Hazard::dropped_banana(&game.karts[1]);
+        while !banana.is_active() {
+            assert!(banana.advance(&game.track));
+        }
+        let hx = banana.x_texel();
+        let hy = banana.y_texel();
+        game.hazards[0] = Some(banana);
         move_kart_to(&mut game.karts[0], hx, hy);
         game.step_hazards();
-        assert!(game.hazards[0].is_none());
+        assert!(
+            game.hazards[0].is_some_and(|h| !h.is_active() && !h.blocks_road()),
+            "starred kart must knock active banana into harmless flung state"
+        );
         assert_eq!(game.karts[0].spin_ticks(), 0);
+        for _ in 0..20 {
+            game.step_hazards();
+        }
+        assert!(
+            game.hazards[0].is_none(),
+            "flung banana must despawn after its tumble animation"
+        );
     }
 
     #[test]
@@ -1275,7 +1290,10 @@ mod tests {
             game.karts[0].hop_z()
         );
 
-        let banana = Hazard::dropped_banana(&game.karts[1]);
+        let mut banana = Hazard::dropped_banana(&game.karts[1]);
+        while !banana.is_active() {
+            assert!(banana.advance(&game.track));
+        }
         move_kart_to(&mut game.karts[0], banana.x_texel(), banana.y_texel());
         assert!(
             !banana.hits(&game.karts[0]),
@@ -1328,12 +1346,67 @@ mod tests {
         );
         assert_eq!(game.karts[1].held_item(), ItemKind::None);
 
-        let banana = Hazard::dropped_banana(&game.karts[2]);
+        let mut banana = Hazard::dropped_banana(&game.karts[2]);
+        while !banana.is_active() {
+            assert!(banana.advance(&game.track));
+        }
         move_kart_to(&mut game.karts[0], banana.x_texel(), banana.y_texel());
         assert!(
             !banana.hits(&game.karts[0]),
             "ghost kart must phase through hazards"
         );
+    }
+
+    #[test]
+    fn banana_arms_after_drop_arc_uses_tight_hitbox_and_flings_visibly_on_hit() {
+        let mut game = BadgerKartSession::new();
+        game.start_racing_now();
+        let mut banana = Hazard::dropped_banana(&game.karts[1]);
+        assert!(!banana.is_active(), "newly dropped banana must arm first");
+        assert!(banana.z_lift() > 0, "dropping banana must arc downward");
+
+        // Same-tick protection: kart directly on top during drop-arc is not hit invisibly.
+        move_kart_to(&mut game.karts[0], banana.x_texel(), banana.y_texel());
+        game.hazards[0] = Some(banana);
+        game.step_hazards();
+        assert_eq!(
+            game.karts[0].spin_ticks(),
+            0,
+            "same-tick drop must not spin out a trailing kart before the banana renders"
+        );
+
+        // Advance until armed and grounded.
+        while !banana.is_active() {
+            assert!(banana.advance(&game.track));
+        }
+        assert_eq!(banana.z_lift(), 0);
+
+        // A kart 10 texels away (outside visual contact) must pass safely.
+        move_kart_to(&mut game.karts[0], banana.x_texel() + 10, banana.y_texel());
+        assert!(
+            !banana.hits(&game.karts[0]),
+            "banana must not hit karts passing 10 texels away"
+        );
+
+        // A kart within visual contact (<= 7 texels) slips and flings the peel visibly.
+        move_kart_to(&mut game.karts[0], banana.x_texel() + 6, banana.y_texel());
+        game.hazards[0] = Some(banana);
+        game.step_hazards();
+        assert!(
+            game.karts[0].spin_ticks() > 0,
+            "contacting an armed banana must spin out the kart"
+        );
+        let flung = game.hazards[0].expect("struck banana must remain visible while flung");
+        assert!(!flung.is_active() && !flung.blocks_road());
+        game.step_hazards();
+        assert!(
+            game.hazards[0].is_some_and(|h| h.z_lift() > 0),
+            "flung banana must pop upward so the player sees what caused the spinout"
+        );
+        for _ in 0..20 {
+            game.step_hazards();
+        }
+        assert!(game.hazards[0].is_none());
     }
 
     #[test]

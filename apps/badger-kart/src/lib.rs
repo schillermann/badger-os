@@ -4,7 +4,7 @@
 //! racer (**Badger Kart**) for Badger OS:
 //! - True 2D-to-3D Mode-7 perspective scanline floor renderer via
 //!   [`badger_compositor::MediaSurfaceSource::sample_row`] with parallax horizon, depth-sorted
-//!   billboard sprites, and live 1P minimap.
+//!   billboard sprites, and live shared 1P–4P minimap.
 //! - Automatic 1P fullscreen, 2P horizontal split, and 3–4P 2×2 splitscreen with up to 4 USB
 //!   controllers (`GamepadState`) and zero-heap waypoint CPU drivers.
 //! - SNES-style hop & drift with Mini-Turbo boost, 4 Grand Prix circuits (`Badger Circuit`,
@@ -190,9 +190,10 @@ mod tests {
                 top_row[10], floor_row[10],
                 "sky and Mode-7 floor must differ"
             );
-            // In 4-player splitscreen, the center vertical divider column must be drawn.
+            // In 4-player splitscreen, the center vertical divider column must be drawn
+            // (checked in the upper sky row above the centered 4P minimap).
             if mask == 0b1111 {
-                assert_eq!(floor_row[159], Color::rgb(18, 22, 36));
+                assert_eq!(top_row[159], Color::rgb(18, 22, 36));
             }
         }
     }

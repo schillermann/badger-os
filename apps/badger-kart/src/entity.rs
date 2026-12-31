@@ -190,10 +190,21 @@ pub enum HazardKind {
     RedShell,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HazardPhase {
+    /// Briefly airborne right after being dropped; visible on-screen, not yet armed.
+    Arming(u8),
+    /// Grounded or flying and actively able to hit karts.
+    Active,
+    /// Recently struck by a kart; harmlessly tumbles away so the player sees what hit them.
+    Flung(u8),
+}
+
 /// Live hazard entity on the 2D track (`Q8` world coordinates).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Hazard {
     kind: HazardKind,
+    phase: HazardPhase,
     x_q8: i32,
     y_q8: i32,
     vx_q8: i32,
@@ -205,8 +216,12 @@ pub struct Hazard {
 
 impl Hazard {
     const RED_SHELL_SPEED_Q8: i32 = 1_220;
+    const BANANA_ARM_TICKS: u8 = 5;
+    const FLUNG_TICKS: u8 = 14;
+    const BANANA_HIT_RADIUS_TEXELS: i32 = 7;
+    const SHELL_HIT_RADIUS_TEXELS: i32 = 8;
 
-    /// Drops a stationary banana behind `kart`.
+    /// Drops a stationary banana behind `kart` with a brief visible drop-arc before arming.
     #[must_use]
     pub const fn dropped_banana(kart: &Kart) -> Self {
         let ang = kart.angle_q8();
@@ -214,6 +229,7 @@ impl Hazard {
         let back_y = (sin_q10_fine(ang) * 16) >> (TRIG_SHIFT - POS_SHIFT);
         Self {
             kind: HazardKind::Banana,
+            phase: HazardPhase::Arming(Self::BANANA_ARM_TICKS),
             x_q8: kart.x_q8() - back_x,
             y_q8: kart.y_q8() - back_y,
             vx_q8: 0,
@@ -242,6 +258,7 @@ impl Hazard {
         let vy = (sin_q10_fine(ang) * speed_q8) >> TRIG_SHIFT;
         Self {
             kind,
+            phase: HazardPhase::Active,
             x_q8: kart.x_q8() + vx * 2,
             y_q8: kart.y_q8() + vy * 2,
             vx_q8: vx,
@@ -260,6 +277,37 @@ impl Hazard {
     #[must_use]
     pub const fn owner(&self) -> u8 {
         self.owner
+    }
+
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        matches!(self.phase, HazardPhase::Active)
+    }
+
+    /// Returns `true` when this hazard is an active homing projectile.
+    #[must_use]
+    pub const fn is_homing(&self) -> bool {
+        matches!(self.kind, HazardKind::RedShell) && matches!(self.phase, HazardPhase::Active)
+    }
+
+    /// Returns `true` when this hazard is a stationary road obstacle that karts should avoid.
+    #[must_use]
+    pub const fn blocks_road(&self) -> bool {
+        matches!(self.kind, HazardKind::Banana) && !matches!(self.phase, HazardPhase::Flung(_))
+    }
+
+    /// Visual altitude above the road surface for drop-arcs and post-impact tumble animations.
+    #[must_use]
+    pub const fn z_lift(&self) -> u8 {
+        match self.phase {
+            HazardPhase::Arming(rem) => rem.saturating_mul(2),
+            HazardPhase::Active => 0,
+            HazardPhase::Flung(rem) => {
+                let elapsed = Self::FLUNG_TICKS.saturating_sub(rem) as u16;
+                let left = rem as u16;
+                ((elapsed * left * 2) / 3) as u8
+            }
+        }
     }
 
     #[must_use]
@@ -291,14 +339,46 @@ impl Hazard {
         self.vy_q8 = (sin_q10(next_ang) * Self::RED_SHELL_SPEED_Q8) >> TRIG_SHIFT;
     }
 
+    /// Returns a harmless tumbling copy of this hazard after being struck by `kart`.
+    #[must_use]
+    pub const fn flung_by(self, kart: &Kart) -> Self {
+        let ang = kart.angle_q8();
+        let fwd_cos = cos_q10_fine(ang);
+        let fwd_sin = sin_q10_fine(ang);
+        let side: i32 = if (kart.slot() & 1) == 0 { 1 } else { -1 };
+        Self {
+            phase: HazardPhase::Flung(Self::FLUNG_TICKS),
+            vx_q8: ((fwd_cos * 260) + (-fwd_sin * 420 * side)) >> TRIG_SHIFT,
+            vy_q8: ((fwd_sin * 260) + (fwd_cos * 420 * side)) >> TRIG_SHIFT,
+            ..self
+        }
+    }
+
     /// Advances this hazard by one tick; returns `false` when expired.
     pub fn advance(&mut self, track: &TrackMap) -> bool {
+        if let HazardPhase::Flung(rem) = self.phase {
+            if rem <= 1 {
+                return false;
+            }
+            self.phase = HazardPhase::Flung(rem - 1);
+            self.x_q8 += self.vx_q8;
+            self.y_q8 += self.vy_q8;
+            return true;
+        }
         if self.ttl_ticks == 0 {
             return false;
         }
         self.ttl_ticks -= 1;
         if self.grace_ticks > 0 {
             self.grace_ticks -= 1;
+        }
+        if let HazardPhase::Arming(rem) = self.phase {
+            self.phase = if rem <= 1 {
+                HazardPhase::Active
+            } else {
+                HazardPhase::Arming(rem - 1)
+            };
+            return true;
         }
         match self.kind {
             HazardKind::Banana => {}
@@ -332,15 +412,22 @@ impl Hazard {
     /// Returns `true` when this hazard hits `kart`.
     #[must_use]
     pub fn hits(&self, kart: &Kart) -> bool {
+        if !self.is_active() {
+            return false;
+        }
         if kart.is_ghost() || kart.hop_z() >= SUPER_JUMP_CLEAR_Z {
             return false;
         }
         if self.grace_ticks > 0 && self.owner == kart.slot() {
             return false;
         }
+        let radius = match self.kind {
+            HazardKind::Banana => Self::BANANA_HIT_RADIUS_TEXELS,
+            HazardKind::BadgerShell | HazardKind::RedShell => Self::SHELL_HIT_RADIUS_TEXELS,
+        };
         let dx = kart.x_texel() - self.x_texel();
         let dy = kart.y_texel() - self.y_texel();
-        dx * dx + dy * dy <= 13 * 13
+        dx * dx + dy * dy <= radius * radius
     }
 }
 

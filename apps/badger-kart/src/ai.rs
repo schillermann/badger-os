@@ -1,8 +1,8 @@
 //! Zero-heap deterministic waypoint CPU driver object for Badger Kart.
 
 use crate::entity::{
-    Hazard, HazardKind, ItemKind, Kart, KartInput, RacePace, MAX_HAZARDS, MAX_PLAYERS,
-    SUPER_JUMP_CLEAR_Z, TOTAL_LAPS,
+    Hazard, ItemKind, Kart, KartInput, RacePace, MAX_HAZARDS, MAX_PLAYERS, SUPER_JUMP_CLEAR_Z,
+    TOTAL_LAPS,
 };
 use crate::math::{angle_diff_i8, atan2_u8, cos_q10, sin_q10, TRIG_SHIFT};
 use crate::track::{TrackMap, WAYPOINT_COUNT};
@@ -176,7 +176,7 @@ impl<'a> WaypointDriver<'a> {
             }
         }
         for hazard in self.hazards.iter().flatten() {
-            if hazard.kind() == HazardKind::Banana {
+            if hazard.blocks_road() {
                 check_blocker(hazard.x_texel(), hazard.y_texel(), 14);
             }
         }
