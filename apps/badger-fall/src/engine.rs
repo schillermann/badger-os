@@ -225,6 +225,10 @@ impl DasRepeater {
         self.dir = 0;
         self.accum_ms = 0;
         self.repeating = false;
+        self.clear_soft_drop();
+    }
+
+    fn clear_soft_drop(&mut self) {
         self.soft_drop_held = false;
         self.soft_drop_accum_ms = 0;
     }
@@ -475,6 +479,9 @@ impl BadgerFallSession {
 
                 if self.repeater.step_soft_drop(dt_ms) && self.soft_drop_once() {
                     changed = true;
+                    if self.phase != GamePhase::Playing {
+                        return true;
+                    }
                 }
 
                 if self.is_grounded() {
@@ -643,6 +650,7 @@ impl BadgerFallSession {
         self.active = ActivePiece::spawn(next);
         self.hold_used = false;
         self.timers.reset();
+        self.repeater.clear_soft_drop();
         if !self.playfield.fits(self.active) {
             self.trigger_game_over();
         }
@@ -692,12 +700,13 @@ impl BadgerFallSession {
             return self.toggle_pause();
         }
 
+        self.repeater.observe_dirs(pad);
+
         if self.phase != GamePhase::Playing {
             return false;
         }
 
         let mut changed = false;
-        self.repeater.observe_dirs(pad);
 
         if pad.left() && !prev.left() {
             changed |= self.move_horizontal(-1);

@@ -105,9 +105,7 @@ mod tests {
         assert_eq!(playfield.find_full_rows(), 0);
     }
 
-    #[test]
-    fn line_clear_via_gameplay_transitions_through_clearing_phase_and_updates_stats() {
-        let mut game = BadgerFallSession::with_seed(LanguageTag::EN, 7);
+    fn fill_row_around_landing(game: &mut BadgerFallSession) {
         let landing = game.playfield().landing_piece(game.active_piece());
         let mut bottom_row_cols = [false; WELL_COLS];
         let mut target_row = 0usize;
@@ -127,6 +125,12 @@ mod tests {
                 game.set_test_cell(c, target_row, Cell::Filled(PieceKind::Tee));
             }
         }
+    }
+
+    #[test]
+    fn line_clear_via_gameplay_transitions_through_clearing_phase_and_updates_stats() {
+        let mut game = BadgerFallSession::with_seed(LanguageTag::EN, 7);
+        fill_row_around_landing(&mut game);
 
         assert!(game.handle_input(AppInput::Char(' ')));
         assert!(
@@ -275,5 +279,43 @@ mod tests {
                 cell.row()
             );
         }
+    }
+
+    #[test]
+    fn soft_drop_does_not_stick_after_line_clear() {
+        let mut game = BadgerFallSession::with_seed(LanguageTag::EN, 7);
+        fill_row_around_landing(&mut game);
+
+        assert!(game.handle_input(AppInput::Gamepad(GamepadState::new(
+            0,
+            GamepadState::DIR_DOWN,
+            0
+        ))));
+        for _ in 0..80 {
+            let _ = game.step_tick();
+            if matches!(game.phase(), GamePhase::Clearing { .. }) {
+                break;
+            }
+        }
+        assert!(matches!(game.phase(), GamePhase::Clearing { .. }));
+
+        // Release D-pad during the Clearing flash phase, then finish the clear.
+        let _ = game.handle_input(AppInput::Gamepad(GamepadState::default()));
+        for _ in 0..10 {
+            let _ = game.step_tick();
+            if game.phase() == GamePhase::Playing {
+                break;
+            }
+        }
+        assert_eq!(game.phase(), GamePhase::Playing);
+        assert_eq!(game.level(), 1);
+
+        // Over 480 ms (< 760 ms level-1 gravity, >> 50 ms soft-drop interval),
+        // the next piece must remain at its spawn row.
+        let spawn_row = game.active_piece().row();
+        for _ in 0..16 {
+            let _ = game.step_tick();
+        }
+        assert_eq!(game.active_piece().row(), spawn_row);
     }
 }
