@@ -337,17 +337,22 @@ mod tests {
                 "[SELECT] MENU badge must be painted in the bottom banner at {width}x{height}"
             );
 
-            let mut saw_play_badge = false;
+            let mut saw_play_fill = false;
+            let mut saw_play_border = false;
             for y in hint_y..(hint_y + play_h) {
                 for x in play_x..(play_x + play_hint.badge_width()) {
-                    if fb.get_pixel(x, y) == ACCENT_BLUE_GLOW {
-                        saw_play_badge = true;
+                    let pixel = fb.get_pixel(x, y);
+                    if pixel == ACCENT_BLUE_SOFT {
+                        saw_play_fill = true;
+                    }
+                    if pixel == ACCENT_BLUE_GLOW {
+                        saw_play_border = true;
                     }
                 }
             }
             assert!(
-                saw_play_badge,
-                "[B3] PLAY badge must be painted in the bottom banner at {width}x{height}"
+                saw_play_fill && saw_play_border,
+                "[B3] PLAY badge must match the [SELECT] badge style in the bottom banner at {width}x{height}"
             );
         }
     }

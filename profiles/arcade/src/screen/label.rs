@@ -151,7 +151,7 @@ impl ButtonHint {
         Self::new(
             BTN_CONFIRM,
             "PLAY",
-            ACCENT_BLUE_GLOW,
+            ACCENT_BLUE_SOFT,
             ACCENT_BLUE_GLOW,
             scale,
         )
