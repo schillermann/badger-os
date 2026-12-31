@@ -54,28 +54,52 @@ impl HidAxisField {
     /// Evaluates the axis against a centered deadzone, returning `-1`, `0`, or `+1`.
     #[must_use]
     pub fn direction(self, report: &[u8]) -> i8 {
-        self.deflection(report).0.signum() as i8
+        self.deflection(report).sign()
     }
 
-    /// Evaluates signed deflection from center `(delta, span)` when outside the deadzone,
-    /// or `(0, span)` when centered/unreadable.
-    fn deflection(self, report: &[u8]) -> (i32, i32) {
+    fn deflection(self, report: &[u8]) -> AxisDeflection {
         let Some(val) = read_bits_le(report, self.bit_offset, self.bit_size, self.logical_min < 0)
         else {
-            return (0, 1);
+            return AxisDeflection::ZERO;
         };
         let span = self.logical_max.saturating_sub(self.logical_min);
         if span < 4 {
-            return (0, 1);
+            return AxisDeflection::ZERO;
         }
         let center = self.logical_min.saturating_add(span / 2);
         let deadzone = (span / 8).max(1);
         let delta = val.saturating_sub(center);
         if delta < -deadzone || delta > deadzone {
-            (delta, span)
+            AxisDeflection::new(delta, span)
         } else {
-            (0, span)
+            AxisDeflection::ZERO
         }
+    }
+}
+
+/// Immutable signed analog deflection beyond the deadzone, normalized by logical `span`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AxisDeflection {
+    delta: i32,
+    span: i32,
+}
+
+impl AxisDeflection {
+    const ZERO: Self = Self { delta: 0, span: 1 };
+
+    const fn new(delta: i32, span: i32) -> Self {
+        Self { delta, span }
+    }
+
+    const fn sign(self) -> i8 {
+        self.delta.signum() as i8
+    }
+
+    /// Returns `true` when `other` exceeds `2x` this axis's normalized deflection (axial gate).
+    fn is_dominated_by(self, other: Self) -> bool {
+        let self_mag = i64::from(self.delta.unsigned_abs()) * i64::from(other.span);
+        let other_mag = i64::from(other.delta.unsigned_abs()) * i64::from(self.span);
+        other_mag > self_mag.saturating_mul(2)
     }
 }
 
@@ -89,30 +113,27 @@ struct GamepadAxes {
 
 impl GamepadAxes {
     fn directions(self, report: &[u8]) -> u8 {
-        let (hx, h_span) = self.x.map_or((0, 1), |ax| ax.deflection(report));
-        let (vy, v_span) = self.y.map_or((0, 1), |ay| ay.deflection(report));
-
-        // Axial gate: suppress slight accidental perpendicular thumb drift on analog sticks
-        // when one axis is strongly dominant (> 2x deflection), while preserving true diagonals.
-        let h_mag = i64::from(hx.unsigned_abs()) * i64::from(v_span);
-        let v_mag = i64::from(vy.unsigned_abs()) * i64::from(h_span);
-        let allow_h = hx != 0 && (vy == 0 || v_mag <= h_mag.saturating_mul(2));
-        let allow_v = vy != 0 && (hx == 0 || h_mag <= v_mag.saturating_mul(2));
+        let horiz = self
+            .x
+            .map_or(AxisDeflection::ZERO, |ax| ax.deflection(report));
+        let vert = self
+            .y
+            .map_or(AxisDeflection::ZERO, |ay| ay.deflection(report));
 
         let mut dirs = 0u8;
-        if allow_h {
-            if hx < 0 {
-                dirs |= DIR_LEFT;
-            } else {
-                dirs |= DIR_RIGHT;
-            }
+        if !horiz.is_dominated_by(vert) {
+            dirs |= match horiz.sign() {
+                -1 => DIR_LEFT,
+                1 => DIR_RIGHT,
+                _ => 0,
+            };
         }
-        if allow_v {
-            if vy < 0 {
-                dirs |= DIR_UP;
-            } else {
-                dirs |= DIR_DOWN;
-            }
+        if !vert.is_dominated_by(horiz) {
+            dirs |= match vert.sign() {
+                -1 => DIR_UP,
+                1 => DIR_DOWN,
+                _ => 0,
+            };
         }
         dirs
     }

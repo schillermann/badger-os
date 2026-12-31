@@ -353,41 +353,7 @@ impl InputDeck {
             (Some(v), None) => Some(v),
             (None, Some(h)) => Some(h),
             (Some(v), Some(h)) => {
-                let v_open = player.is_ahead_open(v, &is_blocked);
-                let h_open = player.is_ahead_open(h, &is_blocked);
-                match (v_open, h_open) {
-                    (true, false) => Some(v),
-                    (false, true) => Some(h),
-                    (true, true) => match self.pad_preferred_dir[idx] {
-                        Some(pref) if pref == v || pref == h => Some(pref),
-                        _ => Some(h),
-                    },
-                    (false, false) => {
-                        let v_slide = player.corner_slide_sign(v, &is_blocked);
-                        let h_slide = player.corner_slide_sign(h, &is_blocked);
-                        let h_dx = i32::from(h.delta().0);
-                        let v_dy = i32::from(v.delta().1);
-                        let v_with_h = v_slide == h_dx;
-                        let h_with_v = h_slide == v_dy;
-                        match (v_with_h, h_with_v) {
-                            (true, false) => Some(v),
-                            (false, true) => Some(h),
-                            _ => {
-                                let v_opposes_h = v_slide == -h_dx;
-                                let h_opposes_v = h_slide == -v_dy;
-                                match (v_opposes_h, h_opposes_v) {
-                                    (false, true) => Some(v),
-                                    (true, false) => Some(h),
-                                    (true, true) => None,
-                                    (false, false) => match self.pad_preferred_dir[idx] {
-                                        Some(pref) if pref == v || pref == h => Some(pref),
-                                        _ => Some(h),
-                                    },
-                                }
-                            }
-                        }
-                    }
-                }
+                player.resolve_diagonal(v, h, self.pad_preferred_dir[idx], is_blocked)
             }
         }
     }

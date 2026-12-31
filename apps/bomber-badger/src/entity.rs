@@ -277,9 +277,52 @@ impl Player {
         }
     }
 
-    /// Returns `true` when the adjacent tile in `dir` is immediately walkable (not blocked by a
-    /// wall, pillar, soft block, or solid bomb).
-    pub fn is_ahead_open<F>(&self, dir: Direction, is_blocked: F) -> bool
+    /// Resolves a simultaneous `(vert, horiz)` diagonal input into one cardinal direction:
+    /// prefers an immediately open axis, never picks a corner-slide that pushes backwards
+    /// against the other held axis, and uses `preferred` to break ties.
+    pub fn resolve_diagonal<F>(
+        &self,
+        vert: Direction,
+        horiz: Direction,
+        preferred: Option<Direction>,
+        is_blocked: F,
+    ) -> Option<Direction>
+    where
+        F: Fn(GridPos) -> bool,
+    {
+        let fallback = match preferred {
+            Some(p) if p == vert || p == horiz => p,
+            _ => horiz,
+        };
+        let v_open = self.is_ahead_open(vert, &is_blocked);
+        let h_open = self.is_ahead_open(horiz, &is_blocked);
+        if v_open != h_open {
+            return Some(if v_open { vert } else { horiz });
+        }
+        if v_open {
+            return Some(fallback);
+        }
+
+        let v_slide = self.corner_slide_sign(vert, &is_blocked);
+        let h_slide = self.corner_slide_sign(horiz, &is_blocked);
+        let h_dx = i32::from(horiz.delta().0);
+        let v_dy = i32::from(vert.delta().1);
+
+        let v_forward = v_slide == h_dx;
+        let h_forward = h_slide == v_dy;
+        if v_forward != h_forward {
+            return Some(if v_forward { vert } else { horiz });
+        }
+
+        match (v_slide == -h_dx, h_slide == -v_dy) {
+            (false, true) => Some(vert),
+            (true, false) => Some(horiz),
+            (true, true) => None,
+            (false, false) => Some(fallback),
+        }
+    }
+
+    fn is_ahead_open<F>(&self, dir: Direction, is_blocked: &F) -> bool
     where
         F: Fn(GridPos) -> bool,
     {
@@ -287,18 +330,6 @@ impl Player {
             .tile()
             .step(dir)
             .is_some_and(|next| !is_blocked(next))
-    }
-
-    /// Returns `true` when moving in `dir` can make forward progress OR corner-slide around a
-    /// pillar into an open adjacent lane (used to resolve diagonal D-Pad/stick holds cleanly).
-    pub fn can_progress_in<F>(&self, dir: Direction, is_blocked: F) -> bool
-    where
-        F: Fn(GridPos) -> bool,
-    {
-        if self.is_ahead_open(dir, &is_blocked) {
-            return true;
-        }
-        self.corner_slide_sign(dir, &is_blocked) != 0
     }
 
     /// Moves the player along `dir` with SNES-style automatic corner-sliding around hard pillars.
@@ -360,7 +391,7 @@ impl Player {
 
     /// Returns `-1` or `+1` along the perpendicular axis when corner-sliding around a blocked tile
     /// into an open adjacent lane, or `0` if centered or no adjacent lane is open.
-    pub(crate) fn corner_slide_sign<F>(&self, dir: Direction, is_blocked: &F) -> i32
+    fn corner_slide_sign<F>(&self, dir: Direction, is_blocked: &F) -> i32
     where
         F: Fn(GridPos) -> bool,
     {
