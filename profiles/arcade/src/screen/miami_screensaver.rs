@@ -741,6 +741,8 @@ impl<'a, 'b, F: Framebuffer> MiamiRenderer<'a, 'b, F> {
             Color::rgb(0x7E, 0x5C, 0x86),
         );
 
+        self.draw_headlight_beam();
+
         let dash_period = 28i32;
         let dash_offset = ((self.frame * 6) % (dash_period as u32)) as i32;
         let mut lx = -dash_offset;
@@ -749,18 +751,58 @@ impl<'a, 'b, F: Framebuffer> MiamiRenderer<'a, 'b, F> {
                 .rect(lx, 151, 14, 2, Color::rgb(0xFA, 0xC8, 0x46));
             lx += dash_period;
         }
+    }
 
-        for row in 0..8i32 {
-            self.canvas.rect(
-                180 + row * 4,
-                148 + row,
-                (58 - row * 4).max(8),
-                1,
-                Color::rgb(0x4A, 0x3C, 0x48),
-            );
+    fn draw_headlight_beam(&mut self) {
+        let bounce = if ((self.frame / 4) % 4) == 1 { -1 } else { 0 };
+        let origin_x = 180i32;
+        let lens_glow = Color::rgb(0xC8, 0xBE, 0x90);
+        let inner_beam = Color::rgb(0x88, 0x80, 0x70);
+        let mid_beam = Color::rgb(0x5E, 0x56, 0x5C);
+        let outer_beam = Color::rgb(0x46, 0x3E, 0x50);
+
+        for dx in 0..64i32 {
+            let x = origin_x + dx;
+            let top_y = 148 + bounce - dx / 24;
+            let bot_y = 150 + bounce + (dx * 13) / 64;
+            let margin = (bot_y - top_y) / 4;
+            let core_top = top_y + margin;
+            let core_bot = bot_y - margin;
+
+            for y in top_y..=bot_y {
+                let on_edge = y == top_y || y == bot_y;
+                if dx >= 12 && on_edge && ((x + y) & 1) != 0 {
+                    continue;
+                }
+                let in_core = y >= core_top && y <= core_bot;
+                let color = if dx < 6 {
+                    if in_core {
+                        lens_glow
+                    } else {
+                        inner_beam
+                    }
+                } else if dx < 24 {
+                    if in_core {
+                        inner_beam
+                    } else {
+                        mid_beam
+                    }
+                } else if dx < 44 {
+                    if in_core {
+                        mid_beam
+                    } else if ((x + y) & 1) == 0 {
+                        outer_beam
+                    } else {
+                        continue;
+                    }
+                } else if (in_core && ((x + y) & 1) == 0) || (!in_core && ((x + y) & 3) == 0) {
+                    outer_beam
+                } else {
+                    continue;
+                };
+                self.canvas.px(x, y, color);
+            }
         }
-        self.canvas
-            .rect(182, 150, 34, 4, Color::rgb(0x64, 0x52, 0x50));
     }
 
     fn draw_convertible_and_driver(&mut self) {
