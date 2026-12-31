@@ -41,7 +41,10 @@ pub use session::{
     GAME_MENU_ACTIONS, LAUNCHER_MENU_ACTIONS, MENU_GAMEPAD_BUTTON, SLIDESHOW_FRAME_COUNT,
     SLIDESHOW_INTERVAL_MS, START_GAMEPAD_BUTTON,
 };
-pub use storage::{ConsoleGameStore, BADGER_MAZE_DATA_ROOT, BOMBER_BADGER_DATA_ROOT};
+pub use storage::{
+    ConsoleGameStore, ConsoleSettings, BADGER_MAZE_DATA_ROOT, BOMBER_BADGER_DATA_ROOT,
+    CONSOLE_SETTINGS_ROOT,
+};
 
 #[cfg(test)]
 mod tests {
@@ -723,6 +726,123 @@ mod tests {
         assert_eq!(session.modal(), ConsoleModal::None);
         session.mix_stereo_i16(&mut buf);
         assert!(buf.iter().any(|f| f[0] != 0 || f[1] != 0));
+    }
+
+    #[test]
+    fn console_settings_volume_persists_across_remount_and_flags_dirty_only_on_user_change() {
+        use badger_abi::AudioVolume;
+        use badger_store::{FakeRamDisk, LogStore};
+
+        // 1. Wire format round-trip and validation.
+        let encoded = ConsoleSettings::new(AudioVolume::clamped(35)).encode();
+        assert_eq!(
+            ConsoleSettings::decode(&encoded),
+            Some(ConsoleSettings::new(AudioVolume::clamped(35)))
+        );
+        let mut corrupt = encoded;
+        corrupt[0] = b'X';
+        assert_eq!(ConsoleSettings::decode(&corrupt), None);
+        let mut out_of_range = encoded;
+        out_of_range[10] = 101;
+        assert_eq!(ConsoleSettings::decode(&out_of_range), None);
+
+        // 2. Loading persisted volume into ConsoleSession must not flag dirty. Adjusting volume
+        //    with D-Pad previews live audio but does NOT flag SD persistence until Button 3
+        //    (`CONFIRM_GAMEPAD_BUTTON`) is pressed on SOUND.
+        let mut session = ConsoleSession::new();
+        assert_eq!(session.take_dirty_audio_volume(), None);
+        session.restore_audio_volume(AudioVolume::clamped(40));
+        assert_eq!(session.audio_volume().percent(), 40);
+        assert_eq!(session.take_dirty_audio_volume(), None);
+
+        let select = GamepadState::new(0, 0, 1 << (MENU_GAMEPAD_BUTTON - 1));
+        let down = GamepadState::new(0, GamepadState::DIR_DOWN, 0);
+        let right = GamepadState::new(0, GamepadState::DIR_RIGHT, 0);
+        let button3 = GamepadState::new(0, 0, 1 << (CONFIRM_GAMEPAD_BUTTON - 1));
+        let idle = GamepadState::new(0, 0, 0);
+
+        // Open menu, focus SOUND, raise 40 -> 50 -> 60 without confirming: not dirty yet.
+        assert!(session.handle_input(ConsoleInput::Gamepad(select)));
+        let _ = session.handle_input(ConsoleInput::Gamepad(idle));
+        assert!(session.handle_input(ConsoleInput::Gamepad(down)));
+        let _ = session.handle_input(ConsoleInput::Gamepad(idle));
+        assert!(session.handle_input(ConsoleInput::Gamepad(right)));
+        let _ = session.handle_input(ConsoleInput::Gamepad(idle));
+        assert!(session.handle_input(ConsoleInput::Gamepad(right)));
+        assert_eq!(session.audio_volume().percent(), 60);
+        assert_eq!(session.take_dirty_audio_volume(), None);
+
+        // Closing via MenuBack without pressing Button 3 does not trigger SD save.
+        assert!(session.handle_input(ConsoleInput::MenuBack));
+        assert_eq!(session.modal(), ConsoleModal::None);
+        assert_eq!(session.take_dirty_audio_volume(), None);
+
+        // Re-open menu, focus SOUND, and confirm with Button 3 -> flags SD save once.
+        let _ = session.handle_input(ConsoleInput::Gamepad(idle));
+        assert!(session.handle_input(ConsoleInput::Gamepad(select)));
+        let _ = session.handle_input(ConsoleInput::Gamepad(idle));
+        assert!(session.handle_input(ConsoleInput::Gamepad(down)));
+        let _ = session.handle_input(ConsoleInput::Gamepad(idle));
+        assert!(session.handle_input(ConsoleInput::Gamepad(button3)));
+        assert_eq!(session.modal(), ConsoleModal::None);
+        assert_eq!(
+            session.take_dirty_audio_volume(),
+            Some(AudioVolume::clamped(60))
+        );
+        assert_eq!(session.take_dirty_audio_volume(), None);
+
+        // Pressing Button 3 on SOUND again without changing volume must not re-save.
+        let _ = session.handle_input(ConsoleInput::Gamepad(idle));
+        assert!(session.handle_input(ConsoleInput::Gamepad(select)));
+        let _ = session.handle_input(ConsoleInput::Gamepad(idle));
+        assert!(session.handle_input(ConsoleInput::Gamepad(down)));
+        let _ = session.handle_input(ConsoleInput::Gamepad(idle));
+        assert!(session.handle_input(ConsoleInput::Gamepad(button3)));
+        assert_eq!(session.take_dirty_audio_volume(), None);
+
+        // 3. Persist alongside per-game data, survive GC + remount, and verify isolation.
+        let disk = FakeRamDisk::<64>::new();
+        let mut store = LogStore::<_, 64, 8, 8, 4>::format(disk, 8).expect("format badger-store");
+
+        assert_eq!(
+            ConsoleGameStore::new(&mut store)
+                .load_console_settings()
+                .expect("load default settings"),
+            ConsoleSettings::default()
+        );
+
+        let mut scores = HighScoreTable::empty();
+        scores.insert(HighScoreEntry::new(
+            PlayerName::from_str_lossy("VOL"),
+            1234,
+            1,
+        ));
+        {
+            let mut game_store = ConsoleGameStore::new(&mut store);
+            game_store
+                .save_badger_maze_scores(scores)
+                .expect("save badger maze");
+            for step in (0..=100).step_by(10) {
+                game_store
+                    .save_console_settings(ConsoleSettings::new(AudioVolume::clamped(step)))
+                    .expect("save console settings with auto-gc");
+            }
+            game_store
+                .save_console_settings(ConsoleSettings::new(AudioVolume::clamped(30)))
+                .expect("save final volume");
+        }
+
+        let raw_disk = store.into_device();
+        let mut remounted = LogStore::<_, 64, 8, 8, 4>::mount(raw_disk).expect("remount");
+        let mut game_store = ConsoleGameStore::new(&mut remounted);
+        let loaded_settings = game_store
+            .load_console_settings()
+            .expect("load console settings");
+        assert_eq!(loaded_settings.audio_volume().percent(), 30);
+        let loaded_scores = game_store
+            .load_badger_maze_scores()
+            .expect("load badger maze scores");
+        assert_eq!(loaded_scores, scores);
     }
 
     #[test]

@@ -5,15 +5,75 @@
 //! arbitrary save data (high scores, settings, progress) atomically with A/B superblock commits,
 //! SHA-256 integrity verification, and automatic copy-forward garbage collection.
 
+use badger_abi::AudioVolume;
 use badger_maze::{HighScoreTable, HIGH_SCORE_WIRE_BYTES};
 use badger_store::{CommitReceipt, ObjectStore, RootId, StoreFault};
 
 use crate::catalog::GameId;
 
+/// Reserved `badger-store` [`RootId`] for console-wide Badger Arcade settings (e.g. HDMI master
+/// audio volume).
+pub const CONSOLE_SETTINGS_ROOT: RootId = RootId::new(0x0003_0000);
 /// Reserved `badger-store` [`RootId`] for Badger Maze persistent save data (Hall of Fame).
 pub const BADGER_MAZE_DATA_ROOT: RootId = RootId::new(0x0003_0001);
 /// Reserved `badger-store` [`RootId`] for Bomber Badger persistent save data.
 pub const BOMBER_BADGER_DATA_ROOT: RootId = RootId::new(0x0003_0002);
+
+/// 8-byte wire magic identifying a serialized [`ConsoleSettings`] record (`v1`).
+const SETTINGS_MAGIC: [u8; 8] = *b"BDGRCS01";
+/// Supported binary wire format version for persisted [`ConsoleSettings`].
+const SETTINGS_VERSION: u16 = 1;
+/// Exact encoded byte length of one [`ConsoleSettings`] record (`8 + 2 + 1 + 1 = 12` bytes).
+const SETTINGS_WIRE_BYTES: usize = 12;
+
+/// Immutable console-wide Badger Arcade settings persisted under [`CONSOLE_SETTINGS_ROOT`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConsoleSettings {
+    audio_volume: AudioVolume,
+}
+
+impl ConsoleSettings {
+    /// Code-free primary constructor binding `audio_volume`.
+    #[must_use]
+    pub const fn new(audio_volume: AudioVolume) -> Self {
+        Self { audio_volume }
+    }
+
+    /// Persisted master console [`AudioVolume`] (`0%..=100%`).
+    #[must_use]
+    pub const fn audio_volume(self) -> AudioVolume {
+        self.audio_volume
+    }
+
+    /// Serializes these settings into the versioned `12`-byte wire format.
+    #[must_use]
+    pub fn encode(self) -> [u8; SETTINGS_WIRE_BYTES] {
+        let mut buf = [0u8; SETTINGS_WIRE_BYTES];
+        buf[..8].copy_from_slice(&SETTINGS_MAGIC);
+        buf[8..10].copy_from_slice(&SETTINGS_VERSION.to_le_bytes());
+        buf[10] = self.audio_volume.percent();
+        buf
+    }
+
+    /// Decodes a persisted [`ConsoleSettings`] record, returning `None` on magic, version, or
+    /// range mismatch.
+    #[must_use]
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != SETTINGS_WIRE_BYTES || bytes[..8] != SETTINGS_MAGIC {
+            return None;
+        }
+        if u16::from_le_bytes([bytes[8], bytes[9]]) != SETTINGS_VERSION || bytes[10] > 100 {
+            return None;
+        }
+        Some(Self::new(AudioVolume::clamped(bytes[10])))
+    }
+}
+
+impl Default for ConsoleSettings {
+    fn default() -> Self {
+        Self::new(AudioVolume::DEFAULT)
+    }
+}
 
 impl GameId {
     /// Stable, per-game [`RootId`] inside `badger-store` isolating each game's persistent data.
@@ -45,11 +105,7 @@ impl<'a> ConsoleGameStore<'a> {
         game: GameId,
         out: &mut [u8],
     ) -> Result<Option<usize>, StoreFault> {
-        let Some(root) = self.store.resolve_root(game.data_root_id()) else {
-            return Ok(None);
-        };
-        let len = self.store.read_object(root, out)?;
-        Ok(Some(len))
+        self.load_root_data(game.data_root_id(), out)
     }
 
     /// Atomically persists `game`'s save blob under its dedicated [`RootId`], running crash-safe
@@ -59,7 +115,26 @@ impl<'a> ConsoleGameStore<'a> {
         game: GameId,
         data: &[u8],
     ) -> Result<CommitReceipt, StoreFault> {
-        let root_id = game.data_root_id();
+        self.save_root_data(game.data_root_id(), data)
+    }
+
+    fn load_root_data(
+        &mut self,
+        root_id: RootId,
+        out: &mut [u8],
+    ) -> Result<Option<usize>, StoreFault> {
+        let Some(root) = self.store.resolve_root(root_id) else {
+            return Ok(None);
+        };
+        let len = self.store.read_object(root, out)?;
+        Ok(Some(len))
+    }
+
+    fn save_root_data(
+        &mut self,
+        root_id: RootId,
+        data: &[u8],
+    ) -> Result<CommitReceipt, StoreFault> {
         match self.stage_and_commit(root_id, data) {
             Err(StoreFault::ReserveExhausted) => {
                 self.store.discard_batch();
@@ -78,6 +153,25 @@ impl<'a> ConsoleGameStore<'a> {
         let hash = self.store.put_object(data)?;
         self.store.set_root(root_id, hash)?;
         self.store.commit()
+    }
+
+    /// Loads console-wide [`ConsoleSettings`] from `badger-store` (returns defaults if absent or
+    /// unrecognized).
+    pub fn load_console_settings(&mut self) -> Result<ConsoleSettings, StoreFault> {
+        let mut buf = [0u8; SETTINGS_WIRE_BYTES];
+        match self.load_root_data(CONSOLE_SETTINGS_ROOT, &mut buf)? {
+            Some(len) => Ok(ConsoleSettings::decode(&buf[..len]).unwrap_or_default()),
+            None => Ok(ConsoleSettings::default()),
+        }
+    }
+
+    /// Atomically commits console-wide [`ConsoleSettings`] into `badger-store`.
+    pub fn save_console_settings(
+        &mut self,
+        settings: ConsoleSettings,
+    ) -> Result<CommitReceipt, StoreFault> {
+        let wire = settings.encode();
+        self.save_root_data(CONSOLE_SETTINGS_ROOT, &wire)
     }
 
     /// Loads Badger Maze's Top-5 Hall of Fame from `badger-store` (returns empty table if absent).

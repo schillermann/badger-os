@@ -413,6 +413,62 @@ impl Default for ConsoleStatusBar {
     }
 }
 
+/// Cohesive master volume state separating live audio preview from SD-persisted confirmation.
+#[derive(Clone, Copy, Debug)]
+struct ConsoleVolume {
+    current: AudioVolume,
+    saved: AudioVolume,
+    pending_save: bool,
+}
+
+impl ConsoleVolume {
+    const fn new(initial: AudioVolume) -> Self {
+        Self {
+            current: initial,
+            saved: initial,
+            pending_save: false,
+        }
+    }
+
+    const fn current(self) -> AudioVolume {
+        self.current
+    }
+
+    fn restore(&mut self, volume: AudioVolume) -> bool {
+        self.saved = volume;
+        self.pending_save = false;
+        let changed = self.current != volume;
+        self.current = volume;
+        changed
+    }
+
+    fn adjust(&mut self, delta: i16) -> bool {
+        let next =
+            AudioVolume::clamped((i16::from(self.current.percent()) + delta).clamp(0, 100) as u8);
+        if self.current == next {
+            return false;
+        }
+        self.current = next;
+        true
+    }
+
+    fn confirm(&mut self) {
+        if self.current != self.saved {
+            self.saved = self.current;
+            self.pending_save = true;
+        }
+    }
+
+    fn take_pending_save(&mut self) -> Option<AudioVolume> {
+        if self.pending_save {
+            self.pending_save = false;
+            Some(self.saved)
+        } else {
+            None
+        }
+    }
+}
+
 /// Hardware-blind Badger Arcade TV desktop controller (`#![no_std]`, zero-heap).
 pub struct ConsoleSession {
     mode: ConsoleMode,
@@ -427,7 +483,7 @@ pub struct ConsoleSession {
     exit_hold: ExitHoldTimer,
     status_bar: ConsoleStatusBar,
     modal: ConsoleModal,
-    audio_volume: AudioVolume,
+    audio_volume: ConsoleVolume,
     power_off_requested: bool,
     badger_maze_scores: HighScoreTable,
     badger_maze_scores_dirty: bool,
@@ -453,7 +509,7 @@ impl ConsoleSession {
             exit_hold: ExitHoldTimer::new(),
             status_bar: ConsoleStatusBar::default(),
             modal: ConsoleModal::None,
-            audio_volume: AudioVolume::DEFAULT,
+            audio_volume: ConsoleVolume::new(AudioVolume::DEFAULT),
             power_off_requested: false,
             badger_maze_scores: HighScoreTable::empty(),
             badger_maze_scores_dirty: false,
@@ -625,18 +681,21 @@ impl ConsoleSession {
     /// Current master console [`AudioVolume`] (`0%..=100%`, default `75%`).
     #[must_use]
     pub const fn audio_volume(&self) -> AudioVolume {
-        self.audio_volume
+        self.audio_volume.current()
     }
 
-    fn apply_audio_volume(&mut self, volume: AudioVolume) -> bool {
-        if self.audio_volume == volume {
-            return false;
-        }
-        self.audio_volume = volume;
-        if self.is_menu_open() {
+    /// Restores a persisted master console [`AudioVolume`] (e.g. from the Raspberry Pi SD card)
+    /// without marking it pending for re-save.
+    pub fn restore_audio_volume(&mut self, volume: AudioVolume) {
+        if self.audio_volume.restore(volume) && self.is_menu_open() {
             self.dirty = self.dirty.merge(RenderDirty::Modal);
         }
-        true
+    }
+
+    /// Consumes a pending master console [`AudioVolume`] confirmed via Button 3 (`Confirm`) on
+    /// [`MenuAction::Sound`] so the host adapter can persist it to SD storage.
+    pub fn take_dirty_audio_volume(&mut self) -> Option<AudioVolume> {
+        self.audio_volume.take_pending_save()
     }
 
     /// Returns `true` when any centered modal overlay is open.
@@ -865,15 +924,26 @@ impl ConsoleSession {
     }
 
     fn adjust_audio_volume(&mut self, delta: i16) -> bool {
-        let next = (i16::from(self.audio_volume.percent()) + delta).clamp(0, 100) as u8;
-        self.apply_audio_volume(AudioVolume::clamped(next))
+        if !self.audio_volume.adjust(delta) {
+            return false;
+        }
+        if self.is_menu_open() {
+            self.dirty = self.dirty.merge(RenderDirty::Modal);
+        }
+        true
     }
 
     fn activate_menu_action(&mut self, selected: usize) -> bool {
         let actions = self.menu_actions();
         let action = actions[selected.min(actions.len().saturating_sub(1))];
         match action {
-            MenuAction::Cancel | MenuAction::Sound => {
+            MenuAction::Cancel => {
+                self.modal = ConsoleModal::None;
+                self.dirty = RenderDirty::Full;
+                true
+            }
+            MenuAction::Sound => {
+                self.audio_volume.confirm();
                 self.modal = ConsoleModal::None;
                 self.dirty = RenderDirty::Full;
                 true
@@ -1214,13 +1284,13 @@ impl Default for ConsoleSession {
 
 impl AudioSource for ConsoleSession {
     fn mix_stereo_i16(&mut self, out: &mut [[i16; 2]]) {
-        if !self.audio_volume.is_silent()
+        let vol = self.audio_volume.current();
+        if !vol.is_silent()
             && matches!(self.mode, ConsoleMode::Playing(_))
             && self.modal == ConsoleModal::None
         {
             if let Some(game) = self.active_game.as_game_mut() {
                 game.mix_stereo_i16(out);
-                let vol = self.audio_volume;
                 if vol != AudioVolume::FULL {
                     for frame in out.iter_mut() {
                         *frame = vol.scale_frame(*frame);

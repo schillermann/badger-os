@@ -15,7 +15,7 @@ use core::ptr::{read_volatile, write_volatile};
 use badger_compositor::{Color, Font, Framebuffer, Rect, SystemFont};
 use badger_console::{
     ConsoleCompositor, ConsoleGameStore, ConsoleInput, ConsoleMode, ConsoleSession,
-    ConsoleStatusBar, RenderDirty, UsbLinkSpeed, UsbPollDiag,
+    ConsoleSettings, ConsoleStatusBar, RenderDirty, UsbLinkSpeed, UsbPollDiag,
 };
 use badger_rpi::{
     find_mbr_partition, hdmi_audio, BcmEmmc, BcmHdmiAudio, BoardProfile, BoundedSd, ClockId,
@@ -1279,9 +1279,22 @@ pub extern "C" fn kmain() -> ! {
     let mut session = ConsoleSession::new();
     session.set_build_version(BUILD_VERSION);
 
-    // Mount dedicated MBR type-0xBA `badger-store` partition for per-game crash-safe save data.
+    // Mount dedicated MBR type-0xBA `badger-store` partition for console settings & per-game save data.
     let mut game_store = open_or_format_sd_store(&profile, &mut uart);
     if let Some(ref mut store) = game_store {
+        match ConsoleGameStore::new(store).load_console_settings() {
+            Ok(settings) => {
+                session.restore_audio_volume(settings.audio_volume());
+                let _ = writeln!(
+                    uart,
+                    "[badger-rpi-zero] console settings loaded (volume {}%)",
+                    settings.audio_volume().percent()
+                );
+            }
+            Err(err) => {
+                let _ = writeln!(uart, "[badger-rpi-zero] console settings load note: {err}");
+            }
+        }
         match ConsoleGameStore::new(store).load_badger_maze_scores() {
             Ok(table) => {
                 if table.count() > 0 {
@@ -1457,6 +1470,29 @@ pub extern "C" fn kmain() -> ! {
             let _ = audio.pump(&mut session);
         }
         arm_clock.apply_logged(session.mode(), &mut uart);
+
+        if let Some(volume) = session.take_dirty_audio_volume() {
+            if let Some(ref mut store) = game_store {
+                match ConsoleGameStore::new(store)
+                    .save_console_settings(ConsoleSettings::new(volume))
+                {
+                    Ok(receipt) => {
+                        let _ = writeln!(
+                            uart,
+                            "[badger-rpi-zero] badger-store saved console settings (volume {}%, gen {})",
+                            volume.percent(),
+                            receipt.generation()
+                        );
+                    }
+                    Err(err) => {
+                        let _ = writeln!(
+                            uart,
+                            "[badger-rpi-zero] badger-store settings save note: {err}"
+                        );
+                    }
+                }
+            }
+        }
 
         if let Some(table) = session.take_dirty_badger_maze_scores() {
             if let Some(ref mut store) = game_store {

@@ -38,6 +38,7 @@ Every game owns an isolated [`RootId`] in the `badger-store` catalog and can sto
 | `RootId` | Game / Domain | Payload Format |
 | :--- | :--- | :--- |
 | `0x0002_0001` – `0x0002_0003` | Desktop (notes, versions, user settings) | `services/desktop` |
+| `0x0003_0000` | **Badger Arcade Settings** (`CONSOLE_SETTINGS_ROOT`) | `ConsoleSettings` (`12` bytes, magic `BDGRCS01`, e.g. HDMI master volume) |
 | `0x0003_0001` | **Badger Maze** (`BADGER_MAZE_DATA_ROOT`) | `HighScoreTable` (`96` bytes, magic `BMHS0001`, fits in 1 Merkle leaf chunk) |
 | `0x0003_0002` | **Bomber Badger** (`BOMBER_BADGER_DATA_ROOT`) | Reserved for per-game saves / statistics |
 | `0x0003_0003+` | Future games | Assigned sequentially per `GameId` |
