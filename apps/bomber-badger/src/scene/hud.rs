@@ -123,12 +123,7 @@ impl<'a> BomberHud<'a> {
             ));
         }
 
-        HudPlayerStandings::new(
-            HudText::from_str_lossy(strings.roster.players_title),
-            standings.target_wins(),
-            rows,
-            ACCENT_GOLD,
-        )
+        HudPlayerStandings::new(standings.target_wins(), rows, ACCENT_GOLD)
     }
 
     fn phase_overlay(self, strings: BomberBadgerStrings) -> Option<HudOverlay> {

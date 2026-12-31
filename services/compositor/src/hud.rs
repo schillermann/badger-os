@@ -669,10 +669,9 @@ impl HudPlayerRow {
     }
 }
 
-/// Right-side live player standings panel showing each player's figure and win count.
+/// Right-side live player standings panel showing each player's figure and win stars.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HudPlayerStandings {
-    title: HudText,
     target_wins: u8,
     rows: [Option<HudPlayerRow>; MAX_HUD_PLAYERS],
     accent: Color,
@@ -682,23 +681,15 @@ impl HudPlayerStandings {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn new(
-        title: HudText,
         target_wins: u8,
         rows: [Option<HudPlayerRow>; MAX_HUD_PLAYERS],
         accent: Color,
     ) -> Self {
         Self {
-            title,
             target_wins,
             rows,
             accent,
         }
-    }
-
-    /// Borrowed panel heading.
-    #[must_use]
-    pub fn title(&self) -> &str {
-        self.title.as_str()
     }
 
     /// Wins required to win the match.
@@ -1396,11 +1387,8 @@ impl GameHudPainter {
 
         let s = self.layout.text_scale().min(bounds.width() / 116).max(1);
         let row_h = 26 * s;
-        let header_h = 22 * s;
         let panel_w = bounds.width().min(156 * s);
-        let panel_h = header_h
-            .saturating_add(row_count.saturating_mul(row_h))
-            .min(bounds.height());
+        let panel_h = row_count.saturating_mul(row_h).min(bounds.height());
         let panel_x = bounds
             .x()
             .saturating_add(bounds.width().saturating_sub(panel_w) / 2);
@@ -1410,36 +1398,9 @@ impl GameHudPainter {
         let panel = Rect::new(panel_x, panel_y, panel_w, panel_h);
 
         let font = SystemFont::scaled(s);
-        let header = HudText::from_args(format_args!(
-            "{}  (/{})",
-            standings.title.as_str(),
-            standings.target_wins
-        ));
-        let hw = font.measure_width(header.as_str());
-        font.paint_text(
-            fb,
-            panel
-                .x()
-                .saturating_add(panel.width().saturating_sub(hw) / 2),
-            panel.y().saturating_add(4 * s),
-            header.as_str(),
-            standings.accent,
-        );
-
-        let div_margin = 6 * s;
-        fb.fill_rect(
-            Rect::new(
-                panel.x().saturating_add(div_margin),
-                panel.y().saturating_add(17 * s),
-                panel.width().saturating_sub(div_margin * 2),
-                s,
-            ),
-            OVERLAY_DIVIDER,
-        );
-
         let pad_x = 6 * s;
         let text_h = 7 * s;
-        let mut y = panel.y().saturating_add(header_h);
+        let mut y = panel.y();
 
         for entry in standings.rows.iter().flatten() {
             if y.saturating_add(row_h) > panel.bottom() {
@@ -1473,31 +1434,22 @@ impl GameHudPainter {
             let label_y = y.saturating_add(4 * s);
             font.paint_text(fb, text_x, label_y, entry.label.as_str(), color);
 
-            let pips = standings.target_wins.min(9);
-            let pip_size = (4 * s).max(3);
-            let pip_gap = (2 * s).max(1);
-            let pip_y = label_y.saturating_add(text_h).saturating_add(3 * s);
-            for p in 0..pips {
-                let px = text_x.saturating_add(u32::from(p) * (pip_size + pip_gap));
-                if px + pip_size > panel.right().saturating_sub(pad_x + 22 * s) {
+            let stars = standings.target_wins.min(9);
+            let star_size = WinStar::SIZE * s;
+            let star_gap = 2 * s;
+            let star_y = label_y.saturating_add(text_h).saturating_add(3 * s);
+            for p in 0..stars {
+                let px = text_x.saturating_add(u32::from(p) * (star_size + star_gap));
+                if px.saturating_add(star_size) > panel.right().saturating_sub(pad_x) {
                     break;
                 }
-                fb.fill_rect(
-                    Rect::new(px, pip_y, pip_size, pip_size),
-                    if p < entry.wins {
-                        standings.accent
-                    } else {
-                        SLOT_BORDER_IDLE
-                    },
-                );
+                let star = if p < entry.wins {
+                    WinStar::filled(px, star_y, s, standings.accent)
+                } else {
+                    WinStar::outline(px, star_y, s, SLOT_BORDER_IDLE)
+                };
+                star.draw(fb);
             }
-
-            let tally =
-                HudText::from_args(format_args!("{}/{}", entry.wins, standings.target_wins));
-            let tally_w = font.measure_width(tally.as_str());
-            let tally_x = panel.right().saturating_sub(pad_x + tally_w);
-            let tally_y = y.saturating_add(row_h.saturating_sub(2 * s).saturating_sub(text_h) / 2);
-            font.paint_text(fb, tally_x, tally_y, tally.as_str(), color);
 
             y = y.saturating_add(row_h);
         }
@@ -1831,6 +1783,69 @@ fn paint_badger_life_icon<F: Framebuffer>(
                 fur_white
             };
             fb.put_pixel(px as u32, py as u32, pixel);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct WinStar {
+    x: u32,
+    y: u32,
+    scale: u32,
+    color: Color,
+    bitmap: &'static [u8; Self::SIZE as usize],
+}
+
+impl WinStar {
+    const SIZE: u32 = 7;
+
+    const FILLED: [u8; Self::SIZE as usize] = [
+        0b000_1000, 0b001_1100, 0b111_1111, 0b011_1110, 0b011_1110, 0b011_0110, 0b100_0001,
+    ];
+
+    const OUTLINE: [u8; Self::SIZE as usize] = [
+        0b000_1000, 0b001_0100, 0b110_0011, 0b010_0010, 0b010_1010, 0b011_0110, 0b100_0001,
+    ];
+
+    const fn filled(x: u32, y: u32, scale: u32, color: Color) -> Self {
+        Self {
+            x,
+            y,
+            scale,
+            color,
+            bitmap: &Self::FILLED,
+        }
+    }
+
+    const fn outline(x: u32, y: u32, scale: u32, color: Color) -> Self {
+        Self {
+            x,
+            y,
+            scale,
+            color,
+            bitmap: &Self::OUTLINE,
+        }
+    }
+}
+
+impl Drawable for WinStar {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        let shift_top = Self::SIZE - 1;
+        for (row, &bits) in self.bitmap.iter().enumerate() {
+            for col in 0..Self::SIZE {
+                if (bits >> (shift_top - col)) & 1 != 0 {
+                    fb.fill_rect(
+                        Rect::new(
+                            self.x.saturating_add(col.saturating_mul(self.scale)),
+                            self.y
+                                .saturating_add((row as u32).saturating_mul(self.scale)),
+                            self.scale,
+                            self.scale,
+                        ),
+                        self.color,
+                    );
+                }
+            }
         }
     }
 }
@@ -2212,7 +2227,6 @@ mod tests {
             None,
         ];
         let standings_hud = GameHud::empty().with_player_standings(HudPlayerStandings::new(
-            HudText::from_str_lossy("PLAYERS"),
             3,
             rows,
             Color::rgb(255, 218, 10),
@@ -2260,5 +2274,44 @@ mod tests {
         assert_eq!(paint_at(0), (SLOT_BORDER_IDLE, accent));
         assert_eq!(paint_at(2), (accent, accent));
         assert_eq!(paint_at(5), (accent, SLOT_BORDER_IDLE));
+    }
+
+    #[test]
+    fn player_standings_paints_filled_and_hollow_stars_without_header() {
+        let layout = GameHudLayout::compute(Rect::new(0, 0, 304, 360), 304, 336);
+        let painter = GameHudPainter::new(layout);
+        let accent = Color::rgb(255, 218, 10);
+        let rows = [
+            Some(HudPlayerRow::new(
+                HudText::from_str_lossy("P1 KEY"),
+                1,
+                HudFigureColors::new(
+                    Color::rgb(0xF0, 0xF2, 0xFA),
+                    Color::rgb(0x46, 0x4C, 0x5E),
+                    accent,
+                ),
+                true,
+                true,
+            )),
+            None,
+            None,
+            None,
+        ];
+        let hud = GameHud::empty().with_player_standings(HudPlayerStandings::new(3, rows, accent));
+        let mut fb = FakeFramebuffer::<{ 156 * 104 }>::new(156, 104).unwrap();
+        let bounds = Rect::new(0, 0, 156, 104);
+        let bg = fb.get_pixel(0, 0);
+        painter.paint_sidebar(&mut fb, bounds, &hud);
+
+        // At scale 1 inside 156x104: panel_y = (104 - 26) / 2 = 39, text_x = 28, star_y = 53.
+        // Star 0 origin (28, 53) -> center (31, 56); Star 1 origin (37, 53) -> top (40, 53), center (40, 56).
+        for y in 0..39 {
+            for x in 0..156 {
+                assert_eq!(fb.get_pixel(x, y), bg);
+            }
+        }
+        assert_eq!(fb.get_pixel(31, 56), accent);
+        assert_eq!(fb.get_pixel(40, 53), SLOT_BORDER_IDLE);
+        assert_eq!(fb.get_pixel(40, 56), bg);
     }
 }
