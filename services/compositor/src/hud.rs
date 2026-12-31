@@ -1567,22 +1567,22 @@ impl GameHudPainter {
         } else {
             SLOT_BORDER_IDLE
         };
-        paint_horizontal_arrow_triangle(
-            fb,
+        ArrowTriangle::new(
             slots_x0.saturating_sub(6 * s + arrow_w),
             arrow_cy,
             arrow_w,
-            true,
+            ArrowDir::Left,
             left_color,
-        );
-        paint_horizontal_arrow_triangle(
-            fb,
+        )
+        .draw(fb);
+        ArrowTriangle::new(
             slots_x0.saturating_add(total_slots_w).saturating_add(6 * s),
             arrow_cy,
             arrow_w,
-            false,
+            ArrowDir::Right,
             right_color,
-        );
+        )
+        .draw(fb);
 
         for (i, &ch) in entry.chars.iter().enumerate() {
             let sx = slots_x0.saturating_add((i as u32) * (slot_w + slot_gap));
@@ -1590,22 +1590,22 @@ impl GameHudPainter {
             let slot_rect = Rect::new(sx, slots_y0, slot_w, slot_h);
             if is_active {
                 let cx = sx.saturating_add(slot_w / 2);
-                paint_arrow_triangle(
-                    fb,
+                ArrowTriangle::new(
                     cx,
                     slots_y0.saturating_sub(7 * s),
-                    4 * s,
-                    true,
+                    arrow_w,
+                    ArrowDir::Up,
                     entry.accent,
-                );
-                paint_arrow_triangle(
-                    fb,
+                )
+                .draw(fb);
+                ArrowTriangle::new(
                     cx,
                     slot_rect.bottom().saturating_add(3 * s),
-                    4 * s,
-                    false,
+                    arrow_w,
+                    ArrowDir::Down,
                     entry.accent,
-                );
+                )
+                .draw(fb);
             }
             RoundedBox::new(
                 slot_rect,
@@ -1905,43 +1905,58 @@ fn paint_bomber_figure<F: Framebuffer>(
     }
 }
 
-fn paint_arrow_triangle<F: Framebuffer>(
-    fb: &mut F,
-    cx: u32,
-    y0: u32,
-    height: u32,
-    pointing_up: bool,
-    color: Color,
-) {
-    for row in 0..height {
-        let half = if pointing_up {
-            row
-        } else {
-            height.saturating_sub(1).saturating_sub(row)
-        };
-        let x0 = cx.saturating_sub(half);
-        let w = half.saturating_mul(2).saturating_add(1);
-        fb.fill_rect(Rect::new(x0, y0.saturating_add(row), w, 1), color);
-    }
+#[derive(Clone, Copy)]
+enum ArrowDir {
+    Up,
+    Down,
+    Left,
+    Right,
 }
 
-fn paint_horizontal_arrow_triangle<F: Framebuffer>(
-    fb: &mut F,
-    x0: u32,
-    cy: u32,
-    width: u32,
-    pointing_left: bool,
+struct ArrowTriangle {
+    x: u32,
+    y: u32,
+    size: u32,
+    dir: ArrowDir,
     color: Color,
-) {
-    for col in 0..width {
-        let half = if pointing_left {
-            col
-        } else {
-            width.saturating_sub(1).saturating_sub(col)
-        };
-        let y0 = cy.saturating_sub(half);
-        let h = half.saturating_mul(2).saturating_add(1);
-        fb.fill_rect(Rect::new(x0.saturating_add(col), y0, 1, h), color);
+}
+
+impl ArrowTriangle {
+    const fn new(x: u32, y: u32, size: u32, dir: ArrowDir, color: Color) -> Self {
+        Self {
+            x,
+            y,
+            size,
+            dir,
+            color,
+        }
+    }
+
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        for step in 0..self.size {
+            let half = match self.dir {
+                ArrowDir::Up | ArrowDir::Left => step,
+                ArrowDir::Down | ArrowDir::Right => {
+                    self.size.saturating_sub(1).saturating_sub(step)
+                }
+            };
+            let span = half.saturating_mul(2).saturating_add(1);
+            let rect = match self.dir {
+                ArrowDir::Up | ArrowDir::Down => Rect::new(
+                    self.x.saturating_sub(half),
+                    self.y.saturating_add(step),
+                    span,
+                    1,
+                ),
+                ArrowDir::Left | ArrowDir::Right => Rect::new(
+                    self.x.saturating_add(step),
+                    self.y.saturating_sub(half),
+                    1,
+                    span,
+                ),
+            };
+            fb.fill_rect(rect, self.color);
+        }
     }
 }
 

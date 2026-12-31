@@ -193,6 +193,10 @@ impl HallOfFame {
         self.last_rank = None;
     }
 
+    fn cancel(&mut self) {
+        self.last_rank = None;
+    }
+
     fn commit(&mut self, score: u32, level: u16) -> Option<usize> {
         let name = self.entry.to_player_name();
         let rank = self.table.insert(HighScoreEntry::new(name, score, level));
@@ -841,7 +845,7 @@ impl BadgerMazeSession {
     }
 
     fn cancel_name_entry(&mut self) -> bool {
-        self.score.hall.last_rank = None;
+        self.score.hall.cancel();
         self.world.phase = GamePhase::GameOver;
         true
     }
@@ -965,7 +969,7 @@ impl BadgerMazeSession {
                             self.score.hall.begin_entry();
                             self.world.phase = GamePhase::NameEntry;
                         } else {
-                            self.score.hall.last_rank = None;
+                            self.score.hall.cancel();
                             self.world.phase = GamePhase::GameOver;
                         }
                         self.synth.set_ambience(AmbienceMode::Silent);
