@@ -20,11 +20,15 @@ pub mod help;
 pub mod layout;
 mod miami_audio;
 mod miami_screensaver;
+mod midnight_audio;
+mod midnight_screensaver;
 pub mod screen;
 mod screensaver;
 mod screensaver_audio;
 pub mod session;
 pub mod storage;
+mod ukulele_audio;
+mod ukulele_screensaver;
 
 pub use badger_maze::{
     HighScoreEntry, HighScoreTable, PlayerName, HIGH_SCORE_SLOTS, HIGH_SCORE_WIRE_BYTES,

@@ -572,7 +572,7 @@ impl ConsoleSession {
         self.screensaver.is_active()
     }
 
-    /// Currently selected [`ScreensaverKind`] (`Auto`, `Disco`, `Miami`, or `Dj`).
+    /// Currently selected [`ScreensaverKind`] (`Auto`, `Disco`, `Miami`, `Dj`, `Midnight`, or `Ukulele`).
     #[must_use]
     pub const fn screensaver_kind(&self) -> ScreensaverKind {
         self.screensaver.kind()

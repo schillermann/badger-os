@@ -5,10 +5,12 @@ mod dj_screensaver;
 mod home;
 mod label;
 mod miami_screensaver;
+mod midnight_screensaver;
 mod overlay;
 mod palette;
 mod screensaver;
 mod surface;
+mod ukulele_screensaver;
 mod viewport;
 
 use badger_compositor::{Drawable, Framebuffer};

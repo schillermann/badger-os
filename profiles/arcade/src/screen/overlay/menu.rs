@@ -193,7 +193,7 @@ struct ScreensaverButton {
 
 impl ScreensaverButton {
     /// Widest possible formatted screensaver label for modal width sizing.
-    const MAX_LABEL: &'static str = "< SCREENSAVER: MIAMI >";
+    const MAX_LABEL: &'static str = "< SCREENSAVER: MIDNIGHT >";
 
     const fn new(bounds: Rect, kind: ScreensaverKind, selected: bool, scale: u32) -> Self {
         Self {
@@ -204,8 +204,8 @@ impl ScreensaverButton {
         }
     }
 
-    fn format_label(&self) -> StackStr<24> {
-        let mut out = StackStr::<24>::new();
+    fn format_label(&self) -> StackStr<28> {
+        let mut out = StackStr::<28>::new();
         let (prefix, suffix) = selector_affixes(self.selected);
         let _ = write!(out, "{prefix}SCREENSAVER: {}{suffix}", self.kind.label());
         out

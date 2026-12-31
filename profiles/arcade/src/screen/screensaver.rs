@@ -12,7 +12,9 @@ use crate::screensaver::{
 
 use super::dj_screensaver::DjRenderer;
 use super::miami_screensaver::MiamiRenderer;
+use super::midnight_screensaver::MidnightRenderer;
 use super::palette::BG_BLACK;
+use super::ukulele_screensaver::UkuleleRenderer;
 
 /// Precomputed 16-ray unit circle directions scaled by 256 (`(cos θ * 256, sin θ * 256)`).
 const RAY_DIRS_16: [(i32, i32); 16] = [
@@ -368,7 +370,7 @@ impl<'a, F: Framebuffer> PixelCanvas<'a, F> {
 }
 
 /// Fullscreen Badger Arcade screensaver view dispatching to the active theme
-/// (`Disco`, `Miami`, or `Dj`).
+/// (`Disco`, `Miami`, `Dj`, or `Midnight`).
 pub(crate) struct ScreensaverScreen<'a> {
     state: &'a ArcadeScreensaver,
 }
@@ -587,6 +589,12 @@ impl Drawable for ScreensaverScreen<'_> {
             }
             ActiveScreensaverScene::Dj(dj) => {
                 DjRenderer::new(&mut canvas, dj).draw(dj);
+            }
+            ActiveScreensaverScene::Midnight(midnight) => {
+                MidnightRenderer::new(&mut canvas, midnight).draw();
+            }
+            ActiveScreensaverScene::Ukulele(ukulele) => {
+                UkuleleRenderer::new(&mut canvas, ukulele).draw(ukulele);
             }
         }
     }
