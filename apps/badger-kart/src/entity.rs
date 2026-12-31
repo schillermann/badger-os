@@ -16,7 +16,7 @@ pub const TOTAL_LAPS: u8 = 3;
 /// Maximum simultaneous track hazards (dropped bananas + flying badger shells).
 pub const MAX_HAZARDS: usize = 16;
 /// Minimum hop altitude (above normal hop peak of 15) that clears ground hazards and off-road.
-const SUPER_JUMP_CLEAR_Z: u8 = 18;
+pub const SUPER_JUMP_CLEAR_Z: u8 = 18;
 
 /// Classic SNES Mario Kart Grand Prix points awarded for 1st..4th place.
 pub const CUP_POINTS: [u8; MAX_PLAYERS] = [9, 6, 3, 1];
@@ -64,6 +64,40 @@ impl RaceClass {
             Self::Cc100 => 760,
             Self::Cc150 => 900,
         }
+    }
+}
+
+/// Immutable bounded top-speed percentage (`85..=115`) applied to a racer's class speed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RacePace {
+    pct: i32,
+}
+
+impl RacePace {
+    /// Standard unmodified 100% class speed used for human racers.
+    pub const STANDARD: Self = Self { pct: 100 };
+
+    /// Validates and clamps a pace percentage at the boundary.
+    #[must_use]
+    pub const fn clamped(pct: i32) -> Self {
+        let clamped = if pct < 85 {
+            85
+        } else if pct > 115 {
+            115
+        } else {
+            pct
+        };
+        Self { pct: clamped }
+    }
+
+    #[must_use]
+    pub const fn pct(self) -> i32 {
+        self.pct
+    }
+
+    #[must_use]
+    pub const fn scale(self, speed_q8: i32) -> i32 {
+        (speed_q8 * self.pct) / 100
     }
 }
 
@@ -345,9 +379,25 @@ impl KartPose {
         self.y_q8 >> POS_SHIFT
     }
 
+    fn clamped_offset(&self, dx_q8: i32, dy_q8: i32) -> (i32, i32) {
+        let lo = 36 << POS_SHIFT;
+        let hi = (WORLD_TEXELS - 36) << POS_SHIFT;
+        (
+            (self.x_q8 + dx_q8).clamp(lo, hi),
+            (self.y_q8 + dy_q8).clamp(lo, hi),
+        )
+    }
+
     fn apply_bump(&mut self, dx_q8: i32, dy_q8: i32) {
-        self.x_q8 = (self.x_q8 + dx_q8).clamp(36 << POS_SHIFT, (WORLD_TEXELS - 36) << POS_SHIFT);
-        self.y_q8 = (self.y_q8 + dy_q8).clamp(36 << POS_SHIFT, (WORLD_TEXELS - 36) << POS_SHIFT);
+        (self.x_q8, self.y_q8) = self.clamped_offset(dx_q8, dy_q8);
+    }
+
+    fn apply_bump_on_track(&mut self, dx_q8: i32, dy_q8: i32, track: &TrackMap) {
+        let (nx, ny) = self.clamped_offset(dx_q8, dy_q8);
+        if track.tile_at_texel(nx >> POS_SHIFT, ny >> POS_SHIFT) != TileKind::Wall {
+            self.x_q8 = nx;
+            self.y_q8 = ny;
+        }
     }
 }
 
@@ -423,6 +473,8 @@ struct KartStatus {
     star_ticks: u8,
     shrink_ticks: u8,
     ghost_ticks: u8,
+    draft_ticks: u8,
+    bump_cooldown: u8,
     held_item: ItemKind,
 }
 
@@ -434,6 +486,8 @@ impl KartStatus {
             star_ticks: 0,
             shrink_ticks: 0,
             ghost_ticks: 0,
+            draft_ticks: 0,
+            bump_cooldown: 0,
             held_item: ItemKind::None,
         }
     }
@@ -442,6 +496,7 @@ impl KartStatus {
         self.star_ticks = self.star_ticks.saturating_sub(1);
         self.shrink_ticks = self.shrink_ticks.saturating_sub(1);
         self.ghost_ticks = self.ghost_ticks.saturating_sub(1);
+        self.bump_cooldown = self.bump_cooldown.saturating_sub(1);
     }
 }
 
@@ -715,14 +770,56 @@ impl Kart {
             .score(self.pose.x_texel(), self.pose.y_texel(), track)
     }
 
+    /// Projects world texel `(tx, ty)` into this kart's local `(forward, lateral)` frame.
+    #[must_use]
+    pub fn local_offset_to(&self, tx: i32, ty: i32) -> (i32, i32) {
+        let dx = tx - self.x_texel();
+        let dy = ty - self.y_texel();
+        let cos_a = cos_q10(self.angle_u8());
+        let sin_a = sin_q10(self.angle_u8());
+        let fwd = (dx * cos_a + dy * sin_a) >> TRIG_SHIFT;
+        let lat = (-dx * sin_a + dy * cos_a) >> TRIG_SHIFT;
+        (fwd, lat)
+    }
+
+    /// Returns `true` when this kart has built an active slipstream behind a rival.
+    #[must_use]
+    pub const fn is_drafting(&self) -> bool {
+        self.status.draft_ticks >= 24
+    }
+
+    /// Updates slipstream buildup based on rivals directly ahead on a matching heading.
+    pub fn update_drafting(&mut self, all_karts: &[Self; MAX_PLAYERS]) {
+        if self.pose.speed_q8 <= 380 || self.status.spin_ticks > 0 || self.is_ghost() {
+            self.status.draft_ticks = self.status.draft_ticks.saturating_sub(2);
+            return;
+        }
+        let behind_rival = all_karts.iter().any(|other| {
+            if other.slot() == self.slot()
+                || other.is_ghost()
+                || other.hop_z() >= SUPER_JUMP_CLEAR_Z
+                || angle_diff_i8(self.angle_u8(), other.angle_u8()).abs() >= 24
+            {
+                return false;
+            }
+            let (fwd, lat) = self.local_offset_to(other.x_texel(), other.y_texel());
+            (16..=62).contains(&fwd) && lat.abs() < 14
+        });
+        if behind_rival {
+            self.status.draft_ticks = (self.status.draft_ticks + 1).min(45);
+        } else {
+            self.status.draft_ticks = self.status.draft_ticks.saturating_sub(2);
+        }
+    }
+
     /// Nudges this kart away from another kart during bump collision.
     pub fn apply_bump(&mut self, dx_q8: i32, dy_q8: i32) {
         self.pose.apply_bump(dx_q8, dy_q8);
     }
 
-    /// Resolves positional overlap and rear-end speed impulse between two karts; returns `true`
-    /// if a collision occurred.
-    pub fn resolve_bump_with(&mut self, other: &mut Self) -> bool {
+    /// Resolves positional overlap, elastic lateral bounce, and rear-end speed impulse between
+    /// two karts; returns `true` if a collision occurred.
+    pub fn resolve_bump_with(&mut self, other: &mut Self, track: &TrackMap) -> bool {
         const MIN_SEP_TEXELS: i32 = 14;
         const MIN_SEP_Q8: i32 = MIN_SEP_TEXELS << POS_SHIFT;
 
@@ -752,22 +849,28 @@ impl Kart {
             (MIN_SEP_Q8 / 2, 0)
         } else {
             let dist_q8 = isqrt_u32((dx * dx + dy * dy) as u32).max(1) as i32;
-            let half_overlap = ((MIN_SEP_Q8 - dist_q8) / 2).clamp(64, 1024);
+            let half_overlap = ((MIN_SEP_Q8 - dist_q8) / 2 + 160).clamp(96, 1_280);
             ((dx * half_overlap) / dist_q8, (dy * half_overlap) / dist_q8)
         };
-        self.pose.apply_bump(-push_x, -push_y);
-        other.pose.apply_bump(push_x, push_y);
+        self.pose.apply_bump_on_track(-push_x, -push_y, track);
+        other.pose.apply_bump_on_track(push_x, push_y, track);
 
-        let fwd_self =
-            (dx_tex * cos_q10(self.angle_u8()) + dy_tex * sin_q10(self.angle_u8())) >> TRIG_SHIFT;
-        let fwd_other = (-dx_tex * cos_q10(other.angle_u8()) - dy_tex * sin_q10(other.angle_u8()))
-            >> TRIG_SHIFT;
-        if fwd_self > 4 && self.pose.speed_q8 > other.pose.speed_q8 {
-            self.pose.speed_q8 = (self.pose.speed_q8 - 48).clamp(-220, 1_400);
-            other.pose.speed_q8 = (other.pose.speed_q8 + 28).clamp(-220, 1_400);
-        } else if fwd_other > 4 && other.pose.speed_q8 > self.pose.speed_q8 {
-            other.pose.speed_q8 = (other.pose.speed_q8 - 48).clamp(-220, 1_400);
-            self.pose.speed_q8 = (self.pose.speed_q8 + 28).clamp(-220, 1_400);
+        if self.status.bump_cooldown == 0 && other.status.bump_cooldown == 0 {
+            let (fwd_self, lat_self) = self.local_offset_to(other.x_texel(), other.y_texel());
+            let (fwd_other, _) = other.local_offset_to(self.x_texel(), self.y_texel());
+            if fwd_self > 4 && self.pose.speed_q8 > other.pose.speed_q8 {
+                self.pose.speed_q8 = (self.pose.speed_q8 - 36).clamp(-220, 1_400);
+                other.pose.speed_q8 = (other.pose.speed_q8 + 32).clamp(-220, 1_400);
+            } else if fwd_other > 4 && other.pose.speed_q8 > self.pose.speed_q8 {
+                other.pose.speed_q8 = (other.pose.speed_q8 - 36).clamp(-220, 1_400);
+                self.pose.speed_q8 = (self.pose.speed_q8 + 32).clamp(-220, 1_400);
+            } else {
+                let kick: i32 = if lat_self >= 0 { -180 } else { 180 };
+                self.pose.angle_q8 = self.pose.angle_q8.wrapping_add(kick as u16);
+                other.pose.angle_q8 = other.pose.angle_q8.wrapping_sub(kick as u16);
+            }
+            self.status.bump_cooldown = 8;
+            other.status.bump_cooldown = 8;
         }
         true
     }
@@ -778,6 +881,7 @@ impl Kart {
         input: KartInput,
         track: &TrackMap,
         class: RaceClass,
+        pace: RacePace,
         next_finish_order: &mut u8,
     ) -> KartStepEvents {
         let mut ev = KartStepEvents::default();
@@ -835,8 +939,11 @@ impl Kart {
         let mut max_speed = if self.is_starred() {
             (class.max_speed_q8() * 130) / 100
         } else {
-            class.max_speed_q8()
+            pace.scale(class.max_speed_q8())
         };
+        if self.is_drafting() && tile.is_road() && !self.is_shrunk() && !self.is_starred() {
+            max_speed = (max_speed * 106) / 100;
+        }
         if !tile.is_road() && !ignores_offroad {
             max_speed = (max_speed * 56) / 100;
         }

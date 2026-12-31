@@ -9,7 +9,7 @@ use badger_compositor::{
 
 use crate::ai::WaypointDriver;
 use crate::entity::{
-    ControllerKind, Hazard, HazardKind, ItemKind, Kart, KartInput, RaceClass, CUP_POINTS,
+    ControllerKind, Hazard, HazardKind, ItemKind, Kart, KartInput, RaceClass, RacePace, CUP_POINTS,
     MAX_HAZARDS, MAX_PLAYERS,
 };
 use crate::math::LcgRng;
@@ -501,13 +501,22 @@ impl BadgerKartSession {
             *cd = cd.saturating_sub(1);
         }
 
-        let cpu = WaypointDriver::new(&self.karts, &self.track, self.clock.tick);
+        let snapshot = self.karts;
+        for kart in &mut self.karts {
+            kart.update_drafting(&snapshot);
+        }
+
+        let cpu = WaypointDriver::new(&self.karts, &self.hazards, &self.track, self.clock.tick);
         let mut inputs = [KartInput::default(); MAX_PLAYERS];
+        let mut paces = [RacePace::STANDARD; MAX_PLAYERS];
         for (slot, inp) in inputs.iter_mut().enumerate() {
             *inp = match self.karts[slot].controller() {
                 ControllerKind::Gamepad(pad) => self.pads.kart_input(usize::from(pad)),
                 ControllerKind::Keyboard => self.keys.sample_and_clear_item(),
-                ControllerKind::Cpu => cpu.drive(slot),
+                ControllerKind::Cpu => {
+                    paces[slot] = cpu.pace(slot);
+                    cpu.drive(slot)
+                }
             };
         }
 
@@ -519,6 +528,7 @@ impl BadgerKartSession {
                 inp,
                 &self.track,
                 self.race_class,
+                paces[slot],
                 &mut self.next_finish_order,
             );
             if slot == 0 {
@@ -562,7 +572,7 @@ impl BadgerKartSession {
         for i in 0..MAX_PLAYERS {
             let (left, right) = self.karts.split_at_mut(i + 1);
             for other in right {
-                if left[i].resolve_bump_with(other) && i == 0 {
+                if left[i].resolve_bump_with(other, &self.track) && i == 0 {
                     p0_bumped = true;
                 }
             }
@@ -1254,6 +1264,7 @@ mod tests {
                 KartInput::new(0, true, false, false, false),
                 &game.track,
                 game.race_class,
+                RacePace::STANDARD,
                 &mut order,
             );
         }
@@ -1275,7 +1286,7 @@ mod tests {
         move_kart_to(&mut game.karts[0], rx, ry);
         let (left, right) = game.karts.split_at_mut(1);
         assert!(
-            !left[0].resolve_bump_with(&mut right[0]),
+            !left[0].resolve_bump_with(&mut right[0], &game.track),
             "airborne feather-jumping kart must clear grounded karts"
         );
     }
