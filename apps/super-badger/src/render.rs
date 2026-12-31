@@ -742,29 +742,36 @@ fn sample_map_castle(
 }
 
 fn sample_map_badger(dx: i32, dy: i32) -> Option<Color> {
-    if dx.abs() > 5 || !(-6..=5).contains(&dy) {
+    // 14×14 front-facing pixel-art Super Badger for the Badger Land Overworld Map:
+    // rounded white-tipped black ears, twin vertical black eye-stripes on white face,
+    // black button nose, red hero scarf, and blue overalls with gold buttons.
+    const MAP_BADGER: [&[u8; 14]; 14] = [
+        b".KKK......KKK.",
+        b"KWWK.KKKK.KWWK",
+        b"KDDKKWWWWKKDDK",
+        b".KGDDWWWWDDGK.",
+        b".KWDDWWWWDDWK.",
+        b".KWDEWWWWEDWK.",
+        b"..KDDWNNWDDK..",
+        b"..KKWWWWWWKK..",
+        b"...KCCCCCCK...",
+        b"..KCOYOOYOCK..",
+        b"..KDKOOOOKDK..",
+        b"...KKOOOOKK...",
+        b"...KDDKKDDK...",
+        b"...KKK..KKK...",
+    ];
+    let lx = dx + 7;
+    let ly = dy + 8;
+    if !(0..14).contains(&lx) || !(0..14).contains(&ly) {
         return None;
     }
-    // Red Mario-style cap!
-    if (-6..=-4).contains(&dy) && dx.abs() <= 4 {
-        return Some(Color::rgb(0xE8, 0x28, 0x28));
-    }
-    // White badger face with dark eye stripes!
-    if (-3..=0).contains(&dy) && dx.abs() <= 4 {
-        if (dx == -2 || dx == 2) && (-2..=-1).contains(&dy) {
-            return Some(Color::rgb(0x18, 0x1C, 0x28));
-        }
-        return Some(WHITE);
-    }
-    // Blue overalls torso!
-    if (1..=3).contains(&dy) && dx.abs() <= 3 {
-        return Some(Color::rgb(0x24, 0x58, 0xE0));
-    }
-    // Brown boots!
-    if (4..=5).contains(&dy) && (dx.abs() >= 1 && dx.abs() <= 3) {
-        return Some(Color::rgb(0x78, 0x38, 0x14));
-    }
-    None
+    let ch = MAP_BADGER[ly as usize][lx as usize];
+    sample_badger_palette(
+        ch,
+        Color::rgb(0xE8, 0x28, 0x28),
+        Color::rgb(0x24, 0x58, 0xE0),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1488,16 +1495,20 @@ fn render_player_row(
     tick: u32,
     out: &mut [Color],
 ) {
-    let sprite_h = player.height_px();
-    let ly = world_y - player.y_px();
-    if !(0..sprite_h).contains(&ly) {
+    let is_super = player.height_px() >= 20;
+    let visual_h = if is_super { 24 } else { 16 };
+    // Extend 2px above the hitbox top so the rounded white-tipped badger ears stand proud,
+    // while keeping the paws flush on the ground at `player.y_px() + player.height_px()`.
+    let ly = world_y - (player.y_px() - 2);
+    if !(0..visual_h).contains(&ly) {
         return;
     }
-    let sx0 = player.x_px() - cam_x - 2; // 16px visual sprite centered on 12px hitbox
+    // 20px visual sprite centered on 12px hitbox (4px tail margin on left, 4px snout margin on right).
+    let sx0 = player.x_px() - cam_x - 4;
     let row_x0 = x_start as i32;
     let row_x1 = row_x0 + (out.len() as i32);
     let c0 = sx0.max(row_x0);
-    let c1 = (sx0 + 16).min(row_x1);
+    let c1 = (sx0 + 20).min(row_x1);
 
     // Rainbow palette cycle when Star Power is active!
     let rainbow_palette = if player.star_ticks > 0 {
@@ -1511,9 +1522,10 @@ fn render_player_row(
         None
     };
 
-    let (cap_col, overalls_col) = match (rainbow_palette, player.power) {
+    let (scarf_col, overalls_col) = match (rainbow_palette, player.power) {
         (Some(star), _) => (star, WHITE),
-        (None, PowerState::Fire) => (WHITE, Color::rgb(0xE8, 0x28, 0x28)),
+        // Fire Badger: blazing orange-gold hero scarf + crimson overalls (high contrast vs white badger fur!).
+        (None, PowerState::Fire) => (Color::rgb(0xFF, 0x88, 0x18), Color::rgb(0xE8, 0x28, 0x28)),
         (None, _) => (Color::rgb(0xE8, 0x28, 0x28), Color::rgb(0x24, 0x58, 0xE0)),
     };
 
@@ -1532,85 +1544,202 @@ fn render_player_row(
 
     for sx in c0..c1 {
         let raw_lx = sx - sx0;
-        let lx = if flip_x { 15 - raw_lx } else { raw_lx };
-        if let Some(c) = sample_badger_hero(lx, ly, sprite_h, cap_col, overalls_col, stride) {
+        let lx = if flip_x { 19 - raw_lx } else { raw_lx };
+        if let Some(c) = sample_badger_hero(lx, ly, is_super, scarf_col, overalls_col, stride) {
             out[(sx - row_x0) as usize] = c;
         }
+    }
+}
+
+fn sample_badger_palette(ch: u8, scarf_col: Color, overalls_col: Color) -> Option<Color> {
+    match ch {
+        b'K' => Some(BLACK),
+        b'D' => Some(Color::rgb(0x1E, 0x22, 0x2E)), // Charcoal badger eye-mask, ear base, paws
+        b'G' => Some(Color::rgb(0x78, 0x82, 0x94)), // Silver-grey grizzled badger fur
+        b'L' => Some(Color::rgb(0xB8, 0xC2, 0xD2)), // Light silver fur highlight
+        b'W' => Some(WHITE),                        // White badger blaze, cheek, ear tips, tail tip
+        b'E' => Some(Color::rgb(0xFF, 0xFF, 0xFF)), // Bright eye glint inside black mask
+        b'N' => Some(Color::rgb(0x10, 0x12, 0x18)), // Glossy black button nose
+        b'C' => Some(scarf_col),                    // Hero scarf & shirt sleeves
+        b'H' => Some(scarf_col.lerp(WHITE, 1, 3)),  // Scarf highlight
+        b'O' => Some(overalls_col),                 // Classic hero overalls
+        b'S' => Some(overalls_col.lerp(BLACK, 1, 3)), // Overalls shading
+        b'Y' => Some(GOLD_HI),                      // Gold overall buttons
+        _ => None,
     }
 }
 
 fn sample_badger_hero(
     lx: i32,
     ly: i32,
-    h: i32,
-    cap_col: Color,
+    is_super: bool,
+    scarf_col: Color,
     overalls_col: Color,
     stride: i32,
 ) -> Option<Color> {
-    // Normalize y into a 16-row Small or 22-row Super layout.
-    let head_end = if h >= 20 { 10 } else { 8 };
-    let body_end = h - 3;
+    // 20×16 Small Super Badger sprites (facing Right):
+    // white-tipped black ears, silver-grey nape, white forehead blaze, bold black eye-mask stripe,
+    // tapered white snout with black nose, red hero scarf, blue overalls, fluffy grey-white tail.
+    const SMALL_IDLE: [&[u8; 20]; 16] = [
+        b"....KK...KK.........",
+        b"...KWWK.KWWK........",
+        b"...KDDKKKDDKK.......",
+        b"..KGGDDWWWWWKK......",
+        b".KGGWDDDDDDDWWKK....",
+        b".KGGWWDDDDEDWWWWKK..",
+        b"..KGWWWWDDDDWWWNKK..",
+        b"...KGGWWWWWWWWWKK...",
+        b"...KKCCCCCCCCCK.....",
+        b"...KCCCOYOYOCCK.....",
+        b"....KKCOOOOCKK......",
+        b".KKK.KOOOOOOK.......",
+        b"KWWGKKOOOOOOK.......",
+        b".KKGGKOOOOOK........",
+        b"...KKKDDKKDDK.......",
+        b".....KKKK.KKKK......",
+    ];
+    const SMALL_RUN: [&[u8; 20]; 16] = [
+        b"....KK...KK.........",
+        b"...KWWK.KWWK........",
+        b"...KDDKKKDDKK.......",
+        b"..KGGDDWWWWWKK......",
+        b".KGGWDDDDDDDWWKK....",
+        b".KGGWWDDDDEDWWWWKK..",
+        b"..KGWWWWDDDDWWWNKK..",
+        b"...KGGWWWWWWWWWKK...",
+        b"..KKCCCCCCCCCCK.....",
+        b".KHHCCCOYOYOCDK.....",
+        b".KKK.KCOOOOCKK......",
+        b"KWWGKKOOOOOOK.......",
+        b".KKGGKOOOOOOK.......",
+        b"...KKKOOOKOOOK......",
+        b"..KDDKK..KKDDDK.....",
+        b"..KKKK....KKKKK.....",
+    ];
+    const SMALL_JUMP: [&[u8; 20]; 16] = [
+        b"....KK...KK.........",
+        b"...KWWK.KWWK........",
+        b"...KDDKKKDDKK.......",
+        b"..KGGDDWWWWWKK......",
+        b".KGGWDDDDDDDWWKK....",
+        b".KGGWWDDDDEDWWWWKK..",
+        b"..KGWWWWDDDDWWWNKK..",
+        b"...KGGWWWWWWWWWKK...",
+        b"..KKCCCCCCCCCCKK....",
+        b".KHHCCCOYOYOCCDK....",
+        b"..KK.KCOOOOCKKK.....",
+        b".KKK.KOOOOOOK.......",
+        b"KWWGKKOOOOOOOK......",
+        b".KKGGKOOOKKDDK......",
+        b"...KKKDDK.KKKK......",
+        b".....KKKK...........",
+    ];
 
-    // 1. Iconic Mario-style red/white SNES Cap + Brim!
-    if ly == 0 && (4..=11).contains(&lx) {
-        return Some(cap_col);
-    }
-    if ly == 1 && (3..=13).contains(&lx) {
-        return Some(if (7..=9).contains(&lx) {
-            GOLD_HI
-        } else {
-            cap_col
-        });
-    }
-    if ly == 2 && (3..=14).contains(&lx) {
-        return Some(cap_col);
-    }
+    // 20×24 Super / Fire Badger sprites (facing Right):
+    const SUPER_IDLE: [&[u8; 20]; 24] = [
+        b"....KKK...KKK.......",
+        b"...KWWWK.KWWWK......",
+        b"...KDDDK.KDDDK......",
+        b"..KGGDDKKKDDKKK.....",
+        b".KGLGDDDWWWWWKK.....",
+        b".KGGWDDDDDDDDWWKK...",
+        b".KGGWWDDDDDEDDWWWKK.",
+        b".KGGWWWDDDDKDDWWWNK.",
+        b"..KGGWWWDDDDDWWWNKK.",
+        b"..KGGGWWWWWWWWWWKK..",
+        b"...KKGGWWWWWWWWKK...",
+        b"..KKCCCCCCCCCCKK....",
+        b".KHHCCCOOOOCCCK.....",
+        b"..KKKCCOYOYOCDK.....",
+        b"....KCCOOOOOCDK.....",
+        b"....KCCOOOOOCK......",
+        b".KKKK.KOOOOOCK......",
+        b"KWWGGKKOOOOOOK......",
+        b"KWWGGGKOOOOOOK......",
+        b".KKGGKKOOOOOOK......",
+        b"...KK.KOOSSOOOK.....",
+        b"......KOOOKOOOK.....",
+        b".....KDDDK.KDDDK....",
+        b".....KKKKK.KKKKK....",
+    ];
+    const SUPER_RUN: [&[u8; 20]; 24] = [
+        b"....KKK...KKK.......",
+        b"...KWWWK.KWWWK......",
+        b"...KDDDK.KDDDK......",
+        b"..KGGDDKKKDDKKK.....",
+        b".KGLGDDDWWWWWKK.....",
+        b".KGGWDDDDDDDDWWKK...",
+        b".KGGWWDDDDDEDDWWWKK.",
+        b".KGGWWWDDDDKDDWWWNK.",
+        b"..KGGWWWDDDDDWWWNKK.",
+        b"..KGGGWWWWWWWWWWKK..",
+        b"...KKGGWWWWWWWWKK...",
+        b".KKKCCCCCCCCCCKK....",
+        b"KHHHCCCOOOOCCCDK....",
+        b".KKKKCCOYOYOCCDK....",
+        b"....KCCOOOOOCKK.....",
+        b".KKKK.KOOOOOCK......",
+        b"KWWGGKKOOOOOOK......",
+        b"KWWGGGKOOOOOOK......",
+        b".KKGGKKOOOOOOK......",
+        b"...KK.KOOSSOOOK.....",
+        b"....KKOOK..KOOK.....",
+        b"....KKOOK..KOOK.....",
+        b"...KDDDK....KDDDK...",
+        b"...KKKKK....KKKKK...",
+    ];
+    const SUPER_JUMP: [&[u8; 20]; 24] = [
+        b"....KKK...KKK.......",
+        b"...KWWWK.KWWWK......",
+        b"...KDDDK.KDDDK......",
+        b"..KGGDDKKKDDKKK.....",
+        b".KGLGDDDWWWWWKK.....",
+        b".KGGWDDDDDDDDWWKK...",
+        b".KGGWWDDDDDEDDWWWKK.",
+        b".KGGWWWDDDDKDDWWWNK.",
+        b"..KGGWWWDDDDDWWWNKK.",
+        b"..KGGGWWWWWWWWWWKK..",
+        b"...KKGGWWWWWWWWKK...",
+        b".KKKCCCCCCCCCCKKK...",
+        b"KHHHCCCOOOOCCCDDK...",
+        b".KKKKCCOYOYOCCKK....",
+        b"....KCCOOOOOCK......",
+        b"....KCCOOOOOCK......",
+        b".KKKK.KOOOOOCK......",
+        b"KWWGGKKOOOOOOK......",
+        b"KWWGGGKOOOOOOOK.....",
+        b".KKGGKKOOSSOOOK.....",
+        b"...KK.KOOK.KDDDK....",
+        b".....KDDDK.KKKKK....",
+        b".....KKKKK..........",
+        b"....................",
+    ];
 
-    // 2. Badger Face (white blaze + dark charcoal eye-stripe + cute black snout!).
-    if ly < head_end {
-        if !(3..=13).contains(&lx) {
+    if !(0..20).contains(&lx) {
+        return None;
+    }
+    let ch = if is_super {
+        if !(0..24).contains(&ly) {
             return None;
         }
-        if lx == 13 && ly == head_end - 2 {
-            return Some(BLACK); // Snout nose!
-        }
-        if (7..=9).contains(&lx) && ly < head_end - 1 {
-            // Eye inside dark badger stripe!
-            if lx == 9 && ly == 4 {
-                return Some(WHITE);
-            }
-            return Some(Color::rgb(0x20, 0x24, 0x30));
-        }
-        return Some(WHITE);
-    }
-
-    // 3. Torso: Overalls with golden buttons + white gloves.
-    if ly < body_end {
-        if !(3..=12).contains(&lx) {
+        let sprite = match stride {
+            1 => &SUPER_RUN,
+            2 => &SUPER_JUMP,
+            _ => &SUPER_IDLE,
+        };
+        sprite[ly as usize][lx as usize]
+    } else {
+        if !(0..16).contains(&ly) {
             return None;
         }
-        if (lx == 3 || lx == 12) && ly > head_end && ly <= head_end + 3 {
-            return Some(WHITE); // Gloves!
-        }
-        if (lx == 6 || lx == 10) && ly == head_end + 2 {
-            return Some(GOLD_HI); // Overall buttons!
-        }
-        if ly == head_end && (lx <= 5 || lx >= 10) {
-            return Some(cap_col); // Shirt sleeves!
-        }
-        return Some(overalls_col);
-    }
-
-    // 4. Boots (animated running stride or jump pose!).
-    let (l0, l1, r0, r1) = match stride {
-        1 => (2, 6, 10, 14),
-        2 => (3, 7, 10, 14),
-        _ => (3, 7, 8, 12),
+        let sprite = match stride {
+            1 => &SMALL_RUN,
+            2 => &SMALL_JUMP,
+            _ => &SMALL_IDLE,
+        };
+        sprite[ly as usize][lx as usize]
     };
-    if (l0..=l1).contains(&lx) || (r0..=r1).contains(&lx) {
-        return Some(Color::rgb(0x78, 0x38, 0x14));
-    }
-    None
+    sample_badger_palette(ch, scarf_col, overalls_col)
 }
 
 fn render_fireball_row(

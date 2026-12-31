@@ -247,4 +247,56 @@ mod tests {
             TickEffect::MediaOnly
         );
     }
+
+    #[test]
+    fn badger_hero_sprite_renders_ears_stripe_snout_and_tail() {
+        let mut game = SuperBadgerSession::with_language(LanguageTag::EN);
+        game.start_stage_immediately(StageId::BadgerIsland);
+        for _ in 0..4 {
+            game.step_once();
+        }
+        let p = *game.player();
+        let sx0 = (p.x_px() - game.camera_x_px() - 4) as u32;
+        let sy0 = (p.y_px() - game.camera_y_px() - 2) as u32;
+
+        // White-tipped rounded ears at ly = 1 (lx = 4..=5 and lx = 9..=10).
+        let white = Color::rgb(0xFC, 0xFC, 0xFC);
+        let charcoal = Color::rgb(0x1E, 0x22, 0x2E);
+        let silver_grey = Color::rgb(0x78, 0x82, 0x94);
+        let nose = Color::rgb(0x10, 0x12, 0x18);
+
+        assert_eq!(
+            game.sample(SUPER_BADGER_SURFACE_ID, sx0 + 4, sy0 + 1),
+            white,
+            "left badger ear tip must be bright white"
+        );
+        assert_eq!(
+            game.sample(SUPER_BADGER_SURFACE_ID, sx0 + 9, sy0 + 1),
+            white,
+            "right badger ear tip must be bright white"
+        );
+        // Swept charcoal badger eye-mask stripe (ly = 4, lx = 7).
+        assert_eq!(
+            game.sample(SUPER_BADGER_SURFACE_ID, sx0 + 7, sy0 + 4),
+            charcoal,
+            "badger face must display dark charcoal eye-mask stripe"
+        );
+        // Protruding black button nose at the tip of the tapered snout (ly = 6, lx = 15).
+        assert_eq!(
+            game.sample(SUPER_BADGER_SURFACE_ID, sx0 + 15, sy0 + 6),
+            nose,
+            "badger snout must end in a dark button nose"
+        );
+        // Fluffy silver-grey & white-tipped badger tail behind the overalls (ly = 12, lx = 1..=3).
+        assert_eq!(
+            game.sample(SUPER_BADGER_SURFACE_ID, sx0 + 1, sy0 + 12),
+            white,
+            "badger tail tip must be bright white"
+        );
+        assert_eq!(
+            game.sample(SUPER_BADGER_SURFACE_ID, sx0 + 3, sy0 + 12),
+            silver_grey,
+            "badger tail base must be silver-grey fur"
+        );
+    }
 }
